@@ -189,8 +189,8 @@
       - `new` → `Sequential::init_device_param_store`／`init_device_param_store_with_param_groups`（store の構築そのもの）
       - `register_resident_params`（forward 用の常駐葉の登録。pending 状態へ入る）→ `Sequential::forward_resident`（登録した葉を内部で消費してモデル全体の forward を行う）
       - `snapshot_resident_params`（読み取り専用の葉の取得）→ `Sequential::predict_resident`・`predict_resident_input`・`train_step_resident`（取得したスナップショットを内部で消費する推論・学習ステップ）
-      - `linear_forward_with_activation` → 公開メソッドではなく private の `forward_from_flat_leaves` が層構成から引数を決めて呼ぶ。利用者の入口は `Sequential::forward_resident`・`predict_resident`・`predict_resident_input`
-      - `predict_device_chain*` → `Sequential::predict_resident`・`predict_resident_input`（入力のアップロードと出力のダウンロードを含む推論全体）
+      - `linear_forward_with_activation` → 公開メソッドではなく private の `forward_from_flat_leaves` が層構成から引数を決めて呼ぶ。利用者の入口は `Sequential::forward_resident` と、フォールバック時に同処理を使う `Sequential::predict_resident`。`predict_resident_input` は `predict_device_chain_resident` を呼び、チェーンを組めないと `Unsupported` を返すだけで `forward_from_flat_leaves` へは到達しないため案内先に含めない
+      - `predict_device_chain*` → `Sequential::predict_resident`（ホスト入力のため入力のアップロードと出力のダウンロードを含む推論全体）・`Sequential::predict_resident_input`（事前に `Tape::upload_resident` でアップロードした `ResidentTensor` を受け取るため、呼び出し中の転送は出力のダウンロードだけ）
       - `train_step_device_chain`・`validate_train_step_device_chain`・`download_resident_input`・`record_host_train_step_loss` → `Sequential::train_step_resident`（事前検証・内部フォールバック・loss 記録を含む学習ステップ全体）。任意の常駐入力をホストへ戻す・呼び出し側が計算した loss を記録する・事前検証だけを行う代替入口にはならない
       - 上記の単独呼び出しができない旨（ストア操作の単独入口はない）を rustdoc に明記する。rustdoc の案内先がこの対応と矛盾しないことを #4354 で確認する
   - facade の入口がない: `register_resident_leaves`・`snapshot_resident_leaves`・`linear_forward`（facade の `src`／`tests` に呼び出しがないことを grep で確認した）
