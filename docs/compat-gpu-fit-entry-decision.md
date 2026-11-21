@@ -40,7 +40,7 @@
   - `fandhe_ai::tape_for(Device)` は存在する（`crates/facade/src/lib.rs`）
   - 常駐入口の拒否は `Sequential::contains_resident_unsupported_layer`・
     `reject_untracked_parametric_layer_resident`
-  - `FitConfig` は `Copy + Eq`（`api_surface.rs::fit_types_are_reachable_via_facade_only` が固定）
+  - `FitConfig` は `Copy + Eq`（`api_surface.rs::fit_config_keeps_copy_eq_for_0_9_0_compat` が固定）
   - `Device` は `Copy + Eq + Hash`・`#[non_exhaustive]`
 
 ## §2 比較する候補
@@ -116,7 +116,7 @@ impl Sequential {
   `compat-callbacks-design.md` §4.5）
 - optimizer 状態: fit 呼び出しの間の持ち越しと終了時のホストへの保存（初回呼び出しで生成される状態を含む）は
   既存と同じ。ホストへ戻せない optimizer は初期段階で `Unsupported`（E3）
-- 終了時の重み: `restore_best_weights` を含め既存と同じ（正常終了時のみベスト重みを適用し、重みだけを戻す）
+- 終了時の重み: 正常終了時は `restore_best_weights` を含め既存と同じ（ベスト重みを適用し、重みだけを戻す）。失敗時は E2
 - エラー: 既存の処理が返すエラーは既存と同じ型・variant で返す（エラー表）
 - **ユーザーから観測できる出力**（`History`、callback・`save_model` に渡す重み、終了後のホストモデル）は、
   次の 3 段で既存と等価にする:
@@ -174,10 +174,9 @@ impl Sequential {
   フォールバック（`BackendOps` 内でホストへ落とす。`train-step-resident-parts-design.md` と同じ方針）は**禁止**する
 - 未対応構成は store を作る前に `Unsupported`（エラー表）で拒否する（位置は E1）。同一デバイス内で別の計算経路
   （Tape 経路）へ切り替えるかとその条件は、本記録では規範にせず §17 と #4360 に委ねる
-- 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・追跡対象外の
-  独自層・未対応の損失と optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・
-  `validation_split`（解除は #4360）・未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の
-  活性化）の扱いも #4360 の段階分けに従う
+- 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・未対応の損失と
+  optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・`validation_split`（解除は #4360）・
+  未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の活性化）の扱いも #4360 の段階分けに従う
 - `FitWeights`・学習 step フック・prefetch は入口に引数がなく、構造的に受けない
 
 ## §7 callbacks・metrics・validation
@@ -279,9 +278,9 @@ impl Sequential {
    `swa_update_after_epoch` は epoch 末、`ModelCheckpoint::observe`・`EarlyStopping::observe` は epoch 末の
    callback ループ。条件: `EarlyStopping`（`restore_best_weights` 時は改善時）・`ModelCheckpoint`（保存の直前）の
    スナップショットは現在の store から取得した重みを使い、ホストモデルの `state_dict()` を使わない。
-   取得（`sync_device_param_store_to_host`）は失敗しうるため、改善判定 → 取得 → 成功後に最良値とスナップショットを
-   確定の順にし、失敗は `Err` として伝播する（既存 `observe` のクロージャは失敗を返せない。拡張か薄い写しかは
-   実装で確かめる）。担当: #4377
+   取得（`sync_device_param_store_to_host`）は失敗しうるため、既存の取得条件（`save_best_only` を含め既存を正とする）の判定 →
+   取得 → 取得とファイル保存（ある場合）の成功後に最良値とスナップショットを確定の順にし、失敗は `Err` として
+   伝播する（既存 `observe` のクロージャは失敗を返せない。拡張か薄い写しかは実装で確かめる）。担当: #4377
 9. **loss の読み出し**: 事実: `read_train_step_loss` は古い世代のハンドルを `InvalidArgument` で拒否する
    （`train_chain.rs` の世代検査）。条件: `History.loss` は既存の集計手順（各バッチの損失をサンプル数で重み付け）と
    同じ（§4 の (i)）。epoch 単位で転送するなら、各 step の損失を上書き前に保持する等の仕組みが要る
