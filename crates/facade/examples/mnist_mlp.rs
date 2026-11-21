@@ -295,31 +295,24 @@ fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
     })
 }
 
-/// 画像ファイル（3 次元）を `(件数, [0,1] 正規化した画素)` へ解析する。
-fn parse_idx_images(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
-    let header = parse_idx_header(bytes, 3)?;
-    let actual = bytes.len() as u64;
-    if header.expected_len != actual {
-        return Err(IdxError::LengthMismatch {
-            expected: Some(header.expected_len),
-            actual,
-        });
-    }
-    let data = bytes[16..].iter().map(|&p| f32::from(p) / 255.0).collect();
-    Ok((header.count as usize, data))
+/// 検証済みヘッダと、そのヘッダの期待長に一致したバイト列の組。
+/// `read_idx_file` だけが作り、以降の件数照合・変換が同じ検証結果を共有する。
+struct IdxFile {
+    header: IdxHeader,
+    bytes: Vec<u8>,
 }
 
-/// ラベルファイル（1 次元）を解析する。値は 0..=9 に限る。
-fn parse_idx_labels(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
-    let header = parse_idx_header(bytes, 1)?;
-    let actual = bytes.len() as u64;
-    if header.expected_len != actual {
-        return Err(IdxError::LengthMismatch {
-            expected: Some(header.expected_len),
-            actual,
-        });
-    }
-    bytes[8..]
+/// 画像ファイル（3 次元）を `[0,1] 正規化した画素` へ変換する。長さは `read_idx_file` が検証済み。
+fn parse_idx_images(file: &IdxFile) -> Vec<f32> {
+    file.bytes[16..]
+        .iter()
+        .map(|&p| f32::from(p) / 255.0)
+        .collect()
+}
+
+/// ラベルファイル（1 次元）を変換する。値は 0..=9 に限る。長さは `read_idx_file` が検証済み。
+fn parse_idx_labels(file: &IdxFile) -> Result<Vec<i32>, IdxError> {
+    file.bytes[8..]
         .iter()
         .enumerate()
         .map(|(index, &value)| {
@@ -378,7 +371,7 @@ fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
 /// 確かめてからペイロードを確保する（不正な巨大ファイルを先読みしない）。
 ///
 /// 通常ファイルだけを受け付け、固定名の symlink は拒否する（`open_regular`）。
-fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
+fn read_idx_file(path: &Path, ndim: u8) -> Result<IdxFile, IdxError> {
     let io = |source| IdxError::Io {
         path: path.to_path_buf(),
         source,
@@ -402,7 +395,8 @@ fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
         .take(header_len)
         .read_to_end(&mut buf)
         .map_err(io)?;
-    let expected = parse_idx_header(&buf, ndim)?.expected_len;
+    let header = parse_idx_header(&buf, ndim)?;
+    let expected = header.expected_len;
     if expected != len {
         return Err(IdxError::LengthMismatch {
             expected: Some(expected),
@@ -419,15 +413,15 @@ fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
             actual: buf.len() as u64,
         });
     }
-    Ok(buf)
+    Ok(IdxFile { header, bytes: buf })
 }
 
 /// 画像・ラベルの 1 組を読み、件数一致を検査して `Dataset` にする。
 fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, DynError> {
     // ラベルを先に検証し、画像ヘッダの件数と照合してから f32 展開（約 299 MiB）へ進む。
     let y = parse_idx_labels(&read_idx_file(&dir.join(labels), 1)?)?;
-    let image_bytes = read_idx_file(&dir.join(images), 3)?;
-    let n = parse_idx_header(&image_bytes, 3)?.count as usize;
+    let image_file = read_idx_file(&dir.join(images), 3)?;
+    let n = image_file.header.count as usize;
     if y.len() != n {
         return Err(IdxError::CountMismatch {
             images: n,
@@ -435,7 +429,7 @@ fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, Dyn
         }
         .into());
     }
-    let (_, data) = parse_idx_images(&image_bytes)?;
+    let data = parse_idx_images(&image_file);
     Ok(Dataset {
         x: Tensor::new(data, &[n, IMAGE_LEN])?,
         y: Tensor::new(y, &[n])?,
@@ -637,6 +631,31 @@ mod tests {
         }
     }
 
+    /// `read_idx_file` と同じ手順（ヘッダ検証 → 実長照合）で `IdxFile` を作る。
+    fn idx_file(bytes: &[u8], ndim: u8) -> Result<IdxFile, IdxError> {
+        let header = parse_idx_header(bytes, ndim)?;
+        let actual = bytes.len() as u64;
+        if header.expected_len != actual {
+            return Err(IdxError::LengthMismatch {
+                expected: Some(header.expected_len),
+                actual,
+            });
+        }
+        Ok(IdxFile {
+            header,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    fn images_of(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
+        let f = idx_file(bytes, 3)?;
+        Ok((f.header.count as usize, parse_idx_images(&f)))
+    }
+
+    fn labels_of(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
+        parse_idx_labels(&idx_file(bytes, 1)?)
+    }
+
     fn images_bytes(count: u32, rows: u32, cols: u32, body: usize) -> Vec<u8> {
         let mut v = vec![0, 0, 8, 3];
         for n in [count, rows, cols] {
@@ -657,15 +676,12 @@ mod tests {
     fn idx_parses_valid() {
         let mut img = images_bytes(3, 28, 28, 3 * IMAGE_LEN);
         img[16] = 0;
-        let (n, data) = parse_idx_images(&img).unwrap();
+        let (n, data) = images_of(&img).unwrap();
         assert_eq!(n, 3);
         assert_eq!(data.len(), 3 * IMAGE_LEN);
         assert_eq!(data[0], 0.0);
         assert_eq!(data[1], 1.0);
-        assert_eq!(
-            parse_idx_labels(&labels_bytes(&[0, 5, 9])).unwrap(),
-            vec![0, 5, 9]
-        );
+        assert_eq!(labels_of(&labels_bytes(&[0, 5, 9])).unwrap(), vec![0, 5, 9]);
     }
 
     #[test]
@@ -673,58 +689,52 @@ mod tests {
         let ok = images_bytes(2, 28, 28, 2 * IMAGE_LEN);
         let mut m = ok.clone();
         m[0] = 1;
-        assert!(matches!(
-            parse_idx_images(&m),
-            Err(IdxError::BadMagic { .. })
-        ));
+        assert!(matches!(images_of(&m), Err(IdxError::BadMagic { .. })));
         let mut m = ok.clone();
         m[2] = 9;
-        assert!(matches!(
-            parse_idx_images(&m),
-            Err(IdxError::BadMagic { .. })
-        ));
+        assert!(matches!(images_of(&m), Err(IdxError::BadMagic { .. })));
         // ラベルファイル（ndim=1）を画像として渡す。
         assert!(matches!(
-            parse_idx_images(&labels_bytes(&[1, 2])),
+            images_of(&labels_bytes(&[1, 2])),
             Err(IdxError::BadMagic { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&images_bytes(2, 27, 28, 2 * IMAGE_LEN)),
+            images_of(&images_bytes(2, 27, 28, 2 * IMAGE_LEN)),
             Err(IdxError::BadDims { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&images_bytes(0, 28, 28, 0)),
+            images_of(&images_bytes(0, 28, 28, 0)),
             Err(IdxError::BadCount { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&images_bytes(100_001, 28, 28, 0)),
+            images_of(&images_bytes(100_001, 28, 28, 0)),
             Err(IdxError::BadCount { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&ok[..ok.len() - 1]),
+            images_of(&ok[..ok.len() - 1]),
             Err(IdxError::LengthMismatch { .. })
         ));
         let mut long = ok.clone();
         long.push(0);
         assert!(matches!(
-            parse_idx_images(&long),
+            images_of(&long),
             Err(IdxError::LengthMismatch { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&ok[..10]),
+            images_of(&ok[..10]),
             Err(IdxError::LengthMismatch { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&[0, 0, 8]),
+            images_of(&[0, 0, 8]),
             Err(IdxError::BadMagic { .. })
         ));
         assert!(matches!(
-            parse_idx_images(&[0x1f, 0x8b, 8, 0, 0, 0]),
+            images_of(&[0x1f, 0x8b, 8, 0, 0, 0]),
             Err(IdxError::Gzipped)
         ));
         // 件数が大きくても長さ不一致で拒否され、確保しない。
         assert!(matches!(
-            parse_idx_images(&images_bytes(100_000, 28, 28, 10)),
+            images_of(&images_bytes(100_000, 28, 28, 10)),
             Err(IdxError::LengthMismatch { .. })
         ));
     }
@@ -732,7 +742,7 @@ mod tests {
     #[test]
     fn idx_rejects_bad_labels() {
         assert!(matches!(
-            parse_idx_labels(&labels_bytes(&[0, 10])),
+            labels_of(&labels_bytes(&[0, 10])),
             Err(IdxError::LabelOutOfRange {
                 index: 1,
                 value: 10
@@ -740,23 +750,20 @@ mod tests {
         ));
         let ok = labels_bytes(&[1, 2, 3]);
         assert!(matches!(
-            parse_idx_labels(&ok[..ok.len() - 1]),
+            labels_of(&ok[..ok.len() - 1]),
             Err(IdxError::LengthMismatch { .. })
         ));
         let mut long = ok.clone();
         long.push(0);
         assert!(matches!(
-            parse_idx_labels(&long),
+            labels_of(&long),
             Err(IdxError::LengthMismatch { .. })
         ));
         assert!(matches!(
-            parse_idx_labels(&images_bytes(1, 28, 28, IMAGE_LEN)),
+            labels_of(&images_bytes(1, 28, 28, IMAGE_LEN)),
             Err(IdxError::BadMagic { .. })
         ));
-        assert!(matches!(
-            parse_idx_labels(&[0x1f, 0x8b]),
-            Err(IdxError::Gzipped)
-        ));
+        assert!(matches!(labels_of(&[0x1f, 0x8b]), Err(IdxError::Gzipped)));
     }
 
     #[test]
@@ -837,7 +844,7 @@ mod tests {
         // 通常ファイルなら読める。
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, labels_bytes(&[0, 1, 2])).unwrap();
-        assert_eq!(read_idx_file(&link, 1).unwrap().len(), 8 + 3);
+        assert_eq!(read_idx_file(&link, 1).unwrap().bytes.len(), 8 + 3);
         // 利用者が渡すディレクトリ自体が symlink でも、直下が通常ファイルなら読める。
         let dir_link = outside.path().join("dirlink");
         std::os::unix::fs::symlink(d.path(), &dir_link).unwrap();
@@ -854,7 +861,10 @@ mod tests {
         std::fs::write(&p, &h).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(MAX_FILE_BYTES).unwrap();
-        assert_eq!(read_idx_file(&p, 3).unwrap().len() as u64, MAX_FILE_BYTES);
+        assert_eq!(
+            read_idx_file(&p, 3).unwrap().bytes.len() as u64,
+            MAX_FILE_BYTES
+        );
         // 件数が上限超過: ペイロードを読む前に BadCount。
         let q = d.path().join("over");
         let mut h = images_bytes(MAX_ITEMS as u32 + 1, 28, 28, 0);
