@@ -464,7 +464,7 @@ fn open_idx(path: &Path, ndim: u8) -> Result<OpenedIdx, IdxError> {
 
 impl OpenedIdx {
     /// 本体を読んで `IdxFile`（ヘッダを含む全バイト列）にする。
-    fn read_body(self, ndim: u8) -> Result<IdxFile, IdxError> {
+    fn read_body(self) -> Result<IdxFile, IdxError> {
         let Self {
             file,
             head,
@@ -479,7 +479,8 @@ impl OpenedIdx {
         // ヘッダは検証済みで、ハンドルの位置はその直後にある。読み取り中に伸びても期待長 + 1 で
         // 止め、超過を余分な末尾データとして拒否する。
         let mut buf = head;
-        let body_len = expected - idx_header_len(ndim);
+        // 本体長は検証済みの期待長と読み済みヘッダ長だけから決める（呼び出し側の ndim に依存しない）。
+        let body_len = expected.saturating_sub(buf.len() as u64);
         file.take(body_len + 1).read_to_end(&mut buf).map_err(io)?;
         if buf.len() as u64 != expected {
             return Err(IdxError::LengthMismatch {
@@ -498,7 +499,7 @@ fn idx_header_len(ndim: u8) -> u64 {
 
 /// `open_idx` と `read_body` を続けて行う（本体を読む前に追加の拒否が要らない小さなファイル用）。
 fn read_idx_file(path: &Path, ndim: u8) -> Result<IdxFile, IdxError> {
-    open_idx(path, ndim)?.read_body(ndim)
+    open_idx(path, ndim)?.read_body()
 }
 
 /// 画像・ラベルの 1 組を読み、件数一致を検査して `Dataset` にする。ファイルを読む境界として、
@@ -520,7 +521,7 @@ fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, Dyn
         }
         .into());
     }
-    let image_file = opened.read_body(3).map_err(|e| e.in_file(&images_path))?;
+    let image_file = opened.read_body().map_err(|e| e.in_file(&images_path))?;
     let data = parse_idx_images(&image_file);
     Ok(Dataset {
         x: Tensor::new(data, &[n, IMAGE_LEN])?,
@@ -981,6 +982,23 @@ mod tests {
         let o = open_idx(&p, 3).unwrap();
         assert_eq!(o.header.count, 2);
         assert_eq!(o.head.len(), 16);
+    }
+
+    #[test]
+    fn read_body_rejects_file_resized_after_open() {
+        let d = TempDirGuard::new("resize");
+        let want = 16 + 2 * IMAGE_LEN as u64;
+        for (name, new_len) in [("grow", want + 5), ("shrink", want - 5)] {
+            let p = d.path().join(name);
+            std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+            let o = open_idx(&p, 3).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(new_len).unwrap();
+            assert!(
+                matches!(o.read_body(), Err(IdxError::LengthMismatch { .. })),
+                "{name}"
+            );
+        }
     }
 
     #[test]
