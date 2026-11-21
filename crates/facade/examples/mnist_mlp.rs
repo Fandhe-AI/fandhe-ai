@@ -256,36 +256,68 @@ fn check_magic(bytes: &[u8], ndim: u8) -> Result<u64, IdxError> {
     Ok(count)
 }
 
-/// 画像ファイル（3 次元）を `(件数, [0,1] 正規化した画素)` へ解析する。
-fn parse_idx_images(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
-    let count = check_magic(bytes, 3)?;
+/// 検証済みの IDX ヘッダ。件数と期待ファイル長をここで一度だけ確定し、読み込み前の長さ照合・
+/// 読み込み後の変換・画像とラベルの件数照合が同じ値を使う（判定の分岐を防ぐ）。
+struct IdxHeader {
+    count: u64,
+    expected_len: u64,
+}
+
+/// ヘッダ（画像 16 バイト・ラベル 8 バイト）を検証して件数と期待ファイル長を返す。
+/// magic・件数・次元の検証と、期待長の checked 演算による算出はここだけで行う。
+/// ペイロード確保前の長さ照合（`read_idx_file`）と解析（`parse_idx_*`）の双方から呼ばれる。
+fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
+    let count = check_magic(bytes, ndim)?;
     let short = || IdxError::LengthMismatch {
         expected: None,
         actual: bytes.len() as u64,
     };
-    let rows = be_u32(bytes, 8).ok_or_else(short)?;
-    let cols = be_u32(bytes, 12).ok_or_else(short)?;
-    if rows != IMAGE_SIDE || cols != IMAGE_SIDE {
-        return Err(IdxError::BadDims { rows, cols });
-    }
-    let expected = count
-        .checked_mul(IMAGE_LEN as u64)
-        .and_then(|n| n.checked_add(16));
+    let (item_len, header_len) = if ndim == 3 {
+        let rows = be_u32(bytes, 8).ok_or_else(short)?;
+        let cols = be_u32(bytes, 12).ok_or_else(short)?;
+        if rows != IMAGE_SIDE || cols != IMAGE_SIDE {
+            return Err(IdxError::BadDims { rows, cols });
+        }
+        (IMAGE_LEN as u64, 16)
+    } else {
+        (1, 8)
+    };
+    let expected_len = count
+        .checked_mul(item_len)
+        .and_then(|n| n.checked_add(header_len))
+        .ok_or(IdxError::LengthMismatch {
+            expected: None,
+            actual: bytes.len() as u64,
+        })?;
+    Ok(IdxHeader {
+        count,
+        expected_len,
+    })
+}
+
+/// 画像ファイル（3 次元）を `(件数, [0,1] 正規化した画素)` へ解析する。
+fn parse_idx_images(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
+    let header = parse_idx_header(bytes, 3)?;
     let actual = bytes.len() as u64;
-    if expected != Some(actual) {
-        return Err(IdxError::LengthMismatch { expected, actual });
+    if header.expected_len != actual {
+        return Err(IdxError::LengthMismatch {
+            expected: Some(header.expected_len),
+            actual,
+        });
     }
     let data = bytes[16..].iter().map(|&p| f32::from(p) / 255.0).collect();
-    Ok((count as usize, data))
+    Ok((header.count as usize, data))
 }
 
 /// ラベルファイル（1 次元）を解析する。値は 0..=9 に限る。
 fn parse_idx_labels(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
-    let count = check_magic(bytes, 1)?;
-    let expected = count.checked_add(8);
+    let header = parse_idx_header(bytes, 1)?;
     let actual = bytes.len() as u64;
-    if expected != Some(actual) {
-        return Err(IdxError::LengthMismatch { expected, actual });
+    if header.expected_len != actual {
+        return Err(IdxError::LengthMismatch {
+            expected: Some(header.expected_len),
+            actual,
+        });
     }
     bytes[8..]
         .iter()
@@ -300,33 +332,16 @@ fn parse_idx_labels(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
         .collect()
 }
 
-/// ヘッダ（画像 16 バイト・ラベル 8 バイト）から期待ファイル長を求める。
-/// 件数と次元の検証もここで行い、ペイロード確保前の長さ照合に使う。
-fn idx_expected_len(header: &[u8], ndim: u8) -> Result<u64, IdxError> {
-    let count = check_magic(header, ndim)?;
-    let short = || IdxError::LengthMismatch {
-        expected: None,
-        actual: header.len() as u64,
-    };
-    if ndim == 3 {
-        let rows = be_u32(header, 8).ok_or_else(short)?;
-        let cols = be_u32(header, 12).ok_or_else(short)?;
-        if rows != IMAGE_SIDE || cols != IMAGE_SIDE {
-            return Err(IdxError::BadDims { rows, cols });
-        }
-        Ok(count * IMAGE_LEN as u64 + 16)
-    } else {
-        Ok(count + 8)
-    }
-}
-
 /// 固定名の IDX エントリを、symlink でない通常ファイルに限って開く（`libc` は使わず std だけで行う）。
 ///
 /// - `symlink_metadata`（リンクをたどらない）で事前に種別を確かめ、symlink は `Symlink` で拒否する。
 ///   固定名のエントリがディレクトリ外のファイルを指す脱出を防ぐ。FIFO などで `open` が
 ///   書き手待ちになるのも、`open` の前の種別確認で避ける。
-/// - unix では開いたハンドルの (dev, ino) を事前の `symlink_metadata` と突き合わせ、確認と
-///   `open` の間の差し替えを拒否する。非 unix では事前確認のみ（std に同等の識別子がないため）。
+/// - unix では開いたハンドルの (dev, ino) を事前の `symlink_metadata` と突き合わせ、`open` が
+///   返したハンドルが事前確認と別のファイルなら拒否する。`open` 自体がブロックする差し替え
+///   （確認後に FIFO へ置き換える等）は防がない（`O_NONBLOCK` 等は `libc` が要り依存承認の対象外）。
+///   ディレクトリは README が示す信頼済みの場所である前提で、この検査は多層防御に留まる。
+///   非 unix では事前確認のみ（std に同等の識別子がないため）。
 /// - 利用者が引数で渡したディレクトリ自体が symlink であることは拒否しない（利用者が明示した場所）。
 ///   拒否するのはその直下の固定名エントリだけである。
 fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
@@ -387,7 +402,7 @@ fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
         .take(header_len)
         .read_to_end(&mut buf)
         .map_err(io)?;
-    let expected = idx_expected_len(&buf, ndim)?;
+    let expected = parse_idx_header(&buf, ndim)?.expected_len;
     if expected != len {
         return Err(IdxError::LengthMismatch {
             expected: Some(expected),
@@ -412,7 +427,7 @@ fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, Dyn
     // ラベルを先に検証し、画像ヘッダの件数と照合してから f32 展開（約 299 MiB）へ進む。
     let y = parse_idx_labels(&read_idx_file(&dir.join(labels), 1)?)?;
     let image_bytes = read_idx_file(&dir.join(images), 3)?;
-    let n = check_magic(&image_bytes, 3)? as usize;
+    let n = parse_idx_header(&image_bytes, 3)?.count as usize;
     if y.len() != n {
         return Err(IdxError::CountMismatch {
             images: n,
@@ -522,7 +537,19 @@ fn check_result(r: &Report) -> Result<(), DynError> {
     Ok(())
 }
 
-fn main() -> Result<(), DynError> {
+/// 失敗は `Display`（`IdxError` の gunzip 案内等）を標準エラーへ出し、終了コード 1 にする。
+/// `Result` を返す `main` は `Debug` 形式で出すため、利用者向けメッセージが届かない。
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("エラー: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), DynError> {
     let source = parse_args(std::env::args_os().skip(1))?;
     fandhe_ai::manual_seed(SEED_GLOBAL);
     let (train, test, kind) = match source {
