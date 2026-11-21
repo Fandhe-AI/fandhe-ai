@@ -258,6 +258,7 @@ impl std::error::Error for IdxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InFile { source, .. } => Some(source.as_ref()),
+            Self::Io { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -307,7 +308,7 @@ struct IdxHeader {
 
 /// ヘッダ（画像 16 バイト・ラベル 8 バイト）を検証して件数と期待ファイル長を返す。
 /// magic・件数・次元の検証と、期待長の checked 演算による算出はここだけで行う。
-/// `read_idx_file` がペイロード確保前に 1 回だけ呼び、結果を `IdxFile` に格納する。
+/// `open_idx` が本体を読む前に 1 回だけ呼び、結果を `OpenedIdx` 経由で `IdxFile` に格納する。
 /// `parse_idx_images`／`parse_idx_labels` はヘッダを再解析せず、その検証済みデータを変換する。
 fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
     let count = check_magic(bytes, ndim)?;
@@ -338,14 +339,13 @@ fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
     })
 }
 
-/// 検証済みヘッダと、そのヘッダの期待長に一致したバイト列の組。
-/// `read_idx_file` だけが作り、以降の件数照合・変換が同じ検証結果を共有する。
+/// 検証済みヘッダの期待長に一致したバイト列（ヘッダを含む全体）。件数は同じヘッダ由来の
+/// `OpenedIdx::header` を使う。`OpenedIdx::read_body` だけが作る。
 struct IdxFile {
-    header: IdxHeader,
     bytes: Vec<u8>,
 }
 
-/// 画像ファイル（3 次元）の画素を [0,1] へ正規化して変換する。長さは `read_idx_file` が検証済み。
+/// 画像ファイル（3 次元）の画素を [0,1] へ正規化して変換する。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
 fn parse_idx_images(file: &IdxFile) -> Vec<f32> {
     file.bytes[16..]
         .iter()
@@ -353,7 +353,7 @@ fn parse_idx_images(file: &IdxFile) -> Vec<f32> {
         .collect()
 }
 
-/// ラベルファイル（1 次元）を変換する。値は 0..=9 に限る。長さは `read_idx_file` が検証済み。
+/// ラベルファイル（1 次元）を変換する。値は 0..=9 に限る。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
 fn parse_idx_labels(file: &IdxFile) -> Result<Vec<i32>, IdxError> {
     file.bytes[8..]
         .iter()
@@ -410,66 +410,107 @@ fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
     Ok(file)
 }
 
-/// IDX ファイルを読み、検証済みの `IdxFile` を返す。固定長ヘッダを先に読んで `parse_idx_header` で
-/// 期待長を算出し、実ファイル長と一致を確かめてからペイロードを確保する（不正な巨大ファイルを先読みしない）。
-/// 検証エラーにパスは付けない（`load_idx_split` が `InFile` で付与する）。
-///
+/// ヘッダとファイル長の検証を終え、本体（ペイロード）をまだ読んでいない IDX ファイル。
+/// 同じ open 済みハンドルで本体を読むため、検証後の差し替えを受けない。
+struct OpenedIdx {
+    file: std::fs::File,
+    /// 検証済みの先頭ヘッダのバイト列（本体の前に連結する）。
+    head: Vec<u8>,
+    header: IdxHeader,
+    path: PathBuf,
+}
+
+/// IDX ファイルを開き、固定長ヘッダを `parse_idx_header` で検証して実ファイル長との一致まで確かめる。
+/// 本体は読まない。呼び出し側（`load_idx_split`）は件数照合など安く判定できる拒否を済ませてから
+/// `OpenedIdx::read_body` で本体を読む（不正な巨大ファイルを先読みしない）。
 /// 通常ファイルだけを受け付け、固定名の symlink は拒否する（`open_regular`）。
-fn read_idx_file(path: &Path, ndim: u8) -> Result<IdxFile, IdxError> {
+/// 検証エラーにパスは付けない（`load_idx_split` が `InFile` で付与する）。
+fn open_idx(path: &Path, ndim: u8) -> Result<OpenedIdx, IdxError> {
     let io = |source| IdxError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let not_regular = || IdxError::NotRegularFile {
-        path: path.to_path_buf(),
-    };
     let file = open_regular(path)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
-        return Err(not_regular());
+        return Err(IdxError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
     }
     let len = meta.len();
     if len > MAX_FILE_BYTES {
         return Err(IdxError::TooLarge { len });
     }
-    let header_len: u64 = if ndim == 3 { 16 } else { 8 };
-    let mut buf = Vec::new();
     let mut file = file;
+    let mut head = Vec::new();
     (&mut file)
-        .take(header_len)
-        .read_to_end(&mut buf)
+        .take(idx_header_len(ndim))
+        .read_to_end(&mut head)
         .map_err(io)?;
-    let header = parse_idx_header(&buf, ndim)?;
-    let expected = header.expected_len;
-    if expected != len {
+    let header = parse_idx_header(&head, ndim)?;
+    if header.expected_len != len {
         return Err(IdxError::LengthMismatch {
-            expected: Some(expected),
+            expected: Some(header.expected_len),
             actual: len,
         });
     }
-    // 読み取り中に伸びても期待長 + 1 で止め、超過を余分な末尾データとして拒否する。
-    file.take(expected - header_len + 1)
-        .read_to_end(&mut buf)
-        .map_err(io)?;
-    if buf.len() as u64 != expected {
-        return Err(IdxError::LengthMismatch {
-            expected: Some(expected),
-            actual: buf.len() as u64,
-        });
+    Ok(OpenedIdx {
+        file,
+        head,
+        header,
+        path: path.to_path_buf(),
+    })
+}
+
+impl OpenedIdx {
+    /// 本体を読んで `IdxFile`（ヘッダを含む全バイト列）にする。
+    fn read_body(self, ndim: u8) -> Result<IdxFile, IdxError> {
+        let Self {
+            file,
+            head,
+            header,
+            path,
+        } = self;
+        let io = |source| IdxError::Io {
+            path: path.clone(),
+            source,
+        };
+        let expected = header.expected_len;
+        // ヘッダは検証済みで、ハンドルの位置はその直後にある。読み取り中に伸びても期待長 + 1 で
+        // 止め、超過を余分な末尾データとして拒否する。
+        let mut buf = head;
+        let body_len = expected - idx_header_len(ndim);
+        file.take(body_len + 1).read_to_end(&mut buf).map_err(io)?;
+        if buf.len() as u64 != expected {
+            return Err(IdxError::LengthMismatch {
+                expected: Some(expected),
+                actual: buf.len() as u64,
+            });
+        }
+        Ok(IdxFile { bytes: buf })
     }
-    Ok(IdxFile { header, bytes: buf })
+}
+
+/// IDX ヘッダの固定長（画像 16 バイト・ラベル 8 バイト）。
+fn idx_header_len(ndim: u8) -> u64 {
+    if ndim == 3 { 16 } else { 8 }
+}
+
+/// `open_idx` と `read_body` を続けて行う（本体を読む前に追加の拒否が要らない小さなファイル用）。
+fn read_idx_file(path: &Path, ndim: u8) -> Result<IdxFile, IdxError> {
+    open_idx(path, ndim)?.read_body(ndim)
 }
 
 /// 画像・ラベルの 1 組を読み、件数一致を検査して `Dataset` にする。ファイルを読む境界として、
-/// 検証エラーへ対象パスを付与する。
+/// 検証エラーへ対象パスを付与する。ラベル（小さい）を先に読み、画像は本体を読む前のヘッダ段階で
+/// 件数を照合してから本体を読む（不一致なら最大約 75 MiB の読み込みと f32 展開へ進まない）。
 fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, DynError> {
-    // ラベルを先に検証し、画像ヘッダの件数と照合してから f32 展開（約 299 MiB）へ進む。
     let labels_path = dir.join(labels);
     let images_path = dir.join(images);
     let y = parse_idx_labels(&read_idx_file(&labels_path, 1).map_err(|e| e.in_file(&labels_path))?)
         .map_err(|e| e.in_file(&labels_path))?;
-    let image_file = read_idx_file(&images_path, 3).map_err(|e| e.in_file(&images_path))?;
-    let n = image_file.header.count as usize;
+    let opened = open_idx(&images_path, 3).map_err(|e| e.in_file(&images_path))?;
+    let n = opened.header.count as usize;
     if y.len() != n {
         return Err(IdxError::CountMismatch {
             images_path,
@@ -479,6 +520,7 @@ fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, Dyn
         }
         .into());
     }
+    let image_file = opened.read_body(3).map_err(|e| e.in_file(&images_path))?;
     let data = parse_idx_images(&image_file);
     Ok(Dataset {
         x: Tensor::new(data, &[n, IMAGE_LEN])?,
@@ -700,14 +742,16 @@ mod tests {
             });
         }
         Ok(IdxFile {
-            header,
             bytes: bytes.to_vec(),
         })
     }
 
     fn images_of(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
         let f = idx_file(bytes, 3)?;
-        Ok((f.header.count as usize, parse_idx_images(&f)))
+        Ok((
+            parse_idx_header(bytes, 3)?.count as usize,
+            parse_idx_images(&f),
+        ))
     }
 
     fn labels_of(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
@@ -930,18 +974,29 @@ mod tests {
     }
 
     #[test]
+    fn open_idx_validates_without_reading_body() {
+        let d = TempDirGuard::new("open");
+        let p = d.path().join("img");
+        std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+        let o = open_idx(&p, 3).unwrap();
+        assert_eq!(o.header.count, 2);
+        assert_eq!(o.head.len(), 16);
+    }
+
+    #[test]
     fn read_idx_file_checks_header_before_payload() {
         let d = TempDirGuard::new("hdr");
-        // 最大件数ちょうど: 上限内で実読み込み経路を通る（疎ファイルで作る）。
-        let p = d.path().join("max");
-        let mut h = images_bytes(MAX_ITEMS as u32, 28, 28, 0);
-        h.truncate(16);
-        std::fs::write(&p, &h).unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-        f.set_len(MAX_FILE_BYTES).unwrap();
+        // 最大件数ちょうど: 期待長の算出はヘッダ単体で確かめる（最大サイズの実体は確保しない）。
+        let h = images_bytes(MAX_ITEMS as u32, 28, 28, 0);
         assert_eq!(
-            read_idx_file(&p, 3).unwrap().bytes.len() as u64,
+            parse_idx_header(&h[..16], 3).unwrap().expected_len,
             MAX_FILE_BYTES
+        );
+        let p = d.path().join("small");
+        std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+        assert_eq!(
+            read_idx_file(&p, 3).unwrap().bytes.len(),
+            16 + 2 * IMAGE_LEN
         );
         // 件数が上限超過: ペイロードを読む前に BadCount。
         let q = d.path().join("over");
