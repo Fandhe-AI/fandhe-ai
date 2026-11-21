@@ -143,7 +143,7 @@
 
 ### 7.6 互換への影響
 
-- 公開面の区分は各案の節（§3.3・§4.3・§5.3）を正とする（推奨案はすべて「追加のみ」）
+- 公開面の区分は各案の節（§3.3・§4.3・§5.3）を正とする（推奨案は §10.3 の案 B〔DeviceParamStore。doc とテストだけ〕を除き「追加のみ」。案 B は「該当なし」）
 - 区分の考え方: `docs/api-compat-0.14.0-decision.md` §12.2 (c) に従い、区分は公開名の増減で決め、挙動の変化は区分を付けず別に記録する。下の一覧が、承認対象（論点 7 を含む）であり、移行ノート `docs/migration/0.16.0.md`（「挙動のみの変更」欄）に載せる事項を定義する唯一の場所である
 - 挙動の変化の一覧（区分は付けず、承認対象・移行ノートの記載事項。案 A 採用時、`{:?}` の変化は常に載せ、`==` の変化は論点 7 の結論が「含める」のときだけ載せる。型の derive／impl は `crates/facade/src/compat/training.rs` の現行定義で確かめた。変わらないものは書かない）
   - `History`（§5.3 案 A。現行の derive は `Debug`・`Clone`・`PartialEq` で、`Default`・serde 系・手書きの trait impl はない）
@@ -197,7 +197,7 @@
 | 案 | 内容 | 利点 | 欠点・影響 |
 |----|------|------|-----------|
 | A | facade 独自の newtype `DeviceParamStore` を置く。`pub(crate)` で autodiff 型を包み、`&fandhe_ai::Tape` を受ける inherent メソッドを持つ。既存の `Tape::*_device_param_store*` は維持 | E0308 自体が消え受入基準 3 を字義どおり満たす（`Tape`・`ResidentTensor` の newtype と同じ先例） | 型の同一性が変わる。`&Tape` を取らない 4 メソッドと `Debug` の再委譲が要り、`Send`／`Sync` の維持確認も要る（未実測）。内部型と混用する facade 内テストの書き換えが要る。api-compat §8 では破壊的 |
-| B（推奨） | 型とシグネチャは変えず、rustdoc とプローブで補う。autodiff 側の `DeviceParamStore` の型 doc に「facade（`fandhe_ai`）からの呼び方」節（§10.1 の対応表）を置き、`&Tape` を取る各メソッドの doc に「この `Tape` は内部クレートの型で `fandhe_ai::Tape` とは別。facade からは `fandhe_ai::Tape::…` を使う」と書く | 追加のみ。型の同一性を保つ。再エクスポートは inline 表示されるため docs.rs の fandhe-ai にも出る見込み（未実測。#4354 で `cargo doc` で確認） | 公開シグネチャ上の `&Tape` は残る（受入基準 3 は字義どおりには満たせない。§10.3） |
+| B（推奨） | 型とシグネチャは変えず、rustdoc とプローブで補う。autodiff 側の `DeviceParamStore` の型 doc に「facade（`fandhe_ai`）からの呼び方」節（§10.1 の対応表）を置き、`&Tape` を取る各メソッドの doc に「この `Tape` は内部クレートの型で `fandhe_ai::Tape` とは別」と書いたうえで、案内先は §10.1 の分類に従いメソッドごとに指定する（一律に `fandhe_ai::Tape::…` とは書かない）。1 対 1 の委譲があるものは対応する `Tape::*`、`read_train_step_loss` は `ResidentLoss::read`、`new` は `Sequential::init_device_param_store*`、`Sequential` 経由の間接入口だけのものはその `Sequential` のメソッド、入口がないもの（論点 10）は「facade では未サポート」と書く | 該当なし（doc とテストだけ。api-compat §12.2 (c) に従い公開名は増減しない。§10.3）。型の同一性を保つ。再エクスポートは inline 表示されるため docs.rs の fandhe-ai にも出る見込み（未実測。#4354 で `cargo doc` で確認） | 公開シグネチャ上の `&Tape` は残る（受入基準 3 は字義どおりには満たせない。§10.3） |
 | C | autodiff の `tape` 引数を、facade が実装できる公開 trait でジェネリック化 | 型は 1 つのまま | 不採用。内部 trait が公開シグネチャに残り受入基準 3 に逆行する。crate をまたぐと seal できない。既存シグネチャの変更（関数ポインタへの強制・型推論）になる |
 | D | 同名メソッドの拡張 trait | なし | 不成立（§10.1） |
 | E | `fandhe_ai::Tape` に `Deref<Target = 内部 Tape>` を実装 | 型が通る | 不採用。内部 `Tape` の全メソッドが facade の型から到達可能になり、REQ-12 の newtype の目的を壊す |
@@ -211,7 +211,7 @@
 - `api_surface.rs`（案 B）
   - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を関数ポインタへ強制する。`fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` の型例は optimizer の step 系にのみ当てはまり、ほかの委譲は個別の引数・戻り値シグネチャを固定する（例: `backward_device_param_store` は `&Var<'_>` と `&DeviceParamStore` を取り、`sync_device_param_store_to_host` は `&DeviceParamStore` のみを取る。実際の型は #4354 で実装から確認して委譲ごとに書く）
   - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape`（別名経由を含む）が現れないことをソース走査で固定する。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
-  - rustdoc の doctest で正しい呼び方を示す（CPU）。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期後の重みが初期値と異なることを assert する
+  - rustdoc の doctest で正しい呼び方を示す（CPU）。実行可能な例は facade 側（`Sequential::init_device_param_store` など facade 自身が定義する公開入口の rustdoc）に置く。autodiff は facade に依存しないため、autodiff 側の型 doc に書いた例は autodiff 側でコンパイルされ `fandhe_ai::Tape` を使えない。autodiff 側の型 doc は文章で案内し、facade 側の例へのリンクだけを置く。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期後の重みが初期値と異なることを assert する
 
 ## 11. #4355 `OnnxModel` の入出力名
 
