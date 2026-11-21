@@ -185,7 +185,14 @@
 - `&Tape` を取るメソッドと facade 側の入口の対応
   - 1 対 1 の委譲がある（`impl Tape`）: `step`→`Tape::step_device_param_store`、`step_adam`／`step_adamw`／`step_rmsprop`／`step_adagrad`／`step_lamb`→`Tape::step_device_param_store_*`、`step_amp`／`step_adam_amp`／`step_adamw_amp`→`Tape::step_device_param_store_*_amp`、`backward`→`Tape::backward_device_param_store`、`sync_to_host`→`Tape::sync_device_param_store_to_host`、`resident_grads_to_host`／`param_grads_to_host`→同名の `Tape::*`、`upload_resident_input`→`Tape::upload_resident`、`wait_device`→`Tape::wait_device_param_store`、`read_train_step_loss`→`ResidentLoss::read`
   - `Sequential` 経由の間接入口だけがある: `new`（`Sequential::init_device_param_store*`）、`register_resident_params`・`snapshot_resident_params`・`linear_forward_with_activation`・`predict_device_chain*`・`validate_train_step_device_chain`・`download_resident_input`・`record_host_train_step_loss`・`train_step_device_chain`
-    - 上の対応は 2 種類に分かれる。利用者が単独で呼べる公開入口は `new`（`Sequential::init_device_param_store*`）・`register_resident_params`・`snapshot_resident_params`・`linear_forward_with_activation`・`predict_device_chain*`・`train_step_device_chain`。一方 `download_resident_input`・`record_host_train_step_loss`・`validate_train_step_device_chain` は `Sequential::train_step_resident` などの学習ステップ内部で使われる処理（内部フォールバック・事前検証）で、公開メソッドはステップ全体を実行するため、任意の常駐入力をホストへ戻す・呼び出し側が計算した loss を記録する・事前検証だけを行う代替入口にはならない。これら 3 つを単独では呼べない旨を rustdoc に明記し、一連の学習処理が欲しい利用者には `train_step_resident` を案内する。rustdoc の案内先がこの分類（単独で呼べる入口と、学習ステップ内部の処理）と矛盾しないことを #4354 で確認する
+    - 上の対応は「モデル全体の操作を提供する公開メソッド」と「それが内部で消費するストア操作」に分かれる。いずれのストア操作も facade からは単独で呼べる入口ではない（単独入口はない）。rustdoc の案内先は、ストア操作名ではなく次の公開メソッド名と、そのメソッドが行うモデル全体の操作で書く
+      - `new` → `Sequential::init_device_param_store`／`init_device_param_store_with_param_groups`（store の構築そのもの）
+      - `register_resident_params`（forward 用の常駐葉の登録。pending 状態へ入る）→ `Sequential::forward_resident`（登録した葉を内部で消費してモデル全体の forward を行う）
+      - `snapshot_resident_params`（読み取り専用の葉の取得）→ `Sequential::predict_resident`・`predict_resident_input`・`train_step_resident`（取得したスナップショットを内部で消費する推論・学習ステップ）
+      - `linear_forward_with_activation` → 公開メソッドではなく private の `forward_from_flat_leaves` が層構成から引数を決めて呼ぶ。利用者の入口は `Sequential::forward_resident`・`predict_resident`・`predict_resident_input`
+      - `predict_device_chain*` → `Sequential::predict_resident`・`predict_resident_input`（入力のアップロードと出力のダウンロードを含む推論全体）
+      - `train_step_device_chain`・`validate_train_step_device_chain`・`download_resident_input`・`record_host_train_step_loss` → `Sequential::train_step_resident`（事前検証・内部フォールバック・loss 記録を含む学習ステップ全体）。任意の常駐入力をホストへ戻す・呼び出し側が計算した loss を記録する・事前検証だけを行う代替入口にはならない
+      - 上記の単独呼び出しができない旨（ストア操作の単独入口はない）を rustdoc に明記する。rustdoc の案内先がこの対応と矛盾しないことを #4354 で確認する
   - facade の入口がない: `register_resident_leaves`・`snapshot_resident_leaves`・`linear_forward`（facade の `src`／`tests` に呼び出しがないことを grep で確認した）
 - `&Tape` を取らない `device`・`len`・`is_empty`・`abandon_pending_forward` は facade から直接呼べる。`Debug` を derive している。`Send`／`Sync` は未実測（#4354 で確認）
 - 同名メソッドの拡張 trait は成立しない。`store.step_adam(&tape, …)` は inherent メソッドが先に解決されるため、E0308 は消えない
@@ -212,7 +219,7 @@
 - `api_surface.rs`（案 B）
   - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を関数ポインタへ強制する。`fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` の型例は optimizer の step 系にのみ当てはまり、ほかの委譲は個別の引数・戻り値シグネチャを固定する（例: `backward_device_param_store` は `&Var<'_>` と `&DeviceParamStore` を取り、`sync_device_param_store_to_host` は `&DeviceParamStore` のみを取る。実際の型は #4354 で実装から確認して委譲ごとに書く）
   - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape`（別名経由を含む）が現れないことをソース走査で固定する。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
-  - rustdoc の doctest で正しい呼び方を示す（CPU）。実行可能な例は facade 側（`Sequential::init_device_param_store` など facade 自身が定義する公開入口の rustdoc）に置く。autodiff は facade に依存しないため、autodiff 側の型 doc に書いた例は autodiff 側でコンパイルされ `fandhe_ai::Tape` を使えない。autodiff 側の型 doc は文章で案内し、facade 側の例へのリンクだけを置く。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期で取得した重みの個数・形状・値を、同じ既知の入力から独立に（ストアや委譲を経由せず手計算または別実装で）求めた Adam 1 ステップ後の期待値と比較して assert する（初期値と異なるだけの検査では、同期が固定テンソルや空の `Vec` を返しても通るため使わない）
+  - rustdoc の doctest で正しい呼び方を示す（CPU）。実行可能な例は facade 側（`Sequential::init_device_param_store` など facade 自身が定義する公開入口の rustdoc）に置く。autodiff は facade に依存しないため、autodiff 側の型 doc に書いた例は autodiff 側でコンパイルされ `fandhe_ai::Tape` を使えない。autodiff 側の型 doc は文章で案内し、facade 側の例へのリンクだけを置く。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期で取得した重みの個数・形状・値を、同じ既知の入力から独立に（ストアや委譲を経由せず手計算または別実装で）求めた期待値と比較して assert する。固定値を返す同期を検出するため、同じストアについて更新前（初期値の同期）と Adam 1 ステップ後の両方の同期結果を、それぞれ独立に求めた期待値と比較する（更新前と更新後で期待値が異なること、および更新後の値が入力に依存することを示すため、期待値の異なる入力をもう 1 組使った例も添える。初期値と異なるだけの検査や、1 組の入力の更新後の結果だけの比較では、同期が固定テンソルや空の `Vec` を返しても通るため使わない）
 
 ## 11. #4355 `OnnxModel` の入出力名
 
@@ -265,7 +272,7 @@
 
 | 受け入れ基準 | テスト | 区分 |
 |--------------|--------|------|
-| #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出し、別名 `use` 経由も検出する）。doctest で、同期で取得した重みの個数・形状・値を既知の入力から独立に求めた Adam 更新後の期待値と比較する（固定テンソル・空の `Vec`・何もしない委譲のいずれでも落ちる） | CI |
+| #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出し、別名 `use` 経由も検出する）。doctest で、同期で取得した重みの個数・形状・値を、更新前と更新後の両方で、また期待値の異なる入力 2 組で、既知の入力から独立に求めた期待値と比較する（固定テンソル・空の `Vec`・何もしない委譲のいずれでも落ちる） | CI |
 | #4355 名前の取得 | `from_sequential` のモデルで `input_names() == ["input"]`・`output_names() == ["output"]`（期待値は export の既知の名前から独立に置く）。`crates/onnx-interop/tests/fixtures/` の既存 ONNX で、名前が fixture の manifest か生成スクリプトに記録された名前と一致すること（記録がなければ独立した手段で得た期待値を #4355 が置く）。返した名前だけで feed を組んだ `run` が成功し、戻り値のキー集合が `output_names()` と一致すること（空を返す実装や順序を逆にする実装で落ちる）。initializer と同名のグラフ入力を持つモデルで、その名前が facade の `OnnxModel::input_names` に含まれず宣言順が保たれること（onnx-interop 単体テストでは facade のメソッドを検証できないため、既存 fixture がなければ該当のテスト用 ONNX を生成または追加し、facade 側のテストで読み込んで確認する）（全入力を返す実装で落ちる）。複数の入力・出力を持つモデルで宣言順どおりであること | CI |
 
 ### 12.5 数値契約
