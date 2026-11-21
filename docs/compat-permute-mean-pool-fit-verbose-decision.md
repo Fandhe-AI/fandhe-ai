@@ -1,0 +1,167 @@
+# 軸入れ替え層・系列方向の平均プーリング・`fit` の進捗表示の公開形（設計判断記録）
+
+イシュー #4400（親ツリー #4399・phase:4）の設計記録である。書式は `docs/decision-record-template.md` に従う。本書はコードを変えない設計のみの記録である。
+
+## 位置づけ・承認根拠・境界・推奨
+
+- **位置づけ**: 2026-11-21 のハンズオン検証（crates.io の `fandhe-ai =0.15.0`・facade の公開面のみで MNIST・Transformer を構成）で見つかった 3 件の不足の公開形を決める。流れは 設計 #4400 → 所有者承認 #4401（owner:human）→ 実装 #4402（#4403・#4404）・#4405（#4406・#4407）・#4408
+  1. `[B,T,D] → [B,D]` の系列平均に使える層がない（`add_global_pool`・`add_adaptive_avg_pool1d` は channels-first の `[N,C,L]` を仮定して最後の軸を潰すため、`[B,T,D]` では D が潰れる）
+  2. 軸を入れ替える層（permute／transpose）が `Sequential::add_*` にない
+  3. `fit` に進捗表示がなく `LambdaCallback` で自作するしかない
+- **承認根拠**: **なし。未承認（#4401 待ち）**。本書は承認の根拠にならない。承認後に `docs/compat-api-scope.md` §5 の手続きで適用記録を残す
+- **別ファイルとした理由**: 同じハンズオン由来の `docs/facade-handson-usability-decision.md`（親 #4347・承認 #4350）は別ツリー・別承認で、本書の base には存在しない。追記先にせず新設した。#4352 が `FitConfig` に `Default` を入れる場合の相互作用は §13 に書く
+- **境界**: 公開名の追加のみ。tolerance・baseline・ガードレール閾値・依存・`docs/spec`・CI は変えない。新しい Op・カーネルは作らない
+- **推奨（要約）**: 公開形は 5 つ。`Sequential::add_permute`・`add_transpose`・`add_mean`、`compat::Verbosity`、`FitConfig::verbose`。ONNX export は permute／transpose のみ実装、mean は対象外。進捗は既定 `Silent`・出力先 stderr
+
+## 調査で確定した事実（origin/main = `dff68772e`）
+
+- **既存の部品**: `fandhe_ai::Var` は autodiff の `Var` の再エクスポートで、`Var::permute(&[usize])`・`Var::transpose(dim0, dim1)`・`Var::mean(Option<usize>)`・`Var::mean_dims(&[usize], keepdim)` が公開済み。`Op::Permute`／`Op::Transpose`／`Op::Mean` と VJP も既存で、新しい Op は要らない
+- **`Sequential` の層**: autodiff の `nn::*` 型を `Box<dyn Module>` で積み、構成を `LayerSpec`（`pub(super)`）へ記録する。パラメータを持たない層の先例は `Flatten`・`Unflatten`・`Identity`・`ChannelShuffle`・`GlobalPool`。`is_pooling()` が `true` の層は常駐経路で fail-closed に拒否される。配列引数の先例は `Vec<usize>`（`add_unflatten`・`add_upsample`）
+- **`FunctionalBuilder`** は `apply(block: Sequential, ..)` で `Sequential` を部品に使う。新しい `add_*` は Functional からそのまま使え、層ごとのミラーは要らない。保存も `spec_kind` を共有する（`docs/compat-new-layers-io-export-decision.md` §10 R10）
+- **model_io**: `FORMAT_VERSION = 2`、`MAX_OBJECT_KEYS = 16`（`crates/facade/src/compat/model_io.rs`）。Unflatten は `size_len` と `size_0..size_7` で 1..=8 軸を持ち、上限超えは保存時に `UnsupportedModel`。文字列 `"mean"` は `EmbeddingBagMode` の wire 値として既に使われるが、kind とは別の名前空間で衝突しない
+- **ONNX export**: `export_nn::graph_from_layers` は autodiff `Module` の `as_*` フックで層を判別し、対応は 7 種（Linear・ReLU・Softmax・LayerNorm・GELU・Conv2d・Sigmoid）。`SUPPORTED_OP_TYPES`（26 op）に `Transpose` はあり（`ExportOp::Transpose`）、`ReduceMean` は allowlist 外（`crates/onnx-interop/src/onnx/export_ops.rs` 冒頭）。Embedding・MultiheadAttention・TransformerEncoder は `UnsupportedLayer` のため、Transformer モデルは新しい層の扱いに関わらず export できない
+- **fit**: `FitConfig`（`crates/facade/src/compat/training.rs`）は `Debug, Clone, Copy, PartialEq, Eq` で、フィールドは `pub(super)`。正ガード `fit_config_keeps_copy_eq_for_0_9_0_compat` が `Copy + Eq` を固定する。`api_surface.rs` には `FitOptions` 型の不在・`prefetch` 等の否定ガードがある。`fit` 系は `Sequential::run_fit` に集まり、epoch の順は LR 同期 → バッチ → validation → epoch 末 callbacks。`FunctionalModel::fit` も `FitConfig` を取り、`prepare_fit` が `accumulate_steps != 1`・`validation_split` を fail-closed で拒否する先例を持つ。`CsvLogger` の列集合は `logger_io::columns(has_validation, metrics)` で固定。facade の本番コードは現在 stdout／stderr に何も書かない
+
+## 10. 軸入れ替え層（#4402 → #4403・#4404）
+
+| 案 | 内容 | 利点 | 欠点・影響 |
+|----|------|------|-----------|
+| A（推奨） | `add_permute(dims: Vec<usize>)` と `add_transpose(dim0: usize, dim1: usize)` の 2 本。いずれも `-> Result<Self, AutodiffError>` | PyTorch と同じ 0 始まり・バッチ軸込みの添字。`add_flatten(start_dim, end_dim)` と同じ規約 | 公開名が 2 つ増える |
+| B | `add_permute` のみ | 公開面が最小 | 2 軸入れ替えでも全軸を書く必要がある |
+| C | Keras 式（1 始まり・バッチ軸除く） | Keras 利用者に馴染む | 既存の規約と食い違う |
+
+**対応表**
+
+| 操作（`[B,T,D]→[B,D,T]`） | 表記 |
+|---|---|
+| Keras | `Permute((2, 1))` |
+| 本案 | `add_permute(vec![0, 2, 1])` ／ `add_transpose(1, 2)` |
+| PyTorch | `x.permute(0, 2, 1)` ／ `x.transpose(1, 2)` |
+| ONNX | `Transpose(perm=[0,2,1])` |
+
+- **構築時の検査**（`AutodiffError::InvalidArgument`）: `dims` が空でない。`0..dims.len()` の順列である。**`dims[0] == 0`（バッチ軸を固定）**。`fit`・`predict_batches` は軸 0 でバッチを分けるため、バッチ軸を動かすとサンプルが混ざる。`add_transpose` は `dim0 >= 1 && dim1 >= 1`（`dim0 == dim1` は恒等として許す）
+- **forward 時の検査**: rank 不一致・軸の範囲外は `Var::permute`／`transpose` の `Shape` エラーに委ねる
+- **層の型**: autodiff に `nn/permute.rs`（`Permute`・`Transpose`）を置く。facade は型を再エクスポートせず `add_*` だけを公開する。`forward` は `Var::permute`／`transpose`、`forward_host` は `Tensor::permute`／`transpose`（純粋なデータ移動なので tape 経路と bit 一致。テストで固定）。`is_pooling() = false`（Flatten と同じく常駐経路を通る）。勾配は既存 VJP を使う
+- **model_io**（`compat-new-layers-io-export-decision.md` の規則に従う）: kind `permute` は `dims_len` と `dim_0..dim_7`（不足分 `null`、9 キー）。8 軸超は保存時に `UnsupportedModel`。kind `transpose` は `dim0`・`dim1`。意味の検査は load 時の `add_*` に任せエラーは `Autodiff`。buffer を持たないため v1 も受理し、`format_version` は 2 のまま
+- **ONNX export**: 推奨は**実装する**。`Transpose` は allowlist 内で interp も対応し、純粋なデータ移動で数値契約の論点がない。autodiff `Module` に既定 `None` の `as_permute`／`as_transpose` フックを足し、`export_nn` に `ExportOp::Transpose { perm }` の腕を足す（facade の公開面は変わらない）。確認がないときは `UnsupportedLayer` のまま
+
+## 11. 系列方向の平均プーリング（#4405 → #4406・#4407）
+
+| 案 | 内容 | 利点 | 欠点・影響 |
+|----|------|------|-----------|
+| A（推奨） | `add_mean(dim: usize, keepdim: bool) -> Result<Self, AutodiffError>` | 軸を明示するので channels-first／last の曖昧さがない。PyTorch `mean(dim, keepdim)`・ONNX `ReduceMean` と 1 対 1。`Var::mean_dims` の再利用で新 Op 不要 | 名前に pool が入らず見つけにくい（rustdoc の相互参照で補う） |
+| B | `add_global_average_pooling1d()`（`[B,T,D]` の軸 1 固定） | Keras の名前そのまま | 既存 `add_global_pool` が channels-first で Keras 名を名乗っており、同名で 2 つの意味ができる |
+| C | `add_global_pool_channels_last(mode, keepdims)` | Max も扱える | 名前が長く rank 3／4 の扱いが複雑 |
+| D | `add_global_pool` に引数を足す | — | 破壊的変更のため不採用 |
+
+**対応表**: Keras `GlobalAveragePooling1D()`（channels_last。`[B,T,D]→[B,D]`）= `add_mean(1, false)`、`keepdims=True` = `add_mean(1, true)`。PyTorch `x.mean(dim=1)`。ONNX `ReduceMean(axes=[1], keepdims=0)`
+
+- **検査**: 構築時に `dim == 0` を `InvalidArgument` で拒否する（バッチ方向の平均はサンプルが混ざる）。軸の範囲は forward 時の `Shape(AxisOutOfRange)`。縮約軸の長さ 0 は `Var::mean` の `InvalidArgument`（PyTorch の NaN と違い、値が定義されない縮約は拒否する）
+- **制約として明記**: padding マスクには対応しない（padding トークンも平均に入る。Keras の `mask` は対象外）。系列方向の最大値（`GlobalMaxPooling1D`）も対象外
+- **層の型**: autodiff に `nn/reduce_mean.rs`（型名 `Mean`）。`forward` は `Var::mean_dims(&[dim], keepdim)`。`forward_host` は `Var::mean` と同じ共有関数（`sum` の後に `n as f32` で 1 回割る処理を切り出す）を呼んで bit 一致させ、判定を食い違わせない。切り出せない場合は `supports_forward_host() = false` で tape 経路に倒す。`is_pooling() = true` として常駐経路は fail-closed（`GlobalPool` と同じ）
+- **rustdoc**: `add_global_pool`・`add_adaptive_avg_pool1d` に「`[B,T,D]` の系列平均は `add_mean(1, false)`」の相互参照を足す（#4406）
+- **model_io**: kind `mean`、`params` は `dim`・`keepdim`。v1 も受理
+- **ONNX export**: 推奨は**対象外**（`UnsupportedLayer`）。`ReduceMean` が allowlist になく `ExportOp` の追加が要ること、主用途の Transformer がそもそも export できないことが理由。#4407 は型付きエラーのテストで固定する
+
+## 12. `fit` の進捗表示（#4408）
+
+| 案 | 内容 | 利点 | 欠点・影響 |
+|----|------|------|-----------|
+| A（推奨） | `#[non_exhaustive] #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)] pub enum Verbosity { #[default] Silent, Epoch }` を `fandhe_ai::compat::Verbosity` に置き、`FitConfig::verbose(self, Verbosity) -> Self` を足す | `FitConfig: Copy + Eq` を保てる。素の `fit` で使える。variant 追加で拡張可能 | 出力先を差し替える公開手段はない |
+| B | `verbose(bool)` | 最小 | 拡張時に別メソッドが要る |
+| C | `Callback::Progress(ProgressLogger)` | 出力先を差し替えられる | callbacks なしの `fit` で使えない |
+| D | Keras 式 `u8` | 馴染む | 型が意味を表さない |
+
+- **既定は `Silent`**。`FitConfig::new` も `Silent`。既存 `fit` の挙動・戻り値・RNG 消費は不変
+- **出力先は stderr**。利用者の stdout（パイプで流すデータ）を汚さないため（Keras は stdout のため所有者論点）。`eprintln!` は書き込み失敗で panic するので使わず、`std::io::stderr().lock()` へ `writeln!` する。**書き込みエラーは無視する**（表示は補助で、EPIPE 等で学習結果を失わないため。永続化を担う `CsvLogger` がエラーを伝播するのとは役割が違う）
+- **出す位置**: 各 epoch の validation 後、epoch 末 callbacks の前に 1 行。callback のエラーや `EarlyStopping` で止まる epoch でも行は出る。バッチ途中のエラーで History が揃わない epoch では出さない
+- **書式**（固定 ASCII ラベル。利用者由来の文字列は出さない）: `Epoch {e+1}/{epochs} - {elapsed:.3}s - loss: {v} - lr: {v}[ - val_loss: {v}][ - val_accuracy: {v}]...`。列の集合と順序は `logger_io::columns` を再利用し、値は `CsvLogger` と同じ `f32` の `to_string()`。epoch は fit 呼び出し内のローカル番号（History と同じ）+1。所要時間は `Silent` のとき `Instant::now()` も呼ばず、History にも入れない
+- **テストでの扱い**: 1 行の整形を純関数（例 `format_epoch_line(...) -> String`、`pub(super)`）に切り出し、固定 `Duration` で完全一致検証。`run_fit` は crate 内で出力先（`&mut dyn Write`）を受け取り、公開入口が stderr を渡す。crate 内テストで `Vec<u8>` に差し替えて行数・内容を検証。結合テストで verbose ON／OFF の `History` と `state_dict` の bit 一致を固定
+- **`FunctionalModel::fit`**: 推奨は同じ整形で表示（loss・lr のみ）。黙って無視は禁止。代替は `accumulate_steps` と同じ fail-closed 拒否
+- **対象外**: `evaluate`／`predict` の verbose、バッチごとの進捗バー、epoch の通し番号表示
+- **`api_surface.rs`（#4408 が更新）**: `Verbosity` の variant 集合の完全一致と `#[non_exhaustive]`、`FitConfig` の impl 面に `verbose` があること、`fn verbose` の定義元をちょうど 1 件にすること。`fit_config_keeps_copy_eq_for_0_9_0_compat` と既存の否定ガード（`FitOptions` 不在・`prefetch` 不在）には抵触しない
+
+## 13. 所有者へ戻す論点（#4401）
+
+| 点 | 選択肢 | 推奨 | 確認がないときの扱い |
+|----|--------|------|----------------------|
+| 1 | 軸入れ替え: permute と transpose の 2 本／permute のみ | 2 本 | 確認があるまで実装へ進めない（保留のまま保護ガードを維持） |
+| 2 | バッチ軸を動かす permute／transpose と軸 0 の mean を構築時に拒否／許す | 拒否 | 同上 |
+| 3 | 系列平均の名前: `add_mean(dim, keepdim)`／`add_global_average_pooling1d`／`add_global_pool_channels_last` | `add_mean` | 同上 |
+| 4 | ONNX export: permute／transpose は実装し mean は `UnsupportedLayer`／すべて `UnsupportedLayer` | 前者 | 同上（`UnsupportedLayer` のまま） |
+| 5 | verbose の型: `Verbosity` enum／`bool`／Callback | enum | 同上 |
+| 6 | 出力先: stderr／stdout | stderr | 同上 |
+| 7 | 書き込みエラー: 無視／`fit` を `Err` にする | 無視 | 同上 |
+| 8 | `FunctionalModel::fit`: 表示する／fail-closed で拒否する | 表示する | 同上 |
+| 9 | 新しい層は `Sequential` の `add_*` のみ（Functional は `apply` 経由）／Functional に専用メソッドも足す | `add_*` のみ | 同上 |
+
+#4352（#4415 系）が `FitConfig` に `Default` を入れた場合、#4408 は `Default` に `verbose: Silent` を含める。
+
+## 保守・運用チェックリスト（必須 9 節）
+
+### 1. 公開形
+
+- シグネチャ案: §10〜§12 の `add_permute`・`add_transpose`・`add_mean`・`Verbosity`・`FitConfig::verbose`
+- facade 内の配置: `fandhe_ai::compat::Sequential` のメソッド、`fandhe_ai::compat::Verbosity`、`fandhe_ai::compat::FitConfig` のメソッド。層の型は再エクスポートしない
+- 否定ガード: 反転する既存の否定ガードはない。実装 PR が正ガードを新設し、`FitOptions`・`prefetch` の否定ガードは維持する
+
+### 2. rustdoc と doctest の例
+
+- 各 `add_*` に役割要約・Keras／PyTorch 対応・doctest（`[2,3,4]` 入力で形と値を確認）。`Verbosity`・`verbose` にも要約と例
+- 失敗系は `compile_fail` に頼らず `is_err` と正のプローブ＋インベントリで確かめる
+
+### 3. エラー型
+
+- 新しい variant はない（`AutodiffError::{InvalidArgument, Shape}`、`ModelIoError::{UnsupportedModel, Manifest, Autodiff}`、`OnnxError::UnsupportedLayer`）
+- 検証順: 非信頼 manifest は固定スキーマ → 正準表記 → 上限（`dims_len` は 1..=8）の順に確保より前に検証し、意味の検査は `add_*` に寄せる（`compat-new-layers-io-export-decision.md` §3）
+
+### 4. テスト計画
+
+全項目 CI（ubuntu-latest・ホスト CPU）。実機列は新しい Op・カーネルがなく既存の `Op::Permute`／`Transpose`／`Mean` に依拠するため、いずれも未実測。
+
+| 受け入れ基準 | テスト | 区分 | `<cuda-node>` | `<metal-node>` | `<rocm-node>` |
+|---|---|---|---|---|---|
+| 数値・gradcheck | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
+| tape と host 経路の bit 一致 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
+| 構築時の拒否 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
+| 保存の往復・非信頼 manifest の表駆動 | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
+| ONNX 往復（permute）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
+| Transformer→`add_mean`→linear の `fit`・保存の結合 | #4407 | CI | 未実測 | 未実測 | 未実測 |
+| verbose の整形・出力先・ON／OFF の bit 一致 | #4408 | CI | 未実測 | 未実測 | 未実測 |
+
+### 5. 数値契約
+
+- REQ-2 の統一複合判定は不変。FMA 契約・f64 長軸縮約の契約への影響なし（mean は既存 `Var::mean`、VJP はブロードキャスト）
+- baseline の追加・更新: なし
+
+### 6. 互換への影響
+
+**追加のみ**。`FitConfig` は非公開フィールドの追加で `Copy + Eq` を維持する。`Verbosity` は新しい型。kind を 3 つ足し `format_version` は 2 のまま。旧リーダーは新しい kind を `UnsupportedModel` で拒否する（前方互換なし。先例どおり）。
+
+### 7. 適用記録・索引・追跡表
+
+- 適用記録の文案: `**適用記録（イシュー #4402・#4405・#4408・親 #4399。承認: <#4401 の所有者コメント URL>）**: <公開した名前・公開状態>`。承認後に各実装 PR が `docs/compat-api-scope.md` §5 へ追記する（本 PR では編集しない）
+- [ ] `docs/compat-api-scope.md` に適用記録を追記した（承認後・実装 PR）
+- [x] `docs/README.md` の索引を更新した（本 PR）
+- 追跡表 `docs/compat-matrix-ari-tracker.md`: 該当なし（追跡する 29 項目の対象外）
+
+### 8. ベンチと性能への影響
+
+既定経路への影響なし。新しい層は追加しなければ通らず、`Silent` では `Instant` も書き込みも行わない。前後比較は不要。
+
+### 9. 依存の追加の有無
+
+- 依存追加: なし（std のみ）
+- 許容 12 区分・禁止リストとの照合: 追加なしのため抵触なし
+- 新規 `unsafe`: なし
+
+## セキュリティ観点
+
+- A03: 非信頼 manifest は固定スキーマ → 正準表記 → 上限の順に確保前に検証。進捗の行は固定 ASCII のラベルと数値だけでログインジェクションの余地がない
+- A04／A08: バッチ軸の入れ替え・バッチ方向の平均を構築時に拒否する。host 経路は共有関数で判定を食い違わせない。未知の kind を黙って読み飛ばさない
+- A05: stdout を汚さず、表示は既定で OFF
+- A06: 依存追加なし。秘密情報・実機ホスト名を書かない
+
+## スコープ外
+
+padding マスク付き平均、系列方向の max、`ReduceMean` の export、`evaluate` の verbose、進捗バー。本書では新しい issue を起票しない（必要なら所有者の承認後）。`Closes` は #4400 のみ。#4399・#4401・#4402・#4405・#4408 は `Refs` に留める。
