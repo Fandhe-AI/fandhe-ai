@@ -179,44 +179,14 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().create(path)
 }
 
-/// 親ディレクトリを正規化して返し、その各祖先（自身と `/` を含む）が信頼できることを確認する（unix）。
-/// 信頼判定の基準はパスから引き直さない値（プロセスの実効 UID）で、各祖先は「実効 UID または root の
-/// 持ち物」かつ「グループ・その他に書き込み権限がない」か「sticky bit 付き」であることを要求する。
-/// 他者が書ける祖先は、エントリの差し替えで保存先・削除対象をすり替えられるため拒否する。
-/// 作成前に呼び、返った正規化済みパスだけを以後の作成・保存・読込・削除に使う
-/// （検証済みの経路と実際に操作する経路を一致させ、検査後の中間成分差し替えを無効にする）。
-#[cfg(unix)]
-fn trusted_canonical_parent(parent: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: `geteuid` は引数なし・副作用なしで常に成功する POSIX 関数。
-    let euid = unsafe { libc::geteuid() };
-    let canon = std::fs::canonicalize(parent)?;
-    for dir in canon.ancestors() {
-        let m = std::fs::metadata(dir)?;
-        let owner_ok = m.uid() == euid || m.uid() == 0;
-        let sticky = m.mode() & 0o1000 != 0;
-        let closed = m.mode() & 0o022 == 0;
-        if !(owner_ok && (closed || sticky)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("一時ディレクトリの祖先 {} が信頼できない", dir.display()),
-            ));
-        }
-    }
-    Ok(canon)
-}
-
-/// 非 unix では所有者・権限の検査を行わず、正規化のみ行う（本 example の対応環境は unix）。
-#[cfg(not(unix))]
-fn trusted_canonical_parent(parent: &Path) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(parent)
-}
-
 impl SaveDirGuard {
     fn create() -> std::io::Result<Self> {
         use std::hash::{BuildHasher, Hasher};
-        // 作成前に親を確定・検証し、以後は正規化済みの経路だけを使う。
-        let base = trusted_canonical_parent(&std::env::temp_dir())?;
+        // tempfile 系と同じ方式: 共有一時領域直下に推測不能な名前で排他作成（0o700）する。
+        // 最終成分は `create_dir` が symlink を辿らず排他的に作るため、事前配置されたリンクは再利用されない。
+        // 祖先の所有者検査には libc が要る（deps-policy 第 10 区分の承認用途外）ため行わず、
+        // 祖先を差し替えられる攻撃者は既に当該領域の管理権限を持つ前提とする。
+        let base = std::env::temp_dir();
         let mut last = None;
         for _ in 0..8 {
             let rand = |_: ()| {
@@ -432,22 +402,6 @@ mod tests {
         }
         drop(guard);
         assert!(!path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn untrusted_parent_is_rejected_before_creation() {
-        use std::os::unix::fs::PermissionsExt;
-        let outer = SaveDirGuard::create().unwrap();
-        let open = outer.path().join("open");
-        std::fs::create_dir(&open).unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(trusted_canonical_parent(&open).is_err());
-        let trusted = outer.path().join("closed");
-        std::fs::create_dir(&trusted).unwrap();
-        // umask に依らず他者書き込みなしにする。
-        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(trusted_canonical_parent(&trusted).is_ok());
     }
 
     #[test]
