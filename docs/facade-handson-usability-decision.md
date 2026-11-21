@@ -188,7 +188,7 @@
   - facade の入口がない: `register_resident_leaves`・`snapshot_resident_leaves`・`linear_forward`（facade の `src`／`tests` に呼び出しがないことを grep で確認した）
 - `&Tape` を取らない `device`・`len`・`is_empty`・`abandon_pending_forward` は facade から直接呼べる。`Debug` を derive している。`Send`／`Sync` は未実測（#4354 で確認）
 - 同名メソッドの拡張 trait は成立しない。`store.step_adam(&tape, …)` は inherent メソッドが先に解決されるため、E0308 は消えない
-- 内部の `Tape` と混用している箇所: facade の integration test のうち実機診断系（`infer_device_chain_metal.rs`・`cpu_predict_resident_fixedcost_diag.rs`・`metal_infer_*_diag.rs`・`cuda_*_diag*.rs`・`device_param_store_param_groups_train.rs` 等）は、facade が構築した store に内部の `fandhe_ai_autodiff::Tape` を渡している。framework-compare の bench-fandhe は crates.io の `fandhe-ai =0.15.0` 固定のため直ちには影響しない
+- 内部の `Tape` と混用している箇所は 2 系統ある。(1) 実機診断系（`infer_device_chain_metal.rs`・`cpu_predict_resident_fixedcost_diag.rs`・`metal_infer_*_diag.rs`・`cuda_*_diag*.rs` 等）は、facade が構築した store に内部の `fandhe_ai_autodiff::Tape` を渡している。(2) 逆向きの混用として、CPU の受け入れテスト `device_param_store_param_groups_train.rs` は、内部 `Tape` で構築した store（`cpu_store`・`empty_groups_equal_plain_store_bits` 等）を facade の `forward_resident`・`step_device_param_store_adam` へ渡している。案 A で型の同一性が変わるとこの CPU テストも書き換え対象になる（実機診断系とは別に数える）。framework-compare の bench-fandhe は crates.io の `fandhe-ai =0.15.0` 固定のため直ちには影響しない
 - autodiff は crates.io 公開済みで、既存シグネチャは §2 のとおり凍結の扱いになる
 - 課題は「呼べない」ことではなく、描画されるシグネチャが誤誘導し正しい入口が見つけにくいことである。ただし入口がない 3 メソッドは別の論点（論点 10）
 
@@ -209,7 +209,7 @@
 - 入口がない 3 メソッド（論点 10）は、新しい入口を足さず、facade からは未サポートと rustdoc に書くことを推奨する
 - SemVer: 案 B は該当なし（doc とテストだけ）。案 A は破壊的で承認要（`BREAKING CHANGE:`・0.16.0 移行ノート）
 - `api_surface.rs`（案 B）
-  - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を `fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` 型の関数ポインタへ強制する
+  - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を関数ポインタへ強制する。`fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` の型例は optimizer の step 系にのみ当てはまり、ほかの委譲は個別の引数・戻り値シグネチャを固定する（例: `backward_device_param_store` は `&Var<'_>` と `&DeviceParamStore` を取り、`sync_device_param_store_to_host` は `&DeviceParamStore` のみを取る。実際の型は #4354 で実装から確認して委譲ごとに書く）
   - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape`（別名経由を含む）が現れないことをソース走査で固定する。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
   - rustdoc の doctest で正しい呼び方を示す（CPU）。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期後の重みが初期値と異なることを assert する
 
@@ -265,7 +265,7 @@
 | 受け入れ基準 | テスト | 区分 |
 |--------------|--------|------|
 | #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出し、別名 `use` 経由も検出する）。doctest で同期後の重みが初期値と異なることを assert する（何もしない委譲で落ちる） | CI |
-| #4355 名前の取得 | `from_sequential` のモデルで `input_names() == ["input"]`・`output_names() == ["output"]`（期待値は export の既知の名前から独立に置く）。`crates/onnx-interop/tests/fixtures/` の既存 ONNX で、名前が fixture の manifest か生成スクリプトに記録された名前と一致すること（記録がなければ独立した手段で得た期待値を #4355 が置く）。返した名前だけで feed を組んだ `run` が成功し、戻り値のキー集合が `output_names()` と一致すること（空を返す実装や順序を逆にする実装で落ちる）。initializer と同名のグラフ入力を持つモデル（fixture がなければ onnx-interop 側の単体テストで構築）で、その名前が `input_names` に含まれず宣言順が保たれること（全入力を返す実装で落ちる）。複数の入力・出力を持つモデルで宣言順どおりであること | CI |
+| #4355 名前の取得 | `from_sequential` のモデルで `input_names() == ["input"]`・`output_names() == ["output"]`（期待値は export の既知の名前から独立に置く）。`crates/onnx-interop/tests/fixtures/` の既存 ONNX で、名前が fixture の manifest か生成スクリプトに記録された名前と一致すること（記録がなければ独立した手段で得た期待値を #4355 が置く）。返した名前だけで feed を組んだ `run` が成功し、戻り値のキー集合が `output_names()` と一致すること（空を返す実装や順序を逆にする実装で落ちる）。initializer と同名のグラフ入力を持つモデルで、その名前が facade の `OnnxModel::input_names` に含まれず宣言順が保たれること（onnx-interop 単体テストでは facade のメソッドを検証できないため、既存 fixture がなければ該当のテスト用 ONNX を生成または追加し、facade 側のテストで読み込んで確認する）（全入力を返す実装で落ちる）。複数の入力・出力を持つモデルで宣言順どおりであること | CI |
 
 ### 12.5 数値契約
 
