@@ -125,6 +125,10 @@ enum IdxError {
     NotRegularFile {
         path: PathBuf,
     },
+    /// 固定名のエントリが symlink、または確認から open までに差し替わった。
+    Symlink {
+        path: PathBuf,
+    },
     Gzipped,
     TooLarge {
         len: u64,
@@ -160,6 +164,11 @@ impl fmt::Display for IdxError {
             Self::NotRegularFile { path } => write!(
                 f,
                 "IDX ファイル {} が通常ファイルでない（FIFO・デバイス等は受け付けない）",
+                path.display()
+            ),
+            Self::Symlink { path } => write!(
+                f,
+                "IDX ファイル {} が symlink（または検査後に差し替えられた）ため拒否する",
                 path.display()
             ),
             Self::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => write!(
@@ -311,27 +320,49 @@ fn idx_expected_len(header: &[u8], ndim: u8) -> Result<u64, IdxError> {
     }
 }
 
-/// 通常ファイルかを事前に確かめてから開く（`libc` は使わず std だけで行う）。
-/// 入力ディレクトリは利用者が管理する信頼できるローカルのもの、という前提に立つ。
-/// 検査から `open` までの間に別プロセスが差し替える攻撃は対象外とする
-/// （対策には `openat` 系のディレクトリハンドル相対オープンが要り、`libc`〈第 10 区分〉の
-/// 承認済み用途を example へ広げることになるため採らない）。FIFO などで `open` が
-/// 書き手待ちになるのを避けるため、`open` の前に `metadata()` で通常ファイルを確認する。
-fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "通常ファイルではない",
-        ));
+/// 固定名の IDX エントリを、symlink でない通常ファイルに限って開く（`libc` は使わず std だけで行う）。
+///
+/// - `symlink_metadata`（リンクをたどらない）で事前に種別を確かめ、symlink は `Symlink` で拒否する。
+///   固定名のエントリがディレクトリ外のファイルを指す脱出を防ぐ。FIFO などで `open` が
+///   書き手待ちになるのも、`open` の前の種別確認で避ける。
+/// - unix では開いたハンドルの (dev, ino) を事前の `symlink_metadata` と突き合わせ、確認と
+///   `open` の間の差し替えを拒否する。非 unix では事前確認のみ（std に同等の識別子がないため）。
+/// - 利用者が引数で渡したディレクトリ自体が symlink であることは拒否しない（利用者が明示した場所）。
+///   拒否するのはその直下の固定名エントリだけである。
+fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
+    let io = |source| IdxError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let pre = std::fs::symlink_metadata(path).map_err(io)?;
+    if pre.file_type().is_symlink() {
+        return Err(IdxError::Symlink {
+            path: path.to_path_buf(),
+        });
     }
-    std::fs::File::open(path)
+    if !pre.is_file() {
+        return Err(IdxError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post = file.metadata().map_err(io)?;
+        if post.dev() != pre.dev() || post.ino() != pre.ino() {
+            return Err(IdxError::Symlink {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    Ok(file)
 }
 
 /// IDX ファイルを読む。固定長ヘッダを先に読んで期待長を算出し、実ファイル長と一致を
 /// 確かめてからペイロードを確保する（不正な巨大ファイルを先読みしない）。
 ///
-/// 通常ファイルだけを受け付ける（`open_regular` の事前検査と、開いたハンドルの `metadata()` の
-/// 二重確認）。入力は信頼できるローカルのディレクトリを前提とし、並行する差し替えは防がない。
+/// 通常ファイルだけを受け付け、固定名の symlink は拒否する（`open_regular`）。
 fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
     let io = |source| IdxError::Io {
         path: path.to_path_buf(),
@@ -340,11 +371,7 @@ fn read_idx_file(path: &Path, ndim: u8) -> Result<Vec<u8>, IdxError> {
     let not_regular = || IdxError::NotRegularFile {
         path: path.to_path_buf(),
     };
-    let file = match open_regular(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(not_regular()),
-        Err(e) => return Err(io(e)),
-    };
+    let file = open_regular(path)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(not_regular());
@@ -759,6 +786,35 @@ mod tests {
             read_idx_file(d.path(), 1),
             Err(IdxError::NotRegularFile { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_idx_file_rejects_symlink_and_reads_regular() {
+        let outside = TempDirGuard::new("symlink-outside");
+        let d = TempDirGuard::new("symlink-dir");
+        let target = outside.path().join("real");
+        std::fs::write(&target, labels_bytes(&[0, 1, 2])).unwrap();
+        let link = d.path().join(TRAIN_LABELS);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_idx_file(&link, 1),
+            Err(IdxError::Symlink { .. })
+        ));
+        // ディレクトリ内の固定名 symlink は load 経路でも拒否される。
+        let e = load_idx_mnist(d.path()).err().unwrap();
+        assert!(matches!(
+            e.downcast_ref::<IdxError>(),
+            Some(IdxError::Symlink { .. })
+        ));
+        // 通常ファイルなら読める。
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, labels_bytes(&[0, 1, 2])).unwrap();
+        assert_eq!(read_idx_file(&link, 1).unwrap().len(), 8 + 3);
+        // 利用者が渡すディレクトリ自体が symlink でも、直下が通常ファイルなら読める。
+        let dir_link = outside.path().join("dirlink");
+        std::os::unix::fs::symlink(d.path(), &dir_link).unwrap();
+        assert!(read_idx_file(&dir_link.join(TRAIN_LABELS), 1).is_ok());
     }
 
     #[test]
