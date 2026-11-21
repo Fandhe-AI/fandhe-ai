@@ -44,6 +44,7 @@
 - **層の型**: autodiff に `nn/permute.rs`（`Permute`・`Transpose`）を置く。facade は型を再エクスポートせず `add_*` だけを公開する。`forward` は `Var::permute`／`transpose`、`forward_host` は `Tensor::permute`／`transpose`（純粋なデータ移動なので tape 経路と bit 一致。テストで固定）。`is_pooling() = false`（Flatten と同じく常駐経路を通る）。勾配は既存 VJP を使う
 - **model_io**（`compat-new-layers-io-export-decision.md` の規則に従う）: kind `permute` は `dims_len` と `dim_0..dim_7`（不足分 `null`、9 キー）。8 軸超は保存時に `UnsupportedModel`。kind `transpose` は `dim0`・`dim1`。意味の検査は load 時の `add_*` に任せエラーは `Autodiff`。buffer を持たないため v1 も受理し、`format_version` は 2 のまま
 - **ONNX export**: 推奨は**実装する**。`Transpose` は allowlist 内で interp も対応し、純粋なデータ移動で数値契約の論点がない。autodiff `Module` に既定 `None` の `as_permute`／`as_transpose` フックを足し、`export_nn` に `ExportOp::Transpose { perm }` の腕を足す（facade の公開面は変わらない）。確認がないときは `UnsupportedLayer` のまま
+- **`add_transpose` のランク依存（ONNX の `perm` は全軸の順列）**: `add_transpose(1, 2)` はランク 3 では `[0,2,1]`、ランク 4 では `[0,2,1,3]` となり、`as_transpose` フックが `(dim0, dim1)` を返すだけでは `perm` が決まらない。export は `Transpose` の入力ランクを、`graph_from_layers` が追跡している直前の出力形状（入力 shape 宣言と各層の出力形状の伝播）から確定できる場合に限り `perm` を組み立てる。ランクを確定できない場合（形状伝播が途切れる・動的な軸数）と、`dim0`／`dim1` がそのランク以上の場合は推測せず `OnnxError::UnsupportedLayer` を返す。`add_permute` は `dims` が全軸の順列で自己完結するため、この条件は `add_transpose` のみに適用する
 
 ## 11. 系列方向の平均プーリング（#4405 → #4406・#4407）
 
@@ -73,7 +74,7 @@
 | D | Keras 式 `u8` | 馴染む | 型が意味を表さない |
 
 - **既定は `Silent`**。`FitConfig::new` も `Silent`。既存 `fit` の挙動・戻り値・RNG 消費は不変
-- **出力先は stderr**。利用者の stdout（パイプで流すデータ）を汚さないため（Keras は stdout のため所有者論点）。`eprintln!` は書き込み失敗で panic するので使わず、`std::io::stderr().lock()` へ `writeln!` する。**書き込みエラーは無視する**（表示は補助で、EPIPE 等で学習結果を失わないため。永続化を担う `CsvLogger` がエラーを伝播するのとは役割が違う）
+- **出力先は stderr**。利用者の stdout（パイプで流すデータ）を汚さないため（Keras は stdout のため所有者論点）。`eprintln!` は書き込み失敗で panic するので使わず、`std::io::stderr()` へ `writeln!` する。**ロックの契約**: `stderr().lock()` で得たガードを `run_fit` へ渡して学習全体で保持してはならない（`LambdaCallback` が別スレッドから stderr へ書き、その終了を待つ構成でデッドロックしうる）。各行の書き込み直前にロックを取り（`writeln!(std::io::stderr().lock(), ..)` の 1 文で取得・書き込み・解放を完結させる）、直後に解放する。`run_fit` へ渡す出力先は「書き込みごとにロックを取る writer」（例: 内部で都度 `stderr().lock()` する小さな型）とし、ロックしたままのハンドルは渡さない。**書き込みエラーは無視する**（表示は補助で、EPIPE 等で学習結果を失わないため。永続化を担う `CsvLogger` がエラーを伝播するのとは役割が違う）
 - **出す位置**: 各 epoch の validation 後、epoch 末 callbacks の前に 1 行。callback のエラーや `EarlyStopping` で止まる epoch でも行は出る。バッチ途中のエラーで History が揃わない epoch では出さない
 - **書式**（固定 ASCII ラベル。利用者由来の文字列は出さない）: `Epoch {e+1}/{epochs} - {elapsed:.3}s - loss: {v} - lr: {v}[ - val_loss: {v}][ - val_accuracy: {v}]...`。列の集合と順序は `logger_io::columns` を再利用し、値は `CsvLogger` と同じ `f32` の `to_string()`。epoch は fit 呼び出し内のローカル番号（History と同じ）+1。所要時間は `Silent` のとき `Instant::now()` も呼ばず、History にも入れない
 - **テストでの扱い**: 1 行の整形を純関数（例 `format_epoch_line(...) -> String`、`pub(super)`）に切り出し、固定 `Duration` で完全一致検証。`run_fit` は crate 内で出力先（`&mut dyn Write`）を受け取り、公開入口が stderr を渡す。crate 内テストで `Vec<u8>` に差し替えて行数・内容を検証。結合テストで verbose ON／OFF の `History` と `state_dict` の bit 一致を固定
@@ -125,7 +126,7 @@
 | tape と host 経路の bit 一致 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 構築時の拒否 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 保存の往復・非信頼 manifest の表駆動 | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
-| ONNX 往復（permute）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
+| ONNX 往復（permute・transpose。ランク 3／4 の `perm` 差とランク不確定時の `UnsupportedLayer` を含む）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
 | Transformer→`add_mean`→linear の `fit`・保存の結合 | #4407 | CI | 未実測 | 未実測 | 未実測 |
 | verbose の整形・出力先・ON／OFF の bit 一致 | #4408 | CI | 未実測 | 未実測 | 未実測 |
 
