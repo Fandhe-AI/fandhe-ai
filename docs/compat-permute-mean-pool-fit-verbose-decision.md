@@ -42,10 +42,10 @@
 - **構築時の検査**（`AutodiffError::InvalidArgument`）: `dims` が空でない。`0..dims.len()` の順列である。**`dims[0] == 0`（バッチ軸を固定）**。`fit`・`predict_batches` は軸 0 でバッチを分けるため、バッチ軸を動かすとサンプルが混ざる。`add_transpose` は `dim0 >= 1 && dim1 >= 1`（`dim0 == dim1` は恒等として許す）
 - **forward 時の検査**: rank 不一致・軸の範囲外は `Var::permute`／`transpose` の `Shape` エラーに委ねる
 - **層の型**: autodiff に `nn/permute.rs`（`Permute`・`Transpose`）を置く。facade は型を再エクスポートせず `add_*` だけを公開する。`forward` は `Var::permute`／`transpose`、`forward_host` は `Tensor::permute`／`transpose`（純粋なデータ移動なので tape 経路と bit 一致。テストで固定）。`is_pooling() = false`（Flatten と同じく常駐経路を通る）。勾配は既存 VJP を使う
-- **model_io**（`compat-new-layers-io-export-decision.md` の規則に従う）: kind `permute` は `dims_len` と `dim_0..dim_7`（不足分 `null`、9 キー）。R2 の配列平坦化規則を「`<引数名>_len`／`<引数名>_<i>`」と読み、引数名が `dims` の本 kind では `size_len`／`size_i` ではなく `dims_len`／`dim_i` とする（キーの形は Unflatten の `size_len`／`size_{i}`＋不足分 `null` と同型。引数名の違いだけで、横断規則 §10 R2 の例示を満たす例外ではなく同規則の適用）。公開前に確定するキー名で、§13 の論点 8 で確認する。8 軸超は保存時に `UnsupportedModel`。kind `transpose` は `dim0`・`dim1`。意味の検査は load 時の `add_*` に任せエラーは `Autodiff`。buffer を持たないため v1 も受理し、`format_version` は 2 のまま
+- **model_io**（`compat-new-layers-io-export-decision.md` の規則に従う）: kind `permute` は `dims_len` と `dim_0..dim_7`（不足分 `null`、9 キー）。R2 の既存規則（配列は `_d/_h/_w` か `size_len`／`size_i` に平坦化）に合わせ、`dims` 引数であっても Unflatten と同じ `size_len`／`size_0..size_7`（不足分 `null`）を使う。保存側と読み込み側が共有するキー集合は `size_len`・`size_0`〜`size_7` の 9 キーで固定する（R2 の改訂・例外は不要）。`dims_len`／`dim_i` へ改める案は R2 の例外または改訂が必要になるため、§13 の論点 8 で別承認の選択肢とする。8 軸超は保存時に `UnsupportedModel`。kind `transpose` は `dim0`・`dim1`。意味の検査は load 時の `add_*` に任せエラーは `Autodiff`。buffer を持たないため v1 も受理し、`format_version` は 2 のまま
 - **ONNX export**: 推奨は**実装する**。`Transpose` は allowlist 内で interp も対応し、純粋なデータ移動で数値契約の論点がない。autodiff `Module` に既定 `None` の `as_permute`／`as_transpose` フックを足し、`export_nn` に `ExportOp::Transpose { perm }` の腕を足す（facade の公開面は変わらない）。確認がないときは `UnsupportedLayer` のまま
 - **`add_permute` の構築時・export 時のランク照合**: 構築時は入力ランクが未知のため `dims` が順列かの検査のみ。forward は `Var::permute` の `RankMismatch` に委ねる。export は入力ランクが確定できる場合（下記）に `dims.len()` と照合し、不一致なら `perm` をそのまま出力せず型付きエラー（`OnnxError::UnsupportedLayer`）で拒否する。ランクが確定できない場合は `dims` が自己完結した順列であることだけを根拠に出力する（ONNX 側の形状検査に委ねる）
-- **`add_transpose` のランク依存（ONNX の `perm` は全軸の順列）**: `add_transpose(1, 2)` はランク 3 では `[0,2,1]`、ランク 4 では `[0,2,1,3]` となり、`as_transpose` フックが `(dim0, dim1)` を返すだけでは `perm` が決まらない。現状の `graph_from_layers(layers: &[Box<dyn Module>])` と `OnnxModel::from_sequential` は層列しか受け取らず、入力 shape も層ごとの形状追跡も持たない。このため本決定は **既存シグネチャを維持したまま、層列だけから入力ランクを確定できる構成に限って対応する**ことを範囲とする: 先頭から数えて、ランクを確定する層（`Conv2d` は入力・出力ともランク 4、`Linear`・`LayerNorm` 等で出力ランクを固定できる層）が `Transpose` より前にある場合。先頭が `add_transpose` のとき、および直前までにランクを確定できる層がない場合は推測せず `OnnxError::UnsupportedLayer` を返す。入力ランクを明示して渡す入口（例: `from_sequential_with_input_shape`）の新設は公開面の追加であり、本決定の範囲外として別途の承認対象に分ける。`dim0`／`dim1` がそのランク以上の場合も `UnsupportedLayer`。`add_permute` は `dims` が全軸の順列で自己完結するため、ランクの要求は上記の照合のみ
+- **`add_transpose` のランク依存（ONNX の `perm` は全軸の順列）**: `add_transpose(1, 2)` はランク 3 では `[0,2,1]`、ランク 4 では `[0,2,1,3]` となり、`as_transpose` フックが `(dim0, dim1)` を返すだけでは `perm` が決まらない。現状の `graph_from_layers(layers: &[Box<dyn Module>])` と `OnnxModel::from_sequential` は層列しか受け取らず、入力 shape も層ごとの形状追跡も持たない。このため本決定は **既存シグネチャを維持したまま、層列だけから入力ランクを確定できる構成に限って対応する**ことを範囲とする: 先頭から数えて、ランクを確定する層（本書では `Conv2d`〈入力・出力ともランク 4〉だけを根拠とする）が `Transpose` より前にある場合。`LayerNorm`・`Linear`・活性化等は入力のランクを保持する層であり、単独では出力ランクを確定しない（`LayerNorm → add_transpose(1, 2)` はランク 3 とランク 4 の両方を受理しうる）。これらは先行層で確定済みのランクを引き継ぐ層として扱い、先行する層からランクが確定しない場合は推測せず `OnnxError::UnsupportedLayer` を返す。先頭が `add_transpose` のとき、および直前までにランクを確定できる層がない場合は推測せず `OnnxError::UnsupportedLayer` を返す。入力ランクを明示して渡す入口（例: `from_sequential_with_input_shape`）の新設は公開面の追加であり、本決定の範囲外として別途の承認対象に分ける。`dim0`／`dim1` がそのランク以上の場合も `UnsupportedLayer`。`add_permute` は `dims` が全軸の順列で自己完結するため、ランクの要求は上記の照合のみ
 
 ## 11. 系列方向の平均プーリング（#4405 → #4406・#4407）
 
@@ -94,9 +94,10 @@
 | 5 | verbose の型: `Verbosity` enum／`bool`／Callback | enum | 同上 |
 | 6 | 出力先: stderr／stdout | stderr | 同上 |
 | 7 | 書き込みエラー: 無視／`fit` を `Err` にする | 無視 | 同上 |
-| 8 | permute の保存キー: `dims_len`／`dim_i`（本案）／`size_len`／`size_i` に揃える。ほかに transpose の ONNX export は層列からランクが確定できる構成に限る（本案）／入力ランクを渡す入口を新設 | 本案 | 同上（`UnsupportedLayer` のまま） |
-| 8 | `FunctionalModel::fit`: 表示する／fail-closed で拒否する | 表示する | 同上 |
-| 9 | 新しい層は `Sequential` の `add_*` のみ（Functional は `apply` 経由）／Functional に専用メソッドも足す | `add_*` のみ | 同上 |
+| 8 | permute の保存キー: 既存 R2 の `size_len`／`size_i` に合わせる（本案）／`dims_len`／`dim_i` とし R2 の改訂または例外を承認する | 既存 R2 に合わせる | 同上（実装へ進めない） |
+| 9 | transpose の ONNX export の範囲: 層列から入力ランクが確定できる構成（`Conv2d` 後など）に限る（本案）／入力ランクを渡す入口を新設 | 本案 | 同上（`UnsupportedLayer` のまま） |
+| 10 | `FunctionalModel::fit`: 表示する／fail-closed で拒否する | 表示する | 同上 |
+| 11 | 新しい層は `Sequential` の `add_*` のみ（Functional は `apply` 経由）／Functional に専用メソッドも足す | `add_*` のみ | 同上 |
 
 #4352（#4415 系）が `FitConfig` に `Default` を入れた場合、#4408 は `Default` に `verbose: Silent` を含める。
 
@@ -116,7 +117,7 @@
 ### 3. エラー型
 
 - 新しい variant はない（`AutodiffError::{InvalidArgument, Shape}`、`ModelIoError::{UnsupportedModel, Manifest, Autodiff}`、`OnnxError::UnsupportedLayer`）
-- 検証順: 非信頼 manifest は固定スキーマ → 正準表記 → 上限（`dims_len` は 1..=8）の順に確保より前に検証し、意味の検査は `add_*` に寄せる（`compat-new-layers-io-export-decision.md` §3）
+- 検証順: 非信頼 manifest は固定スキーマ → 正準表記 → 上限（`size_len` は 1..=8）の順に確保より前に検証し、意味の検査は `add_*` に寄せる（`compat-new-layers-io-export-decision.md` §3）
 
 ### 4. テスト計画
 
