@@ -2,6 +2,9 @@
 //! `save_model` → `load_model` で往復させて出力の bit 一致を確かめる example
 //! （イシュー #4339・#4340・#4341・親 #4338）。
 //!
+//! `use` 以降（末尾の `#[cfg(test)]` 項目を除く）は、サイト原稿 `site/examples/mnist-fit.md` へ
+//! 転記するコードの一次ソース。
+//!
 //! 実行:
 //! - 合成データ（既定）: `cargo run -p fandhe-ai --example mnist_mlp --release`
 //!   （debug でも動くが遅い）
