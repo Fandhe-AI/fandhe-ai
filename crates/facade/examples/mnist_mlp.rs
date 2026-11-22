@@ -1630,15 +1630,13 @@ mod tests {
 
     /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
     /// 同じ `run_with` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
+    /// cfg ではなく実行時に非対応環境を除く（補助関数を全 cfg で参照させ dead_code を避ける）。
+    /// 本番と同じ `ROUND_TRIP_SUPPORTED` を渡すため、対応 cfg から macOS 等が抜けた回帰も検出する。
     #[test]
     fn idx_dir_argument_reaches_training_and_result_check() {
+        if !ROUND_TRIP_SUPPORTED {
+            return;
+        }
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
@@ -1649,7 +1647,7 @@ mod tests {
         std::fs::create_dir(&idx).unwrap();
         write_idx_dir(&idx, false);
         let save = tmp.path().join("model");
-        let o = run_with(&args_for(&idx, &save), true).unwrap();
+        let o = run_with(&args_for(&idx, &save), ROUND_TRIP_SUPPORTED).unwrap();
         assert_eq!(o.kind, "MNIST（IDX）");
         assert_eq!((o.n_train, o.n_test), (IDX_N_TRAIN, IDX_N_TEST));
         assert_eq!(o.report.test_logits.shape(), [IDX_N_TEST, NUM_CLASSES]);
@@ -1661,7 +1659,7 @@ mod tests {
         std::fs::create_dir(&bad_idx).unwrap();
         write_idx_dir(&bad_idx, true);
         let bad_save = tmp.path().join("bad-model");
-        let e = run_with(&args_for(&bad_idx, &bad_save), true)
+        let e = run_with(&args_for(&bad_idx, &bad_save), ROUND_TRIP_SUPPORTED)
             .err()
             .expect("ずらしたラベルは結果判定で失敗すること");
         assert!(e.to_string().contains("下限"), "{e}");
