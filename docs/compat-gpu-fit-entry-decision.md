@@ -13,7 +13,7 @@
 | 推奨形 | **案 B**（専用入口 `Sequential::fit_on`／`fit_on_with_callbacks` の追加。§4） |
 | 変更の種類 | **追加のみ**。既存 `fit` 系 6 系統・`FitConfig`・`train_step_resident` のシグネチャと挙動は不変 |
 | 公開状態 | **未公開・未承認**（承認は #4361。実装は #4374 配下の #4375〜#4378） |
-| 未対応構成 | store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6） |
+| 未対応構成 | **静的に判定できる未対応**（層・損失・optimizer・組合せ）は store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6）。データを見て初めて決まる未対応（E5。`CrossEntropy` の target 符号化案を採る場合のみ）は検証後・転送前の別段で返す（§4 E5） |
 | `unsafe`・依存 | 追加なし |
 | REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は #4360 が §11 に記入（→ §11） |
 
@@ -161,7 +161,7 @@ impl Sequential {
 | 区分 | 事象 | エラー |
 |---|---|---|
 | 既存の処理が返すもの | 入力検証・未 compile・容量確保の失敗など、既存の `fit`／`fit_with_callbacks` が返すもの | **既存と同じ型・variant**（`AutodiffError::InvalidArgument`、`AutodiffError::Shape(..)` 等。既存を正とし、本記録は列挙しない。`BackendError::InvalidArgument` ではない） |
-| GPU 固有の未対応 | 未対応の層・損失・optimizer・組合せ（§6・E1・E3） | `AutodiffError::Backend(BackendError::Unsupported(String))`（`String` に理由を入れる） |
+| GPU 固有の未対応 | 未対応の層・損失・optimizer・組合せ（§6・E1・E3）。加えて、`Loss::CrossEntropy` の target を f32 へ符号化する案を採った場合に限り、クラス添字が 2^24 を超える有効なデータ（E5。発生条件と検証順序は §4 の E5 を参照。既存の形状・クラス範囲検証の後に判定する） | `AutodiffError::Backend(BackendError::Unsupported(String))`（`String` に理由を入れる） |
 | デバイス・バックエンド由来 | デバイス不在・範囲外 ordinal | `tape_for` の戻り値は `Result<Tape, BackendError>`。`Err(e)` を `AutodiffError::Backend(e)`（既存の `From<BackendError> for AutodiffError`）で包んで返す。`e` の variant と内容は変えない |
 | 〃 | 状態の poison 等 | `AutodiffError::Backend(BackendError::StorePoisoned)`（P6 と同じ） |
 
@@ -178,7 +178,7 @@ impl Sequential {
 
 - 暗黙の CPU フォールバック（`tape_for(device)` の代わりに `crate::tape()` で回す）と、演算単位のホスト
   フォールバック（`BackendOps` 内でホストへ落とす。`train-step-resident-parts-design.md` と同じ方針）は**禁止**する
-- 未対応構成は store を作る前に `Unsupported`（エラー表）で拒否する（位置は E1）。同一デバイス内で別の計算経路
+- 静的に判定できる未対応構成は store を作る前に `Unsupported`（エラー表）で拒否する（位置は E1）。データ依存の未対応（E5）はこの事前拒否の対象外で、既存の検証後に判定する。同一デバイス内で別の計算経路
   （Tape 経路）へ切り替えるかとその条件は、本記録では規範にせず §17 と #4360 に委ねる（→ §9）
 - 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・未対応の損失と
   optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・`validation_split`（解除は #4360）・
@@ -239,14 +239,15 @@ impl Sequential {
 **推奨（未承認。承認は #4361）**。**tolerance・baseline の数値は書かない**。REQ-2 の判定式、`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` は変えない。
 
 - **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`、および検証データを指定した構成では各 epoch の `History.val_loss`。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7）。この参照経路はテスト専用で、実行時の経路ではない
+  - **段階ごとの参照経路と担当**: 現行の `forward_resident` は `contains_resident_unsupported_layer` により `Conv2d`・`MaxPool2d`・Norm・`Embedding`・Attention・プーリングを含むモデルを `Unsupported` で拒否するため、上の手順で組めるのは段階 1（MLP）だけである（担当 #4378）。段階 2（CNN。担当 #4383）・段階 3（Transformer。担当 #4386 配下の #4387〜#4391）は `forward_resident` を参照経路に使えない。各担当 issue が、同一デバイス上で実行可能な独立の参照経路（その層の順伝播・逆伝播を Tape 側の演算で層ごとに組むテスト内の経路）を確認して用意する。用意できない層が残る場合は、その段階の同一デバイス比較は成立しないものとして本項を満たしたことにせず、CPU 版の `fit` との比較（次項）と実機 parity（#4392）だけで合否を判断してよいかを #4361 に上げる（参照経路が無いことを黙って省略しない）
 - **CPU 版（既存の `fit`）との比較**: 判定は REQ-2 の統一複合判定。対象は `History.loss`・`val_loss`・最終パラメータ・`predict`。比較範囲は誤差が蓄積しにくい短い学習（少ない epoch・step。具体値は #4378 のテスト設計）に限る。それより長い学習で外れた場合も判定は緩めず、所有者が決める事項として #4361 に上げる（テストのコメントに明記）。`fit_on(Device::Cpu)` と `fit` が bit 一致するかは本記録では**未確認**で、#4378 が既存テスト（`device_store.rs` の store 上の SGD とホスト optimizer の比較の有無）を確かめる。確かめられなければ統一複合判定にする
 - **baseline 方式**: 使えるのは、使うカーネルが `.claude/rules/coding-rust.md` の条件（単一の連続縮約ループと結合順序が異なるもの。CUDA Tensor Core、Metal split-K）に当たる場合に限る。その場合は各カーネルの既存の決定記録の方式に従う（CUDA は形状二分方式、Metal split-K は全形状一律）。baseline の値は #4394・#4395 の実機実測値だけを使い、人間の承認を経て登録する。テストは既定の設定で回し、`set_cuda_gemm_precision` の opt-in と `FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない
 - **(ii)(b) Tape 経路だけが成立する構成**: Phase 3 では Tape 経路を許さない（§9）ので該当しない。将来許すときの条件として記録する: 比較先は CPU の `fit`、判定は統一複合判定
 - **(iii) 離散的な結果**:
   - 同一デバイスの Tape 参照との比較では、(ii)(a) が bit 一致なので完全一致を要求する。**予測クラスと callback の判断（監視値の大小・停止 epoch・保存 epoch・学習率の列）は、`val_loss` や `predict` の合格から導かず、直接比較して一致を確認する**（`History` の列と metrics の値も同様）
   - CPU 版との比較では、一般には一致を要求しない。要求するのは、テストが前提条件を assert した入力に限る。前提条件は REQ-2 の判定式から導く「反転しない」条件である
-    - argmax 系の metrics: **各 epoch の実際の検証バッチの logits**（`val_loss` や最終 `predict` の合格では代用しない。epoch ごとに重みが違うため、各 epoch の検証バッチ分を比較対象に含める）について、(1) 両経路の logits が統一複合判定に合格すること、(2) CPU 側 logits の各行で top-1 と top-2 の差が、その行の変動範囲の 2 倍を超えること（変動範囲は下記「許容幅の定義」）を、テストが assert する
-    - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ変動範囲の 2 倍を超えること。比較は直前の最良値だけでなく、順位に関わる全候補（epoch ごとの監視値）との間で行い、いずれの組でも反転しないこと
+    - argmax 系の metrics: **各 epoch の実際の検証バッチの logits**（`val_loss` や最終 `predict` の合格では代用しない。epoch ごとに重みが違うため、各 epoch の検証バッチ分を比較対象に含める）について、(1) 両経路の logits が統一複合判定に合格すること、(2) CPU 側 logits の各行で、首位の許容区間の下端が他のすべての候補の許容区間の上端を厳密に上回ること（首位の値 v₁・他の候補の値 v_j について v₁ − w(v₁) > v_j + w(v_j)。w は下記「許容幅の定義」の値ごとの半幅）を、テストが assert する
+    - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、下記の w(a) + w(b) を超えること。比較は直前の最良値だけでなく、順位に関わる全候補（epoch ごとの監視値）との間で行い、いずれの組でも反転しないこと
     - 許容幅の定義: 実際の判定式（`tensor-core::tolerance::composite_close_f32`）は `diff < 1e-5` または `diff / max(|actual|, |reference|, 1e-12) < 1e-3` で、相対誤差の分母に実測値側の絶対値も入る。このため CPU 参照値 v に対して合格する実測値 x の集合は v を中心とした対称な区間ではなく、|x − v| < max(1e-5, 1e-3·max(|x|, |v|)) を満たす区間になる。x が v より大きい側では x < v/(1 − 1e-3) まで合格しうる（相対幅が 1e-3/(1 − 1e-3) ≈ 1.001e-3 に広がる）。そこで変動範囲は**保守的な半幅** w(v) = max(1e-5, 1.002e-3·|v|)（片側の最大幅 max(1e-5, 1e-3/(1 − 1e-3)·|v|) 以上であり、両側を覆う）と定める。この w は判定の緩和ではなく、「反転しない」ことを確実にするためにテスト入力を選ぶ幅を過小に見積もらないための上限である。比較する 2 値 a・b について、|a − b| > w(a) + w(b)（`min_delta` を含む比較では、|a − b| と `min_delta` の差が同じ w(a) + w(b) を超える）ことをテストが assert する。全候補との順位が、各値が w の範囲内で動いても反転しないことを条件とする
     - **反転防止条件の正は f32 角点評価**（上の w による余裕は入力を選ぶ目安で、合否の根拠は次の評価である）: 実装の比較は f32 で丸めて行う（`EarlyStopping` は `callbacks.rs::is_improvement` の `value < best - min_delta`／`value > best + min_delta`、`ReduceLrOnPlateau` は `reduce_lr_on_plateau.rs::is_better` の 4 式。いずれも `best - threshold`・`best * (1.0 ∓ threshold)` を f32 で計算してから比較する）。テストは、比較に入る値ごとに `composite_close_f32` を満たす許容区間 [lo, hi]（f64 で端点を求め f32 へ外向きに丸める）を作り、**実装と同じ f32 の式**を各値の区間の端点の全組合せ（`value` と `best` の下端・上端の 2×2 = 4 点）に適用して、4 点すべてで比較結果が CPU 側の実値の結果と同じになることを assert する。f32 の丸め・加減算・定数倍は単調なので、端点で結果が揃えば区間全体で揃う（`best` が負で Rel 式の係数が働く場合も単調性は保たれ、この 4 点評価でそのまま足りる）。丸め誤差（約 2^-24 の相対幅）は式の評価に含まれ、別途の加算項は要らない。これは新しい許容誤差ではなく入力の選び方の条件である
     - `LrSchedule::plateau` の判定境界（上の角点評価が正で、以下は目安の幅）: `ReduceLrOnPlateau` の改善判定は `a < best*(1 − threshold)`（Min + Rel。既定の `ThresholdMode::Rel`）、`a < best − threshold`（Min + Abs）、`a > best*(1 + threshold)`（Max + Rel）、`a > best + threshold`（Max + Abs）で、監視値 a と判定境界の双方が動く。境界の変動幅は境界式ごとに定める。**Abs では threshold は定数なので境界の変動幅は w(best)**（境界 = best ∓ threshold の平行移動）。**Rel では境界の変動幅は abs(1 ± threshold)·w(best)**（best の変動が係数 (1 ± threshold) 倍されて境界に伝わる）。さらに境界値自体を f32 で計算する丸め（境界の絶対値の 2^-24 倍程度）も境界の変動幅に加える。目安の条件は、使う比較式ごとに |a − boundary| > w(a) + (上記の境界の変動幅) をテストが assert することとする（w(boundary) で代用しない。例: Min + Abs で best=1000・threshold=999・a=0.99 では boundary=1 で w(boundary) は w(best) より桁違いに小さく、w(boundary) を使うと判定が反転しうる）
@@ -282,8 +283,8 @@ impl Sequential {
 | 正常終了時 | 0 | ≤ P + S | ≤ 1（重みと optimizer 状態を 1 回の待ちにまとめて取得する前提。下記） |
 | `Err` の終了 | 0（E2 は呼び出し前にホスト側で保持した重みで戻す） | 0 | 0 |
 
-- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v·m + k) + P·Σ_e c_e + P + S（m は検証 1 バッチあたりの D2H 数で、分類 metrics なしは 1、方式 (a) で loss と予測クラスを別々に取得するなら 2、同一 D2H にまとめるなら 1、方式 (b) は 1（loss のみ）。k は epoch 末の混同行列の取得回数で、方式 (b) のとき 1（B_v ≥ 1 の epoch のみ）、それ以外は 0。ホスト待ちの合計にも同じ k を加える。c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
-- **分類 metrics の予測クラス**: `ConfusionAccumulator` が使う予測クラスは検証バッチごとにホストへ必要になる。(a) loss と予測クラスを同一の D2H（1 回の同期）にまとめる、または (b) 分類集計（混同行列）をデバイス上に置き、取得時点を epoch 末の 1 回に定める、のいずれかを #4376 が選び、上の m と合計式に反映する。計数テスト（#4376）は分類 metrics ありの構成も含め、選んだ方式の上限以下であることを**方式ごとの期待値**で検証する: 方式 (a)（同一 D2H）は m=1・k=0、方式 (a)（別々）は m=2・k=0、方式 (b) は m=1・k=1。例: E=2・B_t=3・B_v=1 の方式 (b) の検証側 D2H は 2·(1+1)=4 回以下
+- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v·m + k) + P·Σ_e c_e + P + S（m は検証 1 バッチあたりの D2H 数で、分類 metrics なしは 1、方式 (a2) で loss と予測クラスを別々に取得するなら 2、方式 (a1) で同一 D2H にまとめるなら 1、方式 (b) は 1（loss のみ）。k は epoch 末の混同行列の取得回数で、方式 (b) のとき 1（B_v ≥ 1 の epoch のみ）、それ以外は 0。ホスト待ちの合計にも同じ k を加える。c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
+- **分類 metrics の予測クラス**: `ConfusionAccumulator` が使う予測クラスは検証バッチごとにホストへ必要になる。(a1) loss と予測クラスを同一の D2H（1 回の同期）にまとめる（m=1）、(a2) loss と予測クラスを別々に取得する（m=2。ホスト待ちも別々で最大 2）、または (b) 分類集計（混同行列）をデバイス上に置き、取得時点を epoch 末の 1 回に定める、のいずれかを #4376 が選び、上の m と合計式に反映する。計数テスト（#4376）は分類 metrics ありの構成も含め、選んだ方式の上限以下であることを**方式ごとの期待値**で検証する: 方式 (a1)（同一 D2H）は m=1・k=0、方式 (a2)（別々）は m=2・k=0、方式 (b) は m=1・k=1。例: E=2・B_t=3・B_v=1 の方式 (b) の検証側 D2H は 2·(1+1)=4 回以下
 - `LrSchedule`・ロガー・`Lambda` は転送 0
 - **H2D に伴う暗黙のホスト待ち（CUDA）**: 表の「ホスト待ち」は明示の同期（`sync`・`download` の待ち）の回数である。CUDA の `MemoryOps::upload` は既定で pageable ホストメモリからの転送で、ドライバが一時 pinned バッファへ同期的にステージングするため（`crates/backend-cuda/src/host_staging.rs` の「現行の CUDA H2D」節）、**H2D 1 回ごとにホストが待ちうる**。`sync` を数える mock・CPU デバイスではこの待ちを検出できない。そこで本記録は、pinned 転送への切替（`set_pinned_h2d_enabled` のグローバルな opt-in）を前提にせず、**暗黙の待ちの上限を H2D 回数そのもの**（上の合計式の H2D）として予算に含める。「待ちを増やさない」ことの確認は計数テストの対象外とし、#4394 が実機で H2D の所要時間・回数を記録する（新しい baseline にはしない。pinned 経路を使う最適化は別 issue の候補で、本記録の範囲外）
 - **epoch 末 callback のスナップショットの同期回数**: P ≥ 2 では `MemoryOps::download` ごとに同期点があるため、テンソルごとに待つと上の「≤ c」を満たさない。成立条件は、正常終了時と同じ一括取得（全テンソルの読み出しを発行してから 1 回だけ待つ仕組み）を callback のスナップショットにも適用することとする。その仕組みを適用しない場合の上限は、スナップショット 1 回あたり P 回の待ち（epoch e では ≤ c_e·P。c_e を満たすのではなく c_e·P に定め直す）とし、#4361 で承認事項として挙げる
