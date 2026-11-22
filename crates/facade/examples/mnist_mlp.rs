@@ -1634,16 +1634,33 @@ mod tests {
         .into_iter()
     }
 
-    /// `ROUND_TRIP_SUPPORTED` が実際の `load_model` の挙動と一致することを確かめる。
-    /// 小さなモデルを `save_model` → `load_model` し、成功可否が定数と同じであること、
-    /// 失敗する場合は `Unsupported` 由来であることを見る。読み込み側だけが対応環境を広げた場合に落ちる。
+    /// `ROUND_TRIP_SUPPORTED` と比較するための、`save_model` → `load_model` の実際の対応状況を返す。
+    /// 非対応は `ModelIoError::Io` の `ErrorKind::Unsupported`（save・load のどちら側でも）に限り
+    /// `false` とし、それ以外のエラー（破損・権限等）は内容を表示してテストを失敗させる。
     fn probe_load_model_supported() -> bool {
+        use fandhe_ai::compat::ModelIoError;
+        let is_unsupported = |e: &ModelIoError| matches!(e, ModelIoError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported);
         let tmp = TempDirGuard::new("mnist-probe");
         let dir = tmp.path().join("m");
         let model = build_model().unwrap();
         create_save_dir(&dir).unwrap();
-        save_model(&model, &dir).unwrap();
-        load_model(&dir).is_ok()
+        if let Err(e) = save_model(&model, &dir) {
+            assert!(
+                is_unsupported(&e),
+                "save_model が Unsupported 以外で失敗: {e:?}"
+            );
+            return false;
+        }
+        match load_model(&dir) {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(
+                    is_unsupported(&e),
+                    "load_model が Unsupported 以外で失敗: {e:?}"
+                );
+                false
+            }
+        }
     }
 
     /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
