@@ -1631,12 +1631,34 @@ mod tests {
     /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
     /// 同じ `run_with` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
     /// cfg ではなく実行時に非対応環境を除く（補助関数を全 cfg で参照させ dead_code を避ける）。
-    /// 本番と同じ `ROUND_TRIP_SUPPORTED` を渡すため、対応 cfg から macOS 等が抜けた回帰も検出する。
+    /// 実行可否は本番定数ではなく、文書化された対応環境（Linux x86_64／aarch64・macOS）を表す
+    /// 独立の cfg 属性で決め、その環境で `ROUND_TRIP_SUPPORTED` が true であることも検証する。
+    /// 本番定義から macOS 等が誤って抜けても、テストが黙って成功せず落ちる。
     #[test]
     fn idx_dir_argument_reaches_training_and_result_check() {
-        if !ROUND_TRIP_SUPPORTED {
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos"
+        ))]
+        const DOCUMENTED_SUPPORTED: bool = true;
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos"
+        )))]
+        const DOCUMENTED_SUPPORTED: bool = false;
+        if !DOCUMENTED_SUPPORTED {
             return;
         }
+        assert!(
+            ROUND_TRIP_SUPPORTED,
+            "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
+        );
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
