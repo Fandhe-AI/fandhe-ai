@@ -992,7 +992,8 @@ fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynEr
 ```
 
 このコードブロックは `crates/facade/examples/mnist_mlp.rs` の `use` 以降、末尾の
-`#[cfg(test)]` 項目（テスト用モジュール）の手前までとバイト一致します。
+`#[cfg(test)]` 項目（テスト用モジュール）の手前までとバイト一致します（比較範囲の末尾にある
+区切りの空行 1 行は除きます）。
 
 ## 実行例
 

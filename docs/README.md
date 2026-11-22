@@ -13,6 +13,10 @@
 `docs/spec/`（正本 submodule。編集禁止）の構成は `CLAUDE.md` の Repository Structure 節を
 参照する。
 
+公開サイト原稿（`site/`）の example ページは `site/examples.md` が一覧で、`site/examples/mnist-fit.md`
+（`compile`／`fit`／`evaluate`／`predict` と `save_model`／`load_model` で MNIST を学習する
+`crates/facade/examples/mnist_mlp.rs` の解説。#4342）を含む。
+
 ```
 docs/
     ├── analysis/             # 他 ML フレームワーク・他ライブラリのコード解析記録群（コード非持ち込み・結論と出典のみを記録する。親イシュー #2089「他ライブラリのコード取得・詳細解析（負けセルの原因帰属）」Phase 2）

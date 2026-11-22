@@ -11,7 +11,7 @@
 | ページ | 内容 | 実行コマンド |
 |---|---|---|
 | [学習ループ](/examples/training-loop/) | `compat::Sequential` + `fandhe_ai::optim::Sgd` の手書き学習ループ | `cargo run -p fandhe-ai --example training_loop` |
-| [fit による MNIST 学習](/examples/mnist-fit/) | `compile`／`fit`／`evaluate`／`predict` と `save_model`／`load_model` の往復（合成データ既定・実 MNIST 対応） | `cargo run --release -p fandhe-ai --example mnist_mlp -- --save-dir <新しいパス>` |
+| [fit による MNIST 学習](/examples/mnist-fit/) | `compile`／`fit`／`evaluate`／`predict` と `save_model`／`load_model` の往復（合成データ既定・実 MNIST 対応） | `cargo run --release -p fandhe-ai --example mnist_mlp -- --save-dir './mnist_mlp_example_model'` |
 | [推論](/examples/inference/) | `predict()` と 明示的な `Tape` 経由 `forward()` の 2 経路 | `cargo run -p fandhe-ai --example inference` |
 | [GEMM ベンチ](/examples/gemm-bench/) | `Var::matmul` の 5 回計測中央値デモ | `cargo run --release -p fandhe-ai --example facade_gemm_bench` |
 
