@@ -306,6 +306,23 @@ pub fn save_safetensors_typed(
 /// [`save_safetensors_f32`] へ委譲するだけの 1 段の薄いラッパー（一時ファイル＋`rename` の
 /// 契約・エラーは同一）。facade の `fandhe_ai::interop::safetensors` から公開される。
 /// 既存関数は公開済みのため変えず別名で足した（`docs/facade-handson-usability-decision.md` §3）。
+///
+/// # 例
+///
+/// 利用者は facade の公開パス `fandhe_ai::interop::safetensors` から呼ぶ
+/// （本クレートは内部クレートで facade に依存できないため、例は実行しない。
+/// 実行される doctest は facade のモジュール冒頭ドキュメントにある）。
+///
+/// ```ignore
+/// use std::collections::HashMap;
+/// use fandhe_ai::Tensor;
+/// use fandhe_ai::interop::safetensors::{load_safetensors_f32_from_path, save_safetensors_f32_to_path};
+///
+/// let mut m: HashMap<String, Tensor<f32>> = HashMap::new();
+/// m.insert("w".into(), Tensor::new(vec![1.0f32, 2.0], &[2]).unwrap());
+/// save_safetensors_f32_to_path("w.safetensors", &m).unwrap(); // &str・String・PathBuf・&Path
+/// let back = load_safetensors_f32_from_path("w.safetensors").unwrap();
+/// ```
 pub fn save_safetensors_f32_to_path(
     path: impl AsRef<Path>,
     tensors: &HashMap<String, Tensor<f32>>,
@@ -317,6 +334,26 @@ pub fn save_safetensors_f32_to_path(
 ///
 /// 役割・契約は [`save_safetensors_f32_to_path`] と同じで、委譲先が
 /// [`save_safetensors_typed`] になる。
+///
+/// # 例（dtype を保ったまま保存・読み込み）
+///
+/// 利用者は facade の公開パス `fandhe_ai::interop::safetensors` から呼ぶ
+/// （本クレートは内部クレートで facade に依存できないため、例は実行しない）。
+/// f32 へ変換せず、保存時の dtype のまま往復する。
+///
+/// ```ignore
+/// use std::collections::HashMap;
+/// use fandhe_ai::Tensor;
+/// use fandhe_ai::interop::safetensors::{
+///     load_safetensors_typed_from_path, save_safetensors_typed_to_path, SafetensorsTensor,
+/// };
+///
+/// let mut m: HashMap<String, SafetensorsTensor> = HashMap::new();
+/// m.insert("ids".into(), SafetensorsTensor::I64(Tensor::new(vec![1i64, 2], &[2]).unwrap()));
+/// save_safetensors_typed_to_path("m.safetensors", &m).unwrap();
+/// let back = load_safetensors_typed_from_path("m.safetensors").unwrap();
+/// assert!(matches!(back["ids"], SafetensorsTensor::I64(_))); // I64 のまま
+/// ```
 pub fn save_safetensors_typed_to_path(
     path: impl AsRef<Path>,
     tensors: &HashMap<String, SafetensorsTensor>,
