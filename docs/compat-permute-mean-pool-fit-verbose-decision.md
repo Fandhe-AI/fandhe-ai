@@ -8,8 +8,8 @@
   1. `[B,T,D] → [B,D]` の系列平均に使える層がない（`add_global_pool`・`add_adaptive_avg_pool1d` は channels-first の `[N,C,L]` を仮定して最後の軸を縮約するため、`[B,T,D]` では T ではなく D が平均される。`add_global_pool(_, false)` は最後の軸を除いて `[B,T]`、`add_adaptive_avg_pool1d(1)` は最後の軸を長さ 1 で残して `[B,T,1]` になる）
   2. 軸を入れ替える層（permute／transpose）が `Sequential::add_*` にない
   3. `fit` に進捗表示がなく `LambdaCallback` で自作するしかない
-- **承認根拠**: **なし。未承認（#4401 待ち）**。本書は承認の根拠にならない。承認後に `docs/compat-api-scope.md` §5 の手続きで適用記録を残す
-- **別ファイルとした理由**: 同じハンズオン由来の `docs/facade-handson-usability-decision.md`（親 #4347・承認 #4350）は別ツリー・別承認で、本書の base には存在しない。追記先にせず新設した。#4352 が `FitConfig` に `Default` を入れる場合の相互作用は §13 に書く
+- **承認根拠**: **取得済み（2026-11-22）**。所有者が #4401 で推奨形を変更なしで承認した（<https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>。詳細は §13 末尾の「承認結果」）。`docs/compat-api-scope.md` §5 に公開形の記録を残した。公開状態は未公開
+- **別ファイルとした理由**: 同じハンズオン由来の `docs/facade-handson-usability-decision.md`（親 #4347・承認 #4350）は別ツリー・別承認で、本書の base には存在しない。追記先にせず新設した。#4352 が `FitConfig` に `Default` を入れる場合の相互作用は §13 に書く（承認は #4350 とは別で、いずれも 2026-11-22 に承認済み）
 - **境界**: 公開名の追加のみ。tolerance・baseline・ガードレール閾値・依存・`docs/spec`・CI は変えない。新しい Op・カーネルは作らない
 - **推奨（要約）**: 公開形は 5 つ。`Sequential::add_permute`・`add_transpose`・`add_mean`、`compat::Verbosity`、`FitConfig::verbose`。ONNX export は permute／transpose のみ実装、mean は対象外。進捗は既定 `Silent`・出力先 stderr
 
@@ -101,6 +101,13 @@
 
 #4352（#4415 系）が `FitConfig` に `Default` を入れた場合、#4408 は `Default` に `verbose: Silent` を含める。
 
+**承認結果（2026-11-22）**
+
+- 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>・2026-11-22
+- 承認者: 所有者（チャットでの明示指示。原文「承認します」）。論点 1〜11 は推奨どおりで、変更はない
+- 承認前に #4401 へ持ち越した確認項目（PR #4419 の Codex P2）は、承認した形を変えない記述の補足として §5（数値契約）へ反映した（平均プーリングの VJP は `mean_vjp` に従い `1/n` で割ってからブロードキャストする）
+- 実装は #4402（#4403・#4404）・#4405（#4406・#4407）・#4408
+
 ## 保守・運用チェックリスト（必須 9 節）
 
 ### 1. 公開形
@@ -135,7 +142,7 @@
 
 ### 5. 数値契約
 
-- REQ-2 の統一複合判定は不変。FMA 契約・f64 長軸縮約の契約への影響なし（mean は既存 `Var::mean`、VJP はブロードキャスト）
+- REQ-2 の統一複合判定は不変。FMA 契約・f64 長軸縮約の契約への影響なし（mean は既存 `Var::mean`）。平均プーリング（`add_mean`）の VJP は既存の `Op::Mean` と同じ `mean_vjp`（`crates/autodiff/src/grad.rs`）に従い、上流勾配を縮約要素数 `n`（縮約軸の長さ。系列長が 3 なら各位置の勾配は上流の 1/3）で割ってから入力形状へブロードキャストする。`1/n` の係数を掛けずに上流勾配をそのまま複製する実装は誤りで、gradcheck（#4406）はこの係数を独立に求めた期待値で確かめる
 - baseline の追加・更新: なし
 
 ### 6. 互換への影響
@@ -144,8 +151,8 @@
 
 ### 7. 適用記録・索引・追跡表
 
-- 適用記録の文案: `**適用記録（イシュー #4402・#4405・#4408・親 #4399。承認: <#4401 の所有者コメント URL>）**: <公開した名前・公開状態>`。承認後に各実装 PR が `docs/compat-api-scope.md` §5 へ追記する（本 PR では編集しない）
-- [ ] `docs/compat-api-scope.md` に適用記録を追記した（承認後・実装 PR）
+- 適用記録の文案: `**適用記録（イシュー #4402・#4405・#4408・親 #4399。承認: <#4401 の所有者コメント URL>）**: <公開した名前・公開状態>`。公開形の記録は承認済み（2026-11-22）として `docs/compat-api-scope.md` §5 に追加済みで、適用記録は各実装 PR が同 §5 へ追記する
+- [ ] `docs/compat-api-scope.md` に適用記録を追記した（承認済み・各実装 PR が実施）
 - [x] `docs/README.md` の索引を更新した（本 PR）
 - 追跡表 `docs/compat-matrix-ari-tracker.md`: 該当なし（追跡する 29 項目の対象外）
 
