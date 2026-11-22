@@ -10,7 +10,7 @@
 //!
 //! 終了コード 0 になるのは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）で、
 //! 学習・保存・読み込み・出力一致の確認がすべて成功した場合に限る。それ以外の環境では
-//! 保存または読み込みが失敗し、非 0 終了する。
+//! 起動直後（データ読み込み・学習・保存先の作成の前）に非 0 終了する。
 //!
 //! 実データの用意（利用者側の責務。example 自身はネットワークに出ず、sha256 値も同梱しない）:
 //! 1. 信頼できる配布元から MNIST の 4 ファイル（`.gz`）を取得する。
@@ -881,27 +881,75 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<(), DynError> {
-    let args = parse_args(std::env::args_os().skip(1))?;
-    check_save_dir_absent(&args.save_dir)?;
-    println!("保存先: {}", args.save_dir.display());
-    fandhe_ai::manual_seed(SEED_GLOBAL);
-    let (train, test, kind) = match args.source {
-        DataSource::Synthetic => (
+/// `save_model` → `load_model` の往復に対応する環境か。`load_model` の対応条件
+/// （`fs_guard::open_leaf_no_follow` の cfg。Linux x86_64／aarch64・macOS）と同じ条件を `cfg!` で写す。
+/// `cfg!` なので非対応ターゲットでも両分岐がコンパイルされる。facade に対応可否を返す公開関数が
+/// ないため example 側で持つ。`run` が [`check_round_trip_supported`] へ渡す。
+const ROUND_TRIP_SUPPORTED: bool = cfg!(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+));
+
+/// 往復に対応しない環境では Err を返す。`run_with` の最初に呼び、データ読み込み・学習・
+/// 保存先の作成より前に終了させる（学習の後に失敗して空ディレクトリや片側だけのファイルを残さない）。
+fn check_round_trip_supported(supported: bool) -> Result<(), DynError> {
+    if supported {
+        Ok(())
+    } else {
+        Err("この環境は save_model／load_model の往復に対応していない（対応: Linux x86_64／aarch64 と macOS）。\
+             データの読み込み・学習・保存先の作成をせずに終了する"
+            .into())
+    }
+}
+
+/// データ取得元から `(train, test, 表示名)` を作る。`run_with` からだけ呼ばれる。
+fn load_datasets(source: &DataSource) -> Result<(Dataset, Dataset, &'static str), DynError> {
+    match source {
+        DataSource::Synthetic => Ok((
             synthetic_mnist(N_TRAIN, SEED_TRAIN)?,
             synthetic_mnist(N_TEST, SEED_TEST)?,
             "合成 MNIST 形式データ",
-        ),
+        )),
         DataSource::Idx(dir) => {
-            let (train, test) = load_idx_mnist(&dir)?;
-            (train, test, "MNIST（IDX）")
+            let (train, test) = load_idx_mnist(dir)?;
+            Ok((train, test, "MNIST（IDX）"))
         }
-    };
+    }
+}
+
+/// `run_with` の成功結果。`run` は完了表示に使い、テストは実データ経路を通ったことの判別に使う。
+struct RunOutcome {
+    kind: &'static str,
+    n_train: usize,
+    n_test: usize,
+    report: Report,
+    diff: RoundTripDiff,
+}
+
+fn run() -> Result<(), DynError> {
+    let args = parse_args(std::env::args_os().skip(1))?;
+    let o = run_with(&args, ROUND_TRIP_SUPPORTED)?;
     println!(
-        "== MLP 784→{HIDDEN}→10 / {kind}（train={}, test={}） ==",
-        train.x.shape()[0],
-        test.x.shape()[0]
+        "完了: {}（train={}, test={}）test accuracy = {:.4}, 往復の bit 不一致 {}",
+        o.kind, o.n_train, o.n_test, o.report.test_acc, o.diff.bit_mismatches
     );
+    Ok(())
+}
+
+/// 引数解析後の本体。`run` と回帰テストの両方が同じ関数を通るので、引数からデータ選択・学習・
+/// 結果判定までの配線の回帰をテストが検出できる。`round_trip_supported` はテストで非対応環境を
+/// 再現するために注入する（本番は [`ROUND_TRIP_SUPPORTED`]）。
+fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynError> {
+    check_round_trip_supported(round_trip_supported)?;
+    check_save_dir_absent(&args.save_dir)?;
+    println!("保存先: {}", args.save_dir.display());
+    fandhe_ai::manual_seed(SEED_GLOBAL);
+    let (train, test, kind) = load_datasets(&args.source)?;
+    let (n_train, n_test) = (train.x.shape()[0], test.x.shape()[0]);
+    println!("== MLP 784→{HIDDEN}→10 / {kind}（train={n_train}, test={n_test}） ==");
     let mut model = build_model()?;
     let report = train_and_report(&mut model, &train, &test)?;
     check_result(&report)?;
@@ -913,7 +961,14 @@ fn run() -> Result<(), DynError> {
         diff.len,
         args.save_dir.display()
     );
-    check_round_trip(&diff)
+    check_round_trip(&diff)?;
+    Ok(RunOutcome {
+        kind,
+        n_train,
+        n_test,
+        report,
+        diff,
+    })
 }
 
 #[cfg(test)]

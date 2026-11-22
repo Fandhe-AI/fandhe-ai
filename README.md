@@ -114,7 +114,7 @@ cargo run -p fandhe-ai --example mnist_mlp --release -- --save-dir '/path/to/new
 cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'   # 実際の IDX ディレクトリのパスに置換する（引用符で囲む）
 ```
 
-終了コード 0 になるのは、`load_model` の対応環境（Linux x86_64／aarch64 と macOS）で学習・保存・読み込み・出力一致の確認がすべて成功した場合に限ります。それ以外の環境では保存または読み込みが失敗し、非 0 終了します。
+終了コード 0 になるのは、`load_model` の対応環境（Linux x86_64／aarch64 と macOS）で学習・保存・読み込み・出力一致の確認がすべて成功した場合に限ります。それ以外の環境では起動直後（データ読み込み・学習・保存先の作成の前）に非 0 終了します。
 
 ## クレート構成とサポート境界
 
