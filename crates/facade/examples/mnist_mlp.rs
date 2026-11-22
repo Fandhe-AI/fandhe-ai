@@ -1655,10 +1655,12 @@ mod tests {
         if !DOCUMENTED_SUPPORTED {
             return;
         }
-        assert!(
-            ROUND_TRIP_SUPPORTED,
-            "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
-        );
+        const {
+            assert!(
+                ROUND_TRIP_SUPPORTED,
+                "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
+            )
+        };
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
