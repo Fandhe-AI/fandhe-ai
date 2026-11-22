@@ -4510,6 +4510,26 @@ fn workspace_declares_prefetch_names_only_in_tensor_core_data() {
     );
 }
 
+/// イシュー #4352（承認 #4350）: `FitConfig` の `Default` とビルダー
+/// `epochs`／`batch_size` の facade 経由到達性と値を固定する。
+#[test]
+fn fit_config_default_and_epoch_batch_builders_are_reachable_via_facade_only() {
+    use fandhe_ai::compat::FitConfig;
+
+    fn assert_bounds<T: Default + Copy + Eq>() {}
+    assert_bounds::<FitConfig>();
+    let _d: fn() -> FitConfig = <FitConfig as Default>::default;
+    assert_eq!(FitConfig::default(), FitConfig::new(1, 32));
+
+    let e: fn(FitConfig, usize) -> FitConfig = FitConfig::epochs;
+    let b: fn(FitConfig, usize) -> FitConfig = FitConfig::batch_size;
+    let base = FitConfig::default();
+    assert_eq!(e(base, 10), FitConfig::new(10, 32));
+    assert_eq!(b(base, 64), FitConfig::new(1, 64));
+    assert_ne!(e(base, 10), base);
+    assert_ne!(b(base, 64), base);
+}
+
 /// Keras 風 `compile()`／`fit()`／`evaluate()`（イシュー #1761）の
 /// 新規公開型（`fandhe_ai::compat::{Loss, Optimizer, FitConfig,
 /// History}`）が `fandhe_ai` のみの import で構築でき、`FitTarget`
