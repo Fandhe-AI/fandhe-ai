@@ -69,7 +69,7 @@
 ## §4 推奨形（案 B）
 
 本記録の規範（「〜とする」）は次の 2 つに限る。(A) 公開形（入口の名前・署名・エラー型の区分・推奨案と比較）、
-(B) ユーザーから観測できる挙動の既存 CPU 入口との等価（本節の等価規定・(i)〜(iii)・例外 E1〜E4）。
+(B) ユーザーから観測できる挙動の既存 CPU 入口との等価（本節の等価規定・(i)〜(iii)・例外 E1〜E5）。
 内部実装の契約（経路の切替・store の扱い・転送・D2H の頻度等）は規範にせず §17 へ申し送る。
 
 理由: 既存 `fit` 系 6 系統と `FitConfig` を変えない・未対応の組合せをシグネチャで受けない・
@@ -147,8 +147,14 @@ impl Sequential {
   適用しない（既存の `run_fit` は成功済みバッチの更新と取得済みのベスト重みを残す）。callback の副作用
   （チェックポイント・ログ・最良値・進捗）は巻き戻さない。残存したチェックポイントの扱いは呼び出し側が担い、
   `Err` 時にチェックポイントが書かれていた場合の通知方法は #4360 で定める（→ §9）
-- E3（初期段階の `Unsupported`）: §6 の拒否一覧・`Ema`／`Swa`・`Lambda` の扱い（#4360。→ §9）
+- E3（初期段階の `Unsupported`）: §6 の拒否一覧・`Ema`／`Swa`・`Lambda` の扱い（#4360。→ §9）。データ依存の拒否は E5
 - E4（書き戻し時点）: ホストモデルへの書き戻しは終了時のみ
+- E5（データ依存の `Unsupported`）: `Loss::CrossEntropy` の target を f32 へ符号化して H2D する案（§9）を採るときに限り、
+  クラス添字が符号化の厳密範囲（2^24）を超える有効なデータで `AutodiffError::Backend(BackendError::Unsupported(String))`
+  を返してよい。E1 と違い**データを見て初めて決まる**ため転送前の静的検査ではなく、既存のクラス範囲検証
+  （形状・範囲外添字のエラー）を通過した**後**に判定する。優先順位は常に「既存のエラー（範囲外添字を含む）→ E5」で、
+  範囲外の添字を E5 で置き換えない。E5 は上の例外一覧の他項目と同様、この符号化案を採った場合の例外であり、
+  別の表現（i32 のまま H2D 等）に決まれば不要になる（#4363 が決め、不要なら本項を削除する）
 
 ### エラー表（(A)。新しいエラー型・variant は足さない。3 区分で variant は完全名で書く）
 
@@ -225,7 +231,7 @@ impl Sequential {
 | `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |
 | `accumulate_steps > 1`（#4421） | **Phase 3 では解除しない** | チェーンは backward と更新を 1 区間に融合している。蓄積には (1) step をまたいで勾配バッファを保持する部品、(2) 累積境界の非有限検査（既存は `InvalidArgument`）をデバイスで行う部品、またはそのための D2H が要り、§12 の上限も変わる。#4421 を閉じるかは #4361 の承認後に #4421 側で扱う | #4421 |
 | チェックポイントの通知（E2） | 新しい API・variant は足さない。#4375・#4377 の rustdoc に「`Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい重みを含みうる」と書く。確実に分けたい呼び出し側は、呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する | §4 のエラー表（新しい variant を足さない） | #4375・#4377 |
-| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密）。既存の形状・クラス範囲の検証の順序とエラー（範囲外の添字は従来どおりそのエラー）は維持し、範囲外エラーを符号化制約より優先する。有効なクラス添字が符号化の対応範囲（2^24）を超える場合に限って `Unsupported` を返す。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
+| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密）。既存の形状・クラス範囲の検証の順序とエラー（範囲外の添字は従来どおりそのエラー）は維持し、範囲外エラーを符号化制約より優先する。有効なクラス添字が符号化の対応範囲（2^24）を超える場合に限って `Unsupported` を返す（§4 の例外 E5。判定位置はクラス範囲検証の後）。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
 | `transformer_encoder` | `transformer_encoder_layer` は `contains_resident_unsupported_layer` の対象で、#4387〜#4390 の範囲（LayerNorm・Embedding・MHA）とは別の層型。#4391 で結合テストを書く前に #4386 で (1) 内部の合成（FFN・残差・dropout = 0）で対応する、(2) 範囲外にする、のどちらかを決める。決まらなければ所有者が決める事項として #4361 へ上げる | `sequential.rs` の `contains_resident_unsupported_layer` | #4386・#4391 |
 
 ## §10 数値一致の判定方式（REQ-2。#4360 で記入）
@@ -237,12 +243,13 @@ impl Sequential {
 - **baseline 方式**: 使えるのは、使うカーネルが `.claude/rules/coding-rust.md` の条件（単一の連続縮約ループと結合順序が異なるもの。CUDA Tensor Core、Metal split-K）に当たる場合に限る。その場合は各カーネルの既存の決定記録の方式に従う（CUDA は形状二分方式、Metal split-K は全形状一律）。baseline の値は #4394・#4395 の実機実測値だけを使い、人間の承認を経て登録する。テストは既定の設定で回し、`set_cuda_gemm_precision` の opt-in と `FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない
 - **(ii)(b) Tape 経路だけが成立する構成**: Phase 3 では Tape 経路を許さない（§9）ので該当しない。将来許すときの条件として記録する: 比較先は CPU の `fit`、判定は統一複合判定
 - **(iii) 離散的な結果**:
-  - 同一デバイスの Tape 参照との比較では、(ii)(a) が bit 一致なので完全一致を要求する
+  - 同一デバイスの Tape 参照との比較では、(ii)(a) が bit 一致なので完全一致を要求する。**予測クラスと callback の判断（監視値の大小・停止 epoch・保存 epoch・学習率の列）は、`val_loss` や `predict` の合格から導かず、直接比較して一致を確認する**（`History` の列と metrics の値も同様）
   - CPU 版との比較では、一般には一致を要求しない。要求するのは、テストが前提条件を assert した入力に限る。前提条件は REQ-2 の判定式から導く「反転しない」条件である
-    - argmax 系の metrics: CPU 側 logits の各行で top-1 と top-2 の差が、その行の変動範囲の 2 倍を超えること。変動範囲は下記「許容幅の定義」で定める
+    - argmax 系の metrics: **各 epoch の実際の検証バッチの logits**（`val_loss` や最終 `predict` の合格では代用しない。epoch ごとに重みが違うため、各 epoch の検証バッチ分を比較対象に含める）について、(1) 両経路の logits が統一複合判定に合格すること、(2) CPU 側 logits の各行で top-1 と top-2 の差が、その行の変動範囲の 2 倍を超えること（変動範囲は下記「許容幅の定義」）を、テストが assert する
     - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ変動範囲の 2 倍を超えること。比較は直前の最良値だけでなく、順位に関わる全候補（epoch ごとの監視値）との間で行い、いずれの組でも反転しないこと
     - 許容幅の定義: 実際の判定式（`tensor-core::tolerance::composite_close_f32`）は `diff < 1e-5` または `diff / max(|actual|, |reference|, 1e-12) < 1e-3` で、相対誤差の分母に実測値側の絶対値も入る。このため CPU 参照値 v に対して合格する実測値 x の集合は v を中心とした対称な区間ではなく、|x − v| < max(1e-5, 1e-3·max(|x|, |v|)) を満たす区間になる。x が v より大きい側では x < v/(1 − 1e-3) まで合格しうる（相対幅が 1e-3/(1 − 1e-3) ≈ 1.001e-3 に広がる）。そこで変動範囲は**保守的な半幅** w(v) = max(1e-5, 1.002e-3·|v|)（片側の最大幅 max(1e-5, 1e-3/(1 − 1e-3)·|v|) 以上であり、両側を覆う）と定める。この w は判定の緩和ではなく、「反転しない」ことを確実にするためにテスト入力を選ぶ幅を過小に見積もらないための上限である。比較する 2 値 a・b について、|a − b| > w(a) + w(b)（`min_delta` を含む比較では、|a − b| と `min_delta` の差が同じ w(a) + w(b) を超える）ことをテストが assert する。全候補との順位が、各値が w の範囲内で動いても反転しないことを条件とする
-    - `LrSchedule::plateau` の判定境界: `ReduceLrOnPlateau` の改善判定は `a < best*(1 − threshold)`（Min + Rel。既定の `ThresholdMode::Rel`）、`a < best − threshold`（Min + Abs）、`a > best*(1 + threshold)`（Max + Rel）、`a > best + threshold`（Max + Abs）で、監視値 a と判定境界の双方が動く。境界の変動幅は境界式ごとに定める。**Abs では threshold は定数なので境界の変動幅は w(best)**（境界 = best ∓ threshold の平行移動）。**Rel では境界の変動幅は abs(1 ± threshold)·w(best)**（best の変動が係数 (1 ± threshold) 倍されて境界に伝わる）。さらに境界値自体を f32 で計算する丸め（境界の絶対値の 2^-24 倍程度）も境界の変動幅に加える。反転防止条件は、使う比較式ごとに |a − boundary| > w(a) + (上記の境界の変動幅) をテストが assert することとする（w(boundary) で代用しない。例: Min + Abs で best=1000・threshold=999・a=0.99 では boundary=1 で w(boundary) は w(best) より桁違いに小さく、w(boundary) を使うと判定が反転しうる）
+    - **反転防止条件の正は f32 角点評価**（上の w による余裕は入力を選ぶ目安で、合否の根拠は次の評価である）: 実装の比較は f32 で丸めて行う（`EarlyStopping` は `callbacks.rs::is_improvement` の `value < best - min_delta`／`value > best + min_delta`、`ReduceLrOnPlateau` は `reduce_lr_on_plateau.rs::is_better` の 4 式。いずれも `best - threshold`・`best * (1.0 ∓ threshold)` を f32 で計算してから比較する）。テストは、比較に入る値ごとに `composite_close_f32` を満たす許容区間 [lo, hi]（f64 で端点を求め f32 へ外向きに丸める）を作り、**実装と同じ f32 の式**を各値の区間の端点の全組合せ（`value` と `best` の下端・上端の 2×2 = 4 点）に適用して、4 点すべてで比較結果が CPU 側の実値の結果と同じになることを assert する。f32 の丸め・加減算・定数倍は単調なので、端点で結果が揃えば区間全体で揃う（`best` が負で Rel 式の係数が働く場合も単調性は保たれ、この 4 点評価でそのまま足りる）。丸め誤差（約 2^-24 の相対幅）は式の評価に含まれ、別途の加算項は要らない。これは新しい許容誤差ではなく入力の選び方の条件である
+    - `LrSchedule::plateau` の判定境界（上の角点評価が正で、以下は目安の幅）: `ReduceLrOnPlateau` の改善判定は `a < best*(1 − threshold)`（Min + Rel。既定の `ThresholdMode::Rel`）、`a < best − threshold`（Min + Abs）、`a > best*(1 + threshold)`（Max + Rel）、`a > best + threshold`（Max + Abs）で、監視値 a と判定境界の双方が動く。境界の変動幅は境界式ごとに定める。**Abs では threshold は定数なので境界の変動幅は w(best)**（境界 = best ∓ threshold の平行移動）。**Rel では境界の変動幅は abs(1 ± threshold)·w(best)**（best の変動が係数 (1 ± threshold) 倍されて境界に伝わる）。さらに境界値自体を f32 で計算する丸め（境界の絶対値の 2^-24 倍程度）も境界の変動幅に加える。目安の条件は、使う比較式ごとに |a − boundary| > w(a) + (上記の境界の変動幅) をテストが assert することとする（w(boundary) で代用しない。例: Min + Abs で best=1000・threshold=999・a=0.99 では boundary=1 で w(boundary) は w(best) より桁違いに小さく、w(boundary) を使うと判定が反転しうる）
     - 持ち越した状態: callback の種類で扱いを分ける。`EarlyStopping` は `run_fit` が `EarlyStopping::reset_for_fit` で最良値と待機カウントをリセットするため、前提条件の比較対象は設定済みの閾値（`min_delta` 等）とリセット後の状態（最良値は未設定）とする。`ModelCheckpoint`・`LrSchedule` は過去の呼び出しの最良値・待機カウント・閾値を持ち越しうるため、前提条件の比較対象には開始時点の最良値と閾値も含める。一致を要求するテストの初期状態は、未使用の `ModelCheckpoint`・`LrSchedule`（最良値が未設定）に限るのを既定とする（`EarlyStopping` はリセットされるため再利用でもよい）
     - この前提は新しい許容誤差ではなく、テスト入力の選び方の条件である。前提を満たさない入力では一致を要求せず記録だけにする
 - **callback の呼び出し回数の解釈**: §4 (i) の「呼び出し回数は既存と同じ」は、「各経路が実際に実行した epoch の中での順序と回数」と解釈する。停止 epoch が一致するかは (iii) で扱う。§4 の文言は変えず、#4361 で承認事項として挙げる
@@ -270,13 +277,15 @@ impl Sequential {
 | 開始時（1 回） | ≤ P + S | 0 | 0 |
 | 学習 1 step | ≤ 2（x・y） | ≤ 1（loss スカラー） | ≤ 1（loss の読み出し。チェーン区間の中は 0） |
 | 検証 1 バッチ | ≤ 2 | ≤ 1（loss）。分類 metrics（`ConfusionAccumulator` 用の予測クラス）がある構成は ≤ 2（loss と予測クラス）。ただし loss と予測クラスを同一の D2H にまとめるなら ≤ 1 | ≤ 1（予測クラスと loss は同じ待ちにまとめる。別々に待つなら ≤ 2） |
+| epoch 末の混同行列の取得（方式 (b) のときだけ） | 0 | ≤ 1（epoch ごと。検証が 1 バッチでも検証バッチごとの loss の D2H に加えて発生するので epoch の D2H は計 2 回以上） | ≤ 1 |
 | epoch 末の callback | 0 | ≤ c_e·P（epoch e の値。`EarlyStopping` の `restore_best_weights` で改善したとき、`ModelCheckpoint` が保存するとき。同じ epoch で 1 回のスナップショットを共有してもよい） | ≤ c |
 | 正常終了時 | 0 | ≤ P + S | ≤ 1（重みと optimizer 状態を 1 回の待ちにまとめて取得する前提。下記） |
 | `Err` の終了 | 0（E2 は呼び出し前にホスト側で保持した重みで戻す） | 0 | 0 |
 
-- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v·m) + P·Σ_e c_e + P + S（m は検証 1 バッチあたりの D2H 数で、分類 metrics なしは 1、ありで loss と予測クラスを別々に取得するなら 2、同一 D2H にまとめるなら 1。c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
-- **分類 metrics の予測クラス**: `ConfusionAccumulator` が使う予測クラスは検証バッチごとにホストへ必要になる。(a) loss と予測クラスを同一の D2H（1 回の同期）にまとめる、または (b) 分類集計（混同行列）をデバイス上に置き、取得時点を epoch 末の 1 回に定める、のいずれかを #4376 が選び、上の m と合計式に反映する。計数テスト（#4376）は分類 metrics ありの構成も含め、選んだ方式の上限以下であることを検証する
+- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v·m + k) + P·Σ_e c_e + P + S（m は検証 1 バッチあたりの D2H 数で、分類 metrics なしは 1、方式 (a) で loss と予測クラスを別々に取得するなら 2、同一 D2H にまとめるなら 1、方式 (b) は 1（loss のみ）。k は epoch 末の混同行列の取得回数で、方式 (b) のとき 1（B_v ≥ 1 の epoch のみ）、それ以外は 0。ホスト待ちの合計にも同じ k を加える。c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
+- **分類 metrics の予測クラス**: `ConfusionAccumulator` が使う予測クラスは検証バッチごとにホストへ必要になる。(a) loss と予測クラスを同一の D2H（1 回の同期）にまとめる、または (b) 分類集計（混同行列）をデバイス上に置き、取得時点を epoch 末の 1 回に定める、のいずれかを #4376 が選び、上の m と合計式に反映する。計数テスト（#4376）は分類 metrics ありの構成も含め、選んだ方式の上限以下であることを**方式ごとの期待値**で検証する: 方式 (a)（同一 D2H）は m=1・k=0、方式 (a)（別々）は m=2・k=0、方式 (b) は m=1・k=1。例: E=2・B_t=3・B_v=1 の方式 (b) の検証側 D2H は 2·(1+1)=4 回以下
 - `LrSchedule`・ロガー・`Lambda` は転送 0
+- **H2D に伴う暗黙のホスト待ち（CUDA）**: 表の「ホスト待ち」は明示の同期（`sync`・`download` の待ち）の回数である。CUDA の `MemoryOps::upload` は既定で pageable ホストメモリからの転送で、ドライバが一時 pinned バッファへ同期的にステージングするため（`crates/backend-cuda/src/host_staging.rs` の「現行の CUDA H2D」節）、**H2D 1 回ごとにホストが待ちうる**。`sync` を数える mock・CPU デバイスではこの待ちを検出できない。そこで本記録は、pinned 転送への切替（`set_pinned_h2d_enabled` のグローバルな opt-in）を前提にせず、**暗黙の待ちの上限を H2D 回数そのもの**（上の合計式の H2D）として予算に含める。「待ちを増やさない」ことの確認は計数テストの対象外とし、#4394 が実機で H2D の所要時間・回数を記録する（新しい baseline にはしない。pinned 経路を使う最適化は別 issue の候補で、本記録の範囲外）
 - **epoch 末 callback のスナップショットの同期回数**: P ≥ 2 では `MemoryOps::download` ごとに同期点があるため、テンソルごとに待つと上の「≤ c」を満たさない。成立条件は、正常終了時と同じ一括取得（全テンソルの読み出しを発行してから 1 回だけ待つ仕組み）を callback のスナップショットにも適用することとする。その仕組みを適用しない場合の上限は、スナップショット 1 回あたり P 回の待ち（epoch e では ≤ c_e·P。c_e を満たすのではなく c_e·P に定め直す）とし、#4361 で承認事項として挙げる
 - **正常終了時のホスト待ちの前提**: 既存の `sync_device_param_store_to_host` は重みだけを取得し、CUDA の `MemoryOps::download` は呼び出しごとに同期点を持つ。したがって、重みと optimizer 状態を別々に `download` すると待ちは 1 回に収まらない。上限「≤ 1」は、重みと状態の D2H を 1 回の同期へまとめる仕組み（#4376 が実装する。例: 全テンソルの読み出しを発行してから 1 回だけ待つ）を前提とする。その仕組みが作れない場合の上限は、取得するテンソル数分の待ち（≤ P + S）に定め直し、#4361 で承認事項として挙げる。計測（#4376・#4394・#4395）は、実際の回数がどちらの上限に当たるかを記録する
 - **loss の読み出し方式**（§17 項目 9）: 段階 1 は step ごとに読む（P5 の `ResidentLoss::read` 相当）。既存の集計（`weighted_sum += loss as f64 * n_batch as f64`）をホストでそのまま再現でき、#4362・#4367 に loss スロットの仕組みを足す必要がない。epoch 単位の読み出しは Phase 3 の範囲外（後続の候補。起票するかは #4361 で所有者が決める）
