@@ -1,22 +1,41 @@
-//! 合成 MNIST 形式データで `compile` → `fit` → `evaluate` → `predict` を通す example（イシュー #4339・親 #4338）。
+//! MNIST 形式データで `compile` → `fit` → `evaluate` → `predict` を通す example（イシュー #4339・#4340・親 #4338）。
 //!
-//! 実行: `cargo run -p fandhe-ai --example mnist_mlp --release`（debug でも動くが遅い）。
+//! 実行:
+//! - 合成データ（既定・オフライン）: `cargo run -p fandhe-ai --example mnist_mlp --release`
+//!   （debug でも動くが遅い）
+//! - 実 MNIST: `cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'`  （パスは実際のディレクトリに置換する）
 //!
-//! - 入力 784 次元・10 クラスの MNIST と同じ形の**合成データ**を使う。実 MNIST ではなく、
-//!   ネットワーク取得もしない（オフラインで exit 0 になる）。
+//! 実データの用意（利用者側の責務。example 自身はネットワークに出ず、sha256 値も同梱しない）:
+//! 1. 信頼できる配布元から MNIST の 4 ファイル（`.gz`）を取得する。
+//! 2. `sha256sum` 等で、配布元が示す値と照合してデータの真正性を確かめる。
+//! 3. `gunzip` で展開し、次の固定ファイル名で 1 つのディレクトリに置く
+//!    （std だけでは gzip を展開できないため、展開済みであることを前提にする）。
+//!    - `train-images-idx3-ubyte`（`16 + N*784` バイト。標準の N は 60000）
+//!    - `train-labels-idx1-ubyte`（`8 + N` バイト）
+//!    - `t10k-images-idx3-ubyte`（`16 + N*784` バイト。標準の N は 10000）
+//!    - `t10k-labels-idx1-ubyte`（`8 + N` バイト）
+//!
+//! - 引数なしのときは入力 784 次元・10 クラスの MNIST と同じ形の**合成データ**を使う
+//!   （実 MNIST ではなく、オフラインで exit 0 になる）。
+//! - IDX 入力のディレクトリは利用者が管理する信頼できるローカルのものを前提にする。
+//!   通常ファイル以外は拒否するが、読み込み中の別プロセスによる差し替えは防がない。
+//! - IDX は magic・次元・件数・長さを先に検証し、不正な入力は型付きエラー（`IdxError`）で
+//!   非 0 終了にする。ファイル長にも上限を置き、巨大なヘッダによるメモリ枯渇を防ぐ。
 //! - 使うのは `fandhe_ai`（facade）の公開面と std だけ。`bench_harness` は非公開クレートで
 //!   facade の dev-dependency のため、公開パッケージに同梱される example からは使えない。
 //!   乱数は facade 公開の `Generator::new(固定シード)` の `multinomial`／`normal` で作る
 //!   （グローバル RNG を消費せず、学習用・評価用・クラスごとにシードを固定して決定的）。
 //! - `FitConfig::shuffle(true)` はグローバル RNG（`fandhe_ai::manual_seed`）を消費するため、
 //!   `main` の先頭で固定シードを設定し、再現性を保つ。
-//! - 兄弟イシューが土台にする分割: #4340 は `synthetic_mnist` と並ぶ IDX 読み込みを足し
-//!   （引数なしは合成データのまま）、#4341 は `train_and_report` が返す学習済みモデルへ
+//! - 兄弟イシューの分割: #4341 は `train_and_report` が返す学習済みモデルへ
 //!   save_model／load_model の bit 一致確認を足す。
 
 use fandhe_ai::compat::{FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential};
 use fandhe_ai::optim::AdamConfig;
 use fandhe_ai::{AutodiffError, Generator, Tensor};
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 type DynError = Box<dyn std::error::Error>;
 
@@ -79,6 +98,470 @@ fn synthetic_mnist(n: usize, seed: u64) -> Result<Dataset, DynError> {
         x: Tensor::new(data, &[n, IMAGE_LEN])?,
         y: Tensor::new(labels, &[n])?,
     })
+}
+
+// ---- IDX（MNIST 配布形式）読み込み（イシュー #4340） ----
+// 外部ファイルを読むため、ヘッダ検証（magic → ndim → 次元 → 長さの厳密一致）を終えてから
+// 確保・変換する。長さ計算は checked 演算で、不正入力でパニックしない。
+
+const TRAIN_IMAGES: &str = "train-images-idx3-ubyte";
+const TRAIN_LABELS: &str = "train-labels-idx1-ubyte";
+const TEST_IMAGES: &str = "t10k-images-idx3-ubyte";
+const TEST_LABELS: &str = "t10k-labels-idx1-ubyte";
+/// 画像件数の上限（標準 MNIST は最大 60000）。
+const MAX_ITEMS: u64 = 100_000;
+/// ファイル長の上限。最大件数の画像ファイル長（16 バイトのヘッダ + 件数 × 画素数）から導出する。
+const MAX_FILE_BYTES: u64 = MAX_ITEMS * (IMAGE_LEN as u64) + 16;
+const IDX_UBYTE: u8 = 0x08;
+const IMAGE_SIDE: u32 = 28;
+
+/// IDX 読み込みの型付きエラー。`run` で `DynError` へ載せ、`main` が `Display` を表示して非 0 終了にする。
+/// パスを持たない検証エラーは、ファイルを読む境界（`load_idx_split`）で `InFile` に包んで対象を示す。
+#[derive(Debug)]
+enum IdxError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    NotRegularFile {
+        path: PathBuf,
+    },
+    /// 固定名のエントリが symlink、または確認から open までに差し替わった。
+    Symlink {
+        path: PathBuf,
+    },
+    Gzipped,
+    TooLarge {
+        len: u64,
+    },
+    BadMagic {
+        expected_ndim: u8,
+        found: [u8; 4],
+    },
+    BadDims {
+        rows: u32,
+        cols: u32,
+    },
+    BadCount {
+        count: u64,
+    },
+    LengthMismatch {
+        expected: Option<u64>,
+        actual: u64,
+    },
+    CountMismatch {
+        images_path: PathBuf,
+        labels_path: PathBuf,
+        images: usize,
+        labels: usize,
+    },
+    LabelOutOfRange {
+        index: usize,
+        value: u8,
+    },
+    /// パスを持たない検証エラーに、対象ファイルを付与したもの。
+    InFile {
+        path: PathBuf,
+        source: Box<IdxError>,
+    },
+}
+
+impl IdxError {
+    /// パスを持たない検証エラーだけを `InFile` で包む。`Io`・`NotRegularFile`・`Symlink`・
+    /// `CountMismatch` は既にパスを持つため二重にしない。
+    fn in_file(self, path: &Path) -> Self {
+        match self {
+            Self::Io { .. }
+            | Self::NotRegularFile { .. }
+            | Self::Symlink { .. }
+            | Self::CountMismatch { .. }
+            | Self::InFile { .. } => self,
+            other => Self::InFile {
+                path: path.to_path_buf(),
+                source: Box::new(other),
+            },
+        }
+    }
+}
+
+impl fmt::Display for IdxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRegularFile { path } => write!(
+                f,
+                "IDX ファイル {} が通常ファイルでない（FIFO・デバイス等は受け付けない）",
+                path.display()
+            ),
+            Self::Symlink { path } => write!(
+                f,
+                "IDX ファイル {} が symlink（または検査後に差し替えられた）ため拒否する",
+                path.display()
+            ),
+            Self::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => write!(
+                f,
+                "IDX ファイル {} が見つからない（展開済みの 4 ファイルを置く）",
+                path.display()
+            ),
+            Self::Io { path, source } => {
+                write!(f, "IDX ファイル {} を読めない: {source}", path.display())
+            }
+            Self::Gzipped => write!(f, "gzip 圧縮のままである（gunzip で展開してから渡す）"),
+            Self::TooLarge { len } => {
+                write!(f, "ファイルが上限 {MAX_FILE_BYTES} バイトを超える（{len}）")
+            }
+            Self::BadMagic {
+                expected_ndim,
+                found,
+            } => write!(
+                f,
+                "IDX の magic が不正（期待: 0 0 8 {expected_ndim}、実際: {found:?}）"
+            ),
+            Self::BadDims { rows, cols } => {
+                write!(
+                    f,
+                    "画像サイズが {IMAGE_SIDE}x{IMAGE_SIDE} でない（{rows}x{cols}）"
+                )
+            }
+            Self::BadCount { count } => {
+                write!(f, "件数が不正（1..={MAX_ITEMS} の範囲外: {count}）")
+            }
+            Self::LengthMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "ファイル長がヘッダと一致しない（期待: {expected:?}、実際: {actual}）"
+                )
+            }
+            Self::CountMismatch {
+                images_path,
+                labels_path,
+                images,
+                labels,
+            } => write!(
+                f,
+                "画像件数 {images}（{}）とラベル件数 {labels}（{}）が一致しない",
+                images_path.display(),
+                labels_path.display()
+            ),
+            Self::InFile { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::LabelOutOfRange { index, value } => {
+                write!(
+                    f,
+                    "ラベル {index} 件目の値 {value} が 0..={} の範囲外",
+                    NUM_CLASSES - 1
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for IdxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InFile { source, .. } => Some(source.as_ref()),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn be_u32(b: &[u8], at: usize) -> Option<u32> {
+    let s = b.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// magic（先頭 4 バイト）を検証して件数を返す。gzip 先頭は専用エラーにする。
+fn check_magic(bytes: &[u8], ndim: u8) -> Result<u64, IdxError> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err(IdxError::Gzipped);
+    }
+    let mut found = [0u8; 4];
+    for (d, s) in found.iter_mut().zip(bytes) {
+        *d = *s;
+    }
+    if bytes.len() < 4
+        || found[0] != 0
+        || found[1] != 0
+        || found[2] != IDX_UBYTE
+        || found[3] != ndim
+    {
+        return Err(IdxError::BadMagic {
+            expected_ndim: ndim,
+            found,
+        });
+    }
+    let count = u64::from(be_u32(bytes, 4).ok_or(IdxError::LengthMismatch {
+        expected: None,
+        actual: bytes.len() as u64,
+    })?);
+    if count == 0 || count > MAX_ITEMS {
+        return Err(IdxError::BadCount { count });
+    }
+    Ok(count)
+}
+
+/// 検証済みの IDX ヘッダ。件数と期待ファイル長をここで一度だけ確定し、読み込み前の長さ照合・
+/// 読み込み後の変換・画像とラベルの件数照合が同じ値を使う（判定の分岐を防ぐ）。
+struct IdxHeader {
+    count: u64,
+    expected_len: u64,
+}
+
+/// ヘッダ（画像 16 バイト・ラベル 8 バイト）を検証して件数と期待ファイル長を返す。
+/// magic・件数・次元の検証と、期待長の checked 演算による算出はここだけで行う。
+/// `open_idx` が本体を読む前に 1 回だけ呼び、結果を `OpenedIdx` 経由で `IdxFile` に格納する。
+/// `parse_idx_images`／`parse_idx_labels` はヘッダを再解析せず、その検証済みデータを変換する。
+fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
+    let count = check_magic(bytes, ndim)?;
+    let short = || IdxError::LengthMismatch {
+        expected: None,
+        actual: bytes.len() as u64,
+    };
+    let (item_len, header_len) = if ndim == 3 {
+        let rows = be_u32(bytes, 8).ok_or_else(short)?;
+        let cols = be_u32(bytes, 12).ok_or_else(short)?;
+        if rows != IMAGE_SIDE || cols != IMAGE_SIDE {
+            return Err(IdxError::BadDims { rows, cols });
+        }
+        (IMAGE_LEN as u64, 16)
+    } else {
+        (1, 8)
+    };
+    let expected_len = count
+        .checked_mul(item_len)
+        .and_then(|n| n.checked_add(header_len))
+        .ok_or(IdxError::LengthMismatch {
+            expected: None,
+            actual: bytes.len() as u64,
+        })?;
+    Ok(IdxHeader {
+        count,
+        expected_len,
+    })
+}
+
+/// 検証済みヘッダの期待長に一致したバイト列（ヘッダを含む全体）。件数は同じヘッダ由来の
+/// `OpenedIdx::header` を使う。`OpenedIdx::read_body` だけが作る。
+struct IdxFile {
+    bytes: Vec<u8>,
+}
+
+/// 画像ファイル（3 次元）の画素を [0,1] へ正規化して変換する。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
+fn parse_idx_images(file: &IdxFile) -> Vec<f32> {
+    file.bytes[16..]
+        .iter()
+        .map(|&p| f32::from(p) / 255.0)
+        .collect()
+}
+
+/// ラベルファイル（1 次元）を変換する。値は 0..=9 に限る。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
+fn parse_idx_labels(file: &IdxFile) -> Result<Vec<i32>, IdxError> {
+    file.bytes[8..]
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            if usize::from(value) < NUM_CLASSES {
+                Ok(i32::from(value))
+            } else {
+                Err(IdxError::LabelOutOfRange { index, value })
+            }
+        })
+        .collect()
+}
+
+/// 固定名の IDX エントリを、symlink でない通常ファイルに限って開く（`libc` は使わず std だけで行う）。
+///
+/// - `symlink_metadata`（リンクをたどらない）で事前に種別を確かめ、symlink は `Symlink` で拒否する。
+///   固定名のエントリがディレクトリ外のファイルを指す脱出を防ぐ。FIFO などで `open` が
+///   書き手待ちになるのも、`open` の前の種別確認で避ける。
+/// - unix では開いたハンドルの (dev, ino) を事前の `symlink_metadata` と突き合わせ、`open` が
+///   返したハンドルが事前確認と別のファイルなら拒否する。`open` 自体がブロックする差し替え
+///   （確認後に FIFO へ置き換える等）は防がない（`O_NONBLOCK` 等は `libc` が要り依存承認の対象外）。
+///   ディレクトリは README が示す信頼済みの場所である前提で、この検査は多層防御に留まる。
+///   非 unix では事前確認のみ（std に同等の識別子がないため）。
+/// - 利用者が引数で渡したディレクトリ自体が symlink であることは拒否しない（利用者が明示した場所）。
+///   拒否するのはその直下の固定名エントリだけである。
+fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
+    let io = |source| IdxError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let pre = std::fs::symlink_metadata(path).map_err(io)?;
+    if pre.file_type().is_symlink() {
+        return Err(IdxError::Symlink {
+            path: path.to_path_buf(),
+        });
+    }
+    if !pre.is_file() {
+        return Err(IdxError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post = file.metadata().map_err(io)?;
+        if post.dev() != pre.dev() || post.ino() != pre.ino() {
+            return Err(IdxError::Symlink {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    Ok(file)
+}
+
+/// ヘッダとファイル長の検証を終え、本体（ペイロード）をまだ読んでいない IDX ファイル。
+/// 同じ open 済みハンドルで本体を読むため、検証後の差し替えを受けない。
+struct OpenedIdx {
+    file: std::fs::File,
+    /// 検証済みの先頭ヘッダのバイト列（本体の前に連結する）。
+    head: Vec<u8>,
+    header: IdxHeader,
+    path: PathBuf,
+}
+
+/// IDX ファイルを開き、固定長ヘッダを `parse_idx_header` で検証して実ファイル長との一致まで確かめる。
+/// 本体は読まない。呼び出し側（`load_idx_split`）は件数照合など安く判定できる拒否を済ませてから
+/// `OpenedIdx::read_body` で本体を読む（不正な巨大ファイルを先読みしない）。
+/// 通常ファイルだけを受け付け、固定名の symlink は拒否する（`open_regular`）。
+/// 検証エラーにパスは付けない（`load_idx_split` が `InFile` で付与する）。
+fn open_idx(path: &Path, ndim: u8) -> Result<OpenedIdx, IdxError> {
+    let io = |source| IdxError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = open_regular(path)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(IdxError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let len = meta.len();
+    if len > MAX_FILE_BYTES {
+        return Err(IdxError::TooLarge { len });
+    }
+    let mut file = file;
+    let mut head = Vec::new();
+    (&mut file)
+        .take(idx_header_len(ndim))
+        .read_to_end(&mut head)
+        .map_err(io)?;
+    let header = parse_idx_header(&head, ndim)?;
+    if header.expected_len != len {
+        return Err(IdxError::LengthMismatch {
+            expected: Some(header.expected_len),
+            actual: len,
+        });
+    }
+    Ok(OpenedIdx {
+        file,
+        head,
+        header,
+        path: path.to_path_buf(),
+    })
+}
+
+impl OpenedIdx {
+    /// 本体を読んで `IdxFile`（ヘッダを含む全バイト列）にする。
+    fn read_body(self) -> Result<IdxFile, IdxError> {
+        let Self {
+            file,
+            head,
+            header,
+            path,
+        } = self;
+        let io = |source| IdxError::Io {
+            path: path.clone(),
+            source,
+        };
+        let expected = header.expected_len;
+        // ヘッダは検証済みで、ハンドルの位置はその直後にある。読み取り中に伸びても期待長 + 1 で
+        // 止め、超過を余分な末尾データとして拒否する。
+        let mut buf = head;
+        // 本体長は検証済みの期待長と読み済みヘッダ長だけから決める（呼び出し側の ndim に依存しない）。
+        let body_len = expected.saturating_sub(buf.len() as u64);
+        file.take(body_len + 1).read_to_end(&mut buf).map_err(io)?;
+        if buf.len() as u64 != expected {
+            return Err(IdxError::LengthMismatch {
+                expected: Some(expected),
+                actual: buf.len() as u64,
+            });
+        }
+        Ok(IdxFile { bytes: buf })
+    }
+}
+
+/// IDX ヘッダの固定長（画像 16 バイト・ラベル 8 バイト）。
+fn idx_header_len(ndim: u8) -> u64 {
+    if ndim == 3 { 16 } else { 8 }
+}
+
+/// `open_idx` と `read_body` を続けて行う（本体を読む前に追加の拒否が要らない小さなファイル用）。
+fn read_idx_file(path: &Path, ndim: u8) -> Result<IdxFile, IdxError> {
+    open_idx(path, ndim)?.read_body()
+}
+
+/// 画像・ラベルの 1 組を読み、件数一致を検査して `Dataset` にする。ファイルを読む境界として、
+/// 検証エラーへ対象パスを付与する。ラベル（小さい）を先に読み、画像は本体を読む前のヘッダ段階で
+/// 件数を照合してから本体を読む（不一致なら最大約 75 MiB の読み込みと f32 展開へ進まない）。
+fn load_idx_split(dir: &Path, images: &str, labels: &str) -> Result<Dataset, DynError> {
+    let labels_path = dir.join(labels);
+    let images_path = dir.join(images);
+    let y = parse_idx_labels(&read_idx_file(&labels_path, 1).map_err(|e| e.in_file(&labels_path))?)
+        .map_err(|e| e.in_file(&labels_path))?;
+    let opened = open_idx(&images_path, 3).map_err(|e| e.in_file(&images_path))?;
+    let n = opened.header.count as usize;
+    if y.len() != n {
+        return Err(IdxError::CountMismatch {
+            images_path,
+            labels_path,
+            images: n,
+            labels: y.len(),
+        }
+        .into());
+    }
+    let image_file = opened.read_body().map_err(|e| e.in_file(&images_path))?;
+    let data = parse_idx_images(&image_file);
+    Ok(Dataset {
+        x: Tensor::new(data, &[n, IMAGE_LEN])?,
+        y: Tensor::new(y, &[n])?,
+    })
+}
+
+/// `dir` 直下の固定名 4 ファイルから `(train, test)` を読む。
+fn load_idx_mnist(dir: &Path) -> Result<(Dataset, Dataset), DynError> {
+    Ok((
+        load_idx_split(dir, TRAIN_IMAGES, TRAIN_LABELS)?,
+        load_idx_split(dir, TEST_IMAGES, TEST_LABELS)?,
+    ))
+}
+
+/// データの取得元。
+#[derive(Debug, PartialEq)]
+enum DataSource {
+    Synthetic,
+    Idx(PathBuf),
+}
+
+/// 引数 0 個は合成データ、1 個は IDX ディレクトリ、2 個以上はエラー。
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<DataSource, DynError> {
+    // UTF-8 でない引数でもパニックしないよう OsString のまま扱う。
+    let mut args: Vec<std::ffi::OsString> = args.collect();
+    match args.len() {
+        0 => Ok(DataSource::Synthetic),
+        1 => {
+            let dir = args.remove(0);
+            // 空のパスは `dir.join(固定名)` が相対パスになり、意図しないカレントのデータを読み得る。
+            if dir.is_empty() {
+                return Err(
+                    "IDX ディレクトリが空文字列（カレントディレクトリは `.` で指定する）".into(),
+                );
+            }
+            Ok(DataSource::Idx(PathBuf::from(dir)))
+        }
+        _ => Err(format!("引数は IDX ディレクトリ 1 個まで（指定: {args:?}）").into()),
+    }
 }
 
 /// 784→128→10 の MLP を組んで Adam + CrossEntropy で compile する。
@@ -150,30 +633,49 @@ fn check_result(r: &Report) -> Result<(), DynError> {
     Ok(())
 }
 
-/// 本 example は引数を受け付けない（#4340 が path 引数を追加する）。
-fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), DynError> {
-    // UTF-8 でない引数でもパニックしないよう OsString のまま扱う。
-    let extra: Vec<std::ffi::OsString> = args.collect();
-    if extra.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("引数は受け付けない（指定: {extra:?}）").into())
+/// 失敗は `Display`（`IdxError` の gunzip 案内等）を標準エラーへ出し、終了コード 1 にする。
+/// `Result` を返す `main` は `Debug` 形式で出すため、利用者向けメッセージが届かない。
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("エラー: {e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
-fn main() -> Result<(), DynError> {
-    parse_args(std::env::args_os().skip(1))?;
+fn run() -> Result<(), DynError> {
+    let source = parse_args(std::env::args_os().skip(1))?;
     fandhe_ai::manual_seed(SEED_GLOBAL);
-    let train = synthetic_mnist(N_TRAIN, SEED_TRAIN)?;
-    let test = synthetic_mnist(N_TEST, SEED_TEST)?;
-    println!("== MLP 784→{HIDDEN}→10 / 合成 MNIST 形式データ（train={N_TRAIN}, test={N_TEST}） ==");
+    let (train, test, kind) = match source {
+        DataSource::Synthetic => (
+            synthetic_mnist(N_TRAIN, SEED_TRAIN)?,
+            synthetic_mnist(N_TEST, SEED_TEST)?,
+            "合成 MNIST 形式データ",
+        ),
+        DataSource::Idx(dir) => {
+            let (train, test) = load_idx_mnist(&dir)?;
+            (train, test, "MNIST（IDX）")
+        }
+    };
+    println!(
+        "== MLP 784→{HIDDEN}→10 / {kind}（train={}, test={}） ==",
+        train.x.shape()[0],
+        test.x.shape()[0]
+    );
     let mut model = build_model()?;
     let report = train_and_report(&mut model, &train, &test)?;
     check_result(&report)
 }
 
 #[cfg(test)]
+#[path = "../tests/common/temp_dir.rs"]
+mod temp_dir;
+
+#[cfg(test)]
 mod tests {
+    use super::temp_dir::TempDirGuard;
     use super::*;
 
     #[test]
@@ -209,9 +711,357 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_rejects_extra() {
-        assert!(parse_args(std::iter::empty()).is_ok());
-        assert!(parse_args([std::ffi::OsString::from("x")].into_iter()).is_err());
+    fn parse_args_variants() {
+        use std::ffi::OsString;
+        assert_eq!(
+            parse_args(std::iter::empty()).unwrap(),
+            DataSource::Synthetic
+        );
+        assert_eq!(
+            parse_args([OsString::from("d")].into_iter()).unwrap(),
+            DataSource::Idx(PathBuf::from("d"))
+        );
+        assert!(parse_args([OsString::from("a"), OsString::from("b")].into_iter()).is_err());
+        // 空文字列は拒否し、`.` は受け付ける。
+        let e = parse_args([OsString::new()].into_iter()).unwrap_err();
+        assert!(e.to_string().contains('.'));
+        assert_eq!(
+            parse_args([OsString::from(".")].into_iter()).unwrap(),
+            DataSource::Idx(PathBuf::from("."))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(matches!(
+                parse_args([bad].into_iter()).unwrap(),
+                DataSource::Idx(_)
+            ));
+        }
+    }
+
+    /// `InFile` の内側の検証エラーを取り出す（variant の検査意図を保つ）。
+    fn inner(e: &DynError) -> Option<&IdxError> {
+        match e.downcast_ref::<IdxError>()? {
+            IdxError::InFile { source, .. } => Some(source.as_ref()),
+            other => Some(other),
+        }
+    }
+
+    /// `read_idx_file` と同じ手順（ヘッダ検証 → 実長照合）で `IdxFile` を作る。
+    fn idx_file(bytes: &[u8], ndim: u8) -> Result<IdxFile, IdxError> {
+        let header = parse_idx_header(bytes, ndim)?;
+        let actual = bytes.len() as u64;
+        if header.expected_len != actual {
+            return Err(IdxError::LengthMismatch {
+                expected: Some(header.expected_len),
+                actual,
+            });
+        }
+        Ok(IdxFile {
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    fn images_of(bytes: &[u8]) -> Result<(usize, Vec<f32>), IdxError> {
+        let f = idx_file(bytes, 3)?;
+        Ok((
+            parse_idx_header(bytes, 3)?.count as usize,
+            parse_idx_images(&f),
+        ))
+    }
+
+    fn labels_of(bytes: &[u8]) -> Result<Vec<i32>, IdxError> {
+        parse_idx_labels(&idx_file(bytes, 1)?)
+    }
+
+    fn images_bytes(count: u32, rows: u32, cols: u32, body: usize) -> Vec<u8> {
+        let mut v = vec![0, 0, 8, 3];
+        for n in [count, rows, cols] {
+            v.extend(n.to_be_bytes());
+        }
+        v.extend(std::iter::repeat_n(255u8, body));
+        v
+    }
+
+    fn labels_bytes(vals: &[u8]) -> Vec<u8> {
+        let mut v = vec![0, 0, 8, 1];
+        v.extend((vals.len() as u32).to_be_bytes());
+        v.extend(vals);
+        v
+    }
+
+    #[test]
+    fn idx_parses_valid() {
+        let mut img = images_bytes(3, 28, 28, 3 * IMAGE_LEN);
+        img[16] = 0;
+        let (n, data) = images_of(&img).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(data.len(), 3 * IMAGE_LEN);
+        assert_eq!(data[0], 0.0);
+        assert_eq!(data[1], 1.0);
+        assert_eq!(labels_of(&labels_bytes(&[0, 5, 9])).unwrap(), vec![0, 5, 9]);
+    }
+
+    #[test]
+    fn idx_rejects_bad_images() {
+        let ok = images_bytes(2, 28, 28, 2 * IMAGE_LEN);
+        let mut m = ok.clone();
+        m[0] = 1;
+        assert!(matches!(images_of(&m), Err(IdxError::BadMagic { .. })));
+        let mut m = ok.clone();
+        m[2] = 9;
+        assert!(matches!(images_of(&m), Err(IdxError::BadMagic { .. })));
+        // ラベルファイル（ndim=1）を画像として渡す。
+        assert!(matches!(
+            images_of(&labels_bytes(&[1, 2])),
+            Err(IdxError::BadMagic { .. })
+        ));
+        assert!(matches!(
+            images_of(&images_bytes(2, 27, 28, 2 * IMAGE_LEN)),
+            Err(IdxError::BadDims { .. })
+        ));
+        assert!(matches!(
+            images_of(&images_bytes(0, 28, 28, 0)),
+            Err(IdxError::BadCount { .. })
+        ));
+        assert!(matches!(
+            images_of(&images_bytes(100_001, 28, 28, 0)),
+            Err(IdxError::BadCount { .. })
+        ));
+        assert!(matches!(
+            images_of(&ok[..ok.len() - 1]),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+        let mut long = ok.clone();
+        long.push(0);
+        assert!(matches!(
+            images_of(&long),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+        assert!(matches!(
+            images_of(&ok[..10]),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+        assert!(matches!(
+            images_of(&[0, 0, 8]),
+            Err(IdxError::BadMagic { .. })
+        ));
+        assert!(matches!(
+            images_of(&[0x1f, 0x8b, 8, 0, 0, 0]),
+            Err(IdxError::Gzipped)
+        ));
+        // 件数が大きくても長さ不一致で拒否され、確保しない。
+        assert!(matches!(
+            images_of(&images_bytes(100_000, 28, 28, 10)),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn idx_rejects_bad_labels() {
+        assert!(matches!(
+            labels_of(&labels_bytes(&[0, 10])),
+            Err(IdxError::LabelOutOfRange {
+                index: 1,
+                value: 10
+            })
+        ));
+        let ok = labels_bytes(&[1, 2, 3]);
+        assert!(matches!(
+            labels_of(&ok[..ok.len() - 1]),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+        let mut long = ok.clone();
+        long.push(0);
+        assert!(matches!(
+            labels_of(&long),
+            Err(IdxError::LengthMismatch { .. })
+        ));
+        assert!(matches!(
+            labels_of(&images_bytes(1, 28, 28, IMAGE_LEN)),
+            Err(IdxError::BadMagic { .. })
+        ));
+        assert!(matches!(labels_of(&[0x1f, 0x8b]), Err(IdxError::Gzipped)));
+    }
+
+    #[test]
+    fn load_idx_dir_roundtrip_and_missing() {
+        let d = TempDirGuard::new("ok");
+        let img = images_bytes(3, 28, 28, 3 * IMAGE_LEN);
+        let lab = labels_bytes(&[0, 1, 2]);
+        for (name, bytes) in [
+            (TRAIN_IMAGES, &img),
+            (TRAIN_LABELS, &lab),
+            (TEST_IMAGES, &img),
+            (TEST_LABELS, &lab),
+        ] {
+            std::fs::write(d.path().join(name), bytes).unwrap();
+        }
+        let (train, test) = load_idx_mnist(d.path()).unwrap();
+        assert_eq!(train.x.shape(), [3, IMAGE_LEN]);
+        assert_eq!(test.y.shape(), [3]);
+        // 件数不一致
+        std::fs::write(d.path().join(TEST_LABELS), labels_bytes(&[0, 1])).unwrap();
+        let e = load_idx_mnist(d.path()).err().unwrap();
+        assert!(matches!(
+            inner(&e),
+            Some(IdxError::CountMismatch {
+                images: 3,
+                labels: 2,
+                ..
+            })
+        ));
+        // 欠落
+        std::fs::remove_file(d.path().join(TRAIN_IMAGES)).unwrap();
+        let e = load_idx_mnist(d.path()).err().unwrap();
+        assert!(matches!(
+            inner(&e),
+            Some(IdxError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_idx_file_rejects_fifo_and_directory() {
+        let d = TempDirGuard::new("special");
+        let p = d.path().join("fifo");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        // 書き手のいない FIFO は `open` がブロックする。種別確認が `open` の後へ移る退行を
+        // ハングではなくテスト失敗として検出するため、別スレッドで期限付きに待つ。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo = p.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(matches!(
+                read_idx_file(&fifo, 1),
+                Err(IdxError::NotRegularFile { .. })
+            ));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("FIFO でハングせず結果を返すはず"),
+            "FIFO は NotRegularFile で拒否される"
+        );
+        // ディレクトリも通常ファイルではない。
+        assert!(matches!(
+            read_idx_file(d.path(), 1),
+            Err(IdxError::NotRegularFile { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_idx_file_rejects_symlink_and_reads_regular() {
+        let outside = TempDirGuard::new("symlink-outside");
+        let d = TempDirGuard::new("symlink-dir");
+        let target = outside.path().join("real");
+        std::fs::write(&target, labels_bytes(&[0, 1, 2])).unwrap();
+        let link = d.path().join(TRAIN_LABELS);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_idx_file(&link, 1),
+            Err(IdxError::Symlink { .. })
+        ));
+        // ディレクトリ内の固定名 symlink は load 経路でも拒否される。
+        let e = load_idx_mnist(d.path()).err().unwrap();
+        assert!(matches!(inner(&e), Some(IdxError::Symlink { .. })));
+        // 通常ファイルなら読める。
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, labels_bytes(&[0, 1, 2])).unwrap();
+        assert_eq!(read_idx_file(&link, 1).unwrap().bytes.len(), 8 + 3);
+        // 利用者が渡すディレクトリ自体が symlink でも、直下が通常ファイルなら読める。
+        let dir_link = outside.path().join("dirlink");
+        std::os::unix::fs::symlink(d.path(), &dir_link).unwrap();
+        assert!(read_idx_file(&dir_link.join(TRAIN_LABELS), 1).is_ok());
+    }
+
+    #[test]
+    fn load_errors_name_the_offending_file() {
+        let d = TempDirGuard::new("path");
+        let img = images_bytes(1, 28, 28, IMAGE_LEN);
+        let lab = labels_bytes(&[0]);
+        for (name, bytes) in [
+            (TRAIN_IMAGES, &img),
+            (TRAIN_LABELS, &lab),
+            (TEST_IMAGES, &img),
+            (TEST_LABELS, &lab),
+        ] {
+            std::fs::write(d.path().join(name), bytes).unwrap();
+        }
+        // 評価用画像だけが gzip のまま: メッセージから置き直すファイルが分かる。
+        std::fs::write(d.path().join(TEST_IMAGES), [0x1f, 0x8b, 8, 0]).unwrap();
+        let e = load_idx_mnist(d.path()).err().unwrap();
+        assert!(matches!(inner(&e), Some(IdxError::Gzipped)));
+        let msg = e.to_string();
+        assert!(msg.contains(TEST_IMAGES) && msg.contains("gunzip"), "{msg}");
+        assert!(std::error::Error::source(e.downcast_ref::<IdxError>().unwrap()).is_some());
+    }
+
+    #[test]
+    fn open_idx_validates_without_reading_body() {
+        let d = TempDirGuard::new("open");
+        let p = d.path().join("img");
+        std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+        let o = open_idx(&p, 3).unwrap();
+        assert_eq!(o.header.count, 2);
+        assert_eq!(o.head.len(), 16);
+        // ハンドルはヘッダ直後にある（本体は読んでいない）。
+        let mut f = o.file;
+        assert_eq!(std::io::Seek::stream_position(&mut f).unwrap(), 16);
+    }
+
+    #[test]
+    fn read_body_rejects_file_resized_after_open() {
+        let d = TempDirGuard::new("resize");
+        let want = 16 + 2 * IMAGE_LEN as u64;
+        for (name, new_len) in [("grow", want + 5), ("shrink", want - 5)] {
+            let p = d.path().join(name);
+            std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+            let o = open_idx(&p, 3).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(new_len).unwrap();
+            assert!(
+                matches!(o.read_body(), Err(IdxError::LengthMismatch { .. })),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_idx_file_checks_header_before_payload() {
+        let d = TempDirGuard::new("hdr");
+        // 最大件数ちょうど: 期待長の算出はヘッダ単体で確かめる（最大サイズの実体は確保しない）。
+        let h = images_bytes(MAX_ITEMS as u32, 28, 28, 0);
+        assert_eq!(
+            parse_idx_header(&h[..16], 3).unwrap().expected_len,
+            MAX_FILE_BYTES
+        );
+        let p = d.path().join("small");
+        std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
+        assert_eq!(
+            read_idx_file(&p, 3).unwrap().bytes.len(),
+            16 + 2 * IMAGE_LEN
+        );
+        // 件数が上限超過: ペイロードを読む前に BadCount。
+        let q = d.path().join("over");
+        let mut h = images_bytes(MAX_ITEMS as u32 + 1, 28, 28, 0);
+        h.truncate(16);
+        std::fs::write(&q, &h).unwrap();
+        assert!(matches!(
+            read_idx_file(&q, 3),
+            Err(IdxError::BadCount { .. })
+        ));
+        // 実長がヘッダの期待長と異なる: 末尾余り・切り詰めとも拒否。
+        let r = d.path().join("extra");
+        std::fs::write(&r, images_bytes(2, 28, 28, 2 * IMAGE_LEN + 1)).unwrap();
+        assert!(matches!(
+            read_idx_file(&r, 3),
+            Err(IdxError::LengthMismatch { .. })
+        ));
     }
 
     #[test]
