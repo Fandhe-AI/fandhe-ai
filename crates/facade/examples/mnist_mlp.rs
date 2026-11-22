@@ -980,6 +980,10 @@ mod tests {
     use super::temp_dir::TempDirGuard;
     use super::*;
 
+    /// `fandhe_ai::manual_seed` はプロセス全体で 1 つのグローバル RNG を使い、`fit` の shuffle が
+    /// 消費する。学習するテストを並列に走らせると消費順が混ざって結果が非決定的になるため直列化する。
+    static TRAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn synthetic_is_deterministic_and_shaped() {
         let a = synthetic_mnist(20, 1).unwrap();
@@ -998,6 +1002,7 @@ mod tests {
     /// 固定シードの合成データで compile→fit→evaluate→predict を通し、`check_result` で検証する。
     #[test]
     fn train_and_report_passes_check_result() {
+        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fandhe_ai::manual_seed(SEED_GLOBAL);
         let train = synthetic_mnist(N_TRAIN, SEED_TRAIN).unwrap();
         let test = synthetic_mnist(N_TEST, SEED_TEST).unwrap();
@@ -1558,5 +1563,160 @@ mod tests {
         assert!(check_result(&r(vec![f32::NAN, 1.0], 1.0, 0.9)).is_err());
         assert!(check_result(&r(vec![1.0, 2.0], 1.0, 0.9)).is_err());
         assert!(check_result(&r(vec![2.0, 1.0], 1.0, 0.1)).is_err());
+    }
+
+    // ---- 実データ経路の回帰テスト（イシュー #4424） ----
+
+    /// 回帰テスト用 IDX の件数。合成データの `N_TRAIN`／`N_TEST` と異なる値にして、
+    /// ディレクトリ引数を無視して合成データへ戻る回帰を件数で検出できるようにする。
+    const IDX_N_TRAIN: usize = 1024;
+    const IDX_N_TEST: usize = 256;
+
+    /// `Dataset` を IDX 形式（画素は 0..=255 へ量子化）で `dir` へ書き出す。ヘッダは IDX 仕様の
+    /// リテラルで組み、本体側のヘッダ長定数とは独立に検査する。
+    fn write_idx_split(dir: &Path, images_name: &str, labels_name: &str, d: &Dataset) {
+        let n = d.x.shape()[0];
+        let mut img = vec![0, 0, 8, 3];
+        for v in [n as u32, 28, 28] {
+            img.extend(v.to_be_bytes());
+        }
+        img.extend(
+            d.x.as_slice()
+                .expect("画素スライスを取得できること")
+                .iter()
+                .map(|&v| (v * 255.0).round().clamp(0.0, 255.0) as u8),
+        );
+        std::fs::write(dir.join(images_name), img).unwrap();
+        let labels: Vec<u8> =
+            d.y.as_slice()
+                .expect("ラベルスライスを取得できること")
+                .iter()
+                .map(|&v| v as u8)
+                .collect();
+        std::fs::write(dir.join(labels_name), labels_bytes(&labels)).unwrap();
+    }
+
+    /// 固定シードの合成データを IDX 4 ファイルとして書き出す。`shift_test_labels` は評価用ラベルを
+    /// 1 つずらして、ディレクトリのラベルが結果判定まで届くことを負のケースで確かめるために使う。
+    fn write_idx_dir(dir: &Path, shift_test_labels: bool) {
+        let train = synthetic_mnist(IDX_N_TRAIN, SEED_TRAIN).unwrap();
+        let mut test = synthetic_mnist(IDX_N_TEST, SEED_TEST).unwrap();
+        if shift_test_labels {
+            let y: Vec<i32> = test
+                .y
+                .as_slice()
+                .unwrap()
+                .iter()
+                .map(|&v| (v + 1) % NUM_CLASSES as i32)
+                .collect();
+            test.y = Tensor::new(y, &[IDX_N_TEST]).unwrap();
+        }
+        write_idx_split(dir, TRAIN_IMAGES, TRAIN_LABELS, &train);
+        write_idx_split(dir, TEST_IMAGES, TEST_LABELS, &test);
+    }
+
+    fn args_for(idx_dir: &Path, save_dir: &Path) -> Args {
+        use std::ffi::OsString;
+        parse_args(
+            [
+                idx_dir.as_os_str().to_owned(),
+                OsString::from(SAVE_DIR_FLAG),
+                save_dir.as_os_str().to_owned(),
+            ]
+            .into_iter(),
+        )
+        .unwrap()
+    }
+
+    /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
+    /// 同じ `run_with` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "macos"
+    ))]
+    #[test]
+    fn idx_dir_argument_reaches_training_and_result_check() {
+        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_ne!(IDX_N_TRAIN, N_TRAIN);
+        assert_ne!(IDX_N_TEST, N_TEST);
+
+        // 正のケース。
+        let tmp = TempDirGuard::new("mnist-idx-run");
+        let idx = tmp.path().join("idx");
+        std::fs::create_dir(&idx).unwrap();
+        write_idx_dir(&idx, false);
+        let save = tmp.path().join("model");
+        let o = run_with(&args_for(&idx, &save), true).unwrap();
+        assert_eq!(o.kind, "MNIST（IDX）");
+        assert_eq!((o.n_train, o.n_test), (IDX_N_TRAIN, IDX_N_TEST));
+        assert_eq!(o.report.test_logits.shape(), [IDX_N_TEST, NUM_CLASSES]);
+        assert_eq!(o.diff.bit_mismatches, 0);
+        assert!(save.join("manifest.json").is_file());
+
+        // 負のケース: 評価用ラベルだけをずらすと、結果判定（正解率の下限）で落ち、保存先は作られない。
+        let bad_idx = tmp.path().join("bad-idx");
+        std::fs::create_dir(&bad_idx).unwrap();
+        write_idx_dir(&bad_idx, true);
+        let bad_save = tmp.path().join("bad-model");
+        let e = run_with(&args_for(&bad_idx, &bad_save), true)
+            .err()
+            .expect("ずらしたラベルは結果判定で失敗すること");
+        assert!(e.to_string().contains("下限"), "{e}");
+        assert_eq!(
+            std::fs::symlink_metadata(&bad_save).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    /// 非対応環境（注入）では、IDX の読み込みも保存先の作成もせずに終了する。環境に依らず走る。
+    #[test]
+    fn unsupported_environment_exits_before_loading_and_saving() {
+        let tmp = TempDirGuard::new("mnist-unsupported");
+        let missing_idx = tmp.path().join("no-such-idx");
+        let save = tmp.path().join("model");
+        let e = run_with(&args_for(&missing_idx, &save), false)
+            .err()
+            .expect("非対応環境は Err になること");
+        // 読み込みへ進んでいれば IdxError（Io）になる。
+        assert!(e.downcast_ref::<IdxError>().is_none(), "{e}");
+        assert!(e.to_string().contains("対応"), "{e}");
+        assert_eq!(
+            std::fs::symlink_metadata(&save).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(check_round_trip_supported(true).is_ok());
+        assert!(check_round_trip_supported(false).is_err());
+    }
+
+    /// ヘッダ長が IDX 仕様の値であること（定数の取り違えを固定する）。
+    #[test]
+    fn idx_header_lengths_match_spec() {
+        assert_eq!(idx_header_len(3), 16);
+        assert_eq!(idx_header_len(1), 8);
+        assert_eq!(MAX_FILE_BYTES, MAX_ITEMS * 784 + 16);
+    }
+
+    /// 変換が本体の先頭から始まること（ヘッダ長のずれで先頭が欠けたり混ざったりしない）。
+    #[test]
+    fn conversion_starts_at_body_start() {
+        let d = TempDirGuard::new("offset");
+        let mut img = images_bytes(2, 28, 28, 2 * IMAGE_LEN);
+        img[16] = 51; // 本体の先頭画素
+        let lab = labels_bytes(&[7, 3]);
+        let pi = d.path().join("i");
+        let pl = d.path().join("l");
+        std::fs::write(&pi, &img).unwrap();
+        std::fs::write(&pl, &lab).unwrap();
+        let data = parse_idx_images(&read_idx_file(&pi, 3).unwrap());
+        assert_eq!(data.len(), 2 * IMAGE_LEN);
+        assert_eq!(data[0], 51.0 / 255.0);
+        assert_eq!(data[1], 1.0);
+        assert_eq!(
+            parse_idx_labels(&read_idx_file(&pl, 1).unwrap()).unwrap(),
+            vec![7, 3]
+        );
     }
 }
