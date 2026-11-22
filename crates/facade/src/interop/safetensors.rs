@@ -198,8 +198,11 @@
 //!     })
 //!     .expect("一意な一時ディレクトリを作成できない");
 //! let path = dir.join("w.safetensors");
-//! let path_str = path.to_str().expect("一時パスが UTF-8 でない");
-//! save_safetensors_f32_to_path(path_str, &m).unwrap();
+//! // &str・String でも渡せる。OS 由来のパスが非 UTF-8 なら PathBuf のまま渡す
+//! match path.to_str() {
+//!     Some(path_str) => save_safetensors_f32_to_path(path_str, &m).unwrap(),
+//!     None => save_safetensors_f32_to_path(path.clone(), &m).unwrap(),
+//! }
 //! let back = load_safetensors_f32_from_path(path).unwrap();
 //! std::fs::remove_dir_all(&dir).unwrap();
 //! assert_eq!(back["w"].host_slice().to_vec(), vec![1.0, 2.0]);

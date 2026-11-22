@@ -118,20 +118,24 @@ fn all_path_types_work_for_save_and_load() {
     let expected_typed = typed_bytes(&typed);
 
     let p_str = dir.path().join("s.safetensors");
-    let s: &str = p_str.to_str().expect("UTF-8 パス");
-    save_safetensors_f32_to_path(s, &f32s).expect("&str save");
-    assert_f32_eq(
-        &load_safetensors_f32_from_path(s).expect("&str load"),
-        &f32s,
-    );
+    // 一時ディレクトリが非 UTF-8（TMPDIR 由来）なら文字列型の経路は検証できないため飛ばす。
+    // OS 由来のパスは PathBuf／&Path のまま渡す側で検証する。
+    if let Some(s) = p_str.to_str() {
+        save_safetensors_f32_to_path(s, &f32s).expect("&str save");
+        assert_f32_eq(
+            &load_safetensors_f32_from_path(s).expect("&str load"),
+            &f32s,
+        );
+    }
 
     let p_string = dir.path().join("string.safetensors");
-    let owned: String = p_string.to_str().expect("UTF-8 パス").to_string();
-    save_safetensors_f32_to_path(owned.clone(), &f32s).expect("String save");
-    assert_f32_eq(
-        &load_safetensors_f32_from_path(owned).expect("String load"),
-        &f32s,
-    );
+    if let Some(owned) = p_string.to_str().map(str::to_string) {
+        save_safetensors_f32_to_path(owned.clone(), &f32s).expect("String save");
+        assert_f32_eq(
+            &load_safetensors_f32_from_path(owned).expect("String load"),
+            &f32s,
+        );
+    }
 
     let p_buf: PathBuf = dir.path().join("buf.safetensors");
     save_safetensors_f32_to_path(p_buf.clone(), &f32s).expect("PathBuf save");
@@ -150,20 +154,22 @@ fn all_path_types_work_for_save_and_load() {
 
     // typed 版も 4 種を通す。
     let t_str = dir.path().join("ts.safetensors");
-    let ts: &str = t_str.to_str().expect("UTF-8 パス");
-    save_safetensors_typed_to_path(ts, &typed).expect("&str typed save");
-    assert_eq!(
-        typed_bytes(&load_safetensors_typed_from_path(ts).expect("load")),
-        expected_typed
-    );
+    if let Some(ts) = t_str.to_str() {
+        save_safetensors_typed_to_path(ts, &typed).expect("&str typed save");
+        assert_eq!(
+            typed_bytes(&load_safetensors_typed_from_path(ts).expect("load")),
+            expected_typed
+        );
+    }
 
     let t_string = dir.path().join("tstring.safetensors");
-    let towned = t_string.to_str().expect("UTF-8 パス").to_string();
-    save_safetensors_typed_to_path(towned.clone(), &typed).expect("String typed save");
-    assert_eq!(
-        typed_bytes(&load_safetensors_typed_from_path(towned).expect("load")),
-        expected_typed
-    );
+    if let Some(towned) = t_string.to_str().map(str::to_string) {
+        save_safetensors_typed_to_path(towned.clone(), &typed).expect("String typed save");
+        assert_eq!(
+            typed_bytes(&load_safetensors_typed_from_path(towned).expect("load")),
+            expected_typed
+        );
+    }
 
     let t_buf = dir.path().join("tbuf.safetensors");
     save_safetensors_typed_to_path(t_buf.clone(), &typed).expect("PathBuf typed save");
