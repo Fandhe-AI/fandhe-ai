@@ -225,22 +225,23 @@ impl Sequential {
 | `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |
 | `accumulate_steps > 1`（#4421） | **Phase 3 では解除しない** | チェーンは backward と更新を 1 区間に融合している。蓄積には (1) step をまたいで勾配バッファを保持する部品、(2) 累積境界の非有限検査（既存は `InvalidArgument`）をデバイスで行う部品、またはそのための D2H が要り、§12 の上限も変わる。#4421 を閉じるかは #4361 の承認後に #4421 側で扱う | #4421 |
 | チェックポイントの通知（E2） | 新しい API・variant は足さない。#4375・#4377 の rustdoc に「`Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい重みを含みうる」と書く。確実に分けたい呼び出し側は、呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する | §4 のエラー表（新しい variant を足さない） | #4375・#4377 |
-| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密。超える場合は `Unsupported`）。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
+| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密）。既存の形状・クラス範囲の検証の順序とエラー（範囲外の添字は従来どおりそのエラー）は維持し、範囲外エラーを符号化制約より優先する。有効なクラス添字が符号化の対応範囲（2^24）を超える場合に限って `Unsupported` を返す。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
 | `transformer_encoder` | `transformer_encoder_layer` は `contains_resident_unsupported_layer` の対象で、#4387〜#4390 の範囲（LayerNorm・Embedding・MHA）とは別の層型。#4391 で結合テストを書く前に #4386 で (1) 内部の合成（FFN・残差・dropout = 0）で対応する、(2) 範囲外にする、のどちらかを決める。決まらなければ所有者が決める事項として #4361 へ上げる | `sequential.rs` の `contains_resident_unsupported_layer` | #4386・#4391 |
 
 ## §10 数値一致の判定方式（REQ-2。#4360 で記入）
 
 **推奨（未承認。承認は #4361）**。**tolerance・baseline の数値は書かない**。REQ-2 の判定式、`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` は変えない。
 
-- **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7）。この参照経路はテスト専用で、実行時の経路ではない
+- **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`、および検証データを指定した構成では各 epoch の `History.val_loss`。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7）。この参照経路はテスト専用で、実行時の経路ではない
 - **CPU 版（既存の `fit`）との比較**: 判定は REQ-2 の統一複合判定。対象は `History.loss`・`val_loss`・最終パラメータ・`predict`。比較範囲は誤差が蓄積しにくい短い学習（少ない epoch・step。具体値は #4378 のテスト設計）に限る。それより長い学習で外れた場合も判定は緩めず、所有者が決める事項として #4361 に上げる（テストのコメントに明記）。`fit_on(Device::Cpu)` と `fit` が bit 一致するかは本記録では**未確認**で、#4378 が既存テスト（`device_store.rs` の store 上の SGD とホスト optimizer の比較の有無）を確かめる。確かめられなければ統一複合判定にする
 - **baseline 方式**: 使えるのは、使うカーネルが `.claude/rules/coding-rust.md` の条件（単一の連続縮約ループと結合順序が異なるもの。CUDA Tensor Core、Metal split-K）に当たる場合に限る。その場合は各カーネルの既存の決定記録の方式に従う（CUDA は形状二分方式、Metal split-K は全形状一律）。baseline の値は #4394・#4395 の実機実測値だけを使い、人間の承認を経て登録する。テストは既定の設定で回し、`set_cuda_gemm_precision` の opt-in と `FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない
 - **(ii)(b) Tape 経路だけが成立する構成**: Phase 3 では Tape 経路を許さない（§9）ので該当しない。将来許すときの条件として記録する: 比較先は CPU の `fit`、判定は統一複合判定
 - **(iii) 離散的な結果**:
   - 同一デバイスの Tape 参照との比較では、(ii)(a) が bit 一致なので完全一致を要求する
   - CPU 版との比較では、一般には一致を要求しない。要求するのは、テストが前提条件を assert した入力に限る。前提条件は REQ-2 の判定式から導く「反転しない」条件である
-    - argmax 系の metrics: CPU 側 logits の各行で top-1 と top-2 の差が「その行の統一複合判定の許容幅の 2 倍」を超えること
-    - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ許容幅の 2 倍を超えること
+    - argmax 系の metrics: CPU 側 logits の各行で top-1 と top-2 の差が、その行の変動範囲の 2 倍を超えること。変動範囲は下記「許容幅の定義」で定める
+    - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ変動範囲の 2 倍を超えること。比較は直前の最良値だけでなく、順位に関わる全候補（epoch ごとの監視値）との間で行い、いずれの組でも反転しないこと
+    - 許容幅の定義: CPU 参照値 v ごとに、統一複合判定を満たす値の集合 {x : |x − v| < max(1e-3·|v|, 1e-5)}（相対 1e-3 または絶対 1e-5 のうち緩い側。絶対誤差による救済を含む）の半幅 w(v) = max(1e-3·|v|, 1e-5) を変動範囲とする。比較する 2 値 a・b について、|a − b| > w(a) + w(b)（`min_delta` を含む比較では、|a − b| と `min_delta` の差が同じ w(a) + w(b) を超える）ことをテストが assert する。全候補との順位が、各値が w の範囲内で動いても反転しないことを条件とする
     - この前提は新しい許容誤差ではなく、テスト入力の選び方の条件である。前提を満たさない入力では一致を要求せず記録だけにする
 - **callback の呼び出し回数の解釈**: §4 (i) の「呼び出し回数は既存と同じ」は、「各経路が実際に実行した epoch の中での順序と回数」と解釈する。停止 epoch が一致するかは (iii) で扱う。§4 の文言は変えず、#4361 で承認事項として挙げる
 
@@ -260,18 +261,18 @@ impl Sequential {
 
 **推奨（未承認。承認は #4361）**。
 
-記号: E=実行した epoch 数、B_t=学習バッチ数／epoch（`drop_last` 適用後）、B_v=検証バッチ数／epoch、P=store のパラメータテンソル数、S=optimizer 状態のテンソル数（momentum なしの SGD は 0、momentum ありは P、Adam／AdamW は 2P）、c=その epoch に重みのスナップショットを取った callback の回数。数える単位は mock の診断カウンタ（`upload`・`download`・`sync`）の呼び出し回数。連結バッファの実装なら P は下がりうる（P は上限）。
+記号: E=実行した epoch 数、B_t=学習バッチ数／epoch（`drop_last` 適用後）、B_v=検証バッチ数／epoch、P=store のパラメータテンソル数、S=optimizer 状態のテンソル数（momentum なしの SGD は 0、momentum ありは P、Adam／AdamW は 2P）、c_e=epoch e に重みのスナップショットを取った callback の回数（c は c_e の略記として使う）。数える単位は mock の診断カウンタ（`upload`・`download`・`sync`）の呼び出し回数。連結バッファの実装なら P は下がりうる（P は上限）。
 
 | 区間 | H2D | D2H | ホスト待ち |
 |---|---|---|---|
 | 開始時（1 回） | ≤ P + S | 0 | 0 |
 | 学習 1 step | ≤ 2（x・y） | ≤ 1（loss スカラー） | ≤ 1（loss の読み出し。チェーン区間の中は 0） |
 | 検証 1 バッチ | ≤ 2 | ≤ 1 | ≤ 1 |
-| epoch 末の callback | 0 | ≤ c·P（`EarlyStopping` の `restore_best_weights` で改善したとき、`ModelCheckpoint` が保存するとき。同じ epoch で 1 回のスナップショットを共有してもよい） | ≤ c |
+| epoch 末の callback | 0 | ≤ c_e·P（epoch e の値。`EarlyStopping` の `restore_best_weights` で改善したとき、`ModelCheckpoint` が保存するとき。同じ epoch で 1 回のスナップショットを共有してもよい） | ≤ c |
 | 正常終了時 | 0 | ≤ P + S | ≤ 1 |
 | `Err` の終了 | 0（E2 は呼び出し前にホスト側で保持した重みで戻す） | 0 | 0 |
 
-- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v + c·P) + P + S
+- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v) + P·Σ_e c_e + P + S（c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
 - `LrSchedule`・ロガー・`Lambda` は転送 0
 - **loss の読み出し方式**（§17 項目 9）: 段階 1 は step ごとに読む（P5 の `ResidentLoss::read` 相当）。既存の集計（`weighted_sum += loss as f64 * n_batch as f64`）をホストでそのまま再現でき、#4362・#4367 に loss スロットの仕組みを足す必要がない。epoch 単位の読み出しは Phase 3 の範囲外（後続の候補。起票するかは #4361 で所有者が決める）
 - **計測（A09）**:
