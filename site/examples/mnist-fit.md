@@ -53,7 +53,7 @@ IDX ディレクトリは利用者が管理する信頼できるローカルの�
 ## 読みどころ
 
 モデルは 784→128→10 の MLP、Adam（lr=1e-3）、バッチ 64、3 epoch、`shuffle(true)` です
-（再現性のため `main` の先頭で `manual_seed` を固定します）。
+（再現性のため `run_with` が対応環境と保存先を確認した後、データ準備の前に `manual_seed(SEED_GLOBAL)` を呼んで固定します）。
 
 - `build_model`: `Sequential` を組み、`compile` で最適化器と損失を結びます。
 - `train_and_report`: `fit` で学習し、`evaluate` と `predict` で評価します。
@@ -1002,6 +1002,7 @@ fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynEr
 合成データでの実行結果です。
 
 ```
+保存先: /path/to/model
 == MLP 784→128→10 / 合成 MNIST 形式データ（train=4096, test=1024） ==
 epoch 1/3: loss = 0.6468
 epoch 2/3: loss = 0.0126

@@ -3,8 +3,9 @@
 `crates/facade/examples/` に実際にコンパイル・実行確認済みの example
 として置いてあるコードを転記したページです。すべて CPU バックエンドで
 完結するため、実機（CUDA/Metal）がない環境（GitHub ホステッド CI 含む）
-でもそのまま `cargo run` できます（`mnist_mlp` の save/load の往復だけは
-対応環境〈Linux x86_64／aarch64・macOS〉が必要です）。
+でもそのまま `cargo run` できます（ただし `mnist_mlp` を最後まで実行できる
+のは Linux x86_64／aarch64 と macOS に限ります。それ以外の環境では最初に
+対応環境を確認し、データ読み込みや学習の前に非 0 終了します）。
 
 ## ページ一覧・実行コマンド
 
