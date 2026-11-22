@@ -10,7 +10,7 @@
 //!
 //! 終了コード 0 になるのは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）で、
 //! 学習・保存・読み込み・出力一致の確認がすべて成功した場合に限る。それ以外の環境では
-//! 保存または読み込みが失敗し、非 0 終了する。
+//! 起動直後（データ読み込み・学習・保存先の作成の前）に非 0 終了する。
 //!
 //! 実データの用意（利用者側の責務。example 自身はネットワークに出ず、sha256 値も同梱しない）:
 //! 1. 信頼できる配布元から MNIST の 4 ファイル（`.gz`）を取得する。
@@ -135,8 +135,13 @@ const TEST_IMAGES: &str = "t10k-images-idx3-ubyte";
 const TEST_LABELS: &str = "t10k-labels-idx1-ubyte";
 /// 画像件数の上限（標準 MNIST は最大 60000）。
 const MAX_ITEMS: u64 = 100_000;
-/// ファイル長の上限。最大件数の画像ファイル長（16 バイトのヘッダ + 件数 × 画素数）から導出する。
-const MAX_FILE_BYTES: u64 = MAX_ITEMS * (IMAGE_LEN as u64) + 16;
+/// 画像ファイル（3 次元）のヘッダ長（magic 4 + 件数 4 + 行数 4 + 列数 4）。ヘッダ長の定義はここと
+/// [`LABELS_HEADER_LEN`] だけで、期待長の計算・ヘッダ読み取り・上限の導出は [`idx_header_len`] 経由で使う。
+const IMAGES_HEADER_LEN: u64 = 16;
+/// ラベルファイル（1 次元）のヘッダ長（magic 4 + 件数 4）。
+const LABELS_HEADER_LEN: u64 = 8;
+/// ファイル長の上限。最大件数の画像ファイル長（ヘッダ + 件数 × 画素数）から導出する。
+const MAX_FILE_BYTES: u64 = MAX_ITEMS * (IMAGE_LEN as u64) + IMAGES_HEADER_LEN;
 const IDX_UBYTE: u8 = 0x08;
 const IMAGE_SIDE: u32 = 28;
 
@@ -324,14 +329,26 @@ fn check_magic(bytes: &[u8], ndim: u8) -> Result<u64, IdxError> {
     Ok(count)
 }
 
-/// 検証済みの IDX ヘッダ。件数と期待ファイル長をここで一度だけ確定し、読み込み前の長さ照合・
-/// 読み込み後の変換・画像とラベルの件数照合が同じ値を使う（判定の分岐を防ぐ）。
+/// IDX ヘッダの固定長（画像 [`IMAGES_HEADER_LEN`]・ラベル [`LABELS_HEADER_LEN`]）。ヘッダ長を引く唯一の関数。
+fn idx_header_len(ndim: u8) -> u64 {
+    if ndim == 3 {
+        IMAGES_HEADER_LEN
+    } else {
+        LABELS_HEADER_LEN
+    }
+}
+
+/// 検証済みの IDX ヘッダ。件数・本体長・期待ファイル長をここで一度だけ確定し、読み込み前の長さ照合・
+/// 読み込み後の長さ照合・画像とラベルの件数照合が同じ値を使う（判定の分岐を防ぐ）。
 struct IdxHeader {
     count: u64,
+    /// ヘッダを除いた本体の長さ（`count * 1 件の長さ`）。
+    body_len: u64,
+    /// ヘッダ + 本体（= 期待ファイル長）。
     expected_len: u64,
 }
 
-/// ヘッダ（画像 16 バイト・ラベル 8 バイト）を検証して件数と期待ファイル長を返す。
+/// ヘッダ（長さは [`idx_header_len`]）を検証して件数・本体長・期待ファイル長を返す。
 /// magic・件数・次元の検証と、期待長の checked 演算による算出はここだけで行う。
 /// `open_idx` が本体を読む前に 1 回だけ呼び、結果を `OpenedIdx` 経由で `IdxFile` に格納する。
 /// `parse_idx_images`／`parse_idx_labels` はヘッダを再解析せず、その検証済みデータを変換する。
@@ -341,46 +358,46 @@ fn parse_idx_header(bytes: &[u8], ndim: u8) -> Result<IdxHeader, IdxError> {
         expected: None,
         actual: bytes.len() as u64,
     };
-    let (item_len, header_len) = if ndim == 3 {
+    let item_len = if ndim == 3 {
         let rows = be_u32(bytes, 8).ok_or_else(short)?;
         let cols = be_u32(bytes, 12).ok_or_else(short)?;
         if rows != IMAGE_SIDE || cols != IMAGE_SIDE {
             return Err(IdxError::BadDims { rows, cols });
         }
-        (IMAGE_LEN as u64, 16)
+        IMAGE_LEN as u64
     } else {
-        (1, 8)
+        1
     };
-    let expected_len = count
-        .checked_mul(item_len)
-        .and_then(|n| n.checked_add(header_len))
-        .ok_or(IdxError::LengthMismatch {
-            expected: None,
-            actual: bytes.len() as u64,
-        })?;
+    let overflow = || IdxError::LengthMismatch {
+        expected: None,
+        actual: bytes.len() as u64,
+    };
+    let body_len = count.checked_mul(item_len).ok_or_else(overflow)?;
+    let expected_len = body_len
+        .checked_add(idx_header_len(ndim))
+        .ok_or_else(overflow)?;
     Ok(IdxHeader {
         count,
+        body_len,
         expected_len,
     })
 }
 
-/// 検証済みヘッダの期待長に一致したバイト列（ヘッダを含む全体）。件数は同じヘッダ由来の
+/// 検証済みヘッダの本体長に一致した本体のバイト列（**ヘッダを含まない**）。変換関数はオフセットを
+/// 持たず先頭から読むため、ヘッダ長の二重定義によるずれが起きない。件数は同じヘッダ由来の
 /// `OpenedIdx::header` を使う。`OpenedIdx::read_body` だけが作る。
 struct IdxFile {
-    bytes: Vec<u8>,
+    body: Vec<u8>,
 }
 
 /// 画像ファイル（3 次元）の画素を [0,1] へ正規化して変換する。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
 fn parse_idx_images(file: &IdxFile) -> Vec<f32> {
-    file.bytes[16..]
-        .iter()
-        .map(|&p| f32::from(p) / 255.0)
-        .collect()
+    file.body.iter().map(|&p| f32::from(p) / 255.0).collect()
 }
 
 /// ラベルファイル（1 次元）を変換する。値は 0..=9 に限る。長さは `open_idx`／`OpenedIdx::read_body` が検証済み。
 fn parse_idx_labels(file: &IdxFile) -> Result<Vec<i32>, IdxError> {
-    file.bytes[8..]
+    file.body
         .iter()
         .enumerate()
         .map(|(index, &value)| {
@@ -439,8 +456,6 @@ fn open_regular(path: &Path) -> Result<std::fs::File, IdxError> {
 /// 同じ open 済みハンドルで本体を読むため、検証後の差し替えを受けない。
 struct OpenedIdx {
     file: std::fs::File,
-    /// 検証済みの先頭ヘッダのバイト列（本体の前に連結する）。
-    head: Vec<u8>,
     header: IdxHeader,
     path: PathBuf,
 }
@@ -481,45 +496,34 @@ fn open_idx(path: &Path, ndim: u8) -> Result<OpenedIdx, IdxError> {
     }
     Ok(OpenedIdx {
         file,
-        head,
         header,
         path: path.to_path_buf(),
     })
 }
 
 impl OpenedIdx {
-    /// 本体を読んで `IdxFile`（ヘッダを含む全バイト列）にする。
+    /// 本体を読んで `IdxFile`（ヘッダを含まない本体だけ）にする。
     fn read_body(self) -> Result<IdxFile, IdxError> {
-        let Self {
-            file,
-            head,
-            header,
-            path,
-        } = self;
+        let Self { file, header, path } = self;
         let io = |source| IdxError::Io {
             path: path.clone(),
             source,
         };
-        let expected = header.expected_len;
-        // ヘッダは検証済みで、ハンドルの位置はその直後にある。読み取り中に伸びても期待長 + 1 で
+        let body_len = header.body_len;
+        // ヘッダは検証済みで、ハンドルの位置はその直後にある。読み取り中に伸びても本体長 + 1 で
         // 止め、超過を余分な末尾データとして拒否する。
-        let mut buf = head;
-        // 本体長は検証済みの期待長と読み済みヘッダ長だけから決める（呼び出し側の ndim に依存しない）。
-        let body_len = expected.saturating_sub(buf.len() as u64);
-        file.take(body_len + 1).read_to_end(&mut buf).map_err(io)?;
-        if buf.len() as u64 != expected {
+        let mut body = Vec::new();
+        file.take(body_len + 1).read_to_end(&mut body).map_err(io)?;
+        if body.len() as u64 != body_len {
+            // 表示は従来どおりファイル全体長（ヘッダ長は期待長との差で求める）。
+            let header_len = header.expected_len - body_len;
             return Err(IdxError::LengthMismatch {
-                expected: Some(expected),
-                actual: buf.len() as u64,
+                expected: Some(header.expected_len),
+                actual: header_len + body.len() as u64,
             });
         }
-        Ok(IdxFile { bytes: buf })
+        Ok(IdxFile { body })
     }
-}
-
-/// IDX ヘッダの固定長（画像 16 バイト・ラベル 8 バイト）。
-fn idx_header_len(ndim: u8) -> u64 {
-    if ndim == 3 { 16 } else { 8 }
 }
 
 /// `open_idx` と `read_body` を続けて行う（本体を読む前に追加の拒否が要らない小さなファイル用）。
@@ -877,27 +881,84 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<(), DynError> {
-    let args = parse_args(std::env::args_os().skip(1))?;
-    check_save_dir_absent(&args.save_dir)?;
-    println!("保存先: {}", args.save_dir.display());
-    fandhe_ai::manual_seed(SEED_GLOBAL);
-    let (train, test, kind) = match args.source {
-        DataSource::Synthetic => (
+/// `save_model` → `load_model` の往復に対応する環境か。`load_model` の対応条件
+/// （`fs_guard::open_leaf_no_follow` の cfg。Linux x86_64／aarch64・macOS）と同じ条件を `cfg!` で写す。
+/// 実際の `load_model` の挙動との一致は回帰テスト（`probe_load_model_supported`）が検証する。
+/// `cfg!` なので非対応ターゲットでも両分岐がコンパイルされる。facade に対応可否を返す公開関数が
+/// ないため example 側で持つ。`run` が [`check_round_trip_supported`] へ渡す。
+const ROUND_TRIP_SUPPORTED: bool = cfg!(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+));
+
+/// 往復に対応しない環境では Err を返す。`run_with` の最初に呼び、データ読み込み・学習・
+/// 保存先の作成より前に終了させる（学習の後に失敗して空ディレクトリや片側だけのファイルを残さない）。
+fn check_round_trip_supported(supported: bool) -> Result<(), DynError> {
+    if supported {
+        Ok(())
+    } else {
+        Err("この環境は save_model／load_model の往復に対応していない（対応: Linux x86_64／aarch64 と macOS）。\
+             データの読み込み・学習・保存先の作成をせずに終了する"
+            .into())
+    }
+}
+
+/// データ取得元から `(train, test, 表示名)` を作る。`run_with` からだけ呼ばれる。
+fn load_datasets(source: &DataSource) -> Result<(Dataset, Dataset, &'static str), DynError> {
+    match source {
+        DataSource::Synthetic => Ok((
             synthetic_mnist(N_TRAIN, SEED_TRAIN)?,
             synthetic_mnist(N_TEST, SEED_TEST)?,
             "合成 MNIST 形式データ",
-        ),
+        )),
         DataSource::Idx(dir) => {
-            let (train, test) = load_idx_mnist(&dir)?;
-            (train, test, "MNIST（IDX）")
+            let (train, test) = load_idx_mnist(dir)?;
+            Ok((train, test, "MNIST（IDX）"))
         }
-    };
+    }
+}
+
+/// `run_with` の成功結果。`run` は完了表示に使い、テストは実データ経路を通ったことの判別に使う。
+struct RunOutcome {
+    kind: &'static str,
+    n_train: usize,
+    n_test: usize,
+    report: Report,
+    diff: RoundTripDiff,
+}
+
+/// 引数列の解析から `run_with` までを 1 つにつなぐ入口。`run` と回帰テストの両方がここを通るので、
+/// `run` が位置引数を落とす・解析後にデータ選択が変わるといった配線の回帰をテストが検出できる。
+fn run_from_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+    round_trip_supported: bool,
+) -> Result<RunOutcome, DynError> {
+    let args = parse_args(args)?;
+    run_with(&args, round_trip_supported)
+}
+
+fn run() -> Result<(), DynError> {
+    let o = run_from_args(std::env::args_os().skip(1), ROUND_TRIP_SUPPORTED)?;
     println!(
-        "== MLP 784→{HIDDEN}→10 / {kind}（train={}, test={}） ==",
-        train.x.shape()[0],
-        test.x.shape()[0]
+        "完了: {}（train={}, test={}）test accuracy = {:.4}, 往復の bit 不一致 {}",
+        o.kind, o.n_train, o.n_test, o.report.test_acc, o.diff.bit_mismatches
     );
+    Ok(())
+}
+
+/// 引数解析後の本体。[`run_from_args`] から呼ばれる。`round_trip_supported` はテストで非対応環境を
+/// 再現するために注入する（本番は [`ROUND_TRIP_SUPPORTED`]）。
+fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynError> {
+    check_round_trip_supported(round_trip_supported)?;
+    check_save_dir_absent(&args.save_dir)?;
+    println!("保存先: {}", args.save_dir.display());
+    fandhe_ai::manual_seed(SEED_GLOBAL);
+    let (train, test, kind) = load_datasets(&args.source)?;
+    let (n_train, n_test) = (train.x.shape()[0], test.x.shape()[0]);
+    println!("== MLP 784→{HIDDEN}→10 / {kind}（train={n_train}, test={n_test}） ==");
     let mut model = build_model()?;
     let report = train_and_report(&mut model, &train, &test)?;
     check_result(&report)?;
@@ -909,7 +970,14 @@ fn run() -> Result<(), DynError> {
         diff.len,
         args.save_dir.display()
     );
-    check_round_trip(&diff)
+    check_round_trip(&diff)?;
+    Ok(RunOutcome {
+        kind,
+        n_train,
+        n_test,
+        report,
+        diff,
+    })
 }
 
 #[cfg(test)]
@@ -920,6 +988,10 @@ mod temp_dir;
 mod tests {
     use super::temp_dir::TempDirGuard;
     use super::*;
+
+    /// `fandhe_ai::manual_seed` はプロセス全体で 1 つのグローバル RNG を使い、`fit` の shuffle が
+    /// 消費する。学習するテストを並列に走らせると消費順が混ざって結果が非決定的になるため直列化する。
+    static TRAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn synthetic_is_deterministic_and_shaped() {
@@ -939,6 +1011,7 @@ mod tests {
     /// 固定シードの合成データで compile→fit→evaluate→predict を通し、`check_result` で検証する。
     #[test]
     fn train_and_report_passes_check_result() {
+        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fandhe_ai::manual_seed(SEED_GLOBAL);
         let train = synthetic_mnist(N_TRAIN, SEED_TRAIN).unwrap();
         let test = synthetic_mnist(N_TEST, SEED_TEST).unwrap();
@@ -953,14 +1026,8 @@ mod tests {
         check_result(&report).unwrap();
         // fit 後のモデルで保存・復元の往復を検証する（学習の重複を避ける）。保存先はテストが
         // 作った一時ディレクトリ配下の未作成の子パスで、ガードの drop で片付く。
-        #[cfg(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            target_os = "macos"
-        ))]
-        {
+        // `ROUND_TRIP_SUPPORTED` の環境でだけ実行する。
+        if ROUND_TRIP_SUPPORTED {
             let tmp = TempDirGuard::new("mnist-save-roundtrip");
             let dir = tmp.path().join("model");
             let diff = save_and_verify(&model, &test.x, &report.test_logits, &dir).unwrap();
@@ -1185,7 +1252,7 @@ mod tests {
             });
         }
         Ok(IdxFile {
-            bytes: bytes.to_vec(),
+            body: bytes[idx_header_len(ndim) as usize..].to_vec(),
         })
     }
 
@@ -1398,7 +1465,7 @@ mod tests {
         // 通常ファイルなら読める。
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, labels_bytes(&[0, 1, 2])).unwrap();
-        assert_eq!(read_idx_file(&link, 1).unwrap().bytes.len(), 8 + 3);
+        assert_eq!(read_idx_file(&link, 1).unwrap().body.len(), 3);
         // 利用者が渡すディレクトリ自体が symlink でも、直下が通常ファイルなら読める。
         let dir_link = outside.path().join("dirlink");
         std::os::unix::fs::symlink(d.path(), &dir_link).unwrap();
@@ -1434,7 +1501,6 @@ mod tests {
         std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
         let o = open_idx(&p, 3).unwrap();
         assert_eq!(o.header.count, 2);
-        assert_eq!(o.head.len(), 16);
         // ハンドルはヘッダ直後にある（本体は読んでいない）。
         let mut f = o.file;
         assert_eq!(std::io::Seek::stream_position(&mut f).unwrap(), 16);
@@ -1468,10 +1534,7 @@ mod tests {
         );
         let p = d.path().join("small");
         std::fs::write(&p, images_bytes(2, 28, 28, 2 * IMAGE_LEN)).unwrap();
-        assert_eq!(
-            read_idx_file(&p, 3).unwrap().bytes.len(),
-            16 + 2 * IMAGE_LEN
-        );
+        assert_eq!(read_idx_file(&p, 3).unwrap().body.len(), 2 * IMAGE_LEN);
         // 件数が上限超過: ペイロードを読む前に BadCount。
         let q = d.path().join("over");
         let mut h = images_bytes(MAX_ITEMS as u32 + 1, 28, 28, 0);
@@ -1503,5 +1566,189 @@ mod tests {
         assert!(check_result(&r(vec![f32::NAN, 1.0], 1.0, 0.9)).is_err());
         assert!(check_result(&r(vec![1.0, 2.0], 1.0, 0.9)).is_err());
         assert!(check_result(&r(vec![2.0, 1.0], 1.0, 0.1)).is_err());
+    }
+
+    // ---- 実データ経路の回帰テスト（イシュー #4424） ----
+
+    /// 回帰テスト用 IDX の件数。合成データの `N_TRAIN`／`N_TEST` と異なる値にして、
+    /// ディレクトリ引数を無視して合成データへ戻る回帰を件数で検出できるようにする。
+    const IDX_N_TRAIN: usize = 1024;
+    const IDX_N_TEST: usize = 256;
+
+    /// `Dataset` を IDX 形式（画素は 0..=255 へ量子化）で `dir` へ書き出す。ヘッダは IDX 仕様の
+    /// リテラルで組み、本体側のヘッダ長定数とは独立に検査する。
+    fn write_idx_split(dir: &Path, images_name: &str, labels_name: &str, d: &Dataset) {
+        let n = d.x.shape()[0];
+        let mut img = vec![0, 0, 8, 3];
+        for v in [n as u32, 28, 28] {
+            img.extend(v.to_be_bytes());
+        }
+        img.extend(
+            d.x.as_slice()
+                .expect("画素スライスを取得できること")
+                .iter()
+                .map(|&v| (v * 255.0).round().clamp(0.0, 255.0) as u8),
+        );
+        std::fs::write(dir.join(images_name), img).unwrap();
+        let labels: Vec<u8> =
+            d.y.as_slice()
+                .expect("ラベルスライスを取得できること")
+                .iter()
+                .map(|&v| v as u8)
+                .collect();
+        std::fs::write(dir.join(labels_name), labels_bytes(&labels)).unwrap();
+    }
+
+    /// 固定シードの合成データを IDX 4 ファイルとして書き出す。`shift_test_labels` は評価用ラベルを
+    /// 1 つずらして、ディレクトリのラベルが結果判定まで届くことを負のケースで確かめるために使う。
+    fn write_idx_dir(dir: &Path, shift_test_labels: bool) {
+        let train = synthetic_mnist(IDX_N_TRAIN, SEED_TRAIN).unwrap();
+        let mut test = synthetic_mnist(IDX_N_TEST, SEED_TEST).unwrap();
+        if shift_test_labels {
+            let y: Vec<i32> = test
+                .y
+                .as_slice()
+                .unwrap()
+                .iter()
+                .map(|&v| (v + 1) % NUM_CLASSES as i32)
+                .collect();
+            test.y = Tensor::new(y, &[IDX_N_TEST]).unwrap();
+        }
+        write_idx_split(dir, TRAIN_IMAGES, TRAIN_LABELS, &train);
+        write_idx_split(dir, TEST_IMAGES, TEST_LABELS, &test);
+    }
+
+    /// `run` と同じ入口 `run_from_args` へ渡す引数列（位置引数 + 保存先フラグ）。
+    fn argv_for(idx_dir: &Path, save_dir: &Path) -> std::vec::IntoIter<std::ffi::OsString> {
+        vec![
+            idx_dir.as_os_str().to_owned(),
+            std::ffi::OsString::from(SAVE_DIR_FLAG),
+            save_dir.as_os_str().to_owned(),
+        ]
+        .into_iter()
+    }
+
+    /// `ROUND_TRIP_SUPPORTED` と比較するための、`save_model` → `load_model` の実際の対応状況を返す。
+    /// 非対応は `ModelIoError::Io` の `ErrorKind::Unsupported`（save・load のどちら側でも）に限り
+    /// `false` とし、それ以外のエラー（破損・権限等）は内容を表示してテストを失敗させる。
+    fn probe_load_model_supported() -> bool {
+        use fandhe_ai::compat::ModelIoError;
+        let is_unsupported = |e: &ModelIoError| matches!(e, ModelIoError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported);
+        let tmp = TempDirGuard::new("mnist-probe");
+        let dir = tmp.path().join("m");
+        let model = build_model().unwrap();
+        create_save_dir(&dir).unwrap();
+        if let Err(e) = save_model(&model, &dir) {
+            assert!(
+                is_unsupported(&e),
+                "save_model が Unsupported 以外で失敗: {e:?}"
+            );
+            return false;
+        }
+        match load_model(&dir) {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(
+                    is_unsupported(&e),
+                    "load_model が Unsupported 以外で失敗: {e:?}"
+                );
+                false
+            }
+        }
+    }
+
+    /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
+    /// 同じ `run_from_args` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
+    /// 実行可否は実際の `load_model` の挙動（プローブ）で決め、`ROUND_TRIP_SUPPORTED` との一致を
+    /// 全環境で検証する。
+    #[test]
+    fn idx_dir_argument_reaches_training_and_result_check() {
+        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let actually_supported = probe_load_model_supported();
+        assert_eq!(
+            ROUND_TRIP_SUPPORTED, actually_supported,
+            "ROUND_TRIP_SUPPORTED が load_model の実際の対応状況と一致しない"
+        );
+        if !actually_supported {
+            return;
+        }
+        assert_ne!(IDX_N_TRAIN, N_TRAIN);
+        assert_ne!(IDX_N_TEST, N_TEST);
+
+        // 正のケース。
+        let tmp = TempDirGuard::new("mnist-idx-run");
+        let idx = tmp.path().join("idx");
+        std::fs::create_dir(&idx).unwrap();
+        write_idx_dir(&idx, false);
+        let save = tmp.path().join("model");
+        let o = run_from_args(argv_for(&idx, &save), ROUND_TRIP_SUPPORTED).unwrap();
+        assert_eq!(o.kind, "MNIST（IDX）");
+        assert_eq!((o.n_train, o.n_test), (IDX_N_TRAIN, IDX_N_TEST));
+        assert_eq!(o.report.test_logits.shape(), [IDX_N_TEST, NUM_CLASSES]);
+        assert_eq!(o.diff.bit_mismatches, 0);
+        assert!(save.join("manifest.json").is_file());
+
+        // 負のケース: 評価用ラベルだけをずらすと、結果判定（正解率の下限）で落ち、保存先は作られない。
+        let bad_idx = tmp.path().join("bad-idx");
+        std::fs::create_dir(&bad_idx).unwrap();
+        write_idx_dir(&bad_idx, true);
+        let bad_save = tmp.path().join("bad-model");
+        let e = run_from_args(argv_for(&bad_idx, &bad_save), ROUND_TRIP_SUPPORTED)
+            .err()
+            .expect("ずらしたラベルは結果判定で失敗すること");
+        assert!(e.to_string().contains("下限"), "{e}");
+        assert_eq!(
+            std::fs::symlink_metadata(&bad_save).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    /// 非対応環境（注入）では、IDX の読み込みも保存先の作成もせずに終了する。環境に依らず走る。
+    #[test]
+    fn unsupported_environment_exits_before_loading_and_saving() {
+        let tmp = TempDirGuard::new("mnist-unsupported");
+        let missing_idx = tmp.path().join("no-such-idx");
+        let save = tmp.path().join("model");
+        let e = run_from_args(argv_for(&missing_idx, &save), false)
+            .err()
+            .expect("非対応環境は Err になること");
+        // 読み込みへ進んでいれば IdxError（Io）になる。
+        assert!(e.downcast_ref::<IdxError>().is_none(), "{e}");
+        assert!(e.to_string().contains("対応"), "{e}");
+        assert_eq!(
+            std::fs::symlink_metadata(&save).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(check_round_trip_supported(true).is_ok());
+        assert!(check_round_trip_supported(false).is_err());
+    }
+
+    /// ヘッダ長が IDX 仕様の値であること（定数の取り違えを固定する）。
+    #[test]
+    fn idx_header_lengths_match_spec() {
+        assert_eq!(idx_header_len(3), 16);
+        assert_eq!(idx_header_len(1), 8);
+        assert_eq!(MAX_FILE_BYTES, MAX_ITEMS * 784 + 16);
+    }
+
+    /// 変換が本体の先頭から始まること（ヘッダ長のずれで先頭が欠けたり混ざったりしない）。
+    #[test]
+    fn conversion_starts_at_body_start() {
+        let d = TempDirGuard::new("offset");
+        let mut img = images_bytes(2, 28, 28, 2 * IMAGE_LEN);
+        img[16] = 51; // 本体の先頭画素
+        let lab = labels_bytes(&[7, 3]);
+        let pi = d.path().join("i");
+        let pl = d.path().join("l");
+        std::fs::write(&pi, &img).unwrap();
+        std::fs::write(&pl, &lab).unwrap();
+        let data = parse_idx_images(&read_idx_file(&pi, 3).unwrap());
+        assert_eq!(data.len(), 2 * IMAGE_LEN);
+        assert_eq!(data[0], 51.0 / 255.0);
+        assert_eq!(data[1], 1.0);
+        assert_eq!(
+            parse_idx_labels(&read_idx_file(&pl, 1).unwrap()).unwrap(),
+            vec![7, 3]
+        );
     }
 }
