@@ -1026,14 +1026,8 @@ mod tests {
         check_result(&report).unwrap();
         // fit 後のモデルで保存・復元の往復を検証する（学習の重複を避ける）。保存先はテストが
         // 作った一時ディレクトリ配下の未作成の子パスで、ガードの drop で片付く。
-        #[cfg(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            target_os = "macos"
-        ))]
-        {
+        // `ROUND_TRIP_SUPPORTED` の環境でだけ実行する。
+        if ROUND_TRIP_SUPPORTED {
             let tmp = TempDirGuard::new("mnist-save-roundtrip");
             let dir = tmp.path().join("model");
             let diff = save_and_verify(&model, &test.x, &report.test_logits, &dir).unwrap();
