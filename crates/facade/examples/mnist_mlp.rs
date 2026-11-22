@@ -32,7 +32,8 @@
 //!   `predict` 出力が保存前と bit 一致することを確認する（#4341）。最大差を表示し、
 //!   一致しなければ非 0 終了する。
 //! - 保存先は `--save-dir <DIR>` で指定し、省略時はカレントディレクトリ直下の
-//!   `mnist_mlp_model`（[`DEFAULT_SAVE_DIR`]）を使う。保存先とその祖先は、IDX ディレクトリと
+//!   `mnist_mlp_model`（[`DEFAULT_SAVE_DIR`]）を使う。値の書き忘れ（`--save-dir --save-dir out` 等）で
+//!   後続の引数を保存先にしないよう、`--` で始まる値は拒否する（その名前にするときは `./` を付ける）。保存先とその祖先は、IDX ディレクトリと
 //!   同じく利用者が管理する信頼できるローカルのものを前提にする（他ユーザーが書き込める
 //!   共有ディレクトリ〈`/tmp` 等〉やその配下は指定しない。既定値を使う場合は、そうした
 //!   ディレクトリをカレントにして実行しない）。保存中の別プロセスによる差し替えは防がない。
@@ -581,6 +582,8 @@ const SAVE_DIR_FLAG: &str = "--save-dir";
 
 /// `--save-dir <DIR>` を取り除いた残り（位置引数）が 0 個なら合成データ、1 個なら IDX ディレクトリ、
 /// 2 個以上はエラー。`--save-dir` は 1 回まで・値は空文字列不可で、省略時は [`DEFAULT_SAVE_DIR`]。
+/// 値が `--` で始まる場合（`--save-dir --save-dir out` のような値の書き忘れ）も拒否し、後続の
+/// オプションを保存先として消費しない。`--` で始まる名前を保存先にするときは `./` を付ける。
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, DynError> {
     // UTF-8 でない引数でもパニックしないよう OsString のまま扱う。
     let mut args = args;
@@ -594,6 +597,14 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Dy
             if save_dir.is_some() {
                 return Err(format!("{SAVE_DIR_FLAG} は 1 回まで").into());
             }
+            // 値の位置にオプション（`--save-dir`・`--save-dir=...` 等）が来たら値の書き忘れとみなす。
+            // 受理すると後続の引数が位置引数へずれ、意図しない名前で保存しうるため拒否する。
+            if starts_with_double_dash(&value) {
+                return Err(format!(
+                    "{SAVE_DIR_FLAG} の値 {value:?} が `--` で始まる（値の書き忘れとみなす。その名前を保存先にするときは `./` を付けて指定する）"
+                )
+                .into());
+            }
             // 空のパスは保存先として意味をなさない（カレント配下は `./名前` で指定する）。
             if value.is_empty() {
                 return Err(format!(
@@ -603,8 +614,8 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Dy
             }
             save_dir = Some(PathBuf::from(value));
         } else if arg
-            .to_str()
-            .is_some_and(|a| a.starts_with(&format!("{SAVE_DIR_FLAG}=")))
+            .as_encoded_bytes()
+            .starts_with(format!("{SAVE_DIR_FLAG}=").as_bytes())
         {
             // 黙って IDX ディレクトリ扱いにしないよう明示的に拒否する。
             return Err(format!(
@@ -637,6 +648,11 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Dy
     })
 }
 
+/// 引数が `--` で始まるか（UTF-8 でない引数もバイト列のまま判定する）。
+fn starts_with_double_dash(arg: &std::ffi::OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"--")
+}
+
 /// 保存先が既にある（空のディレクトリ・ファイル・シンボリックリンク〈リンク切れを含む〉）ときのエラー。
 fn save_dir_exists_error(dir: &Path) -> DynError {
     format!(
@@ -656,10 +672,7 @@ fn check_save_dir_absent(dir: &Path) -> Result<(), DynError> {
         Ok(_) => Err(save_dir_exists_error(dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // 親は作らないため、親がディレクトリとして既にあることも学習前に確かめる。
-            let parent = match dir.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
+            let parent = save_dir_parent(dir);
             if parent.is_dir() {
                 Ok(())
             } else {
@@ -672,6 +685,18 @@ fn check_save_dir_absent(dir: &Path) -> Result<(), DynError> {
             }
         }
         Err(e) => Err(format!("保存先 {} を確認できない: {e}", dir.display()).into()),
+    }
+}
+
+/// 保存先の親ディレクトリ（`create_dir` が成功するために既存であるべき場所）を返す純関数。
+///
+/// `Path::parent` は相対の 1 成分（`model`）では空パスを返すため、カレントディレクトリ（`.`）として扱う。
+/// ルート（`None`）は存在確認の時点で既存として拒否されるため、ここでは同じく `.` を返すだけにする。
+/// ファイルシステムには触れない。
+fn save_dir_parent(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
@@ -998,6 +1023,22 @@ mod tests {
         assert!(e.to_string().contains("./"));
         assert!(parse(&["--save-dir", "a", "--save-dir", "b"]).is_err());
         assert!(parse(&["--save-dir=out"]).is_err());
+        // 値の位置にオプションが来たら値の書き忘れとして拒否し、後続を位置引数へずらさない。
+        let e = parse(&["--save-dir", "--save-dir", "out"]).unwrap_err();
+        assert!(e.to_string().contains("./"));
+        assert!(parse(&["--save-dir", "--save-dir=out"]).is_err());
+        assert!(parse(&["--save-dir", "--other", "idx"]).is_err());
+        assert!(parse(&["idx", "--save-dir", "--save-dir"]).is_err());
+        // `./` を付ければ `--` で始まる名前も保存先にできる。
+        assert_eq!(
+            parse(&["--save-dir", "./--save-dir"]).unwrap().save_dir,
+            PathBuf::from("./--save-dir")
+        );
+        // `-` 1 個で始まる名前は受け付ける。
+        assert_eq!(
+            parse(&["--save-dir", "-out"]).unwrap().save_dir,
+            PathBuf::from("-out")
+        );
         // `--save-dir` を除いた位置引数が 2 個以上なら従来どおり拒否する。
         assert!(parse(&["a", "b", "--save-dir", "out"]).is_err());
         #[cfg(unix)]
@@ -1006,6 +1047,11 @@ mod tests {
             let bad = OsString::from_vec(vec![0xff, 0xfe]);
             let a = parse_args([OsString::from("--save-dir"), bad.clone()].into_iter()).unwrap();
             assert_eq!(a.save_dir, PathBuf::from(bad));
+            // UTF-8 でない値・引数でも `--` 始まりと `--save-dir=` 形式を拒否する。
+            let dash_bad = OsString::from_vec(b"--\xff".to_vec());
+            assert!(parse_args([OsString::from("--save-dir"), dash_bad].into_iter()).is_err());
+            let eq_bad = OsString::from_vec(b"--save-dir=\xff".to_vec());
+            assert!(parse_args([eq_bad].into_iter()).is_err());
         }
     }
 
@@ -1073,10 +1119,19 @@ mod tests {
         let dir = tmp.path().join("missing-parent").join("model");
         assert!(check_save_dir_absent(&dir).is_err());
         assert!(create_save_dir(&dir).is_err());
-        // 親がある未作成のパスと、親を持たない相対の 1 成分は事前確認を通る。
-        assert!(check_save_dir_absent(&tmp.path().join("model")).is_ok());
-        assert!(check_save_dir_absent(Path::new("mnist-mlp-absent-for-test")).is_ok());
         assert!(!tmp.path().join("missing-parent").exists());
+        // 親がある未作成のパスは事前確認を通る（テストが作った一時ディレクトリ配下の絶対パス）。
+        assert!(check_save_dir_absent(&tmp.path().join("model")).is_ok());
+    }
+
+    /// 親の解決はファイルシステムにもカレントディレクトリにも依存しない純関数で確かめる。
+    #[test]
+    fn save_dir_parent_resolves_relative_and_absolute() {
+        assert_eq!(save_dir_parent(Path::new("model")), Path::new("."));
+        assert_eq!(save_dir_parent(Path::new("./model")), Path::new("."));
+        assert_eq!(save_dir_parent(Path::new("a/model")), Path::new("a"));
+        assert_eq!(save_dir_parent(Path::new("/a/model")), Path::new("/a"));
+        assert_eq!(save_dir_parent(Path::new("/")), Path::new("."));
     }
 
     #[test]
