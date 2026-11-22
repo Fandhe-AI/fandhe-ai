@@ -771,22 +771,25 @@ fn check_round_trip(d: &RoundTripDiff) -> Result<(), DynError> {
     }
 }
 
-/// `dir` を新規作成して `save_model` → `load_model` し、同じ入力 `x` の `predict` 出力を比較する。
+/// `dir` を新規作成して `save_model` → `load_model` し、復元後のモデルの `predict(x)` を
+/// 保存前の出力 `before` と比較する。
 ///
-/// `run` と単体テストから呼ばれる。`dir` が既にあれば何も書かずに Err を返す。
+/// `run` と単体テストから呼ばれる。`before` は保存する `model` で同じ入力 `x` を `predict` した
+/// 結果を渡す（`run` は `train_and_report` が正解率の計算で得た予測〈[`Report::test_logits`]〉を
+/// 再利用し、推論を重ねない）。追加の推論は復元後の 1 回だけ。
+/// `dir` が既にあれば何も書かずに Err を返す。
 /// 保存したファイルは削除しない（失敗時も、作成した `dir` は空または書きかけのまま残る）。
 fn save_and_verify(
     model: &Sequential,
     x: &Tensor<f32>,
+    before: &Tensor<f32>,
     dir: &Path,
 ) -> Result<RoundTripDiff, DynError> {
     create_save_dir(dir)?;
-    // 保存前の出力を比較基準にするため、save_model より前に計算する。
-    let before = model.predict(x)?;
     save_model(model, dir)?;
     let loaded = load_model(dir)?;
     let after = loaded.predict(x)?;
-    compare_outputs(&before, &after)
+    compare_outputs(before, &after)
 }
 
 /// 784→128→10 の MLP を組んで Adam + CrossEntropy で compile する。
@@ -810,6 +813,9 @@ struct Report {
     epoch_loss: Vec<f32>,
     test_loss: f32,
     test_acc: f32,
+    /// 学習後のモデルで評価用入力を `predict` した出力。正解率の計算に使い、
+    /// 保存・復元の比較（[`save_and_verify`]）でも保存前の基準として再利用する。
+    test_logits: Tensor<f32>,
 }
 
 /// `fit` → `evaluate` → `predict` を実行し、結果を標準出力へ表示する。
@@ -835,6 +841,7 @@ fn train_and_report(
         epoch_loss: history.loss,
         test_loss,
         test_acc,
+        test_logits: logits,
     })
 }
 
@@ -894,7 +901,7 @@ fn run() -> Result<(), DynError> {
     let mut model = build_model()?;
     let report = train_and_report(&mut model, &train, &test)?;
     check_result(&report)?;
-    let diff = save_and_verify(&model, &test.x, &args.save_dir)?;
+    let diff = save_and_verify(&model, &test.x, &report.test_logits, &args.save_dir)?;
     println!(
         "save_model → load_model: predict 出力の最大差 = {:e}（bit 不一致 {}/{} 要素。保存先 {} は残す）",
         diff.max_abs_diff,
@@ -956,7 +963,7 @@ mod tests {
         {
             let tmp = TempDirGuard::new("mnist-save-roundtrip");
             let dir = tmp.path().join("model");
-            let diff = save_and_verify(&model, &test.x, &dir).unwrap();
+            let diff = save_and_verify(&model, &test.x, &report.test_logits, &dir).unwrap();
             assert_eq!(diff.bit_mismatches, 0);
             assert_eq!(diff.max_abs_diff, 0.0);
             assert_eq!(diff.len, N_TEST * NUM_CLASSES);
@@ -964,7 +971,7 @@ mod tests {
             assert!(dir.join("manifest.json").is_file());
             // 同じ保存先への 2 回目は既存として拒否し、保存済みの manifest を変えない。
             let before = std::fs::read(dir.join("manifest.json")).unwrap();
-            assert!(save_and_verify(&model, &test.x, &dir).is_err());
+            assert!(save_and_verify(&model, &test.x, &report.test_logits, &dir).is_err());
             assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), before);
         }
     }
@@ -1064,7 +1071,8 @@ mod tests {
         assert!(check_save_dir_absent(&dir).is_err());
         let model = build_model().unwrap();
         let x = synthetic_mnist(4, 1).unwrap().x;
-        let e = save_and_verify(&model, &x, &dir).err().unwrap();
+        let before = model.predict(&x).unwrap();
+        let e = save_and_verify(&model, &x, &before, &dir).err().unwrap();
         assert!(e.to_string().contains("既に存在する"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
@@ -1078,15 +1086,16 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), b"keep").unwrap();
         let model = build_model().unwrap();
         let x = synthetic_mnist(4, 1).unwrap().x;
+        let before = model.predict(&x).unwrap();
         assert!(check_save_dir_absent(&dir).is_err());
-        assert!(save_and_verify(&model, &x, &dir).is_err());
+        assert!(save_and_verify(&model, &x, &before, &dir).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), b"keep");
         // 既存の通常ファイルを保存先にした場合も拒否し、中身を変えない。
         let file = tmp.path().join("file");
         std::fs::write(&file, b"data").unwrap();
         assert!(check_save_dir_absent(&file).is_err());
-        assert!(save_and_verify(&model, &x, &file).is_err());
+        assert!(save_and_verify(&model, &x, &before, &file).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"data");
     }
 
@@ -1101,14 +1110,15 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let model = build_model().unwrap();
         let x = synthetic_mnist(4, 1).unwrap().x;
+        let before = model.predict(&x).unwrap();
         assert!(check_save_dir_absent(&link).is_err());
-        assert!(save_and_verify(&model, &x, &link).is_err());
+        assert!(save_and_verify(&model, &x, &before, &link).is_err());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
         let dangling = tmp.path().join("dangling");
         let missing = tmp.path().join("missing");
         std::os::unix::fs::symlink(&missing, &dangling).unwrap();
         assert!(check_save_dir_absent(&dangling).is_err());
-        assert!(save_and_verify(&model, &x, &dangling).is_err());
+        assert!(save_and_verify(&model, &x, &before, &dangling).is_err());
         assert!(std::fs::symlink_metadata(&missing).is_err());
     }
 
@@ -1486,6 +1496,7 @@ mod tests {
             epoch_loss: l,
             test_loss: tl,
             test_acc: ta,
+            test_logits: Tensor::new(vec![0.0; NUM_CLASSES], &[1, NUM_CLASSES]).unwrap(),
         };
         assert!(check_result(&r(vec![2.0, 1.0], 1.0, 0.9)).is_ok());
         assert!(check_result(&r(vec![], 1.0, 0.9)).is_err());
