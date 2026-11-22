@@ -1655,12 +1655,13 @@ mod tests {
         if !DOCUMENTED_SUPPORTED {
             return;
         }
-        const {
-            assert!(
-                ROUND_TRIP_SUPPORTED,
-                "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
-            )
-        };
+        // 非対応ターゲットでは上の early return より前にコンパイルが失敗しないよう、
+        // インライン const ではなく通常の assert! で検証する。
+        // black_box は clippy::assertions_on_constants（const block 推奨）を避けるため。
+        assert!(
+            std::hint::black_box(ROUND_TRIP_SUPPORTED),
+            "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
+        );
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
