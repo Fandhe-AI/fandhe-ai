@@ -5,7 +5,7 @@
 ## 位置づけ・承認根拠・境界・推奨
 
 - **位置づけ**: 2026-11-21 のハンズオン検証（crates.io の `fandhe-ai =0.15.0`・facade の公開面のみで MNIST・Transformer を構成）で見つかった 3 件の不足の公開形を決める。流れは 設計 #4400 → 所有者承認 #4401（owner:human）→ 実装 #4402（#4403・#4404）・#4405（#4406・#4407）・#4408
-  1. `[B,T,D] → [B,D]` の系列平均に使える層がない（`add_global_pool`・`add_adaptive_avg_pool1d` は channels-first の `[N,C,L]` を仮定して最後の軸を潰すため、`[B,T,D]` では D が潰れる）
+  1. `[B,T,D] → [B,D]` の系列平均に使える層がない（`add_global_pool`・`add_adaptive_avg_pool1d` は channels-first の `[N,C,L]` を仮定して最後の軸を縮約するため、`[B,T,D]` では T ではなく D が平均される。`add_global_pool(_, false)` は最後の軸を除いて `[B,T]`、`add_adaptive_avg_pool1d(1)` は最後の軸を長さ 1 で残して `[B,T,1]` になる）
   2. 軸を入れ替える層（permute／transpose）が `Sequential::add_*` にない
   3. `fit` に進捗表示がなく `LambdaCallback` で自作するしかない
 - **承認根拠**: **なし。未承認（#4401 待ち）**。本書は承認の根拠にならない。承認後に `docs/compat-api-scope.md` §5 の手続きで適用記録を残す
@@ -77,7 +77,7 @@
 - **既定は `Silent`**。`FitConfig::new` も `Silent`。既存 `fit` の挙動・戻り値・RNG 消費は不変
 - **出力先は stderr**。利用者の stdout（パイプで流すデータ）を汚さないため（Keras は stdout のため所有者論点）。`eprintln!` は書き込み失敗で panic するので使わず、`std::io::stderr()` へ書く（書き込み手順は下記のロックの契約に従う）。**ロックの契約**: `stderr().lock()` で得たガードを `run_fit` へ渡して学習全体で保持してはならない（`LambdaCallback` が別スレッドから stderr へ書き、その終了を待つ構成でデッドロックしうる）。各行の書き込み直前にロックを取り（行全体〈末尾の改行を含む〉を先に `String` へ組み立て、`stderr().lock()` を保持したまま `write_all` で 1 回で書き切って解放する。`writeln!` は本文と改行が別々の `write` になり、他スレッドの出力が間に挟まりうるため使わない）、直後に解放する。`run_fit` へ渡す出力先は「書き込みごとにロックを取る writer」（例: 内部で都度 `stderr().lock()` し、渡された行を `write_all` で書き切る小さな型）とし、ロックしたままのハンドルは渡さない。**書き込みエラーは無視する**（表示は補助で、EPIPE 等で学習結果を失わないため。永続化を担う `CsvLogger` がエラーを伝播するのとは役割が違う）
 - **出す位置**: 各 epoch の validation 後、epoch 末 callbacks の前に 1 行。callback のエラーや `EarlyStopping` で止まる epoch でも行は出る。バッチ途中のエラーで History が揃わない epoch では出さない
-- **書式**（固定 ASCII ラベル。利用者由来の文字列は出さない）: `Epoch {e+1}/{epochs} - {elapsed:.3}s - loss: {v} - lr: {v}[ - val_loss: {v}][ - val_accuracy: {v}]...`。列の集合と順序は `logger_io::columns` を再利用し、値は `CsvLogger` と同じ `f32` の `to_string()`。epoch は fit 呼び出し内のローカル番号（History と同じ）+1。所要時間は `Silent` のとき `Instant::now()` も呼ばず、History にも入れない
+- **書式**（固定 ASCII ラベル。利用者由来の文字列は出さない）: `Epoch {e+1}/{epochs} - {elapsed:.3}s - loss: {v} - lr: {v}[ - val_loss: {v}][ - val_accuracy: {v}]...`。列の集合と順序は `logger_io::columns` を再利用し、値は `CsvLogger` と同じ `f32` の `to_string()`。epoch は fit 呼び出し内のローカル番号（History と同じ）+1。所要時間はその epoch の最初のバッチの前（`Sequential` では LR 同期の前）から行を組み立てる直前（validation があればその後）までを計り、行の書き込みと epoch 末 callbacks は含めない（fit 開始からの累積ではない。`Sequential`・`FunctionalModel` で共通）。`Silent` のときは `Instant::now()` も呼ばず、History にも入れない
 - **テストでの扱い**: 1 行の整形を純関数（例 `format_epoch_line(...) -> String`、`pub(super)`）に切り出し、固定 `Duration` で完全一致検証。`run_fit` は crate 内で出力先（`&mut dyn Write`）を受け取り、公開入口が stderr を渡す。crate 内テストで `Vec<u8>` に差し替えて行数・内容を検証。結合テストで verbose ON／OFF の `History` と `state_dict` の bit 一致を固定
 - **`FunctionalModel::fit`**: 推奨は同じ整形で表示（loss・lr のみ）。黙って無視は禁止。代替は `accumulate_steps` と同じ fail-closed 拒否
 - **対象外**: `evaluate`／`predict` の verbose、バッチごとの進捗バー、epoch の通し番号表示
