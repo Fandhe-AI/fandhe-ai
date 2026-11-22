@@ -189,6 +189,9 @@ pub fn save_safetensors_f32_to_bytes(
 /// 自体（`rename` の到達順序・最終的にどちらの内容が残るか）はサポート対象
 /// 外である。異なる `path` 宛ての並行書き込みは `file_name` がパスに含まれる
 /// ため元より衝突しない。
+///
+/// `&str`・`String` を渡したい場合は [`save_safetensors_f32_to_path`] を使う
+/// （本関数は `&Path` 固定のまま凍結。`docs/facade-handson-usability-decision.md` §3）。
 pub fn save_safetensors_f32(
     path: &Path,
     tensors: &HashMap<String, Tensor<f32>>,
@@ -287,12 +290,38 @@ pub fn save_safetensors_typed_to_bytes(
 ///
 /// `load_safetensors_typed` と対になる。ファイル書き込みの整合性・スレッド安全性の
 /// 契約は [`save_safetensors_f32`] と同じ（実装を共有）。
+///
+/// `&str`・`String` を渡したい場合は [`save_safetensors_typed_to_path`] を使う。
 pub fn save_safetensors_typed(
     path: &Path,
     tensors: &HashMap<String, SafetensorsTensor>,
 ) -> Result<(), SaveError> {
     let bytes = save_safetensors_typed_to_bytes(tensors, None)?;
     write_via_temp_and_rename(path, &bytes)
+}
+
+/// [`save_safetensors_f32`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+///
+/// `&str`・`String`・`PathBuf`・`&Path` を受け、`path.as_ref()` で
+/// [`save_safetensors_f32`] へ委譲するだけの 1 段の薄いラッパー（一時ファイル＋`rename` の
+/// 契約・エラーは同一）。facade の `fandhe_ai::interop::safetensors` から公開される。
+/// 既存関数は公開済みのため変えず別名で足した（`docs/facade-handson-usability-decision.md` §3）。
+pub fn save_safetensors_f32_to_path(
+    path: impl AsRef<Path>,
+    tensors: &HashMap<String, Tensor<f32>>,
+) -> Result<(), SaveError> {
+    save_safetensors_f32(path.as_ref(), tensors)
+}
+
+/// [`save_safetensors_typed`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+///
+/// 役割・契約は [`save_safetensors_f32_to_path`] と同じで、委譲先が
+/// [`save_safetensors_typed`] になる。
+pub fn save_safetensors_typed_to_path(
+    path: impl AsRef<Path>,
+    tensors: &HashMap<String, SafetensorsTensor>,
+) -> Result<(), SaveError> {
+    save_safetensors_typed(path.as_ref(), tensors)
 }
 
 #[cfg(test)]

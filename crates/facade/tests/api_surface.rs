@@ -2999,8 +2999,8 @@ fn is_plain_rust_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// `interop/safetensors.rs` の再エクスポート期待集合（14 件。dtype 混在の読込 3 関数は
-/// イシュー #3845、書出 2 関数は #3846）。自己テストと共有する。
+/// `interop/safetensors.rs` の再エクスポート期待集合（18 件。dtype 混在の読込 3 関数は
+/// イシュー #3845、書出 2 関数は #3846、パス引数の 4 関数は #4351）。自己テストと共有する。
 const INTEROP_SAFETENSORS_EXPECTED_REEXPORTS: &[&str] = &[
     "LoadError",
     "SafetensorsDtype",
@@ -3008,14 +3008,18 @@ const INTEROP_SAFETENSORS_EXPECTED_REEXPORTS: &[&str] = &[
     "SaveError",
     "load_safetensors_f32",
     "load_safetensors_f32_from_bytes",
+    "load_safetensors_f32_from_path",
     "load_safetensors_typed",
     "load_safetensors_typed_from_bytes",
+    "load_safetensors_typed_from_path",
     "require_keys",
     "require_keys_typed",
     "save_safetensors_f32",
     "save_safetensors_f32_to_bytes",
+    "save_safetensors_f32_to_path",
     "save_safetensors_typed",
     "save_safetensors_typed_to_bytes",
+    "save_safetensors_typed_to_path",
 ];
 
 /// 上記走査器の本体（`pub use` 行を承認接頭辞で分類する）。
@@ -3171,6 +3175,11 @@ fn interop_safetensors_reexport_scanner_rejects_alias_and_swap() {
         "pub use fandhe_ai_onnx_interop::st_load::{load_safetensors_f32_from_bytes as load_safetensors_typed_from_bytes};",
         "pub use fandhe_ai_onnx_interop::st_save::{save_safetensors_f32_to_bytes as save_safetensors_typed_to_bytes};",
         "pub use fandhe_ai_onnx_interop::st_save::save_safetensors_f32 as save_safetensors_typed;",
+        // パス引数の入口（イシュー #4351）: 旧名を新名へ別名ですり替える行。
+        "pub use fandhe_ai_onnx_interop::st_load::load_safetensors_f32 as load_safetensors_f32_from_path;",
+        "pub use fandhe_ai_onnx_interop::st_load::{load_safetensors_typed as load_safetensors_typed_from_path};",
+        "pub use fandhe_ai_onnx_interop::st_save::save_safetensors_f32 as save_safetensors_f32_to_path;",
+        "pub use fandhe_ai_onnx_interop::st_save::{save_safetensors_typed as save_safetensors_typed_to_path};",
     ] {
         let (offending, found) = scan_safetensors_reexport_lines(bad, &allowed_prefixes);
         assert!(
@@ -3217,6 +3226,102 @@ fn interop_safetensors_expected_surface_detects_missing_or_swapped_typed_save() 
             found, expected,
             "{name} の f32 版へのすり替えを検出できない"
         );
+    }
+}
+
+/// パス引数の 4 入口の `pub use` 行を削除／旧名へ置換した合成入力が、期待集合と
+/// 一致しなくなる（正ガードが検出できる）ことを固定する（イシュー #4351）。
+#[test]
+fn interop_safetensors_expected_surface_detects_missing_or_swapped_path_entries() {
+    let allowed_prefixes = [
+        "pub use fandhe_ai_onnx_interop::st_load::",
+        "pub use fandhe_ai_onnx_interop::st_save::",
+    ];
+    let expected: std::collections::BTreeSet<String> = INTEROP_SAFETENSORS_EXPECTED_REEXPORTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let content = read_to_string_or_panic(&interop_safetensors_rs_path());
+    for (module, name, old) in [
+        (
+            "st_load",
+            "load_safetensors_f32_from_path",
+            "load_safetensors_f32",
+        ),
+        (
+            "st_load",
+            "load_safetensors_typed_from_path",
+            "load_safetensors_typed",
+        ),
+        (
+            "st_save",
+            "save_safetensors_f32_to_path",
+            "save_safetensors_f32",
+        ),
+        (
+            "st_save",
+            "save_safetensors_typed_to_path",
+            "save_safetensors_typed",
+        ),
+    ] {
+        let line = format!("pub use fandhe_ai_onnx_interop::{module}::{name};");
+        assert!(content.contains(&line), "実ファイルに {line} が無い");
+        let removed = content.replace(&line, "");
+        let (_, found) = scan_safetensors_reexport_lines(&removed, &allowed_prefixes);
+        assert_ne!(found, expected, "{name} の削除を検出できない");
+        let swapped = content.replace(
+            &line,
+            &format!("pub use fandhe_ai_onnx_interop::{module}::{old};"),
+        );
+        let (_, found) = scan_safetensors_reexport_lines(&swapped, &allowed_prefixes);
+        assert_ne!(found, expected, "{name} の旧名へのすり替えを検出できない");
+    }
+}
+
+/// パス引数の 4 入口が `&str`・`String`・`PathBuf`・`&Path` を受けること・既存 4 関数が
+/// `&Path` 固定のままであることをコンパイル時に固定する（イシュー #4351）。
+/// ジェネリック関数は関数ポインタへ強制できないため、実行されない分岐内の呼び出しで型検査する。
+#[test]
+fn interop_safetensors_path_entries_accept_asref_path_types() {
+    use fandhe_ai::Tensor;
+    use fandhe_ai::interop::safetensors::{
+        LoadError, SafetensorsTensor, SaveError, load_safetensors_f32,
+        load_safetensors_f32_from_path, load_safetensors_typed, load_safetensors_typed_from_path,
+        save_safetensors_f32, save_safetensors_f32_to_path, save_safetensors_typed,
+        save_safetensors_typed_to_path,
+    };
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    type F32Map = HashMap<String, Tensor<f32>>;
+    type TypedMap = HashMap<String, SafetensorsTensor>;
+    // 既存 4 関数のシグネチャ不変（&Path 固定）を固定する。
+    let _: fn(&Path) -> Result<F32Map, LoadError> = load_safetensors_f32;
+    let _: fn(&Path, &F32Map) -> Result<(), SaveError> = save_safetensors_f32;
+    let _: fn(&Path) -> Result<TypedMap, LoadError> = load_safetensors_typed;
+    let _: fn(&Path, &TypedMap) -> Result<(), SaveError> = save_safetensors_typed;
+
+    // 新 4 入口が 4 種のパス型を受けることを、実行されない分岐内の呼び出しで型検査する。
+    let run = std::hint::black_box(false);
+    if run {
+        let f32s = F32Map::new();
+        let typed = TypedMap::new();
+        let _ = load_safetensors_f32_from_path("a");
+        let _ = load_safetensors_f32_from_path(String::from("a"));
+        let _ = load_safetensors_f32_from_path(PathBuf::from("a"));
+        let _ = load_safetensors_f32_from_path(Path::new("a"));
+        let _ = load_safetensors_typed_from_path("a");
+        let _ = load_safetensors_typed_from_path(String::from("a"));
+        let _ = load_safetensors_typed_from_path(PathBuf::from("a"));
+        let _ = load_safetensors_typed_from_path(Path::new("a"));
+        let _ = save_safetensors_f32_to_path("a", &f32s);
+        let _ = save_safetensors_f32_to_path(String::from("a"), &f32s);
+        let _ = save_safetensors_f32_to_path(PathBuf::from("a"), &f32s);
+        let _ = save_safetensors_f32_to_path(Path::new("a"), &f32s);
+        let _ = save_safetensors_typed_to_path("a", &typed);
+        let _ = save_safetensors_typed_to_path(String::from("a"), &typed);
+        let _ = save_safetensors_typed_to_path(PathBuf::from("a"), &typed);
+        let _ = save_safetensors_typed_to_path(Path::new("a"), &typed);
     }
 }
 
@@ -9214,6 +9319,11 @@ const LOWERCASE_PUB_USE_LEAF_ALLOWLIST: &[&str] = &[
     // `interop/safetensors.rs` の dtype 混在書出（イシュー #3846。書出側 2 関数）。
     "save_safetensors_typed",
     "save_safetensors_typed_to_bytes",
+    // `interop/safetensors.rs` のパス引数の入口（イシュー #4351。`impl AsRef<Path>` 版 4 関数）。
+    "load_safetensors_f32_from_path",
+    "load_safetensors_typed_from_path",
+    "save_safetensors_f32_to_path",
+    "save_safetensors_typed_to_path",
     // `interop/npy.rs`（イシュー #2590。npy／npz 読み書きのパス版 4 関数）。
     "load_npy",
     "load_npz",

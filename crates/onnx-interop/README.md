@@ -24,7 +24,10 @@ to_bytes, to_path, from_sequential}`・`OnnxExportOptions`）として
 （`SafetensorsTensor`／`SafetensorsDtype`／`load_safetensors_typed`／
 `load_safetensors_typed_from_bytes`／`require_keys_typed`）は
 イシュー #3845、書出側（`save_safetensors_typed`／`save_safetensors_typed_to_bytes`）は
-イシュー #3846 で追加しました。
+イシュー #3846 で追加しました。`&str`・`String` を渡せる `impl AsRef<Path>` 版の入口
+（`load_safetensors_f32_from_path`／`load_safetensors_typed_from_path`／
+`save_safetensors_f32_to_path`／`save_safetensors_typed_to_path`）はイシュー #4351 の追加です
+（既存の `&Path` 版は不変）。
 
 本クレートは ONNX（protobuf）・safetensors という外部フォーマットの
 パーサーを含みます。信頼できない入力のパースは長さ・形状検証を先行させる

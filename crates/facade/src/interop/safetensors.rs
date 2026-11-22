@@ -168,6 +168,32 @@
 //! other.load_state_dict(f32s).unwrap();
 //! ```
 //!
+//! ## パス引数の入口（イシュー #4351・`docs/facade-handson-usability-decision.md` §3）
+//!
+//! 既存の `load_safetensors_f32`／`load_safetensors_typed`／`save_safetensors_f32`／
+//! `save_safetensors_typed` は `&Path` 固定のまま凍結している（公開済みシグネチャを変えない）。
+//! `&str`・`String`・`PathBuf` を渡すときは、`impl AsRef<Path>` を受ける別名の
+//! [`load_safetensors_f32_from_path`]／[`load_safetensors_typed_from_path`]／
+//! [`save_safetensors_f32_to_path`]／[`save_safetensors_typed_to_path`] を使う
+//! （既存関数へ委譲するだけで、検証・一時ファイル＋`rename` の契約は同じ）。
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use fandhe_ai::Tensor;
+//! use fandhe_ai::interop::safetensors::{load_safetensors_f32_from_path, save_safetensors_f32_to_path};
+//!
+//! let mut m: HashMap<String, Tensor<f32>> = HashMap::new();
+//! m.insert("w".into(), Tensor::new(vec![1.0f32, 2.0], &[2]).unwrap());
+//!
+//! let dir = std::env::temp_dir().join(format!("fandhe-ai-st-path-doc-{}", std::process::id()));
+//! std::fs::create_dir_all(&dir).unwrap();
+//! let path = format!("{}/w.safetensors", dir.display());
+//! save_safetensors_f32_to_path(path.as_str(), &m).unwrap();
+//! let back = load_safetensors_f32_from_path(path).unwrap();
+//! std::fs::remove_dir_all(&dir).unwrap();
+//! assert_eq!(back["w"].host_slice().to_vec(), vec![1.0, 2.0]);
+//! ```
+//!
 //! ## 対象外
 //!
 //! `compat::callbacks::ModelCheckpoint` からの薄いラッパー結線
@@ -186,13 +212,17 @@
 // `tests/api_surface.rs::interop_safetensors_reexports_exactly_expected_surface`
 // が `pub use` を行単位で走査する契約に合わせる。`src/optim.rs` と
 // 同じ理由）。
+pub use fandhe_ai_onnx_interop::st_load::load_safetensors_f32_from_path;
 pub use fandhe_ai_onnx_interop::st_load::load_safetensors_typed;
 pub use fandhe_ai_onnx_interop::st_load::load_safetensors_typed_from_bytes;
+pub use fandhe_ai_onnx_interop::st_load::load_safetensors_typed_from_path;
 pub use fandhe_ai_onnx_interop::st_load::require_keys_typed;
 pub use fandhe_ai_onnx_interop::st_load::{LoadError, load_safetensors_f32};
 pub use fandhe_ai_onnx_interop::st_load::{SafetensorsDtype, SafetensorsTensor};
 pub use fandhe_ai_onnx_interop::st_load::{load_safetensors_f32_from_bytes, require_keys};
 pub use fandhe_ai_onnx_interop::st_save::save_safetensors_f32_to_bytes;
+pub use fandhe_ai_onnx_interop::st_save::save_safetensors_f32_to_path;
 pub use fandhe_ai_onnx_interop::st_save::save_safetensors_typed;
 pub use fandhe_ai_onnx_interop::st_save::save_safetensors_typed_to_bytes;
+pub use fandhe_ai_onnx_interop::st_save::save_safetensors_typed_to_path;
 pub use fandhe_ai_onnx_interop::st_save::{SaveError, save_safetensors_f32};
