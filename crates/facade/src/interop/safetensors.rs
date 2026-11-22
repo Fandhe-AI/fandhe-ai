@@ -152,8 +152,13 @@
 //!     typed.insert(k, SafetensorsTensor::from_f32(&v, SafetensorsDtype::BF16).unwrap());
 //! }
 //!
-//! let dir = std::env::temp_dir().join(format!("fandhe-ai-st-typed-doc-{}", std::process::id()));
-//! std::fs::create_dir_all(&dir).unwrap();
+//! let dir = (0..1000u32)
+//!     .find_map(|n| {
+//!         let d = std::env::temp_dir().join(format!("fandhe-ai-st-typed-doc-{}-{n}", std::process::id()));
+//!         // 排他的作成。既存のディレクトリ・シンボリックリンクは再利用せず次の候補へ進む
+//!         std::fs::create_dir(&d).ok().map(|_| d)
+//!     })
+//!     .expect("一意な一時ディレクトリを作成できない");
 //! let path = dir.join("bf16.safetensors");
 //! save_safetensors_typed(&path, &typed).unwrap();
 //! let loaded = load_safetensors_typed(&path).unwrap();
@@ -185,10 +190,16 @@
 //! let mut m: HashMap<String, Tensor<f32>> = HashMap::new();
 //! m.insert("w".into(), Tensor::new(vec![1.0f32, 2.0], &[2]).unwrap());
 //!
-//! let dir = std::env::temp_dir().join(format!("fandhe-ai-st-path-doc-{}", std::process::id()));
-//! std::fs::create_dir_all(&dir).unwrap();
-//! let path = format!("{}/w.safetensors", dir.display());
-//! save_safetensors_f32_to_path(path.as_str(), &m).unwrap();
+//! let dir = (0..1000u32)
+//!     .find_map(|n| {
+//!         let d = std::env::temp_dir().join(format!("fandhe-ai-st-path-doc-{}-{n}", std::process::id()));
+//!         // 排他的作成。既存のディレクトリ・シンボリックリンクは再利用せず次の候補へ進む
+//!         std::fs::create_dir(&d).ok().map(|_| d)
+//!     })
+//!     .expect("一意な一時ディレクトリを作成できない");
+//! let path = dir.join("w.safetensors");
+//! let path_str = path.to_str().expect("一時パスが UTF-8 でない");
+//! save_safetensors_f32_to_path(path_str, &m).unwrap();
 //! let back = load_safetensors_f32_from_path(path).unwrap();
 //! std::fs::remove_dir_all(&dir).unwrap();
 //! assert_eq!(back["w"].host_slice().to_vec(), vec![1.0, 2.0]);
