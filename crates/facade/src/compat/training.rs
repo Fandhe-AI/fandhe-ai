@@ -672,7 +672,8 @@ impl<'a> FitWeights<'a> {
 }
 
 /// `fit()`／`fit_with_callbacks()` の戻り値（Keras `History.history`
-/// 相当。`["loss", "val_loss", "lr"]` の 3 キーに対応する 3 フィールド）。
+/// 相当。`["loss", "val_loss", "lr"]` の 3 キーに対応する 3 フィールドに、`val_metrics`
+/// と `stopped_epoch`（#4353）を加えた 5 フィールド）。
 ///
 /// `loss[i]` は epoch `i`（0-indexed）の学習損失を、各バッチの
 /// サンプル数で重み付けした平均（`Σ(batch_loss * batch_n) / Σ batch_n`。
@@ -713,6 +714,15 @@ impl<'a> FitWeights<'a> {
 /// いずれの `Vec` も `i` は `fit_with_callbacks` 呼び出し内のローカル
 /// epoch 番号（0-indexed。`super::callbacks` モジュール doc「epoch
 /// 番号の数え方」節が定義する callback 側の通算 epoch 番号とは別物）。
+///
+/// `stopped_epoch`（イシュー #4353）は [`super::callbacks::EarlyStopping`] が
+/// 学習を打ち切った fit ローカル epoch 番号（0 始まり）で、完走した場合は
+/// `None`。最終 epoch で止まった場合も `Some(epochs - 1)` になる（`loss.len()`
+/// からは区別できない）。値は epoch 末の全 callback を処理し終えた後に確定する
+/// ため、callback に渡される `&History` では `None` のまま。`Ok(History)` を
+/// 返すときだけ記録され（`Err` では `History` を返さない）、callback を受けない
+/// 入口（[`Sequential::fit`]・`FunctionalModel::fit`）は常に `None`。
+/// `==` の比較には停止 epoch も含まれる。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct History {
@@ -720,6 +730,35 @@ pub struct History {
     pub val_loss: Vec<f32>,
     pub lr: Vec<f32>,
     pub val_metrics: Vec<MetricsResult>,
+    /// `EarlyStopping` が止めた fit ローカル epoch 番号（0 始まり）。完走時は `None`。
+    ///
+    /// `fit_with_callbacks` の戻り値から直接読める。`&cbs[i]` を
+    /// `Callback::EarlyStopping(es)` でマッチして `es.stopped_epoch()` を読む
+    /// 方法でも同じ値が得られる。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::{Callback, EarlyStopping, FitConfig, Loss, Monitor, Optimizer, Sequential};
+    /// use fandhe_ai::optim::SgdConfig;
+    /// use fandhe_ai::Tensor;
+    ///
+    /// let mut model = Sequential::new().add_linear(1, 1, 7).unwrap();
+    /// model.compile(Optimizer::Sgd(SgdConfig::new(0.0)), Loss::Mse).unwrap();
+    /// let x = Tensor::new(vec![0.0f32; 4], &[4, 1]).unwrap();
+    /// let y = Tensor::new(vec![0.0f32; 4], &[4, 1]).unwrap();
+    /// let es = EarlyStopping::new(1)
+    ///     .monitor(Monitor::Loss)
+    ///     .min_delta(1e30)
+    ///     .unwrap();
+    /// let mut cbs = vec![Callback::EarlyStopping(es)];
+    /// let history = model
+    ///     .fit_with_callbacks(&x, &y, FitConfig::new(10, 2), None, &mut cbs)
+    ///     .unwrap();
+    /// assert_eq!(history.stopped_epoch, Some(1));
+    /// if let Callback::EarlyStopping(es) = &cbs[0] {
+    ///     assert_eq!(es.stopped_epoch(), history.stopped_epoch);
+    /// }
+    /// ```
+    pub stopped_epoch: Option<usize>,
 }
 
 /// `fit()`／`evaluate()` の target 要素型（sealed。[`crate::CastElement`]
@@ -2762,7 +2801,8 @@ impl Sequential {
     ///      「LR 同期のタイミング」節参照）。
     ///    - [`super::callbacks::Callback::EarlyStopping`]: `observe` し、
     ///      学習打ち切りを要求されたら（同一 epoch の他 callback 処理
-    ///      後に）ループを抜ける。
+    ///      後に）ループを抜ける。止めた epoch は戻り値の
+    ///      [`History::stopped_epoch`] で読める（#4353）。
     ///    - [`super::callbacks::Callback::CsvLogger`]・
     ///      [`super::callbacks::Callback::JsonLogger`]（イシュー #2571）:
     ///      その epoch の 1 行／1 要素を書く。ファイルの準備（truncate／
@@ -3894,6 +3934,7 @@ impl Sequential {
             val_loss,
             lr,
             val_metrics,
+            stopped_epoch: None,
         };
 
         // 本体は `'epochs_block` ラベル付きブロックへ包み、`?` による
@@ -4483,7 +4524,12 @@ impl Sequential {
                     break 'epochs_block Err(e);
                 }
                 match eval_outcome {
-                    Ok(true) => break 'epochs,
+                    Ok(true) => {
+                        // 全 callback 処理後に確定させる（#4353。callback へ渡す
+                        // `&History` には見せない・`Err` 時は History ごと返らない）。
+                        history.stopped_epoch = Some(epoch_local);
+                        break 'epochs;
+                    }
                     Ok(false) => {}
                     Err(e) => break 'epochs_block Err(e),
                 }
