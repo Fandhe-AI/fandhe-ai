@@ -550,7 +550,16 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<DataSour
     let mut args: Vec<std::ffi::OsString> = args.collect();
     match args.len() {
         0 => Ok(DataSource::Synthetic),
-        1 => Ok(DataSource::Idx(PathBuf::from(args.remove(0)))),
+        1 => {
+            let dir = args.remove(0);
+            // 空のパスは `dir.join(固定名)` が相対パスになり、意図しないカレントのデータを読み得る。
+            if dir.is_empty() {
+                return Err(
+                    "IDX ディレクトリが空文字列（カレントディレクトリは `.` で指定する）".into(),
+                );
+            }
+            Ok(DataSource::Idx(PathBuf::from(dir)))
+        }
         _ => Err(format!("引数は IDX ディレクトリ 1 個まで（指定: {args:?}）").into()),
     }
 }
@@ -713,6 +722,13 @@ mod tests {
             DataSource::Idx(PathBuf::from("d"))
         );
         assert!(parse_args([OsString::from("a"), OsString::from("b")].into_iter()).is_err());
+        // 空文字列は拒否し、`.` は受け付ける。
+        let e = parse_args([OsString::new()].into_iter()).unwrap_err();
+        assert!(e.to_string().contains('.'));
+        assert_eq!(
+            parse_args([OsString::from(".")].into_iter()).unwrap(),
+            DataSource::Idx(PathBuf::from("."))
+        );
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
@@ -915,10 +931,21 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
-        assert!(matches!(
-            read_idx_file(&p, 1),
-            Err(IdxError::NotRegularFile { .. })
-        ));
+        // 書き手のいない FIFO は `open` がブロックする。種別確認が `open` の後へ移る退行を
+        // ハングではなくテスト失敗として検出するため、別スレッドで期限付きに待つ。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo = p.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(matches!(
+                read_idx_file(&fifo, 1),
+                Err(IdxError::NotRegularFile { .. })
+            ));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("FIFO でハングせず結果を返すはず"),
+            "FIFO は NotRegularFile で拒否される"
+        );
         // ディレクトリも通常ファイルではない。
         assert!(matches!(
             read_idx_file(d.path(), 1),
@@ -982,6 +1009,9 @@ mod tests {
         let o = open_idx(&p, 3).unwrap();
         assert_eq!(o.header.count, 2);
         assert_eq!(o.head.len(), 16);
+        // ハンドルはヘッダ直後にある（本体は読んでいない）。
+        let mut f = o.file;
+        assert_eq!(std::io::Seek::stream_position(&mut f).unwrap(), 16);
     }
 
     #[test]
