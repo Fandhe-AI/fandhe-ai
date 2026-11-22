@@ -219,7 +219,7 @@ impl Sequential {
 
 | 項目 | 推奨 | 根拠 | 影響 issue |
 |---|---|---|---|
-| Tape 経路を許すか | **Phase 3 では許さない**。事前の経路選択も実行時の再試行もしない。チェーンが書き込み前に `Unsupported` を返したときは、そのまま `Unsupported` を返す（store は不変。E2 で重みも戻る） | 演算ごとにホスト転送が入る（§2 の案 D と同じ理由）。(ii)(b) の比較先も未定義になる。P5 の `train_step_via_tape_path` は P5 の内部に閉じた仕組みで、`fit_on` は流用しない | #4375・#4376・#4377 |
+| Tape 経路を許すか | **Phase 3 の実行時の経路としては、学習・検証（`evaluate`・`predict`）のいずれでも許さない**。事前の経路選択も実行時の再試行もしない。§10 の同一デバイス参照経路（#4378 のテスト内で組むもの）と §17 項目 3 の検証用 Tape 経路は、テスト専用または内部の読み取り専用の参照であり、`fit_on` の実行時の経路ではない（区別: 禁止は「学習・検証の実行を Tape 経路へ落とすこと」で、テストが比較先として組む参照経路は禁止の対象外）。チェーンが書き込み前に `Unsupported` を返したときは、そのまま `Unsupported` を返す（store は不変。E2 で重みも戻る） | 演算ごとにホスト転送が入る（§2 の案 D と同じ理由）。(ii)(b) の比較先も未定義になる。P5 の `train_step_via_tape_path` は P5 の内部に閉じた仕組みで、`fit_on` は流用しない | #4375・#4376・#4377 |
 | 空モデル・未対応の活性化 | E1 の位置で `Unsupported`。ただし既存の引数検証が先にエラーを返す場合は既存のエラーを優先する。空モデルを既存の `fit` に渡したときの挙動は本記録では未確認で、#4375 が `run_fit` を読んで確かめ、事実として書く | §4 E1 | #4375 |
 | `Lambda` | **対応する** | `Callback::Lambda` は `invoke(epoch_local, &history)` だけを呼び重みを受け取らない（`training.rs`）ため、D2H が要らない | #4375・#4377 |
 | `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |
@@ -241,7 +241,9 @@ impl Sequential {
   - CPU 版との比較では、一般には一致を要求しない。要求するのは、テストが前提条件を assert した入力に限る。前提条件は REQ-2 の判定式から導く「反転しない」条件である
     - argmax 系の metrics: CPU 側 logits の各行で top-1 と top-2 の差が、その行の変動範囲の 2 倍を超えること。変動範囲は下記「許容幅の定義」で定める
     - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ変動範囲の 2 倍を超えること。比較は直前の最良値だけでなく、順位に関わる全候補（epoch ごとの監視値）との間で行い、いずれの組でも反転しないこと
-    - 許容幅の定義: CPU 参照値 v ごとに、統一複合判定を満たす値の集合 {x : |x − v| < max(1e-3·|v|, 1e-5)}（相対 1e-3 または絶対 1e-5 のうち緩い側。絶対誤差による救済を含む）の半幅 w(v) = max(1e-3·|v|, 1e-5) を変動範囲とする。比較する 2 値 a・b について、|a − b| > w(a) + w(b)（`min_delta` を含む比較では、|a − b| と `min_delta` の差が同じ w(a) + w(b) を超える）ことをテストが assert する。全候補との順位が、各値が w の範囲内で動いても反転しないことを条件とする
+    - 許容幅の定義: 実際の判定式（`tensor-core::tolerance::composite_close_f32`）は `diff < 1e-5` または `diff / max(|actual|, |reference|, 1e-12) < 1e-3` で、相対誤差の分母に実測値側の絶対値も入る。このため CPU 参照値 v に対して合格する実測値 x の集合は v を中心とした対称な区間ではなく、|x − v| < max(1e-5, 1e-3·max(|x|, |v|)) を満たす区間になる。x が v より大きい側では x < v/(1 − 1e-3) まで合格しうる（相対幅が 1e-3/(1 − 1e-3) ≈ 1.001e-3 に広がる）。そこで変動範囲は**保守的な半幅** w(v) = max(1e-5, 1.002e-3·|v|)（片側の最大幅 max(1e-5, 1e-3/(1 − 1e-3)·|v|) 以上であり、両側を覆う）と定める。この w は判定の緩和ではなく、「反転しない」ことを確実にするためにテスト入力を選ぶ幅を過小に見積もらないための上限である。比較する 2 値 a・b について、|a − b| > w(a) + w(b)（`min_delta` を含む比較では、|a − b| と `min_delta` の差が同じ w(a) + w(b) を超える）ことをテストが assert する。全候補との順位が、各値が w の範囲内で動いても反転しないことを条件とする
+    - `LrSchedule::plateau` の判定境界: `ReduceLrOnPlateau` の改善判定は `a < best*(1 − threshold)`（Min + Rel。既定の `ThresholdMode::Rel`）、`a < best − threshold`（Min + Abs）、`a > best*(1 + threshold)`（Max + Rel）、`a > best + threshold`（Max + Abs）で、監視値 a と判定境界の双方が動く。反転防止条件は、使う比較式ごとに、監視値 a が w(a) だけ動き、かつ境界値（Rel なら best*(1 ± threshold)。best 自体も w(best) 動く）が動いても、a と境界の大小が変わらないこと、すなわち |a − boundary| > w(a) + w(boundary)（Rel の境界では best の変動による境界の変動 (1 ± threshold)·w(best) を boundary の変動に含める）をテストが assert することとする
+    - 持ち越した状態: 再利用した callback（`ModelCheckpoint`・`LrSchedule`・`EarlyStopping`）は過去の呼び出しの最良値・待機カウント・閾値を持ち越しうる。前提条件の比較対象には、開始時点の最良値と閾値も含める。一致を要求するテストの初期状態は、未使用の callback（最良値が未設定）に限るのを既定とする
     - この前提は新しい許容誤差ではなく、テスト入力の選び方の条件である。前提を満たさない入力では一致を要求せず記録だけにする
 - **callback の呼び出し回数の解釈**: §4 (i) の「呼び出し回数は既存と同じ」は、「各経路が実際に実行した epoch の中での順序と回数」と解釈する。停止 epoch が一致するかは (iii) で扱う。§4 の文言は変えず、#4361 で承認事項として挙げる
 
@@ -269,11 +271,12 @@ impl Sequential {
 | 学習 1 step | ≤ 2（x・y） | ≤ 1（loss スカラー） | ≤ 1（loss の読み出し。チェーン区間の中は 0） |
 | 検証 1 バッチ | ≤ 2 | ≤ 1 | ≤ 1 |
 | epoch 末の callback | 0 | ≤ c_e·P（epoch e の値。`EarlyStopping` の `restore_best_weights` で改善したとき、`ModelCheckpoint` が保存するとき。同じ epoch で 1 回のスナップショットを共有してもよい） | ≤ c |
-| 正常終了時 | 0 | ≤ P + S | ≤ 1 |
+| 正常終了時 | 0 | ≤ P + S | ≤ 1（重みと optimizer 状態を 1 回の待ちにまとめて取得する前提。下記） |
 | `Err` の終了 | 0（E2 は呼び出し前にホスト側で保持した重みで戻す） | 0 | 0 |
 
 - 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v) + P·Σ_e c_e + P + S（c_e は epoch e の c。全 epoch 共通の上限 c_max で置くなら P·E·c_max）
 - `LrSchedule`・ロガー・`Lambda` は転送 0
+- **正常終了時のホスト待ちの前提**: 既存の `sync_device_param_store_to_host` は重みだけを取得し、CUDA の `MemoryOps::download` は呼び出しごとに同期点を持つ。したがって、重みと optimizer 状態を別々に `download` すると待ちは 1 回に収まらない。上限「≤ 1」は、重みと状態の D2H を 1 回の同期へまとめる仕組み（#4376 が実装する。例: 全テンソルの読み出しを発行してから 1 回だけ待つ）を前提とする。その仕組みが作れない場合の上限は、取得するテンソル数分の待ち（≤ P + S）に定め直し、#4361 で承認事項として挙げる。計測（#4376・#4394・#4395）は、実際の回数がどちらの上限に当たるかを記録する
 - **loss の読み出し方式**（§17 項目 9）: 段階 1 は step ごとに読む（P5 の `ResidentLoss::read` 相当）。既存の集計（`weighted_sum += loss as f64 * n_batch as f64`）をホストでそのまま再現でき、#4362・#4367 に loss スロットの仕組みを足す必要がない。epoch 単位の読み出しは Phase 3 の範囲外（後続の候補。起票するかは #4361 で所有者が決める）
 - **計測（A09）**:
   - #4376: CPU デバイスと mock の計数 ops で、小さい構成（例: E=2・B_t=3・B_v=2）が上の式以下になる CI テスト。注入点は facade の内部（`cfg(test)`）に置き公開しない（前例は `train_step_resident_with` の差し替え引数）
@@ -333,7 +336,7 @@ impl Sequential {
    実行時の再試行を区別する。再試行は事前検証を通過し、チェーンが書き込み前に store を変えず `Unsupported` を
    返した場合に限る。入力エラー・実行時エラーは store が未変更でもそのまま返す。Tape 経路の許可と範囲は
    #4360 が決める（→ §9）。担当: #4360・#4376
-3. **検証用 Tape 経路は読み取り専用**: 事実: `forward_resident` は `register_resident_params` で pending
+3. **検証用 Tape 経路は読み取り専用（テスト・参照用）**: 位置づけ: §9・§11 の「Tape 経路を許さない」は `fit_on` の実行時の経路（学習・検証とも）についての禁止である。本項は #4377 のテスト専用の参照経路（§10 と同じ区別）または内部の読み取り専用の比較先に限り、実行時に `evaluate`・`predict` を Tape 経路へ落とす許可ではない。事実: `forward_resident` は `register_resident_params` で pending
    forward を登録する（学習用）。`predict_resident` は `snapshot_resident_params`（`pending` を変えない読み取り専用）を使う。
    条件: 検証用の Tape 経路は後者相当で現在のパラメータを読み、pending や世代を進めない。担当: #4377
 4. **eval 経路の事前判定**: 事実: `predict_resident_input` は `build_device_chain_steps` でチェーンを構築できないと
