@@ -2,10 +2,10 @@
 
 ## 1. 位置づけ・承認根拠・境界
 
-- 横断位置: 親 #4347。本記録は #4348 として 3 件（#4351 safetensors のパス引数・#4352 `FitConfig` の `Default`・#4353 `EarlyStopping` の停止 epoch）の公開形を書く。残る 2 件（#4354・#4355）は #4349 が §10 以降へ追記する
+- 横断位置: 親 #4347。本記録は #4348 として 3 件（#4351 safetensors のパス引数・#4352 `FitConfig` の `Default`・#4353 `EarlyStopping` の停止 epoch）の公開形を書く。残る 2 件（#4354 `DeviceParamStore` の `Tape` 型整合・#4355 `OnnxModel` の入出力名）は #4349 が §10（#4354）・§11（#4355）・§12（チェックリスト）・§13（セキュリティ観点）へ追記した
 - 出典: 2026-11-21 のハンズオン検証（crates.io の `fandhe-ai =0.15.0` だけを使う外部プロジェクトで学習・保存の流れを書いて見つけた使い勝手の問題）
 - **承認: 未取得**。所有者の判断は #4350 で行う。本記録は承認の根拠にならず、`docs/compat-api-scope.md` §5 の適用記録も本 PR では書かない（承認 URL を持たない記録を残さないため）
-- 境界: コード・テスト・CI の変更なし。シンボルは名前で引用し、行番号は書かない（基準 sha `1961434db`）
+- 境界: コード・テスト・CI の変更なし。シンボルは名前で引用し、行番号は書かない（§3〜§9 の基準 sha は `1961434db`、§10 以降の基準 sha は `3d157775d`）
 
 ## 2. 横断の前提
 
@@ -91,7 +91,7 @@
 - SemVer（公開面の区分）: 追加のみ（`History` は `#[non_exhaustive]`。公開名の増減で決める）。挙動の変化（`==`・`{:?}`）は区分に重ねず §7.6 の一覧に記録する
 - `api_surface.rs`: `assert_is_history_type` 付近に `let _: &Option<usize> = &h.stopped_epoch;` 型のフィールドプローブを足す。停止／完走のテストは #4353 の範囲
 
-## 6. 所有者へ戻す論点（#4349 が行を足す）
+## 6. 所有者へ戻す論点（8〜13 は #4349 が足した）
 
 | 点 | 選択肢 | 推奨 | 確認がないときの扱い |
 |----|--------|------|----------------------|
@@ -102,6 +102,12 @@
 | 5 | ビルダー `epochs`／`batch_size` を足すか（案 A／B） | 足す（A） | 同上 |
 | 6 | `History::stopped_epoch` を足すか、rustdoc のみか（案 A／B） | A（B の doc も併記） | 同上 |
 | 7 | `History` の等値比較（`PartialEq`）に停止 epoch を含めるか | 含める（derive のまま） | 同上 |
+| 8 | #4354: A（facade 独自 newtype・破壊的）／B（rustdoc とプローブ）／C（ジェネリック化） | B | 同上 |
+| 9 | #4354 の受入基準 3 の範囲（facade 自身が定義するシグネチャに限るか。字義どおりなら A が要る） | facade 自身のシグネチャに限る | 同上 |
+| 10 | #4354 で facade に入口がない 3 メソッド（`register_resident_leaves`・`snapshot_resident_leaves`・`linear_forward`）の扱い | 入口を足さず rustdoc で未サポートと書く | 同上 |
+| 11 | #4355: A（名前だけ）／B（情報型と `TypeProto` の decode）／C（全グラフ入力）／D（doc のみ） | A | 同上 |
+| 12 | #4355 のメソッド名と戻り値型（`input_names`／`output_names`・`Vec<&str>`） | 左記 | 同上 |
+| 13 | #4355 `input_names` の範囲（必須 feed だけ／initializer と同名の入力も含める） | 必須 feed だけ | 同上 |
 
 承認: 未取得（#4350 が `承認: <URL>・<日付>` の形で記入する）
 
@@ -137,7 +143,7 @@
 
 ### 7.6 互換への影響
 
-- 公開面の区分は各案の節（§3.3・§4.3・§5.3）を正とする（推奨案はすべて「追加のみ」）
+- 公開面の区分は各案の節（§3.3・§4.3・§5.3・§10.3・§11.3）を正とする（推奨案は §10.3 の案 B〔DeviceParamStore。doc とテストだけ〕を除き「追加のみ」。案 B は「該当なし」）
 - 区分の考え方: `docs/api-compat-0.14.0-decision.md` §12.2 (c) に従い、区分は公開名の増減で決め、挙動の変化は区分を付けず別に記録する。下の一覧が、承認対象（論点 7 を含む）であり、移行ノート `docs/migration/0.16.0.md`（「挙動のみの変更」欄）に載せる事項を定義する唯一の場所である
 - 挙動の変化の一覧（区分は付けず、承認対象・移行ノートの記載事項。案 A 採用時、`{:?}` の変化は常に載せ、`==` の変化は論点 7 の結論が「含める」のときだけ載せる。型の derive／impl は `crates/facade/src/compat/training.rs` の現行定義で確かめた。変わらないものは書かない）
   - `History`（§5.3 案 A。現行の derive は `Debug`・`Clone`・`PartialEq` で、`Default`・serde 系・手書きの trait impl はない）
@@ -145,7 +151,8 @@
     - `{:?}` の出力: derive を維持すると、`stopped_epoch` が `None` でも出力にフィールドが加わり、既存のログ・デバッグ出力のスナップショットが変わる。論点 7 の結論に依らず発生し、案 A を採用すれば移行ノートに載る（`Debug` を手書きして除外する案は採らない。新しい公開形を足さないため）
   - `FitConfig`（§4.3 案 A）: 観測できる挙動の変化なし（`Default` の追加と inherent メソッド 2 本のみ。derive 集合・フィールド・既存メソッドの出力は不変）
   - safetensors（§3.3 案 B）: 観測できる挙動の変化なし（関数の追加のみ）。案 A を採る場合の呼び出し側のコンパイル可否の変化は §3.2 に記載済みで、破壊的として扱う
-  - #4354・#4355 は本記録に案がまだ無い。#4349 が追記する際に同じ観点（`Debug`・`Clone`・`PartialEq`・`Default`・serde 系・`Send`／`Sync`・型推論と trait 境界）で本一覧へ足す
+  - `DeviceParamStore`（§10.3 案 B）: 観測できる挙動の変化なし（doc とテストだけ）。案 A（newtype）を採る場合は、型の同一性・`{:?}` 出力の型名（`Debug` の書き方による）・`Send`／`Sync`（未実測）・内部型と混用するコードのコンパイル可否が変わる。いずれも破壊的として扱う
+  - `OnnxModel`（§11.3 案 A）: 観測できる挙動の変化なし（inherent メソッド 2 本の追加だけ。フィールドと derive は不変なので `Debug` 出力・auto trait も不変）
 
 ### 7.7 適用記録・索引・追跡表
 
@@ -166,5 +173,130 @@
 
 ## 9. スコープ外・Closes／Refs
 
-- 実装は #4351・#4352・#4353。#4354・#4355 の追記は #4349。承認は #4350
-- PR は #4348 だけを `Closes` し、#4347・#4350〜#4355 は `Refs` のみ
+- 実装は #4351〜#4355（#4354・#4355 の追記は #4349 で済み）。承認は #4350。#4354・#4355 の実装は #4350 の承認後
+- #4348 の PR は #4348 だけを、#4349 の PR は #4349 だけを `Closes` し、#4347・#4350〜#4355 は `Refs` のみ
+
+## 10. #4354 `DeviceParamStore` の `Tape` 型整合
+
+### 10.1 現状
+
+- `fandhe_ai::DeviceParamStore`（`ResidentLeaf`・`SgdConfig`・`Var`・`Gradients` も）は `fandhe_ai_autodiff` の純再エクスポートである。一方 `fandhe_ai::Tape` は `pub struct Tape(pub(crate) fandhe_ai_autodiff::Tape)` の newtype で、REQ-12 により `new_with_ops` 等へ到達させないため、内部の `Tape` を facade から得る経路はない
+- そのため `crates/autodiff/src/optim/device_store.rs`（と `device_store/{amp,train_chain}.rs`）にある、`&Tape` を取る inherent `pub fn` は、facade だけを使うコードからは呼べない（公開の `fandhe_ai::Tape` を渡すと E0308）。docs.rs の fandhe-ai では引数 `tape: &Tape` が同名で表示され、別の型であることが読み取れない
+- `&Tape` を取るメソッドと facade 側の入口の対応
+  - 1 対 1 の委譲がある（`impl Tape`）: `step`→`Tape::step_device_param_store`、`step_adam`／`step_adamw`／`step_rmsprop`／`step_adagrad`／`step_lamb`→`Tape::step_device_param_store_*`、`step_amp`→`Tape::step_device_param_store_amp`、`step_adam_amp`→`Tape::step_device_param_store_adam_amp`、`step_adamw_amp`→`Tape::step_device_param_store_adamw_amp`、`backward`→`Tape::backward_device_param_store`、`sync_to_host`→`Tape::sync_device_param_store_to_host`、`resident_grads_to_host`／`param_grads_to_host`→同名の `Tape::*`、`upload_resident_input`→`Tape::upload_resident`、`wait_device`→`Tape::wait_device_param_store`、`read_train_step_loss`→`ResidentLoss::read`
+  - `Sequential` 経由の間接入口だけがある: `new`（`Sequential::init_device_param_store*`）、`register_resident_params`・`snapshot_resident_params`・`linear_forward_with_activation`・`predict_device_chain*`・`validate_train_step_device_chain`・`download_resident_input`・`record_host_train_step_loss`・`train_step_device_chain`
+    - 上の対応は「モデル全体の操作を提供する公開メソッド」と「それが内部で消費するストア操作」に分かれる。いずれのストア操作も facade からは単独で呼べる入口ではない（単独入口はない）。rustdoc の案内先は、ストア操作名ではなく次の公開メソッド名と、そのメソッドが行うモデル全体の操作で書く
+      - `new` → `Sequential::init_device_param_store`／`init_device_param_store_with_param_groups`（store の構築そのもの）
+      - `register_resident_params`（forward 用の常駐葉の登録。pending 状態へ入る）→ `Sequential::forward_resident`（登録した葉を内部で消費してモデル全体の forward を行う）
+      - `snapshot_resident_params`（読み取り専用の葉の取得）→ `Sequential::predict_resident`・`predict_resident_input`・`train_step_resident`（取得したスナップショットを内部で消費する推論・学習ステップ）。`train_step_resident` はフォールバック時に `forward_resident` 経由で `register_resident_params` も使う
+      - `linear_forward_with_activation` → 公開メソッドではなく private の `forward_from_flat_leaves` が層構成から引数を決めて呼ぶ。利用者の入口は `Sequential::forward_resident` と、フォールバック時に同処理を使う `Sequential::predict_resident`。学習側では `Sequential::train_step_resident` も、チェーンが `Unsupported` を返したときの `train_step_via_tape_path`（private）から `forward_resident` を呼ぶため、間接的に `forward_from_flat_leaves` へ到達する（`Unsupported` 以外のエラーや事前検証のエラーでは到達しない）。`predict_resident_input` は `predict_device_chain_resident` を呼び、チェーンを組めないと `Unsupported` を返すだけで `forward_from_flat_leaves` へは到達しないため案内先に含めない
+      - `predict_device_chain*` → `Sequential::predict_resident`（ホスト入力のため入力のアップロードと出力のダウンロードを含む推論全体）・`Sequential::predict_resident_input`（事前に `Tape::upload_resident` でアップロードした `ResidentTensor` を受け取るため、呼び出し中の転送は出力のダウンロードだけ）
+      - `train_step_device_chain`・`validate_train_step_device_chain`・`download_resident_input`・`record_host_train_step_loss` → `Sequential::train_step_resident`（事前検証・内部フォールバック・loss 記録を含む学習ステップ全体）。任意の常駐入力をホストへ戻す・呼び出し側が計算した loss を記録する・事前検証だけを行う代替入口にはならない
+      - 上記の単独呼び出しができない旨（ストア操作の単独入口はない）を rustdoc に明記する。rustdoc の案内先がこの対応と矛盾しないことを #4354 で確認する
+  - facade の入口がない: `register_resident_leaves`・`snapshot_resident_leaves`・`linear_forward`（facade の `src`／`tests` に呼び出しがないことを grep で確認した）
+- `&Tape` を取らない `device`・`len`・`is_empty`・`abandon_pending_forward` は facade から直接呼べる。`Debug` を derive している。`Send`／`Sync` は未実測（#4354 で確認）
+- 同名メソッドの拡張 trait は成立しない。`store.step_adam(&tape, …)` は inherent メソッドが先に解決されるため、E0308 は消えない
+- 内部の `Tape` と混用している箇所は 2 系統ある。(1) 実機診断系（`infer_device_chain_metal.rs`・`cpu_predict_resident_fixedcost_diag.rs`・`metal_infer_*_diag.rs`・`cuda_*_diag*.rs` 等）は、facade が構築した store に内部の `fandhe_ai_autodiff::Tape` を渡している。(2) 逆向きの混用として、CPU の受け入れテスト `device_param_store_param_groups_train.rs` は、内部 `Tape` で構築した store（`cpu_store`・`empty_groups_equal_plain_store_bits` 等）を facade の `forward_resident`・`step_device_param_store_adam` へ渡している。案 A で型の同一性が変わるとこの CPU テストも書き換え対象になる（実機診断系とは別に数える）。framework-compare の bench-fandhe は crates.io の `fandhe-ai =0.15.0` 固定のため直ちには影響しない
+- autodiff は crates.io 公開済みで、既存シグネチャは §2 のとおり凍結の扱いになる
+- 課題は「呼べない」ことではなく、描画されるシグネチャが誤誘導し正しい入口が見つけにくいことである。ただし入口がない 3 メソッドは別の論点（論点 10）
+
+### 10.2 案
+
+| 案 | 内容 | 利点 | 欠点・影響 |
+|----|------|------|-----------|
+| A | facade 独自の newtype `DeviceParamStore` を置く。`pub(crate)` で autodiff 型を包み、`&fandhe_ai::Tape` を受ける inherent メソッドを持つ。既存の `Tape::*_device_param_store*` は維持 | E0308 自体が消え受入基準 3 を字義どおり満たす（`Tape`・`ResidentTensor` の newtype と同じ先例） | 型の同一性が変わる。`&Tape` を取らない 4 メソッドと `Debug` の再委譲が要り、`Send`／`Sync` の維持確認も要る（未実測）。内部型と混用する facade 内テストの書き換えが要る。api-compat §8 では破壊的 |
+| B（推奨） | 型とシグネチャは変えず、rustdoc とプローブで補う。autodiff 側の `DeviceParamStore` の型 doc に「facade（`fandhe_ai`）からの呼び方」節（§10.1 の対応表）を置き、`&Tape` を取る各メソッドの doc に「この `Tape` は内部クレートの型で `fandhe_ai::Tape` とは別」と書いたうえで、案内先は §10.1 の分類に従いメソッドごとに指定する（一律に `fandhe_ai::Tape::…` とは書かない）。1 対 1 の委譲があるものは対応する `Tape::*`、`read_train_step_loss` は `ResidentLoss::read`、`new` は `Sequential::init_device_param_store*`、`Sequential` 経由の間接入口だけのものはその `Sequential` のメソッド、入口がないもの（論点 10）は「facade では未サポート」と書く | 該当なし（doc とテストだけ。api-compat §12.2 (c) に従い公開名は増減しない。§10.3）。型の同一性を保つ。再エクスポートは inline 表示されるため docs.rs の fandhe-ai にも出る見込み（未実測。#4354 で `cargo doc` で確認） | 公開シグネチャ上の `&Tape` は残る（受入基準 3 は字義どおりには満たせない。§10.3） |
+| C | autodiff の `tape` 引数を、facade が実装できる公開 trait でジェネリック化 | 型は 1 つのまま | 不採用。内部 trait が公開シグネチャに残り受入基準 3 に逆行する。crate をまたぐと seal できない。既存シグネチャの変更（関数ポインタへの強制・型推論）になる |
+| D | 同名メソッドの拡張 trait | なし | 不成立（§10.1） |
+| E | `fandhe_ai::Tape` に `Deref<Target = 内部 Tape>` を実装 | 型が通る | 不採用。内部 `Tape` の全メソッドが facade の型から到達可能になり、REQ-12 の newtype の目的を壊す |
+
+### 10.3 推奨・SemVer・`api_surface.rs`
+
+- 推奨: **案 B**。api-compat §3.1／§8 の「追加のみに寄せられない設計は実装せず所有者へ戻す」に従う。facade だけを使う利用者には既存の委譲で常駐更新経路がすべて使える（受入基準 1 は既存の入口で満たされる）
+- 受入基準 3 は案 B では字義どおりには満たせない。案 B で固定できるのは facade 自身が定義する公開シグネチャ（`impl Tape` の委譲群・`Sequential::init_device_param_store*`・`ResidentLoss::read`・`distributed::step_*`）であり、再エクスポート型のメソッドに内部 `Tape` が現れることは既知の制限として残る。完全な除去には案 A が要る。この範囲の解釈が論点 9
+- 入口がない 3 メソッド（論点 10）は、新しい入口を足さず、facade からは未サポートと rustdoc に書くことを推奨する
+- SemVer: 案 B は該当なし（doc とテストだけ）。案 A は破壊的で承認要（`BREAKING CHANGE:`・0.16.0 移行ノート）
+- `api_surface.rs`（案 B）
+  - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を関数ポインタへ強制する。`fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` の型例は optimizer の step 系にのみ当てはまり、ほかの委譲は個別の引数・戻り値シグネチャを固定する（例: `backward_device_param_store` は `&Var<'_>` と `&DeviceParamStore` を取り、`sync_device_param_store_to_host` は `&DeviceParamStore` のみを取る。実際の型は #4354 で実装から確認して委譲ごとに書く）
+  - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape`（別名経由を含む）が現れないことをソース走査で固定する。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
+  - rustdoc の doctest で正しい呼び方を示す（CPU）。実行可能な例は facade 側（`Sequential::init_device_param_store` など facade 自身が定義する公開入口の rustdoc）に置く。autodiff は facade に依存しないため、autodiff 側の型 doc に書いた例は autodiff 側でコンパイルされ `fandhe_ai::Tape` を使えない。autodiff 側の型 doc は文章で案内し、facade 側の例へのリンクだけを置く。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期で取得した重みの個数・形状・値を、同じ既知の入力から独立に（ストアや委譲を経由せず手計算または別実装で）求めた期待値と比較して assert する。固定値を返す同期を検出するため、同じストアについて更新前（初期値の同期）と Adam 1 ステップ後の両方の同期結果を、それぞれ独立に求めた期待値と比較する（更新前と更新後で期待値が異なること、および更新後の値が入力に依存することを示すため、期待値の異なる入力をもう 1 組使った例も添える。初期値と異なるだけの検査や、1 組の入力の更新後の結果だけの比較では、同期が固定テンソルや空の `Vec` を返しても通るため使わない）
+
+## 11. #4355 `OnnxModel` の入出力名
+
+### 11.1 現状
+
+- `OnnxModel` は private の `graph: Graph` を持ち、`#[derive(Debug)]` だけ。公開メソッドは `from_bytes`・`from_path`・`from_path_with_limits`・`from_sequential`・`run`・`to_bytes`・`to_path`・`bind_autograd` で、入出力名を調べる手段がない
+- 内部の `Graph`（`crates/onnx-interop/src/onnx/graph.rs`）は `inputs: Vec<String>`・`outputs: Vec<String>` を `GraphProto.input`／`output` の宣言順のまま持つ。持つのは名前だけで shape・dtype は持たない
+- `ValueInfoProto`（`proto.rs`）は `name` だけを decode し、`TypeProto` は意図的に未定義。export（`export.rs`）もグラフ入出力を名前だけの `ValueInfoProto` で書き、`value_info` は常に空。よって `from_sequential` で作ったモデルや re-import したモデルには shape／dtype の情報がそもそもなく、外部ファイルの情報も現状は捨てている。issue の「分かる範囲で」は、現状の decode では名前以外は何も分からないことを意味する
+- `from_sequential` の入出力名は `"input"`／`"output"`
+- `run`（`interp.rs::run_impl`）の feed 検査: 同名の initializer を持たない `graph.inputs` は必須で、欠けると `MissingFeed`。`inputs` にも initializer にもない名前は `UnknownFeed`。pre-IR-4 のモデルでは `graph.inputs` に initializer 名が含まれうる。それは上書き可能な任意の feed になる
+- `api_surface.rs` の `scan_unapproved_onnx_pub_items` は名前ベースの `ALLOWED_PUB_ITEMS`（20 件）で公開面を固定し、正例テスト `approved_onnx_surface_yields_no_offenses` が 20 件を確かめる。`FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` は `onnx::graph::Graph` 等のシグネチャ混入を検出する
+
+### 11.2 案
+
+| 案 | 内容 | 利点 | 欠点・影響 |
+|----|------|------|-----------|
+| A（推奨） | 名前だけを返す 2 メソッドを足す: `OnnxModel::input_names(&self) -> Vec<&str>`（`run` が必須とする feed、すなわち同名の initializer を持たないグラフ入力を `GraphProto.input` の宣言順で返す）・`OnnxModel::output_names(&self) -> Vec<&str>`（`GraphProto.output` の宣言順。`run` の戻り値のキー集合と一致） | 追加のみ。新しいパースを足さない。`run` に渡す feed を名前だけで組める | shape／dtype は出さない |
+| A' | 戻り値を `&[String]` にする | 出力側はゼロコピー | 不採用。入力側は initializer を除外するため借用スライスで返せず、内部の保持形が公開面に固定される |
+| B | 情報型 `#[non_exhaustive] struct OnnxIoInfo`（名前・`Option` の shape／dtype）を返す `inputs()`／`outputs()` | 将来の拡張に向く | `TypeProto`（`elem_type`・`shape.dim` の `dim_value`／`dim_param`）の decode が要り、長さ・ネスト・`dim` 数の上限と先行検証が要る（A03）。`from_sequential` と re-import では常に `None`。別名の入口として後から追加のみで足せるため今は採らない |
+| C | 全グラフ入力（initializer と同名のものを含む）を返す | 実装が単純 | pre-IR-4 のモデルで必須でない名前が混ざる。上書き可能な initializer の列挙が要るなら別メソッドにする（今回は足さない） |
+| D | 対象外（rustdoc に `from_sequential` の固定名を書くだけ） | 公開面が増えない | 外部 ONNX ファイルの名前を調べる手段が残らない |
+
+参考: ONNX Runtime も必須入力と上書き可能な initializer を分けている（未確認。#4355 で確認）。
+
+### 11.3 推奨・意味・SemVer・`api_surface.rs`
+
+- 推奨: **案 A**。名前だけにし、shape／dtype は今回出さない。将来 B を別名で足しても破壊的にならない
+- 意味の契約: 返す順は宣言順で保証する。名前は decode 時のまま返す（正規化しない）。空の出力が許されるかは `build_graph` の検証に従う（未確認。#4355 で確認）。`bind_autograd`／`OnnxAutogradGraph` には適用しない
+- SemVer: 追加のみ（inherent メソッド 2 本。フィールドと derive は不変）
+- `api_surface.rs`: `("fn", "input_names")`・`("fn", "output_names")` は `OnnxModel` の inherent impl の中だけで許可して承認範囲を 20 件から 22 件にし（別の型の impl やモジュール直下の同名 `pub fn` は拒否する負例テストを足す）、正例テスト `approved_onnx_surface_yields_no_offenses` の合成ソースと doc コメントの件数を更新する。新名が `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` と衝突しないことを確かめ、`fn(&OnnxModel) -> Vec<&str>` 型の関数ポインタでシグネチャをプローブする
+- rustdoc: #4345 の compat モジュールの流れの doc に、入出力名の取得を追記する（#4355 の受入基準）
+
+## 12. 保守・運用チェックリスト（イシュー #4349。#4354・#4355 分）
+
+### 12.1 公開形
+
+- §10・§11 を参照する。配置は `fandhe_ai::DeviceParamStore`（autodiff 側の doc）と `fandhe_ai::interop::onnx::OnnxModel`。否定ガードの反転対象はなし
+
+### 12.2 rustdoc と doctest の例
+
+- #4354: §10.3 の doctest。#4355: `from_sequential`→`to_bytes`→`from_bytes`→名前で feed を組んで `run` する例を、#4345 の流れの doc に追記する。`compile_fail` に頼らない
+
+### 12.3 エラー型
+
+- variant の追加なし
+
+### 12.4 テスト計画
+
+すべて CI（ubuntu-latest）で動く。実機の列は該当なし。期待値は実装から独立に導き、何もしない実装で落ちるケースを含める。
+
+| 受け入れ基準 | テスト | 区分 |
+|--------------|--------|------|
+| #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出し、別名 `use` 経由も検出する）。doctest で、同期で取得した重みの個数・形状・値を、更新前と更新後の両方で、また期待値の異なる入力 2 組で、既知の入力から独立に求めた期待値と比較する（固定テンソル・空の `Vec`・何もしない委譲のいずれでも落ちる） | CI |
+| #4355 名前の取得 | `from_sequential` のモデルで `input_names() == ["input"]`・`output_names() == ["output"]`（期待値は export の既知の名前から独立に置く）。`crates/onnx-interop/tests/fixtures/` の既存 ONNX で、名前が fixture の manifest か生成スクリプトに記録された名前と一致すること（記録がなければ独立した手段で得た期待値を #4355 が置く）。返した名前だけで feed を組んだ `run` が成功し、戻り値のキー集合が `output_names()` と一致すること（空を返す実装や順序を逆にする実装で落ちる）。initializer と同名のグラフ入力を持つモデルで、その名前が facade の `OnnxModel::input_names` に含まれず宣言順が保たれること（onnx-interop 単体テストでは facade のメソッドを検証できないため、既存 fixture がなければ該当のテスト用 ONNX を生成または追加し、facade 側のテストで読み込んで確認する）（全入力を返す実装で落ちる）。複数の入力・出力を持つモデルで宣言順どおりであること | CI |
+
+### 12.5 数値契約
+
+- 該当なし
+
+### 12.6 互換への影響
+
+- §7.6 に追記済み。0.16.0 の移行ノートは、#4355 案 A を採れば「追加した API」欄に載る。#4354 案 B で載せるものはない
+
+### 12.7 適用記録・索引・追跡表
+
+- `docs/README.md` は更新済み。`docs/compat-api-scope.md` §5 の適用記録は承認後に実装 issue が書く。公開状態: 未公開
+
+### 12.8 ベンチと性能
+
+- 既定経路への影響なし。`input_names`／`output_names` は呼ばれたときだけ確保する。前後比較は不要
+
+### 12.9 依存の追加
+
+- 依存追加なし。新規 `unsafe` なし
+
+## 13. セキュリティ観点（#4354・#4355）
+
+- A03: #4355 の推奨案は新しい protobuf decode を足さない。名前は既存の decode と検証を経た文字列を借用で返すだけで、連結もシェル展開もしない。案 B の `TypeProto` decode は上限と先行検証が要る別判断であり、今回採らない理由の 1 つである
+- A04／REQ-12: #4354 の推奨案は `fandhe_ai::Tape` の newtype 境界（内部 `Tape` を出さない）を維持する。案 E（`Deref`）を採らない理由でもある
+- 本節の内容に秘密情報・実機ホスト名・個人のパスを書かない
