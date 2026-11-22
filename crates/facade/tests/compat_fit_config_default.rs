@@ -1,6 +1,7 @@
 //! `FitConfig::default()` と `epochs`／`batch_size` ビルダーの結合テスト
 //! （イシュー #4352・承認 #4350。`docs/facade-handson-usability-decision.md` §4）。
-//! `fandhe_ai` のみを import し、承認された書き方（ビルダーの連鎖）が
+//! 検証対象の公開 API は `fandhe_ai` 経由でのみ利用し、`bench_harness` はテストデータ生成
+//! （決定的乱数）にだけ使う。承認された書き方（ビルダーの連鎖）が
 //! `Sequential::fit` へ渡せて `FitConfig::new` と同じ結果になることを固定する。
 //! 決定的シードで駆動し、`shuffle` 既定 `false` のためグローバル RNG は消費しない。
 //! 実機非依存のため `#[ignore]` なし。
