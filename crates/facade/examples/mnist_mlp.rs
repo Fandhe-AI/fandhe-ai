@@ -1,9 +1,16 @@
-//! MNIST 形式データで `compile` → `fit` → `evaluate` → `predict` を通す example（イシュー #4339・#4340・親 #4338）。
+//! MNIST 形式データで `compile` → `fit` → `evaluate` → `predict` を通し、学習済みモデルを
+//! `save_model` → `load_model` で往復させて出力の bit 一致を確かめる example
+//! （イシュー #4339・#4340・#4341・親 #4338）。
 //!
 //! 実行:
-//! - 合成データ（既定・オフライン）: `cargo run -p fandhe-ai --example mnist_mlp --release`
+//! - 合成データ（既定）: `cargo run -p fandhe-ai --example mnist_mlp --release`
 //!   （debug でも動くが遅い）
 //! - 実 MNIST: `cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'`  （パスは実際のディレクトリに置換する）
+//! - 保存先の指定: `-- --save-dir '/path/to/new-model-dir'`（IDX ディレクトリと併用できる）
+//!
+//! 終了コード 0 になるのは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）で、
+//! 学習・保存・読み込み・出力一致の確認がすべて成功した場合に限る。それ以外の環境では
+//! 保存または読み込みが失敗し、非 0 終了する。
 //!
 //! 実データの用意（利用者側の責務。example 自身はネットワークに出ず、sha256 値も同梱しない）:
 //! 1. 信頼できる配布元から MNIST の 4 ファイル（`.gz`）を取得する。
@@ -15,22 +22,37 @@
 //!    - `t10k-images-idx3-ubyte`（`16 + N*784` バイト。標準の N は 10000）
 //!    - `t10k-labels-idx1-ubyte`（`8 + N` バイト）
 //!
-//! - 引数なしのときは入力 784 次元・10 クラスの MNIST と同じ形の**合成データ**を使う
-//!   （実 MNIST ではなく、オフラインで exit 0 になる）。
+//! - IDX ディレクトリを渡さないときは入力 784 次元・10 クラスの MNIST と同じ形の**合成データ**を使う
+//!   （実 MNIST ではなく、ネットワーク取得もしない）。
 //! - IDX 入力のディレクトリは利用者が管理する信頼できるローカルのものを前提にする。
 //!   通常ファイル以外は拒否するが、読み込み中の別プロセスによる差し替えは防がない。
 //! - IDX は magic・次元・件数・長さを先に検証し、不正な入力は型付きエラー（`IdxError`）で
 //!   非 0 終了にする。ファイル長にも上限を置き、巨大なヘッダによるメモリ枯渇を防ぐ。
+//! - 学習後、モデルを保存先ディレクトリへ `save_model` し、`load_model` で復元したモデルの
+//!   `predict` 出力が保存前と bit 一致することを確認する（#4341）。最大差を表示し、
+//!   一致しなければ非 0 終了する。
+//! - 保存先は `--save-dir <DIR>` で指定し、省略時はカレントディレクトリ直下の
+//!   `mnist_mlp_model`（[`DEFAULT_SAVE_DIR`]）を使う。保存先とその祖先は、IDX ディレクトリと
+//!   同じく利用者が管理する信頼できるローカルのものを前提にする（他ユーザーが書き込める
+//!   共有ディレクトリ〈`/tmp` 等〉やその配下は指定しない。既定値を使う場合は、そうした
+//!   ディレクトリをカレントにして実行しない）。保存中の別プロセスによる差し替えは防がない。
+//! - 保存先は**まだ存在しないパス**に限る。example は最終成分だけを `create_dir` で新規作成し
+//!   （親ディレクトリは作らないので既存であること）、既に何かがある場合（空のディレクトリ・
+//!   ファイル・シンボリックリンクを含む）はエラーで非 0 終了する。既存のファイルへは書かず、
+//!   何も削除しない。学習前にも保存先の不在と親の存在を確かめて早く失敗させる。
+//! - 保存したモデルは example 終了後も残す（後始末は利用者が行う）。同じ保存先での 2 回目の
+//!   実行は保存先が既にあるため非 0 終了する。削除するか別の `--save-dir` を指定する。
+//!   保存・読み込みが途中で失敗した場合も、作成した保存先が空または書きかけのまま残る。
 //! - 使うのは `fandhe_ai`（facade）の公開面と std だけ。`bench_harness` は非公開クレートで
 //!   facade の dev-dependency のため、公開パッケージに同梱される example からは使えない。
 //!   乱数は facade 公開の `Generator::new(固定シード)` の `multinomial`／`normal` で作る
 //!   （グローバル RNG を消費せず、学習用・評価用・クラスごとにシードを固定して決定的）。
 //! - `FitConfig::shuffle(true)` はグローバル RNG（`fandhe_ai::manual_seed`）を消費するため、
 //!   `main` の先頭で固定シードを設定し、再現性を保つ。
-//! - 兄弟イシューの分割: #4341 は `train_and_report` が返す学習済みモデルへ
-//!   save_model／load_model の bit 一致確認を足す。
 
-use fandhe_ai::compat::{FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential};
+use fandhe_ai::compat::{
+    FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential, load_model, save_model,
+};
 use fandhe_ai::optim::AdamConfig;
 use fandhe_ai::{AutodiffError, Generator, Tensor};
 use std::fmt;
@@ -52,6 +74,8 @@ const MIN_ACCURACY: f32 = 0.5;
 const SEED_GLOBAL: u64 = 42;
 const SEED_TRAIN: u64 = 0x4339_0001;
 const SEED_TEST: u64 = 0x4339_0002;
+/// `--save-dir` 省略時の保存先（カレントディレクトリ相対）。信頼できるディレクトリで実行する前提。
+const DEFAULT_SAVE_DIR: &str = "mnist_mlp_model";
 
 /// 画像 `[N, 784]` とクラスラベル `[N]` の組。
 struct Dataset {
@@ -544,24 +568,200 @@ enum DataSource {
     Idx(PathBuf),
 }
 
-/// 引数 0 個は合成データ、1 個は IDX ディレクトリ、2 個以上はエラー。
-fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<DataSource, DynError> {
+/// コマンドライン引数の解析結果。
+#[derive(Debug, PartialEq)]
+struct Args {
+    source: DataSource,
+    /// 保存先。まだ存在しないパスであること（[`create_save_dir`] が新規作成する）。
+    save_dir: PathBuf,
+}
+
+/// 保存先を指定するオプション名。値は次の引数で受け取る（`--save-dir=DIR` 形式は受け付けない）。
+const SAVE_DIR_FLAG: &str = "--save-dir";
+
+/// `--save-dir <DIR>` を取り除いた残り（位置引数）が 0 個なら合成データ、1 個なら IDX ディレクトリ、
+/// 2 個以上はエラー。`--save-dir` は 1 回まで・値は空文字列不可で、省略時は [`DEFAULT_SAVE_DIR`]。
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, DynError> {
     // UTF-8 でない引数でもパニックしないよう OsString のまま扱う。
-    let mut args: Vec<std::ffi::OsString> = args.collect();
-    match args.len() {
-        0 => Ok(DataSource::Synthetic),
+    let mut args = args;
+    let mut positional: Vec<std::ffi::OsString> = Vec::new();
+    let mut save_dir: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        if arg == SAVE_DIR_FLAG {
+            let Some(value) = args.next() else {
+                return Err(format!("{SAVE_DIR_FLAG} の後に保存先ディレクトリを指定する").into());
+            };
+            if save_dir.is_some() {
+                return Err(format!("{SAVE_DIR_FLAG} は 1 回まで").into());
+            }
+            // 空のパスは保存先として意味をなさない（カレント配下は `./名前` で指定する）。
+            if value.is_empty() {
+                return Err(format!(
+                    "{SAVE_DIR_FLAG} の値が空文字列（カレント配下は `./名前` で指定する）"
+                )
+                .into());
+            }
+            save_dir = Some(PathBuf::from(value));
+        } else if arg
+            .to_str()
+            .is_some_and(|a| a.starts_with(&format!("{SAVE_DIR_FLAG}=")))
+        {
+            // 黙って IDX ディレクトリ扱いにしないよう明示的に拒否する。
+            return Err(format!(
+                "{SAVE_DIR_FLAG}=DIR 形式は受け付けない（`{SAVE_DIR_FLAG} DIR` と分けて書く）"
+            )
+            .into());
+        } else {
+            positional.push(arg);
+        }
+    }
+    let source = match positional.len() {
+        0 => DataSource::Synthetic,
         1 => {
-            let dir = args.remove(0);
+            let dir = positional.remove(0);
             // 空のパスは `dir.join(固定名)` が相対パスになり、意図しないカレントのデータを読み得る。
             if dir.is_empty() {
                 return Err(
                     "IDX ディレクトリが空文字列（カレントディレクトリは `.` で指定する）".into(),
                 );
             }
-            Ok(DataSource::Idx(PathBuf::from(dir)))
+            DataSource::Idx(PathBuf::from(dir))
         }
-        _ => Err(format!("引数は IDX ディレクトリ 1 個まで（指定: {args:?}）").into()),
+        _ => {
+            return Err(format!("引数は IDX ディレクトリ 1 個まで（指定: {positional:?}）").into());
+        }
+    };
+    Ok(Args {
+        source,
+        save_dir: save_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_SAVE_DIR)),
+    })
+}
+
+/// 保存先が既にある（空のディレクトリ・ファイル・シンボリックリンク〈リンク切れを含む〉）ときのエラー。
+fn save_dir_exists_error(dir: &Path) -> DynError {
+    format!(
+        "保存先 {} が既に存在する（既存のファイルへは書かず削除もしない。別の {SAVE_DIR_FLAG} を指定するか、自分で削除してから再実行する）",
+        dir.display()
+    )
+    .into()
+}
+
+/// 学習前に保存先がまだ存在しないこと・親ディレクトリがあることを確かめ、時間のかかる学習の後で
+/// 失敗するのを避ける。
+///
+/// 使い勝手のための事前確認で、正の判定は [`create_save_dir`] の排他作成が行う。
+/// `Path::exists` はリンク切れのシンボリックリンクを「ない」と見なすため、`symlink_metadata` を使う。
+fn check_save_dir_absent(dir: &Path) -> Result<(), DynError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => Err(save_dir_exists_error(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 親は作らないため、親がディレクトリとして既にあることも学習前に確かめる。
+            let parent = match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if parent.is_dir() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "保存先 {} の親ディレクトリ {} がない（親は作らないので既存であること）",
+                    dir.display(),
+                    parent.display()
+                )
+                .into())
+            }
+        }
+        Err(e) => Err(format!("保存先 {} を確認できない: {e}", dir.display()).into()),
     }
+}
+
+/// 保存先の最終成分だけを `create_dir` で新規作成する（親は作らない）。
+///
+/// `create_dir` は既存のエントリ（シンボリックリンクを含む）があれば `AlreadyExists` で失敗するため、
+/// 既存の中身へ書き込む経路を持たない。作ったディレクトリは example 終了後も残す。
+fn create_save_dir(dir: &Path) -> Result<(), DynError> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(save_dir_exists_error(dir)),
+        Err(e) => Err(format!(
+            "保存先 {} を作成できない（親ディレクトリは既存であること）: {e}",
+            dir.display()
+        )
+        .into()),
+    }
+}
+
+/// 保存前後の `predict` 出力の比較結果。
+struct RoundTripDiff {
+    max_abs_diff: f32,
+    bit_mismatches: usize,
+    len: usize,
+}
+
+/// 2 つの出力を比較する。shape・要素数が違えば Err。最大差は NaN を飲み込まず NaN として残す。
+fn compare_outputs(before: &Tensor<f32>, after: &Tensor<f32>) -> Result<RoundTripDiff, DynError> {
+    if before.shape() != after.shape() {
+        return Err(format!(
+            "出力の shape が一致しない（保存前 {:?}, 復元後 {:?}）",
+            before.shape(),
+            after.shape()
+        )
+        .into());
+    }
+    let (b, a) = (before.host_slice(), after.host_slice());
+    if b.len() != a.len() {
+        return Err(format!("出力の要素数が一致しない（{} vs {}）", b.len(), a.len()).into());
+    }
+    let mut max_abs_diff = 0.0f32;
+    let mut bit_mismatches = 0usize;
+    for (&x, &y) in b.iter().zip(a.iter()) {
+        if x.to_bits() != y.to_bits() {
+            bit_mismatches += 1;
+        }
+        let d = (x - y).abs();
+        if d.is_nan() || max_abs_diff.is_nan() {
+            max_abs_diff = f32::NAN;
+        } else if d > max_abs_diff {
+            max_abs_diff = d;
+        }
+    }
+    Ok(RoundTripDiff {
+        max_abs_diff,
+        bit_mismatches,
+        len: b.len(),
+    })
+}
+
+/// 往復の合否判定（fail-closed）。bit 不一致 0 かつ最大差が有限の 0 のときだけ合格。
+/// `+0.0` と `-0.0` のように差が 0 でも bit が違えば不合格、NaN も不合格にする。
+fn check_round_trip(d: &RoundTripDiff) -> Result<(), DynError> {
+    if d.bit_mismatches == 0 && d.max_abs_diff.is_finite() && d.max_abs_diff == 0.0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "save_model → load_model で predict 出力が一致しない（最大差 {:e}, bit 不一致 {}/{} 要素）",
+            d.max_abs_diff, d.bit_mismatches, d.len
+        )
+        .into())
+    }
+}
+
+/// `dir` を新規作成して `save_model` → `load_model` し、同じ入力 `x` の `predict` 出力を比較する。
+///
+/// `run` と単体テストから呼ばれる。`dir` が既にあれば何も書かずに Err を返す。
+/// 保存したファイルは削除しない（失敗時も、作成した `dir` は空または書きかけのまま残る）。
+fn save_and_verify(
+    model: &Sequential,
+    x: &Tensor<f32>,
+    dir: &Path,
+) -> Result<RoundTripDiff, DynError> {
+    create_save_dir(dir)?;
+    // 保存前の出力を比較基準にするため、save_model より前に計算する。
+    let before = model.predict(x)?;
+    save_model(model, dir)?;
+    let loaded = load_model(dir)?;
+    let after = loaded.predict(x)?;
+    compare_outputs(&before, &after)
 }
 
 /// 784→128→10 の MLP を組んで Adam + CrossEntropy で compile する。
@@ -646,9 +846,11 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<(), DynError> {
-    let source = parse_args(std::env::args_os().skip(1))?;
+    let args = parse_args(std::env::args_os().skip(1))?;
+    check_save_dir_absent(&args.save_dir)?;
+    println!("保存先: {}", args.save_dir.display());
     fandhe_ai::manual_seed(SEED_GLOBAL);
-    let (train, test, kind) = match source {
+    let (train, test, kind) = match args.source {
         DataSource::Synthetic => (
             synthetic_mnist(N_TRAIN, SEED_TRAIN)?,
             synthetic_mnist(N_TEST, SEED_TEST)?,
@@ -666,7 +868,16 @@ fn run() -> Result<(), DynError> {
     );
     let mut model = build_model()?;
     let report = train_and_report(&mut model, &train, &test)?;
-    check_result(&report)
+    check_result(&report)?;
+    let diff = save_and_verify(&model, &test.x, &args.save_dir)?;
+    println!(
+        "save_model → load_model: predict 出力の最大差 = {:e}（bit 不一致 {}/{} 要素。保存先 {} は残す）",
+        diff.max_abs_diff,
+        diff.bit_mismatches,
+        diff.len,
+        args.save_dir.display()
+    );
+    check_round_trip(&diff)
 }
 
 #[cfg(test)]
@@ -708,36 +919,186 @@ mod tests {
         let report = train_and_report(&mut model, &train, &test).unwrap();
         assert_eq!(report.epoch_loss.len(), EPOCHS);
         check_result(&report).unwrap();
+        // fit 後のモデルで保存・復元の往復を検証する（学習の重複を避ける）。保存先はテストが
+        // 作った一時ディレクトリ配下の未作成の子パスで、ガードの drop で片付く。
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos"
+        ))]
+        {
+            let tmp = TempDirGuard::new("mnist-save-roundtrip");
+            let dir = tmp.path().join("model");
+            let diff = save_and_verify(&model, &test.x, &dir).unwrap();
+            assert_eq!(diff.bit_mismatches, 0);
+            assert_eq!(diff.max_abs_diff, 0.0);
+            assert_eq!(diff.len, N_TEST * NUM_CLASSES);
+            check_round_trip(&diff).unwrap();
+            assert!(dir.join("manifest.json").is_file());
+            // 同じ保存先への 2 回目は既存として拒否し、保存済みの manifest を変えない。
+            let before = std::fs::read(dir.join("manifest.json")).unwrap();
+            assert!(save_and_verify(&model, &test.x, &dir).is_err());
+            assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), before);
+        }
     }
 
     #[test]
     fn parse_args_variants() {
         use std::ffi::OsString;
+        let source = |v: Vec<OsString>| parse_args(v.into_iter()).map(|a| a.source);
+        assert_eq!(source(vec![]).unwrap(), DataSource::Synthetic);
         assert_eq!(
-            parse_args(std::iter::empty()).unwrap(),
-            DataSource::Synthetic
-        );
-        assert_eq!(
-            parse_args([OsString::from("d")].into_iter()).unwrap(),
+            source(vec![OsString::from("d")]).unwrap(),
             DataSource::Idx(PathBuf::from("d"))
         );
-        assert!(parse_args([OsString::from("a"), OsString::from("b")].into_iter()).is_err());
+        assert!(source(vec![OsString::from("a"), OsString::from("b")]).is_err());
         // 空文字列は拒否し、`.` は受け付ける。
-        let e = parse_args([OsString::new()].into_iter()).unwrap_err();
+        let e = source(vec![OsString::new()]).unwrap_err();
         assert!(e.to_string().contains('.'));
         assert_eq!(
-            parse_args([OsString::from(".")].into_iter()).unwrap(),
+            source(vec![OsString::from(".")]).unwrap(),
             DataSource::Idx(PathBuf::from("."))
         );
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
             let bad = OsString::from_vec(vec![0xff, 0xfe]);
-            assert!(matches!(
-                parse_args([bad].into_iter()).unwrap(),
-                DataSource::Idx(_)
-            ));
+            assert!(matches!(source(vec![bad]).unwrap(), DataSource::Idx(_)));
         }
+    }
+
+    #[test]
+    fn parse_args_save_dir() {
+        use std::ffi::OsString;
+        let parse = |v: &[&str]| parse_args(v.iter().map(OsString::from));
+        // 省略時は既定の保存先。
+        assert_eq!(
+            parse(&[]).unwrap(),
+            Args {
+                source: DataSource::Synthetic,
+                save_dir: PathBuf::from(DEFAULT_SAVE_DIR),
+            }
+        );
+        // 位置引数の前後どちらに置いても同じ。
+        let want = Args {
+            source: DataSource::Idx(PathBuf::from("idx")),
+            save_dir: PathBuf::from("out"),
+        };
+        assert_eq!(parse(&["--save-dir", "out", "idx"]).unwrap(), want);
+        assert_eq!(parse(&["idx", "--save-dir", "out"]).unwrap(), want);
+        assert_eq!(
+            parse(&["--save-dir", "out"]).unwrap().source,
+            DataSource::Synthetic
+        );
+        // 値なし・空文字列・重複・`=` 形式は拒否する。
+        assert!(parse(&["--save-dir"]).is_err());
+        let e = parse(&["--save-dir", ""]).unwrap_err();
+        assert!(e.to_string().contains("./"));
+        assert!(parse(&["--save-dir", "a", "--save-dir", "b"]).is_err());
+        assert!(parse(&["--save-dir=out"]).is_err());
+        // `--save-dir` を除いた位置引数が 2 個以上なら従来どおり拒否する。
+        assert!(parse(&["a", "b", "--save-dir", "out"]).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff, 0xfe]);
+            let a = parse_args([OsString::from("--save-dir"), bad.clone()].into_iter()).unwrap();
+            assert_eq!(a.save_dir, PathBuf::from(bad));
+        }
+    }
+
+    /// 既存の空ディレクトリは拒否し、作成も書き込みもしない（環境に依らず実行できる）。
+    #[test]
+    fn save_dir_rejects_existing_empty_dir() {
+        let tmp = TempDirGuard::new("mnist-save-existing-empty");
+        let dir = tmp.path().join("model");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(check_save_dir_absent(&dir).is_err());
+        let model = build_model().unwrap();
+        let x = synthetic_mnist(4, 1).unwrap().x;
+        let e = save_and_verify(&model, &x, &dir).err().unwrap();
+        assert!(e.to_string().contains("既に存在する"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// 中身のある既存ディレクトリは拒否し、既存ファイルの項目数・バイト列を変えない。
+    #[test]
+    fn save_dir_rejects_existing_nonempty_dir() {
+        let tmp = TempDirGuard::new("mnist-save-existing-nonempty");
+        let dir = tmp.path().join("model");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), b"keep").unwrap();
+        let model = build_model().unwrap();
+        let x = synthetic_mnist(4, 1).unwrap().x;
+        assert!(check_save_dir_absent(&dir).is_err());
+        assert!(save_and_verify(&model, &x, &dir).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), b"keep");
+        // 既存の通常ファイルを保存先にした場合も拒否し、中身を変えない。
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+        assert!(check_save_dir_absent(&file).is_err());
+        assert!(save_and_verify(&model, &x, &file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    }
+
+    /// 既存ディレクトリへのシンボリックリンク・リンク切れのリンクも拒否し、リンク先に何も作らない。
+    #[cfg(unix)]
+    #[test]
+    fn save_dir_rejects_symlink() {
+        let tmp = TempDirGuard::new("mnist-save-symlink");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let model = build_model().unwrap();
+        let x = synthetic_mnist(4, 1).unwrap().x;
+        assert!(check_save_dir_absent(&link).is_err());
+        assert!(save_and_verify(&model, &x, &link).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let dangling = tmp.path().join("dangling");
+        let missing = tmp.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(check_save_dir_absent(&dangling).is_err());
+        assert!(save_and_verify(&model, &x, &dangling).is_err());
+        assert!(std::fs::symlink_metadata(&missing).is_err());
+    }
+
+    /// 親ディレクトリは作らない（親がなければエラーで、何も作られない）。
+    #[test]
+    fn save_dir_does_not_create_parents() {
+        let tmp = TempDirGuard::new("mnist-save-no-parent");
+        let dir = tmp.path().join("missing-parent").join("model");
+        assert!(check_save_dir_absent(&dir).is_err());
+        assert!(create_save_dir(&dir).is_err());
+        // 親がある未作成のパスと、親を持たない相対の 1 成分は事前確認を通る。
+        assert!(check_save_dir_absent(&tmp.path().join("model")).is_ok());
+        assert!(check_save_dir_absent(Path::new("mnist-mlp-absent-for-test")).is_ok());
+        assert!(!tmp.path().join("missing-parent").exists());
+    }
+
+    #[test]
+    fn compare_outputs_detects_mismatch() {
+        let t = |v: Vec<f32>, s: &[usize]| Tensor::new(v, s).unwrap();
+        let base = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+        let same = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+        check_round_trip(&compare_outputs(&base, &same).unwrap()).unwrap();
+        let one = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.5], &[2, 3]);
+        let d = compare_outputs(&base, &one).unwrap();
+        assert!(d.max_abs_diff > 0.0);
+        assert!(check_round_trip(&d).is_err());
+        let nan = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, f32::NAN], &[2, 3]);
+        assert!(check_round_trip(&compare_outputs(&base, &nan).unwrap()).is_err());
+        let pz = t(vec![0.0], &[1]);
+        let nz = t(vec![-0.0], &[1]);
+        let d = compare_outputs(&pz, &nz).unwrap();
+        assert_eq!(d.max_abs_diff, 0.0);
+        assert_eq!(d.bit_mismatches, 1);
+        assert!(check_round_trip(&d).is_err());
+        let other = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+        assert!(compare_outputs(&base, &other).is_err());
     }
 
     /// `InFile` の内側の検証エラーを取り出す（variant の検査意図を保つ）。
