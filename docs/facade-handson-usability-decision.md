@@ -143,7 +143,7 @@
 
 ### 7.6 互換への影響
 
-- 公開面の区分は各案の節（§3.3・§4.3・§5.3）を正とする（推奨案は §10.3 の案 B〔DeviceParamStore。doc とテストだけ〕を除き「追加のみ」。案 B は「該当なし」）
+- 公開面の区分は各案の節（§3.3・§4.3・§5.3・§10.3・§11.3）を正とする（推奨案は §10.3 の案 B〔DeviceParamStore。doc とテストだけ〕を除き「追加のみ」。案 B は「該当なし」）
 - 区分の考え方: `docs/api-compat-0.14.0-decision.md` §12.2 (c) に従い、区分は公開名の増減で決め、挙動の変化は区分を付けず別に記録する。下の一覧が、承認対象（論点 7 を含む）であり、移行ノート `docs/migration/0.16.0.md`（「挙動のみの変更」欄）に載せる事項を定義する唯一の場所である
 - 挙動の変化の一覧（区分は付けず、承認対象・移行ノートの記載事項。案 A 採用時、`{:?}` の変化は常に載せ、`==` の変化は論点 7 の結論が「含める」のときだけ載せる。型の derive／impl は `crates/facade/src/compat/training.rs` の現行定義で確かめた。変わらないものは書かない）
   - `History`（§5.3 案 A。現行の derive は `Debug`・`Clone`・`PartialEq` で、`Default`・serde 系・手書きの trait impl はない）
@@ -249,7 +249,7 @@
 - 推奨: **案 A**。名前だけにし、shape／dtype は今回出さない。将来 B を別名で足しても破壊的にならない
 - 意味の契約: 返す順は宣言順で保証する。名前は decode 時のまま返す（正規化しない）。空の出力が許されるかは `build_graph` の検証に従う（未確認。#4355 で確認）。`bind_autograd`／`OnnxAutogradGraph` には適用しない
 - SemVer: 追加のみ（inherent メソッド 2 本。フィールドと derive は不変）
-- `api_surface.rs`: `ALLOWED_PUB_ITEMS` に `("fn", "input_names")`・`("fn", "output_names")` を足して 20 件から 22 件にし、正例テスト `approved_onnx_surface_yields_no_offenses` の合成ソースと doc コメントの件数を更新する。新名が `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` と衝突しないことを確かめ、`fn(&OnnxModel) -> Vec<&str>` 型の関数ポインタでシグネチャをプローブする
+- `api_surface.rs`: `("fn", "input_names")`・`("fn", "output_names")` は `OnnxModel` の inherent impl の中だけで許可して承認範囲を 20 件から 22 件にし（別の型の impl やモジュール直下の同名 `pub fn` は拒否する負例テストを足す）、正例テスト `approved_onnx_surface_yields_no_offenses` の合成ソースと doc コメントの件数を更新する。新名が `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` と衝突しないことを確かめ、`fn(&OnnxModel) -> Vec<&str>` 型の関数ポインタでシグネチャをプローブする
 - rustdoc: #4345 の compat モジュールの流れの doc に、入出力名の取得を追記する（#4355 の受入基準）
 
 ## 12. 保守・運用チェックリスト（イシュー #4349。#4354・#4355 分）
