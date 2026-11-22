@@ -592,10 +592,16 @@ pub fn load_safetensors_typed(
 /// use fandhe_ai::Tensor;
 /// use fandhe_ai::interop::safetensors::{load_safetensors_f32_from_path, save_safetensors_f32_to_path};
 ///
+/// // 既存ファイルを上書きしないよう、排他的に作った一時ディレクトリ内へ保存する。
+/// let dir = std::env::temp_dir().join(format!("st-doc-{}", std::process::id()));
+/// std::fs::create_dir(&dir).unwrap();
+/// let path = dir.join("w.safetensors"); // &str・String・PathBuf・&Path のいずれも渡せる
+///
 /// let mut m: HashMap<String, Tensor<f32>> = HashMap::new();
 /// m.insert("w".into(), Tensor::new(vec![1.0f32, 2.0], &[2]).unwrap());
-/// save_safetensors_f32_to_path("w.safetensors", &m).unwrap(); // &str・String・PathBuf・&Path
-/// let back = load_safetensors_f32_from_path("w.safetensors").unwrap();
+/// save_safetensors_f32_to_path(&path, &m).unwrap();
+/// let back = load_safetensors_f32_from_path(&path).unwrap();
+/// std::fs::remove_dir_all(&dir).unwrap();
 /// ```
 pub fn load_safetensors_f32_from_path(
     path: impl AsRef<Path>,
@@ -621,11 +627,17 @@ pub fn load_safetensors_f32_from_path(
 ///     load_safetensors_typed_from_path, save_safetensors_typed_to_path, SafetensorsTensor,
 /// };
 ///
+/// // 既存ファイルを上書きしないよう、排他的に作った一時ディレクトリ内へ保存する。
+/// let dir = std::env::temp_dir().join(format!("st-doc-typed-{}", std::process::id()));
+/// std::fs::create_dir(&dir).unwrap();
+/// let path = dir.join("m.safetensors");
+///
 /// let mut m: HashMap<String, SafetensorsTensor> = HashMap::new();
 /// m.insert("ids".into(), SafetensorsTensor::I64(Tensor::new(vec![1i64, 2], &[2]).unwrap()));
-/// save_safetensors_typed_to_path("m.safetensors", &m).unwrap();
-/// let back = load_safetensors_typed_from_path("m.safetensors").unwrap();
+/// save_safetensors_typed_to_path(&path, &m).unwrap();
+/// let back = load_safetensors_typed_from_path(&path).unwrap();
 /// assert!(matches!(back["ids"], SafetensorsTensor::I64(_))); // I64 のまま
+/// std::fs::remove_dir_all(&dir).unwrap();
 /// ```
 pub fn load_safetensors_typed_from_path(
     path: impl AsRef<Path>,
