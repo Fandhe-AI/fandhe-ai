@@ -330,6 +330,29 @@ pub enum Optimizer {
 /// を消費しない」側へ揃えた（Dropout など学習時に乱数を使う層は別で、`shuffle = false`
 /// でも消費する）（`docs/compat-fit-evaluate-design.md` 参照）。Keras
 /// 相当にしたい呼び出し元は [`Self::shuffle`]`(true)` を明示する。
+///
+/// # 既定値（`FitConfig::default()`）
+///
+/// イシュー #4352（承認 #4350。`docs/facade-handson-usability-decision.md` §4）。
+/// `FitConfig::default() == FitConfig::new(1, 32)` で、各項目は次のとおり。
+///
+/// - `epochs = 1`
+/// - `batch_size = 32`（Keras `fit` の既定に揃えた）
+/// - `shuffle = false`（Keras の `True` とは異なる。上の「`shuffle` の既定値」節）
+/// - `drop_last = false`
+/// - `accumulate_steps = 1`
+/// - `validation_split` は未指定（自動分割なし）
+///
+/// フィールドは非公開のため、構造体更新構文（`FitConfig { shuffle: true, ..Default::default() }`）
+/// は下流クレートからは書けない。ビルダーの連鎖で組み立てる。
+///
+/// ```
+/// use fandhe_ai::compat::FitConfig;
+///
+/// let cfg = FitConfig::default().epochs(10).batch_size(64);
+/// assert_eq!(cfg, FitConfig::new(10, 64));
+/// assert_ne!(cfg, FitConfig::default());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FitConfig {
     pub(super) epochs: usize,
@@ -360,6 +383,8 @@ impl FitConfig {
     /// 渡す `x`／`y` を分割する 1 バッチあたりのサンプル数）を指定して
     /// 構築する（Keras `fit(epochs=, batch_size=)` 相当）。
     ///
+    /// `epochs`／`batch_size` の既定は [`Default`] を参照（`1`／`32`）。
+    ///
     /// 既定値: [`Self::shuffle`] は `false`（型ドキュメント冒頭の
     /// 「`shuffle` の既定値」節を参照）・[`Self::drop_last`] も `false`
     /// （末尾の端数バッチも切り捨てずに使う）・[`Self::accumulate_steps`] は
@@ -381,6 +406,38 @@ impl FitConfig {
             accumulate_steps: 1,
             validation_split_bits: None,
         }
+    }
+
+    /// `epochs`（学習を繰り返す回数）を設定する（ビルダー。イシュー #4352）。
+    /// `0` はここでは検査せず、[`Sequential::fit`] 呼び出し時に
+    /// `AutodiffError::InvalidArgument` で拒否される（[`Self::new`] と同じ方針）。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::FitConfig;
+    ///
+    /// let cfg = FitConfig::default().epochs(10);
+    /// assert_eq!(cfg, FitConfig::new(10, 32));
+    /// assert_ne!(cfg, FitConfig::default());
+    /// ```
+    pub fn epochs(mut self, epochs: usize) -> Self {
+        self.epochs = epochs;
+        self
+    }
+
+    /// `batch_size`（1 バッチあたりのサンプル数）を設定する（ビルダー。イシュー #4352）。
+    /// `0` はここでは検査せず、[`Sequential::fit`] 呼び出し時に
+    /// `AutodiffError::InvalidArgument` で拒否される（[`Self::new`] と同じ方針）。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::FitConfig;
+    ///
+    /// let cfg = FitConfig::default().batch_size(64);
+    /// assert_eq!(cfg, FitConfig::new(1, 64));
+    /// assert_ne!(cfg, FitConfig::default());
+    /// ```
+    pub fn batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
     }
 
     /// `true` で各 epoch 開始前にサンプル順をシャッフルする
@@ -463,6 +520,79 @@ impl FitConfig {
     pub fn validation_split(mut self, fraction: f32) -> Self {
         self.validation_split_bits = Some(fraction.to_bits());
         self
+    }
+}
+
+/// `FitConfig::new(1, 32)` へ委譲する既定値（イシュー #4352・承認 #4350）。
+/// `#[derive(Default)]` にしないのは、0／0 が fit で拒否される値だから。
+/// 委譲にしておくと `new` に足したフィールドの既定が自動で引き継がれる。
+///
+/// ```
+/// use fandhe_ai::compat::FitConfig;
+///
+/// assert_eq!(FitConfig::default(), FitConfig::new(1, 32));
+/// ```
+impl Default for FitConfig {
+    fn default() -> Self {
+        Self::new(1, 32)
+    }
+}
+
+#[cfg(test)]
+mod fit_config_default_tests {
+    use super::FitConfig;
+
+    fn lit(
+        epochs: usize,
+        batch_size: usize,
+        shuffle: bool,
+        drop_last: bool,
+        accumulate_steps: u32,
+        bits: Option<u32>,
+    ) -> FitConfig {
+        FitConfig {
+            epochs,
+            batch_size,
+            shuffle,
+            drop_last,
+            accumulate_steps,
+            validation_split_bits: bits,
+        }
+    }
+
+    fn nondefault() -> FitConfig {
+        lit(5, 7, true, true, 3, Some(0.25f32.to_bits()))
+    }
+
+    #[test]
+    fn default_matches_documented_values() {
+        assert_eq!(FitConfig::default(), lit(1, 32, false, false, 1, None));
+        assert_eq!(FitConfig::default(), FitConfig::new(1, 32));
+    }
+
+    #[test]
+    fn builders_change_only_target_field() {
+        let q = Some(0.25f32.to_bits());
+        assert_eq!(nondefault().epochs(9), lit(9, 7, true, true, 3, q));
+        assert_eq!(nondefault().batch_size(11), lit(5, 11, true, true, 3, q));
+        assert_eq!(nondefault().shuffle(false), lit(5, 7, false, true, 3, q));
+        assert_eq!(lit(5, 7, false, true, 3, q).shuffle(true), nondefault());
+        assert_eq!(nondefault().drop_last(false), lit(5, 7, true, false, 3, q));
+        assert_eq!(lit(5, 7, true, false, 3, q).drop_last(true), nondefault());
+        assert_eq!(
+            nondefault().accumulate_steps(4),
+            lit(5, 7, true, true, 4, q)
+        );
+        assert_eq!(
+            nondefault().validation_split(0.5),
+            lit(5, 7, true, true, 3, Some(0.5f32.to_bits()))
+        );
+    }
+
+    #[test]
+    fn zero_builders_keep_value_without_panic() {
+        let c = FitConfig::default().epochs(0).batch_size(0);
+        assert_eq!(c, lit(0, 0, false, false, 1, None));
     }
 }
 
