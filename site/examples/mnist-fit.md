@@ -11,8 +11,8 @@ API の詳細は [compat API](/api/compat/) を参照してください。
 # 合成データ（既定。ネットワークに出ない）
 cargo run -p fandhe-ai --example mnist_mlp --release
 
-# 実 MNIST（展開済み IDX ディレクトリを位置引数で渡す）
-cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'
+# 実 MNIST（展開済み IDX ディレクトリを位置引数で渡す。直前の合成データ実行で既定の保存先が残るため --save-dir で別の未作成パスを指定する）
+cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx' --save-dir '/path/to/another-new-model-dir'
 
 # 保存先の指定（IDX ディレクトリと併用できる）
 cargo run -p fandhe-ai --example mnist_mlp --release -- --save-dir '/path/to/new-model-dir'
