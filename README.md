@@ -87,15 +87,21 @@ cargo run -p fandhe-ai --example getting_started
 ```
 
 学習ループ（`compile` → `fit` → `evaluate` → `predict`）を通す MNIST 形式の example もあります。
-784 次元・10 クラスの**合成データ**を使うため、ネットワーク取得なしでオフラインで動作します。
-学習後に一時ディレクトリへ `save_model` → `load_model` し、保存前後の `predict` 出力が bit 一致することまで確認します
+784 次元・10 クラスの**合成データ**を使うため、ネットワーク取得なしでオフラインで動作します
 （[`crates/facade/examples/mnist_mlp.rs`](crates/facade/examples/mnist_mlp.rs)）。
 
 ```bash
 cargo run -p fandhe-ai --example mnist_mlp --release
 ```
 
-保存・読み込みは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）が対象です。終了コード 0 もこの環境の場合に限り、それ以外では example は非 0 終了します。
+展開済みの MNIST の IDX ファイルを置いたディレクトリを引数に渡すと、実データで学習できます
+（取得・sha256 照合・`gunzip` での展開は利用者側の責務です。詳細は example 冒頭のコメント）。
+入力ディレクトリは利用者が管理する信頼できるローカルのものを前提とします（通常ファイル以外や不正な IDX は入力エラーで非 0 終了しますが、読み込み中の別プロセスによる差し替えは防ぎません）。入力が正しくても、
+テスト精度が 0.5 以下、または最終 epoch の loss が初回より低くない場合は、学習結果の健全性検査で非 0 終了します。
+
+```bash
+cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'   # 実際の IDX ディレクトリのパスに置換する（引用符で囲む）
+```
 
 ## クレート構成とサポート境界
 
