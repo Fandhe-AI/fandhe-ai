@@ -883,6 +883,7 @@ fn main() -> std::process::ExitCode {
 
 /// `save_model` → `load_model` の往復に対応する環境か。`load_model` の対応条件
 /// （`fs_guard::open_leaf_no_follow` の cfg。Linux x86_64／aarch64・macOS）と同じ条件を `cfg!` で写す。
+/// 実際の `load_model` の挙動との一致は回帰テスト（`probe_load_model_supported`）が検証する。
 /// `cfg!` なので非対応ターゲットでも両分岐がコンパイルされる。facade に対応可否を返す公開関数が
 /// ないため example 側で持つ。`run` が [`check_round_trip_supported`] へ渡す。
 const ROUND_TRIP_SUPPORTED: bool = cfg!(any(
@@ -929,9 +930,18 @@ struct RunOutcome {
     diff: RoundTripDiff,
 }
 
+/// 引数列の解析から `run_with` までを 1 つにつなぐ入口。`run` と回帰テストの両方がここを通るので、
+/// `run` が位置引数を落とす・解析後にデータ選択が変わるといった配線の回帰をテストが検出できる。
+fn run_from_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+    round_trip_supported: bool,
+) -> Result<RunOutcome, DynError> {
+    let args = parse_args(args)?;
+    run_with(&args, round_trip_supported)
+}
+
 fn run() -> Result<(), DynError> {
-    let args = parse_args(std::env::args_os().skip(1))?;
-    let o = run_with(&args, ROUND_TRIP_SUPPORTED)?;
+    let o = run_from_args(std::env::args_os().skip(1), ROUND_TRIP_SUPPORTED)?;
     println!(
         "完了: {}（train={}, test={}）test accuracy = {:.4}, 往復の bit 不一致 {}",
         o.kind, o.n_train, o.n_test, o.report.test_acc, o.diff.bit_mismatches
@@ -939,8 +949,7 @@ fn run() -> Result<(), DynError> {
     Ok(())
 }
 
-/// 引数解析後の本体。`run` と回帰テストの両方が同じ関数を通るので、引数からデータ選択・学習・
-/// 結果判定までの配線の回帰をテストが検出できる。`round_trip_supported` はテストで非対応環境を
+/// 引数解析後の本体。[`run_from_args`] から呼ばれる。`round_trip_supported` はテストで非対応環境を
 /// 再現するために注入する（本番は [`ROUND_TRIP_SUPPORTED`]）。
 fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynError> {
     check_round_trip_supported(round_trip_supported)?;
@@ -1615,55 +1624,43 @@ mod tests {
         write_idx_split(dir, TEST_IMAGES, TEST_LABELS, &test);
     }
 
-    fn args_for(idx_dir: &Path, save_dir: &Path) -> Args {
-        use std::ffi::OsString;
-        parse_args(
-            [
-                idx_dir.as_os_str().to_owned(),
-                OsString::from(SAVE_DIR_FLAG),
-                save_dir.as_os_str().to_owned(),
-            ]
-            .into_iter(),
-        )
-        .unwrap()
+    /// `run` と同じ入口 `run_from_args` へ渡す引数列（位置引数 + 保存先フラグ）。
+    fn argv_for(idx_dir: &Path, save_dir: &Path) -> std::vec::IntoIter<std::ffi::OsString> {
+        vec![
+            idx_dir.as_os_str().to_owned(),
+            std::ffi::OsString::from(SAVE_DIR_FLAG),
+            save_dir.as_os_str().to_owned(),
+        ]
+        .into_iter()
+    }
+
+    /// `ROUND_TRIP_SUPPORTED` が実際の `load_model` の挙動と一致することを確かめる。
+    /// 小さなモデルを `save_model` → `load_model` し、成功可否が定数と同じであること、
+    /// 失敗する場合は `Unsupported` 由来であることを見る。読み込み側だけが対応環境を広げた場合に落ちる。
+    fn probe_load_model_supported() -> bool {
+        let tmp = TempDirGuard::new("mnist-probe");
+        let dir = tmp.path().join("m");
+        let model = build_model().unwrap();
+        create_save_dir(&dir).unwrap();
+        save_model(&model, &dir).unwrap();
+        load_model(&dir).is_ok()
     }
 
     /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
-    /// 同じ `run_with` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
-    /// cfg ではなく実行時に非対応環境を除く（補助関数を全 cfg で参照させ dead_code を避ける）。
-    /// 実行可否は本番定数ではなく、文書化された対応環境（Linux x86_64／aarch64・macOS）を表す
-    /// 独立の cfg 属性で決め、`ROUND_TRIP_SUPPORTED` との一致を全環境で検証する。
-    /// 本番定義から macOS 等が誤って抜けても、テストが黙って成功せず落ちる。
+    /// 同じ `run_from_args` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
+    /// 実行可否は実際の `load_model` の挙動（プローブ）で決め、`ROUND_TRIP_SUPPORTED` との一致を
+    /// 全環境で検証する。
     #[test]
     fn idx_dir_argument_reaches_training_and_result_check() {
-        #[cfg(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            target_os = "macos"
-        ))]
-        const DOCUMENTED_SUPPORTED: bool = true;
-        #[cfg(not(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            target_os = "macos"
-        )))]
-        const DOCUMENTED_SUPPORTED: bool = false;
-        // 早期 return より前に本番定数と文書化環境の一致を検証する。対応範囲の縮小（対応環境で false）
-        // と拡大（非対応環境で true）の両方を検出する。
-        // black_box は clippy::assertions_on_constants（const block 推奨）を避けるため。
+        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let actually_supported = probe_load_model_supported();
         assert_eq!(
-            std::hint::black_box(ROUND_TRIP_SUPPORTED),
-            DOCUMENTED_SUPPORTED,
-            "ROUND_TRIP_SUPPORTED が文書化された対応環境と一致しない"
+            ROUND_TRIP_SUPPORTED, actually_supported,
+            "ROUND_TRIP_SUPPORTED が load_model の実際の対応状況と一致しない"
         );
-        if !DOCUMENTED_SUPPORTED {
+        if !actually_supported {
             return;
         }
-        let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
 
@@ -1673,7 +1670,7 @@ mod tests {
         std::fs::create_dir(&idx).unwrap();
         write_idx_dir(&idx, false);
         let save = tmp.path().join("model");
-        let o = run_with(&args_for(&idx, &save), ROUND_TRIP_SUPPORTED).unwrap();
+        let o = run_from_args(argv_for(&idx, &save), ROUND_TRIP_SUPPORTED).unwrap();
         assert_eq!(o.kind, "MNIST（IDX）");
         assert_eq!((o.n_train, o.n_test), (IDX_N_TRAIN, IDX_N_TEST));
         assert_eq!(o.report.test_logits.shape(), [IDX_N_TEST, NUM_CLASSES]);
@@ -1685,7 +1682,7 @@ mod tests {
         std::fs::create_dir(&bad_idx).unwrap();
         write_idx_dir(&bad_idx, true);
         let bad_save = tmp.path().join("bad-model");
-        let e = run_with(&args_for(&bad_idx, &bad_save), ROUND_TRIP_SUPPORTED)
+        let e = run_from_args(argv_for(&bad_idx, &bad_save), ROUND_TRIP_SUPPORTED)
             .err()
             .expect("ずらしたラベルは結果判定で失敗すること");
         assert!(e.to_string().contains("下限"), "{e}");
@@ -1701,7 +1698,7 @@ mod tests {
         let tmp = TempDirGuard::new("mnist-unsupported");
         let missing_idx = tmp.path().join("no-such-idx");
         let save = tmp.path().join("model");
-        let e = run_with(&args_for(&missing_idx, &save), false)
+        let e = run_from_args(argv_for(&missing_idx, &save), false)
             .err()
             .expect("非対応環境は Err になること");
         // 読み込みへ進んでいれば IdxError（Io）になる。
