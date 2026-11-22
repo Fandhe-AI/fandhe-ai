@@ -15,7 +15,7 @@
 | 公開状態 | **未公開・未承認**（承認は #4361。実装は #4374 配下の #4375〜#4378） |
 | 未対応構成 | store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6） |
 | `unsafe`・依存 | 追加なし |
-| REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は #4360 が §11 に記入 |
+| REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は #4360 が §11 に記入（→ §11） |
 
 ## §1 位置づけ・出典
 
@@ -130,11 +130,11 @@ impl Sequential {
     **baseline 方式を使えるのは、`.claude/rules/coding-rust.md`／AGENTS.md の条件（単一の連続縮約ループとは
     異なる結合順序で部分和を求める構造を持つカーネル・実機実測値のみ・人間承認）を満たす場合に限り、
     それ以外は統一複合判定を適用する**。(b) Tape 経路だけが成立する構成の比較先と判定方式は #4360（§10）で
-    確定する（上記の条件を引く）。REQ-2 の判定式・tolerance は変えない
+    確定する（→ §10）（上記の条件を引く）。REQ-2 の判定式・tolerance は変えない
   - (iii) **離散的な結果**（`argmax` に基づく分類 metrics、監視値による `EarlyStopping`／`ModelCheckpoint`／
     `LrSchedule` の判断）: 浮動小数点値が (ii) で合格でも CPU 版と一致するとは限らない（許容誤差内の
     logits の差で `argmax` や監視値の大小が変わりうる）。CPU 版との一致を要求するか、受け入れ条件は #4360 で
-    決める。本記録では一致を保証しない
+    決める（→ §10）。本記録では一致を保証しない
 
 これと違ってよいのは次の例外**だけ**である（例外以外の検証・位置・エラーは既存どおり。既存が転送後・実行時に
 失敗しうる検査も、そのまま失敗しうる）:
@@ -146,8 +146,8 @@ impl Sequential {
 - E2（失敗時の重み）: `Err` を返すときは、モデル重み・optimizer 状態とも呼び出し前の状態を残し、ベスト重みも
   適用しない（既存の `run_fit` は成功済みバッチの更新と取得済みのベスト重みを残す）。callback の副作用
   （チェックポイント・ログ・最良値・進捗）は巻き戻さない。残存したチェックポイントの扱いは呼び出し側が担い、
-  `Err` 時にチェックポイントが書かれていた場合の通知方法は #4360 で定める
-- E3（初期段階の `Unsupported`）: §6 の拒否一覧・`Ema`／`Swa`・`Lambda` の扱い（#4360）
+  `Err` 時にチェックポイントが書かれていた場合の通知方法は #4360 で定める（→ §9）
+- E3（初期段階の `Unsupported`）: §6 の拒否一覧・`Ema`／`Swa`・`Lambda` の扱い（#4360。→ §9）
 - E4（書き戻し時点）: ホストモデルへの書き戻しは終了時のみ
 
 ### エラー表（(A)。新しいエラー型・variant は足さない。3 区分で variant は完全名で書く）
@@ -173,17 +173,17 @@ impl Sequential {
 - 暗黙の CPU フォールバック（`tape_for(device)` の代わりに `crate::tape()` で回す）と、演算単位のホスト
   フォールバック（`BackendOps` 内でホストへ落とす。`train-step-resident-parts-design.md` と同じ方針）は**禁止**する
 - 未対応構成は store を作る前に `Unsupported`（エラー表）で拒否する（位置は E1）。同一デバイス内で別の計算経路
-  （Tape 経路）へ切り替えるかとその条件は、本記録では規範にせず §17 と #4360 に委ねる
+  （Tape 経路）へ切り替えるかとその条件は、本記録では規範にせず §17 と #4360 に委ねる（→ §9）
 - 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・未対応の損失と
   optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・`validation_split`（解除は #4360）・
-  未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の活性化）の扱いも #4360 の段階分けに従う
+  未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の活性化）の扱いも #4360 の段階分けに従う（→ §9）
 - `FitWeights`・学習 step フック・prefetch は入口に引数がなく、構造的に受けない
 
 ## §7 callbacks・metrics・validation
 
 - 初期段階の callback の対応（E3）: `LrSchedule`・`EarlyStopping`・`ModelCheckpoint`・`CsvLogger`／`JsonLogger`
   は対応する。`Ema`／`Swa` は `Unsupported`。`Lambda` は既存シグネチャでは重みを受けないため重み同期が
-  不要で、対応するかは #4360 で決める
+  不要で、対応するかは #4360 で決める（→ §9）
 - validation・metrics の分割・集計・引数検証は §4 の等価規定に従う。CPU 版との比較の合否は §4 の (ii)(iii)
 - `evaluate`・`predict` の GPU 版は #4377 の範囲
 
@@ -193,19 +193,92 @@ impl Sequential {
 
 ## §9 対応範囲の段階分け（#4360 で記入）
 
-未記入（担当 #4360）。
+**推奨（未承認。承認は #4361）**。以下はすべて #4360 の推奨であり、確定ではない。
+
+### 段階と担当 issue
+
+| 段階 | 範囲 | 担当 issue |
+|---|---|---|
+| 段階 1（MLP） | 層: `Linear`（再パラメータ化なし）、活性化は `ReLU`・`Sigmoid`・`Tanh`・`GELU`（モデル末尾の活性化も許す。`gelu_tanh` を含めるかは #4372 が決め、含めないなら `Unsupported`）／損失: `Loss::Mse`・`Loss::CrossEntropy`（mean）／optimizer: `Optimizer::Sgd`（チェーンの `step()` 前提条件の範囲）・`Adam`・`AdamW`／callback: `LrSchedule`・`EarlyStopping`・`ModelCheckpoint`・`CsvLogger`・`JsonLogger`・`Lambda`／明示の validation・metrics、`validation_split` | #4362・#4367・#4370 → #4374（#4375〜#4378）→ #4420 |
+| 段階 2（CNN） | `Conv2d`・`MaxPool2d`・`Flatten` | #4379・#4383 |
+| 段階 3（Transformer） | `LayerNorm`・`Embedding`・`MultiheadAttention`（batch_first のみ。seq-first は既存の `reject_seq_first_layer_for_fit` が先に `InvalidArgument` を返す） | #4386（#4387〜#4391） |
+| 検証・文書 | 実機 parity（段階 1〜3）／site（段階 1 の完了後） | #4392（#4393〜#4395）／#4396 |
+
+### Phase 3 の範囲外（`Unsupported` のまま）
+
+- 上の表にない層すべて（`Sequential::add_*` の一覧から #4375 が列挙する）。例: Conv1d／3d・ConvTranspose 系、BatchNorm・GroupNorm・InstanceNorm・RmsNorm、`MaxPool2d` 以外のプーリング、PReLU、その他の活性化、EmbeddingBag、Fold／Unfold、Upsample 系、Transformer／decoder、`add_module`、parametrized Linear
+- Dropout 系（`Dropout`・`Dropout2d`・`AlphaDropout`）で学習中に p > 0 のもの（理由: 乱数列がホストと一致しない）
+- 損失: `Mse`・`CrossEntropy` 以外（`L1`・`Bce`・`BceWithLogits`・`Nll`・`KlDiv`・`Huber`・`SmoothL1`）
+- optimizer: `Sgd`・`Adam`・`AdamW` 以外（`RmsProp`・`Adagrad`・`Lamb`・`Lbfgs` ほか。`RmsProp`・`Adagrad`・`Lamb` には `step_device_param_store_*` があるが、チェーンには結線されていない）
+- AMP・param groups・`Ema`／`Swa`
+- `accumulate_steps > 1`（#4421。下表）
+- Tape 経路（下表）
+- loss の epoch 単位の読み出し、デバイス上の shuffle・データセットの常駐
+
+### #4360 に委ねられた個別判断
+
+| 項目 | 推奨 | 根拠 | 影響 issue |
+|---|---|---|---|
+| Tape 経路を許すか | **Phase 3 では許さない**。事前の経路選択も実行時の再試行もしない。チェーンが書き込み前に `Unsupported` を返したときは、そのまま `Unsupported` を返す（store は不変。E2 で重みも戻る） | 演算ごとにホスト転送が入る（§2 の案 D と同じ理由）。(ii)(b) の比較先も未定義になる。P5 の `train_step_via_tape_path` は P5 の内部に閉じた仕組みで、`fit_on` は流用しない | #4375・#4376・#4377 |
+| 空モデル・未対応の活性化 | E1 の位置で `Unsupported`。ただし既存の引数検証が先にエラーを返す場合は既存のエラーを優先する。空モデルを既存の `fit` に渡したときの挙動は本記録では未確認で、#4375 が `run_fit` を読んで確かめ、事実として書く | §4 E1 | #4375 |
+| `Lambda` | **対応する** | `Callback::Lambda` は `invoke(epoch_local, &history)` だけを呼び重みを受け取らない（`training.rs`）ため、D2H が要らない | #4375・#4377 |
+| `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |
+| `accumulate_steps > 1`（#4421） | **Phase 3 では解除しない** | チェーンは backward と更新を 1 区間に融合している。蓄積には (1) step をまたいで勾配バッファを保持する部品、(2) 累積境界の非有限検査（既存は `InvalidArgument`）をデバイスで行う部品、またはそのための D2H が要り、§12 の上限も変わる。#4421 を閉じるかは #4361 の承認後に #4421 側で扱う | #4421 |
+| チェックポイントの通知（E2） | 新しい API・variant は足さない。#4375・#4377 の rustdoc に「`Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい重みを含みうる」と書く。確実に分けたい呼び出し側は、呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する | §4 のエラー表（新しい variant を足さない） | #4375・#4377 |
+| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密。超える場合は `Unsupported`）。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
+| `transformer_encoder` | `transformer_encoder_layer` は `contains_resident_unsupported_layer` の対象で、#4387〜#4390 の範囲（LayerNorm・Embedding・MHA）とは別の層型。#4391 で結合テストを書く前に #4386 で (1) 内部の合成（FFN・残差・dropout = 0）で対応する、(2) 範囲外にする、のどちらかを決める。決まらなければ所有者が決める事項として #4361 へ上げる | `sequential.rs` の `contains_resident_unsupported_layer` | #4386・#4391 |
 
 ## §10 数値一致の判定方式（REQ-2。#4360 で記入）
 
-未記入（担当 #4360）。
+**推奨（未承認。承認は #4361）**。**tolerance・baseline の数値は書かない**。REQ-2 の判定式、`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` は変えない。
+
+- **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7）。この参照経路はテスト専用で、実行時の経路ではない
+- **CPU 版（既存の `fit`）との比較**: 判定は REQ-2 の統一複合判定。対象は `History.loss`・`val_loss`・最終パラメータ・`predict`。比較範囲は誤差が蓄積しにくい短い学習（少ない epoch・step。具体値は #4378 のテスト設計）に限る。それより長い学習で外れた場合も判定は緩めず、所有者が決める事項として #4361 に上げる（テストのコメントに明記）。`fit_on(Device::Cpu)` と `fit` が bit 一致するかは本記録では**未確認**で、#4378 が既存テスト（`device_store.rs` の store 上の SGD とホスト optimizer の比較の有無）を確かめる。確かめられなければ統一複合判定にする
+- **baseline 方式**: 使えるのは、使うカーネルが `.claude/rules/coding-rust.md` の条件（単一の連続縮約ループと結合順序が異なるもの。CUDA Tensor Core、Metal split-K）に当たる場合に限る。その場合は各カーネルの既存の決定記録の方式に従う（CUDA は形状二分方式、Metal split-K は全形状一律）。baseline の値は #4394・#4395 の実機実測値だけを使い、人間の承認を経て登録する。テストは既定の設定で回し、`set_cuda_gemm_precision` の opt-in と `FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない
+- **(ii)(b) Tape 経路だけが成立する構成**: Phase 3 では Tape 経路を許さない（§9）ので該当しない。将来許すときの条件として記録する: 比較先は CPU の `fit`、判定は統一複合判定
+- **(iii) 離散的な結果**:
+  - 同一デバイスの Tape 参照との比較では、(ii)(a) が bit 一致なので完全一致を要求する
+  - CPU 版との比較では、一般には一致を要求しない。要求するのは、テストが前提条件を assert した入力に限る。前提条件は REQ-2 の判定式から導く「反転しない」条件である
+    - argmax 系の metrics: CPU 側 logits の各行で top-1 と top-2 の差が「その行の統一複合判定の許容幅の 2 倍」を超えること
+    - `EarlyStopping`・`ModelCheckpoint`・`LrSchedule` の判断: 監視値の比較（`min_delta` を含む）の差が、同じ許容幅の 2 倍を超えること
+    - この前提は新しい許容誤差ではなく、テスト入力の選び方の条件である。前提を満たさない入力では一致を要求せず記録だけにする
+- **callback の呼び出し回数の解釈**: §4 (i) の「呼び出し回数は既存と同じ」は、「各経路が実際に実行した epoch の中での順序と回数」と解釈する。停止 epoch が一致するかは (iii) で扱う。§4 の文言は変えず、#4361 で承認事項として挙げる
 
 ## §11 REQ-12 との整合の詳細（#4360 で記入）
 
-未記入（担当 #4360）。
+**推奨（未承認。承認は #4361）**。先例（`compat-resident-train-step-decision.md` §6）と同じ形で確認箇所を示す。
+
+- 確認した箇所: `docs/spec/04-requirements.md` の REQ-12（`grep -n "利用者が明示的に融合" docs/spec/04-requirements.md`）、REQ-9 の 2026-08-29 追記（#984）、REQ-9 の対象外（`docs/graph-compile-scope-spec-proposal.md` §4）
+- 結論: **整合する**。根拠:
+  1. `fit_on` 系の引数は `Device`・ホストの `Tensor`・`FitConfig`・callbacks・metrics だけ。`BackendOps`・`MemoryOps`・`DeviceBuffer`・`DeviceParamStore`・`ResidentTensor` はシグネチャに出ない
+  2. チェーン化・カーネル選択・融合・同期点はすべて内部で自動に決まる。経路を選ぶ引数はない（Tape 経路は不許可）
+  3. 内部の呼び出し口は facade から再エクスポートしない（§17 項目 1）。`api_surface.rs` の `facade_does_not_reexport_tape_or_backend_ops` は維持し、正のガードは #4375 が足す
+  4. 既存のグローバルな opt-in（`set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN`）は前からあるもので、`fit_on` が新しい操作点を足すわけではない
+  5. `fit_on` は汎用グラフ JIT でも `compile` 入口でもない。既存の `compile` は optimizer と loss の設定のまま
 
 ## §12 ホスト⇔デバイス転送回数の上限（#4360 で記入）
 
-未記入（担当 #4360）。loss の読み出し方式の前提は §17 の項目 9。
+**推奨（未承認。承認は #4361）**。
+
+記号: E=実行した epoch 数、B_t=学習バッチ数／epoch（`drop_last` 適用後）、B_v=検証バッチ数／epoch、P=store のパラメータテンソル数、S=optimizer 状態のテンソル数（momentum なしの SGD は 0、momentum ありは P、Adam／AdamW は 2P）、c=その epoch に重みのスナップショットを取った callback の回数。数える単位は mock の診断カウンタ（`upload`・`download`・`sync`）の呼び出し回数。連結バッファの実装なら P は下がりうる（P は上限）。
+
+| 区間 | H2D | D2H | ホスト待ち |
+|---|---|---|---|
+| 開始時（1 回） | ≤ P + S | 0 | 0 |
+| 学習 1 step | ≤ 2（x・y） | ≤ 1（loss スカラー） | ≤ 1（loss の読み出し。チェーン区間の中は 0） |
+| 検証 1 バッチ | ≤ 2 | ≤ 1 | ≤ 1 |
+| epoch 末の callback | 0 | ≤ c·P（`EarlyStopping` の `restore_best_weights` で改善したとき、`ModelCheckpoint` が保存するとき。同じ epoch で 1 回のスナップショットを共有してもよい） | ≤ c |
+| 正常終了時 | 0 | ≤ P + S | ≤ 1 |
+| `Err` の終了 | 0（E2 は呼び出し前にホスト側で保持した重みで戻す） | 0 | 0 |
+
+- 合計の上限: H2D ≤ (P+S) + E·2·(B_t+B_v)、D2H ≤ E·(B_t + B_v + c·P) + P + S
+- `LrSchedule`・ロガー・`Lambda` は転送 0
+- **loss の読み出し方式**（§17 項目 9）: 段階 1 は step ごとに読む（P5 の `ResidentLoss::read` 相当）。既存の集計（`weighted_sum += loss as f64 * n_batch as f64`）をホストでそのまま再現でき、#4362・#4367 に loss スロットの仕組みを足す必要がない。epoch 単位の読み出しは Phase 3 の範囲外（後続の候補。起票するかは #4361 で所有者が決める）
+- **計測（A09）**:
+  - #4376: CPU デバイスと mock の計数 ops で、小さい構成（例: E=2・B_t=3・B_v=2）が上の式以下になる CI テスト。注入点は facade の内部（`cfg(test)`）に置き公開しない（前例は `train_step_resident_with` の差し替え引数）
+  - #4377: スナップショット分の回数
+  - #4369: Adam の S
+  - #4394・#4395: 実機の回数（Metal の wait 回数。CUDA は `compat-resident-train-step-decision.md` §16 と同じく backend-cuda 内で再現して数える）。記録だけで、新しい baseline にはしない
 
 ## §13 承認結果（#4361 で記入）
 
@@ -258,7 +331,7 @@ impl Sequential {
    同じ step を Tape 経路へ落とせる。それ以外の `Err` は poison もありうる。条件: 事前の静的な経路選択と、
    実行時の再試行を区別する。再試行は事前検証を通過し、チェーンが書き込み前に store を変えず `Unsupported` を
    返した場合に限る。入力エラー・実行時エラーは store が未変更でもそのまま返す。Tape 経路の許可と範囲は
-   #4360 が決める。担当: #4360・#4376
+   #4360 が決める（→ §9）。担当: #4360・#4376
 3. **検証用 Tape 経路は読み取り専用**: 事実: `forward_resident` は `register_resident_params` で pending
    forward を登録する（学習用）。`predict_resident` は `snapshot_resident_params`（`pending` を変えない読み取り専用）を使う。
    条件: 検証用の Tape 経路は後者相当で現在のパラメータを読み、pending や世代を進めない。担当: #4377
@@ -284,7 +357,7 @@ impl Sequential {
 9. **loss の読み出し**: 事実: `read_train_step_loss` は古い世代のハンドルを `InvalidArgument` で拒否する
    （`train_chain.rs` の世代検査）。条件: `History.loss` は既存の集計手順（各バッチの損失をサンプル数で重み付け）と
    同じ（§4 の (i)）。epoch 単位で転送するなら、各 step の損失を上書き前に保持する等の仕組みが要る
-   （`ResidentLoss::read` を遅らせるだけでは成立しない）。方式は #4360（§12）。担当: #4360・#4376
+   （`ResidentLoss::read` を遅らせるだけでは成立しない）。方式は #4360（→ §12）。担当: #4360・#4376
 10. **Tape 経路だけが成立する構成の比較先**: 条件: §4 の (ii)(b)。確定するまで当該構成は `Unsupported`。担当: #4360（§9・§10）
 11. **学習率の反映**: 条件: 常駐チェーン・Tape 経路のどちらでも、epoch 開始時の学習率をその epoch の更新
     （`step_device_param_store*` を含む）へ渡し、終了時に optimizer へ残るのは §4 の規定どおり。担当: #4367・#4376
