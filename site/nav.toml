@@ -75,6 +75,11 @@ source = "site/examples/training-loop.md"
 path = "/examples/training-loop/"
 
 [[section.page]]
+title = "fit による MNIST 学習"
+source = "site/examples/mnist-fit.md"
+path = "/examples/mnist-fit/"
+
+[[section.page]]
 title = "推論"
 source = "site/examples/inference.md"
 path = "/examples/inference/"

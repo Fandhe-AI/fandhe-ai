@@ -6,7 +6,7 @@
 
 学習ループを書かずに済ませたい場合（Keras 風）は `Sequential::compile`／`fit`
 を使います（API は [compat API](/api/compat/) を参照。実行可能な example は
-イシュー #4338 で追加予定です）。
+[fit による MNIST 学習](/examples/mnist-fit/) を参照）。
 
 ```rust
 use fandhe_ai::Tensor;

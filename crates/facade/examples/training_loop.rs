@@ -19,7 +19,8 @@
 //! `AdamW::step` は `&[(&Tensor<f32>, &Tensor<f32>)]`（param と grad の組）の 1 引数なので、
 //! `trainable_parameters` と `trainable_grads` を同じ順序で zip して組を作って渡す。
 //! ループ自体を書かずに済ませたい場合は `Sequential::compile`／
-//! `fit` を使う（その example はイシュー #4338 で追加予定）。
+//! `fit` を使う（実行可能な example は `examples/mnist_mlp.rs`、サイト原稿は
+//! `site/examples/mnist-fit.md`）。
 //!
 //! **決定的シード**: データ生成は `fandhe_ai::manual_seed` ＋
 //! `fandhe_ai::rand`（整数演算の xorshift64* で生成し、`next_unit_f32` は上位 24 ビットを
