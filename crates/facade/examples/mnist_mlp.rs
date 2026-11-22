@@ -1632,7 +1632,7 @@ mod tests {
     /// 同じ `run_with` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
     /// cfg ではなく実行時に非対応環境を除く（補助関数を全 cfg で参照させ dead_code を避ける）。
     /// 実行可否は本番定数ではなく、文書化された対応環境（Linux x86_64／aarch64・macOS）を表す
-    /// 独立の cfg 属性で決め、その環境で `ROUND_TRIP_SUPPORTED` が true であることも検証する。
+    /// 独立の cfg 属性で決め、`ROUND_TRIP_SUPPORTED` との一致を全環境で検証する。
     /// 本番定義から macOS 等が誤って抜けても、テストが黙って成功せず落ちる。
     #[test]
     fn idx_dir_argument_reaches_training_and_result_check() {
@@ -1652,16 +1652,17 @@ mod tests {
             target_os = "macos"
         )))]
         const DOCUMENTED_SUPPORTED: bool = false;
+        // 早期 return より前に本番定数と文書化環境の一致を検証する。対応範囲の縮小（対応環境で false）
+        // と拡大（非対応環境で true）の両方を検出する。
+        // black_box は clippy::assertions_on_constants（const block 推奨）を避けるため。
+        assert_eq!(
+            std::hint::black_box(ROUND_TRIP_SUPPORTED),
+            DOCUMENTED_SUPPORTED,
+            "ROUND_TRIP_SUPPORTED が文書化された対応環境と一致しない"
+        );
         if !DOCUMENTED_SUPPORTED {
             return;
         }
-        // 非対応ターゲットでは上の early return より前にコンパイルが失敗しないよう、
-        // インライン const ではなく通常の assert! で検証する。
-        // black_box は clippy::assertions_on_constants（const block 推奨）を避けるため。
-        assert!(
-            std::hint::black_box(ROUND_TRIP_SUPPORTED),
-            "文書化された対応環境で ROUND_TRIP_SUPPORTED が false になっている"
-        );
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
         assert_ne!(IDX_N_TEST, N_TEST);
