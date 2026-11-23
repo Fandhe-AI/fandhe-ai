@@ -53237,6 +53237,11 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(parent("pub use fandhe_ai_autodiff;"));
     assert!(parent("pub use {fandhe_ai_autodiff as a, Tape};"));
     assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
+    // `use` 末端の漏れ確認（#4369。グループ内の `optim` 単独・別名つきも検出する）。
+    assert!(parent("pub use fandhe_ai_autodiff::{optim};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{Tape, optim};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim as o};"));
+    assert!(!parent("use fandhe_ai_autodiff::{optim};"));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
     assert!(!parent(
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
