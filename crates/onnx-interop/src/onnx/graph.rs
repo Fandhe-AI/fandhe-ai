@@ -223,8 +223,8 @@ impl Graph {
     /// 推論時に feed が**必須**の入力名を、`inputs` の宣言順で列挙する
     /// （重複・空名も `inputs` のまま。正規化しない）。
     ///
-    /// initializer と同名のグラフ入力（pre-IR-4 形式。feed で上書き可能な
-    /// 任意入力）は含めない。判定はここ 1 か所に置き、`interp::run` 系の
+    /// initializer と同名のグラフ入力（feed で上書き可能な任意入力。モデルの
+    /// `ir_version` には依らない）は含めない。判定はここ 1 か所に置き、`interp::run` 系の
     /// `MissingFeed` 検査と facade の `OnnxModel::input_names` の双方が
     /// 利用する（片側だけの変更で「返された名前で feed を組んでも
     /// `MissingFeed`」となるドリフトを防ぐ。イシュー #4355・PR #4439）。

@@ -3,7 +3,7 @@
 //! `tests/model_registry.rs`・`model_registry_save.rs`（#3120）・`api_surface.rs`・`interop_safetensors_roundtrip.rs`・
 //! `interop_safetensors_optimizer_state.rs`・`compat_sequential_checkpoint_file.rs`・
 //! `interop_onnx_export.rs`・`interop_onnx_internal_parity.rs`・
-//! `interop_safetensors_path_entry.rs`（#4351）から使われる（#2379）。
+//! `interop_safetensors_path_entry.rs`（#4351）・`handson_usability_flow.rs`（#4356）から使われる（#2379）。
 //! pid・ナノ秒時刻・プロセス内カウンタ・ラベルによる一意名を `create_dir` で排他作成し、
 //! 既存パス（第三者が置いたディレクトリ・symlink）を再利用せず、作成前の削除もしない。
 //! `Drop` は作成に成功したパスだけを `remove_dir_all` する（std の `remove_dir_all` は
