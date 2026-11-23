@@ -195,6 +195,9 @@ pub fn load_safetensors_f32_from_bytes(
 /// `path` の safetensors ファイルを読み込み、`name -> Tensor<f32>` の
 /// マップを返す（`std::fs::read` + [`load_safetensors_f32_from_bytes`] の
 /// 薄い合成）。
+///
+/// `&str`・`String` を渡したい場合は [`load_safetensors_f32_from_path`] を使う
+/// （本関数は `&Path` 固定のまま凍結。`docs/facade-handson-usability-decision.md` §3）。
 pub fn load_safetensors_f32(path: &Path) -> Result<HashMap<String, Tensor<f32>>, LoadError> {
     let bytes = std::fs::read(path).map_err(LoadError::Io)?;
     load_safetensors_f32_from_bytes(&bytes)
@@ -561,11 +564,85 @@ pub fn load_safetensors_typed_from_bytes(
 
 /// `path` の safetensors ファイルを dtype 混在のまま読む
 /// （`std::fs::read` + [`load_safetensors_typed_from_bytes`] の薄い合成）。
+///
+/// `&str`・`String` を渡したい場合は [`load_safetensors_typed_from_path`] を使う
+/// （本関数は `&Path` 固定のまま凍結。`docs/facade-handson-usability-decision.md` §3）。
 pub fn load_safetensors_typed(
     path: &Path,
 ) -> Result<HashMap<String, SafetensorsTensor>, LoadError> {
     let bytes = std::fs::read(path).map_err(LoadError::Io)?;
     load_safetensors_typed_from_bytes(&bytes)
+}
+
+/// [`load_safetensors_f32`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+///
+/// `&str`・`String`・`PathBuf`・`&Path` を受け、`path.as_ref()` で
+/// [`load_safetensors_f32`] へ委譲するだけの 1 段の薄いラッパー（検証順・エラーは同一）。
+/// facade の `fandhe_ai::interop::safetensors` から公開される。既存関数のシグネチャは
+/// 公開済みのため変えず、別名で足した（`docs/facade-handson-usability-decision.md` §3）。
+///
+/// # 例
+///
+/// 利用者は facade の公開パス `fandhe_ai::interop::safetensors` から呼ぶ
+/// （本クレートは内部クレートで facade に依存できないため、例は実行しない。
+/// 実行される doctest は facade のモジュール冒頭ドキュメントにある）。
+///
+/// ```ignore
+/// use std::collections::HashMap;
+/// use fandhe_ai::Tensor;
+/// use fandhe_ai::interop::safetensors::{load_safetensors_f32_from_path, save_safetensors_f32_to_path};
+///
+/// // 既存ファイルを上書きしないよう、排他的に作った一時ディレクトリ内へ保存する。
+/// let dir = std::env::temp_dir().join(format!("st-doc-{}", std::process::id()));
+/// std::fs::create_dir(&dir).unwrap();
+/// let path = dir.join("w.safetensors"); // &str・String・PathBuf・&Path のいずれも渡せる
+///
+/// let mut m: HashMap<String, Tensor<f32>> = HashMap::new();
+/// m.insert("w".into(), Tensor::new(vec![1.0f32, 2.0], &[2]).unwrap());
+/// save_safetensors_f32_to_path(&path, &m).unwrap();
+/// let back = load_safetensors_f32_from_path(&path).unwrap();
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+pub fn load_safetensors_f32_from_path(
+    path: impl AsRef<Path>,
+) -> Result<HashMap<String, Tensor<f32>>, LoadError> {
+    load_safetensors_f32(path.as_ref())
+}
+
+/// [`load_safetensors_typed`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+///
+/// 役割・契約は [`load_safetensors_f32_from_path`] と同じで、委譲先が
+/// [`load_safetensors_typed`] になる。
+///
+/// # 例（dtype を保ったまま保存・読み込み）
+///
+/// 利用者は facade の公開パス `fandhe_ai::interop::safetensors` から呼ぶ
+/// （本クレートは内部クレートで facade に依存できないため、例は実行しない）。
+/// f32 へ変換せず、保存時の dtype のまま往復する。
+///
+/// ```ignore
+/// use std::collections::HashMap;
+/// use fandhe_ai::Tensor;
+/// use fandhe_ai::interop::safetensors::{
+///     load_safetensors_typed_from_path, save_safetensors_typed_to_path, SafetensorsTensor,
+/// };
+///
+/// // 既存ファイルを上書きしないよう、排他的に作った一時ディレクトリ内へ保存する。
+/// let dir = std::env::temp_dir().join(format!("st-doc-typed-{}", std::process::id()));
+/// std::fs::create_dir(&dir).unwrap();
+/// let path = dir.join("m.safetensors");
+///
+/// let mut m: HashMap<String, SafetensorsTensor> = HashMap::new();
+/// m.insert("ids".into(), SafetensorsTensor::I64(Tensor::new(vec![1i64, 2], &[2]).unwrap()));
+/// save_safetensors_typed_to_path(&path, &m).unwrap();
+/// let back = load_safetensors_typed_from_path(&path).unwrap();
+/// assert!(matches!(back["ids"], SafetensorsTensor::I64(_))); // I64 のまま
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+pub fn load_safetensors_typed_from_path(
+    path: impl AsRef<Path>,
+) -> Result<HashMap<String, SafetensorsTensor>, LoadError> {
+    load_safetensors_typed(path.as_ref())
 }
 
 /// [`require_keys`] の typed 版。不足キーを**全件**入力順で [`LoadError::MissingKeys`] に集める。
