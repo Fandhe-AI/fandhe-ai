@@ -4968,7 +4968,10 @@ fn fit_types_are_reachable_via_facade_only() {
     // のため struct literal では構築できない（クレート外からの想定
     // 構築経路は `Sequential::fit` の戻り値のみ）。型自体が facade
     // のみ import で参照可能であることだけを固定する。
-    fn assert_is_history_type(_h: &History) {}
+    // #4353: `History::stopped_epoch` の型プローブ（`Option<usize>`）。
+    fn assert_is_history_type(h: &History) {
+        let _: &Option<usize> = &h.stopped_epoch;
+    }
     let _ = assert_is_history_type;
 
     // `FitTarget` が facade のみ import で型境界として使えることの固定

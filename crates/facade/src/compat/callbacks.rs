@@ -364,6 +364,12 @@ impl EarlyStopping {
 
     /// 学習を打ち切った fit ローカル epoch 番号（0 始まり）。停止せず
     /// 完走した場合は `None`。
+    ///
+    /// 成功した同じ fit の戻り値 `History::stopped_epoch`（`compat::History`）は、
+    /// 停止を要求した `EarlyStopping` についてこの値と一致する（複数登録時、
+    /// 停止を要求しなかった側は `None` のまま）。この `EarlyStopping` を直接読むには、fit に渡した `&mut [Callback]`
+    /// の要素を `Callback::EarlyStopping(es)` でマッチして `es.stopped_epoch()` を呼ぶ
+    /// （#4353）。
     pub fn stopped_epoch(&self) -> Option<usize> {
         self.stopped_epoch
     }
@@ -1845,6 +1851,7 @@ mod tests {
             val_loss,
             lr: Vec::new(),
             val_metrics: Vec::new(),
+            stopped_epoch: None,
         }
     }
 
