@@ -446,6 +446,7 @@ impl FunctionalModel {
             val_loss: Vec::new(),
             lr,
             val_metrics: Vec::new(),
+            stopped_epoch: None,
         })
     }
 
