@@ -83,6 +83,38 @@
 //! # }
 //! ```
 //!
+//! 7. **ONNX へ書き出して入出力名で実行する**:
+//!    [`OnnxModel::from_sequential`](crate::interop::onnx::OnnxModel::from_sequential) →
+//!    `to_bytes` → `from_bytes` で書き出して読み直し、
+//!    [`input_names`](crate::interop::onnx::OnnxModel::input_names)／
+//!    [`output_names`](crate::interop::onnx::OnnxModel::output_names) で取った名前を使って
+//!    `run` の feed を組み、戻り値を引く（イシュー #4355）。ファイル I/O は使わない。
+//!
+//! ```
+//! use std::collections::HashMap;
+//!
+//! use fandhe_ai::Tensor;
+//! use fandhe_ai::compat::Sequential;
+//! use fandhe_ai::interop::onnx::{OnnxExportOptions, OnnxModel, OnnxValue};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let seq = Sequential::new().add_linear(2, 3, 1)?.add_relu();
+//! let bytes = OnnxModel::from_sequential(&seq)?.to_bytes(&OnnxExportOptions::default())?;
+//! let model = OnnxModel::from_bytes(&bytes)?;
+//!
+//! let x = Tensor::<f32>::new(vec![0.1, 0.2], &[1, 2])?;
+//! let mut feeds = HashMap::new();
+//! for name in model.input_names() {
+//!     feeds.insert(name.to_string(), OnnxValue::F32(x.clone()));
+//! }
+//! let outputs = model.run(feeds)?;
+//! for name in model.output_names() {
+//!     assert!(outputs.contains_key(name));
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! **配置の確定履歴**: TASK-9.2a（#95）は本モジュールを `fandhe_ai_autodiff::compat`
 //! として確定していた（当時は 9 クレート構成で compat 専用クレートが
 //! 存在せず、`autodiff` 配下以外に置く選択肢がなかったため）。10 クレート
