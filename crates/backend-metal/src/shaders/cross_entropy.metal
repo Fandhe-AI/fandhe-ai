@@ -177,18 +177,22 @@ kernel void ce_backward_f32(
     // 2^64 = exp(64 * ln 2)。指数側のシフト量は戻す倍率 2^-64 と一致させる（e^64 ではない）。
     float shift_ln2_64 = 44.361419555836500f;  // 64 * ln(2)
     float pow2_m64 = as_type<float>(0x1F800000u);  // 2^-64
-    float pow2_m86 = as_type<float>(0x14800000u);  // 2^-86（シフト後の商がゼロへ丸まる境界）
+    float pow2_p85 = as_type<float>(0x6A000000u);  // 2^85（exp を 2^-149 単位の整数へ換算する倍率）
     for (uint j = 0u; j < c; ++j) {
         float xj = logits[base + (ulong)j] - mx;
         // 退避条件は「指数自体が非正規化域に近い（x < -80）」または「指数は正規数でも `sum` で割った商が
         // 非正規化域に入りうる（e < sum * 1e-30）」。後者は `sum` が大きい行（例 2048 個の 0 と -80）で効く。
         // 退避経路は x <= 0 なら常に安全（exp(x + 64 ln2) <= e^44.4）。NaN は比較が偽で通常経路へ。
         if (j != t && (xj < -80.0f || dlogits[base + (ulong)j] < sum * 1.0e-30f)) {
-            float q = exp(xj + shift_ln2_64) / sum;
-            if (!isfinite(scale) && q < pow2_m86) {
-                // 非有限 `scale`（±inf）では後段の 2^-64 で戻せない。CPU は `e / sum` が f32 のゼロ
-                // （真値 < 2^-150）へ丸まった要素に `0 * inf = NaN` を出すため、シフト後の商が
-                // 2^-86 未満（真値 < 2^-150）の要素は 0 に `scale` を掛けて同じ NaN を再現する。
+            float ex = exp(xj + shift_ln2_64);
+            float q = ex / sum;
+            // CPU は `e = exp(x)` を f32（非正規化域では 2^-149 単位の最近接偶数）へ丸め、`e / sum` をもう一度
+            // f32 へ丸める。`n` は丸めた `e` の 2^-149 単位の個数で、商が 0 に丸まる条件は
+            // `n * 2^-149 / sum <= 2^-150`（ちょうど半分は偶数丸めで 0）= `n <= sum / 2`。
+            float n = rint(ex * pow2_p85);
+            if (!isfinite(scale) && n <= 0.5f * sum) {
+                // 非有限 `scale`（±inf）では後段の 2^-64 で戻せない。CPU は二段丸めの結果がゼロの要素に
+                // `0 * inf = NaN` を出すため、同じ判定を再現して 0 に `scale` を掛ける。
                 dlogits[base + (ulong)j] = ce_nan();  // 0 * (±inf／NaN) は常に NaN
             } else if (!isfinite(scale)) {
                 dlogits[base + (ulong)j] = q * scale;  // 商は f32 の非ゼロ（±inf または NaN 伝播）

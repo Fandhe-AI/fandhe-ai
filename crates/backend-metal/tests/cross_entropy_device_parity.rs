@@ -272,6 +272,18 @@ fn non_finite_scale_matches_cpu_underflow_rounding() {
             5,
             scale,
         );
+        // exp(x) の f32 丸め（最小非正規化数 2^-149）と `e / sum` の二段丸めで 0 になる境界
+        // （logits [0, 0, -103]・target 0 が指摘の反例。CPU は NaN、シフト後の商だけ見ると +inf になる）。
+        for x in [-100.0f32, -102.0, -103.0, -104.0, -105.0] {
+            assert_batch_matches_cpu(
+                "inf-scale-double-round",
+                &[0.0, 0.0, x],
+                &[0.0],
+                1,
+                3,
+                scale,
+            );
+        }
     }
 }
 
