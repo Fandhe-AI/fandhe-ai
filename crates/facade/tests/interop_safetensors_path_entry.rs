@@ -282,15 +282,46 @@ fn save_into_missing_parent_errors_like_existing() {
 /// 非 UTF-8 のファイル名でも往復できる（入口が `to_string_lossy` 等でパスを文字列化すると、
 /// 別名のファイルへ書いて読み戻せなくなる回帰を検出する）。
 ///
-/// Apple の OS（macOS の APFS/HFS+ 等）は不正 UTF-8 のファイル名を `EILSEQ` で拒否し、
-/// 入口の不具合ではなくテスト前提が成り立たないため、Apple 以外の Unix に限る。
+/// Apple の OS に限らず、非 UTF-8 名を拒むファイルシステム（`EILSEQ`・`EINVAL`・`InvalidFilename`）では
+/// 入口の不具合ではなくテスト前提が成り立たない。そこで本検査の前に、使う名前と同じバイト列を含むプローブを
+/// 標準ライブラリだけで作り、**名前が明示的に拒否されたときに限り**理由を出力して skip する。
+/// プローブが作れたなら以後の API の失敗はすべて従来どおり失敗扱いにする（権限・容量などの別原因は panic）。
 #[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn non_utf8_file_name_roundtrips() {
     use std::ffi::OsStr;
+    use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
 
     let dir = TempDirGuard::new("st-non-utf8");
+
+    // 本検査で使う 2 種の名前（0xFF・0xFE は UTF-8 として不正なバイト）。
+    for probe_name in [
+        &b"bad-\xff\xfe.safetensors"[..],
+        &b"typed-\xff.safetensors"[..],
+    ] {
+        let probe = dir.path().join(OsStr::from_bytes(probe_name));
+        match std::fs::File::create_new(&probe) {
+            Ok(_) => std::fs::remove_file(&probe).expect("プローブを削除できない"),
+            Err(e) => {
+                // 同じディレクトリに ASCII 名を作れないなら、名前ではなく環境の問題として失敗させる。
+                let ascii = dir.path().join("ascii-probe.tmp");
+                std::fs::File::create_new(&ascii).expect("ASCII 名も作れない（環境の問題）");
+                std::fs::remove_file(&ascii).expect("ASCII プローブを削除できない");
+                let rejected_name = matches!(
+                    e.kind(),
+                    ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+                ) || (cfg!(target_os = "linux")
+                    && e.raw_os_error() == Some(84));
+                assert!(
+                    rejected_name,
+                    "非 UTF-8 名の拒否以外の理由で作成に失敗: {e}"
+                );
+                eprintln!("skip: このファイルシステムは非 UTF-8 のファイル名を拒否する: {e}");
+                return;
+            }
+        }
+    }
     // 0xFF・0xFE は UTF-8 として不正なバイト。
     let name = OsStr::from_bytes(b"bad-\xff\xfe.safetensors");
     assert!(name.to_str().is_none(), "非 UTF-8 名であること");
