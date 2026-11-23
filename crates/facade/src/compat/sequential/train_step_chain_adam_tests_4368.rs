@@ -1486,19 +1486,21 @@ fn cpu_req2_judge_path_runs_for_mse_and_ce() {
 /// 実機共通の本体（CUDA・Metal の両方が呼ぶ）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_suite(device: Device) {
-    // MSE × Adam／AdamW × weight_decay 0／>0。両経路が同じカーネルで更新するため bit 一致を求める。
+    // MSE × Adam／AdamW × weight_decay 0／>0。実機は未測定のため、bit 不一致件数と REQ-2 統一複合判定の
+    // 結果の両方を記録する（`Judge::Req2`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
+    // 実測値を記録したうえで `Judge::Bits`（厳密判定）へ固定する。許容誤差定数は変えない。
     for decoupled in [false, true] {
         for wd in [0.0f32, 1e-2] {
             compare_chain_with_tape_adam(
                 device,
-                Judge::Bits,
+                Judge::Req2,
                 &[784, 256, 10],
                 64,
                 &constant_lr(decoupled, 1e-2, wd, 4),
             );
             compare_chain_with_tape_adam(
                 device,
-                Judge::Bits,
+                Judge::Req2,
                 &[784, 128, 64, 10],
                 64,
                 &constant_lr(decoupled, 5e-3, wd, 3),
@@ -1507,7 +1509,7 @@ fn device_adam_suite(device: Device) {
         // 端数形状（batch 1・奇数幅）。
         compare_chain_with_tape_adam(
             device,
-            Judge::Bits,
+            Judge::Req2,
             &[7, 13, 5],
             1,
             &constant_lr(decoupled, 1e-2, 1e-2, 3),
@@ -1517,13 +1519,14 @@ fn device_adam_suite(device: Device) {
             .iter()
             .map(|&lr| adam_opt(decoupled, lr, 1e-2))
             .collect();
-        compare_chain_with_tape_adam(device, Judge::Bits, &[32, 16, 4], 8, &opts);
+        compare_chain_with_tape_adam(device, Judge::Req2, &[32, 16, 4], 8, &opts);
     }
     // 状態の書き出し → 取り込みの持ち越し。
     carry_over_adam_bit_exact(device);
 }
 
-/// 実機共通の CE 本体。合否は REQ-2 統一複合判定（bit 不一致の件数・最大誤差は先に出力する）。
+/// 実機共通の CE 本体。未測定のため bit 不一致の件数・最大誤差を先に出力し、合否は REQ-2 統一複合判定で決める。
+/// bit 一致が実機で成立した構成は、実測後に `Judge::Bits` へ固定する。
 /// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {

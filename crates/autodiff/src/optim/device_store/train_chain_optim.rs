@@ -381,6 +381,7 @@ fn judge_pow(
 /// 3. 再現中の単調性による早期拒否（[`PowReplay::Above`]）
 ///
 /// 受理集合は変えない（[`check_beta_pow_t_with_limit`] と同じ）。
+#[cfg(test)]
 fn check_beta_pow_pair(
     who: &str,
     betas: (f32, f32),
@@ -388,10 +389,34 @@ fn check_beta_pow_pair(
     restored: (f64, f64),
     limit: (u64, f64),
 ) -> Result<(f64, f64), AutodiffError> {
+    let pre = precheck_beta_pow_pair(who, betas, step_count, restored)?;
+    replay_beta_pow_pair(who, betas, step_count, restored, limit, pre)
+}
+
+/// [`check_beta_pow_pair`] の前半（両 beta の O(1) の拒否）。逐次再現も `v` の全走査も要らないため、
+/// [`import_adam_state`] はこれを `v` の全走査より前に呼ぶ。
+fn precheck_beta_pow_pair(
+    who: &str,
+    betas: (f32, f32),
+    step_count: u64,
+    restored: (f64, f64),
+) -> Result<(PowPrecheck, PowPrecheck), AutodiffError> {
+    let pre1 = pow_precheck(who, "beta1_pow_t", betas.0, step_count, restored.0)?;
+    let pre2 = pow_precheck(who, "beta2_pow_t", betas.1, step_count, restored.1)?;
+    Ok((pre1, pre2))
+}
+
+/// [`check_beta_pow_pair`] の後半（逐次再現と判定）。[`precheck_beta_pow_pair`] の結果を受ける。
+fn replay_beta_pow_pair(
+    who: &str,
+    betas: (f32, f32),
+    step_count: u64,
+    restored: (f64, f64),
+    limit: (u64, f64),
+    pre: (PowPrecheck, PowPrecheck),
+) -> Result<(f64, f64), AutodiffError> {
     let (name1, name2) = ("beta1_pow_t", "beta2_pow_t");
-    let pre1 = pow_precheck(who, name1, betas.0, step_count, restored.0)?;
-    let pre2 = pow_precheck(who, name2, betas.1, step_count, restored.1)?;
-    match (pre1, pre2) {
+    match pre {
         (PowPrecheck::Final(a), PowPrecheck::Final(b)) => Ok((a, b)),
         (PowPrecheck::Replay, PowPrecheck::Replay) if betas.0.to_bits() == betas.1.to_bits() => {
             let rep = replay_pow(
@@ -787,7 +812,16 @@ pub fn import_adam_state(
                 &format!("slot {i} buffer length does not match the parameter layout"),
             ));
         }
-        if v.iter().any(|&x| x < 0.0) {
+    }
+    // 両 beta の O(1) の拒否（定数時間）を `v` の全走査より前に済ませる。逐次再現は最後（下）に置く。
+    let pre = precheck_beta_pow_pair(
+        WHO,
+        (hp.beta1, hp.beta2),
+        decoded.step_count,
+        (beta1_pow_t, beta2_pow_t),
+    )?;
+    for (i, (_, buffers)) in decoded.slots.iter().enumerate() {
+        if buffers.get("v").is_some_and(|v| v.iter().any(|&x| x < 0.0)) {
             return Err(invalid(
                 WHO,
                 &format!("slot {i} second moment v has a negative element"),
@@ -800,12 +834,13 @@ pub fn import_adam_state(
     // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
     // 逐次再現は最も重い検査なので、O(1) の検査（キー・shape・バッファ長・`v` の符号）をすべて終えた
     // 後に置き、両 beta の O(1) 拒否 → 同一 beta の再現共有 → 単調性による早期拒否の順で絞る。
-    let (beta1_pow_t, beta2_pow_t) = check_beta_pow_pair(
+    let (beta1_pow_t, beta2_pow_t) = replay_beta_pow_pair(
         WHO,
         (hp.beta1, hp.beta2),
         decoded.step_count,
         (beta1_pow_t, beta2_pow_t),
         (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
+        pre,
     )?;
     let mut flat_m = vec![0.0f32; store.total_numel];
     let mut flat_v = vec![0.0f32; store.total_numel];
@@ -1418,10 +1453,12 @@ mod tests {
                         cands.push(f64::from_bits(pc.to_bits() + 1));
                         cands.push(f64::from_bits(pc.to_bits().wrapping_sub(1)));
                     }
-                    for &r1 in &cands1 {
-                        for &r2 in cands2.iter().step_by(3) {
-                            let want1 = naive_pow(b1, n, r1, limit);
-                            let want2 = naive_pow(b2, n, r2, limit);
+                    // 各候補の参照結果は直積の外側で一度だけ求める。
+                    let w1: Vec<_> = cands1.iter().map(|&r| naive_pow(b1, n, r, limit)).collect();
+                    let w2: Vec<_> = cands2.iter().map(|&r| naive_pow(b2, n, r, limit)).collect();
+                    for (i1, &r1) in cands1.iter().enumerate() {
+                        for (i2, &r2) in cands2.iter().enumerate().step_by(3) {
+                            let (want1, want2) = (w1[i1], w2[i2]);
                             let got = check_beta_pow_pair("t", (b1, b2), n, (r1, r2), limit);
                             match (want1, want2) {
                                 (Ok(a), Ok(b)) => {
