@@ -52,6 +52,13 @@
 //!   `paged_kv`（`ops/paged_kv.rs`）に置き、本ファイルのメソッドは 1 行で委譲する。被覆計画の「shfl を使う 1 か所」は
 //!   現行 CUDA ソースと一致せず（カーネル本体に shuffle なし）、`WarpGeometry` は使わない。`f64` アキュムレータ契約は
 //!   該当しない（f32 の逐次和）。`_tracked` 版は trait 既定の委譲のまま。ROCm 非搭載は `DeviceUnavailable`。
+//! - 常駐チェーンの CrossEntropy 4 フック（`cross_entropy_loss_device_tracked`・
+//!   `cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`。#4366）は本実装では
+//!   オーバーライドせず、trait 既定の `Unsupported` を継承する。`memory_ops()` が `None` のため
+//!   `DeviceParamStore` を作れず（常駐経路を開くのは別承認）、チェーンの他の部品（MSE・ReLU マスク・
+//!   dW・d_input・`synchronize_device`）も既定のままで、CE カーネルだけ書いても呼ばれないため。
+//!   記録は `docs/compat-gpu-fit-entry-decision.md` §10。ホストへ黙って落ちる退行は
+//!   `tests/cross_entropy_device_absent.rs` が検出する。
 //! - R11（#3442）で GEMM 派生 4 メソッド（`gemm_resident_rhs`・`gemm_resident_lhs`・
 //!   `gemm_fp32_strict_into`・`linear_forward_device`）を融合 GEMM カーネル（`RocmGemmBiasAct`）へ結線した。
 //!   結線の本体（ハンドル判別・形状検査・退化形状・engine 分岐）は子モジュール `gemm_derived`
@@ -1798,6 +1805,138 @@ mod tests {
         assert!(matches!(o.cumsum(&x, 1), Err(BackendError::Unsupported(_))));
         assert!(o.memory_ops().is_none());
         assert!(o.typed_ops_f64().is_none());
+    }
+
+    /// #4366: CE 常駐部品 4 フックは既定の `Unsupported` を継承し、計算せず失敗セルも汚さない。
+    /// 他の常駐部品も既定のままである（CE だけ実装しても到達しない前提の固定）。
+    #[test]
+    fn cross_entropy_device_parts_inherit_unsupported() {
+        use fandhe_ai_tensor_core::{DeviceBuffer, DispatchFailureCell};
+        fn cpu_buf(vals: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
+            let t = Tensor::new(vals, shape).unwrap();
+            CpuBackendOps.memory_ops().unwrap().upload(&t).unwrap()
+        }
+        let engines = [
+            RocmBackendOps::with_host_model(GfxTarget::Gfx942),
+            RocmBackendOps::new(GfxTarget::Gfx942),
+        ];
+        // 不正 target（範囲外・NaN・小数）でも計算前に Unsupported（CPU へ黙って落ちない）。
+        let bad_targets = [
+            vec![0.0f32, 1.0],
+            vec![0.0, 9.0],
+            vec![f32::NAN, 1.0],
+            vec![0.5, 1.0],
+        ];
+        for o in &engines {
+            for tv in &bad_targets {
+                let logits = cpu_buf(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &[2, 3]);
+                let targets = cpu_buf(tv.clone(), &[2]);
+                let token = DispatchFailureCell::new();
+                assert!(matches!(
+                    o.cross_entropy_loss_device_tracked(&logits, &targets, &token),
+                    Err(BackendError::Unsupported(_))
+                ));
+                assert!(matches!(
+                    o.cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token),
+                    Err(BackendError::Unsupported(_))
+                ));
+                let mut out = cpu_buf(vec![7.0], &[]);
+                assert!(matches!(
+                    o.cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token),
+                    Err(BackendError::Unsupported(_))
+                ));
+                let mut dl = cpu_buf(vec![7.0; 6], &[2, 3]);
+                assert!(matches!(
+                    o.cross_entropy_loss_backward_device_into_tracked(
+                        &logits, &targets, 0.5, &mut dl, &token
+                    ),
+                    Err(BackendError::Unsupported(_))
+                ));
+                let kept = CpuBackendOps.memory_ops().unwrap().download(&out).unwrap();
+                assert_eq!(kept.as_slice().unwrap()[0].to_bits(), 7.0f32.to_bits());
+                let kept_dl = CpuBackendOps.memory_ops().unwrap().download(&dl).unwrap();
+                assert!(
+                    kept_dl
+                        .as_slice()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v.to_bits() == 7.0f32.to_bits())
+                );
+                assert!(!token.is_set());
+                assert!(matches!(
+                    o.mse_loss_device_tracked(
+                        &logits,
+                        &logits,
+                        fandhe_ai_tensor_core::MseReduction::Mean,
+                        &token
+                    ),
+                    Err(BackendError::Unsupported(_))
+                ));
+                assert!(matches!(
+                    o.synchronize_device(),
+                    Err(BackendError::Unsupported(_))
+                ));
+            }
+        }
+    }
+
+    /// #4366: ROCm 自身のホストモデル用バッファ（`RocmBufferHandle::Host`・`Device::Rocm(0)`）を
+    /// 渡しても CE 4 フックは `Unsupported` で、書き込み先と失敗セルを変えない。CPU ハンドルだけを
+    /// 渡す回帰テストでは、ROCm ハンドルだけ計算する実装が入っても検出できないため別に固定する。
+    #[test]
+    fn cross_entropy_device_parts_unsupported_for_rocm_host_buffers() {
+        use crate::buffer_handle::RocmBufferHandle;
+        use fandhe_ai_tensor_core::{DeviceBuffer, DispatchFailureCell};
+        fn rocm_buf(vals: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
+            DeviceBuffer::new(
+                fandhe_ai_tensor_core::Device::Rocm(0),
+                shape.to_vec(),
+                Box::new(RocmBufferHandle::Host(vals)),
+            )
+        }
+        fn host_of(b: &DeviceBuffer<f32>) -> Vec<f32> {
+            match b.downcast_handle::<RocmBufferHandle>() {
+                Some(RocmBufferHandle::Host(v)) => v.clone(),
+                _ => panic!("ROCm ホストモデル用ハンドルであること"),
+            }
+        }
+        let engines = [
+            RocmBackendOps::with_host_model(GfxTarget::Gfx942),
+            RocmBackendOps::new(GfxTarget::Gfx942),
+        ];
+        for o in &engines {
+            let logits = rocm_buf(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &[2, 3]);
+            let targets = rocm_buf(vec![0.0, 2.0], &[2]);
+            let token = DispatchFailureCell::new();
+            assert!(matches!(
+                o.cross_entropy_loss_device_tracked(&logits, &targets, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            assert!(matches!(
+                o.cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut out = rocm_buf(vec![7.0], &[]);
+            assert!(matches!(
+                o.cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut dl = rocm_buf(vec![7.0; 6], &[2, 3]);
+            assert!(matches!(
+                o.cross_entropy_loss_backward_device_into_tracked(
+                    &logits, &targets, 0.5, &mut dl, &token
+                ),
+                Err(BackendError::Unsupported(_))
+            ));
+            let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(host_of(&out)), bits(vec![7.0]));
+            assert_eq!(bits(host_of(&dl)), bits(vec![7.0; 6]));
+            assert_eq!(
+                bits(host_of(&logits)),
+                bits(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+            );
+            assert!(!token.is_set());
+        }
     }
 
     #[test]
