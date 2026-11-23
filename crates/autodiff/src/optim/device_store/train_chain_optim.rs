@@ -159,7 +159,7 @@ fn map_backend_invalid(e: BackendError) -> AutodiffError {
 /// `beta*_pow_t` の逐次再現の上限回数（2^26。release で数十 ms 程度の有界な検証時間）。
 const POW_REPLAY_LIMIT: u64 = 1 << 26;
 
-/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査する（上限は
+/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査し、**確定値**を返す（上限は
 /// [`POW_REPLAY_LIMIT`]）。本体は [`check_beta_pow_t_with_limit`]。
 fn check_beta_pow_t(
     who: &str,
@@ -167,23 +167,25 @@ fn check_beta_pow_t(
     beta: f32,
     step_count: u64,
     restored: f64,
-) -> Result<(), AutodiffError> {
+) -> Result<f64, AutodiffError> {
     check_beta_pow_t_with_limit(who, name, beta, step_count, restored, POW_REPLAY_LIMIT)
 }
 
 /// `beta*_pow_t` の整合検査の本体。ホスト `Adam`／`AdamW` と共有する更新（`pow_t *= beta as f64`。
-/// `next_adam_state`）を `1.0` から `step_count` 回、上限 `limit` つきでそのまま再現して検査する。
-/// - `step_count == 0` は `1.0`
-/// - `beta == ±0.0` は閉形式（O(1)）: `+0.0` は `step_count >= 1` で `+0.0`、`-0.0` は奇数回で `-0.0`・
-///   偶数回で `+0.0`（符号が交互に変わるため固定点判定の対象にしない）
-/// - それ以外は逐次再現し、**`limit` 回以内、または固定点**（`next.to_bits() == cur.to_bits()`。
-///   アンダーフローで最小の非正規数に達する等）に達した場合は、**bit 単位の厳密一致**（`to_bits()`。
-///   許容誤差なし。`-0.0` と `+0.0` も区別する）を要求する
-/// - **`limit` を超え、固定点も無い場合**: 期待値を有界な時間で bit 厳密には求められないため、
-///   丸め誤差の数学的上界から導いた**到達可能範囲** `[lo, hi]` に入る値を受理する（[`reachable_range`]。
-///   許容誤差ではなく、f64 乗算の相対誤差上界に基づく）。範囲外（`0.0` や真値から外れた値）は拒否する。
-///   この範囲は到達可能な値を取りこぼさない（正当な状態を拒否しない）向きに常に広めで、範囲内の
-///   値が必ず到達可能とまでは言えない
+/// `next_adam_state`）を `1.0` から `step_count` 回、上限 `limit` つきでそのまま再現して検査し、
+/// 受理した場合は store へ取り込む**確定値**を返す。
+/// - `step_count == 0` は `1.0`（bit 一致）
+/// - `beta == ±0.0`（`step_count >= 1`）: 累乗は `±0.0` で、bias correction は `1 - (±0.0) == 1.0` なので
+///   ゼロの符号は更新値に影響しない。`restored == 0.0`（`+0.0`・`-0.0` のどちらも可。非ゼロ・NaN は
+///   拒否）なら受理し、復元先の beta と `step_count` から求めた符号のゼロ（閉形式。`-0.0` は奇数回で
+///   `-0.0`・偶数回で `+0.0`。ホストの逐次積と bit 一致）へ**正規化して返す**
+/// - それ以外は逐次再現し、**`limit` 回以内、または固定点**（`next.to_bits() == cur.to_bits()`）に達した
+///   場合は、**bit 単位の厳密一致**（`to_bits()`。許容誤差なし）を要求する
+/// - **`limit` を超え、固定点も無い場合**: `step_count >= UPPER_CAP`（2^40）なら、1 未満の f32 の beta の
+///   逐次積は必ず終着点 `from_bits(K)`（[`terminal_k`]）に達しているので、それと bit 一致する値だけを受理する。
+///   それ未満なら丸め誤差の数学的上界から導いた**到達可能範囲** `[lo, hi]`（[`reachable_range`]。許容誤差
+///   ではない。下端は終着点以上）に入る値を受理する。範囲は到達可能な値を取りこぼさない向きに広めで、
+///   範囲内の値が必ず到達可能とまでは言えない
 ///
 /// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
 /// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
@@ -195,54 +197,97 @@ fn check_beta_pow_t_with_limit(
     step_count: u64,
     restored: f64,
     limit: u64,
-) -> Result<(), AutodiffError> {
+) -> Result<f64, AutodiffError> {
     let beta = f64::from(beta);
-    let expected = if step_count == 0 {
-        1.0
-    } else if beta == 0.0 {
-        if beta.is_sign_negative() && step_count % 2 == 1 {
-            -0.0
+    let reject = |expected: &str| {
+        invalid(
+            who,
+            &format!(
+                "{name} is not reachable from the optimizer's beta at step_count {step_count} \
+                 ({expected}, got {restored})"
+            ),
+        )
+    };
+    if step_count == 0 {
+        return if restored.to_bits() == 1.0f64.to_bits() {
+            Ok(1.0)
         } else {
-            0.0
+            Err(reject("expected 1"))
+        };
+    }
+    if beta == 0.0 {
+        // `restored == 0.0` は `±0.0` を受理し NaN・非ゼロを拒否する。
+        return if restored == 0.0 {
+            Ok(if beta.is_sign_negative() && step_count % 2 == 1 {
+                -0.0
+            } else {
+                0.0
+            })
+        } else {
+            Err(reject("expected a zero"))
+        };
+    }
+    let mut cur = 1.0f64;
+    let mut fixed_point = false;
+    for _ in 0..step_count.min(limit) {
+        let next = cur * beta;
+        if next.to_bits() == cur.to_bits() {
+            fixed_point = true;
+            break;
         }
-    } else {
-        let mut cur = 1.0f64;
-        let mut fixed_point = false;
-        for _ in 0..step_count.min(limit) {
-            let next = cur * beta;
-            if next.to_bits() == cur.to_bits() {
-                fixed_point = true;
-                break;
-            }
-            cur = next;
-        }
-        if step_count > limit && !fixed_point {
-            // 上限内に固定点が無い。`cur` は `limit` 回目までの厳密値（bit 単位で再現済み）。
-            return match reachable_range(beta, cur, step_count - limit) {
-                Some((lo, hi)) if !restored.is_sign_negative() && (lo..=hi).contains(&restored) => {
-                    Ok(())
-                }
-                _ => Err(invalid(
-                    who,
-                    &format!(
-                        "{name} is not reachable from the optimizer's beta at step_count \
-                         {step_count} (beyond the exact replay range {limit}; got {restored})"
-                    ),
-                )),
+        cur = next;
+    }
+    if step_count > limit && !fixed_point {
+        // 上限内に固定点が無い。`cur` は `limit` 回目までの厳密値（bit 単位で再現済み）。
+        if step_count >= UPPER_CAP
+            && let Some(k) = terminal_k(beta)
+        {
+            return if restored.to_bits() == k.to_bits() {
+                Ok(restored)
+            } else {
+                Err(reject(&format!("expected the terminal value {k:e}")))
             };
         }
-        cur
-    };
-    if restored.to_bits() == expected.to_bits() {
-        return Ok(());
+        return match reachable_range(beta, cur, step_count - limit) {
+            Some((lo, hi)) if !restored.is_sign_negative() && (lo..=hi).contains(&restored) => {
+                Ok(restored)
+            }
+            _ => Err(reject(&format!("beyond the exact replay range {limit}"))),
+        };
     }
-    Err(invalid(
-        who,
-        &format!(
-            "{name} is not reachable from the optimizer's beta at step_count {step_count} \
-             (expected {expected}, got {restored})"
-        ),
-    ))
+    if restored.to_bits() == cur.to_bits() {
+        Ok(restored)
+    } else {
+        Err(reject(&format!("expected {cur}")))
+    }
+}
+
+/// `0 < b < 1` の逐次積 `S <- fl(S * b)` の**終着点**（最終的に止まる値）`from_bits(K)` を返す。
+/// `b` が `0 < b < 1` でなければ `None`。`b <= 0.5` は `0.0`（最小の非正規数 `2^-1074` に `b` を掛けると
+/// 最近接偶数丸めで 0 になる）。
+///
+/// # `0.5 < b < 1` の終着点 K
+/// 非正規数域の値を整数 `k`（値 `k * 2^-1074`）で表すと、`S <- fl(k * b)` は実数 `k*b` の最近接偶数丸め。
+/// `fl(k*b) == k` となる最大の `k` を `K(b)` とする。`fl` は単調なので `S >= K` なら
+/// `fl(S*b) >= fl(K*b) = K`（`K` を下回らない）。`k > K` は固定点でないので `fl(k*b) <= k - 1` と
+/// 狭義に減る。したがって逐次積は有限回で必ず `K` に達して止まる（`K` 未満へは行かない）。
+///
+/// 候補は `k*(1-b) > 0.5` なら `k*b < k - 0.5` で `fl(k*b) <= k - 1`（固定点でない）なので、
+/// `K <= floor(0.5/(1-b)) + 1`。実演算 `from_bits(k) * b == from_bits(k)`（tie の偶数丸めを含む）で
+/// 候補 `floor(0.5/(1-b)) + 2` から下へ確かめて最大の `k` を取る（`1-b` は f32 由来なら f64 で厳密）。
+fn terminal_k(b: f64) -> Option<f64> {
+    if !(b > 0.0 && b < 1.0) {
+        return None;
+    }
+    if b <= 0.5 {
+        return Some(0.0);
+    }
+    let cand = (0.5 / (1.0 - b)).floor() as u64 + 2;
+    // `K` は候補の 2 以内にある。余裕を見て 64 回まで下がる（無ければ `None` で範囲検査へ倒す）。
+    (cand.saturating_sub(64)..=cand).rev().find_map(|k| {
+        let v = f64::from_bits(k);
+        (k > 0 && (v * b).to_bits() == v.to_bits()).then_some(v)
+    })
 }
 
 /// 逐次積 `S_{k+1} = fl(S_k * b)`（`0 < b < 1`）の、`p_l`（厳密に再現済みの値 `S_L`）から `r` 回後の
@@ -276,7 +321,8 @@ fn check_beta_pow_t_with_limit(
 ///   (b) 下界側: 最初に非正規数になる step `m` では真の積 `S_{m-1}*b < MIN_POSITIVE`（`fl` が単調で
 ///   `MIN_POSITIVE` は表現可能）。`lo` は `m` 以前では `S_{m-1}*b` 以下なので `lo(n) <= lo(m) <
 ///   MIN_POSITIVE` となる。よって `lo < MIN_POSITIVE` なら `lo = 0` に広げれば、非正規数領域に入る
-///   経路も取りこぼさない
+///   経路も取りこぼさない。ただし逐次積は終着点 `K`（[`terminal_k`]）を下回らないので、呼び出し側
+///   （`reachable_range`）は下端を `max(lo, K)` に引き上げる
 /// - `b^r` の途中値が `2^-900` を下回ったら、結果は `2^-899` 以下で下界は 0 とする（途中の
 ///   アンダーフローで二乗法の誤差評価が崩れるのを避ける。結果は途中値以下のため）。この打ち切りの
 ///   境目（`acc` が `2^-900` を跨ぐ `r`）では `hi` は厳密には `r` について非増加ではない（`2^-899` と
@@ -286,7 +332,10 @@ fn reachable_range(b: f64, p_l: f64, r: u64) -> Option<(f64, f64)> {
         return None;
     }
     let hi = upper_bound(b, p_l, r.min(UPPER_CAP));
-    let lo = lower_bound(b, p_l, r).min(hi);
+    // 下端は終着点以上（逐次積は終着点 K を下回らない。`terminal_k` の証明）。`lower_bound` が
+    // 非正規数域で 0 に広げた分は、到達不能な `K` 未満なので切り落とせる。
+    let floor = terminal_k(b).unwrap_or(0.0);
+    let lo = lower_bound(b, p_l, r).max(floor).min(hi);
     Some((lo, hi))
 }
 
@@ -327,7 +376,7 @@ fn upper_bound(b: f64, p_l: f64, r: u64) -> f64 {
     (p_l * pow_hi * growth).max(f64::MIN_POSITIVE).min(p_l)
 }
 
-/// `S_{L+r}` の下界（全 `r`）。`MIN_POSITIVE` 未満は 0 に広げる。
+/// `S_{L+r}` の下界（全 `r`）。`MIN_POSITIVE` 未満は 0 に広げる（呼び出し側が終着点で引き上げる）。
 fn lower_bound(b: f64, p_l: f64, r: u64) -> f64 {
     let (pow_lo, _) = power_bounds(b, r);
     let k = 2.0 * (r as f64 * REL_U) / (1.0 - REL_U);
@@ -361,9 +410,9 @@ fn kind_name(kind: AdamStepKind) -> &'static str {
 /// 2 回だけ。学習区間の外で呼ぶ）。download の後に poison と失敗トークンを再検査する
 /// （`sync_to_host`・`read_train_step_loss` と同じ A08）。
 ///
-/// 既存の Tape 入口で beta の `+0.0`⇄`-0.0` を切り替えた store の状態も書き出せるが、
-/// [`import_adam_state`] は、逐次積の符号が復元先の beta と `step_count` から求めた符号と一致しない場合に
-/// 拒否する（一致する場合は受理される。例: `+0.0, -0.0, -0.0` の 3 step の積は `+0.0`）。
+/// beta の `+0.0`⇄`-0.0` を切り替えた store（Tape 入口でもチェーンでも可）の状態も書き出せる。
+/// ゼロの符号は更新値に影響しない（`1 - (±0.0) == 1.0`）ため、[`import_adam_state`] は照合せず、復元先の
+/// beta と `step_count` から求めた符号へ正規化して取り込む。
 pub fn export_adam_state(
     store: &DeviceParamStore,
     tape: &Tape,
@@ -518,11 +567,10 @@ fn check_state_key_set(
 /// - 対象は optimizer 履歴の無い store（`adam_state`・SGD・RmsProp／Adagrad／LAMB の履歴なし、
 ///   pending なし）。違反は `InvalidArgument`。`Sgd` を渡しても `InvalidArgument`
 /// - param groups つき・`MemoryOps` なしは `Unsupported`
-/// - **契約（符号付きゼロ）**: 既存の Tape 入口（`step_device_param_store_adam`／`_adamw`）は beta の
-///   `+0.0`⇄`-0.0` 切り替えを受理する。そうして作った store を [`export_adam_state`] した状態は、
-///   `beta*_pow_t` の符号が、復元先 beta と `step_count` から求めた逐次積の符号と一致しない場合に本関数で
-///   拒否される（`InvalidArgument`。一致する場合は受理される）。常駐チェーンの新入口は beta の符号切り替えを
-///   書き込み前に拒否する
+/// - **契約（符号付きゼロ）**: `beta == ±0.0` の累乗は `±0.0` で、bias correction は `1 - (±0.0) == 1.0` なので
+///   ゼロの符号は更新値に影響しない。そのため `beta*_pow_t` のゼロの符号は照合せず（`+0.0`・`-0.0` のどちらも
+///   受理。非ゼロ・NaN は拒否）、復元先の beta と `step_count` から求めた符号に正規化して取り込む。
+///   既存の Tape 入口・チェーンのどちらで beta の符号を切り替えた store の状態も import できる
 /// - **呼び出し側の保証前提**: `m`・`v` はスロット番号（ホスト optimizer のパラメータ登録順）で
 ///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
 ///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
@@ -571,9 +619,6 @@ pub fn import_adam_state(
     DeviceParamStore::validate_adam_hyperparams(WHO, &hp).map_err(map_backend_invalid)?;
     store
         .check_adam_state_guard(WHO, &hp)
-        .map_err(map_backend_invalid)?;
-    store
-        .check_adam_beta_sign_guard(WHO, &hp)
         .map_err(map_backend_invalid)?;
     if store.adam_state.is_some() || store.pending.is_some() {
         return Err(invalid(
@@ -642,16 +687,18 @@ pub fn import_adam_state(
     if decoded.step_count == 0 {
         return Err(invalid(WHO, "state has slots but step_count is 0"));
     }
-    // `beta*_pow_t` は `step_count` 回の逐次積と厳密一致する値だけを受理する（upload より前）。
-    // 一致しない値を取り込むと、再開直後の bias correction が連続実行と変わる。
-    check_beta_pow_t(
+    // `beta*_pow_t` は `step_count` 回の逐次積と一致する値だけを受理する（upload より前）。一致しない値を
+    // 取り込むと、再開直後の bias correction が連続実行と変わる。`beta == ±0.0` のゼロの符号は更新値に
+    // 影響しない（`1 - (±0.0) == 1.0`）ため照合せず、復元先の beta と `step_count` から求めた符号へ
+    // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
+    let beta1_pow_t = check_beta_pow_t(
         WHO,
         "beta1_pow_t",
         hp.beta1,
         decoded.step_count,
         beta1_pow_t,
     )?;
-    check_beta_pow_t(
+    let beta2_pow_t = check_beta_pow_t(
         WHO,
         "beta2_pow_t",
         hp.beta2,
@@ -736,11 +783,28 @@ mod tests {
         p
     }
 
-    fn check(beta: f32, n: u64, restored: f64, limit: u64) -> Result<(), AutodiffError> {
+    fn check_v(beta: f32, n: u64, restored: f64, limit: u64) -> Result<f64, AutodiffError> {
         check_beta_pow_t_with_limit("t", "beta1_pow_t", beta, n, restored, limit)
     }
 
-    /// 逐次積と bit 一致する値だけを受理し、1 ulp のずれ・`±0.0` の符号違いは拒否する。
+    fn check(beta: f32, n: u64, restored: f64, limit: u64) -> Result<(), AutodiffError> {
+        check_v(beta, n, restored, limit).map(|_| ())
+    }
+
+    /// 実際の逐次積を回した終着点（`step_count` を十分大きくして止まった値）。
+    fn host_terminal(beta: f32) -> f64 {
+        let b = beta as f64;
+        let mut p = 1.0f64;
+        loop {
+            let n = p * b;
+            if n.to_bits() == p.to_bits() {
+                return p;
+            }
+            p = n;
+        }
+    }
+
+    /// 逐次積と bit 一致する値だけを受理し、1 ulp のずれは拒否する。
     #[test]
     fn exact_match_is_bitwise() {
         for beta in [0.9f32, 0.999, 0.5] {
@@ -755,20 +819,33 @@ mod tests {
         }
     }
 
-    /// `beta = ±0.0`: 期待値はホストの逐次積と bit 一致（`-0.0` は符号が交互）。符号違いは拒否。
+    /// `beta = ±0.0`: ゼロの符号は更新値に影響しないため照合せず（`±0.0` のどちらも受理、非ゼロ・NaN は
+    /// 拒否）、復元先の beta と step_count から求めた符号（ホストの逐次積と bit 一致。`-0.0` は符号が
+    /// 交互）へ正規化した値を返す。
     #[test]
-    fn zero_beta_follows_the_host_sign_alternation() {
+    fn zero_beta_normalizes_the_zero_sign_to_the_host_sequence() {
         for beta in [0.0f32, -0.0f32] {
             for n in [0u64, 1, 2, 3, 4, 5, 1_000_001, 1_000_002] {
                 // 大きな n は偶奇だけで求まるため、ホストは小さい n に畳んで照合する。
                 let host_n = if n > 8 { 8 + n % 2 } else { n };
                 let want = host_pow(beta, host_n);
-                assert!(check(beta, n, want, 4).is_ok(), "beta {beta:?} n {n}");
-                if n > 0 {
-                    let flipped = f64::from_bits(want.to_bits() ^ (1 << 63));
+                if n == 0 {
+                    assert_eq!(check_v(beta, 0, 1.0, 4).unwrap().to_bits(), want.to_bits());
+                    continue;
+                }
+                for given in [0.0f64, -0.0] {
+                    let got = check_v(beta, n, given, 4).unwrap();
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "beta {beta:?} n {n} given {given:?}"
+                    );
+                }
+                // 非ゼロ・NaN は拒否（ゼロ以外の累乗は到達不能）。
+                for bad in [f64::MIN_POSITIVE, 1e-300, 0.5, 1.0, f64::NAN] {
                     assert!(
-                        check(beta, n, flipped, 4).is_err(),
-                        "符号違いは拒否: beta {beta:?} n {n}"
+                        check(beta, n, bad, 4).is_err(),
+                        "beta {beta:?} n {n} bad {bad}"
                     );
                 }
             }
@@ -811,7 +888,7 @@ mod tests {
         }
     }
 
-    /// 範囲外（0.0・1% ずれ・符号付きゼロ・上限時点の値）は拒否する。
+    /// 範囲外（0.0・1% ずれ・上限時点の値）は拒否する。
     #[test]
     fn values_far_from_the_true_product_are_rejected_beyond_the_limit() {
         for (beta, limit, n) in [(0.9999f32, 500u64, 2_000u64), (0.999_999, 300, 1_500)] {
@@ -909,7 +986,9 @@ mod tests {
     }
 
     /// 巨大な `r` で上界が緩まない（`p_l` へ戻らない）。`r >= 2^36` では上界は 1e-100 未満、どの `r` でも
-    /// 有限・非 NaN で `lo <= hi <= p_l`。実際の固定点（最小の非正規数・0）は受理し、`p_l` 自身・0.01・1e-3 は拒否する。
+    /// 有限・非 NaN で `lo <= hi <= p_l`。`p_l` 自身・0.01・1e-3 は拒否する。`step_count >= 2^40` では終着点
+    /// `from_bits(K)` だけを受理し、`0.0`・最小の非正規数・`K - 1` は到達不能なので拒否する（`K + 1` は
+    /// `2^41` 以上で拒否）。
     #[test]
     fn upper_bound_stays_tight_for_huge_step_counts() {
         let max_below_one = f32::from_bits(1.0f32.to_bits() - 1);
@@ -919,6 +998,8 @@ mod tests {
             (0.9999999, 1000),
         ] {
             let p_l = host_pow(beta, limit);
+            let k = terminal_k(beta as f64).unwrap();
+            let kb = k.to_bits();
             let rs = [
                 1u64 << 30,
                 1 << 36,
@@ -932,31 +1013,140 @@ mod tests {
             ];
             for r in rs {
                 let (lo, hi) = reachable_range(beta as f64, p_l, r).unwrap();
-                assert!(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi && hi <= p_l);
+                assert!(lo.is_finite() && hi.is_finite() && k <= lo && lo <= hi && hi <= p_l);
                 if r >= 1 << 36 {
                     assert!(hi < 1e-100, "beta {beta} r {r}: hi {hi:e}");
                 }
                 let n = limit + r;
-                for bad in [p_l, 0.01, 1e-3] {
+                for bad in [p_l, 0.01, 1e-3, 0.0, f64::from_bits(1)] {
                     assert!(
                         check(beta, n, bad, limit).is_err(),
                         "beta {beta} n {n} bad {bad}"
                     );
                 }
-                if r >= 1 << 36 {
-                    // 十分大きい `r` では実際の固定点（最小の非正規数。0 まで落ちる beta もある）に
-                    // 達しているので受理する。
-                    assert!(check(beta, n, 0.0, limit).is_ok(), "beta {beta} n {n}: 0.0");
-                    assert!(
-                        check(beta, n, f64::from_bits(1), limit).is_ok(),
-                        "beta {beta} n {n}: min"
-                    );
+                if n >= 1 << 40 {
+                    assert!(check(beta, n, k, limit).is_ok(), "beta {beta} n {n}: K");
+                    assert!(check(beta, n, f64::from_bits(kb - 1), limit).is_err());
+                }
+                if n >= 1 << 41 {
+                    assert!(check(beta, n, f64::from_bits(kb + 1), limit).is_err());
                 }
             }
-            for n in [u64::MAX / 2, u64::MAX] {
+            for n in [1u64 << 36, 1 << 41, u64::MAX / 2, u64::MAX] {
                 assert!(check(beta, n, p_l, limit).is_err());
                 assert!(check(beta, n, 0.01, limit).is_err());
-                assert!(check(beta, n, 0.0, limit).is_ok());
+                assert!(check(beta, n, 0.0, limit).is_err());
+                assert!(check(beta, n, f64::from_bits(1), limit).is_err());
+                assert!(check(beta, n, f64::from_bits(kb - 1), limit).is_err());
+                if n >= 1 << 40 {
+                    assert!(check(beta, n, k, limit).is_ok(), "n {n}");
+                }
+            }
+        }
+    }
+
+    /// 終着点 K: 実際の逐次積を回した固定点と `terminal_k` が一致する（0.6〜0.9999 等。1 未満で最大の
+    /// f32 は K = 2^23）。非正規数域だけを 1 未満で最大の f32 とその 2・3・17・1000 個下の f32 で回し、
+    /// K + 数千から K で止まる。
+    #[test]
+    fn terminal_k_matches_the_real_fixed_point() {
+        for beta in [0.51f32, 0.6, 0.75, 0.9, 0.99, 0.999, 0.9999, 0.99995] {
+            assert_eq!(
+                terminal_k(beta as f64).unwrap().to_bits(),
+                host_terminal(beta).to_bits(),
+                "beta {beta}"
+            );
+        }
+        // 既知値（0.6→1、0.75→2、0.9→4、0.99→50、0.999→500、0.9999f32→4999、0.99995f32→9998）。
+        for (beta, k) in [
+            (0.6f32, 1u64),
+            (0.75, 2),
+            (0.9, 4),
+            (0.99, 50),
+            (0.999, 500),
+            (0.9999, 4999),
+            (0.99995, 9998),
+        ] {
+            assert_eq!(terminal_k(beta as f64).unwrap().to_bits(), k, "beta {beta}");
+        }
+        let max_below_one = 1.0f32.to_bits() - 1;
+        for down in [0u32, 1, 2, 16, 999] {
+            let beta = f32::from_bits(max_below_one - down);
+            let b = beta as f64;
+            let k = terminal_k(b).unwrap();
+            if down == 0 {
+                assert_eq!(k.to_bits(), 1 << 23);
+            }
+            // 非正規数域だけを K + 数千から回す。
+            let mut p = f64::from_bits(k.to_bits() + 5000);
+            let mut steps = 0u64;
+            loop {
+                let n = p * b;
+                if n.to_bits() == p.to_bits() {
+                    break;
+                }
+                p = n;
+                steps += 1;
+                assert!(steps < 1 << 22, "beta {beta}: 止まらない");
+            }
+            assert_eq!(p.to_bits(), k.to_bits(), "beta {beta}");
+        }
+        // `b <= 0.5` は 0。範囲外は None。
+        assert_eq!(terminal_k(0.5), Some(0.0));
+        assert_eq!(terminal_k(1e-30), Some(0.0));
+        assert!(
+            terminal_k(1.0).is_none()
+                && terminal_k(0.0).is_none()
+                && terminal_k(f64::NAN).is_none()
+        );
+    }
+
+    /// 総当たり寄り: beta 十数種 × 小さい limit で、実際の逐次積の全 step の値を `check` に通す。
+    /// 正当値は全 step で受理され、exact 領域（`step <= limit` または固定点到達後）では 1 ulp 差が全て
+    /// 拒否される。
+    #[test]
+    fn exhaustive_small_limit_sweep_accepts_genuine_and_rejects_off_by_one_ulp() {
+        let betas = [
+            0.0f32,
+            -0.0,
+            1e-38,
+            1e-10,
+            0.3,
+            0.5,
+            0.51,
+            0.6,
+            0.9,
+            0.99,
+            0.999,
+            0.9999,
+            0.999_999_9,
+            f32::from_bits(1.0f32.to_bits() - 1),
+        ];
+        for beta in betas {
+            let b = beta as f64;
+            for limit in [1u64, 7, 64] {
+                let upto = if b > 0.9 { 6_000 } else { 3_000 };
+                let mut p = 1.0f64;
+                // 固定点を検出する step（`check` の再現ループが `limit` 回以内に検出できるか）。
+                let mut fixed_step: Option<u64> = None;
+                for n in 1..=upto {
+                    let next = p * b;
+                    if next.to_bits() == p.to_bits() && fixed_step.is_none() {
+                        fixed_step = Some(n);
+                    }
+                    p = next;
+                    let got = check_v(beta, n, p, limit);
+                    assert!(got.is_ok(), "beta {beta} limit {limit} n {n} p {p:e}");
+                    let exact = n <= limit || fixed_step.is_some_and(|f| f <= limit) || b == 0.0;
+                    if exact && b != 0.0 && p > 0.0 {
+                        for off in [p.to_bits() + 1, p.to_bits() - 1] {
+                            assert!(
+                                check(beta, n, f64::from_bits(off), limit).is_err(),
+                                "beta {beta} limit {limit} n {n}: 1ulp"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

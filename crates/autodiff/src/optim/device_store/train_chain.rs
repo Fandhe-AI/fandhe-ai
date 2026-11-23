@@ -1164,8 +1164,6 @@ impl DeviceParamStore {
                     const WHO: &str = "DeviceParamStore::train_step_device_chain";
                     Self::validate_adam_hyperparams(WHO, &hp)?;
                     self.check_adam_state_guard(WHO, &hp)?;
-                    // 新入口だけの beta 符号ガード（既存 Tape 入口の挙動は変えない）。
-                    self.check_adam_beta_sign_guard(WHO, &hp)?;
                 }
             }
         }

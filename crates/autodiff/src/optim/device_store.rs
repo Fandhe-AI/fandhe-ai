@@ -3183,31 +3183,6 @@ impl DeviceParamStore {
         Ok(())
     }
 
-    /// 常駐チェーンの新しい内部入口（`train_chain_optim`）だけが追加で通す beta の符号ガード
-    /// （[`Self::check_adam_state_guard`] の後）。`beta1`／`beta2` の `+0.0` と `-0.0` は `!=` では
-    /// 等しいが、`beta == -0.0` の `beta^t` は符号が交互になるため、切り替えると `beta*_pow_t` の符号列が
-    /// 食い違い export→import できなくなる。書き込み前に既存の「設定変更」と同じ型で拒否する。
-    /// 既存の Tape 入口（`step_adam`／`step_adamw`）は main と同じ `!=` のまま（この符号切り替えを
-    /// 受理する。契約: そのように切り替えた store の export は、逐次積の符号が復元先の beta と
-    /// `step_count` から求めた符号と一致しない場合に import で拒否される）。`weight_decay` は bit 比較
-    /// しない（`eps` は `> 0` が要求されるため符号付きゼロを持たない）。
-    fn check_adam_beta_sign_guard(
-        &self,
-        who: &str,
-        hp: &AdamHyperparams,
-    ) -> Result<(), BackendError> {
-        if let Some(state) = self.adam_state
-            && (state.beta1.to_bits() != hp.beta1.to_bits()
-                || state.beta2.to_bits() != hp.beta2.to_bits())
-        {
-            return Err(BackendError::InvalidArgument(format!(
-                "{who}: the sign of beta1/beta2 (+0.0 / -0.0) changed mid-training; reconstruct \
-                 the store to change these settings"
-            )));
-        }
-        Ok(())
-    }
-
     /// 次の Adam／AdamW step の状態と `AdamStepConfig` を導出する（`self` は変更しない。
     /// [`Self::step_adam_impl`] と常駐チェーンが共有。ホスト `Adam`／`AdamW` と同じ丸め手順）。
     /// `beta^t` は `f64` 逐次積で更新してから `f32` スカラーへ導出する。戻り値の

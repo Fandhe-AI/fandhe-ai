@@ -779,7 +779,7 @@ fn import_requires_beta_pow_t_to_match_the_step_count_exactly() {
 }
 
 /// `beta1 = -0.0`（範囲検査を通る）の `pow_t` は符号が交互に変わる。ホストを実際に N step 回した
-/// `state_dict()` を奇数・偶数 step の両方で受理し、符号違いの state は拒否する。
+/// `state_dict()` を奇数・偶数 step の両方で受理し、符号を反転した state も受理して書き出しを正規化する。
 #[test]
 fn import_follows_the_host_for_negative_zero_beta() {
     let dims = [6usize, 4, 2];
@@ -798,19 +798,19 @@ fn import_follows_the_host_for_negative_zero_beta() {
         let back = export_adam_state(&s, &tape.0).unwrap().unwrap();
         let key = "beta1_pow_t.f64_u16x4";
         assert_eq!(bits(&back[key]), bits(&run.state[key]), "n={n}");
-        // 符号を反転した state は拒否する。
+        // ゼロの符号を反転した state も受理され、書き出しは復元先の設定の符号へ正規化される。
         let host_pow = f64::from_bits(
             (0..4)
                 .map(|i| (run.state[key].contiguous().as_slice().unwrap()[i] as u64) << (16 * i))
                 .sum::<u64>(),
         );
         let flipped = f64::from_bits(host_pow.to_bits() ^ (1 << 63));
-        let bad = with_counters(&run.state, n as u64, flipped, replay_pow(0.999, n as u64));
+        let flipped_state =
+            with_counters(&run.state, n as u64, flipped, replay_pow(0.999, n as u64));
         let mut s2 = model.init_device_param_store(&tape).unwrap();
-        assert!(
-            import_adam_state(&mut s2, &tape.0, &opt, &bad).is_err(),
-            "n={n}"
-        );
+        import_adam_state(&mut s2, &tape.0, &opt, &flipped_state).unwrap();
+        let back2 = export_adam_state(&s2, &tape.0).unwrap().unwrap();
+        assert_eq!(bits(&back2[key]), bits(&run.state[key]), "n={n} 正規化");
     }
 }
 
@@ -986,99 +986,6 @@ fn ce_specific_validation_applies_to_the_optimizer_entry() {
         .unwrap();
 }
 
-/// 符号付きゼロの切り替え: 既存 Tape 入口（`step_device_param_store_adam`／`_adamw`）は main と同じ
-/// `!=` 比較で beta・weight_decay の `±0.0` 切り替えを受理する（eps は `> 0` が要求されるため対象外）。常駐チェーンの新入口は beta の
-/// 切り替えだけを書き込み前に `InvalidArgument` で拒否し（params 不変・export した状態も不変）、
-/// weight_decay の切り替えは受理する（Adam・AdamW）。
-#[test]
-fn signed_zero_switch_follows_tape_but_chain_rejects_beta_sign_change() {
-    let dims = [6usize, 4, 2];
-    let model = build_mlp(&dims);
-    let x = host_tensor(1, &[4, 6]);
-    let y = host_tensor(2, &[4, 2]);
-    let cfg = |decoupled: bool, beta1: f32, wd: f32| {
-        if decoupled {
-            ResidentChainOptimizer::AdamW(AdamWConfig {
-                beta1,
-                weight_decay: wd,
-                ..AdamWConfig::default()
-            })
-        } else {
-            ResidentChainOptimizer::Adam(AdamConfig {
-                beta1,
-                weight_decay: wd,
-                ..AdamConfig::default()
-            })
-        }
-    };
-    for decoupled in [false, true] {
-        // (最初の設定, 切り替え後の設定, 常駐チェーンが拒否すべきか)。
-        let cases = [
-            (cfg(decoupled, 0.0, 0.0), cfg(decoupled, -0.0, 0.0), true),
-            (cfg(decoupled, -0.0, 0.0), cfg(decoupled, 0.0, 0.0), true),
-            (cfg(decoupled, 0.9, 0.0), cfg(decoupled, 0.9, -0.0), false),
-        ];
-        for (first, second, chain_rejects) in cases {
-            // 常駐チェーン経路。
-            let tape = crate::tape();
-            let mut store = model.init_device_param_store(&tape).unwrap();
-            let xr = tape.upload_resident(&store, &x).unwrap();
-            let yr = tape.upload_resident(&store, &y).unwrap();
-            chain_step(&model, &tape, &mut store, &xr, &yr, &first);
-            let before = tape.sync_device_param_store_to_host(&store).unwrap();
-            let state_before = export_adam_state(&store, &tape.0).unwrap().unwrap();
-            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-            let steps = model.build_device_chain_steps(&leaves).unwrap();
-            let r = train_step_device_chain_with_optimizer(
-                &mut store,
-                &tape.0,
-                &xr.0,
-                &yr.0,
-                &steps,
-                &second,
-                ResidentChainLoss::Mse,
-            );
-            drop(steps);
-            drop(leaves);
-            if chain_rejects {
-                assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
-                let after = tape.sync_device_param_store_to_host(&store).unwrap();
-                for (a, b) in before.iter().zip(&after) {
-                    assert_eq!(bits(a), bits(b), "拒否は書き込み前（params 不変）");
-                }
-                let state_after = export_adam_state(&store, &tape.0).unwrap().unwrap();
-                for (k, v) in &state_before {
-                    assert_eq!(bits(v), bits(&state_after[k]), "{k}: 状態不変");
-                }
-            } else {
-                assert!(r.is_ok(), "weight_decay の ±0.0 はチェーンでも受理: {r:?}");
-            }
-
-            // 既存 Tape 経路: main と同じ（どの切り替えも成功する）。
-            let mut store = model.init_device_param_store(&tape).unwrap();
-            let run = |store: &mut DeviceParamStore, opt: &ResidentChainOptimizer| {
-                let t = crate::tape_for(Device::Cpu).unwrap();
-                let xv = t.var_no_grad(&x);
-                let yv = t.var_no_grad(&y);
-                let pred = model.forward_resident(&t, &xv, store).unwrap();
-                let loss = pred.mse_loss(&yv).unwrap();
-                let grads = t.backward_device_param_store(&loss, store).unwrap();
-                match opt {
-                    ResidentChainOptimizer::Adam(c) => {
-                        t.step_device_param_store_adam(store, &grads, c)
-                    }
-                    ResidentChainOptimizer::AdamW(c) => {
-                        t.step_device_param_store_adamw(store, &grads, c)
-                    }
-                    _ => unreachable!(),
-                }
-            };
-            run(&mut store, &first).unwrap();
-            run(&mut store, &second).expect("Tape 入口は ±0.0 の切り替えを main と同じく受理する");
-        }
-    }
-}
-
 /// 自経路（チェーン）で作った状態は、beta1／beta2 が個別に `±0.0` でも step 数によらず
 /// export → import → 再 export で bit 一致する（Adam・AdamW）。
 #[test]
@@ -1188,52 +1095,195 @@ fn import_rejects_wrong_key_sets_before_decoding_without_echoing_keys() {
     }
 }
 
-/// beta の符号を Tape 入口で切り替えた store の状態は、逐次積の符号が復元先の beta と step_count から
-/// 求めた符号と一致しなければ import できない。一致する場合（+0.0, -0.0, -0.0 の 3 step は積が +0.0）は受理される。
+/// beta の符号付きゼロの切り替えは、Tape 入口もチェーンも main と同じ `!=` の共有ガードだけを通り、
+/// どちらでも成功する（beta・weight_decay とも。eps は `> 0` が要求されるため対象外）。
 #[test]
-fn state_after_a_tape_beta_sign_switch_is_accepted_only_when_the_sign_matches() {
+fn signed_zero_switch_succeeds_on_both_tape_and_chain() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let x = host_tensor(1, &[4, 6]);
+    let y = host_tensor(2, &[4, 2]);
+    let cfg = |decoupled: bool, beta1: f32, wd: f32| {
+        if decoupled {
+            ResidentChainOptimizer::AdamW(AdamWConfig {
+                beta1,
+                weight_decay: wd,
+                ..AdamWConfig::default()
+            })
+        } else {
+            ResidentChainOptimizer::Adam(AdamConfig {
+                beta1,
+                weight_decay: wd,
+                ..AdamConfig::default()
+            })
+        }
+    };
+    for decoupled in [false, true] {
+        for (first, second) in [
+            (cfg(decoupled, 0.0, 0.0), cfg(decoupled, -0.0, 0.0)),
+            (cfg(decoupled, -0.0, 0.0), cfg(decoupled, 0.0, 0.0)),
+            (cfg(decoupled, 0.9, 0.0), cfg(decoupled, 0.9, -0.0)),
+        ] {
+            let tape = crate::tape();
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let xr = tape.upload_resident(&store, &x).unwrap();
+            let yr = tape.upload_resident(&store, &y).unwrap();
+            chain_step(&model, &tape, &mut store, &xr, &yr, &first);
+            chain_step(&model, &tape, &mut store, &xr, &yr, &second);
+
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let run = |store: &mut DeviceParamStore, opt: &ResidentChainOptimizer| {
+                let t = crate::tape_for(Device::Cpu).unwrap();
+                let xv = t.var_no_grad(&x);
+                let yv = t.var_no_grad(&y);
+                let pred = model.forward_resident(&t, &xv, store).unwrap();
+                let loss = pred.mse_loss(&yv).unwrap();
+                let grads = t.backward_device_param_store(&loss, store).unwrap();
+                match opt {
+                    ResidentChainOptimizer::Adam(c) => {
+                        t.step_device_param_store_adam(store, &grads, c)
+                    }
+                    ResidentChainOptimizer::AdamW(c) => {
+                        t.step_device_param_store_adamw(store, &grads, c)
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            run(&mut store, &first).unwrap();
+            run(&mut store, &second).unwrap();
+        }
+    }
+}
+
+/// `beta == ±0.0` ではゼロの符号は更新値に影響しない（`1 - (±0.0) == 1.0`）ため、`beta*_pow_t` の符号は
+/// 照合せず、復元先の beta と step 数から求めた符号へ正規化して取り込む。Tape で `+0.0, -0.0`（および
+/// `+0.0, -0.0, -0.0`・`-0.0` 起点）と切り替えた store を、チェーンで続行 → export → `+0.0`／`-0.0` の
+/// 設定の新しい store へ import すると成功し、(a) 次の step の params が import せず続けた store と bit 一致、
+/// (b) import 後に export した `beta*_pow_t` が、その設定のホスト Adam／AdamW を同じ step 数回した
+/// `state_dict()` と符号まで bit 一致する。
+#[test]
+fn zero_beta_state_is_normalized_on_import_and_continues_bit_exact() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let x = host_tensor(1, &[4, 6]);
+    let y = host_tensor(2, &[4, 2]);
+    let tape = crate::tape();
+    let cfg = |decoupled: bool, beta1: f32| {
+        if decoupled {
+            ResidentChainOptimizer::AdamW(AdamWConfig {
+                beta1,
+                ..AdamWConfig::default()
+            })
+        } else {
+            ResidentChainOptimizer::Adam(AdamConfig {
+                beta1,
+                ..AdamConfig::default()
+            })
+        }
+    };
+    let tape_step = |store: &mut DeviceParamStore, opt: &ResidentChainOptimizer| {
+        let t = crate::tape_for(Device::Cpu).unwrap();
+        let xv = t.var_no_grad(&x);
+        let yv = t.var_no_grad(&y);
+        let pred = model.forward_resident(&t, &xv, store).unwrap();
+        let loss = pred.mse_loss(&yv).unwrap();
+        let grads = t.backward_device_param_store(&loss, store).unwrap();
+        match opt {
+            ResidentChainOptimizer::Adam(c) => t.step_device_param_store_adam(store, &grads, c),
+            ResidentChainOptimizer::AdamW(c) => t.step_device_param_store_adamw(store, &grads, c),
+            _ => unreachable!(),
+        }
+        .unwrap();
+    };
+    for decoupled in [false, true] {
+        // Tape で切り替える beta1 の列（最後にチェーンで 1 step 続行する）。
+        for tape_betas in [
+            vec![0.0f32, -0.0],
+            vec![0.0, -0.0, -0.0],
+            vec![-0.0, 0.0],
+            vec![-0.0, -0.0, 0.0],
+        ] {
+            let chain_beta = -0.0f32;
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            for &b in &tape_betas {
+                tape_step(&mut store, &cfg(decoupled, b));
+            }
+            let xr = tape.upload_resident(&store, &x).unwrap();
+            let yr = tape.upload_resident(&store, &y).unwrap();
+            chain_step(
+                &model,
+                &tape,
+                &mut store,
+                &xr,
+                &yr,
+                &cfg(decoupled, chain_beta),
+            );
+            let n = tape_betas.len() + 1;
+            let mid = tape.sync_device_param_store_to_host(&store).unwrap();
+            let state = export_adam_state(&store, &tape.0).unwrap().unwrap();
+            // import せず続けた store の次の step。
+            chain_step(
+                &model,
+                &tape,
+                &mut store,
+                &xr,
+                &yr,
+                &cfg(decoupled, chain_beta),
+            );
+            let continued = tape.sync_device_param_store_to_host(&store).unwrap();
+
+            for target in [0.0f32, -0.0] {
+                let opt = cfg(decoupled, target);
+                let mut model2 = build_mlp(&dims);
+                model2.apply_parameters(mid.clone()).unwrap();
+                let mut fresh = model2.init_device_param_store(&tape).unwrap();
+                import_adam_state(&mut fresh, &tape.0, &opt, &state).unwrap();
+                // (b) 書き出した pow_t は、その設定のホストを n step 回した state_dict と符号まで一致。
+                let host = host_train(&dims, 4, &vec![opt; n], (1, 2)).state;
+                let back = export_adam_state(&fresh, &tape.0).unwrap().unwrap();
+                for key in ["beta1_pow_t.f64_u16x4", "beta2_pow_t.f64_u16x4"] {
+                    assert_eq!(
+                        bits(&back[key]),
+                        bits(&host[key]),
+                        "{key} {tape_betas:?} -> {target:?}"
+                    );
+                }
+                // (a) 次の step の params が import せず続けた store と bit 一致（ゼロの符号は影響しない）。
+                let xr2 = tape.upload_resident(&fresh, &x).unwrap();
+                let yr2 = tape.upload_resident(&fresh, &y).unwrap();
+                chain_step(&model2, &tape, &mut fresh, &xr2, &yr2, &opt);
+                let got = tape.sync_device_param_store_to_host(&fresh).unwrap();
+                for (i, (a, b)) in got.iter().zip(&continued).enumerate() {
+                    assert_bits_or_nan_class(
+                        &bits(a),
+                        &bits(b),
+                        &format!("param {i} {tape_betas:?} -> {target:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `beta == ±0.0` の復元先に、非ゼロの累乗（到達不能）を持つ state は拒否する（ゼロの符号だけを正規化し、
+/// 値は照合する）。NaN も拒否する。
+#[test]
+fn zero_beta_import_rejects_a_nonzero_power() {
     let dims = [6usize, 4, 2];
     let model = build_mlp(&dims);
     let tape = crate::tape();
-    let x = host_tensor(1, &[4, 6]);
-    let y = host_tensor(2, &[4, 2]);
-    let cfg = |beta1: f32| AdamConfig {
-        beta1,
-        ..AdamConfig::default()
-    };
-    let export_after = |betas: &[f32]| {
-        let mut store = model.init_device_param_store(&tape).unwrap();
-        for &b in betas {
-            let t = crate::tape_for(Device::Cpu).unwrap();
-            let xv = t.var_no_grad(&x);
-            let yv = t.var_no_grad(&y);
-            let pred = model.forward_resident(&t, &xv, &mut store).unwrap();
-            let loss = pred.mse_loss(&yv).unwrap();
-            let grads = t.backward_device_param_store(&loss, &store).unwrap();
-            t.step_device_param_store_adam(&mut store, &grads, &cfg(b))
-                .unwrap();
+    for beta in [0.0f32, -0.0] {
+        let opt = ResidentChainOptimizer::Adam(AdamConfig {
+            beta1: beta,
+            ..AdamConfig::default()
+        });
+        let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
+        for bad in [1e-300f64, 0.5, 1.0, f64::NAN] {
+            let st = with_counters(&base, 1, bad, replay_pow(0.999, 1));
+            let mut s = model.init_device_param_store(&tape).unwrap();
+            let r = import_adam_state(&mut s, &tape.0, &opt, &st);
+            assert!(r.is_err(), "beta {beta:?} bad {bad}: {r:?}");
+            assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
         }
-        export_adam_state(&store, &tape.0).unwrap().unwrap()
-    };
-    let try_import = |state: &std::collections::HashMap<String, Tensor<f32>>, beta1: f32| {
-        let mut fresh = model.init_device_param_store(&tape).unwrap();
-        import_adam_state(
-            &mut fresh,
-            &tape.0,
-            &ResidentChainOptimizer::Adam(cfg(beta1)),
-            state,
-        )
-    };
-    // 2 step（+0.0, -0.0）: 積は -0.0。復元先 beta が +0.0（2 step なら +0.0）／-0.0（2 step なら +0.0）では不一致。
-    let st2 = export_after(&[0.0, -0.0]);
-    for b in [0.0f32, -0.0] {
-        assert!(matches!(
-            try_import(&st2, b),
-            Err(AutodiffError::InvalidArgument(_))
-        ));
     }
-    // 3 step（+0.0, -0.0, -0.0）: 積は +0.0。復元先 beta が +0.0（3 step なら +0.0）なら一致して受理される。
-    let st3 = export_after(&[0.0, -0.0, -0.0]);
-    try_import(&st3, 0.0).unwrap();
-    assert!(try_import(&st3, -0.0).is_err(), "-0.0 の 3 step は -0.0");
 }
