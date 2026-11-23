@@ -2287,35 +2287,6 @@ fn facade_sources_reference_onnx_interop_only_in_interop_module() {
     );
 }
 
-/// 先頭の外部属性 `#[...]`（ネストした `[`／`]` を含む）を読み飛ばした残りを返す。
-/// `enclosing_top_level_impl_header` が `{` 直前のヘッダ文字列（空白除去済み）から
-/// `#[cfg(..)] impl OnnxModel` の属性部分を除くために使う。
-fn strip_leading_outer_attrs(header: &str) -> String {
-    let mut rest = header;
-    while let Some(after) = rest.strip_prefix("#[") {
-        let mut depth = 1usize;
-        let mut end = None;
-        for (i, ch) in after.char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match end {
-            Some(e) => rest = &after[e..],
-            None => break,
-        }
-    }
-    rest.to_string()
-}
-
 /// `scan_unapproved_onnx_pub_items` 用。`pos`（`pub` の位置）が、波括弧深さ 1 の
 /// `impl <ヘッダ> { ... }` ブロックの直下にあるとき、そのヘッダ（空白除去済み）を返す。
 /// 入れ子（モジュール内・関数内）・impl 外は `None`（イシュー #4355・決定記録 §11.3 の
@@ -2325,7 +2296,8 @@ fn strip_leading_outer_attrs(header: &str) -> String {
 fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut boundary = 0usize;
-    // 外部属性 `#[...]` のトークン列（内部の `{`・`}`・`;` を含む）は丸ごと読み飛ばす。
+    // 外部属性 `#[...]` と内部属性 `#![...]`（モジュール先頭）のトークン列
+    // （内部の `{`・`}`・`;` を含む）は丸ごと読み飛ばす。
     let mut skip_until = 0usize;
     for (idx, &c) in cleaned.iter().enumerate().take(pos) {
         if idx < skip_until {
@@ -2335,6 +2307,13 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
             let mut j = idx + 1;
             while j < cleaned.len() && cleaned[j].is_whitespace() {
                 j += 1;
+            }
+            // 内部属性 `#![...]` は `!` を挟む（`#` `!` `[` の間の空白も許す）。
+            if j < cleaned.len() && cleaned[j] == '!' {
+                j += 1;
+                while j < cleaned.len() && cleaned[j].is_whitespace() {
+                    j += 1;
+                }
             }
             if j < cleaned.len() && cleaned[j] == '[' {
                 let mut depth = 0usize;
@@ -2361,7 +2340,7 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
                     .iter()
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
-                let header = strip_leading_outer_attrs(&raw);
+                let header = strip_leading_attributes(&raw);
                 stack.push(if header.starts_with("impl") {
                     // `impl self::T`・`impl crate::interop::onnx::T` は同一モジュールの
                     // `impl T` と同じ型を指すため正規化する（`self::` 後置の別型は残る）。
@@ -2725,6 +2704,30 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "外部属性付き OnnxModel inherent impl でオフェンスが検出された: {offenses:?}"
+    );
+    // モジュール先頭の内部属性 `#![...]` の直後の inherent impl も承認形として扱う（#4356。
+    // `#!` の `!` を読み飛ばさないと属性が剥がされず、承認形が過検出される）。
+    for head in [
+        "#![allow(dead_code)]\n",
+        "#![doc = stringify!({ example })]\n#[allow(dead_code)]\n",
+        "# ! [allow(dead_code)]\n",
+    ] {
+        let inner_attributed = format!(
+            "{head}impl OnnxModel {{\n    pub fn input_names(&self) -> Vec<&str> {{ unimplemented!() }}\n    pub fn output_names(&self) -> Vec<&str> {{ unimplemented!() }}\n}}\n"
+        );
+        let offenses = scan_unapproved_onnx_pub_items(&inner_attributed);
+        assert!(
+            offenses.is_empty(),
+            "内部属性付き OnnxModel inherent impl でオフェンスが検出された: {head:?} -> {offenses:?}"
+        );
+    }
+    // 内部属性があっても別型の impl の同名メソッドは拒否のまま。
+    let inner_other = "#![allow(dead_code)]\nimpl OnnxExportOptions {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    assert!(
+        scan_unapproved_onnx_pub_items(inner_other)
+            .iter()
+            .any(|e| e.contains("input_names")),
+        "内部属性の直後の別型 impl の同名公開が検出されなかった"
     );
     // `impl self::OnnxModel` も同じ型を指すため承認形として扱う。
     let self_qualified = "impl self::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
