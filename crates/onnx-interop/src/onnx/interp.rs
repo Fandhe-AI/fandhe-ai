@@ -1694,8 +1694,9 @@ fn run_impl(
 /// 2. `graph.inputs`（および initializer 名）に属さない feed 名は
 ///    [`InterpError::UnknownFeed`] で拒否
 ///
-/// initializer と同名の feed が渡された場合（pre-IR-4 パターン）は feed が
-/// initializer を上書きする（ONNX 仕様のデフォルト値セマンティクス）。
+/// initializer と同名の feed は任意で、渡された場合は feed がその呼び出しの間だけ
+/// initializer を上書きする（ONNX 仕様のデフォルト値セマンティクス）。モデルの
+/// `ir_version` や、グラフ入力としての宣言の有無には依らない。
 pub fn run(
     graph: &Graph,
     feeds: HashMap<String, Value>,

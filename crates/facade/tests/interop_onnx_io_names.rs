@@ -240,3 +240,62 @@ fn t8_empty_graph_outputs_behavior_is_fixed() {
         OnnxModel::from_bytes(&proto::encode_model(&model)).expect("出力なしモデルは受理される");
     assert!(m.output_names().is_empty());
 }
+
+/// `ir_version`・グラフ入力としての宣言の有無に依らない feed 契約（#4356。`OnnxModel::run`・
+/// `input_names` の doc を裏付ける）。入力宣言は `["x"]` だけで、initializer `w` は入力に宣言しない。
+/// 必須は `x` のみ、`w` を feed すればその `run` の間だけ置き換わり、次の `run` では元の値に戻る。
+/// 未知の名前は `UnknownFeed`。
+#[test]
+fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
+    for ir_version in [3_i64, 8] {
+        let w = TensorProto {
+            dims: vec![2],
+            data_type: proto::data_type::FLOAT,
+            float_data: vec![10.0, 20.0],
+            name: "w".to_string(),
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version,
+            graph: Some(GraphProto {
+                node: vec![node("Add", "n_add", vec!["x", "w"], vec!["y"])],
+                name: "undeclared_init".to_string(),
+                initializer: vec![w],
+                input: vec![value_info("x")],
+                output: vec![value_info("y")],
+                value_info: vec![],
+                sparse_initializer: vec![],
+            }),
+            ..Default::default()
+        };
+        let m = OnnxModel::from_bytes(&proto::encode_model(&model)).expect("from_bytes 成功");
+        assert_eq!(m.input_names(), ["x"], "ir_version={ir_version}");
+
+        let run = |extra: Option<(&str, [f32; 2])>| {
+            let mut feeds: HashMap<String, OnnxValue> = HashMap::new();
+            feeds.insert("x".to_string(), t2([1.0, -1.0]));
+            if let Some((name, v)) = extra {
+                feeds.insert(name.to_string(), t2(v));
+            }
+            m.run(feeds)
+        };
+        let y = |r: HashMap<String, OnnxValue>| f32s(&r["y"]);
+
+        assert_eq!(y(run(None).expect("x だけで成功")), [11.0, 19.0]);
+        assert_eq!(
+            y(run(Some(("w", [100.0, 200.0]))).expect("w の上書きで成功")),
+            [101.0, 199.0],
+            "ir_version={ir_version}: 上書き値が使われる"
+        );
+        assert_eq!(
+            y(run(None).expect("再実行で成功")),
+            [11.0, 19.0],
+            "ir_version={ir_version}: 上書きは次の run に残らない"
+        );
+        let err = run(Some(("nope", [0.0, 0.0]))).expect_err("未知の feed は失敗");
+        assert!(
+            matches!(err, OnnxError::UnknownFeed { .. }),
+            "ir_version={ir_version}: {err:?}"
+        );
+    }
+}
