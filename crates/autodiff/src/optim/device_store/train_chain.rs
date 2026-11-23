@@ -27,7 +27,13 @@
 //!   `Activation::None`**。ReLU のない中間 Linear では勾配が転置格納のまま dW に渡り、
 //!   Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit 一致を
 //!   保証できない）ため
-//! - 損失は MSE の mean 固定。SGD のみ（`step()` と同じ前提条件を通す）
+//! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
+//!   `optim::resident_train_chain` からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
+//!   `upload_class_targets`（フリー関数）が検証して置いた
+//!   クラス添字（f32 符号化）のハンドルに限り、事前検証がクラス数 C と最終層の幅の一致を要求する
+//!   （生の f32 入力は `InvalidArgument`）。CE は Graph capture の対象外（capture の部品は MSE 専用の
+//!   ため、別の損失を再生しないよう `try_captured_train_step` を呼ばない）。SGD のみ
+//!   （`step()` と同じ前提条件を通す）
 //! - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（勾配バッファの
 //!   取りこぼし・weight tying を拒否する）
 //! - バッチが空（`m == 0`）・最終層の出力幅 0（`n == 0`）は `Unsupported`
@@ -91,7 +97,7 @@ use fandhe_ai_tensor_core::{
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use crate::grad::mse_loss_scale;
+use crate::grad::{cross_entropy_loss_scale, mse_loss_scale};
 use crate::optim::resident_input::{ResidentInput, TrainStepLoss};
 use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
@@ -124,7 +130,37 @@ const PART_MSE: usize = 1;
 const PART_MSE_BWD: usize = 2;
 const PART_MASK: usize = 3;
 const PART_LHS: usize = 4;
-const N_PARTS: usize = 5;
+/// CrossEntropy 部品（#4363）。`PART_MSE` を流用しない（能力のラッチは部品ごと・バックエンドごと）。
+const PART_CE: usize = 5;
+const PART_CE_BWD: usize = 6;
+const N_PARTS: usize = 7;
+
+/// チェーンの損失種別（内部）。公開入口は MSE 固定の `train_step_device_chain` で、CE は内部入口
+/// `optim::resident_train_chain`（[`ResidentChainLoss`]）からだけ選べる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainLoss {
+    Mse,
+    CrossEntropy,
+}
+
+/// 内部入口 `optim::resident_train_chain` が受ける損失種別（イシュー #4363）。CrossEntropy は mean 固定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResidentChainLoss {
+    /// 平均二乗誤差（mean）。y は `[m, n_last]` の常駐入力。
+    Mse,
+    /// CrossEntropy（mean）。y は `upload_class_targets` が置いた `[m]` のクラス添字ハンドル。
+    CrossEntropyMean,
+}
+
+impl From<ResidentChainLoss> for ChainLoss {
+    fn from(l: ResidentChainLoss) -> Self {
+        match l {
+            ResidentChainLoss::Mse => ChainLoss::Mse,
+            ResidentChainLoss::CrossEntropyMean => ChainLoss::CrossEntropy,
+        }
+    }
+}
 
 /// 部品ごとの `_into_tracked` 対応状況（バックエンド固有。一度確定したら変わらない）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -328,9 +364,24 @@ impl DeviceParamStore {
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
     ) -> Result<TrainStepLoss, BackendError> {
+        self.train_step_device_chain_loss(tape, x, y, steps, config, ChainLoss::Mse)
+    }
+
+    /// [`Self::train_step_device_chain`] の損失種別付き本体（待機・再試行ループを含む）。MSE の公開入口と
+    /// 内部入口 `optim::resident_train_chain`（CE。#4363）が共有する。`pub(crate)` で、
+    /// `DeviceParamStore` の公開面は増やさない。
+    pub(crate) fn train_step_device_chain_loss<'t>(
+        &mut self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        steps: &[ChainStep<'_, 't>],
+        config: &SgdConfig,
+        loss_kind: ChainLoss,
+    ) -> Result<TrainStepLoss, BackendError> {
         let deadline = std::time::Instant::now() + TRAIN_CAPTURE_WAIT_TIMEOUT;
         loop {
-            match self.train_step_device_chain_once(tape, x, y, steps, config) {
+            match self.train_step_device_chain_once(tape, x, y, steps, config, loss_kind) {
                 Err(BackendError::DeviceContextCaptureInProgress { ordinal })
                     if !self.poisoned.load(Ordering::SeqCst) =>
                 {
@@ -353,8 +404,9 @@ impl DeviceParamStore {
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
+        loss_kind: ChainLoss,
     ) -> Result<TrainStepLoss, BackendError> {
-        let layers = self.precheck_train_chain(tape, x, y, steps, config)?;
+        let layers = self.precheck_train_chain(tape, x, y, steps, config, loss_kind)?;
         // groups ありはチェーン非対応。最初の確保・書き込み・capture 試行より前に
         // `Unsupported` を返し、facade の第 2 段が Tape 経路へ全体フォールバックして
         // そこで group が効く（イシュー #3837・設計 §19.5。共有の precheck には置かない:
@@ -375,9 +427,15 @@ impl DeviceParamStore {
             )
         })?;
         let m = x.shape()[0];
-        let n_last = y.shape()[1];
-        // 式は Tape 経路（`grad.rs` の `Op::MseLoss` VJP）と同じ関数を共有する（二重に書かない）。
-        let scale = mse_loss_scale(1.0, m * n_last, Reduction::Mean);
+        // 式は Tape 経路（`grad.rs` の `Op::MseLoss`／`Op::CrossEntropyLoss` の VJP）と同じ関数を
+        // 共有する（二重に書かない）。CE の mean の分母は `m`（`m × C` ではない）。
+        let scale = match loss_kind {
+            ChainLoss::Mse => {
+                let n_last = y.shape().get(1).copied().unwrap_or(0);
+                mse_loss_scale(1.0, m * n_last, Reduction::Mean)
+            }
+            ChainLoss::CrossEntropy => cross_entropy_loss_scale(1.0, m, Reduction::Mean),
+        };
 
         // 勾配バッファを先に確保し、そのあとで velocity を確定する。この呼び出しで新規確保した
         // velocity は、poison せず戻る失敗経路（velocity 自身・勾配バッファの確保失敗を含む）で
@@ -418,16 +476,22 @@ impl DeviceParamStore {
         // opt-in の一括再生機構（CUDA Graph。イシュー #3260）。バックエンドが `Ok(None)` を返す
         // （既定・不適用・capture 失敗の抑止）か、適用条件を満たさなければ、以降の既存チェーンへ進む。
         let steady = !grad_is_new && !velocity_is_new;
-        match self.try_captured_train_step(
-            ops,
-            (x, y),
-            &layers,
-            &key,
-            scale,
-            step_config,
-            &mut grad,
-            steady,
-        ) {
+        // CE は capture の対象外（capture の部品集合は MSE 専用。別の損失を再生しない。#4363）。
+        let captured = if loss_kind == ChainLoss::Mse {
+            self.try_captured_train_step(
+                ops,
+                (x, y),
+                &layers,
+                &key,
+                scale,
+                step_config,
+                &mut grad,
+                steady,
+            )
+        } else {
+            Ok(false)
+        };
+        match captured {
             Ok(false) => {}
             Ok(true) => {
                 self.train_chain_grad = Some(grad);
@@ -477,7 +541,15 @@ impl DeviceParamStore {
             self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         }
         let mut scratch = ChainScratch::with_reuse(reuse_bufs, reuse_loss, self.train_chain_caps);
-        let encoded = self.encode_train_chain(ops, (x, y), &layers, &mut grad, scale, &mut scratch);
+        let encoded = self.encode_train_chain(
+            ops,
+            (x, y),
+            &layers,
+            &mut grad,
+            scale,
+            loss_kind,
+            &mut scratch,
+        );
         self.train_chain_caps = scratch.caps;
         self.train_chain_grad = Some(grad);
         if let Err((e, written)) = encoded {
@@ -681,7 +753,7 @@ impl DeviceParamStore {
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
     ) -> Result<(), BackendError> {
-        self.precheck_train_chain(tape, x, y, steps, config)
+        self.precheck_train_chain(tape, x, y, steps, config, ChainLoss::Mse)
             .map(|_| ())
     }
 
@@ -833,6 +905,7 @@ impl DeviceParamStore {
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
+        loss_kind: ChainLoss,
     ) -> Result<Vec<ChainLayer>, BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
@@ -871,7 +944,7 @@ impl DeviceParamStore {
                  momentum settings"
             )));
         }
-        self.plan_train_chain(tape, x, y, steps)
+        self.plan_train_chain(tape, x, y, steps, loss_kind)
     }
 
     /// encode より前の事前検証。`self` を変更しない。
@@ -881,6 +954,7 @@ impl DeviceParamStore {
         x: &ResidentInput,
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
+        loss_kind: ChainLoss,
     ) -> Result<Vec<ChainLayer>, BackendError> {
         if steps.is_empty() {
             return Err(invalid("steps must not be empty".to_string()));
@@ -984,13 +1058,45 @@ impl DeviceParamStore {
             ));
         }
         let n_last = prev_n.unwrap_or(0);
-        if ys != [xs[0], n_last] {
-            return Err(BackendError::ShapeMismatch(
-                fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                    lhs: ys.to_vec(),
-                    rhs: vec![xs[0], n_last],
-                },
-            ));
+        match loss_kind {
+            ChainLoss::Mse => {
+                if ys != [xs[0], n_last] {
+                    return Err(BackendError::ShapeMismatch(
+                        fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                            lhs: ys.to_vec(),
+                            rhs: vec![xs[0], n_last],
+                        },
+                    ));
+                }
+            }
+            ChainLoss::CrossEntropy => {
+                // y は検証済みのクラス target（`[m]`）。形状 → 検証済みハンドルかつ C == 最終層の幅
+                // の順に確かめる（生の f32 入力・C 違いは部品へ届く前に拒否する。A03/A08）。
+                if ys != [xs[0]] {
+                    return Err(BackendError::ShapeMismatch(
+                        fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                            lhs: ys.to_vec(),
+                            rhs: vec![xs[0]],
+                        },
+                    ));
+                }
+                match y.class_targets() {
+                    Some(c) if c == n_last => {}
+                    Some(c) => {
+                        return Err(invalid(format!(
+                            "class targets were validated for {c} classes but the final layer \
+                             outputs {n_last}"
+                        )));
+                    }
+                    None => {
+                        return Err(invalid(
+                            "CrossEntropy needs class targets uploaded by upload_class_targets \
+                             (a raw resident input is not accepted)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
         }
         if xs[0] == 0 {
             return Err(BackendError::Unsupported(
@@ -1021,6 +1127,7 @@ impl DeviceParamStore {
         layers: &[ChainLayer],
         grad: &mut DeviceBuffer<f32>,
         scale: f32,
+        loss_kind: ChainLoss,
         scratch: &mut ChainScratch,
     ) -> Result<(), EncodeFailure> {
         let (x, y) = io;
@@ -1061,28 +1168,58 @@ impl DeviceParamStore {
 
         let pred = &scratch.outs[n_layers - 1];
         let reuse_loss = scratch.reuse.loss.take();
+        let (loss_part, bwd_part) = match loss_kind {
+            ChainLoss::Mse => (PART_MSE, PART_MSE_BWD),
+            ChainLoss::CrossEntropy => (PART_CE, PART_CE_BWD),
+        };
         scratch.loss = Some(
             produce_part(
-                PART_MSE,
+                loss_part,
                 &mut scratch.caps,
                 reuse_loss,
                 &mut scratch.hold,
-                &mut |o| {
-                    ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
+                &mut |o| match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
+                    }
+                    ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_device_into_tracked(pred, y_buf, o, token)
+                    }
                 },
-                &mut || ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token),
+                &mut || match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token)
+                    }
+                    ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_device_tracked(pred, y_buf, token)
+                    }
+                },
             )
             .map_err(|e| (e, written))?,
         );
         let reuse_dpred = scratch.reuse.dpred.take();
         scratch.dpred = Some(
             produce_part(
-                PART_MSE_BWD,
+                bwd_part,
                 &mut scratch.caps,
                 reuse_dpred,
                 &mut scratch.hold,
-                &mut |o| ops.mse_loss_backward_device_into_tracked(pred, y_buf, scale, o, token),
-                &mut || ops.mse_loss_backward_device_tracked(pred, y_buf, scale, token),
+                &mut |o| match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_backward_device_into_tracked(pred, y_buf, scale, o, token)
+                    }
+                    ChainLoss::CrossEntropy => ops.cross_entropy_loss_backward_device_into_tracked(
+                        pred, y_buf, scale, o, token,
+                    ),
+                },
+                &mut || match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_backward_device_tracked(pred, y_buf, scale, token)
+                    }
+                    ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_backward_device_tracked(pred, y_buf, scale, token)
+                    }
+                },
             )
             .map_err(|e| (e, written))?,
         );
@@ -1207,6 +1344,94 @@ impl DeviceParamStore {
         Ok(())
     }
 }
+/// 内部入口 `optim::resident_train_chain::train_step_device_chain_with_loss` の本体（イシュー #4363）。
+/// [`DeviceParamStore::train_step_device_chain`]（MSE 固定の公開入口）と同じループを、損失種別つきで
+/// 呼ぶ。`DeviceParamStore` の inherent `pub fn` にせず、facade が再エクスポートしないモジュールの
+/// フリー関数にしている（`optim::resident_param_groups` と同じ前例。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §17 項目 1）。
+pub fn train_step_device_chain_with_loss<'t>(
+    store: &mut DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    config: &SgdConfig,
+    loss: ResidentChainLoss,
+) -> Result<TrainStepLoss, BackendError> {
+    store.train_step_device_chain_loss(tape, x, y, steps, config, loss.into())
+}
+
+/// クラス添字 `Tensor<i32>`（shape `[m]`）を検証し、f32 に符号化して **1 回だけ** H2D する
+/// （イシュー #4363。決定記録 `docs/compat-gpu-fit-entry-decision.md` §4 E5・§9）。
+/// 戻りのハンドルは `num_classes`（logits の class 軸の長さ。`Var::cross_entropy_loss` の
+/// `logits_shape[class_dim]` と同じ値。呼び出し側が最終 Linear の出力幅から渡す）を覚え、チェーンの
+/// 事前検証が最終層の幅との一致を強制する。
+///
+/// # 判定順（H2D より前にすべて済ませる）
+/// 1. rank 1（不一致は `Shape`）
+/// 2. 既存のクラス範囲検証（`check_class_targets_in_range`。範囲外は E5 ではなく従来の
+///    `InvalidArgument` のまま返す）
+/// 3. E5: 有効な添字が 2^24 を超えるとき（f32 で厳密に表せない）だけ
+///    `AutodiffError::Backend(BackendError::Unsupported)`。このとき H2D は起きない
+/// 4. 符号化（`t as f32`）して upload
+pub fn upload_class_targets(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    targets: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_classes: usize,
+) -> Result<ResidentInput, crate::AutodiffError> {
+    use crate::AutodiffError;
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    if targets.shape().len() != 1 {
+        return Err(AutodiffError::Shape(
+            fandhe_ai_tensor_core::ShapeError::RankMismatch {
+                expected: 1,
+                actual: targets.shape().len(),
+            },
+        ));
+    }
+    crate::var::check_class_targets_in_range(targets, num_classes)?;
+    // f32 で厳密に表せる整数の上限（2^24）。範囲検証済みなので `t >= 0`。
+    const F32_EXACT_MAX: i64 = 1 << 24;
+    let values = crate::eval::dense_vec_i32(targets);
+    if let Some(t) = values.iter().find(|&&t| i64::from(t) > F32_EXACT_MAX) {
+        return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+            "upload_class_targets: class index {t} exceeds 2^24 and cannot be encoded exactly \
+             as f32"
+        ))));
+    }
+    let mem = tape.ops().memory_ops().ok_or_else(|| {
+        AutodiffError::Backend(BackendError::Unsupported(
+            "upload_class_targets: backend does not implement MemoryOps".to_string(),
+        ))
+    })?;
+    let encoded: Vec<f32> = values.iter().map(|&t| t as f32).collect();
+    let host = fandhe_ai_tensor_core::Tensor::new(encoded, targets.shape())?;
+    let buf = mem.upload(&host)?;
+    Ok(ResidentInput::new_class_targets(
+        buf,
+        store.store_id,
+        store.device,
+        num_classes,
+    ))
+}
+
+/// [`train_step_device_chain_with_loss`] の事前検証だけ（副作用なし）。
+pub fn validate_train_step_device_chain_with_loss<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    config: &SgdConfig,
+    loss: ResidentChainLoss,
+) -> Result<(), BackendError> {
+    store
+        .precheck_train_chain(tape, x, y, steps, config, loss.into())
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     //! 記録型モックによる CI テスト（イシュー #3251）。数値は検証しない（Metal 実機の bit 一致は
@@ -1224,6 +1449,9 @@ mod tests {
         forward: AtomicUsize,
         mse: AtomicUsize,
         mse_bwd: AtomicUsize,
+        /// CrossEntropy 部品の呼び出し回数（イシュー #4363）。
+        ce: AtomicUsize,
+        ce_bwd: AtomicUsize,
         dw: AtomicUsize,
         lhs: AtomicUsize,
         mask: AtomicUsize,
@@ -1309,6 +1537,8 @@ mod tests {
         SyncUnsupported,
         /// `synchronize_device` が実行時エラー。
         SyncFails,
+        /// CrossEntropy forward が `Unsupported`（どの書き込みよりも前。#4363）。
+        CeUnsupported,
     }
 
     struct Rec {
@@ -1525,6 +1755,49 @@ mod tests {
             self.note(t);
             Ok(buf(p.shape(), 1.0))
         }
+        fn cross_entropy_loss_device_tracked(
+            &self,
+            _l: &DeviceBuffer<f32>,
+            _t: &DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.ce.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::CeUnsupported {
+                return Err(BackendError::Unsupported("mock ce".into()));
+            }
+            Ok(buf(&[], 0.5))
+        }
+        fn cross_entropy_loss_backward_device_tracked(
+            &self,
+            l: &DeviceBuffer<f32>,
+            _t: &DeviceBuffer<f32>,
+            _s: f32,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.ce_bwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            Ok(buf(l.shape(), 1.0))
+        }
+        fn cross_entropy_loss_device_into_tracked(
+            &self,
+            _l: &DeviceBuffer<f32>,
+            _t: &DeviceBuffer<f32>,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.run_into_part(t)
+        }
+        fn cross_entropy_loss_backward_device_into_tracked(
+            &self,
+            _l: &DeviceBuffer<f32>,
+            _t: &DeviceBuffer<f32>,
+            _s: f32,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.run_into_part(t)
+        }
         fn gemm_fp32_strict_into_device_tracked(
             &self,
             _a: DeviceBufferView<'_>,
@@ -1721,7 +1994,41 @@ mod tests {
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
-        store.train_step_device_chain_once(tape, x, y, &steps, config)
+        store.train_step_device_chain_once(tape, x, y, &steps, config, ChainLoss::Mse)
+    }
+
+    fn run_ce_with(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        train_step_device_chain_with_loss(
+            store,
+            tape,
+            x,
+            y,
+            &steps,
+            config,
+            ResidentChainLoss::CrossEntropyMean,
+        )
+    }
+
+    fn class_targets(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        classes: usize,
+    ) -> Result<ResidentInput, crate::AutodiffError> {
+        let t =
+            Tensor::<i32>::new((0..M as i32).map(|i| i % classes as i32).collect(), &[M]).unwrap();
+        upload_class_targets(store, tape, &t, classes)
     }
 
     fn run(
@@ -2009,8 +2316,8 @@ mod tests {
         // 初回 step: 確保版で作り、能力判定のため `_into` を 1 回ずつ試す。
         let l1 = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
         assert_eq!(count(&c.forward), 3);
-        // 能力判定は部品ごとに 1 回（5 部品）。
-        assert_eq!(count(&c.into_ok), N_PARTS);
+        // 能力判定は部品ごとに 1 回（MSE チェーンが使う 5 部品。CE の 2 部品は #4363 で別番号）。
+        assert_eq!(count(&c.into_ok), 5);
         let (fwd, mse, bwd, lhs, mask) = (
             count(&c.forward),
             count(&c.mse),
@@ -2474,5 +2781,118 @@ mod tests {
             .set(BackendError::KernelLaunchFailed("late".into()));
         let err = store.read_train_step_loss(&tape, &loss).unwrap_err();
         assert!(matches!(err, BackendError::StorePoisoned), "{err:?}");
+    }
+
+    // ---- イシュー #4363: CrossEntropy ----
+
+    #[test]
+    fn ce_chain_issues_ce_parts_only_and_reads_loss_with_one_download() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        let downloads_before = count(&c.download);
+        let uploads_before = count(&c.upload);
+        let loss = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.download), downloads_before);
+        assert_eq!(count(&c.upload), uploads_before);
+        assert_eq!((count(&c.ce), count(&c.ce_bwd)), (1, 1));
+        assert_eq!((count(&c.mse), count(&c.mse_bwd)), (0, 0));
+        assert_eq!((count(&c.forward), count(&c.dw), count(&c.sgd)), (3, 3, 1));
+        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), 0.5);
+        assert_eq!(count(&c.download), downloads_before + 1);
+    }
+
+    #[test]
+    fn ce_unsupported_before_any_write_does_not_poison_or_change_state() {
+        let (tape, mut store, c) = setup(Fault::CeUnsupported);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        let steps_before = store.step_count;
+        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.9));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_eq!(count(&c.dw), 0, "CE は最初の dW より前");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.step_count, steps_before);
+        assert!(!store.sgd_used);
+        assert!(store.velocity.is_none());
+    }
+
+    #[test]
+    fn ce_rejects_raw_input_or_class_count_mismatch_before_encode() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        // 生の f32 入力（形状は [M] でも検証を経ていない）。
+        let raw = store.upload_resident_input(&tape, &t(&[M])).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x, &raw, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // C が最終層の幅と違う。
+        let wrong_c = class_targets(&tape, &store, D_OUT + 1).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x, &wrong_c, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // MSE 形状の y は形状不一致。
+        let y2 = store.upload_resident_input(&tape, &t(&[M, D_OUT])).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x, &y2, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        assert_eq!(count(&c.forward), 0, "encode に到達しない");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        // クラス target は MSE 入口へ渡しても形状不一致で拒否される。
+        let good = class_targets(&tape, &store, D_OUT).unwrap();
+        let r = run_with(&tape, &mut store, &x, &good, &ACTS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn ce_never_tries_capture_even_when_replay_is_available() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        for _ in 0..3 {
+            run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.cap_calls), 0);
+        assert_eq!((count(&c.ce), count(&c.ce_bwd), count(&c.sgd)), (1, 1, 3));
+        assert_eq!(count(&c.mse), 0);
+    }
+
+    #[test]
+    fn upload_class_targets_checks_range_before_e5_and_skips_h2d_on_error() {
+        let (tape, store, c) = setup(Fault::None);
+        let up = |vals: Vec<i32>, classes: usize| {
+            let n = vals.len();
+            let tg = Tensor::<i32>::new(vals, &[n]).unwrap();
+            upload_class_targets(&store, &tape, &tg, classes)
+        };
+        let before = count(&c.upload);
+        // 範囲外（負・t == C）は既存の InvalidArgument で、E5 では置き換えない。
+        for (vals, classes) in [(vec![-1], 4), (vec![4], 4), (vec![(1 << 24) + 1], 1 << 24)] {
+            let r = up(vals, classes);
+            assert!(
+                matches!(r, Err(crate::AutodiffError::InvalidArgument(_))),
+                "{r:?}"
+            );
+        }
+        // 範囲内でも 2^24 を超える添字は E5（Unsupported）。
+        let r = up(vec![(1 << 24) + 1], (1 << 24) + 2);
+        assert!(
+            matches!(
+                r,
+                Err(crate::AutodiffError::Backend(BackendError::Unsupported(_)))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(count(&c.upload), before, "エラーでは H2D しない");
+        // ちょうど 2^24 は通り、upload は 1 回。
+        let ok = up(vec![1 << 24, 0], (1 << 24) + 1).unwrap();
+        assert_eq!(count(&c.upload), before + 1);
+        assert_eq!(ok.shape(), [2]);
+        assert_eq!(ok.class_targets(), Some((1 << 24) + 1));
+        // rank 2 は拒否。
+        let t2 = Tensor::<i32>::new(vec![0, 1], &[1, 2]).unwrap();
+        assert!(matches!(
+            upload_class_targets(&store, &tape, &t2, 4),
+            Err(crate::AutodiffError::Shape(_))
+        ));
+        assert_eq!(count(&c.upload), before + 1);
     }
 }
