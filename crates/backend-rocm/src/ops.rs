@@ -1840,7 +1840,7 @@ mod tests {
                     o.cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token),
                     Err(BackendError::Unsupported(_))
                 ));
-                let mut out = cpu_buf(vec![7.0], &[1]);
+                let mut out = cpu_buf(vec![7.0], &[]);
                 assert!(matches!(
                     o.cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token),
                     Err(BackendError::Unsupported(_))
@@ -1854,6 +1854,14 @@ mod tests {
                 ));
                 let kept = CpuBackendOps.memory_ops().unwrap().download(&out).unwrap();
                 assert_eq!(kept.as_slice().unwrap()[0].to_bits(), 7.0f32.to_bits());
+                let kept_dl = CpuBackendOps.memory_ops().unwrap().download(&dl).unwrap();
+                assert!(
+                    kept_dl
+                        .as_slice()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v.to_bits() == 7.0f32.to_bits())
+                );
                 assert!(!token.is_set());
                 assert!(matches!(
                     o.mse_loss_device_tracked(

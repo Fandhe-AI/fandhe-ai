@@ -6,9 +6,9 @@
 //! autodiff のモックテスト（`ce_unsupported_before_any_write_does_not_poison_or_change_state` ほか）が
 //! 固定済み。ROCm の CE は未実測で、parity の結果ではない。
 
-use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::optim::DeviceParamStore;
 use fandhe_ai_autodiff::optim::resident_train_chain::upload_class_targets;
+use fandhe_ai_autodiff::{AutodiffError, Tape};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_rocm::{GfxTarget, RocmBackendOps};
 use fandhe_ai_tensor_core::{BackendError, Tensor};
@@ -40,10 +40,8 @@ fn mismatched_tape_is_device_mismatch_not_silent_cpu() {
     let targets = Tensor::new(vec![0i32, 2], &[2]).unwrap();
     assert!(upload_class_targets(&store, &cpu, &targets, 3, 2).is_ok());
     match upload_class_targets(&store, &rocm_tape(), &targets, 3, 2) {
-        Err(e) => assert!(
-            format!("{e:?}").contains("DeviceMismatch"),
-            "DeviceMismatch を期待: {e:?}"
-        ),
+        Err(AutodiffError::Backend(BackendError::DeviceMismatch)) => {}
+        Err(e) => panic!("DeviceMismatch を期待: {e:?}"),
         Ok(_) => panic!("DeviceMismatch を期待"),
     }
 }

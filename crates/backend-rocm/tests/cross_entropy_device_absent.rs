@@ -37,7 +37,7 @@ fn four_hooks_are_unsupported_not_device_unavailable() {
         ops.cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token),
         Err(BackendError::Unsupported(_))
     ));
-    let mut out = cpu_buffer(vec![0.0], &[1]);
+    let mut out = cpu_buffer(vec![0.0], &[]);
     assert!(matches!(
         ops.cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token),
         Err(BackendError::Unsupported(_))
@@ -61,6 +61,13 @@ fn cpu_control_succeeds_with_same_inputs() {
     assert!(
         CpuBackendOps
             .cross_entropy_loss_device_tracked(&logits, &targets, &token)
+            .is_ok()
+    );
+    // 書き込み版も契約形状 [] の出力で CPU では成功する（形状取り違えによる見かけの pass を防ぐ）。
+    let mut out = cpu_buffer(vec![0.0], &[]);
+    assert!(
+        CpuBackendOps
+            .cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token)
             .is_ok()
     );
 }
