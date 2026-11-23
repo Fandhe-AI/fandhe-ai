@@ -335,12 +335,12 @@ fn judge_pow(
     rep: &PowReplay,
 ) -> Result<f64, AutodiffError> {
     match *rep {
-        PowReplay::Above { cur, .. } => Err(reject_pow(
+        PowReplay::Above { cur, done } => Err(reject_pow(
             who,
             name,
             step_count,
             restored,
-            &format!("above the running product {cur:e}"),
+            &format!("above the running product {cur:e} after {done} steps"),
         )),
         PowReplay::Reached { cur, cut: false } => {
             if restored.to_bits() == cur.to_bits() {
