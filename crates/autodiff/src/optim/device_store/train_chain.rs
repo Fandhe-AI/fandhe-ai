@@ -1729,6 +1729,9 @@ mod tests {
         /// 設定されていれば、次の `download` 中（読み出しの最中）にこのセルへ失敗を立てる
         /// （download 後の失敗トークン再検査の検証用。#4368）。
         late_token: Mutex<Option<DispatchFailureCell>>,
+        /// 設定されていれば、次の `upload` 中にこのセルへ失敗を立てる（復元中の失敗トークン再検査の
+        /// 検証用。#4368）。
+        upload_token: Mutex<Option<DispatchFailureCell>>,
     }
 
     // スコープ取得は既定（0）で常に成功する。
@@ -1860,6 +1863,9 @@ mod tests {
         }
         fn upload(&self, t: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.upload.fetch_add(1, Ordering::SeqCst);
+            if let Some(cell) = self.c.upload_token.lock().unwrap().take() {
+                cell.set(BackendError::KernelLaunchFailed("late in upload".into()));
+            }
             let d = t.contiguous().as_slice().unwrap_or(&[]).to_vec();
             let h: Box<dyn BufferHandle> = Box::new(H(std::cell::RefCell::new(d)));
             Ok(DeviceBuffer::new(Device::Cpu, t.shape().to_vec(), h))
@@ -3505,6 +3511,57 @@ mod tests {
         assert_eq!(count(&c.alloc), after_first, "定常状態の確保は 0");
         assert!(store.velocity.is_none());
     }
+    /// `import_adam_state` は 2 回の upload の最中に失敗トークンが立つと、確定の直前の再検査で
+    /// `StorePoisoned` を返し、store（`adam_state`・`adam_m`・`adam_v`・`step_count`）を変えない。
+    #[test]
+    fn import_rechecks_the_failure_token_before_committing() {
+        use crate::nn::optim::state_dict::{
+            BETA1_POW_T_KEY, BETA2_POW_T_KEY, FORMAT_VERSION, NUM_SLOTS_KEY, STEP_COUNT_KEY,
+            encode_f64_tensor, encode_u16x4_tensor, marker_key, slot_key,
+        };
+        use crate::optim::resident_train_chain::import_adam_state;
+        let (tape, mut store, c) = setup(Fault::None);
+        let mut st = std::collections::HashMap::new();
+        st.insert(
+            marker_key("adam"),
+            Tensor::new(vec![FORMAT_VERSION], &[1]).unwrap(),
+        );
+        st.insert(STEP_COUNT_KEY.to_string(), encode_u16x4_tensor(1).unwrap());
+        let n = store.layout.len();
+        st.insert(
+            NUM_SLOTS_KEY.to_string(),
+            encode_u16x4_tensor(n as u64).unwrap(),
+        );
+        let hp = AdamConfig::default();
+        st.insert(
+            BETA1_POW_T_KEY.to_string(),
+            encode_f64_tensor(hp.beta1 as f64).unwrap(),
+        );
+        st.insert(
+            BETA2_POW_T_KEY.to_string(),
+            encode_f64_tensor(hp.beta2 as f64).unwrap(),
+        );
+        for (i, l) in store.layout.iter().enumerate() {
+            let zeros = Tensor::new(vec![0.0f32; l.numel], &l.shape).unwrap();
+            st.insert(slot_key(i, "m"), zeros.clone());
+            st.insert(slot_key(i, "v"), zeros);
+        }
+        let opt = ResidentChainOptimizer::Adam(hp);
+        // upload の最中に失敗トークンが立つ。
+        *c.upload_token.lock().unwrap() = Some(store.failure_token.clone());
+        let err = import_adam_state(&mut store, &tape, &opt, &st).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::AutodiffError::Backend(BackendError::StorePoisoned)
+            ),
+            "{err:?}"
+        );
+        assert!(store.adam_state.is_none());
+        assert!(store.adam_m.is_none() && store.adam_v.is_none());
+        assert_eq!(store.step_count, 0);
+    }
+
     /// 書き出しは download 後に失敗トークンを再検査し、セット済みなら poison して `StorePoisoned`
     /// （A08）。未 step は `Ok(None)`、poison 済みは先に拒否する。
     #[test]

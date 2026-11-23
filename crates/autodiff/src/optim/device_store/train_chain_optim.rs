@@ -156,11 +156,18 @@ fn map_backend_invalid(e: BackendError) -> AutodiffError {
     }
 }
 
-/// `beta*_pow_t` の逐次再現の上限回数（2^26。release で数十 ms 程度の有界な検証時間）。
+/// `beta*_pow_t` の逐次再現で、少なくとも再現する回数（2^26。これ以降は `cur < POW_NEGLIGIBLE` になるまで続ける）。
 const POW_REPLAY_LIMIT: u64 = 1 << 26;
 
-/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査し、**確定値**を返す（上限は
-/// [`POW_REPLAY_LIMIT`]）。本体は [`check_beta_pow_t_with_limit`]。
+/// 更新に影響しない大きさ（2^-54）。更新係数は `bias_correction = 1.0 - pow`（f64。
+/// `DeviceParamStore::next_adam_state`）だけを通して `pow` に依存する。`pow < 2^-54` なら `1.0 - pow`
+/// は厳密に `1.0` に丸まる（`1.0` の直下の隣接値との中点は `1 - 2^-54`、`1.0` との距離が半 ulp
+/// `2^-54` 未満。`pow == 2^-54` でも tie は偶数丸めで `1.0`）。逐次積は単調非増加なので以後の全 step でも
+/// `1.0` のままで、`pow < 2^-54` の領域の値の違いは再開後の更新を変えない。
+const POW_NEGLIGIBLE: f64 = 1.0 / 18_014_398_509_481_984.0; // 2^-54
+
+/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査し、**確定値**を返す
+/// （[`POW_REPLAY_LIMIT`]・[`POW_NEGLIGIBLE`]）。本体は [`check_beta_pow_t_with_limit`]。
 fn check_beta_pow_t(
     who: &str,
     name: &str,
@@ -168,24 +175,33 @@ fn check_beta_pow_t(
     step_count: u64,
     restored: f64,
 ) -> Result<f64, AutodiffError> {
-    check_beta_pow_t_with_limit(who, name, beta, step_count, restored, POW_REPLAY_LIMIT)
+    check_beta_pow_t_with_limit(
+        who,
+        name,
+        beta,
+        step_count,
+        restored,
+        (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
+    )
 }
 
 /// `beta*_pow_t` の整合検査の本体。ホスト `Adam`／`AdamW` と共有する更新（`pow_t *= beta as f64`。
-/// `next_adam_state`）を `1.0` から `step_count` 回、上限 `limit` つきでそのまま再現して検査し、
-/// 受理した場合は store へ取り込む**確定値**を返す。
+/// `next_adam_state`）を `1.0` から `step_count` 回までそのまま再現して検査し、受理した場合は store へ
+/// 取り込む**確定値**を返す。`limit = (min_replay, negligible)` はテストから差し替えられる。
 /// - `step_count == 0` は `1.0`（bit 一致）
 /// - `beta == ±0.0`（`step_count >= 1`）: 累乗は `±0.0` で、bias correction は `1 - (±0.0) == 1.0` なので
 ///   ゼロの符号は更新値に影響しない。`restored == 0.0`（`+0.0`・`-0.0` のどちらも可。非ゼロ・NaN は
 ///   拒否）なら受理し、復元先の beta と `step_count` から求めた符号のゼロ（閉形式。`-0.0` は奇数回で
 ///   `-0.0`・偶数回で `+0.0`。ホストの逐次積と bit 一致）へ**正規化して返す**
-/// - それ以外は逐次再現し、**`limit` 回以内、または固定点**（`next.to_bits() == cur.to_bits()`）に達した
-///   場合は、**bit 単位の厳密一致**（`to_bits()`。許容誤差なし）を要求する
-/// - **`limit` を超え、固定点も無い場合**: `step_count >= UPPER_CAP`（2^40）なら、1 未満の f32 の beta の
-///   逐次積は必ず終着点 `from_bits(K)`（[`terminal_k`]）に達しているので、それと bit 一致する値だけを受理する。
-///   それ未満なら丸め誤差の数学的上界から導いた**到達可能範囲** `[lo, hi]`（[`reachable_range`]。許容誤差
-///   ではない。下端は終着点以上）に入る値を受理する。範囲は到達可能な値を取りこぼさない向きに広めで、
-///   範囲内の値が必ず到達可能とまでは言えない
+/// - それ以外は逐次再現する。再現は、**`step_count` に達する・固定点（`next.to_bits() == cur.to_bits()`）に
+///   達する・「`min_replay` 回以上 かつ `cur < negligible`」になる**のいずれかで止める。前 2 つで止まったら
+///   **bit 単位の厳密一致**（許容誤差なし）を要求する。再現回数は `step_count` によらず beta だけで決まる
+///   上界を持つ（`cur < 2^-54` に達するまで。f32 の beta < 1 では最大で約 37.4 * 2^24 ≒ 6.3e8 回）。beta は
+///   optimizer の設定（信頼側）で、外部の state は回数を増やせない
+/// - 3 つ目で止まった（`cur` が更新に影響しない領域に入った）場合だけ、残りの回数 `r` について、
+///   `step_count >= UPPER_CAP`（2^40）なら終着点 `from_bits(K)`（[`terminal_k`]）との bit 一致、それ未満なら
+///   丸め誤差の上界から導いた**到達可能範囲**（[`reachable_range`]。許容誤差ではない。下端は `K` 以上）に
+///   入る値を受理する。この領域の値は更新を変えない（[`POW_NEGLIGIBLE`]）ので範囲検査で足りる
 ///
 /// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
 /// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
@@ -196,8 +212,9 @@ fn check_beta_pow_t_with_limit(
     beta: f32,
     step_count: u64,
     restored: f64,
-    limit: u64,
+    limit: (u64, f64),
 ) -> Result<f64, AutodiffError> {
+    let (min_replay, negligible) = limit;
     let beta = f64::from(beta);
     let reject = |expected: &str| {
         invalid(
@@ -228,37 +245,44 @@ fn check_beta_pow_t_with_limit(
         };
     }
     let mut cur = 1.0f64;
-    let mut fixed_point = false;
-    for _ in 0..step_count.min(limit) {
+    let mut done = 0u64;
+    let mut cut = false;
+    while done < step_count {
         let next = cur * beta;
         if next.to_bits() == cur.to_bits() {
-            fixed_point = true;
+            // 固定点。以後は不変なので `step_count` まで届いたのと同じ（厳密一致）。
+            done = step_count;
             break;
         }
         cur = next;
-    }
-    if step_count > limit && !fixed_point {
-        // 上限内に固定点が無い。`cur` は `limit` 回目までの厳密値（bit 単位で再現済み）。
-        if step_count >= UPPER_CAP
-            && let Some(k) = terminal_k(beta)
-        {
-            return if restored.to_bits() == k.to_bits() {
-                Ok(restored)
-            } else {
-                Err(reject(&format!("expected the terminal value {k:e}")))
-            };
+        done += 1;
+        if done >= min_replay && cur < negligible {
+            cut = done < step_count;
+            break;
         }
-        return match reachable_range(beta, cur, step_count - limit) {
-            Some((lo, hi)) if !restored.is_sign_negative() && (lo..=hi).contains(&restored) => {
-                Ok(restored)
-            }
-            _ => Err(reject(&format!("beyond the exact replay range {limit}"))),
+    }
+    if !cut {
+        return if restored.to_bits() == cur.to_bits() {
+            Ok(restored)
+        } else {
+            Err(reject(&format!("expected {cur}")))
         };
     }
-    if restored.to_bits() == cur.to_bits() {
-        Ok(restored)
-    } else {
-        Err(reject(&format!("expected {cur}")))
+    // `cur`（= `S_done`）は更新に影響しない領域。以降の `r` 回は終着点・範囲で検査する。
+    if step_count >= UPPER_CAP
+        && let Some(k) = terminal_k(beta)
+    {
+        return if restored.to_bits() == k.to_bits() {
+            Ok(restored)
+        } else {
+            Err(reject(&format!("expected the terminal value {k:e}")))
+        };
+    }
+    match reachable_range(beta, cur, step_count - done) {
+        Some((lo, hi)) if !restored.is_sign_negative() && (lo..=hi).contains(&restored) => {
+            Ok(restored)
+        }
+        _ => Err(reject("outside the reachable range")),
     }
 }
 
@@ -582,19 +606,23 @@ fn check_state_key_set(
 ///   `beta*_pow_t` と `step_count` の整合 → バッファ長・二次モーメント `v` の符号。**デバイスの確保・転送は
 ///   すべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
-///   `1.0` から再現した値との bit 単位の**厳密一致**（許容誤差なし）を要求する。再現は 2^26 回で打ち切り
-///   （beta1・beta2 で最大 2^27 回の乗算。release の実測で約 0.1 秒）、
-///   固定点（アンダーフロー等で値が変わらなくなる）に達したらその値と一致を要求する。`beta == ±0.0` は
-///   閉形式（`-0.0` は奇数 step で `-0.0`・偶数 step で `+0.0`）。**固定点が無いまま `step_count` が
-///   2^26 を超える state**は bit 厳密には求められないため、上限時点の厳密値と残り回数から f64 乗算の
-///   相対誤差上界で導いた**到達可能範囲**（`reachable_range`。許容誤差ではない）に入る値だけを受理し、
-///   範囲外（`0.0`・真値から外れた値）は `InvalidArgument`。範囲は到達可能な値を取りこぼさない向きに広い
+///   `1.0` から再現し、**bit 単位の厳密一致**（許容誤差なし）を要求する。再現は、`step_count` に達する・
+///   固定点（アンダーフロー等で値が変わらなくなる）に達する・「2^26 回以上 かつ `pow < 2^-54`」になる、の
+///   いずれかで止める。`2^-54` 未満では `1.0 - pow == 1.0` が厳密に成り立つ（以後の全 step でも）ため、
+///   更新に影響しない。再現回数は `step_count` によらず beta だけで決まり（外部の state は増やせない）、
+///   f32 の beta < 1 で最大約 6.3e8 回（beta1・beta2 合計で約 1.26e9 回）。release の実測は 1 未満で最大の
+///   f32 で約 1 秒（通常の beta では数ミリ秒以下）。`beta == ±0.0` は閉形式。更新に影響しない領域に入った
+///   後の残り回数だけは、終着点（`step_count >= 2^40`）または丸め誤差の上界から導いた**到達可能範囲**
+///   （`reachable_range`。許容誤差ではない）で検査し、範囲外は `InvalidArgument`
+///   （この領域では再開後の更新は連続実行と bit 一致するが、取り込んだ `pow` 自体は与えた値のままで、
+///   再度 export した `beta*_pow_t` のビット列が連続実行と一致するとは限らない）
 /// - **二次モーメント `v` の値**: 負の要素（`-inf` を含む）は `InvalidArgument`。`-0.0` は
 ///   `sqrt(-0.0) == -0.0` で無害なため受理する。NaN・`+inf` は、ホスト `load_state_dict` がバッファ値
 ///   （`m`・`v`）を検証せず bit 単位で復元する契約（`nn::optim::state_dict` モジュール doc）に
 ///   合わせて受理する（学習が生んだ値の往復を壊さない。受理後の更新は Tape 経路・ホストと同じ式で
 ///   NaN／`inf` を伝播する）。`m` は符号を問わない。AMSGrad 等の追加状態は `Adam`／`AdamW` に無い
-/// - 検証と 2 回の upload が全部成功してから一括で確定する。失敗時は store 不変
+/// - 検証と 2 回の upload が全部成功し、確定の直前の `check_not_poisoned()`（失敗トークンの再確認）を
+///   通ってから一括で確定する。失敗時は store 不変
 /// - **設定の前提**: state 形式は `lr` 以外のハイパーパラメータ（`beta1`・`beta2`・`eps`・
 ///   `weight_decay`）を持たない。復元先 `optimizer` の設定は元の optimizer と一致させることを
 ///   呼び出し側が保証する。`beta*_pow_t` は `optimizer` の beta に対する `step_count` 回の逐次積と
@@ -754,6 +782,10 @@ pub fn import_adam_state(
     let total = [store.total_numel];
     let m_buf = mem.upload(&Tensor::new(flat_m, &total)?)?;
     let v_buf = mem.upload(&Tensor::new(flat_v, &total)?)?;
+    // 確定の直前に poison・失敗トークンを再確認する。入口の `check_not_poisoned` の後に、tracked な処理
+    // （別スレッドの学習・復元中の upload 等）が `failure_token` を立てうる。立っていれば store を
+    // 変えずに返す（upload 済みのバッファは drop される）。
+    store.check_not_poisoned()?;
 
     store.adam_m = Some(m_buf);
     store.adam_v = Some(v_buf);
@@ -783,8 +815,29 @@ mod tests {
         p
     }
 
+    /// `limit` 回の再現の後は常に範囲検査へ移る設定（`negligible = inf`）。範囲・終着点の検査を小さい
+    /// `limit` で試すために使う。更新に影響しない領域の判定は `check_neg` で別に試す。
     fn check_v(beta: f32, n: u64, restored: f64, limit: u64) -> Result<f64, AutodiffError> {
-        check_beta_pow_t_with_limit("t", "beta1_pow_t", beta, n, restored, limit)
+        check_beta_pow_t_with_limit(
+            "t",
+            "beta1_pow_t",
+            beta,
+            n,
+            restored,
+            (limit, f64::INFINITY),
+        )
+    }
+
+    /// 本番と同じ `negligible = 2^-54` で、`min_replay` だけを小さくした検査。
+    fn check_neg(beta: f32, n: u64, restored: f64, min_replay: u64) -> Result<f64, AutodiffError> {
+        check_beta_pow_t_with_limit(
+            "t",
+            "beta1_pow_t",
+            beta,
+            n,
+            restored,
+            (min_replay, POW_NEGLIGIBLE),
+        )
     }
 
     fn check(beta: f32, n: u64, restored: f64, limit: u64) -> Result<(), AutodiffError> {
@@ -1167,5 +1220,130 @@ mod tests {
         assert!(check(beta, u64::MAX, p_l, limit).is_err());
         assert!(check(beta, u64::MAX, f64::NAN, limit).is_err());
         assert!(check(beta, u64::MAX, f64::INFINITY, limit).is_err());
+    }
+
+    /// `next_adam_state` と同じ式で、`pow1`・`pow2` から `steps` step 分の `(step_size, bias_correction2_sqrt)`
+    /// の bit 列を作る（`lr`・betas は設定）。
+    fn update_coeffs(
+        pow1: f64,
+        pow2: f64,
+        b1: f32,
+        b2: f32,
+        lr: f32,
+        steps: usize,
+    ) -> Vec<(u32, u32)> {
+        let (mut p1, mut p2) = (pow1, pow2);
+        (0..steps)
+            .map(|_| {
+                p1 *= b1 as f64;
+                p2 *= b2 as f64;
+                let bc1 = 1.0 - p1;
+                let bc2 = 1.0 - p2;
+                let step_size = (lr as f64 / bc1) as f32;
+                let bc2_sqrt = bc2.sqrt() as f32;
+                (step_size.to_bits(), bc2_sqrt.to_bits())
+            })
+            .collect()
+    }
+
+    /// (1) 指摘の例（beta1 = 1-2^-24、step_count = 2^26+1）: 本番の定数で、正しい値（約 0.0183156356136428）
+    /// は受理され、`0.018315635613614777`（旧範囲検査が受理した値）は拒否される。逐次積が 2^26 回を超えても
+    /// `cur >= 2^-54` の間は厳密一致を要求する。
+    #[test]
+    fn production_constants_reject_the_range_accepted_value_near_two_pow_26() {
+        let beta = f32::from_bits(1.0f32.to_bits() - 1);
+        let n = (1u64 << 26) + 1;
+        let exact = host_pow(beta, n);
+        assert!((exact - 0.018_315_635_613_64).abs() < 1e-12, "{exact}");
+        let got = check_beta_pow_t("t", "beta1_pow_t", beta, n, exact).unwrap();
+        assert_eq!(got.to_bits(), exact.to_bits());
+        let wrong = 0.018_315_635_613_614_777f64;
+        assert_ne!(wrong.to_bits(), exact.to_bits());
+        assert!(check_beta_pow_t("t", "beta1_pow_t", beta, n, wrong).is_err());
+        // 受理されれば `bias_correction1 = 1 - pow` が連続実行と食い違う（更新に影響する領域）。
+        assert_ne!(1.0 - wrong * beta as f64, 1.0 - exact * beta as f64);
+    }
+
+    /// (2) `cur >= 2^-54` の領域では、再現回数 `min_replay` を超えても 1 ulp 差が全て拒否され、
+    /// 正しい値は受理される（範囲検査へ移らない）。
+    #[test]
+    fn above_the_negligible_threshold_every_ulp_difference_is_rejected() {
+        for (beta, min_replay, n) in [
+            (0.999f32, 50u64, 4_000u64),
+            (0.9999, 100, 20_000),
+            (0.999_999, 100, 30_000),
+        ] {
+            let exact = host_pow(beta, n);
+            assert!(exact >= POW_NEGLIGIBLE, "beta {beta}: 前提");
+            assert!(check_neg(beta, n, exact, min_replay).is_ok());
+            for off in [exact.to_bits() + 1, exact.to_bits() - 1] {
+                assert!(check_neg(beta, n, f64::from_bits(off), min_replay).is_err());
+            }
+        }
+    }
+
+    /// (3) 打ち切り後（`cur < 2^-54`）に範囲検査で受理される値（下端・上端・中間）で、以後 10 step の
+    /// `step_size`・`bias_correction2_sqrt` が連続実行の値と bit 一致する。
+    #[test]
+    fn values_accepted_by_the_range_check_do_not_change_the_updates() {
+        let (b1, b2) = (0.9f32, 0.99f32);
+        let lr = 0.1f32;
+        for n in [400u64, 1_000, 50_000, 10_000_000] {
+            let (e1, e2) = (host_pow(b1, n), host_pow(b2, n));
+            // 範囲の端を取り出す（打ち切りは `min_replay = 100` のあと `cur < 2^-54`）。
+            let mut cur = 1.0f64;
+            let mut done = 0u64;
+            while !(done >= 100 && cur < POW_NEGLIGIBLE) {
+                cur *= b1 as f64;
+                done += 1;
+            }
+            if done >= n {
+                continue;
+            }
+            let (lo, hi) = reachable_range(b1 as f64, cur, n - done).unwrap();
+            for cand in [lo, (lo + hi) / 2.0, hi, e1] {
+                if check_neg(b1, n, cand, 100).is_err() {
+                    continue;
+                }
+                assert!(cand < POW_NEGLIGIBLE);
+                assert_eq!(
+                    update_coeffs(cand, e2, b1, b2, lr, 10),
+                    update_coeffs(e1, e2, b1, b2, lr, 10),
+                    "n {n} cand {cand:e}"
+                );
+            }
+            // 2^-54 の境界: `1.0 - x == 1.0` は `x < 2^-54` で成り立つ（(4)）。
+        }
+    }
+
+    /// (4) `1.0 - x == 1.0` が `x < 2^-54`（その 1 ulp 下を含む）で成り立つ。
+    #[test]
+    fn one_minus_x_is_one_below_two_pow_minus_54() {
+        let below = f64::from_bits(POW_NEGLIGIBLE.to_bits() - 1);
+        assert_eq!(1.0 - below, 1.0);
+        assert_eq!(1.0 - POW_NEGLIGIBLE, 1.0, "tie は偶数丸めで 1.0");
+        assert_eq!(1.0 - 0.0, 1.0);
+        let above = f64::from_bits(POW_NEGLIGIBLE.to_bits() + 1);
+        assert_ne!(1.0 - above, 1.0);
+    }
+
+    /// (5) 1 未満で最大の f32 でも、`cur < 2^-54` までの再現回数は上界（約 6.3e8）以内。release で実行する
+    /// 重いテスト（`cargo test --release -- --ignored`）。step_count = 2^40 では終着点 K が受理される。
+    #[test]
+    #[ignore = "release で約 1 秒かかる（debug では数十秒）"]
+    fn replay_count_for_the_largest_beta_stays_within_the_bound() {
+        let beta = f32::from_bits(1.0f32.to_bits() - 1);
+        let b = beta as f64;
+        let (mut cur, mut n) = (1.0f64, 0u64);
+        while cur >= POW_NEGLIGIBLE {
+            cur *= b;
+            n += 1;
+        }
+        println!("replay count to 2^-54 = {n}");
+        assert!(n < 630_000_000, "{n}");
+        let k = terminal_k(b).unwrap();
+        let t = std::time::Instant::now();
+        assert!(check_beta_pow_t("t", "beta1_pow_t", beta, 1 << 40, k).is_ok());
+        println!("check time = {:?}", t.elapsed());
     }
 }
