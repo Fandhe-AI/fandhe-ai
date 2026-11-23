@@ -223,7 +223,7 @@
 - SemVer: 案 B は該当なし（doc とテストだけ）。案 A は破壊的で承認要（`BREAKING CHANGE:`・0.16.0 移行ノート）
 - `api_surface.rs`（案 B）
   - 正のプローブ: facade のパスだけを使い、各 `Tape::*_device_param_store*` 委譲を関数ポインタへ強制する。`fn(&fandhe_ai::Tape, &mut fandhe_ai::DeviceParamStore, &fandhe_ai::Gradients, …) -> Result<…>` の型例は optimizer の step 系にのみ当てはまり、ほかの委譲は個別の引数・戻り値シグネチャを固定する（例: `backward_device_param_store` は `&Var<'_>` と `&DeviceParamStore` を取り、`sync_device_param_store_to_host` は `&DeviceParamStore` のみを取る。実際の型は #4354 で実装から確認して委譲ごとに書く）
-  - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape` の直書きが現れないことを簡易ソース走査で固定する（別名経由は検出しない契約とし、レビューで担保する）。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
+  - facade `src` の `pub fn` シグネチャに `fandhe_ai_autodiff::Tape`（別名経由を含む）が現れないことをソース走査で固定する。既存の `facade_does_not_reexport_tape_or_backend_ops` の範囲を #4354 で確認し、足りなければ拡張する。スキャナには検出例・非検出例の自己テストを付ける
   - rustdoc の doctest で正しい呼び方を示す（CPU）。実行可能な例は facade 側（`Sequential::init_device_param_store` など facade 自身が定義する公開入口の rustdoc）に置く。autodiff は facade に依存しないため、autodiff 側の型 doc に書いた例は autodiff 側でコンパイルされ `fandhe_ai::Tape` を使えない。autodiff 側の型 doc は文章で案内し、facade 側の例へのリンクだけを置く。`init_device_param_store`→forward→`backward_device_param_store`→`step_device_param_store_adam`→`sync_device_param_store_to_host` を行い、同期で取得した重みの個数・形状・値を、同じ既知の入力から独立に（ストアや委譲を経由せず手計算または別実装で）求めた期待値と比較して assert する。固定値を返す同期を検出するため、同じストアについて更新前（初期値の同期）と Adam 1 ステップ後の両方の同期結果を、それぞれ独立に求めた期待値と比較する（更新前と更新後で期待値が異なること、および更新後の値が入力に依存することを示すため、期待値の異なる入力をもう 1 組使った例も添える。初期値と異なるだけの検査や、1 組の入力の更新後の結果だけの比較では、同期が固定テンソルや空の `Vec` を返しても通るため使わない）
 
 ## 11. #4355 `OnnxModel` の入出力名
@@ -277,7 +277,7 @@
 
 | 受け入れ基準 | テスト | 区分 |
 |--------------|--------|------|
-| #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出する。検出範囲は行頭の `pub fn`／`pub type` の直書きに限る契約とし、別名 `use` 経由などは検出せずレビューで担保する）。doctest で、同期で取得した重みの個数・形状・値を、更新前と更新後の両方で、また期待値の異なる入力 2 組で、既知の入力から独立に求めた期待値と比較する（固定テンソル・空の `Vec`・何もしない委譲のいずれでも落ちる） | CI |
+| #4354（案 B） | facade のパスだけを使った委譲の関数ポインタ型プローブ。facade `src` の公開シグネチャに内部 `Tape` が現れないことのソース走査と、その自己テスト（違反を含む合成ソースで検出し、別名 `use` 経由も検出する）。doctest で、同期で取得した重みの個数・形状・値を、更新前と更新後の両方で、また期待値の異なる入力 2 組で、既知の入力から独立に求めた期待値と比較する（固定テンソル・空の `Vec`・何もしない委譲のいずれでも落ちる） | CI |
 | #4355 名前の取得 | `from_sequential` のモデルで `input_names() == ["input"]`・`output_names() == ["output"]`（期待値は export の既知の名前から独立に置く）。`crates/onnx-interop/tests/fixtures/` の既存 ONNX で、名前が fixture の manifest か生成スクリプトに記録された名前と一致すること（記録がなければ独立した手段で得た期待値を #4355 が置く）。返した名前だけで feed を組んだ `run` が成功し、戻り値のキー集合が `output_names()` と一致すること（空を返す実装や順序を逆にする実装で落ちる）。initializer と同名のグラフ入力を持つモデルで、その名前が facade の `OnnxModel::input_names` に含まれず宣言順が保たれること（onnx-interop 単体テストでは facade のメソッドを検証できないため、既存 fixture がなければ該当のテスト用 ONNX を生成または追加し、facade 側のテストで読み込んで確認する）（全入力を返す実装で落ちる）。複数の入力・出力を持つモデルで宣言順どおりであること。出力の宣言順は順序付きで検証する: 辞書順と異なる順で複数の出力を宣言し、かつ initializer を除いた後も辞書順と異なる順の必須入力が複数残るモデル（辞書順に宣言した fixture だけでは、誤って並べ替える実装が通るため）を使い、`output_names()` と `input_names()` の戻り値を、それぞれ宣言順とは独立に書いた期待配列と順序付きで比べる（`run` の戻り値のキー集合の比較は出力名の集合の整合確認に使い、順序の検証には使わない。集合比較だけでは逆順の `output_names()` も通るため） | CI |
 
 ### 12.5 数値契約
@@ -292,6 +292,7 @@
 
 - `docs/README.md` は更新済み。`docs/compat-api-scope.md` §5 に公開形の記録を追加済み（承認済み・2026-11-22）。適用記録は各実装 issue が追記する。公開状態: 未公開
 - #4354 は記入済み（`docs/compat-api-scope.md` §5）。§10.1 の対応表と autodiff 側 rustdoc の案内先にずれはなかった。§10.1 で未実測としていた 2 点の実測結果（base `b559fd513`）: `fandhe_ai::DeviceParamStore` は `Send` でも `Sync` でもない（`Cell`／`RefCell` と `dyn BufferHandle` を含むため。案 A の判断材料としての記録で、auto trait の assert は足していない）。`cargo doc -p fandhe-ai --no-deps` の `struct.DeviceParamStore.html` に、再エクスポートが inline 表示され、型 doc の新しい節と各メソッドの注記が含まれることを確認した
+- #4354 の走査の契約（承認: PR #4438 の縮小方針の所有者承認、2026-11-23）: 別名は同一ファイルに直接書かれた `use` 別名（`use fandhe_ai_autodiff::Tape as X;`・波括弧の形・別名なしの import）まで検出し、その他（再インポート・モジュール別名・cfg で分かれた宣言・マクロ生成・ローカル項目など）は走査の契約の対象外でレビューで担保する。§10.3・§12.4 の文面は元の決定のまま
 
 ### 12.8 ベンチと性能
 
