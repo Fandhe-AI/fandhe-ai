@@ -1600,8 +1600,9 @@ fn run_impl(
         env.insert(k.clone(), raw_to_value(k, v)?);
     }
     for (k, v) in feeds {
-        // feed が initializer を上書きする（ONNX のデフォルト値セマンティクス。
-        // 本関数冒頭ドキュメント参照）。
+        // feed が initializer を上書きする。グラフ入力としても宣言された initializer は ONNX の
+        // デフォルト値セマンティクスだが、未宣言の initializer の上書きは ONNX 仕様ではなく
+        // fandhe-ai の実行時契約（本関数冒頭ドキュメント参照）。
         env.insert(k, v);
     }
 
@@ -1695,8 +1696,9 @@ fn run_impl(
 ///    [`InterpError::UnknownFeed`] で拒否
 ///
 /// initializer と同名の feed は任意で、渡された場合は feed がその呼び出しの間だけ
-/// initializer を上書きする（ONNX 仕様のデフォルト値セマンティクス）。モデルの
-/// `ir_version` や、グラフ入力としての宣言の有無には依らない。
+/// initializer を上書きする。グラフ入力としても宣言された initializer の上書きは ONNX の
+/// デフォルト値セマンティクスだが、未宣言の initializer の上書きは ONNX 仕様ではなく
+/// fandhe-ai の実行時契約である。モデルの `ir_version` や宣言の有無には依らない。
 pub fn run(
     graph: &Graph,
     feeds: HashMap<String, Value>,

@@ -295,14 +295,15 @@ fn non_utf8_file_name_roundtrips() {
 
     let dir = TempDirGuard::new("st-non-utf8");
 
-    // 本検査で使う 2 種の名前（0xFF・0xFE は UTF-8 として不正なバイト）。
-    for probe_name in [
-        &b"bad-\xff\xfe.safetensors"[..],
-        &b"typed-\xff.safetensors"[..],
-    ] {
-        let probe = dir.path().join(OsStr::from_bytes(probe_name));
+    // 使う名前と同じバイト列のプローブを作り、名前が明示的に拒否されたときだけ true（skip）を返す。
+    // 0xFF・0xFE は UTF-8 として不正なバイト。
+    let rejected = |name: &[u8]| -> bool {
+        let probe = dir.path().join(OsStr::from_bytes(name));
         match std::fs::File::create_new(&probe) {
-            Ok(_) => std::fs::remove_file(&probe).expect("プローブを削除できない"),
+            Ok(_) => {
+                std::fs::remove_file(&probe).expect("プローブを削除できない");
+                false
+            }
             Err(e) => {
                 // 同じディレクトリに ASCII 名を作れないなら、名前ではなく環境の問題として失敗させる。
                 let ascii = dir.path().join("ascii-probe.tmp");
@@ -312,40 +313,45 @@ fn non_utf8_file_name_roundtrips() {
                     e.kind(),
                     ErrorKind::InvalidFilename | ErrorKind::InvalidInput
                 ) || (cfg!(target_os = "linux")
-                    && e.raw_os_error() == Some(84));
+                    && e.raw_os_error() == Some(libc::EILSEQ));
                 assert!(
                     rejected_name,
                     "非 UTF-8 名の拒否以外の理由で作成に失敗: {e}"
                 );
                 eprintln!("skip: このファイルシステムは非 UTF-8 のファイル名を拒否する: {e}");
-                return;
+                true
             }
         }
+    };
+
+    // f32 版。プローブと往復検証を組にし、拒否された名前のケースだけを skip する。
+    let f32_name = &b"bad-\xff\xfe.safetensors"[..];
+    if !rejected(f32_name) {
+        let name = OsStr::from_bytes(f32_name);
+        assert!(name.to_str().is_none(), "非 UTF-8 名であること");
+        let path = dir.path().join(name);
+        let f32s = f32_map();
+        save_safetensors_f32_to_path(&path, &f32s).expect("非 UTF-8 save");
+        assert!(
+            path.exists(),
+            "指定したバイト列名のファイルが作られていない"
+        );
+        assert_f32_eq(
+            &load_safetensors_f32_from_path(&path).expect("非 UTF-8 load"),
+            &f32s,
+        );
     }
-    // 0xFF・0xFE は UTF-8 として不正なバイト。
-    let name = OsStr::from_bytes(b"bad-\xff\xfe.safetensors");
-    assert!(name.to_str().is_none(), "非 UTF-8 名であること");
-    let path = dir.path().join(name);
 
-    let f32s = f32_map();
-    save_safetensors_f32_to_path(&path, &f32s).expect("非 UTF-8 save");
-    assert!(
-        path.exists(),
-        "指定したバイト列名のファイルが作られていない"
-    );
-    assert_f32_eq(
-        &load_safetensors_f32_from_path(&path).expect("非 UTF-8 load"),
-        &f32s,
-    );
-
-    let typed = typed_map();
-    let tpath = dir
-        .path()
-        .join(OsStr::from_bytes(b"typed-\xff.safetensors"));
-    save_safetensors_typed_to_path(&tpath, &typed).expect("非 UTF-8 typed save");
-    assert!(tpath.exists());
-    assert_eq!(
-        typed_bytes(&load_safetensors_typed_from_path(&tpath).expect("typed load")),
-        typed_bytes(&typed)
-    );
+    // typed 版。
+    let typed_name = &b"typed-\xff.safetensors"[..];
+    if !rejected(typed_name) {
+        let typed = typed_map();
+        let tpath = dir.path().join(OsStr::from_bytes(typed_name));
+        save_safetensors_typed_to_path(&tpath, &typed).expect("非 UTF-8 typed save");
+        assert!(tpath.exists());
+        assert_eq!(
+            typed_bytes(&load_safetensors_typed_from_path(&tpath).expect("typed load")),
+            typed_bytes(&typed)
+        );
+    }
 }

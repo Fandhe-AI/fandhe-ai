@@ -942,8 +942,9 @@ fn strip_comments_and_literals(src: &str) -> Vec<char> {
             i += 1;
             while i < len {
                 if chars[i] == '\\' && i + 1 < len {
+                    // 行継続（バックスラッシュ + 改行）の改行は保持し、報告行番号をずらさない。
                     out.push(' ');
-                    out.push(' ');
+                    out.push(if chars[i + 1] == '\n' { '\n' } else { ' ' });
                     i += 2;
                     continue;
                 }
@@ -995,6 +996,23 @@ fn strip_comments_and_literals(src: &str) -> Vec<char> {
         i += 1;
     }
     out
+}
+
+/// 文字列中の行継続（バックスラッシュ + 改行）でも改行が保たれ、前処理の出力が入力と同じ行数・
+/// 文字数になること。報告行番号と検出件数の両方を固定する（#4356 のレビュー指摘）。
+#[test]
+fn strip_comments_and_literals_keeps_newline_of_line_continuation() {
+    // 2 行目は行継続（`\` + 改行）。違反は 4 行目の 1 件だけ。
+    let src = "const S: &str = \"a\\\n b\";\n\npub fn f(_: fandhe_ai_autodiff::Tape) {}\n";
+    let cleaned = strip_comments_and_literals(src);
+    assert_eq!(cleaned.len(), src.chars().count());
+    assert_eq!(
+        cleaned.iter().filter(|&&c| c == '\n').count(),
+        src.matches('\n').count()
+    );
+    let found = raw_autodiff_tape_in_pub_signatures(src);
+    assert_eq!(found.len(), 1, "検出件数: {found:?}");
+    assert_eq!(found[0].0, 4, "報告行番号: {found:?}");
 }
 
 /// 識別子先頭文字（ASCII のみ。本リポの Rust 識別子は ASCII 前提）。

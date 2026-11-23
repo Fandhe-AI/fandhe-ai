@@ -59,10 +59,9 @@ fn model(seed: u64) -> Sequential {
     m
 }
 
-/// 「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」（REQ-2 と同じ形。定数は触らずローカルに置く）。
+/// REQ-2 統一複合判定。閾値を再定義せず tensor-core の単一定義（f64 計算）を呼ぶ。
 fn close(a: f32, b: f32) -> bool {
-    let d = (a - b).abs();
-    d < 1e-5 || d < 1e-3 * b.abs().max(a.abs())
+    fandhe_ai_tensor_core::tolerance::composite_close_f32(a, b)
 }
 
 /// UTF-8 で表せるディレクトリ。TMPDIR が非 UTF-8 なら `CARGO_TARGET_TMPDIR` 配下へ切り替える。

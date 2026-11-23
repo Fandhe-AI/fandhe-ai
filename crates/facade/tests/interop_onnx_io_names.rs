@@ -241,13 +241,15 @@ fn t8_empty_graph_outputs_behavior_is_fixed() {
     assert!(m.output_names().is_empty());
 }
 
-/// `ir_version`・グラフ入力としての宣言の有無に依らない feed 契約（#4356。`OnnxModel::run`・
-/// `input_names` の doc を裏付ける）。入力宣言は `["x"]` だけで、initializer `w` は入力に宣言しない。
-/// 必須は `x` のみ、`w` を feed すればその `run` の間だけ置き換わり、次の `run` では元の値に戻る。
-/// 未知の名前は `UnknownFeed`。
+/// initializer の上書き feed 契約（#4356。`OnnxModel::run`・`input_names` の doc を裏付ける）。
+/// IR 3 では initializer を入力にも宣言する必要があるため、IR 3 は `w` を宣言した有効なモデルで検証する
+/// （ONNX 仕様のデフォルト値セマンティクスはこの形）。IR 4 以降は `w` を宣言しない形も検証する。
+/// 未宣言の上書きは ONNX 仕様ではなく fandhe-ai の実行時契約である。いずれも必須は `x` のみ、
+/// `w` を feed すればその `run` の間だけ置き換わり、次の `run` では元の値に戻る。未知の名前は `UnknownFeed`。
 #[test]
 fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
-    for ir_version in [3_i64, 8] {
+    // (ir_version, w をグラフ入力としても宣言するか)
+    for (ir_version, declared) in [(3_i64, true), (4, false), (8, false), (8, true)] {
         let w = TensorProto {
             dims: vec![2],
             data_type: proto::data_type::FLOAT,
@@ -261,7 +263,11 @@ fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
                 node: vec![node("Add", "n_add", vec!["x", "w"], vec!["y"])],
                 name: "undeclared_init".to_string(),
                 initializer: vec![w],
-                input: vec![value_info("x")],
+                input: if declared {
+                    vec![value_info("x"), value_info("w")]
+                } else {
+                    vec![value_info("x")]
+                },
                 output: vec![value_info("y")],
                 value_info: vec![],
                 sparse_initializer: vec![],
