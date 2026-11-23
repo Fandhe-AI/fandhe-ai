@@ -548,15 +548,20 @@ fn ce_inputs<'a>(
     let t_raw = buffer_slice(targets)?;
     let mut idx = Vec::with_capacity(m);
     for &t in t_raw {
-        if !t.is_finite() || t.fract() != 0.0 || t < 0.0 || t >= c as f32 {
+        // `c as f32` は C > 2^24 で丸められるため、範囲判定は丸めを伴わない整数比較で行う
+        // （決定記録 §4 E5 の符号化範囲。f32 は 2^24 超でも整数値を表せるが C 側が丸まる）。
+        if !t.is_finite() || t.fract() != 0.0 || t < 0.0 {
             return Err(invalid(format!(
                 "{ctx}: target {t} is not an integer class index in [0, {c})"
             )));
         }
-        let ti = t as usize;
-        if ti >= c {
+        // t は有限・非負・整数なので u64 への変換は飽和せず厳密（f32 最大値 < 2^128 だが
+        // `as u64` は飽和し c(usize) 以上となって下の比較で拒否される）。
+        let ti = t as u64;
+        if ti >= c as u64 {
             return Err(invalid(format!("{ctx}: target {ti} out of range [0, {c})")));
         }
+        let ti = ti as usize;
         idx.push(ti);
     }
     Ok((x, m, c, idx))
@@ -700,6 +705,21 @@ mod ce_tests_4363 {
             .map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37)
             .collect();
         (x, vec![2, 0, 3])
+    }
+
+    /// C = 2^24 + 1・t = 2^24 は `c as f32` の丸めで誤拒否されない（codex P1）。
+    #[test]
+    fn class_index_above_f32_exact_range_is_accepted() {
+        let c = (1usize << 24) + 1;
+        let lg = upload(vec![0.0; c], &[1, c]);
+        let tg = upload(vec![(1u32 << 24) as f32], &[1]);
+        assert!(cross_entropy_loss_device_core(&lg, &tg, None).is_ok());
+        let d = cross_entropy_loss_backward_device_core(&lg, &tg, 1.0, None)
+            .unwrap()
+            .unwrap();
+        assert!(host(&d)[1 << 24] < 0.0);
+        let bad = upload(vec![((1u32 << 24) + 2) as f32], &[1]); // C 以上で f32 表現可能な最小値
+        assert!(cross_entropy_loss_device_core(&lg, &bad, None).is_err());
     }
 
     #[test]

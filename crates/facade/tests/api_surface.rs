@@ -52093,7 +52093,8 @@ fn rocm_device_usage_doctests_are_present_and_compiled() {
 /// イシュー #4363: 常駐チェーンの CrossEntropy 内部入口（`optim::resident_train_chain`）は
 /// facade の公開面に出ない。`train_step_device_chain_with_loss`・`upload_class_targets` は
 /// `autodiff/src/optim/device_store/train_chain.rs` に 1 件ずつだけ宣言され、facade の `src/` の
-/// 非テストファイル（`*_tests_*.rs` 以外）は内部入口名を一切参照しない（`pub use` による再公開の禁止を含む）。
+/// 非テストファイル（`*_tests_*.rs` 以外）は内部入口名を含む `pub use`（再エクスポート）を持たない。
+/// 内部呼び出し（設計記録 §17 の `fit_on` 内部実装等）は公開面に出ないため許容する。
 #[test]
 fn workspace_keeps_resident_train_chain_entry_internal() {
     const NAMES: [&str; 2] = ["train_step_device_chain_with_loss", "upload_class_targets"];
@@ -52139,10 +52140,8 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
                 .next()
                 .is_some_and(|f| f.contains("_tests_"));
             if rel.starts_with("facade/src/") && !is_test_file {
-                for m in MENTIONS {
-                    if tokens.iter().any(|t| t == m) {
-                        facade_hits.push(format!("{rel}:{m}"));
-                    }
+                for m in reexported_mentions(&tokens, &MENTIONS) {
+                    facade_hits.push(format!("{rel}:{m}"));
                 }
             }
         });
@@ -52158,13 +52157,49 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     );
     assert!(
         facade_hits.is_empty(),
-        "facade の非テストコードが内部入口を参照・再公開している: {facade_hits:?}"
+        "facade が内部入口を `pub use` で再公開している: {facade_hits:?}"
     );
 
-    // 正のプローブ: 再公開の記述は検出対象のトークンとして拾える。
-    let probe = tokenize_including_punctuation(
-        "pub use fandhe_ai_autodiff::optim::resident_train_chain::upload_class_targets;",
+    // 正のプローブ: 再エクスポートは検出し、内部呼び出し・非公開 use は許容する。
+    let hits = |src: &str| reexported_mentions(&tokenize_including_punctuation(src), &MENTIONS);
+    assert!(
+        !hits("pub use fandhe_ai_autodiff::optim::resident_train_chain::upload_class_targets;")
+            .is_empty()
     );
-    assert!(probe.iter().any(|t| t == "resident_train_chain"));
-    assert!(probe.iter().any(|t| t == "upload_class_targets"));
+    assert!(!hits("pub(crate) use a::{b, train_step_device_chain_with_loss};").is_empty());
+    assert!(!hits("pub use a::resident_train_chain::*;").is_empty());
+    assert!(hits("fn f() { upload_class_targets(); }").is_empty());
+    assert!(hits("use a::resident_train_chain::upload_class_targets;").is_empty());
+}
+
+/// `pub use`／`pub(...) use` 文（`;` まで）に含まれる `mentions` のトークンを返す
+/// （#4363。内部呼び出しは対象外で、公開面への再エクスポートだけを検出する）。
+fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "pub" {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t == "(") {
+                while j < tokens.len() && tokens[j] != ")" {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t == "use") {
+                let mut k = j + 1;
+                while k < tokens.len() && tokens[k] != ";" {
+                    for m in mentions {
+                        if tokens[k] == *m && !found.contains(m) {
+                            found.push(*m);
+                        }
+                    }
+                    k += 1;
+                }
+                i = k;
+            }
+        }
+        i += 1;
+    }
+    found
 }
