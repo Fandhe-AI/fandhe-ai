@@ -10856,8 +10856,9 @@ mod tests {
                 ShapeError::ElementCountOverflow
             ))
         ));
-        let big_l = mk(vec![1 << 20, 1 << 12]);
-        let big_t = mk(vec![1 << 20]);
+        // 32 ビット `usize` でも積が収まり `i32::MAX` だけを超える形状。
+        let big_l = mk(vec![1, i32::MAX as usize + 1]);
+        let big_t = mk(vec![1]);
         assert!(is_invalid_arg(
             cuda.cross_entropy_loss_backward_device_tracked(&big_l, &big_t, 1.0, &token)
         ));

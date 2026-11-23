@@ -53237,6 +53237,15 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(parent("pub use fandhe_ai_autodiff;"));
     assert!(parent("pub use {fandhe_ai_autodiff as a, Tape};"));
     assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
+    // グループ内の位置を問わず直下の glob を検出する（先頭以外・末尾・入れ子の外）。
+    assert!(parent(
+        "pub use fandhe_ai_autodiff::optim::{Sgd as ChainSgd, *};"
+    ));
+    assert!(parent("pub use fandhe_ai_autodiff::optim::{Sgd, Adam, *};"));
+    assert!(parent("pub use fandhe_ai_autodiff::optim::{*, Sgd};"));
+    assert!(!parent(
+        "pub use fandhe_ai_autodiff::optim::{Sgd, sub::{*}};"
+    ));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
     assert!(!parent(
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
@@ -53279,12 +53288,32 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
     found
 }
 
+/// `{` で始まるトークン列について、そのグループ直下（入れ子の `{..}` の内側を除く）に
+/// `*` があるかを返す。位置（先頭・途中・末尾）を問わない（`optim::{Sgd as ChainSgd, *}` を含む）。
+fn group_has_direct_glob(group: &[String]) -> bool {
+    let mut depth = 0usize;
+    for t in group {
+        match t.as_str() {
+            "{" => depth += 1,
+            "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            "*" if depth == 1 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `pub use ...fandhe_ai_autodiff...` 文（`;` まで）が親モジュール経由で内部入口を公開しうる形かを返す
 /// （#4363。`resident_train_chain` は名前を書かなくても親経由で公開されうる）。
 ///
 /// # 検出対象の範囲（契約。網羅的な保証ではなく、次の構文に限る）
 /// 検出する（いずれも `pub`／`pub(...)` の `use` 文のトークン列上）:
-/// - `optim::*`・`optim::{*}`（`optim` 直下の glob）
+/// - `optim::*`・`optim::{*}`・`optim::{Sgd as ChainSgd, *}`（`optim` 直下の glob。グループ内の位置を問わない）
 /// - `optim` モジュール名そのものの再公開（`...::optim;`・`...::optim as x;`・グループ内の
 ///   `{optim, ..}`）
 /// - crate ルートの glob（`fandhe_ai_autodiff::*`）
@@ -53294,9 +53323,6 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
-/// - グループの先頭以外に置いた glob（`optim::{Sgd as ChainSgd, *}`。先頭の `optim::{*, ..}` は検出する）。
-///   これは所有者承認済みの対象外であると同時に、実装が `optim::{` の直後のトークンしか見ない現行の
-///   制約でもある（承認された契約と実装の制約は別物。検出を広げるときは承認を取り直してこの一覧を更新する）
 ///
 /// `nn::optim` は別モジュールのため対象外。ただし `nn::{optim as nn_optim}` のように `nn` をグループ化して
 /// `optim` を書く形は、`optim` モジュール名の再公開と区別できず誤検出しうる（失敗側に倒れる。該当する
@@ -53343,7 +53369,7 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
                                 && stmt.get(n + 3).is_some_and(|x| x == "*"))
                                 || (next == Some(":")
                                     && stmt.get(n + 3).is_some_and(|x| x == "{")
-                                    && stmt.get(n + 4).is_some_and(|x| x == "*")))
+                                    && group_has_direct_glob(&stmt[n + 3..])))
                         {
                             return true;
                         }

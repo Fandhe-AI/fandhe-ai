@@ -254,10 +254,11 @@ mod tests {
                 c: 2,
                 numel: 0,
             },
+            // 32 ビット `usize` でも表せる `i32::MAX` 超（積が収まり上限だけを超える）。
             CrossEntropyPlan {
-                m: 1 << 20,
-                c: 1 << 12,
-                numel: 1 << 32,
+                m: 1,
+                c: i32::MAX as usize + 1,
+                numel: i32::MAX as usize + 1,
             },
         ] {
             assert!(bad.revalidate().is_err());
