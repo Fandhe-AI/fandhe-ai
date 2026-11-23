@@ -353,8 +353,16 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// - 同ファイルの `type X = <上記>;` で作った別名（ジェネリック既定値 `type X<T = <上記>> = ..;`
 ///   も含む）
 ///
-/// 検出しない形（検出範囲の契約。過剰な保証はしない）: ジェネリック宣言した名前で別名を
-/// 覆い隠すもの（`fn f<Raw>(v: Raw)`）／`crate::`・ファイルルートからの `super::` で始まる
+/// - グロブ import `use fandhe_ai_autodiff::*;`（`::tape::*` 含む）が導入する素の `Tape`
+///   （同スコープの明示的な `use ..::Tape`・`struct Tape` 等が優先される場合は除く）
+/// - 同ファイル内の別名の再インポート（`use self::Raw as Inner;`・`use m::Raw as Inner;`）
+/// - 先頭 `::` の絶対パス `::fandhe_ai_autodiff::Tape`
+/// - ジェネリック既定値でのみ `Tape` を指す型エイリアス（`type Maybe<T = Tape>`）の、型引数が
+///   省略された使用位置（`Maybe`／`Maybe<>`。`Maybe<u8>` は対象外）
+///
+/// 検出しない形（検出範囲の契約。過剰な保証はしない）: ジェネリック宣言した名前（関数自身・
+/// 包含する `impl<..>`）で別名を覆い隠すもの（`fn f<Raw>(v: Raw)`）／先頭 `::` の外部クレート別名
+/// （`::ad::Tape`。Rust 2018 では `use` 別名ではなく extern prelude 名を指すため）／`crate::`・ファイルルートからの `super::` で始まる
 /// パス（ファイル単位の走査ではファイルのルートが crate ルートとは限らない。サブモジュールの
 /// ファイルの `crate::Tape` は facade の公開型）／crate 名の別名（`extern crate ... as`・
 /// `Cargo.toml` の rename。依存の形状は別のガードが固定する）／マクロ展開で生成された
@@ -421,6 +429,8 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     let mut scope_of: Vec<usize> = vec![0; toks.len()];
     let mut parent_of: Vec<usize> = vec![0];
     let mut is_mod: Vec<bool> = vec![true];
+    // 各スコープを開いた `{` のトークン index（ルートは 0 の番兵）。
+    let mut open_tok: Vec<usize> = vec![0];
     // (親モジュールスコープ ID, モジュール名, 自身のスコープ ID)
     let mut mod_names: Vec<(usize, String, usize)> = Vec::new();
     {
@@ -432,6 +442,7 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 let id = parent_of.len();
                 let modname = k >= 2 && toks[k - 2].0 == "mod";
                 parent_of.push(cur);
+                open_tok.push(k);
                 is_mod.push(modname);
                 if modname {
                     let mut pm = cur;
@@ -498,7 +509,10 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                     return;
                 }
                 "*" => {
+                    // グロブは末尾セグメント `*` の葉として記録する（`use fandhe_ai_autodiff::*;`）。
                     *pos += 1;
+                    path.push("*".to_string());
+                    out.push((path, None));
                     return;
                 }
                 ";" | "," | "}" => {
@@ -588,6 +602,25 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                     aliases.push(e);
                 }
             }
+            // グロブ（`use fandhe_ai_autodiff::*;`／`::tape::*`）は素の `Tape` を導入する。
+            // 同スコープに明示の `Tape`（別の `use ..::Tape`・`struct/enum/type/trait/union Tape`）が
+            // あれば明示宣言が優先されるためグロブ由来の別名は作らない。
+            if p == ["fandhe_ai_autodiff", "*"] || p == ["fandhe_ai_autodiff", "tape", "*"] {
+                let explicit_leaf = use_leaves.iter().any(|(s, lp, la)| {
+                    *s == sc
+                        && lp.last().map(String::as_str) != Some("*")
+                        && la.as_deref().or(lp.last().map(String::as_str)) == Some("Tape")
+                });
+                let explicit_decl = (0..toks.len()).any(|q| {
+                    scope_of[q] == sc
+                        && matches!(t(q), "struct" | "enum" | "type" | "trait" | "union")
+                        && t(q + 1) == "Tape"
+                });
+                let e = (sc, "Tape".to_string());
+                if !explicit_leaf && !explicit_decl && !aliases.contains(&e) {
+                    aliases.push(e);
+                }
+            }
         }
         if (raw_mods.len(), aliases.len()) == before {
             break;
@@ -601,109 +634,179 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     let has_exact = |scope: usize, name: &str, aliases: &[(usize, String)]| -> bool {
         aliases.iter().any(|(s, a)| *s == scope && a == name)
     };
-    let resolves = |k: usize, aliases: &[(usize, String)]| -> bool {
-        let sc = scope_of.get(k).copied().unwrap_or(0);
+    // `segs`（非修飾名またはパス）をスコープ `sc` から解決し、`list` に載る宣言の
+    // (宣言スコープ ID, 名前) を返す。内部 autodiff モジュール別名経由の直接ヒットは
+    // 番兵 `(usize::MAX, "Tape")` を返す。
+    let resolve_segs =
+        |sc: usize, segs: &[&str], list: &[(usize, String)]| -> Option<(usize, String)> {
+            let chain = |name: &str| -> Option<(usize, String)> {
+                let mut s2 = sc;
+                loop {
+                    if has_exact(s2, name, list) {
+                        return Some((s2, name.to_string()));
+                    }
+                    if is_mod[s2] {
+                        return None;
+                    }
+                    s2 = parent_of[s2];
+                }
+            };
+            if segs.len() == 1 {
+                return chain(segs[0]);
+            }
+            let last = segs[segs.len() - 1];
+            let mut cur = match segs[0] {
+                "self" => mod_of(sc),
+                // ファイル単位の走査ではファイルのルートが crate ルートとは限らない
+                // （サブモジュールのファイルでは `crate::Tape` は facade の公開型）。
+                // `crate::`・ファイルルートからの `super::` は解決せず検出対象外にする。
+                "super" => {
+                    let m = mod_of(sc);
+                    if m == 0 {
+                        return None;
+                    }
+                    parent_mod(m)
+                }
+                "crate" => return None,
+                first => {
+                    let mut s2 = sc;
+                    loop {
+                        if let Some((_, _, kind)) =
+                            raw_mods.iter().find(|(s, n, _)| *s == s2 && n == first)
+                        {
+                            let hit = match *kind {
+                                1 => segs.len() == 2 && last == "Tape",
+                                _ => {
+                                    (segs.len() == 2 && last == "Tape")
+                                        || (segs.len() == 3 && segs[1] == "tape" && last == "Tape")
+                                }
+                            };
+                            return hit.then(|| (usize::MAX, "Tape".to_string()));
+                        }
+                        if is_mod[s2] {
+                            break;
+                        }
+                        s2 = parent_of[s2];
+                    }
+                    mod_named(mod_of(sc), first)?
+                }
+            };
+            for seg in &segs[1..segs.len() - 1] {
+                cur = if *seg == "super" {
+                    if cur == 0 {
+                        return None;
+                    }
+                    parent_mod(cur)
+                } else {
+                    mod_named(cur, seg)?
+                };
+            }
+            has_exact(cur, last, list).then(|| (cur, last.to_string()))
+        };
+    // トークン k から始まる `a::b::c` のセグメント列と、その直後のトークン index。
+    let segs_at = |k: usize| -> (Vec<&str>, usize) {
         let mut segs: Vec<&str> = vec![t(k)];
         let mut p = k + 1;
         while t(p) == "::" && is_ident_start(t(p + 1).chars().next().unwrap_or(' ')) {
             segs.push(t(p + 1));
             p += 2;
         }
-        let chain = |name: &str| -> bool {
-            let mut s2 = sc;
-            loop {
-                if has_exact(s2, name, aliases) {
-                    return true;
-                }
-                if is_mod[s2] {
-                    return false;
-                }
-                s2 = parent_of[s2];
-            }
-        };
-        if segs.len() == 1 {
-            return chain(segs[0]);
+        (segs, p)
+    };
+    // 型引数リスト `<..>`（`p` が `<`）の、ライフタイムを除く引数の個数。`<` でなければ 0。
+    let type_arg_count = |p: usize| -> usize {
+        if t(p) != "<" {
+            return 0;
         }
-        let last = segs[segs.len() - 1];
-        let mut cur = match segs[0] {
-            "self" => mod_of(sc),
-            // ファイル単位の走査ではファイルのルートが crate ルートとは限らない
-            // （サブモジュールのファイルでは `crate::Tape` は facade の公開型）。
-            // `crate::`・ファイルルートからの `super::` は解決せず検出対象外にする。
-            "super" => {
-                let m = mod_of(sc);
-                if m == 0 {
-                    return false;
-                }
-                parent_mod(m)
-            }
-            "crate" => return false,
-            first => {
-                let mut s2 = sc;
-                loop {
-                    if let Some((_, _, kind)) =
-                        raw_mods.iter().find(|(s, n, _)| *s == s2 && n == first)
-                    {
-                        return match *kind {
-                            1 => segs.len() == 2 && last == "Tape",
-                            _ => {
-                                (segs.len() == 2 && last == "Tape")
-                                    || (segs.len() == 3 && segs[1] == "tape" && last == "Tape")
-                            }
-                        };
-                    }
-                    if is_mod[s2] {
+        let (mut angle, mut paren, mut n) = (1i32, 0i32, 0usize);
+        let mut first: Option<String> = None;
+        let mut e = p + 1;
+        while e < toks.len() {
+            match t(e) {
+                "<" => angle += 1,
+                ">" if t(e - 1) != "-" => {
+                    angle -= 1;
+                    if angle == 0 {
                         break;
                     }
-                    s2 = parent_of[s2];
                 }
-                match mod_named(mod_of(sc), first) {
-                    Some(m) => m,
-                    None => return false,
-                }
-            }
-        };
-        for seg in &segs[1..segs.len() - 1] {
-            cur = if *seg == "super" {
-                if cur == 0 {
-                    return false;
-                }
-                parent_mod(cur)
-            } else {
-                match mod_named(cur, seg) {
-                    Some(m) => m,
-                    None => return false,
-                }
-            };
-        }
-        has_exact(cur, last, aliases)
-    };
-    // 型参照位置の内部 `Tape` 言及を探す。ライフタイム名（`'Raw`）・束縛名（`Raw: ..`）は除く。
-    let mentions_raw =
-        |from: usize, to: usize, aliases: &[(usize, String)], shadow: &[String]| -> Option<usize> {
-            let mut k = from;
-            while k < to {
-                if raw_path_len(k).is_some() {
-                    return Some(k);
-                }
-                let ident = is_ident_start(t(k).chars().next().unwrap_or(' '));
-                if ident
-                    && t(k.wrapping_sub(1)) != "::"
-                    && t(k.wrapping_sub(1)) != "'"
-                    && !shadow.iter().any(|s| s == t(k))
-                {
-                    let mut p = k + 1;
-                    while t(p) == "::" && is_ident_start(t(p + 1).chars().next().unwrap_or(' ')) {
-                        p += 2;
+                "(" | "[" => paren += 1,
+                ")" | "]" => paren -= 1,
+                "," if angle == 1 && paren == 0 => {
+                    if first.take().is_some_and(|f| f != "'") {
+                        n += 1;
                     }
-                    if t(p) != ":" && resolves(k, aliases) {
+                    e += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if first.is_none() {
+                first = Some(t(e).to_string());
+            }
+            e += 1;
+        }
+        if first.is_some_and(|f| f != "'") {
+            n += 1;
+        }
+        n
+    };
+    // 型参照位置の内部 `Tape` 言及を探す。ライフタイム名（`'Raw`）・宣言位置の名前（引数パターン
+    // `Raw: ..`）は除く。`where Raw: Sized` の左辺は型参照なので除かない（括弧の外側の `where`
+    // 以降）。`defaults` はジェネリック既定値でのみ内部 `Tape` を指す型エイリアスで、型引数が
+    // 省略されて既定値が選ばれる使用位置（`Maybe`／`Maybe<>`）に限って言及とみなす。
+    let mentions_raw = |from: usize,
+                        to: usize,
+                        aliases: &[(usize, String)],
+                        shadow: &[String],
+                        defaults: &[(usize, String, usize)]|
+     -> Option<usize> {
+        let default_names: Vec<(usize, String)> =
+            defaults.iter().map(|d| (d.0, d.1.clone())).collect();
+        let (mut k, mut paren, mut in_where) = (from, 0i32, false);
+        while k < to {
+            match t(k) {
+                "(" => paren += 1,
+                ")" => paren -= 1,
+                "where" if paren <= 0 => in_where = true,
+                _ => {}
+            }
+            // 先頭 `::` は絶対パス。識別子・`>` の直後の `::`（`x::fandhe_ai_autodiff::Tape`）は
+            // 途中セグメントなので crate 名とはみなさない。
+            let prev2 = t(k.wrapping_sub(2));
+            let lead_ok = t(k.wrapping_sub(1)) != "::"
+                || !(is_ident_start(prev2.chars().next().unwrap_or(' ')) || prev2 == ">");
+            if lead_ok && raw_path_len(k).is_some() {
+                return Some(k);
+            }
+            let ident = is_ident_start(t(k).chars().next().unwrap_or(' '));
+            if ident
+                && t(k.wrapping_sub(1)) != "::"
+                && t(k.wrapping_sub(1)) != "'"
+                && !shadow.iter().any(|s| s == t(k))
+            {
+                let (segs, p) = segs_at(k);
+                let declares_name = t(p) == ":" && (paren > 0 || !in_where);
+                if !declares_name {
+                    let sc = scope_of.get(k).copied().unwrap_or(0);
+                    if resolve_segs(sc, &segs, aliases).is_some() {
                         return Some(k);
                     }
+                    if let Some((ds, dn)) = resolve_segs(sc, &segs, &default_names) {
+                        let idx = defaults
+                            .iter()
+                            .find(|d| d.0 == ds && d.1 == dn)
+                            .map(|d| d.2);
+                        if idx.is_some_and(|i| type_arg_count(p) <= i) {
+                            return Some(k);
+                        }
+                    }
                 }
-                k += 1;
             }
-            None
-        };
+            k += 1;
+        }
+        None
+    };
     // `from` が `<` のとき、ジェネリック宣言（`<'a, T, const N: usize, ..>`）が導入する型・定数
     // パラメータ名を返す。宣言した名前は別名を覆い隠す（`fn f<Raw>(v: Raw)` の `Raw` は別名ではない）。
     let generic_names = |from: usize| -> Vec<String> {
@@ -752,6 +855,81 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 }
             }
             e += 1;
+        }
+        out
+    };
+    // `from` が `<` のとき、ジェネリック宣言の各パラメータの (開始, 終了) トークン範囲
+    // （外側の `<` `>` を含まない）。
+    let generic_segments = |from: usize| -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        if t(from) != "<" {
+            return out;
+        }
+        let (mut angle, mut paren) = (0i32, 0i32);
+        let mut start = from + 1;
+        let mut e = from;
+        while e < toks.len() {
+            match t(e) {
+                "(" | "[" => paren += 1,
+                ")" | "]" => paren -= 1,
+                "<" => angle += 1,
+                ">" if t(e - 1) != "-" => {
+                    angle -= 1;
+                    if angle <= 0 {
+                        if start < e {
+                            out.push((start, e));
+                        }
+                        break;
+                    }
+                }
+                "," if angle == 1 && paren == 0 => {
+                    out.push((start, e));
+                    start = e + 1;
+                }
+                "{" => {
+                    let mut d = 0i32;
+                    while e < toks.len() {
+                        match t(e) {
+                            "{" => d += 1,
+                            "}" => d -= 1,
+                            _ => {}
+                        }
+                        e += 1;
+                        if d <= 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            e += 1;
+        }
+        out
+    };
+    // スコープ `sc` を囲む `impl<..>` のジェネリックパラメータ名（`impl<Raw> X { pub fn f(v: Raw) }`
+    // の `Raw` は別名を覆い隠す）。ブロックを開く `{` から宣言の頭へ戻って `impl` を探す。
+    let enclosing_shadow = |sc: usize| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut s2 = sc;
+        while s2 != 0 {
+            let open = open_tok[s2];
+            let mut b = open;
+            let mut bracket = 0i32;
+            while b > 0 {
+                match t(b - 1) {
+                    "]" => bracket += 1,
+                    "[" => bracket -= 1,
+                    ";" if bracket <= 0 => break,
+                    "{" | "}" => break,
+                    _ => {}
+                }
+                b -= 1;
+            }
+            if let Some(im) = (b..open).find(|&q| t(q) == "impl") {
+                out.extend(generic_names(im + 1));
+            }
+            s2 = parent_of[s2];
         }
         out
     };
@@ -807,23 +985,60 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         }
         e
     };
+    // ジェネリック既定値でのみ内部 `Tape` を指す型エイリアス (スコープ ID, 名前, 既定値を持つ
+    // 型パラメータの位置〈ライフタイムを除く〉)。
+    let mut defaults: Vec<(usize, String, usize)> = Vec::new();
     loop {
-        let before = aliases.len();
+        let before = (aliases.len(), defaults.len());
         for k in 0..toks.len() {
             if t(k) == "type" && is_ident_start(t(k + 1).chars().next().unwrap_or(' ')) {
                 let Some(eq) = find_eq(k + 2) else { continue };
                 let end = stmt_end(eq);
                 let entry = (scope_of.get(k).copied().unwrap_or(0), t(k + 1).to_string());
-                // ジェネリック既定値（`type Maybe<T = Tape> = ..`）も走査範囲に含める。
                 let shadow = generic_names(k + 2);
-                if !aliases.contains(&entry)
-                    && mentions_raw(k + 2, end, &aliases, &shadow).is_some()
-                {
+                if aliases.contains(&entry) {
+                    continue;
+                }
+                if mentions_raw(eq + 1, end, &aliases, &shadow, &defaults).is_some() {
                     aliases.push(entry);
+                } else if !defaults.iter().any(|d| d.0 == entry.0 && d.1 == entry.1) {
+                    // 右辺には現れず、ジェネリック既定値（`type Maybe<T = Tape> = ..`）にだけ
+                    // 現れる型は、型引数が省略された使用位置でのみ内部 `Tape` になる。
+                    let mut idx = 0usize;
+                    for (gs, ge) in generic_segments(k + 2) {
+                        if t(gs) == "'" {
+                            continue;
+                        }
+                        let hit = (gs..ge).find(|&q| t(q) == "=").is_some_and(|eqp| {
+                            mentions_raw(eqp + 1, ge, &aliases, &shadow, &defaults).is_some()
+                        });
+                        if hit {
+                            defaults.push((entry.0, entry.1.clone(), idx));
+                            break;
+                        }
+                        idx += 1;
+                    }
                 }
             }
         }
-        if aliases.len() == before {
+        // 同ファイル内の別名の再インポート（`use self::Raw as Inner;`・`use m::Raw as Inner;`）。
+        for (sc, path, alias) in &use_leaves {
+            if path.last().map(String::as_str) == Some("*") {
+                continue;
+            }
+            let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+            if segs.is_empty() || resolve_segs(*sc, &segs, &aliases).is_none() {
+                continue;
+            }
+            let name = alias
+                .clone()
+                .unwrap_or_else(|| path[path.len() - 1].clone());
+            let e = (*sc, name);
+            if !aliases.contains(&e) {
+                aliases.push(e);
+            }
+        }
+        if (aliases.len(), defaults.len()) == before {
             break;
         }
     }
@@ -904,8 +1119,9 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             }
             _ => continue,
         };
-        let shadow = generic_names(j + 2);
-        if let Some(hit) = mentions_raw(from, to, &aliases, &shadow) {
+        let mut shadow = generic_names(j + 2);
+        shadow.extend(enclosing_shadow(scope_of.get(k).copied().unwrap_or(0)));
+        if let Some(hit) = mentions_raw(from, to, &aliases, &shadow, &defaults) {
             let excerpt: String = toks[j..to.min(j + 40)]
                 .iter()
                 .map(|x| x.0.as_str())
@@ -1087,6 +1303,54 @@ fn raw_autodiff_tape_signature_scanner_flags_leaks() {
             "raw-identifier-import",
             "use fandhe_ai_autodiff::r#Tape as r#Raw;\npub fn f(t: &Raw) {}",
         ),
+        (
+            "reimport-self-alias",
+            "type Raw = fandhe_ai_autodiff::Tape;\nuse self::Raw as Inner;\npub fn f(t: &Inner) {}",
+        ),
+        (
+            "reimport-module-alias",
+            "mod m { pub type Raw = fandhe_ai_autodiff::Tape; }\nuse m::Raw as Inner;\npub fn f(t: &Inner) {}",
+        ),
+        (
+            "reimport-super-alias",
+            "type Raw = fandhe_ai_autodiff::Tape;\nmod m { use super::Raw as Inner; pub fn f(t: &Inner) {} }",
+        ),
+        (
+            "glob-root",
+            "use fandhe_ai_autodiff::*;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "glob-tape-module",
+            "use fandhe_ai_autodiff::tape::*;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "glob-via-module-alias",
+            "use fandhe_ai_autodiff as ad;\nuse ad::*;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "absolute-path-leading-colons",
+            "pub fn f(t: &::fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "where-clause-left-side",
+            "use fandhe_ai_autodiff::Tape as Raw;\npub fn f<T>(x: T) where Raw: Sized {}",
+        ),
+        (
+            "impl-generic-different-name",
+            "use fandhe_ai_autodiff::Tape as Raw;\nstruct S;\nimpl<U> S { pub fn f(t: &Raw, u: U) {} }",
+        ),
+        (
+            "default-alias-explicit-arg-omitted-in-chain",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\ntype Alias = Maybe;\npub fn f(t: Alias) {}",
+        ),
+        (
+            "default-alias-empty-args",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\npub fn f(t: Maybe<>) {}",
+        ),
+        (
+            "default-alias-second-param-omitted",
+            "type Pair<A, B = fandhe_ai_autodiff::Tape> = (A, B);\npub fn f(t: Pair<u8>) {}",
+        ),
     ];
     for (name, src) in cases {
         assert!(
@@ -1212,6 +1476,50 @@ fn raw_autodiff_tape_signature_scanner_ignores_non_leaks() {
         (
             "unrelated-module-alias",
             "use fandhe_ai_autodiff::tape as ad;\npub fn f(t: &ad::Other, u: &other::Tape) {}",
+        ),
+        (
+            "reimport-of-unrelated-name",
+            "type Raw = u8;\nuse self::Raw as Inner;\nfn g(t: &fandhe_ai_autodiff::Tape) {}\npub fn f(t: &Inner) {}",
+        ),
+        (
+            "glob-overridden-by-explicit-use",
+            "use fandhe_ai_autodiff::*;\nuse crate::Tape;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "glob-overridden-by-local-type",
+            "use fandhe_ai_autodiff::*;\npub struct Tape;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "glob-in-function-body-only",
+            "pub fn g() { use fandhe_ai_autodiff::*; let _ = 0; }\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "extern-crate-alias-leading-colons-undetected",
+            "use fandhe_ai_autodiff as ad;\npub fn f(t: &::ad::Tape) {}",
+        ),
+        (
+            "crate-name-as-middle-segment",
+            "pub fn f(t: &other::fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "where-clause-name-declaration-in-fn-pointer",
+            "use fandhe_ai_autodiff::Tape as Raw;\npub fn f(cb: fn(Raw: u8)) {}",
+        ),
+        (
+            "impl-generic-shadows-alias",
+            "use fandhe_ai_autodiff::Tape as Raw;\nstruct S;\nimpl<Raw> S { pub fn f(v: Raw) {} }",
+        ),
+        (
+            "impl-generic-shadows-alias-with-bound",
+            "use fandhe_ai_autodiff::Tape as Raw;\nstruct S<T>(T);\nimpl<Raw: Sized> S<Raw> { pub fn f(v: Raw) -> Raw { v } }",
+        ),
+        (
+            "default-alias-explicit-type-arg",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\npub fn f(t: Maybe<u8>) {}",
+        ),
+        (
+            "default-alias-lifetime-and-explicit-arg",
+            "type Maybe<'a, T = fandhe_ai_autodiff::Tape> = Option<&'a T>;\npub fn f(t: Maybe<'_, u8>) {}",
         ),
     ];
     for (name, src) in cases {
