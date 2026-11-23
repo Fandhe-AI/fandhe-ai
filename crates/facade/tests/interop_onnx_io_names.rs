@@ -324,5 +324,14 @@ fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
             matches!(err, OnnxError::UnknownFeed { .. }),
             "ir_version={ir_version}: {err:?}"
         );
+
+        // 必須の x がなく、未知名だけを渡した場合は MissingFeed が優先する（必須の欠落 → 未知名の順で検査）。
+        let mut only_unknown: HashMap<String, OnnxValue> = HashMap::new();
+        only_unknown.insert("nope".to_string(), t2([0.0, 0.0]));
+        let err = m.run(only_unknown).expect_err("x 欠落は失敗");
+        assert!(
+            matches!(&err, OnnxError::MissingFeed { input } if input == "x"),
+            "ir_version={ir_version}: UnknownFeed ではなく MissingFeed {{ input: \"x\" }} を期待: {err:?}"
+        );
     }
 }

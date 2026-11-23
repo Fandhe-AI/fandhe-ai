@@ -110,6 +110,53 @@ fn step_fit_and_stopped_epoch() {
         .unwrap();
     assert_eq!(h.stopped_epoch, None, "完走時は None");
     assert_eq!(h.loss.len(), 2);
+
+    // batch_size(4) が実際に効いていること（8 サンプル → 1 epoch 2 バッチ）を、更新後の重みで固定する。
+    // 期待値は fit を使わず公開 API だけで独立に求める: 前半 4 件・後半 4 件を別々に 1 バッチとして
+    // 順に fit する（SGD は momentum なしで状態を持たず、shuffle なしの既定なので 2 epoch 分は 4 回の 1 バッチ更新）。
+    let (xv, yv) = (flat(&x), flat(&y));
+    let half = |v: &[f32], width: usize, second: bool| {
+        let n = 4 * width;
+        let part = if second { &v[n..] } else { &v[..n] };
+        Tensor::new(part.to_vec(), &[4, width]).unwrap()
+    };
+    let mut by_hand = model(11);
+    for _ in 0..2 {
+        for second in [false, true] {
+            by_hand
+                .fit(
+                    &half(&xv, D_IN, second),
+                    &half(&yv, D_OUT, second),
+                    FitConfig::default().epochs(1).batch_size(4),
+                )
+                .unwrap();
+        }
+    }
+    let sorted_bits = |m: &Sequential| {
+        let mut v: Vec<(String, Vec<u32>)> = m
+            .state_dict()
+            .iter()
+            .map(|(k, t)| (k.clone(), flat(t).iter().map(|f| f.to_bits()).collect()))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        sorted_bits(&full),
+        sorted_bits(&by_hand),
+        "batch_size(4) の 2 epoch は 1 バッチずつ 4 回更新した結果と bit 一致するはず"
+    );
+
+    // 既定の batch_size(32) では 8 件が 1 バッチになり、同じ 2 epoch でも結果が変わる。
+    let mut one_batch = model(11);
+    one_batch
+        .fit(&x, &y, FitConfig::default().epochs(2))
+        .unwrap();
+    assert_ne!(
+        sorted_bits(&full),
+        sorted_bits(&one_batch),
+        "バッチ分割が効いていれば 1 バッチ学習とは結果が異なるはず"
+    );
 }
 
 /// 手順 2: `&str` のパスでの safetensors 往復。読み込み前後で predict が変わることも見る。
