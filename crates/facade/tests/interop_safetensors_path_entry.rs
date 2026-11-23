@@ -312,8 +312,7 @@ fn non_utf8_file_name_roundtrips() {
                 let rejected_name = matches!(
                     e.kind(),
                     ErrorKind::InvalidFilename | ErrorKind::InvalidInput
-                ) || (cfg!(target_os = "linux")
-                    && e.raw_os_error() == Some(libc::EILSEQ));
+                ) || e.raw_os_error() == Some(libc::EILSEQ);
                 assert!(
                     rejected_name,
                     "非 UTF-8 名の拒否以外の理由で作成に失敗: {e}"

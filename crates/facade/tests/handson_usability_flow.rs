@@ -15,6 +15,8 @@
 //! 手順 4 の Metal・CUDA 実機版は `#[ignore]` で分離する（CI では実行しない）。
 
 mod common;
+#[path = "common/tolerance.rs"]
+mod tolerance;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ use fandhe_ai::interop::safetensors::{
 };
 use fandhe_ai::optim::{AdamConfig, SgdConfig};
 use fandhe_ai::{Device, Tape, Tensor};
+use tolerance::close;
 
 const N: usize = 8;
 const D_IN: usize = 3;
@@ -57,11 +60,6 @@ fn model(seed: u64) -> Sequential {
     m.compile(Optimizer::Sgd(SgdConfig::new(0.1)), Loss::Mse)
         .unwrap();
     m
-}
-
-/// REQ-2 統一複合判定。閾値を再定義せず tensor-core の単一定義（f64 計算）を呼ぶ。
-fn close(a: f32, b: f32) -> bool {
-    fandhe_ai_tensor_core::tolerance::composite_close_f32(a, b)
 }
 
 /// UTF-8 で表せるディレクトリ。TMPDIR が非 UTF-8 なら `CARGO_TARGET_TMPDIR` 配下へ切り替える。

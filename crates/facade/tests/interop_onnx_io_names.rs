@@ -242,14 +242,22 @@ fn t8_empty_graph_outputs_behavior_is_fixed() {
 }
 
 /// initializer の上書き feed 契約（#4356。`OnnxModel::run`・`input_names` の doc を裏付ける）。
-/// IR 3 では initializer を入力にも宣言する必要があるため、IR 3 は `w` を宣言した有効なモデルで検証する
-/// （ONNX 仕様のデフォルト値セマンティクスはこの形）。IR 4 以降は `w` を宣言しない形も検証する。
-/// 未宣言の上書きは ONNX 仕様ではなく fandhe-ai の実行時契約である。いずれも必須は `x` のみ、
+/// opset_import を持つモデルで、IR 3・4・8 の各々について `w` をグラフ入力に宣言する形としない形の
+/// 両方を検証する（IR 以外の差は initializer 宣言の有無だけ）。IR 3 で未宣言の形は ONNX 仕様上は
+/// 非推奨だが、上書きは仕様ではなく fandhe-ai の実行時契約として IR に依らず同じ挙動とする。
+/// `ValueInfoProto` は名前のみ保持する（型・形状は proto 未対応）ため入出力の型・形状は付けない。いずれも必須は `x` のみ、
 /// `w` を feed すればその `run` の間だけ置き換わり、次の `run` では元の値に戻る。未知の名前は `UnknownFeed`。
 #[test]
 fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
     // (ir_version, w をグラフ入力としても宣言するか)
-    for (ir_version, declared) in [(3_i64, true), (4, false), (8, false), (8, true)] {
+    for (ir_version, declared) in [
+        (3_i64, false),
+        (3, true),
+        (4, false),
+        (4, true),
+        (8, false),
+        (8, true),
+    ] {
         let w = TensorProto {
             dims: vec![2],
             data_type: proto::data_type::FLOAT,
@@ -259,6 +267,10 @@ fn t9_undeclared_initializer_override_is_per_run_and_ir_version_independent() {
         };
         let model = ModelProto {
             ir_version,
+            opset_import: vec![proto::OperatorSetIdProto {
+                domain: String::new(),
+                version: 13,
+            }],
             graph: Some(GraphProto {
                 node: vec![node("Add", "n_add", vec!["x", "w"], vec!["y"])],
                 name: "undeclared_init".to_string(),
