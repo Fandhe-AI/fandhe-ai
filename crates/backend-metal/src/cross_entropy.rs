@@ -130,7 +130,7 @@ impl MetalCrossEntropy {
         validate_lens(plan, logits, targets, out, 1)?;
         let (m, c) = (plan.m(), plan.c());
         let row_loss = MetalBuffer::alloc_uninit_pooled(ctx, m)?;
-        let status = MetalIndexBuffer::new_zeroed_i32(ctx, 1)?;
+        let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?; // 初期ゼロを確定（new_zeroed_i32 は保証なし）
 
         ctx.encode_with_status(
             "ce_row_loss_f32",
@@ -190,7 +190,7 @@ impl MetalCrossEntropy {
     ) -> Result<(), MetalError> {
         validate_lens(plan, logits, targets, dlogits, plan.numel())?;
         let (m, c) = (plan.m(), plan.c());
-        let status = MetalIndexBuffer::new_zeroed_i32(ctx, 1)?;
+        let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?; // 初期ゼロを確定（new_zeroed_i32 は保証なし）
         ctx.encode_with_status(
             "ce_backward_f32",
             &[logits.raw(), targets.raw(), dlogits.raw()],

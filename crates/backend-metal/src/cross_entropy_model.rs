@@ -55,7 +55,7 @@ impl CrossEntropyPlan {
 
 /// logits shape・targets shape の検査（CPU `ce_inputs` と同じ順: rank → targets shape → 空形状 →
 /// `checked_mul` → カーネル引数の上限）。device 不一致（`DeviceMismatch`）は呼び出し側が先に見る。
-/// `Unsupported` は空形状（`m == 0` または `C == 0`）に限る（チェーンが Tape へ戻す合図）。
+/// `Unsupported` は空形状（`m == 0` または `C == 0`）に限る（呼び出し元へ伝播し、Tape への自動フォールバックはしない）。
 pub(crate) fn plan_cross_entropy(
     logits_shape: &[usize],
     targets_shape: &[usize],

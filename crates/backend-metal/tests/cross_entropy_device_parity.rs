@@ -455,7 +455,7 @@ fn entry_checks_are_typed() {
         ops.cross_entropy_loss_backward_device_tracked(&x1, &t2, 1.0, &tok),
         Err(BackendError::ShapeMismatch(_))
     ));
-    // 空形状は Unsupported（Tape へ戻す合図）。
+    // 空形状は Unsupported（呼び出し元へ伝播する。Tape への自動フォールバックはしない）。
     let xe = upload(&ops, &[], &[0, 3]);
     let te = upload(&ops, &[], &[0]);
     assert!(matches!(
