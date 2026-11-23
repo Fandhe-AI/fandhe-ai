@@ -338,6 +338,12 @@ HIP の `__shfl_xor` はマスク引数を取らず、lane mask は 64 bit の�
 - **検証**: ホストモデル（`paged_kv_model.rs`）と `CpuBackendOps` の pool 全体・出力の `to_bits` 一致（block_size 1/4/16、batch 1/2、複数ステップ、非連続ブロック ID、番兵の未使用枠）、モデル単体の違反時 NaN、`tests/paged_kv_absent.rs`。
 - **未確認（#3159）**: HIPRTC での実コンパイル（`__builtin_fmaf`・`expf`・`__uint_as_float`）、GPU `expf` と CPU の parity（`tests/paged_kv_real_device.rs`、ログ行 `ROCM_PARITY_PAGED_KV`）、wave64 での block 128 の動作。
 
+### #4366 の記録（常駐チェーンの CrossEntropy）
+
+- 常駐 CE 4 フック（`cross_entropy_loss_device_tracked`・`cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`）は ROCm で実装せず、既定の `Unsupported` を継承する。§2 の 144 件・§4 の表・内訳は変えない。
+- 理由: `memory_ops()` が `None` で常駐経路へ到達せず、チェーンの他の部品も既定のため（`docs/compat-gpu-fit-entry-decision.md` §10）。未実測。
+- テスト: `tests/cross_entropy_device_absent.rs`・`ops.rs` の `cross_entropy_device_parts_inherit_unsupported`・`crates/facade/tests/rocm_resident_chain_unsupported.rs`。
+
 ## 10. 起票手順（未実施）
 
 所有者の承認後に `update-issue-tree` で親 #3150 配下へ R0〜R13 を追加する。各 issue に `phase:7`・依存（`dependsOn`）・実機要否を書く。承認前は起票しない。本 doc の追加だけでは #3156 の受け入れ条件（起票）は未達のまま残る。
