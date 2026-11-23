@@ -353,22 +353,35 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// `use fandhe_ai_autodiff::Tape [as X];` と `use fandhe_ai_autodiff::{.., Tape [as X], ..};`
 /// （複数行可・行頭の `pub`／`pub(crate)` の有無は問わない）が導入する識別子
 /// （別名なしは `Tape`、別名ありは `X`）。いずれも前後が識別子の続きでないものに限る
-/// （`TapeF64`・`other_fandhe_ai_autodiff::Tape` は対象外）。`//` 以降の行コメントは無視する。
+/// （`TapeF64`・`other_fandhe_ai_autodiff::Tape` は対象外）。走査の前に既存の
+/// `strip_comments_and_literals` で行コメント・ブロックコメント・文字列（raw string 含む）を
+/// 空白へ置き換えるため、それらの中の例は無視する（#4356）。
 ///
 /// **契約（検出しない形。レビューで担保する）**: 再インポート・モジュール別名・
-/// cfg で分かれた宣言の整合・マクロ生成・関数内のローカル項目・`pub trait` のメソッド宣言・
-/// `pub unsafe fn`・`pub const fn`・`pub async fn` など `pub fn` 以外の前置修飾子付き宣言・
-/// 再エクスポート型の autodiff 側メソッド（論点 9 の既知の制限）。
-/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。
+/// cfg で分かれた宣言の整合・マクロ生成・マクロ内のソース・関数内のローカル項目・
+/// `pub trait` のメソッド宣言・`pub unsafe fn`・`pub const fn`・`pub async fn` など `pub fn` 以外の
+/// 前置修飾子付き宣言・再エクスポート型の autodiff 側メソッド（論点 9 の既知の制限）。
+/// さらに次はレビューで担保する（#4356。検出機構は増やさない）:
+/// - `fandhe_ai_autodiff::Tape` のパス・`use fandhe_ai_autodiff::Tape;` の途中に空白・改行を含む形。
+///   rustfmt が 1 行・空白なしへ直すため、`cargo fmt --check` を通ったソースには現れない。
+/// - const ジェネリックの既定値などシグネチャ中の波括弧（`<const N: usize = { 1 }>`）。シグネチャは
+///   丸括弧・角括弧の外の最初の `{`／`;` で打ち切るため、その波括弧より後ろは見ない。
+///
+/// **契約（過検出しうる形。fail-closed）**: 別モジュール・関数内の `use fandhe_ai_autodiff::Tape;` は
+/// 同一ファイル全体の名前として扱うため、別スコープの無修飾 `Tape`・`self::Tape`・`super::Tape` を
+/// 検出する。直前がちょうど `crate::` の `Tape` はクレートルートの公開 newtype に一意に決まるため除外する。
+/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。#4356 の契約整理は同 issue 本文に記載の持ち越し。
 fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     const RAW: &str = "fandhe_ai_autodiff::Tape";
-    let lines: Vec<&str> = src.lines().collect();
+    // コメント・文字列の中身は空白に置き換わる（行数は保たれる）。以降は `//` の切り出しを要さない。
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let lines: Vec<&str> = cleaned.lines().collect();
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     // 同一ファイルの `use fandhe_ai_autodiff::..` が導入する Tape の識別子を集める。
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let mut t = lines[i].split("//").next().unwrap_or("").trim();
+        let mut t = lines[i].trim();
         if let Some(r) = t.strip_prefix("pub(") {
             t = r.split_once(')').map_or("", |(_, rest)| rest).trim_start();
         } else if let Some(r) = t.strip_prefix("pub ") {
@@ -385,7 +398,7 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         while !stmt.contains(';') && i + 1 < lines.len() {
             i += 1;
             stmt.push(' ');
-            stmt.push_str(lines[i].split("//").next().unwrap_or(""));
+            stmt.push_str(lines[i]);
         }
         i += 1;
         let body = stmt.split(';').next().unwrap_or("").trim();
@@ -418,11 +431,23 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         }
     }
     // `needle` が前後とも識別子境界つきで `sig` に現れるか。
+    // 直前がちょうど `crate::`（その `crate` の前が識別子・`:`・`$` でない）なら、クレートルートの
+    // 項目を指す。名前が `Tape` のときは公開 newtype に一意に決まるため、内部 `Tape` の import
+    // （同一ファイルの別モジュール・関数内を含む）とは別物として除外する（#4356）。
+    let crate_qualified = |before: &str| {
+        before.strip_suffix("crate::").is_some_and(|pre| {
+            !pre.chars()
+                .next_back()
+                .is_some_and(|c| is_ident(c) || c == ':' || c == '$')
+        })
+    };
     let mentions = |sig: &str, needle: &str| {
         sig.match_indices(needle).any(|(pos, _)| {
             let before = sig[..pos].chars().next_back();
             let after = sig[pos + needle.len()..].chars().next();
-            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            !before.is_some_and(is_ident)
+                && !after.is_some_and(is_ident)
+                && !(needle == "Tape" && crate_qualified(&sig[..pos]))
         })
     };
     let mut hits = Vec::new();
@@ -437,7 +462,7 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         let mut sig = String::new();
         let mut depth = 0i32;
         'sig: while idx < lines.len() {
-            let code = lines[idx].split("//").next().unwrap_or("");
+            let code = lines[idx];
             idx += 1;
             for ch in code.chars() {
                 match ch {
@@ -499,6 +524,12 @@ fn raw_autodiff_tape_signature_scanner_follows_its_contract() {
         "pub(crate) use fandhe_ai_autodiff::{\n    Var,\n    Tape as Raw,\n};\npub fn f(v: &Raw) {}",
         "use fandhe_ai_autodiff::Tape;\npub fn f(v: &Tape) {}",
         "use fandhe_ai_autodiff::{Var, Tape};\npub fn f(v: &Tape) {}",
+        // `self::Tape` は `crate::Tape` ではないため除外しない。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(v: &self::Tape) {}",
+        // `&crate::Tape` と `&Tape` が同居する形は `&Tape` を検出する。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(a: &crate::Tape, b: &Tape) {}",
+        // 行頭のブロックコメントの後ろの `pub fn` も検出する。
+        "/* c */ pub fn f(v: &fandhe_ai_autodiff::Tape) {}",
     ];
     for src in leaks {
         assert_eq!(
@@ -521,11 +552,42 @@ fn raw_autodiff_tape_signature_scanner_follows_its_contract() {
         // 契約上の対象外（再インポート・モジュール別名。レビューで担保する）。
         "use crate::reexported::Tape as Raw;\npub fn f(v: &Raw) {}",
         "use fandhe_ai_autodiff as ad;\npub fn f(v: &ad::Tape) {}",
+        // 同一ファイルに内部 `Tape` の import があっても、`crate::Tape`（公開 newtype）は検出しない。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(v: &crate::Tape) {}",
+        // 別モジュール・関数内の import と `&crate::Tape`。
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &crate::Tape) {}",
+        "fn g() {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &crate::Tape) {}",
+        // ブロックコメント・raw string の中の例（複数行）は無視する。
+        "/*\npub fn f(v: &fandhe_ai_autodiff::Tape) {}\n*/",
+        "const S: &str = r#\"\npub fn f(v: &fandhe_ai_autodiff::Tape) {}\n\"#;",
+        // 契約上の対象外（rustfmt 済みソースには現れない。レビューで担保する）: パス・`use` 途中の空白・改行。
+        "pub fn f(v: &fandhe_ai_autodiff\n::Tape) {}",
+        "pub fn f(v: &fandhe_ai_autodiff :: Tape) {}",
+        "use fandhe_ai_autodiff\n    ::Tape;\npub fn f(v: &Tape) {}",
+        // 契約上の対象外: const ジェネリックの波括弧でシグネチャが打ち切られる。
+        "pub fn f<const N: usize = { 1 }>(v: &fandhe_ai_autodiff::Tape) {}",
     ];
     for src in non_leaks {
         assert!(
             raw_autodiff_tape_in_pub_signatures(src).is_empty(),
             "検出しない形が検出された: {src}"
+        );
+    }
+}
+
+/// [`raw_autodiff_tape_in_pub_signatures`] の契約「過検出しうる形（fail-closed）」を 1 件の検出として固定する
+/// （#4356）。別スコープの import と同名の無修飾・`super::` 修飾の `Tape` は、名前解決をしないため検出される。
+/// 将来スコープ解決を入れて過検出が消えた場合は、この期待値を契約とあわせて更新する。
+#[test]
+fn raw_autodiff_tape_signature_scanner_known_over_detections_are_fixed() {
+    for src in [
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &Tape) {}",
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &super::Tape) {}",
+    ] {
+        assert_eq!(
+            raw_autodiff_tape_in_pub_signatures(src).len(),
+            1,
+            "契約上の過検出が固定どおりでない: {src}"
         );
     }
 }
