@@ -183,6 +183,24 @@ fn five_entry_points_agree_on_stopped_epoch() {
         .fit_with_weights(&x, &y, cfg(), &FitWeights::new(), None, &mut cb(), &[])
         .unwrap();
     assert_eq!(weights.stopped_epoch, base, "fit_with_weights");
+
+    // 全要素 1.0 の sample_weight で重み付き経路（is_non_default）へ実際に入る。
+    let sw = vec![1.0f32; N];
+    let weighted = model(0.1, Loss::Mse)
+        .fit_with_weights(
+            &x,
+            &y,
+            cfg(),
+            &FitWeights::new().sample_weight(&sw),
+            None,
+            &mut cb(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        weighted.stopped_epoch, base,
+        "fit_with_weights(sample_weight)"
+    );
 }
 
 #[test]

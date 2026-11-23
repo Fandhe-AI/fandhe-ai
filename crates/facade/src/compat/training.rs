@@ -734,7 +734,9 @@ pub struct History {
     ///
     /// `fit_with_callbacks` の戻り値から直接読める。`&cbs[i]` を
     /// `Callback::EarlyStopping(es)` でマッチして `es.stopped_epoch()` を読む
-    /// 方法でも同じ値が得られる。
+    /// 方法でも同じ値が得られる（読めるのは停止を要求した `EarlyStopping` 自身。
+    /// 複数登録して後ろの callback だけが停止を要求した場合、履歴は `Some(epoch)` でも
+    /// 先頭の `EarlyStopping` は `None` を返す）。
     ///
     /// ```
     /// use fandhe_ai::compat::{Callback, EarlyStopping, FitConfig, Loss, Monitor, Optimizer, Sequential};
