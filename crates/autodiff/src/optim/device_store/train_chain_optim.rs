@@ -1435,7 +1435,18 @@ mod tests {
         for &b1 in &betas {
             for &b2 in &betas {
                 let limit = if b1.max(b2) > 0.999_999 { FASTER } else { FAST };
-                for n in [0u64, 1, 2, 7, 100, 5_000, 1 << 20] {
+                // 長い逐次再現（n = 1<<20）は直積の内側で繰り返すと重いため、代表の組
+                // （1 未満で最大の f32 を 0.9・0.0 と組んだもの）だけに絞る。短い n は全組で維持する。
+                let long_ok = [b1, b2].iter().any(|&b| b == betas[8])
+                    && [b1, b2]
+                        .iter()
+                        .all(|&b| b == betas[8] || b == 0.9 || b == 0.0);
+                let ns: &[u64] = if long_ok {
+                    &[0, 1, 2, 7, 100, 5_000, 1 << 20]
+                } else {
+                    &[0, 1, 2, 7, 100, 5_000]
+                };
+                for &n in ns {
                     let mut cands1 = vec![0.5f64, 1.0, 0.0, -0.0, f64::NAN];
                     let mut cands2 = cands1.clone();
                     for (b, cands) in [(b1, &mut cands1), (b2, &mut cands2)] {

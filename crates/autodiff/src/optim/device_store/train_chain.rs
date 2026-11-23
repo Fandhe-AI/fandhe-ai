@@ -4017,8 +4017,8 @@ mod tests {
                 assert!(end.d2h <= p + s, "{end:?} P {p} S {s}");
                 // 現状の観測値は重み 1 + m 1 + v 1 の 3 回（待ちも 3 回）だが、これは観測値であって契約ではない。
                 // 待ち 1 回への縮約（#4376）などで上限内へ減っても失敗させない。検査するのは §12 の上限と、
-                // 禁止方向（終了時の H2D）が 0 であることだけ（待ちの上限は D2H の上限と同じ P + S）。
-                assert!(end.waits <= p + s, "{end:?} P {p} S {s}");
+                // 禁止方向（終了時の H2D）が 0 であることだけ。待ち回数は観測値の出力にとどめる
+                // （§12 の ≤ 1 は一括取得を実装する #4376 で検査する。§13 判断 7 の P + S への定め直しは宣言していない）。
                 println!("end-of-fit transfers (observed, not asserted exactly): {end:?}");
                 // 開始（持ち越し）: 新しい store の構築 + 状態の取り込み。
                 let (tape2, mut store2, c2) = setup_params(params);
