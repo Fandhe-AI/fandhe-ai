@@ -45,6 +45,10 @@ pub struct ResidentInput {
     buf: DeviceBuffer<f32>,
     store_id: u64,
     device: Device,
+    /// 検証済みのクラス target（`[m]` のクラス添字を f32 に符号化したもの）のときだけ `Some(C)`
+    /// （`C` は検証に使ったクラス数）。CrossEntropy のチェーン（イシュー #4363）は、生の f32 入力が
+    /// 検証を経ずに部品へ届かないよう、このハンドルだけを受ける。非公開フィールドで外から作れない。
+    class_targets: Option<usize>,
 }
 
 impl ResidentInput {
@@ -54,7 +58,29 @@ impl ResidentInput {
             buf,
             store_id,
             device,
+            class_targets: None,
         }
+    }
+
+    /// 検証済みクラス target の構築入口（`optim::resident_train_chain::upload_class_targets` だけが呼ぶ。
+    /// 範囲検証・符号化上限の検査を済ませた後に限る）。
+    pub(super) fn new_class_targets(
+        buf: DeviceBuffer<f32>,
+        store_id: u64,
+        device: Device,
+        num_classes: usize,
+    ) -> Self {
+        Self {
+            buf,
+            store_id,
+            device,
+            class_targets: Some(num_classes),
+        }
+    }
+
+    /// 検証済みクラス target ならその検証時のクラス数 `C`。
+    pub(crate) fn class_targets(&self) -> Option<usize> {
+        self.class_targets
     }
 
     /// 入力の shape。

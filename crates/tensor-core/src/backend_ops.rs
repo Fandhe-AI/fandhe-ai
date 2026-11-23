@@ -4587,6 +4587,95 @@ pub trait BackendOps {
         self.mse_loss_backward_device(pred, target, scale)
     }
 
+    /// CrossEntropy（mean）forward をデバイス入出力で行う（イシュー #4363。常駐チェーンへ CE を
+    /// 結線するための内部 trait の非破壊拡張で、公開 API ではない。決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §9・設計 `docs/train-step-resident-parts-design.md` §3）。
+    /// 入口は `_tracked` だけ（設計 §3。トークンなしの encode-only 入口は作らない）。
+    ///
+    /// # 意味論
+    /// - `logits` は shape `[m, C]`（行優先・class 軸 = 1）、`targets` は shape `[m]` で、
+    ///   クラス添字を `f32` に符号化した値（2^24 以下の整数は `f32` で厳密）。
+    /// - `loss = (Σ_s (lse_s − logits[s, t_s])) / m`。`lse` は行最大値シフトで安定化し、和は `f32` の逐次加算
+    ///   （Tape 参照 `eval::cross_entropy_loss` と同じ演算順。bit 一致の比較先）。出力は shape `[]`。
+    /// - mean 固定（reduction 引数は持たない）。
+    ///
+    /// # 境界検査（REQ-8・OWASP A03）
+    /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
+    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
+    /// トークンへ登録する。
+    ///
+    /// # 空形状
+    /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
+    /// 対象外で、実装は書き込み前に [`BackendError::Unsupported`] を返す（MSE 部品の `_into` 版が空形状を
+    /// 確保版へ委ねるのとは違い、CE 部品は委ねる先がない。Tape 参照が空バッチに返す平均 loss `0.0` の
+    /// 再現は行わない）。チェーン入口も空バッチを `Unsupported` で拒否する。
+    ///
+    /// # デフォルト実装
+    /// 既定は [`BackendError::Unsupported`]（ホストへ黙示フォールバックしない。A08）。
+    fn cross_entropy_loss_device_tracked(
+        &self,
+        _logits: &DeviceBuffer<f32>,
+        _targets: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "cross_entropy_loss_device_tracked: default fail-safe (no device-resident \
+             CrossEntropy forward kernel available)"
+                .into(),
+        ))
+    }
+
+    /// CrossEntropy（mean）backward `dLogits = (softmax(logits) − onehot(t)) · scale` を
+    /// デバイス入出力で行う（#4363）。出力は `logits.shape()`。`scale` はホストで
+    /// `cross_entropy_loss_scale(1.0, m, Mean)`（= `1.0 / m`）を計算した値。入力契約・境界検査・既定実装は
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ。`dTargets` は作らない（整数ラベルは微分対象外）。
+    fn cross_entropy_loss_backward_device_tracked(
+        &self,
+        _logits: &DeviceBuffer<f32>,
+        _targets: &DeviceBuffer<f32>,
+        _scale: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "cross_entropy_loss_backward_device_tracked: default fail-safe (no device-resident \
+             CrossEntropy backward kernel available)"
+                .into(),
+        ))
+    }
+
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ計算を既存のスカラー出力 `out`
+    /// （shape `[]`・numel 1）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`]
+    /// と同じだが、空形状は確保版へ委ねず両入口とも対象外の `Unsupported`。
+    /// [`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    fn cross_entropy_loss_device_into_tracked(
+        &self,
+        _logits: &DeviceBuffer<f32>,
+        _targets: &DeviceBuffer<f32>,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "cross_entropy_loss_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::cross_entropy_loss_backward_device_tracked`] と同じ計算を既存の出力 `out`
+    /// （`logits` と同じ shape）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`] と同じだが、
+    /// 空形状は確保版へ委ねず両入口とも対象外。[`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    fn cross_entropy_loss_backward_device_into_tracked(
+        &self,
+        _logits: &DeviceBuffer<f32>,
+        _targets: &DeviceBuffer<f32>,
+        _scale: f32,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "cross_entropy_loss_backward_device_into_tracked: not supported by this backend"
+                .to_string(),
+        ))
+    }
+
     /// dW の GEMM（`out[out_offset..+m*n] = A @ B`、`bias` が `Some` のときは
     /// `B` の行方向和を `out[bias_offset..+n]` へ）を、デバイス常駐の view を
     /// 入力・`DeviceBuffer` を出力として行う（イシュー #3220・設計
@@ -6764,6 +6853,33 @@ mod tests {
             }
             other => panic!("expected both to return the same Unsupported error: {other:?}"),
         }
+        assert!(!token.is_set());
+    }
+
+    /// CrossEntropy 部品の既定はすべて fail-safe の `Unsupported`（#4363。入口は `_tracked` のみ）。
+    #[test]
+    fn cross_entropy_device_defaults_are_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let l = empty_device_buffer(Device::Cpu);
+        let t = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        assert!(matches!(
+            ops.cross_entropy_loss_device_tracked(&l, &t, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.cross_entropy_loss_backward_device_tracked(&l, &t, 1.0, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        let mut out = empty_device_buffer(Device::Cpu);
+        assert!(matches!(
+            ops.cross_entropy_loss_device_into_tracked(&l, &t, &mut out, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.cross_entropy_loss_backward_device_into_tracked(&l, &t, 1.0, &mut out, &token),
+            Err(BackendError::Unsupported(_))
+        ));
         assert!(!token.is_set());
     }
 

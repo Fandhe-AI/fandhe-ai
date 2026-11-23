@@ -39,14 +39,20 @@ pub mod resident_param_groups {
     pub use super::device_store::device_param_store_with_slot_groups;
 }
 
-/// 常駐学習チェーンの optimizer 選択（SGD／Adam／AdamW）の内部入口と、Adam 系の状態の
-/// ホストへの書き出し・取り込み（イシュー #4368・決定記録 `docs/compat-gpu-fit-entry-decision.md`
-/// §9 段階 1）。`resident_param_groups` と同じ理由でフリー関数をこの `pub mod` に置く
-/// （facade は再エクスポートしない。宣言位置は `tests/api_surface.rs` が検査する）。
+/// 常駐学習チェーンの内部入口（facade は再エクスポートしない）。`DeviceParamStore` の inherent
+/// `pub fn` は facade が型ごと再エクスポートして公開面になるため、`resident_param_groups` と同じく
+/// フリー関数をこの `pub mod` に置く（宣言位置は `tests/api_surface.rs` が固定する）。
+/// - 損失種別つき入口（イシュー #4363。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17
+///   項目 1）: CrossEntropy。既存の MSE 固定の入口（`train_step_device_chain`）の挙動・
+///   シグネチャは変えない
+/// - optimizer 選択（SGD／Adam／AdamW）と Adam 系の状態のホストへの書き出し・取り込み
+///   （イシュー #4368。同 §9 段階 1）
 pub mod resident_train_chain {
     pub use super::device_store::{
-        ResidentChainOptimizer, export_adam_state, import_adam_state,
-        train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
+        ResidentChainLoss, ResidentChainOptimizer, export_adam_state, import_adam_state,
+        train_step_device_chain_with_loss, train_step_device_chain_with_optimizer,
+        upload_class_targets, validate_train_step_device_chain_with_loss,
+        validate_train_step_device_chain_with_optimizer,
     };
 }
 pub use sgd::{Sgd, SgdConfig};

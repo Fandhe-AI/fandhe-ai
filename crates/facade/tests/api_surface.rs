@@ -19839,9 +19839,14 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
 }
 
 /// [`workspace_keeps_resident_train_chain_optimizer_entry_internal`] の facade 側検出本体。
-/// `cleaned` はコメント・リテラル除去済みの facade ソース。`optim::resident_train_chain` の
-/// 名前（モジュール名・フリー関数・型）を `pub use` で再公開する宣言は `pub-use:<rel>`、
-/// 内部入口の関数名と同名の `fn` 宣言は `decl:<rel>`、参照は `mention:<rel>` として返す。
+/// `cleaned` はコメント・リテラル除去済みの facade ソース。再公開の検出は
+/// `workspace_keeps_resident_train_chain_entry_internal`（#4363）と同じ
+/// [`reexported_mentions`]・[`reexports_autodiff_optim_parent`] を共用する（走査を二重に持たない。
+/// 検出対象の範囲は両関数の契約に限り、それ以外の構文の未検出までは保証しない）。
+/// 返す値: 内部入口の名前（モジュール名・フリー関数・型）を含む `pub use`、または親モジュール経由の
+/// 再エクスポートは `pub-use:<rel>`、内部入口の関数名と同名の `fn` 宣言は `decl:<rel>`、内部入口の
+/// 関数名・型の参照は `mention:<rel>`（モジュール名 `resident_train_chain` は #4363 の CE 入口の
+/// テストも参照するため `mention` の対象にしない）。
 fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
     const MODULE: &str = "resident_train_chain";
     const NAMES: [&str; 5] = [
@@ -19852,35 +19857,13 @@ fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<Strin
         "import_adam_state",
     ];
     let mut out = Vec::new();
-    let is_name = |t: &str| t == MODULE || NAMES.contains(&t);
     let tokens = tokenize_including_punctuation(cleaned);
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if tokens[i] == "pub" && tokens.get(i + 1).map(String::as_str) == Some("use") {
-            let mut end = i + 2;
-            while end < tokens.len() && tokens[end] != ";" {
-                end += 1;
-            }
-            let decl = &tokens[i + 2..end.min(tokens.len())];
-            // 個別名・モジュール名の再公開に加え、親モジュール（`optim`／`device_store`／
-            // autodiff クレート本体）からの一括 `*` 再エクスポートも、内部入口を公開面へ
-            // 出しうるため違反とする。
-            let is_parent =
-                |t: &String| matches!(t.as_str(), "optim" | "device_store" | "fandhe_ai_autodiff");
-            let glob_of_parent = decl.iter().any(|t| t == "*") && decl.iter().any(is_parent);
-            // 親モジュール自体の再公開（`optim as alias;`・末尾の `optim;`・`{self}`）は
-            // `resident_train_chain` を別名経由で公開面へ出すため違反とする。
-            let parent_itself = decl.iter().enumerate().any(|(j, t)| {
-                is_parent(t) && matches!(decl.get(j + 1).map(String::as_str), None | Some("as"))
-            }) || (decl.iter().any(is_parent)
-                && decl.iter().any(|t| t == "self"));
-            if decl.iter().any(|t| is_name(t)) || glob_of_parent || parent_itself {
-                out.push(format!("pub-use:{rel}"));
-            }
-            i = (end + 1).min(tokens.len());
-            continue;
-        }
-        i += 1;
+    let mut reexport_targets: Vec<&str> = NAMES.to_vec();
+    reexport_targets.push(MODULE);
+    if !reexported_mentions(&tokens, &reexport_targets).is_empty()
+        || reexports_autodiff_optim_parent(&tokens)
+    {
+        out.push(format!("pub-use:{rel}"));
     }
     if NAMES
         .iter()
@@ -19888,7 +19871,7 @@ fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<Strin
     {
         out.push(format!("decl:{rel}"));
     }
-    if tokens.iter().any(|t| is_name(t)) {
+    if tokens.iter().any(|t| NAMES.contains(&t.as_str())) {
         out.push(format!("mention:{rel}"));
     }
     out
@@ -19919,7 +19902,8 @@ fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
 /// `pub use` で公開面に出す・同名 fn を宣言する・別ファイルから参照するのは違反。
 /// `DeviceParamStore` の inherent `pub fn` にせずフリー関数にしているのは、facade が型ごと
 /// 再エクスポートして公開面になるのを避けるため（#3837 の `resident_param_groups` と同じ理由）。
-/// 公開形（`fit_on` 等）は #4375 以降の別承認。
+/// 公開形（`fit_on` 等）は #4375 以降の別承認。再公開の検出範囲は [`reexported_mentions`]・
+/// [`reexports_autodiff_optim_parent`] の契約に限る。
 #[test]
 fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     const FNS: [&str; 4] = [
@@ -19985,7 +19969,7 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     assert_eq!(
         facade_findings,
         ["mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs"],
-        "内部入口を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
+        "内部入口（関数・型）を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
     );
 
     // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
@@ -20029,15 +20013,13 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
             "{src}"
         );
     }
+    // 親モジュール経由の再公開は `reexports_autodiff_optim_parent` の契約の範囲の構文だけを検出する。
     for src in [
         "pub use fandhe_ai_autodiff::optim::*;",
         "pub use fandhe_ai_autodiff::*;",
-        "pub use fandhe_ai_autodiff::optim::{self, *};",
         "pub use fandhe_ai_autodiff::optim as autodiff_optim;",
         "pub use fandhe_ai_autodiff::optim;",
-        "pub use fandhe_ai_autodiff::optim::device_store as ds;",
         "pub use fandhe_ai_autodiff as inner;",
-        "pub use fandhe_ai_autodiff::optim::{self as o};",
     ] {
         assert!(
             probe("facade/src/lib.rs", src)
@@ -20046,6 +20028,8 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
             "{src}"
         );
     }
+    // 非公開の `use` は再公開ではない。
+    assert!(probe("facade/src/lib.rs", "use fandhe_ai_autodiff::optim::*;").is_empty());
     for name in FNS {
         let src = format!("pub fn {name}() {{}}");
         assert!(
@@ -52979,4 +52963,237 @@ fn rocm_device_usage_doctests_are_present_and_compiled() {
     assert!(!doctest_probe_violations("t", &hidden, &needle).is_empty());
     let ignored = ["```ignore", "fandhe_ai::Device::Rocm(_) => {}", "```"].map(String::from);
     assert!(!doctest_probe_violations("t", &ignored, &needle).is_empty());
+}
+/// イシュー #4363: 常駐チェーンの CrossEntropy 内部入口（`optim::resident_train_chain`）は
+/// facade の公開面に出ない。`train_step_device_chain_with_loss`・`upload_class_targets`・
+/// `validate_train_step_device_chain_with_loss` は
+/// `autodiff/src/optim/device_store/train_chain.rs` に 1 件ずつだけ宣言され、facade の `src/` の
+/// 非テストファイル（`*_tests_*.rs` 以外）は内部入口名を含む `pub use`（再エクスポート）を持たない。
+/// 内部呼び出し（設計記録 §17 の `fit_on` 内部実装等）は公開面に出ないため許容する。
+/// 再エクスポートの検出範囲は `reexported_mentions`・`reexports_autodiff_optim_parent` の契約に
+/// 限る（それ以外の構文は対象外で、未検出であることまでは保証しない）。
+#[test]
+fn workspace_keeps_resident_train_chain_entry_internal() {
+    const NAMES: [&str; 3] = [
+        "train_step_device_chain_with_loss",
+        "upload_class_targets",
+        "validate_train_step_device_chain_with_loss",
+    ];
+    const MENTIONS: [&str; 5] = [
+        "resident_train_chain",
+        "train_step_device_chain_with_loss",
+        "upload_class_targets",
+        "ResidentChainLoss",
+        "validate_train_step_device_chain_with_loss",
+    ];
+    let crates_dir = workspace_crates_dir();
+    let mut declared: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut facade_hits: Vec<String> = Vec::new();
+    // 走査対象の `src/` を 1 つ処理する。`visit_rs_files` が走査失敗を panic で伝播する（fail-closed）。
+    let mut scan = |src_dir: &Path| {
+        visit_rs_files(src_dir, &mut |path, content| {
+            let rel = path
+                .strip_prefix(&crates_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            for name in NAMES {
+                let count = count_fn_declarations_by_name(&tokens, name);
+                if count > 0 {
+                    declared.insert((rel.clone(), name.to_string()), count);
+                }
+            }
+            let is_test_file = rel
+                .rsplit('/')
+                .next()
+                .is_some_and(|f| f.contains("_tests_"));
+            if rel.starts_with("facade/src/") && !is_test_file {
+                for m in reexported_mentions(&tokens, &MENTIONS) {
+                    facade_hits.push(format!("{rel}:{m}"));
+                }
+                if reexports_autodiff_optim_parent(&tokens) {
+                    facade_hits.push(format!("{rel}:親モジュール経由の再エクスポート"));
+                }
+            }
+        });
+    };
+    // 必須の `facade/src` は列挙に頼らず直接走査する（列挙から漏れても検査が空振りしない）。
+    let facade_src = crates_dir.join("facade").join("src");
+    assert!(facade_src.is_dir(), "facade/src が存在しない");
+    scan(&facade_src);
+    // ほかのクレートは列挙して走査する。列挙エラー（`read_dir`・エントリ）は握り潰さず panic で
+    // 伝播する（`visit_rs_files` と同じ fail-closed 方針）。
+    let mut crate_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&crates_dir)
+        .unwrap_or_else(|e| panic!("workspace crates の read_dir に失敗: {e}"))
+        .map(|e| {
+            e.unwrap_or_else(|err| panic!("workspace crates のエントリ列挙に失敗: {err}"))
+                .path()
+        })
+        .filter(|p| p.is_dir() && p != &crates_dir.join("facade"))
+        .collect();
+    crate_dirs.sort();
+    for crate_dir in &crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if src_dir.is_dir() {
+            scan(&src_dir);
+        }
+    }
+    let file = "autodiff/src/optim/device_store/train_chain.rs".to_string();
+    let expected: std::collections::BTreeMap<(String, String), usize> = NAMES
+        .iter()
+        .map(|n| ((file.clone(), n.to_string()), 1usize))
+        .collect();
+    assert_eq!(
+        declared, expected,
+        "内部入口の宣言位置・件数が承認形と異なる"
+    );
+    assert!(
+        facade_hits.is_empty(),
+        "facade が内部入口を `pub use` で再公開している: {facade_hits:?}"
+    );
+
+    // 正のプローブ: 再エクスポートは検出し、内部呼び出し・非公開 use は許容する。
+    let hits = |src: &str| reexported_mentions(&tokenize_including_punctuation(src), &MENTIONS);
+    assert!(
+        !hits("pub use fandhe_ai_autodiff::optim::resident_train_chain::upload_class_targets;")
+            .is_empty()
+    );
+    assert!(!hits("pub(crate) use a::{b, train_step_device_chain_with_loss};").is_empty());
+    assert!(!hits("pub use a::resident_train_chain::*;").is_empty());
+    // 親モジュール経由のうち、検出対象と定めた構文（`reexports_autodiff_optim_parent` の契約）だけを
+    // 検出する。`nn::optim` は別モジュールで対象外。
+    let parent = |src: &str| reexports_autodiff_optim_parent(&tokenize_including_punctuation(src));
+    assert!(parent("pub use fandhe_ai_autodiff::optim::*;"));
+    assert!(parent("pub use fandhe_ai_autodiff::optim;"));
+    assert!(parent("pub use fandhe_ai_autodiff::optim as o;"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim, Tape};"));
+    assert!(parent("pub use fandhe_ai_autodiff::*;"));
+    assert!(parent("pub use fandhe_ai_autodiff as autodiff;"));
+    assert!(parent("pub use fandhe_ai_autodiff;"));
+    assert!(parent("pub use {fandhe_ai_autodiff as a, Tape};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
+    assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
+    assert!(!parent(
+        "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
+    ));
+    assert!(!parent("use fandhe_ai_autodiff::optim::*;"));
+    assert!(hits("fn f() { upload_class_targets(); }").is_empty());
+    assert!(hits("use a::resident_train_chain::upload_class_targets;").is_empty());
+}
+
+/// `pub use`／`pub(...) use` 文（`;` まで）に含まれる `mentions` のトークンを返す
+/// （#4363。内部呼び出しは対象外で、内部入口名が文中に現れる再エクスポートだけを検出する。
+/// 名前が現れない再公開〈親モジュール経由〉は `reexports_autodiff_optim_parent` の契約の範囲だけ）。
+fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "pub" {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t == "(") {
+                while j < tokens.len() && tokens[j] != ")" {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t == "use") {
+                let mut k = j + 1;
+                while k < tokens.len() && tokens[k] != ";" {
+                    for m in mentions {
+                        if tokens[k] == *m && !found.contains(m) {
+                            found.push(*m);
+                        }
+                    }
+                    k += 1;
+                }
+                i = k;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// `pub use ...fandhe_ai_autodiff...` 文（`;` まで）が親モジュール経由で内部入口を公開しうる形かを返す
+/// （#4363。`resident_train_chain` は名前を書かなくても親経由で公開されうる）。
+///
+/// # 検出対象の範囲（契約。網羅的な保証ではなく、次の構文に限る）
+/// 検出する（いずれも `pub`／`pub(...)` の `use` 文のトークン列上）:
+/// - `optim::*`・`optim::{*}`（`optim` 直下の glob）
+/// - `optim` モジュール名そのものの再公開（`...::optim;`・`...::optim as x;`・グループ内の
+///   `{optim, ..}`）
+/// - crate ルートの glob（`fandhe_ai_autodiff::*`）
+/// - crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・`{fandhe_ai_autodiff, ..}`）
+///
+/// 検出しない（対象外。検出機構は足さない。所有者承認 2026-11-23・#4363/PR #4440）:
+/// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
+/// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
+/// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
+///
+/// `nn::optim` は別モジュールのため対象外。facade は autodiff を直接参照する前提での検査である。
+fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "pub" {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t == "(") {
+                while j < tokens.len() && tokens[j] != ")" {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t == "use") {
+                let mut k = j + 1;
+                let mut end = k;
+                while end < tokens.len() && tokens[end] != ";" {
+                    end += 1;
+                }
+                let stmt = &tokens[k..end.min(tokens.len())];
+                if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
+                    for (n, t) in stmt.iter().enumerate() {
+                        // crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・
+                        // `pub use {fandhe_ai_autodiff, ..};`）。パスの続き（`::`）が無い場合だけ該当。
+                        if t == "fandhe_ai_autodiff"
+                            && matches!(
+                                stmt.get(n + 1).map(String::as_str),
+                                None | Some(";") | Some(",") | Some("}") | Some("as")
+                            )
+                        {
+                            return true;
+                        }
+                        let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
+                        let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
+                        let next = stmt.get(n + 1).map(String::as_str);
+                        if t == "optim"
+                            && !after_nn
+                            && (matches!(
+                                next,
+                                None | Some(";") | Some(",") | Some("}") | Some("as")
+                            ) || (next == Some(":")
+                                && stmt.get(n + 3).is_some_and(|x| x == "*"))
+                                || (next == Some(":")
+                                    && stmt.get(n + 3).is_some_and(|x| x == "{")
+                                    && stmt.get(n + 4).is_some_and(|x| x == "*")))
+                        {
+                            return true;
+                        }
+                        if t == "*"
+                            && prev_is_path_sep
+                            && n >= 3
+                            && stmt[n - 3] == "fandhe_ai_autodiff"
+                        {
+                            return true;
+                        }
+                    }
+                }
+                k = end;
+                i = k;
+            }
+        }
+        i += 1;
+    }
+    false
 }

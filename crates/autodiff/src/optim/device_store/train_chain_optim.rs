@@ -43,6 +43,7 @@ use crate::optim::resident_input::{ResidentInput, TrainStepLoss};
 use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 
+use super::train_chain::{ChainLoss, ChainMode};
 use super::{AdamHyperparams, AdamStepKind, AdamStoreState, ChainStep, DeviceParamStore};
 
 /// 常駐学習チェーンの更新段（イシュー #4368）。損失の種別とは直交する軸。
@@ -100,8 +101,14 @@ pub fn train_step_device_chain_with_optimizer<'t>(
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
 ) -> Result<TrainStepLoss, BackendError> {
-    // 新入口は Adam 履歴つき store への SGD を拒否する（strict）。既存の SGD 入口は従来の検証を保つ。
-    store.train_step_device_chain_with(tape, x, y, steps, optimizer, true)
+    // 新入口は Adam 履歴つき store への SGD を拒否し、書き込み後の `Unsupported` を区別する
+    // （`optimizer_entry`）。既存の SGD・CE 入口は従来の検証・失敗の型を保つ。
+    let mode = ChainMode {
+        optimizer,
+        loss_kind: ChainLoss::Mse,
+        optimizer_entry: true,
+    };
+    store.train_step_device_chain_with(tape, x, y, steps, mode)
 }
 
 /// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし）。facade の
@@ -114,7 +121,12 @@ pub fn validate_train_step_device_chain_with_optimizer<'t>(
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
 ) -> Result<(), BackendError> {
-    store.validate_train_step_device_chain_with(tape, x, y, steps, optimizer, true)
+    let mode = ChainMode {
+        optimizer,
+        loss_kind: ChainLoss::Mse,
+        optimizer_entry: true,
+    };
+    store.validate_train_step_device_chain_with(tape, x, y, steps, mode)
 }
 
 fn invalid(who: &str, msg: &str) -> AutodiffError {

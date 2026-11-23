@@ -23,7 +23,7 @@
 use super::*;
 use fandhe_ai_autodiff::optim::SgdConfig;
 
-/// 決定的な擬似乱数（`-0.5` シフト）。
+/// 決定的な擬似乱数（`-0.5` シフト）。CE 側テスト（`train_step_chain_ce_tests_4363`）と共有する。
 pub(super) fn xorshift_fill(seed: u64, len: usize) -> Vec<f32> {
     let mut state = seed;
     (0..len)
