@@ -39,6 +39,8 @@
 //!   poison しない。params・velocity・`step_count`・`sgd_used` は不変
 //! - 書き込み前の `DeviceContextCaptureInProgress`（一時的な capture 衝突）も params 未変更のため
 //!   poison せずそのまま返す（`predict_device_chain` と同じ扱い）
+//! - SGD／Adam 段の `Unsupported` は勾配書き込み後のため `KernelLaunchFailed` へ変換する。前 step の loss が
+//!   MSE 段で上書きされた後の `Unsupported` も同様（未使用なら loss・世代を戻して `Unsupported` のまま返す）
 //! - それ以外の `Err`（書き込み後の失敗・SGD の失敗）は `step()` と同じく store を poison する
 //!   （SGD 段の `DeviceContextCaptureInProgress` だけは params 未変更のため poison しない）
 //! - どの失敗経路でも、encode 済みの中間バッファは drop せず `train_chain_hold` へ退避する
@@ -529,6 +531,7 @@ impl DeviceParamStore {
 
         let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
         let reuse_loss = self.train_chain_loss.take();
+        let had_prev_loss = reuse_loss.is_some();
         if reuse_loss.is_some() {
             self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         }
@@ -537,6 +540,26 @@ impl DeviceParamStore {
         self.train_chain_caps = scratch.caps;
         self.train_chain_grad = Some(grad);
         if let Err((e, written)) = encoded {
+            // 前 step の loss バッファが未使用（forward の途中で止まり MSE 段へ届いていない）なら、
+            // 書き込み前の `Unsupported`・capture 衝突では loss と世代を元へ戻して直前の
+            // `TrainStepLoss` を読める状態に保つ。MSE 段へ届いた後は再利用 loss へ書き込み済み
+            // でありうるため戻さない（下で `Unsupported` を実行時エラーへ変換する）。
+            let pre_write_benign = !written
+                && matches!(
+                    e,
+                    BackendError::Unsupported(_)
+                        | BackendError::DeviceContextCaptureInProgress { .. }
+                );
+            let mut prev_loss_restored = false;
+            if pre_write_benign
+                && had_prev_loss
+                && let Some(prev) = scratch.reuse.loss.take()
+            {
+                self.train_chain_loss = Some(prev);
+                self.train_chain_generation = self.train_chain_generation.wrapping_sub(1);
+                prev_loss_restored = true;
+            }
+            let prev_loss_clobbered = pre_write_benign && had_prev_loss && !prev_loss_restored;
             let (loss_opt, hold) = scratch.into_held();
             // 成功経路と同様、中間バッファは GPU 処理の完了まで store が保持する（loss も含む）。
             let mut keep = hold;
@@ -563,6 +586,15 @@ impl DeviceParamStore {
                     "DeviceParamStore::train_step_device_chain: a component reported Unsupported \
                      after the gradient write (not a pre-write Unsupported; do not fall back): \
                      {msg}"
+                )));
+            }
+            // 勾配書き込み前でも、再利用した loss バッファが MSE 段で上書きされた後の
+            // `Unsupported` は「何も変わっていない」とは言えない（直前の loss ハンドルは失効済み）。
+            if prev_loss_clobbered && let BackendError::Unsupported(msg) = &e {
+                return Err(BackendError::KernelLaunchFailed(format!(
+                    "DeviceParamStore::train_step_device_chain: a component reported Unsupported \
+                     after the previous loss buffer was overwritten (not a pre-write Unsupported; \
+                     do not fall back): {msg}"
                 )));
             }
             return Err(e);
@@ -604,6 +636,16 @@ impl DeviceParamStore {
                     self.poisoned.store(true, Ordering::SeqCst);
                 } else if velocity_is_new {
                     self.velocity = None;
+                }
+                // 勾配ワークスペースは書き込み済みのため、`Unsupported` をそのまま返すと
+                // 「書き込み前の `Unsupported`」（Tape 経路への全体フォールバック条件。設計記録
+                // §6・§17 項目 2）と区別できない。実行時エラーへ変換する（Adam 段と同じ）。
+                if let BackendError::Unsupported(msg) = &e {
+                    return Err(BackendError::KernelLaunchFailed(format!(
+                        "DeviceParamStore::train_step_device_chain: SGD update is unsupported \
+                         after the gradient write (not a pre-write Unsupported; do not fall \
+                         back): {msg}"
+                    )));
                 }
                 return Err(e);
             }
@@ -1512,6 +1554,12 @@ mod tests {
         AdamFails,
         /// Adam 段が最初の 1 回だけ capture 衝突（params・m・v は未変更）。
         AdamCaptureBusyOnce,
+        /// SGD 段が `Unsupported`（勾配書き込み後）。
+        SgdUnsupported,
+        /// 2 step 目以降の forward が `Unsupported`（直前 step の loss は未使用）。
+        ForwardUnsupportedFromSecondStep,
+        /// 2 step 目以降の最初の dW が `Unsupported`（MSE 段は通過済み）。
+        FirstDwUnsupportedFromSecondStep,
     }
 
     struct Rec {
@@ -1687,6 +1735,9 @@ mod tests {
             if self.fault == Fault::SgdFails {
                 return Err(BackendError::KernelLaunchFailed("mock sgd".into()));
             }
+            if self.fault == Fault::SgdUnsupported {
+                return Err(BackendError::Unsupported("mock sgd".into()));
+            }
             Ok(())
         }
         fn adam_step_device_tracked(
@@ -1725,7 +1776,10 @@ mod tests {
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.forward.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            if self.fault == Fault::ForwardUnsupported {
+            if self.fault == Fault::ForwardUnsupported
+                || (self.fault == Fault::ForwardUnsupportedFromSecondStep
+                    && self.c.forward.load(Ordering::SeqCst) > 3)
+            {
                 return Err(BackendError::Unsupported("mock fwd".into()));
             }
             // 一時的な衝突は最初の 1 回だけ（再試行で解消する想定）。
@@ -1770,7 +1824,10 @@ mod tests {
         ) -> Result<bool, BackendError> {
             self.c.dw.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            if self.fault == Fault::FirstDwUnsupported {
+            if self.fault == Fault::FirstDwUnsupported
+                || (self.fault == Fault::FirstDwUnsupportedFromSecondStep
+                    && self.c.dw.load(Ordering::SeqCst) > 3)
+            {
                 return Err(BackendError::Unsupported("mock dw".into()));
             }
             if self.fault == Fault::FirstDwCaptureBusy && self.c.dw.load(Ordering::SeqCst) == 1 {
@@ -2075,6 +2132,45 @@ mod tests {
             assert_eq!(count(&c.sgd), 0);
             assert!(store.train_chain_loss.is_none());
         }
+    }
+
+    /// SGD 段の `Unsupported` は勾配書き込み後のため、フォールバック可能な `Unsupported` と
+    /// 区別できる `KernelLaunchFailed` へ変換する（#4368 レビュー）。
+    #[test]
+    fn sgd_stage_unsupported_is_converted_to_runtime_error() {
+        let (tape, mut store, _c) = setup(Fault::SgdUnsupported);
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+    }
+
+    /// 次 step の forward が（MSE 段へ届く前に）`Unsupported` でも、直前の loss と世代は保たれる。
+    #[test]
+    fn forward_unsupported_keeps_previous_loss_and_generation() {
+        let (tape, mut store, _c) = setup(Fault::ForwardUnsupportedFromSecondStep);
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let generation = store.train_chain_generation;
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert!(store.train_chain_loss.is_some());
+        assert_eq!(store.train_chain_generation, generation);
+    }
+
+    /// MSE 段を通過した後の最初の dW `Unsupported` は、loss バッファへ書き込み済みでありうるため
+    /// 実行時エラーとして返す。
+    #[test]
+    fn first_dw_unsupported_after_mse_is_runtime_error_when_loss_was_reused() {
+        let (tape, mut store, _c) = setup(Fault::FirstDwUnsupportedFromSecondStep);
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        store.check_not_poisoned().unwrap();
     }
 
     #[test]
