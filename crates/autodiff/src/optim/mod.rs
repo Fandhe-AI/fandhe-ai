@@ -38,4 +38,16 @@ pub use device_store::{DeviceParamStore, ResidentLeaf};
 pub mod resident_param_groups {
     pub use super::device_store::device_param_store_with_slot_groups;
 }
+
+/// 常駐学習チェーンの損失種別つき内部入口（イシュー #4363。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §9・§17 項目 1）。`DeviceParamStore` の inherent
+/// `pub fn` は facade が型ごと再エクスポートして公開面になるため、`resident_param_groups` と同じく
+/// フリー関数をこの `pub mod` に置く（facade は再エクスポートしない。`api_surface.rs` が固定する）。
+/// 既存の MSE 固定の入口（`train_step_device_chain`）の挙動・シグネチャは変えない。
+pub mod resident_train_chain {
+    pub use super::device_store::{
+        ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
+        validate_train_step_device_chain_with_loss,
+    };
+}
 pub use sgd::{Sgd, SgdConfig};

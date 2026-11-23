@@ -9055,6 +9055,18 @@ fn mse_loss_vjp(
     (dpred, dtarget)
 }
 
+/// CrossEntropy（`class_dim` 縮約後の要素数 `n` 個の平均／総和）の backward 係数。
+/// Tape の VJP（`cross_entropy_loss_vjp`）と常駐チェーンの CE 部品（#4363。`scale` を
+/// ホストで求めて `BackendOps::cross_entropy_loss_backward_device*` へ渡す）が同じ式を共有する
+/// （別式で書くと bit がずれる）。`Mean` の分母は `n`（`n × C` ではない）、`n == 0` は 0.0。
+pub(crate) fn cross_entropy_loss_scale(g_value: f32, n: usize, reduction: Reduction) -> f32 {
+    match reduction {
+        Reduction::Mean if n > 0 => g_value / n as f32,
+        Reduction::Mean => 0.0,
+        Reduction::Sum => g_value,
+    }
+}
+
 /// `mse_loss_vjp`（ホスト参照実装）と融合カーネル経路（`vjp()` の
 /// `Op::MseLoss` 分岐。イシュー #1045）の双方が使う `scale` 算出の
 /// 共有ロジック: `dPred = scale·(pred−target)`（`Mean` は `g·2/n`、
@@ -9194,11 +9206,7 @@ fn cross_entropy_loss_vjp(
     let target_data = eval::dense_vec_i32(targets);
 
     let g_value = dense_vec(upstream).first().copied().unwrap_or(0.0);
-    let scale = match reduction {
-        Reduction::Mean if n > 0 => g_value / n as f32,
-        Reduction::Mean => 0.0,
-        Reduction::Sum => g_value,
-    };
+    let scale = cross_entropy_loss_scale(g_value, n, reduction);
 
     for o in 0..outer {
         for i in 0..inner {

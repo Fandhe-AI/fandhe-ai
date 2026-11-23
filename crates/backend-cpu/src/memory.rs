@@ -151,6 +151,20 @@ impl CpuMemory {
     /// [`BackendError::ShapeMismatch`] で拒否する（本番経路で
     /// `unwrap()`/`expect()` を使わない方針。`.claude/rules/
     /// coding-rust.md`）。
+    /// テスト用: shape の積・実体長を検証せずに包む（`DeviceBuffer::new` も検証しないため、
+    /// 積が `usize` を超える shape や実体不足のバッファに対する入口検査の確認に使う）。
+    #[cfg(test)]
+    pub(crate) fn wrap_vec_unchecked_shape_for_test(
+        &self,
+        data: Vec<f32>,
+        shape: Vec<usize>,
+    ) -> DeviceBuffer<f32> {
+        let bytes = checked_byte_len(data.len()).unwrap_or(0);
+        let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), bytes);
+        let handle: Box<dyn BufferHandle> = Box::new(CpuBufferHandle::new(data, alloc));
+        DeviceBuffer::new(Device::Cpu, shape, handle)
+    }
+
     pub(crate) fn wrap_vec(
         &self,
         data: Vec<f32>,
