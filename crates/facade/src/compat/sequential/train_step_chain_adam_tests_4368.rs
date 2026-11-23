@@ -539,6 +539,34 @@ fn import_maps_history_and_hyperparameter_violations_to_invalid_argument() {
     assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
 }
 
+/// 正の `step_count` で `beta*_pow_t` が `beta` を超える（到達不能な）state は拒否し、store は不変。
+#[test]
+fn import_rejects_unreachable_beta_pow_t_for_positive_step_count() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let (_, _, state) = chain_train(&dims, 4, &[opt], (1, 2));
+    let encode = |v: f64| {
+        let bits = v.to_bits();
+        let limbs: Vec<f32> = (0..4)
+            .map(|i| ((bits >> (16 * i)) & 0xFFFF) as u32 as f32)
+            .collect();
+        Tensor::new(limbs, &[4]).unwrap()
+    };
+    for key in ["beta1_pow_t.f64_u16x4", "beta2_pow_t.f64_u16x4"] {
+        let mut bad = state.clone();
+        bad.insert(key.to_string(), encode(1.0));
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        let r = import_adam_state(&mut s, &tape.0, &opt, &bad);
+        assert!(
+            matches!(r, Err(AutodiffError::InvalidArgument(_))),
+            "{key}: {r:?}"
+        );
+        assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
+    }
+}
+
 #[test]
 fn import_rejects_mismatched_state_and_keeps_the_store_unchanged() {
     let dims = [6usize, 4, 2];

@@ -808,16 +808,21 @@ impl DeviceParamStore {
             .collect();
 
         // loss バッファを書き換える step では、書き込み後の失敗で古いハンドルが新 step の途中値を
-        // 読めないよう、先に世代を進める（既存チェーンの `reuse_loss` と同じ）。`Ok(None)` で従来の
-        // チェーンへ進む場合は世代がもう一度進むが、古いハンドルの拒否は変わらず観測差は無い。
-        self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
+        // 読めないよう、先に世代を進める（既存チェーンの `reuse_loss` と同じ）。capture 不成立
+        // （`Ok(None)`・前提欠落）で従来のチェーンへ進む場合は、世代を試行開始時へ戻す。戻さないと
+        // 通常経路が世代をもう一度進め、その後の書き込み前 `Unsupported` で 1 回しか戻せず、呼び出し側が
+        // 持つ直前の loss ハンドルが失効する（設計記録 §6・§17 の副作用なし失敗契約）。
+        let generation_before = self.train_chain_generation;
+        self.train_chain_generation = generation_before.wrapping_add(1);
         let (Some(bufs), Some(loss)) = (
             self.train_chain_bufs.as_mut(),
             self.train_chain_loss.as_mut(),
         ) else {
+            self.train_chain_generation = generation_before;
             return Ok(false);
         };
         let Some(dpred) = bufs.dpred.as_mut() else {
+            self.train_chain_generation = generation_before;
             return Ok(false);
         };
         let plan = TrainChainCapturePlan {
@@ -840,8 +845,12 @@ impl DeviceParamStore {
             sgd,
             token: &self.failure_token,
         };
-        match ops.train_chain_captured(plan)? {
-            None => Ok(false),
+        let captured = ops.train_chain_captured(plan);
+        match captured? {
+            None => {
+                self.train_chain_generation = generation_before;
+                Ok(false)
+            }
             Some(_) => {
                 self.step_count += 1;
                 self.sgd_used = true;
@@ -1496,6 +1505,8 @@ mod tests {
         adam_cfgs: Mutex<Vec<AdamStepConfig>>,
         /// 各 `adam_step_device_tracked` 呼び出し時点の保持中スコープ数（1 でなければならない）。
         live_at_adam: Mutex<Vec<usize>>,
+        /// `linear_forward_device_into_tracked` の呼び出し回数。
+        fwd_into: AtomicUsize,
         download: AtomicUsize,
         upload: AtomicUsize,
         /// `synchronize_device` の呼び出し回数（イシュー #3254）。
@@ -1590,6 +1601,9 @@ mod tests {
         SgdUnsupported,
         /// 2 step 目以降の forward が `Unsupported`（直前 step の loss は未使用）。
         ForwardUnsupportedFromSecondStep,
+        /// 2 step 目以降の forward が `_into` 版・確保版ともに `Unsupported`（`_into` 対応バックエンドで
+        /// capture 試行の後に書き込み前 `Unsupported` が出る場面）。
+        ForwardIntoAndAllocUnsupportedFromSecondStep,
         /// 2 step 目以降の最初の dW が `Unsupported`（MSE 段は通過済み）。
         FirstDwUnsupportedFromSecondStep,
     }
@@ -1811,6 +1825,8 @@ mod tests {
             if self.fault == Fault::ForwardUnsupported
                 || (self.fault == Fault::ForwardUnsupportedFromSecondStep
                     && self.c.forward.load(Ordering::SeqCst) > 3)
+                || (self.fault == Fault::ForwardIntoAndAllocUnsupportedFromSecondStep
+                    && self.c.fwd_into.load(Ordering::SeqCst) > 3)
             {
                 return Err(BackendError::Unsupported("mock fwd".into()));
             }
@@ -1904,6 +1920,10 @@ mod tests {
             _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
+            let n = self.c.fwd_into.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fault == Fault::ForwardIntoAndAllocUnsupportedFromSecondStep && n > 3 {
+                return Err(BackendError::Unsupported("mock fwd into".into()));
+            }
             self.run_into_part(t)
         }
         fn mse_loss_device_into_tracked(
@@ -2188,6 +2208,25 @@ mod tests {
         assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
         store.check_not_poisoned().unwrap();
         assert!(store.train_chain_loss.is_some());
+        assert_eq!(store.train_chain_generation, generation);
+    }
+
+    /// capture 試行が不成立（`Ok(None)`）の後に通常経路が書き込み前 `Unsupported` を返しても、
+    /// 世代は試行開始時のままで直前の loss ハンドルは有効（設計記録 §6・§17）。
+    #[test]
+    fn capture_declined_then_forward_unsupported_keeps_previous_loss_handle_valid() {
+        let (tape, mut store, c) = setup_with(
+            Fault::ForwardIntoAndAllocUnsupportedFromSecondStep,
+            true,
+            false,
+        );
+        let (x, y) = io(&tape, &store);
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        let generation = store.train_chain_generation;
+        let err = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        assert_eq!(count(&c.cap_calls), 1, "capture 試行は行われた");
+        store.check_not_poisoned().unwrap();
         assert_eq!(store.train_chain_generation, generation);
     }
 

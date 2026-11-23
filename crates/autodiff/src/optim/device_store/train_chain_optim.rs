@@ -269,6 +269,10 @@ pub fn export_adam_state(
 /// - 検証は `decode_state_dict`（kind・キー集合・`num_slots` 上限・値域）→ スロット数・shape・
 ///   バッファ長を `layout` と突合、の順。確保サイズは受け取った state ではなく `layout` から決める
 /// - 検証と 2 回の upload が全部成功してから一括で確定する。失敗時は store 不変
+/// - **設定の前提**: state 形式は `lr` 以外のハイパーパラメータ（`beta1`・`beta2`・`eps`・
+///   `weight_decay`）を持たない。復元先 `optimizer` の設定は元の optimizer と一致させることを
+///   呼び出し側が保証する。`beta*_pow_t` は `optimizer` の beta に対して到達不能な値（正の
+///   `step_count` で `beta` 超過）だけを拒否し、beta 自体の不一致までは検出できない
 /// - 未 step の state（`num_slots == 0`・`step_count == 0`・`beta*_pow_t == 1.0`）は何もしない
 /// - **対応範囲外**: ホスト `Adam`／`AdamW` を空のパラメータ列で `step` した状態（スロットを
 ///   作らず `step_count`・`beta*_pow_t` だけが進んだもの）は取り込まない（`InvalidArgument`）。
@@ -353,6 +357,15 @@ pub fn import_adam_state(
     }
     if decoded.step_count == 0 {
         return Err(invalid(WHO, "state has slots but step_count is 0"));
+    }
+    // 1 step 以上進んだ state の `beta*_pow_t` は `beta^step_count <= beta` を満たす（初回 step で
+    // ちょうど `beta`）。これを超える値は指定設定で到達できず、取り込むと再開直後の bias correction
+    // が本来の `1 - beta^t` からずれるため拒否する（upload より前）。
+    if beta1_pow_t > hp.beta1 as f64 || beta2_pow_t > hp.beta2 as f64 {
+        return Err(invalid(
+            WHO,
+            "beta_pow_t is not reachable from the optimizer's beta after step_count >= 1",
+        ));
     }
     let mut flat_m = vec![0.0f32; store.total_numel];
     let mut flat_v = vec![0.0f32; store.total_numel];
