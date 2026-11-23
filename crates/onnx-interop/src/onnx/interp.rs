@@ -1579,10 +1579,10 @@ fn run_impl(
     dev_ops: Option<&dyn BackendOps>,
     mut report: Option<&mut DispatchReport>,
 ) -> Result<HashMap<String, Value>, InterpError> {
-    for input in &graph.inputs {
-        if !graph.initializers.contains_key(input) && !feeds.contains_key(input) {
+    for input in graph.required_inputs() {
+        if !feeds.contains_key(input) {
             return Err(InterpError::MissingFeed {
-                input: input.clone(),
+                input: input.to_string(),
             });
         }
     }

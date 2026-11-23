@@ -429,7 +429,8 @@ impl OnnxModel {
     ///
     /// 返すのは `run` が必須とする入力だけ（initializer と同名のグラフ入力
     /// 〈pre-IR-4 形式のモデルで、`run` が上書き可能な任意 feed として扱う
-    /// もの〉は含めない。判定は `run` の `MissingFeed` 検査と同じ述語）。
+    /// もの〉は含めない。判定は `run` の `MissingFeed` 検査と同じ
+    /// `Graph::required_inputs`〈onnx-interop 側の単一実装〉）。
     /// [`OnnxModel::from_sequential`] のモデルでは `["input"]`。名前は decode
     /// 時の文字列のままで正規化しない。shape／dtype は返さない（現状の
     /// decode が名前しか保持しないため）。呼ばれたときだけ `Vec` を確保する。
@@ -456,12 +457,7 @@ impl OnnxModel {
     /// }
     /// ```
     pub fn input_names(&self) -> Vec<&str> {
-        self.graph
-            .inputs
-            .iter()
-            .filter(|name| !self.graph.initializers.contains_key(*name))
-            .map(String::as_str)
-            .collect()
+        self.graph.required_inputs().collect()
     }
 
     /// グラフ出力名を宣言順で返す（イシュー #4355）。[`OnnxModel::run`] の
