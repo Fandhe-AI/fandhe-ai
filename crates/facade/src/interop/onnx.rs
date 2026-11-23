@@ -375,7 +375,9 @@ impl OnnxModel {
     /// 置き換える（次の `run` では元の値に戻る）。この扱いはモデルの `ir_version`
     /// や、グラフ入力としての宣言の有無には依らない（宣言のない initializer 名も
     /// 指定できる）。グラフ入力にも initializer にもない名前は
-    /// [`OnnxError::UnknownFeed`]。戻り値のキーは [`OnnxModel::output_names`]
+    /// [`OnnxError::UnknownFeed`]。ただし未知の名前の検査は、必須の feed が
+    /// すべて揃っていることの確認の後に行う（必須の feed が欠けていれば、
+    /// 未知の名前が混じっていても先に [`OnnxError::MissingFeed`] を返す）。戻り値のキーは [`OnnxModel::output_names`]
     /// で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は

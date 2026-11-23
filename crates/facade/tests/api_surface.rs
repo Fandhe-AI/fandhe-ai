@@ -543,6 +543,14 @@ fn crate_root_tape_newtype_guard_follows_its_contract() {
     ));
 }
 
+/// 型レベルのプローブ。`fandhe_ai::Tape` と `fandhe_ai_autodiff::Tape` が同一型なら、下の 2 つの
+/// `impl` が重複実装（E0119）となりコンパイルが通らない。文字列走査は `#[cfg]` で宣言が無効化されても
+/// 通ってしまうため、`crate::Tape` 除外の前提（公開 `Tape` は内部型と別の型）をコンパイラで固定する。
+#[allow(dead_code)]
+trait DistinctTapeProbe {}
+impl DistinctTapeProbe for fandhe_ai::Tape {}
+impl DistinctTapeProbe for fandhe_ai_autodiff::Tape {}
+
 /// 実際の facade `src/lib.rs` で、`crate::Tape` 除外の前提（ルートの `Tape` が newtype）が成立していること。
 #[test]
 fn facade_root_tape_is_newtype_not_reexport() {
