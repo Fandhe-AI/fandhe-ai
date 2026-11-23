@@ -250,13 +250,19 @@ fn check_beta_pow_t_with_limit(
 /// （呼び出し側は拒否する）。NaN・inf・panic を出さず、`r` に対し `O(log r)` 時間。
 ///
 /// # 導出（なぜ上界・下界になるか）
-/// `u = 2^-53`。f64 の乗算は結果が正規数の範囲なら相対誤差が `u` 以下:
-/// `S_{k+1} = S_k * b * (1 + d_k)`, `|d_k| <= u`。したがって、途中がすべて正規数なら
-/// `S_{L+r} = p_l * b^r * Π(1 + d_k)` で、`Π` は `[(1-u)^r, (1+u)^r]` に入る。
-/// - `b^r` は二乗法（乗算 `<= 127` 回、各 `<= u`）で求め、誤差は安全係数 `SAFE`（`2^-40`）で吸収する
-/// - `(1+u)^r <= exp(r*u)`、`(1-u)^r >= exp(-r*u/(1-u))`（`ln(1-u) >= -u/(1-u)`）。`exp` の誤差も
-///   `SAFE` で吸収する。`r*u` が巨大でも `exp` は `inf`／`0` に飽和するだけで NaN にならない
-///   （`hi` は後述の単調性で `p_l` に、`lo` は 0 に抑えられる）
+/// `u = 2^-53`。f64 の乗算は結果が正規数の範囲なら相対誤差が `u` 以下。
+/// - 逐次積: `S_{k+1} = S_k * b * (1 + d_k)`, `|d_k| <= u` なので、途中がすべて正規数なら
+///   `S_{L+r} = p_l * b^r * Π_{k=1..r}(1 + d_k)`（`r` 個）
+/// - 二乗法の計算値 `c`: 二乗は相対誤差を倍にするため、展開すると `r` 枚の葉 `b` と `r-1` 回の乗算の
+///   木と同じで、`c = b^r * Π_{i=1..r-1}(1 + e_i)`, `|e_i| <= u`（乗算 127 回ではなく `r-1` 回分の誤差）。
+///   途中値（`acc`・`base`）が `2^-900` 以上である間は全中間値が正規数で、この式が成り立つ
+/// - 両者から `S / (p_l * c) = Π(1+d_k) / Π(1+e_i)`。よって
+///   上側 `<= (1+u)^r / (1-u)^(r-1) <= exp(r*u + (r-1)*u/(1-u)) <= exp(2*r*u/(1-u))`、
+///   下側 `>= (1-u)^r / (1+u)^(r-1) >= exp(-r*u/(1-u) - (r-1)*u) >= exp(-2*r*u/(1-u))`
+///   （`ln(1+x) <= x`、`ln(1-x) >= -x/(1-x)` を使う）
+/// - 安全係数 `SAFE`（`2^-40`）が吸収するのは `r as f64` の変換誤差・`exp` の誤差・`c` を `acc` から
+///   取り出す最後の丸めだけ（`r*u` 由来の項は上の指数に含めてある）。`r*u` が巨大でも `exp` は
+///   `inf`／`0` に飽和するだけで NaN にならない（`hi` は後述の単調性で `p_l` に、`lo` は 0 に抑える）
 /// - 単調性: `0 < b < 1` の逐次積は丸めを含めても単調非増加（`fl` は単調）なので `hi <= p_l`、`lo >= 0`
 /// - 非正規数: 相対誤差の上界は結果が正規数のときだけ成り立つ。(a) 上界側: 値が正規数ならそこまで全て
 ///   正規数なので上の式が成り立ち、非正規数なら `MIN_POSITIVE` 未満なので `hi = max(hi, MIN_POSITIVE)`。
@@ -298,8 +304,10 @@ fn reachable_range(b: f64, p_l: f64, r: u64) -> Option<(f64, f64)> {
         (acc * (1.0 - SAFE), acc * (1.0 + SAFE))
     };
     let ru = r as f64 * U;
-    let growth = (ru * (1.0 + SAFE)).exp() * (1.0 + SAFE);
-    let decay = (-ru * (1.0 + SAFE) / (1.0 - U)).exp() * (1.0 - SAFE);
+    // 指数の係数は `2*r*u/(1-u)`（導出コメント参照）。
+    let k = 2.0 * ru / (1.0 - U);
+    let growth = (k * (1.0 + SAFE)).exp() * (1.0 + SAFE);
+    let decay = (-k * (1.0 + SAFE)).exp() * (1.0 - SAFE);
     // `growth` が飽和（inf）したら上界の式は意味を持たないので、単調性による `p_l` へ倒す
     // （`0 * inf` の NaN も避ける）。
     let hi_raw = if growth.is_finite() {
@@ -761,5 +769,61 @@ mod tests {
         assert!(reachable_range(1.0, 0.5, 10).is_none());
         assert!(reachable_range(f64::NAN, 0.5, 10).is_none());
         assert!(reachable_range(0.5, 0.0, 10).is_none());
+    }
+
+    /// 二乗法の計算値 `c`（`reachable_range` と同じ手順）。
+    fn squaring(b: f64, mut r: u64) -> f64 {
+        let (mut acc, mut base) = (1.0f64, b);
+        while r > 0 {
+            if r & 1 == 1 {
+                acc *= base;
+            }
+            r >>= 1;
+            if r > 0 {
+                base *= base;
+            }
+        }
+        acc
+    }
+
+    /// 二乗法の誤差が `r*u` 規模になる領域（`r` が 2^13 を超え、旧式の `SAFE = 2^-40` では吸収できない）で、
+    /// 実際の逐次積の値が範囲に入る。beta は 1 未満で最大の f32。逐次積と二乗法の計算値 `c` の相対差が
+    /// 旧式の見積もり幅（127 回分の `u` ≒ `2^-40`）を超える `r` が実在することを確認する。なお旧式の
+    /// 範囲は `exp(r*u)` の余裕（約 2e-10）も持つため、この `r` では旧式でも偶然通る（旧式で落ちる例は
+    /// 見つかっていない。上の導出が示すのは、誤差が `2*r*u` まで育ちうるため旧式は上界として不十分、
+    /// という点）。
+    #[test]
+    fn squaring_error_beyond_the_old_safe_margin_is_covered() {
+        let beta = f32::from_bits(1.0f32.to_bits() - 1);
+        let b = beta as f64;
+        let limit = 100u64;
+        let p_l = host_pow(beta, limit);
+        let old_width = 1.0 / 1_099_511_627_776.0; // 旧式の幅 2^-40
+        let mut beyond_old_width = 0;
+        for r in [
+            1u64 << 20,
+            (1 << 20) + 12_345,
+            1 << 21,
+            (1 << 21) + 777,
+            3 << 20,
+        ] {
+            let mut seq = p_l;
+            for _ in 0..r {
+                seq *= b;
+            }
+            let (lo, hi) = reachable_range(b, p_l, r).unwrap();
+            assert!(lo <= seq && seq <= hi, "r {r}: {lo:e} {seq:e} {hi:e}");
+            assert!(check(beta, limit + r, seq, limit).is_ok());
+            // 1e-6 ずれた値は拒否される（範囲は幅が 2^-20 程度以内に収まる）。
+            assert!(check(beta, limit + r, seq * (1.0 + 1e-6), limit).is_err());
+            let c = p_l * squaring(b, r);
+            if (seq / c - 1.0).abs() > old_width {
+                beyond_old_width += 1;
+            }
+        }
+        assert!(
+            beyond_old_width > 0,
+            "二乗法の誤差が 2^-40 を超える r を含める"
+        );
     }
 }
