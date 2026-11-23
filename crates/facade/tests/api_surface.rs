@@ -53294,7 +53294,9 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
-/// - グループの先頭以外に置いた glob（`optim::{Sgd as ChainSgd, *}`。先頭の `optim::{*, ..}` は検出する）
+/// - グループの先頭以外に置いた glob（`optim::{Sgd as ChainSgd, *}`。先頭の `optim::{*, ..}` は検出する）。
+///   これは所有者承認済みの対象外であると同時に、実装が `optim::{` の直後のトークンしか見ない現行の
+///   制約でもある（承認された契約と実装の制約は別物。検出を広げるときは承認を取り直してこの一覧を更新する）
 ///
 /// `nn::optim` は別モジュールのため対象外。ただし `nn::{optim as nn_optim}` のように `nn` をグループ化して
 /// `optim` を書く形は、`optim` モジュール名の再公開と区別できず誤検出しうる（失敗側に倒れる。該当する

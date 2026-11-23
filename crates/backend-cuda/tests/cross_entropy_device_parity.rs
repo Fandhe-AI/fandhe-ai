@@ -222,6 +222,78 @@ fn non_finite_logits_match_cpu_class() {
     }
 }
 
+/// 非有限値を行の正解クラス位置へ置き、forward は無限大の符号まで、独立 backward カーネルは
+/// 要素ごとに（NaN は NaN、無限大は符号一致、有限値は REQ-2 統一複合判定）CPU 参照と比べる。
+/// 上のテストの `x[7]` は行 1 のクラス 2（正解は 0）で、正解クラスの `-inf` で loss が `+inf`
+/// になる経路を踏まないため、正解位置を `targets_pattern` から算出して置く。
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn non_finite_target_class_logits_match_cpu_elementwise() {
+    let cu = cuda();
+    let cpu = CpuBackendOps::new();
+    let token = DispatchFailureCell::default();
+    let (m, c) = (4usize, 5usize);
+    let t = targets_pattern(m, c);
+    for special in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+        for row in 0..m {
+            let mut x = logits_pattern(m * c, 3);
+            x[row * c + t[row] as usize] = special;
+            let (xc, tc) = (upload_cuda(&cu, &x, &[m, c]), upload_cuda(&cu, &t, &[m]));
+            let (xh, th) = (upload_cpu(&cpu, &x, &[m, c]), upload_cpu(&cpu, &t, &[m]));
+            let what = format!("{special} at target of row {row}");
+            let want = download(
+                &cpu,
+                &cpu.cross_entropy_loss_device_tracked(&xh, &th, &token)
+                    .expect("cpu fwd"),
+            );
+            let got = download(
+                &cu,
+                &cu.cross_entropy_loss_device_tracked(&xc, &tc, &token)
+                    .expect("cuda fwd"),
+            );
+            assert_eq!(got[0].is_nan(), want[0].is_nan(), "{what}: fwd NaN class");
+            if !want[0].is_nan() {
+                assert_eq!(
+                    got[0].is_infinite(),
+                    want[0].is_infinite(),
+                    "{what}: fwd inf"
+                );
+                if want[0].is_infinite() {
+                    assert_eq!(
+                        got[0].is_sign_positive(),
+                        want[0].is_sign_positive(),
+                        "{what}: fwd sign"
+                    );
+                }
+            }
+            let want_d = download(
+                &cpu,
+                &cpu.cross_entropy_loss_backward_device_tracked(&xh, &th, 0.5, &token)
+                    .expect("cpu bwd"),
+            );
+            let got_d = download(
+                &cu,
+                &cu.cross_entropy_loss_backward_device_tracked(&xc, &tc, 0.5, &token)
+                    .expect("cuda bwd"),
+            );
+            assert_eq!(got_d.len(), want_d.len(), "{what}: bwd len");
+            for (i, (a, e)) in got_d.iter().zip(&want_d).enumerate() {
+                if e.is_nan() {
+                    assert!(a.is_nan(), "{what} bwd idx {i}: expected NaN, got {a}");
+                } else if e.is_infinite() {
+                    assert_eq!(a, e, "{what} bwd idx {i}: inf");
+                } else {
+                    let diff = (a - e).abs();
+                    assert!(
+                        diff < 1e-5 || diff <= 1e-3 * e.abs(),
+                        "{what} bwd idx {i}: {a} vs {e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "CUDA 実機必須"]
 fn invalid_targets_yield_nan_without_out_of_range_access() {
