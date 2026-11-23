@@ -968,13 +968,14 @@ impl DeviceParamStore {
                 config
                     .validate()
                     .map_err(|e| BackendError::InvalidArgument(e.to_string()))?;
-                if self.rmsprop_state.is_some()
+                if self.adam_state.is_some()
+                    || self.rmsprop_state.is_some()
                     || self.adagrad_state.is_some()
                     || self.lamb_state.is_some()
                 {
                     return Err(invalid(
-                        "this store already has RmsProp/Adagrad/LAMB step history; reconstruct \
-                         the store to switch optimizers"
+                        "this store already has Adam/AdamW/RmsProp/Adagrad/LAMB step history; \
+                         reconstruct the store to switch optimizers"
                             .to_string(),
                     ));
                 }

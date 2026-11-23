@@ -515,7 +515,7 @@ fn export_returns_none_before_any_adam_step_and_import_of_fresh_state_is_a_noop(
 }
 
 #[test]
-fn export_rejects_a_store_that_used_sgd_after_adam() {
+fn sgd_chain_after_adam_is_rejected_and_keeps_adam_state() {
     let model = build_mlp(&[6, 4, 2]);
     let tape = crate::tape();
     let mut store = model.init_device_param_store(&tape).unwrap();
@@ -533,17 +533,20 @@ fn export_rejects_a_store_that_used_sgd_after_adam() {
         &y,
         &adam_opt(false, 1e-2, 0.0),
     );
-    // Adam の後の SGD（`step()` は Adam 履歴を検査しない）で m・v が古くなる。
-    chain_step(
-        &model,
-        &tape,
+    // Adam の後の SGD チェーンは precheck で拒否される（m・v が古いまま SGD が適用されない）。
+    let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+    let steps = model.build_device_chain_steps(&leaves).unwrap();
+    let r = train_step_device_chain_with_optimizer(
         &mut store,
-        &x,
-        &y,
+        &tape.0,
+        &x.0,
+        &y.0,
+        &steps,
         &ResidentChainOptimizer::Sgd(SgdConfig::new(0.01)),
     );
-    let r = export_adam_state(&store, &tape.0);
-    assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
+    assert!(r.is_err(), "Adam 履歴のある store への SGD チェーンは拒否");
+    // 拒否は store を壊さず、Adam の state は export できる。
+    assert!(export_adam_state(&store, &tape.0).unwrap().is_some());
 }
 
 #[test]
