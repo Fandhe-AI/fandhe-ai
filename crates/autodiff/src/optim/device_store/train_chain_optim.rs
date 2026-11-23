@@ -86,13 +86,16 @@ impl ResidentChainOptimizer {
     }
 }
 
-/// [`DeviceParamStore::train_step_device_chain`] の optimizer 選択版（内部入口）。forward・MSE・
-/// backward・更新を encode-only で 1 区間に積み loss ハンドルを返す。SGD を渡すと既存入口と
-/// 同じ挙動になる。失敗の境界・capture 衝突の待機再試行は SGD の入口と同じ
-/// （`train_chain.rs` モジュール doc）。Adam 更新段の `Unsupported` は勾配書き込み後に起きるため
-/// `KernelLaunchFailed` へ包んで返す（書き込み前の `Unsupported` と区別する。params・`m`・`v` は
-/// 未変更のため poison しない）。Adam 履歴つき store への SGD は本入口だけが拒否し、既存の SGD 入口は
-/// 従来の検証を保つ。
+/// [`DeviceParamStore::train_step_device_chain`] の optimizer 選択版（内部入口。損失は MSE の mean）。
+/// forward・MSE・backward・更新を encode-only で 1 区間に積み loss ハンドルを返す。待機・再試行ループ
+/// と前提条件は SGD の既存入口と共有するが、挙動は次の 2 点で異なる（既存入口は変えない）。
+/// - Adam 履歴つき store への SGD を拒否する（既存入口は従来どおり受理する）
+/// - 勾配書き込み後に部品（dW 以降・SGD 段・Adam 段）が返した `Unsupported` を `KernelLaunchFailed` へ
+///   変換する（書き込み前の `Unsupported`〈Tape 経路へのフォールバック条件。決定記録 §6・§17 項目 2〉と
+///   区別するため）。Adam 段の `Unsupported` は params・`m`・`v` 未変更のため poison しない
+///
+/// 失敗の境界・loss ハンドルの寿命は SGD の入口と同じ（`train_chain.rs` モジュール doc）。事前検証を
+/// 通った試行は、書き込み前の `Unsupported` でも直前の loss ハンドルを失効させうる。
 pub fn train_step_device_chain_with_optimizer<'t>(
     store: &mut DeviceParamStore,
     tape: &'t Tape,
@@ -144,6 +147,59 @@ fn map_backend_invalid(e: BackendError) -> AutodiffError {
         BackendError::InvalidArgument(msg) => AutodiffError::InvalidArgument(msg),
         other => AutodiffError::Backend(other),
     }
+}
+
+/// `beta*_pow_t` の逐次再現の上限回数。大きな `step_count` でも検証時間を有界にする。
+const POW_REPLAY_LIMIT: u64 = 1 << 20;
+
+/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査する。ホスト `Adam`／`AdamW`
+/// と共有する更新（`pow_t *= beta as f64`。`next_adam_state`）を `1.0` から `step_count` 回、上限
+/// [`POW_REPLAY_LIMIT`] つきでそのまま再現し、厳密一致（許容誤差なし）を要求する。
+/// - 固定点（`next == cur`。アンダーフロー・`beta == 0` 等）に達したら打ち切る。以後の値は固定点の
+///   まま不変のため、`step_count` が上限を超えても固定点との厳密一致を要求する
+/// - 上限内に固定点が無く `step_count` が上限を超える場合は、上限時点の値以下・`0.0` 以上かだけを
+///   検査する（`beta < 1` の逐次積は単調非増加。再現の費用を上限で打ち切る代わりの緩和）
+/// - `step_count == 0` は `1.0`
+///
+/// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
+/// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
+/// `beta` を持たないため検出できない）。
+fn check_beta_pow_t(
+    who: &str,
+    name: &str,
+    beta: f32,
+    step_count: u64,
+    restored: f64,
+) -> Result<(), AutodiffError> {
+    let beta = f64::from(beta);
+    let replay = step_count.min(POW_REPLAY_LIMIT);
+    let mut expected = 1.0f64;
+    let mut fixed_point = false;
+    for _ in 0..replay {
+        let next = expected * beta;
+        if next == expected {
+            fixed_point = true;
+            break;
+        }
+        expected = next;
+    }
+    let exact = step_count <= POW_REPLAY_LIMIT || fixed_point;
+    let ok = if exact {
+        restored == expected
+    } else {
+        (0.0..=expected).contains(&restored)
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(invalid(
+        who,
+        &format!(
+            "{name} is not reachable from the optimizer's beta at step_count {step_count} \
+             (expected {}{expected}, got {restored})",
+            if exact { "" } else { "at most " }
+        ),
+    ))
 }
 
 fn kind_name(kind: AdamStepKind) -> &'static str {
@@ -254,15 +310,15 @@ pub fn export_adam_state(
         encode_f64_tensor(state.beta2_pow_t)?,
     );
     for (i, l) in store.layout.iter().enumerate() {
-        let range = l.offset..l.offset + l.numel;
-        out.insert(
-            slot_key(i, "m"),
-            Tensor::new(m_all[range.clone()].to_vec(), &l.shape)?,
-        );
-        out.insert(
-            slot_key(i, "v"),
-            Tensor::new(v_all[range].to_vec(), &l.shape)?,
-        );
+        let range = l.offset..l.offset.saturating_add(l.numel);
+        let (Some(m), Some(v)) = (m_all.get(range.clone()), v_all.get(range)) else {
+            return Err(invalid(
+                WHO,
+                "parameter layout exceeds the moment buffer (internal error)",
+            ));
+        };
+        out.insert(slot_key(i, "m"), Tensor::new(m.to_vec(), &l.shape)?);
+        out.insert(slot_key(i, "v"), Tensor::new(v.to_vec(), &l.shape)?);
     }
     Ok(Some(out))
 }
@@ -278,13 +334,25 @@ pub fn export_adam_state(
 ///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
 ///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
 ///   `m`・`v` が取り違えられる）
-/// - 検証は `decode_state_dict`（kind・キー集合・`num_slots` 上限・値域）→ スロット数・shape・
-///   バッファ長を `layout` と突合、の順。確保サイズは受け取った state ではなく `layout` から決める
+/// - 検証は `decode_state_dict`（kind・キー集合・`num_slots` 上限・値域）→ スロット数・shape を
+///   `layout` と突合（稠密化より前）→ `beta*_pow_t` と `step_count` の整合 → shape・バッファ長・
+///   二次モーメント `v` の符号、の順で、確保・転送はすべての検証の後。確保サイズは受け取った state
+///   ではなく `layout` から決める
+/// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
+///   `1.0` から再現した値との**厳密一致**（許容誤差なし）を要求する。再現は 2^20 回で打ち切り、
+///   固定点（アンダーフロー・`beta == 0` 等で `next == cur`）に達したらその値と厳密一致を要求する。
+///   固定点が無いまま `step_count` が 2^20 を超える場合だけ、上限時点の値以下・`0.0` 以上かを検査する
+///   （検証時間を有界にするための緩和）。違反は `InvalidArgument`
+/// - **二次モーメント `v` の値**: 負の要素（`-inf` を含む）は `InvalidArgument`。`-0.0` は
+///   `sqrt(-0.0) == -0.0` で無害なため受理する。NaN・`+inf` は、ホスト `load_state_dict` がバッファ値
+///   （`m`・`v`）を検証せず bit 単位で復元する契約（`nn::optim::state_dict` モジュール doc）に
+///   合わせて受理する（学習が生んだ値の往復を壊さない。受理後の更新は Tape 経路・ホストと同じ式で
+///   NaN／`inf` を伝播する）。`m` は符号を問わない。AMSGrad 等の追加状態は `Adam`／`AdamW` に無い
 /// - 検証と 2 回の upload が全部成功してから一括で確定する。失敗時は store 不変
 /// - **設定の前提**: state 形式は `lr` 以外のハイパーパラメータ（`beta1`・`beta2`・`eps`・
 ///   `weight_decay`）を持たない。復元先 `optimizer` の設定は元の optimizer と一致させることを
-///   呼び出し側が保証する。`beta*_pow_t` は `optimizer` の beta に対して到達不能な値（正の
-///   `step_count` で `beta` 超過）だけを拒否し、beta 自体の不一致までは検出できない
+///   呼び出し側が保証する。`beta*_pow_t` は `optimizer` の beta に対する `step_count` 回の逐次積と
+///   照合するため、beta が元と違うと（多くの場合）拒否されるが、一致する偶然の組までは区別できない
 /// - 未 step の state（`num_slots == 0`・`step_count == 0`・`beta*_pow_t == 1.0`）は何もしない
 /// - **対応範囲外**: ホスト `Adam`／`AdamW` を空のパラメータ列で `step` した状態（スロットを
 ///   作らず `step_count`・`beta*_pow_t` だけが進んだもの）は取り込まない（`InvalidArgument`）。
@@ -370,25 +438,36 @@ pub fn import_adam_state(
     if decoded.step_count == 0 {
         return Err(invalid(WHO, "state has slots but step_count is 0"));
     }
-    // 1 step 以上進んだ state の `beta*_pow_t` は `beta^step_count <= beta` を満たす（初回 step で
-    // ちょうど `beta`）。これを超える値は指定設定で到達できず、取り込むと再開直後の bias correction
-    // が本来の `1 - beta^t` からずれるため拒否する（upload より前）。
-    if beta1_pow_t > hp.beta1 as f64 || beta2_pow_t > hp.beta2 as f64 {
-        return Err(invalid(
-            WHO,
-            "beta_pow_t is not reachable from the optimizer's beta after step_count >= 1",
-        ));
-    }
-    let mut flat_m = vec![0.0f32; store.total_numel];
-    let mut flat_v = vec![0.0f32; store.total_numel];
-    for (i, ((shape, mut buffers), l)) in decoded.slots.into_iter().zip(&store.layout).enumerate() {
-        if shape != l.shape {
+    // `beta*_pow_t` は `step_count` 回の逐次積と厳密一致する値だけを受理する（upload より前）。
+    // 一致しない値を取り込むと、再開直後の bias correction が連続実行と変わる。
+    check_beta_pow_t(
+        WHO,
+        "beta1_pow_t",
+        hp.beta1,
+        decoded.step_count,
+        beta1_pow_t,
+    )?;
+    check_beta_pow_t(
+        WHO,
+        "beta2_pow_t",
+        hp.beta2,
+        decoded.step_count,
+        beta2_pow_t,
+    )?;
+    // 形状・長さを `layout` と照合し、二次モーメント `v` の符号を検査する（確保・転送より前）。
+    // `v` は `beta2 * v + (1 - beta2) * g^2`（非負）で更新される量で、負値は次回更新の `sqrt(v)` が
+    // NaN になり重みを NaN に上書きしうる（A03）。`-0.0` は `sqrt(-0.0) == -0.0` で無害なため受理する。
+    // NaN・`inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約
+    // （`nn::optim::state_dict` モジュール doc）に合わせて受理する（学習が生んだ値の往復を壊さない。
+    // `-inf` は負のため拒否）。比較は `v < 0.0` で、NaN は偽になり受理される。
+    for (i, ((shape, buffers), l)) in decoded.slots.iter().zip(&store.layout).enumerate() {
+        if *shape != l.shape {
             return Err(invalid(
                 WHO,
                 &format!("slot {i} shape does not match the parameter layout"),
             ));
         }
-        let (Some(m), Some(v)) = (buffers.remove("m"), buffers.remove("v")) else {
+        let (Some(m), Some(v)) = (buffers.get("m"), buffers.get("v")) else {
             return Err(invalid(WHO, &format!("slot {i} is missing m or v")));
         };
         if m.len() != l.numel || v.len() != l.numel {
@@ -397,8 +476,29 @@ pub fn import_adam_state(
                 &format!("slot {i} buffer length does not match the parameter layout"),
             ));
         }
-        flat_m[l.offset..l.offset + l.numel].copy_from_slice(&m);
-        flat_v[l.offset..l.offset + l.numel].copy_from_slice(&v);
+        if v.iter().any(|&x| x < 0.0) {
+            return Err(invalid(
+                WHO,
+                &format!("slot {i} second moment v has a negative element"),
+            ));
+        }
+    }
+    let mut flat_m = vec![0.0f32; store.total_numel];
+    let mut flat_v = vec![0.0f32; store.total_numel];
+    for (i, ((_, buffers), l)) in decoded.slots.iter().zip(&store.layout).enumerate() {
+        let range = l.offset..l.offset.saturating_add(l.numel);
+        let (Some(m), Some(v)) = (buffers.get("m"), buffers.get("v")) else {
+            return Err(invalid(WHO, &format!("slot {i} is missing m or v")));
+        };
+        let (Some(dst_m), Some(dst_v)) = (flat_m.get_mut(range.clone()), flat_v.get_mut(range))
+        else {
+            return Err(invalid(
+                WHO,
+                &format!("slot {i} range exceeds the moment buffer (internal error)"),
+            ));
+        };
+        dst_m.copy_from_slice(m);
+        dst_v.copy_from_slice(v);
     }
     let total = [store.total_numel];
     let m_buf = mem.upload(&Tensor::new(flat_m, &total)?)?;

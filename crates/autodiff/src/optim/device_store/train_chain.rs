@@ -1128,16 +1128,23 @@ impl DeviceParamStore {
                 config
                     .validate()
                     .map_err(|e| BackendError::InvalidArgument(e.to_string()))?;
-                // Adam 履歴つき store の拒否は新入口（optimizer 選択入口）だけ。既存の SGD 入口は従来どおり
-                // RmsProp／Adagrad／LAMB 履歴だけを拒否する（従来受理した履歴を新たに拒否しない）。
-                if (optimizer_entry && self.adam_state.is_some())
-                    || self.rmsprop_state.is_some()
+                // 既存の SGD 入口は従来どおり RmsProp／Adagrad／LAMB 履歴だけを拒否する（main と同じ。
+                // 従来受理した Adam 履歴を新たに拒否しない）。Adam 履歴つき store の拒否は新入口
+                // （optimizer 選択入口）だけ。
+                if self.rmsprop_state.is_some()
                     || self.adagrad_state.is_some()
                     || self.lamb_state.is_some()
                 {
                     return Err(invalid(
-                        "this store already has Adam/AdamW/RmsProp/Adagrad/LAMB step history; \
-                         reconstruct the store to switch optimizers"
+                        "this store already has RmsProp/Adagrad/LAMB step history; reconstruct the \
+                         store to switch optimizers"
+                            .to_string(),
+                    ));
+                }
+                if optimizer_entry && self.adam_state.is_some() {
+                    return Err(invalid(
+                        "this store already has Adam/AdamW step history; reconstruct the store to \
+                         switch optimizers"
                             .to_string(),
                     ));
                 }
@@ -2490,6 +2497,45 @@ mod tests {
         // forward 出力 3 + g_cur 1 + gemm_resident_lhs の出力 1 + loss 1。
         // gemm の出力を mask 成功後にしか hold へ置かないと 1 本欠けて GPU 実行中に解放される。
         assert_eq!(store.train_chain_hold.len(), 6);
+    }
+
+    /// 新入口でも、書き込み前の `Unsupported`（直前の loss がある状態の 2 step 目の forward）は
+    /// `Unsupported` のまま返す（`KernelLaunchFailed` へ変換しない。Tape 経路へのフォールバック条件を
+    /// 保つ）。poison せず、`step_count`・`adam_state` は不変。loss ハンドルの寿命は main の契約
+    /// （直前のハンドルは失効〈stale〉・次の step は成功して `step_count` が 1 進む）。
+    #[test]
+    fn optimizer_entry_keeps_pre_write_unsupported_and_follows_the_loss_handle_contract() {
+        for opt in [
+            ResidentChainOptimizer::Sgd(cfg(0.0)),
+            adam_cfg(1e-2, 0.0),
+            adamw_cfg(1e-2, 1e-2),
+        ] {
+            let is_adam = opt.adam_hyperparams().is_some();
+            let (tape, mut store, c) = setup(Fault::ForwardUnsupportedOnSecondStep);
+            let (x, y) = io(&tape, &store);
+            let first = run_opt(&tape, &mut store, &x, &y, &opt).unwrap();
+            let pows = |st: &DeviceParamStore| {
+                st.adam_state
+                    .map(|a| (a.beta1_pow_t.to_bits(), a.beta2_pow_t.to_bits()))
+            };
+            let adam_pows = pows(&store);
+            let err = run_opt(&tape, &mut store, &x, &y, &opt).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 1);
+            assert_eq!(pows(&store), adam_pows, "beta_pow_t・t を進めない");
+            assert_eq!(count(&c.adam), usize::from(is_adam));
+            let stale = store.read_train_step_loss(&tape, &first).unwrap_err();
+            assert!(
+                matches!(stale, BackendError::InvalidArgument(_)),
+                "{stale:?}"
+            );
+            let next = run_opt(&tape, &mut store, &x, &y, &opt).unwrap();
+            assert_eq!(store.step_count, 2);
+            assert_eq!(count(&c.adam), 2 * usize::from(is_adam));
+            store.read_train_step_loss(&tape, &next).unwrap();
+            assert!(store.read_train_step_loss(&tape, &first).is_err());
+        }
     }
 
     /// 新入口（optimizer 選択入口）では、最初の dW の書き込み後の `Unsupported`（ReLU マスク）は

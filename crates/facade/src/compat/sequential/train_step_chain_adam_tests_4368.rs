@@ -618,3 +618,207 @@ fn import_rejects_mismatched_state_and_keeps_the_store_unchanged() {
     let r = import_adam_state(&mut s, &tape.0, &opt, &state);
     assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
 }
+
+/// state 辞書の `u16x4` 符号化（下位から 16bit ずつ 4 語。ホストの `state_dict()` と同じ）。
+fn encode_u16x4(bits: u64) -> Tensor<f32> {
+    let limbs: Vec<f32> = (0..4)
+        .map(|i| ((bits >> (16 * i)) & 0xFFFF) as u32 as f32)
+        .collect();
+    Tensor::new(limbs, &[4]).unwrap()
+}
+
+/// 1 step 進めた state の `step_count`・`beta*_pow_t` を差し替えた state を作る。
+fn with_counters(
+    base: &std::collections::HashMap<String, Tensor<f32>>,
+    step_count: u64,
+    beta1_pow_t: f64,
+    beta2_pow_t: f64,
+) -> std::collections::HashMap<String, Tensor<f32>> {
+    let mut s = base.clone();
+    s.insert("step_count.u64_u16x4".to_string(), encode_u16x4(step_count));
+    s.insert(
+        "beta1_pow_t.f64_u16x4".to_string(),
+        encode_u16x4(beta1_pow_t.to_bits()),
+    );
+    s.insert(
+        "beta2_pow_t.f64_u16x4".to_string(),
+        encode_u16x4(beta2_pow_t.to_bits()),
+    );
+    s
+}
+
+/// ホストの更新（`pow_t *= beta as f64` の逐次丸め）を `n` 回再現した値。
+fn replay_pow(beta: f32, n: u64) -> f64 {
+    let mut p = 1.0f64;
+    for _ in 0..n {
+        let next = p * beta as f64;
+        if next == p {
+            break;
+        }
+        p = next;
+    }
+    p
+}
+
+/// 外部由来の二次モーメント `v` が負なら転送前に `InvalidArgument` で拒否する（`sqrt(v)` が NaN に
+/// なり次回更新で重みを NaN に上書きしうるため。A03）。`-0.0`・NaN・`+inf` はホスト `Adam` の
+/// `load_state_dict`（バッファ値を検証せず bit 単位で復元する契約）と同じく受理する。`m` は符号を問わない。
+#[test]
+fn import_rejects_negative_second_moment_and_follows_the_host_value_contract() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let (_, _, state) = chain_train(&dims, 4, &[opt], (1, 2));
+    let with_v = |slot: usize, idx: usize, value: f32| {
+        let mut s = state.clone();
+        let key = format!("state.{slot}.v");
+        let t = s.get(&key).unwrap();
+        let mut data = flat(t);
+        data[idx] = value;
+        s.insert(key, Tensor::new(data, t.shape()).unwrap());
+        s
+    };
+    for (slot, bad) in [(0usize, -1.0f32), (2, -1e-30), (3, f32::NEG_INFINITY)] {
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        let r = import_adam_state(&mut s, &tape.0, &opt, &with_v(slot, 0, bad));
+        assert!(
+            matches!(r, Err(AutodiffError::InvalidArgument(_))),
+            "slot {slot} v={bad}: {r:?}"
+        );
+        // 拒否は転送前で、store は未使用のまま（正しい state は取り込める）。
+        assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
+        import_adam_state(&mut s, &tape.0, &opt, &state).unwrap();
+    }
+    for ok in [-0.0f32, f32::NAN, f32::INFINITY] {
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        import_adam_state(&mut s, &tape.0, &opt, &with_v(0, 0, ok)).unwrap();
+    }
+    // `m` は符号を問わない。
+    let mut s = model.init_device_param_store(&tape).unwrap();
+    let mut m_neg = state.clone();
+    let t = m_neg.get("state.0.m").unwrap();
+    let mut data = flat(t);
+    data[0] = -3.0;
+    m_neg.insert(
+        "state.0.m".to_string(),
+        Tensor::new(data, t.shape()).unwrap(),
+    );
+    import_adam_state(&mut s, &tape.0, &opt, &m_neg).unwrap();
+}
+
+/// `beta*_pow_t` は `step_count` 回の逐次積（`pow_t *= beta` の f64 丸め）と厳密一致しなければ
+/// 拒否する（許容誤差なし）。`step_count == 1` では `beta` ちょうど。
+#[test]
+fn import_requires_beta_pow_t_to_match_the_step_count_exactly() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let (b1, b2) = (0.9f32, 0.999f32);
+    let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
+    let try_import = |state: &std::collections::HashMap<String, Tensor<f32>>| {
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        let r = import_adam_state(&mut s, &tape.0, &opt, state);
+        let imported = export_adam_state(&s, &tape.0).unwrap().is_some();
+        (r, imported)
+    };
+    // 一致（step_count 1・2・50・10000）は受理。
+    for n in [1u64, 2, 50, 10_000] {
+        let st = with_counters(&base, n, replay_pow(b1, n), replay_pow(b2, n));
+        let (r, imported) = try_import(&st);
+        assert!(r.is_ok() && imported, "n={n}: {r:?}");
+    }
+    // `step_count == 1` で pow_t == 0（beta より小さい）・1.0（超過）は拒否。
+    for (p1, p2) in [(0.0, b2 as f64), (1.0, b2 as f64), (b1 as f64, 0.0)] {
+        let (r, imported) = try_import(&with_counters(&base, 1, p1, p2));
+        assert!(
+            matches!(r, Err(AutodiffError::InvalidArgument(_))) && !imported,
+            "{p1} {p2}: {r:?}"
+        );
+    }
+    // 1 ulp ずれても拒否（許容誤差なし）。
+    let exact = replay_pow(b1, 50);
+    for bad in [
+        f64::from_bits(exact.to_bits() + 1),
+        f64::from_bits(exact.to_bits() - 1),
+    ] {
+        let (r, imported) = try_import(&with_counters(&base, 50, bad, replay_pow(b2, 50)));
+        assert!(r.is_err() && !imported, "ulp ずれ {bad}: {r:?}");
+    }
+    // step_count と食い違う（ステップ数 3 の値を step_count 2 として渡す）。
+    let (r, _) = try_import(&with_counters(
+        &base,
+        2,
+        replay_pow(b1, 3),
+        replay_pow(b2, 3),
+    ));
+    assert!(r.is_err(), "{r:?}");
+    // アンダーフローで固定点（最小の非正規数。`next == cur`）に達した後は、step_count が再現の上限を
+    // 超えても固定点の値と厳密一致する値だけを受理する（0.0 や別の小さい値は拒否）。
+    let huge = 3_000_000u64;
+    let fixed = replay_pow(b1, huge);
+    assert!(fixed > 0.0 && fixed < 1e-300, "{fixed}");
+    let (r, imported) = try_import(&with_counters(&base, huge, fixed, replay_pow(b2, huge)));
+    assert!(r.is_ok() && imported, "{r:?}");
+    for bad in [0.0, 1e-300] {
+        let (r, _) = try_import(&with_counters(&base, huge, bad, replay_pow(b2, huge)));
+        assert!(r.is_err(), "固定点と食い違う値 {bad} は拒否: {r:?}");
+    }
+}
+
+/// 逐次再現の上限（2^20 回）を超える `step_count` で固定点が無いとき（beta が 1 に近い）は、
+/// 上限時点の値以下・0 以上だけを検査する（検証時間を有界にする）。
+#[test]
+fn import_checks_only_monotonicity_beyond_the_replay_limit() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let beta1 = 0.999_999f32;
+    let opt = ResidentChainOptimizer::Adam(AdamConfig {
+        beta1,
+        ..AdamConfig::default()
+    });
+    let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
+    let limit = 1u64 << 20;
+    let at_limit = replay_pow(beta1, limit);
+    assert!(at_limit > 0.0, "上限時点で固定点に達していない前提");
+    let b2 = replay_pow(0.999, limit + 5);
+    let try_import = |p1: f64| {
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        import_adam_state(
+            &mut s,
+            &tape.0,
+            &opt,
+            &with_counters(&base, limit + 5, p1, b2),
+        )
+    };
+    assert!(try_import(at_limit).is_ok());
+    assert!(try_import(at_limit * 0.5).is_ok());
+    assert!(try_import(0.0).is_ok());
+    assert!(try_import(at_limit * 1.000_001).is_err());
+    assert!(try_import(1.0).is_err());
+}
+
+/// ホスト `Adam`／`AdamW` を実際に N step 進めた `state_dict()` は（`pow_t` の逐次丸めを含め）
+/// そのまま受理される（ホストに途中で beta を変える経路は無く、逐次積が `step_count` と一致する）。
+#[test]
+fn import_accepts_a_host_adam_state_after_many_steps() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    for decoupled in [false, true] {
+        let opts: Vec<_> = (0..40).map(|_| adam_opt(decoupled, 1e-2, 1e-2)).collect();
+        let run = host_train(&dims, 4, &opts, (1, 2));
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        import_adam_state(&mut s, &tape.0, &opts[0], &run.state).unwrap();
+        let back = export_adam_state(&s, &tape.0).unwrap().unwrap();
+        for key in [
+            "step_count.u64_u16x4",
+            "beta1_pow_t.f64_u16x4",
+            "beta2_pow_t.f64_u16x4",
+        ] {
+            assert_eq!(bits(&back[key]), bits(&run.state[key]), "{key}");
+        }
+    }
+}

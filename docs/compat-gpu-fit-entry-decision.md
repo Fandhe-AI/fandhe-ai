@@ -434,6 +434,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **§17 項目 7**: Adam 系の状態（`m`・`v`・`step_count`・`beta*_pow_t`）はホスト `Adam`／`AdamW` の `state_dict()` と同じキー・符号化で
   `export_adam_state` が書き出し、`import_adam_state` が新しい store へ取り込む（`load_state_dict` がそのまま読める）。groups つき・`MemoryOps` なしは
   `Unsupported`、SGD を使った store は `InvalidArgument`。**ホストへの持ち越しの呼び出し（#4376）は未実装**。
+  取り込み時の外部入力の検証は、形状照合 → `beta*_pow_t` と `step_count` の整合（`step_count` 回の逐次積〈`pow_t *= beta as f64`〉を
+  2^20 回を上限に再現した値との厳密一致。固定点〈アンダーフロー等〉に達したらその値と一致、固定点が無いまま上限を超える場合だけ上限時点の値以下の
+  単調性。許容誤差なし）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、確保・転送の前に済ませる。
+  NaN・`+inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約に合わせて受理する。
+- **失敗の境界（内部入口だけ）**: 新入口（`train_step_device_chain_with_optimizer`）は、勾配の書き込み後に部品（dW 以降・SGD 段・Adam 段）が
+  返した `Unsupported` を、書き込み前の `Unsupported`（§6・§17 項目 2 の切替条件）と区別できる `KernelLaunchFailed` へ変換する。
+  既存の SGD 入口・CE 入口（#4363）は変換せず従来どおり返す。**loss ハンドルの寿命は #4363 の契約（§9）のまま**で、本入口も事前検証を通った
+  試行は書き込み前の `Unsupported` でも直前の `TrainStepLoss` を失効させうる（loss 保全の仕組みは持たない）。
 - **§17 項目 11**: チェーンは学習率を保持せず、呼び出しごとの `lr` をそのまま更新へ渡す（epoch 開始時の値を渡すのは呼び出し側の責務）。
   モックテストで epoch ごとの `lr` から独立に計算した `step_size`・`decay_factor` と bit 一致することを確認した。
 - **§10 の実測（CPU）**: 同一デバイス（CPU）の Tape 参照（`step_device_param_store_adam`／`_adamw`）とは **bit 一致が成立した**（外れなし。
