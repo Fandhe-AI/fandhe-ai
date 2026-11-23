@@ -2065,8 +2065,20 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
                     .collect();
                 let header = strip_leading_outer_attrs(&raw);
                 stack.push(if header.starts_with("impl") {
-                    // `impl self::T` は同一モジュールの `impl T` と同じ型を指すため正規化する。
-                    Some(header.replacen("implself::", "impl", 1))
+                    // `impl self::T`・`impl crate::interop::onnx::T` は同一モジュールの
+                    // `impl T` と同じ型を指すため正規化する（`self::` 後置の別型は残る）。
+                    let mut h = header.clone();
+                    for prefix in [
+                        "implself::",
+                        "implcrate::interop::onnx::",
+                        "implfandhe_ai::interop::onnx::",
+                    ] {
+                        if let Some(rest) = h.strip_prefix(prefix) {
+                            h = format!("impl{rest}");
+                            break;
+                        }
+                    }
+                    Some(h)
                 } else {
                     None
                 });
@@ -2408,6 +2420,26 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "impl self::OnnxModel でオフェンスが検出された: {offenses:?}"
+    );
+    // 型を完全修飾したパスも同じ型を指すため承認形として扱う。
+    for q in [
+        "crate::interop::onnx::OnnxModel",
+        "fandhe_ai::interop::onnx::OnnxModel",
+    ] {
+        let full = format!(
+            "impl {q} {{\n    pub fn input_names(&self) -> Vec<&str> {{ unimplemented!() }}\n    pub fn output_names(&self) -> Vec<&str> {{ unimplemented!() }}\n}}\n"
+        );
+        let offenses = scan_unapproved_onnx_pub_items(&full);
+        assert!(
+            offenses.is_empty(),
+            "impl {q} でオフェンスが検出された: {offenses:?}"
+        );
+    }
+    // 別モジュールの同名型は拒否側に倒れる。
+    let other_mod = "impl crate::other::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    assert!(
+        !scan_unapproved_onnx_pub_items(other_mod).is_empty(),
+        "別モジュールの OnnxModel の同名公開が検出されなかった"
     );
     // `self::` 付きでも別型は拒否側に倒れる。
     let self_other =

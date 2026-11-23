@@ -52,8 +52,10 @@ fn shadow_model_bytes() -> Vec<u8> {
     let model = ModelProto {
         graph: Some(GraphProto {
             node: vec![
-                node("Add", "n_add", vec!["zeta", "w_shadow"], vec!["z_out"]),
+                // 宣言順（zeta, alpha / z_out, a_out）と逆順に、独立な 2 ノードを置く。
+                // ノード順・辞書順で列挙する実装はどちらも宣言順と食い違い落ちる。
                 node("Relu", "n_relu", vec!["alpha"], vec!["a_out"]),
+                node("Add", "n_add", vec!["zeta", "w_shadow"], vec!["z_out"]),
             ],
             name: "io_names_test".to_string(),
             initializer: vec![w],
