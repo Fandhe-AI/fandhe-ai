@@ -157,7 +157,9 @@ fn step_onnx_names_and_run(dir: &std::path::Path) {
     keys.sort_unstable();
     assert_eq!(keys, m.output_names());
 
-    let got = match &out["output"] {
+    // 結果は output_names() が返した名前で取り出す（固定キーに依存しない手順）。
+    let out_name = m.output_names()[0];
+    let got = match &out[out_name] {
         OnnxValue::F32(t) => t.clone(),
         other => panic!("F32 出力のはず: {other:?}"),
     };

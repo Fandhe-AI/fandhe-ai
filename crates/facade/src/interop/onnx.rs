@@ -376,9 +376,12 @@ impl OnnxModel {
     /// や、グラフ入力としての宣言の有無には依らない（宣言のない initializer 名も
     /// 指定できる）。グラフ入力にも initializer にもない名前は
     /// [`OnnxError::UnknownFeed`]。ただし未知の名前の検査は、必須の feed が
-    /// すべて揃っていることの確認の後に行う（必須の feed が欠けていれば、
-    /// 未知の名前が混じっていても先に [`OnnxError::MissingFeed`] を返す）。戻り値のキーは [`OnnxModel::output_names`]
-    /// で取得できる。
+    /// すべて揃っていることの確認の後に行う。デバイス解決を経て feed 検証に
+    /// 到達した場合は、必須の feed が欠けていれば未知の名前が混じっていても
+    /// 先に [`OnnxError::MissingFeed`] を返す（GPU 実行に opt-in した場合は
+    /// feed 検証より前にデバイスを解決するため、解決に失敗すると feed の内容に
+    /// 依らず先に [`OnnxError::Execution`] が返りうる。下記）。戻り値のキーは
+    /// [`OnnxModel::output_names`] で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は
     /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／
