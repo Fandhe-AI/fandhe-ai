@@ -778,7 +778,7 @@ fn import_requires_beta_pow_t_to_match_the_step_count_exactly() {
     }
 }
 
-/// `beta1 = -0.0`（範囲検査を通る）の `pow_t` は符号が交互に変わる。ホストを実際に N step 回した
+/// `beta1 = -0.0`（beta の検証を通る）の `pow_t` は符号が交互に変わる。ホストを実際に N step 回した
 /// `state_dict()` を奇数・偶数 step の両方で受理し、符号を反転した state も受理して書き出しを正規化する。
 #[test]
 fn import_follows_the_host_for_negative_zero_beta() {
@@ -1284,6 +1284,48 @@ fn zero_beta_import_rejects_a_nonzero_power() {
             let r = import_adam_state(&mut s, &tape.0, &opt, &st);
             assert!(r.is_err(), "beta {beta:?} bad {bad}: {r:?}");
             assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
+        }
+    }
+}
+
+/// 往復: 更新に影響しない領域の state（区間の端 K・中間）を import → チェーン 1 step → export → import
+/// が、`step_count` が `2^40 - 1`・`2^40`・`2^41` の境界でも成功する（受理集合が 1 step 進めても閉じている）。
+/// beta は固定点に達する 0.9、再現の打ち切りに達する 0.99999（本番の定数）を使う。
+#[test]
+fn import_step_export_import_round_trips_in_the_negligible_region() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    for beta1 in [0.9f32, 0.99999] {
+        let opt = ResidentChainOptimizer::Adam(AdamConfig {
+            beta1,
+            ..AdamConfig::default()
+        });
+        let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
+        // 受理される pow1: 固定点なら終着点 K（beta1 = 0.9 は K = 4）、打ち切りなら区間内の小さい値。
+        let pow1s: Vec<f64> = if beta1 == 0.9 {
+            vec![f64::from_bits(4)]
+        } else {
+            vec![f64::from_bits(1 << 20), 1e-300]
+        };
+        // beta2 = 0.999 の終着点は K = 500。
+        let pow2 = f64::from_bits(500);
+        for n in [(1u64 << 40) - 1, 1 << 40, 1 << 41] {
+            for &pow1 in &pow1s {
+                let st = with_counters(&base, n, pow1, pow2);
+                let mut s = model.init_device_param_store(&tape).unwrap();
+                import_adam_state(&mut s, &tape.0, &opt, &st).unwrap();
+                let x = tape.upload_resident(&s, &host_tensor(1, &[4, 6])).unwrap();
+                let y = tape.upload_resident(&s, &host_tensor(2, &[4, 2])).unwrap();
+                chain_step(&model, &tape, &mut s, &x, &y, &opt);
+                let state2 = export_adam_state(&s, &tape.0).unwrap().unwrap();
+                let mid = tape.sync_device_param_store_to_host(&s).unwrap();
+                let mut m2 = build_mlp(&dims);
+                m2.apply_parameters(mid).unwrap();
+                let mut s2 = m2.init_device_param_store(&tape).unwrap();
+                import_adam_state(&mut s2, &tape.0, &opt, &state2)
+                    .unwrap_or_else(|e| panic!("beta1 {beta1} n {n} pow1 {pow1:e}: {e:?}"));
+            }
         }
     }
 }
