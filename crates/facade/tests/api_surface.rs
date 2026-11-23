@@ -482,6 +482,77 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     }
     hits
 }
+/// クレートルートの `Tape` が公開 newtype（`pub struct Tape(..)`）であり、内部 `fandhe_ai_autodiff::Tape` を
+/// ルートへ直接 import（`use`／`pub use`）していないかを検査する。`crate::Tape` を走査から除外する前提
+/// （#4356）を固定するもので、違反なら除外が内部型の見逃しになるため偽を返す。
+/// 検出範囲: ルート直下（行頭 0 桁。rustfmt 済み前提）の `use fandhe_ai_autodiff::..` 文に `Tape` が
+/// 識別子として現れる形。モジュール内の import は対象外。
+fn crate_root_tape_is_newtype(lib_src: &str) -> bool {
+    let cleaned: String = strip_comments_and_literals(lib_src).into_iter().collect();
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let has_newtype = lines
+        .iter()
+        .any(|l| l.starts_with("pub struct Tape(") || l.starts_with("pub struct Tape<"));
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.strip_prefix("pub ").unwrap_or(l);
+        if t.starts_with("use fandhe_ai_autodiff::") {
+            let mut stmt = t.to_string();
+            while !stmt.contains(';') && i + 1 < lines.len() {
+                i += 1;
+                stmt.push(' ');
+                stmt.push_str(lines[i]);
+            }
+            let body = stmt.split(';').next().unwrap_or("");
+            let raw = "Tape";
+            let hit = body.match_indices(raw).any(|(pos, _)| {
+                let before = body[..pos].chars().next_back();
+                let after = body[pos + raw.len()..].chars().next();
+                !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            });
+            if hit {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    has_newtype
+}
+
+/// [`crate_root_tape_is_newtype`] の自己テスト。ルートでの直接 import は検出し、newtype のみなら通す。
+#[test]
+fn crate_root_tape_newtype_guard_follows_its_contract() {
+    let ok = "pub struct Tape(pub(crate) fandhe_ai_autodiff::Tape);\npub use fandhe_ai_autodiff::{AutodiffError, Var};\nmod a {\n    use fandhe_ai_autodiff::Tape;\n}";
+    assert!(crate_root_tape_is_newtype(ok));
+    let bad = [
+        "pub use fandhe_ai_autodiff::Tape;",
+        "use fandhe_ai_autodiff::Tape;\npub struct Tape2(u8);",
+        "pub use fandhe_ai_autodiff::{\n    Var,\n    Tape,\n};\npub struct Tape(u8);",
+        "pub use fandhe_ai_autodiff::{Var, Tape as Raw};\npub struct Tape(u8);",
+        // newtype 自体が無い。
+        "pub use fandhe_ai_autodiff::Var;",
+    ];
+    for src in bad {
+        assert!(!crate_root_tape_is_newtype(src), "検出されない: {src}");
+    }
+    // TapeF64 は別の識別子。
+    assert!(crate_root_tape_is_newtype(
+        "pub struct Tape(u8);\npub use fandhe_ai_autodiff::TapeF64;"
+    ));
+}
+
+/// 実際の facade `src/lib.rs` で、`crate::Tape` 除外の前提（ルートの `Tape` が newtype）が成立していること。
+#[test]
+fn facade_root_tape_is_newtype_not_reexport() {
+    let lib = std::fs::read_to_string(facade_crate_root().join("src/lib.rs")).expect("lib.rs");
+    assert!(
+        crate_root_tape_is_newtype(&lib),
+        "クレートルートの Tape が newtype でない、または内部 Tape を直接 import している（REQ-12・#4354）"
+    );
+}
+
 /// facade `src` 全体の `pub fn`／`pub type` のシグネチャに内部 `fandhe_ai_autodiff::Tape` が
 /// 現れないことを固定する（イシュー #4354 受入基準 3）。検出範囲は
 /// [`raw_autodiff_tape_in_pub_signatures`] の契約に従う。

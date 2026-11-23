@@ -50,6 +50,10 @@ fn shadow_model_bytes() -> Vec<u8> {
         ..Default::default()
     };
     let model = ModelProto {
+        opset_import: vec![proto::OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
         graph: Some(GraphProto {
             node: vec![
                 // 宣言順（zeta, alpha / z_out, a_out）と逆順に、独立な 2 ノードを置く。
@@ -224,6 +228,10 @@ fn t7_required_feed_contract_matches_run() {
 #[test]
 fn t8_empty_graph_outputs_behavior_is_fixed() {
     let model = ModelProto {
+        opset_import: vec![proto::OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
         graph: Some(GraphProto {
             node: vec![node("Relu", "n", vec!["x"], vec!["y"])],
             name: "no_output".to_string(),
