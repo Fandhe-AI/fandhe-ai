@@ -254,6 +254,27 @@ fn large_finite_scale_keeps_denormal_intermediates() {
     }
 }
 
+/// 非有限 `scale`（±inf）では、CPU は `exp(x - mx)` が f32 のゼロへ丸まる非目標要素に
+/// `0 * inf = NaN` を出し、丸まらない要素は ±inf になる。Metal の退避経路も同じ分類を再現する
+/// （logits [0, -110]・target 0 が指摘の反例。tolerance は緩めない）。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn non_finite_scale_matches_cpu_underflow_rounding() {
+    let _g = serialize();
+    for scale in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert_batch_matches_cpu("inf-scale-underflow", &[0.0, -110.0], &[0.0], 1, 2, scale);
+        assert_batch_matches_cpu("inf-scale-denormal", &[0.0, -90.0], &[0.0], 1, 2, scale);
+        assert_batch_matches_cpu(
+            "inf-scale-mixed",
+            &[0.0, -110.0, -90.0, -1.0, -150.0],
+            &[3.0],
+            1,
+            5,
+            scale,
+        );
+    }
+}
+
 /// 指数は正規数（exp(-80) ≈ 1.8e-35）だが、`sum` が大きく `e / sum` だけが非正規化数になる行
 /// （2048 個の 0.0 + 非目標 -80.0）へ大きな有限 `scale` を掛けるケース。CPU 勾配は ≈ 0.88。
 /// tolerance は緩めない。

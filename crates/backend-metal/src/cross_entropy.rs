@@ -6,6 +6,12 @@
 //! 読み戻さない。CPU 部品（`backend-cpu::ops_train_chain_parts`）へ演算順を逐語で揃えた MSL
 //! （`shaders/cross_entropy.metal`）を使う。
 //!
+//! # 同期（wait）の契約
+//! 通常時の待機は 0 回（encode のみ）。ただし行損失用プールの確保と forward／backward の出力確保は、
+//! 初回確保に失敗（OOM 等）すると `MetalAllocator::release_cached()` から `synchronize()` を呼んで
+//! 再試行するため、**確保失敗時に限り**先行バッチの完了待ちが発生する（例外）。この例外は
+//! `mse.rs` の部品と同じ設計であり、正常系の wait 0 を損なわない。
+//!
 //! # 不正 target の失敗通知
 //! カーネルは不正 target の行で `status` へ 1 を書き NaN を出力する。本モジュールは `status`
 //! （`MetalIndexBuffer` 1 要素・0 初期化）を [`MetalContext::encode_with_status`] へ渡し、同期完了時に
