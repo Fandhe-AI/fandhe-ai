@@ -1989,6 +1989,44 @@ fn facade_sources_reference_onnx_interop_only_in_interop_module() {
     );
 }
 
+/// `scan_unapproved_onnx_pub_items` 用。`pos`（`pub` の位置）が、波括弧深さ 1 の
+/// `impl <ヘッダ> { ... }` ブロックの直下にあるとき、そのヘッダ（空白除去済み）を返す。
+/// 入れ子（モジュール内・関数内）・impl 外は `None`（イシュー #4355・決定記録 §11.3 の
+/// 「`OnnxModel` の inherent impl の中だけで許可」を機構的に判定するための補助）。
+/// 呼び出し側は完全一致（`implOnnxModel`）を要求するため、ジェネリクス付き・
+/// trait impl（`for` を含む）・別型のヘッダはすべて拒否側に倒れる。
+fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut boundary = 0usize;
+    for (idx, &c) in cleaned.iter().enumerate().take(pos) {
+        match c {
+            '{' => {
+                let header: String = cleaned[boundary..idx]
+                    .iter()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                stack.push(if header.starts_with("impl") {
+                    Some(header)
+                } else {
+                    None
+                });
+                boundary = idx + 1;
+            }
+            '}' => {
+                stack.pop();
+                boundary = idx + 1;
+            }
+            ';' => boundary = idx + 1,
+            _ => {}
+        }
+    }
+    if stack.len() == 1 {
+        stack.pop().flatten()
+    } else {
+        None
+    }
+}
+
 /// `src/interop/onnx.rs` に承認範囲外の公開アイテム（`pub struct`／
 /// `pub enum`／`pub fn`／`pub trait`／`pub type`／`pub const`／
 /// `pub static`／`pub mod`）が存在しないかを走査する。承認範囲は
@@ -2046,6 +2084,14 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
         ("fn", "params"),
         ("fn", "param"),
     ];
+    // イシュー #4355（決定記録 `docs/facade-handson-usability-decision.md` §11.3）:
+    // 名前が一般的なため `ALLOWED_PUB_ITEMS`（名前ベース）には入れず、`OnnxModel` の
+    // inherent impl 直下に限って承認する（別型の impl・trait impl・モジュール直下の
+    // 同名公開は拒否）。`FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` はどの要素も
+    // `input_names`／`output_names`／`Vec<&str>` に部分一致せず、シグネチャ検査は
+    // 新メソッドにも従来どおり適用される。承認範囲は 20 件 + 本 2 件 = 22 件。
+    const IMPL_SCOPED_ALLOWED_FNS: [(&str, &str); 2] =
+        [("OnnxModel", "input_names"), ("OnnxModel", "output_names")];
     const SCANNED_KINDS: [&str; 9] = [
         "struct", "enum", "fn", "trait", "type", "const", "static", "mod", "use",
     ];
@@ -2176,9 +2222,16 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
                 ne += 1;
             }
             let name: String = cleaned[ns..ne].iter().collect();
-            let approved = ALLOWED_PUB_ITEMS
-                .iter()
-                .any(|(k2, n2)| *k2 == kind.as_str() && *n2 == name.as_str());
+            let impl_scoped_approved = kind == "fn"
+                && IMPL_SCOPED_ALLOWED_FNS.iter().any(|(ty, n2)| {
+                    *n2 == name.as_str()
+                        && enclosing_top_level_impl_header(&cleaned, start).as_deref()
+                            == Some(format!("impl{ty}").as_str())
+                });
+            let approved = impl_scoped_approved
+                || ALLOWED_PUB_ITEMS
+                    .iter()
+                    .any(|(k2, n2)| *k2 == kind.as_str() && *n2 == name.as_str());
             if !approved {
                 offenses.push(format!(
                     "line {}: `pub {kind} {name}` は承認範囲外の公開アイテム",
@@ -2226,7 +2279,7 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
 }
 
 /// `scan_unapproved_onnx_pub_items` が承認範囲外の `pub fn`（例:
-/// `OnnxModel::input_names`）を検出することを確認する（codex-review
+/// `OnnxModel::input_infos`）を検出することを確認する（codex-review
 /// 指摘 P2・#2024 の回帰固定。`to_bytes` は #2018 で承認範囲へ追加された
 /// ため合成例からは差し替えている）。
 #[test]
@@ -2241,16 +2294,54 @@ impl OnnxModel {
         unimplemented!()
     }
 
-    pub fn input_names(&self) -> Vec<String> {
+    pub fn input_infos(&self) -> Vec<String> {
         unimplemented!()
     }
 }
 "#;
     let offenses = scan_unapproved_onnx_pub_items(synthetic);
     assert!(
-        offenses.iter().any(|e| e.contains("input_names")),
-        "承認範囲外の `pub fn input_names` が検出されなかった: {offenses:?}"
+        offenses.iter().any(|e| e.contains("input_infos")),
+        "承認範囲外の `pub fn input_infos` が検出されなかった: {offenses:?}"
     );
+}
+
+/// `input_names`／`output_names` の承認が `OnnxModel` の inherent impl 直下に限られる
+/// ことを固定する（イシュー #4355・決定記録 §11.3）。別型の impl・trait impl・
+/// モジュール直下の同名公開は拒否し、正の対照で承認形が 0 件になることも確かめる。
+#[test]
+fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
+    let rejected = [
+        "impl OnnxAutogradGraph<'_, '_> { pub fn input_names(&self) -> Vec<&str> { unimplemented!() } }",
+        "impl OnnxExportOptions { pub fn output_names(&self) -> Vec<&str> { unimplemented!() } }",
+        "pub fn input_names() -> Vec<&'static str> { unimplemented!() }",
+        "impl SomeTrait for OnnxModel { pub fn output_names(&self) -> Vec<&str> { unimplemented!() } }",
+        "mod inner { impl OnnxModel { pub fn input_names(&self) -> Vec<&str> { unimplemented!() } } }",
+    ];
+    for src in rejected {
+        let offenses = scan_unapproved_onnx_pub_items(src);
+        assert!(
+            offenses
+                .iter()
+                .any(|e| e.contains("input_names") || e.contains("output_names")),
+            "OnnxModel inherent impl 外の同名公開が検出されなかった: {src} -> {offenses:?}"
+        );
+    }
+    let accepted = "impl OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    let offenses = scan_unapproved_onnx_pub_items(accepted);
+    assert!(
+        offenses.is_empty(),
+        "承認形（OnnxModel inherent impl 内）でオフェンスが検出された: {offenses:?}"
+    );
+}
+
+/// `OnnxModel::input_names`／`output_names` が facade のパスだけで到達でき、
+/// 戻り値が `Vec<&str>` であることを関数ポインタで固定する（イシュー #4355）。
+#[test]
+fn onnx_io_name_methods_have_approved_signatures() {
+    use fandhe_ai::interop::onnx::OnnxModel;
+    let _: fn(&OnnxModel) -> Vec<&str> = OnnxModel::input_names;
+    let _: fn(&OnnxModel) -> Vec<&str> = OnnxModel::output_names;
 }
 
 /// `scan_unapproved_onnx_pub_items` が `pub use` 再エクスポート（通常の
@@ -2373,7 +2464,8 @@ impl OnnxModel {
     );
 }
 
-/// `scan_unapproved_onnx_pub_items` が承認範囲 20 件（`OnnxModel`／
+/// `scan_unapproved_onnx_pub_items` が承認範囲 22 件（20 件に、イシュー #4355 の
+/// `OnnxModel` inherent impl 限定 2 件〈`input_names`・`output_names`〉を加えたもの。`OnnxModel`／
 /// `OnnxValue`／`OnnxError`／`OnnxExportOptions`／`OnnxExternalDataLimits` の
 /// 型定義 5 件と `OnnxModel::{from_bytes, from_path, from_path_with_limits,
 /// run, to_bytes, to_path, from_sequential}` のメソッド 7 件に、イシュー #3842 の
@@ -2411,6 +2503,14 @@ impl OnnxModel {
     }
 
     pub fn from_sequential(model: &Sequential) -> Result<Self, OnnxError> {
+        unimplemented!()
+    }
+
+    pub fn input_names(&self) -> Vec<&str> {
+        unimplemented!()
+    }
+
+    pub fn output_names(&self) -> Vec<&str> {
         unimplemented!()
     }
 }
@@ -2492,7 +2592,7 @@ pub enum OnnxTapeValue<'t> {
     let offenses = scan_unapproved_onnx_pub_items(synthetic);
     assert!(
         offenses.is_empty(),
-        "承認範囲 20 件のみの合成ソースでオフェンスが検出された（空虚 pass 防止\
+        "承認範囲 22 件のみの合成ソースでオフェンスが検出された（空虚 pass 防止\
          テストの前提が崩れている）: {offenses:?}"
     );
 }
@@ -2662,6 +2762,8 @@ fn interop_module_exposes_only_approved_onnx_surface() {
         "pub fn forward",
         "pub fn params",
         "pub fn param",
+        "pub fn input_names",
+        "pub fn output_names",
     ] {
         assert!(
             onnx_rs_content.contains(expected),
@@ -2669,7 +2771,7 @@ fn interop_module_exposes_only_approved_onnx_surface() {
         );
     }
 
-    // 承認範囲外の追加公開アイテム（例: `pub fn input_names` 等）が
+    // 承認範囲外の追加公開アイテム（例: `pub fn input_infos` 等）が
     // 紛れ込んでいないことを網羅的に固定する（codex-review 指摘 P2・
     // #2024。上記の contains 検査は期待シグネチャの存在確認のみで、
     // 承認外の追加 pub アイテムを拒否できていなかった）。
