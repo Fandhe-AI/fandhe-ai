@@ -53250,6 +53250,17 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(!parent("pub use fandhe_ai_autodiff::optim::{Sgd, sub::*};"));
     assert!(!parent("pub use fandhe_ai_autodiff::optim::{sub::*, Sgd};"));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
+    // グループの入れ子でも親パスを引き継ぐ（`{*}` の入れ子は検出・`nn::{optim::{..}}` は対象外）。
+    assert!(parent("pub use fandhe_ai_autodiff::optim::{Sgd, {*}};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim::{Sgd, *}};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{Tape, {optim}};"));
+    assert!(!parent(
+        "pub use fandhe_ai_autodiff::nn::{optim::{Adam, *}};"
+    ));
+    assert!(!parent(
+        "pub use fandhe_ai_autodiff::nn::{optim as nn_optim};"
+    ));
+    assert!(!parent("pub use fandhe_ai_autodiff::optim::{sub::{*}};"));
     assert!(!parent(
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
     ));
@@ -53291,28 +53302,62 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
     found
 }
 
-/// `{` で始まるトークン列について、そのグループ直下（入れ子の `{..}` の内側を除く）に
-/// `*` があるかを返す。位置（先頭・途中・末尾）を問わない（`optim::{Sgd as ChainSgd, *}` を含む）。
-fn group_has_direct_glob(group: &[String]) -> bool {
-    let mut depth = 0usize;
-    for (i, t) in group.iter().enumerate() {
-        match t.as_str() {
-            "{" => depth += 1,
-            "}" => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return false;
+/// `use` ツリー（`a::{b, c::{d, *}}`）のトークン列を葉のパス（セグメント列。glob は末尾 `*`）へ展開する
+/// （#4363。グループに入っても親パスを引き継ぐため、`{*}` の入れ子や `nn::{optim::{..}}` のように
+/// 親が変わる形でも、葉の完全なパスで判定できる）。`as` の別名は無視する。
+fn collect_use_leaves(
+    toks: &[String],
+    i: &mut usize,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    let base = prefix.len();
+    loop {
+        match toks.get(*i).map(String::as_str) {
+            Some(":") => *i += 1,
+            Some("{") => {
+                *i += 1;
+                loop {
+                    match toks.get(*i).map(String::as_str) {
+                        Some("}") => {
+                            *i += 1;
+                            break;
+                        }
+                        Some(",") => *i += 1,
+                        None => break,
+                        _ => {
+                            let before = *i;
+                            collect_use_leaves(toks, i, prefix, out);
+                            if *i == before {
+                                *i += 1;
+                            }
+                        }
+                    }
                 }
+                break;
             }
-            // グループの項目そのものが `*` の場合だけ（直前が `{` か `,`）。`sub::*` のように
-            // 直前が `:` の下位 glob は `optim` 直下の glob ではない。
-            "*" if depth == 1 && i > 0 && matches!(group[i - 1].as_str(), "{" | ",") => {
-                return true;
+            Some("*") => {
+                *i += 1;
+                prefix.push("*".to_string());
+                out.push(prefix.clone());
+                break;
             }
-            _ => {}
+            Some(id) if id != "}" && id != "," && id != ";" => {
+                prefix.push(id.to_string());
+                *i += 1;
+                if toks.get(*i).is_some_and(|t| t == ":") {
+                    continue;
+                }
+                if toks.get(*i).is_some_and(|t| t == "as") {
+                    *i += 2;
+                }
+                out.push(prefix.clone());
+                break;
+            }
+            _ => break,
         }
     }
-    false
+    prefix.truncate(base);
 }
 
 /// `pub use ...fandhe_ai_autodiff...` 文（`;` まで）が親モジュール経由で内部入口を公開しうる形かを返す
@@ -53331,9 +53376,9 @@ fn group_has_direct_glob(group: &[String]) -> bool {
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
 ///
-/// `nn::optim` は別モジュールのため対象外。ただし `nn::{optim as nn_optim}` のように `nn` をグループ化して
-/// `optim` を書く形は、`optim` モジュール名の再公開と区別できず誤検出しうる（失敗側に倒れる。該当する
-/// ときは `nn::optim::…` の形で書く）。facade は autodiff を直接参照する前提での検査である。
+/// `nn::optim` は別モジュールのため対象外（`nn::{optim::{Adam, *}}` のようにグループ化しても、`use` ツリーを
+/// 葉のパスへ展開して判定するため `fandhe_ai_autodiff::nn::optim::*` として対象外になる）。facade は
+/// autodiff を直接参照する前提での検査である。
 fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
@@ -53353,38 +53398,20 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
                 }
                 let stmt = &tokens[k..end.min(tokens.len())];
                 if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
-                    for (n, t) in stmt.iter().enumerate() {
-                        // crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・
-                        // `pub use {fandhe_ai_autodiff, ..};`）。パスの続き（`::`）が無い場合だけ該当。
-                        if t == "fandhe_ai_autodiff"
-                            && matches!(
-                                stmt.get(n + 1).map(String::as_str),
-                                None | Some(";") | Some(",") | Some("}") | Some("as")
-                            )
-                        {
-                            return true;
-                        }
-                        let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
-                        let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
-                        let next = stmt.get(n + 1).map(String::as_str);
-                        if t == "optim"
-                            && !after_nn
-                            && (matches!(
-                                next,
-                                None | Some(";") | Some(",") | Some("}") | Some("as")
-                            ) || (next == Some(":")
-                                && stmt.get(n + 3).is_some_and(|x| x == "*"))
-                                || (next == Some(":")
-                                    && stmt.get(n + 3).is_some_and(|x| x == "{")
-                                    && group_has_direct_glob(&stmt[n + 3..])))
-                        {
-                            return true;
-                        }
-                        if t == "*"
-                            && prev_is_path_sep
-                            && n >= 3
-                            && stmt[n - 3] == "fandhe_ai_autodiff"
-                        {
+                    let mut leaves = Vec::new();
+                    let mut pos = 0;
+                    collect_use_leaves(stmt, &mut pos, &mut Vec::new(), &mut leaves);
+                    for leaf in &leaves {
+                        let l: Vec<&str> = leaf.iter().map(String::as_str).collect();
+                        // crate 自体・crate ルートの glob・`optim` モジュール名・`optim` 直下の glob。
+                        // `optim::{self}` と `nn::optim` 配下は対象外（契約）。
+                        if matches!(
+                            l.as_slice(),
+                            ["fandhe_ai_autodiff"]
+                                | ["fandhe_ai_autodiff", "*"]
+                                | ["fandhe_ai_autodiff", "optim"]
+                                | ["fandhe_ai_autodiff", "optim", "*"]
+                        ) {
                             return true;
                         }
                     }
