@@ -112,8 +112,9 @@ fn step_fit_and_stopped_epoch() {
     assert_eq!(h.loss.len(), 2);
 
     // batch_size(4) が実際に効いていること（8 サンプル → 1 epoch 2 バッチ）を、更新後の重みで固定する。
-    // 期待値は fit を使わず公開 API だけで独立に求める: 前半 4 件・後半 4 件を別々に 1 バッチとして
-    // 順に fit する（SGD は momentum なしで状態を持たず、shuffle なしの既定なので 2 epoch 分は 4 回の 1 バッチ更新）。
+    // 期待値は batch_size の指定に依存させない: 入力を前半 4 件・後半 4 件に切り分け、それぞれを
+    // 既定バッチサイズ（32 ≥ 4 件）の 1 バッチとして順に fit する（SGD は momentum なしで状態を持たず、
+    // shuffle なしの既定なので 2 epoch 分は 4 回の 1 バッチ更新）。
     let (xv, yv) = (flat(&x), flat(&y));
     let half = |v: &[f32], width: usize, second: bool| {
         let n = 4 * width;
@@ -127,7 +128,7 @@ fn step_fit_and_stopped_epoch() {
                 .fit(
                     &half(&xv, D_IN, second),
                     &half(&yv, D_OUT, second),
-                    FitConfig::default().epochs(1).batch_size(4),
+                    FitConfig::default().epochs(1),
                 )
                 .unwrap();
         }
