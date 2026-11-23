@@ -65,6 +65,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 - `out` のデバイス不一致は `DeviceMismatch`、shape 不一致は `ShapeMismatch`、世代切れは `StaleDeviceGeneration`。いずれも driver 呼び出しより前に検出する。
   `out` の既存内容は読まれず全要素が上書きされる（カーネルが無条件に代入するため。根拠は `docs/compat-resident-train-step-decision.md` §12）。
 - **CrossEntropy（mean）の部品（#4363）**: `cross_entropy_loss_device_tracked`（logits `[m, C]`・targets `[m]`〈f32 に符号化したクラス添字〉→ `[]`）・`cross_entropy_loss_backward_device_tracked`（`scale` つき → `[m, C]`）と、それぞれの `_into_tracked`（契約は MSE の `_into` 版と同じ）。既定は `Unsupported`（CPU のみ実装。CUDA・Metal・ROCm は #4364〜#4366）。forward は `(Σ_s (lse_s − logits[s,t_s])) / m`（max シフト・f32 逐次加算）、backward は `(softmax − onehot)·scale`（scale は `grad::cross_entropy_loss_scale(1.0, m, Mean)` = `1/m`）。部品は添字の復号前に targets が有限・整数・`0 ≤ t < C` であることを検査し（REQ-8。GPU はカーネル内の手動境界チェックを省略しない）、チェーンは CE のとき capture（MSE 専用）を使わない。
+- **活性化部品（#4371。中間層の Sigmoid・Tanh）**: `activation_forward_device_tracked(act, src, token)`（`out = act(pre)`）・`activation_backward_device_tracked(act, g, g_layout, src, token)`（`out = g * factor(v)`。`src` は **forward の出力値** `v`。Sigmoid は `v * (1 - v)`、Tanh は `1 - v * v`。`factor` を f32 で確定してから 1 回だけ掛け、FMA 縮約しない）と、それぞれの `_into_tracked`（契約は MSE の `_into` 版と同じ）。`act` は `Activation::{Sigmoid, Tanh}` のみで、`None`・`Relu`・未知の variant は `Unsupported`（`Activation` の epilogue 融合〈`gemm_bias_act`・`linear_forward_device*`〉は Sigmoid／Tanh を従来どおり GEMM 前に `Unsupported` で拒否する）。`g` のレイアウトと形状の契約は ReLU マスクと同じ（`g` は `Transposed`、出力は行優先 `[m, k]`）。**forward を実装するバックエンドは backward も実装すること**（backward の `Unsupported` は最初の dW の後に出て store を poison するため）。部品番号は種別・方向ごとに分け（能力ラッチの汚染防止）、前活性値は専用バッファで保持する（GELU 等で pre を使う拡張に備える）。Graph capture の対象外。既定は `Unsupported`。実装は CPU のみ（`backend-cpu::ops_train_chain_parts`）で、CUDA・Metal は未実装（`docs/compat-gpu-fit-entry-decision.md` §10 の #4371 記録）。`unsafe` の数は変えていない。
 - 呼び出し元 `DeviceParamStore::train_step_device_chain` は `Unsupported` を部品単位で消費し、確保版 `_tracked` へ進む。名前を変えるときは同じ PR で §12 と本節を更新する。
 
 ## 4. bit 一致の基準
@@ -75,6 +76,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 | MSE fwd／bwd | 同じバックエンドの既存 `mse_loss`／`mse_loss_backward`（同一カーネル・同一縮約方式） | 既存どおり REQ-2 統一複合判定（縮約順序がバックエンドで違うため） |
 | dW | 同じバックエンドの `gemm_fp32_strict_into_with_bias_reduce_tracked`（ホスト入力版） | GEMM は既存契約のまま。bias 縮約は既存の bit 一致契約（CUDA は `double`、Metal は soft-f64）のまま |
 | d_input | 同じバックエンドの `gemm_resident_lhs` | 既存契約のまま |
+| 活性化 fwd／bwd（Sigmoid・Tanh。#4371） | 同じデバイスの Tape 参照（`Var::sigmoid`〈ホストの `eval::sigmoid`〉・`Var::tanh`・`grad.rs` の `sigmoid_grad_factor`／`tanh_grad_factor` ＋ `eval::mul`） | CPU は同じ式を写して bit 一致（実測済み）。GPU の Sigmoid は Tape がホスト計算のため bit 一致しない見込みで、成否は実測し、不成立なら REQ-2 統一複合判定（判定は緩めず、外れたら止めて所有者へ） |
 
 - bit 同一を構造的に保つ条件:
   - ホスト版と同じカーネル・同じカーネル選択入力を使う。Metal は `dispatch_strided_bias_act_prepared` 系に同じ `MatrixLayout` を渡す。CUDA は NT／TN 判定、`transpose_smem_f32` による実体化、`select_tiled_f32_kernel` の選択入力（転置実体化先は offset 0）をホスト版と揃える。

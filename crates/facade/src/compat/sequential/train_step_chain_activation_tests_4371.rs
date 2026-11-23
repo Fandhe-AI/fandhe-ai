@@ -15,6 +15,9 @@
 //!   Sigmoid は Tape 側がどのデバイスでもホストの `eval::sigmoid` のため bit 一致しない見込み、Tanh は
 //!   forward が同じ関数のため一致する見込みだが、期待値としては固定しない。
 //!
+//! **注意**: CUDA・Metal の活性化部品は本イシューの時点で未実装（既定の `Unsupported`）。`cuda_*`・`metal_*` は
+//! 部品の実装後に実機で走らせるために用意した `#[ignore]` テストで、部品が無い現状で走らせると
+//! `Unsupported` で失敗する（未実測）。
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
 use super::*;
@@ -440,7 +443,7 @@ mod metal {
     fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
         let _g = METAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (_, stats) = compare_with_tape_path(
-            Device::Metal(0),
+            Device::Metal,
             dims,
             hidden,
             16,
