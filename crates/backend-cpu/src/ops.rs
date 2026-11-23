@@ -1384,16 +1384,17 @@ impl BackendOps for CpuBackendOps {
 
     /// CrossEntropy（mean）forward のデバイス版（イシュー #4363）。Tape 参照
     /// （`eval::cross_entropy_loss`）と同じ演算順の CPU コアへ委譲する。
-    fn cross_entropy_loss_device(
+    fn cross_entropy_loss_device_tracked(
         &self,
         logits: &DeviceBuffer<f32>,
         targets: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         train_chain_parts::cross_entropy_loss_device_core(logits, targets, None)?
             .ok_or_else(no_output)
     }
 
-    /// [`Self::cross_entropy_loss_device`] の `out` 書き込み版（#4363。`out` は shape `[]`）。
+    /// [`Self::cross_entropy_loss_device_tracked`] の `out` 書き込み版（#4363。`out` は shape `[]`）。
     fn cross_entropy_loss_device_into_tracked(
         &self,
         logits: &DeviceBuffer<f32>,
@@ -1405,17 +1406,18 @@ impl BackendOps for CpuBackendOps {
     }
 
     /// CrossEntropy（mean）backward のデバイス版（#4363）。
-    fn cross_entropy_loss_backward_device(
+    fn cross_entropy_loss_backward_device_tracked(
         &self,
         logits: &DeviceBuffer<f32>,
         targets: &DeviceBuffer<f32>,
         scale: f32,
+        _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         train_chain_parts::cross_entropy_loss_backward_device_core(logits, targets, scale, None)?
             .ok_or_else(no_output)
     }
 
-    /// [`Self::cross_entropy_loss_backward_device`] の `out` 書き込み版（#4363）。
+    /// [`Self::cross_entropy_loss_backward_device_tracked`] の `out` 書き込み版（#4363）。
     fn cross_entropy_loss_backward_device_into_tracked(
         &self,
         logits: &DeviceBuffer<f32>,

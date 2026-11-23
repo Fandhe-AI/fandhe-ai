@@ -565,7 +565,7 @@ fn ce_inputs<'a>(
     Ok((x, m, c, t_raw))
 }
 
-/// `cross_entropy_loss_device`／`..._into_tracked` の共有本体。出力は shape `[]`。
+/// `cross_entropy_loss_device_tracked`／`..._into_tracked` の共有本体。出力は shape `[]`。
 pub(super) fn cross_entropy_loss_device_core(
     logits: &DeviceBuffer<f32>,
     targets: &DeviceBuffer<f32>,
@@ -574,7 +574,7 @@ pub(super) fn cross_entropy_loss_device_core(
     let ctx = if out.is_some() {
         "cross_entropy_loss_device_into_tracked"
     } else {
-        "cross_entropy_loss_device"
+        "cross_entropy_loss_device_tracked"
     };
     let (x, m, c, t_raw) = ce_inputs(logits, targets, ctx)?;
     if let Some(o) = out.as_deref() {
@@ -607,7 +607,7 @@ pub(super) fn cross_entropy_loss_device_core(
     }
 }
 
-/// `cross_entropy_loss_backward_device`／`..._into_tracked` の共有本体。出力は `logits.shape()`。
+/// `cross_entropy_loss_backward_device_tracked`／`..._into_tracked` の共有本体。出力は `logits.shape()`。
 /// `d = (softmax(logits) − onehot(t)) · scale`（`softmax_along`・`cross_entropy_loss_vjp` と同順）。
 pub(super) fn cross_entropy_loss_backward_device_core(
     logits: &DeviceBuffer<f32>,
@@ -618,7 +618,7 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     let ctx = if out.is_some() {
         "cross_entropy_loss_backward_device_into_tracked"
     } else {
-        "cross_entropy_loss_backward_device"
+        "cross_entropy_loss_backward_device_tracked"
     };
     let (x, m, c, t_raw) = ce_inputs(logits, targets, ctx)?;
     if let Some(o) = out.as_deref() {

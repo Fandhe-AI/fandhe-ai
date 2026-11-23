@@ -4590,6 +4590,7 @@ pub trait BackendOps {
     /// CrossEntropy（mean）forward をデバイス入出力で行う（イシュー #4363。常駐チェーンへ CE を
     /// 結線するための内部 trait の非破壊拡張で、公開 API ではない。決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §9・設計 `docs/train-step-resident-parts-design.md` §3）。
+    /// 入口は `_tracked` だけ（設計 §3。トークンなしの encode-only 入口は作らない）。
     ///
     /// # 意味論
     /// - `logits` は shape `[m, C]`（行優先・class 軸 = 1）、`targets` は shape `[m]` で、
@@ -4605,55 +4606,35 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// 既定は [`BackendError::Unsupported`]（ホストへ黙示フォールバックしない。A08）。
-    fn cross_entropy_loss_device(
+    fn cross_entropy_loss_device_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
         _targets: &DeviceBuffer<f32>,
-    ) -> Result<DeviceBuffer<f32>, BackendError> {
-        Err(BackendError::Unsupported(
-            "cross_entropy_loss_device: default fail-safe (no device-resident CrossEntropy \
-             forward kernel available)"
-                .into(),
-        ))
-    }
-
-    /// [`Self::cross_entropy_loss_device`] の `_tracked` 版（[`Self::mse_loss_device_tracked`] と同じ契約。
-    /// 既定は `token` を無視して非 tracked 版へ委譲する）。
-    fn cross_entropy_loss_device_tracked(
-        &self,
-        logits: &DeviceBuffer<f32>,
-        targets: &DeviceBuffer<f32>,
         _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
-        self.cross_entropy_loss_device(logits, targets)
+        Err(BackendError::Unsupported(
+            "cross_entropy_loss_device_tracked: default fail-safe (no device-resident \
+             CrossEntropy forward kernel available)"
+                .into(),
+        ))
     }
 
     /// CrossEntropy（mean）backward `dLogits = (softmax(logits) − onehot(t)) · scale` を
     /// デバイス入出力で行う（#4363）。出力は `logits.shape()`。`scale` はホストで
     /// `cross_entropy_loss_scale(1.0, m, Mean)`（= `1.0 / m`）を計算した値。入力契約・境界検査・既定実装は
-    /// [`Self::cross_entropy_loss_device`] と同じ。`dTargets` は作らない（整数ラベルは微分対象外）。
-    fn cross_entropy_loss_backward_device(
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ。`dTargets` は作らない（整数ラベルは微分対象外）。
+    fn cross_entropy_loss_backward_device_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
         _targets: &DeviceBuffer<f32>,
         _scale: f32,
+        _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         Err(BackendError::Unsupported(
-            "cross_entropy_loss_backward_device: default fail-safe (no device-resident \
+            "cross_entropy_loss_backward_device_tracked: default fail-safe (no device-resident \
              CrossEntropy backward kernel available)"
                 .into(),
         ))
-    }
-
-    /// [`Self::cross_entropy_loss_backward_device`] の `_tracked` 版（既定は非 tracked 版へ委譲）。
-    fn cross_entropy_loss_backward_device_tracked(
-        &self,
-        logits: &DeviceBuffer<f32>,
-        targets: &DeviceBuffer<f32>,
-        scale: f32,
-        _token: &DispatchFailureCell,
-    ) -> Result<DeviceBuffer<f32>, BackendError> {
-        self.cross_entropy_loss_backward_device(logits, targets, scale)
     }
 
     /// [`Self::cross_entropy_loss_device_tracked`] と同じ計算を既存のスカラー出力 `out`
@@ -6867,35 +6848,21 @@ mod tests {
         assert!(!token.is_set());
     }
 
-    /// CrossEntropy 部品の既定は fail-safe で、`_tracked` は token を無視して委譲する（#4363）。
+    /// CrossEntropy 部品の既定はすべて fail-safe の `Unsupported`（#4363。入口は `_tracked` のみ）。
     #[test]
-    fn cross_entropy_device_defaults_are_unsupported_and_delegate() {
+    fn cross_entropy_device_defaults_are_unsupported() {
         let ops = MockOps(Device::Cpu);
         let l = empty_device_buffer(Device::Cpu);
         let t = empty_device_buffer(Device::Cpu);
         let token = DispatchFailureCell::new();
         assert!(matches!(
-            ops.cross_entropy_loss_device(&l, &t),
+            ops.cross_entropy_loss_device_tracked(&l, &t, &token),
             Err(BackendError::Unsupported(_))
         ));
-        match (
-            ops.cross_entropy_loss_device(&l, &t),
-            ops.cross_entropy_loss_device_tracked(&l, &t, &token),
-        ) {
-            (Err(BackendError::Unsupported(a)), Err(BackendError::Unsupported(b))) => {
-                assert_eq!(a, b)
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        match (
-            ops.cross_entropy_loss_backward_device(&l, &t, 1.0),
+        assert!(matches!(
             ops.cross_entropy_loss_backward_device_tracked(&l, &t, 1.0, &token),
-        ) {
-            (Err(BackendError::Unsupported(a)), Err(BackendError::Unsupported(b))) => {
-                assert_eq!(a, b)
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
+            Err(BackendError::Unsupported(_))
+        ));
         let mut out = empty_device_buffer(Device::Cpu);
         assert!(matches!(
             ops.cross_entropy_loss_device_into_tracked(&l, &t, &mut out, &token),

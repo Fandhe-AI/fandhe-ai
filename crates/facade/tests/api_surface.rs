@@ -52521,6 +52521,9 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
                 for m in reexported_mentions(&tokens, &MENTIONS) {
                     facade_hits.push(format!("{rel}:{m}"));
                 }
+                if reexports_autodiff_optim_parent(&tokens) {
+                    facade_hits.push(format!("{rel}:親モジュール経由の再エクスポート"));
+                }
             }
         });
     }
@@ -52546,6 +52549,19 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     );
     assert!(!hits("pub(crate) use a::{b, train_step_device_chain_with_loss};").is_empty());
     assert!(!hits("pub use a::resident_train_chain::*;").is_empty());
+    // 親モジュール経由（glob・モジュール名の再公開）も検出する。`nn::optim` は別モジュールで対象外。
+    let parent = |src: &str| reexports_autodiff_optim_parent(&tokenize_including_punctuation(src));
+    assert!(parent("pub use fandhe_ai_autodiff::optim::*;"));
+    assert!(parent("pub use fandhe_ai_autodiff::optim;"));
+    assert!(parent("pub use fandhe_ai_autodiff::optim as o;"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim, Tape};"));
+    assert!(parent("pub use fandhe_ai_autodiff::*;"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
+    assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
+    assert!(!parent(
+        "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
+    ));
+    assert!(!parent("use fandhe_ai_autodiff::optim::*;"));
     assert!(hits("fn f() { upload_class_targets(); }").is_empty());
     assert!(hits("use a::resident_train_chain::upload_class_targets;").is_empty());
 }
@@ -52580,4 +52596,62 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
         i += 1;
     }
     found
+}
+
+/// `pub use fandhe_ai_autodiff::...` 文（`;` まで）が `optim` モジュール全体（glob・モジュール名・
+/// `optim::*`）または crate ルートの glob を公開しているかを返す（#4363。`resident_train_chain` は
+/// 名前を書かなくても親経由で公開されうる）。`nn::optim` は別モジュールのため対象外。
+/// 別名経由（`use ... as o; pub use o::*;`）は検出しない（facade は autodiff を直接参照するため）。
+fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "pub" {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t == "(") {
+                while j < tokens.len() && tokens[j] != ")" {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t == "use") {
+                let mut k = j + 1;
+                let mut end = k;
+                while end < tokens.len() && tokens[end] != ";" {
+                    end += 1;
+                }
+                let stmt = &tokens[k..end.min(tokens.len())];
+                if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
+                    for (n, t) in stmt.iter().enumerate() {
+                        let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
+                        let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
+                        let next = stmt.get(n + 1).map(String::as_str);
+                        if t == "optim"
+                            && !after_nn
+                            && (matches!(
+                                next,
+                                None | Some(";") | Some(",") | Some("}") | Some("as")
+                            ) || (next == Some(":")
+                                && stmt.get(n + 3).is_some_and(|x| x == "*"))
+                                || (next == Some(":")
+                                    && stmt.get(n + 3).is_some_and(|x| x == "{")
+                                    && stmt.get(n + 4).is_some_and(|x| x == "*")))
+                        {
+                            return true;
+                        }
+                        if t == "*"
+                            && prev_is_path_sep
+                            && n >= 3
+                            && stmt[n - 3] == "fandhe_ai_autodiff"
+                        {
+                            return true;
+                        }
+                    }
+                }
+                k = end;
+                i = k;
+            }
+        }
+        i += 1;
+    }
+    false
 }

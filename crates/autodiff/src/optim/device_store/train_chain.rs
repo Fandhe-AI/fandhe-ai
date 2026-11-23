@@ -221,6 +221,10 @@ struct ChainScratch {
     /// `reuse.loss`＝予備バッファへ書く）。書き込み前の失敗ではこれを返して直前の loss と
     /// 世代を保全し、成功時は予備バッファへ降格する（#4363・§9 のストア不変契約）。
     prior_loss: Option<DeviceBuffer<f32>>,
+    /// 初回 step（公開済み loss も予備もない）で先に確保しておく予備 loss バッファ。2 step 目から
+    /// 確保版の loss forward を呼ばないための準備で、成功時に `train_chain_loss_spare` へ入る
+    /// （#4363 §12。確保は初回 step に限る）。
+    primed_spare: Option<DeviceBuffer<f32>>,
     reuse: ReuseQueues,
     /// 部品ごとの `_into` 対応状況（encode 中に更新し、呼び出し側が store へ書き戻す）。
     caps: TrainChainCaps,
@@ -258,6 +262,7 @@ impl ChainScratch {
     /// 未消費の再利用バッファを `hold` へ移す。
     fn drain_reuse_into_hold(&mut self) {
         self.hold.extend(self.prior_loss.take());
+        self.hold.extend(self.primed_spare.take());
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
         self.hold.extend(r.dpred);
@@ -599,7 +604,7 @@ impl DeviceParamStore {
             }
             return Err(e);
         }
-        let demoted_loss = scratch.prior_loss.take();
+        let demoted_loss = scratch.prior_loss.take().or(scratch.primed_spare.take());
         let (loss_opt, bufs, mut hold) = scratch.finish(key);
         let Some(loss) = loss_opt else {
             hold.extend(demoted_loss);
@@ -1202,31 +1207,35 @@ impl DeviceParamStore {
             ChainLoss::Mse => (PART_MSE, PART_MSE_BWD),
             ChainLoss::CrossEntropy => (PART_CE, PART_CE_BWD),
         };
+        let had_spare = reuse_loss.is_some();
+        let mut into_loss = |o: &mut DeviceBuffer<f32>| match loss_kind {
+            ChainLoss::Mse => {
+                ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
+            }
+            ChainLoss::CrossEntropy => {
+                ops.cross_entropy_loss_device_into_tracked(pred, y_buf, o, token)
+            }
+        };
+        let mut alloc_loss = || match loss_kind {
+            ChainLoss::Mse => ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token),
+            ChainLoss::CrossEntropy => ops.cross_entropy_loss_device_tracked(pred, y_buf, token),
+        };
         scratch.loss = Some(
             produce_part(
                 loss_part,
                 &mut scratch.caps,
                 reuse_loss,
                 &mut scratch.hold,
-                &mut |o| match loss_kind {
-                    ChainLoss::Mse => {
-                        ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
-                    }
-                    ChainLoss::CrossEntropy => {
-                        ops.cross_entropy_loss_device_into_tracked(pred, y_buf, o, token)
-                    }
-                },
-                &mut || match loss_kind {
-                    ChainLoss::Mse => {
-                        ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token)
-                    }
-                    ChainLoss::CrossEntropy => {
-                        ops.cross_entropy_loss_device_tracked(pred, y_buf, token)
-                    }
-                },
+                &mut into_loss,
+                &mut alloc_loss,
             )
             .map_err(|e| (e, written))?,
         );
+        // 初回 step: 公開用と交互に使う予備を今のうちに確保する（`_into` 対応時のみ）。
+        // 2 step 目以降は予備が降格で回るため、確保版の loss forward は呼ばれない。
+        if !had_spare && scratch.prior_loss.is_none() && !scratch.caps.unsupported[loss_part] {
+            scratch.primed_spare = Some(alloc_loss().map_err(|e| (e, written))?);
+        }
         let reuse_dpred = scratch.reuse.dpred.take();
         scratch.dpred = Some(
             produce_part(
@@ -1840,10 +1849,15 @@ mod tests {
             &self,
             _l: &DeviceBuffer<f32>,
             _t: &DeviceBuffer<f32>,
-            _out: &mut DeviceBuffer<f32>,
+            out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
-            self.run_into_part(t)
+            self.run_into_part(t)?;
+            // backward 失敗系のテスト用: 公開済み loss と異なる値を書き、上書きを検出可能にする。
+            if matches!(self.fault, Fault::CeBwdUnsupported | Fault::CeBwdBusy) {
+                *out = buf(&[], 7.0);
+            }
+            Ok(())
         }
         fn cross_entropy_loss_backward_device_into_tracked(
             &self,
@@ -2376,8 +2390,7 @@ mod tests {
         assert_eq!(count(&c.forward), 3);
         // 能力判定は部品ごとに 1 回（MSE チェーンが使う 5 部品。CE の 2 部品は #4363 で別番号）。
         assert_eq!(count(&c.into_ok), 5);
-        // 2 step 目: loss は公開用と予備の二重化（#4363 §9）のため、予備側を 1 回だけ確保する。
-        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
+        // 予備 loss は初回 step で確保済み（#4363 §9・§12）。2 step 目から確保版の呼び出しは 0。
         let (fwd, mse, bwd, lhs, mask) = (
             count(&c.forward),
             count(&c.mse),
@@ -2387,8 +2400,8 @@ mod tests {
         );
         let (alloc, up, down) = (count(&c.alloc), count(&c.upload), count(&c.download));
         let into_before = count(&c.into_ok);
-        // 2・3 step 目（定常状態）: 確保版の部品呼び出し 0・alloc_zeroed 0・upload／download 0。
-        for _ in 0..2 {
+        // 2〜4 step 目: 確保版の部品呼び出し 0・alloc_zeroed 0・upload／download 0。
+        for _ in 0..3 {
             run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
         }
         assert_eq!(count(&c.forward), fwd);
@@ -2399,7 +2412,7 @@ mod tests {
         assert_eq!(count(&c.alloc), alloc);
         assert_eq!(count(&c.upload), up);
         assert_eq!(count(&c.download), down);
-        assert_eq!(count(&c.into_ok), into_before + 2 * INTO_PARTS_PER_STEP);
+        assert_eq!(count(&c.into_ok), into_before + 3 * INTO_PARTS_PER_STEP);
         // dW・SGD は従来どおり step ごとに 1 セット。L1 の d_input は計算しない（#3245）。
         assert_eq!(count(&c.dw), 12);
         assert_eq!(count(&c.sgd), 4);
@@ -2461,7 +2474,8 @@ mod tests {
         run(&tape2, &mut store2, &ACTS, &cfg(0.0)).unwrap();
         // 初回は能力判定の `_into` が世代切れ（確定せず）、2 step 目も再利用に失敗して確保版へ進む。
         assert_eq!(count(&c2.forward), 6);
-        assert_eq!(count(&c2.mse), 2);
+        // loss の確保版は 2 step 分 + 初回に確保する予備 1 回（#4363 §12）。
+        assert_eq!(count(&c2.mse), 3);
         assert_eq!(count(&c2.into_ok), 0);
         store2.check_not_poisoned().unwrap();
         assert_eq!(store2.step_count, 2);
@@ -2938,6 +2952,7 @@ mod tests {
         run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
         let loss = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
         let before = store.read_train_step_loss(&tape, &loss).unwrap();
+        assert_eq!(before, 0.5);
         let steps_before = store.step_count;
         let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
         let y = class_targets(&tape, &store, D_OUT).unwrap();
