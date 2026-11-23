@@ -15,6 +15,9 @@
 //!   [`st_load::load_safetensors_typed_from_bytes`]・[`st_load::require_keys_typed`]・
 //!   [`st_load::SafetensorsTensor`]・[`st_load::SafetensorsDtype`]（イシュー #3845）。書出側は
 //!   [`st_save::save_safetensors_typed`]・[`st_save::save_safetensors_typed_to_bytes`]（イシュー #3846）。
+//!   `&str`・`String` を渡せる `impl AsRef<Path>` 版の入口は [`st_load::load_safetensors_f32_from_path`]・
+//!   [`st_load::load_safetensors_typed_from_path`]・[`st_save::save_safetensors_f32_to_path`]・
+//!   [`st_save::save_safetensors_typed_to_path`]（イシュー #4351。既存関数は不変）。
 //!   [`st_load::LoadError`]・[`st_load::load_safetensors_f32`]・
 //!   [`st_load::load_safetensors_f32_from_bytes`]・[`st_load::require_keys`]
 //!   は `fandhe-ai::interop::safetensors` として facade から再エクスポート
