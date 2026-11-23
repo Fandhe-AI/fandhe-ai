@@ -139,6 +139,9 @@ fn compare_ce_with_tape_path_on_metal(
             .unwrap();
 
         let mut step_tally = Tally::default();
+        let mut loss_tally = Tally::default();
+        let mut param_tally = Tally::default();
+        loss_tally.add(loss_a, loss_b);
         step_tally.add(loss_a, loss_b);
         let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
         let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
@@ -148,9 +151,14 @@ fn compare_ce_with_tape_path_on_metal(
             let (sa, sb) = (a.as_slice().unwrap(), b.as_slice().unwrap());
             assert_eq!(sa.len(), sb.len());
             for (x, y) in sa.iter().zip(sb) {
+                param_tally.add(*x, *y);
                 step_tally.add(*x, *y);
             }
         }
+        // 合否条件は変えず、失敗する場合も判定より先に loss・パラメータ別の集計と構成を出力する。
+        let label = format!("{dims:?} batch={batch} step {step}");
+        loss_tally.report(&format!("{label} loss"));
+        param_tally.report(&format!("{label} params"));
         assert_eq!(
             step_tally.req2_fail, 0,
             "{dims:?} batch={batch} step {step}: REQ-2 外れ（loss {loss_a} vs {loss_b}）。判定は緩めず所有者へ戻す"

@@ -386,6 +386,8 @@ fn failure_survives_auto_flush_boundary() {
     t[1] = 99.0;
     let (xd, td) = (upload(&ops, &x, &[m, c]), upload(&ops, &t, &[m]));
     let bad_tok = DispatchFailureCell::new();
+    let _ = download(&ops, &xd); // open バッチを残さない（以降の command buffer 数を数えるため）。
+    let before = __diagnostic_batch_counters_snapshot().unwrap();
     let _ = ops
         .cross_entropy_loss_backward_device_tracked(&xd, &td, 0.5, &bad_tok)
         .unwrap();
@@ -398,6 +400,17 @@ fn failure_survives_auto_flush_boundary() {
             .cross_entropy_loss_device_tracked(&xd, &gd, &filler)
             .unwrap();
     }
+    // 明示的な同期の前に自動 flush が起きたこと（最初のバッチが閉じ、新規 command buffer が開いた）。
+    let mid = __diagnostic_batch_counters_snapshot().unwrap();
+    assert!(
+        mid.command_buffers - before.command_buffers >= 2,
+        "同期前に自動 flush が起きていない（command buffer 増分 {}）",
+        mid.command_buffers - before.command_buffers
+    );
+    assert_eq!(
+        mid.wait_until_completed, before.wait_until_completed,
+        "tracked 版は同期前に wait を出さない"
+    );
     assert!(matches!(
         sync_and_take(&ops, &bad_tok),
         Some(BackendError::InvalidArgument(_))

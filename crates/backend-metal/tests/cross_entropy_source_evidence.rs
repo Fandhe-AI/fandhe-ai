@@ -85,13 +85,56 @@ fn ce_reduction_matches_cpu_order_without_simd_or_fast_math() {
     assert!(SRC.contains("/= sum;") && SRC.contains("-= 1.0f;") && SRC.contains("*= scale;"));
 }
 
+/// コメントを除いた `ce_decode_target` の関数本体（先頭の `{` から行頭 `}` まで）。
+fn decode_body() -> String {
+    let code = strip_comments(SRC);
+    let head = "inline bool ce_decode_target(";
+    let start = code.find(head).expect("ce_decode_target が見つかりません");
+    let rest = &code[start..];
+    let end = rest
+        .find("\n}")
+        .expect("ce_decode_target の終端がありません");
+    rest[..end].to_string()
+}
+
 /// target の復号は bit 列だけで行い、uint 同士で比較する（非正規化数の flush・`(float)c` の丸め対策）。
+/// 検査対象はコメントを除いた復号関数本体と、両カーネルでの復号結果の使用分岐（REQ-8 回帰検出）。
 #[test]
 fn ce_target_decode_uses_integer_bits_only() {
-    assert!(SRC.contains("as_type<uint>(tf)"));
-    assert!(SRC.contains("v >= c"), "uint 同士の範囲比較");
-    assert!(!SRC.contains("floor("), "浮動小数の floor 比較は使わない");
-    assert!(!SRC.contains("(float)c"), "c を float へ丸めて比較しない");
+    let dec = decode_body();
+    assert!(dec.contains("as_type<uint>(tf)"));
+    assert!(dec.contains("v >= c"), "uint 同士の範囲比較");
+    assert!(!dec.contains("floor("), "浮動小数の floor 比較は使わない");
+    assert!(!dec.contains("(float)c"), "c を float へ丸めて比較しない");
+    let code = strip_comments(SRC);
+    assert!(!code.contains("floor("), "浮動小数の floor 比較は使わない");
+    assert!(!code.contains("(float)c"), "c を float へ丸めて比較しない");
+    // 両カーネルは復号結果が偽なら status を立てて NaN 埋めで抜ける（不正 target で範囲外参照しない）。
+    for name in ["ce_row_loss_f32", "ce_backward_f32"] {
+        let body = kernel_body(name);
+        let call = body
+            .find("if (!ce_decode_target(targets[s], c, t))")
+            .unwrap_or_else(|| panic!("{name}: 復号結果による分岐がありません"));
+        let branch_end = body[call..]
+            .find("return;")
+            .unwrap_or_else(|| panic!("{name}: 復号失敗分岐が return しません"));
+        let branch = &body[call..call + branch_end];
+        assert!(
+            branch.contains("atomic_store_explicit(status, 1u, memory_order_relaxed);"),
+            "{name}: 復号失敗で status を立てる"
+        );
+        // 復号結果 `t` の使用（forward: 添字 `(ulong)t]`、backward: 目標列の比較 `j == t`／`j != t`）は
+        // 復号失敗分岐より後ろにだけ現れる。
+        let uses = ["(ulong)t]", "j == t", "j != t"]
+            .iter()
+            .filter_map(|p| body.find(p))
+            .min()
+            .unwrap_or_else(|| panic!("{name}: t の使用がありません"));
+        assert!(
+            uses > call + branch_end,
+            "{name}: 復号検査前に t を使っている"
+        );
+    }
 }
 
 /// 失敗通知: atomic は status への relaxed store だけ。fetch 系は使わない。
