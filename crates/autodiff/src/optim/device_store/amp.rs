@@ -95,6 +95,8 @@ impl DeviceParamStore {
     /// 勾配読み出し・unscale・`step()` 本体・`scaler.update` のいずれかが
     /// 失敗した場合（`AutodiffError::Backend` でラップされた
     /// [`fandhe_ai_tensor_core::device::BackendError`] を含む）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_amp` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_amp(
         &mut self,
         tape: &Tape,
@@ -118,6 +120,8 @@ impl DeviceParamStore {
     /// エラー・戻り値の極性は [`Self::step_amp`] と同一（[`super::
     /// DeviceParamStore::step`] を呼ぶか [`super::DeviceParamStore::
     /// step_adam`] を呼ぶかのみが異なる）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_adam_amp` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_adam_amp(
         &mut self,
         tape: &Tape,
@@ -139,6 +143,8 @@ impl DeviceParamStore {
 
     /// [`super::DeviceParamStore::step_adamw`] の AMP 版。意味論・
     /// エラー・戻り値の極性は [`Self::step_amp`] と同一。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_adamw_amp` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_adamw_amp(
         &mut self,
         tape: &Tape,
