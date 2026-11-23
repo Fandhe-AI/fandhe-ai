@@ -26,42 +26,8 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
 use fandhe_ai_tensor_core::Device;
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
-fn xorshift_fill(seed: u64, len: usize) -> Vec<f32> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state >> 11) as f64 / (1u64 << 53) as f64) as f32 - 0.5
-        })
-        .collect()
-}
-
-fn build_mlp(dims: &[usize]) -> Sequential {
-    let mut model = Sequential::new();
-    for (i, w) in dims.windows(2).enumerate() {
-        if i > 0 {
-            model = model.add_relu();
-        }
-        model = model.add_linear(w[0], w[1], 7000 + i as u64).unwrap();
-    }
-    model
-}
-
-fn host_tensor(seed: u64, shape: &[usize]) -> Tensor<f32> {
-    let n: usize = shape.iter().product();
-    Tensor::new(xorshift_fill(seed, n), shape).unwrap()
-}
-
-fn bits(t: &Tensor<f32>) -> Vec<u32> {
-    t.contiguous()
-        .as_slice()
-        .expect("contiguous() 直後は必ず as_slice() が Some を返す")
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
-}
+// テスト用ヘルパーは #3251 のチェーンテストと共有する（重複させない）。
+use super::train_step_chain_tests_3251::{bits, build_mlp, host_tensor};
 
 fn assert_bits_or_nan_class(actual: &[u32], expected: &[u32], what: &str) {
     assert_eq!(actual.len(), expected.len(), "{what}: len");
@@ -547,6 +513,30 @@ fn sgd_chain_after_adam_is_rejected_and_keeps_adam_state() {
     assert!(r.is_err(), "Adam 履歴のある store への SGD チェーンは拒否");
     // 拒否は store を壊さず、Adam の state は export できる。
     assert!(export_adam_state(&store, &tape.0).unwrap().is_some());
+}
+
+/// 履歴・ハイパーパラメータ違反は文書化どおり `AutodiffError::InvalidArgument`（`Backend` に包まない）。
+#[test]
+fn import_maps_history_and_hyperparameter_violations_to_invalid_argument() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let (_, _, state) = chain_train(&dims, 4, &[opt], (1, 2));
+    // ハイパーパラメータ違反（beta1 が範囲外）。
+    let mut s = model.init_device_param_store(&tape).unwrap();
+    let bad = ResidentChainOptimizer::Adam(AdamConfig {
+        beta1: 2.0,
+        ..AdamConfig::default()
+    });
+    let r = import_adam_state(&mut s, &tape.0, &bad, &state);
+    assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
+    // 履歴違反（Adam の履歴がある store で kind を変える）。
+    let x = tape.upload_resident(&s, &host_tensor(1, &[4, 6])).unwrap();
+    let y = tape.upload_resident(&s, &host_tensor(2, &[4, 2])).unwrap();
+    chain_step(&model, &tape, &mut s, &x, &y, &opt);
+    let r = import_adam_state(&mut s, &tape.0, &adam_opt(true, 1e-2, 0.0), &state);
+    assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
 }
 
 #[test]

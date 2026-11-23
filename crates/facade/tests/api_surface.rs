@@ -19884,6 +19884,23 @@ fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<Strin
     out
 }
 
+/// `src` に `mod <name>;` の宣言があり、その直前の非コメント・非空行が `#[cfg(test)]` であること。
+fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
+    let target = format!("mod {name};");
+    let mut prev: Option<&str> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t == target {
+            return prev == Some("#[cfg(test)]");
+        }
+        prev = Some(t);
+    }
+    false
+}
+
 /// イシュー #4368: 常駐学習チェーンの optimizer 選択の内部入口（`optim::resident_train_chain`
 /// の `train_step_device_chain_with_optimizer`・`validate_train_step_device_chain_with_optimizer`・
 /// `export_adam_state`・`import_adam_state`）は `autodiff/src/optim/device_store/train_chain_optim.rs`
@@ -19907,8 +19924,10 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     let mut facade_findings: Vec<String> = Vec::new();
     let mut crate_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&crates_dir)
         .expect("workspace crates ディレクトリが読める")
-        .flatten()
-        .map(|e| e.path())
+        .map(|e| {
+            e.unwrap_or_else(|err| panic!("test fixture: crates/ 配下のエントリ列挙に失敗: {err}"))
+                .path()
+        })
         .filter(|p| p.is_dir())
         .collect();
     crate_dirs.sort();
@@ -19958,6 +19977,22 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
         ["mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs"],
         "内部入口を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
     );
+
+    // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
+    // （無条件の `mod` だと非 test ビルドで内部入口を参照するコードが facade に入る）。
+    let sequential_src =
+        read_to_string_or_panic(&facade_crate_root().join("src/compat/sequential.rs"));
+    assert!(
+        has_cfg_test_mod_decl(&sequential_src, "train_step_chain_adam_tests_4368"),
+        "sequential.rs の `mod train_step_chain_adam_tests_4368;` は #[cfg(test)] 直後でなければならない"
+    );
+    assert!(has_cfg_test_mod_decl("#[cfg(test)]\n// c\nmod m;\n", "m"));
+    assert!(!has_cfg_test_mod_decl("mod m;\n", "m"));
+    assert!(!has_cfg_test_mod_decl(
+        "#[cfg(test)]\nmod other;\nmod m;\n",
+        "m"
+    ));
+    assert!(!has_cfg_test_mod_decl("#[cfg(test)]\nmod m2;\n", "m"));
 
     // 自己テスト（正のプローブ）: 承認形は参照として検出され、各すり替えは違反として検出される。
     let probe = |rel: &str, src: &str| {

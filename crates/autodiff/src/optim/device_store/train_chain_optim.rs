@@ -35,7 +35,8 @@ use fandhe_ai_tensor_core::{BackendError, Tensor};
 use crate::error::AutodiffError;
 use crate::nn::optim::state_dict::{
     BETA1_POW_T_KEY, BETA2_POW_T_KEY, FORMAT_VERSION, NUM_SLOTS_KEY, STEP_COUNT_KEY,
-    decode_state_dict, encode_f64_tensor, encode_u16x4_tensor, marker_key, slot_key,
+    decode_state_dict, decode_u16x4_tensor, encode_f64_tensor, encode_u16x4_tensor, marker_key,
+    slot_key,
 };
 use crate::nn::optim::{AdamConfig, AdamWConfig};
 use crate::optim::resident_input::{ResidentInput, TrainStepLoss};
@@ -87,8 +88,10 @@ impl ResidentChainOptimizer {
 /// [`DeviceParamStore::train_step_device_chain`] の optimizer 選択版（内部入口）。forward・MSE・
 /// backward・更新を encode-only で 1 区間に積み loss ハンドルを返す。SGD を渡すと既存入口と
 /// 同じ挙動になる。失敗の境界・capture 衝突の待機再試行は SGD の入口と同じ
-/// （`train_chain.rs` モジュール doc）。Adam 系の `Unsupported` は params・`m`・`v` 未変更の
-/// ため poison しない。
+/// （`train_chain.rs` モジュール doc）。Adam 更新段の `Unsupported` は勾配書き込み後に起きるため
+/// `KernelLaunchFailed` へ包んで返す（書き込み前の `Unsupported` と区別する。params・`m`・`v` は
+/// 未変更のため poison しない）。Adam 履歴つき store への SGD は本入口だけが拒否し、既存の SGD 入口は
+/// 従来の検証を保つ。
 pub fn train_step_device_chain_with_optimizer<'t>(
     store: &mut DeviceParamStore,
     tape: &'t Tape,
@@ -97,7 +100,8 @@ pub fn train_step_device_chain_with_optimizer<'t>(
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
 ) -> Result<TrainStepLoss, BackendError> {
-    store.train_step_device_chain_with(tape, x, y, steps, optimizer)
+    // 新入口は Adam 履歴つき store への SGD を拒否する（strict）。既存の SGD 入口は従来の検証を保つ。
+    store.train_step_device_chain_with(tape, x, y, steps, optimizer, true)
 }
 
 /// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし）。facade の
@@ -110,7 +114,7 @@ pub fn validate_train_step_device_chain_with_optimizer<'t>(
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
 ) -> Result<(), BackendError> {
-    store.validate_train_step_device_chain_with(tape, x, y, steps, optimizer)
+    store.validate_train_step_device_chain_with(tape, x, y, steps, optimizer, true)
 }
 
 fn invalid(who: &str, msg: &str) -> AutodiffError {
@@ -119,6 +123,15 @@ fn invalid(who: &str, msg: &str) -> AutodiffError {
 
 fn unsupported(who: &str, msg: &str) -> AutodiffError {
     AutodiffError::Backend(BackendError::Unsupported(format!("{who}: {msg}")))
+}
+
+/// `BackendError::InvalidArgument` だけを `AutodiffError::InvalidArgument` へ写す（文書化した
+/// 契約どおり、引数・履歴の違反を `AutodiffError::Backend` に包まない）。他の種別は `Backend` のまま。
+fn map_backend_invalid(e: BackendError) -> AutodiffError {
+    match e {
+        BackendError::InvalidArgument(msg) => AutodiffError::InvalidArgument(msg),
+        other => AutodiffError::Backend(other),
+    }
 }
 
 fn kind_name(kind: AdamStepKind) -> &'static str {
@@ -261,8 +274,10 @@ pub fn import_adam_state(
     };
     store.check_not_poisoned()?;
     store.check_device(tape)?;
-    DeviceParamStore::validate_adam_hyperparams(WHO, &hp)?;
-    store.check_adam_state_guard(WHO, &hp)?;
+    DeviceParamStore::validate_adam_hyperparams(WHO, &hp).map_err(map_backend_invalid)?;
+    store
+        .check_adam_state_guard(WHO, &hp)
+        .map_err(map_backend_invalid)?;
     if store.adam_state.is_some() || store.pending.is_some() {
         return Err(invalid(
             WHO,
@@ -280,6 +295,32 @@ pub fn import_adam_state(
         .memory_ops()
         .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
 
+    // 稠密化（`decode_state_dict` 内の `dense_vec`）より前に、スロット数と各テンソルの論理形状を
+    // `layout` と突合する。受け取った state の大きさで確保量が決まらないようにする（OWASP A03）。
+    // 欠落キー・余剰キー等は続く `decode_state_dict` が拒否する。
+    if let Some(t) = state.get(NUM_SLOTS_KEY) {
+        let n = decode_u16x4_tensor(NUM_SLOTS_KEY, t)?;
+        if n != 0 {
+            if n != store.layout.len() as u64 {
+                return Err(invalid(
+                    WHO,
+                    "slot count does not match the parameter layout",
+                ));
+            }
+            for (i, l) in store.layout.iter().enumerate() {
+                for buf in ["m", "v"] {
+                    if let Some(t) = state.get(&slot_key(i, buf))
+                        && t.shape() != l.shape.as_slice()
+                    {
+                        return Err(invalid(
+                            WHO,
+                            &format!("slot {i} {buf} shape does not match the parameter layout"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let decoded = decode_state_dict(kind_name(hp.kind), state, &["m", "v"], true, true, false)?;
     let beta1_pow_t = decoded.beta1_pow_t.unwrap_or(1.0);
     let beta2_pow_t = decoded.beta2_pow_t.unwrap_or(1.0);
