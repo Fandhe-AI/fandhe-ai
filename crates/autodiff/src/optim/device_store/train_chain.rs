@@ -372,6 +372,8 @@ impl DeviceParamStore {
     /// 決定記録 `docs/backend-cuda-graph-step-capture-design.md` §8.5）。やり直しで部分結果は
     /// 漏れない（勾配バッファと loss は次の試行が全要素を上書きする）。capture が 1 つも無ければ
     /// このエラーは起きず、ループは 1 回で抜ける。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::train_step_resident`（事前検証・フォールバック・loss 記録を含む学習ステップ全体）を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn train_step_device_chain<'t>(
         &mut self,
         tape: &'t Tape,
@@ -780,6 +782,8 @@ impl DeviceParamStore {
     /// 判別するために、チェーンを積む前に呼ぶ。ここを通った後にチェーンが返す `Unsupported` は
     /// 後者（最初の dW の前の失敗は store を変えない。モジュール doc「失敗の境界」）に限られる。
     /// 生の `&Tape` を取るため facade の利用者からは到達できない。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。事前検証は `fandhe_ai::compat::Sequential::train_step_resident` が内部で行う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn validate_train_step_device_chain<'t>(
         &self,
         tape: &'t Tape,
@@ -794,6 +798,8 @@ impl DeviceParamStore {
 
     /// 常駐入力をホストへ download する（イシュー #3254。Tape 経路フォールバック専用。D2H が入る
     /// ため通常のチェーン経路では呼ばない）。別 store・別デバイスのハンドルは拒否する。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::train_step_resident` が内部で使う（任意の常駐入力をホストへ戻す入口ではない）。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn download_resident_input(
         &self,
         tape: &Tape,
@@ -824,6 +830,8 @@ impl DeviceParamStore {
     /// ハンドルを返す（イシュー #3254）。世代を進めるため、それ以前のハンドル（チェーン・
     /// フォールバックのどちらのものも）は `InvalidArgument` になる。読み出し
     /// （[`Self::read_train_step_loss`]）は同期なしでこの値を返す。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::train_step_resident` が内部で loss を記録する。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn record_host_train_step_loss(
         &mut self,
         tape: &Tape,
@@ -844,6 +852,8 @@ impl DeviceParamStore {
     /// トークンを再検査してセット済みなら poison して `StorePoisoned`（A08）。ops が同期の部品を
     /// 持たない（`Unsupported`）場合は store の状態を変えずにそのまま返す。待機自体が失敗した
     /// 場合は積んだ GPU 仕事の失敗が表面化したとみなして poison する。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::wait_device_param_store` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn wait_device(&self, tape: &Tape) -> Result<(), BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
@@ -868,6 +878,8 @@ impl DeviceParamStore {
     /// [`Self::train_step_device_chain`] が積んだ step の loss を `f32` で読む。D2H と同期は
     /// ここ 1 回だけ。ハンドルが別 store・古い世代なら `InvalidArgument`。download の後に
     /// 失敗トークンを再検査し、セット済みなら poison して `StorePoisoned`。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::ResidentLoss::read` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn read_train_step_loss(
         &self,
         tape: &Tape,
