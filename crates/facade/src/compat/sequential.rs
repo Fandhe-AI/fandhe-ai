@@ -4297,6 +4297,8 @@ impl Sequential {
     ///     // 更新後: 手計算の期待値と一致する（入力の符号で weight の向きが変わる）。
     ///     let after = tape.sync_device_param_store_to_host(&store)?;
     ///     assert_eq!(after.len(), 2);
+    ///     assert_eq!(after[0].shape(), &[1, 1]);
+    ///     assert_eq!(after[1].shape(), &[1]);
     ///     assert!(close(after[0].contiguous().as_slice().unwrap()[0], expected_w));
     ///     assert!(close(after[1].contiguous().as_slice().unwrap()[0], expected_b));
     /// }
