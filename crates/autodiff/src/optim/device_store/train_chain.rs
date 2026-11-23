@@ -1343,6 +1343,7 @@ impl DeviceParamStore {
         Ok(())
     }
 }
+
 /// 内部入口 `optim::resident_train_chain::train_step_device_chain_with_loss` の本体（イシュー #4363）。
 /// [`DeviceParamStore::train_step_device_chain`]（MSE 固定の公開入口）と同じループを、損失種別つきで
 /// 呼ぶ。`DeviceParamStore` の inherent `pub fn` にせず、facade が再エクスポートしないモジュールの

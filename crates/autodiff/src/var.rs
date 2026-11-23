@@ -7892,6 +7892,23 @@ fn var_std_out_shape_checked(
     Ok(out_shape)
 }
 
+/// `cross_entropy_loss` のクラス範囲検証（全添字が `0 <= t < num_classes`）。`Var::cross_entropy_loss`
+/// と常駐チェーンのクラス target upload（`optim::resident_train_chain::upload_class_targets`。#4363）が
+/// 同じ検証・同じエラーを共有する（範囲外は E5 ではなくこのエラーのまま返すため）。
+pub(crate) fn check_class_targets_in_range(
+    targets: &Tensor<i32>,
+    num_classes: usize,
+) -> Result<(), AutodiffError> {
+    for t in eval::dense_vec_i32(targets) {
+        if t < 0 || (t as usize) >= num_classes {
+            return Err(AutodiffError::InvalidArgument(format!(
+                "cross_entropy_loss: target 添字 {t} が範囲 [0, {num_classes}) を外れている"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`var_std_out_shape_checked`] の `f64` 境界を、確保を一切行わずに
 /// ヘルパを直接呼んで検証する（イシュー #2288）。
 ///
@@ -7910,23 +7927,6 @@ fn var_std_out_shape_checked(
 /// `vec![0f64; ...]` の確保を試みてテストプロセスごと abort（capacity
 /// overflow panic）しうる。ヘルパ単体を直接呼べば確保を一切行わずに
 /// 境界だけを検証できる。
-/// `cross_entropy_loss` のクラス範囲検証（全添字が `0 <= t < num_classes`）。`Var::cross_entropy_loss`
-/// と常駐チェーンのクラス target upload（`optim::resident_train_chain::upload_class_targets`。#4363）が
-/// 同じ検証・同じエラーを共有する（範囲外は E5 ではなくこのエラーのまま返すため）。
-pub(crate) fn check_class_targets_in_range(
-    targets: &Tensor<i32>,
-    num_classes: usize,
-) -> Result<(), AutodiffError> {
-    for t in eval::dense_vec_i32(targets) {
-        if t < 0 || (t as usize) >= num_classes {
-            return Err(AutodiffError::InvalidArgument(format!(
-                "cross_entropy_loss: target 添字 {t} が範囲 [0, {num_classes}) を外れている"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod var_std_out_shape_checked_tests {
     use super::*;
