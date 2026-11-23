@@ -495,3 +495,295 @@ pub(super) fn gemm_resident_lhs_device_core(
         }
     }
 }
+// ---------------------------------------------------------------------------------------------
+// CrossEntropy（mean）部品（イシュー #4363。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9）
+// ---------------------------------------------------------------------------------------------
+//
+// 比較先は同じ CPU の Tape 経路（`autodiff::eval::cross_entropy_loss`／`grad::cross_entropy_loss_vjp`
+// → `eval::softmax_along`）。backend-cpu は autodiff に依存できないため、**演算順を逐語で写す**
+// （行最大値 `nan_propagating_max` の左畳み込み → `exp(x − m)` の f32 逐次和 → `lse = m + ln(sum)` →
+// 行ごとの `lse − x[t]` を f32 で行順に加算 → `/ m`）。Tape 参照の CE は f32 蓄積であり（`eval.rs`
+// の既存経路不変の注記）、bit 一致を優先して同じ f32 蓄積にする。これは f64 アキュムレータ契約の
+// 変更ではない。
+
+/// `NaN` 伝播する 2 項最大値（`autodiff::eval::nan_propagating_max` と同じ定義の写し）。
+#[inline]
+fn nan_propagating_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// CE 部品の入力検査。logits `[m, C]`・targets `[m]`（f32 符号化のクラス添字）を検証し、
+/// `(logits の行優先スライス, m, C, 検証済みの添字配列)` を返す。
+/// 添字は**復号前に**有限・整数・`0 <= t < C` を確かめる（REQ-8・A03）。書き込みより前に呼ぶ。
+/// 空形状（`m == 0` または `C == 0`）は確保経路・呼び出し側へ任せるため `Unsupported`。
+fn ce_inputs<'a>(
+    logits: &'a DeviceBuffer<f32>,
+    targets: &'a DeviceBuffer<f32>,
+    ctx: &str,
+) -> Result<(&'a [f32], usize, usize, Vec<usize>), BackendError> {
+    if logits.device() != Device::Cpu || targets.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    if logits.shape().len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: logits.shape().len(),
+        }));
+    }
+    let (m, c) = (logits.shape()[0], logits.shape()[1]);
+    if targets.shape() != [m] {
+        return Err(shape_mismatch(targets.shape(), &[m]));
+    }
+    if m == 0 || c == 0 {
+        return Err(unsupported_empty(ctx));
+    }
+    let x = buffer_slice(logits)?;
+    let t_raw = buffer_slice(targets)?;
+    let mut idx = Vec::with_capacity(m);
+    for &t in t_raw {
+        if !t.is_finite() || t.fract() != 0.0 || t < 0.0 || t >= c as f32 {
+            return Err(invalid(format!(
+                "{ctx}: target {t} is not an integer class index in [0, {c})"
+            )));
+        }
+        let ti = t as usize;
+        if ti >= c {
+            return Err(invalid(format!("{ctx}: target {ti} out of range [0, {c})")));
+        }
+        idx.push(ti);
+    }
+    Ok((x, m, c, idx))
+}
+
+/// `cross_entropy_loss_device`／`..._into_tracked` の共有本体。出力は shape `[]`。
+pub(super) fn cross_entropy_loss_device_core(
+    logits: &DeviceBuffer<f32>,
+    targets: &DeviceBuffer<f32>,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let ctx = if out.is_some() {
+        "cross_entropy_loss_device_into_tracked"
+    } else {
+        "cross_entropy_loss_device"
+    };
+    let (x, m, c, idx) = ce_inputs(logits, targets, ctx)?;
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &[])?;
+    }
+    let mut total = 0f32;
+    for (s, &t) in idx.iter().enumerate() {
+        let row = x
+            .get(s * c..(s + 1) * c)
+            .ok_or_else(|| invalid(format!("{ctx}: logits row {s} out of range")))?;
+        let mut mx = f32::NEG_INFINITY;
+        for &v in row {
+            mx = nan_propagating_max(mx, v);
+        }
+        let mut sum_exp = 0f32;
+        for &v in row {
+            sum_exp += (v - mx).exp();
+        }
+        let lse = mx + sum_exp.ln();
+        total += lse - row[t];
+    }
+    let value = total / m as f32;
+    match out {
+        None => wrap(vec![value], vec![]).map(Some),
+        Some(o) => {
+            out_slice_mut(o, 1)?[0] = value;
+            Ok(None)
+        }
+    }
+}
+
+/// `cross_entropy_loss_backward_device`／`..._into_tracked` の共有本体。出力は `logits.shape()`。
+/// `d = (softmax(logits) − onehot(t)) · scale`（`softmax_along`・`cross_entropy_loss_vjp` と同順）。
+pub(super) fn cross_entropy_loss_backward_device_core(
+    logits: &DeviceBuffer<f32>,
+    targets: &DeviceBuffer<f32>,
+    scale: f32,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let ctx = if out.is_some() {
+        "cross_entropy_loss_backward_device_into_tracked"
+    } else {
+        "cross_entropy_loss_backward_device"
+    };
+    let (x, m, c, idx) = ce_inputs(logits, targets, ctx)?;
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, logits.shape())?;
+    }
+    let numel = m.checked_mul(c).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    let run = |dst: &mut [f32]| -> Result<(), BackendError> {
+        for (s, &t) in idx.iter().enumerate() {
+            let (lo, hi) = (s * c, (s + 1) * c);
+            let row = x
+                .get(lo..hi)
+                .ok_or_else(|| invalid(format!("{ctx}: logits row {s} out of range")))?;
+            let drow = dst
+                .get_mut(lo..hi)
+                .ok_or_else(|| invalid(format!("{ctx}: out row {s} out of range")))?;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in row {
+                mx = nan_propagating_max(mx, v);
+            }
+            let mut sum_exp = 0f32;
+            for (d, &v) in drow.iter_mut().zip(row) {
+                let e = (v - mx).exp();
+                *d = e;
+                sum_exp += e;
+            }
+            for d in drow.iter_mut() {
+                *d /= sum_exp;
+            }
+            drow[t] -= 1.0;
+            for d in drow.iter_mut() {
+                *d *= scale;
+            }
+        }
+        Ok(())
+    };
+    match out {
+        None => {
+            let mut dst = fandhe_ai_tensor_core::alloc::take_zeroed_f32(numel);
+            run(&mut dst)?;
+            wrap(dst, logits.shape().to_vec()).map(Some)
+        }
+        Some(o) => {
+            run(out_slice_mut(o, numel)?)?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod ce_tests_4363 {
+    use super::*;
+
+    fn upload(data: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
+        shared_cpu_memory().wrap_vec(data, shape.to_vec()).unwrap()
+    }
+
+    fn host(b: &DeviceBuffer<f32>) -> Vec<f32> {
+        buffer_slice(b).unwrap().to_vec()
+    }
+
+    // Tape 参照（eval.rs）の演算順を、テスト内で独立に写した参照。
+    fn ref_loss(x: &[f32], t: &[usize], c: usize) -> f32 {
+        let mut total = 0f32;
+        for (s, &ti) in t.iter().enumerate() {
+            let row = &x[s * c..(s + 1) * c];
+            let mut m = f32::NEG_INFINITY;
+            for &v in row {
+                m = nan_propagating_max(m, v);
+            }
+            let mut se = 0f32;
+            for &v in row {
+                se += (v - m).exp();
+            }
+            total += (m + se.ln()) - row[ti];
+        }
+        total / t.len() as f32
+    }
+
+    fn sample() -> (Vec<f32>, Vec<usize>) {
+        let x: Vec<f32> = (0..12)
+            .map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37)
+            .collect();
+        (x, vec![2, 0, 3])
+    }
+
+    #[test]
+    fn forward_and_backward_match_reference_bits() {
+        let (x, t) = sample();
+        let lg = upload(x.clone(), &[3, 4]);
+        let tg = upload(t.iter().map(|&v| v as f32).collect(), &[3]);
+        let loss = cross_entropy_loss_device_core(&lg, &tg, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host(&loss)[0].to_bits(), ref_loss(&x, &t, 4).to_bits());
+        let d = cross_entropy_loss_backward_device_core(&lg, &tg, 1.0 / 3.0, None)
+            .unwrap()
+            .unwrap();
+        let got = host(&d);
+        for (s, &ti) in t.iter().enumerate() {
+            let row = &x[s * 4..(s + 1) * 4];
+            let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let es: Vec<f32> = row.iter().map(|&v| (v - m).exp()).collect();
+            let sum: f32 = es.iter().sum();
+            for a in 0..4 {
+                let mut v = es[a] / sum;
+                if a == ti {
+                    v -= 1.0;
+                }
+                assert_eq!(got[s * 4 + a].to_bits(), (v * (1.0 / 3.0)).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn into_variants_match_and_reject_bad_out() {
+        let (x, t) = sample();
+        let lg = upload(x, &[3, 4]);
+        let tg = upload(t.iter().map(|&v| v as f32).collect(), &[3]);
+        let a = cross_entropy_loss_device_core(&lg, &tg, None)
+            .unwrap()
+            .unwrap();
+        let mut o = upload(vec![9.0], &[]);
+        cross_entropy_loss_device_core(&lg, &tg, Some(&mut o)).unwrap();
+        assert_eq!(host(&o)[0].to_bits(), host(&a)[0].to_bits());
+        let mut bad = upload(vec![9.0; 3], &[3]);
+        assert!(cross_entropy_loss_device_core(&lg, &tg, Some(&mut bad)).is_err());
+        assert_eq!(host(&bad), vec![9.0; 3]);
+        let mut bo = upload(vec![7.0; 12], &[3, 4]);
+        cross_entropy_loss_backward_device_core(&lg, &tg, 0.5, Some(&mut bo)).unwrap();
+        let ab = cross_entropy_loss_backward_device_core(&lg, &tg, 0.5, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host(&bo), host(&ab));
+    }
+
+    #[test]
+    fn invalid_targets_are_rejected_before_any_write() {
+        let lg = upload(vec![0.5; 8], &[2, 4]);
+        for bad in [4.0f32, -1.0, 1.5, f32::NAN, f32::INFINITY, 16_777_217.0] {
+            let tg = upload(vec![0.0, bad], &[2]);
+            let mut o = upload(vec![9.0; 8], &[2, 4]);
+            let r = cross_entropy_loss_backward_device_core(&lg, &tg, 1.0, Some(&mut o));
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
+            assert_eq!(host(&o), vec![9.0; 8]);
+            let mut s = upload(vec![9.0], &[]);
+            let r = cross_entropy_loss_device_core(&lg, &tg, Some(&mut s));
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
+            assert_eq!(host(&s), vec![9.0]);
+        }
+    }
+
+    #[test]
+    fn shape_and_empty_contracts() {
+        let lg = upload(vec![0.5; 8], &[2, 4]);
+        let wrong = upload(vec![0.0; 3], &[3]);
+        assert!(matches!(
+            cross_entropy_loss_device_core(&lg, &wrong, None),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        let rank3 = upload(vec![0.5; 8], &[2, 2, 2]);
+        let t2 = upload(vec![0.0; 2], &[2]);
+        assert!(matches!(
+            cross_entropy_loss_device_core(&rank3, &t2, None),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        let empty = upload(vec![], &[0, 4]);
+        let te = upload(vec![], &[0]);
+        assert!(matches!(
+            cross_entropy_loss_device_core(&empty, &te, None),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+}
