@@ -360,6 +360,17 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// - ジェネリック既定値でのみ `Tape` を指す型エイリアス（`type Maybe<T = Tape>`）の、型引数が
 ///   省略された使用位置（`Maybe`／`Maybe<>`。`Maybe<u8>` は対象外）
 ///
+/// - 戻り値の矢印の直後の絶対パス（`-> ::fandhe_ai_autodiff::Tape`・`fn() -> ::..::Tape`）
+/// - `self::ad::Tape`／`m::ad::Tape`／`super::ad::Tape` のように、修飾パスの途中セグメントが
+///   同ファイルの内部 autodiff モジュール別名（`use fandhe_ai_autodiff as ad;`）を指す形
+/// - 既定値でのみ `Tape` を指す型エイリアスの再インポート（`use self::Maybe as Hidden;`）
+///
+/// glob の上書き・ローカル同名の扱い: 条件付きコンパイル（`#[cfg(..)]`）付きの `struct Tape`・
+/// `use ..::Tape` は glob の `Tape` を上書きするとはみなさない（通常ビルドで有効とは限らない）。
+/// 先頭 `::` のない `fandhe_ai_autodiff::Tape` は、同スコープに `mod fandhe_ai_autodiff` が
+/// あればローカルモジュールを指すとして除く（`::fandhe_ai_autodiff::Tape` は検出する）。
+/// 型引数リストの const 式ブロック（`Maybe<{ 2 > 1 }, u8>`）は 1 引数として数える。
+///
 /// 検出しない形（検出範囲の契約。過剰な保証はしない）: ジェネリック宣言した名前（関数自身・
 /// 包含する `impl<..>`）で別名を覆い隠すもの（`fn f<Raw>(v: Raw)`）／先頭 `::` の外部クレート別名
 /// （`::ad::Tape`。Rust 2018 では `use` 別名ではなく extern prelude 名を指すため）／`crate::`・ファイルルートからの `super::` で始まる
@@ -400,6 +411,11 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             toks.push((chars[start..i].iter().collect(), start));
         } else if c == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
             toks.push(("::".to_string(), i));
+            i += 2;
+        } else if c == '-' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            // 戻り値の矢印 `->` は 1 トークンにする（`>` 単体と区別し、`-> ::path` の先頭 `::` を
+            // 修飾パスの途中セグメントと誤認しない）。
+            toks.push(("->".to_string(), i));
             i += 2;
         } else {
             toks.push((c.to_string(), i));
@@ -542,6 +558,60 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     // use 葉を先に集め、`use ad::Tape as Raw;` のように別名モジュール経由の葉も解決できるよう、
     // 新しい別名が増えなくなるまで繰り返す（宣言順に依存しない）。
     let mut use_leaves: Vec<(usize, Vec<String>, Option<String>)> = Vec::new();
+    // `use_leaves` と同じ添字: その `use` に `#[cfg(..)]`／`#[cfg_attr(..)]` が付くか。
+    let mut use_cond: Vec<bool> = Vec::new();
+    // 位置 `k` の項目（`use`／`struct` 等のキーワード）が条件付きコンパイル属性を持つか。
+    // 条件付き宣言は、公開関数と同じ構成で有効とは限らないため glob を上書きするとはみなさない。
+    let is_cond = |k: usize| -> bool {
+        let mut q = k;
+        if q > 0 && t(q - 1) == ")" {
+            let mut d = 0i32;
+            while q > 0 {
+                q -= 1;
+                match t(q) {
+                    ")" => d += 1,
+                    "(" => {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if q > 0 && t(q - 1) == "pub" {
+            q -= 1;
+        }
+        while q > 0 && t(q - 1) == "]" {
+            let mut d = 0i32;
+            let mut b = q - 1;
+            loop {
+                match t(b) {
+                    "]" => d += 1,
+                    "[" => {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if b == 0 {
+                    break;
+                }
+                b -= 1;
+            }
+            if matches!(t(b + 1), "cfg" | "cfg_attr") {
+                return true;
+            }
+            if b == 0 || t(b - 1) != "#" {
+                break;
+            }
+            q = b - 1;
+        }
+        false
+    };
     for k in 0..toks.len() {
         if t(k) == "use" {
             let mut leaves = Vec::new();
@@ -551,8 +621,10 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             }
             parse_use(&toks, &mut pos, &[], &mut leaves);
             let sc = scope_of.get(k).copied().unwrap_or(0);
+            let cond = is_cond(k);
             for (path, alias) in leaves {
                 use_leaves.push((sc, path, alias));
+                use_cond.push(cond);
             }
         }
     }
@@ -606,8 +678,9 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             // 同スコープに明示の `Tape`（別の `use ..::Tape`・`struct/enum/type/trait/union Tape`）が
             // あれば明示宣言が優先されるためグロブ由来の別名は作らない。
             if p == ["fandhe_ai_autodiff", "*"] || p == ["fandhe_ai_autodiff", "tape", "*"] {
-                let explicit_leaf = use_leaves.iter().any(|(s, lp, la)| {
+                let explicit_leaf = use_leaves.iter().enumerate().any(|(ui, (s, lp, la))| {
                     *s == sc
+                        && !use_cond[ui]
                         && lp.last().map(String::as_str) != Some("*")
                         && la.as_deref().or(lp.last().map(String::as_str)) == Some("Tape")
                 });
@@ -615,6 +688,7 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                     scope_of[q] == sc
                         && matches!(t(q), "struct" | "enum" | "type" | "trait" | "union")
                         && t(q + 1) == "Tape"
+                        && !is_cond(q)
                 });
                 let e = (sc, "Tape".to_string());
                 if !explicit_leaf && !explicit_decl && !aliases.contains(&e) {
@@ -691,14 +765,27 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                     mod_named(mod_of(sc), first)?
                 }
             };
-            for seg in &segs[1..segs.len() - 1] {
+            for (i, seg) in segs.iter().enumerate().take(segs.len() - 1).skip(1) {
                 cur = if *seg == "super" {
                     if cur == 0 {
                         return None;
                     }
                     parent_mod(cur)
+                } else if let Some(m) = mod_named(cur, seg) {
+                    m
+                } else if let Some((_, _, kind)) =
+                    raw_mods.iter().find(|(s, n, _)| *s == cur && n == seg)
+                {
+                    // `self::ad::Tape`／`m::ad::Tape`: 位置 `i` のセグメントがそのモジュールで
+                    // 内部 autodiff モジュールの別名なら、残りのセグメントで判定する。
+                    let rest = &segs[i + 1..];
+                    let hit = match *kind {
+                        1 => rest == ["Tape"],
+                        _ => rest == ["Tape"] || rest == ["tape", "Tape"],
+                    };
+                    return hit.then(|| (usize::MAX, "Tape".to_string()));
                 } else {
-                    mod_named(cur, seg)?
+                    return None;
                 };
             }
             has_exact(cur, last, list).then(|| (cur, last.to_string()))
@@ -732,6 +819,26 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 }
                 "(" | "[" => paren += 1,
                 ")" | "]" => paren -= 1,
+                "{" => {
+                    // const 式ブロック（`{ 2 > 1 }`）は丸ごと 1 つの引数として読み飛ばす
+                    // （内部の `<`／`>`／`,` を引数リストの区切りと数えない）。
+                    if first.is_none() {
+                        first = Some("{".to_string());
+                    }
+                    let mut d = 0i32;
+                    while e < toks.len() {
+                        match t(e) {
+                            "{" => d += 1,
+                            "}" => d -= 1,
+                            _ => {}
+                        }
+                        e += 1;
+                        if d <= 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 "," if angle == 1 && paren == 0 => {
                     if first.take().is_some_and(|f| f != "'") {
                         n += 1;
@@ -776,7 +883,16 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             let prev2 = t(k.wrapping_sub(2));
             let lead_ok = t(k.wrapping_sub(1)) != "::"
                 || !(is_ident_start(prev2.chars().next().unwrap_or(' ')) || prev2 == ">");
-            if lead_ok && raw_path_len(k).is_some() {
+            // 先頭 `::` のない相対パスは、同スコープに `mod fandhe_ai_autodiff { .. }` があれば
+            // ローカルモジュールを指す（外部クレートではない）。
+            let local_crate_mod = t(k.wrapping_sub(1)) != "::"
+                && t(k) == "fandhe_ai_autodiff"
+                && mod_named(
+                    mod_of(scope_of.get(k).copied().unwrap_or(0)),
+                    "fandhe_ai_autodiff",
+                )
+                .is_some();
+            if lead_ok && !local_crate_mod && raw_path_len(k).is_some() {
                 return Some(k);
             }
             let ident = is_ident_start(t(k).chars().next().unwrap_or(' '));
@@ -1036,6 +1152,35 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
             let e = (*sc, name);
             if !aliases.contains(&e) {
                 aliases.push(e);
+            }
+        }
+        // 既定値でのみ内部 `Tape` を指す型エイリアスの再インポート（`use self::Maybe as Hidden;`）も
+        // 既定値の情報ごと引き継ぐ。
+        let default_names: Vec<(usize, String)> =
+            defaults.iter().map(|d| (d.0, d.1.clone())).collect();
+        for (sc, path, alias) in &use_leaves {
+            if path.last().map(String::as_str) == Some("*") {
+                continue;
+            }
+            let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+            if segs.is_empty() {
+                continue;
+            }
+            let Some((ds, dn)) = resolve_segs(*sc, &segs, &default_names) else {
+                continue;
+            };
+            let Some(idx) = defaults
+                .iter()
+                .find(|d| d.0 == ds && d.1 == dn)
+                .map(|d| d.2)
+            else {
+                continue;
+            };
+            let name = alias
+                .clone()
+                .unwrap_or_else(|| path[path.len() - 1].clone());
+            if !defaults.iter().any(|d| d.0 == *sc && d.1 == name) {
+                defaults.push((*sc, name, idx));
             }
         }
         if (aliases.len(), defaults.len()) == before {
@@ -1351,6 +1496,50 @@ fn raw_autodiff_tape_signature_scanner_flags_leaks() {
             "default-alias-second-param-omitted",
             "type Pair<A, B = fandhe_ai_autodiff::Tape> = (A, B);\npub fn f(t: Pair<u8>) {}",
         ),
+        (
+            "return-arrow-absolute-path",
+            "pub fn f() -> ::fandhe_ai_autodiff::Tape { todo!() }",
+        ),
+        (
+            "fn-pointer-return-absolute-path",
+            "pub fn f(g: fn() -> ::fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "reimport-default-alias-omitted",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\nuse self::Maybe as Hidden;\npub fn f(v: Hidden) {}",
+        ),
+        (
+            "reimport-default-alias-empty-args",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\nuse self::Maybe as Hidden;\npub fn f(v: Hidden<>) {}",
+        ),
+        (
+            "self-qualified-module-alias",
+            "use fandhe_ai_autodiff as ad;\npub fn f(t: &self::ad::Tape) {}",
+        ),
+        (
+            "self-qualified-tape-module-alias",
+            "use fandhe_ai_autodiff::tape as ad;\npub fn f(t: &self::ad::Tape) {}",
+        ),
+        (
+            "super-qualified-module-alias",
+            "use fandhe_ai_autodiff as ad;\nmod m { pub fn f(t: &super::ad::Tape) {} }",
+        ),
+        (
+            "glob-with-cfg-test-struct",
+            "use fandhe_ai_autodiff::*;\n#[cfg(test)]\nstruct Tape;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "glob-with-cfg-use",
+            "use fandhe_ai_autodiff::*;\n#[cfg(test)]\nuse other::Tape;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "const-block-gt-omits-default",
+            "type Maybe<const N: usize, T = fandhe_ai_autodiff::Tape> = Option<T>;\npub fn f(v: Maybe<{ 2 > 1 }>) {}",
+        ),
+        (
+            "absolute-path-with-local-same-name-mod",
+            "mod fandhe_ai_autodiff { pub struct Tape; }\npub fn f(t: &::fandhe_ai_autodiff::Tape) {}",
+        ),
     ];
     for (name, src) in cases {
         assert!(
@@ -1520,6 +1709,22 @@ fn raw_autodiff_tape_signature_scanner_ignores_non_leaks() {
         (
             "default-alias-lifetime-and-explicit-arg",
             "type Maybe<'a, T = fandhe_ai_autodiff::Tape> = Option<&'a T>;\npub fn f(t: Maybe<'_, u8>) {}",
+        ),
+        (
+            "reimport-default-alias-explicit-arg",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\nuse self::Maybe as Hidden;\npub fn f(v: Hidden<u8>) {}",
+        ),
+        (
+            "const-block-gt-explicit-arg",
+            "type Maybe<const N: usize, T = fandhe_ai_autodiff::Tape> = Option<T>;\npub fn f(v: Maybe<{ 2 > 1 }, u8>) {}",
+        ),
+        (
+            "local-mod-same-name-as-crate",
+            "mod fandhe_ai_autodiff { pub struct Tape; }\npub fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "glob-with-unconditional-struct",
+            "use fandhe_ai_autodiff::*;\nstruct Tape;\npub fn f(t: &Tape) {}",
         ),
     ];
     for (name, src) in cases {
