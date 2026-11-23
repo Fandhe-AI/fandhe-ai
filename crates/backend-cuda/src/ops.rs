@@ -3367,9 +3367,9 @@ impl CudaBackendOps {
         )?;
         let mem = static_cuda_memory(self.ordinal, &device)?;
         let logits_arg =
-            cuda_storage_ref(logits, plan.numel, "cross_entropy_loss_device: logits")?.as_arg();
+            cuda_storage_ref(logits, plan.numel(), "cross_entropy_loss_device: logits")?.as_arg();
         let targets_arg =
-            cuda_storage_ref(targets, plan.m, "cross_entropy_loss_device: targets")?.as_arg();
+            cuda_storage_ref(targets, plan.m(), "cross_entropy_loss_device: targets")?.as_arg();
         let mut owned: Option<DeviceBuffer<f32>> = None;
         let out_buf: &mut DeviceBuffer<f32> = match out {
             Some(o) => o,
@@ -3421,13 +3421,13 @@ impl CudaBackendOps {
         let mem = static_cuda_memory(self.ordinal, &device)?;
         let logits_arg = cuda_storage_ref(
             logits,
-            plan.numel,
+            plan.numel(),
             "cross_entropy_loss_backward_device: logits",
         )?
         .as_arg();
         let targets_arg = cuda_storage_ref(
             targets,
-            plan.m,
+            plan.m(),
             "cross_entropy_loss_backward_device: targets",
         )?
         .as_arg();
@@ -3438,7 +3438,7 @@ impl CudaBackendOps {
         };
         let mut out_arg = cuda_storage_mut(
             out_buf,
-            plan.numel,
+            plan.numel(),
             "cross_entropy_loss_backward_device: out",
         )?
         .as_arg_mut();

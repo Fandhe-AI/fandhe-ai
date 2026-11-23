@@ -77,11 +77,11 @@ extern "C" __global__ void ce_loss_f32(
 {
     __shared__ float row_loss[256];
     float total = 0.0f;
-    for (int base = 0; base < m; base += blockDim.x) {
-        int s = base + threadIdx.x;
+    for (long long base = 0; base < (long long)m; base += (long long)blockDim.x) {
+        long long s = base + (long long)threadIdx.x;
         float rl = 0.0f;
-        if (s < m) {
-            long long off = (long long)s * c;
+        if (0 <= s && s < (long long)m) {
+            long long off = s * (long long)c;
             int t = ce_decode_target(targets[s], c);
             if (t < 0) {
                 rl = ce_nan();
@@ -101,8 +101,9 @@ extern "C" __global__ void ce_loss_f32(
         row_loss[threadIdx.x] = rl;
         __syncthreads();
         if (threadIdx.x == 0) {
-            int cnt = m - base;
-            if (cnt > (int)blockDim.x) { cnt = (int)blockDim.x; }
+            long long rem = (long long)m - base;
+            long long cntl = rem < (long long)blockDim.x ? rem : (long long)blockDim.x;
+            int cnt = (int)cntl;
             for (int i = 0; i < cnt; ++i) {
                 total += row_loss[i];
             }
@@ -186,12 +187,13 @@ mod tests {
         let f = render_ce_loss_f32();
         let b = render_ce_loss_backward_f32();
         // REQ-8: 手動境界チェックの維持。
-        assert!(f.contains("if (s < m)"));
+        assert!(f.contains("0 <= s && s < (long long)m"));
+        assert!(f.contains("long long base"));
         assert!(f.contains("j < c"));
         assert!(b.contains("if (sl >= (long long)m) { return; }"));
         assert!(b.contains("j < c"));
         // 行起点・添字は long long。
-        assert!(f.contains("long long off = (long long)s * c;"));
+        assert!(f.contains("long long off = s * (long long)c;"));
         assert!(b.contains("long long off = (long long)s * c;"));
     }
 

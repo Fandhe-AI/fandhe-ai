@@ -623,16 +623,23 @@ impl CudaElementwise {
         }
 
         let cfg = elementwise_launch_config(numel as u32);
-        let mut ints = Vec::with_capacity(1 + tail.len());
-        ints.push(numel as i32);
-        ints.extend_from_slice(tail);
+        // 引数列は固定長配列で組む（非空起動ごとのヒープ確保を避ける。`tail` は現状 3 個以下）。
+        let mut ints_buf = [0i32; 8];
+        if tail.len() + 1 > ints_buf.len() {
+            return Err(CudaError::InvalidElementwiseShape {
+                detail: format!("elementwise tail too long: {}", tail.len()),
+            });
+        }
+        ints_buf[0] = numel as i32;
+        ints_buf[1..=tail.len()].copy_from_slice(tail);
+        let ints = &ints_buf[..=tail.len()];
         // 前提（本関数では検査できない）: `func` のシグネチャは
         // `(a, b, out, int numel, int tail...)`（`tail.len()` 個の `int`）である。本関数は
         // 非公開で、`func` は `self` が保持するコンパイル済みハンドルだけが渡る（呼び出し元は
         // `launch_binary_resident`〈`tail = &[]`〉と `launch_relu_mask_select_resident`〈`tail` 3 個〉の
         // 2 経路のみ）。起動ブロック自体は [`launch_three_buffer_resident`] へ移設した（#4364。
         // `unsafe` ブロックを CE と共有し、新規の `unsafe` を増やさないため）。
-        launch_three_buffer_resident(&self.stream, func, a, b, out, [numel; 3], cfg, &ints, &[])
+        launch_three_buffer_resident(&self.stream, func, a, b, out, [numel; 3], cfg, ints, &[])
     }
 
     /// [`Self::launch_binary_resident`] の単項版。

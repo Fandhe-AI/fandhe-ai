@@ -64,10 +64,13 @@ fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Judge {
     Bits,
+    /// CUDA 実機テスト（`cfg(unix)` の `cuda_ce`）だけが使う。非 unix では未構築で dead_code になるため cfg で外す。
+    #[cfg(unix)]
     Req2,
 }
 
-/// CUDA 側の集計（bit 不一致件数・総数・最大絶対差・最大相対差）。
+/// CUDA 側の集計（bit 不一致件数・総数・最大絶対差・最大相対差）。CUDA 実機テストと同じ `cfg(unix)`。
+#[cfg(unix)]
 #[derive(Default)]
 struct Req2Tally {
     bit_mismatch: usize,
@@ -76,6 +79,7 @@ struct Req2Tally {
     max_rel: f64,
 }
 
+#[cfg(unix)]
 impl Req2Tally {
     /// `actual`（チェーン）と `expected`（Tape）を REQ-2 統一複合判定で比べ、集計へ足す。
     fn judge(&mut self, actual: &[f32], expected: &[f32], what: &str) {
@@ -103,6 +107,12 @@ impl Req2Tally {
     }
 }
 
+/// `compare_ce_with_tape_path_on` の戻り値。集計を使うのは unix の CUDA 実機テストだけ。
+#[cfg(unix)]
+type CeTally = Req2Tally;
+#[cfg(not(unix))]
+type CeTally = ();
+
 /// 同じ初期値の store を 2 つ作り、A はチェーン（CE）・B は Tape 参照で `steps` 回学習し、
 /// step ごとの loss と全パラメータを `judge` に従って比べる（CPU は bit 一致）。
 fn compare_ce_with_tape_path(dims: &[usize], batch: usize, config: &SgdConfig, steps: usize) {
@@ -116,8 +126,9 @@ fn compare_ce_with_tape_path_on(
     batch: usize,
     config: &SgdConfig,
     steps: usize,
-) -> Req2Tally {
-    let mut tally = Req2Tally::default();
+) -> CeTally {
+    #[cfg(unix)]
+    let mut tally = CeTally::default();
     let model = build_mlp(dims);
     let d_in = dims[0];
     let classes = *dims.last().unwrap();
@@ -174,6 +185,7 @@ fn compare_ce_with_tape_path_on(
                     assert_bits_or_nan_class(&bits(a), &bits(b), &format!("{what} param {i}"));
                 }
             }
+            #[cfg(unix)]
             Judge::Req2 => {
                 tally.judge(&[loss_a], &[loss_b], &format!("{what} loss"));
                 for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
@@ -187,6 +199,7 @@ fn compare_ce_with_tape_path_on(
             }
         }
     }
+    #[cfg(unix)]
     tally
 }
 

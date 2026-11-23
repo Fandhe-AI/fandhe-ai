@@ -32,11 +32,41 @@ use crate::nvrtc::compile_ptx;
 
 /// [`plan_cross_entropy`] の結果（`logits` は `[m, c]`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// フィールドは非公開で、構築経路は [`plan_cross_entropy`]（検査済み）だけ。`numel == m * c`・
+/// 非 0・`i32::MAX` 以下の不変条件を型で守る（`unsafe` 起動の前提）。起動側も [`Self::revalidate`] で再確認する。
 pub(crate) struct CrossEntropyPlan {
-    pub(crate) m: usize,
-    pub(crate) c: usize,
+    m: usize,
+    c: usize,
     /// `m * c`（`checked_mul` 済みで `i32::MAX` 以下）。
-    pub(crate) numel: usize,
+    numel: usize,
+}
+
+impl CrossEntropyPlan {
+    pub(crate) fn m(&self) -> usize {
+        self.m
+    }
+    pub(crate) fn numel(&self) -> usize {
+        self.numel
+    }
+
+    /// 不変条件（`m, c > 0`・`m * c == numel <= i32::MAX`）の再検証。違反は起動せずエラー。
+    fn revalidate(&self) -> Result<(), CudaError> {
+        let ok = self.m > 0
+            && self.c > 0
+            && self.m.checked_mul(self.c) == Some(self.numel)
+            && self.numel <= i32::MAX as usize;
+        if ok {
+            Ok(())
+        } else {
+            Err(CudaError::InvalidElementwiseShape {
+                detail: format!(
+                    "cross_entropy: plan invariant violated: m={}, C={}, numel={}",
+                    self.m, self.c, self.numel
+                ),
+            })
+        }
+    }
 }
 
 /// driver 前の shape 検査（CPU `ce_inputs` と同順。device 一致は呼び出し元が先に確かめる）。
@@ -118,6 +148,7 @@ impl CudaCrossEntropy {
         out: &mut CudaArgMut<'_>,
         plan: CrossEntropyPlan,
     ) -> Result<(), CudaError> {
+        plan.revalidate()?;
         let (m, c) = to_i32_pair(plan)?;
         // 1 ブロックのみ（行順の逐次加算を CPU 参照と一致させるため。冒頭の既知の制約）。
         let cfg = LaunchConfig {
@@ -150,6 +181,7 @@ impl CudaCrossEntropy {
         plan: CrossEntropyPlan,
         scale: f32,
     ) -> Result<(), CudaError> {
+        plan.revalidate()?;
         let (m, c) = to_i32_pair(plan)?;
         let cfg = LaunchConfig {
             grid_dim: ((plan.m as u32).div_ceil(CE_BLOCK_DIM), 1, 1),
@@ -196,6 +228,40 @@ mod tests {
                 numel: 40
             }
         );
+    }
+
+    #[test]
+    fn revalidate_rejects_inconsistent_plan() {
+        let good = CrossEntropyPlan {
+            m: 4,
+            c: 10,
+            numel: 40,
+        };
+        assert!(good.revalidate().is_ok());
+        for bad in [
+            CrossEntropyPlan {
+                m: 4,
+                c: 10,
+                numel: 41,
+            },
+            CrossEntropyPlan {
+                m: 0,
+                c: 10,
+                numel: 0,
+            },
+            CrossEntropyPlan {
+                m: usize::MAX,
+                c: 2,
+                numel: 0,
+            },
+            CrossEntropyPlan {
+                m: 1 << 20,
+                c: 1 << 12,
+                numel: 1 << 32,
+            },
+        ] {
+            assert!(bad.revalidate().is_err());
+        }
     }
 
     #[test]
