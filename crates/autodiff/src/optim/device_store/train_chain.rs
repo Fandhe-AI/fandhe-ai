@@ -23,10 +23,17 @@
 //!   （`predict_device_chain_resident` と同じ前例）
 //!
 //! # 対応範囲（これ以外は encode 前に型付きエラー）
-//! - 全層が `Linear`（`steps` の並び）で、**最後の層以外は `Activation::Relu`・最後の層は
-//!   `Activation::None`**。ReLU のない中間 Linear では勾配が転置格納のまま dW に渡り、
-//!   Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit 一致を
-//!   保証できない）ため
+//! - 全層が `Linear`（`steps` の並び）で、**最後の層以外は `Activation::Relu`・`Sigmoid`・`Tanh`
+//!   のいずれか、最後の層は `Activation::None`**。活性化のない中間 Linear では勾配が転置格納のまま
+//!   dW に渡り、Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit
+//!   一致を保証できない）ため。Sigmoid／Tanh（イシュー #4371）は `Linear(None)` の後に
+//!   `BackendOps::activation_forward_device_*`（forward）、backward は ReLU マスクと同じ位置で
+//!   `activation_backward_device_*`（`g` は転置格納、`src` は前層の forward 出力）を呼ぶ。部品番号は
+//!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。末尾活性化（最終層が非 `None`）は
+//!   別イシュー。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（facade の steps 構築
+//!   が Sigmoid／Tanh を従来どおり拒否する。本モジュールは生の `Tape` を取るため facade 利用者から
+//!   は到達できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。
+//!   Sigmoid／Tanh を含むチェーンは Graph capture の対象外（`try_captured_train_step` を呼ばない）
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
 //!   `optim::resident_train_chain` からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
 //!   `upload_class_targets`（フリー関数）が検証して置いた
@@ -137,7 +144,25 @@ const PART_LHS: usize = 4;
 /// CrossEntropy 部品（#4363）。`PART_MSE` を流用しない（能力のラッチは部品ごと・バックエンドごと）。
 const PART_CE: usize = 5;
 const PART_CE_BWD: usize = 6;
-const N_PARTS: usize = 7;
+/// 中間層活性化の部品（イシュー #4371）。**種別ごと・方向ごとに分ける**（能力のラッチが種別を
+/// またいで汚染しないため。`PART_MSE` を CE に流用しないのと同じ理由）。
+const PART_SIGMOID: usize = 7;
+const PART_SIGMOID_BWD: usize = 8;
+const PART_TANH: usize = 9;
+const PART_TANH_BWD: usize = 10;
+const N_PARTS: usize = 11;
+
+/// 中間層の活性化 `act` の forward／backward 部品番号。Sigmoid／Tanh 以外は `None`
+/// （ReLU は従来のマスク部品・`None` は活性化部品なし）。
+fn act_part(act: Activation, backward: bool) -> Option<usize> {
+    match (act, backward) {
+        (Activation::Sigmoid, false) => Some(PART_SIGMOID),
+        (Activation::Sigmoid, true) => Some(PART_SIGMOID_BWD),
+        (Activation::Tanh, false) => Some(PART_TANH),
+        (Activation::Tanh, true) => Some(PART_TANH_BWD),
+        _ => None,
+    }
+}
 
 /// チェーンの損失種別（内部）。公開入口は MSE 固定の `train_step_device_chain` で、CE は内部入口
 /// `optim::resident_train_chain`（[`ResidentChainLoss`]）からだけ選べる。
@@ -180,7 +205,11 @@ pub(super) struct TrainChainCaps {
 #[derive(Debug)]
 pub(super) struct TrainChainBufs {
     key: (usize, Vec<usize>),
+    /// この組を作ったときの層ごとの活性化列。変わったら作り直す（`pre` の本数・要否が変わるため。#4371）。
+    acts: Vec<Activation>,
     outs: Vec<DeviceBuffer<f32>>,
+    /// Sigmoid／Tanh 層の前活性値 `[m, n]`（層順。それ以外の層は持たない。#4371）。
+    pre: Vec<DeviceBuffer<f32>>,
     dpred: Option<DeviceBuffer<f32>>,
     /// 層 `n-1`, `n-2`, .., `1` の順（生成順）の d_input（`[k, m]`）。
     t: Vec<DeviceBuffer<f32>>,
@@ -191,6 +220,7 @@ pub(super) struct TrainChainBufs {
 impl TrainChainBufs {
     fn into_vec(self) -> Vec<DeviceBuffer<f32>> {
         let mut v = self.outs;
+        v.extend(self.pre);
         v.extend(self.dpred);
         v.extend(self.t);
         v.extend(self.gm);
@@ -202,6 +232,7 @@ impl TrainChainBufs {
 #[derive(Default)]
 struct ReuseQueues {
     outs: VecDeque<DeviceBuffer<f32>>,
+    pre: VecDeque<DeviceBuffer<f32>>,
     dpred: Option<DeviceBuffer<f32>>,
     t: VecDeque<DeviceBuffer<f32>>,
     gm: VecDeque<DeviceBuffer<f32>>,
@@ -214,6 +245,8 @@ struct ReuseQueues {
 #[derive(Default)]
 struct ChainScratch {
     outs: Vec<DeviceBuffer<f32>>,
+    /// Sigmoid／Tanh 層の前活性値（層順。失敗経路でも GPU 完了まで解放しない。#4371）。
+    pre: Vec<DeviceBuffer<f32>>,
     loss: Option<DeviceBuffer<f32>>,
     dpred: Option<DeviceBuffer<f32>>,
     t: Vec<DeviceBuffer<f32>>,
@@ -238,6 +271,7 @@ impl ChainScratch {
         };
         if let Some(b) = bufs {
             reuse.outs = b.outs.into();
+            reuse.pre = b.pre.into();
             reuse.dpred = b.dpred;
             reuse.t = b.t.into();
             reuse.gm = b.gm.into();
@@ -253,6 +287,7 @@ impl ChainScratch {
     fn drain_reuse_into_hold(&mut self) {
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
+        self.hold.extend(r.pre);
         self.hold.extend(r.dpred);
         self.hold.extend(r.t);
         self.hold.extend(r.gm);
@@ -265,6 +300,7 @@ impl ChainScratch {
         let mut hold = self.hold;
         hold.extend(self.dpred);
         hold.extend(self.outs);
+        hold.extend(self.pre);
         hold.extend(self.t);
         hold.extend(self.gm);
         (self.loss, hold)
@@ -274,6 +310,7 @@ impl ChainScratch {
     fn finish(
         mut self,
         key: (usize, Vec<usize>),
+        acts: Vec<Activation>,
     ) -> (
         Option<DeviceBuffer<f32>>,
         TrainChainBufs,
@@ -284,7 +321,9 @@ impl ChainScratch {
             self.loss,
             TrainChainBufs {
                 key,
+                acts,
                 outs: self.outs,
+                pre: self.pre,
                 dpred: self.dpred,
                 t: self.t,
                 gm: self.gm,
@@ -483,7 +522,11 @@ impl DeviceParamStore {
         // （既定・不適用・capture 失敗の抑止）か、適用条件を満たさなければ、以降の既存チェーンへ進む。
         let steady = !grad_is_new && !velocity_is_new;
         // CE は capture の対象外（capture の部品集合は MSE 専用。別の損失を再生しない。#4363）。
-        let captured = if loss_kind == ChainLoss::Mse {
+        // Sigmoid／Tanh を含むチェーンも対象外（capture の部品集合は ReLU／None 専用。#4371）。
+        let capturable = layers
+            .iter()
+            .all(|l| matches!(l.act, Activation::Relu | Activation::None));
+        let captured = if loss_kind == ChainLoss::Mse && capturable {
             self.try_captured_train_step(
                 ops,
                 (x, y),
@@ -541,7 +584,11 @@ impl DeviceParamStore {
             }
         };
 
-        let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
+        let acts: Vec<Activation> = layers.iter().map(|l| l.act).collect();
+        let reuse_bufs = self
+            .train_chain_bufs
+            .take()
+            .filter(|b| b.key == key && b.acts == acts);
         // loss バッファは 1 本を再利用する（main の契約。#4363 P5 記録）。再利用する step の開始時に
         // 世代を進めるので、失敗しても直前の `TrainStepLoss` は失効しうる。
         let reuse_loss = self.train_chain_loss.take();
@@ -580,7 +627,7 @@ impl DeviceParamStore {
             }
             return Err(e);
         }
-        let (loss_opt, bufs, mut hold) = scratch.finish(key);
+        let (loss_opt, bufs, mut hold) = scratch.finish(key, acts);
         let Some(loss) = loss_opt else {
             hold.extend(bufs.into_vec());
             self.train_chain_hold = hold;
@@ -671,6 +718,7 @@ impl DeviceParamStore {
         let use_momentum = sgd.momentum != 0.0;
         let shapes_fit = self.train_chain_bufs.as_ref().is_some_and(|b| {
             b.key == *key
+                && b.acts.iter().copied().eq(layers.iter().map(|l| l.act))
                 && b.outs.len() == n_layers
                 && b.dpred.is_some()
                 && b.t.len() == n_layers - 1
@@ -1020,12 +1068,16 @@ impl DeviceParamStore {
                 ));
             }
             prev_n = Some(n);
-            let relu = matches!(act, Activation::Relu);
+            let hidden_ok = matches!(
+                act,
+                Activation::Relu | Activation::Sigmoid | Activation::Tanh
+            );
             let none = matches!(act, Activation::None);
-            if (i < last && !relu) || (i == last && !none) {
+            if (i < last && !hidden_ok) || (i == last && !none) {
                 return Err(BackendError::Unsupported(format!(
                     "DeviceParamStore::train_step_device_chain: layer {i} activation {act:?} is \
-                     unsupported (non-final layers must be Relu and the final layer None)"
+                     unsupported (non-final layers must be Relu, Sigmoid or Tanh and the final \
+                     layer None)"
                 )));
             }
             let slots = std::iter::once(weight.slot).chain(bias.map(|b| b.slot));
@@ -1167,6 +1219,62 @@ impl DeviceParamStore {
                 ),
                 None => None,
             };
+            if let Some(part) = act_part(l.act, false) {
+                // Sigmoid／Tanh: `Linear(None)` で前活性値を作り、続けて活性化部品で出力を作る
+                // （epilogue 融合は未対応。#4371）。前活性値は encode 済みの GPU 作業が触れるため、
+                // 成功直後に scratch へ移す（後続の失敗でも完了前に drop しない）。
+                let reuse_pre = scratch.reuse.pre.pop_front();
+                let pre = {
+                    let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
+                    produce_part(
+                        PART_FORWARD,
+                        &mut scratch.caps,
+                        reuse_pre,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.linear_forward_device_into_tracked(
+                                src,
+                                w,
+                                b,
+                                Activation::None,
+                                o,
+                                token,
+                            )
+                        },
+                        &mut || {
+                            ops.linear_forward_device_tracked(src, w, b, Activation::None, token)
+                        },
+                    )
+                    .map_err(|e| (e, written))?
+                };
+                scratch.pre.push(pre);
+                let reuse = scratch.reuse.outs.pop_front();
+                let out = {
+                    let pre_buf = scratch.pre.last().ok_or_else(|| {
+                        (
+                            invalid(
+                                "pre-activation buffer is missing (internal error)".to_string(),
+                            ),
+                            written,
+                        )
+                    })?;
+                    let pre_view = DeviceBufferView::new(pre_buf, 0, pre_buf.shape())
+                        .map_err(|e| (e, written))?;
+                    produce_part(
+                        part,
+                        &mut scratch.caps,
+                        reuse,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.activation_forward_device_into_tracked(l.act, pre_view, o, token)
+                        },
+                        &mut || ops.activation_forward_device_tracked(l.act, pre_view, token),
+                    )
+                    .map_err(|e| (e, written))?
+                };
+                scratch.outs.push(out);
+                continue;
+            }
             let reuse = scratch.reuse.outs.pop_front();
             let out = {
                 let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
@@ -1330,29 +1438,59 @@ impl DeviceParamStore {
             let prev_view =
                 DeviceBufferView::new(prev_out, 0, prev_out.shape()).map_err(|e| (e, written))?;
             let reuse_g = scratch.reuse.gm.pop_front();
-            let g_prev = produce_part(
-                PART_MASK,
-                &mut scratch.caps,
-                reuse_g,
-                &mut scratch.hold,
-                &mut |o| {
-                    ops.relu_backward_mask_device_into_tracked(
-                        t_view,
-                        DeviceMatrixLayout::Transposed,
-                        prev_view,
-                        o,
-                        token,
-                    )
-                },
-                &mut || {
-                    ops.relu_backward_mask_device_tracked(
-                        t_view,
-                        DeviceMatrixLayout::Transposed,
-                        prev_view,
-                        token,
-                    )
-                },
-            )
+            let prev_act = layers[i - 1].act;
+            let g_prev = if let Some(part) = act_part(prev_act, true) {
+                // Sigmoid／Tanh: `g * factor(v)`。`v` は前層の forward 出力（#4371）。
+                produce_part(
+                    part,
+                    &mut scratch.caps,
+                    reuse_g,
+                    &mut scratch.hold,
+                    &mut |o| {
+                        ops.activation_backward_device_into_tracked(
+                            prev_act,
+                            t_view,
+                            DeviceMatrixLayout::Transposed,
+                            prev_view,
+                            o,
+                            token,
+                        )
+                    },
+                    &mut || {
+                        ops.activation_backward_device_tracked(
+                            prev_act,
+                            t_view,
+                            DeviceMatrixLayout::Transposed,
+                            prev_view,
+                            token,
+                        )
+                    },
+                )
+            } else {
+                produce_part(
+                    PART_MASK,
+                    &mut scratch.caps,
+                    reuse_g,
+                    &mut scratch.hold,
+                    &mut |o| {
+                        ops.relu_backward_mask_device_into_tracked(
+                            t_view,
+                            DeviceMatrixLayout::Transposed,
+                            prev_view,
+                            o,
+                            token,
+                        )
+                    },
+                    &mut || {
+                        ops.relu_backward_mask_device_tracked(
+                            t_view,
+                            DeviceMatrixLayout::Transposed,
+                            prev_view,
+                            token,
+                        )
+                    },
+                )
+            }
             .map_err(|e| (e, written))?;
             scratch.gm.push(g_prev);
         }
@@ -1475,6 +1613,9 @@ mod tests {
         dw: AtomicUsize,
         lhs: AtomicUsize,
         mask: AtomicUsize,
+        /// 活性化部品（Sigmoid／Tanh）の確保版 forward／backward の呼び出し回数（イシュー #4371）。
+        act_fwd: AtomicUsize,
+        act_bwd: AtomicUsize,
         sgd: AtomicUsize,
         download: AtomicUsize,
         upload: AtomicUsize,
@@ -1559,6 +1700,10 @@ mod tests {
         SyncFails,
         /// CrossEntropy forward が `Unsupported`（どの書き込みよりも前。#4363）。
         CeUnsupported,
+        /// 活性化 forward が `Unsupported`（どの書き込みよりも前。前活性値は encode 済み。#4371）。
+        ActFwdUnsupported,
+        /// 活性化 backward が `Unsupported`（最初の dW の後。#4371）。
+        ActBwdUnsupported,
     }
 
     struct Rec {
@@ -1866,6 +2011,54 @@ mod tests {
                 return Err(BackendError::Unsupported("mock mask".into()));
             }
             Ok(buf(m.shape(), 1.0))
+        }
+        fn activation_forward_device_tracked(
+            &self,
+            _act: Activation,
+            src: DeviceBufferView<'_>,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.act_fwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::ActFwdUnsupported {
+                return Err(BackendError::Unsupported("mock act fwd".into()));
+            }
+            Ok(buf(src.shape(), 1.0))
+        }
+        fn activation_forward_device_into_tracked(
+            &self,
+            _act: Activation,
+            _src: DeviceBufferView<'_>,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.run_into_part(t)
+        }
+        fn activation_backward_device_tracked(
+            &self,
+            _act: Activation,
+            _g: DeviceBufferView<'_>,
+            _l: DeviceMatrixLayout,
+            src: DeviceBufferView<'_>,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.act_bwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::ActBwdUnsupported {
+                return Err(BackendError::Unsupported("mock act bwd".into()));
+            }
+            Ok(buf(src.shape(), 1.0))
+        }
+        fn activation_backward_device_into_tracked(
+            &self,
+            _act: Activation,
+            _g: DeviceBufferView<'_>,
+            _l: DeviceMatrixLayout,
+            _src: DeviceBufferView<'_>,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.run_into_part(t)
         }
         fn linear_forward_device_into_tracked(
             &self,
@@ -2996,5 +3189,185 @@ mod tests {
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
         assert_eq!(count(&c.forward), 0);
         store.check_not_poisoned().unwrap();
+    }
+
+    // --- Sigmoid／Tanh（イシュー #4371） ---
+
+    const SIG_TANH: [Activation; 3] = [Activation::Sigmoid, Activation::Tanh, Activation::None];
+
+    #[test]
+    fn sigmoid_tanh_layers_call_activation_parts_instead_of_the_relu_mask() {
+        let (tape, mut store, c) = setup(Fault::None);
+        run(&tape, &mut store, &SIG_TANH, &cfg(0.0)).unwrap();
+        // Linear は層数ぶん、活性化 forward／backward は中間層ぶん。ReLU マスクは呼ばれない。
+        assert_eq!(count(&c.forward), 3);
+        assert_eq!((count(&c.act_fwd), count(&c.act_bwd)), (2, 2));
+        assert_eq!(count(&c.mask), 0);
+        assert_eq!((count(&c.lhs), count(&c.dw), count(&c.sgd)), (2, 3, 1));
+        // 全部品が store の failure_token を受け取る。
+        let expected = &store.failure_token as *const DispatchFailureCell as usize;
+        assert!(c.tokens.lock().unwrap().iter().all(|&a| a == expected));
+        // 混在（Relu・Sigmoid・None）: 層ごとに正しい部品が呼ばれる。
+        let (tape, mut store, c) = setup(Fault::None);
+        let mixed = [Activation::Relu, Activation::Sigmoid, Activation::None];
+        run(&tape, &mut store, &mixed, &cfg(0.0)).unwrap();
+        assert_eq!(
+            (count(&c.act_fwd), count(&c.act_bwd), count(&c.mask)),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn relu_only_chain_never_touches_activation_parts() {
+        let (tape, mut store, c) = setup(Fault::None);
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        assert_eq!((count(&c.act_fwd), count(&c.act_bwd)), (0, 0));
+        assert_eq!(count(&c.mask), 2);
+        assert!(store.train_chain_bufs.as_ref().unwrap().pre.is_empty());
+    }
+
+    #[test]
+    fn activation_forward_unsupported_before_write_keeps_store_and_holds_pre() {
+        let (tape, mut store, c) = setup(Fault::ActFwdUnsupported);
+        let err = run(&tape, &mut store, &SIG_TANH, &cfg(0.9)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        assert!(!store.sgd_used);
+        assert!(store.velocity.is_none());
+        assert_eq!(count(&c.sgd), 0);
+        // encode 済みの前活性値は GPU 完了まで解放せず保持する。
+        assert_eq!(store.train_chain_hold.len(), 1);
+    }
+
+    #[test]
+    fn activation_backward_failure_poisons_and_holds_every_buffer() {
+        let (tape, mut store, c) = setup(Fault::ActBwdUnsupported);
+        let err = run(&tape, &mut store, &SIG_TANH, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
+        assert_eq!(count(&c.sgd), 0);
+        // forward 出力 3 + 前活性値 2 + dPred 1 + d_input 1 + loss 1。
+        assert_eq!(store.train_chain_hold.len(), 8);
+    }
+
+    #[test]
+    fn activation_chain_into_supported_backend_allocates_nothing_in_steady_state() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.9)).unwrap();
+        // 能力判定は部品ごとに 1 回（forward・Sigmoid・Tanh・MSE・MSE bwd・lhs・Sigmoid bwd・Tanh bwd）。
+        assert_eq!(count(&c.into_ok), 8);
+        let (fwd, af, ab, alloc) = (
+            count(&c.forward),
+            count(&c.act_fwd),
+            count(&c.act_bwd),
+            count(&c.alloc),
+        );
+        let before = count(&c.into_ok);
+        for _ in 0..2 {
+            run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.9)).unwrap();
+        }
+        assert_eq!(
+            (
+                count(&c.forward),
+                count(&c.act_fwd),
+                count(&c.act_bwd),
+                count(&c.alloc)
+            ),
+            (fwd, af, ab, alloc)
+        );
+        // 3 forward + 2 活性化 forward + MSE 2 + lhs 2 + 活性化 backward 2。
+        assert_eq!(count(&c.into_ok), before + 2 * 11);
+    }
+
+    #[test]
+    fn activation_chain_falls_back_per_part_without_surfacing_unsupported() {
+        let (tape, mut store, c) = setup_with(Fault::None, false, false);
+        for _ in 0..3 {
+            run(&tape, &mut store, &SIG_TANH, &cfg(0.0)).unwrap();
+        }
+        assert_eq!((count(&c.act_fwd), count(&c.act_bwd)), (6, 6));
+        // `_into` は初回の能力判定で部品ごとに 1 回だけ試されてラッチされる（8 部品）。
+        assert_eq!(count(&c.into_calls), 8);
+        assert_eq!(store.step_count, 3);
+    }
+
+    #[test]
+    fn changing_only_the_activation_sequence_rebuilds_the_buffers() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        let af = count(&c.act_fwd);
+        // 幅・バッチは同じで活性化列だけ変える: 再利用せず確保版で作り直す。
+        let swapped = [Activation::Tanh, Activation::Sigmoid, Activation::None];
+        run_with(&tape, &mut store, &mx, &my, &swapped, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.act_fwd), af + 2);
+    }
+
+    #[test]
+    fn activation_chain_never_tries_capture_even_when_replay_is_available() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        for _ in 0..3 {
+            run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        }
+        assert_eq!(
+            count(&c.cap_calls),
+            0,
+            "Sigmoid／Tanh は capture を試さない"
+        );
+        // ReLU チェーンへ戻すと（バッファは作り直しで capture 条件を満たすまで数 step 要る）試行が再開する。
+        for _ in 0..3 {
+            run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
+        }
+        assert!(count(&c.cap_calls) >= 1);
+    }
+
+    #[test]
+    fn activation_chain_accepts_both_losses_and_rejects_bad_layouts_before_encode() {
+        // CE 損失でも通る。
+        let (tape, mut store, c) = setup(Fault::None);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = SIG_TANH
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        train_step_device_chain_with_loss(
+            &mut store,
+            &tape,
+            &x,
+            &y,
+            &steps,
+            &cfg(0.0),
+            ResidentChainLoss::CrossEntropyMean,
+        )
+        .unwrap();
+        assert_eq!(
+            (count(&c.ce), count(&c.act_fwd), count(&c.act_bwd)),
+            (1, 2, 2)
+        );
+        // 最終層の Sigmoid／Tanh・中間層の None は encode 前に拒否され store は不変。
+        let (tape, mut store, c) = setup(Fault::None);
+        for bad in [
+            [Activation::Relu, Activation::Sigmoid, Activation::Sigmoid],
+            [Activation::Relu, Activation::Tanh, Activation::Tanh],
+            [Activation::Sigmoid, Activation::None, Activation::None],
+        ] {
+            let err = run(&tape, &mut store, &bad, &cfg(0.0)).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        }
+        assert_eq!(count(&c.forward), 0);
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
     }
 }

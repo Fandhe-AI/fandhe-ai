@@ -633,6 +633,14 @@ pub enum Activation {
     None,
     /// `max(x, 0)`。`BackendOps::relu` と同一の定義を epilogue 内で適用する。
     Relu,
+    /// `1 / (1 + exp(-x))`（符号分岐形）。**epilogue 融合では未対応**
+    /// （`gemm_bias_act`・`linear_forward_device*` 等は `Unsupported` で拒否する）。
+    /// 常駐学習チェーン（`autodiff::DeviceParamStore::train_step_device_chain`。
+    /// イシュー #4371）が `BackendOps::activation_forward_device_tracked` /
+    /// `activation_backward_device_tracked` で使う種別選択子としてのみ有効。
+    Sigmoid,
+    /// `tanh(x)`。融合未対応・用途は [`Self::Sigmoid`] と同じ（イシュー #4371）。
+    Tanh,
 }
 
 /// [`BackendOps::binary_elementwise_device`] が適用する 2 項 elementwise
@@ -4115,6 +4123,12 @@ pub trait BackendOps {
         bias: Option<&Tensor<f32>>,
         act: Activation,
     ) -> Result<Tensor<f32>, BackendError> {
+        // 融合未対応の種別は GEMM より前に拒否する（恒等扱いへ黙って落とさない。A08）。
+        if !matches!(act, Activation::None | Activation::Relu) {
+            return Err(BackendError::Unsupported(format!(
+                "gemm_bias_act: unsupported activation {act:?}"
+            )));
+        }
         let mut out = self.gemm(a, b)?;
         if let Some(bias) = bias {
             out = self.add(&out, bias)?;
@@ -4122,6 +4136,11 @@ pub trait BackendOps {
         out = match act {
             Activation::None => out,
             Activation::Relu => self.relu(&out)?,
+            Activation::Sigmoid | Activation::Tanh => {
+                return Err(BackendError::Unsupported(format!(
+                    "gemm_bias_act: unsupported activation {act:?}"
+                )));
+            }
         };
         Ok(out)
     }
@@ -4219,10 +4238,18 @@ pub trait BackendOps {
         bias: Option<DeviceBufferView<'_>>,
         act: Activation,
     ) -> Result<Tensor<f32>, BackendError> {
+        if !matches!(act, Activation::None | Activation::Relu) {
+            return Err(BackendError::Unsupported(format!(
+                "gemm_resident_rhs_act: unsupported activation {act:?}"
+            )));
+        }
         let out = self.gemm_resident_rhs(a, w, bias)?;
         match act {
             Activation::None => Ok(out),
             Activation::Relu => self.relu(&out),
+            Activation::Sigmoid | Activation::Tanh => Err(BackendError::Unsupported(format!(
+                "gemm_resident_rhs_act: unsupported activation {act:?}"
+            ))),
         }
     }
 
@@ -4504,6 +4531,86 @@ pub trait BackendOps {
         _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.relu_backward_mask_device(g, g_layout, mask_src)
+    }
+
+    /// 常駐学習チェーンの中間層活性化 forward（`out = act(src)`。イシュー #4371・
+    /// 設計 `docs/train-step-resident-parts-design.md` §3）。`autodiff::DeviceParamStore::
+    /// train_step_device_chain` が Sigmoid／Tanh 層の `linear_forward_device*(.., None)` の後に呼ぶ。
+    ///
+    /// # 契約
+    /// - 対応種別は [`Activation::Sigmoid`]・[`Activation::Tanh`] のみ。`None`・`Relu`・未知の
+    ///   variant は `Unsupported`（ホストや恒等写像へ黙って落とさない。A08）。
+    /// - `src` は forward の前活性値 `pre`（行優先の連続とみなす）。戻り値は同 shape の新規バッファ。
+    /// - Sigmoid は符号分岐形（`eval::sigmoid_scalar` と同式）、Tanh は `tanh`。
+    /// - **forward を実装するバックエンドは同じ種別の [`Self::activation_backward_device_tracked`]
+    ///   も実装すること**（backward の `Unsupported` は最初の dW 書き込み後に出て store を poison する）。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]。トークンなしの encode-only 入口は作らない（設計 §5）。
+    /// `token` は失敗の共有セル（`relu_backward_mask_device_tracked` と同じ扱い）。
+    fn activation_forward_device_tracked(
+        &self,
+        _act: Activation,
+        _src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "activation_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::activation_forward_device_tracked`] と同じ計算を既存の出力 `out`（`src` と同 shape）
+    /// へ書き込む版（`out` の既存内容は読まず全要素を上書きする。`_into_tracked` 系と同契約）。
+    /// 既定は `Unsupported`（呼び出し元は「確保版の `_tracked` を使う」合図として消費する）。
+    fn activation_forward_device_into_tracked(
+        &self,
+        _act: Activation,
+        _src: DeviceBufferView<'_>,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "activation_forward_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐学習チェーンの中間層活性化 backward（イシュー #4371）。
+    /// `out[i] = g[i] * factor(src[i])`。`src` は **forward の出力値** `v`
+    /// （Sigmoid: `factor = v * (1 - v)`、Tanh: `factor = 1 - v * v`）。
+    /// `factor` を f32 で確定してから 1 回だけ `g * factor` を掛ける（FMA 縮約しない。
+    /// CPU 参照は `autodiff::grad` の `eval::mul(upstream, factor)`）。
+    ///
+    /// レイアウト・形状契約は [`Self::relu_backward_mask_device_tracked`] と同じ
+    /// （`g` は格納形 rank 2 で `g_layout` に従い読み、`src` は論理形と一致する行優先・
+    /// 戻り値は論理形・行優先）。対応種別は Sigmoid・Tanh のみ（他は `Unsupported`）。
+    /// 既定は `Unsupported`。
+    fn activation_backward_device_tracked(
+        &self,
+        _act: Activation,
+        _g: DeviceBufferView<'_>,
+        _g_layout: DeviceMatrixLayout,
+        _src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "activation_backward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::activation_backward_device_tracked`] を既存の出力 `out`（論理形・行優先）へ
+    /// 書き込む版。契約・既定動作は [`Self::activation_forward_device_into_tracked`] と同じ。
+    fn activation_backward_device_into_tracked(
+        &self,
+        _act: Activation,
+        _g: DeviceBufferView<'_>,
+        _g_layout: DeviceMatrixLayout,
+        _src: DeviceBufferView<'_>,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "activation_backward_device_into_tracked: not supported by this backend".to_string(),
+        ))
     }
 
     /// 平均二乗誤差の forward をデバイス入出力で行う（イシュー #3219・設計
@@ -6999,6 +7106,41 @@ mod tests {
             other => panic!("expected both to return the same Unsupported error: {other:?}"),
         }
         // デフォルト委譲は token に一切触れない。
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #4371: 活性化 4 部品の既定は `Unsupported`（token 不触）、Sigmoid／Tanh は融合経路
+    /// （`gemm_bias_act`・`gemm_resident_rhs_act`）で GEMM 前に拒否される。
+    #[test]
+    fn activation_chain_parts_default_to_unsupported_and_fused_paths_reject_new_variants() {
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let mut out = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        let l = DeviceMatrixLayout::RowMajor;
+        for act in [Activation::Sigmoid, Activation::Tanh] {
+            assert!(matches!(
+                ops.activation_forward_device_tracked(act, v, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            assert!(matches!(
+                ops.activation_forward_device_into_tracked(act, v, &mut out, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            assert!(matches!(
+                ops.activation_backward_device_tracked(act, v, l, v, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            assert!(matches!(
+                ops.activation_backward_device_into_tracked(act, v, l, v, &mut out, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            let a = Tensor::new(vec![1.0f32], &[1, 1]).unwrap();
+            let w = Tensor::new(vec![1.0f32], &[1, 1]).unwrap();
+            let r = ops.gemm_bias_act(&a, &w, None, act);
+            assert!(matches!(r, Err(BackendError::Unsupported(m)) if m.contains("gemm_bias_act")));
+        }
         assert!(!token.is_set());
     }
 

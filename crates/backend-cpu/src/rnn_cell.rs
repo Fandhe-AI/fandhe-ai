@@ -43,7 +43,7 @@ type TripleVecOutput = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// 数値安定形のシグモイド（`fandhe_ai_autodiff::eval::sigmoid_scalar`
 /// と同じ 2 分岐形。大きな負値入力での `exp` オーバーフローを回避）。
-fn sigmoid_scalar(x: f32) -> f32 {
+pub(crate) fn sigmoid_scalar(x: f32) -> f32 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
     } else {

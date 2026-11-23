@@ -19,7 +19,7 @@
 
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
-use fandhe_ai_tensor_core::{DeviceMatrixLayout, MseReduction, ShapeError};
+use fandhe_ai_tensor_core::{Activation, DeviceMatrixLayout, MseReduction, ShapeError};
 
 use super::shared_cpu_memory;
 use crate::gemm_blis::{gemm_blis_parallel, gemm_blis_parallel_nt, gemm_blis_parallel_tn};
@@ -292,6 +292,144 @@ pub(super) fn relu_backward_mask_device_core(
     }
 }
 
+/// 活性化部品の種別検査（Sigmoid／Tanh のみ。他は書き込み前に `Unsupported`。A08）。
+fn check_chain_act(act: Activation, name: &str) -> Result<(), BackendError> {
+    match act {
+        Activation::Sigmoid | Activation::Tanh => Ok(()),
+        _ => Err(BackendError::Unsupported(format!(
+            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh)"
+        ))),
+    }
+}
+
+/// 常駐チェーンの活性化 forward の共有本体（イシュー #4371）。`out = act(src)`。
+/// 式は Tape 経路（`Var::sigmoid` = `eval::sigmoid` の符号分岐形・`Var::tanh` = `tanh_slice`）を
+/// 逐語で写し、同じ CPU 内の bit 一致を構造的に保つ。
+pub(super) fn activation_forward_device_core(
+    act: Activation,
+    src: DeviceBufferView<'_>,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "activation_forward_device_into_tracked"
+    } else {
+        "activation_forward_device_tracked"
+    };
+    check_chain_act(act, name)?;
+    let shape = src.shape().to_vec();
+    let numel = shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &shape)?;
+    }
+    let xs = view_slice(&src)?;
+    let fill = |dst: &mut [f32]| match act {
+        Activation::Sigmoid => {
+            for (o, &x) in dst.iter_mut().zip(xs.iter()) {
+                *o = crate::rnn_cell::sigmoid_scalar(x);
+            }
+        }
+        _ => crate::elementwise::tanh_slice(xs, dst),
+    };
+    match out {
+        None => {
+            let mut dst = vec![0.0f32; numel];
+            fill(&mut dst);
+            wrap(dst, shape).map(Some)
+        }
+        Some(o) => {
+            fill(out_slice_mut(o, numel)?);
+            Ok(None)
+        }
+    }
+}
+
+/// 常駐チェーンの活性化 backward の共有本体（イシュー #4371）。`out = g * factor(v)`。
+/// `v` は forward の出力値。参照は `autodiff::grad` の `tanh_grad_factor`／`sigmoid_grad_factor`
+/// （`factor` を f32 で確定）＋ `eval::mul(upstream, factor)`。`mul_add` は使わない。
+pub(super) fn activation_backward_device_core(
+    act: Activation,
+    g: DeviceBufferView<'_>,
+    g_layout: DeviceMatrixLayout,
+    src: DeviceBufferView<'_>,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "activation_backward_device_into_tracked"
+    } else {
+        "activation_backward_device_tracked"
+    };
+    check_chain_act(act, name)?;
+    let g_shape = g.shape();
+    if g_shape.len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: g_shape.len(),
+        }));
+    }
+    let (rows, cols) = match g_layout {
+        DeviceMatrixLayout::RowMajor => (g_shape[0], g_shape[1]),
+        DeviceMatrixLayout::Transposed => (g_shape[1], g_shape[0]),
+        _ => {
+            return Err(BackendError::Unsupported(format!(
+                "{name}: unsupported layout {g_layout:?}"
+            )));
+        }
+    };
+    let logical = [rows, cols];
+    if src.shape() != logical {
+        return Err(shape_mismatch(src.shape(), &logical));
+    }
+    let numel = rows.checked_mul(cols).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &logical)?;
+    }
+    let (gs, vs) = (view_slice(&g)?, view_slice(&src)?);
+    let factor = |v: f32| -> f32 {
+        match act {
+            Activation::Sigmoid => v * (1.0 - v),
+            _ => 1.0 - v * v,
+        }
+    };
+    let fill = |dst: &mut [f32]| match g_layout {
+        DeviceMatrixLayout::Transposed => {
+            for i in 0..rows {
+                for j in 0..cols {
+                    let idx = i * cols + j;
+                    dst[idx] = gs[j * rows + i] * factor(vs[idx]);
+                }
+            }
+        }
+        _ => {
+            for ((o, &gv), &v) in dst.iter_mut().zip(gs.iter()).zip(vs.iter()) {
+                *o = gv * factor(v);
+            }
+        }
+    };
+    match out {
+        None => {
+            let mut dst = vec![0.0f32; numel];
+            fill(&mut dst);
+            wrap(dst, logical.to_vec()).map(Some)
+        }
+        Some(o) => {
+            fill(out_slice_mut(o, numel)?);
+            Ok(None)
+        }
+    }
+}
 /// `eval::reduce_bias_grad_rows` と同一アルゴリズムの bias 縮約（`.claude/rules/coding-rust.md` の
 /// `f64` アキュムレータ契約）。論理 `b: [k, n]` の行方向和を行昇順に `f64` で逐次加算し、最後に
 /// 1 回だけ `f32` へ downcast する。`k == 1` は値をそのまま複製する（`-0.0` を保持する）。

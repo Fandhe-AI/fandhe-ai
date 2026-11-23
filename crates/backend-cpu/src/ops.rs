@@ -1458,6 +1458,53 @@ impl BackendOps for CpuBackendOps {
             .map(|_| ())
     }
 
+    /// 常駐チェーンの活性化 forward（Sigmoid／Tanh。#4371）。Tape 経路と同じ式で bit 一致。
+    fn activation_forward_device_tracked(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::activation_forward_device_core(act, src, None)?.ok_or_else(no_output)
+    }
+
+    /// [`Self::activation_forward_device_tracked`] の `out` 書き込み版（#4371）。
+    fn activation_forward_device_into_tracked(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::activation_forward_device_core(act, src, Some(out)).map(|_| ())
+    }
+
+    /// 常駐チェーンの活性化 backward（`g * factor(v)`。#4371）。
+    fn activation_backward_device_tracked(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::activation_backward_device_core(act, g, g_layout, src, None)?
+            .ok_or_else(no_output)
+    }
+
+    /// [`Self::activation_backward_device_tracked`] の `out` 書き込み版（#4371）。
+    fn activation_backward_device_into_tracked(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::activation_backward_device_core(act, g, g_layout, src, Some(out))
+            .map(|_| ())
+    }
     /// dW の GEMM（bias 縮約の融合を含む）のデバイス版（#3253）。bit 一致の比較先はホストの
     /// `gemm_fp32_strict_into`＋`reduce_bias_grad_rows`。`bias` が `Some` なら必ず書いて `true` を返す。
     #[allow(clippy::too_many_arguments)]
