@@ -181,7 +181,7 @@ impl Sequential {
 - 暗黙の CPU フォールバック（`tape_for(device)` の代わりに `crate::tape()` で回す）と、演算単位のホスト
   フォールバック（`BackendOps` 内でホストへ落とす。`train-step-resident-parts-design.md` と同じ方針）は**禁止**する
 - 静的に判定できる未対応構成は store を作る前に `Unsupported`（エラー表）で拒否する（位置は E1）。データ依存の未対応（E5）はこの事前拒否の対象外で、既存の検証後に判定する。同一デバイス内で別の計算経路
-  （Tape 経路）へ切り替えることは Phase 3 では許さない（§9）。**将来許すときも、実行時の Tape 経路への切替は、事前検証を通過し、チェーンが書き込み前に store を変えず副作用なしで `Unsupported` を返した場合に限る**（入力エラー・実行時エラー・poison は store が未変更でもそのまま返す。承認済み・§13 P2-4。事実関係の詳細は §17 項目 2）
+  （Tape 経路）へ切り替えることは Phase 3 では許さない（§9）。**将来許すときも、実行時の Tape 経路への切替は、事前検証を通過し、チェーンが書き込み前に store を変えず副作用なしで `Unsupported` を返した場合に限る**（「store を変えず」は §9 の「store は不変」と同じ意味で、params・velocity・`step_count`・`sgd_used` を指し、直前の loss ハンドルの可読性は含まない）（入力エラー・実行時エラー・poison は store が未変更でもそのまま返す。承認済み・§13 P2-4。事実関係の詳細は §17 項目 2）
 - **優先順位**: GPU 固有の `Unsupported`（E1・E3）を返してよいのは、既存の検査（引数・組合せの検証群、`reject_seq_first_layer_for_fit` 等）を通った構成だけである。既存の検査が失敗する構成（例: `batch_first=false` の `MultiheadAttention`）は、GPU 固有の判定より先に既存のエラー（`InvalidArgument` 等）を返す（承認済み・§13 P2-1）
 - 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・未対応の損失と
   optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・`validation_split`（解除は #4360）・
@@ -228,7 +228,7 @@ impl Sequential {
 
 | 項目 | 推奨 | 根拠 | 影響 issue |
 |---|---|---|---|
-| Tape 経路を許すか | **Phase 3 の実行時の経路としては、学習・検証（`evaluate`・`predict`）のいずれでも許さない**。事前の経路選択も実行時の再試行もしない。§10 の同一デバイス参照経路（#4378 のテスト内で組むもの）と §17 項目 3 の検証用 Tape 経路は、テスト専用または内部の読み取り専用の参照であり、`fit_on` の実行時の経路ではない（区別: 禁止は「学習・検証の実行を Tape 経路へ落とすこと」で、テストが比較先として組む参照経路は禁止の対象外）。チェーンが書き込み前に `Unsupported` を返したときは、そのまま `Unsupported` を返す（store は不変。E2 で重みも戻る）。**将来 Tape 経路を許すときの条件は §6 の項（副作用のない `Unsupported` に限る）に従う。検証用の Tape 経路（テスト・参照用）は学習ストアを読み取り専用で使い、pending forward の登録・世代の更新・optimizer 状態の更新をしない**（`snapshot_resident_params` 相当。承認済み・§13 P2-4・P2-5。詳細は §17 項目 3） | 演算ごとにホスト転送が入る（§2 の案 D と同じ理由）。(ii)(b) の比較先も未定義になる。P5 の `train_step_via_tape_path` は P5 の内部に閉じた仕組みで、`fit_on` は流用しない | #4375・#4376・#4377 |
+| Tape 経路を許すか | **Phase 3 の実行時の経路としては、学習・検証（`evaluate`・`predict`）のいずれでも許さない**。事前の経路選択も実行時の再試行もしない。§10 の同一デバイス参照経路（#4378 のテスト内で組むもの）と §17 項目 3 の検証用 Tape 経路は、テスト専用または内部の読み取り専用の参照であり、`fit_on` の実行時の経路ではない（区別: 禁止は「学習・検証の実行を Tape 経路へ落とすこと」で、テストが比較先として組む参照経路は禁止の対象外）。チェーンが書き込み前に `Unsupported` を返したときは、そのまま `Unsupported` を返す（store は不変。E2 で重みも戻る。ここでいう「store は不変」は、P5 記録 `compat-resident-train-step-decision.md`「失敗の境界」が列挙する params・velocity・`step_count`・`sgd_used` を指し、**直前の loss ハンドルの可読性は含まない**。事前検証を通った試行は、書き込み前の `Unsupported` でも loss バッファの再利用により直前の `TrainStepLoss` を失効させうる。MSE と同じ契約で、CE もこれに従う。2026-11-23 所有者承認・#4363/PR #4440）。**将来 Tape 経路を許すときの条件は §6 の項（副作用のない `Unsupported` に限る）に従う。検証用の Tape 経路（テスト・参照用）は学習ストアを読み取り専用で使い、pending forward の登録・世代の更新・optimizer 状態の更新をしない**（`snapshot_resident_params` 相当。承認済み・§13 P2-4・P2-5。詳細は §17 項目 3） | 演算ごとにホスト転送が入る（§2 の案 D と同じ理由）。(ii)(b) の比較先も未定義になる。P5 の `train_step_via_tape_path` は P5 の内部に閉じた仕組みで、`fit_on` は流用しない | #4375・#4376・#4377 |
 | 空モデル・未対応の活性化 | E1 の位置で `Unsupported`。ただし既存の引数検証が先にエラーを返す場合は既存のエラーを優先する。空モデルを既存の `fit` に渡したときの挙動は本記録では未確認で、#4375 が `run_fit` を読んで確かめ、事実として書く | §4 E1 | #4375 |
 | `Lambda` | **対応する** | `Callback::Lambda` は `invoke(epoch_local, &history)` だけを呼び重みを受け取らない（`training.rs`）ため、D2H が要らない | #4375・#4377 |
 | `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |

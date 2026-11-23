@@ -129,6 +129,21 @@ fn buffer_slice(b: &DeviceBuffer<f32>) -> Result<&[f32], BackendError> {
         .ok_or_else(|| invalid("buffer length is smaller than its numel".into()))
 }
 
+/// 先頭 `len` 要素のスライス（`len` は呼び出し側が検査済みの要素数。`numel()` を使わない）。
+/// 実体が `len` に満たなければ panic ではなく `InvalidArgument`。
+fn cpu_buffer_prefix(b: &DeviceBuffer<f32>, len: usize) -> Result<&[f32], BackendError> {
+    if b.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    let handle = b
+        .downcast_handle::<CpuBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    handle
+        .data()
+        .get(..len)
+        .ok_or_else(|| invalid("buffer length is smaller than its element count".into()))
+}
+
 fn wrap(data: Vec<f32>, shape: Vec<usize>) -> Result<DeviceBuffer<f32>, BackendError> {
     shared_cpu_memory().wrap_vec(data, shape)
 }
@@ -551,8 +566,15 @@ fn ce_inputs<'a>(
              the _into entry points of CrossEntropy"
         )));
     }
-    let x = buffer_slice(logits)?;
-    let t_raw = buffer_slice(targets)?;
+    // `DeviceBuffer::numel()` は検査なしの積（`DeviceBuffer::new` も shape の積を検証しない）ため、
+    // バッファを参照する前に `[m, C]` の積を `checked_mul` で確かめ、その要素数で実体長を確認する
+    // （積が `usize` を超える shape のバッファでも panic せず型付きエラーにする。forward・backward・
+    // `_into` で共通）。targets は shape が `[m]` と確認済みで、積は `m` そのもの（溢れない）。
+    let numel = m.checked_mul(c).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    let x = cpu_buffer_prefix(logits, numel)?;
+    let t_raw = cpu_buffer_prefix(targets, m)?;
     for &t in t_raw {
         // `c as f32` は C > 2^24 で丸められるため、範囲判定は丸めを伴わない整数比較で行う
         // （決定記録 §4 E5 の符号化範囲。f32 は 2^24 超でも整数値を表せるが C 側が丸まる）。
@@ -626,13 +648,11 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     } else {
         "cross_entropy_loss_backward_device_tracked"
     };
-    let (x, m, c, t_raw) = ce_inputs(logits, targets, ctx)?;
+    let (x, _, c, t_raw) = ce_inputs(logits, targets, ctx)?;
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, logits.shape())?;
     }
-    let numel = m.checked_mul(c).ok_or(BackendError::ShapeMismatch(
-        ShapeError::ElementCountOverflow,
-    ))?;
+    let numel = x.len(); // `ce_inputs` が `[m, C]` の積で切り出した長さ（検査済み）
     let run = |dst: &mut [f32]| -> Result<(), BackendError> {
         for (s, &t) in t_raw.iter().enumerate() {
             let t = t as usize;
@@ -792,6 +812,31 @@ mod ce_tests_4363 {
             assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
             assert_eq!(host(&s), vec![9.0]);
         }
+    }
+
+    /// `[m, C]` の積が `usize` を超える shape のバッファは、バッファ参照（`numel()` の未検査の積）より前に
+    /// 型付きエラーで拒否し、panic しない（forward・backward・`_into` 共通。codex P1）。
+    #[test]
+    fn overflowing_logits_shape_is_rejected_without_panic() {
+        let c = usize::MAX / 2 + 1;
+        let lg = shared_cpu_memory().wrap_vec_unchecked_shape_for_test(vec![0.0; 4], vec![2, c]);
+        let tg = upload(vec![0.0, 1.0], &[2]);
+        let mut s = upload(vec![9.0], &[]);
+        let mut o = upload(vec![9.0; 4], &[2, 2]);
+        for out in [None, Some(&mut s)] {
+            let r = cross_entropy_loss_device_core(&lg, &tg, out);
+            assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        }
+        for out in [None, Some(&mut o)] {
+            let r = cross_entropy_loss_backward_device_core(&lg, &tg, 1.0, out);
+            assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        }
+        assert_eq!(host(&s), vec![9.0]);
+        assert_eq!(host(&o), vec![9.0; 4]);
+        // 積は溢れないが実体が足りないバッファは InvalidArgument（panic しない）。
+        let short = shared_cpu_memory().wrap_vec_unchecked_shape_for_test(vec![0.0; 3], vec![2, 4]);
+        let r = cross_entropy_loss_device_core(&short, &tg, None);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
     }
 
     #[test]

@@ -48,6 +48,10 @@
 //! - どの失敗経路でも、encode 済みの中間バッファは drop せず `train_chain_hold` へ退避する
 //!   （encode-only の GPU 処理が実行中でも同じデバイスメモリを再利用させないため）
 //! - 成功時は encode 成功の時点で `step_count`・`sgd_used`・世代を確定する
+//! - **loss ハンドルの寿命（P5 記録。MSE・CE 共通）**: 上記の「不変」は params・velocity・
+//!   `step_count`・`sgd_used` を指し、直前の loss ハンドルの可読性は含まない。loss バッファは 1 本を
+//!   再利用し、再利用する step の開始時に世代を進めるため、事前検証を通った試行は、書き込み前の
+//!   `Unsupported` で失敗しても直前の `TrainStepLoss` を失効させうる（読むと stale エラー）
 //!
 //! # 失敗トークン（A08）
 //! 全部品を `_tracked` 版で呼び、store の `failure_token` へ登録する。loss を読んだ後に
@@ -217,14 +221,6 @@ struct ChainScratch {
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
-    /// 公開済みの前 step の loss バッファ。encode 中は一切書き込まない（新しい loss は
-    /// `reuse.loss`＝予備バッファへ書く）。書き込み前の失敗ではこれを返して直前の loss と
-    /// 世代を保全し、成功時は予備バッファへ降格する（#4363・§9 のストア不変契約）。
-    prior_loss: Option<DeviceBuffer<f32>>,
-    /// 初回 step（公開済み loss も予備もない）で先に確保しておく予備 loss バッファ。2 step 目から
-    /// 確保版の loss forward を呼ばないための準備で、成功時に `train_chain_loss_spare` へ入る
-    /// （#4363 §12。確保は初回 step に限る）。
-    primed_spare: Option<DeviceBuffer<f32>>,
     reuse: ReuseQueues,
     /// 部品ごとの `_into` 対応状況（encode 中に更新し、呼び出し側が store へ書き戻す）。
     caps: TrainChainCaps,
@@ -253,16 +249,8 @@ impl ChainScratch {
         }
     }
 
-    /// 書き込み前の失敗で、前 step の loss バッファを取り戻す。loss の forward は予備バッファへ
-    /// 書くため、`_into_tracked` が成功した後の backward 失敗でも上書きされていない（#4363・§9）。
-    fn take_prior_loss(&mut self) -> Option<DeviceBuffer<f32>> {
-        self.prior_loss.take()
-    }
-
     /// 未消費の再利用バッファを `hold` へ移す。
     fn drain_reuse_into_hold(&mut self) {
-        self.hold.extend(self.prior_loss.take());
-        self.hold.extend(self.primed_spare.take());
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
         self.hold.extend(r.dpred);
@@ -449,7 +437,7 @@ impl DeviceParamStore {
         // 共有する（二重に書かない）。CE の mean の分母は `m`（`m × C` ではない）。
         let scale = match loss_kind {
             ChainLoss::Mse => {
-                let n_last = y.shape().get(1).copied().unwrap_or(0);
+                let n_last = y.shape()[1];
                 mse_loss_scale(1.0, m * n_last, Reduction::Mean)
             }
             ChainLoss::CrossEntropy => cross_entropy_loss_scale(1.0, m, Reduction::Mean),
@@ -554,17 +542,13 @@ impl DeviceParamStore {
         };
 
         let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
-        // 公開済みの loss は encode 中に触らず `prior_loss` に退避し、新しい loss は予備バッファ
-        // （なければ新規確保）へ書く。成功時に入れ替えるので、勾配書き込み前の失敗でも直前の
-        // `TrainStepLoss` は読める（#4363 codex P1・§9）。
-        let prior_loss = self.train_chain_loss.take();
-        let spare_loss = self.train_chain_loss_spare.take();
-        let prev_generation = self.train_chain_generation;
-        if prior_loss.is_some() {
+        // loss バッファは 1 本を再利用する（main の契約。#4363 P5 記録）。再利用する step の開始時に
+        // 世代を進めるので、失敗しても直前の `TrainStepLoss` は失効しうる。
+        let reuse_loss = self.train_chain_loss.take();
+        if reuse_loss.is_some() {
             self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         }
-        let mut scratch = ChainScratch::with_reuse(reuse_bufs, spare_loss, self.train_chain_caps);
-        scratch.prior_loss = prior_loss;
+        let mut scratch = ChainScratch::with_reuse(reuse_bufs, reuse_loss, self.train_chain_caps);
         let encoded = self.encode_train_chain(
             ops,
             (x, y),
@@ -576,18 +560,6 @@ impl DeviceParamStore {
         self.train_chain_caps = scratch.caps;
         self.train_chain_grad = Some(grad);
         if let Err((e, written)) = encoded {
-            // 書き込み前の失敗は「ストア不変」の契約（§9）。直前の loss と世代を元へ戻す。
-            let unchanged = !written
-                && matches!(
-                    e,
-                    BackendError::Unsupported(_)
-                        | BackendError::DeviceContextCaptureInProgress { .. }
-                );
-            let prior_loss = if unchanged {
-                scratch.take_prior_loss()
-            } else {
-                None
-            };
             let (loss_opt, hold) = scratch.into_held();
             // 成功経路と同様、中間バッファは GPU 処理の完了まで store が保持する（loss も含む）。
             let mut keep = hold;
@@ -595,10 +567,12 @@ impl DeviceParamStore {
             self.train_chain_hold = keep;
             // 書き込み前の `Unsupported`・一時的な capture 衝突だけが「何も変わっていない」ことを
             // 保証できる。
-            if let Some(l) = prior_loss {
-                self.train_chain_loss = Some(l);
-                self.train_chain_generation = prev_generation;
-            }
+            let unchanged = !written
+                && matches!(
+                    e,
+                    BackendError::Unsupported(_)
+                        | BackendError::DeviceContextCaptureInProgress { .. }
+                );
             if !unchanged {
                 self.poisoned.store(true, Ordering::SeqCst);
             } else if velocity_is_new {
@@ -606,10 +580,8 @@ impl DeviceParamStore {
             }
             return Err(e);
         }
-        let demoted_loss = scratch.prior_loss.take().or(scratch.primed_spare.take());
         let (loss_opt, bufs, mut hold) = scratch.finish(key);
         let Some(loss) = loss_opt else {
-            hold.extend(demoted_loss);
             hold.extend(bufs.into_vec());
             self.train_chain_hold = hold;
             self.poisoned.store(true, Ordering::SeqCst);
@@ -638,7 +610,6 @@ impl DeviceParamStore {
             // `step()` と同じ: capture 競合は params 未変更の一過性エラーで poison しない。
             // encode 済みの GPU 処理が実行中でありうるため、中間バッファ・loss は解放せず退避する。
             hold.push(loss);
-            hold.extend(demoted_loss);
             hold.extend(bufs.into_vec());
             self.train_chain_hold = std::mem::take(&mut hold);
             if !matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
@@ -653,7 +624,6 @@ impl DeviceParamStore {
         self.sgd_used = true;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         self.train_chain_loss = Some(loss);
-        self.train_chain_loss_spare = demoted_loss;
         self.train_chain_host_loss = None;
         // 成功した step のバッファを次 step の再利用元として保持する。再利用できず捨てた分だけを
         // hold へ残す（解放は backend 側で deferred のため同期しない）。
@@ -733,19 +703,14 @@ impl DeviceParamStore {
         // loss バッファを書き換える step では、書き込み後の失敗で古いハンドルが新 step の途中値を
         // 読めないよう、先に世代を進める（既存チェーンの `reuse_loss` と同じ）。`Ok(None)` で従来の
         // チェーンへ進む場合は世代がもう一度進むが、古いハンドルの拒否は変わらず観測差は無い。
-        // launch 前に終わる試行（`Ok(None)`・衝突・内部の欠落）ではバッファが無傷なので、元の世代へ
-        // 戻す。戻さないと直前の `TrainStepLoss` が鮮度検査で拒否される（#4363 codex P1）。
-        let prev_generation = self.train_chain_generation;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         let (Some(bufs), Some(loss)) = (
             self.train_chain_bufs.as_mut(),
             self.train_chain_loss.as_mut(),
         ) else {
-            self.train_chain_generation = prev_generation;
             return Ok(false);
         };
         let Some(dpred) = bufs.dpred.as_mut() else {
-            self.train_chain_generation = prev_generation;
             return Ok(false);
         };
         let plan = TrainChainCapturePlan {
@@ -768,20 +733,8 @@ impl DeviceParamStore {
             sgd,
             token: &self.failure_token,
         };
-        let launched = match ops.train_chain_captured(plan) {
-            Ok(v) => v,
-            Err(e) => {
-                if matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
-                    self.train_chain_generation = prev_generation;
-                }
-                return Err(e);
-            }
-        };
-        match launched {
-            None => {
-                self.train_chain_generation = prev_generation;
-                Ok(false)
-            }
+        match ops.train_chain_captured(plan)? {
+            None => Ok(false),
             Some(_) => {
                 self.step_count += 1;
                 self.sgd_used = true;
@@ -1236,7 +1189,6 @@ impl DeviceParamStore {
             ChainLoss::Mse => (PART_MSE, PART_MSE_BWD),
             ChainLoss::CrossEntropy => (PART_CE, PART_CE_BWD),
         };
-        let had_spare = reuse_loss.is_some();
         let mut into_loss = |o: &mut DeviceBuffer<f32>| match loss_kind {
             ChainLoss::Mse => {
                 ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
@@ -1260,24 +1212,6 @@ impl DeviceParamStore {
             )
             .map_err(|e| (e, written))?,
         );
-        // 初回 step: 公開用と交互に使う予備を今のうちに確保する（`_into` 対応時のみ）。
-        // 2 step 目以降は予備が降格で回るため、確保版の loss forward は呼ばれない。
-        if !had_spare && scratch.prior_loss.is_none() && !scratch.caps.unsupported[loss_part] {
-            // 予備はスカラー（shape `[]`）の確保だけでよい。確保版の loss forward を走らせると MSE は
-            // 余計な縮約、CE は logits 全体の exp・縮約が重複する（#4363 codex P2）。
-            // 予備は最適化にすぎない。確保そのものの失敗（`DeviceAllocationFailed`。容量不足等で回復
-            // しうる）では予備なしで続行し、次 step は確保版の loss forward で動く（既存 MSE 経路に
-            // 追加の確保要件を持ち込んで poison しない。#4363 codex P1）。それ以外のエラー
-            // （デバイス障害等）は従来どおり伝播する。予備なしの step も成功すれば公開済み loss が
-            // 降格して予備になるため、以後の step では予備を得られる。
-            if let Some(mem) = ops.memory_ops() {
-                match mem.alloc_zeroed(&[]) {
-                    Ok(b) => scratch.primed_spare = Some(b),
-                    Err(BackendError::DeviceAllocationFailed(_)) => {}
-                    Err(e) => return Err((e, written)),
-                }
-            }
-        }
         let reuse_dpred = scratch.reuse.dpred.take();
         scratch.dpred = Some(
             produce_part(
@@ -1431,6 +1365,11 @@ impl DeviceParamStore {
 /// 呼ぶ。`DeviceParamStore` の inherent `pub fn` にせず、facade が再エクスポートしないモジュールの
 /// フリー関数にしている（`optim::resident_param_groups` と同じ前例。決定記録
 /// `docs/compat-gpu-fit-entry-decision.md` §17 項目 1）。
+///
+/// # 失敗時の loss ハンドル（MSE と同じ契約。P5 記録・決定記録 §9）
+/// 事前検証を通った試行は、失敗しても直前の loss ハンドルを失効させうる（読むと stale エラー）。
+/// 書き込み前の `Unsupported`・capture 衝突で poison せず、params・velocity・`step_count`・
+/// `sgd_used` が不変なことは維持する。
 pub fn train_step_device_chain_with_loss<'t>(
     store: &mut DeviceParamStore,
     tape: &'t Tape,
@@ -1543,8 +1482,6 @@ mod tests {
         sync: AtomicUsize,
         /// `MemoryOps::alloc_zeroed` の呼び出し回数。
         alloc: AtomicUsize,
-        /// スカラー（shape `[]`）の `alloc_zeroed` の挙動（`ALLOC_*`）。予備 loss の確保失敗を模擬する。
-        alloc_scalar_mode: AtomicUsize,
         /// `*_into_tracked` が成功した回数（部品の合計）。
         into_ok: AtomicUsize,
         /// `*_into_tracked` の呼び出し回数（`Unsupported` を返した分を含む）。
@@ -1570,12 +1507,6 @@ mod tests {
         /// 各 `sgd_step_device_tracked` 呼び出し時点の保持中スコープ数（1 でなければならない）。
         live_at_sgd: Mutex<Vec<usize>>,
     }
-
-    // スカラーの `alloc_zeroed` は既定（0）で成功する。
-    /// 次の 1 回だけ回復可能な確保失敗（`DeviceAllocationFailed`）。
-    const ALLOC_FAIL_ONCE: usize = 1;
-    /// 常にデバイス障害（回復不能。`DeviceUnavailable`）。
-    const ALLOC_DEVICE_FAULT: usize = 2;
 
     // スコープ取得は既定（0）で常に成功する。
     /// 最初の 1 回だけ capture 衝突（書き込み前）。
@@ -1628,10 +1559,6 @@ mod tests {
         SyncFails,
         /// CrossEntropy forward が `Unsupported`（どの書き込みよりも前。#4363）。
         CeUnsupported,
-        /// CrossEntropy forward は成功し、backward が `Unsupported`（勾配書き込み前。#4363 P1）。
-        CeBwdUnsupported,
-        /// CrossEntropy forward は成功し、backward が capture 衝突（勾配書き込み前。#4363 P1）。
-        CeBwdBusy,
     }
 
     struct Rec {
@@ -1666,16 +1593,6 @@ mod tests {
 
     impl Rec {
         /// 全 `_into` 部品の共通挙動（呼び出し回数を数え、設定に応じて成功・`Unsupported`・世代切れ）。
-        fn ce_bwd_fault(&self) -> Result<(), BackendError> {
-            match self.fault {
-                Fault::CeBwdUnsupported => Err(BackendError::Unsupported("mock ce bwd".into())),
-                Fault::CeBwdBusy => {
-                    Err(BackendError::DeviceContextCaptureInProgress { ordinal: 0 })
-                }
-                _ => Ok(()),
-            }
-        }
-
         fn run_into_part(&self, t: &DispatchFailureCell) -> Result<(), BackendError> {
             self.c.into_calls.fetch_add(1, Ordering::SeqCst);
             if !self.into_supported {
@@ -1705,18 +1622,6 @@ mod tests {
     impl MemoryOps for Rec {
         fn alloc_zeroed(&self, shape: &[usize]) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.alloc.fetch_add(1, Ordering::SeqCst);
-            if shape.is_empty() {
-                match self.c.alloc_scalar_mode.load(Ordering::SeqCst) {
-                    ALLOC_FAIL_ONCE => {
-                        self.c.alloc_scalar_mode.store(0, Ordering::SeqCst);
-                        return Err(BackendError::DeviceAllocationFailed("mock oom".into()));
-                    }
-                    ALLOC_DEVICE_FAULT => {
-                        return Err(BackendError::DeviceUnavailable("mock fault".into()));
-                    }
-                    _ => {}
-                }
-            }
             Ok(buf(shape, 0.0))
         }
         fn upload(&self, t: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
@@ -1892,22 +1797,16 @@ mod tests {
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.ce_bwd.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            self.ce_bwd_fault()?;
             Ok(buf(l.shape(), 1.0))
         }
         fn cross_entropy_loss_device_into_tracked(
             &self,
             _l: &DeviceBuffer<f32>,
             _t: &DeviceBuffer<f32>,
-            out: &mut DeviceBuffer<f32>,
+            _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
-            self.run_into_part(t)?;
-            // backward 失敗系のテスト用: 公開済み loss と異なる値を書き、上書きを検出可能にする。
-            if matches!(self.fault, Fault::CeBwdUnsupported | Fault::CeBwdBusy) {
-                *out = buf(&[], 7.0);
-            }
-            Ok(())
+            self.run_into_part(t)
         }
         fn cross_entropy_loss_backward_device_into_tracked(
             &self,
@@ -1917,7 +1816,6 @@ mod tests {
             _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
-            self.ce_bwd_fault()?;
             self.run_into_part(t)
         }
         fn gemm_fp32_strict_into_device_tracked(
@@ -1985,13 +1883,10 @@ mod tests {
             _p: &DeviceBuffer<f32>,
             _t: &DeviceBuffer<f32>,
             _r: MseReduction,
-            out: &mut DeviceBuffer<f32>,
+            _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
-            self.run_into_part(t)?;
-            // 確保版（`0.5`）と同じ値を書き、予備バッファ経由でも loss を読めるようにする。
-            *out = buf(&[], 0.5);
-            Ok(())
+            self.run_into_part(t)
         }
         fn mse_loss_backward_device_into_tracked(
             &self,
@@ -2443,7 +2338,6 @@ mod tests {
         assert_eq!(count(&c.forward), 3);
         // 能力判定は部品ごとに 1 回（MSE チェーンが使う 5 部品。CE の 2 部品は #4363 で別番号）。
         assert_eq!(count(&c.into_ok), 5);
-        // 予備 loss は初回 step で確保済み（#4363 §9・§12）。2 step 目から確保版の呼び出しは 0。
         let (fwd, mse, bwd, lhs, mask) = (
             count(&c.forward),
             count(&c.mse),
@@ -2453,8 +2347,8 @@ mod tests {
         );
         let (alloc, up, down) = (count(&c.alloc), count(&c.upload), count(&c.download));
         let into_before = count(&c.into_ok);
-        // 2〜4 step 目: 確保版の部品呼び出し 0・alloc_zeroed 0・upload／download 0。
-        for _ in 0..3 {
+        // 2・3 step 目（定常状態）: 確保版の部品呼び出し 0・alloc_zeroed 0・upload／download 0。
+        for _ in 0..2 {
             run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
         }
         assert_eq!(count(&c.forward), fwd);
@@ -2465,10 +2359,10 @@ mod tests {
         assert_eq!(count(&c.alloc), alloc);
         assert_eq!(count(&c.upload), up);
         assert_eq!(count(&c.download), down);
-        assert_eq!(count(&c.into_ok), into_before + 3 * INTO_PARTS_PER_STEP);
+        assert_eq!(count(&c.into_ok), into_before + 2 * INTO_PARTS_PER_STEP);
         // dW・SGD は従来どおり step ごとに 1 セット。L1 の d_input は計算しない（#3245）。
-        assert_eq!(count(&c.dw), 12);
-        assert_eq!(count(&c.sgd), 4);
+        assert_eq!(count(&c.dw), 9);
+        assert_eq!(count(&c.sgd), 3);
         // 古いハンドルは世代検査が拒否し、最新は読める。
         assert!(store.read_train_step_loss(&tape, &l1).is_err());
         let l4 = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
@@ -2527,7 +2421,6 @@ mod tests {
         run(&tape2, &mut store2, &ACTS, &cfg(0.0)).unwrap();
         // 初回は能力判定の `_into` が世代切れ（確定せず）、2 step 目も再利用に失敗して確保版へ進む。
         assert_eq!(count(&c2.forward), 6);
-        // loss の確保版は 2 step 分。予備はスカラー確保だけで loss forward を走らせない（#4363）。
         assert_eq!(count(&c2.mse), 2);
         assert_eq!(count(&c2.into_ok), 0);
         store2.check_not_poisoned().unwrap();
@@ -2988,68 +2881,27 @@ mod tests {
         assert_eq!(count(&c.cap_calls), 2, "CE は capture を試さない");
     }
 
-    /// capture 試行が launch 前に衝突で終わっても世代を進めたままにせず、直前の loss が読める（#4363 codex P1）。
+    /// main の契約（P5 記録）: 事前検証を通った CE 試行が書き込み前の `Unsupported` で失敗しても poison せず、
+    /// params 系の状態（velocity・`step_count`・`sgd_used`）は不変。直前の loss ハンドルの可読性は保証せず、
+    /// loss バッファの再利用 step が世代を進めるため stale エラーになる。次の step は成功する（MSE と同じ）。
     #[test]
-    fn capture_conflict_before_launch_keeps_previous_loss_readable() {
-        let (tape, mut store, c) = setup_with(Fault::None, true, false);
-        let (x, y) = io(&tape, &store);
-        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
-        let loss = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
-        let before = store.read_train_step_loss(&tape, &loss).unwrap();
-        let steps = store.step_count;
-        c.cap_mode.store(CAP_BUSY_ALWAYS, Ordering::SeqCst);
-        let r = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0));
-        assert!(
-            matches!(r, Err(BackendError::DeviceContextCaptureInProgress { .. })),
-            "{r:?}"
-        );
-        assert!(!store.poisoned.load(Ordering::SeqCst));
-        assert_eq!(store.step_count, steps);
-        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
-    }
-
-    #[test]
-    fn ce_unsupported_after_mse_success_keeps_previous_loss_readable() {
+    fn ce_unsupported_after_mse_success_invalidates_previous_loss_handle_only() {
         let (tape, mut store, _c) = setup(Fault::CeUnsupported);
-        let loss = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
-        let before = store.read_train_step_loss(&tape, &loss).unwrap();
+        let prev = run(&tape, &mut store, &ACTS, &cfg(0.9)).unwrap();
         let steps_before = store.step_count;
+        let velocity_before = store.velocity.is_some();
         let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
         let y = class_targets(&tape, &store, D_OUT).unwrap();
-        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0));
+        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.9));
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
         assert!(!store.poisoned.load(Ordering::SeqCst));
         assert_eq!(store.step_count, steps_before);
-        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
-    }
-
-    /// forward の `_into` が前回 loss の再利用バッファへ書いた後で backward が書き込み前に失敗しても、
-    /// 公開済みの前回 loss は読めたまま（ストア不変。#4363 codex P1・§9）。
-    fn ce_bwd_failure_after_forward_keeps_previous_loss_readable(fault: Fault) {
-        let (tape, mut store, _c) = setup_with(fault, true, false);
-        // MSE を 2 回成功させ、予備バッファ（前々 step の loss）を `_into` の書き込み先として用意する。
-        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
-        let loss = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
-        let before = store.read_train_step_loss(&tape, &loss).unwrap();
-        assert_eq!(before, 0.5);
-        let steps_before = store.step_count;
-        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
-        let y = class_targets(&tape, &store, D_OUT).unwrap();
-        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0));
-        assert!(r.is_err(), "{r:?}");
-        assert!(!store.poisoned.load(Ordering::SeqCst));
-        assert_eq!(store.step_count, steps_before);
-        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
-    }
-
-    #[test]
-    fn ce_bwd_unsupported_after_forward_keeps_previous_loss_readable() {
-        ce_bwd_failure_after_forward_keeps_previous_loss_readable(Fault::CeBwdUnsupported);
-    }
-
-    #[test]
-    fn ce_bwd_capture_busy_after_forward_keeps_previous_loss_readable() {
-        ce_bwd_failure_after_forward_keeps_previous_loss_readable(Fault::CeBwdBusy);
+        assert!(store.sgd_used);
+        assert_eq!(store.velocity.is_some(), velocity_before);
+        assert!(store.read_train_step_loss(&tape, &prev).is_err());
+        let next = run(&tape, &mut store, &ACTS, &cfg(0.9)).unwrap();
+        assert_eq!(store.step_count, steps_before + 1);
+        assert_eq!(store.read_train_step_loss(&tape, &next).unwrap(), 0.5);
     }
 
     #[test]
@@ -3101,68 +2953,6 @@ mod tests {
             Err(crate::AutodiffError::Shape(_))
         ));
         assert_eq!(count(&c.upload), before + 1);
-    }
-
-    /// 予備 loss の確保が回復可能に失敗しても poison せず、予備なしで続行する（#4363 codex P1）。
-    /// MSE・CE の両方で、予備なしの 2 step 目が確保版で成功し、3 step 目からは `_into` に戻る。
-    fn spare_alloc_failure_continues_without_spare(ce: bool) {
-        let (tape, mut store, c) = setup_with(Fault::None, true, false);
-        c.alloc_scalar_mode.store(ALLOC_FAIL_ONCE, Ordering::SeqCst);
-        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
-        let y = if ce {
-            class_targets(&tape, &store, D_OUT).unwrap()
-        } else {
-            store.upload_resident_input(&tape, &t(&[M, D_OUT])).unwrap()
-        };
-        let step = |store: &mut DeviceParamStore| {
-            if ce {
-                run_ce_with(&tape, store, &x, &y, &cfg(0.0))
-            } else {
-                run_with(&tape, store, &x, &y, &ACTS, &cfg(0.0))
-            }
-        };
-        let loss_fwd = |c: &Counters| if ce { count(&c.ce) } else { count(&c.mse) };
-        // 1 step 目: 予備の確保だけが失敗する。成功し、ストアは poison されない。
-        let l1 = step(&mut store).unwrap();
-        assert!(!store.poisoned.load(Ordering::SeqCst));
-        assert_eq!(store.read_train_step_loss(&tape, &l1).unwrap(), 0.5);
-        // 2 step 目: 予備がないので確保版の loss forward を使う（正しく成功する）。
-        let before = loss_fwd(&c);
-        let l2 = step(&mut store).unwrap();
-        assert_eq!(loss_fwd(&c), before + 1, "予備なしの step は確保版で動く");
-        assert_eq!(store.read_train_step_loss(&tape, &l2).unwrap(), 0.5);
-        assert!(store.read_train_step_loss(&tape, &l1).is_err());
-        // 3 step 目以降: 公開済み loss の降格で予備を得ており、確保版は呼ばれない。
-        let before = loss_fwd(&c);
-        let l3 = step(&mut store).unwrap();
-        let l4 = step(&mut store).unwrap();
-        assert_eq!(loss_fwd(&c), before, "以後の step は `_into` で回る");
-        assert_eq!(store.read_train_step_loss(&tape, &l4).unwrap(), 0.5);
-        assert!(store.read_train_step_loss(&tape, &l3).is_err());
-    }
-
-    #[test]
-    fn mse_spare_alloc_failure_continues_without_spare() {
-        spare_alloc_failure_continues_without_spare(false);
-    }
-
-    #[test]
-    fn ce_spare_alloc_failure_continues_without_spare() {
-        spare_alloc_failure_continues_without_spare(true);
-    }
-
-    /// 回復不能なデバイス障害は従来どおり伝播し、ストアを poison する。
-    #[test]
-    fn spare_alloc_device_fault_still_propagates_and_poisons() {
-        let (tape, mut store, c) = setup_with(Fault::None, true, false);
-        c.alloc_scalar_mode
-            .store(ALLOC_DEVICE_FAULT, Ordering::SeqCst);
-        let r = run(&tape, &mut store, &ACTS, &cfg(0.0));
-        assert!(
-            matches!(r, Err(BackendError::DeviceUnavailable(_))),
-            "{r:?}"
-        );
-        assert!(store.poisoned.load(Ordering::SeqCst));
     }
 
     /// target の rank・長さの不一致は、Tape（`Var::cross_entropy_loss`）と同じ
