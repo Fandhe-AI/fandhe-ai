@@ -105,7 +105,8 @@
 //!   を一切構築せず [`OnnxError::UnsupportedLayer`] で fail-closed に
 //!   拒否する（部分的に構築されたモデルを返さない）
 //! - graph input 名は常に `"input"`・output 名は常に `"output"`
-//!   （最終層の出力）。initializer 名は `{i}.weight`／`{i}.bias`
+//!   （最終層の出力。[`OnnxModel::input_names`]／[`OnnxModel::output_names`]
+//!   でも取得できる）。initializer 名は `{i}.weight`／`{i}.bias`
 //!   （`i` は層の位置。`Sequential::state_dict` と同じ命名規約）
 //! - 空の `Sequential`（層 0 個）は [`OnnxError::InvalidModel`] で拒否
 //!   される（`ExportError::EmptyModel` の写像）
@@ -366,8 +367,12 @@ impl OnnxModel {
         Ok(Self { graph })
     }
 
-    /// グラフを実行する。`feeds` はグラフ入力名 → 値の対応（未対応の
-    /// initializer 上書きを含む pre-IR-4 セマンティクス）。
+    /// グラフを実行する。`feeds` はグラフ入力名 → 値の対応。pre-IR-4
+    /// セマンティクスにより、同名の feed は initializer の値を置き換える
+    /// （[`OnnxModel::input_names`] に現れない initializer 名も任意の feed として
+    /// 指定できる）。必須の feed 名は
+    /// [`OnnxModel::input_names`]、戻り値のキーは [`OnnxModel::output_names`]
+    /// で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は
     /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／
@@ -416,6 +421,51 @@ impl OnnxModel {
             .into_iter()
             .map(|(k, v)| (k, interp_value_to_onnx(v)))
             .collect())
+    }
+
+    /// [`OnnxModel::run`] に**必ず渡す必要がある** feed 名を、グラフ入力の
+    /// 宣言順で返す（イシュー #4355・決定記録 `docs/facade-handson-usability-
+    /// decision.md` §11）。
+    ///
+    /// 返すのは `run` が必須とする入力だけ（initializer と同名のグラフ入力
+    /// 〈pre-IR-4 形式のモデルで、`run` が上書き可能な任意 feed として扱う
+    /// もの〉は含めない。判定は `run` の `MissingFeed` 検査と同じ
+    /// `Graph::required_inputs`〈onnx-interop 側の単一実装〉）。
+    /// [`OnnxModel::from_sequential`] のモデルでは `["input"]`。名前は decode
+    /// 時の文字列のままで正規化しない。shape／dtype は返さない（現状の
+    /// decode が名前しか保持しないため）。呼ばれたときだけ `Vec` を確保する。
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use fandhe_ai::Tensor;
+    /// use fandhe_ai::compat::Sequential;
+    /// use fandhe_ai::interop::onnx::{OnnxModel, OnnxValue};
+    ///
+    /// let seq = Sequential::new().add_linear(2, 3, 7).unwrap();
+    /// let model = OnnxModel::from_sequential(&seq).unwrap();
+    /// assert_eq!(model.input_names(), vec!["input"]);
+    /// assert_eq!(model.output_names(), vec!["output"]);
+    ///
+    /// let mut feeds = HashMap::new();
+    /// for name in model.input_names() {
+    ///     let x = Tensor::<f32>::new(vec![0.5, -0.5], &[1, 2]).unwrap();
+    ///     feeds.insert(name.to_string(), OnnxValue::F32(x));
+    /// }
+    /// let out = model.run(feeds).unwrap();
+    /// for name in model.output_names() {
+    ///     assert!(out.contains_key(name));
+    /// }
+    /// ```
+    pub fn input_names(&self) -> Vec<&str> {
+        self.graph.required_inputs().collect()
+    }
+
+    /// グラフ出力名を宣言順で返す（イシュー #4355）。[`OnnxModel::run`] の
+    /// 戻り値のキー集合と一致する。[`OnnxModel::from_sequential`] のモデル
+    /// では `["output"]`。shape／dtype は返さない。呼ばれたときだけ `Vec` を
+    /// 確保する。
+    pub fn output_names(&self) -> Vec<&str> {
+        self.graph.outputs.iter().map(String::as_str).collect()
     }
 
     /// 保持しているグラフを `.onnx`（protobuf）バイト列へ書き出す

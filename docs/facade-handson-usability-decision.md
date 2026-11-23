@@ -248,12 +248,12 @@
 | C | 全グラフ入力（initializer と同名のものを含む）を返す | 実装が単純 | pre-IR-4 のモデルで必須でない名前が混ざる。上書き可能な initializer の列挙が要るなら別メソッドにする（今回は足さない） |
 | D | 対象外（rustdoc に `from_sequential` の固定名を書くだけ） | 公開面が増えない | 外部 ONNX ファイルの名前を調べる手段が残らない |
 
-参考: ONNX Runtime も必須入力と上書き可能な initializer を分けている（未確認。#4355 で確認）。
+参考: ONNX Runtime も必須入力と上書き可能な initializer を分けている（#4355 では公式ドキュメントでの確認を行っておらず、未確認のまま。本決定は ORT の挙動に依存しない）。
 
 ### 11.3 推奨・意味・SemVer・`api_surface.rs`
 
 - 推奨: **案 A**。名前だけにし、shape／dtype は今回出さない。将来 B を別名で足しても破壊的にならない
-- 意味の契約: 返す順は宣言順で保証する。名前は decode 時のまま返す（正規化しない）。空の出力が許されるかは `build_graph` の検証に従う（未確認。#4355 で確認）。`bind_autograd`／`OnnxAutogradGraph` には適用しない
+- 意味の契約: 返す順は宣言順で保証する。名前は decode 時のまま返す（正規化しない）。空の出力が許されるかは `build_graph` の検証に従う（#4355 で確認: 出力 0 個のモデルは受理され、`output_names` は空の `Vec`。`tests/interop_onnx_io_names.rs` の t8 で固定）。`bind_autograd`／`OnnxAutogradGraph` には適用しない
 - SemVer: 追加のみ（inherent メソッド 2 本。フィールドと derive は不変）
 - `api_surface.rs`: `("fn", "input_names")`・`("fn", "output_names")` は `OnnxModel` の inherent impl の中だけで許可して承認範囲を 20 件から 22 件にし（別の型の impl やモジュール直下の同名 `pub fn` は拒否する負例テストを足す）、正例テスト `approved_onnx_surface_yields_no_offenses` の合成ソースと doc コメントの件数を更新する。新名が `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` と衝突しないことを確かめ、`fn(&OnnxModel) -> Vec<&str>` 型の関数ポインタでシグネチャをプローブする
 - rustdoc: #4345 の compat モジュールの流れの doc に、入出力名の取得を追記する（#4355 の受入基準）
@@ -294,6 +294,7 @@
 - `docs/README.md` は更新済み。`docs/compat-api-scope.md` §5 に公開形の記録を追加済み（承認済み・2026-11-22）。適用記録は各実装 issue が追記する。公開状態: 未公開
 - #4354 は記入済み（`docs/compat-api-scope.md` §5）。§10.1 の対応表と autodiff 側 rustdoc の案内先にずれはなかった。§10.1 で未実測としていた 2 点の実測結果（base `b559fd513`）: `fandhe_ai::DeviceParamStore` は `Send` でも `Sync` でもない（`Cell`／`RefCell` と `dyn BufferHandle` を含むため。案 A の判断材料としての記録で、auto trait の assert は足していない）。`cargo doc -p fandhe-ai --no-deps` の `struct.DeviceParamStore.html` に、再エクスポートが inline 表示され、型 doc の新しい節と各メソッドの注記が含まれることを確認した
 - #4354 の走査の契約（承認: PR #4438 の縮小方針の所有者承認、2026-11-23）: 別名は同一ファイルに直接書かれた `use` 別名（`use fandhe_ai_autodiff::Tape as X;`・波括弧の形・別名なしの import）まで検出し、その他（再インポート・モジュール別名・cfg で分かれた宣言・マクロ生成・ローカル項目など）は走査の契約の対象外でレビューで担保する。§10.3・§12.4 の文面は元の決定のまま
+- 適用記録（#4355）: 記入済み（`docs/compat-api-scope.md` §5・`docs/migration/0.16.0.md`）。スキャナは `OnnxModel` の inherent impl 限定の許可（22 件）を追加し、負例（別型の impl・モジュール直下・trait impl）を足した
 
 ### 12.8 ベンチと性能
 
