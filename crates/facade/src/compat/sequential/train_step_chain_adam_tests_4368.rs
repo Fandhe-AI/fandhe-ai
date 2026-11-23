@@ -778,27 +778,6 @@ fn import_requires_beta_pow_t_to_match_the_step_count_exactly() {
     }
 }
 
-/// 逐次再現の上限を超え、固定点も無い state は受理せず `InvalidArgument` で拒否する（上限の境界は
-/// `train_chain_optim.rs` の単体テストが小さい上限で固定する。ここでは 2^26 回を回さない）。
-#[test]
-fn import_rejects_a_step_count_beyond_the_verifiable_range_without_a_fixed_point() {
-    let dims = [6usize, 4, 2];
-    let model = build_mlp(&dims);
-    let tape = crate::tape();
-    let beta1 = 0.999_999_9f32;
-    let opt = ResidentChainOptimizer::Adam(AdamConfig {
-        beta1,
-        ..AdamConfig::default()
-    });
-    let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
-    // 2^26 を超える step_count。beta2 の pow_t は固定点（0 側）に達する値を与え、beta1 側だけで拒否させる。
-    let mut s = model.init_device_param_store(&tape).unwrap();
-    let st = with_counters(&base, (1u64 << 26) + 1, 0.5, replay_pow(0.999, 3_000_000));
-    let r = import_adam_state(&mut s, &tape.0, &opt, &st);
-    assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
-    assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
-}
-
 /// `beta1 = -0.0`（範囲検査を通る）の `pow_t` は符号が交互に変わる。ホストを実際に N step 回した
 /// `state_dict()` を奇数・偶数 step の両方で受理し、符号違いの state は拒否する。
 #[test]
@@ -1005,4 +984,121 @@ fn ce_specific_validation_applies_to_the_optimizer_entry() {
     assert!(v.is_err(), "CE ハンドルを MSE で使えない");
     validate_train_step_device_chain_with_optimizer(&store, &tape.0, &x.0, &ok_y, &steps, &opt, ce)
         .unwrap();
+}
+
+/// 状態種別ガードは beta／eps／weight_decay を bit 単位で比べる: `+0.0` と `-0.0` の切り替え
+/// （`==` では等しい）も、書き込み前に `InvalidArgument` で拒否する（チェーン・Tape 経路、Adam・AdamW）。
+#[test]
+fn signed_zero_hyperparameter_switch_is_rejected_before_any_write() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let x = host_tensor(1, &[4, 6]);
+    let y = host_tensor(2, &[4, 2]);
+    let cfg = |decoupled: bool, beta1: f32, wd: f32| {
+        if decoupled {
+            ResidentChainOptimizer::AdamW(AdamWConfig {
+                beta1,
+                weight_decay: wd,
+                ..AdamWConfig::default()
+            })
+        } else {
+            ResidentChainOptimizer::Adam(AdamConfig {
+                beta1,
+                weight_decay: wd,
+                ..AdamConfig::default()
+            })
+        }
+    };
+    for decoupled in [false, true] {
+        // (最初の設定, 切り替え後の設定)。beta1 の符号付きゼロと weight_decay の符号付きゼロ。
+        for (first, second) in [
+            (cfg(decoupled, 0.0, 0.0), cfg(decoupled, -0.0, 0.0)),
+            (cfg(decoupled, -0.0, 0.0), cfg(decoupled, 0.0, 0.0)),
+            (cfg(decoupled, 0.9, 0.0), cfg(decoupled, 0.9, -0.0)),
+        ] {
+            // チェーン経路。
+            let tape = crate::tape();
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let xr = tape.upload_resident(&store, &x).unwrap();
+            let yr = tape.upload_resident(&store, &y).unwrap();
+            chain_step(&model, &tape, &mut store, &xr, &yr, &first);
+            let before = tape.sync_device_param_store_to_host(&store).unwrap();
+            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+            let steps = model.build_device_chain_steps(&leaves).unwrap();
+            let r = train_step_device_chain_with_optimizer(
+                &mut store,
+                &tape.0,
+                &xr.0,
+                &yr.0,
+                &steps,
+                &second,
+                ResidentChainLoss::Mse,
+            );
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+            drop(steps);
+            drop(leaves);
+            let after = tape.sync_device_param_store_to_host(&store).unwrap();
+            for (a, b) in before.iter().zip(&after) {
+                assert_eq!(bits(a), bits(b), "拒否は書き込み前（params 不変）");
+            }
+
+            // Tape 経路。
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let run = |store: &mut DeviceParamStore, opt: &ResidentChainOptimizer| {
+                let t = crate::tape_for(Device::Cpu).unwrap();
+                let xv = t.var_no_grad(&x);
+                let yv = t.var_no_grad(&y);
+                let pred = model.forward_resident(&t, &xv, store).unwrap();
+                let loss = pred.mse_loss(&yv).unwrap();
+                let grads = t.backward_device_param_store(&loss, store).unwrap();
+                match opt {
+                    ResidentChainOptimizer::Adam(c) => {
+                        t.step_device_param_store_adam(store, &grads, c)
+                    }
+                    ResidentChainOptimizer::AdamW(c) => {
+                        t.step_device_param_store_adamw(store, &grads, c)
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            run(&mut store, &first).unwrap();
+            let r = run(&mut store, &second);
+            assert!(r.is_err(), "Tape 経路も ±0.0 の切り替えを拒否する");
+        }
+    }
+}
+
+/// 自経路（チェーン）で作った状態は、beta1／beta2 が個別に `±0.0` でも step 数によらず
+/// export → import → 再 export で bit 一致する（Adam・AdamW）。
+#[test]
+fn self_generated_state_round_trips_for_signed_zero_betas() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    for (b1, b2) in [(0.0f32, 0.999f32), (-0.0, 0.999), (0.9, -0.0), (-0.0, 0.0)] {
+        for decoupled in [false, true] {
+            let opt = if decoupled {
+                ResidentChainOptimizer::AdamW(AdamWConfig {
+                    beta1: b1,
+                    beta2: b2,
+                    ..AdamWConfig::default()
+                })
+            } else {
+                ResidentChainOptimizer::Adam(AdamConfig {
+                    beta1: b1,
+                    beta2: b2,
+                    ..AdamConfig::default()
+                })
+            };
+            for n in 1..=4usize {
+                let (_, _, state) = chain_train(&dims, 4, &vec![opt; n], (1, 2));
+                let mut s = model.init_device_param_store(&tape).unwrap();
+                import_adam_state(&mut s, &tape.0, &opt, &state).unwrap();
+                let back = export_adam_state(&s, &tape.0).unwrap().unwrap();
+                for (k, v) in &state {
+                    assert_eq!(bits(v), bits(&back[k]), "{k} b1={b1:?} b2={b2:?} n={n}");
+                }
+            }
+        }
+    }
 }

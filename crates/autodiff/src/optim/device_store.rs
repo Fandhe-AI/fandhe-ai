@@ -3170,10 +3170,12 @@ impl DeviceParamStore {
         }
         if let Some(state) = self.adam_state
             && (state.kind != hp.kind
-                || state.beta1 != hp.beta1
-                || state.beta2 != hp.beta2
-                || state.eps != hp.eps
-                || state.weight_decay != hp.weight_decay)
+                // bit 比較: `+0.0` と `-0.0` は `==` では等しいが `beta^t` の符号列が変わる
+                // （`beta == -0.0` の逐次積は符号が交互になる）ため設定変更として拒否する。
+                || state.beta1.to_bits() != hp.beta1.to_bits()
+                || state.beta2.to_bits() != hp.beta2.to_bits()
+                || state.eps.to_bits() != hp.eps.to_bits()
+                || state.weight_decay.to_bits() != hp.weight_decay.to_bits())
         {
             return Err(BackendError::InvalidArgument(format!(
                 "{who}: kind/beta1/beta2/eps/weight_decay changed mid-training; reconstruct the \

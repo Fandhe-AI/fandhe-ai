@@ -436,7 +436,9 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   `Unsupported`、SGD を使った store は `InvalidArgument`。**ホストへの持ち越しの呼び出し（#4376）は未実装**。
   取り込み時の外部入力の検証は、形状照合 → `beta*_pow_t` と `step_count` の整合（`step_count` 回の逐次積〈`pow_t *= beta as f64`〉を
   2^26 回を上限に再現した値との bit 単位の厳密一致。固定点〈アンダーフロー等〉に達したらその値と一致、`beta == ±0.0` は閉形式。固定点が無いまま
-  上限を超える state は受理せず `InvalidArgument`。許容誤差なし）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、確保・転送の前に済ませる。
+  上限を超える state は、上限時点の厳密値に残り r 回の乗算を掛けた**到達可能範囲**（f64 乗算の相対誤差上界 `(1±2^-53)^r`・二乗法の `beta^r`・
+  非正規数領域での下界 0・単調性による上界を導出して外向きに丸めたもの。許容誤差ではない。導出は `reachable_range` のコメント）に入る値だけ受理し、
+  範囲外は `InvalidArgument`。状態種別ガードの beta／eps／weight_decay は bit 比較で、`+0.0` と `-0.0` の切り替えも設定変更として書き込み前に拒否する）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、確保・転送の前に済ませる。
   NaN・`+inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約に合わせて受理する。
 - **損失の選択と CE の実測（CPU）**: 新入口 `train_step_device_chain_with_optimizer`／`validate_…` は損失 `ResidentChainLoss`（MSE／CrossEntropy mean）を引数に取る（既存の SGD 入口・CE 入口のシグネチャ・挙動は不変）。CE × Adam／AdamW／SGD を新入口経由で同一デバイス（CPU）の Tape 参照（`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）と比べ、**bit 一致が成立した**（外れなし。`cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact`。CUDA・Metal・ROCm は未実測で #4369）。
 - **失敗の境界（内部入口だけ）**: 新入口（`train_step_device_chain_with_optimizer`）は、勾配の書き込み後に部品（dW 以降・SGD 段・Adam 段）が
