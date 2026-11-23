@@ -4604,6 +4604,12 @@ pub trait BackendOps {
     /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
     /// トークンへ登録する。
     ///
+    /// # 空形状
+    /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
+    /// 対象外で、実装は書き込み前に [`BackendError::Unsupported`] を返す（MSE 部品の `_into` 版が空形状を
+    /// 確保版へ委ねるのとは違い、CE 部品は委ねる先がない。Tape 参照が空バッチに返す平均 loss `0.0` の
+    /// 再現は行わない）。チェーン入口も空バッチを `Unsupported` で拒否する。
+    ///
     /// # デフォルト実装
     /// 既定は [`BackendError::Unsupported`]（ホストへ黙示フォールバックしない。A08）。
     fn cross_entropy_loss_device_tracked(
@@ -4639,7 +4645,8 @@ pub trait BackendOps {
 
     /// [`Self::cross_entropy_loss_device_tracked`] と同じ計算を既存のスカラー出力 `out`
     /// （shape `[]`・numel 1）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`]
-    /// と同じ。空形状は `Unsupported`）。
+    /// と同じだが、空形状は確保版へ委ねず両入口とも対象外の `Unsupported`。
+    /// [`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
     fn cross_entropy_loss_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
@@ -4653,7 +4660,8 @@ pub trait BackendOps {
     }
 
     /// [`Self::cross_entropy_loss_backward_device_tracked`] と同じ計算を既存の出力 `out`
-    /// （`logits` と同じ shape）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`] と同じ）。
+    /// （`logits` と同じ shape）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`] と同じだが、
+    /// 空形状は確保版へ委ねず両入口とも対象外。[`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
     fn cross_entropy_loss_backward_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,

@@ -523,7 +523,10 @@ type CeInputs<'a> = (&'a [f32], usize, usize, &'a [f32]);
 /// `(logits の行優先スライス, m, C, 検証済みの添字スライス)` を返す。
 /// 添字は確保せず全件を先に検証し、呼び出し側が検証済みの値を `t as usize` で復号する。
 /// 添字は**復号前に**有限・整数・`0 <= t < C` を確かめる（REQ-8・A03）。書き込みより前に呼ぶ。
-/// 空形状（`m == 0` または `C == 0`）は確保経路・呼び出し側へ任せるため `Unsupported`。
+/// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版の**どちらの入口でも**対象外で、
+/// `Unsupported` を返す（MSE 部品は確保版が空形状を扱えるため `_into` 版だけが確保版へ委ねるが、
+/// CE 部品は確保版も本関数を通るので委ねる先がない。Tape 参照が空バッチに返す平均 loss `0.0` の
+/// 再現はスコープ外。チェーン入口 `train_step_device_chain*` も `m == 0` を `Unsupported` で拒否する）。
 fn ce_inputs<'a>(
     logits: &'a DeviceBuffer<f32>,
     targets: &'a DeviceBuffer<f32>,
@@ -543,7 +546,10 @@ fn ce_inputs<'a>(
         return Err(shape_mismatch(targets.shape(), &[m]));
     }
     if m == 0 || c == 0 {
-        return Err(unsupported_empty(ctx));
+        return Err(BackendError::Unsupported(format!(
+            "{ctx}: empty shape (m == 0 or C == 0) is out of scope for both the allocating and \
+             the _into entry points of CrossEntropy"
+        )));
     }
     let x = buffer_slice(logits)?;
     let t_raw = buffer_slice(targets)?;
@@ -802,11 +808,22 @@ mod ce_tests_4363 {
             cross_entropy_loss_device_core(&rank3, &t2, None),
             Err(BackendError::ShapeMismatch(_))
         ));
+        // 空形状（m == 0・C == 0）は確保版・`_into` 版の両方で対象外（確保版へは委ねない）。
         let empty = upload(vec![], &[0, 4]);
         let te = upload(vec![], &[0]);
-        assert!(matches!(
-            cross_entropy_loss_device_core(&empty, &te, None),
-            Err(BackendError::Unsupported(_))
-        ));
+        let no_cls = upload(vec![], &[2, 0]);
+        let t2z = upload(vec![0.0; 2], &[2]);
+        let mut s = upload(vec![9.0], &[]);
+        for (lg_e, tg_e) in [(&empty, &te), (&no_cls, &t2z)] {
+            for out in [None, Some(&mut s)] {
+                let r = cross_entropy_loss_device_core(lg_e, tg_e, out);
+                assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+            }
+            for out in [None, Some(&mut s)] {
+                let r = cross_entropy_loss_backward_device_core(lg_e, tg_e, 1.0, out);
+                assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+            }
+        }
+        assert_eq!(host(&s), vec![9.0]);
     }
 }

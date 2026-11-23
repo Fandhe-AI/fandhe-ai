@@ -1265,8 +1265,17 @@ impl DeviceParamStore {
         if !had_spare && scratch.prior_loss.is_none() && !scratch.caps.unsupported[loss_part] {
             // 予備はスカラー（shape `[]`）の確保だけでよい。確保版の loss forward を走らせると MSE は
             // 余計な縮約、CE は logits 全体の exp・縮約が重複する（#4363 codex P2）。
+            // 予備は最適化にすぎない。確保そのものの失敗（`DeviceAllocationFailed`。容量不足等で回復
+            // しうる）では予備なしで続行し、次 step は確保版の loss forward で動く（既存 MSE 経路に
+            // 追加の確保要件を持ち込んで poison しない。#4363 codex P1）。それ以外のエラー
+            // （デバイス障害等）は従来どおり伝播する。予備なしの step も成功すれば公開済み loss が
+            // 降格して予備になるため、以後の step では予備を得られる。
             if let Some(mem) = ops.memory_ops() {
-                scratch.primed_spare = Some(mem.alloc_zeroed(&[]).map_err(|e| (e, written))?);
+                match mem.alloc_zeroed(&[]) {
+                    Ok(b) => scratch.primed_spare = Some(b),
+                    Err(BackendError::DeviceAllocationFailed(_)) => {}
+                    Err(e) => return Err((e, written)),
+                }
             }
         }
         let reuse_dpred = scratch.reuse.dpred.take();
@@ -1441,8 +1450,9 @@ pub fn train_step_device_chain_with_loss<'t>(
 /// 事前検証が最終層の幅との一致を強制する。
 ///
 /// # 判定順（H2D より前にすべて済ませる）
-/// 1. rank 1（不一致は `Shape`）。続けて shape が `[batch]` と完全一致すること（不一致は `Shape`。
-///    E5 や転送より先に、既存の `Var::cross_entropy_loss` と同じ形状エラーで返す。§4 の優先順位）
+/// 1. shape が `[batch]` と完全一致すること（rank・長さの不一致はいずれも `require_same_shape` の
+///    `ShapeError::ShapeMismatch`。E5 や転送より先に、既存の `Var::cross_entropy_loss` と同じ形状
+///    エラーで返す。§4 の優先順位）
 /// 2. 既存のクラス範囲検証（`check_class_targets_in_range`。範囲外は E5 ではなく従来の
 ///    `InvalidArgument` のまま返す）
 /// 3. E5: 有効な添字が 2^24 を超えるとき（f32 で厳密に表せない）だけ
@@ -1458,22 +1468,9 @@ pub fn upload_class_targets(
     use crate::AutodiffError;
     store.check_not_poisoned()?;
     store.check_device(tape)?;
-    if targets.shape().len() != 1 {
-        return Err(AutodiffError::Shape(
-            fandhe_ai_tensor_core::ShapeError::RankMismatch {
-                expected: 1,
-                actual: targets.shape().len(),
-            },
-        ));
-    }
-    if targets.shape() != [batch] {
-        return Err(AutodiffError::Shape(
-            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                lhs: targets.shape().to_vec(),
-                rhs: vec![batch],
-            },
-        ));
-    }
+    // rank・長さの不一致は `Var::cross_entropy_loss` と同じく `require_same_shape` が返す
+    // `ShapeMismatch { lhs: targets, rhs: [batch] }` に揃える（rank 不一致も同じ型。§4・§9）。
+    fandhe_ai_tensor_core::require_same_shape(targets.shape(), &[batch])?;
     // 取り出しは 1 回だけ行い、範囲検証・E5 判定・符号化で使い回す（確保とコピーの二重化を避ける）。
     let values = crate::eval::dense_vec_i32(targets);
     crate::var::check_class_targets_in_range(&values, num_classes)?;
@@ -1546,6 +1543,8 @@ mod tests {
         sync: AtomicUsize,
         /// `MemoryOps::alloc_zeroed` の呼び出し回数。
         alloc: AtomicUsize,
+        /// スカラー（shape `[]`）の `alloc_zeroed` の挙動（`ALLOC_*`）。予備 loss の確保失敗を模擬する。
+        alloc_scalar_mode: AtomicUsize,
         /// `*_into_tracked` が成功した回数（部品の合計）。
         into_ok: AtomicUsize,
         /// `*_into_tracked` の呼び出し回数（`Unsupported` を返した分を含む）。
@@ -1571,6 +1570,12 @@ mod tests {
         /// 各 `sgd_step_device_tracked` 呼び出し時点の保持中スコープ数（1 でなければならない）。
         live_at_sgd: Mutex<Vec<usize>>,
     }
+
+    // スカラーの `alloc_zeroed` は既定（0）で成功する。
+    /// 次の 1 回だけ回復可能な確保失敗（`DeviceAllocationFailed`）。
+    const ALLOC_FAIL_ONCE: usize = 1;
+    /// 常にデバイス障害（回復不能。`DeviceUnavailable`）。
+    const ALLOC_DEVICE_FAULT: usize = 2;
 
     // スコープ取得は既定（0）で常に成功する。
     /// 最初の 1 回だけ capture 衝突（書き込み前）。
@@ -1700,6 +1705,18 @@ mod tests {
     impl MemoryOps for Rec {
         fn alloc_zeroed(&self, shape: &[usize]) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.alloc.fetch_add(1, Ordering::SeqCst);
+            if shape.is_empty() {
+                match self.c.alloc_scalar_mode.load(Ordering::SeqCst) {
+                    ALLOC_FAIL_ONCE => {
+                        self.c.alloc_scalar_mode.store(0, Ordering::SeqCst);
+                        return Err(BackendError::DeviceAllocationFailed("mock oom".into()));
+                    }
+                    ALLOC_DEVICE_FAULT => {
+                        return Err(BackendError::DeviceUnavailable("mock fault".into()));
+                    }
+                    _ => {}
+                }
+            }
             Ok(buf(shape, 0.0))
         }
         fn upload(&self, t: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
@@ -3084,5 +3101,110 @@ mod tests {
             Err(crate::AutodiffError::Shape(_))
         ));
         assert_eq!(count(&c.upload), before + 1);
+    }
+
+    /// 予備 loss の確保が回復可能に失敗しても poison せず、予備なしで続行する（#4363 codex P1）。
+    /// MSE・CE の両方で、予備なしの 2 step 目が確保版で成功し、3 step 目からは `_into` に戻る。
+    fn spare_alloc_failure_continues_without_spare(ce: bool) {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        c.alloc_scalar_mode.store(ALLOC_FAIL_ONCE, Ordering::SeqCst);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = if ce {
+            class_targets(&tape, &store, D_OUT).unwrap()
+        } else {
+            store.upload_resident_input(&tape, &t(&[M, D_OUT])).unwrap()
+        };
+        let step = |store: &mut DeviceParamStore| {
+            if ce {
+                run_ce_with(&tape, store, &x, &y, &cfg(0.0))
+            } else {
+                run_with(&tape, store, &x, &y, &ACTS, &cfg(0.0))
+            }
+        };
+        let loss_fwd = |c: &Counters| if ce { count(&c.ce) } else { count(&c.mse) };
+        // 1 step 目: 予備の確保だけが失敗する。成功し、ストアは poison されない。
+        let l1 = step(&mut store).unwrap();
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.read_train_step_loss(&tape, &l1).unwrap(), 0.5);
+        // 2 step 目: 予備がないので確保版の loss forward を使う（正しく成功する）。
+        let before = loss_fwd(&c);
+        let l2 = step(&mut store).unwrap();
+        assert_eq!(loss_fwd(&c), before + 1, "予備なしの step は確保版で動く");
+        assert_eq!(store.read_train_step_loss(&tape, &l2).unwrap(), 0.5);
+        assert!(store.read_train_step_loss(&tape, &l1).is_err());
+        // 3 step 目以降: 公開済み loss の降格で予備を得ており、確保版は呼ばれない。
+        let before = loss_fwd(&c);
+        let l3 = step(&mut store).unwrap();
+        let l4 = step(&mut store).unwrap();
+        assert_eq!(loss_fwd(&c), before, "以後の step は `_into` で回る");
+        assert_eq!(store.read_train_step_loss(&tape, &l4).unwrap(), 0.5);
+        assert!(store.read_train_step_loss(&tape, &l3).is_err());
+    }
+
+    #[test]
+    fn mse_spare_alloc_failure_continues_without_spare() {
+        spare_alloc_failure_continues_without_spare(false);
+    }
+
+    #[test]
+    fn ce_spare_alloc_failure_continues_without_spare() {
+        spare_alloc_failure_continues_without_spare(true);
+    }
+
+    /// 回復不能なデバイス障害は従来どおり伝播し、ストアを poison する。
+    #[test]
+    fn spare_alloc_device_fault_still_propagates_and_poisons() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        c.alloc_scalar_mode
+            .store(ALLOC_DEVICE_FAULT, Ordering::SeqCst);
+        let r = run(&tape, &mut store, &ACTS, &cfg(0.0));
+        assert!(
+            matches!(r, Err(BackendError::DeviceUnavailable(_))),
+            "{r:?}"
+        );
+        assert!(store.poisoned.load(Ordering::SeqCst));
+    }
+
+    /// target の rank・長さの不一致は、Tape（`Var::cross_entropy_loss`）と同じ
+    /// `ShapeError::ShapeMismatch`（値も同じ）を、クラス範囲検証・E5・H2D より先に返す（#4363 codex P1）。
+    #[test]
+    fn upload_class_targets_shape_errors_equal_the_tape_reference() {
+        use crate::AutodiffError;
+        let (tape, store, c) = setup(Fault::None);
+        let before = count(&c.upload);
+        let reference = Tape::new();
+        let classes = (1 << 24) + 2;
+        // いずれも範囲外・E5 級の値を含め、形状エラーが先に返ることを確かめる。
+        let cases: [(Vec<i32>, Vec<usize>); 3] = [
+            (vec![-1, (1 << 24) + 1], vec![1, 2]),
+            (vec![0, 1], vec![2, 1]),
+            (vec![0, (1 << 24) + 1], vec![2]),
+        ];
+        for (vals, shape) in cases {
+            let tg = Tensor::<i32>::new(vals, &shape).unwrap();
+            let got = upload_class_targets(&store, &tape, &tg, classes, 3).unwrap_err();
+            let logits = reference.var(&Tensor::new(vec![0.0; 3 * 2], &[3, 2]).unwrap());
+            let want = logits
+                .cross_entropy_loss(&tg, 1, crate::var::Reduction::Mean)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(matches!(got, AutodiffError::Shape(_)), "{got:?}");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        }
+        assert_eq!(count(&c.upload), before, "形状エラーでは H2D しない");
+    }
+
+    /// 空バッチ（m == 0）の CE はチェーン入口で `Unsupported`（CPU 部品も両入口で対象外。
+    /// 契約は `BackendOps::cross_entropy_loss_device_tracked` の「空形状」節）。encode せず poison もしない。
+    #[test]
+    fn ce_empty_batch_is_unsupported_at_the_chain_entry_without_encode() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let x0 = store.upload_resident_input(&tape, &t(&[0, D_IN])).unwrap();
+        let tg = Tensor::<i32>::new(vec![], &[0]).unwrap();
+        let y0 = upload_class_targets(&store, &tape, &tg, D_OUT, 0).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x0, &y0, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_eq!(count(&c.forward), 0);
+        store.check_not_poisoned().unwrap();
     }
 }
