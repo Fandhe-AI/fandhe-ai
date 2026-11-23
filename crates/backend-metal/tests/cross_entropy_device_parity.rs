@@ -254,6 +254,21 @@ fn large_finite_scale_keeps_denormal_intermediates() {
     }
 }
 
+/// 指数は正規数（exp(-80) ≈ 1.8e-35）だが、`sum` が大きく `e / sum` だけが非正規化数になる行
+/// （2048 個の 0.0 + 非目標 -80.0）へ大きな有限 `scale` を掛けるケース。CPU 勾配は ≈ 0.88。
+/// tolerance は緩めない。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn large_finite_scale_keeps_denormal_quotient_with_large_sum() {
+    let _g = serialize();
+    let mut row = vec![0.0f32; 2048];
+    row.push(-80.0);
+    let c = row.len();
+    for scale in [1e38f32, -1e38, 1e30, 3.0e38] {
+        assert_batch_matches_cpu("denormal-quotient", &row, &[0.0], 1, c, scale);
+    }
+}
+
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn invalid_targets_register_failure_on_token_and_write_nan() {

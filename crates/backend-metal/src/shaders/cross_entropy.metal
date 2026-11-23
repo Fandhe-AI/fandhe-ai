@@ -179,7 +179,10 @@ kernel void ce_backward_f32(
     float pow2_m64 = as_type<float>(0x1F800000u);  // 2^-64
     for (uint j = 0u; j < c; ++j) {
         float xj = logits[base + (ulong)j] - mx;
-        if (j != t && xj < -80.0f) {
+        // 退避条件は「指数自体が非正規化域に近い（x < -80）」または「指数は正規数でも `sum` で割った商が
+        // 非正規化域に入りうる（e < sum * 1e-30）」。後者は `sum` が大きい行（例 2048 個の 0 と -80）で効く。
+        // 退避経路は x <= 0 なら常に安全（exp(x + 64 ln2) <= e^44.4）。NaN は比較が偽で通常経路へ。
+        if (j != t && (xj < -80.0f || dlogits[base + (ulong)j] < sum * 1.0e-30f)) {
             float q = exp(xj + shift_ln2_64) / sum;
             dlogits[base + (ulong)j] = (q * scale) * pow2_m64;
         } else {
