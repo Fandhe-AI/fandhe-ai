@@ -2339,6 +2339,8 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
                 if impl_scoped_approved {
                     let compact: String =
                         signature.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    // 引数列末尾の任意カンマ（`(&self,)`）は rustfmt 非適用でも合法のため正規化する。
+                    let compact = compact.replacen("(&self,)", "(&self)", 1);
                     if compact != format!("pubfn{name}(&self)->Vec<&str>") {
                         offenses.push(format!(
                             "line {}: `pub fn {name}` のシグネチャが承認形 \
@@ -2465,6 +2467,13 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
             "承認形と異なるシグネチャが検出されなかった: {sig}"
         );
     }
+    // 引数列末尾の任意カンマ付き宣言も承認形として扱う。
+    let trailing_comma = "impl OnnxModel {\n    pub fn input_names(&self,) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self,) -> Vec<&str> { unimplemented!() }\n}\n";
+    let offenses = scan_unapproved_onnx_pub_items(trailing_comma);
+    assert!(
+        offenses.is_empty(),
+        "引数末尾カンマ付きの承認済みシグネチャが拒否された: {offenses:?}"
+    );
     // 別モジュールの同名型は拒否側に倒れる。
     let other_mod = "impl crate::other::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
     assert!(
