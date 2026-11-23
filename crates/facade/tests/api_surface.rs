@@ -348,10 +348,15 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// 検出する形:
 /// - パス直書き `fandhe_ai_autodiff::Tape`／`fandhe_ai_autodiff::tape::Tape`（`::` の前後の
 ///   空白・改行を許す）
-/// - 同ファイルの `use`（複数行の波括弧 import・`as` 別名を含む）で導入された別名・素の `Tape`
-/// - 同ファイルの `type X = <上記>;` で作った別名
+/// - 同ファイルの `use`（複数行の波括弧 import・`as` 別名・`use ad::Tape as Raw;` のような
+///   別名モジュール経由を含む。宣言順に依存しない）で導入された別名・素の `Tape`
+/// - 同ファイルの `type X = <上記>;` で作った別名（ジェネリック既定値 `type X<T = <上記>> = ..;`
+///   も含む）
 ///
-/// 検出しない形（検出範囲の契約。過剰な保証はしない）: crate 名の別名（`extern crate ... as`・
+/// 検出しない形（検出範囲の契約。過剰な保証はしない）: ジェネリック宣言した名前で別名を
+/// 覆い隠すもの（`fn f<Raw>(v: Raw)`）／`crate::`・ファイルルートからの `super::` で始まる
+/// パス（ファイル単位の走査ではファイルのルートが crate ルートとは限らない。サブモジュールの
+/// ファイルの `crate::Tape` は facade の公開型）／crate 名の別名（`extern crate ... as`・
 /// `Cargo.toml` の rename。依存の形状は別のガードが固定する）／マクロ展開で生成された
 /// シグネチャ／ファイルをまたぐ `pub(crate) use` 経由の別名／`pub trait` のメソッド宣言／
 /// 再エクスポート型の autodiff 側メソッド。可視性がちょうど `pub` のもの（`pub(crate)`・
@@ -520,6 +525,9 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         }
     }
 
+    // use 葉を先に集め、`use ad::Tape as Raw;` のように別名モジュール経由の葉も解決できるよう、
+    // 新しい別名が増えなくなるまで繰り返す（宣言順に依存しない）。
+    let mut use_leaves: Vec<(usize, Vec<String>, Option<String>)> = Vec::new();
     for k in 0..toks.len() {
         if t(k) == "use" {
             let mut leaves = Vec::new();
@@ -528,25 +536,61 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 pos += 1;
             }
             parse_use(&toks, &mut pos, &[], &mut leaves);
+            let sc = scope_of.get(k).copied().unwrap_or(0);
             for (path, alias) in leaves {
-                let p: Vec<&str> = path.iter().map(String::as_str).collect();
-                let sc = scope_of.get(k).copied().unwrap_or(0);
-                if p == ["fandhe_ai_autodiff"] {
-                    if let Some(a) = alias.clone() {
-                        raw_mods.push((sc, a, 2));
+                use_leaves.push((sc, path, alias));
+            }
+        }
+    }
+    loop {
+        let before = (raw_mods.len(), aliases.len());
+        for (sc, path, alias) in &use_leaves {
+            let sc = *sc;
+            // 先頭セグメントが内部 autodiff モジュールの別名なら元のパスへ展開する。
+            let mut full: Vec<String> = path.clone();
+            if let Some(first) = path.first() {
+                let mut s2 = sc;
+                loop {
+                    if let Some((_, _, kind)) =
+                        raw_mods.iter().find(|(s, n, _)| *s == s2 && n == first)
+                    {
+                        let mut v = vec!["fandhe_ai_autodiff".to_string()];
+                        if *kind == 1 {
+                            v.push("tape".to_string());
+                        }
+                        v.extend(path[1..].iter().cloned());
+                        full = v;
+                        break;
                     }
-                } else if p == ["fandhe_ai_autodiff", "tape"] {
-                    raw_mods.push((sc, alias.clone().unwrap_or_else(|| "tape".to_string()), 1));
-                }
-                if p == ["fandhe_ai_autodiff", "Tape"]
-                    || p == ["fandhe_ai_autodiff", "tape", "Tape"]
-                {
-                    aliases.push((
-                        scope_of.get(k).copied().unwrap_or(0),
-                        alias.unwrap_or_else(|| "Tape".to_string()),
-                    ));
+                    if is_mod[s2] {
+                        break;
+                    }
+                    s2 = parent_of[s2];
                 }
             }
+            let p: Vec<&str> = full.iter().map(String::as_str).collect();
+            if p == ["fandhe_ai_autodiff"] {
+                if let Some(a) = alias.clone() {
+                    let e = (sc, a, 2u8);
+                    if !raw_mods.contains(&e) {
+                        raw_mods.push(e);
+                    }
+                }
+            } else if p == ["fandhe_ai_autodiff", "tape"] {
+                let e = (sc, alias.clone().unwrap_or_else(|| "tape".to_string()), 1u8);
+                if !raw_mods.contains(&e) {
+                    raw_mods.push(e);
+                }
+            }
+            if p == ["fandhe_ai_autodiff", "Tape"] || p == ["fandhe_ai_autodiff", "tape", "Tape"] {
+                let e = (sc, alias.clone().unwrap_or_else(|| "Tape".to_string()));
+                if !aliases.contains(&e) {
+                    aliases.push(e);
+                }
+            }
+        }
+        if (raw_mods.len(), aliases.len()) == before {
+            break;
         }
     }
 
@@ -583,8 +627,17 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         let last = segs[segs.len() - 1];
         let mut cur = match segs[0] {
             "self" => mod_of(sc),
-            "super" => parent_mod(mod_of(sc)),
-            "crate" => 0,
+            // ファイル単位の走査ではファイルのルートが crate ルートとは限らない
+            // （サブモジュールのファイルでは `crate::Tape` は facade の公開型）。
+            // `crate::`・ファイルルートからの `super::` は解決せず検出対象外にする。
+            "super" => {
+                let m = mod_of(sc);
+                if m == 0 {
+                    return false;
+                }
+                parent_mod(m)
+            }
+            "crate" => return false,
             first => {
                 let mut s2 = sc;
                 loop {
@@ -612,6 +665,9 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         };
         for seg in &segs[1..segs.len() - 1] {
             cur = if *seg == "super" {
+                if cur == 0 {
+                    return false;
+                }
                 parent_mod(cur)
             } else {
                 match mod_named(cur, seg) {
@@ -623,25 +679,81 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         has_exact(cur, last, aliases)
     };
     // 型参照位置の内部 `Tape` 言及を探す。ライフタイム名（`'Raw`）・束縛名（`Raw: ..`）は除く。
-    let mentions_raw = |from: usize, to: usize, aliases: &[(usize, String)]| -> Option<usize> {
-        let mut k = from;
-        while k < to {
-            if raw_path_len(k).is_some() {
-                return Some(k);
-            }
-            let ident = is_ident_start(t(k).chars().next().unwrap_or(' '));
-            if ident && t(k.wrapping_sub(1)) != "::" && t(k.wrapping_sub(1)) != "'" {
-                let mut p = k + 1;
-                while t(p) == "::" && is_ident_start(t(p + 1).chars().next().unwrap_or(' ')) {
-                    p += 2;
-                }
-                if t(p) != ":" && resolves(k, aliases) {
+    let mentions_raw =
+        |from: usize, to: usize, aliases: &[(usize, String)], shadow: &[String]| -> Option<usize> {
+            let mut k = from;
+            while k < to {
+                if raw_path_len(k).is_some() {
                     return Some(k);
                 }
+                let ident = is_ident_start(t(k).chars().next().unwrap_or(' '));
+                if ident
+                    && t(k.wrapping_sub(1)) != "::"
+                    && t(k.wrapping_sub(1)) != "'"
+                    && !shadow.iter().any(|s| s == t(k))
+                {
+                    let mut p = k + 1;
+                    while t(p) == "::" && is_ident_start(t(p + 1).chars().next().unwrap_or(' ')) {
+                        p += 2;
+                    }
+                    if t(p) != ":" && resolves(k, aliases) {
+                        return Some(k);
+                    }
+                }
+                k += 1;
             }
-            k += 1;
+            None
+        };
+    // `from` が `<` のとき、ジェネリック宣言（`<'a, T, const N: usize, ..>`）が導入する型・定数
+    // パラメータ名を返す。宣言した名前は別名を覆い隠す（`fn f<Raw>(v: Raw)` の `Raw` は別名ではない）。
+    let generic_names = |from: usize| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if t(from) != "<" {
+            return out;
         }
-        None
+        let (mut angle, mut paren) = (0i32, 0i32);
+        let mut e = from;
+        while e < toks.len() {
+            match t(e) {
+                "(" => paren += 1,
+                ")" => paren -= 1,
+                "<" => angle += 1,
+                ">" if t(e - 1) != "-" => {
+                    angle -= 1;
+                    if angle <= 0 {
+                        break;
+                    }
+                }
+                "{" => {
+                    // const 式ブロック（`{ 1 << 2 }`）は丸ごと読み飛ばす。
+                    let mut d = 0i32;
+                    while e < toks.len() {
+                        match t(e) {
+                            "{" => d += 1,
+                            "}" => d -= 1,
+                            _ => {}
+                        }
+                        e += 1;
+                        if d <= 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if angle == 1 && paren == 0 && (t(e) == "<" || t(e) == ",") {
+                let mut n = e + 1;
+                if t(n) == "const" {
+                    n += 1;
+                }
+                if is_ident_start(t(n).chars().next().unwrap_or(' ')) && t(n - 1) != "'" {
+                    out.push(t(n).to_string());
+                }
+            }
+            e += 1;
+        }
+        out
     };
     // `type` の `=`（山括弧の外側。`type A<T = u8> = ..` の既定値を避ける）を探す。
     let find_eq = |from: usize| -> Option<usize> {
@@ -652,6 +764,22 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 "<" => angle += 1,
                 ">" if t(e.wrapping_sub(1)) != "-" => angle -= 1,
                 "=" if angle <= 0 => return Some(e),
+                "{" if angle > 0 => {
+                    // ジェネリック内の const 式ブロック（`{ 1 << 2 }`）は丸ごと読み飛ばす。
+                    let mut d = 0i32;
+                    while e < toks.len() {
+                        match t(e) {
+                            "{" => d += 1,
+                            "}" => d -= 1,
+                            _ => {}
+                        }
+                        e += 1;
+                        if d <= 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 ";" | "{" if angle <= 0 => return None,
                 _ => {}
             }
@@ -686,7 +814,11 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                 let Some(eq) = find_eq(k + 2) else { continue };
                 let end = stmt_end(eq);
                 let entry = (scope_of.get(k).copied().unwrap_or(0), t(k + 1).to_string());
-                if !aliases.contains(&entry) && mentions_raw(eq, end, &aliases).is_some() {
+                // ジェネリック既定値（`type Maybe<T = Tape> = ..`）も走査範囲に含める。
+                let shadow = generic_names(k + 2);
+                if !aliases.contains(&entry)
+                    && mentions_raw(k + 2, end, &aliases, &shadow).is_some()
+                {
                     aliases.push(entry);
                 }
             }
@@ -735,6 +867,23 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                         len_expr = None;
                     }
                     match t(end) {
+                        "{" if paren > 0 || bracket > 0 || angle > 0 => {
+                            // 括弧・山括弧内の const 式ブロック（`{ 1 << 2 }`）は丸ごと
+                            // 読み飛ばし、`<<` を山括弧の深さに数えない。
+                            let mut d = 0i32;
+                            while end < toks.len() {
+                                match t(end) {
+                                    "{" => d += 1,
+                                    "}" => d -= 1,
+                                    _ => {}
+                                }
+                                end += 1;
+                                if d <= 0 {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         "(" => paren += 1,
                         ")" => paren -= 1,
                         "[" => bracket += 1,
@@ -747,15 +896,16 @@ fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
                     }
                     end += 1;
                 }
-                (j, end)
+                (j + 2, end)
             }
             "type" => {
                 let Some(eq) = find_eq(j + 2) else { continue };
-                (eq, stmt_end(eq))
+                (j + 2, stmt_end(eq))
             }
             _ => continue,
         };
-        if let Some(hit) = mentions_raw(from, to, &aliases) {
+        let shadow = generic_names(j + 2);
+        if let Some(hit) = mentions_raw(from, to, &aliases, &shadow) {
             let excerpt: String = toks[j..to.min(j + 40)]
                 .iter()
                 .map(|x| x.0.as_str())
@@ -906,6 +1056,34 @@ fn raw_autodiff_tape_signature_scanner_flags_leaks() {
             "pub fn f(t: &fandhe_ai_autodiff::r#Tape) {}",
         ),
         (
+            "use-via-module-alias-then-alias",
+            "use fandhe_ai_autodiff as ad;\nuse ad::Tape as Raw;\npub fn f(t: &Raw) {}",
+        ),
+        (
+            "use-via-module-alias-declared-after",
+            "use ad::Tape as Raw;\nuse fandhe_ai_autodiff as ad;\npub fn f(t: &Raw) {}",
+        ),
+        (
+            "use-via-tape-module-alias",
+            "use fandhe_ai_autodiff::tape as ad;\nuse ad::Tape;\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "pub-type-generic-default",
+            "pub type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;",
+        ),
+        (
+            "private-type-generic-default-alias",
+            "type Maybe<T = fandhe_ai_autodiff::Tape> = Option<T>;\npub fn f(t: Maybe) {}",
+        ),
+        (
+            "shift-in-const-generic-before-tape",
+            "pub fn f<const N: usize = { 1 << 2 }>(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "shadow-restored-after-fn",
+            "use fandhe_ai_autodiff::Tape as Raw;\npub fn g<Raw>(v: Raw) {}\npub fn f(t: &Raw) {}",
+        ),
+        (
             "raw-identifier-import",
             "use fandhe_ai_autodiff::r#Tape as r#Raw;\npub fn f(t: &Raw) {}",
         ),
@@ -1002,6 +1180,34 @@ fn raw_autodiff_tape_signature_scanner_ignores_non_leaks() {
         (
             "array-type-alias-then-unrelated",
             "pub type Pair<'a> = ([u8; 1], &'a u8);\nfn g(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "generic-param-shadows-alias",
+            "use fandhe_ai_autodiff::Tape as Raw;\npub fn identity<Raw>(v: Raw) -> Raw { v }",
+        ),
+        (
+            "const-generic-param-shadows-alias",
+            "type N = fandhe_ai_autodiff::Tape;\npub fn f<const N: usize>(x: [u8; N]) {}",
+        ),
+        (
+            "type-alias-generic-shadows-alias",
+            "use fandhe_ai_autodiff::Tape as Raw;\npub type Id<Raw> = Raw;",
+        ),
+        (
+            "shift-in-const-generic-then-private-fn",
+            "pub fn f<const N: usize = { 1 << 2 }>(x: u8) { let _ = 1 << 2; }\nfn g(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "shift-in-const-generic-body-only-type",
+            "pub fn f<const N: usize = { 1 << 2 }>(x: u8) { let _t: Option<&fandhe_ai_autodiff::Tape> = None; }",
+        ),
+        (
+            "crate-path-in-submodule-file",
+            "use fandhe_ai_autodiff::Tape;\npub fn f(t: &crate::Tape) {}",
+        ),
+        (
+            "file-root-super-path",
+            "use fandhe_ai_autodiff::Tape;\npub fn f(t: &super::Tape) {}",
         ),
         (
             "unrelated-module-alias",
