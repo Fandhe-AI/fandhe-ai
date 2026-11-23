@@ -1995,16 +1995,43 @@ fn facade_sources_reference_onnx_interop_only_in_interop_module() {
 /// 「`OnnxModel` の inherent impl の中だけで許可」を機構的に判定するための補助）。
 /// 呼び出し側は完全一致（`implOnnxModel`）を要求するため、ジェネリクス付き・
 /// trait impl（`for` を含む）・別型のヘッダはすべて拒否側に倒れる。
+fn strip_leading_outer_attrs(header: &str) -> String {
+    let mut rest = header;
+    while let Some(after) = rest.strip_prefix("#[") {
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match end {
+            Some(e) => rest = &after[e..],
+            None => break,
+        }
+    }
+    rest.to_string()
+}
+
 fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut boundary = 0usize;
     for (idx, &c) in cleaned.iter().enumerate().take(pos) {
         match c {
             '{' => {
-                let header: String = cleaned[boundary..idx]
+                let raw: String = cleaned[boundary..idx]
                     .iter()
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
+                let header = strip_leading_outer_attrs(&raw);
                 stack.push(if header.starts_with("impl") {
                     Some(header)
                 } else {
@@ -2332,6 +2359,13 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "承認形（OnnxModel inherent impl 内）でオフェンスが検出された: {offenses:?}"
+    );
+    // 外部属性付きの inherent impl（`#[allow(dead_code)]` 等）も承認形として扱う。
+    let attributed = "#[allow(dead_code)]\n#[cfg(all(unix, not(miri)))]\nimpl OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    let offenses = scan_unapproved_onnx_pub_items(attributed);
+    assert!(
+        offenses.is_empty(),
+        "外部属性付き OnnxModel inherent impl でオフェンスが検出された: {offenses:?}"
     );
 }
 

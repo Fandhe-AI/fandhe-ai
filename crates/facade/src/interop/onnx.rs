@@ -367,8 +367,10 @@ impl OnnxModel {
         Ok(Self { graph })
     }
 
-    /// グラフを実行する。`feeds` はグラフ入力名 → 値の対応（未対応の
-    /// initializer 上書きを含む pre-IR-4 セマンティクス）。必須の feed 名は
+    /// グラフを実行する。`feeds` はグラフ入力名 → 値の対応。pre-IR-4
+    /// セマンティクスにより、同名の feed は initializer の値を置き換える
+    /// （[`OnnxModel::input_names`] に現れない initializer 名も任意の feed として
+    /// 指定できる）。必須の feed 名は
     /// [`OnnxModel::input_names`]、戻り値のキーは [`OnnxModel::output_names`]
     /// で取得できる。
     ///
