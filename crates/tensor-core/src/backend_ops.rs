@@ -4602,7 +4602,11 @@ pub trait BackendOps {
     /// # 境界検査（REQ-8・OWASP A03）
     /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
     /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
-    /// トークンへ登録する。
+    /// トークンへ登録する（Metal。#4365）。**CUDA（#4364）は `token` を使わない**（ストリーム順序契約。
+    /// 設計 `docs/train-step-resident-parts-design.md` §5）: 正規経路は `upload_class_targets` のホスト検証と
+    /// チェーンの事前検証（C = 最終層の幅）が止める。カーネル内検査は多層防御で、違反時は範囲外アクセスを
+    /// せず forward の loss（backward は該当行の全要素）を NaN にし、黙って有効値を返さない。起動エラーは
+    /// 次の同期点の poison／世代検査で観測される。
     ///
     /// # 空形状
     /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも

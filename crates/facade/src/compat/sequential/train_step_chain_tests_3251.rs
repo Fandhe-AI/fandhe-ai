@@ -648,14 +648,14 @@ mod metal {
 /// CUDA 実機（GB10）。部品の `_into_tracked` 版が再利用バッファへ書く経路（2 step 目以降）が、
 /// 確保版と同じ bit を出す（Tape 経路と一致する）ことを確かめる（イシュー #3252）。
 #[cfg(unix)]
-mod cuda {
+pub(crate) mod cuda {
     use super::*;
     use std::sync::Mutex;
 
     /// CUDA コンテキストはプロセス共有のため、テストを直列化する。
     static CUDA_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
         CUDA_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 

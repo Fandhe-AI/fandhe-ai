@@ -58,16 +58,73 @@ fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
     Tensor::new(v, &[batch]).unwrap()
 }
 
+/// 判定方式。CPU は従来どおり bit 一致（NaN のみクラス一致）。CUDA は同一デバイス Tape との
+/// REQ-2 統一複合判定（`parity::compare` の `fail_count == 0`、非有限は fail）で、実測前に固定した
+/// 判定（#4364）。bit 不一致の件数・最大差は出力するだけで、成立を前提にも要件にもしない。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    Bits,
+    Req2,
+}
+
+/// CUDA 側の集計（bit 不一致件数・総数・最大絶対差・最大相対差）。
+#[derive(Default)]
+struct Req2Tally {
+    bit_mismatch: usize,
+    total: usize,
+    max_abs: f64,
+    max_rel: f64,
+}
+
+impl Req2Tally {
+    /// `actual`（チェーン）と `expected`（Tape）を REQ-2 統一複合判定で比べ、集計へ足す。
+    fn judge(&mut self, actual: &[f32], expected: &[f32], what: &str) {
+        assert!(
+            actual.iter().chain(expected).all(|v| v.is_finite()),
+            "{what}: 非有限値を含む（REQ-2 判定では fail）"
+        );
+        let report = fandhe_ai_backend_cpu::parity::compare(actual, expected).expect("compare");
+        assert!(
+            report.passes(),
+            "{what}: REQ-2 複合判定 FAIL（fail_count={}/{}, max_abs={:e}, max_rel={:e}）",
+            report.fail_count,
+            report.total,
+            report.max_abs_diff,
+            report.max_rel_err
+        );
+        self.bit_mismatch += actual
+            .iter()
+            .zip(expected)
+            .filter(|(a, e)| a.to_bits() != e.to_bits())
+            .count();
+        self.total += actual.len();
+        self.max_abs = self.max_abs.max(report.max_abs_diff);
+        self.max_rel = self.max_rel.max(report.max_rel_err);
+    }
+}
+
 /// 同じ初期値の store を 2 つ作り、A はチェーン（CE）・B は Tape 参照で `steps` 回学習し、
-/// step ごとの loss と全パラメータの bit 一致を確かめる。
+/// step ごとの loss と全パラメータを `judge` に従って比べる（CPU は bit 一致）。
 fn compare_ce_with_tape_path(dims: &[usize], batch: usize, config: &SgdConfig, steps: usize) {
+    compare_ce_with_tape_path_on(Device::Cpu, Judge::Bits, dims, batch, config, steps);
+}
+
+fn compare_ce_with_tape_path_on(
+    device: Device,
+    judge: Judge,
+    dims: &[usize],
+    batch: usize,
+    config: &SgdConfig,
+    steps: usize,
+) -> Req2Tally {
+    let mut tally = Req2Tally::default();
     let model = build_mlp(dims);
     let d_in = dims[0];
     let classes = *dims.last().unwrap();
     let x = Tensor::new(xorshift_fill(21, batch * d_in), &[batch, d_in]).unwrap();
     let targets = class_indices(22, batch, classes);
 
-    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let tape = crate::tape_for(device).unwrap();
     let mut store_a = model.init_device_param_store(&tape).unwrap();
     let mut store_b = model.init_device_param_store(&tape).unwrap();
     let x_res = tape.upload_resident(&store_a, &x).unwrap();
@@ -90,7 +147,7 @@ fn compare_ce_with_tape_path(dims: &[usize], batch: usize, config: &SgdConfig, s
         drop(leaves);
         let loss_a = store_a.read_train_step_loss(&tape.0, &handle).unwrap();
 
-        let tape_b = crate::tape_for(Device::Cpu).unwrap();
+        let tape_b = crate::tape_for(device).unwrap();
         let xv = tape_b.var_no_grad(&x);
         let pred = model.forward_resident(&tape_b, &xv, &mut store_b).unwrap();
         let loss = pred
@@ -102,22 +159,35 @@ fn compare_ce_with_tape_path(dims: &[usize], batch: usize, config: &SgdConfig, s
             .step_device_param_store(&mut store_b, &grads, config)
             .unwrap();
 
-        assert_bits_or_nan_class(
-            &[loss_a.to_bits()],
-            &[loss_b.to_bits()],
-            &format!("{dims:?} step {step} loss"),
-        );
+        let what = format!("{dims:?} step {step}");
         let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
         let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
         assert_eq!(pa.len(), pb.len());
-        for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
-            assert_bits_or_nan_class(
-                &bits(a),
-                &bits(b),
-                &format!("{dims:?} step {step} param {i}"),
-            );
+        match judge {
+            Judge::Bits => {
+                assert_bits_or_nan_class(
+                    &[loss_a.to_bits()],
+                    &[loss_b.to_bits()],
+                    &format!("{what} loss"),
+                );
+                for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
+                    assert_bits_or_nan_class(&bits(a), &bits(b), &format!("{what} param {i}"));
+                }
+            }
+            Judge::Req2 => {
+                tally.judge(&[loss_a], &[loss_b], &format!("{what} loss"));
+                for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
+                    let (a, b) = (a.contiguous(), b.contiguous());
+                    tally.judge(
+                        a.as_slice().expect("contiguous"),
+                        b.as_slice().expect("contiguous"),
+                        &format!("{what} param {i}"),
+                    );
+                }
+            }
         }
     }
+    tally
 }
 
 fn momentum_config() -> SgdConfig {
@@ -190,4 +260,43 @@ fn e5_returns_unsupported_and_keeps_store_usable() {
     // 続けて通常の upload が通る。
     let ok = Tensor::new(vec![0, 2], &[2]).unwrap();
     upload_class_targets(&store, &tape.0, &ok, 3, 2).unwrap();
+}
+
+/// CUDA 実機（イシュー #4364）。同一デバイス（CUDA）の Tape 参照との REQ-2 統一複合判定（`Judge::Req2`）。
+/// bit 不一致の件数・最大差を出力する（決定記録 `docs/compat-gpu-fit-entry-decision.md` §10 へ記録する）。
+/// CUDA の CE カーネルは演算順を CPU 参照へ揃えるが、`expf`／`logf` とホスト libm の bit 一致は
+/// 実機でしか決まらないため、bit 一致を要件にはしない。
+#[cfg(unix)]
+mod cuda_ce {
+    use super::*;
+
+    #[test]
+    #[ignore = "CUDA 実機依存。CI では実行しない"]
+    fn cuda_ce_chain_matches_tape_path_under_req2_judgement() {
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let mut all = Req2Tally::default();
+        let cases: [(&[usize], usize, SgdConfig); 5] = [
+            (&[784, 256, 10], 64, SgdConfig::new(0.05)),
+            (&[784, 256, 10], 64, momentum_config()),
+            (&[784, 256, 10], 64, nesterov_config()),
+            (&[784, 256, 10], 1, SgdConfig::new(0.05)),
+            (&[784, 128, 64, 10], 64, momentum_config()),
+        ];
+        for (dims, batch, config) in cases {
+            let t =
+                compare_ce_with_tape_path_on(Device::Cuda(0), Judge::Req2, dims, batch, &config, 4);
+            println!(
+                "[CE chain cuda] {dims:?} batch={batch} lr={} mom={}: bit_mismatch={}/{} max_abs={:e} max_rel={:e}",
+                config.lr, config.momentum, t.bit_mismatch, t.total, t.max_abs, t.max_rel
+            );
+            all.bit_mismatch += t.bit_mismatch;
+            all.total += t.total;
+            all.max_abs = all.max_abs.max(t.max_abs);
+            all.max_rel = all.max_rel.max(t.max_rel);
+        }
+        println!(
+            "[CE chain cuda total] bit_mismatch={}/{} max_abs={:e} max_rel={:e}",
+            all.bit_mismatch, all.total, all.max_abs, all.max_rel
+        );
+    }
 }

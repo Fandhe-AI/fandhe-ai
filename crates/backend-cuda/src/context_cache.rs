@@ -157,6 +157,7 @@ const _: fn() = || {
     assert_send_sync::<CudaAllocator>();
     // イシュー #3203: `CudaMse` は target キャッシュ（`Mutex`）を持つ。
     assert_send_sync::<crate::mse::CudaMse>();
+    assert_send_sync::<crate::elementwise::cross_entropy::CudaCrossEntropy>();
     assert_send_sync::<crate::linalg::CudaLinalg>();
     assert_send_sync::<crate::gemm_mma_tf32x3::CudaMmaTf32x3Gemm>();
     // イシュー #1700: `cached_scalar_unary_kernel`／`cached_scalar_binary_kernel`
@@ -457,6 +458,22 @@ pub(crate) fn cached_mse(device: &CudaDevice) -> Result<Arc<crate::mse::CudaMse>
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     get_or_build(cache, ContextKey::from_device(device), || {
         crate::mse::CudaMse::new(device)
+    })
+}
+
+/// `device` の `CudaContext` に対応する [`crate::elementwise::cross_entropy::CudaCrossEntropy`]
+/// （常駐チェーンの CE 2 カーネル）をプロセス内キャッシュから取得する（イシュー #4364。キーは
+/// [`ContextKey`]。`cached_mse` と同型で、初回利用時に遅延構築するため CE を使わない既存ユーザーの
+/// 初期化コストは増えない）。`ops::CudaBackendOps::cross_entropy_loss*_device*_tracked` の唯一の呼び出し先。
+pub(crate) fn cached_cross_entropy(
+    device: &CudaDevice,
+) -> Result<Arc<crate::elementwise::cross_entropy::CudaCrossEntropy>, CudaError> {
+    static CACHE: OnceLock<
+        SingleFlightCache<ContextKey, crate::elementwise::cross_entropy::CudaCrossEntropy>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    get_or_build(cache, ContextKey::from_device(device), || {
+        crate::elementwise::cross_entropy::CudaCrossEntropy::new(device)
     })
 }
 
