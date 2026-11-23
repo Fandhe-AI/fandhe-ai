@@ -436,9 +436,9 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   `export_adam_state` が書き出し、`import_adam_state` が新しい store へ取り込む（`load_state_dict` がそのまま読める）。groups つき・`MemoryOps` なしは
   `Unsupported`、SGD を使った store は `InvalidArgument`。**ホストへの持ち越しの呼び出し（#4376）は未実装**。
   取り込み時の外部入力の検証は、キー集合の件数〈期待数と等しい〉と期待キーの存在を借用参照で確認〈`decode_state_dict` がキー名を複製する前。拒否メッセージに外部のキー文字列を並べない〉 → `num_slots` と形状の `layout` 突合 → `decode_state_dict`〈ホスト側の稠密化は `layout` で有界〉 → `beta*_pow_t` と `step_count` の整合（`step_count` 回の逐次積〈`pow_t *= beta as f64`〉を
-  再現して検査〈再現の前に O(1) で、NaN・符号ビットが負・`beta` 超・終着点 `from_bits(K)`〈非正規数域で `fl(k·b) == k` となる最大の `k`〉未満を拒否する。再現は、`step_count` に達する・固定点〈アンダーフロー等〉に達する・「2^26 回以上 かつ `pow < 2^-54`」になる、のいずれかで止め、前 2 つで止まったら bit 単位の厳密一致を要求する。`pow < 2^-54` では `1.0 - pow == 1.0` が厳密に成り立ち〈以後の全 step でも〉更新に影響しない。再現回数の上界は beta だけで決まり〈`step_count` が小さければその回数で止まる〉、f32 の beta < 1 で最大約 6.3e8 回〈beta1・beta2 合計で約 1.26e9 回。release 実測は 1 未満で最大の f32 で約 1 秒、通常の beta では数ミリ秒以下〉〉。`beta == ±0.0` は閉形式。3 つ目で止まった〈更新に影響しない領域〉場合は、`pow` が固定区間 `[from_bits(K), p_cut]`〈`p_cut` は打ち切り時点の厳密値。`step_count` によらず beta だけで決まる〉に入れば受理して値をそのまま保持する〈所有者が 2026-11-23 に承認した簡素化。真値を拒否せず、1 step 進めても区間に閉じ、更新は不変。区間内なら到達不能な値も受理し、取り込んだ `pow` と再 export したビット列は連続実行と一致するとは限らない〉。取り込みは 2 回の upload の後、確定の直前に `check_not_poisoned()` を再確認する。状態種別ガードは Tape 入口もチェーンも main と同じ `!=` の共有ガードだけで、beta・weight_decay の `±0.0` 切り替えを受理する〈eps は `> 0` が要求されるため対象外〉。`beta == ±0.0` の累乗のゼロの符号は更新値に影響しない〈`1 - (±0.0) == 1.0`〉ため `import_adam_state` は照合せず、復元先の beta と `step_count` から求めた符号に正規化して取り込む〈非ゼロ・NaN は拒否〉）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、デバイスの確保・転送の前に済ませる。
+  再現して検査〈再現の前に O(1) で、NaN・符号ビットが負・`beta` 超・終着点 `from_bits(K)`〈非正規数域で `fl(k·b) == k` となる最大の `k`〉未満を拒否する。再現は、`step_count` に達する・固定点〈アンダーフロー等〉に達する・「2^26 回以上 かつ `pow < 2^-54`」になる、のいずれかで止め、前 2 つで止まったら bit 単位の厳密一致を要求する。`pow < 2^-54` では `1.0 - pow == 1.0` が厳密に成り立ち〈以後の全 step でも〉更新に影響しない。再現回数の最悪値は beta の設定が決め〈入力の `step_count` と `pow` の値が、その範囲内の実際の回数を決める。#4369 で訂正〉、f32 の beta < 1 で最大約 6.3e8 回〈beta1・beta2 合計で約 1.26e9 回。release 実測は 1 未満で最大の f32 で約 1 秒、通常の beta では数ミリ秒以下〉〉。`beta == ±0.0` は閉形式。3 つ目で止まった〈更新に影響しない領域〉場合は、`pow` が固定区間 `[from_bits(K), p_cut]`〈`p_cut` は打ち切り時点の厳密値。`step_count` によらず beta だけで決まる〉に入れば受理して値をそのまま保持する〈所有者が 2026-11-23 に承認した簡素化。真値を拒否せず、1 step 進めても区間に閉じ、更新は不変。区間内なら到達不能な値も受理し、取り込んだ `pow` と再 export したビット列は連続実行と一致するとは限らない〉。取り込みは 2 回の upload の後、確定の直前に `check_not_poisoned()` を再確認する。状態種別ガードは Tape 入口もチェーンも main と同じ `!=` の共有ガードだけで、beta・weight_decay の `±0.0` 切り替えを受理する〈eps は `> 0` が要求されるため対象外〉。`beta == ±0.0` の累乗のゼロの符号は更新値に影響しない〈`1 - (±0.0) == 1.0`〉ため `import_adam_state` は照合せず、復元先の beta と `step_count` から求めた符号に正規化して取り込む〈非ゼロ・NaN は拒否〉）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、デバイスの確保・転送の前に済ませる〈#4369 で、バッファ長・`v` の符号の検査を逐次再現より前へ移した。下の「#4369 の結果」〉。
   NaN・`+inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約に合わせて受理する。
-- **損失の選択と CE の実測（CPU）**: 新入口 `train_step_device_chain_with_optimizer`／`validate_…` は損失 `ResidentChainLoss`（MSE／CrossEntropy mean）を引数に取る（既存の SGD 入口・CE 入口のシグネチャ・挙動は不変）。CE × Adam／AdamW／SGD を新入口経由で同一デバイス（CPU）の Tape 参照（`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）と比べ、**bit 一致が成立した**（外れなし。`cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact`。CUDA・Metal・ROCm は未実測で #4369）。
+- **損失の選択と CE の実測（CPU）**: 新入口 `train_step_device_chain_with_optimizer`／`validate_…` は損失 `ResidentChainLoss`（MSE／CrossEntropy mean）を引数に取る（既存の SGD 入口・CE 入口のシグネチャ・挙動は不変）。CE × Adam／AdamW／SGD を新入口経由で同一デバイス（CPU）の Tape 参照（`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）と比べ、**bit 一致が成立した**（外れなし。`cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact`。CUDA・Metal・ROCm は未実測。#4369 で実機テストを追加した。結果は「#4369 の結果」）。
 - **失敗の境界（内部入口だけ）**: 新入口（`train_step_device_chain_with_optimizer`）は、勾配の書き込み後に部品（dW 以降・SGD 段・Adam 段）が
   返した `Unsupported` を、書き込み前の `Unsupported`（§6・§17 項目 2 の切替条件）と区別できる `KernelLaunchFailed` へ変換する。
   既存の SGD 入口・CE 入口（#4363）は変換せず従来どおり返す。**loss ハンドルの寿命は #4363 の契約（§9）のまま**で、本入口も事前検証を通った
@@ -451,5 +451,49 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   テストは `train_step_chain_adam_tests_4368.rs` の `cpu_adam_chain_matches_tape_path_*`。ホスト `Adam`／`AdamW` による短い学習（4 step）とは
   REQ-2 統一複合判定で一致した（`cpu_adam_chain_matches_host_optimizer_and_exports_host_state`。書き出した状態の m・v は統一複合判定、
   `step_count`・`beta*_pow_t` は bit 一致）。持ち越し（N step → 書き出し → 新しい store へ取り込み → M step）は連続 N+M step と bit 一致
-  （shuffle・callback なしの範囲）。**CUDA・Metal・ROCm は未実測**（#4369）。tolerance・baseline は変えていない。
+  （shuffle・callback なしの範囲）。**CUDA・Metal・ROCm は未実測**（#4369 で実機テストを追加。結果は「#4369 の結果」。ROCm は #4366・#3159 でブロック中）。tolerance・baseline は変えていない。
 - 範囲外: Adam の Graph capture（Tape 経路の Adam も capture しない）。他 optimizer（RmsProp・Adagrad・Lamb・Lbfgs）は §9 で範囲外。
+
+### #4369 の結果（Adam／AdamW の転送・待ち回数と実機テスト。規範ではない）
+
+§12 の上限のうち、S = 2P（Adam 系の状態配列数）を使うものを mock の計数 ops で確かめ、CUDA・Metal の `#[ignore]` 実機テストを追加した。
+**上限の定め直しは宣言しない**（下の「終了時」）。tolerance・baseline・公開面・依存は変えていない。
+
+- **ホスト待ちの数え方**: mock の `download` は `sync` を加算しないが、`MemoryOps::download` は契約上 1 回ごとに同期点である。
+  そのため「ホスト待ち = `sync` + `download` の増分」と数える（`sync == 0` だけの検査は空振りになる）。
+- **計数（`train_chain.rs` の `adam_training_steps_stay_within_the_section_12_transfer_budget`・`adam_start_and_end_transfers_stay_within_the_section_12_budget`。Adam／AdamW 両方）**:
+
+  | 区間 | H2D | D2H | ホスト待ち | §12 の上限 |
+  |---|---|---|---|---|
+  | 開始（新規 store） | 1 | 0 | 0 | H2D <= P + S |
+  | 開始（状態の持ち越し。構築 + `import_adam_state`） | 3 | 0 | 0 | H2D <= P + S（bias なし 1 層〈P = 1・S = 2〉で 3 = 上限ちょうど） |
+  | 学習 1 step（x・y の upload → チェーン → loss 読み出し。MSE・CE とも） | 2 | 1 | 1 | H2D <= 2・D2H <= 1・待ち <= 1 |
+  | 学習 1 step のチェーン区間だけ | 0 | 0 | 0 | 0 |
+  | 終了時（`sync_to_host` + `export_adam_state`） | 0 | 3 | 3 | D2H <= P + S（P = 1 で 3 = 上限ちょうど） |
+
+  E = 2・B_t = 3 の合計は H2D 12・D2H 6・待ち 6。モーメントの確保は `alloc_zeroed` で H2D を増やさない。
+- **終了時のホスト待ちは現状 3（重み 1 + `m` 1 + `v` 1）**。§12 の「≤ 1」は重みと状態を 1 回の同期へまとめる仕組み（#4376 の担当）を前提とし、
+  §13 判断 7 が ≤ P + S へ定め直せるのは「実装上まとめられない」と示せた場合だけである。本 issue ではまとめられないとは示せないため、
+  **定め直しを宣言しない**。現状値 3 は等値で固定し（#4376 で減ったらテストを更新する）、「≤ 1 の達成は #4376」と申し送る。
+- **実機テスト**: `train_step_chain_adam_tests_4368.rs` に `cuda`／`metal` の子モジュール（`#[ignore]`。#3251 のテストと同じ lock を共有）を追加した。
+  MSE × Adam／AdamW × weight_decay 0／> 0（784-256-10 batch 64・784-128-64-10・batch 1 の端数形状・epoch ごとの lr 変更）は同一デバイスの Tape 参照と bit 一致を求める
+  （両経路が同じカーネルで更新するため）。状態の書き出し → 取り込みの持ち越しも bit 一致。CE × Adam／AdamW は Tape 側の CE の計算経路が異なりうるため
+  REQ-2 統一複合判定（非有限値は不合格）で判定し、bit 不一致件数・最大誤差を**判定より先に出力**する。外れた場合は入力・構成・許容誤差を選び直さず、
+  実測を所有者へ戻す（§13 判断 2）。CE の実機テストは常駐チェーンの CE 部品（#4364・#4365）が要るため、その `#[ignore]` 理由に明記した（`Unsupported` を握りつぶす skip は入れていない）。
+  Metal には定常状態の 1 step で「チェーン区間の wait 0・loss 読み出しまでで 1」の検査と、終了時の wait 数の出力を追加した。
+  backend-cuda には `train_step_chain_diag_tests_3252.rs` に Adam／AdamW の診断テストを追加した（窓の同期・D2H・H2D・確保が 0、loss 読み出しで同期 1・D2H 1。
+  終了時の回数は記録出力だけで合否にしない）。CPU の CI では `Req2` 判定器の自己テストと CPU 上の `Req2` 経路を通し、判定器が外れ値・NaN を落とすことを確認している。
+- **実測の状況**: このセッションのホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかったため、**CUDA・Metal・ROCm はいずれも未実測**。
+  実機（GB10・Mac mini 等）の実測は人手で行う。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、実測が揃うまで完了にならない。
+  ROCm は #4366・#3159 でブロック中。
+- **持ち越し P2 の処理（#4368 から）**:
+  - `import_adam_state` の処理量: 検査順を「キー集合 → `num_slots`／shape → `decode_state_dict` → バッファ長・`v` の符号 → `beta*_pow_t`（両 beta の O(1) 拒否 → 逐次再現）→ upload」に
+    入れ替えた。再現中は単調非増加性に基づく早期拒否（逐次積が復元値を下回った時点）を入れ、beta1 と beta2 の bit が同じなら再現を 1 回に共有する。
+    受理集合は変えない（誤差上界による範囲検査は再導入しない。素朴な参照実装との差分テストで受理／拒否と返す値の全一致を確認）。
+    残る最悪値: もっともらしい値（区間内、または真値より小さい値）は早期拒否に当たらず beta ごとに最大約 6.3e8 回が残る。下側の O(1) 拒否は誤差解析が要るため採らない。
+  - 再現回数の説明: 「beta の設定が最悪値を決め、入力の `step_count` と `pow` の値が、その範囲内の実際の回数を決める」に直した（rustdoc 2 か所と §17 の #4368 節）。
+  - 公開境界検査: `reexports_autodiff_optim_parent` は `use` ツリーの葉の `optim`（`{optim}`・`{Tape, optim}`・`{optim as o}`）を既に検出する。
+    プローブを自己テストへ足して確認した（関数本体は編集していない。PR #4444 が書き換え中のため）。`pub use fandhe_ai_autodiff::nn::{optim as nn_optim}` のように
+    `nn::` の直後がグループの場合は `nn::optim` と区別できず検出側（安全側の偽陽性）になる。検出機構は広げていない。
+- **範囲外・申し送り**: 終了時の待ち ≤ 1（#4376）、fit 全体の実機回数の記録（#4394・#4395）、`fit_on` の結線（#4375〜#4377）、ROCm（#3159）、
+  CE テストの集計型の共通化（`Req2Tally`）は別件。
