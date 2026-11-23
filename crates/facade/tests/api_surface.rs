@@ -2067,12 +2067,10 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
                 stack.push(if header.starts_with("impl") {
                     // `impl self::T`・`impl crate::interop::onnx::T` は同一モジュールの
                     // `impl T` と同じ型を指すため正規化する（`self::` 後置の別型は残る）。
+                    // `fandhe_ai::` 始まりは名前解決なしでは自クレートと確定できない
+                    // （同名モジュールの非公開 use で別型を指しうる）ため承認しない。
                     let mut h = header.clone();
-                    for prefix in [
-                        "implself::",
-                        "implcrate::interop::onnx::",
-                        "implfandhe_ai::interop::onnx::",
-                    ] {
+                    for prefix in ["implself::", "implcrate::interop::onnx::"] {
                         if let Some(rest) = h.strip_prefix(prefix) {
                             h = format!("impl{rest}");
                             break;
@@ -2336,6 +2334,20 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
                     p += 1;
                 }
                 let signature: String = cleaned[start..p.min(len)].iter().collect();
+                // impl 限定承認の関数は名前だけでなく承認済みシグネチャ
+                // （`&self` と `Vec<&str>`。決定記録 §11.3）まで固定する。
+                if impl_scoped_approved {
+                    let compact: String =
+                        signature.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    if compact != format!("pubfn{name}(&self)->Vec<&str>") {
+                        offenses.push(format!(
+                            "line {}: `pub fn {name}` のシグネチャが承認形 \
+                             `(&self) -> Vec<&str>` と異なる: {}",
+                            line_at(&cleaned, start),
+                            signature.trim()
+                        ));
+                    }
+                }
                 for forbidden in FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS {
                     if signature.contains(forbidden) {
                         offenses.push(format!(
@@ -2422,10 +2434,8 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
         "impl self::OnnxModel でオフェンスが検出された: {offenses:?}"
     );
     // 型を完全修飾したパスも同じ型を指すため承認形として扱う。
-    for q in [
-        "crate::interop::onnx::OnnxModel",
-        "fandhe_ai::interop::onnx::OnnxModel",
-    ] {
+    {
+        let q = "crate::interop::onnx::OnnxModel";
         let full = format!(
             "impl {q} {{\n    pub fn input_names(&self) -> Vec<&str> {{ unimplemented!() }}\n    pub fn output_names(&self) -> Vec<&str> {{ unimplemented!() }}\n}}\n"
         );
@@ -2433,6 +2443,26 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
         assert!(
             offenses.is_empty(),
             "impl {q} でオフェンスが検出された: {offenses:?}"
+        );
+    }
+    // 名前解決できない `fandhe_ai::` 始まりは承認しない。
+    let ext = "impl fandhe_ai::interop::onnx::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    assert!(
+        !scan_unapproved_onnx_pub_items(ext).is_empty(),
+        "impl fandhe_ai::interop::onnx::OnnxModel が承認されてしまった"
+    );
+    // 承認済みシグネチャ（`&self` と `Vec<&str>`）以外は、名前が承認形でも拒否する。
+    for sig in [
+        "pub fn input_names(&self) -> Vec<String>",
+        "pub fn output_names(self) -> Vec<&str>",
+        "pub fn input_names(&self, extra: usize) -> Vec<&str>",
+        "pub fn output_names(&self) -> Option<Vec<&str>>",
+        "pub fn input_names(&mut self) -> Vec<&str>",
+    ] {
+        let src = format!("impl OnnxModel {{\n    {sig} {{ unimplemented!() }}\n}}\n");
+        assert!(
+            !scan_unapproved_onnx_pub_items(&src).is_empty(),
+            "承認形と異なるシグネチャが検出されなかった: {sig}"
         );
     }
     // 別モジュールの同名型は拒否側に倒れる。
