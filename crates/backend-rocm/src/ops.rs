@@ -1880,6 +1880,65 @@ mod tests {
         }
     }
 
+    /// #4366: ROCm 自身のホストモデル用バッファ（`RocmBufferHandle::Host`・`Device::Rocm(0)`）を
+    /// 渡しても CE 4 フックは `Unsupported` で、書き込み先と失敗セルを変えない。CPU ハンドルだけを
+    /// 渡す回帰テストでは、ROCm ハンドルだけ計算する実装が入っても検出できないため別に固定する。
+    #[test]
+    fn cross_entropy_device_parts_unsupported_for_rocm_host_buffers() {
+        use crate::buffer_handle::RocmBufferHandle;
+        use fandhe_ai_tensor_core::{DeviceBuffer, DispatchFailureCell};
+        fn rocm_buf(vals: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
+            DeviceBuffer::new(
+                fandhe_ai_tensor_core::Device::Rocm(0),
+                shape.to_vec(),
+                Box::new(RocmBufferHandle::Host(vals)),
+            )
+        }
+        fn host_of(b: &DeviceBuffer<f32>) -> Vec<f32> {
+            match b.downcast_handle::<RocmBufferHandle>() {
+                Some(RocmBufferHandle::Host(v)) => v.clone(),
+                _ => panic!("ROCm ホストモデル用ハンドルであること"),
+            }
+        }
+        let engines = [
+            RocmBackendOps::with_host_model(GfxTarget::Gfx942),
+            RocmBackendOps::new(GfxTarget::Gfx942),
+        ];
+        for o in &engines {
+            let logits = rocm_buf(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &[2, 3]);
+            let targets = rocm_buf(vec![0.0, 2.0], &[2]);
+            let token = DispatchFailureCell::new();
+            assert!(matches!(
+                o.cross_entropy_loss_device_tracked(&logits, &targets, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            assert!(matches!(
+                o.cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut out = rocm_buf(vec![7.0], &[]);
+            assert!(matches!(
+                o.cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut dl = rocm_buf(vec![7.0; 6], &[2, 3]);
+            assert!(matches!(
+                o.cross_entropy_loss_backward_device_into_tracked(
+                    &logits, &targets, 0.5, &mut dl, &token
+                ),
+                Err(BackendError::Unsupported(_))
+            ));
+            let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(host_of(&out)), bits(vec![7.0]));
+            assert_eq!(bits(host_of(&dl)), bits(vec![7.0; 6]));
+            assert_eq!(
+                bits(host_of(&logits)),
+                bits(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+            );
+            assert!(!token.is_set());
+        }
+    }
+
     #[test]
     fn hip_engine_without_rocm_is_unavailable() {
         if crate::is_available() {
