@@ -124,6 +124,12 @@ mod param_groups;
 mod train_chain;
 
 pub use param_groups::device_param_store_with_slot_groups;
+// 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
+// 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
+pub use train_chain::{
+    ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
+    validate_train_step_device_chain_with_loss,
+};
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;

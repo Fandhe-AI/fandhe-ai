@@ -64,6 +64,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
   トークンなしの encode-only 入口は作らない（#3217 記録 §5）。
 - `out` のデバイス不一致は `DeviceMismatch`、shape 不一致は `ShapeMismatch`、世代切れは `StaleDeviceGeneration`。いずれも driver 呼び出しより前に検出する。
   `out` の既存内容は読まれず全要素が上書きされる（カーネルが無条件に代入するため。根拠は `docs/compat-resident-train-step-decision.md` §12）。
+- **CrossEntropy（mean）の部品（#4363）**: `cross_entropy_loss_device_tracked`（logits `[m, C]`・targets `[m]`〈f32 に符号化したクラス添字〉→ `[]`）・`cross_entropy_loss_backward_device_tracked`（`scale` つき → `[m, C]`）と、それぞれの `_into_tracked`（契約は MSE の `_into` 版と同じ）。既定は `Unsupported`（CPU のみ実装。CUDA・Metal・ROCm は #4364〜#4366）。forward は `(Σ_s (lse_s − logits[s,t_s])) / m`（max シフト・f32 逐次加算）、backward は `(softmax − onehot)·scale`（scale は `grad::cross_entropy_loss_scale(1.0, m, Mean)` = `1/m`）。部品は添字の復号前に targets が有限・整数・`0 ≤ t < C` であることを検査し（REQ-8。GPU はカーネル内の手動境界チェックを省略しない）、チェーンは CE のとき capture（MSE 専用）を使わない。
 - 呼び出し元 `DeviceParamStore::train_step_device_chain` は `Unsupported` を部品単位で消費し、確保版 `_tracked` へ進む。名前を変えるときは同じ PR で §12 と本節を更新する。
 
 ## 4. bit 一致の基準

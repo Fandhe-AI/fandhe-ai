@@ -1382,6 +1382,58 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::mse_loss_backward_device_core(pred, target, scale, Some(out)).map(|_| ())
     }
 
+    /// CrossEntropy（mean）forward のデバイス版（イシュー #4363）。Tape 参照
+    /// （`eval::cross_entropy_loss`）と同じ演算順の CPU コアへ委譲する。
+    fn cross_entropy_loss_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::cross_entropy_loss_device_core(logits, targets, None)?
+            .ok_or_else(no_output)
+    }
+
+    /// [`Self::cross_entropy_loss_device_tracked`] の `out` 書き込み版（#4363。`out` は shape `[]`）。
+    fn cross_entropy_loss_device_into_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::cross_entropy_loss_device_core(logits, targets, Some(out)).map(|_| ())
+    }
+
+    /// CrossEntropy（mean）backward のデバイス版（#4363）。
+    fn cross_entropy_loss_backward_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        scale: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::cross_entropy_loss_backward_device_core(logits, targets, scale, None)?
+            .ok_or_else(no_output)
+    }
+
+    /// [`Self::cross_entropy_loss_backward_device_tracked`] の `out` 書き込み版（#4363）。
+    fn cross_entropy_loss_backward_device_into_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        scale: f32,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::cross_entropy_loss_backward_device_core(
+            logits,
+            targets,
+            scale,
+            Some(out),
+        )
+        .map(|_| ())
+    }
     /// ReLU backward マスク（乗算ではなく選択）のデバイス版（#3253）。
     fn relu_backward_mask_device(
         &self,
