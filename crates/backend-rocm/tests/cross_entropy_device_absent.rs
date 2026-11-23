@@ -70,4 +70,18 @@ fn cpu_control_succeeds_with_same_inputs() {
             .cross_entropy_loss_device_into_tracked(&logits, &targets, &mut out, &token)
             .is_ok()
     );
+    // 後方 2 フックも ROCm 側と同じ scale・出力形状で CPU は成功する。
+    assert!(
+        CpuBackendOps
+            .cross_entropy_loss_backward_device_tracked(&logits, &targets, 0.5, &token)
+            .is_ok()
+    );
+    let mut dl = cpu_buffer(vec![0.0; 6], &[2, 3]);
+    assert!(
+        CpuBackendOps
+            .cross_entropy_loss_backward_device_into_tracked(
+                &logits, &targets, 0.5, &mut dl, &token
+            )
+            .is_ok()
+    );
 }

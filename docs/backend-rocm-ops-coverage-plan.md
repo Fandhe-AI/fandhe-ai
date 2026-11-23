@@ -340,8 +340,8 @@ HIP の `__shfl_xor` はマスク引数を取らず、lane mask は 64 bit の�
 
 ### #4366 の記録（常駐チェーンの CrossEntropy）
 
-- 常駐 CE 4 フック（`cross_entropy_loss_device_tracked`・`cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`）は ROCm で実装せず、既定の `Unsupported` を継承する。§2 の 144 件・§4 の表・内訳は変えない。
-- 理由: `memory_ops()` が `None` で常駐経路へ到達せず、チェーンの他の部品も既定のため（`docs/compat-gpu-fit-entry-decision.md` §10）。未実測。
+- 常駐 CE 4 フック（`cross_entropy_loss_device_tracked`・`cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`）は ROCm で実装せず、既定の `Unsupported` を継承する。§2 の 144 件・§4 の表・内訳は基準コミット 2e38c37c 時点の集計であり（現行の `BackendOps` は 182 件）、CE 4 フックを含む後続の追加分は表の対象外で、本節の追記でも表・内訳は更新しない。
+- 理由: `memory_ops()` が `None` で常駐経路へ到達せず、チェーンの他の部品も既定のため（`docs/compat-gpu-fit-entry-decision.md` §10）。ROCm の実測は #4366 にブロック中で未実測。
 - テスト: `tests/cross_entropy_device_absent.rs`・`ops.rs` の `cross_entropy_device_parts_inherit_unsupported`・`crates/facade/tests/rocm_resident_chain_unsupported.rs`。
 
 ## 10. 起票手順（未実施）
