@@ -10,7 +10,7 @@
 //! symlink を辿らないため、リンク先は消えない）。参照実装: コミット 6130760f の
 //! `compat_sequential_model_io_manual.rs::TempDirGuard::new`。
 //!
-//! 公開 API は `new`・`path`・`Drop` のみ。メソッドを足すと、使わない binary で
+//! 公開 API は `new`・`new_in`（`new` の下請け）・`path`・`Drop` のみ。メソッドを足すと、使わない binary で
 //! `dead_code` になる（`#[allow]` で黙らせない。coding-rust.md）。
 
 use std::path::{Path, PathBuf};
@@ -28,6 +28,14 @@ pub struct TempDirGuard {
 impl TempDirGuard {
     /// `label` を含む一意名のディレクトリを `create_dir` で排他作成する。
     pub fn new(label: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    /// 親ディレクトリ `parent`（既存であること）を指定して排他作成する。`new` はこれを
+    /// `std::env::temp_dir()` で呼ぶだけで、既存の利用者の挙動は変わらない。TMPDIR が
+    /// 非 UTF-8 のときのフォールバック先作成（`interop_safetensors_path_entry.rs`）が使う。
+    /// `new` 経由で全 test binary から使われるため `dead_code` にならない。
+    pub fn new_in(parent: &Path, label: &str) -> Self {
         let pid = std::process::id();
         for _ in 0..64 {
             let nanos = SystemTime::now()
@@ -35,8 +43,8 @@ impl TempDirGuard {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir()
-                .join(format!("fandhe-ai-facade-test-{pid}-{nanos}-{seq}-{label}"));
+            let candidate =
+                parent.join(format!("fandhe-ai-facade-test-{pid}-{nanos}-{seq}-{label}"));
             match std::fs::create_dir(&candidate) {
                 Ok(()) => return Self { path: candidate },
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

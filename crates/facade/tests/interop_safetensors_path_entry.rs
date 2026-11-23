@@ -22,10 +22,12 @@ type F32Map = HashMap<String, Tensor<f32>>;
 type TypedMap = HashMap<String, SafetensorsTensor>;
 
 /// UTF-8 で表せるディレクトリ。`base` が UTF-8 ならそれを使い、非 UTF-8（TMPDIR 由来）なら
-/// `CARGO_TARGET_TMPDIR` 配下に pid 付きで作成した別ディレクトリへ切り替える。
+/// `CARGO_TARGET_TMPDIR` 配下に `TempDirGuard::new_in` で作成した別ディレクトリへ切り替える。
+/// 候補名の生成・排他作成・衝突時の再試行・Drop の削除は `TempDirGuard` に一本化している。
 struct Utf8Dir {
     root: PathBuf,
-    owned: bool,
+    /// フォールバック先の所有（Drop で削除される）。`base` を使うときは `None`。
+    _fallback: Option<TempDirGuard>,
 }
 
 impl Utf8Dir {
@@ -33,45 +35,24 @@ impl Utf8Dir {
         if base.path().to_str().is_some() {
             return Self {
                 root: base.path().to_path_buf(),
-                owned: false,
+                _fallback: None,
             };
         }
-        // 既存パスを再利用・削除しない。`create_dir` で排他作成し、衝突したら別候補名を試す。
-        // 作成に成功したディレクトリだけを `owned` として Drop で削除する。
         let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(&parent).expect("フォールバックの親ディレクトリを作成できない");
-        let pid = std::process::id();
-        let mut created = None;
-        for seq in 0..64u32 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let candidate = parent.join(format!("st-path-utf8-{pid}-{nanos}-{seq}"));
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => {
-                    created = Some(candidate);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("UTF-8 フォールバックディレクトリを作成できない: {e}"),
-            }
+        let guard = TempDirGuard::new_in(&parent, "st-path-utf8");
+        assert!(
+            guard.path().to_str().is_some(),
+            "フォールバックも UTF-8 で表せない"
+        );
+        Self {
+            root: guard.path().to_path_buf(),
+            _fallback: Some(guard),
         }
-        let root = created.expect("一意なフォールバックディレクトリ名を確保できない");
-        assert!(root.to_str().is_some(), "フォールバックも UTF-8 で表せない");
-        Self { root, owned: true }
     }
 
     fn file(&self, name: &str) -> String {
         self.root.join(name).to_str().expect("UTF-8").to_string()
-    }
-}
-
-impl Drop for Utf8Dir {
-    fn drop(&mut self) {
-        if self.owned {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
     }
 }
 
@@ -299,8 +280,11 @@ fn save_into_missing_parent_errors_like_existing() {
 }
 
 /// 非 UTF-8 のファイル名でも往復できる（入口が `to_string_lossy` 等でパスを文字列化すると、
-/// 別名のファイルへ書いて読み戻せなくなる回帰を検出する。Unix 限定）。
-#[cfg(unix)]
+/// 別名のファイルへ書いて読み戻せなくなる回帰を検出する）。
+///
+/// Apple の OS（macOS の APFS/HFS+ 等）は不正 UTF-8 のファイル名を `EILSEQ` で拒否し、
+/// 入口の不具合ではなくテスト前提が成り立たないため、Apple 以外の Unix に限る。
+#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn non_utf8_file_name_roundtrips() {
     use std::ffi::OsStr;
