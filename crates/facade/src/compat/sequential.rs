@@ -166,6 +166,10 @@ mod train_step_chain_tests_3251;
 #[cfg(test)]
 mod train_step_chain_ce_tests_4363;
 
+// イシュー #4371: 常駐チェーンの中間層 Sigmoid・Tanh と Tape 参照の一致（CPU は bit 一致・GPU は #[ignore]）。
+#[cfg(test)]
+mod train_step_chain_activation_tests_4371;
+
 /// Keras `Sequential` 慣習のレイヤー積み上げビルダー。`add_*` はメソッド
 /// チェーン（`self` を消費し `Self` を返す）で層を追加し、`predict` で
 /// 推論を実行する。層は `nn::Module`（`fandhe_ai_autodiff::nn::module`）実装として
