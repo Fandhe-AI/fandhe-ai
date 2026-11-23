@@ -3188,8 +3188,9 @@ impl DeviceParamStore {
     /// 等しいが、`beta == -0.0` の `beta^t` は符号が交互になるため、切り替えると `beta*_pow_t` の符号列が
     /// 食い違い export→import できなくなる。書き込み前に既存の「設定変更」と同じ型で拒否する。
     /// 既存の Tape 入口（`step_adam`／`step_adamw`）は main と同じ `!=` のまま（この符号切り替えを
-    /// 受理する。契約: そのように切り替えた store の export は import できない）。`eps`／`weight_decay` は
-    /// bit 比較しない。
+    /// 受理する。契約: そのように切り替えた store の export は、逐次積の符号が復元先の beta と
+    /// `step_count` から求めた符号と一致しない場合に import で拒否される）。`weight_decay` は bit 比較
+    /// しない（`eps` は `> 0` が要求されるため符号付きゼロを持たない）。
     fn check_adam_beta_sign_guard(
         &self,
         who: &str,

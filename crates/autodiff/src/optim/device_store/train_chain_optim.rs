@@ -26,9 +26,9 @@
 //! `nn::optim::Adam`／`AdamW` の `OptimizerStateDict::state_dict()` と同じキー・符号化で返す
 //! （`load_state_dict` がそのまま受け取れる。新しい形式は作らない）。[`import_adam_state`] は
 //! その逆で、次の fit 呼び出しへ状態を持ち越すための入口（`adam_m` 等が private で facade
-//! からは足せないため本ツリーで用意する）。外部由来になりうる state は `decode_state_dict`
-//! （キー集合・`num_slots` 上限・値域）と `layout` との shape 突合を通し、確保・H2D は検証後にだけ
-//! 行う（OWASP A03）。いずれも成功時だけ store を確定し、失敗時は store を変えない。
+//! からは足せないため本ツリーで用意する）。外部由来になりうる state は、キー集合の件数・存在
+//! （借用参照。`decode_state_dict` の前）→ `layout` との slot 数・shape 突合 → `decode_state_dict`
+//! （kind・値域）を通し、デバイスの確保・H2D は検証後にだけ行う（OWASP A03）。いずれも成功時だけ store を確定し、失敗時は store を変えない。
 
 use std::collections::HashMap;
 
@@ -361,8 +361,9 @@ fn kind_name(kind: AdamStepKind) -> &'static str {
 /// 2 回だけ。学習区間の外で呼ぶ）。download の後に poison と失敗トークンを再検査する
 /// （`sync_to_host`・`read_train_step_loss` と同じ A08）。
 ///
-/// 既存の Tape 入口で beta の `+0.0`⇄`-0.0` を切り替えた store の状態は書き出せるが、
-/// [`import_adam_state`] では受理されない（`beta*_pow_t` の符号列が一致しないため）。
+/// 既存の Tape 入口で beta の `+0.0`⇄`-0.0` を切り替えた store の状態も書き出せるが、
+/// [`import_adam_state`] は、逐次積の符号が復元先の beta と `step_count` から求めた符号と一致しない場合に
+/// 拒否する（一致する場合は受理される。例: `+0.0, -0.0, -0.0` の 3 step の積は `+0.0`）。
 pub fn export_adam_state(
     store: &DeviceParamStore,
     tape: &Tape,
@@ -464,6 +465,52 @@ pub fn export_adam_state(
     Ok(Some(out))
 }
 
+/// `import_adam_state` の入力のキー集合を、`decode_state_dict`（キー名を複製する）の前に借用参照で検証する。
+/// 期待キーは マーカー・`step_count`・`num_slots`・`beta1_pow_t`・`beta2_pow_t` の 5 個と、スロット
+/// `0..n` の `m`・`v`（`2 * n` 個）。`state.len()` が期待数と**等しく**、期待キーがすべて存在すれば、
+/// 集合は一致する（余剰キーも欠落キーも通らない）。拒否のメッセージには件数だけを入れ、外部のキー文字列は
+/// 並べない。生成するキー文字列は `n`（`layout` 長以下）で有界。
+fn check_state_key_set(
+    who: &str,
+    kind: &str,
+    state: &HashMap<String, Tensor<f32>>,
+    n: usize,
+) -> Result<(), AutodiffError> {
+    let expected = n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(5))
+        .ok_or_else(|| invalid(who, "slot count is too large"))?;
+    if state.len() != expected {
+        return Err(invalid(
+            who,
+            &format!(
+                "state has {} keys but {expected} are expected for {n} slots",
+                state.len()
+            ),
+        ));
+    }
+    let fixed = [
+        marker_key(kind),
+        STEP_COUNT_KEY.to_string(),
+        NUM_SLOTS_KEY.to_string(),
+        BETA1_POW_T_KEY.to_string(),
+        BETA2_POW_T_KEY.to_string(),
+    ];
+    let all_present = fixed.iter().all(|k| state.contains_key(k))
+        && (0..n).all(|i| {
+            ["m", "v"]
+                .iter()
+                .all(|buf| state.contains_key(&slot_key(i, buf)))
+        });
+    if !all_present {
+        return Err(invalid(
+            who,
+            &format!("state keys do not match the expected {expected}-key set for {kind}"),
+        ));
+    }
+    Ok(())
+}
+
 /// [`export_adam_state`] の逆。ホスト `Adam`／`AdamW` の `state_dict()` 形式の state から、
 /// Adam 系の `m`・`v`・`step_count`・`beta*_pow_t` を store へ取り込む（次の fit 呼び出しへの
 /// 持ち越し用。#4376 が呼ぶ）。
@@ -472,19 +519,23 @@ pub fn export_adam_state(
 ///   pending なし）。違反は `InvalidArgument`。`Sgd` を渡しても `InvalidArgument`
 /// - param groups つき・`MemoryOps` なしは `Unsupported`
 /// - **契約（符号付きゼロ）**: 既存の Tape 入口（`step_device_param_store_adam`／`_adamw`）は beta の
-///   `+0.0`⇄`-0.0` 切り替えを受理するが、そうして作った store を [`export_adam_state`] した状態は、
-///   `beta*_pow_t` の符号列が逐次積と一致しないため本関数で import できない（`InvalidArgument`）。本入口の
-///   チェーン（新入口）は beta の符号切り替えを書き込み前に拒否する
+///   `+0.0`⇄`-0.0` 切り替えを受理する。そうして作った store を [`export_adam_state`] した状態は、
+///   `beta*_pow_t` の符号が、復元先 beta と `step_count` から求めた逐次積の符号と一致しない場合に本関数で
+///   拒否される（`InvalidArgument`。一致する場合は受理される）。常駐チェーンの新入口は beta の符号切り替えを
+///   書き込み前に拒否する
 /// - **呼び出し側の保証前提**: `m`・`v` はスロット番号（ホスト optimizer のパラメータ登録順）で
 ///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
 ///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
 ///   `m`・`v` が取り違えられる）
-/// - 検証は `decode_state_dict`（kind・キー集合・`num_slots` 上限・値域）→ スロット数・shape を
-///   `layout` と突合（稠密化より前）→ `beta*_pow_t` と `step_count` の整合 → shape・バッファ長・
-///   二次モーメント `v` の符号、の順で、確保・転送はすべての検証の後。確保サイズは受け取った state
-///   ではなく `layout` から決める
+/// - 検証の順（実コードどおり）: キー集合の件数（期待数と**等しい**）と期待キーの存在を借用参照で
+///   確認（`decode_state_dict` がキー名を複製する前。拒否メッセージには件数だけを入れ、外部のキー文字列は
+///   並べない）→ `num_slots`（0 か `layout` 長）と各テンソルの shape を `layout` と突合 →
+///   `decode_state_dict`（kind・値域・ホスト側の稠密化。大きさは上の突合で `layout` に有界）→
+///   `beta*_pow_t` と `step_count` の整合 → バッファ長・二次モーメント `v` の符号。**デバイスの確保・転送は
+///   すべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
-///   `1.0` から再現した値との bit 単位の**厳密一致**（許容誤差なし）を要求する。再現は 2^26 回で打ち切り、
+///   `1.0` から再現した値との bit 単位の**厳密一致**（許容誤差なし）を要求する。再現は 2^26 回で打ち切り
+///   （beta1・beta2 で最大 2^27 回の乗算。release の実測で約 0.1 秒）、
 ///   固定点（アンダーフロー等で値が変わらなくなる）に達したらその値と一致を要求する。`beta == ±0.0` は
 ///   閉形式（`-0.0` は奇数 step で `-0.0`・偶数 step で `+0.0`）。**固定点が無いまま `step_count` が
 ///   2^26 を超える state**は bit 厳密には求められないため、上限時点の厳密値と残り回数から f64 乗算の
@@ -541,29 +592,32 @@ pub fn import_adam_state(
         .memory_ops()
         .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
 
-    // 稠密化（`decode_state_dict` 内の `dense_vec`）より前に、スロット数と各テンソルの論理形状を
-    // `layout` と突合する。受け取った state の大きさで確保量が決まらないようにする（OWASP A03）。
-    // 欠落キー・余剰キー等は続く `decode_state_dict` が拒否する。
-    if let Some(t) = state.get(NUM_SLOTS_KEY) {
-        let n = decode_u16x4_tensor(NUM_SLOTS_KEY, t)?;
-        if n != 0 {
-            if n != store.layout.len() as u64 {
+    // `decode_state_dict` は余剰キーを拒否する前に全キー名を複製し、エラー文字列にも並べる。長大な
+    // キーや大量の余剰キーで確保量が決まらないよう、複製の前に借用参照でキー集合を検証する
+    // （件数の一致 + 期待キーの存在 = 集合の一致。OWASP A03）。続いてスロット数と各テンソルの論理形状を
+    // `layout` と突合し、稠密化（`dense_vec`）の大きさも `layout` で有界にする。
+    let Some(num_slots) = state.get(NUM_SLOTS_KEY) else {
+        return Err(invalid(WHO, "state is missing the slot count key"));
+    };
+    let n = decode_u16x4_tensor(NUM_SLOTS_KEY, num_slots)?;
+    if n != 0 && n != store.layout.len() as u64 {
+        return Err(invalid(
+            WHO,
+            "slot count does not match the parameter layout",
+        ));
+    }
+    // `n` は 0 か `layout.len()`（`usize` に収まる）。
+    let n = usize::try_from(n).map_err(|_| invalid(WHO, "slot count does not fit in usize"))?;
+    check_state_key_set(WHO, kind_name(hp.kind), state, n)?;
+    for (i, l) in store.layout.iter().enumerate().take(n) {
+        for buf in ["m", "v"] {
+            if let Some(t) = state.get(&slot_key(i, buf))
+                && t.shape() != l.shape.as_slice()
+            {
                 return Err(invalid(
                     WHO,
-                    "slot count does not match the parameter layout",
+                    &format!("slot {i} {buf} shape does not match the parameter layout"),
                 ));
-            }
-            for (i, l) in store.layout.iter().enumerate() {
-                for buf in ["m", "v"] {
-                    if let Some(t) = state.get(&slot_key(i, buf))
-                        && t.shape() != l.shape.as_slice()
-                    {
-                        return Err(invalid(
-                            WHO,
-                            &format!("slot {i} {buf} shape does not match the parameter layout"),
-                        ));
-                    }
-                }
             }
         }
     }

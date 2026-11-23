@@ -987,7 +987,7 @@ fn ce_specific_validation_applies_to_the_optimizer_entry() {
 }
 
 /// 符号付きゼロの切り替え: 既存 Tape 入口（`step_device_param_store_adam`／`_adamw`）は main と同じ
-/// `!=` 比較で beta・weight_decay の `±0.0` 切り替えを受理する。常駐チェーンの新入口は beta の
+/// `!=` 比較で beta・weight_decay の `±0.0` 切り替えを受理する（eps は `> 0` が要求されるため対象外）。常駐チェーンの新入口は beta の
 /// 切り替えだけを書き込み前に `InvalidArgument` で拒否し（params 不変・export した状態も不変）、
 /// weight_decay の切り替えは受理する（Adam・AdamW）。
 #[test]
@@ -1079,41 +1079,6 @@ fn signed_zero_switch_follows_tape_but_chain_rejects_beta_sign_change() {
     }
 }
 
-/// 契約: 既存 Tape 入口で beta の符号を切り替えた store から export した状態は、`beta*_pow_t` の符号列が
-/// `import_adam_state` の逐次積と一致しないため import できない（既存 Tape API の挙動は変えない）。
-#[test]
-fn state_exported_after_a_tape_beta_sign_switch_cannot_be_imported() {
-    let dims = [6usize, 4, 2];
-    let model = build_mlp(&dims);
-    let tape = crate::tape();
-    let x = host_tensor(1, &[4, 6]);
-    let y = host_tensor(2, &[4, 2]);
-    let cfg = |beta1: f32| AdamConfig {
-        beta1,
-        ..AdamConfig::default()
-    };
-    let mut store = model.init_device_param_store(&tape).unwrap();
-    for c in [cfg(0.0), cfg(-0.0)] {
-        let t = crate::tape_for(Device::Cpu).unwrap();
-        let xv = t.var_no_grad(&x);
-        let yv = t.var_no_grad(&y);
-        let pred = model.forward_resident(&t, &xv, &mut store).unwrap();
-        let loss = pred.mse_loss(&yv).unwrap();
-        let grads = t.backward_device_param_store(&loss, &store).unwrap();
-        t.step_device_param_store_adam(&mut store, &grads, &c)
-            .unwrap();
-    }
-    let state = export_adam_state(&store, &tape.0).unwrap().unwrap();
-    for opt in [
-        ResidentChainOptimizer::Adam(cfg(0.0)),
-        ResidentChainOptimizer::Adam(cfg(-0.0)),
-    ] {
-        let mut fresh = model.init_device_param_store(&tape).unwrap();
-        let r = import_adam_state(&mut fresh, &tape.0, &opt, &state);
-        assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
-    }
-}
-
 /// 自経路（チェーン）で作った状態は、beta1／beta2 が個別に `±0.0` でも step 数によらず
 /// export → import → 再 export で bit 一致する（Adam・AdamW）。
 #[test]
@@ -1147,4 +1112,128 @@ fn self_generated_state_round_trips_for_signed_zero_betas() {
             }
         }
     }
+}
+
+/// 外部由来の state のキー集合は、キー名を複製する `decode_state_dict` の前に件数と存在で検証する
+/// （余剰・長大キー・欠落・kind 違い）。いずれも `InvalidArgument`・store 不変で、エラーメッセージに
+/// 外部のキー文字列を含めない。
+#[test]
+fn import_rejects_wrong_key_sets_before_decoding_without_echoing_keys() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
+    let t0 = Tensor::new(vec![0.0f32], &[1]).unwrap();
+    let extra = |s: &mut std::collections::HashMap<String, Tensor<f32>>, key: String| {
+        s.insert(key, t0.clone());
+    };
+    type Case = (
+        &'static str,
+        std::collections::HashMap<String, Tensor<f32>>,
+        ResidentChainOptimizer,
+    );
+    let mut cases: Vec<Case> = Vec::new();
+    // num_slots == 0 + 余剰キー多数（旧: 5 + 2L 個まで通る穴）。
+    let mut zero = base.clone();
+    zero.retain(|k, _| !k.starts_with("state."));
+    zero.insert("num_slots.u64_u16x4".to_string(), encode_u16x4(0));
+    let mut many = zero.clone();
+    for i in 0..9 {
+        extra(&mut many, format!("EXTRA_KEY_{i}"));
+    }
+    cases.push(("zero slots + many extras", many, opt));
+    // num_slots == 0 + 長大キー 1 個（1 MiB）。
+    let mut long = zero.clone();
+    extra(&mut long, format!("EXTRA_KEY_{}", "x".repeat(1 << 20)));
+    cases.push(("zero slots + 1MiB key", long, opt));
+    // n == layout + 余剰 1 個。
+    let mut plus = base.clone();
+    extra(&mut plus, "EXTRA_KEY_PLUS".to_string());
+    cases.push(("n==layout + 1 extra", plus, opt));
+    // n == layout + 欠落 1 個（余剰 1 個で件数だけ一致）。
+    let mut swapped = base.clone();
+    swapped.remove("state.3.v");
+    extra(&mut swapped, "EXTRA_KEY_SWAP".to_string());
+    cases.push(("n==layout, 1 missing + 1 extra", swapped, opt));
+    // 欠落のみ。
+    let mut missing = base.clone();
+    missing.remove("state.0.m");
+    cases.push(("missing", missing, opt));
+    // kind 違い（Adam の state を AdamW へ）。
+    cases.push(("kind mismatch", base.clone(), adam_opt(true, 1e-2, 0.0)));
+    for (what, st, o) in cases {
+        let mut s = model.init_device_param_store(&tape).unwrap();
+        let err = import_adam_state(&mut s, &tape.0, &o, &st).unwrap_err();
+        assert!(
+            matches!(err, AutodiffError::InvalidArgument(_)),
+            "{what}: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("EXTRA_KEY"),
+            "{what}: キー文字列を含む: {}",
+            &msg[..msg.len().min(200)]
+        );
+        assert!(
+            msg.len() < 1000,
+            "{what}: メッセージが長い（{} 文字）",
+            msg.len()
+        );
+        assert!(
+            export_adam_state(&s, &tape.0).unwrap().is_none(),
+            "{what}: store 不変"
+        );
+        import_adam_state(&mut s, &tape.0, &opt, &base).unwrap();
+    }
+}
+
+/// beta の符号を Tape 入口で切り替えた store の状態は、逐次積の符号が復元先の beta と step_count から
+/// 求めた符号と一致しなければ import できない。一致する場合（+0.0, -0.0, -0.0 の 3 step は積が +0.0）は受理される。
+#[test]
+fn state_after_a_tape_beta_sign_switch_is_accepted_only_when_the_sign_matches() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let x = host_tensor(1, &[4, 6]);
+    let y = host_tensor(2, &[4, 2]);
+    let cfg = |beta1: f32| AdamConfig {
+        beta1,
+        ..AdamConfig::default()
+    };
+    let export_after = |betas: &[f32]| {
+        let mut store = model.init_device_param_store(&tape).unwrap();
+        for &b in betas {
+            let t = crate::tape_for(Device::Cpu).unwrap();
+            let xv = t.var_no_grad(&x);
+            let yv = t.var_no_grad(&y);
+            let pred = model.forward_resident(&t, &xv, &mut store).unwrap();
+            let loss = pred.mse_loss(&yv).unwrap();
+            let grads = t.backward_device_param_store(&loss, &store).unwrap();
+            t.step_device_param_store_adam(&mut store, &grads, &cfg(b))
+                .unwrap();
+        }
+        export_adam_state(&store, &tape.0).unwrap().unwrap()
+    };
+    let try_import = |state: &std::collections::HashMap<String, Tensor<f32>>, beta1: f32| {
+        let mut fresh = model.init_device_param_store(&tape).unwrap();
+        import_adam_state(
+            &mut fresh,
+            &tape.0,
+            &ResidentChainOptimizer::Adam(cfg(beta1)),
+            state,
+        )
+    };
+    // 2 step（+0.0, -0.0）: 積は -0.0。復元先 beta が +0.0（2 step なら +0.0）／-0.0（2 step なら +0.0）では不一致。
+    let st2 = export_after(&[0.0, -0.0]);
+    for b in [0.0f32, -0.0] {
+        assert!(matches!(
+            try_import(&st2, b),
+            Err(AutodiffError::InvalidArgument(_))
+        ));
+    }
+    // 3 step（+0.0, -0.0, -0.0）: 積は +0.0。復元先 beta が +0.0（3 step なら +0.0）なら一致して受理される。
+    let st3 = export_after(&[0.0, -0.0, -0.0]);
+    try_import(&st3, 0.0).unwrap();
+    assert!(try_import(&st3, -0.0).is_err(), "-0.0 の 3 step は -0.0");
 }
