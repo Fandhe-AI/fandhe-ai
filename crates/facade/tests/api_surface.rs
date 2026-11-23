@@ -53246,6 +53246,9 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(!parent(
         "pub use fandhe_ai_autodiff::optim::{Sgd, sub::{*}};"
     ));
+    // 下位モジュールの glob（`sub::*`）は `optim` 直下の glob ではない（項目そのものが `*` の場合だけ検出）。
+    assert!(!parent("pub use fandhe_ai_autodiff::optim::{Sgd, sub::*};"));
+    assert!(!parent("pub use fandhe_ai_autodiff::optim::{sub::*, Sgd};"));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
     assert!(!parent(
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
@@ -53292,7 +53295,7 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// `*` があるかを返す。位置（先頭・途中・末尾）を問わない（`optim::{Sgd as ChainSgd, *}` を含む）。
 fn group_has_direct_glob(group: &[String]) -> bool {
     let mut depth = 0usize;
-    for t in group {
+    for (i, t) in group.iter().enumerate() {
         match t.as_str() {
             "{" => depth += 1,
             "}" => {
@@ -53301,7 +53304,11 @@ fn group_has_direct_glob(group: &[String]) -> bool {
                     return false;
                 }
             }
-            "*" if depth == 1 => return true,
+            // グループの項目そのものが `*` の場合だけ（直前が `{` か `,`）。`sub::*` のように
+            // 直前が `:` の下位 glob は `optim` 直下の glob ではない。
+            "*" if depth == 1 && i > 0 && matches!(group[i - 1].as_str(), "{" | ",") => {
+                return true;
+            }
             _ => {}
         }
     }

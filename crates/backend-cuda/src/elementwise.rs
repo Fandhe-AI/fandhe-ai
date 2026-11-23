@@ -721,8 +721,18 @@ fn launch_three_buffer_resident(
         }
     }
 
-    // SAFETY: `a`／`b`／`out` は呼び出し元が確保・検証済みのデバイスバッファ・ビューで、実長が
-    // `lens`（カーネルが読み書きする要素数）と一致することを上で本関数自身が検査している。
+    // SAFETY（不変条件 = 寸法引数・バッファ長・起動構成の対応）:
+    // - 実長: `a`／`b`／`out` の実長が `lens`（非 0・`i32::MAX` 以下）と一致することを上で本関数自身が
+    //   検査している。呼び出し元は `lens` を検査済みの値から作る。elementwise 二項は 3 本とも `numel`。
+    //   CrossEntropy は `CrossEntropyPlan`（非公開フィールド・`revalidate` 済みで `m*c == numel`）から
+    //   `logits = [m*c]`・`targets = [m]` を作り、カーネルが `targets[s]`（`s < m`）と
+    //   `logits[s*c + j]`（`j < c`、行起点は `long long`）で読む範囲は、ちょうどこの 2 本の長さに収まる。
+    //   `ints = [m, c]` は同じ plan から `i32` へ checked 変換した値で、実長との食い違いは起こらない。
+    // - 起動構成: CE forward の共有配列 `row_loss[CE_BLOCK_DIM]` の長さと起動ブロック幅
+    //   （`block_dim.x = CE_BLOCK_DIM`）は同じ定数 `kernels_cross_entropy::CE_BLOCK_DIM` から導かれ
+    //   （カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return する）、チャンクの
+    //   スレッド添字は `row_loss` の範囲に収まる。backward は 1 スレッド 1 行で `grid = ceil(m / 256)`、
+    //   余剰スレッドは `sl >= m` で戻る。
     // カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
     // `kernels_cross_entropy.rs` 参照）で OOB を防ぐ。前提（本関数では検査できない）: `func` の
     // シグネチャは `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` は

@@ -75,7 +75,10 @@ extern "C" __global__ void ce_loss_f32(
     int m,
     int c)
 {
-    __shared__ float row_loss[256];
+    // 共有配列長はホストの起動ブロック幅と同じ定数 `CE_BLOCK_DIM`（`render_*` が `#define` する）から導く。
+    // 想定外のブロック幅で起動されても `row_loss` を超えて書かないよう、ブロック一様の早期 return で止める。
+    if (blockDim.x != CE_BLOCK_DIM) { return; }
+    __shared__ float row_loss[CE_BLOCK_DIM];
     float total = 0.0f;
     for (long long base = 0; base < (long long)m; base += (long long)blockDim.x) {
         long long s = base + (long long)threadIdx.x;
@@ -159,7 +162,7 @@ extern "C" __global__ void ce_loss_backward_f32(
 
 /// forward カーネルの完全なソース（共通 device 関数 + 本体）。
 pub fn render_ce_loss_f32() -> String {
-    format!("{CE_COMMON}{CE_LOSS_F32_BODY}")
+    format!("#define CE_BLOCK_DIM {CE_BLOCK_DIM}u\n{CE_COMMON}{CE_LOSS_F32_BODY}")
 }
 
 /// backward カーネルの完全なソース（共通 device 関数 + 本体）。
@@ -189,6 +192,11 @@ mod tests {
         // REQ-8: 手動境界チェックの維持。
         assert!(f.contains("0 <= s && s < (long long)m"));
         assert!(f.contains("long long base"));
+        // 共有配列長・ブロック幅の検査は同じ定数（`CE_BLOCK_DIM`）から導出する。
+        assert!(f.contains(&format!("#define CE_BLOCK_DIM {CE_BLOCK_DIM}u")));
+        assert!(f.contains("row_loss[CE_BLOCK_DIM]"));
+        assert!(f.contains("blockDim.x != CE_BLOCK_DIM"));
+        assert!(!f.contains("row_loss[256]"));
         assert!(f.contains("j < c"));
         assert!(b.contains("if (sl >= (long long)m) { return; }"));
         assert!(b.contains("j < c"));
