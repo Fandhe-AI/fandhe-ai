@@ -446,8 +446,9 @@ struct ChainScratch {
 /// - `&Tape` を取らない `device`・`len`・`is_empty`・`abandon_pending_forward` は facade から直接呼べる
 ///
 /// 実行できる例は facade 側の `fandhe_ai::compat::Sequential::init_device_param_store` の rustdoc
-/// にある（autodiff は facade に依存せず `fandhe_ai::Tape` を使えないため、本 doc は文章での案内に
-/// 留める）。
+/// にある（autodiff は facade に依存せず `fandhe_ai::Tape` を使えないため、本 doc は文章での案内と
+/// 公開 rustdoc の URL 参照に留める。`docs/facade-handson-usability-decision.md` §10.3）。
+/// 実行例: <https://docs.rs/fandhe-ai/latest/fandhe_ai/compat/struct.Sequential.html#method.init_device_param_store>
 #[derive(Debug)]
 pub struct DeviceParamStore {
     device: Device,
