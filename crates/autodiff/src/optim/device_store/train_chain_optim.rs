@@ -264,6 +264,13 @@ fn check_beta_pow_t_with_limit(
 ///   取り出す最後の丸めだけ（`r*u` 由来の項は上の指数に含めてある）。`r*u` が巨大でも `exp` は
 ///   `inf`／`0` に飽和するだけで NaN にならない（`hi` は後述の単調性で `p_l` に、`lo` は 0 に抑える）
 /// - 単調性: `0 < b < 1` の逐次積は丸めを含めても単調非増加（`fl` は単調）なので `hi <= p_l`、`lo >= 0`
+/// - **上界は `r' = min(r, UPPER_CAP)`（`UPPER_CAP = 2^40`）で計算する**: 単調性から `r' <= r` なら
+///   `S_{L+r} <= S_{L+r'} <= hi(r')`。`r` が巨大だと指数 `2*r*u/(1-u)` が大きくなり、`exp` が `inf` に
+///   飽和する前に（`r ~ 2.8e18` 付近で）上界が `p_l` を超えて `min(p_l)` に戻り、上界が緩む。`r'` なら
+///   `r'*u = 2^-13`、指数は約 `2^-12`（`growth ≈ 1 + 2^-12`）で飽和しない。`2^40` を選んだ理由: 1 未満の
+///   f32 の `b` は `b <= 1 - 2^-24` なので `b^(2^40) <= exp(-2^16)` は f64 の最小の正規数より遥かに小さく、
+///   `r >= 2^40` の上界はどの `b` でも「アンダーフロー打ち切り側」に揃う。下界は全 `r` で計算する
+///   （`r` が大きいと `decay` が 0 に飽和して `lo = 0` になるだけで、正当な値は拒否しない）
 /// - 非正規数: 相対誤差の上界は結果が正規数のときだけ成り立つ。(a) 上界側: 値が正規数ならそこまで全て
 ///   正規数なので上の式が成り立ち、非正規数なら `MIN_POSITIVE` 未満なので `hi = max(hi, MIN_POSITIVE)`。
 ///   (b) 下界側: 最初に非正規数になる step `m` では真の積 `S_{m-1}*b < MIN_POSITIVE`（`fl` が単調で
@@ -271,56 +278,66 @@ fn check_beta_pow_t_with_limit(
 ///   MIN_POSITIVE` となる。よって `lo < MIN_POSITIVE` なら `lo = 0` に広げれば、非正規数領域に入る
 ///   経路も取りこぼさない
 /// - `b^r` の途中値が `2^-900` を下回ったら、結果は `2^-899` 以下で下界は 0 とする（途中の
-///   アンダーフローで二乗法の誤差評価が崩れるのを避ける。結果は途中値以下のため）
+///   アンダーフローで二乗法の誤差評価が崩れるのを避ける。結果は途中値以下のため）。この打ち切りの
+///   境目（`acc` が `2^-900` を跨ぐ `r`）では `hi` は厳密には `r` について非増加ではない（`2^-899` と
+///   二乗法の値の切り替えで微増しうる）が、どちらも上界として正しい
 fn reachable_range(b: f64, p_l: f64, r: u64) -> Option<(f64, f64)> {
-    const U: f64 = 1.0 / 9_007_199_254_740_992.0; // 2^-53
-    const SAFE: f64 = 1.0 / 1_099_511_627_776.0; // 2^-40
-    let tiny = f64::from_bits(((1023 - 900) as u64) << 52); // 2^-900
     if !(b > 0.0 && b < 1.0) || !(p_l.is_finite() && p_l > 0.0) {
         return None;
     }
+    let hi = upper_bound(b, p_l, r.min(UPPER_CAP));
+    let lo = lower_bound(b, p_l, r).min(hi);
+    Some((lo, hi))
+}
+
+/// 上界の計算に使う `r` の上限（`reachable_range` の導出コメント参照）。
+const UPPER_CAP: u64 = 1 << 40;
+const REL_U: f64 = 1.0 / 9_007_199_254_740_992.0; // 2^-53
+const REL_SAFE: f64 = 1.0 / 1_099_511_627_776.0; // 2^-40
+
+/// `b^r` の二乗法での計算値に安全係数を掛けた `(下側, 上側)`。途中値が `2^-900` 未満になったら
+/// `(0, 2^-899)`（結果は途中値以下のため）。
+fn power_bounds(b: f64, r: u64) -> (f64, f64) {
+    let tiny = f64::from_bits(((1023 - 900) as u64) << 52); // 2^-900
     let (mut acc, mut base, mut rem) = (1.0f64, b, r);
-    let mut underflowed = false;
     while rem > 0 {
         if rem & 1 == 1 {
             acc *= base;
             if acc < tiny {
-                underflowed = true;
-                break;
+                return (0.0, tiny * 2.0);
             }
         }
         rem >>= 1;
         if rem > 0 {
             base *= base;
             if base < tiny {
-                underflowed = true;
-                break;
+                return (0.0, tiny * 2.0);
             }
         }
     }
-    let (pow_lo, pow_hi) = if underflowed {
-        (0.0, tiny * 2.0)
-    } else {
-        (acc * (1.0 - SAFE), acc * (1.0 + SAFE))
-    };
-    let ru = r as f64 * U;
-    // 指数の係数は `2*r*u/(1-u)`（導出コメント参照）。
-    let k = 2.0 * ru / (1.0 - U);
-    let growth = (k * (1.0 + SAFE)).exp() * (1.0 + SAFE);
-    let decay = (-k * (1.0 + SAFE)).exp() * (1.0 - SAFE);
-    // `growth` が飽和（inf）したら上界の式は意味を持たないので、単調性による `p_l` へ倒す
-    // （`0 * inf` の NaN も避ける）。
-    let hi_raw = if growth.is_finite() {
-        p_l * pow_hi * growth
-    } else {
-        p_l
-    };
-    let hi = hi_raw.max(f64::MIN_POSITIVE).min(p_l);
-    let mut lo = p_l * pow_lo * decay;
+    (acc * (1.0 - REL_SAFE), acc * (1.0 + REL_SAFE))
+}
+
+/// `S_{L+r}` の上界（`r` は呼び出し側が `UPPER_CAP` 以下に丸める）。`max(MIN_POSITIVE)`・`min(p_l)`。
+fn upper_bound(b: f64, p_l: f64, r: u64) -> f64 {
+    let (_, pow_hi) = power_bounds(b, r);
+    // 指数の係数は `2*r*u/(1-u)`（導出コメント参照）。`r <= UPPER_CAP` なので飽和しない。
+    let k = 2.0 * (r as f64 * REL_U) / (1.0 - REL_U);
+    let growth = (k * (1.0 + REL_SAFE)).exp() * (1.0 + REL_SAFE);
+    (p_l * pow_hi * growth).max(f64::MIN_POSITIVE).min(p_l)
+}
+
+/// `S_{L+r}` の下界（全 `r`）。`MIN_POSITIVE` 未満は 0 に広げる。
+fn lower_bound(b: f64, p_l: f64, r: u64) -> f64 {
+    let (pow_lo, _) = power_bounds(b, r);
+    let k = 2.0 * (r as f64 * REL_U) / (1.0 - REL_U);
+    let decay = (-k * (1.0 + REL_SAFE)).exp() * (1.0 - REL_SAFE);
+    let lo = p_l * pow_lo * decay;
     if lo.is_nan() || lo < f64::MIN_POSITIVE {
-        lo = 0.0;
+        0.0
+    } else {
+        lo
     }
-    Some((lo.min(hi), hi))
 }
 
 fn kind_name(kind: AdamStepKind) -> &'static str {
@@ -343,6 +360,9 @@ fn kind_name(kind: AdamStepKind) -> &'static str {
 /// `adam_m`・`adam_v` の連結バッファを各 1 回 download し、`layout` で分割する（D2H はこの
 /// 2 回だけ。学習区間の外で呼ぶ）。download の後に poison と失敗トークンを再検査する
 /// （`sync_to_host`・`read_train_step_loss` と同じ A08）。
+///
+/// 既存の Tape 入口で beta の `+0.0`⇄`-0.0` を切り替えた store の状態は書き出せるが、
+/// [`import_adam_state`] では受理されない（`beta*_pow_t` の符号列が一致しないため）。
 pub fn export_adam_state(
     store: &DeviceParamStore,
     tape: &Tape,
@@ -451,6 +471,10 @@ pub fn export_adam_state(
 /// - 対象は optimizer 履歴の無い store（`adam_state`・SGD・RmsProp／Adagrad／LAMB の履歴なし、
 ///   pending なし）。違反は `InvalidArgument`。`Sgd` を渡しても `InvalidArgument`
 /// - param groups つき・`MemoryOps` なしは `Unsupported`
+/// - **契約（符号付きゼロ）**: 既存の Tape 入口（`step_device_param_store_adam`／`_adamw`）は beta の
+///   `+0.0`⇄`-0.0` 切り替えを受理するが、そうして作った store を [`export_adam_state`] した状態は、
+///   `beta*_pow_t` の符号列が逐次積と一致しないため本関数で import できない（`InvalidArgument`）。本入口の
+///   チェーン（新入口）は beta の符号切り替えを書き込み前に拒否する
 /// - **呼び出し側の保証前提**: `m`・`v` はスロット番号（ホスト optimizer のパラメータ登録順）で
 ///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
 ///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
@@ -496,6 +520,9 @@ pub fn import_adam_state(
     DeviceParamStore::validate_adam_hyperparams(WHO, &hp).map_err(map_backend_invalid)?;
     store
         .check_adam_state_guard(WHO, &hp)
+        .map_err(map_backend_invalid)?;
+    store
+        .check_adam_beta_sign_guard(WHO, &hp)
         .map_err(map_backend_invalid)?;
     if store.adam_state.is_some() || store.pending.is_some() {
         return Err(invalid(
@@ -825,5 +852,76 @@ mod tests {
             beyond_old_width > 0,
             "二乗法の誤差が 2^-40 を超える r を含める"
         );
+    }
+
+    /// 巨大な `r` で上界が緩まない（`p_l` へ戻らない）。`r >= 2^36` では上界は 1e-100 未満、どの `r` でも
+    /// 有限・非 NaN で `lo <= hi <= p_l`。実際の固定点（最小の非正規数・0）は受理し、`p_l` 自身・0.01・1e-3 は拒否する。
+    #[test]
+    fn upper_bound_stays_tight_for_huge_step_counts() {
+        let max_below_one = f32::from_bits(1.0f32.to_bits() - 1);
+        for (beta, limit) in [
+            (max_below_one, 1000u64),
+            (0.99999f32, 1000),
+            (0.9999999, 1000),
+        ] {
+            let p_l = host_pow(beta, limit);
+            let rs = [
+                1u64 << 30,
+                1 << 36,
+                1 << 40,
+                1_000_000_000_000_000_000,
+                2_700_000_000_000_000_000,
+                2_800_000_000_000_000_000,
+                3_000_000_000_000_000_000,
+                u64::MAX / 2,
+                u64::MAX - limit,
+            ];
+            for r in rs {
+                let (lo, hi) = reachable_range(beta as f64, p_l, r).unwrap();
+                assert!(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi && hi <= p_l);
+                if r >= 1 << 36 {
+                    assert!(hi < 1e-100, "beta {beta} r {r}: hi {hi:e}");
+                }
+                let n = limit + r;
+                for bad in [p_l, 0.01, 1e-3] {
+                    assert!(
+                        check(beta, n, bad, limit).is_err(),
+                        "beta {beta} n {n} bad {bad}"
+                    );
+                }
+                if r >= 1 << 36 {
+                    // 十分大きい `r` では実際の固定点（最小の非正規数。0 まで落ちる beta もある）に
+                    // 達しているので受理する。
+                    assert!(check(beta, n, 0.0, limit).is_ok(), "beta {beta} n {n}: 0.0");
+                    assert!(
+                        check(beta, n, f64::from_bits(1), limit).is_ok(),
+                        "beta {beta} n {n}: min"
+                    );
+                }
+            }
+            for n in [u64::MAX / 2, u64::MAX] {
+                assert!(check(beta, n, p_l, limit).is_err());
+                assert!(check(beta, n, 0.01, limit).is_err());
+                assert!(check(beta, n, 0.0, limit).is_ok());
+            }
+        }
+    }
+
+    /// 極端値の境界: `limit` ちょうど・`limit + 1`・`r = 1`・`u64::MAX`（panic・NaN なし）。
+    #[test]
+    fn boundary_step_counts_are_exact_or_in_range() {
+        let beta = 0.999f32;
+        let limit = 50u64;
+        let p_l = host_pow(beta, limit);
+        assert!(check(beta, limit, p_l, limit).is_ok());
+        assert!(check(beta, limit, p_l * (1.0 + 1e-12), limit).is_err());
+        let next = p_l * beta as f64;
+        assert!(check(beta, limit + 1, next, limit).is_ok());
+        assert!(check(beta, limit + 1, p_l * 0.99, limit).is_err());
+        let (lo, hi) = reachable_range(beta as f64, p_l, 1).unwrap();
+        assert!(lo <= next && next <= hi && hi / lo - 1.0 < 1e-9);
+        assert!(check(beta, u64::MAX, p_l, limit).is_err());
+        assert!(check(beta, u64::MAX, f64::NAN, limit).is_err());
+        assert!(check(beta, u64::MAX, f64::INFINITY, limit).is_err());
     }
 }

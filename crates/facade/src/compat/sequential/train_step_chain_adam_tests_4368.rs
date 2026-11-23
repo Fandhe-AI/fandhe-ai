@@ -986,10 +986,12 @@ fn ce_specific_validation_applies_to_the_optimizer_entry() {
         .unwrap();
 }
 
-/// 状態種別ガードは beta／eps／weight_decay を bit 単位で比べる: `+0.0` と `-0.0` の切り替え
-/// （`==` では等しい）も、書き込み前に `InvalidArgument` で拒否する（チェーン・Tape 経路、Adam・AdamW）。
+/// 符号付きゼロの切り替え: 既存 Tape 入口（`step_device_param_store_adam`／`_adamw`）は main と同じ
+/// `!=` 比較で beta・weight_decay の `±0.0` 切り替えを受理する。常駐チェーンの新入口は beta の
+/// 切り替えだけを書き込み前に `InvalidArgument` で拒否し（params 不変・export した状態も不変）、
+/// weight_decay の切り替えは受理する（Adam・AdamW）。
 #[test]
-fn signed_zero_hyperparameter_switch_is_rejected_before_any_write() {
+fn signed_zero_switch_follows_tape_but_chain_rejects_beta_sign_change() {
     let dims = [6usize, 4, 2];
     let model = build_mlp(&dims);
     let x = host_tensor(1, &[4, 6]);
@@ -1010,19 +1012,21 @@ fn signed_zero_hyperparameter_switch_is_rejected_before_any_write() {
         }
     };
     for decoupled in [false, true] {
-        // (最初の設定, 切り替え後の設定)。beta1 の符号付きゼロと weight_decay の符号付きゼロ。
-        for (first, second) in [
-            (cfg(decoupled, 0.0, 0.0), cfg(decoupled, -0.0, 0.0)),
-            (cfg(decoupled, -0.0, 0.0), cfg(decoupled, 0.0, 0.0)),
-            (cfg(decoupled, 0.9, 0.0), cfg(decoupled, 0.9, -0.0)),
-        ] {
-            // チェーン経路。
+        // (最初の設定, 切り替え後の設定, 常駐チェーンが拒否すべきか)。
+        let cases = [
+            (cfg(decoupled, 0.0, 0.0), cfg(decoupled, -0.0, 0.0), true),
+            (cfg(decoupled, -0.0, 0.0), cfg(decoupled, 0.0, 0.0), true),
+            (cfg(decoupled, 0.9, 0.0), cfg(decoupled, 0.9, -0.0), false),
+        ];
+        for (first, second, chain_rejects) in cases {
+            // 常駐チェーン経路。
             let tape = crate::tape();
             let mut store = model.init_device_param_store(&tape).unwrap();
             let xr = tape.upload_resident(&store, &x).unwrap();
             let yr = tape.upload_resident(&store, &y).unwrap();
             chain_step(&model, &tape, &mut store, &xr, &yr, &first);
             let before = tape.sync_device_param_store_to_host(&store).unwrap();
+            let state_before = export_adam_state(&store, &tape.0).unwrap().unwrap();
             let leaves = store.snapshot_resident_params(&tape.0).unwrap();
             let steps = model.build_device_chain_steps(&leaves).unwrap();
             let r = train_step_device_chain_with_optimizer(
@@ -1034,15 +1038,23 @@ fn signed_zero_hyperparameter_switch_is_rejected_before_any_write() {
                 &second,
                 ResidentChainLoss::Mse,
             );
-            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
             drop(steps);
             drop(leaves);
-            let after = tape.sync_device_param_store_to_host(&store).unwrap();
-            for (a, b) in before.iter().zip(&after) {
-                assert_eq!(bits(a), bits(b), "拒否は書き込み前（params 不変）");
+            if chain_rejects {
+                assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+                let after = tape.sync_device_param_store_to_host(&store).unwrap();
+                for (a, b) in before.iter().zip(&after) {
+                    assert_eq!(bits(a), bits(b), "拒否は書き込み前（params 不変）");
+                }
+                let state_after = export_adam_state(&store, &tape.0).unwrap().unwrap();
+                for (k, v) in &state_before {
+                    assert_eq!(bits(v), bits(&state_after[k]), "{k}: 状態不変");
+                }
+            } else {
+                assert!(r.is_ok(), "weight_decay の ±0.0 はチェーンでも受理: {r:?}");
             }
 
-            // Tape 経路。
+            // 既存 Tape 経路: main と同じ（どの切り替えも成功する）。
             let mut store = model.init_device_param_store(&tape).unwrap();
             let run = |store: &mut DeviceParamStore, opt: &ResidentChainOptimizer| {
                 let t = crate::tape_for(Device::Cpu).unwrap();
@@ -1062,9 +1074,43 @@ fn signed_zero_hyperparameter_switch_is_rejected_before_any_write() {
                 }
             };
             run(&mut store, &first).unwrap();
-            let r = run(&mut store, &second);
-            assert!(r.is_err(), "Tape 経路も ±0.0 の切り替えを拒否する");
+            run(&mut store, &second).expect("Tape 入口は ±0.0 の切り替えを main と同じく受理する");
         }
+    }
+}
+
+/// 契約: 既存 Tape 入口で beta の符号を切り替えた store から export した状態は、`beta*_pow_t` の符号列が
+/// `import_adam_state` の逐次積と一致しないため import できない（既存 Tape API の挙動は変えない）。
+#[test]
+fn state_exported_after_a_tape_beta_sign_switch_cannot_be_imported() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let x = host_tensor(1, &[4, 6]);
+    let y = host_tensor(2, &[4, 2]);
+    let cfg = |beta1: f32| AdamConfig {
+        beta1,
+        ..AdamConfig::default()
+    };
+    let mut store = model.init_device_param_store(&tape).unwrap();
+    for c in [cfg(0.0), cfg(-0.0)] {
+        let t = crate::tape_for(Device::Cpu).unwrap();
+        let xv = t.var_no_grad(&x);
+        let yv = t.var_no_grad(&y);
+        let pred = model.forward_resident(&t, &xv, &mut store).unwrap();
+        let loss = pred.mse_loss(&yv).unwrap();
+        let grads = t.backward_device_param_store(&loss, &store).unwrap();
+        t.step_device_param_store_adam(&mut store, &grads, &c)
+            .unwrap();
+    }
+    let state = export_adam_state(&store, &tape.0).unwrap().unwrap();
+    for opt in [
+        ResidentChainOptimizer::Adam(cfg(0.0)),
+        ResidentChainOptimizer::Adam(cfg(-0.0)),
+    ] {
+        let mut fresh = model.init_device_param_store(&tape).unwrap();
+        let r = import_adam_state(&mut fresh, &tape.0, &opt, &state);
+        assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
     }
 }
 

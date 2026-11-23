@@ -3170,16 +3170,38 @@ impl DeviceParamStore {
         }
         if let Some(state) = self.adam_state
             && (state.kind != hp.kind
-                // bit 比較: `+0.0` と `-0.0` は `==` では等しいが `beta^t` の符号列が変わる
-                // （`beta == -0.0` の逐次積は符号が交互になる）ため設定変更として拒否する。
-                || state.beta1.to_bits() != hp.beta1.to_bits()
-                || state.beta2.to_bits() != hp.beta2.to_bits()
-                || state.eps.to_bits() != hp.eps.to_bits()
-                || state.weight_decay.to_bits() != hp.weight_decay.to_bits())
+                || state.beta1 != hp.beta1
+                || state.beta2 != hp.beta2
+                || state.eps != hp.eps
+                || state.weight_decay != hp.weight_decay)
         {
             return Err(BackendError::InvalidArgument(format!(
                 "{who}: kind/beta1/beta2/eps/weight_decay changed mid-training; reconstruct the \
                  store to change these settings (lr may still be changed freely)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 常駐チェーンの新しい内部入口（`train_chain_optim`）だけが追加で通す beta の符号ガード
+    /// （[`Self::check_adam_state_guard`] の後）。`beta1`／`beta2` の `+0.0` と `-0.0` は `!=` では
+    /// 等しいが、`beta == -0.0` の `beta^t` は符号が交互になるため、切り替えると `beta*_pow_t` の符号列が
+    /// 食い違い export→import できなくなる。書き込み前に既存の「設定変更」と同じ型で拒否する。
+    /// 既存の Tape 入口（`step_adam`／`step_adamw`）は main と同じ `!=` のまま（この符号切り替えを
+    /// 受理する。契約: そのように切り替えた store の export は import できない）。`eps`／`weight_decay` は
+    /// bit 比較しない。
+    fn check_adam_beta_sign_guard(
+        &self,
+        who: &str,
+        hp: &AdamHyperparams,
+    ) -> Result<(), BackendError> {
+        if let Some(state) = self.adam_state
+            && (state.beta1.to_bits() != hp.beta1.to_bits()
+                || state.beta2.to_bits() != hp.beta2.to_bits())
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: the sign of beta1/beta2 (+0.0 / -0.0) changed mid-training; reconstruct \
+                 the store to change these settings"
             )));
         }
         Ok(())
