@@ -12,6 +12,7 @@
 //   - `sum += exp(v - mx)` を列順に f32 で逐次加算、`lse = mx + log(sum)`、行損失 `lse - row[t]`
 //   - 行損失を行順に f32 で逐次加算し `/ (float)m`（逆数乗算にしない）
 //   - backward: `e = exp(v - mx)` を書きながら逐次和 → 各要素 `/= sum` → `[t] -= 1` → `*= scale`
+//     （`v - mx < -80` の非目標要素だけは非正規化数の flush を避ける 2^64 退避経路。下記本体のコメント参照）
 // `exp`／`log` がホスト libm と bit 一致する保証はないため、bit 一致は要件にせず REQ-2 複合判定で
 // 検証する（`tests/cross_entropy_device_parity.rs`）。
 //
@@ -167,11 +168,25 @@ kernel void ce_backward_f32(
         dlogits[base + (ulong)j] = e;
         sum += e;
     }
+    // 最終書き出し。`e / sum` が f32 の非正規化数になる要素（`x = v - mx` が約 -87.3 未満）は、
+    // 非正規化数を 0 へ潰す環境（Apple GPU。#3218）では大きな有限 `scale`（例 1e38）を掛けても
+    // 0 のままになり、CPU の `(e / sum) * scale`（≒ 0.08）と食い違う。そこで `x < -80` の非目標要素は
+    // 2^64 を掛けた指数 `exp(x + 64)` を正規数域で計算し、`scale` を掛けてから 2^-64 を掛けて戻す
+    // （中間値を非正規化域へ落とさない。丸めは CPU と bit 一致しないが REQ-2 複合判定の範囲。tolerance は不変）。
+    // 目標要素・`x >= -80`・NaN（比較が偽）は従来どおり CPU 参照と同じ演算順。
+    float pow2_64 = 64.0f;
+    float pow2_m64 = as_type<float>(0x1F800000u);  // 2^-64
     for (uint j = 0u; j < c; ++j) {
-        dlogits[base + (ulong)j] /= sum;
-    }
-    dlogits[base + (ulong)t] -= 1.0f;
-    for (uint j = 0u; j < c; ++j) {
-        dlogits[base + (ulong)j] *= scale;
+        float xj = logits[base + (ulong)j] - mx;
+        if (j != t && xj < -80.0f) {
+            float q = exp(xj + pow2_64) / sum;
+            dlogits[base + (ulong)j] = (q * scale) * pow2_m64;
+        } else {
+            dlogits[base + (ulong)j] /= sum;
+            if (j == t) {
+                dlogits[base + (ulong)j] -= 1.0f;
+            }
+            dlogits[base + (ulong)j] *= scale;
+        }
     }
 }

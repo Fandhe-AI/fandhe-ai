@@ -159,29 +159,23 @@ fn forward_and_backward_match_cpu_under_req2() {
     );
 }
 
-#[test]
-#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-fn non_finite_logits_match_cpu_per_element() {
-    let _g = serialize();
+/// 1 バッチ（`[m, c]`）の forward／backward を CPU 部品と比べる。無限大は符号まで、NaN はクラスで一致、
+/// 有限は REQ-2 複合判定（`composite_close_f32`。tolerance は不変）。`what` は失敗時の識別用。
+fn assert_batch_matches_cpu(what: &str, x: &[f32], t: &[f32], m: usize, c: usize, scale: f32) {
     let ops = MetalBackendOps::new();
     let cpu = CpuBackendOps::new();
-    let (m, c) = (6usize, 5usize);
-    let mut x = logits_pattern(m * c, 2, Kind::Finite);
-    x[1] = f32::NAN; // 行 0
-    x[c + 2] = f32::INFINITY; // 行 1
-    x[2 * c + 3] = f32::NEG_INFINITY; // 行 2
-    let mut t = targets_for(m, c, 1);
-    t[3] = 2.0;
-    for j in 0..c {
-        x[3 * c + j] = f32::NEG_INFINITY; // 行 3 は全 -inf
-    }
-    // 行 4: 正解クラス（t[4]）に -inf。
-    t[4] = 1.0;
-    x[4 * c + 1] = f32::NEG_INFINITY;
-    let (xd_m, td_m) = (upload(&ops, &x, &[m, c]), upload(&ops, &t, &[m]));
-    let (xd_c, td_c) = (upload(&cpu, &x, &[m, c]), upload(&cpu, &t, &[m]));
+    let (xd_m, td_m) = (upload(&ops, x, &[m, c]), upload(&ops, t, &[m]));
+    let (xd_c, td_c) = (upload(&cpu, x, &[m, c]), upload(&cpu, t, &[m]));
     let tok = DispatchFailureCell::new();
-
+    let class_eq = |g: f32, w: f32, label: &str| {
+        if w.is_nan() {
+            assert!(g.is_nan(), "{what} {label}: want NaN got {g}");
+        } else if w.is_infinite() {
+            assert_eq!(g, w, "{what} {label}: infinity sign");
+        } else {
+            assert!(composite_close_f32(g, w), "{what} {label}: {g} vs {w}");
+        }
+    };
     let want_l = download(
         &cpu,
         &cpu.cross_entropy_loss_device_tracked(&xd_c, &td_c, &tok)
@@ -192,19 +186,7 @@ fn non_finite_logits_match_cpu_per_element() {
         &ops.cross_entropy_loss_device_tracked(&xd_m, &td_m, &tok)
             .unwrap(),
     )[0];
-    // 無限大は符号まで、NaN はクラスで一致。有限なら REQ-2。
-    if want_l.is_nan() {
-        assert!(got_l.is_nan(), "loss: want NaN got {got_l}");
-    } else if want_l.is_infinite() {
-        assert_eq!(got_l, want_l, "loss: infinity sign");
-    } else {
-        assert!(
-            composite_close_f32(got_l, want_l),
-            "loss {got_l} vs {want_l}"
-        );
-    }
-
-    let scale = 1.0 / m as f32;
+    class_eq(got_l, want_l, "loss");
     let want_g = download(
         &cpu,
         &cpu.cross_entropy_loss_backward_device_tracked(&xd_c, &td_c, scale, &tok)
@@ -216,18 +198,60 @@ fn non_finite_logits_match_cpu_per_element() {
             .unwrap(),
     );
     for (i, (g, w)) in got_g.iter().zip(&want_g).enumerate() {
-        if w.is_nan() {
-            assert!(g.is_nan(), "grad[{i}]: want NaN got {g}");
-        } else if w.is_infinite() {
-            assert_eq!(g, w, "grad[{i}]: infinity sign");
-        } else {
-            assert!(composite_close_f32(*g, *w), "grad[{i}] {g} vs {w}");
-        }
+        class_eq(*g, *w, &format!("grad[{i}]"));
     }
     assert!(
         sync_and_take(&ops, &tok).is_none(),
-        "非有限 logits は検査失敗ではない"
+        "{what}: 非有限 logits・大きな scale は検査失敗ではない"
     );
+}
+
+/// 非有限 logits は 1 ケース 1 行のバッチに分けて個別に比べる（別の行の誤りを平均で隠さない）。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn non_finite_logits_match_cpu_per_element() {
+    let _g = serialize();
+    let c = 5usize;
+    let finite = logits_pattern(c, 2, Kind::Finite);
+    let scale = 1.0f32;
+    // (名前, logits 行, target)
+    let mut cases: Vec<(&str, Vec<f32>, f32)> = Vec::new();
+    cases.push(("finite", finite.clone(), 1.0));
+    let mut r = finite.clone();
+    r[1] = f32::NAN;
+    cases.push(("nan", r, 0.0));
+    let mut r = finite.clone();
+    r[2] = f32::INFINITY;
+    cases.push(("+inf", r, 0.0));
+    let mut r = finite.clone();
+    r[3] = f32::NEG_INFINITY;
+    cases.push(("-inf 非正解", r, 0.0));
+    cases.push(("全 -inf", vec![f32::NEG_INFINITY; c], 2.0));
+    let mut r = finite.clone();
+    r[1] = f32::NEG_INFINITY;
+    cases.push(("正解 -inf（行損失 +inf）", r, 1.0));
+    for (name, row, t) in &cases {
+        assert_batch_matches_cpu(name, row, &[*t], 1, c, scale);
+    }
+}
+
+/// 逆伝播で `exp(x - mx)` が f32 の非正規化数になる要素へ大きな有限 `scale` を掛けるケース
+/// （CPU は `(e / sum) * scale`。非正規化数を 0 へ潰すと 0 になる。tolerance は緩めない）。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn large_finite_scale_keeps_denormal_intermediates() {
+    let _g = serialize();
+    for scale in [1e38f32, -1e38, 1e30, 3.0e38] {
+        assert_batch_matches_cpu("denormal-exp", &[0.0, -90.0], &[0.0], 1, 2, scale);
+        assert_batch_matches_cpu(
+            "denormal-exp-wide",
+            &[0.0, -90.0, -88.0, -100.0, -87.0],
+            &[2.0],
+            1,
+            5,
+            scale,
+        );
+    }
 }
 
 #[test]

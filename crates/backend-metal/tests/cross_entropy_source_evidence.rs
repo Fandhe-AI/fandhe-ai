@@ -8,25 +8,49 @@
 
 const SRC: &str = include_str!("../src/shaders/cross_entropy.metal");
 
-/// REQ-8: 全カーネルの手動境界チェック（行ガード・列ループ上限・行起点 `ulong`）。
+/// `//` 行コメントを除いたソース（説明コメント中の語句で検査が通らないようにする）。
+fn strip_comments(src: &str) -> String {
+    src.lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// コメントを除いたカーネル `name` の本体（`kernel void name(` から次の `kernel void` まで）。
+fn kernel_body(name: &str) -> String {
+    let code = strip_comments(SRC);
+    let head = format!("kernel void {name}(");
+    let start = code
+        .find(&head)
+        .unwrap_or_else(|| panic!("カーネル {name} が見つかりません"));
+    let rest = &code[start + head.len()..];
+    let end = rest.find("kernel void").unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// REQ-8: 全カーネルの手動境界チェック（行ガード・列ループ上限・行起点 `ulong`）を
+/// コメントを除いた各カーネル本体で個別に検査する。
 #[test]
 fn ce_kernels_keep_manual_bounds_checks() {
-    assert_eq!(
-        SRC.matches("if (s >= m)").count(),
-        2,
-        "ce_row_loss_f32・ce_backward_f32 の行ガード `s >= m`"
-    );
-    assert!(SRC.contains("j < c"), "列ループ上限 `j < c`");
+    for name in ["ce_row_loss_f32", "ce_backward_f32"] {
+        let body = kernel_body(name);
+        assert!(body.contains("if (s >= m)"), "{name}: 行ガード `s >= m`");
+        assert!(
+            body.contains("ulong base = (ulong)s * (ulong)c;"),
+            "{name}: 行起点は ulong（u32 オーバーフローで境界検査を迂回させない）"
+        );
+        let loops = body.matches("for (uint j = 0u;").count();
+        let bounded = body.matches("for (uint j = 0u; j < c; ++j)").count();
+        assert!(loops >= 2, "{name}: 列ループが想定数ない");
+        assert_eq!(loops, bounded, "{name}: すべての列ループの上限が `j < c`");
+    }
+    let fin = kernel_body("ce_finalize_f32");
     assert!(
-        SRC.contains("ulong base = (ulong)s * (ulong)c;"),
-        "行起点は ulong（u32 オーバーフローで境界検査を迂回させない）"
-    );
-    assert!(
-        SRC.contains("for (ulong s = 0; s < (ulong)m; ++s)"),
+        fin.contains("for (ulong s = 0; s < (ulong)m; ++s)"),
         "finalize の行ループ上限は ulong"
     );
     assert!(
-        SRC.contains("if (tid != 0u)"),
+        fin.contains("if (tid != 0u)"),
         "finalize は 1 スレッドだけが動く"
     );
 }
