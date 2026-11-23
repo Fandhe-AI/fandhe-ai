@@ -675,8 +675,8 @@ fn check_state_key_set(
 ///   確認（`decode_state_dict` がキー名を複製する前。拒否メッセージには件数だけを入れ、外部のキー文字列は
 ///   並べない）→ `num_slots`（0 か `layout` 長）と各テンソルの shape を `layout` と突合 →
 ///   `decode_state_dict`（kind・値域・ホスト側の稠密化。大きさは上の突合で `layout` に有界）→
-///   バッファ長・二次モーメント `v` の符号 → `beta*_pow_t` と `step_count` の整合（両 beta の O(1) 拒否を
-///   先に行い、最も重い逐次再現を最後に置く）。**デバイスの確保・転送はすべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
+///   バッファ長 → 両 beta の O(1) 拒否（`beta*_pow_t` と `step_count` の事前検査）→ 二次モーメント `v` の符号
+///   （全要素の走査。処理量は要素数に比例）→ 逐次再現（最も重いので最後）。**デバイスの確保・転送はすべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
 ///   `1.0` から再現して検査する。再現の前に O(1) で、NaN・符号ビットが負（`-0.0` を含む）・`beta` 超・
 ///   終着点 `from_bits(K)` 未満を拒否する。再現は、`step_count` に達する・固定点（アンダーフロー等で値が
@@ -832,8 +832,8 @@ pub fn import_adam_state(
     // 取り込むと、再開直後の bias correction が連続実行と変わる。`beta == ±0.0` のゼロの符号は更新値に
     // 影響しない（`1 - (±0.0) == 1.0`）ため照合せず、復元先の beta と `step_count` から求めた符号へ
     // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
-    // 逐次再現は最も重い検査なので、O(1) の検査（キー・shape・バッファ長・`v` の符号）をすべて終えた
-    // 後に置き、両 beta の O(1) 拒否 → 同一 beta の再現共有 → 単調性による早期拒否の順で絞る。
+    // 逐次再現は最も重い検査なので、軽い検査（キー・shape・バッファ長・両 beta の O(1) 拒否・
+    // 全要素走査の `v` の符号）をすべて終えた後に置き、両 beta の O(1) 拒否 → 同一 beta の再現共有 → 単調性による早期拒否の順で絞る。
     let (beta1_pow_t, beta2_pow_t) = replay_beta_pow_pair(
         WHO,
         (hp.beta1, hp.beta2),
@@ -1457,7 +1457,7 @@ mod tests {
                     let w1: Vec<_> = cands1.iter().map(|&r| naive_pow(b1, n, r, limit)).collect();
                     let w2: Vec<_> = cands2.iter().map(|&r| naive_pow(b2, n, r, limit)).collect();
                     for (i1, &r1) in cands1.iter().enumerate() {
-                        for (i2, &r2) in cands2.iter().enumerate().step_by(3) {
+                        for (i2, &r2) in cands2.iter().enumerate() {
                             let (want1, want2) = (w1[i1], w2[i2]);
                             let got = check_beta_pow_pair("t", (b1, b2), n, (r1, r2), limit);
                             match (want1, want2) {

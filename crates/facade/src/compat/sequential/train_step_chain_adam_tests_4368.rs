@@ -63,6 +63,8 @@ pub(super) struct Req2Tally {
     pub(super) max_rel: f64,
     pub(super) first_fail: Option<String>,
     pub(super) fails: usize,
+    /// bit 不一致（NaN のクラス一致は除く）の最初の例。`Judge::Bits` の合否に使う。
+    pub(super) first_bit_mismatch: Option<String>,
 }
 
 impl Req2Tally {
@@ -72,6 +74,8 @@ impl Req2Tally {
             self.compared += 1;
             if a.to_bits() != e.to_bits() && !(a.is_nan() && e.is_nan()) {
                 self.bit_mismatch += 1;
+                self.first_bit_mismatch
+                    .get_or_insert_with(|| format!("{what} idx {i}: {a} vs {e}"));
             }
             let diff = (f64::from(a) - f64::from(e)).abs();
             let scale = f64::from(a).abs().max(f64::from(e).abs()).max(1e-12);
@@ -88,26 +92,49 @@ impl Req2Tally {
         }
     }
 
-    /// 結果を出力してから判定する（外れても実測が残る）。
-    fn finish(&self, label: &str) {
+    /// bit 一致と REQ-2 の両方の結果を**判定より先に**出力してから、`judge` で合否を決める
+    /// （`Bits` は bit 不一致 0 が合格、`Req2` は統一複合判定の外れ 0 が合格）。
+    fn finish(&self, label: &str, judge: Judge) {
         println!(
-            "{label}: compared={} bit_mismatch={} max_abs={:e} max_rel={:e} req2_fails={}",
+            "{label}: judge={judge:?} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} req2_fails={}",
             self.compared, self.bit_mismatch, self.max_abs, self.max_rel, self.fails
         );
-        assert_eq!(self.fails, 0, "{label}: REQ-2 外れ {:?}", self.first_fail);
+        match judge {
+            Judge::Bits => assert_eq!(
+                self.bit_mismatch, 0,
+                "{label}: bit 不一致 {:?}",
+                self.first_bit_mismatch
+            ),
+            Judge::Req2 => assert_eq!(self.fails, 0, "{label}: REQ-2 外れ {:?}", self.first_fail),
+        }
     }
 }
 
-/// `judge` に従って 2 つの列を比べる（`Bits` はその場で assert、`Req2` は集計へ積む）。
-fn judge_slices(judge: Judge, tally: &mut Req2Tally, actual: &[f32], expected: &[f32], what: &str) {
-    match judge {
-        Judge::Bits => {
-            let a: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
-            let e: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
-            assert_bits_or_nan_class(&a, &e, what);
-        }
-        Judge::Req2 => tally.add(actual, expected, what),
-    }
+/// 2 つの列を集計へ積む（合否は `Req2Tally::finish` が `judge` に従って出力後に決める）。
+fn judge_slices(
+    _judge: Judge,
+    tally: &mut Req2Tally,
+    actual: &[f32],
+    expected: &[f32],
+    what: &str,
+) {
+    tally.add(actual, expected, what);
+}
+
+/// 実測ログ用の構成ラベル（optimizer の種類・weight_decay・学習率）。lr が step ごとに変わる列は
+/// 最小〜最大を示す。
+fn opts_label(opts: &[ResidentChainOptimizer]) -> String {
+    let one = |o: &ResidentChainOptimizer| match o {
+        ResidentChainOptimizer::Adam(c) => ("Adam", c.weight_decay, c.lr),
+        ResidentChainOptimizer::AdamW(c) => ("AdamW", c.weight_decay, c.lr),
+        ResidentChainOptimizer::Sgd(c) => ("Sgd", c.weight_decay, c.lr),
+        _ => ("other", f32::NAN, f32::NAN),
+    };
+    let (name, wd, _) = one(&opts[0]);
+    let lrs: Vec<f32> = opts.iter().map(|o| one(o).2).collect();
+    let lo = lrs.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = lrs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    format!("{name} wd={wd} lr={lo}..{hi} steps={}", opts.len())
 }
 
 /// Adam（`decoupled == false`）／AdamW（`true`）の設定。`lr` 以外は固定。
@@ -236,9 +263,10 @@ pub(super) fn compare_chain_with_tape_adam(
             );
         }
     }
-    if judge == Judge::Req2 {
-        tally.finish(&format!("MSE {device:?} {dims:?} batch {batch}"));
-    }
+    tally.finish(
+        &format!("MSE {device:?} {dims:?} batch {batch} {}", opts_label(opts)),
+        judge,
+    );
 }
 
 fn constant_lr(decoupled: bool, lr: f32, wd: f32, steps: usize) -> Vec<ResidentChainOptimizer> {
@@ -1023,9 +1051,10 @@ pub(super) fn compare_ce_chain_with_tape(
             );
         }
     }
-    if judge == Judge::Req2 {
-        tally.finish(&format!("CE {device:?} {dims:?} batch {batch}"));
-    }
+    tally.finish(
+        &format!("CE {device:?} {dims:?} batch {batch} {}", opts_label(opts)),
+        judge,
+    );
 }
 
 #[test]
@@ -1450,7 +1479,7 @@ fn req2_tally_rejects_outliers_and_non_finite_and_accepts_close_values() {
     ok.add(&a, &b, "close");
     assert_eq!((ok.compared, ok.fails), (3, 0));
     assert_eq!(ok.bit_mismatch, 2);
-    ok.finish("self-test ok");
+    ok.finish("self-test ok", Judge::Req2);
     for bad in [
         ([1.0f32], [1.1f32]),
         ([f32::NAN], [1.0]),
@@ -1470,7 +1499,7 @@ fn req2_tally_rejects_outliers_and_non_finite_and_accepts_close_values() {
 fn req2_tally_finish_panics_after_printing_when_a_value_is_out() {
     let mut t = Req2Tally::default();
     t.add(&[1.0], &[2.0], "out");
-    t.finish("self-test out");
+    t.finish("self-test out", Judge::Req2);
 }
 
 /// CPU でも `Req2` を通す（bit 不一致は 0 のはず）。実機で使う比較経路が CI で動くことの担保。
@@ -1487,20 +1516,20 @@ fn cpu_req2_judge_path_runs_for_mse_and_ce() {
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_suite(device: Device) {
     // MSE × Adam／AdamW × weight_decay 0／>0。実機は未測定のため、bit 不一致件数と REQ-2 統一複合判定の
-    // 結果の両方を記録する（`Judge::Req2`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
+    // 結果の両方を記録する（`Judge::Bits`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
     // 実測値を記録したうえで `Judge::Bits`（厳密判定）へ固定する。許容誤差定数は変えない。
     for decoupled in [false, true] {
         for wd in [0.0f32, 1e-2] {
             compare_chain_with_tape_adam(
                 device,
-                Judge::Req2,
+                Judge::Bits,
                 &[784, 256, 10],
                 64,
                 &constant_lr(decoupled, 1e-2, wd, 4),
             );
             compare_chain_with_tape_adam(
                 device,
-                Judge::Req2,
+                Judge::Bits,
                 &[784, 128, 64, 10],
                 64,
                 &constant_lr(decoupled, 5e-3, wd, 3),
@@ -1509,7 +1538,7 @@ fn device_adam_suite(device: Device) {
         // 端数形状（batch 1・奇数幅）。
         compare_chain_with_tape_adam(
             device,
-            Judge::Req2,
+            Judge::Bits,
             &[7, 13, 5],
             1,
             &constant_lr(decoupled, 1e-2, 1e-2, 3),
@@ -1519,14 +1548,14 @@ fn device_adam_suite(device: Device) {
             .iter()
             .map(|&lr| adam_opt(decoupled, lr, 1e-2))
             .collect();
-        compare_chain_with_tape_adam(device, Judge::Req2, &[32, 16, 4], 8, &opts);
+        compare_chain_with_tape_adam(device, Judge::Bits, &[32, 16, 4], 8, &opts);
     }
     // 状態の書き出し → 取り込みの持ち越し。
     carry_over_adam_bit_exact(device);
 }
 
-/// 実機共通の CE 本体。未測定のため bit 不一致の件数・最大誤差を先に出力し、合否は REQ-2 統一複合判定で決める。
-/// bit 一致が実機で成立した構成は、実測後に `Judge::Bits` へ固定する。
+/// 実機共通の CE 本体。未実測のため既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
+/// 先に出力する。bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
 /// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {
@@ -1534,7 +1563,7 @@ fn device_adam_ce_suite(device: Device) {
         for wd in [0.0f32, 1e-2] {
             compare_ce_chain_with_tape(
                 device,
-                Judge::Req2,
+                Judge::Bits,
                 &[784, 256, 10],
                 64,
                 &constant_lr(decoupled, 1e-2, wd, 4),
@@ -1542,7 +1571,7 @@ fn device_adam_ce_suite(device: Device) {
         }
         compare_ce_chain_with_tape(
             device,
-            Judge::Req2,
+            Judge::Bits,
             &[7, 13, 5],
             1,
             &constant_lr(decoupled, 1e-2, 1e-2, 3),
@@ -1565,7 +1594,7 @@ mod cuda {
 
     #[test]
     #[ignore = "CUDA 実機依存（常駐チェーンの CrossEntropy 部品 #4364 が必要）。CI では実行しない"]
-    fn cuda_adam_ce_chain_matches_tape_path_req2() {
+    fn cuda_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Cuda(0));
     }
@@ -1587,7 +1616,7 @@ mod metal {
 
     #[test]
     #[ignore = "Metal 実機依存（常駐チェーンの CrossEntropy 部品 #4365 が必要）。CI では実行しない"]
-    fn metal_adam_ce_chain_matches_tape_path_req2() {
+    fn metal_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Metal);
     }

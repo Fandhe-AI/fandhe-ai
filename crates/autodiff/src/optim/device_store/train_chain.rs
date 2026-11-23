@@ -4052,8 +4052,8 @@ mod tests {
         }
     }
 
-    /// `v` が負で `beta*_pow_t` も不整合な state では、O(1) の `v` の符号エラーが逐次再現より先に返る
-    /// （#4369。処理量の高い検査を最後に置く）。受理される state は従来どおり往復できる。
+    /// `v` が負で `beta*_pow_t` も不整合な state では、`v` の符号エラー（全要素走査）が逐次再現より先に返る
+    /// （#4369。両 beta の O(1) 拒否を通過する値の場合。処理量の高い逐次再現を最後に置く）。受理される state は従来どおり往復できる。
     #[test]
     fn import_reports_the_v_sign_before_replaying_the_beta_powers() {
         use crate::nn::optim::state_dict::{
