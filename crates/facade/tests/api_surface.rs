@@ -52201,13 +52201,18 @@ fn rocm_device_usage_doctests_are_present_and_compiled() {
     assert!(!doctest_probe_violations("t", &ignored, &needle).is_empty());
 }
 /// イシュー #4363: 常駐チェーンの CrossEntropy 内部入口（`optim::resident_train_chain`）は
-/// facade の公開面に出ない。`train_step_device_chain_with_loss`・`upload_class_targets` は
+/// facade の公開面に出ない。`train_step_device_chain_with_loss`・`upload_class_targets`・
+/// `validate_train_step_device_chain_with_loss` は
 /// `autodiff/src/optim/device_store/train_chain.rs` に 1 件ずつだけ宣言され、facade の `src/` の
 /// 非テストファイル（`*_tests_*.rs` 以外）は内部入口名を含む `pub use`（再エクスポート）を持たない。
 /// 内部呼び出し（設計記録 §17 の `fit_on` 内部実装等）は公開面に出ないため許容する。
 #[test]
 fn workspace_keeps_resident_train_chain_entry_internal() {
-    const NAMES: [&str; 2] = ["train_step_device_chain_with_loss", "upload_class_targets"];
+    const NAMES: [&str; 3] = [
+        "train_step_device_chain_with_loss",
+        "upload_class_targets",
+        "validate_train_step_device_chain_with_loss",
+    ];
     const MENTIONS: [&str; 5] = [
         "resident_train_chain",
         "train_step_device_chain_with_loss",

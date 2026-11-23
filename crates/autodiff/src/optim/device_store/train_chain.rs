@@ -217,6 +217,9 @@ struct ChainScratch {
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
+    /// loss 部品が捨てた前 step の loss バッファ（`hold` とは別に持ち、書き込み前の失敗では
+    /// 取り戻して直前の loss を保全する。それ以外では `hold` へ合流する）。
+    retired_loss: Vec<DeviceBuffer<f32>>,
     reuse: ReuseQueues,
     /// 部品ごとの `_into` 対応状況（encode 中に更新し、呼び出し側が store へ書き戻す）。
     caps: TrainChainCaps,
@@ -245,8 +248,15 @@ impl ChainScratch {
         }
     }
 
+    /// 書き込み前の失敗で、前 step の loss バッファを（まだ上書きされていなければ）取り戻す。
+    /// 未消費のまま残った分、または loss 部品が `Unsupported` で退避した分が対象（#4363・§9）。
+    fn take_prior_loss(&mut self) -> Option<DeviceBuffer<f32>> {
+        self.reuse.loss.take().or_else(|| self.retired_loss.pop())
+    }
+
     /// 未消費の再利用バッファを `hold` へ移す。
     fn drain_reuse_into_hold(&mut self) {
+        self.hold.append(&mut self.retired_loss);
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
         self.hold.extend(r.dpred);
@@ -537,6 +547,7 @@ impl DeviceParamStore {
 
         let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
         let reuse_loss = self.train_chain_loss.take();
+        let prev_generation = self.train_chain_generation;
         if reuse_loss.is_some() {
             self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         }
@@ -552,6 +563,18 @@ impl DeviceParamStore {
         self.train_chain_caps = scratch.caps;
         self.train_chain_grad = Some(grad);
         if let Err((e, written)) = encoded {
+            // 書き込み前の失敗は「ストア不変」の契約（§9）。直前の loss と世代を元へ戻す。
+            let unchanged = !written
+                && matches!(
+                    e,
+                    BackendError::Unsupported(_)
+                        | BackendError::DeviceContextCaptureInProgress { .. }
+                );
+            let prior_loss = if unchanged {
+                scratch.take_prior_loss()
+            } else {
+                None
+            };
             let (loss_opt, hold) = scratch.into_held();
             // 成功経路と同様、中間バッファは GPU 処理の完了まで store が保持する（loss も含む）。
             let mut keep = hold;
@@ -559,12 +582,10 @@ impl DeviceParamStore {
             self.train_chain_hold = keep;
             // 書き込み前の `Unsupported`・一時的な capture 衝突だけが「何も変わっていない」ことを
             // 保証できる。
-            let unchanged = !written
-                && matches!(
-                    e,
-                    BackendError::Unsupported(_)
-                        | BackendError::DeviceContextCaptureInProgress { .. }
-                );
+            if let Some(l) = prior_loss {
+                self.train_chain_loss = Some(l);
+                self.train_chain_generation = prev_generation;
+            }
             if !unchanged {
                 self.poisoned.store(true, Ordering::SeqCst);
             } else if velocity_is_new {
@@ -1176,7 +1197,7 @@ impl DeviceParamStore {
                 loss_part,
                 &mut scratch.caps,
                 reuse_loss,
-                &mut scratch.hold,
+                &mut scratch.retired_loss,
                 &mut |o| match loss_kind {
                     ChainLoss::Mse => {
                         ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
@@ -1368,7 +1389,8 @@ pub fn train_step_device_chain_with_loss<'t>(
 /// 事前検証が最終層の幅との一致を強制する。
 ///
 /// # 判定順（H2D より前にすべて済ませる）
-/// 1. rank 1（不一致は `Shape`）
+/// 1. rank 1（不一致は `Shape`）。続けて shape が `[batch]` と完全一致すること（不一致は `Shape`。
+///    E5 や転送より先に、既存の `Var::cross_entropy_loss` と同じ形状エラーで返す。§4 の優先順位）
 /// 2. 既存のクラス範囲検証（`check_class_targets_in_range`。範囲外は E5 ではなく従来の
 ///    `InvalidArgument` のまま返す）
 /// 3. E5: 有効な添字が 2^24 を超えるとき（f32 で厳密に表せない）だけ
@@ -1379,6 +1401,7 @@ pub fn upload_class_targets(
     tape: &Tape,
     targets: &fandhe_ai_tensor_core::Tensor<i32>,
     num_classes: usize,
+    batch: usize,
 ) -> Result<ResidentInput, crate::AutodiffError> {
     use crate::AutodiffError;
     store.check_not_poisoned()?;
@@ -1388,6 +1411,14 @@ pub fn upload_class_targets(
             fandhe_ai_tensor_core::ShapeError::RankMismatch {
                 expected: 1,
                 actual: targets.shape().len(),
+            },
+        ));
+    }
+    if targets.shape() != [batch] {
+        return Err(AutodiffError::Shape(
+            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                lhs: targets.shape().to_vec(),
+                rhs: vec![batch],
             },
         ));
     }
@@ -2028,7 +2059,7 @@ mod tests {
     ) -> Result<ResidentInput, crate::AutodiffError> {
         let t =
             Tensor::<i32>::new((0..M as i32).map(|i| i % classes as i32).collect(), &[M]).unwrap();
-        upload_class_targets(store, tape, &t, classes)
+        upload_class_targets(store, tape, &t, classes, M)
     }
 
     fn run(
@@ -2856,12 +2887,37 @@ mod tests {
     }
 
     #[test]
+    fn ce_unsupported_after_mse_success_keeps_previous_loss_readable() {
+        let (tape, mut store, _c) = setup(Fault::CeUnsupported);
+        let loss = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let before = store.read_train_step_loss(&tape, &loss).unwrap();
+        let steps_before = store.step_count;
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.step_count, steps_before);
+        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
+    }
+
+    #[test]
+    fn upload_class_targets_rejects_wrong_batch_length_before_e5_and_h2d() {
+        let (tape, store, c) = setup(Fault::None);
+        let before = count(&c.upload);
+        let tg = Tensor::<i32>::new(vec![0, (1 << 24) + 1], &[2]).unwrap();
+        let r = upload_class_targets(&store, &tape, &tg, (1 << 24) + 2, 3);
+        assert!(matches!(r, Err(crate::AutodiffError::Shape(_))), "{r:?}");
+        assert_eq!(count(&c.upload), before);
+    }
+
+    #[test]
     fn upload_class_targets_checks_range_before_e5_and_skips_h2d_on_error() {
         let (tape, store, c) = setup(Fault::None);
         let up = |vals: Vec<i32>, classes: usize| {
             let n = vals.len();
             let tg = Tensor::<i32>::new(vals, &[n]).unwrap();
-            upload_class_targets(&store, &tape, &tg, classes)
+            upload_class_targets(&store, &tape, &tg, classes, n)
         };
         let before = count(&c.upload);
         // 範囲外（負・t == C）は既存の InvalidArgument で、E5 では置き換えない。
@@ -2890,7 +2946,7 @@ mod tests {
         // rank 2 は拒否。
         let t2 = Tensor::<i32>::new(vec![0, 1], &[1, 2]).unwrap();
         assert!(matches!(
-            upload_class_targets(&store, &tape, &t2, 4),
+            upload_class_targets(&store, &tape, &t2, 4, 2),
             Err(crate::AutodiffError::Shape(_))
         ));
         assert_eq!(count(&c.upload), before + 1);

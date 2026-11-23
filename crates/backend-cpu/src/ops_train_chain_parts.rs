@@ -516,11 +516,12 @@ fn nan_propagating_max(a: f32, b: f32) -> f32 {
     }
 }
 
-/// [`ce_inputs`] の戻り値（logits スライス・m・C・検証済み添字）。
-type CeInputs<'a> = (&'a [f32], usize, usize, Vec<usize>);
+/// [`ce_inputs`] の戻り値（logits スライス・m・C・検証済みの f32 符号化添字）。
+type CeInputs<'a> = (&'a [f32], usize, usize, &'a [f32]);
 
 /// CE 部品の入力検査。logits `[m, C]`・targets `[m]`（f32 符号化のクラス添字）を検証し、
-/// `(logits の行優先スライス, m, C, 検証済みの添字配列)` を返す。
+/// `(logits の行優先スライス, m, C, 検証済みの添字スライス)` を返す。
+/// 添字は確保せず全件を先に検証し、呼び出し側が検証済みの値を `t as usize` で復号する。
 /// 添字は**復号前に**有限・整数・`0 <= t < C` を確かめる（REQ-8・A03）。書き込みより前に呼ぶ。
 /// 空形状（`m == 0` または `C == 0`）は確保経路・呼び出し側へ任せるため `Unsupported`。
 fn ce_inputs<'a>(
@@ -546,7 +547,6 @@ fn ce_inputs<'a>(
     }
     let x = buffer_slice(logits)?;
     let t_raw = buffer_slice(targets)?;
-    let mut idx = Vec::with_capacity(m);
     for &t in t_raw {
         // `c as f32` は C > 2^24 で丸められるため、範囲判定は丸めを伴わない整数比較で行う
         // （決定記録 §4 E5 の符号化範囲。f32 は 2^24 超でも整数値を表せるが C 側が丸まる）。
@@ -561,10 +561,8 @@ fn ce_inputs<'a>(
         if ti >= c as u64 {
             return Err(invalid(format!("{ctx}: target {ti} out of range [0, {c})")));
         }
-        let ti = ti as usize;
-        idx.push(ti);
     }
-    Ok((x, m, c, idx))
+    Ok((x, m, c, t_raw))
 }
 
 /// `cross_entropy_loss_device`／`..._into_tracked` の共有本体。出力は shape `[]`。
@@ -578,12 +576,13 @@ pub(super) fn cross_entropy_loss_device_core(
     } else {
         "cross_entropy_loss_device"
     };
-    let (x, m, c, idx) = ce_inputs(logits, targets, ctx)?;
+    let (x, m, c, t_raw) = ce_inputs(logits, targets, ctx)?;
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, &[])?;
     }
     let mut total = 0f32;
-    for (s, &t) in idx.iter().enumerate() {
+    for (s, &t) in t_raw.iter().enumerate() {
+        let t = t as usize;
         let row = x
             .get(s * c..(s + 1) * c)
             .ok_or_else(|| invalid(format!("{ctx}: logits row {s} out of range")))?;
@@ -621,7 +620,7 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     } else {
         "cross_entropy_loss_backward_device"
     };
-    let (x, m, c, idx) = ce_inputs(logits, targets, ctx)?;
+    let (x, m, c, t_raw) = ce_inputs(logits, targets, ctx)?;
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, logits.shape())?;
     }
@@ -629,7 +628,8 @@ pub(super) fn cross_entropy_loss_backward_device_core(
         ShapeError::ElementCountOverflow,
     ))?;
     let run = |dst: &mut [f32]| -> Result<(), BackendError> {
-        for (s, &t) in idx.iter().enumerate() {
+        for (s, &t) in t_raw.iter().enumerate() {
+            let t = t as usize;
             let (lo, hi) = (s * c, (s + 1) * c);
             let row = x
                 .get(lo..hi)

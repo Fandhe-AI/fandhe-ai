@@ -81,7 +81,7 @@ fn compare_ce_with_tape_path(dims: &[usize], batch: usize, config: &SgdConfig, s
     let mut store_a = model.init_device_param_store(&tape).unwrap();
     let mut store_b = model.init_device_param_store(&tape).unwrap();
     let x_res = tape.upload_resident(&store_a, &x).unwrap();
-    let y_res = upload_class_targets(&store_a, &tape.0, &targets, classes).unwrap();
+    let y_res = upload_class_targets(&store_a, &tape.0, &targets, classes, batch).unwrap();
 
     for step in 0..steps {
         let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
@@ -183,14 +183,14 @@ fn e5_returns_unsupported_and_keeps_store_usable() {
     let before = snapshot(&store);
     let t = Tensor::new(vec![(1 << 24) + 1], &[1]).unwrap();
     // C が小さければ範囲外（既存の InvalidArgument のまま。E5 で置き換えない）。
-    let r = upload_class_targets(&store, &tape.0, &t, 3);
+    let r = upload_class_targets(&store, &tape.0, &t, 3, 1);
     assert!(
         matches!(r, Err(AutodiffError::InvalidArgument(_))),
         "{:?}",
         r.err()
     );
     // C が 2^24 を超えるときだけ E5。
-    let r = upload_class_targets(&store, &tape.0, &t, (1 << 24) + 2);
+    let r = upload_class_targets(&store, &tape.0, &t, (1 << 24) + 2, 1);
     assert!(
         matches!(r, Err(AutodiffError::Backend(BackendError::Unsupported(_)))),
         "{:?}",
@@ -199,5 +199,5 @@ fn e5_returns_unsupported_and_keeps_store_usable() {
     assert_eq!(before, snapshot(&store));
     // 続けて通常の upload が通る。
     let ok = Tensor::new(vec![0, 2], &[2]).unwrap();
-    upload_class_targets(&store, &tape.0, &ok, 3).unwrap();
+    upload_class_targets(&store, &tape.0, &ok, 3, 2).unwrap();
 }
