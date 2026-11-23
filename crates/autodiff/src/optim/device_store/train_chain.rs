@@ -187,6 +187,10 @@ struct ChainScratch {
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
     reuse: ReuseQueues,
+    /// MSE 段で `_into` が使われず（`Unsupported`・確定済み非対応・空）前 step の loss バッファへ
+    /// 書き込まれなかった場合に、その未変更バッファを預かる（失敗時に直前の `TrainStepLoss` を
+    /// 読める状態へ戻すため。成功時・復元しない失敗時は `hold` へ移す）。
+    loss_unwritten: Option<DeviceBuffer<f32>>,
     /// 部品ごとの `_into` 対応状況（encode 中に更新し、呼び出し側が store へ書き戻す）。
     caps: TrainChainCaps,
 }
@@ -222,6 +226,7 @@ impl ChainScratch {
         self.hold.extend(r.t);
         self.hold.extend(r.gm);
         self.hold.extend(r.loss);
+        self.hold.extend(self.loss_unwritten.take());
     }
 
     /// 失敗経路: loss を除く全バッファを 1 本の Vec へ集約し、loss と共に返す。
@@ -273,16 +278,37 @@ fn produce_part(
     into: &mut dyn FnMut(&mut DeviceBuffer<f32>) -> Result<(), BackendError>,
     alloc: &mut dyn FnMut() -> Result<DeviceBuffer<f32>, BackendError>,
 ) -> Result<DeviceBuffer<f32>, BackendError> {
+    produce_part_keep(part, caps, reuse, hold, None, into, alloc)
+}
+
+/// [`produce_part`] の本体。`unwritten` を渡すと、再利用バッファへ書き込まずに使わなかった場合
+/// （非対応・空）に、そのバッファを `hold` ではなく `unwritten` へ預ける（内容は未変更のため、
+/// 呼び出し側が失敗時に元の loss として戻せる）。
+fn produce_part_keep(
+    part: usize,
+    caps: &mut TrainChainCaps,
+    reuse: Option<DeviceBuffer<f32>>,
+    hold: &mut Vec<DeviceBuffer<f32>>,
+    mut unwritten: Option<&mut Option<DeviceBuffer<f32>>>,
+    into: &mut dyn FnMut(&mut DeviceBuffer<f32>) -> Result<(), BackendError>,
+    alloc: &mut dyn FnMut() -> Result<DeviceBuffer<f32>, BackendError>,
+) -> Result<DeviceBuffer<f32>, BackendError> {
     let non_empty = |b: &DeviceBuffer<f32>| b.shape().iter().product::<usize>() != 0;
+    let mut park = |out: DeviceBuffer<f32>, hold: &mut Vec<DeviceBuffer<f32>>| match unwritten
+        .as_deref_mut()
+    {
+        Some(slot) => *slot = Some(out),
+        None => hold.push(out),
+    };
     if let Some(mut out) = reuse {
         if caps.unsupported[part] || !non_empty(&out) {
-            hold.push(out);
+            park(out, hold);
         } else {
             match into(&mut out) {
                 Ok(()) => return Ok(out),
                 Err(BackendError::Unsupported(_)) => {
                     caps.unsupported[part] = true;
-                    hold.push(out);
+                    park(out, hold);
                 }
                 Err(BackendError::StaleDeviceGeneration { .. }) => hold.push(out),
                 Err(e) => {
@@ -540,7 +566,8 @@ impl DeviceParamStore {
         self.train_chain_caps = scratch.caps;
         self.train_chain_grad = Some(grad);
         if let Err((e, written)) = encoded {
-            // 前 step の loss バッファが未使用（forward の途中で止まり MSE 段へ届いていない）なら、
+            // 前 step の loss バッファが未書き込み（forward の途中で止まり MSE 段へ届いていない、
+            // または MSE 段が `_into` 非対応で新規確保へ切り替え前 step のバッファを触っていない）なら、
             // 書き込み前の `Unsupported`・capture 衝突では loss と世代を元へ戻して直前の
             // `TrainStepLoss` を読める状態に保つ。MSE 段へ届いた後は再利用 loss へ書き込み済み
             // でありうるため戻さない（下で `Unsupported` を実行時エラーへ変換する）。
@@ -553,7 +580,11 @@ impl DeviceParamStore {
             let mut prev_loss_restored = false;
             if pre_write_benign
                 && had_prev_loss
-                && let Some(prev) = scratch.reuse.loss.take()
+                && let Some(prev) = scratch
+                    .reuse
+                    .loss
+                    .take()
+                    .or_else(|| scratch.loss_unwritten.take())
             {
                 self.train_chain_loss = Some(prev);
                 self.train_chain_generation = self.train_chain_generation.wrapping_sub(1);
@@ -1289,11 +1320,12 @@ impl DeviceParamStore {
         let pred = &scratch.outs[n_layers - 1];
         let reuse_loss = scratch.reuse.loss.take();
         scratch.loss = Some(
-            produce_part(
+            produce_part_keep(
                 PART_MSE,
                 &mut scratch.caps,
                 reuse_loss,
                 &mut scratch.hold,
+                Some(&mut scratch.loss_unwritten),
                 &mut |o| {
                     ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
                 },
@@ -2159,11 +2191,12 @@ mod tests {
         assert_eq!(store.train_chain_generation, generation);
     }
 
-    /// MSE 段を通過した後の最初の dW `Unsupported` は、loss バッファへ書き込み済みでありうるため
-    /// 実行時エラーとして返す。
+    /// `_into` 対応バックエンドで MSE 段が前 step の loss バッファへ書き込んだ後の最初の dW
+    /// `Unsupported` は、書き込み済みのため実行時エラーとして返す。
     #[test]
-    fn first_dw_unsupported_after_mse_is_runtime_error_when_loss_was_reused() {
-        let (tape, mut store, _c) = setup(Fault::FirstDwUnsupportedFromSecondStep);
+    fn first_dw_unsupported_after_mse_is_runtime_error_when_loss_was_overwritten() {
+        let (tape, mut store, _c) =
+            setup_with(Fault::FirstDwUnsupportedFromSecondStep, true, false);
         run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
         let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
         assert!(
@@ -2171,6 +2204,21 @@ mod tests {
             "{err:?}"
         );
         store.check_not_poisoned().unwrap();
+    }
+
+    /// `_into` 非対応（Metal 相当）では MSE 段は前 step の loss バッファに触れない。最初の dW が
+    /// `Unsupported` でも直前の loss・世代を保ち、`Unsupported` のまま返す（Tape 経路へ
+    /// フォールバックできる）。
+    #[test]
+    fn first_dw_unsupported_keeps_previous_loss_when_into_is_unsupported() {
+        let (tape, mut store, _c) = setup(Fault::FirstDwUnsupportedFromSecondStep);
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let generation = store.train_chain_generation;
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert!(store.train_chain_loss.is_some());
+        assert_eq!(store.train_chain_generation, generation);
     }
 
     #[test]

@@ -188,12 +188,16 @@ pub fn export_adam_state(
     };
     let download = |buf| match mem.download(buf) {
         Ok(t) => Ok(t.contiguous()),
-        // capture 競合は GPU 仕事の失敗ではない一過性エラー。poison しない。
-        Err(e @ BackendError::DeviceContextCaptureInProgress { .. }) => Err(e),
+        // `sync_to_host` と同じ: 読み出しエラーはそのまま伝播する。download 自体の事前拒否
+        // （呼び出しスレッドの Graph capture 中の `Unsupported`・capture 競合など）は GPU 仕事の
+        // 失敗ではないため、正常なストアを poison しない。失敗トークンで実行失敗が確認された
+        // 場合だけ poison する。
         Err(e) => {
-            store
-                .poisoned
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if store.failure_token.is_set() {
+                store
+                    .poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             Err(e)
         }
     };
@@ -258,6 +262,10 @@ pub fn export_adam_state(
 /// - 対象は optimizer 履歴の無い store（`adam_state`・SGD・RmsProp／Adagrad／LAMB の履歴なし、
 ///   pending なし）。違反は `InvalidArgument`。`Sgd` を渡しても `InvalidArgument`
 /// - param groups つき・`MemoryOps` なしは `Unsupported`
+/// - **呼び出し側の保証前提**: `m`・`v` はスロット番号（ホスト optimizer のパラメータ登録順）で
+///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
+///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
+///   `m`・`v` が取り違えられる）
 /// - 検証は `decode_state_dict`（kind・キー集合・`num_slots` 上限・値域）→ スロット数・shape・
 ///   バッファ長を `layout` と突合、の順。確保サイズは受け取った state ではなく `layout` から決める
 /// - 検証と 2 回の upload が全部成功してから一括で確定する。失敗時は store 不変
