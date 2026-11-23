@@ -63,6 +63,8 @@ pub(super) struct Req2Tally {
     pub(super) max_rel: f64,
     pub(super) first_fail: Option<String>,
     pub(super) fails: usize,
+    /// 非有限（NaN・inf）の不一致件数。最大誤差は無限大として集計する。
+    pub(super) nonfinite_mismatch: usize,
     /// bit 不一致（NaN のクラス一致は除く）の最初の例。`Judge::Bits` の合否に使う。
     pub(super) first_bit_mismatch: Option<String>,
 }
@@ -82,6 +84,11 @@ impl Req2Tally {
             if diff.is_finite() {
                 self.max_abs = self.max_abs.max(diff);
                 self.max_rel = self.max_rel.max(diff / scale);
+            } else if a.to_bits() != e.to_bits() && !(a.is_nan() && e.is_nan()) {
+                // 非有限の不一致（NaN と数、inf と有限など）は誤差を無限大として集計する。
+                self.nonfinite_mismatch += 1;
+                self.max_abs = f64::INFINITY;
+                self.max_rel = f64::INFINITY;
             }
             // 非有限値（NaN・inf の不一致を含む）は不合格。
             if !(a.is_finite() && e.is_finite() && composite_close_f32(a, e)) {
@@ -96,8 +103,13 @@ impl Req2Tally {
     /// （`Bits` は bit 不一致 0 が合格、`Req2` は統一複合判定の外れ 0 が合格）。
     fn finish(&self, label: &str, judge: Judge) {
         println!(
-            "{label}: judge={judge:?} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} req2_fails={}",
-            self.compared, self.bit_mismatch, self.max_abs, self.max_rel, self.fails
+            "{label}: judge={judge:?} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} nonfinite_mismatch={} req2_fails={}",
+            self.compared,
+            self.bit_mismatch,
+            self.max_abs,
+            self.max_rel,
+            self.nonfinite_mismatch,
+            self.fails
         );
         match judge {
             Judge::Bits => assert_eq!(
@@ -1572,9 +1584,12 @@ fn device_adam_suite(device: Device) {
             per_epoch_lr(decoupled),
         );
     }
+    // 状態の書き出し → 取り込みの持ち越し。MSE 比較が外れても実行されるよう同じ run_cases に含める。
+    cases.push((
+        "carry-over".to_string(),
+        Box::new(move || carry_over_adam_bit_exact(device)),
+    ));
     run_cases(cases);
-    // 状態の書き出し → 取り込みの持ち越し。
-    carry_over_adam_bit_exact(device);
 }
 
 /// epoch ごとに lr を変える構成（実機の MSE・CE 共通）。

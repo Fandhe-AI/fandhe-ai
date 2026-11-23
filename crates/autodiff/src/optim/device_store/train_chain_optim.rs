@@ -393,8 +393,8 @@ fn check_beta_pow_pair(
     replay_beta_pow_pair(who, betas, step_count, restored, limit, pre)
 }
 
-/// [`check_beta_pow_pair`] の前半（両 beta の O(1) の拒否）。逐次再現も `v` の全走査も要らないため、
-/// [`import_adam_state`] はこれを `v` の全走査より前に呼ぶ。
+/// [`import_adam_state`] が最初に呼ぶ検査（両 beta の O(1) の拒否）。逐次再現も `v` の全走査も要らないため、
+/// `v` の全走査より前に呼び、逐次再現は [`replay_beta_pow_pair`] が最後に担う。
 fn precheck_beta_pow_pair(
     who: &str,
     betas: (f32, f32),
@@ -406,7 +406,7 @@ fn precheck_beta_pow_pair(
     Ok((pre1, pre2))
 }
 
-/// [`check_beta_pow_pair`] の後半（逐次再現と判定）。[`precheck_beta_pow_pair`] の結果を受ける。
+/// [`import_adam_state`] が `v` の全走査の後に呼ぶ検査（逐次再現と判定）。[`precheck_beta_pow_pair`] の結果を受ける。
 fn replay_beta_pow_pair(
     who: &str,
     betas: (f32, f32),
