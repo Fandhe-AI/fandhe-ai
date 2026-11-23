@@ -2414,6 +2414,14 @@ impl DeviceParamStore {
     ) -> Result<(), BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
+        // 復元済みストア（`import_adam_state`）は `u64::MAX` の step_count を持ちうる。更新後の
+        // `+= 1` で折り返す前に、書き込み前に型付きエラーで拒否する。
+        if self.step_count == u64::MAX {
+            return Err(BackendError::InvalidArgument(
+                "DeviceParamStore::step: step_count is u64::MAX; the step counter would overflow"
+                    .to_string(),
+            ));
+        }
         // `Sgd::new` を経由しないため（本 `step` は毎呼び出しで `SgdConfig`
         // を直接適用する。モジュール冒頭「簡略化」節）、`Sgd::new` と
         // 同基準の検証（有限値・非負・nesterov 条件）をここで明示的に
@@ -3240,6 +3248,15 @@ impl DeviceParamStore {
         } = hyperparams;
         self.check_not_poisoned()?;
         self.check_device(tape)?;
+        // 更新後の `step_count += 1` が折り返す（`import_adam_state` は `u64::MAX` まで復元しうる）
+        // 前に、パラメータ・モーメントを触る前に拒否する。
+        if self.step_count == u64::MAX {
+            return Err(BackendError::InvalidArgument(
+                "DeviceParamStore::step_adam_impl: step_count is u64::MAX; the step counter \
+                 would overflow"
+                    .to_string(),
+            ));
+        }
 
         // `Adam::new`／`AdamW::new` と同一基準の検証（`step()` が
         // `SgdConfig::validate()` を呼ぶのと同じ理由。常駐チェーンと共有する）。

@@ -262,6 +262,10 @@ pub fn export_adam_state(
 ///   バッファ長を `layout` と突合、の順。確保サイズは受け取った state ではなく `layout` から決める
 /// - 検証と 2 回の upload が全部成功してから一括で確定する。失敗時は store 不変
 /// - 未 step の state（`num_slots == 0`・`step_count == 0`・`beta*_pow_t == 1.0`）は何もしない
+/// - **対応範囲外**: ホスト `Adam`／`AdamW` を空のパラメータ列で `step` した状態（スロットを
+///   作らず `step_count`・`beta*_pow_t` だけが進んだもの）は取り込まない（`InvalidArgument`）。
+///   常駐チェーンは 1 個以上のパラメータを前提とし、スロット無しで進んだカウンタを復元しても
+///   `m`・`v` が無いため意味のある再開にならない。この場合は新しい store から fit を始める
 pub fn import_adam_state(
     store: &mut DeviceParamStore,
     tape: &Tape,

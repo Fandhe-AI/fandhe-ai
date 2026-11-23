@@ -19861,10 +19861,14 @@ fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<Strin
             while end < tokens.len() && tokens[end] != ";" {
                 end += 1;
             }
-            if tokens[i + 2..end.min(tokens.len())]
-                .iter()
-                .any(|t| is_name(t))
-            {
+            let decl = &tokens[i + 2..end.min(tokens.len())];
+            // 個別名・モジュール名の再公開に加え、親モジュール（`optim`／`device_store`／
+            // autodiff クレート本体）からの一括 `*` 再エクスポートも、内部入口を公開面へ
+            // 出しうるため違反とする。
+            let is_parent =
+                |t: &String| matches!(t.as_str(), "optim" | "device_store" | "fandhe_ai_autodiff");
+            let glob_of_parent = decl.iter().any(|t| t == "*") && decl.iter().any(is_parent);
+            if decl.iter().any(|t| is_name(t)) || glob_of_parent {
                 out.push(format!("pub-use:{rel}"));
             }
             i = (end + 1).min(tokens.len());
@@ -20011,6 +20015,18 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
         "pub use fandhe_ai_autodiff::optim::resident_train_chain;",
         "pub use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainOptimizer;",
         "pub use fandhe_ai_autodiff::optim::resident_train_chain::{export_adam_state, import_adam_state};",
+    ] {
+        assert!(
+            probe("facade/src/lib.rs", src)
+                .iter()
+                .any(|m| m.starts_with("pub-use:")),
+            "{src}"
+        );
+    }
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::*;",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub use fandhe_ai_autodiff::optim::{self, *};",
     ] {
         assert!(
             probe("facade/src/lib.rs", src)

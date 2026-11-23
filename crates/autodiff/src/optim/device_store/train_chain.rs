@@ -555,6 +555,16 @@ impl DeviceParamStore {
             } else if velocity_is_new {
                 self.velocity = None;
             }
+            // 勾配書き込み後の `Unsupported` は実行途中の失敗（store は poison 済み）であり、
+            // 書き込み前の `Unsupported`（facade の Tape 経路への全体フォールバック条件。
+            // 設計記録 §6・§17 項目 2）と区別するため `KernelLaunchFailed` へ変換する。
+            if written && let BackendError::Unsupported(msg) = &e {
+                return Err(BackendError::KernelLaunchFailed(format!(
+                    "DeviceParamStore::train_step_device_chain: a component reported Unsupported \
+                     after the gradient write (not a pre-write Unsupported; do not fall back): \
+                     {msg}"
+                )));
+            }
             return Err(e);
         }
         let (loss_opt, bufs, mut hold) = scratch.finish(key);
@@ -2071,7 +2081,13 @@ mod tests {
     fn mask_failure_keeps_d_input_buffer_held_until_gpu_work_completes() {
         let (tape, mut store, c) = setup(Fault::MaskUnsupported);
         let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
-        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        // 最初の dW の書き込み後の `Unsupported` は実行途中の失敗（書き込み前の `Unsupported` と
+        // 区別するため `KernelLaunchFailed`。store は poison 済み）。
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert!(store.check_not_poisoned().is_err());
         assert_eq!(count(&c.lhs), 1);
         assert_eq!(count(&c.mask), 1);
         // forward 出力 3 + g_cur 1 + gemm_resident_lhs の出力 1 + loss 1。
