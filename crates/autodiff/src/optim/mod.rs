@@ -38,4 +38,15 @@ pub use device_store::{DeviceParamStore, ResidentLeaf};
 pub mod resident_param_groups {
     pub use super::device_store::device_param_store_with_slot_groups;
 }
+
+/// 常駐学習チェーンの optimizer 選択（SGD／Adam／AdamW）の内部入口と、Adam 系の状態の
+/// ホストへの書き出し・取り込み（イシュー #4368・決定記録 `docs/compat-gpu-fit-entry-decision.md`
+/// §9 段階 1）。`resident_param_groups` と同じ理由でフリー関数をこの `pub mod` に置く
+/// （facade は再エクスポートしない。宣言位置は `tests/api_surface.rs` が検査する）。
+pub mod resident_train_chain {
+    pub use super::device_store::{
+        ResidentChainOptimizer, export_adam_state, import_adam_state,
+        train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
+    };
+}
 pub use sgd::{Sgd, SgdConfig};

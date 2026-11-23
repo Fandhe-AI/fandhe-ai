@@ -162,6 +162,10 @@ type ResidentChainRunner = for<'a, 't> fn(
 #[cfg(test)]
 mod train_step_chain_tests_3251;
 
+// イシュー #4368: 常駐チェーンの Adam／AdamW（Tape 参照・ホスト optimizer との比較）。
+#[cfg(test)]
+mod train_step_chain_adam_tests_4368;
+
 /// Keras `Sequential` 慣習のレイヤー積み上げビルダー。`add_*` はメソッド
 /// チェーン（`self` を消費し `Self` を返す）で層を追加し、`predict` で
 /// 推論を実行する。層は `nn::Module`（`fandhe_ai_autodiff::nn::module`）実装として

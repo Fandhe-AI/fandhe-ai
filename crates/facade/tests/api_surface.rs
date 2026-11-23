@@ -19540,6 +19540,163 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
     assert_eq!(count_fn_declarations_by_name(&none, NAME), 0);
 }
 
+/// [`workspace_keeps_resident_train_chain_optimizer_entry_internal`] の facade 側検出本体。
+/// `cleaned` はコメント・リテラル除去済みの facade ソース。`optim::resident_train_chain` の
+/// 名前（モジュール名・フリー関数・型）を `pub use` で再公開する宣言は `pub-use:<rel>`、
+/// 内部入口の関数名と同名の `fn` 宣言は `decl:<rel>`、参照は `mention:<rel>` として返す。
+fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
+    const MODULE: &str = "resident_train_chain";
+    const NAMES: [&str; 5] = [
+        "ResidentChainOptimizer",
+        "train_step_device_chain_with_optimizer",
+        "validate_train_step_device_chain_with_optimizer",
+        "export_adam_state",
+        "import_adam_state",
+    ];
+    let mut out = Vec::new();
+    let is_name = |t: &str| t == MODULE || NAMES.contains(&t);
+    let tokens = tokenize_including_punctuation(cleaned);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == "pub" && tokens.get(i + 1).map(String::as_str) == Some("use") {
+            let mut end = i + 2;
+            while end < tokens.len() && tokens[end] != ";" {
+                end += 1;
+            }
+            if tokens[i + 2..end.min(tokens.len())]
+                .iter()
+                .any(|t| is_name(t))
+            {
+                out.push(format!("pub-use:{rel}"));
+            }
+            i = (end + 1).min(tokens.len());
+            continue;
+        }
+        i += 1;
+    }
+    if NAMES
+        .iter()
+        .any(|n| count_fn_declarations_by_name(&tokens, n) > 0)
+    {
+        out.push(format!("decl:{rel}"));
+    }
+    if tokens.iter().any(|t| is_name(t)) {
+        out.push(format!("mention:{rel}"));
+    }
+    out
+}
+
+/// イシュー #4368: 常駐学習チェーンの optimizer 選択の内部入口（`optim::resident_train_chain`
+/// の `train_step_device_chain_with_optimizer`・`validate_train_step_device_chain_with_optimizer`・
+/// `export_adam_state`・`import_adam_state`）は `autodiff/src/optim/device_store/train_chain_optim.rs`
+/// に 1 件ずつだけ宣言され、facade の `src/` では `#[cfg(test)]` の数値テスト
+/// （`compat/sequential/train_step_chain_adam_tests_4368.rs`）だけが参照すること。facade が
+/// `pub use` で公開面に出す・同名 fn を宣言する・別ファイルから参照するのは違反。
+/// `DeviceParamStore` の inherent `pub fn` にせずフリー関数にしているのは、facade が型ごと
+/// 再エクスポートして公開面になるのを避けるため（#3837 の `resident_param_groups` と同じ理由）。
+/// 公開形（`fit_on` 等）は #4375 以降の別承認。
+#[test]
+fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
+    const FNS: [&str; 4] = [
+        "train_step_device_chain_with_optimizer",
+        "validate_train_step_device_chain_with_optimizer",
+        "export_adam_state",
+        "import_adam_state",
+    ];
+    let crates_dir = workspace_crates_dir();
+    let mut declared: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut facade_findings: Vec<String> = Vec::new();
+    let mut crate_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&crates_dir)
+        .expect("workspace crates ディレクトリが読める")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for crate_dir in &crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let rel = path
+                .strip_prefix(&crates_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            for name in FNS {
+                let count = count_fn_declarations_by_name(&tokens, name);
+                if count > 0 {
+                    *declared.entry((name.to_string(), rel.clone())).or_insert(0) += count;
+                }
+            }
+            if rel.starts_with("facade/src/") {
+                facade_findings.extend(resident_train_chain_facade_violations(&rel, &cleaned));
+            }
+        });
+    }
+    let expected: std::collections::BTreeMap<(String, String), usize> = FNS
+        .iter()
+        .map(|n| {
+            (
+                (
+                    n.to_string(),
+                    "autodiff/src/optim/device_store/train_chain_optim.rs".to_string(),
+                ),
+                1usize,
+            )
+        })
+        .collect();
+    assert_eq!(
+        declared, expected,
+        "内部入口の宣言位置・件数が承認形と異なる"
+    );
+    facade_findings.sort();
+    assert_eq!(
+        facade_findings,
+        ["mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs"],
+        "内部入口を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
+    );
+
+    // 自己テスト（正のプローブ）: 承認形は参照として検出され、各すり替えは違反として検出される。
+    let probe = |rel: &str, src: &str| {
+        let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+        resident_train_chain_facade_violations(rel, &cleaned)
+    };
+    assert_eq!(
+        probe(
+            "facade/src/compat/other.rs",
+            "fn f() { resident_train_chain::export_adam_state(); }"
+        ),
+        ["mention:facade/src/compat/other.rs"]
+    );
+    assert!(probe("facade/src/lib.rs", "fn f() {}").is_empty());
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain;",
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainOptimizer;",
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain::{export_adam_state, import_adam_state};",
+    ] {
+        assert!(
+            probe("facade/src/lib.rs", src)
+                .iter()
+                .any(|m| m.starts_with("pub-use:")),
+            "{src}"
+        );
+    }
+    for name in FNS {
+        let src = format!("pub fn {name}() {{}}");
+        assert!(
+            probe("facade/src/compat/sequential.rs", &src)
+                .iter()
+                .any(|m| m.starts_with("decl:")),
+            "{name}"
+        );
+    }
+}
+
 /// workspace 全体（`crates/*/src/`）を再帰走査し、`step_with_groups`・
 /// `step_with_slot_hparams`・`resolve_slot_hparams`・
 /// `compile_with_param_groups` の `fn` 宣言の定義元集合を固定する
