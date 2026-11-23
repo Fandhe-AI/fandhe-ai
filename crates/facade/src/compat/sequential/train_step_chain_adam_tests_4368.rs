@@ -18,16 +18,18 @@
 //!   `#[ignore]` で再利用する（本ファイルは CPU・CI 実行分のみ）。
 
 use super::*;
+use fandhe_ai_autodiff::nn::loss::Reduction;
 use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig, AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
-    ResidentChainOptimizer, export_adam_state, import_adam_state,
-    train_step_device_chain_with_optimizer,
+    ResidentChainLoss, ResidentChainOptimizer, export_adam_state, import_adam_state,
+    train_step_device_chain_with_optimizer, upload_class_targets,
+    validate_train_step_device_chain_with_optimizer,
 };
 use fandhe_ai_tensor_core::Device;
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 // テスト用ヘルパーは #3251 のチェーンテストと共有する（重複させない）。
-use super::train_step_chain_tests_3251::{bits, build_mlp, host_tensor};
+use super::train_step_chain_tests_3251::{bits, build_mlp, host_tensor, xorshift_fill};
 
 fn assert_bits_or_nan_class(actual: &[u32], expected: &[u32], what: &str) {
     assert_eq!(actual.len(), expected.len(), "{what}: len");
@@ -69,8 +71,16 @@ fn chain_step(
 ) -> f32 {
     let leaves = store.snapshot_resident_params(&tape.0).unwrap();
     let steps = model.build_device_chain_steps(&leaves).unwrap();
-    let handle =
-        train_step_device_chain_with_optimizer(store, &tape.0, &x.0, &y.0, &steps, opt).unwrap();
+    let handle = train_step_device_chain_with_optimizer(
+        store,
+        &tape.0,
+        &x.0,
+        &y.0,
+        &steps,
+        opt,
+        ResidentChainLoss::Mse,
+    )
+    .unwrap();
     store.read_train_step_loss(&tape.0, &handle).unwrap()
 }
 
@@ -509,6 +519,7 @@ fn sgd_chain_after_adam_is_rejected_and_keeps_adam_state() {
         &y.0,
         &steps,
         &ResidentChainOptimizer::Sgd(SgdConfig::new(0.01)),
+        ResidentChainLoss::Mse,
     );
     assert!(r.is_err(), "Adam 履歴のある store への SGD チェーンは拒否");
     // 拒否は store を壊さず、Adam の state は export できる。
@@ -767,37 +778,61 @@ fn import_requires_beta_pow_t_to_match_the_step_count_exactly() {
     }
 }
 
-/// 逐次再現の上限（2^20 回）を超える `step_count` で固定点が無いとき（beta が 1 に近い）は、
-/// 上限時点の値以下・0 以上だけを検査する（検証時間を有界にする）。
+/// 逐次再現の上限を超え、固定点も無い state は受理せず `InvalidArgument` で拒否する（上限の境界は
+/// `train_chain_optim.rs` の単体テストが小さい上限で固定する。ここでは 2^26 回を回さない）。
 #[test]
-fn import_checks_only_monotonicity_beyond_the_replay_limit() {
+fn import_rejects_a_step_count_beyond_the_verifiable_range_without_a_fixed_point() {
     let dims = [6usize, 4, 2];
     let model = build_mlp(&dims);
     let tape = crate::tape();
-    let beta1 = 0.999_999f32;
+    let beta1 = 0.999_999_9f32;
     let opt = ResidentChainOptimizer::Adam(AdamConfig {
         beta1,
         ..AdamConfig::default()
     });
     let (_, _, base) = chain_train(&dims, 4, &[opt], (1, 2));
-    let limit = 1u64 << 20;
-    let at_limit = replay_pow(beta1, limit);
-    assert!(at_limit > 0.0, "上限時点で固定点に達していない前提");
-    let b2 = replay_pow(0.999, limit + 5);
-    let try_import = |p1: f64| {
+    // 2^26 を超える step_count。beta2 の pow_t は固定点（0 側）に達する値を与え、beta1 側だけで拒否させる。
+    let mut s = model.init_device_param_store(&tape).unwrap();
+    let st = with_counters(&base, (1u64 << 26) + 1, 0.5, replay_pow(0.999, 3_000_000));
+    let r = import_adam_state(&mut s, &tape.0, &opt, &st);
+    assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
+    assert!(export_adam_state(&s, &tape.0).unwrap().is_none());
+}
+
+/// `beta1 = -0.0`（範囲検査を通る）の `pow_t` は符号が交互に変わる。ホストを実際に N step 回した
+/// `state_dict()` を奇数・偶数 step の両方で受理し、符号違いの state は拒否する。
+#[test]
+fn import_follows_the_host_for_negative_zero_beta() {
+    let dims = [6usize, 4, 2];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let opt = ResidentChainOptimizer::Adam(AdamConfig {
+        beta1: -0.0,
+        lr: 1e-2,
+        ..AdamConfig::default()
+    });
+    for n in [1usize, 2, 3, 4] {
+        let opts = vec![opt; n];
+        let run = host_train(&dims, 4, &opts, (1, 2));
         let mut s = model.init_device_param_store(&tape).unwrap();
-        import_adam_state(
-            &mut s,
-            &tape.0,
-            &opt,
-            &with_counters(&base, limit + 5, p1, b2),
-        )
-    };
-    assert!(try_import(at_limit).is_ok());
-    assert!(try_import(at_limit * 0.5).is_ok());
-    assert!(try_import(0.0).is_ok());
-    assert!(try_import(at_limit * 1.000_001).is_err());
-    assert!(try_import(1.0).is_err());
+        import_adam_state(&mut s, &tape.0, &opt, &run.state).unwrap();
+        let back = export_adam_state(&s, &tape.0).unwrap().unwrap();
+        let key = "beta1_pow_t.f64_u16x4";
+        assert_eq!(bits(&back[key]), bits(&run.state[key]), "n={n}");
+        // 符号を反転した state は拒否する。
+        let host_pow = f64::from_bits(
+            (0..4)
+                .map(|i| (run.state[key].contiguous().as_slice().unwrap()[i] as u64) << (16 * i))
+                .sum::<u64>(),
+        );
+        let flipped = f64::from_bits(host_pow.to_bits() ^ (1 << 63));
+        let bad = with_counters(&run.state, n as u64, flipped, replay_pow(0.999, n as u64));
+        let mut s2 = model.init_device_param_store(&tape).unwrap();
+        assert!(
+            import_adam_state(&mut s2, &tape.0, &opt, &bad).is_err(),
+            "n={n}"
+        );
+    }
 }
 
 /// ホスト `Adam`／`AdamW` を実際に N step 進めた `state_dict()` は（`pow_t` の逐次丸めを含め）
@@ -821,4 +856,153 @@ fn import_accepts_a_host_adam_state_after_many_steps() {
             assert_eq!(bits(&back[key]), bits(&run.state[key]), "{key}");
         }
     }
+}
+
+// ---- CrossEntropy × optimizer 選択入口（決定記録 §9 段階 1。#4363 × #4368） ----
+
+fn ce_targets(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
+    let v: Vec<i32> = xorshift_fill(seed, batch)
+        .iter()
+        .map(|f| (((f + 0.5) * classes as f32) as usize).min(classes - 1) as i32)
+        .collect();
+    Tensor::new(v, &[batch]).unwrap()
+}
+
+/// 新入口（損失 `CrossEntropyMean`）のチェーンと、同一デバイス（`device`）の Tape 参照
+/// （`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）を bit 一致で比べる
+/// （NaN のみクラス一致）。#4369 が実機で再利用する。
+pub(super) fn compare_ce_chain_with_tape(
+    device: Device,
+    dims: &[usize],
+    batch: usize,
+    opts: &[ResidentChainOptimizer],
+) {
+    let model = build_mlp(dims);
+    let classes = *dims.last().unwrap();
+    let x = host_tensor(31, &[batch, dims[0]]);
+    let targets = ce_targets(32, batch, classes);
+    let tape = crate::tape_for(device).expect("実機が必要");
+    let mut store_a = model.init_device_param_store(&tape).unwrap();
+    let mut store_b = model.init_device_param_store(&tape).unwrap();
+    let x_res = tape.upload_resident(&store_a, &x).unwrap();
+    let y_res = upload_class_targets(&store_a, &tape.0, &targets, classes, batch).unwrap();
+    for (step, opt) in opts.iter().enumerate() {
+        let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
+        let chain_steps = model.build_device_chain_steps(&leaves).unwrap();
+        let handle = train_step_device_chain_with_optimizer(
+            &mut store_a,
+            &tape.0,
+            &x_res.0,
+            &y_res,
+            &chain_steps,
+            opt,
+            ResidentChainLoss::CrossEntropyMean,
+        )
+        .unwrap();
+        drop(chain_steps);
+        drop(leaves);
+        let loss_a = store_a.read_train_step_loss(&tape.0, &handle).unwrap();
+
+        let tape_b = crate::tape_for(device).unwrap();
+        let xv = tape_b.var_no_grad(&x);
+        let pred = model.forward_resident(&tape_b, &xv, &mut store_b).unwrap();
+        let loss = pred
+            .cross_entropy_loss(&targets, 1, Reduction::Mean)
+            .unwrap();
+        let loss_b = loss.to_tensor().get(&[]).unwrap();
+        let grads = tape_b.backward_device_param_store(&loss, &store_b).unwrap();
+        match opt {
+            ResidentChainOptimizer::Adam(c) => {
+                tape_b.step_device_param_store_adam(&mut store_b, &grads, c)
+            }
+            ResidentChainOptimizer::AdamW(c) => {
+                tape_b.step_device_param_store_adamw(&mut store_b, &grads, c)
+            }
+            ResidentChainOptimizer::Sgd(c) => {
+                tape_b.step_device_param_store(&mut store_b, &grads, c)
+            }
+            _ => unreachable!("テストが使う optimizer は Sgd／Adam／AdamW のみ"),
+        }
+        .unwrap();
+        assert_bits_or_nan_class(
+            &[loss_a.to_bits()],
+            &[loss_b.to_bits()],
+            &format!("CE {dims:?} step {step} loss"),
+        );
+        let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
+        let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
+        for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
+            assert_bits_or_nan_class(
+                &bits(a),
+                &bits(b),
+                &format!("CE {dims:?} step {step} param {i}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact() {
+    let sgd = ResidentChainOptimizer::Sgd(SgdConfig {
+        lr: 0.05,
+        momentum: 0.9,
+        dampening: 0.1,
+        weight_decay: 1e-3,
+        nesterov: false,
+    });
+    for opts in [
+        constant_lr(false, 1e-2, 0.0, 4),
+        constant_lr(false, 1e-2, 1e-2, 3),
+        constant_lr(true, 1e-2, 1e-2, 4),
+        vec![sgd; 3],
+    ] {
+        compare_ce_chain_with_tape(Device::Cpu, &[24, 16, 8, 5], 8, &opts);
+        compare_ce_chain_with_tape(Device::Cpu, &[7, 13, 5], 1, &opts);
+    }
+}
+
+/// CE 固有の検証（生の f32 入力・クラス数と最終層の幅の不一致・形状違い）は新入口の事前検証・
+/// 実行の両方で働き、拒否は store を変えない。MSE 入力に CE 損失（またはその逆）も拒否する。
+#[test]
+fn ce_specific_validation_applies_to_the_optimizer_entry() {
+    let dims = [6usize, 4, 3];
+    let model = build_mlp(&dims);
+    let tape = crate::tape();
+    let mut store = model.init_device_param_store(&tape).unwrap();
+    let x = tape
+        .upload_resident(&store, &host_tensor(1, &[5, 6]))
+        .unwrap();
+    let raw = tape.upload_resident(&store, &host_tensor(2, &[5])).unwrap();
+    let mse_y = tape
+        .upload_resident(&store, &host_tensor(2, &[5, 3]))
+        .unwrap();
+    let wrong_c = upload_class_targets(&store, &tape.0, &ce_targets(3, 5, 2), 2, 5).unwrap();
+    let ok_y = upload_class_targets(&store, &tape.0, &ce_targets(3, 5, 3), 3, 5).unwrap();
+    let opt = adam_opt(false, 1e-2, 0.0);
+    let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+    let steps = model.build_device_chain_steps(&leaves).unwrap();
+    let ce = ResidentChainLoss::CrossEntropyMean;
+    for (y, what) in [(&raw.0, "raw"), (&wrong_c, "wrong C"), (&mse_y.0, "mse y")] {
+        let v = validate_train_step_device_chain_with_optimizer(
+            &store, &tape.0, &x.0, y, &steps, &opt, ce,
+        );
+        assert!(v.is_err(), "{what}: validate");
+        let r =
+            train_step_device_chain_with_optimizer(&mut store, &tape.0, &x.0, y, &steps, &opt, ce);
+        assert!(r.is_err(), "{what}: run");
+        assert!(export_adam_state(&store, &tape.0).unwrap().is_none());
+    }
+    // 検証済みハンドルは MSE 損失では受理されない。
+    let v = validate_train_step_device_chain_with_optimizer(
+        &store,
+        &tape.0,
+        &x.0,
+        &ok_y,
+        &steps,
+        &opt,
+        ResidentChainLoss::Mse,
+    );
+    assert!(v.is_err(), "CE ハンドルを MSE で使えない");
+    validate_train_step_device_chain_with_optimizer(&store, &tape.0, &x.0, &ok_y, &steps, &opt, ce)
+        .unwrap();
 }

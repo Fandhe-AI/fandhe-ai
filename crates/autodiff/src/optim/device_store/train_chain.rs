@@ -28,7 +28,7 @@
 //!   Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit 一致を
 //!   保証できない）ため
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
-//!   `optim::resident_train_chain` からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
+//!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
 //!   `upload_class_targets`（フリー関数）が検証して置いた
 //!   クラス添字（f32 符号化）のハンドルに限り、事前検証がクラス数 C と最終層の幅の一致を要求する
 //!   （生の f32 入力は `InvalidArgument`）。CE は Graph capture の対象外（capture の部品は MSE 専用の
@@ -3466,7 +3466,7 @@ mod tests {
     }
 
     /// 既存の SGD 入口（`validate_train_step_device_chain`）は Adam 履歴つき store を従来どおり
-    /// 受理し、新入口（strict）だけが拒否する。
+    /// 受理し、新入口（optimizer 選択入口）だけが拒否する。
     #[test]
     fn legacy_sgd_entry_keeps_accepting_adam_history_but_new_entry_rejects() {
         let (tape, mut store, _c) = setup(Fault::None);

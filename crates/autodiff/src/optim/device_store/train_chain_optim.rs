@@ -8,7 +8,9 @@
 //!   `pub fn` は facade が型ごと再エクスポートして公開面になるため、入口は **フリー関数**として
 //!   `optim::resident_train_chain` にだけ出す。`tests/api_surface.rs` が宣言位置と
 //!   facade 非再エクスポートを機械検査する）
-//! - 呼ぶ先: [`super::train_chain`] の本体（SGD の既存入口と同じ待機・再試行ループ）
+//! - 呼ぶ先: [`super::train_chain`] の本体（SGD の既存入口と同じ待機・再試行ループ）。損失は
+//!   [`ResidentChainLoss`]（MSE／CrossEntropy。#4363）の引数で選び、CE の事前検証・capture 不使用は
+//!   CE 入口と同じ本体が担う
 //!
 //! # Adam 系の更新段
 //! 更新式・状態種別ガード・`beta^t` の `f64` 逐次積は Tape 経路（`DeviceParamStore::step_adam`／
@@ -43,7 +45,7 @@ use crate::optim::resident_input::{ResidentInput, TrainStepLoss};
 use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 
-use super::train_chain::{ChainLoss, ChainMode};
+use super::train_chain::{ChainMode, ResidentChainLoss};
 use super::{AdamHyperparams, AdamStepKind, AdamStoreState, ChainStep, DeviceParamStore};
 
 /// 常駐学習チェーンの更新段（イシュー #4368）。損失の種別とは直交する軸。
@@ -86,8 +88,11 @@ impl ResidentChainOptimizer {
     }
 }
 
-/// [`DeviceParamStore::train_step_device_chain`] の optimizer 選択版（内部入口。損失は MSE の mean）。
-/// forward・MSE・backward・更新を encode-only で 1 区間に積み loss ハンドルを返す。待機・再試行ループ
+/// [`DeviceParamStore::train_step_device_chain`] の optimizer・損失選択版（内部入口。損失は
+/// [`ResidentChainLoss`] の MSE mean または CrossEntropy mean。CE の y は `upload_class_targets` の
+/// ハンドルに限り、クラス数と最終層の幅の照合・capture を使わない扱いは CE 入口
+/// `train_step_device_chain_with_loss`〈#4363〉と同じ事前検証・実行が働く）。
+/// forward・損失・backward・更新を encode-only で 1 区間に積み loss ハンドルを返す。待機・再試行ループ
 /// と前提条件は SGD の既存入口と共有するが、挙動は次の 2 点で異なる（既存入口は変えない）。
 /// - Adam 履歴つき store への SGD を拒否する（既存入口は従来どおり受理する）
 /// - 勾配書き込み後に部品（dW 以降・SGD 段・Adam 段）が返した `Unsupported` を `KernelLaunchFailed` へ
@@ -103,18 +108,19 @@ pub fn train_step_device_chain_with_optimizer<'t>(
     y: &ResidentInput,
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
+    loss: ResidentChainLoss,
 ) -> Result<TrainStepLoss, BackendError> {
     // 新入口は Adam 履歴つき store への SGD を拒否し、書き込み後の `Unsupported` を区別する
     // （`optimizer_entry`）。既存の SGD・CE 入口は従来の検証・失敗の型を保つ。
     let mode = ChainMode {
         optimizer,
-        loss_kind: ChainLoss::Mse,
+        loss_kind: loss.into(),
         optimizer_entry: true,
     };
     store.train_step_device_chain_with(tape, x, y, steps, mode)
 }
 
-/// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし）。facade の
+/// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし。`loss` も同じ検証に通す）。facade の
 /// 第 1 段（範囲外はフォールバックしない）が、チェーンを積む前に呼ぶ。
 pub fn validate_train_step_device_chain_with_optimizer<'t>(
     store: &DeviceParamStore,
@@ -123,10 +129,11 @@ pub fn validate_train_step_device_chain_with_optimizer<'t>(
     y: &ResidentInput,
     steps: &[ChainStep<'_, 't>],
     optimizer: &ResidentChainOptimizer,
+    loss: ResidentChainLoss,
 ) -> Result<(), BackendError> {
     let mode = ChainMode {
         optimizer,
-        loss_kind: ChainLoss::Mse,
+        loss_kind: loss.into(),
         optimizer_entry: true,
     };
     store.validate_train_step_device_chain_with(tape, x, y, steps, mode)
@@ -149,21 +156,11 @@ fn map_backend_invalid(e: BackendError) -> AutodiffError {
     }
 }
 
-/// `beta*_pow_t` の逐次再現の上限回数。大きな `step_count` でも検証時間を有界にする。
-const POW_REPLAY_LIMIT: u64 = 1 << 20;
+/// `beta*_pow_t` の逐次再現の上限回数（2^26。release で数十 ms 程度の有界な検証時間）。
+const POW_REPLAY_LIMIT: u64 = 1 << 26;
 
-/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査する。ホスト `Adam`／`AdamW`
-/// と共有する更新（`pow_t *= beta as f64`。`next_adam_state`）を `1.0` から `step_count` 回、上限
-/// [`POW_REPLAY_LIMIT`] つきでそのまま再現し、厳密一致（許容誤差なし）を要求する。
-/// - 固定点（`next == cur`。アンダーフロー・`beta == 0` 等）に達したら打ち切る。以後の値は固定点の
-///   まま不変のため、`step_count` が上限を超えても固定点との厳密一致を要求する
-/// - 上限内に固定点が無く `step_count` が上限を超える場合は、上限時点の値以下・`0.0` 以上かだけを
-///   検査する（`beta < 1` の逐次積は単調非増加。再現の費用を上限で打ち切る代わりの緩和）
-/// - `step_count == 0` は `1.0`
-///
-/// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
-/// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
-/// `beta` を持たないため検出できない）。
+/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査する（上限は
+/// [`POW_REPLAY_LIMIT`]）。本体は [`check_beta_pow_t_with_limit`]。
 fn check_beta_pow_t(
     who: &str,
     name: &str,
@@ -171,33 +168,73 @@ fn check_beta_pow_t(
     step_count: u64,
     restored: f64,
 ) -> Result<(), AutodiffError> {
+    check_beta_pow_t_with_limit(who, name, beta, step_count, restored, POW_REPLAY_LIMIT)
+}
+
+/// `beta*_pow_t` の整合検査の本体。ホスト `Adam`／`AdamW` と共有する更新（`pow_t *= beta as f64`。
+/// `next_adam_state`）を `1.0` から `step_count` 回、上限 `limit` つきでそのまま再現し、**bit 単位の
+/// 厳密一致**（`to_bits()`。許容誤差なし。`-0.0` と `+0.0` も区別する）を要求する。
+/// - `step_count == 0` は `1.0`
+/// - `beta == ±0.0` は閉形式（O(1)）: `+0.0` は `step_count >= 1` で `+0.0`、`-0.0` は奇数回で `-0.0`・
+///   偶数回で `+0.0`（符号が交互に変わるため固定点判定の対象にしない）
+/// - それ以外は逐次再現し、固定点（`next.to_bits() == cur.to_bits()`。アンダーフローで最小の
+///   非正規数に達する等）に達したら打ち切る。以後は固定点のまま不変のため、`step_count` が上限を
+///   超えても固定点との厳密一致を要求する
+/// - **受理できない範囲**: 上限内に固定点が無いまま `step_count` が `limit` を超える状態は、期待値を
+///   有界な時間で厳密に求められない。範囲検査だけで受理すると `beta^step_count` と食い違う値を
+///   取り込めてしまうため、受理せず `InvalidArgument` で拒否する（beta が 1 に極めて近い設定で
+///   2^26 step を超える長期学習の状態は取り込めない。その場合は新しい store から始める）
+///
+/// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
+/// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
+/// `beta` を持たないため検出できない）。
+fn check_beta_pow_t_with_limit(
+    who: &str,
+    name: &str,
+    beta: f32,
+    step_count: u64,
+    restored: f64,
+    limit: u64,
+) -> Result<(), AutodiffError> {
     let beta = f64::from(beta);
-    let replay = step_count.min(POW_REPLAY_LIMIT);
-    let mut expected = 1.0f64;
-    let mut fixed_point = false;
-    for _ in 0..replay {
-        let next = expected * beta;
-        if next == expected {
-            fixed_point = true;
-            break;
+    let expected = if step_count == 0 {
+        1.0
+    } else if beta == 0.0 {
+        if beta.is_sign_negative() && step_count % 2 == 1 {
+            -0.0
+        } else {
+            0.0
         }
-        expected = next;
-    }
-    let exact = step_count <= POW_REPLAY_LIMIT || fixed_point;
-    let ok = if exact {
-        restored == expected
     } else {
-        (0.0..=expected).contains(&restored)
+        let mut cur = 1.0f64;
+        let mut fixed_point = false;
+        for _ in 0..step_count.min(limit) {
+            let next = cur * beta;
+            if next.to_bits() == cur.to_bits() {
+                fixed_point = true;
+                break;
+            }
+            cur = next;
+        }
+        if step_count > limit && !fixed_point {
+            return Err(invalid(
+                who,
+                &format!(
+                    "{name}: step_count {step_count} exceeds the verifiable range ({limit}) \
+                     without reaching a fixed point; the state cannot be imported"
+                ),
+            ));
+        }
+        cur
     };
-    if ok {
+    if restored.to_bits() == expected.to_bits() {
         return Ok(());
     }
     Err(invalid(
         who,
         &format!(
             "{name} is not reachable from the optimizer's beta at step_count {step_count} \
-             (expected {}{expected}, got {restored})",
-            if exact { "" } else { "at most " }
+             (expected {expected}, got {restored})"
         ),
     ))
 }
@@ -339,10 +376,11 @@ pub fn export_adam_state(
 ///   二次モーメント `v` の符号、の順で、確保・転送はすべての検証の後。確保サイズは受け取った state
 ///   ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
-///   `1.0` から再現した値との**厳密一致**（許容誤差なし）を要求する。再現は 2^20 回で打ち切り、
-///   固定点（アンダーフロー・`beta == 0` 等で `next == cur`）に達したらその値と厳密一致を要求する。
-///   固定点が無いまま `step_count` が 2^20 を超える場合だけ、上限時点の値以下・`0.0` 以上かを検査する
-///   （検証時間を有界にするための緩和）。違反は `InvalidArgument`
+///   `1.0` から再現した値との bit 単位の**厳密一致**（許容誤差なし）を要求する。再現は 2^26 回で打ち切り、
+///   固定点（アンダーフロー等で値が変わらなくなる）に達したらその値と一致を要求する。`beta == ±0.0` は
+///   閉形式（`-0.0` は奇数 step で `-0.0`・偶数 step で `+0.0`）。**固定点が無いまま `step_count` が
+///   2^26 を超える state は受理できず `InvalidArgument`**（期待値を有界な時間で厳密に求められないため。
+///   詳細は `check_beta_pow_t_with_limit`）。違反は `InvalidArgument`
 /// - **二次モーメント `v` の値**: 負の要素（`-inf` を含む）は `InvalidArgument`。`-0.0` は
 ///   `sqrt(-0.0) == -0.0` で無害なため受理する。NaN・`+inf` は、ホスト `load_state_dict` がバッファ値
 ///   （`m`・`v`）を検証せず bit 単位で復元する契約（`nn::optim::state_dict` モジュール doc）に
@@ -517,4 +555,79 @@ pub fn import_adam_state(
     });
     store.step_count = decoded.step_count;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ホストの更新（`pow_t *= beta as f64`）を `n` 回そのまま回した値（固定点の打ち切りなし）。
+    fn host_pow(beta: f32, n: u64) -> f64 {
+        let mut p = 1.0f64;
+        for _ in 0..n {
+            p *= beta as f64;
+        }
+        p
+    }
+
+    fn check(beta: f32, n: u64, restored: f64, limit: u64) -> Result<(), AutodiffError> {
+        check_beta_pow_t_with_limit("t", "beta1_pow_t", beta, n, restored, limit)
+    }
+
+    /// 逐次積と bit 一致する値だけを受理し、1 ulp のずれ・`±0.0` の符号違いは拒否する。
+    #[test]
+    fn exact_match_is_bitwise() {
+        for beta in [0.9f32, 0.999, 0.5] {
+            for n in [0u64, 1, 2, 7, 100] {
+                let want = host_pow(beta, n);
+                assert!(check(beta, n, want, 1 << 10).is_ok(), "beta {beta} n {n}");
+                if n > 0 {
+                    let off = f64::from_bits(want.to_bits() + 1);
+                    assert!(check(beta, n, off, 1 << 10).is_err());
+                }
+            }
+        }
+    }
+
+    /// `beta = ±0.0`: 期待値はホストの逐次積と bit 一致（`-0.0` は符号が交互）。符号違いは拒否。
+    #[test]
+    fn zero_beta_follows_the_host_sign_alternation() {
+        for beta in [0.0f32, -0.0f32] {
+            for n in [0u64, 1, 2, 3, 4, 5, 1_000_001, 1_000_002] {
+                // 大きな n は偶奇だけで求まるため、ホストは小さい n に畳んで照合する。
+                let host_n = if n > 8 { 8 + n % 2 } else { n };
+                let want = host_pow(beta, host_n);
+                assert!(check(beta, n, want, 4).is_ok(), "beta {beta:?} n {n}");
+                if n > 0 {
+                    let flipped = f64::from_bits(want.to_bits() ^ (1 << 63));
+                    assert!(
+                        check(beta, n, flipped, 4).is_err(),
+                        "符号違いは拒否: beta {beta:?} n {n}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 固定点（最小の非正規数）に達した後は、上限を超える `step_count` でも固定点と一致する値だけを
+    /// 受理する。固定点が無いまま上限を超える `step_count` は、値によらず拒否する。
+    #[test]
+    fn fixed_point_and_unverifiable_range() {
+        let beta = 0.9f32;
+        let fixed = host_pow(beta, 20_000);
+        assert!(fixed > 0.0);
+        let limit = 20_000u64; // 固定点には 8000 回ほどで達する。
+        assert!(check(beta, 5_000_000, fixed, limit).is_ok());
+        assert!(check(beta, 5_000_000, 0.0, limit).is_err());
+        // beta が 1 に近く、limit 内に固定点が無い場合。
+        let slow = 0.999_999f32;
+        let at_limit = host_pow(slow, 1000);
+        assert!(check(slow, 1000, at_limit, 1000).is_ok());
+        for r in [at_limit, at_limit * 0.5, 0.0, 1.0] {
+            assert!(
+                check(slow, 1001, r, 1000).is_err(),
+                "範囲外は一切受理しない: {r}"
+            );
+        }
+    }
 }

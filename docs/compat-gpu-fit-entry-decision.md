@@ -435,9 +435,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   `export_adam_state` が書き出し、`import_adam_state` が新しい store へ取り込む（`load_state_dict` がそのまま読める）。groups つき・`MemoryOps` なしは
   `Unsupported`、SGD を使った store は `InvalidArgument`。**ホストへの持ち越しの呼び出し（#4376）は未実装**。
   取り込み時の外部入力の検証は、形状照合 → `beta*_pow_t` と `step_count` の整合（`step_count` 回の逐次積〈`pow_t *= beta as f64`〉を
-  2^20 回を上限に再現した値との厳密一致。固定点〈アンダーフロー等〉に達したらその値と一致、固定点が無いまま上限を超える場合だけ上限時点の値以下の
-  単調性。許容誤差なし）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、確保・転送の前に済ませる。
+  2^26 回を上限に再現した値との bit 単位の厳密一致。固定点〈アンダーフロー等〉に達したらその値と一致、`beta == ±0.0` は閉形式。固定点が無いまま
+  上限を超える state は受理せず `InvalidArgument`。許容誤差なし）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、確保・転送の前に済ませる。
   NaN・`+inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約に合わせて受理する。
+- **損失の選択と CE の実測（CPU）**: 新入口 `train_step_device_chain_with_optimizer`／`validate_…` は損失 `ResidentChainLoss`（MSE／CrossEntropy mean）を引数に取る（既存の SGD 入口・CE 入口のシグネチャ・挙動は不変）。CE × Adam／AdamW／SGD を新入口経由で同一デバイス（CPU）の Tape 参照（`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）と比べ、**bit 一致が成立した**（外れなし。`cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact`。CUDA・Metal・ROCm は未実測で #4369）。
 - **失敗の境界（内部入口だけ）**: 新入口（`train_step_device_chain_with_optimizer`）は、勾配の書き込み後に部品（dW 以降・SGD 段・Adam 段）が
   返した `Unsupported` を、書き込み前の `Unsupported`（§6・§17 項目 2 の切替条件）と区別できる `KernelLaunchFailed` へ変換する。
   既存の SGD 入口・CE 入口（#4363）は変換せず従来どおり返す。**loss ハンドルの寿命は #4363 の契約（§9）のまま**で、本入口も事前検証を通った
