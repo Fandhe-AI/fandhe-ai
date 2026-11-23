@@ -37,7 +37,7 @@ pub(super) fn xorshift_fill(seed: u64, len: usize) -> Vec<f32> {
 }
 
 /// `dims = [d0, d1, ..., dN]` から `Linear(d_i, d_{i+1})` を ReLU で挟んで並べた MLP を作る。
-fn build_mlp(dims: &[usize]) -> Sequential {
+pub(super) fn build_mlp(dims: &[usize]) -> Sequential {
     let mut model = Sequential::new();
     for (i, w) in dims.windows(2).enumerate() {
         if i > 0 {
@@ -48,12 +48,12 @@ fn build_mlp(dims: &[usize]) -> Sequential {
     model
 }
 
-fn host_tensor(seed: u64, shape: &[usize]) -> Tensor<f32> {
+pub(super) fn host_tensor(seed: u64, shape: &[usize]) -> Tensor<f32> {
     let n: usize = shape.iter().product();
     Tensor::new(xorshift_fill(seed, n), shape).unwrap()
 }
 
-fn bits(t: &Tensor<f32>) -> Vec<u32> {
+pub(super) fn bits(t: &Tensor<f32>) -> Vec<u32> {
     t.contiguous()
         .as_slice()
         .expect("contiguous() 直後は必ず as_slice() が Some を返す")

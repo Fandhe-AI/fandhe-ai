@@ -421,3 +421,34 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 10. **Tape 経路だけが成立する構成の比較先**: 条件: §4 の (ii)(b)。Phase 3 には該当せず、当該構成は `Unsupported`（§10）。担当: なし（将来許すときに別承認）
 11. **学習率の反映**: 条件: 常駐チェーン・Tape 経路のどちらでも、epoch 開始時の学習率をその epoch の更新
     （`step_device_param_store*` を含む）へ渡し、終了時に optimizer へ残るのは §4 の規定どおり。この条件は §4 学習率の規範でもある（承認済み）。担当: #4367・#4376
+
+### #4368 の実装結果（常駐チェーンの Adam／AdamW。規範ではない）
+
+内部入口だけを足した（facade の公開面は不変）。`optim::resident_train_chain` に `ResidentChainOptimizer`（`Sgd`／`Adam`／`AdamW`）、
+`train_step_device_chain_with_optimizer`・`validate_train_step_device_chain_with_optimizer`、`export_adam_state`・`import_adam_state` を置く
+（実体は `autodiff/src/optim/device_store/train_chain_optim.rs`。フリー関数で、`tests/api_surface.rs` の
+`workspace_keeps_resident_train_chain_optimizer_entry_internal` が宣言位置と facade 非再エクスポートを検査する）。既存の SGD 入口は
+`Sgd` を渡す薄い委譲で、挙動・期待値は変えていない。
+
+- **§17 項目 1**: 口は `DeviceParamStore` の inherent `pub fn` にせず、上記のフリー関数にした（`train_step_device_chain` はシグネチャ不変で委譲）。
+- **§17 項目 7**: Adam 系の状態（`m`・`v`・`step_count`・`beta*_pow_t`）はホスト `Adam`／`AdamW` の `state_dict()` と同じキー・符号化で
+  `export_adam_state` が書き出し、`import_adam_state` が新しい store へ取り込む（`load_state_dict` がそのまま読める）。groups つき・`MemoryOps` なしは
+  `Unsupported`、SGD を使った store は `InvalidArgument`。**ホストへの持ち越しの呼び出し（#4376）は未実装**。
+  取り込み時の外部入力の検証は、キー集合の件数〈期待数と等しい〉と期待キーの存在を借用参照で確認〈`decode_state_dict` がキー名を複製する前。拒否メッセージに外部のキー文字列を並べない〉 → `num_slots` と形状の `layout` 突合 → `decode_state_dict`〈ホスト側の稠密化は `layout` で有界〉 → `beta*_pow_t` と `step_count` の整合（`step_count` 回の逐次積〈`pow_t *= beta as f64`〉を
+  再現して検査〈再現の前に O(1) で、NaN・符号ビットが負・`beta` 超・終着点 `from_bits(K)`〈非正規数域で `fl(k·b) == k` となる最大の `k`〉未満を拒否する。再現は、`step_count` に達する・固定点〈アンダーフロー等〉に達する・「2^26 回以上 かつ `pow < 2^-54`」になる、のいずれかで止め、前 2 つで止まったら bit 単位の厳密一致を要求する。`pow < 2^-54` では `1.0 - pow == 1.0` が厳密に成り立ち〈以後の全 step でも〉更新に影響しない。再現回数の上界は beta だけで決まり〈`step_count` が小さければその回数で止まる〉、f32 の beta < 1 で最大約 6.3e8 回〈beta1・beta2 合計で約 1.26e9 回。release 実測は 1 未満で最大の f32 で約 1 秒、通常の beta では数ミリ秒以下〉〉。`beta == ±0.0` は閉形式。3 つ目で止まった〈更新に影響しない領域〉場合は、`pow` が固定区間 `[from_bits(K), p_cut]`〈`p_cut` は打ち切り時点の厳密値。`step_count` によらず beta だけで決まる〉に入れば受理して値をそのまま保持する〈所有者が 2026-11-23 に承認した簡素化。真値を拒否せず、1 step 進めても区間に閉じ、更新は不変。区間内なら到達不能な値も受理し、取り込んだ `pow` と再 export したビット列は連続実行と一致するとは限らない〉。取り込みは 2 回の upload の後、確定の直前に `check_not_poisoned()` を再確認する。状態種別ガードは Tape 入口もチェーンも main と同じ `!=` の共有ガードだけで、beta・weight_decay の `±0.0` 切り替えを受理する〈eps は `> 0` が要求されるため対象外〉。`beta == ±0.0` の累乗のゼロの符号は更新値に影響しない〈`1 - (±0.0) == 1.0`〉ため `import_adam_state` は照合せず、復元先の beta と `step_count` から求めた符号に正規化して取り込む〈非ゼロ・NaN は拒否〉）→ 二次モーメント `v` の符号（負と `-inf` は `InvalidArgument`、`-0.0` は受理）の順で、デバイスの確保・転送の前に済ませる。
+  NaN・`+inf` はホスト `load_state_dict` がバッファ値を検証せず bit 単位で復元する契約に合わせて受理する。
+- **損失の選択と CE の実測（CPU）**: 新入口 `train_step_device_chain_with_optimizer`／`validate_…` は損失 `ResidentChainLoss`（MSE／CrossEntropy mean）を引数に取る（既存の SGD 入口・CE 入口のシグネチャ・挙動は不変）。CE × Adam／AdamW／SGD を新入口経由で同一デバイス（CPU）の Tape 参照（`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）と比べ、**bit 一致が成立した**（外れなし。`cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact`。CUDA・Metal・ROCm は未実測で #4369）。
+- **失敗の境界（内部入口だけ）**: 新入口（`train_step_device_chain_with_optimizer`）は、勾配の書き込み後に部品（dW 以降・SGD 段・Adam 段）が
+  返した `Unsupported` を、書き込み前の `Unsupported`（§6・§17 項目 2 の切替条件）と区別できる `KernelLaunchFailed` へ変換する。
+  既存の SGD 入口・CE 入口（#4363）は変換せず従来どおり返す。**loss ハンドルの寿命は #4363 の契約（§9）のまま**で、本入口も事前検証を通った
+  試行は書き込み前の `Unsupported` でも直前の `TrainStepLoss` を失効させうる（loss 保全の仕組みは持たない）。
+- **§17 項目 11**: チェーンは学習率を保持せず、呼び出しごとの `lr` をそのまま更新へ渡す（epoch 開始時の値を渡すのは呼び出し側の責務）。
+  モックテストで epoch ごとの `lr` から独立に計算した `step_size`・`decay_factor` と bit 一致することを確認した。
+- **§10 の実測（CPU）**: 同一デバイス（CPU）の Tape 参照（`step_device_param_store_adam`／`_adamw`）とは **bit 一致が成立した**（外れなし。
+  統一複合判定への切替も不要）。構成: Adam／AdamW × weight_decay 0／1e-2 × 2 層（96-64-10・batch 64・4 step）・3 層（96-64-32-10・batch 64・3 step）・
+  端数形状（7-13-5 batch 1、7-13-3-5 batch 9。3 step）・epoch ごとに lr を変える列（32-16-4・2 epoch × 2 step）。
+  テストは `train_step_chain_adam_tests_4368.rs` の `cpu_adam_chain_matches_tape_path_*`。ホスト `Adam`／`AdamW` による短い学習（4 step）とは
+  REQ-2 統一複合判定で一致した（`cpu_adam_chain_matches_host_optimizer_and_exports_host_state`。書き出した状態の m・v は統一複合判定、
+  `step_count`・`beta*_pow_t` は bit 一致）。持ち越し（N step → 書き出し → 新しい store へ取り込み → M step）は連続 N+M step と bit 一致
+  （shuffle・callback なしの範囲）。**CUDA・Metal・ROCm は未実測**（#4369）。tolerance・baseline は変えていない。
+- 範囲外: Adam の Graph capture（Tape 経路の Adam も capture しない）。他 optimizer（RmsProp・Adagrad・Lamb・Lbfgs）は §9 で範囲外。

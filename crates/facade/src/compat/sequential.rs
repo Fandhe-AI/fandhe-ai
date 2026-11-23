@@ -162,6 +162,10 @@ type ResidentChainRunner = for<'a, 't> fn(
 #[cfg(test)]
 mod train_step_chain_tests_3251;
 
+// イシュー #4368: 常駐チェーンの Adam／AdamW（Tape 参照・ホスト optimizer との比較）。
+#[cfg(test)]
+mod train_step_chain_adam_tests_4368;
+
 // イシュー #4363: 常駐チェーンの CrossEntropy と Tape 参照の bit 一致（CPU）・E5。
 #[cfg(test)]
 mod train_step_chain_ce_tests_4363;

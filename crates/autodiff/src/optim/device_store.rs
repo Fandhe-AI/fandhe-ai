@@ -122,8 +122,13 @@ mod amp;
 mod distributed;
 mod param_groups;
 mod train_chain;
+mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
+pub use train_chain_optim::{
+    ResidentChainOptimizer, export_adam_state, import_adam_state,
+    train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
+};
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
 // 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
 pub use train_chain::{
@@ -2415,6 +2420,14 @@ impl DeviceParamStore {
     ) -> Result<(), BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
+        // 復元済みストア（`import_adam_state`）は `u64::MAX` の step_count を持ちうる。更新後の
+        // `+= 1` で折り返す前に、書き込み前に型付きエラーで拒否する。
+        if self.step_count == u64::MAX {
+            return Err(BackendError::InvalidArgument(
+                "DeviceParamStore::step: step_count is u64::MAX; the step counter would overflow"
+                    .to_string(),
+            ));
+        }
         // `Sgd::new` を経由しないため（本 `step` は毎呼び出しで `SgdConfig`
         // を直接適用する。モジュール冒頭「簡略化」節）、`Sgd::new` と
         // 同基準の検証（有限値・非負・nesterov 条件）をここで明示的に
@@ -3096,6 +3109,112 @@ impl DeviceParamStore {
         )
     }
 
+    /// Adam／AdamW のハイパーパラメータ検証（`Adam::new`／`AdamW::new` と同一基準）。
+    /// [`Self::step_adam_impl`] と常駐チェーン（`train_chain_optim`。イシュー #4368）が
+    /// 共有する（検査式・順序を二重に書かない）。`who` はエラー文言の入口名。
+    fn validate_adam_hyperparams(who: &str, hp: &AdamHyperparams) -> Result<(), BackendError> {
+        let AdamHyperparams {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            ..
+        } = *hp;
+        if !(lr.is_finite() && lr >= 0.0) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: lr must be finite and >= 0.0, got {lr}"
+            )));
+        }
+        if !(beta1.is_finite() && (0.0..1.0).contains(&beta1)) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: beta1 must be in [0.0, 1.0), got {beta1}"
+            )));
+        }
+        if !(beta2.is_finite() && (0.0..1.0).contains(&beta2)) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: beta2 must be in [0.0, 1.0), got {beta2}"
+            )));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: eps must be finite and > 0.0, got {eps}"
+            )));
+        }
+        if !(weight_decay.is_finite() && weight_decay >= 0.0) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: weight_decay must be finite and >= 0.0, got {weight_decay}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adam／AdamW の状態種別ガード（[`Self::step_adam_impl`]「状態種別ガード」節。
+    /// 常駐チェーンと共有する。イシュー #4368）。一度でも `step()`（SGD）が成功した store
+    /// （`sgd_used`）は `adam_state` の有無に関わらず拒否し、stale な `m`／`v`／`beta_pow_t` の
+    /// 再適用を防ぐ（PR #2002 レビュー是正）。RmsProp／Adagrad／LAMB 履歴も同じ理由で拒否し、
+    /// `kind`／beta／eps／weight_decay の途中変更も拒否する（`lr` のみ可変）。
+    fn check_adam_state_guard(&self, who: &str, hp: &AdamHyperparams) -> Result<(), BackendError> {
+        if self.sgd_used {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: this store already has SGD step() history; reconstruct the store to \
+                 switch to Adam/AdamW"
+            )));
+        }
+        if self.rmsprop_state.is_some() || self.adagrad_state.is_some() || self.lamb_state.is_some()
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: this store already has RmsProp/Adagrad/LAMB step history; reconstruct \
+                 the store to switch optimizers"
+            )));
+        }
+        if let Some(state) = self.adam_state
+            && (state.kind != hp.kind
+                || state.beta1 != hp.beta1
+                || state.beta2 != hp.beta2
+                || state.eps != hp.eps
+                || state.weight_decay != hp.weight_decay)
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{who}: kind/beta1/beta2/eps/weight_decay changed mid-training; reconstruct the \
+                 store to change these settings (lr may still be changed freely)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 次の Adam／AdamW step の状態と `AdamStepConfig` を導出する（`self` は変更しない。
+    /// [`Self::step_adam_impl`] と常駐チェーンが共有。ホスト `Adam`／`AdamW` と同じ丸め手順）。
+    /// `beta^t` は `f64` 逐次積で更新してから `f32` スカラーへ導出する。戻り値の
+    /// `AdamStoreState` は更新フェーズの成功が確定した後にだけ `adam_state` へ反映する。
+    /// 3 つ目は `bias_correction1`（param groups の区間テーブル導出用）。
+    fn next_adam_state(&self, hp: &AdamHyperparams) -> (AdamStoreState, AdamStepConfig, f64) {
+        let mut state = self.adam_state.unwrap_or(AdamStoreState {
+            kind: hp.kind,
+            beta1: hp.beta1,
+            beta2: hp.beta2,
+            eps: hp.eps,
+            weight_decay: hp.weight_decay,
+            beta1_pow_t: 1.0,
+            beta2_pow_t: 1.0,
+        });
+        state.beta1_pow_t *= hp.beta1 as f64;
+        state.beta2_pow_t *= hp.beta2 as f64;
+        let bias_correction1 = 1.0 - state.beta1_pow_t;
+        let bias_correction2 = 1.0 - state.beta2_pow_t;
+        let step_config = AdamStepConfig {
+            beta1: hp.beta1,
+            beta2: hp.beta2,
+            eps: hp.eps,
+            weight_decay: hp.weight_decay,
+            decay_factor: 1.0 - hp.lr * hp.weight_decay,
+            step_size: (hp.lr as f64 / bias_correction1) as f32,
+            bias_correction2_sqrt: bias_correction2.sqrt() as f32,
+            kind: hp.kind,
+        };
+        (state, step_config, bias_correction1)
+    }
+
     /// [`Self::step_adam`]／[`Self::step_adamw`] の共有実装。構造は
     /// `step()`（SGD）の「①事前検証フェーズ→②更新フェーズ」を踏襲する
     /// が、CUDA Graph capture（`captured_segment_key`／
@@ -3130,43 +3249,24 @@ impl DeviceParamStore {
         let AdamHyperparams {
             kind,
             lr,
-            beta1,
-            beta2,
-            eps,
             weight_decay,
+            ..
         } = hyperparams;
         self.check_not_poisoned()?;
         self.check_device(tape)?;
+        // 更新後の `step_count += 1` が折り返す（`import_adam_state` は `u64::MAX` まで復元しうる）
+        // 前に、パラメータ・モーメントを触る前に拒否する。
+        if self.step_count == u64::MAX {
+            return Err(BackendError::InvalidArgument(
+                "DeviceParamStore::step_adam_impl: step_count is u64::MAX; the step counter \
+                 would overflow"
+                    .to_string(),
+            ));
+        }
 
         // `Adam::new`／`AdamW::new` と同一基準の検証（`step()` が
-        // `SgdConfig::validate()` を呼ぶのと同じ理由。ホスト側 optimizer
-        // を経由しない直接呼び出しのため、ここで明示的に通す）。
-        if !(lr.is_finite() && lr >= 0.0) {
-            return Err(BackendError::InvalidArgument(format!(
-                "DeviceParamStore::step_adam_impl: lr must be finite and >= 0.0, got {lr}"
-            )));
-        }
-        if !(beta1.is_finite() && (0.0..1.0).contains(&beta1)) {
-            return Err(BackendError::InvalidArgument(format!(
-                "DeviceParamStore::step_adam_impl: beta1 must be in [0.0, 1.0), got {beta1}"
-            )));
-        }
-        if !(beta2.is_finite() && (0.0..1.0).contains(&beta2)) {
-            return Err(BackendError::InvalidArgument(format!(
-                "DeviceParamStore::step_adam_impl: beta2 must be in [0.0, 1.0), got {beta2}"
-            )));
-        }
-        if !(eps.is_finite() && eps > 0.0) {
-            return Err(BackendError::InvalidArgument(format!(
-                "DeviceParamStore::step_adam_impl: eps must be finite and > 0.0, got {eps}"
-            )));
-        }
-        if !(weight_decay.is_finite() && weight_decay >= 0.0) {
-            return Err(BackendError::InvalidArgument(format!(
-                "DeviceParamStore::step_adam_impl: weight_decay must be finite and >= 0.0, got \
-                 {weight_decay}"
-            )));
-        }
+        // `SgdConfig::validate()` を呼ぶのと同じ理由。常駐チェーンと共有する）。
+        Self::validate_adam_hyperparams("DeviceParamStore::step_adam_impl", &hyperparams)?;
 
         // `pending` は `step()` と同じく、事前検証フェーズ全体を通じて
         // `take()` せず参照だけで検査する。
@@ -3184,57 +3284,9 @@ impl DeviceParamStore {
             return Err(BackendError::TapeMismatch);
         }
 
-        // 状態種別ガード（`lr` を除く固定ハイパーパラメータ・`kind` の
-        // 途中変更を拒否）。
-        //
-        // SGD 使用履歴の検査（`self.sgd_used`）は `self.adam_state` の
-        // 有無に関わらず常に行う（codex-review・Cursor Bugbot 指摘対応
-        // 〈PR #2002 レビュー是正〉）。`self.adam_state.is_none()` の
-        // 場合限定で検査していた旧実装では、Adam→SGD→Adam の順で
-        // 呼び出すと `adam_state` が既に `Some` であるために本ガードを
-        // 素通りし、`step()`（SGD）による更新後のパラメータへ SGD 実行
-        // 前の古い `m`／`v`／`beta_pow_t`（`self.adam_state` に保持され
-        // たまま）を再適用してしまう（数値的に誤り）。`step()`（SGD）を
-        // 独立の SGD として成功させる設計自体は変更しない
-        // （`Self::step_adam` doc コメント「状態種別ガード」節）が、
-        // 一度でも `step()` が成功した（`self.sgd_used == true`）ストア
-        // に対する以後の Adam 系呼び出しは、ハイパーパラメータの一致・
-        // 不一致に関わらず一律で拒否し、stale な moment の再利用を
-        // 構造的に防ぐ。
-        if self.sgd_used {
-            return Err(BackendError::InvalidArgument(
-                "DeviceParamStore::step_adam_impl: this store already has SGD step() history; \
-                 reconstruct the store to switch to Adam/AdamW"
-                    .to_string(),
-            ));
-        }
-        // イシュー #2175 で追加した RmsProp／Adagrad／LAMB のいずれかが
-        // 既に使われているストアに対する Adam 系呼び出しも、SGD 履歴と
-        // 同じ理由（stale な状態の再利用防止）で一律拒否する（`step_
-        // rmsprop`／`step_adagrad`／`step_lamb` 側にも対称のガードを
-        // 設ける。§「状態種別ガード」）。
-        if self.rmsprop_state.is_some() || self.adagrad_state.is_some() || self.lamb_state.is_some()
-        {
-            return Err(BackendError::InvalidArgument(
-                "DeviceParamStore::step_adam_impl: this store already has RmsProp/Adagrad/LAMB \
-                 step history; reconstruct the store to switch optimizers"
-                    .to_string(),
-            ));
-        }
-        if let Some(state) = self.adam_state
-            && (state.kind != kind
-                || state.beta1 != beta1
-                || state.beta2 != beta2
-                || state.eps != eps
-                || state.weight_decay != weight_decay)
-        {
-            return Err(BackendError::InvalidArgument(
-                "DeviceParamStore::step_adam_impl: kind/beta1/beta2/eps/weight_decay changed \
-                 mid-training; reconstruct the store to change these settings (lr may still be \
-                 changed freely)"
-                    .to_string(),
-            ));
-        }
+        // 状態種別ガード（SGD 履歴・RmsProp／Adagrad／LAMB 履歴・`kind`／beta／eps／
+        // weight_decay の途中変更の拒否。`lr` のみ可変）。常駐チェーンと共有する。
+        self.check_adam_state_guard("DeviceParamStore::step_adam_impl", &hyperparams)?;
 
         // ①事前検証フェーズ（`step()` と同型）: 勾配の存在・shape を
         // 検証する。resident 経由で直接充填済みの slot（現時点では CPU
@@ -3301,35 +3353,11 @@ impl DeviceParamStore {
             self.adam_v = Some(mem.alloc_zeroed(&[self.total_numel])?);
         }
 
-        // `beta^t` は `f64` 逐次積で更新してから `f32` スカラーへ
-        // 導出する（ホスト実装と同一の丸め手順。`AdamStoreState` doc
-        // 参照）。この時点ではまだどのデバイスバッファも変更していない
-        // ため、以降のエラーで `poisoned` へ遷移しても状態の整合性は
-        // 保たれる（`beta_pow_t` の更新はこの関数の成功が確定した後に
-        // 反映する。下記「状態確定」参照）。
-        let mut state = self.adam_state.unwrap_or(AdamStoreState {
-            kind,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            beta1_pow_t: 1.0,
-            beta2_pow_t: 1.0,
-        });
-        state.beta1_pow_t *= beta1 as f64;
-        state.beta2_pow_t *= beta2 as f64;
-        let bias_correction1 = 1.0 - state.beta1_pow_t;
-        let bias_correction2 = 1.0 - state.beta2_pow_t;
-        let step_config = AdamStepConfig {
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            decay_factor: 1.0 - lr * weight_decay,
-            step_size: (lr as f64 / bias_correction1) as f32,
-            bias_correction2_sqrt: bias_correction2.sqrt() as f32,
-            kind,
-        };
+        // `beta^t` の逐次積・導出スカラーはチェーン入口と共有する（`next_adam_state`。
+        // bit 一致のため式を二重に書かない）。この時点ではまだどのデバイスバッファも
+        // 変更していないため、以降のエラーで `poisoned` へ遷移しても状態の整合性は
+        // 保たれる（`beta_pow_t` の更新は成功確定後。下記「状態確定」参照）。
+        let (state, step_config, bias_correction1) = self.next_adam_state(&hyperparams);
 
         // param groups あり: 区間テーブル（導出値が非有限ならカーネル起動前に拒否。
         // poison せず pending も消費しない。イシュー #3837）。

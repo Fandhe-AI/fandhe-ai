@@ -28,12 +28,14 @@
 //!   Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit 一致を
 //!   保証できない）ため
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
-//!   `optim::resident_train_chain` からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
+//!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
 //!   `upload_class_targets`（フリー関数）が検証して置いた
 //!   クラス添字（f32 符号化）のハンドルに限り、事前検証がクラス数 C と最終層の幅の一致を要求する
 //!   （生の f32 入力は `InvalidArgument`）。CE は Graph capture の対象外（capture の部品は MSE 専用の
-//!   ため、別の損失を再生しないよう `try_captured_train_step` を呼ばない）。SGD のみ
-//!   （`step()` と同じ前提条件を通す）
+//!   ため、別の損失を再生しないよう `try_captured_train_step` を呼ばない）。
+//!   更新は SGD（`step()` と同じ前提条件を通す）、または内部入口 `train_chain_optim` 経由の
+//!   Adam／AdamW（`step_adam_impl` と同じ検証・状態種別ガードを共有。イシュー #4368。Adam 系は
+//!   capture を試さず、`Unsupported`・capture 衝突は poison しない）
 //! - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（勾配バッファの
 //!   取りこぼし・weight tying を拒否する）
 //! - バッチが空（`m == 0`）・最終層の出力幅 0（`n == 0`）は `Unsupported`
@@ -43,6 +45,11 @@
 //!   poison しない。params・velocity・`step_count`・`sgd_used` は不変
 //! - 書き込み前の `DeviceContextCaptureInProgress`（一時的な capture 衝突）も params 未変更のため
 //!   poison せずそのまま返す（`predict_device_chain` と同じ扱い）
+//! - 内部入口 `train_chain_optim`（optimizer 選択。#4368）だけ: 勾配書き込み後の `Unsupported`
+//!   （dW 以降の部品・SGD 段・Adam 段）は書き込み前の `Unsupported`（Tape 経路への全体フォールバック
+//!   条件。決定記録 §6・§17 項目 2）と区別するため `KernelLaunchFailed` へ変換する。既存の SGD・CE 入口は
+//!   変換せず従来どおり返す。Adam 段の `Unsupported` は trait の契約で params・`m`・`v` が未変更の
+//!   ため poison しない（`adam_state`・`step_count` も不変）
 //! - それ以外の `Err`（書き込み後の失敗・SGD の失敗）は `step()` と同じく store を poison する
 //!   （SGD 段の `DeviceContextCaptureInProgress` だけは params 未変更のため poison しない）
 //! - どの失敗経路でも、encode 済みの中間バッファは drop せず `train_chain_hold` へ退避する
@@ -107,6 +114,7 @@ use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 use crate::var::Reduction;
 
+use super::train_chain_optim::ResidentChainOptimizer;
 use super::{ChainStep, DeviceParamStore};
 
 /// 別スレッドの Graph capture と衝突した step を待って再試行する際の待ち上限（全体）。
@@ -164,6 +172,21 @@ impl From<ResidentChainLoss> for ChainLoss {
             ResidentChainLoss::CrossEntropyMean => ChainLoss::CrossEntropy,
         }
     }
+}
+
+/// チェーン 1 step の実行モード（損失種別・更新段・入口種別）。`train_step_device_chain_with`・
+/// `precheck_train_chain` へ直交する 3 軸を 1 つにまとめて渡す（引数数の抑制）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChainMode<'o> {
+    /// 更新段（SGD／Adam／AdamW。#4368）。
+    pub(super) optimizer: &'o ResidentChainOptimizer,
+    /// 損失種別（MSE／CE。#4363）。
+    pub(super) loss_kind: ChainLoss,
+    /// 内部入口 `train_chain_optim`（optimizer 選択入口）経由なら true。既存の SGD・CE 入口は
+    /// false で、従来の検証・失敗の型（書き込み後の `Unsupported` もそのまま返す）を保つ。
+    /// true のときだけ、Adam 履歴つき store への SGD を拒否し、勾配書き込み後の `Unsupported` を
+    /// 書き込み前のものと区別できる `KernelLaunchFailed` へ変換する（設計記録 §6・§17 項目 2）。
+    pub(super) optimizer_entry: bool,
 }
 
 /// 部品ごとの `_into_tracked` 対応状況（バックエンド固有。一度確定したら変わらない）。
@@ -385,9 +408,30 @@ impl DeviceParamStore {
         config: &SgdConfig,
         loss_kind: ChainLoss,
     ) -> Result<TrainStepLoss, BackendError> {
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            loss_kind,
+            optimizer_entry: false,
+        };
+        self.train_step_device_chain_with(tape, x, y, steps, mode)
+    }
+
+    /// 損失種別・optimizer 選択つきの本体（待機・再試行ループ。イシュー #4368）。SGD の既存入口
+    /// （[`Self::train_step_device_chain_loss`] 経由）と内部入口
+    /// `train_chain_optim::train_step_device_chain_with_optimizer` の両方から呼ばれる。
+    /// `DeviceParamStore` の inherent は facade が型ごと再エクスポートして公開面になるため
+    /// `pub(super)` に留める。
+    pub(super) fn train_step_device_chain_with<'t>(
+        &mut self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        steps: &[ChainStep<'_, 't>],
+        mode: ChainMode<'_>,
+    ) -> Result<TrainStepLoss, BackendError> {
         let deadline = std::time::Instant::now() + TRAIN_CAPTURE_WAIT_TIMEOUT;
         loop {
-            match self.train_step_device_chain_once(tape, x, y, steps, config, loss_kind) {
+            match self.train_step_device_chain_once(tape, x, y, steps, mode) {
                 Err(BackendError::DeviceContextCaptureInProgress { ordinal })
                     if !self.poisoned.load(Ordering::SeqCst) =>
                 {
@@ -409,10 +453,14 @@ impl DeviceParamStore {
         x: &ResidentInput,
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
-        config: &SgdConfig,
-        loss_kind: ChainLoss,
+        mode: ChainMode<'_>,
     ) -> Result<TrainStepLoss, BackendError> {
-        let layers = self.precheck_train_chain(tape, x, y, steps, config, loss_kind)?;
+        let layers = self.precheck_train_chain(tape, x, y, steps, mode)?;
+        let ChainMode {
+            optimizer,
+            loss_kind,
+            optimizer_entry,
+        } = mode;
         // groups ありはチェーン非対応。最初の確保・書き込み・capture 試行より前に
         // `Unsupported` を返し、facade の第 2 段が Tape 経路へ全体フォールバックして
         // そこで group が効く（イシュー #3837・設計 §19.5。共有の precheck には置かない:
@@ -423,7 +471,18 @@ impl DeviceParamStore {
                     .to_string(),
             ));
         }
-        let use_momentum = config.momentum != 0.0;
+        // 更新段の種別（#4368）。SGD は従来どおり（velocity・capture を持つ）。Adam／AdamW は
+        // `m`／`v`（`adam_m`／`adam_v`）を使い、capture の plan が SGD 専用のため capture は試さない。
+        let sgd = match optimizer {
+            ResidentChainOptimizer::Sgd(config) => Some(config),
+            _ => None,
+        };
+        // 次の Adam 状態は書き込み前に導出する（`self` は変えない。成功が確定してから反映する。
+        // capture 衝突の再試行・失敗で `t` が進まないため）。
+        let adam_next = optimizer
+            .adam_hyperparams()
+            .map(|hp| self.next_adam_state(&hp));
+        let use_momentum = sgd.is_some_and(|c| c.momentum != 0.0);
         let is_first_step = !self.sgd_used;
         let ops = tape.ops();
         let mem = ops.memory_ops().ok_or_else(|| {
@@ -451,6 +510,13 @@ impl DeviceParamStore {
             Some(g) if g.shape() == [self.total_numel] => (g, false),
             _ => (mem.alloc_zeroed(&[self.total_numel])?, true),
         };
+        if adam_next.is_some()
+            && let Err(e) = self.ensure_adam_moments(mem)
+        {
+            // 確保済みのゼロバッファが残っても意味は変わらない（Tape 経路と同じ）。poison しない。
+            self.train_chain_grad = Some(grad);
+            return Err(e);
+        }
         let velocity_is_new = use_momentum && self.velocity.is_none();
         if velocity_is_new {
             match mem.alloc_zeroed(&[self.total_numel]) {
@@ -470,21 +536,22 @@ impl DeviceParamStore {
             .map(|l| self.layout[l.w_slot].shape.get(1).copied().unwrap_or(0))
             .collect();
         let key = (m, widths);
-        let step_config = SgdStepConfig {
+        let step_config = sgd.map(|config| SgdStepConfig {
             lr: config.lr,
             momentum: config.momentum,
             dampening: config.dampening,
             weight_decay: config.weight_decay,
             nesterov: config.nesterov,
             is_first_step,
-        };
+        });
 
         // opt-in の一括再生機構（CUDA Graph。イシュー #3260）。バックエンドが `Ok(None)` を返す
         // （既定・不適用・capture 失敗の抑止）か、適用条件を満たさなければ、以降の既存チェーンへ進む。
         let steady = !grad_is_new && !velocity_is_new;
         // CE は capture の対象外（capture の部品集合は MSE 専用。別の損失を再生しない。#4363）。
-        let captured = if loss_kind == ChainLoss::Mse {
-            self.try_captured_train_step(
+        // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
+        let captured = match step_config {
+            Some(step_config) if loss_kind == ChainLoss::Mse => self.try_captured_train_step(
                 ops,
                 (x, y),
                 &layers,
@@ -493,9 +560,8 @@ impl DeviceParamStore {
                 step_config,
                 &mut grad,
                 steady,
-            )
-        } else {
-            Ok(false)
+            ),
+            _ => Ok(false),
         };
         match captured {
             Ok(false) => {}
@@ -578,6 +644,20 @@ impl DeviceParamStore {
             } else if velocity_is_new {
                 self.velocity = None;
             }
+            // 内部入口（optimizer 選択。#4368）だけ: 勾配書き込み後の `Unsupported` は実行途中の
+            // 失敗（store は poison 済み）であり、書き込み前の `Unsupported`（facade の Tape 経路への
+            // 全体フォールバック条件。設計記録 §6・§17 項目 2）と区別するため `KernelLaunchFailed`
+            // へ変換する。既存入口（SGD・CE）は main の挙動のまま `Unsupported` を返す。
+            if optimizer_entry
+                && written
+                && let BackendError::Unsupported(msg) = &e
+            {
+                return Err(BackendError::KernelLaunchFailed(format!(
+                    "DeviceParamStore::train_step_device_chain: a component reported Unsupported \
+                     after the gradient write (not a pre-write Unsupported; do not fall back): \
+                     {msg}"
+                )));
+            }
             return Err(e);
         }
         let (loss_opt, bufs, mut hold) = scratch.finish(key);
@@ -590,38 +670,95 @@ impl DeviceParamStore {
             ));
         };
 
-        let velocity_ref = if use_momentum {
-            self.velocity.as_mut()
-        } else {
-            None
-        };
         // `train_chain_grad` は直前に `Some` を入れたため常に在る。None は内部矛盾として拒否する。
         let grad_ref = self
             .train_chain_grad
             .as_ref()
             .ok_or_else(|| invalid("gradient workspace is missing (internal error)".to_string()))?;
-        if let Err(e) = ops.sgd_step_device_tracked(
-            &mut self.params,
-            grad_ref,
-            velocity_ref,
-            &step_config,
-            &self.failure_token,
-        ) {
-            // `step()` と同じ: capture 競合は params 未変更の一過性エラーで poison しない。
-            // encode 済みの GPU 処理が実行中でありうるため、中間バッファ・loss は解放せず退避する。
-            hold.push(loss);
-            hold.extend(bufs.into_vec());
-            self.train_chain_hold = std::mem::take(&mut hold);
-            if !matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
-                self.poisoned.store(true, Ordering::SeqCst);
-            } else if velocity_is_new {
-                self.velocity = None;
+        if let Some(step_config) = step_config.as_ref() {
+            let velocity_ref = if use_momentum {
+                self.velocity.as_mut()
+            } else {
+                None
+            };
+            if let Err(e) = ops.sgd_step_device_tracked(
+                &mut self.params,
+                grad_ref,
+                velocity_ref,
+                step_config,
+                &self.failure_token,
+            ) {
+                // `step()` と同じ: capture 競合は params 未変更の一過性エラーで poison しない。
+                // encode 済みの GPU 処理が実行中でありうるため、中間バッファ・loss は解放せず退避する。
+                hold.push(loss);
+                hold.extend(bufs.into_vec());
+                self.train_chain_hold = std::mem::take(&mut hold);
+                if !matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                } else if velocity_is_new {
+                    self.velocity = None;
+                }
+                // 勾配ワークスペースは書き込み済みのため、`Unsupported` をそのまま返すと
+                // 「書き込み前の `Unsupported`」（Tape 経路への全体フォールバック条件。設計記録
+                // §6・§17 項目 2）と区別できない。実行時エラーへ変換する（Adam 段と同じ）。
+                if optimizer_entry && let BackendError::Unsupported(msg) = &e {
+                    return Err(BackendError::KernelLaunchFailed(format!(
+                        "DeviceParamStore::train_step_device_chain: SGD update is unsupported \
+                         after the gradient write (not a pre-write Unsupported; do not fall \
+                         back): {msg}"
+                    )));
+                }
+                return Err(e);
             }
-            return Err(e);
+            self.sgd_used = true;
+        } else if let Some((next_state, adam_cfg, _)) = adam_next {
+            let (Some(m), Some(v)) = (self.adam_m.as_mut(), self.adam_v.as_mut()) else {
+                hold.push(loss);
+                hold.extend(bufs.into_vec());
+                self.train_chain_hold = std::mem::take(&mut hold);
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(invalid(
+                    "adam_m/adam_v was None despite being allocated earlier in this call \
+                     (internal error)"
+                        .to_string(),
+                ));
+            };
+            if let Err(e) = ops.adam_step_device_tracked(
+                &mut self.params,
+                grad_ref,
+                m,
+                v,
+                &adam_cfg,
+                &self.failure_token,
+            ) {
+                hold.push(loss);
+                hold.extend(bufs.into_vec());
+                self.train_chain_hold = std::mem::take(&mut hold);
+                // `step_adam_impl` と同じ: `Unsupported`（trait の契約で params・m・v は未変更）と
+                // capture 競合は poison しない。`adam_state`・`step_count` も不変のまま返す
+                // （外側ループが capture 競合を待機して再試行する。再試行で `t` は 1 だけ進む）。
+                //
+                // ただしこの時点で勾配ワークスペースは書き込み済みのため、`Unsupported` を
+                // そのまま返すと「書き込み前の副作用なし `Unsupported`」（facade の Tape 経路への
+                // 全体フォールバック条件。設計記録 §6・§17 項目 2）と区別できない。別の型付き
+                // エラー（`KernelLaunchFailed`）へ包んで返す（poison はしない: params・m・v 不変）。
+                if let BackendError::Unsupported(msg) = &e {
+                    return Err(BackendError::KernelLaunchFailed(format!(
+                        "DeviceParamStore::train_step_device_chain: Adam update is unsupported \
+                         after the gradient write (not a pre-write Unsupported; do not fall back): \
+                         {msg}"
+                    )));
+                }
+                if !matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+            // 成功時だけ確定する。`sgd_used` は立てない（Adam 系の履歴は `adam_state`）。
+            self.adam_state = Some(next_state);
         }
 
         self.step_count += 1;
-        self.sgd_used = true;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         self.train_chain_loss = Some(loss);
         self.train_chain_host_loss = None;
@@ -762,7 +899,26 @@ impl DeviceParamStore {
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
     ) -> Result<(), BackendError> {
-        self.precheck_train_chain(tape, x, y, steps, config, ChainLoss::Mse)
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        self.validate_train_step_device_chain_with(tape, x, y, steps, mode)
+    }
+
+    /// [`Self::validate_train_step_device_chain`] の損失種別・optimizer 選択つきの本体（イシュー
+    /// #4368。副作用なし）。内部入口 `train_chain_optim::validate_train_step_device_chain_with_optimizer`
+    /// から呼ばれる。
+    pub(super) fn validate_train_step_device_chain_with<'t>(
+        &self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        steps: &[ChainStep<'_, 't>],
+        mode: ChainMode<'_>,
+    ) -> Result<(), BackendError> {
+        self.precheck_train_chain(tape, x, y, steps, mode)
             .map(|_| ())
     }
 
@@ -912,6 +1068,21 @@ impl DeviceParamStore {
             })
     }
 
+    /// Adam／AdamW の `m`／`v` を未確保なら `alloc_zeroed` する（`step_adam_impl` と同じ遅延確保。
+    /// ホスト `Adam`／`AdamW` の `vec![0.0; numel]` 初期化と同じ意味論。イシュー #4368）。
+    fn ensure_adam_moments(
+        &mut self,
+        mem: &dyn fandhe_ai_tensor_core::buffer::MemoryOps,
+    ) -> Result<(), BackendError> {
+        if self.adam_m.is_none() {
+            self.adam_m = Some(mem.alloc_zeroed(&[self.total_numel])?);
+        }
+        if self.adam_v.is_none() {
+            self.adam_v = Some(mem.alloc_zeroed(&[self.total_numel])?);
+        }
+        Ok(())
+    }
+
     /// encode より前の事前検証一式（poison・デバイス・pending・入力の束縛・SGD 設定・optimizer
     /// 状態・[`Self::plan_train_chain`]）。`self` を変更しない。[`Self::train_step_device_chain`] と
     /// [`Self::validate_train_step_device_chain`] が共有する（検査を二重に書かない）。
@@ -921,10 +1092,21 @@ impl DeviceParamStore {
         x: &ResidentInput,
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
-        config: &SgdConfig,
-        loss_kind: ChainLoss,
+        mode: ChainMode<'_>,
     ) -> Result<Vec<ChainLayer>, BackendError> {
+        let ChainMode {
+            optimizer,
+            loss_kind,
+            optimizer_entry,
+        } = mode;
         self.check_not_poisoned()?;
+        // `step_count` を更新後に 1 進めるため、折り返し・panic を書き込み前に型付きエラーで拒否する
+        // （`import_adam_state` は `u64::MAX` までの値を復元しうる）。
+        if self.step_count == u64::MAX {
+            return Err(invalid(
+                "step_count is u64::MAX; the step counter would overflow".to_string(),
+            ));
+        }
         self.check_device(tape)?;
         if self.pending.is_some() {
             return Err(BackendError::PendingForwardUnconsumed);
@@ -939,27 +1121,51 @@ impl DeviceParamStore {
                 return Err(BackendError::DeviceMismatch);
             }
         }
-        // `step()` と同じ SGD の前提条件（有限値・非負・nesterov 条件、他 optimizer 状態の拒否、
-        // momentum 構成の途中変更の拒否）を encode より前に通す。
-        config
-            .validate()
-            .map_err(|e| BackendError::InvalidArgument(e.to_string()))?;
-        if self.rmsprop_state.is_some() || self.adagrad_state.is_some() || self.lamb_state.is_some()
-        {
-            return Err(invalid(
-                "this store already has RmsProp/Adagrad/LAMB step history; reconstruct the \
-                 store to switch optimizers"
-                    .to_string(),
-            ));
-        }
-        let use_momentum = config.momentum != 0.0;
-        let momentum_state_exists = self.velocity.is_some();
-        if self.sgd_used && momentum_state_exists != use_momentum {
-            return Err(invalid(format!(
-                "momentum configuration changed mid-training (previously \
-                 {momentum_state_exists}, now {use_momentum}); reconstruct the store to change \
-                 momentum settings"
-            )));
+        match optimizer {
+            ResidentChainOptimizer::Sgd(config) => {
+                // `step()` と同じ SGD の前提条件（有限値・非負・nesterov 条件、他 optimizer 状態の
+                // 拒否、momentum 構成の途中変更の拒否）を encode より前に通す。
+                config
+                    .validate()
+                    .map_err(|e| BackendError::InvalidArgument(e.to_string()))?;
+                // 既存の SGD 入口は従来どおり RmsProp／Adagrad／LAMB 履歴だけを拒否する（main と同じ。
+                // 従来受理した Adam 履歴を新たに拒否しない）。Adam 履歴つき store の拒否は新入口
+                // （optimizer 選択入口）だけ。
+                if self.rmsprop_state.is_some()
+                    || self.adagrad_state.is_some()
+                    || self.lamb_state.is_some()
+                {
+                    return Err(invalid(
+                        "this store already has RmsProp/Adagrad/LAMB step history; reconstruct the \
+                         store to switch optimizers"
+                            .to_string(),
+                    ));
+                }
+                if optimizer_entry && self.adam_state.is_some() {
+                    return Err(invalid(
+                        "this store already has Adam/AdamW step history; reconstruct the store to \
+                         switch optimizers"
+                            .to_string(),
+                    ));
+                }
+                let use_momentum = config.momentum != 0.0;
+                let momentum_state_exists = self.velocity.is_some();
+                if self.sgd_used && momentum_state_exists != use_momentum {
+                    return Err(invalid(format!(
+                        "momentum configuration changed mid-training (previously \
+                         {momentum_state_exists}, now {use_momentum}); reconstruct the store to \
+                         change momentum settings"
+                    )));
+                }
+            }
+            // Adam／AdamW（#4368）: `step_adam_impl` と同じ検証・状態種別ガードを共有する。
+            _ => {
+                if let Some(hp) = optimizer.adam_hyperparams() {
+                    const WHO: &str = "DeviceParamStore::train_step_device_chain";
+                    Self::validate_adam_hyperparams(WHO, &hp)?;
+                    self.check_adam_state_guard(WHO, &hp)?;
+                }
+            }
         }
         self.plan_train_chain(tape, x, y, steps, loss_kind)
     }
@@ -1447,8 +1653,13 @@ pub fn validate_train_step_device_chain_with_loss<'t>(
     config: &SgdConfig,
     loss: ResidentChainLoss,
 ) -> Result<(), BackendError> {
+    let mode = ChainMode {
+        optimizer: &ResidentChainOptimizer::Sgd(*config),
+        loss_kind: loss.into(),
+        optimizer_entry: false,
+    };
     store
-        .precheck_train_chain(tape, x, y, steps, config, loss.into())
+        .precheck_train_chain(tape, x, y, steps, mode)
         .map(|_| ())
 }
 
@@ -1458,8 +1669,11 @@ mod tests {
     //! facade の `#[ignore]` テストが担う）。ここでは呼び出しの構造・失敗トークンの受け渡し・
     //! 失敗時の store 状態・事前検証を固定する。
     use super::*;
+    use crate::nn::optim::{AdamConfig, AdamWConfig};
     use fandhe_ai_tensor_core::buffer::{BufferHandle, MemoryOps};
-    use fandhe_ai_tensor_core::{Device, DispatchFailureCell, SegmentRun, Tensor};
+    use fandhe_ai_tensor_core::{
+        AdamStepConfig, AdamStepKind, Device, DispatchFailureCell, SegmentRun, Tensor,
+    };
     use std::any::Any;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
@@ -1476,6 +1690,12 @@ mod tests {
         lhs: AtomicUsize,
         mask: AtomicUsize,
         sgd: AtomicUsize,
+        /// `adam_step_device_tracked` の呼び出し回数（イシュー #4368）。
+        adam: AtomicUsize,
+        /// 各 `adam_step_device_tracked` が受けた設定（`step_size` 等の検証用）。
+        adam_cfgs: Mutex<Vec<AdamStepConfig>>,
+        /// 各 `adam_step_device_tracked` 呼び出し時点の保持中スコープ数（1 でなければならない）。
+        live_at_adam: Mutex<Vec<usize>>,
         download: AtomicUsize,
         upload: AtomicUsize,
         /// `synchronize_device` の呼び出し回数（イシュー #3254）。
@@ -1506,6 +1726,12 @@ mod tests {
         live_at_cap: Mutex<Vec<usize>>,
         /// 各 `sgd_step_device_tracked` 呼び出し時点の保持中スコープ数（1 でなければならない）。
         live_at_sgd: Mutex<Vec<usize>>,
+        /// 設定されていれば、次の `download` 中（読み出しの最中）にこのセルへ失敗を立てる
+        /// （download 後の失敗トークン再検査の検証用。#4368）。
+        late_token: Mutex<Option<DispatchFailureCell>>,
+        /// 設定されていれば、次の `upload` 中にこのセルへ失敗を立てる（復元中の失敗トークン再検査の
+        /// 検証用。#4368）。
+        upload_token: Mutex<Option<DispatchFailureCell>>,
     }
 
     // スコープ取得は既定（0）で常に成功する。
@@ -1557,6 +1783,17 @@ mod tests {
         SyncUnsupported,
         /// `synchronize_device` が実行時エラー。
         SyncFails,
+        /// Adam 段が `Unsupported`（trait の契約で params・m・v は未変更。イシュー #4368）。
+        AdamUnsupported,
+        /// Adam 段が実行時エラー（書き込み後の失敗を模擬）。
+        AdamFails,
+        /// Adam 段が最初の 1 回だけ capture 衝突（params・m・v は未変更）。
+        AdamCaptureBusyOnce,
+        /// SGD 段が `Unsupported`（勾配書き込み後）。
+        SgdUnsupported,
+        /// 2 step 目の最初の forward（通算 4 回目）だけ `Unsupported`（書き込み前。loss ハンドルの
+        /// 寿命の契約〈事前検証を通った試行は直前の loss ハンドルを失効させうる〉の検証用。3 step 目は成功）。
+        ForwardUnsupportedOnSecondStep,
         /// CrossEntropy forward が `Unsupported`（どの書き込みよりも前。#4363）。
         CeUnsupported,
     }
@@ -1626,11 +1863,17 @@ mod tests {
         }
         fn upload(&self, t: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.upload.fetch_add(1, Ordering::SeqCst);
+            if let Some(cell) = self.c.upload_token.lock().unwrap().take() {
+                cell.set(BackendError::KernelLaunchFailed("late in upload".into()));
+            }
             let d = t.contiguous().as_slice().unwrap_or(&[]).to_vec();
             let h: Box<dyn BufferHandle> = Box::new(H(std::cell::RefCell::new(d)));
             Ok(DeviceBuffer::new(Device::Cpu, t.shape().to_vec(), h))
         }
         fn download(&self, b: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+            if let Some(cell) = self.c.late_token.lock().unwrap().take() {
+                cell.set(BackendError::KernelLaunchFailed("late in download".into()));
+            }
             self.c.download.fetch_add(1, Ordering::SeqCst);
             let h = b
                 .downcast_handle::<H>()
@@ -1731,7 +1974,36 @@ mod tests {
             if self.fault == Fault::SgdFails {
                 return Err(BackendError::KernelLaunchFailed("mock sgd".into()));
             }
+            if self.fault == Fault::SgdUnsupported {
+                return Err(BackendError::Unsupported("mock sgd".into()));
+            }
             Ok(())
+        }
+        fn adam_step_device_tracked(
+            &self,
+            _p: &mut DeviceBuffer<f32>,
+            _g: &DeviceBuffer<f32>,
+            _m: &mut DeviceBuffer<f32>,
+            _v: &mut DeviceBuffer<f32>,
+            c: &AdamStepConfig,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            let n = self.c.adam.fetch_add(1, Ordering::SeqCst) + 1;
+            self.c
+                .live_at_adam
+                .lock()
+                .unwrap()
+                .push(self.c.scope_live.load(Ordering::SeqCst));
+            self.c.adam_cfgs.lock().unwrap().push(*c);
+            self.note(t);
+            match self.fault {
+                Fault::AdamUnsupported => Err(BackendError::Unsupported("mock adam".into())),
+                Fault::AdamFails => Err(BackendError::KernelLaunchFailed("mock adam".into())),
+                Fault::AdamCaptureBusyOnce if n == 1 => {
+                    Err(BackendError::DeviceContextCaptureInProgress { ordinal: 0 })
+                }
+                _ => Ok(()),
+            }
         }
         fn linear_forward_device_tracked(
             &self,
@@ -1743,7 +2015,10 @@ mod tests {
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.forward.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            if self.fault == Fault::ForwardUnsupported {
+            if self.fault == Fault::ForwardUnsupported
+                || (self.fault == Fault::ForwardUnsupportedOnSecondStep
+                    && self.c.forward.load(Ordering::SeqCst) == 4)
+            {
                 return Err(BackendError::Unsupported("mock fwd".into()));
             }
             // 一時的な衝突は最初の 1 回だけ（再試行で解消する想定）。
@@ -2014,7 +2289,12 @@ mod tests {
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
-        store.train_step_device_chain_once(tape, x, y, &steps, config, ChainLoss::Mse)
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_once(tape, x, y, &steps, mode)
     }
 
     fn run_ce_with(
@@ -2165,6 +2445,54 @@ mod tests {
         }
     }
 
+    /// 新入口（optimizer 選択入口）の SGD 段の `Unsupported` は勾配書き込み後のため、フォールバック
+    /// 可能な `Unsupported` と区別できる `KernelLaunchFailed` へ変換する（#4368 レビュー）。既存の SGD
+    /// 入口は main と同じく `Unsupported` のまま返す。
+    #[test]
+    fn sgd_stage_unsupported_is_converted_only_on_the_optimizer_entry() {
+        let (tape, mut store, _c) = setup(Fault::SgdUnsupported);
+        let (x, y) = io(&tape, &store);
+        let err = run_opt(
+            &tape,
+            &mut store,
+            &x,
+            &y,
+            &ResidentChainOptimizer::Sgd(cfg(0.0)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        let (tape, mut store, _c) = setup(Fault::SgdUnsupported);
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+    }
+
+    /// loss ハンドルの寿命（P5 記録・main の契約）: 事前検証を通った試行が書き込み前の
+    /// `Unsupported` で失敗しても poison せず、params・`step_count`・`sgd_used` は不変。直前の loss
+    /// ハンドルは失効し（読むと stale）、次の step は成功して新しいハンドルが読める。
+    #[test]
+    fn pre_write_unsupported_invalidates_previous_loss_handle_but_keeps_state() {
+        let (tape, mut store, _c) = setup(Fault::ForwardUnsupportedOnSecondStep);
+        let first = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        assert_eq!(store.step_count, 1);
+        let err = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 1);
+        assert!(store.sgd_used);
+        let stale = store.read_train_step_loss(&tape, &first).unwrap_err();
+        assert!(
+            matches!(stale, BackendError::InvalidArgument(_)),
+            "{stale:?}"
+        );
+        let next = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        assert_eq!(store.step_count, 2);
+        store.read_train_step_loss(&tape, &next).unwrap();
+        assert!(store.read_train_step_loss(&tape, &first).is_err());
+    }
+
     #[test]
     fn mask_failure_keeps_d_input_buffer_held_until_gpu_work_completes() {
         let (tape, mut store, c) = setup(Fault::MaskUnsupported);
@@ -2175,6 +2503,67 @@ mod tests {
         // forward 出力 3 + g_cur 1 + gemm_resident_lhs の出力 1 + loss 1。
         // gemm の出力を mask 成功後にしか hold へ置かないと 1 本欠けて GPU 実行中に解放される。
         assert_eq!(store.train_chain_hold.len(), 6);
+    }
+
+    /// 新入口でも、書き込み前の `Unsupported`（直前の loss がある状態の 2 step 目の forward）は
+    /// `Unsupported` のまま返す（`KernelLaunchFailed` へ変換しない。Tape 経路へのフォールバック条件を
+    /// 保つ）。poison せず、`step_count`・`adam_state` は不変。loss ハンドルの寿命は main の契約
+    /// （直前のハンドルは失効〈stale〉・次の step は成功して `step_count` が 1 進む）。
+    #[test]
+    fn optimizer_entry_keeps_pre_write_unsupported_and_follows_the_loss_handle_contract() {
+        for opt in [
+            ResidentChainOptimizer::Sgd(cfg(0.0)),
+            adam_cfg(1e-2, 0.0),
+            adamw_cfg(1e-2, 1e-2),
+        ] {
+            let is_adam = opt.adam_hyperparams().is_some();
+            let (tape, mut store, c) = setup(Fault::ForwardUnsupportedOnSecondStep);
+            let (x, y) = io(&tape, &store);
+            let first = run_opt(&tape, &mut store, &x, &y, &opt).unwrap();
+            let pows = |st: &DeviceParamStore| {
+                st.adam_state
+                    .map(|a| (a.beta1_pow_t.to_bits(), a.beta2_pow_t.to_bits()))
+            };
+            let adam_pows = pows(&store);
+            let err = run_opt(&tape, &mut store, &x, &y, &opt).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 1);
+            assert_eq!(pows(&store), adam_pows, "beta_pow_t・t を進めない");
+            assert_eq!(count(&c.adam), usize::from(is_adam));
+            let stale = store.read_train_step_loss(&tape, &first).unwrap_err();
+            assert!(
+                matches!(stale, BackendError::InvalidArgument(_)),
+                "{stale:?}"
+            );
+            let next = run_opt(&tape, &mut store, &x, &y, &opt).unwrap();
+            assert_eq!(store.step_count, 2);
+            assert_eq!(count(&c.adam), 2 * usize::from(is_adam));
+            store.read_train_step_loss(&tape, &next).unwrap();
+            assert!(store.read_train_step_loss(&tape, &first).is_err());
+        }
+    }
+
+    /// 新入口（optimizer 選択入口）では、最初の dW の書き込み後の `Unsupported`（ReLU マスク）は
+    /// 実行途中の失敗として `KernelLaunchFailed` で返す（書き込み前の `Unsupported` と区別する。
+    /// 設計記録 §6・§17 項目 2。store は poison 済み）。
+    #[test]
+    fn optimizer_entry_converts_unsupported_after_the_gradient_write() {
+        for opt in [
+            ResidentChainOptimizer::Sgd(cfg(0.0)),
+            adam_cfg(1e-2, 0.0),
+            adamw_cfg(1e-2, 1e-2),
+        ] {
+            let (tape, mut store, _c) = setup(Fault::MaskUnsupported);
+            let (x, y) = io(&tape, &store);
+            let err = run_opt(&tape, &mut store, &x, &y, &opt).unwrap_err();
+            assert!(
+                matches!(err, BackendError::KernelLaunchFailed(_)),
+                "{err:?}"
+            );
+            assert!(store.check_not_poisoned().is_err());
+            assert_eq!(store.step_count, 0);
+        }
     }
 
     #[test]
@@ -2803,6 +3192,402 @@ mod tests {
         assert!(matches!(err, BackendError::StorePoisoned), "{err:?}");
     }
 
+    // ---- イシュー #4368: Adam／AdamW の更新段 ----
+
+    fn adam_cfg(lr: f32, weight_decay: f32) -> ResidentChainOptimizer {
+        ResidentChainOptimizer::Adam(AdamConfig {
+            lr,
+            weight_decay,
+            ..AdamConfig::default()
+        })
+    }
+
+    fn adamw_cfg(lr: f32, weight_decay: f32) -> ResidentChainOptimizer {
+        ResidentChainOptimizer::AdamW(AdamWConfig {
+            lr,
+            weight_decay,
+            ..AdamWConfig::default()
+        })
+    }
+
+    /// 内部入口（optimizer 選択入口）相当の実行モード（MSE・`optimizer_entry == true`）。
+    fn entry_mode(opt: &ResidentChainOptimizer) -> ChainMode<'_> {
+        ChainMode {
+            optimizer: opt,
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: true,
+        }
+    }
+
+    /// 1 回の encode（待機・再試行なし）。
+    fn run_opt(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        opt: &ResidentChainOptimizer,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        store.train_step_device_chain_once(tape, x, y, &steps, entry_mode(opt))
+    }
+
+    /// 待機・再試行つきの本体（`train_step_device_chain_with`）で 1 step 実行する。
+    fn run_opt_retrying(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        opt: &ResidentChainOptimizer,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        store.train_step_device_chain_with(tape, x, y, &steps, entry_mode(opt))
+    }
+
+    #[test]
+    fn adam_chain_issues_one_adam_part_without_sgd_capture_or_transfers() {
+        for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+            let (tape, mut store, c) = setup_with(Fault::None, true, false);
+            // capture が有効でも Adam 系は試さない（plan が SGD 専用）。
+            c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+            let (x, y) = io(&tape, &store);
+            let downloads = count(&c.download);
+            let uploads = count(&c.upload);
+            for step in 1..=3usize {
+                run_opt(&tape, &mut store, &x, &y, &opt).unwrap();
+                assert_eq!(count(&c.adam), step);
+            }
+            assert_eq!(count(&c.sgd), 0);
+            assert_eq!(count(&c.cap_calls), 0, "Adam 系は capture を試さない");
+            assert_eq!(count(&c.download), downloads, "チェーン区間の D2H は 0");
+            assert_eq!(count(&c.upload), uploads, "チェーン区間の H2D は 0");
+            assert_eq!(count(&c.sync), 0);
+            // forward・dW 等の部品は SGD と同じ（`_into` 対応の backend では `_into` 版が呼ばれる）。
+            assert!(count(&c.into_ok) > 0);
+            // Adam 呼び出し時にチェーンのスコープを 1 つ保持している。
+            assert_eq!(*c.live_at_adam.lock().unwrap(), vec![1, 1, 1]);
+            // 失敗トークンは Adam 部品へも渡る。
+            let expected = &store.failure_token as *const DispatchFailureCell as usize;
+            assert!(c.tokens.lock().unwrap().iter().all(|&a| a == expected));
+            assert_eq!(store.step_count, 3);
+            assert!(!store.sgd_used, "Adam 系は sgd_used を立てない");
+            assert!(store.velocity.is_none());
+            assert!(store.adam_m.is_some() && store.adam_v.is_some());
+            assert!(store.adam_state.is_some());
+            store.check_not_poisoned().unwrap();
+        }
+    }
+
+    /// epoch ごとに lr を変えると、更新に渡る値は各呼び出しの lr から独立に計算した値と
+    /// bit 一致する（チェーンは lr を保持せず、epoch 途中の外部更新も混ざらない）。
+    #[test]
+    fn adam_chain_passes_the_lr_of_each_call_to_the_update() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        // 2 epoch × 2 step。epoch 開始時の lr を epoch 内の全 step に使う。
+        let lrs = [1e-2f32, 1e-2, 1e-3, 1e-3];
+        let wd = 1e-2f32;
+        for &lr in &lrs {
+            run_opt(&tape, &mut store, &x, &y, &adamw_cfg(lr, wd)).unwrap();
+        }
+        let cfgs = c.adam_cfgs.lock().unwrap();
+        let (b1, b2) = (0.9f32, 0.999f32);
+        let (mut p1, mut p2) = (1.0f64, 1.0f64);
+        for (i, (got, &lr)) in cfgs.iter().zip(&lrs).enumerate() {
+            p1 *= b1 as f64;
+            p2 *= b2 as f64;
+            let step_size = (lr as f64 / (1.0 - p1)) as f32;
+            let bc2_sqrt = (1.0 - p2).sqrt() as f32;
+            assert_eq!(got.step_size.to_bits(), step_size.to_bits(), "step {i}");
+            assert_eq!(got.decay_factor.to_bits(), (1.0 - lr * wd).to_bits());
+            assert_eq!(got.bias_correction2_sqrt.to_bits(), bc2_sqrt.to_bits());
+            assert_eq!(got.kind, AdamStepKind::Decoupled);
+        }
+        // epoch 末に計算した次回 lr は次 epoch の最初の step から効く（呼び出しごとの値が全て）。
+        assert_ne!(cfgs[1].step_size.to_bits(), cfgs[2].step_size.to_bits());
+    }
+
+    #[test]
+    fn adam_chain_rejects_invalid_or_conflicting_settings_before_any_part() {
+        // 不正なハイパーパラメータ。
+        for opt in [
+            adam_cfg(-1.0, 0.0),
+            adam_cfg(f32::NAN, 0.0),
+            adam_cfg(1e-2, -1.0),
+            ResidentChainOptimizer::Adam(AdamConfig {
+                beta1: 1.0,
+                ..AdamConfig::default()
+            }),
+            ResidentChainOptimizer::AdamW(AdamWConfig {
+                beta2: -0.1,
+                ..AdamWConfig::default()
+            }),
+            ResidentChainOptimizer::Adam(AdamConfig {
+                eps: 0.0,
+                ..AdamConfig::default()
+            }),
+        ] {
+            let (tape, mut store, c) = setup(Fault::None);
+            let (x, y) = io(&tape, &store);
+            let err = run_opt(&tape, &mut store, &x, &y, &opt).unwrap_err();
+            assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(count(&c.forward), 0);
+            assert_eq!(count(&c.adam), 0);
+            assert_eq!(store.step_count, 0);
+            assert!(store.adam_state.is_none() && store.adam_m.is_none());
+            store.check_not_poisoned().unwrap();
+        }
+        // SGD 使用後・kind／beta の途中変更・RmsProp 等の履歴は拒否。lr だけの変更は成功。
+        let (tape, mut store, c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        let err = run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(count(&c.adam), 0);
+
+        let (tape, mut store, c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        let forwards = count(&c.forward);
+        for bad in [
+            adamw_cfg(1e-2, 0.0),
+            ResidentChainOptimizer::Adam(AdamConfig {
+                beta1: 0.8,
+                ..AdamConfig::default()
+            }),
+        ] {
+            let err = run_opt(&tape, &mut store, &x, &y, &bad).unwrap_err();
+            assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(count(&c.forward), forwards, "部品を呼ばない");
+            assert_eq!(store.step_count, 1);
+        }
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(5e-3, 0.0)).unwrap();
+        assert_eq!(store.step_count, 2);
+
+        // validate は副作用なしで同じ検査を通す。
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        let adam_before = count(&c.adam);
+        assert!(
+            store
+                .validate_train_step_device_chain_with(
+                    &tape,
+                    &x,
+                    &y,
+                    &steps,
+                    entry_mode(&adamw_cfg(1e-2, 0.0)),
+                )
+                .is_err()
+        );
+        store
+            .validate_train_step_device_chain_with(
+                &tape,
+                &x,
+                &y,
+                &steps,
+                entry_mode(&adam_cfg(1e-3, 0.0)),
+            )
+            .unwrap();
+        assert_eq!(count(&c.adam), adam_before);
+        assert_eq!(store.step_count, 2);
+    }
+
+    #[test]
+    fn adam_unsupported_does_not_poison_or_advance_the_adam_state() {
+        let (tape, mut store, c) = setup(Fault::AdamUnsupported);
+        let (x, y) = io(&tape, &store);
+        let err = run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap_err();
+        // 勾配の書き込み後の失敗は、書き込み前の `Unsupported`（Tape 経路へのフォールバック条件）と
+        // 区別できる別の型で返す。
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        store.check_not_poisoned().unwrap();
+        assert!(store.adam_state.is_none(), "beta_pow_t・t を進めない");
+        assert_eq!(store.step_count, 0);
+        assert!(!store.sgd_used);
+        assert_eq!(count(&c.adam), 1);
+        // encode 済みの中間バッファは GPU 処理の完了まで store が保持する。
+        assert!(!store.train_chain_hold.is_empty());
+    }
+
+    #[test]
+    fn adam_runtime_failure_poisons_the_store() {
+        let (tape, mut store, _c) = setup(Fault::AdamFails);
+        let (x, y) = io(&tape, &store);
+        let err = run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert!(store.check_not_poisoned().is_err());
+        assert!(store.adam_state.is_none());
+        assert!(!store.train_chain_hold.is_empty());
+    }
+
+    /// capture 衝突は poison せず待機後に再試行され、`t` は成功した 1 回分だけ進む。
+    #[test]
+    fn adam_capture_conflict_is_retried_and_advances_t_once() {
+        let (tape, mut store, c) = setup(Fault::AdamCaptureBusyOnce);
+        let (x, y) = io(&tape, &store);
+        // 最初から待機・再試行つきの入口を呼ぶ。1 回目の Adam 呼び出しは衝突し、capture の終了を
+        // 待って step 全体をやり直す（Adam 呼び出しは 2 回・`t` は成功した 1 回分だけ進む）。
+        let loss = run_opt_retrying(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        store.check_not_poisoned().unwrap();
+        assert_eq!(count(&c.adam), 2, "衝突 1 回 + 再試行 1 回");
+        assert_eq!(store.step_count, 1);
+        let cfgs = c.adam_cfgs.lock().unwrap();
+        let expected = (1e-2f32 as f64 / (1.0 - 0.9f32 as f64)) as f32;
+        assert_eq!(cfgs.last().unwrap().step_size.to_bits(), expected.to_bits());
+        drop(cfgs);
+        store.read_train_step_loss(&tape, &loss).unwrap();
+    }
+
+    /// 復元した `step_count` が `u64::MAX` の store は、書き込み前に型付きエラーで拒否する。
+    #[test]
+    fn step_count_at_u64_max_is_rejected_before_any_write() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        store.step_count = u64::MAX;
+        let err = run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(count(&c.adam), 0);
+        assert_eq!(store.step_count, u64::MAX);
+        assert!(store.adam_state.is_none());
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// 既存の SGD 入口（`validate_train_step_device_chain`）は Adam 履歴つき store を従来どおり
+    /// 受理し、新入口（optimizer 選択入口）だけが拒否する。
+    #[test]
+    fn legacy_sgd_entry_keeps_accepting_adam_history_but_new_entry_rejects() {
+        let (tape, mut store, _c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        store
+            .validate_train_step_device_chain(&tape, &x, &y, &steps, &cfg(0.0))
+            .unwrap();
+        let strict = store.validate_train_step_device_chain_with(
+            &tape,
+            &x,
+            &y,
+            &steps,
+            entry_mode(&ResidentChainOptimizer::Sgd(cfg(0.0))),
+        );
+        assert!(
+            matches!(strict, Err(BackendError::InvalidArgument(_))),
+            "{strict:?}"
+        );
+    }
+
+    /// 勾配バッファ確保後の `m`／`v` 確保は 1 回だけ（再利用）で、SGD 経路は velocity を使わない。
+    #[test]
+    fn adam_chain_allocates_moments_once_and_leaves_sgd_state_untouched() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (x, y) = io(&tape, &store);
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        let after_first = count(&c.alloc);
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        assert_eq!(count(&c.alloc), after_first, "定常状態の確保は 0");
+        assert!(store.velocity.is_none());
+    }
+    /// `import_adam_state` は 2 回の upload の最中に失敗トークンが立つと、確定の直前の再検査で
+    /// `StorePoisoned` を返し、store（`adam_state`・`adam_m`・`adam_v`・`step_count`）を変えない。
+    #[test]
+    fn import_rechecks_the_failure_token_before_committing() {
+        use crate::nn::optim::state_dict::{
+            BETA1_POW_T_KEY, BETA2_POW_T_KEY, FORMAT_VERSION, NUM_SLOTS_KEY, STEP_COUNT_KEY,
+            encode_f64_tensor, encode_u16x4_tensor, marker_key, slot_key,
+        };
+        use crate::optim::resident_train_chain::import_adam_state;
+        let (tape, mut store, c) = setup(Fault::None);
+        let mut st = std::collections::HashMap::new();
+        st.insert(
+            marker_key("adam"),
+            Tensor::new(vec![FORMAT_VERSION], &[1]).unwrap(),
+        );
+        st.insert(STEP_COUNT_KEY.to_string(), encode_u16x4_tensor(1).unwrap());
+        let n = store.layout.len();
+        st.insert(
+            NUM_SLOTS_KEY.to_string(),
+            encode_u16x4_tensor(n as u64).unwrap(),
+        );
+        let hp = AdamConfig::default();
+        st.insert(
+            BETA1_POW_T_KEY.to_string(),
+            encode_f64_tensor(hp.beta1 as f64).unwrap(),
+        );
+        st.insert(
+            BETA2_POW_T_KEY.to_string(),
+            encode_f64_tensor(hp.beta2 as f64).unwrap(),
+        );
+        for (i, l) in store.layout.iter().enumerate() {
+            let zeros = Tensor::new(vec![0.0f32; l.numel], &l.shape).unwrap();
+            st.insert(slot_key(i, "m"), zeros.clone());
+            st.insert(slot_key(i, "v"), zeros);
+        }
+        let opt = ResidentChainOptimizer::Adam(hp);
+        // upload の最中に失敗トークンが立つ。
+        *c.upload_token.lock().unwrap() = Some(store.failure_token.clone());
+        let err = import_adam_state(&mut store, &tape, &opt, &st).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::AutodiffError::Backend(BackendError::StorePoisoned)
+            ),
+            "{err:?}"
+        );
+        assert!(store.adam_state.is_none());
+        assert!(store.adam_m.is_none() && store.adam_v.is_none());
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// 書き出しは download 後に失敗トークンを再検査し、セット済みなら poison して `StorePoisoned`
+    /// （A08）。未 step は `Ok(None)`、poison 済みは先に拒否する。
+    #[test]
+    fn export_adam_state_rechecks_the_failure_token_after_download() {
+        use crate::optim::resident_train_chain::export_adam_state;
+        let (tape, mut store, c) = setup(Fault::None);
+        assert!(export_adam_state(&store, &tape).unwrap().is_none());
+        let (x, y) = io(&tape, &store);
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        let state = export_adam_state(&store, &tape).unwrap().unwrap();
+        // マーカー・step_count・num_slots・beta1/beta2 の pow と 6 スロット × (m, v)。
+        assert_eq!(state.len(), 5 + 6 * 2);
+        // download の最中に失敗トークンが立つ（事前には立てない）。download 後の再検査で拾う。
+        *c.late_token.lock().unwrap() = Some(store.failure_token.clone());
+        let err = export_adam_state(&store, &tape).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::AutodiffError::Backend(BackendError::StorePoisoned)
+            ),
+            "{err:?}"
+        );
+        assert!(store.check_not_poisoned().is_err());
+        assert!(export_adam_state(&store, &tape).is_err());
+    }
+
     // ---- イシュー #4363: CrossEntropy ----
 
     #[test]
@@ -2820,6 +3605,42 @@ mod tests {
         assert_eq!((count(&c.forward), count(&c.dw), count(&c.sgd)), (3, 3, 1));
         assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), 0.5);
         assert_eq!(count(&c.download), downloads_before + 1);
+    }
+
+    /// CE と Adam／AdamW の組み合わせ（#4363 × #4368）: 本体は損失種別と更新段を直交に扱う。CE 部品
+    /// だけが呼ばれ、更新は Adam 部品 1 回（SGD 部品・capture は呼ばない）。
+    #[test]
+    fn ce_chain_composes_with_adam_without_sgd_or_capture() {
+        for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+            let (tape, mut store, c) = setup(Fault::None);
+            c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+            let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+            let y = class_targets(&tape, &store, D_OUT).unwrap();
+            let leaves = store.snapshot_resident_params(&tape).unwrap();
+            let steps: Vec<ChainStep<'_, '_>> = ACTS
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                .collect();
+            let mode = ChainMode {
+                optimizer: &opt,
+                loss_kind: ChainLoss::CrossEntropy,
+                optimizer_entry: true,
+            };
+            for step in 1..=2usize {
+                let loss = store
+                    .train_step_device_chain_once(&tape, &x, &y, &steps, mode)
+                    .unwrap();
+                assert_eq!((count(&c.ce), count(&c.ce_bwd)), (step, step));
+                assert_eq!((count(&c.mse), count(&c.mse_bwd)), (0, 0));
+                assert_eq!((count(&c.adam), count(&c.sgd)), (step, 0));
+                assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), 0.5);
+            }
+            assert_eq!(count(&c.cap_calls), 0, "CE・Adam は capture を試さない");
+            assert_eq!(store.step_count, 2);
+            assert!(store.adam_state.is_some() && !store.sgd_used);
+            store.check_not_poisoned().unwrap();
+        }
     }
 
     #[test]
