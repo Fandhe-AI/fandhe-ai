@@ -283,9 +283,8 @@ fn non_finite_target_class_logits_match_cpu_elementwise() {
                 } else if e.is_infinite() {
                     assert_eq!(a, e, "{what} bwd idx {i}: inf");
                 } else {
-                    let diff = (a - e).abs();
                     assert!(
-                        diff < 1e-5 || diff <= 1e-3 * e.abs(),
+                        fandhe_ai_tensor_core::tolerance::composite_close_f32(*a, *e),
                         "{what} bwd idx {i}: {a} vs {e}"
                     );
                 }
