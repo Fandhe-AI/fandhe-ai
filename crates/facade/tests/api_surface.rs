@@ -2024,7 +2024,36 @@ fn strip_leading_outer_attrs(header: &str) -> String {
 fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut boundary = 0usize;
+    // 外部属性 `#[...]` のトークン列（内部の `{`・`}`・`;` を含む）は丸ごと読み飛ばす。
+    let mut skip_until = 0usize;
     for (idx, &c) in cleaned.iter().enumerate().take(pos) {
+        if idx < skip_until {
+            continue;
+        }
+        if c == '#' {
+            let mut j = idx + 1;
+            while j < cleaned.len() && cleaned[j].is_whitespace() {
+                j += 1;
+            }
+            if j < cleaned.len() && cleaned[j] == '[' {
+                let mut depth = 0usize;
+                while j < cleaned.len() {
+                    match cleaned[j] {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                skip_until = j + 1;
+                continue;
+            }
+        }
         match c {
             '{' => {
                 let raw: String = cleaned[boundary..idx]
@@ -2366,6 +2395,13 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "外部属性付き OnnxModel inherent impl でオフェンスが検出された: {offenses:?}"
+    );
+    // 波括弧を含む外部属性（`#[doc = stringify!({ example })]`）も承認形として扱う。
+    let braced = "#[doc = stringify!({ example })]\nimpl OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    let offenses = scan_unapproved_onnx_pub_items(braced);
+    assert!(
+        offenses.is_empty(),
+        "波括弧を含む外部属性付き OnnxModel impl でオフェンスが検出された: {offenses:?}"
     );
 }
 

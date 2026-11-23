@@ -75,6 +75,13 @@ fn t2(v: [f32; 2]) -> OnnxValue {
     OnnxValue::F32(Tensor::<f32>::new(v.to_vec(), &[2]).expect("2 要素テンソル"))
 }
 
+fn f32s(v: &OnnxValue) -> Vec<f32> {
+    match v {
+        OnnxValue::F32(t) => t.as_slice().expect("連続メモリ").to_vec(),
+        other => panic!("F32 出力のはず: {other:?}"),
+    }
+}
+
 fn keys(m: &HashMap<String, OnnxValue>) -> HashSet<&str> {
     m.keys().map(String::as_str).collect()
 }
@@ -172,19 +179,28 @@ fn t7_required_feed_contract_matches_run() {
         .into_iter()
         .map(|n| (n.to_string(), t2([1.0, -1.0])))
         .collect();
-    assert!(
-        m.run(required).is_ok(),
-        "必須 feed だけで run が成功するはず"
+    let out = m
+        .run(required)
+        .expect("必須 feed だけで run が成功するはず");
+    assert_eq!(
+        f32s(&out["z_out"]),
+        [11.0, 19.0],
+        "initializer 値 [10,20] を使う"
     );
 
     // initializer と同名の入力は上書き可能な任意 feed。
     let mut with_shadow: HashMap<String, OnnxValue> = HashMap::new();
-    for n in ["zeta", "alpha", "w_shadow"] {
+    for n in ["zeta", "alpha"] {
         with_shadow.insert(n.to_string(), t2([1.0, -1.0]));
     }
-    assert!(
-        m.run(with_shadow).is_ok(),
-        "上書き feed を足しても成功するはず"
+    with_shadow.insert("w_shadow".to_string(), t2([1.0, -1.0]));
+    let out = m
+        .run(with_shadow)
+        .expect("上書き feed を足しても成功するはず");
+    assert_eq!(
+        f32s(&out["z_out"]),
+        [2.0, -2.0],
+        "上書き feed が出力へ反映される"
     );
 
     // 必須名を 1 つ抜くと MissingFeed 相当で失敗する。
