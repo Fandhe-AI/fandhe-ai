@@ -297,3 +297,40 @@ fn save_into_missing_parent_errors_like_existing() {
     }
     assert!(!new_path.exists());
 }
+
+/// 非 UTF-8 のファイル名でも往復できる（入口が `to_string_lossy` 等でパスを文字列化すると、
+/// 別名のファイルへ書いて読み戻せなくなる回帰を検出する。Unix 限定）。
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_name_roundtrips() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDirGuard::new("st-non-utf8");
+    // 0xFF・0xFE は UTF-8 として不正なバイト。
+    let name = OsStr::from_bytes(b"bad-\xff\xfe.safetensors");
+    assert!(name.to_str().is_none(), "非 UTF-8 名であること");
+    let path = dir.path().join(name);
+
+    let f32s = f32_map();
+    save_safetensors_f32_to_path(&path, &f32s).expect("非 UTF-8 save");
+    assert!(
+        path.exists(),
+        "指定したバイト列名のファイルが作られていない"
+    );
+    assert_f32_eq(
+        &load_safetensors_f32_from_path(&path).expect("非 UTF-8 load"),
+        &f32s,
+    );
+
+    let typed = typed_map();
+    let tpath = dir
+        .path()
+        .join(OsStr::from_bytes(b"typed-\xff.safetensors"));
+    save_safetensors_typed_to_path(&tpath, &typed).expect("非 UTF-8 typed save");
+    assert!(tpath.exists());
+    assert_eq!(
+        typed_bytes(&load_safetensors_typed_from_path(&tpath).expect("typed load")),
+        typed_bytes(&typed)
+    );
+}
