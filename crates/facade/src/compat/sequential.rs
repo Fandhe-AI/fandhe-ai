@@ -162,6 +162,10 @@ type ResidentChainRunner = for<'a, 't> fn(
 #[cfg(test)]
 mod train_step_chain_tests_3251;
 
+// イシュー #4363: 常駐チェーンの CrossEntropy と Tape 参照の bit 一致（CPU）・E5。
+#[cfg(test)]
+mod train_step_chain_ce_tests_4363;
+
 /// Keras `Sequential` 慣習のレイヤー積み上げビルダー。`add_*` はメソッド
 /// チェーン（`self` を消費し `Self` を返す）で層を追加し、`predict` で
 /// 推論を実行する。層は `nn::Module`（`fandhe_ai_autodiff::nn::module`）実装として

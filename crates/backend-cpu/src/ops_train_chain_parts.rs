@@ -516,6 +516,9 @@ fn nan_propagating_max(a: f32, b: f32) -> f32 {
     }
 }
 
+/// [`ce_inputs`] の戻り値（logits スライス・m・C・検証済み添字）。
+type CeInputs<'a> = (&'a [f32], usize, usize, Vec<usize>);
+
 /// CE 部品の入力検査。logits `[m, C]`・targets `[m]`（f32 符号化のクラス添字）を検証し、
 /// `(logits の行優先スライス, m, C, 検証済みの添字配列)` を返す。
 /// 添字は**復号前に**有限・整数・`0 <= t < C` を確かめる（REQ-8・A03）。書き込みより前に呼ぶ。
@@ -524,7 +527,7 @@ fn ce_inputs<'a>(
     logits: &'a DeviceBuffer<f32>,
     targets: &'a DeviceBuffer<f32>,
     ctx: &str,
-) -> Result<(&'a [f32], usize, usize, Vec<usize>), BackendError> {
+) -> Result<CeInputs<'a>, BackendError> {
     if logits.device() != Device::Cpu || targets.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
     }

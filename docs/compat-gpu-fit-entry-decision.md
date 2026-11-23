@@ -153,7 +153,10 @@ impl Sequential {
   を返してよい。E1 と違い**データを見て初めて決まる**ため転送前の静的検査ではなく、既存のクラス範囲検証
   （形状・範囲外添字のエラー）を通過した**後**に判定する。優先順位は常に「既存のエラー（範囲外添字を含む）→ E5」で、
   範囲外の添字を E5 で置き換えない。**E5 が禁止する転送は、判定対象バッチの y（target）の H2D と、そのバッチ以降の更新だけ**である（x・重みの転送は E5 の対象外で、E5 の判定より前に済んでいてよい）。E5 は既存のクラス範囲検証と同じクラス数 C（logits の class 軸の長さ。既存の `Var::cross_entropy_loss` が `logits_shape[class_dim]` で取る値）を使い、y の値だけでは判定しない（例: 添字 2^24+1 は C = 2^24+1 なら既存の範囲外エラー、C = 2^24+2 なら E5 の対象）。C は logits の形状（ホスト側の形状メタデータ。値の D2H は要らない）から、その y の H2D の**前**に得る。具体的な取得手段は #4363／#4376 が決める。判定の順は「既存のクラス範囲検証 → E5 → y の H2D」で、先に通る既存検証が失敗すればそのエラーが勝つ。E5 が `Err` を返すときの重みは E2 に従う。E5 は上の例外一覧の他項目と同様、この符号化案を採った場合の例外であり、
-  別の表現（i32 のまま H2D 等）に決まれば不要になる（#4363 が決め、不要なら本項を削除する）
+  **#4363 で符号化案を採った（採用の確定。新しい承認ではなく、#4361 が #4363 に委ねた表現選択を行ったもの）**。判定順は
+  「rank 1 の形状検査 → 既存のクラス範囲検証（`InvalidArgument`）→ E5（有効な添字が 2^24 超なら `Unsupported`）→ 符号化して H2D」で、
+  E5 のとき y の H2D は起きない。テスト: `upload_class_targets_checks_range_before_e5_and_skips_h2d_on_error`（autodiff の mock）・
+  `e5_returns_unsupported_and_keeps_store_usable`（facade の `train_step_chain_ce_tests_4363`）。
 
 ### エラー表（(A)。新しいエラー型・variant は足さない。3 区分で variant は完全名で書く）
 
@@ -231,7 +234,7 @@ impl Sequential {
 | `validation_split`（#4420） | **解除する（段階 1 の末尾、#4377 の後）** | 分割は `resolve_validation_split` によるホスト側の処理で、DataLoader の構築より前に行われる。明示の validation と同じ経路で回せ、新しいデバイス機構が要らない | #4420 |
 | `accumulate_steps > 1`（#4421） | **Phase 3 では解除しない** | チェーンは backward と更新を 1 区間に融合している。蓄積には (1) step をまたいで勾配バッファを保持する部品、(2) 累積境界の非有限検査（既存は `InvalidArgument`）をデバイスで行う部品、またはそのための D2H が要り、§12 の上限も変わる。**承認により #4421 は not planned で閉じた**（理由は本行。必要になったら reopen する。§13 判断 10） | #4421 |
 | チェックポイントの通知（E2） | 新しい API・variant は足さない。#4375・#4377 の rustdoc に「`Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい重みを含みうる」と書く。確実に分けたい呼び出し側は、呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する | §4 のエラー表（新しい variant を足さない） | #4375・#4377 |
-| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密）。既存の形状・クラス範囲の検証の順序とエラー（範囲外の添字は従来どおりそのエラー）は維持し、範囲外エラーを符号化制約より優先する。有効なクラス添字が符号化の対応範囲（2^24）を超える場合に限って `Unsupported` を返す（§4 の例外 E5。判定位置はクラス範囲検証の後）。表現の最終決定は #4363。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
+| CrossEntropy の target | 既存の `Loss::CrossEntropy` の target は `Tensor<i32>`（クラス添字）だが、`upload_resident` は `Tensor<f32>` だけを受ける。推奨は、クラス添字を f32 に符号化して 1 回で H2D すること（2^24 以下で厳密）。既存の形状・クラス範囲の検証の順序とエラー（範囲外の添字は従来どおりそのエラー）は維持し、範囲外エラーを符号化制約より優先する。有効なクラス添字が符号化の対応範囲（2^24）を超える場合に限って `Unsupported` を返す（§4 の例外 E5。判定位置はクラス範囲検証の後）。**表現は #4363 で符号化案に確定した**。符号化した y のハンドル（`ResidentInput`）は検証済みのクラス数 C を持ち、チェーンの事前検証が C と最終層の幅の一致を要求する（生の f32 入力は CE チェーンに入れない）。C は呼び出し側が最終 Linear の出力幅（ホストの形状メタデータ）から渡す。入口は `optim::resident_train_chain::upload_class_targets`（内部。facade は再エクスポートしない）。§12 では表現によらず y を 1 回の H2D と数える | `crates/facade/src/lib.rs` の `upload_resident` | #4362・#4363 |
 | `add_transformer_encoder` | 層型 `TransformerEncoderLayer`（`as_transformer_encoder_layer`）は `contains_resident_unsupported_layer` の対象で、#4387〜#4390 の範囲（LayerNorm・Embedding・MHA）とは別の層型。#4391 で結合テストを書く前に #4386 で (1) 内部の合成（FFN・残差・dropout = 0）で対応する、(2) 範囲外にする、のどちらかを決める。**決まらない場合は `Unsupported` のまま段階 3 を完了扱いにし、後続 issue に回す**（承認済み・§13 判断 9） | `sequential.rs` の `contains_resident_unsupported_layer` | #4386・#4391 |
 
 ## §10 数値一致の判定方式（REQ-2。#4360 で記入）
@@ -240,6 +243,7 @@ impl Sequential {
 
 - **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`、および検証データを指定した構成では各 epoch の `History.val_loss`、callback が保存した重み（`ModelCheckpoint` の保存ファイルを読み戻した値と、`restore_best_weights` が適用するベスト重み。保存した epoch の参照側の重みと比べる。承認済み・§13 P2-8）。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7。P5 は MSE mean・SGD 固定の入口）。この参照経路はテスト専用で、実行時の経路ではない
   - **`Loss::CrossEntropy` の bit 一致**: Tape 参照経路の損失 `Var::cross_entropy_loss` はホストで f32 の `exp`・`ln` と逐次加算を使う（`autodiff/src/eval.rs::cross_entropy_loss`）ため、チェーンの CrossEntropy がそれと bit 一致する根拠はまだない。bit 一致が成り立つかは #4362 の検証項目とする。**成り立たない場合は、同一デバイスの Tape 参照経路と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す。Adam／AdamW と活性化を含むチェーンが Tape 参照と bit 一致しない場合にも同じ扱いを適用する**（承認済み・§13 判断 2。#4362・#4367・#4370 の検証項目）
+  - **#4363 の実測記録（CPU・CrossEntropy mean）**: チェーン（`resident_train_chain::train_step_device_chain_with_loss`）と同一デバイスの Tape 参照（`forward_resident` → `Var::cross_entropy_loss(.., 1, Mean)` → `backward_device_param_store` → `step_device_param_store`）は、step ごとの loss と全パラメータで **bit 一致した**（NaN はクラス一致で比較。構成は 2 層・3 層・batch 1・momentum 0／>0・nesterov、step 3〜4 で 2 step 目以降は `_into` の再利用経路）。テスト: `cpu_ce_chain_matches_tape_path_bit_exact_*`（`crates/facade/src/compat/sequential/train_step_chain_ce_tests_4363.rs`）。CPU の部品は Tape 参照と同じ f32 演算順（max シフト・f32 逐次加算）を写したため成立した。tolerance・baseline は変えていない。CUDA・Metal・ROCm は #4364〜#4366 で実測する。
   - **段階ごとの参照経路と担当**: 現行の `forward_resident` は `contains_resident_unsupported_layer` により `Conv2d`・`MaxPool2d`・Norm・`Embedding`・Attention・プーリングを含むモデルを `Unsupported` で拒否するため、上の手順で組めるのは段階 1（MLP）だけである（担当 #4378）。段階 2（CNN。担当 #4383）・段階 3（Transformer。担当 #4386 配下の #4387〜#4391）は `forward_resident` を参照経路に使えない。各担当 issue が、同一デバイス上で実行可能な独立の参照経路（その層の順伝播・逆伝播を Tape 側の演算で層ごとに組むテスト内の経路）を確認して用意する。用意できない層が残る場合は、その段階の同一デバイス比較は成立しないものとして本項を満たしたことにしない。**CPU 版の `fit` との比較（次項）と実機 parity（#4392）だけを合否にすることは原則認めない。担当 issue が用意できない理由を示した場合に限り、その都度所有者が判断する**（承認済み・§13 判断 3。参照経路が無いことを黙って省略しない）。**参照経路（Tape 参照経路）は、常駐チェーンと同じ epoch 開始時の学習率を更新に渡す**（§4 学習率）。**検証用の参照経路は学習ストアを読み取り専用で使う**（§9）
 - **CPU 版（既存の `fit`）との比較**: 判定は REQ-2 の統一複合判定。対象は `History.loss`・`val_loss`・最終パラメータ・`predict`、`Monitor::ValMetric` の監視値（承認済み・§13 P2-7）、callback が保存した重み（保存した epoch の CPU 側の重みと、チェックポイントを読み戻した値。承認済み・§13 P2-8）。比較範囲は誤差が蓄積しにくい短い学習（少ない epoch・step。具体値は #4378 のテスト設計）に限る。**それより長い学習が統一複合判定を外れた場合は、判定を緩めず、合否に使わず観測として記録する（テストのコメントに明記）。合否は短い学習の判定で決める**（承認済み・§13 判断 4）。`fit_on(Device::Cpu)` と `fit` が bit 一致するかは本記録では**未確認**で、#4378 が既存テスト（`device_store.rs` の store 上の SGD とホスト optimizer の比較の有無）を確かめる。確かめられなければ統一複合判定にする
 - **baseline 方式**: 使えるのは、使うカーネルが `.claude/rules/coding-rust.md` の条件（単一の連続縮約ループと結合順序が異なるもの。CUDA Tensor Core、Metal split-K）に当たる場合に限る。その場合は各カーネルの既存の決定記録の方式に従う（CUDA は形状二分方式、Metal split-K は全形状一律）。baseline の値は #4394・#4395 の実機実測値だけを使い、人間の承認を経て登録する。テストは既定の設定で回し、`set_cuda_gemm_precision` の opt-in と `FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない
@@ -382,7 +386,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
    メソッドで、別クレートの `facade` から呼ぶには `pub(crate)` では足りない。条件: 既存シグネチャを維持して
    既存口から拡張へ委譲できるか、内部口が要るかを確かめる。口は `DeviceParamStore` の `pub fn`
    （`#[doc(hidden)]` を含む）にせず、`optim::resident_param_groups` と同様に facade が再エクスポートしない
-   モジュールの自由関数にする。担当: #4362
+   モジュールの自由関数にする。担当: #4362（#4363 で損失種別つきの入口を `optim::resident_train_chain`〈`train_step_device_chain_with_loss`・`validate_..._with_loss`・`upload_class_targets`〉として実装した）
 2. **事前の経路選択と実行時の再試行（Tape 経路）**: 事実: P5 の契約（`compat-resident-train-step-decision.md`
    §5 第 2 段・「失敗の境界」）は、store に何も書いていない段階で部品が `Unsupported` を返したときに限り
    同じ step を Tape 経路へ落とせる。それ以外の `Err` は poison もありうる。条件: 事前の静的な経路選択と、

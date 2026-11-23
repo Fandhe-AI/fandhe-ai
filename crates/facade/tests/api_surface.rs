@@ -52090,3 +52090,81 @@ fn rocm_device_usage_doctests_are_present_and_compiled() {
     let ignored = ["```ignore", "fandhe_ai::Device::Rocm(_) => {}", "```"].map(String::from);
     assert!(!doctest_probe_violations("t", &ignored, &needle).is_empty());
 }
+/// イシュー #4363: 常駐チェーンの CrossEntropy 内部入口（`optim::resident_train_chain`）は
+/// facade の公開面に出ない。`train_step_device_chain_with_loss`・`upload_class_targets` は
+/// `autodiff/src/optim/device_store/train_chain.rs` に 1 件ずつだけ宣言され、facade の `src/` の
+/// 非テストファイル（`*_tests_*.rs` 以外）は内部入口名を一切参照しない（`pub use` による再公開の禁止を含む）。
+#[test]
+fn workspace_keeps_resident_train_chain_entry_internal() {
+    const NAMES: [&str; 2] = ["train_step_device_chain_with_loss", "upload_class_targets"];
+    const MENTIONS: [&str; 5] = [
+        "resident_train_chain",
+        "train_step_device_chain_with_loss",
+        "upload_class_targets",
+        "ResidentChainLoss",
+        "validate_train_step_device_chain_with_loss",
+    ];
+    let crates_dir = workspace_crates_dir();
+    let mut declared: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut facade_hits: Vec<String> = Vec::new();
+    let mut crate_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&crates_dir)
+        .expect("workspace crates ディレクトリが読める")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for crate_dir in &crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let rel = path
+                .strip_prefix(&crates_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            for name in NAMES {
+                let count = count_fn_declarations_by_name(&tokens, name);
+                if count > 0 {
+                    declared.insert((rel.clone(), name.to_string()), count);
+                }
+            }
+            let is_test_file = rel
+                .rsplit('/')
+                .next()
+                .is_some_and(|f| f.contains("_tests_"));
+            if rel.starts_with("facade/src/") && !is_test_file {
+                for m in MENTIONS {
+                    if tokens.iter().any(|t| t == m) {
+                        facade_hits.push(format!("{rel}:{m}"));
+                    }
+                }
+            }
+        });
+    }
+    let file = "autodiff/src/optim/device_store/train_chain.rs".to_string();
+    let expected: std::collections::BTreeMap<(String, String), usize> = NAMES
+        .iter()
+        .map(|n| ((file.clone(), n.to_string()), 1usize))
+        .collect();
+    assert_eq!(
+        declared, expected,
+        "内部入口の宣言位置・件数が承認形と異なる"
+    );
+    assert!(
+        facade_hits.is_empty(),
+        "facade の非テストコードが内部入口を参照・再公開している: {facade_hits:?}"
+    );
+
+    // 正のプローブ: 再公開の記述は検出対象のトークンとして拾える。
+    let probe = tokenize_including_punctuation(
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain::upload_class_targets;",
+    );
+    assert!(probe.iter().any(|t| t == "resident_train_chain"));
+    assert!(probe.iter().any(|t| t == "upload_class_targets"));
+}

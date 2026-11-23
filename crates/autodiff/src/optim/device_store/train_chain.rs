@@ -546,8 +546,7 @@ impl DeviceParamStore {
             (x, y),
             &layers,
             &mut grad,
-            scale,
-            loss_kind,
+            (loss_kind, scale),
             &mut scratch,
         );
         self.train_chain_caps = scratch.caps;
@@ -1126,11 +1125,11 @@ impl DeviceParamStore {
         io: (&ResidentInput, &ResidentInput),
         layers: &[ChainLayer],
         grad: &mut DeviceBuffer<f32>,
-        scale: f32,
-        loss_kind: ChainLoss,
+        loss: (ChainLoss, f32),
         scratch: &mut ChainScratch,
     ) -> Result<(), EncodeFailure> {
         let (x, y) = io;
+        let (loss_kind, scale) = loss;
         let token = &self.failure_token;
         let mut written = false;
         let n_layers = layers.len();
