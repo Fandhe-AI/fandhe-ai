@@ -64,7 +64,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
   トークンなしの encode-only 入口は作らない（#3217 記録 §5）。
 - `out` のデバイス不一致は `DeviceMismatch`、shape 不一致は `ShapeMismatch`、世代切れは `StaleDeviceGeneration`。いずれも driver 呼び出しより前に検出する。
   `out` の既存内容は読まれず全要素が上書きされる（カーネルが無条件に代入するため。根拠は `docs/compat-resident-train-step-decision.md` §12）。
-- **CrossEntropy（mean）の部品（#4363）**: `cross_entropy_loss_device_tracked`（logits `[m, C]`・targets `[m]`〈f32 に符号化したクラス添字〉→ `[]`）・`cross_entropy_loss_backward_device_tracked`（`scale` つき → `[m, C]`）と、それぞれの `_into_tracked`（契約は MSE の `_into` 版と同じ）。既定は `Unsupported`（CPU のみ実装。CUDA・Metal・ROCm は #4364〜#4366）。forward は `(Σ_s (lse_s − logits[s,t_s])) / m`（max シフト・f32 逐次加算）、backward は `(softmax − onehot)·scale`（scale は `grad::cross_entropy_loss_scale(1.0, m, Mean)` = `1/m`）。部品は添字の復号前に targets が有限・整数・`0 ≤ t < C` であることを検査し（REQ-8。GPU はカーネル内の手動境界チェックを省略しない）、チェーンは CE のとき capture（MSE 専用）を使わない。
+- **CrossEntropy（mean）の部品（#4363）**: `cross_entropy_loss_device_tracked`（logits `[m, C]`・targets `[m]`〈f32 に符号化したクラス添字〉→ `[]`）・`cross_entropy_loss_backward_device_tracked`（`scale` つき → `[m, C]`）と、それぞれの `_into_tracked`（契約は MSE の `_into` 版と同じ）。既定は `Unsupported`（CPU 実装済み。Metal は #4365 で実装済み〈確保版 `_tracked` の 2 フックのみ。`_into_tracked` は Metal が全部品で未実装のため既定のまま残し、チェーンは部品単位で確保版へ落ちる。CE だけ先行させない〉。CUDA・ROCm は #4364・#4366）。forward は `(Σ_s (lse_s − logits[s,t_s])) / m`（max シフト・f32 逐次加算）、backward は `(softmax − onehot)·scale`（scale は `grad::cross_entropy_loss_scale(1.0, m, Mean)` = `1/m`）。部品は添字の復号前に targets が有限・整数・`0 ≤ t < C` であることを検査し（REQ-8。GPU はカーネル内の手動境界チェックを省略しない）、チェーンは CE のとき capture（MSE 専用）を使わない。
 - 呼び出し元 `DeviceParamStore::train_step_device_chain` は `Unsupported` を部品単位で消費し、確保版 `_tracked` へ進む。名前を変えるときは同じ PR で §12 と本節を更新する。
 
 ## 4. bit 一致の基準
@@ -93,6 +93,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 - CUDA:
   - ストリーム順序契約により `token` は使わない。トレイト doc の更新漏れを防ぐため、機能的に同一な明示 override を置く（`gemm_fp32_strict_into_tracked` と同じ判断）。
   - 内部同期をなくすと launch エラーは次の同期点で既存の poison／世代検査（`context_cache`）から観測される。これは `linear_forward_device` と同じ契約。
+- Metal の CE（#4365）: 不正 target（有限・整数・`0 <= t < C` を外れるもの）は `encode` のコマンドバッファ失敗では検出できないため、カーネルが `status` バッファへ 1 を書き（出力は NaN）、同期完了時に `MetalContext::encode_with_status` が読んで**当該トークンだけ**へ `InvalidArgument` を登録する（`docs/backend-metal-command-batching-design.md` §7.8）。`_tracked` 自体は `Ok` を返す（encode のみ）。正規経路は `upload_class_targets` とチェーンの事前検証が先に止め、カーネル検査は多層防御。
 - 呼び出し元: チェーン（#3251・#3252）は常に `_tracked` 版を呼び、`DeviceParamStore` の `failure_token` を渡す。`step()` 冒頭の検査と `check_not_poisoned` による遅延検出がそのまま効く。
 
 ## 6. CUDA の dW 内の明示同期（設計判断 A）

@@ -1827,6 +1827,60 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
+    /// [`BackendOps::cross_entropy_loss_device_tracked`] の Metal 実装本体（イシュー #4365）。
+    /// 検査順は device → プラン（rank・targets shape・空形状・`m*C` 上限）→ downcast → 確保 → encode。
+    /// 出力は `static_metal_memory()?.alloc_zeroed`（REQ-14 の計測系列に載る確保）。待たない
+    /// encode のみで、`token` を `encode_with_status` が同一ロック区間で登録する（不正 target は
+    /// 同期完了時に `InvalidArgument` として登録される。`crate::cross_entropy` 冒頭コメント）。
+    fn cross_entropy_loss_device_impl(
+        &self,
+        logits: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        targets: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        if logits.device() != Device::Metal || targets.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let plan = crate::cross_entropy_model::plan_cross_entropy(logits.shape(), targets.shape())?;
+        let logits_buf = metal_buffer_ref(logits, "cross_entropy_loss_device: logits")?;
+        let targets_buf = metal_buffer_ref(targets, "cross_entropy_loss_device: targets")?;
+
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let ce = context_cache::cached_cross_entropy(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = static_metal_memory()?.alloc_zeroed(&[])?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "cross_entropy_loss_device: output")?;
+        ce.encode_loss_tracked(&ctx, &plan, logits_buf, targets_buf, out_buf, token)
+            .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
+    /// [`BackendOps::cross_entropy_loss_backward_device_tracked`] の Metal 実装本体（#4365）。
+    /// 構成は [`Self::cross_entropy_loss_device_impl`] と同じで、出力は `logits.shape()` の `dLogits`。
+    fn cross_entropy_loss_backward_device_impl(
+        &self,
+        logits: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        targets: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        scale: f32,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        if logits.device() != Device::Metal || targets.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let plan = crate::cross_entropy_model::plan_cross_entropy(logits.shape(), targets.shape())?;
+        let logits_buf = metal_buffer_ref(logits, "cross_entropy_loss_backward_device: logits")?;
+        let targets_buf = metal_buffer_ref(targets, "cross_entropy_loss_backward_device: targets")?;
+
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let ce = context_cache::cached_cross_entropy(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = static_metal_memory()?.alloc_zeroed(logits.shape())?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "cross_entropy_loss_backward_device: output")?;
+        ce.encode_backward_tracked(&ctx, &plan, logits_buf, targets_buf, out_buf, scale, token)
+            .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
     /// [`BackendOps::adam_step_device`]／
     /// [`BackendOps::adam_step_device_tracked`] 共通の検証・ディスパッチ
     /// 本体（イシュー #2070。`sgd_step_device_impl` と同じ二重化回避
@@ -3673,6 +3727,31 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.mse_loss_backward_device_impl(pred, target, scale, Some(token))
+    }
+
+    /// CrossEntropy（mean）forward の Metal オーバーライド（イシュー #4365。常駐チェーン用）。
+    /// encode のみで待たない。`_into_tracked` 版は既定（`Unsupported`）のまま: Metal は全部品で
+    /// `_into` が未実装で、チェーンは部品単位で確保版へ落ちて成立する
+    /// （`docs/train-step-resident-parts-design.md` §3・`docs/compat-resident-train-step-decision.md` §12）。
+    fn cross_entropy_loss_device_tracked(
+        &self,
+        logits: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        targets: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.cross_entropy_loss_device_impl(logits, targets, token)
+    }
+
+    /// CrossEntropy（mean）backward の Metal オーバーライド（#4365）。理由・`_into` の扱いは
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ。
+    fn cross_entropy_loss_backward_device_tracked(
+        &self,
+        logits: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        targets: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        scale: f32,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.cross_entropy_loss_backward_device_impl(logits, targets, scale, token)
     }
 
     /// dW の GEMM（デバイス入力版。イシュー #3220）。非 tracked 版は復帰時点で

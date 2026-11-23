@@ -170,6 +170,11 @@ mod train_step_chain_adam_tests_4368;
 #[cfg(test)]
 mod train_step_chain_ce_tests_4363;
 
+// イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
+// 突き合わせる（macOS 実機・`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod train_step_chain_ce_metal_tests_4365;
+
 /// Keras `Sequential` 慣習のレイヤー積み上げビルダー。`add_*` はメソッド
 /// チェーン（`self` を消費し `Self` を返す）で層を追加し、`predict` で
 /// 推論を実行する。層は `nn::Module`（`fandhe_ai_autodiff::nn::module`）実装として

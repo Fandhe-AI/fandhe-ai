@@ -28,6 +28,7 @@ use crate::batch_state::{self, BatchMeta};
 use crate::buffer::MtlBuffer;
 use crate::device::MetalOccupancyInfo;
 use crate::error::MetalError;
+use crate::index_buffer::MetalIndexBuffer;
 use crate::pool_pending;
 use crate::tile::{self, OccupancyParams};
 
@@ -57,6 +58,17 @@ struct Batch {
     meta: BatchMeta,
     in_flight: Vec<Retained<MtlBuffer>>,
     tokens: Vec<DispatchFailureCell>,
+    /// カーネル内の境界検査失敗を完了時に読むステータスバッファ列（イシュー #4365。
+    /// [`MetalContext::encode_with_status`]）。`tokens` と同じく `encode` と同一ロック区間で登録し、
+    /// `synchronize_observed` が `waitUntilCompleted` 後に読んで該当トークンだけへ失敗を set する。
+    status_checks: Vec<StatusCheck>,
+}
+
+/// [`Batch::status_checks`] の 1 要素。GPU が非 0 を書いたら `token` へ `InvalidArgument` を登録する。
+struct StatusCheck {
+    status: MetalIndexBuffer,
+    token: DispatchFailureCell,
+    label: &'static str,
 }
 
 // SAFETY: `MTLCommandBuffer`／`MTLComputeCommandEncoder`（objc2-metal
@@ -73,6 +85,10 @@ struct Batch {
 // `Send + Sync` を要求しており、`Mutex<BatchSlots>: Sync` の成立には
 // `Batch: Send` が必要）。イシュー #1017 実装計画 §2.1・
 // `docs/backend-metal-command-batching-design.md` §0 参照。
+// イシュー #4365 で追加した `status_checks`（`MetalIndexBuffer` = 共有ストレージの
+// `MTLBuffer` を保持する `StatusCheck`）も同じ `Mutex` 下でのみ触る
+// （`encode_with_status` での push と `synchronize_observed` での読み出しがともに
+// ロック区間内）ため、上記の直列化の対象に含まれる。
 unsafe impl Send for Batch {}
 
 /// [`MetalContext::batch`] が保持する開いているバッチ・commit 済みで
@@ -475,6 +491,53 @@ impl MetalContext {
     where
         F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     {
+        self.encode_inner(label, resources, token, None, encode_fn)
+    }
+
+    /// [`Self::encode`] に、カーネル内の境界検査失敗の通知先（`status`）を加えた版（イシュー #4365）。
+    ///
+    /// `encode` のコマンドバッファ失敗検出だけでは、「実行は成功したがカーネルが不正入力を検出した」
+    /// 場合（CE の不正 target 等）をトークンへ登録できない。`status` は GPU が非 0 を書く 1 要素の
+    /// バッファで、`token` と同一ロック区間でバッチへ登録され、`synchronize` が完了待ちの後に読んで
+    /// 非 0（または読めない）なら**その `token` だけ**へ `InvalidArgument` を set する。
+    /// `synchronize()` 自体は `Ok` のまま（GPU 実行は成功しており、同じバッチの無関係な呼び出し元を
+    /// 失敗させない）。`encode_fn` には `status` の生バッファを渡す（結線は呼び出し側）。
+    /// 所有権は値渡しで、バッチが完了時検査まで保持する（`Rc`／`Arc` は使わない）。
+    pub(crate) fn encode_with_status<F>(
+        &self,
+        label: &'static str,
+        resources: &[&MtlBuffer],
+        token: &DispatchFailureCell,
+        status: MetalIndexBuffer,
+        encode_fn: F,
+    ) -> Result<(), MetalError>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>, &MtlBuffer),
+    {
+        // クロージャへ渡す参照用に生バッファを retain して保持する（`status` 本体はバッチへ移す）。
+        let raw = status.raw().retain();
+        self.encode_inner(
+            label,
+            resources,
+            Some(token),
+            Some(status),
+            move |encoder| encode_fn(encoder, &raw),
+        )
+    }
+
+    /// [`Self::encode`]／[`Self::encode_with_status`] の共有本体（ロック区間・自動 flush・
+    /// 診断カウンタは従来の `encode` と同一）。
+    fn encode_inner<F>(
+        &self,
+        label: &'static str,
+        resources: &[&MtlBuffer],
+        token: Option<&DispatchFailureCell>,
+        status: Option<MetalIndexBuffer>,
+        encode_fn: F,
+    ) -> Result<(), MetalError>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+    {
         autoreleasepool(|_pool| {
             let mut slots = self.lock_batch("encode")?;
 
@@ -498,6 +561,7 @@ impl MetalContext {
                     meta: BatchMeta::new(),
                     in_flight: Vec::new(),
                     tokens: Vec::new(),
+                    status_checks: Vec::new(),
                 });
             }
             // 直前で `is_none()` なら新規構築し `Some` にしたばかりであり、
@@ -536,6 +600,13 @@ impl MetalContext {
                 .extend(resources.iter().map(|buf| buf.retain()));
             if let Some(token) = token {
                 batch.tokens.push(token.clone());
+            }
+            if let (Some(status), Some(token)) = (status, token) {
+                batch.status_checks.push(StatusCheck {
+                    status,
+                    token: token.clone(),
+                    label,
+                });
             }
             batch.meta.record_dispatch(label);
 
@@ -643,6 +714,15 @@ impl MetalContext {
                     if first_error.is_none() {
                         first_error =
                             Some(MetalError::CommandBufferExecutionFailed { message: formatted });
+                    }
+                } else {
+                    // イシュー #4365: コマンドバッファが成功したときだけステータスを読む（失敗時は
+                    // 内容が不定）。`waitUntilCompleted()` 済みのため GPU 書き込みは完了している。
+                    // 非 0・長さ 0 は fail-closed で当該トークンだけへ失敗を登録し、`first_error` は
+                    // 変えない（`synchronize()` は Ok のまま）。
+                    for check in &batch.status_checks {
+                        let values = check.status.read_to_vec_u32();
+                        batch_state::apply_status_check(&check.token, check.label, &values);
                     }
                 }
                 // 診断オブザーバ（イシュー #1276）: `waitUntilCompleted()`

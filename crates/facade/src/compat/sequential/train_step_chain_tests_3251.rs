@@ -500,15 +500,16 @@ fn cpu_store_reusable_after_stale_handle_rejection() {
     assert!(h3.read(&mut store).unwrap().is_finite());
 }
 #[cfg(target_os = "macos")]
-mod metal {
+pub(crate) mod metal {
     use super::*;
     use fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot;
     use std::sync::Mutex;
 
     /// Metal コンテキストと診断カウンタはプロセス共有のため、テストを直列化する。
+    /// 他の Metal 実機テスト（`train_step_chain_ce_metal_tests_4365`）も同じ lock を共有する。
     static METAL_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
         METAL_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 

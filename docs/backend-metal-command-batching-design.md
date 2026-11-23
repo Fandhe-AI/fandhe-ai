@@ -1349,6 +1349,20 @@ steady-state 1 step で encode／command_buffer／wait = **11／7／7**（机上
 - loss・更新後パラメータは Tape 経路と bit 一致（784-256-10・784-128-64-10、momentum 0／0.9 系、各 3〜4 step）。
 - 性能（0.65〜0.9 ms の目安）は本節の範囲外（未計測）。
 
+### 7.8 #4365: カーネル内の境界検査失敗の完了時通知（`encode_with_status`）
+
+- 背景: §3.7 の遅延検出はコマンドバッファの実行エラー（`MTLCommandBufferStatus::Error`）だけを扱う。CrossEntropy の不正 target のように
+  「GPU 実行は成功したがカーネルが不正入力を検出した」場合は、そのままではどのトークンにも登録されない（ホストへ黙って NaN を返す fail-open になる）。
+- 方式: `MetalContext::encode_with_status(label, resources, token, status, encode_fn)`。`status` は 1 要素の `MetalIndexBuffer`（0 初期化）で、
+  カーネルが不正検出時に 1 を relaxed store する（atomic は store のみ）。`encode` と**同一ロック区間**で `token` と `status` を `Batch::status_checks` へ登録し
+  （「encode 後に別 API で登録」の競合は §3.7 (2) と同じ理由で採らない）、`synchronize_observed` が `waitUntilCompleted` 後・`status() != Error` のときだけ
+  読んで、非 0 または長さ 0（fail-closed）なら**そのトークンだけ**へ `BackendError::InvalidArgument` を set する。
+- `synchronize()` の戻り値は変えない（GPU 実行は成功しており、同じバッチの無関係な呼び出し元を失敗させない）。自動 flush（256 dispatch）をまたいでも
+  `status_checks` はバッチごとに保持されるため通知は残る。判定と set は `batch_state::apply_status_check`（FFI 非依存・Linux で単体テスト）。
+- 既存の `encode` はシグネチャ・挙動とも不変（共有本体 `encode_inner` へ委譲するだけ）。`unsafe impl Send for Batch` の SAFETY コメントへ
+  `status_checks` も同じ `Mutex` 下でのみ触る旨を追記した（監査対象）。新規 `unsafe` ブロックは無い。
+- 利用者: `crates/backend-metal/src/cross_entropy.rs`（`ce_row_loss_f32`・`ce_backward_f32`）。
+
 ## 8. 実装記録（#1099。§4.2・§4.4・§4.5・§3.4・§3.5 の追記）
 
 §4.2・§4.5 が特定した「9 個のバッチがいずれも dispatch 数 1（マージ

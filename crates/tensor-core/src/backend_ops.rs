@@ -4602,7 +4602,9 @@ pub trait BackendOps {
     /// # 境界検査（REQ-8・OWASP A03）
     /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
     /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
-    /// トークンへ登録する。
+    /// トークンへ登録する。Metal（#4365）は `_tracked` 自体は encode のみで `Ok` を返し、不正 target は
+    /// カーネルが書くステータスを同期完了時に読んで当該トークンだけへ `InvalidArgument` を登録する
+    /// （出力は NaN。`docs/backend-metal-command-batching-design.md` §7.8）。
     ///
     /// # 空形状
     /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
