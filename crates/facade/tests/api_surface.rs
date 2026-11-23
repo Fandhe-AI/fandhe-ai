@@ -53294,8 +53294,11 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
+/// - グループの先頭以外に置いた glob（`optim::{Sgd as ChainSgd, *}`。先頭の `optim::{*, ..}` は検出する）
 ///
-/// `nn::optim` は別モジュールのため対象外。facade は autodiff を直接参照する前提での検査である。
+/// `nn::optim` は別モジュールのため対象外。ただし `nn::{optim as nn_optim}` のように `nn` をグループ化して
+/// `optim` を書く形は、`optim` モジュール名の再公開と区別できず誤検出しうる（失敗側に倒れる。該当する
+/// ときは `nn::optim::…` の形で書く）。facade は autodiff を直接参照する前提での検査である。
 fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
