@@ -16,17 +16,7 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
 };
 use fandhe_ai_tensor_core::Device;
 
-fn xorshift_fill(seed: u64, len: usize) -> Vec<f32> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state >> 11) as f64 / (1u64 << 53) as f64) as f32 - 0.5
-        })
-        .collect()
-}
+use super::train_step_chain_tests_3251::xorshift_fill;
 
 fn build_mlp(dims: &[usize]) -> Sequential {
     let mut model = Sequential::new();

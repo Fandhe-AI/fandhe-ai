@@ -52854,6 +52854,9 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(parent("pub use fandhe_ai_autodiff::optim as o;"));
     assert!(parent("pub use fandhe_ai_autodiff::{optim, Tape};"));
     assert!(parent("pub use fandhe_ai_autodiff::*;"));
+    assert!(parent("pub use fandhe_ai_autodiff as autodiff;"));
+    assert!(parent("pub use fandhe_ai_autodiff;"));
+    assert!(parent("pub use {fandhe_ai_autodiff as a, Tape};"));
     assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
     assert!(!parent(
@@ -52920,6 +52923,16 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
                 let stmt = &tokens[k..end.min(tokens.len())];
                 if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
                     for (n, t) in stmt.iter().enumerate() {
+                        // crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・
+                        // `pub use {fandhe_ai_autodiff, ..};`）。パスの続き（`::`）が無い場合だけ該当。
+                        if t == "fandhe_ai_autodiff"
+                            && matches!(
+                                stmt.get(n + 1).map(String::as_str),
+                                None | Some(";") | Some(",") | Some("}") | Some("as")
+                            )
+                        {
+                            return true;
+                        }
                         let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
                         let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
                         let next = stmt.get(n + 1).map(String::as_str);

@@ -733,14 +733,19 @@ impl DeviceParamStore {
         // loss バッファを書き換える step では、書き込み後の失敗で古いハンドルが新 step の途中値を
         // 読めないよう、先に世代を進める（既存チェーンの `reuse_loss` と同じ）。`Ok(None)` で従来の
         // チェーンへ進む場合は世代がもう一度進むが、古いハンドルの拒否は変わらず観測差は無い。
+        // launch 前に終わる試行（`Ok(None)`・衝突・内部の欠落）ではバッファが無傷なので、元の世代へ
+        // 戻す。戻さないと直前の `TrainStepLoss` が鮮度検査で拒否される（#4363 codex P1）。
+        let prev_generation = self.train_chain_generation;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         let (Some(bufs), Some(loss)) = (
             self.train_chain_bufs.as_mut(),
             self.train_chain_loss.as_mut(),
         ) else {
+            self.train_chain_generation = prev_generation;
             return Ok(false);
         };
         let Some(dpred) = bufs.dpred.as_mut() else {
+            self.train_chain_generation = prev_generation;
             return Ok(false);
         };
         let plan = TrainChainCapturePlan {
@@ -763,8 +768,20 @@ impl DeviceParamStore {
             sgd,
             token: &self.failure_token,
         };
-        match ops.train_chain_captured(plan)? {
-            None => Ok(false),
+        let launched = match ops.train_chain_captured(plan) {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
+                    self.train_chain_generation = prev_generation;
+                }
+                return Err(e);
+            }
+        };
+        match launched {
+            None => {
+                self.train_chain_generation = prev_generation;
+                Ok(false)
+            }
             Some(_) => {
                 self.step_count += 1;
                 self.sgd_used = true;
@@ -1246,7 +1263,11 @@ impl DeviceParamStore {
         // 初回 step: 公開用と交互に使う予備を今のうちに確保する（`_into` 対応時のみ）。
         // 2 step 目以降は予備が降格で回るため、確保版の loss forward は呼ばれない。
         if !had_spare && scratch.prior_loss.is_none() && !scratch.caps.unsupported[loss_part] {
-            scratch.primed_spare = Some(alloc_loss().map_err(|e| (e, written))?);
+            // 予備はスカラー（shape `[]`）の確保だけでよい。確保版の loss forward を走らせると MSE は
+            // 余計な縮約、CE は logits 全体の exp・縮約が重複する（#4363 codex P2）。
+            if let Some(mem) = ops.memory_ops() {
+                scratch.primed_spare = Some(mem.alloc_zeroed(&[]).map_err(|e| (e, written))?);
+            }
         }
         let reuse_dpred = scratch.reuse.dpred.take();
         scratch.dpred = Some(
@@ -1947,10 +1968,13 @@ mod tests {
             _p: &DeviceBuffer<f32>,
             _t: &DeviceBuffer<f32>,
             _r: MseReduction,
-            _out: &mut DeviceBuffer<f32>,
+            out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
-            self.run_into_part(t)
+            self.run_into_part(t)?;
+            // 確保版（`0.5`）と同じ値を書き、予備バッファ経由でも loss を読めるようにする。
+            *out = buf(&[], 0.5);
+            Ok(())
         }
         fn mse_loss_backward_device_into_tracked(
             &self,
@@ -2486,8 +2510,8 @@ mod tests {
         run(&tape2, &mut store2, &ACTS, &cfg(0.0)).unwrap();
         // 初回は能力判定の `_into` が世代切れ（確定せず）、2 step 目も再利用に失敗して確保版へ進む。
         assert_eq!(count(&c2.forward), 6);
-        // loss の確保版は 2 step 分 + 初回に確保する予備 1 回（#4363 §12）。
-        assert_eq!(count(&c2.mse), 3);
+        // loss の確保版は 2 step 分。予備はスカラー確保だけで loss forward を走らせない（#4363）。
+        assert_eq!(count(&c2.mse), 2);
         assert_eq!(count(&c2.into_ok), 0);
         store2.check_not_poisoned().unwrap();
         assert_eq!(store2.step_count, 2);
@@ -2927,18 +2951,44 @@ mod tests {
         assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
     }
 
+    /// MSE で capture 可能（部品の能力確定・再生成功）にしてから CE へ切り替えても、CE は capture を
+    /// 試さない（`loss_kind == Mse` の条件を外すと `cap_calls` が増える。#4363 codex P2）。
     #[test]
     fn ce_never_tries_capture_even_when_replay_is_available() {
         let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        // 1 step 目でウォームアップ（能力確定）、2〜3 step 目は再生される。
+        run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
         c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
+        run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.cap_calls), 2, "MSE は capture を試す");
         let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
         let y = class_targets(&tape, &store, D_OUT).unwrap();
         for _ in 0..3 {
             run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0)).unwrap();
         }
-        assert_eq!(count(&c.cap_calls), 0);
-        assert_eq!((count(&c.ce), count(&c.ce_bwd), count(&c.sgd)), (2, 1, 3));
-        assert_eq!(count(&c.mse), 0);
+        assert_eq!(count(&c.cap_calls), 2, "CE は capture を試さない");
+    }
+
+    /// capture 試行が launch 前に衝突で終わっても世代を進めたままにせず、直前の loss が読める（#4363 codex P1）。
+    #[test]
+    fn capture_conflict_before_launch_keeps_previous_loss_readable() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (x, y) = io(&tape, &store);
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        let loss = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        let before = store.read_train_step_loss(&tape, &loss).unwrap();
+        let steps = store.step_count;
+        c.cap_mode.store(CAP_BUSY_ALWAYS, Ordering::SeqCst);
+        let r = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0));
+        assert!(
+            matches!(r, Err(BackendError::DeviceContextCaptureInProgress { .. })),
+            "{r:?}"
+        );
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.step_count, steps);
+        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
     }
 
     #[test]
