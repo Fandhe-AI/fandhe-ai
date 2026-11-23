@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
+use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::compat::{
     Callback, EarlyStopping, FitConfig, FitWeights, FunctionalBuilder, History, LambdaCallback,
     Loss, Metrics, Monitor, MonitorMode, Optimizer, Sequential, TrainStepFn, TrainStepOptimizer,
@@ -32,18 +33,10 @@ fn test_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 決定的シード付きの入力生成（`.claude/rules/coding-rust.md`・AGENTS.md §4。
+/// `compat_sequential_callbacks.rs` と同じ `Xorshift64Star` を使う）。
 fn fill(seed: u64, n: usize) -> Vec<f32> {
-    let mut state = seed;
-    (0..n)
-        .map(|_| {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            ((z >> 11) as f64 / (1u64 << 53) as f64) as f32 - 0.5
-        })
-        .collect()
+    Xorshift64Star::new(seed).fill_vec(n)
 }
 
 fn reg_data() -> (Tensor<f32>, Tensor<f32>) {
@@ -145,8 +138,9 @@ fn five_entry_points_agree_on_stopped_epoch() {
     let _g = test_lock();
     let epochs = 10;
     let cfg = || FitConfig::new(epochs, 4);
-    let (x, y) = reg_data();
     let cb = || [Callback::EarlyStopping(stopper(2))];
+    // 決定記録 §7.4: 入力・モデル・callback を経路ごとに独立に用意する。
+    let (x, y) = reg_data();
 
     let base = model(0.1, Loss::Mse)
         .fit_with_callbacks(&x, &y, cfg(), None, &mut cb())
@@ -155,11 +149,13 @@ fn five_entry_points_agree_on_stopped_epoch() {
     assert_eq!(base, Some(2));
     assert!(base.unwrap() < epochs - 1);
 
+    let (x, y) = reg_data();
     let metrics = model(0.1, Loss::Mse)
         .fit_with_metrics(&x, &y, cfg(), None, &mut cb(), &[])
         .unwrap();
     assert_eq!(metrics.stopped_epoch, base, "fit_with_metrics");
 
+    let (x, y) = reg_data();
     let prefetch = model(0.1, Loss::Mse)
         .fit_with_prefetch(
             &x,
@@ -174,11 +170,13 @@ fn five_entry_points_agree_on_stopped_epoch() {
     assert_eq!(prefetch.stopped_epoch, base, "fit_with_prefetch");
 
     let mut hook: Box<TrainStepFn<'_, f32>> = Box::new(default_step_hook);
+    let (x, y) = reg_data();
     let step = model(0.1, Loss::Mse)
         .fit_with_train_step(&x, &y, cfg(), None, &mut cb(), &[], &mut *hook)
         .unwrap();
     assert_eq!(step.stopped_epoch, base, "fit_with_train_step");
 
+    let (x, y) = reg_data();
     let weights = model(0.1, Loss::Mse)
         .fit_with_weights(&x, &y, cfg(), &FitWeights::new(), None, &mut cb(), &[])
         .unwrap();
@@ -186,6 +184,7 @@ fn five_entry_points_agree_on_stopped_epoch() {
 
     // 全要素 1.0 の sample_weight で重み付き経路（is_non_default）へ実際に入る。
     let sw = vec![1.0f32; N];
+    let (x, y) = reg_data();
     let weighted = model(0.1, Loss::Mse)
         .fit_with_weights(
             &x,
