@@ -1989,12 +1989,9 @@ fn facade_sources_reference_onnx_interop_only_in_interop_module() {
     );
 }
 
-/// `scan_unapproved_onnx_pub_items` 用。`pos`（`pub` の位置）が、波括弧深さ 1 の
-/// `impl <ヘッダ> { ... }` ブロックの直下にあるとき、そのヘッダ（空白除去済み）を返す。
-/// 入れ子（モジュール内・関数内）・impl 外は `None`（イシュー #4355・決定記録 §11.3 の
-/// 「`OnnxModel` の inherent impl の中だけで許可」を機構的に判定するための補助）。
-/// 呼び出し側は完全一致（`implOnnxModel`）を要求するため、ジェネリクス付き・
-/// trait impl（`for` を含む）・別型のヘッダはすべて拒否側に倒れる。
+/// 先頭の外部属性 `#[...]`（ネストした `[`／`]` を含む）を読み飛ばした残りを返す。
+/// `enclosing_top_level_impl_header` が `{` 直前のヘッダ文字列（空白除去済み）から
+/// `#[cfg(..)] impl OnnxModel` の属性部分を除くために使う。
 fn strip_leading_outer_attrs(header: &str) -> String {
     let mut rest = header;
     while let Some(after) = rest.strip_prefix("#[") {
@@ -2021,6 +2018,12 @@ fn strip_leading_outer_attrs(header: &str) -> String {
     rest.to_string()
 }
 
+/// `scan_unapproved_onnx_pub_items` 用。`pos`（`pub` の位置）が、波括弧深さ 1 の
+/// `impl <ヘッダ> { ... }` ブロックの直下にあるとき、そのヘッダ（空白除去済み）を返す。
+/// 入れ子（モジュール内・関数内）・impl 外は `None`（イシュー #4355・決定記録 §11.3 の
+/// 「`OnnxModel` の inherent impl の中だけで許可」を機構的に判定するための補助）。
+/// 呼び出し側は完全一致（`implOnnxModel`。同一モジュールを指す `implself::OnnxModel` も同値として正規化）を要求するため、ジェネリクス付き・
+/// trait impl（`for` を含む）・別型のヘッダはすべて拒否側に倒れる。
 fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut boundary = 0usize;
@@ -2062,7 +2065,8 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
                     .collect();
                 let header = strip_leading_outer_attrs(&raw);
                 stack.push(if header.starts_with("impl") {
-                    Some(header)
+                    // `impl self::T` は同一モジュールの `impl T` と同じ型を指すため正規化する。
+                    Some(header.replacen("implself::", "impl", 1))
                 } else {
                     None
                 });
@@ -2089,7 +2093,9 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
 /// `interop::onnx::{OnnxModel, OnnxValue, OnnxError, OnnxExportOptions}`
 /// と `OnnxModel::{from_bytes, from_path, run, to_bytes, to_path,
 /// from_sequential, from_path_with_limits}` と `OnnxExternalDataLimits` の
-/// 12 件のみ（イシュー #2017・#2018・#2037・#2360）。
+/// ほか autograd 承認形（#3842）を含む `ALLOWED_PUB_ITEMS` 20 件と、`OnnxModel` の
+/// inherent impl 直下に限る `input_names`／`output_names`（#4355）の計 22 件のみ
+/// （イシュー #2017・#2018・#2037・#2360・#3842・#4355）。
 ///
 /// `interop_module_exposes_only_approved_onnx_surface` の従来実装は
 /// 期待する 6 文字列が「存在すること」の contains 検査のみで、
@@ -2395,6 +2401,20 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "外部属性付き OnnxModel inherent impl でオフェンスが検出された: {offenses:?}"
+    );
+    // `impl self::OnnxModel` も同じ型を指すため承認形として扱う。
+    let self_qualified = "impl self::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    let offenses = scan_unapproved_onnx_pub_items(self_qualified);
+    assert!(
+        offenses.is_empty(),
+        "impl self::OnnxModel でオフェンスが検出された: {offenses:?}"
+    );
+    // `self::` 付きでも別型は拒否側に倒れる。
+    let self_other =
+        "impl self::Other {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    assert!(
+        !scan_unapproved_onnx_pub_items(self_other).is_empty(),
+        "impl self::Other の同名公開が検出されなかった"
     );
     // 波括弧を含む外部属性（`#[doc = stringify!({ example })]`）も承認形として扱う。
     let braced = "#[doc = stringify!({ example })]\nimpl OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
