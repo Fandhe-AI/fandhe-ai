@@ -36,10 +36,28 @@ impl Utf8Dir {
                 owned: false,
             };
         }
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("st-path-utf8-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("UTF-8 フォールバックディレクトリを作成できない");
+        // 既存パスを再利用・削除しない。`create_dir` で排他作成し、衝突したら別候補名を試す。
+        // 作成に成功したディレクトリだけを `owned` として Drop で削除する。
+        let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&parent).expect("フォールバックの親ディレクトリを作成できない");
+        let pid = std::process::id();
+        let mut created = None;
+        for seq in 0..64u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = parent.join(format!("st-path-utf8-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("UTF-8 フォールバックディレクトリを作成できない: {e}"),
+            }
+        }
+        let root = created.expect("一意なフォールバックディレクトリ名を確保できない");
         assert!(root.to_str().is_some(), "フォールバックも UTF-8 で表せない");
         Self { root, owned: true }
     }
