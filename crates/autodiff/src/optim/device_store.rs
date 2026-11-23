@@ -556,6 +556,9 @@ pub struct DeviceParamStore {
     train_chain_grad: Option<DeviceBuffer<f32>>,
     /// 直近のチェーン step の loss スカラー（デバイス常駐）。
     train_chain_loss: Option<DeviceBuffer<f32>>,
+    /// 次 step の loss forward の書き込み先（前々 step の loss バッファ）。公開済みの
+    /// `train_chain_loss` を書き込み前の失敗で壊さないための二重化（#4363・§9）。
+    train_chain_loss_spare: Option<DeviceBuffer<f32>>,
     /// 直近のチェーン step の世代（`TrainStepLoss` の鮮度検査の基準）。
     train_chain_generation: u64,
     /// 直近の step が Tape 経路へのフォールバックで確定した loss（ホスト `f32`。イシュー #3254）。
@@ -1361,6 +1364,7 @@ impl DeviceParamStore {
             next_pending_generation: 0,
             train_chain_grad: None,
             train_chain_loss: None,
+            train_chain_loss_spare: None,
             train_chain_generation: 0,
             train_chain_host_loss: None,
             train_chain_hold: Vec::new(),

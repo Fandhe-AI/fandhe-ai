@@ -217,9 +217,10 @@ struct ChainScratch {
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
-    /// loss 部品が捨てた前 step の loss バッファ（`hold` とは別に持ち、書き込み前の失敗では
-    /// 取り戻して直前の loss を保全する。それ以外では `hold` へ合流する）。
-    retired_loss: Vec<DeviceBuffer<f32>>,
+    /// 公開済みの前 step の loss バッファ。encode 中は一切書き込まない（新しい loss は
+    /// `reuse.loss`＝予備バッファへ書く）。書き込み前の失敗ではこれを返して直前の loss と
+    /// 世代を保全し、成功時は予備バッファへ降格する（#4363・§9 のストア不変契約）。
+    prior_loss: Option<DeviceBuffer<f32>>,
     reuse: ReuseQueues,
     /// 部品ごとの `_into` 対応状況（encode 中に更新し、呼び出し側が store へ書き戻す）。
     caps: TrainChainCaps,
@@ -248,15 +249,15 @@ impl ChainScratch {
         }
     }
 
-    /// 書き込み前の失敗で、前 step の loss バッファを（まだ上書きされていなければ）取り戻す。
-    /// 未消費のまま残った分、または loss 部品が `Unsupported` で退避した分が対象（#4363・§9）。
+    /// 書き込み前の失敗で、前 step の loss バッファを取り戻す。loss の forward は予備バッファへ
+    /// 書くため、`_into_tracked` が成功した後の backward 失敗でも上書きされていない（#4363・§9）。
     fn take_prior_loss(&mut self) -> Option<DeviceBuffer<f32>> {
-        self.reuse.loss.take().or_else(|| self.retired_loss.pop())
+        self.prior_loss.take()
     }
 
     /// 未消費の再利用バッファを `hold` へ移す。
     fn drain_reuse_into_hold(&mut self) {
-        self.hold.append(&mut self.retired_loss);
+        self.hold.extend(self.prior_loss.take());
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
         self.hold.extend(r.dpred);
@@ -546,12 +547,17 @@ impl DeviceParamStore {
         };
 
         let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
-        let reuse_loss = self.train_chain_loss.take();
+        // 公開済みの loss は encode 中に触らず `prior_loss` に退避し、新しい loss は予備バッファ
+        // （なければ新規確保）へ書く。成功時に入れ替えるので、勾配書き込み前の失敗でも直前の
+        // `TrainStepLoss` は読める（#4363 codex P1・§9）。
+        let prior_loss = self.train_chain_loss.take();
+        let spare_loss = self.train_chain_loss_spare.take();
         let prev_generation = self.train_chain_generation;
-        if reuse_loss.is_some() {
+        if prior_loss.is_some() {
             self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         }
-        let mut scratch = ChainScratch::with_reuse(reuse_bufs, reuse_loss, self.train_chain_caps);
+        let mut scratch = ChainScratch::with_reuse(reuse_bufs, spare_loss, self.train_chain_caps);
+        scratch.prior_loss = prior_loss;
         let encoded = self.encode_train_chain(
             ops,
             (x, y),
@@ -593,8 +599,10 @@ impl DeviceParamStore {
             }
             return Err(e);
         }
+        let demoted_loss = scratch.prior_loss.take();
         let (loss_opt, bufs, mut hold) = scratch.finish(key);
         let Some(loss) = loss_opt else {
+            hold.extend(demoted_loss);
             hold.extend(bufs.into_vec());
             self.train_chain_hold = hold;
             self.poisoned.store(true, Ordering::SeqCst);
@@ -623,6 +631,7 @@ impl DeviceParamStore {
             // `step()` と同じ: capture 競合は params 未変更の一過性エラーで poison しない。
             // encode 済みの GPU 処理が実行中でありうるため、中間バッファ・loss は解放せず退避する。
             hold.push(loss);
+            hold.extend(demoted_loss);
             hold.extend(bufs.into_vec());
             self.train_chain_hold = std::mem::take(&mut hold);
             if !matches!(e, BackendError::DeviceContextCaptureInProgress { .. }) {
@@ -637,6 +646,7 @@ impl DeviceParamStore {
         self.sgd_used = true;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
         self.train_chain_loss = Some(loss);
+        self.train_chain_loss_spare = demoted_loss;
         self.train_chain_host_loss = None;
         // 成功した step のバッファを次 step の再利用元として保持する。再利用できず捨てた分だけを
         // hold へ残す（解放は backend 側で deferred のため同期しない）。
@@ -1197,7 +1207,7 @@ impl DeviceParamStore {
                 loss_part,
                 &mut scratch.caps,
                 reuse_loss,
-                &mut scratch.retired_loss,
+                &mut scratch.hold,
                 &mut |o| match loss_kind {
                     ChainLoss::Mse => {
                         ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
@@ -1422,10 +1432,11 @@ pub fn upload_class_targets(
             },
         ));
     }
-    crate::var::check_class_targets_in_range(targets, num_classes)?;
+    // 取り出しは 1 回だけ行い、範囲検証・E5 判定・符号化で使い回す（確保とコピーの二重化を避ける）。
+    let values = crate::eval::dense_vec_i32(targets);
+    crate::var::check_class_targets_in_range(&values, num_classes)?;
     // f32 で厳密に表せる整数の上限（2^24）。範囲検証済みなので `t >= 0`。
     const F32_EXACT_MAX: i64 = 1 << 24;
-    let values = crate::eval::dense_vec_i32(targets);
     if let Some(t) = values.iter().find(|&&t| i64::from(t) > F32_EXACT_MAX) {
         return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
             "upload_class_targets: class index {t} exceeds 2^24 and cannot be encoded exactly \
@@ -1570,6 +1581,10 @@ mod tests {
         SyncFails,
         /// CrossEntropy forward が `Unsupported`（どの書き込みよりも前。#4363）。
         CeUnsupported,
+        /// CrossEntropy forward は成功し、backward が `Unsupported`（勾配書き込み前。#4363 P1）。
+        CeBwdUnsupported,
+        /// CrossEntropy forward は成功し、backward が capture 衝突（勾配書き込み前。#4363 P1）。
+        CeBwdBusy,
     }
 
     struct Rec {
@@ -1604,6 +1619,16 @@ mod tests {
 
     impl Rec {
         /// 全 `_into` 部品の共通挙動（呼び出し回数を数え、設定に応じて成功・`Unsupported`・世代切れ）。
+        fn ce_bwd_fault(&self) -> Result<(), BackendError> {
+            match self.fault {
+                Fault::CeBwdUnsupported => Err(BackendError::Unsupported("mock ce bwd".into())),
+                Fault::CeBwdBusy => {
+                    Err(BackendError::DeviceContextCaptureInProgress { ordinal: 0 })
+                }
+                _ => Ok(()),
+            }
+        }
+
         fn run_into_part(&self, t: &DispatchFailureCell) -> Result<(), BackendError> {
             self.c.into_calls.fetch_add(1, Ordering::SeqCst);
             if !self.into_supported {
@@ -1808,6 +1833,7 @@ mod tests {
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.ce_bwd.fetch_add(1, Ordering::SeqCst);
             self.note(t);
+            self.ce_bwd_fault()?;
             Ok(buf(l.shape(), 1.0))
         }
         fn cross_entropy_loss_device_into_tracked(
@@ -1827,6 +1853,7 @@ mod tests {
             _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
+            self.ce_bwd_fault()?;
             self.run_into_part(t)
         }
         fn gemm_fp32_strict_into_device_tracked(
@@ -2349,6 +2376,8 @@ mod tests {
         assert_eq!(count(&c.forward), 3);
         // 能力判定は部品ごとに 1 回（MSE チェーンが使う 5 部品。CE の 2 部品は #4363 で別番号）。
         assert_eq!(count(&c.into_ok), 5);
+        // 2 step 目: loss は公開用と予備の二重化（#4363 §9）のため、予備側を 1 回だけ確保する。
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
         let (fwd, mse, bwd, lhs, mask) = (
             count(&c.forward),
             count(&c.mse),
@@ -2372,8 +2401,8 @@ mod tests {
         assert_eq!(count(&c.download), down);
         assert_eq!(count(&c.into_ok), into_before + 2 * INTO_PARTS_PER_STEP);
         // dW・SGD は従来どおり step ごとに 1 セット。L1 の d_input は計算しない（#3245）。
-        assert_eq!(count(&c.dw), 9);
-        assert_eq!(count(&c.sgd), 3);
+        assert_eq!(count(&c.dw), 12);
+        assert_eq!(count(&c.sgd), 4);
         // 古いハンドルは世代検査が拒否し、最新は読める。
         assert!(store.read_train_step_loss(&tape, &l1).is_err());
         let l4 = run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.9)).unwrap();
@@ -2882,7 +2911,7 @@ mod tests {
             run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0)).unwrap();
         }
         assert_eq!(count(&c.cap_calls), 0);
-        assert_eq!((count(&c.ce), count(&c.ce_bwd), count(&c.sgd)), (1, 1, 3));
+        assert_eq!((count(&c.ce), count(&c.ce_bwd), count(&c.sgd)), (2, 1, 3));
         assert_eq!(count(&c.mse), 0);
     }
 
@@ -2899,6 +2928,34 @@ mod tests {
         assert!(!store.poisoned.load(Ordering::SeqCst));
         assert_eq!(store.step_count, steps_before);
         assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
+    }
+
+    /// forward の `_into` が前回 loss の再利用バッファへ書いた後で backward が書き込み前に失敗しても、
+    /// 公開済みの前回 loss は読めたまま（ストア不変。#4363 codex P1・§9）。
+    fn ce_bwd_failure_after_forward_keeps_previous_loss_readable(fault: Fault) {
+        let (tape, mut store, _c) = setup_with(fault, true, false);
+        // MSE を 2 回成功させ、予備バッファ（前々 step の loss）を `_into` の書き込み先として用意する。
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let loss = run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let before = store.read_train_step_loss(&tape, &loss).unwrap();
+        let steps_before = store.step_count;
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = class_targets(&tape, &store, D_OUT).unwrap();
+        let r = run_ce_with(&tape, &mut store, &x, &y, &cfg(0.0));
+        assert!(r.is_err(), "{r:?}");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.step_count, steps_before);
+        assert_eq!(store.read_train_step_loss(&tape, &loss).unwrap(), before);
+    }
+
+    #[test]
+    fn ce_bwd_unsupported_after_forward_keeps_previous_loss_readable() {
+        ce_bwd_failure_after_forward_keeps_previous_loss_readable(Fault::CeBwdUnsupported);
+    }
+
+    #[test]
+    fn ce_bwd_capture_busy_after_forward_keeps_previous_loss_readable() {
+        ce_bwd_failure_after_forward_keeps_previous_loss_readable(Fault::CeBwdBusy);
     }
 
     #[test]
