@@ -364,7 +364,7 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// さらに次はレビューで担保する（#4356。検出機構は増やさない）:
 /// - `fandhe_ai_autodiff::Tape` のパス・`use fandhe_ai_autodiff::Tape;` の途中に空白・改行を含む形。
 ///   rustfmt が 1 行・空白なしへ直すため、`cargo fmt --check` を通ったソースには現れない。
-/// - const ジェネリックの既定値などシグネチャ中の波括弧（`<const N: usize = { 1 }>`）。シグネチャは
+/// - const ジェネリック実引数などシグネチャ中の（丸括弧・角括弧の外の）波括弧（`Marker<{ 1 }, ..>`）。シグネチャは
 ///   丸括弧・角括弧の外の最初の `{`／`;` で打ち切るため、その波括弧より後ろは見ない。
 ///
 /// **契約（過検出しうる形。fail-closed）**: 別モジュール・関数内の `use fandhe_ai_autodiff::Tape;` は
@@ -565,7 +565,7 @@ fn raw_autodiff_tape_signature_scanner_follows_its_contract() {
         "pub fn f(v: &fandhe_ai_autodiff :: Tape) {}",
         "use fandhe_ai_autodiff\n    ::Tape;\npub fn f(v: &Tape) {}",
         // 契約上の対象外: const ジェネリックの波括弧でシグネチャが打ち切られる。
-        "pub fn f<const N: usize = { 1 }>(v: &fandhe_ai_autodiff::Tape) {}",
+        "pub type Raw = Marker<{ 1 }, fandhe_ai_autodiff::Tape>;",
     ];
     for src in non_leaks {
         assert!(

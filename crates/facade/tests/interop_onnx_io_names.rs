@@ -243,8 +243,9 @@ fn t8_empty_graph_outputs_behavior_is_fixed() {
 
 /// initializer の上書き feed 契約（#4356。`OnnxModel::run`・`input_names` の doc を裏付ける）。
 /// opset_import を持つモデルで、IR 3・4・8 の各々について `w` をグラフ入力に宣言する形としない形の
-/// 両方を検証する（IR 以外の差は initializer 宣言の有無だけ）。IR 3 で未宣言の形は ONNX 仕様上は
-/// 非推奨だが、上書きは仕様ではなく fandhe-ai の実行時契約として IR に依らず同じ挙動とする。
+/// 両方を検証する（IR 以外の差は initializer 宣言の有無だけ）。IR 3 で未宣言の形は IR 3 の
+/// 要件（initializer はグラフ入力にも宣言する）を満たさないモデルを意図的に作るもので、fandhe-ai がこれを
+/// 受理し、IR に依らず同じ上書き契約を適用することを確認する（上書きは仕様ではなく fandhe-ai の実行時契約）。
 /// `ValueInfoProto` は名前のみ保持する（型・形状は proto 未対応）ため入出力の型・形状は付けない。いずれも必須は `x` のみ、
 /// `w` を feed すればその `run` の間だけ置き換わり、次の `run` では元の値に戻る。未知の名前は `UnknownFeed`。
 #[test]

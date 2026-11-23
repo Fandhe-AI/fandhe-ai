@@ -282,7 +282,7 @@ fn save_into_missing_parent_errors_like_existing() {
 /// 非 UTF-8 のファイル名でも往復できる（入口が `to_string_lossy` 等でパスを文字列化すると、
 /// 別名のファイルへ書いて読み戻せなくなる回帰を検出する）。
 ///
-/// Apple の OS に限らず、非 UTF-8 名を拒むファイルシステム（`EILSEQ`・`EINVAL`・`InvalidFilename`）では
+/// Apple の OS に限らず、非 UTF-8 名を拒むファイルシステム（`EILSEQ`・`EINVAL`。`raw_os_error()` で照合する）では
 /// 入口の不具合ではなくテスト前提が成り立たない。そこで本検査の前に、使う名前と同じバイト列を含むプローブを
 /// 標準ライブラリだけで作り、**名前が明示的に拒否されたときに限り**理由を出力して skip する。
 /// プローブが作れたなら以後の API の失敗はすべて従来どおり失敗扱いにする（権限・容量などの別原因は panic）。
@@ -290,7 +290,6 @@ fn save_into_missing_parent_errors_like_existing() {
 #[test]
 fn non_utf8_file_name_roundtrips() {
     use std::ffi::OsStr;
-    use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
 
     let dir = TempDirGuard::new("st-non-utf8");
@@ -309,10 +308,11 @@ fn non_utf8_file_name_roundtrips() {
                 let ascii = dir.path().join("ascii-probe.tmp");
                 std::fs::File::create_new(&ascii).expect("ASCII 名も作れない（環境の問題）");
                 std::fs::remove_file(&ascii).expect("ASCII プローブを削除できない");
+                // `ErrorKind::InvalidFilename` は stable 未安定のため使わず、errno で照合する。
                 let rejected_name = matches!(
-                    e.kind(),
-                    ErrorKind::InvalidFilename | ErrorKind::InvalidInput
-                ) || e.raw_os_error() == Some(libc::EILSEQ);
+                    e.raw_os_error(),
+                    Some(code) if code == libc::EILSEQ || code == libc::EINVAL
+                );
                 assert!(
                     rejected_name,
                     "非 UTF-8 名の拒否以外の理由で作成に失敗: {e}"
