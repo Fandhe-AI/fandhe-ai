@@ -1512,71 +1512,125 @@ fn cpu_req2_judge_path_runs_for_mse_and_ce() {
 
 // ---- 実機（#4369）。`#[ignore]`。CUDA／Metal のコンテキストは #3251 のテストと共有のため同じ lock を使う ----
 
+/// 構成ごとの比較を実行し、厳密判定（`Judge::Bits`）の失敗を集めて最後にまとめて panic する。
+/// 最初の bit 不一致で打ち切ると後続構成の実測が得られないため、各構成の出力を先に全部出してから失敗させる
+/// （判定は緩めない。1 件でも外れれば試験は失敗）。
+#[cfg(any(unix, target_os = "macos"))]
+fn run_cases(cases: Vec<(String, Box<dyn FnOnce()>)>) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "判定に外れた構成: {failed:?}");
+}
+
 /// 実機共通の本体（CUDA・Metal の両方が呼ぶ）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_suite(device: Device) {
     // MSE × Adam／AdamW × weight_decay 0／>0。実機は未測定のため、bit 不一致件数と REQ-2 統一複合判定の
     // 結果の両方を記録する（`Judge::Bits`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
     // 実測値を記録したうえで `Judge::Bits`（厳密判定）へ固定する。許容誤差定数は変えない。
+    let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
+    let mut add =
+        |name: String, dims: Vec<usize>, batch: usize, opts: Vec<ResidentChainOptimizer>| {
+            cases.push((
+                name,
+                Box::new(move || {
+                    compare_chain_with_tape_adam(device, Judge::Bits, &dims, batch, &opts)
+                }),
+            ));
+        };
     for decoupled in [false, true] {
         for wd in [0.0f32, 1e-2] {
-            compare_chain_with_tape_adam(
-                device,
-                Judge::Bits,
-                &[784, 256, 10],
+            add(
+                format!("mse decoupled={decoupled} wd={wd} 784-256-10"),
+                vec![784, 256, 10],
                 64,
-                &constant_lr(decoupled, 1e-2, wd, 4),
+                constant_lr(decoupled, 1e-2, wd, 4),
             );
-            compare_chain_with_tape_adam(
-                device,
-                Judge::Bits,
-                &[784, 128, 64, 10],
+            add(
+                format!("mse decoupled={decoupled} wd={wd} 784-128-64-10"),
+                vec![784, 128, 64, 10],
                 64,
-                &constant_lr(decoupled, 5e-3, wd, 3),
+                constant_lr(decoupled, 5e-3, wd, 3),
             );
         }
         // 端数形状（batch 1・奇数幅）。
-        compare_chain_with_tape_adam(
-            device,
-            Judge::Bits,
-            &[7, 13, 5],
+        add(
+            format!("mse decoupled={decoupled} 7-13-5"),
+            vec![7, 13, 5],
             1,
-            &constant_lr(decoupled, 1e-2, 1e-2, 3),
+            constant_lr(decoupled, 1e-2, 1e-2, 3),
         );
         // epoch ごとの lr 変更。
-        let opts: Vec<_> = [1e-2f32, 1e-2, 5e-3, 5e-3, 1e-3]
-            .iter()
-            .map(|&lr| adam_opt(decoupled, lr, 1e-2))
-            .collect();
-        compare_chain_with_tape_adam(device, Judge::Bits, &[32, 16, 4], 8, &opts);
+        add(
+            format!("mse decoupled={decoupled} per-epoch-lr"),
+            vec![32, 16, 4],
+            8,
+            per_epoch_lr(decoupled),
+        );
     }
+    run_cases(cases);
     // 状態の書き出し → 取り込みの持ち越し。
     carry_over_adam_bit_exact(device);
 }
 
+/// epoch ごとに lr を変える構成（実機の MSE・CE 共通）。
+#[cfg(any(unix, target_os = "macos"))]
+fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
+    [1e-2f32, 1e-2, 5e-3, 5e-3, 1e-3]
+        .iter()
+        .map(|&lr| adam_opt(decoupled, lr, 1e-2))
+        .collect()
+}
+
 /// 実機共通の CE 本体。未実測のため既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
-/// 先に出力する。bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
+/// 先に出力する。決定記録 #4369 節の 3 層構成（784-128-64-10）と epoch ごとの学習率変更も MSE と同様に検査する。
+/// bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
 /// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {
+    let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
+    let mut add = |name: String,
+                   dims: Vec<usize>,
+                   batch: usize,
+                   opts: Vec<ResidentChainOptimizer>| {
+        cases.push((
+            name,
+            Box::new(move || compare_ce_chain_with_tape(device, Judge::Bits, &dims, batch, &opts)),
+        ));
+    };
     for decoupled in [false, true] {
         for wd in [0.0f32, 1e-2] {
-            compare_ce_chain_with_tape(
-                device,
-                Judge::Bits,
-                &[784, 256, 10],
+            add(
+                format!("ce decoupled={decoupled} wd={wd} 784-256-10"),
+                vec![784, 256, 10],
                 64,
-                &constant_lr(decoupled, 1e-2, wd, 4),
+                constant_lr(decoupled, 1e-2, wd, 4),
+            );
+            add(
+                format!("ce decoupled={decoupled} wd={wd} 784-128-64-10"),
+                vec![784, 128, 64, 10],
+                64,
+                constant_lr(decoupled, 5e-3, wd, 3),
             );
         }
-        compare_ce_chain_with_tape(
-            device,
-            Judge::Bits,
-            &[7, 13, 5],
+        add(
+            format!("ce decoupled={decoupled} 7-13-5"),
+            vec![7, 13, 5],
             1,
-            &constant_lr(decoupled, 1e-2, 1e-2, 3),
+            constant_lr(decoupled, 1e-2, 1e-2, 3),
+        );
+        add(
+            format!("ce decoupled={decoupled} per-epoch-lr"),
+            vec![32, 16, 4],
+            8,
+            per_epoch_lr(decoupled),
         );
     }
+    run_cases(cases);
 }
 
 /// CUDA 実機。既定設定（`set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない）。
