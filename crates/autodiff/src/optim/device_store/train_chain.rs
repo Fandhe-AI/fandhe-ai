@@ -3818,4 +3818,300 @@ mod tests {
         assert_eq!(count(&c.forward), 0);
         store.check_not_poisoned().unwrap();
     }
+
+    // ---- イシュー #4369: Adam 系の転送・同期回数（`docs/compat-gpu-fit-entry-decision.md` §12） ----
+    //
+    // §12 の上限（P = パラメータ配列数、S = 2P = Adam 系の状態配列数）を、mock の計数 ops で確かめる。
+    // 「ホスト待ち」は `synchronize_device` + `download`（`MemoryOps::download` は契約上 1 回ごとに
+    // 同期点。mock の `download` は `sync` を加算しないため、`sync == 0` だけの検査は空振りになる）。
+
+    /// 転送・待ちの計数（`upload`・`download`・待ち = `sync` + `download`）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Xfer {
+        h2d: usize,
+        d2h: usize,
+        waits: usize,
+    }
+
+    fn xfer(c: &Counters) -> Xfer {
+        Xfer {
+            h2d: count(&c.upload),
+            d2h: count(&c.download),
+            waits: count(&c.sync) + count(&c.download),
+        }
+    }
+
+    fn since(c: &Counters, base: Xfer) -> Xfer {
+        let now = xfer(c);
+        Xfer {
+            h2d: now.h2d - base.h2d,
+            d2h: now.d2h - base.d2h,
+            waits: now.waits - base.waits,
+        }
+    }
+
+    /// 与えたパラメータ列の store（bias なし 1 層など、上限が緩くならない構成の検査用）。
+    fn setup_params(ps: &[Tensor<f32>]) -> (Tape, DeviceParamStore, Arc<Counters>) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: true,
+            into_stale: false,
+        }));
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        (tape, store, c)
+    }
+
+    /// 1 step（x・y の upload → チェーン → 損失の読み出し）の転送・待ちを返す。
+    fn one_step_xfer(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        c: &Counters,
+        opt: &ResidentChainOptimizer,
+        steps_of: &dyn Fn() -> Vec<(usize, Option<usize>, Activation)>,
+        d_out: usize,
+        ce: bool,
+    ) -> (Xfer, Xfer) {
+        let base = xfer(c);
+        let x = store.upload_resident_input(tape, &t(&[M, D_IN])).unwrap();
+        let y = if ce {
+            class_targets(tape, store, d_out).unwrap()
+        } else {
+            store.upload_resident_input(tape, &t(&[M, d_out])).unwrap()
+        };
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let spec = steps_of();
+        let steps: Vec<ChainStep<'_, '_>> = spec
+            .iter()
+            .map(|&(w, b, a)| (&leaves[w], b.map(|i| &leaves[i]), a))
+            .collect();
+        let mode = ChainMode {
+            optimizer: opt,
+            loss_kind: if ce {
+                ChainLoss::CrossEntropy
+            } else {
+                ChainLoss::Mse
+            },
+            optimizer_entry: true,
+        };
+        let mid_base = xfer(c);
+        let loss = store
+            .train_step_device_chain_once(tape, &x, &y, &steps, mode)
+            .unwrap();
+        let chain_only = since(c, mid_base);
+        store.read_train_step_loss(tape, &loss).unwrap();
+        (since(c, base), chain_only)
+    }
+
+    fn mlp_steps() -> Vec<(usize, Option<usize>, Activation)> {
+        ACTS.iter()
+            .enumerate()
+            .map(|(i, a)| (2 * i, Some(2 * i + 1), *a))
+            .collect()
+    }
+
+    /// §12 の学習中の上限（1 step あたり H2D <= 2・D2H <= 1・ホスト待ち <= 1。チェーン区間は 0）を、
+    /// Adam／AdamW × MSE／CE の全組み合わせで等値まで固定する。0 のまま通らないよう、不等式と等値の
+    /// 両方を検査する。
+    #[test]
+    fn adam_training_steps_stay_within_the_section_12_transfer_budget() {
+        for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+            for ce in [false, true] {
+                let (tape, mut store, c) = setup_with(Fault::None, true, false);
+                let epochs_total = Xfer {
+                    h2d: 0,
+                    d2h: 0,
+                    waits: 0,
+                };
+                let mut sum = epochs_total;
+                // E = 2・B_t = 3 の合計（x・y の upload は 1 step あたり 2、loss 読み出しは 1）。
+                for _ in 0..6 {
+                    let (step, chain) =
+                        one_step_xfer(&tape, &mut store, &c, &opt, &mlp_steps, D_OUT, ce);
+                    assert_eq!(
+                        chain,
+                        Xfer {
+                            h2d: 0,
+                            d2h: 0,
+                            waits: 0
+                        },
+                        "チェーン区間は転送・待ち 0"
+                    );
+                    assert!(
+                        step.h2d <= 2 && step.d2h <= 1 && step.waits <= 1,
+                        "{step:?}"
+                    );
+                    assert_eq!(
+                        step,
+                        Xfer {
+                            h2d: 2,
+                            d2h: 1,
+                            waits: 1
+                        },
+                        "ce {ce}"
+                    );
+                    sum.h2d += step.h2d;
+                    sum.d2h += step.d2h;
+                    sum.waits += step.waits;
+                }
+                assert_eq!(
+                    sum,
+                    Xfer {
+                        h2d: 12,
+                        d2h: 6,
+                        waits: 6
+                    }
+                );
+            }
+        }
+    }
+
+    /// 開始時（新規・持ち越し）と終了時の上限（H2D <= P + S・D2H 0 / D2H <= P + S）。`layers` が 3 層 MLP
+    /// （P = 6・S = 12）と bias なし 1 層（P = 1・S = 2。P + S = 3 で上限ちょうど）の両方で検査する。
+    #[test]
+    fn adam_start_and_end_transfers_stay_within_the_section_12_budget() {
+        use crate::optim::resident_train_chain::{export_adam_state, import_adam_state};
+        let one_layer = || vec![(0usize, None, Activation::None)];
+        let mlp_params = vec![
+            t(&[D_IN, D_HID]),
+            t(&[D_HID]),
+            t(&[D_HID, D_HID]),
+            t(&[D_HID]),
+            t(&[D_HID, D_OUT]),
+            t(&[D_OUT]),
+        ];
+        let single = vec![t(&[D_IN, D_OUT])];
+        type StepsFn = dyn Fn() -> Vec<(usize, Option<usize>, Activation)>;
+        let cases: [(&[Tensor<f32>], &StepsFn); 2] =
+            [(&mlp_params, &mlp_steps), (&single, &one_layer)];
+        for (params, steps_of) in cases {
+            for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+                let p = params.len();
+                let s = 2 * p;
+                // 開始（新規）: store の構築は連結 1 回の upload だけで、D2H・待ちは 0。
+                let (tape, mut store, c) = setup_params(params);
+                let after_new = xfer(&c);
+                assert_eq!(
+                    after_new,
+                    Xfer {
+                        h2d: 1,
+                        d2h: 0,
+                        waits: 0
+                    }
+                );
+                assert!(after_new.h2d <= p + s);
+                // 初回 step のモーメント確保は `alloc_zeroed` で、H2D を増やさない。
+                let d_out =
+                    params.last().unwrap().shape()[params.last().unwrap().shape().len() - 1];
+                let (first, _) = one_step_xfer(&tape, &mut store, &c, &opt, steps_of, d_out, false);
+                assert_eq!(first.h2d, 2, "モーメントの確保で H2D は増えない");
+                one_step_xfer(&tape, &mut store, &c, &opt, steps_of, d_out, false);
+                // 終了時: 重みの同期 + 状態の書き出し。
+                let before_end = xfer(&c);
+                store.sync_to_host(&tape).unwrap();
+                let state = export_adam_state(&store, &tape).unwrap().unwrap();
+                let end = since(&c, before_end);
+                assert_eq!(end.h2d, 0);
+                assert!(end.d2h <= p + s, "{end:?} P {p} S {s}");
+                // 現状は重み 1 + m 1 + v 1 の 3 回（待ちも 3 回）。待ち 1 回への縮約は #4376 の担当で、
+                // §12 の上限の定め直しではない。回数が変わったら（減ったら）この等値を更新する。
+                assert_eq!(
+                    end,
+                    Xfer {
+                        h2d: 0,
+                        d2h: 3,
+                        waits: 3
+                    }
+                );
+                // 開始（持ち越し）: 新しい store の構築 + 状態の取り込み。
+                let (tape2, mut store2, c2) = setup_params(params);
+                let base = Xfer {
+                    h2d: 0,
+                    d2h: 0,
+                    waits: 0,
+                };
+                import_adam_state(&mut store2, &tape2, &opt, &state).unwrap();
+                let start = since(&c2, base);
+                assert!(start.h2d <= p + s, "{start:?} P {p} S {s}");
+                assert_eq!(
+                    start,
+                    Xfer {
+                        h2d: 3,
+                        d2h: 0,
+                        waits: 0
+                    }
+                );
+                if p == 1 {
+                    // 上限ちょうど（P + S = 3）。上限が緩くない構成であることを固定する。
+                    assert_eq!(start.h2d, p + s);
+                    assert_eq!(end.d2h, p + s);
+                }
+            }
+        }
+    }
+
+    /// `v` が負で `beta*_pow_t` も不整合な state では、O(1) の `v` の符号エラーが逐次再現より先に返る
+    /// （#4369。処理量の高い検査を最後に置く）。受理される state は従来どおり往復できる。
+    #[test]
+    fn import_reports_the_v_sign_before_replaying_the_beta_powers() {
+        use crate::nn::optim::state_dict::{
+            BETA1_POW_T_KEY, BETA2_POW_T_KEY, FORMAT_VERSION, NUM_SLOTS_KEY, STEP_COUNT_KEY,
+            encode_f64_tensor, encode_u16x4_tensor, marker_key, slot_key,
+        };
+        use crate::optim::resident_train_chain::import_adam_state;
+        let (tape, mut store, _c) = setup(Fault::None);
+        let hp = AdamConfig::default();
+        let layout = store.layout.clone();
+        let build = |step: u64, pow1: f64, pow2: f64, v_val: f32| {
+            let mut st = std::collections::HashMap::new();
+            st.insert(
+                marker_key("adam"),
+                Tensor::new(vec![FORMAT_VERSION], &[1]).unwrap(),
+            );
+            st.insert(
+                STEP_COUNT_KEY.to_string(),
+                encode_u16x4_tensor(step).unwrap(),
+            );
+            st.insert(
+                NUM_SLOTS_KEY.to_string(),
+                encode_u16x4_tensor(layout.len() as u64).unwrap(),
+            );
+            st.insert(
+                BETA1_POW_T_KEY.to_string(),
+                encode_f64_tensor(pow1).unwrap(),
+            );
+            st.insert(
+                BETA2_POW_T_KEY.to_string(),
+                encode_f64_tensor(pow2).unwrap(),
+            );
+            for (i, l) in layout.iter().enumerate() {
+                st.insert(
+                    slot_key(i, "m"),
+                    Tensor::new(vec![0.0f32; l.numel], &l.shape).unwrap(),
+                );
+                st.insert(
+                    slot_key(i, "v"),
+                    Tensor::new(vec![v_val; l.numel], &l.shape).unwrap(),
+                );
+            }
+            st
+        };
+        let opt = ResidentChainOptimizer::Adam(hp);
+        // pow が不整合（step 1 の真値は beta そのもの）かつ v が負。
+        let st = build(1, 0.5, 0.5, -1.0);
+        let err = import_adam_state(&mut store, &tape, &opt, &st).unwrap_err();
+        assert!(format!("{err:?}").contains("negative element"), "{err:?}");
+        // v が正なら pow の不整合で拒否される（順序の逆側。メッセージで区別できる）。
+        let st = build(1, 0.5, 0.5, 1.0);
+        let err = import_adam_state(&mut store, &tape, &opt, &st).unwrap_err();
+        assert!(format!("{err:?}").contains("pow_t"), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert!(store.adam_state.is_none() && store.step_count == 0);
+        // 真値の state は受理される。
+        let st = build(1, f64::from(hp.beta1), f64::from(hp.beta2), 1.0);
+        import_adam_state(&mut store, &tape, &opt, &st).unwrap();
+        assert_eq!(store.step_count, 1);
+    }
 }

@@ -166,25 +166,6 @@ const POW_REPLAY_LIMIT: u64 = 1 << 26;
 /// `1.0` のままで、`pow < 2^-54` の領域の値の違いは再開後の更新を変えない。
 const POW_NEGLIGIBLE: f64 = 1.0 / 18_014_398_509_481_984.0; // 2^-54
 
-/// 復元する `beta*_pow_t`（`restored`）を `step_count` に対して検査し、**確定値**を返す
-/// （[`POW_REPLAY_LIMIT`]・[`POW_NEGLIGIBLE`]）。本体は [`check_beta_pow_t_with_limit`]。
-fn check_beta_pow_t(
-    who: &str,
-    name: &str,
-    beta: f32,
-    step_count: u64,
-    restored: f64,
-) -> Result<f64, AutodiffError> {
-    check_beta_pow_t_with_limit(
-        who,
-        name,
-        beta,
-        step_count,
-        restored,
-        (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
-    )
-}
-
 /// `beta*_pow_t` の整合検査の本体。ホスト `Adam`／`AdamW` と共有する更新（`pow_t *= beta as f64`。
 /// `next_adam_state`）を `1.0` から `step_count` 回までそのまま再現して検査し、受理した場合は store へ
 /// 取り込む**確定値**を返す。`limit = (min_replay, negligible)` はテストから差し替えられる。
@@ -197,9 +178,12 @@ fn check_beta_pow_t(
 ///   （`S_n <= S_1 = beta`）・`restored < from_bits(K)`（[`terminal_k`]。逐次積は `K` を下回らない）
 /// - 続けて逐次再現し、**`step_count` に達する・固定点（`next.to_bits() == cur.to_bits()`）に達する・
 ///   「`min_replay` 回以上 かつ `cur < negligible`」になる**のいずれかで止める。前 2 つで止まったら
-///   **bit 単位の厳密一致**（許容誤差なし）を要求する。再現回数の**上界**は beta だけで決まる
+///   **bit 単位の厳密一致**（許容誤差なし）を要求する。再現回数の**最悪値**は beta の設定が決める
 ///   （`cur < 2^-54` に達するまで。f32 の beta < 1 では最大で約 37.4 * 2^24 ≒ 6.3e8 回。`step_count` が
-///   小さければその回数で止まる）。beta は optimizer の設定（信頼側）で、外部の state は回数を増やせない
+///   小さければその回数で止まる）。入力の `step_count` と `restored` は、この最悪値の範囲内で**実際の
+///   回数を決める**（beta は optimizer の設定〈信頼側〉だが、外部の state が回数を最悪値まで増やしうる。
+///   もっともらしい値〈区間内、または真値より小さい値〉は再現中の単調性による早期拒否に当たらず、最悪値の
+///   回数まで回る。下側の O(1) 拒否は誤差解析が要るため採らない）
 /// - 3 つ目で止まった（`cur` が更新に影響しない領域に入った）場合は、`restored` が固定区間
 ///   `[from_bits(K), p_cut]`（`p_cut` は打ち切り時点の厳密値 `cur`）に入れば受理し、値はそのまま返す。
 ///   区間は `step_count` によらず beta だけで決まる。根拠:
@@ -213,6 +197,7 @@ fn check_beta_pow_t(
 /// ホストの `set_lr` 以外に途中で `beta` を変える経路は無い（`Adam`／`AdamW` の config は `lr` のみ
 /// 可変）。復元先 `optimizer` の `beta` が元の設定と同じであることは呼び出し側の前提（状態形式は
 /// `beta` を持たないため検出できない）。
+#[cfg(test)]
 fn check_beta_pow_t_with_limit(
     who: &str,
     name: &str,
@@ -221,20 +206,69 @@ fn check_beta_pow_t_with_limit(
     restored: f64,
     limit: (u64, f64),
 ) -> Result<f64, AutodiffError> {
-    let (min_replay, negligible) = limit;
+    match pow_precheck(who, name, beta, step_count, restored)? {
+        PowPrecheck::Final(v) => Ok(v),
+        PowPrecheck::Replay => {
+            let rep = replay_pow(f64::from(beta), step_count, limit, restored);
+            judge_pow(who, name, step_count, restored, &rep)
+        }
+    }
+}
+
+/// [`pow_precheck`] の結果。
+enum PowPrecheck {
+    /// 逐次再現なしで確定した値（`step_count == 0`・`beta == ±0.0`）。
+    Final(f64),
+    /// O(1) の拒否を通過した。逐次再現が必要。
+    Replay,
+}
+
+// 逐次再現の呼び出し回数（テスト専用。同一 beta の再現共有を数える。スレッドごと）。
+#[cfg(test)]
+thread_local! {
+    static REPLAY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`replay_pow`] の結果。
+enum PowReplay {
+    /// 逐次積が `restored` を下回った（`cur` はその時点の値）。逐次積は単調非増加なので、
+    /// 厳密一致の `S_n` も打ち切り領域の `p_cut` も `cur` 以下であり、受理される値ではありえない
+    /// （正当な値を拒否しない）。再現を最後まで回さずに拒否する。
+    Above { cur: f64, done: u64 },
+    /// 再現が止まった。`cut` は「更新に影響しない領域で打ち切った」（`restored` は区間判定）。
+    Reached { cur: f64, cut: bool },
+}
+
+fn reject_pow(
+    who: &str,
+    name: &str,
+    step_count: u64,
+    restored: f64,
+    expected: &str,
+) -> AutodiffError {
+    invalid(
+        who,
+        &format!(
+            "{name} is not reachable from the optimizer's beta at step_count {step_count} \
+             ({expected}, got {restored})"
+        ),
+    )
+}
+
+/// 再現の前の O(1) の検査（`step_count == 0`・`beta == ±0.0` の確定と、NaN・負・`beta` 超・`K` 未満の拒否）。
+/// 両 beta に対して先に呼び、明白な不整合のために逐次再現を走らせない（[`import_adam_state`]）。
+fn pow_precheck(
+    who: &str,
+    name: &str,
+    beta: f32,
+    step_count: u64,
+    restored: f64,
+) -> Result<PowPrecheck, AutodiffError> {
     let beta = f64::from(beta);
-    let reject = |expected: &str| {
-        invalid(
-            who,
-            &format!(
-                "{name} is not reachable from the optimizer's beta at step_count {step_count} \
-                 ({expected}, got {restored})"
-            ),
-        )
-    };
+    let reject = |expected: &str| reject_pow(who, name, step_count, restored, expected);
     if step_count == 0 {
         return if restored.to_bits() == 1.0f64.to_bits() {
-            Ok(1.0)
+            Ok(PowPrecheck::Final(1.0))
         } else {
             Err(reject("expected 1"))
         };
@@ -242,11 +276,13 @@ fn check_beta_pow_t_with_limit(
     if beta == 0.0 {
         // `restored == 0.0` は `±0.0` を受理し NaN・非ゼロを拒否する。
         return if restored == 0.0 {
-            Ok(if beta.is_sign_negative() && step_count % 2 == 1 {
-                -0.0
-            } else {
-                0.0
-            })
+            Ok(PowPrecheck::Final(
+                if beta.is_sign_negative() && step_count % 2 == 1 {
+                    -0.0
+                } else {
+                    0.0
+                },
+            ))
         } else {
             Err(reject("expected a zero"))
         };
@@ -255,10 +291,19 @@ fn check_beta_pow_t_with_limit(
     // （`K` は候補 `floor(0.5/(1-b)) + 2` の 3 以内にある。`terminal_k` の証明）。起きても正当な状態を
     // 拒否しない側（下端 0）へ倒す。
     let floor_k = terminal_k(beta).unwrap_or(0.0);
-    // 再現の前の O(1) の拒否（NaN・負・`beta` 超・`K` 未満）。
     if restored.is_nan() || restored.is_sign_negative() || restored > beta || restored < floor_k {
         return Err(reject("outside [terminal value, beta]"));
     }
+    Ok(PowPrecheck::Replay)
+}
+
+/// `1.0` から `pow *= beta`（ホストと同じ f64 の逐次積）を、`step_count` に達する・固定点に達する・
+/// 「`min_replay` 回以上 かつ `cur < negligible`」になる、のいずれかまで回す。`max_restored`（検査する
+/// 復元値のうち最大のもの）が `cur` を上回った時点で [`PowReplay::Above`] を返して止める。
+fn replay_pow(beta: f64, step_count: u64, limit: (u64, f64), max_restored: f64) -> PowReplay {
+    #[cfg(test)]
+    REPLAY_CALLS.with(|c| c.set(c.get() + 1));
+    let (min_replay, negligible) = limit;
     let mut cur = 1.0f64;
     let mut done = 0u64;
     let mut cut = false;
@@ -270,23 +315,119 @@ fn check_beta_pow_t_with_limit(
         }
         cur = next;
         done += 1;
+        if max_restored > cur {
+            return PowReplay::Above { cur, done };
+        }
         if done >= min_replay && cur < negligible {
             cut = done < step_count;
             break;
         }
     }
-    if !cut {
-        return if restored.to_bits() == cur.to_bits() {
-            Ok(restored)
-        } else {
-            Err(reject(&format!("expected {cur}")))
-        };
+    PowReplay::Reached { cur, cut }
+}
+
+/// [`replay_pow`] の結果で `restored` を判定し、受理なら store へ取り込む確定値を返す。
+fn judge_pow(
+    who: &str,
+    name: &str,
+    step_count: u64,
+    restored: f64,
+    rep: &PowReplay,
+) -> Result<f64, AutodiffError> {
+    match *rep {
+        PowReplay::Above { cur, .. } => Err(reject_pow(
+            who,
+            name,
+            step_count,
+            restored,
+            &format!("above the running product {cur:e}"),
+        )),
+        PowReplay::Reached { cur, cut: false } => {
+            if restored.to_bits() == cur.to_bits() {
+                Ok(restored)
+            } else {
+                Err(reject_pow(
+                    who,
+                    name,
+                    step_count,
+                    restored,
+                    &format!("expected {cur}"),
+                ))
+            }
+        }
+        // 更新に影響しない領域。固定区間 `[K, p_cut]` に入れば受理する（値はそのまま）。
+        PowReplay::Reached { cur, cut: true } => {
+            if restored <= cur {
+                Ok(restored)
+            } else {
+                Err(reject_pow(
+                    who,
+                    name,
+                    step_count,
+                    restored,
+                    &format!("above the cut value {cur:e}"),
+                ))
+            }
+        }
     }
-    // 更新に影響しない領域。固定区間 `[K, p_cut]` に入れば受理する（値はそのまま）。
-    if restored <= cur {
-        Ok(restored)
-    } else {
-        Err(reject(&format!("above the cut value {cur:e}")))
+}
+
+/// `beta1_pow_t`・`beta2_pow_t` を `step_count` に対して検査し、確定値 `(beta1_pow_t, beta2_pow_t)` を返す
+/// （[`import_adam_state`] から。本番の打ち切り条件）。次の順で処理量を抑える。
+/// 1. 両 beta の O(1) の拒否（[`pow_precheck`]）を先に適用し、beta2 側の明白な不整合のために beta1 の
+///    逐次再現を走らせない
+/// 2. 2 つの beta の bit が同じなら逐次再現は 1 回にまとめ、同じ再現結果で 2 つの値を判定する
+///    （早期拒否の閾値は 2 値の大きい方）
+/// 3. 再現中の単調性による早期拒否（[`PowReplay::Above`]）
+///
+/// 受理集合は変えない（[`check_beta_pow_t_with_limit`] と同じ）。
+fn check_beta_pow_pair(
+    who: &str,
+    betas: (f32, f32),
+    step_count: u64,
+    restored: (f64, f64),
+    limit: (u64, f64),
+) -> Result<(f64, f64), AutodiffError> {
+    let (name1, name2) = ("beta1_pow_t", "beta2_pow_t");
+    let pre1 = pow_precheck(who, name1, betas.0, step_count, restored.0)?;
+    let pre2 = pow_precheck(who, name2, betas.1, step_count, restored.1)?;
+    match (pre1, pre2) {
+        (PowPrecheck::Final(a), PowPrecheck::Final(b)) => Ok((a, b)),
+        (PowPrecheck::Replay, PowPrecheck::Replay) if betas.0.to_bits() == betas.1.to_bits() => {
+            let rep = replay_pow(
+                f64::from(betas.0),
+                step_count,
+                limit,
+                restored.0.max(restored.1),
+            );
+            // `Above` のとき、拒否メッセージが実際に上回った値を指すよう大きい方から判定する。
+            if restored.0 >= restored.1 {
+                let a = judge_pow(who, name1, step_count, restored.0, &rep)?;
+                let b = judge_pow(who, name2, step_count, restored.1, &rep)?;
+                Ok((a, b))
+            } else {
+                let b = judge_pow(who, name2, step_count, restored.1, &rep)?;
+                let a = judge_pow(who, name1, step_count, restored.0, &rep)?;
+                Ok((a, b))
+            }
+        }
+        (p1, p2) => {
+            let a = match p1 {
+                PowPrecheck::Final(v) => v,
+                PowPrecheck::Replay => {
+                    let rep = replay_pow(f64::from(betas.0), step_count, limit, restored.0);
+                    judge_pow(who, name1, step_count, restored.0, &rep)?
+                }
+            };
+            let b = match p2 {
+                PowPrecheck::Final(v) => v,
+                PowPrecheck::Replay => {
+                    let rep = replay_pow(f64::from(betas.1), step_count, limit, restored.1);
+                    judge_pow(who, name2, step_count, restored.1, &rep)?
+                }
+            };
+            Ok((a, b))
+        }
     }
 }
 
@@ -509,16 +650,17 @@ fn check_state_key_set(
 ///   確認（`decode_state_dict` がキー名を複製する前。拒否メッセージには件数だけを入れ、外部のキー文字列は
 ///   並べない）→ `num_slots`（0 か `layout` 長）と各テンソルの shape を `layout` と突合 →
 ///   `decode_state_dict`（kind・値域・ホスト側の稠密化。大きさは上の突合で `layout` に有界）→
-///   `beta*_pow_t` と `step_count` の整合 → バッファ長・二次モーメント `v` の符号。**デバイスの確保・転送は
-///   すべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
+///   バッファ長・二次モーメント `v` の符号 → `beta*_pow_t` と `step_count` の整合（両 beta の O(1) 拒否を
+///   先に行い、最も重い逐次再現を最後に置く）。**デバイスの確保・転送はすべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
 ///   `1.0` から再現して検査する。再現の前に O(1) で、NaN・符号ビットが負（`-0.0` を含む）・`beta` 超・
 ///   終着点 `from_bits(K)` 未満を拒否する。再現は、`step_count` に達する・固定点（アンダーフロー等で値が
 ///   変わらなくなる）に達する・「2^26 回以上 かつ `pow < 2^-54`」になる、のいずれかで止める。前 2 つで
 ///   止まったら **bit 単位の厳密一致**（許容誤差なし）を要求する。`2^-54` 未満では `1.0 - pow == 1.0` が
-///   厳密に成り立つ（以後の全 step でも）ため更新に影響しない。再現回数の**上界**は beta だけで決まり
-///   （`step_count` が小さければその回数で止まる。外部の state は増やせない）、f32 の beta < 1 で最大約
-///   6.3e8 回（beta1・beta2 合計で約 1.26e9 回）。release の実測は 1 未満で最大の f32 で約 1 秒（通常の
+///   厳密に成り立つ（以後の全 step でも）ため更新に影響しない。再現回数の**最悪値**は beta の設定が決め
+///   （f32 の beta < 1 で beta ごとに最大約 6.3e8 回。beta1・beta2 が同じ bit なら再現は 1 回に
+///   まとめる。入力の `step_count` と `pow` の値が、その範囲内で実際の回数を決める。逐次積が `pow` を
+///   下回った時点で止める早期拒否は、単調非増加性だけに基づき正当な値を拒否しない）。release の実測は 1 未満で最大の f32 で約 1 秒（通常の
 ///   beta では数ミリ秒以下）。`beta == ±0.0` は閉形式
 /// - **更新に影響しない領域（3 つ目で止まった場合）**: `pow` が固定区間 `[from_bits(K), p_cut]`（`p_cut` は
 ///   打ち切り時点の厳密値。区間は `step_count` によらず beta だけで決まる）に入れば受理し、値はそのまま
@@ -623,24 +765,6 @@ pub fn import_adam_state(
     if decoded.step_count == 0 {
         return Err(invalid(WHO, "state has slots but step_count is 0"));
     }
-    // `beta*_pow_t` は `step_count` 回の逐次積と一致する値だけを受理する（upload より前）。一致しない値を
-    // 取り込むと、再開直後の bias correction が連続実行と変わる。`beta == ±0.0` のゼロの符号は更新値に
-    // 影響しない（`1 - (±0.0) == 1.0`）ため照合せず、復元先の beta と `step_count` から求めた符号へ
-    // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
-    let beta1_pow_t = check_beta_pow_t(
-        WHO,
-        "beta1_pow_t",
-        hp.beta1,
-        decoded.step_count,
-        beta1_pow_t,
-    )?;
-    let beta2_pow_t = check_beta_pow_t(
-        WHO,
-        "beta2_pow_t",
-        hp.beta2,
-        decoded.step_count,
-        beta2_pow_t,
-    )?;
     // 形状・長さを `layout` と照合し、二次モーメント `v` の符号を検査する（確保・転送より前）。
     // `v` は `beta2 * v + (1 - beta2) * g^2`（非負）で更新される量で、負値は次回更新の `sqrt(v)` が
     // NaN になり重みを NaN に上書きしうる（A03）。`-0.0` は `sqrt(-0.0) == -0.0` で無害なため受理する。
@@ -670,6 +794,19 @@ pub fn import_adam_state(
             ));
         }
     }
+    // `beta*_pow_t` は `step_count` 回の逐次積と一致する値だけを受理する（upload より前）。一致しない値を
+    // 取り込むと、再開直後の bias correction が連続実行と変わる。`beta == ±0.0` のゼロの符号は更新値に
+    // 影響しない（`1 - (±0.0) == 1.0`）ため照合せず、復元先の beta と `step_count` から求めた符号へ
+    // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
+    // 逐次再現は最も重い検査なので、O(1) の検査（キー・shape・バッファ長・`v` の符号）をすべて終えた
+    // 後に置き、両 beta の O(1) 拒否 → 同一 beta の再現共有 → 単調性による早期拒否の順で絞る。
+    let (beta1_pow_t, beta2_pow_t) = check_beta_pow_pair(
+        WHO,
+        (hp.beta1, hp.beta2),
+        decoded.step_count,
+        (beta1_pow_t, beta2_pow_t),
+        (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
+    )?;
     let mut flat_m = vec![0.0f32; store.total_numel];
     let mut flat_v = vec![0.0f32; store.total_numel];
     for (i, ((_, buffers), l)) in decoded.slots.iter().zip(&store.layout).enumerate() {
@@ -724,6 +861,20 @@ mod tests {
     }
 
     type Limit = (u64, f64);
+
+    /// 本番の打ち切り条件での単一 beta の検査。
+    fn check_beta_pow_t(
+        who: &str,
+        name: &str,
+        beta: f32,
+        n: u64,
+        restored: f64,
+    ) -> Result<f64, AutodiffError> {
+        check_beta_pow_t_with_limit(who, name, beta, n, restored, PROD)
+    }
+
+    /// 本番の打ち切り条件。
+    const PROD: Limit = (POW_REPLAY_LIMIT, POW_NEGLIGIBLE);
 
     /// 打ち切りの条件 `limit = (min_replay, negligible)` を差し替えた検査。
     fn check_v(beta: f32, n: u64, restored: f64, limit: Limit) -> Result<f64, AutodiffError> {
@@ -1170,8 +1321,219 @@ mod tests {
         assert!(n < 630_000_000, "{n}");
         let k = terminal_k(b).unwrap();
         let t = std::time::Instant::now();
-        assert!(check_beta_pow_t("t", "beta1_pow_t", beta, 1 << 40, k).is_ok());
-        assert!(check_beta_pow_t("t", "beta1_pow_t", beta, (1 << 40) - 1, k).is_ok());
+        assert!(check_beta_pow_t_with_limit("t", "beta1_pow_t", beta, 1 << 40, k, PROD).is_ok());
+        assert!(
+            check_beta_pow_t_with_limit("t", "beta1_pow_t", beta, (1 << 40) - 1, k, PROD).is_ok()
+        );
         println!("check time (2 checks) = {:?}", t.elapsed());
+    }
+
+    // ---- イシュー #4369: 逐次再現の処理量（受理集合は変えない） ----
+
+    /// 早期拒否・順序・共有を入れる前の素朴な参照実装（#4368 の実装と同じ判定）。
+    fn naive_pow(beta: f32, n: u64, restored: f64, limit: Limit) -> Result<f64, ()> {
+        let b = f64::from(beta);
+        if n == 0 {
+            return if restored.to_bits() == 1.0f64.to_bits() {
+                Ok(1.0)
+            } else {
+                Err(())
+            };
+        }
+        if b == 0.0 {
+            return if restored == 0.0 {
+                Ok(if b.is_sign_negative() && n % 2 == 1 {
+                    -0.0
+                } else {
+                    0.0
+                })
+            } else {
+                Err(())
+            };
+        }
+        let floor_k = terminal_k(b).unwrap_or(0.0);
+        if restored.is_nan() || restored.is_sign_negative() || restored > b || restored < floor_k {
+            return Err(());
+        }
+        let (mut cur, mut done, mut cut) = (1.0f64, 0u64, false);
+        while done < n {
+            let next = cur * b;
+            if next.to_bits() == cur.to_bits() {
+                break;
+            }
+            cur = next;
+            done += 1;
+            if done >= limit.0 && cur < limit.1 {
+                cut = done < n;
+                break;
+            }
+        }
+        if !cut {
+            if restored.to_bits() == cur.to_bits() {
+                Ok(restored)
+            } else {
+                Err(())
+            }
+        } else if restored <= cur {
+            Ok(restored)
+        } else {
+            Err(())
+        }
+    }
+
+    /// 早期拒否・共有つきの実装が、素朴な参照実装と受理／拒否・返す値まで全一致する
+    /// （beta 多数 × step 数 × 候補値 = 真値・±1 ulp・K・K-1・p_cut とその前後・到達不能値）。
+    #[test]
+    fn early_rejection_and_sharing_keep_the_accepted_set() {
+        let betas = [
+            0.0f32,
+            -0.0,
+            1e-3,
+            0.5,
+            0.9,
+            0.999,
+            0.9999,
+            0.99999,
+            f32::from_bits(1.0f32.to_bits() - 1),
+            f32::MIN_POSITIVE,
+        ];
+        for &b1 in &betas {
+            for &b2 in &betas {
+                let limit = if b1.max(b2) > 0.999_999 { FASTER } else { FAST };
+                for n in [0u64, 1, 2, 7, 100, 5_000, 1 << 20] {
+                    let mut cands1 = vec![0.5f64, 1.0, 0.0, -0.0, f64::NAN];
+                    let mut cands2 = cands1.clone();
+                    for (b, cands) in [(b1, &mut cands1), (b2, &mut cands2)] {
+                        let hp = host_pow(b, n.min(5_000));
+                        cands.push(hp);
+                        cands.push(f64::from_bits(hp.to_bits().wrapping_add(1)));
+                        cands.push(f64::from_bits(hp.to_bits().wrapping_sub(1)));
+                        if let Some(k) = terminal_k(f64::from(b)) {
+                            cands.push(k);
+                            cands.push(f64::from_bits(k.to_bits().wrapping_sub(1)));
+                            cands.push(f64::from_bits(k.to_bits() + 1));
+                        }
+                        let (pc, _) = cut_point(b, limit);
+                        cands.push(pc);
+                        cands.push(f64::from_bits(pc.to_bits() + 1));
+                        cands.push(f64::from_bits(pc.to_bits().wrapping_sub(1)));
+                    }
+                    for &r1 in &cands1 {
+                        for &r2 in cands2.iter().step_by(3) {
+                            let want1 = naive_pow(b1, n, r1, limit);
+                            let want2 = naive_pow(b2, n, r2, limit);
+                            let got = check_beta_pow_pair("t", (b1, b2), n, (r1, r2), limit);
+                            match (want1, want2) {
+                                (Ok(a), Ok(b)) => {
+                                    let (ga, gb) = got.unwrap_or_else(|e| {
+                                        panic!("b {b1} {b2} n {n} r {r1} {r2}: {e:?}")
+                                    });
+                                    assert_eq!(
+                                        (ga.to_bits(), gb.to_bits()),
+                                        (a.to_bits(), b.to_bits()),
+                                        "b {b1} {b2} n {n} r {r1} {r2}"
+                                    );
+                                }
+                                _ => assert!(got.is_err(), "b {b1} {b2} n {n} r {r1} {r2}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 1 未満で最大の f32 と巨大な `step_count` でも、`0.5` のような値は逐次積が `0.5` を下回った時点
+    /// （約 1.2e7 回）で拒否される。最悪値（約 6.3e8 回）までは回らない。時間ではなく回数で判定する。
+    #[test]
+    fn a_value_below_the_running_product_is_rejected_early() {
+        let beta = f32::from_bits(1.0f32.to_bits() - 1);
+        let rep = replay_pow(
+            f64::from(beta),
+            1 << 40,
+            (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
+            0.5,
+        );
+        match rep {
+            PowReplay::Above { done, .. } => {
+                assert!(done > 1_000_000 && done < 20_000_000, "{done}");
+            }
+            PowReplay::Reached { .. } => panic!("早期拒否されなかった"),
+        }
+        let r = check_beta_pow_pair(
+            "t",
+            (beta, beta),
+            1 << 40,
+            (0.5, 0.5),
+            (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
+        );
+        assert!(r.is_err());
+    }
+
+    /// 同一 beta は再現 1 回にまとめる。片方だけ不正なら拒否し、打ち切り領域で 2 値が異なっても両方が
+    /// 区間内なら受理する。beta が違えば再現は 2 回。
+    #[test]
+    fn identical_betas_share_one_replay() {
+        let beta = 0.9f32;
+        let b = f64::from(beta);
+        let n = 5_000u64;
+        let limit = FAST;
+        let (pc, _) = cut_point(beta, limit);
+        let calls = || REPLAY_CALLS.with(|c| c.get());
+        let c0 = calls();
+        // 打ち切り前（厳密一致）になる小さい step で 1 回の再現を確かめる。
+        let r = check_beta_pow_pair(
+            "t",
+            (beta, beta),
+            3,
+            (host_pow(beta, 3), host_pow(beta, 3)),
+            limit,
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls() - c0, 1, "同一 beta は再現 1 回");
+        let c1 = calls();
+        let _ = check_beta_pow_pair(
+            "t",
+            (beta, 0.8f32),
+            3,
+            (host_pow(beta, 3), host_pow(0.8, 3)),
+            limit,
+        );
+        assert_eq!(calls() - c1, 2, "beta が違えば再現 2 回");
+        // 片方だけ不正（beta1 側は真値、beta2 側は 1 ulp ずれ）。
+        let bad = f64::from_bits(host_pow(beta, 3).to_bits() + 1);
+        assert!(
+            check_beta_pow_pair("t", (beta, beta), 3, (host_pow(beta, 3), bad), limit).is_err()
+        );
+        assert!(
+            check_beta_pow_pair("t", (beta, beta), 3, (bad, host_pow(beta, 3)), limit).is_err()
+        );
+        // 打ち切り領域: 2 値が異なっても `[K, p_cut]` 内なら両方受理。
+        let k = terminal_k(b).unwrap();
+        let inside = if k < pc { (k, pc) } else { (pc, pc) };
+        let r = check_beta_pow_pair("t", (beta, beta), n, inside, limit).unwrap();
+        assert_eq!(
+            (r.0.to_bits(), r.1.to_bits()),
+            (inside.0.to_bits(), inside.1.to_bits())
+        );
+        // 片方が区間の外（p_cut 超）なら拒否。
+        let above = f64::from_bits(pc.to_bits() + 1);
+        assert!(check_beta_pow_pair("t", (beta, beta), n, (inside.0, above), limit).is_err());
+    }
+
+    /// beta2 側の明白な不整合（O(1) で拒否される値）では、beta1 の逐次再現を走らせない。
+    #[test]
+    fn an_obviously_bad_beta2_value_skips_the_beta1_replay() {
+        let (b1, b2) = (0.9f32, 0.999f32);
+        let c0 = REPLAY_CALLS.with(|c| c.get());
+        let r = check_beta_pow_pair(
+            "t",
+            (b1, b2),
+            100,
+            (host_pow(b1, 100), f64::NAN),
+            replay_from(10),
+        );
+        assert!(r.is_err());
+        assert_eq!(REPLAY_CALLS.with(|c| c.get()) - c0, 0, "再現に入らない");
     }
 }
