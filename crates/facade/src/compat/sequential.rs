@@ -4239,6 +4239,69 @@ impl Sequential {
     ///
     /// スロットごとの lr／weight_decay（層別学習率）が要る場合は
     /// [`Sequential::init_device_param_store_with_param_groups`] を使う。
+    ///
+    /// # facade だけで常駐更新を回す例（イシュー #4354・`docs/facade-handson-usability-decision.md` §10）
+    ///
+    /// [`DeviceParamStore`] は autodiff 側の型の再エクスポートで、その inherent メソッド
+    /// （`step_adam`・`sync_to_host` など）が取る `&Tape` は内部クレートの型であり、公開の
+    /// [`crate::Tape`] とは別の型である（REQ-12）。facade の利用者は、これらを直接呼ばずに
+    /// [`Tape::step_device_param_store_adam`]・[`Tape::sync_device_param_store_to_host`] などの
+    /// 委譲入口を使う。次の例は `fandhe_ai` のパスだけで、構築→forward→backward→Adam→同期を行う。
+    ///
+    /// 期待値はストアを経由せず手計算で置く（1 層 `Linear(1, 1)`・損失は `sum(x·w + b)`・`lr = 0.1`・
+    /// `weight_decay = 0`）。Adam の 1 ステップ目は `w - lr·g / (|g| + eps)`、つまりほぼ
+    /// `w - lr·sign(g)` になる。2 組目の入力は勾配 `dL/dw = x` の符号が反転するよう選び、更新後の値が
+    /// 入力に依存することを示す。同期が固定テンソル・空の `Vec` を返す実装や、step が何もしない委譲は、
+    /// 個数・更新前・更新後・2 組目のいずれかの assert で落ちる。比較幅 `1e-6` はこの例の許容であり、
+    /// REQ-2 の tolerance ではない。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::Sequential;
+    /// use fandhe_ai::optim::AdamConfig;
+    /// use fandhe_ai::Tensor;
+    ///
+    /// fn close(a: f32, b: f32) -> bool {
+    ///     (a - b).abs() < 1e-6
+    /// }
+    ///
+    /// let config = AdamConfig { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.0 };
+    ///
+    /// // 入力 x と、手計算した更新後の (weight, bias)。勾配は dL/dw = x・dL/db = 1。
+    /// //   x = 2:  g_w = 2 (> 0)  → w = 0.5 - 0.1 = 0.4,  b = 0.1 - 0.1 = 0.0
+    /// //   x = -2: g_w = -2 (< 0) → w = 0.5 + 0.1 = 0.6,  b = 0.1 - 0.1 = 0.0
+    /// for (x, expected_w, expected_b) in [(2.0_f32, 0.4_f32, 0.0_f32), (-2.0, 0.6, 0.0)] {
+    ///     let mut model = Sequential::new().add_linear(1, 1, 7)?;
+    ///     // 既知の初期値を設定する（ストアを経由しない期待値の根拠）。
+    ///     model.apply_parameters(vec![
+    ///         Tensor::new(vec![0.5_f32], &[1, 1])?,
+    ///         Tensor::new(vec![0.1_f32], &[1])?,
+    ///     ])?;
+    ///
+    ///     let tape = fandhe_ai::tape();
+    ///     let mut store = model.init_device_param_store(&tape)?;
+    ///
+    ///     // 更新前: 個数・形状・値が、設定した既知の値と一致する。
+    ///     let before = tape.sync_device_param_store_to_host(&store)?;
+    ///     assert_eq!(before.len(), 2);
+    ///     assert_eq!(before[0].shape(), &[1, 1]);
+    ///     assert_eq!(before[1].shape(), &[1]);
+    ///     assert!(close(before[0].contiguous().as_slice().unwrap()[0], 0.5));
+    ///     assert!(close(before[1].contiguous().as_slice().unwrap()[0], 0.1));
+    ///
+    ///     let input = tape.var(&Tensor::new(vec![x], &[1, 1])?);
+    ///     let pred = model.forward_resident(&tape, &input, &mut store)?;
+    ///     let loss = pred.sum(None)?;
+    ///     let grads = tape.backward_device_param_store(&loss, &store)?;
+    ///     tape.step_device_param_store_adam(&mut store, &grads, &config)?;
+    ///
+    ///     // 更新後: 手計算の期待値と一致する（入力の符号で weight の向きが変わる）。
+    ///     let after = tape.sync_device_param_store_to_host(&store)?;
+    ///     assert_eq!(after.len(), 2);
+    ///     assert!(close(after[0].contiguous().as_slice().unwrap()[0], expected_w));
+    ///     assert!(close(after[1].contiguous().as_slice().unwrap()[0], expected_b));
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn init_device_param_store(&self, tape: &Tape) -> Result<DeviceParamStore, BackendError> {
         // イシュー #1770: `forward_from_flat_leaves`／`build_device_
         // chain_steps` は `Linear` 層（`as_linear()`）のみを消費する

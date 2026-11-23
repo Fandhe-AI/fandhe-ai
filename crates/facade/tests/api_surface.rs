@@ -231,6 +231,494 @@ fn compat_public_functions_do_not_accept_raw_autodiff_tape_argument() {
          fandhe_ai::Tape〈newtype〉を使うべき）: {offending:?}"
     );
 }
+// ---------------------------------------------------------------------
+// イシュー #4354（親 #4347。承認: #4350 論点 8〜10・案 B）:
+// `DeviceParamStore` の `&Tape` 引数と facade の `Tape` の型不整合への対応。
+// 型・シグネチャは変えず、(1) facade の委譲入口を関数ポインタで固定する正の
+// プローブ、(2) facade 自身の `pub fn`／`pub type` のシグネチャに内部
+// `fandhe_ai_autodiff::Tape` が現れないことのソース走査、で補う。
+// 再エクスポート型（`DeviceParamStore`・`Var` 等）の autodiff 側メソッドに
+// 内部 `Tape` が残ることは既知の制限（論点 9）であり、ここでは固定しない。
+// ---------------------------------------------------------------------
+
+/// `Tape` の `*_device_param_store*` 委譲群・`Sequential` の常駐入口が、facade の
+/// パスだけで到達でき、公開の `fandhe_ai::Tape`／`DeviceParamStore` を取る関数として
+/// 固定されていることを関数ポインタへの強制で確認する（イシュー #4354 受入基準 1）。
+/// `upload_resident`・`wait_device_param_store`・`ResidentLoss::read`・
+/// `predict_resident_input`・`train_step_resident`・`distributed::step_*`・
+/// `init_device_param_store_with_param_groups` は既存のプローブが固定済みのため重複させない。
+// 関数ポインタ型を委譲ごとに明示して固定するのが目的のため、型の複雑さ lint は意図的に許可する。
+#[allow(clippy::type_complexity)]
+#[test]
+fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
+    use fandhe_ai::compat::Sequential;
+    use fandhe_ai::optim::{
+        AdagradConfig, AdamConfig, AdamWConfig, GradScaler, LambConfig, RmsPropConfig,
+    };
+    use fandhe_ai::{
+        AutodiffError, BackendError, DeviceParamStore, Gradients, SgdConfig, Tape, Tensor, Var,
+    };
+
+    let _sgd: fn(&Tape, &mut DeviceParamStore, &Gradients, &SgdConfig) -> Result<(), BackendError> =
+        Tape::step_device_param_store;
+    let _adam: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &AdamConfig,
+    ) -> Result<(), BackendError> = Tape::step_device_param_store_adam;
+    let _adamw: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &AdamWConfig,
+    ) -> Result<(), BackendError> = Tape::step_device_param_store_adamw;
+    let _rmsprop: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &RmsPropConfig,
+    ) -> Result<(), BackendError> = Tape::step_device_param_store_rmsprop;
+    let _adagrad: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &AdagradConfig,
+    ) -> Result<(), BackendError> = Tape::step_device_param_store_adagrad;
+    let _lamb: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &LambConfig,
+    ) -> Result<(), BackendError> = Tape::step_device_param_store_lamb;
+    let _amp: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &SgdConfig,
+        &mut GradScaler,
+    ) -> Result<bool, AutodiffError> = Tape::step_device_param_store_amp;
+    let _adam_amp: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &AdamConfig,
+        &mut GradScaler,
+    ) -> Result<bool, AutodiffError> = Tape::step_device_param_store_adam_amp;
+    let _adamw_amp: fn(
+        &Tape,
+        &mut DeviceParamStore,
+        &Gradients,
+        &AdamWConfig,
+        &mut GradScaler,
+    ) -> Result<bool, AutodiffError> = Tape::step_device_param_store_adamw_amp;
+    let _backward: fn(&Tape, &Var<'_>, &DeviceParamStore) -> Result<Gradients, AutodiffError> =
+        Tape::backward_device_param_store;
+    let _sync: fn(&Tape, &DeviceParamStore) -> Result<Vec<Tensor<f32>>, BackendError> =
+        Tape::sync_device_param_store_to_host;
+    let _resident_grads: fn(
+        &Tape,
+        &DeviceParamStore,
+        &Gradients,
+    ) -> Result<Vec<Option<Tensor<f32>>>, BackendError> = Tape::resident_grads_to_host;
+    let _param_grads: fn(
+        &Tape,
+        &DeviceParamStore,
+        &Gradients,
+    ) -> Result<Vec<Tensor<f32>>, BackendError> = Tape::param_grads_to_host;
+    let _init: fn(&Sequential, &Tape) -> Result<DeviceParamStore, BackendError> =
+        Sequential::init_device_param_store;
+    let _forward: for<'t> fn(
+        &Sequential,
+        &'t Tape,
+        &Var<'t>,
+        &mut DeviceParamStore,
+    ) -> Result<Var<'t>, AutodiffError> = Sequential::forward_resident;
+    let _predict: fn(
+        &Sequential,
+        &DeviceParamStore,
+        &Tensor<f32>,
+    ) -> Result<Tensor<f32>, AutodiffError> = Sequential::predict_resident;
+}
+
+/// `src`（1 ファイル分のソース）の `pub fn`／`pub type` のシグネチャに、内部クレートの
+/// `fandhe_ai_autodiff::Tape` が現れる箇所を `(行番号, 抜粋)` で返す
+/// （イシュー #4354 受入基準 3。承認済みの範囲は論点 9: facade 自身が定義する公開シグネチャ）。
+///
+/// 検出する形:
+/// - パス直書き `fandhe_ai_autodiff::Tape`／`fandhe_ai_autodiff::tape::Tape`（`::` の前後の
+///   空白・改行を許す）
+/// - 同ファイルの `use`（複数行の波括弧 import・`as` 別名を含む）で導入された別名・素の `Tape`
+/// - 同ファイルの `type X = <上記>;` で作った別名
+///
+/// 検出しない形（検出範囲の契約。過剰な保証はしない）: crate 名の別名（`extern crate ... as`・
+/// `Cargo.toml` の rename。依存の形状は別のガードが固定する）／マクロ展開で生成された
+/// シグネチャ／ファイルをまたぐ `pub(crate) use` 経由の別名／`pub trait` のメソッド宣言／
+/// 再エクスポート型の autodiff 側メソッド。可視性がちょうど `pub` のもの（`pub(crate)`・
+/// `pub(super)`・`pub(in ..)` は対象外）だけを見る。コメント・doc・文字列リテラルは
+/// [`strip_comments_and_literals`] で除去してから走査する。
+fn scan_raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
+    let chars = strip_comments_and_literals(src);
+    // トークン化: (文字列, 開始 char index)。空白は捨て、識別子と `::` は 1 トークン、
+    // それ以外は 1 文字 1 トークンにする。
+    let mut toks: Vec<(String, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if is_ident_start(c) {
+            let start = i;
+            while i < chars.len() && is_ident_char(chars[i]) {
+                i += 1;
+            }
+            toks.push((chars[start..i].iter().collect(), start));
+        } else if c == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+            toks.push(("::".to_string(), i));
+            i += 2;
+        } else {
+            toks.push((c.to_string(), i));
+            i += 1;
+        }
+    }
+    let t = |k: usize| toks.get(k).map(|x| x.0.as_str()).unwrap_or("");
+
+    // `fandhe_ai_autodiff :: Tape` または `fandhe_ai_autodiff :: tape :: Tape` が k から始まるか。
+    // 一致したときそのトークン長を返す。
+    let raw_path_len = |k: usize| -> Option<usize> {
+        if t(k) == "fandhe_ai_autodiff" && t(k + 1) == "::" {
+            if t(k + 2) == "Tape" {
+                return Some(3);
+            }
+            if t(k + 2) == "tape" && t(k + 3) == "::" && t(k + 4) == "Tape" {
+                return Some(5);
+            }
+        }
+        None
+    };
+
+    // 別名集合（このファイルで内部 `Tape` を指す識別子）。
+    let mut aliases: Vec<String> = Vec::new();
+
+    // (ii) `use fandhe_ai_autodiff::...` の use ツリーを展開する。
+    fn parse_use(
+        toks: &[(String, usize)],
+        pos: &mut usize,
+        prefix: &[String],
+        out: &mut Vec<(Vec<String>, Option<String>)>,
+    ) {
+        let at = |k: usize| toks.get(k).map(|x| x.0.as_str()).unwrap_or(";");
+        let mut path: Vec<String> = prefix.to_vec();
+        loop {
+            match at(*pos) {
+                "::" => *pos += 1,
+                "{" => {
+                    *pos += 1;
+                    loop {
+                        parse_use(toks, pos, &path, out);
+                        if at(*pos) == "," {
+                            *pos += 1;
+                            if at(*pos) == "}" {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if at(*pos) == "}" {
+                        *pos += 1;
+                    }
+                    return;
+                }
+                "*" => {
+                    *pos += 1;
+                    return;
+                }
+                ";" | "," | "}" => {
+                    out.push((path, None));
+                    return;
+                }
+                seg => {
+                    if seg != "self" {
+                        path.push(seg.to_string());
+                    }
+                    *pos += 1;
+                    if at(*pos) == "as" {
+                        let alias = at(*pos + 1).to_string();
+                        *pos += 2;
+                        out.push((path, Some(alias)));
+                        return;
+                    }
+                    if at(*pos) != "::" {
+                        out.push((path, None));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    for k in 0..toks.len() {
+        if t(k) == "use" {
+            let mut leaves = Vec::new();
+            let mut pos = k + 1;
+            if t(pos) == "::" {
+                pos += 1;
+            }
+            parse_use(&toks, &mut pos, &[], &mut leaves);
+            for (path, alias) in leaves {
+                let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                if p == ["fandhe_ai_autodiff", "Tape"]
+                    || p == ["fandhe_ai_autodiff", "tape", "Tape"]
+                {
+                    aliases.push(alias.unwrap_or_else(|| "Tape".to_string()));
+                }
+            }
+        }
+    }
+
+    // (iii) `type X = ... ;` の右辺に内部 `Tape`（直書き・別名）が現れるなら X も別名。
+    // 別名経由の連鎖を拾うため 2 巡する。
+    let mentions_raw = |from: usize, to: usize, aliases: &[String]| -> Option<usize> {
+        let mut k = from;
+        while k < to {
+            if raw_path_len(k).is_some() {
+                return Some(k);
+            }
+            if aliases.iter().any(|a| a == t(k)) && (k == 0 || t(k - 1) != "::") {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    };
+    for _ in 0..2 {
+        for k in 0..toks.len() {
+            if t(k) == "type" && is_ident_start(t(k + 1).chars().next().unwrap_or(' ')) {
+                let mut eq = k + 2;
+                while eq < toks.len() && t(eq) != "=" && t(eq) != ";" {
+                    eq += 1;
+                }
+                if t(eq) != "=" {
+                    continue;
+                }
+                let mut end = eq;
+                while end < toks.len() && t(end) != ";" {
+                    end += 1;
+                }
+                if mentions_raw(eq, end, &aliases).is_some() {
+                    aliases.push(t(k + 1).to_string());
+                }
+            }
+        }
+    }
+
+    // 可視性がちょうど `pub` の `fn`／`type` のシグネチャを検査する。
+    let mut found = Vec::new();
+    for k in 0..toks.len() {
+        if t(k) != "pub" || t(k + 1) == "(" {
+            continue;
+        }
+        let mut j = k + 1;
+        loop {
+            match t(j) {
+                "const" | "unsafe" | "async" => j += 1,
+                "extern" => {
+                    j += 1;
+                    // ABI 文字列は strip 後 `"   "`（引用符 + 空白）になる。
+                    if t(j) == "\"" {
+                        j += 1;
+                        while j < toks.len() && t(j) != "\"" {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let (from, to) = match t(j) {
+            "fn" => {
+                let mut end = j;
+                while end < toks.len() && t(end) != "{" && t(end) != ";" {
+                    end += 1;
+                }
+                (j, end)
+            }
+            "type" => {
+                let mut eq = j;
+                while eq < toks.len() && t(eq) != "=" && t(eq) != ";" {
+                    eq += 1;
+                }
+                let mut end = eq;
+                while end < toks.len() && t(end) != ";" {
+                    end += 1;
+                }
+                (eq, end)
+            }
+            _ => continue,
+        };
+        if let Some(hit) = mentions_raw(from, to, &aliases) {
+            let excerpt: String = toks[j..to.min(j + 40)]
+                .iter()
+                .map(|x| x.0.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            found.push((line_at(&chars, toks[hit].1), excerpt));
+        }
+    }
+    found
+}
+
+/// facade `src/` 全体の `pub fn`／`pub type` のシグネチャに内部 `fandhe_ai_autodiff::Tape` が
+/// 現れないことを固定する（イシュー #4354 受入基準 3。範囲は
+/// [`scan_raw_autodiff_tape_in_pub_signatures`] の doc の契約どおり）。
+/// 既存の [`compat_public_functions_do_not_accept_raw_autodiff_tape_argument`]（`src/compat` の
+/// 同一行の `pub fn` のみ）の上位互換で、複数行のシグネチャ・別名・`src/compat` 外も見る。
+#[test]
+fn facade_public_signatures_do_not_mention_raw_autodiff_tape() {
+    let src_dir = facade_crate_root().join("src");
+    let mut offending = Vec::new();
+    visit_rs_files(&src_dir, &mut |path, content| {
+        for (line, excerpt) in scan_raw_autodiff_tape_in_pub_signatures(content) {
+            offending.push(format!("{}:{line}: `{excerpt}`", path.display()));
+        }
+    });
+    assert!(
+        offending.is_empty(),
+        "facade の pub fn／pub type のシグネチャが内部クレートの fandhe_ai_autodiff::Tape \
+         を露出している（fandhe_ai::Tape〈newtype〉を使うべき）: {offending:?}"
+    );
+}
+
+/// [`scan_raw_autodiff_tape_in_pub_signatures`] の検出例（イシュー #4354）。
+#[test]
+fn raw_autodiff_tape_signature_scanner_flags_leaks() {
+    let cases: &[(&str, &str)] = &[
+        ("same-line", "pub fn f(t: &fandhe_ai_autodiff::Tape) {}"),
+        (
+            "multiline-arg",
+            "pub fn f(\n    a: u8,\n    t: &fandhe_ai_autodiff::Tape,\n) {}",
+        ),
+        (
+            "multiline-return",
+            "pub fn f<'t>() -> Result<\n    &'t fandhe_ai_autodiff::Tape,\n    E,\n> { todo!() }",
+        ),
+        (
+            "where-clause",
+            "pub fn f<T>(x: T) where T: AsRef<fandhe_ai_autodiff::Tape> {}",
+        ),
+        (
+            "pub-const-fn",
+            "pub const fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "pub-unsafe-fn",
+            "pub unsafe fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "use-as",
+            "use fandhe_ai_autodiff::Tape as RawTape;\npub fn f(t: &RawTape) {}",
+        ),
+        (
+            "use-tape-module-as",
+            "use fandhe_ai_autodiff::tape::Tape as RawTape;\npub fn f(t: &RawTape) {}",
+        ),
+        (
+            "multiline-brace-import",
+            "use fandhe_ai_autodiff::{\n    Var,\n    Tape,\n};\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "brace-import-as",
+            "use fandhe_ai_autodiff::{Var, Tape as Raw};\npub fn f(t: &Raw) {}",
+        ),
+        (
+            "private-type-alias",
+            "type Raw = fandhe_ai_autodiff::Tape;\npub fn f(t: &Raw) {}",
+        ),
+        (
+            "pub-type-alias",
+            "pub type Alias<'a> = &'a fandhe_ai_autodiff::Tape;",
+        ),
+        (
+            "spaced-path",
+            "pub fn f(t: &fandhe_ai_autodiff :: tape :: Tape) {}",
+        ),
+        (
+            "extern-abi",
+            "pub unsafe extern \"C\" fn f(t: *const fandhe_ai_autodiff::Tape) {}",
+        ),
+    ];
+    for (name, src) in cases {
+        assert!(
+            !scan_raw_autodiff_tape_in_pub_signatures(src).is_empty(),
+            "検出例 `{name}` が検出されなかった: {src}"
+        );
+    }
+}
+
+/// [`scan_raw_autodiff_tape_in_pub_signatures`] の非検出例（誤検出しない形。イシュー #4354）。
+#[test]
+fn raw_autodiff_tape_signature_scanner_ignores_non_leaks() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "pub-crate",
+            "pub(crate) fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "pub-super",
+            "pub(super) fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        (
+            "pub-in",
+            "pub(in crate::x) fn f(t: &fandhe_ai_autodiff::Tape) {}",
+        ),
+        ("private", "fn f(t: &fandhe_ai_autodiff::Tape) {}"),
+        (
+            "line-comment",
+            "// fandhe_ai_autodiff::Tape\npub fn f(x: u8) {}",
+        ),
+        (
+            "doc-comment",
+            "/// `fandhe_ai_autodiff::Tape` を取らない\npub fn f(x: u8) {}",
+        ),
+        (
+            "string-literal",
+            "pub fn f() -> &'static str { \"fandhe_ai_autodiff::Tape\" }",
+        ),
+        (
+            "newtype-field",
+            "pub struct Tape(pub(crate) fandhe_ai_autodiff::Tape);",
+        ),
+        (
+            "facade-tape",
+            "pub fn f(t: &fandhe_ai::Tape, u: &crate::Tape) {}",
+        ),
+        (
+            "body-only",
+            "pub fn f() { let _ = fandhe_ai_autodiff::Tape::new_with_ops(todo!()); }",
+        ),
+        (
+            "similar-names",
+            "use fandhe_ai_autodiff::Tape as RawTape;\npub fn f(t: &TapeRef, u: &Tapes, v: &RawTapeX) {}",
+        ),
+        (
+            "unrelated-import",
+            "use fandhe_ai_autodiff::{Var, Gradients};\npub fn f(t: &Tape) {}",
+        ),
+        (
+            "facade-tape-after-crate-import",
+            "use crate::Tape;\nuse fandhe_ai_autodiff::Var;\npub fn f(t: &Tape) {}",
+        ),
+    ];
+    for (name, src) in cases {
+        let hits = scan_raw_autodiff_tape_in_pub_signatures(src);
+        assert!(
+            hits.is_empty(),
+            "非検出例 `{name}` が誤検出された: {src} → {hits:?}"
+        );
+    }
+}
 
 /// `crates/facade/src/` が `DeviceAllocator`／`BufferHandle`／
 /// `SizeClassPool`（内部クレートのプール実装型。イシュー #1020・REQ-14）

@@ -291,6 +291,7 @@
 ### 12.7 適用記録・索引・追跡表
 
 - `docs/README.md` は更新済み。`docs/compat-api-scope.md` §5 に公開形の記録を追加済み（承認済み・2026-11-22）。適用記録は各実装 issue が追記する。公開状態: 未公開
+- #4354 は記入済み（`docs/compat-api-scope.md` §5）。§10.1 の対応表と autodiff 側 rustdoc の案内先にずれはなかった。§10.1 で未実測としていた 2 点の実測結果（base `b559fd513`）: `fandhe_ai::DeviceParamStore` は `Send` でも `Sync` でもない（`Cell`／`RefCell` と `dyn BufferHandle` を含むため。案 A の判断材料としての記録で、auto trait の assert は足していない）。`cargo doc -p fandhe-ai --no-deps` の `struct.DeviceParamStore.html` に、再エクスポートが inline 表示され、型 doc の新しい節と各メソッドの注記が含まれることを確認した
 
 ### 12.8 ベンチと性能
 

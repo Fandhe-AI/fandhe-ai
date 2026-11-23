@@ -418,6 +418,36 @@ struct ChainScratch {
 /// `check_not_poisoned` が「遅延失敗トークンを検出して自己
 /// poison する」ために書き込みが必要であり、`&self` からの内部可変性を
 /// 要求するため（モジュール冒頭「遅延失敗トークン経由の poison」参照）。
+///
+/// # facade（`fandhe_ai`）からの呼び方（イシュー #4354）
+///
+/// `fandhe_ai::DeviceParamStore` はこの型の再エクスポートである。一方、本型の inherent メソッドが
+/// `&Tape` として受け取るのは内部クレートの `fandhe_ai_autodiff::Tape` で、公開の `fandhe_ai::Tape`
+/// （REQ-12 により内部 `Tape` を取り出せない newtype）とは**別の型**である。docs.rs では引数が同名の
+/// `tape: &Tape` と表示されるが、facade の `Tape` を渡すとコンパイルエラー（E0308）になる。facade の
+/// 利用者は次の入口を使う（`docs/facade-handson-usability-decision.md` §10.1）。
+///
+/// - 1 対 1 の委譲あり: `step`→`fandhe_ai::Tape::step_device_param_store`、`step_adam`／`step_adamw`／
+///   `step_rmsprop`／`step_adagrad`／`step_lamb`→`Tape::step_device_param_store_*`、`step_amp`／
+///   `step_adam_amp`／`step_adamw_amp`→`Tape::step_device_param_store_{amp,adam_amp,adamw_amp}`、
+///   `backward`→`Tape::backward_device_param_store`、`sync_to_host`→`Tape::sync_device_param_store_to_host`、
+///   `resident_grads_to_host`／`param_grads_to_host`→同名の `Tape::*`、`upload_resident_input`→
+///   `Tape::upload_resident`、`wait_device`→`Tape::wait_device_param_store`、`read_train_step_loss`→
+///   `fandhe_ai::ResidentLoss::read`
+/// - 構築: `new`→`fandhe_ai::compat::Sequential::init_device_param_store`／
+///   `init_device_param_store_with_param_groups`
+/// - `Sequential` の公開メソッド経由の間接入口だけがある（ストア操作を単独で呼ぶ入口はない）:
+///   forward は `Sequential::forward_resident`、推論は `Sequential::predict_resident`／
+///   `predict_resident_input`、学習ステップは `Sequential::train_step_resident`
+///   （`register_resident_params`・`snapshot_resident_params`・`linear_forward_with_activation`・
+///   `predict_device_chain*`・`train_step_device_chain` 等はこれらが内部で消費する）
+/// - facade では未サポート（入口なし）: `register_resident_leaves`・`snapshot_resident_leaves`・
+///   `linear_forward`
+/// - `&Tape` を取らない `device`・`len`・`is_empty`・`abandon_pending_forward` は facade から直接呼べる
+///
+/// 実行できる例は facade 側の `fandhe_ai::compat::Sequential::init_device_param_store` の rustdoc
+/// にある（autodiff は facade に依存せず `fandhe_ai::Tape` を使えないため、本 doc は文章での案内に
+/// 留める）。
 #[derive(Debug)]
 pub struct DeviceParamStore {
     device: Device,
@@ -1285,6 +1315,8 @@ impl DeviceParamStore {
     /// PyTorch `torch.optim.SGD` の `state['momentum_buffer']` 初期化
     /// タイミングと同じ。`fandhe_ai_autodiff::optim::sgd::Sgd` の
     /// `velocity` フィールド doc 参照）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::compat::Sequential::init_device_param_store`／`init_device_param_store_with_param_groups` を使う（store の構築入口）。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn new(tape: &Tape, params: &[&Tensor<f32>]) -> Result<DeviceParamStore, BackendError> {
         let device = tape.ops().device();
         let mem = tape.ops().memory_ops().ok_or_else(|| {
@@ -1606,6 +1638,8 @@ impl DeviceParamStore {
     /// `register_resident_params` として追加し、旧名はホスト
     /// download を伴う旧挙動のまま `#[deprecated]` として維持する
     /// （下記 [`Self::register_resident_params`] 参照）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::forward_resident` が内部で消費する。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn register_resident_params<'t>(
         &mut self,
         tape: &'t Tape,
@@ -1644,6 +1678,8 @@ impl DeviceParamStore {
     /// 異なり `pending` 状態を変化させない。`step()` で消費する必要が
     /// ないため）。D2H を伴わず [`ResidentLeaf`] を返す（`Self::
     /// register_resident_params` と同じ理由・命名判断。上記 doc 参照）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::predict_resident`・`predict_resident_input`・`train_step_resident` が内部で消費する。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn snapshot_resident_params<'t>(
         &self,
         tape: &'t Tape,
@@ -1688,6 +1724,8 @@ impl DeviceParamStore {
     /// 呼び出し元の互換性を壊さない。新規コードは
     /// [`Self::register_resident_params`]（`ResidentLeaf` を
     /// [`Self::linear_forward`] へ渡す設計）を使うこと。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型である。facade では未サポート（入口なし。docs/facade-handson-usability-decision.md §10 論点 10）。対応表は [`DeviceParamStore`] の型 doc を参照。
     #[deprecated(
         since = "0.5.0",
         note = "毎 step の D2H（ホスト download）を伴う。D2H を排除した \
@@ -1741,6 +1779,8 @@ impl DeviceParamStore {
     /// [`Self::register_resident_leaves`]（非推奨版）と異なり `pending`
     /// 状態を変化させない。非推奨の理由・移行先は同メソッドの doc を
     /// 参照（D2H を伴わない新経路は [`Self::snapshot_resident_params`]）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型である。facade では未サポート（入口なし。docs/facade-handson-usability-decision.md §10 論点 10）。対応表は [`DeviceParamStore`] の型 doc を参照。
     #[deprecated(
         since = "0.5.0",
         note = "毎回の D2H（ホスト download）を伴う。D2H を排除した \
@@ -1826,6 +1866,8 @@ impl DeviceParamStore {
     /// 対応する（`BackendOps::gemm_resident_rhs` の融合カーネル契約と
     /// 同じ。ブロードキャスト全般は非対応のため、この形状検査はカーネル
     /// 本体へ触れる前にここで行う。REQ-8・OWASP A03）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade では未サポート（入口なし。同 §10 論点 10）。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn linear_forward<'t>(
         &self,
         tape: &'t Tape,
@@ -1846,6 +1888,8 @@ impl DeviceParamStore {
     ///
     /// `act` 以外の契約（`ResidentLeaf` の tape 一致検査・bias shape
     /// 厳密一致・D2H 排除）は [`Self::linear_forward`] と同一。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。利用者の入口は `fandhe_ai::compat::Sequential::forward_resident`・`predict_resident`（フォールバック時）・`train_step_resident`（チェーンが `Unsupported` のときのフォールバック経由）。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn linear_forward_with_activation<'t>(
         &self,
         tape: &'t Tape,
@@ -1949,6 +1993,8 @@ impl DeviceParamStore {
     /// is_set()` を再検査し、セット済みなら `self.poisoned` を立てて
     /// `BackendError::StorePoisoned` を返す（`register_resident_leaves`
     /// の「事後再検査」パターンと同じ）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::predict_resident` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn predict_device_chain<'t>(
         &self,
         tape: &'t Tape,
@@ -1994,6 +2040,8 @@ impl DeviceParamStore {
     /// をそのまま伝える。Graph capture 経路（`linear_chain_forward_captured`）は
     /// ホスト入力の API のため通らない（常駐入力の capture 対応は #3258 の課題）。
     /// ホスト経路へは落とさず、`Unsupported` はそのまま返す。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::predict_resident_input` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn predict_device_chain_resident<'t>(
         &self,
         tape: &'t Tape,
@@ -2032,6 +2080,8 @@ impl DeviceParamStore {
     /// （イシュー #3250 P2。計測窓の外で呼ぶ想定）。ハンドルは `self`（store）と
     /// `tape` のデバイスに束縛され、別 store・別デバイスでの利用は型付きエラーになる。
     /// 非 contiguous の `x` は upload の契約どおり実体化される。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::upload_resident` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn upload_resident_input(
         &self,
         tape: &Tape,
@@ -2315,6 +2365,8 @@ impl DeviceParamStore {
     /// する（`GradStaging::filled` の鮮度検査の基準値。`fill_resident_
     /// weight_grad` が今回の走査中に書き込む値と、後続 `step()` が
     /// 期待する値を一致させるため、逆伝播の副作用より前に確定させる）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::backward_device_param_store` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn backward(&self, tape: &Tape, loss: &Var<'_>) -> Result<Gradients, AutodiffError> {
         self.check_not_poisoned().map_err(AutodiffError::Backend)?;
         self.check_device(tape).map_err(AutodiffError::Backend)?;
@@ -2346,6 +2398,8 @@ impl DeviceParamStore {
     /// 冒頭「状態機械」参照。連結バッファは単一カーネル起動で更新される
     /// ため「一部だけ更新された」状態は構造的に発生しないが、起動失敗時の
     /// バッファ内容は不定になりうるため隔離する）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step(
         &mut self,
         tape: &Tape,
@@ -2989,6 +3043,8 @@ impl DeviceParamStore {
     /// （[`BackendOps::captured_segment_key`] を一切呼ばない。常に
     /// [`BackendOps::adam_step_device_tracked`] の直接実行。スコープ外
     /// として実装計画で明記済み）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_adam` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_adam(
         &mut self,
         tape: &Tape,
@@ -3011,6 +3067,8 @@ impl DeviceParamStore {
 
     /// [`AdamWConfig`]（decoupled weight decay。`crate::nn::optim::
     /// adamw::AdamW` と同一の演算列）版の [`Self::step_adam`]。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_adamw` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_adamw(
         &mut self,
         tape: &Tape,
@@ -3437,6 +3495,8 @@ impl DeviceParamStore {
     /// 場合は、以後の RmsProp 呼び出しを常に拒否する（`step_adam_impl`
     /// の同種ガードと対称。stale な `square_avg`／`grad_avg`／
     /// `momentum_buf` の再利用を防ぐ）。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_rmsprop` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_rmsprop(
         &mut self,
         tape: &Tape,
@@ -3742,6 +3802,8 @@ impl DeviceParamStore {
     /// `initial_accumulator_value`／`eps` を確定し、以後の変更を拒否
     /// する（`lr` のみ可変）。SGD／Adam 系／RmsProp／LAMB のいずれかで
     /// 使用済みのストアに対する呼び出しは常に拒否する。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_adagrad` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_adagrad(
         &mut self,
         tape: &Tape,
@@ -4024,6 +4086,8 @@ impl DeviceParamStore {
     /// 以後の変更を拒否する（`lr` のみ可変）。SGD／Adam 系／RmsProp／
     /// Adagrad のいずれかで使用済みのストアに対する呼び出しは常に
     /// 拒否する。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_lamb` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_lamb(
         &mut self,
         tape: &Tape,
@@ -4300,6 +4364,8 @@ impl DeviceParamStore {
     /// 点。`fandhe_ai::compat::Sequential::apply_parameters` へそのまま
     /// 渡せる並び順で返す）。#1023 により連結バッファの download も
     /// 1 回（`download_split`）へ縮退した。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::sync_device_param_store_to_host` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn sync_to_host(&self, tape: &Tape) -> Result<Vec<Tensor<f32>>, BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
@@ -4390,6 +4456,8 @@ impl DeviceParamStore {
     /// `any_resident == false` のまま `grad_staging` を確保することが
     /// ある（`step()` の graph capture 分岐参照）ため、staging の有無
     /// だけでは capability を誤判定しうる。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::resident_grads_to_host` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn resident_grads_to_host(
         &self,
         tape: &Tape,
@@ -4445,6 +4513,8 @@ impl DeviceParamStore {
     /// MissingGradient`] で fail-closed に拒否する（`SequentialVars::
     /// trainable_grads` と同じ方針。一部 slot だけの部分成功を返さない）。
     /// shape 不一致は [`BackendError::InvalidArgument`]。
+    ///
+    /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::param_grads_to_host` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn param_grads_to_host(
         &self,
         tape: &Tape,
