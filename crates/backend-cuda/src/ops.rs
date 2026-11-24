@@ -2869,11 +2869,6 @@ impl CudaBackendOps {
         }
 
         if numel == 0 {
-            if out.is_some() {
-                return Err(BackendError::Unsupported(format!(
-                    "{name}: empty output is handled by the allocating path"
-                )));
-            }
             // 早期 return でも poison 状態・世代は fail-closed に検査する
             // （`relu_backward_mask_device_core` の `numel == 0` と同じ理由）。
             context_cache::begin_driver_call_waiting(
@@ -2886,6 +2881,13 @@ impl CudaBackendOps {
                 |e| BackendError::CudaUnavailable(e.to_string()),
                 || self.device_handle_raw(),
             )?;
+            // `out` ありの空形状は確保経路へ任せる `Unsupported` だが、返す前に出力を含む全バッファの
+            // 世代・poison を検査済みにする（`StaleDeviceGeneration` を `Unsupported` で隠さない。設計 §3）。
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
             let mem = static_cuda_memory(self.ordinal, &device)?;
             return Ok(Some(mem.alloc_zeroed(&shape)?));
         }
@@ -2971,11 +2973,6 @@ impl CudaBackendOps {
         }
 
         if numel == 0 {
-            if out.is_some() {
-                return Err(BackendError::Unsupported(format!(
-                    "{name}: empty output is handled by the allocating path"
-                )));
-            }
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
                 &resident_generations,
@@ -2986,6 +2983,13 @@ impl CudaBackendOps {
                 |e| BackendError::CudaUnavailable(e.to_string()),
                 || self.device_handle_raw(),
             )?;
+            // `out` ありの空形状は確保経路へ任せる `Unsupported` だが、返す前に出力を含む全バッファの
+            // 世代・poison を検査済みにする（`StaleDeviceGeneration` を `Unsupported` で隠さない。設計 §3）。
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
             let mem = static_cuda_memory(self.ordinal, &device)?;
             return Ok(Some(mem.alloc_zeroed(&logical)?));
         }
@@ -4749,6 +4753,13 @@ impl BackendOps for CudaBackendOps {
         bias: Option<&Tensor<f32>>,
         act: Activation,
     ) -> Result<Tensor<f32>, BackendError> {
+        // 融合・合成いずれの経路でも、未対応の活性化（Sigmoid・Tanh 等）は GEMM・出力確保より前に
+        // `Unsupported` で拒否する（イシュー #4371。bias 形状による経路差で拒否のタイミングを変えない）。
+        if !matches!(act, Activation::None | Activation::Relu) {
+            return Err(BackendError::Unsupported(format!(
+                "gemm_bias_act: unsupported activation {act:?}"
+            )));
+        }
         let out_shape = fandhe_ai_tensor_core::gemm_out_shape(a.shape(), b.shape())
             .map_err(BackendError::ShapeMismatch)?;
         let (m, k) = (a.shape()[0] as u32, a.shape()[1] as u32);

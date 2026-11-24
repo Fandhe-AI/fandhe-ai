@@ -333,7 +333,7 @@ pub(super) fn activation_forward_device_core(
     let fill = |dst: &mut [f32]| match act {
         Activation::Sigmoid => {
             for (o, &x) in dst.iter_mut().zip(xs.iter()) {
-                *o = crate::rnn_cell::sigmoid_scalar(x);
+                *o = fandhe_ai_tensor_core::scalar_op::sigmoid_scalar(x);
             }
         }
         _ => crate::elementwise::tanh_slice(xs, dst),

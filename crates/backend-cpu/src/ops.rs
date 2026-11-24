@@ -1115,6 +1115,13 @@ impl BackendOps for CpuBackendOps {
         bias: Option<&Tensor<f32>>,
         act: Activation,
     ) -> Result<Tensor<f32>, BackendError> {
+        // 融合・合成いずれの経路でも、未対応の活性化（Sigmoid・Tanh 等）は GEMM・出力確保より前に
+        // `Unsupported` で拒否する（イシュー #4371。bias 形状による経路差で拒否のタイミングを変えない）。
+        if !matches!(act, Activation::None | Activation::Relu) {
+            return Err(BackendError::Unsupported(format!(
+                "gemm_bias_act: unsupported activation {act:?}"
+            )));
+        }
         let out_shape = fandhe_ai_tensor_core::gemm_out_shape(a.shape(), b.shape())
             .map_err(BackendError::ShapeMismatch)?;
         let (m, k) = (a.shape()[0], a.shape()[1]);
@@ -1219,6 +1226,11 @@ impl BackendOps for CpuBackendOps {
         bias: Option<DeviceBufferView<'_>>,
         act: Activation,
     ) -> Result<Tensor<f32>, BackendError> {
+        if !matches!(act, Activation::None | Activation::Relu) {
+            return Err(BackendError::Unsupported(format!(
+                "gemm_resident_rhs_act: unsupported activation {act:?}"
+            )));
+        }
         gemm_resident_rhs_impl(a, w, bias, act)
     }
 

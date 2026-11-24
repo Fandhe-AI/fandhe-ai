@@ -104,6 +104,14 @@ fn same(a: f32, b: f32) -> bool {
     (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
 }
 
+/// 要素ごとの bit 一致（`same`。`assert_eq!` の `==` は +0.0 と -0.0 を区別しない）。
+fn assert_bits_eq(a: &[f32], b: &[f32], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}: len");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!(same(*x, *y), "{what}: idx {i}: {x:?} vs {y:?}");
+    }
+}
+
 #[test]
 #[ignore = "CUDA 実機必須"]
 fn forward_matches_cpu_part_under_req2_judgement() {
@@ -140,7 +148,11 @@ fn forward_matches_cpu_part_under_req2_judgement() {
             let mut out = upload_cuda(&cu, &vec![f32::NAN; r * c], &[r, c]);
             cu.activation_forward_device_into_tracked(act, view(&xc), &mut out, &token)
                 .expect("cuda fwd into");
-            assert_eq!(download(&cu, &out), got, "{act:?} {r}x{c}: into == alloc");
+            assert_bits_eq(
+                &download(&cu, &out),
+                &got,
+                &format!("{act:?} {r}x{c}: into == alloc"),
+            );
         }
         println!("[act fwd {act:?}] total bit_mismatch={bits}/{total}");
     }
@@ -216,10 +228,10 @@ fn backward_matches_cpu_part_for_both_g_layouts() {
                     &token,
                 )
                 .expect("cuda bwd into");
-                assert_eq!(
-                    download(&cu, &out),
-                    got,
-                    "{act:?} {layout:?} {r}x{c}: into == alloc"
+                assert_bits_eq(
+                    &download(&cu, &out),
+                    &got,
+                    &format!("{act:?} {layout:?} {r}x{c}: into == alloc"),
                 );
             }
         }

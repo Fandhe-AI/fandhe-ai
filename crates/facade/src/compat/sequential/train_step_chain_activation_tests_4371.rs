@@ -27,6 +27,7 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
 };
 use fandhe_ai_tensor_core::Device;
+#[cfg(unix)]
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 use super::train_step_chain_tests_3251::xorshift_fill;
@@ -43,6 +44,8 @@ enum Cmp {
     /// 全要素 bit 一致（NaN のみクラス一致）。CPU。
     BitExact,
     /// bit 一致、または不一致要素がすべて統一複合判定に合格。GPU 実機。
+    /// CUDA 実機テスト（`cfg(unix)`）だけが構築する。非 unix では未構築で dead_code になるため cfg で外す。
+    #[cfg(unix)]
     BitOrComposite,
 }
 
@@ -96,6 +99,7 @@ fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Sta
         match cmp {
             Cmp::BitExact => panic!("{what} idx {i}: {fa} vs {fe} (bit mismatch)"),
             // 長さ・有限性の食い違いは複合判定が不合格にする（非有限は false）。
+            #[cfg(unix)]
             Cmp::BitOrComposite => assert!(
                 composite_close_f32(fa, fe),
                 "{what} idx {i}: {fa} vs {fe} (outside the unified composite judgement)"
