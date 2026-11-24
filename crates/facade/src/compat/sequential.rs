@@ -2901,8 +2901,8 @@ impl Sequential {
     /// 学習・常駐・保存経路の扱いは [`Sequential::add_adaptive_max_pool2d`] と同じ。
     ///
     /// `[B, T, D]` の系列方向の平均は本層ではなく [`Sequential::add_mean`]
-    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` の L 軸だけを縮約する。rank 4 は
-    /// `RankMismatch` で拒否される）。
+    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` では L 軸、rank 4 の
+    /// `[N, C, H, W]` では H・W 軸を集約する。`[B, T, D]` の T 軸は集約対象にならない）。
     ///
     /// ```
     /// use fandhe_ai::compat::Sequential;

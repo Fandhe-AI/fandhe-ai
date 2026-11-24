@@ -22889,16 +22889,24 @@ const LR_SCHEDULER_EXT_NAMES: [&str; 5] = [
     "SequentialLr",
 ];
 
-/// `pub use` の use tree を宣言単位（完全なパス + `as` 別名）の
-/// エントリへ展開する（[`scan_lr_scheduler_ext_items`] の下請け）。
-/// `tokens[i..]` の 1 ノード（単一パス or `{ ... }` グループ）を `prefix`
-/// 付きで解析し、`(完全パスのセグメント列, 別名)` を `out` へ積んで
-/// 消費後の index を返す。`*`（glob）は個別の識別子を持たないため積まない。
-fn lr_ext_parse_use_tree(
+/// `pub use` の use tree の 1 エントリ（完全パス・`as` 別名・グロブ末尾か）。
+/// グロブ（`*`）は個別の識別子を持たないため、`path` は祖先パスまでで `glob = true`。
+struct UseTreeEntry {
+    path: Vec<String>,
+    alias: Option<String>,
+    glob: bool,
+}
+
+/// `pub use` の use tree を宣言単位（完全なパス + `as` 別名 + グロブ）の
+/// エントリへ展開する共通パーサ（[`scan_lr_scheduler_ext_items`]・
+/// [`scan_mean_layer_exposure`] の下請け）。`tokens[i..]` の 1 ノード（単一パス or
+/// `{ ... }` グループ）を `prefix` 付きで解析し、エントリを `out` へ積んで
+/// 消費後の index を返す。
+fn parse_use_tree_entries(
     tokens: &[String],
     mut i: usize,
     prefix: &[String],
-    out: &mut Vec<(Vec<String>, Option<String>)>,
+    out: &mut Vec<UseTreeEntry>,
 ) -> usize {
     let mut path: Vec<String> = prefix.to_vec();
     if tokens.get(i).map(String::as_str) == Some(":")
@@ -22918,12 +22926,19 @@ fn lr_ext_parse_use_tree(
                         }
                         Some(",") => i += 1,
                         None => break,
-                        _ => i = lr_ext_parse_use_tree(tokens, i, &path, out),
+                        _ => i = parse_use_tree_entries(tokens, i, &path, out),
                     }
                 }
                 return i;
             }
-            Some("*") => return i + 1,
+            Some("*") => {
+                out.push(UseTreeEntry {
+                    path,
+                    alias: None,
+                    glob: true,
+                });
+                return i + 1;
+            }
             Some(seg) if seg != "as" && seg != "," && seg != "}" => {
                 path.push(seg.to_string());
                 i += 1;
@@ -22944,13 +22959,55 @@ fn lr_ext_parse_use_tree(
         i += 2;
     }
     // `a::b::{self}` のように `self` で終わる場合は直前セグメントを葉とみなす。
+    // 追加の有無は `self` を戻す前の長さで判定する（`nn::{self}` は親 `nn` 自体の再公開）。
+    let consumed = path.len() > prefix.len();
     if path.last().map(String::as_str) == Some("self") && path.len() > 1 {
         path.pop();
     }
-    if path.len() > prefix.len() {
-        out.push((path, alias));
+    if consumed {
+        out.push(UseTreeEntry {
+            path,
+            alias,
+            glob: false,
+        });
     }
     i
+}
+
+/// [`parse_use_tree_entries`] の旧インターフェース（グロブを捨て `(パス, 別名)` を返す）。
+fn lr_ext_parse_use_tree(
+    tokens: &[String],
+    i: usize,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) -> usize {
+    let mut entries = Vec::new();
+    let next = parse_use_tree_entries(tokens, i, prefix, &mut entries);
+    out.extend(
+        entries
+            .into_iter()
+            .filter(|e| !e.glob)
+            .map(|e| (e.path, e.alias)),
+    );
+    next
+}
+
+/// 正規化済み `pub use` 文 `body`（`pub use ...`）を共通パーサでエントリへ展開する。
+fn use_tree_entries_of_stmt(body: &str) -> Vec<UseTreeEntry> {
+    let toks = tokenize_including_punctuation(body);
+    let mut i = 0;
+    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
+        i += 1;
+    }
+    let mut out = Vec::new();
+    while i < toks.len() {
+        if toks[i] == "," {
+            i += 1;
+        } else {
+            i = parse_use_tree_entries(&toks, i, &[], &mut out);
+        }
+    }
+    out
 }
 
 /// 正ガード・自己テストが共用する検出本体。`content` の `pub use` を
@@ -53472,140 +53529,32 @@ fn workspace_declares_add_mean_only_in_facade_sequential() {
     assert_eq!(found, expected, "add_mean の定義元集合が承認形とずれている");
 }
 
-/// `pub use` 文の use ツリーを枝ごとにたどり、グロブ（`*`）へ至る経路（その枝の祖先パス）に
-/// `fandhe_ai_autodiff` か `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に
-/// 判定すると、`pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを
-/// 誤検出するため（Codex P2・PR #4456）。
+/// 共通 use ツリー解析の結果から、グロブ（`*`）へ至る枝の祖先パスに `fandhe_ai_autodiff` か
+/// `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に判定すると、
+/// `pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを誤検出するため
+/// （Codex P2・PR #4456）。
 fn use_tree_has_scoped_glob(body: &str) -> bool {
-    let mut toks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for c in body.chars() {
-        if c.is_whitespace() || matches!(c, '{' | '}' | ',' | '*' | ':') {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            if !c.is_whitespace() {
-                toks.push(c.to_string());
-            }
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    let mut i = 0;
-    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
-        i += 1;
-    }
-    // 各 `{` 階層の祖先パス（識別子列）を積むスタック。
-    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
-    let mut path: Vec<String> = Vec::new();
-    for t in &toks[i..] {
-        match t.as_str() {
-            ":" => {}
-            "{" => {
-                let mut anc = stack.last().cloned().unwrap_or_default();
-                anc.extend(std::mem::take(&mut path));
-                stack.push(anc);
-            }
-            "}" => {
-                path.clear();
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-            }
-            "," => path.clear(),
-            "*" => {
-                let anc = stack.last().cloned().unwrap_or_default();
-                if anc
-                    .iter()
-                    .chain(path.iter())
-                    .any(|s| s == "fandhe_ai_autodiff" || s == "nn")
-                {
-                    return true;
-                }
-            }
-            other => path.push(other.to_string()),
-        }
-    }
-    false
+    use_tree_entries_of_stmt(body).iter().any(|e| {
+        e.glob
+            && e.path
+                .iter()
+                .any(|s| s == "fandhe_ai_autodiff" || s == "nn")
+    })
 }
 
-/// 正規化済み `pub use` 文 `body` の use ツリーを枝ごとにたどり、各葉の完全パス（祖先
-/// パス + 葉。`as` 別名は捨てる）のうち、`fandhe_ai_autodiff` を含み、かつ末尾（葉。
-/// `self` は親モジュール自身を指すため 1 つ戻す）が `names` のいずれかであるものがあれば
-/// true を返す。`pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
+/// 共通 use ツリー解析の結果から、各葉の完全パス（`as` 別名は捨てる。`self` は
+/// [`parse_use_tree_entries`] が親モジュールへ戻し済み）のうち、`fandhe_ai_autodiff` を含み、
+/// かつ末尾（葉）が `names` のいずれかであるものがあれば true を返す。
+/// `pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
 /// `nn::{self as layers}` のように親モジュールを再公開して `layers::Mean` へ到達する迂回を
 /// 検出するための補助。別の枝の `crate::nn as layers` は `fandhe_ai_autodiff` を経由しない
 /// ため対象外（Codex P2・Bugbot Low・PR #4456）。
 fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
-    let mut toks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for c in body.chars() {
-        if c.is_whitespace() || matches!(c, '{' | '}' | ',' | '*' | ':') {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            if !c.is_whitespace() {
-                toks.push(c.to_string());
-            }
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    let mut i = 0;
-    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
-        i += 1;
-    }
-    let is_hit = |full: &[String]| -> bool {
-        let mut p: Vec<&String> = full.iter().collect();
-        if p.last().map(|s| s.as_str()) == Some("self") {
-            p.pop();
-        }
-        p.iter().any(|s| s.as_str() == "fandhe_ai_autodiff")
-            && p.last().is_some_and(|s| names.contains(&s.as_str()))
-    };
-    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
-    let mut path: Vec<String> = Vec::new();
-    let mut j = i;
-    while j < toks.len() {
-        let t = toks[j].as_str();
-        match t {
-            ":" | "*" => {}
-            "{" => {
-                let mut anc = stack.last().cloned().unwrap_or_default();
-                anc.extend(std::mem::take(&mut path));
-                stack.push(anc);
-            }
-            "}" | "," => {
-                if !path.is_empty() {
-                    let mut full = stack.last().cloned().unwrap_or_default();
-                    full.extend(std::mem::take(&mut path));
-                    if is_hit(&full) {
-                        return true;
-                    }
-                }
-                if t == "}" && stack.len() > 1 {
-                    stack.pop();
-                }
-            }
-            "as" => j += 1, // 別名識別子は葉ではない
-            other => path.push(other.to_string()),
-        }
-        j += 1;
-    }
-    if !path.is_empty() {
-        let mut full = stack.last().cloned().unwrap_or_default();
-        full.extend(path);
-        if is_hit(&full) {
-            return true;
-        }
-    }
-    false
+    use_tree_entries_of_stmt(body).iter().any(|e| {
+        !e.glob
+            && e.path.iter().any(|s| s == "fandhe_ai_autodiff")
+            && e.path.last().is_some_and(|s| names.contains(&s.as_str()))
+    })
 }
 
 /// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
