@@ -14,11 +14,12 @@ fn t(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
 }
 
 fn dense(tensor: &Tensor<f32>) -> Vec<f32> {
+    // 取得失敗を空 Vec へ潰すと zip 比較が 0 要素で通過しうるため、失敗は panic にする。
     tensor
         .contiguous()
         .as_slice()
         .map(|s| s.to_vec())
-        .unwrap_or_default()
+        .expect("test fixture: contiguous() 後は as_slice が取得できるはず")
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -288,6 +289,11 @@ fn upstream_non_contiguous_grad_propagates_through_transpose() {
     // d/dx mean((x-0)^2) = 2x / N
     let expected: Vec<f32> = seq(&[2, 3, 4]).iter().map(|v| 2.0 * v / 24.0).collect();
     let got = dense(dx);
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "勾配の要素数が期待値と一致しない"
+    );
     for (a, b) in got.iter().zip(&expected) {
         assert!((a - b).abs() < 1e-6, "{a} vs {b}");
     }

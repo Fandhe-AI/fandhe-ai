@@ -183,5 +183,5 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - 構築時の検査順（固定）: `Permute` は空 → 範囲外 → 重複 → `dims[0] != 0`、`Transpose` は `dim0 == 0 || dim1 == 0`。ランク照合は forward まで延期し `Var`／`Tensor` の `ShapeError` に委ねる
 - 保存・export は #4404。それまでは `LayerSpec::Unsupported { kind }` を積み、`save_model` は `UnsupportedModel`、ONNX export は `UnsupportedLayer`（テストで固定。#4404 で反転）
 - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`（`build_device_chain_steps` が Linear 系以外を扱わないため）
-- **非 contiguous の事実**: 層は `Var::permute`／`Tensor::permute` の view をそのまま返す（承認記録の文面どおり）。恒等でない入れ替えの直後に `add_flatten`（reshape）を置くと、tape 経路・host 経路とも同じ `NonContiguousReshape` になる。間に活性化や Conv1d を挟めば通る。層内で `contiguous()` するかは本実装では変えておらず、変えるなら別判断（所有者へ戻す論点）
+- **非 contiguous の事実**: 層は `Var::permute`／`Tensor::permute` の view をそのまま返す（承認記録の文面どおり）。実際に非 contiguous な出力（長さ 1 の軸の stride は `is_contiguous` が無視するため `[2,1,4]` への `add_transpose(1,2)` は連続）の直後に `add_flatten`（reshape）を置くと、tape 経路・host 経路とも同じ `NonContiguousReshape` になる。間に活性化や Conv1d を挟めば通る。層内で `contiguous()` するかは本実装では変えておらず、変えるなら別判断（所有者へ戻す論点）
 - 検証: CPU の bit 一致（素朴な添字ループ参照・ランク 2〜5・非対称な順列）、backward（逆順列の勾配と bit 一致）、`gradcheck`（承認済みの閾値組。`checked_elements` も検査）。GPU 実機は新しい Op・カーネルがないため追加せず未実測

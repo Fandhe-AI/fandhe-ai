@@ -4892,15 +4892,24 @@ fn workspace_declares_data_hooks_names_only_in_tensor_core_data() {
     let mut found_fns: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
 
-    let Ok(entries) = std::fs::read_dir(&crates_dir) else {
+    let entries = std::fs::read_dir(&crates_dir).unwrap_or_else(|e| {
         panic!(
-            "workspace crates ディレクトリが読めない: {}",
+            "workspace crates ディレクトリが読めない: {}: {e}",
             crates_dir.display()
-        );
-    };
+        )
+    });
+    // 個別エントリの列挙エラーを握り潰すと、読めなかったクレートが未検査のまま
+    // 宣言数比較に合格しうるため、エラーが起きたディレクトリを示して失敗させる。
     let mut crate_dirs: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
+        .map(|e| {
+            e.unwrap_or_else(|err| {
+                panic!(
+                    "workspace crates の列挙中にエラー: {}: {err}",
+                    crates_dir.display()
+                )
+            })
+            .path()
+        })
         .filter(|p| p.is_dir())
         .collect();
     crate_dirs.sort();
@@ -53519,6 +53528,30 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
             i = (end + 1).min(tokens.len());
             continue;
         }
+        // 可視性を問わない `use` の別名（`use ...::Permute as P;`）と、層型を右辺に取る
+        // `type X = ...Permute;`。別名を後から `pub use` されても内部層型が公開面に現れるため、
+        // 別名の導入そのものを拒否する（元の名前を経由しない迂回経路の遮断）。
+        if tokens[i] == "use" || tokens[i] == "type" {
+            let mut end = i + 1;
+            while end < tokens.len() && tokens[end] != ";" {
+                end += 1;
+            }
+            let stmt = &tokens[i + 1..end.min(tokens.len())];
+            let has_layer = stmt.iter().any(|t| t == "Permute" || t == "Transpose");
+            if tokens[i] == "use" && has_layer && stmt.iter().any(|t| t == "as") {
+                offending.push("use が Permute／Transpose へ別名を付けている".to_string());
+            }
+            if tokens[i] == "type"
+                && has_layer
+                && stmt.iter().any(|t| t == "=")
+                && !matches!(
+                    stmt.first().map(String::as_str),
+                    Some("Permute") | Some("Transpose")
+                )
+            {
+                offending.push("type 別名が Permute／Transpose を参照している".to_string());
+            }
+        }
         if matches!(tokens[i].as_str(), "trait" | "struct" | "enum" | "type")
             && matches!(
                 tokens.get(i + 1).map(String::as_str),
@@ -53563,6 +53596,9 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "pub struct Permute;",
         "pub enum Transpose {}",
         "pub mod permute {}",
+        "use fandhe_ai_autodiff::nn::Permute as P;\npub use self::P as Q;",
+        "use fandhe_ai_autodiff::nn::{Linear, Transpose as T};",
+        "pub type Alias = fandhe_ai_autodiff::nn::Permute;",
     ] {
         assert!(
             !scan_axis_swap_layer_reexports_and_declarations(bad).is_empty(),

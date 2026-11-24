@@ -6,7 +6,8 @@
 //! - 構築検査（空・範囲外・重複・バッチ軸）と forward 時の遅延検査（ランク・軸範囲）
 //! - 数値: tape 経路（`forward`）・host 経路（`predict`）・`Var` 直呼びの bit 一致
 //! - 学習経路（`fit`）・バッチ独立性・`FunctionalBuilder::apply`
-//! - 直後の `add_flatten` は非 contiguous のため両経路で同じ `NonContiguousReshape`
+//! - 実際に非 contiguous な出力を直後の `add_flatten` へ渡すと両経路で同じ `NonContiguousReshape`
+//!   （長さ 1 の軸は stride が無視され連続のままなので、その場合は成功する）
 //! - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`
 //! - 保存・ONNX export は #4404 まで型付きエラーで拒否（#4404 で反転する現行挙動の固定）
 
@@ -287,6 +288,43 @@ fn predict_resident_matches_predict_and_input_paths_are_unsupported() {
     );
 
     // predict_resident_input／train_step_resident は Unsupported（拒否後も store は使える）。
+    // 拒否側は Linear のみのモデルが受理されること（対照）を確認したうえで、追加した軸入れ替え層
+    // だけが拒否要因になる構成（Unflatten など他の非対応層を含めない）で検証する。
+    let control = Sequential::new().add_linear(4, 6, 41).unwrap();
+    let control_store = control.init_device_param_store(&tape).unwrap();
+    let control_rx = tape.upload_resident(&control_store, &x).unwrap();
+    control
+        .predict_resident_input(&control_store, &control_rx)
+        .expect("Linear のみのモデルは常駐チェーンで受理されるはず（対照）");
+    let reject_models = [
+        Sequential::new()
+            .add_linear(4, 6, 41)
+            .unwrap()
+            .add_permute(vec![0, 1])
+            .unwrap(),
+        Sequential::new()
+            .add_linear(4, 6, 41)
+            .unwrap()
+            .add_transpose(1, 1)
+            .unwrap(),
+    ];
+    for reject in &reject_models {
+        let mut rstore = reject.init_device_param_store(&tape).unwrap();
+        let rrx = tape.upload_resident(&rstore, &x).unwrap();
+        let rerr = reject.predict_resident_input(&rstore, &rrx).unwrap_err();
+        assert!(
+            matches!(rerr, AutodiffError::Backend(BackendError::Unsupported(_))),
+            "{rerr:?}"
+        );
+        let rry = tape.upload_resident(&rstore, &ramp(&[3, 6], 0.5)).unwrap();
+        let rerr = reject
+            .train_step_resident(&mut rstore, &rrx, &rry, &SgdConfig::new(0.05))
+            .unwrap_err();
+        assert!(
+            matches!(rerr, AutodiffError::Backend(BackendError::Unsupported(_))),
+            "{rerr:?}"
+        );
+    }
     let mut store = model.init_device_param_store(&tape).unwrap();
     let rx = tape.upload_resident(&store, &x).unwrap();
     let err = model.predict_resident_input(&store, &rx).unwrap_err();

@@ -11,8 +11,10 @@
 //! - 添字は 0 始まりでバッチ軸（軸 0）を含む。バッチ軸は動かせない
 //!   （`fit`／`predict_batches` でサンプルが混ざる経路を作らないため。構築時に拒否）。
 //! - 出力は入力の **view**（非 contiguous になりうる）。層内で `contiguous()` しない
-//!   （承認記録どおり）。そのため直後の `Flatten`（reshape）は
-//!   `ShapeError::NonContiguousReshape` になる。間に活性化や Conv1d を挟むこと。
+//!   （承認記録どおり）。そのため、実際に非 contiguous な
+//!   出力（長さ 1 の軸の stride は `is_contiguous` が無視するため、例えば `[2,1,4]` への
+//!   `Transpose(1,2)` は連続のまま）を直後の `Flatten`（reshape）へ渡すときに限り
+//!   `ShapeError::NonContiguousReshape` になる。その場合は間に活性化や Conv1d を挟むこと。
 //! - 入力ランクとの照合は forward まで遅延し、`Var`／`Tensor` の `ShapeError` に委ねる
 //!   （tape 経路と host 経路で同じ判定。検査は tape へ push する前に終わる）。
 
