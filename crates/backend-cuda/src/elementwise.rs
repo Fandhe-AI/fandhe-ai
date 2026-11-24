@@ -670,7 +670,11 @@ impl CudaElementwise {
 
     /// 二項形シグネチャ `(a, b, out, int numel, int tail...)` のカーネルを
     /// 起動する共通プリミティブ（`launch_binary_resident`／
-    /// `launch_relu_mask_select_resident` の 2 経路だけが呼ぶ。非公開）。
+    /// `launch_relu_mask_select_resident`／`launch_activation_forward_resident`／
+    /// `launch_activation_backward_resident` の 4 経路だけが呼ぶ。非公開）。
+    /// 経路ごとの `tail`（整数引数）は、二項 elementwise が空、ReLU マスク選択が
+    /// `[rows, cols, g_transposed]`、活性化 forward が `[act_code]`、活性化 backward が
+    /// `[rows, cols, g_transposed, act_code]`（整数 4 個）。
     /// `a.len()==b.len()==out.len()==numel` の検証と `numel == 0` の早期
     /// return、`unsafe` の起動ブロックをここへ 1 か所に集約する（#3221 で
     /// `launch_binary_resident` から移設。`unsafe` ブロック数は不変）。
@@ -706,7 +710,7 @@ impl CudaElementwise {
         }
 
         let cfg = elementwise_launch_config(numel as u32);
-        // 引数列は固定長配列で組む（非空起動ごとのヒープ確保を避ける。`tail` は現状 3 個以下）。
+        // 引数列は固定長配列で組む（非空起動ごとのヒープ確保を避ける。`tail` は現状 4 個以下）。
         let mut ints_buf = [0i32; 8];
         if tail.len() + 1 > ints_buf.len() {
             return Err(CudaError::InvalidElementwiseShape {

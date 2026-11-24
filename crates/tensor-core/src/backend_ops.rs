@@ -7168,6 +7168,13 @@ mod tests {
             let w = Tensor::new(vec![1.0f32], &[1, 1]).unwrap();
             let r = ops.gemm_bias_act(&a, &w, None, act);
             assert!(matches!(r, Err(BackendError::Unsupported(m)) if m.contains("gemm_bias_act")));
+            // 有効な rank 2 の常駐 RHS でも、GEMM 呼び出し前の事前チェックで拒否される。
+            let w_view = DeviceBufferView::new(&b, 0, &[1, 1]).unwrap();
+            let r = ops.gemm_resident_rhs_act(&a, w_view, None, act);
+            assert!(matches!(
+                r,
+                Err(BackendError::Unsupported(m)) if m.contains("gemm_resident_rhs_act: unsupported activation")
+            ));
         }
         assert!(!token.is_set());
     }
