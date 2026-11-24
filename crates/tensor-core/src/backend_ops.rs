@@ -4621,8 +4621,10 @@ pub trait BackendOps {
     /// 受け付けていた）。実装しないバックエンド（既定実装を継承する ROCm など）は `scale` を見ずに既定の
     /// [`BackendError::Unsupported`] を返す（`_into` 版だけ未実装のバックエンドの `_into` 入口も同じ。
     /// 呼び出し元は確保版へ移り、そこで検証される）。検証順序は
-    /// 既存の検査（デバイス・形状・空形状の `Unsupported`・target 値・出力形状）のあとで、書き込みの前。
-    /// チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
+    /// 既存の検査（デバイス・形状・空形状の `Unsupported`・出力形状。ホストで target 値を検査する CPU は
+    /// それも含む）のあとで、書き込み・encode の前。CUDA・Metal は target 値をカーネル内で検査するため、
+    /// 不正ラベルと非有限 `scale` が同居する呼び出しでは `scale` の拒否が先になり、カーネルは起動しない
+    /// （Metal の `token` も立たない）。チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
     /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>。
     ///
     /// # 空形状
