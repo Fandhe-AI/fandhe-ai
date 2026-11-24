@@ -136,6 +136,7 @@ use fandhe_ai_autodiff::nn::{
     TransformerVars, Unflatten, Unfold, Upsample, ZeroPad2d, conv2d_forward_low_precision,
     linear_forward_low_precision, multihead_attention_forward_low_precision,
 };
+use fandhe_ai_autodiff::nn::{Permute, Transpose};
 use fandhe_ai_tensor_core::{Activation, BackendOps, ScalarDType};
 
 /// `Sequential::train_step_resident` が学習チェーン本体として呼ぶ関数の型（イシュー #3254）。
@@ -3069,6 +3070,72 @@ impl Sequential {
         let layer = ChannelShuffle::new(groups)?;
         self.inner.push(Box::new(layer));
         self.specs.push(LayerSpec::ChannelShuffle { groups });
+        Ok(self)
+    }
+
+    /// 軸入れ替え層を追加する（`nn::Permute`。イシュー #4403・設計 #4400・承認 #4401）。
+    /// `dims` の順に軸を並べ替える（PyTorch `x.permute(0, 2, 1)`／Keras `Permute((2, 1))` 相当）。
+    /// 添字は 0 始まりで**バッチ軸込み**、`dims[0] == 0` 固定（バッチ軸は動かせない）。
+    /// 空・範囲外・重複・`dims[0] != 0` は即時 `Err`（`AutodiffError::InvalidArgument`）。
+    /// 入力ランクとの不一致は forward 時の `Err`（`Shape`。遅延検査）。
+    ///
+    /// 出力は入力の view（非 contiguous になりうる）で、層内で `contiguous()` しない。
+    /// そのため実際に非 contiguous な出力（長さ 1 の軸の stride は無視されるので
+    /// 例えば `[2,1,4]` への `add_transpose(1, 2)` は連続のまま）の直後に `add_flatten` を置くと
+    /// `NonContiguousReshape` になる（活性化自体が必要なら間に `add_relu` を挟む〈負の要素は 0 になり値が変わる〉。値を保つならモデルを分けて出力を `contiguous()` で連続化してから使う。対応する形状で畳み込みが必要なら `add_conv1d`〈ランク 3 入力が必要で値と形状も変わる〉も使える）。出力は `host_slice()` か `contiguous()` で読む。
+    /// 無状態層で、`predict`・`predict_resident`・`fit` を通過する。
+    /// `predict_resident_input`／`train_step_resident` は `Unsupported`。
+    /// 保存（`save_model`）は #4404 まで `UnsupportedModel`、ONNX export は `UnsupportedLayer`。
+    ///
+    /// ```
+    /// use fandhe_ai::Tensor;
+    /// use fandhe_ai::compat::Sequential;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let model = Sequential::new().add_permute(vec![0, 2, 1])?;
+    /// let x = Tensor::new((0..24).map(|v| v as f32).collect(), &[2, 3, 4])?;
+    /// let y = model.predict(&x)?;
+    /// assert_eq!(y.shape(), &[2, 4, 3]);
+    /// assert_eq!(y.contiguous().as_slice().unwrap()[..4], [0.0, 4.0, 8.0, 1.0]);
+    /// assert!(Sequential::new().add_permute(vec![1, 0]).is_err());
+    /// assert!(model.predict(&Tensor::new(vec![0.0; 6], &[2, 3])?).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_permute(mut self, dims: Vec<usize>) -> Result<Self, AutodiffError> {
+        let layer = Permute::new(dims)?;
+        self.inner.push(Box::new(layer));
+        self.specs.push(LayerSpec::Unsupported { kind: "permute" });
+        Ok(self)
+    }
+
+    /// 2 軸を入れ替える層を追加する（`nn::Transpose`。イシュー #4403・承認 #4401）。
+    /// PyTorch `x.transpose(dim0, dim1)` 相当で、`[B, T, D]` と `[B, D, T]` の変換は
+    /// `add_transpose(1, 2)`。添字は 0 始まりでバッチ軸込み、どちらかが 0 なら即時 `Err`
+    /// （`AutodiffError::InvalidArgument`）。`dim0 == dim1` は恒等。軸範囲外は forward 時の
+    /// `Err`（`Shape`。遅延検査）。出力は view で、直後の `add_flatten` の制約・常駐経路・
+    /// 保存・ONNX export の扱いは [`Sequential::add_permute`] と同じ。
+    ///
+    /// ```
+    /// use fandhe_ai::Tensor;
+    /// use fandhe_ai::compat::Sequential;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let model = Sequential::new().add_transpose(1, 2)?;
+    /// let x = Tensor::new((0..24).map(|v| v as f32).collect(), &[2, 3, 4])?;
+    /// let y = model.predict(&x)?;
+    /// assert_eq!(y.shape(), &[2, 4, 3]);
+    /// assert_eq!(y.contiguous().as_slice().unwrap()[..4], [0.0, 4.0, 8.0, 1.0]);
+    /// assert!(Sequential::new().add_transpose(0, 1).is_err());
+    /// assert!(Sequential::new().add_transpose(1, 5)?.predict(&x).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_transpose(mut self, dim0: usize, dim1: usize) -> Result<Self, AutodiffError> {
+        let layer = Transpose::new(dim0, dim1)?;
+        self.inner.push(Box::new(layer));
+        self.specs
+            .push(LayerSpec::Unsupported { kind: "transpose" });
         Ok(self)
     }
 
