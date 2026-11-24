@@ -3082,7 +3082,7 @@ impl Sequential {
     /// 出力は入力の view（非 contiguous になりうる）で、層内で `contiguous()` しない。
     /// そのため実際に非 contiguous な出力（長さ 1 の軸の stride は無視されるので
     /// 例えば `[2,1,4]` への `add_transpose(1, 2)` は連続のまま）の直後に `add_flatten` を置くと
-    /// `NonContiguousReshape` になる（間に `add_relu` などの活性化を挟む。対応する形状で畳み込みが必要なら `add_conv1d`〈ランク 3 入力が必要で値と形状も変わる〉も使える）。出力は `host_slice()` か `contiguous()` で読む。
+    /// `NonContiguousReshape` になる（活性化自体が必要なら間に `add_relu` を挟む〈負の要素は 0 になり値が変わる〉。値を保つならモデルを分けて出力を `contiguous()` で連続化してから使う。対応する形状で畳み込みが必要なら `add_conv1d`〈ランク 3 入力が必要で値と形状も変わる〉も使える）。出力は `host_slice()` か `contiguous()` で読む。
     /// 無状態層で、`predict`・`predict_resident`・`fit` を通過する。
     /// `predict_resident_input`／`train_step_resident` は `Unsupported`。
     /// 保存（`save_model`）は #4404 まで `UnsupportedModel`、ONNX export は `UnsupportedLayer`。

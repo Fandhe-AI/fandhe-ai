@@ -53542,6 +53542,31 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
     let cleaned = strip_raw_identifier_prefix(&cleaned);
     let tokens = tokenize_including_punctuation(&cleaned);
     let mut offending: Vec<String> = Vec::new();
+    // 内部クレート経路の `use` が導入するモジュール別名（`use fandhe_ai_autodiff::nn as core_nn;`）。
+    // 後続の `pub use core_nn::*;` は `fandhe_ai_autodiff` を含まないため、別名を解決して glob を検出する。
+    let mut internal_aliases: Vec<String> = Vec::new();
+    let mut k = 0usize;
+    while k < tokens.len() {
+        if tokens[k] == "use" {
+            let mut end = k + 1;
+            while end < tokens.len() && tokens[end] != ";" {
+                end += 1;
+            }
+            let stmt = &tokens[k + 1..end.min(tokens.len())];
+            if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
+                for (j, t) in stmt.iter().enumerate() {
+                    if t == "as"
+                        && let Some(a) = stmt.get(j + 1)
+                    {
+                        internal_aliases.push(a.clone());
+                    }
+                }
+            }
+            k = end.max(k + 1);
+        } else {
+            k += 1;
+        }
+    }
     let mut i = 0usize;
     while i < tokens.len() {
         if tokens[i] == "pub" && tokens.get(i + 1).map(String::as_str) == Some("use") {
@@ -53555,7 +53580,9 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
                     offending.push(format!("pub use が `{ident}` を含む"));
                 }
             }
-            if path_tokens.iter().any(|t| t == "fandhe_ai_autodiff")
+            if path_tokens
+                .iter()
+                .any(|t| t == "fandhe_ai_autodiff" || internal_aliases.contains(t))
                 && path_tokens.iter().any(|t| t == "*")
             {
                 offending.push("内部クレートの glob 再エクスポート".to_string());
@@ -53573,7 +53600,12 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
             }
             let stmt = &tokens[i + 1..end.min(tokens.len())];
             let has_layer = stmt.iter().any(|t| t == "Permute" || t == "Transpose");
-            if tokens[i] == "use" && has_layer && stmt.iter().any(|t| t == "as") {
+            // `use` は項目ごとに判定する。`as` の直前が層名のときだけ別名付けとみなし、
+            // 同じ文内の無関係な別名（`{Permute, Linear as CoreLinear}`）は誤検知しない。
+            let layer_aliased = stmt.iter().enumerate().any(|(j, t)| {
+                t == "as" && j > 0 && (stmt[j - 1] == "Permute" || stmt[j - 1] == "Transpose")
+            });
+            if tokens[i] == "use" && layer_aliased {
                 offending.push("use が Permute／Transpose へ別名を付けている".to_string());
             }
             if tokens[i] == "type"
@@ -53638,6 +53670,8 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "use fandhe_ai_autodiff::nn::Permute as P;\npub use self::P as Q;",
         "use fandhe_ai_autodiff::nn::{Linear, Transpose as T};",
         "pub type Alias = fandhe_ai_autodiff::nn::Permute;",
+        "use fandhe_ai_autodiff::nn as core_nn;\npub use core_nn::*;",
+        "use fandhe_ai_autodiff as ad;\npub use self::ad::nn::*;",
     ] {
         assert!(
             !scan_axis_swap_layer_reexports_and_declarations(bad).is_empty(),
@@ -53646,6 +53680,7 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
     }
     for ok in [
         "use fandhe_ai_autodiff::nn::{Permute, Transpose};",
+        "use fandhe_ai_autodiff::nn::{Permute, Linear as CoreLinear};",
         "fn f(o: Option<Result<u8, ()>>) { let _ = o.transpose(); }",
         "pub fn add_permute() {}",
     ] {

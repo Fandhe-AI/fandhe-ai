@@ -14,7 +14,7 @@
 //!   （承認記録どおり）。そのため、実際に非 contiguous な
 //!   出力（長さ 1 の軸の stride は `is_contiguous` が無視するため、例えば `[2,1,4]` への
 //!   `Transpose(1,2)` は連続のまま）を直後の `Flatten`（reshape）へ渡すときに限り
-//!   `ShapeError::NonContiguousReshape` になる。その場合は間に ReLU などの活性化を挟むこと（対応する形状で畳み込みが必要なら Conv1d も使えるが、ランク 3 入力が必要で値と形状も変わる）。
+//!   `ShapeError::NonContiguousReshape` になる。その場合は活性化自体が必要なら間に ReLU を挟む（負の要素は 0 になり値が変わる）。値を保ったまま平坦化したいなら、モデルを分けて出力を `contiguous()` で連続化してから reshape する（対応する形状で畳み込みが必要なら Conv1d も使えるが、ランク 3 入力が必要で値と形状も変わる）。
 //! - 入力ランクとの照合は forward まで遅延し、`Var`／`Tensor` の `ShapeError` に委ねる
 //!   （tape 経路と host 経路で同じ判定。検査は tape へ push する前に終わる）。
 
