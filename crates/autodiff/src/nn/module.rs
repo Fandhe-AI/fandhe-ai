@@ -45,6 +45,7 @@ use crate::nn::lrn::LocalResponseNorm;
 use crate::nn::norm::{LayerNorm, RmsNorm};
 use crate::nn::normalization::{GroupNorm, InstanceNorm, group_norm_forward_host};
 use crate::nn::padding::ZeroPad2d;
+use crate::nn::permute::{Permute, Transpose};
 use crate::nn::pixel_shuffle::{PixelShuffle, PixelUnshuffle};
 use crate::nn::pooling::{
     AdaptiveAvgPool1d, AdaptiveAvgPool2d, AdaptiveAvgPool3d, AdaptiveMaxPool1d, AdaptiveMaxPool2d,
@@ -2015,6 +2016,36 @@ impl Module for ChannelShuffle {
         input: &Tensor<f32>,
     ) -> Result<Tensor<f32>, AutodiffError> {
         ChannelShuffle::forward_host(self, ops, input)
+    }
+}
+
+/// `Permute`／`Transpose` の `forward`／`forward_host` への委譲（イシュー #4403）。
+/// パラメータを持たないため `named_parameters` は既定（空）のまま。
+impl Module for Permute {
+    fn forward<'t>(&self, _tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        Permute::forward(self, input)
+    }
+
+    fn forward_host(
+        &self,
+        ops: &dyn BackendOps,
+        input: &Tensor<f32>,
+    ) -> Result<Tensor<f32>, AutodiffError> {
+        Permute::forward_host(self, ops, input)
+    }
+}
+
+impl Module for Transpose {
+    fn forward<'t>(&self, _tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        Transpose::forward(self, input)
+    }
+
+    fn forward_host(
+        &self,
+        ops: &dyn BackendOps,
+        input: &Tensor<f32>,
+    ) -> Result<Tensor<f32>, AutodiffError> {
+        Transpose::forward_host(self, ops, input)
     }
 }
 
@@ -4355,6 +4386,8 @@ mod tests {
         assert!(Module::is_pooling(&Mean::new(1, false).unwrap()));
 
         assert!(!Module::is_pooling(&Relu));
+        assert!(!Module::is_pooling(&Permute::new(vec![0, 2, 1]).unwrap()));
+        assert!(!Module::is_pooling(&Transpose::new(1, 2).unwrap()));
         let linear = Linear::new(3, 2, true, 7).unwrap();
         assert!(!Module::is_pooling(&linear));
     }
