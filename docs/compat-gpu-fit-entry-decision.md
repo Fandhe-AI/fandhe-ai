@@ -250,13 +250,24 @@ impl Sequential {
     - チェーン（`cargo test -p fandhe-ai --release --lib train_step_chain_ce_tests_4363::cuda_ce -- --ignored --nocapture --test-threads=1`）: 同一デバイス（CUDA）の Tape 参照との **bit 一致は成立しなかった**（5 構成・各 4 step の loss と全パラメータで合計 60651/3694044 件が不一致。最大絶対差 2.4e-7・最大相対差 1.4e-2）。**REQ-2 統一複合判定（`parity::compare` の `fail_count == 0`、非有限は fail）は全構成・全 step で合格**。判定は実測前にテストコードで固定した。判定は緩めておらず、外れていないので所有者へ戻す対象はない。tolerance・baseline の数値は追加・変更していない。
     - 契約: CUDA は `DispatchFailureCell` を使わない（ストリーム順序契約。設計 `train-step-resident-parts-design.md` §5）。正規経路は `upload_class_targets` のホスト検証とチェーンの事前検証（C = 最終層の幅）が止め、カーネル内検査は多層防御で、違反時は範囲外アクセスをせず NaN を書き、有効値を装わない。起動エラーは次の同期点の poison／世代検査で観測される。Metal の失敗登録義務（#4365）は変えない。backward の非有限 `scale`（NaN・±inf）は、既存の検査（デバイス・形状・空形状・out 形状）のあと driver 接触・encode の前に `InvalidArgument` で拒否する（契約は `tensor-core::backend_ops`。確保版・`_into` 版。テスト: `cross_entropy_backward_rejects_non_finite_scale_without_touching_driver`）。レビュー対応でカーネルのソース（`kernels_cross_entropy.rs`）は変えていないため、上の実測（部品・チェーン）はそのまま有効である。
     - 既知の制約: forward は 1 ブロック実行（行順の逐次加算を CPU と揃えるため）で、m×C が大きいと並列度が頭打ちになる。性能ゲートは本 issue にない（多ブロック化は別 issue）。
-  - **#4365 の記録（Metal・CrossEntropy mean。実機は未実測）**: Metal に CE の forward／backward 部品を実装した（`crates/backend-metal/src/cross_entropy.rs`・`shaders/cross_entropy.metal`。`_into_tracked` は既定の `Unsupported` のまま〈契約どおり `scale` を見ずに `Unsupported`。呼び出し元は確保版へ移り、確保版で検証される〉。Metal は全部品で `_into` が未実装で、チェーンは部品単位で確保版へ落ちて成立する。`compat-resident-train-step-decision.md` §12）。カーネルは CPU 部品の演算順（NaN 伝播 max・f32 逐次和・行順の f32 加算・`/ m`）を 1 スレッド 1 行で写し、`simd_sum` 等の結合順が変わる縮約は使わない。ただし `exp`／`log` がホスト libm と bit 一致する保証はないため、**同一デバイス（Metal）の Tape 参照との bit 一致は未確認**で、成否は実機で記録する（不成立なら本節の方式どおり REQ-2 統一複合判定で比べ、判定は緩めない。REQ-2 も外れたら止めて所有者へ戻す）。tolerance・baseline の数値は追加・変更していない。
+  - **#4365 の記録（Metal・CrossEntropy mean。実機は Mac mini〈Apple M4〉で実測済み）**: Metal に CE の forward／backward 部品を実装した（`crates/backend-metal/src/cross_entropy.rs`・`shaders/cross_entropy.metal`。`_into_tracked` は既定の `Unsupported` のまま〈契約どおり `scale` を見ずに `Unsupported`。呼び出し元は確保版へ移り、確保版で検証される〉。Metal は全部品で `_into` が未実装で、チェーンは部品単位で確保版へ落ちて成立する。`compat-resident-train-step-decision.md` §12）。カーネルは CPU 部品の演算順（NaN 伝播 max・f32 逐次和・行順の f32 加算・`/ m`）を 1 スレッド 1 行で写し、`simd_sum` 等の結合順が変わる縮約は使わない。ただし `exp`／`log` がホスト libm と bit 一致する保証はないため、**同一デバイス（Metal）の Tape 参照との bit 一致**は実機で確かめ、SGD の構成では**不成立**・REQ-2 は合格だった（下の記録欄。不成立なら本節の方式どおり REQ-2 統一複合判定で比べ、判定は緩めない。REQ-2 も外れたら止めて所有者へ戻す）。tolerance・baseline の数値は追加・変更していない。
     - **backward の `scale` の契約（所有者承認 2026-11-24。<https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>）**: 非有限（NaN・±inf）の `scale` は、CPU・CUDA・Metal とも encode・書き込みの前に `InvalidArgument` で拒否する（契約は `tensor-core::backend_ops` が正）。Metal の検査順は「device → プラン〈rank・targets shape・空形状 `Unsupported`〉→ バッファ参照の取得 → `scale` の有限性（`cross_entropy_model::require_finite_scale`）→ context・確保 → encode」。target 値はカーネル内でしか検査できないため、**不正 target と非有限 `scale` が同居する呼び出しでは `scale` の拒否が同期的に先に返り、encode されず token も立たない**（CUDA と同じ順序で、契約 `tensor-core::backend_ops` に明記済み〈PR #4452〉。ホストで target を読む待ちは作らない）。チェーンが渡す `scale` は常に `1/m`（有限）で通常経路は不変。これに伴い、カーネルから非有限 `scale` 用の CPU 二段丸めの再現分岐（`isfinite`・`rint` による `n` の復元）を削った（旧 Codex スレッド 67C7W4・67DEf8・67DPEu の対象。非有限 `scale` を前提にした比較ケースは「拒否される」ケースへ置き換えた）。カーネルに非有限 `scale` が届いた場合の保証はメモリ安全のみ。
     - **有限 `scale` の非正規化数の退避経路（解析。tolerance 不変）**: Apple GPU は非正規化数を 0 へ潰す（#3218）ため、非目標要素の `e / sum` が f32 の非正規化域に入りうるとき（`x = v - mx < -80`、または `e < sum * 1e-30`）は `exp(x + 64 ln2)` を正規数域で計算し、`scale` を掛けてから 2^-64 を掛けて戻す。(1) シフトと戻しは同じ 2^64（`64 ln2` = `44.3614195558365`。f32 丸めの相対誤差 < 1e-6）。(2) 退避に入る要素は `x <= 0`・`sum >= 1`（最大要素が `exp(0) = 1`）から `q = exp(x + 64 ln2) / sum < 2^64 · 1e-30 ≈ 1.9e-11`、`|q · scale| < 6.3e27` で `f32::MAX` に届かない。`exp(x + 64 ln2) <= 2^64` で溢れない。(3) `exp(x + 64 ln2)` 自体が非正規化になるのは `x < -131.7` 付近で、CPU は `x < -104` 付近で `e = 0` になる。この間と CPU の二段丸め（`e` と `e / sum` の 2^-149 単位への丸め）の差は絶対値で `2 · 2^-150 · |scale| <= 4.8e-7` 以下で、REQ-2 の絶対誤差項（1e-5）の範囲に収まる。(4) 退避条件 `sum * 1e-30` は商が f32 最小正規数（約 1.18e-38）に入るずっと手前から退避する余裕を持つ。数式の固定: `crates/backend-metal/src/cross_entropy_model.rs` の `escape_*`・`without_escape_flush_breaks_req2`（Linux で動く。GPU の非正規化数 flush をモデル化し、退避あり→ REQ-2 に収まる、退避なし→ 外れる〈negative control〉を確認）。ホストの `exp` は Metal の `exp` ではないため、これは**アルゴリズムの固定であって実機 libm の保証ではない**（実機は下記の `#[ignore]` テストで記録する）。
     - テスト: `crates/backend-metal/tests/cross_entropy_device_parity.rs`（CPU 部品との REQ-2 判定・不正 target・分離・wait 0・**非有限 `scale` の拒否と検査順序**〈`non_finite_scale_is_rejected_before_encode`〉・大きな有限 `scale` の非正規化数保持）、`crates/facade/src/compat/sequential/train_step_chain_ce_metal_tests_4365.rs`（チェーン × Metal の Tape 参照。bit 不一致件数・最大絶対差・最大相対差を構成別と合計で出力）。
     - **実機未確認の制約（`ce_finalize_f32`）**: forward の総和段は 1 threadgroup・1 スレッドが `m` 行を行順に直列加算する（CPU 部品と同じ加算順を保つため）。巨大な `m` ではこの 1 スレッドのカーネルが長引き、Metal の watchdog〈コマンドバッファの実行時間制限〉に掛かりうるが、実機では未確認で、`m` の上限は新設していない（契約は変えない。実測で問題が出た場合は別 issue で扱う）。
     - **実機の実行コマンド（Mac mini。`cd` はリポジトリルート）**: ① `cargo test -p fandhe-ai-backend-metal --release --test cross_entropy_device_parity -- --ignored --nocapture --test-threads=1`（feature 不要）。② `cargo test -p fandhe-ai --release --lib train_step_chain_ce_metal_tests_4365 -- --ignored --nocapture --test-threads=1`（facade は `--lib` のモジュール内テスト。feature 不要）。③ 参考: `cargo test -p fandhe-ai --release --lib metal_adam_ce_chain_matches_tape_path -- --ignored --nocapture --test-threads=1`（Adam × CE。#4368 の記録欄用）。
-    - **実機の記録欄（PR #4445 のマージ前に Mac mini で記入。所有者承認の条件）**: 機材・OS・commit・①の合否〈特に `non_finite_scale_is_rejected_before_encode`・`large_finite_scale_*`〉・①の bit 不一致件数と最大差・②の同一デバイス Tape との **bit 一致の成否**（bit 不一致件数・最大絶対差・最大相対差・REQ-2 の合否）・拒否テストの結果: **未実測**（M4 Max は使わない。接続できない場合、または REQ-2 を外れた場合は止めて所有者へ戻す）。
+    - **実機の記録欄（Mac mini。2026-11-24 実測。所有者承認の条件）**: 機材 = Mac mini（Apple M4・16 GiB）、OS = macOS 27.0.1（26A434）、`rustc 1.100.0`、commit = `9759eaa662d1efa24e1e2aec2a71ffb9a6899ede`（`--release --locked`）。前後の `ps` に他の GPU ジョブ・`caffeinate` は無かった（Spotlight の `mds_stores` だけが CPU を使っていた。数値の判定は時間に依存しない）。
+      - ① CPU 部品との比較: **10 件すべて合格**（`non_finite_scale_is_rejected_before_encode`・`large_finite_scale_keeps_denormal_intermediates`・`large_finite_scale_keeps_denormal_quotient_with_large_sum`・不正 target・token の分離・wait 0 を含む）。REQ-2 の外れ 0。168 ケースの集計は forward の bit 不一致 0（最大絶対差 0）、backward の bit 不一致 2,835,424 要素（最大絶対差 5.96e-8）。
+      - ② チェーン × 同一デバイス（Metal）の Tape 参照（SGD・momentum・Nesterov の 5 構成）: **bit 一致は不成立**（3,694,044 要素のうち 57,015 要素。最大絶対差 2.38e-7・最大相対差 1.39e-2）、**REQ-2 は合格**（外れ 0）。
+
+        | 構成 | 要素数 | bit 不一致 | 最大絶対差 | 最大相対差 | REQ-2 外れ |
+        |---|---|---|---|---|---|
+        | 784-256-10・batch 64・SGD（momentum 0） | 814,124 | 9,843 | 2.38e-7 | 1.17e-4 | 0 |
+        | 784-256-10・batch 64・momentum 0.9・dampening 0.1・wd 1e-3 | 814,124 | 12,847 | 2.38e-7 | 2.68e-4 | 0 |
+        | 784-256-10・batch 64・Nesterov・wd 1e-3 | 814,124 | 19,461 | 2.38e-7 | 1.39e-2 | 0 |
+        | 784-256-10・batch 1・SGD | 814,124 | 9,124 | 2.38e-7 | 1.86e-4 | 0 |
+        | 784-128-64-10・batch 64・momentum 0.9・dampening 0.1・wd 1e-3 | 437,548 | 5,740 | 2.38e-7 | 4.00e-5 | 0 |
+      - ③ Adam／AdamW × CE（参考）は REQ-2 の外れがある。#4369 の「実測の状況」に記録した。
   - **#4366 の記録（ROCm・CrossEntropy。実測はブロック中）**: 現時点では ROCm で CE を実測できない。`RocmBackendOps::memory_ops()` が `None` のため `DeviceParamStore::new` が `Unsupported`（`fit_on` では E1 の位置で判定する。担当 #4375）になり、常駐チェーンへ到達しない。チェーンの他の部品（MSE・ReLU マスク・dW・d_input・`synchronize_device`）も ROCm は既定継承である。この事実だけを記録する。上の「ROCm は #4366 で実測する」という承認済みの実測計画は変更しておらず、実測項目は #4366 にブロック中として残る（bit 一致・REQ-2 の結果は主張しない）。計画を変える場合（実測の取り下げ・後続への付け替え等）は所有者の承認と後続の担当 issue の記録が要り、本記録は承認を得ていない。本 PR では CE 4 フックを既定の `Unsupported` のままにし、その状態を固定するテストだけを置く: `crates/backend-rocm/src/ops.rs` の `cross_entropy_device_parts_inherit_unsupported`・`crates/backend-rocm/tests/cross_entropy_device_absent.rs`・`crates/facade/tests/rocm_resident_chain_unsupported.rs`。解除条件は、ROCm の `memory_ops()` を開く別承認・他のチェーン部品の移植・AMD 実機（#3159）。新規 `unsafe`・依存追加・tolerance／baseline の変更はない。
   - **段階ごとの参照経路と担当**: 現行の `forward_resident` は `contains_resident_unsupported_layer` により `Conv2d`・`MaxPool2d`・Norm・`Embedding`・Attention・プーリングを含むモデルを `Unsupported` で拒否するため、上の手順で組めるのは段階 1（MLP）だけである（担当 #4378）。段階 2（CNN。担当 #4383）・段階 3（Transformer。担当 #4386 配下の #4387〜#4391）は `forward_resident` を参照経路に使えない。各担当 issue が、同一デバイス上で実行可能な独立の参照経路（その層の順伝播・逆伝播を Tape 側の演算で層ごとに組むテスト内の経路）を確認して用意する。用意できない層が残る場合は、その段階の同一デバイス比較は成立しないものとして本項を満たしたことにしない。**CPU 版の `fit` との比較（次項）と実機 parity（#4392）だけを合否にすることは原則認めない。担当 issue が用意できない理由を示した場合に限り、その都度所有者が判断する**（承認済み・§13 判断 3。参照経路が無いことを黙って省略しない）。**参照経路（Tape 参照経路）は、常駐チェーンと同じ epoch 開始時の学習率を更新に渡す**（§4 学習率）。**検証用の参照経路は学習ストアを読み取り専用で使う**（§9）
 - **CPU 版（既存の `fit`）との比較**: 判定は REQ-2 の統一複合判定。対象は `History.loss`・`val_loss`・最終パラメータ・`predict`、`Monitor::ValMetric` の監視値（承認済み・§13 P2-7）、callback が保存した重み（保存した epoch の CPU 側の重みと、チェックポイントを読み戻した値。承認済み・§13 P2-8）。比較範囲は誤差が蓄積しにくい短い学習（少ない epoch・step。具体値は #4378 のテスト設計）に限る。**それより長い学習が統一複合判定を外れた場合は、判定を緩めず、合否に使わず観測として記録する（テストのコメントに明記）。合否は短い学習の判定で決める**（承認済み・§13 判断 4）。`fit_on(Device::Cpu)` と `fit` が bit 一致するかは本記録では**未確認**で、#4378 が既存テスト（`device_store.rs` の store 上の SGD とホスト optimizer の比較の有無）を確かめる。確かめられなければ統一複合判定にする
@@ -464,7 +475,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   テストは `train_step_chain_adam_tests_4368.rs` の `cpu_adam_chain_matches_tape_path_*`。ホスト `Adam`／`AdamW` による短い学習（4 step）とは
   REQ-2 統一複合判定で一致した（`cpu_adam_chain_matches_host_optimizer_and_exports_host_state`。書き出した状態の m・v は統一複合判定、
   `step_count`・`beta*_pow_t` は bit 一致）。持ち越し（N step → 書き出し → 新しい store へ取り込み → M step）は連続 N+M step と bit 一致
-  （shuffle・callback なしの範囲）。**CUDA・Metal・ROCm は未実測**（#4369 で実機テストを追加。結果は「#4369 の結果」。ROCm は #4366・#3159 でブロック中）。tolerance・baseline は変えていない。
+  （shuffle・callback なしの範囲）。**CUDA・ROCm は未実測、Metal は実測済み**（#4369 で実機テストを追加。結果は「#4369 の結果」の「実測の状況」。ROCm は #4366・#3159 でブロック中）。tolerance・baseline は変えていない。
 - 範囲外: Adam の Graph capture（Tape 経路の Adam も capture しない）。他 optimizer（RmsProp・Adagrad・Lamb・Lbfgs）は §9 で範囲外。
 
 ### #4369 の結果（Adam／AdamW の転送・待ち回数と実機テスト。規範ではない）
@@ -494,15 +505,31 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   **既定の判定を同一デバイスの Tape 参照との bit 一致（`Judge::Bits`）とする**（§10・§13 判断 2。未実測の構成は厳密判定のまま）。
   状態の書き出し → 取り込みの持ち越しも bit 一致（損失と全パラメータを最初の不一致で止めず `Req2Tally` へ全件集計し、出力してから判定する）。bit 一致と REQ-2 統一複合判定の両方の結果（bit 不一致件数・最大誤差・REQ-2 外れ件数。
   ラベルに optimizer・weight_decay・lr を含む）を**判定より先に出力**する。CE は Tape 側の計算経路が異なりうるが、`Judge::Req2` を
-  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（未実測のため現状はすべて `Bits`）。
+  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（CUDA は未実測、Metal の CE は REQ-2 も外れたため切り替えておらず、現状はすべて `Bits`）。
   外れた場合は入力・構成・許容誤差を選び直さず、実測を所有者へ戻す。CE の実機テストは常駐チェーンの CE 部品（#4364・#4365）が要るため、その `#[ignore]` 理由に明記した（`Unsupported` を握りつぶす skip は入れていない）。
   Metal には定常状態の 1 step で「チェーン区間の wait 0・loss 読み出しまでで 1」の検査と、終了時の wait 数の出力を追加した。
   backend-cuda には `train_step_chain_diag_tests_3252.rs` に Adam／AdamW の診断テストを追加した（窓の同期・D2H・H2D・確保が 0、loss 読み出しで同期 1・D2H 1。
   終了時の回数は記録出力だけで合否にしない）。CPU の CI では `Req2` 判定器の自己テストと CPU 上の `Req2` 経路を通し、判定器が外れ値・NaN を落とすことを確認している。
-- **実測の状況**: このセッションのホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかったため、**CUDA・Metal・ROCm はいずれも未実測**。
-  実機（GB10・Mac mini 等）の実測は人手で行う。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、実測が揃うまで完了にならない。
-  ROCm は #4366・#3159 でブロック中。
-  CUDA・Metal の常駐 CrossEntropy は BackendOps フック（CE 部品）が未実装（既定の `Unsupported`）のため、実機環境が揃っても CE の実測は得られない。CE は #4364・#4365 の実装待ちで、実機環境が揃えば計測できる MSE とは区別する。〈追記: Metal の CE 部品は #4365（PR #4445）で実装済み。実機は未実測で、記録は上の #4365 の記録欄に書く。この段落は #4368 時点の記述〉
+- **実測の状況**: #4369 の実装時のホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかった。**CUDA・ROCm は未実測、Metal は Mac mini で実測した**（2026-11-24。機材・OS・commit は #4365 の記録欄と同じ）。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、CUDA の実測と下の CE の扱いが決まるまで完了にならない。ROCm は #4366・#3159 でブロック中。
+  - **MSE × Adam／AdamW（Metal）: 12 構成すべて同一デバイスの Tape 参照と bit 一致**（bit 不一致 0・REQ-2 外れ 0）。状態の書き出し → 取り込みの持ち越し 2 構成も bit 一致。定常状態の 1 step は「チェーン区間の wait 0・loss 読み出しで 1」の検査に合格した。
+  - **CE × Adam／AdamW（Metal）: 12 構成すべて bit 不一致で、うち 5 構成が REQ-2 も外れた**（4,576,160 要素のうち 25 要素。非有限の不一致 0）。`Judge::Bits` の試験は不合格のまま残しており、判定・入力・構成・許容誤差は変えていない。**「REQ-2 も外れたら止めて所有者へ戻す」に従い、扱いは所有者の判断待ち**。
+
+    | 構成 | 要素数 | bit 不一致 | 最大絶対差 | 最大相対差 | REQ-2 外れ |
+    |---|---|---|---|---|---|
+    | Adam wd 0・784-256-10 | 814,124 | 406,508 | 6.05e-5 | 7.02e-2 | 6 |
+    | Adam wd 0・784-128-64-10 | 328,161 | 111,720 | 9.16e-6 | 5.10e-3 | 0 |
+    | Adam wd 0.01・784-256-10 | 814,124 | 435,133 | 7.25e-5 | 5.64e-2 | 4 |
+    | Adam wd 0.01・784-128-64-10 | 328,161 | 120,651 | 2.12e-5 | 1.78e-2 | 3 |
+    | Adam wd 0.01・7-13-5（batch 1） | 525 | 5 | 1.19e-7 | 1.18e-7 | 0 |
+    | Adam wd 0.01・32-16-4（lr 変更） | 2,985 | 319 | 1.19e-7 | 3.72e-6 | 0 |
+    | AdamW wd 0・784-256-10 | 814,124 | 406,508 | 6.05e-5 | 7.02e-2 | 6 |
+    | AdamW wd 0・784-128-64-10 | 328,161 | 111,720 | 9.16e-6 | 5.10e-3 | 0 |
+    | AdamW wd 0.01・784-256-10 | 814,124 | 404,018 | 6.05e-5 | 8.83e-2 | 6 |
+    | AdamW wd 0.01・784-128-64-10 | 328,161 | 111,996 | 9.16e-6 | 2.78e-3 | 0 |
+    | AdamW wd 0.01・7-13-5（batch 1） | 525 | 13 | 1.19e-7 | 4.58e-7 | 0 |
+    | AdamW wd 0.01・32-16-4（lr 変更） | 2,985 | 464 | 3.08e-6 | 6.38e-5 | 0 |
+
+    切り分け（使い捨ての診断出力。リポジトリには入れていない）: 外れた 25 要素は同じ位置が step をまたいで残ったもので、構成ごとの位置は 1〜2 個（param 0 の idx 101530・55260・21210・71546）。step 0 で外れた 3 位置（101530・21210・71546）の step 0 の勾配（書き出した `m / (1 - beta1)`。weight_decay 込み）は 2.8e-11〜5.6e-9 で Adam の `eps`（1e-8）より小さく、チェーンと Tape の勾配の差は 1.5e-10 以下（REQ-2 の絶対誤差項の範囲内）だった。更新量 `lr · g / (|g| + eps)` はこの領域で勾配の差を最大で約 `lr / eps`（lr = 0.01 で 1e6）倍まで拡大する。勾配からの計算値は 6.05e-5・7.25e-5・2.12e-5（lr = 0.005）で、実測の最大絶対差と一致した。つまり CE の `exp`／`log`・縮約の丸め差を Adam の正規化が拡大したもので、CE 部品（①）・Adam 更新（MSE で bit 一致）それぞれの不一致は観測していない。idx 55260 は step 1 で初めて外れ、step 0 の勾配は直接確認していない。
 - **持ち越し P2 の処理（#4368 から）**:
   - `import_adam_state` の処理量: 検査順を「キー集合 → `num_slots`／shape → `decode_state_dict` → バッファ長 → 両 beta の O(1) 拒否 → `v` の符号 → 逐次再現 → upload」に
     入れ替えた。再現中は単調非増加性に基づく早期拒否（逐次積が復元値を下回った時点）を入れ、beta1 と beta2 の bit が同じなら再現を 1 回に共有する。
