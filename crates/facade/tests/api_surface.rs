@@ -22907,8 +22907,7 @@ struct UseTreeEntry {
 }
 
 /// `pub use` の use tree を宣言単位（完全なパス + `as` 別名 + グロブ）の
-/// エントリへ展開する共通パーサ（[`scan_lr_scheduler_ext_items`]・
-/// [`scan_mean_layer_exposure`] の下請け）。`tokens[i..]` の 1 ノード（単一パス or
+/// エントリへ展開する共通パーサ（[`scan_lr_scheduler_ext_items`] の下請け）。`tokens[i..]` の 1 ノード（単一パス or
 /// `{ ... }` グループ）を `prefix` 付きで解析し、エントリを `out` へ積んで
 /// 消費後の index を返す。
 fn parse_use_tree_entries(
@@ -22999,27 +22998,6 @@ fn lr_ext_parse_use_tree(
             .map(|e| (e.path, e.alias)),
     );
     next
-}
-
-/// 正規化済み `pub use` 文 `body`（`pub use ...`）を共通パーサでエントリへ展開する。
-fn use_tree_entries_of_stmt(body: &str) -> Vec<UseTreeEntry> {
-    let toks = tokenize_including_punctuation(body);
-    let mut i = 0;
-    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
-        i += 1;
-    }
-    let mut out = Vec::new();
-    while i < toks.len() {
-        if toks[i] == "," {
-            i += 1;
-        } else {
-            let next = parse_use_tree_entries(&toks, i, &[], &mut out);
-            // 進捗ガード: 対応しない `}` 等でパーサが位置を進めない場合は 1 トークン読み飛ばす
-            // （マクロ引数・`macro_rules!` 断片由来の `pub use` 誤検出でハングしない。PR #4456）。
-            i = if next > i { next } else { i + 1 };
-        }
-    }
-    out
 }
 
 /// 正ガード・自己テストが共用する検出本体。`content` の `pub use` を
@@ -53542,96 +53520,13 @@ fn workspace_declares_add_mean_only_in_facade_sequential() {
     assert_eq!(found, expected, "add_mean の定義元集合が承認形とずれている");
 }
 
-/// 共通 use ツリー解析の結果から、グロブ（`*`）へ至る枝の祖先パスに `fandhe_ai_autodiff` か
-/// `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に判定すると、
-/// `pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを誤検出するため
-/// （Codex P2・PR #4456）。
-fn use_tree_has_scoped_glob(body: &str) -> bool {
-    use_tree_entries_of_stmt(body).iter().any(|e| {
-        e.glob
-            && e.path
-                .iter()
-                .any(|s| s == "fandhe_ai_autodiff" || s == "nn")
-    })
-}
-
-/// 共通 use ツリー解析の結果から、各葉の完全パス（`as` 別名は捨てる。`self` は
-/// [`parse_use_tree_entries`] が親モジュールへ戻し済み）のうち、`fandhe_ai_autodiff` を含み、
-/// かつ末尾（葉）が `names` のいずれかであるものがあれば true を返す。
-/// `pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
-/// `nn::{self as layers}` のように親モジュールを再公開して `layers::Mean` へ到達する迂回を
-/// 検出するための補助。別の枝の `crate::nn as layers` は `fandhe_ai_autodiff` を経由しない
-/// ため対象外（Codex P2・Bugbot Low・PR #4456）。
-fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
-    use_tree_entries_of_stmt(body).iter().any(|e| {
-        !e.glob
-            && e.path.iter().any(|s| s == "fandhe_ai_autodiff")
-            && e.path.last().is_some_and(|s| names.contains(&s.as_str()))
-    })
-}
-
-/// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
-///
-/// **検出範囲（契約）**: コメント・文字列を除いた 1 ファイルのソースについて、次の 4 種を
-/// 返す。①`pub use` 文（`pub(crate)` 等の制限付きは対象外）が識別子 `Mean`／`reduce_mean`
-/// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）、または
-/// 親モジュール `nn`／クレート `fandhe_ai_autodiff` 自体の葉再公開（別名付きを含む）を含む、
-/// ③`pub` な `struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言（非公開と
-/// `pub(crate)` 等の制限付きは対象外）、④`pub mod reduce_mean`。
-/// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
-/// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
-/// 誤検出しない）。
+/// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する（共通走査
+/// [`scan_layer_exposure`] を [`MEAN_LAYER_SPEC`] で呼ぶ薄い入口）。検出する書き方と
+/// 検出しない書き方は [`scan_layer_exposure`] の doc を正とする。
+/// 型別の差分は 1 点: 本入口は、導入元不明の相対パスのグロブ（`pub use crate::nn::*;`）も
+/// 違反にする（PR #4456 で固定した既存契約。軸入れ替え側は許容）。
 fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
-    let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
-    let cleaned = cleaned.replace("r#", "");
-    let mut hits = Vec::new();
-    for stmt in cleaned.split(';') {
-        // `pub use{...}`・`pub use*`・`pub use::a` のように `use` の直後に空白なしで記号が
-        // 続く形も `pub use ` で拾えるよう、`{`・`*`・`:` の前後へ空白を補ってから正規化する。
-        let spaced = stmt
-            .replace('{', " { ")
-            .replace('*', " * ")
-            .replace(':', " : ");
-        let norm = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-        if let Some(pos) = norm.find("pub use ") {
-            // `pub use` が文頭（直前が識別子文字でない位置）にある場合だけ対象にする。
-            let head_ok = pos == 0 || !is_ident_char(norm.as_bytes()[pos - 1] as char);
-            if head_ok {
-                let body = &norm[pos..];
-                let glob = use_tree_has_scoped_glob(body);
-                let parent = use_tree_exposes_autodiff_leaf(body, &["nn", "fandhe_ai_autodiff"]);
-                if line_contains_identifier(body, "Mean")
-                    || parent
-                    || line_contains_identifier(body, "reduce_mean")
-                    || glob
-                {
-                    hits.push(body.to_string());
-                }
-            }
-        }
-    }
-    let tokens = tokenize_including_punctuation(&cleaned);
-    for (i, t) in tokens.iter().enumerate() {
-        let next = tokens.get(i + 1).map(String::as_str);
-        // 外部へ公開される宣言（直前が `pub`。`unsafe`／`auto` 修飾子は読み飛ばす）だけを
-        // 対象にする。`pub(crate)`・`pub(super)` は直前が `)` になり、非公開宣言は `pub`
-        // が無いため、いずれも対象外（Codex P2・PR #4456）。
-        let mut k = i;
-        while k > 0 && matches!(tokens[k - 1].as_str(), "unsafe" | "auto") {
-            k -= 1;
-        }
-        let is_pub = k > 0 && tokens[k - 1] == "pub";
-        if matches!(t.as_str(), "struct" | "enum" | "type" | "trait" | "union")
-            && next == Some("Mean")
-            && is_pub
-        {
-            hits.push(format!("{t} Mean"));
-        }
-        if t == "mod" && next == Some("reduce_mean") && i > 0 && tokens[i - 1] == "pub" {
-            hits.push("pub mod reduce_mean".to_string());
-        }
-    }
-    hits
+    scan_layer_exposure(content, &MEAN_LAYER_SPEC)
 }
 
 /// facade の `src/` 全体で層型 `Mean`・`reduce_mean` が公開面へ出ていないことを固定する
@@ -53982,15 +53877,128 @@ fn flatten_use_tree(toks: &[String], prefix: &[String]) -> Vec<(Vec<String>, Opt
     out
 }
 
-/// 名前が `Permute`／`Transpose` を含むモジュール（`nn`・`permute`・それへの別名）を指しうるか。
-fn axis_swap_module_like(name: &str, nn_aliases: &[String]) -> bool {
-    name == "nn" || name == "permute" || nn_aliases.iter().any(|a| a == name)
+/// 層型の公開面走査（[`scan_layer_exposure`]）を型ごとに切り替える設定。facade が再エクスポート・
+/// 独自宣言してはならない内部の層型と、その定義モジュールの名前を持つ。
+struct LayerExposureSpec {
+    /// 公開してはならない層型の名前（`Mean`・`Permute`／`Transpose`）。
+    layer_types: &'static [&'static str],
+    /// 層型の定義モジュール名（`reduce_mean`・`permute`）。
+    def_modules: &'static [&'static str],
+    /// 導入元が不明な相対パスの `nn` グロブ（`pub use crate::nn::*;`）を違反にするか。
+    /// `Mean` は PR #4456 以来の既存契約として違反にし、軸入れ替え層は facade 自身の `nn` を
+    /// 再エクスポートしうるため許容する（#4403 の既存の許容例を保つための差分）。
+    relative_nn_glob_is_exposure: bool,
+    /// 非公開・`pub(crate)` 等の制限付き宣言（`struct Permute;`）も違反にするか。`Mean` は公開宣言だけ
+    /// （`struct Mean;`・`pub(crate) type Mean` は許容例）、軸入れ替え層は可視性を問わない
+    /// （既存の検出を減らさないための差分）。
+    private_decl_is_exposure: bool,
+}
+
+/// `compat::Sequential::add_mean`（#4406。`nn::Mean`）の公開面ガード用設定。
+const MEAN_LAYER_SPEC: LayerExposureSpec = LayerExposureSpec {
+    layer_types: &["Mean"],
+    def_modules: &["reduce_mean"],
+    relative_nn_glob_is_exposure: true,
+    private_decl_is_exposure: false,
+};
+
+/// `compat::Sequential::add_permute`／`add_transpose`（#4403。`nn::Permute`／`nn::Transpose`）の
+/// 公開面ガード用設定。
+const AXIS_SWAP_LAYER_SPEC: LayerExposureSpec = LayerExposureSpec {
+    layer_types: &["Permute", "Transpose"],
+    def_modules: &["permute"],
+    relative_nn_glob_is_exposure: false,
+    private_decl_is_exposure: true,
+};
+
+impl LayerExposureSpec {
+    fn named_idents(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.layer_types
+            .iter()
+            .chain(self.def_modules.iter())
+            .copied()
+    }
+
+    /// 名前が層型を含むモジュール（`nn`・定義モジュール・それへの別名）を指しうるか。
+    fn module_like(&self, name: &str, nn_aliases: &[String]) -> bool {
+        name == "nn" || self.def_modules.contains(&name) || nn_aliases.iter().any(|a| a == name)
+    }
+
+    fn is_layer_type(&self, tok: &str) -> bool {
+        self.layer_types.contains(&tok)
+    }
+}
+
+/// マクロ呼び出し（`識別子 ! (...)`・`識別子 ! [...]`）の引数に含まれるトークンを true にする
+/// マスクを返す（`stringify!(pub use ...)` のような引数を宣言と誤認しないため。アイテム宣言の位置
+/// だけを走査対象に残す）。波括弧の呼び出し（`m! { ... }`）と `macro_rules!` の本体はアイテム位置の
+/// 展開を含みうるためマスクしない（保守側。`stringify!{...}` の誤検出は許容する）。閉じ括弧が
+/// 見つからない呼び出しは、握り潰さず開き括弧以降をマスクから外して走査する（fail-closed）。
+/// 1 パスで前進するだけなので、対応しない括弧を含む断片でもハングしない（PR #4456 の再発防止）。
+fn mask_macro_call_args(tokens: &[String]) -> Vec<bool> {
+    let n = tokens.len();
+    let mut mask = vec![false; n];
+    // 各開き括弧について（マスク中か, 最外のマスク開始か, 開き括弧の index）を積む。
+    let mut stack: Vec<(bool, bool, usize)> = Vec::new();
+    for i in 0..n {
+        let t = tokens[i].as_str();
+        let inside = stack.last().is_some_and(|s| s.0);
+        match t {
+            "(" | "[" | "{" => {
+                let is_call = t != "{"
+                    && i >= 2
+                    && tokens[i - 1] == "!"
+                    && tokens[i - 2]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let masked = inside || is_call;
+                mask[i] = masked;
+                stack.push((masked, masked && !inside, i));
+            }
+            ")" | "]" | "}" => {
+                mask[i] = stack.pop().is_some_and(|s| s.0);
+            }
+            _ => mask[i] = inside,
+        }
+    }
+    for (_, outermost, start) in stack {
+        if outermost {
+            for m in &mut mask[start..] {
+                *m = false;
+            }
+        }
+    }
+    mask
+}
+
+/// `tokens[from..]` から `use` 文の終端（`;`、または対応する開きの無い `}`、末尾）の index を返す。
+/// 終端を `;` だけにすると、`macro_rules!` 断片のように `;` を持たない `pub use a::b }` が後続の
+/// 無関係な文まで飲み込むため、対応しない `}` でも打ち切る。
+fn use_stmt_end(tokens: &[String], from: usize) -> usize {
+    let mut depth = 0i32;
+    let mut end = from;
+    while end < tokens.len() {
+        match tokens[end].as_str() {
+            ";" if depth == 0 => break,
+            "{" => depth += 1,
+            "}" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+    end
 }
 
 /// `pub use` の 1 枝（セグメント列。glob は末尾が `*`）が、内部クレート根または層型を含むモジュール
 /// そのものを公開する、あるいはそこへ届く glob かを返す。`pub use ...::nn::LinearVars;`（個別アイテム）や
-/// `pub use ...::optim::*;`（層型へ届かないモジュールの glob）は false。
-fn axis_swap_branch_reaches_layers(
+/// `pub use ...::optim::*;`・`pub use ...::nn::init::*;`（層型へ届かないモジュールの glob）は false。
+fn layer_branch_reaches(
+    spec: &LayerExposureSpec,
     segs: &[String],
     root_aliases: &[String],
     nn_aliases: &[String],
@@ -54006,19 +54014,52 @@ fn axis_swap_branch_reaches_layers(
     // `nn::loss::*` のような層型へ届かない子モジュールの glob は許容し、`nn::*` は拒否する）。
     if let Some(p) = core.iter().rposition(|t| root_aliases.contains(*t)) {
         let tail = &core[p + 1..];
-        return tail.is_empty() || axis_swap_module_like(last, nn_aliases);
+        return tail.is_empty() || spec.module_like(last, nn_aliases);
     }
     // 内部経路で導入済みの `nn` 別名を対象とする経路（`pub use core_nn::*;`・`pub use core_nn;`）。
-    nn_aliases.contains(*last)
+    if nn_aliases.contains(*last) {
+        return true;
+    }
+    spec.relative_nn_glob_is_exposure
+        && segs.last().is_some_and(|s| s == "*")
+        && last.as_str() == "nn"
 }
 
-/// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
-/// がある場合に違反の説明を返す。小文字の `transpose`（`Option::transpose()` 等）は対象外。
-fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
+/// 層型の公開面走査の共通本体（軸入れ替え層〈#4403〉と `Mean`〈#4406〉が [`LayerExposureSpec`] を
+/// 切り替えて共用する。#4399）。facade の 1 ファイルのソースについて、違反の説明を返す。字句
+/// レベルのヒューリスティックで、Rust の構文解析は行わない。
+///
+/// **検出する書き方**（コメント・文字列リテラルは除去済み。`r#` 接頭辞は正規化。マクロ呼び出し
+/// `名前!(...)`／`名前![...]` の引数内は対象外）:
+/// 1. `pub use` 文が層型名・定義モジュール名の識別子を含む（`pub use ...::nn::{Linear, Mean as M};` 等）
+/// 2. `pub use` の枝が内部クレート根、`nn`、定義モジュール、またはそれらへの別名そのもの（別名付き・
+///    `{self}`・`{nn, ..}` を含む）を公開する、またはそこへ届く glob を含む。完全パスで判定し、
+///    `nn::loss::*`・`nn::init::*`・`optim::*` のような層型へ届かない子モジュールの glob は許容する
+/// 3. 別名チェーン: 同じファイルの `use`（可視性を問わない・記述順に依存しない）が導入した内部クレート根・
+///    `nn` の別名を、上記 2 の判定へ伝播させる。glob の `use ...::nn::*;` は名前 `nn` を導入しない
+///    ため別名とみなさない
+/// 4. `pub extern crate fandhe_ai_autodiff [as x];`（親クレートの再公開）
+/// 5. 可視性を問わない `use ...::<層型> as X;`、および右辺に層型名を含む `type X = ...<層型>;`
+/// 6. `trait`／`struct`／`enum`／`type`／`union` による層型名の宣言（[`LayerExposureSpec::
+///    private_decl_is_exposure`] が false の型では `pub` 付きのみ。`pub(crate)` 等は対象外）
+/// 7. `pub mod <定義モジュール>`
+///
+/// **検出しない書き方**（保証しない。いずれも検出範囲を広げない方針で、決定記録の規範
+/// 〈層型を再エクスポートしない〉の網羅的な機械検査ではない）:
+/// - ファイルをまたぐ別名のたどり直し（`lib.rs` の `use fandhe_ai_autodiff::nn as core_nn;` と、
+///   別ファイルの `pub use crate::core_nn::*;` の組合せ。#4399 の所有者承認で対象外）
+/// - 型別名を経由する公開（`pub type A = ...Mean; pub type B = A;` のように右辺へ層型名が直接
+///   現れない形、`use ...Mean as M; pub type X = M;` の連鎖。右辺に層型名が直接現れる
+///   `pub type SeriesMean = ...::nn::Mean;` は 5 で検出する）
+/// - マクロ呼び出しの引数・マクロが生成する宣言（`macro_rules!` の展開結果）
+/// - 非公開の `extern crate fandhe_ai_autodiff as ad;` を起点にした別名の追跡
+/// - 内部クレートを経由しない同名の型（facade 自身の `Mean` を `pub use` する等）の判別
+fn scan_layer_exposure(content: &str, spec: &LayerExposureSpec) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     // raw identifier（`r#Permute`）は同じ名前なので、識別子の一部でない `r#` だけを除いて正規化する。
     let cleaned = strip_raw_identifier_prefix(&cleaned);
     let tokens = tokenize_including_punctuation(&cleaned);
+    let mask = mask_macro_call_args(&tokens);
     let mut offending: Vec<String> = Vec::new();
     // 内部クレート経路の `use` が導入する名前を 2 種に分けて追う（別名の別名も順に伝播させる）。
     //  - root_aliases: 内部クレート根（`fandhe_ai_autodiff`／`use fandhe_ai_autodiff as ad;` の `ad`）
@@ -54032,15 +54073,16 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
         let before = (root_aliases.len(), nn_aliases.len());
         let mut k = 0usize;
         while k < tokens.len() {
-            if tokens[k] == "use" {
-                let mut end = k + 1;
-                while end < tokens.len() && tokens[end] != ";" {
-                    end += 1;
-                }
-                for (segs, alias) in flatten_use_tree(&tokens[k + 1..end.min(tokens.len())], &[]) {
+            if tokens[k] == "use" && !mask[k] {
+                let end = use_stmt_end(&tokens, k + 1);
+                for (segs, alias) in flatten_use_tree(&tokens[k + 1..end], &[]) {
+                    // glob（`use ...::nn::*;`）は枝の中身を取り込むだけで、`nn` という名前を導入しない。
+                    if segs.last().is_some_and(|s| s == "*") {
+                        continue;
+                    }
                     let core: Vec<&String> = segs
                         .iter()
-                        .filter(|t| !matches!(t.as_str(), "self" | "*" | "crate" | "super"))
+                        .filter(|t| !matches!(t.as_str(), "self" | "crate" | "super"))
                         .collect();
                     let Some(last) = core.last() else { continue };
                     let name = alias.clone().unwrap_or_else(|| (*last).clone());
@@ -54049,8 +54091,7 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
                             if !root_aliases.contains(&name) {
                                 root_aliases.push(name);
                             }
-                        } else if axis_swap_module_like(last, &nn_aliases)
-                            && !nn_aliases.contains(&name)
+                        } else if spec.module_like(last, &nn_aliases) && !nn_aliases.contains(&name)
                         {
                             nn_aliases.push(name);
                         }
@@ -54069,76 +54110,99 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
     }
     let mut i = 0usize;
     while i < tokens.len() {
+        if mask[i] {
+            i += 1;
+            continue;
+        }
         if tokens[i] == "pub" && tokens.get(i + 1).map(String::as_str) == Some("use") {
-            let mut end = i + 2;
-            while end < tokens.len() && tokens[end] != ";" {
-                end += 1;
-            }
-            let path_tokens = &tokens[i + 2..end.min(tokens.len())];
-            for ident in ["Permute", "Transpose", "permute"] {
+            let end = use_stmt_end(&tokens, i + 2);
+            let path_tokens = &tokens[i + 2..end];
+            for ident in spec.named_idents() {
                 if path_tokens.iter().any(|t| t == ident) {
                     offending.push(format!("pub use が `{ident}` を含む"));
                 }
             }
             // 枝ごとに判定する（`{fandhe_ai_autodiff::nn::LinearVars, crate::other::*}` の別々の枝は
-            // 違反にしない）。`Permute`／`Transpose` を含む `nn` モジュール（または内部クレート根）自体の
-            // 公開（別名あり・なし）と、そこへ届く glob だけを違反とし、`optim::*` 等は許す。
+            // 違反にしない）。層型を含む `nn` モジュール（または内部クレート根）自体の公開（別名あり・
+            // なし）と、そこへ届く glob だけを違反とし、`optim::*` 等は許す。
             if flatten_use_tree(path_tokens, &[])
                 .iter()
-                .any(|(segs, _)| axis_swap_branch_reaches_layers(segs, &root_aliases, &nn_aliases))
+                .any(|(segs, _)| layer_branch_reaches(spec, segs, &root_aliases, &nn_aliases))
             {
                 offending.push("層型を含む内部モジュールの再エクスポート".to_string());
             }
-            i = (end + 1).min(tokens.len());
+            i = end.max(i + 1);
             continue;
+        }
+        // 親クレートそのものの再公開（`pub extern crate fandhe_ai_autodiff [as ad];`）。`fandhe_ai::ad::nn::Mean`
+        // へ届くため、`pub use fandhe_ai_autodiff as ad;` と同じ扱いにする。
+        if tokens[i] == "pub"
+            && tokens.get(i + 1).map(String::as_str) == Some("extern")
+            && tokens.get(i + 2).map(String::as_str) == Some("crate")
+            && tokens.get(i + 3).map(String::as_str) == Some("fandhe_ai_autodiff")
+        {
+            offending.push("pub extern crate が内部クレートを再公開している".to_string());
         }
         // 可視性を問わない `use` の別名（`use ...::Permute as P;`）と、層型を右辺に取る
         // `type X = ...Permute;`。別名を後から `pub use` されても内部層型が公開面に現れるため、
         // 別名の導入そのものを拒否する（元の名前を経由しない迂回経路の遮断）。
         if tokens[i] == "use" || tokens[i] == "type" {
-            let mut end = i + 1;
-            while end < tokens.len() && tokens[end] != ";" {
-                end += 1;
-            }
-            let stmt = &tokens[i + 1..end.min(tokens.len())];
-            let has_layer = stmt.iter().any(|t| t == "Permute" || t == "Transpose");
+            let end = use_stmt_end(&tokens, i + 1);
+            let stmt = &tokens[i + 1..end];
+            let has_layer = stmt.iter().any(|t| spec.is_layer_type(t));
             // `use` は枝ごとに判定する。層名を含む枝が別名付き（`Permute as P`・`Permute::{self as P}`）の
             // ときだけ違反とし、同じ文内の無関係な別名（`{Permute, Linear as CoreLinear}`）は誤検知しない。
-            let layer_aliased = flatten_use_tree(stmt, &[]).iter().any(|(segs, alias)| {
-                alias.is_some() && segs.iter().any(|t| t == "Permute" || t == "Transpose")
-            });
+            let layer_aliased = flatten_use_tree(stmt, &[])
+                .iter()
+                .any(|(segs, alias)| alias.is_some() && segs.iter().any(|t| spec.is_layer_type(t)));
             if tokens[i] == "use" && layer_aliased {
-                offending.push("use が Permute／Transpose へ別名を付けている".to_string());
+                offending.push("use が層型へ別名を付けている".to_string());
             }
             if tokens[i] == "type"
                 && has_layer
                 && stmt.iter().any(|t| t == "=")
-                && !matches!(
-                    stmt.first().map(String::as_str),
-                    Some("Permute") | Some("Transpose")
-                )
+                && !stmt.first().is_some_and(|t| spec.is_layer_type(t))
             {
-                offending.push("type 別名が Permute／Transpose を参照している".to_string());
+                offending.push("type 別名が層型を参照している".to_string());
             }
         }
         if matches!(
             tokens[i].as_str(),
             "trait" | "struct" | "enum" | "type" | "union"
-        ) && matches!(
-            tokens.get(i + 1).map(String::as_str),
-            Some("Permute") | Some("Transpose")
-        ) {
-            offending.push(format!("{} {} 宣言", tokens[i], tokens[i + 1]));
+        ) && tokens
+            .get(i + 1)
+            .is_some_and(|name| spec.is_layer_type(name))
+        {
+            // 外部へ公開される宣言（直前が `pub`。`unsafe`／`auto` 修飾子は読み飛ばす）。`pub(crate)`・
+            // `pub(super)` は直前が `)`、非公開宣言は `pub` が無いため対象外（Codex P2・PR #4456）。
+            let mut k = i;
+            while k > 0 && matches!(tokens[k - 1].as_str(), "unsafe" | "auto") {
+                k -= 1;
+            }
+            let is_pub = k > 0 && tokens[k - 1] == "pub";
+            if spec.private_decl_is_exposure || is_pub {
+                offending.push(format!("{} {} 宣言", tokens[i], tokens[i + 1]));
+            }
         }
         if tokens[i] == "pub"
             && tokens.get(i + 1).map(String::as_str) == Some("mod")
-            && tokens.get(i + 2).map(String::as_str) == Some("permute")
+            && tokens
+                .get(i + 2)
+                .is_some_and(|m| spec.def_modules.contains(&m.as_str()))
         {
-            offending.push("pub mod permute 宣言".to_string());
+            offending.push(format!("pub mod {} 宣言", tokens[i + 2]));
         }
         i += 1;
     }
     offending
+}
+
+/// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
+/// がある場合に違反の説明を返す（共通走査 [`scan_layer_exposure`] を [`AXIS_SWAP_LAYER_SPEC`] で
+/// 呼ぶ薄い入口。検出範囲は同関数の doc を正とする）。小文字の `transpose`（`Option::transpose()`
+/// 等）は対象外。
+fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
+    scan_layer_exposure(content, &AXIS_SWAP_LAYER_SPEC)
 }
 
 /// facade src 全体が `Permute`／`Transpose` 層型を再エクスポート・独自宣言していない。
@@ -54212,6 +54276,136 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
             scan_axis_swap_layer_reexports_and_declarations(ok).is_empty(),
             "{ok}"
         );
+    }
+}
+
+/// 共通走査 [`scan_layer_exposure`] の自己テスト（#4399）。`{T}`（層型名）と `{M}`（定義モジュール名）を
+/// 3 型（`Mean`・`Permute`・`Transpose`）の設定で展開し、同じ書き方が全型で同じ向きに判定される
+/// ことを固定する。型別の差分（`relative_nn_glob_is_exposure`・`private_decl_is_exposure`）は下の
+/// 専用テストで固定する。
+#[test]
+fn scan_layer_exposure_shared_cases_hold_for_every_layer_type() {
+    let specs: [(&LayerExposureSpec, &str); 3] = [
+        (&MEAN_LAYER_SPEC, "Mean"),
+        (&AXIS_SWAP_LAYER_SPEC, "Permute"),
+        (&AXIS_SWAP_LAYER_SPEC, "Transpose"),
+    ];
+    let bad_templates = [
+        "pub use fandhe_ai_autodiff::nn::{T};",
+        "pub use fandhe_ai_autodiff::nn::{M}::*;",
+        "pub use fandhe_ai_autodiff::nn::*;",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub type Alias = fandhe_ai_autodiff::nn::{T};",
+        "pub type SeriesLayer = fandhe_ai_autodiff::nn::{T};",
+        "use fandhe_ai_autodiff::nn as core_nn;\npub use core_nn::*;",
+        "pub struct {T};",
+        "pub mod {M} {}",
+        // `pub extern crate`（別名あり・なし）は親クレートの再公開として検出する（67o9_2）。
+        "pub extern crate fandhe_ai_autodiff;",
+        "pub extern crate fandhe_ai_autodiff as ad;",
+        "#[macro_use]\npub extern crate fandhe_ai_autodiff as ad;",
+        // マクロ引数の外にある実際の宣言は、直前に `stringify!` があっても検出する。
+        "const E: &str = stringify!(pub use a::{T});\npub use fandhe_ai_autodiff::nn::{T};",
+        // 閉じ括弧の無い呼び出しは握り潰さず走査する（fail-closed）。
+        "const E: &str = stringify!(pub use fandhe_ai_autodiff::nn::{T};",
+        // `m! { ... }`・`macro_rules!` 本体はアイテム位置の展開を含みうるため走査する。
+        "m! { pub use fandhe_ai_autodiff::nn::{T}; }",
+        "macro_rules! m { () => { pub use fandhe_ai_autodiff::nn::{T}; } }",
+    ];
+    let ok_templates = [
+        // 層型へ届かない子モジュール・別モジュールの glob は許容する（67o9_-）。
+        "pub use fandhe_ai_autodiff::nn::init::*;",
+        "pub use fandhe_ai_autodiff::nn::loss::*;",
+        "pub use fandhe_ai_autodiff::optim::*;",
+        "use fandhe_ai_autodiff::nn as core_nn;\npub use core_nn::init::*;",
+        // glob の `use` は `nn` という名前を導入しない（67Yt53）。
+        "use fandhe_ai_autodiff::nn::*;\npub use crate::data::*;",
+        "use fandhe_ai_autodiff::nn::*;\npub use other::*;",
+        // マクロ引数内の `pub use`・宣言は、層型名を含んでいても宣言とみなさない（67eHaf・67o9_s）。
+        "const E: &str = stringify!(pub use fandhe_ai_autodiff::nn::{T});",
+        "fn f() -> &'static str { stringify!(pub use fandhe_ai_autodiff::nn::{M}::*) }",
+        "const E: &str = stringify!(pub struct {T}; pub mod {M} {});",
+        "const E: &str = concat!(stringify!(pub use fandhe_ai_autodiff::nn::{T}), \"x\");",
+        "fn f() { let v = vec![pub_use_like]; let s = stringify![pub use a::{T}]; }",
+        // 親クレートの非公開 `extern crate`・制限付き公開・別クレートは対象外。
+        "extern crate fandhe_ai_autodiff as ad;",
+        "pub(crate) extern crate fandhe_ai_autodiff;",
+        "pub extern crate other_crate as ad;",
+    ];
+    for (spec, ty) in specs {
+        let m = spec.def_modules[0];
+        for t in bad_templates {
+            let src = t.replace("{T}", ty).replace("{M}", m);
+            assert!(!scan_layer_exposure(&src, spec).is_empty(), "{ty}: {src}");
+        }
+        for t in ok_templates {
+            let src = t.replace("{T}", ty).replace("{M}", m);
+            let hits = scan_layer_exposure(&src, spec);
+            assert!(hits.is_empty(), "{ty}: {src}: {hits:?}");
+        }
+    }
+}
+
+/// 型別の差分 2 点（`relative_nn_glob_is_exposure`・`private_decl_is_exposure`）と、67Yt53 の
+/// 許容例（facade 自身の `nn` の glob 再公開）を固定する。差分は既存の自己テストの許容例・負例を
+/// 保つための設定で、片方へ寄せていない。
+#[test]
+fn scan_layer_exposure_per_type_differences_are_pinned() {
+    // 軸入れ替え層: facade 自身の `crate::nn::*` は、同じファイルに内部の glob `use` があっても許容する。
+    for ok in [
+        "use fandhe_ai_autodiff::nn::*;\npub use crate::nn::*;",
+        "use fandhe_ai_autodiff::nn::*;\npub use nn::*;",
+        "pub use crate::nn::*;",
+    ] {
+        assert!(
+            scan_axis_swap_layer_reexports_and_declarations(ok).is_empty(),
+            "{ok}"
+        );
+    }
+    // 導入済みの `nn` 別名と同名の glob は、パスが `crate::` でも検出する（従来どおり）。
+    assert!(
+        !scan_axis_swap_layer_reexports_and_declarations(
+            "use fandhe_ai_autodiff::nn;\npub use crate::nn::*;"
+        )
+        .is_empty()
+    );
+    // `Mean`: 導入元不明の相対パスの `nn` グロブも検出する（PR #4456 の既存契約）。
+    assert!(!scan_mean_layer_exposure("pub use crate::nn::*;").is_empty());
+    assert!(!scan_mean_layer_exposure("pub use self::nn::*;").is_empty());
+    assert!(scan_mean_layer_exposure("pub use crate::nn::loss::*;").is_empty());
+    // 非公開宣言: 軸入れ替え層は可視性を問わず検出し、`Mean` は公開宣言だけ検出する。
+    for src in ["struct Permute;", "pub(crate) enum Transpose {}"] {
+        assert!(
+            !scan_axis_swap_layer_reexports_and_declarations(src).is_empty(),
+            "{src}"
+        );
+    }
+    for src in [
+        "struct Mean;",
+        "pub(crate) type Mean = u8;",
+        "enum Mean { A }",
+    ] {
+        assert!(scan_mean_layer_exposure(src).is_empty(), "{src}");
+    }
+}
+
+/// マクロ断片・対応しない括弧を含む入力でも走査が必ず終了する（PR #4456 の「マクロのトークン列で
+/// 無限ループ」の再発防止）。終了すること自体が検証対象で、判定は問わない。
+#[test]
+fn scan_layer_exposure_terminates_on_unbalanced_fragments() {
+    for src in [
+        "}}} pub use a::{ ;",
+        "stringify!( pub use a::{ ",
+        "macro_rules! m { () => { pub use a::b } }; fn f() {}",
+        "pub use {{{{",
+        "pub use }}}} ; pub use ;",
+        "m!( ( [ { pub use x ) ] }",
+        "pub extern crate",
+        "! ( ) [ ] { } pub",
+    ] {
+        for spec in [&MEAN_LAYER_SPEC, &AXIS_SWAP_LAYER_SPEC] {
+            let _ = scan_layer_exposure(src, spec);
+        }
     }
 }
 
