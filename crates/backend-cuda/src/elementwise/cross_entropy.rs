@@ -22,7 +22,7 @@ use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig};
 use fandhe_ai_tensor_core::ShapeError;
 use fandhe_ai_tensor_core::device::BackendError;
 
-use super::launch_three_buffer_resident;
+use super::{ThreeBufferLaunch, launch_three_buffer_resident};
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
@@ -158,15 +158,17 @@ impl CudaCrossEntropy {
         };
         context_cache::with_driver_call(self.ordinal, || {
             launch_three_buffer_resident(
-                &self.stream,
-                &self.loss_f32,
+                ThreeBufferLaunch {
+                    stream: &self.stream,
+                    func: &self.loss_f32,
+                    lens: [plan.numel, plan.m, 1],
+                    cfg,
+                    ints: &[m, c],
+                    floats: &[],
+                },
                 logits,
                 targets,
                 out,
-                [plan.numel, plan.m, 1],
-                cfg,
-                &[m, c],
-                &[],
             )
         })
     }
@@ -190,15 +192,17 @@ impl CudaCrossEntropy {
         };
         context_cache::with_driver_call(self.ordinal, || {
             launch_three_buffer_resident(
-                &self.stream,
-                &self.backward_f32,
+                ThreeBufferLaunch {
+                    stream: &self.stream,
+                    func: &self.backward_f32,
+                    lens: [plan.numel, plan.m, plan.numel],
+                    cfg,
+                    ints: &[m, c],
+                    floats: &[scale],
+                },
                 logits,
                 targets,
                 dlogits,
-                [plan.numel, plan.m, plan.numel],
-                cfg,
-                &[m, c],
-                &[scale],
             )
         })
     }
@@ -307,8 +311,10 @@ mod tests {
                 ShapeError::ElementCountOverflow
             ))
         ));
+        // 積が `usize` に収まり上限だけを超える形状。ポインター幅（32／64 ビット）によらず
+        // `i32::MAX` 超の分岐（`InvalidArgument`）を通る（`1 << 32` 相当の積は 32 ビットで溢れる）。
         assert!(matches!(
-            plan_cross_entropy(&[1 << 20, 1 << 12], &[1 << 20], "t"),
+            plan_cross_entropy(&[1, i32::MAX as usize + 1], &[1], "t"),
             Err(BackendError::InvalidArgument(_))
         ));
         // i32::MAX ちょうどは通る。

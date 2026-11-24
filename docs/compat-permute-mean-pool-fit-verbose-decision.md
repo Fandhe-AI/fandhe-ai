@@ -176,3 +176,12 @@
 ## スコープ外
 
 padding マスク付き平均、系列方向の max、`ReduceMean` の export、`evaluate` の verbose、進捗バー。本書では新しい issue を起票しない（必要なら所有者の承認後）。`Closes` は #4400 のみ。#4399・#4401・#4402・#4405・#4408 は `Refs` に留める。
+
+## 実装記録（#4403。軸入れ替え層の forward／backward）
+
+- 公開: `Sequential::add_permute`・`add_transpose`（承認形のまま）。層型は autodiff の `nn/permute.rs`（`Permute`・`Transpose`。読み取りアクセサ `dims()`／`dim0()`／`dim1()` は #4404 の `as_permute`／`as_transpose` が使う）
+- 構築時の検査順（固定）: `Permute` は空 → 範囲外 → 重複 → `dims[0] != 0`、`Transpose` は `dim0 == 0 || dim1 == 0`。ランク照合は forward まで延期し `Var`／`Tensor` の `ShapeError` に委ねる
+- 保存・export は #4404。それまでは `LayerSpec::Unsupported { kind }` を積み、`save_model` は `UnsupportedModel`、ONNX export は `UnsupportedLayer`（テストで固定。#4404 で反転）
+- 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`（`build_device_chain_steps` が Linear 系以外を扱わないため）
+- **非 contiguous の事実**: 層は `Var::permute`／`Tensor::permute` の view をそのまま返す（承認記録の文面どおり）。実際に非 contiguous な出力（長さ 1 の軸の stride は `is_contiguous` が無視するため `[2,1,4]` への `add_transpose(1,2)` は連続）の直後に `add_flatten`（reshape）を置くと、tape 経路・host 経路とも同じ `NonContiguousReshape` になる。活性化自体が必要なら間に ReLU を挟めば通る（負の要素は 0 になり値が変わる）。値を保つならモデルを分けて出力を `contiguous()` で連続化してから reshape する（対応する形状で畳み込みが必要なら Conv1d も使えるが、ランク 3 入力が必要で値と形状も変わる）。層内で `contiguous()` するかは本実装では変えておらず、変えるなら別判断（所有者へ戻す論点）
+- 検証: CPU の bit 一致（素朴な添字ループ参照・ランク 2〜5・非対称な順列）、backward（逆順列の勾配と bit 一致）、`gradcheck`（承認済みの閾値組。`checked_elements` も検査）。GPU 実機は新しい Op・カーネルがないため追加せず未実測
