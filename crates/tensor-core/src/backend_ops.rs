@@ -4601,8 +4601,26 @@ pub trait BackendOps {
     ///
     /// # 境界検査（REQ-8・OWASP A03）
     /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
-    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
-    /// トークンへ登録する。
+    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略しない（REQ-8）。
+    ///
+    /// # 失敗の通知（契約。緩めた条項は所有者承認 2026-11-24）
+    /// 旧契約「GPU 実装は失敗をトークンへ登録する」を、バックエンドごとに次へ改める。
+    /// - **Metal**: カーネルが検出した不正ラベルの失敗を `token` へ登録する（従来どおり）。
+    /// - **CUDA**: `token` を使わない（`docs/train-step-resident-parts-design.md` §5 のストリーム順序契約）。
+    ///   通常経路の不正ラベルは、ホスト検証（`upload_class_targets`）とチェーンの事前検証
+    ///   （C = 最終層の幅）が GPU 実行の前に止める。カーネル内の手動境界チェックは多層防御として
+    ///   省略せず、違反時は範囲外アクセスをせず、forward は loss を、backward は該当行の全要素を NaN にする。
+    ///   このため**内部フックを直接呼んだ場合の不正ラベルは型付きエラーで通知されない**。
+    /// - CPU は上記のとおり書き込み前に `InvalidArgument`。
+    ///
+    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>。
+    ///
+    /// # backward の `scale`（契約。緩めた条項は所有者承認 2026-11-24）
+    /// backward の `scale` は有限であること。非有限（NaN・±inf）は、どの実装も出力への書き込み・encode の
+    /// 前に [`BackendError::InvalidArgument`] を返す（旧契約は非有限も受け付けていた）。検証順序は
+    /// 既存の検査（デバイス・形状・空形状の `Unsupported`・target 値・出力形状）のあとで、書き込みの前。
+    /// チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
+    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>。
     ///
     /// # 空形状
     /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
@@ -4628,7 +4646,8 @@ pub trait BackendOps {
     /// CrossEntropy（mean）backward `dLogits = (softmax(logits) − onehot(t)) · scale` を
     /// デバイス入出力で行う（#4363）。出力は `logits.shape()`。`scale` はホストで
     /// `cross_entropy_loss_scale(1.0, m, Mean)`（= `1.0 / m`）を計算した値。入力契約・境界検査・既定実装は
-    /// [`Self::cross_entropy_loss_device_tracked`] と同じ。`dTargets` は作らない（整数ラベルは微分対象外）。
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ（失敗の通知・`scale` の有限性の契約を含む）。
+    /// `dTargets` は作らない（整数ラベルは微分対象外）。
     fn cross_entropy_loss_backward_device_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
