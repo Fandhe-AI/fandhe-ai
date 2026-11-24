@@ -282,8 +282,9 @@ fn save_into_missing_parent_errors_like_existing() {
 /// 非 UTF-8 のファイル名でも往復できる（入口が `to_string_lossy` 等でパスを文字列化すると、
 /// 別名のファイルへ書いて読み戻せなくなる回帰を検出する）。
 ///
-/// Apple の OS（macOS の APFS/HFS+ 等）は不正 UTF-8 のファイル名を `EILSEQ` で拒否し、
-/// 入口の不具合ではなくテスト前提が成り立たないため、Apple 以外の Unix に限る。
+/// 非 UTF-8 名を拒むファイルシステムでは前提が成り立たないが、拒否の判定に OS 固有の errno（libc）は
+/// 使わない（libc の用途は deps-policy 第 10 区分で限定されるため）。標準ライブラリだけでは拒否を
+/// 確実に判別できないので、skip せず失敗させる（判定不能を成功に倒さない）。
 #[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn non_utf8_file_name_roundtrips() {
@@ -291,11 +292,11 @@ fn non_utf8_file_name_roundtrips() {
     use std::os::unix::ffi::OsStrExt;
 
     let dir = TempDirGuard::new("st-non-utf8");
-    // 0xFF・0xFE は UTF-8 として不正なバイト。
+
+    // f32 版。0xFF・0xFE は UTF-8 として不正なバイト。
     let name = OsStr::from_bytes(b"bad-\xff\xfe.safetensors");
     assert!(name.to_str().is_none(), "非 UTF-8 名であること");
     let path = dir.path().join(name);
-
     let f32s = f32_map();
     save_safetensors_f32_to_path(&path, &f32s).expect("非 UTF-8 save");
     assert!(
@@ -307,6 +308,7 @@ fn non_utf8_file_name_roundtrips() {
         &f32s,
     );
 
+    // typed 版。
     let typed = typed_map();
     let tpath = dir
         .path()

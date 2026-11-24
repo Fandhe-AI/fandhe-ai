@@ -58,6 +58,7 @@ use half::bf16;
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::elementwise::CudaElementwise;
+use crate::elementwise::cross_entropy::{CrossEntropyPlan, plan_cross_entropy};
 use crate::error::CudaError;
 use crate::fused_elementwise::{self, gpu_elementwise_fusion_enabled, match_elementwise_plan};
 use crate::memory::{CudaBufferHandle, CudaMemory, CudaStorage, map_cuda_error};
@@ -2615,6 +2616,20 @@ pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<usize, ShapeError>
     Ok(numel)
 }
 
+/// CrossEntropy backward の `scale` 検査（driver 非依存の純粋関数）。非有限（NaN・±inf）は
+/// `InvalidArgument`、有限値（負値・±0・非正規化数・`f32::MAX` を含む）は受理する。
+/// `cross_entropy_loss_backward_device_core` が既存の検査の後・driver 接触の前に呼ぶ
+/// （契約: `tensor-core::backend_ops`・所有者承認 2026-11-24・#4365）。
+fn validate_cross_entropy_scale(scale: f32, what: &str) -> Result<(), BackendError> {
+    if scale.is_finite() {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidArgument(format!(
+            "{what}: scale must be finite (got {scale})"
+        )))
+    }
+}
+
 /// `*_into_tracked` が受け取る `out` の driver 前検査（イシュー #3252。A03）: デバイス一致 →
 /// shape 一致。世代（`StaleDeviceGeneration`）は各本体が `out.generation()` を
 /// `resident_generations` へ含めて `begin_driver_call` で検査する。
@@ -3315,6 +3330,148 @@ impl CudaBackendOps {
             },
         )?;
 
+        Ok(owned)
+    }
+
+    /// CrossEntropy（mean）デバイス版の driver 前検査（イシュー #4364）: device 一致 →
+    /// [`plan_cross_entropy`]（rank → targets shape → 空形状 → checked_mul → `i32::MAX`。CPU 部品
+    /// `ce_inputs` と同順）。いずれも driver 呼び出しより前に型付きエラーで拒否する（A03）。
+    /// MSE と順序が違う点: MSE は空形状でも先に poison 済み ordinal を検査して `DeviceContextPoisoned`
+    /// を返すが、本関数は空形状を（poison 検査より前の）shape 検査で `Unsupported` にする。
+    fn cross_entropy_device_plan(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        what: &str,
+    ) -> Result<CrossEntropyPlan, BackendError> {
+        if logits.device() != Device::Cuda(self.ordinal)
+            || targets.device() != Device::Cuda(self.ordinal)
+        {
+            return Err(BackendError::DeviceMismatch);
+        }
+        plan_cross_entropy(logits.shape(), targets.shape(), what)
+    }
+
+    /// `cross_entropy_loss_device_tracked`／`..._into_tracked` の共有本体（イシュー #4364）。
+    /// `out`（shape `[]`）が `Some` なら既存のスカラーへ書き（確保しない）、`None` なら確保して返す。
+    /// `ce_loss_f32` の thread 0 が `out[0]` へ無条件に代入する（既存値を読まない）ため、再利用
+    /// バッファでも確保版と bit 一致する。同期・`download` はしない（同期点は呼び出し元へ集約。
+    /// 起動エラーは次の同期点の poison／世代検査で観測される）。`DispatchFailureCell` は使わない
+    /// （CUDA はストリーム順序契約。不正 target はカーネルが NaN で表す。`kernels_cross_entropy.rs` 参照）。
+    fn cross_entropy_loss_device_core(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let what = if out.is_some() {
+            "cross_entropy_loss_device_into_tracked"
+        } else {
+            "cross_entropy_loss_device_tracked"
+        };
+        let plan = self.cross_entropy_device_plan(logits, targets, what)?;
+        let mut generations = vec![logits.generation(), targets.generation()];
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &[])?;
+            generations.push(o.generation());
+        }
+
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let logits_arg =
+            cuda_storage_ref(logits, plan.numel(), "cross_entropy_loss_device: logits")?.as_arg();
+        let targets_arg =
+            cuda_storage_ref(targets, plan.m(), "cross_entropy_loss_device: targets")?.as_arg();
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => owned.insert(mem.alloc_zeroed(&[])?),
+        };
+        let mut out_arg =
+            cuda_storage_mut(out_buf, 1, "cross_entropy_loss_device: out")?.as_arg_mut();
+
+        let ce = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_cross_entropy(&device),
+        )?;
+        self.with_driver_call(
+            &generations,
+            |e| BackendError::KernelLaunchFailed(e.to_string()),
+            || ce.launch_loss_device_f32(&logits_arg, &targets_arg, &mut out_arg, plan),
+        )?;
+        Ok(owned)
+    }
+
+    /// `cross_entropy_loss_backward_device_tracked`／`..._into_tracked` の共有本体（イシュー #4364）。
+    /// 出力は `logits.shape()`。手順・同期契約は [`Self::cross_entropy_loss_device_core`] と同じ。
+    /// `ce_loss_backward_f32` は全要素へ無条件に書く（不正 target の行は全要素 NaN）ため既存値を読まない。
+    fn cross_entropy_loss_backward_device_core(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        scale: f32,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let what = if out.is_some() {
+            "cross_entropy_loss_backward_device_into_tracked"
+        } else {
+            "cross_entropy_loss_backward_device_tracked"
+        };
+        let plan = self.cross_entropy_device_plan(logits, targets, what)?;
+        let mut generations = vec![logits.generation(), targets.generation()];
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, logits.shape())?;
+            generations.push(o.generation());
+        }
+        // 契約（`tensor-core::backend_ops`。所有者承認 2026-11-24・#4365）: backward の `scale` は有限。
+        // 既存の検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に拒否する。
+        validate_cross_entropy_scale(scale, what)?;
+
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let logits_arg = cuda_storage_ref(
+            logits,
+            plan.numel(),
+            "cross_entropy_loss_backward_device: logits",
+        )?
+        .as_arg();
+        let targets_arg = cuda_storage_ref(
+            targets,
+            plan.m(),
+            "cross_entropy_loss_backward_device: targets",
+        )?
+        .as_arg();
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => owned.insert(mem.alloc_zeroed(logits.shape())?),
+        };
+        let mut out_arg = cuda_storage_mut(
+            out_buf,
+            plan.numel(),
+            "cross_entropy_loss_backward_device: out",
+        )?
+        .as_arg_mut();
+
+        let ce = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_cross_entropy(&device),
+        )?;
+        self.with_driver_call(
+            &generations,
+            |e| BackendError::KernelLaunchFailed(e.to_string()),
+            || ce.launch_backward_device_f32(&logits_arg, &targets_arg, &mut out_arg, plan, scale),
+        )?;
         Ok(owned)
     }
 
@@ -6493,6 +6650,59 @@ impl BackendOps for CudaBackendOps {
         _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.mse_loss_device_impl(pred, target, reduction)
+    }
+
+    /// CrossEntropy（mean）forward のデバイス入出力版（イシュー #4364）。`token` は使わない
+    /// （CUDA はストリーム順序契約で、不正 target はカーネルが NaN で表す多層防御。正規経路は
+    /// `upload_class_targets` のホスト検証とチェーンの事前検証が先に止める）。本体は
+    /// `cross_entropy_loss_device_core`。
+    fn cross_entropy_loss_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.cross_entropy_loss_device_core(logits, targets, None)?;
+        expect_owned_out(r, "cross_entropy_loss_device_tracked")
+    }
+
+    /// CrossEntropy backward のデバイス入出力版（イシュー #4364）。
+    /// 非有限の `scale` は検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に
+    /// `InvalidArgument` で拒否する（契約は `BackendOps::cross_entropy_loss_device_tracked` 参照）。
+    fn cross_entropy_loss_backward_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        scale: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.cross_entropy_loss_backward_device_core(logits, targets, scale, None)?;
+        expect_owned_out(r, "cross_entropy_loss_backward_device_tracked")
+    }
+
+    /// [`Self::cross_entropy_loss_device_tracked`] の `_into` 版（イシュー #4364。確保しない）。
+    fn cross_entropy_loss_device_into_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.cross_entropy_loss_device_core(logits, targets, Some(out))
+            .map(|_| ())
+    }
+
+    /// [`Self::cross_entropy_loss_backward_device_tracked`] の `_into` 版（イシュー #4364）。
+    fn cross_entropy_loss_backward_device_into_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<f32>,
+        scale: f32,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.cross_entropy_loss_backward_device_core(logits, targets, scale, Some(out))
+            .map(|_| ())
     }
 
     /// MSE backward（`dPred = scale·(pred−target)`）をデバイス入出力で行う
@@ -10600,6 +10810,163 @@ mod tests {
             &t,
             MseReduction::Mean
         )));
+    }
+
+    /// CrossEntropy デバイス版（#4364）: driver 前の拒否（device・rank・targets shape・空形状・
+    /// overflow・`i32::MAX` 超・`out` shape）。確保版・`_into` 版の 4 入口すべてで型付きエラーになる。
+    #[test]
+    fn cross_entropy_device_rejects_before_driver() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let mk = |shape: Vec<usize>| DeviceBuffer::<f32>::new(dev, shape, Box::new(EmptyHandle));
+
+        // device 不一致。
+        let other = DeviceBuffer::<f32>::new(
+            Device::Cuda(unique_test_ordinal()),
+            vec![2],
+            Box::new(EmptyHandle),
+        );
+        let l = mk(vec![2, 3]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_tracked(&l, &other, &token),
+            Err(BackendError::DeviceMismatch)
+        ));
+        // rank・targets shape。
+        let t = mk(vec![2]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_tracked(&mk(vec![6]), &t, &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            cuda.cross_entropy_loss_backward_device_tracked(&l, &mk(vec![3]), 1.0, &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        // 空形状は確保版・`_into` 版とも Unsupported。
+        let empty_l = mk(vec![0, 3]);
+        let empty_t = mk(vec![0]);
+        let mut out = mk(vec![]);
+        let mut dout = mk(vec![0, 3]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_tracked(&empty_l, &empty_t, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_into_tracked(&empty_l, &empty_t, &mut out, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            cuda.cross_entropy_loss_backward_device_tracked(&empty_l, &empty_t, 1.0, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            cuda.cross_entropy_loss_backward_device_into_tracked(
+                &empty_l, &empty_t, 1.0, &mut dout, &token
+            ),
+            Err(BackendError::Unsupported(_))
+        ));
+        // overflow・i32::MAX 超。
+        let ov_l = mk(vec![usize::MAX, 2]);
+        let ov_t = mk(vec![usize::MAX]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_tracked(&ov_l, &ov_t, &token),
+            Err(BackendError::ShapeMismatch(
+                ShapeError::ElementCountOverflow
+            ))
+        ));
+        // 32 ビット `usize` でも積が収まり `i32::MAX` だけを超える形状。
+        let big_l = mk(vec![1, i32::MAX as usize + 1]);
+        let big_t = mk(vec![1]);
+        assert!(is_invalid_arg(
+            cuda.cross_entropy_loss_backward_device_tracked(&big_l, &big_t, 1.0, &token)
+        ));
+        // `out` の shape 不一致（forward は `[]`、backward は logits と同 shape）。
+        let mut bad_out = mk(vec![1]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_device_into_tracked(&l, &t, &mut bad_out, &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        let mut bad_dout = mk(vec![3, 2]);
+        assert!(matches!(
+            cuda.cross_entropy_loss_backward_device_into_tracked(
+                &l,
+                &t,
+                1.0,
+                &mut bad_dout,
+                &token
+            ),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+    }
+
+    /// scale 起因（`scale must be finite`）の `InvalidArgument` だけを真とする（EmptyHandle 起因の
+    /// 別の `InvalidArgument` と区別するため）。
+    fn is_scale_err<T>(r: Result<T, BackendError>) -> bool {
+        matches!(r, Err(BackendError::InvalidArgument(m)) if m.contains("scale must be finite"))
+    }
+
+    /// CrossEntropy backward の非有限 `scale`（#4364・契約: #4365）: 既存の検査（空形状・out 形状）が先で、
+    /// それらを通った入力だけが driver 前に scale 起因の `InvalidArgument` になる（確保版・`_into` 版）。
+    #[test]
+    fn cross_entropy_backward_rejects_non_finite_scale_without_touching_driver() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let mk = |shape: Vec<usize>| DeviceBuffer::<f32>::new(dev, shape, Box::new(EmptyHandle));
+        let l = mk(vec![2, 3]);
+        let t = mk(vec![2]);
+        // 対照: 有限の scale は scale 検査を通る。driver に触れない純粋関数で確かめる（公開入口は
+        // 有限 scale だと driver の動的ロードへ進み、CUDA 非搭載環境で挙動が変わるため呼ばない）。
+        for finite in [1.0, 0.0, -0.0, -0.5, f32::from_bits(1), f32::MAX, -f32::MAX] {
+            assert!(
+                validate_cross_entropy_scale(finite, "t").is_ok(),
+                "{finite}"
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                is_scale_err(validate_cross_entropy_scale(bad, "t")),
+                "{bad}"
+            );
+        }
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(is_scale_err(
+                cuda.cross_entropy_loss_backward_device_tracked(&l, &t, scale, &token)
+            ));
+            let mut out = mk(vec![2, 3]);
+            assert!(is_scale_err(
+                cuda.cross_entropy_loss_backward_device_into_tracked(
+                    &l, &t, scale, &mut out, &token
+                )
+            ));
+            // 既存の検査が先: 空形状は Unsupported、out 形状違いは ShapeMismatch。
+            assert!(matches!(
+                cuda.cross_entropy_loss_backward_device_tracked(
+                    &mk(vec![0, 3]),
+                    &mk(vec![0]),
+                    scale,
+                    &token
+                ),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut bad_out = mk(vec![3, 2]);
+            assert!(matches!(
+                cuda.cross_entropy_loss_backward_device_into_tracked(
+                    &l,
+                    &t,
+                    scale,
+                    &mut bad_out,
+                    &token
+                ),
+                Err(BackendError::ShapeMismatch(_))
+            ));
+        }
     }
 
     /// poison 済み ordinal は空形状でも `DeviceContextPoisoned`（4 通り）。

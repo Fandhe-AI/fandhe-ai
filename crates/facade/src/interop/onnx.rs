@@ -35,8 +35,10 @@
 //! まま残る（import・export 非対称）。未対応 `op_type` は無言 skip せず
 //! [`OnnxError::UnsupportedOp`]
 //! で fail-closed に拒否する（no-silent-skip 契約。`.claude/rules/
-//! security.md` A03）。`run` の `feeds` は ONNX の pre-IR-4 セマンティクス
-//! どおり同名 initializer を上書きする。`GraphProto.sparse_initializer` が
+//! security.md` A03）。`run` の `feeds` は、同名 initializer のないグラフ入力が必須で、
+//! initializer と同名の feed は任意（渡すとその `run` の間だけ値を置き換える。
+//! モデルの `ir_version` やグラフ入力としての宣言の有無には依らない）。
+//! `GraphProto.sparse_initializer` が
 //! 非空の場合も同じ契約に従い [`OnnxError::SparseInitializerNotSupported`]
 //! で拒否する（sparse テンソルは非対応。イシュー #2079）。
 //!
@@ -367,12 +369,19 @@ impl OnnxModel {
         Ok(Self { graph })
     }
 
-    /// グラフを実行する。`feeds` はグラフ入力名 → 値の対応。pre-IR-4
-    /// セマンティクスにより、同名の feed は initializer の値を置き換える
-    /// （[`OnnxModel::input_names`] に現れない initializer 名も任意の feed として
-    /// 指定できる）。必須の feed 名は
-    /// [`OnnxModel::input_names`]、戻り値のキーは [`OnnxModel::output_names`]
-    /// で取得できる。
+    /// グラフを実行する。`feeds` は入力名 → 値の対応。必須なのは、同名の
+    /// initializer を持たないグラフ入力だけ（[`OnnxModel::input_names`]）。
+    /// initializer と同名の feed は任意で、渡すとその `run` 呼び出しの間だけ値を
+    /// 置き換える（次の `run` では元の値に戻る）。この扱いはモデルの `ir_version`
+    /// や、グラフ入力としての宣言の有無には依らない（宣言のない initializer 名も
+    /// 指定できる）。グラフ入力にも initializer にもない名前は
+    /// [`OnnxError::UnknownFeed`]。ただし未知の名前の検査は、必須の feed が
+    /// すべて揃っていることの確認の後に行う。デバイス解決を経て feed 検証に
+    /// 到達した場合は、必須の feed が欠けていれば未知の名前が混じっていても
+    /// 先に [`OnnxError::MissingFeed`] を返す（GPU 実行に opt-in した場合は
+    /// feed 検証より前にデバイスを解決するため、解決に失敗すると feed の内容に
+    /// 依らず先に [`OnnxError::Execution`] が返りうる。下記）。戻り値のキーは
+    /// [`OnnxModel::output_names`] で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は
     /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／
@@ -427,9 +436,9 @@ impl OnnxModel {
     /// 宣言順で返す（イシュー #4355・決定記録 `docs/facade-handson-usability-
     /// decision.md` §11）。
     ///
-    /// 返すのは `run` が必須とする入力だけ（initializer と同名のグラフ入力
-    /// 〈pre-IR-4 形式のモデルで、`run` が上書き可能な任意 feed として扱う
-    /// もの〉は含めない。判定は `run` の `MissingFeed` 検査と同じ
+    /// 返すのは `run` が必須とする入力だけ（initializer と同名のグラフ入力は
+    /// `run` が上書き可能な任意 feed として扱うため含めない。`ir_version` には
+    /// 依らない。判定は `run` の `MissingFeed` 検査と同じ
     /// `Graph::required_inputs`〈onnx-interop 側の単一実装〉）。
     /// [`OnnxModel::from_sequential`] のモデルでは `["input"]`。名前は decode
     /// 時の文字列のままで正規化しない。shape／dtype は返さない（現状の

@@ -353,22 +353,35 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// `use fandhe_ai_autodiff::Tape [as X];` と `use fandhe_ai_autodiff::{.., Tape [as X], ..};`
 /// （複数行可・行頭の `pub`／`pub(crate)` の有無は問わない）が導入する識別子
 /// （別名なしは `Tape`、別名ありは `X`）。いずれも前後が識別子の続きでないものに限る
-/// （`TapeF64`・`other_fandhe_ai_autodiff::Tape` は対象外）。`//` 以降の行コメントは無視する。
+/// （`TapeF64`・`other_fandhe_ai_autodiff::Tape` は対象外）。走査の前に既存の
+/// `strip_comments_and_literals` で行コメント・ブロックコメント・文字列（raw string 含む）を
+/// 空白へ置き換えるため、それらの中の例は無視する（#4356）。
 ///
 /// **契約（検出しない形。レビューで担保する）**: 再インポート・モジュール別名・
-/// cfg で分かれた宣言の整合・マクロ生成・関数内のローカル項目・`pub trait` のメソッド宣言・
-/// `pub unsafe fn`・`pub const fn`・`pub async fn` など `pub fn` 以外の前置修飾子付き宣言・
-/// 再エクスポート型の autodiff 側メソッド（論点 9 の既知の制限）。
-/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。
+/// cfg で分かれた宣言の整合・マクロ生成・マクロ内のソース・関数内のローカル項目・
+/// `pub trait` のメソッド宣言・`pub unsafe fn`・`pub const fn`・`pub async fn` など `pub fn` 以外の
+/// 前置修飾子付き宣言・再エクスポート型の autodiff 側メソッド（論点 9 の既知の制限）。
+/// さらに次はレビューで担保する（#4356。検出機構は増やさない）:
+/// - `fandhe_ai_autodiff::Tape` のパス・`use fandhe_ai_autodiff::Tape;` の途中に空白・改行を含む形。
+///   rustfmt が 1 行・空白なしへ直すため、`cargo fmt --check` を通ったソースには現れない。
+/// - const ジェネリック実引数などシグネチャ中の（丸括弧・角括弧の外の）波括弧（`Marker<{ 1 }, ..>`）。シグネチャは
+///   丸括弧・角括弧の外の最初の `{`／`;` で打ち切るため、その波括弧より後ろは見ない。
+///
+/// **契約（過検出しうる形。fail-closed）**: 別モジュール・関数内の `use fandhe_ai_autodiff::Tape;` は
+/// 同一ファイル全体の名前として扱うため、別スコープの無修飾 `Tape`・`self::Tape`・`super::Tape` を
+/// 検出する。直前がちょうど `crate::` の `Tape` はクレートルートの公開 newtype に一意に決まるため除外する。
+/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。#4356 の契約整理は同 issue 本文に記載の持ち越し。
 fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     const RAW: &str = "fandhe_ai_autodiff::Tape";
-    let lines: Vec<&str> = src.lines().collect();
+    // コメント・文字列の中身は空白に置き換わる（行数は保たれる）。以降は `//` の切り出しを要さない。
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let lines: Vec<&str> = cleaned.lines().collect();
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     // 同一ファイルの `use fandhe_ai_autodiff::..` が導入する Tape の識別子を集める。
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let mut t = lines[i].split("//").next().unwrap_or("").trim();
+        let mut t = lines[i].trim();
         if let Some(r) = t.strip_prefix("pub(") {
             t = r.split_once(')').map_or("", |(_, rest)| rest).trim_start();
         } else if let Some(r) = t.strip_prefix("pub ") {
@@ -385,7 +398,7 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         while !stmt.contains(';') && i + 1 < lines.len() {
             i += 1;
             stmt.push(' ');
-            stmt.push_str(lines[i].split("//").next().unwrap_or(""));
+            stmt.push_str(lines[i]);
         }
         i += 1;
         let body = stmt.split(';').next().unwrap_or("").trim();
@@ -418,11 +431,23 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         }
     }
     // `needle` が前後とも識別子境界つきで `sig` に現れるか。
+    // 直前がちょうど `crate::`（その `crate` の前が識別子・`:`・`$` でない）なら、クレートルートの
+    // 項目を指す。名前が `Tape` のときは公開 newtype に一意に決まるため、内部 `Tape` の import
+    // （同一ファイルの別モジュール・関数内を含む）とは別物として除外する（#4356）。
+    let crate_qualified = |before: &str| {
+        before.strip_suffix("crate::").is_some_and(|pre| {
+            !pre.chars()
+                .next_back()
+                .is_some_and(|c| is_ident(c) || c == ':' || c == '$')
+        })
+    };
     let mentions = |sig: &str, needle: &str| {
         sig.match_indices(needle).any(|(pos, _)| {
             let before = sig[..pos].chars().next_back();
             let after = sig[pos + needle.len()..].chars().next();
-            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            !before.is_some_and(is_ident)
+                && !after.is_some_and(is_ident)
+                && !(needle == "Tape" && crate_qualified(&sig[..pos]))
         })
     };
     let mut hits = Vec::new();
@@ -437,7 +462,7 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
         let mut sig = String::new();
         let mut depth = 0i32;
         'sig: while idx < lines.len() {
-            let code = lines[idx].split("//").next().unwrap_or("");
+            let code = lines[idx];
             idx += 1;
             for ch in code.chars() {
                 match ch {
@@ -457,6 +482,85 @@ fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     }
     hits
 }
+/// クレートルートの `Tape` が公開 newtype（`pub struct Tape(..)`）であり、内部 `fandhe_ai_autodiff::Tape` を
+/// ルートへ直接 import（`use`／`pub use`）していないかを検査する。`crate::Tape` を走査から除外する前提
+/// （#4356）を固定するもので、違反なら除外が内部型の見逃しになるため偽を返す。
+/// 検出範囲: ルート直下（行頭 0 桁。rustfmt 済み前提）の `use fandhe_ai_autodiff::..` 文に `Tape` が
+/// 識別子として現れる形。モジュール内の import は対象外。
+fn crate_root_tape_is_newtype(lib_src: &str) -> bool {
+    let cleaned: String = strip_comments_and_literals(lib_src).into_iter().collect();
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let has_newtype = lines
+        .iter()
+        .any(|l| l.starts_with("pub struct Tape(") || l.starts_with("pub struct Tape<"));
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.strip_prefix("pub ").unwrap_or(l);
+        if t.starts_with("use fandhe_ai_autodiff::") {
+            let mut stmt = t.to_string();
+            while !stmt.contains(';') && i + 1 < lines.len() {
+                i += 1;
+                stmt.push(' ');
+                stmt.push_str(lines[i]);
+            }
+            let body = stmt.split(';').next().unwrap_or("");
+            let raw = "Tape";
+            let hit = body.match_indices(raw).any(|(pos, _)| {
+                let before = body[..pos].chars().next_back();
+                let after = body[pos + raw.len()..].chars().next();
+                !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            });
+            if hit {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    has_newtype
+}
+
+/// [`crate_root_tape_is_newtype`] の自己テスト。ルートでの直接 import は検出し、newtype のみなら通す。
+#[test]
+fn crate_root_tape_newtype_guard_follows_its_contract() {
+    let ok = "pub struct Tape(pub(crate) fandhe_ai_autodiff::Tape);\npub use fandhe_ai_autodiff::{AutodiffError, Var};\nmod a {\n    use fandhe_ai_autodiff::Tape;\n}";
+    assert!(crate_root_tape_is_newtype(ok));
+    let bad = [
+        "pub use fandhe_ai_autodiff::Tape;",
+        "use fandhe_ai_autodiff::Tape;\npub struct Tape2(u8);",
+        "pub use fandhe_ai_autodiff::{\n    Var,\n    Tape,\n};\npub struct Tape(u8);",
+        "pub use fandhe_ai_autodiff::{Var, Tape as Raw};\npub struct Tape(u8);",
+        // newtype 自体が無い。
+        "pub use fandhe_ai_autodiff::Var;",
+    ];
+    for src in bad {
+        assert!(!crate_root_tape_is_newtype(src), "検出されない: {src}");
+    }
+    // TapeF64 は別の識別子。
+    assert!(crate_root_tape_is_newtype(
+        "pub struct Tape(u8);\npub use fandhe_ai_autodiff::TapeF64;"
+    ));
+}
+
+/// 型レベルのプローブ。`fandhe_ai::Tape` と `fandhe_ai_autodiff::Tape` が同一型なら、下の 2 つの
+/// `impl` が重複実装（E0119）となりコンパイルが通らない。文字列走査は `#[cfg]` で宣言が無効化されても
+/// 通ってしまうため、`crate::Tape` 除外の前提（公開 `Tape` は内部型と別の型）をコンパイラで固定する。
+#[allow(dead_code)]
+trait DistinctTapeProbe {}
+impl DistinctTapeProbe for fandhe_ai::Tape {}
+impl DistinctTapeProbe for fandhe_ai_autodiff::Tape {}
+
+/// 実際の facade `src/lib.rs` で、`crate::Tape` 除外の前提（ルートの `Tape` が newtype）が成立していること。
+#[test]
+fn facade_root_tape_is_newtype_not_reexport() {
+    let lib = std::fs::read_to_string(facade_crate_root().join("src/lib.rs")).expect("lib.rs");
+    assert!(
+        crate_root_tape_is_newtype(&lib),
+        "クレートルートの Tape が newtype でない、または内部 Tape を直接 import している（REQ-12・#4354）"
+    );
+}
+
 /// facade `src` 全体の `pub fn`／`pub type` のシグネチャに内部 `fandhe_ai_autodiff::Tape` が
 /// 現れないことを固定する（イシュー #4354 受入基準 3）。検出範囲は
 /// [`raw_autodiff_tape_in_pub_signatures`] の契約に従う。
@@ -499,6 +603,12 @@ fn raw_autodiff_tape_signature_scanner_follows_its_contract() {
         "pub(crate) use fandhe_ai_autodiff::{\n    Var,\n    Tape as Raw,\n};\npub fn f(v: &Raw) {}",
         "use fandhe_ai_autodiff::Tape;\npub fn f(v: &Tape) {}",
         "use fandhe_ai_autodiff::{Var, Tape};\npub fn f(v: &Tape) {}",
+        // `self::Tape` は `crate::Tape` ではないため除外しない。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(v: &self::Tape) {}",
+        // `&crate::Tape` と `&Tape` が同居する形は `&Tape` を検出する。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(a: &crate::Tape, b: &Tape) {}",
+        // 行頭のブロックコメントの後ろの `pub fn` も検出する。
+        "/* c */ pub fn f(v: &fandhe_ai_autodiff::Tape) {}",
     ];
     for src in leaks {
         assert_eq!(
@@ -521,11 +631,42 @@ fn raw_autodiff_tape_signature_scanner_follows_its_contract() {
         // 契約上の対象外（再インポート・モジュール別名。レビューで担保する）。
         "use crate::reexported::Tape as Raw;\npub fn f(v: &Raw) {}",
         "use fandhe_ai_autodiff as ad;\npub fn f(v: &ad::Tape) {}",
+        // 同一ファイルに内部 `Tape` の import があっても、`crate::Tape`（公開 newtype）は検出しない。
+        "use fandhe_ai_autodiff::Tape;\npub fn f(v: &crate::Tape) {}",
+        // 別モジュール・関数内の import と `&crate::Tape`。
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &crate::Tape) {}",
+        "fn g() {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &crate::Tape) {}",
+        // ブロックコメント・raw string の中の例（複数行）は無視する。
+        "/*\npub fn f(v: &fandhe_ai_autodiff::Tape) {}\n*/",
+        "const S: &str = r#\"\npub fn f(v: &fandhe_ai_autodiff::Tape) {}\n\"#;",
+        // 契約上の対象外（rustfmt 済みソースには現れない。レビューで担保する）: パス・`use` 途中の空白・改行。
+        "pub fn f(v: &fandhe_ai_autodiff\n::Tape) {}",
+        "pub fn f(v: &fandhe_ai_autodiff :: Tape) {}",
+        "use fandhe_ai_autodiff\n    ::Tape;\npub fn f(v: &Tape) {}",
+        // 契約上の対象外: const ジェネリックの波括弧でシグネチャが打ち切られる。
+        "pub type Raw = Marker<{ 1 }, fandhe_ai_autodiff::Tape>;",
     ];
     for src in non_leaks {
         assert!(
             raw_autodiff_tape_in_pub_signatures(src).is_empty(),
             "検出しない形が検出された: {src}"
+        );
+    }
+}
+
+/// [`raw_autodiff_tape_in_pub_signatures`] の契約「過検出しうる形（fail-closed）」を 1 件の検出として固定する
+/// （#4356）。別スコープの import と同名の無修飾・`super::` 修飾の `Tape` は、名前解決をしないため検出される。
+/// 将来スコープ解決を入れて過検出が消えた場合は、この期待値を契約とあわせて更新する。
+#[test]
+fn raw_autodiff_tape_signature_scanner_known_over_detections_are_fixed() {
+    for src in [
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &Tape) {}",
+        "mod a {\n    use fandhe_ai_autodiff::Tape;\n}\npub fn f(v: &super::Tape) {}",
+    ] {
+        assert_eq!(
+            raw_autodiff_tape_in_pub_signatures(src).len(),
+            1,
+            "契約上の過検出が固定どおりでない: {src}"
         );
     }
 }
@@ -880,8 +1021,9 @@ fn strip_comments_and_literals(src: &str) -> Vec<char> {
             i += 1;
             while i < len {
                 if chars[i] == '\\' && i + 1 < len {
+                    // 行継続（バックスラッシュ + 改行）の改行は保持し、報告行番号をずらさない。
                     out.push(' ');
-                    out.push(' ');
+                    out.push(if chars[i + 1] == '\n' { '\n' } else { ' ' });
                     i += 2;
                     continue;
                 }
@@ -933,6 +1075,23 @@ fn strip_comments_and_literals(src: &str) -> Vec<char> {
         i += 1;
     }
     out
+}
+
+/// 文字列中の行継続（バックスラッシュ + 改行）でも改行が保たれ、前処理の出力が入力と同じ行数・
+/// 文字数になること。報告行番号と検出件数の両方を固定する（#4356 のレビュー指摘）。
+#[test]
+fn strip_comments_and_literals_keeps_newline_of_line_continuation() {
+    // 2 行目は行継続（`\` + 改行）。違反は 4 行目の 1 件だけ。
+    let src = "const S: &str = \"a\\\n b\";\n\npub fn f(_: fandhe_ai_autodiff::Tape) {}\n";
+    let cleaned = strip_comments_and_literals(src);
+    assert_eq!(cleaned.len(), src.chars().count());
+    assert_eq!(
+        cleaned.iter().filter(|&&c| c == '\n').count(),
+        src.matches('\n').count()
+    );
+    let found = raw_autodiff_tape_in_pub_signatures(src);
+    assert_eq!(found.len(), 1, "検出件数: {found:?}");
+    assert_eq!(found[0].0, 4, "報告行番号: {found:?}");
 }
 
 /// 識別子先頭文字（ASCII のみ。本リポの Rust 識別子は ASCII 前提）。
@@ -2287,35 +2446,6 @@ fn facade_sources_reference_onnx_interop_only_in_interop_module() {
     );
 }
 
-/// 先頭の外部属性 `#[...]`（ネストした `[`／`]` を含む）を読み飛ばした残りを返す。
-/// `enclosing_top_level_impl_header` が `{` 直前のヘッダ文字列（空白除去済み）から
-/// `#[cfg(..)] impl OnnxModel` の属性部分を除くために使う。
-fn strip_leading_outer_attrs(header: &str) -> String {
-    let mut rest = header;
-    while let Some(after) = rest.strip_prefix("#[") {
-        let mut depth = 1usize;
-        let mut end = None;
-        for (i, ch) in after.char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match end {
-            Some(e) => rest = &after[e..],
-            None => break,
-        }
-    }
-    rest.to_string()
-}
-
 /// `scan_unapproved_onnx_pub_items` 用。`pos`（`pub` の位置）が、波括弧深さ 1 の
 /// `impl <ヘッダ> { ... }` ブロックの直下にあるとき、そのヘッダ（空白除去済み）を返す。
 /// 入れ子（モジュール内・関数内）・impl 外は `None`（イシュー #4355・決定記録 §11.3 の
@@ -2325,7 +2455,8 @@ fn strip_leading_outer_attrs(header: &str) -> String {
 fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut boundary = 0usize;
-    // 外部属性 `#[...]` のトークン列（内部の `{`・`}`・`;` を含む）は丸ごと読み飛ばす。
+    // 外部属性 `#[...]` と内部属性 `#![...]`（モジュール先頭）のトークン列
+    // （内部の `{`・`}`・`;` を含む）は丸ごと読み飛ばす。
     let mut skip_until = 0usize;
     for (idx, &c) in cleaned.iter().enumerate().take(pos) {
         if idx < skip_until {
@@ -2335,6 +2466,13 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
             let mut j = idx + 1;
             while j < cleaned.len() && cleaned[j].is_whitespace() {
                 j += 1;
+            }
+            // 内部属性 `#![...]` は `!` を挟む（`#` `!` `[` の間の空白も許す）。
+            if j < cleaned.len() && cleaned[j] == '!' {
+                j += 1;
+                while j < cleaned.len() && cleaned[j].is_whitespace() {
+                    j += 1;
+                }
             }
             if j < cleaned.len() && cleaned[j] == '[' {
                 let mut depth = 0usize;
@@ -2361,7 +2499,7 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
                     .iter()
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
-                let header = strip_leading_outer_attrs(&raw);
+                let header = strip_leading_attributes(&raw);
                 stack.push(if header.starts_with("impl") {
                     // `impl self::T`・`impl crate::interop::onnx::T` は同一モジュールの
                     // `impl T` と同じ型を指すため正規化する（`self::` 後置の別型は残る）。
@@ -2725,6 +2863,30 @@ fn onnx_io_name_fns_are_allowed_only_in_onnx_model_inherent_impl() {
     assert!(
         offenses.is_empty(),
         "外部属性付き OnnxModel inherent impl でオフェンスが検出された: {offenses:?}"
+    );
+    // モジュール先頭の内部属性 `#![...]` の直後の inherent impl も承認形として扱う（#4356。
+    // `#!` の `!` を読み飛ばさないと属性が剥がされず、承認形が過検出される）。
+    for head in [
+        "#![allow(dead_code)]\n",
+        "#![doc = stringify!({ example })]\n#[allow(dead_code)]\n",
+        "# ! [allow(dead_code)]\n",
+    ] {
+        let inner_attributed = format!(
+            "{head}impl OnnxModel {{\n    pub fn input_names(&self) -> Vec<&str> {{ unimplemented!() }}\n    pub fn output_names(&self) -> Vec<&str> {{ unimplemented!() }}\n}}\n"
+        );
+        let offenses = scan_unapproved_onnx_pub_items(&inner_attributed);
+        assert!(
+            offenses.is_empty(),
+            "内部属性付き OnnxModel inherent impl でオフェンスが検出された: {head:?} -> {offenses:?}"
+        );
+    }
+    // 内部属性があっても別型の impl の同名メソッドは拒否のまま。
+    let inner_other = "#![allow(dead_code)]\nimpl OnnxExportOptions {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
+    assert!(
+        scan_unapproved_onnx_pub_items(inner_other)
+            .iter()
+            .any(|e| e.contains("input_names")),
+        "内部属性の直後の別型 impl の同名公開が検出されなかった"
     );
     // `impl self::OnnxModel` も同じ型を指すため承認形として扱う。
     let self_qualified = "impl self::OnnxModel {\n    pub fn input_names(&self) -> Vec<&str> { unimplemented!() }\n    pub fn output_names(&self) -> Vec<&str> { unimplemented!() }\n}\n";
@@ -19836,6 +19998,209 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
     assert_eq!(count_fn_declarations_by_name(&double, NAME), 2);
     let none = tokenize_including_punctuation("pub fn other_name() {}");
     assert_eq!(count_fn_declarations_by_name(&none, NAME), 0);
+}
+
+/// [`workspace_keeps_resident_train_chain_optimizer_entry_internal`] の facade 側検出本体。
+/// `cleaned` はコメント・リテラル除去済みの facade ソース。再公開の検出は
+/// `workspace_keeps_resident_train_chain_entry_internal`（#4363）と同じ
+/// [`reexported_mentions`]・[`reexports_autodiff_optim_parent`] を共用する（走査を二重に持たない。
+/// 検出対象の範囲は両関数の契約に限り、それ以外の構文の未検出までは保証しない）。
+/// 返す値: 内部入口の名前（モジュール名・フリー関数・型）を含む `pub use`、または親モジュール経由の
+/// 再エクスポートは `pub-use:<rel>`、内部入口の関数名と同名の `fn` 宣言は `decl:<rel>`、内部入口の
+/// 関数名・型の参照は `mention:<rel>`（モジュール名 `resident_train_chain` は #4363 の CE 入口の
+/// テストも参照するため `mention` の対象にしない）。
+fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
+    const MODULE: &str = "resident_train_chain";
+    const NAMES: [&str; 5] = [
+        "ResidentChainOptimizer",
+        "train_step_device_chain_with_optimizer",
+        "validate_train_step_device_chain_with_optimizer",
+        "export_adam_state",
+        "import_adam_state",
+    ];
+    let mut out = Vec::new();
+    let tokens = tokenize_including_punctuation(cleaned);
+    let mut reexport_targets: Vec<&str> = NAMES.to_vec();
+    reexport_targets.push(MODULE);
+    if !reexported_mentions(&tokens, &reexport_targets).is_empty()
+        || reexports_autodiff_optim_parent(&tokens)
+    {
+        out.push(format!("pub-use:{rel}"));
+    }
+    if NAMES
+        .iter()
+        .any(|n| count_fn_declarations_by_name(&tokens, n) > 0)
+    {
+        out.push(format!("decl:{rel}"));
+    }
+    if tokens.iter().any(|t| NAMES.contains(&t.as_str())) {
+        out.push(format!("mention:{rel}"));
+    }
+    out
+}
+
+/// `src` に `mod <name>;` の宣言があり、その直前の非コメント・非空行が `#[cfg(test)]` であること。
+fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
+    let target = format!("mod {name};");
+    let mut prev: Option<&str> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t == target {
+            return prev == Some("#[cfg(test)]");
+        }
+        prev = Some(t);
+    }
+    false
+}
+
+/// イシュー #4368: 常駐学習チェーンの optimizer 選択の内部入口（`optim::resident_train_chain`
+/// の `train_step_device_chain_with_optimizer`・`validate_train_step_device_chain_with_optimizer`・
+/// `export_adam_state`・`import_adam_state`）は `autodiff/src/optim/device_store/train_chain_optim.rs`
+/// に 1 件ずつだけ宣言され、facade の `src/` では `#[cfg(test)]` の数値テスト
+/// （`compat/sequential/train_step_chain_adam_tests_4368.rs`）だけが参照すること。facade が
+/// `pub use` で公開面に出す・同名 fn を宣言する・別ファイルから参照するのは違反。
+/// `DeviceParamStore` の inherent `pub fn` にせずフリー関数にしているのは、facade が型ごと
+/// 再エクスポートして公開面になるのを避けるため（#3837 の `resident_param_groups` と同じ理由）。
+/// 公開形（`fit_on` 等）は #4375 以降の別承認。再公開の検出範囲は [`reexported_mentions`]・
+/// [`reexports_autodiff_optim_parent`] の契約に限る。
+#[test]
+fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
+    const FNS: [&str; 4] = [
+        "train_step_device_chain_with_optimizer",
+        "validate_train_step_device_chain_with_optimizer",
+        "export_adam_state",
+        "import_adam_state",
+    ];
+    let crates_dir = workspace_crates_dir();
+    let mut declared: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut facade_findings: Vec<String> = Vec::new();
+    let mut crate_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&crates_dir)
+        .expect("workspace crates ディレクトリが読める")
+        .map(|e| {
+            e.unwrap_or_else(|err| panic!("test fixture: crates/ 配下のエントリ列挙に失敗: {err}"))
+                .path()
+        })
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for crate_dir in &crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let rel = path
+                .strip_prefix(&crates_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            for name in FNS {
+                let count = count_fn_declarations_by_name(&tokens, name);
+                if count > 0 {
+                    *declared.entry((name.to_string(), rel.clone())).or_insert(0) += count;
+                }
+            }
+            if rel.starts_with("facade/src/") {
+                facade_findings.extend(resident_train_chain_facade_violations(&rel, &cleaned));
+            }
+        });
+    }
+    let expected: std::collections::BTreeMap<(String, String), usize> = FNS
+        .iter()
+        .map(|n| {
+            (
+                (
+                    n.to_string(),
+                    "autodiff/src/optim/device_store/train_chain_optim.rs".to_string(),
+                ),
+                1usize,
+            )
+        })
+        .collect();
+    assert_eq!(
+        declared, expected,
+        "内部入口の宣言位置・件数が承認形と異なる"
+    );
+    facade_findings.sort();
+    assert_eq!(
+        facade_findings,
+        ["mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs"],
+        "内部入口（関数・型）を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
+    );
+
+    // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
+    // （無条件の `mod` だと非 test ビルドで内部入口を参照するコードが facade に入る）。
+    let sequential_src =
+        read_to_string_or_panic(&facade_crate_root().join("src/compat/sequential.rs"));
+    assert!(
+        has_cfg_test_mod_decl(&sequential_src, "train_step_chain_adam_tests_4368"),
+        "sequential.rs の `mod train_step_chain_adam_tests_4368;` は #[cfg(test)] 直後でなければならない"
+    );
+    assert!(has_cfg_test_mod_decl("#[cfg(test)]\n// c\nmod m;\n", "m"));
+    assert!(!has_cfg_test_mod_decl("mod m;\n", "m"));
+    assert!(!has_cfg_test_mod_decl(
+        "#[cfg(test)]\nmod other;\nmod m;\n",
+        "m"
+    ));
+    assert!(!has_cfg_test_mod_decl("#[cfg(test)]\nmod m2;\n", "m"));
+
+    // 自己テスト（正のプローブ）: 承認形は参照として検出され、各すり替えは違反として検出される。
+    let probe = |rel: &str, src: &str| {
+        let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+        resident_train_chain_facade_violations(rel, &cleaned)
+    };
+    assert_eq!(
+        probe(
+            "facade/src/compat/other.rs",
+            "fn f() { resident_train_chain::export_adam_state(); }"
+        ),
+        ["mention:facade/src/compat/other.rs"]
+    );
+    assert!(probe("facade/src/lib.rs", "fn f() {}").is_empty());
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain;",
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainOptimizer;",
+        "pub use fandhe_ai_autodiff::optim::resident_train_chain::{export_adam_state, import_adam_state};",
+    ] {
+        assert!(
+            probe("facade/src/lib.rs", src)
+                .iter()
+                .any(|m| m.starts_with("pub-use:")),
+            "{src}"
+        );
+    }
+    // 親モジュール経由の再公開は `reexports_autodiff_optim_parent` の契約の範囲の構文だけを検出する。
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::*;",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub use fandhe_ai_autodiff::optim as autodiff_optim;",
+        "pub use fandhe_ai_autodiff::optim;",
+        "pub use fandhe_ai_autodiff as inner;",
+    ] {
+        assert!(
+            probe("facade/src/lib.rs", src)
+                .iter()
+                .any(|m| m.starts_with("pub-use:")),
+            "{src}"
+        );
+    }
+    // 非公開の `use` は再公開ではない。
+    assert!(probe("facade/src/lib.rs", "use fandhe_ai_autodiff::optim::*;").is_empty());
+    for name in FNS {
+        let src = format!("pub fn {name}() {{}}");
+        assert!(
+            probe("facade/src/compat/sequential.rs", &src)
+                .iter()
+                .any(|m| m.starts_with("decl:")),
+            "{name}"
+        );
+    }
 }
 
 /// workspace 全体（`crates/*/src/`）を再帰走査し、`step_with_groups`・
@@ -52872,6 +53237,11 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(parent("pub use fandhe_ai_autodiff;"));
     assert!(parent("pub use {fandhe_ai_autodiff as a, Tape};"));
     assert!(parent("pub use fandhe_ai_autodiff::{optim::*};"));
+    // `use` 末端の漏れ確認（#4369。グループ内の `optim` 単独・別名つきも検出する）。
+    assert!(parent("pub use fandhe_ai_autodiff::{optim};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{Tape, optim};"));
+    assert!(parent("pub use fandhe_ai_autodiff::{optim as o};"));
+    assert!(!parent("use fandhe_ai_autodiff::{optim};"));
     assert!(!parent("pub use fandhe_ai_autodiff::nn::optim::*;"));
     assert!(!parent(
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"

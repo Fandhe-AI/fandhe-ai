@@ -262,3 +262,67 @@ fn tf32_mode_chain_outcome_is_recorded() {
     };
     println!("TF32OBS outcome={outcome} counters={d:?}");
 }
+/// イシュー #4369: Adam／AdamW の常駐チェーン（内部入口 `train_step_device_chain_with_optimizer`）の
+/// 定常状態の窓で、同期・D2H・H2D・確保が 0、loss を読む区間で同期 1・D2H 1（決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §12）。終了時（`sync_to_host` + `export_adam_state`）の
+/// 回数は**記録出力だけ**で合否判定しない（§12: 新しい baseline にしない。1 回への縮約は #4376）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
+fn adam_chain_window_has_no_sync_alloc_or_h2d_and_loss_read_is_one_sync() {
+    use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
+    use fandhe_ai_autodiff::optim::resident_train_chain::{
+        ResidentChainLoss, ResidentChainOptimizer, export_adam_state,
+        train_step_device_chain_with_optimizer,
+    };
+    let opts = [
+        ResidentChainOptimizer::Adam(AdamConfig::default()),
+        ResidentChainOptimizer::AdamW(AdamWConfig::default()),
+    ];
+    for opt in &opts {
+        let (tape, mut store, x, y) = setup();
+        let run = |store: &mut DeviceParamStore| {
+            let leaves: Vec<ResidentLeaf<'_>> =
+                store.snapshot_resident_params(&tape).expect("leaves");
+            let steps = [
+                (&leaves[0], Some(&leaves[1]), Activation::Relu),
+                (&leaves[2], Some(&leaves[3]), Activation::None),
+            ];
+            train_step_device_chain_with_optimizer(
+                store,
+                &tape,
+                &x,
+                &y,
+                &steps,
+                opt,
+                ResidentChainLoss::Mse,
+            )
+            .expect("chain")
+        };
+        // ウォームアップ（初回はモーメントの確保・NVRTC 構築・ワークスペースの grow）。
+        for _ in 0..4 {
+            let h = run(&mut store);
+            let _ = store.read_train_step_loss(&tape, &h).expect("read");
+        }
+        gemm_launch_diag_reset();
+        let before = gemm_launch_diag_snapshot();
+        let handle = run(&mut store);
+        let d = gemm_launch_diag_snapshot().since(before);
+        assert_eq!(d.stream_syncs, 0, "窓内の stream 同期: {d:?}");
+        assert_eq!(d.d2h_calls, 0, "窓内の D2H: {d:?}");
+        assert_eq!(d.h2d_calls, 0, "窓内の H2D（upload_h2d_new）: {d:?}");
+        assert_eq!(d.mem_uploads, 0, "窓内の H2D（MemoryOps::upload）: {d:?}");
+        assert_eq!(d.mem_allocs, 0, "窓内のデバイス確保: {d:?}");
+        let before = gemm_launch_diag_snapshot();
+        let loss = store.read_train_step_loss(&tape, &handle).expect("read");
+        let d_read = gemm_launch_diag_snapshot().since(before);
+        assert!(loss.is_finite(), "loss={loss}");
+        assert_eq!(d_read.stream_syncs, 1, "loss 読み出しの同期: {d_read:?}");
+        assert_eq!(d_read.d2h_calls, 1, "loss 読み出しの D2H: {d_read:?}");
+        // 終了時: 記録のみ。
+        let before = gemm_launch_diag_snapshot();
+        let _ = store.sync_to_host(&tape).expect("sync_to_host");
+        let _ = export_adam_state(&store, &tape).expect("export");
+        let d_end = gemm_launch_diag_snapshot().since(before);
+        println!("DIAG adam window={d:?} read={d_read:?} end-of-fit(record only)={d_end:?}");
+    }
+}
