@@ -133,8 +133,12 @@ pub struct CudaElementwise {
     /// `(a, b, out, numel)` の後ろへ `rows`・`cols`・`g_transposed` を足した形）。
     relu_mask_select_f32: CudaFunction,
     /// 常駐チェーンの活性化 forward／backward（イシュー #4371。`launch_activation_*_resident` 専用）。
-    activation_fwd_f32: CudaFunction,
-    activation_bwd_f32: CudaFunction,
+    /// 初回利用（`activation_kernels`）まで NVRTC コンパイルを遅らせる。常駐 Sigmoid／Tanh を
+    /// 使わない add・relu 等が初期化費用と初期化失敗の影響を受けないため。失敗は保持せず次回再試行する。
+    activation_kernels: std::sync::Mutex<Option<(CudaFunction, CudaFunction)>>,
+    /// 遅延コンパイル用（`activation_kernels` が使う）。
+    lazy_context: Arc<cudarc::driver::CudaContext>,
+    lazy_arch: String,
 }
 
 impl CudaElementwise {
@@ -190,16 +194,6 @@ impl CudaElementwise {
             .context()
             .load_module(masked_fill_ptx)?
             .load_function("ew_masked_fill_f32")?;
-        let activation_fwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, arch)?;
-        let activation_bwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, arch)?;
-        let activation_fwd_f32 = device
-            .context()
-            .load_module(activation_fwd_ptx)?
-            .load_function("ew_activation_fwd_f32")?;
-        let activation_bwd_f32 = device
-            .context()
-            .load_module(activation_bwd_ptx)?
-            .load_function("ew_activation_bwd_f32")?;
         let relu_mask_select_f32 = device
             .context()
             .load_module(relu_mask_select_ptx)?
@@ -219,9 +213,35 @@ impl CudaElementwise {
             where_f32,
             masked_fill_f32,
             relu_mask_select_f32,
-            activation_fwd_f32,
-            activation_bwd_f32,
+            activation_kernels: std::sync::Mutex::new(None),
+            lazy_context: device.context().clone(),
+            lazy_arch: arch.to_string(),
         })
+    }
+
+    /// 活性化 forward／backward カーネルを初回のみコンパイルして返す（`new` では compile しない）。
+    fn activation_kernels(&self) -> Result<(CudaFunction, CudaFunction), CudaError> {
+        let mut g =
+            self.activation_kernels
+                .lock()
+                .map_err(|_| CudaError::InvalidElementwiseShape {
+                    detail: "activation kernels cache mutex poisoned".to_string(),
+                })?;
+        if let Some(k) = g.as_ref() {
+            return Ok(k.clone());
+        }
+        let fwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, &self.lazy_arch)?;
+        let bwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, &self.lazy_arch)?;
+        let fwd = self
+            .lazy_context
+            .load_module(fwd_ptx)?
+            .load_function("ew_activation_fwd_f32")?;
+        let bwd = self
+            .lazy_context
+            .load_module(bwd_ptx)?
+            .load_function("ew_activation_bwd_f32")?;
+        *g = Some((fwd.clone(), bwd.clone()));
+        Ok((fwd, bwd))
     }
 
     /// `CudaElementwise` の driver 呼び出し（H2D 転送・カーネル起動・
@@ -611,14 +631,8 @@ impl CudaElementwise {
         out: &mut CudaArgMut<'_>,
         numel: usize,
     ) -> Result<(), CudaError> {
-        self.launch_binary_resident_with(
-            &self.activation_fwd_f32,
-            src,
-            src,
-            out,
-            numel,
-            &[act_code],
-        )
+        let (fwd, _) = self.activation_kernels()?;
+        self.launch_binary_resident_with(&fwd, src, src, out, numel, &[act_code])
     }
 
     /// 常駐チェーンの活性化 backward `out = g_logical * factor(v)` を起動する（イシュー #4371）。
@@ -650,7 +664,8 @@ impl CudaElementwise {
             i32::from(g_transposed),
             act_code,
         ];
-        self.launch_binary_resident_with(&self.activation_bwd_f32, g, v, out, numel, &tail)
+        let (_, bwd) = self.activation_kernels()?;
+        self.launch_binary_resident_with(&bwd, g, v, out, numel, &tail)
     }
 
     /// 二項形シグネチャ `(a, b, out, int numel, int tail...)` のカーネルを

@@ -2745,7 +2745,16 @@ impl CudaBackendOps {
                 || self.device_handle_raw(),
             )?;
             let mem = static_cuda_memory(self.ordinal, &device)?;
-            return Ok(Some(mem.alloc_zeroed(&logical)?));
+            let empty = mem.alloc_zeroed(&logical)?;
+            // 確保の後に入力世代を再検査する（最初の検査の token は確保前に解放されるため、
+            // その間に invalidate が完了すると旧世代の入力へ新世代の空バッファを成功で返せる）。
+            // 世代が変わっていれば `StaleDeviceGeneration` を返す。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(Some(empty));
         }
 
         let g_handle = g
@@ -2889,7 +2898,16 @@ impl CudaBackendOps {
                 )));
             }
             let mem = static_cuda_memory(self.ordinal, &device)?;
-            return Ok(Some(mem.alloc_zeroed(&shape)?));
+            let empty = mem.alloc_zeroed(&shape)?;
+            // 確保の後に入力世代を再検査する（最初の検査の token は確保前に解放されるため、
+            // その間に invalidate が完了すると旧世代の入力へ新世代の空バッファを成功で返せる）。
+            // 世代が変わっていれば `StaleDeviceGeneration` を返す。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(Some(empty));
         }
 
         let src_handle = src
@@ -2991,7 +3009,16 @@ impl CudaBackendOps {
                 )));
             }
             let mem = static_cuda_memory(self.ordinal, &device)?;
-            return Ok(Some(mem.alloc_zeroed(&logical)?));
+            let empty = mem.alloc_zeroed(&logical)?;
+            // 確保の後に入力世代を再検査する（最初の検査の token は確保前に解放されるため、
+            // その間に invalidate が完了すると旧世代の入力へ新世代の空バッファを成功で返せる）。
+            // 世代が変わっていれば `StaleDeviceGeneration` を返す。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(Some(empty));
         }
 
         let g_handle = g
@@ -5685,7 +5712,7 @@ impl BackendOps for CudaBackendOps {
     /// 常駐チェーンの中間層活性化 forward（イシュー #4371）。`token` を使わない明示 override
     /// （`relu_backward_mask_device_tracked` と同じ理由。CUDA の失敗は poison／世代検査で観測される）。
     /// 契約は `BackendOps::activation_forward_device_tracked`、実装は
-    /// [`CudaBackendOps::activation_forward_device_core`]。
+    /// `CudaBackendOps::activation_forward_device_core`。
     fn activation_forward_device_tracked(
         &self,
         act: Activation,

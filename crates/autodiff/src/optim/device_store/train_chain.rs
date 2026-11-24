@@ -1673,6 +1673,18 @@ impl DeviceParamStore {
                         )
                     },
                 )
+                // 活性化 backward は最初の dW 書き込みより後に走る。ここでの `Unsupported` は
+                // 書き込み前のフォールバック条件（Tape 経路へ全体で戻る合図）ではないため、入口を問わず
+                // `KernelLaunchFailed` へ変換して区別する（store は呼び出し側で poison される）。
+                .map_err(|e| match e {
+                    BackendError::Unsupported(msg) if written => BackendError::KernelLaunchFailed(
+                        format!(
+                            "DeviceParamStore::train_step_device_chain: activation backward \
+                             reported Unsupported after the gradient write (do not fall back): {msg}"
+                        ),
+                    ),
+                    other => other,
+                })
             } else {
                 produce_part(
                     PART_MASK,
@@ -4066,7 +4078,11 @@ mod tests {
     fn activation_backward_failure_poisons_and_holds_every_buffer() {
         let (tape, mut store, c) = setup(Fault::ActBwdUnsupported);
         let err = run(&tape, &mut store, &SIG_TANH, &cfg(0.0)).unwrap_err();
-        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        // SGD 入口でも書き込み後の `Unsupported` はフォールバック条件と区別する。
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
         assert!(matches!(
             store.check_not_poisoned(),
             Err(BackendError::StorePoisoned)

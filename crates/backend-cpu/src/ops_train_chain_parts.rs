@@ -323,11 +323,16 @@ pub(super) fn activation_forward_device_core(
         .ok_or(BackendError::ShapeMismatch(
             ShapeError::ElementCountOverflow,
         ))?;
-    if out.is_some() && numel == 0 {
-        return Err(unsupported_empty(name));
+    // 入出力のデバイス・形状検証を先に行い、有効な空形状に限って確保版へ切り替える合図の
+    // `Unsupported` を返す（ShapeMismatch／DeviceMismatch を `Unsupported` で隠さない。設計 §3）。
+    if src.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
     }
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, &shape)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
     }
     let xs = view_slice(&src)?;
     let fill = |dst: &mut [f32]| match act {
@@ -390,11 +395,19 @@ pub(super) fn activation_backward_device_core(
     let numel = rows.checked_mul(cols).ok_or(BackendError::ShapeMismatch(
         ShapeError::ElementCountOverflow,
     ))?;
-    if out.is_some() && numel == 0 {
-        return Err(unsupported_empty(name));
+    // 入出力のデバイス・形状検証を先に行い、有効な空形状に限って確保版へ切り替える合図の
+    // `Unsupported` を返す（ShapeMismatch／DeviceMismatch を `Unsupported` で隠さない。設計 §3）。
+    if g.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    if src.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
     }
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, &logical)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
     }
     let (gs, vs) = (view_slice(&g)?, view_slice(&src)?);
     let factor = |v: f32| -> f32 {
