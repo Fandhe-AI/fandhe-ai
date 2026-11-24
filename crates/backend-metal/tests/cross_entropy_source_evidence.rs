@@ -28,6 +28,12 @@ fn kernel_body(name: &str) -> String {
     rest[..end].to_string()
 }
 
+/// コメントを除いたシェーダ全体（生の `SRC` に対する contains 検査は、必須文がコメントアウトされても
+/// 通ってしまうため使わない。禁止語の検査も同じ入力で行い、コメント中の語句で誤検出しない）。
+fn code() -> String {
+    strip_comments(SRC)
+}
+
 /// REQ-8: 全カーネルの手動境界チェック（行ガード・列ループ上限・行起点 `ulong`）を
 /// コメントを除いた各カーネル本体で個別に検査する。
 #[test]
@@ -55,9 +61,11 @@ fn ce_kernels_keep_manual_bounds_checks() {
     );
 }
 
-/// CPU 参照と同じ演算順: 縮約に simdgroup 系・fast 系を使わない。
+/// CPU 参照と同じ演算順: 縮約に simdgroup 系・fast 系を使わない。必須の縮約文は、コメントを除いた
+/// **対象カーネルの本体**で検査する（別カーネルや無効化されたコメント内の同名文で通さない）。
 #[test]
 fn ce_reduction_matches_cpu_order_without_simd_or_fast_math() {
+    let code = code();
     for banned in [
         "simd_sum",
         "simd_max",
@@ -68,21 +76,30 @@ fn ce_reduction_matches_cpu_order_without_simd_or_fast_math() {
         "threadgroup float",
     ] {
         assert!(
-            !SRC.contains(banned),
+            !code.contains(banned),
             "cross_entropy.metal に `{banned}` が含まれています（演算順が CPU 参照と変わる）"
         );
     }
-    assert!(SRC.contains("sum += exp("), "列順の f32 逐次和");
-    assert!(SRC.contains("float lse = mx + log(sum);"));
+    let row = kernel_body("ce_row_loss_f32");
+    assert!(row.contains("sum += exp("), "row_loss: 列順の f32 逐次和");
     assert!(
-        SRC.contains("total += row_loss[s];"),
-        "行損失は行順に f32 で加算"
+        row.contains("float lse = mx + log(sum);"),
+        "row_loss: lse = mx + log(sum)"
+    );
+    let fin = kernel_body("ce_finalize_f32");
+    assert!(
+        fin.contains("total += row_loss[s];"),
+        "finalize: 行損失は行順に f32 で加算"
     );
     assert!(
-        SRC.contains("total / (float)m"),
-        "mean は除算（逆数乗算にしない）"
+        fin.contains("total / (float)m"),
+        "finalize: mean は除算（逆数乗算にしない）"
     );
-    assert!(SRC.contains("/= sum;") && SRC.contains("-= 1.0f;") && SRC.contains("*= scale;"));
+    let back = kernel_body("ce_backward_f32");
+    assert!(
+        back.contains("/= sum;") && back.contains("-= 1.0f;") && back.contains("*= scale;"),
+        "backward: 各要素 `/= sum` → `[t] -= 1` → `*= scale`"
+    );
 }
 
 /// コメントを除いた `ce_decode_target` の関数本体（先頭の `{` から行頭 `}` まで）。
@@ -140,21 +157,68 @@ fn ce_target_decode_uses_integer_bits_only() {
 /// 失敗通知: atomic は status への relaxed store だけ。fetch 系は使わない。
 #[test]
 fn ce_status_uses_only_relaxed_atomic_store() {
+    const STORE: &str = "atomic_store_explicit(status, 1u, memory_order_relaxed);";
+    let code = code();
     assert_eq!(
-        SRC.matches("atomic_store_explicit(status, 1u, memory_order_relaxed);")
-            .count(),
-        2
+        code.matches(STORE).count(),
+        2,
+        "コメントを除いた全体で 2 か所"
     );
+    for name in ["ce_row_loss_f32", "ce_backward_f32"] {
+        assert_eq!(
+            kernel_body(name).matches(STORE).count(),
+            1,
+            "{name}: 1 か所"
+        );
+    }
     for banned in ["atomic_fetch", "atomic_exchange", "atomic_compare"] {
-        assert!(!SRC.contains(banned), "`{banned}` は使わない");
+        assert!(!code.contains(banned), "`{banned}` は使わない");
     }
 }
 
-/// 不正 target の行は NaN で埋める（未書き込みを残さない）。
+/// 不正 target の行は NaN で埋める（未書き込みを残さない）。NaN 書き込みはコメントを除いた各カーネル本体の
+/// 復号失敗分岐の中、つまり復号失敗時の `return` より**前**になければならない（`return` の後ろへ移すと
+/// `ce_finalize_f32` が未初期化の作業バッファを読む）。
 #[test]
-fn ce_invalid_rows_are_filled_with_nan() {
-    assert!(SRC.contains("row_loss[s] = ce_nan();"));
-    assert!(SRC.contains("dlogits[base + (ulong)j] = ce_nan();"));
+fn ce_invalid_rows_are_filled_with_nan_before_the_failure_return() {
+    for (name, write) in [
+        ("ce_row_loss_f32", "row_loss[s] = ce_nan();"),
+        ("ce_backward_f32", "dlogits[base + (ulong)j] = ce_nan();"),
+    ] {
+        let body = kernel_body(name);
+        let call = body
+            .find("if (!ce_decode_target(targets[s], c, t))")
+            .unwrap_or_else(|| panic!("{name}: 復号結果による分岐がありません"));
+        let ret = body[call..]
+            .find("return;")
+            .map(|i| call + i)
+            .unwrap_or_else(|| panic!("{name}: 復号失敗分岐が return しません"));
+        let nan = body[call..]
+            .find(write)
+            .map(|i| call + i)
+            .unwrap_or_else(|| {
+                panic!("{name}: 復号失敗分岐に NaN 書き込み `{write}` がありません")
+            });
+        assert!(
+            nan < ret,
+            "{name}: NaN 書き込みが復号失敗時の return より後ろ"
+        );
+        // 復号失敗分岐の外（return の後ろ）に同じ書き込みだけが残る退行を拾うため、分岐前にも無いこと。
+        assert!(
+            !body[..call].contains(write),
+            "{name}: NaN 書き込みが復号検査より前にある（意図しない上書き）"
+        );
+    }
+}
+
+/// 検査自体の自己確認: コメントアウトされた必須文は `kernel_body` に現れない（生の `SRC` では見つかる
+/// 形式の文字列でも、コメントを除いた本体の検査は通らない）。
+#[test]
+fn commented_out_statements_are_not_seen_in_kernel_bodies() {
+    let masked = "kernel void k(\n    // row_loss[s] = ce_nan();\n    return;\n";
+    let code = strip_comments(masked);
+    assert!(!code.contains("row_loss[s] = ce_nan();"));
+    assert!(code.contains("return;"));
 }
 
 /// 非有限 `scale` は host 入口が拒否する契約（所有者承認 2026-11-24）のため、カーネルは非有限 `scale` 用の
