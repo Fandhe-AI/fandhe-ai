@@ -22898,16 +22898,24 @@ const LR_SCHEDULER_EXT_NAMES: [&str; 5] = [
     "SequentialLr",
 ];
 
-/// `pub use` の use tree を宣言単位（完全なパス + `as` 別名）の
-/// エントリへ展開する（[`scan_lr_scheduler_ext_items`] の下請け）。
-/// `tokens[i..]` の 1 ノード（単一パス or `{ ... }` グループ）を `prefix`
-/// 付きで解析し、`(完全パスのセグメント列, 別名)` を `out` へ積んで
-/// 消費後の index を返す。`*`（glob）は個別の識別子を持たないため積まない。
-fn lr_ext_parse_use_tree(
+/// `pub use` の use tree の 1 エントリ（完全パス・`as` 別名・グロブ末尾か）。
+/// グロブ（`*`）は個別の識別子を持たないため、`path` は祖先パスまでで `glob = true`。
+struct UseTreeEntry {
+    path: Vec<String>,
+    alias: Option<String>,
+    glob: bool,
+}
+
+/// `pub use` の use tree を宣言単位（完全なパス + `as` 別名 + グロブ）の
+/// エントリへ展開する共通パーサ（[`scan_lr_scheduler_ext_items`]・
+/// [`scan_mean_layer_exposure`] の下請け）。`tokens[i..]` の 1 ノード（単一パス or
+/// `{ ... }` グループ）を `prefix` 付きで解析し、エントリを `out` へ積んで
+/// 消費後の index を返す。
+fn parse_use_tree_entries(
     tokens: &[String],
     mut i: usize,
     prefix: &[String],
-    out: &mut Vec<(Vec<String>, Option<String>)>,
+    out: &mut Vec<UseTreeEntry>,
 ) -> usize {
     let mut path: Vec<String> = prefix.to_vec();
     if tokens.get(i).map(String::as_str) == Some(":")
@@ -22927,12 +22935,19 @@ fn lr_ext_parse_use_tree(
                         }
                         Some(",") => i += 1,
                         None => break,
-                        _ => i = lr_ext_parse_use_tree(tokens, i, &path, out),
+                        _ => i = parse_use_tree_entries(tokens, i, &path, out),
                     }
                 }
                 return i;
             }
-            Some("*") => return i + 1,
+            Some("*") => {
+                out.push(UseTreeEntry {
+                    path,
+                    alias: None,
+                    glob: true,
+                });
+                return i + 1;
+            }
             Some(seg) if seg != "as" && seg != "," && seg != "}" => {
                 path.push(seg.to_string());
                 i += 1;
@@ -22953,13 +22968,58 @@ fn lr_ext_parse_use_tree(
         i += 2;
     }
     // `a::b::{self}` のように `self` で終わる場合は直前セグメントを葉とみなす。
+    // 追加の有無は `self` を戻す前の長さで判定する（`nn::{self}` は親 `nn` 自体の再公開）。
+    let consumed = path.len() > prefix.len();
     if path.last().map(String::as_str) == Some("self") && path.len() > 1 {
         path.pop();
     }
-    if path.len() > prefix.len() {
-        out.push((path, alias));
+    if consumed {
+        out.push(UseTreeEntry {
+            path,
+            alias,
+            glob: false,
+        });
     }
     i
+}
+
+/// [`parse_use_tree_entries`] の旧インターフェース（グロブを捨て `(パス, 別名)` を返す）。
+fn lr_ext_parse_use_tree(
+    tokens: &[String],
+    i: usize,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) -> usize {
+    let mut entries = Vec::new();
+    let next = parse_use_tree_entries(tokens, i, prefix, &mut entries);
+    out.extend(
+        entries
+            .into_iter()
+            .filter(|e| !e.glob)
+            .map(|e| (e.path, e.alias)),
+    );
+    next
+}
+
+/// 正規化済み `pub use` 文 `body`（`pub use ...`）を共通パーサでエントリへ展開する。
+fn use_tree_entries_of_stmt(body: &str) -> Vec<UseTreeEntry> {
+    let toks = tokenize_including_punctuation(body);
+    let mut i = 0;
+    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
+        i += 1;
+    }
+    let mut out = Vec::new();
+    while i < toks.len() {
+        if toks[i] == "," {
+            i += 1;
+        } else {
+            let next = parse_use_tree_entries(&toks, i, &[], &mut out);
+            // 進捗ガード: 対応しない `}` 等でパーサが位置を進めない場合は 1 トークン読み飛ばす
+            // （マクロ引数・`macro_rules!` 断片由来の `pub use` 誤検出でハングしない。PR #4456）。
+            i = if next > i { next } else { i + 1 };
+        }
+    }
+    out
 }
 
 /// 正ガード・自己テストが共用する検出本体。`content` の `pub use` を
@@ -22988,7 +23048,8 @@ fn scan_lr_scheduler_ext_items(content: &str) -> Vec<(String, String)> {
                 if path_tokens[j] == "," {
                     j += 1;
                 } else {
-                    j = lr_ext_parse_use_tree(path_tokens, j, &[], &mut entries);
+                    let next = lr_ext_parse_use_tree(path_tokens, j, &[], &mut entries);
+                    j = if next > j { next } else { j + 1 };
                 }
             }
             for (segs, alias) in entries {
@@ -53372,6 +53433,317 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
         i += 1;
     }
     false
+}
+// =====================================================================
+// イシュー #4406（親 #4405。設計 #4400・承認 #4401）: `compat::Sequential::add_mean`
+// の facade 公開の正ガード。公開形は `docs/compat-permute-mean-pool-fit-verbose-decision.md`
+// §11 の承認形（`add_mean(dim, keepdim) -> Result<Self, AutodiffError>` の 1 メソッドだけ）で、
+// 層型 `nn::Mean`（autodiff の `nn/reduce_mean.rs`）は facade から再エクスポートしない。
+// =====================================================================
+
+const ADD_MEAN_PARAMS: &str = "mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError>";
+
+/// `compat::Sequential::add_mean` が承認シグネチャで 1 件だけ存在する。
+#[test]
+fn compat_sequential_add_mean_has_approved_signature() {
+    let path = facade_crate_root().join("src/compat/sequential.rs");
+    let content = read_to_string_or_panic(&path);
+    let cleaned: String = strip_comments_and_literals(&content).iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    assert_eq!(count_fn_declarations_by_name(&tokens, "add_mean"), 1);
+    assert!(
+        sequential_spatial_add_signature_ok(&cleaned, "add_mean", ADD_MEAN_PARAMS),
+        "add_mean のシグネチャが承認形と一致しない"
+    );
+}
+
+/// [`compat_sequential_add_mean_has_approved_signature`] の自己テスト（戻り値・引数型・
+/// 引数の欠落・追加・順序入れ替えのすり替えを検出する）。
+#[test]
+fn compat_sequential_add_mean_has_approved_signature_detects_offense() {
+    let ok =
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool,) -> Result<Self, AutodiffError> {";
+    assert!(sequential_spatial_add_signature_ok(
+        ok,
+        "add_mean",
+        ADD_MEAN_PARAMS
+    ));
+    for bad in [
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool) -> Self {",
+        "pub fn add_mean(mut self, dim: i64, keepdim: bool) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, dim: usize) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool, extra: bool) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, keepdim: bool, dim: usize) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(&mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError> {",
+    ] {
+        assert!(
+            !sequential_spatial_add_signature_ok(bad, "add_mean", ADD_MEAN_PARAMS),
+            "{bad}"
+        );
+    }
+}
+
+/// `crates/*/src` を列挙し、`src` の NotFound と非ディレクトリだけを対象外にする。列挙・
+/// メタデータ取得のエラーはパス付きで panic する（握り潰すと走査が不完全なまま
+/// 「該当なし」が成立する）。
+fn workspace_src_dirs_strict() -> Vec<std::path::PathBuf> {
+    let crates_dir = workspace_crates_dir();
+    let entries = std::fs::read_dir(&crates_dir)
+        .unwrap_or_else(|e| panic!("{} の read_dir に失敗: {e}", crates_dir.display()));
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .unwrap_or_else(|e| panic!("{} 配下のエントリ列挙に失敗: {e}", crates_dir.display()));
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("{} のメタデータ取得に失敗: {e}", path.display()));
+        if !meta.is_dir() {
+            continue;
+        }
+        let src = path.join("src");
+        match std::fs::metadata(&src) {
+            Ok(m) if m.is_dir() => out.push(src),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{} のメタデータ取得に失敗: {e}", src.display()),
+        }
+    }
+    out.sort();
+    assert!(!out.is_empty(), "crates/*/src が 1 つも見つからない");
+    out
+}
+
+/// workspace 全体で `fn add_mean` の宣言が facade の `compat/sequential.rs` の 1 件だけで
+/// あることを固定する（`Functional` 専用メソッド等の迂回定義の混入防止）。`fn mean` は
+/// 既存の `Var::mean` など広く宣言されているため数えない。
+#[test]
+fn workspace_declares_add_mean_only_in_facade_sequential() {
+    let crates_dir = workspace_crates_dir();
+    let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for src_dir in workspace_src_dirs_strict() {
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            let count = count_fn_declarations_by_name(&tokens, "add_mean");
+            if count > 0 {
+                let rel = path
+                    .strip_prefix(&crates_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                *found.entry(rel).or_insert(0) += count;
+            }
+        });
+    }
+    let expected: std::collections::BTreeMap<String, usize> =
+        [("facade/src/compat/sequential.rs".to_string(), 1usize)]
+            .into_iter()
+            .collect();
+    assert_eq!(found, expected, "add_mean の定義元集合が承認形とずれている");
+}
+
+/// 共通 use ツリー解析の結果から、グロブ（`*`）へ至る枝の祖先パスに `fandhe_ai_autodiff` か
+/// `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に判定すると、
+/// `pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを誤検出するため
+/// （Codex P2・PR #4456）。
+fn use_tree_has_scoped_glob(body: &str) -> bool {
+    use_tree_entries_of_stmt(body).iter().any(|e| {
+        e.glob
+            && e.path
+                .iter()
+                .any(|s| s == "fandhe_ai_autodiff" || s == "nn")
+    })
+}
+
+/// 共通 use ツリー解析の結果から、各葉の完全パス（`as` 別名は捨てる。`self` は
+/// [`parse_use_tree_entries`] が親モジュールへ戻し済み）のうち、`fandhe_ai_autodiff` を含み、
+/// かつ末尾（葉）が `names` のいずれかであるものがあれば true を返す。
+/// `pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
+/// `nn::{self as layers}` のように親モジュールを再公開して `layers::Mean` へ到達する迂回を
+/// 検出するための補助。別の枝の `crate::nn as layers` は `fandhe_ai_autodiff` を経由しない
+/// ため対象外（Codex P2・Bugbot Low・PR #4456）。
+fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
+    use_tree_entries_of_stmt(body).iter().any(|e| {
+        !e.glob
+            && e.path.iter().any(|s| s == "fandhe_ai_autodiff")
+            && e.path.last().is_some_and(|s| names.contains(&s.as_str()))
+    })
+}
+
+/// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
+///
+/// **検出範囲（契約）**: コメント・文字列を除いた 1 ファイルのソースについて、次の 4 種を
+/// 返す。①`pub use` 文（`pub(crate)` 等の制限付きは対象外）が識別子 `Mean`／`reduce_mean`
+/// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）、または
+/// 親モジュール `nn`／クレート `fandhe_ai_autodiff` 自体の葉再公開（別名付きを含む）を含む、
+/// ③`pub` な `struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言（非公開と
+/// `pub(crate)` 等の制限付きは対象外）、④`pub mod reduce_mean`。
+/// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
+/// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
+/// 誤検出しない）。
+fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
+    let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+    let cleaned = cleaned.replace("r#", "");
+    let mut hits = Vec::new();
+    for stmt in cleaned.split(';') {
+        // `pub use{...}`・`pub use*`・`pub use::a` のように `use` の直後に空白なしで記号が
+        // 続く形も `pub use ` で拾えるよう、`{`・`*`・`:` の前後へ空白を補ってから正規化する。
+        let spaced = stmt
+            .replace('{', " { ")
+            .replace('*', " * ")
+            .replace(':', " : ");
+        let norm = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(pos) = norm.find("pub use ") {
+            // `pub use` が文頭（直前が識別子文字でない位置）にある場合だけ対象にする。
+            let head_ok = pos == 0 || !is_ident_char(norm.as_bytes()[pos - 1] as char);
+            if head_ok {
+                let body = &norm[pos..];
+                let glob = use_tree_has_scoped_glob(body);
+                let parent = use_tree_exposes_autodiff_leaf(body, &["nn", "fandhe_ai_autodiff"]);
+                if line_contains_identifier(body, "Mean")
+                    || parent
+                    || line_contains_identifier(body, "reduce_mean")
+                    || glob
+                {
+                    hits.push(body.to_string());
+                }
+            }
+        }
+    }
+    let tokens = tokenize_including_punctuation(&cleaned);
+    for (i, t) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map(String::as_str);
+        // 外部へ公開される宣言（直前が `pub`。`unsafe`／`auto` 修飾子は読み飛ばす）だけを
+        // 対象にする。`pub(crate)`・`pub(super)` は直前が `)` になり、非公開宣言は `pub`
+        // が無いため、いずれも対象外（Codex P2・PR #4456）。
+        let mut k = i;
+        while k > 0 && matches!(tokens[k - 1].as_str(), "unsafe" | "auto") {
+            k -= 1;
+        }
+        let is_pub = k > 0 && tokens[k - 1] == "pub";
+        if matches!(t.as_str(), "struct" | "enum" | "type" | "trait" | "union")
+            && next == Some("Mean")
+            && is_pub
+        {
+            hits.push(format!("{t} Mean"));
+        }
+        if t == "mod" && next == Some("reduce_mean") && i > 0 && tokens[i - 1] == "pub" {
+            hits.push("pub mod reduce_mean".to_string());
+        }
+    }
+    hits
+}
+
+/// facade の `src/` 全体で層型 `Mean`・`reduce_mean` が公開面へ出ていないことを固定する
+/// （再エクスポートしない契約。承認形は `add_mean` の 1 メソッドだけ）。
+#[test]
+fn facade_does_not_expose_mean_layer_type() {
+    let src_dir = facade_crate_root().join("src");
+    let mut offending: Vec<String> = Vec::new();
+    visit_rs_files(&src_dir, &mut |path, content| {
+        for hit in scan_mean_layer_exposure(content) {
+            offending.push(format!("{}: {hit}", path.display()));
+        }
+    });
+    assert!(
+        offending.is_empty(),
+        "facade が層型 Mean／reduce_mean を公開している: {offending:?}"
+    );
+}
+
+/// [`scan_mean_layer_exposure`] の自己テスト（正例・許可例）。
+#[test]
+fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
+    for bad in [
+        "pub use fandhe_ai_autodiff::nn::Mean;",
+        "pub use fandhe_ai_autodiff::nn::{Linear, Mean};",
+        "pub use fandhe_ai_autodiff::nn::{\n    Linear,\n    Mean as SeriesMean,\n};",
+        "pub use fandhe_ai_autodiff::nn::r#Mean;",
+        "pub use{fandhe_ai_autodiff::nn::Mean};",
+        "pub use{fandhe_ai_autodiff::nn::{Linear, Mean}};",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub use fandhe_ai_autodiff::nn::*;",
+        "pub use fandhe_ai_autodiff::nn as layers;",
+        "pub use fandhe_ai_autodiff::nn;",
+        "pub use fandhe_ai_autodiff::{nn, Tensor};",
+        "pub use fandhe_ai_autodiff::nn::{self, Linear};",
+        "pub use fandhe_ai_autodiff::nn::{Linear, self as layers};",
+        "pub use fandhe_ai_autodiff::nn::{self as layers};",
+        "pub unsafe trait Mean {}",
+        "pub use fandhe_ai_autodiff as ad;",
+        "pub use crate::nn::*;",
+        "pub struct Mean;",
+        "pub enum Mean { A }",
+        "pub type Mean = u8;",
+        "pub trait Mean {}",
+        "pub union Mean { a: u8 }",
+        "pub mod reduce_mean {}",
+        "pub use fandhe_ai_autodiff::nn::reduce_mean;",
+    ] {
+        assert!(
+            !scan_mean_layer_exposure(bad).is_empty(),
+            "検出されるはず: {bad}"
+        );
+    }
+    for ok in [
+        "use fandhe_ai_autodiff::nn::{Linear, Mean};",
+        "pub(crate) use fandhe_ai_autodiff::nn::Mean;",
+        "let r = Reduction::Mean; let m = EmbeddingBagMode::Mean;",
+        "// pub use fandhe_ai_autodiff::nn::Mean;\nfn f() {}",
+        "const S: &str = \"pub use fandhe_ai_autodiff::nn::Mean;\";",
+        "pub use fandhe_ai_autodiff::nn::Linear;",
+        "pub use crate::{nn::loss::Reduction, data::*};",
+        "pub use {fandhe_ai_autodiff::Var, crate::nn as layers};",
+        "struct Mean;",
+        "pub(crate) type Mean = u8;",
+        "pub(super) struct Mean;",
+        "enum Mean { A }",
+        "pub fn add_mean(mut self) {}",
+    ] {
+        assert!(
+            scan_mean_layer_exposure(ok).is_empty(),
+            "検出されないはず: {ok}: {:?}",
+            scan_mean_layer_exposure(ok)
+        );
+    }
+}
+
+/// マクロ引数・`macro_rules!` 断片中の `pub use` で走査がハングせず誤検出もしない回帰テスト。
+#[test]
+fn scan_mean_layer_exposure_terminates_on_macro_fragments() {
+    for ok in [
+        "fn demo() -> &'static str { stringify!(pub use example) }",
+        "macro_rules! m { () => { pub use example } ; }",
+        "macro_rules! m { () => { pub use a::b } }; fn f() {}",
+    ] {
+        assert!(
+            scan_mean_layer_exposure(ok).is_empty(),
+            "検出されないはず: {ok}"
+        );
+    }
+}
+
+/// facade の公開面だけで `add_mean` へ到達でき、シグネチャが承認形と一致し、値・エラーが
+/// 期待どおりであることを固定する。
+#[test]
+fn add_mean_is_reachable_via_facade_only() {
+    use fandhe_ai::compat::Sequential;
+    use fandhe_ai::{AutodiffError, Tensor};
+
+    type Sig = fn(Sequential, usize, bool) -> Result<Sequential, AutodiffError>;
+    let add_mean: Sig = Sequential::add_mean;
+
+    let x = Tensor::new((0..24).map(|v| v as f32).collect::<Vec<_>>(), &[2, 3, 4]).expect("tensor");
+    let y = add_mean(Sequential::new(), 1, false)
+        .expect("add_mean")
+        .predict(&x)
+        .expect("predict");
+    assert_eq!(y.shape(), &[2, 4]);
+    assert_eq!(
+        y.host_slice().into_owned(),
+        [4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]
+    );
+    assert!(add_mean(Sequential::new(), 0, true).is_err());
 }
 // =====================================================================
 // イシュー #4403（親 #4402。承認: #4401 の所有者回答 issuecomment-7080885474。

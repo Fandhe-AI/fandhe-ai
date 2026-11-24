@@ -4733,28 +4733,17 @@ fn recompute_value(
                     }
                     Op::Mean { input, dim } => {
                         // `Var::mean` と同じ「`ops.sum` の後にホスト側で
-                        // 1 回だけ除算する」合成（`tape::Op::Mean` doc
-                        // 参照）。forward が `n == 0` を事前拒否している
-                        // ため、ここでの `n == 0` 到達は契約違反
-                        // （`.claude/rules/coding-rust.md` 本番経路
-                        // panic 禁止方針に従い `debug_assert!` で検知
-                        // しつつ安全側のゼロ埋めへフォールバックする）。
+                        // 1 回だけ除算する」合成（`tape::Op::Mean` doc 参照）。
+                        // 再計算入力の rank が forward 時と食い違っても
+                        // `shape()[axis]` で panic しないよう、軸検査と縮約長算出は
+                        // `mean_reduced_len` で `ops.sum` より先に行い、エラーは
+                        // 型付きで伝播する（本番経路 panic 禁止。PR #4456 指摘）。
+                        // forward が `n == 0` を事前拒否しているため、ここでの
+                        // `n == 0` は契約違反として `mean_reduced_len` が
+                        // `InvalidArgument` を返す。
                         let input_val = recompute_memo_get(memo, input.0)?;
-                        let sum_val = ops.sum(&input_val, *dim)?;
-                        let n: usize = match dim {
-                            None => input_val.shape().iter().product(),
-                            Some(axis) => input_val.shape()[*axis],
-                        };
-                        if n == 0 {
-                            debug_assert!(false, "recompute_value: Op::Mean の n が 0（契約違反）");
-                            safe_zeros(&node.shape)
-                        } else {
-                            let data: Vec<f32> = crate::eval::dense_vec(&sum_val)
-                                .into_iter()
-                                .map(|v| v / n as f32)
-                                .collect();
-                            crate::eval::build_tensor(data, sum_val.shape())
-                        }
+                        let n = crate::reduce_dims::mean_reduced_len(input_val.shape(), *dim)?;
+                        crate::reduce_dims::mean_value(ops, &input_val, *dim, n)?
                     }
                     Op::Permute { input, perm } => {
                         // イシュー #1597 で `push_view` 経由の view 系

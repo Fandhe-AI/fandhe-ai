@@ -172,6 +172,8 @@
 //! `SpatialLayersHoldDoctestGuard`・
 //! `crates/facade/tests/api_surface.rs` の否定ガードで固定。
 //! `docs/autodiff-spatial-layers-decision.md` §6 承認事項）。
+//! イシュー #4406（親 #4405）で任意 1 軸の平均層 [`Mean`]（`reduce_mean` モジュール）を
+//! 追加した。`Var::mean_dims` の薄いラッパーで新規 `Op`／VJP／カーネルは追加しない。
 //! イシュー #2161（親 #2131）で [`Dropout2d`]／[`AlphaDropout`]
 //! （`dropout` モジュール）・[`EmbeddingBag`]（`embedding_bag`
 //! モジュール）を追加した。`Dropout2d`／`AlphaDropout` は既存
@@ -283,6 +285,7 @@ mod paged_kv_device;
 mod permute;
 mod pixel_shuffle;
 mod pooling;
+mod reduce_mean;
 mod rnn;
 mod rnn_stacked;
 mod swa;
@@ -351,6 +354,7 @@ pub use pooling::{
     AdaptiveMaxPool3d, AvgPool1d, AvgPool2d, AvgPool3d, FractionalMaxPool2d, FractionalMaxPool3d,
     GlobalPool, GlobalPoolMode, LpPool1d, LpPool2d, LpPool3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
+pub use reduce_mean::Mean;
 pub use rnn::{
     Gru, GruCell, GruCellVars, Lstm, LstmCell, LstmCellVars, LstmSeqOutput, Rnn, RnnCell,
     RnnCellVars, RnnSeqOutput,

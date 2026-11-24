@@ -26,10 +26,55 @@
 
 use std::collections::HashSet;
 
-use fandhe_ai_tensor_core::ShapeError;
+use fandhe_ai_tensor_core::{BackendError, BackendOps, ShapeError, Tensor, reduce_out_shape};
 
 use crate::error::AutodiffError;
+use crate::eval;
 use crate::var::Var;
+
+/// 平均の縮約軸の範囲検査と縮約対象要素数 `n` の算出。入力検証を共有する呼び出し元は
+/// `Var::mean`・`nn::Mean::forward_host`・`Op::Mean` の checkpoint 再計算（`tape.rs`）
+/// の 3 経路（イシュー #4406。決定記録
+/// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §11）。
+///
+/// 検査順は ①`dim` の範囲（[`ShapeError::AxisOutOfRange`]）→ ②`n == 0` を
+/// [`AutodiffError::InvalidArgument`]（PyTorch の NaN と違い、値が定義されない
+/// 縮約は拒否する）。tape 経路と host 経路で判定基準が食い違う迂回経路を
+/// 作らないため、両経路ともこの関数だけを通す（`.claude/rules/security.md` A08）。
+pub(crate) fn mean_reduced_len(
+    shape: &[usize],
+    dim: Option<usize>,
+) -> Result<usize, AutodiffError> {
+    reduce_out_shape(shape, dim)?;
+    let n: usize = match dim {
+        None => shape.iter().product(),
+        Some(axis) => shape[axis],
+    };
+    if n == 0 {
+        return Err(AutodiffError::InvalidArgument(
+            "Var::mean: 縮約対象の要素数が 0 です".to_string(),
+        ));
+    }
+    Ok(n)
+}
+
+/// 平均の値計算本体（`ops.sum` の後にホスト側で `n as f32` で 1 回だけ割る）。
+/// `Var::mean`・`Op::Mean` の checkpoint 再計算・`nn::Mean::forward_host` の
+/// 3 経路が同じ関数を呼ぶことで bit 一致を構造的に保証する。ホストへの sum
+/// フォールバックは持たない（`Var::sum` の契約どおり `ops.sum` の失敗はそのまま返す）。
+pub(crate) fn mean_value(
+    ops: &dyn BackendOps,
+    input: &Tensor<f32>,
+    dim: Option<usize>,
+    n: usize,
+) -> Result<Tensor<f32>, BackendError> {
+    let sum_value = ops.sum(input, dim)?;
+    let data: Vec<f32> = eval::dense_vec(&sum_value)
+        .into_iter()
+        .map(|v| v / n as f32)
+        .collect();
+    Ok(eval::build_tensor(data, sum_value.shape()))
+}
 
 /// [`plan_reduce_dims`] が算出する、複数軸縮約の検証済み計画（純データ。
 /// `Var` を一切保持しない）。
