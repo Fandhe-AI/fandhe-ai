@@ -197,7 +197,8 @@ impl MetalCrossEntropy {
         Ok(())
     }
 
-    /// backward（1 段）を encode する。待たず・読み戻さない。    /// `scale` は `scale.to_bits()` を `u32` 引数で渡し MSL 側で `as_type<float>` する（新規 `unsafe`
+    /// backward（1 段）を encode する。待たず・読み戻さない。
+    /// `scale` は `scale.to_bits()` を `u32` 引数で渡し MSL 側で `as_type<float>` する（新規 `unsafe`
     /// を作らない）。**`scale` は有限であること**: 非有限は呼び出し側（`ops.rs`）が
     /// [`crate::cross_entropy_model::require_finite_scale`] で encode の前に拒否済みで、カーネルは
     /// 非有限 `scale` の CPU 丸めを再現しない（所有者承認 2026-11-24・#4365）。不正 target の行は NaN を書き、

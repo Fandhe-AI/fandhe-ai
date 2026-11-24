@@ -88,6 +88,15 @@ impl Tally {
     }
 }
 
+/// 実測ログ・アサーション用の SGD 設定ラベル（lr・momentum・dampening・Nesterov・weight_decay）。
+/// #4368 の `opts_label` は Adam 系向けで momentum・Nesterov を含まないため、SGD 専用に持つ。
+fn sgd_label(c: &SgdConfig) -> String {
+    format!(
+        "Sgd lr={} momentum={} dampening={} nesterov={} wd={}",
+        c.lr, c.momentum, c.dampening, c.nesterov, c.weight_decay
+    )
+}
+
 /// 同じ初期値の store を 2 つ作り、A はチェーン（CE・Metal）・B は同一デバイス（Metal）の Tape 参照で
 /// `steps` 回学習し、step ごとの loss と全パラメータを比べる。REQ-2 の fail が 1 件でもあれば失敗。
 fn compare_ce_with_tape_path_on_metal(
@@ -156,16 +165,19 @@ fn compare_ce_with_tape_path_on_metal(
             }
         }
         // 合否条件は変えず、失敗する場合も判定より先に loss・パラメータ別の集計と構成を出力する。
-        let label = format!("{dims:?} batch={batch} step {step}");
+        let label = format!("{dims:?} batch={batch} {} step {step}", sgd_label(config));
         loss_tally.report(&format!("{label} loss"));
         param_tally.report(&format!("{label} params"));
         assert_eq!(
             step_tally.req2_fail, 0,
-            "{dims:?} batch={batch} step {step}: REQ-2 外れ（loss {loss_a} vs {loss_b}）。判定は緩めず所有者へ戻す"
+            "{label}: REQ-2 外れ（loss {loss_a} vs {loss_b}）。判定は緩めず所有者へ戻す"
         );
         tally.merge(&step_tally);
     }
-    tally.report(&format!("{dims:?} batch={batch} steps={steps}"));
+    tally.report(&format!(
+        "{dims:?} batch={batch} {} steps={steps}",
+        sgd_label(config)
+    ));
     tally
 }
 

@@ -94,7 +94,8 @@ fn forward_and_backward_match_cpu_under_req2() {
     let _g = serialize();
     let ops = MetalBackendOps::new();
     let cpu = CpuBackendOps::new();
-    let (mut total_cases, mut total_bit_mismatch) = (0usize, 0usize);
+    let (mut total_cases, mut fwd_bit_mismatch, mut bwd_bit_mismatch) = (0usize, 0usize, 0usize);
+    let (mut fwd_max_abs, mut bwd_max_abs) = (0f32, 0f32);
     for &m in &MS {
         for &c in &CS {
             for kind in [Kind::Finite, Kind::Large] {
@@ -119,8 +120,14 @@ fn forward_and_backward_match_cpu_under_req2() {
                 assert!(sync_and_take(&ops, &token).is_none(), "{what}: token");
                 let rep = compare(&got_l, &want_l).unwrap();
                 assert_eq!(rep.fail_count, 0, "{what}: forward REQ-2 {rep:?}");
-                let (mm, _) = bit_stats(&got_l, &want_l);
-                total_bit_mismatch += mm;
+                // forward の bit 不一致件数・最大絶対差も backward と分けて出力する（記録用。判定は REQ-2）。
+                let (mm, max_abs) = bit_stats(&got_l, &want_l);
+                println!(
+                    "[ce-parity] forward {what}: bit_mismatch={mm}/{} max_abs_diff={max_abs:e}",
+                    got_l.len()
+                );
+                fwd_bit_mismatch += mm;
+                fwd_max_abs = fwd_max_abs.max(max_abs);
                 total_cases += 1;
 
                 for scale in [1.0 / m as f32, 0.5] {
@@ -145,17 +152,19 @@ fn forward_and_backward_match_cpu_under_req2() {
                     );
                     let (mm, max_abs) = bit_stats(&got_g, &want_g);
                     println!(
-                        "[ce-parity] {what} scale={scale}: bit_mismatch={mm}/{} max_abs_diff={max_abs:e}",
+                        "[ce-parity] backward {what} scale={scale}: bit_mismatch={mm}/{} max_abs_diff={max_abs:e}",
                         got_g.len()
                     );
-                    total_bit_mismatch += mm;
+                    bwd_bit_mismatch += mm;
+                    bwd_max_abs = bwd_max_abs.max(max_abs);
                     total_cases += 1;
                 }
             }
         }
     }
     println!(
-        "[ce-parity] cases={total_cases} total_bit_mismatch_elements={total_bit_mismatch} (記録のみ・判定は REQ-2)"
+        "[ce-parity] cases={total_cases} forward_bit_mismatch={fwd_bit_mismatch} forward_max_abs_diff={fwd_max_abs:e} \
+         backward_bit_mismatch={bwd_bit_mismatch} backward_max_abs_diff={bwd_max_abs:e} (記録のみ・判定は REQ-2)"
     );
 }
 

@@ -85,10 +85,15 @@ struct StatusCheck {
 // `Send + Sync` を要求しており、`Mutex<BatchSlots>: Sync` の成立には
 // `Batch: Send` が必要）。イシュー #1017 実装計画 §2.1・
 // `docs/backend-metal-command-batching-design.md` §0 参照。
-// イシュー #4365 で追加した `status_checks`（`MetalIndexBuffer` = 共有ストレージの
-// `MTLBuffer` を保持する `StatusCheck`）も同じ `Mutex` 下でのみ触る
-// （`encode_with_status` での push と `synchronize_observed` での読み出しがともに
-// ロック区間内）ため、上記の直列化の対象に含まれる。
+// イシュー #4365 で追加した `status_checks` の各要素 `StatusCheck` の扱い（aarch64-apple-darwin の
+// コンパイルで `Send` 境界を実測した結果）: `DispatchFailureCell`（`Arc<Mutex<..>>`）と
+// `&'static str` は自動で `Send`。一方 `MetalIndexBuffer`（中身は `Retained<MTLBuffer>`。
+// `dyn MTLBuffer` は `Send`／`Sync` でない）は自動では `Send` にならず、既存の `in_flight`
+// （`Vec<Retained<MtlBuffer>>`）と同じく本 `unsafe impl` に依存する。成立根拠は他の要素と同じ
+// 直列化で、`StatusCheck` の push（`encode_inner`）・読み出し（`synchronize_observed` の
+// `read_to_vec_u32`）・drop（`synchronize_observed` のループ末尾。`MetalContext::drop` も
+// `synchronize` 経由）はすべて `MetalContext::batch` の `Mutex` のロック区間内で行う
+// （`waitUntilCompleted()` 後の読み出しなので GPU 書き込みとも競合しない）。
 unsafe impl Send for Batch {}
 
 /// [`MetalContext::batch`] が保持する開いているバッチ・commit 済みで
