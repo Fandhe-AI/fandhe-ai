@@ -3412,6 +3412,13 @@ impl CudaBackendOps {
             check_into_out(o, self.ordinal, logits.shape())?;
             generations.push(o.generation());
         }
+        // 契約（`tensor-core::backend_ops`。所有者承認 2026-11-24・#4365）: backward の `scale` は有限。
+        // 既存の検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に拒否する。
+        if !scale.is_finite() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{what}: scale must be finite (got {scale})"
+            )));
+        }
 
         let device = self.with_driver_call(
             &generations,
@@ -6648,6 +6655,8 @@ impl BackendOps for CudaBackendOps {
     }
 
     /// CrossEntropy backward のデバイス入出力版（イシュー #4364）。
+    /// 非有限の `scale` は検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に
+    /// `InvalidArgument` で拒否する（契約は `BackendOps::cross_entropy_loss_device_tracked` 参照）。
     fn cross_entropy_loss_backward_device_tracked(
         &self,
         logits: &DeviceBuffer<f32>,
@@ -10879,6 +10888,63 @@ mod tests {
             ),
             Err(BackendError::ShapeMismatch(_))
         ));
+    }
+
+    /// scale 起因（`scale must be finite`）の `InvalidArgument` だけを真とする（EmptyHandle 起因の
+    /// 別の `InvalidArgument` と区別するため）。
+    fn is_scale_err<T>(r: Result<T, BackendError>) -> bool {
+        matches!(r, Err(BackendError::InvalidArgument(m)) if m.contains("scale must be finite"))
+    }
+
+    /// CrossEntropy backward の非有限 `scale`（#4364・契約: #4365）: 既存の検査（空形状・out 形状）が先で、
+    /// それらを通った入力だけが driver 前に scale 起因の `InvalidArgument` になる（確保版・`_into` 版）。
+    #[test]
+    fn cross_entropy_backward_rejects_non_finite_scale_without_touching_driver() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let mk = |shape: Vec<usize>| DeviceBuffer::<f32>::new(dev, shape, Box::new(EmptyHandle));
+        let l = mk(vec![2, 3]);
+        let t = mk(vec![2]);
+        // 対照: 有限の scale は scale 起因では拒否されない（EmptyHandle など別の理由で止まりうる）。
+        assert!(!is_scale_err(
+            cuda.cross_entropy_loss_backward_device_tracked(&l, &t, 1.0, &token)
+        ));
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(is_scale_err(
+                cuda.cross_entropy_loss_backward_device_tracked(&l, &t, scale, &token)
+            ));
+            let mut out = mk(vec![2, 3]);
+            assert!(is_scale_err(
+                cuda.cross_entropy_loss_backward_device_into_tracked(
+                    &l, &t, scale, &mut out, &token
+                )
+            ));
+            // 既存の検査が先: 空形状は Unsupported、out 形状違いは ShapeMismatch。
+            assert!(matches!(
+                cuda.cross_entropy_loss_backward_device_tracked(
+                    &mk(vec![0, 3]),
+                    &mk(vec![0]),
+                    scale,
+                    &token
+                ),
+                Err(BackendError::Unsupported(_))
+            ));
+            let mut bad_out = mk(vec![3, 2]);
+            assert!(matches!(
+                cuda.cross_entropy_loss_backward_device_into_tracked(
+                    &l,
+                    &t,
+                    scale,
+                    &mut bad_out,
+                    &token
+                ),
+                Err(BackendError::ShapeMismatch(_))
+            ));
+        }
     }
 
     /// poison 済み ordinal は空形状でも `DeviceContextPoisoned`（4 通り）。

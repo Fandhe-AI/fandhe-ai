@@ -721,7 +721,7 @@ fn launch_three_buffer_resident(
         }
     }
 
-    // SAFETY（不変条件 = 寸法引数・バッファ長・起動構成の対応）:
+    // SAFETY: 不変条件は寸法引数・バッファ長・起動構成の対応で、次のとおり満たされる。
     // - 実長: `a`／`b`／`out` の実長が `lens`（非 0・`i32::MAX` 以下）と一致することを上で本関数自身が
     //   検査している。呼び出し元は `lens` を検査済みの値から作る。elementwise 二項は 3 本とも `numel`。
     //   CrossEntropy は `CrossEntropyPlan`（非公開フィールド・`revalidate` 済みで `m*c == numel`）から
