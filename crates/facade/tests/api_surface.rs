@@ -53449,15 +53449,24 @@ fn compat_sequential_axis_swap_add_methods_have_approved_signatures_detects_offe
 fn workspace_declares_axis_swap_add_fns_only_in_approved_location() {
     let crates_dir = workspace_crates_dir();
     let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(&crates_dir) else {
+    let entries = std::fs::read_dir(&crates_dir).unwrap_or_else(|e| {
         panic!(
-            "workspace crates ディレクトリが読めない: {}",
+            "workspace crates ディレクトリが読めない: {}: {e}",
             crates_dir.display()
-        );
-    };
+        )
+    });
+    // 個別エントリの列挙エラーを握り潰すと別クレートが未検査のまま期待件数と一致しうるため、
+    // エラーをパス付きで panic させて fail-closed にする。
     let mut crate_dirs: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
+        .map(|e| {
+            e.unwrap_or_else(|err| {
+                panic!(
+                    "workspace crates の列挙中にエラー: {}: {err}",
+                    crates_dir.display()
+                )
+            })
+            .path()
+        })
         .filter(|p| p.is_dir())
         .collect();
     crate_dirs.sort();
@@ -53501,10 +53510,36 @@ fn workspace_declares_axis_swap_add_fns_only_in_approved_location() {
     );
 }
 
+/// 識別子の一部でない `r#`（raw identifier 接頭辞）を取り除く。`Permute` と `r#Permute` は同名のため
+/// 宣言・再エクスポートの検出前に正規化する。
+fn strip_raw_identifier_prefix(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let prev_is_ident = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+        if chars[i] == 'r'
+            && !prev_is_ident
+            && chars.get(i + 1) == Some(&'#')
+            && chars
+                .get(i + 2)
+                .is_some_and(|c| c.is_alphabetic() || *c == '_')
+        {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
 /// がある場合に違反の説明を返す。小文字の `transpose`（`Option::transpose()` 等）は対象外。
 fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+    // raw identifier（`r#Permute`）は同じ名前なので、識別子の一部でない `r#` だけを除いて正規化する。
+    let cleaned = strip_raw_identifier_prefix(&cleaned);
     let tokens = tokenize_including_punctuation(&cleaned);
     let mut offending: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -53552,12 +53587,13 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
                 offending.push("type 別名が Permute／Transpose を参照している".to_string());
             }
         }
-        if matches!(tokens[i].as_str(), "trait" | "struct" | "enum" | "type")
-            && matches!(
-                tokens.get(i + 1).map(String::as_str),
-                Some("Permute") | Some("Transpose")
-            )
-        {
+        if matches!(
+            tokens[i].as_str(),
+            "trait" | "struct" | "enum" | "type" | "union"
+        ) && matches!(
+            tokens.get(i + 1).map(String::as_str),
+            Some("Permute") | Some("Transpose")
+        ) {
             offending.push(format!("{} {} 宣言", tokens[i], tokens[i + 1]));
         }
         if tokens[i] == "pub"
@@ -53595,6 +53631,9 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "pub use fandhe_ai_autodiff::*;",
         "pub struct Permute;",
         "pub enum Transpose {}",
+        "pub struct r#Permute;",
+        "pub union Transpose { a: u8 }",
+        "pub union r#Permute { a: u8 }",
         "pub mod permute {}",
         "use fandhe_ai_autodiff::nn::Permute as P;\npub use self::P as Q;",
         "use fandhe_ai_autodiff::nn::{Linear, Transpose as T};",

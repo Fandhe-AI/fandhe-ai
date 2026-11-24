@@ -228,21 +228,31 @@ fn permute_as_final_layer_works_for_predict_and_fit() {
 #[test]
 fn flatten_right_after_a_view_is_rejected_identically_via_both_paths() {
     let x = ramp(&[2, 3, 4], 1.0);
-    let model = Sequential::new()
-        .add_transpose(1, 2)
-        .unwrap()
-        .add_flatten(1, 2);
-    let host_err = model.predict(&x).unwrap_err();
-    let tape = fandhe_ai::tape();
-    let tape_err = model.forward(&tape, &tape.var(&x)).unwrap_err();
-    assert!(
-        matches!(
-            host_err,
-            AutodiffError::Shape(ShapeError::NonContiguousReshape)
-        ),
-        "{host_err:?}"
-    );
-    assert_eq!(format!("{host_err:?}"), format!("{tape_err:?}"));
+    // `add_transpose(1, 2)` と `add_permute(vec![0, 2, 1])` は同じ非 contiguous view を作るため、
+    // どちらか片方だけが出力をコピーする回帰も検出できるよう両方を検証する。
+    let models = [
+        Sequential::new()
+            .add_transpose(1, 2)
+            .unwrap()
+            .add_flatten(1, 2),
+        Sequential::new()
+            .add_permute(vec![0, 2, 1])
+            .unwrap()
+            .add_flatten(1, 2),
+    ];
+    for model in &models {
+        let host_err = model.predict(&x).unwrap_err();
+        let tape = fandhe_ai::tape();
+        let tape_err = model.forward(&tape, &tape.var(&x)).unwrap_err();
+        assert!(
+            matches!(
+                host_err,
+                AutodiffError::Shape(ShapeError::NonContiguousReshape)
+            ),
+            "{host_err:?}"
+        );
+        assert_eq!(format!("{host_err:?}"), format!("{tape_err:?}"));
+    }
     // 間に活性化を挟めば contiguous になって通る。
     let ok = Sequential::new()
         .add_transpose(1, 2)
