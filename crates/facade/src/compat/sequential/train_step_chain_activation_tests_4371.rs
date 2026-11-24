@@ -128,15 +128,28 @@ fn compare_with_tape_path(
     loss_kind: Loss,
     cmp: Cmp,
 ) -> (Vec<f32>, Stats) {
-    let model = build_model(dims, hidden);
+    let seq = vec![hidden.to_vec(); steps];
+    compare_switching_with_tape_path(device, dims, &seq, batch, config, loss_kind, cmp)
+}
+
+/// [`compare_with_tape_path`] の step ごとに中間層の活性化列を変えられる版（`hidden_per_step.len()` が
+/// step 数）。A（チェーン）は同じ store・同じ永続バッファのまま列だけが変わり、B（Tape 参照）は各 step で
+/// その列のモデルを使うため、引き継いだバッファの古い値を読む経路があれば bit 不一致で検出される。
+fn compare_switching_with_tape_path(
+    device: Device,
+    dims: &[usize],
+    hidden_per_step: &[Vec<Activation>],
+    batch: usize,
+    config: &SgdConfig,
+    loss_kind: Loss,
+    cmp: Cmp,
+) -> (Vec<f32>, Stats) {
+    let model = build_model(dims, &hidden_per_step[0]);
     let d_in = dims[0];
     let d_out = *dims.last().unwrap();
     let x = Tensor::new(xorshift_fill(31, batch * d_in), &[batch, d_in]).unwrap();
     let y = Tensor::new(xorshift_fill(32, batch * d_out), &[batch, d_out]).unwrap();
     let targets = class_indices(33, batch, d_out);
-    let mut acts: Vec<Activation> = hidden.to_vec();
-    acts.push(Activation::None);
-
     let tape = crate::tape_for(device).expect("実機が必要");
     let mut store_a = model.init_device_param_store(&tape).unwrap();
     let mut store_b = model.init_device_param_store(&tape).unwrap();
@@ -154,7 +167,10 @@ fn compare_with_tape_path(
 
     let mut stats = Stats::default();
     let mut losses = Vec::new();
-    for step in 0..steps {
+    for (step, hidden) in hidden_per_step.iter().enumerate() {
+        let mut acts: Vec<Activation> = hidden.to_vec();
+        acts.push(Activation::None);
+        let model = build_model(dims, hidden);
         let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
         let chain_steps: Vec<_> = acts
             .iter()
@@ -236,6 +252,35 @@ fn nesterov_config() -> SgdConfig {
 }
 
 use Activation::{Relu, Sigmoid, Tanh};
+
+/// 同じバッチ・層幅のまま活性化列だけを step ごとに切り替える（ReLU→Sigmoid→Tanh→ReLU→…）。永続バッファを
+/// 引き継ぐ経路（前活性値のスロット含む）が古い値を読まず、新しい store で同じ step を行った Tape 参照と
+/// bit 一致する（PR #4454 Codex P1）。
+#[test]
+fn cpu_switching_activation_sequence_matches_tape_path_bit_exact() {
+    let seqs: Vec<Vec<Activation>> = vec![
+        vec![Relu, Relu],
+        vec![Sigmoid, Tanh],
+        vec![Tanh, Sigmoid],
+        vec![Relu, Tanh],
+        vec![Sigmoid, Relu],
+        vec![Relu, Relu],
+        vec![Tanh, Tanh],
+    ];
+    for loss in [Loss::Mse, Loss::Ce] {
+        for config in [SgdConfig::new(0.05), momentum_config()] {
+            compare_switching_with_tape_path(
+                Device::Cpu,
+                &[6, 8, 7, 5],
+                &seqs,
+                4,
+                &config,
+                loss,
+                Cmp::BitExact,
+            );
+        }
+    }
+}
 
 #[test]
 fn cpu_sigmoid_chain_matches_tape_path_bit_exact() {
@@ -448,6 +493,40 @@ mod cuda {
                 loss,
                 &nesterov_config(),
                 cmp,
+            );
+        }
+    }
+
+    /// 同じバッチ・層幅のまま活性化列を切り替える（永続バッファと前活性値のスロットを引き継ぐ）step が、
+    /// 各 step で新しく組んだ Tape 参照と判定内で一致する。引き継ぎ経路が古い前活性値を読まないことの
+    /// 実機確認。**切替 step の同期回数 0 は未実測**（CUDA 側に同期回数の観測手段が無いため、
+    /// 本テストは数値の確認だけで同期の確認はしない）。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_switching_activation_sequence_matches_tape_path() {
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let seqs: Vec<Vec<Activation>> = vec![
+            vec![Relu, Relu],
+            vec![Sigmoid, Tanh],
+            vec![Tanh, Sigmoid],
+            vec![Relu, Tanh],
+            vec![Sigmoid, Relu],
+            vec![Relu, Relu],
+            vec![Tanh, Tanh],
+        ];
+        for loss in [Loss::Mse, Loss::Ce] {
+            let (_, stats) = compare_switching_with_tape_path(
+                Device::Cuda(0),
+                &[32, 24, 20, 10],
+                &seqs,
+                16,
+                &momentum_config(),
+                loss,
+                CMP,
+            );
+            println!(
+                "#4371 cuda switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+                stats.total, stats.bit_mismatch, stats.max_abs_diff
             );
         }
     }

@@ -74,13 +74,17 @@
 //! # 確保について（イシュー #3252）
 //! 勾配連結バッファ・loss スカラー・層出力・dPred・層ごとの d_input と mask 後勾配は store が
 //! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各層の出力幅)`。変わったら作り直す）。
+//! 層ごとの活性化列（ReLU／Sigmoid／Tanh）は鍵に含めない（#4371）。列だけが変わった step は、形状が
+//! 合う共通バッファを引き継ぎ、前活性値は層ごとのスロットで再利用する（使わない層のスロットは解放せず
+//! 残す。CUDA managed 配置の drop はイベント完了待ちを伴うため、encode-only の契約を保つ）。
 //! 部品ごとに `BackendOps::*_into_tracked`（出力先を受け取る版）を先に試し、`Unsupported` を返す
 //! 部品だけが確保版の `*_tracked` を使う（`Unsupported` はここで消費し、チェーン全体の
 //! `Unsupported` としては表に出さない。能力は [`TrainChainCaps`] へラッチする）。
 //! - CUDA: 全部品が `_into` 対応のため、定常状態（2 step 目以降）の区間内の確保は 0
 //!   （永続ワークスペースは初回だけ grow）。ストリーム順序契約により、前 step の読み出しより
 //!   今回の書き込みが後になるためホスト同期なしで再利用しても競合しない
-//! - Metal・CPU: `_into` 未対応のため従来どおり step ごとに確保する（pool 再利用で同期は起きない）
+//! - Metal: `_into` 未対応のため従来どおり step ごとに確保する（pool 再利用で同期は起きない）。CPU は
+//!   `_into` 対応（9 部品。facade の切替 bit 一致テストは引き継いだバッファへの書き込みを実際に通る）
 //! - 初回 step は確保した出力へ `_into` を 1 回試して能力を確定する（同じ結果の上書き）
 //! - 失敗経路のバッファは再利用せず `train_chain_hold` へ退避する
 //! - 古い loss ハンドルは世代検査が拒否する（loss バッファを再利用する step の開始時に世代を進める）
@@ -225,14 +229,19 @@ pub(super) struct TrainChainCaps {
 
 /// step を跨いで保持する学習チェーンの出力バッファ群。`key`（`m` と各層の出力幅）が変わったら
 /// 破棄して作り直す。成功した step の分だけを戻す（失敗した step のバッファは残さない）。
+/// 活性化列だけが変わった step では破棄しない（形状が合う `outs`・`t`・`gm`・`dpred` は引き継ぎ、
+/// 前活性値 `pre` は層ごとのスロットで引き継ぐ。#4371 PR #4454 Codex P1）。
 #[derive(Debug)]
 pub(super) struct TrainChainBufs {
     key: (usize, Vec<usize>),
-    /// この組を作ったときの層ごとの活性化列。変わったら作り直す（`pre` の本数・要否が変わるため。#4371）。
+    /// この組を作った step の層ごとの活性化列。再利用の条件には使わない（変わっても形状が合う
+    /// バッファは引き継ぐ）。Graph capture の適用条件（前 step と同じ列のときだけ試す）にだけ使う。
     acts: Vec<Activation>,
     outs: Vec<DeviceBuffer<f32>>,
-    /// Sigmoid／Tanh 層の前活性値 `[m, n]`（層順。それ以外の層は持たない。#4371）。
-    pre: Vec<DeviceBuffer<f32>>,
+    /// 前活性値 `[m, n_i]` の層ごとのスロット（長さは層数。#4371）。その step で Sigmoid／Tanh だった層は
+    /// その step の値、それ以外の層は過去に確保した分を解放せず保持する（`key` が同じ間は形状が変わらず、
+    /// 再び Sigmoid／Tanh になった step で書き込み前に全要素を上書きする。層数で有界）。
+    pre: Vec<Option<DeviceBuffer<f32>>>,
     dpred: Option<DeviceBuffer<f32>>,
     /// 層 `n-1`, `n-2`, .., `1` の順（生成順）の d_input（`[k, m]`）。
     t: Vec<DeviceBuffer<f32>>,
@@ -243,7 +252,7 @@ pub(super) struct TrainChainBufs {
 impl TrainChainBufs {
     fn into_vec(self) -> Vec<DeviceBuffer<f32>> {
         let mut v = self.outs;
-        v.extend(self.pre);
+        v.extend(self.pre.into_iter().flatten());
         v.extend(self.dpred);
         v.extend(self.t);
         v.extend(self.gm);
@@ -255,7 +264,8 @@ impl TrainChainBufs {
 #[derive(Default)]
 struct ReuseQueues {
     outs: VecDeque<DeviceBuffer<f32>>,
-    pre: VecDeque<DeviceBuffer<f32>>,
+    /// 層ごとのスロット（層番号で引く。取り出した後は `None`）。
+    pre: Vec<Option<DeviceBuffer<f32>>>,
     dpred: Option<DeviceBuffer<f32>>,
     t: VecDeque<DeviceBuffer<f32>>,
     gm: VecDeque<DeviceBuffer<f32>>,
@@ -268,8 +278,8 @@ struct ReuseQueues {
 #[derive(Default)]
 struct ChainScratch {
     outs: Vec<DeviceBuffer<f32>>,
-    /// Sigmoid／Tanh 層の前活性値（層順。失敗経路でも GPU 完了まで解放しない。#4371）。
-    pre: Vec<DeviceBuffer<f32>>,
+    /// 層ごとの前活性値（Sigmoid／Tanh 以外の層は `None`。失敗経路でも GPU 完了まで解放しない。#4371）。
+    pre: Vec<Option<DeviceBuffer<f32>>>,
     loss: Option<DeviceBuffer<f32>>,
     dpred: Option<DeviceBuffer<f32>>,
     t: Vec<DeviceBuffer<f32>>,
@@ -294,7 +304,7 @@ impl ChainScratch {
         };
         if let Some(b) = bufs {
             reuse.outs = b.outs.into();
-            reuse.pre = b.pre.into();
+            reuse.pre = b.pre;
             reuse.dpred = b.dpred;
             reuse.t = b.t.into();
             reuse.gm = b.gm.into();
@@ -310,7 +320,7 @@ impl ChainScratch {
     fn drain_reuse_into_hold(&mut self) {
         let r = std::mem::take(&mut self.reuse);
         self.hold.extend(r.outs);
-        self.hold.extend(r.pre);
+        self.hold.extend(r.pre.into_iter().flatten());
         self.hold.extend(r.dpred);
         self.hold.extend(r.t);
         self.hold.extend(r.gm);
@@ -323,7 +333,7 @@ impl ChainScratch {
         let mut hold = self.hold;
         hold.extend(self.dpred);
         hold.extend(self.outs);
-        hold.extend(self.pre);
+        hold.extend(self.pre.into_iter().flatten());
         hold.extend(self.t);
         hold.extend(self.gm);
         (self.loss, hold)
@@ -339,6 +349,22 @@ impl ChainScratch {
         TrainChainBufs,
         Vec<DeviceBuffer<f32>>,
     ) {
+        // 前活性値は層ごとのスロットで引き継ぐ。この step で使わなかった層（活性化列の変更で
+        // Sigmoid／Tanh でなくなった層）の持ち越し分は hold へ移さず次 step の再利用元に残す
+        // （hold は次の step の確定で置き換わり drop されるため、移すと待機が 1 step ずれるだけになる）。
+        let mut reuse_pre = std::mem::take(&mut self.reuse.pre);
+        let mut pre = std::mem::take(&mut self.pre);
+        let slots = pre.len().max(reuse_pre.len());
+        pre.resize_with(slots, || None);
+        reuse_pre.resize_with(slots, || None);
+        for (slot, carried) in pre.iter_mut().zip(reuse_pre) {
+            match (slot.is_some(), carried) {
+                (false, carried) => *slot = carried,
+                // 通常は到達しない（使う層は持ち越し分を取り出し済み）。取り違えず退避する。
+                (true, Some(extra)) => self.hold.push(extra),
+                (true, None) => {}
+            }
+        }
         self.drain_reuse_into_hold();
         (
             self.loss,
@@ -346,7 +372,7 @@ impl ChainScratch {
                 key,
                 acts,
                 outs: self.outs,
-                pre: self.pre,
+                pre,
                 dpred: self.dpred,
                 t: self.t,
                 gm: self.gm,
@@ -376,7 +402,12 @@ fn produce_part(
             hold.push(out);
         } else {
             match into(&mut out) {
-                Ok(()) => return Ok(out),
+                Ok(()) => {
+                    // 再利用バッファへの `_into` 成功も能力の確定（活性化列の変更で初めて使う部品が
+                    // 引き継いだバッファへ書く場合に、確保経路の判定を待たず capture 条件を満たせる）。
+                    caps.probed[part] = true;
+                    return Ok(out);
+                }
                 Err(BackendError::Unsupported(_)) => {
                     caps.unsupported[part] = true;
                     hold.push(out);
@@ -567,7 +598,8 @@ impl DeviceParamStore {
             }
         }
 
-        // 前 step のバッファを引き継ぐ（鍵が違えば破棄。解放は backend 側で deferred）。loss バッファを
+        // 前 step のバッファを引き継ぐ（鍵が違えば破棄する。この drop は呼び出しスレッドで走り、CUDA
+        // managed 配置ではイベント完了待ちを伴いうる。鍵の変更はこの変更の対象外）。loss バッファを
         // 再利用する step では、書き込み後の失敗で古いハンドルが新 step の途中値を読めないよう、
         // 取り出した時点で世代を進める。
         let widths: Vec<usize> = layers
@@ -652,10 +684,11 @@ impl DeviceParamStore {
         };
 
         let acts: Vec<Activation> = layers.iter().map(|l| l.act).collect();
-        let reuse_bufs = self
-            .train_chain_bufs
-            .take()
-            .filter(|b| b.key == key && b.acts == acts);
+        // 再利用の条件は鍵（バッチ・各層の幅）だけ。活性化列の変更では破棄せず、形状が合う共通
+        // バッファと前活性値のスロットを引き継ぐ（PR #4454 Codex P1。CUDA managed 配置では drop が
+        // イベント完了待ちを伴い、encode-only の契約に反するため）。鍵が変わったときの解放は従来どおり
+        // この場で行う（別 issue の対象）。
+        let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
         // loss バッファは 1 本を再利用する（main の契約。#4363 P5 記録）。再利用する step の開始時に
         // 世代を進めるので、失敗しても直前の `TrainStepLoss` は失効しうる。
         let reuse_loss = self.train_chain_loss.take();
@@ -811,7 +844,8 @@ impl DeviceParamStore {
         self.train_chain_loss = Some(loss);
         self.train_chain_host_loss = None;
         // 成功した step のバッファを次 step の再利用元として保持する。再利用できず捨てた分だけを
-        // hold へ残す（解放は backend 側で deferred のため同期しない）。
+        // hold へ残す（`_into` 対応済みで鍵が同じ定常では空。hold は次の step の確定で置き換わって
+        // drop されるため、managed 配置では hold に入れた分の解放に待ちが伴いうる）。
         self.train_chain_bufs = Some(bufs);
         self.train_chain_hold = std::mem::take(&mut hold);
         Ok(TrainStepLoss::new(
@@ -1430,7 +1464,7 @@ impl DeviceParamStore {
                 // Sigmoid／Tanh: `Linear(None)` で前活性値を作り、続けて活性化部品で出力を作る
                 // （epilogue 融合は未対応。#4371）。前活性値は encode 済みの GPU 作業が触れるため、
                 // 成功直後に scratch へ移す（後続の失敗でも完了前に drop しない）。
-                let reuse_pre = scratch.reuse.pre.pop_front();
+                let reuse_pre = scratch.reuse.pre.get_mut(i).and_then(Option::take);
                 let pre = {
                     let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
                     produce_part(
@@ -1454,10 +1488,10 @@ impl DeviceParamStore {
                     )
                     .map_err(|e| (e, written))?
                 };
-                scratch.pre.push(pre);
+                scratch.pre.push(Some(pre));
                 let reuse = scratch.reuse.outs.pop_front();
                 let out = {
-                    let pre_buf = scratch.pre.last().ok_or_else(|| {
+                    let pre_buf = scratch.pre.last().and_then(Option::as_ref).ok_or_else(|| {
                         (
                             invalid(
                                 "pre-activation buffer is missing (internal error)".to_string(),
@@ -1482,6 +1516,8 @@ impl DeviceParamStore {
                 scratch.outs.push(out);
                 continue;
             }
+            // 前活性値を持たない層もスロットの添字を層番号とそろえるため `None` を置く。
+            scratch.pre.push(None);
             let reuse = scratch.reuse.outs.pop_front();
             let out = {
                 let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
@@ -4057,7 +4093,15 @@ mod tests {
         run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
         assert_eq!((count(&c.act_fwd), count(&c.act_bwd)), (0, 0));
         assert_eq!(count(&c.mask), 2);
-        assert!(store.train_chain_bufs.as_ref().unwrap().pre.is_empty());
+        assert!(
+            store
+                .train_chain_bufs
+                .as_ref()
+                .unwrap()
+                .pre
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]
@@ -4163,17 +4207,97 @@ mod tests {
         assert_eq!(store.step_count, 3);
     }
 
+    /// 永続バッファ一式の同一性（ハンドルのアドレス）。`outs`・`dpred`・`t`・`gm` と、層ごとの前活性値
+    /// スロット（`None` は `0`）。解放・再確保されていないことを確かめる観測手段（モックの確保回数と併用）。
+    fn buf_ids(store: &DeviceParamStore) -> (Vec<usize>, Vec<usize>) {
+        let id = |b: &DeviceBuffer<f32>| b.downcast_handle::<H>().unwrap() as *const H as usize;
+        let b = store.train_chain_bufs.as_ref().unwrap();
+        let mut common: Vec<usize> = b.outs.iter().map(id).collect();
+        common.extend(b.dpred.iter().map(id));
+        common.extend(b.t.iter().map(id));
+        common.extend(b.gm.iter().map(id));
+        let pre = b.pre.iter().map(|p| p.as_ref().map_or(0, id)).collect();
+        (common, pre)
+    }
+
+    /// 活性化列だけを変える step（ReLU→Sigmoid→Tanh→ReLU→…）は、同じバッチ・層幅なら永続バッファを
+    /// 解放も再確保もしない。形状が合う共通バッファは引き継ぎ、前活性値は層ごとのスロットで再利用し、
+    /// 使わない層のスロットは解放せず（hold にも移さず）残す（PR #4454 Codex P1・encode-only 契約）。
     #[test]
-    fn changing_only_the_activation_sequence_rebuilds_the_buffers() {
+    fn changing_only_the_activation_sequence_reuses_the_buffers_without_dropping() {
         let (tape, mut store, c) = setup_with(Fault::None, true, false);
         let (mx, my) = io(&tape, &store);
-        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
-        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
-        let af = count(&c.act_fwd);
-        // 幅・バッチは同じで活性化列だけ変える: 再利用せず確保版で作り直す。
         let swapped = [Activation::Tanh, Activation::Sigmoid, Activation::None];
-        run_with(&tape, &mut store, &mx, &my, &swapped, &cfg(0.0)).unwrap();
-        assert_eq!(count(&c.act_fwd), af + 2);
+        let seqs: [&[Activation]; 5] = [&SIG_TANH, &swapped, &ACTS, &SIG_TANH, &ACTS];
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        let (common0, pre0) = buf_ids(&store);
+        assert!(pre0[0] != 0 && pre0[1] != 0 && pre0[2] == 0);
+        let allocs = count(&c.alloc);
+        // 確保版（`_tracked`）の呼び出し回数。再確保・作り直しがあればどれかが増える。
+        let alloc_calls = || {
+            [
+                &c.forward, &c.mse, &c.mse_bwd, &c.lhs, &c.mask, &c.act_fwd, &c.act_bwd,
+            ]
+            .map(|x| count(x))
+        };
+        let alloc_calls0 = alloc_calls();
+        for acts in seqs {
+            run_with(&tape, &mut store, &mx, &my, acts, &cfg(0.0)).unwrap();
+            let (common, pre) = buf_ids(&store);
+            assert_eq!(common, common0, "{acts:?}: 共通バッファが作り直された");
+            // 前活性値のスロットは解放・移動されず、使わない step でも残る。
+            assert_eq!(
+                pre, pre0,
+                "{acts:?}: 前活性値のスロットが解放・再確保された"
+            );
+            assert!(
+                store.train_chain_hold.is_empty(),
+                "{acts:?}: hold へ退避した"
+            );
+        }
+        // 確保版（`_tracked`）も `alloc_zeroed` も追加で呼ばれていない。
+        assert_eq!(count(&c.alloc), allocs);
+        assert_eq!(
+            alloc_calls(),
+            alloc_calls0,
+            "確保版の部品が呼ばれた（作り直し）"
+        );
+        assert_eq!(count(&c.act_fwd), 2, "初回 step の確保版のみ");
+    }
+
+    /// ReLU のみの step から Sigmoid／Tanh へ切り替えると、前活性値だけを新規に確保し（共通バッファは
+    /// 引き継ぐ）、何も解放しない。
+    #[test]
+    fn switching_from_relu_allocates_only_the_missing_pre_slots() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
+        let (common0, pre0) = buf_ids(&store);
+        assert!(pre0.iter().all(|&p| p == 0));
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        let (common1, pre1) = buf_ids(&store);
+        assert_eq!(common1, common0);
+        assert!(pre1[0] != 0 && pre1[1] != 0 && pre1[2] == 0);
+        assert!(store.train_chain_hold.is_empty());
+    }
+
+    /// 幅（鍵）が変わるときの解放は従来どおり（この PR の対象外）で、前活性値も作り直される。
+    #[test]
+    fn changed_width_still_rebuilds_the_pre_slots() {
+        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
+        let (_, pre0) = buf_ids(&store);
+        let x2 = store
+            .upload_resident_input(&tape, &t(&[M + 1, D_IN]))
+            .unwrap();
+        let y2 = store
+            .upload_resident_input(&tape, &t(&[M + 1, D_OUT]))
+            .unwrap();
+        run_with(&tape, &mut store, &x2, &y2, &SIG_TANH, &cfg(0.0)).unwrap();
+        let (_, pre1) = buf_ids(&store);
+        assert_ne!(pre0[0], pre1[0]);
+        assert_eq!(store.train_chain_bufs.as_ref().unwrap().key.0, M + 1);
     }
 
     #[test]
@@ -4190,7 +4314,7 @@ mod tests {
             0,
             "Sigmoid／Tanh は capture を試さない"
         );
-        // ReLU チェーンへ戻すと（バッファは作り直しで capture 条件を満たすまで数 step 要る）試行が再開する。
+        // ReLU チェーンへ戻すと（前 step が別の活性化列のため 1 step は試さず、次の step から）試行が再開する。
         for _ in 0..3 {
             run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
         }

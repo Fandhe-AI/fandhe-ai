@@ -2879,6 +2879,10 @@ impl CudaBackendOps {
         let mut resident_generations = vec![src.buffer().generation()];
         if let Some(o) = out.as_deref() {
             check_into_out(o, self.ordinal, &shape)?;
+            // 出力側も空形状の早期 return より前にハンドル型を検証する（別型の空 `out` を
+            // `Unsupported` で隠さない。正規の空ハンドル `storage: None` は許容）。
+            o.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
             resident_generations.push(o.generation());
         }
 
@@ -2997,6 +3001,10 @@ impl CudaBackendOps {
         let mut resident_generations = vec![g.buffer().generation(), v.buffer().generation()];
         if let Some(o) = out.as_deref() {
             check_into_out(o, self.ordinal, &logical)?;
+            // 出力側も空形状の早期 return より前にハンドル型を検証する（別型の空 `out` を
+            // `Unsupported` で隠さない。正規の空ハンドル `storage: None` は許容）。
+            o.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
             resident_generations.push(o.generation());
         }
 
@@ -10088,6 +10096,89 @@ mod tests {
 
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+    }
+
+    /// 正規の空 CUDA バッファ（`storage: None`）を driver に触れず作る（テスト用。
+    /// `alloc_zeroed_inner` の `numel == 0` 分岐と同じ構造）。
+    fn empty_cuda_buffer(ordinal: usize, shape: &[usize]) -> DeviceBuffer<f32> {
+        DeviceBuffer::new(
+            Device::Cuda(ordinal),
+            shape.to_vec(),
+            Box::new(CudaBufferHandle::empty_for_test(ordinal)),
+        )
+    }
+
+    /// 活性化 forward／backward（#4371）は、空形状でも別型ハンドルの `out` を `DeviceMismatch` で
+    /// 拒否する（`Unsupported` で隠さない）。入力側は正規の空ハンドルで、driver に触れる前に
+    /// 確定するため CUDA 非搭載 CI でも実行できる（PR #4454 Codex P1・設計 §3）。
+    #[test]
+    fn activation_into_rejects_foreign_handle_out_even_for_empty_shape() {
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let token = DispatchFailureCell::default();
+        let src = empty_cuda_buffer(ordinal, &[0, 3]);
+        let v = empty_cuda_buffer(ordinal, &[0, 3]);
+        for act in [Activation::Sigmoid, Activation::Tanh] {
+            let mut foreign =
+                DeviceBuffer::<f32>::new(Device::Cuda(ordinal), vec![0, 3], Box::new(EmptyHandle));
+            let src_view = DeviceBufferView::new(&src, 0, &[0, 3]).unwrap();
+            let err = cuda
+                .activation_forward_device_into_tracked(act, src_view, &mut foreign, &token)
+                .unwrap_err();
+            assert!(matches!(err, BackendError::DeviceMismatch), "fwd {err:?}");
+
+            let g_view = DeviceBufferView::new(&src, 0, &[0, 3]).unwrap();
+            let v_view = DeviceBufferView::new(&v, 0, &[0, 3]).unwrap();
+            let err = cuda
+                .activation_backward_device_into_tracked(
+                    act,
+                    g_view,
+                    fandhe_ai_tensor_core::DeviceMatrixLayout::RowMajor,
+                    v_view,
+                    &mut foreign,
+                    &token,
+                )
+                .unwrap_err();
+            assert!(matches!(err, BackendError::DeviceMismatch), "bwd {err:?}");
+
+            // 入力側（src・g・v）の別型ハンドルも、空形状の早期 return より前に拒否される。
+            let foreign_in =
+                DeviceBuffer::<f32>::new(Device::Cuda(ordinal), vec![0, 3], Box::new(EmptyHandle));
+            let mut good_out = empty_cuda_buffer(ordinal, &[0, 3]);
+            let fv = DeviceBufferView::new(&foreign_in, 0, &[0, 3]).unwrap();
+            let gv = DeviceBufferView::new(&src, 0, &[0, 3]).unwrap();
+            let err = cuda
+                .activation_forward_device_into_tracked(act, fv, &mut good_out, &token)
+                .unwrap_err();
+            assert!(
+                matches!(err, BackendError::DeviceMismatch),
+                "fwd src {err:?}"
+            );
+            let err = cuda
+                .activation_forward_device_tracked(act, fv, &token)
+                .unwrap_err();
+            assert!(
+                matches!(err, BackendError::DeviceMismatch),
+                "fwd src alloc {err:?}"
+            );
+            let rm = fandhe_ai_tensor_core::DeviceMatrixLayout::RowMajor;
+            for (g, v, what) in [(fv, gv, "g"), (gv, fv, "v")] {
+                let err = cuda
+                    .activation_backward_device_into_tracked(act, g, rm, v, &mut good_out, &token)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, BackendError::DeviceMismatch),
+                    "bwd {what} {err:?}"
+                );
+                let err = cuda
+                    .activation_backward_device_tracked(act, g, rm, v, &token)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, BackendError::DeviceMismatch),
+                    "bwd {what} alloc {err:?}"
+                );
+            }
         }
     }
 

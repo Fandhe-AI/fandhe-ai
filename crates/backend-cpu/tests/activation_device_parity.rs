@@ -6,10 +6,31 @@
 //! 検査する。Tape 全体との step 単位の一致は facade の `train_step_chain_activation_tests_4371` が担う。
 
 use fandhe_ai_backend_cpu::{CpuBackendOps, CpuMemory};
-use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView, MemoryOps};
+use fandhe_ai_tensor_core::buffer::{BufferHandle, DeviceBuffer, DeviceBufferView, MemoryOps};
 use fandhe_ai_tensor_core::{
     Activation, BackendError, BackendOps, DeviceMatrixLayout, DispatchFailureCell, Tensor,
 };
+
+/// 別バックエンド相当のハンドル（CPU のハンドル型ではない）。
+#[derive(Debug)]
+struct ForeignHandle;
+
+impl BufferHandle for ForeignHandle {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn foreign(shape: &[usize]) -> DeviceBuffer<f32> {
+    DeviceBuffer::new(
+        fandhe_ai_tensor_core::Device::Cpu,
+        shape.to_vec(),
+        Box::new(ForeignHandle),
+    )
+}
 
 fn dev(mem: &CpuMemory, v: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
     mem.upload(&Tensor::new(v, shape).unwrap()).unwrap()
@@ -289,4 +310,60 @@ fn empty_cols_backward_transposed_returns_empty_without_looping() {
         ),
         Err(BackendError::Unsupported(_))
     ));
+}
+
+/// 空形状でも、別型ハンドルの入力（src・g・v）と出力 `out` は `DeviceMismatch` で拒否する
+/// （空形状の `Unsupported` や空バッファの成功で隠さない。PR #4454 Codex P1・設計 §3）。
+#[test]
+fn foreign_handle_buffers_are_rejected_even_for_empty_shapes() {
+    let ops = CpuBackendOps::new();
+    let mem = CpuMemory::new();
+    let token = DispatchFailureCell::new();
+    let sh = [0usize, 3];
+    let good = dev(&mem, vec![], &sh);
+    let bad = foreign(&sh);
+    let (gv, bv) = (
+        DeviceBufferView::new(&good, 0, &sh).unwrap(),
+        DeviceBufferView::new(&bad, 0, &sh).unwrap(),
+    );
+    let mismatch = |r: Result<(), BackendError>, what: &str| {
+        assert!(
+            matches!(r, Err(BackendError::DeviceMismatch)),
+            "{what}: {r:?}"
+        );
+    };
+    let rm = DeviceMatrixLayout::RowMajor;
+    for act in [Activation::Sigmoid, Activation::Tanh] {
+        // 入力側（確保版・`_into` 版とも）。
+        mismatch(
+            ops.activation_forward_device_tracked(act, bv, &token)
+                .map(|_| ()),
+            "fwd src",
+        );
+        let mut o = dev(&mem, vec![], &sh);
+        mismatch(
+            ops.activation_forward_device_into_tracked(act, bv, &mut o, &token),
+            "fwd into src",
+        );
+        mismatch(
+            ops.activation_backward_device_tracked(act, bv, rm, gv, &token)
+                .map(|_| ()),
+            "bwd g",
+        );
+        mismatch(
+            ops.activation_backward_device_tracked(act, gv, rm, bv, &token)
+                .map(|_| ()),
+            "bwd v",
+        );
+        // 出力側。
+        let mut fo = foreign(&sh);
+        mismatch(
+            ops.activation_forward_device_into_tracked(act, gv, &mut fo, &token),
+            "fwd out",
+        );
+        mismatch(
+            ops.activation_backward_device_into_tracked(act, gv, rm, gv, &mut fo, &token),
+            "bwd out",
+        );
+    }
 }
