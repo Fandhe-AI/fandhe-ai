@@ -168,71 +168,92 @@ fn backward_matches_cpu_part_for_both_g_layouts() {
         let (mut bits, mut total) = (0usize, 0usize);
         for (r, c) in SHAPES {
             // v は forward の出力値（Sigmoid は (0,1)、Tanh は (-1,1)）を模した値。
-            let v: Vec<f32> = pattern(r * c, 2, 0.0103);
-            for layout in [DeviceMatrixLayout::RowMajor, DeviceMatrixLayout::Transposed] {
-                let g_shape = match layout {
-                    DeviceMatrixLayout::Transposed => [c, r],
-                    _ => [r, c],
-                };
-                let g = pattern(r * c, 3, 0.29);
-                let (gc, vc) = (
-                    upload_cuda(&cu, &g, &g_shape),
-                    upload_cuda(&cu, &v, &[r, c]),
-                );
-                let (gh, vh) = (
-                    upload_cpu(&cpu, &g, &g_shape),
-                    upload_cpu(&cpu, &v, &[r, c]),
-                );
-                let want = download(
-                    &cpu,
-                    &cpu.activation_backward_device_tracked(
+            // 規則的な値に加え、仮数の全桁が埋まる値（`1 - v*v`／`v*(1-v)` が FMA 縮約されると
+            // 丸め結果が変わる入力）も使う。
+            let full_mantissa: Vec<f32> = (0..r * c)
+                .map(|i| {
+                    let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(12_345);
+                    ((h >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+                })
+                .collect();
+            for v in [pattern(r * c, 2, 0.0103), full_mantissa] {
+                for layout in [DeviceMatrixLayout::RowMajor, DeviceMatrixLayout::Transposed] {
+                    let g_shape = match layout {
+                        DeviceMatrixLayout::Transposed => [c, r],
+                        _ => [r, c],
+                    };
+                    let g = pattern(r * c, 3, 0.29);
+                    let (gc, vc) = (
+                        upload_cuda(&cu, &g, &g_shape),
+                        upload_cuda(&cu, &v, &[r, c]),
+                    );
+                    let (gh, vh) = (
+                        upload_cpu(&cpu, &g, &g_shape),
+                        upload_cpu(&cpu, &v, &[r, c]),
+                    );
+                    let want = download(
+                        &cpu,
+                        &cpu.activation_backward_device_tracked(
+                            act,
+                            view(&gh),
+                            layout,
+                            view(&vh),
+                            &token,
+                        )
+                        .expect("cpu bwd"),
+                    );
+                    let got_buf = cu
+                        .activation_backward_device_tracked(
+                            act,
+                            view(&gc),
+                            layout,
+                            view(&vc),
+                            &token,
+                        )
+                        .expect("cuda bwd");
+                    assert_eq!(
+                        got_buf.shape(),
+                        &[r, c],
+                        "{act:?} {layout:?} {r}x{c}: shape"
+                    );
+                    let got = download(&cu, &got_buf);
+                    let report = compare(&got, &want).expect("compare");
+                    let (bm, ma) = bit_mismatches(&got, &want);
+                    println!(
+                        "[act bwd {act:?} {layout:?}] {r}x{c}: bit_mismatch={bm}/{} max_abs={ma:e} \
+                     req2_fail={}",
+                        got.len(),
+                        report.fail_count
+                    );
+                    assert!(
+                        report.passes(),
+                        "{act:?} {layout:?} {r}x{c}: backward REQ-2 判定 FAIL"
+                    );
+                    // backward は `g * factor(v)` の丸め順序まで CPU 部品と bit 一致する契約。
+                    assert_bits_eq(
+                        &got,
+                        &want,
+                        &format!("{act:?} {layout:?} {r}x{c}: cuda == cpu bits"),
+                    );
+                    bits += bm;
+                    total += got.len();
+
+                    let mut out = upload_cuda(&cu, &vec![f32::NAN; r * c], &[r, c]);
+                    cu.activation_backward_device_into_tracked(
                         act,
-                        view(&gh),
+                        view(&gc),
                         layout,
-                        view(&vh),
+                        view(&vc),
+                        &mut out,
                         &token,
                     )
-                    .expect("cpu bwd"),
-                );
-                let got_buf = cu
-                    .activation_backward_device_tracked(act, view(&gc), layout, view(&vc), &token)
-                    .expect("cuda bwd");
-                assert_eq!(
-                    got_buf.shape(),
-                    &[r, c],
-                    "{act:?} {layout:?} {r}x{c}: shape"
-                );
-                let got = download(&cu, &got_buf);
-                let report = compare(&got, &want).expect("compare");
-                let (bm, ma) = bit_mismatches(&got, &want);
-                println!(
-                    "[act bwd {act:?} {layout:?}] {r}x{c}: bit_mismatch={bm}/{} max_abs={ma:e} \
-                     req2_fail={}",
-                    got.len(),
-                    report.fail_count
-                );
-                assert!(
-                    report.passes(),
-                    "{act:?} {layout:?} {r}x{c}: backward REQ-2 判定 FAIL"
-                );
-                bits += bm;
-                total += got.len();
-
-                let mut out = upload_cuda(&cu, &vec![f32::NAN; r * c], &[r, c]);
-                cu.activation_backward_device_into_tracked(
-                    act,
-                    view(&gc),
-                    layout,
-                    view(&vc),
-                    &mut out,
-                    &token,
-                )
-                .expect("cuda bwd into");
-                assert_bits_eq(
-                    &download(&cu, &out),
-                    &got,
-                    &format!("{act:?} {layout:?} {r}x{c}: into == alloc"),
-                );
+                    .expect("cuda bwd into");
+                    assert_bits_eq(
+                        &download(&cu, &out),
+                        &got,
+                        &format!("{act:?} {layout:?} {r}x{c}: into == alloc"),
+                    );
+                }
             }
         }
         println!("[act bwd {act:?}] total bit_mismatch={bits}/{total}");

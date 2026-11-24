@@ -409,6 +409,10 @@ pub(super) fn activation_backward_device_core(
     if out.is_some() && numel == 0 {
         return Err(unsupported_empty(name));
     }
+    // 確保版の空形状（`[rows, 0]` の転置入力を含む）は行ループを回さず空バッファを返す。
+    if numel == 0 {
+        return wrap(Vec::new(), logical.to_vec()).map(Some);
+    }
     let (gs, vs) = (view_slice(&g)?, view_slice(&src)?);
     let factor = |v: f32| -> f32 {
         match act {

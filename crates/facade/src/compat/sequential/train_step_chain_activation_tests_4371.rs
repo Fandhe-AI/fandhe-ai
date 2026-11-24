@@ -14,9 +14,8 @@
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える（#4369 の方針）。bit 不一致数・最大差は
 //!   標準出力へ出す。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: **活性化部品は未実装**（既定の `Unsupported`）。`metal_*` は実装後に実機で
-//!   走らせるために用意したテストで、現状で走らせると `Unsupported` で失敗する（未実測）。CE は
-//!   Metal の CrossEntropy 部品（#4365）に依存するため MSE のみ。
+//! - Metal（`#[ignore]`・実機）: **活性化部品は未実装**（既定の `Unsupported`）。書き込み前の `Unsupported` と
+//!   パラメータ不変だけを検証する（未実測）。Tape 参照との一致検証は Metal 実装と同時に有効にする。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
@@ -365,17 +364,43 @@ fn cpu_activation_chain_trains_and_loss_decreases() {
 }
 
 /// 公開入口 `train_step_resident` は従来どおり Sigmoid／Tanh を拒否する（範囲は広げない）。
+/// `build_device_chain_steps` の `None` だけでなく、有効な常駐入力・ターゲットで実際に入口を呼び、
+/// `Unsupported` が返ってパラメータが bit 単位で不変であることまで確認する。
 #[test]
 fn public_entry_still_rejects_sigmoid_and_tanh() {
     for hidden in [Sigmoid, Tanh] {
         let model = build_model(&[4, 6, 3], &[hidden]);
         let tape = crate::tape_for(Device::Cpu).unwrap();
-        let store = model.init_device_param_store(&tape).unwrap();
-        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+        let mut store = model.init_device_param_store(&tape).unwrap();
+        {
+            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+            assert!(
+                model.build_device_chain_steps(&leaves).is_none(),
+                "{hidden:?} must stay unsupported on the public chain entry"
+            );
+        }
+        let before: Vec<Vec<u32>> = tape
+            .sync_device_param_store_to_host(&store)
+            .unwrap()
+            .iter()
+            .map(bits)
+            .collect();
+        let x = Tensor::new(xorshift_fill(41, 5 * 4), &[5, 4]).unwrap();
+        let y = Tensor::new(xorshift_fill(42, 5 * 3), &[5, 3]).unwrap();
+        let x_res = tape.upload_resident(&store, &x).unwrap();
+        let y_res = tape.upload_resident(&store, &y).unwrap();
+        let r = model.train_step_resident(&mut store, &x_res, &y_res, &SgdConfig::new(0.05));
         assert!(
-            model.build_device_chain_steps(&leaves).is_none(),
-            "{hidden:?} must stay unsupported on the public chain entry"
+            matches!(r, Err(AutodiffError::Backend(BackendError::Unsupported(_)))),
+            "{hidden:?}: 公開入口は Unsupported で拒否するはず"
         );
+        let after: Vec<Vec<u32>> = tape
+            .sync_device_param_store_to_host(&store)
+            .unwrap()
+            .iter()
+            .map(bits)
+            .collect();
+        assert_eq!(before, after, "{hidden:?}: 拒否時は params 不変");
     }
 }
 
@@ -446,38 +471,59 @@ mod cuda {
 mod metal {
     use super::*;
 
-    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
-        let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        let (_, stats) = compare_with_tape_path(
-            Device::Metal,
-            dims,
-            hidden,
-            16,
-            config,
-            4,
-            loss,
-            Cmp::BitExact,
-        );
-        println!(
-            "#4371 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
-            stats.total, stats.bit_mismatch, stats.max_abs_diff
-        );
-    }
-
+    /// Metal の活性化部品は未実装（既定の `Unsupported`）。チェーンは最初の書き込み前に `Unsupported`
+    /// で止まり、パラメータが bit 単位で不変であることを確認する。Tape 参照との一致検証
+    /// （`compare_with_tape_path`）は、Metal の活性化部品を実装するイシューで実機測定と同時に有効にする
+    /// （未実装のまま学習成功を前提にすると `unwrap` で失敗するため）。CE は #4365 に依存するため MSE のみ。
     #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。活性化部品は未実装（既定の Unsupported）で、実装後に走らせる。CI では実行しない"]
-    fn metal_sigmoid_and_tanh_chain_match_tape_path() {
-        // CE は Metal の CrossEntropy 部品（#4365）に依存するため、ここでは MSE のみ。未実測の構成なので
-        // 判定は `Cmp::BitExact` を既定にし、実機で不一致を記録した後にだけ REQ-2 判定へ切り替える。
-        for loss in [Loss::Mse] {
-            run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-            run(&[Tanh], &[32, 24, 10], loss, &momentum_config());
-            run(
-                &[Relu, Sigmoid, Tanh],
-                &[32, 24, 20, 16, 10],
-                loss,
-                &nesterov_config(),
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_sigmoid_and_tanh_chain_reject_before_writing() {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        for hidden in [[Sigmoid], [Tanh]] {
+            let dims = [32usize, 24, 10];
+            let model = build_model(&dims, &hidden);
+            let batch = 16;
+            let x = Tensor::new(xorshift_fill(31, batch * dims[0]), &[batch, dims[0]]).unwrap();
+            let y = Tensor::new(xorshift_fill(32, batch * dims[2]), &[batch, dims[2]]).unwrap();
+            let tape = crate::tape_for(Device::Metal).expect("実機が必要");
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let x_res = tape.upload_resident(&store, &x).unwrap();
+            let y_res = tape.upload_resident(&store, &y).unwrap().0;
+            let before: Vec<Vec<u32>> = tape
+                .sync_device_param_store_to_host(&store)
+                .unwrap()
+                .iter()
+                .map(bits)
+                .collect();
+            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+            let acts = [hidden[0], Activation::None];
+            let chain_steps: Vec<_> = acts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                .collect();
+            let r = train_step_device_chain_with_loss(
+                &mut store,
+                &tape.0,
+                &x_res.0,
+                &y_res,
+                &chain_steps,
+                &SgdConfig::new(0.05),
+                ResidentChainLoss::Mse,
             );
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "{hidden:?}: Metal の活性化部品は未実装なので Unsupported のはず"
+            );
+            drop(chain_steps);
+            drop(leaves);
+            let after: Vec<Vec<u32>> = tape
+                .sync_device_param_store_to_host(&store)
+                .unwrap()
+                .iter()
+                .map(bits)
+                .collect();
+            assert_eq!(before, after, "{hidden:?}: 拒否時は params 不変");
         }
     }
 }

@@ -252,3 +252,41 @@ fn empty_shape_into_is_unsupported_and_allocating_returns_empty() {
         .unwrap();
     assert_eq!(out.shape(), &[0, 3]);
 }
+
+/// 確保版の逆伝播は論理形が `[rows, 0]` の転置入力でも行ループを回さず空バッファを返す
+/// （`_into` 版は従来どおり `Unsupported`）。
+#[test]
+fn empty_cols_backward_transposed_returns_empty_without_looping() {
+    let ops = CpuBackendOps::new();
+    let mem = CpuMemory::new();
+    let token = DispatchFailureCell::new();
+    let rows = 1_000_000usize;
+    let g = dev(&mem, vec![], &[0, rows]);
+    let v = dev(&mem, vec![], &[rows, 0]);
+    let gs = [0usize, rows];
+    let vs = [rows, 0usize];
+    let gv = DeviceBufferView::new(&g, 0, &gs).unwrap();
+    let vv = DeviceBufferView::new(&v, 0, &vs).unwrap();
+    let out = ops
+        .activation_backward_device_tracked(
+            Activation::Sigmoid,
+            gv,
+            DeviceMatrixLayout::Transposed,
+            vv,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(out.shape(), &[rows, 0]);
+    let mut o = dev(&mem, vec![], &[rows, 0]);
+    assert!(matches!(
+        ops.activation_backward_device_into_tracked(
+            Activation::Sigmoid,
+            gv,
+            DeviceMatrixLayout::Transposed,
+            vv,
+            &mut o,
+            &token,
+        ),
+        Err(BackendError::Unsupported(_))
+    ));
+}
