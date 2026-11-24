@@ -3,8 +3,8 @@
 //! §11・§5）。
 //!
 //! Transformer 出力 `[B, T, D]` を `[B, D]` へ集約する用途のために、軸を明示して
-//! 平均する。`GlobalPool`／`AdaptiveAvgPool1d` は channels-first 前提で最後の軸を
-//! 潰すため代用できない。呼び出し元は `compat::Sequential::add_mean`（facade）。
+//! 平均する。`GlobalPool`／`AdaptiveAvgPool1d` は channels-first 前提で空間軸（rank 3 は
+//! 最後の 1 軸、rank 4 は H・W の 2 軸）を潰すため代用できない。呼び出し元は `compat::Sequential::add_mean`（facade）。
 //!
 //! - 新しい `Op`／`BackendOps`／VJP／カーネルは追加しない。forward は
 //!   `Var::mean_dims(&[dim], keepdim)`、backward は既存 `Op::Mean` の VJP（上流勾配を

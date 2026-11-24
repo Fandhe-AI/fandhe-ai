@@ -53532,11 +53532,32 @@ fn use_tree_has_scoped_glob(body: &str) -> bool {
     false
 }
 
+/// 正規化済み（`:` の前後を空白で区切った）`pub use` 文 `body` が `fandhe_ai_autodiff`
+/// を含み、かつ `names` のいずれかの識別子を **use ツリーの葉**（直後が `::` でない位置。
+/// `as` 別名・`{nn, ..}` 内の列挙を含む）として再公開しているかを返す。親モジュール
+/// 経由（`pub use fandhe_ai_autodiff::nn as layers;`）で `layers::Mean` へ到達する迂回を
+/// 検出するための補助（`pub use fandhe_ai_autodiff::nn::Linear;` のように `nn` の後に
+/// `::` が続く形は葉ではないため対象外）。
+fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
+    if !line_contains_identifier(body, "fandhe_ai_autodiff") {
+        return false;
+    }
+    let tokens: Vec<&str> = body
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == '}')
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| names.contains(t) && tokens.get(i + 1).copied() != Some(":"))
+}
+
 /// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
 ///
 /// **検出範囲（契約）**: コメント・文字列を除いた 1 ファイルのソースについて、次の 4 種を
 /// 返す。①`pub use` 文（`pub(crate)` 等の制限付きは対象外）が識別子 `Mean`／`reduce_mean`
-/// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）を含む、
+/// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）、または
+/// 親モジュール `nn`／クレート `fandhe_ai_autodiff` 自体の葉再公開（別名付きを含む）を含む、
 /// ③`struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言、④`pub mod reduce_mean`。
 /// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
 /// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
@@ -53559,7 +53580,9 @@ fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
             if head_ok {
                 let body = &norm[pos..];
                 let glob = use_tree_has_scoped_glob(body);
+                let parent = use_tree_exposes_autodiff_leaf(body, &["nn", "fandhe_ai_autodiff"]);
                 if line_contains_identifier(body, "Mean")
+                    || parent
                     || line_contains_identifier(body, "reduce_mean")
                     || glob
                 {
@@ -53612,6 +53635,10 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
         "pub use{fandhe_ai_autodiff::nn::{Linear, Mean}};",
         "pub use fandhe_ai_autodiff::*;",
         "pub use fandhe_ai_autodiff::nn::*;",
+        "pub use fandhe_ai_autodiff::nn as layers;",
+        "pub use fandhe_ai_autodiff::nn;",
+        "pub use fandhe_ai_autodiff::{nn, Tensor};",
+        "pub use fandhe_ai_autodiff as ad;",
         "pub use crate::nn::*;",
         "pub struct Mean;",
         "pub enum Mean { A }",

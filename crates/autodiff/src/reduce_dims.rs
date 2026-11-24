@@ -33,8 +33,8 @@ use crate::eval;
 use crate::var::Var;
 
 /// 平均の縮約軸の範囲検査と縮約対象要素数 `n` の算出。入力検証を共有する呼び出し元は
-/// `Var::mean` と `nn::Mean::forward_host` の 2 経路（`Op::Mean` の checkpoint 再計算
-/// （`tape.rs`）は縮約長を直接算出し、長さ 0 の分岐を経て `mean_value` を呼ぶ）（イシュー #4406。決定記録
+/// `Var::mean`・`nn::Mean::forward_host`・`Op::Mean` の checkpoint 再計算（`tape.rs`）
+/// の 3 経路（イシュー #4406。決定記録
 /// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §11）。
 ///
 /// 検査順は ①`dim` の範囲（[`ShapeError::AxisOutOfRange`]）→ ②`n == 0` を
