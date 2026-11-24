@@ -4605,7 +4605,9 @@ pub trait BackendOps {
     ///
     /// # 失敗の通知（契約。緩めた条項は所有者承認 2026-11-24）
     /// 旧契約「GPU 実装は失敗をトークンへ登録する」を、バックエンドごとに次へ改める。
-    /// - **Metal**: カーネルが検出した不正ラベルの失敗を `token` へ登録する（従来どおり）。
+    /// - **Metal**: `_tracked` 自体は encode のみで `Ok` を返し、カーネルが検出した不正ラベルは
+    ///   同期完了時にステータスを読んで当該 `token` だけへ登録する（出力は NaN。#4365・
+    ///   `docs/backend-metal-command-batching-design.md` §7.8）。
     /// - **CUDA**: `token` を使わない（`docs/train-step-resident-parts-design.md` §5 のストリーム順序契約）。
     ///   通常経路の不正ラベルは、ホスト検証（`upload_class_targets`）とチェーンの事前検証
     ///   （C = 最終層の幅）が GPU 実行の前に止める。カーネル内の手動境界チェックは多層防御として

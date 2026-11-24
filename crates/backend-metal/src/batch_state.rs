@@ -102,9 +102,63 @@ pub(crate) fn propagate_failure(tokens: &[DispatchFailureCell], message: &str) {
     }
 }
 
+/// カーネル内の境界検査ステータス（[`crate::context::MetalContext::encode_with_status`]）の判定
+/// （イシュー #4365）。`values` は完了後に読んだステータスバッファの全要素で、**1 要素以上かつ全て 0**
+/// のときだけ正常。非 0、または空（読めない）は fail-closed で失敗扱いにする。
+pub(crate) fn status_indicates_failure(values: &[u32]) -> bool {
+    values.is_empty() || values.iter().any(|&v| v != 0)
+}
+
+/// [`status_indicates_failure`] が失敗なら `token` へ [`BackendError::InvalidArgument`] を set する
+/// （first-writer-wins。当該トークンだけに作用し、同じバッチの他トークンには触れない）。
+pub(crate) fn apply_status_check(token: &DispatchFailureCell, label: &'static str, values: &[u32]) {
+    if status_indicates_failure(values) {
+        token.set(BackendError::InvalidArgument(format!(
+            "{label}: kernel bounds check failed (invalid input detected on device, e.g. a \
+             class target outside [0, C))"
+        )));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_zero_does_not_set_token() {
+        let t = DispatchFailureCell::new();
+        apply_status_check(&t, "ce_row_loss_f32", &[0]);
+        assert!(!t.is_set());
+    }
+
+    #[test]
+    fn status_nonzero_or_empty_sets_invalid_argument_fail_closed() {
+        for values in [&[1u32][..], &[0, 7][..], &[][..]] {
+            let t = DispatchFailureCell::new();
+            apply_status_check(&t, "ce_row_loss_f32", values);
+            match t.take() {
+                Some(BackendError::InvalidArgument(msg)) => {
+                    assert!(msg.contains("ce_row_loss_f32"))
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn status_check_is_first_writer_wins_and_isolated_per_token() {
+        let failed = DispatchFailureCell::new();
+        failed.set(BackendError::KernelLaunchFailed("earlier".to_string()));
+        let other = DispatchFailureCell::new();
+        apply_status_check(&failed, "ce_backward_f32", &[1]);
+        // 別トークン（正常な別 dispatch）には触れない。
+        apply_status_check(&other, "ce_backward_f32", &[0]);
+        assert!(matches!(
+            failed.take(),
+            Some(BackendError::KernelLaunchFailed(_))
+        ));
+        assert!(!other.is_set());
+    }
 
     #[test]
     fn batch_meta_tracks_dispatch_count_and_labels() {
