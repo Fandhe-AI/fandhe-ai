@@ -30,6 +30,10 @@ use crate::memory::{CudaArg, CudaArgMut};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
 
+// 常駐チェーンの CrossEntropy（イシュー #4364）。非公開の起動プリミティブ `launch_three_buffer_resident`
+// を使うため子モジュールにしている（`cross_entropy.rs` 冒頭参照）。
+pub(crate) mod cross_entropy;
+
 /// elementwise 演算 1 回あたりのブロック次元（1 次元、`EW_BLOCK_DIM` 幅）。
 const EW_BLOCK: (u32, u32, u32) = (EW_BLOCK_DIM, 1, 1);
 
@@ -619,38 +623,23 @@ impl CudaElementwise {
         }
 
         let cfg = elementwise_launch_config(numel as u32);
-        let numel_i = numel as i32;
-
-        // SAFETY: `a`／`b`／`out` は呼び出し元（`ops.rs::
-        // binary_elementwise_device`／`relu_backward_mask_device_impl`）が
-        // `numel` 要素と 1:1 対応することを検証済みのデバイスバッファ・
-        // ビューであり（上記の長さ検証で本関数自身も再検証している）、
-        // カーネル内の手動境界チェック（`if (idx < numel)`。
-        // `kernels_elementwise.rs` 参照、REQ-8）と合わせて OOB 読み書き
-        // が起きない根拠とする。
-        // 前提（本関数では検査できない）: `func` のシグネチャは
-        // `(a, b, out, int numel, int tail...)`（`tail.len()` 個の `int`）で
-        // ある。本関数は非公開で、`func` は `self` が保持するコンパイル済み
-        // ハンドルだけが渡る（呼び出し元は `launch_binary_resident`〈
-        // `tail = &[]`〉と `launch_relu_mask_select_resident`〈`tail` 3 個〉の
-        // 2 経路のみ）。`tail` はスカラー値渡しでデバイスメモリの境界とは
-        // 無関係。
-        // `CudaArg`／`CudaArgMut` は配置（`Device`／`Managed`）ごとに
-        // 異なる cudarc 型へ委譲するのみで、カーネル本体・起動 config
-        // は配置に依らず完全に共有する（`gemm.rs::
-        // launch_tiled_bias_act_f32_resident` と同じ設計）。
-        unsafe {
-            let mut builder = self.stream.launch_builder(func);
-            a.push(&mut builder);
-            b.push(&mut builder);
-            out.push(&mut builder);
-            builder.arg(&numel_i);
-            for t in tail {
-                builder.arg(t);
-            }
-            builder.launch(cfg)?;
+        // 引数列は固定長配列で組む（非空起動ごとのヒープ確保を避ける。`tail` は現状 3 個以下）。
+        let mut ints_buf = [0i32; 8];
+        if tail.len() + 1 > ints_buf.len() {
+            return Err(CudaError::InvalidElementwiseShape {
+                detail: format!("elementwise tail too long: {}", tail.len()),
+            });
         }
-        Ok(())
+        ints_buf[0] = numel as i32;
+        ints_buf[1..=tail.len()].copy_from_slice(tail);
+        let ints = &ints_buf[..=tail.len()];
+        // 前提（本関数では検査できない）: `func` のシグネチャは
+        // `(a, b, out, int numel, int tail...)`（`tail.len()` 個の `int`）である。本関数は
+        // 非公開で、`func` は `self` が保持するコンパイル済みハンドルだけが渡る（呼び出し元は
+        // `launch_binary_resident`〈`tail = &[]`〉と `launch_relu_mask_select_resident`〈`tail` 3 個〉の
+        // 2 経路のみ）。起動ブロック自体は [`launch_three_buffer_resident`] へ移設した（#4364。
+        // `unsafe` ブロックを CE と共有し、新規の `unsafe` を増やさないため）。
+        launch_three_buffer_resident(&self.stream, func, a, b, out, [numel; 3], cfg, ints, &[])
     }
 
     /// [`Self::launch_binary_resident`] の単項版。
@@ -682,8 +671,9 @@ impl CudaElementwise {
         let cfg = elementwise_launch_config(numel as u32);
         let numel_i = numel as i32;
 
-        // SAFETY: `launch_binary_resident` と同一の根拠（`a.len()`／
-        // `out.len()` を `numel` と一致検証済み）。
+        // SAFETY: `a.len()`／`out.len()` を上で `numel` と一致検証済み（二項版の起動は
+        // `launch_three_buffer_resident` へ移設済みで、本関数は単項カーネル専用の独立した
+        // 起動ブロックを持つ）。
         unsafe {
             let mut builder = self.stream.launch_builder(func);
             a.push(&mut builder);
@@ -692,6 +682,76 @@ impl CudaElementwise {
         }
         Ok(())
     }
+}
+
+/// 3 本のデバイスバッファ `(a, b, out)` と `int` 引数列・`float` 引数列を取るカーネルの起動を
+/// 1 か所へ集約した共通プリミティブ（非公開。イシュー #4364 で
+/// `CudaElementwise::launch_binary_resident_with` の起動ブロックから移設。`unsafe` の総数は不変）。
+///
+/// 二項 elementwise（3 本とも同長）に加え、CrossEntropy（`logits [m*C]`・`targets [m]`・出力）のように
+/// 3 本の長さが異なるカーネルも通せるよう、期待長を `lens` で明示して受ける。呼び出し元は
+/// 本モジュールと子モジュール（`cross_entropy`）だけで、`pub(crate)` には広げない
+/// （カーネルのシグネチャ一致〈`(a, b, out, int.., float..)`〉は本関数では検査できないため、
+/// 到達範囲を増やさない）。
+///
+/// 引数列は `a, b, out, ints..., floats...` の順。各バッファの実長が `lens` と一致し、いずれも
+/// 0 でなく `i32::MAX` 以下であることを自身で検査する（SAFETY の前提を実装で担保）。
+#[allow(clippy::too_many_arguments)]
+fn launch_three_buffer_resident(
+    stream: &Arc<CudaStream>,
+    func: &CudaFunction,
+    a: &CudaArg<'_>,
+    b: &CudaArg<'_>,
+    out: &mut CudaArgMut<'_>,
+    lens: [usize; 3],
+    cfg: LaunchConfig,
+    ints: &[i32],
+    floats: &[f32],
+) -> Result<(), CudaError> {
+    let actual = [a.len(), b.len(), out.len()];
+    for (&got, &want) in actual.iter().zip(lens.iter()) {
+        validate_elementwise_len(got)?;
+        if got != want || want == 0 {
+            return Err(CudaError::InvalidElementwiseShape {
+                detail: format!(
+                    "three-buffer launch: buffer lengths {actual:?} must equal the expected \
+                     non-zero lengths {lens:?}"
+                ),
+            });
+        }
+    }
+
+    // SAFETY: 不変条件は寸法引数・バッファ長・起動構成の対応で、次のとおり満たされる。
+    // - 実長: `a`／`b`／`out` の実長が `lens`（非 0・`i32::MAX` 以下）と一致することを上で本関数自身が
+    //   検査している。呼び出し元は `lens` を検査済みの値から作る。elementwise 二項は 3 本とも `numel`。
+    //   CrossEntropy は `CrossEntropyPlan`（非公開フィールド・`revalidate` 済みで `m*c == numel`）から
+    //   `logits = [m*c]`・`targets = [m]` を作り、カーネルが `targets[s]`（`s < m`）と
+    //   `logits[s*c + j]`（`j < c`、行起点は `long long`）で読む範囲は、ちょうどこの 2 本の長さに収まる。
+    //   `ints = [m, c]` は同じ plan から `i32` へ checked 変換した値で、実長との食い違いは起こらない。
+    // - 起動構成: CE forward の共有配列 `row_loss[CE_BLOCK_DIM]` の長さと起動ブロック幅
+    //   （`block_dim.x = CE_BLOCK_DIM`）は同じ定数 `kernels_cross_entropy::CE_BLOCK_DIM` から導かれ
+    //   （カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return する）、チャンクの
+    //   スレッド添字は `row_loss` の範囲に収まる。backward は 1 スレッド 1 行で `grid = ceil(m / 256)`、
+    //   余剰スレッドは `sl >= m` で戻る。
+    // カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
+    // `kernels_cross_entropy.rs` 参照）で OOB を防ぐ。前提（本関数では検査できない）: `func` の
+    // シグネチャは `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` は
+    // スカラー値渡しでデバイスメモリの境界とは無関係。`CudaArg`／`CudaArgMut` は配置ごとの cudarc
+    // 型へ委譲するだけで、カーネル・起動 config は配置に依らず共有する。
+    unsafe {
+        let mut builder = stream.launch_builder(func);
+        a.push(&mut builder);
+        b.push(&mut builder);
+        out.push(&mut builder);
+        for i in ints {
+            builder.arg(i);
+        }
+        for f in floats {
+            builder.arg(f);
+        }
+        builder.launch(cfg)?;
+    }
+    Ok(())
 }
 
 /// N 引数起動ヘルパー（GPU `run_fused` の elementwise allowlist 融合

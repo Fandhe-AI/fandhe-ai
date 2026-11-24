@@ -442,6 +442,7 @@ mod kernels_layer_norm;
 mod kernels_linalg;
 mod kernels_paged_kv;
 // 分解系 3 カーネル（cholesky・QR・eigh。イシュー #2675・docs/backend-gpu-linalg-decision.md）
+mod kernels_cross_entropy;
 mod kernels_linalg_factor;
 mod kernels_log_softmax_backward;
 mod kernels_mma;
