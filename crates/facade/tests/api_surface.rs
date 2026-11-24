@@ -53534,6 +53534,65 @@ fn strip_raw_identifier_prefix(src: &str) -> String {
     out
 }
 
+/// `use` のパス木（`a::{b, c::*, d as e}`）を末端ごとの（セグメント列, 別名）へ平坦化する。
+/// 末端が glob のときセグメント列の最後が `*`。`self` は末端セグメントとして残る
+/// （`Permute::{self as P}` は（[.., Permute, self], Some(P)））。枝ごとに判定するための前処理。
+fn flatten_use_tree(toks: &[String], prefix: &[String]) -> Vec<(Vec<String>, Option<String>)> {
+    let mut parts: Vec<&[String]> = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (j, t) in toks.iter().enumerate() {
+        match t.as_str() {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            "," if depth == 0 => {
+                parts.push(&toks[start..j]);
+                start = j + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&toks[start..]);
+    let mut out = Vec::new();
+    for part in parts {
+        let mut segs = prefix.to_vec();
+        let mut alias = None;
+        let mut j = 0usize;
+        while j < part.len() {
+            match part[j].as_str() {
+                ":" => {}
+                "{" => {
+                    let mut d = 0i32;
+                    let mut close = part.len();
+                    for (m, t) in part.iter().enumerate().skip(j) {
+                        if t == "{" {
+                            d += 1;
+                        } else if t == "}" {
+                            d -= 1;
+                            if d == 0 {
+                                close = m;
+                                break;
+                            }
+                        }
+                    }
+                    out.extend(flatten_use_tree(&part[j + 1..close], &segs));
+                    segs.clear();
+                    break;
+                }
+                "as" => {
+                    alias = part.get(j + 1).cloned();
+                    break;
+                }
+                t => segs.push(t.to_string()),
+            }
+            j += 1;
+        }
+        if !segs.is_empty() {
+            out.push((segs, alias));
+        }
+    }
+    out
+}
+
 /// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
 /// がある場合に違反の説明を返す。小文字の `transpose`（`Option::transpose()` 等）は対象外。
 fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
@@ -53542,9 +53601,10 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
     let cleaned = strip_raw_identifier_prefix(&cleaned);
     let tokens = tokenize_including_punctuation(&cleaned);
     let mut offending: Vec<String> = Vec::new();
-    // 内部クレート経路の `use` が導入するモジュール別名（`use fandhe_ai_autodiff::nn as core_nn;`）。
-    // 後続の `pub use core_nn::*;` は `fandhe_ai_autodiff` を含まないため、別名を解決して glob を検出する。
-    let mut internal_aliases: Vec<String> = Vec::new();
+    // 内部クレート経路の `use` が導入するモジュール名（別名 `use fandhe_ai_autodiff::nn as core_nn;` と、
+    // 別名なしの `use fandhe_ai_autodiff::nn;`／`{nn, optim}` の末端名）。後続の `pub use nn::*;` は
+    // `fandhe_ai_autodiff` を含まないため、名前を解決して glob を検出する（別名の別名も順に伝播させる）。
+    let mut internal_aliases: Vec<String> = vec!["fandhe_ai_autodiff".to_string()];
     let mut k = 0usize;
     while k < tokens.len() {
         if tokens[k] == "use" {
@@ -53552,13 +53612,16 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
             while end < tokens.len() && tokens[end] != ";" {
                 end += 1;
             }
-            let stmt = &tokens[k + 1..end.min(tokens.len())];
-            if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
-                for (j, t) in stmt.iter().enumerate() {
-                    if t == "as"
-                        && let Some(a) = stmt.get(j + 1)
+            for (segs, alias) in flatten_use_tree(&tokens[k + 1..end.min(tokens.len())], &[]) {
+                if segs.iter().any(|t| internal_aliases.contains(t)) {
+                    if let Some(a) = alias {
+                        internal_aliases.push(a);
+                    } else if let Some(last) = segs
+                        .iter()
+                        .rev()
+                        .find(|t| t.as_str() != "self" && t.as_str() != "*")
                     {
-                        internal_aliases.push(a.clone());
+                        internal_aliases.push(last.clone());
                     }
                 }
             }
@@ -53580,11 +53643,12 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
                     offending.push(format!("pub use が `{ident}` を含む"));
                 }
             }
-            if path_tokens
-                .iter()
-                .any(|t| t == "fandhe_ai_autodiff" || internal_aliases.contains(t))
-                && path_tokens.iter().any(|t| t == "*")
-            {
+            // glob は枝ごとに判定する（`{fandhe_ai_autodiff::nn::LinearVars, crate::other::*}` の
+            // 別々の枝は違反にしない）。
+            if flatten_use_tree(path_tokens, &[]).iter().any(|(segs, _)| {
+                segs.last().map(String::as_str) == Some("*")
+                    && segs.iter().any(|t| internal_aliases.contains(t))
+            }) {
                 offending.push("内部クレートの glob 再エクスポート".to_string());
             }
             i = (end + 1).min(tokens.len());
@@ -53600,10 +53664,10 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
             }
             let stmt = &tokens[i + 1..end.min(tokens.len())];
             let has_layer = stmt.iter().any(|t| t == "Permute" || t == "Transpose");
-            // `use` は項目ごとに判定する。`as` の直前が層名のときだけ別名付けとみなし、
-            // 同じ文内の無関係な別名（`{Permute, Linear as CoreLinear}`）は誤検知しない。
-            let layer_aliased = stmt.iter().enumerate().any(|(j, t)| {
-                t == "as" && j > 0 && (stmt[j - 1] == "Permute" || stmt[j - 1] == "Transpose")
+            // `use` は枝ごとに判定する。層名を含む枝が別名付き（`Permute as P`・`Permute::{self as P}`）の
+            // ときだけ違反とし、同じ文内の無関係な別名（`{Permute, Linear as CoreLinear}`）は誤検知しない。
+            let layer_aliased = flatten_use_tree(stmt, &[]).iter().any(|(segs, alias)| {
+                alias.is_some() && segs.iter().any(|t| t == "Permute" || t == "Transpose")
             });
             if tokens[i] == "use" && layer_aliased {
                 offending.push("use が Permute／Transpose へ別名を付けている".to_string());
@@ -53672,6 +53736,10 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "pub type Alias = fandhe_ai_autodiff::nn::Permute;",
         "use fandhe_ai_autodiff::nn as core_nn;\npub use core_nn::*;",
         "use fandhe_ai_autodiff as ad;\npub use self::ad::nn::*;",
+        "use fandhe_ai_autodiff::nn;\npub use nn::*;",
+        "use fandhe_ai_autodiff::{nn, optim};\npub use optim::*;",
+        "pub use {fandhe_ai_autodiff::nn::LinearVars, fandhe_ai_autodiff::optim::*};",
+        "use fandhe_ai_autodiff::nn::Permute::{self as P};\npub use P as Q;",
     ] {
         assert!(
             !scan_axis_swap_layer_reexports_and_declarations(bad).is_empty(),
@@ -53683,6 +53751,8 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "use fandhe_ai_autodiff::nn::{Permute, Linear as CoreLinear};",
         "fn f(o: Option<Result<u8, ()>>) { let _ = o.transpose(); }",
         "pub fn add_permute() {}",
+        "pub use {fandhe_ai_autodiff::nn::LinearVars, crate::other::*};",
+        "use fandhe_ai_autodiff::nn;\npub use crate::other::*;",
     ] {
         assert!(
             scan_axis_swap_layer_reexports_and_declarations(ok).is_empty(),

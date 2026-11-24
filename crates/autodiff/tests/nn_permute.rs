@@ -111,6 +111,7 @@ fn forward_matches_naive_for_rank_2_to_5_and_asymmetric_perms() {
             "{shape:?} {perm:?}"
         );
         let via_host = Module::forward_host(&layer, &*ops, &input).unwrap();
+        assert_eq!(via_host.shape(), out_shape.as_slice(), "{shape:?} {perm:?}");
         assert_eq!(
             bits(&dense(&via_host)),
             bits(&expected),
@@ -297,4 +298,26 @@ fn upstream_non_contiguous_grad_propagates_through_transpose() {
     for (a, b) in got.iter().zip(&expected) {
         assert!((a - b).abs() < 1e-6, "{a} vs {b}");
     }
+}
+
+#[test]
+fn chained_permutes_pass_non_contiguous_upstream_grad_to_previous_layer() {
+    // 2 段目の VJP が作る非 contiguous view を 1 段目へ渡し、入力勾配を参照値と比較する。
+    let shape = [2usize, 3, 4, 5];
+    let tape = Tape::new_with_ops(common::naive_ops());
+    let x = tape.var(&t(seq(&shape), &shape));
+    let y1 = Permute::new(vec![0, 2, 3, 1]).unwrap().forward(&x).unwrap();
+    let y2 = Transpose::new(1, 2).unwrap().forward(&y1).unwrap();
+    // y2 の shape は [2, 5, 4, 3]。合成順列 c[k] = p1[p2[k]] = [0, 3, 2, 1]。
+    let out_shape = [2usize, 5, 4, 3];
+    assert_eq!(y2.to_tensor().shape(), &out_shape);
+    let gd: Vec<f32> = (0..120).map(|v| v as f32 * 0.25 + 1.0).collect();
+    let g = tape.var_no_grad(&t(gd.clone(), &out_shape));
+    let loss = y2.mul(&g).unwrap().sum(None).unwrap();
+    let grads = tape.backward(&loss).unwrap();
+    let dx = grads.get(&x).unwrap().expect("x へ到達する");
+    let (expected, exp_shape) = naive_permute(&gd, &out_shape, &[0, 3, 2, 1]);
+    assert_eq!(exp_shape, shape);
+    assert_eq!(dx.shape(), &shape);
+    assert_eq!(bits(&dense(dx)), bits(&expected));
 }
