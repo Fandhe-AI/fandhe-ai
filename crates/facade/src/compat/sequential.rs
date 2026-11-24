@@ -2720,7 +2720,8 @@ impl Sequential {
     /// `AutodiffError::InvalidArgument`。入力は `NCL`（rank 3）。
     ///
     /// `[B, T, D]` の系列方向の平均は本層ではなく [`Sequential::add_mean`]
-    /// （`add_mean(1, false)`）を使う（本層は channels-first の空間軸〈rank 3 は L、rank 4 は H・W〉を縮約する）。
+    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` の L 軸だけを縮約する。rank 4 は
+    /// `RankMismatch` で拒否される）。
     pub fn add_adaptive_avg_pool1d(mut self, output_size: usize) -> Result<Self, AutodiffError> {
         let layer = AdaptiveAvgPool1d::new(output_size)?;
         self.inner.push(Box::new(layer));
@@ -2900,7 +2901,8 @@ impl Sequential {
     /// 学習・常駐・保存経路の扱いは [`Sequential::add_adaptive_max_pool2d`] と同じ。
     ///
     /// `[B, T, D]` の系列方向の平均は本層ではなく [`Sequential::add_mean`]
-    /// （`add_mean(1, false)`）を使う（本層は channels-first の空間軸〈rank 3 は L、rank 4 は H・W〉を縮約する）。
+    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` の L 軸だけを縮約する。rank 4 は
+    /// `RankMismatch` で拒否される）。
     ///
     /// ```
     /// use fandhe_ai::compat::Sequential;

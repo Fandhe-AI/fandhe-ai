@@ -53532,24 +53532,80 @@ fn use_tree_has_scoped_glob(body: &str) -> bool {
     false
 }
 
-/// 正規化済み（`:` の前後を空白で区切った）`pub use` 文 `body` が `fandhe_ai_autodiff`
-/// を含み、かつ `names` のいずれかの識別子を **use ツリーの葉**（直後が `::` でない位置。
-/// `as` 別名・`{nn, ..}` 内の列挙を含む）として再公開しているかを返す。親モジュール
-/// 経由（`pub use fandhe_ai_autodiff::nn as layers;`）で `layers::Mean` へ到達する迂回を
-/// 検出するための補助（`pub use fandhe_ai_autodiff::nn::Linear;` のように `nn` の後に
-/// `::` が続く形は葉ではないため対象外）。
+/// 正規化済み `pub use` 文 `body` の use ツリーを枝ごとにたどり、各葉の完全パス（祖先
+/// パス + 葉。`as` 別名は捨てる）のうち、`fandhe_ai_autodiff` を含み、かつ末尾（葉。
+/// `self` は親モジュール自身を指すため 1 つ戻す）が `names` のいずれかであるものがあれば
+/// true を返す。`pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
+/// `nn::{self as layers}` のように親モジュールを再公開して `layers::Mean` へ到達する迂回を
+/// 検出するための補助。別の枝の `crate::nn as layers` は `fandhe_ai_autodiff` を経由しない
+/// ため対象外（Codex P2・Bugbot Low・PR #4456）。
 fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
-    if !line_contains_identifier(body, "fandhe_ai_autodiff") {
-        return false;
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in body.chars() {
+        if c.is_whitespace() || matches!(c, '{' | '}' | ',' | '*' | ':') {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+            if !c.is_whitespace() {
+                toks.push(c.to_string());
+            }
+        } else {
+            cur.push(c);
+        }
     }
-    let tokens: Vec<&str> = body
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == '}')
-        .filter(|t| !t.is_empty())
-        .collect();
-    tokens
-        .iter()
-        .enumerate()
-        .any(|(i, t)| names.contains(t) && tokens.get(i + 1).copied() != Some(":"))
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut i = 0;
+    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
+        i += 1;
+    }
+    let is_hit = |full: &[String]| -> bool {
+        let mut p: Vec<&String> = full.iter().collect();
+        if p.last().map(|s| s.as_str()) == Some("self") {
+            p.pop();
+        }
+        p.iter().any(|s| s.as_str() == "fandhe_ai_autodiff")
+            && p.last().is_some_and(|s| names.contains(&s.as_str()))
+    };
+    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+    let mut path: Vec<String> = Vec::new();
+    let mut j = i;
+    while j < toks.len() {
+        let t = toks[j].as_str();
+        match t {
+            ":" | "*" => {}
+            "{" => {
+                let mut anc = stack.last().cloned().unwrap_or_default();
+                anc.extend(std::mem::take(&mut path));
+                stack.push(anc);
+            }
+            "}" | "," => {
+                if !path.is_empty() {
+                    let mut full = stack.last().cloned().unwrap_or_default();
+                    full.extend(std::mem::take(&mut path));
+                    if is_hit(&full) {
+                        return true;
+                    }
+                }
+                if t == "}" && stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            "as" => j += 1, // 別名識別子は葉ではない
+            other => path.push(other.to_string()),
+        }
+        j += 1;
+    }
+    if !path.is_empty() {
+        let mut full = stack.last().cloned().unwrap_or_default();
+        full.extend(path);
+        if is_hit(&full) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
@@ -53558,7 +53614,8 @@ fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
 /// 返す。①`pub use` 文（`pub(crate)` 等の制限付きは対象外）が識別子 `Mean`／`reduce_mean`
 /// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）、または
 /// 親モジュール `nn`／クレート `fandhe_ai_autodiff` 自体の葉再公開（別名付きを含む）を含む、
-/// ③`struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言、④`pub mod reduce_mean`。
+/// ③`pub` な `struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言（非公開と
+/// `pub(crate)` 等の制限付きは対象外）、④`pub mod reduce_mean`。
 /// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
 /// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
 /// 誤検出しない）。
@@ -53594,8 +53651,17 @@ fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
     let tokens = tokenize_including_punctuation(&cleaned);
     for (i, t) in tokens.iter().enumerate() {
         let next = tokens.get(i + 1).map(String::as_str);
+        // 外部へ公開される宣言（直前が `pub`。`unsafe`／`auto` 修飾子は読み飛ばす）だけを
+        // 対象にする。`pub(crate)`・`pub(super)` は直前が `)` になり、非公開宣言は `pub`
+        // が無いため、いずれも対象外（Codex P2・PR #4456）。
+        let mut k = i;
+        while k > 0 && matches!(tokens[k - 1].as_str(), "unsafe" | "auto") {
+            k -= 1;
+        }
+        let is_pub = k > 0 && tokens[k - 1] == "pub";
         if matches!(t.as_str(), "struct" | "enum" | "type" | "trait" | "union")
             && next == Some("Mean")
+            && is_pub
         {
             hits.push(format!("{t} Mean"));
         }
@@ -53638,6 +53704,10 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
         "pub use fandhe_ai_autodiff::nn as layers;",
         "pub use fandhe_ai_autodiff::nn;",
         "pub use fandhe_ai_autodiff::{nn, Tensor};",
+        "pub use fandhe_ai_autodiff::nn::{self, Linear};",
+        "pub use fandhe_ai_autodiff::nn::{Linear, self as layers};",
+        "pub use fandhe_ai_autodiff::nn::{self as layers};",
+        "pub unsafe trait Mean {}",
         "pub use fandhe_ai_autodiff as ad;",
         "pub use crate::nn::*;",
         "pub struct Mean;",
@@ -53661,6 +53731,11 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
         "const S: &str = \"pub use fandhe_ai_autodiff::nn::Mean;\";",
         "pub use fandhe_ai_autodiff::nn::Linear;",
         "pub use crate::{nn::loss::Reduction, data::*};",
+        "pub use {fandhe_ai_autodiff::Var, crate::nn as layers};",
+        "struct Mean;",
+        "pub(crate) type Mean = u8;",
+        "pub(super) struct Mean;",
+        "enum Mean { A }",
         "pub fn add_mean(mut self) {}",
     ] {
         assert!(
