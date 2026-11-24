@@ -500,7 +500,7 @@ fn cpu_store_reusable_after_stale_handle_rejection() {
     assert!(h3.read(&mut store).unwrap().is_finite());
 }
 #[cfg(target_os = "macos")]
-pub(crate) mod metal {
+pub(super) mod metal {
     use super::*;
     use fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot;
     use std::sync::Mutex;
@@ -509,7 +509,7 @@ pub(crate) mod metal {
     /// 他の Metal 実機テスト（`train_step_chain_ce_metal_tests_4365`）も同じ lock を共有する。
     static METAL_LOCK: Mutex<()> = Mutex::new(());
 
-    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(in crate::compat::sequential) fn lock() -> std::sync::MutexGuard<'static, ()> {
         METAL_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -649,14 +649,14 @@ pub(crate) mod metal {
 /// CUDA 実機（GB10）。部品の `_into_tracked` 版が再利用バッファへ書く経路（2 step 目以降）が、
 /// 確保版と同じ bit を出す（Tape 経路と一致する）ことを確かめる（イシュー #3252）。
 #[cfg(unix)]
-mod cuda {
+pub(super) mod cuda {
     use super::*;
     use std::sync::Mutex;
 
     /// CUDA コンテキストはプロセス共有のため、テストを直列化する。
     static CUDA_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(in crate::compat::sequential) fn lock() -> std::sync::MutexGuard<'static, ()> {
         CUDA_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 

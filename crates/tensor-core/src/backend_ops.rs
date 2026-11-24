@@ -4601,10 +4601,31 @@ pub trait BackendOps {
     ///
     /// # 境界検査（REQ-8・OWASP A03）
     /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
-    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略せず、失敗を
-    /// トークンへ登録する。Metal（#4365）は `_tracked` 自体は encode のみで `Ok` を返し、不正 target は
-    /// カーネルが書くステータスを同期完了時に読んで当該トークンだけへ `InvalidArgument` を登録する
-    /// （出力は NaN。`docs/backend-metal-command-batching-design.md` §7.8）。
+    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略しない（REQ-8）。
+    ///
+    /// # 失敗の通知（契約。緩めた条項は所有者承認 2026-11-24）
+    /// 旧契約「GPU 実装は失敗をトークンへ登録する」を、バックエンドごとに次へ改める。
+    /// - **Metal**: `_tracked` 自体は encode のみで `Ok` を返し、カーネルが検出した不正ラベルは
+    ///   同期完了時にステータスを読んで当該 `token` だけへ登録する（出力は NaN。#4365・
+    ///   `docs/backend-metal-command-batching-design.md` §7.8）。
+    /// - **CUDA**: `token` を使わない（`docs/train-step-resident-parts-design.md` §5 のストリーム順序契約）。
+    ///   通常経路の不正ラベルは、ホスト検証（`upload_class_targets`）とチェーンの事前検証
+    ///   （C = 最終層の幅）が GPU 実行の前に止める。カーネル内の手動境界チェックは多層防御として
+    ///   省略せず、違反時は範囲外アクセスをせず、forward は loss を、backward は該当行の全要素を NaN にする。
+    ///   このため**内部フックを直接呼んだ場合の不正ラベルは型付きエラーで通知されない**。
+    /// - CPU は上記のとおり書き込み前に `InvalidArgument`。
+    ///
+    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>。
+    ///
+    /// # backward の `scale`（契約。緩めた条項は所有者承認 2026-11-24）
+    /// backward の `scale` は有限であること。**backward を実装するバックエンド**は、非有限（NaN・±inf）に
+    /// 対して出力への書き込み・encode の前に [`BackendError::InvalidArgument`] を返す（旧契約は非有限も
+    /// 受け付けていた）。実装しないバックエンド（既定実装を継承する ROCm など）は `scale` を見ずに既定の
+    /// [`BackendError::Unsupported`] を返す（`_into` 版だけ未実装のバックエンドの `_into` 入口も同じ。
+    /// 呼び出し元は確保版へ移り、そこで検証される）。検証順序は
+    /// 既存の検査（デバイス・形状・空形状の `Unsupported`・target 値・出力形状）のあとで、書き込みの前。
+    /// チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
+    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>。
     ///
     /// # 空形状
     /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
@@ -4630,7 +4651,8 @@ pub trait BackendOps {
     /// CrossEntropy（mean）backward `dLogits = (softmax(logits) − onehot(t)) · scale` を
     /// デバイス入出力で行う（#4363）。出力は `logits.shape()`。`scale` はホストで
     /// `cross_entropy_loss_scale(1.0, m, Mean)`（= `1.0 / m`）を計算した値。入力契約・境界検査・既定実装は
-    /// [`Self::cross_entropy_loss_device_tracked`] と同じ。`dTargets` は作らない（整数ラベルは微分対象外）。
+    /// [`Self::cross_entropy_loss_device_tracked`] と同じ（失敗の通知・`scale` の有限性の契約を含む）。
+    /// `dTargets` は作らない（整数ラベルは微分対象外）。
     fn cross_entropy_loss_backward_device_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
@@ -4646,9 +4668,11 @@ pub trait BackendOps {
     }
 
     /// [`Self::cross_entropy_loss_device_tracked`] と同じ計算を既存のスカラー出力 `out`
-    /// （shape `[]`・numel 1）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`]
-    /// と同じだが、空形状は確保版へ委ねず両入口とも対象外の `Unsupported`。
-    /// [`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    /// （shape `[]`・numel 1）へ書く版（#4363）。境界検査・失敗の通知・空形状の契約は
+    /// [`Self::cross_entropy_loss_device_tracked`] の各節がそのまま適用される（空形状は確保版へ委ねず、
+    /// 両入口とも対象外の `Unsupported`）。[`Self::mse_loss_device_into_tracked`] と共通なのは、出力
+    /// バッファの条件（同一デバイス・現行世代・numel 1・全要素の上書き）と、既定の `Unsupported` を
+    /// 「その部品は確保版を使う」合図とする既定動作だけ。
     fn cross_entropy_loss_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
@@ -4662,8 +4686,10 @@ pub trait BackendOps {
     }
 
     /// [`Self::cross_entropy_loss_backward_device_tracked`] と同じ計算を既存の出力 `out`
-    /// （`logits` と同じ shape）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`] と同じだが、
-    /// 空形状は確保版へ委ねず両入口とも対象外。[`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    /// （`logits` と同じ shape）へ書く版（#4363）。境界検査・失敗の通知・有限 `scale`・空形状の契約は
+    /// [`Self::cross_entropy_loss_device_tracked`] の各節がそのまま適用される（空形状は確保版へ委ねず、
+    /// 両入口とも対象外の `Unsupported`）。[`Self::mse_loss_backward_device_into_tracked`] と共通なのは、出力
+    /// バッファの条件（同一デバイス・現行世代・`logits` と同じ shape・全要素の上書き）と既定動作だけ。
     fn cross_entropy_loss_backward_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
