@@ -4616,8 +4616,11 @@ pub trait BackendOps {
     /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>。
     ///
     /// # backward の `scale`（契約。緩めた条項は所有者承認 2026-11-24）
-    /// backward の `scale` は有限であること。非有限（NaN・±inf）は、どの実装も出力への書き込み・encode の
-    /// 前に [`BackendError::InvalidArgument`] を返す（旧契約は非有限も受け付けていた）。検証順序は
+    /// backward の `scale` は有限であること。**backward を実装するバックエンド**は、非有限（NaN・±inf）に
+    /// 対して出力への書き込み・encode の前に [`BackendError::InvalidArgument`] を返す（旧契約は非有限も
+    /// 受け付けていた）。実装しないバックエンド（既定実装を継承する ROCm など）は `scale` を見ずに既定の
+    /// [`BackendError::Unsupported`] を返す（`_into` 版だけ未実装のバックエンドの `_into` 入口も同じ。
+    /// 呼び出し元は確保版へ移り、そこで検証される）。検証順序は
     /// 既存の検査（デバイス・形状・空形状の `Unsupported`・target 値・出力形状）のあとで、書き込みの前。
     /// チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
     /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>。
@@ -4663,9 +4666,11 @@ pub trait BackendOps {
     }
 
     /// [`Self::cross_entropy_loss_device_tracked`] と同じ計算を既存のスカラー出力 `out`
-    /// （shape `[]`・numel 1）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`]
-    /// と同じだが、空形状は確保版へ委ねず両入口とも対象外の `Unsupported`。
-    /// [`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    /// （shape `[]`・numel 1）へ書く版（#4363）。境界検査・失敗の通知・空形状の契約は
+    /// [`Self::cross_entropy_loss_device_tracked`] の各節がそのまま適用される（空形状は確保版へ委ねず、
+    /// 両入口とも対象外の `Unsupported`）。[`Self::mse_loss_device_into_tracked`] と共通なのは、出力
+    /// バッファの条件（同一デバイス・現行世代・numel 1・全要素の上書き）と、既定の `Unsupported` を
+    /// 「その部品は確保版を使う」合図とする既定動作だけ。
     fn cross_entropy_loss_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
@@ -4679,8 +4684,10 @@ pub trait BackendOps {
     }
 
     /// [`Self::cross_entropy_loss_backward_device_tracked`] と同じ計算を既存の出力 `out`
-    /// （`logits` と同じ shape）へ書く版（#4363。契約・既定動作は [`Self::mse_loss_device_into_tracked`] と同じだが、
-    /// 空形状は確保版へ委ねず両入口とも対象外。[`Self::cross_entropy_loss_device_tracked`] の「空形状」節）。
+    /// （`logits` と同じ shape）へ書く版（#4363）。境界検査・失敗の通知・有限 `scale`・空形状の契約は
+    /// [`Self::cross_entropy_loss_device_tracked`] の各節がそのまま適用される（空形状は確保版へ委ねず、
+    /// 両入口とも対象外の `Unsupported`）。[`Self::mse_loss_backward_device_into_tracked`] と共通なのは、出力
+    /// バッファの条件（同一デバイス・現行世代・`logits` と同じ shape・全要素の上書き）と既定動作だけ。
     fn cross_entropy_loss_backward_device_into_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
