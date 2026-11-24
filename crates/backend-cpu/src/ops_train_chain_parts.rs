@@ -652,6 +652,16 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, logits.shape())?;
     }
+    // 非有限（NaN・±inf）の `scale` は書き込みの前に拒否する（契約: 所有者承認 2026-11-24・
+    // #4365 コメント 7125569393。チェーンが渡す `1/m`（m >= 1）は常に有限で通常経路は不変）。
+    // 検証順序は「デバイス・rank・target 形状・空形状（Unsupported）・要素数・target 値・出力形状」の
+    // あとの最後に置く: 既存の `Err` の優先順位（とそれを固定する既存テスト）を一切変えず、
+    // `scale` 起因の拒否だけが追加の入口になる。出力へは 1 要素も書かない（`run` より前）。
+    if !scale.is_finite() {
+        return Err(invalid(format!(
+            "{ctx}: scale must be finite (got {scale})"
+        )));
+    }
     let numel = x.len(); // `ce_inputs` が `[m, C]` の積で切り出した長さ（検査済み）
     let run = |dst: &mut [f32]| -> Result<(), BackendError> {
         for (s, &t) in t_raw.iter().enumerate() {
@@ -796,6 +806,40 @@ mod ce_tests_4363 {
             .unwrap()
             .unwrap();
         assert_eq!(host(&bo), host(&ab));
+    }
+
+    /// 非有限 `scale`（NaN・±inf）は確保版・`_into` 版とも `InvalidArgument` で拒否し、`_into` の出力は不変。
+    /// 有限の極端な値（f32::MAX・最小の非正規化数・±0.0・負値）は従来どおり計算する（契約 #4365）。
+    #[test]
+    fn non_finite_scale_is_rejected_and_finite_extremes_compute() {
+        let (x, t) = sample();
+        let lg = upload(x, &[3, 4]);
+        let tg = upload(t.iter().map(|&v| v as f32).collect(), &[3]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let r = cross_entropy_loss_backward_device_core(&lg, &tg, bad, None);
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
+            let mut o = upload(vec![7.0; 12], &[3, 4]);
+            let r = cross_entropy_loss_backward_device_core(&lg, &tg, bad, Some(&mut o));
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
+            assert_eq!(host(&o), vec![7.0; 12]);
+        }
+        for ok in [f32::MAX, f32::from_bits(1), 0.0, -0.0, -0.5, -f32::MAX] {
+            let a = cross_entropy_loss_backward_device_core(&lg, &tg, ok, None)
+                .unwrap()
+                .unwrap();
+            let mut o = upload(vec![7.0; 12], &[3, 4]);
+            cross_entropy_loss_backward_device_core(&lg, &tg, ok, Some(&mut o)).unwrap();
+            let (a, b) = (host(&a), host(&o));
+            assert_eq!(a.len(), 12);
+            for (u, v) in a.iter().zip(&b) {
+                assert_eq!(u.to_bits(), v.to_bits(), "{ok}");
+            }
+        }
+        // 既存の `Err` の優先順位: 空形状の Unsupported は非有限 scale より先。
+        let empty = upload(vec![], &[0, 4]);
+        let te = upload(vec![], &[0]);
+        let r = cross_entropy_loss_backward_device_core(&empty, &te, f32::NAN, None);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
     }
 
     #[test]
