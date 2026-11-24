@@ -254,36 +254,103 @@ fn large_finite_scale_keeps_denormal_intermediates() {
     }
 }
 
-/// 非有限 `scale`（±inf）では、CPU は `exp(x - mx)` が f32 のゼロへ丸まる非目標要素に
-/// `0 * inf = NaN` を出し、丸まらない要素は ±inf になる。Metal の退避経路も同じ分類を再現する
-/// （logits [0, -110]・target 0 が指摘の反例。tolerance は緩めない）。
+/// 非有限 `scale`（NaN・±inf）は encode の前に `InvalidArgument` で拒否する（契約: 所有者承認 2026-11-24。
+/// #4365 コメント 7125569393）。CPU 部品と同じ型付きエラーで、token は立たず、バッチへ何も積まない
+/// （wait・encode・dispatch の診断カウンタが不変）。検査順序は既存の検査のあと:
+/// 空形状は `Unsupported`、rank 不一致は `ShapeMismatch`、device 違いは `DeviceMismatch` が先。
+/// 不正 target と非有限 scale の同居は（target はカーネル内でしか検査できないため）scale の拒否が先に返る。
+/// `_into_tracked` は既定の `Unsupported`（`scale` を見ない。確保版へ移った呼び出し元が検証される）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-fn non_finite_scale_matches_cpu_underflow_rounding() {
+fn non_finite_scale_is_rejected_before_encode() {
     let _g = serialize();
-    for scale in [f32::INFINITY, f32::NEG_INFINITY] {
-        assert_batch_matches_cpu("inf-scale-underflow", &[0.0, -110.0], &[0.0], 1, 2, scale);
-        assert_batch_matches_cpu("inf-scale-denormal", &[0.0, -90.0], &[0.0], 1, 2, scale);
-        assert_batch_matches_cpu(
-            "inf-scale-mixed",
-            &[0.0, -110.0, -90.0, -1.0, -150.0],
-            &[3.0],
-            1,
-            5,
-            scale,
+    let ops = MetalBackendOps::new();
+    let cpu = CpuBackendOps::new();
+    let (m, c) = (3usize, 4usize);
+    let x = logits_pattern(m * c, 1, Kind::Finite);
+    let t = targets_for(m, c, 1);
+    let (xd, td) = (upload(&ops, &x, &[m, c]), upload(&ops, &t, &[m]));
+    let (xd_c, td_c) = (upload(&cpu, &x, &[m, c]), upload(&cpu, &t, &[m]));
+    ops.synchronize_device().expect("synchronize_device");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let token = DispatchFailureCell::new();
+        let before = __diagnostic_batch_counters_snapshot().unwrap();
+        let r = ops.cross_entropy_loss_backward_device_tracked(&xd, &td, bad, &token);
+        assert!(
+            matches!(r, Err(BackendError::InvalidArgument(_))),
+            "scale={bad}: {:?}",
+            r.as_ref().err()
         );
-        // exp(x) の f32 丸め（最小非正規化数 2^-149）と `e / sum` の二段丸めで 0 になる境界
-        // （logits [0, 0, -103]・target 0 が指摘の反例。CPU は NaN、シフト後の商だけ見ると +inf になる）。
-        for x in [-100.0f32, -102.0, -103.0, -104.0, -105.0] {
-            assert_batch_matches_cpu(
-                "inf-scale-double-round",
-                &[0.0, 0.0, x],
-                &[0.0],
-                1,
-                3,
-                scale,
-            );
-        }
+        assert_eq!(
+            before,
+            __diagnostic_batch_counters_snapshot().unwrap(),
+            "scale={bad}: 拒否は encode・dispatch・wait を作らない"
+        );
+        assert!(
+            sync_and_take(&ops, &token).is_none(),
+            "scale={bad}: token は立たない"
+        );
+        // CPU 部品と同じ種別で拒否される。
+        let rc = cpu.cross_entropy_loss_backward_device_tracked(&xd_c, &td_c, bad, &token);
+        assert!(
+            matches!(rc, Err(BackendError::InvalidArgument(_))),
+            "cpu scale={bad}"
+        );
+
+        // 不正 target と非有限 scale の同居: scale の拒否が先（encode されず token も立たない）。
+        let td_bad = upload(&ops, &[0.0, 99.0, 1.0], &[m]);
+        let r = ops.cross_entropy_loss_backward_device_tracked(&xd, &td_bad, bad, &token);
+        assert!(
+            matches!(r, Err(BackendError::InvalidArgument(_))),
+            "bad target + scale={bad}"
+        );
+        assert!(
+            sync_and_take(&ops, &token).is_none(),
+            "bad target + scale={bad}: token"
+        );
+
+        // 既存の検査が先: 空形状は Unsupported、rank 違いは ShapeMismatch。
+        let (xe, te) = (upload(&ops, &[], &[0, c]), upload(&ops, &[], &[0]));
+        let r = ops.cross_entropy_loss_backward_device_tracked(&xe, &te, bad, &token);
+        assert!(
+            matches!(r, Err(BackendError::Unsupported(_))),
+            "empty + scale={bad}"
+        );
+        let x1 = upload(&ops, &x[..c], &[c]);
+        let r = ops.cross_entropy_loss_backward_device_tracked(&x1, &td, bad, &token);
+        assert!(
+            matches!(r, Err(BackendError::ShapeMismatch(_))),
+            "rank + scale={bad}"
+        );
+        // device 違い（CPU バッファ）は DeviceMismatch が先。
+        let r = ops.cross_entropy_loss_backward_device_tracked(&xd_c, &td_c, bad, &token);
+        assert!(
+            matches!(r, Err(BackendError::DeviceMismatch)),
+            "device + scale={bad}"
+        );
+
+        // `_into_tracked` は scale を見ず既定の Unsupported（NaN でも同じ）。
+        let mut out = upload(&ops, &vec![7.0; m * c], &[m, c]);
+        let r =
+            ops.cross_entropy_loss_backward_device_into_tracked(&xd, &td, bad, &mut out, &token);
+        assert!(
+            matches!(r, Err(BackendError::Unsupported(_))),
+            "into + scale={bad}"
+        );
+        assert_eq!(
+            download(&ops, &out),
+            vec![7.0; m * c],
+            "into は出力を触らない"
+        );
+    }
+    // 有限の極端な値は拒否されず計算される。
+    for ok in [f32::MAX, -f32::MAX, f32::from_bits(1), 0.0, -0.5] {
+        let token = DispatchFailureCell::new();
+        let out = ops
+            .cross_entropy_loss_backward_device_tracked(&xd, &td, ok, &token)
+            .unwrap_or_else(|e| panic!("scale={ok}: {e:?}"));
+        assert_eq!(download(&ops, &out).len(), m * c);
+        assert!(sync_and_take(&ops, &token).is_none(), "scale={ok}");
     }
 }
 

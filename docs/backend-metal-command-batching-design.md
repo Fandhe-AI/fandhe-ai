@@ -1362,6 +1362,7 @@ steady-state 1 step で encode／command_buffer／wait = **11／7／7**（机上
 - 既存の `encode` はシグネチャ・挙動とも不変（共有本体 `encode_inner` へ委譲するだけ）。`unsafe impl Send for Batch` の SAFETY コメントへ
   `status_checks` も同じ `Mutex` 下でのみ触る旨を追記した（監査対象）。新規 `unsafe` ブロックは無い。
 - 利用者: `crates/backend-metal/src/cross_entropy.rs`（`ce_row_loss_f32`・`ce_backward_f32`）。
+- 非有限 `scale`（backward）との関係: `scale` はホスト入口（`cross_entropy_model::require_finite_scale`）が encode の前に `InvalidArgument` で拒否する（所有者承認 2026-11-24。<https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>）。target 値はカーネル内でしか検査できないため、不正 target と非有限 `scale` が同居する呼び出しでは `scale` の拒否が先に返り、encode されず `status` 通知も起きない。カーネルは非有限 `scale` 用の分岐を持たない（届いた場合の保証はメモリ安全のみ）。
 
 ## 8. 実装記録（#1099。§4.2・§4.4・§4.5・§3.4・§3.5 の追記）
 

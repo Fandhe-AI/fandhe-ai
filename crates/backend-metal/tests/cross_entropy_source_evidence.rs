@@ -156,3 +156,22 @@ fn ce_invalid_rows_are_filled_with_nan() {
     assert!(SRC.contains("row_loss[s] = ce_nan();"));
     assert!(SRC.contains("dlogits[base + (ulong)j] = ce_nan();"));
 }
+
+/// 非有限 `scale` は host 入口が拒否する契約（所有者承認 2026-11-24）のため、カーネルは非有限 `scale` 用の
+/// 再現分岐（`isfinite`・二段丸めの `rint`）を持たない。有限 `scale` の退避経路の定数は
+/// `cross_entropy_model.rs` の数式モデル（`SHIFT_LN2_64`・`POW2_M64`）と同じ値であること。
+#[test]
+fn ce_backward_has_no_non_finite_scale_branches_and_keeps_escape_constants() {
+    let body = kernel_body("ce_backward_f32");
+    for banned in ["isfinite(", "isnan(", "isinf(", "rint(", "pow2_p85"] {
+        assert!(
+            !body.contains(banned),
+            "ce_backward_f32 に `{banned}` が残っている（非有限 scale の再現分岐は削除済みの契約）"
+        );
+    }
+    assert!(body.contains("float shift_ln2_64 = 44.361419555836500f;"));
+    assert!(body.contains("as_type<float>(0x1F800000u)"));
+    assert!(body.contains("(q * scale) * pow2_m64"));
+    assert!(body.contains("xj < -80.0f"));
+    assert!(body.contains("sum * 1.0e-30f"));
+}

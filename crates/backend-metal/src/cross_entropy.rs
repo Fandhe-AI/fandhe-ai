@@ -21,7 +21,8 @@
 //! 形状・要素数の検査（rank・targets shape・空形状・`m*C <= i32::MAX`）は呼び出し側が
 //! [`crate::cross_entropy_model::plan_cross_entropy`] で済ませ、本モジュールは検査済みプランの
 //! 不変条件の再検証とバッファ実長の検査（fail-closed）を encode 前に行う。カーネル側の手動境界
-//! チェックも維持する（REQ-8）。
+//! チェックも維持する（REQ-8）。backward の `scale` は有限であることが前提で、非有限は
+//! `ops.rs` が [`crate::cross_entropy_model::require_finite_scale`] で encode の前に拒否する。
 //!
 //! 引数の結線は既存の安全ヘルパ（`encoder_args`）だけを使い、新規 `unsafe` を持たない。
 
@@ -55,14 +56,27 @@ fn invalid(detail: String) -> MetalError {
     MetalError::InvalidElementwiseShape { detail }
 }
 
+/// 1 回の起動で一緒に検証・結線する 3 つのバッファ参照（`logits`・`targets`・出力）。
+/// forward（出力 = loss 1 要素）と backward（出力 = `dLogits`）で共通。引数の取り違えを型で減らし、
+/// `encode_backward_tracked` の引数個数（clippy の `too_many_arguments`）を抑える。
+#[derive(Clone, Copy)]
+pub(crate) struct CeBuffers<'a> {
+    pub(crate) logits: &'a MetalBuffer,
+    pub(crate) targets: &'a MetalBuffer,
+    pub(crate) out: &'a MetalBuffer,
+}
+
 /// プランの不変条件とバッファ実長を検査する（`logits >= m*C`・`targets >= m`・出力は `out_min` 以上）。
 fn validate_lens(
     plan: &CrossEntropyPlan,
-    logits: &MetalBuffer,
-    targets: &MetalBuffer,
-    out: &MetalBuffer,
+    bufs: CeBuffers<'_>,
     out_min: usize,
 ) -> Result<(), MetalError> {
+    let CeBuffers {
+        logits,
+        targets,
+        out,
+    } = bufs;
     plan.validate().map_err(|e| invalid(e.to_string()))?;
     if logits.len() < plan.numel() || targets.len() < plan.m() || out.len() < out_min {
         return Err(invalid(format!(
@@ -128,12 +142,15 @@ impl MetalCrossEntropy {
         &self,
         ctx: &MetalContext,
         plan: &CrossEntropyPlan,
-        logits: &MetalBuffer,
-        targets: &MetalBuffer,
-        out: &MetalBuffer,
+        bufs: CeBuffers<'_>,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
-        validate_lens(plan, logits, targets, out, 1)?;
+        validate_lens(plan, bufs, 1)?;
+        let CeBuffers {
+            logits,
+            targets,
+            out,
+        } = bufs;
         let (m, c) = (plan.m(), plan.c());
         let row_loss = MetalBuffer::alloc_uninit_pooled(ctx, m)?;
         let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?; // 初期ゼロを確定（new_zeroed_i32 は保証なし）
@@ -180,21 +197,25 @@ impl MetalCrossEntropy {
         Ok(())
     }
 
-    /// backward（1 段）を encode する。待たず・読み戻さない。`dlogits` は `m*C` 要素以上。
-    /// `scale` は `scale.to_bits()` を `u32` 引数で渡し MSL 側で `as_type<float>` する（新規 `unsafe`
-    /// を作らない）。不正 target の行は NaN を書き、同期完了時に `token` へ失敗が登録される。
-    #[allow(clippy::too_many_arguments)]
+    /// backward（1 段）を encode する。待たず・読み戻さない。    /// `scale` は `scale.to_bits()` を `u32` 引数で渡し MSL 側で `as_type<float>` する（新規 `unsafe`
+    /// を作らない）。**`scale` は有限であること**: 非有限は呼び出し側（`ops.rs`）が
+    /// [`crate::cross_entropy_model::require_finite_scale`] で encode の前に拒否済みで、カーネルは
+    /// 非有限 `scale` の CPU 丸めを再現しない（所有者承認 2026-11-24・#4365）。不正 target の行は NaN を書き、
+    /// 同期完了時に `token` へ失敗が登録される。`bufs.out` は `dLogits`（`m*C` 要素以上）。
     pub(crate) fn encode_backward_tracked(
         &self,
         ctx: &MetalContext,
         plan: &CrossEntropyPlan,
-        logits: &MetalBuffer,
-        targets: &MetalBuffer,
-        dlogits: &MetalBuffer,
+        bufs: CeBuffers<'_>,
         scale: f32,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
-        validate_lens(plan, logits, targets, dlogits, plan.numel())?;
+        validate_lens(plan, bufs, plan.numel())?;
+        let CeBuffers {
+            logits,
+            targets,
+            out: dlogits,
+        } = bufs;
         let (m, c) = (plan.m(), plan.c());
         let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?; // 初期ゼロを確定（new_zeroed_i32 は保証なし）
         ctx.encode_with_status(

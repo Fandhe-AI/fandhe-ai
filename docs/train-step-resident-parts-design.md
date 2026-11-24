@@ -95,7 +95,7 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 - CUDA:
   - ストリーム順序契約により `token` は使わない。トレイト doc の更新漏れを防ぐため、機能的に同一な明示 override を置く（`gemm_fp32_strict_into_tracked` と同じ判断）。
   - 内部同期をなくすと launch エラーは次の同期点で既存の poison／世代検査（`context_cache`）から観測される。これは `linear_forward_device` と同じ契約。
-- Metal の CE（#4365）: 不正 target（有限・整数・`0 <= t < C` を外れるもの）は `encode` のコマンドバッファ失敗では検出できないため、カーネルが `status` バッファへ 1 を書き（出力は NaN）、同期完了時に `MetalContext::encode_with_status` が読んで**当該トークンだけ**へ `InvalidArgument` を登録する（`docs/backend-metal-command-batching-design.md` §7.8）。`_tracked` 自体は `Ok` を返す（encode のみ）。正規経路は `upload_class_targets` とチェーンの事前検証が先に止め、カーネル検査は多層防御。
+- Metal の CE（#4365。backward の非有限 `scale` は同期的に `InvalidArgument` で先に拒否され、不正 target と同居しても encode・token 通知は起きない。§3 の契約変更・`backend-metal-command-batching-design.md` §7.8）: 不正 target（有限・整数・`0 <= t < C` を外れるもの）は `encode` のコマンドバッファ失敗では検出できないため、カーネルが `status` バッファへ 1 を書き（出力は NaN）、同期完了時に `MetalContext::encode_with_status` が読んで**当該トークンだけ**へ `InvalidArgument` を登録する（`docs/backend-metal-command-batching-design.md` §7.8）。`_tracked` 自体は `Ok` を返す（encode のみ）。正規経路は `upload_class_targets` とチェーンの事前検証が先に止め、カーネル検査は多層防御。
 - CrossEntropy 部品（#4363〜）の失敗通知は上記を Metal に限る。CUDA はトークンを使わない前提で、不正ラベルはホスト検証・チェーン事前検証が止め、カーネル内は NaN 化の多層防御（§3 の CrossEntropy 契約変更。承認 <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>）。
 - 呼び出し元: チェーン（#3251・#3252）は常に `_tracked` 版を呼び、`DeviceParamStore` の `failure_token` を渡す。`step()` 冒頭の検査と `check_not_poisoned` による遅延検出がそのまま効く。
 

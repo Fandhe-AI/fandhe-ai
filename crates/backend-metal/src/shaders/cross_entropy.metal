@@ -12,7 +12,8 @@
 //   - `sum += exp(v - mx)` を列順に f32 で逐次加算、`lse = mx + log(sum)`、行損失 `lse - row[t]`
 //   - 行損失を行順に f32 で逐次加算し `/ (float)m`（逆数乗算にしない）
 //   - backward: `e = exp(v - mx)` を書きながら逐次和 → 各要素 `/= sum` → `[t] -= 1` → `*= scale`
-//     （`v - mx < -80` の非目標要素だけは非正規化数の flush を避ける 2^64 退避経路。下記本体のコメント参照）
+//     （商が非正規化域に入りうる非目標要素だけは非正規化数の flush を避ける 2^64 退避経路。`scale` は有限が前提。
+//     下記本体のコメント参照）
 // `exp`／`log` がホスト libm と bit 一致する保証はないため、bit 一致は要件にせず REQ-2 複合判定で
 // 検証する（`tests/cross_entropy_device_parity.rs`）。
 //
@@ -168,37 +169,29 @@ kernel void ce_backward_f32(
         dlogits[base + (ulong)j] = e;
         sum += e;
     }
-    // 最終書き出し。`e / sum` が f32 の非正規化数になる要素（`x = v - mx` が約 -87.3 未満）は、
-    // 非正規化数を 0 へ潰す環境（Apple GPU。#3218）では大きな有限 `scale`（例 1e38）を掛けても
-    // 0 のままになり、CPU の `(e / sum) * scale`（≒ 0.08）と食い違う。そこで `x < -80` の非目標要素は
-    // 2^64 を掛けた指数 `exp(x + 64*ln2)` を正規数域で計算し、`scale` を掛けてから 2^-64 を掛けて戻す
-    // （中間値を非正規化域へ落とさない。丸めは CPU と bit 一致しないが REQ-2 複合判定の範囲。tolerance は不変）。
-    // 目標要素・`x >= -80`・NaN（比較が偽）は従来どおり CPU 参照と同じ演算順。
+    // 最終書き出し。`e / sum` が f32 の非正規化数になる要素（`x = v - mx` が約 -87.3 未満、または
+    // `sum` が大きく商だけが小さい行）は、非正規化数を 0 へ潰す環境（Apple GPU。#3218）では大きな有限
+    // `scale`（例 1e38）を掛けても 0 のままになり、CPU の `(e / sum) * scale`（≒ 0.08）と食い違う。
+    // そこで退避条件（下記）を満たす非目標要素は 2^64 を掛けた指数 `exp(x + 64*ln2)` を正規数域で
+    // 計算し、`scale` を掛けてから 2^-64 を掛けて戻す（中間値を非正規化域へ落とさない。丸めは CPU と
+    // bit 一致しないが REQ-2 複合判定の範囲。tolerance は不変。数式の確認は
+    // `cross_entropy_model.rs::tests::escape_*`）。目標要素・退避条件外・NaN（比較が偽）は従来どおり
+    // CPU 参照と同じ演算順。
+    // `scale` は有限であることが前提で、非有限（NaN・±inf）はホスト入口
+    // （`cross_entropy_model::require_finite_scale`）が encode の前に `InvalidArgument` で拒否する
+    // （所有者承認 2026-11-24・#4365）。本カーネルは非有限 `scale` の CPU 丸めを再現しない
+    // （届いた場合の保証はメモリ安全のみ。境界検査と status 通知は `scale` に依らず不変）。
     // 2^64 = exp(64 * ln 2)。指数側のシフト量は戻す倍率 2^-64 と一致させる（e^64 ではない）。
     float shift_ln2_64 = 44.361419555836500f;  // 64 * ln(2)
     float pow2_m64 = as_type<float>(0x1F800000u);  // 2^-64
-    float pow2_p85 = as_type<float>(0x6A000000u);  // 2^85（exp を 2^-149 単位の整数へ換算する倍率）
     for (uint j = 0u; j < c; ++j) {
         float xj = logits[base + (ulong)j] - mx;
         // 退避条件は「指数自体が非正規化域に近い（x < -80）」または「指数は正規数でも `sum` で割った商が
         // 非正規化域に入りうる（e < sum * 1e-30）」。後者は `sum` が大きい行（例 2048 個の 0 と -80）で効く。
-        // 退避経路は x <= 0 なら常に安全（exp(x + 64 ln2) <= e^44.4）。NaN は比較が偽で通常経路へ。
+        // 退避経路は x <= 0 なら常に安全（exp(x + 64 ln2) <= 2^64）。NaN は比較が偽で通常経路へ。
         if (j != t && (xj < -80.0f || dlogits[base + (ulong)j] < sum * 1.0e-30f)) {
-            float ex = exp(xj + shift_ln2_64);
-            float q = ex / sum;
-            // CPU は `e = exp(x)` を f32（非正規化域では 2^-149 単位の最近接偶数）へ丸め、`e / sum` をもう一度
-            // f32 へ丸める。`n` は丸めた `e` の 2^-149 単位の個数で、商が 0 に丸まる条件は
-            // `n * 2^-149 / sum <= 2^-150`（ちょうど半分は偶数丸めで 0）= `n <= sum / 2`。
-            float n = rint(ex * pow2_p85);
-            if (!isfinite(scale) && n <= 0.5f * sum) {
-                // 非有限 `scale`（±inf）では後段の 2^-64 で戻せない。CPU は二段丸めの結果がゼロの要素に
-                // `0 * inf = NaN` を出すため、同じ判定を再現して 0 に `scale` を掛ける。
-                dlogits[base + (ulong)j] = ce_nan();  // 0 * (±inf／NaN) は常に NaN
-            } else if (!isfinite(scale)) {
-                dlogits[base + (ulong)j] = q * scale;  // 商は f32 の非ゼロ（±inf または NaN 伝播）
-            } else {
-                dlogits[base + (ulong)j] = (q * scale) * pow2_m64;
-            }
+            float q = exp(xj + shift_ln2_64) / sum;
+            dlogits[base + (ulong)j] = (q * scale) * pow2_m64;
         } else {
             dlogits[base + (ulong)j] /= sum;
             if (j == t) {

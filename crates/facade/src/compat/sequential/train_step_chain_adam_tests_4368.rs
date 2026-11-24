@@ -1688,7 +1688,7 @@ mod metal {
     }
 
     #[test]
-    #[ignore = "Metal 実機依存（常駐チェーンの CrossEntropy 部品 #4365 が必要）。CI では実行しない"]
+    #[ignore = "Metal 実機依存（CrossEntropy 部品は #4365 で実装済み。実測は未記録）。CI では実行しない"]
     fn metal_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Metal);
