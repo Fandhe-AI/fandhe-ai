@@ -2616,6 +2616,20 @@ pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<usize, ShapeError>
     Ok(numel)
 }
 
+/// CrossEntropy backward の `scale` 検査（driver 非依存の純粋関数）。非有限（NaN・±inf）は
+/// `InvalidArgument`、有限値（負値・±0・非正規化数・`f32::MAX` を含む）は受理する。
+/// `cross_entropy_loss_backward_device_core` が既存の検査の後・driver 接触の前に呼ぶ
+/// （契約: `tensor-core::backend_ops`・所有者承認 2026-11-24・#4365）。
+fn validate_cross_entropy_scale(scale: f32, what: &str) -> Result<(), BackendError> {
+    if scale.is_finite() {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidArgument(format!(
+            "{what}: scale must be finite (got {scale})"
+        )))
+    }
+}
+
 /// `*_into_tracked` が受け取る `out` の driver 前検査（イシュー #3252。A03）: デバイス一致 →
 /// shape 一致。世代（`StaleDeviceGeneration`）は各本体が `out.generation()` を
 /// `resident_generations` へ含めて `begin_driver_call` で検査する。
@@ -3322,6 +3336,8 @@ impl CudaBackendOps {
     /// CrossEntropy（mean）デバイス版の driver 前検査（イシュー #4364）: device 一致 →
     /// [`plan_cross_entropy`]（rank → targets shape → 空形状 → checked_mul → `i32::MAX`。CPU 部品
     /// `ce_inputs` と同順）。いずれも driver 呼び出しより前に型付きエラーで拒否する（A03）。
+    /// MSE と順序が違う点: MSE は空形状でも先に poison 済み ordinal を検査して `DeviceContextPoisoned`
+    /// を返すが、本関数は空形状を（poison 検査より前の）shape 検査で `Unsupported` にする。
     fn cross_entropy_device_plan(
         &self,
         logits: &DeviceBuffer<f32>,
@@ -3414,11 +3430,7 @@ impl CudaBackendOps {
         }
         // 契約（`tensor-core::backend_ops`。所有者承認 2026-11-24・#4365）: backward の `scale` は有限。
         // 既存の検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に拒否する。
-        if !scale.is_finite() {
-            return Err(BackendError::InvalidArgument(format!(
-                "{what}: scale must be finite (got {scale})"
-            )));
-        }
+        validate_cross_entropy_scale(scale, what)?;
 
         let device = self.with_driver_call(
             &generations,
@@ -10909,10 +10921,20 @@ mod tests {
         let mk = |shape: Vec<usize>| DeviceBuffer::<f32>::new(dev, shape, Box::new(EmptyHandle));
         let l = mk(vec![2, 3]);
         let t = mk(vec![2]);
-        // 対照: 有限の scale は scale 起因では拒否されない（EmptyHandle など別の理由で止まりうる）。
-        assert!(!is_scale_err(
-            cuda.cross_entropy_loss_backward_device_tracked(&l, &t, 1.0, &token)
-        ));
+        // 対照: 有限の scale は scale 検査を通る。driver に触れない純粋関数で確かめる（公開入口は
+        // 有限 scale だと driver の動的ロードへ進み、CUDA 非搭載環境で挙動が変わるため呼ばない）。
+        for finite in [1.0, 0.0, -0.0, -0.5, f32::from_bits(1), f32::MAX, -f32::MAX] {
+            assert!(
+                validate_cross_entropy_scale(finite, "t").is_ok(),
+                "{finite}"
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                is_scale_err(validate_cross_entropy_scale(bad, "t")),
+                "{bad}"
+            );
+        }
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(is_scale_err(
                 cuda.cross_entropy_loss_backward_device_tracked(&l, &t, scale, &token)

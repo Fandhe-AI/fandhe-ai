@@ -639,7 +639,19 @@ impl CudaElementwise {
         // `launch_binary_resident`〈`tail = &[]`〉と `launch_relu_mask_select_resident`〈`tail` 3 個〉の
         // 2 経路のみ）。起動ブロック自体は [`launch_three_buffer_resident`] へ移設した（#4364。
         // `unsafe` ブロックを CE と共有し、新規の `unsafe` を増やさないため）。
-        launch_three_buffer_resident(&self.stream, func, a, b, out, [numel; 3], cfg, ints, &[])
+        launch_three_buffer_resident(
+            ThreeBufferLaunch {
+                stream: &self.stream,
+                func,
+                lens: [numel; 3],
+                cfg,
+                ints,
+                floats: &[],
+            },
+            a,
+            b,
+            out,
+        )
     }
 
     /// [`Self::launch_binary_resident`] の単項版。
@@ -684,6 +696,18 @@ impl CudaElementwise {
     }
 }
 
+/// [`launch_three_buffer_resident`] の起動側の引数（バッファ以外）をまとめる非公開の束
+/// （`clippy::too_many_arguments` の `#[allow]` を外すため。値の意味は起動関数の doc を参照）。
+struct ThreeBufferLaunch<'a> {
+    stream: &'a Arc<CudaStream>,
+    func: &'a CudaFunction,
+    /// `a`／`b`／`out` の期待長（非 0・`i32::MAX` 以下）。
+    lens: [usize; 3],
+    cfg: LaunchConfig,
+    ints: &'a [i32],
+    floats: &'a [f32],
+}
+
 /// 3 本のデバイスバッファ `(a, b, out)` と `int` 引数列・`float` 引数列を取るカーネルの起動を
 /// 1 か所へ集約した共通プリミティブ（非公開。イシュー #4364 で
 /// `CudaElementwise::launch_binary_resident_with` の起動ブロックから移設。`unsafe` の総数は不変）。
@@ -696,18 +720,21 @@ impl CudaElementwise {
 ///
 /// 引数列は `a, b, out, ints..., floats...` の順。各バッファの実長が `lens` と一致し、いずれも
 /// 0 でなく `i32::MAX` 以下であることを自身で検査する（SAFETY の前提を実装で担保）。
-#[allow(clippy::too_many_arguments)]
+/// `ints` の値（寸法）と `lens` の整合は検査しない（呼び出し元の責務。SAFETY 参照）。
 fn launch_three_buffer_resident(
-    stream: &Arc<CudaStream>,
-    func: &CudaFunction,
+    launch: ThreeBufferLaunch<'_>,
     a: &CudaArg<'_>,
     b: &CudaArg<'_>,
     out: &mut CudaArgMut<'_>,
-    lens: [usize; 3],
-    cfg: LaunchConfig,
-    ints: &[i32],
-    floats: &[f32],
 ) -> Result<(), CudaError> {
+    let ThreeBufferLaunch {
+        stream,
+        func,
+        lens,
+        cfg,
+        ints,
+        floats,
+    } = launch;
     let actual = [a.len(), b.len(), out.len()];
     for (&got, &want) in actual.iter().zip(lens.iter()) {
         validate_elementwise_len(got)?;
@@ -728,6 +755,9 @@ fn launch_three_buffer_resident(
     //   `logits = [m*c]`・`targets = [m]` を作り、カーネルが `targets[s]`（`s < m`）と
     //   `logits[s*c + j]`（`j < c`、行起点は `long long`）で読む範囲は、ちょうどこの 2 本の長さに収まる。
     //   `ints = [m, c]` は同じ plan から `i32` へ checked 変換した値で、実長との食い違いは起こらない。
+    //   ただし `ints` の値と `lens` の整合（`ints = [m, c]` と `lens = [m*c, m, ..]` の対応）は本関数では
+    //   検査しない。整合は呼び出し元（`CrossEntropyPlan`・`revalidate` 済み）の責務で、カーネル側の
+    //   手動境界チェックは `ints` を信頼して `lens` との食い違いを検出できない。
     // - 起動構成: CE forward の共有配列 `row_loss[CE_BLOCK_DIM]` の長さと起動ブロック幅
     //   （`block_dim.x = CE_BLOCK_DIM`）は同じ定数 `kernels_cross_entropy::CE_BLOCK_DIM` から導かれ
     //   （カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return する）、チャンクの

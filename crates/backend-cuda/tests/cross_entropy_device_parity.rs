@@ -340,3 +340,56 @@ fn invalid_targets_yield_nan_without_out_of_range_access() {
         }
     }
 }
+
+/// 有限 `scale` の境界値（負値・符号付きゼロ・最小の非正規化数・`f32::MAX`・`-f32::MAX`）を、
+/// ゼロ logits で期待 bit が決まる入力（softmax は全要素 0.25 ちょうど・target 位置は -0.75）で
+/// bit 比較する（確保版・`_into` 版。CPU 側 `ops_train_chain_parts.rs` の
+/// `non_finite_scale_is_rejected_and_finite_extremes_compute` と同型。#4362・#4364 P2）。
+///
+/// 成立の見込み（未実測。決定記録 `docs/compat-gpu-fit-entry-decision.md` §10 の #4362 P2 を参照）:
+/// NVRTC は `--ftz` を明示せず既定（`ftz=false`）のため非正規化数は保たれ、`0.25 * tiny` は
+/// 最近接偶数丸めで +0、`-0.75 * tiny` は `-tiny` になり CPU と同じ。`expf(0) = 1` は厳密で
+/// `1 / 4` は IEEE 除算（`prec-div` 既定）、`-= 1.0f` と `*= scale` は別文で積和は現れない。
+#[test]
+#[ignore = "CUDA 実機必須（未実測）"]
+fn finite_extreme_scales_match_expected_bits() {
+    let cu = cuda();
+    let token = DispatchFailureCell::default();
+    let lg = upload_cuda(&cu, &[0.0; 8], &[2, 4]);
+    let tg = upload_cuda(&cu, &[0.0, 1.0], &[2]);
+    let tiny = f32::from_bits(1);
+    // (scale, 非 target 位置の期待値, target 位置の期待値)。CPU テストと同じ表。
+    let cases: [(f32, f32, f32); 6] = [
+        (0.0, 0.0, -0.0),
+        (-0.0, -0.0, 0.0),
+        (f32::MAX, f32::MAX * 0.25, f32::MAX * -0.75),
+        (tiny, 0.0, -tiny),
+        (-0.5, -0.125, 0.375),
+        (-f32::MAX, -f32::MAX * 0.25, f32::MAX * 0.75),
+    ];
+    for (scale, off, hit) in cases {
+        let expect: Vec<f32> = (0..2)
+            .flat_map(|row| (0..4).map(move |j| (row, j)))
+            .map(|(row, j)| if j == row { hit } else { off })
+            .collect();
+        let alloc = cu
+            .cross_entropy_loss_backward_device_tracked(&lg, &tg, scale, &token)
+            .expect("alloc bwd");
+        let mut out = upload_cuda(&cu, &[7.0; 8], &[2, 4]);
+        cu.cross_entropy_loss_backward_device_into_tracked(&lg, &tg, scale, &mut out, &token)
+            .expect("into bwd");
+        for (name, got) in [
+            ("alloc", download(&cu, &alloc)),
+            ("into", download(&cu, &out)),
+        ] {
+            assert_eq!(got.len(), 8, "{name}");
+            for (i, (u, v)) in got.iter().zip(&expect).enumerate() {
+                assert_eq!(
+                    u.to_bits(),
+                    v.to_bits(),
+                    "{name} scale={scale} idx {i}: got={u} want={v}"
+                );
+            }
+        }
+    }
+}
