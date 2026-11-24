@@ -610,6 +610,74 @@ pub fn export_adam_state(
     Ok(Some(out))
 }
 
+/// 直前に常駐チェーンが更新に使った勾配を、`layout` の slot ごとにホストへ読み出す（実機比較テスト専用。
+/// イシュー #4367。決定記録 `docs/compat-gpu-fit-entry-decision.md` §13 追加の決定 11）。
+///
+/// 勾配ワークスペース（`train_chain_grad`）は optimizer 段が読み取り専用で受ける同じバッファで、
+/// 戻り値は**その step で optimizer が実際に使った勾配**（その時点のこの store のパラメータから
+/// 計算したもの）。チェーンを 1 回も走らせていない store は `Ok(None)`。poison 済みは
+/// `StorePoisoned`、別デバイスは `DeviceMismatch`、`MemoryOps` なしは `Unsupported`。
+///
+/// 公開面ではない。`DeviceParamStore` の inherent `pub fn` にすると facade が型ごと再エクスポートして
+/// 公開面になるため、[`export_adam_state`] と同じフリー関数として `optim::resident_train_chain` にだけ出す
+/// （facade は再エクスポートしない。宣言位置・非再エクスポートは `tests/api_surface.rs` が検査する）。
+/// download の後に poison と失敗トークンを再検査する（`export_adam_state` と同じ A08）。学習区間の外で呼ぶ。
+#[doc(hidden)]
+pub fn read_train_chain_grads(
+    store: &DeviceParamStore,
+    tape: &Tape,
+) -> Result<Option<Vec<Tensor<f32>>>, AutodiffError> {
+    const WHO: &str = "read_train_chain_grads";
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    let Some(grad) = store.train_chain_grad.as_ref() else {
+        return Ok(None);
+    };
+    let mem = tape
+        .ops()
+        .memory_ops()
+        .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
+    let host = match mem.download(grad) {
+        Ok(t) => t.contiguous(),
+        Err(e) => {
+            if store.failure_token.is_set() {
+                store
+                    .poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(e.into());
+        }
+    };
+    store.check_not_poisoned()?;
+    if store.failure_token.is_set() {
+        store
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(AutodiffError::Backend(BackendError::StorePoisoned));
+    }
+    let Some(all) = host.as_slice() else {
+        return Err(invalid(WHO, "downloaded gradient buffer is not contiguous"));
+    };
+    if all.len() != store.total_numel {
+        return Err(invalid(
+            WHO,
+            "gradient buffer length does not match the layout",
+        ));
+    }
+    let mut out = Vec::with_capacity(store.layout.len());
+    for l in &store.layout {
+        let range = l.offset..l.offset.saturating_add(l.numel);
+        let Some(g) = all.get(range) else {
+            return Err(invalid(
+                WHO,
+                "parameter layout exceeds the gradient buffer (internal error)",
+            ));
+        };
+        out.push(Tensor::new(g.to_vec(), &l.shape)?);
+    }
+    Ok(Some(out))
+}
+
 /// `import_adam_state` の入力のキー集合を、`decode_state_dict`（キー名を複製する）の前に借用参照で検証する。
 /// 期待キーは マーカー・`step_count`・`num_slots`・`beta1_pow_t`・`beta2_pow_t` の 5 個と、スロット
 /// `0..n` の `m`・`v`（`2 * n` 個）。`state.len()` が期待数と**等しく**、期待キーがすべて存在すれば、

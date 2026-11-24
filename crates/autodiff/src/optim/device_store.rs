@@ -126,7 +126,7 @@ mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
-    ResidentChainOptimizer, export_adam_state, import_adam_state,
+    ResidentChainOptimizer, export_adam_state, import_adam_state, read_train_chain_grads,
     train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
