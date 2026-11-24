@@ -820,6 +820,23 @@ pub fn import_adam_state(
         decoded.step_count,
         (beta1_pow_t, beta2_pow_t),
     )?;
+    // 再現が短く済む（`step_count < POW_REPLAY_LIMIT`。打ち切り条件に届かないため回数は `step_count` 以下）
+    // 場合は、`v` の全要素走査より前に再現して判定し、不整合を安価に拒否する。長い再現だけが
+    // `v` の符号検査の後に回る。受理条件は変えない（検査の順序だけ）。
+    let replay_limit = (POW_REPLAY_LIMIT, POW_NEGLIGIBLE);
+    let (early_pow, late_pre) = if decoded.step_count < replay_limit.0 {
+        let done = replay_beta_pow_pair(
+            WHO,
+            (hp.beta1, hp.beta2),
+            decoded.step_count,
+            (beta1_pow_t, beta2_pow_t),
+            replay_limit,
+            pre,
+        )?;
+        (Some(done), None)
+    } else {
+        (None, Some(pre))
+    };
     for (i, (_, buffers)) in decoded.slots.iter().enumerate() {
         if buffers.get("v").is_some_and(|v| v.iter().any(|&x| x < 0.0)) {
             return Err(invalid(
@@ -834,14 +851,18 @@ pub fn import_adam_state(
     // 正規化した確定値を取り込む（受理した state を、その設定で連続実行した値と bit 一致させる）。
     // 逐次再現は最も重い検査なので、軽い検査（キー・shape・バッファ長・両 beta の O(1) 拒否・
     // 全要素走査の `v` の符号）をすべて終えた後に置き、両 beta の O(1) 拒否 → 同一 beta の再現共有 → 単調性による早期拒否の順で絞る。
-    let (beta1_pow_t, beta2_pow_t) = replay_beta_pow_pair(
-        WHO,
-        (hp.beta1, hp.beta2),
-        decoded.step_count,
-        (beta1_pow_t, beta2_pow_t),
-        (POW_REPLAY_LIMIT, POW_NEGLIGIBLE),
-        pre,
-    )?;
+    let (beta1_pow_t, beta2_pow_t) = match (early_pow, late_pre) {
+        (Some(done), _) => done,
+        (None, Some(pre)) => replay_beta_pow_pair(
+            WHO,
+            (hp.beta1, hp.beta2),
+            decoded.step_count,
+            (beta1_pow_t, beta2_pow_t),
+            replay_limit,
+            pre,
+        )?,
+        (None, None) => unreachable!("early_pow か late_pre のどちらかが必ず Some"),
+    };
     let mut flat_m = vec![0.0f32; store.total_numel];
     let mut flat_v = vec![0.0f32; store.total_numel];
     for (i, ((_, buffers), l)) in decoded.slots.iter().zip(&store.layout).enumerate() {

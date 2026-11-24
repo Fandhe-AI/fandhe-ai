@@ -551,11 +551,12 @@ fn cpu_adam_chain_matches_host_optimizer_and_exports_host_state() {
 }
 
 /// 持ち越し: N step → params 同期＋export → 新しい store に import → M step が、連続 N+M step と
-/// bit 一致する（同じバッチ列。shuffle・callback なしの範囲に限る）。
-pub(super) fn carry_over_adam_bit_exact(device: Device) {
+/// bit 一致する（同じバッチ列。shuffle・callback なしの範囲に限る）。`decoupled` は AdamW（true）／Adam（false）で、
+/// 呼び出し側が optimizer ごとに独立したケースとして実行する（片方の panic でもう片方が比較されない事態を避ける）。
+pub(super) fn carry_over_adam_bit_exact(device: Device, decoupled: bool) {
     let dims = [24usize, 16, 8, 4];
     let (n, m) = (3usize, 2usize);
-    for decoupled in [false, true] {
+    {
         let opts: Vec<_> = (0..n + m)
             .map(|i| adam_opt(decoupled, if i < n { 1e-2 } else { 4e-3 }, 1e-2))
             .collect();
@@ -609,7 +610,8 @@ pub(super) fn carry_over_adam_bit_exact(device: Device) {
 
 #[test]
 fn cpu_adam_state_carries_over_to_a_fresh_store_bit_exact() {
-    carry_over_adam_bit_exact(Device::Cpu);
+    carry_over_adam_bit_exact(Device::Cpu, false);
+    carry_over_adam_bit_exact(Device::Cpu, true);
 }
 
 // ---- export／import の異常系（CPU 実体） ----
@@ -1585,10 +1587,12 @@ fn device_adam_suite(device: Device) {
         );
     }
     // 状態の書き出し → 取り込みの持ち越し。MSE 比較が外れても実行されるよう同じ run_cases に含める。
-    cases.push((
-        "carry-over".to_string(),
-        Box::new(move || carry_over_adam_bit_exact(device)),
-    ));
+    for (name, decoupled) in [("carry-over adam", false), ("carry-over adamw", true)] {
+        cases.push((
+            name.to_string(),
+            Box::new(move || carry_over_adam_bit_exact(device, decoupled)),
+        ));
+    }
     run_cases(cases);
 }
 

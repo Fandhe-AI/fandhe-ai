@@ -488,6 +488,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **実測の状況**: このセッションのホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかったため、**CUDA・Metal・ROCm はいずれも未実測**。
   実機（GB10・Mac mini 等）の実測は人手で行う。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、実測が揃うまで完了にならない。
   ROCm は #4366・#3159 でブロック中。
+  CUDA・Metal の常駐 CrossEntropy は BackendOps フック（CE 部品）が未実装（既定の `Unsupported`）のため、実機環境が揃っても CE の実測は得られない。CE は #4364・#4365 の実装待ちで、実機環境が揃えば計測できる MSE とは区別する。
 - **持ち越し P2 の処理（#4368 から）**:
   - `import_adam_state` の処理量: 検査順を「キー集合 → `num_slots`／shape → `decode_state_dict` → バッファ長 → 両 beta の O(1) 拒否 → `v` の符号 → 逐次再現 → upload」に
     入れ替えた。再現中は単調非増加性に基づく早期拒否（逐次積が復元値を下回った時点）を入れ、beta1 と beta2 の bit が同じなら再現を 1 回に共有する。
