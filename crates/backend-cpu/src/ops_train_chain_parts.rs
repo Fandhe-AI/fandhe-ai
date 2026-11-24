@@ -823,16 +823,36 @@ mod ce_tests_4363 {
             assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{bad}");
             assert_eq!(host(&o), vec![7.0; 12]);
         }
-        for ok in [f32::MAX, f32::from_bits(1), 0.0, -0.0, -0.5, -f32::MAX] {
-            let a = cross_entropy_loss_backward_device_core(&lg, &tg, ok, None)
+        // 有限の極端な scale は、期待値が明確な入力（logits 全 0 → softmax = 0.25 ちょうど。
+        // target 位置は 0.25 - 1 = -0.75）の bit 一致で確かめる。各入口（確保版・`_into`）が同じ値を返す。
+        // 期待値（f32 の積）: 0 → (+0, -0)・-0 → (-0, +0)・MAX → (MAX/4, -0.75*MAX)・
+        // 最小の非正規化数 → (0.25 は 0 へ丸め +0, -0.75 は -最小非正規化数へ丸め)・負値は符号反転。
+        let lg0 = upload(vec![0.0; 8], &[2, 4]);
+        let tg0 = upload(vec![0.0, 1.0], &[2]);
+        let tiny = f32::from_bits(1);
+        let cases: [(f32, f32, f32); 6] = [
+            (0.0, 0.0, -0.0),
+            (-0.0, -0.0, 0.0),
+            (f32::MAX, f32::MAX * 0.25, f32::MAX * -0.75),
+            (tiny, 0.0, -tiny),
+            (-0.5, -0.125, 0.375),
+            (-f32::MAX, -f32::MAX * 0.25, f32::MAX * 0.75),
+        ];
+        for (scale, off, hit) in cases {
+            let expect: Vec<f32> = (0..2)
+                .flat_map(|row| (0..4).map(move |j| (row, j)))
+                .map(|(row, j)| if j == row { hit } else { off })
+                .collect();
+            let a = cross_entropy_loss_backward_device_core(&lg0, &tg0, scale, None)
                 .unwrap()
                 .unwrap();
-            let mut o = upload(vec![7.0; 12], &[3, 4]);
-            cross_entropy_loss_backward_device_core(&lg, &tg, ok, Some(&mut o)).unwrap();
-            let (a, b) = (host(&a), host(&o));
-            assert_eq!(a.len(), 12);
-            for (u, v) in a.iter().zip(&b) {
-                assert_eq!(u.to_bits(), v.to_bits(), "{ok}");
+            let mut o = upload(vec![7.0; 8], &[2, 4]);
+            cross_entropy_loss_backward_device_core(&lg0, &tg0, scale, Some(&mut o)).unwrap();
+            for got in [host(&a), host(&o)] {
+                assert_eq!(got.len(), 8);
+                for (u, v) in got.iter().zip(&expect) {
+                    assert_eq!(u.to_bits(), v.to_bits(), "scale={scale} got={u} want={v}");
+                }
             }
         }
         // 既存の `Err` の優先順位: 空形状の Unsupported は非有限 scale より先。
