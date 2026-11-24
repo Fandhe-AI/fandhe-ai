@@ -242,7 +242,7 @@ impl Sequential {
 **承認済み（2026-11-23。§13）**。**tolerance・baseline の数値は書かない**。REQ-2 の判定式、`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` は変えない。
 
 - **(ii)(a) 同一デバイスの基準**: 比較先は同じデバイス上の Tape 参照経路。#4378 が、公開済みの低レベル API（`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）で同じバッチ列に対しテスト内で組む。比較する値は `History.loss`・最終パラメータ・`predict`、および検証データを指定した構成では各 epoch の `History.val_loss`、callback が保存した重み（`ModelCheckpoint` の保存ファイルを読み戻した値と、`restore_best_weights` が適用するベスト重み。保存した epoch の参照側の重みと比べる。承認済み・§13 P2-8）。判定は **bit 一致**（NaN はクラス一致）。根拠は P5 の数値契約（`compat-resident-train-step-decision.md` §7。P5 は MSE mean・SGD 固定の入口）。この参照経路はテスト専用で、実行時の経路ではない
-  - **`Loss::CrossEntropy` の bit 一致**: Tape 参照経路の損失 `Var::cross_entropy_loss` はホストで f32 の `exp`・`ln` と逐次加算を使う（`autodiff/src/eval.rs::cross_entropy_loss`）ため、チェーンの CrossEntropy がそれと bit 一致する根拠はまだない。bit 一致が成り立つかは #4362 の検証項目とする。**成り立たない場合は、同一デバイスの Tape 参照経路と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す。Adam／AdamW と活性化を含むチェーンが Tape 参照と bit 一致しない場合にも同じ扱いを適用する**（承認済み・§13 判断 2。#4362・#4367・#4370 の検証項目）
+  - **`Loss::CrossEntropy` の bit 一致**: Tape 参照経路の損失 `Var::cross_entropy_loss` はホストで f32 の `exp`・`ln` と逐次加算を使う（`autodiff/src/eval.rs::cross_entropy_loss`）ため、チェーンの CrossEntropy がそれと bit 一致する根拠はまだない。bit 一致が成り立つかは #4362 の検証項目とする。**成り立たない場合は、同一デバイスの Tape 参照経路と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す。Adam／AdamW と活性化を含むチェーンが Tape 参照と bit 一致しない場合にも同じ扱いを適用する**（承認済み・§13 判断 2。#4362・#4367・#4370 の検証項目）。**例外（CE × Adam／AdamW だけ。所有者承認 2026-11-24・§13 追加の決定 11）**: 合否は loss と勾配の統一複合判定で決め、更新後のパラメータは合否に使わず観測として記録する
   - **#4363 の実測記録（CPU・CrossEntropy mean）**: チェーン（`resident_train_chain::train_step_device_chain_with_loss`）と同一デバイスの Tape 参照（`forward_resident` → `Var::cross_entropy_loss(.., 1, Mean)` → `backward_device_param_store` → `step_device_param_store`）は、step ごとの loss と全パラメータで **bit 一致した**（NaN はクラス一致で比較。構成は 2 層・3 層・batch 1・momentum 0／>0・nesterov、step 3〜4 で 2 step 目以降は `_into` の再利用経路）。テスト: `cpu_ce_chain_matches_tape_path_bit_exact_*`（`crates/facade/src/compat/sequential/train_step_chain_ce_tests_4363.rs`）。CPU の部品は Tape 参照と同じ f32 演算順（max シフト・f32 逐次加算）を写したため成立した。tolerance・baseline は変えていない。CUDA・Metal・ROCm は #4364〜#4366 で実測する。
   - **#4364 の実測記録（CUDA・CrossEntropy mean）**: 実装は `crates/backend-cuda/src/kernels_cross_entropy.rs`（演算順を CPU 参照へ逐語で揃えた forward 1 ブロック逐次加算・backward 1 スレッド 1 行）と `elementwise/cross_entropy.rs`、フックの override は `ops.rs`。実測機材は **RTX 3060（sm_86・driver 595.91.07・x86_64・NVRTC 13.0.88 を一時展開して使用）で、GB10 ではない。GB10 の結果は未実測**（本記録を GB10 の結果として読まない）。base は `2297dfc99` に本変更を載せた作業ツリー。
     - 対照: 既存の MSE チェーン `cuda_chain_matches_tape_path_bit_exact_two_layers` は同機材で通った（同一デバイス Tape との bit 一致が成り立つ機材であることの確認）。
@@ -350,6 +350,18 @@ impl Sequential {
 | 8 | loss の epoch 単位の読み出しは Phase 3 では扱わない。`owner:human` の後続 issue #4435 をツリー外に起票し、#4394・#4395 の実測で要否を判断する | §9・§12 |
 | 9 | `add_transformer_encoder` が #4386 で決まらない場合は `Unsupported` のまま段階 3 を完了扱いにし、後続 issue に回す | §9 |
 | 10 | #4421（`accumulate_steps > 1`）は not planned で閉じた（閉じ済み）。理由は §9。必要になったら reopen する | §9 |
+
+### 追加の決定 11（CE × Adam／AdamW の判定。2026-11-24）
+
+- **承認日**: 2026-11-24
+- **承認者**: 所有者（チャットでの明示指示。原文「全て推奨で」。main セッションが提示した推奨への回答）
+- **根拠**: <https://github.com/Fandhe-AI/fandhe-ai/issues/4367#issuecomment-7147167122>
+- **経緯**: 判断 2 に従い、Metal の CE × Adam／AdamW が REQ-2 統一複合判定を外れた実測（§17 の #4369 の節）を止めて所有者へ戻した。その回答である
+- **決定**: CE × Adam／AdamW の常駐チェーンは、**loss と勾配**の REQ-2 統一複合判定（同一デバイスの Tape 参照との比較）で合否を決める。**更新後のパラメータは合否に使わず、観測として記録する**。判断 2 に対するこの構成だけの例外であり、**この構成に限り更新後のパラメータの検査が緩む**
+- **変えないもの**: 許容誤差の値（相対 1e-3・絶対 1e-5）と判定式、MSE × Adam／AdamW・SGD × CE などほかの構成の判定、入力・構成の選び方、`docs/spec`
+- **CUDA**: 同じ判定方法を使う（CUDA の CE × Adam／AdamW は未実測）
+- **条件**: loss と勾配が REQ-2 に収まることは、最初の step の 3 か所でしか確かめていない。テストの判定を変える PR（#4445 とは別）で Mac mini の全構成を測り、loss・勾配のどちらかが外れたら止めて所有者へ戻す。それまでテストは `Judge::Bits` のまま不合格で残す
+- **Metal での利用**: 上の決定により、Metal の CE × Adam／AdamW を事前検証で拒否しない（常駐チェーンは内部の経路で、GPU の `fit` の公開入口〈#4375〉はまだ無い）
 
 ### 持ち越した P2 11 件（すべて規範として採用）
 
@@ -505,14 +517,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   **既定の判定を同一デバイスの Tape 参照との bit 一致（`Judge::Bits`）とする**（§10・§13 判断 2。未実測の構成は厳密判定のまま）。
   状態の書き出し → 取り込みの持ち越しも bit 一致（損失と全パラメータを最初の不一致で止めず `Req2Tally` へ全件集計し、出力してから判定する）。bit 一致と REQ-2 統一複合判定の両方の結果（bit 不一致件数・最大誤差・REQ-2 外れ件数。
   ラベルに optimizer・weight_decay・lr を含む）を**判定より先に出力**する。CE は Tape 側の計算経路が異なりうるが、`Judge::Req2` を
-  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（CUDA は未実測、Metal の CE は REQ-2 も外れたため切り替えておらず、現状はすべて `Bits`）。
+  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（CUDA は未実測、Metal の CE は更新後のパラメータが REQ-2 も外れたため切り替えておらず、現状はすべて `Bits`。CE × Adam／AdamW は §13 追加の決定 11 により loss と勾配の REQ-2 へ、別 PR で切り替える）。
   外れた場合は入力・構成・許容誤差を選び直さず、実測を所有者へ戻す。CE の実機テストは常駐チェーンの CE 部品（#4364・#4365）が要るため、その `#[ignore]` 理由に明記した（`Unsupported` を握りつぶす skip は入れていない）。
   Metal には定常状態の 1 step で「チェーン区間の wait 0・loss 読み出しまでで 1」の検査と、終了時の wait 数の出力を追加した。
   backend-cuda には `train_step_chain_diag_tests_3252.rs` に Adam／AdamW の診断テストを追加した（窓の同期・D2H・H2D・確保が 0、loss 読み出しで同期 1・D2H 1。
   終了時の回数は記録出力だけで合否にしない）。CPU の CI では `Req2` 判定器の自己テストと CPU 上の `Req2` 経路を通し、判定器が外れ値・NaN を落とすことを確認している。
-- **実測の状況**: #4369 の実装時のホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかった。**CUDA・ROCm は未実測、Metal は Mac mini で実測した**（2026-11-24。機材・OS・commit は #4365 の記録欄と同じ）。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、CUDA の実測と下の CE の扱いが決まるまで完了にならない。ROCm は #4366・#3159 でブロック中。
+- **実測の状況**: #4369 の実装時のホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかった。**CUDA・ROCm は未実測、Metal は Mac mini で実測した**（2026-11-24。機材・OS・commit は #4365 の記録欄と同じ）。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、CUDA の実測と、下の CE の判定を変える PR での Mac mini の全構成の実測が済むまで完了にならない。ROCm は #4366・#3159 でブロック中。
   - **MSE × Adam／AdamW（Metal）: 12 構成すべて同一デバイスの Tape 参照と bit 一致**（bit 不一致 0・REQ-2 外れ 0）。状態の書き出し → 取り込みの持ち越し 2 構成も bit 一致。定常状態の 1 step は「チェーン区間の wait 0・loss 読み出しで 1」の検査に合格した。
-  - **CE × Adam／AdamW（Metal）: 12 構成すべて bit 不一致で、うち 5 構成が REQ-2 も外れた**（4,576,160 要素のうち 25 要素。非有限の不一致 0）。`Judge::Bits` の試験は不合格のまま残しており、判定・入力・構成・許容誤差は変えていない。**「REQ-2 も外れたら止めて所有者へ戻す」に従い、扱いは所有者の判断待ち**。
+  - **CE × Adam／AdamW（Metal）: 12 構成すべて bit 不一致で、うち 5 構成が REQ-2 も外れた**（4,576,160 要素のうち 25 要素。非有限の不一致 0）。`Judge::Bits` の試験は不合格のまま残しており、判定・入力・構成・許容誤差は変えていない。**「REQ-2 も外れたら止めて所有者へ戻す」に従って所有者へ戻し、所有者が判定方法を決めた**（2026-11-24。§13 追加の決定 11。<https://github.com/Fandhe-AI/fandhe-ai/issues/4367#issuecomment-7147167122>）。下の表は決定前の判定（更新後のパラメータを含む）の実測であり、loss・勾配だけの全構成の実測はまだない。
 
     | 構成 | 要素数 | bit 不一致 | 最大絶対差 | 最大相対差 | REQ-2 外れ |
     |---|---|---|---|---|---|

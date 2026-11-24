@@ -1661,7 +1661,8 @@ fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
         .collect()
 }
 
-/// 実機共通の CE 本体。未実測のため既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
+/// 実機共通の CE 本体。Metal は実測済み（更新後のパラメータが REQ-2 も外れた。判定の変更は別 PR。
+/// 決定記録 §13 追加の決定 11）、CUDA は未実測。既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
 /// 先に出力する。決定記録 #4369 節の 3 層構成（784-128-64-10）と epoch ごとの学習率変更も MSE と同様に検査する。
 /// bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
 /// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
@@ -1744,7 +1745,7 @@ mod metal {
     }
 
     #[test]
-    #[ignore = "Metal 実機依存（CrossEntropy 部品は #4365 で実装済み。実測は未記録）。CI では実行しない"]
+    #[ignore = "Metal 実機依存（CrossEntropy 部品は #4365 で実装済み。実測は docs/compat-gpu-fit-entry-decision.md §17 の #4369 の節）。CI では実行しない"]
     fn metal_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Metal);
