@@ -53472,6 +53472,66 @@ fn workspace_declares_add_mean_only_in_facade_sequential() {
     assert_eq!(found, expected, "add_mean の定義元集合が承認形とずれている");
 }
 
+/// `pub use` 文の use ツリーを枝ごとにたどり、グロブ（`*`）へ至る経路（その枝の祖先パス）に
+/// `fandhe_ai_autodiff` か `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に
+/// 判定すると、`pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを
+/// 誤検出するため（Codex P2・PR #4456）。
+fn use_tree_has_scoped_glob(body: &str) -> bool {
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in body.chars() {
+        if c.is_whitespace() || matches!(c, '{' | '}' | ',' | '*' | ':') {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+            if !c.is_whitespace() {
+                toks.push(c.to_string());
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut i = 0;
+    while i < toks.len() && (toks[i] == "pub" || toks[i] == "use") {
+        i += 1;
+    }
+    // 各 `{` 階層の祖先パス（識別子列）を積むスタック。
+    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+    let mut path: Vec<String> = Vec::new();
+    for t in &toks[i..] {
+        match t.as_str() {
+            ":" => {}
+            "{" => {
+                let mut anc = stack.last().cloned().unwrap_or_default();
+                anc.extend(std::mem::take(&mut path));
+                stack.push(anc);
+            }
+            "}" => {
+                path.clear();
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            "," => path.clear(),
+            "*" => {
+                let anc = stack.last().cloned().unwrap_or_default();
+                if anc
+                    .iter()
+                    .chain(path.iter())
+                    .any(|s| s == "fandhe_ai_autodiff" || s == "nn")
+                {
+                    return true;
+                }
+            }
+            other => path.push(other.to_string()),
+        }
+    }
+    false
+}
+
 /// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
 ///
 /// **検出範囲（契約）**: コメント・文字列を除いた 1 ファイルのソースについて、次の 4 種を
@@ -53498,9 +53558,7 @@ fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
             let head_ok = pos == 0 || !is_ident_char(norm.as_bytes()[pos - 1] as char);
             if head_ok {
                 let body = &norm[pos..];
-                let glob = body.contains('*')
-                    && (line_contains_identifier(body, "fandhe_ai_autodiff")
-                        || line_contains_identifier(body, "nn"));
+                let glob = use_tree_has_scoped_glob(body);
                 if line_contains_identifier(body, "Mean")
                     || line_contains_identifier(body, "reduce_mean")
                     || glob
@@ -53575,6 +53633,7 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
         "// pub use fandhe_ai_autodiff::nn::Mean;\nfn f() {}",
         "const S: &str = \"pub use fandhe_ai_autodiff::nn::Mean;\";",
         "pub use fandhe_ai_autodiff::nn::Linear;",
+        "pub use crate::{nn::loss::Reduction, data::*};",
         "pub fn add_mean(mut self) {}",
     ] {
         assert!(

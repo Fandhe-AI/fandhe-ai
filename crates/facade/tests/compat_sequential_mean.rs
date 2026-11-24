@@ -14,16 +14,17 @@
 //!
 //! 新しい `Op`・カーネルを追加していないため、GPU 実機の確認は行わない（未実測）。
 
-#![cfg(unix)]
-
-use fandhe_ai::compat::{
-    FitConfig, FunctionalBuilder, Loss, ModelIoError, Optimizer, Sequential, save_model,
-};
+use fandhe_ai::compat::{FitConfig, FunctionalBuilder, Loss, Optimizer, Sequential};
+#[cfg(unix)]
+use fandhe_ai::compat::{ModelIoError, save_model};
 use fandhe_ai::interop::onnx::{OnnxError, OnnxModel};
 use fandhe_ai::optim::SgdConfig;
 use fandhe_ai::{AutodiffError, BackendError, ShapeError, Tensor};
 
+// 一時ディレクトリを使う保存拒否テストだけが Unix 固有（ほかの回帰は全プラットフォームで走る）。
+#[cfg(unix)]
 mod common;
+#[cfg(unix)]
 use common::temp_dir::TempDirGuard;
 
 fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
@@ -281,6 +282,7 @@ fn resident_entry_points_reject_mean_layer() {
 
 // --- 保存・ONNX（#4407 まで未対応の現行挙動を固定） ---
 
+#[cfg(unix)]
 #[test]
 fn save_model_rejects_mean_until_4407_and_creates_nothing() {
     // kind `mean` の保存は #4407。実装後はこのテストを往復テストへ反転する。
