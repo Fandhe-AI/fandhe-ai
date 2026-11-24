@@ -614,6 +614,12 @@ pub mod layout;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub mod mse;
+// CrossEntropy（mean）部品（イシュー #4365。常駐学習チェーン用）。起動は macOS 限定の
+// `cross_entropy`、検査・復号規則の純関数は cfg なしの `cross_entropy_model`
+// （`row_kernel` と同じ設計判断。Linux CI で単体テストが回る）。公開面は増やさない。
+#[cfg(target_os = "macos")]
+pub(crate) mod cross_entropy;
+pub(crate) mod cross_entropy_model;
 #[cfg(target_os = "macos")]
 pub mod nll;
 // LayerNorm／RMSNorm backward カーネルの起動 API（イシュー #1953・親

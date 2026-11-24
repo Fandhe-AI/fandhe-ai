@@ -12,7 +12,7 @@
 //! MaxPool2d/MaxPool1d/AvgPool2d/AvgPool1d/AdaptiveAvgPool2d/
 //! AdaptiveAvgPool1d〈#1957〉・AdaptiveAvgPool3d/AdaptiveMaxPool3d〈#3824〉・FractionalMaxPool2d/FractionalMaxPool3d〈#3827〉・
 //! AdaptiveMaxPool2d/AdaptiveMaxPool1d/
-//! GlobalPool〈#2527〉・Dropout2d/AlphaDropout/EmbeddingBag〈#2528〉・
+//! GlobalPool〈#2527〉・Mean〈#4406。任意 1 軸の平均。`add_mean`〉・Dropout2d/AlphaDropout/EmbeddingBag〈#2528〉・
 //! Mish/Hardtanh/Relu6/Glu/PRelu〈#2529〉・Softmax/LogSoftmax・
 //! GELU（誤差関数版・tanh 近似版）/Softplus・Flatten〈#2065 で
 //! `add_softmax`／`add_log_softmax`／`add_gelu`／`add_gelu_tanh`／
@@ -129,7 +129,7 @@ use fandhe_ai_autodiff::nn::{
     EmbeddingBagVars, EmbeddingVars, FeedForwardActivation, Flatten, Fold, FractionalMaxPool2d,
     FractionalMaxPool3d, GlobalPool, GroupNorm, Identity, InstanceNorm, LAYER_NORM_DEFAULT_EPS,
     LayerNorm, LayerNormVars, Linear, LocalResponseNorm, LpPool1d, LpPool2d, LpPool3d, MaxPool1d,
-    MaxPool2d, MaxPool3d, Module, MultiheadAttention, MultiheadAttentionConfig,
+    MaxPool2d, MaxPool3d, Mean, Module, MultiheadAttention, MultiheadAttentionConfig,
     MultiheadAttentionVars, PixelShuffle, PixelUnshuffle, RmsNorm, RmsNormVars,
     Sequential as NnSequential, Transformer, TransformerConfig, TransformerDecoderLayer,
     TransformerDecoderLayerVars, TransformerEncoderLayer, TransformerEncoderLayerVars,
@@ -174,6 +174,11 @@ mod train_step_chain_ce_tests_4363;
 // イシュー #4371: 常駐チェーンの中間層 Sigmoid・Tanh と Tape 参照の一致（CPU は bit 一致・GPU は #[ignore]）。
 #[cfg(test)]
 mod train_step_chain_activation_tests_4371;
+
+// イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
+// 突き合わせる（macOS 実機・`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod train_step_chain_ce_metal_tests_4365;
 
 /// Keras `Sequential` 慣習のレイヤー積み上げビルダー。`add_*` はメソッド
 /// チェーン（`self` を消費し `Self` を返す）で層を追加し、`predict` で
@@ -2723,6 +2728,10 @@ impl Sequential {
     /// 1 次元 AdaptiveAvgPool 層を追加する（`nn::AdaptiveAvgPool1d`。
     /// イシュー #1957）。`output_size` が `0` の場合は
     /// `AutodiffError::InvalidArgument`。入力は `NCL`（rank 3）。
+    ///
+    /// `[B, T, D]` の系列方向の平均は本層ではなく [`Sequential::add_mean`]
+    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` の L 軸だけを縮約する。rank 4 は
+    /// `RankMismatch` で拒否される）。
     pub fn add_adaptive_avg_pool1d(mut self, output_size: usize) -> Result<Self, AutodiffError> {
         let layer = AdaptiveAvgPool1d::new(output_size)?;
         self.inner.push(Box::new(layer));
@@ -2901,6 +2910,10 @@ impl Sequential {
     /// （[`Sequential::add_identity`] と同型）。rank の検査は forward 時に行う。
     /// 学習・常駐・保存経路の扱いは [`Sequential::add_adaptive_max_pool2d`] と同じ。
     ///
+    /// `[B, T, D]` の系列方向の平均は本層ではなく [`Sequential::add_mean`]
+    /// （`add_mean(1, false)`）を使う（本層は rank 3 の `[N, C, L]` では L 軸、rank 4 の
+    /// `[N, C, H, W]` では H・W 軸を集約する。`[B, T, D]` の T 軸は集約対象にならない）。
+    ///
     /// ```
     /// use fandhe_ai::compat::Sequential;
     /// use fandhe_ai::{GlobalPoolMode, Tensor};
@@ -2918,6 +2931,49 @@ impl Sequential {
         self.inner.push(Box::new(GlobalPool::new(mode, keepdims)));
         self.specs.push(LayerSpec::GlobalPool { mode, keepdims });
         self
+    }
+
+    /// 任意 1 軸の平均層を追加する（`nn::Mean`。イシュー #4406・親 #4405。公開形は
+    /// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §11 の承認形）。Transformer
+    /// 出力 `[B, T, D]` を `[B, D]` へ集約する系列平均で、軸を明示するため channels-first／last
+    /// の曖昧さがない。
+    ///
+    /// - Keras `GlobalAveragePooling1D()`（channels_last）= `add_mean(1, false)`、
+    ///   `keepdims=True` = `add_mean(1, true)`。PyTorch `x.mean(dim=1)`、ONNX
+    ///   `ReduceMean(axes=[1])` に対応する。
+    /// - `dim == 0`（バッチ軸）は構築時に `AutodiffError::InvalidArgument`（サンプルが混ざる）。
+    ///   軸が入力の rank を超える場合と、縮約軸の長さが 0 の場合は forward 時の `Err`
+    ///   （前者は `Shape(AxisOutOfRange)`、後者は `InvalidArgument`）。
+    /// - padding マスクには対応しない（padding トークンも平均に入る）。系列方向の最大値も対象外。
+    /// - 学習可能パラメータを持たず、学習経路（`fit`）をそのまま通過する。常駐経路は他の
+    ///   Pooling 層と同じく `Unsupported` で fail-closed に拒否される。`save_model` は
+    ///   `UnsupportedModel`（kind `mean` の保存は #4407）、ONNX export は `UnsupportedLayer`。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::Sequential;
+    /// use fandhe_ai::Tensor;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let x = Tensor::new((0..24).map(|v| v as f32).collect::<Vec<_>>(), &[2, 3, 4])?;
+    /// let model = Sequential::new().add_mean(1, false)?;
+    /// let y = model.predict(&x)?;
+    /// assert_eq!(y.shape(), &[2, 4]);
+    /// assert_eq!(
+    ///     y.host_slice().into_owned(),
+    ///     [4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]
+    /// );
+    /// let kept = Sequential::new().add_mean(1, true)?.predict(&x)?;
+    /// assert_eq!(kept.shape(), &[2, 1, 4]);
+    /// assert!(Sequential::new().add_mean(0, false).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_mean(mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError> {
+        let layer = Mean::new(dim, keepdim)?;
+        self.inner.push(Box::new(layer));
+        // kind `mean` の保存は #4407（設計 §11）。それまでは保存対象外として拒否する。
+        self.specs.push(LayerSpec::Unsupported { kind: "mean" });
+        Ok(self)
     }
 
     /// Upsample 層を追加する（`nn::Upsample::with_size`。イシュー #2522・
@@ -3861,7 +3917,7 @@ impl Sequential {
     /// `Conv2d`／`Conv1d` 向けに新設し、イシュー #1760 で LayerNorm／
     /// RmsNorm／BatchNorm1d／BatchNorm2d／Embedding／
     /// MultiheadAttention へ、イシュー #2532 で TransformerDecoderLayer を、イシュー #2533 で Transformer を追加、イシュー #2521 で ConvTranspose1d、イシュー #2523 で ConvTranspose2d、イシュー #2524 で Conv3d、イシュー #2525 で GroupNorm／InstanceNorm を追加、イシュー #1957 で Pooling（MaxPool／
-    /// AvgPool／AdaptiveAvgPool の 1d／2d）へ対象を拡張・改名し、イシュー #3040 で Fold／Unfold を、イシュー #3044 で LocalResponseNorm を追加した）。
+    /// AvgPool／AdaptiveAvgPool の 1d／2d）へ対象を拡張・改名し、イシュー #3040 で Fold／Unfold を、イシュー #3044 で LocalResponseNorm を、イシュー #4406 で Mean〈Pooling 扱い〉を追加した）。
     /// これらの層は `forward_from_flat_leaves`（`Linear` 層のみを
     /// 消費する走査）の対象外のため、常駐経路の入口で明示的に拒否する
     /// （黙示フォールバックを作らない。`.claude/rules/security.md` A04）。

@@ -506,6 +506,7 @@ pub(super) mod metal {
     use std::sync::Mutex;
 
     /// Metal コンテキストと診断カウンタはプロセス共有のため、テストを直列化する。
+    /// 他の Metal 実機テスト（`train_step_chain_ce_metal_tests_4365`）も同じ lock を共有する。
     static METAL_LOCK: Mutex<()> = Mutex::new(());
 
     pub(in crate::compat::sequential) fn lock() -> std::sync::MutexGuard<'static, ()> {

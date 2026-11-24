@@ -185,3 +185,14 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`（`build_device_chain_steps` が Linear 系以外を扱わないため）
 - **非 contiguous の事実**: 層は `Var::permute`／`Tensor::permute` の view をそのまま返す（承認記録の文面どおり）。実際に非 contiguous な出力（長さ 1 の軸の stride は `is_contiguous` が無視するため `[2,1,4]` への `add_transpose(1,2)` は連続）の直後に `add_flatten`（reshape）を置くと、tape 経路・host 経路とも同じ `NonContiguousReshape` になる。活性化自体が必要なら間に ReLU を挟めば通る（負の要素は 0 になり値が変わる）。値を保つならモデルを分けて出力を `contiguous()` で連続化してから reshape する（対応する形状で畳み込みが必要なら Conv1d も使えるが、ランク 3 入力が必要で値と形状も変わる）。層内で `contiguous()` するかは本実装では変えておらず、変えるなら別判断（所有者へ戻す論点）
 - 検証: CPU の bit 一致（素朴な添字ループ参照・ランク 2〜5・非対称な順列）、backward（逆順列の勾配と bit 一致）、`gradcheck`（承認済みの閾値組。`checked_elements` も検査）。GPU 実機は新しい Op・カーネルがないため追加せず未実測
+
+## 実装記録（#4406・親 #4405）
+
+- **公開形**: §11 の承認形（承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>）のとおり `Sequential::add_mean(dim: usize, keepdim: bool) -> Result<Self, AutodiffError>` を追加した。層型 `nn::Mean`（autodiff の `nn/reduce_mean.rs`）は facade から再エクスポートしない。公開状態は未公開（次の版で公開予定）
+- **共有関数**: 値計算 `mean_value`（`ops.sum` の後に `n as f32` で 1 回割る。`crates/autodiff/src/reduce_dims.rs`）は `Var::mean`・`Op::Mean` の checkpoint 再計算・`nn::Mean::forward_host` の 3 経路が共有する。入力検査 `mean_reduced_len`（軸範囲 → 縮約長 0 の検査順）も同じ 3 経路が共有する。checkpoint 再計算（`crates/autodiff/src/tape.rs`）も `ops.sum` の前に `mean_reduced_len` を呼び、軸範囲外と縮約長 0 を型付きエラーとして伝播してから値計算を `mean_value` に委譲する。`Var::mean` の挙動・エラー・値の bit は不変（既存の `reduce_dims` テストが無変更で通る）。tape と host で variant・判定順が一致する
+- **新規なし**: `Op`・カーネル・VJP・`unsafe`・依存は追加していない。backward は既存 `Op::Mean` の `mean_vjp`（上流勾配を縮約軸長 `n` で割ってからブロードキャスト）。`1/n` の独立検証として `dx[b,t,d]` が `g[b,d] / T` と bit 一致することを T=3・T=4 で固定した（`crates/autodiff/tests/nn_reduce_mean.rs`）
+- **常駐経路**: `is_pooling() = true` のため、`init_device_param_store`・`init_device_param_store_with_param_groups`・`forward_resident`・`predict_resident`・`predict_resident_input`・`train_step_resident` はいずれも `Unsupported`（`GlobalPool` と同じ fail-closed。`crates/facade/tests/compat_sequential_mean.rs`）
+- **保存・ONNX**: `LayerSpec::Unsupported { kind: "mean" }` を積むため、`save_model` は `ModelIoError::UnsupportedModel`、`OnnxModel::from_sequential` は `OnnxError::UnsupportedLayer`（現行挙動をテストで固定）。**kind `mean`（`params`: `dim`・`keepdim`。v1 も受理・`format_version` 2 のまま）の実装は §11 の承認形として #4407 で行う**（#4407 は test 種別の表題だが、承認済みの実装が残る）。拒否テストは #4407 で往復テストへ反転する
+- **rustdoc**: `add_global_pool`・`add_adaptive_avg_pool1d` に「`[B,T,D]` の系列平均は `add_mean(1, false)`」の相互参照を追加した
+- **検証**: CPU の数値・bit 一致・backward・gradcheck（承認済みの閾値組 `eps=1e-3`・`atol=1e-3`・`rtol=1e-2`・`tau=1e-4` のみ）、`api_surface.rs` の #4406 節（シグネチャ正ガードと自己テスト・定義元インベントリ・層型の再エクスポート否定ガード〈検出範囲は同節冒頭に契約として記載〉）。GPU（CUDA／Metal／ROCm）実機は新しい `Op`・カーネルがないため追加せず**未実測**
+- **不変**: `docs/spec`・CI・`Cargo.toml`・tolerance／baseline・`CLAUDE.md`・`model_io.rs` は変更していない

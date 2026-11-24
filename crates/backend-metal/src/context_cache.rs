@@ -260,6 +260,20 @@ pub(crate) fn cached_mse(ctx: &Arc<MetalContext>) -> Result<Arc<crate::mse::Meta
     get_or_build(cache, on_poison, || crate::mse::MetalMse::new(ctx))
 }
 
+/// [`crate::cross_entropy::MetalCrossEntropy`] スイートをプロセス内キャッシュから取得する
+/// （イシュー #4365。`cached_mse` と同型）。`ops::MetalBackendOps::
+/// cross_entropy_loss_device_tracked`／`cross_entropy_loss_backward_device_tracked` の唯一の呼び出し先。
+pub(crate) fn cached_cross_entropy(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::cross_entropy::MetalCrossEntropy>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::cross_entropy::MetalCrossEntropy>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::cross_entropy::MetalCrossEntropy::new(ctx)
+    })
+}
+
 /// [`crate::nll::MetalNll`] スイートをプロセス内キャッシュから取得する
 /// （イシュー #1738。`cached_mse` と同型）。`ops::MetalBackendOps::
 /// nll_loss`／`nll_loss_backward` の唯一の呼び出し先。
