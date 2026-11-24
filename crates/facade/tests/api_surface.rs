@@ -53623,29 +53623,21 @@ fn axis_swap_branch_reaches_layers(
     root_aliases: &[String],
     nn_aliases: &[String],
 ) -> bool {
-    let is_glob = segs.last().map(String::as_str) == Some("*");
     let core: Vec<&String> = segs
         .iter()
         .filter(|t| !matches!(t.as_str(), "self" | "*" | "crate" | "super"))
         .collect();
-    let (Some(first), Some(last)) = (core.first(), core.last()) else {
+    let Some(last) = core.last() else {
         return false;
     };
+    // glob は「`*` の直前のセグメント = glob 対象モジュール」そのものを判定する（途中に `nn` があるだけの
+    // `nn::loss::*` のような層型へ届かない子モジュールの glob は許容し、`nn::*` は拒否する）。
     if let Some(p) = core.iter().rposition(|t| root_aliases.contains(*t)) {
         let tail = &core[p + 1..];
-        return tail.is_empty()
-            || if is_glob {
-                tail.iter().any(|t| axis_swap_module_like(t, nn_aliases))
-            } else {
-                axis_swap_module_like(last, nn_aliases)
-            };
+        return tail.is_empty() || axis_swap_module_like(last, nn_aliases);
     }
-    // 内部経路で導入済みの `nn` 別名から始まる経路（`pub use core_nn::*;`・`pub use core_nn;`）。
-    if is_glob {
-        nn_aliases.contains(*first)
-    } else {
-        nn_aliases.contains(*last)
-    }
+    // 内部経路で導入済みの `nn` 別名を対象とする経路（`pub use core_nn::*;`・`pub use core_nn;`）。
+    nn_aliases.contains(*last)
 }
 
 /// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
@@ -53662,33 +53654,45 @@ fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String>
     // `optim` 等、層型へ届かないモジュールの名前は追わない（`pub use ...::optim::*;` を誤検知しない）。
     let mut root_aliases: Vec<String> = vec!["fandhe_ai_autodiff".to_string()];
     let mut nn_aliases: Vec<String> = Vec::new();
-    let mut k = 0usize;
-    while k < tokens.len() {
-        if tokens[k] == "use" {
-            let mut end = k + 1;
-            while end < tokens.len() && tokens[end] != ";" {
-                end += 1;
-            }
-            for (segs, alias) in flatten_use_tree(&tokens[k + 1..end.min(tokens.len())], &[]) {
-                let core: Vec<&String> = segs
-                    .iter()
-                    .filter(|t| !matches!(t.as_str(), "self" | "*" | "crate" | "super"))
-                    .collect();
-                let Some(last) = core.last() else { continue };
-                let name = alias.clone().unwrap_or_else(|| (*last).clone());
-                if let Some(p) = core.iter().rposition(|t| root_aliases.contains(*t)) {
-                    if core[p + 1..].is_empty() {
-                        root_aliases.push(name);
-                    } else if axis_swap_module_like(last, &nn_aliases) {
+    // 別名チェーンは `use` の記述順に依存せず解決できる（参照先の `use` が後ろにあっても追えるよう、
+    // 集合が増えなくなるまで全 `use` を再走査する。スコープは区別せず保守的に和集合で扱う）。
+    loop {
+        let before = (root_aliases.len(), nn_aliases.len());
+        let mut k = 0usize;
+        while k < tokens.len() {
+            if tokens[k] == "use" {
+                let mut end = k + 1;
+                while end < tokens.len() && tokens[end] != ";" {
+                    end += 1;
+                }
+                for (segs, alias) in flatten_use_tree(&tokens[k + 1..end.min(tokens.len())], &[]) {
+                    let core: Vec<&String> = segs
+                        .iter()
+                        .filter(|t| !matches!(t.as_str(), "self" | "*" | "crate" | "super"))
+                        .collect();
+                    let Some(last) = core.last() else { continue };
+                    let name = alias.clone().unwrap_or_else(|| (*last).clone());
+                    if let Some(p) = core.iter().rposition(|t| root_aliases.contains(*t)) {
+                        if core[p + 1..].is_empty() {
+                            if !root_aliases.contains(&name) {
+                                root_aliases.push(name);
+                            }
+                        } else if axis_swap_module_like(last, &nn_aliases)
+                            && !nn_aliases.contains(&name)
+                        {
+                            nn_aliases.push(name);
+                        }
+                    } else if nn_aliases.contains(*last) && !nn_aliases.contains(&name) {
                         nn_aliases.push(name);
                     }
-                } else if nn_aliases.contains(*last) {
-                    nn_aliases.push(name);
                 }
+                k = end.max(k + 1);
+            } else {
+                k += 1;
             }
-            k = end.max(k + 1);
-        } else {
-            k += 1;
+        }
+        if before == (root_aliases.len(), nn_aliases.len()) {
+            break;
         }
     }
     let mut i = 0usize;
@@ -53805,6 +53809,11 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "use fandhe_ai_autodiff::{nn as core_nn,};\npub use core_nn;",
         "use fandhe_ai_autodiff::nn::{Linear,};\nuse fandhe_ai_autodiff::nn;\npub use nn::*;",
         "use fandhe_ai_autodiff::nn::Permute::{self as P};\npub use P as Q;",
+        // 別名チェーンの宣言順を入れ替えても検出する（参照先の `use` が後ろにある）。
+        "use core_nn as b;\nuse fandhe_ai_autodiff::nn as core_nn;\npub use b::*;",
+        "use c as d;\nuse b as c;\nuse fandhe_ai_autodiff::nn as b;\npub use d;",
+        "use ad2 as ad3;\nuse fandhe_ai_autodiff as ad2;\npub use ad3::nn::*;",
+        "pub use fandhe_ai_autodiff::nn::*;",
     ] {
         assert!(
             !scan_axis_swap_layer_reexports_and_declarations(bad).is_empty(),
@@ -53822,6 +53831,10 @@ fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
         "use fandhe_ai_autodiff::{nn, optim};\npub use optim::*;",
         "pub use {fandhe_ai_autodiff::nn::LinearVars, fandhe_ai_autodiff::optim::*};",
         "use fandhe_ai_autodiff::nn::{Linear,};\npub use crate::nn::*;",
+        // 層型へ届かない子モジュールの glob は許容する（途中に `nn` があるだけでは違反にしない）。
+        "pub use fandhe_ai_autodiff::nn::loss::*;",
+        "use fandhe_ai_autodiff::nn as core_nn;\npub use core_nn::loss::*;",
+        "use core_nn as b;\nuse fandhe_ai_autodiff::nn as core_nn;\npub use b::loss::*;",
     ] {
         assert!(
             scan_axis_swap_layer_reexports_and_declarations(ok).is_empty(),

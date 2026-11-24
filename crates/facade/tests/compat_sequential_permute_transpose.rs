@@ -386,17 +386,30 @@ fn functional_builder_apply_accepts_axis_swap_block() {
 }
 
 /// #4404 で `save_model` 対応に反転する現行挙動（kind 未登録は `UnsupportedModel`）。
+/// `add_permute`／`add_transpose` は別々に `LayerSpec` を登録するため、両方を表駆動で検証し、
+/// 各 kind（`permute`／`transpose`）が理由に現れること・保存先が作られないことを確かめる。
 #[test]
 fn save_model_is_rejected_until_4404_without_creating_target() {
-    let model = Sequential::new().add_transpose(1, 2).unwrap();
-    let guard = TempDirGuard::new("permute_save_unsupported");
-    let dir = guard.path().join("m");
-    let err = save_model(&model, &dir).unwrap_err();
-    assert!(
-        matches!(err, ModelIoError::UnsupportedModel { .. }),
-        "{err:?}"
-    );
-    assert!(!dir.exists(), "拒否時は保存先に何も作らない");
+    let cases: [(&str, Sequential); 2] = [
+        (
+            "permute",
+            Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
+        ),
+        ("transpose", Sequential::new().add_transpose(1, 2).unwrap()),
+    ];
+    for (kind, model) in cases {
+        let guard = TempDirGuard::new(&format!("permute_save_unsupported_{kind}"));
+        let dir = guard.path().join("m");
+        let err = save_model(&model, &dir).unwrap_err();
+        match &err {
+            ModelIoError::UnsupportedModel { reason } => assert!(
+                reason.contains(&format!("（{kind}）")),
+                "{kind}: 理由に kind が現れない: {reason}"
+            ),
+            other => panic!("{kind}: UnsupportedModel 以外: {other:?}"),
+        }
+        assert!(!dir.exists(), "{kind}: 拒否時は保存先に何も作らない");
+    }
 }
 
 /// #4404 で export 対応に反転する現行挙動。
