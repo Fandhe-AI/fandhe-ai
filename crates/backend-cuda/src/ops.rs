@@ -2871,6 +2871,11 @@ impl CudaBackendOps {
                 "{name}: numel={numel} must fit in i32 (kernel argument type)"
             )));
         }
+        // 空形状の早期 return より前にハンドル型を検証する（正規の空ハンドル `storage: None` は許容）。
+        let src_handle = src
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
         let mut resident_generations = vec![src.buffer().generation()];
         if let Some(o) = out.as_deref() {
             check_into_out(o, self.ordinal, &shape)?;
@@ -2910,10 +2915,6 @@ impl CudaBackendOps {
             return Ok(Some(empty));
         }
 
-        let src_handle = src
-            .buffer()
-            .downcast_handle::<CudaBufferHandle>()
-            .ok_or(BackendError::DeviceMismatch)?;
         let Some(src_full) = src_handle.storage.as_ref() else {
             return Err(BackendError::DeviceAllocationFailed(format!(
                 "{name}: src buffer has numel > 0 but no device allocation"
@@ -2984,6 +2985,15 @@ impl CudaBackendOps {
         let plan = crate::relu_mask_model::plan_relu_mask(g.shape(), g_layout, v.shape())?;
         let logical = plan.logical_shape();
         let numel = plan.numel;
+        // 空形状の早期 return より前にハンドル型を検証する（正規の空ハンドル `storage: None` は許容）。
+        let g_handle = g
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let v_handle = v
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
         let mut resident_generations = vec![g.buffer().generation(), v.buffer().generation()];
         if let Some(o) = out.as_deref() {
             check_into_out(o, self.ordinal, &logical)?;
@@ -3021,19 +3031,11 @@ impl CudaBackendOps {
             return Ok(Some(empty));
         }
 
-        let g_handle = g
-            .buffer()
-            .downcast_handle::<CudaBufferHandle>()
-            .ok_or(BackendError::DeviceMismatch)?;
         let Some(g_full) = g_handle.storage.as_ref() else {
             return Err(BackendError::DeviceAllocationFailed(format!(
                 "{name}: g buffer has numel > 0 but no device allocation"
             )));
         };
-        let v_handle = v
-            .buffer()
-            .downcast_handle::<CudaBufferHandle>()
-            .ok_or(BackendError::DeviceMismatch)?;
         let Some(v_full) = v_handle.storage.as_ref() else {
             return Err(BackendError::DeviceAllocationFailed(format!(
                 "{name}: v buffer has numel > 0 but no device allocation"

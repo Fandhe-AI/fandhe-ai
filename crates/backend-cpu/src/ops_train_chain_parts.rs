@@ -116,6 +116,15 @@ fn view_slice<'a>(v: &DeviceBufferView<'a>) -> Result<&'a [f32], BackendError> {
         .ok_or_else(|| invalid(format!("view range [{}, {end}) exceeds buffer", v.offset())))
 }
 
+/// ビューのバッファが CPU ハンドルであることだけを検証する（範囲・要素は見ない）。
+/// 空形状の早期 return より前に呼び、ハンドル型違いの空ビューを `DeviceMismatch` で拒否する（設計 §3）。
+fn check_cpu_handle(v: &DeviceBufferView<'_>) -> Result<(), BackendError> {
+    v.buffer()
+        .downcast_handle::<CpuBufferHandle>()
+        .map(|_| ())
+        .ok_or(BackendError::DeviceMismatch)
+}
+
 fn buffer_slice(b: &DeviceBuffer<f32>) -> Result<&[f32], BackendError> {
     if b.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
@@ -328,6 +337,7 @@ pub(super) fn activation_forward_device_core(
     if src.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
     }
+    check_cpu_handle(&src)?;
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, &shape)?;
     }
@@ -403,6 +413,8 @@ pub(super) fn activation_backward_device_core(
     if src.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
     }
+    check_cpu_handle(&g)?;
+    check_cpu_handle(&src)?;
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, &logical)?;
     }
