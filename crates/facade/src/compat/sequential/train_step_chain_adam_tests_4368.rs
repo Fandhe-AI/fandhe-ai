@@ -601,14 +601,15 @@ pub(super) fn carry_over_adam_bit_exact(device: Device, decoupled: bool) {
 
         let tally = tally_carry_over(&loss_a, &loss_c, &params_b, &params_c);
         tally.finish(
-            &format!("carry-over {device:?} decoupled={decoupled}"),
+            &format!("carry-over {device:?} {}", opts_label(&opts)),
             Judge::Bits,
         );
     }
 }
 
 /// 持ち越し比較の損失（各 step）と全パラメータを 1 つの `Req2Tally` へ積む。最初の不一致で止めず全要素を集計し、
-/// 合否は呼び出し側が `finish`（出力してから判定）で決める。長さ・個数の不一致は従来どおり即失敗にする。
+/// 合否は呼び出し側が `finish`（出力してから判定）で決める。要素列（損失列・各パラメータ）の長さの不一致は従来どおり即失敗にする。
+/// パラメータ数の不一致も即失敗にする（以前は `zip` で短い方に合わせ、余分なテンソルを比較していなかった）。
 fn tally_carry_over(
     loss_carry: &[f32],
     loss_cont: &[f32],
@@ -642,10 +643,25 @@ fn carry_over_tally_counts_every_mismatch_before_failing() {
     assert!(tally.max_abs >= 1.0);
     let r = std::panic::catch_unwind(|| tally.finish("self-test carry", Judge::Bits));
     assert!(r.is_err(), "bit 不一致があれば Judge::Bits は失敗する");
-    // NaN のクラス一致は不一致に数えず、長さ違いは即失敗のまま。
-    let ok = tally_carry_over(&[f32::NAN], &[f32::NAN], &[], &[]);
-    assert_eq!(ok.bit_mismatch, 0);
+    // ビット表現の異なる NaN 同士でもクラス一致として不一致に数えず、`Judge::Bits` は通る。
+    let (nan_a, nan_b) = (f32::from_bits(0x7fc0_0001), f32::from_bits(0xffc0_0002));
+    assert!(nan_a.is_nan() && nan_b.is_nan() && nan_a.to_bits() != nan_b.to_bits());
+    let ok = tally_carry_over(&[nan_a], &[nan_b], &[t(&[nan_a])], &[t(&[nan_b])]);
+    assert_eq!((ok.compared, ok.bit_mismatch), (2, 0));
+    ok.finish("self-test carry NaN", Judge::Bits);
+    // 損失列の長さ・パラメータの要素数・パラメータ数の違いは即失敗。
     assert!(std::panic::catch_unwind(|| tally_carry_over(&[1.0], &[1.0, 2.0], &[], &[])).is_err());
+    let one = [t(&[1.0])];
+    let longer = [t(&[1.0, 2.0])];
+    let two = [t(&[1.0]), t(&[2.0])];
+    let fails = |a: &[Tensor<f32>], b: &[Tensor<f32>]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tally_carry_over(&[], &[], a, b);
+        }))
+        .is_err()
+    };
+    assert!(fails(&one, &longer));
+    assert!(fails(&one, &two) && fails(&two, &one));
 }
 
 #[test]
