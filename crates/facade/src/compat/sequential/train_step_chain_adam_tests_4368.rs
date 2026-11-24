@@ -43,6 +43,112 @@ fn assert_bits_or_nan_class(actual: &[u32], expected: &[u32], what: &str) {
     }
 }
 
+/// 比較の判定方式（#4369）。
+/// - `Bits`: bit 一致（NaN のみクラス一致）。両経路が同じカーネルで更新する MSE 向け。
+/// - `Req2`: REQ-2 統一複合判定（`composite_close_f32`。非有限値は不合格。tolerance は変えない）。
+///   Tape 側の CrossEntropy がホスト計算の経路など、bit 一致が保証されない組み合わせ向け。
+///   bit 不一致件数・最大の絶対誤差・相対誤差は**判定より先に**出力する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Judge {
+    Bits,
+    Req2,
+}
+
+/// `Judge::Req2` の集計（比較した要素数・bit 不一致数・最大誤差・判定外れの最初の例）。
+#[derive(Default, Debug)]
+pub(super) struct Req2Tally {
+    pub(super) compared: usize,
+    pub(super) bit_mismatch: usize,
+    pub(super) max_abs: f64,
+    pub(super) max_rel: f64,
+    pub(super) first_fail: Option<String>,
+    pub(super) fails: usize,
+    /// 非有限（NaN・inf）の不一致件数。最大誤差は無限大として集計する。
+    pub(super) nonfinite_mismatch: usize,
+    /// bit 不一致（NaN のクラス一致は除く）の最初の例。`Judge::Bits` の合否に使う。
+    pub(super) first_bit_mismatch: Option<String>,
+}
+
+impl Req2Tally {
+    fn add(&mut self, actual: &[f32], expected: &[f32], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: len");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            self.compared += 1;
+            if a.to_bits() != e.to_bits() && !(a.is_nan() && e.is_nan()) {
+                self.bit_mismatch += 1;
+                self.first_bit_mismatch
+                    .get_or_insert_with(|| format!("{what} idx {i}: {a} vs {e}"));
+            }
+            let diff = (f64::from(a) - f64::from(e)).abs();
+            let scale = f64::from(a).abs().max(f64::from(e).abs()).max(1e-12);
+            if diff.is_finite() {
+                self.max_abs = self.max_abs.max(diff);
+                self.max_rel = self.max_rel.max(diff / scale);
+            } else if a.to_bits() != e.to_bits() && !(a.is_nan() && e.is_nan()) {
+                // 非有限の不一致（NaN と数、inf と有限など）は誤差を無限大として集計する。
+                self.nonfinite_mismatch += 1;
+                self.max_abs = f64::INFINITY;
+                self.max_rel = f64::INFINITY;
+            }
+            // 非有限値（NaN・inf の不一致を含む）は不合格。
+            if !(a.is_finite() && e.is_finite() && composite_close_f32(a, e)) {
+                self.fails += 1;
+                self.first_fail
+                    .get_or_insert_with(|| format!("{what} idx {i}: {a} vs {e}"));
+            }
+        }
+    }
+
+    /// bit 一致と REQ-2 の両方の結果を**判定より先に**出力してから、`judge` で合否を決める
+    /// （`Bits` は bit 不一致 0 が合格、`Req2` は統一複合判定の外れ 0 が合格）。
+    fn finish(&self, label: &str, judge: Judge) {
+        println!(
+            "{label}: judge={judge:?} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} nonfinite_mismatch={} req2_fails={}",
+            self.compared,
+            self.bit_mismatch,
+            self.max_abs,
+            self.max_rel,
+            self.nonfinite_mismatch,
+            self.fails
+        );
+        match judge {
+            Judge::Bits => assert_eq!(
+                self.bit_mismatch, 0,
+                "{label}: bit 不一致 {:?}",
+                self.first_bit_mismatch
+            ),
+            Judge::Req2 => assert_eq!(self.fails, 0, "{label}: REQ-2 外れ {:?}", self.first_fail),
+        }
+    }
+}
+
+/// 2 つの列を集計へ積む（合否は `Req2Tally::finish` が `judge` に従って出力後に決める）。
+fn judge_slices(
+    _judge: Judge,
+    tally: &mut Req2Tally,
+    actual: &[f32],
+    expected: &[f32],
+    what: &str,
+) {
+    tally.add(actual, expected, what);
+}
+
+/// 実測ログ用の構成ラベル（optimizer の種類・weight_decay・学習率）。lr が step ごとに変わる列は
+/// 最小〜最大を示す。
+fn opts_label(opts: &[ResidentChainOptimizer]) -> String {
+    let one = |o: &ResidentChainOptimizer| match o {
+        ResidentChainOptimizer::Adam(c) => ("Adam", c.weight_decay, c.lr),
+        ResidentChainOptimizer::AdamW(c) => ("AdamW", c.weight_decay, c.lr),
+        ResidentChainOptimizer::Sgd(c) => ("Sgd", c.weight_decay, c.lr),
+        _ => ("other", f32::NAN, f32::NAN),
+    };
+    let (name, wd, _) = one(&opts[0]);
+    let lrs: Vec<f32> = opts.iter().map(|o| one(o).2).collect();
+    let lo = lrs.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = lrs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    format!("{name} wd={wd} lr={lo}..{hi} steps={}", opts.len())
+}
+
 /// Adam（`decoupled == false`）／AdamW（`true`）の設定。`lr` 以外は固定。
 fn adam_opt(decoupled: bool, lr: f32, weight_decay: f32) -> ResidentChainOptimizer {
     if decoupled {
@@ -69,6 +175,20 @@ fn chain_step(
     y: &ResidentTensor,
     opt: &ResidentChainOptimizer,
 ) -> f32 {
+    chain_step_between(model, tape, store, x, y, opt, &mut || {})
+}
+
+/// [`chain_step`] の、チェーン区間の直後（loss の読み出し前）に `between` を挟める版（実機の
+/// 待ち回数の計測用。`TrainStepLoss` を公開面へ出さないため、読み出しまでをここで完結させる）。
+fn chain_step_between(
+    model: &Sequential,
+    tape: &Tape,
+    store: &mut DeviceParamStore,
+    x: &ResidentTensor,
+    y: &ResidentTensor,
+    opt: &ResidentChainOptimizer,
+    between: &mut dyn FnMut(),
+) -> f32 {
     let leaves = store.snapshot_resident_params(&tape.0).unwrap();
     let steps = model.build_device_chain_steps(&leaves).unwrap();
     let handle = train_step_device_chain_with_optimizer(
@@ -81,6 +201,7 @@ fn chain_step(
         ResidentChainLoss::Mse,
     )
     .unwrap();
+    between();
     store.read_train_step_loss(&tape.0, &handle).unwrap()
 }
 
@@ -112,13 +233,15 @@ fn tape_step(
 
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は同一デバイスの Tape 参照で、`opts`
 /// （1 要素が 1 step。lr を epoch ごとに変える列を含む）どおりに学習して step ごとの loss と
-/// 全パラメータの bit 一致を確かめる。#4369 が実機で再利用する。
+/// 全パラメータの一致（`judge`）を確かめる。実機テスト（#4369）が再利用する。
 pub(super) fn compare_chain_with_tape_adam(
     device: Device,
+    judge: Judge,
     dims: &[usize],
     batch: usize,
     opts: &[ResidentChainOptimizer],
 ) {
+    let mut tally = Req2Tally::default();
     let model = build_mlp(dims);
     let x = host_tensor(11, &[batch, dims[0]]);
     let y = host_tensor(12, &[batch, *dims.last().unwrap()]);
@@ -132,22 +255,30 @@ pub(super) fn compare_chain_with_tape_adam(
     for (step, opt) in opts.iter().enumerate() {
         let loss_a = chain_step(&model, &tape_a, &mut store_a, &x_res, &y_res, opt);
         let loss_b = tape_step(device, &model, &mut store_b, &x, &y, opt);
-        assert_bits_or_nan_class(
-            &[loss_a.to_bits()],
-            &[loss_b.to_bits()],
+        judge_slices(
+            judge,
+            &mut tally,
+            &[loss_a],
+            &[loss_b],
             &format!("{dims:?} step {step} loss"),
         );
         let pa = tape_a.sync_device_param_store_to_host(&store_a).unwrap();
         let pb = tape_a.sync_device_param_store_to_host(&store_b).unwrap();
         assert_eq!(pa.len(), pb.len());
         for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
-            assert_bits_or_nan_class(
-                &bits(a),
-                &bits(b),
+            judge_slices(
+                judge,
+                &mut tally,
+                &flat(a),
+                &flat(b),
                 &format!("{dims:?} step {step} param {i}"),
             );
         }
     }
+    tally.finish(
+        &format!("MSE {device:?} {dims:?} batch {batch} {}", opts_label(opts)),
+        judge,
+    );
 }
 
 fn constant_lr(decoupled: bool, lr: f32, wd: f32, steps: usize) -> Vec<ResidentChainOptimizer> {
@@ -162,6 +293,7 @@ fn cpu_adam_chain_matches_tape_path_bit_exact_two_layers() {
         for wd in [0.0f32, 1e-2] {
             compare_chain_with_tape_adam(
                 Device::Cpu,
+                Judge::Bits,
                 &[96, 64, 10],
                 64,
                 &constant_lr(decoupled, 1e-2, wd, 4),
@@ -177,6 +309,7 @@ fn cpu_adam_chain_matches_tape_path_bit_exact_three_layers() {
         for wd in [0.0f32, 1e-2] {
             compare_chain_with_tape_adam(
                 Device::Cpu,
+                Judge::Bits,
                 &[96, 64, 32, 10],
                 64,
                 &constant_lr(decoupled, 5e-3, wd, 3),
@@ -191,12 +324,14 @@ fn cpu_adam_chain_matches_tape_path_bit_exact_odd_shapes() {
     for decoupled in [false, true] {
         compare_chain_with_tape_adam(
             Device::Cpu,
+            Judge::Bits,
             &[7, 13, 5],
             1,
             &constant_lr(decoupled, 1e-2, 1e-2, 3),
         );
         compare_chain_with_tape_adam(
             Device::Cpu,
+            Judge::Bits,
             &[7, 13, 3, 5],
             9,
             &constant_lr(decoupled, 1e-2, 0.0, 3),
@@ -213,7 +348,7 @@ fn cpu_adam_chain_matches_tape_path_with_per_epoch_lr() {
             .iter()
             .map(|&lr| adam_opt(decoupled, lr, 1e-2))
             .collect();
-        compare_chain_with_tape_adam(Device::Cpu, &[32, 16, 4], 8, &opts);
+        compare_chain_with_tape_adam(Device::Cpu, Judge::Bits, &[32, 16, 4], 8, &opts);
     }
 }
 
@@ -416,19 +551,19 @@ fn cpu_adam_chain_matches_host_optimizer_and_exports_host_state() {
 }
 
 /// 持ち越し: N step → params 同期＋export → 新しい store に import → M step が、連続 N+M step と
-/// bit 一致する（同じバッチ列。shuffle・callback なしの範囲に限る）。
-#[test]
-fn cpu_adam_state_carries_over_to_a_fresh_store_bit_exact() {
+/// bit 一致する（同じバッチ列。shuffle・callback なしの範囲に限る）。`decoupled` は AdamW（true）／Adam（false）で、
+/// 呼び出し側が optimizer ごとに独立したケースとして実行する（片方の panic でもう片方が比較されない事態を避ける）。
+pub(super) fn carry_over_adam_bit_exact(device: Device, decoupled: bool) {
     let dims = [24usize, 16, 8, 4];
     let (n, m) = (3usize, 2usize);
-    for decoupled in [false, true] {
+    {
         let opts: Vec<_> = (0..n + m)
             .map(|i| adam_opt(decoupled, if i < n { 1e-2 } else { 4e-3 }, 1e-2))
             .collect();
         let x = host_tensor(41, &[8, dims[0]]);
         let y = host_tensor(42, &[8, 4]);
         let model = build_mlp(&dims);
-        let tape = crate::tape();
+        let tape = crate::tape_for(device).expect("実機が必要");
 
         // 連続 N+M。
         let mut store_c = model.init_device_param_store(&tape).unwrap();
@@ -471,6 +606,12 @@ fn cpu_adam_state_carries_over_to_a_fresh_store_bit_exact() {
             assert_bits_or_nan_class(&bits(a), &bits(b), &format!("carry-over param {i}"));
         }
     }
+}
+
+#[test]
+fn cpu_adam_state_carries_over_to_a_fresh_store_bit_exact() {
+    carry_over_adam_bit_exact(Device::Cpu, false);
+    carry_over_adam_bit_exact(Device::Cpu, true);
 }
 
 // ---- export／import の異常系（CPU 実体） ----
@@ -848,14 +989,16 @@ fn ce_targets(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
 }
 
 /// 新入口（損失 `CrossEntropyMean`）のチェーンと、同一デバイス（`device`）の Tape 参照
-/// （`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）を bit 一致で比べる
-/// （NaN のみクラス一致）。#4369 が実機で再利用する。
+/// （`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）
+/// を `judge` で比べる。実機テスト（#4369）が再利用する。
 pub(super) fn compare_ce_chain_with_tape(
     device: Device,
+    judge: Judge,
     dims: &[usize],
     batch: usize,
     opts: &[ResidentChainOptimizer],
 ) {
+    let mut tally = Req2Tally::default();
     let model = build_mlp(dims);
     let classes = *dims.last().unwrap();
     let x = host_tensor(31, &[batch, dims[0]]);
@@ -903,21 +1046,29 @@ pub(super) fn compare_ce_chain_with_tape(
             _ => unreachable!("テストが使う optimizer は Sgd／Adam／AdamW のみ"),
         }
         .unwrap();
-        assert_bits_or_nan_class(
-            &[loss_a.to_bits()],
-            &[loss_b.to_bits()],
+        judge_slices(
+            judge,
+            &mut tally,
+            &[loss_a],
+            &[loss_b],
             &format!("CE {dims:?} step {step} loss"),
         );
         let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
         let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
         for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
-            assert_bits_or_nan_class(
-                &bits(a),
-                &bits(b),
+            judge_slices(
+                judge,
+                &mut tally,
+                &flat(a),
+                &flat(b),
                 &format!("CE {dims:?} step {step} param {i}"),
             );
         }
     }
+    tally.finish(
+        &format!("CE {device:?} {dims:?} batch {batch} {}", opts_label(opts)),
+        judge,
+    );
 }
 
 #[test]
@@ -935,8 +1086,8 @@ fn cpu_ce_chain_via_optimizer_entry_matches_tape_path_bit_exact() {
         constant_lr(true, 1e-2, 1e-2, 4),
         vec![sgd; 3],
     ] {
-        compare_ce_chain_with_tape(Device::Cpu, &[24, 16, 8, 5], 8, &opts);
-        compare_ce_chain_with_tape(Device::Cpu, &[7, 13, 5], 1, &opts);
+        compare_ce_chain_with_tape(Device::Cpu, Judge::Bits, &[24, 16, 8, 5], 8, &opts);
+        compare_ce_chain_with_tape(Device::Cpu, Judge::Bits, &[7, 13, 5], 1, &opts);
     }
 }
 
@@ -1326,6 +1477,269 @@ fn import_step_export_import_round_trips_in_the_negligible_region() {
                 import_adam_state(&mut s2, &tape.0, &opt, &state2)
                     .unwrap_or_else(|e| panic!("beta1 {beta1} n {n} pow1 {pow1:e}: {e:?}"));
             }
+        }
+    }
+}
+
+// ---- 判定器の自己テストと CPU での `Req2` 経路（CI 実行。実機テストが空振りしないことの担保） ----
+
+/// `Req2` の集計は、外れ値・NaN・無限大を落とし、bit 不一致だが複合判定内の差は通す。
+#[test]
+fn req2_tally_rejects_outliers_and_non_finite_and_accepts_close_values() {
+    let mut ok = Req2Tally::default();
+    let a = [1.0f32, 2.0, 1e-9];
+    // 1 ulp ずれ・絶対誤差が小さい差は合格だが、bit は不一致として数える。
+    let b = [f32::from_bits(1.0f32.to_bits() + 1), 2.0, 3e-9];
+    ok.add(&a, &b, "close");
+    assert_eq!((ok.compared, ok.fails), (3, 0));
+    assert_eq!(ok.bit_mismatch, 2);
+    ok.finish("self-test ok", Judge::Req2);
+    for bad in [
+        ([1.0f32], [1.1f32]),
+        ([f32::NAN], [1.0]),
+        ([1.0], [f32::NAN]),
+        ([f32::INFINITY], [f32::INFINITY]),
+        ([f32::NAN], [f32::NAN]),
+    ] {
+        let mut t = Req2Tally::default();
+        t.add(&bad.0, &bad.1, "bad");
+        assert_eq!(t.fails, 1, "{bad:?}");
+    }
+}
+
+/// 判定に外れると `finish` が panic する（出力は先に出る）。
+#[test]
+#[should_panic(expected = "REQ-2 外れ")]
+fn req2_tally_finish_panics_after_printing_when_a_value_is_out() {
+    let mut t = Req2Tally::default();
+    t.add(&[1.0], &[2.0], "out");
+    t.finish("self-test out", Judge::Req2);
+}
+
+/// CPU でも `Req2` を通す（bit 不一致は 0 のはず）。実機で使う比較経路が CI で動くことの担保。
+#[test]
+fn cpu_req2_judge_path_runs_for_mse_and_ce() {
+    let opts = constant_lr(true, 1e-2, 1e-2, 3);
+    compare_chain_with_tape_adam(Device::Cpu, Judge::Req2, &[24, 16, 8, 4], 8, &opts);
+    compare_ce_chain_with_tape(Device::Cpu, Judge::Req2, &[24, 16, 8, 5], 8, &opts);
+}
+
+// ---- 実機（#4369）。`#[ignore]`。CUDA／Metal のコンテキストは #3251 のテストと共有のため同じ lock を使う ----
+
+/// 構成ごとの比較を実行し、厳密判定（`Judge::Bits`）の失敗を集めて最後にまとめて panic する。
+/// 最初の bit 不一致で打ち切ると後続構成の実測が得られないため、各構成の出力を先に全部出してから失敗させる
+/// （判定は緩めない。1 件でも外れれば試験は失敗）。
+#[cfg(any(unix, target_os = "macos"))]
+fn run_cases(cases: Vec<(String, Box<dyn FnOnce()>)>) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "判定に外れた構成: {failed:?}");
+}
+
+/// 実機共通の本体（CUDA・Metal の両方が呼ぶ）。
+#[cfg(any(unix, target_os = "macos"))]
+fn device_adam_suite(device: Device) {
+    // MSE × Adam／AdamW × weight_decay 0／>0。実機は未測定のため、bit 不一致件数と REQ-2 統一複合判定の
+    // 結果の両方を記録する（`Judge::Bits`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
+    // 実測値を記録したうえで `Judge::Bits`（厳密判定）へ固定する。許容誤差定数は変えない。
+    let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
+    let mut add =
+        |name: String, dims: Vec<usize>, batch: usize, opts: Vec<ResidentChainOptimizer>| {
+            cases.push((
+                name,
+                Box::new(move || {
+                    compare_chain_with_tape_adam(device, Judge::Bits, &dims, batch, &opts)
+                }),
+            ));
+        };
+    for decoupled in [false, true] {
+        for wd in [0.0f32, 1e-2] {
+            add(
+                format!("mse decoupled={decoupled} wd={wd} 784-256-10"),
+                vec![784, 256, 10],
+                64,
+                constant_lr(decoupled, 1e-2, wd, 4),
+            );
+            add(
+                format!("mse decoupled={decoupled} wd={wd} 784-128-64-10"),
+                vec![784, 128, 64, 10],
+                64,
+                constant_lr(decoupled, 5e-3, wd, 3),
+            );
+        }
+        // 端数形状（batch 1・奇数幅）。
+        add(
+            format!("mse decoupled={decoupled} 7-13-5"),
+            vec![7, 13, 5],
+            1,
+            constant_lr(decoupled, 1e-2, 1e-2, 3),
+        );
+        // epoch ごとの lr 変更。
+        add(
+            format!("mse decoupled={decoupled} per-epoch-lr"),
+            vec![32, 16, 4],
+            8,
+            per_epoch_lr(decoupled),
+        );
+    }
+    // 状態の書き出し → 取り込みの持ち越し。MSE 比較が外れても実行されるよう同じ run_cases に含める。
+    for (name, decoupled) in [("carry-over adam", false), ("carry-over adamw", true)] {
+        cases.push((
+            name.to_string(),
+            Box::new(move || carry_over_adam_bit_exact(device, decoupled)),
+        ));
+    }
+    run_cases(cases);
+}
+
+/// epoch ごとに lr を変える構成（実機の MSE・CE 共通）。
+#[cfg(any(unix, target_os = "macos"))]
+fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
+    [1e-2f32, 1e-2, 5e-3, 5e-3, 1e-3]
+        .iter()
+        .map(|&lr| adam_opt(decoupled, lr, 1e-2))
+        .collect()
+}
+
+/// 実機共通の CE 本体。未実測のため既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
+/// 先に出力する。決定記録 #4369 節の 3 層構成（784-128-64-10）と epoch ごとの学習率変更も MSE と同様に検査する。
+/// bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
+/// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
+#[cfg(any(unix, target_os = "macos"))]
+fn device_adam_ce_suite(device: Device) {
+    let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
+    let mut add = |name: String,
+                   dims: Vec<usize>,
+                   batch: usize,
+                   opts: Vec<ResidentChainOptimizer>| {
+        cases.push((
+            name,
+            Box::new(move || compare_ce_chain_with_tape(device, Judge::Bits, &dims, batch, &opts)),
+        ));
+    };
+    for decoupled in [false, true] {
+        for wd in [0.0f32, 1e-2] {
+            add(
+                format!("ce decoupled={decoupled} wd={wd} 784-256-10"),
+                vec![784, 256, 10],
+                64,
+                constant_lr(decoupled, 1e-2, wd, 4),
+            );
+            add(
+                format!("ce decoupled={decoupled} wd={wd} 784-128-64-10"),
+                vec![784, 128, 64, 10],
+                64,
+                constant_lr(decoupled, 5e-3, wd, 3),
+            );
+        }
+        add(
+            format!("ce decoupled={decoupled} 7-13-5"),
+            vec![7, 13, 5],
+            1,
+            constant_lr(decoupled, 1e-2, 1e-2, 3),
+        );
+        add(
+            format!("ce decoupled={decoupled} per-epoch-lr"),
+            vec![32, 16, 4],
+            8,
+            per_epoch_lr(decoupled),
+        );
+    }
+    run_cases(cases);
+}
+
+/// CUDA 実機。既定設定（`set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない）。
+#[cfg(unix)]
+mod cuda {
+    use super::*;
+    use crate::compat::sequential::train_step_chain_tests_3251::cuda::lock;
+
+    #[test]
+    #[ignore = "CUDA 実機依存。CI では実行しない"]
+    fn cuda_adam_chain_matches_tape_path_and_carries_state_over() {
+        let _g = lock();
+        device_adam_suite(Device::Cuda(0));
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（常駐チェーンの CrossEntropy 部品 #4364 が必要）。CI では実行しない"]
+    fn cuda_adam_ce_chain_matches_tape_path() {
+        let _g = lock();
+        device_adam_ce_suite(Device::Cuda(0));
+    }
+}
+
+/// Metal 実機。
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+    use crate::compat::sequential::train_step_chain_tests_3251::metal::lock;
+    use fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot;
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_adam_chain_matches_tape_path_and_carries_state_over() {
+        let _g = lock();
+        device_adam_suite(Device::Metal);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機依存（常駐チェーンの CrossEntropy 部品 #4365 が必要）。CI では実行しない"]
+    fn metal_adam_ce_chain_matches_tape_path() {
+        let _g = lock();
+        device_adam_ce_suite(Device::Metal);
+    }
+
+    /// 定常状態の Adam／AdamW の 1 step で、チェーン区間の `waitUntilCompleted` は 0、loss を読むまでで 1
+    /// （決定記録 §12 のホスト待ち <= 1）。encode 数は出力するだけで期待値を作らない。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_adam_chain_step_issues_exactly_one_wait() {
+        let _g = lock();
+        let dims = [784usize, 256, 10];
+        for decoupled in [false, true] {
+            let model = build_mlp(&dims);
+            let tape = crate::tape_for(Device::Metal).expect("Metal 実機が必要");
+            let mut store = model.init_device_param_store(&tape).unwrap();
+            let x = tape
+                .upload_resident(&store, &host_tensor(21, &[64, 784]))
+                .unwrap();
+            let y = tape
+                .upload_resident(&store, &host_tensor(22, &[64, 10]))
+                .unwrap();
+            let opt = adam_opt(decoupled, 1e-2, 1e-2);
+            // パイプラインのコンパイルと pool を定常状態にする。
+            for _ in 0..3 {
+                chain_step(&model, &tape, &mut store, &x, &y, &opt);
+            }
+            let s0 = __diagnostic_batch_counters_snapshot().unwrap();
+            let mut s1 = s0;
+            let loss = chain_step_between(&model, &tape, &mut store, &x, &y, &opt, &mut || {
+                s1 = __diagnostic_batch_counters_snapshot().unwrap();
+            });
+            let s2 = __diagnostic_batch_counters_snapshot().unwrap();
+            println!(
+                "Adam(decoupled={decoupled}): chain encode={} wait={} / read: wait={} loss={loss}",
+                s1.encode_calls - s0.encode_calls,
+                s1.wait_until_completed - s0.wait_until_completed,
+                s2.wait_until_completed - s1.wait_until_completed,
+            );
+            assert!(loss.is_finite());
+            assert_eq!(s1.wait_until_completed - s0.wait_until_completed, 0);
+            assert_eq!(s2.wait_until_completed - s0.wait_until_completed, 1);
+            // 終了時の同期（重み + 状態）の wait 数は出力だけ（#4376 が縮約する対象。期待値を作らない）。
+            let s3 = __diagnostic_batch_counters_snapshot().unwrap();
+            let _ = tape.sync_device_param_store_to_host(&store).unwrap();
+            let _ = export_adam_state(&store, &tape.0).unwrap();
+            let s4 = __diagnostic_batch_counters_snapshot().unwrap();
+            println!(
+                "end-of-fit (sync_to_host + export): wait={}",
+                s4.wait_until_completed - s3.wait_until_completed
+            );
         }
     }
 }
