@@ -53486,7 +53486,13 @@ fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
     let cleaned = cleaned.replace("r#", "");
     let mut hits = Vec::new();
     for stmt in cleaned.split(';') {
-        let norm = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        // `pub use{...}`・`pub use*`・`pub use::a` のように `use` の直後に空白なしで記号が
+        // 続く形も `pub use ` で拾えるよう、`{`・`*`・`:` の前後へ空白を補ってから正規化する。
+        let spaced = stmt
+            .replace('{', " { ")
+            .replace('*', " * ")
+            .replace(':', " : ");
+        let norm = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
         if let Some(pos) = norm.find("pub use ") {
             // `pub use` が文頭（直前が識別子文字でない位置）にある場合だけ対象にする。
             let head_ok = pos == 0 || !is_ident_char(norm.as_bytes()[pos - 1] as char);
@@ -53544,6 +53550,8 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
         "pub use fandhe_ai_autodiff::nn::{Linear, Mean};",
         "pub use fandhe_ai_autodiff::nn::{\n    Linear,\n    Mean as SeriesMean,\n};",
         "pub use fandhe_ai_autodiff::nn::r#Mean;",
+        "pub use{fandhe_ai_autodiff::nn::Mean};",
+        "pub use{fandhe_ai_autodiff::nn::{Linear, Mean}};",
         "pub use fandhe_ai_autodiff::*;",
         "pub use fandhe_ai_autodiff::nn::*;",
         "pub use crate::nn::*;",
