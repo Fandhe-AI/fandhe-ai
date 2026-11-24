@@ -1295,28 +1295,12 @@ impl<'t> Var<'t> {
     /// 機能の実装は本節の再適用を要しない」）。
     pub fn mean(&self, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
         let shape = self.shape();
-        reduce_out_shape(&shape, dim)?;
-        let n: usize = match dim {
-            None => shape.iter().product(),
-            Some(axis) => shape[axis],
-        };
-        if n == 0 {
-            return Err(AutodiffError::InvalidArgument(
-                "Var::mean: 縮約対象の要素数が 0 です".to_string(),
-            ));
-        }
+        let n = crate::reduce_dims::mean_reduced_len(&shape, dim)?;
         let input_val = {
             let nodes = self.tape.nodes.borrow();
             materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone()
         };
-        let sum_value = self.tape.ops().sum(&input_val, dim)?;
-        let value = {
-            let data: Vec<f32> = eval::dense_vec(&sum_value)
-                .into_iter()
-                .map(|v| v / n as f32)
-                .collect();
-            eval::build_tensor(data, sum_value.shape())
-        };
+        let value = crate::reduce_dims::mean_value(self.tape.ops(), &input_val, dim, n)?;
         let id = self.tape.push_eager(
             Op::Mean {
                 input: self.id,

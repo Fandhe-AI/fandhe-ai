@@ -53364,3 +53364,238 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
     }
     false
 }
+// =====================================================================
+// イシュー #4406（親 #4405。設計 #4400・承認 #4401）: `compat::Sequential::add_mean`
+// の facade 公開の正ガード。公開形は `docs/compat-permute-mean-pool-fit-verbose-decision.md`
+// §11 の承認形（`add_mean(dim, keepdim) -> Result<Self, AutodiffError>` の 1 メソッドだけ）で、
+// 層型 `nn::Mean`（autodiff の `nn/reduce_mean.rs`）は facade から再エクスポートしない。
+// =====================================================================
+
+const ADD_MEAN_PARAMS: &str = "mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError>";
+
+/// `compat::Sequential::add_mean` が承認シグネチャで 1 件だけ存在する。
+#[test]
+fn compat_sequential_add_mean_has_approved_signature() {
+    let path = facade_crate_root().join("src/compat/sequential.rs");
+    let content = read_to_string_or_panic(&path);
+    let cleaned: String = strip_comments_and_literals(&content).iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    assert_eq!(count_fn_declarations_by_name(&tokens, "add_mean"), 1);
+    assert!(
+        sequential_spatial_add_signature_ok(&cleaned, "add_mean", ADD_MEAN_PARAMS),
+        "add_mean のシグネチャが承認形と一致しない"
+    );
+}
+
+/// [`compat_sequential_add_mean_has_approved_signature`] の自己テスト（戻り値・引数型・
+/// 引数の欠落・追加・順序入れ替えのすり替えを検出する）。
+#[test]
+fn compat_sequential_add_mean_has_approved_signature_detects_offense() {
+    let ok =
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool,) -> Result<Self, AutodiffError> {";
+    assert!(sequential_spatial_add_signature_ok(
+        ok,
+        "add_mean",
+        ADD_MEAN_PARAMS
+    ));
+    for bad in [
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool) -> Self {",
+        "pub fn add_mean(mut self, dim: i64, keepdim: bool) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, dim: usize) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, dim: usize, keepdim: bool, extra: bool) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(mut self, keepdim: bool, dim: usize) -> Result<Self, AutodiffError> {",
+        "pub fn add_mean(&mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError> {",
+    ] {
+        assert!(
+            !sequential_spatial_add_signature_ok(bad, "add_mean", ADD_MEAN_PARAMS),
+            "{bad}"
+        );
+    }
+}
+
+/// `crates/*/src` を列挙し、`src` の NotFound と非ディレクトリだけを対象外にする。列挙・
+/// メタデータ取得のエラーはパス付きで panic する（握り潰すと走査が不完全なまま
+/// 「該当なし」が成立する）。
+fn workspace_src_dirs_strict() -> Vec<std::path::PathBuf> {
+    let crates_dir = workspace_crates_dir();
+    let entries = std::fs::read_dir(&crates_dir)
+        .unwrap_or_else(|e| panic!("{} の read_dir に失敗: {e}", crates_dir.display()));
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .unwrap_or_else(|e| panic!("{} 配下のエントリ列挙に失敗: {e}", crates_dir.display()));
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("{} のメタデータ取得に失敗: {e}", path.display()));
+        if !meta.is_dir() {
+            continue;
+        }
+        let src = path.join("src");
+        match std::fs::metadata(&src) {
+            Ok(m) if m.is_dir() => out.push(src),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{} のメタデータ取得に失敗: {e}", src.display()),
+        }
+    }
+    out.sort();
+    assert!(!out.is_empty(), "crates/*/src が 1 つも見つからない");
+    out
+}
+
+/// workspace 全体で `fn add_mean` の宣言が facade の `compat/sequential.rs` の 1 件だけで
+/// あることを固定する（`Functional` 専用メソッド等の迂回定義の混入防止）。`fn mean` は
+/// 既存の `Var::mean` など広く宣言されているため数えない。
+#[test]
+fn workspace_declares_add_mean_only_in_facade_sequential() {
+    let crates_dir = workspace_crates_dir();
+    let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for src_dir in workspace_src_dirs_strict() {
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            let count = count_fn_declarations_by_name(&tokens, "add_mean");
+            if count > 0 {
+                let rel = path
+                    .strip_prefix(&crates_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                *found.entry(rel).or_insert(0) += count;
+            }
+        });
+    }
+    let expected: std::collections::BTreeMap<String, usize> =
+        [("facade/src/compat/sequential.rs".to_string(), 1usize)]
+            .into_iter()
+            .collect();
+    assert_eq!(found, expected, "add_mean の定義元集合が承認形とずれている");
+}
+
+/// 層型 `Mean`／モジュール `reduce_mean` の公開面への露出を検出する。
+///
+/// **検出範囲（契約）**: コメント・文字列を除いた 1 ファイルのソースについて、次の 4 種を
+/// 返す。①`pub use` 文（`pub(crate)` 等の制限付きは対象外）が識別子 `Mean`／`reduce_mean`
+/// を含む、②`pub use` 文が `fandhe_ai_autodiff` 配下または `nn` 配下のグロブ（`*`）を含む、
+/// ③`struct`／`enum`／`type`／`trait`／`union` による `Mean` の宣言、④`pub mod reduce_mean`。
+/// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
+/// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
+/// 誤検出しない）。
+fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
+    let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+    let cleaned = cleaned.replace("r#", "");
+    let mut hits = Vec::new();
+    for stmt in cleaned.split(';') {
+        let norm = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(pos) = norm.find("pub use ") {
+            // `pub use` が文頭（直前が識別子文字でない位置）にある場合だけ対象にする。
+            let head_ok = pos == 0 || !is_ident_char(norm.as_bytes()[pos - 1] as char);
+            if head_ok {
+                let body = &norm[pos..];
+                let glob = body.contains('*')
+                    && (line_contains_identifier(body, "fandhe_ai_autodiff")
+                        || line_contains_identifier(body, "nn"));
+                if line_contains_identifier(body, "Mean")
+                    || line_contains_identifier(body, "reduce_mean")
+                    || glob
+                {
+                    hits.push(body.to_string());
+                }
+            }
+        }
+    }
+    let tokens = tokenize_including_punctuation(&cleaned);
+    for (i, t) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map(String::as_str);
+        if matches!(t.as_str(), "struct" | "enum" | "type" | "trait" | "union")
+            && next == Some("Mean")
+        {
+            hits.push(format!("{t} Mean"));
+        }
+        if t == "mod" && next == Some("reduce_mean") && i > 0 && tokens[i - 1] == "pub" {
+            hits.push("pub mod reduce_mean".to_string());
+        }
+    }
+    hits
+}
+
+/// facade の `src/` 全体で層型 `Mean`・`reduce_mean` が公開面へ出ていないことを固定する
+/// （再エクスポートしない契約。承認形は `add_mean` の 1 メソッドだけ）。
+#[test]
+fn facade_does_not_expose_mean_layer_type() {
+    let src_dir = facade_crate_root().join("src");
+    let mut offending: Vec<String> = Vec::new();
+    visit_rs_files(&src_dir, &mut |path, content| {
+        for hit in scan_mean_layer_exposure(content) {
+            offending.push(format!("{}: {hit}", path.display()));
+        }
+    });
+    assert!(
+        offending.is_empty(),
+        "facade が層型 Mean／reduce_mean を公開している: {offending:?}"
+    );
+}
+
+/// [`scan_mean_layer_exposure`] の自己テスト（正例・許可例）。
+#[test]
+fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
+    for bad in [
+        "pub use fandhe_ai_autodiff::nn::Mean;",
+        "pub use fandhe_ai_autodiff::nn::{Linear, Mean};",
+        "pub use fandhe_ai_autodiff::nn::{\n    Linear,\n    Mean as SeriesMean,\n};",
+        "pub use fandhe_ai_autodiff::nn::r#Mean;",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub use fandhe_ai_autodiff::nn::*;",
+        "pub use crate::nn::*;",
+        "pub struct Mean;",
+        "pub enum Mean { A }",
+        "pub type Mean = u8;",
+        "pub trait Mean {}",
+        "pub union Mean { a: u8 }",
+        "pub mod reduce_mean {}",
+        "pub use fandhe_ai_autodiff::nn::reduce_mean;",
+    ] {
+        assert!(
+            !scan_mean_layer_exposure(bad).is_empty(),
+            "検出されるはず: {bad}"
+        );
+    }
+    for ok in [
+        "use fandhe_ai_autodiff::nn::{Linear, Mean};",
+        "pub(crate) use fandhe_ai_autodiff::nn::Mean;",
+        "let r = Reduction::Mean; let m = EmbeddingBagMode::Mean;",
+        "// pub use fandhe_ai_autodiff::nn::Mean;\nfn f() {}",
+        "const S: &str = \"pub use fandhe_ai_autodiff::nn::Mean;\";",
+        "pub use fandhe_ai_autodiff::nn::Linear;",
+        "pub fn add_mean(mut self) {}",
+    ] {
+        assert!(
+            scan_mean_layer_exposure(ok).is_empty(),
+            "検出されないはず: {ok}: {:?}",
+            scan_mean_layer_exposure(ok)
+        );
+    }
+}
+
+/// facade の公開面だけで `add_mean` へ到達でき、シグネチャが承認形と一致し、値・エラーが
+/// 期待どおりであることを固定する。
+#[test]
+fn add_mean_is_reachable_via_facade_only() {
+    use fandhe_ai::compat::Sequential;
+    use fandhe_ai::{AutodiffError, Tensor};
+
+    type Sig = fn(Sequential, usize, bool) -> Result<Sequential, AutodiffError>;
+    let add_mean: Sig = Sequential::add_mean;
+
+    let x = Tensor::new((0..24).map(|v| v as f32).collect::<Vec<_>>(), &[2, 3, 4]).expect("tensor");
+    let y = add_mean(Sequential::new(), 1, false)
+        .expect("add_mean")
+        .predict(&x)
+        .expect("predict");
+    assert_eq!(y.shape(), &[2, 4]);
+    assert_eq!(
+        y.host_slice().into_owned(),
+        [4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]
+    );
+    assert!(add_mean(Sequential::new(), 0, true).is_err());
+}

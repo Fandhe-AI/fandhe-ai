@@ -176,3 +176,14 @@
 ## スコープ外
 
 padding マスク付き平均、系列方向の max、`ReduceMean` の export、`evaluate` の verbose、進捗バー。本書では新しい issue を起票しない（必要なら所有者の承認後）。`Closes` は #4400 のみ。#4399・#4401・#4402・#4405・#4408 は `Refs` に留める。
+
+## 実装記録（#4406・親 #4405）
+
+- **公開形**: §11 の承認形（承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>）のとおり `Sequential::add_mean(dim: usize, keepdim: bool) -> Result<Self, AutodiffError>` を追加した。層型 `nn::Mean`（autodiff の `nn/reduce_mean.rs`）は facade から再エクスポートしない。公開状態は未公開（次の版で公開予定）
+- **共有関数**: `Var::mean`・`Op::Mean` の checkpoint 再計算・`nn::Mean::forward_host` の 3 経路が、`crates/autodiff/src/reduce_dims.rs` の `mean_reduced_len`（軸範囲 → 縮約長 0 の検査順）と `mean_value`（`ops.sum` の後に `n as f32` で 1 回割る）を呼ぶ。`Var::mean` の挙動・エラー・値の bit は不変（既存の `reduce_dims` テストが無変更で通る）。tape と host で variant・判定順が一致する
+- **新規なし**: `Op`・カーネル・VJP・`unsafe`・依存は追加していない。backward は既存 `Op::Mean` の `mean_vjp`（上流勾配を縮約軸長 `n` で割ってからブロードキャスト）。`1/n` の独立検証として `dx[b,t,d]` が `g[b,d] / T` と bit 一致することを T=3・T=4 で固定した（`crates/autodiff/tests/nn_reduce_mean.rs`）
+- **常駐経路**: `is_pooling() = true` のため、`init_device_param_store`・`init_device_param_store_with_param_groups`・`forward_resident`・`predict_resident`・`predict_resident_input`・`train_step_resident` はいずれも `Unsupported`（`GlobalPool` と同じ fail-closed。`crates/facade/tests/compat_sequential_mean.rs`）
+- **保存・ONNX**: `LayerSpec::Unsupported { kind: "mean" }` を積むため、`save_model` は `ModelIoError::UnsupportedModel`、`OnnxModel::from_sequential` は `OnnxError::UnsupportedLayer`（現行挙動をテストで固定）。**kind `mean`（`params`: `dim`・`keepdim`。v1 も受理・`format_version` 2 のまま）の実装は §11 の承認形として #4407 で行う**（#4407 は test 種別の表題だが、承認済みの実装が残る）。拒否テストは #4407 で往復テストへ反転する
+- **rustdoc**: `add_global_pool`・`add_adaptive_avg_pool1d` に「`[B,T,D]` の系列平均は `add_mean(1, false)`」の相互参照を追加した
+- **検証**: CPU の数値・bit 一致・backward・gradcheck（承認済みの閾値組 `eps=1e-3`・`atol=1e-3`・`rtol=1e-2`・`tau=1e-4` のみ）、`api_surface.rs` の #4406 節（シグネチャ正ガードと自己テスト・定義元インベントリ・層型の再エクスポート否定ガード〈検出範囲は同節冒頭に契約として記載〉）。GPU（CUDA／Metal／ROCm）実機は新しい `Op`・カーネルがないため追加せず**未実測**
+- **不変**: `docs/spec`・CI・`Cargo.toml`・tolerance／baseline・`CLAUDE.md`・`model_io.rs` は変更していない

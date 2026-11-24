@@ -51,6 +51,7 @@ use crate::nn::pooling::{
     AdaptiveMaxPool3d, AvgPool1d, AvgPool2d, AvgPool3d, FractionalMaxPool2d, FractionalMaxPool3d,
     GlobalPool, GlobalPoolMode, LpPool1d, LpPool2d, LpPool3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
+use crate::nn::reduce_mean::Mean;
 use crate::nn::transformer::Transformer;
 use crate::nn::transformer_decoder_layer::TransformerDecoderLayer;
 use crate::nn::transformer_encoder_layer::TransformerEncoderLayer;
@@ -586,14 +587,14 @@ pub trait Module {
     /// [`AvgPool1d`]／[`AdaptiveAvgPool2d`]／[`AdaptiveAvgPool1d`]／
     /// [`AdaptiveMaxPool2d`]／[`AdaptiveMaxPool1d`]／[`GlobalPool`]／
     /// [`MaxPool3d`]／[`AvgPool3d`]／[`AdaptiveAvgPool3d`]／[`AdaptiveMaxPool3d`]／
-    /// [`FractionalMaxPool2d`]／[`FractionalMaxPool3d`]／[`LpPool1d`]／[`LpPool2d`]／[`LpPool3d`]）
-    /// かどうか（イシュー #1957・#2160）。`as_relu` と同じ bool フック
+    /// [`FractionalMaxPool2d`]／[`FractionalMaxPool3d`]／[`LpPool1d`]／[`LpPool2d`]／[`LpPool3d`]／[`Mean`]）
+    /// かどうか（イシュー #1957・#2160・#4406）。`as_relu` と同じ bool フック
     /// 方式（`docs/compat-api-scope.md` §1 の閉集合維持。用途が
     /// `fandhe_ai_facade::compat::sequential::Sequential::
     /// contains_resident_unsupported_layer` の真偽判定のみであり
     /// 型付き参照を必要とする消費者が無いため、`as_conv2d` 等と異なり
     /// `Option<&T>` ではなく bool を返す）。既定は `false`
-    /// （Pooling 18 型のみオーバーライドする）。
+    /// （Pooling 19 型のみオーバーライドする）。
     fn is_pooling(&self) -> bool {
         false
     }
@@ -1929,6 +1930,27 @@ impl Module for Unflatten {
         input: &Tensor<f32>,
     ) -> Result<Tensor<f32>, AutodiffError> {
         Unflatten::forward_host(self, ops, input)
+    }
+}
+
+/// `Mean::forward`／`forward_host` への委譲（イシュー #4406）。常駐経路は他の Pooling 層と
+/// 同じく `is_pooling` で fail-closed に拒否する。`as_*` フックは足さない（ONNX export は
+/// `UnsupportedLayer` のまま。設計 §11）。
+impl Module for Mean {
+    fn forward<'t>(&self, _tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        Mean::forward(self, input)
+    }
+
+    fn forward_host(
+        &self,
+        ops: &dyn BackendOps,
+        input: &Tensor<f32>,
+    ) -> Result<Tensor<f32>, AutodiffError> {
+        Mean::forward_host(self, ops, input)
+    }
+
+    fn is_pooling(&self) -> bool {
+        true
     }
 }
 
@@ -4329,6 +4351,8 @@ mod tests {
         assert!(Module::is_pooling(
             &FractionalMaxPool3d::new([2, 2, 2], [1, 1, 1]).unwrap()
         ));
+
+        assert!(Module::is_pooling(&Mean::new(1, false).unwrap()));
 
         assert!(!Module::is_pooling(&Relu));
         let linear = Linear::new(3, 2, true, 7).unwrap();

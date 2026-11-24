@@ -4740,7 +4740,6 @@ fn recompute_value(
                         // panic 禁止方針に従い `debug_assert!` で検知
                         // しつつ安全側のゼロ埋めへフォールバックする）。
                         let input_val = recompute_memo_get(memo, input.0)?;
-                        let sum_val = ops.sum(&input_val, *dim)?;
                         let n: usize = match dim {
                             None => input_val.shape().iter().product(),
                             Some(axis) => input_val.shape()[*axis],
@@ -4749,11 +4748,7 @@ fn recompute_value(
                             debug_assert!(false, "recompute_value: Op::Mean の n が 0（契約違反）");
                             safe_zeros(&node.shape)
                         } else {
-                            let data: Vec<f32> = crate::eval::dense_vec(&sum_val)
-                                .into_iter()
-                                .map(|v| v / n as f32)
-                                .collect();
-                            crate::eval::build_tensor(data, sum_val.shape())
+                            crate::reduce_dims::mean_value(ops, &input_val, *dim, n)?
                         }
                     }
                     Op::Permute { input, perm } => {
