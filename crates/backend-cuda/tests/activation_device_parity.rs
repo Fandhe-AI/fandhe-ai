@@ -10,7 +10,8 @@
 //!   （bit 不一致の件数・最大差は `--nocapture` で出力し、決定記録へ実測として記録する）。
 //! - backward は forward の出力値 `v` を与えて `factor` を f32 で確定してから 1 回だけ掛ける契約で、
 //!   同じ入力なら CPU 部品と **bit 一致**する（`__fmul_rn`／`__fsub_rn` で FMA 縮約を防いでいる）。
-//!   bit 一致は成立を前提にせず、不一致は件数を出力したうえで REQ-2 判定で合否を決める。
+//!   forward と異なり、backward の合格条件は REQ-2 判定に加えて **bit 一致そのもの**
+//!   （`assert_bits_eq`。不一致は件数を出力したうえで失敗にする）。REQ-2 だけで合否を決めない。
 //! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
 //! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致（NaN は NaN、inf は同値）。
 //! - `None`／`Relu` は書き込み前に `Unsupported`。
@@ -405,4 +406,77 @@ fn unsupported_kinds_and_bad_shapes_are_rejected_before_writing() {
         .activation_forward_device_into_tracked(Activation::Sigmoid, view(&x), &mut bad, &token)
         .unwrap_err();
     assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+    assert_eq!(
+        download(&cu, &bad),
+        vec![0.0; 6],
+        "形状不一致 fwd into が出力を書いた"
+    );
+
+    // 書き込み前拒否: `_into_tracked` が拒否した後、出力の番兵値が全要素で不変であること。
+    const SENTINEL: f32 = 123.5;
+    for act in [Activation::None, Activation::Relu] {
+        let mut out = upload_cuda(&cu, &[SENTINEL; 6], &[2, 3]);
+        let err = cu
+            .activation_forward_device_into_tracked(act, view(&x), &mut out, &token)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        assert_eq!(
+            download(&cu, &out),
+            vec![SENTINEL; 6],
+            "{act:?} fwd into が出力を書いた"
+        );
+
+        let mut out = upload_cuda(&cu, &[SENTINEL; 6], &[2, 3]);
+        let err = cu
+            .activation_backward_device_into_tracked(
+                act,
+                view(&x),
+                DeviceMatrixLayout::RowMajor,
+                view(&x),
+                &mut out,
+                &token,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        assert_eq!(
+            download(&cu, &out),
+            vec![SENTINEL; 6],
+            "{act:?} bwd into が出力を書いた"
+        );
+    }
+    // backward `_into` の v 形状不一致・出力形状不一致。
+    let mut out = upload_cuda(&cu, &[SENTINEL; 6], &[2, 3]);
+    let err = cu
+        .activation_backward_device_into_tracked(
+            Activation::Tanh,
+            view(&x),
+            DeviceMatrixLayout::RowMajor,
+            view(&v),
+            &mut out,
+            &token,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+    assert_eq!(
+        download(&cu, &out),
+        vec![SENTINEL; 6],
+        "v 形状不一致 bwd into が出力を書いた"
+    );
+    let mut out = upload_cuda(&cu, &[SENTINEL; 6], &[3, 2]);
+    let err = cu
+        .activation_backward_device_into_tracked(
+            Activation::Tanh,
+            view(&x),
+            DeviceMatrixLayout::RowMajor,
+            view(&x),
+            &mut out,
+            &token,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+    assert_eq!(
+        download(&cu, &out),
+        vec![SENTINEL; 6],
+        "出力形状不一致 bwd into が出力を書いた"
+    );
 }
