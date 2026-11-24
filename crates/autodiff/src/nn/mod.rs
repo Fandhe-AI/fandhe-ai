@@ -201,6 +201,10 @@
 //! `contiguous`／`reshape`／`permute` の合成のみで新規 `Op`／カーネルは
 //! 追加しない。`Var::channel_shuffle`／`compat::Sequential::add_channel_shuffle`
 //! で公開する（層型自体は facade から再エクスポートしない）。
+//! イシュー #4403（設計 #4400・承認 #4401）で軸入れ替え層 [`Permute`]／[`Transpose`]
+//! （`permute` モジュール。バッチ軸 0 固定）を追加した。`Var::permute`／`Var::transpose` への
+//! 委譲のみで新規 `Op`／カーネルは追加しない（出力は view で、層内で `contiguous()` しない）。
+//! `compat::Sequential::add_permute`／`add_transpose` で公開する（層型は facade から再エクスポートしない）。
 //! イシュー #2163（親 #2131）で [`MultiheadAttention`] に
 //! [`attention::MultiheadAttentionConfig`]（`batch_first`・`kdim`・
 //! `vdim`）・`MultiheadAttentionVars::forward_with_key_padding_mask`
@@ -276,6 +280,7 @@ mod normalization;
 mod padding;
 mod paged_kv;
 mod paged_kv_device;
+mod permute;
 mod pixel_shuffle;
 mod pooling;
 mod rnn;
@@ -338,6 +343,7 @@ pub use paged_kv::{
     DEFAULT_BLOCK_SIZE, PagedKvCacheConfig, PagedKvCacheReference, paged_attention_reference,
 };
 pub use paged_kv_device::PagedKvCache;
+pub use permute::{Permute, Transpose};
 pub use pixel_shuffle::{PixelShuffle, PixelUnshuffle};
 pub(crate) use pixel_shuffle::{pixel_shuffle_forward, pixel_unshuffle_forward};
 pub use pooling::{

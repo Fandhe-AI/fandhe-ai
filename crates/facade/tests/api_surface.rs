@@ -53364,3 +53364,243 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
     }
     false
 }
+// =====================================================================
+// イシュー #4403（親 #4402。承認: #4401 の所有者回答 issuecomment-7080885474。
+// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）:
+// `compat::Sequential::add_permute`／`add_transpose` の正ガード。公開名はこの 2 つだけで、
+// Functional 専用メソッドは作らない（論点 11）。層型 `Permute`／`Transpose` は facade から
+// 再エクスポート・独自宣言しない。`permute`／`transpose` は広く宣言されているため `fn` 宣言の
+// 数え上げ対象にしない（`add_*` だけを数える）。保存・export の kind は #4404 の範囲。
+// =====================================================================
+
+const ADD_PERMUTE_PARAMS: &str = "mut self, dims: Vec<usize>) -> Result<Self, AutodiffError>";
+const ADD_TRANSPOSE_PARAMS: &str =
+    "mut self, dim0: usize, dim1: usize) -> Result<Self, AutodiffError>";
+
+/// `compat::Sequential::add_permute`／`add_transpose` が承認シグネチャで 1 件ずつだけ存在する。
+#[test]
+fn compat_sequential_axis_swap_add_methods_have_approved_signatures() {
+    let path = facade_crate_root().join("src/compat/sequential.rs");
+    let content = read_to_string_or_panic(&path);
+    let cleaned: String = strip_comments_and_literals(&content).iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    for (name, params) in [
+        ("add_permute", ADD_PERMUTE_PARAMS),
+        ("add_transpose", ADD_TRANSPOSE_PARAMS),
+    ] {
+        assert_eq!(count_fn_declarations_by_name(&tokens, name), 1, "{name}");
+        assert!(
+            sequential_spatial_add_signature_ok(&cleaned, name, params),
+            "{name} のシグネチャが承認形と一致しない"
+        );
+    }
+}
+
+/// [`compat_sequential_axis_swap_add_methods_have_approved_signatures`] の自己テスト。
+#[test]
+fn compat_sequential_axis_swap_add_methods_have_approved_signatures_detects_offense() {
+    let ok_p = "pub fn add_permute(mut self, dims: Vec<usize>) -> Result<Self, AutodiffError> {";
+    assert!(sequential_spatial_add_signature_ok(
+        ok_p,
+        "add_permute",
+        ADD_PERMUTE_PARAMS
+    ));
+    let ok_t =
+        "pub fn add_transpose(mut self, dim0: usize, dim1: usize) -> Result<Self, AutodiffError> {";
+    assert!(sequential_spatial_add_signature_ok(
+        ok_t,
+        "add_transpose",
+        ADD_TRANSPOSE_PARAMS
+    ));
+    for bad in [
+        "pub fn add_permute(mut self, dims: Vec<usize>) -> Self {",
+        "pub fn add_permute(mut self, dims: &[usize]) -> Result<Self, AutodiffError> {",
+        "pub fn add_permute(mut self) -> Result<Self, AutodiffError> {",
+    ] {
+        assert!(
+            !sequential_spatial_add_signature_ok(bad, "add_permute", ADD_PERMUTE_PARAMS),
+            "{bad}"
+        );
+    }
+    for bad in [
+        "pub fn add_transpose(mut self, dim0: usize, dim1: usize) -> Self {",
+        "pub fn add_transpose(mut self, dim0: u32, dim1: u32) -> Result<Self, AutodiffError> {",
+        "pub fn add_transpose(mut self, dim0: usize) -> Result<Self, AutodiffError> {",
+    ] {
+        assert!(
+            !sequential_spatial_add_signature_ok(bad, "add_transpose", ADD_TRANSPOSE_PARAMS),
+            "{bad}"
+        );
+    }
+}
+
+/// workspace 全体（`crates/*/src/`）の `fn add_permute`／`fn add_transpose` が承認済みの置き場所
+/// （`facade/src/compat/sequential.rs`）に 1 件ずつだけある（Functional 専用メソッド等の迂回を許さない）。
+#[test]
+fn workspace_declares_axis_swap_add_fns_only_in_approved_location() {
+    let crates_dir = workspace_crates_dir();
+    let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(&crates_dir) else {
+        panic!(
+            "workspace crates ディレクトリが読めない: {}",
+            crates_dir.display()
+        );
+    };
+    let mut crate_dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    assert!(!crate_dirs.is_empty(), "検査対象のクレートが見つからない");
+    for crate_dir in &crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        visit_rs_files(&src_dir, &mut |path, content| {
+            let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+            let tokens = tokenize_including_punctuation(&cleaned);
+            for fn_name in ["add_permute", "add_transpose"] {
+                let count = count_fn_declarations_by_name(&tokens, fn_name);
+                if count > 0 {
+                    let rel = path
+                        .strip_prefix(&crates_dir)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    *found.entry(format!("{rel}::{fn_name}")).or_insert(0) += count;
+                }
+            }
+        });
+    }
+    let expected: std::collections::BTreeMap<String, usize> = [
+        (
+            "facade/src/compat/sequential.rs::add_permute".to_string(),
+            1,
+        ),
+        (
+            "facade/src/compat/sequential.rs::add_transpose".to_string(),
+            1,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        found, expected,
+        "add_permute／add_transpose の fn 宣言が承認済みの置き場所と一致しない（迂回経路の混入か未承認の実装追加）"
+    );
+}
+
+/// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
+/// がある場合に違反の説明を返す。小文字の `transpose`（`Option::transpose()` 等）は対象外。
+fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
+    let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let mut offending: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == "pub" && tokens.get(i + 1).map(String::as_str) == Some("use") {
+            let mut end = i + 2;
+            while end < tokens.len() && tokens[end] != ";" {
+                end += 1;
+            }
+            let path_tokens = &tokens[i + 2..end.min(tokens.len())];
+            for ident in ["Permute", "Transpose", "permute"] {
+                if path_tokens.iter().any(|t| t == ident) {
+                    offending.push(format!("pub use が `{ident}` を含む"));
+                }
+            }
+            if path_tokens.iter().any(|t| t == "fandhe_ai_autodiff")
+                && path_tokens.iter().any(|t| t == "*")
+            {
+                offending.push("内部クレートの glob 再エクスポート".to_string());
+            }
+            i = (end + 1).min(tokens.len());
+            continue;
+        }
+        if matches!(tokens[i].as_str(), "trait" | "struct" | "enum" | "type")
+            && matches!(
+                tokens.get(i + 1).map(String::as_str),
+                Some("Permute") | Some("Transpose")
+            )
+        {
+            offending.push(format!("{} {} 宣言", tokens[i], tokens[i + 1]));
+        }
+        if tokens[i] == "pub"
+            && tokens.get(i + 1).map(String::as_str) == Some("mod")
+            && tokens.get(i + 2).map(String::as_str) == Some("permute")
+        {
+            offending.push("pub mod permute 宣言".to_string());
+        }
+        i += 1;
+    }
+    offending
+}
+
+/// facade src 全体が `Permute`／`Transpose` 層型を再エクスポート・独自宣言していない。
+#[test]
+fn facade_does_not_reexport_or_declare_axis_swap_layers() {
+    let src_dir = facade_crate_root().join("src");
+    visit_rs_files(&src_dir, &mut |path, content| {
+        let offending = scan_axis_swap_layer_reexports_and_declarations(content);
+        assert!(
+            offending.is_empty(),
+            "{} が軸入れ替え層の内部実装を公開している: {offending:?}",
+            path.display()
+        );
+    });
+}
+
+/// [`facade_does_not_reexport_or_declare_axis_swap_layers`] の自己テスト（検出器が動くことの正のプローブ）。
+#[test]
+fn facade_does_not_reexport_or_declare_axis_swap_layers_detects_offense() {
+    for bad in [
+        "pub use fandhe_ai_autodiff::nn::Permute;",
+        "pub use fandhe_ai_autodiff::nn::{Linear, Transpose};",
+        "pub use fandhe_ai_autodiff::nn::permute::Permute;",
+        "pub use fandhe_ai_autodiff::*;",
+        "pub struct Permute;",
+        "pub enum Transpose {}",
+        "pub mod permute {}",
+    ] {
+        assert!(
+            !scan_axis_swap_layer_reexports_and_declarations(bad).is_empty(),
+            "{bad}"
+        );
+    }
+    for ok in [
+        "use fandhe_ai_autodiff::nn::{Permute, Transpose};",
+        "fn f(o: Option<Result<u8, ()>>) { let _ = o.transpose(); }",
+        "pub fn add_permute() {}",
+    ] {
+        assert!(
+            scan_axis_swap_layer_reexports_and_declarations(ok).is_empty(),
+            "{ok}"
+        );
+    }
+}
+
+/// facade 公開面（`fandhe_ai::compat::Sequential`）だけで 2 メソッドへ届き、値と `Err` を返す。
+#[test]
+fn compat_sequential_axis_swap_add_methods_are_reachable_via_facade_only() {
+    use fandhe_ai::compat::Sequential;
+    use fandhe_ai::{AutodiffError, Tensor};
+    fn pin_permute(_: fn(Sequential, Vec<usize>) -> Result<Sequential, AutodiffError>) {}
+    fn pin_transpose(_: fn(Sequential, usize, usize) -> Result<Sequential, AutodiffError>) {}
+    pin_permute(Sequential::add_permute);
+    pin_transpose(Sequential::add_transpose);
+    let x = Tensor::new((0..6).map(|v| v as f32).collect(), &[1, 2, 3]).unwrap();
+    let y = Sequential::new()
+        .add_transpose(1, 2)
+        .unwrap()
+        .predict(&x)
+        .unwrap();
+    assert_eq!(y.shape(), &[1, 3, 2]);
+    assert_eq!(
+        y.contiguous().as_slice().unwrap(),
+        &[0.0, 3.0, 1.0, 4.0, 2.0, 5.0]
+    );
+    assert!(Sequential::new().add_permute(vec![1, 0]).is_err());
+    assert!(Sequential::new().add_transpose(0, 1).is_err());
+}
