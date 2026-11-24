@@ -10,14 +10,14 @@
 //!
 //! # 判定
 //! - CPU（CI で実行）: step ごとの loss と全パラメータの bit 一致（NaN のみクラス一致）。
-//! - CUDA／Metal（`#[ignore]`・実機）: bit 不一致数・最大差を標準出力へ出し、合否は「bit 一致、または
-//!   不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」とする（判定式・定数は不変）。
-//!   Sigmoid は Tape 側がどのデバイスでもホストの `eval::sigmoid` のため bit 一致しない見込み、Tanh は
-//!   forward が同じ関数のため一致する見込みだが、期待値としては固定しない。
+//! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
+//!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
+//!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える（#4369 の方針）。bit 不一致数・最大差は
+//!   標準出力へ出す。実測は RTX 3060（sm_86）で、GB10 は未実測。
+//! - Metal（`#[ignore]`・実機）: **活性化部品は未実装**（既定の `Unsupported`）。`metal_*` は実装後に実機で
+//!   走らせるために用意したテストで、現状で走らせると `Unsupported` で失敗する（未実測）。CE は
+//!   Metal の CrossEntropy 部品（#4365）に依存するため MSE のみ。
 //!
-//! **注意**: CUDA・Metal の活性化部品は本イシューの時点で未実装（既定の `Unsupported`）。`cuda_*`・`metal_*` は
-//! 部品の実装後に実機で走らせるために用意した `#[ignore]` テストで、部品が無い現状で走らせると
-//! `Unsupported` で失敗する（未実測）。
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
 use super::*;
@@ -378,23 +378,18 @@ fn public_entry_still_rejects_sigmoid_and_tanh() {
 #[cfg(unix)]
 mod cuda {
     use super::*;
-    use std::sync::Mutex;
 
-    /// CUDA コンテキストはプロセス共有のため、テストを直列化する。
-    static CUDA_LOCK: Mutex<()> = Mutex::new(());
+    /// bit 不一致が実測で出た構成の判定（RTX 3060・sm_86 の実測は決定記録 §10 の #4371 記録）。未実測の構成は
+    /// `Cmp::BitExact` を既定とし、実機で不一致を記録した後にだけこちらへ切り替える（#4369 の方針）。
+    /// Sigmoid は Tape 側がどのデバイスでもホストの `eval::sigmoid`、CUDA 部品は `expf` で最終桁が異なる。
+    const CMP: Cmp = Cmp::BitOrComposite;
 
-    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
-        let _g = CUDA_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let (_, stats) = compare_with_tape_path(
-            Device::Cuda(0),
-            dims,
-            hidden,
-            16,
-            config,
-            4,
-            loss,
-            Cmp::BitOrComposite,
-        );
+    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig, cmp: Cmp) {
+        // CUDA コンテキストはプロセス共有のため、`train_step_chain_tests_3251`・#4369 の Adam テストと同じ
+        // ロックで直列化する（独自のロックだと別ファイルの CUDA テストと並走する）。
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let (_, stats) =
+            compare_with_tape_path(Device::Cuda(0), dims, hidden, 16, config, 4, loss, cmp);
         println!(
             "#4371 cuda {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
@@ -405,17 +400,26 @@ mod cuda {
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
     fn cuda_sigmoid_chain_matches_tape_path() {
         for loss in [Loss::Mse, Loss::Ce] {
-            run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-            run(&[Sigmoid], &[32, 24, 10], loss, &momentum_config());
+            run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05), CMP);
+            run(&[Sigmoid], &[32, 24, 10], loss, &momentum_config(), CMP);
         }
     }
 
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
     fn cuda_tanh_chain_matches_tape_path() {
-        for loss in [Loss::Mse, Loss::Ce] {
-            run(&[Tanh], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-            run(&[Tanh, Tanh], &[32, 24, 16, 10], loss, &nesterov_config());
+        // MSE は bit 一致が実測で成立した（Tape 側の Tanh も CUDA の `tanhf`・backward は factor を f32 で
+        // 確定してから掛ける同じ式）ため `BitExact` で固定する。CE は #4364 で同一デバイス Tape との bit
+        // 一致が成立しなかった実測があり、本構成でも不一致が出たため REQ-2 判定にする。
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, CMP)] {
+            run(&[Tanh], &[32, 24, 10], loss, &SgdConfig::new(0.05), cmp);
+            run(
+                &[Tanh, Tanh],
+                &[32, 24, 16, 10],
+                loss,
+                &nesterov_config(),
+                cmp,
+            );
         }
     }
 
@@ -428,6 +432,7 @@ mod cuda {
                 &[32, 24, 20, 16, 10],
                 loss,
                 &momentum_config(),
+                CMP,
             );
         }
     }
@@ -436,12 +441,9 @@ mod cuda {
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
-    use std::sync::Mutex;
-
-    static METAL_LOCK: Mutex<()> = Mutex::new(());
 
     fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
-        let _g = METAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
         let (_, stats) = compare_with_tape_path(
             Device::Metal,
             dims,
@@ -450,7 +452,7 @@ mod metal {
             config,
             4,
             loss,
-            Cmp::BitOrComposite,
+            Cmp::BitExact,
         );
         println!(
             "#4371 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
@@ -459,9 +461,11 @@ mod metal {
     }
 
     #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    #[ignore = "Metal 実機（Apple Silicon）依存。活性化部品は未実装（既定の Unsupported）で、実装後に走らせる。CI では実行しない"]
     fn metal_sigmoid_and_tanh_chain_match_tape_path() {
-        for loss in [Loss::Mse, Loss::Ce] {
+        // CE は Metal の CrossEntropy 部品（#4365）に依存するため、ここでは MSE のみ。未実測の構成なので
+        // 判定は `Cmp::BitExact` を既定にし、実機で不一致を記録した後にだけ REQ-2 判定へ切り替える。
+        for loss in [Loss::Mse] {
             run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05));
             run(&[Tanh], &[32, 24, 10], loss, &momentum_config());
             run(

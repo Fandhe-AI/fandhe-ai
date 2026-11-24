@@ -2650,6 +2650,19 @@ fn check_into_out(
     Ok(())
 }
 
+/// 常駐チェーンの活性化種別をカーネルの `act` 引数（0 = Sigmoid・1 = Tanh）へ写す（イシュー #4371）。
+/// `Activation` は `#[non_exhaustive]` のため `None`・`Relu`・未知の variant は書き込み前に
+/// `Unsupported` で拒否する（ホストや恒等写像へ黙って落とさない。A08）。
+fn chain_act_code(act: Activation, name: &str) -> Result<i32, BackendError> {
+    match act {
+        Activation::Sigmoid => Ok(0),
+        Activation::Tanh => Ok(1),
+        _ => Err(BackendError::Unsupported(format!(
+            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh)"
+        ))),
+    }
+}
+
 /// 確保版の本体 `*_core(.., None)` が返す `Some(出力)` を取り出す（`None` は内部矛盾）。
 fn expect_owned_out(
     r: Option<DeviceBuffer<f32>>,
@@ -2807,6 +2820,241 @@ impl CudaBackendOps {
         )?;
 
         // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(owned)
+    }
+
+    /// [`BackendOps::activation_forward_device_tracked`]／`..._into_tracked` の共有本体
+    /// （イシュー #4371。常駐学習チェーンの中間層 Sigmoid・Tanh の forward）。
+    ///
+    /// 手順は `relu_backward_mask_device_core` と同じ: 種別検査（Sigmoid・Tanh 以外は書き込み前に
+    /// `Unsupported`。A08）→ device 一致 → 形状検査（要素数は `i32` 上限。driver 呼び出しと範囲外で
+    /// panic する `CudaStorage::view` より前。A03）→ 世代・poison 検査 → 空形状の扱い → view 切り出し →
+    /// 出力確保（呼び出し元へ渡るため `static_cuda_memory`）→ 起動。`download`・`synchronize`・H2D／D2H は
+    /// しない（ストリーム順序契約。起動エラーは次の同期点で poison／世代検査から観測される）。
+    /// `out` が `Some` なら呼び出し元の既存バッファへ書き（確保しない）、`None` なら確保して返す。
+    /// カーネルは論理形の全要素へ無条件に代入する（既存値を読まない）ため、再利用バッファでも確保版と
+    /// bit 一致する。空形状は `out` ありなら確保経路へ任せる `Unsupported`。
+    /// `DispatchFailureCell` は使わない（CUDA は共有コマンドバッファのバッチングを持たない。設計 §5）。
+    fn activation_forward_device_core(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let name = if out.is_some() {
+            "activation_forward_device_into_tracked"
+        } else {
+            "activation_forward_device_tracked"
+        };
+        let code = chain_act_code(act, name)?;
+        if src.device() != Device::Cuda(self.ordinal) {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let shape = src.shape().to_vec();
+        let numel = shape
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| {
+                BackendError::InvalidArgument(format!("{name}: element count overflows usize"))
+            })?;
+        if i32::try_from(numel).is_err() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: numel={numel} must fit in i32 (kernel argument type)"
+            )));
+        }
+        let mut resident_generations = vec![src.buffer().generation()];
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &shape)?;
+            resident_generations.push(o.generation());
+        }
+
+        if numel == 0 {
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
+            // 早期 return でも poison 状態・世代は fail-closed に検査する
+            // （`relu_backward_mask_device_core` の `numel == 0` と同じ理由）。
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            return Ok(Some(mem.alloc_zeroed(&shape)?));
+        }
+
+        let src_handle = src
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let Some(src_full) = src_handle.storage.as_ref() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{name}: src buffer has numel > 0 but no device allocation"
+            )));
+        };
+        // `CudaStorage::view` は範囲外で panic するため、先に型付きエラーで拒否する。
+        if src
+            .offset()
+            .checked_add(numel)
+            .is_none_or(|end| end > src_full.len())
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: view range exceeds backing buffer (offset={}, numel={numel})",
+                src.offset()
+            )));
+        }
+        let src_arg = src_full.view(src.offset()..src.offset() + numel);
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => {
+                let mem = static_cuda_memory(self.ordinal, &device)?;
+                owned.insert(mem.alloc_zeroed(&shape)?)
+            }
+        };
+        let mut out_arg =
+            cuda_storage_mut(out_buf, numel, "activation_forward_device: out")?.as_arg_mut();
+        let ew = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_elementwise(&device),
+        )?;
+        self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::KernelLaunchFailed(e.to_string()),
+            || ew.launch_activation_forward_resident(code, &src_arg, &mut out_arg, numel),
+        )?;
+        Ok(owned)
+    }
+
+    /// [`BackendOps::activation_backward_device_tracked`]／`..._into_tracked` の共有本体
+    /// （イシュー #4371）。手順・同期契約は [`Self::activation_forward_device_core`] と同じで、
+    /// 形状・layout 検証は ReLU マスク選択と共通の `relu_mask_model::plan_relu_mask`（`g` は格納形
+    /// rank 2、`v` は論理形と一致）を使う。`g` の NaN／inf はそのまま `factor` との積へ流れる。
+    fn activation_backward_device_core(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        v: DeviceBufferView<'_>,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let name = if out.is_some() {
+            "activation_backward_device_into_tracked"
+        } else {
+            "activation_backward_device_tracked"
+        };
+        let code = chain_act_code(act, name)?;
+        if g.device() != Device::Cuda(self.ordinal) || v.device() != Device::Cuda(self.ordinal) {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let plan = crate::relu_mask_model::plan_relu_mask(g.shape(), g_layout, v.shape())?;
+        let logical = plan.logical_shape();
+        let numel = plan.numel;
+        let mut resident_generations = vec![g.buffer().generation(), v.buffer().generation()];
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &logical)?;
+            resident_generations.push(o.generation());
+        }
+
+        if numel == 0 {
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            return Ok(Some(mem.alloc_zeroed(&logical)?));
+        }
+
+        let g_handle = g
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let Some(g_full) = g_handle.storage.as_ref() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{name}: g buffer has numel > 0 but no device allocation"
+            )));
+        };
+        let v_handle = v
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let Some(v_full) = v_handle.storage.as_ref() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{name}: v buffer has numel > 0 but no device allocation"
+            )));
+        };
+        let in_range =
+            |off: usize, full_len: usize| off.checked_add(numel).is_some_and(|end| end <= full_len);
+        if !in_range(g.offset(), g_full.len()) || !in_range(v.offset(), v_full.len()) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: view range exceeds backing buffer \
+                 (g_offset={}, v_offset={}, numel={numel})",
+                g.offset(),
+                v.offset()
+            )));
+        }
+        let g_arg = g_full.view(g.offset()..g.offset() + numel);
+        let v_arg = v_full.view(v.offset()..v.offset() + numel);
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => {
+                let mem = static_cuda_memory(self.ordinal, &device)?;
+                owned.insert(mem.alloc_zeroed(&logical)?)
+            }
+        };
+        let mut out_arg =
+            cuda_storage_mut(out_buf, numel, "activation_backward_device: out")?.as_arg_mut();
+        let ew = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_elementwise(&device),
+        )?;
+        self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::KernelLaunchFailed(e.to_string()),
+            || {
+                ew.launch_activation_backward_resident(
+                    code,
+                    &g_arg,
+                    &v_arg,
+                    &mut out_arg,
+                    (plan.rows, plan.cols),
+                    plan.g_transposed,
+                )
+            },
+        )?;
         Ok(owned)
     }
 
@@ -5421,6 +5669,60 @@ impl BackendOps for CudaBackendOps {
         _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.relu_backward_mask_device_impl(g, g_layout, mask_src)
+    }
+
+    /// 常駐チェーンの中間層活性化 forward（イシュー #4371）。`token` を使わない明示 override
+    /// （`relu_backward_mask_device_tracked` と同じ理由。CUDA の失敗は poison／世代検査で観測される）。
+    /// 契約は `BackendOps::activation_forward_device_tracked`、実装は
+    /// [`CudaBackendOps::activation_forward_device_core`]。
+    fn activation_forward_device_tracked(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.activation_forward_device_core(act, src, None)?;
+        expect_owned_out(r, "activation_forward_device")
+    }
+
+    /// [`Self::activation_forward_device_tracked`] の既存出力版（確保しない。#4371）。
+    fn activation_forward_device_into_tracked(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.activation_forward_device_core(act, src, Some(out))
+            .map(|_| ())
+    }
+
+    /// 常駐チェーンの中間層活性化 backward `out = g * factor(v)`（イシュー #4371。
+    /// `v` は forward の出力値）。契約は `BackendOps::activation_backward_device_tracked`。
+    fn activation_backward_device_tracked(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.activation_backward_device_core(act, g, g_layout, src, None)?;
+        expect_owned_out(r, "activation_backward_device")
+    }
+
+    /// [`Self::activation_backward_device_tracked`] の既存出力版（確保しない。#4371）。
+    fn activation_backward_device_into_tracked(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.activation_backward_device_core(act, g, g_layout, src, Some(out))
+            .map(|_| ())
     }
 
     /// デバイス常駐 `w` のまま `c = w @ b` を計算する（イシュー #1022・

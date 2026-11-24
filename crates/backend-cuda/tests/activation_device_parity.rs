@@ -1,0 +1,375 @@
+//! イシュー #4371: `CudaBackendOps` の常駐チェーン活性化部品 4 入口
+//! （`activation_forward_device_tracked`／`..._backward_device_tracked`／`..._into_tracked` 2 本。
+//! Sigmoid・Tanh）の実機 parity（`#[ignore]` 分離。CUDA 実機必須）。決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §10 の #4371 記録。
+//!
+//! 判定:
+//! - CPU 部品（`CpuBackendOps` の同名フック。Tape 参照と式が同一）との **REQ-2 統一複合判定**
+//!   （`fandhe_ai_backend_cpu::parity::compare` の `passes()`。tolerance は変更しない）。forward は
+//!   CUDA の `expf`／`tanhf` とホスト libm の最終桁差があり得るため bit 一致を前提にしない
+//!   （bit 不一致の件数・最大差は `--nocapture` で出力し、決定記録へ実測として記録する）。
+//! - backward は forward の出力値 `v` を与えて `factor` を f32 で確定してから 1 回だけ掛ける契約で、
+//!   同じ入力なら CPU 部品と **bit 一致**する（`__fmul_rn`／`__fsub_rn` で FMA 縮約を防いでいる）。
+//!   bit 一致は成立を前提にせず、不一致は件数を出力したうえで REQ-2 判定で合否を決める。
+//! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
+//! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致（NaN は NaN、inf は同値）。
+//! - `None`／`Relu` は書き込み前に `Unsupported`。
+//!
+//! ```sh
+//! cargo test -p fandhe-ai-backend-cuda --release --test activation_device_parity -- --ignored --nocapture --test-threads=1
+//! ```
+
+use fandhe_ai_backend_cpu::CpuBackendOps;
+use fandhe_ai_backend_cpu::parity::compare;
+use fandhe_ai_backend_cuda::{CudaBackendOps, CudaDevice};
+use fandhe_ai_tensor_core::buffer::DeviceBufferView;
+use fandhe_ai_tensor_core::{
+    Activation, BackendError, BackendOps, DeviceBuffer, DeviceMatrixLayout, DispatchFailureCell,
+    Tensor,
+};
+
+/// 形状 `(rows, cols)`。256 のブロック境界の前後・1 要素・転置読みで行と列が異なる形を含める。
+const SHAPES: [(usize, usize); 8] = [
+    (1, 1),
+    (1, 7),
+    (3, 5),
+    (16, 16),
+    (17, 15),
+    (64, 4),
+    (255, 3),
+    (257, 10),
+];
+
+const ACTS: [Activation; 2] = [Activation::Sigmoid, Activation::Tanh];
+
+fn pattern(n: usize, salt: usize, scale: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i * 31 + salt * 17) % 97) as f32 - 48.0) * scale)
+        .collect()
+}
+
+fn cuda() -> CudaBackendOps {
+    let device =
+        CudaDevice::new(0).expect("CUDA device 0 must be available on ignored test runner");
+    CudaBackendOps::new(device.ordinal())
+}
+
+fn tensor(data: &[f32], shape: &[usize]) -> Tensor<f32> {
+    Tensor::new(data.to_vec(), shape).expect("tensor")
+}
+
+fn upload_cuda(ops: &CudaBackendOps, data: &[f32], shape: &[usize]) -> DeviceBuffer<f32> {
+    ops.memory_ops()
+        .expect("memory_ops")
+        .upload(&tensor(data, shape))
+        .expect("upload")
+}
+
+fn upload_cpu(ops: &CpuBackendOps, data: &[f32], shape: &[usize]) -> DeviceBuffer<f32> {
+    ops.memory_ops()
+        .expect("cpu memory_ops")
+        .upload(&tensor(data, shape))
+        .expect("cpu upload")
+}
+
+fn download(ops: &impl BackendOps, buf: &DeviceBuffer<f32>) -> Vec<f32> {
+    ops.memory_ops()
+        .expect("memory_ops")
+        .download(buf)
+        .expect("download")
+        .as_slice()
+        .expect("contiguous")
+        .to_vec()
+}
+
+/// バッファ全体の view（offset 0・バッファ自身の形）。
+fn view(buf: &DeviceBuffer<f32>) -> DeviceBufferView<'_> {
+    DeviceBufferView::new(buf, 0, buf.shape()).expect("view")
+}
+
+fn bit_mismatches(a: &[f32], b: &[f32]) -> (usize, f32) {
+    let mut n = 0;
+    let mut max_abs = 0f32;
+    for (x, y) in a.iter().zip(b) {
+        if x.to_bits() != y.to_bits() && !(x.is_nan() && y.is_nan()) {
+            n += 1;
+            max_abs = max_abs.max((x - y).abs());
+        }
+    }
+    (n, max_abs)
+}
+
+/// bit 一致（NaN は両方 NaN ならクラス一致）。
+fn same(a: f32, b: f32) -> bool {
+    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+}
+
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn forward_matches_cpu_part_under_req2_judgement() {
+    let cu = cuda();
+    let cpu = CpuBackendOps::new();
+    let token = DispatchFailureCell::default();
+    for act in ACTS {
+        let (mut bits, mut total) = (0usize, 0usize);
+        for (r, c) in SHAPES {
+            let x = pattern(r * c, 1, 0.37);
+            let (xc, xh) = (upload_cuda(&cu, &x, &[r, c]), upload_cpu(&cpu, &x, &[r, c]));
+            let want = download(
+                &cpu,
+                &cpu.activation_forward_device_tracked(act, view(&xh), &token)
+                    .expect("cpu fwd"),
+            );
+            let got_buf = cu
+                .activation_forward_device_tracked(act, view(&xc), &token)
+                .expect("cuda fwd");
+            assert_eq!(got_buf.shape(), &[r, c], "{act:?} {r}x{c}: shape");
+            let got = download(&cu, &got_buf);
+            let report = compare(&got, &want).expect("compare");
+            let (bm, ma) = bit_mismatches(&got, &want);
+            println!(
+                "[act fwd {act:?}] {r}x{c}: bit_mismatch={bm}/{} max_abs={ma:e} req2_fail={}",
+                got.len(),
+                report.fail_count
+            );
+            assert!(report.passes(), "{act:?} {r}x{c}: forward REQ-2 判定 FAIL");
+            bits += bm;
+            total += got.len();
+
+            // `_into`: 既存値（NaN）を上書きし、確保版と bit 一致する。
+            let mut out = upload_cuda(&cu, &vec![f32::NAN; r * c], &[r, c]);
+            cu.activation_forward_device_into_tracked(act, view(&xc), &mut out, &token)
+                .expect("cuda fwd into");
+            assert_eq!(download(&cu, &out), got, "{act:?} {r}x{c}: into == alloc");
+        }
+        println!("[act fwd {act:?}] total bit_mismatch={bits}/{total}");
+    }
+}
+
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn backward_matches_cpu_part_for_both_g_layouts() {
+    let cu = cuda();
+    let cpu = CpuBackendOps::new();
+    let token = DispatchFailureCell::default();
+    for act in ACTS {
+        let (mut bits, mut total) = (0usize, 0usize);
+        for (r, c) in SHAPES {
+            // v は forward の出力値（Sigmoid は (0,1)、Tanh は (-1,1)）を模した値。
+            let v: Vec<f32> = pattern(r * c, 2, 0.0103);
+            for layout in [DeviceMatrixLayout::RowMajor, DeviceMatrixLayout::Transposed] {
+                let g_shape = match layout {
+                    DeviceMatrixLayout::Transposed => [c, r],
+                    _ => [r, c],
+                };
+                let g = pattern(r * c, 3, 0.29);
+                let (gc, vc) = (
+                    upload_cuda(&cu, &g, &g_shape),
+                    upload_cuda(&cu, &v, &[r, c]),
+                );
+                let (gh, vh) = (
+                    upload_cpu(&cpu, &g, &g_shape),
+                    upload_cpu(&cpu, &v, &[r, c]),
+                );
+                let want = download(
+                    &cpu,
+                    &cpu.activation_backward_device_tracked(
+                        act,
+                        view(&gh),
+                        layout,
+                        view(&vh),
+                        &token,
+                    )
+                    .expect("cpu bwd"),
+                );
+                let got_buf = cu
+                    .activation_backward_device_tracked(act, view(&gc), layout, view(&vc), &token)
+                    .expect("cuda bwd");
+                assert_eq!(
+                    got_buf.shape(),
+                    &[r, c],
+                    "{act:?} {layout:?} {r}x{c}: shape"
+                );
+                let got = download(&cu, &got_buf);
+                let report = compare(&got, &want).expect("compare");
+                let (bm, ma) = bit_mismatches(&got, &want);
+                println!(
+                    "[act bwd {act:?} {layout:?}] {r}x{c}: bit_mismatch={bm}/{} max_abs={ma:e} \
+                     req2_fail={}",
+                    got.len(),
+                    report.fail_count
+                );
+                assert!(
+                    report.passes(),
+                    "{act:?} {layout:?} {r}x{c}: backward REQ-2 判定 FAIL"
+                );
+                bits += bm;
+                total += got.len();
+
+                let mut out = upload_cuda(&cu, &vec![f32::NAN; r * c], &[r, c]);
+                cu.activation_backward_device_into_tracked(
+                    act,
+                    view(&gc),
+                    layout,
+                    view(&vc),
+                    &mut out,
+                    &token,
+                )
+                .expect("cuda bwd into");
+                assert_eq!(
+                    download(&cu, &out),
+                    got,
+                    "{act:?} {layout:?} {r}x{c}: into == alloc"
+                );
+            }
+        }
+        println!("[act bwd {act:?}] total bit_mismatch={bits}/{total}");
+    }
+}
+
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn non_finite_inputs_keep_the_cpu_class() {
+    let cu = cuda();
+    let cpu = CpuBackendOps::new();
+    let token = DispatchFailureCell::default();
+    let specials = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+        1e-40,
+        -1e-40,
+        88.0,
+        -104.0,
+        30.0,
+        -30.0,
+    ];
+    let n = specials.len();
+    for act in ACTS {
+        let (xc, xh) = (
+            upload_cuda(&cu, &specials, &[1, n]),
+            upload_cpu(&cpu, &specials, &[1, n]),
+        );
+        let got = download(
+            &cu,
+            &cu.activation_forward_device_tracked(act, view(&xc), &token)
+                .expect("cuda fwd"),
+        );
+        let want = download(
+            &cpu,
+            &cpu.activation_forward_device_tracked(act, view(&xh), &token)
+                .expect("cpu fwd"),
+        );
+        for (i, (&a, &e)) in got.iter().zip(&want).enumerate() {
+            if e.is_nan() || e.is_infinite() {
+                assert!(same(a, e), "{act:?} fwd idx {i}: {a} vs {e}");
+            } else {
+                // 有限値は REQ-2 統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）。
+                assert!(
+                    compare(&[a], &[e]).expect("compare").passes(),
+                    "{act:?} fwd idx {i} ({}): {a} vs {e}",
+                    specials[i]
+                );
+            }
+        }
+
+        // backward: g・v に非有限を混ぜる。積は IEEE の同じ演算なので CPU 部品と bit 一致（NaN はクラス一致）。
+        let g = [
+            f32::NAN,
+            1.0,
+            f32::INFINITY,
+            -2.0,
+            0.5,
+            f32::NEG_INFINITY,
+            3.0,
+            -0.0,
+            7.0,
+            1e30,
+            -1e30,
+        ];
+        let v = [
+            0.5,
+            f32::NAN,
+            0.25,
+            f32::INFINITY,
+            0.0,
+            1.0,
+            -1.0,
+            0.5,
+            f32::NEG_INFINITY,
+            0.75,
+            -0.75,
+        ];
+        let (gc, vc) = (upload_cuda(&cu, &g, &[1, n]), upload_cuda(&cu, &v, &[1, n]));
+        let (gh, vh) = (upload_cpu(&cpu, &g, &[1, n]), upload_cpu(&cpu, &v, &[1, n]));
+        let got = download(
+            &cu,
+            &cu.activation_backward_device_tracked(
+                act,
+                view(&gc),
+                DeviceMatrixLayout::RowMajor,
+                view(&vc),
+                &token,
+            )
+            .expect("cuda bwd"),
+        );
+        let want = download(
+            &cpu,
+            &cpu.activation_backward_device_tracked(
+                act,
+                view(&gh),
+                DeviceMatrixLayout::RowMajor,
+                view(&vh),
+                &token,
+            )
+            .expect("cpu bwd"),
+        );
+        for (i, (&a, &e)) in got.iter().zip(&want).enumerate() {
+            assert!(same(a, e), "{act:?} bwd idx {i}: {a} vs {e}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn unsupported_kinds_and_bad_shapes_are_rejected_before_writing() {
+    let cu = cuda();
+    let token = DispatchFailureCell::default();
+    let x = upload_cuda(&cu, &[0.5; 6], &[2, 3]);
+    for act in [Activation::None, Activation::Relu] {
+        let err = cu
+            .activation_forward_device_tracked(act, view(&x), &token)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        let err = cu
+            .activation_backward_device_tracked(
+                act,
+                view(&x),
+                DeviceMatrixLayout::RowMajor,
+                view(&x),
+                &token,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+    }
+    // v の形が g の論理形と合わない。
+    let v = upload_cuda(&cu, &[0.5; 6], &[3, 2]);
+    let err = cu
+        .activation_backward_device_tracked(
+            Activation::Tanh,
+            view(&x),
+            DeviceMatrixLayout::RowMajor,
+            view(&v),
+            &token,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+    // `_into` の出力形が合わない。
+    let mut bad = upload_cuda(&cu, &[0.0; 6], &[3, 2]);
+    let err = cu
+        .activation_forward_device_into_tracked(Activation::Sigmoid, view(&x), &mut bad, &token)
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+}

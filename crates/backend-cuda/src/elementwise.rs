@@ -132,6 +132,9 @@ pub struct CudaElementwise {
     /// `launch_relu_mask_select_resident` 専用。シグネチャは二項カーネルの
     /// `(a, b, out, numel)` の後ろへ `rows`・`cols`・`g_transposed` を足した形）。
     relu_mask_select_f32: CudaFunction,
+    /// 常駐チェーンの活性化 forward／backward（イシュー #4371。`launch_activation_*_resident` 専用）。
+    activation_fwd_f32: CudaFunction,
+    activation_bwd_f32: CudaFunction,
 }
 
 impl CudaElementwise {
@@ -187,6 +190,16 @@ impl CudaElementwise {
             .context()
             .load_module(masked_fill_ptx)?
             .load_function("ew_masked_fill_f32")?;
+        let activation_fwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, arch)?;
+        let activation_bwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, arch)?;
+        let activation_fwd_f32 = device
+            .context()
+            .load_module(activation_fwd_ptx)?
+            .load_function("ew_activation_fwd_f32")?;
+        let activation_bwd_f32 = device
+            .context()
+            .load_module(activation_bwd_ptx)?
+            .load_function("ew_activation_bwd_f32")?;
         let relu_mask_select_f32 = device
             .context()
             .load_module(relu_mask_select_ptx)?
@@ -206,6 +219,8 @@ impl CudaElementwise {
             where_f32,
             masked_fill_f32,
             relu_mask_select_f32,
+            activation_fwd_f32,
+            activation_bwd_f32,
         })
     }
 
@@ -583,6 +598,59 @@ impl CudaElementwise {
             i32::from(g_transposed),
         ];
         self.launch_binary_resident_with(&self.relu_mask_select_f32, g, mask, out, numel, &tail)
+    }
+
+    /// 常駐チェーンの活性化 forward `out = act(src)` を起動する（イシュー #4371。
+    /// `BackendOps::activation_forward_device_tracked` の CUDA 実装が呼ぶ）。`act_code` は
+    /// `ops.rs::chain_act_code` の値（0 = Sigmoid・1 = Tanh）。カーネルは二項形の共通起動経路に合わせ
+    /// 第 2 引数を取るが読まないため `src` を重ねて渡す（同期・H2D・D2H はしない）。
+    pub(crate) fn launch_activation_forward_resident(
+        &self,
+        act_code: i32,
+        src: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        numel: usize,
+    ) -> Result<(), CudaError> {
+        self.launch_binary_resident_with(
+            &self.activation_fwd_f32,
+            src,
+            src,
+            out,
+            numel,
+            &[act_code],
+        )
+    }
+
+    /// 常駐チェーンの活性化 backward `out = g_logical * factor(v)` を起動する（イシュー #4371）。
+    /// `dims = (rows, cols)` は論理形。`g` は格納形、`v`（forward の出力値）は論理形・行優先。`g_transposed` の意味と添字式は
+    /// [`Self::launch_relu_mask_select_resident`] と同じ。`rows`・`cols`・`numel` が `i32` に収まらなければ
+    /// [`CudaError::InvalidElementwiseShape`]。
+    pub(crate) fn launch_activation_backward_resident(
+        &self,
+        act_code: i32,
+        g: &CudaArg<'_>,
+        v: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        (rows, cols): (usize, usize),
+        g_transposed: bool,
+    ) -> Result<(), CudaError> {
+        let numel = rows
+            .checked_mul(cols)
+            .ok_or_else(|| CudaError::InvalidElementwiseShape {
+                detail: format!("activation backward: rows * cols overflows usize: {rows}x{cols}"),
+            })?;
+        let to_i32 = |name: &str, x: usize| {
+            i32::try_from(x).map_err(|_| CudaError::InvalidElementwiseShape {
+                detail: format!("activation backward: {name} must fit in i32: {name}={x}"),
+            })
+        };
+        let tail = [
+            to_i32("rows", rows)?,
+            to_i32("cols", cols)?,
+            i32::from(g_transposed),
+            act_code,
+        ];
+        self.launch_binary_resident_with(&self.activation_bwd_f32, g, v, out, numel, &tail)
     }
 
     /// 二項形シグネチャ `(a, b, out, int numel, int tail...)` のカーネルを
