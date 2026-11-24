@@ -23004,7 +23004,10 @@ fn use_tree_entries_of_stmt(body: &str) -> Vec<UseTreeEntry> {
         if toks[i] == "," {
             i += 1;
         } else {
-            i = parse_use_tree_entries(&toks, i, &[], &mut out);
+            let next = parse_use_tree_entries(&toks, i, &[], &mut out);
+            // 進捗ガード: 対応しない `}` 等でパーサが位置を進めない場合は 1 トークン読み飛ばす
+            // （マクロ引数・`macro_rules!` 断片由来の `pub use` 誤検出でハングしない。PR #4456）。
+            i = if next > i { next } else { i + 1 };
         }
     }
     out
@@ -23036,7 +23039,8 @@ fn scan_lr_scheduler_ext_items(content: &str) -> Vec<(String, String)> {
                 if path_tokens[j] == "," {
                     j += 1;
                 } else {
-                    j = lr_ext_parse_use_tree(path_tokens, j, &[], &mut entries);
+                    let next = lr_ext_parse_use_tree(path_tokens, j, &[], &mut entries);
+                    j = if next > j { next } else { j + 1 };
                 }
             }
             for (segs, alias) in entries {
@@ -53691,6 +53695,21 @@ fn scan_mean_layer_exposure_detects_offenses_and_allows_private_use() {
             scan_mean_layer_exposure(ok).is_empty(),
             "検出されないはず: {ok}: {:?}",
             scan_mean_layer_exposure(ok)
+        );
+    }
+}
+
+/// マクロ引数・`macro_rules!` 断片中の `pub use` で走査がハングせず誤検出もしない回帰テスト。
+#[test]
+fn scan_mean_layer_exposure_terminates_on_macro_fragments() {
+    for ok in [
+        "fn demo() -> &'static str { stringify!(pub use example) }",
+        "macro_rules! m { () => { pub use example } ; }",
+        "macro_rules! m { () => { pub use a::b } }; fn f() {}",
+    ] {
+        assert!(
+            scan_mean_layer_exposure(ok).is_empty(),
+            "検出されないはず: {ok}"
         );
     }
 }
