@@ -599,13 +599,53 @@ pub(super) fn carry_over_adam_bit_exact(device: Device, decoupled: bool) {
         );
         let params_b = tape.sync_device_param_store_to_host(&store_b).unwrap();
 
-        let lb: Vec<u32> = loss_a.iter().map(|v| v.to_bits()).collect();
-        let lc: Vec<u32> = loss_c.iter().map(|v| v.to_bits()).collect();
-        assert_bits_or_nan_class(&lb, &lc, "carry-over loss");
-        for (i, (a, b)) in params_b.iter().zip(&params_c).enumerate() {
-            assert_bits_or_nan_class(&bits(a), &bits(b), &format!("carry-over param {i}"));
-        }
+        let tally = tally_carry_over(&loss_a, &loss_c, &params_b, &params_c);
+        tally.finish(
+            &format!("carry-over {device:?} decoupled={decoupled}"),
+            Judge::Bits,
+        );
     }
+}
+
+/// 持ち越し比較の損失（各 step）と全パラメータを 1 つの `Req2Tally` へ積む。最初の不一致で止めず全要素を集計し、
+/// 合否は呼び出し側が `finish`（出力してから判定）で決める。長さ・個数の不一致は従来どおり即失敗にする。
+fn tally_carry_over(
+    loss_carry: &[f32],
+    loss_cont: &[f32],
+    params_carry: &[Tensor<f32>],
+    params_cont: &[Tensor<f32>],
+) -> Req2Tally {
+    let mut tally = Req2Tally::default();
+    tally.add(loss_carry, loss_cont, "carry-over loss");
+    assert_eq!(
+        params_carry.len(),
+        params_cont.len(),
+        "carry-over params: 個数"
+    );
+    for (i, (a, b)) in params_carry.iter().zip(params_cont).enumerate() {
+        tally.add(&flat(a), &flat(b), &format!("carry-over param {i}"));
+    }
+    tally
+}
+
+/// 故意に不一致を作った入力でも全要素を集計し、`finish` が出力後に失敗する（最初の不一致で止まらない）。
+#[test]
+fn carry_over_tally_counts_every_mismatch_before_failing() {
+    let t = |v: &[f32]| Tensor::from_slice(v, &[v.len()]).unwrap();
+    let tally = tally_carry_over(
+        &[1.0, 2.0, 3.0],
+        &[1.0, 2.5, 3.5],
+        &[t(&[1.0, 2.0]), t(&[4.0, 5.0])],
+        &[t(&[1.5, 2.0]), t(&[4.0, 6.0])],
+    );
+    assert_eq!((tally.compared, tally.bit_mismatch), (7, 4));
+    assert!(tally.max_abs >= 1.0);
+    let r = std::panic::catch_unwind(|| tally.finish("self-test carry", Judge::Bits));
+    assert!(r.is_err(), "bit 不一致があれば Judge::Bits は失敗する");
+    // NaN のクラス一致は不一致に数えず、長さ違いは即失敗のまま。
+    let ok = tally_carry_over(&[f32::NAN], &[f32::NAN], &[], &[]);
+    assert_eq!(ok.bit_mismatch, 0);
+    assert!(std::panic::catch_unwind(|| tally_carry_over(&[1.0], &[1.0, 2.0], &[], &[])).is_err());
 }
 
 #[test]
