@@ -4238,7 +4238,7 @@ mod tests {
             [
                 &c.forward, &c.mse, &c.mse_bwd, &c.lhs, &c.mask, &c.act_fwd, &c.act_bwd,
             ]
-            .map(|x| count(x))
+            .map(count)
         };
         let alloc_calls0 = alloc_calls();
         for acts in seqs {
@@ -4269,7 +4269,7 @@ mod tests {
     /// 引き継ぐ）、何も解放しない。
     #[test]
     fn switching_from_relu_allocates_only_the_missing_pre_slots() {
-        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
         let (mx, my) = io(&tape, &store);
         run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
         let (common0, pre0) = buf_ids(&store);
