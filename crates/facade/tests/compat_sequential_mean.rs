@@ -499,12 +499,15 @@ fn trained_transformer_mean_pool_model_saves_loads_and_keeps_training() {
         &model.predict(&x).unwrap(),
         &loaded.predict(&x).unwrap(),
     );
-    // 読込モデルも学習を続けられる。
-    loaded
-        .compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
-        .unwrap();
+    // 再 compile を挟まずに fit する。復元された optimizer／loss が失われる回帰があれば、
+    // ここで失敗する（再 compile は復元済みの学習設定を上書きして隠してしまう）。
     let history = loaded.fit(&x, &y, FitConfig::new(1, 2)).unwrap();
-    assert!(history.loss.iter().all(|l| l.is_finite()));
+    assert_eq!(history.loss.len(), 1);
+    assert!(
+        history.loss.iter().all(|l| l.is_finite()),
+        "{:?}",
+        history.loss
+    );
 }
 
 // --- ONNX（対象外。UnsupportedLayer を固定） ---
