@@ -525,6 +525,9 @@ impl DeviceParamStore {
         steps: &[ChainStep<'_, 't>],
         mode: ChainMode<'_>,
     ) -> Result<TrainStepLoss, BackendError> {
+        // 勾配の鮮度は試行の開始時に無効化し（事前検証より前。以降の `Err` は全部 `false` のまま）、
+        // 成功の確定時にだけ立てる（`read_train_chain_grads`）。
+        self.train_chain_grad_fresh = false;
         let layers = self.precheck_train_chain(tape, x, y, steps, mode)?;
         let ChainMode {
             optimizer,
@@ -643,6 +646,8 @@ impl DeviceParamStore {
             Ok(false) => {}
             Ok(true) => {
                 self.train_chain_grad = Some(grad);
+                // capture 経路の成功も、復元した勾配バッファが更新に使われた確定。
+                self.train_chain_grad_fresh = true;
                 return Ok(TrainStepLoss::new(
                     self.store_id,
                     self.train_chain_generation,
@@ -841,8 +846,8 @@ impl DeviceParamStore {
 
         self.step_count += 1;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
-        // この step の勾配ワークスペースは更新に使われた（`read_train_chain_grads` の照合基準）。
-        self.train_chain_grad_generation = Some(self.train_chain_generation);
+        // この step の勾配ワークスペースは更新に使われた（`read_train_chain_grads` が返してよい）。
+        self.train_chain_grad_fresh = true;
         self.train_chain_loss = Some(loss);
         self.train_chain_host_loss = None;
         // 成功した step のバッファを次 step の再利用元として保持する。再利用できず捨てた分だけを
@@ -2810,8 +2815,9 @@ mod tests {
         }
     }
 
-    /// `read_train_chain_grads` は成功した更新の勾配だけを返す（#4367 PR #4458 Codex P2）: 更新に
-    /// 失敗した step の後は、勾配ワークスペースが残っていても `Ok(None)`（poison 済みなら型付きエラー）。
+    /// `read_train_chain_grads` は「直近の step 試行が成功したときだけ」勾配を返す（#4367 PR #4458 の
+    /// Codex P2）。`Err` を返す試行の後は、勾配ワークスペースが残っていても `Ok(None)`（poison 済みなら
+    /// 型付きエラー）。
     #[test]
     fn read_train_chain_grads_returns_none_after_a_failed_update() {
         use super::super::train_chain_optim::read_train_chain_grads;
@@ -2827,18 +2833,69 @@ mod tests {
             store.check_not_poisoned().unwrap();
             assert!(read_train_chain_grads(&store, &tape).unwrap().is_none());
         }
-        // 書き込み後の `Unsupported`（更新フックが失敗。Adam 系は poison しない）。勾配は更新に使われていない。
+        // Adam 更新フックの `Unsupported`（書き込み後。poison しない）。勾配は更新に使われていない。
         for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
-            let (tape, mut store, _c) = setup(Fault::MaskUnsupported);
+            let (tape, mut store, _c) = setup(Fault::AdamUnsupported);
             let (x, y) = io(&tape, &store);
-            assert!(run_opt(&tape, &mut store, &x, &y, &opt).is_err());
-            assert!(matches!(
-                read_train_chain_grads(&store, &tape),
-                Ok(None) | Err(_)
-            ));
+            let err = run_opt(&tape, &mut store, &x, &y, &opt).unwrap_err();
+            assert!(
+                matches!(err, BackendError::KernelLaunchFailed(_)),
+                "{err:?}"
+            );
+            store.check_not_poisoned().unwrap();
             assert!(store.train_chain_grad.is_some(), "ワークスペース自体は残る");
-            assert_eq!(store.train_chain_grad_generation, None);
+            assert!(!store.train_chain_grad_fresh);
+            assert!(read_train_chain_grads(&store, &tape).unwrap().is_none());
         }
+        // 逆伝播中の失敗（poison する）。型付きエラーで、勾配は返らない。
+        let (tape, mut store, _c) = setup(Fault::MaskUnsupported);
+        let (x, y) = io(&tape, &store);
+        assert!(run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).is_err());
+        assert!(store.check_not_poisoned().is_err());
+        assert!(read_train_chain_grads(&store, &tape).is_err());
+    }
+
+    /// 成功した step の後は勾配が読め、次の試行が**事前検証で**拒否されたら（`Err`）前回の値は返らない。
+    /// 成功すれば再び読める。`validate_*`（副作用なし）は鮮度を変えない。
+    #[test]
+    fn read_train_chain_grads_is_invalidated_by_a_rejected_next_attempt() {
+        use super::super::train_chain_optim::read_train_chain_grads;
+        let (tape, mut store, _c) = setup(Fault::None);
+        let (x, y) = io(&tape, &store);
+        assert!(read_train_chain_grads(&store, &tape).unwrap().is_none());
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        let grads = read_train_chain_grads(&store, &tape).unwrap().unwrap();
+        assert_eq!(grads.len(), store.layout.len());
+        // 事前検証の拒否（`step_count` が上限）は書き込み前の `Err`。前回の勾配は返さない。
+        let kept = store.step_count;
+        store.step_count = u64::MAX;
+        let err = run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert!(read_train_chain_grads(&store, &tape).unwrap().is_none());
+        // 回復して成功すれば再び読める。
+        store.step_count = kept;
+        run_opt(&tape, &mut store, &x, &y, &adam_cfg(1e-2, 0.0)).unwrap();
+        assert!(read_train_chain_grads(&store, &tape).unwrap().is_some());
+    }
+
+    /// CUDA Graph capture 経路（`Ok(true)`）で成功した SGD step も、使った勾配バッファを読める。
+    #[test]
+    fn read_train_chain_grads_works_after_a_captured_step() {
+        use super::super::train_chain_optim::read_train_chain_grads;
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (x, y) = io(&tape, &store);
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        let sgd = count(&c.sgd);
+        run_with(&tape, &mut store, &x, &y, &ACTS, &cfg(0.0)).unwrap();
+        assert_eq!(
+            count(&c.sgd),
+            sgd,
+            "capture 経路で成功した（通常の SGD 部品は呼ばれない）"
+        );
+        let grads = read_train_chain_grads(&store, &tape).unwrap().unwrap();
+        assert_eq!(grads.len(), store.layout.len());
     }
 
     #[test]

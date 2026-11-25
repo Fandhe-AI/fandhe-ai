@@ -616,7 +616,9 @@ pub fn export_adam_state(
 /// 勾配ワークスペース（`train_chain_grad`）は optimizer 段が読み取り専用で受ける同じバッファで、
 /// 戻り値は**その step で optimizer が実際に使った勾配**（その時点のこの store のパラメータから
 /// 計算したもの）。チェーンを 1 回も走らせていない store、および直近の step が更新に成功していない
-/// store（失敗した step・チェーン以外の経路が世代を進めた後）は `Ok(None)`。poison 済みは
+/// store（直近の試行が `Err` だった後。事前検証の拒否を含む）は `Ok(None)`。成功した step の後に
+/// `step()` 等のチェーン以外の更新が走っても返すのは直近に成功したチェーン step の勾配のまま
+/// （その後のパラメータ更新は反映しない）。poison 済みは
 /// `StorePoisoned`、別デバイスは `DeviceMismatch`、`MemoryOps` なしは `Unsupported`。
 ///
 /// 公開面ではない。`DeviceParamStore` の inherent `pub fn` にすると facade が型ごと再エクスポートして
@@ -631,10 +633,9 @@ pub fn read_train_chain_grads(
     const WHO: &str = "read_train_chain_grads";
     store.check_not_poisoned()?;
     store.check_device(tape)?;
-    // 勾配ワークスペースが「直近に成功した更新」のものである場合だけ返す。失敗した step
-    // （モーメント確保失敗・更新フックの `Unsupported`・世代を進めた後の失敗）や、チェーン以外の
-    // 経路が世代を進めた後は、ワークスペースが更新に使われていないため `None`。
-    if store.train_chain_grad_generation != Some(store.train_chain_generation) {
+    // 直近のチェーン step 試行が成功した場合だけ返す（試行の開始時に落とし、成功の確定時に立てる
+    // `train_chain_grad_fresh`。loss の世代とは独立）。
+    if !store.train_chain_grad_fresh {
         return Ok(None);
     }
     let Some(grad) = store.train_chain_grad.as_ref() else {

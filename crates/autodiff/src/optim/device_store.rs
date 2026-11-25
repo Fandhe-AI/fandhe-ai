@@ -594,11 +594,14 @@ pub struct DeviceParamStore {
     train_chain_loss: Option<DeviceBuffer<f32>>,
     /// 直近のチェーン step の世代（`TrainStepLoss` の鮮度検査の基準）。
     train_chain_generation: u64,
-    /// `train_chain_grad` が対応する成功 step の世代（成功 step の確定時にだけ `train_chain_generation`
-    /// と同じ値を入れる）。`train_chain_grad` はバッファ確保の直後から存在するが、更新に使われたとは
-    /// 限らない（Adam のモーメント確保失敗・更新フックの `Unsupported` など）ため、
-    /// `read_train_chain_grads` は現在の世代との一致で「成功した更新の勾配」だけを返す。
-    train_chain_grad_generation: Option<u64>,
+    /// `train_chain_grad` が「直近のチェーン step 試行が更新に使った勾配」かどうか。loss の世代とは独立。
+    /// チェーンの step 試行の開始時（事前検証より前。全入口が通る `train_step_device_chain_once`）に
+    /// `false` へ落とし、成功の確定時（通常経路と CUDA Graph capture 経路の `Ok(true)`）にだけ `true` へ
+    /// する。`Err` を返した試行（事前検証の拒否・モーメント確保失敗・更新フックの `Unsupported`・
+    /// 書き込み後の失敗）の後は `false` のままで、`read_train_chain_grads` は `Ok(None)`。
+    /// チェーン以外の更新（`step()` 等）はこの状態を変えない（返すのは直近に成功したチェーン step が
+    /// 使った勾配で、その後のパラメータ更新は反映しない）。
+    train_chain_grad_fresh: bool,
     /// 直近の step が Tape 経路へのフォールバックで確定した loss（ホスト `f32`。イシュー #3254）。
     /// `Some` の間は [`Self::read_train_step_loss`] が D2H・同期なしでこの値を返す。チェーンが
     /// 成功した step の確定時に `None` へ戻す（`train_chain_loss` のデバイス値が最新になる）。
@@ -1405,7 +1408,7 @@ impl DeviceParamStore {
             train_chain_grad: None,
             train_chain_loss: None,
             train_chain_generation: 0,
-            train_chain_grad_generation: None,
+            train_chain_grad_fresh: false,
             train_chain_host_loss: None,
             train_chain_hold: Vec::new(),
             train_chain_bufs: None,
