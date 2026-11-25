@@ -9,7 +9,7 @@
 //!
 //! # 本バージョンで対応する範囲
 //!
-//! 層が `add_*` 82 種（`add_linear`・活性化・`add_softmax`
+//! 層が `add_*` 84 種（`add_linear`・活性化・`add_softmax`
 //! 系・`add_flatten`・`add_dropout`・conv・正規化・embedding・MHA・TE・pooling。イシュー #2370）
 //! だけの場合に限る。`kind` は文字列の allowlist、`params` は kind ごとの固定スキーマ
 //! （決定記録 §4）で、`add_*` の引数（`seed` を除く）を記録し load が同じ `add_*` を呼んで再構築する。
@@ -332,7 +332,7 @@ fn save_platform_check() -> Result<(), ModelIoError> {
 // ---------------------------------------------------------------------
 
 /// 保存可能な層の manifest 上の `kind` 名（文字列 allowlist の正）。`add_module` 由来の
-/// 層は `None`（保存不可）。`spec_from_kind` の allowlist とは 82 種の往復テストで一致を担保する。
+/// 層は `None`（保存不可）。`spec_from_kind` の allowlist とは 84 種の往復テストで一致を担保する。
 fn spec_kind(spec: &LayerSpec) -> Option<&'static str> {
     match spec {
         LayerSpec::Linear { .. } => Some("linear"),
@@ -375,6 +375,8 @@ fn spec_kind(spec: &LayerSpec) -> Option<&'static str> {
         LayerSpec::Conv1d { .. } => Some("conv1d"),
         LayerSpec::ConvTranspose1d { .. } => Some("conv_transpose1d"),
         LayerSpec::Unflatten { .. } => Some("unflatten"),
+        LayerSpec::Permute { .. } => Some("permute"),
+        LayerSpec::Transpose { .. } => Some("transpose"),
         LayerSpec::LayerNorm { .. } => Some("layer_norm"),
         LayerSpec::RmsNorm { .. } => Some("rms_norm"),
         LayerSpec::BatchNorm1d { .. } => Some("batch_norm1d"),
@@ -830,6 +832,8 @@ fn layer_parameters(spec: &LayerSpec) -> Vec<(&'static str, Vec<usize>)> {
         | LayerSpec::Upsample { .. }
         | LayerSpec::UpsampleScaleFactor { .. }
         | LayerSpec::Unflatten { .. }
+        | LayerSpec::Permute { .. }
+        | LayerSpec::Transpose { .. }
         | LayerSpec::ZeroPad2d { .. }
         | LayerSpec::Identity
         | LayerSpec::GroupNorm { .. }
@@ -1069,6 +1073,11 @@ const UPSAMPLE_MAX_SCALE_LEN: usize = 3;
 /// に対し `dim`・`size_len` と合わせて 10 キーで収める。`Upsample` と同型。イシュー #3055・
 /// 決定記録 `docs/compat-model-io-decision.md` の #3052 追補 §1）。
 const UNFLATTEN_MAX_SIZE_LEN: usize = 8;
+
+/// `Permute` の `dims` に許す軸数の上限（`size_0`..`size_7` の固定キー。`size_len` と合わせて
+/// 9 キーで `MAX_OBJECT_KEYS`（16）に収まる。`Unflatten` と同型。イシュー #4404・決定記録
+/// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）。
+const PERMUTE_MAX_SIZE_LEN: usize = 8;
 
 /// `InterpolateMode` ↔ manifest 文字列 + `align_corners`（allowlist の正）。
 /// `InterpolateMode` は `#[non_exhaustive]` のため、未知 variant は `None`（保存側が
@@ -1336,6 +1345,17 @@ fn param_fields(spec: &LayerSpec) -> ParamFields {
             for i in 0..UNFLATTEN_MAX_SIZE_LEN {
                 put_opt(&mut f, &format!("size_{i}"), sizes.get(i).copied());
             }
+        }
+        LayerSpec::Permute { dims } => {
+            // 保存前検査（`collect_checked_state`）で 1..=8 軸を確認済み。
+            put_num(&mut f, "size_len", dims.len());
+            for i in 0..PERMUTE_MAX_SIZE_LEN {
+                put_opt(&mut f, &format!("size_{i}"), dims.get(i).copied());
+            }
+        }
+        LayerSpec::Transpose { dim0, dim1 } => {
+            put_num(&mut f, "dim0", *dim0);
+            put_num(&mut f, "dim1", *dim1);
         }
         LayerSpec::LayerNorm {
             normalized_size,
@@ -1857,6 +1877,16 @@ fn collect_checked_state(model: &Sequential) -> Result<CheckedState, ModelIoErro
                 reason: format!(
                     "層 {i}（unflatten）の sizes 軸数（{}）が 1..={UNFLATTEN_MAX_SIZE_LEN} の範囲外のため保存できません",
                     sizes.len()
+                ),
+            });
+        }
+        if let LayerSpec::Permute { dims } = spec
+            && !(1..=PERMUTE_MAX_SIZE_LEN).contains(&dims.len())
+        {
+            return Err(ModelIoError::UnsupportedModel {
+                reason: format!(
+                    "層 {i}（permute）の dims 軸数（{}）が 1..={PERMUTE_MAX_SIZE_LEN} の範囲外のため保存できません",
+                    dims.len()
                 ),
             });
         }
@@ -2590,6 +2620,12 @@ fn build_model(
                 .map_err(ModelIoError::Autodiff)?,
             LayerSpec::Unflatten { dim, sizes } => model
                 .add_unflatten(*dim, sizes.clone())
+                .map_err(ModelIoError::Autodiff)?,
+            LayerSpec::Permute { dims } => model
+                .add_permute(dims.clone())
+                .map_err(ModelIoError::Autodiff)?,
+            LayerSpec::Transpose { dim0, dim1 } => model
+                .add_transpose(*dim0, *dim1)
                 .map_err(ModelIoError::Autodiff)?,
             LayerSpec::LayerNorm {
                 normalized_size,
@@ -3923,6 +3959,44 @@ fn spec_from_kind(kind: &str, params: &Json) -> Result<LayerSpec, ModelIoError> 
             }
             Ok(LayerSpec::Unflatten { dim, sizes })
         }
+        "permute" => {
+            let p = Params::new(
+                params,
+                &[
+                    "size_len", "size_0", "size_1", "size_2", "size_3", "size_4", "size_5",
+                    "size_6", "size_7",
+                ],
+            )?;
+            let size_len = p.usize("size_len")?;
+            // 非信頼な整数から確保しない: 上限検査を `with_capacity` より先に行う。
+            if !(1..=PERMUTE_MAX_SIZE_LEN).contains(&size_len) {
+                return Err(manifest_error(
+                    "permute の size_len は 1..=8 である必要があります",
+                ));
+            }
+            let mut dims = Vec::with_capacity(size_len);
+            for i in 0..PERMUTE_MAX_SIZE_LEN {
+                let v = p.opt_usize(&format!("size_{i}"))?;
+                match (i < size_len, v) {
+                    (true, Some(x)) => dims.push(x),
+                    (false, None) => {}
+                    _ => {
+                        return Err(manifest_error(
+                            "permute の size_i は size_len 未満が整数、以上が null である必要があります",
+                        ));
+                    }
+                }
+            }
+            // 順列の意味検査（重複・範囲外・dims[0] != 0）は build_model の add_permute に任せる。
+            Ok(LayerSpec::Permute { dims })
+        }
+        "transpose" => {
+            let p = Params::new(params, &["dim0", "dim1"])?;
+            Ok(LayerSpec::Transpose {
+                dim0: p.usize("dim0")?,
+                dim1: p.usize("dim1")?,
+            })
+        }
         "layer_norm" => {
             let p = Params::new(params, &["normalized_size", "eps"])?;
             Ok(LayerSpec::LayerNorm {
@@ -4957,7 +5031,7 @@ mod tests {
         ));
     }
 
-    /// 82 種の `add_*` をすべて 1 回以上含む構成記録（stride の `Some`／`None`・
+    /// 84 種の `add_*` をすべて 1 回以上含む構成記録（stride の `Some`／`None`・
     /// `padding_idx` の `Some`／`None`・`count_include_pad` の真偽を両方含める）。
     fn all_kind_specs() -> Vec<LayerSpec> {
         vec![
@@ -5268,6 +5342,10 @@ mod tests {
                 dim: 1,
                 sizes: vec![2, 3, 4],
             },
+            LayerSpec::Permute {
+                dims: vec![0, 2, 1],
+            },
+            LayerSpec::Transpose { dim0: 1, dim1: 2 },
             LayerSpec::Upsample {
                 size: vec![6, 6],
                 mode: InterpolateMode::Nearest,
@@ -5513,7 +5591,7 @@ mod tests {
     fn all_thirty_kinds_are_covered_and_round_trip_through_params_schema() {
         let specs = all_kind_specs();
         let kinds: std::collections::BTreeSet<&str> = specs.iter().filter_map(spec_kind).collect();
-        assert_eq!(kinds.len(), 82, "kind allowlist は 82 種: {kinds:?}");
+        assert_eq!(kinds.len(), 84, "kind allowlist は 84 種: {kinds:?}");
         for spec in &specs {
             let kind = spec_kind(spec).expect("保存可能な層");
             let text = render_params(spec);
@@ -5531,9 +5609,9 @@ mod tests {
     #[test]
     fn expected_keys_match_real_state_dict_for_all_kinds() {
         // 期待キー・shape の手書き導出が実モデルの state_dict（層の実装）と一致することを、
-        // 82 種すべてで機械的に確認する（推測で書いた shape の誤りをここで検出する）。
+        // 84 種すべてで機械的に確認する（推測で書いた shape の誤りをここで検出する）。
         let specs = all_kind_specs();
-        let model = build_model_fresh(&specs).expect("82 種を構築できるはず");
+        let model = build_model_fresh(&specs).expect("84 種を構築できるはず");
         let state = model.state_dict();
         let expected = expected_parameter_keys(&specs);
         assert_eq!(state.len(), expected.len());
@@ -5541,7 +5619,7 @@ mod tests {
             let t = state.get(k).unwrap_or_else(|| panic!("キー {k} がない"));
             assert_eq!(t.shape(), shape.as_slice(), "{k}");
         }
-        let prepared = prepare_save(&model).expect("82 種を含むモデルを検証できるはず");
+        let prepared = prepare_save(&model).expect("84 種を含むモデルを検証できるはず");
         assert_eq!(prepared.parameter_keys, expected);
     }
 
@@ -6157,12 +6235,84 @@ mod tests {
                 "unflatten",
                 r#"{"dim":1,"size_len":1,"size_0":2,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null,"size_8":null}"#,
             ),
+            // イシュー #4404: permute／transpose の非信頼入力。
+            ("permute", "{}"),
+            (
+                "permute",
+                r#"{"size_len":0,"size_0":null,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":9,"size_0":0,"size_1":1,"size_2":2,"size_3":3,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":2,"size_0":0,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":0,"size_1":1,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":-1,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":0.5,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":"0","size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":true,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null}"#,
+            ),
+            (
+                "permute",
+                r#"{"size_len":1,"size_0":0,"size_1":null,"size_2":null,"size_3":null,"size_4":null,"size_5":null,"size_6":null,"size_7":null,"size_8":null}"#,
+            ),
+            ("transpose", "{}"),
+            ("transpose", r#"{"dim0":1}"#),
+            ("transpose", r#"{"dim0":1,"dim1":2,"x":1}"#),
+            ("transpose", r#"{"dim0":-1,"dim1":2}"#),
+            ("transpose", r#"{"dim0":1.5,"dim1":2}"#),
+            ("transpose", r#"{"dim0":"1","dim1":2}"#),
         ] {
             assert!(
                 is_manifest_err(spec_from_kind(kind, &p(params))),
                 "{kind} {params} は Manifest で拒否されるはず"
             );
         }
+    }
+
+    /// イシュー #4404: 順列・次元の意味検査は load 時に `add_permute`／`add_transpose` へ任せ、
+    /// `Autodiff` で拒否する。9 軸の permute は保存前検査で `UnsupportedModel`。
+    #[test]
+    fn permute_transpose_semantic_violations_and_axis_limit() {
+        for spec in [
+            LayerSpec::Permute {
+                dims: vec![0, 0, 1],
+            },
+            LayerSpec::Permute { dims: vec![1, 0] },
+            LayerSpec::Transpose { dim0: 0, dim1: 1 },
+        ] {
+            assert!(
+                matches!(
+                    build_model_fresh(std::slice::from_ref(&spec)),
+                    Err(ModelIoError::Autodiff(_))
+                ),
+                "{spec:?}"
+            );
+        }
+        let model = Sequential::new()
+            .add_permute((0..9).collect())
+            .expect("恒等 9 軸の permute は構築できる");
+        assert!(matches!(
+            prepare_save(&model),
+            Err(ModelIoError::UnsupportedModel { .. })
+        ));
     }
 
     #[test]
@@ -6492,7 +6642,7 @@ mod tests {
     #[test]
     fn expected_buffer_keys_match_real_bn_buffers() {
         let specs = all_kind_specs();
-        let model = build_model_fresh(&specs).expect("82 種を構築できるはず");
+        let model = build_model_fresh(&specs).expect("84 種を構築できるはず");
         let expected = expected_buffer_keys(&specs);
         assert_eq!(expected.len(), 6);
         for (i, spec) in specs.iter().enumerate() {

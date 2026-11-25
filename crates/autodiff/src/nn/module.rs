@@ -584,6 +584,20 @@ pub trait Module {
         None
     }
 
+    /// この層が [`Permute`] であればそれを返す（イシュー #4404）。`as_softmax` と同型の
+    /// 明示フックで、`onnx-interop::onnx::export_nn` が `Permute::dims()` を読んで
+    /// `ExportOp::Transpose { perm }` を組み立てるための層判別専用。融合判定・学習経路からは
+    /// 呼ばれない。`Any` は使わない閉集合方針（`docs/compat-api-scope.md` §1）。既定は `None`。
+    fn as_permute(&self) -> Option<&Permute> {
+        None
+    }
+
+    /// この層が [`Transpose`] であればそれを返す（イシュー #4404）。用途・方針は
+    /// [`Module::as_permute`] と同じ（`dim0()`／`dim1()` を export が読む）。既定は `None`。
+    fn as_transpose(&self) -> Option<&Transpose> {
+        None
+    }
+
     /// この層が Pooling（[`MaxPool2d`]／[`MaxPool1d`]／[`AvgPool2d`]／
     /// [`AvgPool1d`]／[`AdaptiveAvgPool2d`]／[`AdaptiveAvgPool1d`]／
     /// [`AdaptiveMaxPool2d`]／[`AdaptiveMaxPool1d`]／[`GlobalPool`]／
@@ -2026,6 +2040,10 @@ impl Module for Permute {
         Permute::forward(self, input)
     }
 
+    fn as_permute(&self) -> Option<&Permute> {
+        Some(self)
+    }
+
     fn forward_host(
         &self,
         ops: &dyn BackendOps,
@@ -2038,6 +2056,10 @@ impl Module for Permute {
 impl Module for Transpose {
     fn forward<'t>(&self, _tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         Transpose::forward(self, input)
+    }
+
+    fn as_transpose(&self) -> Option<&Transpose> {
+        Some(self)
     }
 
     fn forward_host(

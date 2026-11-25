@@ -99,7 +99,9 @@
 //! 明記する:
 //!
 //! - **対応層は `Linear`／`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／
-//!   `GELU`（erf 版）／`Conv2d` の 7 種**（イシュー #2076・親 #2034 で
+//!   `GELU`（erf 版）／`Conv2d`／`Permute`／`Transpose` の 9 種**（`Transpose` は
+//!   先行層〈`Linear`=2・`Conv2d`=4・`add_permute`=順列長〉から入力ランクが確定する場合のみ。
+//!   確定しなければ `UnsupportedLayer`。イシュー #4404）。イシュー #2076・親 #2034 で
 //!   `Linear`／`ReLU` の 2 種から拡大。`Sigmoid` はイシュー #3844 で追加し、
 //!   数値契約 (α)〈`docs/facade-onnx-export-exposure-decision.md` §19〉に
 //!   従い bit 一致は主張せず複合判定で一致する。Tanh・GeluTanh・LogSoftmax・
@@ -329,8 +331,9 @@ impl OnnxModel {
     ///
     /// `fandhe_ai_onnx_interop::onnx::export_nn::graph_from_layers` への
     /// 1 段委譲のみ（薄いラッパー原則）。対応層は `Linear`／`ReLU`／
-    /// `Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d` の
-    /// 7 種（イシュー #2076・親 #2034 で `Linear`／`ReLU` の 2 種から拡大。
+    /// `Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d`／`Permute`／
+    /// `Transpose` の 9 種（`Transpose` は入力ランクが先行層から確定する場合のみ。確定しなければ
+    /// `UnsupportedLayer`。イシュー #4404）。以下は 7 種時点までの経緯（イシュー #2076・親 #2034 で `Linear`／`ReLU` の 2 種から拡大。
     /// `Sigmoid` はイシュー #3844 で追加し、数値契約 (α)
     /// 〈`docs/facade-onnx-export-exposure-decision.md` §19〉に従い bit
     /// 一致は主張しない）。`Linear`／`ReLU` のみのモデルは `predict` と

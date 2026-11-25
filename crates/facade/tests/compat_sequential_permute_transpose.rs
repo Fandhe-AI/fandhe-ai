@@ -9,12 +9,18 @@
 //! - 実際に非 contiguous な出力を直後の `add_flatten` へ渡すと両経路で同じ `NonContiguousReshape`
 //!   （長さ 1 の軸は stride が無視され連続のままなので、その場合は成功する）
 //! - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`
-//! - 保存・ONNX export は #4404 まで型付きエラーで拒否（#4404 で反転する現行挙動の固定）
+//! - 保存（イシュー #4404）: kind `permute`／`transpose` の `save_model`→`load_model` 往復（bit 一致）・
+//!   9 軸の拒否・v1 manifest の受理・非信頼 manifest の拒否・Functional 往復
+//! - ONNX export（イシュー #4404）: ランク 2・3・4 の往復と、ランク不確定・矛盾構成の
+//!   `UnsupportedLayer` 拒否
+
+use std::collections::HashMap;
 
 use fandhe_ai::compat::{
-    FitConfig, FunctionalBuilder, Loss, ModelIoError, Optimizer, Sequential, save_model,
+    FitConfig, FunctionalBuilder, Loss, ModelIoError, Optimizer, Sequential, load_functional_model,
+    load_model, save_functional_model, save_model,
 };
-use fandhe_ai::interop::onnx::{OnnxError, OnnxModel};
+use fandhe_ai::interop::onnx::{OnnxError, OnnxExportOptions, OnnxModel, OnnxValue};
 use fandhe_ai::{AutodiffError, BackendError, SgdConfig, ShapeError, Tensor};
 
 mod common;
@@ -385,41 +391,313 @@ fn functional_builder_apply_accepts_axis_swap_block() {
     assert_eq!(y[0].shape(), &[2, 2]);
 }
 
-/// #4404 で `save_model` 対応に反転する現行挙動（kind 未登録は `UnsupportedModel`）。
-/// `add_permute`／`add_transpose` は別々に `LayerSpec` を登録するため、両方を表駆動で検証し、
-/// 各 kind（`permute`／`transpose`）が理由に現れること・保存先が作られないことを確かめる。
+fn saved_manifest(model: &Sequential, label: &str) -> (TempDirGuard, String) {
+    let guard = TempDirGuard::new(label);
+    save_model(model, guard.path()).expect("保存できるはず");
+    let text = std::fs::read_to_string(guard.path().join("manifest.json")).expect("manifest");
+    (guard, text)
+}
+
+/// #4404: permute／transpose を含むモデルは `save_model`→`load_model` で往復し、`predict` が bit 一致する。
 #[test]
-fn save_model_is_rejected_until_4404_without_creating_target() {
-    let cases: [(&str, Sequential); 2] = [
+fn save_model_round_trips_permute_and_transpose_bit_exact() {
+    let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
         (
             "permute",
             Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
+            ramp(&[2, 3, 4], 1.0),
         ),
-        ("transpose", Sequential::new().add_transpose(1, 2).unwrap()),
+        (
+            "transpose",
+            Sequential::new().add_transpose(1, 2).unwrap(),
+            ramp(&[2, 3, 4], 1.0),
+        ),
+        (
+            "permute4",
+            Sequential::new()
+                .add_permute(vec![0, 3, 1, 2])
+                .unwrap()
+                .add_transpose(2, 3)
+                .unwrap(),
+            ramp(&[2, 3, 4, 5], 1.0),
+        ),
+        (
+            "linear_transpose",
+            Sequential::new()
+                .add_linear(4, 3, 7)
+                .unwrap()
+                .add_transpose(1, 1)
+                .unwrap(),
+            ramp(&[5, 4], 1.0),
+        ),
     ];
-    for (kind, model) in cases {
-        let guard = TempDirGuard::new(&format!("permute_save_unsupported_{kind}"));
-        let dir = guard.path().join("m");
-        let err = save_model(&model, &dir).unwrap_err();
-        match &err {
-            ModelIoError::UnsupportedModel { reason } => assert!(
-                reason.contains(&format!("（{kind}）")),
-                "{kind}: 理由に kind が現れない: {reason}"
-            ),
-            other => panic!("{kind}: UnsupportedModel 以外: {other:?}"),
-        }
-        assert!(!dir.exists(), "{kind}: 拒否時は保存先に何も作らない");
+    for (label, model, x) in cases {
+        let (guard, text) = saved_manifest(&model, &format!("permute_rt_{label}"));
+        assert!(text.contains("\"format_version\":2"), "{label}");
+        let loaded = load_model(guard.path()).expect("読み込めるはず");
+        assert_eq!(
+            bits(&model.predict(&x).unwrap()),
+            bits(&loaded.predict(&x).unwrap()),
+            "{label}"
+        );
+    }
+    let (_g, text) = saved_manifest(
+        &Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
+        "permute_manifest_keys",
+    );
+    assert!(text.contains("\"kind\":\"permute\""), "{text}");
+    assert!(text.contains("\"size_len\":3"), "{text}");
+    let (_g, text) = saved_manifest(
+        &Sequential::new().add_transpose(1, 2).unwrap(),
+        "transpose_manifest_keys",
+    );
+    assert!(text.contains("\"kind\":\"transpose\""), "{text}");
+    assert!(
+        text.contains("\"dim0\":1") && text.contains("\"dim1\":2"),
+        "{text}"
+    );
+}
+
+/// #4404: 9 軸の permute は保存できず（`UnsupportedModel`）、保存先も作らない。
+#[test]
+fn save_model_rejects_nine_axis_permute_without_creating_target() {
+    let model = Sequential::new().add_permute((0..9).collect()).unwrap();
+    let guard = TempDirGuard::new("permute_nine_axes");
+    let dir = guard.path().join("m");
+    let err = save_model(&model, &dir).unwrap_err();
+    assert!(
+        matches!(err, ModelIoError::UnsupportedModel { .. }),
+        "{err:?}"
+    );
+    assert!(!dir.exists());
+}
+
+/// #4404 R5: buffer を持たない kind は v1 manifest でも受理する。
+#[test]
+fn v1_manifest_with_permute_and_transpose_is_accepted() {
+    let model = Sequential::new()
+        .add_permute(vec![0, 2, 1])
+        .unwrap()
+        .add_transpose(1, 2)
+        .unwrap();
+    let (guard, text) = saved_manifest(&model, "permute_v1");
+    std::fs::write(
+        guard.path().join("manifest.json"),
+        text.replace("\"format_version\":2", "\"format_version\":1"),
+    )
+    .unwrap();
+    let loaded = load_model(guard.path()).expect("v1 でも読めるはず");
+    let x = ramp(&[2, 3, 4], 1.0);
+    assert_eq!(
+        bits(&model.predict(&x).unwrap()),
+        bits(&loaded.predict(&x).unwrap())
+    );
+}
+
+/// #4404: 非信頼 manifest。固定スキーマ違反は `Manifest`、順列・次元の意味違反は `Autodiff`。
+#[test]
+fn tampered_permute_transpose_manifests_are_rejected_with_typed_errors() {
+    let (guard, text) = saved_manifest(
+        &Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
+        "permute_tamper_p",
+    );
+    let write = |t: &str| std::fs::write(guard.path().join("manifest.json"), t).unwrap();
+    write(&text.replace("\"size_len\":3", "\"size_len\":9"));
+    assert!(matches!(
+        load_model(guard.path()),
+        Err(ModelIoError::Manifest { .. })
+    ));
+    // 順列でない（重複）。
+    write(&text.replace("\"size_2\":1", "\"size_2\":2"));
+    assert!(matches!(
+        load_model(guard.path()),
+        Err(ModelIoError::Autodiff(_))
+    ));
+    // バッチ軸を動かす。
+    write(
+        &text
+            .replace("\"size_0\":0", "\"size_0\":1")
+            .replace("\"size_1\":2", "\"size_1\":0"),
+    );
+    assert!(matches!(
+        load_model(guard.path()),
+        Err(ModelIoError::Autodiff(_))
+    ));
+
+    let (guard, text) = saved_manifest(
+        &Sequential::new().add_transpose(1, 2).unwrap(),
+        "permute_tamper_t",
+    );
+    std::fs::write(
+        guard.path().join("manifest.json"),
+        text.replace("\"dim0\":1", "\"dim0\":0"),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_model(guard.path()),
+        Err(ModelIoError::Autodiff(_))
+    ));
+}
+
+/// #4404 R10: Functional の保存でも permute を含むブロックが往復する。
+#[test]
+fn functional_model_with_permute_round_trips() {
+    let mut b = FunctionalBuilder::new();
+    let a = b.input().unwrap();
+    let block = Sequential::new()
+        .add_permute(vec![0, 2, 1])
+        .unwrap()
+        .add_relu()
+        .add_transpose(1, 2)
+        .unwrap();
+    let out = b.apply(block, a).unwrap();
+    let mut model = b.build(&[a], &[out]).unwrap();
+    model.eval();
+    let guard = TempDirGuard::new("permute_functional");
+    save_functional_model(&model, guard.path()).expect("保存できるはず");
+    let mut loaded = load_functional_model(guard.path()).expect("読み込めるはず");
+    loaded.eval();
+    let x = ramp(&[2, 3, 4], 1.0);
+    assert_eq!(
+        bits(&model.predict(&[&x]).unwrap()[0]),
+        bits(&loaded.predict(&[&x]).unwrap()[0])
+    );
+}
+
+fn onnx_roundtrip(model: &Sequential, x: &Tensor<f32>) -> Tensor<f32> {
+    let exported = OnnxModel::from_sequential(model).expect("export できるはず");
+    let bytes = exported.to_bytes(&OnnxExportOptions::default()).unwrap();
+    let re = OnnxModel::from_bytes(&bytes).unwrap();
+    let mut feeds = HashMap::new();
+    feeds.insert("input".to_string(), OnnxValue::F32(x.clone()));
+    match re.run(feeds).unwrap().into_iter().next() {
+        Some((_, OnnxValue::F32(t))) => t,
+        other => panic!("OnnxValue::F32 を期待: {other:?}"),
     }
 }
 
-/// #4404 で export 対応に反転する現行挙動。
+/// #4404: ランクが確定する構成は ONNX `Transpose` で往復し、純粋なデータ移動なので bit 一致する。
 #[test]
-fn onnx_export_rejects_axis_swap_layers_until_4404() {
-    for model in [
-        Sequential::new().add_transpose(1, 2).unwrap(),
-        Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
-    ] {
-        let err = OnnxModel::from_sequential(&model).unwrap_err();
-        assert!(matches!(err, OnnxError::UnsupportedLayer { .. }), "{err:?}");
+fn onnx_export_round_trips_permute_and_transpose_bit_exact() {
+    let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
+        (
+            "permute3",
+            Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
+            ramp(&[2, 3, 4], 1.0),
+        ),
+        (
+            "permute3_transpose",
+            Sequential::new()
+                .add_permute(vec![0, 2, 1])
+                .unwrap()
+                .add_transpose(1, 2)
+                .unwrap(),
+            ramp(&[2, 3, 4], 1.0),
+        ),
+        (
+            "permute4_transpose",
+            Sequential::new()
+                .add_permute(vec![0, 3, 1, 2])
+                .unwrap()
+                .add_transpose(2, 3)
+                .unwrap(),
+            ramp(&[2, 3, 4, 5], 1.0),
+        ),
+        (
+            "linear_transpose_identity",
+            Sequential::new()
+                .add_linear(4, 3, 7)
+                .unwrap()
+                .add_transpose(1, 1)
+                .unwrap(),
+            ramp(&[5, 4], 1.0),
+        ),
+    ];
+    for (label, model, x) in cases {
+        let expected = model.predict(&x).unwrap();
+        let actual = onnx_roundtrip(&model, &x);
+        assert_eq!(expected.shape(), actual.shape(), "{label}");
+        assert_eq!(bits(&expected), bits(&actual), "{label}");
+    }
+}
+
+/// #4404: Conv2d（ランク 4 を確定）→ transpose。Conv2d を含むので REQ-2 統一複合判定で比べる。
+#[test]
+fn onnx_export_conv2d_then_transpose_matches_predict_within_req2() {
+    let model = Sequential::new()
+        .add_conv2d(2, 3, [3, 3], [1, 1], [1, 1], [1, 1], 1, 11)
+        .unwrap()
+        .add_transpose(2, 3)
+        .unwrap();
+    let x = ramp(&[1, 2, 4, 5], 1.0);
+    let expected = model.predict(&x).unwrap();
+    let actual = onnx_roundtrip(&model, &x);
+    assert_eq!(expected.shape(), actual.shape());
+    let e = expected.contiguous();
+    let a = actual.contiguous();
+    fandhe_ai_backend_cpu::parity::assert_parity(
+        "conv2d→transpose ONNX vs predict",
+        a.as_slice().unwrap(),
+        e.as_slice().unwrap(),
+    );
+}
+
+/// #4404: ランクが確定しない・矛盾する構成は推測せず `UnsupportedLayer`（拒否した層の index と名前を報告）。
+#[test]
+fn onnx_export_rejects_rank_unknown_or_inconsistent_layers() {
+    let conv = |m: Sequential| {
+        m.add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 3)
+            .unwrap()
+    };
+    let cases: Vec<(&str, Sequential, usize, &str)> = vec![
+        (
+            "先頭 transpose",
+            Sequential::new().add_transpose(1, 2).unwrap(),
+            0,
+            "Transpose",
+        ),
+        (
+            "relu 後の transpose",
+            Sequential::new().add_relu().add_transpose(1, 2).unwrap(),
+            1,
+            "Transpose",
+        ),
+        (
+            "dim >= rank",
+            Sequential::new()
+                .add_permute(vec![0, 2, 1])
+                .unwrap()
+                .add_transpose(1, 3)
+                .unwrap(),
+            1,
+            "Transpose",
+        ),
+        (
+            "ランク 3 の後に conv2d",
+            conv(Sequential::new().add_permute(vec![0, 2, 1]).unwrap()),
+            1,
+            "Conv2d",
+        ),
+        (
+            "ランク 4 の後に linear",
+            conv(Sequential::new()).add_linear(2, 2, 5).unwrap(),
+            1,
+            "Linear",
+        ),
+        (
+            "ランク 4 の後に長さ 3 の permute",
+            conv(Sequential::new()).add_permute(vec![0, 2, 1]).unwrap(),
+            1,
+            "Permute",
+        ),
+    ];
+    for (label, model, want_index, want_kind) in cases {
+        match OnnxModel::from_sequential(&model) {
+            Err(OnnxError::UnsupportedLayer { index, layer_kind }) => {
+                assert_eq!(index, want_index, "{label}");
+                assert_eq!(layer_kind, want_kind, "{label}");
+            }
+            other => panic!("{label}: UnsupportedLayer を期待: {:?}", other.map(|_| ())),
+        }
     }
 }

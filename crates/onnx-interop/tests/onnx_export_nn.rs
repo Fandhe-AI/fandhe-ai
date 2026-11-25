@@ -354,3 +354,88 @@ fn unsupported_layer_after_supported_prefix_does_not_return_partial_graph() {
         }
     );
 }
+
+/// イシュー #4404: 軸入れ替え層の `perm` 値とランク伝播（先行層からのランク確定・不確定の拒否）を
+/// 層列から直接確かめる。facade 側の往復テストと重複しない最小限（perm 属性そのものを検査する）。
+fn transpose_perm_of(layers: &[Box<dyn Module>], node: usize) -> Vec<i64> {
+    let graph = export_nn::graph_from_layers(layers).expect("export できるはず");
+    let n = &graph.nodes[node];
+    assert_eq!(n.op_type, "Transpose");
+    n.attribute
+        .iter()
+        .find(|a| a.name == "perm")
+        .map(|a| a.ints.clone())
+        .expect("perm 属性が常に書かれるはず")
+}
+
+#[test]
+fn axis_swap_layers_export_explicit_perm_from_determined_rank() {
+    use fandhe_ai_autodiff::nn::{Permute, Transpose};
+    // ランク 3: permute が確定させ、transpose(1, 2) は [0, 2, 1]。
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+        Box::new(Transpose::new(1, 2).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 0), vec![0, 2, 1]);
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 2, 1]);
+    // ランク 4 の permute の後の transpose(2, 3) は [0, 1, 3, 2]（ランク 3 とは別の perm）。
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 3, 1, 2]).unwrap()),
+        Box::new(Transpose::new(2, 3).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 0), vec![0, 3, 1, 2]);
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 1, 3, 2]);
+    // dim0 == dim1 は恒等 perm。
+    let mut rng = Xorshift64Star::new(0x4404);
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Transpose::new(1, 1).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 1]);
+}
+
+#[test]
+fn axis_swap_layers_reject_unknown_or_inconsistent_rank() {
+    use fandhe_ai_autodiff::nn::{Permute, Transpose};
+    let unsupported = |layers: Vec<Box<dyn Module>>, index: usize, kind: &str| {
+        match export_nn::graph_from_layers(&layers) {
+            Err(ExportError::UnsupportedLayer {
+                index: i,
+                layer_kind,
+            }) => {
+                assert_eq!((i, layer_kind), (index, kind));
+            }
+            other => panic!("UnsupportedLayer を期待: {:?}", other.map(|_| ())),
+        }
+    };
+    // ランク不確定（先頭・ランクを保つ層のみが先行）。
+    unsupported(
+        vec![Box::new(Transpose::new(1, 2).unwrap())],
+        0,
+        "Transpose",
+    );
+    unsupported(
+        vec![Box::new(Relu), Box::new(Transpose::new(1, 2).unwrap())],
+        1,
+        "Transpose",
+    );
+    // dim >= rank。
+    unsupported(
+        vec![
+            Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+            Box::new(Transpose::new(1, 3).unwrap()),
+        ],
+        1,
+        "Transpose",
+    );
+    // 確定済みランクと Linear（ランク 2）の矛盾。
+    let mut rng = Xorshift64Star::new(0x4405);
+    unsupported(
+        vec![
+            Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        ],
+        1,
+        "Linear",
+    );
+}

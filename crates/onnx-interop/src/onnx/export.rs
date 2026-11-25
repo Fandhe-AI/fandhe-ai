@@ -133,7 +133,7 @@ pub enum ExportError {
     /// 層列を走査した際、`as_linear`／`as_relu` のいずれにも該当しない
     /// 層に遭遇した（fail-closed 拒否。§3.1「未対応層は型付き `Err`」）。
     /// `layer_kind` は判別可能な範囲（`as_conv2d` 等の既存ダウンキャスト
-    /// フック 8 種）でのみ具体名を報告し、それ以外は `"unknown"`。
+    /// フック 10 種〈`as_permute`／`as_transpose` はイシュー #4404 で追加〉）でのみ具体名を報告し、それ以外は `"unknown"`。
     UnsupportedLayer {
         index: usize,
         layer_kind: &'static str,

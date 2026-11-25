@@ -324,3 +324,24 @@ fn chained_permutes_pass_non_contiguous_upstream_grad_to_previous_layer() {
     assert_eq!(dx.shape(), &shape);
     assert_eq!(bits(&dense(dx)), bits(&expected));
 }
+
+/// イシュー #4404: ONNX export が層を判別するための内部フック。`Permute`／`Transpose` だけが
+/// 自分自身を返し、他の層（`Relu` 等）は既定の `None`。
+#[test]
+fn module_downcast_hooks_identify_only_axis_swap_layers() {
+    let permute = Permute::new(vec![0, 2, 1]).unwrap();
+    let transpose = Transpose::new(1, 2).unwrap();
+    assert_eq!(
+        Module::as_permute(&permute).map(|p| p.dims().to_vec()),
+        Some(vec![0, 2, 1])
+    );
+    assert!(Module::as_transpose(&permute).is_none());
+    assert_eq!(
+        Module::as_transpose(&transpose).map(|t| (t.dim0(), t.dim1())),
+        Some((1, 2))
+    );
+    assert!(Module::as_permute(&transpose).is_none());
+    let relu = fandhe_ai_autodiff::nn::activation::Relu;
+    assert!(Module::as_permute(&relu).is_none());
+    assert!(Module::as_transpose(&relu).is_none());
+}

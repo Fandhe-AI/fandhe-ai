@@ -53771,7 +53771,7 @@ fn add_mean_is_reachable_via_facade_only() {
 // `compat::Sequential::add_permute`／`add_transpose` の正ガード。公開名はこの 2 つだけで、
 // Functional 専用メソッドは作らない（論点 11）。層型 `Permute`／`Transpose` は facade から
 // 再エクスポート・独自宣言しない。`permute`／`transpose` は広く宣言されているため `fn` 宣言の
-// 数え上げ対象にしない（`add_*` だけを数える）。保存・export の kind は #4404 の範囲。
+// 数え上げ対象にしない（`add_*` だけを数える）。保存・export の正ガードは #4404 節（末尾）。
 // =====================================================================
 
 const ADD_PERMUTE_PARAMS: &str = "mut self, dims: Vec<usize>) -> Result<Self, AutodiffError>";
@@ -54277,4 +54277,140 @@ fn compat_sequential_axis_swap_add_methods_are_reachable_via_facade_only() {
     );
     assert!(Sequential::new().add_permute(vec![1, 0]).is_err());
     assert!(Sequential::new().add_transpose(0, 1).is_err());
+}
+
+// =====================================================================
+// イシュー #4404（親 #4402。`docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）:
+// 軸入れ替え層の保存（kind `permute`／`transpose`）と ONNX export（`Module::as_permute`／
+// `as_transpose` → `ExportOp::Transpose { perm: Some(..) }`）の正ガード。#3844 の Sigmoid ガードと同型で、
+// コメント・文字列を除いたソースを走査する。
+// =====================================================================
+
+/// 承認形の違反を列挙する（空なら適合）。`hook` は `as_permute`／`as_transpose`、`ty` は対応する層型名。
+fn axis_swap_export_violations_4404(
+    module: &str,
+    export_nn: &str,
+    model_io: &str,
+    others: &[(String, String)],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    let m = cleaned_source_3844(module);
+    let e = cleaned_source_3844(export_nn);
+    for (hook, ty) in [("as_permute", "Permute"), ("as_transpose", "Transpose")] {
+        let decl = format!("fn {hook}(");
+        let decls: Vec<usize> = m.match_indices(&decl).map(|(i, _)| i).collect();
+        if decls.len() != 2 {
+            v.push(format!(
+                "module.rs の `{decl}` が 2 件（既定 1 + {ty} 1）ではない: {}",
+                decls.len()
+            ));
+        } else {
+            let body = |i: usize| {
+                brace_range_after_3844(&m, i)
+                    .map(|r| m[r].split_whitespace().collect::<String>())
+                    .unwrap_or_default()
+            };
+            if body(decls[0]) != "None" {
+                v.push(format!("trait の既定 `{hook}` が `None` ではない"));
+            }
+            if body(decls[1]) != "Some(self)" {
+                v.push(format!(
+                    "オーバーライドの `{hook}` が `Some(self)` ではない"
+                ));
+            }
+            let prefix = "impl Module for ";
+            let ok = m[..decls[1]].rfind(prefix).is_some_and(|o| {
+                let name: String = m[o + prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                name == ty && brace_range_after_3844(&m, o).is_some_and(|r| r.contains(&decls[1]))
+            });
+            if !ok {
+                v.push(format!(
+                    "オーバーライドの `{hook}` が `impl Module for {ty}` 内にない"
+                ));
+            }
+        }
+        // `layer_kind_name` 内の `.is_some()` 判定は腕ではないので、`ExportOp::Transpose` を
+        // 作る腕が 1 つでもあれば適合とする。
+        let needle = format!("layer.{hook}()");
+        let arms: Vec<usize> = e.match_indices(&needle).map(|(i, _)| i).collect();
+        if arms.is_empty() {
+            v.push(format!("export_nn.rs に `{hook}()` の腕がない"));
+        } else if !arms.iter().any(|&i| {
+            brace_range_after_3844(&e, i).is_some_and(|r| e[r].contains("ExportOp::Transpose"))
+        }) {
+            v.push(format!(
+                "`{hook}()` の腕が `ExportOp::Transpose` を作っていない"
+            ));
+        }
+        for (rel, body) in others {
+            if cleaned_source_3844(body).contains(&decl) {
+                v.push(format!("{rel} に想定外の `{decl}` 宣言がある"));
+            }
+        }
+    }
+    if e.split_whitespace()
+        .collect::<String>()
+        .contains("perm:None")
+    {
+        v.push("export_nn.rs がランク依存の `perm: None` を出力している".to_string());
+    }
+    // 保存側（kind 名は文字列リテラルなので生ソースを見る）。
+    for needle in [
+        "LayerSpec::Permute { .. } => Some(\"permute\")",
+        "LayerSpec::Transpose { .. } => Some(\"transpose\")",
+        "\"permute\" => {",
+        "\"transpose\" => {",
+    ] {
+        if !model_io.contains(needle) {
+            v.push(format!("model_io.rs に `{needle}` がない"));
+        }
+    }
+    v
+}
+
+#[test]
+fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
+    let root = facade_crate_root();
+    let module = read_to_string_or_panic(&root.join("../autodiff/src/nn/module.rs"));
+    let export_nn = read_to_string_or_panic(&root.join("../onnx-interop/src/onnx/export_nn.rs"));
+    let model_io = read_to_string_or_panic(&root.join("src/compat/model_io.rs"));
+    let mut others = Vec::new();
+    for krate in ["../autodiff/src", "../onnx-interop/src", "src"] {
+        collect_rs_3844(&root.join(krate), &mut others);
+    }
+    others.retain(|(p, _)| !p.ends_with("nn/module.rs"));
+    let v = axis_swap_export_violations_4404(&module, &export_nn, &model_io, &others);
+    assert!(v.is_empty(), "承認外の差分: {v:#?}");
+}
+
+/// 自己テスト: 承認形は 0 件、すり替え各類型は検出する。
+#[test]
+fn axis_swap_guard_issue_4404_detects_swaps() {
+    let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
+    let good_nn = "fn f() { if a { } else if let Some(p) = layer.as_permute() { op: ExportOp::Transpose { perm: Some(v) }, } else if let Some(t) = layer.as_transpose() { op: ExportOp::Transpose { perm: Some(w) }, } }";
+    let good_io = "LayerSpec::Permute { .. } => Some(\"permute\"),\nLayerSpec::Transpose { .. } => Some(\"transpose\"),\n\"permute\" => {\n}\n\"transpose\" => {\n}";
+    let none: Vec<(String, String)> = Vec::new();
+    let check = |m: &str, n: &str, io: &str| axis_swap_export_violations_4404(m, n, io, &none);
+    assert!(check(good_mod, good_nn, good_io).is_empty());
+    // 既定実装の欠落・オーバーライドの移動
+    let no_default =
+        good_mod.replacen("fn as_permute(&self) -> Option<&Permute> { None }\n", "", 1);
+    assert_ne!(no_default, good_mod);
+    assert!(!check(&no_default, good_nn, good_io).is_empty());
+    let moved = good_mod.replace("impl Module for Permute {", "impl Module for Tmp {");
+    assert!(!check(&moved, good_nn, good_io).is_empty());
+    // export の腕のすり替え・`perm: None`
+    let swapped = good_nn.replace("ExportOp::Transpose", "ExportOp::Relu");
+    assert!(!check(good_mod, &swapped, good_io).is_empty());
+    let none_perm = good_nn.replace("perm: Some(v)", "perm: None");
+    assert!(!check(good_mod, &none_perm, good_io).is_empty());
+    // 保存 kind の欠落
+    let no_kind = good_io.replace("\"transpose\" => {", "");
+    assert!(!check(good_mod, good_nn, &no_kind).is_empty());
+    // 他ファイルでの宣言
+    let extra = vec![("x.rs".to_string(), "fn as_permute() {}".to_string())];
+    assert!(!axis_swap_export_violations_4404(good_mod, good_nn, good_io, &extra).is_empty());
 }

@@ -181,7 +181,7 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 
 - 公開: `Sequential::add_permute`・`add_transpose`（承認形のまま）。層型は autodiff の `nn/permute.rs`（`Permute`・`Transpose`。読み取りアクセサ `dims()`／`dim0()`／`dim1()` は #4404 の `as_permute`／`as_transpose` が使う）
 - 構築時の検査順（固定）: `Permute` は空 → 範囲外 → 重複 → `dims[0] != 0`、`Transpose` は `dim0 == 0 || dim1 == 0`。ランク照合は forward まで延期し `Var`／`Tensor` の `ShapeError` に委ねる
-- 保存・export は #4404。それまでは `LayerSpec::Unsupported { kind }` を積み、`save_model` は `UnsupportedModel`、ONNX export は `UnsupportedLayer`（テストで固定。#4404 で反転）
+- 保存・export は #4404 で対応した（下記「実装記録（#4404）」）。#4403 時点では `LayerSpec::Unsupported { kind }` を積み、`save_model` は `UnsupportedModel`、ONNX export は `UnsupportedLayer` だった
 - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`（`build_device_chain_steps` が Linear 系以外を扱わないため）
 - **非 contiguous の事実**: 層は `Var::permute`／`Tensor::permute` の view をそのまま返す（承認記録の文面どおり）。実際に非 contiguous な出力（長さ 1 の軸の stride は `is_contiguous` が無視するため `[2,1,4]` への `add_transpose(1,2)` は連続）の直後に `add_flatten`（reshape）を置くと、tape 経路・host 経路とも同じ `NonContiguousReshape` になる。活性化自体が必要なら間に ReLU を挟めば通る（負の要素は 0 になり値が変わる）。値を保つならモデルを分けて出力を `contiguous()` で連続化してから reshape する（対応する形状で畳み込みが必要なら Conv1d も使えるが、ランク 3 入力が必要で値と形状も変わる）。層内で `contiguous()` するかは本実装では変えておらず、変えるなら別判断（所有者へ戻す論点）
 - 検証: CPU の bit 一致（素朴な添字ループ参照・ランク 2〜5・非対称な順列）、backward（逆順列の勾配と bit 一致）、`gradcheck`（承認済みの閾値組。`checked_elements` も検査）。GPU 実機は新しい Op・カーネルがないため追加せず未実測
@@ -196,3 +196,15 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - **rustdoc**: `add_global_pool`・`add_adaptive_avg_pool1d` に「`[B,T,D]` の系列平均は `add_mean(1, false)`」の相互参照を追加した
 - **検証**: CPU の数値・bit 一致・backward・gradcheck（承認済みの閾値組 `eps=1e-3`・`atol=1e-3`・`rtol=1e-2`・`tau=1e-4` のみ）、`api_surface.rs` の #4406 節（シグネチャ正ガードと自己テスト・定義元インベントリ・層型の再エクスポート否定ガード〈検出範囲は同節冒頭に契約として記載〉）。GPU（CUDA／Metal／ROCm）実機は新しい `Op`・カーネルがないため追加せず**未実測**
 - **不変**: `docs/spec`・CI・`Cargo.toml`・tolerance／baseline・`CLAUDE.md`・`model_io.rs` は変更していない
+
+## 実装記録（#4404。軸入れ替え層の保存と ONNX export）
+
+- 保存（`model_io`）: kind `permute`（params は `size_len` と `size_0`〜`size_7` の 9 キー固定。`size_i` は `i < size_len` なら整数、それ以外は `null`。`Unflatten` と同型）と kind `transpose`（`dim0`・`dim1`）。`format_version` は 2 のまま。buffer を持たないので v1 manifest でも受理する。旧リーダーは新 kind を `UnsupportedModel` で拒否する（前方互換なし）
+- 検証順（非信頼 manifest）: 固定キー集合（余分・欠落を拒否）→ 正準な整数表記 → 上限（`size_len` は 1..=8。`Vec::with_capacity` より先）→ 順列・次元の意味検査は `add_permute`／`add_transpose` に任せる（`ModelIoError::Autodiff`）。保存時は 9 軸以上の permute を `UnsupportedModel` で拒否する（保存先は作らない）
+- kind 数: 82 → 84（`permute`・`transpose`。`mean` kind の #4407 とは別に加算。#4407 が先にマージされた場合は合算値へ更新する）
+- ONNX export: autodiff `Module` に既定 `None` の内部フック `as_permute`／`as_transpose` を追加（`as_sigmoid` と同型。facade の公開面は不変）。`export_nn` が層を先頭から走査して入力ランクを追跡する（`Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定。`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／`GELU` はランクを保つ）。`Transpose` はランクが確定している場合だけ、恒等順列の 2 軸入れ替えを明示 `perm` で出力する（`perm: None` は使わない）
+- 拒否する構成（`OnnxError::UnsupportedLayer`。拒否した層の `index` と具体名を報告）: ランク不確定の `Transpose`、`dim0`／`dim1` がランク以上、確定済みランクと矛盾する `Linear`／`Conv2d`／`Permute`（例: ランク 3 の `add_permute` の後の `Conv2d`、ランク 4 の `Conv2d` の後の `Linear`）
+- 互換への影響: ランク照合が全層にかかるため、permute／transpose を含まない `Conv2d → Linear`（間に Flatten なし）のようなランク矛盾の構成は、以前は export が `Ok` だったが `UnsupportedLayer` になる（この構成は forward が Shape エラーで実行できない。§10 と §4 の表で承認済みの規則）
+- 数値契約: `Permute`／`Transpose` は純粋なデータ移動のため、`Linear`／`ReLU` だけのモデルに挟まる場合は bit 一致。`Conv2d` 等を含む場合は REQ-2 統一複合判定
+- GPU 実機は未実測（新しい Op・カーネルがなく既存の `Op::Permute`／`Transpose` に依拠）。依存・tolerance・baseline・spec・CI は不変
+- テスト: `crates/facade/tests/compat_sequential_permute_transpose.rs`（保存往復・9 軸・v1・非信頼 manifest・Functional・ONNX 往復・拒否）、`crates/onnx-interop/tests/onnx_export_nn.rs`（`perm` 値とランク伝播）、`crates/facade/tests/api_surface.rs`（#4404 正ガード）、`crates/facade/src/compat/model_io.rs` 内部テスト（全 kind 往復・スキーマ違反の表）
