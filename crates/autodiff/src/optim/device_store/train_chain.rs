@@ -4365,7 +4365,10 @@ mod tests {
         let (common0, pre0) = buf_ids(&store);
         assert!(pre0.iter().all(|&p| p == 0));
         // アドレスの一致は解放・再確保でも起きうるため、共通バッファ側の確保版の呼び出し回数も併用する。
-        let common_calls = || [&c.mse, &c.mse_bwd, &c.lhs, &c.mask].map(count);
+        // `act_fwd`／`act_bwd` の確保版も含める（`outs`・`gm` の再確保はそこに記録される）。この切替では
+        // 前活性値の確保は `forward` の確保版で行われ、`act_*` の確保版は呼ばれないので増分は 0。
+        let common_calls =
+            || [&c.mse, &c.mse_bwd, &c.lhs, &c.mask, &c.act_fwd, &c.act_bwd].map(count);
         let common_calls0 = common_calls();
         let forward0 = count(&c.forward);
         run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
