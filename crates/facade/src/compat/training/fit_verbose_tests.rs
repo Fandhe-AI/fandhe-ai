@@ -193,17 +193,40 @@ fn early_stopped_epoch_still_prints_its_line() {
     assert_eq!(n, 2, "停止した epoch の行も出る（stopped_epoch + 1 行）");
 }
 
-#[test]
-fn callback_error_epoch_still_prints_and_fit_returns_err() {
-    let mut m = mse_model();
-    let mut cbs = [Callback::Lambda(LambdaCallback::on_epoch_end(|e, _| {
-        if e == 1 {
-            Err(AutodiffError::InvalidArgument("stop".to_string()))
-        } else {
-            Ok(())
+/// 進捗行の書き込みとコールバック呼び出しを同じイベント列へ記録する writer。
+/// 決定記録 §12 の「進捗行はコールバックより先に出る」順序を検証するために使う。
+struct EventWriter(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+impl Write for EventWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let line = String::from_utf8_lossy(buf);
+        let line = line.trim_end();
+        if !line.is_empty() {
+            self.0.borrow_mut().push(format!("write:{line}"));
         }
-    }))];
-    let mut out: Vec<u8> = Vec::new();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn callback_error_epoch_prints_before_callback_and_fit_returns_err() {
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let ev_cb = events.clone();
+    let mut m = mse_model();
+    let mut cbs = [Callback::Lambda(LambdaCallback::on_epoch_end(
+        move |e, _| {
+            ev_cb.borrow_mut().push(format!("cb:{e}"));
+            if e == 1 {
+                Err(AutodiffError::InvalidArgument("stop".to_string()))
+            } else {
+                Ok(())
+            }
+        },
+    ))];
+    let mut out = EventWriter(events.clone());
     let r = run_mse(
         &mut m,
         FitConfig::new(4, 4).verbose(Verbosity::Epoch),
@@ -211,7 +234,15 @@ fn callback_error_epoch_still_prints_and_fit_returns_err() {
         &mut out,
     );
     assert!(r.is_err());
-    assert_eq!(String::from_utf8(out).expect("utf8").lines().count(), 2);
+    let ev = events.borrow();
+    assert_eq!(ev.len(), 4, "{ev:?}");
+    for (k, pair) in ev.chunks(2).enumerate() {
+        assert!(
+            pair[0].starts_with(&format!("write:Epoch {}/4 - ", k + 1)),
+            "{ev:?}"
+        );
+        assert_eq!(pair[1], format!("cb:{k}"), "{ev:?}");
+    }
 }
 
 #[test]
