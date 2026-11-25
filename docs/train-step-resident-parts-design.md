@@ -78,8 +78,8 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 | MSE fwd／bwd | 同じバックエンドの既存 `mse_loss`／`mse_loss_backward`（同一カーネル・同一縮約方式） | 既存どおり REQ-2 統一複合判定（縮約順序がバックエンドで違うため） |
 | dW | 同じバックエンドの `gemm_fp32_strict_into_with_bias_reduce_tracked`（ホスト入力版） | GEMM は既存契約のまま。bias 縮約は既存の bit 一致契約（CUDA は `double`、Metal は soft-f64）のまま |
 | d_input | 同じバックエンドの `gemm_resident_lhs` | 既存契約のまま |
-| 活性化 fwd／bwd（Sigmoid・Tanh・GELU。#4371・#4372） | 同じデバイスの Tape 参照（`Var::sigmoid`〈ホストの `eval::sigmoid`〉・`Var::tanh`・`grad.rs` の `sigmoid_grad_factor`／`tanh_grad_factor` ＋ `eval::mul`） | CPU は同じ式を写して bit 一致（実測済み）。GPU の Sigmoid は Tape がホスト計算のため bit 一致しない見込みで、成否は実測し、不成立なら REQ-2 統一複合判定（判定は緩めず、外れたら止めて所有者へ） |
-| 活性化 GELU（誤差関数版。#4372）の Tape 参照経路 | 順伝播は同じデバイスの `Var::gelu` が呼ぶ `scalar_unary(ScalarUnaryOp::Gelu)`（CUDA は NVRTC カーネル）。逆伝播はホストの `gelu_erf_grad` ＋ `eval::mul`（前活性値 `x` を `src` に渡す） | 順伝播: CUDA は同一デバイスの `scalar_unary` と bit 一致（通常値と境界値〈±0・非正規化数・±inf・NaN はクラス一致〉を `activation_device_parity.rs` で検査）。CPU 部品は式が異なる（`erff` との差）ため REQ-2 統一複合判定。逆伝播: ホスト参照との bit 一致を先に見て、不一致なら REQ-2 統一複合判定（判定は緩めない） |
+| 活性化 fwd／bwd（Sigmoid・Tanh。#4371。GELU は次行） | 同じデバイスの Tape 参照（`Var::sigmoid`〈ホストの `eval::sigmoid`〉・`Var::tanh`・`grad.rs` の `sigmoid_grad_factor`／`tanh_grad_factor` ＋ `eval::mul`） | CPU は同じ式を写して bit 一致（実測済み）。GPU の Sigmoid は Tape がホスト計算のため bit 一致しない見込みで、成否は実測し、不成立なら REQ-2 統一複合判定（判定は緩めず、外れたら止めて所有者へ） |
+| 活性化 GELU（誤差関数版。#4372）の Tape 参照経路 | 順伝播は同じデバイスの `Var::gelu` が呼ぶ `scalar_unary(ScalarUnaryOp::Gelu)`（CUDA は NVRTC カーネル）。逆伝播はホストの `gelu_erf_grad` ＋ `eval::mul`（前活性値 `x` を `src` に渡す） | 順伝播（同一デバイス比較）: CPU の常駐 GELU は同一 CPU の Tape 順伝播と同じ `ScalarUnaryOp::Gelu.apply` を使うため bit 一致。CUDA は同一デバイスの `scalar_unary` と bit 一致（通常値と境界値〈±0・非正規化数・±inf・NaN はクラス一致〉を `activation_device_parity.rs` で検査）。順伝播（CPU–CUDA 間比較）: CUDA の `erff` 実装と CPU 部品は式が異なるため REQ-2 統一複合判定。逆伝播: ホスト参照との bit 一致を先に見て、不一致なら REQ-2 統一複合判定（判定は緩めない） |
 
 - bit 同一を構造的に保つ条件:
   - ホスト版と同じカーネル・同じカーネル選択入力を使う。Metal は `dispatch_strided_bias_act_prepared` 系に同じ `MatrixLayout` を渡す。CUDA は NT／TN 判定、`transpose_smem_f32` による実体化、`select_tiled_f32_kernel` の選択入力（転置実体化先は offset 0）をホスト版と揃える。
