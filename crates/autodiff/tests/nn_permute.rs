@@ -277,8 +277,11 @@ fn zero_length_axes_keep_shape() {
 }
 
 #[test]
-fn upstream_non_contiguous_grad_propagates_through_transpose() {
-    // transpose の出力（非 contiguous view）を最終出力にして backward する。
+fn non_contiguous_prediction_feeds_mse_and_grad_reaches_input_through_transpose() {
+    // transpose の出力（非 contiguous view）を予測値として MSE へ渡し backward する。MSE のホスト VJP は
+    // 連続な勾配を作るため、転置の VJP が受ける上流勾配は連続である。非連続な上流勾配を受け取るのは、
+    // 2 段目の VJP が作る view を渡される 1 段目の `Permute` で、その検証は次のテスト
+    // （`chained_permutes_pass_non_contiguous_upstream_grad_to_previous_layer`）が担う。
     let tape = Tape::new_with_ops(common::naive_ops());
     let x = tape.var(&t(seq(&[2, 3, 4]), &[2, 3, 4]));
     let y = Transpose::new(1, 2).unwrap().forward(&x).unwrap();

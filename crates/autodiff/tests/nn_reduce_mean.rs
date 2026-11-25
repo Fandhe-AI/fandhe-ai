@@ -316,4 +316,5 @@ fn is_pooling_true_and_no_parameters() {
     assert!(Module::is_pooling(&layer));
     assert_eq!(layer.dim(), 1);
     assert!(!layer.keepdim());
+    assert!(Module::named_parameters(&layer).is_empty());
 }

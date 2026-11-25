@@ -53583,6 +53583,24 @@ fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
 /// `r#` 接頭辞は正規化する。private な `use ...::Mean as X;` を経由した別名チェーン等、
 /// 範囲外の迂回は保証しない（`Reduction::Mean` 等の variant 名は `use` 文に現れないため
 /// 誤検出しない）。
+///
+/// **検出しない形（範囲外。#4399 の所有者判断。検出範囲を保証するものではなく、決定記録の
+/// 規範〈層型を再エクスポートしない〉の網羅的な機械検査でもない）**:
+/// - 別名の公開型エイリアス（`pub type SeriesMean = fandhe_ai_autodiff::nn::Mean;`。宣言は
+///   `type` の直後の名前だけを見て、右辺は見ない。67eHaj）
+/// - `pub extern crate fandhe_ai_autodiff [as ad];`（`pub use` でも型宣言でもないため。67o9_2）
+/// - 非公開の `use` を経由した別名チェーン（`use ...::Mean as M; pub use self::M as X;` は
+///   `pub use` 文に `Mean` が現れないため検出しない）
+/// - 別ファイルの別名をたどる再エクスポート（走査は 1 ファイルごと。67Yt5s）
+/// - 内部クレートかどうかを見ない同名型の区別（`Mean` の識別子照合のみ）
+///
+/// **既知の過検出（所有者の判断で受容。直さない）**:
+/// - `stringify!(pub use ...::Mean)` などマクロ引数内の `pub use`（`;` 区切りの文字列照合の
+///   ため宣言位置を区別しない。67eHaf・67o9_s）
+/// - `Mean` を含まない無関係なサブモジュールの glob（`pub use fandhe_ai_autodiff::nn::init::*;`・
+///   `pub use crate::nn::loss::*;`。祖先に `nn`／`fandhe_ai_autodiff` があれば違反。67o9_-）
+/// - 列挙型 variant の公開（`pub use ...::loss::Reduction::Mean;`。識別子 `Mean` を含むため。
+///   非公開の `use ...::Reduction::Mean as X;` は `pub use` ではないため検出しない）
 fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     let cleaned = cleaned.replace("r#", "");
@@ -54016,6 +54034,26 @@ fn axis_swap_branch_reaches_layers(
 
 /// facade src の `pub use` が `Permute`／`Transpose` 層型を含む、層型の独自宣言、`pub mod permute`
 /// がある場合に違反の説明を返す。小文字の `transpose`（`Option::transpose()` 等）は対象外。
+///
+/// **検出する形**（コメント・文字列除去済み。`r#` 正規化）: ①`pub use` 文のトークンが `Permute`／
+/// `Transpose`／`permute` を含む、②`pub use` の枝が内部クレート根・`nn`・`permute`・それらへの
+/// 別名そのもの（別名付き・`{self}` を含む）か、そこへ届く glob（glob 対象モジュール自体が `nn`・
+/// `permute`・別名のときだけ）、③同じファイルの `use`（可視性を問わない・記述順に依存しない）
+/// が導入した内部クレート根・`nn` の別名の追跡、④可視性を問わない `use ...::Permute as P;`
+/// と、右辺に層型名を含む `type X = ...Permute;`（`pub type SeriesLayer = ...::Permute;` を含む）、
+/// ⑤`trait`／`struct`／`enum`／`type`／`union` による層型名の宣言（可視性を問わない）、
+/// ⑥`pub mod permute`。
+///
+/// **検出しない形（範囲外。#4399 の所有者判断）**: 別ファイルの別名をたどる再エクスポート
+/// （67Yt5s）、`pub extern crate fandhe_ai_autodiff [as ad];`（67o9_2）、右辺に層型名が直接現れない
+/// 別名の連鎖（`pub type B = A;`）、マクロが生成する宣言、内部クレートを経由しない同名型の区別。
+/// `nn::loss::*`・`nn::init::*`・`optim::*` のような層型へ届かない子モジュールの glob は許容する。
+///
+/// **既知の過検出（所有者の判断で受容。直さない）**: トークン走査のため、`stringify!(pub use
+/// ...::Permute)` などマクロ引数内の `pub use`・宣言も検出する（67eHaf・67o9_s と同型）。
+/// `use fandhe_ai_autodiff::nn::*;` の glob の末尾から `nn` を別名として取り込むため、同じ
+/// ファイルの `pub use crate::nn::*;` も違反になる（67Yt53）。列挙型 variant の別名
+/// （`use Foo::Permute as P;`）も検出する。
 fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     // raw identifier（`r#Permute`）は同じ名前なので、識別子の一部でない `r#` だけを除いて正規化する。
