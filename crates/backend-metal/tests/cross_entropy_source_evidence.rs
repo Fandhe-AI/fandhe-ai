@@ -176,43 +176,85 @@ fn ce_status_uses_only_relaxed_atomic_store() {
     }
 }
 
+/// 復号失敗分岐 `if (!ce_decode_target(` の波括弧ブロック（開き括弧から対応する閉じ括弧まで）と、
+/// ブロックの外側（前後）のソースを返す。`(ブロック本体, 外側)`。
+fn decode_failure_block(body: &str) -> Option<(String, String)> {
+    let call = body.find("if (!ce_decode_target(")?;
+    let open = call + body[call..].find('{')?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in body[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let block = body[open..=close].to_string();
+    let outside = format!("{}{}", &body[..open], &body[close + 1..]);
+    Some((block, outside))
+}
+
+/// NaN 書き込みが復号失敗ブロックの中で `return;` より前にあり、ブロックの外には無いことを返す。
+fn nan_write_is_inside_failure_block_before_return(body: &str, write: &str) -> bool {
+    let Some((block, outside)) = decode_failure_block(body) else {
+        return false;
+    };
+    match (block.find(write), block.find("return;")) {
+        (Some(w), Some(r)) => w < r && !outside.contains(write),
+        _ => false,
+    }
+}
+
 /// 不正 target の行は NaN で埋める（未書き込みを残さない）。NaN 書き込みはコメントを除いた各カーネル本体の
-/// 復号失敗分岐の中、つまり復号失敗時の `return` より**前**になければならない（`return` の後ろへ移すと
-/// `ce_finalize_f32` が未初期化の作業バッファを読む）。
+/// 復号失敗ブロック（対応する閉じ括弧まで）の中で、その `return` より**前**になければならない
+/// （`return` の後ろや別条件のブロックへ移すと `ce_finalize_f32` が未初期化の作業バッファを読む）。
 #[test]
 fn ce_invalid_rows_are_filled_with_nan_before_the_failure_return() {
     for (name, write) in [
         ("ce_row_loss_f32", "row_loss[s] = ce_nan();"),
         ("ce_backward_f32", "dlogits[base + (ulong)j] = ce_nan();"),
     ] {
-        let body = kernel_body(name);
-        let call = body
-            .find("if (!ce_decode_target(targets[s], c, t))")
-            .unwrap_or_else(|| panic!("{name}: 復号結果による分岐がありません"));
-        let ret = body[call..]
-            .find("return;")
-            .map(|i| call + i)
-            .unwrap_or_else(|| panic!("{name}: 復号失敗分岐が return しません"));
-        let nan = body[call..]
-            .find(write)
-            .map(|i| call + i)
-            .unwrap_or_else(|| {
-                panic!("{name}: 復号失敗分岐に NaN 書き込み `{write}` がありません")
-            });
         assert!(
-            nan < ret,
-            "{name}: NaN 書き込みが復号失敗時の return より後ろ"
-        );
-        // 復号失敗分岐の外（return の後ろ）に同じ書き込みだけが残る退行を拾うため、分岐前にも無いこと。
-        assert!(
-            !body[..call].contains(write),
-            "{name}: NaN 書き込みが復号検査より前にある（意図しない上書き）"
+            nan_write_is_inside_failure_block_before_return(&kernel_body(name), write),
+            "{name}: NaN 書き込み `{write}` が復号失敗ブロック内の return より前にない"
         );
     }
 }
 
-/// 検査自体の自己確認: コメントアウトされた必須文は `kernel_body` に現れない（生の `SRC` では見つかる
-/// 形式の文字列でも、コメントを除いた本体の検査は通らない）。
+/// 検査自体の自己確認: 正しい形は通り、書き込みが return の後ろ・分岐の外・別条件のブロックにある形、
+/// コメントアウトされた書き込みは拒否する。
+#[test]
+fn nan_write_check_rejects_writes_outside_the_failure_block() {
+    let w = "row_loss[s] = ce_nan();";
+    let ok = "if (!ce_decode_target(t, c, v)) {\n atomic_store();\n row_loss[s] = ce_nan();\n return;\n}\n";
+    assert!(nan_write_is_inside_failure_block_before_return(ok, w));
+    let after_return = "if (!ce_decode_target(t, c, v)) {\n return;\n row_loss[s] = ce_nan();\n}\n";
+    let moved_to_other_block = "if (!ce_decode_target(t, c, v)) {\n atomic_store();\n}\nif (other) {\n row_loss[s] = ce_nan();\n return;\n}\n";
+    let also_outside = "row_loss[s] = ce_nan();\nif (!ce_decode_target(t, c, v)) {\n row_loss[s] = ce_nan();\n return;\n}\n";
+    let no_write = "if (!ce_decode_target(t, c, v)) {\n return;\n}\n";
+    for bad in [after_return, moved_to_other_block, also_outside, no_write] {
+        assert!(
+            !nan_write_is_inside_failure_block_before_return(bad, w),
+            "{bad}"
+        );
+    }
+    let commented = strip_comments(
+        "if (!ce_decode_target(t, c, v)) {\n // row_loss[s] = ce_nan();\n return;\n}\n",
+    );
+    assert!(!nan_write_is_inside_failure_block_before_return(
+        &commented, w
+    ));
+}
+
+/// 検査自体の自己確認: コメントアウトされた必須文は `kernel_body` に現れない。
 #[test]
 fn commented_out_statements_are_not_seen_in_kernel_bodies() {
     let masked = "kernel void k(\n    // row_loss[s] = ce_nan();\n    return;\n";

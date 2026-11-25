@@ -841,6 +841,8 @@ impl DeviceParamStore {
 
         self.step_count += 1;
         self.train_chain_generation = self.train_chain_generation.wrapping_add(1);
+        // この step の勾配ワークスペースは更新に使われた（`read_train_chain_grads` の照合基準）。
+        self.train_chain_grad_generation = Some(self.train_chain_generation);
         self.train_chain_loss = Some(loss);
         self.train_chain_host_loss = None;
         // 成功した step のバッファを次 step の再利用元として保持する。再利用できず捨てた分だけを
@@ -2805,6 +2807,37 @@ mod tests {
             );
             assert!(store.check_not_poisoned().is_err());
             assert_eq!(store.step_count, 0);
+        }
+    }
+
+    /// `read_train_chain_grads` は成功した更新の勾配だけを返す（#4367 PR #4458 Codex P2）: 更新に
+    /// 失敗した step の後は、勾配ワークスペースが残っていても `Ok(None)`（poison 済みなら型付きエラー）。
+    #[test]
+    fn read_train_chain_grads_returns_none_after_a_failed_update() {
+        use super::super::train_chain_optim::read_train_chain_grads;
+        // 書き込み前の `Unsupported`（poison しない）。Adam・AdamW・SGD とも `Ok(None)`。
+        for opt in [
+            ResidentChainOptimizer::Sgd(cfg(0.0)),
+            adam_cfg(1e-2, 0.0),
+            adamw_cfg(1e-2, 1e-2),
+        ] {
+            let (tape, mut store, _c) = setup(Fault::FirstDwUnsupported);
+            let (x, y) = io(&tape, &store);
+            assert!(run_opt(&tape, &mut store, &x, &y, &opt).is_err());
+            store.check_not_poisoned().unwrap();
+            assert!(read_train_chain_grads(&store, &tape).unwrap().is_none());
+        }
+        // 書き込み後の `Unsupported`（更新フックが失敗。Adam 系は poison しない）。勾配は更新に使われていない。
+        for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+            let (tape, mut store, _c) = setup(Fault::MaskUnsupported);
+            let (x, y) = io(&tape, &store);
+            assert!(run_opt(&tape, &mut store, &x, &y, &opt).is_err());
+            assert!(matches!(
+                read_train_chain_grads(&store, &tape),
+                Ok(None) | Err(_)
+            ));
+            assert!(store.train_chain_grad.is_some(), "ワークスペース自体は残る");
+            assert_eq!(store.train_chain_grad_generation, None);
         }
     }
 
