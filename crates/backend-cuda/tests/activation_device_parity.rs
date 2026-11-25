@@ -10,8 +10,9 @@
 //!   （bit 不一致の件数・最大差は `--nocapture` で出力し、決定記録へ実測として記録する）。
 //! - backward は forward の出力値 `v` を与えて `factor` を f32 で確定してから 1 回だけ掛ける契約で、
 //!   同じ入力なら CPU 部品と **bit 一致**する（`__fmul_rn`／`__fsub_rn` で FMA 縮約を防いでいる）。
-//!   forward と異なり、backward の合格条件は REQ-2 判定に加えて **bit 一致そのもの**
-//!   （`assert_bits_eq`。不一致は件数を出力したうえで失敗にする）。REQ-2 だけで合否を決めない。
+//!   forward と異なり、Sigmoid／Tanh の backward の合格条件は REQ-2 判定に加えて **bit 一致そのもの**
+//!   （`assert_bits_eq`。不一致は件数を出力したうえで失敗にする）。Gelu の backward だけは
+//!   bit 不一致を件数として記録し、REQ-2 統一複合判定で合否を決める（設計書の GELU 行）。
 //! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
 //! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致（NaN は NaN、inf は同値）。
 //! - `None`／`Relu` は書き込み前に `Unsupported`。
@@ -237,12 +238,17 @@ fn backward_matches_cpu_part_for_both_g_layouts() {
                         report.passes(),
                         "{act:?} {layout:?} {r}x{c}: backward REQ-2 判定 FAIL"
                     );
-                    // backward は `g * factor(v)` の丸め順序まで CPU 部品と bit 一致する契約。
-                    assert_bits_eq(
-                        &got,
-                        &want,
-                        &format!("{act:?} {layout:?} {r}x{c}: cuda == cpu bits"),
-                    );
+                    // Sigmoid／Tanh の backward は `g * factor(v)` の丸め順序まで CPU 部品と bit 一致する契約。
+                    // Gelu はホスト libm の `erf`／`exp` と CUDA の丸め差が残り得るため、
+                    // bit 不一致は上の println で件数を記録し、REQ-2 統一複合判定だけで合否を決める
+                    // （`docs/train-step-resident-parts-design.md` の GELU 行。tolerance は変更しない）。
+                    if act != Activation::Gelu {
+                        assert_bits_eq(
+                            &got,
+                            &want,
+                            &format!("{act:?} {layout:?} {r}x{c}: cuda == cpu bits"),
+                        );
+                    }
                     bits += bm;
                     total += got.len();
 
