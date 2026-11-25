@@ -158,6 +158,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
   `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合、
   先行層のランクと矛盾する場合は `OnnxError::UnsupportedLayer` になります。
+  なお、ランク整合は必要条件に過ぎず、層固有の制約は別に検査されます。たとえば
+  `add_permute(vec![0, 2, 1])` でランクが 3 に確定した後に軸 3 の `Softmax` を置くと、
+  確定ランクに対する軸範囲検査に反するため `OnnxModel::from_sequential` は
+  `OnnxError::InvalidModel` を返します（`UnsupportedLayer` ではありません）。
 - 空の `Sequential`（層 0 個）は `OnnxError::InvalidModel` で拒否され
   ます。
 - `value_info` は常に空で書き出されます（前節と同じ制約）。

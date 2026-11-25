@@ -54321,10 +54321,12 @@ fn tokenize_keep_kind_literals_4404(src: &str) -> String {
             }
         } else if c[i] == 'r'
             && {
-                // `r` の直前が識別子文字でなければ raw string の開始。`br#"..."#`（raw byte string）は
-                // 直前の `b` 自体が識別子の途中でない場合に限り同じ扱いにする。
+                // `r` の直前が識別子文字でなければ raw string の開始。`br#"..."#`（raw byte string）・
+                // `cr#"..."#`（raw C 文字列）は、直前の `b`／`c` 自体が識別子の途中でない場合に限り同じ扱いにする。
                 let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
-                i == 0 || !ident(c[i - 1]) || (c[i - 1] == 'b' && (i == 1 || !ident(c[i - 2])))
+                i == 0
+                    || !ident(c[i - 1])
+                    || ((c[i - 1] == 'b' || c[i - 1] == 'c') && (i == 1 || !ident(c[i - 2])))
             }
             && {
                 let mut k = i + 1;
@@ -54558,6 +54560,10 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     let with_br = good_io.replacen("match s {", "let _b = br#\"a \" { b\"#;\n match s {", 1);
     assert_ne!(with_br, good_io);
     assert!(check(good_mod, good_nn, &with_br).is_empty());
+    // raw C 文字列（`cr#"..."#`）も同様に 1 つの不透明リテラルとして扱う（正のプローブ）
+    let with_cr = good_io.replacen("match s {", "let _c = cr#\"a \" } b\"#;\n match s {", 1);
+    assert_ne!(with_cr, good_io);
+    assert!(check(good_mod, good_nn, &with_cr).is_empty());
     // 腕が文字列リテラル内の疑似コードにしか存在しない負例（raw string・通常文字列）
     let in_raw = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _doc = r#\"LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\"#;\n    None\n}\nfn spec_from_kind(k: &str) {\n    let _d = r#\"\"permute\" => {\n \"transpose\" => {\"#;\n}\n";
     assert!(check(good_mod, good_nn, in_raw).len() >= 4);
