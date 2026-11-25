@@ -37,6 +37,7 @@
 //! いずれもフック `None` で `Sequential::run_fit` へ委譲するため挙動は
 //! 変わらない。
 
+use super::progress::{StderrLineWriter, emit_epoch_line, format_epoch_line};
 use crate::optim::{
     Adadelta, AdadeltaConfig, Adagrad, AdagradConfig, Adam, AdamConfig, AdamW, AdamWConfig, Adamax,
     AdamaxConfig, GradScaler, GradScalerConfig, Lamb, LambConfig, LbfgsConfig, NAdam, NAdamConfig,
@@ -44,6 +45,8 @@ use crate::optim::{
 };
 use crate::{AutodiffError, Tensor};
 use fandhe_ai_autodiff::Reduction;
+use std::io::Write;
+use std::time::Instant;
 // 非 `pub` の use のみ（`loss_ops` モジュール自体は facade へ公開しない。
 // `LossOpsHoldDoctestGuard` の保留を維持。#2509。`Var::l1_loss` は #2538 で
 // 委譲メソッドとして公開済みだが、本ファイルは自由関数呼び出しのまま）。
@@ -321,6 +324,27 @@ pub enum Optimizer {
     RAdam(RAdamConfig),
 }
 
+/// `fit` の進捗表示の水準（イシュー #4408・親 #4399。承認: #4401
+/// <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>。
+/// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §12）。
+/// [`FitConfig::verbose`] で指定する。
+///
+/// ```
+/// use fandhe_ai::compat::Verbosity;
+///
+/// assert_eq!(Verbosity::default(), Verbosity::Silent);
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Verbosity {
+    /// 何も表示しない（既定。既存の `fit` の挙動と戻り値を変えない）。
+    #[default]
+    Silent,
+    /// 各 epoch の末（validation の後・epoch 末 callbacks の前）に 1 行を標準エラー
+    /// 出力へ表示する。
+    Epoch,
+}
+
 /// `fit()` の構成（Keras `fit(epochs=, batch_size=, shuffle=)` の
 /// サブセット）。
 ///
@@ -345,6 +369,8 @@ pub enum Optimizer {
 ///
 /// フィールドは非公開のため、構造体更新構文（`FitConfig { shuffle: true, ..Default::default() }`）
 /// は下流クレートからは書けない。ビルダーの連鎖で組み立てる。
+///
+/// - `verbose = Verbosity::Silent`（進捗を表示しない。[`FitConfig::verbose`]）
 ///
 /// ```
 /// use fandhe_ai::compat::FitConfig;
@@ -376,6 +402,9 @@ pub struct FitConfig {
     /// §11.1）。`None` は分割指定なし。範囲検査は fit 呼び出し時
     /// （[`Sequential::fit_with_weights`] doc）。
     pub(super) validation_split_bits: Option<u32>,
+    /// epoch ごとの進捗表示の水準（イシュー #4408。既定 `Silent`）。
+    /// [`Self::verbose`] で設定する。
+    pub(super) verbose: Verbosity,
 }
 
 impl FitConfig {
@@ -405,7 +434,40 @@ impl FitConfig {
             drop_last: false,
             accumulate_steps: 1,
             validation_split_bits: None,
+            verbose: Verbosity::Silent,
         }
+    }
+
+    /// 進捗表示の水準を設定する（ビルダー。イシュー #4408。既定 [`Verbosity::Silent`]）。
+    ///
+    /// [`Verbosity::Epoch`] では各 epoch の末に次の 1 行を **標準エラー出力**へ書く
+    /// （`Sequential` の fit 6 入口と `FunctionalModel::fit` が対象）。
+    ///
+    /// ```text
+    /// Epoch 1/3 - 0.012s - loss: 0.5 - lr: 0.1 - val_loss: 0.6 - val_accuracy: 0.8
+    /// ```
+    ///
+    /// - 列の集合と順序は `CsvLogger` と同じ（`loss`・`lr`、validation があれば
+    ///   `val_loss` と指定した metrics の `val_*`）。値は `f32::to_string()`。
+    /// - 所要時間はその epoch の学習開始から validation 終了までの実時間（累積ではない）。
+    /// - 書き込みエラーは無視し、`fit` を失敗させない。
+    /// - 学習結果（`History`・パラメータ・乱数消費）は `Silent` と変わらない。
+    ///
+    /// ```
+    /// use fandhe_ai::compat::{FitConfig, Verbosity};
+    ///
+    /// assert_ne!(
+    ///     FitConfig::default().verbose(Verbosity::Epoch),
+    ///     FitConfig::default()
+    /// );
+    /// assert_eq!(
+    ///     FitConfig::new(1, 32).verbose(Verbosity::Silent),
+    ///     FitConfig::new(1, 32)
+    /// );
+    /// ```
+    pub fn verbose(mut self, level: Verbosity) -> Self {
+        self.verbose = level;
+        self
     }
 
     /// `epochs`（学習を繰り返す回数）を設定する（ビルダー。イシュー #4352）。
@@ -539,8 +601,11 @@ impl Default for FitConfig {
 }
 
 #[cfg(test)]
+mod fit_verbose_tests;
+
+#[cfg(test)]
 mod fit_config_default_tests {
-    use super::FitConfig;
+    use super::{FitConfig, Verbosity};
 
     fn lit(
         epochs: usize,
@@ -557,6 +622,7 @@ mod fit_config_default_tests {
             drop_last,
             accumulate_steps,
             validation_split_bits: bits,
+            verbose: Verbosity::Silent,
         }
     }
 
@@ -587,6 +653,10 @@ mod fit_config_default_tests {
             nondefault().validation_split(0.5),
             lit(5, 7, true, true, 3, Some(0.5f32.to_bits()))
         );
+        let mut with_verbose = nondefault();
+        with_verbose.verbose = Verbosity::Epoch;
+        assert_eq!(nondefault().verbose(Verbosity::Epoch), with_verbose);
+        assert_eq!(with_verbose.verbose(Verbosity::Silent), nondefault());
     }
 
     #[test]
@@ -3372,6 +3442,40 @@ impl Sequential {
         custom_step: Option<&mut CustomStepHook<'_, T>>,
         prefetch: Option<PrefetchConfig>,
     ) -> Result<History, AutodiffError> {
+        // 進捗表示（イシュー #4408）の出力先は stderr 固定。差し替え口は
+        // [`Self::fit_with_callbacks_named_to`] のみ（テスト用。公開面には出さない）。
+        self.fit_with_callbacks_named_to(
+            method,
+            x,
+            y,
+            config,
+            weights,
+            validation,
+            callbacks,
+            metrics,
+            custom_step,
+            prefetch,
+            &mut StderrLineWriter,
+        )
+    }
+
+    /// [`Self::fit_with_callbacks_named`] の本体。`progress` は
+    /// [`Verbosity::Epoch`] のときだけ書かれる進捗行の出力先（イシュー #4408）。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_with_callbacks_named_to<T: FitTarget>(
+        &mut self,
+        method: &'static str,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        weights: &FitWeights<'_>,
+        validation: Option<(&Tensor<f32>, &Tensor<T>)>,
+        callbacks: &mut [Callback],
+        metrics: &[Metrics],
+        custom_step: Option<&mut CustomStepHook<'_, T>>,
+        prefetch: Option<PrefetchConfig>,
+        progress: &mut dyn Write,
+    ) -> Result<History, AutodiffError> {
         // (1) 未 compile 検査・compiled の一時取り出し（借用衝突回避。
         // `run_fit` 内で `bind`〈&self 借用〉と `self.compiled`〈&mut
         // self 借用〉を同時に持てないため、compiled を一旦取り外して
@@ -3793,6 +3897,7 @@ impl Sequential {
             metrics,
             custom_step,
             prefetch,
+            progress,
         );
 
         // SWA: `Err` 終了時は begin_fit で戻した生の重みから平均化重みへ復帰する（イシュー #3058）。
@@ -3825,7 +3930,7 @@ impl Sequential {
     /// メソッド名。イシュー #1763 PR #1883 レビュー指摘の是正）・
     /// `metrics`（イシュー #2072）を追加したことで引数が 9 個になり、
     /// `custom_step`（イシュー #2184。[`CustomStepHook`] doc 参照）で
-    /// 10 個になった。呼び出し元は [`Self::fit_with_callbacks_named`]
+    /// 10 個になり、`progress`（進捗行の出力先。イシュー #4408）で 11 個になった。呼び出し元は [`Self::fit_with_callbacks_named`]
     /// の 1 箇所のみのため、引数の構造体化は現状維持とする
     /// （`docs/compat-train-step-hook-decision.md` §6）。
     #[allow(clippy::too_many_arguments)]
@@ -3842,6 +3947,7 @@ impl Sequential {
         metrics: &[Metrics],
         mut custom_step: Option<&mut CustomStepHook<'_, T>>,
         prefetch: Option<PrefetchConfig>,
+        progress: &mut dyn Write,
     ) -> Result<History, AutodiffError> {
         let to_invalid_arg = |e: fandhe_ai_tensor_core::data::DataError| {
             AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
@@ -3952,8 +4058,17 @@ impl Sequential {
         // エラーのいずれの経路でも必ずブロック直後の
         // `restore_best_weights` 処理へ到達する。
         let mut targets_checked = false;
+        // 進捗表示（イシュー #4408）の列集合は fit 開始時に 1 回だけ求める。
+        // `Silent` では確保も `Instant::now()` も行わない。
+        let verbose_cols: Vec<&'static str> = if config.verbose == Verbosity::Silent {
+            Vec::new()
+        } else {
+            super::logger_io::columns(validation.is_some(), metrics)
+        };
         let epoch_result: Result<(), AutodiffError> = 'epochs_block: {
             'epochs: for epoch_local in 0..config.epochs {
+                // 進捗表示の所要時間は最初のバッチ・LR 同期の前から測る（#4408）。
+                let epoch_start = (config.verbose != Verbosity::Silent).then(Instant::now);
                 // (1) epoch 開始 LR 同期（[`Self::fit_with_callbacks`] doc
                 // 「1 epoch の処理順序」節）。`LrSchedule` が 1 つもなくても
                 // `history.lr` は常に記録する。
@@ -4450,6 +4565,25 @@ impl Sequential {
                                 }
                             }
                             Err(e) => break 'eval Err(e),
+                        }
+                    }
+
+                    // 進捗 1 行（イシュー #4408）。validation の後・epoch 末 callbacks の前。
+                    // 所要時間は行の組み立て前に確定し、書き込みと callbacks を含めない。
+                    // 値が揃わない（内部契約違反）ときは行を出さず先へ進む。
+                    if let Some(t0) = epoch_start {
+                        let elapsed = t0.elapsed();
+                        if let Ok(values) =
+                            super::logger_io::collect_values(&verbose_cols, &history, epoch_local)
+                        {
+                            let line = format_epoch_line(
+                                epoch_local,
+                                config.epochs,
+                                elapsed,
+                                &verbose_cols,
+                                &values,
+                            );
+                            emit_epoch_line(progress, &line);
                         }
                     }
 

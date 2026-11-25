@@ -42,10 +42,13 @@ use fandhe_ai_tensor_core::data::{
 };
 
 use super::{FunctionalModel, FunctionalVars, NodeDef, invalid};
+use crate::compat::progress::{StderrLineWriter, emit_epoch_line, format_epoch_line};
 use crate::compat::training::{
-    Compiled, FitConfig, FitTarget, History, Loss, Optimizer, OptimizerState,
+    Compiled, FitConfig, FitTarget, History, Loss, Optimizer, OptimizerState, Verbosity,
 };
 use crate::{AutodiffError, Gradients, Tape, Tensor, Var};
+use std::io::Write;
+use std::time::Instant;
 
 /// 未 compile のモデルへ `fit`／`evaluate` を呼んだ場合の共通エラー（`Sequential` 版は
 /// `Sequential::` を名乗るため Functional 用に別に持つ）。
@@ -318,11 +321,25 @@ impl FunctionalModel {
     /// `batch_first=false` の MHA。サンプル数不一致・`batch_size == 0`・loss と目標 dtype の不整合は
     /// データ構築時／最初のバッチで `InvalidArgument`。`drop_last` で全バッチが落ちた epoch も
     /// `InvalidArgument`。
+    ///
+    /// `config` の [`FitConfig::verbose`] が `Epoch` なら、各 epoch の末に `loss`・`lr` の 1 行を
+    /// 標準エラー出力へ表示する（`Sequential::fit` と同じ整形。イシュー #4408）。
     pub fn fit<T: FitTarget>(
         &mut self,
         xs: &[&Tensor<f32>],
         ys: &[&Tensor<T>],
         config: FitConfig,
+    ) -> Result<History, AutodiffError> {
+        self.fit_to(xs, ys, config, &mut StderrLineWriter)
+    }
+
+    /// [`Self::fit`] の本体。`out` は進捗行の出力先（テストが `Vec<u8>` へ差し替える。公開面には出さない）。
+    pub(super) fn fit_to<T: FitTarget>(
+        &mut self,
+        xs: &[&Tensor<f32>],
+        ys: &[&Tensor<T>],
+        config: FitConfig,
+        out: &mut dyn Write,
     ) -> Result<History, AutodiffError> {
         let mut compiled = self.compiled.take().ok_or_else(|| not_compiled("fit"))?;
         let prepared = self.prepare_fit(xs, ys, config);
@@ -335,7 +352,7 @@ impl FunctionalModel {
         };
         let prev_training = self.training();
         self.set_training(true);
-        let result = self.run_fit(&mut compiled, &loader, config);
+        let result = self.run_fit(&mut compiled, &loader, config, out);
         self.set_training(prev_training);
         self.compiled = Some(compiled);
         result
@@ -384,11 +401,15 @@ impl FunctionalModel {
 
     /// `fit` の本体（`compiled` は取り外し済み。`self` の `bind`〈`&self`〉と `compiled.optimizer.step`
     /// 〈`&mut compiled`〉を同時に生かすため、`Sequential::run_fit` と同じ構造にする）。
+    ///
+    /// `out` は [`Verbosity::Epoch`] のときだけ書かれる進捗行の出力先（イシュー #4408。`fit` は
+    /// stderr、テストは `Vec<u8>`）。列は `loss`・`lr` のみ。
     fn run_fit<T: FitTarget>(
         &mut self,
         compiled: &mut Compiled,
         loader: &DataLoader<GraphDataset<T>>,
         config: FitConfig,
+        out: &mut dyn Write,
     ) -> Result<History, AutodiffError> {
         let mut loss = Vec::new();
         loss.try_reserve_exact(config.epochs)
@@ -396,7 +417,9 @@ impl FunctionalModel {
         let mut lr = Vec::new();
         lr.try_reserve_exact(config.epochs)
             .map_err(|_| super::super::alloc_failed())?;
-        for _ in 0..config.epochs {
+        for epoch_local in 0..config.epochs {
+            // 進捗表示の所要時間はバッチの前から測る。`Silent` では `Instant::now()` を呼ばない。
+            let epoch_start = (config.verbose != Verbosity::Silent).then(Instant::now);
             lr.push(compiled.optimizer.lr());
             let mut weighted_sum = 0.0f64;
             let mut count = 0usize;
@@ -440,6 +463,16 @@ impl FunctionalModel {
                 ));
             }
             loss.push((weighted_sum / count as f64) as f32);
+            if let Some(t0) = epoch_start {
+                let line = format_epoch_line(
+                    epoch_local,
+                    config.epochs,
+                    t0.elapsed(),
+                    &["loss", "lr"],
+                    &[loss[epoch_local], lr[epoch_local]],
+                );
+                emit_epoch_line(out, &line);
+            }
         }
         Ok(History {
             loss,

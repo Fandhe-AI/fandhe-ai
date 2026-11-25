@@ -4,7 +4,8 @@
 //!
 //! 役割は「行の組み立て」「既存ファイルの上限付き読み込みと構文検証」
 //! 「一時ファイル＋`rename` による原子的書き出し」に限る。`callbacks.rs`
-//! の 2 型だけから呼ばれ、公開面には何も出さない（全て `pub(super)`）。
+//! の 2 型と `progress.rs`（進捗表示。`columns`／`collect_values` を再利用。イシュー #4408）から
+//! 呼ばれ、公開面には何も出さない（全て `pub(super)`）。
 //! 依存は std のみ（`serde_json` は facade の依存区分外のため手書き。
 //! `.claude/rules/deps-policy.md`）。
 //!
