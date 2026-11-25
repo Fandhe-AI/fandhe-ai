@@ -303,6 +303,8 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
     let mut current_output = GRAPH_INPUT_NAME.to_string();
     // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。モジュール冒頭「対応層」節）。
     let mut rank: Option<usize> = None;
+    // ランク確定前に現れた Softmax の（層 index, dim）。確定時に `dim < rank` を照合する。
+    let mut pending_softmax: Option<(usize, usize)> = None;
 
     for (index, layer) in layers.iter().enumerate() {
         let is_last = index + 1 == layers.len();
@@ -442,6 +444,11 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                         softmax.dim()
                     ),
                 });
+            }
+            // ランク未確定の間に現れた Softmax は、後続層がランクを確定した時点で照合する
+            // （複数あれば最も厳しい＝最大の dim を保持。ループ末尾の照合を参照）。
+            if rank.is_none() && pending_softmax.is_none_or(|(_, d)| softmax.dim() > d) {
+                pending_softmax = Some((index, softmax.dim()));
             }
             insert_name(out_name.clone())?;
             planned.push(PlannedLayer {
@@ -730,6 +737,22 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 index,
                 layer_kind: layer_kind_name(layer.as_ref()),
             });
+        }
+
+        // 先行する Softmax の軸を、今ランクが確定した時点で照合する（`dim >= rank` なら
+        // 両層を同時に実行できる入力ランクが存在しないため export 時に拒否する）。
+        if let (Some(r), Some((sm_index, sm_dim))) = (rank, pending_softmax)
+            && sm_dim >= r
+        {
+            return Err(ExportError::InvalidLayerParameter {
+                index: sm_index,
+                reason: format!(
+                    "Softmax の dim {sm_dim} が後続層で確定した入力ランク {r} の範囲外（0..{r}）"
+                ),
+            });
+        }
+        if rank.is_some() {
+            pending_softmax = None;
         }
 
         current_output = out_name;

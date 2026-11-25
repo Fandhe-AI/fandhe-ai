@@ -460,3 +460,23 @@ fn softmax_axis_out_of_determined_rank_is_rejected() {
     ];
     assert!(export_nn::graph_from_layers(&ok).is_ok());
 }
+
+/// 順序入れ替え: ランク確定前の Softmax も、後続層が確定したランクで照合する。
+#[test]
+fn softmax_before_rank_determining_layer_is_checked_when_rank_fixed() {
+    use fandhe_ai_autodiff::nn::Permute;
+    use fandhe_ai_autodiff::nn::activation::Softmax;
+    let bad: Vec<Box<dyn Module>> = vec![
+        Box::new(Softmax::new(3)),
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+    ];
+    match export_nn::graph_from_layers(&bad) {
+        Err(ExportError::InvalidLayerParameter { index, .. }) => assert_eq!(index, 0),
+        other => panic!("InvalidLayerParameter を期待: {:?}", other.map(|_| ())),
+    }
+    let ok: Vec<Box<dyn Module>> = vec![
+        Box::new(Softmax::new(2)),
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+    ];
+    assert!(export_nn::graph_from_layers(&ok).is_ok());
+}
