@@ -600,5 +600,6 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **PR #4445 の持ち越し P2 6 件（#4367 の判定変更と同じ変更で処理）**: Metal SGD × CE テスト（`train_step_chain_ce_metal_tests_4365.rs`）は、集計を全構成ぶん出力してから失敗させ、非有限の集計規則を `Req2Tally` と共有し、
   モデル・クラス index の生成を CPU／CUDA の CE テストと共有し、定常状態の「チェーン区間 wait 0・loss 読み出しまでで 1」を検査し（`metal_ce_chain_step_issues_exactly_one_wait`。Metal 実機で合格）、実行コマンドのフィルターを `train_step_chain_ce_metal_tests_4365` に絞った。
   `cross_entropy_source_evidence.rs` はコメントを除いた対象カーネル本体で縮約文・NaN 書き込み（復号失敗時の `return` より前）・status 書き込みを検査する。
+  このテストは字句レベルの証跡で、検出しない形（ブロックコメント内の文・波括弧なしの条件文で包んだ書き込み・`*= scale` の `if (j == t)` 内への移動など）は同ファイル冒頭の doc に列挙した。数値と失敗通知の正は実機の `#[ignore]` テストである。
 - **範囲外・申し送り**: 終了時の待ち ≤ 1（#4376）、fit 全体の実機回数の記録（#4394・#4395）、`fit_on` の結線（#4375〜#4377）、ROCm（#3159）、
   CPU／CUDA の CE テスト（`train_step_chain_ce_tests_4363.rs`）の集計型の `Req2Tally` への共通化は別件。
