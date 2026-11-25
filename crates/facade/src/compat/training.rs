@@ -452,7 +452,7 @@ impl FitConfig {
     ///   進捗行に出る metrics はスカラー指標（accuracy・precision・recall・f1）だけで、
     ///   [`Metrics::ConfusionMatrix`] は `History::val_metrics` には記録されるが
     ///   進捗行には出ない。
-    /// - 所要時間はその epoch の学習開始から validation 終了までの実時間（累積ではない）。
+    /// - 所要時間はその epoch の開始から進捗行の組み立て直前までの実時間（累積ではない）。validation がある場合はその時間を含み、検証データなしの fit でも表示される。
     /// - 書き込みエラーは無視し、`fit` を失敗させない。
     /// - 学習結果（`History`・パラメータ・乱数消費）は `Silent` と変わらない。
     ///

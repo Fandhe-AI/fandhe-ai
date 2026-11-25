@@ -62,8 +62,7 @@ pub(super) struct StderrLineWriter;
 
 impl Write for StderrLineWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_all(buf)?;
-        Ok(buf.len())
+        io::stderr().lock().write(buf)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
