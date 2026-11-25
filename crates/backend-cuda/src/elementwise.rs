@@ -98,6 +98,14 @@ pub(crate) fn elementwise_launch_config(numel: u32) -> LaunchConfig {
     }
 }
 
+/// 活性化 forward／backward カーネルの遅延キャッシュ（`activation_kernels` が埋める。
+/// 片方の失敗で成功済みの側を捨てないよう別々に保持する）。
+#[derive(Default)]
+struct ActivationKernels {
+    fwd: Option<CudaFunction>,
+    bwd: Option<CudaFunction>,
+}
+
 /// elementwise 5 カーネル（`add`／`mul`／`relu`／`exp`／`tanh`。いずれも
 /// f32）のコンパイル済みハンドルを保持する。
 ///
@@ -135,7 +143,7 @@ pub struct CudaElementwise {
     /// 常駐チェーンの活性化 forward／backward（イシュー #4371。`launch_activation_*_resident` 専用）。
     /// 初回利用（`activation_kernels`）まで NVRTC コンパイルを遅らせる。常駐 Sigmoid／Tanh を
     /// 使わない add・relu 等が初期化費用と初期化失敗の影響を受けないため。失敗は保持せず次回再試行する。
-    activation_kernels: std::sync::Mutex<Option<(CudaFunction, CudaFunction)>>,
+    activation_kernels: std::sync::Mutex<ActivationKernels>,
     /// 遅延コンパイル用（`activation_kernels` が使う）。
     lazy_context: Arc<cudarc::driver::CudaContext>,
     lazy_arch: String,
@@ -213,7 +221,7 @@ impl CudaElementwise {
             where_f32,
             masked_fill_f32,
             relu_mask_select_f32,
-            activation_kernels: std::sync::Mutex::new(None),
+            activation_kernels: std::sync::Mutex::new(ActivationKernels::default()),
             lazy_context: device.context().clone(),
             lazy_arch: arch.to_string(),
         })
@@ -227,21 +235,30 @@ impl CudaElementwise {
                 .map_err(|_| CudaError::InvalidElementwiseShape {
                     detail: "activation kernels cache mutex poisoned".to_string(),
                 })?;
-        if let Some(k) = g.as_ref() {
-            return Ok(k.clone());
+        // forward・backward を別々にキャッシュする。後段（backward）の失敗時にも成功済みの
+        // forward を保持し、再試行で NVRTC コンパイルを繰り返さない。
+        if g.fwd.is_none() {
+            let ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, &self.lazy_arch)?;
+            g.fwd = Some(
+                self.lazy_context
+                    .load_module(ptx)?
+                    .load_function("ew_activation_fwd_f32")?,
+            );
         }
-        let fwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, &self.lazy_arch)?;
-        let bwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, &self.lazy_arch)?;
-        let fwd = self
-            .lazy_context
-            .load_module(fwd_ptx)?
-            .load_function("ew_activation_fwd_f32")?;
-        let bwd = self
-            .lazy_context
-            .load_module(bwd_ptx)?
-            .load_function("ew_activation_bwd_f32")?;
-        *g = Some((fwd.clone(), bwd.clone()));
-        Ok((fwd, bwd))
+        if g.bwd.is_none() {
+            let ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, &self.lazy_arch)?;
+            g.bwd = Some(
+                self.lazy_context
+                    .load_module(ptx)?
+                    .load_function("ew_activation_bwd_f32")?,
+            );
+        }
+        match (g.fwd.as_ref(), g.bwd.as_ref()) {
+            (Some(f), Some(b)) => Ok((f.clone(), b.clone())),
+            _ => Err(CudaError::InvalidElementwiseShape {
+                detail: "activation kernels cache is incomplete".to_string(),
+            }),
+        }
     }
 
     /// `CudaElementwise` の driver 呼び出し（H2D 転送・カーネル起動・

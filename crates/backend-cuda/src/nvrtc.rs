@@ -3958,12 +3958,11 @@ pub fn compile_ptx(src: &str, arch: &str) -> Result<Ptx, CudaError> {
     }
 
     // `CompileOptions::arch` は `Option<&'static str>`（cudarc 0.19.8
-    // src/nvrtc/safe.rs:240）のため呼び出しごとの `String` をそのまま
-    // 渡せず `Box::leak` が必要になる。デバイス初期化・カーネル
-    // コンパイルは #33/#34 でも通常デバイスあたり定数回（カーネル種別数）
-    // に限られるため、リーク量は限定的であることをここに契約として
-    // 明記する（無制限ループでの呼び出しは避けること）。
-    let arch_static: &'static str = Box::leak(arch.to_string().into_boxed_str());
+    // src/nvrtc/safe.rs:240）のため `'static` 化が要る。呼び出しごとに
+    // `Box::leak` すると、コンパイルが恒常的に失敗する環境の再試行で
+    // 回収不能な確保が増え続けるため、値ごとに一度だけ確保して共有する
+    // （[`intern_arch`]。リーク量は arch 値の種類数で有界）。
+    let arch_static: &'static str = intern_arch(arch);
     let base = CompileOptions {
         arch: Some(arch_static),
         ..Default::default()
@@ -3993,6 +3992,27 @@ pub fn compile_ptx(src: &str, arch: &str) -> Result<Ptx, CudaError> {
     // 呼び出し元に返す（フォールバック群のどれが失敗したかより、
     // 素の失敗理由の方が診断に有用。PoC-v2-3 と同じ判断）。
     compile_ptx_with_opts(src, base).map_err(CudaError::from)
+}
+
+/// arch 文字列を値ごとに一度だけ `'static` へ確保して共有する（`compile_ptx` 専用）。
+///
+/// 同じ値を何度渡しても同一の参照を返すため、確保量は異なる arch 値の種類数
+/// （実機では `compute_XY` 数種）で有界になる。ロック汚染時は内容が
+/// 追加専用の集合で壊れないため、そのまま取り出して続行する。
+fn intern_arch(arch: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ARCHS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = ARCHS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = set.get(arch) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(arch.to_string().into_boxed_str());
+    set.insert(leaked);
+    leaked
 }
 
 /// [`nvrtc_include_candidates`] が候補を切り替えるプラットフォーム区分。
@@ -4043,6 +4063,16 @@ fn nvrtc_include_candidates(
 // 個別に `#[cfg(unix)]` を付ける（`docs/facade-windows-build-decision.md`）。
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn intern_arch_shares_one_allocation_per_value() {
+        let a = intern_arch("compute_test_intern_a");
+        let a2 = intern_arch(&String::from("compute_test_intern_a"));
+        let b = intern_arch("compute_test_intern_b");
+        assert!(std::ptr::eq(a, a2), "同じ値は同一の確保を共有する");
+        assert!(!std::ptr::eq(a, b));
+        assert_eq!((a, b), ("compute_test_intern_a", "compute_test_intern_b"));
+    }
+
     use std::collections::HashMap;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
