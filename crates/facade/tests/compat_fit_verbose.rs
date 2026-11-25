@@ -52,6 +52,16 @@ fn assert_same_history(a: &History, b: &History) {
     assert_eq!(bits(&a.lr), bits(&b.lr));
     assert_eq!(bits(&a.val_loss), bits(&b.val_loss));
     assert_eq!(a.val_metrics.len(), b.val_metrics.len());
+    for (ma, mb) in a.val_metrics.iter().zip(&b.val_metrics) {
+        assert_eq!(ma.num_classes, mb.num_classes);
+        let opt = |v: Option<f32>| v.map(f32::to_bits);
+        assert_eq!(opt(ma.accuracy), opt(mb.accuracy));
+        assert_eq!(opt(ma.precision), opt(mb.precision));
+        assert_eq!(opt(ma.recall), opt(mb.recall));
+        assert_eq!(opt(ma.f1), opt(mb.f1));
+        assert_eq!(ma.confusion_matrix, mb.confusion_matrix);
+    }
+    assert_eq!(a.stopped_epoch, b.stopped_epoch);
 }
 
 #[test]
@@ -94,7 +104,13 @@ fn fit_with_metrics_and_validation_is_bit_identical_with_verbose() {
                 FitConfig::new(2, 4).verbose(v),
                 Some((&xv, &yv)),
                 &mut cbs,
-                &[Metrics::Accuracy],
+                &[
+                    Metrics::Accuracy,
+                    Metrics::Precision,
+                    Metrics::Recall,
+                    Metrics::F1,
+                    Metrics::ConfusionMatrix,
+                ],
             )
             .unwrap();
         (h, param_bits(&m))
@@ -111,12 +127,17 @@ fn shuffle_fit_consumes_the_same_rng_with_and_without_verbose() {
     let run = |v: Verbosity| {
         fandhe_ai::manual_seed(42);
         let mut m = model();
-        m.fit(&x, &y, FitConfig::new(3, 4).shuffle(true).verbose(v))
-            .unwrap()
+        let h = m
+            .fit(&x, &y, FitConfig::new(3, 4).shuffle(true).verbose(v))
+            .unwrap();
+        // fit 直後の公開乱数の値。進捗表示が RNG を余分に消費すればここがずれる。
+        let next = fandhe_ai::rand(&[4]).unwrap();
+        (h, bits(&next.host_slice()))
     };
-    let a = run(Verbosity::Silent);
-    let b = run(Verbosity::Epoch);
+    let (a, ra) = run(Verbosity::Silent);
+    let (b, rb) = run(Verbosity::Epoch);
     assert_same_history(&a, &b);
+    assert_eq!(ra, rb);
 }
 
 #[test]
@@ -138,4 +159,48 @@ fn functional_fit_is_bit_identical_with_and_without_verbose() {
     let a = run(Verbosity::Silent);
     let b = run(Verbosity::Epoch);
     assert_same_history(&a, &b);
+}
+
+/// 子プロセス側の本体。環境変数 `FIT_VERBOSE_CHILD` が無いとき（通常の実行）は何もしない。
+#[test]
+fn child_runs_public_fit() {
+    let level = match std::env::var("FIT_VERBOSE_CHILD").as_deref() {
+        Ok("epoch") => Verbosity::Epoch,
+        Ok("silent") => Verbosity::Silent,
+        _ => return,
+    };
+    let (x, y) = (x_data(1, N), labels(N));
+    model()
+        .fit(&x, &y, FitConfig::new(2, 4).verbose(level))
+        .unwrap();
+}
+
+/// 公開 `fit` を子プロセスで実行し、stdout と stderr を分けて捕捉する
+/// （libtest は stderr を捕捉しないため、プロセス境界で検証する）。
+fn run_child(level: &str) -> (String, String) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_runs_public_fit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FIT_VERBOSE_CHILD", level)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn epoch_progress_goes_to_stderr_only_and_silent_prints_nothing() {
+    let (out, err) = run_child("epoch");
+    assert!(err.contains("Epoch 1/2"), "stderr: {err}");
+    assert!(err.contains("Epoch 2/2"), "stderr: {err}");
+    assert!(!out.contains("Epoch"), "stdout: {out}");
+    let (out, err) = run_child("silent");
+    assert!(!err.contains("Epoch") && !out.contains("Epoch"));
 }

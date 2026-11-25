@@ -3930,7 +3930,7 @@ impl Sequential {
     /// メソッド名。イシュー #1763 PR #1883 レビュー指摘の是正）・
     /// `metrics`（イシュー #2072）を追加したことで引数が 9 個になり、
     /// `custom_step`（イシュー #2184。[`CustomStepHook`] doc 参照）で
-    /// 10 個になり、`progress`（進捗行の出力先。イシュー #4408）で 11 個になった。呼び出し元は [`Self::fit_with_callbacks_named`]
+    /// 10 個になり、`progress`（進捗行の出力先。イシュー #4408）で 11 個になった。呼び出し元は [`Self::fit_with_callbacks_named_to`]
     /// の 1 箇所のみのため、引数の構造体化は現状維持とする
     /// （`docs/compat-train-step-hook-decision.md` §6）。
     #[allow(clippy::too_many_arguments)]
