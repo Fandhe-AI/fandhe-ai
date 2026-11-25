@@ -444,6 +444,7 @@ fn cpu_adam_chain_with_final_activation_matches_tape_path_bit_exact() {
                 assert_eq!(la.to_bits(), lb.to_bits(), "kind {kind} step {step} loss");
                 let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
                 let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
+                assert_eq!(pa.len(), pb.len());
                 for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
                     assert_bits_or_nan_class(
                         &bits(a),

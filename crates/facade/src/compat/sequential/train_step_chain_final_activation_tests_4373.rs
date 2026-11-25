@@ -26,40 +26,17 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
 };
 use fandhe_ai_tensor_core::Device;
-#[cfg(unix)]
-use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
+use super::train_step_chain_activation_tests_4371::{
+    Cmp, Loss, Stats, bits, check, momentum_config, nesterov_config,
+};
+use super::train_step_chain_ce_tests_4363::class_indices;
 use super::train_step_chain_tests_3251::xorshift_fill;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Loss {
-    Mse,
-    Ce,
-}
 
 /// 更新則は SGD に限る（Adam・AdamW の内部入口 `train_step_device_chain_with_optimizer` を参照してよい
 /// facade ファイルは `api_surface` の承認形で #4368 の数値テスト 1 件に固定されている。末尾活性化 ×
 /// Adam 系の経路は autodiff の mock テストで検査する）。
 type Opt = SgdConfig;
-
-/// 比較の合否方式。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Cmp {
-    /// 全要素 bit 一致（NaN のみクラス一致）。CPU。
-    BitExact,
-    /// bit 一致、または不一致要素がすべて統一複合判定に合格。GPU 実機。
-    /// CUDA 実機テスト（`cfg(unix)`）だけが構築する。
-    #[cfg(unix)]
-    BitOrComposite,
-}
-
-/// 比較結果の集計（GPU 実機の記録用に標準出力へ出す）。
-#[derive(Default, Debug)]
-struct Stats {
-    total: usize,
-    bit_mismatch: usize,
-    max_abs_diff: f32,
-}
 
 /// 層ごとの活性化列 `acts`（長さ = 層数。末尾は `None` 以外も可）からモデルを組む。
 fn build_model(dims: &[usize], acts: &[Activation]) -> Sequential {
@@ -76,47 +53,6 @@ fn build_model(dims: &[usize], acts: &[Activation]) -> Sequential {
         };
     }
     model
-}
-
-fn bits(t: &Tensor<f32>) -> Vec<u32> {
-    t.contiguous()
-        .as_slice()
-        .expect("contiguous() 直後は必ず as_slice() が Some を返す")
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
-}
-
-/// `actual` と `expected`（bit 列）を比較して集計し、方式に従って合否を判定する。
-fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Stats) {
-    assert_eq!(actual.len(), expected.len(), "{what}: len");
-    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-        let (fa, fe) = (f32::from_bits(*a), f32::from_bits(*e));
-        stats.total += 1;
-        if a == e || (fa.is_nan() && fe.is_nan()) {
-            continue;
-        }
-        stats.bit_mismatch += 1;
-        if fa.is_finite() && fe.is_finite() {
-            stats.max_abs_diff = stats.max_abs_diff.max((fa - fe).abs());
-        }
-        match cmp {
-            Cmp::BitExact => panic!("{what} idx {i}: {fa} vs {fe} (bit mismatch)"),
-            #[cfg(unix)]
-            Cmp::BitOrComposite => assert!(
-                composite_close_f32(fa, fe),
-                "{what} idx {i}: {fa} vs {fe} (outside the unified composite judgement)"
-            ),
-        }
-    }
-}
-
-fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
-    let v: Vec<i32> = xorshift_fill(seed, batch)
-        .iter()
-        .map(|f| (((f + 0.5) * classes as f32) as usize).min(classes - 1) as i32)
-        .collect();
-    Tensor::new(v, &[batch]).unwrap()
 }
 
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で step ごとの活性化列 `acts_per_step` に
@@ -230,26 +166,6 @@ fn compare_fixed(
 ) -> (Vec<f32>, Stats) {
     let seq = vec![acts.to_vec(); steps];
     compare_with_tape_path(device, dims, &seq, batch, opt, loss_kind, cmp)
-}
-
-fn momentum_config() -> SgdConfig {
-    SgdConfig {
-        lr: 0.05,
-        momentum: 0.9,
-        dampening: 0.1,
-        weight_decay: 1e-3,
-        nesterov: false,
-    }
-}
-
-fn nesterov_config() -> SgdConfig {
-    SgdConfig {
-        lr: 0.05,
-        momentum: 0.9,
-        dampening: 0.0,
-        weight_decay: 1e-3,
-        nesterov: true,
-    }
 }
 
 use Activation::{None as Nn, Relu, Sigmoid, Tanh};

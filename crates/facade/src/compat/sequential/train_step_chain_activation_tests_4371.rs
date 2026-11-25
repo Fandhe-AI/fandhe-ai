@@ -32,14 +32,14 @@ use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 use super::train_step_chain_tests_3251::xorshift_fill;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Loss {
+pub(super) enum Loss {
     Mse,
     Ce,
 }
 
 /// 比較の合否方式。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Cmp {
+pub(super) enum Cmp {
     /// 全要素 bit 一致（NaN のみクラス一致）。CPU。
     BitExact,
     /// bit 一致、または不一致要素がすべて統一複合判定に合格。GPU 実機。
@@ -50,10 +50,10 @@ enum Cmp {
 
 /// 比較結果の集計（GPU 実機の記録用に標準出力へ出す）。
 #[derive(Default, Debug)]
-struct Stats {
-    total: usize,
-    bit_mismatch: usize,
-    max_abs_diff: f32,
+pub(super) struct Stats {
+    pub(super) total: usize,
+    pub(super) bit_mismatch: usize,
+    pub(super) max_abs_diff: f32,
 }
 
 fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
@@ -73,7 +73,7 @@ fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
     model
 }
 
-fn bits(t: &Tensor<f32>) -> Vec<u32> {
+pub(super) fn bits(t: &Tensor<f32>) -> Vec<u32> {
     t.contiguous()
         .as_slice()
         .expect("contiguous() 直後は必ず as_slice() が Some を返す")
@@ -83,7 +83,7 @@ fn bits(t: &Tensor<f32>) -> Vec<u32> {
 }
 
 /// `actual` と `expected`（bit 列）を比較して集計し、方式に従って合否を判定する。
-fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Stats) {
+pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Stats) {
     assert_eq!(actual.len(), expected.len(), "{what}: len");
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
         let (fa, fe) = (f32::from_bits(*a), f32::from_bits(*e));
@@ -231,7 +231,7 @@ fn compare_switching_with_tape_path(
     (losses, stats)
 }
 
-fn momentum_config() -> SgdConfig {
+pub(super) fn momentum_config() -> SgdConfig {
     SgdConfig {
         lr: 0.05,
         momentum: 0.9,
@@ -241,7 +241,7 @@ fn momentum_config() -> SgdConfig {
     }
 }
 
-fn nesterov_config() -> SgdConfig {
+pub(super) fn nesterov_config() -> SgdConfig {
     SgdConfig {
         lr: 0.05,
         momentum: 0.9,

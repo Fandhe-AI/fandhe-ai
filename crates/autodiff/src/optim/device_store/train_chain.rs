@@ -1407,10 +1407,15 @@ impl DeviceParamStore {
                 chain_act_supported(*act)
             };
             if !act_ok {
+                let final_rule = if allow_final_activation {
+                    "None, Relu, Sigmoid or Tanh"
+                } else {
+                    "None"
+                };
                 return Err(BackendError::Unsupported(format!(
                     "DeviceParamStore::train_step_device_chain: layer {i} activation {act:?} is \
                      unsupported (non-final layers must be Relu, Sigmoid or Tanh and the final \
-                     layer None, Relu, Sigmoid or Tanh)"
+                     layer {final_rule})"
                 )));
             }
             let slots = std::iter::once(weight.slot).chain(bias.map(|b| b.slot));
@@ -1935,7 +1940,10 @@ pub fn validate_train_step_device_chain_with_loss<'t>(
         optimizer_entry: false,
     };
     store
-        .precheck_train_chain(tape, x, y, steps, mode, false)
+        // 対応する実行入口（`train_step_device_chain_with_loss`）は末尾活性化を許すため、事前検証も
+        // 同じ範囲（`true`）で行う。末尾活性化を拒否するのは公開入口の
+        // `validate_train_step_device_chain`（SGD／MSE の facade 経路）だけ。
+        .precheck_train_chain(tape, x, y, steps, mode, true)
         .map(|_| ())
 }
 
@@ -4698,6 +4706,30 @@ mod tests {
         assert_eq!(
             (count(&c.ce), count(&c.act_fwd), count(&c.act_bwd)),
             (1, 2, 2)
+        );
+        // 事前検証も実行入口と同じ範囲（末尾活性化を許す）。公開の SGD／MSE 検証だけが拒否し、
+        // そのメッセージは末尾 `None` のみと出し分ける。
+        validate_train_step_device_chain_with_loss(
+            &store,
+            &tape,
+            &x,
+            &y,
+            &steps,
+            &cfg(0.0),
+            ResidentChainLoss::CrossEntropyMean,
+        )
+        .unwrap();
+        let fsteps: Vec<ChainStep<'_, '_>> = FINAL_SIGMOID
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        let err = store
+            .validate_train_step_device_chain(&tape, &x, &x, &fsteps, &cfg(0.0))
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Unsupported(m) if m.contains("final layer None)")),
+            "{err:?}"
         );
         // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh は #4373 で許可）。
         let (tape, mut store, c) = setup(Fault::None);
