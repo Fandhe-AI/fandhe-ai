@@ -370,7 +370,7 @@ impl Sequential {
 - **経緯**: 判断 2 に従い、Metal の CE × Adam／AdamW が REQ-2 統一複合判定を外れた実測（§17 の #4369 の節）を止めて所有者へ戻した。その回答である
 - **決定**: CE × Adam／AdamW の常駐チェーンは、**loss と勾配**の REQ-2 統一複合判定（同一デバイスの Tape 参照との比較）で合否を決める。**更新後のパラメータは合否に使わず、観測として記録する**。判断 2 に対するこの構成だけの例外であり、**この構成に限り更新後のパラメータの検査が緩む**
 - **変えないもの**: 許容誤差の値（相対 1e-3・絶対 1e-5）と判定式、MSE × Adam／AdamW・SGD × CE などほかの構成の判定、入力・構成の選び方、`docs/spec`
-- **CUDA**: 同じ判定方法を使う（CUDA の CE × Adam／AdamW は未実測）
+- **CUDA**: 同じ判定方法を使う（CUDA の CE × Adam／AdamW の実測は #4367 の「CUDA の実測」に記録済み。RTX 3060 のみで、GB10 は未実測）
 - **条件**: loss と勾配が REQ-2 に収まることは、最初の step の 3 か所でしか確かめていない。テストの判定を変える PR（#4445 とは別）で Mac mini の全構成を測り、loss・勾配のどちらかが外れたら止めて所有者へ戻す。それまでテストは `Judge::Bits` のまま不合格で残す
 - **Metal での利用**: 上の決定により、Metal の CE × Adam／AdamW を事前検証で拒否しない（常駐チェーンは内部の経路で、GPU の `fit` の公開入口〈#4375〉はまだ無い）
 
@@ -498,7 +498,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   テストは `train_step_chain_adam_tests_4368.rs` の `cpu_adam_chain_matches_tape_path_*`。ホスト `Adam`／`AdamW` による短い学習（4 step）とは
   REQ-2 統一複合判定で一致した（`cpu_adam_chain_matches_host_optimizer_and_exports_host_state`。書き出した状態の m・v は統一複合判定、
   `step_count`・`beta*_pow_t` は bit 一致）。持ち越し（N step → 書き出し → 新しい store へ取り込み → M step）は連続 N+M step と bit 一致
-  （shuffle・callback なしの範囲）。**CUDA・ROCm は未実測、Metal は実測済み**（#4369 で実機テストを追加。結果は「#4369 の結果」の「実測の状況」。ROCm は #4366・#3159 でブロック中）。tolerance・baseline は変えていない。
+  （shuffle・callback なしの範囲）。**ROCm は未実測、Metal は実測済み、CUDA は RTX 3060 で実測済み（2026-11-25。GB10 は未実測。「判定の切替」の「CUDA の実測」）**（#4369 で実機テストを追加。結果は「#4369 の結果」の「実測の状況」。ROCm は #4366・#3159 でブロック中）。tolerance・baseline は変えていない。
 - 範囲外: Adam の Graph capture（Tape 経路の Adam も capture しない）。他 optimizer（RmsProp・Adagrad・Lamb・Lbfgs）は §9 で範囲外。
 
 ### #4369 の結果（Adam／AdamW の転送・待ち回数と実機テスト。規範ではない）
@@ -528,12 +528,12 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   **MSE の判定は同一デバイスの Tape 参照との bit 一致（`Judge::Bits`）とする**（§10・§13 判断 2。CE × Adam／AdamW だけは下の「判定の切替」で `Judge::LossGrad`）。
   状態の書き出し → 取り込みの持ち越しも bit 一致（損失と全パラメータを最初の不一致で止めず `Req2Tally` へ全件集計し、出力してから判定する）。bit 一致と REQ-2 統一複合判定の両方の結果（bit 不一致件数・最大誤差・REQ-2 外れ件数。
   ラベルに optimizer・weight_decay・lr を含む）を**判定より先に出力**する。CE は Tape 側の計算経路が異なりうるが、`Judge::Req2` を
-  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（CUDA は未実測、Metal の CE は更新後のパラメータが REQ-2 も外れた。CE × Adam／AdamW は §13 追加の決定 11 により loss と勾配の REQ-2 へ切り替えた〈下の「判定の切替」〉。MSE × Adam／AdamW は `Bits`、SGD × CE は従来の判定のまま）。
+  合否に使うのは実機で bit 不一致が確認された構成に限り、その実測を本節へ記録したうえで切り替える（CUDA の CE の実測は「判定の切替」の「CUDA の実測」に記録した。Metal の CE は更新後のパラメータが REQ-2 も外れた。CE × Adam／AdamW は §13 追加の決定 11 により loss と勾配の REQ-2 へ切り替えた〈下の「判定の切替」〉。MSE × Adam／AdamW は `Bits`、SGD × CE は従来の判定のまま）。
   外れた場合は入力・構成・許容誤差を選び直さず、実測を所有者へ戻す。CE の実機テストは常駐チェーンの CE 部品（#4364・#4365）が要るため、その `#[ignore]` 理由に明記した（`Unsupported` を握りつぶす skip は入れていない）。
   Metal には定常状態の 1 step で「チェーン区間の wait 0・loss 読み出しまでで 1」の検査と、終了時の wait 数の出力を追加した。
   backend-cuda には `train_step_chain_diag_tests_3252.rs` に Adam／AdamW の診断テストを追加した（窓の同期・D2H・H2D・確保が 0、loss 読み出しで同期 1・D2H 1。
   終了時の回数は記録出力だけで合否にしない）。CPU の CI では `Req2` 判定器の自己テストと CPU 上の `Req2` 経路を通し、判定器が外れ値・NaN を落とすことを確認している。
-- **実測の状況**: #4369 の実装時のホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかった。**CUDA・ROCm は未実測、Metal は Mac mini で実測した**（2026-11-24。機材・OS・commit は #4365 の記録欄と同じ）。CE の判定を変えた後の Mac mini の全構成の実測も済んだ（下の「判定の切替」）。親 #4367 の受け入れ条件「実機での一致の成否の記録」は、CUDA の実測が済むまで完了にならない。ROCm は #4366・#3159 でブロック中。
+- **実測の状況**: #4369 の実装時のホスト（RTX 3060）は NVRTC（CUDA toolkit）が無く CUDA テストが起動できなかった。**ROCm は未実測、Metal は Mac mini で実測した**（2026-11-24。機材・OS・commit は #4365 の記録欄と同じ）。CUDA は後日 RTX 3060 で実測した（2026-11-25。「判定の切替」の「CUDA の実測」。GB10 は未実測）。CE の判定を変えた後の Mac mini の全構成の実測も済んだ（下の「判定の切替」）。親 #4367 の受け入れ条件「実機での一致の成否の記録」のうち、CUDA（RTX 3060）と Metal の記録は済んだ。GB10 と ROCm の記録は残る。ROCm は #4366・#3159 でブロック中。
   - **MSE × Adam／AdamW（Metal）: 12 構成すべて同一デバイスの Tape 参照と bit 一致**（bit 不一致 0・REQ-2 外れ 0）。状態の書き出し → 取り込みの持ち越し 2 構成も bit 一致。定常状態の 1 step は「チェーン区間の wait 0・loss 読み出しで 1」の検査に合格した。
   - **CE × Adam／AdamW（Metal）: 12 構成すべて bit 不一致で、うち 5 構成が REQ-2 も外れた**（4,576,160 要素のうち 25 要素。非有限の不一致 0）。この実測は `Judge::Bits`（決定前の判定）の試験で、判定・入力・構成・許容誤差は変えていない（試験は決定後の判定へ切り替えた。下の「判定の切替」）。**「REQ-2 も外れたら止めて所有者へ戻す」に従って所有者へ戻し、所有者が判定方法を決めた**（2026-11-24。§13 追加の決定 11。<https://github.com/Fandhe-AI/fandhe-ai/issues/4367#issuecomment-7147167122>）。下の表は決定前の判定（loss と更新後のパラメータ）の実測である。loss・勾配の全構成の実測は「判定の切替」に記録した。
 
@@ -576,7 +576,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
     - **12 構成すべてで loss・勾配とも REQ-2 の外れ 0（合格）**。非有限の不一致 0。loss は 44 件中 bit 不一致 15（最大絶対差 4.77e-7）、勾配は 4,576,116 要素中 bit 不一致 3,764,984（最大絶対差 5.16e-7・最大相対差 5.16e-1）。相対差が 1e-3 を超える勾配要素は、絶対誤差の項（1e-5 未満）で合格している。
     - 更新後のパラメータ（**観測。合否に使わない**）: 4,576,116 要素中 bit 不一致 2,109,040、最大絶対差 7.25e-5、REQ-2 外れ 25（下の表の外れの構成と件数は、決定前の実測と同じ 5 構成・25 要素）。
     - MSE × Adam／AdamW 12 構成と持ち越し 2 構成は `Judge::Bits` のまま bit 不一致 0。SGD × CE（5 構成）は bit 不一致 57,015／3,694,044・REQ-2 外れ 0 で、#4365 の記録欄と同じ。定常状態の CE チェーンは「チェーン区間の wait 0・loss 読み出しで 1」（`metal_ce_chain_step_issues_exactly_one_wait`）。
-    - CUDA は未実測（同じ判定を使う。§13 追加の決定 11）。
+    - **CUDA の実測（RTX 3060。2026-11-25）**: 機材 = RTX 3060（sm_86・x86_64・driver 595.91.07）、commit = `39d0a026e`（`--release --locked`）。NVRTC 13.0.88 は NVIDIA 配布の wheel から一時展開して使った（`LD_LIBRARY_PATH` と `CUDA_INCLUDE_PATH` を指定。#4371 の記録と同じ方法）。**GB10 ではなく、GB10 と ROCm は未実測**。コマンドは `cargo test -p fandhe-ai --release --locked --lib cuda_adam_chain_matches_tape_path -- --ignored --nocapture --test-threads=1` と `cuda_adam_ce_chain_matches_tape_path`（フィルターを変えて同じ引数）。2 本とも pass。
+      - MSE × Adam／AdamW 12 構成と持ち越し 2 構成は `Judge::Bits` で **bit 不一致 0**（最大絶対差 0）。
+      - CE × Adam／AdamW 12 構成は loss・勾配とも **REQ-2 の外れ 0（合格）**。非有限の不一致 0。loss は 44 件中 bit 不一致 15（最大絶対差 4.77e-7・最大相対差 3.92e-7）、勾配は 4,576,116 要素中 bit 不一致 3,839,605（最大絶対差 1.33e-6・最大相対差 2.78e-1）。相対差が 1e-3 を超える勾配要素は、絶対誤差の項（1e-5 未満）で合格している。
+      - 更新後のパラメータ（**観測。合否に使わない**）: 4,576,116 要素中 bit 不一致 2,231,765、最大絶対差 1.87e-4（最大相対差 1.52e-1）、REQ-2 外れ 27（Adam 15・AdamW 12。外れは [784, 256, 10] と [784, 128, 64, 10] の構成だけで、小さい 2 形状は 0）。Metal は外れ 25 件・最大絶対差 7.25e-5 で、CUDA の方が外れ件数・最大差ともやや大きいが。
 
     各欄は「bit 不一致/要素数・最大絶対差（・最大相対差）・REQ-2 外れ」。
 
