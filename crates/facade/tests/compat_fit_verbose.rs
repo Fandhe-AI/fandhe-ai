@@ -140,25 +140,41 @@ fn shuffle_fit_consumes_the_same_rng_with_and_without_verbose() {
     assert_eq!(ra, rb);
 }
 
+/// `FunctionalModel` を組んで `fit` し、`History` と学習後 `state_dict`（キー順ソート済みの
+/// キーとビット列）を返す。
+fn run_functional(
+    x: &Tensor<f32>,
+    y: &Tensor<i32>,
+    v: Verbosity,
+) -> (History, Vec<(String, Vec<u32>)>) {
+    let mut b = FunctionalBuilder::new();
+    let i = b.input().unwrap();
+    let block = Sequential::new()
+        .add_linear(D_IN, D_OUT, 0x2222_2222)
+        .unwrap();
+    let o = b.apply(block, i).unwrap();
+    let mut fm = b.build(&[i], &[o]).unwrap();
+    fm.compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::CrossEntropy)
+        .unwrap();
+    let h = fm.fit(&[x], &[y], FitConfig::new(2, 4).verbose(v)).unwrap();
+    let mut sd: Vec<_> = fm
+        .state_dict()
+        .unwrap()
+        .into_iter()
+        .map(|(k, t)| (k, bits(&t.host_slice())))
+        .collect();
+    sd.sort_by(|a, b| a.0.cmp(&b.0));
+    (h, sd)
+}
+
 #[test]
 fn functional_fit_is_bit_identical_with_and_without_verbose() {
     let (x, y) = (x_data(5, N), labels(N));
-    let run = |v: Verbosity| {
-        let mut b = FunctionalBuilder::new();
-        let i = b.input().unwrap();
-        let block = Sequential::new()
-            .add_linear(D_IN, D_OUT, 0x2222_2222)
-            .unwrap();
-        let o = b.apply(block, i).unwrap();
-        let mut fm = b.build(&[i], &[o]).unwrap();
-        fm.compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::CrossEntropy)
-            .unwrap();
-        fm.fit(&[&x], &[&y], FitConfig::new(2, 4).verbose(v))
-            .unwrap()
-    };
-    let a = run(Verbosity::Silent);
-    let b = run(Verbosity::Epoch);
+    let (a, sa) = run_functional(&x, &y, Verbosity::Silent);
+    let (b, sb) = run_functional(&x, &y, Verbosity::Epoch);
     assert_same_history(&a, &b);
+    assert!(!sa.is_empty());
+    assert_eq!(sa, sb);
 }
 
 /// 子プロセス側の本体。環境変数 `FIT_VERBOSE_CHILD` が無いとき（通常の実行）は何もしない。
@@ -175,16 +191,23 @@ fn child_runs_public_fit() {
         .unwrap();
 }
 
+/// 子プロセス側の本体（公開 `FunctionalModel::fit`）。`child_runs_public_fit` と同じ契約。
+#[test]
+fn child_runs_functional_fit() {
+    let level = match std::env::var("FIT_VERBOSE_CHILD").as_deref() {
+        Ok("epoch") => Verbosity::Epoch,
+        Ok("silent") => Verbosity::Silent,
+        _ => return,
+    };
+    let (x, y) = (x_data(1, N), labels(N));
+    let _ = run_functional(&x, &y, level);
+}
+
 /// 公開 `fit` を子プロセスで実行し、stdout と stderr を分けて捕捉する
 /// （libtest は stderr を捕捉しないため、プロセス境界で検証する）。
-fn run_child(level: &str) -> (String, String) {
+fn run_child(test: &str, level: &str) -> (String, String) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "child_runs_public_fit",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env("FIT_VERBOSE_CHILD", level)
         .output()
         .unwrap();
@@ -197,10 +220,17 @@ fn run_child(level: &str) -> (String, String) {
 
 #[test]
 fn epoch_progress_goes_to_stderr_only_and_silent_prints_nothing() {
-    let (out, err) = run_child("epoch");
-    assert!(err.contains("Epoch 1/2"), "stderr: {err}");
-    assert!(err.contains("Epoch 2/2"), "stderr: {err}");
-    assert!(!out.contains("Epoch"), "stdout: {out}");
-    let (out, err) = run_child("silent");
-    assert!(!err.contains("Epoch") && !out.contains("Epoch"));
+    for test in ["child_runs_public_fit", "child_runs_functional_fit"] {
+        let (out, err) = run_child(test, "epoch");
+        for e in ["Epoch 1/2", "Epoch 2/2"] {
+            assert!(err.contains(e), "{test} stderr: {err}");
+        }
+        assert!(
+            err.contains("loss:") && err.contains("lr:"),
+            "{test} stderr: {err}"
+        );
+        assert!(!out.contains("Epoch"), "{test} stdout: {out}");
+        let (out, err) = run_child(test, "silent");
+        assert!(!err.contains("Epoch") && !out.contains("Epoch"), "{test}");
+    }
 }

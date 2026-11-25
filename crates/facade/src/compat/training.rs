@@ -449,6 +449,9 @@ impl FitConfig {
     ///
     /// - 列の集合と順序は `CsvLogger` と同じ（`loss`・`lr`、validation があれば
     ///   `val_loss` と指定した metrics の `val_*`）。値は `f32::to_string()`。
+    ///   進捗行に出る metrics はスカラー指標（accuracy・precision・recall・f1）だけで、
+    ///   [`Metrics::ConfusionMatrix`] は `History::val_metrics` には記録されるが
+    ///   進捗行には出ない。
     /// - 所要時間はその epoch の学習開始から validation 終了までの実時間（累積ではない）。
     /// - 書き込みエラーは無視し、`fit` を失敗させない。
     /// - 学習結果（`History`・パラメータ・乱数消費）は `Silent` と変わらない。
