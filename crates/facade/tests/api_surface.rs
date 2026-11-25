@@ -54286,6 +54286,72 @@ fn compat_sequential_axis_swap_add_methods_are_reachable_via_facade_only() {
 // コメント・文字列を除いたソースを走査する。
 // =====================================================================
 
+/// 行コメント・ブロックコメント（ネスト対応）だけを空白へ置換し、文字列・char リテラルは保持する。
+/// 保存 kind 名（文字列リテラル）を、コメント内の記述に惑わされず検査するための前処理（#4404）。
+fn strip_comments_keep_literals_4404(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let n = c.len();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < n {
+        if c[i] == '/' && i + 1 < n && c[i + 1] == '/' {
+            while i < n && c[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c[i] == '/' && i + 1 < n && c[i + 1] == '*' {
+            let mut depth = 1;
+            out.push_str("  ");
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && c[i] == '/' && c[i + 1] == '*' {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if i + 1 < n && c[i] == '*' && c[i + 1] == '/' {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else {
+                    out.push(if c[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+        } else if c[i] == '"' {
+            out.push('"');
+            i += 1;
+            while i < n {
+                if c[i] == '\\' && i + 1 < n {
+                    out.push(c[i]);
+                    out.push(c[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                out.push(c[i]);
+                i += 1;
+                if c[i - 1] == '"' {
+                    break;
+                }
+            }
+        } else if c[i] == '\'' && i + 2 < n && c[i + 1] != '\\' && c[i + 2] == '\'' {
+            out.extend(&c[i..i + 3]);
+            i += 3;
+        } else if c[i] == '\'' && i + 1 < n && c[i + 1] == '\\' {
+            let mut k = i + 3;
+            while k < n && c[k] != '\'' {
+                k += 1;
+            }
+            let end = (k + 1).min(n);
+            out.extend(&c[i..end]);
+            i = end;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// 承認形の違反を列挙する（空なら適合）。`hook` は `as_permute`／`as_transpose`、`ty` は対応する層型名。
 fn axis_swap_export_violations_4404(
     module: &str,
@@ -54357,15 +54423,32 @@ fn axis_swap_export_violations_4404(
     {
         v.push("export_nn.rs がランク依存の `perm: None` を出力している".to_string());
     }
-    // 保存側（kind 名は文字列リテラルなので生ソースを見る）。
+    // 保存側（kind 名は文字列リテラルなのでコメントだけを除き、リテラルは保持して走査する）。
+    // 腕は `spec_kind`（保存）・`spec_from_kind`（読込）の関数本体内に限って検査する。
+    let io = strip_comments_keep_literals_4404(model_io);
+    let fn_body = |name: &str| -> String {
+        let spaced = format!("fn {name}(");
+        io.match_indices(&spaced)
+            .next()
+            .and_then(|(i, _)| brace_range_after_3844(&io, i))
+            .map(|r| io[r].split_whitespace().collect::<String>())
+            .unwrap_or_default()
+    };
+    let save_body = fn_body("spec_kind");
+    let load_body = fn_body("spec_from_kind");
     for needle in [
-        "LayerSpec::Permute { .. } => Some(\"permute\")",
-        "LayerSpec::Transpose { .. } => Some(\"transpose\")",
-        "\"permute\" => {",
-        "\"transpose\" => {",
+        "LayerSpec::Permute{..}=>Some(\"permute\")",
+        "LayerSpec::Transpose{..}=>Some(\"transpose\")",
     ] {
-        if !model_io.contains(needle) {
-            v.push(format!("model_io.rs に `{needle}` がない"));
+        if !save_body.contains(needle) {
+            v.push(format!("model_io.rs の `spec_kind` に `{needle}` がない"));
+        }
+    }
+    for needle in ["\"permute\"=>{", "\"transpose\"=>{"] {
+        if !load_body.contains(needle) {
+            v.push(format!(
+                "model_io.rs の `spec_from_kind` に `{needle}` がない"
+            ));
         }
     }
     v
@@ -54391,7 +54474,7 @@ fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
 fn axis_swap_guard_issue_4404_detects_swaps() {
     let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
     let good_nn = "fn f() { if a { } else if let Some(p) = layer.as_permute() { op: ExportOp::Transpose { perm: Some(v) }, } else if let Some(t) = layer.as_transpose() { op: ExportOp::Transpose { perm: Some(w) }, } }";
-    let good_io = "LayerSpec::Permute { .. } => Some(\"permute\"),\nLayerSpec::Transpose { .. } => Some(\"transpose\"),\n\"permute\" => {\n}\n\"transpose\" => {\n}";
+    let good_io = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n match s {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n _ => None,\n }\n}\nfn spec_from_kind(k: &str) {\n match k {\n \"permute\" => {\n }\n \"transpose\" => {\n }\n _ => {}\n }\n}\n";
     let none: Vec<(String, String)> = Vec::new();
     let check = |m: &str, n: &str, io: &str| axis_swap_export_violations_4404(m, n, io, &none);
     assert!(check(good_mod, good_nn, good_io).is_empty());
@@ -54410,6 +54493,17 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     // 保存 kind の欠落
     let no_kind = good_io.replace("\"transpose\" => {", "");
     assert!(!check(good_mod, good_nn, &no_kind).is_empty());
+    // 保存 kind が実装ではなくコメントにしか存在しない負例（行コメント・ブロックコメント）
+    let commented_only = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    match s {\n        // LayerSpec::Permute { .. } => Some(\"permute\"),\n        /* LayerSpec::Transpose { .. } => Some(\"transpose\"), */\n        _ => None,\n    }\n}\nfn spec_from_kind(k: &str) {\n    match k {\n        // \"permute\" => {\n        // \"transpose\" => {\n        _ => {}\n    }\n}\n";
+    assert!(check(good_mod, good_nn, commented_only).len() >= 4);
+    // 腕が対象関数の外（別関数）にある負例
+    let arms = "LayerSpec::Permute { .. } => Some(\"permute\"),\nLayerSpec::Transpose { .. } => Some(\"transpose\"),\n\"permute\" => {\n}\n\"transpose\" => {\n}\n";
+    let outside =
+        format!("fn other() {{\n{arms}}}\nfn spec_kind() {{}}\nfn spec_from_kind() {{}}\n");
+    assert!(!check(good_mod, good_nn, &outside).is_empty());
+    // 実装があり、コメントが付いているだけなら適合する
+    let with_comments = format!("// 先頭コメント\n{good_io}");
+    assert!(check(good_mod, good_nn, &with_comments).is_empty());
     // 他ファイルでの宣言
     let extra = vec![("x.rs".to_string(), "fn as_permute() {}".to_string())];
     assert!(!axis_swap_export_violations_4404(good_mod, good_nn, good_io, &extra).is_empty());

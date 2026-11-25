@@ -16,14 +16,19 @@
 
 use std::collections::HashMap;
 
+use fandhe_ai::compat::{FitConfig, FunctionalBuilder, Loss, Optimizer, Sequential};
+// 保存 API（`save_model`／`save_functional_model`）は非 Unix で `ErrorKind::Unsupported` を返すため、
+// 保存を呼ぶテストと専用ヘルパー・import は `cfg(unix)` で分離する（既存のモデル保存テストと同じ扱い）。
+#[cfg(unix)]
 use fandhe_ai::compat::{
-    FitConfig, FunctionalBuilder, Loss, ModelIoError, Optimizer, Sequential, load_functional_model,
-    load_model, save_functional_model, save_model,
+    ModelIoError, load_functional_model, load_model, save_functional_model, save_model,
 };
 use fandhe_ai::interop::onnx::{OnnxError, OnnxExportOptions, OnnxModel, OnnxValue};
 use fandhe_ai::{AutodiffError, BackendError, SgdConfig, ShapeError, Tensor};
 
+#[cfg(unix)]
 mod common;
+#[cfg(unix)]
 use common::temp_dir::TempDirGuard;
 
 fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
@@ -391,6 +396,7 @@ fn functional_builder_apply_accepts_axis_swap_block() {
     assert_eq!(y[0].shape(), &[2, 2]);
 }
 
+#[cfg(unix)]
 fn saved_manifest(model: &Sequential, label: &str) -> (TempDirGuard, String) {
     let guard = TempDirGuard::new(label);
     save_model(model, guard.path()).expect("保存できるはず");
@@ -400,6 +406,7 @@ fn saved_manifest(model: &Sequential, label: &str) -> (TempDirGuard, String) {
 
 /// #4404: permute／transpose を含むモデルは `save_model`→`load_model` で往復し、`predict` が bit 一致する。
 #[test]
+#[cfg(unix)]
 fn save_model_round_trips_permute_and_transpose_bit_exact() {
     let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
         (
@@ -460,6 +467,7 @@ fn save_model_round_trips_permute_and_transpose_bit_exact() {
 
 /// #4404: 9 軸の permute は保存できず（`UnsupportedModel`）、保存先も作らない。
 #[test]
+#[cfg(unix)]
 fn save_model_rejects_nine_axis_permute_without_creating_target() {
     let model = Sequential::new().add_permute((0..9).collect()).unwrap();
     let guard = TempDirGuard::new("permute_nine_axes");
@@ -474,6 +482,7 @@ fn save_model_rejects_nine_axis_permute_without_creating_target() {
 
 /// #4404 R5: buffer を持たない kind は v1 manifest でも受理する。
 #[test]
+#[cfg(unix)]
 fn v1_manifest_with_permute_and_transpose_is_accepted() {
     let model = Sequential::new()
         .add_permute(vec![0, 2, 1])
@@ -496,6 +505,7 @@ fn v1_manifest_with_permute_and_transpose_is_accepted() {
 
 /// #4404: 非信頼 manifest。固定スキーマ違反は `Manifest`、順列・次元の意味違反は `Autodiff`。
 #[test]
+#[cfg(unix)]
 fn tampered_permute_transpose_manifests_are_rejected_with_typed_errors() {
     let (guard, text) = saved_manifest(
         &Sequential::new().add_permute(vec![0, 2, 1]).unwrap(),
@@ -541,6 +551,7 @@ fn tampered_permute_transpose_manifests_are_rejected_with_typed_errors() {
 
 /// #4404 R10: Functional の保存でも permute を含むブロックが往復する。
 #[test]
+#[cfg(unix)]
 fn functional_model_with_permute_round_trips() {
     let mut b = FunctionalBuilder::new();
     let a = b.input().unwrap();

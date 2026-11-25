@@ -132,7 +132,9 @@
 //! 等の値をそのままコピーするのみ）ため、export 単体は決定的である。
 //! roundtrip（export → `interp::run`）の出力が手動 forward
 //! （`Module::forward_host`）と bit 完全一致することを主張できるのは
-//! `Linear`／`Relu`／`Permute`／`Transpose`（純粋なデータ移動）層のみのモデルに限る（CPU `Relu` は `x.max(0.0)`・
+//! `Linear`／`Relu`／`Permute`／`Transpose` 層のみのモデルに限る（`Permute`／`Transpose` 単体は純粋なデータ移動で
+//! ビットを保つが、モデル全体の bit 一致は下記 `Relu` の前提に従う。`Permute → Relu` のように GEMM を含まない構成でも
+//! ReLU 入力の NaN・符号付きゼロの条件は変わらない）（CPU `Relu` は `x.max(0.0)`・
 //! `interp::ops::relu` は `nan_propagating_max` を使い、±0.0 同士の
 //! `max` は符号ビットが実装依存になりうるため、GEMM 出力に厳密な
 //! `±0.0` が現れない入力を前提とする）。Softmax・LayerNorm・

@@ -148,15 +148,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   一切構築せず `OnnxError::UnsupportedLayer { index, layer_kind }`
   を返します。部分的なモデルは返りません）。`LayerNorm` は
   `elementwise_affine=true`（既定）構成のみ対応します（ONNX
-  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` は単体
-  または `Conv2d` → 活性化の構成に限ります（`Flatten`／Pooling は
-  非対応のため、CNN 全体の export はできません）。
+  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` は単体、
+  `Conv2d` → 活性化、または `Conv2d` → `Transpose` の構成に限ります（`Flatten`／Pooling は
+  非対応のため、CNN 全体の export はできません）。`Transpose` は入力ランクが確定している場合だけ
+  export できます。ランクを確定するのは先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
+  `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合は
+  `OnnxError::UnsupportedLayer` になります。
 - 空の `Sequential`（層 0 個）は `OnnxError::InvalidModel` で拒否され
   ます。
 - `value_info` は常に空で書き出されます（前節と同じ制約）。
 - 書き出しはホスト CPU 実行のみで `BackendOps`／`Device` を経由しません。
-- `Linear`／`ReLU` のみのモデルは、ReLU 入力に NaN が現れず GEMM 出力に
-  厳密な `±0.0` が現れない場合、roundtrip 後の `run` 出力は
+- `Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは（軸入れ替え自体はビットを保ちますが）、ReLU 入力に NaN が現れず
+  `±0.0` の符号が結果に影響しない場合、roundtrip 後の `run` 出力は
   `model.predict(&x)` と bit 完全一致します。Softmax・
   LayerNorm・GELU・Conv2d を含むモデルは、結合順序・実装経路の違いに
   より REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5
