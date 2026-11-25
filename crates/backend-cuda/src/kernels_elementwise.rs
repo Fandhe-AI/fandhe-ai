@@ -204,3 +204,89 @@ extern "C" __global__ void ew_relu_mask_select_f32(
     }
 }
 "#;
+
+/// 常駐学習チェーンの中間層活性化 forward `out[i] = act(pre[i])`（f32。イシュー #4371。
+/// `BackendOps::activation_forward_device_tracked` の CUDA 実装）。`act` は 0 = Sigmoid・1 = Tanh
+/// （ホスト側 `ops.rs::chain_act_code` が写す。未知の値は NaN を書き、黙った誤計算を避ける）。
+///
+/// 引数は二項カーネルの形 `(a, b, out, numel, tail..)` に合わせた共通起動経路
+/// （`launch_binary_resident_with`）へ載せるため `b_unused` を取る（呼び出し側は `a` と同じバッファを
+/// 渡す。本カーネルは読まない）。Sigmoid は CPU 参照（`eval::sigmoid_scalar`）と同じ符号分岐形
+/// （`x >= 0` は `1 / (1 + exp(-x))`、負は `e / (1 + e)`。大きな負値での `exp` オーバーフロー回避）。
+/// 加算・除算は `__f*_rn` で丸めを固定する。`expf`・`tanhf` は CUDA の実装でホスト libm と最終桁が
+/// ずれうる（REQ-2 統一複合判定の範囲。bit 一致は前提にしない）。
+/// REQ-8: `idx < numel` の手動境界検査を維持する。NaN 入力は `x >= 0` が偽で else 枝へ入り NaN になる。
+pub const EW_ACTIVATION_FWD_F32: &str = r#"
+extern "C" __global__ void ew_activation_fwd_f32(
+    const float* __restrict__ a,
+    const float* __restrict__ b_unused,
+    float* __restrict__ out,
+    int numel,
+    int act
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < numel) {
+        float x = a[idx];
+        float y;
+        if (act == 0) {
+            if (x >= 0.0f) {
+                y = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
+            } else {
+                float e = expf(x);
+                y = __fdiv_rn(e, __fadd_rn(1.0f, e));
+            }
+        } else if (act == 1) {
+            y = tanhf(x);
+        } else {
+            y = __uint_as_float(0x7fc00000u);
+        }
+        out[idx] = y;
+    }
+}
+"#;
+
+/// 常駐学習チェーンの中間層活性化 backward `out[i] = g_logical[i] * factor(v[i])`（f32。
+/// イシュー #4371）。`v` は forward の**出力値**（行優先の論理形）、`act` は 0 = Sigmoid
+/// （`factor = v * (1 - v)`）・1 = Tanh（`factor = 1 - v * v`）。
+///
+/// CPU 参照（`autodiff::grad` の `*_grad_factor` ＋ `eval::mul`）と同じく **`factor` を f32 で確定してから
+/// 1 回だけ `g` を掛ける**。`__fmul_rn`／`__fsub_rn` で丸めを固定し、`1 - v*v` の FMA 縮約を防ぐ
+/// （縮約すると CPU 参照と bit がずれる）。`g_transposed` の添字式と `gi < numel` の手動境界検査は
+/// `ew_relu_mask_select_f32` と同じ（`numel == 0` はホスト側で起動しないため `cols` の 0 除算は起きない）。
+/// 未知の `act` は NaN を書く。
+pub const EW_ACTIVATION_BWD_F32: &str = r#"
+extern "C" __global__ void ew_activation_bwd_f32(
+    const float* __restrict__ g,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int numel,
+    int rows,
+    int cols,
+    int g_transposed,
+    int act
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < numel) {
+        int gi = idx;
+        if (g_transposed) {
+            int r_l = idx / cols;
+            int c_l = idx - r_l * cols;
+            gi = c_l * rows + r_l;
+        }
+        float y = 0.0f;
+        if (gi >= 0 && gi < numel) {
+            float vv = v[idx];
+            float factor;
+            if (act == 0) {
+                factor = __fmul_rn(vv, __fsub_rn(1.0f, vv));
+            } else if (act == 1) {
+                factor = __fsub_rn(1.0f, __fmul_rn(vv, vv));
+            } else {
+                factor = __uint_as_float(0x7fc00000u);
+            }
+            y = __fmul_rn(g[gi], factor);
+        }
+        out[idx] = y;
+    }
+}
+"#;
