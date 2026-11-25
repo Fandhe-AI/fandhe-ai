@@ -5,8 +5,8 @@
 //! # 役割
 //! 内部入口 `optim::resident_train_chain` を `cfg(test)` から直接呼ぶ。`build_device_chain_steps` は
 //! predict 系と共用で末尾の `Linear + ReLU` を `act = Relu` の step として出すが、公開入口
-//! `train_step_resident` は末尾活性化を従来どおり拒否する（決定記録 §5・§14。`train_step_resident_with`
-//! のガード）。ここでは leaves と明示した `Activation` 列（末尾が非 `None`）から `ChainStep` を直接組む
+//! `train_step_resident` は末尾活性化を従来どおり拒否する（決定記録 §5・§14。末尾 ReLU は公開の事前検証の
+//! 層ループ、末尾 Sigmoid／Tanh は `build_device_chain_steps` が拒否する）。ここでは leaves と明示した `Activation` 列（末尾が非 `None`）から `ChainStep` を直接組む
 //! （`fit_on` の層判別・結線は #4375／#4376 の担当）。
 //!
 //! # 判定（決定記録 §10・§13 判断 2）

@@ -117,7 +117,7 @@ pub fn train_step_device_chain_with_optimizer<'t>(
         loss_kind: loss.into(),
         optimizer_entry: true,
     };
-    store.train_step_device_chain_with(tape, x, y, steps, mode)
+    store.train_step_device_chain_with(tape, x, y, steps, mode, true)
 }
 
 /// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし。`loss` も同じ検証に通す）。facade の

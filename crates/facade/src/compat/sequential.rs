@@ -4805,8 +4805,8 @@ impl Sequential {
         };
         // 第 1 段（範囲外）: チェーンの事前検証（副作用なし。ここのエラーはそのまま返す）。
         // モデル末尾の活性化は、内部チェーンがイシュー #4373 で許す一方、公開入口の範囲は不変
-        // （決定記録 §5・§14。追加のみ）。この事前検証が従来と同じ検査位置（層ループ内）で型付き
-        // `Unsupported` として拒否するため、入出力形状・未消費 forward 等のエラーの優先順位を保つ
+        // （決定記録 §5・§14。追加のみ）。末尾 Sigmoid／Tanh は上の `build_device_chain_steps` が、末尾 ReLU はこの事前検証が従来と同じ検査位置
+        // （層ループ内）で型付き `Unsupported` として拒否するため、入出力形状・未消費 forward 等のエラーの優先順位を保つ
         // （store 不変・チェーン未到達・Tape 経路へも落とさない）。
         store.validate_train_step_device_chain(&tape.0, &x.0, &y.0, &steps, config)?;
         match run_chain(store, &tape.0, &x.0, &y.0, &steps, config) {

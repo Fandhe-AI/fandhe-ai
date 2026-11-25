@@ -34,10 +34,12 @@
 //!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力で
 //!   1 回掛け、結果を専用スロット `dact` に置いて最終層の dW・d_input の入力にする（最初の dW 書き込みより
 //!   前に走るため、この段の `Unsupported` は書き込み前の `Unsupported`＝フォールバック条件のまま返し poison
-//!   しない）。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（facade の
-//!   `train_step_resident_with` が末尾活性化を拒否する〈決定記録 §5・§14〉。本モジュールは生の `Tape` を取る
-//!   ため facade 利用者から直接は到達できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade
-//!   の境界が守る）。Sigmoid／Tanh を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
+//!   しない）。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（末尾 ReLU は
+//!   `validate_train_step_device_chain` の層ループ〈`allow_final_activation = false`〉、末尾 Sigmoid／Tanh は
+//!   facade の `build_device_chain_steps` が拒否する〈決定記録 §5・§14〉。SGD／MSE の実行入口
+//!   `train_step_device_chain` も同じ false で、事前検証と実行の許容範囲は一致する。損失・optimizer 指定の
+//!   内部入口は事前検証・実行とも true。本モジュールは生の `Tape` を取るため facade 利用者から直接は到達
+//!   できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。Sigmoid／Tanh を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
 //!   （`try_captured_train_step` を呼ばない。capture 本体は dPred にマスクを掛けない）
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
 //!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
@@ -536,7 +538,8 @@ impl DeviceParamStore {
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
     ) -> Result<TrainStepLoss, BackendError> {
-        self.train_step_device_chain_loss(tape, x, y, steps, config, ChainLoss::Mse)
+        // 公開入口は末尾活性化を拒否する（`validate_train_step_device_chain` と同じ範囲。決定記録 §5・§14）。
+        self.train_step_device_chain_loss(tape, x, y, steps, config, (ChainLoss::Mse, false))
     }
 
     /// [`Self::train_step_device_chain`] の損失種別付き本体（待機・再試行ループを含む）。MSE の公開入口と
@@ -549,14 +552,15 @@ impl DeviceParamStore {
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
         config: &SgdConfig,
-        loss_kind: ChainLoss,
+        // （損失種別, 末尾活性化を許すか）。引数数の抑制のため 1 つにまとめる。
+        (loss_kind, allow_final_activation): (ChainLoss, bool),
     ) -> Result<TrainStepLoss, BackendError> {
         let mode = ChainMode {
             optimizer: &ResidentChainOptimizer::Sgd(*config),
             loss_kind,
             optimizer_entry: false,
         };
-        self.train_step_device_chain_with(tape, x, y, steps, mode)
+        self.train_step_device_chain_with(tape, x, y, steps, mode, allow_final_activation)
     }
 
     /// 損失種別・optimizer 選択つきの本体（待機・再試行ループ。イシュー #4368）。SGD の既存入口
@@ -571,10 +575,12 @@ impl DeviceParamStore {
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
         mode: ChainMode<'_>,
+        allow_final_activation: bool,
     ) -> Result<TrainStepLoss, BackendError> {
         let deadline = std::time::Instant::now() + TRAIN_CAPTURE_WAIT_TIMEOUT;
         loop {
-            match self.train_step_device_chain_once(tape, x, y, steps, mode) {
+            match self.train_step_device_chain_once(tape, x, y, steps, mode, allow_final_activation)
+            {
                 Err(BackendError::DeviceContextCaptureInProgress { ordinal })
                     if !self.poisoned.load(Ordering::SeqCst) =>
                 {
@@ -597,11 +603,12 @@ impl DeviceParamStore {
         y: &ResidentInput,
         steps: &[ChainStep<'_, 't>],
         mode: ChainMode<'_>,
+        allow_final_activation: bool,
     ) -> Result<TrainStepLoss, BackendError> {
         // 勾配の鮮度は試行の開始時に無効化し（事前検証より前。以降の `Err` は全部 `false` のまま）、
         // 成功の確定時にだけ立てる（`read_train_chain_grads`）。
         self.train_chain_grad_fresh = false;
-        let layers = self.precheck_train_chain(tape, x, y, steps, mode, true)?;
+        let layers = self.precheck_train_chain(tape, x, y, steps, mode, allow_final_activation)?;
         let ChainMode {
             optimizer,
             loss_kind,
@@ -1866,7 +1873,8 @@ pub fn train_step_device_chain_with_loss<'t>(
     config: &SgdConfig,
     loss: ResidentChainLoss,
 ) -> Result<TrainStepLoss, BackendError> {
-    store.train_step_device_chain_loss(tape, x, y, steps, config, loss.into())
+    // 損失指定入口は事前検証 `validate_train_step_device_chain_with_loss` と同じく末尾活性化を許す。
+    store.train_step_device_chain_loss(tape, x, y, steps, config, (loss.into(), true))
 }
 
 /// クラス添字 `Tensor<i32>`（shape `[m]`）を検証し、f32 に符号化して **1 回だけ** H2D する
@@ -2633,7 +2641,7 @@ mod tests {
             loss_kind: ChainLoss::Mse,
             optimizer_entry: false,
         };
-        store.train_step_device_chain_once(tape, x, y, &steps, mode)
+        store.train_step_device_chain_once(tape, x, y, &steps, mode, true)
     }
 
     fn run_ce_with(
@@ -3655,7 +3663,7 @@ mod tests {
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
-        store.train_step_device_chain_once(tape, x, y, &steps, entry_mode(opt))
+        store.train_step_device_chain_once(tape, x, y, &steps, entry_mode(opt), true)
     }
 
     /// 待機・再試行つきの本体（`train_step_device_chain_with`）で 1 step 実行する。
@@ -3672,7 +3680,7 @@ mod tests {
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
-        store.train_step_device_chain_with(tape, x, y, &steps, entry_mode(opt))
+        store.train_step_device_chain_with(tape, x, y, &steps, entry_mode(opt), true)
     }
 
     #[test]
@@ -4054,7 +4062,7 @@ mod tests {
             };
             for step in 1..=2usize {
                 let loss = store
-                    .train_step_device_chain_once(&tape, &x, &y, &steps, mode)
+                    .train_step_device_chain_once(&tape, &x, &y, &steps, mode, true)
                     .unwrap();
                 assert_eq!((count(&c.ce), count(&c.ce_bwd)), (step, step));
                 assert_eq!((count(&c.mse), count(&c.mse_bwd)), (0, 0));
@@ -4334,7 +4342,14 @@ mod tests {
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
         let err = store
-            .train_step_device_chain_once(&tape, &x, &y, &steps, entry_mode(&adam_cfg(1e-2, 0.0)))
+            .train_step_device_chain_once(
+                &tape,
+                &x,
+                &y,
+                &steps,
+                entry_mode(&adam_cfg(1e-2, 0.0)),
+                true,
+            )
             .unwrap_err();
         assert!(
             matches!(err, BackendError::KernelLaunchFailed(_)),
@@ -4613,7 +4628,7 @@ mod tests {
                 .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
                 .collect();
             let err = store
-                .train_step_device_chain_once(&tape, &x, &y, &steps, entry_mode(&opt))
+                .train_step_device_chain_once(&tape, &x, &y, &steps, entry_mode(&opt), true)
                 .unwrap_err();
             assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
             store.check_not_poisoned().unwrap();
@@ -4707,23 +4722,42 @@ mod tests {
             (count(&c.ce), count(&c.act_fwd), count(&c.act_bwd)),
             (1, 2, 2)
         );
-        // 事前検証も実行入口と同じ範囲（末尾活性化を許す）。公開の SGD／MSE 検証だけが拒否し、
-        // そのメッセージは末尾 `None` のみと出し分ける。
-        validate_train_step_device_chain_with_loss(
-            &store,
-            &tape,
-            &x,
-            &y,
-            &steps,
-            &cfg(0.0),
-            ResidentChainLoss::CrossEntropyMean,
-        )
-        .unwrap();
+        // 事前検証も実行入口と同じ範囲（末尾活性化を許す）。末尾が非 `None`（FINAL_SIGMOID）の同じ
+        // steps を両入口へ渡し、事前検証の成功を確認してから実行する（許可フラグが片方だけ false に
+        // 戻ると食い違いを検出できる。#4464 レビュー）。
         let fsteps: Vec<ChainStep<'_, '_>> = FINAL_SIGMOID
             .iter()
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
             .collect();
+        validate_train_step_device_chain_with_loss(
+            &store,
+            &tape,
+            &x,
+            &y,
+            &fsteps,
+            &cfg(0.0),
+            ResidentChainLoss::CrossEntropyMean,
+        )
+        .unwrap();
+        let acts_before = count(&c.act_fwd);
+        train_step_device_chain_with_loss(
+            &mut store,
+            &tape,
+            &x,
+            &y,
+            &fsteps,
+            &cfg(0.0),
+            ResidentChainLoss::CrossEntropyMean,
+        )
+        .unwrap();
+        assert!(
+            count(&c.act_fwd) > acts_before,
+            "末尾活性化つきで実行された"
+        );
+        // 公開の SGD／MSE の事前検証と実行入口は、同じ steps を両方とも拒否する（食い違わない）。
+        // 拒否は書き込み前で、store は不変。メッセージは末尾 `None` のみと出し分ける。
+        let step_count = store.step_count;
         let err = store
             .validate_train_step_device_chain(&tape, &x, &x, &fsteps, &cfg(0.0))
             .unwrap_err();
@@ -4731,6 +4765,13 @@ mod tests {
             matches!(&err, BackendError::Unsupported(m) if m.contains("final layer None)")),
             "{err:?}"
         );
+        let err = store
+            .train_step_device_chain(&tape, &x, &x, &fsteps, &cfg(0.0))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        assert_eq!(store.step_count, step_count);
+        store.check_not_poisoned().unwrap();
         // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh は #4373 で許可）。
         let (tape, mut store, c) = setup(Fault::None);
         for bad in [
@@ -4824,7 +4865,7 @@ mod tests {
         };
         let mid_base = xfer(c);
         let loss = store
-            .train_step_device_chain_once(tape, &x, &y, &steps, mode)
+            .train_step_device_chain_once(tape, &x, &y, &steps, mode, true)
             .unwrap();
         let chain_only = since(c, mid_base);
         store.read_train_step_loss(tape, &loss).unwrap();
