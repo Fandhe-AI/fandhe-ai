@@ -525,3 +525,39 @@ fn gelu_forward_matches_cuda_scalar_unary_kernel_bits() {
         }
     }
 }
+
+/// イシュー #4372: Gelu の forward 部品の境界値（±0・非正規化数・±inf・NaN）も、同一デバイスの
+/// `scalar_unary(ScalarUnaryOp::Gelu)` と bit 一致する（NaN はクラス一致。`assert_bits_eq` が `same` で判定）。
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn gelu_forward_boundary_values_match_cuda_scalar_unary_kernel_bits() {
+    use fandhe_ai_tensor_core::scalar_op::ScalarUnaryOp;
+    let cu = cuda();
+    let token = DispatchFailureCell::default();
+    let x: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::from_bits(0x007f_ffff),
+        -f32::from_bits(0x007f_ffff),
+        f32::MIN_POSITIVE,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MAX,
+        f32::MIN,
+    ];
+    let n = x.len();
+    let xc = upload_cuda(&cu, &x, &[1, n]);
+    let got = download(
+        &cu,
+        &cu.activation_forward_device_tracked(Activation::Gelu, view(&xc), &token)
+            .expect("cuda gelu fwd"),
+    );
+    let tape = cu
+        .scalar_unary(ScalarUnaryOp::Gelu, &tensor(&x, &[1, n]))
+        .expect("cuda scalar_unary gelu");
+    let want = tape.as_slice().expect("contiguous").to_vec();
+    assert_bits_eq(&got, &want, "gelu boundary: chain == scalar_unary");
+}
