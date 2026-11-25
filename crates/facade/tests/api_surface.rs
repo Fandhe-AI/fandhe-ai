@@ -54328,6 +54328,55 @@ fn verbosity_body_is_unit_approved_form(body: &str) -> bool {
     compact == "#[default]Silent,Epoch," || compact == "#[default]Silent,Epoch"
 }
 
+/// `start`（`{` の直後のトークン位置）から対応する閉じ波括弧の手前までのトークンを
+/// 空白区切りで連結して返す。コメント・リテラルは呼び出し側で除去済みのトークン列を前提とする。
+fn enum_body_from_tokens(tokens: &[String], start: usize) -> String {
+    let mut depth = 1usize;
+    let mut out: Vec<&str> = Vec::new();
+    for t in &tokens[start.min(tokens.len())..] {
+        match t.as_str() {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        out.push(t);
+    }
+    out.join(" ")
+}
+
+/// 回帰: doc コメントに承認形の例があり、実宣言の `Epoch` に判別値が付いても検出できる。
+#[test]
+fn enum_body_from_tokens_ignores_doc_comment_examples() {
+    let src = "/// 例: pub enum Verbosity { #[default] Silent, Epoch }\npub enum Verbosity {\n    #[default]\n    Silent,\n    Epoch = 1,\n}\n";
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let start = (0..tokens.len())
+        .find(|&i| {
+            tokens[i] == "pub"
+                && tokens.get(i + 1).map(String::as_str) == Some("enum")
+                && tokens.get(i + 3).map(String::as_str) == Some("{")
+        })
+        .map(|i| i + 4)
+        .expect("実宣言");
+    let body = enum_body_from_tokens(&tokens, start);
+    assert!(!verbosity_body_is_unit_approved_form(&body), "{body}");
+    let ok = "/// 例: pub enum Verbosity { Epoch = 1 }\npub enum Verbosity { #[default] Silent, Epoch, }\n";
+    let cleaned: String = strip_comments_and_literals(ok).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let start = (0..tokens.len())
+        .find(|&i| tokens[i] == "pub" && tokens.get(i + 3).map(String::as_str) == Some("{"))
+        .map(|i| i + 4)
+        .expect("実宣言");
+    assert!(verbosity_body_is_unit_approved_form(
+        &enum_body_from_tokens(&tokens, start)
+    ));
+}
+
 /// [`verbosity_body_is_unit_approved_form`] の自己テスト（正例・ペイロード付きなどの負例）。
 #[test]
 fn verbosity_body_unit_form_rejects_payload_variants() {
@@ -54390,11 +54439,10 @@ fn compat_verbosity_enum_is_exactly_approved_form() {
     // `#[default]` は `Silent` 側に付き、両 variant ともユニット（フィールドなし）である。
     // 名前だけの比較では `Epoch(bool)` 等のペイロード付き宣言を見逃すため、
     // 本体の空白除去形を承認形と完全一致で突き合わせる。
-    let body = content
-        .split("pub enum Verbosity {")
-        .nth(1)
-        .and_then(|b| b.split('}').next())
-        .unwrap_or("");
+    // 本体は上で特定した実宣言のトークン位置から対応する閉じ波括弧までを取り出す
+    // （元ソースへの文字列一致では doc コメント内の承認形の例を拾ってしまうため）。
+    let body = enum_body_from_tokens(&tokens, starts[0]);
+    let body = body.as_str();
     assert!(
         verbosity_body_is_unit_approved_form(body),
         "Verbosity の本体が承認形（`#[default] Silent` と ユニット `Epoch`）と異なる: {body}"

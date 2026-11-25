@@ -222,15 +222,22 @@ fn run_child(test: &str, level: &str) -> (String, String) {
 fn epoch_progress_goes_to_stderr_only_and_silent_prints_nothing() {
     for test in ["child_runs_public_fit", "child_runs_functional_fit"] {
         let (out, err) = run_child(test, "epoch");
-        for e in ["Epoch 1/2", "Epoch 2/2"] {
-            assert!(err.contains(e), "{test} stderr: {err}");
+        // stderr は順番どおりの進捗ちょうど 2 行で、各行に loss と lr が同居する。
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{test} stderr: {err}");
+        for (k, line) in lines.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("Epoch {}/2 - ", k + 1)),
+                "{test} line {k}: {line}"
+            );
+            assert!(
+                line.contains("loss:") && line.contains("lr:"),
+                "{test} line {k}: {line}"
+            );
         }
-        assert!(
-            err.contains("loss:") && err.contains("lr:"),
-            "{test} stderr: {err}"
-        );
         assert!(!out.contains("Epoch"), "{test} stdout: {out}");
         let (out, err) = run_child(test, "silent");
-        assert!(!err.contains("Epoch") && !out.contains("Epoch"), "{test}");
+        assert!(err.is_empty(), "{test} silent stderr: {err}");
+        assert!(!out.contains("Epoch"), "{test} silent stdout: {out}");
     }
 }
