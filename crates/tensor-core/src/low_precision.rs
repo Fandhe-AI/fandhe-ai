@@ -156,6 +156,12 @@ fn linear_forward_typed<T: LowPrecisionScalar>(
     bias: Option<&Tensor<f32>>,
     act: Activation,
 ) -> Result<Tensor<f32>, BackendError> {
+    // 融合未対応の種別は GEMM より前に拒否する（イシュー #4371。恒等扱いへ落とさない）。
+    if !matches!(act, Activation::None | Activation::Relu) {
+        return Err(BackendError::Unsupported(format!(
+            "linear_forward_low_precision: unsupported activation {act:?}"
+        )));
+    }
     let x = downcast::<T>(input)?;
     let w = downcast::<T>(weight)?;
     let mut y = TypedOps::gemm(ops, &x, &w)?;
@@ -172,6 +178,11 @@ fn linear_forward_typed<T: LowPrecisionScalar>(
     let y = match act {
         Activation::None => y,
         Activation::Relu => TypedOps::relu(ops, &y)?,
+        Activation::Sigmoid | Activation::Tanh => {
+            return Err(BackendError::Unsupported(format!(
+                "linear_forward_low_precision: unsupported activation {act:?}"
+            )));
+        }
     };
     upcast::<T>(&y)
 }
