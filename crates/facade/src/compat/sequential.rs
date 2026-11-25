@@ -175,6 +175,10 @@ mod train_step_chain_ce_tests_4363;
 #[cfg(test)]
 mod train_step_chain_activation_tests_4371;
 
+// イシュー #4373: 常駐チェーンの末尾活性化（ReLU・Sigmoid・Tanh）と Tape 参照の一致（CPU は bit 一致・GPU は #[ignore]）。
+#[cfg(test)]
+mod train_step_chain_final_activation_tests_4373;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
@@ -4799,6 +4803,19 @@ impl Sequential {
                  デバイス常駐チェーン非対応（Tape 経路へは落とさない。イシュー #3254）"
             ))));
         };
+        // 第 1 段（範囲外）: モデル末尾の活性化。内部チェーンはイシュー #4373 で末尾活性化を許すが、
+        // 公開入口の範囲は不変（決定記録 §5・§14。追加のみ）なので、従来どおり型付きエラーで拒否する
+        // （store 不変・チェーン未到達・Tape 経路へも落とさない）。`build_device_chain_steps` は predict
+        // 系と共用のため変更せず、ここで止める。
+        if steps
+            .last()
+            .is_some_and(|(_, _, act)| *act != Activation::None)
+        {
+            return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+                "{CTX}: 最終層に活性化（ReLU 等）を置いた Sequential は範囲外\
+                 （決定記録 §5・§14。内部チェーンの末尾活性化はイシュー #4373）"
+            ))));
+        }
         // 第 1 段（範囲外）: チェーンの事前検証（副作用なし。ここのエラーはそのまま返す）。
         store.validate_train_step_device_chain(&tape.0, &x.0, &y.0, &steps, config)?;
         match run_chain(store, &tape.0, &x.0, &y.0, &steps, config) {

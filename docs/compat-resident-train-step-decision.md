@@ -325,7 +325,7 @@ L1 の d_input は計算しない = #3245〉→ SGD）を encode-only で積み�
 
 - `steps` の最後の層以外は `Activation::Relu`、最後の層は `Activation::None`（`Unsupported`）。
   ReLU のない中間 Linear は勾配が転置格納のまま dW に渡り、Metal の dW デバイス版が `Unsupported` になる
-  （Tape 経路もホスト経路へ落ちて bit 一致を保証できない）ため。最終層の ReLU は MSE の出力側マスクが要るため範囲外。
+  （Tape 経路もホスト経路へ落ちて bit 一致を保証できない）ため。最終層の ReLU は MSE の出力側マスクが要るため範囲外（公開入口 `train_step_resident` では不変。内部チェーンは #4373 で末尾活性化を許可したが、facade の `train_step_resident_with` が末尾活性化を `Unsupported` で拒否して範囲を保つ）。
 - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（取りこぼし〈勾配バッファに古い値が残る〉は
   `Unsupported`、weight tying は `InvalidArgument`）。層の `in/out` の連鎖、`x`・`y` の rank／形状、空バッチ（`Unsupported`）。
 - `x`・`y` は同じ store・同じデバイスの `ResidentInput`。`pending`（forward 登録が未消費）があれば `PendingForwardUnconsumed`。

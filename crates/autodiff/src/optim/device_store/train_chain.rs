@@ -23,17 +23,22 @@
 //!   （`predict_device_chain_resident` と同じ前例）
 //!
 //! # 対応範囲（これ以外は encode 前に型付きエラー）
-//! - 全層が `Linear`（`steps` の並び）で、**最後の層以外は `Activation::Relu`・`Sigmoid`・`Tanh`
-//!   のいずれか、最後の層は `Activation::None`**。活性化のない中間 Linear では勾配が転置格納のまま
+//! - 全層が `Linear`（`steps` の並び）で、**中間層は `Activation::Relu`・`Sigmoid`・`Tanh`
+//!   のいずれか、最後の層はそれらまたは `Activation::None`**（末尾活性化はイシュー #4373）。活性化のない中間 Linear では勾配が転置格納のまま
 //!   dW に渡り、Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit
 //!   一致を保証できない）ため。Sigmoid／Tanh（イシュー #4371）は `Linear(None)` の後に
 //!   `BackendOps::activation_forward_device_*`（forward）、backward は ReLU マスクと同じ位置で
 //!   `activation_backward_device_*`（`g` は転置格納、`src` は前層の forward 出力）を呼ぶ。部品番号は
-//!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。末尾活性化（最終層が非 `None`）は
-//!   別イシュー。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（facade の steps 構築
-//!   が Sigmoid／Tanh を従来どおり拒否する。本モジュールは生の `Tape` を取るため facade 利用者から
-//!   は到達できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。
-//!   Sigmoid／Tanh を含むチェーンは Graph capture の対象外（`try_captured_train_step` を呼ばない）
+//!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。
+//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh。#4373）は、forward は中間層と同じ。backward は
+//!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力で
+//!   1 回掛け、結果を専用スロット `dact` に置いて最終層の dW・d_input の入力にする（最初の dW 書き込みより
+//!   前に走るため、この段の `Unsupported` は書き込み前の `Unsupported`＝フォールバック条件のまま返し poison
+//!   しない）。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（facade の
+//!   `train_step_resident_with` が末尾活性化を拒否する〈決定記録 §5・§14〉。本モジュールは生の `Tape` を取る
+//!   ため facade 利用者から直接は到達できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade
+//!   の境界が守る）。Sigmoid／Tanh を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
+//!   （`try_captured_train_step` を呼ばない。capture 本体は dPred にマスクを掛けない）
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
 //!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
 //!   `upload_class_targets`（フリー関数）が検証して置いた
@@ -164,7 +169,16 @@ const PART_TANH: usize = 9;
 const PART_TANH_BWD: usize = 10;
 const N_PARTS: usize = 11;
 
-/// 中間層の活性化 `act` の forward／backward 部品番号。Sigmoid／Tanh 以外は `None`
+/// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4373）。GELU 等を足すときはここだけを直す
+/// （中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと）。
+fn chain_act_supported(act: Activation) -> bool {
+    matches!(
+        act,
+        Activation::Relu | Activation::Sigmoid | Activation::Tanh
+    )
+}
+
+/// 層の活性化 `act`（中間層・末尾共通。末尾の backward は dPred に `RowMajor` で掛ける。#4373）の forward／backward 部品番号。Sigmoid／Tanh 以外は `None`
 /// （ReLU は従来のマスク部品・`None` は活性化部品なし）。
 fn act_part(act: Activation, backward: bool) -> Option<usize> {
     match (act, backward) {
@@ -243,6 +257,9 @@ pub(super) struct TrainChainBufs {
     /// 再び Sigmoid／Tanh になった step で書き込み前に全要素を上書きする。層数で有界）。
     pre: Vec<Option<DeviceBuffer<f32>>>,
     dpred: Option<DeviceBuffer<f32>>,
+    /// 末尾活性化の backward 結果 `[m, n_last]`（#4373）。末尾が `None` の step では使わず、過去に確保した
+    /// 分を解放せず保持する（`pre` と同じ。CUDA managed 配置の drop 待ちを encode 区間に入れない）。
+    dact: Option<DeviceBuffer<f32>>,
     /// 層 `n-1`, `n-2`, .., `1` の順（生成順）の d_input（`[k, m]`）。
     t: Vec<DeviceBuffer<f32>>,
     /// 同順の mask 後勾配（`[m, k]`）。
@@ -254,6 +271,7 @@ impl TrainChainBufs {
         let mut v = self.outs;
         v.extend(self.pre.into_iter().flatten());
         v.extend(self.dpred);
+        v.extend(self.dact);
         v.extend(self.t);
         v.extend(self.gm);
         v
@@ -267,6 +285,7 @@ struct ReuseQueues {
     /// 層ごとのスロット（層番号で引く。取り出した後は `None`）。
     pre: Vec<Option<DeviceBuffer<f32>>>,
     dpred: Option<DeviceBuffer<f32>>,
+    dact: Option<DeviceBuffer<f32>>,
     t: VecDeque<DeviceBuffer<f32>>,
     gm: VecDeque<DeviceBuffer<f32>>,
     loss: Option<DeviceBuffer<f32>>,
@@ -282,6 +301,8 @@ struct ChainScratch {
     pre: Vec<Option<DeviceBuffer<f32>>>,
     loss: Option<DeviceBuffer<f32>>,
     dpred: Option<DeviceBuffer<f32>>,
+    /// 末尾活性化の backward 結果（末尾が `None` なら `None`。#4373）。
+    dact: Option<DeviceBuffer<f32>>,
     t: Vec<DeviceBuffer<f32>>,
     gm: Vec<DeviceBuffer<f32>>,
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
@@ -306,6 +327,7 @@ impl ChainScratch {
             reuse.outs = b.outs.into();
             reuse.pre = b.pre;
             reuse.dpred = b.dpred;
+            reuse.dact = b.dact;
             reuse.t = b.t.into();
             reuse.gm = b.gm.into();
         }
@@ -322,6 +344,7 @@ impl ChainScratch {
         self.hold.extend(r.outs);
         self.hold.extend(r.pre.into_iter().flatten());
         self.hold.extend(r.dpred);
+        self.hold.extend(r.dact);
         self.hold.extend(r.t);
         self.hold.extend(r.gm);
         self.hold.extend(r.loss);
@@ -332,6 +355,7 @@ impl ChainScratch {
         self.drain_reuse_into_hold();
         let mut hold = self.hold;
         hold.extend(self.dpred);
+        hold.extend(self.dact);
         hold.extend(self.outs);
         hold.extend(self.pre.into_iter().flatten());
         hold.extend(self.t);
@@ -365,6 +389,16 @@ impl ChainScratch {
                 (true, None) => {}
             }
         }
+        // 末尾活性化の勾配スロットも同じ扱い。この step で使わなかった（末尾が `None`）場合の持ち越し分は
+        // 再利用元に残し、使った場合に持ち越し分が残っていれば退避する（通常は到達しない。#4373）。
+        let mut dact = self.dact.take();
+        if let Some(carried) = self.reuse.dact.take() {
+            if dact.is_none() {
+                dact = Some(carried);
+            } else {
+                self.hold.push(carried);
+            }
+        }
         self.drain_reuse_into_hold();
         (
             self.loss,
@@ -374,6 +408,7 @@ impl ChainScratch {
                 outs: self.outs,
                 pre,
                 dpred: self.dpred,
+                dact,
                 t: self.t,
                 gm: self.gm,
             },
@@ -624,9 +659,12 @@ impl DeviceParamStore {
         let steady = !grad_is_new && !velocity_is_new;
         // CE は capture の対象外（capture の部品集合は MSE 専用。別の損失を再生しない。#4363）。
         // Sigmoid／Tanh を含むチェーンも対象外（capture の部品集合は ReLU／None 専用。#4371）。
+        // 末尾が活性化のチェーンも対象外（capture 本体 `launch_train_chain` は dPred にマスクを掛けず、
+        // 再生すると誤った勾配になるため。#4373）。
         let capturable = layers
             .iter()
-            .all(|l| matches!(l.act, Activation::Relu | Activation::None));
+            .all(|l| matches!(l.act, Activation::Relu | Activation::None))
+            && layers.last().is_some_and(|l| l.act == Activation::None);
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -1316,16 +1354,14 @@ impl DeviceParamStore {
                 ));
             }
             prev_n = Some(n);
-            let hidden_ok = matches!(
-                act,
-                Activation::Relu | Activation::Sigmoid | Activation::Tanh
-            );
-            let none = matches!(act, Activation::None);
-            if (i < last && !hidden_ok) || (i == last && !none) {
+            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）。最終層は
+            // `None` に加えて同じ活性化を許す（#4373。位置を問わず述語は 1 か所）。
+            let act_ok = chain_act_supported(*act) || (i == last && *act == Activation::None);
+            if !act_ok {
                 return Err(BackendError::Unsupported(format!(
                     "DeviceParamStore::train_step_device_chain: layer {i} activation {act:?} is \
                      unsupported (non-final layers must be Relu, Sigmoid or Tanh and the final \
-                     layer None)"
+                     layer None, Relu, Sigmoid or Tanh)"
                 )));
             }
             let slots = std::iter::once(weight.slot).chain(bias.map(|b| b.slot));
@@ -1432,7 +1468,7 @@ impl DeviceParamStore {
         Ok(layers)
     }
 
-    /// forward → loss → MSE backward → 層ごとの dW（と L2 以降の d_input・ReLU マスク）を
+    /// forward → loss → MSE backward →（末尾活性化の backward）→ 層ごとの dW（と L2 以降の d_input・活性化 backward）を
     /// encode のみで積む。SGD は呼ばない。生成したバッファ（loss 含む）は成否に依らず `scratch` へ置く。
     ///
     /// 部品を呼ぶ順・引数は `backend-cuda/src/graph.rs::launch_train_chain`（Graph capture の本体。
@@ -1597,20 +1633,95 @@ impl DeviceParamStore {
             .map_err(|e| (e, written))?,
         );
 
+        // 末尾活性化（#4373）: dPred（`[m, n_last]` 行優先）へ層の活性化の backward を 1 回掛ける。
+        // 中間層と同じ部品・同じ `src`（最終層の forward 出力）で、`g` の格納だけが行優先。この段は
+        // 最初の dW 書き込みより前（`written == false`）なので、部品の `Unsupported` は書き込み前の
+        // フォールバック条件のまま返る（中間層用の「書き込み後の変換」は `written` で条件付け済み）。
+        let last_act = layers[n_layers - 1].act;
+        if last_act != Activation::None {
+            let reuse_a = scratch.reuse.dact.take();
+            let (dpred, last_out) = (scratch.dpred.as_ref(), scratch.outs.get(n_layers - 1));
+            let (Some(dpred), Some(last_out)) = (dpred, last_out) else {
+                return Err((
+                    invalid("dPred or last output is missing (internal error)".to_string()),
+                    written,
+                ));
+            };
+            let g_view =
+                DeviceBufferView::new(dpred, 0, dpred.shape()).map_err(|e| (e, written))?;
+            let v_view =
+                DeviceBufferView::new(last_out, 0, last_out.shape()).map_err(|e| (e, written))?;
+            let dact = if let Some(part) = act_part(last_act, true) {
+                produce_part(
+                    part,
+                    &mut scratch.caps,
+                    reuse_a,
+                    &mut scratch.hold,
+                    &mut |o| {
+                        ops.activation_backward_device_into_tracked(
+                            last_act,
+                            g_view,
+                            DeviceMatrixLayout::RowMajor,
+                            v_view,
+                            o,
+                            token,
+                        )
+                    },
+                    &mut || {
+                        ops.activation_backward_device_tracked(
+                            last_act,
+                            g_view,
+                            DeviceMatrixLayout::RowMajor,
+                            v_view,
+                            token,
+                        )
+                    },
+                )
+            } else {
+                produce_part(
+                    PART_MASK,
+                    &mut scratch.caps,
+                    reuse_a,
+                    &mut scratch.hold,
+                    &mut |o| {
+                        ops.relu_backward_mask_device_into_tracked(
+                            g_view,
+                            DeviceMatrixLayout::RowMajor,
+                            v_view,
+                            o,
+                            token,
+                        )
+                    },
+                    &mut || {
+                        ops.relu_backward_mask_device_tracked(
+                            g_view,
+                            DeviceMatrixLayout::RowMajor,
+                            v_view,
+                            token,
+                        )
+                    },
+                )
+            }
+            .map_err(|e| (e, written))?;
+            scratch.dact = Some(dact);
+        }
+
         for i in (0..n_layers).rev() {
             let l = &layers[i];
             let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
-            // 現在の勾配: 最後に作った mask 後勾配、なければ dPred。
-            let g_cur = scratch
-                .gm
-                .last()
-                .or(scratch.dpred.as_ref())
-                .ok_or_else(|| {
-                    (
-                        invalid("gradient chain buffer is missing (internal error)".to_string()),
-                        written,
-                    )
-                })?;
+            // 現在の勾配: 最終層は末尾活性化の backward 結果（なければ dPred）、
+            // それ以外は最後に作った mask 後勾配。
+            let g_cur = if i == n_layers - 1 {
+                scratch.dact.as_ref().or(scratch.dpred.as_ref())
+            } else {
+                scratch.gm.last()
+            }
+            .ok_or_else(|| {
+                (
+                    invalid("gradient chain buffer is missing (internal error)".to_string()),
+                    written,
+                )
+            })?;
             let w_off = self.layout[l.w_slot].offset;
             let n = self.layout[l.w_slot].shape.get(1).copied().unwrap_or(0);
             let bias = l.b_slot.map(|s| (self.layout[s].offset, n));
@@ -2992,10 +3103,10 @@ mod tests {
     #[test]
     fn invalid_configurations_are_rejected_before_encode_and_keep_the_store_usable() {
         let (tape, mut store, c) = setup(Fault::None);
-        // 中間層に ReLU が無い・最終層が ReLU は Unsupported。
+        // 中間層に活性化が無い（`None`）は Unsupported（末尾活性化は #4373 で許可）。
         for bad in [
             [Activation::Relu, Activation::None, Activation::None],
-            [Activation::Relu, Activation::Relu, Activation::Relu],
+            [Activation::None, Activation::Relu, Activation::None],
         ] {
             let err = run(&tape, &mut store, &bad, &cfg(0.0)).unwrap_err();
             assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
@@ -3190,8 +3301,8 @@ mod tests {
         assert!(store.velocity.is_none());
         assert_eq!(store.train_chain_generation, gen_before);
         assert_eq!(count(&c.forward) + count(&c.sgd) + count(&c.dw), 0);
-        // 範囲外（最終層 ReLU）は encode 前に Unsupported。
-        let bad: Vec<ChainStep<'_, '_>> = [Activation::Relu; 3]
+        // 範囲外（中間層 None）は encode 前に Unsupported。
+        let bad: Vec<ChainStep<'_, '_>> = [Activation::Relu, Activation::None, Activation::Relu]
             .iter()
             .enumerate()
             .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
@@ -4304,6 +4415,7 @@ mod tests {
         let b = store.train_chain_bufs.as_ref().unwrap();
         let mut common: Vec<usize> = b.outs.iter().map(id).collect();
         common.extend(b.dpred.iter().map(id));
+        common.extend(b.dact.iter().map(id));
         common.extend(b.t.iter().map(id));
         common.extend(b.gm.iter().map(id));
         let pre = b.pre.iter().map(|p| p.as_ref().map_or(0, id)).collect();
@@ -4447,6 +4559,146 @@ mod tests {
         assert!(count(&c.cap_calls) >= 1);
     }
 
+    // ---- イシュー #4373: 末尾活性化（最終層が ReLU／Sigmoid／Tanh） ----
+
+    const FINAL_RELU: [Activation; 3] = [Activation::Relu, Activation::Relu, Activation::Relu];
+    const FINAL_SIGMOID: [Activation; 3] =
+        [Activation::Relu, Activation::Relu, Activation::Sigmoid];
+    const ALL_ACT: [Activation; 3] = [Activation::Sigmoid, Activation::Tanh, Activation::Sigmoid];
+
+    /// 末尾活性化の backward は dPred へ 1 回だけ掛かる（中間層の d_input とは別に）。
+    #[test]
+    fn final_activation_adds_exactly_one_backward_part() {
+        // 末尾 ReLU: マスクは中間 2 層 + 末尾 1 回。
+        let (tape, mut store, c) = setup(Fault::None);
+        run(&tape, &mut store, &FINAL_RELU, &cfg(0.0)).unwrap();
+        assert_eq!(
+            (count(&c.mask), count(&c.act_fwd), count(&c.act_bwd)),
+            (3, 0, 0)
+        );
+        assert_eq!(count(&c.dw), 3);
+        // 末尾 Sigmoid: マスクは中間 2 層、活性化は forward 1・backward 1（末尾）。
+        let (tape, mut store, c) = setup(Fault::None);
+        run(&tape, &mut store, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
+        assert_eq!(
+            (count(&c.mask), count(&c.act_fwd), count(&c.act_bwd)),
+            (2, 1, 1)
+        );
+        // 全層が Sigmoid／Tanh／Sigmoid: backward は中間 2 層 + 末尾 1 回。
+        let (tape, mut store, c) = setup(Fault::None);
+        run(&tape, &mut store, &ALL_ACT, &cfg(0.0)).unwrap();
+        assert_eq!(
+            (count(&c.mask), count(&c.act_fwd), count(&c.act_bwd)),
+            (0, 3, 3)
+        );
+        assert_eq!(store.step_count, 1);
+    }
+
+    /// 末尾の段は最初の dW 書き込みより前なので、部品の `Unsupported` は書き込み前の `Unsupported` の
+    /// まま返り（Tape 経路へのフォールバック条件）、store を poison せず dW・SGD も呼ばない。
+    #[test]
+    fn final_activation_unsupported_is_a_pre_write_failure_and_does_not_poison() {
+        for (fault, acts) in [
+            (Fault::ActBwdUnsupported, FINAL_SIGMOID),
+            (
+                Fault::MaskUnsupported,
+                [Activation::Sigmoid, Activation::Sigmoid, Activation::Relu],
+            ),
+        ] {
+            let (tape, mut store, c) = setup(fault);
+            let err = run(&tape, &mut store, &acts, &cfg(0.9)).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+            assert!(!store.sgd_used);
+            assert!(store.velocity.is_none());
+            assert_eq!(count(&c.dw), 0);
+            assert_eq!(count(&c.sgd), 0);
+        }
+    }
+
+    /// optimizer 選択入口（SGD・Adam）でも末尾の段の `Unsupported` は変換せず（書き込み前）、poison せず、
+    /// Adam 状態も進めない。
+    #[test]
+    fn final_activation_unsupported_through_the_optimizer_entry_stays_unsupported() {
+        for opt in [ResidentChainOptimizer::Sgd(cfg(0.0)), adam_cfg(1e-2, 0.0)] {
+            let (tape, mut store, c) = setup(Fault::ActBwdUnsupported);
+            let (x, y) = io(&tape, &store);
+            let leaves = store.snapshot_resident_params(&tape).unwrap();
+            let steps: Vec<ChainStep<'_, '_>> = FINAL_SIGMOID
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                .collect();
+            let err = store
+                .train_step_device_chain_once(&tape, &x, &y, &steps, entry_mode(&opt))
+                .unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+            assert!(store.adam_state.is_none());
+            assert_eq!(count(&c.dw), 0);
+            assert_eq!(count(&c.adam), 0);
+        }
+    }
+
+    /// 末尾が活性化のチェーンは capture を試さない（capture 本体は dPred にマスクを掛けないため、
+    /// 再生すると誤った勾配になる）。対照として、末尾 `None` の同構成は従来どおり試す。
+    #[test]
+    fn final_activation_chain_never_tries_capture() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &FINAL_RELU, &cfg(0.0)).unwrap();
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        for _ in 0..3 {
+            run_with(&tape, &mut store, &mx, &my, &FINAL_RELU, &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.cap_calls), 0, "末尾活性化は capture を試さない");
+        // 末尾 None へ戻すと（前 step が別の活性化列のため 1 step は試さず、次の step から）試行が再開する。
+        for _ in 0..3 {
+            run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
+        }
+        assert!(count(&c.cap_calls) >= 1);
+    }
+
+    /// 同じ鍵のまま末尾活性化の有無・種別だけを切り替えても、永続バッファ（`dact` 含む）を解放も
+    /// 再確保もしない（暖機の 1 周の後は確保版の部品・`alloc_zeroed` が増えず、`hold` も空）。
+    #[test]
+    fn switching_final_activation_reuses_the_dact_slot_without_reallocating() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        let seq: [[Activation; 3]; 6] = [
+            ACTS,
+            FINAL_RELU,
+            FINAL_SIGMOID,
+            ACTS,
+            [Activation::Relu, Activation::Relu, Activation::Tanh],
+            FINAL_RELU,
+        ];
+        for acts in &seq {
+            run_with(&tape, &mut store, &mx, &my, acts, &cfg(0.0)).unwrap();
+        }
+        let ids0 = buf_ids(&store);
+        assert!(
+            store.train_chain_bufs.as_ref().unwrap().dact.is_some(),
+            "dact スロットが残る"
+        );
+        let allocs = || {
+            [
+                &c.forward, &c.mse, &c.mse_bwd, &c.lhs, &c.mask, &c.act_fwd, &c.act_bwd, &c.alloc,
+            ]
+            .map(count)
+        };
+        let allocs0 = allocs();
+        for acts in seq.iter().rev().chain(seq.iter()) {
+            run_with(&tape, &mut store, &mx, &my, acts, &cfg(0.0)).unwrap();
+        }
+        // 末尾 None の step を挟んでも dact は持ち越される。
+        assert_eq!(buf_ids(&store), ids0, "永続バッファのアドレスが変わった");
+        assert_eq!(allocs(), allocs0, "暖機後に確保版の部品・alloc が呼ばれた");
+        assert!(store.train_chain_hold.is_empty());
+    }
+
     #[test]
     fn activation_chain_accepts_both_losses_and_rejects_bad_layouts_before_encode() {
         // CE 損失でも通る。
@@ -4473,12 +4725,11 @@ mod tests {
             (count(&c.ce), count(&c.act_fwd), count(&c.act_bwd)),
             (1, 2, 2)
         );
-        // 最終層の Sigmoid／Tanh・中間層の None は encode 前に拒否され store は不変。
+        // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh は #4373 で許可）。
         let (tape, mut store, c) = setup(Fault::None);
         for bad in [
-            [Activation::Relu, Activation::Sigmoid, Activation::Sigmoid],
-            [Activation::Relu, Activation::Tanh, Activation::Tanh],
             [Activation::Sigmoid, Activation::None, Activation::None],
+            [Activation::None, Activation::Tanh, Activation::Tanh],
         ] {
             let err = run(&tape, &mut store, &bad, &cfg(0.0)).unwrap_err();
             assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
