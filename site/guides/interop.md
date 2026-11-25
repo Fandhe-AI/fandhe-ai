@@ -148,12 +148,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   一切構築せず `OnnxError::UnsupportedLayer { index, layer_kind }`
   を返します。部分的なモデルは返りません）。`LayerNorm` は
   `elementwise_affine=true`（既定）構成のみ対応します（ONNX
-  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` は単体、
-  `Conv2d` → 活性化、または `Conv2d` → `Transpose` の構成に限ります（`Flatten`／Pooling は
-  非対応のため、CNN 全体の export はできません）。`Transpose` は入力ランクが確定している場合だけ
-  export できます。ランクを確定するのは先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
-  `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合は
-  `OnnxError::UnsupportedLayer` になります。
+  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` の構成は、
+  単体・`Conv2d` → 活性化・`Conv2d` → `Transpose`（または `Permute`）などを**例**とし、
+  実際の制約は「対応層だけで構成され、各層の要求ランクが整合すること」です
+  （`Conv2d` の後にランク 4 の `Permute` が続く構成や、対応層をさらに連結する構成も受理されます）。
+  `Flatten`／Pooling は非対応のため、CNN 全体の export はできません。
+  `Permute` は `dims` の長さから入力ランクが確定するため単独で export できます。
+  `Transpose` は入力ランクが確定している場合だけ export できます。ランクを確定するのは
+  先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
+  `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合、
+  先行層のランクと矛盾する場合は `OnnxError::UnsupportedLayer` になります。
 - 空の `Sequential`（層 0 個）は `OnnxError::InvalidModel` で拒否され
   ます。
 - `value_info` は常に空で書き出されます（前節と同じ制約）。

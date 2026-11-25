@@ -54286,9 +54286,11 @@ fn compat_sequential_axis_swap_add_methods_are_reachable_via_facade_only() {
 // コメント・文字列を除いたソースを走査する。
 // =====================================================================
 
-/// 行コメント・ブロックコメント（ネスト対応）だけを空白へ置換し、文字列・char リテラルは保持する。
-/// 保存 kind 名（文字列リテラル）を、コメント内の記述に惑わされず検査するための前処理（#4404）。
-fn strip_comments_keep_literals_4404(src: &str) -> String {
+/// コメントを空白へ置換し、文字列・raw string・char リテラルを 1 トークンとして読み飛ばす（#4404）。
+/// 中身が英数字と `_` だけの通常文字列（保存 kind 名）は保持し、それ以外のリテラルは中身を捨てた
+/// 不透明トークン（`"#"`・`'#'`）へ置換する。これにより波括弧の対応付けと腕の検出が、リテラル内の
+/// 疑似コードや対応しない波括弧の影響を受けない。
+fn tokenize_keep_kind_literals_4404(src: &str) -> String {
     let c: Vec<char> = src.chars().collect();
     let n = c.len();
     let mut out = String::with_capacity(src.len());
@@ -54317,33 +54319,62 @@ fn strip_comments_keep_literals_4404(src: &str) -> String {
                     i += 1;
                 }
             }
-        } else if c[i] == '"' {
-            out.push('"');
-            i += 1;
-            while i < n {
-                if c[i] == '\\' && i + 1 < n {
-                    out.push(c[i]);
-                    out.push(c[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                out.push(c[i]);
-                i += 1;
-                if c[i - 1] == '"' {
+        } else if c[i] == 'r' && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) && {
+            let mut k = i + 1;
+            while k < n && c[k] == '#' {
+                k += 1;
+            }
+            k < n && c[k] == '"'
+        } {
+            // raw string: r#*" ... "#*
+            let mut hashes = 0usize;
+            let mut k = i + 1;
+            while c[k] == '#' {
+                hashes += 1;
+                k += 1;
+            }
+            k += 1;
+            while k < n {
+                if c[k] == '"' && (0..hashes).all(|h| k + 1 + h < n && c[k + 1 + h] == '#') {
+                    k += 1 + hashes;
                     break;
                 }
+                k += 1;
             }
+            out.push_str("\"#\"");
+            i = k.min(n);
+        } else if c[i] == '"' {
+            let mut k = i + 1;
+            let mut content = String::new();
+            while k < n && c[k] != '"' {
+                if c[k] == '\\' && k + 1 < n {
+                    content.push('\\');
+                    k += 2;
+                    continue;
+                }
+                content.push(c[k]);
+                k += 1;
+            }
+            let simple =
+                !content.is_empty() && content.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+            if simple {
+                out.push('"');
+                out.push_str(&content);
+                out.push('"');
+            } else {
+                out.push_str("\"#\"");
+            }
+            i = (k + 1).min(n);
         } else if c[i] == '\'' && i + 2 < n && c[i + 1] != '\\' && c[i + 2] == '\'' {
-            out.extend(&c[i..i + 3]);
+            out.push_str("'#'");
             i += 3;
         } else if c[i] == '\'' && i + 1 < n && c[i + 1] == '\\' {
             let mut k = i + 3;
             while k < n && c[k] != '\'' {
                 k += 1;
             }
-            let end = (k + 1).min(n);
-            out.extend(&c[i..end]);
-            i = end;
+            out.push_str("'#'");
+            i = (k + 1).min(n);
         } else {
             out.push(c[i]);
             i += 1;
@@ -54423,9 +54454,11 @@ fn axis_swap_export_violations_4404(
     {
         v.push("export_nn.rs がランク依存の `perm: None` を出力している".to_string());
     }
-    // 保存側（kind 名は文字列リテラルなのでコメントだけを除き、リテラルは保持して走査する）。
+    // 保存側。コメントを除き、文字列・char リテラルをトークンとして読み飛ばした正規化ソースで
+    // 波括弧の対応付けと腕の検出を行う（kind 名だけの単純なリテラルは保持し、それ以外は不透明化する。
+    // raw string 内の疑似コードや対応しない波括弧に惑わされないため）。
     // 腕は `spec_kind`（保存）・`spec_from_kind`（読込）の関数本体内に限って検査する。
-    let io = strip_comments_keep_literals_4404(model_io);
+    let io = tokenize_keep_kind_literals_4404(model_io);
     let fn_body = |name: &str| -> String {
         let spaced = format!("fn {name}(");
         io.match_indices(&spaced)
@@ -54501,6 +54534,18 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     let outside =
         format!("fn other() {{\n{arms}}}\nfn spec_kind() {{}}\nfn spec_from_kind() {{}}\n");
     assert!(!check(good_mod, good_nn, &outside).is_empty());
+    // 腕が文字列リテラル内の疑似コードにしか存在しない負例（raw string・通常文字列）
+    let in_raw = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _doc = r#\"LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\"#;\n    None\n}\nfn spec_from_kind(k: &str) {\n    let _d = r#\"\"permute\" => {\n \"transpose\" => {\"#;\n}\n";
+    assert!(check(good_mod, good_nn, in_raw).len() >= 4);
+    let in_str = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _d = \"LayerSpec::Permute { .. } => Some(\\\"permute\\\"), LayerSpec::Transpose { .. } => Some(\\\"transpose\\\"),\";\n    None\n}\nfn spec_from_kind(k: &str) {\n    let _d = \"\\\"permute\\\" => { \\\"transpose\\\" => {\";\n}\n";
+    assert!(check(good_mod, good_nn, in_str).len() >= 4);
+    // 文字列・char 内の対応しない波括弧があっても、実装の腕は正しく検出される（適合する）
+    let unbalanced = good_io.replacen("match s {", "let _o = \"{{{\"; let _c = '}'; match s {", 1);
+    assert_ne!(unbalanced, good_io);
+    assert!(check(good_mod, good_nn, &unbalanced).is_empty());
+    // 文字列内の閉じ波括弧で本体範囲がずれても、関数外へ逃げた腕は検出する
+    let escaped = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _c = \"}\";\n    None\n}\nfn spec_from_kind(k: &str) {\n}\nfn other() {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n \"permute\" => {\n}\n \"transpose\" => {\n}\n}\n";
+    assert!(!check(good_mod, good_nn, escaped).is_empty());
     // 実装があり、コメントが付いているだけなら適合する
     let with_comments = format!("// 先頭コメント\n{good_io}");
     assert!(check(good_mod, good_nn, &with_comments).is_empty());

@@ -176,8 +176,9 @@ op マッピング表自体（§2）は変更しない。
 
 - **対応層（イシュー #2076・親 #2034 で Softmax・LayerNorm・
   GELU（erf 版）・Conv2d へ拡大。#3844 で `Sigmoid` を追加し 7 種、#4404 で `Permute`／`Transpose`
-  （`ExportOp::Transpose { perm: Some(..) }`。入力ランクが `Linear`=2・`Conv2d`=4・`Permute`=
-  `dims` の長さで確定する場合のみ。確定しない・矛盾する構成は `UnsupportedLayer`）を追加し 9 種。
+  （`ExportOp::Transpose { perm: Some(..) }`。`Permute` は `dims` の長さから入力ランクが確定するため
+  先行層を要さない。先行層によるランク確定が要るのは `Transpose` だけで、`Linear`=2・`Conv2d`=4・
+  `Permute`=`dims` の長さで確定する場合のみ。確定しない・先行層と矛盾する構成は `UnsupportedLayer`）を追加し 9 種。
   数値契約は (α)〈§19〉）**: `Module::as_linear()` が `Some` →
   `ExportOp::Gemm(GemmAttrs { alpha: 1.0, beta: 1.0, trans_a: false,
   trans_b: false })`（weight `[in, out]` のまま・転置しない）。
