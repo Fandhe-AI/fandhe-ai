@@ -98,6 +98,45 @@ pub(crate) fn elementwise_launch_config(numel: u32) -> LaunchConfig {
     }
 }
 
+/// 活性化 forward／backward カーネルの遅延キャッシュ（`activation_kernels` が埋める。
+/// 片方の失敗で成功済みの側を捨てないよう別々に保持する）。
+struct ActivationKernels<T = CudaFunction> {
+    fwd: Option<T>,
+    bwd: Option<T>,
+}
+
+impl<T> Default for ActivationKernels<T> {
+    fn default() -> Self {
+        Self {
+            fwd: None,
+            bwd: None,
+        }
+    }
+}
+
+impl<T: Clone> ActivationKernels<T> {
+    /// 未初期化の側だけ `init_*` で初期化し、組を返す。成功済みの側は再初期化しない
+    /// （コンパイル・ロードの注入点。実機なしで呼び出し回数をテストできるよう分離）。
+    fn get_or_init(
+        &mut self,
+        init_fwd: impl FnOnce() -> Result<T, CudaError>,
+        init_bwd: impl FnOnce() -> Result<T, CudaError>,
+    ) -> Result<(T, T), CudaError> {
+        if self.fwd.is_none() {
+            self.fwd = Some(init_fwd()?);
+        }
+        if self.bwd.is_none() {
+            self.bwd = Some(init_bwd()?);
+        }
+        match (self.fwd.as_ref(), self.bwd.as_ref()) {
+            (Some(f), Some(b)) => Ok((f.clone(), b.clone())),
+            _ => Err(CudaError::InvalidElementwiseShape {
+                detail: "activation kernels cache is incomplete".to_string(),
+            }),
+        }
+    }
+}
+
 /// elementwise 5 カーネル（`add`／`mul`／`relu`／`exp`／`tanh`。いずれも
 /// f32）のコンパイル済みハンドルを保持する。
 ///
@@ -135,7 +174,7 @@ pub struct CudaElementwise {
     /// 常駐チェーンの活性化 forward／backward（イシュー #4371。`launch_activation_*_resident` 専用）。
     /// 初回利用（`activation_kernels`）まで NVRTC コンパイルを遅らせる。常駐 Sigmoid／Tanh を
     /// 使わない add・relu 等が初期化費用と初期化失敗の影響を受けないため。失敗は保持せず次回再試行する。
-    activation_kernels: std::sync::Mutex<Option<(CudaFunction, CudaFunction)>>,
+    activation_kernels: std::sync::Mutex<ActivationKernels>,
     /// 遅延コンパイル用（`activation_kernels` が使う）。
     lazy_context: Arc<cudarc::driver::CudaContext>,
     lazy_arch: String,
@@ -213,7 +252,7 @@ impl CudaElementwise {
             where_f32,
             masked_fill_f32,
             relu_mask_select_f32,
-            activation_kernels: std::sync::Mutex::new(None),
+            activation_kernels: std::sync::Mutex::new(ActivationKernels::default()),
             lazy_context: device.context().clone(),
             lazy_arch: arch.to_string(),
         })
@@ -227,21 +266,24 @@ impl CudaElementwise {
                 .map_err(|_| CudaError::InvalidElementwiseShape {
                     detail: "activation kernels cache mutex poisoned".to_string(),
                 })?;
-        if let Some(k) = g.as_ref() {
-            return Ok(k.clone());
-        }
-        let fwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, &self.lazy_arch)?;
-        let bwd_ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, &self.lazy_arch)?;
-        let fwd = self
-            .lazy_context
-            .load_module(fwd_ptx)?
-            .load_function("ew_activation_fwd_f32")?;
-        let bwd = self
-            .lazy_context
-            .load_module(bwd_ptx)?
-            .load_function("ew_activation_bwd_f32")?;
-        *g = Some((fwd.clone(), bwd.clone()));
-        Ok((fwd, bwd))
+        // forward・backward を別々にキャッシュする（後段失敗時も成功済みの側を保持。
+        // [`ActivationKernels::get_or_init`]）。
+        let ctx = &self.lazy_context;
+        let arch = &self.lazy_arch;
+        g.get_or_init(
+            || {
+                let ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_FWD_F32, arch)?;
+                Ok(ctx
+                    .load_module(ptx)?
+                    .load_function("ew_activation_fwd_f32")?)
+            },
+            || {
+                let ptx = compile_ptx(kernels_elementwise::EW_ACTIVATION_BWD_F32, arch)?;
+                Ok(ctx
+                    .load_module(ptx)?
+                    .load_function("ew_activation_bwd_f32")?)
+            },
+        )
     }
 
     /// `CudaElementwise` の driver 呼び出し（H2D 転送・カーネル起動・
@@ -960,6 +1002,49 @@ pub(crate) fn launch_nary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    fn init_err() -> CudaError {
+        CudaError::InvalidElementwiseShape {
+            detail: "injected".to_string(),
+        }
+    }
+
+    /// forward 成功 → backward 失敗 → 再試行で backward だけを初期化して成功する
+    /// （forward は再初期化しない）。以後の呼び出しはどちらも初期化しない。
+    #[test]
+    fn activation_cache_retries_only_the_failed_side() {
+        let mut cache = ActivationKernels::<u32>::default();
+        let (fwd_calls, bwd_calls) = (Cell::new(0), Cell::new(0));
+        let init_fwd = || {
+            fwd_calls.set(fwd_calls.get() + 1);
+            Ok(1)
+        };
+        let fail_bwd = || {
+            bwd_calls.set(bwd_calls.get() + 1);
+            Err(init_err())
+        };
+        assert!(cache.get_or_init(init_fwd, fail_bwd).is_err());
+        assert_eq!((fwd_calls.get(), bwd_calls.get()), (1, 1));
+
+        let ok_bwd = || {
+            bwd_calls.set(bwd_calls.get() + 1);
+            Ok(2)
+        };
+        assert_eq!(cache.get_or_init(init_fwd, ok_bwd).unwrap(), (1, 2));
+        assert_eq!(
+            (fwd_calls.get(), bwd_calls.get()),
+            (1, 2),
+            "fwd は再初期化しない"
+        );
+
+        assert_eq!(cache.get_or_init(init_fwd, ok_bwd).unwrap(), (1, 2));
+        assert_eq!(
+            (fwd_calls.get(), bwd_calls.get()),
+            (1, 2),
+            "成功後は初期化しない"
+        );
+    }
 
     #[test]
     fn validate_elementwise_binary_dims_accepts_matching_lengths() {

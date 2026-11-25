@@ -4359,25 +4359,45 @@ mod tests {
     /// 引き継ぐ）、何も解放しない。
     #[test]
     fn switching_from_relu_allocates_only_the_missing_pre_slots() {
-        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
         let (mx, my) = io(&tape, &store);
         run_with(&tape, &mut store, &mx, &my, &ACTS, &cfg(0.0)).unwrap();
         let (common0, pre0) = buf_ids(&store);
         assert!(pre0.iter().all(|&p| p == 0));
+        // アドレスの一致は解放・再確保でも起きうるため、共通バッファ側の確保版の呼び出し回数も併用する。
+        // `act_fwd`／`act_bwd` の確保版も含める（`outs`・`gm` の再確保はそこに記録される）。この切替では
+        // 前活性値の確保は `forward` の確保版で行われ、`act_*` の確保版は呼ばれないので増分は 0。
+        let common_calls =
+            || [&c.mse, &c.mse_bwd, &c.lhs, &c.mask, &c.act_fwd, &c.act_bwd].map(count);
+        let common_calls0 = common_calls();
+        let forward0 = count(&c.forward);
         run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
         let (common1, pre1) = buf_ids(&store);
         assert_eq!(common1, common0);
+        assert_eq!(
+            common_calls(),
+            common_calls0,
+            "共通バッファが作り直された（確保版の部品が呼ばれた）"
+        );
+        // 前活性値は Sigmoid／Tanh の 2 層分だけ確保版 forward で新規に確保される。
+        assert_eq!(
+            count(&c.forward),
+            forward0 + 2,
+            "前活性値が確保されていない"
+        );
         assert!(pre1[0] != 0 && pre1[1] != 0 && pre1[2] == 0);
         assert!(store.train_chain_hold.is_empty());
     }
 
     /// 幅（鍵）が変わるときの解放は従来どおり（この PR の対象外）で、前活性値も作り直される。
+    /// 再確保の証拠はハンドルのアドレス（解放後に同じアドレスが返りうる）ではなく、確保版部品の
+    /// 呼び出し回数と、新しいバッチサイズに合うバッファ形状で確かめる。
     #[test]
     fn changed_width_still_rebuilds_the_pre_slots() {
-        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
         let (mx, my) = io(&tape, &store);
         run_with(&tape, &mut store, &mx, &my, &SIG_TANH, &cfg(0.0)).unwrap();
-        let (_, pre0) = buf_ids(&store);
+        let before = (count(&c.forward), count(&c.act_fwd), count(&c.act_bwd));
         let x2 = store
             .upload_resident_input(&tape, &t(&[M + 1, D_IN]))
             .unwrap();
@@ -4385,9 +4405,25 @@ mod tests {
             .upload_resident_input(&tape, &t(&[M + 1, D_OUT]))
             .unwrap();
         run_with(&tape, &mut store, &x2, &y2, &SIG_TANH, &cfg(0.0)).unwrap();
-        let (_, pre1) = buf_ids(&store);
-        assert_ne!(pre0[0], pre1[0]);
-        assert_eq!(store.train_chain_bufs.as_ref().unwrap().key.0, M + 1);
+        let after = (count(&c.forward), count(&c.act_fwd), count(&c.act_bwd));
+        assert!(after.0 > before.0, "forward の確保版が再度呼ばれていない");
+        assert!(
+            after.1 > before.1,
+            "活性化 forward の確保版が再度呼ばれていない"
+        );
+        assert!(
+            after.2 > before.2,
+            "活性化 backward の確保版が再度呼ばれていない"
+        );
+        let b = store.train_chain_bufs.as_ref().unwrap();
+        assert_eq!(b.key.0, M + 1);
+        // 前活性値は新しいバッチサイズ `[M + 1, 層幅]`（Sigmoid／Tanh の層のみ。最終層は ReLU 系で空き）。
+        assert_eq!(b.pre[0].as_ref().unwrap().shape(), &[M + 1, D_HID]);
+        assert_eq!(b.pre[1].as_ref().unwrap().shape(), &[M + 1, D_HID]);
+        assert!(b.pre[2].is_none());
+        for (i, o) in b.outs.iter().enumerate() {
+            assert_eq!(o.shape()[0], M + 1, "outs[{i}] の行数が古いバッチサイズ");
+        }
     }
 
     #[test]
