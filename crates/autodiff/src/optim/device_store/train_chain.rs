@@ -1639,7 +1639,6 @@ impl DeviceParamStore {
         // フォールバック条件のまま返る（中間層用の「書き込み後の変換」は `written` で条件付け済み）。
         let last_act = layers[n_layers - 1].act;
         if last_act != Activation::None {
-            let reuse_a = scratch.reuse.dact.take();
             let (dpred, last_out) = (scratch.dpred.as_ref(), scratch.outs.get(n_layers - 1));
             let (Some(dpred), Some(last_out)) = (dpred, last_out) else {
                 return Err((
@@ -1651,6 +1650,9 @@ impl DeviceParamStore {
                 DeviceBufferView::new(dpred, 0, dpred.shape()).map_err(|e| (e, written))?;
             let v_view =
                 DeviceBufferView::new(last_out, 0, last_out.shape()).map_err(|e| (e, written))?;
+            // 両ビューの構築に成功してから take する（失敗経路で再利用バッファを drop すると
+            // `into_held` が回収できず、前 step の GPU 処理が参照中でも解放されてしまう）。
+            let reuse_a = scratch.reuse.dact.take();
             let dact = if let Some(part) = act_part(last_act, true) {
                 produce_part(
                     part,

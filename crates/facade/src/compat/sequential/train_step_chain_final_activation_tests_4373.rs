@@ -413,6 +413,33 @@ fn public_entry_still_rejects_final_activation() {
     }
 }
 
+/// 末尾活性化の拒否は事前検証（未消費 forward など）より後に判定する。未消費 forward が残る状態で
+/// 末尾活性化のモデルを渡しても、従来どおり `PendingForwardUnconsumed` が返る（エラー優先順位の固定）。
+#[test]
+fn final_activation_guard_does_not_mask_pending_forward() {
+    let model = build_model(&[4, 6, 3], &[Relu, Relu]);
+    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let mut store = model.init_device_param_store(&tape).unwrap();
+    let x = Tensor::new(xorshift_fill(51, 5 * 4), &[5, 4]).unwrap();
+    let y = Tensor::new(xorshift_fill(52, 5 * 3), &[5, 3]).unwrap();
+    let x_res = tape.upload_resident(&store, &x).unwrap();
+    let y_res = tape.upload_resident(&store, &y).unwrap();
+    // forward を 1 回走らせて消費しない（leaf 登録が未消費のまま残る）。
+    let xv = tape.var_no_grad(&x);
+    let _pred = model.forward_resident(&tape, &xv, &mut store).unwrap();
+    let r = model.train_step_resident(&mut store, &x_res, &y_res, &SgdConfig::new(0.05));
+    assert!(
+        matches!(
+            r,
+            Err(AutodiffError::Backend(
+                BackendError::PendingForwardUnconsumed
+            ))
+        ),
+        "未消費 forward が末尾活性化の拒否に隠れてはならない: {:?}",
+        r.err()
+    );
+}
+
 #[cfg(unix)]
 mod cuda {
     use super::*;
