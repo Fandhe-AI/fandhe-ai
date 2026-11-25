@@ -1,5 +1,5 @@
-//! `CpuBackendOps::activation_{forward,backward}_device_*`（常駐チェーンの Sigmoid／Tanh 部品。
-//! イシュー #4371）の受け入れ基準対応テスト。
+//! `CpuBackendOps::activation_{forward,backward}_device_*`（常駐チェーンの Sigmoid／Tanh／Gelu 部品。
+//! イシュー #4371・#4372。Gelu の backward の `src` は前活性値）の受け入れ基準対応テスト。
 //!
 //! 参照式は Tape 経路（`autodiff::eval::sigmoid_scalar`・`f32::tanh`・`grad.rs` の
 //! `sigmoid_grad_factor`／`tanh_grad_factor` + `eval::mul`）の逐語で、bit 一致（NaN はクラス一致）を
@@ -62,6 +62,7 @@ fn sigmoid_ref(x: f32) -> f32 {
 fn fwd_ref(act: Activation, x: f32) -> f32 {
     match act {
         Activation::Sigmoid => sigmoid_ref(x),
+        Activation::Gelu => fandhe_ai_tensor_core::scalar_op::ScalarUnaryOp::Gelu.apply(x),
         _ => x.tanh(),
     }
 }
@@ -69,6 +70,7 @@ fn fwd_ref(act: Activation, x: f32) -> f32 {
 fn factor_ref(act: Activation, v: f32) -> f32 {
     match act {
         Activation::Sigmoid => v * (1.0 - v),
+        Activation::Gelu => fandhe_ai_tensor_core::scalar_op::gelu_erf_grad(v),
         _ => 1.0 - v * v,
     }
 }
@@ -94,7 +96,7 @@ fn specials(len: usize, salt: usize) -> Vec<f32> {
         .collect()
 }
 
-const ACTS: [Activation; 2] = [Activation::Sigmoid, Activation::Tanh];
+const ACTS: [Activation; 3] = [Activation::Sigmoid, Activation::Tanh, Activation::Gelu];
 
 #[test]
 fn forward_matches_reference_bits_including_specials() {
@@ -333,7 +335,7 @@ fn foreign_handle_buffers_are_rejected_even_for_empty_shapes() {
         );
     };
     let rm = DeviceMatrixLayout::RowMajor;
-    for act in [Activation::Sigmoid, Activation::Tanh] {
+    for act in ACTS {
         // 入力側（確保版・`_into` 版とも）。
         mismatch(
             ops.activation_forward_device_tracked(act, bv, &token)

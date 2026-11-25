@@ -175,6 +175,10 @@ mod train_step_chain_ce_tests_4363;
 #[cfg(test)]
 mod train_step_chain_activation_tests_4371;
 
+// イシュー #4372: 常駐チェーンの中間層 GELU（誤差関数版）と Tape 参照の一致・`gelu_tanh` の拒否。
+#[cfg(test)]
+mod train_step_chain_gelu_tests_4372;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]

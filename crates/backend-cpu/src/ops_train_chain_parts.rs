@@ -301,19 +301,31 @@ pub(super) fn relu_backward_mask_device_core(
     }
 }
 
-/// 活性化部品の種別検査（Sigmoid／Tanh のみ。他は書き込み前に `Unsupported`。A08）。
-fn check_chain_act(act: Activation, name: &str) -> Result<(), BackendError> {
+/// 検査済みの活性化種別（`#[non_exhaustive]` の `Activation` を網羅 match するための内部列挙。
+/// 未知の variant は `check_chain_act` が書き込み前に拒否するので、以降は panic 経路なしで分岐できる）。
+#[derive(Clone, Copy)]
+enum ChainAct {
+    Sigmoid,
+    Tanh,
+    Gelu,
+}
+
+/// 活性化部品の種別検査（Sigmoid／Tanh／Gelu のみ。他は書き込み前に `Unsupported`。A08）。
+fn check_chain_act(act: Activation, name: &str) -> Result<ChainAct, BackendError> {
     match act {
-        Activation::Sigmoid | Activation::Tanh => Ok(()),
+        Activation::Sigmoid => Ok(ChainAct::Sigmoid),
+        Activation::Tanh => Ok(ChainAct::Tanh),
+        Activation::Gelu => Ok(ChainAct::Gelu),
         _ => Err(BackendError::Unsupported(format!(
-            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh)"
+            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh/Gelu)"
         ))),
     }
 }
 
 /// 常駐チェーンの活性化 forward の共有本体（イシュー #4371）。`out = act(src)`。
 /// 式は Tape 経路（`Var::sigmoid` = `eval::sigmoid` の符号分岐形・`Var::tanh` = `tanh_slice`）を
-/// 逐語で写し、同じ CPU 内の bit 一致を構造的に保つ。
+/// 逐語で写し、同じ CPU 内の bit 一致を構造的に保つ。Gelu（#4372）は `Var::gelu` が通る
+/// `ScalarUnaryOp::Gelu.apply`（`backend-cpu::scalar_elementwise::scalar_unary` と同じ核）を使う。
 pub(super) fn activation_forward_device_core(
     act: Activation,
     src: DeviceBufferView<'_>,
@@ -324,7 +336,7 @@ pub(super) fn activation_forward_device_core(
     } else {
         "activation_forward_device_tracked"
     };
-    check_chain_act(act, name)?;
+    let kind = check_chain_act(act, name)?;
     let shape = src.shape().to_vec();
     let numel = shape
         .iter()
@@ -345,13 +357,18 @@ pub(super) fn activation_forward_device_core(
         return Err(unsupported_empty(name));
     }
     let xs = view_slice(&src)?;
-    let fill = |dst: &mut [f32]| match act {
-        Activation::Sigmoid => {
+    let fill = |dst: &mut [f32]| match kind {
+        ChainAct::Sigmoid => {
             for (o, &x) in dst.iter_mut().zip(xs.iter()) {
                 *o = fandhe_ai_tensor_core::scalar_op::sigmoid_scalar(x);
             }
         }
-        _ => crate::elementwise::tanh_slice(xs, dst),
+        ChainAct::Tanh => crate::elementwise::tanh_slice(xs, dst),
+        ChainAct::Gelu => {
+            for (o, &x) in dst.iter_mut().zip(xs.iter()) {
+                *o = fandhe_ai_tensor_core::scalar_op::ScalarUnaryOp::Gelu.apply(x);
+            }
+        }
     };
     match out {
         None => {
@@ -367,7 +384,8 @@ pub(super) fn activation_forward_device_core(
 }
 
 /// 常駐チェーンの活性化 backward の共有本体（イシュー #4371）。`out = g * factor(v)`。
-/// `v` は forward の出力値。参照は `autodiff::grad` の `tanh_grad_factor`／`sigmoid_grad_factor`
+/// `src` は Sigmoid・Tanh では forward の出力値 `v`、Gelu（#4372）では前活性値 `x`
+/// （`factor = gelu_erf_grad(x)`。Tape の `unary_grad_factors` と同じく f32 確定後に 1 回だけ掛ける）。参照は `autodiff::grad` の `tanh_grad_factor`／`sigmoid_grad_factor`
 /// （`factor` を f32 で確定）＋ `eval::mul(upstream, factor)`。`mul_add` は使わない。
 pub(super) fn activation_backward_device_core(
     act: Activation,
@@ -381,7 +399,7 @@ pub(super) fn activation_backward_device_core(
     } else {
         "activation_backward_device_tracked"
     };
-    check_chain_act(act, name)?;
+    let kind = check_chain_act(act, name)?;
     let g_shape = g.shape();
     if g_shape.len() != 2 {
         return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
@@ -427,9 +445,10 @@ pub(super) fn activation_backward_device_core(
     }
     let (gs, vs) = (view_slice(&g)?, view_slice(&src)?);
     let factor = |v: f32| -> f32 {
-        match act {
-            Activation::Sigmoid => v * (1.0 - v),
-            _ => 1.0 - v * v,
+        match kind {
+            ChainAct::Sigmoid => v * (1.0 - v),
+            ChainAct::Tanh => 1.0 - v * v,
+            ChainAct::Gelu => fandhe_ai_tensor_core::scalar_op::gelu_erf_grad(v),
         }
     };
     let fill = |dst: &mut [f32]| match g_layout {

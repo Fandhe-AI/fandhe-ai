@@ -206,14 +206,16 @@ extern "C" __global__ void ew_relu_mask_select_f32(
 "#;
 
 /// 常駐学習チェーンの中間層活性化 forward `out[i] = act(pre[i])`（f32。イシュー #4371。
-/// `BackendOps::activation_forward_device_tracked` の CUDA 実装）。`act` は 0 = Sigmoid・1 = Tanh
+/// `BackendOps::activation_forward_device_tracked` の CUDA 実装）。`act` は 0 = Sigmoid・1 = Tanh・2 = Gelu（誤差関数版。#4372）
 /// （ホスト側 `ops.rs::chain_act_code` が写す。未知の値は NaN を書き、黙った誤計算を避ける）。
 ///
 /// 引数は二項カーネルの形 `(a, b, out, numel, tail..)` に合わせた共通起動経路
 /// （`launch_binary_resident_with`）へ載せるため `b_unused` を取る（呼び出し側は `a` と同じバッファを
 /// 渡す。本カーネルは読まない）。Sigmoid は CPU 参照（`eval::sigmoid_scalar`）と同じ符号分岐形
 /// （`x >= 0` は `1 / (1 + exp(-x))`、負は `e / (1 + e)`。大きな負値での `exp` オーバーフロー回避）。
-/// 加算・除算は `__f*_rn` で丸めを固定する。`expf`・`tanhf` は CUDA の実装でホスト libm と最終桁が
+/// 加算・除算は `__f*_rn` で丸めを固定する。Gelu は Tape 経路の `scalar_unary` カーネル
+/// （`kernels_scalar_op.rs` の `0.5f * x * (1.0f + erff(x * 0.70710678118654752f))`）と同じ式・同じ評価順で、
+/// 積・和を `__fmul_rn`／`__fadd_rn` で固定して Tape 側と bit 一致させる。`expf`・`tanhf`・`erff` は CUDA の実装でホスト libm と最終桁が
 /// ずれうる（REQ-2 統一複合判定の範囲。bit 一致は前提にしない）。
 /// REQ-8: `idx < numel` の手動境界検査を維持する。NaN 入力は `x >= 0` が偽で else 枝へ入り NaN になる。
 pub const EW_ACTIVATION_FWD_F32: &str = r#"
@@ -237,6 +239,9 @@ extern "C" __global__ void ew_activation_fwd_f32(
             }
         } else if (act == 1) {
             y = tanhf(x);
+        } else if (act == 2) {
+            float t = __fmul_rn(x, 0.70710678118654752f);
+            y = __fmul_rn(__fmul_rn(0.5f, x), __fadd_rn(1.0f, erff(t)));
         } else {
             y = __uint_as_float(0x7fc00000u);
         }
@@ -246,8 +251,14 @@ extern "C" __global__ void ew_activation_fwd_f32(
 "#;
 
 /// 常駐学習チェーンの中間層活性化 backward `out[i] = g_logical[i] * factor(v[i])`（f32。
-/// イシュー #4371）。`v` は forward の**出力値**（行優先の論理形）、`act` は 0 = Sigmoid
-/// （`factor = v * (1 - v)`）・1 = Tanh（`factor = 1 - v * v`）。
+/// イシュー #4371・#4372）。`v` は Sigmoid・Tanh では forward の**出力値**、Gelu では**前活性値** `x`
+/// （いずれも行優先の論理形）、`act` は 0 = Sigmoid（`factor = v * (1 - v)`）・1 = Tanh
+/// （`factor = 1 - v * v`）・2 = Gelu（`factor = Φ(x) + x·φ(x)`）。
+///
+/// Gelu の `factor` は Tape 経路（ホストの `tensor_core::scalar_op::gelu_erf_grad`）の逐語写し:
+/// `f64` の Abramowitz–Stegun 近似 `erf`（最大絶対誤差 1.5e-7）と `exp` を使い、最後に 1 回だけ `f32` へ
+/// 丸める。`erff` ベースの別式は Tape と最終桁がずれるため使わない。`f64` の積・和は `__d*_rn` で縮約を
+/// 防ぐ（`exp` は CUDA の倍精度実装でホスト libm と最終桁がずれうる。bit 一致の成否は実測で記録する）。
 ///
 /// CPU 参照（`autodiff::grad` の `*_grad_factor` ＋ `eval::mul`）と同じく **`factor` を f32 で確定してから
 /// 1 回だけ `g` を掛ける**。`__fmul_rn`／`__fsub_rn` で丸めを固定し、`1 - v*v` の FMA 縮約を防ぐ
@@ -255,6 +266,30 @@ extern "C" __global__ void ew_activation_fwd_f32(
 /// `ew_relu_mask_select_f32` と同じ（`numel == 0` はホスト側で起動しないため `cols` の 0 除算は起きない）。
 /// 未知の `act` は NaN を書く。
 pub const EW_ACTIVATION_BWD_F32: &str = r#"
+// `tensor_core::scalar_op::erf_f64` の逐語写し（A-S 7.1.26）。
+__device__ double chain_erf_f64(double x) {
+    const double A1 = 0.254829592;
+    const double A2 = -0.284496736;
+    const double A3 = 1.421413741;
+    const double A4 = -1.453152027;
+    const double A5 = 1.061405429;
+    const double P = 0.3275911;
+    double sign = (x < 0.0) ? -1.0 : 1.0;
+    double ax = fabs(x);
+    double t = __ddiv_rn(1.0, __dadd_rn(1.0, __dmul_rn(P, ax)));
+    double poly = __dmul_rn(__dadd_rn(__dmul_rn(__dadd_rn(__dmul_rn(__dadd_rn(__dmul_rn(__dadd_rn(__dmul_rn(A5, t), A4), t), A3), t), A2), t), A1), t);
+    double y = __dadd_rn(1.0, -__dmul_rn(poly, exp(__dmul_rn(-ax, ax))));
+    return __dmul_rn(sign, y);
+}
+
+// `tensor_core::scalar_op::gelu_erf_grad` の逐語写し。結果は 1 回だけ f32 へ丸める。
+__device__ float chain_gelu_erf_grad(float x) {
+    double xf = (double)x;
+    double cdf = __dmul_rn(0.5, __dadd_rn(1.0, chain_erf_f64(__dmul_rn(xf, 0.7071067811865476))));
+    double pdf = __dmul_rn(0.3989422804014327, exp(__dmul_rn(__dmul_rn(-0.5, xf), xf)));
+    return (float)__dadd_rn(cdf, __dmul_rn(xf, pdf));
+}
+
 extern "C" __global__ void ew_activation_bwd_f32(
     const float* __restrict__ g,
     const float* __restrict__ v,
@@ -281,6 +316,8 @@ extern "C" __global__ void ew_activation_bwd_f32(
                 factor = __fmul_rn(vv, __fsub_rn(1.0f, vv));
             } else if (act == 1) {
                 factor = __fsub_rn(1.0f, __fmul_rn(vv, vv));
+            } else if (act == 2) {
+                factor = chain_gelu_erf_grad(vv);
             } else {
                 factor = __uint_as_float(0x7fc00000u);
             }

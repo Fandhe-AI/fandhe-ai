@@ -2650,15 +2650,16 @@ fn check_into_out(
     Ok(())
 }
 
-/// 常駐チェーンの活性化種別をカーネルの `act` 引数（0 = Sigmoid・1 = Tanh）へ写す（イシュー #4371）。
+/// 常駐チェーンの活性化種別をカーネルの `act` 引数（0 = Sigmoid・1 = Tanh・2 = Gelu）へ写す（イシュー #4371）。
 /// `Activation` は `#[non_exhaustive]` のため `None`・`Relu`・未知の variant は書き込み前に
 /// `Unsupported` で拒否する（ホストや恒等写像へ黙って落とさない。A08）。
 fn chain_act_code(act: Activation, name: &str) -> Result<i32, BackendError> {
     match act {
         Activation::Sigmoid => Ok(0),
         Activation::Tanh => Ok(1),
+        Activation::Gelu => Ok(2),
         _ => Err(BackendError::Unsupported(format!(
-            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh)"
+            "{name}: unsupported activation {act:?} (only Sigmoid/Tanh/Gelu)"
         ))),
     }
 }
@@ -10119,7 +10120,7 @@ mod tests {
         let token = DispatchFailureCell::default();
         let src = empty_cuda_buffer(ordinal, &[0, 3]);
         let v = empty_cuda_buffer(ordinal, &[0, 3]);
-        for act in [Activation::Sigmoid, Activation::Tanh] {
+        for act in [Activation::Sigmoid, Activation::Tanh, Activation::Gelu] {
             let mut foreign =
                 DeviceBuffer::<f32>::new(Device::Cuda(ordinal), vec![0, 3], Box::new(EmptyHandle));
             let src_view = DeviceBufferView::new(&src, 0, &[0, 3]).unwrap();

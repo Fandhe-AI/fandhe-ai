@@ -1,6 +1,6 @@
 //! イシュー #4371: `CudaBackendOps` の常駐チェーン活性化部品 4 入口
 //! （`activation_forward_device_tracked`／`..._backward_device_tracked`／`..._into_tracked` 2 本。
-//! Sigmoid・Tanh）の実機 parity（`#[ignore]` 分離。CUDA 実機必須）。決定記録
+//! Sigmoid・Tanh・Gelu。#4372 で Gelu を追加。Gelu の backward の `src` は前活性値）の実機 parity（`#[ignore]` 分離。CUDA 実機必須）。決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §10 の #4371 記録。
 //!
 //! 判定:
@@ -41,7 +41,7 @@ const SHAPES: [(usize, usize); 8] = [
     (257, 10),
 ];
 
-const ACTS: [Activation; 2] = [Activation::Sigmoid, Activation::Tanh];
+const ACTS: [Activation; 3] = [Activation::Sigmoid, Activation::Tanh, Activation::Gelu];
 
 fn pattern(n: usize, salt: usize, scale: f32) -> Vec<f32> {
     (0..n)
@@ -177,7 +177,14 @@ fn backward_matches_cpu_part_for_both_g_layouts() {
                     ((h >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
                 })
                 .collect();
-            for v in [pattern(r * c, 2, 0.0103), full_mantissa] {
+            // Gelu の前活性値を想定した広い範囲（約 ±5.8・±6）も加える（Sigmoid／Tanh でも同じ式で比べる）。
+            let wide: Vec<f32> = full_mantissa.iter().map(|x| x * 6.0).collect();
+            for v in [
+                pattern(r * c, 2, 0.0103),
+                full_mantissa,
+                pattern(r * c, 5, 0.12),
+                wide,
+            ] {
                 for layout in [DeviceMatrixLayout::RowMajor, DeviceMatrixLayout::Transposed] {
                     let g_shape = match layout {
                         DeviceMatrixLayout::Transposed => [c, r],
@@ -479,4 +486,42 @@ fn unsupported_kinds_and_bad_shapes_are_rejected_before_writing() {
         vec![SENTINEL; 6],
         "出力形状不一致 bwd into が出力を書いた"
     );
+}
+
+/// イシュー #4372: Gelu の forward 部品は、CUDA 上の Tape 経路（`scalar_unary(ScalarUnaryOp::Gelu)` の
+/// NVRTC カーネル）と同じ式・同じ評価順で、**bit 一致**する。CPU 部品（ホスト `f64` の Abramowitz–Stegun
+/// 近似）との差は `forward_matches_cpu_part_under_req2_judgement` が REQ-2 判定で扱う（`erff` との差のため
+/// bit 一致は前提にしない）。両者を別軸として検査する。
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn gelu_forward_matches_cuda_scalar_unary_kernel_bits() {
+    use fandhe_ai_tensor_core::scalar_op::ScalarUnaryOp;
+    let cu = cuda();
+    let token = DispatchFailureCell::default();
+    for (r, c) in SHAPES {
+        let wide: Vec<f32> = (0..r * c)
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(12_345);
+                (((h >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * 6.0
+            })
+            .collect();
+        for x in [pattern(r * c, 1, 0.37), wide] {
+            let xc = upload_cuda(&cu, &x, &[r, c]);
+            let got = download(
+                &cu,
+                &cu.activation_forward_device_tracked(Activation::Gelu, view(&xc), &token)
+                    .expect("cuda gelu fwd"),
+            );
+            let tape = cu
+                .scalar_unary(ScalarUnaryOp::Gelu, &tensor(&x, &[r, c]))
+                .expect("cuda scalar_unary gelu");
+            let want = tape.as_slice().expect("contiguous").to_vec();
+            let (bm, ma) = bit_mismatches(&got, &want);
+            println!(
+                "[gelu fwd vs scalar_unary] {r}x{c}: bit_mismatch={bm}/{} max_abs={ma:e}",
+                got.len()
+            );
+            assert_bits_eq(&got, &want, &format!("gelu {r}x{c}: chain == scalar_unary"));
+        }
+    }
 }
