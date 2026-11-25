@@ -18,7 +18,9 @@ use fandhe_ai_tensor_core::Device;
 
 use super::train_step_chain_tests_3251::xorshift_fill;
 
-fn build_mlp(dims: &[usize]) -> Sequential {
+/// CE チェーンの比較入力（モデル）。Metal 実機テスト（`train_step_chain_ce_metal_tests_4365`）と共有する
+/// （バックエンドごとの比較入力が意図せず分かれないようにするため）。
+pub(super) fn build_mlp(dims: &[usize]) -> Sequential {
     let mut model = Sequential::new();
     for (i, w) in dims.windows(2).enumerate() {
         if i > 0 {
@@ -50,7 +52,8 @@ fn assert_bits_or_nan_class(actual: &[u32], expected: &[u32], what: &str) {
     }
 }
 
-fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
+/// CE チェーンの比較入力（クラス index）。`build_mlp` と同じく Metal 実機テストと共有する。
+pub(super) fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
     let v: Vec<i32> = xorshift_fill(seed, batch)
         .iter()
         .map(|f| (((f + 0.5) * classes as f32) as usize).min(classes - 1) as i32)

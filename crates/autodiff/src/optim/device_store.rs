@@ -126,7 +126,7 @@ mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
-    ResidentChainOptimizer, export_adam_state, import_adam_state,
+    ResidentChainOptimizer, export_adam_state, import_adam_state, read_train_chain_grads,
     train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
@@ -594,6 +594,14 @@ pub struct DeviceParamStore {
     train_chain_loss: Option<DeviceBuffer<f32>>,
     /// 直近のチェーン step の世代（`TrainStepLoss` の鮮度検査の基準）。
     train_chain_generation: u64,
+    /// `train_chain_grad` が「直近のチェーン step 試行が更新に使った勾配」かどうか。loss の世代とは独立。
+    /// チェーンの step 試行の開始時（事前検証より前。全入口が通る `train_step_device_chain_once`）に
+    /// `false` へ落とし、成功の確定時（通常経路と CUDA Graph capture 経路の `Ok(true)`）にだけ `true` へ
+    /// する。`Err` を返した試行（事前検証の拒否・モーメント確保失敗・更新フックの `Unsupported`・
+    /// 書き込み後の失敗）の後は `false` のままで、`read_train_chain_grads` は `Ok(None)`。
+    /// チェーン以外の更新（`step()` 等）はこの状態を変えない（返すのは直近に成功したチェーン step が
+    /// 使った勾配で、その後のパラメータ更新は反映しない）。
+    train_chain_grad_fresh: bool,
     /// 直近の step が Tape 経路へのフォールバックで確定した loss（ホスト `f32`。イシュー #3254）。
     /// `Some` の間は [`Self::read_train_step_loss`] が D2H・同期なしでこの値を返す。チェーンが
     /// 成功した step の確定時に `None` へ戻す（`train_chain_loss` のデバイス値が最新になる）。
@@ -1400,6 +1408,7 @@ impl DeviceParamStore {
             train_chain_grad: None,
             train_chain_loss: None,
             train_chain_generation: 0,
+            train_chain_grad_fresh: false,
             train_chain_host_loss: None,
             train_chain_hold: Vec::new(),
             train_chain_bufs: None,

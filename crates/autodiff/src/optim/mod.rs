@@ -47,11 +47,14 @@ pub mod resident_param_groups {
 ///   シグネチャは変えない
 /// - optimizer 選択（SGD／Adam／AdamW）と Adam 系の状態のホストへの書き出し・取り込み
 ///   （イシュー #4368。同 §9 段階 1）
+/// - 実機比較テスト用の勾配読み出し `read_train_chain_grads`（`#[doc(hidden)]`。イシュー #4367。
+///   更新に使った勾配のホストへの読み出しだけで、利用者向けの入口ではない）
 pub mod resident_train_chain {
     pub use super::device_store::{
         ResidentChainLoss, ResidentChainOptimizer, export_adam_state, import_adam_state,
-        train_step_device_chain_with_loss, train_step_device_chain_with_optimizer,
-        upload_class_targets, validate_train_step_device_chain_with_loss,
+        read_train_chain_grads, train_step_device_chain_with_loss,
+        train_step_device_chain_with_optimizer, upload_class_targets,
+        validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }
