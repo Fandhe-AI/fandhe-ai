@@ -54315,6 +54315,42 @@ fn attrs_before_pub_enum_detects_attrs_across_blank_lines() {
     assert_eq!(attrs_before_pub_enum("fn f() {}\n", "E"), None);
 }
 
+/// `Verbosity` の enum 本体（`{` と `}` の間）が、`#[default]` 付き `Silent` と
+/// ユニット variant の `Epoch` だけであることを判定する（コメント行は除外）。
+fn verbosity_body_is_unit_approved_form(body: &str) -> bool {
+    let compact: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .concat()
+        .split_whitespace()
+        .collect();
+    compact == "#[default]Silent,Epoch," || compact == "#[default]Silent,Epoch"
+}
+
+/// [`verbosity_body_is_unit_approved_form`] の自己テスト（正例・ペイロード付きなどの負例）。
+#[test]
+fn verbosity_body_unit_form_rejects_payload_variants() {
+    assert!(verbosity_body_is_unit_approved_form(
+        "\n    /// d\n    #[default]\n    Silent,\n    Epoch,\n"
+    ));
+    assert!(verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch(bool),"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch = 1,"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent(u8), Epoch,"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch { x: u8 }"
+    ));
+}
+
 /// `Verbosity` の variant 集合（`Silent`・`Epoch` を本順で）と属性が承認形と一致する
 /// 正ガード。`pub enum Verbosity {` が `training.rs` にちょうど 1 件であること、
 /// `#[non_exhaustive]` と承認形の derive（`Hash`・`Default` を含む）を持つことを固定する。
@@ -54351,22 +54387,18 @@ fn compat_verbosity_enum_is_exactly_approved_form() {
         attrs, "#[non_exhaustive]#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Default)]",
         "Verbosity の属性が承認形（#[non_exhaustive] と derive）と異なる"
     );
-    // `#[default]` は `Silent` 側に付く（既定は表示しない）。
-    let silent_default = content
+    // `#[default]` は `Silent` 側に付き、両 variant ともユニット（フィールドなし）である。
+    // 名前だけの比較では `Epoch(bool)` 等のペイロード付き宣言を見逃すため、
+    // 本体の空白除去形を承認形と完全一致で突き合わせる。
+    let body = content
         .split("pub enum Verbosity {")
         .nth(1)
         .and_then(|b| b.split('}').next())
-        .is_some_and(|body| {
-            let compact: String = body
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .concat()
-                .split_whitespace()
-                .collect();
-            compact.starts_with("#[default]Silent,")
-        });
-    assert!(silent_default, "`#[default]` は Silent に付くはず");
+        .unwrap_or("");
+    assert!(
+        verbosity_body_is_unit_approved_form(body),
+        "Verbosity の本体が承認形（`#[default] Silent` と ユニット `Epoch`）と異なる: {body}"
+    );
 }
 
 /// `fn verbose` の宣言が facade src 全体でちょうど 1 件（`src/compat/training.rs`）で、
