@@ -205,6 +205,8 @@ extern "C" __global__ void ew_relu_mask_select_f32(
 }
 "#;
 
+use crate::kernels_scalar_op::gelu_erf_fwd_expr;
+
 /// 常駐学習チェーンの中間層活性化 forward `out[i] = act(pre[i])`（f32。イシュー #4371。
 /// `BackendOps::activation_forward_device_tracked` の CUDA 実装）。`act` は 0 = Sigmoid・1 = Tanh・2 = Gelu（誤差関数版。#4372）
 /// （ホスト側 `ops.rs::chain_act_code` が写す。未知の値は NaN を書き、黙った誤計算を避ける）。
@@ -213,12 +215,13 @@ extern "C" __global__ void ew_relu_mask_select_f32(
 /// （`launch_binary_resident_with`）へ載せるため `b_unused` を取る（呼び出し側は `a` と同じバッファを
 /// 渡す。本カーネルは読まない）。Sigmoid は CPU 参照（`eval::sigmoid_scalar`）と同じ符号分岐形
 /// （`x >= 0` は `1 / (1 + exp(-x))`、負は `e / (1 + e)`。大きな負値での `exp` オーバーフロー回避）。
-/// 加算・除算は `__f*_rn` で丸めを固定する。Gelu は Tape 経路の `scalar_unary` カーネル
-/// （`kernels_scalar_op.rs` の `0.5f * x * (1.0f + erff(x * 0.70710678118654752f))`）と同じ式・同じ評価順で、
-/// 積・和を `__fmul_rn`／`__fadd_rn` で固定して Tape 側と bit 一致させる。`expf`・`tanhf`・`erff` は CUDA の実装でホスト libm と最終桁が
+/// 加算・除算は `__f*_rn` で丸めを固定する。Gelu は Tape 経路の `scalar_unary` カーネルと
+/// `kernels_scalar_op.rs::gelu_erf_fwd_expr!` を共有する単一定義（`concat!` で埋め込む）で、
+/// 片側だけの変更による bit 一致の崩れを構造的に防ぐ。`expf`・`tanhf`・`erff` は CUDA の実装でホスト libm と最終桁が
 /// ずれうる（REQ-2 統一複合判定の範囲。bit 一致は前提にしない）。
 /// REQ-8: `idx < numel` の手動境界検査を維持する。NaN 入力は `x >= 0` が偽で else 枝へ入り NaN になる。
-pub const EW_ACTIVATION_FWD_F32: &str = r#"
+pub const EW_ACTIVATION_FWD_F32: &str = concat!(
+    r#"
 extern "C" __global__ void ew_activation_fwd_f32(
     const float* __restrict__ a,
     const float* __restrict__ b_unused,
@@ -240,15 +243,17 @@ extern "C" __global__ void ew_activation_fwd_f32(
         } else if (act == 1) {
             y = tanhf(x);
         } else if (act == 2) {
-            float t = __fmul_rn(x, 0.70710678118654752f);
-            y = __fmul_rn(__fmul_rn(0.5f, x), __fadd_rn(1.0f, erff(t)));
+            y = "#,
+    gelu_erf_fwd_expr!(),
+    r#";
         } else {
             y = __uint_as_float(0x7fc00000u);
         }
         out[idx] = y;
     }
 }
-"#;
+"#
+);
 
 /// 常駐学習チェーンの中間層活性化 backward `out[i] = g_logical[i] * factor(v[i])`（f32。
 /// イシュー #4371・#4372）。`v` は Sigmoid・Tanh では forward の**出力値**、Gelu では**前活性値** `x`

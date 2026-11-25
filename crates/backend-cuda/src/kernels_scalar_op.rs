@@ -92,6 +92,21 @@
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarOpKind, ScalarUnaryOp};
 
+/// GELU（誤差関数版）順伝播の CUDA C 式（`x` は入力 float）の単一定義。
+///
+/// Tape 経路（本ファイルの `unary_expr`）と常駐チェーン経路
+/// （`kernels_elementwise.rs::EW_ACTIVATION_FWD_F32`。イシュー #4372）の双方が
+/// `concat!` で同じ定数・演算順を取り込み、両経路の bit 一致が契約のため
+/// 片側だけの変更によるずれを構造的に防ぐ（`concat!` に渡せるようマクロで
+/// リテラルを返す）。積・和は `1.0f + erff(..)` のように乗算結果を直接加算へ
+/// 渡さない形のため、NVRTC の FMA 縮約は起きない。
+macro_rules! gelu_erf_fwd_expr {
+    () => {
+        "0.5f * x * (1.0f + erff(x * 0.70710678118654752f))"
+    };
+}
+pub(crate) use gelu_erf_fwd_expr;
+
 /// [`ScalarUnaryOp`] の CUDA C 式（変数名は `x`。ペイロードあり kind は
 /// `p0`／`p1` も使う。[`unary_payload`] 参照）。未実装 kind は
 /// `None`（呼び出し元がホスト参照実装へフォールバックする）。
@@ -153,7 +168,7 @@ fn unary_expr(op: ScalarUnaryOp) -> Option<&'static str> {
         // 呼ぶ）とは異なり、CUDA 側は組み込み単精度 intrinsic `erff`
         // を使う（モジュール doc「forward 数式の正」参照。超越関数の
         // ため bit 同一は主張しない）。`1/sqrt(2)` は定数畳み込み。
-        ScalarUnaryOp::Gelu => Some("0.5f * x * (1.0f + erff(x * 0.70710678118654752f))"),
+        ScalarUnaryOp::Gelu => Some(gelu_erf_fwd_expr!()),
         // GELU（tanh 近似版）: `gelu_tanh_approx`（`scalar_op.rs`）と
         // 同じ演算順序（`x + 0.044715*x^3` → `0.7978846*(...)` →
         // `tanhf` → `0.5*x*(1+...)`）を単精度 `tanhf` で逐語再現する。
