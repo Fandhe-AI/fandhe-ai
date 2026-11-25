@@ -9,14 +9,18 @@
 //! - 学習経路: `Linear → unflatten → mean → Linear` の `fit` で先頭 Linear の重みが更新される
 //!   （勾配が mean を通る）。
 //! - 常駐経路: mean だけが拒否要因のモデルを各入口が `Unsupported` で拒否する（fail-closed）。
-//! - 保存は #4407 まで `UnsupportedModel`（kind `mean` の実装後に本テストの該当箇所を反転する）、
-//!   ONNX export は `UnsupportedLayer`。
+//! - 保存（イシュー #4407）: kind `mean` の `save_model`／`load_model`／Functional の bit 一致往復、
+//!   v1 manifest の受理、改竄 manifest（`dim` 0・型違い・キー名改変）の型付き拒否。
+//! - Transformer 結合（#4407）: `embedding → transformer_encoder → add_mean(1, false) → linear`
+//!   の `fit`・保存・読込後の再学習。ONNX export は `UnsupportedLayer`（`ReduceMean` は対象外）。
 //!
 //! 新しい `Op`・カーネルを追加していないため、GPU 実機の確認は行わない（未実測）。
 
 use fandhe_ai::compat::{FitConfig, FunctionalBuilder, Loss, Optimizer, Sequential};
 #[cfg(unix)]
-use fandhe_ai::compat::{ModelIoError, save_model};
+use fandhe_ai::compat::{
+    ModelIoError, load_functional_model, load_model, save_functional_model, save_model,
+};
 use fandhe_ai::interop::onnx::{OnnxError, OnnxModel};
 use fandhe_ai::optim::SgdConfig;
 use fandhe_ai::{AutodiffError, BackendError, ShapeError, Tensor};
@@ -280,28 +284,255 @@ fn resident_entry_points_reject_mean_layer() {
     );
 }
 
-// --- 保存・ONNX（#4407 まで未対応の現行挙動を固定） ---
+// --- 保存（kind `mean`。イシュー #4407） ---
+
+#[cfg(unix)]
+fn manifest_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("manifest.json")
+}
+
+#[cfg(unix)]
+fn rewrite_manifest(dir: &std::path::Path, from: &str, to: &str) {
+    let path = manifest_path(dir);
+    let text = std::fs::read_to_string(&path).expect("manifest が読めるはず");
+    // 置換の空振りで偽の合格にならないよう、対象文字列の実在を先に確かめる。
+    assert!(text.contains(from), "manifest に {from} が無い: {text}");
+    std::fs::write(&path, text.replace(from, to)).expect("manifest を書けるはず");
+}
 
 #[cfg(unix)]
 #[test]
-fn save_model_rejects_mean_until_4407_and_creates_nothing() {
-    // kind `mean` の保存は #4407。実装後はこのテストを往復テストへ反転する。
-    let model = Sequential::new().add_mean(1, false).unwrap();
-    let guard = TempDirGuard::new("mean_save_rejected");
-    let dir = guard.path().join("m");
-    let err = save_model(&model, &dir).unwrap_err();
-    match err {
-        ModelIoError::UnsupportedModel { reason } => {
-            assert!(reason.contains("（mean）"), "{reason}");
-        }
-        other => panic!("UnsupportedModel 以外: {other:?}"),
+fn save_model_round_trips_mean_bit_exact() {
+    let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
+        (
+            "mean1",
+            Sequential::new().add_mean(1, false).unwrap(),
+            ramp(&[2, 3, 4], 0.1),
+        ),
+        (
+            "mean2_keep",
+            Sequential::new().add_mean(2, true).unwrap(),
+            ramp(&[2, 3, 4], 0.2),
+        ),
+        ("seq_plain", seq_model(false), ramp(&[3, 4], 0.3)),
+        ("seq_keep", seq_model(true), ramp(&[3, 4], 0.4)),
+    ];
+    for (label, mut model, x) in cases {
+        model.eval();
+        let guard = TempDirGuard::new("mean_save_roundtrip");
+        let dir = guard.path().join("m");
+        save_model(&model, &dir).unwrap_or_else(|e| panic!("{label}: 保存できない: {e:?}"));
+        let text = std::fs::read_to_string(manifest_path(&dir)).unwrap();
+        assert!(text.contains("\"kind\":\"mean\""), "{label}: {text}");
+        assert!(text.contains("\"format_version\":2"), "{label}: {text}");
+        let loaded = load_model(&dir).unwrap_or_else(|e| panic!("{label}: 読めない: {e:?}"));
+        assert_bit_exact(
+            label,
+            &model.predict(&x).unwrap(),
+            &loaded.predict(&x).unwrap(),
+        );
     }
-    assert!(!dir.exists(), "拒否時は dir に何も作らない");
+    let model = Sequential::new().add_mean(1, false).unwrap();
+    let guard = TempDirGuard::new("mean_save_params");
+    let dir = guard.path().join("m");
+    save_model(&model, &dir).unwrap();
+    let text = std::fs::read_to_string(manifest_path(&dir)).unwrap();
+    assert!(text.contains("\"dim\":1"), "{text}");
+    assert!(text.contains("\"keepdim\":false"), "{text}");
 }
+
+/// mean は buffer を持たないため v1 manifest でも受理する（設計 §11・R5）。
+#[cfg(unix)]
+#[test]
+fn load_model_accepts_mean_under_format_version_1() {
+    let mut model = seq_model(false);
+    model.eval();
+    let guard = TempDirGuard::new("mean_save_v1");
+    let dir = guard.path().join("m");
+    save_model(&model, &dir).unwrap();
+    rewrite_manifest(&dir, "\"format_version\":2", "\"format_version\":1");
+    let loaded = load_model(&dir).expect("v1 でも mean は受理されるはず");
+    let x = ramp(&[3, 4], 0.3);
+    assert_bit_exact(
+        "v1",
+        &model.predict(&x).unwrap(),
+        &loaded.predict(&x).unwrap(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tampered_mean_manifest_is_rejected_with_typed_errors() {
+    let save = |name: &str| {
+        let guard = TempDirGuard::new(name);
+        let dir = guard.path().join("m");
+        save_model(&Sequential::new().add_mean(1, false).unwrap(), &dir).unwrap();
+        (guard, dir)
+    };
+    // 意味違反（バッチ軸平均）は add_mean の検査で Autodiff。構築経路と同じ検査を通る。
+    let (_g, dir) = save("mean_tamper_dim0");
+    rewrite_manifest(&dir, "\"dim\":1", "\"dim\":0");
+    assert!(matches!(
+        load_model(&dir),
+        Err(ModelIoError::Autodiff(AutodiffError::InvalidArgument(_)))
+    ));
+    // スキーマ違反（型違い・キー名改変）は Manifest。
+    let (_g, dir) = save("mean_tamper_bool");
+    rewrite_manifest(&dir, "\"keepdim\":false", "\"keepdim\":0");
+    assert!(matches!(
+        load_model(&dir),
+        Err(ModelIoError::Manifest { .. })
+    ));
+    let (_g, dir) = save("mean_tamper_key");
+    rewrite_manifest(&dir, "\"dim\":1", "\"axis\":1");
+    assert!(matches!(
+        load_model(&dir),
+        Err(ModelIoError::Manifest { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn functional_model_with_mean_round_trips_bit_exact() {
+    let mut b = FunctionalBuilder::new();
+    let inp = b.input().unwrap();
+    let block = Sequential::new()
+        .add_mean(1, false)
+        .unwrap()
+        .add_linear(4, 2, 7)
+        .unwrap();
+    let h = b.apply(block, inp).unwrap();
+    let mut model = b.build(&[inp], &[h]).unwrap();
+    model.eval();
+    let guard = TempDirGuard::new("mean_functional_roundtrip");
+    let dir = guard.path().join("m");
+    save_functional_model(&model, &dir).expect("保存できるはず");
+    let loaded = load_functional_model(&dir).expect("復元できるはず");
+    let x = ramp(&[2, 3, 4], 0.1);
+    let want = model.predict(&[&x]).unwrap();
+    let got = loaded.predict(&[&x]).unwrap();
+    assert_bit_exact("functional", &want[0], &got[0]);
+}
+
+// --- Transformer 結合（イシュー #4407） ---
+
+const VOCAB: usize = 10;
+const D_MODEL: usize = 8;
+const SEQ: usize = 5;
+const BATCH: usize = 6;
+const CLASSES: usize = 3;
+
+/// `embedding → transformer_encoder → 系列平均 → linear`（ハンズオンで flatten に頼った構成の置換）。
+fn transformer_mean_pool_model() -> Sequential {
+    Sequential::new()
+        .add_embedding(VOCAB, D_MODEL, None, 1)
+        .unwrap()
+        .add_transformer_encoder(D_MODEL, 2, 16, 2)
+        .unwrap()
+        .add_mean(1, false)
+        .unwrap()
+        .add_linear(D_MODEL, CLASSES, 3)
+        .unwrap()
+}
+
+fn token_ids() -> Tensor<f32> {
+    tensor(
+        (0..BATCH * SEQ)
+            .map(|i| ((i * 7 + 3) % VOCAB) as f32)
+            .collect(),
+        &[BATCH, SEQ],
+    )
+}
+
+#[test]
+fn transformer_mean_pool_model_predicts_pooled_shape() {
+    let model = transformer_mean_pool_model();
+    let y = model.predict(&token_ids()).unwrap();
+    assert_eq!(y.shape(), &[BATCH, CLASSES]);
+}
+
+#[test]
+fn transformer_mean_pool_model_fits_and_gradient_reaches_embedding() {
+    let mut model = transformer_mean_pool_model();
+    model
+        .compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
+        .unwrap();
+    let x = token_ids();
+    let y = ramp(&[BATCH, CLASSES], 0.3);
+    let before = bits(model.trainable_parameters()[0]);
+    let history = model.fit(&x, &y, FitConfig::new(3, 2)).unwrap();
+    assert_eq!(history.loss.len(), 3);
+    assert!(
+        history.loss.iter().all(|l| l.is_finite()),
+        "{:?}",
+        history.loss
+    );
+    // 先頭の embedding weight が動いたなら、勾配が linear → mean → TE を通って届いている。
+    assert_ne!(before, bits(model.trainable_parameters()[0]));
+}
+
+#[cfg(unix)]
+#[test]
+fn trained_transformer_mean_pool_model_saves_loads_and_keeps_training() {
+    let mut model = transformer_mean_pool_model();
+    model
+        .compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
+        .unwrap();
+    let x = token_ids();
+    let y = ramp(&[BATCH, CLASSES], 0.3);
+    model.fit(&x, &y, FitConfig::new(2, 2)).unwrap();
+    model.eval();
+
+    let guard = TempDirGuard::new("mean_transformer_roundtrip");
+    let dir = guard.path().join("m");
+    save_model(&model, &dir).expect("保存できるはず");
+    let text = std::fs::read_to_string(manifest_path(&dir)).unwrap();
+    for kind in ["embedding", "transformer_encoder", "mean", "linear"] {
+        assert!(
+            text.contains(&format!("\"kind\":\"{kind}\"")),
+            "{kind}: {text}"
+        );
+    }
+    let mut loaded = load_model(&dir).expect("読めるはず");
+    assert_bit_exact(
+        "trained vs loaded",
+        &model.predict(&x).unwrap(),
+        &loaded.predict(&x).unwrap(),
+    );
+    // 読込モデルも学習を続けられる。
+    loaded
+        .compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
+        .unwrap();
+    let history = loaded.fit(&x, &y, FitConfig::new(1, 2)).unwrap();
+    assert!(history.loss.iter().all(|l| l.is_finite()));
+}
+
+// --- ONNX（対象外。UnsupportedLayer を固定） ---
 
 #[test]
 fn onnx_export_rejects_mean() {
     let model = Sequential::new().add_mean(1, false).unwrap();
     let err = OnnxModel::from_sequential(&model).unwrap_err();
     assert!(matches!(err, OnnxError::UnsupportedLayer { .. }), "{err:?}");
+    // Linear の後ろでも mean 自体が index 1 で拒否される（先頭が未対応層だと mean の拒否を証明しない）。
+    let model = Sequential::new()
+        .add_linear(4, 3, 1)
+        .unwrap()
+        .add_mean(1, true)
+        .unwrap();
+    let err = OnnxModel::from_sequential(&model).unwrap_err();
+    assert!(
+        matches!(err, OnnxError::UnsupportedLayer { index: 1, .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn onnx_export_rejects_transformer_mean_pool_model_fail_closed() {
+    let model = transformer_mean_pool_model();
+    let err = OnnxModel::from_sequential(&model).unwrap_err();
+    assert!(
+        matches!(err, OnnxError::UnsupportedLayer { index: 0, .. }),
+        "{err:?}"
+    );
 }
