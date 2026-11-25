@@ -458,7 +458,8 @@ fn cpu_adam_chain_with_final_activation_matches_tape_path_bit_exact() {
 }
 
 /// 末尾活性化（ReLU／Sigmoid／Tanh。#4373）つきの CrossEntropy を Adam／AdamW で学習し、loss と更新に使った
-/// 勾配を同一デバイスの Tape 参照と比べる（CPU は bit 一致。`Judge::LossGrad`）。
+/// 勾配を同一デバイスの Tape 参照と比べる。合否は `Judge::LossGrad`（全 step の loss と勾配が REQ-2 統一複合判定に
+/// 収まること）で、bit 一致は合否に使わない（bit 不一致件数は観測として出力される）。
 #[test]
 fn cpu_ce_adam_chain_with_final_activation_matches_tape_path() {
     for decoupled in [false, true] {

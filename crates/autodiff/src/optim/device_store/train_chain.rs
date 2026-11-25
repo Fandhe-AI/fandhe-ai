@@ -1987,6 +1987,8 @@ mod tests {
         /// 活性化部品（Sigmoid／Tanh）の確保版 forward／backward の呼び出し回数（イシュー #4371）。
         act_fwd: AtomicUsize,
         act_bwd: AtomicUsize,
+        /// 活性化 backward の `_into_tracked` 版の呼び出し回数（末尾活性化の能力プローブ・定常の検査用）。
+        act_bwd_into: AtomicUsize,
         sgd: AtomicUsize,
         /// `adam_step_device_tracked` の呼び出し回数（イシュー #4368）。
         adam: AtomicUsize,
@@ -2490,6 +2492,7 @@ mod tests {
             _out: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
+            self.c.act_bwd_into.fetch_add(1, Ordering::SeqCst);
             self.run_into_part(t)
         }
         fn linear_forward_device_into_tracked(
@@ -4606,15 +4609,24 @@ mod tests {
         run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
         // 初回: 末尾の backward は確保版 1 回 + プローブの `_into_tracked`（into_calls に含まれる）。
         assert_eq!(count(&c.act_bwd), 1, "初回は確保版 1 回");
-        let first_into = count(&c.into_calls);
-        assert!(first_into >= 1);
+        assert_eq!(
+            count(&c.act_bwd_into),
+            1,
+            "初回はプローブの `_into_tracked` が 1 回"
+        );
         let (alloc1, into1) = (count(&c.act_bwd), count(&c.into_calls));
+        let act_into1 = count(&c.act_bwd_into);
         run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
         // 定常: 確保版は増えず、`_into_tracked` は末尾 backward の 1 回を含めて呼ばれる。
         assert_eq!(count(&c.act_bwd), alloc1, "確定後は確保版を呼ばない");
         assert!(
             count(&c.into_calls) > into1,
             "確定後は `_into_tracked` で書く"
+        );
+        assert_eq!(
+            count(&c.act_bwd_into) - act_into1,
+            1,
+            "定常は末尾の backward が `_into_tracked` 1 回"
         );
         // 定常の 1 step あたりの `_into_tracked` 呼び出し数は step によらず一定。
         let i2 = count(&c.into_calls);
