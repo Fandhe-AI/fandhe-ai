@@ -54429,18 +54429,31 @@ fn axis_swap_export_violations_4404(
                 ));
             }
         }
-        // `layer_kind_name` 内の `.is_some()` 判定は腕ではないので、`ExportOp::Transpose` を
-        // 作る腕が 1 つでもあれば適合とする。
+        // 検索範囲は `export_parts_from_layers` の関数本体に限る（`layer_kind_name` 内の `.is_some()` 判定や
+        // 別関数に残った同名コードで合格しないため）。その中で `layer.{hook}()` の戻り値を受ける
+        // 分岐本体（直後の最初の波括弧）が `ExportOp::Transpose` を作っていることを要求する。
         let needle = format!("layer.{hook}()");
-        let arms: Vec<usize> = e.match_indices(&needle).map(|(i, _)| i).collect();
-        if arms.is_empty() {
-            v.push(format!("export_nn.rs に `{hook}()` の腕がない"));
-        } else if !arms.iter().any(|&i| {
-            brace_range_after_3844(&e, i).is_some_and(|r| e[r].contains("ExportOp::Transpose"))
-        }) {
-            v.push(format!(
-                "`{hook}()` の腕が `ExportOp::Transpose` を作っていない"
-            ));
+        let fn_body = e
+            .find("fn export_parts_from_layers(")
+            .and_then(|i| brace_range_after_3844(&e, i))
+            .map(|r| &e[r]);
+        match fn_body {
+            None => v.push("export_nn.rs に `export_parts_from_layers` の本体がない".to_string()),
+            Some(fb) => {
+                let arms: Vec<usize> = fb.match_indices(&needle).map(|(i, _)| i).collect();
+                if arms.is_empty() {
+                    v.push(format!(
+                        "`export_parts_from_layers` に `{hook}()` の腕がない"
+                    ));
+                } else if !arms.iter().any(|&i| {
+                    brace_range_after_3844(fb, i)
+                        .is_some_and(|r| fb[r].contains("ExportOp::Transpose"))
+                }) {
+                    v.push(format!(
+                        "`{hook}()` の腕が `ExportOp::Transpose` を作っていない"
+                    ));
+                }
+            }
         }
         for (rel, body) in others {
             if cleaned_source_3844(body).contains(&decl) {
@@ -54504,7 +54517,7 @@ fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
 #[test]
 fn axis_swap_guard_issue_4404_detects_swaps() {
     let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
-    let good_nn = "fn f() { if a { } else if let Some(p) = layer.as_permute() { op: ExportOp::Transpose { perm: Some(v) }, } else if let Some(t) = layer.as_transpose() { op: ExportOp::Transpose { perm: Some(w) }, } }";
+    let good_nn = "fn export_parts_from_layers() { if a { } else if let Some(p) = layer.as_permute() { op: ExportOp::Transpose { perm: Some(v) }, } else if let Some(t) = layer.as_transpose() { op: ExportOp::Transpose { perm: Some(w) }, } }";
     let good_io = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n match s {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n _ => None,\n }\n}\nfn spec_from_kind(k: &str) {\n match k {\n \"permute\" => {\n }\n \"transpose\" => {\n }\n _ => {}\n }\n}\n";
     let none: Vec<(String, String)> = Vec::new();
     let check = |m: &str, n: &str, io: &str| axis_swap_export_violations_4404(m, n, io, &none);
@@ -54519,6 +54532,9 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     // export の腕のすり替え（`perm` 属性の有無は振る舞いテストが検証する）
     let swapped = good_nn.replace("ExportOp::Transpose", "ExportOp::Relu");
     assert!(!check(good_mod, &swapped, good_io).is_empty());
+    // 変換関数の外（別関数）にだけ該当コードがある負例
+    let outside_fn = "fn export_parts_from_layers() { if a { } else if let Some(p) = layer.as_permute() { op: ExportOp::Relu {}, } else if let Some(t) = layer.as_transpose() { op: ExportOp::Relu {}, } }\nfn other() { if let Some(p) = layer.as_permute() { ExportOp::Transpose { perm: None } } if let Some(t) = layer.as_transpose() { ExportOp::Transpose { perm: None } } }";
+    assert!(check(good_mod, outside_fn, good_io).len() >= 2);
     // 保存 kind の欠落
     let no_kind = good_io.replace("\"transpose\" => {", "");
     assert!(!check(good_mod, good_nn, &no_kind).is_empty());

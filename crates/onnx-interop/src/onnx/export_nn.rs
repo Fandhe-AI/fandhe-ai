@@ -430,6 +430,19 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                     index,
                     reason: format!("Softmax の dim {} が i64 の範囲に収まらない", softmax.dim()),
                 })?;
+            // 入力ランクが確定している場合は軸範囲（`dim < rank`）を export 時に検査する
+            // （実行時に必ず軸範囲エラーになるモデルを書き出さない）。
+            if let Some(r) = rank
+                && softmax.dim() >= r
+            {
+                return Err(ExportError::InvalidLayerParameter {
+                    index,
+                    reason: format!(
+                        "Softmax の dim {} が入力ランク {r} の範囲外（0..{r}）",
+                        softmax.dim()
+                    ),
+                });
+            }
             insert_name(out_name.clone())?;
             planned.push(PlannedLayer {
                 nodes: vec![ExportNode {

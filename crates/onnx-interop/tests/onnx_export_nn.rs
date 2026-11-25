@@ -439,3 +439,24 @@ fn axis_swap_layers_reject_unknown_or_inconsistent_rank() {
         "Linear",
     );
 }
+
+#[test]
+fn softmax_axis_out_of_determined_rank_is_rejected() {
+    use fandhe_ai_autodiff::nn::Permute;
+    use fandhe_ai_autodiff::nn::activation::Softmax;
+    // permute 後のランクは 3。softmax(3) は軸範囲外のため export 時に拒否する。
+    let bad: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+        Box::new(Softmax::new(3)),
+    ];
+    match export_nn::graph_from_layers(&bad) {
+        Err(ExportError::InvalidLayerParameter { index, .. }) => assert_eq!(index, 1),
+        other => panic!("InvalidLayerParameter を期待: {:?}", other.map(|_| ())),
+    }
+    // 範囲内（softmax(2)）は従来どおり成功する。
+    let ok: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+        Box::new(Softmax::new(2)),
+    ];
+    assert!(export_nn::graph_from_layers(&ok).is_ok());
+}
