@@ -1918,7 +1918,7 @@ fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
 /// もので、2 step 目以降は前 step までのパラメータ差を含む（同期しない）。構成・入力・許容誤差は選び直さない。
 /// 条件（決定 11 の 5）: loss・勾配のどちらかが REQ-2 を外れたら止めて所有者へ戻す。Metal は #4445 の実測が
 /// 更新後のパラメータ込みの旧判定のため、loss と勾配だけの全構成の実測は本変更の実行で初めて得る。
-/// CUDA は未実測。構成は決定記録 #4369 節の 3 層（784-128-64-10）と epoch ごとの学習率変更を含む。
+/// CUDA は RTX 3060 で実測済み（2026-11-25。GB10 は未実測）。構成は決定記録 #4369 節の 3 層（784-128-64-10）と epoch ごとの学習率変更を含む。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {
     let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
@@ -1976,7 +1976,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "CUDA 実機依存（未実測。判定は loss と勾配の REQ-2、パラメータは観測。決定記録 §13 追加の決定 11）。CI では実行しない"]
+    #[ignore = "CUDA 実機依存（RTX 3060 で実測済み・2026-11-25、GB10 は未実測。判定は loss と勾配の REQ-2、パラメータは観測。決定記録 §13 追加の決定 11）。CI では実行しない"]
     fn cuda_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Cuda(0));
