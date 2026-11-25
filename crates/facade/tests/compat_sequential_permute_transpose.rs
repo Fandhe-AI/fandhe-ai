@@ -632,6 +632,43 @@ fn onnx_export_round_trips_permute_and_transpose_bit_exact() {
     }
 }
 
+/// #4404（PR レビュー指摘）: `add_permute`／`add_transpose` の export が ONNX `Transpose` ノードへ
+/// `perm` 属性を必ず書くこと（属性省略は ONNX で全軸反転を意味し、順列が変わる）を、書き出した
+/// バイト列の復号結果で直接検証する。ソース表記（`perm: None` 等）に依存しない振る舞いの検査で、
+/// `api_surface.rs` の軸入れ替えガードの文字列検査を置き換える。
+#[test]
+fn onnx_export_writes_explicit_perm_attribute() {
+    let perm_attrs = |model: &Sequential| -> Vec<Vec<i64>> {
+        let bytes = OnnxModel::from_sequential(model)
+            .expect("export できるはず")
+            .to_bytes(&OnnxExportOptions::default())
+            .unwrap();
+        let proto = fandhe_ai_onnx_interop::onnx::proto::decode_model(&bytes).unwrap();
+        proto
+            .graph
+            .expect("graph があるはず")
+            .node
+            .iter()
+            .filter(|n| n.op_type == "Transpose")
+            .map(|n| {
+                n.attribute
+                    .iter()
+                    .find(|a| a.name == "perm")
+                    .map(|a| a.ints.clone())
+                    .expect("Transpose ノードに perm 属性が書かれるはず")
+            })
+            .collect()
+    };
+    let p = Sequential::new().add_permute(vec![0, 3, 1, 2]).unwrap();
+    assert_eq!(perm_attrs(&p), vec![vec![0, 3, 1, 2]]);
+    let t = Sequential::new()
+        .add_permute(vec![0, 3, 1, 2])
+        .unwrap()
+        .add_transpose(2, 3)
+        .unwrap();
+    assert_eq!(perm_attrs(&t), vec![vec![0, 3, 1, 2], vec![0, 1, 3, 2]]);
+}
+
 /// #4404: Conv2d（ランク 4 を確定）→ transpose。Conv2d を含むので REQ-2 統一複合判定で比べる。
 #[test]
 fn onnx_export_conv2d_then_transpose_matches_predict_within_req2() {

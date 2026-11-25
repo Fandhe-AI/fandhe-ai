@@ -54448,12 +54448,10 @@ fn axis_swap_export_violations_4404(
             }
         }
     }
-    if e.split_whitespace()
-        .collect::<String>()
-        .contains("perm:None")
-    {
-        v.push("export_nn.rs がランク依存の `perm: None` を出力している".to_string());
-    }
+    // `perm` 属性が書かれること（`perm: None` は ONNX で全軸反転を意味する）は、表記に依存する
+    // 文字列検査ではなく、生成ノードの `perm` 属性を直接検証する振る舞いテストが担う
+    // （`compat_sequential_permute_transpose.rs::onnx_export_writes_explicit_perm_attribute`・
+    // `onnx-interop/tests/onnx_export_nn.rs::transpose_perm_of`）。
     // 保存側。コメントを除き、文字列・char リテラルをトークンとして読み飛ばした正規化ソースで
     // 波括弧の対応付けと腕の検出を行う（kind 名だけの単純なリテラルは保持し、それ以外は不透明化する。
     // raw string 内の疑似コードや対応しない波括弧に惑わされないため）。
@@ -54518,11 +54516,9 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     assert!(!check(&no_default, good_nn, good_io).is_empty());
     let moved = good_mod.replace("impl Module for Permute {", "impl Module for Tmp {");
     assert!(!check(&moved, good_nn, good_io).is_empty());
-    // export の腕のすり替え・`perm: None`
+    // export の腕のすり替え（`perm` 属性の有無は振る舞いテストが検証する）
     let swapped = good_nn.replace("ExportOp::Transpose", "ExportOp::Relu");
     assert!(!check(good_mod, &swapped, good_io).is_empty());
-    let none_perm = good_nn.replace("perm: Some(v)", "perm: None");
-    assert!(!check(good_mod, &none_perm, good_io).is_empty());
     // 保存 kind の欠落
     let no_kind = good_io.replace("\"transpose\" => {", "");
     assert!(!check(good_mod, good_nn, &no_kind).is_empty());

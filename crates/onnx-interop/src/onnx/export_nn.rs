@@ -136,7 +136,8 @@
 //! ビットを保つが、モデル全体の bit 一致は下記 `Relu` の前提に従う。`Permute → Relu` のように GEMM を含まない構成でも
 //! ReLU 入力の NaN・符号付きゼロの条件は変わらない）（CPU `Relu` は `x.max(0.0)`・
 //! `interp::ops::relu` は `nan_propagating_max` を使い、±0.0 同士の
-//! `max` は符号ビットが実装依存になりうるため、GEMM 出力に厳密な
+//! `max` は符号ビットが実装依存になりうるため、ReLU 入力
+//! （`Linear` の GEMM 出力・`Permute`／`Transpose` を経た値）に NaN・厳密な
 //! `±0.0` が現れない入力を前提とする）。Softmax・LayerNorm・
 //! GELU・Conv2d を含むモデルは結合順序・実装経路が異なる
 //! （`.claude/rules/coding-rust.md` FMA 契約）ため REQ-2 統一複合判定
