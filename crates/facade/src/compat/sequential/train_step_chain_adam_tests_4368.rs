@@ -397,6 +397,65 @@ fn cpu_adam_chain_matches_tape_path_bit_exact_three_layers() {
     }
 }
 
+/// 末尾活性化（ReLU／Sigmoid／Tanh。#4373）つきのモデルを Adam／AdamW で複数 step 学習し、同一デバイスの
+/// Tape 参照と bit 一致することを確かめる（内部入口のみ。公開入口は末尾活性化を拒否する）。
+#[test]
+fn cpu_adam_chain_with_final_activation_matches_tape_path_bit_exact() {
+    for decoupled in [false, true] {
+        for kind in 0..3 {
+            let dims = [24usize, 16, 6];
+            let base = build_mlp(&dims);
+            let (model, last_act) = match kind {
+                0 => (base.add_relu(), Activation::Relu),
+                1 => (base.add_sigmoid(), Activation::Sigmoid),
+                _ => (base.add_tanh(), Activation::Tanh),
+            };
+            let (batch, opts) = (8usize, constant_lr(decoupled, 1e-2, 1e-2, 3));
+            let x = host_tensor(21, &[batch, dims[0]]);
+            let y = host_tensor(22, &[batch, dims[2]]);
+            let tape = crate::tape_for(Device::Cpu).unwrap();
+            let mut store_a = model.init_device_param_store(&tape).unwrap();
+            let mut store_b = model.init_device_param_store(&tape).unwrap();
+            let x_res = tape.upload_resident(&store_a, &x).unwrap();
+            let y_res = tape.upload_resident(&store_a, &y).unwrap();
+            for (step, opt) in opts.iter().enumerate() {
+                // `build_device_chain_steps` は末尾活性化を扱わない（predict 系と共用）ため steps を直接組む。
+                let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
+                let acts = [Activation::Relu, last_act];
+                let steps: Vec<_> = acts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                    .collect();
+                let handle = train_step_device_chain_with_optimizer(
+                    &mut store_a,
+                    &tape.0,
+                    &x_res.0,
+                    &y_res.0,
+                    &steps,
+                    opt,
+                    ResidentChainLoss::Mse,
+                )
+                .unwrap();
+                drop(steps);
+                drop(leaves);
+                let la = store_a.read_train_step_loss(&tape.0, &handle).unwrap();
+                let lb = tape_step(Device::Cpu, &model, &mut store_b, &x, &y, opt);
+                assert_eq!(la.to_bits(), lb.to_bits(), "kind {kind} step {step} loss");
+                let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
+                let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
+                for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
+                    assert_bits_or_nan_class(
+                        &bits(a),
+                        &bits(b),
+                        &format!("decoupled {decoupled} kind {kind} step {step} param {i}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// batch 1・端数形状。
 #[test]
 fn cpu_adam_chain_matches_tape_path_bit_exact_odd_shapes() {

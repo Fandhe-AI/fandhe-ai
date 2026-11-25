@@ -136,7 +136,7 @@ pub fn validate_train_step_device_chain_with_optimizer<'t>(
         loss_kind: loss.into(),
         optimizer_entry: true,
     };
-    store.validate_train_step_device_chain_with(tape, x, y, steps, mode)
+    store.validate_train_step_device_chain_with(tape, x, y, steps, mode, true)
 }
 
 fn invalid(who: &str, msg: &str) -> AutodiffError {

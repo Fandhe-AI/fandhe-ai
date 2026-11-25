@@ -4804,21 +4804,11 @@ impl Sequential {
             ))));
         };
         // 第 1 段（範囲外）: チェーンの事前検証（副作用なし。ここのエラーはそのまま返す）。
+        // モデル末尾の活性化は、内部チェーンがイシュー #4373 で許す一方、公開入口の範囲は不変
+        // （決定記録 §5・§14。追加のみ）。この事前検証が従来と同じ検査位置（層ループ内）で型付き
+        // `Unsupported` として拒否するため、入出力形状・未消費 forward 等のエラーの優先順位を保つ
+        // （store 不変・チェーン未到達・Tape 経路へも落とさない）。
         store.validate_train_step_device_chain(&tape.0, &x.0, &y.0, &steps, config)?;
-        // 第 1 段（範囲外）: モデル末尾の活性化。内部チェーンはイシュー #4373 で末尾活性化を許すが、
-        // 公開入口の範囲は不変（決定記録 §5・§14。追加のみ）なので、従来どおり型付きエラーで拒否する
-        // （store 不変・チェーン未到達・Tape 経路へも落とさない）。事前検証（未消費 forward・入力 store ID・
-        // SGD 設定）のエラーを隠さないよう、必ずその後で判定する。`build_device_chain_steps` は predict
-        // 系と共用のため変更せず、ここで止める。
-        if steps
-            .last()
-            .is_some_and(|(_, _, act)| *act != Activation::None)
-        {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-                "{CTX}: 最終層に活性化（ReLU 等）を置いた Sequential は範囲外\
-                 （決定記録 §5・§14。内部チェーンの末尾活性化はイシュー #4373）"
-            ))));
-        }
         match run_chain(store, &tape.0, &x.0, &y.0, &steps, config) {
             Ok(loss) => Ok(ResidentLoss(loss, std::marker::PhantomData)),
             // 第 2 段: バックエンドが部品を持たない。最初の書き込み前の `Unsupported` は store を

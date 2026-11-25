@@ -413,7 +413,7 @@ fn public_entry_still_rejects_final_activation() {
     }
 }
 
-/// 末尾活性化の拒否は事前検証（未消費 forward など）より後に判定する。未消費 forward が残る状態で
+/// 末尾活性化の拒否は未消費 forward の検査より後に判定する。未消費 forward が残る状態で
 /// 末尾活性化のモデルを渡しても、従来どおり `PendingForwardUnconsumed` が返る（エラー優先順位の固定）。
 #[test]
 fn final_activation_guard_does_not_mask_pending_forward() {
@@ -438,6 +438,28 @@ fn final_activation_guard_does_not_mask_pending_forward() {
         "未消費 forward が末尾活性化の拒否に隠れてはならない: {:?}",
         r.err()
     );
+}
+
+/// 幅の合わない `y` と末尾 ReLU が同居しても、従来どおり `Unsupported`（末尾活性化の拒否が形状検査より
+/// 先。エラーの優先順位の固定）。`ShapeMismatch` に後退してはならない。
+#[test]
+fn final_activation_rejection_precedes_y_shape_mismatch() {
+    for last in [Relu, Sigmoid, Tanh] {
+        let model = build_model(&[4, 6, 3], &[Relu, last]);
+        let tape = crate::tape_for(Device::Cpu).unwrap();
+        let mut store = model.init_device_param_store(&tape).unwrap();
+        let x = Tensor::new(xorshift_fill(61, 5 * 4), &[5, 4]).unwrap();
+        // 最終層の幅は 3 だが y は 2 列。
+        let y = Tensor::new(xorshift_fill(62, 5 * 2), &[5, 2]).unwrap();
+        let x_res = tape.upload_resident(&store, &x).unwrap();
+        let y_res = tape.upload_resident(&store, &y).unwrap();
+        let r = model.train_step_resident(&mut store, &x_res, &y_res, &SgdConfig::new(0.05));
+        assert!(
+            matches!(r, Err(AutodiffError::Backend(BackendError::Unsupported(_)))),
+            "{last:?}: Unsupported のはず: {:?}",
+            r.err()
+        );
+    }
 }
 
 #[cfg(unix)]
