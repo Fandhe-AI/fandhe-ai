@@ -114,6 +114,21 @@ pub(crate) struct CudaBufferHandle {
     pub(crate) ordinal: usize,
 }
 
+#[cfg(test)]
+impl CudaBufferHandle {
+    /// 正規の空ハンドル（`storage: None`・0 バイト計上）を driver に触れず作るテスト専用の構築子
+    /// （`alloc_zeroed_inner` の `numel == 0` 分岐と同じ構造。`ops.rs` のテストが使う）。
+    pub(crate) fn empty_for_test(ordinal: usize) -> Self {
+        use fandhe_ai_tensor_core::memory_stats::{AllocationTracker, TrackedAllocation};
+        Self {
+            storage: None,
+            _alloc: TrackedAllocation::new(Arc::new(AllocationTracker::new()), 0),
+            generation: 0,
+            ordinal,
+        }
+    }
+}
+
 impl BufferHandle for CudaBufferHandle {
     fn as_any(&self) -> &dyn Any {
         self
