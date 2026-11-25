@@ -420,6 +420,9 @@ impl ChainScratch {
 }
 
 /// 層の活性化 `act`（Sigmoid／Tanh／ReLU）の backward 部品を 1 回呼ぶ（末尾・中間層共通。#4373）。
+/// 呼ぶのは 1 回だが、`produce_part` の初回の能力プローブ（未確定の部品で確保版の成功後に `_into_tracked`
+/// を 1 回試し、同じ結果を再計算する）は別に走る。`_into_tracked` 対応のバックエンドでは初回 step だけ
+/// 実呼び出しが確保版 1 + `_into_tracked` 1 になり、確定後の step は再利用バッファへの `_into_tracked` 1 回になる。
 /// 部品の選択（Sigmoid／Tanh は `activation_backward_*`、ReLU は `relu_backward_mask_*`）と、
 /// `_into_tracked`（再利用）／確保版の呼び分けをここへ集約する。`g_layout` は勾配 `g` の格納
 /// （末尾は dPred の `RowMajor`、中間層は d_input の `Transposed`）、`v` は層の forward 出力。
@@ -4589,6 +4592,37 @@ mod tests {
             (0, 3, 3)
         );
         assert_eq!(store.step_count, 1);
+    }
+
+    /// `_into_tracked` 対応のバックエンドでは、末尾の backward 部品は初回だけ確保版の成功後に能力プローブとして
+    /// `_into_tracked` をもう 1 回呼び（同じ結果の再計算）、確定後の step は再利用バッファへの `_into_tracked`
+    /// 1 回だけになる（確保版は呼ばれない）。
+    #[test]
+    fn final_activation_backward_probe_counts_first_step_and_steady_state() {
+        // 末尾 Sigmoid・全層 Sigmoid／Tanh／Sigmoid ではなく、末尾だけが活性化部品の FINAL_SIGMOID（中間は ReLU マスク）で
+        // act_bwd（確保版）と into_calls（`_into_tracked` の全部品合計）の増分を見る。
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
+        // 初回: 末尾の backward は確保版 1 回 + プローブの `_into_tracked`（into_calls に含まれる）。
+        assert_eq!(count(&c.act_bwd), 1, "初回は確保版 1 回");
+        let first_into = count(&c.into_calls);
+        assert!(first_into >= 1);
+        let (alloc1, into1) = (count(&c.act_bwd), count(&c.into_calls));
+        run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
+        // 定常: 確保版は増えず、`_into_tracked` は末尾 backward の 1 回を含めて呼ばれる。
+        assert_eq!(count(&c.act_bwd), alloc1, "確定後は確保版を呼ばない");
+        assert!(
+            count(&c.into_calls) > into1,
+            "確定後は `_into_tracked` で書く"
+        );
+        // 定常の 1 step あたりの `_into_tracked` 呼び出し数は step によらず一定。
+        let i2 = count(&c.into_calls);
+        run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
+        let i3 = count(&c.into_calls);
+        run_with(&tape, &mut store, &mx, &my, &FINAL_SIGMOID, &cfg(0.0)).unwrap();
+        assert_eq!(i3 - i2, count(&c.into_calls) - i3);
+        assert_eq!(count(&c.act_bwd), alloc1);
     }
 
     /// 末尾の段は最初の dW 書き込みより前なので、部品の `Unsupported` は書き込み前の `Unsupported` の

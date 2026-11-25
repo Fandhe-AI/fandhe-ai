@@ -457,6 +457,25 @@ fn cpu_adam_chain_with_final_activation_matches_tape_path_bit_exact() {
     }
 }
 
+/// 末尾活性化（ReLU／Sigmoid／Tanh。#4373）つきの CrossEntropy を Adam／AdamW で学習し、loss と更新に使った
+/// 勾配を同一デバイスの Tape 参照と比べる（CPU は bit 一致。`Judge::LossGrad`）。
+#[test]
+fn cpu_ce_adam_chain_with_final_activation_matches_tape_path() {
+    for decoupled in [false, true] {
+        for last in [Activation::Relu, Activation::Sigmoid, Activation::Tanh] {
+            let opts = constant_lr(decoupled, 1e-2, 1e-2, 3);
+            compare_ce_chain_with_tape_final(
+                Device::Cpu,
+                Judge::LossGrad,
+                &[24, 16, 5],
+                8,
+                &opts,
+                Some(last),
+            );
+        }
+    }
+}
+
 /// batch 1・端数形状。
 #[test]
 fn cpu_adam_chain_matches_tape_path_bit_exact_odd_shapes() {
@@ -1198,6 +1217,19 @@ pub(super) fn compare_ce_chain_with_tape(
     batch: usize,
     opts: &[ResidentChainOptimizer],
 ) {
+    compare_ce_chain_with_tape_final(device, judge, dims, batch, opts, None);
+}
+
+/// [`compare_ce_chain_with_tape`] の本体。`final_act` が `Some` なら最終層の後に末尾活性化（#4373）を足し、
+/// チェーンの steps は `build_device_chain_steps`（末尾活性化を扱わない）ではなく明示した列で組む。
+pub(super) fn compare_ce_chain_with_tape_final(
+    device: Device,
+    judge: Judge,
+    dims: &[usize],
+    batch: usize,
+    opts: &[ResidentChainOptimizer],
+    final_act: Option<Activation>,
+) {
     let lg_mode = judge == Judge::LossGrad;
     assert!(
         !lg_mode
@@ -1209,7 +1241,13 @@ pub(super) fn compare_ce_chain_with_tape(
     );
     let mut tally = Req2Tally::default();
     let mut lg = LossGradTally::default();
-    let model = build_mlp(dims);
+    let model = match final_act {
+        None => build_mlp(dims),
+        Some(Activation::Relu) => build_mlp(dims).add_relu(),
+        Some(Activation::Sigmoid) => build_mlp(dims).add_sigmoid(),
+        Some(Activation::Tanh) => build_mlp(dims).add_tanh(),
+        Some(other) => panic!("unsupported final activation {other:?}"),
+    };
     let classes = *dims.last().unwrap();
     let x = host_tensor(31, &[batch, dims[0]]);
     let targets = ce_targets(32, batch, classes);
@@ -1220,7 +1258,18 @@ pub(super) fn compare_ce_chain_with_tape(
     let y_res = upload_class_targets(&store_a, &tape.0, &targets, classes, batch).unwrap();
     for (step, opt) in opts.iter().enumerate() {
         let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
-        let chain_steps = model.build_device_chain_steps(&leaves).unwrap();
+        let chain_steps: Vec<_> = match final_act {
+            None => model.build_device_chain_steps(&leaves).unwrap(),
+            Some(last) => {
+                let n = dims.len() - 1;
+                (0..n)
+                    .map(|i| {
+                        let act = if i + 1 == n { last } else { Activation::Relu };
+                        (&leaves[2 * i], Some(&leaves[2 * i + 1]), act)
+                    })
+                    .collect()
+            }
+        };
         let handle = train_step_device_chain_with_optimizer(
             &mut store_a,
             &tape.0,
