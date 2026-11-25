@@ -12,6 +12,17 @@
 //! - 同一デバイスの Tape 参照（`step_device_param_store_adam`／`_adamw`）とは **bit 一致**を
 //!   まず求める（NaN のみクラス一致）。外れた場合は入力や許容誤差を選び直さず、統一複合判定へ
 //!   切り替えた結果を記録し、それも外れたら実装を止めて所有者へ戻す。
+//! - **例外（CE × Adam／AdamW の実機テストだけ。所有者承認 2026-11-24・決定記録 §13 追加の決定 11。
+//!   イシュー #4367）**: 合否は**全 step の loss と勾配**の REQ-2 統一複合判定（[`Judge::LossGrad`]。
+//!   式・定数・非有限は fail は `Judge::Req2` と同じ）で決め、**更新後のパラメータは合否に使わず**
+//!   観測として全件を集計して出力する（bit 不一致件数・最大の絶対誤差・相対誤差・REQ-2 外れ件数）。
+//!   MSE × Adam／AdamW は `Judge::Bits` のまま、SGD × CE も変えない（`Judge::LossGrad` は
+//!   MSE の比較関数と SGD を受け付けない）。
+//! - **LossGrad の比較の定義**: 各 step で、チェーン側は `read_train_chain_grads`（optimizer 段が
+//!   読んだ勾配ワークスペースそのもの）、Tape 側は `param_grads_to_host`（`step_device_param_store_adam`
+//!   系へ渡す `Gradients` と同じもの）で、**その step で各経路が実際に更新に使った勾配**を読んで比べる。
+//!   2 step 目以降は両経路のパラメータが既に少し違うため、勾配の差には前 step までのパラメータ差が
+//!   含まれる（step ごとのパラメータ同期はしない。step 数・構成・入力・lr も選び直さない）。
 //! - ホスト `optim::Adam`／`AdamW` による学習との比較は REQ-2 統一複合判定
 //!   （`composite_close_f32`。tolerance は変更しない）。
 //! - 比較関数は `Device` を引数に取る。CUDA／Metal／ROCm の実機比較は #4369 がこの関数を
@@ -22,7 +33,7 @@ use fandhe_ai_autodiff::nn::loss::Reduction;
 use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig, AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, ResidentChainOptimizer, export_adam_state, import_adam_state,
-    train_step_device_chain_with_optimizer, upload_class_targets,
+    read_train_chain_grads, train_step_device_chain_with_optimizer, upload_class_targets,
     validate_train_step_device_chain_with_optimizer,
 };
 use fandhe_ai_tensor_core::Device;
@@ -48,11 +59,20 @@ fn assert_bits_or_nan_class(actual: &[u32], expected: &[u32], what: &str) {
 /// - `Req2`: REQ-2 統一複合判定（`composite_close_f32`。非有限値は不合格。tolerance は変えない）。
 ///   Tape 側の CrossEntropy がホスト計算の経路など、bit 一致が保証されない組み合わせ向け。
 ///   bit 不一致件数・最大の絶対誤差・相対誤差は**判定より先に**出力する。
+/// - `LossGrad`: CE × Adam／AdamW の実機テスト専用（決定記録 §13 追加の決定 11）。合否は全 step の
+///   loss と勾配の REQ-2 統一複合判定で決め、更新後のパラメータは観測として集計・出力するだけで
+///   合否に使わない（[`LossGradTally`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Judge {
     Bits,
     Req2,
+    LossGrad,
 }
+
+/// 実機の MSE × Adam／AdamW の判定（bit 一致のまま。変更しない）。
+pub(super) const MSE_ADAM_DEVICE_JUDGE: Judge = Judge::Bits;
+/// 実機の CE × Adam／AdamW の判定（所有者承認 2026-11-24。loss と勾配の REQ-2、パラメータは観測）。
+pub(super) const CE_ADAM_DEVICE_JUDGE: Judge = Judge::LossGrad;
 
 /// `Judge::Req2` の集計（比較した要素数・bit 不一致数・最大誤差・判定外れの最初の例）。
 #[derive(Default, Debug)]
@@ -70,7 +90,7 @@ pub(super) struct Req2Tally {
 }
 
 impl Req2Tally {
-    fn add(&mut self, actual: &[f32], expected: &[f32], what: &str) {
+    pub(super) fn add(&mut self, actual: &[f32], expected: &[f32], what: &str) {
         assert_eq!(actual.len(), expected.len(), "{what}: len");
         for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
             self.compared += 1;
@@ -99,11 +119,27 @@ impl Req2Tally {
         }
     }
 
-    /// bit 一致と REQ-2 の両方の結果を**判定より先に**出力してから、`judge` で合否を決める
-    /// （`Bits` は bit 不一致 0 が合格、`Req2` は統一複合判定の外れ 0 が合格）。
-    fn finish(&self, label: &str, judge: Judge) {
+    /// 別の集計を足し込む（構成別の集計から全体の集計を作る。イシュー #4365 の Metal SGD × CE テスト）。
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge(&mut self, o: &Req2Tally) {
+        self.compared += o.compared;
+        self.bit_mismatch += o.bit_mismatch;
+        self.max_abs = self.max_abs.max(o.max_abs);
+        self.max_rel = self.max_rel.max(o.max_rel);
+        self.fails += o.fails;
+        self.nonfinite_mismatch += o.nonfinite_mismatch;
+        if self.first_fail.is_none() {
+            self.first_fail.clone_from(&o.first_fail);
+        }
+        if self.first_bit_mismatch.is_none() {
+            self.first_bit_mismatch.clone_from(&o.first_bit_mismatch);
+        }
+    }
+
+    /// 集計を 1 行で出力する（合否は決めない。`what` は「何の集計か」の見出し）。
+    pub(super) fn report(&self, label: &str, what: &str) {
         println!(
-            "{label}: judge={judge:?} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} nonfinite_mismatch={} req2_fails={}",
+            "{label}: {what} compared={} bit_mismatch={} max_abs={:e} max_rel={:e} nonfinite_mismatch={} req2_fails={}",
             self.compared,
             self.bit_mismatch,
             self.max_abs,
@@ -111,7 +147,15 @@ impl Req2Tally {
             self.nonfinite_mismatch,
             self.fails
         );
+    }
+
+    /// bit 一致と REQ-2 の両方の結果を**判定より先に**出力してから、`judge` で合否を決める
+    /// （`Bits` は bit 不一致 0 が合格、`Req2` は統一複合判定の外れ 0 が合格）。`LossGrad` は
+    /// 3 本の集計を持つ [`LossGradTally::finish`] の専用で、ここへ渡すのは誤用（panic）。
+    fn finish(&self, label: &str, judge: Judge) {
+        self.report(label, &format!("judge={judge:?}"));
         match judge {
+            Judge::LossGrad => panic!("{label}: Judge::LossGrad は LossGradTally::finish 専用"),
             Judge::Bits => assert_eq!(
                 self.bit_mismatch, 0,
                 "{label}: bit 不一致 {:?}",
@@ -119,6 +163,36 @@ impl Req2Tally {
             ),
             Judge::Req2 => assert_eq!(self.fails, 0, "{label}: REQ-2 外れ {:?}", self.first_fail),
         }
+    }
+}
+
+/// `Judge::LossGrad` の集計（決定記録 §13 追加の決定 11）。loss と勾配が**合否に使う**集計、パラメータは
+/// **観測だけ**の集計で、`finish` は 3 本すべてを出力してから loss と勾配の REQ-2 外れだけで合否を決める。
+#[derive(Default, Debug)]
+pub(super) struct LossGradTally {
+    pub(super) loss: Req2Tally,
+    pub(super) grad: Req2Tally,
+    pub(super) params: Req2Tally,
+}
+
+impl LossGradTally {
+    /// 3 本の集計を**判定より先にすべて出力**し、loss と勾配の外れ（非有限を含む）が 1 件でもあれば
+    /// panic する。パラメータの外れは件数を出力するだけで合否に影響しない。
+    pub(super) fn finish(&self, label: &str) {
+        self.loss.report(label, "[judged] loss");
+        self.grad.report(label, "[judged] grad");
+        self.params.report(label, "[observed, not judged] params");
+        if let Some(first) = &self.params.first_fail {
+            println!("{label}: [observed] params first REQ-2 miss: {first}");
+        }
+        assert!(
+            self.loss.fails == 0 && self.grad.fails == 0,
+            "{label}: REQ-2 外れ loss={} grad={} (loss {:?} / grad {:?})",
+            self.loss.fails,
+            self.grad.fails,
+            self.loss.first_fail,
+            self.grad.first_fail
+        );
     }
 }
 
@@ -241,6 +315,11 @@ pub(super) fn compare_chain_with_tape_adam(
     batch: usize,
     opts: &[ResidentChainOptimizer],
 ) {
+    assert_ne!(
+        judge,
+        Judge::LossGrad,
+        "Judge::LossGrad は CE × Adam／AdamW 専用（MSE は bit 一致のまま）"
+    );
     let mut tally = Req2Tally::default();
     let model = build_mlp(dims);
     let x = host_tensor(11, &[batch, dims[0]]);
@@ -1047,6 +1126,11 @@ fn ce_targets(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
 /// 新入口（損失 `CrossEntropyMean`）のチェーンと、同一デバイス（`device`）の Tape 参照
 /// （`cross_entropy_loss` → `step_device_param_store_adam`／`_adamw`／SGD）
 /// を `judge` で比べる。実機テスト（#4369）が再利用する。
+///
+/// `Judge::LossGrad`（Adam／AdamW 専用。SGD を含む `opts` は panic）では、各 step で両経路が**その step
+/// で実際に更新に使った勾配**（チェーンは勾配ワークスペース、Tape は `step_device_param_store_adam` 系へ
+/// 渡す `Gradients`）も読み戻して比べる。比べる勾配は 2 step 目以降、前 step までのパラメータ差を含む
+/// （パラメータは同期しない）。合否は loss と勾配で決め、更新後のパラメータは観測の集計だけ。
 pub(super) fn compare_ce_chain_with_tape(
     device: Device,
     judge: Judge,
@@ -1054,7 +1138,17 @@ pub(super) fn compare_ce_chain_with_tape(
     batch: usize,
     opts: &[ResidentChainOptimizer],
 ) {
+    let lg_mode = judge == Judge::LossGrad;
+    assert!(
+        !lg_mode
+            || opts.iter().all(|o| matches!(
+                o,
+                ResidentChainOptimizer::Adam(_) | ResidentChainOptimizer::AdamW(_)
+            )),
+        "Judge::LossGrad は Adam／AdamW 専用（SGD × CE は判定を変えない）"
+    );
     let mut tally = Req2Tally::default();
+    let mut lg = LossGradTally::default();
     let model = build_mlp(dims);
     let classes = *dims.last().unwrap();
     let x = host_tensor(31, &[batch, dims[0]]);
@@ -1080,6 +1174,16 @@ pub(super) fn compare_ce_chain_with_tape(
         drop(chain_steps);
         drop(leaves);
         let loss_a = store_a.read_train_step_loss(&tape.0, &handle).unwrap();
+        // LossGrad: optimizer 段が読んだ勾配ワークスペースを、この step の更新直後に読み戻す。
+        let grads_a = if lg_mode {
+            Some(
+                read_train_chain_grads(&store_a, &tape.0)
+                    .unwrap()
+                    .expect("チェーンを 1 step 走らせた直後は勾配ワークスペースがある"),
+            )
+        } else {
+            None
+        };
 
         let tape_b = crate::tape_for(device).unwrap();
         let xv = tape_b.var_no_grad(&x);
@@ -1089,6 +1193,12 @@ pub(super) fn compare_ce_chain_with_tape(
             .unwrap();
         let loss_b = loss.to_tensor().get(&[]).unwrap();
         let grads = tape_b.backward_device_param_store(&loss, &store_b).unwrap();
+        // LossGrad: 更新に渡す `Gradients` と同じ勾配を、更新の前に読み戻す（呼び出し窓は更新前）。
+        let grads_b = if lg_mode {
+            Some(tape_b.param_grads_to_host(&store_b, &grads).unwrap())
+        } else {
+            None
+        };
         match opt {
             ResidentChainOptimizer::Adam(c) => {
                 tape_b.step_device_param_store_adam(&mut store_b, &grads, c)
@@ -1104,27 +1214,41 @@ pub(super) fn compare_ce_chain_with_tape(
         .unwrap();
         judge_slices(
             judge,
-            &mut tally,
+            if lg_mode { &mut lg.loss } else { &mut tally },
             &[loss_a],
             &[loss_b],
             &format!("CE {dims:?} step {step} loss"),
         );
+        if let (Some(ga), Some(gb)) = (&grads_a, &grads_b) {
+            assert_eq!(ga.len(), gb.len(), "勾配の slot 数");
+            for (i, (a, b)) in ga.iter().zip(gb).enumerate() {
+                judge_slices(
+                    judge,
+                    &mut lg.grad,
+                    &flat(a),
+                    &flat(b),
+                    &format!("CE {dims:?} step {step} grad {i}"),
+                );
+            }
+        }
         let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
         let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
         for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
             judge_slices(
                 judge,
-                &mut tally,
+                if lg_mode { &mut lg.params } else { &mut tally },
                 &flat(a),
                 &flat(b),
                 &format!("CE {dims:?} step {step} param {i}"),
             );
         }
     }
-    tally.finish(
-        &format!("CE {device:?} {dims:?} batch {batch} {}", opts_label(opts)),
-        judge,
-    );
+    let label = format!("CE {device:?} {dims:?} batch {batch} {}", opts_label(opts));
+    if lg_mode {
+        lg.finish(&label);
+    } else {
+        tally.finish(&label, judge);
+    }
 }
 
 #[test]
@@ -1572,6 +1696,133 @@ fn req2_tally_finish_panics_after_printing_when_a_value_is_out() {
     t.finish("self-test out", Judge::Req2);
 }
 
+/// loss と勾配の外れ・NaN・inf は `LossGrad` を落とし、パラメータだけの外れは落とさず観測に数える
+/// （緩和が CE × Adam／AdamW の loss・勾配以外に及ばないことの固定）。
+#[test]
+fn loss_grad_tally_judges_loss_and_grad_but_only_observes_params() {
+    fn tally(loss: (f32, f32), grad: (f32, f32), param: (f32, f32)) -> LossGradTally {
+        let mut t = LossGradTally::default();
+        t.loss.add(&[loss.0], &[loss.1], "loss");
+        t.grad.add(&[grad.0], &[grad.1], "grad");
+        t.params.add(&[param.0], &[param.1], "param");
+        t
+    }
+    let panics = |t: &LossGradTally| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.finish("self-test"))).is_err()
+    };
+    // パラメータだけが REQ-2 外・bit 不一致・NaN でも合格し、観測に数える。
+    for param in [(1.0f32, 2.0f32), (f32::NAN, 1.0), (1.0, f32::INFINITY)] {
+        let t = tally((1.0, 1.0), (0.5, 0.5), param);
+        assert!(
+            !panics(&t),
+            "params のみの外れで落ちてはならない: {param:?}"
+        );
+        assert_eq!((t.params.fails, t.params.bit_mismatch), (1, 1), "{param:?}");
+        assert_eq!((t.loss.fails, t.grad.fails), (0, 0));
+    }
+    // loss・勾配の外れ（非有限を含む）は落とす。
+    for bad in [
+        (1.0f32, 1.1f32),
+        (f32::NAN, 1.0),
+        (1.0, f32::NAN),
+        (f32::NAN, f32::NAN),
+        (f32::INFINITY, f32::INFINITY),
+    ] {
+        assert!(panics(&tally(bad, (0.5, 0.5), (1.0, 1.0))), "loss {bad:?}");
+        assert!(panics(&tally((1.0, 1.0), bad, (1.0, 1.0))), "grad {bad:?}");
+    }
+    // bit 不一致でも複合判定内の差（1 ulp）の loss・勾配は合格。
+    let near = f32::from_bits(1.0f32.to_bits() + 1);
+    let t = tally((1.0, near), (1.0, near), (1.0, 1.0));
+    assert!(!panics(&t));
+    assert_eq!((t.loss.bit_mismatch, t.grad.bit_mismatch), (1, 1));
+}
+
+/// 緩和は CE × Adam／AdamW の `LossGrad` に閉じる: `Bits`／`Req2` はパラメータの差で従来どおり落ち、
+/// 実機の判定定数は MSE が `Bits`・CE × Adam が `LossGrad`、`LossGrad` は MSE の比較関数・SGD・
+/// `Req2Tally::finish` に渡せない。
+#[test]
+fn loss_grad_relaxation_is_confined_to_ce_adam() {
+    assert_eq!(MSE_ADAM_DEVICE_JUDGE, Judge::Bits);
+    assert_eq!(CE_ADAM_DEVICE_JUDGE, Judge::LossGrad);
+    let panics = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    let one_ulp = f32::from_bits(1.0f32.to_bits() + 1);
+    let mut near = Req2Tally::default();
+    near.add(&[1.0], &[one_ulp], "param");
+    assert!(panics(&|| near.finish("bits", Judge::Bits)));
+    near.finish("req2", Judge::Req2);
+    assert!(panics(&|| near.finish("misuse", Judge::LossGrad)));
+    let mut out = Req2Tally::default();
+    out.add(&[1.0], &[2.0], "param");
+    assert!(panics(&|| out.finish("req2", Judge::Req2)));
+    let opts = constant_lr(false, 1e-2, 0.0, 1);
+    assert!(panics(&|| compare_chain_with_tape_adam(
+        Device::Cpu,
+        Judge::LossGrad,
+        &[4, 3, 2],
+        2,
+        &opts
+    )));
+    let sgd = vec![ResidentChainOptimizer::Sgd(SgdConfig::new(0.05))];
+    assert!(panics(&|| compare_ce_chain_with_tape(
+        Device::Cpu,
+        Judge::LossGrad,
+        &[4, 3, 2],
+        2,
+        &sgd
+    )));
+}
+
+/// 勾配の読み戻し（`read_train_chain_grads`）: チェーンを走らせる前は `None`、走らせた後は
+/// 各パラメータと同じ形で、非ゼロの有限値を含む（比較が全ゼロ同士の自明な一致にならないことの担保）。
+#[test]
+fn cpu_chain_grad_readback_is_none_before_first_step_and_nonzero_after() {
+    let model = build_mlp(&[6, 5, 3]);
+    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let mut store = model.init_device_param_store(&tape).unwrap();
+    assert!(read_train_chain_grads(&store, &tape.0).unwrap().is_none());
+    let x = tape
+        .upload_resident(&store, &host_tensor(1, &[4, 6]))
+        .unwrap();
+    let y = tape
+        .upload_resident(&store, &host_tensor(2, &[4, 3]))
+        .unwrap();
+    chain_step(
+        &model,
+        &tape,
+        &mut store,
+        &x,
+        &y,
+        &adam_opt(false, 1e-2, 0.0),
+    );
+    let grads = read_train_chain_grads(&store, &tape.0).unwrap().unwrap();
+    let params = tape.sync_device_param_store_to_host(&store).unwrap();
+    assert_eq!(grads.len(), params.len());
+    for (g, p) in grads.iter().zip(&params) {
+        assert_eq!(g.shape(), p.shape());
+    }
+    let all: Vec<f32> = grads.iter().flat_map(flat).collect();
+    assert!(all.iter().all(|v| v.is_finite()));
+    assert!(all.iter().any(|v| *v != 0.0));
+}
+
+/// CPU でも CE × Adam／AdamW の `LossGrad` 経路（勾配の読み戻しを含む）を通す。実機で使う比較経路が
+/// CI で動くことの担保。CPU は両経路とも同じカーネルのため loss・勾配・パラメータとも bit 一致のはず。
+#[test]
+fn cpu_ce_adam_loss_grad_judge_path_runs_for_adam_and_adamw() {
+    for decoupled in [false, true] {
+        for wd in [0.0f32, 1e-2] {
+            let opts = constant_lr(decoupled, 1e-2, wd, 3);
+            compare_ce_chain_with_tape(Device::Cpu, Judge::LossGrad, &[24, 16, 8, 5], 8, &opts);
+        }
+        let per_epoch: Vec<_> = [1e-2f32, 5e-3, 1e-3]
+            .iter()
+            .map(|&lr| adam_opt(decoupled, lr, 1e-2))
+            .collect();
+        compare_ce_chain_with_tape(Device::Cpu, Judge::LossGrad, &[7, 13, 5], 1, &per_epoch);
+    }
+}
+
 /// CPU でも `Req2` を通す（bit 不一致は 0 のはず）。実機で使う比較経路が CI で動くことの担保。
 #[test]
 fn cpu_req2_judge_path_runs_for_mse_and_ce() {
@@ -1599,16 +1850,15 @@ fn run_cases(cases: Vec<(String, Box<dyn FnOnce()>)>) {
 /// 実機共通の本体（CUDA・Metal の両方が呼ぶ）。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_suite(device: Device) {
-    // MSE × Adam／AdamW × weight_decay 0／>0。実機は未測定のため、bit 不一致件数と REQ-2 統一複合判定の
-    // 結果の両方を記録する（`Judge::Bits`。決定記録 §10・§13 判断 2）。bit 一致が実機で成立した構成は、
-    // 実測値を記録したうえで `Judge::Bits`（厳密判定）へ固定する。許容誤差定数は変えない。
+    // MSE × Adam／AdamW × weight_decay 0／>0。判定は bit 一致のまま（`MSE_ADAM_DEVICE_JUDGE`。決定記録
+    // §10・§13 判断 2）。bit 不一致件数と REQ-2 統一複合判定の結果の両方を出力する。許容誤差定数は変えない。
     let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
     let mut add =
         |name: String, dims: Vec<usize>, batch: usize, opts: Vec<ResidentChainOptimizer>| {
             cases.push((
                 name,
                 Box::new(move || {
-                    compare_chain_with_tape_adam(device, Judge::Bits, &dims, batch, &opts)
+                    compare_chain_with_tape_adam(device, MSE_ADAM_DEVICE_JUDGE, &dims, batch, &opts)
                 }),
             ));
         };
@@ -1661,23 +1911,26 @@ fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
         .collect()
 }
 
-/// 実機共通の CE 本体。Metal は実測済み（更新後のパラメータが REQ-2 も外れた。判定の変更は別 PR。
-/// 決定記録 §13 追加の決定 11）、CUDA は未実測。既定の厳密判定（`Judge::Bits`）のまま、bit 不一致件数・最大誤差・REQ-2 の結果を
-/// 先に出力する。決定記録 #4369 節の 3 層構成（784-128-64-10）と epoch ごとの学習率変更も MSE と同様に検査する。
-/// bit 不一致が実機で確認された構成にだけ、実測を決定記録へ残したうえで `Judge::Req2` を適用する。
-/// 外れた場合は入力・構成・許容誤差を選び直さず、実測を決定記録と所有者へ戻す（§13 判断 2）。
+/// 実機共通の CE × Adam／AdamW 本体（CUDA・Metal の両方が呼ぶ）。判定は `CE_ADAM_DEVICE_JUDGE`
+/// （`Judge::LossGrad`。所有者承認 2026-11-24・決定記録 §13 追加の決定 11）: **全 step の loss と勾配**の
+/// REQ-2 統一複合判定で合否を決め、更新後のパラメータは合否に使わず観測（bit 不一致件数・最大の絶対誤差・
+/// 相対誤差・REQ-2 外れ件数）として全構成ぶん出力する。比べる勾配は各経路が同じ step で実際に更新に使った
+/// もので、2 step 目以降は前 step までのパラメータ差を含む（同期しない）。構成・入力・許容誤差は選び直さない。
+/// 条件（決定 11 の 5）: loss・勾配のどちらかが REQ-2 を外れたら止めて所有者へ戻す。Metal は #4445 の実測が
+/// 更新後のパラメータ込みの旧判定のため、loss と勾配だけの全構成の実測は本変更の実行で初めて得る。
+/// CUDA は未実測。構成は決定記録 #4369 節の 3 層（784-128-64-10）と epoch ごとの学習率変更を含む。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {
     let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
-    let mut add = |name: String,
-                   dims: Vec<usize>,
-                   batch: usize,
-                   opts: Vec<ResidentChainOptimizer>| {
-        cases.push((
-            name,
-            Box::new(move || compare_ce_chain_with_tape(device, Judge::Bits, &dims, batch, &opts)),
-        ));
-    };
+    let mut add =
+        |name: String, dims: Vec<usize>, batch: usize, opts: Vec<ResidentChainOptimizer>| {
+            cases.push((
+                name,
+                Box::new(move || {
+                    compare_ce_chain_with_tape(device, CE_ADAM_DEVICE_JUDGE, &dims, batch, &opts)
+                }),
+            ));
+        };
     for decoupled in [false, true] {
         for wd in [0.0f32, 1e-2] {
             add(
@@ -1723,7 +1976,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "CUDA 実機依存（常駐チェーンの CrossEntropy 部品 #4364 が必要）。CI では実行しない"]
+    #[ignore = "CUDA 実機依存（未実測。判定は loss と勾配の REQ-2、パラメータは観測。決定記録 §13 追加の決定 11）。CI では実行しない"]
     fn cuda_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Cuda(0));
@@ -1745,7 +1998,7 @@ mod metal {
     }
 
     #[test]
-    #[ignore = "Metal 実機依存（CrossEntropy 部品は #4365 で実装済み。実測は docs/compat-gpu-fit-entry-decision.md §17 の #4369 の節）。CI では実行しない"]
+    #[ignore = "Metal 実機依存（判定は loss と勾配の REQ-2、パラメータは観測。決定記録 §13 追加の決定 11・§17 の #4369 の節）。CI では実行しない"]
     fn metal_adam_ce_chain_matches_tape_path() {
         let _g = lock();
         device_adam_ce_suite(Device::Metal);
