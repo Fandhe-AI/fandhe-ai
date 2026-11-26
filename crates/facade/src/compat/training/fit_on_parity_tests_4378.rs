@@ -13,16 +13,15 @@
 //!
 //! # 判定（§10）
 //! - Tape 参照との比較: bit 一致（NaN はクラス一致）を既定にする。bit 一致が成り立たないと**実測で記録された**
-//!   構成（[`REQ2_MEASURED`] に（デバイス種別, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
+//!   構成（[`REQ2_MEASURED`] に（機材キー, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
 //!   （判定式・tolerance・baseline は変えない。REQ-2 統一複合判定は `composite_close_f32` をそのまま使い、
 //!   同じ NaN・同符号の無限大でも合格にしない）。記録の無い構成は GPU でも [`Judge::Bits`] を既定にする。
-//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 5 構成の（`"cuda"`, 構成名）だけを持つ（実測値は決定記録
-//!   §17）。キーはデバイス種別（`"cuda"` 全体）なので、同じ構成は GB10 でも `Req2` で判定される（GB10 の実測は
-//!   未記録のため、bit 一致が成り立つ実測が出ても自動では `Bits` に戻らない）。Metal は未登録で `Bits`。
-//! - 登録した構成には CE × Adam／AdamW（c・e3）も含まれる。これは §13 判断 2（bit 不一致なら同一デバイスの
-//!   Tape 参照と REQ-2 で**全量**を比べる）に従い、更新後のパラメータを含む全量が REQ-2 に合格した実測に基づく。
-//!   決定 11（REQ-2 も外れた CE × Adam／AdamW だけ、更新後パラメータを観測にする例外）は適用していない
-//!   （REQ-2 が外れたら判定を緩めず止めて所有者へ戻す）。
+//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成の（`"cuda:sm_86"`, 構成名）だけを持つ（実測値は
+//!   決定記録 §17）。キーは機材（compute capability まで）を識別するため、測っていない GB10（sm_121）等は
+//!   `Bits` のまま。Metal は未登録で `Bits`。
+//! - CE × Adam／AdamW（c・e3）は登録しない。決定 11（Mac mini の全構成で loss・勾配を測るまで `Bits` のまま
+//!   不合格で残す）の条件が CUDA にも適用されるため、RTX 3060 では c・e3 が bit 不一致で不合格になる
+//!   （skip・観測扱いにしない。判定を切り替えるのは決定 11 の条件を満たし実勾配を比較する別 PR）。
 //! - 離散結果（予測クラス・`stopped_epoch`）は、§10 (iii) の前提条件（対象 logits／監視値が REQ-2 に合格し、
 //!   首位クラスの許容区間が他候補と分離している／`EarlyStopping` の判断が f32 の全角点で変わらない）が成り立つ
 //!   入力でだけ完全一致を要求し、成り立たない入力は記録に留める。
@@ -61,12 +60,10 @@ use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, Va
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
 use crate::compat::callbacks::{
-    EarlyStopping, LambdaCallback, LrSchedule, ModelCheckpoint, Monitor,
+    EarlyStopping, LambdaCallback, LrSchedule, ModelCheckpoint, Monitor, MonitorMode,
 };
 use crate::optim::{AdamConfig, AdamWConfig, LrScheduler, SgdConfig, StepLr};
-use fandhe_ai_tensor_core::tolerance::{
-    ABSOLUTE_RESCUE_THRESHOLD, RELATIVE_TOLERANCE, composite_close_f32,
-};
+use fandhe_ai_tensor_core::tolerance::{ABSOLUTE_RESCUE_THRESHOLD, composite_close_f32};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -144,14 +141,18 @@ impl Rec {
                 }
             }
         }
-        let pass = len_ok
-            && match mode {
-                Mode::Bits => bit_mismatch == 0,
-                Mode::Req2 => req2_fail == 0,
-                Mode::Observe => true,
-            };
-        let verdict = match (mode, pass) {
-            (Mode::Observe, _) => "observed",
+        // 記録だけの量（`Mode::Observe`）と観測モードの Rec は、長さの不一致も含めて合否に使わない
+        // （`exact`／`require` と同じ。§13 判断 4）。
+        let record_only = mode == Mode::Observe || self.observe;
+        let pass = record_only
+            || (len_ok
+                && match mode {
+                    Mode::Bits => bit_mismatch == 0,
+                    Mode::Req2 => req2_fail == 0,
+                    Mode::Observe => true,
+                });
+        let verdict = match (record_only, pass) {
+            (true, _) => "observed",
             (_, true) => "pass",
             (_, false) => "FAIL",
         };
@@ -275,48 +276,59 @@ fn opt_lr(o: &Optimizer) -> f32 {
     }
 }
 
-/// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（デバイス種別, 構成名）の組（GPU）。
+/// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（機材キー, 構成名）の組（GPU）。
 /// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
-/// デバイス種別は [`device_kind`] の文字列（`"cuda"`・`"metal"`）。#4364・#4365・#4371・#4372 の実測は別形状
+/// キーは [`device_key`] の文字列（`"cuda:sm_86"`・`"metal"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
-/// 載せる。現在は RTX 3060（sm_86）の cuda 5 構成のみ（決定記録 §17）。
+/// 載せる。現在は RTX 3060（sm_86）の 3 構成のみ（決定記録 §17）。
 const REQ2_MEASURED: &[(&str, &str)] = &[
     // RTX 3060（sm_86）の実測（#4473 修正時。決定記録 §17）。同一デバイスの Tape 参照と bit 不一致・REQ-2 は全量合格。
-    ("cuda", "c_ce_adamw_relu_metrics"),
-    ("cuda", "d_ce_sgd_relu_droplast_steplr"),
-    ("cuda", "h_ce_sgd_relu_restore_best"),
-    ("cuda", "e2_mse_sgd_sigmoid"),
-    ("cuda", "e3_ce_adam_gelu"),
+    // CE × Adam／AdamW（c・e3）は決定 11 の条件（Mac mini の全構成で loss・勾配を測るまで Bits のまま）に
+    // より登録しない。RTX 3060 では c・e3 が bit 不一致で不合格のまま残す（判定を緩めない）。
+    ("cuda:sm_86", "d_ce_sgd_relu_droplast_steplr"),
+    ("cuda:sm_86", "h_ce_sgd_relu_restore_best"),
+    ("cuda:sm_86", "e2_mse_sgd_sigmoid"),
 ];
 
-/// [`REQ2_MEASURED`] のデバイス種別名。
-fn device_kind(device: Device) -> &'static str {
+/// [`REQ2_MEASURED`] のキー（機材を識別できる文字列）。CUDA は compute capability まで含める
+/// （`"cuda:sm_86"`。実測した機材だけに登録を効かせ、測っていない GB10〈sm_121〉等へ流用しない）。
+/// CUDA で capability を取れないときは `"cuda:unknown"`（どの登録にも一致せず `Bits`）。
+fn device_key(device: Device) -> String {
     match device {
-        Device::Cpu => "cpu",
-        Device::Cuda(_) => "cuda",
-        Device::Rocm(_) => "rocm",
+        Device::Cpu => "cpu".to_string(),
+        Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::new(ordinal) {
+            Ok(d) => {
+                let (major, minor) = d.compute_capability();
+                format!("cuda:sm_{major}{minor}")
+            }
+            Err(_) => "cuda:unknown".to_string(),
+        },
+        Device::Rocm(_) => "rocm".to_string(),
         #[cfg(target_os = "macos")]
-        Device::Metal => "metal",
-        _ => "other",
+        Device::Metal => "metal".to_string(),
+        _ => "other".to_string(),
     }
 }
 
 /// 表 B: デバイス × 構成から判定方式を固定する（実機の結果で切り替えず、コード内の定数で決める）。
-/// CPU は全量 bit 一致（#4363・#4368 の実測）。GPU は [`REQ2_MEASURED`] の（デバイス種別, 構成）が `Req2`、
-/// それ以外（未記録。CE × Adam／AdamW を含む）は `Bits`。
+/// CPU は全量 bit 一致（#4363・#4368 の実測）。GPU は [`REQ2_MEASURED`] の（機材キー, 構成）が `Req2`、
+/// それ以外（未記録・未測定の機材。CE × Adam／AdamW を含む）は `Bits`。
 fn judge_for(device: Device, cfg: &Cfg) -> Judge {
     if device == Device::Cpu {
         return Judge::Bits;
     }
-    if REQ2_MEASURED.contains(&(device_kind(device), cfg.label)) {
+    if REQ2_MEASURED.contains(&(device_key(device).as_str(), cfg.label)) {
         return Judge::Req2;
     }
     Judge::Bits
 }
 
-/// REQ-2 の複合判定で「同じ値」とみなす区間の半幅（保守的に 1% 広げる）。
+/// §10 (iii) の許容区間の相対側の係数（`RELATIVE_TOLERANCE` 1e-3 を 0.2% 広げた 1.002e-3）。
+const INTERVAL_RELATIVE_COEFF: f64 = 1.002e-3;
+
+/// REQ-2 の複合判定で「同じ値」とみなす区間の半幅 `max(1e-5, 1.002e-3 × |x|)`（§10 (iii)）。
 fn tol_half_width(x: f32) -> f64 {
-    (RELATIVE_TOLERANCE * (x as f64).abs()).max(ABSOLUTE_RESCUE_THRESHOLD) * 1.01
+    (INTERVAL_RELATIVE_COEFF * (x as f64).abs()).max(ABSOLUTE_RESCUE_THRESHOLD)
 }
 
 /// 2 本の列が全要素で REQ-2 統一複合判定に合格し、長さが等しいか（NaN・無限大は不合格）。
@@ -601,22 +613,41 @@ struct Out {
     /// 実際の `ModelCheckpoint` が各 epoch 末にチェックポイントファイルを更新したか（epoch 順。
     /// `ModelCheckpoint` の直後に置いた Lambda callback が、ファイルの内容の変化を観測する。保存なしなら空）。
     save_trace: Vec<bool>,
+    /// `Monitor::ValMetric(Accuracy)` を監視する `ModelCheckpoint`（Max・メモリ内）の最良 epoch。
+    /// 分類構成（Accuracy を集計する構成）だけ。callback 自身の結果（§10・§13 P2-7）。
+    vm_best_epoch: Option<usize>,
+    /// 上の callback の直後に置いた Lambda が各 epoch に観測した監視値（Accuracy。`Monitor::value_at` と同じ
+    /// `history.val_metrics[epoch].accuracy`）。分類構成だけ。
+    monitor_vals: Vec<Option<f32>>,
 }
 
-/// 機材（ドライバ・デバイス）の有無を**事前に**確かめる。判定不能にしてよいのは、ここで機材の不在
-/// （CUDA は `CudaDevice::device_count` の失敗＝ドライバ不在・デバイス 0 件・範囲外 ordinal。他は
-/// `available_devices` に含まれない）を検出したときだけ。検出で存在を確かめた後の `tape_for`（コンテキスト
-/// 初期化）の失敗は、`CudaDeviceProvider::select` が `probe` の失敗を `CudaUnavailable` へ畳む型であっても
-/// **テスト失敗**にする。`device_count` の `Err` は `DriverUnavailable`（libcuda 不在）と `Driver`（`cuInit`
-/// 等の失敗。ドライバはあるがデバイスを列挙できない）を型で区別できるが、後者は「デバイス 0 件」と区別できない
-/// 環境があるため、検出段階の失敗としてどちらも不在に含める。Metal 等は `available_devices`（列挙で probe の
-/// 失敗を除外する実装）で検出するため、Linux で確かめられない Metal の同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない。PR #4473 レビュー）。
+/// 機材（ドライバ・デバイス）の有無を**事前に**確かめる。判定不能にしてよいのは、ここで機材の不在を
+/// 検出したときだけ。CUDA で不在とみなすのは (1) `CudaError::DriverUnavailable`（libcuda を読み込めない）、
+/// (2) `cuInit` 等が `CUDA_ERROR_NO_DEVICE` を返した `CudaError::Driver`、(3) デバイス 0 件・範囲外 ordinal
+/// の 3 つだけ。それ以外の初期化・列挙の障害（ドライババージョン不一致など）は**テスト失敗（panic）**にする。
+/// `cudarc` の `DriverError` は facade から型として参照できないため、(2) はエラーコード名（Debug 表記）で
+/// 判別し、判別できないものは失敗側に倒す。検出で存在を確かめた後の `tape_for`（コンテキスト初期化）の失敗も、
+/// `CudaDeviceProvider::select` が `CudaUnavailable` へ畳む型であっても**テスト失敗**にする。Metal 等は
+/// `available_devices`（列挙で probe の失敗を除外する実装）で検出するため、Linux で確かめられない Metal の
+/// 同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない。PR #4473 レビュー）。
 /// 本番の `select` の挙動は変えず、テスト側で検出を分ける。
 fn device_unavailable(device: Device) -> Option<String> {
     match device {
         Device::Cpu => {}
         Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::device_count() {
-            Err(e) => return Some(format!("CUDA ドライバ・デバイスを検出できない: {e}")),
+            Err(e @ fandhe_ai_backend_cuda::CudaError::DriverUnavailable { .. }) => {
+                return Some(format!("CUDA ドライバを読み込めない: {e}"));
+            }
+            Err(fandhe_ai_backend_cuda::CudaError::Driver(e))
+                if format!("{e:?}").contains("CUDA_ERROR_NO_DEVICE") =>
+            {
+                return Some(format!(
+                    "CUDA デバイスが無い（CUDA_ERROR_NO_DEVICE）: {e:?}"
+                ));
+            }
+            Err(e) => {
+                panic!("CUDA の初期化・列挙に失敗（機材の不在ではないため判定不能にしない）: {e}")
+            }
             Ok(n) if ordinal >= n => {
                 return Some(format!(
                     "ordinal {ordinal} は範囲外（CUDA デバイス {n} 件）"
@@ -645,6 +676,8 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
     crate::manual_seed(SEED);
     let tmp = TmpDir::new();
     let path = tmp.path("ckpt.safetensors");
+    // 各 epoch 末に保存物を退避する先（最後に保存された物が残る。保存の有無の直接記録用）。
+    let saved_path = tmp.path("ckpt-saved.safetensors");
     let mut cbs: Vec<Callback> = Vec::new();
     if cfg.step_lr {
         cbs.push(Callback::LrSchedule(LrSchedule::per_epoch(
@@ -668,15 +701,42 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
         ));
         let at = cbs.len() - 1;
         // callback はスライス順に走るため、`ModelCheckpoint` の直後の Lambda が同じ epoch の保存結果を見る。
-        // ファイルが新しく現れた・内容が前 epoch から変わった epoch を「実際に保存した」とみなす。
-        let (trace, file, mut prev) = (Rc::clone(&save_trace), path.clone(), None::<Vec<u8>>);
+        // 各 epoch 末に保存先ファイルの有無を確かめ、あれば退避先へ rename して取り除く。次の epoch で
+        // ファイルが現れたなら、その epoch に実際に（同じバイト列でも）書かれた証拠になる。退避先は最後に
+        // 保存された物で、fit 後の読み戻し検証に使う。有無の判定で NotFound 以外のエラーは失敗（panic）。
+        let (trace, file, kept) = (Rc::clone(&save_trace), path.clone(), saved_path.clone());
         cbs.push(Callback::Lambda(LambdaCallback::on_epoch_end(
             move |_, _| {
-                let now = std::fs::read(&file).ok();
-                trace.borrow_mut().push(now.is_some() && now != prev);
-                if now.is_some() {
-                    prev = now;
+                let exists = match std::fs::metadata(&file) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => panic!("チェックポイントの状態を確認できない: {e}"),
+                };
+                if exists {
+                    std::fs::rename(&file, &kept)
+                        .unwrap_or_else(|e| panic!("チェックポイントの退避に失敗: {e}"));
                 }
+                trace.borrow_mut().push(exists);
+                Ok(())
+            },
+        )));
+        at
+    });
+    // 分類構成には `Monitor::ValMetric(Accuracy)` を監視する callback を足す（§10・§13 P2-7）。
+    // 改善は Max の厳密な `>`。メモリ内だけで保存し、学習・他の callback の挙動を変えない。
+    let monitor_vals = Rc::new(RefCell::new(Vec::<Option<f32>>::new()));
+    let vm_at = (cfg.metrics && cfg.validation).then(|| {
+        cbs.push(Callback::ModelCheckpoint(
+            ModelCheckpoint::new()
+                .monitor(Monitor::ValMetric(Metrics::Accuracy))
+                .mode(MonitorMode::Max),
+        ));
+        let at = cbs.len() - 1;
+        let seen = Rc::clone(&monitor_vals);
+        cbs.push(Callback::Lambda(LambdaCallback::on_epoch_end(
+            move |epoch, h| {
+                seen.borrow_mut()
+                    .push(h.val_metrics.get(epoch).and_then(|m| m.accuracy));
                 Ok(())
             },
         )));
@@ -720,18 +780,25 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
         Some(Callback::ModelCheckpoint(m)) => {
             // 保存済み（best_epoch あり）なのにファイルが読めないのは失敗（`.ok()` で捨てない）。
             let file = m.best_epoch().map(|_| {
-                crate::interop::safetensors::load_safetensors_f32(&path)
+                crate::interop::safetensors::load_safetensors_f32(&saved_path)
                     .unwrap_or_else(|e| panic!("チェックポイントの読込に失敗: {e:?}"))
             });
             (m.best_epoch(), m.best_state_dict().cloned(), file)
         }
         _ => (None, None, None),
     };
+    let vm_best_epoch = match vm_at.map(|i| &cbs[i]) {
+        Some(Callback::ModelCheckpoint(m)) => m.best_epoch(),
+        _ => None,
+    };
+    let monitor_vals = monitor_vals.borrow().clone();
     let params: Vec<Tensor<f32>> = model.trainable_parameters().into_iter().cloned().collect();
     let predict = model.predict(&fx.xv).expect("predict");
     let stopped_epoch = hist.stopped_epoch;
     let save_trace = save_trace.borrow().clone();
     Out {
+        vm_best_epoch,
+        monitor_vals,
         save_trace,
         step_loss,
         val_log,
@@ -1017,6 +1084,30 @@ fn accuracy_series(ms: &[MetricsResult]) -> Option<Vec<f32>> {
         .collect()
 }
 
+/// 比較先（Tape 参照または CPU の `fit`）の検証 metrics 側の値。
+struct BMetricRef<'a> {
+    val_metrics: &'a [MetricsResult],
+    /// 比較先の各 epoch の `Monitor::ValMetric(Accuracy)` の監視値。
+    monitor: Vec<Option<f32>>,
+    /// 比較先で `Monitor::ValMetric(Accuracy)`（Max・厳密 `>`）の callback が選ぶ最良 epoch。
+    vm_best: Option<usize>,
+}
+
+/// `Monitor::ValMetric` を Max で監視する `ModelCheckpoint` の最良 epoch（厳密な `>`。初期値は -inf）。
+fn max_best_epoch(values: &[Option<f32>]) -> Option<usize> {
+    let mut best = f32::NEG_INFINITY;
+    let mut at = None;
+    for (e, v) in values.iter().enumerate() {
+        if let Some(v) = v
+            && *v > best
+        {
+            best = *v;
+            at = Some(e);
+        }
+    }
+    at
+}
+
 /// 検証バッチごとの実際の logits・予測クラス・Accuracy の比較（§10 (iii)。PR #4473 レビュー）。
 /// `a`（`fit_on`）と `b`（比較先）は、各 epoch の検証バッチを実行順に記録した列。
 /// - 件数が `epochs × バッチ数` と一致しなければ失敗（欠落を成功にしない）
@@ -1026,9 +1117,10 @@ fn accuracy_series(ms: &[MetricsResult]) -> Option<Vec<f32>> {
 ///   他は記録に留める
 /// - Accuracy は各 epoch に有限値があることを全 epoch で必須にし、一致（`mode`）は**その epoch の全検証
 ///   バッチで前提が成り立つ epoch だけ**要求する（成り立たない epoch は記録のみ。首位が分離していない
-///   バッチでは正当な argmax の反転で Accuracy が変わりうる）。本テストは `Monitor::ValMetric` を監視値に
-///   した callback を使わないため、監視値としての要件は別に検証しない（使う構成を足すときは、その監視値の
-///   要件を別に確かめる）
+///   バッチでは正当な argmax の反転で Accuracy が変わりうる）
+/// - 分類構成は `Monitor::ValMetric(Accuracy)`（Max）を監視する `ModelCheckpoint` を持つ。各 epoch の実測の
+///   監視値（callback が見た値）を比較先と比べ（前提が成り立つ epoch だけ）、全 epoch で前提が成り立つ入力では
+///   callback の結果（最良 epoch）も完全一致させる
 fn compare_val_batches(
     rec: &mut Rec,
     cfg: &Cfg,
@@ -1036,8 +1128,9 @@ fn compare_val_batches(
     bits_judge: bool,
     (a, b): (&Out, &[ValBatchRecord]),
     (per_epoch, epochs_run): (usize, usize),
-    b_val_metrics: &[MetricsResult],
+    b_ref: BMetricRef,
 ) {
+    let b_val_metrics = b_ref.val_metrics;
     let want = epochs_run * per_epoch;
     rec.require("val_batches_len_dev", a.val_log.len() == want);
     rec.require("val_batches_len_other", b.len() == want);
@@ -1112,6 +1205,42 @@ fn compare_val_batches(
     if !ua.is_empty() {
         rec.record("val_accuracy_undecidable_epochs", &ua, &ub);
     }
+    // `Monitor::ValMetric(Accuracy)` を監視する callback が実際に見た値（§10・§13 P2-7）。両側とも全 epoch で
+    // 有限値が必須。一致は Accuracy と同じく、前提が成り立つ epoch だけ要求する。
+    let finite_all = |v: &[Option<f32>]| {
+        v.len() == epochs_run && v.iter().all(|x| x.is_some_and(f32::is_finite))
+    };
+    rec.require(
+        "val_metric_monitor_finite",
+        finite_all(&a.monitor_vals) && finite_all(&b_ref.monitor),
+    );
+    if !(finite_all(&a.monitor_vals) && finite_all(&b_ref.monitor)) {
+        return;
+    }
+    let mon = |v: &[Option<f32>]| -> Vec<f32> { v.iter().flatten().copied().collect() };
+    // callback の監視値は History の Accuracy と同じ値（`Monitor::value_at` の読み先）であること。
+    rec.exact(
+        "val_metric_monitor_is_history",
+        &sd_f32_bits(&mon(&a.monitor_vals)),
+        &sd_f32_bits(&acc_a),
+    );
+    let (ma, mb) = (mon(&a.monitor_vals), mon(&b_ref.monitor));
+    let (dma, dmb) = (pick(&ma, true), pick(&mb, true));
+    if !dma.is_empty() {
+        rec.cmp("val_metric_monitor", mode, &dma, &dmb);
+    }
+    // callback の結果（最良 epoch）は、全 epoch で前提が成り立ち監視値が一致する入力でだけ完全一致を要求する
+    // （Accuracy は 1/検証件数刻みの離散値で、REQ-2 に合格すれば等しい）。成り立たない入力は記録に留める。
+    if epoch_decidable.iter().all(|d| *d) && req2_all(&ma, &mb) {
+        rec.exact("val_metric_best_epoch", &a.vm_best_epoch, &b_ref.vm_best);
+    } else {
+        rec.record("val_metric_best_epoch", &a.vm_best_epoch, &b_ref.vm_best);
+    }
+}
+
+/// f32 列を bit 列にする（`exact` で NaN を含めて厳密に比べる用）。
+fn sd_f32_bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// 同一デバイスの Tape 参照との比較。
@@ -1179,7 +1308,15 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
                 judge == Judge::Bits,
                 (&dev, &r.val_log),
                 (per_epoch, dev.hist.loss.len()),
-                &r.val_metrics,
+                {
+                    let monitor: Vec<Option<f32>> =
+                        r.val_metrics.iter().map(|m| m.accuracy).collect();
+                    BMetricRef {
+                        vm_best: max_best_epoch(&monitor),
+                        monitor,
+                        val_metrics: &r.val_metrics,
+                    }
+                },
             );
         }
         rec.cmp(
@@ -1344,8 +1481,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
         if cfg.validation {
             // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（Accuracy は有限値を全 epoch で必須、
             // 一致は前提が成り立つ epoch だけ。§10 (iii)）。長い学習は mode が Observe で、合否に使わない。
-            // `Monitor::ValMetric` を監視値にする callback は本テストでは使わない（使う構成を足すときに、
-            // その監視値の実測比較〈§13 P2-7〉を別に入れる）。
+            // 分類構成の `Monitor::ValMetric(Accuracy)` callback の監視値・結果（最良 epoch）も比べる（§13 P2-7）。
             compare_val_batches(
                 &mut rec,
                 cfg,
@@ -1353,7 +1489,11 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
                 false,
                 (&dev, &host.val_log),
                 (per_epoch, dev.hist.loss.len()),
-                &host.hist.val_metrics,
+                BMetricRef {
+                    monitor: host.monitor_vals.clone(),
+                    vm_best: host.vm_best_epoch,
+                    val_metrics: &host.hist.val_metrics,
+                },
             );
             rec.exact(
                 "val_metrics_len",
