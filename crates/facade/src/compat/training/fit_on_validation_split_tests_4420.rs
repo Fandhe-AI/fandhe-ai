@@ -392,3 +392,84 @@ fn transfer_counts_equal_those_of_an_explicit_validation_of_the_same_rows() {
     let (b_t, b_v, e) = (3usize, 1usize, 2usize);
     assert_eq!(split_counts.0, 1 + 2 * b_t * e + 2 * b_v * e);
 }
+
+/// 明示 validation と分割率の併用（公開 API が明記する契約）。有効な正の分割率は未対応モデル（E1 の
+/// `Unsupported`）より先に `InvalidArgument` で拒否され、0.0／-0.0 は「分割なし」として明示 validation が
+/// そのまま使われる（分割率なしの呼び出しと bit 一致）。
+#[test]
+fn explicit_validation_with_split_is_rejected_for_positive_and_used_for_zero() {
+    let _g = rng_lock();
+    let x = data(N, 4, 0.1);
+    let y = data(N, 2, 0.2);
+    let xv = data(3, 4, 0.3);
+    let yv = data(3, 2, 0.4);
+
+    // 有効な正の分割率 + 明示 validation: 未対応モデルでも InvalidArgument が先。重みは不変。
+    let mut m = compiled(
+        Sequential::new()
+            .add_linear(4, 6, 1)
+            .unwrap()
+            .add_silu()
+            .add_linear(6, 2, 2)
+            .unwrap(),
+        sgd(),
+        Loss::Mse,
+    );
+    let w0 = params_bits(&m);
+    let e = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(1, 3).validation_split(0.25),
+            Some((&xv, &yv)),
+            &mut [],
+            &[],
+        )
+        .unwrap_err();
+    assert!(matches!(e, AutodiffError::InvalidArgument(_)), "{e:?}");
+    assert!(format!("{e:?}").contains("併用できない"), "{e:?}");
+    assert_eq!(params_bits(&m), w0, "拒否で重みが変わらない");
+
+    // 対応モデルでも同様に拒否される。
+    let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+    let e = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(1, 3).validation_split(0.25),
+            Some((&xv, &yv)),
+            &mut [],
+            &[],
+        )
+        .unwrap_err();
+    assert!(matches!(e, AutodiffError::InvalidArgument(_)), "{e:?}");
+
+    // 0.0 / -0.0: 分割なし扱い。明示 validation が使われ、分割率なしと bit 一致する。
+    let cfg = || FitConfig::new(2, 3).shuffle(false);
+    crate::manual_seed(SEED);
+    let mut base = compiled(mlp(2), sgd(), Loss::Mse);
+    let b = base
+        .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), Some((&xv, &yv)), &mut [], &[])
+        .expect("baseline");
+    assert_eq!(b.val_loss.len(), 2);
+    for s in [0.0f32, -0.0f32] {
+        crate::manual_seed(SEED);
+        let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+        let h = m
+            .fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                cfg().validation_split(s),
+                Some((&xv, &yv)),
+                &mut [],
+                &[],
+            )
+            .expect("zero split with explicit validation");
+        assert!(same_class(&h.loss, &b.loss), "s={s}");
+        assert!(same_class(&h.val_loss, &b.val_loss), "s={s}");
+        assert_eq!(params_bits(&m), params_bits(&base), "s={s}");
+    }
+}
