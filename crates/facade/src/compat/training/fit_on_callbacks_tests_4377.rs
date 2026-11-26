@@ -44,7 +44,7 @@ pub(super) fn sd_bits(sd: &HashMap<String, Tensor<f32>>) -> BTreeMap<String, Vec
         .collect()
 }
 
-pub(super) fn sd_close(a: &HashMap<String, Tensor<f32>>, b: &HashMap<String, Tensor<f32>>) -> bool {
+fn sd_close(a: &HashMap<String, Tensor<f32>>, b: &HashMap<String, Tensor<f32>>) -> bool {
     a.len() == b.len()
         && a.iter().all(|(k, ta)| {
             b.get(k).is_some_and(|tb| {

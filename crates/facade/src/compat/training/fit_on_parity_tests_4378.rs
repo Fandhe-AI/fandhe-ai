@@ -30,7 +30,7 @@
 //! OFF）・Metal の split-K 経路の対象外にして baseline 方式（`coding-rust.md`）を使わない。
 //! `set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない（既定の設定で回す）。
 
-use super::fit_on_callbacks_tests_4377::{sd_bits, sd_close};
+use super::fit_on_callbacks_tests_4377::sd_bits;
 use super::fit_on_loop::TRAIN_BATCH_LOG;
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
@@ -463,7 +463,6 @@ fn ref_eval<T: FitTarget>(
     synced: &[Tensor<f32>],
     xv: &Tensor<f32>,
     yv: &Tensor<T>,
-    class_targets: Option<&Tensor<i32>>,
 ) -> (f32, Option<MetricsResult>) {
     let mut m = mk_model(cfg.act, if cfg.ce { 3 } else { 2 });
     m.apply_parameters(synced.to_vec()).expect("apply");
@@ -505,7 +504,6 @@ fn ref_eval<T: FitTarget>(
                 .expect("observe");
         }
     }
-    let _ = class_targets;
     let metrics = acc.map(|a| a.finish(&[Metrics::Accuracy]).expect("finish"));
     ((wsum / count as f64) as f32, metrics)
 }
@@ -605,7 +603,7 @@ fn tape_reference<T: FitTarget>(
             .sync_device_param_store_to_host(&store)
             .expect("sync_to_host");
         if cfg.validation {
-            let (l, m) = ref_eval(device, cfg, &synced, xv, yv, None);
+            let (l, m) = ref_eval(device, cfg, &synced, xv, yv);
             run.val_loss.push(l);
             if let Some(m) = m {
                 run.val_metrics.push(m);
@@ -626,7 +624,7 @@ fn ref_best_epoch(val_loss: &[f32]) -> Option<usize> {
     let mut best = f32::INFINITY;
     let mut at = None;
     for (e, v) in val_loss.iter().enumerate() {
-        if *v < best - 0.0 {
+        if *v < best {
             best = *v;
             at = Some(e);
         }
@@ -812,7 +810,6 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
                 (Some(d), Some(h), Some(f)) if dev.ckpt_epoch == host.ckpt_epoch => {
                     rec.cmp("ckpt_state", mode, &flat_sd(d), &flat_sd(h));
                     rec.cmp("ckpt_file", mode, &flat_sd(f), &flat_sd(h));
-                    let _ = sd_close(d, h);
                 }
                 _ => println!(
                     "FIT_ON_PARITY case={}/cpu-fit/e{epochs} device={dname} quantity=ckpt_state \
@@ -886,14 +883,14 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_same_device_tape_reference() {
-        let mut cases = relu_cases();
+        let cases = relu_cases();
         run_tape_parity(Device::Metal, &cases, 3);
     }
 
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_cpu_fit_short_run() {
-        let mut cases = relu_cases();
+        let cases = relu_cases();
         run_cpu_fit_parity(Device::Metal, &cases, 3, false);
     }
 
