@@ -4541,9 +4541,9 @@ pub trait BackendOps {
         self.relu_backward_mask_device(g, g_layout, mask_src)
     }
 
-    /// 常駐学習チェーンの中間層活性化 forward（`out = act(src)`。イシュー #4371・
+    /// 常駐学習チェーンの層の活性化 forward（`out = act(src)`。イシュー #4371・#4373〈末尾の層も同じ部品〉・
     /// 設計 `docs/train-step-resident-parts-design.md` §3）。`autodiff::DeviceParamStore::
-    /// train_step_device_chain` が Sigmoid／Tanh／Gelu 層の `linear_forward_device*(.., None)` の後に呼ぶ。
+    /// train_step_device_chain` が Sigmoid／Tanh／Gelu 層（中間層・末尾とも）の `linear_forward_device*(.., None)` の後に呼ぶ。
     ///
     /// # 契約
     /// - 対応種別は [`Activation::Sigmoid`]・[`Activation::Tanh`]・[`Activation::Gelu`]（イシュー #4372）のみ。`None`・`Relu`・未知の
@@ -4552,7 +4552,8 @@ pub trait BackendOps {
     /// - Sigmoid は符号分岐形（`eval::sigmoid_scalar` と同式）、Tanh は `tanh`、Gelu は誤差関数版
     ///   （`ScalarUnaryOp::Gelu` と同式）。
     /// - **forward を実装するバックエンドは同じ種別の [`Self::activation_backward_device_tracked`]
-    ///   も実装すること**（backward の `Unsupported` は最初の dW 書き込み後に出て store を poison する）。
+    ///   も実装すること**（中間層の backward の `Unsupported` は最初の dW 書き込み後に出て store を poison する。
+    ///   末尾の層の backward は最初の dW より前に走るため、書き込み前の `Unsupported` として返る）。
     ///
     /// # 既定実装
     /// [`BackendError::Unsupported`]。トークンなしの encode-only 入口は作らない（設計 §5）。
@@ -4583,7 +4584,7 @@ pub trait BackendOps {
         ))
     }
 
-    /// 常駐学習チェーンの中間層活性化 backward（イシュー #4371）。
+    /// 常駐学習チェーンの層の活性化 backward（イシュー #4371。末尾の層は #4373 で `g` を dPred〈`RowMajor`〉にして同じ部品を呼ぶ）。
     /// `out[i] = g[i] * factor(src[i])`。`src` は**種別ごとに異なる**: Sigmoid・Tanh は
     /// **forward の出力値** `v`（Sigmoid: `factor = v * (1 - v)`、Tanh: `factor = 1 - v * v`）、
     /// Gelu（イシュー #4372）は **forward の前活性値** `x`（`factor = gelu_erf_grad(x)`）。

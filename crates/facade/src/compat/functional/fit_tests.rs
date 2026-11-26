@@ -745,3 +745,51 @@ fn history_fields_are_filled_as_documented() {
     assert!(h.val_loss.is_empty() && h.val_metrics.is_empty());
     assert!(h.lr.iter().all(|v| (*v - 0.1).abs() < 1e-7));
 }
+
+// --- 進捗表示（イシュー #4408）: 出力先を Vec<u8> に差し替えて内容を固定する ---
+
+#[test]
+fn verbose_epoch_writes_loss_and_lr_lines_and_silent_writes_nothing() {
+    use crate::compat::Verbosity;
+    let x = det_data(6, 4, 0.1);
+    let y = det_data(6, 2, 0.2);
+    let mut on = compiled_chain();
+    let mut out: Vec<u8> = Vec::new();
+    let h_on = on
+        .fit_to(
+            &[&x],
+            &[&y],
+            FitConfig::new(3, 2).verbose(Verbosity::Epoch),
+            &mut out,
+        )
+        .expect("fit");
+    let text = String::from_utf8(out).expect("ascii");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for (k, line) in lines.iter().enumerate() {
+        let want_head = format!("Epoch {}/3 - ", k + 1);
+        assert!(line.starts_with(&want_head), "{line}");
+        let rest = &line[want_head.len()..];
+        let (secs, tail) = rest.split_once("s - ").expect("elapsed");
+        let (int, frac) = secs.split_once('.').expect("decimal");
+        assert!(int.chars().all(|c| c.is_ascii_digit()) && frac.len() == 3);
+        assert_eq!(
+            tail,
+            format!("loss: {} - lr: {}", h_on.loss[k], h_on.lr[k]),
+            "loss・lr の 2 列だけ"
+        );
+    }
+    assert!(text.ends_with('\n'));
+
+    let mut off = compiled_chain();
+    let mut out2: Vec<u8> = Vec::new();
+    let h_off = off
+        .fit_to(&[&x], &[&y], FitConfig::new(3, 2), &mut out2)
+        .expect("fit");
+    assert!(out2.is_empty());
+    assert_eq!(vec_bits(&h_on.loss), vec_bits(&h_off.loss));
+    assert_eq!(
+        param_bits(&on.trainable_parameters()),
+        param_bits(&off.trainable_parameters())
+    );
+}

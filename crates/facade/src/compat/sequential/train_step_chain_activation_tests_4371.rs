@@ -84,7 +84,7 @@ pub(super) fn bits(t: &Tensor<f32>) -> Vec<u32> {
 }
 
 /// `actual` と `expected`（bit 列）を比較して集計し、方式に従って合否を判定する。
-fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Stats) {
+pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stats: &mut Stats) {
     assert_eq!(actual.len(), expected.len(), "{what}: len");
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
         let (fa, fe) = (f32::from_bits(*a), f32::from_bits(*e));
