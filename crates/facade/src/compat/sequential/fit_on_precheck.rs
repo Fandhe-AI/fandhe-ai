@@ -8,6 +8,9 @@
 //!   新しい層を足すとここがコンパイルエラーになり、判定の更新が強制される（許可リスト方式。
 //!   `contains_resident_unsupported_layer` は拒否リスト方式で素通りがあるため、多層防御の
 //!   併用にとどめる）。
+//! - 常駐チェーンの静的検証（[`FitOnLayerPlan::check_chain_static`]）: チェーンの `plan_train_chain` が
+//!   データを見ずに `Unsupported` にする条件（末尾以外に活性化がない中間 Linear・最終出力幅 0）を、
+//!   autodiff の同じ述語（`check_chain_static_layout`）で判定する。述語が 1 か所のため両者は食い違わない。
 //! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` に相当する条件を store なしで
 //!   判定する。ただし E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため
 //!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
@@ -20,6 +23,7 @@
 //! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
 
 use super::*;
+use fandhe_ai_autodiff::optim::resident_train_chain::check_chain_static_layout;
 use fandhe_ai_tensor_core::{BackendOps, Device};
 
 /// 結線計画の 1 要素（Linear 1 層と、その直後の活性化 1 つ）。
@@ -29,6 +33,8 @@ pub(in crate::compat) struct FitOnLinearStep {
     pub(in crate::compat) layer_index: usize,
     /// bias を持つか（leaves の消費数が変わる）。
     pub(in crate::compat) has_bias: bool,
+    /// 出力幅（重みの形状 `[in, out]` の `out`。最終層の幅 0 の静的拒否に使う）。
+    pub(in crate::compat) out_features: usize,
     /// 直後の活性化（無ければ `Activation::None`）。
     pub(in crate::compat) activation: Activation,
 }
@@ -152,6 +158,25 @@ pub(in crate::compat) fn check_memory_ops(
 }
 
 impl FitOnLayerPlan {
+    /// 常駐チェーンの静的検証（`plan_train_chain` が呼ぶ述語と同じ関数。活性化の位置規則と最終層の
+    /// 出力幅 0。データ・バッファに触れない純粋な検査）を計画へ掛ける。`Linear → Linear`（末尾以外に
+    /// 活性化がない）と最終出力幅 0 を store 生成前に `Unsupported` で拒否する（決定記録 §4 E1・§6）。
+    /// 末尾活性化は fit の入口が許す側（`allow_final_activation = true`）で判定する。
+    pub(in crate::compat) fn check_chain_static(&self, ctx: &str) -> Result<(), BackendError> {
+        let layers: Vec<(Activation, usize)> = self
+            .steps
+            .iter()
+            .map(|s| (s.activation, s.out_features))
+            .collect();
+        check_chain_static_layout(&layers, true).map_err(|e| match e {
+            BackendError::Unsupported(m) => unsupported(format!(
+                "{ctx}: 常駐チェーンの静的検証で未対応（結線計画 {}）: {m}",
+                self.summary()
+            )),
+            other => other,
+        })
+    }
+
     /// 計画中の Sigmoid・Tanh・Gelu が、対象デバイスの常駐チェーンのフックで処理できるか。
     /// できなければ層と活性化を示す `Unsupported` を返す（store 生成前。#4376 の暫定エラーに
     /// 落とさない）。
@@ -349,6 +374,12 @@ impl Sequential {
             match class {
                 Class::Linear => {
                     let has_bias = layers[*i].as_linear().is_some_and(|l| l.bias().is_some());
+                    // 再パラメータ化は分類で拒否済みで、重みは `[in, out]`。形状が想定外なら
+                    // 幅 0 扱い（fail-closed。最終層なら静的検査が拒否する）。
+                    let out_features = layers[*i]
+                        .as_linear()
+                        .and_then(|l| l.weight().shape().get(1).copied())
+                        .unwrap_or(0);
                     let activation = match iter.peek() {
                         Some((_, Class::Act(a))) => {
                             let a = *a;
@@ -360,6 +391,7 @@ impl Sequential {
                     steps.push(FitOnLinearStep {
                         layer_index: *i,
                         has_bias,
+                        out_features,
                         activation,
                     });
                 }

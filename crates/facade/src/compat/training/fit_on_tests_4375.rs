@@ -147,6 +147,65 @@ fn rejection_cases() -> Vec<Case> {
             "optimizer",
         ));
     }
+    // チェーンの静的検証（`plan_train_chain` と同じ述語。PR #4469 Codex P1）。
+    v.push(case(
+        "活性化のない中間 Linear",
+        mse(Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_linear(8, 2, 2)
+            .unwrap()),
+        "activation None",
+    ));
+    v.push(case(
+        "3 層の途中が活性化なし",
+        mse(Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_relu()
+            .add_linear(8, 8, 2)
+            .unwrap()
+            .add_linear(8, 2, 3)
+            .unwrap()),
+        "layer 1 activation None",
+    ));
+    v.push(case(
+        "恒等 Dropout を外すと活性化のない中間 Linear",
+        mse(Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_dropout(0.0)
+            .unwrap()
+            .add_linear(8, 2, 2)
+            .unwrap()),
+        "activation None",
+    ));
+    v.push(case(
+        "最終出力幅 0",
+        mse(Sequential::new().add_linear(4, 0, 1).unwrap()),
+        "zero-width",
+    ));
+    v.push(case(
+        "活性化つきで最終出力幅 0",
+        mse(Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_relu()
+            .add_linear(8, 0, 2)
+            .unwrap()),
+        "zero-width",
+    ));
+    // optimizer の設定: momentum != 0 の SGD（速度バッファの書き戻し経路がない）。
+    for (momentum, nesterov) in [(0.9f32, false), (0.9, true)] {
+        let mut cfg = SgdConfig::new(0.05);
+        cfg.momentum = momentum;
+        cfg.nesterov = nesterov;
+        v.push(case(
+            "momentum 付き SGD",
+            compiled(mlp(), Optimizer::Sgd(cfg), Loss::Mse),
+            "momentum",
+        ));
+    }
     // 組合せ。
     let mut amp = mlp();
     amp.compile_with_amp(sgd(), Loss::Mse, AmpConfig::new(AmpDType::F16))

@@ -78,6 +78,7 @@ use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
 use super::sequential::fit_on_precheck::{FitOnLayerPlan, check_memory_ops};
+use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
 use fandhe_ai_tensor_core::{BackendError, Device};
 
 /// `fit` 系の共有本体 `fit_with_callbacks_named_path_to` が走る経路（非公開）。
@@ -3454,7 +3455,9 @@ impl Sequential {
     /// - 既存の [`Self::fit_with_callbacks`] が返す引数・組合せの検査（未 compile・`epochs == 0`・
     ///   `accumulate_steps == 0` 等）は、同じ位置で同じ型・同じ variant を返す（E1 より先）。
     /// - GPU 固有の未対応（段階 1 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
-    ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・AMP・param groups・`accumulate_steps > 1`・
+    ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
+    ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
+    ///   同じ述語）・AMP・param groups・`accumulate_steps > 1`・
     ///   `Callback::Ema`／`Callback::Swa`・`validation_split`・空モデル・学習中に p > 0 の
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
     ///   p = 0 の Dropout 系は恒等写像として通る。
@@ -3607,6 +3610,8 @@ impl Sequential {
         // 3) モデル（層の許可リスト）。
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
         plan.check_device_activations(device, &ctx).map_err(bk)?;
+        // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。
+        plan.check_chain_static(&ctx).map_err(bk)?;
         // 4) 損失。
         match compiled.loss {
             Loss::Mse | Loss::CrossEntropy => {}
@@ -3625,7 +3630,18 @@ impl Sequential {
         }
         // 5) optimizer。
         match &compiled.optimizer {
-            OptimizerState::Sgd(_) | OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {}
+            OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {}
+            // momentum != 0 は更新のたびに速度バッファが変わるが、常駐 store にはそれをホストの SGD へ
+            // 書き戻す経路がない（`export_adam_state` は Adam 系だけ。決定記録 §4・§17 項目 7）。
+            // 呼び出し間で状態を持ち越せないため書き戻しが入るまで拒否する。述語はチェーンの更新段と共有。
+            OptimizerState::Sgd(sgd) => {
+                if chain_sgd_uses_velocity(sgd.config()) {
+                    return Err(unsup(format!(
+                        "{ctx}: momentum != 0 の SGD は GPU の学習ループでは未対応（速度バッファを\
+                         ホストの optimizer へ書き戻す経路がない。momentum = 0 の SGD・Adam・AdamW は対応）"
+                    )));
+                }
+            }
             OptimizerState::RmsProp(_)
             | OptimizerState::Adagrad(_)
             | OptimizerState::Lamb(_)
@@ -3635,7 +3651,7 @@ impl Sequential {
             | OptimizerState::NAdam(_)
             | OptimizerState::RAdam(_) => {
                 return Err(unsup(format!(
-                    "{ctx}: optimizer {:?} は GPU の学習ループでは未対応（Sgd・Adam・AdamW のみ）",
+                    "{ctx}: optimizer {:?} は GPU の学習ループでは未対応（Sgd〈momentum = 0〉・Adam・AdamW のみ）",
                     compiled.optimizer
                 )));
             }

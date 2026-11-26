@@ -327,3 +327,177 @@ fn device_activation_capability_rejects_unsupported_backends_before_store() {
     let plan = base().add_relu().fit_on_layer_plan(CTX).unwrap();
     assert!(plan.check_device_activations(Device::Rocm(1), CTX).is_ok());
 }
+
+/// 静的拒否条件の列挙（チェーンの `plan_train_chain` が、データを見ずにモデル構造だけで
+/// `Unsupported` にするもの）。E1 の `check_chain_static` が同じ述語で判定することを確かめる
+/// （PR #4469 Codex P1: `Linear → Linear`・最終出力幅 0）。
+#[test]
+fn chain_static_check_rejects_unactivated_middle_and_zero_width_output() {
+    let msg = |m: &Sequential| match m.fit_on_layer_plan(CTX).unwrap().check_chain_static(CTX) {
+        Err(BackendError::Unsupported(msg)) => msg,
+        other => panic!("Unsupported を期待: {other:?}"),
+    };
+    // 末尾以外に活性化がない（2 層・3 層の先頭と途中）。
+    let ll = Sequential::new()
+        .add_linear(4, 8, 1)
+        .unwrap()
+        .add_linear(8, 2, 2)
+        .unwrap();
+    assert!(msg(&ll).contains("layer 0 activation None"), "{}", msg(&ll));
+    let mid = Sequential::new()
+        .add_linear(4, 8, 1)
+        .unwrap()
+        .add_relu()
+        .add_linear(8, 8, 2)
+        .unwrap()
+        .add_linear(8, 2, 3)
+        .unwrap();
+    assert!(
+        msg(&mid).contains("layer 1 activation None"),
+        "{}",
+        msg(&mid)
+    );
+    // 最終出力幅 0（単層・活性化つき・多層）。
+    for m in [
+        Sequential::new().add_linear(4, 0, 1).unwrap(),
+        Sequential::new().add_linear(4, 0, 1).unwrap().add_relu(),
+        Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_relu()
+            .add_linear(8, 0, 2)
+            .unwrap(),
+    ] {
+        assert!(msg(&m).contains("zero-width"), "{}", msg(&m));
+    }
+}
+
+/// E1 が通す構成（末尾活性化つき・p = 0 の Dropout 入り・単層）は静的検査も通す。
+#[test]
+fn chain_static_check_accepts_what_the_chain_accepts() {
+    let ok = |m: Sequential| {
+        m.fit_on_layer_plan(CTX)
+            .unwrap()
+            .check_chain_static(CTX)
+            .unwrap_or_else(|e| panic!("通るはず: {e:?}"))
+    };
+    ok(Sequential::new().add_linear(4, 2, 1).unwrap());
+    ok(Sequential::new().add_linear(4, 2, 1).unwrap().add_sigmoid());
+    ok(Sequential::new()
+        .add_linear(4, 8, 1)
+        .unwrap()
+        .add_tanh()
+        .add_dropout(0.0)
+        .unwrap()
+        .add_linear(8, 2, 2)
+        .unwrap()
+        .add_gelu());
+}
+
+/// E1 の静的検査とチェーン本体の事前検証（`plan_train_chain`）が、同じ構成で同じ結論になる
+/// ことを実物で突き合わせる（Linear・ReLU だけで組める構成。両者は同じ関数を呼ぶため食い違わない）。
+#[test]
+fn chain_static_check_agrees_with_resident_chain_validation() {
+    use fandhe_ai_autodiff::optim::SgdConfig;
+    let sgd = SgdConfig::new(0.1);
+    let layouts: Vec<(&str, Sequential, usize, usize)> = vec![
+        (
+            "Linear→ReLU→Linear",
+            Sequential::new()
+                .add_linear(4, 8, 1)
+                .unwrap()
+                .add_relu()
+                .add_linear(8, 2, 2)
+                .unwrap(),
+            4,
+            2,
+        ),
+        (
+            "Linear（単層）",
+            Sequential::new().add_linear(4, 2, 1).unwrap(),
+            4,
+            2,
+        ),
+        (
+            "Linear→Linear",
+            Sequential::new()
+                .add_linear(4, 8, 1)
+                .unwrap()
+                .add_linear(8, 2, 2)
+                .unwrap(),
+            4,
+            2,
+        ),
+        (
+            "Linear→ReLU→Linear→Linear",
+            Sequential::new()
+                .add_linear(4, 8, 1)
+                .unwrap()
+                .add_relu()
+                .add_linear(8, 8, 2)
+                .unwrap()
+                .add_linear(8, 2, 3)
+                .unwrap(),
+            4,
+            2,
+        ),
+        (
+            "出力幅 0",
+            Sequential::new().add_linear(4, 0, 1).unwrap(),
+            4,
+            0,
+        ),
+    ];
+    let mut agreed_ok = 0;
+    let mut agreed_err = 0;
+    for (label, m, k, n) in layouts {
+        let e1 = m.fit_on_layer_plan(CTX).unwrap().check_chain_static(CTX);
+        let tape = crate::tape();
+        let chain = (|| -> Result<(), AutodiffError> {
+            let store = m.init_device_param_store(&tape)?;
+            let x = tape.upload_resident(
+                &store,
+                &super::train_step_chain_tests_3251::host_tensor(1, &[5, k]),
+            )?;
+            let y = tape.upload_resident(
+                &store,
+                &super::train_step_chain_tests_3251::host_tensor(2, &[5, n]),
+            )?;
+            let leaves = store.snapshot_resident_params(&tape.0)?;
+            let steps = m
+                .build_device_chain_steps(&leaves)
+                .ok_or_else(|| BackendError::InvalidArgument("steps".into()))?;
+            store
+                .validate_train_step_device_chain(&tape.0, &x.0, &y.0, &steps, &sgd)
+                .map_err(AutodiffError::Backend)
+        })();
+        match (&e1, &chain) {
+            (Ok(()), Ok(())) => agreed_ok += 1,
+            (
+                Err(BackendError::Unsupported(e1_msg)),
+                Err(AutodiffError::Backend(BackendError::Unsupported(chain_msg))),
+            ) => {
+                // チェーン側の理由（`plan_train_chain` の本文）が E1 の理由に含まれる
+                // （store 生成・upload など別の位置の `Unsupported` を一致扱いにしない）。
+                assert!(
+                    chain_msg.contains("unsupported (non-final layers")
+                        || chain_msg.contains("zero-width"),
+                    "{label}: チェーンの拒否が静的検証によるものでない: {chain_msg}"
+                );
+                // 末尾活性化の許可範囲の文言だけが入口ごとに違う（公開の事前検証は末尾 `None` のみ）
+                // ため、層・理由までの共通部分で突き合わせる。
+                let common = chain_msg
+                    .split(" and the final")
+                    .next()
+                    .unwrap_or(chain_msg);
+                assert!(
+                    e1_msg.contains(common),
+                    "{label}: E1 の理由がチェーンの理由を含まない: {e1_msg} / {chain_msg}"
+                );
+                agreed_err += 1;
+            }
+            other => panic!("{label}: E1 とチェーンの結論が食い違う: {other:?}"),
+        }
+    }
+    assert_eq!((agreed_ok, agreed_err), (2, 3));
+}

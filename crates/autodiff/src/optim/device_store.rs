@@ -132,7 +132,8 @@ pub use train_chain_optim::{
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
 // 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
 pub use train_chain::{
-    ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
+    ResidentChainLoss, chain_sgd_uses_velocity, check_chain_static_layout,
+    train_step_device_chain_with_loss, upload_class_targets,
     validate_train_step_device_chain_with_loss,
 };
 
