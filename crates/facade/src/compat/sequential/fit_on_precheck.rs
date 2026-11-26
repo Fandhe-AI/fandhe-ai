@@ -43,6 +43,22 @@ pub(in crate::compat) struct FitOnLinearStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::compat) struct FitOnLayerPlan {
     pub(in crate::compat) steps: Vec<FitOnLinearStep>,
+    /// ホスト forward が形状検査をする層（Linear と、p = 0 でも rank 4 を要求する Dropout2d）を
+    /// 元の層順に並べたもの。`run_fit_on` が「ホストの `fit` と同じ形状エラー」を同じバッチ位置で返す
+    /// ために使う（決定記録 §9。恒等層を列から外した `steps` だけでは再現できない）。
+    pub(in crate::compat) forward_checks: Vec<ForwardCheck>,
+}
+
+/// ホスト forward の形状検査の対象（[`FitOnLayerPlan::forward_checks`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compat) enum ForwardCheck {
+    /// Linear（重み `[in, out]`）。入力は rank 2 で列数が `in` と一致する必要がある。
+    Linear {
+        in_features: usize,
+        out_features: usize,
+    },
+    /// p = 0 の Dropout2d。恒等写像だが `dropout2d_forward` は p = 0 でも rank 4 を要求する。
+    Dropout2d,
 }
 
 impl FitOnLayerPlan {
@@ -56,6 +72,67 @@ impl FitOnLayerPlan {
                 .steps
                 .iter()
                 .all(|s| matches!(s.activation, Activation::None | Activation::Relu))
+    }
+
+    /// ホストの `fit` の最初の forward と同じ形状エラーを、`x_batch` の形状から静的に再現する
+    /// （`gemm_out_shape`・`dropout2d_forward` と同じ関数・同じ variant。決定記録 §9）。
+    /// 通れば最終出力の形状を返す（損失の y の形状検査に使う）。バッチごとに呼ぶ（形状はバッチ内の行数以外で変わらない）。
+    pub(in crate::compat) fn host_forward_shape_check(
+        &self,
+        x_shape: &[usize],
+    ) -> Result<Vec<usize>, AutodiffError> {
+        let mut cur: Vec<usize> = x_shape.to_vec();
+        for c in &self.forward_checks {
+            match *c {
+                ForwardCheck::Linear {
+                    in_features,
+                    out_features,
+                } => {
+                    cur = fandhe_ai_tensor_core::gemm_out_shape(&cur, &[in_features, out_features])
+                        .map_err(AutodiffError::Shape)?;
+                }
+                ForwardCheck::Dropout2d => {
+                    if cur.len() != 4 {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::RankMismatch {
+                                expected: 4,
+                                actual: cur.len(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    /// 計画（恒等層を除いた Linear＋活性化の列）から、常駐チェーンの `ChainStep` 列を組む。
+    /// `leaves` は `snapshot_resident_params` が返す、`trainable_parameters()` と同じ順
+    /// （層順に weight → bias〈ある場合のみ〉）の葉。過不足があれば `None`（呼び出し元は内部エラー扱い）。
+    /// 既存の `build_device_chain_steps` は元の層列を見るため p = 0 の Dropout 系を含むモデルで `None` に
+    /// なる（§17 項目 4）。学習・評価とも計画側で組んでその差を吸収する。
+    pub(in crate::compat) fn chain_steps<'a, 't>(
+        &self,
+        leaves: &'a [ResidentLeaf<'t>],
+    ) -> Option<
+        Vec<(
+            &'a ResidentLeaf<'t>,
+            Option<&'a ResidentLeaf<'t>>,
+            Activation,
+        )>,
+    > {
+        let mut cursor = leaves.iter();
+        let mut out = Vec::with_capacity(self.steps.len());
+        for s in &self.steps {
+            let weight = cursor.next()?;
+            let bias = if s.has_bias {
+                Some(cursor.next()?)
+            } else {
+                None
+            };
+            out.push((weight, bias, s.activation));
+        }
+        cursor.next().is_none().then_some(out)
     }
 
     /// 理由文・ログ用の 1 行要約（層添字・bias・活性化）。
@@ -404,7 +481,27 @@ impl Sequential {
                 Class::Identity => {}
             }
         }
-        Ok(FitOnLayerPlan { steps })
+        // 4) ホスト forward の形状検査の対象を元の層順に並べる（Linear と Dropout2d）。
+        let mut forward_checks = Vec::new();
+        for (i, spec) in self.specs.iter().enumerate() {
+            match spec {
+                LayerSpec::Linear { .. } => {
+                    if let Some(l) = layers[i].as_linear() {
+                        let w = l.weight().shape();
+                        forward_checks.push(ForwardCheck::Linear {
+                            in_features: w.first().copied().unwrap_or(0),
+                            out_features: w.get(1).copied().unwrap_or(0),
+                        });
+                    }
+                }
+                LayerSpec::Dropout2d { .. } => forward_checks.push(ForwardCheck::Dropout2d),
+                _ => {}
+            }
+        }
+        Ok(FitOnLayerPlan {
+            steps,
+            forward_checks,
+        })
     }
 
     /// 検証データの eval 経路（`predict_device_chain`）が使えるかを store なしで判定する。

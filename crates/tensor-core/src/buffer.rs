@@ -411,6 +411,25 @@ pub trait MemoryOps {
     /// `numel() == 0` の場合は FFI を呼ばず空 `Tensor` を返す。
     fn download(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError>;
 
+    /// 複数の `buffers` を、**可能なら 1 回の同期**でまとめてホストへダウンロードする
+    /// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
+    /// ホスト待ち ≤ 1」。`fit_on` の終了時にパラメータと Adam の `m`・`v` を取り出すために使う）。
+    ///
+    /// 戻り値は `buffers` と同じ順序・同じ個数で、各要素は [`Self::download`] と同じ内容。
+    /// 復帰時点でホストデータが確定している契約も同じ。空スライスは空の `Vec`。
+    ///
+    /// # デフォルト実装
+    ///
+    /// `download` の逐次呼び出し（後方互換。同期点の数は `buffers.len()` になりうる）。
+    /// 「全バッファの読み出しを発行してから 1 回だけ待つ」ことができるバックエンドが上書きする
+    /// （object-safe な非破壊拡張。`download_owned` と同じ流儀）。
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        buffers.iter().map(|b| self.download(b)).collect()
+    }
+
     /// `buffer` を所有権ごと受け取ってホストへダウンロードする（イシュー #3672）。
     ///
     /// 呼び出し元が以後バッファを使わないとき、コピーを省けるバックエンド（CPU は

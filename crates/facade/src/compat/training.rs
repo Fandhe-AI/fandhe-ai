@@ -38,6 +38,9 @@
 //! 変わらない。
 
 use super::progress::{StderrLineWriter, emit_epoch_line, format_epoch_line};
+
+// イシュー #4376: `fit_on` 系の GPU 学習ループ本体。
+mod fit_on_loop;
 use crate::optim::{
     Adadelta, AdadeltaConfig, Adagrad, AdagradConfig, Adam, AdamConfig, AdamW, AdamWConfig, Adamax,
     AdamaxConfig, GradScaler, GradScalerConfig, Lamb, LambConfig, LbfgsConfig, NAdam, NAdamConfig,
@@ -45,6 +48,7 @@ use crate::optim::{
 };
 use crate::{AutodiffError, Tensor};
 use fandhe_ai_autodiff::Reduction;
+use fit_on_loop::FitOnHooks;
 use std::io::Write;
 use std::time::Instant;
 // 非 `pub` の use のみ（`loss_ops` モジュール自体は facade へ公開しない。
@@ -621,6 +625,10 @@ mod fit_verbose_tests;
 // イシュー #4375: `fit_on` 系の公開入口を通すテスト。
 #[cfg(test)]
 mod fit_on_tests_4375;
+
+// イシュー #4376: `fit_on` 系の学習ループ（epoch ループ・転送の計数・E2・学習率）のテスト。
+#[cfg(test)]
+mod fit_on_loop_tests_4376;
 
 #[cfg(test)]
 mod fit_config_default_tests {
@@ -2881,7 +2889,9 @@ impl Sequential {
     ///    する（いずれかが学習打ち切りを要求しても、当該 epoch の他の
     ///    callback は必ず処理してから打ち切る）。
     ///    - [`super::callbacks::Callback::ModelCheckpoint`][]: 監視値と
-    ///      `self` から `observe`（スナップショット更新）する。
+    ///      `self` から `observe`（スナップショット更新）する（GPU の `fit_on` 系では、常駐 store から
+    ///      重みを取る経路が入る #4377 以降の挙動。それまでは `Unsupported` で拒否する。
+    ///      [`Self::fit_on`] の「現在の状態（段階的導入）」参照）。
     ///      [`super::callbacks::ModelCheckpoint::to_file`] でパスを
     ///      指定していれば、スナップショット更新時に safetensors
     ///      ファイルへも書き出す（イシュー #2073。失敗した場合は
@@ -3447,8 +3457,11 @@ impl Sequential {
     ///
     /// # 現在の状態（段階的導入）
     ///
-    /// 本入口は公開形と静的事前検査（E1）まで。学習ループ本体は #4376 で入るため、段階 1 の
-    /// 構成でも現時点では `Unsupported` を返す（暗黙に CPU の [`Self::fit`] へ落とさない）。
+    /// 学習ループ本体（epoch ループ・shuffle・バッチ転送・`History`・終了時のホストへの書き戻し）は
+    /// #4376 で入った。段階 1 の構成は常駐 store 上のチェーンで学習し、`Err` のときは呼び出し前の
+    /// モデル重み・optimizer の状態・学習率が残る（暗黙に CPU の [`Self::fit`] へ落とさない）。
+    /// `ModelCheckpoint` と `restore_best_weights = true` の `EarlyStopping` は、常駐 store から重みを
+    /// 取る経路（#4377）が入るまで `Unsupported` で拒否する。
     ///
     /// # Errors
     ///
@@ -3526,8 +3539,9 @@ impl Sequential {
     /// [`FitConfig::drop_last`] は拒否しない。検証データを指定した場合は、検証の評価経路
     /// （現状は Linear と直後の ReLU だけ）が使えない構成を E1 で拒否する。
     ///
-    /// 学習ループ本体は #4376・callbacks／evaluate／predict は #4377 で入るため、現時点では
-    /// 段階 1 の構成でも `Unsupported` を返す。
+    /// 学習ループ本体は #4376 で入った。重みのスナップショットを要する callback
+    /// （`ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping`）と、`evaluate`／`predict`
+    /// の GPU 版は #4377 の担当で、それまで前者は `Unsupported` で拒否する。
     ///
     /// # Examples
     ///
@@ -3599,6 +3613,7 @@ impl Sequential {
         callbacks: &[Callback],
         has_validation: bool,
         has_split: bool,
+        has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
         let ctx = format!("Sequential::{method}");
         let bk = AutodiffError::Backend;
@@ -3684,8 +3699,22 @@ impl Sequential {
                         "{ctx}: Callback::Swa は GPU の学習ループでは未対応"
                     )));
                 }
+                // 重みのスナップショットを要する callback は、常駐 store から取る経路（#4377）が入るまで
+                // 拒否する。ホストの `state_dict()` から取ると学習前の古い重みを保存してしまうため
+                // （fail-closed。副作用なしのここで拒否する）。
+                Callback::ModelCheckpoint(_) => {
+                    return Err(unsup(format!(
+                        "{ctx}: Callback::ModelCheckpoint は GPU の学習ループでは未対応\
+                         （常駐 store からの重みのスナップショットは #4377 で対応）"
+                    )));
+                }
+                Callback::EarlyStopping(es) if es.restores_best_weights() => {
+                    return Err(unsup(format!(
+                        "{ctx}: EarlyStopping::restore_best_weights(true) は GPU の学習ループでは\
+                         未対応（常駐 store からの重みのスナップショットは #4377 で対応）"
+                    )));
+                }
                 Callback::EarlyStopping(_)
-                | Callback::ModelCheckpoint(_)
                 | Callback::LrSchedule(_)
                 | Callback::CsvLogger(_)
                 | Callback::JsonLogger(_)
@@ -3704,33 +3733,23 @@ impl Sequential {
                 構成では GPU で評価できない。#4377 で拡張予定）"
             )));
         }
+        // 8) 分類 metrics のクラス幅（決定記録 §4・§6）。検証でデバイス行 argmax を使うのは、検証データと
+        // metrics がともにあるときだけ。予測クラスは f32 の添字で表すため C <= 2^24 でなければならず、
+        // 最終 Linear の幅（ホストの形状メタデータ）から静的に判定できる。ログ初期化・store 作成・最初の
+        // epoch の更新より前に拒否する（検証の argmax で初めて落ちると、更新後のエラーになる）。
+        if has_validation
+            && has_metrics
+            && let Some(last) = plan.steps.last()
+            && last.out_features > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
+        {
+            return Err(unsup(format!(
+                "{ctx}: 分類 metrics はクラス数 C <= {}（予測クラスを f32 の添字で表すため）でなければ GPU の\
+                 学習ループでは未対応（最終層の幅 {}）",
+                fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES,
+                last.out_features
+            )));
+        }
         Ok(plan)
-    }
-
-    /// `fit_on` 系の本体（イシュー #4375 の範囲）。`run_fit` と同じローダー構築で
-    /// `batch_size == 0`・行数不一致を既存と同じエラーにし、その後は #4376 までの暫定として
-    /// fail-closed の `Unsupported` を返す（CPU の `run_fit` へは委譲しない）。
-    fn run_fit_on<T: FitTarget>(
-        method: &'static str,
-        x: &Tensor<f32>,
-        y: &Tensor<T>,
-        config: FitConfig,
-        plan: &FitOnLayerPlan,
-    ) -> Result<History, AutodiffError> {
-        let to_invalid_arg = |e: fandhe_ai_tensor_core::data::DataError| {
-            AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
-        };
-        let x_dataset = TensorDataset::new(x.clone()).map_err(to_invalid_arg)?;
-        let y_dataset = TensorDataset::new(y.clone()).map_err(to_invalid_arg)?;
-        let loader_config = DataLoaderConfig::new(config.batch_size)
-            .shuffle(config.shuffle)
-            .drop_last(config.drop_last);
-        let _loader =
-            DataLoader::new((x_dataset, y_dataset), loader_config).map_err(to_invalid_arg)?;
-        Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-            "Sequential::{method}: GPU の学習ループは未実装（#4376。結線計画 {}）",
-            plan.summary()
-        ))))
     }
 
     /// `method`（呼び出し元の公開メソッド名。[`Self::fit`]／
@@ -4180,25 +4199,28 @@ impl Sequential {
 
         // (2.4) GPU 固有の静的事前検査（E1。イシュー #4375・決定記録 §4）。位置は既存の検証群の
         // 直後・`EarlyStopping` のリセット／ロガー／EMA／SWA の `begin_fit` より前（モード変更前）。
-        // 失敗時は既存の早期 return と同じく `compiled` を書き戻すだけでよい。
-        // GPU の学習ループは #4376 まで未実装で、E1 通過後も確定的に `Unsupported` を返す。
-        // EarlyStopping のリセットやロガーの `begin_fit`（truncate・ヘッダ書き込み）より前に
-        // 返し、既存のログ・EarlyStopping の状態を壊さない（P0 指摘の是正）。
-        if let FitPath::Device(device) = path {
-            let outcome = self
-                .fit_on_precheck(
-                    device,
-                    method,
-                    &config,
-                    &compiled,
-                    callbacks,
-                    validation.is_some(),
-                    split_at.is_some(),
-                )
-                .and_then(|plan| Self::run_fit_on(method, x, y, config, &plan));
-            self.compiled = Some(compiled);
-            return outcome;
-        }
+        // 失敗時は既存の早期 return と同じく `compiled` を書き戻すだけでよい。通った後は Host と
+        // 同じ順（リセット → `begin_fit` → train モード → 本体 → `end_fit` → 復元。#4376 で処理順を戻した）。
+        let fit_on_plan = if let FitPath::Device(device) = path {
+            match self.fit_on_precheck(
+                device,
+                method,
+                &config,
+                &compiled,
+                callbacks,
+                validation.is_some(),
+                split_at.is_some(),
+                !metrics.is_empty(),
+            ) {
+                Ok(plan) => Some((device, plan)),
+                Err(e) => {
+                    self.compiled = Some(compiled);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
 
         // (2.5) EarlyStopping はこの fit 呼び出しの開始時に必ずリセット
         // する（本メソッド doc「fit 呼び出しをまたぐ状態の扱い」節）。
@@ -4262,20 +4284,36 @@ impl Sequential {
         let prev_training = self.training();
         self.set_training(true);
 
-        let result = self.run_fit(
-            method,
-            &mut compiled,
-            x,
-            y,
-            config,
-            weights,
-            validation,
-            callbacks,
-            metrics,
-            custom_step,
-            prefetch,
-            progress,
-        );
+        let result = match &fit_on_plan {
+            Some((device, plan)) => self.run_fit_on(
+                method,
+                &mut compiled,
+                *device,
+                plan,
+                x,
+                y,
+                config,
+                validation,
+                callbacks,
+                metrics,
+                progress,
+                &FitOnHooks::current(),
+            ),
+            None => self.run_fit(
+                method,
+                &mut compiled,
+                x,
+                y,
+                config,
+                weights,
+                validation,
+                callbacks,
+                metrics,
+                custom_step,
+                prefetch,
+                progress,
+            ),
+        };
 
         // SWA: `Err` 終了時は begin_fit で戻した生の重みから平均化重みへ復帰する（イシュー #3058）。
         if result.is_err() {
@@ -4543,6 +4581,8 @@ impl Sequential {
                             )));
                         }
                     };
+                    #[cfg(test)]
+                    fit_on_loop::record_train_batch(&x_batch);
                     let n_batch = x_batch.shape().first().copied().unwrap_or(0);
 
                     // `updated == None` は AMP 有効時に非有限勾配で

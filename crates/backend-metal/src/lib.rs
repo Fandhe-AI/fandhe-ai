@@ -617,6 +617,9 @@ pub mod mse;
 // CrossEntropy（mean）部品（イシュー #4365。常駐学習チェーン用）。起動は macOS 限定の
 // `cross_entropy`、検査・復号規則の純関数は cfg なしの `cross_entropy_model`
 // （`row_kernel` と同じ設計判断。Linux CI で単体テストが回る）。公開面は増やさない。
+// 行ごとの argmax（イシュー #4376。検証の予測クラスだけを読み出す部品。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod argmax_rows;
 #[cfg(target_os = "macos")]
 pub(crate) mod cross_entropy;
 pub(crate) mod cross_entropy_model;

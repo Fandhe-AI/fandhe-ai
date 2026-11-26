@@ -29,7 +29,7 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::kernels_arg_reduce;
 use crate::kernels_reduce::REDUCE_BLOCK_DIM;
-use crate::memory::readback;
+use crate::memory::{CudaArg, CudaArgMut, readback};
 use crate::nvrtc::compile_ptx;
 use crate::reduce::validate_axis_layout;
 
@@ -134,6 +134,8 @@ pub struct CudaArgReduce {
     argmin_axis_f32: CudaFunction,
     argmin_all_partial_f32: CudaFunction,
     argmin_all_finalize_f32: CudaFunction,
+    /// 行ごとの argmax のデバイス入出力版（イシュー #4376。出力は `float` の添字）。
+    argmax_rows_f32: CudaFunction,
 }
 
 impl CudaArgReduce {
@@ -174,6 +176,10 @@ impl CudaArgReduce {
             kernels_arg_reduce::REDUCE_ARGMIN_ALL_FINALIZE_F32,
             "reduce_argmin_all_finalize_f32"
         );
+        let argmax_rows_f32 = compile_and_load!(
+            kernels_arg_reduce::REDUCE_ARGMAX_ROWS_F32,
+            "reduce_argmax_rows_f32"
+        );
 
         Ok(Self {
             stream: device.stream().clone(),
@@ -184,6 +190,7 @@ impl CudaArgReduce {
             argmin_axis_f32,
             argmin_all_partial_f32,
             argmin_all_finalize_f32,
+            argmax_rows_f32,
         })
     }
 
@@ -315,6 +322,56 @@ impl CudaArgReduce {
         inner: usize,
     ) -> Result<Vec<i32>, CudaError> {
         self.run_axis_f32(a, outer, axis_len, inner, "argmax", &self.argmax_axis_f32)
+    }
+
+    /// 行ごとの `argmax`（`logits` は `[m, c]` の `m*c` 要素・`out` は `m` 要素）をデバイス入出力で積む
+    /// （同期しない。イシュー #4376。`BackendOps::argmax_rows_device_tracked` の CUDA 本体）。出力は添字を
+    /// `f32` で書く（`c <= 2^24` は呼び出し元が `argmax_rows_plan` で保証済み。本関数も再検査する）。
+    /// `m`・`c` は非 0 かつ `m*c <= i32::MAX`、実長は `m*c`／`m` と一致することを起動前に検査する。
+    pub(crate) fn launch_argmax_rows_device_f32(
+        &self,
+        logits: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        m: usize,
+        c: usize,
+    ) -> Result<(), CudaError> {
+        let numel = m.checked_mul(c).ok_or_else(|| CudaError::InvalidShape {
+            detail: format!("argmax_rows: m * C overflows usize: m={m}, C={c}"),
+        })?;
+        let ok = m > 0
+            && c > 0
+            && c <= fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
+            && numel <= i32::MAX as usize
+            && logits.len() == numel
+            && out.len() == m;
+        if !ok {
+            return Err(CudaError::InvalidShape {
+                detail: format!(
+                    "argmax_rows: invalid launch: m={m}, C={c}, logits_len={}, out_len={}",
+                    logits.len(),
+                    out.len()
+                ),
+            });
+        }
+        let (m_i, c_i) = (m as i32, c as i32);
+        let cfg = LaunchConfig {
+            grid_dim: ((m as u32).div_ceil(REDUCE_BLOCK_DIM), 1, 1),
+            block_dim: (REDUCE_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.with_driver_call(|| {
+            // SAFETY: 実長を上で `logits.len() == m*c`・`out.len() == m`（`m*c <= i32::MAX`）と検査済み。
+            // カーネル `reduce_argmax_rows_f32` は `s < m` の手動境界チェック（REQ-8）のもとで
+            // `in[s*c + a]`（`a < c`、行起点は `long long`）を読み `out[s]` を 1 回だけ書くため、
+            // 読み書きの範囲は検査済みの 2 本の長さに収まる。シグネチャは `(in, out, int m, int c)`。
+            unsafe {
+                let mut builder = self.stream.launch_builder(&self.argmax_rows_f32);
+                logits.push(&mut builder);
+                out.push(&mut builder);
+                builder.arg(&m_i).arg(&c_i).launch(cfg)?;
+            }
+            Ok(())
+        })
     }
 
     /// 単一軸 `argmin`（イシュー #1948）。[`Self::run_argmax_axis_f32`]

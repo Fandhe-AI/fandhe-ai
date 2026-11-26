@@ -372,16 +372,20 @@ impl MetalMemory {
     // 読み出しは `MetalBuffer::read_to_vec` 経由のため、宛先 `Vec` の作り方は
     // readback 宛先ポリシー（`crate::readback_policy`。イシュー #2112。既定 OFF）の対象になる。
     fn download_inner(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, MetalError> {
+        // ホスト実体化の同期点（イシュー #1017）: `read_to_vec` の前に
+        // `context.rs::MetalContext::synchronize` を挟み、コマンドバッファ
+        // 共有バッチに積まれた dispatch の GPU 完了を待つ。
+        self.context.synchronize()?;
+        self.read_synchronized(buffer)
+    }
+
+    /// 同期済みを前提にバッファを読む（`download_inner` の同期後半。イシュー #4376）。
+    /// `download_many` が同期を 1 回にまとめるため、本関数自体は `synchronize` を呼ばない
+    /// （共有コンテキストへ別処理が投入されても各読み出しがそれを待たない）。
+    fn read_synchronized(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, MetalError> {
         let handle = buffer
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(MetalError::DeviceUnavailable)?;
-        // ホスト実体化の同期点（イシュー #1017）: `read_to_vec` の前に
-        // `context.rs::MetalContext::synchronize` を挟み、コマンドバッファ
-        // 共有バッチに積まれた dispatch（`sgd.rs::MetalSgd::run` 等）の
-        // GPU 完了を待つ。UMA（`StorageModeShared`）は物理メモリ共有のみを
-        // 保証し、GPU 実行完了前に `contents()` を読む未定義動作を防ぐ
-        // ためには本呼び出しが必須（モジュール冒頭コメント参照）。
-        self.context.synchronize()?;
         let data = match &handle.buffer {
             // 空バッファは実転送が無いため診断カウンタ（`host_downloads`）へ計上しない。
             None => Vec::new(),
@@ -425,6 +429,34 @@ impl MemoryOps for MetalMemory {
             return Err(BackendError::DeviceMismatch);
         }
         self.download_inner(buffer).map_err(map_metal_error)
+    }
+
+    /// 先に 1 回だけ `context.synchronize()` で GPU 完了を待ち、その後で全バッファを読む
+    /// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
+    /// ホスト待ち ≤ 1」）。`download_inner` を逐次に呼ぶと各呼び出しが `synchronize` を挟むため、
+    /// 本メソッドは同期呼び出しを 1 回に束ねる。検査は [`Self::download`] と同じ（ハンドル型）。
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        if buffers.is_empty() {
+            return Ok(Vec::new());
+        }
+        for buffer in buffers {
+            if buffer.downcast_handle::<MetalBufferHandle>().is_none() {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        // 複数のコマンドバッファに分かれていても待ちは最後の 1 個に集約する（完了とエラー伝播は
+        // `synchronize` と同じ。`MetalContext::synchronize_coalesced`）。
+        self.context
+            .synchronize_coalesced()
+            .map_err(map_metal_error)?;
+        // 同期は上の 1 回だけ。以降は同期なしの `read_synchronized` で読む。
+        buffers
+            .iter()
+            .map(|b| self.read_synchronized(b).map_err(map_metal_error))
+            .collect()
     }
 
     /// [`MemoryOps::upload_into`] の Metal 実装（イシュー #1555）。

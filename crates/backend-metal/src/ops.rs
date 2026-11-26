@@ -3773,6 +3773,31 @@ impl BackendOps for MetalBackendOps {
         self.cross_entropy_loss_device_impl(logits, targets, token)
     }
 
+    /// 行ごとの argmax の Metal オーバーライド（イシュー #4376。常駐チェーンの検証が予測クラスだけを
+    /// 読み出す部品）。encode のみで待たない。検査順は device → 形状（`argmax_rows_plan`）→ downcast →
+    /// context → 確保 → encode。**Mac 実機では未検証**（Linux では `cargo check --target
+    /// aarch64-apple-darwin` までで、MSL のコンパイルと実行には Mac mini 等の実機が要る）。
+    fn argmax_rows_device_tracked(
+        &self,
+        logits: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        if logits.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let (m, c) = fandhe_ai_tensor_core::argmax_rows_plan(logits.shape())?;
+        let logits_buf = metal_buffer_ref(logits, "argmax_rows_device: logits")?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let kernel = context_cache::cached_argmax_rows(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = static_metal_memory()?.alloc_zeroed(&[m])?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "argmax_rows_device: output")?;
+        kernel
+            .encode_tracked(&ctx, logits_buf, out_buf, m, c, token)
+            .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
     /// CrossEntropy（mean）backward の Metal オーバーライド（#4365）。理由・`_into` の扱いは
     /// [`Self::cross_entropy_loss_device_tracked`] と同じ。
     fn cross_entropy_loss_backward_device_tracked(

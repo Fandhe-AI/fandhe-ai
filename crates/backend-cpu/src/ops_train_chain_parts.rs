@@ -821,6 +821,41 @@ pub(super) fn cross_entropy_loss_device_core(
     }
 }
 
+/// `argmax_rows_device_tracked` の本体（イシュー #4376。`BackendOps::argmax_rows_device_tracked` の契約）。
+/// 出力は shape `[m]` で、各要素はクラス添字を `f32` で表した値。走査は `reduction::argmax`
+/// （`dim = Some(1)`）と同じ: 昇順・`v > best` の厳密比較のみ更新（タイは最初の添字）・NaN は無視
+/// （全要素 NaN の行は 0）。形状検査は全バックエンド共通の `argmax_rows_plan`。
+pub(super) fn argmax_rows_device_core(
+    logits: &DeviceBuffer<f32>,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    if logits.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    let (m, c) = fandhe_ai_tensor_core::argmax_rows_plan(logits.shape())?;
+    // `argmax_rows_plan` は rank 2 の `[m, C]` を確認済みだが、積が `usize` を超える形状でも panic せず
+    // 型付きエラーにするため、バッファ参照の前に `checked_mul` で確かめる（`ce_inputs` と同じ）。
+    let numel = m.checked_mul(c).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    let x = cpu_buffer_prefix(logits, numel)?;
+    let mut out = Vec::with_capacity(m);
+    for row in x.chunks_exact(c) {
+        let mut best: Option<f32> = None;
+        let mut best_idx = 0usize;
+        for (j, &v) in row.iter().enumerate() {
+            if v.is_nan() {
+                continue;
+            }
+            if best.is_none_or(|b| v > b) {
+                best = Some(v);
+                best_idx = j;
+            }
+        }
+        out.push(best_idx as f32);
+    }
+    wrap(out, vec![m])
+}
+
 /// `cross_entropy_loss_backward_device_tracked`／`..._into_tracked` の共有本体。出力は `logits.shape()`。
 /// `d = (softmax(logits) − onehot(t)) · scale`（`softmax_along`・`cross_entropy_loss_vjp` と同順）。
 pub(super) fn cross_entropy_loss_backward_device_core(
@@ -1120,5 +1155,73 @@ mod ce_tests_4363 {
             }
         }
         assert_eq!(host(&s), vec![9.0]);
+    }
+}
+
+/// `argmax_rows_device_core`（イシュー #4376）のテスト。参照は同じ CPU の `reduction::argmax`
+/// （`dim = Some(1)`）で、タイ・NaN・±0・全 NaN の行・大きい C を含む。
+#[cfg(test)]
+mod argmax_rows_tests_4376 {
+    use super::*;
+
+    fn upload(data: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
+        shared_cpu_memory().wrap_vec(data, shape.to_vec()).unwrap()
+    }
+
+    fn host(b: &DeviceBuffer<f32>) -> Vec<f32> {
+        buffer_slice(b).unwrap().to_vec()
+    }
+
+    #[test]
+    fn matches_the_host_argmax_reference_including_ties_nan_and_signed_zero() {
+        let nan = f32::NAN;
+        let rows: Vec<Vec<f32>> = vec![
+            vec![nan, nan, nan],    // 全要素 NaN → 0
+            vec![nan, 3.0, 3.0],    // NaN を飛ばし、タイは最初の添字 → 1
+            vec![-0.0, 0.0, -1.0],  // ±0 は同値 → 0
+            vec![1.0, 5.0, 5.0],    // タイ → 1
+            vec![-3.0, -2.0, -2.5], // 負値の最大 → 1
+            vec![f32::NEG_INFINITY, f32::INFINITY, 0.0],
+        ];
+        let c = 3usize;
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let m = rows.len();
+        let t = fandhe_ai_tensor_core::Tensor::new(flat.clone(), &[m, c]).unwrap();
+        let reference = crate::reduction::argmax(&t, Some(1)).unwrap();
+        let out = argmax_rows_device_core(&upload(flat, &[m, c])).unwrap();
+        assert_eq!(out.shape(), [m]);
+        let got: Vec<i32> = host(&out).iter().map(|&v| v as i32).collect();
+        assert_eq!(got.as_slice(), reference.as_slice().unwrap());
+        assert_eq!(got, vec![0, 1, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_large_class_count_is_exact_and_over_the_bound_is_rejected() {
+        let c = 5000usize;
+        let mut row = vec![0.0f32; c];
+        row[4321] = 1.0;
+        let out = argmax_rows_device_core(&upload(row, &[1, c])).unwrap();
+        assert_eq!(host(&out), vec![4321.0]);
+        // f32 が整数を損失なく表せる上限（2^24）を超える C は書き込み前に拒否する。
+        let over = fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES + 1;
+        let lg = upload(vec![0.0; over], &[1, over]);
+        let r = argmax_rows_device_core(&lg);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+    }
+
+    #[test]
+    fn shape_and_empty_errors_are_typed() {
+        let rank3 = upload(vec![0.5; 8], &[2, 2, 2]);
+        assert!(matches!(
+            argmax_rows_device_core(&rank3),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        for shape in [[0usize, 4], [3, 0]] {
+            let lg = upload(vec![], &shape);
+            assert!(matches!(
+                argmax_rows_device_core(&lg),
+                Err(BackendError::Unsupported(_))
+            ));
+        }
     }
 }

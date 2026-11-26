@@ -173,10 +173,30 @@ impl HostStaging {
     /// 追加コストは無視できる。
     pub(crate) fn as_slice(&self) -> Result<&[f32], CudaError> {
         match self {
-            HostStaging::Pinned(p) => Ok(p.as_slice()?),
+            HostStaging::Pinned(p) => {
+                crate::gemm::diag_count_event_sync();
+                Ok(p.as_slice()?)
+            }
             #[cfg(any(test, feature = "internal-diagnostics"))]
             HostStaging::Pageable(v) => Ok(v.as_slice()),
         }
+    }
+
+    /// `stream.synchronize()` が**成功した後**に、転送済みの内容を `Vec` へ複製する（イシュー #4376・
+    /// PR #4470 レビュー指摘。`CudaMemory::download_many_inner` 専用）。
+    ///
+    /// 実装は [`Self::as_slice`] に委ねる（`unsafe` なし・`stream_synced_slice` を使わない）。呼び出し元契約により
+    /// この staging の event は `memcpy_dtoh` 直後の記録が `stream.synchronize()` の成功で**完了済み**なので、
+    /// `as_slice` 内部の `event.synchronize()` は待ちを生まない（完了済み event の照会）。ストリームへの
+    /// `wait`・event の再記録を一切しないため、(1) ドライバ失敗は `CudaError` で返り（`record_err` による
+    /// 握りつぶし・遅延もない）、(2) 返却後に pool が同サイズの別 staging を置換して drop しても、
+    /// `PinnedHostSlice::drop` の event 同期は完了済み event に対するもので待たない（決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §12 の待ち上限を超えない）。
+    ///
+    /// 呼び出し元の契約: この staging へ発行した `memcpy_dtoh` が、同じ `stream` の `synchronize()` の成功で
+    /// すべて完了済みであること（未完了なら読み出しが DMA と競合する）。
+    pub(crate) fn copy_out_after_stream_sync(&self) -> Result<Vec<f32>, CudaError> {
+        Ok(self.as_slice()?.to_vec())
     }
 
     /// H2D pinned staging（イシュー #1585・下部「H2D 用ステージング」節）
@@ -190,7 +210,10 @@ impl HostStaging {
     /// していることが保証される）。
     pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [f32], CudaError> {
         match self {
-            HostStaging::Pinned(p) => Ok(p.as_mut_slice()?),
+            HostStaging::Pinned(p) => {
+                crate::gemm::diag_count_event_sync();
+                Ok(p.as_mut_slice()?)
+            }
             #[cfg(any(test, feature = "internal-diagnostics"))]
             HostStaging::Pageable(v) => Ok(v.as_mut_slice()),
         }

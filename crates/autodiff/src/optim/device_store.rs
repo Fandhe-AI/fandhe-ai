@@ -126,7 +126,8 @@ mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
-    ResidentChainOptimizer, export_adam_state, import_adam_state, read_train_chain_grads,
+    ResidentChainOptimizer, evaluate_device_chain_loss, export_adam_state, import_adam_state,
+    read_train_chain_grads, sync_params_and_optimizer_state_to_host,
     train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
@@ -1300,6 +1301,54 @@ enum ChainInput<'a> {
     Resident(&'a DeviceBuffer<f32>),
 }
 
+/// `argmax_rows_device_tracked` が `f32` で書いたクラス添字 `[m]` を `i32` へ戻す。各要素が有限・整数・
+/// 非負・`ARGMAX_ROWS_MAX_CLASSES` 以下であることを確かめ、満たさなければ型付きエラー（丸めた値を
+/// 黙って受け入れない。イシュー #4376）。
+fn classes_from_f32_indices(t: &Tensor<f32>) -> Result<Tensor<i32>, BackendError> {
+    let host = t.contiguous();
+    let src = host.as_slice().ok_or_else(|| {
+        BackendError::InvalidArgument("argmax_rows: class buffer is not contiguous".to_string())
+    })?;
+    let max = fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES as f32;
+    let mut out = Vec::with_capacity(src.len());
+    for &v in src {
+        if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > max {
+            return Err(BackendError::InvalidArgument(format!(
+                "argmax_rows: device returned an invalid class index {v}"
+            )));
+        }
+        out.push(v as i32);
+    }
+    Tensor::new(out, t.shape()).map_err(BackendError::ShapeMismatch)
+}
+
+/// `predict_device_chain_core` の末尾処理（イシュー #4376 の PR #4470 レビュー指摘）。
+/// `Logits` は従来どおり最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
+/// デバイス上で損失スカラーを求め、loss（と `want_classes` のときだけ**デバイス上で求めた予測クラス
+/// `[m]`**）を 1 回の `download_many`（待ち 1）で取り出す。logits `[m, C]` 全体はホストへ転送しない
+/// （転送量は C に比例しない）。fit の検証（`fit_on` の val_loss・metrics）が使う読み取り専用の経路で、
+/// 学習の損失〈`train_step_device_chain`〉と同じデバイス上の損失部品（mean）を共有する。
+enum ChainTail<'a> {
+    Logits,
+    Loss {
+        /// 目標の常駐入力（MSE は `[m, n]`・CE は `upload_class_targets` が置いた `[m]`）。
+        y: &'a DeviceBuffer<f32>,
+        kind: train_chain::ChainLoss,
+        want_classes: bool,
+    },
+}
+
+/// [`ChainTail`] に対応する戻り値。
+enum ChainOutcome {
+    Logits(Tensor<f32>),
+    Loss {
+        loss: f32,
+        /// `want_classes` のときの予測クラス（`[m]`。`argmax_rows_device_tracked` の `f32` 添字を検証して
+        /// `i32` へ戻したもの）。
+        classes: Option<Tensor<i32>>,
+    },
+}
+
 /// チェーンの入力バッファ（借用された常駐入力か、本体が所有する upload 済みバッファ）を返す。
 fn chain_input_ref<'x>(
     borrowed: Option<&'x DeviceBuffer<f32>>,
@@ -2130,6 +2179,23 @@ impl DeviceParamStore {
         input: ChainInput<'_>,
         steps: &[ChainStep<'_, 't>],
     ) -> Result<Tensor<f32>, BackendError> {
+        match self.predict_device_chain_core(tape, input, steps, ChainTail::Logits)? {
+            ChainOutcome::Logits(t) => Ok(t),
+            ChainOutcome::Loss { .. } => Err(BackendError::InvalidArgument(
+                "DeviceParamStore::predict_device_chain: internal tail mismatch".to_string(),
+            )),
+        }
+    }
+
+    /// [`Self::predict_device_chain_once`] の本体。層ループ・scratch 再利用・失敗トークンの事後再検査は
+    /// 共有し、末尾だけ [`ChainTail`] で切り替える（`Logits` は従来と bit 同一）。
+    fn predict_device_chain_core<'t>(
+        &self,
+        tape: &'t Tape,
+        input: ChainInput<'_>,
+        steps: &[ChainStep<'_, 't>],
+        tail: ChainTail<'_>,
+    ) -> Result<ChainOutcome, BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
 
@@ -2182,14 +2248,15 @@ impl DeviceParamStore {
         // 同期点は機構側が入力 1・出力 1 を守る（決定 3）。`Err` は実際の
         // driver 失敗のみで、そのまま伝播する。
         // 常駐入力はホスト入力の API（capture 内で upload する）を通らない（#3250）。
-        if let ChainInput::Host(host) = &input
+        if matches!(tail, ChainTail::Logits)
+            && let ChainInput::Host(host) = &input
             && let Some(result) = tape.ops().linear_chain_forward_captured(host, &resolved)?
         {
             if self.failure_token.is_set() {
                 self.poisoned.store(true, Ordering::SeqCst);
                 return Err(BackendError::StorePoisoned);
             }
-            return Ok(result);
+            return Ok(ChainOutcome::Logits(result));
         }
 
         // 常駐入力の形状検査（#3250）: rank 2、かつ列数が第 1 層 weight の行数と一致。
@@ -2342,8 +2409,85 @@ impl DeviceParamStore {
             None => chain_input_ref(borrowed_input, &input_buf)?,
         };
 
-        // 決定 3: 最終出力側の同期点は download 1 回のみ。
-        let result = mem.download(current)?;
+        // 決定 3: 最終出力側の同期点は download 1 回のみ。`Loss` 末尾は損失スカラーを
+        // デバイス上で求め、loss（と必要なら logits）を 1 回の `download_many` で取り出す。
+        let result = match tail {
+            ChainTail::Logits => ChainOutcome::Logits(mem.download(current)?),
+            ChainTail::Loss {
+                y,
+                kind,
+                want_classes,
+            } => {
+                let ops = tape.ops();
+                let loss_buf = match kind {
+                    train_chain::ChainLoss::Mse => ops.mse_loss_device_tracked(
+                        current,
+                        y,
+                        fandhe_ai_tensor_core::MseReduction::Mean,
+                        &self.failure_token,
+                    )?,
+                    train_chain::ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_device_tracked(current, y, &self.failure_token)?
+                    }
+                };
+                // 予測クラスはデバイス上の行 argmax（タイは最初の添字・NaN は無視。`BackendOps::argmax` と
+                // 同じ契約）で求め、`[m]` だけを loss と同じ `download_many`（待ち 1）で読む。
+                let classes_buf = if want_classes {
+                    Some(ops.argmax_rows_device_tracked(current, &self.failure_token)?)
+                } else {
+                    None
+                };
+                let mut downloaded = match classes_buf.as_ref() {
+                    Some(cb) => mem.download_many(&[&loss_buf, cb])?,
+                    None => mem.download_many(&[&loss_buf])?,
+                }
+                .into_iter();
+                // 取得個数・形状の検査（決定記録 §12。`run_evaluate_with_metrics` と同じスカラー shape `[]`、
+                // クラスは `[m]`）。不一致の読み戻しは先頭要素だけ見て通さず型付きエラーにする。
+                let want_len = if want_classes { 2 } else { 1 };
+                if downloaded.len() != want_len {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "DeviceParamStore::eval_device_chain: download_many returned {} tensors \
+                         (expected {want_len})",
+                        downloaded.len()
+                    )));
+                }
+                let loss_host = downloaded.next().map(|t| t.contiguous());
+                if let Some(t) = loss_host.as_ref()
+                    && !t.shape().is_empty()
+                {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "DeviceParamStore::eval_device_chain: loss shape must be [] (got {:?})",
+                        t.shape()
+                    )));
+                }
+                let loss = loss_host
+                    .as_ref()
+                    .and_then(|t| t.as_slice())
+                    .and_then(|v| v.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        BackendError::InvalidArgument(
+                            "DeviceParamStore::eval_device_chain: loss buffer is empty".to_string(),
+                        )
+                    })?;
+                let classes = match downloaded.next() {
+                    Some(t) => {
+                        let m = current.shape().first().copied().unwrap_or(0);
+                        if t.shape() != [m] {
+                            return Err(BackendError::InvalidArgument(format!(
+                                "DeviceParamStore::eval_device_chain: class shape must be [{m}] \
+                                 (got {:?})",
+                                t.shape()
+                            )));
+                        }
+                        Some(classes_from_f32_indices(&t)?)
+                    }
+                    None => None,
+                };
+                ChainOutcome::Loss { loss, classes }
+            }
+        };
 
         // poison 契約（doc 参照）: download 自体は Ok を返したが、その
         // 間に他スレッドがバッチエラーを検出し failure_token を set

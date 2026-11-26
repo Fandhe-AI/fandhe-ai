@@ -738,6 +738,7 @@ fn expected_counts(n: usize) -> GemmLaunchDiagCounters {
         d2h_calls: 1,
         d2h_bytes: bytes,
         stream_syncs: 1,
+        event_syncs: 0,
         mem_uploads: 0,
         mem_allocs: 0,
     }
@@ -764,6 +765,11 @@ fn gemm_small_launch_counts_exact() {
         .run_tiled_f32(&a, &b, nn, nn, nn)
         .expect("run_tiled_f32");
     let d = gemm_launch_diag_snapshot().since(before);
+    // `event_syncs`（#4376 で追加。pinned readback の event 待ち）はこの件数契約の対象外。
+    let d = GemmLaunchDiagCounters {
+        event_syncs: 0,
+        ..d
+    };
     assert_eq!(d, expected_counts(n), "run_tiled_f32 の件数");
     assert_eq!(verify_bit_identical(&reference, &out), Ok(()));
 
@@ -774,6 +780,10 @@ fn gemm_small_launch_counts_exact() {
     let before = gemm_launch_diag_snapshot();
     let ops_out = ops.gemm_fp32_strict(&ta, &tb).expect("gemm_fp32_strict");
     let d = gemm_launch_diag_snapshot().since(before);
+    let d = GemmLaunchDiagCounters {
+        event_syncs: 0,
+        ..d
+    };
     assert_eq!(d, expected_counts(n), "gemm_fp32_strict の件数");
     assert_eq!(
         verify_bit_identical(&reference, ops_out.as_slice().expect("contiguous")),

@@ -46,7 +46,10 @@ use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 
 use super::train_chain::{ChainMode, ResidentChainLoss};
-use super::{AdamHyperparams, AdamStepKind, AdamStoreState, ChainStep, DeviceParamStore};
+use super::{
+    AdamHyperparams, AdamStepKind, AdamStoreState, ChainInput, ChainOutcome, ChainStep, ChainTail,
+    DeviceParamStore, PREDICT_CAPTURE_WAIT_TIMEOUT,
+};
 
 /// 常駐学習チェーンの更新段（イシュー #4368）。損失の種別とは直交する軸。
 ///
@@ -118,6 +121,74 @@ pub fn train_step_device_chain_with_optimizer<'t>(
         optimizer_entry: true,
     };
     store.train_step_device_chain_with(tape, x, y, steps, mode, true)
+}
+
+/// 常駐チェーンの検証（読み取り専用）: forward → **デバイス上の損失（mean）** →
+/// loss スカラー（と `want_classes` のときだけ**デバイス上で求めた予測クラス `[m]`**）を 1 回の
+/// `download_many`（待ち 1）で取り出す（イシュー #4376。PR #4470 レビュー指摘。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §9「実行時の検証に Tape を使わない」・§12「検証 1 バッチ」の
+/// 転送上限）。logits `[m, C]` 全体の D2H と Tape 経由のホスト argmax・ホスト損失を避けるための入口で、
+/// 転送は loss スカラー（と metrics があるときの `[m]` のクラス添字）だけ。予測クラスは
+/// `BackendOps::argmax_rows_device_tracked`（タイは最初の添字・NaN は無視。`C <= 2^24`）で求める。
+///
+/// 損失部品は学習 step と同じ `mse_loss_device_tracked`／`cross_entropy_loss_device_tracked`
+/// （mean）。params・Adam の状態・`step_count` は変えない（`predict_device_chain_resident` と同じ。
+/// capture 衝突は同じ待ち上限で再試行する）。`y` は MSE が `[m, n]` の常駐入力、CE は
+/// [`super::upload_class_targets`] が置いた `[m]` のクラス添字ハンドル。別 store・別デバイスの
+/// ハンドルは型付きエラー。`Unsupported` はそのまま返す（ホスト経路へ落とさない）。
+pub fn evaluate_device_chain_loss<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    loss: ResidentChainLoss,
+    want_classes: bool,
+) -> Result<(f32, Option<Tensor<i32>>), BackendError> {
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    for h in [x, y] {
+        if h.store_id() != store.store_id {
+            return Err(BackendError::InvalidArgument(
+                "evaluate_device_chain_loss: input belongs to a different DeviceParamStore \
+                 (store_id mismatch)"
+                    .to_string(),
+            ));
+        }
+        if h.device() != store.device {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    // CrossEntropy の目標ハンドルは forward の発行前に学習側と同じ検査（検証済みハンドルか・クラス数が
+    // 最終層の出力幅に一致するか）に通す。通さないと、同じ store の生の f32 入力や幅違いのハンドルが損失
+    // 部品へ届き、CUDA では不正な添字が NaN の損失になりうる（PR #4470 レビュー指摘）。
+    if matches!(loss, ResidentChainLoss::CrossEntropyMean) {
+        store.check_eval_class_targets(x, y, steps)?;
+    }
+    let deadline = std::time::Instant::now() + PREDICT_CAPTURE_WAIT_TIMEOUT;
+    loop {
+        let tail = ChainTail::Loss {
+            y: y.buffer(),
+            kind: loss.into(),
+            want_classes,
+        };
+        match store.predict_device_chain_core(tape, ChainInput::Resident(x.buffer()), steps, tail) {
+            Ok(ChainOutcome::Loss { loss, classes }) => return Ok((loss, classes)),
+            Ok(ChainOutcome::Logits(_)) => {
+                return Err(BackendError::InvalidArgument(
+                    "evaluate_device_chain_loss: internal tail mismatch".to_string(),
+                ));
+            }
+            Err(BackendError::DeviceContextCaptureInProgress { ordinal }) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(BackendError::DeviceContextCaptureInProgress { ordinal });
+                }
+                tape.ops().wait_device_capture_idle(remaining)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし。`loss` も同じ検証に通す）。facade の
@@ -575,6 +646,19 @@ pub fn export_adam_state(
         ));
     }
 
+    build_adam_state_dict(store, &state, m_all, v_all).map(Some)
+}
+
+/// `export_adam_state`／[`sync_params_and_optimizer_state_to_host`] が共有する、連結済みの
+/// `m`・`v`（ホスト）からホスト optimizer の `state_dict()` 形式を組み立てる部分。
+/// 形式を 1 か所に保ち、2 つの書き出し入口が食い違わないようにする。
+fn build_adam_state_dict(
+    store: &DeviceParamStore,
+    state: &AdamStoreState,
+    m_all: &[f32],
+    v_all: &[f32],
+) -> Result<HashMap<String, Tensor<f32>>, AutodiffError> {
+    const WHO: &str = "export_adam_state";
     let mut out = HashMap::with_capacity(5 + store.layout.len() * 2);
     out.insert(
         marker_key(kind_name(state.kind)),
@@ -607,7 +691,115 @@ pub fn export_adam_state(
         out.insert(slot_key(i, "m"), Tensor::new(m.to_vec(), &l.shape)?);
         out.insert(slot_key(i, "v"), Tensor::new(v.to_vec(), &l.shape)?);
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// [`sync_params_and_optimizer_state_to_host`] の戻り値（パラメータ列, Adam 系の `state_dict()` 形式の状態）。
+type SyncedHostState = (Vec<Tensor<f32>>, Option<HashMap<String, Tensor<f32>>>);
+
+/// 常駐 store のパラメータ（Adam 系なら `m`・`v` も）を、**1 回の同期**でホストへ書き出す
+/// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時のホスト待ち ≤ 1」）。
+///
+/// `Tape::sync_device_param_store_to_host`（params を 1 回 download）と [`export_adam_state`]（`m`・`v` を
+/// 各 1 回 download）を続けて呼ぶと待ちが 3 回になるため、`MemoryOps::download_many` で全バッファの読み出しを
+/// まとめて発行する。戻り値は `(パラメータ〈スロット順・`sync_to_host` と同じ並び〉, Adam 系の状態〈
+/// `export_adam_state` と同じキー・値。Adam 系の step が無い store は `None`〉)`。
+///
+/// 検査は両入口と同じ（poison・デバイス・SGD 履歴つき Adam・slot groups・`MemoryOps`）で、download の後に
+/// poison と失敗トークンを再検査する（A08）。公開面ではない（`optim::resident_train_chain` にだけ出す）。
+pub fn sync_params_and_optimizer_state_to_host(
+    store: &DeviceParamStore,
+    tape: &Tape,
+) -> Result<SyncedHostState, AutodiffError> {
+    const WHO: &str = "sync_params_and_optimizer_state_to_host";
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    let adam = store.adam_state;
+    if adam.is_some() {
+        if store.sgd_used {
+            return Err(invalid(
+                WHO,
+                "this store has SGD step() history after Adam steps; the Adam moments are stale",
+            ));
+        }
+        if store.has_slot_groups() {
+            return Err(unsupported(
+                WHO,
+                "param groups are not supported on the chain path",
+            ));
+        }
+    }
+    let mem = tape
+        .ops()
+        .memory_ops()
+        .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
+    let mut bufs = vec![&store.params];
+    if adam.is_some() {
+        let (Some(m_buf), Some(v_buf)) = (store.adam_m.as_ref(), store.adam_v.as_ref()) else {
+            return Err(invalid(
+                WHO,
+                "Adam moment buffers are missing (internal error)",
+            ));
+        };
+        bufs.push(m_buf);
+        bufs.push(v_buf);
+    }
+    let hosts = match mem.download_many(&bufs) {
+        Ok(h) => h,
+        // `export_adam_state` と同じ: 事前拒否では poison せず、失敗トークンで実行失敗が確認された
+        // 場合だけ poison する。
+        Err(e) => {
+            if store.failure_token.is_set() {
+                store
+                    .poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(e.into());
+        }
+    };
+    store.check_not_poisoned()?;
+    if store.failure_token.is_set() {
+        store
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(AutodiffError::Backend(BackendError::StorePoisoned));
+    }
+    if hosts.len() != bufs.len() {
+        return Err(invalid(
+            WHO,
+            "download_many returned an unexpected number of tensors",
+        ));
+    }
+    let contiguous: Vec<Tensor<f32>> = hosts.iter().map(|t| t.contiguous()).collect();
+    let slices: Vec<&[f32]> = contiguous
+        .iter()
+        .map(|t| t.as_slice().unwrap_or(&[]))
+        .collect();
+    if slices.iter().any(|s| s.len() != store.total_numel) {
+        return Err(invalid(
+            WHO,
+            "downloaded buffer length does not match the layout",
+        ));
+    }
+    let params = store
+        .layout
+        .iter()
+        .map(|l| {
+            let range = l.offset..l.offset.saturating_add(l.numel);
+            let part = slices[0].get(range).ok_or_else(|| {
+                AutodiffError::Backend(BackendError::InvalidArgument(
+                    "parameter layout exceeds the parameter buffer (internal error)".to_string(),
+                ))
+            })?;
+            Tensor::new(part.to_vec(), &l.shape)
+                .map_err(|e| AutodiffError::Backend(BackendError::ShapeMismatch(e)))
+        })
+        .collect::<Result<Vec<_>, AutodiffError>>()?;
+    let state = match adam {
+        Some(st) => Some(build_adam_state_dict(store, &st, slices[1], slices[2])?),
+        None => None,
+    };
+    Ok((params, state))
 }
 
 /// 直前に常駐チェーンが更新に使った勾配を、`layout` の slot ごとにホストへ読み出す（実機比較テスト専用。

@@ -532,6 +532,15 @@ impl<M: MemoryOps + PoolZeroFill> MemoryOps for PooledMemory<M> {
         self.inner.download(buffer)
     }
 
+    /// パススルー（`download` と同じ理由。イシュー #4376）。`inner` が 1 回の同期へまとめる
+    /// 上書きを持つ場合に、そのまま効かせる（既定実装の逐次 `download` へ落とさない）。
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        self.inner.download_many(buffers)
+    }
+
     /// パススルー（`upload` と同じ理由。イシュー #1212）。`dst` が
     /// `PooledBufferHandle`・`inner` の生ハンドルいずれでも透過
     /// ダウンキャストで `inner.upload_into` がそのまま動作する。

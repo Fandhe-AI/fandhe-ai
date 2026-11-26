@@ -281,6 +281,11 @@ pub(crate) struct GemmLaunchDiagCounters {
     pub d2h_bytes: u64,
     /// `readback_with` 内で実行された `synchronize` の成功回数（同期箇所で計上）。
     pub stream_syncs: u64,
+    /// pinned ステージングの `as_slice`／`as_mut_slice` が内部で呼ぶ `event.synchronize()` の回数
+    /// （イシュー #4376。PR #4470 レビュー指摘）。`stream_syncs`（明示のストリーム同期）とは別軸で、
+    /// 呼び出し回数を数える。ストリーム同期後の呼び出しは完了済み event を待つだけで実ブロッキング待ちは
+    /// 起きない（呼び出し回数と実待ちを区別するため別カウンタにする）。
+    pub event_syncs: u64,
     /// `MemoryOps::upload`（`CudaMemory::upload_inner`）の成功回数（イシュー #3250）。
     /// `h2d_calls`（`upload_h2d_new`＝ホスト入力 GEMM の転送）とは別経路なので別に数える。
     pub mem_uploads: u64,
@@ -307,6 +312,7 @@ impl GemmLaunchDiagCounters {
             d2h_calls: self.d2h_calls.saturating_sub(earlier.d2h_calls),
             d2h_bytes: self.d2h_bytes.saturating_sub(earlier.d2h_bytes),
             stream_syncs: self.stream_syncs.saturating_sub(earlier.stream_syncs),
+            event_syncs: self.event_syncs.saturating_sub(earlier.event_syncs),
             mem_uploads: self.mem_uploads.saturating_sub(earlier.mem_uploads),
             mem_allocs: self.mem_allocs.saturating_sub(earlier.mem_allocs),
         }
@@ -328,6 +334,7 @@ thread_local! {
             d2h_calls: 0,
             d2h_bytes: 0,
             stream_syncs: 0,
+            event_syncs: 0,
             mem_uploads: 0,
             mem_allocs: 0,
         }) };
@@ -439,6 +446,17 @@ pub(crate) fn diag_count_stream_sync() {
 #[cfg(not(any(test, feature = "internal-diagnostics")))]
 #[inline(always)]
 pub(crate) fn diag_count_stream_sync() {}
+
+/// pinned ステージング経由の `event.synchronize()`（`HostStaging::as_slice`／`as_mut_slice`）の
+/// 呼び出しを数える（`stream_syncs` には含めない。イシュー #4376）。
+#[cfg(any(test, feature = "internal-diagnostics"))]
+#[inline]
+pub(crate) fn diag_count_event_sync() {
+    gemm_launch_diag_update(|c| c.event_syncs += 1);
+}
+#[cfg(not(any(test, feature = "internal-diagnostics")))]
+#[inline(always)]
+pub(crate) fn diag_count_event_sync() {}
 
 /// dW のデバイス入力 GEMM がどちらのオペランドを転置して実体化するか
 /// （[`CudaGemm::launch_gemm_dw_device`]。イシュー #3223）。

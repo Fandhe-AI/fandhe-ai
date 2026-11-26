@@ -672,7 +672,21 @@ impl MetalContext {
     /// `pending_pool_returns` 合流順序は本メソッドが唯一の実体だった
     /// 時点から不変（AC-2）。
     pub fn synchronize(&self) -> Result<(), MetalError> {
-        self.synchronize_observed(|_cmd_buf, _meta| {})
+        self.synchronize_observed(false, |_cmd_buf, _meta| {})
+    }
+
+    /// [`Self::synchronize`] と同じ完了保証・エラー伝播で、複数のコマンドバッファに分かれた
+    /// バッチの `waitUntilCompleted()` を**最後の 1 個に集約**する版（イシュー #4376。
+    /// `MemoryOps::download_many` 専用。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の
+    /// 「正常終了時のホスト待ち ≤ 1」。256 ディスパッチごとの自動 flush で 1 回の読み出しが複数の
+    /// コマンドバッファに分かれても待ちを 1 回に保つ）。
+    ///
+    /// 同一キューのコマンドバッファは commit 順に完了するため、最後の 1 個の完了後に先行分の
+    /// `status()` を読む。先行分が未完了（`Completed`／`Error` 以外）と観測された場合に限り、その
+    /// 分だけ従来どおり `waitUntilCompleted()` する（順序前提が崩れても完了とエラー伝播は
+    /// `synchronize` と同じ。待ちの回数だけが増える）。既存の `synchronize` の挙動・待ち回数は不変。
+    pub fn synchronize_coalesced(&self) -> Result<(), MetalError> {
+        self.synchronize_observed(true, |_cmd_buf, _meta| {})
     }
 
     /// [`Self::synchronize`] の本体（イシュー #1276 で切り出し）。
@@ -689,7 +703,7 @@ impl MetalContext {
     /// timestamps`）が `MTLCommandBuffer::GPUStartTime`/`GPUEndTime` を
     /// ここから読む。本番 `synchronize()` は no-op オブザーバを渡すため
     /// 追加の FFI 呼び出しはゼロ（AC-2 の性能非後退根拠）。
-    fn synchronize_observed<F>(&self, mut observe: F) -> Result<(), MetalError>
+    fn synchronize_observed<F>(&self, coalesce: bool, mut observe: F) -> Result<(), MetalError>
     where
         F: FnMut(&MtlCommandBuffer, &BatchMeta),
     {
@@ -699,12 +713,29 @@ impl MetalContext {
             let batches = std::mem::take(&mut slots.committed);
 
             let mut first_error: Option<MetalError> = None;
-            for batch in batches {
-                batch.cmd_buf.waitUntilCompleted();
-                // イシュー #1099 診断カウンタ: `waitUntilCompleted()` の
-                // 呼び出し回数（バッチ 1 個の完了待ちごとに 1）。
+            let batch_count = batches.len();
+            // `coalesce`（`synchronize_coalesced`）: 最後のバッチだけを先に待つ。
+            if coalesce && let Some(last) = batches.last() {
+                last.cmd_buf.waitUntilCompleted();
                 self.diag_wait_until_completed
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            for (index, batch) in batches.into_iter().enumerate() {
+                let already_waited = coalesce && index + 1 == batch_count;
+                // 集約時の先行バッチは完了済み（`Completed`／`Error`）なら待たない。未完了なら従来どおり待つ。
+                let skip_wait = already_waited
+                    || (coalesce
+                        && matches!(
+                            batch.cmd_buf.status(),
+                            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                        ));
+                if !skip_wait {
+                    batch.cmd_buf.waitUntilCompleted();
+                    // イシュー #1099 診断カウンタ: `waitUntilCompleted()` の
+                    // 呼び出し回数（バッチ 1 個の完了待ちごとに 1）。
+                    self.diag_wait_until_completed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if batch.cmd_buf.status() == MTLCommandBufferStatus::Error {
                     let message = batch
                         .cmd_buf
@@ -811,7 +842,7 @@ impl MetalContext {
     #[cfg(any(test, feature = "internal-diagnostics"))]
     fn synchronize_with_gpu_timestamps_impl(&self) -> Result<Vec<BatchGpuTimestamps>, MetalError> {
         let mut collected = Vec::new();
-        let result = self.synchronize_observed(|cmd_buf, meta| {
+        let result = self.synchronize_observed(false, |cmd_buf, meta| {
             // SAFETY ではなく単純な safe メソッド呼び出し: `GPUStartTime`/
             // `GPUEndTime`（objc2-metal =0.3.2 生成コード
             // `MTLCommandBuffer.rs:407-416`）は `unsafe fn` ではない

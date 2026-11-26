@@ -4827,6 +4827,36 @@ pub trait BackendOps {
         ))
     }
 
+    /// 行ごとの argmax（`logits` は `[m, C]`。出力は `[m]`）をデバイス入出力で行う（イシュー #4376・
+    /// PR #4470 レビュー指摘）。常駐チェーンの検証が分類 metrics の予測クラスを、`[m, C]` の logits 全体を
+    /// ホストへ転送せずに取り出すための部品で、出力の各要素は **クラス添字を `f32` で表した値**
+    /// （`0..C`。`C <= `[`ARGMAX_ROWS_MAX_CLASSES`]`（2^24）のときだけ `f32` が整数を損失なく表すため、
+    /// 超えるときは書き込み・encode の前に [`BackendError::InvalidArgument`]）。ホストは
+    /// [`Self::cross_entropy_loss_device_tracked`] の loss と同じ `download_many` で `\[m\]` だけを読み、
+    /// 整数へ戻す。
+    ///
+    /// # 走査契約
+    /// [`BackendOps::argmax`]（`dim = Some(1)`）と同じ: タイは**最初の**添字（`v > best` の厳密比較のみ
+    /// 更新）・NaN は無視・全要素 NaN の行は添字 0・行内は昇順の逐次走査（決定的）。
+    ///
+    /// # 空形状・失敗
+    /// rank 2 以外は [`BackendError::ShapeMismatch`]、`m == 0` または `C == 0` は書き込み前に
+    /// [`BackendError::Unsupported`]（[`argmax_rows_plan`] が全バックエンド共通の検査）。
+    ///
+    /// # デフォルト実装
+    /// 既定は [`BackendError::Unsupported`]（ホストへ黙示フォールバックしない。A08）。
+    fn argmax_rows_device_tracked(
+        &self,
+        _logits: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "argmax_rows_device_tracked: default fail-safe (no device-resident row argmax kernel \
+             available)"
+                .into(),
+        ))
+    }
+
     /// dW の GEMM（`out[out_offset..+m*n] = A @ B`、`bias` が `Some` のときは
     /// `B` の行方向和を `out[bias_offset..+n]` へ）を、デバイス常駐の view を
     /// 入力・`DeviceBuffer` を出力として行う（イシュー #3220・設計
@@ -6107,6 +6137,38 @@ pub trait BackendOps {
     }
 }
 
+/// [`BackendOps::argmax_rows_device_tracked`] が出力する `f32` のクラス添字が整数を損失なく表せる最大の
+/// クラス数 `C`（2^24。`f32` の仮数部 24 bit）。超えるときは各バックエンドが書き込み前に
+/// [`BackendError::InvalidArgument`] を返す（イシュー #4376）。
+pub const ARGMAX_ROWS_MAX_CLASSES: usize = 1 << 24;
+
+/// [`BackendOps::argmax_rows_device_tracked`] の全バックエンド共通の形状検査（イシュー #4376）。
+/// `logits_shape` が `[m, C]` なら `(m, C)` を返す。rank 2 以外は [`BackendError::ShapeMismatch`]・
+/// `m == 0` または `C == 0` は [`BackendError::Unsupported`]・`C` が [`ARGMAX_ROWS_MAX_CLASSES`] 超は
+/// [`BackendError::InvalidArgument`]（出力の `f32` 添字が丸められるため）。デバイス一致の検査は呼び出し元が
+/// 先に行う。
+pub fn argmax_rows_plan(logits_shape: &[usize]) -> Result<(usize, usize), BackendError> {
+    let [m, c] = logits_shape else {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: logits_shape.len(),
+        }));
+    };
+    let (m, c) = (*m, *c);
+    if m == 0 || c == 0 {
+        return Err(BackendError::Unsupported(
+            "argmax_rows_device_tracked: empty shape (m == 0 or C == 0) is unsupported".to_string(),
+        ));
+    }
+    if c > ARGMAX_ROWS_MAX_CLASSES {
+        return Err(BackendError::InvalidArgument(format!(
+            "argmax_rows_device_tracked: C must be <= {ARGMAX_ROWS_MAX_CLASSES} so that f32 \
+             class indices are exact (C = {c})"
+        )));
+    }
+    Ok((m, c))
+}
+
 /// `default_gemm_batched`（CUDA／Metal が経由する既定合成実装）と
 /// `crates/backend-cpu::CpuBackendOps::gemm_batched`（専用オーバーライド
 /// 実装）が共有する、バッチ GEMM 出力バッファの要素数を確保前に検証する
@@ -7032,6 +7094,49 @@ mod tests {
             Err(BackendError::Unsupported(_))
         ));
         assert!(!token.is_set());
+    }
+
+    /// 行 argmax 部品の既定は fail-safe の `Unsupported`（#4376。ホストへ黙示フォールバックしない）。
+    #[test]
+    fn argmax_rows_device_default_is_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let l = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        assert!(matches!(
+            ops.argmax_rows_device_tracked(&l, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(!token.is_set());
+    }
+
+    /// `argmax_rows_plan` は全バックエンド共通の形状検査（#4376）。
+    #[test]
+    fn argmax_rows_plan_checks_rank_empty_and_the_f32_exact_class_bound() {
+        assert_eq!(argmax_rows_plan(&[3, 5]).unwrap(), (3, 5));
+        assert_eq!(
+            argmax_rows_plan(&[1, ARGMAX_ROWS_MAX_CLASSES]).unwrap(),
+            (1, ARGMAX_ROWS_MAX_CLASSES)
+        );
+        assert!(matches!(
+            argmax_rows_plan(&[1, ARGMAX_ROWS_MAX_CLASSES + 1]),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            argmax_rows_plan(&[4]),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            argmax_rows_plan(&[2, 3, 4]),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            argmax_rows_plan(&[0, 4]),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            argmax_rows_plan(&[4, 0]),
+            Err(BackendError::Unsupported(_))
+        ));
     }
 
     /// dW・d_input のデバイス入力 GEMM の既定実装が fail-safe を返し、`_tracked`

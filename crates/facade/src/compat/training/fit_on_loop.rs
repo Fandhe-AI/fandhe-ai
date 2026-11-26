@@ -1,0 +1,626 @@
+//! `Sequential::fit_on` 系の GPU 学習ループ本体（イシュー #4376。決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §4・§6・§9・§12。親 #4357）。
+//!
+//! # 役割
+//! E1（`fit_on_precheck`）を通ったモデルを、常駐 store 上のチェーン
+//! （`optim::resident_train_chain`。facade は再エクスポートしない内部入口）で epoch ループとして回す。
+//! `run_fit`（CPU の Tape 経路）と同じ学習のバッチ分割・端数バッチ・shuffle（`manual_seed` のグローバル
+//! RNG の消費順）・`History` の集計式を使い、実行時に Tape 経路・CPU へ落ちない（書き込み前の
+//! `Unsupported` もそのまま返す）。
+//!
+//! # 呼び出し元
+//! `training.rs` の `fit_with_callbacks_named_path_to`（E1 → `EarlyStopping` のリセット → ロガーの
+//! `begin_fit` → `set_training(true)` の後に [`Sequential::run_fit_on`] を呼ぶ。`FitPath::Device` のとき）。
+//!
+//! # 契約の要点
+//! - **E2（`Err` のとき呼び出し前の状態が残る）**: ホストのモデルと optimizer の状態は終了時の書き戻しまで
+//!   変更しない。例外は学習率で、epoch ごとに `set_lr` を呼ぶため、開始時の値を控えて `Err` の全経路で戻す。
+//!   終了時の書き戻しが途中で失敗したときは、控えた重み・optimizer 状態を戻してから `Err` にする
+//! - **E4（書き戻しは終了時だけ）**: `sync_params_and_optimizer_state_to_host` が 1 回の同期でパラメータと
+//!   Adam 系の `m`・`v` をまとめて取り出す（`MemoryOps::download_many`。待ち ≤ 1）。キー・形状は
+//!   `state_dict()` と同じ。Adam 系の状態は呼び出し開始時に `import_adam_state` で取り込み、持ち越す
+//! - **学習率**: その epoch 開始時の値を、その epoch のすべての更新へ渡す（`History.lr` と同じ値）
+//! - **転送（§12）**: 学習 1 step は H2D 2・D2H 1・待ち 1（x・y の upload と loss の読み出し）。
+//!   検証 1 バッチは H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラー `[]` のみ）、metrics ありで 2
+//!   （loss スカラーと、デバイス行 argmax の予測クラス `[N]`。1 回の `download_many` にまとめるため待ちは 1）
+//! - **検証の損失・metrics**: 検証の forward と損失（mean）はデバイス上で行い（`evaluate_device_chain_loss`。
+//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーを読み出す。metrics があるときは
+//!   logits `[N, C]` をホストへ転送せず、`argmax_rows_device_tracked`（`BackendOps::argmax` の
+//!   `dim = Some(1)` と同じタイブレーク）で予測クラス `[N]`（`f32` の添字）をデバイス上で求め、loss と同じ
+//!   `download_many` で取る（転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)
+//!   （loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
+//!   混同行列のカウントは `u64` のままホストが持つため f32 の丸めを通さない
+//! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の
+//!   `EarlyStopping` は `run_fit` と同じ順・同じ回数で処理する。重みのスナップショットを要する
+//!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` は #4377 の担当で、E1 が拒否する
+
+use super::*;
+use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
+use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
+use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
+use fandhe_ai_autodiff::optim::resident_train_chain::{
+    ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
+    sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
+    upload_class_targets,
+};
+use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf};
+use fandhe_ai_tensor_core::Activation;
+
+/// チェーン実行部分の型（本番は `train_step_device_chain_with_optimizer`。テストだけが差し替える）。
+///
+/// **契約**: 実行入口が、書き込み前に層の事前検証（`validate_train_step_device_chain_with_optimizer`
+/// 相当。副作用なし）を必ず 1 回通す。呼び出し側（`fit_on_train_step`）は検証を重ねない。
+/// 差し替え用ランナーは検証を省かず、本番入口へ委譲するか同じ検証を通すこと。
+pub(in crate::compat) type FitOnChainRunner = for<'a, 't> fn(
+    &mut DeviceParamStore,
+    &'t fandhe_ai_autodiff::Tape,
+    &ResidentInput,
+    &ResidentInput,
+    &[(
+        &'a ResidentLeaf<'t>,
+        Option<&'a ResidentLeaf<'t>>,
+        Activation,
+    )],
+    &ResidentChainOptimizer,
+    ResidentChainLoss,
+)
+    -> Result<TrainStepLoss, BackendError>;
+
+/// `run_fit_on` の差し替え点（公開面には出さない）。本番は `crate::tape_for` と
+/// `train_step_device_chain_with_optimizer`。テストは転送・待ちを数える Tape と、chain へ渡った
+/// optimizer（学習率）を記録するランナーを、スレッドローカルの上書き
+/// （[`FitOnHooks::current`]）で注入する。
+pub(in crate::compat) struct FitOnHooks {
+    pub(in crate::compat) make_tape:
+        std::rc::Rc<dyn Fn(Device) -> Result<crate::Tape, BackendError>>,
+    pub(in crate::compat) run_chain: FitOnChainRunner,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用の上書き（`cfg(test)` のみ。本番ビルドには存在しない）。
+    pub(in crate::compat) static HOOKS_OVERRIDE: std::cell::RefCell<Option<FitOnHooks>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習バッチの x を、`Some` のあいだ
+    /// 実際に処理された順に記録する。CPU の `fit`（`training.rs` のバッチループ）と `fit_on` が同じ
+    /// shuffle 順で走ったことを、グローバル RNG の消費位置の一致ではなく**実際のバッチ列**で確かめる
+    /// （PR #4470 レビュー指摘）。`None` のときは何もしない。
+    pub(in crate::compat) static TRAIN_BATCH_LOG: std::cell::RefCell<Option<Vec<Vec<u32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`TRAIN_BATCH_LOG`] が `Some` のとき、学習バッチ `x`（f32 の bit 列）を末尾へ追加する。
+#[cfg(test)]
+pub(in crate::compat) fn record_train_batch(x: &Tensor<f32>) {
+    TRAIN_BATCH_LOG.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            let bits = x
+                .contiguous()
+                .as_slice()
+                .map(|s| s.iter().map(|f| f.to_bits()).collect())
+                .unwrap_or_default();
+            v.push(bits);
+        }
+    });
+}
+
+impl FitOnHooks {
+    /// 本番の差し替え点（`tape_for`・内部入口そのまま）。
+    fn production() -> Self {
+        FitOnHooks {
+            make_tape: std::rc::Rc::new(crate::tape_for),
+            run_chain: train_step_device_chain_with_optimizer,
+        }
+    }
+
+    /// 現在有効な差し替え点。`cfg(test)` でテストが上書きしていればそれ、なければ本番。
+    pub(in crate::compat) fn current() -> Self {
+        #[cfg(test)]
+        {
+            let overridden = HOOKS_OVERRIDE.with(|h| {
+                h.borrow().as_ref().map(|o| FitOnHooks {
+                    make_tape: std::rc::Rc::clone(&o.make_tape),
+                    run_chain: o.run_chain,
+                })
+            });
+            if let Some(h) = overridden {
+                return h;
+            }
+        }
+        Self::production()
+    }
+}
+
+/// 損失と target 型の不整合（`T::loss_for` と同じ本文。E1 が損失を Mse／CrossEntropy に絞っている）。
+fn loss_target_mismatch(loss: Loss, target_is_f32: bool) -> AutodiffError {
+    if target_is_f32 {
+        AutodiffError::InvalidArgument(format!(
+            "Sequential::fit/evaluate: Loss::{loss:?} には Tensor<i32> の \
+             target（クラス添字）が必要（Tensor<f32> が渡された）"
+        ))
+    } else {
+        AutodiffError::InvalidArgument(format!(
+            "Sequential::fit/evaluate: Loss::{loss:?} には Tensor<f32> の target が必要\
+             （Tensor<i32> が渡された）"
+        ))
+    }
+}
+
+fn as_f32_targets<T: FitTarget>(y: &Tensor<T>) -> Option<&Tensor<f32>> {
+    (y as &dyn std::any::Any).downcast_ref::<Tensor<f32>>()
+}
+
+/// 現在の学習率をチェーンの optimizer 指定へ写す（E1 が Sgd〈momentum = 0〉・Adam・AdamW に絞っている）。
+fn resident_optimizer(
+    opt: &OptimizerState,
+    lr: f32,
+) -> Result<ResidentChainOptimizer, AutodiffError> {
+    Ok(match opt {
+        OptimizerState::Sgd(s) => ResidentChainOptimizer::Sgd(SgdConfig { lr, ..*s.config() }),
+        OptimizerState::Adam(a) => {
+            let c: AdamConfig = *a.config();
+            ResidentChainOptimizer::Adam(AdamConfig { lr, ..c })
+        }
+        OptimizerState::AdamW(a) => {
+            let c: AdamWConfig = *a.config();
+            ResidentChainOptimizer::AdamW(AdamWConfig { lr, ..c })
+        }
+        _ => {
+            return Err(AutodiffError::Backend(BackendError::Unsupported(
+                "Sequential::fit_on: optimizer は GPU の学習ループでは未対応（内部契約違反）"
+                    .to_string(),
+            )));
+        }
+    })
+}
+
+/// ホスト optimizer の `state_dict()`（Adam 系だけ。SGD〈momentum = 0〉は持ち越す状態がない）。
+fn host_optimizer_state(
+    opt: &OptimizerState,
+) -> Result<Option<HashMap<String, Tensor<f32>>>, AutodiffError> {
+    match opt {
+        OptimizerState::Adam(a) => a.state_dict().map(Some),
+        OptimizerState::AdamW(a) => a.state_dict().map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn load_host_optimizer_state(
+    opt: &mut OptimizerState,
+    state: HashMap<String, Tensor<f32>>,
+) -> Result<(), AutodiffError> {
+    match opt {
+        OptimizerState::Adam(a) => a.load_state_dict(state),
+        OptimizerState::AdamW(a) => a.load_state_dict(state),
+        _ => Ok(()),
+    }
+}
+
+impl Sequential {
+    /// `fit_on` 系の本体。`Err` の全経路で学習率を呼び出し前へ戻す（E2）。ホストのモデル・optimizer の
+    /// 状態は [`Self::fit_on_epochs`] が終了時の書き戻しまで触らない。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::compat) fn run_fit_on<T: FitTarget>(
+        &mut self,
+        method: &'static str,
+        compiled: &mut Compiled,
+        device: Device,
+        plan: &FitOnLayerPlan,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        validation: Option<(&Tensor<f32>, &Tensor<T>)>,
+        callbacks: &mut [Callback],
+        metrics: &[Metrics],
+        progress: &mut dyn Write,
+        hooks: &FitOnHooks,
+    ) -> Result<History, AutodiffError> {
+        let lr0 = compiled.optimizer.lr();
+        let result = self.fit_on_epochs(
+            method, compiled, device, plan, x, y, config, validation, callbacks, metrics, progress,
+            hooks,
+        );
+        if result.is_err() {
+            // 失敗時にも optimizer の学習率を呼び出し前へ戻す。`set_lr` は開始時に成功した値の再設定で、
+            // 失敗しない（失敗しても元のエラーを優先する）。
+            let _ = compiled.optimizer.set_lr(lr0);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fit_on_epochs<T: FitTarget>(
+        &mut self,
+        method: &'static str,
+        compiled: &mut Compiled,
+        device: Device,
+        plan: &FitOnLayerPlan,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        validation: Option<(&Tensor<f32>, &Tensor<T>)>,
+        callbacks: &mut [Callback],
+        metrics: &[Metrics],
+        progress: &mut dyn Write,
+        hooks: &FitOnHooks,
+    ) -> Result<History, AutodiffError> {
+        let to_invalid_arg = |e: fandhe_ai_tensor_core::data::DataError| {
+            AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
+        };
+        let x_dataset = TensorDataset::new(x.clone()).map_err(to_invalid_arg)?;
+        let y_dataset = TensorDataset::new(y.clone()).map_err(to_invalid_arg)?;
+        let loader_config = DataLoaderConfig::new(config.batch_size)
+            .shuffle(config.shuffle)
+            .drop_last(config.drop_last);
+        let loader =
+            DataLoader::new((x_dataset, y_dataset), loader_config).map_err(to_invalid_arg)?;
+
+        let mut loss_hist = Vec::new();
+        loss_hist
+            .try_reserve_exact(config.epochs)
+            .map_err(|_| crate::compat::alloc_failed())?;
+        let mut val_loss = Vec::new();
+        let mut val_metrics = Vec::new();
+        let mut lr_hist = Vec::new();
+        lr_hist
+            .try_reserve_exact(config.epochs)
+            .map_err(|_| crate::compat::alloc_failed())?;
+        if validation.is_some() {
+            val_loss
+                .try_reserve_exact(config.epochs)
+                .map_err(|_| crate::compat::alloc_failed())?;
+            if !metrics.is_empty() {
+                val_metrics
+                    .try_reserve_exact(config.epochs)
+                    .map_err(|_| crate::compat::alloc_failed())?;
+            }
+        }
+        let mut history = History {
+            loss: loss_hist,
+            val_loss,
+            lr: lr_hist,
+            val_metrics,
+            stopped_epoch: None,
+        };
+
+        // store の生成（H2D 1 回）と、ホストの Adam 系の状態の取り込み（持ち越し。状態がなければ no-op）。
+        let tape = (hooks.make_tape)(device).map_err(AutodiffError::Backend)?;
+        let mut store = self.init_device_param_store(&tape)?;
+        if matches!(
+            compiled.optimizer,
+            OptimizerState::Adam(_) | OptimizerState::AdamW(_)
+        ) {
+            let opt = resident_optimizer(&compiled.optimizer, compiled.optimizer.lr())?;
+            if let Some(state) = host_optimizer_state(&compiled.optimizer)? {
+                import_adam_state(&mut store, &tape.0, &opt, &state)?;
+            }
+        }
+
+        let verbose_cols: Vec<&'static str> = if config.verbose == Verbosity::Silent {
+            Vec::new()
+        } else {
+            crate::compat::logger_io::columns(validation.is_some(), metrics)
+        };
+
+        // 常駐パラメータの葉は slot への参照だけを持ち、全 epoch・学習・検証で共用できる。
+        // epoch ごとに取り直すと Tape のノードが epoch 数に比例して蓄積する。
+        let leaves = store.snapshot_resident_params(&tape.0)?;
+
+        for epoch_local in 0..config.epochs {
+            let epoch_start = (config.verbose != Verbosity::Silent).then(Instant::now);
+            // (1) epoch 開始 LR 同期（`run_fit` と同じ。`history.lr` は常に記録する）。
+            for cb in callbacks.iter() {
+                if let Callback::LrSchedule(ls) = cb {
+                    compiled.optimizer.set_lr(ls.lr_for_epoch_begin())?;
+                }
+            }
+            let epoch_lr = compiled.optimizer.lr();
+            history.lr.push(epoch_lr);
+            let opt = resident_optimizer(&compiled.optimizer, epoch_lr)?;
+
+            // (2) バッチループ。
+            let mut weighted_sum = 0.0f64;
+            let mut count = 0usize;
+            for batch in loader.iter() {
+                let (x_batch, y_batch) = batch.map_err(|e| {
+                    AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
+                })?;
+                #[cfg(test)]
+                record_train_batch(&x_batch);
+                let n_batch = x_batch.shape().first().copied().unwrap_or(0);
+                let loss_scalar = self.fit_on_train_step::<T>(
+                    &mut store,
+                    &tape,
+                    plan,
+                    &leaves,
+                    compiled.loss,
+                    &opt,
+                    &x_batch,
+                    &y_batch,
+                    hooks.run_chain,
+                )?;
+                weighted_sum += loss_scalar as f64 * n_batch as f64;
+                count += n_batch;
+            }
+            if count == 0 {
+                return Err(AutodiffError::InvalidArgument(format!(
+                    "Sequential::{method}: この epoch で処理されたサンプルが 0 件\
+                     （drop_last により全バッチが切り捨てられた可能性がある）"
+                )));
+            }
+            history.loss.push((weighted_sum / count as f64) as f32);
+
+            // (3) validation（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。
+            if let Some((x_val, y_val)) = validation {
+                let (loss_v, metrics_v) = self.fit_on_evaluate::<T>(
+                    &store,
+                    &tape,
+                    plan,
+                    &leaves,
+                    x_val,
+                    y_val,
+                    config.batch_size,
+                    compiled.loss,
+                    metrics,
+                    method,
+                )?;
+                history.val_loss.push(loss_v);
+                if let Some(m) = metrics_v {
+                    history.val_metrics.push(m);
+                }
+            }
+
+            // 進捗 1 行（`run_fit` と同じ位置・形式）。
+            if let Some(t0) = epoch_start {
+                let elapsed = t0.elapsed();
+                if let Ok(values) =
+                    crate::compat::logger_io::collect_values(&verbose_cols, &history, epoch_local)
+                {
+                    let line = format_epoch_line(
+                        epoch_local,
+                        config.epochs,
+                        elapsed,
+                        &verbose_cols,
+                        &values,
+                    );
+                    emit_epoch_line(progress, &line);
+                }
+            }
+
+            // (4) epoch 末 callbacks（スライス順。停止要求は全 callback を処理してから）。
+            let mut stop = false;
+            for cb in callbacks.iter_mut() {
+                match cb {
+                    Callback::LrSchedule(ls) => {
+                        let value = ls.monitor_value_at(&history, epoch_local);
+                        ls.advance(value)?;
+                    }
+                    Callback::CsvLogger(l) => l.write_epoch(method, &history, epoch_local)?,
+                    Callback::JsonLogger(l) => l.write_epoch(method, &history, epoch_local)?,
+                    Callback::Lambda(l) => l.invoke(epoch_local, &history)?,
+                    Callback::EarlyStopping(es) => {
+                        if let Some(value) = es.monitor_value_at(&history, epoch_local)
+                            // `restore_best_weights = false` だけが E1 を通る。スナップショットは取らない
+                            // （呼ばれない。ホストの重みは終了時まで古いため、取ると誤った重みになる）。
+                            && es.observe(value, epoch_local, HashMap::new)
+                        {
+                            stop = true;
+                        }
+                    }
+                    // E1 が拒否する構成（#4377 の担当）。到達したら内部契約違反として fail-closed。
+                    Callback::ModelCheckpoint(_) | Callback::Ema(_) | Callback::Swa(_) => {
+                        return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+                            "Sequential::{method}: この callback は GPU の学習ループでは未対応\
+                             （E1 が拒否する構成。内部契約違反）"
+                        ))));
+                    }
+                }
+            }
+            if stop {
+                history.stopped_epoch = Some(epoch_local);
+                break;
+            }
+        }
+
+        // (5) 終了時の書き戻し（E4。D2H・待ちは `download_many` の 1 回）。
+        let (params, adam_state) = sync_params_and_optimizer_state_to_host(&store, &tape.0)?;
+        let param_backup: Vec<Tensor<f32>> =
+            self.trainable_parameters().into_iter().cloned().collect();
+        let opt_backup = host_optimizer_state(&compiled.optimizer)?;
+        self.apply_parameters(params)?;
+        if let Some(state) = adam_state
+            && let Err(e) = load_host_optimizer_state(&mut compiled.optimizer, state)
+        {
+            // 重みだけ新しくならないよう、控えから戻す（戻しの失敗は元のエラーを優先して握る）。
+            let _ = self.apply_parameters(param_backup);
+            if let Some(b) = opt_backup {
+                let _ = load_host_optimizer_state(&mut compiled.optimizer, b);
+            }
+            return Err(e);
+        }
+        Ok(history)
+    }
+
+    /// 損失ごとの目標 y の検証と常駐 upload（学習 step と検証で共有）。MSE は出力 shape との一致 → f32 の
+    /// upload。CE は rank 2 の出力と `Tensor<i32>` の整合 → 範囲検証 → E5 → H2D（`upload_class_targets`）。
+    /// 対応外の損失は H2D の前に `Unsupported`。
+    fn fit_on_prepare_targets<T: FitTarget>(
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+        loss: Loss,
+        out_shape: &[usize],
+        n_batch: usize,
+        y_batch: &Tensor<T>,
+    ) -> Result<(ResidentInput, ResidentChainLoss), AutodiffError> {
+        match loss {
+            Loss::Mse => {
+                let y = as_f32_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, false))?;
+                fandhe_ai_tensor_core::require_same_shape(out_shape, y.shape())?;
+                Ok((
+                    store.upload_resident_input(&tape.0, y)?,
+                    ResidentChainLoss::Mse,
+                ))
+            }
+            Loss::CrossEntropy => {
+                let cls =
+                    T::as_class_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, true))?;
+                let [_, c] = out_shape else {
+                    return Err(AutodiffError::InvalidArgument(format!(
+                        "Sequential::fit_on: CrossEntropy には出力が rank 2 [N, C] である必要が\
+                         ある (実際は {out_shape:?})"
+                    )));
+                };
+                Ok((
+                    upload_class_targets(store, &tape.0, cls, *c, n_batch)?,
+                    ResidentChainLoss::CrossEntropyMean,
+                ))
+            }
+            other => Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+                "Sequential::fit_on: 損失 {other:?} は GPU の学習ループでは未対応"
+            )))),
+        }
+    }
+
+    /// 学習 1 step（H2D 2・D2H 1・待ち 1）。ホスト forward と同じ形状エラー → 損失と `T` の整合 →
+    /// y の upload（CE は範囲検証 → E5 → H2D）→ 事前検証 → チェーン → loss の読み出し。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_on_train_step<T: FitTarget>(
+        &self,
+        store: &mut DeviceParamStore,
+        tape: &crate::Tape,
+        plan: &FitOnLayerPlan,
+        leaves: &[ResidentLeaf<'_>],
+        loss: Loss,
+        opt: &ResidentChainOptimizer,
+        x_batch: &Tensor<f32>,
+        y_batch: &Tensor<T>,
+        run_chain: FitOnChainRunner,
+    ) -> Result<f32, AutodiffError> {
+        let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
+        let n_batch = x_batch.shape().first().copied().unwrap_or(0);
+        let (y_res, chain_loss) =
+            Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, y_batch)?;
+        let x_res = store.upload_resident_input(&tape.0, x_batch)?;
+        let steps = plan.chain_steps(leaves).ok_or_else(|| {
+            AutodiffError::InvalidArgument(
+                "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
+                    .to_string(),
+            )
+        })?;
+        // 事前検証（層の検査・チェーン計画の構築）は `run_chain` の入口が行う（本番の
+        // `train_step_device_chain_with_optimizer` は書き込み前に同じ検証を必ず通す）。facade 側で
+        // 先に同じ検証を呼ぶと毎バッチ 2 回走るため集約した（PR #4470 レビュー指摘）。差し替え用ランナーも
+        // [`FitOnChainRunner`] の契約どおり同じ事前検証を通すこと。
+        // 書き込み前の `Unsupported` もそのまま返す（Tape 経路・CPU へ落とさない。§6・§9）。
+        let handle = run_chain(store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss)?;
+        Ok(store.read_train_step_loss(&tape.0, &handle)?)
+    }
+
+    /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward・損失（mean）・（metrics が
+    /// あるときの）予測クラス（行 argmax）はデバイス上のチェーン（`evaluate_device_chain_loss`）で行い、
+    /// loss スカラーと予測クラス `[N]` だけを 1 回の待ちで読み出す（logits `[N, C]` 全体は転送しない・
+    /// ホストの Tape も使わない。決定記録 §9・§12 の方式 (a2)）。store は読み取り専用で使う
+    /// （params・Adam の状態・`step_count` を変えない）。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_on_evaluate<T: FitTarget>(
+        &self,
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+        plan: &FitOnLayerPlan,
+        leaves: &[ResidentLeaf<'_>],
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        batch_size: usize,
+        loss: Loss,
+        metrics: &[Metrics],
+        method: &str,
+    ) -> Result<(f32, Option<MetricsResult>), AutodiffError> {
+        self.reject_seq_first_layer_for_fit(&format!("Sequential::{method}"))?;
+        let to_invalid_arg = |e: fandhe_ai_tensor_core::data::DataError| {
+            AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
+        };
+        let x_dataset = TensorDataset::new(x.clone()).map_err(to_invalid_arg)?;
+        let y_dataset = TensorDataset::new(y.clone()).map_err(to_invalid_arg)?;
+        let loader = DataLoader::new((x_dataset, y_dataset), DataLoaderConfig::new(batch_size))
+            .map_err(to_invalid_arg)?;
+
+        let mut weighted_sum = 0.0f64;
+        let mut count = 0usize;
+        let mut accumulator: Option<ConfusionAccumulator> = None;
+        for batch in &loader {
+            let (x_batch, y_batch) = batch.map_err(|e| {
+                AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
+            })?;
+            let n_batch = x_batch.shape().first().copied().unwrap_or(0);
+            let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
+            let (y_res, chain_loss) =
+                Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, &y_batch)?;
+            let x_res = store.upload_resident_input(&tape.0, &x_batch)?;
+            let steps = plan.chain_steps(leaves).ok_or_else(|| {
+                AutodiffError::InvalidArgument(
+                    "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
+                        .to_string(),
+                )
+            })?;
+            let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
+                store,
+                &tape.0,
+                &x_res,
+                &y_res,
+                &steps,
+                chain_loss,
+                !metrics.is_empty(),
+            )?;
+            weighted_sum += loss_scalar as f64 * n_batch as f64;
+            count += n_batch;
+
+            if !metrics.is_empty() {
+                let target_batch = T::as_class_targets(&y_batch).ok_or_else(|| {
+                    AutodiffError::InvalidArgument(format!(
+                        "Sequential::{method}: metrics はクラス添字 target（Loss::CrossEntropy／\
+                         Loss::Nll・Tensor<i32>）でのみ計算できる"
+                    ))
+                })?;
+                let pred_classes = pred_classes.ok_or_else(|| {
+                    AutodiffError::InvalidArgument(
+                        "Sequential::fit_on: 検証の予測クラスが取得されていない（内部契約違反）"
+                            .to_string(),
+                    )
+                })?;
+                // クラス数は出力の形状 `[N, C]`（`host_forward_shape_check` が検査済み）から取る。
+                let num_classes = match out_shape.as_slice() {
+                    [_, c] => *c,
+                    other => {
+                        return Err(AutodiffError::InvalidArgument(format!(
+                            "Sequential::{method}: metrics には pred（logits）が rank 2 [N, C] \
+                             である必要がある (実際は {other:?})"
+                        )));
+                    }
+                };
+                match accumulator.as_mut() {
+                    Some(acc) => acc.observe(&pred_classes, target_batch)?,
+                    None => {
+                        let mut acc = ConfusionAccumulator::new(num_classes)?;
+                        acc.observe(&pred_classes, target_batch)?;
+                        accumulator = Some(acc);
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            return Err(AutodiffError::InvalidArgument(format!(
+                "Sequential::{method}: 処理されたサンプルが 0 件"
+            )));
+        }
+        let avg_loss = (weighted_sum / count as f64) as f32;
+        let metrics_result = match accumulator {
+            Some(acc) => Some(acc.finish(metrics)?),
+            None => None,
+        };
+        Ok((avg_loss, metrics_result))
+    }
+}
