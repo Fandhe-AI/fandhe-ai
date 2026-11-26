@@ -713,9 +713,9 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **Tape 参照**: 公開の Tape API（`init_device_param_store`・`forward_resident`・損失・`backward_device_param_store`・`step_device_param_store*`）だけで組み、テスト内に閉じる（実行時の経路にはしない）。各 epoch 開始時の学習率をその epoch の全 step へ渡す。バッチ列は両経路で bit 列を突き合わせ、ずれたら最大 8 回撮り直す。
 - **検証の参照**: 学習 store は読み取り専用のまま、epoch 末に D2H で重みを取り、評価用モデル・別 store で `forward_resident` → 損失を求める（`forward_from_flat_leaves` は private、`predict_resident` はデバイスチェーンを優先して独立した参照にならないため）。
 - **構成**: MSE×SGD／Adam、CE×SGD／AdamW／Adam、ReLU・Tanh・Sigmoid・GELU、端数バッチ・shuffle・`drop_last`・`val_loss`・Accuracy・`StepLr`・`ModelCheckpoint`（メモリ内とファイル）。形状は小さくし（入力 4・隠れ 6・学習 11 行・バッチ 4）、Tensor Core・split-K の対象外に置く。baseline 方式は使わない。
-- **判定**: CPU は全量 bit 一致（実測で全構成 `bit_mismatch=0`）。CUDA・Metal は表の方針で、CE・Sigmoid は同一デバイスの Tape 参照と REQ-2、CE×Adam／AdamW は決定 11 に従い loss・val_loss だけ REQ-2 で合否、パラメータ・`predict`・保存重みは観測。未記録の構成は bit 一致を要求する。tolerance・判定式・baseline は変えていない。
+- **判定**: CPU は全量 bit 一致（実測で全構成 `bit_mismatch=0`）。CUDA・Metal は表の方針で、CE（Adam／AdamW を含む）・Sigmoid は同一デバイスの Tape 参照と REQ-2 で全量を比べる（同じ NaN・無限大は合格にしない）。決定 11（CE×Adam／AdamW は loss と勾配だけ REQ-2）の例外は、更新前の勾配を取得して比較する検査が未実装のため**適用を保留**し、外れたら止めて所有者へ戻す。予測クラスはサンプル単位、`val_accuracy` は epoch ごとに必須、`restore_best_weights` の復元後の重みは Tape 側の最良 epoch と比べる。比較できなかった入力（バッチ列の不一致・保存物の欠落）は失敗で、判定不能は `BackendError::DeviceUnavailable` だけ。未記録の構成は bit 一致を要求する。tolerance・判定式・baseline は変えていない。
 - **`fit_on(Device::Cpu)` と `fit` の bit 一致**: 保証しない（デバイス常駐 SGD は `f32::mul_add`、bias 勾配の縮約は f64 と f32 で異なる）。CPU 比較は REQ-2 で行う（CPU では実測すべて bit 一致だったが契約にはしない）。
 - **持ち越し**: 判定は §10 に統一。停止・保存 epoch が CPU と分かれた入力は保存重みの一致を要求せず記録だけ。短い学習の `val_loss` が REQ-2 不合格なら失敗にする。長い学習（30 epoch）は観測だけ。
 - **実機は未実測**: CUDA・Metal の `#[ignore]` テストは本 issue では実機で回していない（CUDA 非搭載ホストでは `verdict=undetermined reason=device-unavailable` を出して戻る）。`Device::Metal` は macOS 限定の variant のため Metal のテストは `cfg(target_os = "macos")`。実測は #4392・#4394・#4395。
-- **要所有者判断**: CE×Adam／AdamW の最終パラメータ・`predict`・保存重みを fit 単位の実機比較で合否に入れるか（現状は観測）。
+- **要所有者判断**: 決定 11 の例外を fit 単位の実機比較へ適用するには更新前の勾配の取得経路が要る（現状は例外を適用せず `Req2` で全量比較）。
 - **対象外**: EarlyStopping・`LrSchedule::plateau` の参照側での独立な判断（#4376・#4377 の CPU 比較が担う）、argmax 系の検証 logits 前提検査（数値が bit 一致する CPU では不要。実機の観測は #4392）。
