@@ -47,6 +47,11 @@ pub(super) struct Counts {
     /// #4377 の注入: `params_downloads` が通算でこの値（1 始まり。0 は無効）になった呼び出しを、
     /// **計数した後に**失敗させる（失敗した試行も D2H・待ちに計上する。§12 の c_e）。
     pub(super) fail_params_download_at: AtomicUsize,
+    /// #4377 の注入: `params_downloads` が通算でこの値になった呼び出しを **`Ok` で返しつつ**、ストアの
+    /// 失敗トークン（遅れて表面化する GPU 仕事の失敗）を立てる（0 は無効。`token_probe` が必要）。
+    pub(super) set_token_at_params_download: AtomicUsize,
+    /// 学習中の tracked 演算（`mse_loss_device_into_tracked`）が受け取ったストアの失敗トークンの複製。
+    pub(super) token_probe: Mutex<Option<DispatchFailureCell>>,
     /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用。PR #4470）。
     pub(super) many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
     /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
@@ -110,6 +115,14 @@ impl MemoryOps for CountMem {
             if n == self.c.fail_params_download_at.load(Ordering::SeqCst) {
                 return Err(BackendError::InvalidArgument(
                     "test: params download failed".to_string(),
+                ));
+            }
+            if n == self.c.set_token_at_params_download.load(Ordering::SeqCst)
+                && let Ok(g) = self.c.token_probe.lock()
+                && let Some(t) = g.as_ref()
+            {
+                t.set(BackendError::InvalidArgument(
+                    "test: deferred dispatch failure".to_string(),
                 ));
             }
         }
@@ -237,6 +250,9 @@ impl BackendOps for CountOps {
         out: &mut DeviceBuffer<f32>,
         token: &DispatchFailureCell,
     ) -> Result<(), BackendError> {
+        if let Ok(mut g) = self.c.token_probe.lock() {
+            *g = Some(token.clone());
+        }
         self.inner
             .mse_loss_device_into_tracked(pred, target, reduction, out, token)
     }
@@ -1473,7 +1489,7 @@ fn logger_and_progress_line_run_in_the_host_order() {
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let tmp = TmpDir::new();
-    let path = tmp.0.join("log.csv");
+    let path = tmp.path("log.csv");
     let mut m = compiled(mlp(2), sgd(), Loss::Mse);
     let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
     let cfg = FitConfig::new(2, 3).verbose(Verbosity::Epoch);
@@ -1499,13 +1515,13 @@ fn logger_and_progress_line_run_in_the_host_order() {
     assert_eq!(lines, 2, "epoch ごとに進捗 1 行");
 }
 
-/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。共有 tmp の予測可能なパスへ書くと
-/// シンボリックリンク経由で別ファイルを削除・上書きしうるため、`create`（既存なら失敗）で新規に
-/// 作ったディレクトリだけを使う（`fit_on_tests_4375::TmpDir` と同型）。
-struct TmpDir(std::path::PathBuf);
+/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。#4375・#4376・#4377 のテストが共有する
+/// 唯一の実装。共有 tmp の予測可能なパスへ書くとシンボリックリンク経由で別ファイルを削除・上書きしうる
+/// ため、`create`（既存なら失敗）で新規に作ったディレクトリだけを使う。
+pub(super) struct TmpDir(std::path::PathBuf);
 
 impl TmpDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1514,7 +1530,7 @@ impl TmpDir {
         for _ in 0..64 {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
-                .join(format!("fit_on_4376_{}_{nanos}_{n}", std::process::id()));
+                .join(format!("fit_on_tests_{}_{nanos}_{n}", std::process::id()));
             #[cfg(unix)]
             let b = {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1529,6 +1545,11 @@ impl TmpDir {
             }
         }
         panic!("一時ディレクトリを排他作成できない");
+    }
+
+    /// ディレクトリ内のパス。
+    pub(super) fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
     }
 }
 

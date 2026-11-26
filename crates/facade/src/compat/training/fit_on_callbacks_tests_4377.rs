@@ -15,9 +15,9 @@
 //! tolerance・判定式は変えない（`composite_close_f32`）。
 
 use super::fit_on_loop_tests_4376::{
-    Inject, compiled, concat_rows, data, early_stopping_improves, labels, logits_composite_close,
-    mlp, params_bits, recording_runner, rng_lock, rows_have_separated_top, scale, sgd, state_bits,
-    tolerance_interval,
+    Inject, TmpDir, compiled, concat_rows, data, early_stopping_improves, labels,
+    logits_composite_close, mlp, params_bits, recording_runner, rng_lock, rows_have_separated_top,
+    scale, sgd, state_bits, tolerance_interval,
 };
 use super::*;
 use crate::compat::callbacks::{
@@ -27,49 +27,6 @@ use crate::optim::{AdamConfig, StepLr};
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-
-/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除。シンボリックリンク対策。
-/// `fit_on_tests_4375::TmpDir` と同じ方式）。
-struct TmpDir(std::path::PathBuf);
-
-impl TmpDir {
-    fn new() -> Self {
-        use std::sync::atomic::AtomicUsize;
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for _ in 0..64 {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("fit_on_4377_{}_{nanos}_{n}", std::process::id()));
-            #[cfg(unix)]
-            let b = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            };
-            #[cfg(not(unix))]
-            let b = std::fs::DirBuilder::new();
-            if b.create(&dir).is_ok() {
-                return TmpDir(dir);
-            }
-        }
-        panic!("一時ディレクトリを排他作成できない");
-    }
-
-    fn path(&self, name: &str) -> std::path::PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn sd_bits(sd: &HashMap<String, Tensor<f32>>) -> BTreeMap<String, Vec<u32>> {
     sd.iter()
@@ -260,7 +217,14 @@ fn restored_best_weights_match_the_saved_best_epoch_and_keep_optimizer_state_and
                     .restore_best_weights(true),
             ),
             Callback::ModelCheckpoint(ModelCheckpoint::new().monitor(Monitor::Loss)),
+            // 学習率が epoch ごとに変わる（最良 epoch 0 では 0.05、最終 epoch 2 では 0.0125）。
+            Callback::LrSchedule(LrSchedule::per_epoch(StepLr::new(0.05, 1, 0.5).unwrap())),
         ]
+    };
+    let sched = || {
+        vec![Callback::LrSchedule(LrSchedule::per_epoch(
+            StepLr::new(0.05, 1, 0.5).unwrap(),
+        ))]
     };
     let adam = Optimizer::Adam(AdamConfig::default());
     let mut m = compiled(mlp(2), adam, Loss::Mse);
@@ -289,7 +253,7 @@ fn restored_best_weights_match_the_saved_best_epoch_and_keep_optimizer_state_and
         &y,
         FitConfig::new(1, 4),
         None,
-        &mut [],
+        &mut sched(),
         &[],
     )
     .expect("1 epoch");
@@ -302,7 +266,7 @@ fn restored_best_weights_match_the_saved_best_epoch_and_keep_optimizer_state_and
         &y,
         FitConfig::new(3, 4),
         None,
-        &mut [],
+        &mut sched(),
         &[],
     )
     .expect("3 epoch");
@@ -316,7 +280,12 @@ fn restored_best_weights_match_the_saved_best_epoch_and_keep_optimizer_state_and
     );
     // optimizer の状態と学習率は最終 epoch のまま（重みだけを戻す。restore なしの 3 epoch と同じ）。
     assert_eq!(state_bits(&m), state_bits(&m3));
-    assert_eq!(m.compiled.as_ref().unwrap().optimizer.lr(), 0.001);
+    // 学習率: 復元ありの最終値が、対照（同じスケジュール・restore なし）の最終値と一致し、最良 epoch の値
+    // （epoch 0 の 0.05）に巻き戻らない。
+    let lr_end = m.compiled.as_ref().unwrap().optimizer.lr();
+    let lr_ctl = m3.compiled.as_ref().unwrap().optimizer.lr();
+    assert_eq!(lr_end.to_bits(), lr_ctl.to_bits());
+    assert_ne!(lr_end.to_bits(), 0.05f32.to_bits());
     let _ = params_bits(&m);
 }
 
@@ -341,7 +310,11 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
             Callback::LrSchedule(LrSchedule::per_epoch(StepLr::new(0.05, 1, 0.5).unwrap())),
         ]
     };
-    let cfg = || FitConfig::new(6, 4);
+    // 1 回目は 1 epoch だけ回す: 持ち越す最良値が「学習前の重みでの loss」になり、2 回目（EarlyStopping が
+    // 復元した 1 回目の重みから始まる）の最初の epoch で確実に改善する（1 回目を長くすると、2 回目の開始点
+    // は復元済みの epoch 0 の重みで、持ち越した最良値より悪くなりうる。PR #4471 Bugbot 指摘）。
+    let cfg = |call: usize| FitConfig::new(if call == 0 { 1 } else { 6 }, 4);
+    let mut first_len = 0usize;
     let mut host = compiled(mlp(2), sgd(), Loss::Mse);
     let mut dev = compiled(mlp(2), sgd(), Loss::Mse);
     let (mut cb_h, mut cb_d) = (make(&p_host), make(&p_dev));
@@ -349,15 +322,22 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
     let mut ck_best_ref: Option<f32> = None;
     let mut ck_epoch_ref: Option<usize> = None;
     let mut offset = 0usize;
-    let mut first_len = 0usize;
     // 2 回続けて呼ぶ（`ModelCheckpoint`・`LrSchedule` は呼び出しをまたいで継続し、`EarlyStopping` だけ
     // リセットされる。既存の `fit_with_callbacks` と同じ規則）。
     for call in 0..2 {
         let h_h = host
-            .fit_with_callbacks(&x, &y, cfg(), Some((&xv, &yv)), &mut cb_h)
+            .fit_with_callbacks(&x, &y, cfg(call), Some((&xv, &yv)), &mut cb_h)
             .expect("host fit");
         let h_d = dev
-            .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), Some((&xv, &yv)), &mut cb_d, &[])
+            .fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                cfg(call),
+                Some((&xv, &yv)),
+                &mut cb_d,
+                &[],
+            )
             .expect("fit_on");
         // §10 (iii) の前提 1: 各 epoch の監視値（EarlyStopping は val_loss、ModelCheckpoint は loss）が
         // 両経路で統一複合判定に合格する。
@@ -429,7 +409,8 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
         // restore 後の重み。
         assert!(sd_close(&host.state_dict(), &dev.state_dict()));
     }
-    // 2 回目の呼び出しで確実に改善している（通算番号が 1 回目の epoch 数以上になる）。
+    // 構成の前提: 2 回目の呼び出しで最良が更新され、通算 epoch 番号が 1 回目の epoch 数以上になる
+    // （崩れたら offset の検証が空振りになるため明示的に失敗させる）。
     assert!(
         ck_epoch_ref.is_some_and(|e| e >= first_len),
         "2 回目の呼び出しで最良が更新されていない: {ck_epoch_ref:?} / 1 回目の epoch 数 {first_len}"
@@ -690,6 +671,50 @@ fn a_failed_snapshot_propagates_and_does_not_commit_the_best_value() {
             .take_restore_state()
             .expect("先に確定したスナップショット");
         assert_eq!(sd_bits(&kept), sd_bits(&one.state_dict()));
+    }
+    // (6) 取得は Ok で返るが、遅れて表面化する GPU 仕事の失敗（失敗トークン）が立つ: StorePoisoned が
+    //     伝播し、最良値・保存済みの checkpoint ファイルを更新しない（E2: ホストの重みも呼び出し前のまま）。
+    {
+        let tmp = TmpDir::new();
+        let path = tmp.path("ckpt.safetensors");
+        let inj = Inject::new(recording_runner);
+        inj.counts
+            .set_token_at_params_download
+            .store(2, Ordering::SeqCst);
+        let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+        let w0 = params_bits(&m);
+        let mut cbs = vec![Callback::ModelCheckpoint(
+            ModelCheckpoint::new()
+                .monitor(Monitor::Loss)
+                .save_best_only(false)
+                .to_file(&path),
+        )];
+        let r = m.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut cbs,
+            &[],
+        );
+        assert!(
+            matches!(r, Err(AutodiffError::Backend(BackendError::StorePoisoned))),
+            "{r:?}"
+        );
+        assert!(
+            inj.counts.token_probe.lock().unwrap().is_some(),
+            "失敗トークンを捕捉できている"
+        );
+        let mc = mc_of(&cbs, 0);
+        assert_eq!(mc.best_epoch(), Some(0), "epoch 1 の最良値を確定しない");
+        let file = crate::interop::safetensors::load_safetensors_f32(&path).expect("epoch 0");
+        assert_eq!(
+            sd_bits(&file),
+            sd_bits(mc.best_state_dict().expect("state")),
+            "既存の checkpoint ファイルが epoch 1 で更新されない"
+        );
+        assert_eq!(params_bits(&m), w0);
     }
 }
 

@@ -9,6 +9,7 @@
 //!
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §4（E1・エラー表）・§6・§17。
 
+use super::fit_on_loop_tests_4376::TmpDir;
 use super::*;
 use crate::compat::callbacks::{
     CsvLogger, EarlyStopping, EmaCallback, LambdaCallback, LrSchedule, Monitor, SwaCallback,
@@ -233,50 +234,6 @@ fn rejection_cases() -> Vec<Case> {
     v
 }
 
-/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。
-/// 予測可能な共有 tmp パスへ `std::fs::write` するとシンボリックリンクをたどって別ファイルを
-/// 上書きしうるため、`create_dir`（既存なら失敗）で新規作成したディレクトリの中だけを使う。
-struct TmpDir(std::path::PathBuf);
-
-impl TmpDir {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for _ in 0..64 {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("fit_on_4375_{}_{nanos}_{n}", std::process::id()));
-            #[cfg(unix)]
-            let b = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            };
-            #[cfg(not(unix))]
-            let b = std::fs::DirBuilder::new();
-            if b.create(&dir).is_ok() {
-                return TmpDir(dir);
-            }
-        }
-        panic!("一時ディレクトリを排他作成できない");
-    }
-
-    fn csv(&self, name: &str) -> std::path::PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn rejects_every_item_before_any_side_effect() {
     let x = data(6, 4, 0.1);
@@ -287,7 +244,7 @@ fn rejects_every_item_before_any_side_effect() {
     for (idx, mut c) in rejection_cases().into_iter().enumerate() {
         // 事前に CPU の fit で EarlyStopping に状態を持たせる（リセットされれば best_value が変わる）。
         let tmp = TmpDir::new();
-        let csv_path = tmp.csv(&format!("log_{idx}.csv"));
+        let csv_path = tmp.path(&format!("log_{idx}.csv"));
         let mut cbs = vec![Callback::EarlyStopping(
             EarlyStopping::new(3).monitor(Monitor::Loss),
         )];
@@ -677,7 +634,7 @@ fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
     let tmp = TmpDir::new();
-    let path = tmp.csv("stub.csv");
+    let path = tmp.path("stub.csv");
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
