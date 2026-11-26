@@ -126,9 +126,10 @@ mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
-    ResidentChainOptimizer, evaluate_device_chain_loss, export_adam_state, import_adam_state,
-    read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
-    train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
+    ResidentChainOptimizer, evaluate_device_chain_loss, evaluate_device_chain_loss_observed,
+    export_adam_state, import_adam_state, read_train_chain_grads, snapshot_params_to_host,
+    sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
+    validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
 // 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
@@ -1344,6 +1345,8 @@ enum ChainTail<'a> {
         y: &'a DeviceBuffer<f32>,
         kind: train_chain::ChainLoss,
         want_classes: bool,
+        /// 最終出力（logits）も同じ `download_many` で読む（観測専用。#4378。通常の検証は `false`）。
+        want_logits: bool,
     },
 }
 
@@ -1355,6 +1358,8 @@ enum ChainOutcome {
         /// `want_classes` のときの予測クラス（`[m]`。`argmax_rows_device_tracked` の `f32` 添字を検証して
         /// `i32` へ戻したもの）。
         classes: Option<Tensor<i32>>,
+        /// `want_logits` のときの最終出力（観測専用）。
+        logits: Option<Tensor<f32>>,
     },
 }
 
@@ -2465,6 +2470,7 @@ impl DeviceParamStore {
                 y,
                 kind,
                 want_classes,
+                want_logits,
             } => {
                 let ops = tape.ops();
                 let loss_buf = match kind {
@@ -2485,14 +2491,17 @@ impl DeviceParamStore {
                 } else {
                     None
                 };
-                let mut downloaded = match classes_buf.as_ref() {
-                    Some(cb) => mem.download_many(&[&loss_buf, cb])?,
-                    None => mem.download_many(&[&loss_buf])?,
+                let mut wanted: Vec<&DeviceBuffer<f32>> = vec![&loss_buf];
+                if let Some(cb) = classes_buf.as_ref() {
+                    wanted.push(cb);
                 }
-                .into_iter();
+                if want_logits {
+                    wanted.push(current);
+                }
+                let mut downloaded = mem.download_many(&wanted)?.into_iter();
                 // 取得個数・形状の検査（決定記録 §12。`run_evaluate_with_metrics` と同じスカラー shape `[]`、
                 // クラスは `[m]`）。不一致の読み戻しは先頭要素だけ見て通さず型付きエラーにする。
-                let want_len = if want_classes { 2 } else { 1 };
+                let want_len = 1 + usize::from(want_classes) + usize::from(want_logits);
                 if downloaded.len() != want_len {
                     return Err(BackendError::InvalidArgument(format!(
                         "DeviceParamStore::eval_device_chain: download_many returned {} tensors \
@@ -2519,7 +2528,7 @@ impl DeviceParamStore {
                             "DeviceParamStore::eval_device_chain: loss buffer is empty".to_string(),
                         )
                     })?;
-                let classes = match downloaded.next() {
+                let classes = match want_classes.then(|| downloaded.next()).flatten() {
                     Some(t) => {
                         let m = current.shape().first().copied().unwrap_or(0);
                         if t.shape() != [m] {
@@ -2533,7 +2542,12 @@ impl DeviceParamStore {
                     }
                     None => None,
                 };
-                ChainOutcome::Loss { loss, classes }
+                let logits = if want_logits { downloaded.next() } else { None };
+                ChainOutcome::Loss {
+                    loss,
+                    classes,
+                    logits,
+                }
             }
         };
 

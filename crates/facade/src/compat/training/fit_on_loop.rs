@@ -44,6 +44,8 @@ use crate::compat::callbacks::CheckpointObserveError;
 use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
 use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
+#[cfg(test)]
+use fandhe_ai_autodiff::optim::resident_train_chain::evaluate_device_chain_loss_observed;
 use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
     snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
@@ -120,6 +122,36 @@ thread_local! {
     /// 実際に読み出した順に記録する（#4378。epoch 加重平均に隠れるバッチごとの不一致を比べるため）。
     pub(in crate::compat) static TRAIN_STEP_LOSS_LOG: std::cell::RefCell<Option<Vec<f32>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 検証バッチごとの実際の logits と、
+    /// metrics 計算に使われた予測クラスを、`Some` のあいだ実行順に記録する（#4378。PR #4473 レビュー:
+    /// `val_loss`・最終 `predict` では各 epoch の分類結果を代用できないため）。CPU の `fit`
+    /// （`run_evaluate_with_metrics`）と `fit_on`（`fit_on_evaluate`）の両方が同じ形式で追加する。
+    pub(in crate::compat) static VAL_BATCH_LOG: std::cell::RefCell<Option<Vec<ValBatchRecord>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`VAL_BATCH_LOG`] の 1 要素（1 検証バッチ）。
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(in crate::compat) struct ValBatchRecord {
+    /// そのバッチの logits（`[n, C]` または MSE の出力）。
+    pub(in crate::compat) logits: Tensor<f32>,
+    /// metrics の計算に実際に使われた予測クラス（metrics が空のとき `None`）。
+    pub(in crate::compat) classes: Option<Vec<i32>>,
+}
+
+/// [`VAL_BATCH_LOG`] が `Some` のとき、1 検証バッチ分を末尾へ追加する。
+#[cfg(test)]
+pub(in crate::compat) fn record_val_batch(logits: Tensor<f32>, classes: Option<Vec<i32>>) {
+    VAL_BATCH_LOG.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            v.push(ValBatchRecord { logits, classes });
+        }
+    });
 }
 
 impl FitOnHooks {
@@ -682,6 +714,37 @@ impl Sequential {
                         .to_string(),
                 )
             })?;
+            // テスト専用の観測（#4378）: `VAL_BATCH_LOG` が有効なときだけ、同じ forward の logits も同じ
+            // 読み戻しで受け取って記録する。損失・クラスの値は本番の入口と同じ経路で求まる。
+            #[cfg(test)]
+            let (loss_scalar, pred_classes) = if VAL_BATCH_LOG.with(|l| l.borrow().is_some()) {
+                let (l, c, logits) = evaluate_device_chain_loss_observed(
+                    store,
+                    &tape.0,
+                    &x_res,
+                    &y_res,
+                    &steps,
+                    chain_loss,
+                    !metrics.is_empty(),
+                )?;
+                record_val_batch(
+                    logits,
+                    c.as_ref()
+                        .and_then(|t| t.contiguous().as_slice().map(<[i32]>::to_vec)),
+                );
+                (l, c)
+            } else {
+                evaluate_device_chain_loss(
+                    store,
+                    &tape.0,
+                    &x_res,
+                    &y_res,
+                    &steps,
+                    chain_loss,
+                    !metrics.is_empty(),
+                )?
+            };
+            #[cfg(not(test))]
             let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
                 store,
                 &tape.0,

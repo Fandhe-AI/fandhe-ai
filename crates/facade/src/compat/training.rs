@@ -5297,6 +5297,12 @@ impl Sequential {
                 }
                 let num_classes = pred_shape[1];
                 let pred_classes = pred.argmax(Some(1))?;
+                // テスト専用の観測（#4378）: 検証バッチの実際の logits と予測クラスを記録する。
+                #[cfg(test)]
+                fit_on_loop::record_val_batch(
+                    pred_tensor.contiguous(),
+                    pred_classes.contiguous().as_slice().map(<[i32]>::to_vec),
+                );
                 match accumulator.as_mut() {
                     Some(acc) => acc.observe(&pred_classes, target_batch)?,
                     None => {
@@ -5305,6 +5311,9 @@ impl Sequential {
                         accumulator = Some(acc);
                     }
                 }
+            } else {
+                #[cfg(test)]
+                fit_on_loop::record_val_batch(pred.to_tensor().contiguous(), None);
             }
         }
 

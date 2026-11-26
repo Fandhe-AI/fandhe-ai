@@ -23,10 +23,17 @@
 //! - 離散結果（予測クラス・`stopped_epoch`）は、§10 (iii) の前提条件（対象 logits／監視値が REQ-2 に合格し、
 //!   首位クラスの許容区間が他候補と分離している／`EarlyStopping` の判断が f32 の全角点で変わらない）が成り立つ
 //!   入力でだけ完全一致を要求し、成り立たない入力は記録に留める。
-//! - 比較できなかった入力（バッチ列の不一致・保存物の欠落）は成功にしない。デバイスを解決できない
-//!   （`BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`＝ドライバ不在）ときだけ判定不能として戻る。
-//! - 保存 epoch（`ModelCheckpoint`）・停止 epoch（`EarlyStopping`）は、監視値の REQ-2 許容区間の角点すべてで
-//!   判断が変わらない入力でだけ完全一致を要求する（§10 (iii)）。
+//! - 比較できなかった入力（バッチ列の不一致・保存物の欠落・検証バッチ件数の不一致）は成功にしない。判定不能に
+//!   してよいのは、学習の前の事前検出（[`device_unavailable`]）でデバイスを解決できなかった
+//!   （`BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`＝ドライバ不在）ときだけ。検出後の
+//!   学習・初期化・検証のエラーは同じ型でもテスト失敗にする。
+//! - 各 epoch の検証は、**実際の検証バッチの logits・予測クラス**（テスト専用の `VAL_BATCH_LOG`。`fit_on` 側は
+//!   autodiff の観測入口 `evaluate_device_chain_loss_observed` が同じ forward の logits を返す）を両経路から取り、
+//!   logits を `Mode` で、予測クラスと Accuracy を §10 (iii) の前提（logits の REQ-2 合格と首位クラスの分離）が
+//!   成り立つバッチ・epoch でだけ完全一致／合否に使う。Accuracy は各 epoch の有限値を必須にする。
+//! - 保存 epoch（`ModelCheckpoint`）・停止 epoch（`EarlyStopping`）は、監視値の REQ-2 許容区間（f32 へ外向きに
+//!   丸めた端点）の角点すべてで、epoch ごとの改善判定の列と最終結果が変わらない入力でだけ完全一致を要求する
+//!   （§10 (iii)）。保存が必須の構成では、比較の前に保存 epoch・メモリ内の重み・読み戻したファイルの存在を確かめる。
 //! - 同一デバイス比較は epoch 加重平均だけでなく**step ごとの loss** も比べる（平均に隠れる不一致を見逃さない）。
 //! - CPU の `fit` との比較: REQ-2 統一複合判定。短い学習の `val_loss` が不合格なら失敗にする
 //!   （#4361 持ち越し 3）。離散結果（`best_epoch`・`val_metrics`）は数値が合格した入力で記録し、
@@ -44,7 +51,7 @@
 //! `set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない（既定の設定で回す）。
 
 use super::fit_on_callbacks_tests_4377::sd_bits;
-use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG};
+use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
 use crate::compat::callbacks::{EarlyStopping, LrSchedule, ModelCheckpoint, Monitor};
@@ -175,6 +182,24 @@ impl Rec {
         }
     }
 
+    /// 成立が必須の事実（保存物の存在・検証値の有限性・件数など）。成立しなければ失敗にする
+    /// （長い学習の観測では合否に使わず出力だけ）。
+    fn require(&mut self, quantity: &str, ok: bool) {
+        let verdict = match (self.observe, ok) {
+            (true, _) => "observed",
+            (false, true) => "pass",
+            (false, false) => "FAIL",
+        };
+        println!(
+            "FIT_ON_PARITY case={} device={} quantity={quantity} judge=require verdict={verdict}",
+            self.case, self.device,
+        );
+        if !ok && !self.observe {
+            self.failures
+                .push(format!("{} / {quantity}: 成立していない", self.case));
+        }
+    }
+
     /// 離散結果の記録（合否に使わない。前提条件が成り立たない入力用）。
     fn record<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
         println!(
@@ -285,53 +310,80 @@ fn classes_decidable(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
     req2_all(&flat(a), &flat(b)) && top_class_separated(a) && top_class_separated(b)
 }
 
-/// `EarlyStopping`（Min・patience・min_delta。`Monitor::Loss`）の停止 epoch を、監視値の列から求める。
+/// f64 の下端を f32 へ**外向き（下向き）**に丸める（最近接丸めは区間の内側へ入りうるため。§10 (iii)）。
+fn f32_down(x: f64) -> f32 {
+    let f = x as f32;
+    if (f as f64) > x { f.next_down() } else { f }
+}
+
+/// f64 の上端を f32 へ外向き（上向き）に丸める。
+fn f32_up(x: f64) -> f32 {
+    let f = x as f32;
+    if (f as f64) < x { f.next_up() } else { f }
+}
+
+/// 値 `v` の REQ-2 許容区間の両端点 `[lo, hi]`（f64 で端点を求め、f32 へ外向きに丸める。§10 (iii)）。
+fn interval_f32(v: f32) -> (f32, f32) {
+    let w = tol_half_width(v);
+    (f32_down(v as f64 - w), f32_up(v as f64 + w))
+}
+
+/// `EarlyStopping`（Min・patience・min_delta。`Monitor::Loss`）の epoch ごとの改善判定の列と停止 epoch。
 /// `callbacks.rs::try_observe` と同じ判定式（改善は `value < best - min_delta`、`wait >= patience` で停止）。
-fn es_stop(values: &[f32], patience: usize, min_delta: f32) -> Option<usize> {
+/// 停止した epoch より後は評価しない。
+fn es_trace(values: &[f32], patience: usize, min_delta: f32) -> (Vec<bool>, Option<usize>) {
     let (mut best, mut wait) = (f32::INFINITY, 0usize);
+    let mut improved = Vec::new();
     for (e, v) in values.iter().enumerate() {
         if *v < best - min_delta {
             best = *v;
             wait = 0;
+            improved.push(true);
         } else {
             wait += 1;
+            improved.push(false);
             if wait >= patience {
-                return Some(e);
+                return (improved, Some(e));
             }
         }
     }
-    None
+    (improved, None)
 }
 
-/// 監視値の列 `values` を、各値の REQ-2 許容区間の両端（2^n 個の角点）へ動かしても `decide` の結果が
-/// 変わらないか。角点が多すぎる（n > 12）・非有限があるときは確認できないものとして `false`。
+/// `EarlyStopping` の停止 epoch。
+fn es_stop(values: &[f32], patience: usize, min_delta: f32) -> Option<usize> {
+    es_trace(values, patience, min_delta).1
+}
+
+/// 監視値の列 `values` の各値を、REQ-2 許容区間の外向きに丸めた両端点（2^n 個の角点）へ動かしても、
+/// `decide` の**離散結果全体**（epoch ごとの改善判定の列と最終結果。最良 epoch・停止 epoch だけでなく
+/// 途中 epoch の改善判定の反転も含む）が変わらないか。各 epoch の値は直前までの最良値との比較に入るため、
+/// 全 epoch を同時に動かす全角点が「各値と全候補の組合せ」を覆う（実装の比較式は単調）。角点が多すぎる
+/// （n > 12）・非有限があるときは確認できないものとして `false`。
 fn stable_at_corners<T: PartialEq>(values: &[f32], decide: impl Fn(&[f32]) -> T) -> bool {
     if values.len() > 12 || values.iter().any(|v| !v.is_finite()) {
         return false;
     }
     let base = decide(values);
+    let ends: Vec<(f32, f32)> = values.iter().map(|v| interval_f32(*v)).collect();
     (0u32..1 << values.len()).all(|mask| {
-        let moved: Vec<f32> = values
+        let moved: Vec<f32> = ends
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                let w = tol_half_width(*v);
-                let sign = if mask >> i & 1 == 1 { 1.0 } else { -1.0 };
-                (*v as f64 + sign * w) as f32
-            })
+            .map(|(i, (lo, hi))| if mask >> i & 1 == 1 { *hi } else { *lo })
             .collect();
         decide(&moved) == base
     })
 }
 
 fn es_stable_at_corners(values: &[f32], patience: usize, min_delta: f32) -> bool {
-    stable_at_corners(values, |v| es_stop(v, patience, min_delta))
+    stable_at_corners(values, |v| es_trace(v, patience, min_delta))
 }
 
 /// `ModelCheckpoint`（`ValLoss`・Min・`save_best_only`）の保存 epoch の完全一致を要求できる入力か（§10 (iii)）。
-/// 両側の `val_loss` が REQ-2 合格で、両側とも全角点で最良 epoch（`ref_best_epoch`）が変わらないときだけ。
+/// 両側の `val_loss` が REQ-2 合格で、両側とも全角点で epoch ごとの保存判定の列と最良 epoch が変わらないときだけ。
 fn best_epoch_decidable(a: &[f32], b: &[f32]) -> bool {
-    req2_all(a, b) && stable_at_corners(a, ref_best_epoch) && stable_at_corners(b, ref_best_epoch)
+    req2_all(a, b) && stable_at_corners(a, best_trace) && stable_at_corners(b, best_trace)
 }
 
 /// `stopped_epoch` の完全一致を要求できる入力か（§10 (iii)）。`EarlyStopping` を持たない構成は常に `None` で
@@ -504,30 +556,28 @@ struct Out {
     ckpt_file: Option<HashMap<String, Tensor<f32>>>,
     /// `fit_on` の step ごとの loss（バッチ順。CPU の `fit` では空）。
     step_loss: Vec<f32>,
+    /// 検証バッチごとの実際の logits と予測クラス（epoch 順・バッチ順。検証なしなら空）。
+    val_log: Vec<ValBatchRecord>,
 }
 
-/// `fit_once` の失敗。デバイス解決失敗（機材なし）だけを判定不能として区別する。
-enum FitErr {
-    /// `BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`（型で判別する。文字列の部分一致にしない）。
-    Unavailable(String),
-    Failed(String),
-}
-
-impl FitErr {
-    fn from_autodiff(e: AutodiffError) -> Self {
-        match e {
-            AutodiffError::Backend(
-                BackendError::DeviceUnavailable(m) | BackendError::CudaUnavailable(m),
-            ) => FitErr::Unavailable(m),
-            other => FitErr::Failed(format!("{other:?}")),
-        }
+/// デバイスを解決できるかを**事前に**確かめる。判定不能にしてよいのは、ここで
+/// `BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`（型で判別する。文字列の部分一致にしない。
+/// ドライバ不在）が返った場合だけ。ここを通った後の学習・初期化・検証のエラーは、同じ型であってもテスト失敗にする
+/// （機材不在を口実に実エラーを判定不能へ流さない。PR #4473 レビュー）。
+fn device_unavailable(device: Device) -> Option<String> {
+    match crate::tape_for(device) {
+        Ok(_) => None,
+        Err(BackendError::DeviceUnavailable(m) | BackendError::CudaUnavailable(m)) => Some(m),
+        Err(e) => panic!("tape_for が機材不足以外で失敗: {e:?}"),
     }
 }
 
 /// `device = Some` なら `fit_on_with_callbacks`、`None` なら CPU の `fit`。同じシード・同じ callback。
-fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Result<Out, FitErr> {
+/// 失敗はすべて panic（デバイス解決の可否は呼び出し側が [`device_unavailable`] で先に確かめる）。
+fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
     TRAIN_STEP_LOSS_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    VAL_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
     crate::manual_seed(SEED);
     let tmp = TmpDir::new();
     let path = tmp.path("ckpt.safetensors");
@@ -583,18 +633,17 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Result
     let step_loss = TRAIN_STEP_LOSS_LOG
         .with(|l| l.borrow_mut().take())
         .unwrap_or_default();
-    let hist = res.map_err(FitErr::from_autodiff)?;
+    let val_log = VAL_BATCH_LOG
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default();
+    let hist = res.unwrap_or_else(|e| panic!("{}: fit が Err: {e:?}", cfg.label));
     let (ckpt_epoch, ckpt_state, ckpt_file) = match ckpt_at.map(|i| &cbs[i]) {
         Some(Callback::ModelCheckpoint(m)) => {
             // 保存済み（best_epoch あり）なのにファイルが読めないのは失敗（`.ok()` で捨てない）。
-            let file = match m.best_epoch() {
-                Some(_) => Some(
-                    crate::interop::safetensors::load_safetensors_f32(&path).map_err(|e| {
-                        FitErr::Failed(format!("チェックポイントの読込に失敗: {e:?}"))
-                    })?,
-                ),
-                None => None,
-            };
+            let file = m.best_epoch().map(|_| {
+                crate::interop::safetensors::load_safetensors_f32(&path)
+                    .unwrap_or_else(|e| panic!("チェックポイントの読込に失敗: {e:?}"))
+            });
             (m.best_epoch(), m.best_state_dict().cloned(), file)
         }
         _ => (None, None, None),
@@ -602,8 +651,9 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Result
     let params: Vec<Tensor<f32>> = model.trainable_parameters().into_iter().cloned().collect();
     let predict = model.predict(&fx.xv).expect("predict");
     let stopped_epoch = hist.stopped_epoch;
-    Ok(Out {
+    Out {
         step_loss,
+        val_log,
         stopped_epoch,
         hist,
         batches,
@@ -612,7 +662,7 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Result
         ckpt_epoch,
         ckpt_state,
         ckpt_file,
-    })
+    }
 }
 
 // ---------------------------------------------------------------- 同一デバイスの Tape 参照
@@ -628,6 +678,8 @@ struct RefRun {
     predict: Tensor<f32>,
     /// step ごとの loss（バッチ順）。
     step_loss: Vec<f32>,
+    /// 検証バッチごとの logits と予測クラス（epoch 順・バッチ順）。
+    val_log: Vec<ValBatchRecord>,
 }
 
 fn scalar(t: &Tensor<f32>) -> f32 {
@@ -659,7 +711,7 @@ fn ref_eval<T: FitTarget>(
     synced: &[Tensor<f32>],
     xv: &Tensor<f32>,
     yv: &Tensor<T>,
-) -> (f32, Option<MetricsResult>) {
+) -> (f32, Option<MetricsResult>, Vec<ValBatchRecord>) {
     let mut m = mk_model(cfg.act, if cfg.ce { 3 } else { 2 });
     m.apply_parameters(synced.to_vec()).expect("apply");
     let ds = (
@@ -669,6 +721,7 @@ fn ref_eval<T: FitTarget>(
     let loader = DataLoader::new(ds, DataLoaderConfig::new(4)).expect("loader");
     let (mut wsum, mut count) = (0.0f64, 0usize);
     let mut acc: Option<ConfusionAccumulator> = None;
+    let mut log = Vec::new();
     for b in &loader {
         let (xb, yb) = b.expect("batch");
         let n = xb.shape()[0];
@@ -679,32 +732,32 @@ fn ref_eval<T: FitTarget>(
         let loss = ref_loss(cfg, &tape, &pred, &yb);
         wsum += scalar(&loss.to_tensor()) as f64 * n as f64;
         count += n;
+        let logits = pred.to_tensor().contiguous();
         if cfg.metrics {
-            let logits = pred.to_tensor().contiguous();
             let c = logits.shape()[1];
-            let classes: Vec<i32> = logits
-                .as_slice()
-                .expect("slice")
-                .chunks_exact(c)
-                .map(|row| {
-                    row.iter()
-                        .enumerate()
-                        .fold(0usize, |bi, (j, v)| if *v > row[bi] { j } else { bi })
-                        as i32
-                })
-                .collect();
+            let classes: Vec<i32> = pred_classes(&logits);
+            log.push(ValBatchRecord {
+                logits: logits.clone(),
+                classes: Some(classes.clone()),
+            });
             let pc = Tensor::new(classes, &[n]).expect("classes");
             let tgt = T::as_class_targets(&yb).expect("class targets");
             acc.get_or_insert_with(|| ConfusionAccumulator::new(c).expect("acc"))
                 .observe(&pc, tgt)
                 .expect("observe");
+        } else {
+            log.push(ValBatchRecord {
+                logits,
+                classes: None,
+            });
         }
     }
     let metrics = acc.map(|a| a.finish(&[Metrics::Accuracy]).expect("finish"));
-    ((wsum / count as f64) as f32, metrics)
+    ((wsum / count as f64) as f32, metrics, log)
 }
 
-/// 同一デバイスの Tape 参照の学習。`Err(reason)` は `DeviceUnavailable`・`CudaUnavailable`（デバイスを解決できない。判定不能）だけ。
+/// 同一デバイスの Tape 参照の学習。デバイスを解決できるかは呼び出し側が [`device_unavailable`] で先に確かめる
+/// （ここでの失敗はすべて panic）。
 fn tape_reference<T: FitTarget>(
     device: Device,
     cfg: &Cfg,
@@ -713,16 +766,10 @@ fn tape_reference<T: FitTarget>(
     xv: &Tensor<f32>,
     yv: &Tensor<T>,
     epochs: usize,
-) -> Result<RefRun, String> {
+) -> RefRun {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = None);
     crate::manual_seed(SEED);
-    let init_tape = match crate::tape_for(device) {
-        Ok(t) => t,
-        Err(BackendError::DeviceUnavailable(m) | BackendError::CudaUnavailable(m)) => {
-            return Err(m);
-        }
-        Err(e) => panic!("tape_for が機材不足以外で失敗: {e:?}"),
-    };
+    let init_tape = crate::tape_for(device).expect("tape_for（事前確認済みのデバイスで失敗）");
     let out = if cfg.ce { 3 } else { 2 };
     let model = mk_model(cfg.act, out);
     let mut store = model
@@ -751,6 +798,7 @@ fn tape_reference<T: FitTarget>(
         final_params: vec![],
         predict: Tensor::new(vec![0.0], &[1]).expect("t"),
         step_loss: vec![],
+        val_log: vec![],
     };
     for e in 0..epochs {
         // 各 epoch の開始時の学習率を、その epoch のすべての step へ渡す（§4 学習率）。
@@ -808,8 +856,9 @@ fn tape_reference<T: FitTarget>(
             .sync_device_param_store_to_host(&store)
             .expect("sync_to_host");
         if cfg.validation {
-            let (l, m) = ref_eval(device, cfg, &synced, xv, yv);
+            let (l, m, log) = ref_eval(device, cfg, &synced, xv, yv);
             run.val_loss.push(l);
+            run.val_log.extend(log);
             if let Some(m) = m {
                 run.val_metrics.push(m);
             }
@@ -821,20 +870,35 @@ fn tape_reference<T: FitTarget>(
     fin.apply_parameters(run.final_params.clone())
         .expect("apply");
     run.predict = fin.predict(xv).expect("predict");
-    Ok(run)
+    run
 }
 
-/// 参照の `ModelCheckpoint`（監視 `ValLoss`・Min・`save_best_only`）の最良 epoch。実装と同じ f32 の比較式。
-fn ref_best_epoch(val_loss: &[f32]) -> Option<usize> {
+/// `ModelCheckpoint`（監視 `ValLoss`・Min・`save_best_only`）の epoch ごとの保存判定の列と最良 epoch。
+/// 実装と同じ f32 の比較式。
+fn best_trace(val_loss: &[f32]) -> (Vec<bool>, Option<usize>) {
     let mut best = f32::INFINITY;
     let mut at = None;
+    let mut improved = Vec::new();
     for (e, v) in val_loss.iter().enumerate() {
         if *v < best {
             best = *v;
             at = Some(e);
+            improved.push(true);
+        } else {
+            improved.push(false);
         }
     }
-    at
+    (improved, at)
+}
+
+/// 参照の `ModelCheckpoint` の最良 epoch。
+fn ref_best_epoch(val_loss: &[f32]) -> Option<usize> {
+    best_trace(val_loss).1
+}
+
+/// 保存が必須の構成で、保存 epoch・メモリ内の重み・読み戻したファイルの 3 つが揃っているか。
+fn saved(o: &Out) -> bool {
+    o.ckpt_epoch.is_some() && o.ckpt_state.is_some() && o.ckpt_file.is_some()
 }
 
 fn undetermined(device: Device, reason: &str) {
@@ -865,37 +929,129 @@ fn predict_from(cfg: &Cfg, params: &[Tensor<f32>], xv: &Tensor<f32>) -> Tensor<f
     m.predict(xv).expect("predict")
 }
 
+/// 検証 Accuracy の列。欠落（`None`）・非有限が 1 つでもあれば `None`（詰めない・NaN に置き換えない）。
+fn accuracy_series(ms: &[MetricsResult]) -> Option<Vec<f32>> {
+    ms.iter()
+        .map(|m| m.accuracy.filter(|a| a.is_finite()))
+        .collect()
+}
+
+/// 検証バッチごとの実際の logits・予測クラス・Accuracy の比較（§10 (iii)。PR #4473 レビュー）。
+/// `a`（`fit_on`）と `b`（比較先）は、各 epoch の検証バッチを実行順に記録した列。
+/// - 件数が `epochs × バッチ数` と一致しなければ失敗（欠落を成功にしない）
+/// - logits は `mode`（Bits／Req2／Observe）で全バッチを比べる
+/// - 予測クラスは、バッチごとに `bits_judge`（logits の bit 一致を要求する構成）または
+///   [`classes_decidable`]（logits が REQ-2 合格かつ両側の首位クラスが分離）が成り立つバッチだけ完全一致を要求し、
+///   他は記録に留める
+/// - Accuracy は各 epoch に有限値があることを必須にし、その epoch の全バッチが判定可能なときだけ `mode` で
+///   合否に使う（`Monitor::ValMetric` の監視値。§13 P2-7）。他の epoch は観測として記録する
+fn compare_val_batches(
+    rec: &mut Rec,
+    cfg: &Cfg,
+    mode: Mode,
+    bits_judge: bool,
+    (a, b): (&Out, &[ValBatchRecord]),
+    (per_epoch, epochs_run): (usize, usize),
+    b_val_metrics: &[MetricsResult],
+) {
+    let want = epochs_run * per_epoch;
+    rec.require("val_batches_len_dev", a.val_log.len() == want);
+    rec.require("val_batches_len_other", b.len() == want);
+    if a.val_log.len() != want || b.len() != want {
+        return;
+    }
+    let shapes_ok = a
+        .val_log
+        .iter()
+        .zip(b)
+        .all(|(x, y)| x.logits.shape() == y.logits.shape());
+    rec.require("val_logits_shape", shapes_ok);
+    if !shapes_ok {
+        return;
+    }
+    let la: Vec<f32> = a.val_log.iter().flat_map(|r| flat(&r.logits)).collect();
+    let lb: Vec<f32> = b.iter().flat_map(|r| flat(&r.logits)).collect();
+    rec.cmp("val_logits", mode, &la, &lb);
+    if !cfg.metrics {
+        return;
+    }
+    let mut epoch_decidable = vec![true; epochs_run];
+    let (mut ca, mut cb, mut ra, mut rb) = (vec![], vec![], vec![], vec![]);
+    for (k, (x, y)) in a.val_log.iter().zip(b).enumerate() {
+        let (Some(xc), Some(yc)) = (&x.classes, &y.classes) else {
+            rec.require("val_classes_present", false);
+            return;
+        };
+        if bits_judge || classes_decidable(&x.logits, &y.logits) {
+            ca.push((k, xc.clone()));
+            cb.push((k, yc.clone()));
+        } else {
+            epoch_decidable[k / per_epoch] = false;
+            ra.push((k, xc.clone()));
+            rb.push((k, yc.clone()));
+        }
+    }
+    rec.exact("val_classes", &ca, &cb);
+    if !ra.is_empty() {
+        rec.record("val_classes_undecidable", &ra, &rb);
+    }
+    let (Some(acc_a), Some(acc_b)) = (
+        accuracy_series(&a.hist.val_metrics),
+        accuracy_series(b_val_metrics),
+    ) else {
+        rec.require("val_accuracy_finite", false);
+        return;
+    };
+    rec.require(
+        "val_accuracy_finite",
+        acc_a.len() == epochs_run && acc_b.len() == epochs_run,
+    );
+    if acc_a.len() != epochs_run || acc_b.len() != epochs_run {
+        return;
+    }
+    let pick = |v: &[f32], want_dec: bool| -> Vec<f32> {
+        v.iter()
+            .zip(&epoch_decidable)
+            .filter(|(_, d)| **d == want_dec)
+            .map(|(x, _)| *x)
+            .collect()
+    };
+    rec.cmp(
+        "val_accuracy",
+        mode,
+        &pick(&acc_a, true),
+        &pick(&acc_b, true),
+    );
+    rec.cmp(
+        "val_accuracy_undecidable",
+        Mode::Observe,
+        &pick(&acc_a, false),
+        &pick(&acc_b, false),
+    );
+}
+
 /// 同一デバイスの Tape 参照との比較。
 fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
     let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
     let dname = format!("{device:?}");
+    if let Some(reason) = device_unavailable(device) {
+        undetermined(device, &reason);
+        return;
+    }
+    let per_epoch = fx.xv.shape()[0].div_ceil(4);
     for cfg in cases {
         let judge = judge_for(device, cfg);
         // 両経路が `manual_seed(SEED)` から処理した学習バッチ列が一致したときだけ比べる（他テストの RNG 消費で
         // ずれうる。数値の不一致では撮り直さない）。一致しないまま上限に達したら比較できていないので失敗にする。
         let mut pair = None;
         for _ in 0..16 {
-            let dev = match fit_once(Some(device), cfg, &fx, epochs) {
-                Ok(o) => o,
-                Err(FitErr::Unavailable(e)) => {
-                    undetermined(device, &e);
-                    return;
-                }
-                Err(FitErr::Failed(e)) => panic!("{}: fit_on が Err: {e}", cfg.label),
-            };
+            let dev = fit_once(Some(device), cfg, &fx, epochs);
             let r = if cfg.ce {
                 tape_reference(device, cfg, &fx.x, &fx.y_i, &fx.xv, &fx.yv_i, epochs)
             } else {
                 tape_reference(device, cfg, &fx.x, &fx.y_f, &fx.xv, &fx.yv_f, epochs)
-            };
-            let r = match r {
-                Ok(r) => r,
-                Err(e) => {
-                    undetermined(device, &e);
-                    return;
-                }
             };
             if dev.batches == r.batches {
                 pair = Some((dev, r));
@@ -930,6 +1086,16 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
         rec.cmp("loss", m, &dev.hist.loss, &r.loss);
         if cfg.validation {
             rec.cmp("val_loss", m, &dev.hist.val_loss, &r.val_loss);
+            // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（val_loss・最終 predict で代用しない）。
+            compare_val_batches(
+                &mut rec,
+                cfg,
+                m,
+                judge == Judge::Bits,
+                (&dev, &r.val_log),
+                (per_epoch, dev.hist.loss.len()),
+                &r.val_metrics,
+            );
         }
         rec.cmp(
             "final_params",
@@ -972,23 +1138,21 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
             } else {
                 rec.record("val_metrics", &dev.hist.val_metrics, &r.val_metrics);
             }
-            // 監視値の欠落（None）を詰めずに epoch ごとに必須にし、REQ-2 で比べる。
-            let acc = |ms: &[MetricsResult]| -> Vec<f32> {
-                ms.iter().map(|m| m.accuracy.unwrap_or(f32::NAN)).collect()
-            };
-            rec.exact("val_accuracy_len", &dev.hist.val_metrics.len(), &epochs);
-            rec.cmp(
-                "val_accuracy",
-                m,
-                &acc(&dev.hist.val_metrics),
-                &acc(&r.val_metrics),
+            // 件数は必須（各 epoch の有限な Accuracy の比較は `compare_val_batches`）。
+            rec.exact(
+                "val_metrics_len",
+                &dev.hist.val_metrics.len(),
+                &dev.hist.loss.len(),
             );
         }
         if cfg.checkpoint && cfg.validation {
-            // 保存されたこと自体を必須にする（保存物なしを成功にしない）。
+            // 保存されたこと自体と保存物（メモリ内の重み・読み戻したファイル）の存在を、比較の前に必須にする
+            // （保存物が欠落した入力を成功にしない。参照側も保存対象があることを確かめる）。
+            rec.require("ckpt_saved_ref", best.is_some());
+            rec.require("ckpt_saved_dev", saved(&dev));
             rec.exact("ckpt_saved", &dev.ckpt_epoch.is_some(), &best.is_some());
-            // 保存 epoch は、`ModelCheckpoint` の比較式を許容区間の全角点で評価して変わらない入力でだけ
-            // 完全一致を要求する（§10 (iii)）。
+            // 保存 epoch は、`ModelCheckpoint` の比較式（epoch ごとの保存判定の列を含む）を許容区間の
+            // 外向き丸めの全角点で評価して変わらない入力でだけ完全一致を要求する（§10 (iii)）。
             if judge == Judge::Bits || best_epoch_decidable(&dev.hist.val_loss, &r.val_loss) {
                 rec.exact("ckpt_best_epoch", &dev.ckpt_epoch, &best);
             } else {
@@ -996,26 +1160,23 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
             }
             // 実際に保存した epoch の参照の重みと、保存重み（メモリ内・ファイルの読み戻し）を比べる
             // （参照の最良 epoch と保存 epoch が分かれても保存物の比較は飛ばさない。§10 (ii)(a)・§13 P2-8）。
-            if let Some(e) = dev.ckpt_epoch {
-                let state = dev.ckpt_state.as_ref().expect("保存重み（メモリ内）が無い");
-                let file = dev
-                    .ckpt_file
-                    .as_ref()
-                    .expect("保存ファイルの読込結果が無い");
-                let saved_ref = r
-                    .epoch_params
-                    .get(e)
-                    .unwrap_or_else(|| panic!("{}: 保存 epoch {e} の参照が無い", cfg.label));
-                let mut rm = mk_model(cfg.act, if cfg.ce { 3 } else { 2 });
-                rm.apply_parameters(saved_ref.clone()).expect("apply");
-                let want_sd = rm.state_dict();
-                // キー集合・形状を先に確かめる（値の平坦化比較へ取り違えを持ち込まない）。
-                rec.exact("ckpt_state_layout", &sd_layout(state), &sd_layout(&want_sd));
-                rec.exact("ckpt_file_layout", &sd_layout(file), &sd_layout(&want_sd));
-                let want = flat_sd(&want_sd);
-                rec.cmp("ckpt_state", m, &flat_sd(state), &want);
-                rec.cmp("ckpt_file", m, &flat_sd(file), &want);
-                rec.exact("ckpt_memory_eq_file", &sd_bits(state), &sd_bits(file));
+            if let (Some(e), Some(state), Some(file)) =
+                (dev.ckpt_epoch, &dev.ckpt_state, &dev.ckpt_file)
+            {
+                let saved_ref = r.epoch_params.get(e);
+                rec.require("ckpt_ref_epoch_present", saved_ref.is_some());
+                if let Some(saved_ref) = saved_ref {
+                    let mut rm = mk_model(cfg.act, if cfg.ce { 3 } else { 2 });
+                    rm.apply_parameters(saved_ref.clone()).expect("apply");
+                    let want_sd = rm.state_dict();
+                    // キー集合・形状を先に確かめる（値の平坦化比較へ取り違えを持ち込まない）。
+                    rec.exact("ckpt_state_layout", &sd_layout(state), &sd_layout(&want_sd));
+                    rec.exact("ckpt_file_layout", &sd_layout(file), &sd_layout(&want_sd));
+                    let want = flat_sd(&want_sd);
+                    rec.cmp("ckpt_state", m, &flat_sd(state), &want);
+                    rec.cmp("ckpt_file", m, &flat_sd(file), &want);
+                    rec.exact("ckpt_memory_eq_file", &sd_bits(state), &sd_bits(file));
+                }
             }
         }
         rec.finish();
@@ -1030,23 +1191,16 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
     let dname = format!("{device:?}");
+    if let Some(reason) = device_unavailable(device) {
+        undetermined(device, &reason);
+        return;
+    }
+    let per_epoch = fx.xv.shape()[0].div_ceil(4);
     for cfg in cases {
         let mut pair = None;
         for _ in 0..16 {
-            let host = match fit_once(None, cfg, &fx, epochs) {
-                Ok(o) => o,
-                Err(FitErr::Unavailable(e) | FitErr::Failed(e)) => {
-                    panic!("{}: fit: {e}", cfg.label)
-                }
-            };
-            let dev = match fit_once(Some(device), cfg, &fx, epochs) {
-                Ok(o) => o,
-                Err(FitErr::Unavailable(e)) => {
-                    undetermined(device, &e);
-                    return;
-                }
-                Err(FitErr::Failed(e)) => panic!("{}: fit_on が Err: {e}", cfg.label),
-            };
+            let host = fit_once(None, cfg, &fx, epochs);
+            let dev = fit_once(Some(device), cfg, &fx, epochs);
             if host.batches == dev.batches {
                 pair = Some((host, dev));
                 break;
@@ -1095,34 +1249,30 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
         } else {
             rec.record("stopped_epoch", &dev.stopped_epoch, &host.stopped_epoch);
         }
-        if cfg.metrics {
-            // `Monitor::ValMetric` の監視値に当たる正解率。欠落（None）を詰めず epoch ごとに必須にし、
-            // 件数だけ必須にする（§10・§13 P2-7）。
-            let acc = |h: &History| -> Vec<f32> {
-                h.val_metrics
-                    .iter()
-                    .map(|m| m.accuracy.unwrap_or(f32::NAN))
-                    .collect()
-            };
+        if cfg.validation {
+            // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（`Monitor::ValMetric` の監視値。
+            // §10 (iii)・§13 P2-7）。長い学習は mode が Observe で、合否に使わない。
+            compare_val_batches(
+                &mut rec,
+                cfg,
+                mode,
+                false,
+                (&dev, &host.val_log),
+                (per_epoch, dev.hist.loss.len()),
+                &host.hist.val_metrics,
+            );
             rec.exact(
-                "val_accuracy_len",
+                "val_metrics_len",
                 &dev.hist.val_metrics.len(),
                 &host.hist.val_metrics.len(),
             );
-            // 正解率は離散値（k / N）で、epoch ごとの実際の検証 logits を両経路から取れないため（実機の
-            // `fit_on` は検証 logits をホストへ転送しない）、合否にも完全一致にも使わず記録する
-            // （最終 `predict` の分類は上の前提つきの完全一致で見る。§10 (iii)）。
-            rec.cmp(
-                "val_accuracy",
-                Mode::Observe,
-                &acc(&dev.hist),
-                &acc(&host.hist),
-            );
-            rec.record("val_metrics", &dev.hist.val_metrics, &host.hist.val_metrics);
         }
         if cfg.checkpoint && cfg.validation {
             // 持ち越し 2: 保存 epoch が CPU と一致した入力だけ保存重みの数値を合否に使う。分かれた入力は
             // 重みの一致を要求せず、保存 epoch・最良値の差を記録するだけにする。
+            // 保存物（保存 epoch・メモリ内の重み・読み戻したファイル）は両経路とも必須（欠落を成功にしない）。
+            rec.require("ckpt_saved_dev", saved(&dev));
+            rec.require("ckpt_saved_host", saved(&host));
             rec.exact(
                 "ckpt_saved",
                 &dev.ckpt_epoch.is_some(),
@@ -1134,13 +1284,12 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             } else {
                 rec.record("ckpt_best_epoch", &dev.ckpt_epoch, &host.ckpt_epoch);
             }
-            if dev.ckpt_epoch.is_some() && dev.ckpt_epoch == host.ckpt_epoch {
-                let d = dev.ckpt_state.as_ref().expect("保存重み（メモリ内）が無い");
-                let f = dev
-                    .ckpt_file
-                    .as_ref()
-                    .expect("保存ファイルの読込結果が無い");
-                let h = host.ckpt_state.as_ref().expect("CPU 側の保存重みが無い");
+            if let (true, Some(d), Some(f), Some(h)) = (
+                dev.ckpt_epoch.is_some() && dev.ckpt_epoch == host.ckpt_epoch,
+                &dev.ckpt_state,
+                &dev.ckpt_file,
+                &host.ckpt_state,
+            ) {
                 // キー集合・形状を先に確かめてから値を比べる。
                 rec.exact("ckpt_state_layout", &sd_layout(d), &sd_layout(h));
                 rec.exact("ckpt_file_layout", &sd_layout(f), &sd_layout(h));
