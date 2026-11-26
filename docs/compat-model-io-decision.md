@@ -1692,3 +1692,11 @@ GradScaler・Lbfgs の状態復元値（§2 item 2・3・§11）も非信頼な 
 - `compiled.optimizer.kind` に `adadelta`・`adamax`（#3839）、`nadam`・`radam`（#3840）を追加した。設計は `docs/compat-optimizer-variants-0.14.0-decision.md` §3・§14・§15
 - config のキー集合は kind ごとの固定: adadelta は `lr, rho, eps, weight_decay`、adamax は adam 系と同じ 5 キー、nadam は `lr, beta1, beta2, eps, weight_decay, momentum_decay, decoupled_weight_decay`、radam は `lr, beta1, beta2, eps, weight_decay, decoupled_weight_decay`。bool 欄 `decoupled_weight_decay` は JSON の `true`／`false` だけを受理する
 - `format_version` は 2 のまま。0.13.0 以前のリーダーは新しい kind を `UnsupportedModel` で拒否する（前方互換なし）。新しいリーダーは旧ファイルを読める
+
+## 追補（イシュー #4407）: `mean` kind の追加
+
+- kind `mean`（`Sequential::add_mean`。設計 `docs/compat-permute-mean-pool-fit-verbose-decision.md` §11・§5）を allowlist に追加した
+- params は `{"dim", "keepdim"}` の 2 キー固定。`dim` は非負整数（`p.usize`）で、`dim == 0`（バッチ軸平均）は復元時に `add_mean` の構築検査が `Autodiff(InvalidArgument)` で拒否する。`keepdim` は JSON の `true`／`false` だけを受理する（`0`／`1` は `Manifest`）
+- パラメータ・buffer は持たない。buffer を持たないため `format_version` 1 の manifest でも受理し、書き出しは 2 のまま据え置く
+- 軸範囲外・縮約長 0 は構築時には検出せず、forward 時の遅延検査で拒否する
+- ONNX export は対象外（`UnsupportedLayer`）

@@ -9,7 +9,7 @@
 //!
 //! # 本バージョンで対応する範囲
 //!
-//! 層が `add_*` 84 種（`add_linear`・活性化・`add_softmax`
+//! 層が `add_*` 85 種（`add_linear`・活性化・`add_softmax`
 //! 系・`add_flatten`・`add_dropout`・conv・正規化・embedding・MHA・TE・pooling。イシュー #2370）
 //! だけの場合に限る。`kind` は文字列の allowlist、`params` は kind ごとの固定スキーマ
 //! （決定記録 §4）で、`add_*` の引数（`seed` を除く）を記録し load が同じ `add_*` を呼んで再構築する。
@@ -332,7 +332,7 @@ fn save_platform_check() -> Result<(), ModelIoError> {
 // ---------------------------------------------------------------------
 
 /// 保存可能な層の manifest 上の `kind` 名（文字列 allowlist の正）。`add_module` 由来の
-/// 層は `None`（保存不可）。`spec_from_kind` の allowlist とは 84 種の往復テストで一致を担保する。
+/// 層は `None`（保存不可）。`spec_from_kind` の allowlist とは 85 種の往復テストで一致を担保する。
 fn spec_kind(spec: &LayerSpec) -> Option<&'static str> {
     match spec {
         LayerSpec::Linear { .. } => Some("linear"),
@@ -407,6 +407,7 @@ fn spec_kind(spec: &LayerSpec) -> Option<&'static str> {
         LayerSpec::FractionalMaxPool2d { .. } => Some("fractional_max_pool2d"),
         LayerSpec::FractionalMaxPool3d { .. } => Some("fractional_max_pool3d"),
         LayerSpec::GlobalPool { .. } => Some("global_pool"),
+        LayerSpec::Mean { .. } => Some("mean"),
         LayerSpec::Upsample { .. } => Some("upsample"),
         LayerSpec::UpsampleScaleFactor { .. } => Some("upsample_scale_factor"),
         LayerSpec::ZeroPad2d { .. } => Some("zero_pad2d"),
@@ -829,6 +830,7 @@ fn layer_parameters(spec: &LayerSpec) -> Vec<(&'static str, Vec<usize>)> {
         | LayerSpec::FractionalMaxPool2d { .. }
         | LayerSpec::FractionalMaxPool3d { .. }
         | LayerSpec::GlobalPool { .. }
+        | LayerSpec::Mean { .. }
         | LayerSpec::Upsample { .. }
         | LayerSpec::UpsampleScaleFactor { .. }
         | LayerSpec::Unflatten { .. }
@@ -1596,6 +1598,10 @@ fn param_fields(spec: &LayerSpec) -> ParamFields {
             let name = global_pool_mode_to_wire(*mode).unwrap_or("");
             f.push(("mode".to_string(), format!("\"{name}\"")));
             put_bool(&mut f, "keepdims", *keepdims);
+        }
+        LayerSpec::Mean { dim, keepdim } => {
+            put_num(&mut f, "dim", *dim);
+            put_bool(&mut f, "keepdim", *keepdim);
         }
         LayerSpec::Upsample { size, mode } => {
             // 保存前検査（`upsample_is_savable`）通過後にだけ呼ばれる。
@@ -2844,6 +2850,10 @@ fn build_model(
                 .add_fractional_max_pool3d(*kernel_size, *output_size)
                 .map_err(ModelIoError::Autodiff)?,
             LayerSpec::GlobalPool { mode, keepdims } => model.add_global_pool(*mode, *keepdims),
+            // dim == 0 の意味検査は add_mean に任せ Autodiff で返す（イシュー #4407）。
+            LayerSpec::Mean { dim, keepdim } => model
+                .add_mean(*dim, *keepdim)
+                .map_err(ModelIoError::Autodiff)?,
             LayerSpec::Upsample { size, mode } => model
                 .add_upsample(size.clone(), *mode)
                 .map_err(ModelIoError::Autodiff)?,
@@ -4435,6 +4445,14 @@ fn spec_from_kind(kind: &str, params: &Json) -> Result<LayerSpec, ModelIoError> 
                 keepdims: p.bool("keepdims")?,
             })
         }
+        "mean" => {
+            let p = Params::new(params, &["dim", "keepdim"])?;
+            // 意味検査（dim == 0 のバッチ軸平均の拒否）は build_model の add_mean に任せる。
+            Ok(LayerSpec::Mean {
+                dim: p.usize("dim")?,
+                keepdim: p.bool("keepdim")?,
+            })
+        }
         "identity" => {
             Params::new(params, &[])?;
             Ok(LayerSpec::Identity)
@@ -5031,7 +5049,7 @@ mod tests {
         ));
     }
 
-    /// 84 種の `add_*` をすべて 1 回以上含む構成記録（stride の `Some`／`None`・
+    /// 85 種の `add_*` をすべて 1 回以上含む構成記録（stride の `Some`／`None`・
     /// `padding_idx` の `Some`／`None`・`count_include_pad` の真偽を両方含める）。
     fn all_kind_specs() -> Vec<LayerSpec> {
         vec![
@@ -5328,6 +5346,14 @@ mod tests {
                 mode: GlobalPoolMode::Max,
                 keepdims: false,
             },
+            LayerSpec::Mean {
+                dim: 1,
+                keepdim: false,
+            },
+            LayerSpec::Mean {
+                dim: 2,
+                keepdim: true,
+            },
             LayerSpec::ConvTranspose1d {
                 in_channels: 4,
                 out_channels: 6,
@@ -5591,7 +5617,7 @@ mod tests {
     fn all_thirty_kinds_are_covered_and_round_trip_through_params_schema() {
         let specs = all_kind_specs();
         let kinds: std::collections::BTreeSet<&str> = specs.iter().filter_map(spec_kind).collect();
-        assert_eq!(kinds.len(), 84, "kind allowlist は 84 種: {kinds:?}");
+        assert_eq!(kinds.len(), 85, "kind allowlist は 85 種: {kinds:?}");
         for spec in &specs {
             let kind = spec_kind(spec).expect("保存可能な層");
             let text = render_params(spec);
@@ -5609,9 +5635,9 @@ mod tests {
     #[test]
     fn expected_keys_match_real_state_dict_for_all_kinds() {
         // 期待キー・shape の手書き導出が実モデルの state_dict（層の実装）と一致することを、
-        // 84 種すべてで機械的に確認する（推測で書いた shape の誤りをここで検出する）。
+        // 85 種すべてで機械的に確認する（推測で書いた shape の誤りをここで検出する）。
         let specs = all_kind_specs();
-        let model = build_model_fresh(&specs).expect("84 種を構築できるはず");
+        let model = build_model_fresh(&specs).expect("85 種を構築できるはず");
         let state = model.state_dict();
         let expected = expected_parameter_keys(&specs);
         assert_eq!(state.len(), expected.len());
@@ -5619,7 +5645,7 @@ mod tests {
             let t = state.get(k).unwrap_or_else(|| panic!("キー {k} がない"));
             assert_eq!(t.shape(), shape.as_slice(), "{k}");
         }
-        let prepared = prepare_save(&model).expect("84 種を含むモデルを検証できるはず");
+        let prepared = prepare_save(&model).expect("85 種を含むモデルを検証できるはず");
         assert_eq!(prepared.parameter_keys, expected);
     }
 
@@ -5702,6 +5728,17 @@ mod tests {
         ));
         // 未知キー・欠落キー・型違い（整数欄に小数・f32 欄に整数・文字列）は Manifest。
         for (kind, params) in [
+            ("mean", "{}"),
+            ("mean", r#"{"dim":1}"#),
+            ("mean", r#"{"keepdim":false}"#),
+            ("mean", r#"{"dim":1,"keepdim":false,"x":1}"#),
+            ("mean", r#"{"dim":-1,"keepdim":false}"#),
+            ("mean", r#"{"dim":1.5,"keepdim":false}"#),
+            ("mean", r#"{"dim":"1","keepdim":false}"#),
+            ("mean", r#"{"dim":true,"keepdim":false}"#),
+            ("mean", r#"{"dim":1,"keepdim":1}"#),
+            ("mean", r#"{"dim":1,"keepdim":"false"}"#),
+            ("mean", r#"{"dim":1,"keepdim":null}"#),
             ("dropout", r#"{"p":0.5,"q":1}"#),
             ("dropout", "{}"),
             ("dropout", r#"{"p":1}"#),
@@ -6557,6 +6594,19 @@ mod tests {
         }
     }
 
+    /// イシュー #4407: `mean` の意味違反（バッチ軸 `dim == 0`）は構築経路と同じ `add_mean` の検査で
+    /// `Autodiff` になる（load 経路が検査を迂回しない）。
+    #[test]
+    fn mean_semantic_violation_is_autodiff_error() {
+        assert!(matches!(
+            build_model_fresh(&[LayerSpec::Mean {
+                dim: 0,
+                keepdim: false
+            }]),
+            Err(ModelIoError::Autodiff(_))
+        ));
+    }
+
     #[test]
     fn prepare_save_rejects_models_whose_manifest_cannot_be_read_back() {
         // TransformerEncoder は 16 パラメータ/層のため、4096 層より手前で
@@ -6642,7 +6692,7 @@ mod tests {
     #[test]
     fn expected_buffer_keys_match_real_bn_buffers() {
         let specs = all_kind_specs();
-        let model = build_model_fresh(&specs).expect("84 種を構築できるはず");
+        let model = build_model_fresh(&specs).expect("85 種を構築できるはず");
         let expected = expected_buffer_keys(&specs);
         assert_eq!(expected.len(), 6);
         for (i, spec) in specs.iter().enumerate() {

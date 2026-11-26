@@ -35,8 +35,10 @@
 //! 入力ランクが確定して初めて書けるため、層列を先頭から走査して「現在のランク」を追跡する:
 //! `Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定し、`ReLU`／`Sigmoid`／`Softmax`／
 //! `LayerNorm`／`GELU` はランクを保つ。`Transpose` はランクが未確定なら推測せず
-//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。確定済みランクと
-//! 食い違う層（例: `Conv2d` の後の `Linear`）も `UnsupportedLayer` で拒否する。
+//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。軸入れ替え層が絡むランクの
+//! 矛盾（例: ランク 3 の `Permute` の後の `Conv2d`）も `UnsupportedLayer` で拒否する。
+//! 軸入れ替え層を含まない `Conv2d → Linear` 等の矛盾は従来どおり拒否しない（main と同じ）。`Softmax` の
+//! `dim` はランクと照合しない（従来どおり）。
 //! ランク依存の `perm: None`（軸反転）は使わない。
 //!
 //! `Sigmoid` はイシュー #3844（設計 #3760・§19）で対応層に加えた。数値契約は
@@ -253,17 +255,22 @@ fn layer_kind_name(layer: &dyn Module) -> &'static str {
     }
 }
 
-/// 層が要求する入力ランクと現在のランクが矛盾しないことを検査し、通過後のランク（`expected`）を返す。
-/// 矛盾（確定済みランク ≠ `expected`）は [`ExportError::UnsupportedLayer`]（拒否した層の
-/// `index` と具体名を報告。イシュー #4404）。未確定（`None`）は `expected` で確定する。
+/// 層が要求する入力ランクと現在のランクを照合し、通過後のランク（`expected`）を返す。
+/// 矛盾（確定済みランク ≠ `expected`）を [`ExportError::UnsupportedLayer`] で拒否するのは、
+/// 軸入れ替え層自身（`is_permute_layer`）か現在のランクが軸入れ替え層由来（`from_permute`）の
+/// ときだけ（イシュー #4404）。`Linear`／`Conv2d` 同士の矛盾は従来どおり拒否しない。
 fn require_rank(
     index: usize,
     current: Option<usize>,
+    from_permute: bool,
     expected: usize,
     layer_kind: &'static str,
+    is_permute_layer: bool,
 ) -> Result<usize, ExportError> {
     match current {
-        Some(r) if r != expected => Err(ExportError::UnsupportedLayer { index, layer_kind }),
+        Some(r) if r != expected && (from_permute || is_permute_layer) => {
+            Err(ExportError::UnsupportedLayer { index, layer_kind })
+        }
         _ => Ok(expected),
     }
 }
@@ -303,8 +310,10 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
     let mut current_output = GRAPH_INPUT_NAME.to_string();
     // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。モジュール冒頭「対応層」節）。
     let mut rank: Option<usize> = None;
-    // ランク確定前に現れた Softmax の（層 index, dim）。確定時に `dim < rank` を照合する。
-    let mut pending_softmax: Option<(usize, usize)> = None;
+    // 現在のランクが `Permute`／`Transpose` に由来する（確定または通過した）か。ランクの矛盾で
+    // 拒否するのは軸入れ替え層が絡む場合だけで、`Linear`／`Conv2d` 同士の矛盾は従来どおり拒否しない
+    // （`from_sequential`／export の成否を main と同じに保つ。決定記録 §10 は軸入れ替え関連のみ許す）。
+    let mut rank_from_permute = false;
 
     for (index, layer) in layers.iter().enumerate() {
         let is_last = index + 1 == layers.len();
@@ -315,7 +324,15 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
         };
 
         if let Some(linear) = layer.as_linear() {
-            rank = Some(require_rank(index, rank, 2, "Linear")?);
+            rank = Some(require_rank(
+                index,
+                rank,
+                rank_from_permute,
+                2,
+                "Linear",
+                false,
+            )?);
+            rank_from_permute = false;
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3048）の `weight()` は
             // 生の一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if linear.is_parametrized() {
@@ -432,24 +449,6 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                     index,
                     reason: format!("Softmax の dim {} が i64 の範囲に収まらない", softmax.dim()),
                 })?;
-            // 入力ランクが確定している場合は軸範囲（`dim < rank`）を export 時に検査する
-            // （実行時に必ず軸範囲エラーになるモデルを書き出さない）。
-            if let Some(r) = rank
-                && softmax.dim() >= r
-            {
-                return Err(ExportError::InvalidLayerParameter {
-                    index,
-                    reason: format!(
-                        "Softmax の dim {} が入力ランク {r} の範囲外（0..{r}）",
-                        softmax.dim()
-                    ),
-                });
-            }
-            // ランク未確定の間に現れた Softmax は、後続層がランクを確定した時点で照合する
-            // （複数あれば最も厳しい＝最大の dim を保持。ループ末尾の照合を参照）。
-            if rank.is_none() && pending_softmax.is_none_or(|(_, d)| softmax.dim() > d) {
-                pending_softmax = Some((index, softmax.dim()));
-            }
             insert_name(out_name.clone())?;
             planned.push(PlannedLayer {
                 nodes: vec![ExportNode {
@@ -590,7 +589,15 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 initializers: Vec::new(),
             });
         } else if let Some(conv) = layer.as_conv2d() {
-            rank = Some(require_rank(index, rank, 4, "Conv2d")?);
+            rank = Some(require_rank(
+                index,
+                rank,
+                rank_from_permute,
+                4,
+                "Conv2d",
+                false,
+            )?);
+            rank_from_permute = false;
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3049）の `weight()` は生の
             // 一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if conv.is_parametrized() {
@@ -695,7 +702,15 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
             });
         } else if let Some(permute) = layer.as_permute() {
             let dims = permute.dims();
-            rank = Some(require_rank(index, rank, dims.len(), "Permute")?);
+            rank = Some(require_rank(
+                index,
+                rank,
+                rank_from_permute,
+                dims.len(),
+                "Permute",
+                true,
+            )?);
+            rank_from_permute = true;
             let perm = usize_slice_to_i64(index, "Permute の dims", dims)?;
             insert_name(out_name.clone())?;
             planned.push(PlannedLayer {
@@ -719,6 +734,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                     });
                 }
             };
+            rank_from_permute = true;
             let mut perm: Vec<usize> = (0..r).collect();
             perm.swap(dim0, dim1);
             let perm = usize_slice_to_i64(index, "Transpose の perm", &perm)?;
@@ -737,22 +753,6 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 index,
                 layer_kind: layer_kind_name(layer.as_ref()),
             });
-        }
-
-        // 先行する Softmax の軸を、今ランクが確定した時点で照合する（`dim >= rank` なら
-        // 両層を同時に実行できる入力ランクが存在しないため export 時に拒否する）。
-        if let (Some(r), Some((sm_index, sm_dim))) = (rank, pending_softmax)
-            && sm_dim >= r
-        {
-            return Err(ExportError::InvalidLayerParameter {
-                index: sm_index,
-                reason: format!(
-                    "Softmax の dim {sm_dim} が後続層で確定した入力ランク {r} の範囲外（0..{r}）"
-                ),
-            });
-        }
-        if rank.is_some() {
-            pending_softmax = None;
         }
 
         current_output = out_name;

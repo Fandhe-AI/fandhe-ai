@@ -440,43 +440,40 @@ fn axis_swap_layers_reject_unknown_or_inconsistent_rank() {
     );
 }
 
+/// 回帰: Softmax の `dim` は入力ランクと照合しない（main と同じ。#4404 のレビュー指摘 P1）。
+/// 軸入れ替え層の前後・Linear の後に置いた範囲外相当の dim でも export の成否は変わらない。
 #[test]
-fn softmax_axis_out_of_determined_rank_is_rejected() {
+fn softmax_dim_is_not_checked_against_rank_like_main() {
     use fandhe_ai_autodiff::nn::Permute;
     use fandhe_ai_autodiff::nn::activation::Softmax;
-    // permute 後のランクは 3。softmax(3) は軸範囲外のため export 時に拒否する。
-    let bad: Vec<Box<dyn Module>> = vec![
+    let mut rng = Xorshift64Star::new(0x4406);
+    // Linear（ランク 2）→ Softmax(dim=2): 従来どおり成功する。
+    let linear_softmax: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Softmax::new(2)),
+    ];
+    assert!(export_nn::graph_from_layers(&linear_softmax).is_ok());
+    // Permute 後（ランク 3）の Softmax(3) と、Permute 前の Softmax(3) も拒否しない。
+    let after: Vec<Box<dyn Module>> = vec![
         Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
         Box::new(Softmax::new(3)),
     ];
-    match export_nn::graph_from_layers(&bad) {
-        Err(ExportError::InvalidLayerParameter { index, .. }) => assert_eq!(index, 1),
-        other => panic!("InvalidLayerParameter を期待: {:?}", other.map(|_| ())),
-    }
-    // 範囲内（softmax(2)）は従来どおり成功する。
-    let ok: Vec<Box<dyn Module>> = vec![
+    assert!(export_nn::graph_from_layers(&after).is_ok());
+    let before: Vec<Box<dyn Module>> = vec![
+        Box::new(Softmax::new(3)),
         Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
-        Box::new(Softmax::new(2)),
     ];
-    assert!(export_nn::graph_from_layers(&ok).is_ok());
+    assert!(export_nn::graph_from_layers(&before).is_ok());
 }
 
-/// 順序入れ替え: ランク確定前の Softmax も、後続層が確定したランクで照合する。
+/// 回帰: 軸入れ替え層を含まない `Conv2d → Linear` のランク矛盾は main と同じく拒否しない。
 #[test]
-fn softmax_before_rank_determining_layer_is_checked_when_rank_fixed() {
-    use fandhe_ai_autodiff::nn::Permute;
-    use fandhe_ai_autodiff::nn::activation::Softmax;
-    let bad: Vec<Box<dyn Module>> = vec![
-        Box::new(Softmax::new(3)),
-        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+fn rank_mismatch_without_axis_swap_layers_is_not_rejected_like_main() {
+    use fandhe_ai_autodiff::nn::Conv2d;
+    let mut rng = Xorshift64Star::new(0x4407);
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Conv2d::new(2, 4, [3, 3], [1, 1], [0, 0], [1, 1], 1, false, 0x4407).unwrap()),
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
     ];
-    match export_nn::graph_from_layers(&bad) {
-        Err(ExportError::InvalidLayerParameter { index, .. }) => assert_eq!(index, 0),
-        other => panic!("InvalidLayerParameter を期待: {:?}", other.map(|_| ())),
-    }
-    let ok: Vec<Box<dyn Module>> = vec![
-        Box::new(Softmax::new(2)),
-        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
-    ];
-    assert!(export_nn::graph_from_layers(&ok).is_ok());
+    assert!(export_nn::graph_from_layers(&layers).is_ok());
 }

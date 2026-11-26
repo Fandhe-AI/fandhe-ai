@@ -554,6 +554,11 @@ pub(super) enum LayerSpec {
         mode: GlobalPoolMode,
         keepdims: bool,
     },
+    /// イシュー #4407。`add_mean` の検査済み `dim`・`keepdim`。kind は `mean`。
+    Mean {
+        dim: usize,
+        keepdim: bool,
+    },
     Upsample {
         size: Vec<usize>,
         mode: InterpolateMode,
@@ -2955,8 +2960,9 @@ impl Sequential {
     ///   （前者は `Shape(AxisOutOfRange)`、後者は `InvalidArgument`）。
     /// - padding マスクには対応しない（padding トークンも平均に入る）。系列方向の最大値も対象外。
     /// - 学習可能パラメータを持たず、学習経路（`fit`）をそのまま通過する。常駐経路は他の
-    ///   Pooling 層と同じく `Unsupported` で fail-closed に拒否される。`save_model` は
-    ///   `UnsupportedModel`（kind `mean` の保存は #4407）、ONNX export は `UnsupportedLayer`。
+    ///   Pooling 層と同じく `Unsupported` で fail-closed に拒否される。`save_model`／`load_model`
+    ///   （`save_functional_model` も同じ）は kind `mean` で往復できる（イシュー #4407）。
+    ///   ONNX export は `UnsupportedLayer`（`ReduceMean` は対象外）。
     ///
     /// ```
     /// use fandhe_ai::compat::Sequential;
@@ -2980,8 +2986,7 @@ impl Sequential {
     pub fn add_mean(mut self, dim: usize, keepdim: bool) -> Result<Self, AutodiffError> {
         let layer = Mean::new(dim, keepdim)?;
         self.inner.push(Box::new(layer));
-        // kind `mean` の保存は #4407（設計 §11）。それまでは保存対象外として拒否する。
-        self.specs.push(LayerSpec::Unsupported { kind: "mean" });
+        self.specs.push(LayerSpec::Mean { dim, keepdim });
         Ok(self)
     }
 

@@ -136,7 +136,7 @@
 | tape と host 経路の bit 一致 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 構築時の拒否 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 保存の往復・非信頼 manifest の表駆動 | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
-| ONNX 往復（permute・transpose。ランク 3（`add_permute` 後の `add_transpose`）／4（`Conv2d` 後）の `perm` 差、ランク不確定時・先行層と後続層のランク矛盾〈ランク 3 の `add_permute` 後の `Conv2d`、ランク 4 後の `Linear`〉の `UnsupportedLayer` を含む）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
+| ONNX 往復（permute・transpose。ランク 3（`add_permute` 後の `add_transpose`）／4（`Conv2d` 後）の `perm` 差、ランク不確定時・先行層と後続層のランク矛盾〈ランク 3 の `add_permute` 後の `Conv2d`。軸入れ替え層を含まない矛盾と Softmax の `dim` は拒否しない〉の `UnsupportedLayer` を含む）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
 | Transformer→`add_mean`→linear の `fit`・保存の結合 | #4407 | CI | 未実測 | 未実測 | 未実測 |
 | verbose の整形・出力先・ON／OFF の bit 一致 | #4408 | CI | 未実測 | 未実測 | 未実測 |
 
@@ -201,10 +201,20 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 
 - 保存（`model_io`）: kind `permute`（params は `size_len` と `size_0`〜`size_7` の 9 キー固定。`size_i` は `i < size_len` なら整数、それ以外は `null`。`Unflatten` と同型）と kind `transpose`（`dim0`・`dim1`）。`format_version` は 2 のまま。buffer を持たないので v1 manifest でも受理する。旧リーダーは新 kind を `UnsupportedModel` で拒否する（前方互換なし）
 - 検証順（非信頼 manifest）: 固定キー集合（余分・欠落を拒否）→ 正準な整数表記 → 上限（`size_len` は 1..=8。`Vec::with_capacity` より先）→ 順列・次元の意味検査は `add_permute`／`add_transpose` に任せる（`ModelIoError::Autodiff`）。保存時は 9 軸以上の permute を `UnsupportedModel` で拒否する（保存先は作らない）
-- kind 数: 82 → 84（`permute`・`transpose`。`mean` kind の #4407 とは別に加算。#4407 が先にマージされた場合は合算値へ更新する）
+- kind 数: 82 → 85 に確定（`permute`・`transpose`・`mean`。#4404 と #4407 の合算）；旧記録 82 → 84（`permute`・`transpose`。`mean` kind の #4407 とは別に加算。#4407 が先にマージされた場合は合算値へ更新する）
 - ONNX export: autodiff `Module` に既定 `None` の内部フック `as_permute`／`as_transpose` を追加（`as_sigmoid` と同型。facade の公開面は不変）。`export_nn` が層を先頭から走査して入力ランクを追跡する（`Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定。`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／`GELU` はランクを保つ）。`Transpose` はランクが確定している場合だけ、恒等順列の 2 軸入れ替えを明示 `perm` で出力する（`perm: None` は使わない）
-- 拒否する構成（`OnnxError::UnsupportedLayer`。拒否した層の `index` と具体名を報告）: ランク不確定の `Transpose`、`dim0`／`dim1` がランク以上、確定済みランクと矛盾する `Linear`／`Conv2d`／`Permute`（例: ランク 3 の `add_permute` の後の `Conv2d`、ランク 4 の `Conv2d` の後の `Linear`）
-- 互換への影響: ランク照合が全層にかかるため、permute／transpose を含まない `Conv2d → Linear`（間に Flatten なし）のようなランク矛盾の構成は、以前は export が `Ok` だったが `UnsupportedLayer` になる（この構成は forward が Shape エラーで実行できない。§10 と §4 の表で承認済みの規則）
+- 拒否する構成（`OnnxError::UnsupportedLayer`。拒否した層の `index` と具体名を報告）: ランク不確定の `Transpose`、`dim0`／`dim1` がランク以上、`Permute`／`Transpose` が絡む確定済みランクとの矛盾（`Permute` 自身の矛盾、または軸入れ替え層由来のランクと矛盾する `Linear`／`Conv2d`。例: ランク 3 の `add_permute` の後の `Conv2d`）
+- 互換への影響: なし（既存の層の挙動は main と同じ）。ランク矛盾の拒否は軸入れ替え層が絡む場合に限り、軸入れ替え層を含まない `Conv2d → Linear` 等の矛盾は従来どおり export が `Ok` になる。`Softmax` の `dim` もランクと照合しない（所有者判断 2026-11-26〈PR #4465 レビュー P1〉。一度入れた `dim < rank` 照合は外した）。§10 が許す拒否は `Permute`／`Transpose` 関連だけ
 - 数値契約: 軸入れ替え（`Permute`／`Transpose`）自体は純粋なデータ移動で、値のビットを保つ。モデル全体の bit 一致は別の条件に依存する。`Linear`／`ReLU`／軸入れ替えだけのモデルで ONNX roundtrip が `predict` と bit 一致するのは、ReLU 入力に NaN がなく、±0.0 の符号が結果に影響しない場合に限る（CPU の `ReLU` は `x.max(0.0)` で NaN に 0 を返し、ONNX 側は NaN を伝播する。`Permute → ReLU` のように GEMM を含まない構成でもこの差は出る）。`Conv2d` 等を含む場合は REQ-2 統一複合判定
 - GPU 実機は未実測（新しい Op・カーネルがなく既存の `Op::Permute`／`Transpose` に依拠）。依存・tolerance・baseline・spec・CI は不変
 - テスト: `crates/facade/tests/compat_sequential_permute_transpose.rs`（保存往復・9 軸・v1・非信頼 manifest・Functional・ONNX 往復・拒否）、`crates/onnx-interop/tests/onnx_export_nn.rs`（`perm` 値とランク伝播）、`crates/facade/tests/api_surface.rs`（#4404 正ガード）、`crates/facade/src/compat/model_io.rs` 内部テスト（全 kind 往復・スキーマ違反の表）
+
+## 実装記録（#4407・親 #4405）
+
+- **kind `mean`**: §11 の承認形（承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>）のとおり `LayerSpec::Mean { dim, keepdim }` を追加し、`save_model`／`load_model`／`save_functional_model`／`load_functional_model` が kind `mean`（`params`: `dim`・`keepdim` の固定 2 キー）で往復する。buffer を持たないため、Sequential（`save_model`／`load_model`）は `format_version` 2 のまま書き出して mean を含む v1 manifest も受理する。Functional（`save_functional_model`／`load_functional_model`）は独自形式の `FUNCTIONAL_FORMAT_VERSION` 1 で書き出し・読込のみを受理し、mean に対応する（旧リーダーは未知 kind として `UnsupportedModel`）。#4406 の記録にある「拒否テストは #4407 で往復テストへ反転する」は反転済み
+- **検証順**: 固定キー集合（余分・欠落は `Manifest`）→ 正準表記の整数・真偽値（型違いは `Manifest`）→ 意味検査。`dim == 0`（バッチ軸平均）は構築時と同じ `add_mean` の検査で `ModelIoError::Autodiff` になり、load 経路が検査を迂回しない。manifest の整数から確保は行わない
+- **kind 数**: 82 → 83（#4404 の PR〈軸入れ替え層の保存・export〉が先にマージされた場合は、合算して rebase 側で揃える）
+- **Transformer 結合テスト**（`crates/facade/tests/compat_sequential_mean.rs`）: `embedding → transformer_encoder → add_mean(1, false) → linear` で、`predict` の形状 `[B, C]`、`Loss::Mse`＋SGD の `fit`（損失が有限・先頭の embedding weight が更新される＝勾配が linear → mean → Transformer を通って届く）、学習後の `save_model`／`load_model` の bit 一致、読込モデルが復元された optimizer と loss のまま（再 `compile` せず）直接 `fit` して学習を再開できることを確かめた
+- **ONNX**: 承認記録（§11・論点 4）のとおり `ReduceMean` の export は対象外で、`UnsupportedLayer` を型付きエラーのテストで固定した。Transformer モデルは先頭の embedding が index 0 で拒否される（mean の拒否は別テストで index 1 として固定）
+- **GPU 実機**: 新しい `Op`・カーネルがないため未実測
+- **不変**: 依存・`unsafe`・tolerance／baseline・`docs/spec`・CI・`CLAUDE.md`・公開名（`api_surface.rs`）は変更していない

@@ -727,8 +727,12 @@ fn onnx_export_rejects_rank_unknown_or_inconsistent_layers() {
             "Conv2d",
         ),
         (
-            "ランク 4 の後に linear",
-            conv(Sequential::new()).add_linear(2, 2, 5).unwrap(),
+            "ランク 3 の permute 後に linear",
+            Sequential::new()
+                .add_permute(vec![0, 2, 1])
+                .unwrap()
+                .add_linear(2, 2, 5)
+                .unwrap(),
             1,
             "Linear",
         ),
@@ -748,4 +752,22 @@ fn onnx_export_rejects_rank_unknown_or_inconsistent_layers() {
             other => panic!("{label}: UnsupportedLayer を期待: {:?}", other.map(|_| ())),
         }
     }
+}
+
+/// 回帰（PR #4465 レビュー P1）: 軸入れ替え層を含まない既存層の構成は main と同じく export が成功する。
+/// `Linear → Softmax(dim=2)`・`Softmax` の `dim` はランクと照合しない。軸入れ替え層を含まない
+/// `Conv2d → Linear` のランク矛盾も拒否しない。
+#[test]
+fn onnx_export_keeps_main_behavior_for_layers_without_axis_swap() {
+    let linear_softmax = Sequential::new()
+        .add_linear(3, 2, 1)
+        .unwrap()
+        .add_softmax(2);
+    assert!(OnnxModel::from_sequential(&linear_softmax).is_ok());
+    let conv_linear = Sequential::new()
+        .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 3)
+        .unwrap()
+        .add_linear(2, 2, 5)
+        .unwrap();
+    assert!(OnnxModel::from_sequential(&conv_linear).is_ok());
 }
