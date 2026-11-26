@@ -3456,8 +3456,9 @@ impl Sequential {
     /// GPU（または CPU）の常駐 store 上で学習する `fit` の専用入口
     /// （イシュー #4375。決定記録 `docs/compat-gpu-fit-entry-decision.md` §4。案 B）。
     ///
-    /// [`Self::fit`] と同じ引数に `device` を足した形で、検証データ・callbacks・metrics なしの
-    /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。`Device::Cpu` も受け付けるが、CPU の
+    /// [`Self::fit`] と同じ引数に `device` を足した形で、明示の検証データ・callbacks・metrics を引数に取らない
+    /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。[`FitConfig::validation_split`] で
+    /// 学習データ末尾を自動分割した場合は検証データが生成され、`History.val_loss` に記録される。`Device::Cpu` も受け付けるが、CPU の
     /// [`Self::fit`] へは委譲しない（常駐 store の経路を CPU で動かす）。事前に
     /// [`Self::compile`] を呼ぶこと。
     ///
