@@ -6332,6 +6332,31 @@ fn tokenize_including_punctuation(text: &str) -> Vec<String> {
     tokens
 }
 
+/// トークン列の raw identifier（`r` `#` `name`）を `name` 1 トークンへ正規化する。
+/// `pub fn r#fit_on_extra` が `fn` 直後のトークン `r` として扱われ宣言名の検査を迂回するのを塞ぐ
+/// （P2 指摘の是正）。`tokenize_including_punctuation` 自体は `r#ext` の検出に依存する既存の
+/// 検査（モデル化できない形の拒否）があるため変えず、宣言名を読む箇所だけで適用する。
+fn normalize_raw_identifier_tokens(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let is_ident = |t: Option<&String>| {
+            t.is_some_and(|t| t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        };
+        if tokens[i] == "r"
+            && tokens.get(i + 1).map(String::as_str) == Some("#")
+            && is_ident(tokens.get(i + 2))
+        {
+            out.push(tokens[i + 2].clone());
+            i += 3;
+        } else {
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// `tokens[j..]` の先頭から連続する `fn` 宣言の修飾子トークン
 /// （`unsafe`／`const`／`async`／`extern` およびその ABI 文字列リテラル。
 /// 任意順・0 個以上の繰り返し）を読み飛ばし、修飾子列の直後の index を
@@ -7743,6 +7768,9 @@ fn model_registry_save_usage_doctest_is_present_and_compiled() {
 
     // 自己テスト: 空入力・隠し行・ignore／no_run 指定は検出される。
     assert!(!doctest_probe_violations("t", &[], &[".save("]).is_empty());
+    // 隠し行の `# /*` と `# */` で表示行を包んだ呼び出しは通さない（P2 指摘の是正）。
+    let wrapped = ["```", "# /*", "registry.save(..)", "# */", "```"].map(String::from);
+    assert!(!doctest_probe_violations("t", &wrapped, &[".save("]).is_empty());
     let hidden = ["```", "# registry.save(..)", "```"].map(String::from);
     assert!(!doctest_probe_violations("t", &hidden, &[".save("]).is_empty());
     for info in ["ignore", "no_run"] {
@@ -19406,11 +19434,12 @@ fn param_groups_types_are_reachable_via_facade_only() {
 }
 
 /// doc コメント（`//!` または `///` の連続行）から、フェンス付きコードブロックを
-/// `(info 文字列, 表示される本文行)` として取り出す。`# ` で始まる隠し行は
-/// コンパイルされるが表示されないため、本文行には含めない。
-fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<String>)> {
+/// `(info 文字列, 本文行)` として取り出す。本文行は `(行, 表示されるか)` で、`# ` で始まる隠し行は
+/// コンパイルされるが表示されないため `false` とし、rustdoc と同じく `# ` 接頭辞を除いた実コードを
+/// 保持する。隠し行も字句解析の対象にするため（`# /*` と `# */` で表示行を包む迂回を塞ぐ。P2 指摘の是正）。
+fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<(String, bool)>)> {
     let mut blocks = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
+    let mut current: Option<(String, Vec<(String, bool)>)> = None;
     for line in doc_lines {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("```") {
@@ -19418,11 +19447,14 @@ fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<String>)> {
                 Some(done) => blocks.push(done),
                 None => current = Some((rest.trim().to_string(), Vec::new())),
             }
-        } else if let Some((_, body)) = current.as_mut()
-            && t != "#"
-            && !t.starts_with("# ")
-        {
-            body.push(t.to_string());
+        } else if let Some((_, body)) = current.as_mut() {
+            if t == "#" {
+                body.push((String::new(), false));
+            } else if let Some(code) = t.strip_prefix("# ") {
+                body.push((code.to_string(), false));
+            } else {
+                body.push((t.to_string(), true));
+            }
         }
     }
     blocks
@@ -19467,7 +19499,24 @@ fn doctest_probe_violations(label: &str, doc_lines: &[String], needles: &[&str])
     let compiled = blocks
         .iter()
         .filter(|(info, _)| info.is_empty() || info == "rust")
-        .filter(|(_, body)| needles.iter().all(|n| body.iter().any(|l| l.contains(n))))
+        .filter(|(_, body)| {
+            // コメント・文字列リテラルだけに現れる語では通さない（P2 指摘の是正）。隠し行も含めて
+            // 字句解析し、その結果のうち表示行だけで語を数える。行数が合わないブロックは通さない。
+            let joined = body
+                .iter()
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let code: String = strip_comments_and_literals(&joined).into_iter().collect();
+            let code_lines: Vec<&str> = code.split('\n').collect();
+            code_lines.len() == body.len()
+                && needles.iter().all(|n| {
+                    code_lines
+                        .iter()
+                        .zip(body.iter())
+                        .any(|(cl, (_, visible))| *visible && cl.contains(n))
+                })
+        })
         .count();
     if compiled == 0 {
         vec![format!(
@@ -27758,9 +27807,23 @@ fn predict_batch_input_violations(src: &str) -> Vec<String> {
 /// `impl <type_name> { … }` ブロック群の深さ 0（ブロック直下）にある `pub fn` 名
 /// （`pub(crate)` 等は含めない）を昇順で返す。
 fn pb_pub_fn_names_in_inherent_impls(tokens: &[String], type_name: &str) -> Vec<String> {
+    let tokens = &normalize_raw_identifier_tokens(tokens);
     let mut out = Vec::new();
-    for i in pb_find_seq(tokens, &["impl", type_name, "{"]) {
-        let open = i + 2;
+    // `impl T {` に加え、型を修飾パスで書いた `impl crate::compat::T {` も対象にする
+    // （`::` は ":" ":" の 2 トークン。ジェネリクス・trait impl は従来どおり対象外）。
+    for i in pb_find_seq(tokens, &["impl"]) {
+        let mut p = i + 1;
+        while tokens.get(p + 1).map(String::as_str) == Some(":")
+            && tokens.get(p + 2).map(String::as_str) == Some(":")
+        {
+            p += 3;
+        }
+        if tokens.get(p).map(String::as_str) != Some(type_name)
+            || tokens.get(p + 1).map(String::as_str) != Some("{")
+        {
+            continue;
+        }
+        let open = p + 1;
         let Some(close) = matching_close(tokens, open, "{", "}") else {
             continue;
         };
@@ -46801,7 +46864,15 @@ fn distributed_usage_doctest_is_present_and_compiled() {
         &["DistributedConfig::builder(1, 0", "Communicator::init"],
     );
     assert!(v.is_empty(), "{v:?}");
-    let blocks = doc_fenced_blocks(&doc);
+    let blocks: Vec<(String, Vec<String>)> = doc_fenced_blocks(&doc)
+        .into_iter()
+        .map(|(i, b)| {
+            (
+                i,
+                b.into_iter().filter(|(_, v)| *v).map(|(l, _)| l).collect(),
+            )
+        })
+        .collect();
     assert!(
         blocks.iter().any(|(info, body)| info == "no_run"
             && body
@@ -54827,4 +54898,320 @@ fn compat_fit_config_verbose_is_reachable_via_facade_only() {
     assert_ne!(pin(base, Verbosity::Epoch), base);
     assert_eq!(pin(base, Verbosity::Silent), base);
     assert_eq!(pin(pin(base, Verbosity::Epoch), Verbosity::Silent), base);
+}
+// ---------------------------------------------------------------------------
+// イシュー #4375: GPU の fit の公開入口 `Sequential::fit_on`／`fit_on_with_callbacks`
+// （決定記録 `docs/compat-gpu-fit-entry-decision.md` §4・§11 REQ-12。承認 #4361 issuecomment-7088709078）。
+// 正ガード: 名前・置き場所・inherent `pub fn` 集合・承認形シグネチャ・内部型の不在・利用例 doctest。
+// ---------------------------------------------------------------------------
+
+/// 承認形シグネチャ（決定記録 §4。`T: FitTarget` の 2 本）。
+const FIT_ON_APPROVED_SIGNATURES: [(&str, &str); 2] = [
+    (
+        "fit_on",
+        "pub fn fit_on<T: FitTarget>(&mut self, device: Device, x: &Tensor<f32>, y: &Tensor<T>, config: FitConfig) -> Result<History, AutodiffError>",
+    ),
+    (
+        "fit_on_with_callbacks",
+        "pub fn fit_on_with_callbacks<T: FitTarget>(&mut self, device: Device, x: &Tensor<f32>, y: &Tensor<T>, config: FitConfig, validation: Option<(&Tensor<f32>, &Tensor<T>)>, callbacks: &mut [Callback], metrics: &[Metrics]) -> Result<History, AutodiffError>",
+    ),
+];
+
+/// 署名に現れてはならない内部型（REQ-12。決定記録 §4）。
+const FIT_ON_FORBIDDEN_SIGNATURE_TYPES: [&str; 6] = [
+    "BackendOps",
+    "MemoryOps",
+    "DeviceBuffer",
+    "DeviceParamStore",
+    "ResidentTensor",
+    "ResidentLoss",
+];
+
+/// `compat/training.rs` の `fit_on` 系公開面が承認形かを検査する（正ガード本体）。空入力は違反。
+fn check_fit_on_surface(training_src: &str) -> Result<(), String> {
+    let cleaned: String = strip_comments_and_literals(training_src)
+        .into_iter()
+        .collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let pub_fns = pb_pub_fn_names_in_inherent_impls(&tokens, "Sequential");
+    if pub_fns.is_empty() {
+        return Err("`impl Sequential` 直下の pub fn が 0 件（空振り）".to_string());
+    }
+    for (name, sig) in FIT_ON_APPROVED_SIGNATURES {
+        let sigs = fn_signatures_by_name(&tokens, name);
+        if sigs.len() != 1 || resident_sig_norm(&sigs[0]) != resident_sig_norm(sig) {
+            return Err(format!(
+                "`Sequential::{name}` が承認形（1 件・シグネチャ一致）でない: {sigs:?}"
+            ));
+        }
+        if pub_fns.iter().filter(|n| *n == name).count() != 1 {
+            return Err(format!(
+                "`{name}` が `impl Sequential` 直下の `pub fn` として 1 件でない"
+            ));
+        }
+        for ty in FIT_ON_FORBIDDEN_SIGNATURE_TYPES {
+            if sigs[0].split_whitespace().any(|t| t == ty) {
+                return Err(format!("`{name}` の署名に内部型 `{ty}` が現れる（REQ-12）"));
+            }
+        }
+    }
+    // inherent pub fn のうち `fit_on` で始まるものは承認形の 2 本だけ（3 本目の追加を拒否）。
+    let extra: Vec<&String> = pub_fns
+        .iter()
+        .filter(|n| n.starts_with("fit_on"))
+        .filter(|n| {
+            !FIT_ON_APPROVED_SIGNATURES
+                .iter()
+                .any(|(a, _)| a == &n.as_str())
+        })
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "承認形にない `fit_on*` の公開メソッドがある: {extra:?}"
+        ));
+    }
+    // 利用例 doctest（隠し行・ignore ではなく実際にコンパイルされる）。
+    let mut v = doctest_probe_violations(
+        "fit_on の doc",
+        &doc_lines_above_fn(training_src, "pub fn fit_on<T"),
+        &["model.fit_on(Device::Cpu"],
+    );
+    v.extend(doctest_probe_violations(
+        "fit_on_with_callbacks の doc",
+        &doc_lines_above_fn(training_src, "pub fn fit_on_with_callbacks<T"),
+        &["model.fit_on_with_callbacks("],
+    ));
+    if !v.is_empty() {
+        return Err(v.join("; "));
+    }
+    Ok(())
+}
+
+/// impl の対象型を問わず、ソース中の `pub fn fit_on*` 宣言名（コメント・文字列を除く）を返す。
+/// 型の別名経由の inherent impl でも見落とさない（`pub(crate) fn` は対象外）。
+fn fit_on_pub_fn_names_anywhere(src: &str) -> Vec<String> {
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let tokens = normalize_raw_identifier_tokens(&tokenize_including_punctuation(&cleaned));
+    // `pub` の直後に `unsafe`／`const`／`async`／`extern "ABI"` が挟まる宣言も拾う
+    // （`skip_fn_declaration_qualifiers`。`declares_pub_fn` と同じ扱い）。
+    let mut names = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if token != "pub" {
+            continue;
+        }
+        let j = skip_fn_declaration_qualifiers(&tokens, i + 1);
+        if tokens.get(j).map(String::as_str) == Some("fn")
+            && let Some(name) = tokens.get(j + 1).filter(|n| n.starts_with("fit_on"))
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+fn fit_on_training_src() -> String {
+    read_to_string_or_panic(&facade_crate_root().join("src/compat/training.rs"))
+}
+
+#[test]
+fn facade_fit_on_surface_matches_approved_shape() {
+    let src = fit_on_training_src();
+    if let Err(e) = check_fit_on_surface(&src) {
+        panic!("`fit_on` 系の公開面が承認形（#4375・決定記録 §4）と一致しない: {e}");
+    }
+    // facade の全ソースにある `impl Sequential` 直下の `fit_on*` 公開名は承認済みの 2 本だけ
+    // （training.rs 以外のファイルへ `fit_on_extra` を足す迂回を検出する。P2 指摘の是正）。
+    let mut all_fit_on: Vec<String> = Vec::new();
+    visit_rs_files(&facade_crate_root().join("src"), &mut |_, content| {
+        let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+        let tokens = tokenize_including_punctuation(&cleaned);
+        all_fit_on.extend(
+            pb_pub_fn_names_in_inherent_impls(&tokens, "Sequential")
+                .into_iter()
+                .filter(|n| n.starts_with("fit_on")),
+        );
+    });
+    all_fit_on.sort();
+    assert_eq!(
+        all_fit_on,
+        vec!["fit_on".to_string(), "fit_on_with_callbacks".to_string()],
+        "facade 全ソースの `Sequential` の `fit_on*` 公開名が承認済み 2 本と異なる"
+    );
+    // 型の別名（`type S = Sequential; impl S { .. }`）経由の迂回も塞ぐため、impl の対象型を問わず
+    // facade 全ソースの `pub fn fit_on*` 宣言を棚卸しし、承認済みの名前・置き場所だけに限る。
+    let mut inventory: Vec<String> = Vec::new();
+    let src_root = facade_crate_root().join("src");
+    visit_rs_files(&src_root, &mut |path, content| {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for n in fit_on_pub_fn_names_anywhere(content) {
+            inventory.push(format!("{rel}::{n}"));
+        }
+    });
+    inventory.sort();
+    assert_eq!(
+        inventory,
+        vec![
+            "compat/training.rs::fit_on".to_string(),
+            "compat/training.rs::fit_on_with_callbacks".to_string()
+        ],
+        "`pub fn fit_on*` の宣言が承認済みの名前・置き場所と異なる（型の別名経由を含む）"
+    );
+    // 名前の置き場所: ワークスペース全体で宣言は training.rs に各 1 件だけ。
+    let counts = scan_workspace_fn_declarations(&["fit_on", "fit_on_with_callbacks"]);
+    let want: std::collections::BTreeMap<String, usize> = [
+        ("facade/src/compat/training.rs::fit_on".to_string(), 1),
+        (
+            "facade/src/compat/training.rs::fit_on_with_callbacks".to_string(),
+            1,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        counts, want,
+        "`fit_on` 系の宣言インベントリが承認形と異なる"
+    );
+}
+
+/// 関数ポインタ型で署名をコンパイル時に固定する（facade の公開型だけを import する）。
+#[test]
+// 関数ポインタ型そのものを署名の固定に使うため、型の複雑さは避けられない（既存プローブと同じ扱い）。
+#[allow(clippy::type_complexity)]
+fn facade_fit_on_signatures_are_pinned_by_fn_pointer_probes() {
+    use fandhe_ai::compat::{Callback, FitConfig, History, Metrics, Sequential};
+    use fandhe_ai::{AutodiffError, Device, Tensor};
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<f32>,
+        FitConfig,
+    ) -> Result<History, AutodiffError> = Sequential::fit_on::<f32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<i32>,
+        FitConfig,
+    ) -> Result<History, AutodiffError> = Sequential::fit_on::<i32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<f32>,
+        FitConfig,
+        Option<(&Tensor<f32>, &Tensor<f32>)>,
+        &mut [Callback],
+        &[Metrics],
+    ) -> Result<History, AutodiffError> = Sequential::fit_on_with_callbacks::<f32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<i32>,
+        FitConfig,
+        Option<(&Tensor<f32>, &Tensor<i32>)>,
+        &mut [Callback],
+        &[Metrics],
+    ) -> Result<History, AutodiffError> = Sequential::fit_on_with_callbacks::<i32>;
+}
+
+/// [`check_fit_on_surface`] の自己テスト（承認形は無違反・各すり替えを検出・空入力を拒否）。
+#[test]
+fn facade_fit_on_surface_detects_each_category() {
+    let src = fit_on_training_src();
+    assert!(check_fit_on_surface(&src).is_ok());
+    assert!(check_fit_on_surface("").is_err());
+    // 署名の改変（`config` 引数の型の差し替え）。
+    let m = src.replacen(
+        "        config: FitConfig,\n    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        "        config: &FitConfig,\n    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // 3 本目の `fit_on_*` の追加。
+    let m = format!("{src}\nimpl Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
+    assert!(check_fit_on_surface(&m).is_err());
+    // 型を修飾パスで書いた inherent impl 経由の 3 本目も検出する（P2 指摘の是正）。
+    let m =
+        format!("{src}\nimpl crate::compat::Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
+    assert!(check_fit_on_surface(&m).is_err());
+    // 型の別名経由の 3 本目は、全ソース棚卸しの走査関数が検出する。
+    let aliased = "type S = Sequential;\nimpl S { pub fn fit_on_extra(&self) {} }\n";
+    assert_eq!(
+        fit_on_pub_fn_names_anywhere(aliased),
+        vec!["fit_on_extra".to_string()]
+    );
+    assert!(fit_on_pub_fn_names_anywhere("// pub fn fit_on_x\nfn fit_on_y() {}").is_empty());
+    // 型の別名と修飾子（async／const／unsafe／extern）の組合せも検出する。
+    for q in [
+        "async",
+        "const",
+        "unsafe",
+        "extern \"C\"",
+        "const unsafe",
+        "unsafe extern \"C\"",
+    ] {
+        let m = format!("type S = Sequential;\nimpl S {{ pub {q} fn fit_on_extra() {{}} }}\n");
+        assert_eq!(
+            fit_on_pub_fn_names_anywhere(&m),
+            vec!["fit_on_extra".to_string()],
+            "修飾子 `{q}` 付きを見逃した"
+        );
+    }
+    // `pub(crate)` は対象外のまま。
+    assert!(
+        fit_on_pub_fn_names_anywhere("impl S { pub(crate) async fn fit_on_x() {} }").is_empty()
+    );
+    // raw identifier の追加公開メソッドも検出する（`r#` を正規化。P2 指摘の是正）。
+    assert_eq!(
+        fit_on_pub_fn_names_anywhere("type S = Sequential;\nimpl S { pub fn r#fit_on_extra() {} }"),
+        vec!["fit_on_extra".to_string()]
+    );
+    let raw = tokenize_including_punctuation("impl Sequential { pub fn r#fit_on_extra() {} }");
+    assert_eq!(
+        pb_pub_fn_names_in_inherent_impls(&raw, "Sequential"),
+        vec!["fit_on_extra".to_string()]
+    );
+    // 利用例の呼び出しがコメント・文字列だけに置換された場合は通さない。
+    let only_comment = vec![
+        "```".to_string(),
+        "// model.fit_on(Device::Cpu, &x, &y, c)".to_string(),
+        "let s = \"model.fit_on(Device::Cpu\";".to_string(),
+        "```".to_string(),
+    ];
+    assert!(
+        !doctest_probe_violations("t", &only_comment, &["model.fit_on(Device::Cpu"]).is_empty()
+    );
+    let real = vec![
+        "```".to_string(),
+        "model.fit_on(Device::Cpu, &x, &y, c);".to_string(),
+        "```".to_string(),
+    ];
+    assert!(doctest_probe_violations("t", &real, &["model.fit_on(Device::Cpu"]).is_empty());
+    // 内部型の混入（署名に `DeviceParamStore`）。
+    let m = src.replacen(
+        "    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        "    ) -> Result<History, AutodiffError> where DeviceParamStore: Sized {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // 利用例 doctest の隠し行化。
+    let m = src.replacen(
+        "    /// let r = model.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 2));",
+        "    /// # let r = model.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 2));",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // `pub` の脱落（`pub(crate)` 化）は 1 件でなくなる。
+    let m = src.replacen("    pub fn fit_on<T", "    pub(crate) fn fit_on<T", 1);
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
 }

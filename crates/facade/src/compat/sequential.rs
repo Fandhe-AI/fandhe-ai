@@ -158,6 +158,13 @@ type ResidentChainRunner = for<'a, 't> fn(
     BackendError,
 >;
 
+// イシュー #4375: `fit_on` 系の GPU 固有の静的事前検査（E1）のうち層構成・能力の判定。
+pub(super) mod fit_on_precheck;
+
+// イシュー #4375: E1 の層判定・eval 経路判定の単体テスト。
+#[cfg(test)]
+mod fit_on_precheck_tests_4375;
+
 // イシュー #3251・#3254: 学習ステップのチェーン（autodiff 内部）と公開入口 `train_step_resident` の
 // facade 側テスト。
 #[cfg(test)]

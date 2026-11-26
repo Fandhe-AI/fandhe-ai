@@ -184,6 +184,77 @@ fn chain_act_supported(act: Activation) -> bool {
     )
 }
 
+/// チェーンの層 1 つの活性化が位置規則を満たすかの静的検査（データ・デバイスバッファに触れない純粋関数。
+/// イシュー #4375）。`plan_train_chain` が層ごとに呼び、facade の `fit_on` の静的事前検査（E1）も
+/// 同じ関数を呼ぶ（述語を 1 か所に保ち食い違いを防ぐ。決定記録 `docs/compat-gpu-fit-entry-decision.md`
+/// §4 E1・§6）。
+///
+/// 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）で、許す種別は
+/// [`chain_act_supported`]（Relu・Sigmoid・Tanh・Gelu）。最終層は `None` に加えて同じ 4 種別を許す
+/// （#4373・#4372。位置を問わず述語は 1 か所。活性化フック `activation_*_device_tracked` が受け付けるのは
+/// Sigmoid・Tanh・Gelu だけで、Relu はフックを通さず Linear の活性化融合と ReLU マスク部品で処理する）。
+/// 末尾活性化を許さない入口（公開の事前検証）は `allow_final_activation = false` で末尾の非 `None` を
+/// `Unsupported` にする。
+fn check_chain_layer_activation(
+    index: usize,
+    act: Activation,
+    is_last: bool,
+    allow_final_activation: bool,
+) -> Result<(), BackendError> {
+    let act_ok = if is_last {
+        act == Activation::None || (allow_final_activation && chain_act_supported(act))
+    } else {
+        chain_act_supported(act)
+    };
+    if act_ok {
+        return Ok(());
+    }
+    let final_rule = if allow_final_activation {
+        "None, Relu, Sigmoid, Tanh or Gelu"
+    } else {
+        "None"
+    };
+    Err(BackendError::Unsupported(format!(
+        "DeviceParamStore::train_step_device_chain: layer {index} activation {act:?} is \
+         unsupported (non-final layers must be Relu, Sigmoid, Tanh or Gelu and the final \
+         layer {final_rule})"
+    )))
+}
+
+/// 最終層の出力幅の静的検査（純粋関数。[`check_chain_layer_activation`] と同じ位置づけ）。出力幅 0 は
+/// `mse_loss_scale(1.0, 0, Mean)` が inf になり、backward / SGD が非有限の更新値を書き込むため、
+/// scale 計算より前に型付きエラーで拒否する。
+fn check_chain_output_width(n_last: usize) -> Result<(), BackendError> {
+    if n_last == 0 {
+        return Err(BackendError::Unsupported(
+            "DeviceParamStore::train_step_device_chain: zero-width output (n == 0) is unsupported"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// モデル構造だけで決まる静的検査を、層の `(活性化, 出力幅)` 列にまとめて掛ける（純粋関数）。
+/// `plan_train_chain` と同じ 2 つの述語を同じ順（活性化 → 最終出力幅）で呼ぶ。facade の E1 が呼ぶ入口。
+/// 内部入口 `optim::resident_train_chain` の一員で、facade の公開面には出さない（#4375）。
+pub fn check_chain_static_layout(
+    layers: &[(Activation, usize)],
+    allow_final_activation: bool,
+) -> Result<(), BackendError> {
+    let last = layers.len().saturating_sub(1);
+    for (i, (act, _)) in layers.iter().enumerate() {
+        check_chain_layer_activation(i, *act, i == last, allow_final_activation)?;
+    }
+    check_chain_output_width(layers.last().map_or(0, |(_, n)| *n))
+}
+
+/// SGD の更新が速度バッファ（velocity）を使うか（`momentum != 0.0`）。チェーンの更新段・事前検証と
+/// facade の E1（呼び出し間で速度をホストの SGD へ書き戻す経路が無いため拒否する。決定記録 §4）が
+/// 同じ述語を使う。
+pub fn chain_sgd_uses_velocity(config: &SgdConfig) -> bool {
+    config.momentum != 0.0
+}
+
 /// 層の活性化 `act`（中間層・末尾共通。末尾の backward は dPred に `RowMajor` で掛ける。#4373）の forward／backward 部品番号。Sigmoid／Tanh／Gelu 以外は `None`
 /// （ReLU は従来のマスク部品・`None` は活性化部品なし）。
 fn act_part(act: Activation, backward: bool) -> Option<usize> {
@@ -1334,7 +1405,7 @@ impl DeviceParamStore {
                             .to_string(),
                     ));
                 }
-                let use_momentum = config.momentum != 0.0;
+                let use_momentum = chain_sgd_uses_velocity(config);
                 let momentum_state_exists = self.velocity.is_some();
                 if self.sgd_used && momentum_state_exists != use_momentum {
                     return Err(invalid(format!(
@@ -1413,29 +1484,10 @@ impl DeviceParamStore {
                 ));
             }
             prev_n = Some(n);
-            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）で、許す種別は
-            // `chain_act_supported`（Relu・Sigmoid・Tanh・Gelu）。最終層は `None` に加えて同じ 4 種別を許す
-            // （#4373・#4372。位置を問わず述語は 1 か所。活性化フック `activation_*_device_tracked` が
-            // 受け付けるのは Sigmoid・Tanh・Gelu だけで、Relu はフックを通さず Linear の活性化融合と ReLU マスク部品で処理する）。
-            // 末尾活性化を許さない入口（公開の事前検証）は、末尾の非 `None` をここ（従来と同じ検査位置）で
-            // `Unsupported` にする。
-            let act_ok = if i == last {
-                *act == Activation::None || (allow_final_activation && chain_act_supported(*act))
-            } else {
-                chain_act_supported(*act)
-            };
-            if !act_ok {
-                let final_rule = if allow_final_activation {
-                    "None, Relu, Sigmoid, Tanh or Gelu"
-                } else {
-                    "None"
-                };
-                return Err(BackendError::Unsupported(format!(
-                    "DeviceParamStore::train_step_device_chain: layer {i} activation {act:?} is \
-                     unsupported (non-final layers must be Relu, Sigmoid, Tanh or Gelu and the final \
-                     layer {final_rule})"
-                )));
-            }
+            // 活性化の位置規則（中間層は活性化必須・末尾は `None` または同じ述語）は、データ・バッファに
+            // 触れない純粋な検査 `check_chain_layer_activation` に 1 か所で持つ（facade の `fit_on` の
+            // 静的事前検査〈E1〉も同じ関数を呼び、両者が食い違わない。#4375）。
+            check_chain_layer_activation(i, *act, i == last, allow_final_activation)?;
             let slots = std::iter::once(weight.slot).chain(bias.map(|b| b.slot));
             for slot in slots {
                 match seen.get_mut(slot) {
@@ -1531,12 +1583,7 @@ impl DeviceParamStore {
         }
         // 最終層の出力幅 0 は `mse_loss_scale(1.0, 0, Mean)` が inf になり、backward / SGD が
         // 非有限の更新値を書き込むため、scale 計算より前に型付きエラーで拒否する。
-        if n_last == 0 {
-            return Err(BackendError::Unsupported(
-                "DeviceParamStore::train_step_device_chain: zero-width output (n == 0) is unsupported"
-                    .to_string(),
-            ));
-        }
+        check_chain_output_width(n_last)?;
         Ok(layers)
     }
 

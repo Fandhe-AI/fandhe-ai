@@ -12,7 +12,7 @@
 |---|---|
 | 推奨形 | **案 B**（専用入口 `Sequential::fit_on`／`fit_on_with_callbacks` の追加。§4） |
 | 変更の種類 | **追加のみ**。既存 `fit` 系 6 系統・`FitConfig`・`train_step_resident` のシグネチャと挙動は不変 |
-| 公開状態 | **未公開・承認済み**（2026-11-23。§13。実装は #4374 配下の #4375〜#4378） |
+| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376 で未実装・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
 | 未対応構成 | **静的に判定できる未対応**（層・損失・optimizer・組合せ）は store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6）。データを見て初めて決まる未対応（E5。`CrossEntropy` の target 符号化案を採る場合のみ）は既存のクラス範囲検証の後の別段で返す。x・重みの H2D はそれより前に済んでいてよく、E5 が止めるのは判定対象バッチの y の H2D とそれ以降である（§4 E5） |
 | `unsafe`・依存 | 追加なし |
 | REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は §11 |
@@ -102,7 +102,7 @@ impl Sequential {
 各項目は既存の同名関数の挙動を正とし、本記録では細部を言い換えない（細部が要るときは該当関数を読む）。
 
 - 処理順と検査の位置: 引数・組合せの検証群 → `EarlyStopping` のリセット → ロガー・EMA・SWA の `begin_fit` →
-  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）
+  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）。**#4375 の暫定実装の注記**: 学習ループ（#4376）が未実装の間は E1 通過後も確定的に `Unsupported` を返すため、`EarlyStopping` のリセット・ロガーの `begin_fit` より前に返す（既存ログ・EarlyStopping の状態を壊さない）。学習ループを実装する #4376 でこの位置を上記の処理順へ戻す
 - バッチ分割と端数バッチ: 学習は `FitConfig`（`drop_last` を含む）の扱いを含めて `run_fit` と同じ、
   検証は `run_evaluate_with_metrics` と同じ。異なる分割・集計は許さない
   （`History.val_loss`・`EarlyStopping`・`ModelCheckpoint` の判断を変えるため）。
@@ -467,9 +467,16 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
    forward を登録する（学習用）。`predict_resident` は `snapshot_resident_params`（`pending` を変えない読み取り専用）を使う。
    条件: 検証用の Tape 経路は後者相当で現在のパラメータを読み、pending や世代を進めない。読み取り専用であることは §9・§10 の規範でもある（承認済み）。担当: #4377
 4. **eval 経路の事前判定**: 事実: `predict_resident_input` は `build_device_chain_steps` でチェーンを構築できないと
-   `Unsupported` を返す。条件: E1 の位置で、デバイス能力（`MemoryOps` 等）・モデル構成（空モデル・Sigmoid 等の
-   `build_device_chain_steps` と同じ条件。`contains_resident_unsupported_layer` だけでは不足）を静的に判定する。
-   担当: #4375
+   `Unsupported` を返す。条件: E1 の位置で、デバイス能力（`MemoryOps` 等）・モデル構成（空モデル・Sigmoid 等。
+   `contains_resident_unsupported_layer` だけでは不足）を静的に判定する。E1 の実装は `FitOnLayerPlan::eval_chain_is_buildable`
+   （p = 0 の Dropout 系を恒等写像として外した結線計画の列で、空でなく各段が Linear と直後の ReLU〈または活性化なし〉だけ）で判定し、
+   `build_device_chain_steps` と完全には同じ条件ではない。差: `Linear → Dropout(0)` は E1 を通るが、元の層列を見る
+   `build_device_chain_steps` は `None` を返す。そのため E1 通過後も `predict_resident_input` が `Unsupported` を返しうる。
+   #4377 の評価経路は、恒等層を外した列で eval チェーンを組む（または同等に扱う）ことで E1 の通過条件を満たさなければならない。
+   単体テスト `eval_layout_static_check_matches_production_plan_and_builder` の比較範囲: 恒等層を含まない構成では本番判定
+   （`eval_chain_is_buildable`）を `predict_chain_layout_is_buildable`（`#[cfg(test)]`・元の層列を見る）と
+   `build_device_chain_steps(..).is_some()` の両方と突き合わせる。恒等層を含む構成では、ビルダーが元の層列を見て拒否するため
+   本番判定を段階 1 の期待値（固定値）とだけ比較する。担当: #4375
 5. **store の生成と書き戻し**: 事実: `tape_for(device)` → `init_device_param_store`、終了時は
    `Tape::sync_device_param_store_to_host`（`Vec<Tensor<f32>>`）。条件: 取得後に `apply_parameters` 相当で層へ
    反映する。スロット列から `state_dict()` のキー（`0.weight` 等）への対応付けは実装側の責務。担当: #4376
@@ -632,3 +639,42 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   このテストは字句レベルの証跡で、検出しない形（ブロックコメント内の文・波括弧なしの条件文で包んだ書き込み・`*= scale` の `if (j == t)` 内への移動など）は同ファイル冒頭の doc に列挙した。数値と失敗通知の正は実機の `#[ignore]` テストだが、実機テストが確かめる入力は限られる（不正 target の行別の NaN 検査は `t[2]` だけで、先頭行の書き込みを条件文で囲んで落とした形などは実機テストでも検出しない）。
 - **範囲外・申し送り**: 終了時の待ち ≤ 1（#4376）、fit 全体の実機回数の記録（#4394・#4395）、`fit_on` の結線（#4375〜#4377）、ROCm（#3159）、
   CPU／CUDA の CE テスト（`train_step_chain_ce_tests_4363.rs`）の集計型の `Req2Tally` への共通化は別件。
+
+### #4375 の実装結果（公開入口と静的事前検査。規範ではない）
+
+公開形（§4）・既存入口との等価規定・エラー表は変えていない。`fit_on`／`fit_on_with_callbacks` を `compat/training.rs` に追加した。
+**学習ループ本体は未実装**で、E1 を通る構成も暫定の `Unsupported`（理由に「#4376」を含む）を返す。CPU の `fit` へは委譲しない。
+
+- **構造**: 既存 6 入口は `fit_with_callbacks_named_to`（`FitPath::Host`）経由のまま、共有本体 `fit_with_callbacks_named_path_to` に経路引数を足した。
+  `FitPath::Device` のときだけ、(2.3) の metrics 前提検査の直後・`EarlyStopping` のリセットの前に E1 を差し込む。
+  検証群を 1 つの関数で共有するため、既存の検査が E1 より先に同じ型・同じ本文を返す順序が構造で保たれる。
+  E1 の層・eval 経路・`MemoryOps` の判定は `compat/sequential/fit_on_precheck.rs`、損失・optimizer・組合せの判定は `training.rs` の `fit_on_precheck`。
+- **E1 の順序**: デバイス → 能力（`MemoryOps`）→ モデル → 損失 → optimizer → 組合せ → eval 経路。デバイスは `resolve_ops` の `Err(e)` を `AutodiffError::Backend(e)` に包む（`tape_for` と同じ値）。
+- **拒否一覧**（すべて `AutodiffError::Backend(BackendError::Unsupported(_))`。新しい型・variant なし）:
+  - 層: 段階 1 の表（`Linear` と ReLU・Sigmoid・Tanh・GELU）以外すべて。`LayerSpec` を網羅 match で分類する許可リスト方式で、`as_gelu()` と照合するため `gelu_tanh` は GELU に写らない。
+    p = 0 の Dropout・Dropout2d・AlphaDropout は恒等写像として列から外して通し、p > 0 は拒否。先頭の活性化・連続する活性化・空モデル（Dropout p = 0 だけを含む）も拒否。活性化のない中間 Linear と最終出力幅 0 は下の「常駐チェーンの静的検証」で拒否する。再パラメータ化した Linear・パラメータなしの `add_module` も拒否。
+  - 常駐チェーンの静的検証（PR #4469 の Codex P1 で追加）: チェーンの `plan_train_chain` がデータを見ずにモデル構造だけで `Unsupported` にする条件を、同じ関数
+    （`autodiff` の `check_chain_layer_activation`〈活性化の位置規則。末尾以外は活性化必須で Relu・Sigmoid・Tanh・Gelu のみ、末尾は `None` または同じ 4 種〉・`check_chain_output_width`〈最終出力幅 0〉。
+    E1 は両者をまとめた `check_chain_static_layout` を `FitOnLayerPlan::check_chain_static` から呼ぶ）で判定する。`Linear → Linear`（末尾以外に活性化がない）と最終出力幅 0 の `add_linear(n, 0, seed)` が該当する。
+    述語を 1 か所に保ち、E1 とチェーンが食い違わないことを `chain_static_check_agrees_with_resident_chain_validation` が実物で突き合わせる。
+    チェーンのその他の拒否は E1 の対象外: 隣接層の幅の不一致・入力列数・y の形状は `Unsupported` ではなく既存と同種の形状エラー（ホストの学習も同じ種類のエラーを返す）で、§4 が E1 での前倒しを禁じている。
+    `m == 0` はデータ依存、store の履歴（optimizer の途中切替・poison）は実行時の状態、重み共有・スロットの網羅は `Sequential` から作れない構成（凍結は `Sequential` の公開 API に無い）である。
+  - 損失: `Mse`・`CrossEntropy` 以外 7 種。optimizer: `Sgd`・`Adam`・`AdamW` 以外 8 種（L-BFGS を含む）。加えて **`momentum != 0` の SGD**（nesterov を含む）は、更新のたびに速度バッファが変わるが常駐 store にはそれをホストの SGD へ書き戻す経路がない（`export_adam_state` は Adam 系だけ。§4）ため、書き戻しが入るまで拒否する。述語はチェーンの更新段と共有（`chain_sgd_uses_velocity`）。
+  - 組合せ: AMP・param groups・`accumulate_steps > 1`・`Callback::Ema`／`Callback::Swa`・実効的な `validation_split`（`±0.0` は通す。#4420 で解除）。`Lambda` callback と `drop_last` は拒否しない。
+  - eval 経路: 検証データを渡したとき、`FitOnLayerPlan::eval_chain_is_buildable`（p = 0 の Dropout 系を除いた列が空でなく、Linear と直後の ReLU だけ）を満たさなければ拒否する。`build_device_chain_steps` とは恒等層の扱いが異なる（§17 項目 4）。
+    単体テスト `eval_layout_static_check_matches_production_plan_and_builder` の比較範囲: 恒等層（p = 0 の Dropout 系）を含まない構成では、本番判定（`eval_chain_is_buildable`）を `#[cfg(test)]` の `predict_chain_layout_is_buildable` および CPU store の leaves による `build_device_chain_steps(..).is_some()` と突き合わせる。恒等層を含む構成では、ビルダーが元の層列を見て拒否するため本番判定を段階 1 の期待値（固定値）とだけ比較する。
+  - デバイス能力: 静的な対応可否（`device_fit_caps`。ROCm は `MemoryOps` 未実装、Metal・ROCm は常駐チェーンの Sigmoid・Tanh・Gelu フック未実装）を store 生成前に判定し `Unsupported`（層と活性化を示す）で拒否する。対応デバイスで `memory_ops()` が `None`（初期化失敗）の場合は `DeviceUnavailable` を返し、未実装と区別する。#4377 が eval チェーンを広げるときは `eval_chain_is_buildable` も一緒に広げる。
+- **エラーの優先順位の解釈**: 「既存の検査が先」は、E1 より前にある引数・組合せの検証群（未 compile・`epochs == 0`・`add_module`・`batch_first=false` の MHA・`accumulate_steps == 0`・Ema の重複・validation と split の併用・metrics の前提・RmsProp 等と LrSchedule）に適用した。
+  `batch_size == 0`・x と y の行数不一致・検証データの形状は既存では `run_fit` の中（E1 より後）にあり、§4 E1 は前倒しを禁じている。
+  そのため **未対応モデルかつ `batch_size == 0` は E1 の `Unsupported` が返る**（テストで固定）。E1 を通る構成では既存と同じ `InvalidArgument` になる。
+- **空モデルの事実（実測）**: 空の `Sequential` は `compile` も既存 `fit` の検証群も拒否しない。x と y が同形状なら重みのない MSE として既存 `fit` は `Ok`（`History::loss` が epoch 数ぶん）で完了する。
+  `fit_on` は E1 で `Unsupported`（「空モデル」）。
+- **#4376 への申し送り**: 暫定本体（`run_fit_on`）を学習ループへ置き換え、`FitOnLayerPlan`（Linear ごとの層添字・bias の有無・出力幅・活性化）から `ChainStep` を組む。
+  非テストコードから #4368 の `api_surface` ガードが名前で固定する内部入口（`train_step_device_chain_with_optimizer` など）を参照するときは、そのガードの許可ファイルを更新する。E1 が参照する `check_chain_static_layout`・`chain_sgd_uses_velocity`（`resident_train_chain` の読み取り専用の述語）はガードの対象名に含まれず、`fit_on_precheck.rs`・`training.rs` から参照している。
+  E1 より後の既存エラーの再現（検証データの形状・CE のクラス範囲・損失と `T` の不整合）は #4376・#4377 が既存と同じ位置で返す。
+  **Dropout2d は p = 0 でも rank 4 でない入力を拒否する**。ホストの `dropout2d_forward`（`crates/autodiff/src/nn/dropout.rs`）は rank 検査を `!training || p == 0.0` の恒等写像の分岐より前に置き、
+  `AutodiffError::Shape(ShapeError::RankMismatch { .. })` を返す（`InvalidArgument` ではない。既存の `fit` はこのエラーをそのまま伝播する）。
+  E1 は p = 0 を恒等写像として通すため、#4376 は §4 のエラー等価契約に従い、恒等写像として扱う前に同じ rank 検査を再現して同じ variant を返すか、拒否に戻すかを決める。
+  SGD の momentum 状態をホストへ書き戻す口は現状ない（`export_adam_state` だけ）ため、E1 は `momentum != 0` の SGD を拒否している。書き戻す口を #4376 以降が足すときに、この拒否を外すかを決める（§17 項目 7）。
+- **テスト**: 層判定・eval 判定・能力判定の単体テスト（`sequential/fit_on_precheck_tests_4375.rs`）、公開入口の拒否・位置の証明・既存エラー優先（`training/fit_on_tests_4375.rs`）、
+  `tests/api_surface.rs` の正ガード（`facade_fit_on_*`）。実機テストは追加していない（GPU との比較は #4378）。tolerance・baseline・依存・`unsafe` は変えていない。
