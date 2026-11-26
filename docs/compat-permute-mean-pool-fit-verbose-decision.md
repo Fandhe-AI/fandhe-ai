@@ -196,3 +196,13 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - **rustdoc**: `add_global_pool`・`add_adaptive_avg_pool1d` に「`[B,T,D]` の系列平均は `add_mean(1, false)`」の相互参照を追加した
 - **検証**: CPU の数値・bit 一致・backward・gradcheck（承認済みの閾値組 `eps=1e-3`・`atol=1e-3`・`rtol=1e-2`・`tau=1e-4` のみ）、`api_surface.rs` の #4406 節（シグネチャ正ガードと自己テスト・定義元インベントリ・層型の再エクスポート否定ガード〈検出範囲は同節冒頭に契約として記載〉）。GPU（CUDA／Metal／ROCm）実機は新しい `Op`・カーネルがないため追加せず**未実測**
 - **不変**: `docs/spec`・CI・`Cargo.toml`・tolerance／baseline・`CLAUDE.md`・`model_io.rs` は変更していない
+
+## 実装記録（#4407・親 #4405）
+
+- **kind `mean`**: §11 の承認形（承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>）のとおり `LayerSpec::Mean { dim, keepdim }` を追加し、`save_model`／`load_model`／`save_functional_model`／`load_functional_model` が kind `mean`（`params`: `dim`・`keepdim` の固定 2 キー）で往復する。buffer を持たないため、Sequential（`save_model`／`load_model`）は `format_version` 2 のまま書き出して mean を含む v1 manifest も受理する。Functional（`save_functional_model`／`load_functional_model`）は独自形式の `FUNCTIONAL_FORMAT_VERSION` 1 で書き出し・読込のみを受理し、mean に対応する（旧リーダーは未知 kind として `UnsupportedModel`）。#4406 の記録にある「拒否テストは #4407 で往復テストへ反転する」は反転済み
+- **検証順**: 固定キー集合（余分・欠落は `Manifest`）→ 正準表記の整数・真偽値（型違いは `Manifest`）→ 意味検査。`dim == 0`（バッチ軸平均）は構築時と同じ `add_mean` の検査で `ModelIoError::Autodiff` になり、load 経路が検査を迂回しない。manifest の整数から確保は行わない
+- **kind 数**: 82 → 83（#4404 の PR〈軸入れ替え層の保存・export〉が先にマージされた場合は、合算して rebase 側で揃える）
+- **Transformer 結合テスト**（`crates/facade/tests/compat_sequential_mean.rs`）: `embedding → transformer_encoder → add_mean(1, false) → linear` で、`predict` の形状 `[B, C]`、`Loss::Mse`＋SGD の `fit`（損失が有限・先頭の embedding weight が更新される＝勾配が linear → mean → Transformer を通って届く）、学習後の `save_model`／`load_model` の bit 一致、読込モデルが復元された optimizer と loss のまま（再 `compile` せず）直接 `fit` して学習を再開できることを確かめた
+- **ONNX**: 承認記録（§11・論点 4）のとおり `ReduceMean` の export は対象外で、`UnsupportedLayer` を型付きエラーのテストで固定した。Transformer モデルは先頭の embedding が index 0 で拒否される（mean の拒否は別テストで index 1 として固定）
+- **GPU 実機**: 新しい `Op`・カーネルがないため未実測
+- **不変**: 依存・`unsafe`・tolerance／baseline・`docs/spec`・CI・`CLAUDE.md`・公開名（`api_surface.rs`）は変更していない
