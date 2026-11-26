@@ -102,7 +102,7 @@ impl Sequential {
 各項目は既存の同名関数の挙動を正とし、本記録では細部を言い換えない（細部が要るときは該当関数を読む）。
 
 - 処理順と検査の位置: 引数・組合せの検証群 → `EarlyStopping` のリセット → ロガー・EMA・SWA の `begin_fit` →
-  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）。**#4375 の暫定実装の注記**: 学習ループ（#4376）が未実装の間は E1 通過後も確定的に `Unsupported` を返すため、`EarlyStopping` のリセット・ロガーの `begin_fit` より前に返す（既存ログ・EarlyStopping の状態を壊さない）。学習ループを実装する #4376 でこの位置を上記の処理順へ戻す
+  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）。**#4375 の暫定実装の注記**: 学習ループ（#4376）が未実装の間は E1 通過後も確定的に `Unsupported` を返すため、`EarlyStopping` のリセット・ロガーの `begin_fit` より前に返す（既存ログ・EarlyStopping の状態を壊さない）。学習ループを実装する #4376 でこの位置を上記の処理順へ戻した（E1 → `EarlyStopping` のリセット → ロガーの `begin_fit` → `set_training(true)` → 本体 → `end_fit` → モード復元。Host と同じ処理順）
 - バッチ分割と端数バッチ: 学習は `FitConfig`（`drop_last` を含む）の扱いを含めて `run_fit` と同じ、
   検証は `run_evaluate_with_metrics` と同じ。異なる分割・集計は許さない
   （`History.val_loss`・`EarlyStopping`・`ModelCheckpoint` の判断を変えるため）。
@@ -678,3 +678,17 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   SGD の momentum 状態をホストへ書き戻す口は現状ない（`export_adam_state` だけ）ため、E1 は `momentum != 0` の SGD を拒否している。書き戻す口を #4376 以降が足すときに、この拒否を外すかを決める（§17 項目 7）。
 - **テスト**: 層判定・eval 判定・能力判定の単体テスト（`sequential/fit_on_precheck_tests_4375.rs`）、公開入口の拒否・位置の証明・既存エラー優先（`training/fit_on_tests_4375.rs`）、
   `tests/api_surface.rs` の正ガード（`facade_fit_on_*`）。実機テストは追加していない（GPU との比較は #4378）。tolerance・baseline・依存・`unsafe` は変えていない。
+
+### #4376 の実装結果（GPU の fit の epoch ループ。規範ではない）
+
+実装は `crates/facade/src/compat/training/fit_on_loop.rs`（本体）・`fit_on_loop_tests_4376.rs`（テスト）。内部入口は `optim::resident_train_chain` の `sync_params_and_optimizer_state_to_host`（新設・非公開面）と既存の `train_step_device_chain_with_optimizer` 等。
+
+- **処理順**: #4375 の暫定位置を撤去し、Host と同じ順へ戻した。E1 の拒否は `begin_fit`・`EarlyStopping` のリセットより前（副作用なし）。
+- **epoch ループ**: `DataLoader`（2 成分）を `run_fit` と同じ `FitConfig`（`shuffle`・`drop_last`・`batch_size`）で使い、`manual_seed` のグローバル RNG の消費順は同じ。学習 1 step は「ホスト forward と同じ形状検査（`gemm_out_shape`・Dropout2d の rank 4 要求。Dropout2d〈p = 0〉はホストと同じ `Shape(RankMismatch)` を最初のバッチで返す）→ 損失と `T` の整合 → y の upload（CE は範囲検証 → E5 → H2D）→ x の upload → 事前検証 → チェーン → loss の読み出し」。書き込み前の `Unsupported` はそのまま返し、Tape 経路・CPU へ落とさない。
+- **学習率**: epoch 開始時の値をその epoch のすべての更新へ渡す（`History.lr` と同じ値）。終了時に optimizer に残るのは最終 epoch の値。`Err` の全経路で呼び出し前の値へ戻す。
+- **E2**: ホストのモデル・optimizer は終了時の書き戻しまで変更しない。書き戻しが部分的に失敗したときは控えた重み・optimizer 状態へ戻して `Err` にする。callback の副作用（ログ・Lambda）は巻き戻さない。
+- **E4・待ち ≤ 1**: `MemoryOps::download_many`（新設。契約は「全バッファの読み出しを発行して 1 回だけ待つ」。既定実装は `download` の逐次呼び出しで後方互換。`PoolingMemory` は委譲）で、パラメータと Adam 系の `m`・`v` を 1 回の同期で取り出す（`sync_params_and_optimizer_state_to_host`。`export_adam_state` と同じキー・値、poison と失敗トークンの再検査つき）。字義上の §17 項目 5 の `Tape::sync_device_param_store_to_host` ではなくこの関数を使うのは §12 の待ち ≤ 1 のため（上限の定め直しはしていない）。**CPU は既定実装のまま・CUDA／Metal は上書きしていない**ため、実機では同期点が `download` の個数分になりうる（**CUDA・Metal の 1 同期への上書きと実機の回数は #4394・#4395 で測る。本 issue では未実測**）。計数テスト（CPU）は `download_many` を「D2H = バッファ数・待ち 1」と数える。
+- **検証（val_loss・metrics）**: forward は `predict_device_chain_resident`（x の H2D 1・logits の D2H 1・待ち 1）。損失の平均は取り出した logits からホストで計算する（MSE は f64 蓄積、CE は行ごとの logsumexp を f64 で）。Tape 経路は使わない。metrics は方式 **(a2)**（予測クラスは取り出した logits のホスト `argmax`。`Var::argmax` を非微分の読み取り演算として使い `run_evaluate_with_metrics` と同じタイブレーク。混同行列のカウントは `u64` のままホストが持つため、f32 の `download` にクラス添字・カウントを載せず 2^24+1 以上でも丸めは起きない）。検証 1 バッチは H2D 1・D2H 1（m = 1）・待ち 1。検証のエラー順は `run_evaluate_with_metrics` と同じ（分割・Dataset／Loader のエラー・形状・損失）だが、損失の演算は専用の host 計算のため、損失由来のエラー本文（形状の不一致・範囲外のクラス添字）は文言が異なりうる。device 側の損失 forward（loss スカラーのみ D2H）は #4377 で広げるときの課題。
+- **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の `EarlyStopping`（停止と `stopped_epoch`）を `run_fit` と同じ順・同じ回数で処理する。`ModelCheckpoint` と `restore_best_weights = true` の `EarlyStopping` は、常駐 store からのスナップショット（#4377）が入るまで E1 で `Unsupported` にする（ホストの `state_dict()` から取ると学習前の古い重みを保存するため。副作用なし・新しい variant なし）。#4377 が解除するときは、ベスト重みの適用を正常終了時の書き戻しの後に行うこと。
+- **SGD**: `momentum = 0` はホストの `Sgd` に持ち越す状態がなく、書き戻すのは重みと学習率だけ。`momentum != 0` は E1 の拒否を維持（速度バッファを書き戻す口がない）。
+- **テスト**: (a) CPU の `fit` との REQ-2 統一複合判定（MSE × SGD／Adam、CE × AdamW・shuffle・drop_last・検証・metrics）、(b) 計数つき CPU（E = 2・B_t = 3・B_v = 2・P = 4）で H2D = 1 + 2·B_t·E + B_v·E、D2H = (B_t + B_v)·E + 終了時（SGD 1・Adam 系 3）、待ち = (B_t + B_v)·E + 1 が §12 の上限式以下（学習 1 step は H2D 2・D2H 1・待ち 1）、(c) `Err`〈Lambda・範囲外クラス添字・終了時の `download_many` 失敗〉で重み・Adam 状態・学習率が残る、(d) 学習率が epoch 開始時の値で渡る。計数用の注入点は `cfg(test)` のスレッドローカル（公開面なし）。tolerance・baseline・依存・公開面は変えていない（`tests/api_surface.rs` の #4368 ガードは本番参照ファイルとテストを承認済みの 3 件に更新し、新しい内部入口名を追加した）。

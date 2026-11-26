@@ -4,8 +4,8 @@
 //! - E1 の拒否一覧が「型付き `Unsupported`」を返し、かつ `EarlyStopping` のリセット・ロガーの
 //!   `begin_fit`・モデルの重み・モード・`compiled` に**触れる前**に止まること（位置の証明）。
 //! - 既存の引数・組合せの検証群のエラーが E1 より先に、既存入口と同じ variant・同じ本文で返ること。
-//! - E1 を通る構成の暫定本体（学習ループは #4376）が `Unsupported` を返し、CPU の `fit` へ
-//!   委譲していないこと。
+//! - E1 を通る構成が #4376 の学習ループ（常駐チェーン）へ進み、`Ok(History)` を返すこと
+//!   （#4375 の暫定スタブの `Unsupported` は #4376 で置き換えた）。
 //!
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §4（E1・エラー表）・§6・§17。
 
@@ -379,7 +379,7 @@ fn rejects_every_item_before_any_side_effect() {
 
 #[test]
 fn zero_validation_split_and_lambda_and_drop_last_are_not_rejected() {
-    // 通る構成は E1 を抜けて暫定本体（#4376）の Unsupported に到達する。
+    // 通る構成は E1 を抜けて #4376 の学習ループへ進む（`Ok(History)`）。
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
@@ -388,11 +388,12 @@ fn zero_validation_split_and_lambda_and_drop_last_are_not_rejected() {
     let mut cbs = vec![Callback::Lambda(LambdaCallback::on_epoch_end(
         |_, _| Ok(()),
     ))];
-    let msg =
-        unsupported_msg(m.fit_on_with_callbacks(Device::Cpu, &x, &y, cfg, None, &mut cbs, &[]));
-    assert!(msg.contains("#4376"), "{msg}");
-    // CPU の fit へ委譲していない（重みが変わらない）。
-    assert_eq!(bits(&m), w0);
+    let h = m
+        .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg, None, &mut cbs, &[])
+        .expect("E1 を通る構成は学習できる");
+    assert_eq!(h.loss.len(), 2);
+    // 終了時にホストへ書き戻される（重みが更新される）。
+    assert_ne!(bits(&m), w0);
     assert!(m.is_compiled());
 }
 
@@ -406,8 +407,10 @@ fn supported_configs_pass_e1_for_all_stage1_variants() {
         Optimizer::AdamW(AdamWConfig::default()),
     ] {
         let mut m = compiled(mlp(), opt, Loss::Mse);
-        let msg = unsupported_msg(m.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 3)));
-        assert!(msg.contains("#4376"), "{msg}");
+        let h = m
+            .fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 3))
+            .expect("学習できる");
+        assert_eq!(h.loss.len(), 1);
     }
     // CrossEntropy（i32 ラベル）と p = 0 の Dropout 系。
     let labels = Tensor::new(vec![0i32, 1, 0, 1, 0, 1], &[6]).unwrap();
@@ -417,8 +420,10 @@ fn supported_configs_pass_e1_for_all_stage1_variants() {
         .add_linear(4, 2, 1)
         .unwrap();
     let mut m = compiled(m, sgd(), Loss::CrossEntropy);
-    let msg = unsupported_msg(m.fit_on(Device::Cpu, &x, &labels, FitConfig::new(1, 3)));
-    assert!(msg.contains("#4376"), "{msg}");
+    let h = m
+        .fit_on(Device::Cpu, &x, &labels, FitConfig::new(1, 3))
+        .expect("学習できる");
+    assert_eq!(h.loss.len(), 1);
 }
 
 #[test]
@@ -677,10 +682,10 @@ fn checks_after_e1_keep_existing_errors_and_unsupported_wins_for_bad_models() {
 }
 
 #[test]
-fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() {
-    // 対応構成は暫定本体（#4376 まで未実装）で止まる。begin_fit（ロガーの truncate）・
-    // EarlyStopping のリセットより前に返すため、既存ログと EarlyStopping の状態は保たれ、
-    // 重みも不変（P0 指摘の是正）。
+fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit() {
+    // 処理順の復元（#4376。決定記録 §4）: E1 が拒否する構成（ModelCheckpoint の併用）は
+    // begin_fit（ロガーの truncate）・EarlyStopping のリセットより前に返すため、既存ログと
+    // EarlyStopping の状態は保たれる。E1 を通る構成は Host と同じ順で begin_fit が走り、ログを書き直す。
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
@@ -695,10 +700,12 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
             .expect("既存ログの排他作成");
         f.write_all(b"keep,me\n1,2\n").expect("既存ログ");
     }
-    // 事前の学習で best_value を持たせた EarlyStopping（reset_for_fit が呼ばれれば値が変わる）。
     let mut cbs = vec![
         Callback::EarlyStopping(EarlyStopping::new(3).monitor(Monitor::Loss)),
         Callback::CsvLogger(CsvLogger::new(&path)),
+        Callback::ModelCheckpoint(
+            crate::compat::callbacks::ModelCheckpoint::new().monitor(Monitor::Loss),
+        ),
     ];
     let mut warm = vec![Callback::EarlyStopping(
         EarlyStopping::new(3).monitor(Monitor::Loss),
@@ -721,7 +728,7 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
         &mut cbs,
         &[],
     ));
-    assert!(msg.contains("#4376"), "{msg}");
+    assert!(msg.contains("#4377"), "{msg}");
     let kept = std::fs::read_to_string(&path).expect("既存ログ");
     assert_eq!(kept, "keep,me\n1,2\n", "既存ログが上書きされた");
     let best_after = match &cbs[0] {
@@ -730,15 +737,35 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
     };
     assert_eq!(
         best_before, best_after,
-        "E1 通過後の暫定 Unsupported で EarlyStopping がリセットされた"
+        "E1 拒否で EarlyStopping がリセットされた"
     );
     assert_eq!(bits(&m), w0);
+
+    // ModelCheckpoint を外すと E1 を通り、begin_fit がログを書き直して epoch 行を足す。
+    cbs.pop();
+    m.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(2, 3),
+        None,
+        &mut cbs,
+        &[],
+    )
+    .expect("学習できる");
+    let log = std::fs::read_to_string(&path).expect("ログ");
+    assert!(
+        log.starts_with("epoch,"),
+        "begin_fit がヘッダを書いていない: {log}"
+    );
+    assert!(!log.contains("keep,me"), "既存ログが残っている: {log}");
+    assert_eq!(log.lines().count(), 3, "ヘッダ + 2 epoch: {log}");
 }
 
 #[test]
 fn zero_p_dropout_with_validation_passes_e1_for_eval_path() {
     // P1 指摘: Linear -> Dropout(p=0) は検証データ付きでも学習・評価の両方で恒等として通す
-    // （決定記録 §9）。E1 の理由が eval 経路の拒否でなく暫定本体（#4376）であること。
+    // （決定記録 §9）。#4376 で検証付きの学習が `Ok` で完了する（計画側で ChainStep を組む）。
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let m0 = Sequential::new()
@@ -747,16 +774,18 @@ fn zero_p_dropout_with_validation_passes_e1_for_eval_path() {
         .add_dropout(0.0)
         .unwrap();
     let mut m = compiled(m0, sgd(), Loss::Mse);
-    let msg = unsupported_msg(m.fit_on_with_callbacks(
-        Device::Cpu,
-        &x,
-        &y,
-        FitConfig::new(1, 3),
-        Some((&x, &y)),
-        &mut [],
-        &[],
-    ));
-    assert!(msg.contains("#4376"), "{msg}");
+    let h = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(1, 3),
+            Some((&x, &y)),
+            &mut [],
+            &[],
+        )
+        .expect("検証付きでも学習できる");
+    assert_eq!(h.val_loss.len(), 1);
 }
 
 #[test]

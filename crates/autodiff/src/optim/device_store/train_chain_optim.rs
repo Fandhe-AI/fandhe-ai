@@ -575,6 +575,19 @@ pub fn export_adam_state(
         ));
     }
 
+    build_adam_state_dict(store, &state, m_all, v_all).map(Some)
+}
+
+/// `export_adam_state`／[`sync_params_and_optimizer_state_to_host`] が共有する、連結済みの
+/// `m`・`v`（ホスト）からホスト optimizer の `state_dict()` 形式を組み立てる部分。
+/// 形式を 1 か所に保ち、2 つの書き出し入口が食い違わないようにする。
+fn build_adam_state_dict(
+    store: &DeviceParamStore,
+    state: &AdamStoreState,
+    m_all: &[f32],
+    v_all: &[f32],
+) -> Result<HashMap<String, Tensor<f32>>, AutodiffError> {
+    const WHO: &str = "export_adam_state";
     let mut out = HashMap::with_capacity(5 + store.layout.len() * 2);
     out.insert(
         marker_key(kind_name(state.kind)),
@@ -607,7 +620,115 @@ pub fn export_adam_state(
         out.insert(slot_key(i, "m"), Tensor::new(m.to_vec(), &l.shape)?);
         out.insert(slot_key(i, "v"), Tensor::new(v.to_vec(), &l.shape)?);
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// [`sync_params_and_optimizer_state_to_host`] の戻り値（パラメータ列, Adam 系の `state_dict()` 形式の状態）。
+type SyncedHostState = (Vec<Tensor<f32>>, Option<HashMap<String, Tensor<f32>>>);
+
+/// 常駐 store のパラメータ（Adam 系なら `m`・`v` も）を、**1 回の同期**でホストへ書き出す
+/// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時のホスト待ち ≤ 1」）。
+///
+/// `Tape::sync_device_param_store_to_host`（params を 1 回 download）と [`export_adam_state`]（`m`・`v` を
+/// 各 1 回 download）を続けて呼ぶと待ちが 3 回になるため、`MemoryOps::download_many` で全バッファの読み出しを
+/// まとめて発行する。戻り値は `(パラメータ〈スロット順・`sync_to_host` と同じ並び〉, Adam 系の状態〈
+/// `export_adam_state` と同じキー・値。Adam 系の step が無い store は `None`〉)`。
+///
+/// 検査は両入口と同じ（poison・デバイス・SGD 履歴つき Adam・slot groups・`MemoryOps`）で、download の後に
+/// poison と失敗トークンを再検査する（A08）。公開面ではない（`optim::resident_train_chain` にだけ出す）。
+pub fn sync_params_and_optimizer_state_to_host(
+    store: &DeviceParamStore,
+    tape: &Tape,
+) -> Result<SyncedHostState, AutodiffError> {
+    const WHO: &str = "sync_params_and_optimizer_state_to_host";
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    let adam = store.adam_state;
+    if adam.is_some() {
+        if store.sgd_used {
+            return Err(invalid(
+                WHO,
+                "this store has SGD step() history after Adam steps; the Adam moments are stale",
+            ));
+        }
+        if store.has_slot_groups() {
+            return Err(unsupported(
+                WHO,
+                "param groups are not supported on the chain path",
+            ));
+        }
+    }
+    let mem = tape
+        .ops()
+        .memory_ops()
+        .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
+    let mut bufs = vec![&store.params];
+    if adam.is_some() {
+        let (Some(m_buf), Some(v_buf)) = (store.adam_m.as_ref(), store.adam_v.as_ref()) else {
+            return Err(invalid(
+                WHO,
+                "Adam moment buffers are missing (internal error)",
+            ));
+        };
+        bufs.push(m_buf);
+        bufs.push(v_buf);
+    }
+    let hosts = match mem.download_many(&bufs) {
+        Ok(h) => h,
+        // `export_adam_state` と同じ: 事前拒否では poison せず、失敗トークンで実行失敗が確認された
+        // 場合だけ poison する。
+        Err(e) => {
+            if store.failure_token.is_set() {
+                store
+                    .poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(e.into());
+        }
+    };
+    store.check_not_poisoned()?;
+    if store.failure_token.is_set() {
+        store
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(AutodiffError::Backend(BackendError::StorePoisoned));
+    }
+    if hosts.len() != bufs.len() {
+        return Err(invalid(
+            WHO,
+            "download_many returned an unexpected number of tensors",
+        ));
+    }
+    let contiguous: Vec<Tensor<f32>> = hosts.iter().map(|t| t.contiguous()).collect();
+    let slices: Vec<&[f32]> = contiguous
+        .iter()
+        .map(|t| t.as_slice().unwrap_or(&[]))
+        .collect();
+    if slices.iter().any(|s| s.len() != store.total_numel) {
+        return Err(invalid(
+            WHO,
+            "downloaded buffer length does not match the layout",
+        ));
+    }
+    let params = store
+        .layout
+        .iter()
+        .map(|l| {
+            let range = l.offset..l.offset.saturating_add(l.numel);
+            let part = slices[0].get(range).ok_or_else(|| {
+                AutodiffError::Backend(BackendError::InvalidArgument(
+                    "parameter layout exceeds the parameter buffer (internal error)".to_string(),
+                ))
+            })?;
+            Tensor::new(part.to_vec(), &l.shape)
+                .map_err(|e| AutodiffError::Backend(BackendError::ShapeMismatch(e)))
+        })
+        .collect::<Result<Vec<_>, AutodiffError>>()?;
+    let state = match adam {
+        Some(st) => Some(build_adam_state_dict(store, &st, slices[1], slices[2])?),
+        None => None,
+    };
+    Ok((params, state))
 }
 
 /// 直前に常駐チェーンが更新に使った勾配を、`layout` の slot ごとにホストへ読み出す（実機比較テスト専用。

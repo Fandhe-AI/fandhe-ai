@@ -20069,13 +20069,14 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
 /// テストも参照するため `mention` の対象にしない）。
 fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
     const MODULE: &str = "resident_train_chain";
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "ResidentChainOptimizer",
         "train_step_device_chain_with_optimizer",
         "validate_train_step_device_chain_with_optimizer",
         "export_adam_state",
         "import_adam_state",
         "read_train_chain_grads",
+        "sync_params_and_optimizer_state_to_host",
     ];
     let mut out = Vec::new();
     let tokens = tokenize_including_punctuation(cleaned);
@@ -20127,12 +20128,13 @@ fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
 /// [`reexports_autodiff_optim_parent`] の契約に限る。
 #[test]
 fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
-    const FNS: [&str; 5] = [
+    const FNS: [&str; 6] = [
         "train_step_device_chain_with_optimizer",
         "validate_train_step_device_chain_with_optimizer",
         "export_adam_state",
         "import_adam_state",
         "read_train_chain_grads",
+        "sync_params_and_optimizer_state_to_host",
     ];
     let crates_dir = workspace_crates_dir();
     let mut declared: std::collections::BTreeMap<(String, String), usize> =
@@ -20190,8 +20192,14 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     facade_findings.sort();
     assert_eq!(
         facade_findings,
-        ["mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs"],
-        "内部入口（関数・型）を参照する facade ファイルは数値テスト 1 件だけのはず（再公開・再宣言は違反）"
+        [
+            "mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs",
+            // #4376: GPU の学習ループ本体（本番コード）とそのテスト。参照だけで、再公開・再宣言はしない
+            // （上の pub-use／decl の検出が空であることでこれを固定する）。
+            "mention:facade/src/compat/training/fit_on_loop.rs",
+            "mention:facade/src/compat/training/fit_on_loop_tests_4376.rs"
+        ],
+        "内部入口（関数・型）を参照する facade ファイルは承認済みの 3 件だけのはず（再公開・再宣言は違反）"
     );
 
     // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
@@ -20201,6 +20209,11 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     assert!(
         has_cfg_test_mod_decl(&sequential_src, "train_step_chain_adam_tests_4368"),
         "sequential.rs の `mod train_step_chain_adam_tests_4368;` は #[cfg(test)] 直後でなければならない"
+    );
+    let training_src = read_to_string_or_panic(&facade_crate_root().join("src/compat/training.rs"));
+    assert!(
+        has_cfg_test_mod_decl(&training_src, "fit_on_loop_tests_4376"),
+        "training.rs の `mod fit_on_loop_tests_4376;` は #[cfg(test)] 直後でなければならない"
     );
     assert!(has_cfg_test_mod_decl("#[cfg(test)]\n// c\nmod m;\n", "m"));
     assert!(!has_cfg_test_mod_decl("mod m;\n", "m"));
