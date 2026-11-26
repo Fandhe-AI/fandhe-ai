@@ -89,7 +89,7 @@ fn fixture() -> (Tensor<f32>, Tensor<f32>, Tensor<f32>, Tensor<f32>) {
 /// （`init_best`・以後は参照側で改善と判定された値）の許容区間の下端・上端の 2×2 = 4 点すべてで、
 /// 実装と同じ f32 の式の結果が参照値の結果と一致することを assert する（最良値が未確定の間は +∞ の 1 点）。
 /// 戻り値は（最後の最良値・最後に改善した列内の添字）。呼び出し側はこれを確かめてから離散結果を比較する。
-fn assert_improvement_stable(
+pub(super) fn assert_improvement_stable(
     label: &str,
     values: &[f32],
     init_best: Option<f32>,

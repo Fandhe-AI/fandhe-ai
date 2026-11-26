@@ -625,6 +625,8 @@ mod fit_verbose_tests;
 // イシュー #4375: `fit_on` 系の公開入口を通すテスト。
 #[cfg(test)]
 mod fit_on_tests_4375;
+#[cfg(test)]
+mod fit_on_validation_split_tests_4420;
 
 // イシュー #4376: `fit_on` 系の学習ループ（epoch ループ・転送の計数・E2・学習率）のテスト。
 #[cfg(test)]
@@ -3454,8 +3456,9 @@ impl Sequential {
     /// GPU（または CPU）の常駐 store 上で学習する `fit` の専用入口
     /// （イシュー #4375。決定記録 `docs/compat-gpu-fit-entry-decision.md` §4。案 B）。
     ///
-    /// [`Self::fit`] と同じ引数に `device` を足した形で、検証データ・callbacks・metrics なしの
-    /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。`Device::Cpu` も受け付けるが、CPU の
+    /// [`Self::fit`] と同じ引数に `device` を足した形で、明示の検証データ・callbacks・metrics を引数に取らない
+    /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。[`FitConfig::validation_split`] で
+    /// 学習データ末尾を自動分割した場合は検証データが生成され、`History.val_loss` に記録される。`Device::Cpu` も受け付けるが、CPU の
     /// [`Self::fit`] へは委譲しない（常駐 store の経路を CPU で動かす）。事前に
     /// [`Self::compile`] を呼ぶこと。
     ///
@@ -3490,13 +3493,19 @@ impl Sequential {
     ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
     ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
     ///   同じ述語）・AMP・param groups・`accumulate_steps > 1`・
-    ///   `Callback::Ema`／`Callback::Swa`・`validation_split`・空モデル・学習中に p > 0 の
+    ///   `Callback::Ema`／`Callback::Swa`・空モデル・学習中に p > 0 の
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
     ///   p = 0 の Dropout 系は恒等写像として通る。
+    /// - `FitConfig::validation_split` は既存 `fit_with_callbacks` と同じ分割（シャッフル前に末尾を
+    ///   検証側へ）で使える。不正値（非有限・負・`1` 以上・分割後に学習側／検証側が 0 件になる値）と、
+    ///   非ゼロの有効な分割率と明示 validation の併用は E1 より前に `InvalidArgument`
+    ///   （`0.0`／`-0.0` は自動分割を無効にするだけで、明示 validation と併用しても拒否されない）。
     /// - デバイスの不在・範囲外の ordinal は `AutodiffError::Backend(e)`（`e` は
     ///   [`tape_for`](crate::tape_for) が返すものと同じ）。
     /// - `batch_size == 0`・x と y の行数不一致は E1 の後に既存と同じ `InvalidArgument`
-    ///   （未対応モデルではその前に `Unsupported`）。
+    ///   （未対応モデルではその前に `Unsupported`）。ただし正の `validation_split` を指定した場合は、
+    ///   分割の解決（`resolve_validation_split`）が E1 より前に行数不一致を `InvalidArgument` として返す
+    ///   （分割なしでは E1 の後）。
     ///
     /// # `ModelCheckpoint` の注記
     ///
@@ -3631,7 +3640,6 @@ impl Sequential {
         compiled: &Compiled,
         callbacks: &[Callback],
         has_validation: bool,
-        has_split: bool,
         has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
         let ctx = format!("Sequential::{method}");
@@ -3729,11 +3737,9 @@ impl Sequential {
                 | Callback::Lambda(_) => {}
             }
         }
-        if has_split {
-            return Err(unsup(format!(
-                "{ctx}: validation_split は GPU の学習ループでは未対応（#4420 で解除予定）"
-            )));
-        }
+        // `validation_split` は拒否しない（#4420 で解除）。分割は呼び出し側の (1.9) がホスト側で
+        // 済ませ、`has_validation` には分割後の検証データの有無が渡る。よって次の 7)・8) は
+        // 分割による検証データにも明示の validation と同じく適用される。
         // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
         if has_validation && !plan.eval_chain_is_buildable() {
             return Err(unsup(format!(
@@ -4217,7 +4223,6 @@ impl Sequential {
                 &compiled,
                 callbacks,
                 validation.is_some(),
-                split_at.is_some(),
                 !metrics.is_empty(),
             ) {
                 Ok(plan) => Some((device, plan)),
