@@ -3468,11 +3468,13 @@ impl Sequential {
     /// `CsvLogger`・`JsonLogger`・`Lambda`）は #4377 で使えるようになった。`ModelCheckpoint` と最良 epoch の
     /// 重みの復元が使うスナップショットは、ホストの `state_dict()`（終了時まで学習前の重みのまま）ではなく
     /// **常駐 store の現在の重み**から取る（連結バッファ 1 本の取得は、epoch ごとに、
-    /// 取得が要る callback についてだけ callback ごとに 1 回行う。`EarlyStopping` は `restore_best_weights` が
+    /// 取得が要る callback が 1 つ以上あるときに 1 回だけ行い、同じ epoch の callback 間で共有する。
+    /// 取得が要るのは `EarlyStopping` は `restore_best_weights` が
     /// 有効で、その epoch が改善のときだけ、`ModelCheckpoint` は改善のとき、または
     /// `save_best_only = false` のときに取得する。取得に失敗したら `Err` で、最良値を確定せず
     /// ファイルも書かない）。`Ema`・`Swa` は `Unsupported`。
-    /// 検証データ・metrics の評価（GPU 上のチェーン）は Linear と ReLU・Sigmoid・Tanh・GELU に対応する
+    /// 検証データ・metrics の評価（GPU 上のチェーン）は Linear と ReLU に加え、Sigmoid・Tanh・GELU にも
+    /// 対応する。ただし Sigmoid・Tanh・GELU は CPU・CUDA でだけ使える（Metal・ROCm は層検査が拒否する）
     /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
     ///
     /// `Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより

@@ -271,6 +271,21 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
             }
         }
     }
+    // Sigmoid・Tanh・GELU: 検証経路（E1 の eval 判定）は許可し、既存の予測経路
+    // （`predict_chain_layout_is_buildable`・`build_device_chain_steps`）は従来どおり拒否する。
+    // 検証側の拡張が予測側へ波及したときにここで検出する。
+    for m in [base().add_sigmoid(), base().add_tanh(), base().add_gelu()] {
+        let plan = m.fit_on_layer_plan(CTX).expect("E1 の層判定を通る");
+        assert!(plan.eval_chain_is_buildable(), "検証経路は許可");
+        assert!(!m.predict_chain_layout_is_buildable(), "予測経路は拒否");
+        let tape = crate::tape();
+        let store = m.init_device_param_store(&tape).unwrap();
+        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+        assert!(
+            m.build_device_chain_steps(&leaves).is_none(),
+            "ビルダーは拒否"
+        );
+    }
     // E1 を通らない構成（空モデル・先頭活性化・連続活性化）は eval 判定の対象外で、
     // 既存ビルダーも拒否する。
     for m in [

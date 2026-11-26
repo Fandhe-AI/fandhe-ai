@@ -762,16 +762,10 @@ fn snapshot_transfers_stay_within_the_section_12_bounds() {
                 &[],
             )
             .expect("fit_on");
-        // c_e: ModelCheckpoint は毎 epoch 1 回、EarlyStopping は改善 epoch だけ 1 回。
-        let mut best = f32::INFINITY;
-        let mut improved = 0usize;
-        for l in &h.loss {
-            if *l < best {
-                best = *l;
-                improved += 1;
-            }
-        }
-        let sum_c = E + improved;
+        // 取得は epoch ごとに高々 1 回（ModelCheckpoint が毎 epoch 要るので E 回。EarlyStopping の
+        // 改善 epoch の取得は同じ epoch のスナップショットを共有する）。
+        assert!(h.loss.len() == E);
+        let sum_c = E;
         let (h2d, d2h, waits) = inj.counts.snap();
         assert_eq!(
             h2d,
@@ -799,6 +793,50 @@ fn snapshot_transfers_stay_within_the_section_12_bounds() {
         );
         assert_eq!(one_param_calls.len(), sum_c + end_params_only, "{name}");
     }
+}
+
+/// c_e > P の構成（ModelCheckpoint 3 個 + restore 有効の EarlyStopping）でも、同じ epoch の
+/// スナップショットは共有され、callback 区間の D2H は毎 epoch 1 回（≤ P = 4）。
+#[test]
+fn snapshot_is_shared_across_callbacks_within_an_epoch() {
+    const E: usize = 3;
+    const B_T: usize = 3;
+    const P: usize = 4;
+    let (x, y) = (data(6, 4, 0.1), data(6, 2, 0.2));
+    let tmp = TmpDir::new();
+    let inj = Inject::new(recording_runner);
+    let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+    let mut cbs: Vec<Callback> = (0..3)
+        .map(|i| {
+            Callback::ModelCheckpoint(
+                ModelCheckpoint::new()
+                    .monitor(Monitor::Loss)
+                    .save_best_only(false)
+                    .to_file(tmp.path(&format!("ck{i}.safetensors"))),
+            )
+        })
+        .collect();
+    cbs.push(Callback::EarlyStopping(
+        EarlyStopping::new(E + 1)
+            .monitor(Monitor::Loss)
+            .restore_best_weights(true),
+    ));
+    m.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(E, 2),
+        None,
+        &mut cbs,
+        &[],
+    )
+    .expect("fit_on");
+    let (_, d2h, waits) = inj.counts.snap();
+    let cb_d2h = d2h - (E * B_T + 1);
+    eprintln!("shared snapshot: callback D2H = {cb_d2h} (E = {E})");
+    assert_eq!(cb_d2h, E, "毎 epoch 1 回だけ共有して取得する");
+    assert!(cb_d2h <= E * P);
+    assert_eq!(waits, E * B_T + E + 1);
 }
 
 #[test]

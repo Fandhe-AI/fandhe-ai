@@ -34,8 +34,8 @@
 //!   `run_fit` と同じ順・同じ回数で処理する（`Ema`・`Swa` は E1 が拒否する）。重みのスナップショットを要する
 //!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping`（#4377）は、ホストの `state_dict()`
 //!   （終了時まで学習前の重み）ではなく、常駐 store の現在の重みを epoch 末に取り出す
-//!   （[`Sequential::snapshot_state_dict`]。連結 params バッファ 1 本の取得で D2H 1・待ち 1。callback ごとに
-//!   取得し共有しない。取得に失敗しうる epoch も c_e に数える）。取得条件の判定 → 取得 → 保存 → 確定の順で、
+//!   （[`Sequential::snapshot_state_dict`]。連結 params バッファ 1 本の取得で D2H 1・待ち 1。同じ epoch では
+//!   最初に要した callback が 1 回だけ取得し後続と共有する。取得に失敗しうる epoch も c_e に数える）。取得条件の判定 → 取得 → 保存 → 確定の順で、
 //!   失敗は `Err` として伝播し最良値を確定しない。`restore_best_weights` の復元は正常終了時の書き戻しの後に
 //!   だけ行い（`Err` では適用しない。E2）、optimizer の状態と学習率は最終 epoch のまま
 
@@ -399,6 +399,10 @@ impl Sequential {
 
             // (4) epoch 末 callbacks（スライス順。停止要求は全 callback を処理してから）。
             let mut stop = false;
+            // 同じ epoch の重みスナップショットは最初に要した callback が 1 回だけ取得し、後続は共有する
+            // （決定記録 §12: 一括取得できるので D2H ≤ P。取得の失敗は `Err` で即座に伝播するため、
+            // 失敗した結果をキャッシュして別 callback が成功扱いにすることはない）。
+            let mut epoch_snapshot: Option<HashMap<String, Tensor<f32>>> = None;
             for cb in callbacks.iter_mut() {
                 match cb {
                     Callback::LrSchedule(ls) => {
@@ -414,7 +418,7 @@ impl Sequential {
                             // 現在の重みを取得する（ホストの `state_dict()` は終了時まで古いので使わない）。
                             // 取得の失敗は `Err` で伝播し、最良値を確定しない（AC4）。
                             && es.try_observe(value, epoch_local, || {
-                                self.snapshot_state_dict(&store, &tape)
+                                self.shared_epoch_snapshot(&mut epoch_snapshot, &store, &tape)
                             })?
                         {
                             stop = true;
@@ -422,16 +426,18 @@ impl Sequential {
                     }
                     Callback::ModelCheckpoint(mc) => {
                         if let Some(value) = mc.monitor_value_at(&history, epoch_local) {
-                            mc.try_observe(value, || self.snapshot_state_dict(&store, &tape))
-                                .map_err(|e| match e {
-                                    CheckpointObserveError::Snapshot(e) => e,
-                                    CheckpointObserveError::Save(e) => {
-                                        AutodiffError::InvalidArgument(format!(
-                                            "Sequential::{method}: ModelCheckpoint::to_file の\
+                            mc.try_observe(value, || {
+                                self.shared_epoch_snapshot(&mut epoch_snapshot, &store, &tape)
+                            })
+                            .map_err(|e| match e {
+                                CheckpointObserveError::Snapshot(e) => e,
+                                CheckpointObserveError::Save(e) => {
+                                    AutodiffError::InvalidArgument(format!(
+                                        "Sequential::{method}: ModelCheckpoint::to_file の\
                                              保存に失敗した: {e}"
-                                        ))
-                                    }
-                                })?;
+                                    ))
+                                }
+                            })?;
                         }
                     }
                     // E1 が拒否する構成。到達したら内部契約違反として fail-closed。
@@ -487,13 +493,30 @@ impl Sequential {
         Ok(history)
     }
 
+    /// 同じ epoch 内のスナップショットを共有する（未取得なら [`Self::snapshot_state_dict`] で 1 回だけ
+    /// 取得してキャッシュし、取得済みなら複製を返す。複製はホスト側のコピーで D2H は増えない）。
+    /// 取得に失敗したらキャッシュは空のまま `Err` を返す。
+    fn shared_epoch_snapshot(
+        &self,
+        cache: &mut Option<HashMap<String, Tensor<f32>>>,
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+    ) -> Result<HashMap<String, Tensor<f32>>, AutodiffError> {
+        if let Some(sd) = cache {
+            return Ok(sd.clone());
+        }
+        let sd = self.snapshot_state_dict(store, tape)?;
+        *cache = Some(sd.clone());
+        Ok(sd)
+    }
+
     /// 常駐 store の**現在の重み**を `state_dict()` と同じキー・形状でホストへ取り出す
     /// （`ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` のスナップショット。#4377）。
     ///
     /// 取得は params の連結バッファ 1 本の `download_many`（D2H 1・待ち 1。`snapshot_params_to_host`。
     /// 取得後に poison・失敗トークンを再検査する〈A08〉）。ホストモデルの値は使わない（終了時まで古い）。
     /// キーはホストの `named_parameters()`（`state_dict()` の導出元）と zip し、件数・形状の不一致は
-    /// 内部契約違反として fail-closed の `InvalidArgument` にする。callback ごとに取得し、共有しない。
+    /// 内部契約違反として fail-closed の `InvalidArgument` にする。同じ epoch では [`Self::shared_epoch_snapshot`] 経由で callback 間に共有する。
     fn snapshot_state_dict(
         &self,
         store: &DeviceParamStore,
