@@ -54828,3 +54828,199 @@ fn compat_fit_config_verbose_is_reachable_via_facade_only() {
     assert_eq!(pin(base, Verbosity::Silent), base);
     assert_eq!(pin(pin(base, Verbosity::Epoch), Verbosity::Silent), base);
 }
+// ---------------------------------------------------------------------------
+// イシュー #4375: GPU の fit の公開入口 `Sequential::fit_on`／`fit_on_with_callbacks`
+// （決定記録 `docs/compat-gpu-fit-entry-decision.md` §4・§11 REQ-12。承認 #4361 issuecomment-7088709078）。
+// 正ガード: 名前・置き場所・inherent `pub fn` 集合・承認形シグネチャ・内部型の不在・利用例 doctest。
+// ---------------------------------------------------------------------------
+
+/// 承認形シグネチャ（決定記録 §4。`T: FitTarget` の 2 本）。
+const FIT_ON_APPROVED_SIGNATURES: [(&str, &str); 2] = [
+    (
+        "fit_on",
+        "pub fn fit_on<T: FitTarget>(&mut self, device: Device, x: &Tensor<f32>, y: &Tensor<T>, config: FitConfig) -> Result<History, AutodiffError>",
+    ),
+    (
+        "fit_on_with_callbacks",
+        "pub fn fit_on_with_callbacks<T: FitTarget>(&mut self, device: Device, x: &Tensor<f32>, y: &Tensor<T>, config: FitConfig, validation: Option<(&Tensor<f32>, &Tensor<T>)>, callbacks: &mut [Callback], metrics: &[Metrics]) -> Result<History, AutodiffError>",
+    ),
+];
+
+/// 署名に現れてはならない内部型（REQ-12。決定記録 §4）。
+const FIT_ON_FORBIDDEN_SIGNATURE_TYPES: [&str; 6] = [
+    "BackendOps",
+    "MemoryOps",
+    "DeviceBuffer",
+    "DeviceParamStore",
+    "ResidentTensor",
+    "ResidentLoss",
+];
+
+/// `compat/training.rs` の `fit_on` 系公開面が承認形かを検査する（正ガード本体）。空入力は違反。
+fn check_fit_on_surface(training_src: &str) -> Result<(), String> {
+    let cleaned: String = strip_comments_and_literals(training_src)
+        .into_iter()
+        .collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let pub_fns = pb_pub_fn_names_in_inherent_impls(&tokens, "Sequential");
+    if pub_fns.is_empty() {
+        return Err("`impl Sequential` 直下の pub fn が 0 件（空振り）".to_string());
+    }
+    for (name, sig) in FIT_ON_APPROVED_SIGNATURES {
+        let sigs = fn_signatures_by_name(&tokens, name);
+        if sigs.len() != 1 || resident_sig_norm(&sigs[0]) != resident_sig_norm(sig) {
+            return Err(format!(
+                "`Sequential::{name}` が承認形（1 件・シグネチャ一致）でない: {sigs:?}"
+            ));
+        }
+        if pub_fns.iter().filter(|n| *n == name).count() != 1 {
+            return Err(format!(
+                "`{name}` が `impl Sequential` 直下の `pub fn` として 1 件でない"
+            ));
+        }
+        for ty in FIT_ON_FORBIDDEN_SIGNATURE_TYPES {
+            if sigs[0].split_whitespace().any(|t| t == ty) {
+                return Err(format!("`{name}` の署名に内部型 `{ty}` が現れる（REQ-12）"));
+            }
+        }
+    }
+    // inherent pub fn のうち `fit_on` で始まるものは承認形の 2 本だけ（3 本目の追加を拒否）。
+    let extra: Vec<&String> = pub_fns
+        .iter()
+        .filter(|n| n.starts_with("fit_on"))
+        .filter(|n| {
+            !FIT_ON_APPROVED_SIGNATURES
+                .iter()
+                .any(|(a, _)| a == &n.as_str())
+        })
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "承認形にない `fit_on*` の公開メソッドがある: {extra:?}"
+        ));
+    }
+    // 利用例 doctest（隠し行・ignore ではなく実際にコンパイルされる）。
+    let mut v = doctest_probe_violations(
+        "fit_on の doc",
+        &doc_lines_above_fn(training_src, "pub fn fit_on<T"),
+        &["model.fit_on(Device::Cpu"],
+    );
+    v.extend(doctest_probe_violations(
+        "fit_on_with_callbacks の doc",
+        &doc_lines_above_fn(training_src, "pub fn fit_on_with_callbacks<T"),
+        &["model.fit_on_with_callbacks("],
+    ));
+    if !v.is_empty() {
+        return Err(v.join("; "));
+    }
+    Ok(())
+}
+
+fn fit_on_training_src() -> String {
+    read_to_string_or_panic(&facade_crate_root().join("src/compat/training.rs"))
+}
+
+#[test]
+fn facade_fit_on_surface_matches_approved_shape() {
+    let src = fit_on_training_src();
+    if let Err(e) = check_fit_on_surface(&src) {
+        panic!("`fit_on` 系の公開面が承認形（#4375・決定記録 §4）と一致しない: {e}");
+    }
+    // 名前の置き場所: ワークスペース全体で宣言は training.rs に各 1 件だけ。
+    let counts = scan_workspace_fn_declarations(&["fit_on", "fit_on_with_callbacks"]);
+    let want: std::collections::BTreeMap<String, usize> = [
+        ("facade/src/compat/training.rs::fit_on".to_string(), 1),
+        (
+            "facade/src/compat/training.rs::fit_on_with_callbacks".to_string(),
+            1,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        counts, want,
+        "`fit_on` 系の宣言インベントリが承認形と異なる"
+    );
+}
+
+/// 関数ポインタ型で署名をコンパイル時に固定する（facade の公開型だけを import する）。
+#[test]
+// 関数ポインタ型そのものを署名の固定に使うため、型の複雑さは避けられない（既存プローブと同じ扱い）。
+#[allow(clippy::type_complexity)]
+fn facade_fit_on_signatures_are_pinned_by_fn_pointer_probes() {
+    use fandhe_ai::compat::{Callback, FitConfig, History, Metrics, Sequential};
+    use fandhe_ai::{AutodiffError, Device, Tensor};
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<f32>,
+        FitConfig,
+    ) -> Result<History, AutodiffError> = Sequential::fit_on::<f32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<i32>,
+        FitConfig,
+    ) -> Result<History, AutodiffError> = Sequential::fit_on::<i32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<f32>,
+        FitConfig,
+        Option<(&Tensor<f32>, &Tensor<f32>)>,
+        &mut [Callback],
+        &[Metrics],
+    ) -> Result<History, AutodiffError> = Sequential::fit_on_with_callbacks::<f32>;
+    let _: fn(
+        &mut Sequential,
+        Device,
+        &Tensor<f32>,
+        &Tensor<i32>,
+        FitConfig,
+        Option<(&Tensor<f32>, &Tensor<i32>)>,
+        &mut [Callback],
+        &[Metrics],
+    ) -> Result<History, AutodiffError> = Sequential::fit_on_with_callbacks::<i32>;
+}
+
+/// [`check_fit_on_surface`] の自己テスト（承認形は無違反・各すり替えを検出・空入力を拒否）。
+#[test]
+fn facade_fit_on_surface_detects_each_category() {
+    let src = fit_on_training_src();
+    assert!(check_fit_on_surface(&src).is_ok());
+    assert!(check_fit_on_surface("").is_err());
+    // 署名の改変（`config` 引数の型の差し替え）。
+    let m = src.replacen(
+        "        config: FitConfig,\n    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        "        config: &FitConfig,\n    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // 3 本目の `fit_on_*` の追加。
+    let m = format!("{src}\nimpl Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
+    assert!(check_fit_on_surface(&m).is_err());
+    // 内部型の混入（署名に `DeviceParamStore`）。
+    let m = src.replacen(
+        "    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        "    ) -> Result<History, AutodiffError> where DeviceParamStore: Sized {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // 利用例 doctest の隠し行化。
+    let m = src.replacen(
+        "    /// let r = model.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 2));",
+        "    /// # let r = model.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 2));",
+        1,
+    );
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+    // `pub` の脱落（`pub(crate)` 化）は 1 件でなくなる。
+    let m = src.replacen("    pub fn fit_on<T", "    pub(crate) fn fit_on<T", 1);
+    assert_ne!(m, src);
+    assert!(check_fit_on_surface(&m).is_err());
+}

@@ -12,7 +12,7 @@
 |---|---|
 | 推奨形 | **案 B**（専用入口 `Sequential::fit_on`／`fit_on_with_callbacks` の追加。§4） |
 | 変更の種類 | **追加のみ**。既存 `fit` 系 6 系統・`FitConfig`・`train_step_resident` のシグネチャと挙動は不変 |
-| 公開状態 | **未公開・承認済み**（2026-11-23。§13。実装は #4374 配下の #4375〜#4378） |
+| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376 で未実装・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
 | 未対応構成 | **静的に判定できる未対応**（層・損失・optimizer・組合せ）は store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6）。データを見て初めて決まる未対応（E5。`CrossEntropy` の target 符号化案を採る場合のみ）は既存のクラス範囲検証の後の別段で返す。x・重みの H2D はそれより前に済んでいてよく、E5 が止めるのは判定対象バッチの y の H2D とそれ以降である（§4 E5） |
 | `unsafe`・依存 | 追加なし |
 | REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は §11 |
@@ -632,3 +632,33 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   このテストは字句レベルの証跡で、検出しない形（ブロックコメント内の文・波括弧なしの条件文で包んだ書き込み・`*= scale` の `if (j == t)` 内への移動など）は同ファイル冒頭の doc に列挙した。数値と失敗通知の正は実機の `#[ignore]` テストだが、実機テストが確かめる入力は限られる（不正 target の行別の NaN 検査は `t[2]` だけで、先頭行の書き込みを条件文で囲んで落とした形などは実機テストでも検出しない）。
 - **範囲外・申し送り**: 終了時の待ち ≤ 1（#4376）、fit 全体の実機回数の記録（#4394・#4395）、`fit_on` の結線（#4375〜#4377）、ROCm（#3159）、
   CPU／CUDA の CE テスト（`train_step_chain_ce_tests_4363.rs`）の集計型の `Req2Tally` への共通化は別件。
+
+### #4375 の実装結果（公開入口と静的事前検査。規範ではない）
+
+公開形（§4）・既存入口との等価規定・エラー表は変えていない。`fit_on`／`fit_on_with_callbacks` を `compat/training.rs` に追加した。
+**学習ループ本体は未実装**で、E1 を通る構成も暫定の `Unsupported`（理由に「#4376」を含む）を返す。CPU の `fit` へは委譲しない。
+
+- **構造**: 既存 6 入口は `fit_with_callbacks_named_to`（`FitPath::Host`）経由のまま、共有本体 `fit_with_callbacks_named_path_to` に経路引数を足した。
+  `FitPath::Device` のときだけ、(2.3) の metrics 前提検査の直後・`EarlyStopping` のリセットの前に E1 を差し込む。
+  検証群を 1 つの関数で共有するため、既存の検査が E1 より先に同じ型・同じ本文を返す順序が構造で保たれる。
+  E1 の層・eval 経路・`MemoryOps` の判定は `compat/sequential/fit_on_precheck.rs`、損失・optimizer・組合せの判定は `training.rs` の `fit_on_precheck`。
+- **E1 の順序**: デバイス → 能力（`MemoryOps`）→ モデル → 損失 → optimizer → 組合せ → eval 経路。デバイスは `resolve_ops` の `Err(e)` を `AutodiffError::Backend(e)` に包む（`tape_for` と同じ値）。
+- **拒否一覧**（すべて `AutodiffError::Backend(BackendError::Unsupported(_))`。新しい型・variant なし）:
+  - 層: 段階 1 の表（`Linear` と ReLU・Sigmoid・Tanh・GELU）以外すべて。`LayerSpec` を網羅 match で分類する許可リスト方式で、`as_gelu()` と照合するため `gelu_tanh` は GELU に写らない。
+    p = 0 の Dropout・Dropout2d・AlphaDropout は恒等写像として列から外して通し、p > 0 は拒否。先頭の活性化・連続する活性化・空モデル（Dropout p = 0 だけを含む）も拒否。再パラメータ化した Linear・パラメータなしの `add_module` も拒否。
+  - 損失: `Mse`・`CrossEntropy` 以外 7 種。optimizer: `Sgd`・`Adam`・`AdamW` 以外 8 種（L-BFGS を含む）。
+  - 組合せ: AMP・param groups・`accumulate_steps > 1`・`Callback::Ema`／`Callback::Swa`・実効的な `validation_split`（`±0.0` は通す。#4420 で解除）。`Lambda` callback と `drop_last` は拒否しない。
+  - eval 経路: 検証データを渡したとき、`build_device_chain_steps` と同じ条件（層が空でなく、Linear と直後の ReLU だけ）を満たさなければ拒否する。
+    store なしの静的判定 `predict_chain_layout_is_buildable` で、CPU store の leaves による `build_device_chain_steps(..).is_some()` との一致を単体テストで固定した。#4377 が eval チェーンを広げるときにこの判定も一緒に広げる。
+- **エラーの優先順位の解釈**: 「既存の検査が先」は、E1 より前にある引数・組合せの検証群（未 compile・`epochs == 0`・`add_module`・`batch_first=false` の MHA・`accumulate_steps == 0`・Ema の重複・validation と split の併用・metrics の前提・RmsProp 等と LrSchedule）に適用した。
+  `batch_size == 0`・x と y の行数不一致・検証データの形状は既存では `run_fit` の中（E1 より後）にあり、§4 E1 は前倒しを禁じている。
+  そのため **未対応モデルかつ `batch_size == 0` は E1 の `Unsupported` が返る**（テストで固定）。E1 を通る構成では既存と同じ `InvalidArgument` になる。
+- **空モデルの事実（実測）**: 空の `Sequential` は `compile` も既存 `fit` の検証群も拒否しない。x と y が同形状なら重みのない MSE として既存 `fit` は `Ok`（`History::loss` が epoch 数ぶん）で完了する。
+  `fit_on` は E1 で `Unsupported`（「空モデル」）。
+- **#4376 への申し送り**: 暫定本体（`run_fit_on`）を学習ループへ置き換え、`FitOnLayerPlan`（Linear ごとの層添字・bias の有無・活性化）から `ChainStep` を組む。
+  非テストコードから内部入口（`resident_train_chain` ほか）を参照するときは #4368 の `api_surface` ガードの許可ファイルを更新する。
+  E1 より後の既存エラーの再現（検証データの形状・CE のクラス範囲・損失と `T` の不整合）は #4376・#4377 が既存と同じ位置で返す。
+  **Dropout2d は p = 0 でも rank 4 でない入力を拒否する**（ホストは rank 検査で `InvalidArgument`）。E1 は恒等写像として通すため、ループ側で同じ検査を再現するか拒否に戻すかを #4376 が決める。
+  SGD の momentum 状態をホストへ書き戻す口は現状ない（`export_adam_state` だけ）。書き戻せない構成の扱いは #4376 が決める（§17 項目 7）。
+- **テスト**: 層判定・eval 判定・能力判定の単体テスト（`sequential/fit_on_precheck_tests_4375.rs`）、公開入口の拒否・位置の証明・既存エラー優先（`training/fit_on_tests_4375.rs`）、
+  `tests/api_surface.rs` の正ガード（`facade_fit_on_*`）。実機テストは追加していない（GPU との比較は #4378）。tolerance・baseline・依存・`unsafe` は変えていない。

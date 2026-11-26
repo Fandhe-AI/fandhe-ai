@@ -1,0 +1,624 @@
+//! イシュー #4375: `Sequential::fit_on`／`fit_on_with_callbacks` の公開入口を通すテスト。
+//!
+//! # 役割
+//! - E1 の拒否一覧が「型付き `Unsupported`」を返し、かつ `EarlyStopping` のリセット・ロガーの
+//!   `begin_fit`・モデルの重み・モード・`compiled` に**触れる前**に止まること（位置の証明）。
+//! - 既存の引数・組合せの検証群のエラーが E1 より先に、既存入口と同じ variant・同じ本文で返ること。
+//! - E1 を通る構成の暫定本体（学習ループは #4376）が `Unsupported` を返し、CPU の `fit` へ
+//!   委譲していないこと。
+//!
+//! 正は `docs/compat-gpu-fit-entry-decision.md` §4（E1・エラー表）・§6・§17。
+
+use super::*;
+use crate::compat::callbacks::{
+    CsvLogger, EarlyStopping, EmaCallback, LambdaCallback, LrSchedule, Monitor, SwaCallback,
+};
+use crate::optim::{
+    AdadeltaConfig, AdagradConfig, AdamConfig, AdamWConfig, AdamaxConfig, LambConfig, LbfgsConfig,
+    NAdamConfig, ParamGroup, RAdamConfig, RmsPropConfig, SgdConfig, SwaAnneal,
+};
+
+fn data(rows: usize, cols: usize, salt: f32) -> Tensor<f32> {
+    let v = (0..rows * cols)
+        .map(|k| ((k as f32) * 0.37 + salt).sin())
+        .collect();
+    Tensor::new(v, &[rows, cols]).expect("fixture")
+}
+
+fn mlp() -> Sequential {
+    Sequential::new()
+        .add_linear(4, 8, 1)
+        .unwrap()
+        .add_relu()
+        .add_linear(8, 2, 2)
+        .unwrap()
+}
+
+fn sgd() -> Optimizer {
+    Optimizer::Sgd(SgdConfig::new(0.05))
+}
+
+fn compiled(mut m: Sequential, opt: Optimizer, loss: Loss) -> Sequential {
+    m.compile(opt, loss).expect("compile");
+    m
+}
+
+fn bits(m: &Sequential) -> Vec<Vec<u32>> {
+    m.trainable_parameters()
+        .iter()
+        .map(|t| {
+            t.as_slice()
+                .expect("slice")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        })
+        .collect()
+}
+
+fn unsupported_msg(r: Result<History, AutodiffError>) -> String {
+    match r {
+        Err(AutodiffError::Backend(BackendError::Unsupported(m))) => m,
+        Err(e) => panic!("Backend(Unsupported) を期待: {e:?}"),
+        Ok(_) => panic!("Err を期待"),
+    }
+}
+
+/// 拒否ケース 1 件の定義。
+struct Case {
+    label: &'static str,
+    model: Sequential,
+    config: FitConfig,
+    /// 検証データを渡すか。
+    with_validation: bool,
+    /// 先頭（`EarlyStopping`・`CsvLogger`）の後ろへ足す callbacks。
+    extra: Vec<Callback>,
+    /// 理由文に含まれるべき項目固有の語。
+    word: &'static str,
+}
+
+fn case(label: &'static str, model: Sequential, word: &'static str) -> Case {
+    Case {
+        label,
+        model,
+        config: FitConfig::new(2, 3),
+        with_validation: false,
+        extra: Vec::new(),
+        word,
+    }
+}
+
+fn rejection_cases() -> Vec<Case> {
+    let mut v: Vec<Case> = Vec::new();
+    let mse = |m: Sequential| compiled(m, sgd(), Loss::Mse);
+    // 層。
+    v.push(case("未対応層", mse(mlp().add_silu()), "Silu"));
+    v.push(case(
+        "gelu_tanh",
+        mse(Sequential::new()
+            .add_linear(4, 2, 1)
+            .unwrap()
+            .add_gelu_tanh()),
+        "GeluTanh",
+    ));
+    v.push(case(
+        "TransformerEncoder",
+        mse(Sequential::new()
+            .add_transformer_encoder(4, 2, 8, 1)
+            .unwrap()),
+        "TransformerEncoder",
+    ));
+    v.push(case(
+        "p>0 Dropout",
+        mse(Sequential::new()
+            .add_linear(4, 2, 1)
+            .unwrap()
+            .add_dropout(0.5)
+            .unwrap()),
+        "p > 0",
+    ));
+    v.push(case("空モデル", mse(Sequential::new()), "空モデル"));
+    // 損失（Mse・CrossEntropy 以外）。
+    for loss in [
+        Loss::L1,
+        Loss::Bce,
+        Loss::BceWithLogits,
+        Loss::Nll,
+        Loss::KlDiv,
+        Loss::Huber,
+        Loss::SmoothL1,
+    ] {
+        v.push(case("損失", compiled(mlp(), sgd(), loss), "損失"));
+    }
+    // optimizer（Sgd・Adam・AdamW 以外）。
+    for opt in [
+        Optimizer::RmsProp(RmsPropConfig::default()),
+        Optimizer::Adagrad(AdagradConfig::default()),
+        Optimizer::Lamb(LambConfig::default()),
+        Optimizer::Lbfgs(LbfgsConfig::default()),
+        Optimizer::Adadelta(AdadeltaConfig::default()),
+        Optimizer::Adamax(AdamaxConfig::default()),
+        Optimizer::NAdam(NAdamConfig::default()),
+        Optimizer::RAdam(RAdamConfig::default()),
+    ] {
+        v.push(case(
+            "optimizer",
+            compiled(mlp(), opt, Loss::Mse),
+            "optimizer",
+        ));
+    }
+    // 組合せ。
+    let mut amp = mlp();
+    amp.compile_with_amp(sgd(), Loss::Mse, AmpConfig::new(AmpDType::F16))
+        .unwrap();
+    v.push(case("AMP", amp, "AMP"));
+    let mut groups = mlp();
+    groups
+        .compile_with_param_groups(sgd(), Loss::Mse, &[ParamGroup::new(vec![0], 0.1, 0.0)])
+        .unwrap();
+    v.push(case("param groups", groups, "param groups"));
+    let mut c = case("累積", mse(mlp()), "accumulate_steps");
+    c.config = FitConfig::new(2, 3).accumulate_steps(2);
+    v.push(c);
+    let mut c = case("Ema", mse(mlp()), "Ema");
+    c.extra = vec![Callback::Ema(EmaCallback::new(0.9).unwrap())];
+    v.push(c);
+    let mut c = case("Swa", mse(mlp()), "Swa");
+    c.extra = vec![Callback::Swa(
+        SwaCallback::new(1, 0.05, 1, SwaAnneal::Linear).unwrap(),
+    )];
+    v.push(c);
+    let mut c = case("validation_split", mse(mlp()), "validation_split");
+    c.config = FitConfig::new(2, 3).validation_split(0.25);
+    v.push(c);
+    // eval 経路: 検証つきで Sigmoid を含むモデル。
+    let mut c = case(
+        "eval 経路",
+        mse(Sequential::new()
+            .add_linear(4, 8, 1)
+            .unwrap()
+            .add_sigmoid()
+            .add_linear(8, 2, 2)
+            .unwrap()),
+        "評価経路",
+    );
+    c.with_validation = true;
+    v.push(c);
+    v
+}
+
+fn tmp_csv(label: &str, idx: usize) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "fit_on_4375_{}_{}_{}.csv",
+        std::process::id(),
+        idx,
+        label.len()
+    ))
+}
+
+#[test]
+fn rejects_every_item_before_any_side_effect() {
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let xv = data(4, 4, 0.3);
+    let yv = data(4, 2, 0.4);
+    let mut stateful = 0usize;
+    for (idx, mut c) in rejection_cases().into_iter().enumerate() {
+        // 事前に CPU の fit で EarlyStopping に状態を持たせる（リセットされれば best_value が変わる）。
+        let csv_path = tmp_csv(c.label, idx);
+        let _ = std::fs::remove_file(&csv_path);
+        let mut cbs = vec![Callback::EarlyStopping(
+            EarlyStopping::new(3).monitor(Monitor::Loss),
+        )];
+        // 事前走行できないモデル（AMP・空モデル等）があるため、可能なときだけ温める。
+        let warmed = c
+            .model
+            .fit_with_callbacks(&x, &y, FitConfig::new(1, 3), None, &mut cbs)
+            .is_ok();
+        cbs.push(Callback::CsvLogger(CsvLogger::new(&csv_path)));
+        cbs.append(&mut c.extra);
+        let best_before = match &cbs[0] {
+            Callback::EarlyStopping(es) => es.best_value(),
+            _ => unreachable!(),
+        };
+        // 損失が非有限になる構成では best が付かないため、状態を持てた件数を最後にまとめて確認する。
+        if warmed && best_before.is_some() {
+            stateful += 1;
+        }
+        let w_before = bits(&c.model);
+        let training_before = c.model.training();
+
+        let r = c.model.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            c.config,
+            c.with_validation.then_some((&xv, &yv)),
+            &mut cbs,
+            &[],
+        );
+        let msg = unsupported_msg(r);
+        assert!(
+            msg.contains(c.word),
+            "{}: 語 {} が出ない: {msg}",
+            c.label,
+            c.word
+        );
+        assert!(
+            msg.contains("Sequential::fit_on_with_callbacks"),
+            "{}: {msg}",
+            c.label
+        );
+        assert!(
+            !msg.contains("#4376"),
+            "{}: 暫定本体の理由と区別できない: {msg}",
+            c.label
+        );
+        // 位置の証明: リセット前・begin_fit 前・モード変更前に止まっている。
+        let best_after = match &cbs[0] {
+            Callback::EarlyStopping(es) => es.best_value(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            best_before, best_after,
+            "{}: EarlyStopping がリセットされた",
+            c.label
+        );
+        assert!(
+            !csv_path.exists(),
+            "{}: ロガーの begin_fit が走った",
+            c.label
+        );
+        assert_eq!(bits(&c.model), w_before, "{}: 重みが変わった", c.label);
+        assert!(
+            c.model.is_compiled(),
+            "{}: compiled が戻っていない",
+            c.label
+        );
+        assert_eq!(c.model.training(), training_before, "{}", c.label);
+    }
+    assert!(
+        stateful >= 10,
+        "EarlyStopping の状態を持てたケースが少ない: {stateful}"
+    );
+}
+
+#[test]
+fn zero_validation_split_and_lambda_and_drop_last_are_not_rejected() {
+    // 通る構成は E1 を抜けて暫定本体（#4376）の Unsupported に到達する。
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let mut m = compiled(mlp(), sgd(), Loss::Mse);
+    let w0 = bits(&m);
+    let cfg = FitConfig::new(2, 3).validation_split(0.0).drop_last(true);
+    let mut cbs = vec![Callback::Lambda(LambdaCallback::on_epoch_end(
+        |_, _| Ok(()),
+    ))];
+    let msg =
+        unsupported_msg(m.fit_on_with_callbacks(Device::Cpu, &x, &y, cfg, None, &mut cbs, &[]));
+    assert!(msg.contains("#4376"), "{msg}");
+    // CPU の fit へ委譲していない（重みが変わらない）。
+    assert_eq!(bits(&m), w0);
+    assert!(m.is_compiled());
+}
+
+#[test]
+fn supported_configs_pass_e1_for_all_stage1_variants() {
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    for opt in [
+        sgd(),
+        Optimizer::Adam(AdamConfig::default()),
+        Optimizer::AdamW(AdamWConfig::default()),
+    ] {
+        let mut m = compiled(mlp(), opt, Loss::Mse);
+        let msg = unsupported_msg(m.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 3)));
+        assert!(msg.contains("#4376"), "{msg}");
+    }
+    // CrossEntropy（i32 ラベル）と p = 0 の Dropout 系。
+    let labels = Tensor::new(vec![0i32, 1, 0, 1, 0, 1], &[6]).unwrap();
+    let m = Sequential::new()
+        .add_dropout(0.0)
+        .unwrap()
+        .add_linear(4, 2, 1)
+        .unwrap();
+    let mut m = compiled(m, sgd(), Loss::CrossEntropy);
+    let msg = unsupported_msg(m.fit_on(Device::Cpu, &x, &labels, FitConfig::new(1, 3)));
+    assert!(msg.contains("#4376"), "{msg}");
+}
+
+#[test]
+fn device_errors_are_backend_errors_identical_to_tape_for() {
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let mut m = compiled(mlp(), sgd(), Loss::Mse);
+    let w0 = bits(&m);
+    let mut cbs = vec![Callback::EarlyStopping(
+        EarlyStopping::new(3).monitor(Monitor::Loss),
+    )];
+    let expected = format!("{:?}", crate::tape_for(Device::Rocm(1)).unwrap_err());
+    let r = m.fit_on_with_callbacks(
+        Device::Rocm(1),
+        &x,
+        &y,
+        FitConfig::new(1, 3),
+        None,
+        &mut cbs,
+        &[],
+    );
+    match r {
+        Err(AutodiffError::Backend(e)) => assert_eq!(format!("{e:?}"), expected),
+        other => panic!("Backend(e) を期待: {other:?}"),
+    }
+    assert_eq!(bits(&m), w0);
+    assert!(m.is_compiled());
+}
+
+/// 既存の検証群のエラーが E1 より先に、既存入口（`fit_with_metrics`）と同じ variant・本文で返る。
+/// 土台のモデルは E1 で拒否される構成（SiLU・L1）にして、E1 が先に走れば `Unsupported` になる状態にする。
+fn assert_existing_error_wins(
+    label: &str,
+    build: impl Fn() -> Sequential,
+    config: FitConfig,
+    validation: bool,
+    cbs: impl Fn() -> Vec<Callback>,
+    metrics: &[Metrics],
+) {
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let xv = data(4, 4, 0.3);
+    let yv = data(4, 2, 0.4);
+    let val = validation.then_some((&xv, &yv));
+    let mut host_cbs = cbs();
+    let host = build()
+        .fit_with_metrics(&x, &y, config, val, &mut host_cbs, metrics)
+        .expect_err(label);
+    let mut dev_cbs = cbs();
+    let dev = build()
+        .fit_on_with_callbacks(Device::Cpu, &x, &y, config, val, &mut dev_cbs, metrics)
+        .expect_err(label);
+    assert!(
+        !matches!(dev, AutodiffError::Backend(_)),
+        "{label}: E1 が先に走った: {dev:?}"
+    );
+    let norm = |e: &AutodiffError, _m: &str| {
+        format!("{e:?}")
+            .replace("fit_with_metrics", "M")
+            .replace("fit_on_with_callbacks", "M")
+    };
+    assert_eq!(
+        norm(&host, "Sequential::fit_with_metrics"),
+        norm(&dev, "Sequential::fit_on_with_callbacks"),
+        "{label}"
+    );
+}
+
+#[derive(Debug)]
+struct ParamLayer {
+    w: Tensor<f32>,
+}
+
+impl crate::nn::Module for ParamLayer {
+    fn forward<'t>(
+        &self,
+        _tape: crate::TapeRef<'t>,
+        input: &crate::Var<'t>,
+    ) -> Result<crate::Var<'t>, AutodiffError> {
+        Ok(*input)
+    }
+    fn named_parameters(&self) -> Vec<(String, &Tensor<f32>)> {
+        vec![("w".to_string(), &self.w)]
+    }
+}
+
+#[test]
+fn existing_validation_errors_come_before_e1() {
+    let unsupported = || compiled(mlp().add_silu(), sgd(), Loss::L1);
+    let none = Vec::new;
+    // 未 compile。
+    assert_existing_error_wins(
+        "未 compile",
+        || mlp().add_silu(),
+        FitConfig::new(1, 3),
+        false,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "epochs == 0",
+        unsupported,
+        FitConfig::new(0, 3),
+        false,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "パラメータ持ち add_module",
+        || {
+            compiled(
+                mlp().add_silu().add_module(ParamLayer {
+                    w: Tensor::new(vec![0.0f32; 2], &[2]).unwrap(),
+                }),
+                sgd(),
+                Loss::L1,
+            )
+        },
+        FitConfig::new(1, 3),
+        false,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "batch_first=false の MHA",
+        || {
+            compiled(
+                Sequential::new()
+                    .add_multihead_attention_with_config(
+                        crate::compat::MultiheadAttentionConfig::new(4, 2).with_batch_first(false),
+                        1,
+                    )
+                    .unwrap(),
+                sgd(),
+                Loss::L1,
+            )
+        },
+        FitConfig::new(1, 3),
+        false,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "accumulate_steps == 0",
+        unsupported,
+        FitConfig::new(1, 3).accumulate_steps(0),
+        false,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "Ema の重複",
+        unsupported,
+        FitConfig::new(1, 3),
+        false,
+        || {
+            vec![
+                Callback::Ema(EmaCallback::new(0.9).unwrap()),
+                Callback::Ema(EmaCallback::new(0.9).unwrap()),
+            ]
+        },
+        &[],
+    );
+    assert_existing_error_wins(
+        "validation_split と明示 validation の併用",
+        unsupported,
+        FitConfig::new(1, 3).validation_split(0.25),
+        true,
+        none,
+        &[],
+    );
+    assert_existing_error_wins(
+        "Monitor::ValLoss で validation なし",
+        unsupported,
+        FitConfig::new(1, 3),
+        false,
+        || {
+            vec![Callback::EarlyStopping(
+                EarlyStopping::new(2).monitor(Monitor::ValLoss),
+            )]
+        },
+        &[],
+    );
+    assert_existing_error_wins(
+        "metrics 非空で validation なし",
+        unsupported,
+        FitConfig::new(1, 3),
+        false,
+        none,
+        &[Metrics::Accuracy],
+    );
+    assert_existing_error_wins(
+        "T = f32 で metrics",
+        unsupported,
+        FitConfig::new(1, 3),
+        true,
+        none,
+        &[Metrics::Accuracy],
+    );
+    assert_existing_error_wins(
+        "RmsProp と LrSchedule",
+        || {
+            compiled(
+                mlp().add_silu(),
+                Optimizer::RmsProp(RmsPropConfig::default()),
+                Loss::L1,
+            )
+        },
+        FitConfig::new(1, 3),
+        false,
+        || {
+            vec![Callback::LrSchedule(LrSchedule::per_epoch(
+                crate::optim::StepLr::new(0.1, 1, 0.5).unwrap(),
+            ))]
+        },
+        &[],
+    );
+}
+
+#[test]
+fn checks_after_e1_keep_existing_errors_and_unsupported_wins_for_bad_models() {
+    let x = data(6, 4, 0.1);
+    let y_short = data(5, 2, 0.2);
+    let y = data(6, 2, 0.2);
+    // E1 を通る構成: batch_size == 0・行数不一致は既存 `fit` と同じ InvalidArgument。
+    let host_bs = compiled(mlp(), sgd(), Loss::Mse)
+        .fit(&x, &y, FitConfig::new(1, 0))
+        .unwrap_err();
+    let dev_bs = compiled(mlp(), sgd(), Loss::Mse)
+        .fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 0))
+        .unwrap_err();
+    assert!(
+        matches!(dev_bs, AutodiffError::InvalidArgument(_)),
+        "{dev_bs:?}"
+    );
+    let norm = |e: &AutodiffError, m: &str| format!("{e:?}").replace(m, "Sequential::M");
+    assert_eq!(
+        norm(&host_bs, "Sequential::fit"),
+        norm(&dev_bs, "Sequential::fit_on")
+    );
+    let host_rows = compiled(mlp(), sgd(), Loss::Mse)
+        .fit(&x, &y_short, FitConfig::new(1, 3))
+        .unwrap_err();
+    let dev_rows = compiled(mlp(), sgd(), Loss::Mse)
+        .fit_on(Device::Cpu, &x, &y_short, FitConfig::new(1, 3))
+        .unwrap_err();
+    assert_eq!(
+        norm(&host_rows, "Sequential::fit"),
+        norm(&dev_rows, "Sequential::fit_on")
+    );
+    // 決定記録 §4 E1 は既存の検査を前倒ししない: 未対応モデルかつ batch_size == 0 は
+    // ローダー構築（E1 より後）に届く前に E1 の Unsupported になる。
+    let mut bad = compiled(mlp().add_silu(), sgd(), Loss::Mse);
+    let msg = unsupported_msg(bad.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 0)));
+    assert!(msg.contains("Silu"), "{msg}");
+}
+
+#[test]
+fn stub_body_reaches_after_begin_fit_and_does_not_delegate_to_cpu_fit() {
+    // 対応構成は begin_fit（ロガーのファイル作成）の後・暫定本体で止まる。重みは不変。
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let mut m = compiled(mlp(), sgd(), Loss::Mse);
+    let w0 = bits(&m);
+    let path = tmp_csv("stub", 9999);
+    let _ = std::fs::remove_file(&path);
+    let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
+    let msg = unsupported_msg(m.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(1, 3),
+        None,
+        &mut cbs,
+        &[],
+    ));
+    assert!(msg.contains("#4376"), "{msg}");
+    assert!(path.exists(), "begin_fit に到達していない");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(bits(&m), w0);
+}
+
+#[test]
+fn empty_model_with_existing_fit_is_observed_and_fit_on_rejects_it() {
+    // 事実の確認（決定記録 §17 の #4375 の節に記録する）: 空モデルは compile も既存 `fit` の検証群も
+    // 拒否しない。x と y が同形状なら重みのない MSE として学習が `Ok` で完了する。
+    let x = data(6, 2, 0.1);
+    let y = data(6, 2, 0.2);
+    let mut m = compiled(Sequential::new(), sgd(), Loss::Mse);
+    match m.fit(&x, &y, FitConfig::new(2, 3)) {
+        Ok(h) => assert_eq!(h.loss.len(), 2),
+        Err(e) => panic!("空モデルの既存 fit は Ok のはず: {e:?}"),
+    }
+    let mut m = compiled(Sequential::new(), sgd(), Loss::Mse);
+    let msg = unsupported_msg(m.fit_on(Device::Cpu, &x, &y, FitConfig::new(2, 3)));
+    assert!(msg.contains("空モデル"), "{msg}");
+}

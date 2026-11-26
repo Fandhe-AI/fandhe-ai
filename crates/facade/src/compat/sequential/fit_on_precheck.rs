@@ -1,0 +1,309 @@
+//! `Sequential::fit_on` 系の GPU 固有の静的事前検査（E1）のうち、モデル構造に関わる部分
+//! （イシュー #4375。`docs/compat-gpu-fit-entry-decision.md` §4 E1・§9 段階 1）。
+//!
+//! # 役割
+//! - 層の許可リスト判定: 段階 1 の表（Linear と ReLU・Sigmoid・Tanh・GELU）以外を
+//!   `BackendError::Unsupported` で拒否し、通る場合は Linear ごとの結線計画
+//!   （[`FitOnLayerPlan`]）を返す。`LayerSpec` を `_` 腕なしの網羅 match で分類するため、
+//!   新しい層を足すとここがコンパイルエラーになり、判定の更新が強制される（許可リスト方式。
+//!   `contains_resident_unsupported_layer` は拒否リスト方式で素通りがあるため、多層防御の
+//!   併用にとどめる）。
+//! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` と同じ条件を store なしで判定する。
+//! - デバイス能力（`MemoryOps`）の判定。
+//!
+//! # 呼び出し元
+//! `compat/training.rs` の `fit_with_callbacks_named_path_to`（E1 の差し込み位置）だけ。
+//! store の生成・転送・モデルとロガーへの副作用は一切ない（副作用なしの純関数）。
+//! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
+
+use super::*;
+use fandhe_ai_tensor_core::BackendOps;
+
+/// 結線計画の 1 要素（Linear 1 層と、その直後の活性化 1 つ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compat) struct FitOnLinearStep {
+    /// `inner.layers()` 上の Linear 層の添字。
+    pub(in crate::compat) layer_index: usize,
+    /// bias を持つか（leaves の消費数が変わる）。
+    pub(in crate::compat) has_bias: bool,
+    /// 直後の活性化（無ければ `Activation::None`）。
+    pub(in crate::compat) activation: Activation,
+}
+
+/// E1 を通ったモデルの結線計画（p = 0 の Dropout 系は恒等写像として列から外してある）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::compat) struct FitOnLayerPlan {
+    pub(in crate::compat) steps: Vec<FitOnLinearStep>,
+}
+
+impl FitOnLayerPlan {
+    /// 理由文・ログ用の 1 行要約（層添字・bias・活性化）。
+    pub(in crate::compat) fn summary(&self) -> String {
+        self.steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}:{:?}",
+                    s.layer_index,
+                    if s.has_bias { "bias" } else { "nobias" },
+                    s.activation
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn unsupported(msg: String) -> BackendError {
+    BackendError::Unsupported(msg)
+}
+
+/// `LayerSpec` の Debug 表記から種別名（バリアント名）だけを取り出す。
+fn spec_kind(spec: &LayerSpec) -> String {
+    format!("{spec:?}")
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// 層 1 つの分類結果。
+enum Class {
+    Linear,
+    Act(Activation),
+    /// p = 0 の Dropout 系（恒等写像として列から外す）。
+    Identity,
+}
+
+/// `BackendOps` が `MemoryOps` を持つか（常駐 store の前提）。CPU・CUDA・Metal は `Some`、
+/// ROCm は `None`（決定記録 §4 E1 のデバイス能力）。
+pub(in crate::compat) fn check_memory_ops(
+    ops: &dyn BackendOps,
+    ctx: &str,
+) -> Result<(), BackendError> {
+    if ops.memory_ops().is_none() {
+        return Err(unsupported(format!(
+            "{ctx}: このデバイスのバックエンドは MemoryOps を持たないため GPU の学習ループ\
+             （常駐 store）を構築できない（暗黙の CPU フォールバックはしない）"
+        )));
+    }
+    Ok(())
+}
+
+impl Sequential {
+    /// E1 の層判定。許可する構成だけ [`FitOnLayerPlan`] を返し、それ以外は `Unsupported`。
+    pub(in crate::compat) fn fit_on_layer_plan(
+        &self,
+        ctx: &str,
+    ) -> Result<FitOnLayerPlan, BackendError> {
+        let layers = self.inner.layers();
+        if self.specs.len() != layers.len() {
+            return Err(unsupported(format!(
+                "{ctx}: 層の構成記録（{}）と層数（{}）が一致しない（fail-closed）",
+                self.specs.len(),
+                layers.len()
+            )));
+        }
+        let reject = |i: usize, spec: &LayerSpec, why: &str| {
+            unsupported(format!(
+                "{ctx}: 層 {i}（{}）は {why}（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 \
+                 段階 1 の対象外）",
+                spec_kind(spec)
+            ))
+        };
+        let dropout = |i: usize, spec: &LayerSpec, p: f32| {
+            if p == 0.0 {
+                Ok(Class::Identity)
+            } else {
+                Err(reject(
+                    i,
+                    spec,
+                    "学習中に p > 0 のため GPU の学習ループでは未対応",
+                ))
+            }
+        };
+
+        // 1) 層ごとの分類（網羅 match。`_` 腕を使わない）。
+        let mut kept: Vec<(usize, Class)> = Vec::new();
+        for (i, spec) in self.specs.iter().enumerate() {
+            let layer = &layers[i];
+            let class = match spec {
+                LayerSpec::Linear { .. } => {
+                    // 多層防御: spec と実体の食い違い・再パラメータ化は拒否する。
+                    match layer.as_linear() {
+                        Some(l) if !l.is_parametrized() => Class::Linear,
+                        _ => {
+                            return Err(reject(
+                                i,
+                                spec,
+                                "実体が Linear でない、または再パラメータ化されているため未対応",
+                            ));
+                        }
+                    }
+                }
+                LayerSpec::Relu if layer.as_relu() => Class::Act(Activation::Relu),
+                LayerSpec::Sigmoid if layer.as_sigmoid() => Class::Act(Activation::Sigmoid),
+                // Tanh は trait に判別子がないため spec だけで判別する。
+                LayerSpec::Tanh => Class::Act(Activation::Tanh),
+                // `as_gelu()` は誤差関数版だけ true（`GeluTanh` を GELU に写さない。#4372）。
+                LayerSpec::Gelu if layer.as_gelu() => Class::Act(Activation::Gelu),
+                LayerSpec::Relu | LayerSpec::Sigmoid | LayerSpec::Gelu => {
+                    return Err(reject(i, spec, "構成記録と実体が食い違うため未対応"));
+                }
+                LayerSpec::Dropout { p }
+                | LayerSpec::Dropout2d { p }
+                | LayerSpec::AlphaDropout { p } => dropout(i, spec, *p)?,
+                LayerSpec::Silu
+                | LayerSpec::Hardswish
+                | LayerSpec::GeluTanh
+                | LayerSpec::LeakyRelu { .. }
+                | LayerSpec::Elu { .. }
+                | LayerSpec::Softmax { .. }
+                | LayerSpec::LogSoftmax { .. }
+                | LayerSpec::Softplus { .. }
+                | LayerSpec::Flatten { .. }
+                | LayerSpec::Conv2d { .. }
+                | LayerSpec::Conv3d { .. }
+                | LayerSpec::ConvTranspose2d { .. }
+                | LayerSpec::ConvTranspose3d { .. }
+                | LayerSpec::Conv1d { .. }
+                | LayerSpec::ConvTranspose1d { .. }
+                | LayerSpec::Unflatten { .. }
+                | LayerSpec::Permute { .. }
+                | LayerSpec::Transpose { .. }
+                | LayerSpec::LayerNorm { .. }
+                | LayerSpec::RmsNorm { .. }
+                | LayerSpec::BatchNorm1d { .. }
+                | LayerSpec::BatchNorm2d { .. }
+                | LayerSpec::BatchNorm3d { .. }
+                | LayerSpec::Embedding { .. }
+                | LayerSpec::Mish
+                | LayerSpec::Selu
+                | LayerSpec::Softsign
+                | LayerSpec::Hardsigmoid
+                | LayerSpec::LogSigmoid
+                | LayerSpec::Tanhshrink
+                | LayerSpec::Celu { .. }
+                | LayerSpec::Hardshrink { .. }
+                | LayerSpec::Softshrink { .. }
+                | LayerSpec::Softmin { .. }
+                | LayerSpec::Threshold { .. }
+                | LayerSpec::RRelu { .. }
+                | LayerSpec::Hardtanh { .. }
+                | LayerSpec::Relu6
+                | LayerSpec::Glu { .. }
+                | LayerSpec::PRelu { .. }
+                | LayerSpec::EmbeddingBag { .. }
+                | LayerSpec::MultiheadAttention { .. }
+                | LayerSpec::MultiheadAttentionConfig { .. }
+                | LayerSpec::TransformerEncoder { .. }
+                | LayerSpec::TransformerDecoderLayer { .. }
+                | LayerSpec::Transformer { .. }
+                | LayerSpec::MaxPool2d { .. }
+                | LayerSpec::MaxPool1d { .. }
+                | LayerSpec::MaxPool3d { .. }
+                | LayerSpec::AvgPool3d { .. }
+                | LayerSpec::AvgPool2d { .. }
+                | LayerSpec::AvgPool1d { .. }
+                | LayerSpec::AdaptiveAvgPool2d { .. }
+                | LayerSpec::AdaptiveAvgPool1d { .. }
+                | LayerSpec::AdaptiveMaxPool2d { .. }
+                | LayerSpec::AdaptiveMaxPool1d { .. }
+                | LayerSpec::AdaptiveAvgPool3d { .. }
+                | LayerSpec::AdaptiveMaxPool3d { .. }
+                | LayerSpec::FractionalMaxPool2d { .. }
+                | LayerSpec::FractionalMaxPool3d { .. }
+                | LayerSpec::GlobalPool { .. }
+                | LayerSpec::Mean { .. }
+                | LayerSpec::Upsample { .. }
+                | LayerSpec::UpsampleScaleFactor { .. }
+                | LayerSpec::ZeroPad2d { .. }
+                | LayerSpec::Identity
+                | LayerSpec::GroupNorm { .. }
+                | LayerSpec::InstanceNorm { .. }
+                | LayerSpec::LpPool1d { .. }
+                | LayerSpec::LpPool2d { .. }
+                | LayerSpec::LpPool3d { .. }
+                | LayerSpec::ChannelShuffle { .. }
+                | LayerSpec::PixelShuffle { .. }
+                | LayerSpec::PixelUnshuffle { .. }
+                | LayerSpec::Unfold { .. }
+                | LayerSpec::Fold { .. }
+                | LayerSpec::LocalResponseNorm { .. }
+                | LayerSpec::Reparam { .. }
+                | LayerSpec::Unsupported { .. } => {
+                    return Err(reject(i, spec, "GPU の学習ループでは未対応"));
+                }
+            };
+            kept.push((i, class));
+        }
+
+        // 2) 多層防御: 拒否リスト方式の既存判定にも掛ける。
+        if self.contains_resident_unsupported_layer() {
+            return Err(unsupported(format!(
+                "{ctx}: 常駐経路が対応しない層を含む（決定記録 §9 段階 1 の対象外）"
+            )));
+        }
+
+        // 3) 構造の検査（p = 0 の Dropout 系を外した列）。
+        let mut steps: Vec<FitOnLinearStep> = Vec::new();
+        let mut iter = kept
+            .iter()
+            .filter(|(_, c)| !matches!(c, Class::Identity))
+            .peekable();
+        if iter.peek().is_none() {
+            return Err(unsupported(format!(
+                "{ctx}: 学習対象の層がない空モデルは GPU の学習ループでは未対応"
+            )));
+        }
+        while let Some((i, class)) = iter.next() {
+            match class {
+                Class::Linear => {
+                    let has_bias = layers[*i].as_linear().is_some_and(|l| l.bias().is_some());
+                    let activation = match iter.peek() {
+                        Some((_, Class::Act(a))) => {
+                            let a = *a;
+                            iter.next();
+                            a
+                        }
+                        _ => Activation::None,
+                    };
+                    steps.push(FitOnLinearStep {
+                        layer_index: *i,
+                        has_bias,
+                        activation,
+                    });
+                }
+                Class::Act(_) => {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭または連続する活性化は \
+                         GPU の学習ループでは未対応。決定記録 §9 段階 1）"
+                    )));
+                }
+                Class::Identity => {}
+            }
+        }
+        Ok(FitOnLayerPlan { steps })
+    }
+
+    /// 検証データの eval 経路（`predict_device_chain`）が使えるかを store なしで判定する。
+    /// 条件は `build_device_chain_steps` と同じ（層が空でなく、各層が Linear で、直後の ReLU だけ
+    /// 融合できる）。#4377 が eval チェーンを広げるときにこの判定も一緒に広げる（決定記録 §17 項目 4）。
+    pub(in crate::compat) fn predict_chain_layout_is_buildable(&self) -> bool {
+        let layers = self.inner.layers();
+        if layers.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        while i < layers.len() {
+            if layers[i].as_linear().is_none_or(|l| l.is_parametrized()) {
+                return false;
+            }
+            i += if layers.get(i + 1).is_some_and(|n| n.as_relu()) {
+                2
+            } else {
+                1
+            };
+        }
+        true
+    }
+}

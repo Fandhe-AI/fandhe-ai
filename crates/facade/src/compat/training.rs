@@ -77,6 +77,17 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
+use super::sequential::fit_on_precheck::{FitOnLayerPlan, check_memory_ops};
+use fandhe_ai_tensor_core::{BackendError, Device};
+
+/// `fit` 系の共有本体 `fit_with_callbacks_named_path_to` が走る経路（非公開）。
+/// 既存の 6 入口は `Host`（CPU の Tape 経路）、`fit_on` 系は `Device`（GPU 固有の静的事前検査 E1 を
+/// 検証群の直後に差し込む。イシュー #4375）。
+#[derive(Debug, Clone, Copy)]
+enum FitPath {
+    Host,
+    Device(Device),
+}
 
 /// `compile_with_amp()` の低精度 forward dtype 指定（イシュー #1961・
 /// 親 #1958。`docs/autodiff-low-precision-linear-design.md` §7「facade
@@ -605,6 +616,10 @@ impl Default for FitConfig {
 
 #[cfg(test)]
 mod fit_verbose_tests;
+
+// イシュー #4375: `fit_on` 系の公開入口を通すテスト。
+#[cfg(test)]
+mod fit_on_tests_4375;
 
 #[cfg(test)]
 mod fit_config_default_tests {
@@ -3421,6 +3436,285 @@ impl Sequential {
         )
     }
 
+    /// GPU（または CPU）の常駐 store 上で学習する `fit` の専用入口
+    /// （イシュー #4375。決定記録 `docs/compat-gpu-fit-entry-decision.md` §4。案 B）。
+    ///
+    /// [`Self::fit`] と同じ引数に `device` を足した形で、検証データ・callbacks・metrics なしの
+    /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。`Device::Cpu` も受け付けるが、CPU の
+    /// [`Self::fit`] へは委譲しない（常駐 store の経路を CPU で動かす）。事前に
+    /// [`Self::compile`] を呼ぶこと。
+    ///
+    /// # 現在の状態（段階的導入）
+    ///
+    /// 本入口は公開形と静的事前検査（E1）まで。学習ループ本体は #4376 で入るため、段階 1 の
+    /// 構成でも現時点では `Unsupported` を返す（暗黙に CPU の [`Self::fit`] へ落とさない）。
+    ///
+    /// # Errors
+    ///
+    /// - 既存の [`Self::fit_with_callbacks`] が返す引数・組合せの検査（未 compile・`epochs == 0`・
+    ///   `accumulate_steps == 0` 等）は、同じ位置で同じ型・同じ variant を返す（E1 より先）。
+    /// - GPU 固有の未対応（段階 1 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
+    ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・AMP・param groups・`accumulate_steps > 1`・
+    ///   `Callback::Ema`／`Callback::Swa`・`validation_split`・空モデル・学習中に p > 0 の
+    ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
+    ///   p = 0 の Dropout 系は恒等写像として通る。
+    /// - デバイスの不在・範囲外の ordinal は `AutodiffError::Backend(e)`（`e` は
+    ///   [`tape_for`](crate::tape_for) が返すものと同じ）。
+    /// - `batch_size == 0`・x と y の行数不一致は E1 の後に既存と同じ `InvalidArgument`
+    ///   （未対応モデルではその前に `Unsupported`）。
+    ///
+    /// # `ModelCheckpoint` の注記
+    ///
+    /// `Err` のとき、`ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい
+    /// 重みを含みうる。分けたい場合は呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fandhe_ai::compat::{FitConfig, Loss, Optimizer, Sequential};
+    /// use fandhe_ai::optim::SgdConfig;
+    /// use fandhe_ai::{AutodiffError, BackendError, Device, Tensor};
+    ///
+    /// // 段階 1 の対象外の層（SiLU）は静的事前検査で型付きエラーになる。
+    /// let mut model = Sequential::new()
+    ///     .add_linear(2, 2, 1)
+    ///     .unwrap()
+    ///     .add_silu();
+    /// model
+    ///     .compile(Optimizer::Sgd(SgdConfig::new(0.1)), Loss::Mse)
+    ///     .unwrap();
+    /// let x = Tensor::new(vec![0.0f32; 8], &[4, 2]).unwrap();
+    /// let y = Tensor::new(vec![0.0f32; 8], &[4, 2]).unwrap();
+    /// let r = model.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 2));
+    /// assert!(matches!(
+    ///     r,
+    ///     Err(AutodiffError::Backend(BackendError::Unsupported(_)))
+    /// ));
+    /// ```
+    pub fn fit_on<T: FitTarget>(
+        &mut self,
+        device: Device,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+    ) -> Result<History, AutodiffError> {
+        self.fit_with_callbacks_named_path_to(
+            "fit_on",
+            x,
+            y,
+            config,
+            &FitWeights::default(),
+            None,
+            &mut [],
+            &[],
+            None,
+            None,
+            FitPath::Device(device),
+            &mut StderrLineWriter,
+        )
+    }
+
+    /// [`Self::fit_on`] に検証データ・callbacks・metrics を足した入口
+    /// （[`Self::fit_with_metrics`] の GPU 版。イシュー #4375。決定記録 §4）。
+    ///
+    /// 引数・組合せの検査は [`Self::fit_with_metrics`] と共有し、E1（GPU 固有の静的事前検査）は
+    /// その直後・`EarlyStopping` のリセットより前に走る。拒否一覧・エラーの型・
+    /// `ModelCheckpoint` の注記は [`Self::fit_on`] と同じ。`Callback::Lambda` と
+    /// [`FitConfig::drop_last`] は拒否しない。検証データを指定した場合は、検証の評価経路
+    /// （現状は Linear と直後の ReLU だけ）が使えない構成を E1 で拒否する。
+    ///
+    /// 学習ループ本体は #4376・callbacks／evaluate／predict は #4377 で入るため、現時点では
+    /// 段階 1 の構成でも `Unsupported` を返す。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fandhe_ai::compat::{FitConfig, Loss, Optimizer, Sequential};
+    /// use fandhe_ai::optim::SgdConfig;
+    /// use fandhe_ai::{AutodiffError, BackendError, Device, Tensor};
+    ///
+    /// let mut model = Sequential::new()
+    ///     .add_linear(2, 2, 1)
+    ///     .unwrap()
+    ///     .add_silu();
+    /// model
+    ///     .compile(Optimizer::Sgd(SgdConfig::new(0.1)), Loss::Mse)
+    ///     .unwrap();
+    /// let x = Tensor::new(vec![0.0f32; 8], &[4, 2]).unwrap();
+    /// let y = Tensor::new(vec![0.0f32; 8], &[4, 2]).unwrap();
+    /// let r = model.fit_on_with_callbacks(
+    ///     Device::Cpu,
+    ///     &x,
+    ///     &y,
+    ///     FitConfig::new(1, 2),
+    ///     None,
+    ///     &mut [],
+    ///     &[],
+    /// );
+    /// assert!(matches!(
+    ///     r,
+    ///     Err(AutodiffError::Backend(BackendError::Unsupported(_)))
+    /// ));
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_on_with_callbacks<T: FitTarget>(
+        &mut self,
+        device: Device,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        validation: Option<(&Tensor<f32>, &Tensor<T>)>,
+        callbacks: &mut [Callback],
+        metrics: &[Metrics],
+    ) -> Result<History, AutodiffError> {
+        self.fit_with_callbacks_named_path_to(
+            "fit_on_with_callbacks",
+            x,
+            y,
+            config,
+            &FitWeights::default(),
+            validation,
+            callbacks,
+            metrics,
+            None,
+            None,
+            FitPath::Device(device),
+            &mut StderrLineWriter,
+        )
+    }
+
+    /// GPU 固有の静的事前検査（E1。決定記録 §4）。副作用なし（store 生成・転送・モデル／
+    /// ロガーへの書き込みをしない）。順序は決定記録の列挙順: デバイス → 能力 → モデル →
+    /// 損失 → optimizer → 組合せ → eval 経路。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fit_on_precheck(
+        &self,
+        device: Device,
+        method: &'static str,
+        config: &FitConfig,
+        compiled: &Compiled,
+        callbacks: &[Callback],
+        has_validation: bool,
+        has_split: bool,
+    ) -> Result<FitOnLayerPlan, AutodiffError> {
+        let ctx = format!("Sequential::{method}");
+        let bk = AutodiffError::Backend;
+        let unsup = |msg: String| AutodiffError::Backend(BackendError::Unsupported(msg));
+        // 1) デバイスの解決（不在・範囲外 ordinal は tape_for と同じ BackendError）。
+        let ops = crate::resolve_ops(device).map_err(bk)?;
+        // 2) デバイス能力（MemoryOps）。
+        check_memory_ops(&*ops, &ctx).map_err(bk)?;
+        // 3) モデル（層の許可リスト）。
+        let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
+        // 4) 損失。
+        match compiled.loss {
+            Loss::Mse | Loss::CrossEntropy => {}
+            Loss::L1
+            | Loss::Bce
+            | Loss::BceWithLogits
+            | Loss::Nll
+            | Loss::KlDiv
+            | Loss::Huber
+            | Loss::SmoothL1 => {
+                return Err(unsup(format!(
+                    "{ctx}: 損失 {:?} は GPU の学習ループでは未対応（Mse・CrossEntropy のみ）",
+                    compiled.loss
+                )));
+            }
+        }
+        // 5) optimizer。
+        match &compiled.optimizer {
+            OptimizerState::Sgd(_) | OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {}
+            OptimizerState::RmsProp(_)
+            | OptimizerState::Adagrad(_)
+            | OptimizerState::Lamb(_)
+            | OptimizerState::Lbfgs(_)
+            | OptimizerState::Adadelta(_)
+            | OptimizerState::Adamax(_)
+            | OptimizerState::NAdam(_)
+            | OptimizerState::RAdam(_) => {
+                return Err(unsup(format!(
+                    "{ctx}: optimizer {:?} は GPU の学習ループでは未対応（Sgd・Adam・AdamW のみ）",
+                    compiled.optimizer
+                )));
+            }
+        }
+        // 6) 組合せ。
+        if compiled.amp.is_some() {
+            return Err(unsup(format!(
+                "{ctx}: AMP（compile_with_amp）は GPU の学習ループでは未対応"
+            )));
+        }
+        if !compiled.param_groups.is_empty() {
+            return Err(unsup(format!(
+                "{ctx}: param groups は GPU の学習ループでは未対応"
+            )));
+        }
+        if config.accumulate_steps > 1 {
+            return Err(unsup(format!(
+                "{ctx}: accumulate_steps > 1（勾配累積）は GPU の学習ループでは未対応"
+            )));
+        }
+        for cb in callbacks {
+            match cb {
+                Callback::Ema(_) => {
+                    return Err(unsup(format!(
+                        "{ctx}: Callback::Ema は GPU の学習ループでは未対応"
+                    )));
+                }
+                Callback::Swa(_) => {
+                    return Err(unsup(format!(
+                        "{ctx}: Callback::Swa は GPU の学習ループでは未対応"
+                    )));
+                }
+                Callback::EarlyStopping(_)
+                | Callback::ModelCheckpoint(_)
+                | Callback::LrSchedule(_)
+                | Callback::CsvLogger(_)
+                | Callback::JsonLogger(_)
+                | Callback::Lambda(_) => {}
+            }
+        }
+        if has_split {
+            return Err(unsup(format!(
+                "{ctx}: validation_split は GPU の学習ループでは未対応（#4420 で解除予定）"
+            )));
+        }
+        // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
+        if has_validation && !self.predict_chain_layout_is_buildable() {
+            return Err(unsup(format!(
+                "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの                  構成では GPU で評価できない。#4377 で拡張予定）"
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// `fit_on` 系の本体（イシュー #4375 の範囲）。`run_fit` と同じローダー構築で
+    /// `batch_size == 0`・行数不一致を既存と同じエラーにし、その後は #4376 までの暫定として
+    /// fail-closed の `Unsupported` を返す（CPU の `run_fit` へは委譲しない）。
+    fn run_fit_on<T: FitTarget>(
+        method: &'static str,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        plan: &FitOnLayerPlan,
+    ) -> Result<History, AutodiffError> {
+        let to_invalid_arg = |e: fandhe_ai_tensor_core::data::DataError| {
+            AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
+        };
+        let x_dataset = TensorDataset::new(x.clone()).map_err(to_invalid_arg)?;
+        let y_dataset = TensorDataset::new(y.clone()).map_err(to_invalid_arg)?;
+        let loader_config = DataLoaderConfig::new(config.batch_size)
+            .shuffle(config.shuffle)
+            .drop_last(config.drop_last);
+        let _loader =
+            DataLoader::new((x_dataset, y_dataset), loader_config).map_err(to_invalid_arg)?;
+        Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+            "Sequential::{method}: GPU の学習ループは未実装（#4376。結線計画 {}）",
+            plan.summary()
+        ))))
+    }
+
     /// `method`（呼び出し元の公開メソッド名。[`Self::fit`]／
     /// [`Self::fit_with_callbacks`]／[`Self::fit_with_metrics`] の
     /// いずれか）を渡し、エラーメッセージが実際に呼ばれた公開メソッド
@@ -3462,8 +3756,10 @@ impl Sequential {
         )
     }
 
-    /// [`Self::fit_with_callbacks_named`] の本体。`progress` は
-    /// [`Verbosity::Epoch`] のときだけ書かれる進捗行の出力先（イシュー #4408）。
+    /// [`Self::fit_with_callbacks_named_path_to`] を [`FitPath::Host`]（既存の CPU Tape 経路）で呼ぶ
+    /// 薄い入口。`progress` は [`Verbosity::Epoch`] のときだけ書かれる進捗行の出力先
+    /// （イシュー #4408。テストが `Vec<u8>` へ差し替える）。既存 6 入口の演算列・エラー・
+    /// 順序は経路引数の追加前後で変わらない。
     #[allow(clippy::too_many_arguments)]
     fn fit_with_callbacks_named_to<T: FitTarget>(
         &mut self,
@@ -3477,6 +3773,44 @@ impl Sequential {
         metrics: &[Metrics],
         custom_step: Option<&mut CustomStepHook<'_, T>>,
         prefetch: Option<PrefetchConfig>,
+        progress: &mut dyn Write,
+    ) -> Result<History, AutodiffError> {
+        self.fit_with_callbacks_named_path_to(
+            method,
+            x,
+            y,
+            config,
+            weights,
+            validation,
+            callbacks,
+            metrics,
+            custom_step,
+            prefetch,
+            FitPath::Host,
+            progress,
+        )
+    }
+
+    /// [`Self::fit_with_callbacks_named`] の本体。`path` が [`FitPath::Device`] のときだけ、
+    /// 引数・組合せの検証群の後・`EarlyStopping` のリセットの前に GPU 固有の静的事前検査
+    /// （E1。`docs/compat-gpu-fit-entry-decision.md` §4）を差し込む。検証群を 1 つの関数で
+    /// 共有することで、既存の検査が E1 より先に同じエラーを返す順序を構造で保つ
+    /// （イシュー #4375）。`progress` は [`Verbosity::Epoch`] のときだけ書かれる進捗行の
+    /// 出力先（イシュー #4408）。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_with_callbacks_named_path_to<T: FitTarget>(
+        &mut self,
+        method: &'static str,
+        x: &Tensor<f32>,
+        y: &Tensor<T>,
+        config: FitConfig,
+        weights: &FitWeights<'_>,
+        validation: Option<(&Tensor<f32>, &Tensor<T>)>,
+        callbacks: &mut [Callback],
+        metrics: &[Metrics],
+        custom_step: Option<&mut CustomStepHook<'_, T>>,
+        prefetch: Option<PrefetchConfig>,
+        path: FitPath,
         progress: &mut dyn Write,
     ) -> Result<History, AutodiffError> {
         // (1) 未 compile 検査・compiled の一時取り出し（借用衝突回避。
@@ -3826,6 +4160,30 @@ impl Sequential {
             return Err(e);
         }
 
+        // (2.4) GPU 固有の静的事前検査（E1。イシュー #4375・決定記録 §4）。位置は既存の検証群の
+        // 直後・`EarlyStopping` のリセット／ロガー／EMA／SWA の `begin_fit` より前（モード変更前）。
+        // 失敗時は既存の早期 return と同じく `compiled` を書き戻すだけでよい。
+        let device_plan = match path {
+            FitPath::Host => None,
+            FitPath::Device(device) => {
+                match self.fit_on_precheck(
+                    device,
+                    method,
+                    &config,
+                    &compiled,
+                    callbacks,
+                    validation.is_some(),
+                    split_at.is_some(),
+                ) {
+                    Ok(plan) => Some(plan),
+                    Err(e) => {
+                        self.compiled = Some(compiled);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
         // (2.5) EarlyStopping はこの fit 呼び出しの開始時に必ずリセット
         // する（本メソッド doc「fit 呼び出しをまたぐ状態の扱い」節）。
         for cb in callbacks.iter_mut() {
@@ -3888,20 +4246,23 @@ impl Sequential {
         let prev_training = self.training();
         self.set_training(true);
 
-        let result = self.run_fit(
-            method,
-            &mut compiled,
-            x,
-            y,
-            config,
-            weights,
-            validation,
-            callbacks,
-            metrics,
-            custom_step,
-            prefetch,
-            progress,
-        );
+        let result = match device_plan {
+            None => self.run_fit(
+                method,
+                &mut compiled,
+                x,
+                y,
+                config,
+                weights,
+                validation,
+                callbacks,
+                metrics,
+                custom_step,
+                prefetch,
+                progress,
+            ),
+            Some(plan) => Self::run_fit_on(method, x, y, config, &plan),
+        };
 
         // SWA: `Err` 終了時は begin_fit で戻した生の重みから平均化重みへ復帰する（イシュー #3058）。
         if result.is_err() {
