@@ -20069,7 +20069,7 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
 /// テストも参照するため `mention` の対象にしない）。
 fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
     const MODULE: &str = "resident_train_chain";
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 9] = [
         "ResidentChainOptimizer",
         "evaluate_device_chain_loss",
         "train_step_device_chain_with_optimizer",
@@ -20077,6 +20077,7 @@ fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<Strin
         "export_adam_state",
         "import_adam_state",
         "read_train_chain_grads",
+        "snapshot_params_to_host",
         "sync_params_and_optimizer_state_to_host",
     ];
     let mut out = Vec::new();
@@ -20129,13 +20130,14 @@ fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
 /// [`reexports_autodiff_optim_parent`] の契約に限る。
 #[test]
 fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
-    const FNS: [&str; 7] = [
+    const FNS: [&str; 8] = [
         "evaluate_device_chain_loss",
         "train_step_device_chain_with_optimizer",
         "validate_train_step_device_chain_with_optimizer",
         "export_adam_state",
         "import_adam_state",
         "read_train_chain_grads",
+        "snapshot_params_to_host",
         "sync_params_and_optimizer_state_to_host",
     ];
     let crates_dir = workspace_crates_dir();
@@ -20216,6 +20218,10 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     assert!(
         has_cfg_test_mod_decl(&training_src, "fit_on_loop_tests_4376"),
         "training.rs の `mod fit_on_loop_tests_4376;` は #[cfg(test)] 直後でなければならない"
+    );
+    assert!(
+        has_cfg_test_mod_decl(&training_src, "fit_on_callbacks_tests_4377"),
+        "training.rs の `mod fit_on_callbacks_tests_4377;` は #[cfg(test)] 直後でなければならない"
     );
     assert!(has_cfg_test_mod_decl("#[cfg(test)]\n// c\nmod m;\n", "m"));
     assert!(!has_cfg_test_mod_decl("mod m;\n", "m"));

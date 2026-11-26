@@ -37,20 +37,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // ---------------------------------------------------------------- 計数つきバックエンド
 
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     h2d: AtomicUsize,
     d2h: AtomicUsize,
     waits: AtomicUsize,
+    /// #4377 の注入: params だけの `download_many`（1 本・rank 1 のテンソル = 連結 params バッファ。
+    /// スナップショットと SGD の終了時の書き戻し）の通算回数。
+    pub(super) params_downloads: AtomicUsize,
+    /// #4377 の注入: `params_downloads` が通算でこの値（1 始まり。0 は無効）になった呼び出しを、
+    /// **計数した後に**失敗させる（失敗した試行も D2H・待ちに計上する。§12 の c_e）。
+    pub(super) fail_params_download_at: AtomicUsize,
+    /// #4377 の注入: `params_downloads` が通算でこの値になった呼び出しを **`Ok` で返しつつ**、ストアの
+    /// 失敗トークン（遅れて表面化する GPU 仕事の失敗）を立てる（0 は無効。`token_probe` が必要）。
+    pub(super) set_token_at_params_download: AtomicUsize,
+    /// 学習中の tracked 演算（`mse_loss_device_into_tracked`）が受け取ったストアの失敗トークンの複製。
+    pub(super) token_probe: Mutex<Option<DispatchFailureCell>>,
     /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用。PR #4470）。
-    many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
+    pub(super) many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
     /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
     /// 本番経路は logits をホストへ転送しない。ここでの読み出しは `inner` の非計数の `download` で行い、
     /// 転送・待ちの計数には入れない（両経路の logits を §10 (iii) の前提検査へ使うためだけの記録）。
-    probe_logits: Mutex<Vec<Tensor<f32>>>,
+    pub(super) probe_logits: Mutex<Vec<Tensor<f32>>>,
 }
 
 impl Counts {
-    fn snap(&self) -> (usize, usize, usize) {
+    pub(super) fn snap(&self) -> (usize, usize, usize) {
         (
             self.h2d.load(Ordering::SeqCst),
             self.d2h.load(Ordering::SeqCst),
@@ -98,6 +109,22 @@ impl MemoryOps for CountMem {
             .collect::<Result<_, _>>()?;
         if let Ok(mut g) = self.c.many_shapes.lock() {
             g.push(out.iter().map(|t| t.shape().to_vec()).collect());
+        }
+        if out.len() == 1 && out[0].shape().len() == 1 {
+            let n = self.c.params_downloads.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.c.fail_params_download_at.load(Ordering::SeqCst) {
+                return Err(BackendError::InvalidArgument(
+                    "test: params download failed".to_string(),
+                ));
+            }
+            if n == self.c.set_token_at_params_download.load(Ordering::SeqCst)
+                && let Ok(g) = self.c.token_probe.lock()
+                && let Some(t) = g.as_ref()
+            {
+                t.set(BackendError::InvalidArgument(
+                    "test: deferred dispatch failure".to_string(),
+                ));
+            }
         }
         Ok(out)
     }
@@ -223,6 +250,9 @@ impl BackendOps for CountOps {
         out: &mut DeviceBuffer<f32>,
         token: &DispatchFailureCell,
     ) -> Result<(), BackendError> {
+        if let Ok(mut g) = self.c.token_probe.lock() {
+            *g = Some(token.clone());
+        }
         self.inner
             .mse_loss_device_into_tracked(pred, target, reduction, out, token)
     }
@@ -413,7 +443,7 @@ thread_local! {
     static FORCE_UNSUPPORTED: RefCell<bool> = const { RefCell::new(false) };
 }
 
-fn recording_runner<'a, 't>(
+pub(super) fn recording_runner<'a, 't>(
     store: &mut DeviceParamStore,
     tape: &'t fandhe_ai_autodiff::Tape,
     x: &ResidentInput,
@@ -441,12 +471,12 @@ fn recording_runner<'a, 't>(
 }
 
 /// 計数つき CPU を注入するガード。`Drop` で上書きを外す。
-struct Inject {
-    counts: Arc<Counts>,
+pub(super) struct Inject {
+    pub(super) counts: Arc<Counts>,
 }
 
 impl Inject {
-    fn new(runner: FitOnChainRunner) -> Self {
+    pub(super) fn new(runner: FitOnChainRunner) -> Self {
         let counts = Arc::new(Counts::default());
         let c2 = Arc::clone(&counts);
         CHAIN_COUNTS.with(|c| *c.borrow_mut() = Some(Arc::clone(&counts)));
@@ -476,19 +506,19 @@ impl Drop for Inject {
 
 // ---------------------------------------------------------------- フィクスチャ
 
-fn data(rows: usize, cols: usize, salt: f32) -> Tensor<f32> {
+pub(super) fn data(rows: usize, cols: usize, salt: f32) -> Tensor<f32> {
     let v = (0..rows * cols)
         .map(|k| ((k as f32) * 0.37 + salt).sin())
         .collect();
     Tensor::new(v, &[rows, cols]).expect("fixture")
 }
 
-fn labels(n: usize, classes: i32) -> Tensor<i32> {
+pub(super) fn labels(n: usize, classes: i32) -> Tensor<i32> {
     Tensor::new((0..n as i32).map(|i| (i * 7 + 3) % classes).collect(), &[n]).expect("labels")
 }
 
 /// 2 層 MLP（bias あり。P = 4 パラメータ）。
-fn mlp(out: usize) -> Sequential {
+pub(super) fn mlp(out: usize) -> Sequential {
     Sequential::new()
         .add_linear(4, 6, 11)
         .unwrap()
@@ -497,12 +527,12 @@ fn mlp(out: usize) -> Sequential {
         .unwrap()
 }
 
-fn compiled(mut m: Sequential, opt: Optimizer, loss: Loss) -> Sequential {
+pub(super) fn compiled(mut m: Sequential, opt: Optimizer, loss: Loss) -> Sequential {
     m.compile(opt, loss).expect("compile");
     m
 }
 
-fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
+pub(super) fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
     m.trainable_parameters()
         .iter()
         .map(|t| {
@@ -516,7 +546,7 @@ fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
+pub(super) fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
     let mut v: Vec<_> = m
         .optimizer_state_for_test()
         .into_iter()
@@ -538,12 +568,12 @@ fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
 
 impl Sequential {
     /// テスト用: optimizer の `state_dict()`（Adam 系だけ）。SGD は空。
-    fn optimizer_state_for_test(&self) -> HashMap<String, Tensor<f32>> {
+    pub(super) fn optimizer_state_for_test(&self) -> HashMap<String, Tensor<f32>> {
         let c = self.compiled.as_ref().expect("compiled");
         host_state(&c.optimizer)
     }
 
-    fn lr_for_test(&self) -> f32 {
+    pub(super) fn lr_for_test(&self) -> f32 {
         self.compiled.as_ref().expect("compiled").optimizer.lr()
     }
 }
@@ -556,13 +586,13 @@ fn host_state(o: &OptimizerState) -> HashMap<String, Tensor<f32>> {
     }
 }
 
-fn rng_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn rng_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::compat::global_rng_test_lock()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
 
-fn sgd() -> Optimizer {
+pub(super) fn sgd() -> Optimizer {
     Optimizer::Sgd(SgdConfig::new(0.05))
 }
 
@@ -610,7 +640,7 @@ fn tol_half_width(v: f32) -> f64 {
 
 /// CPU 側 logits の各行で、首位の許容区間の下端が他のすべての候補の許容区間の上端を厳密に上回る
 /// （`v₁ − w(v₁) > v_j + w(v_j)`）。首位は NaN を除いた最大値の最初の添字（`argmax` と同じタイブレーク）。
-fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
+pub(super) fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
     let [_, c] = logits.shape() else {
         return false;
     };
@@ -633,7 +663,7 @@ fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
 }
 
 /// 2 本の logits が REQ-2 統一複合判定で全要素一致する（形状も一致）。
-fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
+pub(super) fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
     if a.shape() != b.shape() {
         return false;
     }
@@ -646,7 +676,7 @@ fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
 }
 
 /// 行方向に連結する（同じ列数の `[n_i, c]` を `[Σn_i, c]` へ）。
-fn concat_rows(parts: &[Tensor<f32>]) -> Tensor<f32> {
+pub(super) fn concat_rows(parts: &[Tensor<f32>]) -> Tensor<f32> {
     let c = parts[0].shape()[1];
     let mut v = Vec::new();
     let mut rows = 0usize;
@@ -812,7 +842,7 @@ fn run_pair(c: &Case) -> PairOutcome {
     }
 }
 
-fn scale(t: &Tensor<f32>, k: f32) -> Tensor<f32> {
+pub(super) fn scale(t: &Tensor<f32>, k: f32) -> Tensor<f32> {
     let v = t
         .contiguous()
         .as_slice()
@@ -1363,7 +1393,7 @@ fn loss_target_mismatch_and_zero_batches_match_the_host_fit() {
 
 /// 許容区間 `[lo, hi]`: 参照値 `v` に対し `composite_close_f32` を満たしうる値の集合を、保守的な半幅
 /// `w(v)`（決定記録 §10 (iii)）で外側から覆う。端点は f64 で求め f32 へ**外向き**に丸める。
-fn tolerance_interval(v: f32) -> (f32, f32) {
+pub(super) fn tolerance_interval(v: f32) -> (f32, f32) {
     let w = tol_half_width(v);
     let (lo, hi) = (v as f64 - w, v as f64 + w);
     let mut lo32 = lo as f32;
@@ -1378,7 +1408,7 @@ fn tolerance_interval(v: f32) -> (f32, f32) {
 }
 
 /// `EarlyStopping`（`callbacks.rs::MonitorMode::is_improvement` の `Min`）の比較式の f32 での写し。
-fn early_stopping_improves(value: f32, best: f32, min_delta: f32) -> bool {
+pub(super) fn early_stopping_improves(value: f32, best: f32, min_delta: f32) -> bool {
     value < best - min_delta
 }
 
@@ -1459,7 +1489,7 @@ fn logger_and_progress_line_run_in_the_host_order() {
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let tmp = TmpDir::new();
-    let path = tmp.0.join("log.csv");
+    let path = tmp.path("log.csv");
     let mut m = compiled(mlp(2), sgd(), Loss::Mse);
     let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
     let cfg = FitConfig::new(2, 3).verbose(Verbosity::Epoch);
@@ -1485,13 +1515,13 @@ fn logger_and_progress_line_run_in_the_host_order() {
     assert_eq!(lines, 2, "epoch ごとに進捗 1 行");
 }
 
-/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。共有 tmp の予測可能なパスへ書くと
-/// シンボリックリンク経由で別ファイルを削除・上書きしうるため、`create`（既存なら失敗）で新規に
-/// 作ったディレクトリだけを使う（`fit_on_tests_4375::TmpDir` と同型）。
-struct TmpDir(std::path::PathBuf);
+/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。#4375・#4376・#4377 のテストが共有する
+/// 唯一の実装。共有 tmp の予測可能なパスへ書くとシンボリックリンク経由で別ファイルを削除・上書きしうる
+/// ため、`create`（既存なら失敗）で新規に作ったディレクトリだけを使う。
+pub(super) struct TmpDir(std::path::PathBuf);
 
 impl TmpDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1500,7 +1530,7 @@ impl TmpDir {
         for _ in 0..64 {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
-                .join(format!("fit_on_4376_{}_{nanos}_{n}", std::process::id()));
+                .join(format!("fit_on_tests_{}_{nanos}_{n}", std::process::id()));
             #[cfg(unix)]
             let b = {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1515,6 +1545,11 @@ impl TmpDir {
             }
         }
         panic!("一時ディレクトリを排他作成できない");
+    }
+
+    /// ディレクトリ内のパス。
+    pub(super) fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
     }
 }
 

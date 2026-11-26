@@ -228,14 +228,17 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
     // 本番の E1 判定（恒等層を除いた `FitOnLayerPlan::eval_chain_is_buildable`）を評価し、
     // 恒等層（p = 0 の Dropout 系）を含まない構成では既存ビルダー
     // `build_device_chain_steps(..).is_some()`（CPU store の leaves）と突き合わせる。
-    // 恒等層を含む構成はビルダーが元の層列を見て拒否するため、段階 1 の期待値を直接固定する。
+    // 恒等層を含む構成と Sigmoid・Tanh・GELU を含む構成（#4377 で eval だけ広げた）は、ビルダーとの
+    // 差があるため期待値を直接固定する。
     let models: Vec<(Sequential, Option<bool>)> = vec![
         (base(), None),
         (base().add_relu(), None),
         (base().add_relu().add_linear(4, 2, 2).unwrap(), None),
-        (base().add_sigmoid(), None),
-        (base().add_tanh(), None),
-        (base().add_gelu(), None),
+        // Sigmoid・Tanh・GELU は #4377 で fit の検証（`Loss` 末尾の eval）が対応した。Logits 末尾の
+        // 既存ビルダーは ReLU のままなので突き合わせず、期待値を固定する。
+        (base().add_sigmoid(), Some(true)),
+        (base().add_tanh(), Some(true)),
+        (base().add_gelu(), Some(true)),
         // 恒等層を含む構成: Linear -> Dropout(0) は eval でも通る（§9）。
         (
             Sequential::new()
@@ -246,7 +249,7 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
             Some(true),
         ),
         (base().add_dropout(0.0).unwrap().add_relu(), Some(true)),
-        (base().add_dropout(0.0).unwrap().add_sigmoid(), Some(false)),
+        (base().add_dropout(0.0).unwrap().add_sigmoid(), Some(true)),
     ];
     for (i, (m, fixed)) in models.iter().enumerate() {
         let plan = m
@@ -267,6 +270,21 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
                 assert_eq!(prod, m.predict_chain_layout_is_buildable(), "モデル {i}");
             }
         }
+    }
+    // Sigmoid・Tanh・GELU: 検証経路（E1 の eval 判定）は許可し、既存の予測経路
+    // （`predict_chain_layout_is_buildable`・`build_device_chain_steps`）は従来どおり拒否する。
+    // 検証側の拡張が予測側へ波及したときにここで検出する。
+    for m in [base().add_sigmoid(), base().add_tanh(), base().add_gelu()] {
+        let plan = m.fit_on_layer_plan(CTX).expect("E1 の層判定を通る");
+        assert!(plan.eval_chain_is_buildable(), "検証経路は許可");
+        assert!(!m.predict_chain_layout_is_buildable(), "予測経路は拒否");
+        let tape = crate::tape();
+        let store = m.init_device_param_store(&tape).unwrap();
+        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+        assert!(
+            m.build_device_chain_steps(&leaves).is_none(),
+            "ビルダーは拒否"
+        );
     }
     // E1 を通らない構成（空モデル・先頭活性化・連続活性化）は eval 判定の対象外で、
     // 既存ビルダーも拒否する。

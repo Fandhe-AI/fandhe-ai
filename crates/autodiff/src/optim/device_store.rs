@@ -127,7 +127,7 @@ mod train_chain_optim;
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
     ResidentChainOptimizer, evaluate_device_chain_loss, export_adam_state, import_adam_state,
-    read_train_chain_grads, sync_params_and_optimizer_state_to_host,
+    read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
     train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
@@ -1322,6 +1322,15 @@ fn classes_from_f32_indices(t: &Tensor<f32>) -> Result<Tensor<i32>, BackendError
     Tensor::new(out, t.shape()).map_err(BackendError::ShapeMismatch)
 }
 
+/// `Loss` 末尾の eval チェーンで「`Linear(None)` → 活性化部品」の 2 段に分ける活性化
+/// （学習チェーン `train_chain.rs::act_part` が前活性値を持つ集合と同じ）。
+fn is_split_activation(act: Activation) -> bool {
+    matches!(
+        act,
+        Activation::Sigmoid | Activation::Tanh | Activation::Gelu
+    )
+}
+
 /// `predict_device_chain_core` の末尾処理（イシュー #4376 の PR #4470 レビュー指摘）。
 /// `Logits` は従来どおり最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
 /// デバイス上で損失スカラーを求め、loss（と `want_classes` のときだけ**デバイス上で求めた予測クラス
@@ -2297,7 +2306,17 @@ impl DeviceParamStore {
 
         // イシュー #3205: 層ごとの出力バッファの再利用。`try_lock` が取れない（他スレッドが
         // チェーン実行中）場合は待たずに従来の確保経路を使う。
-        let use_scratch = !self.chain_scratch_unsupported.load(Ordering::Relaxed);
+        // イシュー #4377: `Loss` 末尾（fit の検証専用の内部入口）だけは、Sigmoid・Tanh・Gelu の層を学習チェーンと
+        // 同じ「`Linear(None)` → 活性化部品」の 2 段に分ける（`linear_forward_device*` は None／Relu 以外を
+        // `Unsupported` にするため）。公開の `predict_device_chain*`（`Logits` 末尾）は従来どおり `act` をそのまま
+        // 渡し、この拡張を受けない。前活性値と中間出力は encode 済みの GPU 作業が触れるため、最終の download と
+        // 失敗トークンの再検査が終わるまでローカルで保持し（学習チェーンの `scratch.hold` と同じ考え方）、
+        // scratch 再利用・消費済み出力の早期解放は使わない。
+        let split_hook_acts = matches!(tail, ChainTail::Loss { .. })
+            && resolved.iter().any(|(_, _, a)| is_split_activation(*a));
+        let use_scratch =
+            !split_hook_acts && !self.chain_scratch_unsupported.load(Ordering::Relaxed);
+        let mut held_pre: Vec<DeviceBuffer<f32>> = Vec::new();
         let mut scratch_guard = if use_scratch {
             self.chain_scratch.try_lock().ok()
         } else {
@@ -2328,6 +2347,32 @@ impl DeviceParamStore {
                 Some(o) => o,
                 None => chain_input_ref(borrowed_input, &input_buf)?,
             };
+            if split_hook_acts && is_split_activation(act) {
+                let pre = tape.ops().linear_forward_device_tracked(
+                    src,
+                    w_buf,
+                    b_buf,
+                    Activation::None,
+                    &self.failure_token,
+                )?;
+                held_pre.push(pre);
+                let pre_buf = held_pre.last().ok_or_else(|| {
+                    BackendError::InvalidArgument(
+                        "DeviceParamStore::eval_device_chain: pre-activation buffer is missing \
+                         (internal error)"
+                            .to_string(),
+                    )
+                })?;
+                let pre_view = DeviceBufferView::new(pre_buf, 0, pre_buf.shape())?;
+                let out = tape.ops().activation_forward_device_tracked(
+                    act,
+                    pre_view,
+                    &self.failure_token,
+                )?;
+                outs.push(out);
+                input_buf = None;
+                continue;
+            }
             let mut produced = None;
             // 空出力（m == 0 または n == 0）は into 経路に入れず従来の確保経路へ回す。
             // バックエンドの `Unsupported` と区別し、`chain_scratch_unsupported` を
@@ -2395,7 +2440,10 @@ impl DeviceParamStore {
             outs.push(out);
             // 再利用しない経路（`Unsupported` 確定後・scratch ロック取得失敗時）では従来どおり
             // 消費済みの中間出力を次層の発行後に解放し、ピークメモリを層数比例にしない。
-            if scratch_guard.is_none() || self.chain_scratch_unsupported.load(Ordering::Relaxed) {
+            if !split_hook_acts
+                && (scratch_guard.is_none()
+                    || self.chain_scratch_unsupported.load(Ordering::Relaxed))
+            {
                 while outs.len() > 1 {
                     outs.remove(0);
                 }
@@ -2497,8 +2545,10 @@ impl DeviceParamStore {
             return Err(BackendError::StorePoisoned);
         }
 
+        drop(held_pre);
         // 成功時のみ層出力を再利用スロットへ戻す（`Unsupported` を返すバックエンドでは保持しない）。
-        if !outs.is_empty()
+        if !split_hook_acts
+            && !outs.is_empty()
             && !self.chain_scratch_unsupported.load(Ordering::Relaxed)
             && let Some(g) = scratch_guard.as_mut()
         {
