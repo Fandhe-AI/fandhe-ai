@@ -175,6 +175,10 @@ mod train_step_chain_ce_tests_4363;
 #[cfg(test)]
 mod train_step_chain_activation_tests_4371;
 
+// イシュー #4373: 常駐チェーンの末尾活性化（ReLU・Sigmoid・Tanh）と Tape 参照の一致（CPU は bit 一致・GPU は #[ignore]）。
+#[cfg(test)]
+mod train_step_chain_final_activation_tests_4373;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
@@ -4805,6 +4809,10 @@ impl Sequential {
             ))));
         };
         // 第 1 段（範囲外）: チェーンの事前検証（副作用なし。ここのエラーはそのまま返す）。
+        // モデル末尾の活性化は、内部チェーンがイシュー #4373 で許す一方、公開入口の範囲は不変
+        // （決定記録 §5・§14。追加のみ）。末尾 Sigmoid／Tanh は上の `build_device_chain_steps` が、末尾 ReLU はこの事前検証が従来と同じ検査位置
+        // （層ループ内）で型付き `Unsupported` として拒否するため、入出力形状・未消費 forward 等のエラーの優先順位を保つ
+        // （store 不変・チェーン未到達・Tape 経路へも落とさない）。
         store.validate_train_step_device_chain(&tape.0, &x.0, &y.0, &steps, config)?;
         match run_chain(store, &tape.0, &x.0, &y.0, &steps, config) {
             Ok(loss) => Ok(ResidentLoss(loss, std::marker::PhantomData)),
