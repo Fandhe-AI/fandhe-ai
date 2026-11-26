@@ -223,33 +223,58 @@ fn rejects_bad_structure_and_empty_models() {
 }
 
 #[test]
-fn eval_layout_static_check_matches_build_device_chain_steps() {
-    // 静的判定は `build_device_chain_steps(..).is_some()` と一致する（CPU store の leaves で突き合わせ）。
-    let models = [
-        base(),
-        base().add_relu(),
-        base().add_relu().add_linear(4, 2, 2).unwrap(),
-        base().add_sigmoid(),
-        base().add_tanh(),
-        base().add_gelu(),
-        base().add_relu().add_relu(),
-        Sequential::new().add_relu().add_linear(4, 4, 1).unwrap(),
-        Sequential::new()
-            .add_dropout(0.0)
-            .unwrap()
-            .add_linear(4, 4, 1)
-            .unwrap(),
-        Sequential::new(),
+fn eval_layout_static_check_matches_production_plan_and_builder() {
+    // 本番の E1 判定（恒等層を除いた `FitOnLayerPlan::eval_chain_is_buildable`）を評価し、
+    // 恒等層（p = 0 の Dropout 系）を含まない構成では既存ビルダー
+    // `build_device_chain_steps(..).is_some()`（CPU store の leaves）と突き合わせる。
+    // 恒等層を含む構成はビルダーが元の層列を見て拒否するため、段階 1 の期待値を直接固定する。
+    let models: Vec<(Sequential, Option<bool>)> = vec![
+        (base(), None),
+        (base().add_relu(), None),
+        (base().add_relu().add_linear(4, 2, 2).unwrap(), None),
+        (base().add_sigmoid(), None),
+        (base().add_tanh(), None),
+        (base().add_gelu(), None),
+        // 恒等層を含む構成: Linear -> Dropout(0) は eval でも通る（§9）。
+        (
+            Sequential::new()
+                .add_dropout(0.0)
+                .unwrap()
+                .add_linear(4, 4, 1)
+                .unwrap(),
+            Some(true),
+        ),
+        (base().add_dropout(0.0).unwrap().add_relu(), Some(true)),
+        (base().add_dropout(0.0).unwrap().add_sigmoid(), Some(false)),
     ];
-    for (i, m) in models.iter().enumerate() {
-        let tape = crate::tape();
-        let store = m.init_device_param_store(&tape).unwrap();
-        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-        assert_eq!(
-            m.predict_chain_layout_is_buildable(),
-            m.build_device_chain_steps(&leaves).is_some(),
-            "モデル {i}"
-        );
+    for (i, (m, fixed)) in models.iter().enumerate() {
+        let plan = m
+            .fit_on_layer_plan(CTX)
+            .unwrap_or_else(|e| panic!("モデル {i} は E1 の層判定を通るはず: {e:?}"));
+        let prod = plan.eval_chain_is_buildable();
+        match fixed {
+            Some(expected) => assert_eq!(prod, *expected, "モデル {i}（期待値固定）"),
+            None => {
+                let tape = crate::tape();
+                let store = m.init_device_param_store(&tape).unwrap();
+                let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+                assert_eq!(
+                    prod,
+                    m.build_device_chain_steps(&leaves).is_some(),
+                    "モデル {i}（既存ビルダーと不一致）"
+                );
+                assert_eq!(prod, m.predict_chain_layout_is_buildable(), "モデル {i}");
+            }
+        }
+    }
+    // E1 を通らない構成（空モデル・先頭活性化・連続活性化）は eval 判定の対象外で、
+    // 既存ビルダーも拒否する。
+    for m in [
+        Sequential::new(),
+        Sequential::new().add_relu().add_linear(4, 4, 1).unwrap(),
+    ] {
+        assert!(m.fit_on_layer_plan(CTX).is_err());
+        assert!(!m.predict_chain_layout_is_buildable());
     }
 }
 

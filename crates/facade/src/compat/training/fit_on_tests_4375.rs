@@ -187,13 +187,45 @@ fn rejection_cases() -> Vec<Case> {
     v
 }
 
-fn tmp_csv(label: &str, idx: usize) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "fit_on_4375_{}_{}_{}.csv",
-        std::process::id(),
-        idx,
-        label.len()
-    ))
+/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。
+/// 予測可能な共有 tmp パスへ `std::fs::write` するとシンボリックリンクをたどって別ファイルを
+/// 上書きしうるため、`create_dir`（既存なら失敗）で新規作成したディレクトリの中だけを使う。
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("fit_on_4375_{}_{nanos}_{n}", std::process::id()));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            if b.create(&dir).is_ok() {
+                return TmpDir(dir);
+            }
+        }
+        panic!("一時ディレクトリを排他作成できない");
+    }
+
+    fn csv(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -205,8 +237,8 @@ fn rejects_every_item_before_any_side_effect() {
     let mut stateful = 0usize;
     for (idx, mut c) in rejection_cases().into_iter().enumerate() {
         // 事前に CPU の fit で EarlyStopping に状態を持たせる（リセットされれば best_value が変わる）。
-        let csv_path = tmp_csv(c.label, idx);
-        let _ = std::fs::remove_file(&csv_path);
+        let tmp = TmpDir::new();
+        let csv_path = tmp.csv(&format!("log_{idx}.csv"));
         let mut cbs = vec![Callback::EarlyStopping(
             EarlyStopping::new(3).monitor(Monitor::Loss),
         )];
@@ -590,8 +622,17 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
-    let path = tmp_csv("stub", 9999);
-    std::fs::write(&path, "keep,me\n1,2\n").expect("既存ログ");
+    let tmp = TmpDir::new();
+    let path = tmp.csv("stub.csv");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("既存ログの排他作成");
+        f.write_all(b"keep,me\n1,2\n").expect("既存ログ");
+    }
     // 事前の学習で best_value を持たせた EarlyStopping（reset_for_fit が呼ばれれば値が変わる）。
     let mut cbs = vec![
         Callback::EarlyStopping(EarlyStopping::new(3).monitor(Monitor::Loss)),
@@ -620,7 +661,6 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
     ));
     assert!(msg.contains("#4376"), "{msg}");
     let kept = std::fs::read_to_string(&path).expect("既存ログ");
-    let _ = std::fs::remove_file(&path);
     assert_eq!(kept, "keep,me\n1,2\n", "既存ログが上書きされた");
     let best_after = match &cbs[0] {
         Callback::EarlyStopping(es) => es.best_value(),

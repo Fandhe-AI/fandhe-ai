@@ -19467,7 +19467,12 @@ fn doctest_probe_violations(label: &str, doc_lines: &[String], needles: &[&str])
     let compiled = blocks
         .iter()
         .filter(|(info, _)| info.is_empty() || info == "rust")
-        .filter(|(_, body)| needles.iter().all(|n| body.iter().any(|l| l.contains(n))))
+        .filter(|(_, body)| {
+            // コメント・文字列リテラルだけに現れる語では通さない（P2 指摘の是正）。
+            let joined = body.join("\n");
+            let code: String = strip_comments_and_literals(&joined).into_iter().collect();
+            needles.iter().all(|n| code.lines().any(|l| l.contains(n)))
+        })
         .count();
     if compiled == 0 {
         vec![format!(
@@ -54929,6 +54934,18 @@ fn check_fit_on_surface(training_src: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// impl の対象型を問わず、ソース中の `pub fn fit_on*` 宣言名（コメント・文字列を除く）を返す。
+/// 型の別名経由の inherent impl でも見落とさない（`pub(crate) fn` は対象外）。
+fn fit_on_pub_fn_names_anywhere(src: &str) -> Vec<String> {
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    tokens
+        .windows(3)
+        .filter(|w| w[0] == "pub" && w[1] == "fn" && w[2].starts_with("fit_on"))
+        .map(|w| w[2].to_string())
+        .collect()
+}
+
 fn fit_on_training_src() -> String {
     read_to_string_or_panic(&facade_crate_root().join("src/compat/training.rs"))
 }
@@ -54956,6 +54973,29 @@ fn facade_fit_on_surface_matches_approved_shape() {
         all_fit_on,
         vec!["fit_on".to_string(), "fit_on_with_callbacks".to_string()],
         "facade 全ソースの `Sequential` の `fit_on*` 公開名が承認済み 2 本と異なる"
+    );
+    // 型の別名（`type S = Sequential; impl S { .. }`）経由の迂回も塞ぐため、impl の対象型を問わず
+    // facade 全ソースの `pub fn fit_on*` 宣言を棚卸しし、承認済みの名前・置き場所だけに限る。
+    let mut inventory: Vec<String> = Vec::new();
+    let src_root = facade_crate_root().join("src");
+    visit_rs_files(&src_root, &mut |path, content| {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for n in fit_on_pub_fn_names_anywhere(content) {
+            inventory.push(format!("{rel}::{n}"));
+        }
+    });
+    inventory.sort();
+    assert_eq!(
+        inventory,
+        vec![
+            "compat/training.rs::fit_on".to_string(),
+            "compat/training.rs::fit_on_with_callbacks".to_string()
+        ],
+        "`pub fn fit_on*` の宣言が承認済みの名前・置き場所と異なる（型の別名経由を含む）"
     );
     // 名前の置き場所: ワークスペース全体で宣言は training.rs に各 1 件だけ。
     let counts = scan_workspace_fn_declarations(&["fit_on", "fit_on_with_callbacks"]);
@@ -55038,6 +55078,29 @@ fn facade_fit_on_surface_detects_each_category() {
     let m =
         format!("{src}\nimpl crate::compat::Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
     assert!(check_fit_on_surface(&m).is_err());
+    // 型の別名経由の 3 本目は、全ソース棚卸しの走査関数が検出する。
+    let aliased = "type S = Sequential;\nimpl S { pub fn fit_on_extra(&self) {} }\n";
+    assert_eq!(
+        fit_on_pub_fn_names_anywhere(aliased),
+        vec!["fit_on_extra".to_string()]
+    );
+    assert!(fit_on_pub_fn_names_anywhere("// pub fn fit_on_x\nfn fit_on_y() {}").is_empty());
+    // 利用例の呼び出しがコメント・文字列だけに置換された場合は通さない。
+    let only_comment = vec![
+        "```".to_string(),
+        "// model.fit_on(Device::Cpu, &x, &y, c)".to_string(),
+        "let s = \"model.fit_on(Device::Cpu\";".to_string(),
+        "```".to_string(),
+    ];
+    assert!(
+        !doctest_probe_violations("t", &only_comment, &["model.fit_on(Device::Cpu"]).is_empty()
+    );
+    let real = vec![
+        "```".to_string(),
+        "model.fit_on(Device::Cpu, &x, &y, c);".to_string(),
+        "```".to_string(),
+    ];
+    assert!(doctest_probe_violations("t", &real, &["model.fit_on(Device::Cpu"]).is_empty());
     // 内部型の混入（署名に `DeviceParamStore`）。
     let m = src.replacen(
         "    ) -> Result<History, AutodiffError> {\n        self.fit_with_callbacks_named_path_to(\n            \"fit_on\",",

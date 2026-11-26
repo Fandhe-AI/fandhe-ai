@@ -88,6 +88,12 @@ enum Class {
 
 /// `BackendOps` が `MemoryOps` を持つか（常駐 store の前提）。CPU・CUDA・Metal は `Some`、
 /// ROCm は `None`（決定記録 §4 E1 のデバイス能力）。
+///
+/// 注意（初期化の範囲）: `BackendOps::memory_ops()` の呼び出しは、CUDA・Metal では共有リソース
+/// （コンテキスト・デバイスハンドルのプロセス内キャッシュ）を初めて使うときに初期化しうる。
+/// 層構成で拒否する構成でも、この判定を通れば初期化は起こる。初期化はプロセス内の共有キャッシュに
+/// 限られ、モデル・コールバック・ロガーへの副作用はない（E1 の「副作用なし」はこの意味）。
+/// 静的な対応有無だけを知りたい場合の分離は #4376 以降で必要になれば行う。
 pub(in crate::compat) fn check_memory_ops(
     ops: &dyn BackendOps,
     ctx: &str,
