@@ -427,6 +427,30 @@ impl MemoryOps for MetalMemory {
         self.download_inner(buffer).map_err(map_metal_error)
     }
 
+    /// 先に 1 回だけ `context.synchronize()` で GPU 完了を待ち、その後で全バッファを読む
+    /// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
+    /// ホスト待ち ≤ 1」）。`download_inner` を逐次に呼ぶと各呼び出しが `synchronize` を挟むため、
+    /// 本メソッドは同期呼び出しを 1 回に束ねる。検査は [`Self::download`] と同じ（ハンドル型）。
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        if buffers.is_empty() {
+            return Ok(Vec::new());
+        }
+        for buffer in buffers {
+            if buffer.downcast_handle::<MetalBufferHandle>().is_none() {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        self.context.synchronize().map_err(map_metal_error)?;
+        // 同期済みのため、以降の `download_inner` 内の `synchronize` は待つバッチを持たない。
+        buffers
+            .iter()
+            .map(|b| self.download_inner(b).map_err(map_metal_error))
+            .collect()
+    }
+
     /// [`MemoryOps::upload_into`] の Metal 実装（イシュー #1555）。
     ///
     /// `ops::MetalBackendOps::gemm_fp32_strict_into` を成立させるには

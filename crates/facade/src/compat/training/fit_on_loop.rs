@@ -168,72 +168,30 @@ fn load_host_optimizer_state(
     }
 }
 
-/// 損失の平均を取り出した出力（logits）からホストで求める（検証用。Tape 経路は使わない）。
-/// MSE は f64 で二乗和を蓄積して 1 回だけ f32 へ丸める。CE は行ごとの logsumexp を f64 で求める。
+/// 損失の平均を取り出した出力（logits）からホストで求める（検証用）。
+/// 既存 `fit`／`evaluate`（`run_evaluate_with_metrics`）と同じ `FitTarget::loss_for`
+/// （MSE は f32 の既存カーネル、CE は検査と f32 の logsumexp 縮約）を、バッチごとに作って
+/// 捨てる一時 Tape の `var_no_grad` に対して呼ぶ。縮約・丸め順・検査・エラーが既存経路と
+/// 一致し（REQ-2）、勾配グラフ・共有 Tape のノード蓄積は生じない。
+/// 対応外の損失は GPU 学習ループでは未対応の型付きエラーにする。
 fn host_loss_mean<T: FitTarget>(
     loss: Loss,
     pred: &Tensor<f32>,
     y: &Tensor<T>,
 ) -> Result<f32, AutodiffError> {
-    let p = pred.contiguous();
-    let ps = p.as_slice().ok_or_else(|| {
-        AutodiffError::InvalidArgument("fit_on: 出力の実体化に失敗した".to_string())
-    })?;
-    match loss {
-        Loss::Mse => {
-            let y = as_f32_targets(y).ok_or_else(|| loss_target_mismatch(loss, false))?;
-            fandhe_ai_tensor_core::require_same_shape(pred.shape(), y.shape())?;
-            let yc = y.contiguous();
-            let ys = yc.as_slice().unwrap_or(&[]);
-            if ps.is_empty() {
-                return Ok(f32::NAN);
-            }
-            let sum: f64 = ps
-                .iter()
-                .zip(ys)
-                .map(|(a, b)| {
-                    let d = f64::from(*a) - f64::from(*b);
-                    d * d
-                })
-                .sum();
-            Ok((sum / ps.len() as f64) as f32)
-        }
-        Loss::CrossEntropy => {
-            let cls = T::as_class_targets(y).ok_or_else(|| loss_target_mismatch(loss, true))?;
-            let [n, c] = pred.shape() else {
-                return Err(AutodiffError::InvalidArgument(format!(
-                    "Sequential::fit_on: CrossEntropy には出力が rank 2 [N, C] である必要がある \
-                     (実際は {:?})",
-                    pred.shape()
-                )));
-            };
-            fandhe_ai_tensor_core::require_same_shape(cls.shape(), &[*n])?;
-            let cc = cls.contiguous();
-            let ts = cc.as_slice().unwrap_or(&[]);
-            let mut sum = 0.0f64;
-            for (row, &t) in ps.chunks(*c).zip(ts) {
-                let Some(t) = usize::try_from(t).ok().filter(|&t| t < *c) else {
-                    return Err(AutodiffError::InvalidArgument(format!(
-                        "Sequential::fit_on: クラス添字 {t} が範囲 [0, {c}) の外"
-                    )));
-                };
-                let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
-                let lse = m + row
-                    .iter()
-                    .map(|&v| (f64::from(v) - m).exp())
-                    .sum::<f64>()
-                    .ln();
-                sum += lse - f64::from(row[t]);
-            }
-            if *n == 0 {
-                return Ok(f32::NAN);
-            }
-            Ok((sum / *n as f64) as f32)
-        }
-        other => Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-            "Sequential::fit_on: 損失 {other:?} は GPU の学習ループでは未対応"
-        )))),
+    if !matches!(loss, Loss::Mse | Loss::CrossEntropy) {
+        return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+            "Sequential::fit_on: 損失 {loss:?} は GPU の学習ループでは未対応"
+        ))));
     }
+    let tape = crate::tape();
+    let pred_var = tape.var_no_grad(pred);
+    let loss_var = T::loss_for(loss, &tape, &pred_var, y)?;
+    loss_var.to_tensor().get(&[]).ok_or_else(|| {
+        AutodiffError::InvalidArgument(
+            "Sequential::fit_on: loss の shape が [] ではない（loss 演算の契約違反）".to_string(),
+        )
+    })
 }
 
 impl Sequential {
@@ -342,6 +300,10 @@ impl Sequential {
             crate::compat::logger_io::columns(validation.is_some(), metrics)
         };
 
+        // 常駐パラメータの葉は slot への参照だけを持ち、全 epoch・学習・検証で共用できる。
+        // epoch ごとに取り直すと Tape のノードが epoch 数に比例して蓄積する。
+        let leaves = store.snapshot_resident_params(&tape.0)?;
+
         for epoch_local in 0..config.epochs {
             let epoch_start = (config.verbose != Verbosity::Silent).then(Instant::now);
             // (1) epoch 開始 LR 同期（`run_fit` と同じ。`history.lr` は常に記録する）。
@@ -357,7 +319,6 @@ impl Sequential {
             // (2) バッチループ。
             let mut weighted_sum = 0.0f64;
             let mut count = 0usize;
-            let leaves = store.snapshot_resident_params(&tape.0)?;
             for batch in loader.iter() {
                 let (x_batch, y_batch) = batch.map_err(|e| {
                     AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
@@ -377,7 +338,6 @@ impl Sequential {
                 weighted_sum += loss_scalar as f64 * n_batch as f64;
                 count += n_batch;
             }
-            drop(leaves);
             if count == 0 {
                 return Err(AutodiffError::InvalidArgument(format!(
                     "Sequential::{method}: この epoch で処理されたサンプルが 0 件\
@@ -392,6 +352,7 @@ impl Sequential {
                     &store,
                     &tape,
                     plan,
+                    &leaves,
                     x_val,
                     y_val,
                     config.batch_size,
@@ -546,6 +507,7 @@ impl Sequential {
         store: &DeviceParamStore,
         tape: &crate::Tape,
         plan: &FitOnLayerPlan,
+        leaves: &[ResidentLeaf<'_>],
         x: &Tensor<f32>,
         y: &Tensor<T>,
         batch_size: usize,
@@ -562,7 +524,6 @@ impl Sequential {
         let loader = DataLoader::new((x_dataset, y_dataset), DataLoaderConfig::new(batch_size))
             .map_err(to_invalid_arg)?;
 
-        let leaves = store.snapshot_resident_params(&tape.0)?;
         let mut weighted_sum = 0.0f64;
         let mut count = 0usize;
         let mut accumulator: Option<ConfusionAccumulator> = None;
@@ -573,7 +534,7 @@ impl Sequential {
             let n_batch = x_batch.shape().first().copied().unwrap_or(0);
             plan.host_forward_shape_check(x_batch.shape())?;
             let x_res = store.upload_resident_input(&tape.0, &x_batch)?;
-            let steps = plan.chain_steps(&leaves).ok_or_else(|| {
+            let steps = plan.chain_steps(leaves).ok_or_else(|| {
                 AutodiffError::InvalidArgument(
                     "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
                         .to_string(),

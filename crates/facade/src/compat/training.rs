@@ -2889,7 +2889,9 @@ impl Sequential {
     ///    する（いずれかが学習打ち切りを要求しても、当該 epoch の他の
     ///    callback は必ず処理してから打ち切る）。
     ///    - [`super::callbacks::Callback::ModelCheckpoint`][]: 監視値と
-    ///      `self` から `observe`（スナップショット更新）する。
+    ///      `self` から `observe`（スナップショット更新）する（GPU の `fit_on` 系では、常駐 store から
+    ///      重みを取る経路が入る #4377 以降の挙動。それまでは `Unsupported` で拒否する。
+    ///      [`Self::fit_on`] の「現在の状態（段階的導入）」参照）。
     ///      [`super::callbacks::ModelCheckpoint::to_file`] でパスを
     ///      指定していれば、スナップショット更新時に safetensors
     ///      ファイルへも書き出す（イシュー #2073。失敗した場合は

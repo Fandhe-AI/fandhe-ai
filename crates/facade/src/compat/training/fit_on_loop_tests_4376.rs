@@ -599,8 +599,9 @@ fn run_pair(c: &Case) -> bool {
     };
     let host = run(false);
     let dev = run(true);
-    // `manual_seed` を使う比較は他テストの RNG 消費で崩れうるため、長さ・lr・複合判定の外れは呼び出し側が
-    // 再試行する（shuffle あり）。外れた値は出力する（§13 判断 4）。
+    // 両経路は `manual_seed(seed)` で同じ順列を引く。`global_rng_test_lock` を取らない他テストが
+    // グローバル RNG を消費すると順列がずれるため、外れは呼び出し側が再試行する（`functional/fit_tests.rs` の
+    // `retry_on_global_rng_interference` と同じ規約。実装の不具合は全試行で不一致になる）。外れた値は出力する。
     let ok = host.loss.len() == dev.loss.len()
         && host
             .loss
@@ -767,7 +768,7 @@ fn transfers_and_waits_stay_within_the_section_12_bounds() {
         );
         assert_eq!(first.1, 0, "{name}: 開始 D2H 0");
         assert_eq!(first.2, 0, "{name}: 開始の待ち 0");
-        // 検証 1 バッチ: H2D 1・D2H は metrics なしで 1、ありで 1（方式 a2。logits 1 回）・待ち 1。
+        // 検証 1 バッチ: H2D 1・D2H は metrics なしで 1、ありで 1（logits を 1 回取得しホストで損失と予測クラスを算出。m = 1）・待ち 1。
         let m = 1usize;
         // 上限式（§12）。c_e = 0。
         let h2d_bound = (P + s_buf) + E * 2 * (B_T + B_V);
@@ -1070,10 +1071,8 @@ fn early_stopping_without_restore_stops_and_records_the_epoch() {
 fn logger_and_progress_line_run_in_the_host_order() {
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
-    let dir = std::env::temp_dir().join(format!("fit_on_4376_{}", std::process::id()));
-    let _ = std::fs::create_dir(&dir);
-    let path = dir.join("log.csv");
-    let _ = std::fs::remove_file(&path);
+    let tmp = TmpDir::new();
+    let path = tmp.0.join("log.csv");
     let mut m = compiled(mlp(2), sgd(), Loss::Mse);
     let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
     let cfg = FitConfig::new(2, 3).verbose(Verbosity::Epoch);
@@ -1097,5 +1096,43 @@ fn logger_and_progress_line_run_in_the_host_order() {
     let log = std::fs::read_to_string(&path).unwrap();
     assert_eq!(log.lines().count(), 3);
     assert_eq!(lines, 2, "epoch ごとに進捗 1 行");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除）。共有 tmp の予測可能なパスへ書くと
+/// シンボリックリンク経由で別ファイルを削除・上書きしうるため、`create`（既存なら失敗）で新規に
+/// 作ったディレクトリだけを使う（`fit_on_tests_4375::TmpDir` と同型）。
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new() -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("fit_on_4376_{}_{nanos}_{n}", std::process::id()));
+            #[cfg(unix)]
+            let b = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let b = std::fs::DirBuilder::new();
+            if b.create(&dir).is_ok() {
+                return TmpDir(dir);
+            }
+        }
+        panic!("一時ディレクトリを排他作成できない");
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

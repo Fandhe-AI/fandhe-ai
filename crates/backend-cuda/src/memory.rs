@@ -1424,6 +1424,55 @@ impl CudaMemory {
         ))
     }
 
+    /// [`MemoryOps::download_many`] の本体（イシュー #4376）。`Device` 配置の全バッファへ D2H を先に
+    /// 発行し、`stream.synchronize()` を **1 回だけ**呼んでから結果を確定する（`download_inner` を
+    /// 逐次に呼ぶとバッファ数だけ同期する）。`Managed` 配置は同期後に `to_vec` する。
+    /// 各 `Vec` は `PretouchedFresh` と同じ宛先（内容は `readback` と bit 同一）。
+    fn download_many_inner(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, CudaError> {
+        let mut hosts: Vec<Vec<f32>> = Vec::with_capacity(buffers.len());
+        for buffer in buffers {
+            let handle = buffer
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or_else(|| CudaError::InvalidShape {
+                    detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
+                })?;
+            match &handle.storage {
+                Some(CudaStorage::Device(slice)) => {
+                    let mut host = pretouched_host_vec::<f32>(slice.len());
+                    self.stream.memcpy_dtoh(slice, &mut host)?;
+                    hosts.push(host);
+                }
+                // 空バッファ・managed 配置は同期後に確定する（下）。
+                _ => hosts.push(Vec::new()),
+            }
+        }
+        self.stream.synchronize()?;
+        crate::gemm::diag_count_stream_sync();
+        for (buffer, host) in buffers.iter().zip(hosts.iter_mut()) {
+            let handle = buffer
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or_else(|| CudaError::InvalidShape {
+                    detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
+                })?;
+            if let Some(CudaStorage::Managed(unified)) = &handle.storage {
+                *host = unified.as_slice()?.to_vec();
+            }
+            crate::gemm::diag_count_readback(host.len() * size_of::<f32>());
+        }
+        hosts
+            .into_iter()
+            .zip(buffers)
+            .map(|(data, buffer)| {
+                Tensor::new(data, buffer.shape()).map_err(|err| CudaError::InvalidShape {
+                    detail: format!("download produced a shape-inconsistent tensor: {err}"),
+                })
+            })
+            .collect()
+    }
+
     fn download_inner(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, CudaError> {
         let handle = buffer
             .downcast_handle::<CudaBufferHandle>()
@@ -1713,6 +1762,27 @@ impl MemoryOps for CudaMemory {
         // （イシュー #1013 設計文書 §9 item 7）。
         self.with_sync_point_call(&[buffer.generation()], "download", map_cuda_error, || {
             self.download_inner(buffer)
+        })
+    }
+
+    /// 全バッファの D2H を発行してから `stream.synchronize()` を 1 回だけ待つ（イシュー #4376。
+    /// 決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時のホスト待ち ≤ 1」）。
+    /// 検査は [`Self::download`] と同じ（ハンドル型・ordinal・世代）。
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        for buffer in buffers {
+            if buffer.downcast_handle::<CudaBufferHandle>().is_none() {
+                return Err(BackendError::DeviceMismatch);
+            }
+            if buffer.device() != Device::Cuda(self.ordinal) {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        let generations: Vec<u64> = buffers.iter().map(|b| b.generation()).collect();
+        self.with_sync_point_call(&generations, "download_many", map_cuda_error, || {
+            self.download_many_inner(buffers)
         })
     }
 

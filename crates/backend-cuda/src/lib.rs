@@ -389,6 +389,9 @@ mod gemm_device_input_diag_tests_3223;
 // 同期・D2H（GEMM は H2D も）0 の検証と tracked 連結区間の確認（兄弟配置の理由は同上）。
 #[cfg(test)]
 mod train_step_parts_sync_diag_tests_3224;
+// イシュー #4376: `download_many` が待ちを 1 回にまとめることの実機検証（兄弟配置の理由は同上）。
+#[cfg(test)]
+mod download_many_sync_diag_tests_4376;
 // イシュー #3250: 常駐入力の行列積・推論チェーン層列が窓の中で入力 H2D を起こさないことの
 // 検証（兄弟配置の理由は同上）。
 #[cfg(test)]
