@@ -322,6 +322,39 @@ fn invalid_splits_return_the_existing_invalid_argument_before_unsupported() {
     assert!(matches!(e, AutodiffError::InvalidArgument(_)), "{e:?}");
 }
 
+/// 自動分割（有効な正の `validation_split`）で x と y の行数が異なる場合は、未対応モデル（E1 の
+/// `Unsupported`）より先に行数不一致の `InvalidArgument` が返ることを固定する（§6 の優先順位）。
+#[test]
+fn row_mismatch_with_a_valid_split_returns_invalid_argument_before_unsupported() {
+    let _g = rng_lock();
+    let x = data(N, 4, 0.1);
+    let y = data(N - 2, 2, 0.2);
+    let mut m = compiled(
+        Sequential::new()
+            .add_linear(4, 6, 1)
+            .unwrap()
+            .add_silu()
+            .add_linear(6, 2, 2)
+            .unwrap(),
+        sgd(),
+        Loss::Mse,
+    );
+    let w0 = params_bits(&m);
+    let e = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(1, 3).validation_split(0.25),
+            None,
+            &mut [],
+            &[],
+        )
+        .unwrap_err();
+    assert!(matches!(e, AutodiffError::InvalidArgument(_)), "{e:?}");
+    assert_eq!(params_bits(&m), w0, "拒否で重みが変わらない");
+}
+
 #[test]
 fn transfer_counts_equal_those_of_an_explicit_validation_of_the_same_rows() {
     let _g = rng_lock();
