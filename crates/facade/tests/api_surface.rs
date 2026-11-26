@@ -6332,6 +6332,31 @@ fn tokenize_including_punctuation(text: &str) -> Vec<String> {
     tokens
 }
 
+/// トークン列の raw identifier（`r` `#` `name`）を `name` 1 トークンへ正規化する。
+/// `pub fn r#fit_on_extra` が `fn` 直後のトークン `r` として扱われ宣言名の検査を迂回するのを塞ぐ
+/// （P2 指摘の是正）。`tokenize_including_punctuation` 自体は `r#ext` の検出に依存する既存の
+/// 検査（モデル化できない形の拒否）があるため変えず、宣言名を読む箇所だけで適用する。
+fn normalize_raw_identifier_tokens(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let is_ident = |t: Option<&String>| {
+            t.is_some_and(|t| t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        };
+        if tokens[i] == "r"
+            && tokens.get(i + 1).map(String::as_str) == Some("#")
+            && is_ident(tokens.get(i + 2))
+        {
+            out.push(tokens[i + 2].clone());
+            i += 3;
+        } else {
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// `tokens[j..]` の先頭から連続する `fn` 宣言の修飾子トークン
 /// （`unsafe`／`const`／`async`／`extern` およびその ABI 文字列リテラル。
 /// 任意順・0 個以上の繰り返し）を読み飛ばし、修飾子列の直後の index を
@@ -7743,6 +7768,9 @@ fn model_registry_save_usage_doctest_is_present_and_compiled() {
 
     // 自己テスト: 空入力・隠し行・ignore／no_run 指定は検出される。
     assert!(!doctest_probe_violations("t", &[], &[".save("]).is_empty());
+    // 隠し行の `# /*` と `# */` で表示行を包んだ呼び出しは通さない（P2 指摘の是正）。
+    let wrapped = ["```", "# /*", "registry.save(..)", "# */", "```"].map(String::from);
+    assert!(!doctest_probe_violations("t", &wrapped, &[".save("]).is_empty());
     let hidden = ["```", "# registry.save(..)", "```"].map(String::from);
     assert!(!doctest_probe_violations("t", &hidden, &[".save("]).is_empty());
     for info in ["ignore", "no_run"] {
@@ -19406,11 +19434,12 @@ fn param_groups_types_are_reachable_via_facade_only() {
 }
 
 /// doc コメント（`//!` または `///` の連続行）から、フェンス付きコードブロックを
-/// `(info 文字列, 表示される本文行)` として取り出す。`# ` で始まる隠し行は
-/// コンパイルされるが表示されないため、本文行には含めない。
-fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<String>)> {
+/// `(info 文字列, 本文行)` として取り出す。本文行は `(行, 表示されるか)` で、`# ` で始まる隠し行は
+/// コンパイルされるが表示されないため `false` とし、rustdoc と同じく `# ` 接頭辞を除いた実コードを
+/// 保持する。隠し行も字句解析の対象にするため（`# /*` と `# */` で表示行を包む迂回を塞ぐ。P2 指摘の是正）。
+fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<(String, bool)>)> {
     let mut blocks = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
+    let mut current: Option<(String, Vec<(String, bool)>)> = None;
     for line in doc_lines {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("```") {
@@ -19418,11 +19447,14 @@ fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<String>)> {
                 Some(done) => blocks.push(done),
                 None => current = Some((rest.trim().to_string(), Vec::new())),
             }
-        } else if let Some((_, body)) = current.as_mut()
-            && t != "#"
-            && !t.starts_with("# ")
-        {
-            body.push(t.to_string());
+        } else if let Some((_, body)) = current.as_mut() {
+            if t == "#" {
+                body.push((String::new(), false));
+            } else if let Some(code) = t.strip_prefix("# ") {
+                body.push((code.to_string(), false));
+            } else {
+                body.push((t.to_string(), true));
+            }
         }
     }
     blocks
@@ -19468,10 +19500,22 @@ fn doctest_probe_violations(label: &str, doc_lines: &[String], needles: &[&str])
         .iter()
         .filter(|(info, _)| info.is_empty() || info == "rust")
         .filter(|(_, body)| {
-            // コメント・文字列リテラルだけに現れる語では通さない（P2 指摘の是正）。
-            let joined = body.join("\n");
+            // コメント・文字列リテラルだけに現れる語では通さない（P2 指摘の是正）。隠し行も含めて
+            // 字句解析し、その結果のうち表示行だけで語を数える。行数が合わないブロックは通さない。
+            let joined = body
+                .iter()
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let code: String = strip_comments_and_literals(&joined).into_iter().collect();
-            needles.iter().all(|n| code.lines().any(|l| l.contains(n)))
+            let code_lines: Vec<&str> = code.split('\n').collect();
+            code_lines.len() == body.len()
+                && needles.iter().all(|n| {
+                    code_lines
+                        .iter()
+                        .zip(body.iter())
+                        .any(|(cl, (_, visible))| *visible && cl.contains(n))
+                })
         })
         .count();
     if compiled == 0 {
@@ -27763,6 +27807,7 @@ fn predict_batch_input_violations(src: &str) -> Vec<String> {
 /// `impl <type_name> { … }` ブロック群の深さ 0（ブロック直下）にある `pub fn` 名
 /// （`pub(crate)` 等は含めない）を昇順で返す。
 fn pb_pub_fn_names_in_inherent_impls(tokens: &[String], type_name: &str) -> Vec<String> {
+    let tokens = &normalize_raw_identifier_tokens(tokens);
     let mut out = Vec::new();
     // `impl T {` に加え、型を修飾パスで書いた `impl crate::compat::T {` も対象にする
     // （`::` は ":" ":" の 2 トークン。ジェネリクス・trait impl は従来どおり対象外）。
@@ -46819,7 +46864,15 @@ fn distributed_usage_doctest_is_present_and_compiled() {
         &["DistributedConfig::builder(1, 0", "Communicator::init"],
     );
     assert!(v.is_empty(), "{v:?}");
-    let blocks = doc_fenced_blocks(&doc);
+    let blocks: Vec<(String, Vec<String>)> = doc_fenced_blocks(&doc)
+        .into_iter()
+        .map(|(i, b)| {
+            (
+                i,
+                b.into_iter().filter(|(_, v)| *v).map(|(l, _)| l).collect(),
+            )
+        })
+        .collect();
     assert!(
         blocks.iter().any(|(info, body)| info == "no_run"
             && body
@@ -54938,7 +54991,7 @@ fn check_fit_on_surface(training_src: &str) -> Result<(), String> {
 /// 型の別名経由の inherent impl でも見落とさない（`pub(crate) fn` は対象外）。
 fn fit_on_pub_fn_names_anywhere(src: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
-    let tokens = tokenize_including_punctuation(&cleaned);
+    let tokens = normalize_raw_identifier_tokens(&tokenize_including_punctuation(&cleaned));
     // `pub` の直後に `unsafe`／`const`／`async`／`extern "ABI"` が挟まる宣言も拾う
     // （`skip_fn_declaration_qualifiers`。`declares_pub_fn` と同じ扱い）。
     let mut names = Vec::new();
@@ -55114,6 +55167,16 @@ fn facade_fit_on_surface_detects_each_category() {
     // `pub(crate)` は対象外のまま。
     assert!(
         fit_on_pub_fn_names_anywhere("impl S { pub(crate) async fn fit_on_x() {} }").is_empty()
+    );
+    // raw identifier の追加公開メソッドも検出する（`r#` を正規化。P2 指摘の是正）。
+    assert_eq!(
+        fit_on_pub_fn_names_anywhere("type S = Sequential;\nimpl S { pub fn r#fit_on_extra() {} }"),
+        vec!["fit_on_extra".to_string()]
+    );
+    let raw = tokenize_including_punctuation("impl Sequential { pub fn r#fit_on_extra() {} }");
+    assert_eq!(
+        pb_pub_fn_names_in_inherent_impls(&raw, "Sequential"),
+        vec!["fit_on_extra".to_string()]
     );
     // 利用例の呼び出しがコメント・文字列だけに置換された場合は通さない。
     let only_comment = vec![

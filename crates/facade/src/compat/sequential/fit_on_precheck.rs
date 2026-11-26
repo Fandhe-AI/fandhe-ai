@@ -8,7 +8,10 @@
 //!   新しい層を足すとここがコンパイルエラーになり、判定の更新が強制される（許可リスト方式。
 //!   `contains_resident_unsupported_layer` は拒否リスト方式で素通りがあるため、多層防御の
 //!   併用にとどめる）。
-//! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` と同じ条件を store なしで判定する。
+//! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` に相当する条件を store なしで
+//!   判定する。ただし E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため
+//!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
+//!   その計画を評価経路で使う結線は #4377 の担当（決定記録 §17 と同様）。
 //! - デバイス能力（`MemoryOps`）の判定。
 //!
 //! # 呼び出し元
@@ -88,7 +91,9 @@ enum Class {
 
 /// デバイス種別ごとの常駐学習チェーン向け静的能力（実装の有無だけ。初期化は伴わない）。
 /// 決定記録 §4 E1・§6。バックエンドの実装状況（`memory_ops` と活性化フックの上書き）を写した表で、
-/// `Device` を網羅 match するため、新しいデバイスを足すとここがコンパイルエラーになる。
+/// `Device` は `non_exhaustive` で `_` 腕が新しいデバイスも受けるため、デバイスを足してもコンパイル
+/// エラーにはならない。未登録のデバイスは既定で未対応（fail-closed）となり、対応するときは
+/// 明示の腕を足す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::compat) struct DeviceFitCaps {
     /// `MemoryOps` を実装するか（ROCm は未実装）。
