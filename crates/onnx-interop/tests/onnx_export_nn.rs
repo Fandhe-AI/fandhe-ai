@@ -477,3 +477,89 @@ fn rank_mismatch_without_axis_swap_layers_is_not_rejected_like_main() {
     ];
     assert!(export_nn::graph_from_layers(&layers).is_ok());
 }
+
+/// 軸入れ替え層を含む層列は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する
+/// （PR #4465 レビュー P1。途中の層でランクを見失わない）。
+#[test]
+fn axis_swap_sequences_check_rank_consistency_over_whole_scan() {
+    use fandhe_ai_autodiff::nn::activation::Softmax;
+    use fandhe_ai_autodiff::nn::{Conv2d, Permute, Transpose};
+    let mut rng = Xorshift64Star::new(0x4408);
+    let conv = || -> Box<dyn Module> {
+        Box::new(Conv2d::new(2, 4, [3, 3], [1, 1], [0, 0], [1, 1], 1, false, 0x4408).unwrap())
+    };
+    let permute = |d: Vec<usize>| -> Box<dyn Module> { Box::new(Permute::new(d).unwrap()) };
+    let unsupported = |layers: Vec<Box<dyn Module>>, index: usize, kind: &str| {
+        match export_nn::graph_from_layers(&layers) {
+            Err(ExportError::UnsupportedLayer {
+                index: i,
+                layer_kind,
+            }) => assert_eq!((i, layer_kind), (index, kind)),
+            other => panic!("UnsupportedLayer を期待: {:?}", other.map(|_| ())),
+        }
+    };
+    // 指摘の 2 例。
+    unsupported(
+        vec![
+            permute(vec![0, 1]),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            conv(),
+        ],
+        2,
+        "Conv2d",
+    );
+    unsupported(
+        vec![
+            conv(),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            Box::new(Transpose::new(1, 1).unwrap()),
+        ],
+        1,
+        "Linear",
+    );
+    // 軸入れ替え層が後ろにある矛盾。
+    unsupported(
+        vec![
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            permute(vec![0, 2, 1]),
+        ],
+        1,
+        "Permute",
+    );
+    // 軸入れ替え層が前にある矛盾。
+    unsupported(
+        vec![
+            permute(vec![0, 2, 1]),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        ],
+        1,
+        "Linear",
+    );
+    // ランクを確定しない層を挟んでも引き継がれる。
+    unsupported(
+        vec![
+            permute(vec![0, 2, 1]),
+            Box::new(Relu),
+            Box::new(Softmax::new(1)),
+            conv(),
+        ],
+        3,
+        "Conv2d",
+    );
+    // 整合する層列は成功する（ランクを保つ層を挟む）。
+    let ok: Vec<Box<dyn Module>> = vec![
+        permute(vec![0, 1, 2, 3]),
+        Box::new(Relu),
+        Box::new(Softmax::new(1)),
+        conv(),
+        Box::new(Transpose::new(1, 2).unwrap()),
+    ];
+    assert!(export_nn::graph_from_layers(&ok).is_ok());
+    let ok2: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Relu),
+        Box::new(Transpose::new(1, 1).unwrap()),
+        Box::new(linear_from_rng(&mut rng, 2, 2, true)),
+    ];
+    assert!(export_nn::graph_from_layers(&ok2).is_ok());
+}

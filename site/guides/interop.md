@@ -158,9 +158,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
   `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合、
   先行層のランクと矛盾する場合は `OnnxError::UnsupportedLayer` になります。
-  ランクの照合は `Permute`／`Transpose` が絡む構成に限ります。`Softmax` の `dim` は
-  入力ランクと照合せず、軸入れ替え層を含まない `Conv2d → Linear` のようなランク矛盾も
-  従来どおり拒否しません（`from_sequential`／export の成否は軸入れ替え層を除き変わりません）。
+  export が検証するランクの範囲は次のとおりです。`Permute`／`Transpose` を 1 つでも含む
+  層列では、走査全体で `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）のランクが
+  そろうかを検査し、矛盾すれば `UnsupportedLayer` を返します（`ReLU`・`Sigmoid`・
+  `Softmax`・`LayerNorm`・`GELU` を挟んでもランクは引き継がれます）。軸入れ替え層を含まない層列では
+  ランクを検査せず、`Softmax` の `dim` もランクと照合しません（従来どおり）。そのため
+  `Conv2d → Linear` のように実行時に Shape エラーになる構成でも `from_sequential` は成功します。
+  実行時（`predict`・書き出したモデルの `run`）には、`Linear` はランク 2、`Conv2d` はランク 4
+  （NCHW）の入力、`Softmax` は `dim` が入力ランクの範囲内であることが必要です。
 - 空の `Sequential`（層 0 個）は `OnnxError::InvalidModel` で拒否され
   ます。
 - `value_info` は常に空で書き出されます（前節と同じ制約）。

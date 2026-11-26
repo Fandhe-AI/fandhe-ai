@@ -54482,6 +54482,40 @@ fn axis_swap_export_violations_4404(
     v
 }
 
+/// 宣言検査の走査対象から除くのは autodiff の正規ファイル（`<root>/../autodiff/src/nn/module.rs`）
+/// だけで、完全なパスで指定する。`ends_with("nn/module.rs")` では facade の
+/// `src/nn/module.rs` まで除外してしまう（PR #4465 レビュー）。
+fn retain_others_except_autodiff_module_4404(others: &mut Vec<(String, String)>, root: &Path) {
+    let canonical = root.join("../autodiff/src/nn/module.rs");
+    others.retain(|(p, _)| Path::new(p) != canonical);
+}
+
+#[test]
+fn axis_swap_guard_keeps_facade_nn_module_in_scan_issue_4404() {
+    let root = Path::new("/r/crates/facade");
+    let mut others = vec![
+        (
+            "/r/crates/facade/../autodiff/src/nn/module.rs".to_string(),
+            "a".to_string(),
+        ),
+        (
+            "/r/crates/facade/src/nn/module.rs".to_string(),
+            "fn as_permute() {}".to_string(),
+        ),
+    ];
+    retain_others_except_autodiff_module_4404(&mut others, root);
+    assert_eq!(others.len(), 1);
+    assert!(others[0].0.ends_with("facade/src/nn/module.rs"));
+    // facade の同名ファイルに想定外の宣言があれば検出される。
+    let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
+    let io = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n match s {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n _ => None,\n }\n}\nfn spec_from_kind(k: &str) {\n match k {\n \"permute\" => {\n }\n \"transpose\" => {\n }\n _ => {}\n }\n}\n";
+    let v = axis_swap_export_violations_4404(good_mod, io, &others);
+    assert!(
+        v.iter().any(|m| m.contains("facade/src/nn/module.rs")),
+        "{v:?}"
+    );
+}
+
 #[test]
 fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
     let root = facade_crate_root();
@@ -54491,7 +54525,7 @@ fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
     for krate in ["../autodiff/src", "../onnx-interop/src", "src"] {
         collect_rs_3844(&root.join(krate), &mut others);
     }
-    others.retain(|(p, _)| !p.ends_with("nn/module.rs"));
+    retain_others_except_autodiff_module_4404(&mut others, &root);
     let v = axis_swap_export_violations_4404(&module, &model_io, &others);
     assert!(v.is_empty(), "承認外の差分: {v:#?}");
 }

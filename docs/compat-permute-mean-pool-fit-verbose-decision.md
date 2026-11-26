@@ -136,7 +136,7 @@
 | tape と host 経路の bit 一致 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 構築時の拒否 | #4403・#4406 | CI | 未実測 | 未実測 | 未実測 |
 | 保存の往復・非信頼 manifest の表駆動 | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
-| ONNX 往復（permute・transpose。ランク 3（`add_permute` 後の `add_transpose`）／4（`Conv2d` 後）の `perm` 差、ランク不確定時・先行層と後続層のランク矛盾〈ランク 3 の `add_permute` 後の `Conv2d`。軸入れ替え層を含まない矛盾と Softmax の `dim` は拒否しない〉の `UnsupportedLayer` を含む）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
+| ONNX 往復（permute・transpose。ランク 3（`add_permute` 後の `add_transpose`）／4（`Conv2d` 後）の `perm` 差、ランク不確定時・先行層と後続層のランク矛盾〈ランク 3 の `add_permute` 後の `Conv2d`。軸入れ替え層を含む層列だけ走査全体で照合し、含まない層列の矛盾と Softmax の `dim` は拒否しない〉の `UnsupportedLayer` を含む）と `UnsupportedLayer` 固定（mean・Transformer） | #4404・#4407 | CI | 未実測 | 未実測 | 未実測 |
 | Transformer→`add_mean`→linear の `fit`・保存の結合 | #4407 | CI | 未実測 | 未実測 | 未実測 |
 | verbose の整形・出力先・ON／OFF の bit 一致 | #4408 | CI | 未実測 | 未実測 | 未実測 |
 
@@ -203,8 +203,8 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - 検証順（非信頼 manifest）: 固定キー集合（余分・欠落を拒否）→ 正準な整数表記 → 上限（`size_len` は 1..=8。`Vec::with_capacity` より先）→ 順列・次元の意味検査は `add_permute`／`add_transpose` に任せる（`ModelIoError::Autodiff`）。保存時は 9 軸以上の permute を `UnsupportedModel` で拒否する（保存先は作らない）
 - kind 数: 82 → 85 に確定（`permute`・`transpose`・`mean`。#4404 と #4407 の合算）；旧記録 82 → 84（`permute`・`transpose`。`mean` kind の #4407 とは別に加算。#4407 が先にマージされた場合は合算値へ更新する）
 - ONNX export: autodiff `Module` に既定 `None` の内部フック `as_permute`／`as_transpose` を追加（`as_sigmoid` と同型。facade の公開面は不変）。`export_nn` が層を先頭から走査して入力ランクを追跡する（`Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定。`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／`GELU` はランクを保つ）。`Transpose` はランクが確定している場合だけ、恒等順列の 2 軸入れ替えを明示 `perm` で出力する（`perm: None` は使わない）
-- 拒否する構成（`OnnxError::UnsupportedLayer`。拒否した層の `index` と具体名を報告）: ランク不確定の `Transpose`、`dim0`／`dim1` がランク以上、`Permute`／`Transpose` が絡む確定済みランクとの矛盾（`Permute` 自身の矛盾、または軸入れ替え層由来のランクと矛盾する `Linear`／`Conv2d`。例: ランク 3 の `add_permute` の後の `Conv2d`）
-- 互換への影響: なし（既存の層の挙動は main と同じ）。ランク矛盾の拒否は軸入れ替え層が絡む場合に限り、軸入れ替え層を含まない `Conv2d → Linear` 等の矛盾は従来どおり export が `Ok` になる。`Softmax` の `dim` もランクと照合しない（所有者判断 2026-11-26〈PR #4465 レビュー P1〉。一度入れた `dim < rank` 照合は外した）。§10 が許す拒否は `Permute`／`Transpose` 関連だけ
+- 拒否する構成（`OnnxError::UnsupportedLayer`。拒否した層の `index` と具体名を報告）: ランク不確定の `Transpose`、`dim0`／`dim1` がランク以上、軸入れ替え層を含む層列での、走査全体のランク矛盾（`Linear`／`Conv2d`／`Permute`。例: ランク 3 の `add_permute` の後の `Conv2d`）
+- 互換への影響: なし（既存の層の挙動は main と同じ）。ランクの整合検査は 2 段で行う: 先に層列が `Permute`／`Transpose` を含むかを判定し、含む層列だけ走査全体で `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）のランクがそろうかを検査して矛盾を `UnsupportedLayer` で拒否する（ランクを確定しない層を挟んでも引き継ぐ。途中で状態を消さない。例: `Permute([0,1]) → Linear → Conv2d`、`Conv2d → Linear → Transpose(1,1)`）。含まない層列は検査せず、`Conv2d → Linear` 等の矛盾も従来どおり export が `Ok` になる（実行時に必要なランクは `Linear`=2・`Conv2d`=4・`Softmax` の `dim` は入力ランクの範囲内で、検証は実行時の Shape エラーに委ねる）。`Softmax` の `dim` はランクと照合しない（所有者判断 2026-11-26〈PR #4465 レビュー P1〉）。§10 が許す拒否は `Permute`／`Transpose` 関連だけ
 - 数値契約: 軸入れ替え（`Permute`／`Transpose`）自体は純粋なデータ移動で、値のビットを保つ。モデル全体の bit 一致は別の条件に依存する。`Linear`／`ReLU`／軸入れ替えだけのモデルで ONNX roundtrip が `predict` と bit 一致するのは、ReLU 入力に NaN がなく、±0.0 の符号が結果に影響しない場合に限る（CPU の `ReLU` は `x.max(0.0)` で NaN に 0 を返し、ONNX 側は NaN を伝播する。`Permute → ReLU` のように GEMM を含まない構成でもこの差は出る）。`Conv2d` 等を含む場合は REQ-2 統一複合判定
 - GPU 実機は未実測（新しい Op・カーネルがなく既存の `Op::Permute`／`Transpose` に依拠）。依存・tolerance・baseline・spec・CI は不変
 - テスト: `crates/facade/tests/compat_sequential_permute_transpose.rs`（保存往復・9 軸・v1・非信頼 manifest・Functional・ONNX 往復・拒否）、`crates/onnx-interop/tests/onnx_export_nn.rs`（`perm` 値とランク伝播）、`crates/facade/tests/api_surface.rs`（#4404 正ガード）、`crates/facade/src/compat/model_io.rs` 内部テスト（全 kind 往復・スキーマ違反の表）

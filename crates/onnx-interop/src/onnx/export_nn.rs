@@ -35,9 +35,11 @@
 //! 入力ランクが確定して初めて書けるため、層列を先頭から走査して「現在のランク」を追跡する:
 //! `Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定し、`ReLU`／`Sigmoid`／`Softmax`／
 //! `LayerNorm`／`GELU` はランクを保つ。`Transpose` はランクが未確定なら推測せず
-//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。軸入れ替え層が絡むランクの
-//! 矛盾（例: ランク 3 の `Permute` の後の `Conv2d`）も `UnsupportedLayer` で拒否する。
-//! 軸入れ替え層を含まない `Conv2d → Linear` 等の矛盾は従来どおり拒否しない（main と同じ）。`Softmax` の
+//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。層列が軸入れ替え層を
+//! 1 つでも含む場合は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査し、
+//! 矛盾（例: ランク 3 の `Permute` の後の `Conv2d`、`Conv2d → Linear → Transpose`）を
+//! `UnsupportedLayer` で拒否する（ランクを確定しない層を挟んでも引き継ぐ）。
+//! 軸入れ替え層を含まない層列の `Conv2d → Linear` 等の矛盾は従来どおり拒否しない（main と同じ）。`Softmax` の
 //! `dim` はランクと照合しない（従来どおり）。
 //! ランク依存の `perm: None`（軸反転）は使わない。
 //!
@@ -256,19 +258,18 @@ fn layer_kind_name(layer: &dyn Module) -> &'static str {
 }
 
 /// 層が要求する入力ランクと現在のランクを照合し、通過後のランク（`expected`）を返す。
-/// 矛盾（確定済みランク ≠ `expected`）を [`ExportError::UnsupportedLayer`] で拒否するのは、
-/// 軸入れ替え層自身（`is_permute_layer`）か現在のランクが軸入れ替え層由来（`from_permute`）の
-/// ときだけ（イシュー #4404）。`Linear`／`Conv2d` 同士の矛盾は従来どおり拒否しない。
+/// `strict`（層列が軸入れ替え層を 1 つでも含む）のときだけ、確定済みランク ≠ `expected` を
+/// [`ExportError::UnsupportedLayer`] で拒否する。含まない層列は従来どおり拒否しない
+/// （`from_sequential`／export の成否を main と同じに保つ。イシュー #4404・決定記録 §10）。
 fn require_rank(
     index: usize,
     current: Option<usize>,
-    from_permute: bool,
+    strict: bool,
     expected: usize,
     layer_kind: &'static str,
-    is_permute_layer: bool,
 ) -> Result<usize, ExportError> {
     match current {
-        Some(r) if r != expected && (from_permute || is_permute_layer) => {
+        Some(r) if strict && r != expected => {
             Err(ExportError::UnsupportedLayer { index, layer_kind })
         }
         _ => Ok(expected),
@@ -310,10 +311,12 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
     let mut current_output = GRAPH_INPUT_NAME.to_string();
     // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。モジュール冒頭「対応層」節）。
     let mut rank: Option<usize> = None;
-    // 現在のランクが `Permute`／`Transpose` に由来する（確定または通過した）か。ランクの矛盾で
-    // 拒否するのは軸入れ替え層が絡む場合だけで、`Linear`／`Conv2d` 同士の矛盾は従来どおり拒否しない
-    // （`from_sequential`／export の成否を main と同じに保つ。決定記録 §10 は軸入れ替え関連のみ許す）。
-    let mut rank_from_permute = false;
+    // 2 段目の検査の要否。層列が軸入れ替え層を 1 つでも含むときだけ、走査全体で
+    // `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する（途中で状態を消さない）。
+    // 含まない層列はランクを照合せず main と同じ挙動のまま（決定記録 §10 は軸入れ替え関連のみ許す）。
+    let strict_rank = layers
+        .iter()
+        .any(|l| l.as_permute().is_some() || l.as_transpose().is_some());
 
     for (index, layer) in layers.iter().enumerate() {
         let is_last = index + 1 == layers.len();
@@ -324,15 +327,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
         };
 
         if let Some(linear) = layer.as_linear() {
-            rank = Some(require_rank(
-                index,
-                rank,
-                rank_from_permute,
-                2,
-                "Linear",
-                false,
-            )?);
-            rank_from_permute = false;
+            rank = Some(require_rank(index, rank, strict_rank, 2, "Linear")?);
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3048）の `weight()` は
             // 生の一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if linear.is_parametrized() {
@@ -589,15 +584,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 initializers: Vec::new(),
             });
         } else if let Some(conv) = layer.as_conv2d() {
-            rank = Some(require_rank(
-                index,
-                rank,
-                rank_from_permute,
-                4,
-                "Conv2d",
-                false,
-            )?);
-            rank_from_permute = false;
+            rank = Some(require_rank(index, rank, strict_rank, 4, "Conv2d")?);
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3049）の `weight()` は生の
             // 一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if conv.is_parametrized() {
@@ -705,12 +692,10 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
             rank = Some(require_rank(
                 index,
                 rank,
-                rank_from_permute,
+                strict_rank,
                 dims.len(),
                 "Permute",
-                true,
             )?);
-            rank_from_permute = true;
             let perm = usize_slice_to_i64(index, "Permute の dims", dims)?;
             insert_name(out_name.clone())?;
             planned.push(PlannedLayer {
@@ -734,7 +719,6 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                     });
                 }
             };
-            rank_from_permute = true;
             let mut perm: Vec<usize> = (0..r).collect();
             perm.swap(dim0, dim1);
             let perm = usize_slice_to_i64(index, "Transpose の perm", &perm)?;
