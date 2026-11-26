@@ -7,8 +7,9 @@
 //! エラーを捨てる出力補助」に限る。`training.rs`（`Sequential` の fit 6 入口が
 //! 共有する `run_fit`）と `functional/train.rs`（`FunctionalModel::fit`）から
 //! 呼ばれ、公開面には何も出さない（全て `pub(super)`）。列の集合と順序は
-//! `logger_io::columns` を、値の取り出しは `logger_io::collect_values` を再利用する
-//! （`CsvLogger` と同じ列・同じ `f32::to_string()` 表記）。
+//! `training.rs` の `run_fit` が `logger_io::columns` で、値の取り出しは同じく
+//! `logger_io::collect_values` で求めて渡す（本ファイルは `logger_io` を呼ばない。
+//! `CsvLogger` と同じ列・同じ `f32::to_string()` 表記）。
 //!
 //! # ロックの契約
 //!
