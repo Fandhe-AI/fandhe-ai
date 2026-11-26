@@ -223,6 +223,7 @@ mod cuda {
 
     /// bit 不一致が実測で出た構成の判定（RTX 3060・sm_86 の実測は決定記録 §10 の #4372 記録）。Gelu・MSE は bit 一致が
     /// 成立したため `BitExact` で固定し、CE と Sigmoid を含む構成（Tape 側がホストの `eval::sigmoid`）は REQ-2 判定にする。
+    /// 切り替えは構成ごとで機材を問わない（#4369・#4371 と同じ。不一致を記録していない構成は bit 一致が既定）。
     const CMP: Cmp = Cmp::BitOrComposite;
 
     fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig, cmp: Cmp) {
