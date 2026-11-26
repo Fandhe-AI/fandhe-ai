@@ -423,22 +423,48 @@ impl EarlyStopping {
         epoch_local: usize,
         snapshot: impl FnOnce() -> HashMap<String, Tensor<f32>>,
     ) -> bool {
+        match self.try_observe(value, epoch_local, || {
+            Ok::<_, std::convert::Infallible>(snapshot())
+        }) {
+            Ok(stop) => stop,
+            // `Infallible` は値を持たないため到達しない。
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::observe`] の失敗できる版（イシュー #4377）。GPU の fit（`fit_on`）は重みのスナップショットを
+    /// 常駐 store から非同期に取得するため、取得が `Err` になりうる。判定式は [`Self::observe`] と共有し
+    /// （`observe` はこのメソッドへ委譲する）、**改善かつ `restore_best_weights` のときは取得に成功してから**
+    /// `best`／`best_epoch`／`wait`／スナップショットをまとめて確定する。取得が `Err` のときはこれらを
+    /// 変えずに `Err` を返す（取得失敗した値を最良値として確定しない）。非改善の分岐は `observe` と同じで
+    /// クロージャを呼ばない（`restore_best_weights = false` でも呼ばない＝転送 0）。
+    pub(super) fn try_observe<E>(
+        &mut self,
+        value: f32,
+        epoch_local: usize,
+        snapshot: impl FnOnce() -> Result<HashMap<String, Tensor<f32>>, E>,
+    ) -> Result<bool, E> {
         let best_so_far = self.best.unwrap_or(self.mode.initial_best());
         if self.mode.is_improvement(value, best_so_far, self.min_delta) {
+            let state = if self.restore_best_weights {
+                Some(snapshot()?)
+            } else {
+                None
+            };
             self.best = Some(value);
             self.best_epoch = Some(epoch_local);
             self.wait = 0;
-            if self.restore_best_weights {
-                self.best_state = Some(snapshot());
+            if state.is_some() {
+                self.best_state = state;
             }
-            false
+            Ok(false)
         } else {
             self.wait += 1;
             if self.wait >= self.patience {
                 self.stopped_epoch = Some(epoch_local);
-                true
+                Ok(true)
             } else {
-                false
+                Ok(false)
             }
         }
     }
@@ -579,29 +605,64 @@ impl ModelCheckpoint {
     /// 呼び出し元（`training.rs::run_fit`）は `Err` を
     /// `AutodiffError` へ写像して fit 全体を打ち切る。
     pub(super) fn observe(&mut self, value: f32, model: &Sequential) -> Result<(), SaveError> {
+        match self.try_observe(value, || {
+            Ok::<_, std::convert::Infallible>(model.state_dict())
+        }) {
+            Ok(()) => Ok(()),
+            Err(CheckpointObserveError::Save(e)) => Err(e),
+            Err(CheckpointObserveError::Snapshot(never)) => match never {},
+        }
+    }
+
+    /// [`Self::observe`] の失敗できる版（イシュー #4377）。スナップショットの取得元を呼び出し側が
+    /// クロージャで渡す（GPU の fit は常駐 store から取得するため取得が失敗しうる）。順序は
+    /// 「取得条件の判定（`improved || !save_best_only`）→ 取得 → 永続化（`to_file` があれば）→ 両方成功で
+    /// `best`／`best_epoch`／`state` を確定」。取得が失敗したときは永続化せず何も確定しない
+    /// （[`CheckpointObserveError::Snapshot`]）。永続化の失敗は [`Self::observe`] と同じ扱いで
+    /// （[`CheckpointObserveError::Save`]）確定しない。`epoch_count` はどの失敗でも進める
+    /// （既存の永続化失敗と同じ。呼び出し済みの副作用を巻き戻さない）。取得条件を満たさない epoch では
+    /// クロージャを呼ばない（転送 0）。
+    pub(super) fn try_observe<E>(
+        &mut self,
+        value: f32,
+        snapshot: impl FnOnce() -> Result<HashMap<String, Tensor<f32>>, E>,
+    ) -> Result<(), CheckpointObserveError<E>> {
         let best_so_far = self.best.unwrap_or(self.mode.initial_best());
         let improved = self.mode.is_improvement(value, best_so_far, 0.0);
-        let mut persist_result = Ok(());
+        let mut result = Ok(());
         if improved || !self.save_best_only {
-            let state = model.state_dict();
-            if let Some(path) = &self.file_path {
-                persist_result = persist(path, &state);
-            }
-            // 永続化に成功した場合（`file_path` 未設定で persist_result が
-            // 常に `Ok` のままの場合を含む）のみ in-memory 側をコミットする。
-            // 失敗時は `best`／`best_epoch`／`state` を書き換えないまま
-            // 据え置き、次回 observe での再試行を可能にする（doc 節参照）。
-            if persist_result.is_ok() {
-                if improved {
-                    self.best = Some(value);
-                    self.best_epoch = Some(self.epoch_count);
+            match snapshot() {
+                Err(e) => result = Err(CheckpointObserveError::Snapshot(e)),
+                Ok(state) => {
+                    let persist_result = match &self.file_path {
+                        Some(path) => persist(path, &state),
+                        None => Ok(()),
+                    };
+                    // 永続化に成功した場合（`file_path` 未設定を含む）のみ in-memory 側をコミットする。
+                    // 失敗時は `best`／`best_epoch`／`state` を据え置き、次回の再試行を可能にする。
+                    match persist_result {
+                        Ok(()) => {
+                            if improved {
+                                self.best = Some(value);
+                                self.best_epoch = Some(self.epoch_count);
+                            }
+                            self.state = Some(state);
+                        }
+                        Err(e) => result = Err(CheckpointObserveError::Save(e)),
+                    }
                 }
-                self.state = Some(state);
             }
         }
         self.epoch_count += 1;
-        persist_result
+        result
     }
+}
+
+/// [`ModelCheckpoint::try_observe`] の失敗種別（イシュー #4377）。`Snapshot` は重みの取得失敗
+/// （呼び出し側が渡したクロージャのエラー）、`Save` は safetensors への永続化失敗。
+pub(super) enum CheckpointObserveError<E> {
+    Snapshot(E),
+    Save(SaveError),
 }
 
 /// [`ModelCheckpoint::observe`] のファイル保存本体（private）。
@@ -2094,5 +2155,49 @@ mod tests {
         let mut ls = LrSchedule::plateau_with_monitor(sched, Monitor::Loss);
         let err = ls.advance(None).unwrap_err();
         assert!(matches!(err, AutodiffError::InvalidArgument(_)));
+    }
+    // イシュー #4377: 失敗できる observe。取得の `Err` では最良値を確定しない。
+    fn one_state() -> HashMap<String, Tensor<f32>> {
+        HashMap::from([(
+            "w".to_string(),
+            Tensor::from_slice(&[1.0_f32], &[1]).unwrap(),
+        )])
+    }
+
+    #[test]
+    fn early_stopping_try_observe_does_not_commit_when_the_snapshot_fails() {
+        let mut es = EarlyStopping::new(3).restore_best_weights(true);
+        let r = es.try_observe(1.0, 0, || Err::<HashMap<String, Tensor<f32>>, _>("boom"));
+        assert_eq!(r, Err("boom"));
+        assert_eq!((es.best_value(), es.best_epoch()), (None, None));
+        assert!(es.take_restore_state().is_none());
+        // 成功すれば確定する。restore なしではクロージャを呼ばない。
+        assert_eq!(
+            es.try_observe(1.0, 0, || Ok::<_, ()>(one_state())),
+            Ok(false)
+        );
+        assert_eq!(es.best_epoch(), Some(0));
+        assert!(es.take_restore_state().is_some());
+        let mut plain = EarlyStopping::new(3);
+        let r = plain.try_observe(1.0, 0, || -> Result<_, ()> { panic!("呼ばれない") });
+        assert_eq!(r, Ok(false));
+        assert_eq!(plain.best_epoch(), Some(0));
+    }
+
+    #[test]
+    fn model_checkpoint_try_observe_skips_the_snapshot_unless_it_would_save() {
+        let mut mc = ModelCheckpoint::new().monitor(Monitor::Loss);
+        assert!(mc.try_observe(1.0, || Ok::<_, ()>(one_state())).is_ok());
+        // 非改善（save_best_only = true）ではクロージャを呼ばず、epoch_count だけ進む。
+        assert!(
+            mc.try_observe(2.0, || -> Result<_, ()> { panic!("呼ばれない") })
+                .is_ok()
+        );
+        // 改善した epoch の取得失敗: best・state を確定しない。epoch_count は進む。
+        let r = mc.try_observe(0.5, || Err::<HashMap<String, Tensor<f32>>, _>("boom"));
+        assert!(matches!(r, Err(CheckpointObserveError::Snapshot("boom"))));
+        assert_eq!((mc.best_value(), mc.best_epoch()), (Some(1.0), Some(0)));
+        assert!(mc.try_observe(0.5, || Ok::<_, ()>(one_state())).is_ok());
+        assert_eq!((mc.best_value(), mc.best_epoch()), (Some(0.5), Some(3)));
     }
 }

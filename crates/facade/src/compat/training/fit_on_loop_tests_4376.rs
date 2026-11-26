@@ -37,12 +37,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // ---------------------------------------------------------------- 計数つきバックエンド
 
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     h2d: AtomicUsize,
     d2h: AtomicUsize,
     waits: AtomicUsize,
+    /// #4377 の注入: params だけの `download_many`（1 本・rank 1 のテンソル = 連結 params バッファ。
+    /// スナップショットと SGD の終了時の書き戻し）の通算回数。
+    pub(super) params_downloads: AtomicUsize,
+    /// #4377 の注入: `params_downloads` が通算でこの値（1 始まり。0 は無効）になった呼び出しを、
+    /// **計数した後に**失敗させる（失敗した試行も D2H・待ちに計上する。§12 の c_e）。
+    pub(super) fail_params_download_at: AtomicUsize,
     /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用。PR #4470）。
-    many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
+    pub(super) many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
     /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
     /// 本番経路は logits をホストへ転送しない。ここでの読み出しは `inner` の非計数の `download` で行い、
     /// 転送・待ちの計数には入れない（両経路の logits を §10 (iii) の前提検査へ使うためだけの記録）。
@@ -50,7 +56,7 @@ struct Counts {
 }
 
 impl Counts {
-    fn snap(&self) -> (usize, usize, usize) {
+    pub(super) fn snap(&self) -> (usize, usize, usize) {
         (
             self.h2d.load(Ordering::SeqCst),
             self.d2h.load(Ordering::SeqCst),
@@ -98,6 +104,14 @@ impl MemoryOps for CountMem {
             .collect::<Result<_, _>>()?;
         if let Ok(mut g) = self.c.many_shapes.lock() {
             g.push(out.iter().map(|t| t.shape().to_vec()).collect());
+        }
+        if out.len() == 1 && out[0].shape().len() == 1 {
+            let n = self.c.params_downloads.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.c.fail_params_download_at.load(Ordering::SeqCst) {
+                return Err(BackendError::InvalidArgument(
+                    "test: params download failed".to_string(),
+                ));
+            }
         }
         Ok(out)
     }
@@ -413,7 +427,7 @@ thread_local! {
     static FORCE_UNSUPPORTED: RefCell<bool> = const { RefCell::new(false) };
 }
 
-fn recording_runner<'a, 't>(
+pub(super) fn recording_runner<'a, 't>(
     store: &mut DeviceParamStore,
     tape: &'t fandhe_ai_autodiff::Tape,
     x: &ResidentInput,
@@ -441,12 +455,12 @@ fn recording_runner<'a, 't>(
 }
 
 /// 計数つき CPU を注入するガード。`Drop` で上書きを外す。
-struct Inject {
-    counts: Arc<Counts>,
+pub(super) struct Inject {
+    pub(super) counts: Arc<Counts>,
 }
 
 impl Inject {
-    fn new(runner: FitOnChainRunner) -> Self {
+    pub(super) fn new(runner: FitOnChainRunner) -> Self {
         let counts = Arc::new(Counts::default());
         let c2 = Arc::clone(&counts);
         CHAIN_COUNTS.with(|c| *c.borrow_mut() = Some(Arc::clone(&counts)));
@@ -476,19 +490,19 @@ impl Drop for Inject {
 
 // ---------------------------------------------------------------- フィクスチャ
 
-fn data(rows: usize, cols: usize, salt: f32) -> Tensor<f32> {
+pub(super) fn data(rows: usize, cols: usize, salt: f32) -> Tensor<f32> {
     let v = (0..rows * cols)
         .map(|k| ((k as f32) * 0.37 + salt).sin())
         .collect();
     Tensor::new(v, &[rows, cols]).expect("fixture")
 }
 
-fn labels(n: usize, classes: i32) -> Tensor<i32> {
+pub(super) fn labels(n: usize, classes: i32) -> Tensor<i32> {
     Tensor::new((0..n as i32).map(|i| (i * 7 + 3) % classes).collect(), &[n]).expect("labels")
 }
 
 /// 2 層 MLP（bias あり。P = 4 パラメータ）。
-fn mlp(out: usize) -> Sequential {
+pub(super) fn mlp(out: usize) -> Sequential {
     Sequential::new()
         .add_linear(4, 6, 11)
         .unwrap()
@@ -497,12 +511,12 @@ fn mlp(out: usize) -> Sequential {
         .unwrap()
 }
 
-fn compiled(mut m: Sequential, opt: Optimizer, loss: Loss) -> Sequential {
+pub(super) fn compiled(mut m: Sequential, opt: Optimizer, loss: Loss) -> Sequential {
     m.compile(opt, loss).expect("compile");
     m
 }
 
-fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
+pub(super) fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
     m.trainable_parameters()
         .iter()
         .map(|t| {
@@ -516,7 +530,7 @@ fn params_bits(m: &Sequential) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
+pub(super) fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
     let mut v: Vec<_> = m
         .optimizer_state_for_test()
         .into_iter()
@@ -538,12 +552,12 @@ fn state_bits(m: &Sequential) -> Vec<(String, Vec<u32>)> {
 
 impl Sequential {
     /// テスト用: optimizer の `state_dict()`（Adam 系だけ）。SGD は空。
-    fn optimizer_state_for_test(&self) -> HashMap<String, Tensor<f32>> {
+    pub(super) fn optimizer_state_for_test(&self) -> HashMap<String, Tensor<f32>> {
         let c = self.compiled.as_ref().expect("compiled");
         host_state(&c.optimizer)
     }
 
-    fn lr_for_test(&self) -> f32 {
+    pub(super) fn lr_for_test(&self) -> f32 {
         self.compiled.as_ref().expect("compiled").optimizer.lr()
     }
 }
@@ -556,13 +570,13 @@ fn host_state(o: &OptimizerState) -> HashMap<String, Tensor<f32>> {
     }
 }
 
-fn rng_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn rng_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::compat::global_rng_test_lock()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
 
-fn sgd() -> Optimizer {
+pub(super) fn sgd() -> Optimizer {
     Optimizer::Sgd(SgdConfig::new(0.05))
 }
 

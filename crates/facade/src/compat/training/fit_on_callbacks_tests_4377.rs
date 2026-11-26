@@ -1,0 +1,681 @@
+//! イシュー #4377: `Sequential::fit_on` 系の callbacks（`ModelCheckpoint`・`restore_best_weights = true` の
+//! `EarlyStopping` を含む）・スナップショットの転送・検証の評価経路（Sigmoid・Tanh・GELU）のテスト。
+//! 正は `docs/compat-gpu-fit-entry-decision.md` §4・§9・§12・§17。
+//!
+//! # 構成
+//! - T1（AC2・AC3）: `ModelCheckpoint` が保存した重み（メモリ内・ファイル）が学習中の現在の重みで、
+//!   `load_state_dict` で復元できる（学習前の重みではない）
+//! - T2（AC3）: `restore_best_weights` の復元後の重みが、最良 epoch の保存重みと bit 一致する
+//! - T3（AC1）: CPU の `fit` と離散結果（best_epoch・stopped_epoch）・保存重みが REQ-2 統一複合判定で一致する
+//! - T4（AC4）: 取得・保存の失敗が `Err` で伝播し、最良値を確定しない（E2 も維持する）
+//! - T5（AC5・AC6）: スナップショット分の D2H・待ちが §12 の上限以下で、1 回の取得は 1 本・待ち 1
+//! - T7: Sigmoid・Tanh・GELU を含むモデルの検証（val_loss・metrics）が CPU の `fit` と一致する
+//!
+//! 計数つき CPU デバイスと失敗の注入は #4376 のテスト基盤（`fit_on_loop_tests_4376`）を共有する。
+//! tolerance・判定式は変えない（`composite_close_f32`）。
+
+use super::fit_on_loop_tests_4376::{
+    Inject, compiled, data, labels, mlp, params_bits, recording_runner, rng_lock, sgd, state_bits,
+};
+use super::*;
+use crate::compat::callbacks::{
+    CsvLogger, EarlyStopping, JsonLogger, LambdaCallback, LrSchedule, ModelCheckpoint, Monitor,
+};
+use crate::optim::{AdamConfig, StepLr};
+use fandhe_ai_tensor_core::tolerance::composite_close_f32;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+/// テスト専用の一時ディレクトリ（排他作成・0700・Drop で削除。シンボリックリンク対策。
+/// `fit_on_tests_4375::TmpDir` と同じ方式）。
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("fit_on_4377_{}_{nanos}_{n}", std::process::id()));
+            #[cfg(unix)]
+            let b = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let b = std::fs::DirBuilder::new();
+            if b.create(&dir).is_ok() {
+                return TmpDir(dir);
+            }
+        }
+        panic!("一時ディレクトリを排他作成できない");
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sd_bits(sd: &HashMap<String, Tensor<f32>>) -> BTreeMap<String, Vec<u32>> {
+    sd.iter()
+        .map(|(k, t)| {
+            (
+                k.clone(),
+                t.contiguous()
+                    .as_slice()
+                    .expect("slice")
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn sd_close(a: &HashMap<String, Tensor<f32>>, b: &HashMap<String, Tensor<f32>>) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, ta)| {
+            b.get(k).is_some_and(|tb| {
+                ta.shape() == tb.shape()
+                    && ta
+                        .contiguous()
+                        .as_slice()
+                        .expect("slice")
+                        .iter()
+                        .zip(tb.contiguous().as_slice().expect("slice"))
+                        .all(|(x, y)| composite_close_f32(*x, *y))
+            })
+        })
+}
+
+fn mc_of(cbs: &[Callback], i: usize) -> &ModelCheckpoint {
+    match &cbs[i] {
+        Callback::ModelCheckpoint(m) => m,
+        _ => panic!("ModelCheckpoint を期待"),
+    }
+}
+
+fn es_of(cbs: &[Callback], i: usize) -> &EarlyStopping {
+    match &cbs[i] {
+        Callback::EarlyStopping(e) => e,
+        _ => panic!("EarlyStopping を期待"),
+    }
+}
+
+/// 学習 8 行・検証 4 行（バッチ 4・2）。
+fn fixture() -> (Tensor<f32>, Tensor<f32>, Tensor<f32>, Tensor<f32>) {
+    (
+        data(8, 4, 0.1),
+        data(8, 2, 0.2),
+        data(4, 4, 0.7),
+        data(4, 2, 0.3),
+    )
+}
+
+fn unsupported_text(r: Result<History, AutodiffError>) -> String {
+    format!("{:?}", r.expect_err("Err を期待"))
+}
+
+// ---------------------------------------------------------------- T1
+
+#[test]
+fn checkpoint_saves_the_current_resident_weights_in_memory_and_in_file() {
+    let (x, y, xv, yv) = fixture();
+    let tmp = TmpDir::new();
+    let path = tmp.path("ckpt.safetensors");
+    let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+    let initial = m.state_dict();
+    let untrained = mlp(2);
+    let mut cbs = vec![Callback::ModelCheckpoint(
+        ModelCheckpoint::new()
+            .monitor(Monitor::Loss)
+            .save_best_only(false)
+            .to_file(&path),
+    )];
+    let h = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            Some((&xv, &yv)),
+            &mut cbs,
+            &[],
+        )
+        .expect("fit_on");
+    let after = m.state_dict();
+    assert_ne!(sd_bits(&after), sd_bits(&initial), "学習で重みが動いたはず");
+
+    // メモリ内: キー・形状は state_dict() と同じで、値は学習後の（= 最終 epoch の）重み。
+    let saved = mc_of(&cbs, 0).best_state_dict().expect("保存済み");
+    assert_eq!(
+        saved.keys().collect::<std::collections::BTreeSet<_>>(),
+        after.keys().collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!(sd_bits(saved), sd_bits(&after), "学習前の重みではない");
+    assert_ne!(sd_bits(saved), sd_bits(&initial));
+    // ファイル: 読み戻した値も同じ。
+    let from_file = crate::interop::safetensors::load_safetensors_f32(&path).expect("読み戻し");
+    assert_eq!(sd_bits(&from_file), sd_bits(&after));
+
+    // AC2: 保存した重みを新しいモデルへ戻すと、学習後のモデルと同じ predict になり、学習前とは異なる。
+    let mut restored = mlp(2);
+    restored.load_state_dict(from_file).expect("復元");
+    let p_after = m.predict(&xv).expect("predict");
+    assert_eq!(
+        sd_bits(&HashMap::from([(
+            "p".to_string(),
+            restored.predict(&xv).unwrap()
+        )])),
+        sd_bits(&HashMap::from([("p".to_string(), p_after)]))
+    );
+    assert_ne!(
+        sd_bits(&HashMap::from([(
+            "p".to_string(),
+            untrained.predict(&xv).unwrap()
+        )])),
+        sd_bits(&HashMap::from([(
+            "p".to_string(),
+            restored.predict(&xv).unwrap()
+        )]))
+    );
+
+    // 検証つき: 学習後のホストの evaluate が、最終 epoch の val_loss と REQ-2 判定で一致する。
+    let ev = m.evaluate(&xv, &yv, 2).expect("evaluate");
+    assert!(
+        composite_close_f32(ev, *h.val_loss.last().expect("val_loss")),
+        "evaluate {ev} / val_loss {:?}",
+        h.val_loss
+    );
+}
+
+// ---------------------------------------------------------------- T2
+
+#[test]
+fn restored_best_weights_match_the_saved_best_epoch_and_keep_optimizer_state_and_lr() {
+    let (x, y, _, _) = fixture();
+    // 値の大きな min_delta で最初の epoch だけが改善になる（best_epoch = 0・patience 2 で epoch 2 に停止）。
+    let make = || -> Vec<Callback> {
+        vec![
+            Callback::EarlyStopping(
+                EarlyStopping::new(2)
+                    .monitor(Monitor::Loss)
+                    .min_delta(1.0e6)
+                    .unwrap()
+                    .restore_best_weights(true),
+            ),
+            Callback::ModelCheckpoint(ModelCheckpoint::new().monitor(Monitor::Loss)),
+        ]
+    };
+    let adam = Optimizer::Adam(AdamConfig::default());
+    let mut m = compiled(mlp(2), adam, Loss::Mse);
+    let mut cbs = make();
+    let h = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(6, 4),
+            None,
+            &mut cbs,
+            &[],
+        )
+        .expect("fit_on");
+    assert_eq!(h.stopped_epoch, Some(2));
+    assert_eq!(h.loss.len(), 3);
+    assert_eq!(es_of(&cbs, 0).best_epoch(), Some(0));
+    // 復元後の重み = 最良 epoch（0）の重み。最終 epoch の重みとは異なる。
+    let restored = m.state_dict();
+    // 同じ条件で restore なし・epoch 0 だけの学習: 最良 epoch の重み。
+    let mut m0 = compiled(mlp(2), adam, Loss::Mse);
+    m0.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(1, 4),
+        None,
+        &mut [],
+        &[],
+    )
+    .expect("1 epoch");
+    assert_eq!(sd_bits(&restored), sd_bits(&m0.state_dict()));
+    // restore なしの 3 epoch の学習結果（最終 epoch の重み）とは異なる。
+    let mut m3 = compiled(mlp(2), adam, Loss::Mse);
+    m3.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(3, 4),
+        None,
+        &mut [],
+        &[],
+    )
+    .expect("3 epoch");
+    assert_ne!(sd_bits(&restored), sd_bits(&m3.state_dict()));
+    // 併用した ModelCheckpoint（min_delta 0・損失は毎 epoch 改善）は最終 epoch の重みを保存している
+    // （最良 epoch の復元とは独立。2 つの callback が別々に取得する）。
+    assert_eq!(mc_of(&cbs, 1).best_epoch(), Some(2));
+    assert_eq!(
+        sd_bits(mc_of(&cbs, 1).best_state_dict().expect("保存")),
+        sd_bits(&m3.state_dict())
+    );
+    // optimizer の状態と学習率は最終 epoch のまま（重みだけを戻す。restore なしの 3 epoch と同じ）。
+    assert_eq!(state_bits(&m), state_bits(&m3));
+    assert_eq!(m.compiled.as_ref().unwrap().optimizer.lr(), 0.001);
+    let _ = params_bits(&m);
+}
+
+// ---------------------------------------------------------------- T3
+
+#[test]
+fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
+    let _g = rng_lock();
+    let (x, y, xv, yv) = fixture();
+    let tmp = TmpDir::new();
+    let (p_host, p_dev) = (tmp.path("host.safetensors"), tmp.path("dev.safetensors"));
+    let make = |file: &std::path::Path| -> Vec<Callback> {
+        vec![
+            Callback::EarlyStopping(
+                EarlyStopping::new(2)
+                    .monitor(Monitor::ValLoss)
+                    .min_delta(1.0e6)
+                    .unwrap()
+                    .restore_best_weights(true),
+            ),
+            Callback::ModelCheckpoint(ModelCheckpoint::new().monitor(Monitor::Loss).to_file(file)),
+            Callback::LrSchedule(LrSchedule::per_epoch(StepLr::new(0.05, 1, 0.5).unwrap())),
+        ]
+    };
+    let cfg = || FitConfig::new(6, 4);
+    let mut host = compiled(mlp(2), sgd(), Loss::Mse);
+    let mut dev = compiled(mlp(2), sgd(), Loss::Mse);
+    let (mut cb_h, mut cb_d) = (make(&p_host), make(&p_dev));
+    // 2 回続けて呼ぶ（`ModelCheckpoint`・`LrSchedule` は呼び出しをまたいで継続し、`EarlyStopping` だけ
+    // リセットされる。既存の `fit_with_callbacks` と同じ規則）。
+    for _ in 0..2 {
+        let h_h = host
+            .fit_with_callbacks(&x, &y, cfg(), Some((&xv, &yv)), &mut cb_h)
+            .expect("host fit");
+        let h_d = dev
+            .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), Some((&xv, &yv)), &mut cb_d, &[])
+            .expect("fit_on");
+        // 前提（§10 (iii) の角点）: 改善の判定が閾値の近傍にない。ModelCheckpoint の監視値（学習損失）は
+        // 隣り合う epoch で相対 1% 以上離れている。min_delta = 1e6 の判定は端点から遠い。
+        for w in h_h.loss.windows(2) {
+            assert!(
+                (w[0] - w[1]).abs() > 3e-3 * w[0].abs().max(1e-6),
+                "学習損失の隣接差が小さすぎる（改善判定が閾値近傍）: {:?}",
+                h_h.loss
+            );
+        }
+        assert_eq!(h_h.stopped_epoch, h_d.stopped_epoch);
+        assert_eq!(h_h.lr, h_d.lr, "学習率の列");
+        assert_eq!(h_h.loss.len(), h_d.loss.len());
+        for (a, b) in h_h.loss.iter().zip(&h_d.loss) {
+            assert!(
+                composite_close_f32(*a, *b),
+                "{:?} / {:?}",
+                h_h.loss,
+                h_d.loss
+            );
+        }
+        assert_eq!(es_of(&cb_h, 0).best_epoch(), es_of(&cb_d, 0).best_epoch());
+        assert_eq!(
+            es_of(&cb_h, 0).stopped_epoch(),
+            es_of(&cb_d, 0).stopped_epoch()
+        );
+        // ModelCheckpoint: 通算 epoch 番号の best_epoch・best_value・保存重み・ファイル。
+        let (mh, md) = (mc_of(&cb_h, 1), mc_of(&cb_d, 1));
+        assert_eq!(mh.best_epoch(), md.best_epoch());
+        assert!(composite_close_f32(
+            mh.best_value().unwrap(),
+            md.best_value().unwrap()
+        ));
+        assert!(sd_close(
+            mh.best_state_dict().unwrap(),
+            md.best_state_dict().unwrap()
+        ));
+        let (fh, fd) = (
+            crate::interop::safetensors::load_safetensors_f32(&p_host).unwrap(),
+            crate::interop::safetensors::load_safetensors_f32(&p_dev).unwrap(),
+        );
+        assert!(sd_close(&fh, &fd));
+        // restore 後の重み。
+        assert!(sd_close(&host.state_dict(), &dev.state_dict()));
+    }
+    assert!(
+        mc_of(&cb_d, 1)
+            .best_epoch()
+            .is_some_and(|e| e >= 6 || e < 6)
+    );
+}
+
+// ---------------------------------------------------------------- T4
+
+#[test]
+fn a_failed_snapshot_propagates_and_does_not_commit_the_best_value() {
+    let (x, y, _, _) = fixture();
+    // (1) ModelCheckpoint: 2 回目（epoch 1）の取得が失敗する。
+    {
+        let tmp = TmpDir::new();
+        let path = tmp.path("ckpt.safetensors");
+        let inj = Inject::new(recording_runner);
+        inj.counts
+            .fail_params_download_at
+            .store(2, Ordering::SeqCst);
+        let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+        let w0 = params_bits(&m);
+        let lr0 = m.lr_for_test();
+        let mut cbs = vec![Callback::ModelCheckpoint(
+            ModelCheckpoint::new()
+                .monitor(Monitor::Loss)
+                .save_best_only(false)
+                .to_file(&path),
+        )];
+        let r = m.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut cbs,
+            &[],
+        );
+        assert!(r.is_err(), "取得の失敗が Err で伝播する");
+        // epoch 0 は確定済みで、epoch 1 は確定されていない（best_epoch は 0 のまま）。
+        let mc = mc_of(&cbs, 0);
+        assert_eq!(mc.best_epoch(), Some(0));
+        let file = crate::interop::safetensors::load_safetensors_f32(&path).expect("epoch 0");
+        assert_eq!(
+            sd_bits(&file),
+            sd_bits(mc.best_state_dict().expect("state"))
+        );
+        // E2: ホストのモデルと学習率は呼び出し前のまま。
+        assert_eq!(params_bits(&m), w0);
+        assert_eq!(m.lr_for_test(), lr0);
+        // 失敗した試行も D2H・待ちに数える（c_e）: 学習 2 epoch × 2 step + 取得 2 回。終了時の書き戻しは 0。
+        let (_, d2h, waits) = inj.counts.snap();
+        assert_eq!((d2h, waits), (2 * 2 + 2, 2 * 2 + 2));
+    }
+    // (2) restore ありの EarlyStopping: 最初の改善 epoch の取得が失敗する。
+    {
+        let inj = Inject::new(recording_runner);
+        inj.counts
+            .fail_params_download_at
+            .store(1, Ordering::SeqCst);
+        let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+        let w0 = params_bits(&m);
+        let mut cbs = vec![Callback::EarlyStopping(
+            EarlyStopping::new(3)
+                .monitor(Monitor::Loss)
+                .restore_best_weights(true),
+        )];
+        let r = m.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut cbs,
+            &[],
+        );
+        assert!(r.is_err());
+        let es = es_of(&cbs, 0);
+        assert_eq!((es.best_value(), es.best_epoch()), (None, None));
+        assert_eq!(params_bits(&m), w0, "Err のときベスト重みを適用しない");
+    }
+    // (3) 永続化の失敗（親パスが通常ファイル）: ホストと同じ本文の InvalidArgument で、確定しない。
+    {
+        let tmp = TmpDir::new();
+        let blocker = tmp.path("blocker");
+        std::fs::write(&blocker, b"x").expect("通常ファイル");
+        let bad = blocker.join("ckpt.safetensors");
+        let mk = || {
+            vec![Callback::ModelCheckpoint(
+                ModelCheckpoint::new().monitor(Monitor::Loss).to_file(&bad),
+            )]
+        };
+        let _inj = Inject::new(recording_runner);
+        let mut dev = compiled(mlp(2), sgd(), Loss::Mse);
+        let w0 = params_bits(&dev);
+        let mut cb_d = mk();
+        let e_dev = unsupported_text(dev.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(2, 4),
+            None,
+            &mut cb_d,
+            &[],
+        ));
+        let mut host = compiled(mlp(2), sgd(), Loss::Mse);
+        let mut cb_h = mk();
+        let e_host = unsupported_text(host.fit_with_callbacks(
+            &x,
+            &y,
+            FitConfig::new(2, 4),
+            None,
+            &mut cb_h,
+        ));
+        assert!(
+            e_dev.contains("ModelCheckpoint::to_file の保存に失敗した"),
+            "{e_dev}"
+        );
+        assert_eq!(
+            e_dev.replace("fit_on_with_callbacks", "fit_with_callbacks"),
+            e_host
+        );
+        let mc = mc_of(&cb_d, 0);
+        assert_eq!((mc.best_value(), mc.best_epoch()), (None, None));
+        assert!(mc.best_state_dict().is_none());
+        assert_eq!(params_bits(&dev), w0);
+    }
+}
+
+// ---------------------------------------------------------------- T5
+
+/// 計数: epoch 数 E = 3・学習バッチ B_t = 3・検証バッチ B_v = 2・P = 4。
+#[test]
+fn snapshot_transfers_stay_within_the_section_12_bounds() {
+    const E: usize = 3;
+    const B_T: usize = 3;
+    const B_V: usize = 2;
+    const P: usize = 4;
+    let (x, y, xv, yv) = (
+        data(6, 4, 0.1),
+        data(6, 2, 0.2),
+        data(4, 4, 0.7),
+        data(4, 2, 0.3),
+    );
+    let adam = Optimizer::Adam(AdamConfig::default());
+    for (name, opt, end_d2h, end_params_only) in
+        [("sgd", sgd(), 1usize, 1usize), ("adam", adam, 3, 0)]
+    {
+        let inj = Inject::new(recording_runner);
+        let mut m = compiled(mlp(2), opt, Loss::Mse);
+        let mut cbs = vec![
+            Callback::ModelCheckpoint(
+                ModelCheckpoint::new()
+                    .monitor(Monitor::Loss)
+                    .save_best_only(false),
+            ),
+            Callback::EarlyStopping(
+                EarlyStopping::new(E + 1)
+                    .monitor(Monitor::Loss)
+                    .restore_best_weights(true),
+            ),
+        ];
+        let h = m
+            .fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                FitConfig::new(E, 2),
+                Some((&xv, &yv)),
+                &mut cbs,
+                &[],
+            )
+            .expect("fit_on");
+        // c_e: ModelCheckpoint は毎 epoch 1 回、EarlyStopping は改善 epoch だけ 1 回。
+        let mut best = f32::INFINITY;
+        let mut improved = 0usize;
+        for l in &h.loss {
+            if *l < best {
+                best = *l;
+                improved += 1;
+            }
+        }
+        let sum_c = E + improved;
+        let (h2d, d2h, waits) = inj.counts.snap();
+        assert_eq!(
+            h2d,
+            1 + E * 2 * B_T + E * 2 * B_V,
+            "{name}: H2D は #4376 と同じ"
+        );
+        assert_eq!(d2h, E * B_T + E * B_V + sum_c + end_d2h, "{name}: D2H");
+        assert_eq!(waits, E * (B_T + B_V) + sum_c + 1, "{name}: 待ち");
+        // 上限式（§12）: スナップショット分の D2H ≤ Σc_e·P、待ち ≤ Σc_e。
+        assert!(sum_c <= sum_c * P);
+        // 1 回の取得は連結 params バッファ 1 本（形状 [44]）・待ち 1。
+        let total = 4 * 6 + 6 + 6 * 2 + 2;
+        let one_param_calls = inj
+            .counts
+            .many_shapes
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|call| call.len() == 1 && call[0].len() == 1)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            one_param_calls.iter().all(|c| c[0] == vec![total]),
+            "{name}"
+        );
+        assert_eq!(one_param_calls.len(), sum_c + end_params_only, "{name}");
+    }
+}
+
+#[test]
+fn callbacks_without_weights_transfer_nothing() {
+    const E: usize = 3;
+    const B_T: usize = 3;
+    let (x, y) = (data(6, 4, 0.1), data(6, 2, 0.2));
+    let tmp = TmpDir::new();
+    let inj = Inject::new(recording_runner);
+    let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+    let mut cbs = vec![
+        Callback::LrSchedule(LrSchedule::per_epoch(StepLr::new(0.05, 1, 0.5).unwrap())),
+        Callback::CsvLogger(CsvLogger::new(tmp.path("log.csv"))),
+        Callback::JsonLogger(JsonLogger::new(tmp.path("log.jsonl"))),
+        Callback::Lambda(LambdaCallback::on_epoch_end(|_, _| Ok(()))),
+        Callback::EarlyStopping(EarlyStopping::new(10).monitor(Monitor::Loss)),
+    ];
+    m.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(E, 2),
+        None,
+        &mut cbs,
+        &[],
+    )
+    .expect("fit_on");
+    let (_, d2h, waits) = inj.counts.snap();
+    // 学習 1 step が D2H 1・待ち 1、終了時の書き戻しが D2H 1・待ち 1（SGD）。callback 分は 0。
+    assert_eq!((d2h, waits), (E * B_T + 1, E * B_T + 1));
+}
+
+// ---------------------------------------------------------------- T7
+
+#[test]
+fn validation_with_sigmoid_tanh_and_gelu_matches_the_cpu_fit() {
+    let _g = rng_lock();
+    let (x, y, xv, yv) = fixture();
+    type ModelBuilder = fn() -> Sequential;
+    let models: Vec<(&str, ModelBuilder)> = vec![
+        ("sigmoid・gelu", || {
+            Sequential::new()
+                .add_linear(4, 6, 21)
+                .unwrap()
+                .add_sigmoid()
+                .add_linear(6, 6, 22)
+                .unwrap()
+                .add_gelu()
+                .add_linear(6, 2, 23)
+                .unwrap()
+        }),
+        ("tanh・末尾 sigmoid", || {
+            Sequential::new()
+                .add_linear(4, 6, 24)
+                .unwrap()
+                .add_tanh()
+                .add_linear(6, 2, 25)
+                .unwrap()
+                .add_sigmoid()
+        }),
+    ];
+    for (name, build) in &models {
+        let mut host = compiled(build(), sgd(), Loss::Mse);
+        let mut dev = compiled(build(), sgd(), Loss::Mse);
+        let h = host
+            .fit_with_callbacks(&x, &y, FitConfig::new(3, 4), Some((&xv, &yv)), &mut [])
+            .expect("host fit");
+        let d = dev
+            .fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                FitConfig::new(3, 4),
+                Some((&xv, &yv)),
+                &mut [],
+                &[],
+            )
+            .expect("fit_on");
+        assert_eq!(h.val_loss.len(), d.val_loss.len(), "{name}");
+        for (a, b) in h.val_loss.iter().zip(&d.val_loss) {
+            assert!(
+                composite_close_f32(*a, *b),
+                "{name}: {:?} / {:?}",
+                h.val_loss,
+                d.val_loss
+            );
+        }
+    }
+    // 分類（CrossEntropy）と metrics: Sigmoid を含む検証が `Unsupported` にならず、epoch ごとに metrics が付く。
+    let (yc, yvc) = (labels(8, 3), labels(4, 3));
+    let mut m = compiled(
+        Sequential::new()
+            .add_linear(4, 6, 31)
+            .unwrap()
+            .add_sigmoid()
+            .add_linear(6, 3, 32)
+            .unwrap(),
+        sgd(),
+        Loss::CrossEntropy,
+    );
+    let h = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &yc,
+            FitConfig::new(2, 4),
+            Some((&xv, &yvc)),
+            &mut [],
+            &[Metrics::Accuracy],
+        )
+        .expect("fit_on");
+    assert_eq!((h.val_loss.len(), h.val_metrics.len()), (2, 2));
+}

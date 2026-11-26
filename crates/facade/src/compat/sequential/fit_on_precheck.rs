@@ -14,7 +14,7 @@
 //! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` に相当する条件を store なしで
 //!   判定する。ただし E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため
 //!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
-//!   その計画を評価経路で使う結線は #4377 の担当（決定記録 §17 と同様）。
+//!   その計画は GPU の検証（`fit_on_evaluate`）が `chain_steps` として使う（#4377 で結線済み）。
 //! - デバイス能力（`MemoryOps`）の判定。
 //!
 //! # 呼び出し元
@@ -63,15 +63,23 @@ pub(in crate::compat) enum ForwardCheck {
 
 impl FitOnLayerPlan {
     /// 検証データの eval 経路が、恒等層（p = 0 の Dropout 系）を除いたこの結線計画で組めるか。
-    /// eval チェーンは Linear と直後の ReLU（または活性化なし）だけに対応する。学習側と同じく
+    /// eval チェーンは Linear と直後の ReLU・Sigmoid・Tanh・GELU（または活性化なし）に対応する
+    /// （学習チェーンが許す集合と同じ。Sigmoid・Tanh・GELU は eval チェーンが `Linear(None)` →
+    /// 活性化部品の 2 段で実行する。#4377。デバイスごとの可否は E1 の `check_device_activations` が先に判定する）。学習側と同じく
     /// 恒等層を外した列で判定する（決定記録 §9。`predict_chain_layout_is_buildable` は元の層列を
     /// 見るため p = 0 の Dropout を含むモデルを誤って拒否する。P1 指摘の是正）。
     pub(in crate::compat) fn eval_chain_is_buildable(&self) -> bool {
         !self.steps.is_empty()
-            && self
-                .steps
-                .iter()
-                .all(|s| matches!(s.activation, Activation::None | Activation::Relu))
+            && self.steps.iter().all(|s| {
+                matches!(
+                    s.activation,
+                    Activation::None
+                        | Activation::Relu
+                        | Activation::Sigmoid
+                        | Activation::Tanh
+                        | Activation::Gelu
+                )
+            })
     }
 
     /// ホストの `fit` の最初の forward と同じ形状エラーを、`x_batch` の形状から静的に再現する
@@ -506,7 +514,7 @@ impl Sequential {
 
     /// 検証データの eval 経路（`predict_device_chain`）が使えるかを store なしで判定する。
     /// 条件は `build_device_chain_steps` と同じ（層が空でなく、各層が Linear で、直後の ReLU だけ
-    /// 融合できる）。#4377 が eval チェーンを広げるときにこの判定も一緒に広げる（決定記録 §17 項目 4）。
+    /// 融合できる）。#4377 で広げたのは fit の検証用（`Loss` 末尾）の eval だけで、Logits 末尾のこのビルダーは ReLU のまま変えない。
     #[cfg(test)]
     pub(in crate::compat) fn predict_chain_layout_is_buildable(&self) -> bool {
         let layers = self.inner.layers();

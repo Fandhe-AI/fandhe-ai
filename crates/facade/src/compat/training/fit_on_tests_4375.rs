@@ -230,19 +230,6 @@ fn rejection_cases() -> Vec<Case> {
     let mut c = case("validation_split", mse(mlp()), "validation_split");
     c.config = FitConfig::new(2, 3).validation_split(0.25);
     v.push(c);
-    // eval 経路: 検証つきで Sigmoid を含むモデル。
-    let mut c = case(
-        "eval 経路",
-        mse(Sequential::new()
-            .add_linear(4, 8, 1)
-            .unwrap()
-            .add_sigmoid()
-            .add_linear(8, 2, 2)
-            .unwrap()),
-        "評価経路",
-    );
-    c.with_validation = true;
-    v.push(c);
     v
 }
 
@@ -683,7 +670,7 @@ fn checks_after_e1_keep_existing_errors_and_unsupported_wins_for_bad_models() {
 
 #[test]
 fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit() {
-    // 処理順の復元（#4376。決定記録 §4）: E1 が拒否する構成（ModelCheckpoint の併用）は
+    // 処理順の復元（#4376。決定記録 §4）: E1 が拒否する構成（Ema の併用）は
     // begin_fit（ロガーの truncate）・EarlyStopping のリセットより前に返すため、既存ログと
     // EarlyStopping の状態は保たれる。E1 を通る構成は Host と同じ順で begin_fit が走り、ログを書き直す。
     let x = data(6, 4, 0.1);
@@ -703,9 +690,7 @@ fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit
     let mut cbs = vec![
         Callback::EarlyStopping(EarlyStopping::new(3).monitor(Monitor::Loss)),
         Callback::CsvLogger(CsvLogger::new(&path)),
-        Callback::ModelCheckpoint(
-            crate::compat::callbacks::ModelCheckpoint::new().monitor(Monitor::Loss),
-        ),
+        Callback::Ema(EmaCallback::new(0.9).unwrap()),
     ];
     let mut warm = vec![Callback::EarlyStopping(
         EarlyStopping::new(3).monitor(Monitor::Loss),
@@ -728,7 +713,7 @@ fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit
         &mut cbs,
         &[],
     ));
-    assert!(msg.contains("#4377"), "{msg}");
+    assert!(msg.contains("Ema"), "{msg}");
     let kept = std::fs::read_to_string(&path).expect("既存ログ");
     assert_eq!(kept, "keep,me\n1,2\n", "既存ログが上書きされた");
     let best_after = match &cbs[0] {
@@ -741,7 +726,7 @@ fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit
     );
     assert_eq!(bits(&m), w0);
 
-    // ModelCheckpoint を外すと E1 を通り、begin_fit がログを書き直して epoch 行を足す。
+    // Ema を外すと E1 を通り、begin_fit がログを書き直して epoch 行を足す。
     cbs.pop();
     m.fit_on_with_callbacks(
         Device::Cpu,

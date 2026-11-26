@@ -12,7 +12,7 @@
 |---|---|
 | 推奨形 | **案 B**（専用入口 `Sequential::fit_on`／`fit_on_with_callbacks` の追加。§4） |
 | 変更の種類 | **追加のみ**。既存 `fit` 系 6 系統・`FitConfig`・`train_step_resident` のシグネチャと挙動は不変 |
-| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376 で未実装・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
+| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376・callbacks／検証の評価経路は #4377 で実装済み・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
 | 未対応構成 | **静的に判定できる未対応**（層・損失・optimizer・組合せ）は store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6）。データを見て初めて決まる未対応（E5。`CrossEntropy` の target 符号化案を採る場合のみ）は既存のクラス範囲検証の後の別段で返す。x・重みの H2D はそれより前に済んでいてよく、E5 が止めるのは判定対象バッチの y の H2D とそれ以降である（§4 E5） |
 | `unsafe`・依存 | 追加なし |
 | REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は §11 |
@@ -194,7 +194,7 @@ impl Sequential {
   は対応する。`Ema`／`Swa` は `Unsupported`。`Lambda` は既存シグネチャでは重みを受けないため重み同期が
   不要で、対応する（§9。承認済み）
 - validation・metrics の分割・集計・引数検証は §4 の等価規定に従う。CPU 版との比較の合否は §4 の (ii)(iii)
-- `evaluate`・`predict` の GPU 版は #4377 の範囲
+- `evaluate`・`predict` の GPU 版は #4377 の範囲（#4377 で `fit_on` 系の検証・metrics の内部経路として実装済み。新しい公開入口は足さない）
 
 ## §8 後続のための予約節
 
@@ -693,3 +693,15 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の `EarlyStopping`（停止と `stopped_epoch`）を `run_fit` と同じ順・同じ回数で処理する。`ModelCheckpoint` と `restore_best_weights = true` の `EarlyStopping` は、常駐 store からのスナップショット（#4377）が入るまで E1 で `Unsupported` にする（ホストの `state_dict()` から取ると学習前の古い重みを保存するため。副作用なし・新しい variant なし）。#4377 が解除するときは、ベスト重みの適用を正常終了時の書き戻しの後に行うこと。
 - **SGD**: `momentum = 0` はホストの `Sgd` に持ち越す状態がなく、書き戻すのは重みと学習率だけ。`momentum != 0` は E1 の拒否を維持（速度バッファを書き戻す口がない）。
 - **テスト**: (a) CPU の `fit` との REQ-2 統一複合判定（MSE × SGD／Adam、CE × AdamW・shuffle・drop_last・検証・metrics。両経路が実際に処理した学習バッチ列〈x の bit 列〉の一致を確かめてから比較し、分類 metrics は各 epoch の実際の検証 logits〈device は覗き穴つき計数バックエンド、host は同シードで k epoch 学習し直した `predict`〉が統一複合判定に合格し首位の許容区間が分離している前提を assert したうえで離散結果の一致を要求）、(b) 計数つき CPU（E = 2・B_t = 3・B_v = 2・P = 4）で H2D = 1 + 2·B_t·E + 2·B_v·E、D2H = B_t·E + m·B_v·E + 終了時（SGD 1・Adam 系 3。m は metrics なし 1・あり 2。検証の取得は loss スカラー `[]` と予測クラス `[N]` だけで、クラス数 C を変えても取得テンソルの形状が変わらないことを形状で検査）、待ち = (B_t + B_v)·E + 1 が §12 の上限式以下（学習 1 step は H2D 2・D2H 1・待ち 1。同一 epoch 内の全区間で 3 つを一緒に検査）、(b2) 検証 3 バッチを集計した metrics の値〈accuracy・混同行列〉を、首位と次点の差を確かめたデータで検査、(c) `Err`〈Lambda・範囲外クラス添字・終了時の `download_many` 失敗〉で重み・Adam 状態・学習率が残る、(d) 学習率が epoch 開始時の値で渡る、(e) `EarlyStopping` は正の `min_delta` と f32 比較式の角点評価〈許容区間の端点 2×2 = 4 点〉が CPU 側の実値の結果と全点で揃うことを assert したうえで停止 epoch の一致を要求。計数用の注入点は `cfg(test)` のスレッドローカル（公開面なし）。tolerance・baseline・依存・公開面は変えていない（`tests/api_surface.rs` の #4368 ガードは本番参照ファイルとテストを承認済みの 3 件に更新し、新しい内部入口名を追加した）。
+
+### #4377 の実装結果（callbacks・スナップショット・検証の評価経路。規範ではない）
+
+実装は `fit_on_loop.rs`（`snapshot_state_dict`・callback の腕・終了時の復元）・`callbacks.rs`（`try_observe`）・`fit_on_callbacks_tests_4377.rs`（テスト）。新しい公開 API・variant・依存・`unsafe` は足していない（`evaluate`・`predict` の GPU 版は `fit_on` 系の検証・metrics の内部経路で、`evaluate_on`・`predict_on` 等は作らない）。
+
+- **スナップショット方式**: 内部入口 `optim::resident_train_chain::snapshot_params_to_host`（新設・非公開面。facade は再エクスポートしない）が、常駐 store の**連結 params バッファ 1 本**の `download_many` で取り出す（D2H 1・待ち 1。P ≥ 1 なので §12 の ≤ c_e·P・≤ c_e を満たす）。取得後に poison と失敗トークンを再検査する（A08）。`sync_params_and_optimizer_state_to_host` は Adam 系で 3 本取得するため流用しない。`DeviceParamStore::sync_to_host` は失敗トークンを再検査しないため使わない。キーはホストの `named_parameters()` と zip し、件数・形状の不一致は内部契約違反として `InvalidArgument`。callback ごとに取得し共有しない（c_e は ModelCheckpoint の毎 epoch 取得と EarlyStopping の改善 epoch の和。失敗した試行も数える）。
+- **確定の順序**: `EarlyStopping::try_observe`・`ModelCheckpoint::try_observe`（`pub(super)`。既存の `observe` はこれへ委譲し、ホストの挙動は不変）は「取得条件の判定（`save_best_only` を含む）→ 取得 → 保存 → 確定」の順で、取得・保存の失敗では最良値・スナップショットを確定しない。`ModelCheckpoint` の `epoch_count` は失敗でも進める（既存の保存失敗と同じ）。保存失敗の本文はホストと同じ。
+- **restore の位置**: `restore_best_weights = true` の復元は、正常終了時の書き戻しの後に `load_state_dict` で行う（ホストと同じくスライス順・後勝ち）。`Err` で終わる経路では適用しない（E2）。復元の失敗は控えた重み・optimizer 状態へ戻して `Err`。optimizer の状態と学習率は最終 epoch のまま。
+- **E1**: ModelCheckpoint と restore 付き EarlyStopping の拒否を外した。`Ema`・`Swa`・AMP・param groups・`accumulate_steps > 1`・`validation_split` の拒否は維持。eval の許可集合を `None`・`Relu`・`Sigmoid`・`Tanh`・`Gelu` へ広げた（デバイスごとの可否は 3) の層検査が先に判定。Metal・ROCm は従来どおり Sigmoid・Tanh・GELU を拒否するため、広げた eval は CPU・CUDA だけで有効。
+- **eval チェーンの活性化**: `predict_device_chain_core` の `Loss` 末尾（`evaluate_device_chain_loss` 専用）に限り、Sigmoid・Tanh・GELU の層を学習チェーンと同じ 2 段（`linear_forward_device_tracked(.., None)` → `activation_forward_device_tracked`）にした。公開の `predict_device_chain*`（Logits 末尾）は従来どおり `Unsupported` で挙動不変。該当層があるときは scratch 再利用・消費済み出力の早期解放を使わず、前活性値と中間出力を最終の download と失敗トークンの再検査まで保持する。
+- **未検証**: CUDA 実機での eval 2 段経路（`activation_forward_device_tracked`）は未検証（CI は CPU で代替。実機 parity は #4378・#4392）。Metal は E1 で拒否するため対象外。
+- **テスト**: (T1) 保存重み（メモリ内・ファイル）が学習後の重みと bit 一致し `load_state_dict` で復元できる（`predict` も一致）、(T2) restore 後の重みが最良 epoch と一致し optimizer 状態・学習率は最終 epoch のまま、(T3) CPU の `fit` と best_epoch・stopped_epoch・保存重み・学習率列が一致（改善判定が閾値近傍にない前提を assert。ModelCheckpoint の 2 回続けた呼び出しを含む）、(T4) 取得・保存の失敗で `Err`・最良値の非確定・E2・失敗した試行の計数、(T5) D2H・待ちの等式と §12 の上限（1 回の取得は `[total_numel]` 1 本・待ち 1。重みを要さない callback は転送 0）、(T7) Sigmoid・Tanh・GELU を含む検証が CPU の `fit` と REQ-2 判定で一致。tolerance・baseline は変えていない。

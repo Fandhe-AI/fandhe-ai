@@ -30,18 +30,24 @@
 //!   `download_many` で取る（転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)
 //!   （loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
 //!   混同行列のカウントは `u64` のままホストが持つため f32 の丸めを通さない
-//! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の
-//!   `EarlyStopping` は `run_fit` と同じ順・同じ回数で処理する。重みのスナップショットを要する
-//!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` は #4377 の担当で、E1 が拒否する
+//! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`EarlyStopping`・`ModelCheckpoint` は
+//!   `run_fit` と同じ順・同じ回数で処理する（`Ema`・`Swa` は E1 が拒否する）。重みのスナップショットを要する
+//!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping`（#4377）は、ホストの `state_dict()`
+//!   （終了時まで学習前の重み）ではなく、常駐 store の現在の重みを epoch 末に取り出す
+//!   （[`Sequential::snapshot_state_dict`]。連結 params バッファ 1 本の取得で D2H 1・待ち 1。callback ごとに
+//!   取得し共有しない。取得に失敗しうる epoch も c_e に数える）。取得条件の判定 → 取得 → 保存 → 確定の順で、
+//!   失敗は `Err` として伝播し最良値を確定しない。`restore_best_weights` の復元は正常終了時の書き戻しの後に
+//!   だけ行い（`Err` では適用しない。E2）、optimizer の状態と学習率は最終 epoch のまま
 
 use super::*;
+use crate::compat::callbacks::CheckpointObserveError;
 use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
 use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
-    sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
-    upload_class_targets,
+    snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
+    train_step_device_chain_with_optimizer, upload_class_targets,
 };
 use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf};
 use fandhe_ai_tensor_core::Activation;
@@ -404,15 +410,32 @@ impl Sequential {
                     Callback::Lambda(l) => l.invoke(epoch_local, &history)?,
                     Callback::EarlyStopping(es) => {
                         if let Some(value) = es.monitor_value_at(&history, epoch_local)
-                            // `restore_best_weights = false` だけが E1 を通る。スナップショットは取らない
-                            // （呼ばれない。ホストの重みは終了時まで古いため、取ると誤った重みになる）。
-                            && es.observe(value, epoch_local, HashMap::new)
+                            // `restore_best_weights = true` のときだけ、改善 epoch に常駐 store の
+                            // 現在の重みを取得する（ホストの `state_dict()` は終了時まで古いので使わない）。
+                            // 取得の失敗は `Err` で伝播し、最良値を確定しない（AC4）。
+                            && es.try_observe(value, epoch_local, || {
+                                self.snapshot_state_dict(&store, &tape)
+                            })?
                         {
                             stop = true;
                         }
                     }
-                    // E1 が拒否する構成（#4377 の担当）。到達したら内部契約違反として fail-closed。
-                    Callback::ModelCheckpoint(_) | Callback::Ema(_) | Callback::Swa(_) => {
+                    Callback::ModelCheckpoint(mc) => {
+                        if let Some(value) = mc.monitor_value_at(&history, epoch_local) {
+                            mc.try_observe(value, || self.snapshot_state_dict(&store, &tape))
+                                .map_err(|e| match e {
+                                    CheckpointObserveError::Snapshot(e) => e,
+                                    CheckpointObserveError::Save(e) => {
+                                        AutodiffError::InvalidArgument(format!(
+                                            "Sequential::{method}: ModelCheckpoint::to_file の\
+                                             保存に失敗した: {e}"
+                                        ))
+                                    }
+                                })?;
+                        }
+                    }
+                    // E1 が拒否する構成。到達したら内部契約違反として fail-closed。
+                    Callback::Ema(_) | Callback::Swa(_) => {
                         return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
                             "Sequential::{method}: この callback は GPU の学習ループでは未対応\
                              （E1 が拒否する構成。内部契約違反）"
@@ -432,17 +455,73 @@ impl Sequential {
             self.trainable_parameters().into_iter().cloned().collect();
         let opt_backup = host_optimizer_state(&compiled.optimizer)?;
         self.apply_parameters(params)?;
-        if let Some(state) = adam_state
-            && let Err(e) = load_host_optimizer_state(&mut compiled.optimizer, state)
-        {
+        let restore = |this: &mut Self,
+                       compiled: &mut Compiled,
+                       param_backup: Vec<Tensor<f32>>,
+                       opt_backup: Option<HashMap<String, Tensor<f32>>>,
+                       e: AutodiffError| {
             // 重みだけ新しくならないよう、控えから戻す（戻しの失敗は元のエラーを優先して握る）。
-            let _ = self.apply_parameters(param_backup);
+            let _ = this.apply_parameters(param_backup);
             if let Some(b) = opt_backup {
                 let _ = load_host_optimizer_state(&mut compiled.optimizer, b);
             }
-            return Err(e);
+            e
+        };
+        if let Some(state) = adam_state
+            && let Err(e) = load_host_optimizer_state(&mut compiled.optimizer, state)
+        {
+            return Err(restore(self, compiled, param_backup, opt_backup, e));
+        }
+        // `restore_best_weights = true` の `EarlyStopping`（イシュー #4377）: 終了時の書き戻しの後に、
+        // ホストと同じくスライス順・後勝ちで最良 epoch の重みを `load_state_dict` する（重みだけ。optimizer の
+        // 状態と学習率は最終 epoch のまま）。`Err` で終わった経路ではここへ来ないため適用しない（E2）。
+        // 復元が失敗したら重み・optimizer 状態を呼び出し前へ戻して `Err` にする。
+        for cb in callbacks.iter_mut() {
+            if let Callback::EarlyStopping(es) = cb
+                && let Some(state) = es.take_restore_state()
+                && let Err(e) = self.load_state_dict(state)
+            {
+                return Err(restore(self, compiled, param_backup, opt_backup, e));
+            }
         }
         Ok(history)
+    }
+
+    /// 常駐 store の**現在の重み**を `state_dict()` と同じキー・形状でホストへ取り出す
+    /// （`ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` のスナップショット。#4377）。
+    ///
+    /// 取得は params の連結バッファ 1 本の `download_many`（D2H 1・待ち 1。`snapshot_params_to_host`。
+    /// 取得後に poison・失敗トークンを再検査する〈A08〉）。ホストモデルの値は使わない（終了時まで古い）。
+    /// キーはホストの `named_parameters()`（`state_dict()` の導出元）と zip し、件数・形状の不一致は
+    /// 内部契約違反として fail-closed の `InvalidArgument` にする。callback ごとに取得し、共有しない。
+    fn snapshot_state_dict(
+        &self,
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+    ) -> Result<HashMap<String, Tensor<f32>>, AutodiffError> {
+        let params = snapshot_params_to_host(store, &tape.0)?;
+        let named = self.named_parameters();
+        if params.len() != named.len() {
+            return Err(AutodiffError::InvalidArgument(format!(
+                "Sequential::fit_on: スナップショットのパラメータ数 {} が state_dict のキー数 {} と\
+                 一致しない（内部契約違反）",
+                params.len(),
+                named.len()
+            )));
+        }
+        let mut out = HashMap::with_capacity(params.len());
+        for ((name, host), device) in named.into_iter().zip(params) {
+            if host.shape() != device.shape() {
+                return Err(AutodiffError::InvalidArgument(format!(
+                    "Sequential::fit_on: スナップショットの形状 {:?} が state_dict の {name} の形状 \
+                     {:?} と一致しない（内部契約違反）",
+                    device.shape(),
+                    host.shape()
+                )));
+            }
+            out.insert(name, device);
+        }
+        Ok(out)
     }
 
     /// 損失ごとの目標 y の検証と常駐 upload（学習 step と検証で共有）。MSE は出力 shape との一致 → f32 の

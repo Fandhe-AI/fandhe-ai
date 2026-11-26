@@ -781,12 +781,27 @@ pub fn sync_params_and_optimizer_state_to_host(
             "downloaded buffer length does not match the layout",
         ));
     }
-    let params = store
+    let params = split_params_by_layout(store, slices[0])?;
+    let state = match adam {
+        Some(st) => Some(build_adam_state_dict(store, &st, slices[1], slices[2])?),
+        None => None,
+    };
+    Ok((params, state))
+}
+
+/// 連結済みのパラメータバッファ（ホスト）を `layout` の slot ごとのテンソルへ切り分ける。
+/// [`sync_params_and_optimizer_state_to_host`] と [`snapshot_params_to_host`] が共有し、
+/// 切り分けの検査と並び（スロット順）を 1 か所に保つ。
+fn split_params_by_layout(
+    store: &DeviceParamStore,
+    all: &[f32],
+) -> Result<Vec<Tensor<f32>>, AutodiffError> {
+    store
         .layout
         .iter()
         .map(|l| {
             let range = l.offset..l.offset.saturating_add(l.numel);
-            let part = slices[0].get(range).ok_or_else(|| {
+            let part = all.get(range).ok_or_else(|| {
                 AutodiffError::Backend(BackendError::InvalidArgument(
                     "parameter layout exceeds the parameter buffer (internal error)".to_string(),
                 ))
@@ -794,12 +809,69 @@ pub fn sync_params_and_optimizer_state_to_host(
             Tensor::new(part.to_vec(), &l.shape)
                 .map_err(|e| AutodiffError::Backend(BackendError::ShapeMismatch(e)))
         })
-        .collect::<Result<Vec<_>, AutodiffError>>()?;
-    let state = match adam {
-        Some(st) => Some(build_adam_state_dict(store, &st, slices[1], slices[2])?),
-        None => None,
+        .collect()
+}
+
+/// 常駐 store の**パラメータだけ**を、連結バッファ 1 本の読み出し（D2H 1・待ち 1）でホストへ取り出す
+/// （イシュー #4377。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 のスナップショット転送）。
+///
+/// `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` が epoch 末に「現在の常駐重み」を
+/// 取るための入口で、Adam の `m`・`v` は読まない（[`sync_params_and_optimizer_state_to_host`] を流用すると
+/// 3 本取得になり P < 3 で転送上限を破るため分ける）。戻り値は `trainable_parameters()` 順（スロット順）。
+///
+/// 検査は同入口と同じ（poison・デバイス・`MemoryOps`）で、download の後に poison と失敗トークンを
+/// 再検査する（A08。遅延失敗した batch の重みを最良値として確定・永続化しない）。Adam の履歴
+/// （`sgd_used`・slot groups）は params だけなので見ない。公開面ではない
+/// （`optim::resident_train_chain` にだけ出し、facade は再エクスポートしない）。
+pub fn snapshot_params_to_host(
+    store: &DeviceParamStore,
+    tape: &Tape,
+) -> Result<Vec<Tensor<f32>>, AutodiffError> {
+    const WHO: &str = "snapshot_params_to_host";
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    let mem = tape
+        .ops()
+        .memory_ops()
+        .ok_or_else(|| unsupported(WHO, "backend does not implement MemoryOps"))?;
+    let hosts = match mem.download_many(&[&store.params]) {
+        Ok(h) => h,
+        Err(e) => {
+            if store.failure_token.is_set() {
+                store
+                    .poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(e.into());
+        }
     };
-    Ok((params, state))
+    store.check_not_poisoned()?;
+    if store.failure_token.is_set() {
+        store
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(AutodiffError::Backend(BackendError::StorePoisoned));
+    }
+    let [host] = hosts.as_slice() else {
+        return Err(invalid(
+            WHO,
+            "download_many returned an unexpected number of tensors",
+        ));
+    };
+    let host = host.contiguous();
+    let Some(all) = host.as_slice() else {
+        return Err(invalid(
+            WHO,
+            "downloaded parameter buffer is not contiguous",
+        ));
+    };
+    if all.len() != store.total_numel {
+        return Err(invalid(
+            WHO,
+            "downloaded buffer length does not match the layout",
+        ));
+    }
+    split_params_by_layout(store, all)
 }
 
 /// 直前に常駐チェーンが更新に使った勾配を、`layout` の slot ごとにホストへ読み出す（実機比較テスト専用。

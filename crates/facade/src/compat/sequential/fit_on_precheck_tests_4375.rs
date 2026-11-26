@@ -228,14 +228,17 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
     // 本番の E1 判定（恒等層を除いた `FitOnLayerPlan::eval_chain_is_buildable`）を評価し、
     // 恒等層（p = 0 の Dropout 系）を含まない構成では既存ビルダー
     // `build_device_chain_steps(..).is_some()`（CPU store の leaves）と突き合わせる。
-    // 恒等層を含む構成はビルダーが元の層列を見て拒否するため、段階 1 の期待値を直接固定する。
+    // 恒等層を含む構成と Sigmoid・Tanh・GELU を含む構成（#4377 で eval だけ広げた）は、ビルダーとの
+    // 差があるため期待値を直接固定する。
     let models: Vec<(Sequential, Option<bool>)> = vec![
         (base(), None),
         (base().add_relu(), None),
         (base().add_relu().add_linear(4, 2, 2).unwrap(), None),
-        (base().add_sigmoid(), None),
-        (base().add_tanh(), None),
-        (base().add_gelu(), None),
+        // Sigmoid・Tanh・GELU は #4377 で fit の検証（`Loss` 末尾の eval）が対応した。Logits 末尾の
+        // 既存ビルダーは ReLU のままなので突き合わせず、期待値を固定する。
+        (base().add_sigmoid(), Some(true)),
+        (base().add_tanh(), Some(true)),
+        (base().add_gelu(), Some(true)),
         // 恒等層を含む構成: Linear -> Dropout(0) は eval でも通る（§9）。
         (
             Sequential::new()
@@ -246,7 +249,7 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
             Some(true),
         ),
         (base().add_dropout(0.0).unwrap().add_relu(), Some(true)),
-        (base().add_dropout(0.0).unwrap().add_sigmoid(), Some(false)),
+        (base().add_dropout(0.0).unwrap().add_sigmoid(), Some(true)),
     ];
     for (i, (m, fixed)) in models.iter().enumerate() {
         let plan = m

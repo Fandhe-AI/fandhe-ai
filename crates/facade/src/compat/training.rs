@@ -630,6 +630,10 @@ mod fit_on_tests_4375;
 #[cfg(test)]
 mod fit_on_loop_tests_4376;
 
+// イシュー #4377: `fit_on` 系の callbacks・スナップショット・検証の評価経路のテスト。
+#[cfg(test)]
+mod fit_on_callbacks_tests_4377;
+
 #[cfg(test)]
 mod fit_config_default_tests {
     use super::{FitConfig, Verbosity};
@@ -2889,8 +2893,8 @@ impl Sequential {
     ///    する（いずれかが学習打ち切りを要求しても、当該 epoch の他の
     ///    callback は必ず処理してから打ち切る）。
     ///    - [`super::callbacks::Callback::ModelCheckpoint`][]: 監視値と
-    ///      `self` から `observe`（スナップショット更新）する（GPU の `fit_on` 系では、常駐 store から
-    ///      重みを取る経路が入る #4377 以降の挙動。それまでは `Unsupported` で拒否する。
+    ///      `self` から `observe`（スナップショット更新）する（GPU の `fit_on` 系では、ホストの
+    ///      `state_dict()` ではなく常駐 store の現在の重みから取る。
     ///      [`Self::fit_on`] の「現在の状態（段階的導入）」参照）。
     ///      [`super::callbacks::ModelCheckpoint::to_file`] でパスを
     ///      指定していれば、スナップショット更新時に safetensors
@@ -3460,8 +3464,18 @@ impl Sequential {
     /// 学習ループ本体（epoch ループ・shuffle・バッチ転送・`History`・終了時のホストへの書き戻し）は
     /// #4376 で入った。段階 1 の構成は常駐 store 上のチェーンで学習し、`Err` のときは呼び出し前の
     /// モデル重み・optimizer の状態・学習率が残る（暗黙に CPU の [`Self::fit`] へ落とさない）。
-    /// `ModelCheckpoint` と `restore_best_weights = true` の `EarlyStopping` は、常駐 store から重みを
-    /// 取る経路（#4377）が入るまで `Unsupported` で拒否する。
+    /// callbacks（`LrSchedule`・`EarlyStopping`〈`restore_best_weights = true` を含む〉・`ModelCheckpoint`・
+    /// `CsvLogger`・`JsonLogger`・`Lambda`）は #4377 で使えるようになった。`ModelCheckpoint` と最良 epoch の
+    /// 重みの復元が使うスナップショットは、ホストの `state_dict()`（終了時まで学習前の重みのまま）ではなく
+    /// **常駐 store の現在の重み**から取る（epoch ごとに連結バッファ 1 本の取得を callback ごとに 1 回。
+    /// 取得に失敗したら `Err` で、最良値を確定せずファイルも書かない）。`Ema`・`Swa` は `Unsupported`。
+    /// 検証データ・metrics の評価（GPU 上のチェーン）は Linear と ReLU・Sigmoid・Tanh・GELU に対応する
+    /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
+    ///
+    /// `Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより
+    /// 新しい重みを含みうる（呼び出し前の状態へ戻すのはホストのモデル・optimizer の状態・学習率で、
+    /// callback の副作用〈ファイル・ログ・最良値〉は巻き戻さない。確実に分けたい場合は呼び出しごとに新しい
+    /// `ModelCheckpoint`・保存先を用意する）。
     ///
     /// # Errors
     ///
@@ -3537,11 +3551,11 @@ impl Sequential {
     /// その直後・`EarlyStopping` のリセットより前に走る。拒否一覧・エラーの型・
     /// `ModelCheckpoint` の注記は [`Self::fit_on`] と同じ。`Callback::Lambda` と
     /// [`FitConfig::drop_last`] は拒否しない。検証データを指定した場合は、検証の評価経路
-    /// （現状は Linear と直後の ReLU だけ）が使えない構成を E1 で拒否する。
+    /// （Linear と ReLU・Sigmoid・Tanh・GELU。デバイスごとの対応は E1 の層検査）が使えない構成を E1 で拒否する。
     ///
-    /// 学習ループ本体は #4376 で入った。重みのスナップショットを要する callback
-    /// （`ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping`）と、`evaluate`／`predict`
-    /// の GPU 版は #4377 の担当で、それまで前者は `Unsupported` で拒否する。
+    /// 学習ループ本体は #4376、callbacks（`ModelCheckpoint`・`restore_best_weights = true` の
+    /// `EarlyStopping` を含む）と検証の評価経路の拡張は #4377 で入った。`Err` のときの
+    /// `ModelCheckpoint` のファイルの扱いは [`Self::fit_on`] と同じ。
     ///
     /// # Examples
     ///
@@ -3699,22 +3713,11 @@ impl Sequential {
                         "{ctx}: Callback::Swa は GPU の学習ループでは未対応"
                     )));
                 }
-                // 重みのスナップショットを要する callback は、常駐 store から取る経路（#4377）が入るまで
-                // 拒否する。ホストの `state_dict()` から取ると学習前の古い重みを保存してしまうため
-                // （fail-closed。副作用なしのここで拒否する）。
-                Callback::ModelCheckpoint(_) => {
-                    return Err(unsup(format!(
-                        "{ctx}: Callback::ModelCheckpoint は GPU の学習ループでは未対応\
-                         （常駐 store からの重みのスナップショットは #4377 で対応）"
-                    )));
-                }
-                Callback::EarlyStopping(es) if es.restores_best_weights() => {
-                    return Err(unsup(format!(
-                        "{ctx}: EarlyStopping::restore_best_weights(true) は GPU の学習ループでは\
-                         未対応（常駐 store からの重みのスナップショットは #4377 で対応）"
-                    )));
-                }
-                Callback::EarlyStopping(_)
+                // 重みのスナップショットを要する `ModelCheckpoint`・`restore_best_weights = true` の
+                // `EarlyStopping` は #4377 で対応した（常駐 store の現在の重みから取る。ホストの
+                // `state_dict()` は終了時まで学習前の重みのため使わない）。
+                Callback::ModelCheckpoint(_)
+                | Callback::EarlyStopping(_)
                 | Callback::LrSchedule(_)
                 | Callback::CsvLogger(_)
                 | Callback::JsonLogger(_)
@@ -3729,8 +3732,8 @@ impl Sequential {
         // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
         if has_validation && !plan.eval_chain_is_buildable() {
             return Err(unsup(format!(
-                "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの\
-                構成では GPU で評価できない。#4377 で拡張予定）"
+                "{ctx}: 検証データの評価経路は Linear と直後の ReLU・Sigmoid・Tanh・GELU だけに\
+                対応する（このモデルの構成では GPU で評価できない）"
             )));
         }
         // 8) 分類 metrics のクラス幅（決定記録 §4・§6）。検証でデバイス行 argmax を使うのは、検証データと
