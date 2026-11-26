@@ -13,6 +13,7 @@
 //!
 //! tolerance・判定式は変えない（`composite_close_f32`）。共通部品は #4376 のテスト基盤を共有する。
 
+use super::fit_on_callbacks_tests_4377::assert_improvement_stable;
 use super::fit_on_loop_tests_4376::{
     Inject, compiled, data, labels, mlp, params_bits, recording_runner, rng_lock, sgd,
 };
@@ -123,6 +124,7 @@ fn split_is_bit_identical_to_a_hand_split_explicit_validation() {
         .expect("ce explicit");
     assert!(same_class(&h1.loss, &h2.loss));
     assert!(same_class(&h1.val_loss, &h2.val_loss));
+    assert!(same_class(&h1.lr, &h2.lr), "{:?} / {:?}", h1.lr, h2.lr);
     // 分割で得た検証データから分類 metrics を集計する経路。混同行列の総和は検証件数（N - at）。
     assert_eq!(h1.val_metrics.len(), h2.val_metrics.len());
     assert!(!h1.val_metrics.is_empty());
@@ -205,6 +207,18 @@ fn early_stopping_on_val_loss_accepts_the_split_and_matches_the_cpu_fit() {
     let d = dev
         .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), None, &mut make(), &[])
         .expect("fit_on（ValLoss の EarlyStopping と split）");
+    // 決定記録 §4 (iii)・§10 (iii) の前提 1: 各 epoch の実測 val_loss が両経路で統一複合判定に合格する
+    // （各 epoch の最良値の候補は host 側の val_loss と同じ列。両者が許容内なら候補も許容区間内）。
+    assert_eq!(h.val_loss.len(), d.val_loss.len());
+    assert!(
+        close(&h.val_loss, &d.val_loss),
+        "val_loss が一致しない: {:?} / {:?}",
+        h.val_loss,
+        d.val_loss
+    );
+    // 前提 2: 改善判定の f32 角点（許容区間の全角点）で結果が反転しない（EarlyStopping は呼び出しごとに
+    // 最良値がリセットされるため +∞ から）。停止 epoch の比較は、この前提を確かめてから行う。
+    assert_improvement_stable("EarlyStopping(val_loss, split)", &h.val_loss, None, 1.0e6);
     assert!(h.stopped_epoch.is_some(), "早期停止が起きる前提");
     assert_eq!(h.stopped_epoch, d.stopped_epoch);
     assert_eq!(h.val_loss.len(), d.val_loss.len());

@@ -3496,7 +3496,9 @@ impl Sequential {
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
     ///   p = 0 の Dropout 系は恒等写像として通る。
     /// - `FitConfig::validation_split` は既存 `fit_with_callbacks` と同じ分割（シャッフル前に末尾を
-    ///   検証側へ）で使える。不正値・明示 validation との併用は E1 より前に `InvalidArgument`。
+    ///   検証側へ）で使える。不正値（非有限・負・`1` 以上・分割後に学習側／検証側が 0 件になる値）と、
+    ///   非ゼロの有効な分割率と明示 validation の併用は E1 より前に `InvalidArgument`
+    ///   （`0.0`／`-0.0` は自動分割を無効にするだけで、明示 validation と併用しても拒否されない）。
     /// - デバイスの不在・範囲外の ordinal は `AutodiffError::Backend(e)`（`e` は
     ///   [`tape_for`](crate::tape_for) が返すものと同じ）。
     /// - `batch_size == 0`・x と y の行数不一致は E1 の後に既存と同じ `InvalidArgument`
