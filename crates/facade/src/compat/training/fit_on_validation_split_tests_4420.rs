@@ -184,6 +184,49 @@ fn split_matches_the_cpu_fit_under_the_unified_composite_judgment() {
     }
 }
 
+/// 検証側が 4 行・バッチ 3 になる構成（16 行・split 0.25）で、`drop_last` の有無にかかわらず
+/// 検証側の端数バッチ（末尾 1 行）を含む `val_loss` が CPU 版と一致することを固定する。
+/// 設計記録 §4（検証時のバッチ分割と集計を CPU 版と揃える）の対応。
+#[test]
+fn split_validation_remainder_batch_matches_the_cpu_fit() {
+    let _g = rng_lock();
+    let n = 16;
+    let x = data(n, 4, 0.1);
+    let y = data(n, 2, 0.2);
+    for drop_last in [false, true] {
+        let cfg = || {
+            FitConfig::new(2, 3)
+                .shuffle(false)
+                .drop_last(drop_last)
+                .validation_split(0.25)
+        };
+        crate::manual_seed(SEED);
+        let mut host = compiled(mlp(2), sgd(), Loss::Mse);
+        let h = host
+            .fit_with_callbacks(&x, &y, cfg(), None, &mut [])
+            .expect("host");
+        crate::manual_seed(SEED);
+        let mut dev = compiled(mlp(2), sgd(), Loss::Mse);
+        let d = dev
+            .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), None, &mut [], &[])
+            .expect("fit_on");
+        let tag = format!("drop_last={drop_last}");
+        assert_eq!(h.val_loss.len(), 2, "{tag}");
+        assert!(
+            close(&h.val_loss, &d.val_loss),
+            "{tag}: {:?} / {:?}",
+            h.val_loss,
+            d.val_loss
+        );
+        assert!(
+            close(&h.loss, &d.loss),
+            "{tag}: {:?} / {:?}",
+            h.loss,
+            d.loss
+        );
+    }
+}
+
 #[test]
 fn early_stopping_on_val_loss_accepts_the_split_and_matches_the_cpu_fit() {
     let _g = rng_lock();
