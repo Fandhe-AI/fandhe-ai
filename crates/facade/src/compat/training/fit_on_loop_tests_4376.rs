@@ -568,7 +568,11 @@ enum PairOutcome {
 /// `manual_seed` 後の実行が消費した RNG 位置の指紋（実行後に 1 語引く）。両経路で同じなら
 /// 両経路が同じ回数だけ RNG を消費した（= shuffle 順が同じ）とみなす。
 fn rng_probe() -> u64 {
-    fandhe_ai_tensor_core::rng::with_global_rng(|r| r.next_u64())
+    // 公開の `randint`（グローバル RNG を 1 回引く）経由。内部アクセサは facade の公開面検査
+    // （api_surface.rs）が禁じるため直接は使わない。
+    let t = fandhe_ai_tensor_core::rng::randint(0, i32::MAX, &[2]).expect("randint");
+    let v = t.as_slice().expect("contiguous");
+    ((v[0] as u64) << 32) | (v[1] as u64)
 }
 
 fn run_pair(c: &Case) -> PairOutcome {

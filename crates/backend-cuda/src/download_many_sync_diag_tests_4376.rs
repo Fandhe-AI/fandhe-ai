@@ -38,6 +38,10 @@ fn download_many_waits_once_and_matches_sequential_download() {
         "download_many は待ちを 1 回にまとめる: {d:?}"
     );
     assert_eq!(d.d2h_calls, 3, "D2H はバッファ数: {d:?}");
+    // pinned staging の `as_slice` が内部で呼ぶ `event.synchronize()` はバッファごとに 1 回（呼び出し回数）。
+    // いずれも明示のストリーム同期（stream_syncs = 1）の後に呼ばれ、完了済み event を待つだけで実ブロッキング
+    // 待ちは起きない。呼び出し回数（event_syncs）と明示の待ち（stream_syncs）は別カウンタで区別する。
+    assert_eq!(d.event_syncs, 3, "event 同期の呼び出しはバッファ数: {d:?}");
 
     for (m, b) in many.iter().zip(&bufs) {
         let one = mem.download(b).expect("download");

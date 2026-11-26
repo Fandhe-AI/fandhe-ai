@@ -40,12 +40,16 @@ use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
     sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
-    upload_class_targets, validate_train_step_device_chain_with_optimizer,
+    upload_class_targets,
 };
 use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf};
 use fandhe_ai_tensor_core::Activation;
 
 /// チェーン実行部分の型（本番は `train_step_device_chain_with_optimizer`。テストだけが差し替える）。
+///
+/// **契約**: 実行入口が、書き込み前に層の事前検証（`validate_train_step_device_chain_with_optimizer`
+/// 相当。副作用なし）を必ず 1 回通す。呼び出し側（`fit_on_train_step`）は検証を重ねない。
+/// 差し替え用ランナーは検証を省かず、本番入口へ委譲するか同じ検証を通すこと。
 pub(in crate::compat) type FitOnChainRunner = for<'a, 't> fn(
     &mut DeviceParamStore,
     &'t fandhe_ai_autodiff::Tape,
@@ -479,9 +483,10 @@ impl Sequential {
                     .to_string(),
             )
         })?;
-        validate_train_step_device_chain_with_optimizer(
-            store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss,
-        )?;
+        // 事前検証（層の検査・チェーン計画の構築）は `run_chain` の入口が行う（本番の
+        // `train_step_device_chain_with_optimizer` は書き込み前に同じ検証を必ず通す）。facade 側で
+        // 先に同じ検証を呼ぶと毎バッチ 2 回走るため集約した（PR #4470 レビュー指摘）。差し替え用ランナーも
+        // [`FitOnChainRunner`] の契約どおり同じ事前検証を通すこと。
         // 書き込み前の `Unsupported` もそのまま返す（Tape 経路・CPU へ落とさない。§6・§9）。
         let handle = run_chain(store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss)?;
         Ok(store.read_train_step_loss(&tape.0, &handle)?)

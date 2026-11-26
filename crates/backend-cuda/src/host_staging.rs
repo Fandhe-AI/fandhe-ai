@@ -173,7 +173,10 @@ impl HostStaging {
     /// 追加コストは無視できる。
     pub(crate) fn as_slice(&self) -> Result<&[f32], CudaError> {
         match self {
-            HostStaging::Pinned(p) => Ok(p.as_slice()?),
+            HostStaging::Pinned(p) => {
+                crate::gemm::diag_count_event_sync();
+                Ok(p.as_slice()?)
+            }
             #[cfg(any(test, feature = "internal-diagnostics"))]
             HostStaging::Pageable(v) => Ok(v.as_slice()),
         }
@@ -190,7 +193,10 @@ impl HostStaging {
     /// していることが保証される）。
     pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [f32], CudaError> {
         match self {
-            HostStaging::Pinned(p) => Ok(p.as_mut_slice()?),
+            HostStaging::Pinned(p) => {
+                crate::gemm::diag_count_event_sync();
+                Ok(p.as_mut_slice()?)
+            }
             #[cfg(any(test, feature = "internal-diagnostics"))]
             HostStaging::Pageable(v) => Ok(v.as_mut_slice()),
         }

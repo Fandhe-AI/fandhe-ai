@@ -1499,19 +1499,11 @@ impl CudaMemory {
         issue_result?;
         let mut out = Vec::with_capacity(buffers.len());
         for (buffer, staging) in buffers.iter().zip(stagings) {
-            let handle = buffer
-                .downcast_handle::<CudaBufferHandle>()
-                .ok_or_else(|| CudaError::InvalidShape {
-                    detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
-                })?;
             let data = match staging {
                 Some(staging) => {
                     let data = staging.as_slice()?.to_vec();
-                    // D2H を実際に発行したデバイス配置だけを計上する（逐次 `download` と同じ。
-                    // managed は `readback` を経由しないため数えない）。
-                    if matches!(handle.storage, Some(CudaStorage::Device(_))) {
-                        crate::gemm::diag_count_readback(data.len() * size_of::<f32>());
-                    }
+                    // 配置（Device・Managed）によらず、実際に発行した D2H（`memcpy_dtoh`）を計上する。
+                    crate::gemm::diag_count_readback(data.len() * size_of::<f32>());
                     pool.put(key, generation, data.len(), staging);
                     data
                 }
