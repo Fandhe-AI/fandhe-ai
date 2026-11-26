@@ -204,12 +204,15 @@ impl TmpDir {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
                 .join(format!("fit_on_4375_{}_{nanos}_{n}", std::process::id()));
-            let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let b = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
                 b.mode(0o700);
-            }
+                b
+            };
+            #[cfg(not(unix))]
+            let b = std::fs::DirBuilder::new();
             if b.create(&dir).is_ok() {
                 return TmpDir(dir);
             }

@@ -473,8 +473,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
    `build_device_chain_steps` と完全には同じ条件ではない。差: `Linear → Dropout(0)` は E1 を通るが、元の層列を見る
    `build_device_chain_steps` は `None` を返す。そのため E1 通過後も `predict_resident_input` が `Unsupported` を返しうる。
    #4377 の評価経路は、恒等層を外した列で eval チェーンを組む（または同等に扱う）ことで E1 の通過条件を満たさなければならない。
-   単体テストが固定する一致は `#[cfg(test)]` の別関数 `predict_chain_layout_is_buildable`（元の層列を見る）と
-   `build_device_chain_steps(..).is_some()` の間で、E1 の本番判定そのものとの一致ではない。担当: #4375
+   単体テスト `eval_layout_static_check_matches_production_plan_and_builder` の比較範囲: 恒等層を含まない構成では本番判定
+   （`eval_chain_is_buildable`）を `predict_chain_layout_is_buildable`（`#[cfg(test)]`・元の層列を見る）と
+   `build_device_chain_steps(..).is_some()` の両方と突き合わせる。恒等層を含む構成では、ビルダーが元の層列を見て拒否するため
+   本番判定を段階 1 の期待値（固定値）とだけ比較する。担当: #4375
 5. **store の生成と書き戻し**: 事実: `tape_for(device)` → `init_device_param_store`、終了時は
    `Tape::sync_device_param_store_to_host`（`Vec<Tensor<f32>>`）。条件: 取得後に `apply_parameters` 相当で層へ
    反映する。スロット列から `state_dict()` のキー（`0.weight` 等）への対応付けは実装側の責務。担当: #4376
@@ -654,7 +656,8 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   - 損失: `Mse`・`CrossEntropy` 以外 7 種。optimizer: `Sgd`・`Adam`・`AdamW` 以外 8 種（L-BFGS を含む）。
   - 組合せ: AMP・param groups・`accumulate_steps > 1`・`Callback::Ema`／`Callback::Swa`・実効的な `validation_split`（`±0.0` は通す。#4420 で解除）。`Lambda` callback と `drop_last` は拒否しない。
   - eval 経路: 検証データを渡したとき、`FitOnLayerPlan::eval_chain_is_buildable`（p = 0 の Dropout 系を除いた列が空でなく、Linear と直後の ReLU だけ）を満たさなければ拒否する。`build_device_chain_steps` とは恒等層の扱いが異なる（§17 項目 4）。
-    `#[cfg(test)]` の `predict_chain_layout_is_buildable`（元の層列を見る）と CPU store の leaves による `build_device_chain_steps(..).is_some()` の一致を単体テストで固定した（E1 の本番判定との一致ではない）。#4377 が eval チェーンを広げるときは `eval_chain_is_buildable` も一緒に広げる。
+    単体テスト `eval_layout_static_check_matches_production_plan_and_builder` の比較範囲: 恒等層（p = 0 の Dropout 系）を含まない構成では、本番判定（`eval_chain_is_buildable`）を `#[cfg(test)]` の `predict_chain_layout_is_buildable` および CPU store の leaves による `build_device_chain_steps(..).is_some()` と突き合わせる。恒等層を含む構成では、ビルダーが元の層列を見て拒否するため本番判定を段階 1 の期待値（固定値）とだけ比較する。
+  - デバイス能力: 静的な対応可否（`device_fit_caps`。ROCm は `MemoryOps` 未実装、Metal・ROCm は常駐チェーンの Sigmoid・Tanh・Gelu フック未実装）を store 生成前に判定し `Unsupported`（層と活性化を示す）で拒否する。対応デバイスで `memory_ops()` が `None`（初期化失敗）の場合は `DeviceUnavailable` を返し、未実装と区別する。#4377 が eval チェーンを広げるときは `eval_chain_is_buildable` も一緒に広げる。
 - **エラーの優先順位の解釈**: 「既存の検査が先」は、E1 より前にある引数・組合せの検証群（未 compile・`epochs == 0`・`add_module`・`batch_first=false` の MHA・`accumulate_steps == 0`・Ema の重複・validation と split の併用・metrics の前提・RmsProp 等と LrSchedule）に適用した。
   `batch_size == 0`・x と y の行数不一致・検証データの形状は既存では `run_fit` の中（E1 より後）にあり、§4 E1 は前倒しを禁じている。
   そのため **未対応モデルかつ `batch_size == 0` は E1 の `Unsupported` が返る**（テストで固定）。E1 を通る構成では既存と同じ `InvalidArgument` になる。

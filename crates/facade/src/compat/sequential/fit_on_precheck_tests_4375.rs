@@ -7,6 +7,7 @@ use super::fit_on_precheck::check_memory_ops;
 use super::*;
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_rocm::{GfxTarget, RocmBackendOps};
+use fandhe_ai_tensor_core::Device;
 
 const CTX: &str = "Sequential::fit_on";
 
@@ -281,9 +282,48 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
 #[test]
 fn memory_ops_capability_rejects_rocm_and_accepts_cpu() {
     let rocm = RocmBackendOps::new(GfxTarget::Gfx942);
-    match check_memory_ops(&rocm, CTX) {
+    match check_memory_ops(&rocm, Device::Rocm(1), CTX) {
         Err(BackendError::Unsupported(m)) => assert!(m.contains("MemoryOps"), "{m}"),
         other => panic!("Unsupported を期待: {other:?}"),
     }
-    assert!(check_memory_ops(&CpuBackendOps::new(), CTX).is_ok());
+    assert!(check_memory_ops(&CpuBackendOps::new(), Device::Cpu, CTX).is_ok());
+}
+
+#[test]
+fn memory_ops_init_failure_is_not_reported_as_missing_capability() {
+    // 静的には対応（CUDA）だが memory_ops() が None のバックエンド（初期化失敗の模擬）は
+    // 「MemoryOps を実装しない」ではなく DeviceUnavailable になる。
+    let rocm = RocmBackendOps::new(GfxTarget::Gfx942);
+    match check_memory_ops(&rocm, Device::Cuda(0), CTX) {
+        Err(BackendError::DeviceUnavailable(m)) => assert!(m.contains("初期化"), "{m}"),
+        other => panic!("DeviceUnavailable を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn device_activation_capability_rejects_unsupported_backends_before_store() {
+    for (m, act) in [
+        (base().add_sigmoid(), "Sigmoid"),
+        (base().add_tanh(), "Tanh"),
+        (base().add_gelu(), "Gelu"),
+    ] {
+        let plan = m.fit_on_layer_plan(CTX).unwrap();
+        assert!(plan.check_device_activations(Device::Cpu, CTX).is_ok());
+        assert!(plan.check_device_activations(Device::Cuda(0), CTX).is_ok());
+        #[cfg(target_os = "macos")]
+        let devices = vec![Device::Rocm(1), Device::Metal];
+        #[cfg(not(target_os = "macos"))]
+        let devices = vec![Device::Rocm(1)];
+        for d in devices {
+            match plan.check_device_activations(d, CTX) {
+                Err(BackendError::Unsupported(msg)) => {
+                    assert!(msg.contains(act) && msg.contains("層 "), "{msg}")
+                }
+                other => panic!("Unsupported を期待: {other:?}"),
+            }
+        }
+    }
+    // ReLU・活性化なしはどのデバイスでも通る。
+    let plan = base().add_relu().fit_on_layer_plan(CTX).unwrap();
+    assert!(plan.check_device_activations(Device::Rocm(1), CTX).is_ok());
 }

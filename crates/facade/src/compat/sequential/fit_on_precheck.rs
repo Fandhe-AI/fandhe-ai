@@ -17,7 +17,7 @@
 //! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
 
 use super::*;
-use fandhe_ai_tensor_core::BackendOps;
+use fandhe_ai_tensor_core::{BackendOps, Device};
 
 /// 結線計画の 1 要素（Linear 1 層と、その直後の活性化 1 つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,25 +86,92 @@ enum Class {
     Identity,
 }
 
-/// `BackendOps` が `MemoryOps` を持つか（常駐 store の前提）。CPU・CUDA・Metal は `Some`、
-/// ROCm は `None`（決定記録 §4 E1 のデバイス能力）。
+/// デバイス種別ごとの常駐学習チェーン向け静的能力（実装の有無だけ。初期化は伴わない）。
+/// 決定記録 §4 E1・§6。バックエンドの実装状況（`memory_ops` と活性化フックの上書き）を写した表で、
+/// `Device` を網羅 match するため、新しいデバイスを足すとここがコンパイルエラーになる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compat) struct DeviceFitCaps {
+    /// `MemoryOps` を実装するか（ROCm は未実装）。
+    pub(in crate::compat) memory_ops: bool,
+    /// 常駐チェーンの Sigmoid・Tanh・Gelu 用フック（`activation_forward_device_tracked` と
+    /// backward）を実装するか。Metal・ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
+    /// 落とさず E1 で拒否する）。
+    pub(in crate::compat) resident_activations: bool,
+}
+
+pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
+    match device {
+        Device::Cpu | Device::Cuda(_) => DeviceFitCaps {
+            memory_ops: true,
+            resident_activations: true,
+        },
+        #[cfg(target_os = "macos")]
+        Device::Metal => DeviceFitCaps {
+            memory_ops: true,
+            resident_activations: false,
+        },
+        // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
+        // 未対応として扱う（対応を足すときはここへ明示の腕を足す）。
+        _ => DeviceFitCaps {
+            memory_ops: false,
+            resident_activations: false,
+        },
+    }
+}
+
+/// デバイス能力（`MemoryOps`）の判定。静的な対応可否（[`device_fit_caps`]）と、対応するデバイスの
+/// 初期化結果を分ける: 未実装は `Unsupported`、実装済みなのに `memory_ops()` が `None`
+/// （CUDA・Metal の初期化失敗）は `DeviceUnavailable`。
 ///
 /// 注意（初期化の範囲）: `BackendOps::memory_ops()` の呼び出しは、CUDA・Metal では共有リソース
 /// （コンテキスト・デバイスハンドルのプロセス内キャッシュ）を初めて使うときに初期化しうる。
-/// 層構成で拒否する構成でも、この判定を通れば初期化は起こる。初期化はプロセス内の共有キャッシュに
-/// 限られ、モデル・コールバック・ロガーへの副作用はない（E1 の「副作用なし」はこの意味）。
-/// 静的な対応有無だけを知りたい場合の分離は #4376 以降で必要になれば行う。
+/// 初期化はプロセス内の共有キャッシュに限られ、モデル・コールバック・ロガーへの副作用はない。
 pub(in crate::compat) fn check_memory_ops(
     ops: &dyn BackendOps,
+    device: Device,
     ctx: &str,
 ) -> Result<(), BackendError> {
-    if ops.memory_ops().is_none() {
+    if !device_fit_caps(device).memory_ops {
         return Err(unsupported(format!(
-            "{ctx}: このデバイスのバックエンドは MemoryOps を持たないため GPU の学習ループ\
+            "{ctx}: このデバイスのバックエンドは MemoryOps を実装しないため GPU の学習ループ\
              （常駐 store）を構築できない（暗黙の CPU フォールバックはしない）"
         )));
     }
+    if ops.memory_ops().is_none() {
+        return Err(BackendError::DeviceUnavailable(format!(
+            "{ctx}: デバイスの MemoryOps の初期化に失敗した（バックエンドは対応しているが\
+             デバイスを使える状態にできない）"
+        )));
+    }
     Ok(())
+}
+
+impl FitOnLayerPlan {
+    /// 計画中の Sigmoid・Tanh・Gelu が、対象デバイスの常駐チェーンのフックで処理できるか。
+    /// できなければ層と活性化を示す `Unsupported` を返す（store 生成前。#4376 の暫定エラーに
+    /// 落とさない）。
+    pub(in crate::compat) fn check_device_activations(
+        &self,
+        device: Device,
+        ctx: &str,
+    ) -> Result<(), BackendError> {
+        if device_fit_caps(device).resident_activations {
+            return Ok(());
+        }
+        for s in &self.steps {
+            if matches!(
+                s.activation,
+                Activation::Sigmoid | Activation::Tanh | Activation::Gelu
+            ) {
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {}（Linear 直後の活性化 {:?}）はこのデバイスのバックエンドが常駐チェーンの\
+                     活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）",
+                    s.layer_index, s.activation
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Sequential {

@@ -54939,11 +54939,21 @@ fn check_fit_on_surface(training_src: &str) -> Result<(), String> {
 fn fit_on_pub_fn_names_anywhere(src: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
     let tokens = tokenize_including_punctuation(&cleaned);
-    tokens
-        .windows(3)
-        .filter(|w| w[0] == "pub" && w[1] == "fn" && w[2].starts_with("fit_on"))
-        .map(|w| w[2].to_string())
-        .collect()
+    // `pub` の直後に `unsafe`／`const`／`async`／`extern "ABI"` が挟まる宣言も拾う
+    // （`skip_fn_declaration_qualifiers`。`declares_pub_fn` と同じ扱い）。
+    let mut names = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if token != "pub" {
+            continue;
+        }
+        let j = skip_fn_declaration_qualifiers(&tokens, i + 1);
+        if tokens.get(j).map(String::as_str) == Some("fn")
+            && let Some(name) = tokens.get(j + 1).filter(|n| n.starts_with("fit_on"))
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 fn fit_on_training_src() -> String {
@@ -55085,6 +55095,26 @@ fn facade_fit_on_surface_detects_each_category() {
         vec!["fit_on_extra".to_string()]
     );
     assert!(fit_on_pub_fn_names_anywhere("// pub fn fit_on_x\nfn fit_on_y() {}").is_empty());
+    // 型の別名と修飾子（async／const／unsafe／extern）の組合せも検出する。
+    for q in [
+        "async",
+        "const",
+        "unsafe",
+        "extern \"C\"",
+        "const unsafe",
+        "unsafe extern \"C\"",
+    ] {
+        let m = format!("type S = Sequential;\nimpl S {{ pub {q} fn fit_on_extra() {{}} }}\n");
+        assert_eq!(
+            fit_on_pub_fn_names_anywhere(&m),
+            vec!["fit_on_extra".to_string()],
+            "修飾子 `{q}` 付きを見逃した"
+        );
+    }
+    // `pub(crate)` は対象外のまま。
+    assert!(
+        fit_on_pub_fn_names_anywhere("impl S { pub(crate) async fn fit_on_x() {} }").is_empty()
+    );
     // 利用例の呼び出しがコメント・文字列だけに置換された場合は通さない。
     let only_comment = vec![
         "```".to_string(),

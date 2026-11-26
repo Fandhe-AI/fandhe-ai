@@ -3603,9 +3603,10 @@ impl Sequential {
         // 1) デバイスの解決（不在・範囲外 ordinal は tape_for と同じ BackendError）。
         let ops = crate::resolve_ops(device).map_err(bk)?;
         // 2) デバイス能力（MemoryOps）。
-        check_memory_ops(&*ops, &ctx).map_err(bk)?;
+        check_memory_ops(&*ops, device, &ctx).map_err(bk)?;
         // 3) モデル（層の許可リスト）。
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
+        plan.check_device_activations(device, &ctx).map_err(bk)?;
         // 4) 損失。
         match compiled.loss {
             Loss::Mse | Loss::CrossEntropy => {}
