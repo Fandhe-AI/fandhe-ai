@@ -447,7 +447,11 @@ impl MemoryOps for MetalMemory {
                 return Err(BackendError::DeviceMismatch);
             }
         }
-        self.context.synchronize().map_err(map_metal_error)?;
+        // 複数のコマンドバッファに分かれていても待ちは最後の 1 個に集約する（完了とエラー伝播は
+        // `synchronize` と同じ。`MetalContext::synchronize_coalesced`）。
+        self.context
+            .synchronize_coalesced()
+            .map_err(map_metal_error)?;
         // 同期は上の 1 回だけ。以降は同期なしの `read_synchronized` で読む。
         buffers
             .iter()

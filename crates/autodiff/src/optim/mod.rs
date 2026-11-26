@@ -55,10 +55,10 @@ pub mod resident_param_groups {
 pub mod resident_train_chain {
     pub use super::device_store::{
         ResidentChainLoss, ResidentChainOptimizer, chain_sgd_uses_velocity,
-        check_chain_static_layout, export_adam_state, import_adam_state, read_train_chain_grads,
-        sync_params_and_optimizer_state_to_host, train_step_device_chain_with_loss,
-        train_step_device_chain_with_optimizer, upload_class_targets,
-        validate_train_step_device_chain_with_loss,
+        check_chain_static_layout, evaluate_device_chain_loss, export_adam_state,
+        import_adam_state, read_train_chain_grads, sync_params_and_optimizer_state_to_host,
+        train_step_device_chain_with_loss, train_step_device_chain_with_optimizer,
+        upload_class_targets, validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }

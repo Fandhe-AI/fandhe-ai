@@ -774,28 +774,30 @@ fn transfers_and_waits_stay_within_the_section_12_bounds() {
     for (name, opt, ce, metrics, s_buf) in cases {
         let (c, log) = count_run(opt, ce, metrics);
         let (h2d, d2h, waits) = c.snap();
-        // 学習 step の入口の履歴から、連続 2 step の差が H2D 2・D2H 1・待ち 1 であること。
+        // 学習 step の入口の履歴から、同じ epoch 内の連続 2 step の差が H2D 2・D2H 1・待ち 1 であること
+        // （B_T とログの添字から同一 epoch の区間だけを選び、各区間で 3 つを一緒に検査する。epoch をまたぐ
+        // 区間は検証が入るため対象外）。
         assert_eq!(log.len(), E * B_T, "{name}: step 数");
-        for w in log.windows(2) {
-            let (a, b) = (w[0].1, w[1].1);
-            let within_epoch_end = false;
-            let _ = within_epoch_end;
-            // epoch をまたぐ間には検証が入る（B_V バッチ）。同じ epoch 内の差だけを検査する。
-            if b.0 - a.0 == 2 {
-                assert_eq!(
-                    (b.1 - a.1, b.2 - a.2),
-                    (1, 1),
-                    "{name}: step 内の D2H・待ち"
-                );
+        let mut checked = 0usize;
+        for i in 0..log.len() - 1 {
+            if i / B_T != (i + 1) / B_T {
+                continue;
             }
+            let (a, b) = (log[i].1, log[i + 1].1);
+            assert_eq!(
+                (b.0 - a.0, b.1 - a.1, b.2 - a.2),
+                (2, 1, 1),
+                "{name}: 区間 {i}→{} は H2D 2・D2H 1・待ち 1",
+                i + 1
+            );
+            checked += 1;
         }
-        let mid = log[1].1;
-        let first = log[0].1;
         assert_eq!(
-            (mid.0 - first.0, mid.1 - first.1, mid.2 - first.2),
-            (2, 1, 1),
-            "{name}: 学習 1 step は H2D 2・D2H 1・待ち 1"
+            checked,
+            E * (B_T - 1),
+            "{name}: 検査した同一 epoch 区間の数"
         );
+        let first = log[0].1;
         // 開始時: store 1 回（SGD）。Adam 系の持ち越し分は fresh のため取り込まない（H2D 0 の no-op）。
         assert_eq!(
             first.0,
@@ -804,8 +806,9 @@ fn transfers_and_waits_stay_within_the_section_12_bounds() {
         );
         assert_eq!(first.1, 0, "{name}: 開始 D2H 0");
         assert_eq!(first.2, 0, "{name}: 開始の待ち 0");
-        // 検証 1 バッチ: H2D 1・D2H は metrics なしで 1、ありで 1（logits を 1 回取得しホストで損失と予測クラスを算出。m = 1）・待ち 1。
-        let m = 1usize;
+        // 検証 1 バッチ: H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラーのみ。m = 1）、
+        // ありで 2（loss と logits を 1 回の `download_many` で取得。方式 (a2)・m = 2。待ちは 1）。
+        let m = if metrics { 2usize } else { 1 };
         // 上限式（§12）。c_e = 0。
         let h2d_bound = (P + s_buf) + E * 2 * (B_T + B_V);
         let d2h_bound = E * (B_T + B_V * m) + P + s_buf;
@@ -817,11 +820,93 @@ fn transfers_and_waits_stay_within_the_section_12_bounds() {
             E * (B_T + B_V) + 1,
             "{name}: 待ちの合計（終了時は 1 回）"
         );
-        // 等値: H2D = store 1 + 学習 2·B_t·E + 検証 1·B_v·E。D2H = 学習 1·B_t·E + 検証 1·B_v·E + 終了時。
-        assert_eq!(h2d, 1 + E * 2 * B_T + E * B_V, "{name}: H2D");
+        // 等値: H2D = store 1 + 学習 2·B_t·E + 検証 2·B_v·E。D2H = 学習 1·B_t·E + 検証 m·B_v·E + 終了時。
+        assert_eq!(h2d, 1 + E * 2 * B_T + E * 2 * B_V, "{name}: H2D");
         let end_d2h = if s_buf == 0 { 1 } else { 3 };
-        assert_eq!(d2h, E * B_T + E * B_V + end_d2h, "{name}: D2H");
+        assert_eq!(d2h, E * B_T + E * m * B_V + end_d2h, "{name}: D2H");
     }
+}
+
+/// 検証あり・metrics ありの分類で、複数の検証バッチ（B_v = 3）を集計した metrics の**値**を検査する
+/// （設計 §10。件数だけを見ない）。学習率 0 で重みを動かさず、検証 logits の首位と次点の差が十分に大きい
+/// データだけを使うので、予測クラスの離散結果は経路によらず決まる（差の下限をテスト内で確かめる）。期待値は
+/// ホストの `predict`（同じ重み）から手計算の混同行列で求める。
+#[test]
+fn validation_metrics_values_aggregate_over_multiple_batches() {
+    let classes = 3usize;
+    let x = data(4, 4, 0.1);
+    let y = labels(4, classes as i32);
+    // 検証 6 行・バッチ 2 → 3 バッチ。入力を大きくして logits の首位余裕を広げる。
+    let xv_small = data(6, 4, 0.7);
+    let xv = Tensor::new(
+        xv_small
+            .contiguous()
+            .as_slice()
+            .unwrap()
+            .iter()
+            .map(|v| v * 40.0)
+            .collect(),
+        &[6, 4],
+    )
+    .unwrap();
+    let yv = labels(6, classes as i32);
+    let mut m = compiled(
+        mlp(classes),
+        Optimizer::Sgd(SgdConfig::new(0.0)),
+        Loss::CrossEntropy,
+    );
+    // 期待値: 同じ重み（lr = 0）のホスト forward から、予測クラス・首位余裕・混同行列を求める。
+    let logits = m.predict(&xv).expect("predict");
+    let lg = logits.contiguous();
+    let lg = lg.as_slice().unwrap();
+    let truth = yv.contiguous();
+    let truth = truth.as_slice().unwrap();
+    let mut confusion = vec![0u64; classes * classes];
+    let mut correct = 0usize;
+    for (r, &t) in truth.iter().enumerate() {
+        let row = &lg[r * classes..(r + 1) * classes];
+        let mut idx: Vec<usize> = (0..classes).collect();
+        idx.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap());
+        let margin = row[idx[0]] - row[idx[1]];
+        assert!(
+            margin > 1e-2,
+            "行 {r} の首位と次点の差が小さすぎる: {margin}"
+        );
+        confusion[t as usize * classes + idx[0]] += 1;
+        if idx[0] == t as usize {
+            correct += 1;
+        }
+    }
+    let expected_acc = correct as f32 / truth.len() as f32;
+    let h = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(1, 2),
+            Some((&xv, &yv)),
+            &mut [],
+            &[Metrics::Accuracy, Metrics::ConfusionMatrix],
+        )
+        .expect("fit_on");
+    assert_eq!(h.val_metrics.len(), 1);
+    let r = &h.val_metrics[0];
+    assert_eq!(r.num_classes, classes);
+    assert_eq!(
+        r.confusion_matrix.as_deref(),
+        Some(confusion.as_slice()),
+        "3 つの検証バッチを集計した混同行列"
+    );
+    assert_eq!(
+        r.confusion_matrix.as_ref().unwrap().iter().sum::<u64>(),
+        6,
+        "全検証サンプルが 1 回ずつ数えられる"
+    );
+    assert!(
+        (r.accuracy.expect("accuracy") - expected_acc).abs() < 1e-6,
+        "accuracy {:?} != {expected_acc}",
+        r.accuracy
+    );
 }
 
 // ---------------------------------------------------------------- (c) E2

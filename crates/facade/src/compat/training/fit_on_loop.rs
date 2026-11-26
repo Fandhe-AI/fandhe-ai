@@ -21,12 +21,14 @@
 //!   `state_dict()` と同じ。Adam 系の状態は呼び出し開始時に `import_adam_state` で取り込み、持ち越す
 //! - **学習率**: その epoch 開始時の値を、その epoch のすべての更新へ渡す（`History.lr` と同じ値）
 //! - **転送（§12）**: 学習 1 step は H2D 2・D2H 1・待ち 1（x・y の upload と loss の読み出し）。
-//!   検証 1 バッチは H2D 1（x）・D2H 1（出力 logits）・待ち 1
-//! - **検証の損失・metrics**: 検証の forward はチェーン（`predict_device_chain_resident`）で行い、損失の
-//!   平均は取り出した logits からホストで計算する（Tape 経路は使わない。`Var::argmax` だけは非微分の
-//!   読み取り演算として `run_evaluate_with_metrics` と同じタイブレークのために使う）。metrics の方式は
-//!   決定記録 §12 の (a2)（予測クラスは取り出した logits のホスト `argmax`。クラス添字・カウントは
-//!   `u64`/`i32` のままホストが持つため f32 の丸めを通さない）
+//!   検証 1 バッチは H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラーのみ）、metrics ありで 2
+//!   （loss と logits。1 回の `download_many` にまとめるため待ちは 1）
+//! - **検証の損失・metrics**: 検証の forward と損失（mean）はデバイス上で行い（`evaluate_device_chain_loss`。
+//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーだけを読み出す。logits 全体は metrics が
+//!   あるときだけ同じ `download_many` で取り出し、`Var::argmax`（非微分の読み取り演算）で
+//!   `run_evaluate_with_metrics` と同じタイブレークの予測クラスを求める。metrics の方式は決定記録 §12 の
+//!   (a2)（loss と予測クラスの別取得。m = 2）。クラス添字・カウントは `u64`/`i32` のままホストが持つため
+//!   f32 の丸めを通さない
 //! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の
 //!   `EarlyStopping` は `run_fit` と同じ順・同じ回数で処理する。重みのスナップショットを要する
 //!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` は #4377 の担当で、E1 が拒否する
@@ -36,7 +38,7 @@ use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
 use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
-    ResidentChainLoss, ResidentChainOptimizer, import_adam_state,
+    ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
     sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
     upload_class_targets, validate_train_step_device_chain_with_optimizer,
 };
@@ -166,32 +168,6 @@ fn load_host_optimizer_state(
         OptimizerState::AdamW(a) => a.load_state_dict(state),
         _ => Ok(()),
     }
-}
-
-/// 損失の平均を取り出した出力（logits）からホストで求める（検証用）。
-/// 既存 `fit`／`evaluate`（`run_evaluate_with_metrics`）と同じ `FitTarget::loss_for`
-/// （MSE は f32 の既存カーネル、CE は検査と f32 の logsumexp 縮約）を、バッチごとに作って
-/// 捨てる一時 Tape の `var_no_grad` に対して呼ぶ。縮約・丸め順・検査・エラーが既存経路と
-/// 一致し（REQ-2）、勾配グラフ・共有 Tape のノード蓄積は生じない。
-/// 対応外の損失は GPU 学習ループでは未対応の型付きエラーにする。
-fn host_loss_mean<T: FitTarget>(
-    loss: Loss,
-    pred: &Tensor<f32>,
-    y: &Tensor<T>,
-) -> Result<f32, AutodiffError> {
-    if !matches!(loss, Loss::Mse | Loss::CrossEntropy) {
-        return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-            "Sequential::fit_on: 損失 {loss:?} は GPU の学習ループでは未対応"
-        ))));
-    }
-    let tape = crate::tape();
-    let pred_var = tape.var_no_grad(pred);
-    let loss_var = T::loss_for(loss, &tape, &pred_var, y)?;
-    loss_var.to_tensor().get(&[]).ok_or_else(|| {
-        AutodiffError::InvalidArgument(
-            "Sequential::fit_on: loss の shape が [] ではない（loss 演算の契約違反）".to_string(),
-        )
-    })
 }
 
 impl Sequential {
@@ -437,6 +413,46 @@ impl Sequential {
         Ok(history)
     }
 
+    /// 損失ごとの目標 y の検証と常駐 upload（学習 step と検証で共有）。MSE は出力 shape との一致 → f32 の
+    /// upload。CE は rank 2 の出力と `Tensor<i32>` の整合 → 範囲検証 → E5 → H2D（`upload_class_targets`）。
+    /// 対応外の損失は H2D の前に `Unsupported`。
+    fn fit_on_prepare_targets<T: FitTarget>(
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+        loss: Loss,
+        out_shape: &[usize],
+        n_batch: usize,
+        y_batch: &Tensor<T>,
+    ) -> Result<(ResidentInput, ResidentChainLoss), AutodiffError> {
+        match loss {
+            Loss::Mse => {
+                let y = as_f32_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, false))?;
+                fandhe_ai_tensor_core::require_same_shape(out_shape, y.shape())?;
+                Ok((
+                    store.upload_resident_input(&tape.0, y)?,
+                    ResidentChainLoss::Mse,
+                ))
+            }
+            Loss::CrossEntropy => {
+                let cls =
+                    T::as_class_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, true))?;
+                let [_, c] = out_shape else {
+                    return Err(AutodiffError::InvalidArgument(format!(
+                        "Sequential::fit_on: CrossEntropy には出力が rank 2 [N, C] である必要が\
+                         ある (実際は {out_shape:?})"
+                    )));
+                };
+                Ok((
+                    upload_class_targets(store, &tape.0, cls, *c, n_batch)?,
+                    ResidentChainLoss::CrossEntropyMean,
+                ))
+            }
+            other => Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+                "Sequential::fit_on: 損失 {other:?} は GPU の学習ループでは未対応"
+            )))),
+        }
+    }
+
     /// 学習 1 step（H2D 2・D2H 1・待ち 1）。ホスト forward と同じ形状エラー → 損失と `T` の整合 →
     /// y の upload（CE は範囲検証 → E5 → H2D）→ 事前検証 → チェーン → loss の読み出し。
     #[allow(clippy::too_many_arguments)]
@@ -454,35 +470,8 @@ impl Sequential {
     ) -> Result<f32, AutodiffError> {
         let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
         let n_batch = x_batch.shape().first().copied().unwrap_or(0);
-        let (y_res, chain_loss) = match loss {
-            Loss::Mse => {
-                let y = as_f32_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, false))?;
-                fandhe_ai_tensor_core::require_same_shape(&out_shape, y.shape())?;
-                (
-                    store.upload_resident_input(&tape.0, y)?,
-                    ResidentChainLoss::Mse,
-                )
-            }
-            Loss::CrossEntropy => {
-                let cls =
-                    T::as_class_targets(y_batch).ok_or_else(|| loss_target_mismatch(loss, true))?;
-                let [_, c] = out_shape.as_slice() else {
-                    return Err(AutodiffError::InvalidArgument(format!(
-                        "Sequential::fit_on: CrossEntropy には出力が rank 2 [N, C] である必要が\
-                         ある (実際は {out_shape:?})"
-                    )));
-                };
-                (
-                    upload_class_targets(store, &tape.0, cls, *c, n_batch)?,
-                    ResidentChainLoss::CrossEntropyMean,
-                )
-            }
-            other => {
-                return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-                    "Sequential::fit_on: 損失 {other:?} は GPU の学習ループでは未対応"
-                ))));
-            }
-        };
+        let (y_res, chain_loss) =
+            Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, y_batch)?;
         let x_res = store.upload_resident_input(&tape.0, x_batch)?;
         let steps = plan.chain_steps(leaves).ok_or_else(|| {
             AutodiffError::InvalidArgument(
@@ -498,9 +487,9 @@ impl Sequential {
         Ok(store.read_train_step_loss(&tape.0, &handle)?)
     }
 
-    /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward はチェーンで行い、
-    /// 損失・metrics は取り出した logits からホストで求める。store は読み取り専用で使う
-    /// （`predict_device_chain_resident` は params・Adam の状態・`step_count` を変えない）。
+    /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward と損失（mean）はデバイス上の
+    /// チェーン（`evaluate_device_chain_loss`）で行い、loss スカラー（metrics があるときは logits も）だけを
+    /// 1 回の待ちで読み出す。store は読み取り専用で使う（params・Adam の状態・`step_count` を変えない）。
     #[allow(clippy::too_many_arguments)]
     fn fit_on_evaluate<T: FitTarget>(
         &self,
@@ -532,7 +521,9 @@ impl Sequential {
                 AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
             })?;
             let n_batch = x_batch.shape().first().copied().unwrap_or(0);
-            plan.host_forward_shape_check(x_batch.shape())?;
+            let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
+            let (y_res, chain_loss) =
+                Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, &y_batch)?;
             let x_res = store.upload_resident_input(&tape.0, &x_batch)?;
             let steps = plan.chain_steps(leaves).ok_or_else(|| {
                 AutodiffError::InvalidArgument(
@@ -540,8 +531,15 @@ impl Sequential {
                         .to_string(),
                 )
             })?;
-            let pred = store.predict_device_chain_resident(&tape.0, &x_res, &steps)?;
-            let loss_scalar = host_loss_mean::<T>(loss, &pred, &y_batch)?;
+            let (loss_scalar, logits) = evaluate_device_chain_loss(
+                store,
+                &tape.0,
+                &x_res,
+                &y_res,
+                &steps,
+                chain_loss,
+                !metrics.is_empty(),
+            )?;
             weighted_sum += loss_scalar as f64 * n_batch as f64;
             count += n_batch;
 
@@ -551,6 +549,12 @@ impl Sequential {
                         "Sequential::{method}: metrics はクラス添字 target（Loss::CrossEntropy／\
                          Loss::Nll・Tensor<i32>）でのみ計算できる"
                     ))
+                })?;
+                let pred = logits.ok_or_else(|| {
+                    AutodiffError::InvalidArgument(
+                        "Sequential::fit_on: 検証の logits が取得されていない（内部契約違反）"
+                            .to_string(),
+                    )
                 })?;
                 let pred_shape = pred.shape();
                 if pred_shape.len() != 2 {

@@ -126,9 +126,9 @@ mod train_chain_optim;
 
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
-    ResidentChainOptimizer, export_adam_state, import_adam_state, read_train_chain_grads,
-    sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
-    validate_train_step_device_chain_with_optimizer,
+    ResidentChainOptimizer, evaluate_device_chain_loss, export_adam_state, import_adam_state,
+    read_train_chain_grads, sync_params_and_optimizer_state_to_host,
+    train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
 // 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
@@ -1301,6 +1301,30 @@ enum ChainInput<'a> {
     Resident(&'a DeviceBuffer<f32>),
 }
 
+/// `predict_device_chain_core` の末尾処理（イシュー #4376 の PR #4470 レビュー指摘）。
+/// `Logits` は従来どおり最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
+/// デバイス上で損失スカラーを求め、loss（と `want_logits` のときだけ logits）を 1 回の `download_many`
+/// （待ち 1）で取り出す。fit の検証（`fit_on` の val_loss・metrics）が使う読み取り専用の経路で、
+/// 学習の損失〈`train_step_device_chain`〉と同じデバイス上の損失部品（mean）を共有する。
+enum ChainTail<'a> {
+    Logits,
+    Loss {
+        /// 目標の常駐入力（MSE は `[m, n]`・CE は `upload_class_targets` が置いた `[m]`）。
+        y: &'a DeviceBuffer<f32>,
+        kind: train_chain::ChainLoss,
+        want_logits: bool,
+    },
+}
+
+/// [`ChainTail`] に対応する戻り値。
+enum ChainOutcome {
+    Logits(Tensor<f32>),
+    Loss {
+        loss: f32,
+        logits: Option<Tensor<f32>>,
+    },
+}
+
 /// チェーンの入力バッファ（借用された常駐入力か、本体が所有する upload 済みバッファ）を返す。
 fn chain_input_ref<'x>(
     borrowed: Option<&'x DeviceBuffer<f32>>,
@@ -2131,6 +2155,23 @@ impl DeviceParamStore {
         input: ChainInput<'_>,
         steps: &[ChainStep<'_, 't>],
     ) -> Result<Tensor<f32>, BackendError> {
+        match self.predict_device_chain_core(tape, input, steps, ChainTail::Logits)? {
+            ChainOutcome::Logits(t) => Ok(t),
+            ChainOutcome::Loss { .. } => Err(BackendError::InvalidArgument(
+                "DeviceParamStore::predict_device_chain: internal tail mismatch".to_string(),
+            )),
+        }
+    }
+
+    /// [`Self::predict_device_chain_once`] の本体。層ループ・scratch 再利用・失敗トークンの事後再検査は
+    /// 共有し、末尾だけ [`ChainTail`] で切り替える（`Logits` は従来と bit 同一）。
+    fn predict_device_chain_core<'t>(
+        &self,
+        tape: &'t Tape,
+        input: ChainInput<'_>,
+        steps: &[ChainStep<'_, 't>],
+        tail: ChainTail<'_>,
+    ) -> Result<ChainOutcome, BackendError> {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
 
@@ -2183,14 +2224,15 @@ impl DeviceParamStore {
         // 同期点は機構側が入力 1・出力 1 を守る（決定 3）。`Err` は実際の
         // driver 失敗のみで、そのまま伝播する。
         // 常駐入力はホスト入力の API（capture 内で upload する）を通らない（#3250）。
-        if let ChainInput::Host(host) = &input
+        if matches!(tail, ChainTail::Logits)
+            && let ChainInput::Host(host) = &input
             && let Some(result) = tape.ops().linear_chain_forward_captured(host, &resolved)?
         {
             if self.failure_token.is_set() {
                 self.poisoned.store(true, Ordering::SeqCst);
                 return Err(BackendError::StorePoisoned);
             }
-            return Ok(result);
+            return Ok(ChainOutcome::Logits(result));
         }
 
         // 常駐入力の形状検査（#3250）: rank 2、かつ列数が第 1 層 weight の行数と一致。
@@ -2343,8 +2385,50 @@ impl DeviceParamStore {
             None => chain_input_ref(borrowed_input, &input_buf)?,
         };
 
-        // 決定 3: 最終出力側の同期点は download 1 回のみ。
-        let result = mem.download(current)?;
+        // 決定 3: 最終出力側の同期点は download 1 回のみ。`Loss` 末尾は損失スカラーを
+        // デバイス上で求め、loss（と必要なら logits）を 1 回の `download_many` で取り出す。
+        let result = match tail {
+            ChainTail::Logits => ChainOutcome::Logits(mem.download(current)?),
+            ChainTail::Loss {
+                y,
+                kind,
+                want_logits,
+            } => {
+                let ops = tape.ops();
+                let loss_buf = match kind {
+                    train_chain::ChainLoss::Mse => ops.mse_loss_device_tracked(
+                        current,
+                        y,
+                        fandhe_ai_tensor_core::MseReduction::Mean,
+                        &self.failure_token,
+                    )?,
+                    train_chain::ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_device_tracked(current, y, &self.failure_token)?
+                    }
+                };
+                let mut downloaded = if want_logits {
+                    mem.download_many(&[&loss_buf, current])?
+                } else {
+                    mem.download_many(&[&loss_buf])?
+                }
+                .into_iter();
+                let loss_host = downloaded.next().map(|t| t.contiguous());
+                let loss = loss_host
+                    .as_ref()
+                    .and_then(|t| t.as_slice())
+                    .and_then(|v| v.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        BackendError::InvalidArgument(
+                            "DeviceParamStore::eval_device_chain: loss buffer is empty".to_string(),
+                        )
+                    })?;
+                ChainOutcome::Loss {
+                    loss,
+                    logits: downloaded.next(),
+                }
+            }
+        };
 
         // poison 契約（doc 参照）: download 自体は Ok を返したが、その
         // 間に他スレッドがバッチエラーを検出し failure_token を set

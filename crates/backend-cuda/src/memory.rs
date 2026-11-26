@@ -1424,17 +1424,28 @@ impl CudaMemory {
         ))
     }
 
-    /// [`MemoryOps::download_many`] の本体（イシュー #4376）。`Device` 配置の全バッファへ D2H を先に
-    /// 発行し、`stream.synchronize()` を **1 回だけ**呼んでから結果を確定する（`download_inner` を
-    /// 逐次に呼ぶとバッファ数だけ同期する）。`Managed` 配置は同期後に `to_vec` する。
-    /// 各 `Vec` は `PretouchedFresh` と同じ宛先（内容は `readback` と bit 同一）。
+    /// [`MemoryOps::download_many`] の本体（イシュー #4376）。非空の全バッファ（`Device`・`Managed`
+    /// 配置とも）について、pinned staging（`readback_staging_pool`。`readback_pinned_reuse` と同じ
+    /// 借用・返却）へ D2H を先に発行し、`stream.synchronize()` を **1 回だけ**呼んでから各 staging を
+    /// `Vec` へ copy-out する（`download_inner` を逐次に呼ぶとバッファ数だけ同期する）。
+    ///
+    /// - 宛先を pinned にするのは、pageable な `Vec` への `memcpy_dtoh` はドライバ内でホスト側の
+    ///   待ちが発生しうり、「全読み出しを発行してから 1 回だけ待つ」契約を診断カウンタ
+    ///   （明示の `stream.synchronize()` だけを数える）で検証できなくなるため（PR #4470 レビュー指摘）
+    /// - `Managed` 配置も `DevicePtr` として同じ `memcpy_dtoh` で読む。`UnifiedSlice::as_slice` を
+    ///   バッファごとに呼ぶ経路（内部で `event.synchronize()`）を通らず、共通の完了点 1 回に収める
+    /// - 発行後は成功・失敗のどの経路でも完了同期を通すまで staging を解放しない。同期自体が失敗した
+    ///   ときは DMA が書き込み中でありうるため staging をリークして生存を保証する
     fn download_many_inner(
         &self,
         buffers: &[&DeviceBuffer<f32>],
     ) -> Result<Vec<Tensor<f32>>, CudaError> {
-        let mut hosts: Vec<Vec<f32>> = Vec::with_capacity(buffers.len());
-        // 非同期 D2H を 1 件でも発行したか。発行後は、成功・失敗のどの経路でも完了同期を
-        // 通すまで宛先 `Vec` を解放してはならない（解放済みメモリへ DMA が書く UAF を防ぐ）。
+        let ctx = self.stream.context();
+        let generation = context_cache::current_generation(ctx.ordinal());
+        let pool = crate::readback_policy::readback_staging_pool();
+        let key = crate::readback_policy::StagingKey::from_context(ctx);
+        // `None` は空バッファ（転送なし）。発行順は `buffers` と同じ。
+        let mut stagings: Vec<Option<HostStaging>> = Vec::with_capacity(buffers.len());
         let mut issued = false;
         let mut issue_result: Result<(), CudaError> = Ok(());
         for buffer in buffers {
@@ -1444,69 +1455,75 @@ impl CudaMemory {
                 });
                 break;
             };
-            match &handle.storage {
-                Some(CudaStorage::Device(slice)) => {
-                    let mut host = pretouched_host_vec::<f32>(slice.len());
-                    // 発行に失敗しても先行コピーは in-flight のため、`host` を push してから抜ける
-                    // 必要はない（この `host` へは発行されていない）が、`issued` は先行分で立つ。
-                    if let Err(err) = self.stream.memcpy_dtoh(slice, &mut host) {
-                        // 失敗した呼び出しがドライバへ宛先を渡した可能性を排除できないため、
-                        // 発行済み扱いにして `host` も同期後まで保持する。
-                        issued = true;
-                        hosts.push(host);
-                        issue_result = Err(err.into());
+            let Some(storage) = handle.storage.as_ref().filter(|s| s.len() != 0) else {
+                stagings.push(None);
+                continue;
+            };
+            let numel = storage.len();
+            let mut staging = match pool.take(key, generation, numel) {
+                Some(s) => s,
+                None => match HostStaging::alloc(host_staging::HOST_STAGING_KIND, ctx, numel) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        issue_result = Err(err);
                         break;
                     }
-                    issued = true;
-                    hosts.push(host);
+                },
+            };
+            let copied = match storage {
+                CudaStorage::Device(slice) => {
+                    self.stream.memcpy_dtoh(slice, staging.as_host_slice_mut())
                 }
-                // 空バッファ・managed 配置は同期後に確定する（下）。
-                _ => hosts.push(Vec::new()),
+                CudaStorage::Managed(unified) => self
+                    .stream
+                    .memcpy_dtoh(unified, staging.as_host_slice_mut()),
+            };
+            // 失敗した呼び出しがドライバへ宛先を渡した可能性を排除できないため、成否によらず
+            // 発行済み扱いにして staging を完了同期まで保持する。
+            issued = true;
+            stagings.push(Some(staging));
+            if let Err(err) = copied {
+                issue_result = Err(err.into());
+                break;
             }
         }
         if issued {
-            let sync_result = self.stream.synchronize();
-            if let Err(err) = sync_result {
+            if let Err(err) = self.stream.synchronize() {
                 // 完了を確認できないため DMA が宛先へ書き込み中でありうる。解放せず意図的に
                 // リークして宛先の生存を保証する（誤った解放による UAF より安全側）。
-                std::mem::forget(hosts);
+                std::mem::forget(stagings);
                 return Err(err.into());
             }
             crate::gemm::diag_count_stream_sync();
         }
         issue_result?;
-        if !issued {
-            // D2H を 1 件も発行していない（全て空・managed）場合も managed の同期は従来どおり必要。
-            self.stream.synchronize()?;
-            crate::gemm::diag_count_stream_sync();
-        }
-        for (buffer, host) in buffers.iter().zip(hosts.iter_mut()) {
+        let mut out = Vec::with_capacity(buffers.len());
+        for (buffer, staging) in buffers.iter().zip(stagings) {
             let handle = buffer
                 .downcast_handle::<CudaBufferHandle>()
                 .ok_or_else(|| CudaError::InvalidShape {
                     detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
                 })?;
-            match &handle.storage {
-                Some(CudaStorage::Managed(unified)) => {
-                    *host = unified.as_slice()?.to_vec();
+            let data = match staging {
+                Some(staging) => {
+                    let data = staging.as_slice()?.to_vec();
+                    // D2H を実際に発行したデバイス配置だけを計上する（逐次 `download` と同じ。
+                    // managed は `readback` を経由しないため数えない）。
+                    if matches!(handle.storage, Some(CudaStorage::Device(_))) {
+                        crate::gemm::diag_count_readback(data.len() * size_of::<f32>());
+                    }
+                    pool.put(key, generation, data.len(), staging);
+                    data
                 }
-                // D2H を実際に発行したデバイス配置だけを計上する（逐次 `download` と同じ。
-                // 空・managed は `readback` を経由しないため数えない）。
-                Some(CudaStorage::Device(_)) => {
-                    crate::gemm::diag_count_readback(host.len() * size_of::<f32>());
-                }
-                None => {}
-            }
-        }
-        hosts
-            .into_iter()
-            .zip(buffers)
-            .map(|(data, buffer)| {
+                None => Vec::new(),
+            };
+            out.push(
                 Tensor::new(data, buffer.shape()).map_err(|err| CudaError::InvalidShape {
                     detail: format!("download produced a shape-inconsistent tensor: {err}"),
-                })
-            })
-            .collect()
+                })?,
+            );
+        }
+        Ok(out)
     }
 
     fn download_inner(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, CudaError> {

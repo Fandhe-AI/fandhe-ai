@@ -46,7 +46,10 @@ use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 
 use super::train_chain::{ChainMode, ResidentChainLoss};
-use super::{AdamHyperparams, AdamStepKind, AdamStoreState, ChainStep, DeviceParamStore};
+use super::{
+    AdamHyperparams, AdamStepKind, AdamStoreState, ChainInput, ChainOutcome, ChainStep, ChainTail,
+    DeviceParamStore, PREDICT_CAPTURE_WAIT_TIMEOUT,
+};
 
 /// 常駐学習チェーンの更新段（イシュー #4368）。損失の種別とは直交する軸。
 ///
@@ -118,6 +121,66 @@ pub fn train_step_device_chain_with_optimizer<'t>(
         optimizer_entry: true,
     };
     store.train_step_device_chain_with(tape, x, y, steps, mode, true)
+}
+
+/// 常駐チェーンの検証（読み取り専用）: forward → **デバイス上の損失（mean）** →
+/// loss スカラー（と `want_logits` のときだけ logits）を 1 回の `download_many`（待ち 1）で取り出す
+/// （イシュー #4376。PR #4470 レビュー指摘。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9「実行時の
+/// 検証に Tape を使わない」・§12「検証 1 バッチ」の転送上限）。logits 全体の D2H と Tape 経由の
+/// ホスト損失を避けるための入口で、metrics がない検証は loss スカラーのみを転送する。
+///
+/// 損失部品は学習 step と同じ `mse_loss_device_tracked`／`cross_entropy_loss_device_tracked`
+/// （mean）。params・Adam の状態・`step_count` は変えない（`predict_device_chain_resident` と同じ。
+/// capture 衝突は同じ待ち上限で再試行する）。`y` は MSE が `[m, n]` の常駐入力、CE は
+/// [`super::upload_class_targets`] が置いた `[m]` のクラス添字ハンドル。別 store・別デバイスの
+/// ハンドルは型付きエラー。`Unsupported` はそのまま返す（ホスト経路へ落とさない）。
+pub fn evaluate_device_chain_loss<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    loss: ResidentChainLoss,
+    want_logits: bool,
+) -> Result<(f32, Option<Tensor<f32>>), BackendError> {
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    for h in [x, y] {
+        if h.store_id() != store.store_id {
+            return Err(BackendError::InvalidArgument(
+                "evaluate_device_chain_loss: input belongs to a different DeviceParamStore \
+                 (store_id mismatch)"
+                    .to_string(),
+            ));
+        }
+        if h.device() != store.device {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    let deadline = std::time::Instant::now() + PREDICT_CAPTURE_WAIT_TIMEOUT;
+    loop {
+        let tail = ChainTail::Loss {
+            y: y.buffer(),
+            kind: loss.into(),
+            want_logits,
+        };
+        match store.predict_device_chain_core(tape, ChainInput::Resident(x.buffer()), steps, tail) {
+            Ok(ChainOutcome::Loss { loss, logits }) => return Ok((loss, logits)),
+            Ok(ChainOutcome::Logits(_)) => {
+                return Err(BackendError::InvalidArgument(
+                    "evaluate_device_chain_loss: internal tail mismatch".to_string(),
+                ));
+            }
+            Err(BackendError::DeviceContextCaptureInProgress { ordinal }) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(BackendError::DeviceContextCaptureInProgress { ordinal });
+                }
+                tape.ops().wait_device_capture_idle(remaining)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// [`train_step_device_chain_with_optimizer`] の事前検証だけを行う（副作用なし。`loss` も同じ検証に通す）。facade の
