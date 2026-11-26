@@ -12,7 +12,9 @@
 //!   同じ入力なら CPU 部品と **bit 一致**する（`__fmul_rn`／`__fsub_rn` で FMA 縮約を防いでいる）。
 //!   forward と異なり、Sigmoid／Tanh の backward の合格条件は REQ-2 判定に加えて **bit 一致そのもの**
 //!   （`assert_bits_eq`。不一致は件数を出力したうえで失敗にする）。Gelu の backward も同じ
-//!   （RTX 3060 で 0/33000 の bit 一致を実測済み。GB10 は未実測）。
+//!   （RTX 3060 で 0/33000 の bit 一致を実測済み。GB10 は未実測）。未実測の機材は bit 一致を既定とし、
+//!   実機で不一致を記録した機材・構成だけ、実測の記録後に REQ-2 判定へ切り替える（#4369 と同じ方針。
+//!   `docs/train-step-resident-parts-design.md` §4。tolerance は変えない）。
 //! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
 //! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致（NaN は NaN、inf は同値）。
 //! - `None`／`Relu` は書き込み前に `Unsupported`。
