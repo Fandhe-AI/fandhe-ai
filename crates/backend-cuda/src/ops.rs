@@ -7017,6 +7017,45 @@ impl BackendOps for CudaBackendOps {
         expect_owned_out(r, "cross_entropy_loss_device_tracked")
     }
 
+    /// 行ごとの argmax のデバイス入出力版（イシュー #4376。常駐チェーンの検証が予測クラスだけを
+    /// 読み出す部品）。同期・`download` はしない（同期点は呼び出し元へ集約）。`token` は使わない
+    /// （CUDA はストリーム順序契約。起動エラーは次の同期点の poison／世代検査で観測される）。
+    fn argmax_rows_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        if logits.device() != Device::Cuda(self.ordinal) {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let (m, c) = fandhe_ai_tensor_core::argmax_rows_plan(logits.shape())?;
+        let numel = m.checked_mul(c).ok_or(BackendError::ShapeMismatch(
+            fandhe_ai_tensor_core::ShapeError::ElementCountOverflow,
+        ))?;
+        let generations = vec![logits.generation()];
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let logits_arg = cuda_storage_ref(logits, numel, "argmax_rows_device: logits")?.as_arg();
+        let mut out_buf = mem.alloc_zeroed(&[m])?;
+        let mut out_arg =
+            cuda_storage_mut(&mut out_buf, m, "argmax_rows_device: out")?.as_arg_mut();
+        let ar = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_arg_reduce(&device),
+        )?;
+        self.with_driver_call(
+            &generations,
+            |e| BackendError::KernelLaunchFailed(e.to_string()),
+            || ar.launch_argmax_rows_device_f32(&logits_arg, &mut out_arg, m, c),
+        )?;
+        Ok(out_buf)
+    }
+
     /// CrossEntropy backward のデバイス入出力版（イシュー #4364）。
     /// 非有限の `scale` は検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に
     /// `InvalidArgument` で拒否する（契約は `BackendOps::cross_entropy_loss_device_tracked` 参照）。

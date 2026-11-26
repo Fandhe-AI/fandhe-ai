@@ -594,7 +594,63 @@ fn invalid(msg: String) -> BackendError {
     BackendError::InvalidArgument(format!("DeviceParamStore::train_step_device_chain: {msg}"))
 }
 
+/// CrossEntropy の目標ハンドル `y` の事前検査（形状 `[rows]` → 検証済みハンドルかつ C == 最終層の幅
+/// の順）。学習の事前検証（`plan_train_chain`）と検証の読み取り専用入口（`evaluate_device_chain_loss`。
+/// イシュー #4376・PR #4470 レビュー指摘）が共有し、同じ検査・同じエラー本文でデバイス演算の発行前に
+/// 拒否する（生の f32 入力・C 違いは損失部品へ届く前に止める。A03/A08）。
+pub(super) fn check_class_target_handle(
+    rows: usize,
+    y: &ResidentInput,
+    n_last: usize,
+) -> Result<(), BackendError> {
+    let ys = y.shape();
+    if ys != [rows] {
+        return Err(BackendError::ShapeMismatch(
+            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                lhs: ys.to_vec(),
+                rhs: vec![rows],
+            },
+        ));
+    }
+    match y.class_targets() {
+        Some(c) if c == n_last => Ok(()),
+        Some(c) => Err(invalid(format!(
+            "class targets were validated for {c} classes but the final layer outputs {n_last}"
+        ))),
+        None => Err(invalid(
+            "CrossEntropy needs class targets uploaded by upload_class_targets \
+             (a raw resident input is not accepted)"
+                .to_string(),
+        )),
+    }
+}
+
 impl DeviceParamStore {
+    /// 検証（読み取り専用。`evaluate_device_chain_loss`）の CrossEntropy 目標ハンドル検査。最終層の幅
+    /// `n_last` は最後の step の weight 形状 `[k, n]` から取り、学習の事前検証と同じ
+    /// [`check_class_target_handle`] に通す。forward の発行前に呼ぶ（デバイス演算を 1 つも積まずに拒否する）。
+    pub(super) fn check_eval_class_targets<'t>(
+        &self,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        steps: &[ChainStep<'_, 't>],
+    ) -> Result<(), BackendError> {
+        let Some((weight, _, _)) = steps.last() else {
+            return Err(invalid("steps must not be empty".to_string()));
+        };
+        let w = self.checked_resident_buffer(weight.store_id, weight.slot)?;
+        let n_last = match w.shape() {
+            [_, n] => *n,
+            other => {
+                return Err(invalid(format!(
+                    "last layer: weight must be rank 2, got shape {other:?}"
+                )));
+            }
+        };
+        let rows = x.shape().first().copied().unwrap_or(0);
+        check_class_target_handle(rows, y, n_last)
+    }
+
     /// forward・MSE（mean）・backward（dW・bias 勾配・ReLU マスク・L2 以降の d_input）・
     /// SGD を encode-only で 1 区間に積み、loss ハンドルを返す。この区間に同期は無い
     /// （モジュール doc 参照）。
@@ -1546,34 +1602,7 @@ impl DeviceParamStore {
                     ));
                 }
             }
-            ChainLoss::CrossEntropy => {
-                // y は検証済みのクラス target（`[m]`）。形状 → 検証済みハンドルかつ C == 最終層の幅
-                // の順に確かめる（生の f32 入力・C 違いは部品へ届く前に拒否する。A03/A08）。
-                if ys != [xs[0]] {
-                    return Err(BackendError::ShapeMismatch(
-                        fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                            lhs: ys.to_vec(),
-                            rhs: vec![xs[0]],
-                        },
-                    ));
-                }
-                match y.class_targets() {
-                    Some(c) if c == n_last => {}
-                    Some(c) => {
-                        return Err(invalid(format!(
-                            "class targets were validated for {c} classes but the final layer \
-                             outputs {n_last}"
-                        )));
-                    }
-                    None => {
-                        return Err(invalid(
-                            "CrossEntropy needs class targets uploaded by upload_class_targets \
-                             (a raw resident input is not accepted)"
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
+            ChainLoss::CrossEntropy => check_class_target_handle(xs[0], y, n_last)?,
         }
         if xs[0] == 0 {
             return Err(BackendError::Unsupported(
@@ -4210,6 +4239,49 @@ mod tests {
         let good = class_targets(&tape, &store, D_OUT).unwrap();
         let r = run_with(&tape, &mut store, &x, &good, &ACTS, &cfg(0.0));
         assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+    }
+
+    /// 検証（読み取り専用）の入口 `evaluate_device_chain_loss` も、CrossEntropy の目標ハンドルを学習側と同じ
+    /// 検査（検証済みハンドルか・クラス数が最終層の幅に一致するか・形状 `[m]`）に通し、**デバイス演算を
+    /// 1 つも積む前に**型付きエラーで拒否する（PR #4470 レビュー指摘。生の f32 入力や幅違いのハンドルが
+    /// 損失部品へ届くと、CUDA では不正な添字が NaN の損失になりうる）。
+    #[test]
+    fn evaluate_ce_rejects_raw_input_or_class_count_mismatch_before_any_device_op() {
+        use crate::optim::device_store::evaluate_device_chain_loss;
+        let (tape, store, c) = setup(Fault::None);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let steps: Vec<ChainStep<'_, '_>> = ACTS
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+            .collect();
+        let eval = |y: &ResidentInput| {
+            evaluate_device_chain_loss(
+                &store,
+                &tape,
+                &x,
+                y,
+                &steps,
+                ResidentChainLoss::CrossEntropyMean,
+                true,
+            )
+        };
+        // 生の f32 入力（形状は [M] でも検証を経ていない）。
+        let raw = store.upload_resident_input(&tape, &t(&[M])).unwrap();
+        let r = eval(&raw);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // C が最終層の幅と違う検証済みハンドル。
+        let wrong_c = class_targets(&tape, &store, D_OUT + 1).unwrap();
+        let r = eval(&wrong_c);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // MSE 形状の y は形状不一致。
+        let y2 = store.upload_resident_input(&tape, &t(&[M, D_OUT])).unwrap();
+        let r = eval(&y2);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        assert_eq!(count(&c.forward), 0, "forward を積む前に拒否する");
+        assert_eq!(count(&c.ce), 0, "損失部品へ届かない");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
     }
 
     /// MSE で capture 可能（部品の能力確定・再生成功）にしてから CE へ切り替えても、CE は capture を

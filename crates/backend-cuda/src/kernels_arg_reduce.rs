@@ -96,6 +96,40 @@ extern "C" __global__ void reduce_argmax_axis_f32(
 }
 "#;
 
+/// 行ごとの `argmax`（`[m, c]` → `[m]`。イシュー #4376。`BackendOps::argmax_rows_device_tracked` の
+/// 本体）。走査は [`REDUCE_ARGMAX_AXIS_F32`] の逐語コピー（`outer = m`・`axis_len = c`・`inner = 1`。
+/// `v > best` の厳密比較のみ更新・NaN 無視・全要素 NaN は 0・昇順の逐次走査）で、違いは出力だけ:
+/// 添字を `int` ではなく **`float`** で書く（出力が `DeviceBuffer<f32>` のため。`c <= 2^24` は呼び出し元
+/// 〈`argmax_rows_plan`〉が保証し `(float)idx` は厳密）。1 スレッド 1 行。`s < m` の手動境界チェックを
+/// 維持する（REQ-8）。
+pub const REDUCE_ARGMAX_ROWS_F32: &str = r#"
+extern "C" __global__ void reduce_argmax_rows_f32(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    int m,
+    int c)
+{
+    long long s = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (s < (long long)m) {
+        int has_best = 0;
+        float best_val = 0.0f;
+        int best_idx = 0;
+        for (long long a = 0; a < (long long)c; a++) {
+            float v = in[s * (long long)c + a];
+            if ((__float_as_uint(v) & 0x7fffffffu) > 0x7f800000u) {
+                continue;
+            }
+            if (!has_best || v > best_val) {
+                has_best = 1;
+                best_val = v;
+                best_idx = (int)a;
+            }
+        }
+        out[s] = (float)best_idx;
+    }
+}
+"#;
+
 /// `argmin` 単一軸縮約。[`REDUCE_ARGMAX_AXIS_F32`] の逐語ミラー（`v >
 /// best` を `v < best` へ反転する以外は完全同一）。
 pub const REDUCE_ARGMIN_AXIS_F32: &str = r#"

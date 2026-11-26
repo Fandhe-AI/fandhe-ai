@@ -82,6 +82,31 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習バッチの x を、`Some` のあいだ
+    /// 実際に処理された順に記録する。CPU の `fit`（`training.rs` のバッチループ）と `fit_on` が同じ
+    /// shuffle 順で走ったことを、グローバル RNG の消費位置の一致ではなく**実際のバッチ列**で確かめる
+    /// （PR #4470 レビュー指摘）。`None` のときは何もしない。
+    pub(in crate::compat) static TRAIN_BATCH_LOG: std::cell::RefCell<Option<Vec<Vec<u32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`TRAIN_BATCH_LOG`] が `Some` のとき、学習バッチ `x`（f32 の bit 列）を末尾へ追加する。
+#[cfg(test)]
+pub(in crate::compat) fn record_train_batch(x: &Tensor<f32>) {
+    TRAIN_BATCH_LOG.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            let bits = x
+                .contiguous()
+                .as_slice()
+                .map(|s| s.iter().map(|f| f.to_bits()).collect())
+                .unwrap_or_default();
+            v.push(bits);
+        }
+    });
+}
+
 impl FitOnHooks {
     /// 本番の差し替え点（`tape_for`・内部入口そのまま）。
     fn production() -> Self {
@@ -303,6 +328,8 @@ impl Sequential {
                 let (x_batch, y_batch) = batch.map_err(|e| {
                     AutodiffError::InvalidArgument(format!("Sequential::{method}: {e}"))
                 })?;
+                #[cfg(test)]
+                record_train_batch(&x_batch);
                 let n_batch = x_batch.shape().first().copied().unwrap_or(0);
                 let loss_scalar = self.fit_on_train_step::<T>(
                     &mut store,
@@ -492,9 +519,11 @@ impl Sequential {
         Ok(store.read_train_step_loss(&tape.0, &handle)?)
     }
 
-    /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward と損失（mean）はデバイス上の
-    /// チェーン（`evaluate_device_chain_loss`）で行い、loss スカラー（metrics があるときは logits も）だけを
-    /// 1 回の待ちで読み出す。store は読み取り専用で使う（params・Adam の状態・`step_count` を変えない）。
+    /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward・損失（mean）・（metrics が
+    /// あるときの）予測クラス（行 argmax）はデバイス上のチェーン（`evaluate_device_chain_loss`）で行い、
+    /// loss スカラーと予測クラス `[N]` だけを 1 回の待ちで読み出す（logits `[N, C]` 全体は転送しない・
+    /// ホストの Tape も使わない。決定記録 §9・§12 の方式 (a2)）。store は読み取り専用で使う
+    /// （params・Adam の状態・`step_count` を変えない）。
     #[allow(clippy::too_many_arguments)]
     fn fit_on_evaluate<T: FitTarget>(
         &self,
@@ -536,7 +565,7 @@ impl Sequential {
                         .to_string(),
                 )
             })?;
-            let (loss_scalar, logits) = evaluate_device_chain_loss(
+            let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
                 store,
                 &tape.0,
                 &x_res,
@@ -555,24 +584,22 @@ impl Sequential {
                          Loss::Nll・Tensor<i32>）でのみ計算できる"
                     ))
                 })?;
-                let pred = logits.ok_or_else(|| {
+                let pred_classes = pred_classes.ok_or_else(|| {
                     AutodiffError::InvalidArgument(
-                        "Sequential::fit_on: 検証の logits が取得されていない（内部契約違反）"
+                        "Sequential::fit_on: 検証の予測クラスが取得されていない（内部契約違反）"
                             .to_string(),
                     )
                 })?;
-                let pred_shape = pred.shape();
-                if pred_shape.len() != 2 {
-                    return Err(AutodiffError::InvalidArgument(format!(
-                        "Sequential::{method}: metrics には pred（logits）が rank 2 [N, C] \
-                         である必要がある (実際は {pred_shape:?})"
-                    )));
-                }
-                let num_classes = pred_shape[1];
-                // 非微分の読み取り演算（`run_evaluate_with_metrics` と同じタイブレーク）。ホストの
-                // 計算グラフ（学習・損失）には使わない。
-                let host_tape = crate::tape();
-                let pred_classes = host_tape.var_no_grad(&pred).argmax(Some(1))?;
+                // クラス数は出力の形状 `[N, C]`（`host_forward_shape_check` が検査済み）から取る。
+                let num_classes = match out_shape.as_slice() {
+                    [_, c] => *c,
+                    other => {
+                        return Err(AutodiffError::InvalidArgument(format!(
+                            "Sequential::{method}: metrics には pred（logits）が rank 2 [N, C] \
+                             である必要がある (実際は {other:?})"
+                        )));
+                    }
+                };
                 match accumulator.as_mut() {
                     Some(acc) => acc.observe(&pred_classes, target_batch)?,
                     None => {

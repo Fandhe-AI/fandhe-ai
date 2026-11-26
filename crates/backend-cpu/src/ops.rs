@@ -1406,6 +1406,15 @@ impl BackendOps for CpuBackendOps {
             .ok_or_else(no_output)
     }
 
+    /// 行ごとの argmax のデバイス版（イシュー #4376。常駐チェーンの検証が予測クラスだけを読み出す部品）。
+    fn argmax_rows_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::argmax_rows_device_core(logits)
+    }
+
     /// [`Self::cross_entropy_loss_device_tracked`] の `out` 書き込み版（#4363。`out` は shape `[]`）。
     fn cross_entropy_loss_device_into_tracked(
         &self,

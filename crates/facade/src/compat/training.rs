@@ -4563,6 +4563,8 @@ impl Sequential {
                             )));
                         }
                     };
+                    #[cfg(test)]
+                    fit_on_loop::record_train_batch(&x_batch);
                     let n_batch = x_batch.shape().first().copied().unwrap_or(0);
 
                     // `updated == None` は AMP 有効時に非有限勾配で

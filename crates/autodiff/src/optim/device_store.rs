@@ -1301,10 +1301,32 @@ enum ChainInput<'a> {
     Resident(&'a DeviceBuffer<f32>),
 }
 
+/// `argmax_rows_device_tracked` が `f32` で書いたクラス添字 `[m]` を `i32` へ戻す。各要素が有限・整数・
+/// 非負・`ARGMAX_ROWS_MAX_CLASSES` 以下であることを確かめ、満たさなければ型付きエラー（丸めた値を
+/// 黙って受け入れない。イシュー #4376）。
+fn classes_from_f32_indices(t: &Tensor<f32>) -> Result<Tensor<i32>, BackendError> {
+    let host = t.contiguous();
+    let src = host.as_slice().ok_or_else(|| {
+        BackendError::InvalidArgument("argmax_rows: class buffer is not contiguous".to_string())
+    })?;
+    let max = fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES as f32;
+    let mut out = Vec::with_capacity(src.len());
+    for &v in src {
+        if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > max {
+            return Err(BackendError::InvalidArgument(format!(
+                "argmax_rows: device returned an invalid class index {v}"
+            )));
+        }
+        out.push(v as i32);
+    }
+    Tensor::new(out, t.shape()).map_err(BackendError::ShapeMismatch)
+}
+
 /// `predict_device_chain_core` の末尾処理（イシュー #4376 の PR #4470 レビュー指摘）。
 /// `Logits` は従来どおり最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
-/// デバイス上で損失スカラーを求め、loss（と `want_logits` のときだけ logits）を 1 回の `download_many`
-/// （待ち 1）で取り出す。fit の検証（`fit_on` の val_loss・metrics）が使う読み取り専用の経路で、
+/// デバイス上で損失スカラーを求め、loss（と `want_classes` のときだけ**デバイス上で求めた予測クラス
+/// `[m]`**）を 1 回の `download_many`（待ち 1）で取り出す。logits `[m, C]` 全体はホストへ転送しない
+/// （転送量は C に比例しない）。fit の検証（`fit_on` の val_loss・metrics）が使う読み取り専用の経路で、
 /// 学習の損失〈`train_step_device_chain`〉と同じデバイス上の損失部品（mean）を共有する。
 enum ChainTail<'a> {
     Logits,
@@ -1312,7 +1334,7 @@ enum ChainTail<'a> {
         /// 目標の常駐入力（MSE は `[m, n]`・CE は `upload_class_targets` が置いた `[m]`）。
         y: &'a DeviceBuffer<f32>,
         kind: train_chain::ChainLoss,
-        want_logits: bool,
+        want_classes: bool,
     },
 }
 
@@ -1321,7 +1343,9 @@ enum ChainOutcome {
     Logits(Tensor<f32>),
     Loss {
         loss: f32,
-        logits: Option<Tensor<f32>>,
+        /// `want_classes` のときの予測クラス（`[m]`。`argmax_rows_device_tracked` の `f32` 添字を検証して
+        /// `i32` へ戻したもの）。
+        classes: Option<Tensor<i32>>,
     },
 }
 
@@ -2392,7 +2416,7 @@ impl DeviceParamStore {
             ChainTail::Loss {
                 y,
                 kind,
-                want_logits,
+                want_classes,
             } => {
                 let ops = tape.ops();
                 let loss_buf = match kind {
@@ -2406,10 +2430,16 @@ impl DeviceParamStore {
                         ops.cross_entropy_loss_device_tracked(current, y, &self.failure_token)?
                     }
                 };
-                let mut downloaded = if want_logits {
-                    mem.download_many(&[&loss_buf, current])?
+                // 予測クラスはデバイス上の行 argmax（タイは最初の添字・NaN は無視。`BackendOps::argmax` と
+                // 同じ契約）で求め、`[m]` だけを loss と同じ `download_many`（待ち 1）で読む。
+                let classes_buf = if want_classes {
+                    Some(ops.argmax_rows_device_tracked(current, &self.failure_token)?)
                 } else {
-                    mem.download_many(&[&loss_buf])?
+                    None
+                };
+                let mut downloaded = match classes_buf.as_ref() {
+                    Some(cb) => mem.download_many(&[&loss_buf, cb])?,
+                    None => mem.download_many(&[&loss_buf])?,
                 }
                 .into_iter();
                 let loss_host = downloaded.next().map(|t| t.contiguous());
@@ -2423,10 +2453,11 @@ impl DeviceParamStore {
                             "DeviceParamStore::eval_device_chain: loss buffer is empty".to_string(),
                         )
                     })?;
-                ChainOutcome::Loss {
-                    loss,
-                    logits: downloaded.next(),
-                }
+                let classes = match downloaded.next() {
+                    Some(t) => Some(classes_from_f32_indices(&t)?),
+                    None => None,
+                };
+                ChainOutcome::Loss { loss, classes }
             }
         };
 

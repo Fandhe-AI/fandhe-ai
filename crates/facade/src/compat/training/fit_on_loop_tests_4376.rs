@@ -12,7 +12,7 @@
 //! 計数ラッパーは `CpuBackendOps` を包み、チェーン・推論チェーンが呼ぶ部品を転送する。転送し忘れた部品は
 //! 既定の `Unsupported` になりテストが落ちる（fail-closed）。
 
-use super::fit_on_loop::{FitOnChainRunner, FitOnHooks, HOOKS_OVERRIDE};
+use super::fit_on_loop::{FitOnChainRunner, FitOnHooks, HOOKS_OVERRIDE, TRAIN_BATCH_LOG};
 use super::*;
 use crate::compat::callbacks::{CsvLogger, EarlyStopping, LambdaCallback, LrSchedule, Monitor};
 use crate::optim::{AdamConfig, AdamWConfig, SgdConfig};
@@ -31,6 +31,7 @@ use fandhe_ai_tensor_core::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------- 計数つきバックエンド
@@ -40,6 +41,12 @@ struct Counts {
     h2d: AtomicUsize,
     d2h: AtomicUsize,
     waits: AtomicUsize,
+    /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用。PR #4470）。
+    many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
+    /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
+    /// 本番経路は logits をホストへ転送しない。ここでの読み出しは `inner` の非計数の `download` で行い、
+    /// 転送・待ちの計数には入れない（両経路の logits を §10 (iii) の前提検査へ使うためだけの記録）。
+    probe_logits: Mutex<Vec<Tensor<f32>>>,
 }
 
 impl Counts {
@@ -85,9 +92,14 @@ impl MemoryOps for CountMem {
         // 契約: 全バッファの読み出しを発行して 1 回だけ待つ。D2H はバッファ数、待ちは 1。
         bump(&self.c.d2h, bs.len());
         bump(&self.c.waits, 1);
-        bs.iter()
+        let out: Vec<Tensor<f32>> = bs
+            .iter()
             .map(|b| MemoryOps::download(&self.inner, b))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        if let Ok(mut g) = self.c.many_shapes.lock() {
+            g.push(out.iter().map(|t| t.shape().to_vec()).collect());
+        }
+        Ok(out)
     }
     fn upload_into(
         &self,
@@ -241,6 +253,19 @@ impl BackendOps for CountOps {
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.inner
             .cross_entropy_loss_device_tracked(logits, targets, token)
+    }
+    fn argmax_rows_device_tracked(
+        &self,
+        logits: &DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        // 覗き穴（非計数）。本番経路が logits を転送しないことは計数・形状の検査が別に担保する。
+        if let Ok(t) = MemoryOps::download(&self.inner, logits)
+            && let Ok(mut g) = self.c.probe_logits.lock()
+        {
+            g.push(t);
+        }
+        self.inner.argmax_rows_device_tracked(logits, token)
     }
     fn cross_entropy_loss_device_into_tracked(
         &self,
@@ -556,75 +581,157 @@ struct Case {
     drop_last: bool,
     validation: bool,
     metrics: bool,
+    /// 検証 x の倍率（分類は logits の首位余裕を広げるため大きくする。§10 (iii) の前提を満たす入力にする）。
+    val_scale: f32,
+    /// 分類 metrics の離散結果（`val_metrics`）の完全一致を要求する。要求するときは §10 (iii) の前提
+    /// （各 epoch の検証 logits の統一複合判定の合格・首位の許容区間の分離）をテストが assert する。
+    require_discrete: bool,
 }
 
-/// 1 回の比較の結果。`Interfered` は、他テストのグローバル RNG 消費で両経路の shuffle 順が
-/// そろわなかった（比較の対象外）。`Compared(ok)` は同じバッチ順で比べた数値の合否で、再試行しない。
+/// 1 回の比較の結果。`Interfered` は、他テストのグローバル RNG 消費で両経路の**実際の学習バッチ列**が
+/// そろわなかった（比較の対象外）。`Compared` は同じバッチ列で比べた数値の合否で、再試行しない。
 enum PairOutcome {
     Interfered,
-    Compared(bool),
+    Compared {
+        /// `History` の数値（loss・val_loss・lr・件数）が REQ-2 統一複合判定を満たす。
+        numeric_ok: bool,
+        /// §10 (iii) の前提（検証 logits の合格・首位の分離）を満たし、離散結果が一致した（要求しない
+        /// 場合は `true` 固定）。
+        discrete_ok: bool,
+        /// 前提そのものが満たされたか（`require_discrete` のときの入力選びの検証に使う）。
+        precondition_ok: bool,
+    },
 }
 
-/// `manual_seed` 後の実行が消費した RNG 位置の指紋（実行後に 1 語引く）。両経路で同じなら
-/// 両経路が同じ回数だけ RNG を消費した（= shuffle 順が同じ）とみなす。
-fn rng_probe() -> u64 {
-    // 公開の `randint`（グローバル RNG を 1 回引く）経由。内部アクセサは facade の公開面検査
-    // （api_surface.rs）が禁じるため直接は使わない。
-    let t = fandhe_ai_tensor_core::rng::randint(0, i32::MAX, &[2]).expect("randint");
-    let v = t.as_slice().expect("contiguous");
-    ((v[0] as u64) << 32) | (v[1] as u64)
+/// 決定記録 §10 (iii)「許容幅の定義」の保守的な半幅 `w(v) = max(1e-5, 1.002e-3·|v|)`。
+fn tol_half_width(v: f32) -> f64 {
+    f64::max(1e-5, 1.002e-3 * (v as f64).abs())
 }
+
+/// CPU 側 logits の各行で、首位の許容区間の下端が他のすべての候補の許容区間の上端を厳密に上回る
+/// （`v₁ − w(v₁) > v_j + w(v_j)`）。首位は NaN を除いた最大値の最初の添字（`argmax` と同じタイブレーク）。
+fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
+    let [_, c] = logits.shape() else {
+        return false;
+    };
+    let host = logits.contiguous();
+    let data = host.as_slice().expect("contiguous");
+    data.chunks_exact(*c).all(|row| {
+        if row.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let top = row
+            .iter()
+            .enumerate()
+            .fold(0usize, |b, (j, v)| if *v > row[b] { j } else { b });
+        let lower = row[top] as f64 - tol_half_width(row[top]);
+        row.iter()
+            .enumerate()
+            .filter(|(j, _)| *j != top)
+            .all(|(_, v)| lower > *v as f64 + tol_half_width(*v))
+    })
+}
+
+/// 2 本の logits が REQ-2 統一複合判定で全要素一致する（形状も一致）。
+fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
+    if a.shape() != b.shape() {
+        return false;
+    }
+    let (a, b) = (a.contiguous(), b.contiguous());
+    a.as_slice()
+        .expect("contiguous")
+        .iter()
+        .zip(b.as_slice().expect("contiguous"))
+        .all(|(x, y)| composite_close_f32(*x, *y))
+}
+
+/// 行方向に連結する（同じ列数の `[n_i, c]` を `[Σn_i, c]` へ）。
+fn concat_rows(parts: &[Tensor<f32>]) -> Tensor<f32> {
+    let c = parts[0].shape()[1];
+    let mut v = Vec::new();
+    let mut rows = 0usize;
+    for p in parts {
+        v.extend_from_slice(p.contiguous().as_slice().expect("contiguous"));
+        rows += p.shape()[0];
+    }
+    Tensor::new(v, &[rows, c]).expect("concat")
+}
+
+/// `run_pair` の 1 回の実行結果: `History`・実際に処理された学習バッチ列（x の bit 列）・検証 logits の覗き穴の
+/// 記録（device のみ）・学習後の検証 x に対する `predict`。
+type RunOut = (History, Vec<Vec<u32>>, Vec<Tensor<f32>>, Tensor<f32>);
 
 fn run_pair(c: &Case) -> PairOutcome {
     let rows = 11usize; // 端数バッチあり（batch_size 4 → 4,4,3）
+    let epochs = 3usize;
     let x = data(rows, 4, 0.1);
-    let xv = data(6, 4, 0.7);
+    let xv = scale(&data(6, 4, 0.7), c.val_scale);
     let (y_f, yv_f) = (data(rows, 2, 0.2), data(6, 2, 0.3));
     let (y_i, yv_i) = (labels(rows, 3), labels(6, 3));
-    let cfg = FitConfig::new(3, 4)
-        .shuffle(c.shuffle)
-        .drop_last(c.drop_last);
+    let cfg_for = |e: usize| {
+        FitConfig::new(e, 4)
+            .shuffle(c.shuffle)
+            .drop_last(c.drop_last)
+    };
     let metrics: Vec<Metrics> = if c.metrics {
         vec![Metrics::Accuracy, Metrics::Precision]
     } else {
         vec![]
     };
     let seed = 20260126;
-    let run = |device: bool| -> (History, u64) {
+    // 1 回の実行。`device` なら計数つき CPU デバイス（検証 logits の覗き穴つき）を注入する。戻り値は
+    // `History`・実際に処理された学習バッチ列（x の bit 列）・（device のとき）検証 logits の覗き穴の記録・
+    // （host のとき）学習後の検証 x に対する `predict`。
+    let run = |device: bool, e: usize| -> RunOut {
+        TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
         crate::manual_seed(seed);
+        let inj = device.then(|| Inject::new(recording_runner));
+        let mut model;
         let h = if c.ce {
-            let mut m = compiled(mlp(3), c.opt, Loss::CrossEntropy);
+            model = compiled(mlp(3), c.opt, Loss::CrossEntropy);
             let v = c.validation.then_some((&xv, &yv_i));
             if device {
-                m.fit_on_with_callbacks(Device::Cpu, &x, &y_i, cfg, v, &mut [], &metrics)
+                model
+                    .fit_on_with_callbacks(Device::Cpu, &x, &y_i, cfg_for(e), v, &mut [], &metrics)
                     .expect("fit_on")
             } else {
-                m.fit_with_metrics(&x, &y_i, cfg, v, &mut [], &metrics)
+                model
+                    .fit_with_metrics(&x, &y_i, cfg_for(e), v, &mut [], &metrics)
                     .expect("fit")
             }
         } else {
-            let mut m = compiled(mlp(2), c.opt, Loss::Mse);
+            model = compiled(mlp(2), c.opt, Loss::Mse);
             let v = c.validation.then_some((&xv, &yv_f));
             if device {
-                m.fit_on_with_callbacks(Device::Cpu, &x, &y_f, cfg, v, &mut [], &[])
+                model
+                    .fit_on_with_callbacks(Device::Cpu, &x, &y_f, cfg_for(e), v, &mut [], &[])
                     .expect("fit_on")
             } else {
-                m.fit_with_callbacks(&x, &y_f, cfg, v, &mut [])
+                model
+                    .fit_with_callbacks(&x, &y_f, cfg_for(e), v, &mut [])
                     .expect("fit")
             }
         };
-        (h, rng_probe())
+        let batches = TRAIN_BATCH_LOG
+            .with(|l| l.borrow_mut().take())
+            .unwrap_or_default();
+        let probes = inj
+            .map(|i| i.counts.probe_logits.lock().expect("lock").clone())
+            .unwrap_or_default();
+        let predicted = model.predict(&xv).expect("predict");
+        (h, batches, probes, predicted)
     };
-    let (host, host_probe) = run(false);
-    let (dev, dev_probe) = run(true);
-    // 両経路は `manual_seed(seed)` で同じ順列を引く。`global_rng_test_lock` を取らない他テストが
-    // グローバル RNG を消費すると順列がずれうる。その場合は実行後の RNG 指紋が食い違うので比較の
-    // 対象外とし（呼び出し側が最大 8 回まで撮り直す）、指紋が一致した（同じバッチ順で走った）比較は
-    // 結果をそのまま判定する（数値の回帰を再試行で隠さない）。
-    if host_probe != dev_probe {
+    let (host, host_batches, _, _) = run(false, epochs);
+    let (dev, dev_batches, probes, _) = run(true, epochs);
+    // 両経路が `manual_seed(seed)` から**実際に処理した学習バッチ列**（x の bit 列）が一致したときだけ
+    // 比較する。`global_rng_test_lock` を取らない他テストがグローバル RNG を消費すると順列がずれうる。
+    // 実行後の RNG 位置の一致ではバッチ順の一致を保証できないため、バッチ列そのものを突き合わせる
+    // （PR #4470 レビュー指摘）。食い違えば比較の対象外とし（呼び出し側が最大 8 回まで撮り直す）、
+    // 一致した比較は結果をそのまま判定する（数値の回帰を再試行で隠さない）。
+    if host_batches != dev_batches {
         return PairOutcome::Interfered;
     }
-    let ok = host.loss.len() == dev.loss.len()
+    let numeric_ok = host.loss.len() == dev.loss.len()
         && host
             .loss
             .iter()
@@ -637,24 +744,83 @@ fn run_pair(c: &Case) -> PairOutcome {
             .zip(&dev.val_loss)
             .all(|(a, b)| composite_close_f32(*a, *b))
         && host.lr == dev.lr
-        // 離散結果（argmax 系 metrics・停止 epoch）の完全一致は、決定記録 §10 (iii) の反転防止の
-        // 前提（各 epoch の検証 logits の首位余裕・監視値の角点評価）を assert していないため要求しない。
-        // 要求するのは件数の一致だけで、値は食い違ったときの診断のため出力する。
         && host.val_metrics.len() == dev.val_metrics.len()
         && host.stopped_epoch.is_some() == dev.stopped_epoch.is_some();
-    if !ok {
+    if !numeric_ok {
         eprintln!(
             "{}: host loss {:?} / dev loss {:?} / host val {:?} / dev val {:?}",
             c.label, host.loss, dev.loss, host.val_loss, dev.val_loss
         );
     }
-    if host.val_metrics != dev.val_metrics || host.stopped_epoch != dev.stopped_epoch {
-        eprintln!(
-            "{}: 離散結果の差（要求しない。§10 (iii)）host {:?} {:?} / dev {:?} {:?}",
-            c.label, host.val_metrics, host.stopped_epoch, dev.val_metrics, dev.stopped_epoch
-        );
+
+    // 離散結果（分類 metrics・停止 epoch）は、決定記録 §10 (iii) の前提（各 epoch の**実際の検証バッチの
+    // logits**）を assert できたときだけ完全一致を要求する。val_loss や最終 predict の合格では代用しない。
+    // 両経路の epoch k の検証 logits: device は覗き穴（`argmax_rows_device_tracked` に渡った logits。
+    // 検証バッチ順に epoch ごと 2 バッチ）、host は同じシードで k epoch だけ学習し直した `predict`
+    // （epoch k 末の重みでの検証 x の logits）。host の再学習のバッチ列が本体の先頭 k epoch 分と
+    // 一致することも確かめる（一致しなければ比較しない）。
+    let mut precondition_ok = false;
+    let mut discrete_ok = true;
+    if c.ce && c.validation && c.metrics {
+        let val_batches_per_epoch = 6usize.div_ceil(4);
+        let train_batches_per_epoch = if c.drop_last {
+            rows / 4
+        } else {
+            rows.div_ceil(4)
+        };
+        let mut all_close = probes.len() == epochs * val_batches_per_epoch;
+        let mut all_separated = all_close;
+        for k in 1..=epochs {
+            if !all_close {
+                break;
+            }
+            let (_, rerun_batches, _, host_logits) = run(false, k);
+            if rerun_batches[..] != host_batches[..k * train_batches_per_epoch] {
+                return PairOutcome::Interfered;
+            }
+            let dev_logits =
+                concat_rows(&probes[(k - 1) * val_batches_per_epoch..k * val_batches_per_epoch]);
+            all_close &= logits_composite_close(&host_logits, &dev_logits);
+            all_separated &= rows_have_separated_top(&host_logits);
+        }
+        precondition_ok = all_close && all_separated;
+        if precondition_ok {
+            discrete_ok =
+                host.val_metrics == dev.val_metrics && host.stopped_epoch == dev.stopped_epoch;
+            if !discrete_ok {
+                eprintln!(
+                    "{}: 離散結果が不一致 host {:?} {:?} / dev {:?} {:?}",
+                    c.label,
+                    host.val_metrics,
+                    host.stopped_epoch,
+                    dev.val_metrics,
+                    dev.stopped_epoch
+                );
+            }
+        } else {
+            eprintln!(
+                "{}: §10 (iii) の前提を満たさない（logits 合格 {all_close}・首位分離 {all_separated}）。\
+                 離散結果の一致は要求せず記録だけにする: host {:?} / dev {:?}",
+                c.label, host.val_metrics, dev.val_metrics
+            );
+        }
     }
-    PairOutcome::Compared(ok)
+    PairOutcome::Compared {
+        numeric_ok,
+        discrete_ok,
+        precondition_ok,
+    }
+}
+
+fn scale(t: &Tensor<f32>, k: f32) -> Tensor<f32> {
+    let v = t
+        .contiguous()
+        .as_slice()
+        .expect("contiguous")
+        .iter()
+        .map(|x| x * k)
+        .collect();
+    Tensor::new(v, t.shape()).expect("scale")
 }
 
 #[test]
@@ -662,86 +828,85 @@ fn history_matches_the_cpu_fit_within_req2_composite() {
     let _g = rng_lock();
     let adam = Optimizer::Adam(AdamConfig::default());
     let adamw = Optimizer::AdamW(AdamWConfig::default());
+    let case = |label, opt, ce, shuffle, drop_last, validation, metrics| Case {
+        label,
+        opt,
+        ce,
+        shuffle,
+        drop_last,
+        validation,
+        metrics,
+        val_scale: if ce { 20.0 } else { 1.0 },
+        require_discrete: metrics,
+    };
     let cases = [
-        Case {
-            label: "mse sgd",
-            opt: sgd(),
-            ce: false,
-            shuffle: false,
-            drop_last: false,
-            validation: false,
-            metrics: false,
-        },
-        Case {
-            label: "mse sgd shuffle",
-            opt: sgd(),
-            ce: false,
-            shuffle: true,
-            drop_last: false,
-            validation: true,
-            metrics: false,
-        },
-        Case {
-            label: "mse adam drop_last",
-            opt: adam,
-            ce: false,
-            shuffle: true,
-            drop_last: true,
-            validation: true,
-            metrics: false,
-        },
-        Case {
-            label: "ce adamw val metrics",
-            opt: adamw,
-            ce: true,
-            shuffle: true,
-            drop_last: false,
-            validation: true,
-            metrics: true,
-        },
-        Case {
-            label: "ce sgd",
-            opt: sgd(),
-            ce: true,
-            shuffle: false,
-            drop_last: true,
-            validation: true,
-            metrics: true,
-        },
+        case("mse sgd", sgd(), false, false, false, false, false),
+        case("mse sgd shuffle", sgd(), false, true, false, true, false),
+        case("mse adam drop_last", adam, false, true, true, true, false),
+        case("ce adamw val metrics", adamw, true, true, false, true, true),
+        case("ce sgd", sgd(), true, false, true, true, true),
     ];
     for c in &cases {
         let mut outcome = None;
         for _ in 0..8 {
             match run_pair(c) {
                 PairOutcome::Interfered => {}
-                PairOutcome::Compared(ok) => {
-                    outcome = Some(ok);
+                done @ PairOutcome::Compared { .. } => {
+                    outcome = Some(done);
                     break;
                 }
             }
         }
-        let ok = outcome.unwrap_or_else(|| {
+        let Some(PairOutcome::Compared {
+            numeric_ok,
+            discrete_ok,
+            precondition_ok,
+        }) = outcome
+        else {
             panic!(
-                "{}: 8 回とも両経路のバッチ順がそろわず比較できなかった",
+                "{}: 8 回とも両経路の実際のバッチ列がそろわず比較できなかった",
                 c.label
-            )
-        });
+            );
+        };
         assert!(
-            ok,
-            "{}: CPU の fit と REQ-2 統一複合判定で一致しない（同じバッチ順での比較）",
+            numeric_ok,
+            "{}: CPU の fit と REQ-2 統一複合判定で一致しない（同じバッチ列での比較）",
             c.label
         );
+        if c.require_discrete {
+            // 入力選びの検証: 前提（各 epoch の検証 logits の合格・首位の分離）が満たされない入力では
+            // 離散結果の一致を要求できず、テストが意味を失うため失敗させる。
+            assert!(
+                precondition_ok,
+                "{}: §10 (iii) の前提を満たす入力になっていない（val_scale を見直す）",
+                c.label
+            );
+            assert!(
+                discrete_ok,
+                "{}: 前提を満たしたのに離散結果が不一致",
+                c.label
+            );
+        }
     }
 }
-
 // ---------------------------------------------------------------- (b) 転送・待ちの計数
 
-/// E = 2・B_t = 3・B_v = 2。バッチ 2 行で学習 6 行・検証 4 行。
+/// E = 2・B_t = 3・B_v = 2。バッチ 2 行で学習 6 行・検証 4 行。分類のクラス数は 2。
 fn count_run(opt: Optimizer, ce: bool, metrics: bool) -> (Arc<Counts>, Vec<ChainLogEntry>) {
+    count_run_classes(opt, ce, metrics, 2)
+}
+
+/// [`count_run`] のクラス数を変えられる版（`ce` のとき出力幅 = `classes`）。
+fn count_run_classes(
+    opt: Optimizer,
+    ce: bool,
+    metrics: bool,
+    classes: usize,
+) -> (Arc<Counts>, Vec<ChainLogEntry>) {
     let x = data(6, 4, 0.1);
     let xv = data(4, 4, 0.7);
     let (y_f, yv_f) = (data(6, 2, 0.2), data(4, 2, 0.3));
-    let (y_i, yv_i) = (labels(6, 2), labels(4, 2));
+    let (y_i, yv_i) = (labels(6, classes as i32), labels(4, classes as i32));
     let inj = Inject::new(recording_runner);
     let cfg = FitConfig::new(2, 2);
     let ms: Vec<Metrics> = if metrics {
@@ -750,7 +915,7 @@ fn count_run(opt: Optimizer, ce: bool, metrics: bool) -> (Arc<Counts>, Vec<Chain
         vec![]
     };
     if ce {
-        let mut m = compiled(mlp(2), opt, Loss::CrossEntropy);
+        let mut m = compiled(mlp(classes), opt, Loss::CrossEntropy);
         m.fit_on_with_callbacks(Device::Cpu, &x, &y_i, cfg, Some((&xv, &yv_i)), &mut [], &ms)
             .expect("fit_on");
     } else {
@@ -760,6 +925,41 @@ fn count_run(opt: Optimizer, ce: bool, metrics: bool) -> (Arc<Counts>, Vec<Chain
     }
     let log = CHAIN_LOG.with(|l| l.borrow().clone());
     (Arc::clone(&inj.counts), log)
+}
+
+/// 検証 1 バッチの取得テンソルの形状列（`download_many` が 2 本取った呼び出し = loss + 予測クラス）。
+fn validation_download_shapes(c: &Counts) -> Vec<Vec<Vec<usize>>> {
+    c.many_shapes
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|call| call.len() == 2)
+        .cloned()
+        .collect()
+}
+
+/// 分類 metrics の検証 1 バッチで取得するのは loss スカラー（`[]`）と予測クラス（`[N]`）だけで、
+/// logits `[N, C]` 全体ではない。クラス数 C を変えても取得テンソルの形状が変わらない（転送量が C に
+/// 比例しない。決定記録 §12 の方式 (a2)・PR #4470 レビュー指摘）。
+#[test]
+fn validation_downloads_loss_and_classes_only_independent_of_the_class_count() {
+    let adam = Optimizer::Adam(AdamConfig::default());
+    let per_classes: Vec<Vec<Vec<Vec<usize>>>> = [2usize, 5, 9]
+        .iter()
+        .map(|&c| validation_download_shapes(&count_run_classes(adam, true, true, c).0))
+        .collect();
+    // E = 2・B_v = 2 バッチ（各 2 行）= 4 回。取得するのは `[]` と `[2]`。
+    let expected: Vec<Vec<Vec<usize>>> = vec![vec![vec![], vec![2]]; 4];
+    for (c, shapes) in [2usize, 5, 9].iter().zip(&per_classes) {
+        assert_eq!(shapes, &expected, "C = {c}: 取得テンソルの形状");
+    }
+    // metrics なしは loss スカラーだけ（1 本の `download_many`）で、`[N, C]` も `[N]` も取らない。
+    let c = count_run_classes(adam, true, false, 5).0;
+    let shapes = c.many_shapes.lock().expect("lock");
+    assert!(
+        shapes.iter().all(|call| call.iter().all(|s| s.len() <= 1)),
+        "metrics なし: 2 次元の取得（logits 全体）が無い: {shapes:?}"
+    );
 }
 
 #[test]
@@ -811,7 +1011,8 @@ fn transfers_and_waits_stay_within_the_section_12_bounds() {
         assert_eq!(first.1, 0, "{name}: 開始 D2H 0");
         assert_eq!(first.2, 0, "{name}: 開始の待ち 0");
         // 検証 1 バッチ: H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラーのみ。m = 1）、
-        // ありで 2（loss と logits を 1 回の `download_many` で取得。方式 (a2)・m = 2。待ちは 1）。
+        // ありで 2（loss スカラーとデバイス上で求めた予測クラス `[N]` を 1 回の `download_many` で取得。
+        // 方式 (a2)・m = 2。待ちは 1。logits `[N, C]` は転送しない。形状は別のテストで検査する）。
         let m = if metrics { 2usize } else { 1 };
         // 上限式（§12）。c_e = 0。
         let h2d_bound = (P + s_buf) + E * 2 * (B_T + B_V);
@@ -1160,15 +1361,44 @@ fn loss_target_mismatch_and_zero_batches_match_the_host_fit() {
     assert_eq!(norm(h.unwrap_err()), norm(d.unwrap_err()));
 }
 
+/// 許容区間 `[lo, hi]`: 参照値 `v` に対し `composite_close_f32` を満たしうる値の集合を、保守的な半幅
+/// `w(v)`（決定記録 §10 (iii)）で外側から覆う。端点は f64 で求め f32 へ**外向き**に丸める。
+fn tolerance_interval(v: f32) -> (f32, f32) {
+    let w = tol_half_width(v);
+    let (lo, hi) = (v as f64 - w, v as f64 + w);
+    let mut lo32 = lo as f32;
+    if (lo32 as f64) > lo {
+        lo32 = lo32.next_down();
+    }
+    let mut hi32 = hi as f32;
+    if (hi32 as f64) < hi {
+        hi32 = hi32.next_up();
+    }
+    (lo32, hi32)
+}
+
+/// `EarlyStopping`（`callbacks.rs::MonitorMode::is_improvement` の `Min`）の比較式の f32 での写し。
+fn early_stopping_improves(value: f32, best: f32, min_delta: f32) -> bool {
+    value < best - min_delta
+}
+
 #[test]
 fn early_stopping_without_restore_stops_and_records_the_epoch() {
     let x = data(8, 4, 0.1);
     let y = data(8, 2, 0.2);
+    // 正の `min_delta` を使い、判定を比較境界（差 0）から離す。
+    let min_delta = 0.01f32;
+    let early = || {
+        vec![Callback::EarlyStopping(
+            EarlyStopping::new(1)
+                .monitor(Monitor::Loss)
+                .min_delta(min_delta)
+                .expect("min_delta"),
+        )]
+    };
     let mut m = compiled(mlp(2), Optimizer::Sgd(SgdConfig::new(0.0)), Loss::Mse);
     // lr 0 では loss が改善しない → patience 1 で停止する。
-    let mut cbs = vec![Callback::EarlyStopping(
-        EarlyStopping::new(1).monitor(Monitor::Loss),
-    )];
+    let mut cbs = early();
     let h = m
         .fit_on_with_callbacks(
             Device::Cpu,
@@ -1183,25 +1413,44 @@ fn early_stopping_without_restore_stops_and_records_the_epoch() {
     assert!(h.stopped_epoch.is_some(), "{h:?}");
     assert!(h.loss.len() < 10);
     let mut hm = compiled(mlp(2), Optimizer::Sgd(SgdConfig::new(0.0)), Loss::Mse);
-    let mut cbs = vec![Callback::EarlyStopping(
-        EarlyStopping::new(1).monitor(Monitor::Loss),
-    )];
+    let mut cbs = early();
     let hh = hm
         .fit_with_callbacks(&x, &y, FitConfig::new(10, 4), None, &mut cbs)
         .expect("fit");
-    // §10 (iii) の前提: lr = 0 で重みが動かないため、両経路の各 epoch の loss は互いに（epoch 間で）
-    // 同値で「改善なし」の判定が比較境界から離れている。この前提を assert したうえで停止 epoch の
-    // 一致を要求する。
+    // §10 (iii) の前提 1: 各 epoch の両経路の監視値（loss）が統一複合判定で一致する。
+    assert_eq!(h.loss.len(), hh.loss.len());
     for (a, b) in h.loss.iter().zip(&hh.loss) {
         assert!(composite_close_f32(*a, *b), "loss が一致しない: {a} {b}");
     }
-    assert!(
-        h.loss.windows(2).all(|w| w[0].to_bits() == w[1].to_bits())
-            && hh.loss.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()),
-        "前提: lr = 0 では各 epoch の loss が同値（改善判定が境界上にない）: {:?} {:?}",
-        h.loss,
-        hh.loss
-    );
+    // 前提 2（必須条件）: 比較式の f32 角点評価。CPU 側の各 epoch の値の許容区間の端点
+    // （`value` と `best` の下端・上端の 2×2 = 4 点）に実装と同じ f32 の式を適用し、4 点すべてで結果が
+    // CPU 側の実値の結果と同じになる。最良値の初期値（+∞）は両経路で共通の固定値なので区間を作らない。
+    // 最良値は、改善と判定された epoch の値（lr = 0 では epoch 0 のみ）。
+    let mut best_ref: Option<f32> = None;
+    for (e, v) in hh.loss.iter().enumerate() {
+        let expected = early_stopping_improves(*v, best_ref.unwrap_or(f32::INFINITY), min_delta);
+        let (v_lo, v_hi) = tolerance_interval(*v);
+        let best_corners: Vec<f32> = match best_ref {
+            Some(b) => {
+                let (lo, hi) = tolerance_interval(b);
+                vec![lo, hi]
+            }
+            None => vec![f32::INFINITY],
+        };
+        for value in [v_lo, v_hi] {
+            for best in &best_corners {
+                assert_eq!(
+                    early_stopping_improves(value, *best, min_delta),
+                    expected,
+                    "epoch {e}: 角点 (value {value}, best {best}) で改善判定が CPU の実値と食い違う"
+                );
+            }
+        }
+        if expected {
+            best_ref = Some(*v);
+        }
+    }
+    // 上で全角点が揃うことを確かめたので、停止 epoch の一致を要求する。
     assert_eq!(hh.stopped_epoch, h.stopped_epoch);
 }
 

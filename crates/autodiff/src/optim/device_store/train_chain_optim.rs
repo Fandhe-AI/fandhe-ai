@@ -124,10 +124,12 @@ pub fn train_step_device_chain_with_optimizer<'t>(
 }
 
 /// 常駐チェーンの検証（読み取り専用）: forward → **デバイス上の損失（mean）** →
-/// loss スカラー（と `want_logits` のときだけ logits）を 1 回の `download_many`（待ち 1）で取り出す
-/// （イシュー #4376。PR #4470 レビュー指摘。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9「実行時の
-/// 検証に Tape を使わない」・§12「検証 1 バッチ」の転送上限）。logits 全体の D2H と Tape 経由の
-/// ホスト損失を避けるための入口で、metrics がない検証は loss スカラーのみを転送する。
+/// loss スカラー（と `want_classes` のときだけ**デバイス上で求めた予測クラス `[m]`**）を 1 回の
+/// `download_many`（待ち 1）で取り出す（イシュー #4376。PR #4470 レビュー指摘。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §9「実行時の検証に Tape を使わない」・§12「検証 1 バッチ」の
+/// 転送上限）。logits `[m, C]` 全体の D2H と Tape 経由のホスト argmax・ホスト損失を避けるための入口で、
+/// 転送は loss スカラー（と metrics があるときの `[m]` のクラス添字）だけ。予測クラスは
+/// `BackendOps::argmax_rows_device_tracked`（タイは最初の添字・NaN は無視。`C <= 2^24`）で求める。
 ///
 /// 損失部品は学習 step と同じ `mse_loss_device_tracked`／`cross_entropy_loss_device_tracked`
 /// （mean）。params・Adam の状態・`step_count` は変えない（`predict_device_chain_resident` と同じ。
@@ -141,8 +143,8 @@ pub fn evaluate_device_chain_loss<'t>(
     y: &ResidentInput,
     steps: &[ChainStep<'_, 't>],
     loss: ResidentChainLoss,
-    want_logits: bool,
-) -> Result<(f32, Option<Tensor<f32>>), BackendError> {
+    want_classes: bool,
+) -> Result<(f32, Option<Tensor<i32>>), BackendError> {
     store.check_not_poisoned()?;
     store.check_device(tape)?;
     for h in [x, y] {
@@ -157,15 +159,21 @@ pub fn evaluate_device_chain_loss<'t>(
             return Err(BackendError::DeviceMismatch);
         }
     }
+    // CrossEntropy の目標ハンドルは forward の発行前に学習側と同じ検査（検証済みハンドルか・クラス数が
+    // 最終層の出力幅に一致するか）に通す。通さないと、同じ store の生の f32 入力や幅違いのハンドルが損失
+    // 部品へ届き、CUDA では不正な添字が NaN の損失になりうる（PR #4470 レビュー指摘）。
+    if matches!(loss, ResidentChainLoss::CrossEntropyMean) {
+        store.check_eval_class_targets(x, y, steps)?;
+    }
     let deadline = std::time::Instant::now() + PREDICT_CAPTURE_WAIT_TIMEOUT;
     loop {
         let tail = ChainTail::Loss {
             y: y.buffer(),
             kind: loss.into(),
-            want_logits,
+            want_classes,
         };
         match store.predict_device_chain_core(tape, ChainInput::Resident(x.buffer()), steps, tail) {
-            Ok(ChainOutcome::Loss { loss, logits }) => return Ok((loss, logits)),
+            Ok(ChainOutcome::Loss { loss, classes }) => return Ok((loss, classes)),
             Ok(ChainOutcome::Logits(_)) => {
                 return Err(BackendError::InvalidArgument(
                     "evaluate_device_chain_loss: internal tail mismatch".to_string(),
