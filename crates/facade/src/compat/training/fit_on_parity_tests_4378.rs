@@ -172,8 +172,15 @@ impl Rec {
             (false, true) => "pass",
             (false, false) => "FAIL",
         };
+        // 観測モードでも一致・不一致と（不一致時の）値を残す（合否には影響させない）。
+        let detail = if pass {
+            String::new()
+        } else {
+            format!(" left={a:?} right={b:?}")
+        };
         println!(
-            "FIT_ON_PARITY case={} device={} quantity={quantity} judge=exact verdict={verdict}",
+            "FIT_ON_PARITY case={} device={} quantity={quantity} judge=exact verdict={verdict} \
+             equal={pass}{detail}",
             self.case, self.device,
         );
         if !pass && !self.observe {
@@ -191,7 +198,8 @@ impl Rec {
             (false, false) => "FAIL",
         };
         println!(
-            "FIT_ON_PARITY case={} device={} quantity={quantity} judge=require verdict={verdict}",
+            "FIT_ON_PARITY case={} device={} quantity={quantity} judge=require verdict={verdict} \
+             holds={ok}",
             self.case, self.device,
         );
         if !ok && !self.observe {
@@ -211,13 +219,15 @@ impl Rec {
         );
     }
 
-    fn finish(self) {
-        assert!(
-            self.failures.is_empty(),
-            "FIT_ON_PARITY の不合格: {:?}",
-            self.failures
-        );
+    /// この構成の不合格を返す。全構成のログを出し切ってから `assert_no_failures` で失敗させる。
+    fn finish(self) -> Vec<String> {
+        self.failures
     }
+}
+
+/// 全構成分の不合格をまとめて判定する（途中の構成の失敗で後続構成のログが欠けないようにする）。
+fn assert_no_failures(failures: &[String]) {
+    assert!(failures.is_empty(), "FIT_ON_PARITY の不合格: {failures:?}");
 }
 
 // ---------------------------------------------------------------- 構成・フィクスチャ
@@ -943,8 +953,8 @@ fn accuracy_series(ms: &[MetricsResult]) -> Option<Vec<f32>> {
 /// - 予測クラスは、バッチごとに `bits_judge`（logits の bit 一致を要求する構成）または
 ///   [`classes_decidable`]（logits が REQ-2 合格かつ両側の首位クラスが分離）が成り立つバッチだけ完全一致を要求し、
 ///   他は記録に留める
-/// - Accuracy は各 epoch に有限値があることを必須にし、その epoch の全バッチが判定可能なときだけ `mode` で
-///   合否に使う（`Monitor::ValMetric` の監視値。§13 P2-7）。他の epoch は観測として記録する
+/// - Accuracy は各 epoch に有限値があることを必須にし、全 epoch に `mode` を適用する
+///   （`Monitor::ValMetric` の監視値。§13 P2-7。首位分離は予測クラスの完全一致にだけ使う）
 fn compare_val_batches(
     rec: &mut Rec,
     cfg: &Cfg,
@@ -975,7 +985,6 @@ fn compare_val_batches(
     if !cfg.metrics {
         return;
     }
-    let mut epoch_decidable = vec![true; epochs_run];
     let (mut ca, mut cb, mut ra, mut rb) = (vec![], vec![], vec![], vec![]);
     for (k, (x, y)) in a.val_log.iter().zip(b).enumerate() {
         let (Some(xc), Some(yc)) = (&x.classes, &y.classes) else {
@@ -986,7 +995,6 @@ fn compare_val_batches(
             ca.push((k, xc.clone()));
             cb.push((k, yc.clone()));
         } else {
-            epoch_decidable[k / per_epoch] = false;
             ra.push((k, xc.clone()));
             rb.push((k, yc.clone()));
         }
@@ -1009,25 +1017,9 @@ fn compare_val_batches(
     if acc_a.len() != epochs_run || acc_b.len() != epochs_run {
         return;
     }
-    let pick = |v: &[f32], want_dec: bool| -> Vec<f32> {
-        v.iter()
-            .zip(&epoch_decidable)
-            .filter(|(_, d)| **d == want_dec)
-            .map(|(x, _)| *x)
-            .collect()
-    };
-    rec.cmp(
-        "val_accuracy",
-        mode,
-        &pick(&acc_a, true),
-        &pick(&acc_b, true),
-    );
-    rec.cmp(
-        "val_accuracy_undecidable",
-        Mode::Observe,
-        &pick(&acc_a, false),
-        &pick(&acc_b, false),
-    );
+    // Accuracy（`Monitor::ValMetric` の監視値）は全 epoch に `mode` を適用する。首位分離の条件は
+    // サンプルごとの予測クラスの完全一致（上の `val_classes`）にだけ使う（許容誤差は緩めない）。
+    rec.cmp("val_accuracy", mode, &acc_a, &acc_b);
 }
 
 /// 同一デバイスの Tape 参照との比較。
@@ -1041,6 +1033,7 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
         return;
     }
     let per_epoch = fx.xv.shape()[0].div_ceil(4);
+    let mut failures: Vec<String> = Vec::new();
     for cfg in cases {
         let judge = judge_for(device, cfg);
         // 両経路が `manual_seed(SEED)` から処理した学習バッチ列が一致したときだけ比べる（他テストの RNG 消費で
@@ -1179,8 +1172,9 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
                 }
             }
         }
-        rec.finish();
+        failures.extend(rec.finish());
     }
+    assert_no_failures(&failures);
 }
 
 // ---------------------------------------------------------------- CPU の `fit` との比較
@@ -1196,6 +1190,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
         return;
     }
     let per_epoch = fx.xv.shape()[0].div_ceil(4);
+    let mut failures: Vec<String> = Vec::new();
     for cfg in cases {
         let mut pair = None;
         for _ in 0..16 {
@@ -1303,8 +1298,9 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
                 );
             }
         }
-        rec.finish();
+        failures.extend(rec.finish());
     }
+    assert_no_failures(&failures);
 }
 // ---------------------------------------------------------------- テスト（CPU。CI で実行）
 
