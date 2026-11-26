@@ -54583,3 +54583,248 @@ fn axis_swap_guard_issue_4404_detects_swaps() {
     let extra = vec![("x.rs".to_string(), "fn as_permute() {}".to_string())];
     assert!(!axis_swap_export_violations_4404(good_mod, good_io, &extra).is_empty());
 }
+
+// =====================================================================
+// #4408: `FitConfig::verbose`・`compat::Verbosity`（承認 #4401。
+// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §12・§13）
+// =====================================================================
+
+/// `Verbosity` の宣言直前の属性列（doc コメント除去・空白除去済みの連結）。
+/// `attrs_before_pub_struct` の enum 版（属性と宣言の間の空行越しも収集する）。
+fn attrs_before_pub_enum(content: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let idx = lines.iter().position(|l| {
+        let t = l.trim_start();
+        t.starts_with(&format!("pub enum {name} ")) || t.starts_with(&format!("pub enum {name}<"))
+    })?;
+    let mut attrs: Vec<&str> = Vec::new();
+    for l in lines[..idx].iter().rev() {
+        let t = l.trim();
+        if t.ends_with('}') || t.ends_with(';') {
+            break;
+        }
+        if !t.is_empty() && !t.starts_with("//") {
+            attrs.push(t);
+        }
+    }
+    attrs.reverse();
+    Some(attrs.concat().split_whitespace().collect())
+}
+
+#[test]
+fn attrs_before_pub_enum_detects_attrs_across_blank_lines() {
+    let src = "#[non_exhaustive]\n\n#[derive(Clone)]\n/// d\npub enum E {\n    A,\n}\n";
+    assert_eq!(
+        attrs_before_pub_enum(src, "E").as_deref(),
+        Some("#[non_exhaustive]#[derive(Clone)]")
+    );
+    assert_eq!(attrs_before_pub_enum("fn f() {}\n", "E"), None);
+}
+
+/// `Verbosity` の enum 本体（`{` と `}` の間）が、`#[default]` 付き `Silent` と
+/// ユニット variant の `Epoch` だけであることを判定する（コメント行は除外）。
+fn verbosity_body_is_unit_approved_form(body: &str) -> bool {
+    let compact: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .concat()
+        .split_whitespace()
+        .collect();
+    compact == "#[default]Silent,Epoch," || compact == "#[default]Silent,Epoch"
+}
+
+/// `start`（`{` の直後のトークン位置）から対応する閉じ波括弧の手前までのトークンを
+/// 空白区切りで連結して返す。コメント・リテラルは呼び出し側で除去済みのトークン列を前提とする。
+fn enum_body_from_tokens(tokens: &[String], start: usize) -> String {
+    let mut depth = 1usize;
+    let mut out: Vec<&str> = Vec::new();
+    for t in &tokens[start.min(tokens.len())..] {
+        match t.as_str() {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        out.push(t);
+    }
+    out.join(" ")
+}
+
+/// 回帰: doc コメントに承認形の例があり、実宣言の `Epoch` に判別値が付いても検出できる。
+#[test]
+fn enum_body_from_tokens_ignores_doc_comment_examples() {
+    let src = "/// 例: pub enum Verbosity { #[default] Silent, Epoch }\npub enum Verbosity {\n    #[default]\n    Silent,\n    Epoch = 1,\n}\n";
+    let cleaned: String = strip_comments_and_literals(src).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let start = (0..tokens.len())
+        .find(|&i| {
+            tokens[i] == "pub"
+                && tokens.get(i + 1).map(String::as_str) == Some("enum")
+                && tokens.get(i + 3).map(String::as_str) == Some("{")
+        })
+        .map(|i| i + 4)
+        .expect("実宣言");
+    let body = enum_body_from_tokens(&tokens, start);
+    assert!(!verbosity_body_is_unit_approved_form(&body), "{body}");
+    let ok = "/// 例: pub enum Verbosity { Epoch = 1 }\npub enum Verbosity { #[default] Silent, Epoch, }\n";
+    let cleaned: String = strip_comments_and_literals(ok).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let start = (0..tokens.len())
+        .find(|&i| tokens[i] == "pub" && tokens.get(i + 3).map(String::as_str) == Some("{"))
+        .map(|i| i + 4)
+        .expect("実宣言");
+    assert!(verbosity_body_is_unit_approved_form(
+        &enum_body_from_tokens(&tokens, start)
+    ));
+}
+
+/// [`verbosity_body_is_unit_approved_form`] の自己テスト（正例・ペイロード付きなどの負例）。
+#[test]
+fn verbosity_body_unit_form_rejects_payload_variants() {
+    assert!(verbosity_body_is_unit_approved_form(
+        "\n    /// d\n    #[default]\n    Silent,\n    Epoch,\n"
+    ));
+    assert!(verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch(bool),"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch = 1,"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent(u8), Epoch,"
+    ));
+    assert!(!verbosity_body_is_unit_approved_form(
+        "#[default] Silent, Epoch { x: u8 }"
+    ));
+}
+
+/// `Verbosity` の variant 集合（`Silent`・`Epoch` を本順で）と属性が承認形と一致する
+/// 正ガード。`pub enum Verbosity {` が `training.rs` にちょうど 1 件であること、
+/// `#[non_exhaustive]` と承認形の derive（`Hash`・`Default` を含む）を持つことを固定する。
+#[test]
+fn compat_verbosity_enum_is_exactly_approved_form() {
+    let path = facade_crate_root().join("src/compat/training.rs");
+    let content = read_to_string_or_panic(&path);
+    let cleaned: String = strip_comments_and_literals(&content).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let mut starts: Vec<usize> = Vec::new();
+    for i in 0..tokens.len() {
+        if tokens.get(i).map(String::as_str) == Some("pub")
+            && tokens.get(i + 1).map(String::as_str) == Some("enum")
+            && tokens.get(i + 2).map(String::as_str) == Some("Verbosity")
+            && tokens.get(i + 3).map(String::as_str) == Some("{")
+        {
+            starts.push(i + 4);
+        }
+    }
+    assert_eq!(
+        starts.len(),
+        1,
+        "training.rs 内の `pub enum Verbosity {{` 宣言がちょうど 1 件ではない: {} 件",
+        starts.len()
+    );
+    let variants = collect_top_level_enum_variant_idents(&tokens, starts[0]);
+    assert_eq!(
+        variants,
+        ["Silent", "Epoch"].map(String::from).to_vec(),
+        "Verbosity の variant 集合が承認形（Silent・Epoch）からドリフトしている: {variants:?}"
+    );
+    let attrs = attrs_before_pub_enum(&content, "Verbosity").expect("Verbosity の宣言");
+    assert_eq!(
+        attrs, "#[non_exhaustive]#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Default)]",
+        "Verbosity の属性が承認形（#[non_exhaustive] と derive）と異なる"
+    );
+    // `#[default]` は `Silent` 側に付き、両 variant ともユニット（フィールドなし）である。
+    // 名前だけの比較では `Epoch(bool)` 等のペイロード付き宣言を見逃すため、
+    // 本体の空白除去形を承認形と完全一致で突き合わせる。
+    // 本体は上で特定した実宣言のトークン位置から対応する閉じ波括弧までを取り出す
+    // （元ソースへの文字列一致では doc コメント内の承認形の例を拾ってしまうため）。
+    let body = enum_body_from_tokens(&tokens, starts[0]);
+    let body = body.as_str();
+    assert!(
+        verbosity_body_is_unit_approved_form(body),
+        "Verbosity の本体が承認形（`#[default] Silent` と ユニット `Epoch`）と異なる: {body}"
+    );
+}
+
+/// `fn verbose` の宣言が facade src 全体でちょうど 1 件（`src/compat/training.rs`）で、
+/// `FitConfig` の公開面にあることを固定する。
+#[test]
+fn facade_declares_fit_config_verbose_exactly_once() {
+    let src_dir = facade_crate_root().join("src");
+    let mut found: Vec<String> = Vec::new();
+    visit_rs_files(&src_dir, &mut |path, content| {
+        let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+        let tokens = tokenize_including_punctuation(&cleaned);
+        for _ in 0..count_fn_declarations_by_name(&tokens, "verbose") {
+            found.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    });
+    assert_eq!(found.len(), 1, "`fn verbose` は 1 件のはず: {found:?}");
+    assert!(
+        found[0].ends_with("src/compat/training.rs"),
+        "`fn verbose` は training.rs の FitConfig に宣言されるはず: {found:?}"
+    );
+    let content = read_to_string_or_panic(&facade_crate_root().join("src/compat/training.rs"));
+    let (cfg, _, _) = scan_type_impl_surface(&content, "FitConfig");
+    assert!(
+        cfg.contains("verbose"),
+        "FitConfig の公開面に verbose が無い"
+    );
+}
+
+/// `compat/mod.rs` の `pub use training::{...}` に `Verbosity` が別名なしで含まれることを固定する。
+#[test]
+fn compat_mod_reexports_verbosity_without_alias() {
+    let content = read_to_string_or_panic(&facade_crate_root().join("src/compat/mod.rs"));
+    let cleaned: String = strip_comments_and_literals(&content).into_iter().collect();
+    let tokens = tokenize_including_punctuation(&cleaned);
+    let hits: Vec<usize> = (0..tokens.len())
+        .filter(|&i| tokens[i] == "Verbosity")
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "Verbosity の出現はちょうど 1 件のはず: {hits:?}"
+    );
+    let i = hits[0];
+    assert_ne!(tokens.get(i + 1).map(String::as_str), Some("as"));
+    assert_ne!(
+        tokens.get(i.wrapping_sub(1)).map(String::as_str),
+        Some("as")
+    );
+    // 直前の `pub use` 文（直前の `;` の次から）が `training` 由来であること。
+    let stmt_start = tokens[..i]
+        .iter()
+        .rposition(|t| t == ";")
+        .map_or(0, |p| p + 1);
+    let stmt = &tokens[stmt_start..i];
+    assert!(
+        stmt.iter().any(|t| t == "pub")
+            && stmt.iter().any(|t| t == "use")
+            && stmt.iter().any(|t| t == "training"),
+        "Verbosity は `pub use training::{{..}}` の葉のはず: {stmt:?}"
+    );
+}
+
+/// 公開面（`fandhe_ai::compat`）だけで `FitConfig::verbose` と `Verbosity` に届く。
+#[test]
+fn compat_fit_config_verbose_is_reachable_via_facade_only() {
+    use fandhe_ai::compat::{FitConfig, Verbosity};
+    fn bounds<T: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug>() {}
+    bounds::<Verbosity>();
+    let pin: fn(FitConfig, Verbosity) -> FitConfig = FitConfig::verbose;
+    let base = FitConfig::default();
+    assert_eq!(Verbosity::default(), Verbosity::Silent);
+    assert_ne!(pin(base, Verbosity::Epoch), base);
+    assert_eq!(pin(base, Verbosity::Silent), base);
+    assert_eq!(pin(pin(base, Verbosity::Epoch), Verbosity::Silent), base);
+}

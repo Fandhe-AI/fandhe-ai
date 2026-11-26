@@ -218,3 +218,13 @@ padding マスク付き平均、系列方向の max、`ReduceMean` の export、
 - **ONNX**: 承認記録（§11・論点 4）のとおり `ReduceMean` の export は対象外で、`UnsupportedLayer` を型付きエラーのテストで固定した。Transformer モデルは先頭の embedding が index 0 で拒否される（mean の拒否は別テストで index 1 として固定）
 - **GPU 実機**: 新しい `Op`・カーネルがないため未実測
 - **不変**: 依存・`unsafe`・tolerance／baseline・`docs/spec`・CI・`CLAUDE.md`・公開名（`api_surface.rs`）は変更していない
+
+## 実装記録（#4408・親 #4399）
+
+- **公開形**: §12 の承認形（承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>）のとおり、`compat::Verbosity`（`#[non_exhaustive]`・`Debug, Clone, Copy, PartialEq, Eq, Hash, Default`・`Silent`〈既定〉／`Epoch`）と `FitConfig::verbose(self, Verbosity) -> Self` を追加した。`FitConfig` の derive は不変（`Copy + Eq` を保ち `Hash` は足さない）。既定は `Silent` で、既存 `fit` の挙動・戻り値・RNG 消費は変えない。公開状態は未公開（次の版で公開予定）
+- **出力**: 整形・出力先は非公開の `compat/progress.rs` に置く。`Sequential` の fit 6 入口は共通の `run_fit` で、`FunctionalModel::fit` は同じ整形で `loss`・`lr` の 2 列を表示する（黙って無視しない）。行は `Epoch {k}/{n} - {秒:.3}s - loss: .. - lr: ..[ - val_loss: ..][ - val_accuracy: ..]...`。列の集合と順序は `logger_io::columns`、値は `collect_values` と `f32::to_string()` を再利用する（`CsvLogger` と同じ）
+- **ロックの契約**: `StderrLineWriter` は `write_all` を上書きして行ごとに `stderr().lock()` を 1 回だけ取り書き切る。学習全体ではロックを持たない。`eprintln!`／`writeln!` は使わず、書き込みエラーは無視する（`fit` を `Err` にしない）
+- **出す位置と所要時間**: validation の後・epoch 末 callbacks の前に 1 行。callback の `Err` や `EarlyStopping` で止まる epoch でも出る。バッチ途中のエラー・validation のエラー・`count == 0` の epoch では出ない。所要時間は epoch 先頭（LR 同期の前）から行の組み立て直前までで、`Silent` では `Instant::now()` を呼ばない
+- **決定記録にない判断（安全側）**: `collect_values` が `Err`（内部契約違反）の epoch は、行を出さずに `fit` を続ける（panic も `Err` にもしない）
+- **検証**: 純関数・出力先を `Vec<u8>` に差し替えた crate 内テスト（EarlyStopping・callback `Err`・全バッチ落ち・書き込み常時失敗）、公開 API の結合テスト `compat_fit_verbose.rs`（ON／OFF で `History` とパラメータが bit 一致。Sequential・Functional・validation／metrics・`shuffle`）、`api_surface.rs` の #4408 節（`Verbosity` の variant・属性・`#[default]`・`fn verbose` の定義元 1 件・再エクスポート・到達性）。§4 の verbose の行は CI のまま。GPU 実機は新しい `Op`・カーネルがないため未実測
+- **不変**: 依存・`unsafe`・tolerance／baseline・`docs/spec`・CI・`CLAUDE.md` は変更していない。対象外（`evaluate`／`predict` の verbose・進捗バー・通し番号・出力先を差し替える公開手段）は実装していない

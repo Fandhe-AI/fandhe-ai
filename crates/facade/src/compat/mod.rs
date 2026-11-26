@@ -181,6 +181,7 @@ mod functional;
 mod logger_io;
 mod metrics;
 mod model_io;
+mod progress;
 mod sequential;
 mod training;
 
@@ -199,7 +200,7 @@ pub use model_io::{ModelIoError, load_model, save_model};
 pub use sequential::{Sequential, SequentialVars};
 pub use training::{
     AmpConfig, AmpDType, FitConfig, FitTarget, FitWeights, History, Loss, Optimizer, TrainStepFn,
-    TrainStepOptimizer, TrainStepOutput,
+    TrainStepOptimizer, TrainStepOutput, Verbosity,
 };
 
 /// `TryReserveError`（`Vec::try_reserve_exact` 等の確保失敗）を
