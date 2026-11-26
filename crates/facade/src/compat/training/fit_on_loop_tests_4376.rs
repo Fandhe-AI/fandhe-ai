@@ -52,7 +52,7 @@ pub(super) struct Counts {
     /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
     /// 本番経路は logits をホストへ転送しない。ここでの読み出しは `inner` の非計数の `download` で行い、
     /// 転送・待ちの計数には入れない（両経路の logits を §10 (iii) の前提検査へ使うためだけの記録）。
-    probe_logits: Mutex<Vec<Tensor<f32>>>,
+    pub(super) probe_logits: Mutex<Vec<Tensor<f32>>>,
 }
 
 impl Counts {
@@ -624,7 +624,7 @@ fn tol_half_width(v: f32) -> f64 {
 
 /// CPU 側 logits の各行で、首位の許容区間の下端が他のすべての候補の許容区間の上端を厳密に上回る
 /// （`v₁ − w(v₁) > v_j + w(v_j)`）。首位は NaN を除いた最大値の最初の添字（`argmax` と同じタイブレーク）。
-fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
+pub(super) fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
     let [_, c] = logits.shape() else {
         return false;
     };
@@ -647,7 +647,7 @@ fn rows_have_separated_top(logits: &Tensor<f32>) -> bool {
 }
 
 /// 2 本の logits が REQ-2 統一複合判定で全要素一致する（形状も一致）。
-fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
+pub(super) fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
     if a.shape() != b.shape() {
         return false;
     }
@@ -660,7 +660,7 @@ fn logits_composite_close(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
 }
 
 /// 行方向に連結する（同じ列数の `[n_i, c]` を `[Σn_i, c]` へ）。
-fn concat_rows(parts: &[Tensor<f32>]) -> Tensor<f32> {
+pub(super) fn concat_rows(parts: &[Tensor<f32>]) -> Tensor<f32> {
     let c = parts[0].shape()[1];
     let mut v = Vec::new();
     let mut rows = 0usize;
@@ -826,7 +826,7 @@ fn run_pair(c: &Case) -> PairOutcome {
     }
 }
 
-fn scale(t: &Tensor<f32>, k: f32) -> Tensor<f32> {
+pub(super) fn scale(t: &Tensor<f32>, k: f32) -> Tensor<f32> {
     let v = t
         .contiguous()
         .as_slice()
@@ -1377,7 +1377,7 @@ fn loss_target_mismatch_and_zero_batches_match_the_host_fit() {
 
 /// 許容区間 `[lo, hi]`: 参照値 `v` に対し `composite_close_f32` を満たしうる値の集合を、保守的な半幅
 /// `w(v)`（決定記録 §10 (iii)）で外側から覆う。端点は f64 で求め f32 へ**外向き**に丸める。
-fn tolerance_interval(v: f32) -> (f32, f32) {
+pub(super) fn tolerance_interval(v: f32) -> (f32, f32) {
     let w = tol_half_width(v);
     let (lo, hi) = (v as f64 - w, v as f64 + w);
     let mut lo32 = lo as f32;
@@ -1392,7 +1392,7 @@ fn tolerance_interval(v: f32) -> (f32, f32) {
 }
 
 /// `EarlyStopping`（`callbacks.rs::MonitorMode::is_improvement` の `Min`）の比較式の f32 での写し。
-fn early_stopping_improves(value: f32, best: f32, min_delta: f32) -> bool {
+pub(super) fn early_stopping_improves(value: f32, best: f32, min_delta: f32) -> bool {
     value < best - min_delta
 }
 

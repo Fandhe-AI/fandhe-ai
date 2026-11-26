@@ -15,7 +15,9 @@
 //! tolerance・判定式は変えない（`composite_close_f32`）。
 
 use super::fit_on_loop_tests_4376::{
-    Inject, compiled, data, labels, mlp, params_bits, recording_runner, rng_lock, sgd, state_bits,
+    Inject, compiled, concat_rows, data, early_stopping_improves, labels, logits_composite_close,
+    mlp, params_bits, recording_runner, rng_lock, rows_have_separated_top, scale, sgd, state_bits,
+    tolerance_interval,
 };
 use super::*;
 use crate::compat::callbacks::{
@@ -123,6 +125,46 @@ fn fixture() -> (Tensor<f32>, Tensor<f32>, Tensor<f32>, Tensor<f32>) {
         data(4, 4, 0.7),
         data(4, 2, 0.3),
     )
+}
+
+/// 決定記録 §10 (iii) の前提（改善判定の f32 角点）。`values`（CPU 側＝参照値の列）を順に監視値として
+/// 比較式 `value < best - min_delta` へ通し、各 epoch で `value` の許容区間の下端・上端と、持ち越し最良値
+/// （`init_best`・以後は参照側で改善と判定された値）の許容区間の下端・上端の 2×2 = 4 点すべてで、
+/// 実装と同じ f32 の式の結果が参照値の結果と一致することを assert する（最良値が未確定の間は +∞ の 1 点）。
+/// 戻り値は（最後の最良値・最後に改善した列内の添字）。呼び出し側はこれを確かめてから離散結果を比較する。
+fn assert_improvement_stable(
+    label: &str,
+    values: &[f32],
+    init_best: Option<f32>,
+    min_delta: f32,
+) -> (Option<f32>, Option<usize>) {
+    let mut best_ref = init_best;
+    let mut last = None;
+    for (e, v) in values.iter().enumerate() {
+        let expected = early_stopping_improves(*v, best_ref.unwrap_or(f32::INFINITY), min_delta);
+        let (v_lo, v_hi) = tolerance_interval(*v);
+        let best_corners: Vec<f32> = match best_ref {
+            Some(b) => {
+                let (lo, hi) = tolerance_interval(b);
+                vec![lo, hi]
+            }
+            None => vec![f32::INFINITY],
+        };
+        for value in [v_lo, v_hi] {
+            for best in &best_corners {
+                assert_eq!(
+                    early_stopping_improves(value, *best, min_delta),
+                    expected,
+                    "{label} epoch {e}: 角点 (value {value}, best {best}) で改善判定が参照値の結果と食い違う"
+                );
+            }
+        }
+        if expected {
+            best_ref = Some(*v);
+            last = Some(e);
+        }
+    }
+    (best_ref, last)
 }
 
 fn unsupported_text(r: Result<History, AutodiffError>) -> String {
@@ -303,27 +345,32 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
     let mut host = compiled(mlp(2), sgd(), Loss::Mse);
     let mut dev = compiled(mlp(2), sgd(), Loss::Mse);
     let (mut cb_h, mut cb_d) = (make(&p_host), make(&p_dev));
+    // ModelCheckpoint の持ち越し最良値・通算 epoch 番号の参照（host 側の値から求める）。
+    let mut ck_best_ref: Option<f32> = None;
+    let mut ck_epoch_ref: Option<usize> = None;
+    let mut offset = 0usize;
+    let mut first_len = 0usize;
     // 2 回続けて呼ぶ（`ModelCheckpoint`・`LrSchedule` は呼び出しをまたいで継続し、`EarlyStopping` だけ
     // リセットされる。既存の `fit_with_callbacks` と同じ規則）。
-    for _ in 0..2 {
+    for call in 0..2 {
         let h_h = host
             .fit_with_callbacks(&x, &y, cfg(), Some((&xv, &yv)), &mut cb_h)
             .expect("host fit");
         let h_d = dev
             .fit_on_with_callbacks(Device::Cpu, &x, &y, cfg(), Some((&xv, &yv)), &mut cb_d, &[])
             .expect("fit_on");
-        // 前提（§10 (iii) の角点）: 改善の判定が閾値の近傍にない。ModelCheckpoint の監視値（学習損失）は
-        // 隣り合う epoch で相対 1% 以上離れている。min_delta = 1e6 の判定は端点から遠い。
-        for w in h_h.loss.windows(2) {
+        // §10 (iii) の前提 1: 各 epoch の監視値（EarlyStopping は val_loss、ModelCheckpoint は loss）が
+        // 両経路で統一複合判定に合格する。
+        assert_eq!(h_h.loss.len(), h_d.loss.len());
+        assert_eq!(h_h.val_loss.len(), h_d.val_loss.len());
+        for (a, b) in h_h.val_loss.iter().zip(&h_d.val_loss) {
             assert!(
-                (w[0] - w[1]).abs() > 3e-3 * w[0].abs().max(1e-6),
-                "学習損失の隣接差が小さすぎる（改善判定が閾値近傍）: {:?}",
-                h_h.loss
+                composite_close_f32(*a, *b),
+                "val_loss が一致しない: {:?} / {:?}",
+                h_h.val_loss,
+                h_d.val_loss
             );
         }
-        assert_eq!(h_h.stopped_epoch, h_d.stopped_epoch);
-        assert_eq!(h_h.lr, h_d.lr, "学習率の列");
-        assert_eq!(h_h.loss.len(), h_d.loss.len());
         for (a, b) in h_h.loss.iter().zip(&h_d.loss) {
             assert!(
                 composite_close_f32(*a, *b),
@@ -332,6 +379,25 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
                 h_d.loss
             );
         }
+        // 前提 2: 呼び出しをまたいで持ち越す ModelCheckpoint の最良値は、各周回の末尾で両経路の
+        // 統一複合判定を確かめ、次の周回の角点評価（`ck_best_ref`）の起点にする。
+        // 前提 3: 比較式の f32 角点（許容区間の端点）で順位が反転しない。
+        // EarlyStopping（val_loss・min_delta = 1e6・呼び出しごとにリセット → 最良値は +∞ から）。
+        assert_improvement_stable("EarlyStopping(val_loss)", &h_h.val_loss, None, 1.0e6);
+        // ModelCheckpoint（loss・min_delta 0・前回呼び出しの最良値から持ち越し）。
+        let (best, last) =
+            assert_improvement_stable("ModelCheckpoint(loss)", &h_h.loss, ck_best_ref, 0.0);
+        ck_best_ref = best;
+        if let Some(l) = last {
+            ck_epoch_ref = Some(offset + l);
+        }
+        if call == 0 {
+            first_len = h_h.loss.len();
+        }
+        offset += h_h.loss.len();
+        // 前提が揃ったので離散結果を比較する。
+        assert_eq!(h_h.stopped_epoch, h_d.stopped_epoch);
+        assert_eq!(h_h.lr, h_d.lr, "学習率の列");
         assert_eq!(es_of(&cb_h, 0).best_epoch(), es_of(&cb_d, 0).best_epoch());
         assert_eq!(
             es_of(&cb_h, 0).stopped_epoch(),
@@ -340,6 +406,13 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
         // ModelCheckpoint: 通算 epoch 番号の best_epoch・best_value・保存重み・ファイル。
         let (mh, md) = (mc_of(&cb_h, 1), mc_of(&cb_d, 1));
         assert_eq!(mh.best_epoch(), md.best_epoch());
+        // 通算 epoch 番号 = それまでの呼び出しで実行した epoch 数 + 今回の最良のローカル epoch。
+        assert_eq!(
+            md.best_epoch(),
+            ck_epoch_ref,
+            "通算 epoch 番号（call {call}）"
+        );
+        assert_eq!(mh.best_value(), ck_best_ref);
         assert!(composite_close_f32(
             mh.best_value().unwrap(),
             md.best_value().unwrap()
@@ -356,10 +429,10 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
         // restore 後の重み。
         assert!(sd_close(&host.state_dict(), &dev.state_dict()));
     }
+    // 2 回目の呼び出しで確実に改善している（通算番号が 1 回目の epoch 数以上になる）。
     assert!(
-        mc_of(&cb_d, 1)
-            .best_epoch()
-            .is_some_and(|e| e >= 6 || e < 6)
+        ck_epoch_ref.is_some_and(|e| e >= first_len),
+        "2 回目の呼び出しで最良が更新されていない: {ck_epoch_ref:?} / 1 回目の epoch 数 {first_len}"
     );
 }
 
@@ -482,6 +555,141 @@ fn a_failed_snapshot_propagates_and_does_not_commit_the_best_value() {
         assert_eq!((mc.best_value(), mc.best_epoch()), (None, None));
         assert!(mc.best_state_dict().is_none());
         assert_eq!(params_bits(&dev), w0);
+    }
+    // (4) E2（Adam・学習率スケジュール）: 状態を持ち越す Adam と、取得失敗までに学習率を実際に変える
+    //     スケジュールで、失敗後に重み・optimizer 状態・学習率がすべて呼び出し前の値に戻る。
+    {
+        let adam = Optimizer::Adam(AdamConfig::default());
+        let make = || -> Vec<Callback> {
+            vec![
+                Callback::LrSchedule(LrSchedule::per_epoch(StepLr::new(0.05, 1, 0.5).unwrap())),
+                Callback::ModelCheckpoint(
+                    ModelCheckpoint::new()
+                        .monitor(Monitor::Loss)
+                        .save_best_only(false),
+                ),
+            ]
+        };
+        let warmed = || {
+            let mut m = compiled(mlp(2), adam, Loss::Mse);
+            m.fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                FitConfig::new(1, 4),
+                None,
+                &mut [],
+                &[],
+            )
+            .expect("warm");
+            m
+        };
+        // 対照（失敗なし）: スケジュールが学習率・重み・Adam 状態を実際に変える。
+        let mut ctl = warmed();
+        let (w_c, s_c, lr_c) = (params_bits(&ctl), state_bits(&ctl), ctl.lr_for_test());
+        assert!(!s_c.is_empty(), "Adam の状態が空");
+        ctl.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut make(),
+            &[],
+        )
+        .expect("control");
+        assert_ne!(ctl.lr_for_test(), lr_c, "スケジュールが学習率を変える");
+        assert_ne!(state_bits(&ctl), s_c);
+        assert_ne!(params_bits(&ctl), w_c);
+        // 失敗する実行: 2 回目の取得（epoch 1 の末尾）が失敗する。
+        let mut m = warmed();
+        let (w0, s0, lr0) = (params_bits(&m), state_bits(&m), m.lr_for_test());
+        let inj = Inject::new(recording_runner);
+        inj.counts
+            .fail_params_download_at
+            .store(2, Ordering::SeqCst);
+        let r = m.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut make(),
+            &[],
+        );
+        assert!(r.is_err(), "取得の失敗が Err で伝播する");
+        assert_eq!(params_bits(&m), w0, "重みが呼び出し前のまま");
+        assert_eq!(state_bits(&m), s0, "Adam 状態が呼び出し前のまま");
+        assert_eq!(m.lr_for_test(), lr0, "学習率が呼び出し前のまま");
+    }
+    // (5) restore ありの EarlyStopping: 先に確定した最良スナップショットがあるとき、次の改善 epoch の
+    //     取得が失敗しても先の最良値・スナップショットが残り、ホストの重みは呼び出し前のまま。
+    {
+        let make = || {
+            vec![Callback::EarlyStopping(
+                EarlyStopping::new(5)
+                    .monitor(Monitor::Loss)
+                    .restore_best_weights(true),
+            )]
+        };
+        // 対照 1: 失敗なしなら epoch 1 以降も改善する（失敗の取得は「次の改善」に当たる）。
+        let mut ctl = compiled(mlp(2), sgd(), Loss::Mse);
+        let mut cbs = make();
+        ctl.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut cbs,
+            &[],
+        )
+        .expect("control");
+        assert!(
+            es_of(&cbs, 0).best_epoch() > Some(0),
+            "epoch 1 以降も改善する"
+        );
+        // 対照 2: epoch 0 末の重みと損失（先に確定する最良の参照値）。
+        let mut one = compiled(mlp(2), sgd(), Loss::Mse);
+        let h1 = one
+            .fit_on_with_callbacks(
+                Device::Cpu,
+                &x,
+                &y,
+                FitConfig::new(1, 4),
+                None,
+                &mut [],
+                &[],
+            )
+            .expect("1 epoch");
+        let inj = Inject::new(recording_runner);
+        inj.counts
+            .fail_params_download_at
+            .store(2, Ordering::SeqCst);
+        let mut m = compiled(mlp(2), sgd(), Loss::Mse);
+        let w0 = params_bits(&m);
+        let mut cbs = make();
+        let r = m.fit_on_with_callbacks(
+            Device::Cpu,
+            &x,
+            &y,
+            FitConfig::new(3, 4),
+            None,
+            &mut cbs,
+            &[],
+        );
+        assert!(r.is_err(), "2 回目の取得の失敗が Err で伝播する");
+        assert_eq!(params_bits(&m), w0, "Err のときベスト重みを適用しない");
+        let es = match &mut cbs[0] {
+            Callback::EarlyStopping(e) => e,
+            _ => panic!("EarlyStopping を期待"),
+        };
+        assert_eq!(es.best_epoch(), Some(0), "先に確定した最良 epoch が残る");
+        assert!(composite_close_f32(es.best_value().unwrap(), h1.loss[0]));
+        let kept = es
+            .take_restore_state()
+            .expect("先に確定したスナップショット");
+        assert_eq!(sd_bits(&kept), sd_bits(&one.state_dict()));
     }
 }
 
@@ -654,28 +862,71 @@ fn validation_with_sigmoid_tanh_and_gelu_matches_the_cpu_fit() {
             );
         }
     }
-    // 分類（CrossEntropy）と metrics: Sigmoid を含む検証が `Unsupported` にならず、epoch ごとに metrics が付く。
+    // 分類（CrossEntropy）と metrics: Sigmoid を含む検証を CPU の `fit` と直接比較する。離散結果
+    // （accuracy）は、§10 (iii) の前提（各 epoch の実際の検証 logits の統一複合判定の合格と、首位の
+    // 許容区間の分離）を assert したうえで完全一致を要求する。shuffle なしで学習バッチ列は決定的。
+    let epochs = 2usize;
+    let xvs = scale(&xv, 20.0);
     let (yc, yvc) = (labels(8, 3), labels(4, 3));
-    let mut m = compiled(
-        Sequential::new()
-            .add_linear(4, 6, 31)
-            .unwrap()
-            .add_sigmoid()
-            .add_linear(6, 3, 32)
-            .unwrap(),
-        sgd(),
-        Loss::CrossEntropy,
-    );
-    let h = m
+    let build = || {
+        compiled(
+            Sequential::new()
+                .add_linear(4, 6, 31)
+                .unwrap()
+                .add_sigmoid()
+                .add_linear(6, 3, 32)
+                .unwrap(),
+            sgd(),
+            Loss::CrossEntropy,
+        )
+    };
+    let cfg = |e: usize| FitConfig::new(e, 4).shuffle(false);
+    let metrics = [Metrics::Accuracy];
+    let host_run = |e: usize| {
+        let mut m = build();
+        let h = m
+            .fit_with_metrics(&x, &yc, cfg(e), Some((&xvs, &yvc)), &mut [], &metrics)
+            .expect("host fit");
+        (h, m.predict(&xvs).expect("predict"))
+    };
+    let (h, _) = host_run(epochs);
+    let inj = Inject::new(recording_runner);
+    let mut dev = build();
+    let d = dev
         .fit_on_with_callbacks(
             Device::Cpu,
             &x,
             &yc,
-            FitConfig::new(2, 4),
-            Some((&xv, &yvc)),
+            cfg(epochs),
+            Some((&xvs, &yvc)),
             &mut [],
-            &[Metrics::Accuracy],
+            &metrics,
         )
         .expect("fit_on");
-    assert_eq!((h.val_loss.len(), h.val_metrics.len()), (2, 2));
+    let probes = inj.counts.probe_logits.lock().expect("lock").clone();
+    let val_batches = 1usize; // 検証 4 行・バッチ 4 → 1 バッチ
+    assert_eq!(probes.len(), epochs * val_batches, "検証 logits の覗き穴");
+    for k in 1..=epochs {
+        let (_, host_logits) = host_run(k);
+        let dev_logits = concat_rows(&probes[(k - 1) * val_batches..k * val_batches]);
+        assert!(
+            logits_composite_close(&host_logits, &dev_logits),
+            "epoch {k}: 検証 logits が統一複合判定を外れる"
+        );
+        assert!(
+            rows_have_separated_top(&host_logits),
+            "epoch {k}: 首位の許容区間が分離していない（入力選びを見直す）"
+        );
+    }
+    assert_eq!(h.val_loss.len(), d.val_loss.len());
+    for (a, b) in h.val_loss.iter().zip(&d.val_loss) {
+        assert!(
+            composite_close_f32(*a, *b),
+            "{:?} / {:?}",
+            h.val_loss,
+            d.val_loss
+        );
+    }
+    assert_eq!(d.val_metrics.len(), epochs);
+    assert_eq!(h.val_metrics, d.val_metrics, "各 epoch の accuracy");
 }

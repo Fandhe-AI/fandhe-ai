@@ -477,6 +477,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
    （`eval_chain_is_buildable`）を `predict_chain_layout_is_buildable`（`#[cfg(test)]`・元の層列を見る）と
    `build_device_chain_steps(..).is_some()` の両方と突き合わせる。恒等層を含む構成では、ビルダーが元の層列を見て拒否するため
    本番判定を段階 1 の期待値（固定値）とだけ比較する。担当: #4375
+   **#4377 による追記（eval の許可集合の拡張）**: 上の「ReLU と活性化なし」だけという E1 の eval 判定は、#4377 で `Sigmoid`・`Tanh`・`Gelu` を加えた（デバイスごとの可否は層検査が先に判定。Metal・ROCm は従来どおり拒否）。`fit_on` 系の検証・metrics の内部経路だけが受け付ける追加分で、公開の `predict_device_chain*`（Logits 末尾）は従来どおり ReLU・活性化なしだけを受け付ける。したがって fit の eval は既存の `predict` ビルダーとの比較から外れる構成を持つ: (i) Sigmoid・Tanh・GELU を含むモデルの検証（`predict_device_chain*` は `Unsupported`）、(ii) `eval_layout_static_check_matches_production_plan_and_builder` が突き合わせる範囲の外（同テストは ReLU・活性化なしの構成まで）。これらの構成の正しさは CPU の `fit` との比較（`fit_on_callbacks_tests_4377.rs` の T7）で担保する。
 5. **store の生成と書き戻し**: 事実: `tape_for(device)` → `init_device_param_store`、終了時は
    `Tape::sync_device_param_store_to_host`（`Vec<Tensor<f32>>`）。条件: 取得後に `apply_parameters` 相当で層へ
    反映する。スロット列から `state_dict()` のキー（`0.weight` 等）への対応付けは実装側の責務。担当: #4376
