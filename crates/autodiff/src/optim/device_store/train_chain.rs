@@ -23,15 +23,17 @@
 //!   （`predict_device_chain_resident` と同じ前例）
 //!
 //! # 対応範囲（これ以外は encode 前に型付きエラー）
-//! - 全層が `Linear`（`steps` の並び）で、**中間層は `Activation::Relu`・`Sigmoid`・`Tanh`
-//!   のいずれか、最後の層はそれらまたは `Activation::None`**（末尾活性化はイシュー #4373）。活性化のない中間 Linear では勾配が転置格納のまま
+//! - 全層が `Linear`（`steps` の並び）で、**中間層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu`
+//!   のいずれか、最後の層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu` または `Activation::None`**（末尾活性化はイシュー #4373。
+//!   末尾の `Gelu` は `pre[last]` を `src` に渡す）。活性化のない中間 Linear では勾配が転置格納のまま
 //!   dW に渡り、Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit
-//!   一致を保証できない）ため。Sigmoid／Tanh（イシュー #4371）は `Linear(None)` の後に
+//!   一致を保証できない）ため。Sigmoid／Tanh／Gelu（イシュー #4371・#4372）は `Linear(None)` の後に
 //!   `BackendOps::activation_forward_device_*`（forward）、backward は ReLU マスクと同じ位置で
-//!   `activation_backward_device_*`（`g` は転置格納、`src` は前層の forward 出力）を呼ぶ。部品番号は
+//!   `activation_backward_device_*`（`g` は転置格納、`src` は Sigmoid／Tanh では前層の forward 出力、
+//!   Gelu では前層の前活性値 `pre`。`gelu_tanh` は種別選択子を持たず表現できない）を呼ぶ。部品番号は
 //!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。
-//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh。#4373）は、forward は中間層と同じ。backward は
-//!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力で
+//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh／Gelu。#4373）は、forward は中間層と同じ。backward は
+//!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力（Gelu は最終層の前活性値 `pre[last]`）で
 //!   1 回掛け、結果を専用スロット `dact` に置いて最終層の dW・d_input の入力にする（最初の dW 書き込みより
 //!   前に走るため、この段の `Unsupported` は書き込み前の `Unsupported`＝フォールバック条件のまま返し poison
 //!   しない）。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（末尾 ReLU は
@@ -39,7 +41,7 @@
 //!   facade の `build_device_chain_steps` が拒否する〈決定記録 §5・§14〉。SGD／MSE の実行入口
 //!   `train_step_device_chain` も同じ false で、事前検証と実行の許容範囲は一致する。損失・optimizer 指定の
 //!   内部入口は事前検証・実行とも true。本モジュールは生の `Tape` を取るため facade 利用者から直接は到達
-//!   できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。Sigmoid／Tanh を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
+//!   できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。Sigmoid／Tanh／Gelu を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
 //!   （`try_captured_train_step` を呼ばない。capture 本体は dPred にマスクを掛けない）
 //! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
 //!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
@@ -169,18 +171,20 @@ const PART_SIGMOID: usize = 7;
 const PART_SIGMOID_BWD: usize = 8;
 const PART_TANH: usize = 9;
 const PART_TANH_BWD: usize = 10;
-const N_PARTS: usize = 11;
+/// GELU（誤差関数版。イシュー #4372）。Sigmoid／Tanh と同じく種別ごと・方向ごとに分ける。
+const PART_GELU: usize = 11;
+const PART_GELU_BWD: usize = 12;
+const N_PARTS: usize = 13;
 
-/// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4373）。GELU 等を足すときはここだけを直す
-/// （中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと）。
+/// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4372・#4373）。中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと。
 fn chain_act_supported(act: Activation) -> bool {
     matches!(
         act,
-        Activation::Relu | Activation::Sigmoid | Activation::Tanh
+        Activation::Relu | Activation::Sigmoid | Activation::Tanh | Activation::Gelu
     )
 }
 
-/// 層の活性化 `act`（中間層・末尾共通。末尾の backward は dPred に `RowMajor` で掛ける。#4373）の forward／backward 部品番号。Sigmoid／Tanh 以外は `None`
+/// 層の活性化 `act`（中間層・末尾共通。末尾の backward は dPred に `RowMajor` で掛ける。#4373）の forward／backward 部品番号。Sigmoid／Tanh／Gelu 以外は `None`
 /// （ReLU は従来のマスク部品・`None` は活性化部品なし）。
 fn act_part(act: Activation, backward: bool) -> Option<usize> {
     match (act, backward) {
@@ -188,6 +192,8 @@ fn act_part(act: Activation, backward: bool) -> Option<usize> {
         (Activation::Sigmoid, true) => Some(PART_SIGMOID_BWD),
         (Activation::Tanh, false) => Some(PART_TANH),
         (Activation::Tanh, true) => Some(PART_TANH_BWD),
+        (Activation::Gelu, false) => Some(PART_GELU),
+        (Activation::Gelu, true) => Some(PART_GELU_BWD),
         _ => None,
     }
 }
@@ -706,7 +712,7 @@ impl DeviceParamStore {
         // （既定・不適用・capture 失敗の抑止）か、適用条件を満たさなければ、以降の既存チェーンへ進む。
         let steady = !grad_is_new && !velocity_is_new;
         // CE は capture の対象外（capture の部品集合は MSE 専用。別の損失を再生しない。#4363）。
-        // Sigmoid／Tanh を含むチェーンも対象外（capture の部品集合は ReLU／None 専用。#4371）。
+        // Sigmoid／Tanh／Gelu を含むチェーンも対象外（capture の部品集合は ReLU／None 専用。#4371・#4372）。
         // 末尾が活性化のチェーンも対象外（capture 本体 `launch_train_chain` は dPred にマスクを掛けず、
         // 再生すると誤った勾配になるため。#4373）。
         let capturable = layers
@@ -1407,8 +1413,10 @@ impl DeviceParamStore {
                 ));
             }
             prev_n = Some(n);
-            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）。最終層は
-            // `None` に加えて同じ活性化を許す（#4373。位置を問わず述語は 1 か所）。
+            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）で、許す種別は
+            // `chain_act_supported`（Relu・Sigmoid・Tanh・Gelu）。最終層は `None` に加えて同じ 4 種別を許す
+            // （#4373・#4372。位置を問わず述語は 1 か所。活性化フック `activation_*_device_tracked` が
+            // 受け付けるのは Sigmoid・Tanh・Gelu だけで、Relu はフックを通さず Linear の活性化融合と ReLU マスク部品で処理する）。
             // 末尾活性化を許さない入口（公開の事前検証）は、末尾の非 `None` をここ（従来と同じ検査位置）で
             // `Unsupported` にする。
             let act_ok = if i == last {
@@ -1418,13 +1426,13 @@ impl DeviceParamStore {
             };
             if !act_ok {
                 let final_rule = if allow_final_activation {
-                    "None, Relu, Sigmoid or Tanh"
+                    "None, Relu, Sigmoid, Tanh or Gelu"
                 } else {
                     "None"
                 };
                 return Err(BackendError::Unsupported(format!(
                     "DeviceParamStore::train_step_device_chain: layer {i} activation {act:?} is \
-                     unsupported (non-final layers must be Relu, Sigmoid or Tanh and the final \
+                     unsupported (non-final layers must be Relu, Sigmoid, Tanh or Gelu and the final \
                      layer {final_rule})"
                 )));
             }
@@ -1703,7 +1711,14 @@ impl DeviceParamStore {
         // フォールバック条件のまま返る（中間層用の「書き込み後の変換」は `written` で条件付け済み）。
         let last_act = layers[n_layers - 1].act;
         if last_act != Activation::None {
-            let (dpred, last_out) = (scratch.dpred.as_ref(), scratch.outs.get(n_layers - 1));
+            // `src`: Sigmoid／Tanh は最終層の forward 出力、Gelu は最終層の前活性値 `pre[last]`
+            // （中間層と同じ規約。forward が Gelu 層の `pre` を保持する。#4372）。
+            let last_src = if last_act == Activation::Gelu {
+                scratch.pre.get(n_layers - 1).and_then(Option::as_ref)
+            } else {
+                scratch.outs.get(n_layers - 1)
+            };
+            let (dpred, last_out) = (scratch.dpred.as_ref(), last_src);
             let (Some(dpred), Some(last_out)) = (dpred, last_out) else {
                 return Err((
                     invalid("dPred or last output is missing (internal error)".to_string()),
@@ -1821,12 +1836,32 @@ impl DeviceParamStore {
                 )
             })?;
             let t_view = DeviceBufferView::new(t, 0, t.shape()).map_err(|e| (e, written))?;
-            let prev_out = &scratch.outs[i - 1];
+            // backward の `src`: Sigmoid／Tanh は前層の forward 出力 `v`、Gelu は前活性値 `x`
+            // （係数 `gelu_erf_grad(x)` は出力値から作れない。#4372）。Gelu 層の `pre` は forward で
+            // 必ず保持される（`act_part` が `Some`）ので、欠けていれば内部矛盾として拒否する。
+            let prev_act = layers[i - 1].act;
+            let prev_out = if prev_act == Activation::Gelu {
+                scratch
+                    .pre
+                    .get(i - 1)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        (
+                            invalid(
+                                "GELU pre-activation buffer is missing (internal error)"
+                                    .to_string(),
+                            ),
+                            written,
+                        )
+                    })?
+            } else {
+                &scratch.outs[i - 1]
+            };
             let prev_view =
                 DeviceBufferView::new(prev_out, 0, prev_out.shape()).map_err(|e| (e, written))?;
             let reuse_g = scratch.reuse.gm.pop_front();
-            let prev_act = layers[i - 1].act;
-            // Sigmoid／Tanh: `g * factor(v)`（`v` は前層の forward 出力。#4371）、ReLU: マスク。
+            // Sigmoid／Tanh: `g * factor(v)`（`v` は前層の forward 出力。#4371）、Gelu: `g * factor(x)`
+            // （`x` は前活性値。#4372）、ReLU: マスク。
             let g_prev = produce_act_backward(
                 ops,
                 token,
@@ -1987,6 +2022,9 @@ mod tests {
         /// 活性化部品（Sigmoid／Tanh）の確保版 forward／backward の呼び出し回数（イシュー #4371）。
         act_fwd: AtomicUsize,
         act_bwd: AtomicUsize,
+        /// 確保版の活性化 backward が受けた `(種別, src の先頭要素)`（#4372）。前活性値は 1.0（Linear の出力）・
+        /// 活性化出力は 2.0（活性化 forward の出力）で埋まるので、`src` が pre か outs かを区別できる。
+        act_bwd_src: Mutex<Vec<(Activation, f32)>>,
         /// 活性化 backward の `_into_tracked` 版の呼び出し回数（末尾活性化の能力プローブ・定常の検査用）。
         act_bwd_into: AtomicUsize,
         sgd: AtomicUsize,
@@ -2457,7 +2495,7 @@ mod tests {
             if self.fault == Fault::ActFwdUnsupported {
                 return Err(BackendError::Unsupported("mock act fwd".into()));
             }
-            Ok(buf(src.shape(), 1.0))
+            Ok(buf(src.shape(), 2.0))
         }
         fn activation_forward_device_into_tracked(
             &self,
@@ -2470,13 +2508,19 @@ mod tests {
         }
         fn activation_backward_device_tracked(
             &self,
-            _act: Activation,
+            act: Activation,
             _g: DeviceBufferView<'_>,
             _l: DeviceMatrixLayout,
             src: DeviceBufferView<'_>,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.act_bwd.fetch_add(1, Ordering::SeqCst);
+            let first = src
+                .buffer()
+                .downcast_handle::<H>()
+                .and_then(|h| h.0.borrow().first().copied())
+                .unwrap_or(f32::NAN);
+            self.c.act_bwd_src.lock().unwrap().push((act, first));
             self.note(t);
             if self.fault == Fault::ActBwdUnsupported {
                 return Err(BackendError::Unsupported("mock act bwd".into()));
@@ -4284,6 +4328,63 @@ mod tests {
         );
     }
 
+    // --- Gelu（イシュー #4372） ---
+
+    /// Gelu 層の backward は前活性値 `pre`（mock では 1.0）を `src` に渡し、Sigmoid／Tanh は forward 出力
+    /// （同 2.0）を渡す。種別ごとに `src` が違う契約（`BackendOps::activation_backward_device_tracked`）の固定。
+    #[test]
+    fn gelu_backward_receives_pre_activation_while_sigmoid_tanh_receive_outputs() {
+        let (tape, mut store, c) = setup(Fault::None);
+        let acts = [Activation::Gelu, Activation::Tanh, Activation::None];
+        run(&tape, &mut store, &acts, &cfg(0.0)).unwrap();
+        assert_eq!((count(&c.act_fwd), count(&c.act_bwd)), (2, 2));
+        assert_eq!(count(&c.mask), 0);
+        let seen = c.act_bwd_src.lock().unwrap().clone();
+        // backward は後ろの層（Tanh = outs[1]）から先に呼ばれる。
+        assert_eq!(seen, vec![(Activation::Tanh, 2.0), (Activation::Gelu, 1.0)]);
+        // Gelu を ReLU・Sigmoid と混在させても、各層に正しい部品が使われる。
+        let (tape, mut store, c) = setup(Fault::None);
+        let mixed = [Activation::Gelu, Activation::Relu, Activation::None];
+        run(&tape, &mut store, &mixed, &cfg(0.0)).unwrap();
+        assert_eq!(
+            (count(&c.act_fwd), count(&c.act_bwd), count(&c.mask)),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            c.act_bwd_src.lock().unwrap().clone(),
+            vec![(Activation::Gelu, 1.0)]
+        );
+    }
+
+    /// Gelu は GPU 後の `Unsupported`（backward）を `KernelLaunchFailed` へ変え、capture も試さない。
+    #[test]
+    fn gelu_chain_poisons_on_backward_unsupported_and_never_tries_capture() {
+        let acts = [Activation::Gelu, Activation::Gelu, Activation::None];
+        let (tape, mut store, _c) = setup(Fault::ActBwdUnsupported);
+        let err = run(&tape, &mut store, &acts, &cfg(0.0)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert!(store.check_not_poisoned().is_err());
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        let (mx, my) = io(&tape, &store);
+        run_with(&tape, &mut store, &mx, &my, &acts, &cfg(0.0)).unwrap();
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        for _ in 0..3 {
+            run_with(&tape, &mut store, &mx, &my, &acts, &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.cap_calls), 0, "Gelu は capture を試さない");
+        // 活性化列を Gelu ↔ Sigmoid ↔ ReLU で切り替えても動く（再利用経路。pre スロットは層ごと）。
+        for a in [
+            [Activation::Sigmoid, Activation::Gelu, Activation::None],
+            [Activation::Relu, Activation::Relu, Activation::None],
+            [Activation::Gelu, Activation::Relu, Activation::None],
+        ] {
+            run_with(&tape, &mut store, &mx, &my, &a, &cfg(0.0)).unwrap();
+        }
+    }
+
     #[test]
     fn relu_only_chain_never_touches_activation_parts() {
         let (tape, mut store, c) = setup(Fault::None);
@@ -4886,10 +4987,11 @@ mod tests {
         assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
         assert_eq!(store.step_count, step_count);
         store.check_not_poisoned().unwrap();
-        // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh は #4373 で許可）。
+        // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh／Gelu は #4373・#4372 で許可）。
         let (tape, mut store, c) = setup(Fault::None);
         for bad in [
             [Activation::Sigmoid, Activation::None, Activation::None],
+            [Activation::Gelu, Activation::None, Activation::None],
             [Activation::None, Activation::Tanh, Activation::Tanh],
         ] {
             let err = run(&tape, &mut store, &bad, &cfg(0.0)).unwrap_err();

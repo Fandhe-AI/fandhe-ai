@@ -641,6 +641,12 @@ pub enum Activation {
     Sigmoid,
     /// `tanh(x)`。融合未対応・用途は [`Self::Sigmoid`] と同じ（イシュー #4371）。
     Tanh,
+    /// GELU の誤差関数版（`x * Φ(x)`。PyTorch 既定 `approximate='none'`・
+    /// `ScalarUnaryOp::Gelu` と同じ定義）。融合未対応・用途は [`Self::Sigmoid`] と同じ
+    /// （常駐チェーンの種別選択子。イシュー #4372）。tanh 近似版（`GeluTanh`）は
+    /// 意図的に表現しない（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9）ため、
+    /// チェーンは `gelu_tanh` を構造上受け取れない。backward の `src` は前活性値（他の種別と異なる）。
+    Gelu,
 }
 
 /// [`BackendOps::binary_elementwise_device`] が適用する 2 項 elementwise
@@ -4136,7 +4142,7 @@ pub trait BackendOps {
         out = match act {
             Activation::None => out,
             Activation::Relu => self.relu(&out)?,
-            Activation::Sigmoid | Activation::Tanh => {
+            Activation::Sigmoid | Activation::Tanh | Activation::Gelu => {
                 return Err(BackendError::Unsupported(format!(
                     "gemm_bias_act: unsupported activation {act:?}"
                 )));
@@ -4247,9 +4253,11 @@ pub trait BackendOps {
         match act {
             Activation::None => Ok(out),
             Activation::Relu => self.relu(&out),
-            Activation::Sigmoid | Activation::Tanh => Err(BackendError::Unsupported(format!(
-                "gemm_resident_rhs_act: unsupported activation {act:?}"
-            ))),
+            Activation::Sigmoid | Activation::Tanh | Activation::Gelu => {
+                Err(BackendError::Unsupported(format!(
+                    "gemm_resident_rhs_act: unsupported activation {act:?}"
+                )))
+            }
         }
     }
 
@@ -4535,13 +4543,17 @@ pub trait BackendOps {
 
     /// 常駐学習チェーンの層の活性化 forward（`out = act(src)`。イシュー #4371・#4373〈末尾の層も同じ部品〉・
     /// 設計 `docs/train-step-resident-parts-design.md` §3）。`autodiff::DeviceParamStore::
-    /// train_step_device_chain` が Sigmoid／Tanh 層（中間層・末尾とも）の `linear_forward_device*(.., None)` の後に呼ぶ。
+    /// train_step_device_chain` が Sigmoid／Tanh／Gelu 層（中間層・末尾とも）の `linear_forward_device*(.., None)` の後に呼ぶ。
     ///
     /// # 契約
-    /// - 対応種別は [`Activation::Sigmoid`]・[`Activation::Tanh`] のみ。`None`・`Relu`・未知の
+    /// - 対応種別は [`Activation::Sigmoid`]・[`Activation::Tanh`]・[`Activation::Gelu`]（イシュー #4372）のみ。`None`・`Relu`・未知の
     ///   variant は `Unsupported`（ホストや恒等写像へ黙って落とさない。A08）。
+    ///   フックが受け付ける種別と、チェーンが各層位置で許す種別は別: チェーンは中間層・末尾とも
+    ///   Relu・Sigmoid・Tanh・Gelu を許し（末尾はさらに `None`）、このフックには Sigmoid・Tanh・Gelu の層だけを渡す
+    ///   （Relu は Linear の活性化融合と ReLU マスク部品で処理しフックを呼ばない）。末尾の Gelu も中間層と同じく呼ぶ。
     /// - `src` は forward の前活性値 `pre`（行優先の連続とみなす）。戻り値は同 shape の新規バッファ。
-    /// - Sigmoid は符号分岐形（`eval::sigmoid_scalar` と同式）、Tanh は `tanh`。
+    /// - Sigmoid は符号分岐形（`eval::sigmoid_scalar` と同式）、Tanh は `tanh`、Gelu は誤差関数版
+    ///   （`ScalarUnaryOp::Gelu` と同式）。
     /// - **forward を実装するバックエンドは同じ種別の [`Self::activation_backward_device_tracked`]
     ///   も実装すること**（中間層の backward の `Unsupported` は最初の dW 書き込み後に出て store を poison する。
     ///   末尾の層の backward は最初の dW より前に走るため、書き込み前の `Unsupported` として返る）。
@@ -4576,14 +4588,15 @@ pub trait BackendOps {
     }
 
     /// 常駐学習チェーンの層の活性化 backward（イシュー #4371。末尾の層は #4373 で `g` を dPred〈`RowMajor`〉にして同じ部品を呼ぶ）。
-    /// `out[i] = g[i] * factor(src[i])`。`src` は **forward の出力値** `v`
-    /// （Sigmoid: `factor = v * (1 - v)`、Tanh: `factor = 1 - v * v`）。
+    /// `out[i] = g[i] * factor(src[i])`。`src` は**種別ごとに異なる**: Sigmoid・Tanh は
+    /// **forward の出力値** `v`（Sigmoid: `factor = v * (1 - v)`、Tanh: `factor = 1 - v * v`）、
+    /// Gelu（イシュー #4372）は **forward の前活性値** `x`（`factor = gelu_erf_grad(x)`）。
     /// `factor` を f32 で確定してから 1 回だけ `g * factor` を掛ける（FMA 縮約しない。
     /// CPU 参照は `autodiff::grad` の `eval::mul(upstream, factor)`）。
     ///
     /// レイアウト・形状契約は [`Self::relu_backward_mask_device_tracked`] と同じ
     /// （`g` は格納形 rank 2 で `g_layout` に従い読み、`src` は論理形と一致する行優先・
-    /// 戻り値は論理形・行優先）。対応種別は Sigmoid・Tanh のみ（他は `Unsupported`）。
+    /// 戻り値は論理形・行優先）。対応種別は Sigmoid・Tanh・Gelu のみ（他は `Unsupported`）。
     /// 既定は `Unsupported`。
     fn activation_backward_device_tracked(
         &self,
@@ -7150,7 +7163,7 @@ mod tests {
         let mut out = empty_device_buffer(Device::Cpu);
         let token = DispatchFailureCell::new();
         let l = DeviceMatrixLayout::RowMajor;
-        for act in [Activation::Sigmoid, Activation::Tanh] {
+        for act in [Activation::Sigmoid, Activation::Tanh, Activation::Gelu] {
             assert!(matches!(
                 ops.activation_forward_device_tracked(act, v, &token),
                 Err(BackendError::Unsupported(_))

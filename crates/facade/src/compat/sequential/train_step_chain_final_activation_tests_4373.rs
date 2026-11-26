@@ -49,6 +49,7 @@ fn build_model(dims: &[usize], acts: &[Activation]) -> Sequential {
             Activation::Relu => model.add_relu(),
             Activation::Sigmoid => model.add_sigmoid(),
             Activation::Tanh => model.add_tanh(),
+            Activation::Gelu => model.add_gelu(),
             other => panic!("unsupported activation {other:?}"),
         };
     }
@@ -168,7 +169,7 @@ fn compare_fixed(
     compare_with_tape_path(device, dims, &seq, batch, opt, loss_kind, cmp)
 }
 
-use Activation::{None as Nn, Relu, Sigmoid, Tanh};
+use Activation::{Gelu, None as Nn, Relu, Sigmoid, Tanh};
 
 fn sgd() -> Opt {
     SgdConfig::new(0.05)
@@ -294,6 +295,93 @@ fn cpu_final_activation_chain_trains_and_loss_decreases() {
             "{last:?}: {losses:?}"
         );
     }
+}
+
+/// 末尾が GELU（誤差関数版）のモデル。末尾 backward の `src` は最終層の前活性値 `pre[last]`（中間層の GELU と
+/// 同じ規約。出力値から係数を作れないため。#4372・決定記録 §9 の段階 1）。Tape 参照と bit 一致する。
+#[test]
+fn cpu_final_gelu_matches_tape_path_bit_exact() {
+    for loss in [Loss::Mse, Loss::Ce] {
+        for opt in [sgd(), momentum_config()] {
+            for acts in [[Relu, Gelu], [Gelu, Gelu], [Sigmoid, Gelu]] {
+                compare_fixed(
+                    Device::Cpu,
+                    &[6, 8, 5],
+                    &acts,
+                    4,
+                    opt,
+                    4,
+                    loss,
+                    Cmp::BitExact,
+                );
+            }
+        }
+        // 1 層のみ・3 層混在・batch 1・端数形状。
+        compare_fixed(
+            Device::Cpu,
+            &[6, 5],
+            &[Gelu],
+            4,
+            sgd(),
+            3,
+            loss,
+            Cmp::BitExact,
+        );
+        compare_fixed(
+            Device::Cpu,
+            &[5, 7, 6, 3],
+            &[Gelu, Tanh, Gelu],
+            1,
+            nesterov_config(),
+            3,
+            loss,
+            Cmp::BitExact,
+        );
+    }
+}
+
+/// 末尾 GELU を含む活性化列の切り替え（`dact`・`pre` スロットを引き継ぐ経路）。
+#[test]
+fn cpu_switching_final_gelu_sequence_matches_tape_path_bit_exact() {
+    let seqs: Vec<Vec<Activation>> = vec![
+        vec![Relu, Gelu],
+        vec![Relu, Nn],
+        vec![Gelu, Gelu],
+        vec![Sigmoid, Sigmoid],
+        vec![Relu, Gelu],
+        vec![Tanh, Relu],
+    ];
+    for loss in [Loss::Mse, Loss::Ce] {
+        compare_with_tape_path(
+            Device::Cpu,
+            &[6, 8, 5],
+            &seqs,
+            4,
+            sgd(),
+            loss,
+            Cmp::BitExact,
+        );
+    }
+}
+
+/// 末尾 GELU で学習が進む（有限な loss が下がる）。
+#[test]
+fn cpu_final_gelu_chain_trains_and_loss_decreases() {
+    let (losses, _) = compare_fixed(
+        Device::Cpu,
+        &[6, 12, 4],
+        &[Relu, Gelu],
+        8,
+        SgdConfig::new(0.5),
+        8,
+        Loss::Mse,
+        Cmp::BitExact,
+    );
+    assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+    assert!(
+        losses.last().unwrap() < losses.first().unwrap(),
+        "{losses:?}"
+    );
 }
 
 /// 公開入口 `train_step_resident` は従来どおり末尾活性化を `Unsupported` で拒否し（範囲は広げない。
@@ -435,6 +523,20 @@ mod cuda {
         for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, CMP)] {
             run(&[Relu, Tanh], &[32, 24, 10], loss, sgd(), cmp);
             run(&[Tanh, Tanh], &[32, 24, 10], loss, nesterov_config(), cmp);
+        }
+    }
+
+    /// 末尾 GELU（`src` = `pre[last]`）。判定は構成ごとに実測で選ぶ（RTX 3060・sm_86。GB10 は未実測。
+    /// 決定記録 §10 の #4372「末尾 GELU の CUDA 実測」）:
+    /// - MSE（`[Relu, Gelu]`・`[Gelu, Gelu]`）: bit 一致（0/4172）のため `Cmp::BitExact`。
+    /// - CE `[Relu, Gelu]`: bit 不一致 29/4172（最大絶対差 1.49e-8）、CE `[Gelu, Gelu]`: 42/4172（同 2.38e-7）。
+    ///   いずれも統一複合判定に合格するため、この 2 構成だけ `Cmp::BitOrComposite`（判定式・定数は不変）。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_final_gelu_matches_tape_path() {
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, CMP)] {
+            run(&[Relu, Gelu], &[32, 24, 10], loss, sgd(), cmp);
+            run(&[Gelu, Gelu], &[32, 24, 10], loss, nesterov_config(), cmp);
         }
     }
 

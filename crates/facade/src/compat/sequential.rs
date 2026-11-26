@@ -175,6 +175,10 @@ mod train_step_chain_ce_tests_4363;
 #[cfg(test)]
 mod train_step_chain_activation_tests_4371;
 
+// イシュー #4372: 常駐チェーンの中間層 GELU（誤差関数版）と Tape 参照の一致・`gelu_tanh` の拒否。
+#[cfg(test)]
+mod train_step_chain_gelu_tests_4372;
+
 // イシュー #4373: 常駐チェーンの末尾活性化（ReLU・Sigmoid・Tanh）と Tape 参照の一致（CPU は bit 一致・GPU は #[ignore]）。
 #[cfg(test)]
 mod train_step_chain_final_activation_tests_4373;

@@ -178,7 +178,7 @@ fn linear_forward_typed<T: LowPrecisionScalar>(
     let y = match act {
         Activation::None => y,
         Activation::Relu => TypedOps::relu(ops, &y)?,
-        Activation::Sigmoid | Activation::Tanh => {
+        Activation::Sigmoid | Activation::Tanh | Activation::Gelu => {
             return Err(BackendError::Unsupported(format!(
                 "linear_forward_low_precision: unsupported activation {act:?}"
             )));

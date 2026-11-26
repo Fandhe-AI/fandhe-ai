@@ -56,7 +56,7 @@ pub(super) struct Stats {
     pub(super) max_abs_diff: f32,
 }
 
-fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
+pub(super) fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
     assert_eq!(hidden.len(), dims.len() - 2);
     let mut model = Sequential::new();
     for (i, w) in dims.windows(2).enumerate() {
@@ -65,6 +65,7 @@ fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
                 Activation::Relu => model.add_relu(),
                 Activation::Sigmoid => model.add_sigmoid(),
                 Activation::Tanh => model.add_tanh(),
+                Activation::Gelu => model.add_gelu(),
                 other => panic!("unsupported hidden activation {other:?}"),
             };
         }
@@ -118,7 +119,7 @@ fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i32> {
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で `steps` 回学習し、step ごとの
 /// loss と全パラメータを比較する。戻り値は各 step の loss（A）。
 #[allow(clippy::too_many_arguments)]
-fn compare_with_tape_path(
+pub(super) fn compare_with_tape_path(
     device: Device,
     dims: &[usize],
     hidden: &[Activation],
@@ -135,7 +136,7 @@ fn compare_with_tape_path(
 /// [`compare_with_tape_path`] の step ごとに中間層の活性化列を変えられる版（`hidden_per_step.len()` が
 /// step 数）。A（チェーン）は同じ store・同じ永続バッファのまま列だけが変わり、B（Tape 参照）は各 step で
 /// その列のモデルを使うため、引き継いだバッファの古い値を読む経路があれば bit 不一致で検出される。
-fn compare_switching_with_tape_path(
+pub(super) fn compare_switching_with_tape_path(
     device: Device,
     dims: &[usize],
     hidden_per_step: &[Vec<Activation>],
