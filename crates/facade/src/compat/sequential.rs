@@ -350,6 +350,15 @@ pub(super) enum LayerSpec {
         dim: usize,
         sizes: Vec<usize>,
     },
+    /// イシュー #4404。`dims` は `add_permute` の検査済み順列（バッチ軸込み）。
+    Permute {
+        dims: Vec<usize>,
+    },
+    /// イシュー #4404。`add_transpose` の `dim0`・`dim1`。
+    Transpose {
+        dim0: usize,
+        dim1: usize,
+    },
     LayerNorm {
         normalized_size: usize,
         eps: f32,
@@ -3154,7 +3163,8 @@ impl Sequential {
     /// `NonContiguousReshape` になる（活性化自体が必要なら間に `add_relu` を挟む〈負の要素は 0 になり値が変わる〉。値を保つならモデルを分けて出力を `contiguous()` で連続化してから使う。対応する形状で畳み込みが必要なら `add_conv1d`〈ランク 3 入力が必要で値と形状も変わる〉も使える）。出力は `host_slice()` か `contiguous()` で読む。
     /// 無状態層で、`predict`・`predict_resident`・`fit` を通過する。
     /// `predict_resident_input`／`train_step_resident` は `Unsupported`。
-    /// 保存（`save_model`）は #4404 まで `UnsupportedModel`、ONNX export は `UnsupportedLayer`。
+    /// 保存（`save_model`）は kind `permute`（軸数 1..=8）で往復できる（イシュー #4404）。ONNX export は
+    /// `Transpose(perm)`。ランクは `dims` の長さで確定する（先行層と矛盾すれば `UnsupportedLayer`）。
     ///
     /// ```
     /// use fandhe_ai::Tensor;
@@ -3173,8 +3183,9 @@ impl Sequential {
     /// ```
     pub fn add_permute(mut self, dims: Vec<usize>) -> Result<Self, AutodiffError> {
         let layer = Permute::new(dims)?;
+        let dims = layer.dims().to_vec();
         self.inner.push(Box::new(layer));
-        self.specs.push(LayerSpec::Unsupported { kind: "permute" });
+        self.specs.push(LayerSpec::Permute { dims });
         Ok(self)
     }
 
@@ -3183,7 +3194,9 @@ impl Sequential {
     /// `add_transpose(1, 2)`。添字は 0 始まりでバッチ軸込み、どちらかが 0 なら即時 `Err`
     /// （`AutodiffError::InvalidArgument`）。`dim0 == dim1` は恒等。軸範囲外は forward 時の
     /// `Err`（`Shape`。遅延検査）。出力は view で、直後の `add_flatten` の制約・常駐経路・
-    /// 保存・ONNX export の扱いは [`Sequential::add_permute`] と同じ。
+    /// 保存は kind `transpose` で往復できる。ONNX export は先行層（`Linear`=2・`Conv2d`=4・
+    /// `add_permute`=順列長）からランクが確定する場合だけ `Transpose(perm)` にし、確定しなければ
+    /// `UnsupportedLayer`（イシュー #4404）。
     ///
     /// ```
     /// use fandhe_ai::Tensor;
@@ -3203,8 +3216,7 @@ impl Sequential {
     pub fn add_transpose(mut self, dim0: usize, dim1: usize) -> Result<Self, AutodiffError> {
         let layer = Transpose::new(dim0, dim1)?;
         self.inner.push(Box::new(layer));
-        self.specs
-            .push(LayerSpec::Unsupported { kind: "transpose" });
+        self.specs.push(LayerSpec::Transpose { dim0, dim1 });
         Ok(self)
     }
 

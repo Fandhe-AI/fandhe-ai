@@ -16,7 +16,7 @@
 //! 扱う trait object（`Box<dyn Module>`）だが、実際の型を判別する公開手段は
 //! `as_linear()`／`as_relu()` 等の閉じたダウンキャストフック集合のみで
 //! `Any` は使わない（`docs/compat-api-scope.md` §1 の閉集合方針）。本モジュールは
-//! そのうち以下 7 種に対応する:
+//! そのうち以下 9 種に対応する:
 //!
 //! | フック | 対応 [`ExportOp`] |
 //! |---|---|
@@ -27,6 +27,21 @@
 //! | `as_layer_norm` が `Some` | [`ExportOp::LayerNormalization`]（`axis = -1`） |
 //! | `as_gelu` が `true` | `Mul → Erf → Add → Mul → Mul` の 5 演算ノード（下記） |
 //! | `as_conv2d` が `Some` | [`ExportOp::Conv`] |
+//! | `as_permute` が `Some` | [`ExportOp::Transpose`]（`perm = dims`） |
+//! | `as_transpose` が `Some` | [`ExportOp::Transpose`]（恒等順列の 2 軸入れ替え） |
+//!
+//! `Permute`／`Transpose` はイシュー #4404（親 #4402・決定記録
+//! `docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）で加えた。ONNX の `perm` は
+//! 入力ランクが確定して初めて書けるため、層列を先頭から走査して「現在のランク」を追跡する:
+//! `Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定し、`ReLU`／`Sigmoid`／`Softmax`／
+//! `LayerNorm`／`GELU` はランクを保つ。`Transpose` はランクが未確定なら推測せず
+//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。層列が軸入れ替え層を
+//! 1 つでも含む場合は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査し、
+//! 矛盾（例: ランク 3 の `Permute` の後の `Conv2d`、`Conv2d → Linear → Transpose`）を
+//! `UnsupportedLayer` で拒否する（ランクを確定しない層を挟んでも引き継ぐ）。
+//! 軸入れ替え層を含まない層列の `Conv2d → Linear` 等の矛盾は従来どおり拒否しない（main と同じ）。`Softmax` の
+//! `dim` はランクと照合しない（従来どおり）。
+//! ランク依存の `perm: None`（軸反転）は使わない。
 //!
 //! `Sigmoid` はイシュー #3844（設計 #3760・§19）で対応層に加えた。数値契約は
 //! (α)（#3770 で承認済み）: `predict` 側の `eval::sigmoid_scalar` は x<0 で
@@ -60,6 +75,10 @@
 //! `as_batch_norm1d`／`as_batch_norm2d`／`as_embedding`／
 //! `as_multihead_attention`）で判別できる範囲のみ具体名を報告し、
 //! それ以外は `"unknown"` とする。
+//!
+//! `Module::as_permute`／`as_transpose` も `as_sigmoid` と同じ既定実装つきのフック追加で、
+//! 単体の `cargo publish --dry-run` は registry 上の autodiff に未収録の間失敗しうる
+//! 既知の非ブロッカー（一括 dry-run は成立する）。
 //!
 //! ## `autodiff` API バージョン制約について
 //!
@@ -100,7 +119,7 @@
 //! を返す（部分的に構築されたグラフを返さない）。検証対象:
 //!
 //! 1. 層列が空でないこと（[`ExportError::EmptyModel`]）
-//! 2. 各層が対応 7 種のいずれかに該当すること
+//! 2. 各層が対応 9 種のいずれかに該当し、ランクが矛盾しないこと
 //!    （[`ExportError::UnsupportedLayer`]）
 //! 3. `Linear`／`Conv2d` の `weight`／`bias` の rank・長さ整合、
 //!    `LayerNorm` の `weight`（`Scale`）が `Some` であること
@@ -117,9 +136,12 @@
 //! 等の値をそのままコピーするのみ）ため、export 単体は決定的である。
 //! roundtrip（export → `interp::run`）の出力が手動 forward
 //! （`Module::forward_host`）と bit 完全一致することを主張できるのは
-//! `Linear`／`Relu` 層のみのモデルに限る（CPU `Relu` は `x.max(0.0)`・
+//! `Linear`／`Relu`／`Permute`／`Transpose` 層のみのモデルに限る（`Permute`／`Transpose` 単体は純粋なデータ移動で
+//! ビットを保つが、モデル全体の bit 一致は下記 `Relu` の前提に従う。`Permute → Relu` のように GEMM を含まない構成でも
+//! ReLU 入力の NaN・符号付きゼロの条件は変わらない）（CPU `Relu` は `x.max(0.0)`・
 //! `interp::ops::relu` は `nan_propagating_max` を使い、±0.0 同士の
-//! `max` は符号ビットが実装依存になりうるため、GEMM 出力に厳密な
+//! `max` は符号ビットが実装依存になりうるため、ReLU 入力
+//! （`Linear` の GEMM 出力・`Permute`／`Transpose` を経た値）に NaN・厳密な
 //! `±0.0` が現れない入力を前提とする）。Softmax・LayerNorm・
 //! GELU・Conv2d を含むモデルは結合順序・実装経路が異なる
 //! （`.claude/rules/coding-rust.md` FMA 契約）ため REQ-2 統一複合判定
@@ -196,6 +218,20 @@ fn tensor_to_f32_vec(index: usize, tensor: &Tensor<f32>) -> Result<Vec<f32>, Exp
         })
 }
 
+/// `usize` 列を `i64` 列へ checked 変換する（`perm` 用。失敗は
+/// [`ExportError::InvalidLayerParameter`]）。
+fn usize_slice_to_i64(index: usize, what: &str, values: &[usize]) -> Result<Vec<i64>, ExportError> {
+    values
+        .iter()
+        .map(|&v| {
+            i64::try_from(v).map_err(|_| ExportError::InvalidLayerParameter {
+                index,
+                reason: format!("{what} の値 {v} が i64 の範囲に収まらない"),
+            })
+        })
+        .collect()
+}
+
 /// この層が判別可能な `Module` 実装のうち [`export_parts_from_layers`] が
 /// 未対応のものであれば、報告用の種別名を返す（モジュール冒頭「対応層」
 /// 節参照）。判別できない場合は `"unknown"`。
@@ -212,8 +248,31 @@ fn layer_kind_name(layer: &dyn Module) -> &'static str {
         "Embedding"
     } else if layer.as_multihead_attention().is_some() {
         "MultiheadAttention"
+    } else if layer.as_permute().is_some() {
+        "Permute"
+    } else if layer.as_transpose().is_some() {
+        "Transpose"
     } else {
         "unknown"
+    }
+}
+
+/// 層が要求する入力ランクと現在のランクを照合し、通過後のランク（`expected`）を返す。
+/// `strict`（層列が軸入れ替え層を 1 つでも含む）のときだけ、確定済みランク ≠ `expected` を
+/// [`ExportError::UnsupportedLayer`] で拒否する。含まない層列は従来どおり拒否しない
+/// （`from_sequential`／export の成否を main と同じに保つ。イシュー #4404・決定記録 §10）。
+fn require_rank(
+    index: usize,
+    current: Option<usize>,
+    strict: bool,
+    expected: usize,
+    layer_kind: &'static str,
+) -> Result<usize, ExportError> {
+    match current {
+        Some(r) if strict && r != expected => {
+            Err(ExportError::UnsupportedLayer { index, layer_kind })
+        }
+        _ => Ok(expected),
     }
 }
 
@@ -250,6 +309,14 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
 
     let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let mut current_output = GRAPH_INPUT_NAME.to_string();
+    // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。モジュール冒頭「対応層」節）。
+    let mut rank: Option<usize> = None;
+    // 2 段目の検査の要否。層列が軸入れ替え層を 1 つでも含むときだけ、走査全体で
+    // `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する（途中で状態を消さない）。
+    // 含まない層列はランクを照合せず main と同じ挙動のまま（決定記録 §10 は軸入れ替え関連のみ許す）。
+    let strict_rank = layers
+        .iter()
+        .any(|l| l.as_permute().is_some() || l.as_transpose().is_some());
 
     for (index, layer) in layers.iter().enumerate() {
         let is_last = index + 1 == layers.len();
@@ -260,6 +327,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
         };
 
         if let Some(linear) = layer.as_linear() {
+            rank = Some(require_rank(index, rank, strict_rank, 2, "Linear")?);
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3048）の `weight()` は
             // 生の一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if linear.is_parametrized() {
@@ -516,6 +584,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 initializers: Vec::new(),
             });
         } else if let Some(conv) = layer.as_conv2d() {
+            rank = Some(require_rank(index, rank, strict_rank, 4, "Conv2d")?);
             // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3049）の `weight()` は生の
             // 一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if conv.is_parametrized() {
@@ -617,6 +686,51 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                     outputs: vec![out_name.clone()],
                 }],
                 initializers,
+            });
+        } else if let Some(permute) = layer.as_permute() {
+            let dims = permute.dims();
+            rank = Some(require_rank(
+                index,
+                rank,
+                strict_rank,
+                dims.len(),
+                "Permute",
+            )?);
+            let perm = usize_slice_to_i64(index, "Permute の dims", dims)?;
+            insert_name(out_name.clone())?;
+            planned.push(PlannedLayer {
+                nodes: vec![ExportNode {
+                    name: format!("layer{index}"),
+                    op: ExportOp::Transpose { perm: Some(perm) },
+                    inputs: vec![current_output.clone()],
+                    outputs: vec![out_name.clone()],
+                }],
+                initializers: Vec::new(),
+            });
+        } else if let Some(transpose) = layer.as_transpose() {
+            let (dim0, dim1) = (transpose.dim0(), transpose.dim1());
+            // ランク未確定は推測せず拒否。dim がランク以上でも拒否（forward でも Shape エラーになる構成）。
+            let r = match rank {
+                Some(r) if dim0 < r && dim1 < r => r,
+                _ => {
+                    return Err(ExportError::UnsupportedLayer {
+                        index,
+                        layer_kind: "Transpose",
+                    });
+                }
+            };
+            let mut perm: Vec<usize> = (0..r).collect();
+            perm.swap(dim0, dim1);
+            let perm = usize_slice_to_i64(index, "Transpose の perm", &perm)?;
+            insert_name(out_name.clone())?;
+            planned.push(PlannedLayer {
+                nodes: vec![ExportNode {
+                    name: format!("layer{index}"),
+                    op: ExportOp::Transpose { perm: Some(perm) },
+                    inputs: vec![current_output.clone()],
+                    outputs: vec![out_name.clone()],
+                }],
+                initializers: Vec::new(),
             });
         } else {
             return Err(ExportError::UnsupportedLayer {

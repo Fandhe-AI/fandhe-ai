@@ -130,10 +130,12 @@ pub enum ExportError {
     /// 空の層列（`layers.is_empty()`）を渡された。
     EmptyModel,
     /// `onnx::export_nn`（#2036）が `fandhe_ai_autodiff::nn::Module` の
-    /// 層列を走査した際、`as_linear`／`as_relu` のいずれにも該当しない
-    /// 層に遭遇した（fail-closed 拒否。§3.1「未対応層は型付き `Err`」）。
-    /// `layer_kind` は判別可能な範囲（`as_conv2d` 等の既存ダウンキャスト
-    /// フック 8 種）でのみ具体名を報告し、それ以外は `"unknown"`。
+    /// 層列を走査した際に層を拒否した（fail-closed 拒否。§3.1「未対応層は型付き `Err`」）。
+    /// 拒否は 2 通りある: (1) 対応する層種のいずれにも該当しない非対応層、
+    /// (2) 対応済みの層でも、先行層から確定した入力ランクと矛盾する（`Transpose` の
+    /// ランク未確定を含む。イシュー #4404）。
+    /// `layer_kind` は `layer_kind_name` が既存ダウンキャストフックで判別できる場合に
+    /// 具体名を返し、判別できなければ `"unknown"`（調べるフックの種類は実装に従い、ここでは固定しない）。
     UnsupportedLayer {
         index: usize,
         layer_kind: &'static str,

@@ -14,7 +14,7 @@ safetensors save／load は `fandhe_ai::interop::safetensors`
 `Tensor<f32>` 限定・パス版のみ。書き出しは原子的ではなく、読み込みは symlink を辿る）です。** import 済みモデルの
 roundtrip export に加え、学習済み `compat::Sequential`（対応層は
 `Linear`／`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／`GELU`〈erf 版〉／
-`Conv2d` の 7 種、`Sigmoid` を含む）から
+`Conv2d`・`Permute`・`Transpose` の 9 種、`Sigmoid` を含む）から
 直接 ONNX へ書き出すこともできます
 （`OnnxModel::from_sequential`）
 （`onnx-interop` クレート。公開名 `fandhe-ai-onnx-interop`。依存解決の
@@ -142,21 +142,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 以下の点に注意してください:
 
 - **対応層は `Linear`／`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／
-  `GELU`（erf 版）／`Conv2d` の 7 種**です。`Sigmoid` を含むモデルの数値は
+  `GELU`（erf 版）／`Conv2d`・`Permute`・`Transpose` の 9 種**です。`Sigmoid` を含むモデルの数値は
   複合判定で一致し、bit 一致は保証しません（Tanh・GeluTanh・
   LogSoftmax・Conv1d 等の非対応層を 1 つでも含む場合、`Graph` を
   一切構築せず `OnnxError::UnsupportedLayer { index, layer_kind }`
   を返します。部分的なモデルは返りません）。`LayerNorm` は
   `elementwise_affine=true`（既定）構成のみ対応します（ONNX
-  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` は単体
-  または `Conv2d` → 活性化の構成に限ります（`Flatten`／Pooling は
-  非対応のため、CNN 全体の export はできません）。
+  `LayerNormalization` の `Scale` 必須制約のため）。`Conv2d` の構成は、
+  単体・`Conv2d` → 活性化・`Conv2d` → `Transpose`（または `Permute`）などを**例**とし、
+  実際の制約は「対応層だけで構成され、各層の要求ランクが整合すること」です
+  （`Conv2d` の後にランク 4 の `Permute` が続く構成や、対応層をさらに連結する構成も受理されます）。
+  `Flatten`／Pooling は非対応のため、CNN 全体の export はできません。
+  `Permute` は `dims` の長さから入力ランクが確定するため単独で export できます。
+  `Transpose` は入力ランクが確定している場合だけ export できます。ランクを確定するのは
+  先行する `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）で、
+  `Transpose` を先頭に置く場合や、`ReLU` など階数を保つ層しか先行しない場合、
+  先行層のランクと矛盾する場合は `OnnxError::UnsupportedLayer` になります。
+  export が検証するランクの範囲は次のとおりです。`Permute`／`Transpose` を 1 つでも含む
+  層列では、走査全体で `Linear`（2）・`Conv2d`（4）・`Permute`（`dims` の長さ）のランクが
+  そろうかを検査し、矛盾すれば `UnsupportedLayer` を返します（`ReLU`・`Sigmoid`・
+  `Softmax`・`LayerNorm`・`GELU` を挟んでもランクは引き継がれます）。軸入れ替え層を含まない層列では
+  ランクを検査せず、`Softmax` の `dim` もランクと照合しません（従来どおり）。そのため
+  `Conv2d → Linear` のように実行時に Shape エラーになる構成でも `from_sequential` は成功します。
+  実行時（`predict`・書き出したモデルの `run`）には、`Linear` はランク 2、`Conv2d` はランク 4
+  （NCHW）の入力、`Softmax` は `dim` が入力ランクの範囲内であることが必要です。
 - 空の `Sequential`（層 0 個）は `OnnxError::InvalidModel` で拒否され
   ます。
 - `value_info` は常に空で書き出されます（前節と同じ制約）。
 - 書き出しはホスト CPU 実行のみで `BackendOps`／`Device` を経由しません。
-- `Linear`／`ReLU` のみのモデルは、ReLU 入力に NaN が現れず GEMM 出力に
-  厳密な `±0.0` が現れない場合、roundtrip 後の `run` 出力は
+- `Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは（軸入れ替え自体はビットを保ちますが）、ReLU 入力に NaN が現れず
+  `±0.0` の符号が結果に影響しない場合、roundtrip 後の `run` 出力は
   `model.predict(&x)` と bit 完全一致します。Softmax・
   LayerNorm・GELU・Conv2d を含むモデルは、結合順序・実装経路の違いに
   より REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5

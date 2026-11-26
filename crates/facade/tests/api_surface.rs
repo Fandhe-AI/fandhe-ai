@@ -53771,7 +53771,7 @@ fn add_mean_is_reachable_via_facade_only() {
 // `compat::Sequential::add_permute`／`add_transpose` の正ガード。公開名はこの 2 つだけで、
 // Functional 専用メソッドは作らない（論点 11）。層型 `Permute`／`Transpose` は facade から
 // 再エクスポート・独自宣言しない。`permute`／`transpose` は広く宣言されているため `fn` 宣言の
-// 数え上げ対象にしない（`add_*` だけを数える）。保存・export の kind は #4404 の範囲。
+// 数え上げ対象にしない（`add_*` だけを数える）。保存・export の正ガードは #4404 節（末尾）。
 // =====================================================================
 
 const ADD_PERMUTE_PARAMS: &str = "mut self, dims: Vec<usize>) -> Result<Self, AutodiffError>";
@@ -54278,6 +54278,312 @@ fn compat_sequential_axis_swap_add_methods_are_reachable_via_facade_only() {
     assert!(Sequential::new().add_permute(vec![1, 0]).is_err());
     assert!(Sequential::new().add_transpose(0, 1).is_err());
 }
+
+// =====================================================================
+// イシュー #4404（親 #4402。`docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）:
+// 軸入れ替え層の保存（kind `permute`／`transpose`）と ONNX export（`Module::as_permute`／
+// `as_transpose` → `ExportOp::Transpose { perm: Some(..) }`）の正ガード。#3844 の Sigmoid ガードと同型で、
+// コメント・文字列を除いたソースを走査する。
+// =====================================================================
+
+/// コメントを空白へ置換し、文字列・raw string・char リテラルを 1 トークンとして読み飛ばす（#4404）。
+/// 中身が英数字と `_` だけの通常文字列（保存 kind 名）は保持し、それ以外のリテラルは中身を捨てた
+/// 不透明トークン（`"#"`・`'#'`）へ置換する。これにより波括弧の対応付けと腕の検出が、リテラル内の
+/// 疑似コードや対応しない波括弧の影響を受けない。
+fn tokenize_keep_kind_literals_4404(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let n = c.len();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < n {
+        if c[i] == '/' && i + 1 < n && c[i + 1] == '/' {
+            while i < n && c[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c[i] == '/' && i + 1 < n && c[i + 1] == '*' {
+            let mut depth = 1;
+            out.push_str("  ");
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && c[i] == '/' && c[i + 1] == '*' {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if i + 1 < n && c[i] == '*' && c[i + 1] == '/' {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else {
+                    out.push(if c[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+        } else if c[i] == 'r'
+            && {
+                // `r` の直前が識別子文字でなければ raw string の開始。`br#"..."#`（raw byte string）・
+                // `cr#"..."#`（raw C 文字列）は、直前の `b`／`c` 自体が識別子の途中でない場合に限り同じ扱いにする。
+                let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+                i == 0
+                    || !ident(c[i - 1])
+                    || ((c[i - 1] == 'b' || c[i - 1] == 'c') && (i == 1 || !ident(c[i - 2])))
+            }
+            && {
+                let mut k = i + 1;
+                while k < n && c[k] == '#' {
+                    k += 1;
+                }
+                k < n && c[k] == '"'
+            }
+        {
+            // raw string: r#*" ... "#*
+            let mut hashes = 0usize;
+            let mut k = i + 1;
+            while c[k] == '#' {
+                hashes += 1;
+                k += 1;
+            }
+            k += 1;
+            while k < n {
+                if c[k] == '"' && (0..hashes).all(|h| k + 1 + h < n && c[k + 1 + h] == '#') {
+                    k += 1 + hashes;
+                    break;
+                }
+                k += 1;
+            }
+            out.push_str("\"#\"");
+            i = k.min(n);
+        } else if c[i] == '"' {
+            let mut k = i + 1;
+            let mut content = String::new();
+            while k < n && c[k] != '"' {
+                if c[k] == '\\' && k + 1 < n {
+                    content.push('\\');
+                    k += 2;
+                    continue;
+                }
+                content.push(c[k]);
+                k += 1;
+            }
+            let simple =
+                !content.is_empty() && content.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+            if simple {
+                out.push('"');
+                out.push_str(&content);
+                out.push('"');
+            } else {
+                out.push_str("\"#\"");
+            }
+            i = (k + 1).min(n);
+        } else if c[i] == '\'' && i + 2 < n && c[i + 1] != '\\' && c[i + 2] == '\'' {
+            out.push_str("'#'");
+            i += 3;
+        } else if c[i] == '\'' && i + 1 < n && c[i + 1] == '\\' {
+            let mut k = i + 3;
+            while k < n && c[k] != '\'' {
+                k += 1;
+            }
+            out.push_str("'#'");
+            i = (k + 1).min(n);
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 承認形の違反を列挙する（空なら適合）。`hook` は `as_permute`／`as_transpose`、`ty` は対応する層型名。
+fn axis_swap_export_violations_4404(
+    module: &str,
+    model_io: &str,
+    others: &[(String, String)],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    let m = cleaned_source_3844(module);
+    for (hook, ty) in [("as_permute", "Permute"), ("as_transpose", "Transpose")] {
+        let decl = format!("fn {hook}(");
+        let decls: Vec<usize> = m.match_indices(&decl).map(|(i, _)| i).collect();
+        if decls.len() != 2 {
+            v.push(format!(
+                "module.rs の `{decl}` が 2 件（既定 1 + {ty} 1）ではない: {}",
+                decls.len()
+            ));
+        } else {
+            let body = |i: usize| {
+                brace_range_after_3844(&m, i)
+                    .map(|r| m[r].split_whitespace().collect::<String>())
+                    .unwrap_or_default()
+            };
+            if body(decls[0]) != "None" {
+                v.push(format!("trait の既定 `{hook}` が `None` ではない"));
+            }
+            if body(decls[1]) != "Some(self)" {
+                v.push(format!(
+                    "オーバーライドの `{hook}` が `Some(self)` ではない"
+                ));
+            }
+            let prefix = "impl Module for ";
+            let ok = m[..decls[1]].rfind(prefix).is_some_and(|o| {
+                let name: String = m[o + prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                name == ty && brace_range_after_3844(&m, o).is_some_and(|r| r.contains(&decls[1]))
+            });
+            if !ok {
+                v.push(format!(
+                    "オーバーライドの `{hook}` が `impl Module for {ty}` 内にない"
+                ));
+            }
+        }
+        for (rel, body) in others {
+            if cleaned_source_3844(body).contains(&decl) {
+                v.push(format!("{rel} に想定外の `{decl}` 宣言がある"));
+            }
+        }
+    }
+    // 本ガードはフックの宣言と実装位置（module.rs）・保存 kind の腕（model_io.rs）に絞る。
+    // export が実際に `Transpose` ノードを生成するか・`perm` 属性が書かれること（`perm: None` は
+    // ONNX で全軸反転を意味する）は、ソース文字列では「変換に使われないコード」も承認形として
+    // 数えてしまうため検査せず、生成ノードを直接検証する振る舞いテストが担う
+    // （`compat_sequential_permute_transpose.rs::onnx_export_writes_explicit_perm_attribute`・
+    // `onnx-interop/tests/onnx_export_nn.rs::transpose_perm_of`）。
+    // 保存側。コメントを除き、文字列・char リテラルをトークンとして読み飛ばした正規化ソースで
+    // 波括弧の対応付けと腕の検出を行う（kind 名だけの単純なリテラルは保持し、それ以外は不透明化する。
+    // raw string 内の疑似コードや対応しない波括弧に惑わされないため）。
+    // 腕は `spec_kind`（保存）・`spec_from_kind`（読込）の関数本体内に限って検査する。
+    let io = tokenize_keep_kind_literals_4404(model_io);
+    let fn_body = |name: &str| -> String {
+        let spaced = format!("fn {name}(");
+        io.match_indices(&spaced)
+            .next()
+            .and_then(|(i, _)| brace_range_after_3844(&io, i))
+            .map(|r| io[r].split_whitespace().collect::<String>())
+            .unwrap_or_default()
+    };
+    let save_body = fn_body("spec_kind");
+    let load_body = fn_body("spec_from_kind");
+    for needle in [
+        "LayerSpec::Permute{..}=>Some(\"permute\")",
+        "LayerSpec::Transpose{..}=>Some(\"transpose\")",
+    ] {
+        if !save_body.contains(needle) {
+            v.push(format!("model_io.rs の `spec_kind` に `{needle}` がない"));
+        }
+    }
+    for needle in ["\"permute\"=>{", "\"transpose\"=>{"] {
+        if !load_body.contains(needle) {
+            v.push(format!(
+                "model_io.rs の `spec_from_kind` に `{needle}` がない"
+            ));
+        }
+    }
+    v
+}
+
+/// 宣言検査の走査対象から除くのは autodiff の正規ファイル（`<root>/../autodiff/src/nn/module.rs`）
+/// だけで、完全なパスで指定する。`ends_with("nn/module.rs")` では facade の
+/// `src/nn/module.rs` まで除外してしまう（PR #4465 レビュー）。
+fn retain_others_except_autodiff_module_4404(others: &mut Vec<(String, String)>, root: &Path) {
+    let canonical = root.join("../autodiff/src/nn/module.rs");
+    others.retain(|(p, _)| Path::new(p) != canonical);
+}
+
+#[test]
+fn axis_swap_guard_keeps_facade_nn_module_in_scan_issue_4404() {
+    let root = Path::new("/r/crates/facade");
+    let mut others = vec![
+        (
+            "/r/crates/facade/../autodiff/src/nn/module.rs".to_string(),
+            "a".to_string(),
+        ),
+        (
+            "/r/crates/facade/src/nn/module.rs".to_string(),
+            "fn as_permute() {}".to_string(),
+        ),
+    ];
+    retain_others_except_autodiff_module_4404(&mut others, root);
+    assert_eq!(others.len(), 1);
+    assert!(others[0].0.ends_with("facade/src/nn/module.rs"));
+    // facade の同名ファイルに想定外の宣言があれば検出される。
+    let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
+    let io = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n match s {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n _ => None,\n }\n}\nfn spec_from_kind(k: &str) {\n match k {\n \"permute\" => {\n }\n \"transpose\" => {\n }\n _ => {}\n }\n}\n";
+    let v = axis_swap_export_violations_4404(good_mod, io, &others);
+    assert!(
+        v.iter().any(|m| m.contains("facade/src/nn/module.rs")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn axis_swap_save_and_onnx_export_match_approved_shape_issue_4404() {
+    let root = facade_crate_root();
+    let module = read_to_string_or_panic(&root.join("../autodiff/src/nn/module.rs"));
+    let model_io = read_to_string_or_panic(&root.join("src/compat/model_io.rs"));
+    let mut others = Vec::new();
+    for krate in ["../autodiff/src", "../onnx-interop/src", "src"] {
+        collect_rs_3844(&root.join(krate), &mut others);
+    }
+    retain_others_except_autodiff_module_4404(&mut others, &root);
+    let v = axis_swap_export_violations_4404(&module, &model_io, &others);
+    assert!(v.is_empty(), "承認外の差分: {v:#?}");
+}
+
+/// 自己テスト: 承認形は 0 件、すり替え各類型は検出する。
+#[test]
+fn axis_swap_guard_issue_4404_detects_swaps() {
+    let good_mod = "trait Module { fn as_permute(&self) -> Option<&Permute> { None }\n fn as_transpose(&self) -> Option<&Transpose> { None } }\nimpl Module for Permute { fn as_permute(&self) -> Option<&Permute> { Some(self) } }\nimpl Module for Transpose { fn as_transpose(&self) -> Option<&Transpose> { Some(self) } }\n";
+    let good_io = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n match s {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n _ => None,\n }\n}\nfn spec_from_kind(k: &str) {\n match k {\n \"permute\" => {\n }\n \"transpose\" => {\n }\n _ => {}\n }\n}\n";
+    let none: Vec<(String, String)> = Vec::new();
+    let check = |m: &str, io: &str| axis_swap_export_violations_4404(m, io, &none);
+    assert!(check(good_mod, good_io).is_empty());
+    // 既定実装の欠落・オーバーライドの移動
+    let no_default =
+        good_mod.replacen("fn as_permute(&self) -> Option<&Permute> { None }\n", "", 1);
+    assert_ne!(no_default, good_mod);
+    assert!(!check(&no_default, good_io).is_empty());
+    let moved = good_mod.replace("impl Module for Permute {", "impl Module for Tmp {");
+    assert!(!check(&moved, good_io).is_empty());
+    // 保存 kind の欠落
+    let no_kind = good_io.replace("\"transpose\" => {", "");
+    assert!(!check(good_mod, &no_kind).is_empty());
+    // 保存 kind が実装ではなくコメントにしか存在しない負例（行コメント・ブロックコメント）
+    let commented_only = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    match s {\n        // LayerSpec::Permute { .. } => Some(\"permute\"),\n        /* LayerSpec::Transpose { .. } => Some(\"transpose\"), */\n        _ => None,\n    }\n}\nfn spec_from_kind(k: &str) {\n    match k {\n        // \"permute\" => {\n        // \"transpose\" => {\n        _ => {}\n    }\n}\n";
+    assert!(check(good_mod, commented_only).len() >= 4);
+    // 腕が対象関数の外（別関数）にある負例
+    let arms = "LayerSpec::Permute { .. } => Some(\"permute\"),\nLayerSpec::Transpose { .. } => Some(\"transpose\"),\n\"permute\" => {\n}\n\"transpose\" => {\n}\n";
+    let outside =
+        format!("fn other() {{\n{arms}}}\nfn spec_kind() {{}}\nfn spec_from_kind() {{}}\n");
+    assert!(!check(good_mod, &outside).is_empty());
+    // raw byte string（`br#"..."#`）内の引用符・波括弧で走査が途切れず、承認形のまま適合する
+    let with_br = good_io.replacen("match s {", "let _b = br#\"a \" { b\"#;\n match s {", 1);
+    assert_ne!(with_br, good_io);
+    assert!(check(good_mod, &with_br).is_empty());
+    // raw C 文字列（`cr#"..."#`）も同様に 1 つの不透明リテラルとして扱う（正のプローブ）
+    let with_cr = good_io.replacen("match s {", "let _c = cr#\"a \" } b\"#;\n match s {", 1);
+    assert_ne!(with_cr, good_io);
+    assert!(check(good_mod, &with_cr).is_empty());
+    // 腕が文字列リテラル内の疑似コードにしか存在しない負例（raw string・通常文字列）
+    let in_raw = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _doc = r#\"LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\"#;\n    None\n}\nfn spec_from_kind(k: &str) {\n    let _d = r#\"\"permute\" => {\n \"transpose\" => {\"#;\n}\n";
+    assert!(check(good_mod, in_raw).len() >= 4);
+    let in_str = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _d = \"LayerSpec::Permute { .. } => Some(\\\"permute\\\"), LayerSpec::Transpose { .. } => Some(\\\"transpose\\\"),\";\n    None\n}\nfn spec_from_kind(k: &str) {\n    let _d = \"\\\"permute\\\" => { \\\"transpose\\\" => {\";\n}\n";
+    assert!(check(good_mod, in_str).len() >= 4);
+    // 文字列・char 内の対応しない波括弧があっても、実装の腕は正しく検出される（適合する）
+    let unbalanced = good_io.replacen("match s {", "let _o = \"{{{\"; let _c = '}'; match s {", 1);
+    assert_ne!(unbalanced, good_io);
+    assert!(check(good_mod, &unbalanced).is_empty());
+    // 文字列内の閉じ波括弧で本体範囲がずれても、関数外へ逃げた腕は検出する
+    let escaped = "fn spec_kind(s: &LayerSpec) -> Option<&'static str> {\n    let _c = \"}\";\n    None\n}\nfn spec_from_kind(k: &str) {\n}\nfn other() {\n LayerSpec::Permute { .. } => Some(\"permute\"),\n LayerSpec::Transpose { .. } => Some(\"transpose\"),\n \"permute\" => {\n}\n \"transpose\" => {\n}\n}\n";
+    assert!(!check(good_mod, escaped).is_empty());
+    // 実装があり、コメントが付いているだけなら適合する
+    let with_comments = format!("// 先頭コメント\n{good_io}");
+    assert!(check(good_mod, &with_comments).is_empty());
+    // 他ファイルでの宣言
+    let extra = vec![("x.rs".to_string(), "fn as_permute() {}".to_string())];
+    assert!(!axis_swap_export_violations_4404(good_mod, good_io, &extra).is_empty());
+}
+
 // =====================================================================
 // #4408: `FitConfig::verbose`・`compat::Verbosity`（承認 #4401。
 // `docs/compat-permute-mean-pool-fit-verbose-decision.md` §12・§13）

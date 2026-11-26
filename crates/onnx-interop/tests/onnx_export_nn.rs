@@ -354,3 +354,212 @@ fn unsupported_layer_after_supported_prefix_does_not_return_partial_graph() {
         }
     );
 }
+
+/// イシュー #4404: 軸入れ替え層の `perm` 値とランク伝播（先行層からのランク確定・不確定の拒否）を
+/// 層列から直接確かめる。facade 側の往復テストと重複しない最小限（perm 属性そのものを検査する）。
+fn transpose_perm_of(layers: &[Box<dyn Module>], node: usize) -> Vec<i64> {
+    let graph = export_nn::graph_from_layers(layers).expect("export できるはず");
+    let n = &graph.nodes[node];
+    assert_eq!(n.op_type, "Transpose");
+    n.attribute
+        .iter()
+        .find(|a| a.name == "perm")
+        .map(|a| a.ints.clone())
+        .expect("perm 属性が常に書かれるはず")
+}
+
+#[test]
+fn axis_swap_layers_export_explicit_perm_from_determined_rank() {
+    use fandhe_ai_autodiff::nn::{Permute, Transpose};
+    // ランク 3: permute が確定させ、transpose(1, 2) は [0, 2, 1]。
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+        Box::new(Transpose::new(1, 2).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 0), vec![0, 2, 1]);
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 2, 1]);
+    // ランク 4 の permute の後の transpose(2, 3) は [0, 1, 3, 2]（ランク 3 とは別の perm）。
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 3, 1, 2]).unwrap()),
+        Box::new(Transpose::new(2, 3).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 0), vec![0, 3, 1, 2]);
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 1, 3, 2]);
+    // dim0 == dim1 は恒等 perm。
+    let mut rng = Xorshift64Star::new(0x4404);
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Transpose::new(1, 1).unwrap()),
+    ];
+    assert_eq!(transpose_perm_of(&layers, 1), vec![0, 1]);
+}
+
+#[test]
+fn axis_swap_layers_reject_unknown_or_inconsistent_rank() {
+    use fandhe_ai_autodiff::nn::{Permute, Transpose};
+    let unsupported = |layers: Vec<Box<dyn Module>>, index: usize, kind: &str| {
+        match export_nn::graph_from_layers(&layers) {
+            Err(ExportError::UnsupportedLayer {
+                index: i,
+                layer_kind,
+            }) => {
+                assert_eq!((i, layer_kind), (index, kind));
+            }
+            other => panic!("UnsupportedLayer を期待: {:?}", other.map(|_| ())),
+        }
+    };
+    // ランク不確定（先頭・ランクを保つ層のみが先行）。
+    unsupported(
+        vec![Box::new(Transpose::new(1, 2).unwrap())],
+        0,
+        "Transpose",
+    );
+    unsupported(
+        vec![Box::new(Relu), Box::new(Transpose::new(1, 2).unwrap())],
+        1,
+        "Transpose",
+    );
+    // dim >= rank。
+    unsupported(
+        vec![
+            Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+            Box::new(Transpose::new(1, 3).unwrap()),
+        ],
+        1,
+        "Transpose",
+    );
+    // 確定済みランクと Linear（ランク 2）の矛盾。
+    let mut rng = Xorshift64Star::new(0x4405);
+    unsupported(
+        vec![
+            Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        ],
+        1,
+        "Linear",
+    );
+}
+
+/// 回帰: Softmax の `dim` は入力ランクと照合しない（main と同じ。#4404 のレビュー指摘 P1）。
+/// 軸入れ替え層の前後・Linear の後に置いた範囲外相当の dim でも export の成否は変わらない。
+#[test]
+fn softmax_dim_is_not_checked_against_rank_like_main() {
+    use fandhe_ai_autodiff::nn::Permute;
+    use fandhe_ai_autodiff::nn::activation::Softmax;
+    let mut rng = Xorshift64Star::new(0x4406);
+    // Linear（ランク 2）→ Softmax(dim=2): 従来どおり成功する。
+    let linear_softmax: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Softmax::new(2)),
+    ];
+    assert!(export_nn::graph_from_layers(&linear_softmax).is_ok());
+    // Permute 後（ランク 3）の Softmax(3) と、Permute 前の Softmax(3) も拒否しない。
+    let after: Vec<Box<dyn Module>> = vec![
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+        Box::new(Softmax::new(3)),
+    ];
+    assert!(export_nn::graph_from_layers(&after).is_ok());
+    let before: Vec<Box<dyn Module>> = vec![
+        Box::new(Softmax::new(3)),
+        Box::new(Permute::new(vec![0, 2, 1]).unwrap()),
+    ];
+    assert!(export_nn::graph_from_layers(&before).is_ok());
+}
+
+/// 回帰: 軸入れ替え層を含まない `Conv2d → Linear` のランク矛盾は main と同じく拒否しない。
+#[test]
+fn rank_mismatch_without_axis_swap_layers_is_not_rejected_like_main() {
+    use fandhe_ai_autodiff::nn::Conv2d;
+    let mut rng = Xorshift64Star::new(0x4407);
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Conv2d::new(2, 4, [3, 3], [1, 1], [0, 0], [1, 1], 1, false, 0x4407).unwrap()),
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+    ];
+    assert!(export_nn::graph_from_layers(&layers).is_ok());
+}
+
+/// 軸入れ替え層を含む層列は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する
+/// （PR #4465 レビュー P1。途中の層でランクを見失わない）。
+#[test]
+fn axis_swap_sequences_check_rank_consistency_over_whole_scan() {
+    use fandhe_ai_autodiff::nn::activation::Softmax;
+    use fandhe_ai_autodiff::nn::{Conv2d, Permute, Transpose};
+    let mut rng = Xorshift64Star::new(0x4408);
+    let conv = || -> Box<dyn Module> {
+        Box::new(Conv2d::new(2, 4, [3, 3], [1, 1], [0, 0], [1, 1], 1, false, 0x4408).unwrap())
+    };
+    let permute = |d: Vec<usize>| -> Box<dyn Module> { Box::new(Permute::new(d).unwrap()) };
+    let unsupported = |layers: Vec<Box<dyn Module>>, index: usize, kind: &str| {
+        match export_nn::graph_from_layers(&layers) {
+            Err(ExportError::UnsupportedLayer {
+                index: i,
+                layer_kind,
+            }) => assert_eq!((i, layer_kind), (index, kind)),
+            other => panic!("UnsupportedLayer を期待: {:?}", other.map(|_| ())),
+        }
+    };
+    // 指摘の 2 例。
+    unsupported(
+        vec![
+            permute(vec![0, 1]),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            conv(),
+        ],
+        2,
+        "Conv2d",
+    );
+    unsupported(
+        vec![
+            conv(),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            Box::new(Transpose::new(1, 1).unwrap()),
+        ],
+        1,
+        "Linear",
+    );
+    // 軸入れ替え層が後ろにある矛盾。
+    unsupported(
+        vec![
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+            permute(vec![0, 2, 1]),
+        ],
+        1,
+        "Permute",
+    );
+    // 軸入れ替え層が前にある矛盾。
+    unsupported(
+        vec![
+            permute(vec![0, 2, 1]),
+            Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        ],
+        1,
+        "Linear",
+    );
+    // ランクを確定しない層を挟んでも引き継がれる。
+    unsupported(
+        vec![
+            permute(vec![0, 2, 1]),
+            Box::new(Relu),
+            Box::new(Softmax::new(1)),
+            conv(),
+        ],
+        3,
+        "Conv2d",
+    );
+    // 整合する層列は成功する（ランクを保つ層を挟む）。
+    let ok: Vec<Box<dyn Module>> = vec![
+        permute(vec![0, 1, 2, 3]),
+        Box::new(Relu),
+        Box::new(Softmax::new(1)),
+        conv(),
+        Box::new(Transpose::new(1, 2).unwrap()),
+    ];
+    assert!(export_nn::graph_from_layers(&ok).is_ok());
+    let ok2: Vec<Box<dyn Module>> = vec![
+        Box::new(linear_from_rng(&mut rng, 3, 2, true)),
+        Box::new(Relu),
+        Box::new(Transpose::new(1, 1).unwrap()),
+        Box::new(linear_from_rng(&mut rng, 2, 2, true)),
+    ];
+    assert!(export_nn::graph_from_layers(&ok2).is_ok());
+}
