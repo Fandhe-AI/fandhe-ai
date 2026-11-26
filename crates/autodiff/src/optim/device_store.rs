@@ -2491,14 +2491,15 @@ impl DeviceParamStore {
                 } else {
                     None
                 };
-                let mut wanted: Vec<&DeviceBuffer<f32>> = vec![&loss_buf];
-                if let Some(cb) = classes_buf.as_ref() {
-                    wanted.push(cb);
+                // バッファの組合せごとに固定長配列を渡す（検証バッチごとのホスト側ヒープ確保を増やさない。
+                // 読み戻しは従来どおり `download_many` 1 回）。
+                let mut downloaded = match (classes_buf.as_ref(), want_logits) {
+                    (None, false) => mem.download_many(&[&loss_buf])?,
+                    (Some(cb), false) => mem.download_many(&[&loss_buf, cb])?,
+                    (None, true) => mem.download_many(&[&loss_buf, current])?,
+                    (Some(cb), true) => mem.download_many(&[&loss_buf, cb, current])?,
                 }
-                if want_logits {
-                    wanted.push(current);
-                }
-                let mut downloaded = mem.download_many(&wanted)?.into_iter();
+                .into_iter();
                 // 取得個数・形状の検査（決定記録 §12。`run_evaluate_with_metrics` と同じスカラー shape `[]`、
                 // クラスは `[m]`）。不一致の読み戻しは先頭要素だけ見て通さず型付きエラーにする。
                 let want_len = 1 + usize::from(want_classes) + usize::from(want_logits);

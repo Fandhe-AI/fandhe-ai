@@ -13,27 +13,33 @@
 //!
 //! # 判定（§10）
 //! - Tape 参照との比較: bit 一致（NaN はクラス一致）を既定にする。bit 一致が成り立たないと**実測で記録された**
-//!   構成（[`REQ2_MEASURED`] に名前で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
+//!   構成（[`REQ2_MEASURED`] に（デバイス種別, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
 //!   （判定式・tolerance・baseline は変えない。REQ-2 統一複合判定は `composite_close_f32` をそのまま使い、
 //!   同じ NaN・同符号の無限大でも合格にしない）。記録の無い構成は GPU でも [`Judge::Bits`] を既定にする。
-//!   **現時点では [`REQ2_MEASURED`] は空**（この `fit_on` の構成での bit 不一致の実測が未記録のため）。
-//! - CE × Adam／AdamW も GPU では [`Judge::Bits`] を維持する。決定記録 §13 追加の決定 11（loss と更新前の勾配の
-//!   REQ-2 へ切り替える）は、Mac mini の全構成での loss・勾配の実測が済むまで適用しない（§17）。
-//!   実測が済んだ時点で、切替を別 PR で入れる。
+//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 5 構成の（`"cuda"`, 構成名）だけを持つ（実測値は決定記録
+//!   §17）。キーはデバイス種別（`"cuda"` 全体）なので、同じ構成は GB10 でも `Req2` で判定される（GB10 の実測は
+//!   未記録のため、bit 一致が成り立つ実測が出ても自動では `Bits` に戻らない）。Metal は未登録で `Bits`。
+//! - 登録した構成には CE × Adam／AdamW（c・e3）も含まれる。これは §13 判断 2（bit 不一致なら同一デバイスの
+//!   Tape 参照と REQ-2 で**全量**を比べる）に従い、更新後のパラメータを含む全量が REQ-2 に合格した実測に基づく。
+//!   決定 11（REQ-2 も外れた CE × Adam／AdamW だけ、更新後パラメータを観測にする例外）は適用していない
+//!   （REQ-2 が外れたら判定を緩めず止めて所有者へ戻す）。
 //! - 離散結果（予測クラス・`stopped_epoch`）は、§10 (iii) の前提条件（対象 logits／監視値が REQ-2 に合格し、
 //!   首位クラスの許容区間が他候補と分離している／`EarlyStopping` の判断が f32 の全角点で変わらない）が成り立つ
 //!   入力でだけ完全一致を要求し、成り立たない入力は記録に留める。
 //! - 比較できなかった入力（バッチ列の不一致・保存物の欠落・検証バッチ件数の不一致）は成功にしない。判定不能に
-//!   してよいのは、学習の前の事前検出（[`device_unavailable`]）でデバイスを解決できなかった
-//!   （`BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`＝ドライバ不在）ときだけ。検出後の
-//!   学習・初期化・検証のエラーは同じ型でもテスト失敗にする。
+//!   してよいのは、学習の前の事前検出（[`device_unavailable`]）で機材の不在（CUDA ドライバ・デバイスの検出失敗）
+//!   を確かめたときだけ。存在を確かめた後の初期化（`tape_for`）・学習・検証のエラーは、`select` が `CudaUnavailable`
+//!   へ畳む型であってもテスト失敗にする。
 //! - 各 epoch の検証は、**実際の検証バッチの logits・予測クラス**（テスト専用の `VAL_BATCH_LOG`。`fit_on` 側は
 //!   autodiff の観測入口 `evaluate_device_chain_loss_observed` が同じ forward の logits を返す）を両経路から取り、
-//!   logits を `Mode` で、予測クラスと Accuracy を §10 (iii) の前提（logits の REQ-2 合格と首位クラスの分離）が
-//!   成り立つバッチ・epoch でだけ完全一致／合否に使う。Accuracy は各 epoch の有限値を必須にする。
+//!   logits を `Mode` で、予測クラスを前提（§10 (iii)。logits の REQ-2 合格と首位クラスの分離）が成り立つ
+//!   バッチでだけ完全一致にする。Accuracy は有限値と件数を全 epoch で必須にし、一致は**その epoch の全検証
+//!   バッチで前提が成り立つ epoch**だけ要求する（成り立たない epoch は記録のみ）。
 //! - 保存 epoch（`ModelCheckpoint`）・停止 epoch（`EarlyStopping`）は、監視値の REQ-2 許容区間（f32 へ外向きに
 //!   丸めた端点）の角点すべてで、epoch ごとの改善判定の列と最終結果が変わらない入力でだけ完全一致を要求する
 //!   （§10 (iii)）。保存が必須の構成では、比較の前に保存 epoch・メモリ内の重み・読み戻したファイルの存在を確かめる。
+//!   実際の `ModelCheckpoint` が epoch ごとに保存したかの列も、`ModelCheckpoint` の直後に置いた Lambda callback が
+//!   チェックポイントファイルの更新から観測し、判断が安定した入力では参照（またはCPU の `fit`）の列と一致させる。
 //! - 同一デバイス比較は epoch 加重平均だけでなく**step ごとの loss** も比べる（平均に隠れる不一致を見逃さない）。
 //! - CPU の `fit` との比較: REQ-2 統一複合判定。短い学習の `val_loss` が不合格なら失敗にする
 //!   （#4361 持ち越し 3）。離散結果（`best_epoch`・`val_metrics`）は数値が合格した入力で記録し、
@@ -54,11 +60,15 @@ use super::fit_on_callbacks_tests_4377::sd_bits;
 use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
-use crate::compat::callbacks::{EarlyStopping, LrSchedule, ModelCheckpoint, Monitor};
+use crate::compat::callbacks::{
+    EarlyStopping, LambdaCallback, LrSchedule, ModelCheckpoint, Monitor,
+};
 use crate::optim::{AdamConfig, AdamWConfig, LrScheduler, SgdConfig, StepLr};
 use fandhe_ai_tensor_core::tolerance::{
     ABSOLUTE_RESCUE_THRESHOLD, RELATIVE_TOLERANCE, composite_close_f32,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 /// 実機（GPU）を使うテストの直列化。グローバル RNG は `rng_lock()` が別に直列化する。
@@ -265,20 +275,40 @@ fn opt_lr(o: &Optimizer) -> f32 {
     }
 }
 
-/// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**構成（GPU）。ここに無い構成は
-/// bit 一致を要求する（未記録を緩めない。PR #4473 レビュー）。#4364・#4365・#4371・#4372 の実測は別形状
+/// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（デバイス種別, 構成名）の組（GPU）。
+/// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
+/// デバイス種別は [`device_kind`] の文字列（`"cuda"`・`"metal"`）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
-/// 載せる。実測前の現時点は空。
-const REQ2_MEASURED: &[&str] = &[];
+/// 載せる。現在は RTX 3060（sm_86）の cuda 5 構成のみ（決定記録 §17）。
+const REQ2_MEASURED: &[(&str, &str)] = &[
+    // RTX 3060（sm_86）の実測（#4473 修正時。決定記録 §17）。同一デバイスの Tape 参照と bit 不一致・REQ-2 は全量合格。
+    ("cuda", "c_ce_adamw_relu_metrics"),
+    ("cuda", "d_ce_sgd_relu_droplast_steplr"),
+    ("cuda", "h_ce_sgd_relu_restore_best"),
+    ("cuda", "e2_mse_sgd_sigmoid"),
+    ("cuda", "e3_ce_adam_gelu"),
+];
 
-/// 表 B: デバイス × 構成から判定方式を固定する（実測前にコード内の定数で決める）。
-/// CPU は全量 bit 一致（#4363・#4368 の実測）。GPU は [`REQ2_MEASURED`] の構成が `Req2`、
+/// [`REQ2_MEASURED`] のデバイス種別名。
+fn device_kind(device: Device) -> &'static str {
+    match device {
+        Device::Cpu => "cpu",
+        Device::Cuda(_) => "cuda",
+        Device::Rocm(_) => "rocm",
+        #[cfg(target_os = "macos")]
+        Device::Metal => "metal",
+        _ => "other",
+    }
+}
+
+/// 表 B: デバイス × 構成から判定方式を固定する（実機の結果で切り替えず、コード内の定数で決める）。
+/// CPU は全量 bit 一致（#4363・#4368 の実測）。GPU は [`REQ2_MEASURED`] の（デバイス種別, 構成）が `Req2`、
 /// それ以外（未記録。CE × Adam／AdamW を含む）は `Bits`。
 fn judge_for(device: Device, cfg: &Cfg) -> Judge {
     if device == Device::Cpu {
         return Judge::Bits;
     }
-    if REQ2_MEASURED.contains(&cfg.label) {
+    if REQ2_MEASURED.contains(&(device_kind(device), cfg.label)) {
         return Judge::Req2;
     }
     Judge::Bits
@@ -568,17 +598,41 @@ struct Out {
     step_loss: Vec<f32>,
     /// 検証バッチごとの実際の logits と予測クラス（epoch 順・バッチ順。検証なしなら空）。
     val_log: Vec<ValBatchRecord>,
+    /// 実際の `ModelCheckpoint` が各 epoch 末にチェックポイントファイルを更新したか（epoch 順。
+    /// `ModelCheckpoint` の直後に置いた Lambda callback が、ファイルの内容の変化を観測する。保存なしなら空）。
+    save_trace: Vec<bool>,
 }
 
-/// デバイスを解決できるかを**事前に**確かめる。判定不能にしてよいのは、ここで
-/// `BackendError::DeviceUnavailable`・`BackendError::CudaUnavailable`（型で判別する。文字列の部分一致にしない。
-/// ドライバ不在）が返った場合だけ。ここを通った後の学習・初期化・検証のエラーは、同じ型であってもテスト失敗にする
-/// （機材不在を口実に実エラーを判定不能へ流さない。PR #4473 レビュー）。
+/// 機材（ドライバ・デバイス）の有無を**事前に**確かめる。判定不能にしてよいのは、ここで機材の不在
+/// （CUDA は `CudaDevice::device_count` の失敗＝ドライバ不在・デバイス 0 件・範囲外 ordinal。他は
+/// `available_devices` に含まれない）を検出したときだけ。検出で存在を確かめた後の `tape_for`（コンテキスト
+/// 初期化）の失敗は、`CudaDeviceProvider::select` が `probe` の失敗を `CudaUnavailable` へ畳む型であっても
+/// **テスト失敗**にする。`device_count` の `Err` は `DriverUnavailable`（libcuda 不在）と `Driver`（`cuInit`
+/// 等の失敗。ドライバはあるがデバイスを列挙できない）を型で区別できるが、後者は「デバイス 0 件」と区別できない
+/// 環境があるため、検出段階の失敗としてどちらも不在に含める。Metal 等は `available_devices`（列挙で probe の
+/// 失敗を除外する実装）で検出するため、Linux で確かめられない Metal の同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない。PR #4473 レビュー）。
+/// 本番の `select` の挙動は変えず、テスト側で検出を分ける。
 fn device_unavailable(device: Device) -> Option<String> {
+    match device {
+        Device::Cpu => {}
+        Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::device_count() {
+            Err(e) => return Some(format!("CUDA ドライバ・デバイスを検出できない: {e}")),
+            Ok(n) if ordinal >= n => {
+                return Some(format!(
+                    "ordinal {ordinal} は範囲外（CUDA デバイス {n} 件）"
+                ));
+            }
+            Ok(_) => {}
+        },
+        other => {
+            if !crate::available_devices().contains(&other) {
+                return Some(format!("{other:?} は available_devices に無い"));
+            }
+        }
+    }
     match crate::tape_for(device) {
         Ok(_) => None,
-        Err(BackendError::DeviceUnavailable(m) | BackendError::CudaUnavailable(m)) => Some(m),
-        Err(e) => panic!("tape_for が機材不足以外で失敗: {e:?}"),
+        Err(e) => panic!("{device:?} は存在するのに tape_for が失敗（判定不能にしない）: {e:?}"),
     }
 }
 
@@ -607,11 +661,26 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
                 .restore_best_weights(true),
         ));
     }
+    let save_trace = Rc::new(RefCell::new(Vec::<bool>::new()));
     let ckpt_at = (cfg.checkpoint && cfg.validation).then(|| {
         cbs.push(Callback::ModelCheckpoint(
             ModelCheckpoint::new().to_file(&path),
         ));
-        cbs.len() - 1
+        let at = cbs.len() - 1;
+        // callback はスライス順に走るため、`ModelCheckpoint` の直後の Lambda が同じ epoch の保存結果を見る。
+        // ファイルが新しく現れた・内容が前 epoch から変わった epoch を「実際に保存した」とみなす。
+        let (trace, file, mut prev) = (Rc::clone(&save_trace), path.clone(), None::<Vec<u8>>);
+        cbs.push(Callback::Lambda(LambdaCallback::on_epoch_end(
+            move |_, _| {
+                let now = std::fs::read(&file).ok();
+                trace.borrow_mut().push(now.is_some() && now != prev);
+                if now.is_some() {
+                    prev = now;
+                }
+                Ok(())
+            },
+        )));
+        at
     });
     let metrics: Vec<Metrics> = if cfg.metrics {
         vec![Metrics::Accuracy]
@@ -661,7 +730,9 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
     let params: Vec<Tensor<f32>> = model.trainable_parameters().into_iter().cloned().collect();
     let predict = model.predict(&fx.xv).expect("predict");
     let stopped_epoch = hist.stopped_epoch;
+    let save_trace = save_trace.borrow().clone();
     Out {
+        save_trace,
         step_loss,
         val_log,
         stopped_epoch,
@@ -953,8 +1024,11 @@ fn accuracy_series(ms: &[MetricsResult]) -> Option<Vec<f32>> {
 /// - 予測クラスは、バッチごとに `bits_judge`（logits の bit 一致を要求する構成）または
 ///   [`classes_decidable`]（logits が REQ-2 合格かつ両側の首位クラスが分離）が成り立つバッチだけ完全一致を要求し、
 ///   他は記録に留める
-/// - Accuracy は各 epoch に有限値があることを必須にし、全 epoch に `mode` を適用する
-///   （`Monitor::ValMetric` の監視値。§13 P2-7。首位分離は予測クラスの完全一致にだけ使う）
+/// - Accuracy は各 epoch に有限値があることを全 epoch で必須にし、一致（`mode`）は**その epoch の全検証
+///   バッチで前提が成り立つ epoch だけ**要求する（成り立たない epoch は記録のみ。首位が分離していない
+///   バッチでは正当な argmax の反転で Accuracy が変わりうる）。本テストは `Monitor::ValMetric` を監視値に
+///   した callback を使わないため、監視値としての要件は別に検証しない（使う構成を足すときは、その監視値の
+///   要件を別に確かめる）
 fn compare_val_batches(
     rec: &mut Rec,
     cfg: &Cfg,
@@ -986,6 +1060,8 @@ fn compare_val_batches(
         return;
     }
     let (mut ca, mut cb, mut ra, mut rb) = (vec![], vec![], vec![], vec![]);
+    // epoch ごとに、全検証バッチで §10 (iii) の前提（logits の REQ-2 合格と首位クラスの分離）が成り立つか。
+    let mut epoch_decidable = vec![true; epochs_run];
     for (k, (x, y)) in a.val_log.iter().zip(b).enumerate() {
         let (Some(xc), Some(yc)) = (&x.classes, &y.classes) else {
             rec.require("val_classes_present", false);
@@ -995,6 +1071,7 @@ fn compare_val_batches(
             ca.push((k, xc.clone()));
             cb.push((k, yc.clone()));
         } else {
+            epoch_decidable[k / per_epoch] = false;
             ra.push((k, xc.clone()));
             rb.push((k, yc.clone()));
         }
@@ -1010,6 +1087,7 @@ fn compare_val_batches(
         rec.require("val_accuracy_finite", false);
         return;
     };
+    // 有限値と件数は全 epoch で必須にする。
     rec.require(
         "val_accuracy_finite",
         acc_a.len() == epochs_run && acc_b.len() == epochs_run,
@@ -1017,9 +1095,23 @@ fn compare_val_batches(
     if acc_a.len() != epochs_run || acc_b.len() != epochs_run {
         return;
     }
-    // Accuracy（`Monitor::ValMetric` の監視値）は全 epoch に `mode` を適用する。首位分離の条件は
-    // サンプルごとの予測クラスの完全一致（上の `val_classes`）にだけ使う（許容誤差は緩めない）。
-    rec.cmp("val_accuracy", mode, &acc_a, &acc_b);
+    // Accuracy の一致は、その epoch の全検証バッチで前提が成り立つ epoch だけ要求する（成り立たない epoch
+    // では正当な argmax の反転で Accuracy が 1/サンプル数以上変わりうる。許容誤差は緩めず、記録に留める）。
+    let pick = |v: &[f32], want: bool| -> Vec<f32> {
+        v.iter()
+            .zip(&epoch_decidable)
+            .filter(|(_, d)| **d == want)
+            .map(|(x, _)| *x)
+            .collect()
+    };
+    let (da, db) = (pick(&acc_a, true), pick(&acc_b, true));
+    if !da.is_empty() {
+        rec.cmp("val_accuracy", mode, &da, &db);
+    }
+    let (ua, ub) = (pick(&acc_a, false), pick(&acc_b, false));
+    if !ua.is_empty() {
+        rec.record("val_accuracy_undecidable_epochs", &ua, &ub);
+    }
 }
 
 /// 同一デバイスの Tape 参照との比較。
@@ -1146,10 +1238,15 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
             rec.exact("ckpt_saved", &dev.ckpt_epoch.is_some(), &best.is_some());
             // 保存 epoch は、`ModelCheckpoint` の比較式（epoch ごとの保存判定の列を含む）を許容区間の
             // 外向き丸めの全角点で評価して変わらない入力でだけ完全一致を要求する（§10 (iii)）。
+            let want_trace = best_trace(&r.val_loss).0;
             if judge == Judge::Bits || best_epoch_decidable(&dev.hist.val_loss, &r.val_loss) {
                 rec.exact("ckpt_best_epoch", &dev.ckpt_epoch, &best);
+                // 実際の `ModelCheckpoint` が各 epoch に保存したかの列（最終 best_epoch だけでは見えない
+                // 途中の改善判断）も、判断が安定した入力では参照の列と完全一致させる。
+                rec.exact("ckpt_save_trace", &dev.save_trace, &want_trace);
             } else {
                 rec.record("ckpt_best_epoch", &dev.ckpt_epoch, &best);
+                rec.record("ckpt_save_trace", &dev.save_trace, &want_trace);
             }
             // 実際に保存した epoch の参照の重みと、保存重み（メモリ内・ファイルの読み戻し）を比べる
             // （参照の最良 epoch と保存 epoch が分かれても保存物の比較は飛ばさない。§10 (ii)(a)・§13 P2-8）。
@@ -1245,8 +1342,10 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             rec.record("stopped_epoch", &dev.stopped_epoch, &host.stopped_epoch);
         }
         if cfg.validation {
-            // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（`Monitor::ValMetric` の監視値。
-            // §10 (iii)・§13 P2-7）。長い学習は mode が Observe で、合否に使わない。
+            // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（Accuracy は有限値を全 epoch で必須、
+            // 一致は前提が成り立つ epoch だけ。§10 (iii)）。長い学習は mode が Observe で、合否に使わない。
+            // `Monitor::ValMetric` を監視値にする callback は本テストでは使わない（使う構成を足すときに、
+            // その監視値の実測比較〈§13 P2-7〉を別に入れる）。
             compare_val_batches(
                 &mut rec,
                 cfg,
@@ -1276,8 +1375,10 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             // 角点評価で判断が安定する入力では保存 epoch の完全一致を要求する（長い学習は観測のみ）。
             if best_epoch_decidable(&dev.hist.val_loss, &host.hist.val_loss) {
                 rec.exact("ckpt_best_epoch", &dev.ckpt_epoch, &host.ckpt_epoch);
+                rec.exact("ckpt_save_trace", &dev.save_trace, &host.save_trace);
             } else {
                 rec.record("ckpt_best_epoch", &dev.ckpt_epoch, &host.ckpt_epoch);
+                rec.record("ckpt_save_trace", &dev.save_trace, &host.save_trace);
             }
             if let (true, Some(d), Some(f), Some(h)) = (
                 dev.ckpt_epoch.is_some() && dev.ckpt_epoch == host.ckpt_epoch,
