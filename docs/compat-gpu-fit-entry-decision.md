@@ -102,7 +102,7 @@ impl Sequential {
 各項目は既存の同名関数の挙動を正とし、本記録では細部を言い換えない（細部が要るときは該当関数を読む）。
 
 - 処理順と検査の位置: 引数・組合せの検証群 → `EarlyStopping` のリセット → ロガー・EMA・SWA の `begin_fit` →
-  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）
+  `run_fit`（データセット／ローダー構築 → epoch ループ）。検査をどの位置で行うかも既存と同じ（E1 を除く）。**#4375 の暫定実装の注記**: 学習ループ（#4376）が未実装の間は E1 通過後も確定的に `Unsupported` を返すため、`EarlyStopping` のリセット・ロガーの `begin_fit` より前に返す（既存ログ・EarlyStopping の状態を壊さない）。学習ループを実装する #4376 でこの位置を上記の処理順へ戻す
 - バッチ分割と端数バッチ: 学習は `FitConfig`（`drop_last` を含む）の扱いを含めて `run_fit` と同じ、
   検証は `run_evaluate_with_metrics` と同じ。異なる分割・集計は許さない
   （`History.val_loss`・`EarlyStopping`・`ModelCheckpoint` の判断を変えるため）。

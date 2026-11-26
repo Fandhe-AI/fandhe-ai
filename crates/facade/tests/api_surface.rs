@@ -54926,6 +54926,24 @@ fn facade_fit_on_surface_matches_approved_shape() {
     if let Err(e) = check_fit_on_surface(&src) {
         panic!("`fit_on` 系の公開面が承認形（#4375・決定記録 §4）と一致しない: {e}");
     }
+    // facade の全ソースにある `impl Sequential` 直下の `fit_on*` 公開名は承認済みの 2 本だけ
+    // （training.rs 以外のファイルへ `fit_on_extra` を足す迂回を検出する。P2 指摘の是正）。
+    let mut all_fit_on: Vec<String> = Vec::new();
+    visit_rs_files(&facade_crate_root().join("src"), &mut |_, content| {
+        let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
+        let tokens = tokenize_including_punctuation(&cleaned);
+        all_fit_on.extend(
+            pb_pub_fn_names_in_inherent_impls(&tokens, "Sequential")
+                .into_iter()
+                .filter(|n| n.starts_with("fit_on")),
+        );
+    });
+    all_fit_on.sort();
+    assert_eq!(
+        all_fit_on,
+        vec!["fit_on".to_string(), "fit_on_with_callbacks".to_string()],
+        "facade 全ソースの `Sequential` の `fit_on*` 公開名が承認済み 2 本と異なる"
+    );
     // 名前の置き場所: ワークスペース全体で宣言は training.rs に各 1 件だけ。
     let counts = scan_workspace_fn_declarations(&["fit_on", "fit_on_with_callbacks"]);
     let want: std::collections::BTreeMap<String, usize> = [

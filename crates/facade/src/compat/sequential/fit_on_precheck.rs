@@ -37,6 +37,18 @@ pub(in crate::compat) struct FitOnLayerPlan {
 }
 
 impl FitOnLayerPlan {
+    /// 検証データの eval 経路が、恒等層（p = 0 の Dropout 系）を除いたこの結線計画で組めるか。
+    /// eval チェーンは Linear と直後の ReLU（または活性化なし）だけに対応する。学習側と同じく
+    /// 恒等層を外した列で判定する（決定記録 §9。`predict_chain_layout_is_buildable` は元の層列を
+    /// 見るため p = 0 の Dropout を含むモデルを誤って拒否する。P1 指摘の是正）。
+    pub(in crate::compat) fn eval_chain_is_buildable(&self) -> bool {
+        !self.steps.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|s| matches!(s.activation, Activation::None | Activation::Relu))
+    }
+
     /// 理由文・ログ用の 1 行要約（層添字・bias・活性化）。
     pub(in crate::compat) fn summary(&self) -> String {
         self.steps
@@ -288,6 +300,7 @@ impl Sequential {
     /// 検証データの eval 経路（`predict_device_chain`）が使えるかを store なしで判定する。
     /// 条件は `build_device_chain_steps` と同じ（層が空でなく、各層が Linear で、直後の ReLU だけ
     /// 融合できる）。#4377 が eval チェーンを広げるときにこの判定も一緒に広げる（決定記録 §17 項目 4）。
+    #[cfg(test)]
     pub(in crate::compat) fn predict_chain_layout_is_buildable(&self) -> bool {
         let layers = self.inner.layers();
         if layers.is_empty() {

@@ -3681,7 +3681,7 @@ impl Sequential {
             )));
         }
         // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
-        if has_validation && !self.predict_chain_layout_is_buildable() {
+        if has_validation && !plan.eval_chain_is_buildable() {
             return Err(unsup(format!(
                 "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの\
                 構成では GPU で評価できない。#4377 で拡張予定）"
@@ -4164,10 +4164,12 @@ impl Sequential {
         // (2.4) GPU 固有の静的事前検査（E1。イシュー #4375・決定記録 §4）。位置は既存の検証群の
         // 直後・`EarlyStopping` のリセット／ロガー／EMA／SWA の `begin_fit` より前（モード変更前）。
         // 失敗時は既存の早期 return と同じく `compiled` を書き戻すだけでよい。
-        let device_plan = match path {
-            FitPath::Host => None,
-            FitPath::Device(device) => {
-                match self.fit_on_precheck(
+        // GPU の学習ループは #4376 まで未実装で、E1 通過後も確定的に `Unsupported` を返す。
+        // EarlyStopping のリセットやロガーの `begin_fit`（truncate・ヘッダ書き込み）より前に
+        // 返し、既存のログ・EarlyStopping の状態を壊さない（P0 指摘の是正）。
+        if let FitPath::Device(device) = path {
+            let outcome = self
+                .fit_on_precheck(
                     device,
                     method,
                     &config,
@@ -4175,15 +4177,11 @@ impl Sequential {
                     callbacks,
                     validation.is_some(),
                     split_at.is_some(),
-                ) {
-                    Ok(plan) => Some(plan),
-                    Err(e) => {
-                        self.compiled = Some(compiled);
-                        return Err(e);
-                    }
-                }
-            }
-        };
+                )
+                .and_then(|plan| Self::run_fit_on(method, x, y, config, &plan));
+            self.compiled = Some(compiled);
+            return outcome;
+        }
 
         // (2.5) EarlyStopping はこの fit 呼び出しの開始時に必ずリセット
         // する（本メソッド doc「fit 呼び出しをまたぐ状態の扱い」節）。
@@ -4247,23 +4245,20 @@ impl Sequential {
         let prev_training = self.training();
         self.set_training(true);
 
-        let result = match device_plan {
-            None => self.run_fit(
-                method,
-                &mut compiled,
-                x,
-                y,
-                config,
-                weights,
-                validation,
-                callbacks,
-                metrics,
-                custom_step,
-                prefetch,
-                progress,
-            ),
-            Some(plan) => Self::run_fit_on(method, x, y, config, &plan),
-        };
+        let result = self.run_fit(
+            method,
+            &mut compiled,
+            x,
+            y,
+            config,
+            weights,
+            validation,
+            callbacks,
+            metrics,
+            custom_step,
+            prefetch,
+            progress,
+        );
 
         // SWA: `Err` 終了時は begin_fit で戻した生の重みから平均化重みへ復帰する（イシュー #3058）。
         if result.is_err() {

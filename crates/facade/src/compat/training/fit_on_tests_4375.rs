@@ -583,14 +583,16 @@ fn checks_after_e1_keep_existing_errors_and_unsupported_wins_for_bad_models() {
 }
 
 #[test]
-fn stub_body_reaches_after_begin_fit_and_does_not_delegate_to_cpu_fit() {
-    // 対応構成は begin_fit（ロガーのファイル作成）の後・暫定本体で止まる。重みは不変。
+fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() {
+    // 対応構成は暫定本体（#4376 まで未実装）で止まる。begin_fit（ロガーの truncate）・
+    // EarlyStopping のリセットより前に返すため、既存ログと EarlyStopping の状態は保たれ、
+    // 重みも不変（P0 指摘の是正）。
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
     let w0 = bits(&m);
     let path = tmp_csv("stub", 9999);
-    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, "keep,me\n1,2\n").expect("既存ログ");
     let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
     let msg = unsupported_msg(m.fit_on_with_callbacks(
         Device::Cpu,
@@ -602,9 +604,34 @@ fn stub_body_reaches_after_begin_fit_and_does_not_delegate_to_cpu_fit() {
         &[],
     ));
     assert!(msg.contains("#4376"), "{msg}");
-    assert!(path.exists(), "begin_fit に到達していない");
+    let kept = std::fs::read_to_string(&path).expect("既存ログ");
     let _ = std::fs::remove_file(&path);
+    assert_eq!(kept, "keep,me\n1,2\n", "既存ログが上書きされた");
     assert_eq!(bits(&m), w0);
+}
+
+#[test]
+fn zero_p_dropout_with_validation_passes_e1_for_eval_path() {
+    // P1 指摘: Linear -> Dropout(p=0) は検証データ付きでも学習・評価の両方で恒等として通す
+    // （決定記録 §9）。E1 の理由が eval 経路の拒否でなく暫定本体（#4376）であること。
+    let x = data(6, 4, 0.1);
+    let y = data(6, 2, 0.2);
+    let m0 = Sequential::new()
+        .add_linear(4, 2, 1)
+        .unwrap()
+        .add_dropout(0.0)
+        .unwrap();
+    let mut m = compiled(m0, sgd(), Loss::Mse);
+    let msg = unsupported_msg(m.fit_on_with_callbacks(
+        Device::Cpu,
+        &x,
+        &y,
+        FitConfig::new(1, 3),
+        Some((&x, &y)),
+        &mut [],
+        &[],
+    ));
+    assert!(msg.contains("#4376"), "{msg}");
 }
 
 #[test]
