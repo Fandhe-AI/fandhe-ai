@@ -3500,7 +3500,9 @@ impl Sequential {
     /// - デバイスの不在・範囲外の ordinal は `AutodiffError::Backend(e)`（`e` は
     ///   [`tape_for`](crate::tape_for) が返すものと同じ）。
     /// - `batch_size == 0`・x と y の行数不一致は E1 の後に既存と同じ `InvalidArgument`
-    ///   （未対応モデルではその前に `Unsupported`）。
+    ///   （未対応モデルではその前に `Unsupported`）。ただし正の `validation_split` を指定した場合は、
+    ///   分割の解決（`resolve_validation_split`）が E1 より前に行数不一致を `InvalidArgument` として返す
+    ///   （分割なしでは E1 の後）。
     ///
     /// # `ModelCheckpoint` の注記
     ///

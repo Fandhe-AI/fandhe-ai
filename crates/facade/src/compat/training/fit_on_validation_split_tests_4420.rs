@@ -105,7 +105,7 @@ fn split_is_bit_identical_to_a_hand_split_explicit_validation() {
             cfg().validation_split(s),
             None,
             &mut [],
-            &[],
+            &[Metrics::Accuracy, Metrics::ConfusionMatrix],
         )
         .expect("ce split");
     crate::manual_seed(SEED);
@@ -118,11 +118,28 @@ fn split_is_bit_identical_to_a_hand_split_explicit_validation() {
             cfg(),
             Some((&xv, &yvc)),
             &mut [],
-            &[],
+            &[Metrics::Accuracy, Metrics::ConfusionMatrix],
         )
         .expect("ce explicit");
     assert!(same_class(&h1.loss, &h2.loss));
     assert!(same_class(&h1.val_loss, &h2.val_loss));
+    // 分割で得た検証データから分類 metrics を集計する経路。混同行列の総和は検証件数（N - at）。
+    assert_eq!(h1.val_metrics.len(), h2.val_metrics.len());
+    assert!(!h1.val_metrics.is_empty());
+    for (r1, r2) in h1.val_metrics.iter().zip(&h2.val_metrics) {
+        assert_eq!(r1.num_classes, r2.num_classes);
+        assert_eq!(r1.confusion_matrix, r2.confusion_matrix);
+        assert_eq!(r1.accuracy.map(f32::to_bits), r2.accuracy.map(f32::to_bits));
+        assert_eq!(
+            r1.confusion_matrix
+                .as_ref()
+                .expect("confusion")
+                .iter()
+                .sum::<u64>(),
+            (N - at) as u64,
+            "検証側の件数"
+        );
+    }
     assert_eq!(params_bits(&m3), params_bits(&m4));
 }
 
