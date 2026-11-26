@@ -24,16 +24,16 @@
 //!
 //! # 対応範囲（これ以外は encode 前に型付きエラー）
 //! - 全層が `Linear`（`steps` の並び）で、**中間層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu`
-//!   のいずれか、最後の層は `Activation::Relu`・`Sigmoid`・`Tanh` または `Activation::None`**（末尾活性化はイシュー #4373。
-//!   末尾の `Gelu` は未対応）。活性化のない中間 Linear では勾配が転置格納のまま
+//!   のいずれか、最後の層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu` または `Activation::None`**（末尾活性化はイシュー #4373。
+//!   末尾の `Gelu` は `pre[last]` を `src` に渡す）。活性化のない中間 Linear では勾配が転置格納のまま
 //!   dW に渡り、Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit
 //!   一致を保証できない）ため。Sigmoid／Tanh／Gelu（イシュー #4371・#4372）は `Linear(None)` の後に
 //!   `BackendOps::activation_forward_device_*`（forward）、backward は ReLU マスクと同じ位置で
 //!   `activation_backward_device_*`（`g` は転置格納、`src` は Sigmoid／Tanh では前層の forward 出力、
 //!   Gelu では前層の前活性値 `pre`。`gelu_tanh` は種別選択子を持たず表現できない）を呼ぶ。部品番号は
 //!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。
-//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh。#4373。末尾の Gelu は未対応）は、forward は中間層と同じ。backward は
-//!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力で
+//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh／Gelu。#4373）は、forward は中間層と同じ。backward は
+//!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力（Gelu は最終層の前活性値 `pre[last]`）で
 //!   1 回掛け、結果を専用スロット `dact` に置いて最終層の dW・d_input の入力にする（最初の dW 書き込みより
 //!   前に走るため、この段の `Unsupported` は書き込み前の `Unsupported`＝フォールバック条件のまま返し poison
 //!   しない）。**公開入口 `Sequential::train_step_resident` の範囲は変えない**（末尾 ReLU は
@@ -176,18 +176,12 @@ const PART_GELU: usize = 11;
 const PART_GELU_BWD: usize = 12;
 const N_PARTS: usize = 13;
 
-/// チェーンの中間層が受ける活性化（#4371・#4372）。中間層は常にこの述語を満たすこと。
+/// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4372・#4373）。中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと。
 fn chain_act_supported(act: Activation) -> bool {
     matches!(
         act,
         Activation::Relu | Activation::Sigmoid | Activation::Tanh | Activation::Gelu
     )
-}
-
-/// チェーンの末尾が受ける活性化（#4373）。末尾の backward は `src` に最終層の forward 出力を渡す形のため、
-/// 出力値から係数を作れない Gelu は含めない（末尾の Gelu は別イシュー）。
-fn chain_final_act_supported(act: Activation) -> bool {
-    chain_act_supported(act) && act != Activation::Gelu
 }
 
 /// 層の活性化 `act`（中間層・末尾共通。末尾の backward は dPred に `RowMajor` で掛ける。#4373）の forward／backward 部品番号。Sigmoid／Tanh／Gelu 以外は `None`
@@ -1424,8 +1418,7 @@ impl DeviceParamStore {
             // 末尾活性化を許さない入口（公開の事前検証）は、末尾の非 `None` をここ（従来と同じ検査位置）で
             // `Unsupported` にする。
             let act_ok = if i == last {
-                *act == Activation::None
-                    || (allow_final_activation && chain_final_act_supported(*act))
+                *act == Activation::None || (allow_final_activation && chain_act_supported(*act))
             } else {
                 chain_act_supported(*act)
             };
@@ -1716,7 +1709,14 @@ impl DeviceParamStore {
         // フォールバック条件のまま返る（中間層用の「書き込み後の変換」は `written` で条件付け済み）。
         let last_act = layers[n_layers - 1].act;
         if last_act != Activation::None {
-            let (dpred, last_out) = (scratch.dpred.as_ref(), scratch.outs.get(n_layers - 1));
+            // `src`: Sigmoid／Tanh は最終層の forward 出力、Gelu は最終層の前活性値 `pre[last]`
+            // （中間層と同じ規約。forward が Gelu 層の `pre` を保持する。#4372）。
+            let last_src = if last_act == Activation::Gelu {
+                scratch.pre.get(n_layers - 1).and_then(Option::as_ref)
+            } else {
+                scratch.outs.get(n_layers - 1)
+            };
+            let (dpred, last_out) = (scratch.dpred.as_ref(), last_src);
             let (Some(dpred), Some(last_out)) = (dpred, last_out) else {
                 return Err((
                     invalid("dPred or last output is missing (internal error)".to_string()),
@@ -4985,10 +4985,9 @@ mod tests {
         assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
         assert_eq!(store.step_count, step_count);
         store.check_not_poisoned().unwrap();
-        // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh は #4373 で許可）。
+        // 中間層の None は encode 前に拒否され store は不変（末尾の Sigmoid／Tanh／Gelu は #4373・#4372 で許可）。
         let (tape, mut store, c) = setup(Fault::None);
         for bad in [
-            [Activation::Relu, Activation::Gelu, Activation::Gelu],
             [Activation::Sigmoid, Activation::None, Activation::None],
             [Activation::Gelu, Activation::None, Activation::None],
             [Activation::None, Activation::Tanh, Activation::Tanh],

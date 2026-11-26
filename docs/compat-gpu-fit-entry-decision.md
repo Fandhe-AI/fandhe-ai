@@ -229,7 +229,7 @@ impl Sequential {
 - 上の表が #4372 に委ねた「`gelu_tanh` を含めるか」は、**含めない**と決めた。`Activation` に `GeluTanh` の variant を作らず、チェーンの種別選択子は誤差関数版の `Gelu` だけを持つ。このため `gelu_tanh` は構造上チェーンに渡せず、`Unsupported` になる。
 - 理由: (1) PyTorch の既定は `approximate='none'`（誤差関数版）で、ONNX export も `GeluTanh` を GELU として出さない（`Module::as_gelu()` は `GeluTanh` で false）。(2) tanh 近似版は `tanhf` とホスト `tanh` の差で bit 不一致が見込まれ、検証が倍になる。
 - #4375 への申し送り: E1 の層判別は `Module::as_gelu()` を使い、`GeluTanh` を GELU に写さない。E1 の拒否テストに `add_gelu_tanh` を含むモデルを入れる。現行の公開入口 `Sequential::train_step_resident` が `add_gelu_tanh`（と `add_gelu`）を含むモデルを `Unsupported` で拒否しパラメータが変わらないことは、`train_step_chain_gelu_tests_4372::public_entry_still_rejects_gelu_and_gelu_tanh` が固定している。
-- 末尾の活性化は #4373、公開入口の結線は #4375・#4376 の担当で、本 issue では扱わない。
+- 末尾の活性化は #4373、公開入口の結線は #4375・#4376 の担当（本 issue では扱わない）。表の「モデル末尾の活性化も許す」に従い、末尾の GELU は末尾 backward の `src` に最終層の前活性値 `pre[last]` を渡す（中間層の GELU と同じ規約。Sigmoid／Tanh／ReLU の末尾は従来どおり最終層の forward 出力）。
 
 ### #4360 に委ねられた個別判断
 
