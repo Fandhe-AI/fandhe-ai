@@ -184,8 +184,8 @@ impl Sequential {
   （Tape 経路）へ切り替えることは Phase 3 では許さない（§9）。**将来許すときも、実行時の Tape 経路への切替は、事前検証を通過し、チェーンが書き込み前に store を変えず副作用なしで `Unsupported` を返した場合に限る**（「store を変えず」は §9 の「store は不変」と同じ意味で、params・velocity・`step_count`・`sgd_used` を指し、直前の loss ハンドルの可読性は含まない）（入力エラー・実行時エラー・poison は store が未変更でもそのまま返す。承認済み・§13 P2-4。事実関係の詳細は §17 項目 2）
 - **優先順位**: GPU 固有の `Unsupported`（E1・E3）を返してよいのは、既存の検査（引数・組合せの検証群、`reject_seq_first_layer_for_fit` 等）を通った構成だけである。既存の検査が失敗する構成（例: `batch_first=false` の `MultiheadAttention`）は、GPU 固有の判定より先に既存のエラー（`InvalidArgument` 等）を返す（承認済み・§13 P2-1）
 - 初期段階で拒否する組合せ（E3）: 常駐非対応の層（#4379／#4383／#4386 で段階的に解除）・未対応の損失と
-  optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・`validation_split`（解除は #4360）・
-  未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の活性化）の扱いも #4360 の段階分けに従う（→ §9）
+  optimizer（L-BFGS を含む）・AMP・param groups・`accumulate_steps > 1`・
+  未対応の callback（§7）。チェーン非対応の構成（空モデル・未対応の活性化）の扱いも #4360 の段階分けに従う（→ §9）。`validation_split` は #4420 で拒否一覧から外した（分割はホスト側の処理で、§9。実装結果は §17）
 - `FitWeights`・学習 step フック・prefetch は入口に引数がなく、構造的に受けない
 
 ## §7 callbacks・metrics・validation
@@ -430,6 +430,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 | #4376 | epoch ループ・shuffle・バッチ転送・History・状態の書き戻し |
 | #4377 | callbacks・evaluate・predict |
 | #4378 | CPU の fit との比較テスト |
+| #4420 | `validation_split` の初期拒否の解除（実装済み。§17） |
 | #4392 | 実機 parity |
 | #4396 | site |
 
@@ -706,3 +707,11 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **eval チェーンの活性化**: `predict_device_chain_core` の `Loss` 末尾（`evaluate_device_chain_loss` 専用）に限り、Sigmoid・Tanh・GELU の層を学習チェーンと同じ 2 段（`linear_forward_device_tracked(.., None)` → `activation_forward_device_tracked`）にした。公開の `predict_device_chain*`（Logits 末尾）は従来どおり `Unsupported` で挙動不変。該当層があるときは scratch 再利用・消費済み出力の早期解放を使わず、前活性値と中間出力を最終の download と失敗トークンの再検査まで保持する。
 - **未検証**: CUDA 実機での eval 2 段経路（`activation_forward_device_tracked`）は未検証（CI は CPU で代替。実機 parity は #4378・#4392）。Metal は E1 で拒否するため対象外。
 - **テスト**: (T1) 保存重み（メモリ内・ファイル）が学習後の重みと bit 一致し `load_state_dict` で復元できる（`predict` も一致）、(T2) restore 後の重みが最良 epoch と一致し optimizer 状態・学習率は最終 epoch のまま、(T3) CPU の `fit` と best_epoch・stopped_epoch・保存重み・学習率列が一致（改善判定が閾値近傍にない前提を assert。ModelCheckpoint の 2 回続けた呼び出しを含む）、(T4) 取得・保存の失敗で `Err`・最良値の非確定・E2・失敗した試行の計数、(T5) D2H・待ちの等式と §12 の上限（1 回の取得は `[total_numel]` 1 本・待ち 1。重みを要さない callback は転送 0）、(T7) Sigmoid・Tanh・GELU を含む検証が CPU の `fit` と REQ-2 判定で一致。tolerance・baseline は変えていない。
+
+### #4420 の実装結果（`validation_split` の解除。規範ではない）
+
+実装は `training.rs`（`fit_on_precheck` の `has_split` 引数と 6) の拒否分岐を削除）・`fit_on_validation_split_tests_4420.rs`・`tests/compat_sequential_fit_on_validation_split.rs`。新しい公開 API・variant・依存・`unsafe` は足していない。tolerance・判定式・baseline は不変。
+
+- **仕組み**: 分割はホスト側の (1.9)（`resolve_validation_split` → `split_for_validation`。`narrow` の zero-copy view）が DataLoader 構築より前に済ませる。E1 へ渡る `has_validation` は分割後の検証データの有無なので、7)（eval 経路の構築可否）・8)（分類 metrics のクラス幅）は分割による検証データにも明示の validation と同じく適用される。不正な split（非有限・負・1 以上・片側 0 件・明示 validation との併用・x と y の行数不一致）は E1 より前に既存の `InvalidArgument`（§6 の優先順位）。
+- **テスト**: (T1) 手で切った明示 validation と `loss`・`val_loss`・`lr`・最終パラメータが bit 一致（MSE × SGD、CE × Adam。offset のある view を固定）、(T2) CPU の `fit` と REQ-2 統一複合判定で一致（shuffle・drop_last の組合せ）、(T3) `EarlyStopping(ValLoss)` を `validation: None` ＋ split で受理し stopped_epoch が CPU と一致、(T4) 不正な split で `InvalidArgument`・重み不変（未対応モデルとの併用でも既存エラーが先）、(T5) 転送・待ちの回数が明示 validation と等しく #4376 の H2D 等式を満たす。公開 API の CPU 正のテストは CI、CUDA・Metal 実機の CPU `fit` 比較は `#[ignore]`。
+- **未検証**: CUDA・Metal 実機の parity は未実測（#4392 へ申し送り）。

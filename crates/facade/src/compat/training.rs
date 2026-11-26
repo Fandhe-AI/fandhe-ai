@@ -625,6 +625,8 @@ mod fit_verbose_tests;
 // イシュー #4375: `fit_on` 系の公開入口を通すテスト。
 #[cfg(test)]
 mod fit_on_tests_4375;
+#[cfg(test)]
+mod fit_on_validation_split_tests_4420;
 
 // イシュー #4376: `fit_on` 系の学習ループ（epoch ループ・転送の計数・E2・学習率）のテスト。
 #[cfg(test)]
@@ -3490,9 +3492,11 @@ impl Sequential {
     ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
     ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
     ///   同じ述語）・AMP・param groups・`accumulate_steps > 1`・
-    ///   `Callback::Ema`／`Callback::Swa`・`validation_split`・空モデル・学習中に p > 0 の
+    ///   `Callback::Ema`／`Callback::Swa`・空モデル・学習中に p > 0 の
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
     ///   p = 0 の Dropout 系は恒等写像として通る。
+    /// - `FitConfig::validation_split` は既存 `fit_with_callbacks` と同じ分割（シャッフル前に末尾を
+    ///   検証側へ）で使える。不正値・明示 validation との併用は E1 より前に `InvalidArgument`。
     /// - デバイスの不在・範囲外の ordinal は `AutodiffError::Backend(e)`（`e` は
     ///   [`tape_for`](crate::tape_for) が返すものと同じ）。
     /// - `batch_size == 0`・x と y の行数不一致は E1 の後に既存と同じ `InvalidArgument`
@@ -3631,7 +3635,6 @@ impl Sequential {
         compiled: &Compiled,
         callbacks: &[Callback],
         has_validation: bool,
-        has_split: bool,
         has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
         let ctx = format!("Sequential::{method}");
@@ -3729,11 +3732,9 @@ impl Sequential {
                 | Callback::Lambda(_) => {}
             }
         }
-        if has_split {
-            return Err(unsup(format!(
-                "{ctx}: validation_split は GPU の学習ループでは未対応（#4420 で解除予定）"
-            )));
-        }
+        // `validation_split` は拒否しない（#4420 で解除）。分割は呼び出し側の (1.9) がホスト側で
+        // 済ませ、`has_validation` には分割後の検証データの有無が渡る。よって次の 7)・8) は
+        // 分割による検証データにも明示の validation と同じく適用される。
         // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
         if has_validation && !plan.eval_chain_is_buildable() {
             return Err(unsup(format!(
@@ -4217,7 +4218,6 @@ impl Sequential {
                 &compiled,
                 callbacks,
                 validation.is_some(),
-                split_at.is_some(),
                 !metrics.is_empty(),
             ) {
                 Ok(plan) => Some((device, plan)),

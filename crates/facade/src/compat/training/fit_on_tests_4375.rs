@@ -228,9 +228,6 @@ fn rejection_cases() -> Vec<Case> {
         SwaCallback::new(1, 0.05, 1, SwaAnneal::Linear).unwrap(),
     )];
     v.push(c);
-    let mut c = case("validation_split", mse(mlp()), "validation_split");
-    c.config = FitConfig::new(2, 3).validation_split(0.25);
-    v.push(c);
     v
 }
 
