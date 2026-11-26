@@ -9,7 +9,7 @@
 //! 層ループ、末尾 Sigmoid／Tanh は `build_device_chain_steps` が拒否する）。ここでは leaves と明示した `Activation` 列（末尾が非 `None`）から `ChainStep` を直接組む
 //! （`fit_on` の層判別・結線は #4375／#4376 の担当）。
 //!
-//! # 判定（決定記録 §10・§13 判断 2）
+//! # 判定（決定記録 §13 判断 2・§17 の #4373）
 //! - CPU（CI で実行）: step ごとの loss と全パラメータの bit 一致（NaN のみクラス一致）。
 //! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
@@ -17,7 +17,7 @@
 //! - Metal（`#[ignore]`・実機）: 末尾 ReLU は Tape 参照と突き合わせる（未実測）。末尾 Sigmoid／Tanh は
 //!   活性化部品が未実装のため、書き込み前の `Unsupported` とパラメータ不変だけを検証する。
 //!
-//! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4373）。
+//! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §17 の #4373 の節。
 
 use super::*;
 use fandhe_ai_autodiff::nn::loss::Reduction;
@@ -382,7 +382,7 @@ fn final_activation_rejection_precedes_y_shape_mismatch() {
 mod cuda {
     use super::*;
 
-    /// bit 不一致が実測で出た構成の判定（RTX 3060・sm_86。決定記録 §10 の #4373 記録）。未実測の構成は
+    /// bit 不一致が実測で出た構成の判定（RTX 3060・sm_86。決定記録 §17 の #4373 の節）。未実測の構成は
     /// `Cmp::BitExact` を既定とし、実機で不一致を記録した構成だけ複合判定へ切り替える。Sigmoid は Tape 側が
     /// ホストの `eval::sigmoid` で最終桁が異なる。CE は #4364・#4371 で同一デバイス Tape との bit 一致が
     /// 成立しなかった実測と同じ傾向（MSE は ReLU・Tanh とも bit 一致）。

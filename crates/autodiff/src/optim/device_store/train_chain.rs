@@ -4685,6 +4685,74 @@ mod tests {
         }
     }
 
+    /// optimizer 選択の事前検証入口 `validate_train_step_device_chain_with_optimizer` も末尾活性化を許す
+    /// （実行入口と同じ steps で成功する。事前検証側だけ許可が戻ると、実行可能な構成を `Unsupported` で
+    /// 拒否してしまうため固定する）。部品が未対応の構成は事前検証を通り、実行入口が書き込み前に
+    /// `Unsupported` で失敗する（store・dW・更新は不変）。
+    #[test]
+    fn optimizer_validate_entry_accepts_final_activation_and_execute_fails_before_write() {
+        use super::super::train_chain_optim::{
+            train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
+        };
+        for opt in [ResidentChainOptimizer::Sgd(cfg(0.0)), adam_cfg(1e-2, 0.0)] {
+            for acts in [FINAL_RELU, FINAL_SIGMOID, ALL_ACT] {
+                let (tape, store, _c) = setup(Fault::None);
+                let (x, y) = io(&tape, &store);
+                let leaves = store.snapshot_resident_params(&tape).unwrap();
+                let steps: Vec<ChainStep<'_, '_>> = acts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                    .collect();
+                validate_train_step_device_chain_with_optimizer(
+                    &store,
+                    &tape,
+                    &x,
+                    &y,
+                    &steps,
+                    &opt,
+                    ResidentChainLoss::Mse,
+                )
+                .unwrap();
+            }
+            // 部品未対応: 同じ steps で事前検証は成功し、実行は書き込み前に失敗する。
+            let (tape, mut store, c) = setup(Fault::ActBwdUnsupported);
+            let (x, y) = io(&tape, &store);
+            let leaves = store.snapshot_resident_params(&tape).unwrap();
+            let steps: Vec<ChainStep<'_, '_>> = FINAL_SIGMOID
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                .collect();
+            validate_train_step_device_chain_with_optimizer(
+                &store,
+                &tape,
+                &x,
+                &y,
+                &steps,
+                &opt,
+                ResidentChainLoss::Mse,
+            )
+            .unwrap();
+            let err = train_step_device_chain_with_optimizer(
+                &mut store,
+                &tape,
+                &x,
+                &y,
+                &steps,
+                &opt,
+                ResidentChainLoss::Mse,
+            )
+            .unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+            assert_eq!(count(&c.dw), 0);
+            assert_eq!(count(&c.sgd), 0);
+            assert_eq!(count(&c.adam), 0);
+        }
+    }
+
     /// 末尾が活性化のチェーンは capture を試さない（capture 本体は dPred にマスクを掛けないため、
     /// 再生すると誤った勾配になる）。対照として、末尾 `None` の同構成は従来どおり試す。
     #[test]
