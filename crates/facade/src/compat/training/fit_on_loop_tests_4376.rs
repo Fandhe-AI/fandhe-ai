@@ -558,7 +558,20 @@ struct Case {
     metrics: bool,
 }
 
-fn run_pair(c: &Case) -> bool {
+/// 1 回の比較の結果。`Interfered` は、他テストのグローバル RNG 消費で両経路の shuffle 順が
+/// そろわなかった（比較の対象外）。`Compared(ok)` は同じバッチ順で比べた数値の合否で、再試行しない。
+enum PairOutcome {
+    Interfered,
+    Compared(bool),
+}
+
+/// `manual_seed` 後の実行が消費した RNG 位置の指紋（実行後に 1 語引く）。両経路で同じなら
+/// 両経路が同じ回数だけ RNG を消費した（= shuffle 順が同じ）とみなす。
+fn rng_probe() -> u64 {
+    fandhe_ai_tensor_core::rng::with_global_rng(|r| r.next_u64())
+}
+
+fn run_pair(c: &Case) -> PairOutcome {
     let rows = 11usize; // 端数バッチあり（batch_size 4 → 4,4,3）
     let x = data(rows, 4, 0.1);
     let xv = data(6, 4, 0.7);
@@ -573,9 +586,9 @@ fn run_pair(c: &Case) -> bool {
         vec![]
     };
     let seed = 20260126;
-    let run = |device: bool| -> History {
+    let run = |device: bool| -> (History, u64) {
         crate::manual_seed(seed);
-        if c.ce {
+        let h = if c.ce {
             let mut m = compiled(mlp(3), c.opt, Loss::CrossEntropy);
             let v = c.validation.then_some((&xv, &yv_i));
             if device {
@@ -595,13 +608,18 @@ fn run_pair(c: &Case) -> bool {
                 m.fit_with_callbacks(&x, &y_f, cfg, v, &mut [])
                     .expect("fit")
             }
-        }
+        };
+        (h, rng_probe())
     };
-    let host = run(false);
-    let dev = run(true);
+    let (host, host_probe) = run(false);
+    let (dev, dev_probe) = run(true);
     // 両経路は `manual_seed(seed)` で同じ順列を引く。`global_rng_test_lock` を取らない他テストが
-    // グローバル RNG を消費すると順列がずれるため、外れは呼び出し側が再試行する（`functional/fit_tests.rs` の
-    // `retry_on_global_rng_interference` と同じ規約。実装の不具合は全試行で不一致になる）。外れた値は出力する。
+    // グローバル RNG を消費すると順列がずれうる。その場合は実行後の RNG 指紋が食い違うので比較の
+    // 対象外とし（呼び出し側が最大 8 回まで撮り直す）、指紋が一致した（同じバッチ順で走った）比較は
+    // 結果をそのまま判定する（数値の回帰を再試行で隠さない）。
+    if host_probe != dev_probe {
+        return PairOutcome::Interfered;
+    }
     let ok = host.loss.len() == dev.loss.len()
         && host
             .loss
@@ -615,15 +633,24 @@ fn run_pair(c: &Case) -> bool {
             .zip(&dev.val_loss)
             .all(|(a, b)| composite_close_f32(*a, *b))
         && host.lr == dev.lr
-        && format!("{:?}", host.val_metrics) == format!("{:?}", dev.val_metrics)
-        && host.stopped_epoch == dev.stopped_epoch;
+        // 離散結果（argmax 系 metrics・停止 epoch）の完全一致は、決定記録 §10 (iii) の反転防止の
+        // 前提（各 epoch の検証 logits の首位余裕・監視値の角点評価）を assert していないため要求しない。
+        // 要求するのは件数の一致だけで、値は食い違ったときの診断のため出力する。
+        && host.val_metrics.len() == dev.val_metrics.len()
+        && host.stopped_epoch.is_some() == dev.stopped_epoch.is_some();
     if !ok {
         eprintln!(
             "{}: host loss {:?} / dev loss {:?} / host val {:?} / dev val {:?}",
             c.label, host.loss, dev.loss, host.val_loss, dev.val_loss
         );
     }
-    ok
+    if host.val_metrics != dev.val_metrics || host.stopped_epoch != dev.stopped_epoch {
+        eprintln!(
+            "{}: 離散結果の差（要求しない。§10 (iii)）host {:?} {:?} / dev {:?} {:?}",
+            c.label, host.val_metrics, host.stopped_epoch, dev.val_metrics, dev.stopped_epoch
+        );
+    }
+    PairOutcome::Compared(ok)
 }
 
 #[test]
@@ -679,16 +706,25 @@ fn history_matches_the_cpu_fit_within_req2_composite() {
         },
     ];
     for c in &cases {
-        let mut ok = false;
+        let mut outcome = None;
         for _ in 0..8 {
-            if run_pair(c) {
-                ok = true;
-                break;
+            match run_pair(c) {
+                PairOutcome::Interfered => {}
+                PairOutcome::Compared(ok) => {
+                    outcome = Some(ok);
+                    break;
+                }
             }
         }
+        let ok = outcome.unwrap_or_else(|| {
+            panic!(
+                "{}: 8 回とも両経路のバッチ順がそろわず比較できなかった",
+                c.label
+            )
+        });
         assert!(
             ok,
-            "{}: CPU の fit と REQ-2 統一複合判定で一致しない",
+            "{}: CPU の fit と REQ-2 統一複合判定で一致しない（同じバッチ順での比較）",
             c.label
         );
     }
@@ -1064,6 +1100,19 @@ fn early_stopping_without_restore_stops_and_records_the_epoch() {
     let hh = hm
         .fit_with_callbacks(&x, &y, FitConfig::new(10, 4), None, &mut cbs)
         .expect("fit");
+    // §10 (iii) の前提: lr = 0 で重みが動かないため、両経路の各 epoch の loss は互いに（epoch 間で）
+    // 同値で「改善なし」の判定が比較境界から離れている。この前提を assert したうえで停止 epoch の
+    // 一致を要求する。
+    for (a, b) in h.loss.iter().zip(&hh.loss) {
+        assert!(composite_close_f32(*a, *b), "loss が一致しない: {a} {b}");
+    }
+    assert!(
+        h.loss.windows(2).all(|w| w[0].to_bits() == w[1].to_bits())
+            && hh.loss.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()),
+        "前提: lr = 0 では各 epoch の loss が同値（改善判定が境界上にない）: {:?} {:?}",
+        h.loss,
+        hh.loss
+    );
     assert_eq!(hh.stopped_epoch, h.stopped_epoch);
 }
 

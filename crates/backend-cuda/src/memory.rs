@@ -1433,34 +1433,70 @@ impl CudaMemory {
         buffers: &[&DeviceBuffer<f32>],
     ) -> Result<Vec<Tensor<f32>>, CudaError> {
         let mut hosts: Vec<Vec<f32>> = Vec::with_capacity(buffers.len());
+        // 非同期 D2H を 1 件でも発行したか。発行後は、成功・失敗のどの経路でも完了同期を
+        // 通すまで宛先 `Vec` を解放してはならない（解放済みメモリへ DMA が書く UAF を防ぐ）。
+        let mut issued = false;
+        let mut issue_result: Result<(), CudaError> = Ok(());
         for buffer in buffers {
-            let handle = buffer
-                .downcast_handle::<CudaBufferHandle>()
-                .ok_or_else(|| CudaError::InvalidShape {
+            let Some(handle) = buffer.downcast_handle::<CudaBufferHandle>() else {
+                issue_result = Err(CudaError::InvalidShape {
                     detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
-                })?;
+                });
+                break;
+            };
             match &handle.storage {
                 Some(CudaStorage::Device(slice)) => {
                     let mut host = pretouched_host_vec::<f32>(slice.len());
-                    self.stream.memcpy_dtoh(slice, &mut host)?;
+                    // 発行に失敗しても先行コピーは in-flight のため、`host` を push してから抜ける
+                    // 必要はない（この `host` へは発行されていない）が、`issued` は先行分で立つ。
+                    if let Err(err) = self.stream.memcpy_dtoh(slice, &mut host) {
+                        // 失敗した呼び出しがドライバへ宛先を渡した可能性を排除できないため、
+                        // 発行済み扱いにして `host` も同期後まで保持する。
+                        issued = true;
+                        hosts.push(host);
+                        issue_result = Err(err.into());
+                        break;
+                    }
+                    issued = true;
                     hosts.push(host);
                 }
                 // 空バッファ・managed 配置は同期後に確定する（下）。
                 _ => hosts.push(Vec::new()),
             }
         }
-        self.stream.synchronize()?;
-        crate::gemm::diag_count_stream_sync();
+        if issued {
+            let sync_result = self.stream.synchronize();
+            if let Err(err) = sync_result {
+                // 完了を確認できないため DMA が宛先へ書き込み中でありうる。解放せず意図的に
+                // リークして宛先の生存を保証する（誤った解放による UAF より安全側）。
+                std::mem::forget(hosts);
+                return Err(err.into());
+            }
+            crate::gemm::diag_count_stream_sync();
+        }
+        issue_result?;
+        if !issued {
+            // D2H を 1 件も発行していない（全て空・managed）場合も managed の同期は従来どおり必要。
+            self.stream.synchronize()?;
+            crate::gemm::diag_count_stream_sync();
+        }
         for (buffer, host) in buffers.iter().zip(hosts.iter_mut()) {
             let handle = buffer
                 .downcast_handle::<CudaBufferHandle>()
                 .ok_or_else(|| CudaError::InvalidShape {
                     detail: "buffer handle is not a CudaBufferHandle (device mismatch)".to_string(),
                 })?;
-            if let Some(CudaStorage::Managed(unified)) = &handle.storage {
-                *host = unified.as_slice()?.to_vec();
+            match &handle.storage {
+                Some(CudaStorage::Managed(unified)) => {
+                    *host = unified.as_slice()?.to_vec();
+                }
+                // D2H を実際に発行したデバイス配置だけを計上する（逐次 `download` と同じ。
+                // 空・managed は `readback` を経由しないため数えない）。
+                Some(CudaStorage::Device(_)) => {
+                    crate::gemm::diag_count_readback(host.len() * size_of::<f32>());
+                }
+                None => {}
             }
-            crate::gemm::diag_count_readback(host.len() * size_of::<f32>());
         }
         hosts
             .into_iter()
@@ -1779,6 +1815,10 @@ impl MemoryOps for CudaMemory {
             if buffer.device() != Device::Cuda(self.ordinal) {
                 return Err(BackendError::DeviceMismatch);
             }
+        }
+        // 空入力はドライバ境界（世代検査・同期）へ入らず即座に返す（`MemoryOps::download_many` の契約）。
+        if buffers.is_empty() {
+            return Ok(Vec::new());
         }
         let generations: Vec<u64> = buffers.iter().map(|b| b.generation()).collect();
         self.with_sync_point_call(&generations, "download_many", map_cuda_error, || {

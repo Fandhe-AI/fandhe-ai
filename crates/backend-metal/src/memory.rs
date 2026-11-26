@@ -372,16 +372,20 @@ impl MetalMemory {
     // 読み出しは `MetalBuffer::read_to_vec` 経由のため、宛先 `Vec` の作り方は
     // readback 宛先ポリシー（`crate::readback_policy`。イシュー #2112。既定 OFF）の対象になる。
     fn download_inner(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, MetalError> {
+        // ホスト実体化の同期点（イシュー #1017）: `read_to_vec` の前に
+        // `context.rs::MetalContext::synchronize` を挟み、コマンドバッファ
+        // 共有バッチに積まれた dispatch の GPU 完了を待つ。
+        self.context.synchronize()?;
+        self.read_synchronized(buffer)
+    }
+
+    /// 同期済みを前提にバッファを読む（`download_inner` の同期後半。イシュー #4376）。
+    /// `download_many` が同期を 1 回にまとめるため、本関数自体は `synchronize` を呼ばない
+    /// （共有コンテキストへ別処理が投入されても各読み出しがそれを待たない）。
+    fn read_synchronized(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, MetalError> {
         let handle = buffer
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(MetalError::DeviceUnavailable)?;
-        // ホスト実体化の同期点（イシュー #1017）: `read_to_vec` の前に
-        // `context.rs::MetalContext::synchronize` を挟み、コマンドバッファ
-        // 共有バッチに積まれた dispatch（`sgd.rs::MetalSgd::run` 等）の
-        // GPU 完了を待つ。UMA（`StorageModeShared`）は物理メモリ共有のみを
-        // 保証し、GPU 実行完了前に `contents()` を読む未定義動作を防ぐ
-        // ためには本呼び出しが必須（モジュール冒頭コメント参照）。
-        self.context.synchronize()?;
         let data = match &handle.buffer {
             // 空バッファは実転送が無いため診断カウンタ（`host_downloads`）へ計上しない。
             None => Vec::new(),
@@ -444,10 +448,10 @@ impl MemoryOps for MetalMemory {
             }
         }
         self.context.synchronize().map_err(map_metal_error)?;
-        // 同期済みのため、以降の `download_inner` 内の `synchronize` は待つバッチを持たない。
+        // 同期は上の 1 回だけ。以降は同期なしの `read_synchronized` で読む。
         buffers
             .iter()
-            .map(|b| self.download_inner(b).map_err(map_metal_error))
+            .map(|b| self.read_synchronized(b).map_err(map_metal_error))
             .collect()
     }
 
