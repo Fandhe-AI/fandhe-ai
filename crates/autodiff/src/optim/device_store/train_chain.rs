@@ -1413,8 +1413,10 @@ impl DeviceParamStore {
                 ));
             }
             prev_n = Some(n);
-            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）。最終層は
-            // `None` に加えて同じ活性化を許す（#4373。位置を問わず述語は 1 か所）。
+            // 中間層は活性化必須（`None` の中間 Linear は dW が Metal で `Unsupported`）で、許す種別は
+            // `chain_act_supported`（Relu・Sigmoid・Tanh・Gelu）。最終層は `None` に加えて同じ 4 種別を許す
+            // （#4373・#4372。位置を問わず述語は 1 か所。活性化フック `activation_*_device_tracked` が
+            // 受け付けるのは Sigmoid・Tanh・Gelu だけで、Relu はフックを通さず Linear の活性化融合と ReLU マスク部品で処理する）。
             // 末尾活性化を許さない入口（公開の事前検証）は、末尾の非 `None` をここ（従来と同じ検査位置）で
             // `Unsupported` にする。
             let act_ok = if i == last {
@@ -1424,7 +1426,7 @@ impl DeviceParamStore {
             };
             if !act_ok {
                 let final_rule = if allow_final_activation {
-                    "None, Relu, Sigmoid or Tanh"
+                    "None, Relu, Sigmoid, Tanh or Gelu"
                 } else {
                     "None"
                 };

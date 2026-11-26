@@ -526,7 +526,11 @@ mod cuda {
         }
     }
 
-    /// 末尾 GELU（`src` = `pre[last]`）。GELU は CUDA で MSE が bit 一致・CE が複合判定の傾向（#4372）。
+    /// 末尾 GELU（`src` = `pre[last]`）。判定は構成ごとに実測で選ぶ（RTX 3060・sm_86。GB10 は未実測。
+    /// 決定記録 §10 の #4372「末尾 GELU の CUDA 実測」）:
+    /// - MSE（`[Relu, Gelu]`・`[Gelu, Gelu]`）: bit 一致（0/4172）のため `Cmp::BitExact`。
+    /// - CE `[Relu, Gelu]`: bit 不一致 29/4172（最大絶対差 1.49e-8）、CE `[Gelu, Gelu]`: 42/4172（同 2.38e-7）。
+    ///   いずれも統一複合判定に合格するため、この 2 構成だけ `Cmp::BitOrComposite`（判定式・定数は不変）。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
     fn cuda_final_gelu_matches_tape_path() {

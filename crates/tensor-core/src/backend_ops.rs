@@ -4548,6 +4548,9 @@ pub trait BackendOps {
     /// # 契約
     /// - 対応種別は [`Activation::Sigmoid`]・[`Activation::Tanh`]・[`Activation::Gelu`]（イシュー #4372）のみ。`None`・`Relu`・未知の
     ///   variant は `Unsupported`（ホストや恒等写像へ黙って落とさない。A08）。
+    ///   フックが受け付ける種別と、チェーンが各層位置で許す種別は別: チェーンは中間層・末尾とも
+    ///   Relu・Sigmoid・Tanh・Gelu を許し（末尾はさらに `None`）、このフックには Sigmoid・Tanh・Gelu の層だけを渡す
+    ///   （Relu は Linear の活性化融合と ReLU マスク部品で処理しフックを呼ばない）。末尾の Gelu も中間層と同じく呼ぶ。
     /// - `src` は forward の前活性値 `pre`（行優先の連続とみなす）。戻り値は同 shape の新規バッファ。
     /// - Sigmoid は符号分岐形（`eval::sigmoid_scalar` と同式）、Tanh は `tanh`、Gelu は誤差関数版
     ///   （`ScalarUnaryOp::Gelu` と同式）。
