@@ -12,7 +12,7 @@
 |---|---|
 | 推奨形 | **案 B**（専用入口 `Sequential::fit_on`／`fit_on_with_callbacks` の追加。§4） |
 | 変更の種類 | **追加のみ**。既存 `fit` 系 6 系統・`FitConfig`・`train_step_resident` のシグネチャと挙動は不変 |
-| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376・callbacks／検証の評価経路は #4377 で実装済み・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
+| 公開状態 | **承認済み・入口を追加済み（#4375）・学習ループは #4376・callbacks／検証の評価経路は #4377・比較テストは #4378 で実装済み・未リリース**（2026-11-23 承認。§13・§17。実装は #4374 配下の #4375〜#4378） |
 | 未対応構成 | **静的に判定できる未対応**（層・損失・optimizer・組合せ）は store を作る前に型付きエラー（`Unsupported`）で拒否し、CPU へ暗黙にフォールバックしない（§6）。データを見て初めて決まる未対応（E5。`CrossEntropy` の target 符号化案を採る場合のみ）は既存のクラス範囲検証の後の別段で返す。x・重みの H2D はそれより前に済んでいてよく、E5 が止めるのは判定対象バッチの y の H2D とそれ以降である（§4 E5） |
 | `unsafe`・依存 | 追加なし |
 | REQ-12 | 入口が受けるのは `Device` 識別子だけ（3 案とも同じ）。詳細は §11 |
@@ -706,3 +706,16 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **eval チェーンの活性化**: `predict_device_chain_core` の `Loss` 末尾（`evaluate_device_chain_loss` 専用）に限り、Sigmoid・Tanh・GELU の層を学習チェーンと同じ 2 段（`linear_forward_device_tracked(.., None)` → `activation_forward_device_tracked`）にした。公開の `predict_device_chain*`（Logits 末尾）は従来どおり `Unsupported` で挙動不変。該当層があるときは scratch 再利用・消費済み出力の早期解放を使わず、前活性値と中間出力を最終の download と失敗トークンの再検査まで保持する。
 - **未検証**: CUDA 実機での eval 2 段経路（`activation_forward_device_tracked`）は未検証（CI は CPU で代替。実機 parity は #4378・#4392）。Metal は E1 で拒否するため対象外。
 - **テスト**: (T1) 保存重み（メモリ内・ファイル）が学習後の重みと bit 一致し `load_state_dict` で復元できる（`predict` も一致）、(T2) restore 後の重みが最良 epoch と一致し optimizer 状態・学習率は最終 epoch のまま、(T3) CPU の `fit` と best_epoch・stopped_epoch・保存重み・学習率列が一致（改善判定が閾値近傍にない前提を assert。ModelCheckpoint の 2 回続けた呼び出しを含む）、(T4) 取得・保存の失敗で `Err`・最良値の非確定・E2・失敗した試行の計数、(T5) D2H・待ちの等式と §12 の上限（1 回の取得は `[total_numel]` 1 本・待ち 1。重みを要さない callback は転送 0）、(T7) Sigmoid・Tanh・GELU を含む検証が CPU の `fit` と REQ-2 判定で一致。tolerance・baseline は変えていない。
+
+### #4378 の実装結果（規範ではない）
+
+- **場所**: `crates/facade/src/compat/training/fit_on_parity_tests_4378.rs`。同一デバイスの Tape 参照（§10 (ii)(a)）と CPU の `fit`（REQ-2）の 2 通りで比べる。量ごとに `FIT_ON_PARITY case=.. device=.. quantity=.. judge=.. verdict=..` の 1 行を出力する（実機実測 #4392・#4394・#4395 の集計用。`undetermined` は pass として扱わない）。
+- **Tape 参照**: 公開の Tape API（`init_device_param_store`・`forward_resident`・損失・`backward_device_param_store`・`step_device_param_store*`）だけで組み、テスト内に閉じる（実行時の経路にはしない）。各 epoch 開始時の学習率をその epoch の全 step へ渡す。バッチ列は両経路で bit 列を突き合わせ、ずれたら最大 8 回撮り直す。
+- **検証の参照**: 学習 store は読み取り専用のまま、epoch 末に D2H で重みを取り、評価用モデル・別 store で `forward_resident` → 損失を求める（`forward_from_flat_leaves` は private、`predict_resident` はデバイスチェーンを優先して独立した参照にならないため）。
+- **構成**: MSE×SGD／Adam、CE×SGD／AdamW／Adam、ReLU・Tanh・Sigmoid・GELU、端数バッチ・shuffle・`drop_last`・`val_loss`・Accuracy・`StepLr`・`ModelCheckpoint`（メモリ内とファイル）。形状は小さくし（入力 4・隠れ 6・学習 11 行・バッチ 4）、Tensor Core・split-K の対象外に置く。baseline 方式は使わない。
+- **判定**: CPU は全量 bit 一致（実測で全構成 `bit_mismatch=0`）。CUDA・Metal は表の方針で、CE・Sigmoid は同一デバイスの Tape 参照と REQ-2、CE×Adam／AdamW は決定 11 に従い loss・val_loss だけ REQ-2 で合否、パラメータ・`predict`・保存重みは観測。未記録の構成は bit 一致を要求する。tolerance・判定式・baseline は変えていない。
+- **`fit_on(Device::Cpu)` と `fit` の bit 一致**: 保証しない（デバイス常駐 SGD は `f32::mul_add`、bias 勾配の縮約は f64 と f32 で異なる）。CPU 比較は REQ-2 で行う（CPU では実測すべて bit 一致だったが契約にはしない）。
+- **持ち越し**: 判定は §10 に統一。停止・保存 epoch が CPU と分かれた入力は保存重みの一致を要求せず記録だけ。短い学習の `val_loss` が REQ-2 不合格なら失敗にする。長い学習（30 epoch）は観測だけ。
+- **実機は未実測**: CUDA・Metal の `#[ignore]` テストは本 issue では実機で回していない（CUDA 非搭載ホストでは `verdict=undetermined reason=device-unavailable` を出して戻る）。`Device::Metal` は macOS 限定の variant のため Metal のテストは `cfg(target_os = "macos")`。実測は #4392・#4394・#4395。
+- **要所有者判断**: CE×Adam／AdamW の最終パラメータ・`predict`・保存重みを fit 単位の実機比較で合否に入れるか（現状は観測）。
+- **対象外**: EarlyStopping・`LrSchedule::plateau` の参照側での独立な判断（#4376・#4377 の CPU 比較が担う）、argmax 系の検証 logits 前提検査（数値が bit 一致する CPU では不要。実機の観測は #4392）。
