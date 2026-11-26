@@ -3683,7 +3683,8 @@ impl Sequential {
         // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
         if has_validation && !self.predict_chain_layout_is_buildable() {
             return Err(unsup(format!(
-                "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの                  構成では GPU で評価できない。#4377 で拡張予定）"
+                "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの\
+                構成では GPU で評価できない。#4377 で拡張予定）"
             )));
         }
         Ok(plan)
