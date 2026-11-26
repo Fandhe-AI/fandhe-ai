@@ -27759,8 +27759,21 @@ fn predict_batch_input_violations(src: &str) -> Vec<String> {
 /// （`pub(crate)` 等は含めない）を昇順で返す。
 fn pb_pub_fn_names_in_inherent_impls(tokens: &[String], type_name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for i in pb_find_seq(tokens, &["impl", type_name, "{"]) {
-        let open = i + 2;
+    // `impl T {` に加え、型を修飾パスで書いた `impl crate::compat::T {` も対象にする
+    // （`::` は ":" ":" の 2 トークン。ジェネリクス・trait impl は従来どおり対象外）。
+    for i in pb_find_seq(tokens, &["impl"]) {
+        let mut p = i + 1;
+        while tokens.get(p + 1).map(String::as_str) == Some(":")
+            && tokens.get(p + 2).map(String::as_str) == Some(":")
+        {
+            p += 3;
+        }
+        if tokens.get(p).map(String::as_str) != Some(type_name)
+            || tokens.get(p + 1).map(String::as_str) != Some("{")
+        {
+            continue;
+        }
+        let open = p + 1;
         let Some(close) = matching_close(tokens, open, "{", "}") else {
             continue;
         };
@@ -55020,6 +55033,10 @@ fn facade_fit_on_surface_detects_each_category() {
     assert!(check_fit_on_surface(&m).is_err());
     // 3 本目の `fit_on_*` の追加。
     let m = format!("{src}\nimpl Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
+    assert!(check_fit_on_surface(&m).is_err());
+    // 型を修飾パスで書いた inherent impl 経由の 3 本目も検出する（P2 指摘の是正）。
+    let m =
+        format!("{src}\nimpl crate::compat::Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
     assert!(check_fit_on_surface(&m).is_err());
     // 内部型の混入（署名に `DeviceParamStore`）。
     let m = src.replacen(

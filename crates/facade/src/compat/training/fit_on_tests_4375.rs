@@ -590,10 +590,25 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let mut m = compiled(mlp(), sgd(), Loss::Mse);
-    let w0 = bits(&m);
     let path = tmp_csv("stub", 9999);
     std::fs::write(&path, "keep,me\n1,2\n").expect("既存ログ");
-    let mut cbs = vec![Callback::CsvLogger(CsvLogger::new(&path))];
+    // 事前の学習で best_value を持たせた EarlyStopping（reset_for_fit が呼ばれれば値が変わる）。
+    let mut cbs = vec![
+        Callback::EarlyStopping(EarlyStopping::new(3).monitor(Monitor::Loss)),
+        Callback::CsvLogger(CsvLogger::new(&path)),
+    ];
+    let mut warm = vec![Callback::EarlyStopping(
+        EarlyStopping::new(3).monitor(Monitor::Loss),
+    )];
+    m.fit_with_callbacks(&x, &y, FitConfig::new(1, 3), None, &mut warm)
+        .expect("事前学習");
+    cbs[0] = warm.remove(0);
+    let best_before = match &cbs[0] {
+        Callback::EarlyStopping(es) => es.best_value(),
+        _ => unreachable!(),
+    };
+    assert!(best_before.is_some(), "事前学習で best_value が付かない");
+    let w0 = bits(&m);
     let msg = unsupported_msg(m.fit_on_with_callbacks(
         Device::Cpu,
         &x,
@@ -607,6 +622,14 @@ fn stub_body_stops_before_begin_fit_and_keeps_existing_log_and_early_stopping() 
     let kept = std::fs::read_to_string(&path).expect("既存ログ");
     let _ = std::fs::remove_file(&path);
     assert_eq!(kept, "keep,me\n1,2\n", "既存ログが上書きされた");
+    let best_after = match &cbs[0] {
+        Callback::EarlyStopping(es) => es.best_value(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        best_before, best_after,
+        "E1 通過後の暫定 Unsupported で EarlyStopping がリセットされた"
+    );
     assert_eq!(bits(&m), w0);
 }
 
