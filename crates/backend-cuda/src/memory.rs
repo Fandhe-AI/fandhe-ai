@@ -1501,9 +1501,9 @@ impl CudaMemory {
         for (buffer, staging) in buffers.iter().zip(stagings) {
             let data = match staging {
                 Some(staging) => {
-                    // ストリーム同期の成功後なので、`as_slice` の `event.synchronize()`（バッファごとの
-                    // ホスト待ち）を通さず複製する（待ちは `stream.synchronize()` の 1 回だけ。§12）。
-                    let data = staging.copy_out_after_stream_sync(&self.stream);
+                    // ストリーム同期の成功後なので staging の event は完了済みで、複製の `event.synchronize()` は
+                    // 待ちを生まない（実待ちは `stream.synchronize()` の 1 回だけ。§12）。失敗は `CudaError`。
+                    let data = staging.copy_out_after_stream_sync()?;
                     // 配置（Device・Managed）によらず、実際に発行した D2H（`memcpy_dtoh`）を計上する。
                     crate::gemm::diag_count_readback(data.len() * size_of::<f32>());
                     pool.put(key, generation, data.len(), staging);

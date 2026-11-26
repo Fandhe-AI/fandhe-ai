@@ -4832,7 +4832,7 @@ pub trait BackendOps {
     /// ホストへ転送せずに取り出すための部品で、出力の各要素は **クラス添字を `f32` で表した値**
     /// （`0..C`。`C <= `[`ARGMAX_ROWS_MAX_CLASSES`]`（2^24）のときだけ `f32` が整数を損失なく表すため、
     /// 超えるときは書き込み・encode の前に [`BackendError::InvalidArgument`]）。ホストは
-    /// [`Self::cross_entropy_loss_device_tracked`] の loss と同じ `download_many` で `[m]` だけを読み、
+    /// [`Self::cross_entropy_loss_device_tracked`] の loss と同じ `download_many` で `\[m\]` だけを読み、
     /// 整数へ戻す。
     ///
     /// # 走査契約

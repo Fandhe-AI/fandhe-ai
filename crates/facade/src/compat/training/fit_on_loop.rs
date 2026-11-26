@@ -21,14 +21,15 @@
 //!   `state_dict()` と同じ。Adam 系の状態は呼び出し開始時に `import_adam_state` で取り込み、持ち越す
 //! - **学習率**: その epoch 開始時の値を、その epoch のすべての更新へ渡す（`History.lr` と同じ値）
 //! - **転送（§12）**: 学習 1 step は H2D 2・D2H 1・待ち 1（x・y の upload と loss の読み出し）。
-//!   検証 1 バッチは H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラーのみ）、metrics ありで 2
-//!   （loss と logits。1 回の `download_many` にまとめるため待ちは 1）
+//!   検証 1 バッチは H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラー `[]` のみ）、metrics ありで 2
+//!   （loss スカラーと、デバイス行 argmax の予測クラス `[N]`。1 回の `download_many` にまとめるため待ちは 1）
 //! - **検証の損失・metrics**: 検証の forward と損失（mean）はデバイス上で行い（`evaluate_device_chain_loss`。
-//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーだけを読み出す。logits 全体は metrics が
-//!   あるときだけ同じ `download_many` で取り出し、`Var::argmax`（非微分の読み取り演算）で
-//!   `run_evaluate_with_metrics` と同じタイブレークの予測クラスを求める。metrics の方式は決定記録 §12 の
-//!   (a2)（loss と予測クラスの別取得。m = 2）。クラス添字・カウントは `u64`/`i32` のままホストが持つため
-//!   f32 の丸めを通さない
+//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーを読み出す。metrics があるときは
+//!   logits `[N, C]` をホストへ転送せず、`argmax_rows_device_tracked`（`BackendOps::argmax` の
+//!   `dim = Some(1)` と同じタイブレーク）で予測クラス `[N]`（`f32` の添字）をデバイス上で求め、loss と同じ
+//!   `download_many` で取る（転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)
+//!   （loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
+//!   混同行列のカウントは `u64` のままホストが持つため f32 の丸めを通さない
 //! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`restore_best_weights = false` の
 //!   `EarlyStopping` は `run_fit` と同じ順・同じ回数で処理する。重みのスナップショットを要する
 //!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` は #4377 の担当で、E1 が拒否する

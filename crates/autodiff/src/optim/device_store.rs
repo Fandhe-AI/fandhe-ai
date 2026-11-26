@@ -2442,7 +2442,25 @@ impl DeviceParamStore {
                     None => mem.download_many(&[&loss_buf])?,
                 }
                 .into_iter();
+                // 取得個数・形状の検査（決定記録 §12。`run_evaluate_with_metrics` と同じスカラー shape `[]`、
+                // クラスは `[m]`）。不一致の読み戻しは先頭要素だけ見て通さず型付きエラーにする。
+                let want_len = if want_classes { 2 } else { 1 };
+                if downloaded.len() != want_len {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "DeviceParamStore::eval_device_chain: download_many returned {} tensors \
+                         (expected {want_len})",
+                        downloaded.len()
+                    )));
+                }
                 let loss_host = downloaded.next().map(|t| t.contiguous());
+                if let Some(t) = loss_host.as_ref()
+                    && !t.shape().is_empty()
+                {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "DeviceParamStore::eval_device_chain: loss shape must be [] (got {:?})",
+                        t.shape()
+                    )));
+                }
                 let loss = loss_host
                     .as_ref()
                     .and_then(|t| t.as_slice())
@@ -2454,7 +2472,17 @@ impl DeviceParamStore {
                         )
                     })?;
                 let classes = match downloaded.next() {
-                    Some(t) => Some(classes_from_f32_indices(&t)?),
+                    Some(t) => {
+                        let m = current.shape().first().copied().unwrap_or(0);
+                        if t.shape() != [m] {
+                            return Err(BackendError::InvalidArgument(format!(
+                                "DeviceParamStore::eval_device_chain: class shape must be [{m}] \
+                                 (got {:?})",
+                                t.shape()
+                            )));
+                        }
+                        Some(classes_from_f32_indices(&t)?)
+                    }
                     None => None,
                 };
                 ChainOutcome::Loss { loss, classes }

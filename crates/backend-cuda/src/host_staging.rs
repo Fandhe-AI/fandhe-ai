@@ -183,35 +183,20 @@ impl HostStaging {
     }
 
     /// `stream.synchronize()` が**成功した後**に、転送済みの内容を `Vec` へ複製する（イシュー #4376・
-    /// PR #4470 レビュー指摘。`CudaMemory::download_many_inner` 専用）。[`Self::as_slice`] の `Pinned` 側は
-    /// 内部の `event.synchronize()`（ホスト側の待ち）をバッファごとに呼ぶため、`download_many` が
-    /// 「ホスト待ち 1 回」（決定記録 `docs/compat-gpu-fit-entry-decision.md` §12）を守れない。本関数は
-    /// cudarc の `HostSlice::stream_synced_slice`（`stream.wait(event)` の**ストリーム側**の待ちを積むだけで
-    /// ホストをブロックしない）でスライスを得るので、ホスト側の追加の同期（`event_syncs`・`stream_syncs`）を
-    /// 起こさない。ガードは複製後に drop し、event を stream へ再記録する（非同期。次回の再利用時の
-    /// `as_mut_slice`・`memcpy_dtoh` が従来どおり完了を待てる）。
+    /// PR #4470 レビュー指摘。`CudaMemory::download_many_inner` 専用）。
+    ///
+    /// 実装は [`Self::as_slice`] に委ねる（`unsafe` なし・`stream_synced_slice` を使わない）。呼び出し元契約により
+    /// この staging の event は `memcpy_dtoh` 直後の記録が `stream.synchronize()` の成功で**完了済み**なので、
+    /// `as_slice` 内部の `event.synchronize()` は待ちを生まない（完了済み event の照会）。ストリームへの
+    /// `wait`・event の再記録を一切しないため、(1) ドライバ失敗は `CudaError` で返り（`record_err` による
+    /// 握りつぶし・遅延もない）、(2) 返却後に pool が同サイズの別 staging を置換して drop しても、
+    /// `PinnedHostSlice::drop` の event 同期は完了済み event に対するもので待たない（決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §12 の待ち上限を超えない）。
     ///
     /// 呼び出し元の契約: この staging へ発行した `memcpy_dtoh` が、同じ `stream` の `synchronize()` の成功で
     /// すべて完了済みであること（未完了なら読み出しが DMA と競合する）。
-    pub(crate) fn copy_out_after_stream_sync(
-        &self,
-        stream: &cudarc::driver::CudaStream,
-    ) -> Vec<f32> {
-        match self {
-            HostStaging::Pinned(p) => {
-                // SAFETY: `stream_synced_slice` の要件は「得たスライスを `stream` 上の作業と整合させて使う」
-                // こと。本関数は (1) 呼び出し元契約により `stream` は同期済みで、この staging への DMA は
-                // すべて完了している、(2) スライスはホスト側の読み出し（`to_vec`）にだけ使い、デバイスへ
-                // 渡さない、(3) ガード `guard` は複製の後に drop され event を `stream` へ再記録する、を
-                // 満たす。新規の `unsafe` は本呼び出し 1 箇所。
-                let (slice, guard) = unsafe { p.stream_synced_slice(stream) };
-                let data = slice.to_vec();
-                drop(guard);
-                data
-            }
-            #[cfg(any(test, feature = "internal-diagnostics"))]
-            HostStaging::Pageable(v) => v.clone(),
-        }
+    pub(crate) fn copy_out_after_stream_sync(&self) -> Result<Vec<f32>, CudaError> {
+        Ok(self.as_slice()?.to_vec())
     }
 
     /// H2D pinned staging（イシュー #1585・下部「H2D 用ステージング」節）

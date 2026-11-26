@@ -3613,6 +3613,7 @@ impl Sequential {
         callbacks: &[Callback],
         has_validation: bool,
         has_split: bool,
+        has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
         let ctx = format!("Sequential::{method}");
         let bk = AutodiffError::Backend;
@@ -3730,6 +3731,22 @@ impl Sequential {
             return Err(unsup(format!(
                 "{ctx}: 検証データの評価経路は Linear と直後の ReLU だけに対応する（このモデルの\
                 構成では GPU で評価できない。#4377 で拡張予定）"
+            )));
+        }
+        // 8) 分類 metrics のクラス幅（決定記録 §4・§6）。検証でデバイス行 argmax を使うのは、検証データと
+        // metrics がともにあるときだけ。予測クラスは f32 の添字で表すため C <= 2^24 でなければならず、
+        // 最終 Linear の幅（ホストの形状メタデータ）から静的に判定できる。ログ初期化・store 作成・最初の
+        // epoch の更新より前に拒否する（検証の argmax で初めて落ちると、更新後のエラーになる）。
+        if has_validation
+            && has_metrics
+            && let Some(last) = plan.steps.last()
+            && last.out_features > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
+        {
+            return Err(unsup(format!(
+                "{ctx}: 分類 metrics はクラス数 C <= {}（予測クラスを f32 の添字で表すため）でなければ GPU の\
+                 学習ループでは未対応（最終層の幅 {}）",
+                fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES,
+                last.out_features
             )));
         }
         Ok(plan)
@@ -4193,6 +4210,7 @@ impl Sequential {
                 callbacks,
                 validation.is_some(),
                 split_at.is_some(),
+                !metrics.is_empty(),
             ) {
                 Ok(plan) => Some((device, plan)),
                 Err(e) => {

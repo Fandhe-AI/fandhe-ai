@@ -33,17 +33,15 @@ fn download_many_waits_once_and_matches_sequential_download() {
     let before = gemm_launch_diag_snapshot();
     let many = mem.download_many(&refs).expect("download_many");
     let d = gemm_launch_diag_snapshot().since(before);
-    // 待ちは明示のストリーム同期 1 回だけ（PR #4470 レビュー指摘）。pinned staging の `as_slice` が内部で
-    // 呼ぶ `event.synchronize()` を通さず copy-out するので、`event_syncs`（ホスト側の event 待ち）は 0 で、
-    // 両種の同期呼び出しの合算も 1 以下。バッファ数に比例して増えない。
+    // ホストが実際に待つのは明示のストリーム同期 1 回だけ。複製時の `event.synchronize()`（`event_syncs`）は
+    // 同期成功後の完了済み event の照会で、待ちではない。ストリームへの wait・再記録は行わない（PR #4470）。
     assert_eq!(
         d.stream_syncs, 1,
         "download_many は待ちを 1 回にまとめる: {d:?}"
     );
-    assert_eq!(d.event_syncs, 0, "event 同期を通さない: {d:?}");
     assert!(
-        d.stream_syncs + d.event_syncs <= 1,
-        "ストリーム同期とイベント同期の合算は 1 以下: {d:?}"
+        d.event_syncs <= bufs.len() as u64,
+        "event 照会は完了済みのバッファごとに高々 1 回: {d:?}"
     );
     assert_eq!(d.d2h_calls, 3, "D2H はバッファ数: {d:?}");
 
@@ -111,5 +109,36 @@ fn argmax_rows_matches_cpu_reference_and_downloads_only_m_elements() {
             "m={m}, c={c}"
         );
         assert!(!token.is_set());
+    }
+}
+
+/// 同サイズの 3 バッファ（パラメータ・Adam の m・v 相当）を繰り返し `download_many` しても、毎回待ちが
+/// ストリーム同期 1 回で、返却 pool が同サイズの staging を置換・破棄する経路を含めて待ちが増えないこと
+/// （PR #4470 レビュー指摘。決定記録 §12）。再記録をしないため破棄時の event 同期は完了済み event に対する
+/// 照会で、各回の `stream_syncs` が 1 のまま、結果が逐次 `download` と一致することを確かめる。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
+fn download_many_same_size_buffers_keep_single_wait_across_pool_replacement() {
+    let device = CudaDevice::new(0).expect("CUDA device 0 must be available");
+    let ops = CudaBackendOps::new(device.ordinal());
+    let mem = ops.memory_ops().expect("memory_ops");
+    let bufs: Vec<_> = (0..3)
+        .map(|k| {
+            let data: Vec<f32> = (0..256).map(|i| (i + 1000 * k) as f32).collect();
+            mem.upload(&Tensor::new(data, &[256]).expect("tensor"))
+                .expect("upload")
+        })
+        .collect();
+    let refs: Vec<_> = bufs.iter().collect();
+    for round in 0..5 {
+        gemm_launch_diag_reset();
+        let before = gemm_launch_diag_snapshot();
+        let many = mem.download_many(&refs).expect("download_many");
+        let d = gemm_launch_diag_snapshot().since(before);
+        assert_eq!(d.stream_syncs, 1, "round {round}: {d:?}");
+        for (m, b) in many.iter().zip(&bufs) {
+            let one = mem.download(b).expect("download");
+            assert_eq!(m.contiguous().as_slice(), one.contiguous().as_slice());
+        }
     }
 }
