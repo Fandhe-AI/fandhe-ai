@@ -114,6 +114,14 @@ pub(in crate::compat) fn record_train_batch(x: &Tensor<f32>) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとの loss を、`Some` のあいだ
+    /// 実際に読み出した順に記録する（#4378。epoch 加重平均に隠れるバッチごとの不一致を比べるため）。
+    pub(in crate::compat) static TRAIN_STEP_LOSS_LOG: std::cell::RefCell<Option<Vec<f32>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl FitOnHooks {
     /// 本番の差し替え点（`tape_for`・内部入口そのまま）。
     fn production() -> Self {
@@ -349,6 +357,12 @@ impl Sequential {
                     &y_batch,
                     hooks.run_chain,
                 )?;
+                #[cfg(test)]
+                TRAIN_STEP_LOSS_LOG.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        v.push(loss_scalar);
+                    }
+                });
                 weighted_sum += loss_scalar as f64 * n_batch as f64;
                 count += n_batch;
             }
