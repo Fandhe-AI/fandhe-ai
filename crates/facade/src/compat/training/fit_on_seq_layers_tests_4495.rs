@@ -404,9 +404,17 @@ fn early_stopping_decision_matches_host_for_embedding_model() {
         &[],
     )
     .unwrap();
-    if h.batches != d.batches {
-        return; // 他テストの RNG 消費（比較対象外）。
-    }
+    // shuffle は無効（`FitConfig` の既定）で、バッチ列は乱数に依らず決まる。実バッチ列の不一致を
+    // 「他テストの RNG 消費」とみなして正常 return すると、片方が早く停止する EarlyStopping の回帰を
+    // 見逃す。全 epoch 分の `TRAIN_BATCH_LOG` は停止 epoch が違えば長さが違うため、全体の一致は求めず、
+    // 両経路が実際に走った共通 epoch の入力列（バッチごとの添字）を比べる。
+    assert!(!h.batches.is_empty() && !d.batches.is_empty());
+    let common = h.batches.len().min(d.batches.len());
+    assert_eq!(
+        h.batches[..common],
+        d.batches[..common],
+        "共通 epoch の学習バッチ列（入力列）が両経路で一致しない"
+    );
     // 改善判定（min_delta = 0・patience = 1）の列。
     let improves = |v: &[f32]| -> Vec<bool> {
         let mut best = f32::INFINITY;
@@ -422,13 +430,24 @@ fn early_stopping_decision_matches_host_for_embedding_model() {
     };
     let n = h.history.val_loss.len().min(d.history.val_loss.len());
     assert!(n > 0);
-    for (a, b) in h.history.val_loss.iter().zip(&d.history.val_loss) {
+    // 共通 epoch の val_loss は REQ-2 判定で一致する。
+    for (a, b) in h.history.val_loss[..n].iter().zip(&d.history.val_loss[..n]) {
         assert!(composite_close_f32(*a, *b), "val_loss {a} / {b}");
     }
-    if improves(&h.history.val_loss) == improves(&d.history.val_loss)
-        && h.history.val_loss.len() == d.history.val_loss.len()
-    {
+    // 共通 epoch の改善判定が一致するなら、実行 epoch 数（val_loss の件数）と停止 epoch も一致しなければ
+    // ならない（一方だけが早く止まる回帰をここで検出する）。判定が許容幅の内側で分かれた入力だけは
+    // 比較せず記録にとどめる。
+    if improves(&h.history.val_loss[..n]) == improves(&d.history.val_loss[..n]) {
+        assert_eq!(
+            h.history.val_loss.len(),
+            d.history.val_loss.len(),
+            "実行 epoch 数が両経路で異なる"
+        );
         assert_eq!(h.history.stopped_epoch, d.history.stopped_epoch);
+        assert_eq!(
+            h.batches, d.batches,
+            "実行 epoch 数が同じなのにバッチ列が異なる"
+        );
     } else {
         eprintln!(
             "FIT_ON_SEQ_4495 early_stopping: 改善判定が分かれたため停止 epoch は記録のみ host {:?} / dev {:?}",
