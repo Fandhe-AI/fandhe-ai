@@ -33,8 +33,7 @@
 
 use super::*;
 use fandhe_ai_autodiff::optim::SgdConfig;
-use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainLoss;
-use fandhe_ai_tensor_core::{Conv2dParams, Device};
+use fandhe_ai_tensor_core::Device;
 
 use super::resident_conv_forward_tests_4380::chain_forward;
 use super::train_step_chain_activation_tests_4371::{
@@ -305,9 +304,9 @@ fn variant_cases() -> Vec<(&'static str, Owned)> {
             ),
         ),
         (
-            "N = 1・出力 1x1",
+            "N = 1・最終出力 1x1（3x3 → 1x1 の 2 層で空間 1x1）",
             Owned::build(
-                &[1, 1, 3, 5],
+                &[1, 1, 3, 3],
                 vec![spec(2, 3, true, true), spec(2, 1, false, true)],
             ),
         ),
@@ -451,6 +450,8 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
 /// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
 fn gpu_conv_chain_rejects_before_writing(device: Device) {
+    use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainLoss;
+    use fandhe_ai_tensor_core::Conv2dParams;
     let case = Owned::build(
         &[2, 2, 6, 6],
         vec![spec(3, 3, true, true), spec(2, 2, false, true)],
