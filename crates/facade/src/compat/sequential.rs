@@ -204,6 +204,11 @@ mod resident_conv_forward_tests_4380;
 #[cfg(test)]
 mod train_step_chain_conv_tests_4381;
 
+// イシュー #4382: 常駐チェーンの Conv2d を同一デバイスの Tape 参照と網羅比較する（変種・特殊値は CPU、GPU は
+// `#[ignore]` で書き込み前の `Unsupported` と params 不変だけを確かめる）。
+#[cfg(test)]
+mod train_step_chain_conv_parity_tests_4382;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]

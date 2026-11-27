@@ -52,6 +52,8 @@ pub(super) enum Cmp {
 #[derive(Default, Debug)]
 pub(super) struct Stats {
     pub(super) total: usize,
+    /// 比較した要素のうち両側とも有限だった件数（NaN 同士の一致で比較が空振りしていないことの確認用。#4382）。
+    pub(super) finite: usize,
     pub(super) bit_mismatch: usize,
     pub(super) max_abs_diff: f32,
 }
@@ -89,6 +91,9 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
         let (fa, fe) = (f32::from_bits(*a), f32::from_bits(*e));
         stats.total += 1;
+        if fa.is_finite() && fe.is_finite() {
+            stats.finite += 1;
+        }
         if a == e || (fa.is_nan() && fe.is_nan()) {
             continue;
         }
