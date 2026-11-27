@@ -20069,9 +20069,10 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
 /// テストも参照するため `mention` の対象にしない）。
 fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
     const MODULE: &str = "resident_train_chain";
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 10] = [
         "ResidentChainOptimizer",
         "evaluate_device_chain_loss",
+        "evaluate_device_chain_loss_observed",
         "train_step_device_chain_with_optimizer",
         "validate_train_step_device_chain_with_optimizer",
         "export_adam_state",
@@ -20130,8 +20131,9 @@ fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
 /// [`reexports_autodiff_optim_parent`] の契約に限る。
 #[test]
 fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
-    const FNS: [&str; 8] = [
+    const FNS: [&str; 9] = [
         "evaluate_device_chain_loss",
+        "evaluate_device_chain_loss_observed",
         "train_step_device_chain_with_optimizer",
         "validate_train_step_device_chain_with_optimizer",
         "export_adam_state",

@@ -636,6 +636,10 @@ mod fit_on_loop_tests_4376;
 #[cfg(test)]
 mod fit_on_callbacks_tests_4377;
 
+// イシュー #4378: `fit_on` 系を同一デバイスの Tape 参照・CPU の `fit` と比べるテスト（実機は `#[ignore]`）。
+#[cfg(test)]
+mod fit_on_parity_tests_4378;
+
 #[cfg(test)]
 mod fit_config_default_tests {
     use super::{FitConfig, Verbosity};
@@ -5298,6 +5302,12 @@ impl Sequential {
                 }
                 let num_classes = pred_shape[1];
                 let pred_classes = pred.argmax(Some(1))?;
+                // テスト専用の観測（#4378）: 検証バッチの実際の logits と予測クラスを記録する。
+                #[cfg(test)]
+                fit_on_loop::record_val_batch(
+                    pred_tensor.contiguous(),
+                    pred_classes.contiguous().as_slice().map(<[i32]>::to_vec),
+                );
                 match accumulator.as_mut() {
                     Some(acc) => acc.observe(&pred_classes, target_batch)?,
                     None => {
@@ -5306,6 +5316,9 @@ impl Sequential {
                         accumulator = Some(acc);
                     }
                 }
+            } else {
+                #[cfg(test)]
+                fit_on_loop::record_val_batch(pred.to_tensor().contiguous(), None);
             }
         }
 

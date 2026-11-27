@@ -49,6 +49,10 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
     snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
     train_step_device_chain_with_optimizer, upload_class_targets,
 };
+#[cfg(test)]
+use fandhe_ai_autodiff::optim::resident_train_chain::{
+    evaluate_device_chain_loss_observed, read_train_chain_grads,
+};
 use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf};
 use fandhe_ai_tensor_core::Activation;
 
@@ -110,6 +114,54 @@ pub(in crate::compat) fn record_train_batch(x: &Tensor<f32>) {
                 .map(|s| s.iter().map(|f| f.to_bits()).collect())
                 .unwrap_or_default();
             v.push(bits);
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとの loss を、`Some` のあいだ
+    /// 実際に読み出した順に記録する（#4378。epoch 加重平均に隠れるバッチごとの不一致を比べるため）。
+    pub(in crate::compat) static TRAIN_STEP_LOSS_LOG: std::cell::RefCell<Option<Vec<f32>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとに、チェーンの optimizer 段が
+    /// 実際に読んだ勾配ワークスペース（各パラメータの勾配を連結した f32 列。`read_train_chain_grads`）を、
+    /// `Some` のあいだ step 順に記録する（#4378。決定記録 §13 追加の決定 11: CE × Adam／AdamW は
+    /// 各 step の loss と更新に使った勾配を REQ-2 で判定する）。`None` のときは何も読まない。
+    pub(in crate::compat) static TRAIN_STEP_GRAD_LOG: std::cell::RefCell<Option<Vec<Vec<f32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 検証バッチごとの実際の logits と、
+    /// metrics 計算に使われた予測クラスを、`Some` のあいだ実行順に記録する（#4378。PR #4473 レビュー:
+    /// `val_loss`・最終 `predict` では各 epoch の分類結果を代用できないため）。CPU の `fit`
+    /// （`run_evaluate_with_metrics`）と `fit_on`（`fit_on_evaluate`）の両方が同じ形式で追加する。
+    pub(in crate::compat) static VAL_BATCH_LOG: std::cell::RefCell<Option<Vec<ValBatchRecord>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`VAL_BATCH_LOG`] の 1 要素（1 検証バッチ）。
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(in crate::compat) struct ValBatchRecord {
+    /// そのバッチの logits（`[n, C]` または MSE の出力）。
+    pub(in crate::compat) logits: Tensor<f32>,
+    /// metrics の計算に実際に使われた予測クラス（metrics が空のとき `None`）。
+    pub(in crate::compat) classes: Option<Vec<i32>>,
+}
+
+/// [`VAL_BATCH_LOG`] が `Some` のとき、1 検証バッチ分を末尾へ追加する。
+#[cfg(test)]
+pub(in crate::compat) fn record_val_batch(logits: Tensor<f32>, classes: Option<Vec<i32>>) {
+    VAL_BATCH_LOG.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            v.push(ValBatchRecord { logits, classes });
         }
     });
 }
@@ -349,6 +401,27 @@ impl Sequential {
                     &y_batch,
                     hooks.run_chain,
                 )?;
+                #[cfg(test)]
+                TRAIN_STEP_GRAD_LOG.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        // 直前の step が更新に使った勾配（loss の読み出し後も勾配ワークスペースは有効）。
+                        let grads = read_train_chain_grads(&store, &tape.0)
+                            .expect("read_train_chain_grads（テスト専用の観測）")
+                            .expect("チェーンを 1 step 走らせた直後は勾配ワークスペースがある");
+                        v.push(
+                            grads
+                                .iter()
+                                .flat_map(|g| g.contiguous().as_slice().expect("slice").to_vec())
+                                .collect(),
+                        );
+                    }
+                });
+                #[cfg(test)]
+                TRAIN_STEP_LOSS_LOG.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        v.push(loss_scalar);
+                    }
+                });
                 weighted_sum += loss_scalar as f64 * n_batch as f64;
                 count += n_batch;
             }
@@ -668,6 +741,37 @@ impl Sequential {
                         .to_string(),
                 )
             })?;
+            // テスト専用の観測（#4378）: `VAL_BATCH_LOG` が有効なときだけ、同じ forward の logits も同じ
+            // 読み戻しで受け取って記録する。損失・クラスの値は本番の入口と同じ経路で求まる。
+            #[cfg(test)]
+            let (loss_scalar, pred_classes) = if VAL_BATCH_LOG.with(|l| l.borrow().is_some()) {
+                let (l, c, logits) = evaluate_device_chain_loss_observed(
+                    store,
+                    &tape.0,
+                    &x_res,
+                    &y_res,
+                    &steps,
+                    chain_loss,
+                    !metrics.is_empty(),
+                )?;
+                record_val_batch(
+                    logits,
+                    c.as_ref()
+                        .and_then(|t| t.contiguous().as_slice().map(<[i32]>::to_vec)),
+                );
+                (l, c)
+            } else {
+                evaluate_device_chain_loss(
+                    store,
+                    &tape.0,
+                    &x_res,
+                    &y_res,
+                    &steps,
+                    chain_loss,
+                    !metrics.is_empty(),
+                )?
+            };
+            #[cfg(not(test))]
             let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
                 store,
                 &tape.0,

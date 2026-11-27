@@ -52,11 +52,13 @@ pub mod resident_param_groups {
 ///   データ・デバイスバッファに触れない）
 /// - 実機比較テスト用の勾配読み出し `read_train_chain_grads`（`#[doc(hidden)]`。イシュー #4367。
 ///   更新に使った勾配のホストへの読み出しだけで、利用者向けの入口ではない）
+/// - 実機比較テスト用の検証 logits 読み出し `evaluate_device_chain_loss_observed`（`#[doc(hidden)]`。
+///   イシュー #4378。実行時の fit は呼ばない観測専用の入口）
 pub mod resident_train_chain {
     pub use super::device_store::{
         ResidentChainLoss, ResidentChainOptimizer, chain_sgd_uses_velocity,
-        check_chain_static_layout, evaluate_device_chain_loss, export_adam_state,
-        import_adam_state, read_train_chain_grads, snapshot_params_to_host,
+        check_chain_static_layout, evaluate_device_chain_loss, evaluate_device_chain_loss_observed,
+        export_adam_state, import_adam_state, read_train_chain_grads, snapshot_params_to_host,
         sync_params_and_optimizer_state_to_host, train_step_device_chain_with_loss,
         train_step_device_chain_with_optimizer, upload_class_targets,
         validate_train_step_device_chain_with_loss,

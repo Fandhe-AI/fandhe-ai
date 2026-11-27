@@ -145,6 +145,51 @@ pub fn evaluate_device_chain_loss<'t>(
     loss: ResidentChainLoss,
     want_classes: bool,
 ) -> Result<(f32, Option<Tensor<i32>>), BackendError> {
+    evaluate_device_chain_loss_inner(store, tape, x, y, steps, loss, (want_classes, false))
+        .map(|(l, c, _)| (l, c))
+}
+
+/// [`evaluate_device_chain_loss`] と同じ検証に加え、**最終出力（logits `[m, C]`）も同じ `download_many` で
+/// 読んで返す観測専用の入口**（イシュー #4378・PR #4473 レビュー。`#[doc(hidden)]`）。fit の検証が使う
+/// 損失・予測クラスと同じ forward の出力そのものを、テストが各 epoch・各検証バッチで比べるためのもので、
+/// 実行時の fit は呼ばない（logits 全体の D2H は決定記録 §12 の転送上限の対象外にしておく必要がある）。
+#[doc(hidden)]
+pub fn evaluate_device_chain_loss_observed<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    loss: ResidentChainLoss,
+    want_classes: bool,
+) -> Result<ObservedEval, BackendError> {
+    let (l, c, logits) =
+        evaluate_device_chain_loss_inner(store, tape, x, y, steps, loss, (want_classes, true))?;
+    let logits = logits.ok_or_else(|| {
+        BackendError::InvalidArgument(
+            "evaluate_device_chain_loss_observed: logits were not returned".to_string(),
+        )
+    })?;
+    Ok((l, c, logits))
+}
+
+/// [`evaluate_device_chain_loss_observed`] の戻り値 `(loss, 予測クラス, logits)`。
+type ObservedEval = (f32, Option<Tensor<i32>>, Tensor<f32>);
+
+/// 共通本体の戻り値 `(loss, 予測クラス, logits)`（logits は `want_logits` のときだけ `Some`）。
+type InnerEval = (f32, Option<Tensor<i32>>, Option<Tensor<f32>>);
+
+/// 2 本の入口の共通本体。`want` は `(want_classes, want_logits)`。
+fn evaluate_device_chain_loss_inner<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    loss: ResidentChainLoss,
+    want: (bool, bool),
+) -> Result<InnerEval, BackendError> {
+    let (want_classes, want_logits) = want;
     store.check_not_poisoned()?;
     store.check_device(tape)?;
     for h in [x, y] {
@@ -171,9 +216,14 @@ pub fn evaluate_device_chain_loss<'t>(
             y: y.buffer(),
             kind: loss.into(),
             want_classes,
+            want_logits,
         };
         match store.predict_device_chain_core(tape, ChainInput::Resident(x.buffer()), steps, tail) {
-            Ok(ChainOutcome::Loss { loss, classes }) => return Ok((loss, classes)),
+            Ok(ChainOutcome::Loss {
+                loss,
+                classes,
+                logits,
+            }) => return Ok((loss, classes, logits)),
             Ok(ChainOutcome::Logits(_)) => {
                 return Err(BackendError::InvalidArgument(
                     "evaluate_device_chain_loss: internal tail mismatch".to_string(),

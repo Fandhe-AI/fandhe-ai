@@ -28,7 +28,7 @@ use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-fn sd_bits(sd: &HashMap<String, Tensor<f32>>) -> BTreeMap<String, Vec<u32>> {
+pub(super) fn sd_bits(sd: &HashMap<String, Tensor<f32>>) -> BTreeMap<String, Vec<u32>> {
     sd.iter()
         .map(|(k, t)| {
             (
