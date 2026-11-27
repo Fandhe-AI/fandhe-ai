@@ -546,9 +546,10 @@ fn cpu_conv_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-/// `fit_on` の事前検査（E1）は Conv2d を引き続き `Unsupported` で拒否する（本イシューは内部チェーンまで）。
+/// P5 の公開入口（`init_device_param_store`）は Conv2d を引き続き `Unsupported` で拒否する（#4494 が解除したのは
+/// `fit_on` の E1 のうち CPU 分だけで、P5 の入口の挙動は変えない）。
 #[test]
-fn fit_on_still_rejects_conv2d() {
+fn p5_init_device_param_store_still_rejects_conv2d() {
     let model = Sequential::new()
         .add_conv2d(2, 3, [3, 3], [1, 1], [0, 0], [1, 1], 1, 1)
         .unwrap();

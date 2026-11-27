@@ -194,17 +194,28 @@ fn single_sample_relu_conv_matches_tape_bitwise() {
     );
 }
 
-/// 学習の入口と `fit_on` の E1 は本 PR の後も Conv2d を含むモデルを拒否する（forward だけでは学習できない。
-/// E1 の解除は backward が通ってから。#4381 以降）。
+/// `fit_on` の E1 は Conv2d を含むモデルを CPU だけ通す（#4494 で CPU 分を解除。#4380 時点では拒否固定だった）。
+/// CUDA・Metal などの GPU は常駐チェーンの Conv2d 部品がなく、デバイス層フラグ（`cnn_layers`）で
+/// store 生成前に `Unsupported` となる。
 #[test]
-fn fit_on_layer_plan_still_rejects_conv2d() {
+fn fit_on_layer_plan_accepts_conv2d_and_only_cpu_passes_the_device_check() {
     let model = Sequential::new()
         .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
         .unwrap();
-    match model.fit_on_layer_plan("Sequential::fit_on") {
+    let plan = model
+        .fit_on_layer_plan("Sequential::fit_on")
+        .expect("Conv2d だけの列は計画を組める");
+    plan.check_device_layers(Device::Cpu, "Sequential::fit_on")
+        .expect("CPU は CNN 層に対応する");
+    match plan.check_device_layers(Device::Cuda(0), "Sequential::fit_on") {
         Err(BackendError::Unsupported(msg)) => assert!(msg.contains("Conv2d"), "{msg}"),
         other => panic!("Unsupported を期待: {other:?}"),
     }
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        plan.check_device_layers(Device::Metal, "Sequential::fit_on"),
+        Err(BackendError::Unsupported(_))
+    ));
 }
 
 /// イシュー #4382 の網羅テストから呼ばれる、常駐チェーンの forward（loss と logits）の実行部。

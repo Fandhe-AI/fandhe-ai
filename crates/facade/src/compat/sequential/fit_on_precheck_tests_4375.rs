@@ -138,7 +138,6 @@ fn rejects_every_layer_outside_stage1() {
         ("Relu6", base().add_relu6()),
         ("Glu", base().add_glu(1)),
         ("PRelu", base().add_prelu(1, 0.25).unwrap()),
-        ("Flatten", base().add_flatten(1, 1)),
         ("Identity", base().add_identity()),
         ("LayerNorm", base().add_layer_norm(4, 1e-5).unwrap()),
         ("RmsNorm", base().add_rms_norm(4, 1e-5).unwrap()),
@@ -158,16 +157,6 @@ fn rejects_every_layer_outside_stage1() {
             base().add_transformer_encoder(4, 2, 8, 1).unwrap(),
         ),
         ("Conv1d", base().add_conv1d(1, 1, 1, 1, 0, 1, 1, 1).unwrap()),
-        (
-            "Conv2d",
-            base()
-                .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
-                .unwrap(),
-        ),
-        (
-            "MaxPool2d",
-            base().add_max_pool2d([2, 2], None, [0, 0], [1, 1]).unwrap(),
-        ),
         (
             "AdaptiveAvgPool2d",
             base().add_adaptive_avg_pool2d([1, 1]).unwrap(),

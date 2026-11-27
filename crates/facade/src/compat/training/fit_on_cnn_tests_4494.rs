@@ -1,0 +1,1015 @@
+//! イシュー #4494: `Sequential::fit_on` 系の E1 を CNN 層（Conv2d・MaxPool2d・Flatten）について CPU デバイスで
+//! 解除したことのテスト（親 #4485 の A6。決定記録 `docs/compat-gpu-fit-entry-decision.md` §6・§9・§10・§13・§17。
+//! 承認記録 #4361 コメント 7088709078 の決定 2・4）。
+//!
+//! # 構成
+//! 1. 同一デバイス（CPU）の独立した Tape 参照経路との**bit 一致**（NaN はクラス一致）。参照経路はテスト内で
+//!    層ごとに組む（チェーンの部品を共有しない）。比べる量: step ごとの loss・勾配・`History`・最終パラメータ・
+//!    `predict`・検証の logits と予測クラス（離散結果は直接比較。§10 (iii)）
+//! 2. `EarlyStopping`（`restore_best_weights`）・`ModelCheckpoint` が参照の判定列・重みと一致する
+//! 3. CPU 版 `fit` との比較（REQ-2 統一複合判定。短い学習だけを合否に使い、長い学習は観測として出力する。決定 4）
+//! 4. E1 の拒否（store 生成前・副作用なし）・デバイス層フラグ・Adam 系の拒否・ホストと同じ形状エラー
+//! 5. E1 の静的規則と実チェーンの一致（drift 防止）
+//!
+//! bit 不一致が出た構成は黙って緩めず、実測を §17 に記録してから REQ-2 判定へ切り替える（承認記録 決定 2）。
+//! tolerance 定数・判定式・baseline は変えない。`tests/api_surface.rs` が監視する内部名はここに書かない。
+
+#![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4385 と同じ理由）。
+
+use super::fit_on_callbacks_tests_4377::sd_bits;
+use super::fit_on_loop::{
+    FitOnHooks, HOOKS_OVERRIDE, TRAIN_BATCH_LOG, TRAIN_STEP_GRAD_LOG, TRAIN_STEP_LOSS_LOG,
+    VAL_BATCH_LOG, ValBatchRecord,
+};
+use super::fit_on_loop_tests_4376::{TmpDir, compiled, labels, rng_lock};
+use super::*;
+use crate::compat::callbacks::{EarlyStopping, LrSchedule, ModelCheckpoint, Monitor};
+use crate::optim::{AdamConfig, LrScheduler, SgdConfig, StepLr};
+use fandhe_ai_autodiff::nn::loss::Reduction;
+use fandhe_ai_autodiff::optim::DeviceParamStore;
+use fandhe_ai_tensor_core::tolerance::composite_close_f32;
+use std::cell::Cell;
+use std::rc::Rc;
+
+const SEED: u64 = 20261127;
+const N_TRAIN: usize = 10;
+const N_VAL: usize = 5;
+const BATCH: usize = 4;
+
+// ---------------------------------------------------------------- 入力とモデル
+
+fn images(n: usize, salt: f32) -> Tensor<f32> {
+    let v: Vec<f32> = (0..n * 36)
+        .map(|k| ((k as f32) * 0.37 + salt).sin())
+        .collect();
+    Tensor::new(v, &[n, 1, 6, 6]).expect("images")
+}
+
+fn mse_target(n: usize, out: usize, salt: f32) -> Tensor<f32> {
+    let v: Vec<f32> = (0..n * out)
+        .map(|k| ((k as f32) * 0.61 + salt).cos())
+        .collect();
+    Tensor::new(v, &[n, out]).expect("mse target")
+}
+
+/// `conv2d(1→2, 3×3)+ReLU → conv2d(2→3, 3×3, padding 1)+ReLU → max_pool2d(2) → flatten(1,3) → linear(12→out)`。
+fn cnn(out: usize) -> Sequential {
+    Sequential::new()
+        .add_conv2d(1, 2, [3, 3], [1, 1], [0, 0], [1, 1], 1, 21)
+        .unwrap()
+        .add_relu()
+        .add_conv2d(2, 3, [3, 3], [1, 1], [1, 1], [1, 1], 1, 22)
+        .unwrap()
+        .add_relu()
+        .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+        .unwrap()
+        .add_flatten(1, 3)
+        .add_linear(12, out, 23)
+        .unwrap()
+}
+
+fn sgd(lr: f32) -> Optimizer {
+    Optimizer::Sgd(SgdConfig::new(lr))
+}
+
+fn bits_of(t: &Tensor<f32>) -> Vec<u32> {
+    t.contiguous()
+        .as_slice()
+        .expect("slice")
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+fn flat(ts: &[Tensor<f32>]) -> Vec<f32> {
+    ts.iter()
+        .flat_map(|t| t.contiguous().as_slice().expect("slice").to_vec())
+        .collect()
+}
+
+/// bit 一致（NaN 同士はクラス一致）。
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+}
+
+fn finite_count(a: &[f32]) -> usize {
+    a.iter().filter(|v| v.is_finite()).count()
+}
+
+/// 参照経路の目標の型ごとの損失（`fit` と同じ意味。CE は mean・クラス軸 1）。
+trait RefTarget: FitTarget + Fixture + Sized + fandhe_ai_tensor_core::Element {
+    const CE: bool;
+    fn loss<'t>(tape: &'t crate::Tape, pred: &crate::Var<'t>, y: &Tensor<Self>) -> crate::Var<'t>;
+}
+
+impl RefTarget for f32 {
+    const CE: bool = false;
+    fn loss<'t>(tape: &'t crate::Tape, pred: &crate::Var<'t>, y: &Tensor<f32>) -> crate::Var<'t> {
+        pred.mse_loss(&tape.var_no_grad(y)).expect("mse_loss")
+    }
+}
+
+impl RefTarget for i32 {
+    const CE: bool = true;
+    fn loss<'t>(_tape: &'t crate::Tape, pred: &crate::Var<'t>, y: &Tensor<i32>) -> crate::Var<'t> {
+        pred.cross_entropy_loss(y, 1, Reduction::Mean)
+            .expect("cross_entropy_loss")
+    }
+}
+
+fn out_dim<T: RefTarget>() -> usize {
+    if T::CE { 3 } else { 2 }
+}
+
+fn loss_kind<T: RefTarget>() -> Loss {
+    if T::CE { Loss::CrossEntropy } else { Loss::Mse }
+}
+
+// ---------------------------------------------------------------- fit_on 側
+
+struct Setup<'a, T: fandhe_ai_tensor_core::Element> {
+    x: &'a Tensor<f32>,
+    y: &'a Tensor<T>,
+    val: Option<(&'a Tensor<f32>, &'a Tensor<T>)>,
+    shuffle: bool,
+    step_lr: bool,
+    epochs: usize,
+}
+
+struct DevRun {
+    hist: History,
+    model: Sequential,
+    step_loss: Vec<f32>,
+    step_grad: Vec<Vec<f32>>,
+    batches: Vec<Vec<u32>>,
+    val_log: Vec<ValBatchRecord>,
+}
+
+fn fit_on_run<T: RefTarget>(
+    s: &Setup<'_, T>,
+    extra: Vec<Callback>,
+    metrics: &[Metrics],
+) -> Result<DevRun, AutodiffError> {
+    TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    TRAIN_STEP_LOSS_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    TRAIN_STEP_GRAD_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    VAL_BATCH_LOG.with(|l| *l.borrow_mut() = s.val.is_some().then(Vec::new));
+    crate::manual_seed(SEED);
+    let mut model = compiled(cnn(out_dim::<T>()), sgd(0.05), loss_kind::<T>());
+    let mut cbs: Vec<Callback> = Vec::new();
+    if s.step_lr {
+        cbs.push(Callback::LrSchedule(LrSchedule::per_epoch(
+            StepLr::new(0.1, 1, 0.5).expect("StepLr"),
+        )));
+    }
+    cbs.extend(extra);
+    let cfg = FitConfig::new(s.epochs, BATCH).shuffle(s.shuffle);
+    let hist = model.fit_on_with_callbacks(Device::Cpu, s.x, s.y, cfg, s.val, &mut cbs, metrics)?;
+    Ok(DevRun {
+        hist,
+        model,
+        step_loss: TRAIN_STEP_LOSS_LOG.with(|l| l.borrow_mut().take().unwrap_or_default()),
+        step_grad: TRAIN_STEP_GRAD_LOG.with(|l| l.borrow_mut().take().unwrap_or_default()),
+        batches: TRAIN_BATCH_LOG.with(|l| l.borrow_mut().take().unwrap_or_default()),
+        val_log: VAL_BATCH_LOG.with(|l| l.borrow_mut().take().unwrap_or_default()),
+    })
+}
+
+// ---------------------------------------------------------------- Tape 参照側
+
+struct RefRun {
+    step_loss: Vec<f32>,
+    step_grad: Vec<Vec<f32>>,
+    batches: Vec<Vec<u32>>,
+    loss: Vec<f32>,
+    val_loss: Vec<f32>,
+    val_logits: Vec<Tensor<f32>>,
+    epoch_params: Vec<Vec<Tensor<f32>>>,
+}
+
+fn ref_forward<'t>(tape: &'t crate::Tape, v: &[crate::Var<'t>], x: &Tensor<f32>) -> crate::Var<'t> {
+    let h = tape.var_no_grad(x);
+    let h = h
+        .conv2d(&v[0], Some(&v[1]), [1, 1], [0, 0], [1, 1], 1)
+        .unwrap()
+        .relu();
+    let h = h
+        .conv2d(&v[2], Some(&v[3]), [1, 1], [1, 1], [1, 1], 1)
+        .unwrap()
+        .relu();
+    let h = h.max_pool2d([2, 2], None, [0, 0], [1, 1], false).unwrap().0;
+    let h = h.flatten(1, 3).unwrap();
+    h.matmul(&v[4]).unwrap().add(&v[5]).unwrap()
+}
+
+fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
+    crate::manual_seed(SEED);
+    let model = cnn(out_dim::<T>());
+    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let params = model.trainable_parameters();
+    let mut store = DeviceParamStore::new(&tape.0, &params).unwrap();
+    let ds = (
+        TensorDataset::new(s.x.clone()).unwrap(),
+        TensorDataset::new(s.y.clone()).unwrap(),
+    );
+    let loader = DataLoader::new(
+        ds,
+        DataLoaderConfig::new(BATCH)
+            .shuffle(s.shuffle)
+            .drop_last(false),
+    )
+    .unwrap();
+    let sched = StepLr::new(0.1, 1, 0.5).unwrap();
+    let mut out = RefRun {
+        step_loss: vec![],
+        step_grad: vec![],
+        batches: vec![],
+        loss: vec![],
+        val_loss: vec![],
+        val_logits: vec![],
+        epoch_params: vec![],
+    };
+    for e in 0..s.epochs {
+        let lr = if s.step_lr { sched.lr_at(e) } else { 0.05 };
+        let cfg = SgdConfig::new(lr);
+        let (mut wsum, mut count) = (0.0f64, 0usize);
+        for b in loader.iter() {
+            let (xb, yb) = b.unwrap();
+            out.batches.push(bits_of(&xb));
+            let n = xb.shape()[0];
+            let t = crate::tape_for(Device::Cpu).unwrap();
+            let vars = store.register_resident_leaves(&t.0).unwrap();
+            let pred = ref_forward(&t, &vars, &xb);
+            let loss = T::loss(&t, &pred, &yb);
+            let l = loss.to_tensor().get(&[]).unwrap();
+            out.step_loss.push(l);
+            wsum += l as f64 * n as f64;
+            count += n;
+            let grads = t.backward_device_param_store(&loss, &store).unwrap();
+            out.step_grad
+                .push(flat(&t.param_grads_to_host(&store, &grads).unwrap()));
+            t.step_device_param_store(&mut store, &grads, &cfg).unwrap();
+        }
+        out.loss.push((wsum / count as f64) as f32);
+        let synced = tape.sync_device_param_store_to_host(&store).unwrap();
+        if let Some((xv, yv)) = s.val {
+            // 検証: 現在の重みを別 store に置き、同じ Tape 演算で forward・損失を求める。
+            let refs: Vec<&Tensor<f32>> = synced.iter().collect();
+            let vstore_src = DeviceParamStore::new(&tape.0, &refs).unwrap();
+            let vds = (
+                TensorDataset::new(xv.clone()).unwrap(),
+                TensorDataset::new(yv.clone()).unwrap(),
+            );
+            let vloader = DataLoader::new(vds, DataLoaderConfig::new(BATCH)).unwrap();
+            let (mut vw, mut vc) = (0.0f64, 0usize);
+            for b in &vloader {
+                let (xb, yb) = b.unwrap();
+                let n = xb.shape()[0];
+                let mut vs = vstore_src_clone(&vstore_src, &tape);
+                let t = crate::tape_for(Device::Cpu).unwrap();
+                let vars = vs.register_resident_leaves(&t.0).unwrap();
+                let pred = ref_forward(&t, &vars, &xb);
+                let loss = T::loss(&t, &pred, &yb);
+                vw += loss.to_tensor().get(&[]).unwrap() as f64 * n as f64;
+                vc += n;
+                out.val_logits.push(pred.to_tensor().contiguous());
+            }
+            out.val_loss.push((vw / vc as f64) as f32);
+        }
+        out.epoch_params.push(synced);
+    }
+    out
+}
+
+/// 検証用 store の作り直し（`register_resident_leaves` は store を pending 状態にするため、バッチごとに
+/// 同じ重みで新しく作る）。
+fn vstore_src_clone(src: &DeviceParamStore, tape: &crate::Tape) -> DeviceParamStore {
+    let host = tape.sync_device_param_store_to_host(src).unwrap();
+    let refs: Vec<&Tensor<f32>> = host.iter().collect();
+    DeviceParamStore::new(&tape.0, &refs).unwrap()
+}
+
+fn argmax_rows(logits: &Tensor<f32>) -> Vec<i32> {
+    let (n, c) = (logits.shape()[0], logits.shape()[1]);
+    let v = logits.contiguous();
+    let s = v.as_slice().unwrap();
+    (0..n)
+        .map(|r| {
+            let mut best = 0usize;
+            for k in 1..c {
+                if s[r * c + k] > s[r * c + best] {
+                    best = k;
+                }
+            }
+            best as i32
+        })
+        .collect()
+}
+
+/// 1 構成を fit_on と Tape 参照で走らせ、量ごとに比較する。bit 不一致は失敗にする（黙って緩めない）。
+fn compare_with_tape<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Metrics]) {
+    let _g = rng_lock();
+    let dev = fit_on_run::<T>(s, vec![], metrics).expect("fit_on");
+    let r = ref_run::<T>(s);
+    let tag = |q: &str| format!("{label} / {q}");
+
+    assert_eq!(dev.batches, r.batches, "{}", tag("バッチ列"));
+    assert!(
+        same_bits(&dev.step_loss, &r.step_loss),
+        "{}",
+        tag("step loss")
+    );
+    assert!(finite_count(&dev.step_loss) == dev.step_loss.len() && !dev.step_loss.is_empty());
+    assert_eq!(dev.step_grad.len(), r.step_grad.len());
+    for (i, (a, b)) in dev.step_grad.iter().zip(&r.step_grad).enumerate() {
+        assert!(same_bits(a, b), "{} step {i}", tag("step 勾配"));
+        assert!(
+            finite_count(a) * 2 > a.len(),
+            "比較の空振り防止（有限値が少ない）"
+        );
+    }
+    assert!(
+        same_bits(&dev.hist.loss, &r.loss),
+        "{}",
+        tag("History.loss")
+    );
+    let last = r.epoch_params.last().unwrap();
+    assert!(
+        same_bits(
+            &flat(
+                &dev.model
+                    .trainable_parameters()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ),
+            &flat(last)
+        ),
+        "{}",
+        tag("最終パラメータ")
+    );
+    println!(
+        "FIT_ON_PARITY_CNN case={label} step_loss={} grads={} epochs={} verdict=bit-exact",
+        dev.step_loss.len(),
+        dev.step_grad.len(),
+        dev.hist.loss.len()
+    );
+
+    // predict（学習後のホストモデル）。参照は同じ重みを持つ別モデルの predict。
+    let mut refm = cnn(out_dim::<T>());
+    refm.apply_parameters(last.clone()).unwrap();
+    let xv = images(N_VAL, 2.5);
+    let pa = dev.model.predict(&xv).unwrap();
+    let pb = refm.predict(&xv).unwrap();
+    assert_eq!(bits_of(&pa), bits_of(&pb), "{}", tag("predict"));
+
+    if s.val.is_some() {
+        assert!(
+            same_bits(&dev.hist.val_loss, &r.val_loss),
+            "{}",
+            tag("val_loss")
+        );
+        assert_eq!(
+            dev.val_log.len(),
+            r.val_logits.len(),
+            "{}",
+            tag("検証バッチ件数")
+        );
+        for (i, (rec, lg)) in dev.val_log.iter().zip(&r.val_logits).enumerate() {
+            assert_eq!(
+                bits_of(&rec.logits),
+                bits_of(lg),
+                "{} batch {i}",
+                tag("val logits")
+            );
+            if !metrics.is_empty() {
+                // 離散結果（予測クラス）は直接比較する（§10 (iii)）。
+                assert_eq!(
+                    rec.classes.as_deref(),
+                    Some(argmax_rows(lg).as_slice()),
+                    "{} batch {i}",
+                    tag("予測クラス")
+                );
+            }
+        }
+    }
+}
+
+fn mse_setup<'a>(
+    x: &'a Tensor<f32>,
+    y: &'a Tensor<f32>,
+    val: Option<(&'a Tensor<f32>, &'a Tensor<f32>)>,
+    shuffle: bool,
+    step_lr: bool,
+) -> Setup<'a, f32> {
+    Setup {
+        x,
+        y,
+        val,
+        shuffle,
+        step_lr,
+        epochs: 3,
+    }
+}
+
+#[test]
+fn cnn_mse_matches_tape_reference_bit_exact() {
+    let x = images(N_TRAIN, 0.0);
+    let y = mse_target(N_TRAIN, 2, 0.3);
+    for shuffle in [false, true] {
+        compare_with_tape::<f32>(
+            &format!("mse shuffle={shuffle}"),
+            &mse_setup(&x, &y, None, shuffle, false),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn cnn_ce_matches_tape_reference_bit_exact_with_step_lr() {
+    let x = images(N_TRAIN, 0.0);
+    let y = labels(N_TRAIN, 3);
+    for shuffle in [false, true] {
+        let s = Setup {
+            x: &x,
+            y: &y,
+            val: None,
+            shuffle,
+            step_lr: true,
+            epochs: 3,
+        };
+        compare_with_tape::<i32>(&format!("ce step_lr shuffle={shuffle}"), &s, &[]);
+    }
+}
+
+#[test]
+fn cnn_validation_and_accuracy_match_tape_reference_bit_exact() {
+    let x = images(N_TRAIN, 0.0);
+    let xv = images(N_VAL, 2.5);
+    let y = labels(N_TRAIN, 3);
+    let yv = labels(N_VAL, 3);
+    let s = Setup {
+        x: &x,
+        y: &y,
+        val: Some((&xv, &yv)),
+        shuffle: true,
+        step_lr: false,
+        epochs: 3,
+    };
+    compare_with_tape::<i32>("ce validation accuracy", &s, &[Metrics::Accuracy]);
+    let ym = mse_target(N_TRAIN, 2, 0.3);
+    let yvm = mse_target(N_VAL, 2, 0.9);
+    let sm = mse_setup(&x, &ym, Some((&xv, &yvm)), false, false);
+    compare_with_tape::<f32>("mse validation", &sm, &[]);
+}
+
+// ---------------------------------------------------------------- callbacks
+
+#[test]
+fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
+    let _g = rng_lock();
+    let x = images(N_TRAIN, 0.0);
+    let xv = images(N_VAL, 2.5);
+    let y = labels(N_TRAIN, 3);
+    let yv = labels(N_VAL, 3);
+    let s = Setup {
+        x: &x,
+        y: &y,
+        val: Some((&xv, &yv)),
+        shuffle: false,
+        step_lr: false,
+        epochs: 5,
+    };
+    let tmp = TmpDir::new();
+    let path = tmp.path("cnn-ckpt.safetensors");
+    let cbs = vec![
+        // 値の大きな min_delta で最初の epoch だけが改善になる（最良 epoch 0・patience 2 で停止）。
+        Callback::EarlyStopping(
+            EarlyStopping::new(2)
+                .monitor(Monitor::Loss)
+                .min_delta(1.0e6)
+                .expect("min_delta")
+                .restore_best_weights(true),
+        ),
+        Callback::ModelCheckpoint(ModelCheckpoint::new().to_file(&path)),
+    ];
+    let dev = fit_on_run::<i32>(&s, cbs, &[]).expect("fit_on");
+    let r = ref_run::<i32>(&s);
+    // 停止 epoch は参照の学習 loss 列に同じ判定規則を当てて直接比べる（loss 列は bit 一致）。
+    assert!(same_bits(&dev.hist.loss, &r.loss[..dev.hist.loss.len()]));
+    assert_eq!(dev.hist.stopped_epoch, Some(2), "{:?}", dev.hist);
+    assert_eq!(dev.hist.loss.len(), 3);
+    // restore_best_weights: 最良 epoch（0）の重みへ戻る。
+    assert!(
+        same_bits(
+            &flat(
+                &dev.model
+                    .trainable_parameters()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ),
+            &flat(&r.epoch_params[0])
+        ),
+        "restore_best_weights の重みが参照の epoch 0 と一致しない"
+    );
+    // ModelCheckpoint（監視 ValLoss・最小）: 参照の val_loss が最小の epoch の重みが保存されている。
+    let best = r.val_loss[..dev.hist.val_loss.len()]
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |(bi, bv), (i, v)| {
+            if *v < bv { (i, *v) } else { (bi, bv) }
+        })
+        .0;
+    let saved = crate::interop::safetensors::load_safetensors_f32(&path).expect("保存物の読み戻し");
+    let mut refm = cnn(3);
+    refm.apply_parameters(r.epoch_params[best].clone()).unwrap();
+    assert_eq!(
+        sd_bits(&saved),
+        sd_bits(&refm.state_dict()),
+        "保存重みが参照の最良 epoch と一致しない"
+    );
+}
+
+// ---------------------------------------------------------------- CPU 版 fit との比較
+
+fn close_all(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| composite_close_f32(*x, *y))
+}
+
+fn fit_vs_fit_on<T: RefTarget>(label: &str, epochs: usize, gate: bool) {
+    let _g = rng_lock();
+    let x = images(N_TRAIN, 0.0);
+    let xv = images(N_VAL, 2.5);
+    let (y, yv): (Tensor<T>, Tensor<T>) = T::fixture(N_TRAIN, N_VAL);
+    let s = Setup {
+        x: &x,
+        y: &y,
+        val: Some((&xv, &yv)),
+        shuffle: true,
+        step_lr: false,
+        epochs,
+    };
+    let dev = fit_on_run::<T>(&s, vec![], &[]).expect("fit_on");
+    crate::manual_seed(SEED);
+    let mut host = compiled(cnn(out_dim::<T>()), sgd(0.05), loss_kind::<T>());
+    let h = host
+        .fit_with_callbacks(
+            &x,
+            &y,
+            FitConfig::new(epochs, BATCH).shuffle(true),
+            Some((&xv, &yv)),
+            &mut [],
+        )
+        .expect("fit");
+    let ok = close_all(&dev.hist.loss, &h.loss) && close_all(&dev.hist.val_loss, &h.val_loss);
+    println!("FIT_ON_PARITY_CNN case={label} epochs={epochs} vs=cpu-fit req2={ok} gate={gate}");
+    if gate {
+        assert!(
+            ok,
+            "{label}: History が CPU の fit と REQ-2 統一複合判定を満たさない: {:?} / {:?}",
+            dev.hist, h
+        );
+    }
+}
+
+trait Fixture: Sized + fandhe_ai_tensor_core::Element {
+    fn fixture(n: usize, nv: usize) -> (Tensor<Self>, Tensor<Self>);
+}
+impl Fixture for f32 {
+    fn fixture(n: usize, nv: usize) -> (Tensor<f32>, Tensor<f32>) {
+        (mse_target(n, 2, 0.3), mse_target(nv, 2, 0.9))
+    }
+}
+impl Fixture for i32 {
+    fn fixture(n: usize, nv: usize) -> (Tensor<i32>, Tensor<i32>) {
+        (labels(n, 3), labels(nv, 3))
+    }
+}
+
+#[test]
+fn cnn_fit_on_matches_cpu_fit_short_run() {
+    fit_vs_fit_on_dispatch(2, true);
+}
+
+/// 長い学習は合否に使わず、観測として 1 行出力する（承認記録 決定 4）。
+#[test]
+fn cnn_fit_on_long_run_is_observed_only() {
+    fit_vs_fit_on_dispatch(15, false);
+}
+
+fn fit_vs_fit_on_dispatch(epochs: usize, gate: bool) {
+    fit_vs_fit_on::<f32>(&format!("mse epochs={epochs}"), epochs, gate);
+    fit_vs_fit_on::<i32>(&format!("ce epochs={epochs}"), epochs, gate);
+}
+
+// ---------------------------------------------------------------- E1 の拒否
+
+fn fit_on_err(
+    m: &mut Sequential,
+    device: Device,
+    x: &Tensor<f32>,
+    y: &Tensor<f32>,
+) -> AutodiffError {
+    m.fit_on(device, x, y, FitConfig::new(1, BATCH))
+        .expect_err("拒否されるはず")
+}
+
+fn unsupported_msg(e: &AutodiffError) -> String {
+    match e {
+        AutodiffError::Backend(BackendError::Unsupported(m)) => m.clone(),
+        other => panic!("Unsupported を期待: {other:?}"),
+    }
+}
+
+fn mse_model(m: Sequential) -> Sequential {
+    compiled(m, sgd(0.05), Loss::Mse)
+}
+
+/// 呼び出しごとに `make_tape` の回数を数える（store・tape を作る前に拒否されたことの確認）。
+struct HookGuard;
+impl HookGuard {
+    fn counting(counter: &Rc<Cell<usize>>) -> HookGuard {
+        let base = FitOnHooks::current();
+        let c = Rc::clone(counter);
+        HOOKS_OVERRIDE.with(|h| {
+            *h.borrow_mut() = Some(FitOnHooks {
+                make_tape: Rc::new(move |d| {
+                    c.set(c.get() + 1);
+                    crate::tape_for(d)
+                }),
+                run_chain: base.run_chain,
+            });
+        });
+        HookGuard
+    }
+}
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        HOOKS_OVERRIDE.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn e1_rejects_unsupported_cnn_structures_before_store_creation() {
+    let x = images(N_TRAIN, 0.0);
+    let y = mse_target(N_TRAIN, 2, 0.3);
+    let conv = |m: Sequential| {
+        m.add_conv2d(1, 2, [3, 3], [1, 1], [0, 0], [1, 1], 1, 31)
+            .unwrap()
+    };
+    let table: Vec<(&str, &str, Sequential)> = vec![
+        (
+            "MaxPool2d",
+            "先頭 MaxPool2d",
+            Sequential::new()
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap()
+                .add_flatten(1, 3)
+                .add_linear(9, 2, 1)
+                .unwrap(),
+        ),
+        (
+            "Linear",
+            "Flatten なしの Conv→Linear",
+            conv(Sequential::new()).add_linear(4, 2, 1).unwrap(),
+        ),
+        (
+            "Flatten",
+            "Flatten (1,2)",
+            conv(Sequential::new())
+                .add_flatten(1, 2)
+                .add_linear(4, 2, 1)
+                .unwrap(),
+        ),
+        (
+            "Flatten",
+            "Flatten 2 回",
+            conv(Sequential::new())
+                .add_flatten(1, 3)
+                .add_flatten(1, 3)
+                .add_linear(32, 2, 1)
+                .unwrap(),
+        ),
+        (
+            "Flatten",
+            "Flatten で終わる列",
+            conv(Sequential::new()).add_flatten(1, 3),
+        ),
+        (
+            "Conv2d",
+            "Flatten 後の Conv2d",
+            conv(Sequential::new())
+                .add_flatten(1, 3)
+                .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 32)
+                .unwrap(),
+        ),
+        (
+            "Sigmoid",
+            "Conv2d 直後の Sigmoid",
+            conv(Sequential::new()).add_sigmoid(),
+        ),
+        (
+            "Tanh",
+            "Conv2d 直後の Tanh",
+            conv(Sequential::new()).add_tanh(),
+        ),
+        (
+            "Gelu",
+            "Conv2d 直後の GELU",
+            conv(Sequential::new()).add_gelu(),
+        ),
+        (
+            "Relu",
+            "MaxPool2d 直後の ReLU",
+            conv(Sequential::new())
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap()
+                .add_relu(),
+        ),
+        (
+            "Conv2d",
+            "Linear→Conv2d",
+            Sequential::new()
+                .add_linear(4, 4, 1)
+                .unwrap()
+                .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 33)
+                .unwrap(),
+        ),
+        (
+            "Reparam",
+            "再パラメータ化 Conv2d",
+            conv(Sequential::new())
+                .parametrize_weight_norm(0, Some(0))
+                .unwrap(),
+        ),
+        (
+            "Conv1d",
+            "Conv1d との混在",
+            conv(Sequential::new())
+                .add_conv1d(1, 1, 1, 1, 0, 1, 1, 1)
+                .unwrap(),
+        ),
+        (
+            "AvgPool2d",
+            "AvgPool2d との混在",
+            conv(Sequential::new())
+                .add_avg_pool2d([2, 2], None, [0, 0], true)
+                .unwrap(),
+        ),
+    ];
+    for (kind, what, m) in table {
+        let _g = rng_lock();
+        let counter = Rc::new(Cell::new(0usize));
+        let _h = HookGuard::counting(&counter);
+        let mut m = mse_model(m);
+        let msg = unsupported_msg(&fit_on_err(&mut m, Device::Cpu, &x, &y));
+        assert!(
+            msg.contains(kind),
+            "{what}: 層種名 {kind} が理由文に出ない: {msg}"
+        );
+        assert!(msg.contains("層 "), "{what}: 位置が出ない: {msg}");
+        assert_eq!(
+            counter.get(),
+            0,
+            "{what}: store（tape）を作る前に拒否されること"
+        );
+    }
+}
+
+#[test]
+fn e1_rejects_adam_family_and_zero_width_for_cnn() {
+    let x = images(N_TRAIN, 0.0);
+    let y = mse_target(N_TRAIN, 2, 0.3);
+    let _g = rng_lock();
+    for opt in [
+        Optimizer::Adam(AdamConfig::default()),
+        Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+    ] {
+        let counter = Rc::new(Cell::new(0usize));
+        let _h = HookGuard::counting(&counter);
+        let mut m = compiled(cnn(2), opt, Loss::Mse);
+        let msg = unsupported_msg(&fit_on_err(&mut m, Device::Cpu, &x, &y));
+        assert!(msg.contains("SGD"), "{msg}");
+        assert_eq!(counter.get(), 0);
+    }
+    let mut m = mse_model(cnn(0));
+    let msg = unsupported_msg(&fit_on_err(
+        &mut m,
+        Device::Cpu,
+        &x,
+        &mse_target(N_TRAIN, 0, 0.0),
+    ));
+    assert!(msg.contains("幅"), "{msg}");
+}
+
+#[test]
+fn device_layer_flags_gate_cnn_to_cpu_only() {
+    use crate::compat::sequential::fit_on_precheck::device_fit_caps;
+    assert!(device_fit_caps(Device::Cpu).cnn_layers);
+    assert!(!device_fit_caps(Device::Cuda(0)).cnn_layers);
+    #[cfg(target_os = "macos")]
+    assert!(!device_fit_caps(Device::Metal).cnn_layers);
+    // 未登録のデバイスは fail-closed。
+    assert!(!device_fit_caps(Device::Rocm(0)).cnn_layers);
+    let m = cnn(2);
+    let plan = m.fit_on_layer_plan("Sequential::fit_on").unwrap();
+    assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
+    for d in [Device::Cuda(0), Device::Rocm(0)] {
+        let msg = match plan.check_device_layers(d, "ctx") {
+            Err(BackendError::Unsupported(m)) => m,
+            other => panic!("Unsupported を期待: {other:?}"),
+        };
+        assert!(msg.contains("Conv2d"), "{msg}");
+    }
+    // Dense の計画は層フラグの影響を受けない。
+    let dense = Sequential::new().add_linear(2, 2, 1).unwrap();
+    let dp = dense.fit_on_layer_plan("Sequential::fit_on").unwrap();
+    assert!(dp.check_device_layers(Device::Cuda(0), "ctx").is_ok());
+}
+
+// ---------------------------------------------------------------- ホストと同じ形状エラー
+
+fn norm(e: &AutodiffError) -> String {
+    format!("{e:?}").replace("Sequential::fit_on:", "Sequential::fit:")
+}
+
+#[test]
+fn shape_errors_after_e1_match_host_fit() {
+    let _g = rng_lock();
+    let y = mse_target(N_TRAIN, 2, 0.3);
+    let bad_inputs: Vec<(&str, Tensor<f32>)> = vec![
+        (
+            "チャネル数違い",
+            Tensor::new(vec![0.1f32; N_TRAIN * 2 * 36], &[N_TRAIN, 2, 6, 6]).unwrap(),
+        ),
+        (
+            "rank 2 の入力",
+            Tensor::new(vec![0.1f32; N_TRAIN * 36], &[N_TRAIN, 36]).unwrap(),
+        ),
+        (
+            "空間が小さすぎる入力",
+            Tensor::new(vec![0.1f32; N_TRAIN * 4], &[N_TRAIN, 1, 2, 2]).unwrap(),
+        ),
+    ];
+    for (what, x) in &bad_inputs {
+        let mut a = mse_model(cnn(2));
+        let ea = a
+            .fit_on(Device::Cpu, x, &y, FitConfig::new(1, BATCH))
+            .expect_err(what);
+        let mut b = mse_model(cnn(2));
+        let eb = b.fit(x, &y, FitConfig::new(1, BATCH)).expect_err(what);
+        assert_eq!(
+            norm(&ea),
+            norm(&eb),
+            "{what}: ホストの fit と同じエラーになること"
+        );
+    }
+    // MSE の y の形状違い。
+    let x = images(N_TRAIN, 0.0);
+    let ybad = mse_target(N_TRAIN, 3, 0.3);
+    let mut a = mse_model(cnn(2));
+    let ea = a
+        .fit_on(Device::Cpu, &x, &ybad, FitConfig::new(1, BATCH))
+        .expect_err("y 形状");
+    let mut b = mse_model(cnn(2));
+    let eb = b
+        .fit(&x, &ybad, FitConfig::new(1, BATCH))
+        .expect_err("y 形状");
+    assert_eq!(
+        std::mem::discriminant(&ea),
+        std::mem::discriminant(&eb),
+        "{ea:?} / {eb:?}"
+    );
+}
+
+#[test]
+fn ce_with_rank4_output_passes_e1_and_fails_with_a_typed_error() {
+    // Conv だけのモデル + CE は E1 では拒否せず（`Unsupported` にしない）、store 生成後の目標検査が型付きエラーで
+    // 失敗させる。ホストの fit は `Shape` エラー、fit_on は `InvalidArgument`（rank 2 でない出力）で、variant は
+    // 異なる（決定記録 §17 の #4494 の節に記録。どちらも書き込み前に失敗し、重みは変わらない）。
+    let _g = rng_lock();
+    let x = images(N_TRAIN, 0.0);
+    let y = labels(N_TRAIN, 3);
+    let build = || {
+        compiled(
+            Sequential::new()
+                .add_conv2d(1, 2, [3, 3], [1, 1], [0, 0], [1, 1], 1, 41)
+                .unwrap(),
+            sgd(0.05),
+            Loss::CrossEntropy,
+        )
+    };
+    let ea = build()
+        .fit_on(Device::Cpu, &x, &y, FitConfig::new(1, BATCH))
+        .expect_err("rank 4 出力に CE");
+    let eb = build()
+        .fit(&x, &y, FitConfig::new(1, BATCH))
+        .expect_err("rank 4 出力に CE");
+    assert!(
+        !matches!(ea, AutodiffError::Backend(BackendError::Unsupported(_))),
+        "E1 で Unsupported にしない: {ea:?}"
+    );
+    assert!(matches!(ea, AutodiffError::InvalidArgument(_)), "{ea:?}");
+    assert!(!matches!(eb, AutodiffError::Backend(_)), "{eb:?}");
+}
+
+// ---------------------------------------------------------------- 静的規則と実チェーンの一致
+
+#[test]
+fn accepted_structures_actually_train_on_the_chain() {
+    // E1 が通す構造は、実チェーンでも 1 epoch 学習できる（E1 の規則とチェーンの範囲の食い違いを検出する）。
+    let _g = rng_lock();
+    let x = images(N_TRAIN, 0.0);
+    let cv = |cin: usize, cout: usize, seed: u64| {
+        move |m: Sequential| {
+            m.add_conv2d(cin, cout, [3, 3], [1, 1], [0, 0], [1, 1], 1, seed)
+                .unwrap()
+        }
+    };
+    // (名前, モデル, 出力 y)
+    let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
+        (
+            "Conv だけ（rank 4 出力・MSE）",
+            cv(1, 2, 51)(Sequential::new()),
+            Tensor::new(vec![0.2f32; N_TRAIN * 2 * 4 * 4], &[N_TRAIN, 2, 4, 4]).unwrap(),
+        ),
+        (
+            "Conv+ReLU+Pool（rank 4 出力）",
+            cv(1, 2, 52)(Sequential::new())
+                .add_relu()
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap(),
+            Tensor::new(vec![0.2f32; N_TRAIN * 2 * 2 * 2], &[N_TRAIN, 2, 2, 2]).unwrap(),
+        ),
+        (
+            "活性化なしの中間 Linear",
+            cv(1, 2, 53)(Sequential::new())
+                .add_flatten(1, 3)
+                .add_linear(32, 5, 1)
+                .unwrap()
+                .add_linear(5, 2, 2)
+                .unwrap(),
+            mse_target(N_TRAIN, 2, 0.1),
+        ),
+        (
+            "末尾 ReLU の Linear",
+            cv(1, 2, 54)(Sequential::new())
+                .add_flatten(1, 3)
+                .add_linear(32, 2, 1)
+                .unwrap()
+                .add_relu(),
+            mse_target(N_TRAIN, 2, 0.1),
+        ),
+        (
+            "Pool の連続",
+            cv(1, 2, 55)(Sequential::new())
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap()
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap()
+                .add_flatten(1, 3)
+                .add_linear(2, 2, 1)
+                .unwrap(),
+            mse_target(N_TRAIN, 2, 0.1),
+        ),
+        (
+            "p = 0 の Dropout を含む",
+            cv(1, 2, 56)(Sequential::new())
+                .add_dropout(0.0)
+                .unwrap()
+                .add_flatten(1, 3)
+                .add_linear(32, 2, 1)
+                .unwrap(),
+            mse_target(N_TRAIN, 2, 0.1),
+        ),
+        (
+            "padding 付き MaxPool2d",
+            cv(1, 2, 57)(Sequential::new())
+                .add_max_pool2d([3, 3], Some([2, 2]), [1, 1], [1, 1])
+                .unwrap()
+                .add_flatten(1, 3)
+                .add_linear(8, 2, 1)
+                .unwrap(),
+            mse_target(N_TRAIN, 2, 0.1),
+        ),
+    ];
+    for (name, m, y) in cases {
+        let mut m = mse_model(m);
+        m.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, BATCH))
+            .unwrap_or_else(|e| panic!("{name}: E1 は通るが学習に失敗: {e:?}"));
+    }
+}
+
+#[test]
+fn p5_entries_still_reject_cnn() {
+    let m = cnn(2);
+    let tape = crate::tape_for(Device::Cpu).unwrap();
+    assert!(matches!(
+        m.init_device_param_store(&tape),
+        Err(BackendError::Unsupported(_))
+    ));
+}
