@@ -818,3 +818,20 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **#4390 への申し送り**: 部品は出力だけを返し、中間値（射影後の q・k・v の head・softmax の重み・結合後の値）は返さない。backward では同じ核の再計算（決定的なので bit は変わらない）か、中間値を返す `_with_saved` 版を足す。学習チェーン（`encode_train_chain`）へ分岐を入れる際は `ResidentChainLayer` を学習側の層記述へ広げる。
 - **#4391 以降への申し送り**: MHA と Linear・Embedding・LayerNorm の接続（rank 3 と rank 2 の橋渡し）、facade の `Sequential` から層列への写像と E1・eval チェーンの解除、マスク・causal・`key_padding_mask`・kdim／vdim・低精度は対象外のまま。
 - **未検証**: GPU（CUDA・Metal・ROCm）での MHA forward は未実装のため未実測。
+
+### #4390 の実装結果（常駐チェーンの MultiheadAttention backward。規範ではない）
+
+- **場所**: 部品フック `BackendOps::multihead_attention_backward_device_tracked` と offset の束 `MhaBackwardGradOffsets`（`tensor-core/src/backend_ops.rs`。既定は `Unsupported`）、CPU 実装 `backend-cpu/src/ops_train_chain_mha.rs`（forward と前処理・中間値の再計算を共有）、ノード `ResidentChainNode::MultiheadAttention` と専用の学習経路 `autodiff/src/optim/device_store/train_chain/mha_train.rs`（入口は既存の `train_step_device_chain_nodes_with_loss` のまま。新しい公開名はない。facade は変えていない）。
+- **範囲**: MHA だけのノード列（連続可）・MSE（mean）・SGD（momentum・nesterov は `step()` と同じ前提条件）。入力・目標は rank 3 `[B, L, E]`。Linear・LayerNorm・Conv2d との混在は `Unsupported`、CrossEntropy・Adam 系は `InvalidArgument`。中間バッファの step 間再利用・`_into`・Graph capture は使わない（毎 step 確保。最適化は後続）。新しい `PART_*`（能力ラッチ）は足していない。MSE の scale は y の全要素数（`B*L*E`）で計算する。`fit_on` の E1 と eval チェーンの MHA の扱いは変えていない。
+- **中間値の扱い**: 部品は forward と同じ関数・同じ順で中間値を再計算する（`_with_saved` 版は足していない）。再計算は決定的なので bit は変わらない。保存方式は性能最適化として後続に回す。
+- **拒否（演算の発行前・型付きエラー）**: テープ不一致・bias の不揃い・`E % H != 0`・重複スロット（`InvalidArgument`/`TapeMismatch`）、被覆漏れ・混在・空のバッチ（`Unsupported`）、x の rank・weight `[E, E]`・bias `[E]`・y の形状の不一致（`ShapeMismatch`）。部品側（CPU）も形状・head 数・bias の all-or-none・勾配バッファ内の offset の範囲と重なり・要素数の積を、最初の書き込みより前に検査し直し、8 本の勾配を全部計算し終えてからまとめて書く（all-or-nothing）。
+- **失敗の境界**: forward・損失・最終層の backward（最初の勾配書き込みより前）の `Unsupported` はそのまま返り poison しない。2 層目以降の backward・SGD 段の `Unsupported` は書き込み後なので `KernelLaunchFailed` に変換して poison する（LayerNorm・Conv2d と同じ）。中間バッファは `train_chain_hold` へ退避する（mock テストで固定）。
+- **bit 一致（CPU・実測）**: 部品は Tape（`grad::vjp`）が各ノードで呼ぶ関数を同じ順で呼ぶ。2 次元 matmul は `gemm_fp32_strict`、rank 4 は `gemm_batched_fp32_strict`（末尾 2 軸の転置 view）、softmax と bias 勾配の数値核は `autodiff` から `tensor-core::attention_grad_ref`（`softmax_vjp_rows`・`bias_grad_rows_f64`）へ逐語で移し、Tape と部品が同じ核を呼ぶ。`dx` は Tape が x の 3 本の reshape ノードを生成の逆順に累積する `((dv + dk) + dq)` の順で加える。比較は `backend-cpu/tests/mha_backward_device_parity.rs`。参照経路はテスト内で組んだ Tape 側の演算（`MultiheadAttentionVars::forward` → `mse_loss` → `DeviceParamStore::backward` → `step`）で、チェーンの部品を一切共有しない。
+  - 部品単体: (B, L, E, H) = (2,5,8,2)・(1,1,4,1)・(3,7,12,3)・(2,4,6,6)（Dh = 1）・(2,9,16,1)・(4,16,32,4)、bias の有無、NaN・±inf・±0・非正規化数・大きな値を含む入力で、`dx` と 8 本の勾配が `to_bits()` 一致（NaN はクラス一致）。
+  - チェーン単位（step ごとの loss・最後の step の全パラメータ勾配・更新後パラメータ）: 1 層・MHA → MHA・3 層・batch 1・SGD の momentum 0／> 0／nesterov で bit 一致。複合判定へ切り替えた構成はなく、所有者へ戻す対象はない。tolerance・定数・判定式は変えていない。学習が発散して NaN 同士の比較（クラス一致）に潜らないよう、weight を `1/sqrt(E)` に縮め、参照の loss と勾配が有限で loss が減ることを各比較で確かめる。
+  - **感度確認**: `dx` の累積順を `((dq + dk) + dv)` に変える・scale の乗数を `1.0000001` 倍にする・`dk` を落とすと、部品単体とチェーンの比較が bit 不一致で落ちる（確認後に元へ戻した）。初版のテストは重みが大きく学習が NaN に発散して、`dx` を壊しても落ちなかった（NaN 同士がクラス一致になるため）。上の有限性の検査はこの反省による。
+- **置き場の判断**: 同一デバイスの比較は facade の `src/` ではなく `backend-cpu/tests/` に置いた（#4389 と同じ。`api_surface` の許可リストを変えないため）。
+- **CUDA・Metal・ROCm は未実装（所有者判断が要る事項）**: 3 つとも新しいフックは既定の `Unsupported` のままで、MHA を含むチェーンは書き込み前に止まる。デバイス入出力から起動する経路に新しい `unsafe` が要るため、§14 に従い security-auditor の監査と所有者の確認へ戻す。実機テスト（`#[ignore]`）は追加していない。実機 parity は未実測。
+- **#4391 以降への申し送り**: facade の `Sequential` から層列への写像と E1 の解除、eval チェーンとの統合、MHA と Linear・Embedding・LayerNorm の接続（rank 3 と rank 2 の橋渡し）、`add_transformer_encoder` の扱い、マスク・causal・`key_padding_mask`・kdim／vdim・seq-first・低精度、Adam 系のノード版入口、中間値の保存（`_with_saved`）・`_into`・バッファ再利用・Graph capture による最適化は対象外のまま。
+- **#4478（Conv2d backward）との統合**: 共有の数値核を別名のモジュール `tensor-core/src/attention_grad_ref.rs` に置いた（#4478 が追加する `grad_reduce_ref.rs` との衝突を避けるため）。#4478 のマージ後に `grad_reduce_ref` へ統合できる（本 PR では行わない）。
+- **未検証**: GPU（CUDA・Metal・ROCm）での MHA backward は未実装のため未実測。

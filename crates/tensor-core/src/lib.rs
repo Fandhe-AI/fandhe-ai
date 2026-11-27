@@ -163,6 +163,7 @@
 pub mod adaptive_pool3d;
 #[doc(hidden)]
 pub mod alloc;
+pub mod attention_grad_ref;
 mod backend_ops;
 pub mod binning;
 mod broadcast;
@@ -219,11 +220,11 @@ pub use backend_ops::{
     ChecksumReadout, Conv2dParams, Conv3dParams, DeviceChainScope, DeviceMatrixLayout, EighFactors,
     EmbeddingGradTarget, GemmChecksum, GruBackwardOutput, GruPointwiseOutput, HuberKind,
     InterpolateMode, KlDivTarget, LambMoments, LambStepConfig, LambStepSegment,
-    LayerNormBackwardOutput, LstmPointwiseOutput, MatrixNormOrd, MhaForwardDeviceParams,
-    MseReduction, Pool2dParams, QrFactors, RmsPropOptionalBuffers, RmsPropStepConfig,
-    RmsPropStepSegment, ScatterReduce, SegmentKey, SegmentResource, SegmentRun, SgdStepConfig,
-    SgdStepSegment, SlogdetFactors, SvdFactors, TrainChainCaptureLayer, TrainChainCapturePlan,
-    UnaryElementwiseOp, UniqueExtOutput, VectorNormOrd, argmax_rows_plan,
+    LayerNormBackwardOutput, LstmPointwiseOutput, MatrixNormOrd, MhaBackwardGradOffsets,
+    MhaForwardDeviceParams, MseReduction, Pool2dParams, QrFactors, RmsPropOptionalBuffers,
+    RmsPropStepConfig, RmsPropStepSegment, ScatterReduce, SegmentKey, SegmentResource, SegmentRun,
+    SgdStepConfig, SgdStepSegment, SlogdetFactors, SvdFactors, TrainChainCaptureLayer,
+    TrainChainCapturePlan, UnaryElementwiseOp, UniqueExtOutput, VectorNormOrd, argmax_rows_plan,
     checked_gemm_batched_output_len, gemm_batched_via_per_batch_gemm,
     gemm_batched_via_per_batch_gemm_fp32_strict, normalize_batched_operand, ops_for,
 };
