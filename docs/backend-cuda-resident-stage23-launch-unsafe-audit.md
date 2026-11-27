@@ -481,3 +481,63 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 - 既知のリスク: autodiff 内部の `train_step_device_chain_nodes_with_loss` を直接呼ぶと、MHA → Linear の混在列で「Linear の勾配を書いたあとに MHA backward が `Unsupported`（#4508 まで）」になり、`KernelLaunchFailed`・poison へ変換される（#4541 の Conv2d forward と同じ状態）。公開経路は `fit_on` の E1（`DeviceFitCaps.multihead_attention = false`）と `layer_is_resident_unsupported` が MHA を拒否するため到達しない。どちらも変えていない。
 - 未検証・範囲外: GB10 の実測、MHA backward（#4508。softmax の VJP の新設 N-2 は #4508 で承認を受ける）、`fit_on` の CUDA 解放（#4510）、Graph capture 中の MHA（拒否のまま）、Metal・ROCm の MHA 部品、転置の起動数を減らす最適化（permute カーネルの新設には別承認が要る）、中間値の保存（`_with_saved`）。
 - 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
+
+## 21. #4508（MultiheadAttention backward）で N-2 の新設が要ると確定した記録と承認の依頼
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を、#4506 が §19 を、#4507 が §20 を使っているため、本節は §21 とした（並列の兄弟 issue が §21 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-2 は承認されていない。** 受入基準 1〜4 は未達で、#4508 は所有者の承認待ちのまま開いている。
+
+### 21.1 確定事項（基準コミット `f91fb660e`）
+
+MHA backward の実装には、softmax の VJP（§6 N-2）の新設が要る。§15 条件 1 は N-1〜N-7 を「実装 PR で新設が要ると確定した時点で個別に承認を得る」としており、N-2 の承認の記録はまだない（#4508・#4501 のコメント、§15 を確認した。#4507 の §20 も「N-2 は #4508 で承認を受ける」と書くのみ）。
+
+| 事実 | 出典 |
+|------|------|
+| CUDA の Tape は softmax の VJP をホストで計算する（`Op::Softmax` → `softmax_vjp_along` → `softmax_vjp_rows`） | `crates/autodiff/src/grad.rs:386`・`:7118` |
+| `softmax_vjp_rows` の数値契約: 行ごとに `term = g[idx] * y[idx]` を **f32 で丸めて**から `dot_acc: f64` へ軸の昇順に逐次加算し、`(y as f64) * (g as f64 - dot_acc)` を f64 で計算して 1 回だけ f32 へ丸める | `crates/tensor-core/src/attention_grad_ref.rs:25-` |
+| 既存の CUDA `log_softmax_backward` は式が違い（`dx = g − exp(y)·Σg`。要素積がなく `expf` を使う）、起動もホスト入力専用で CU-1〜CU-9 にも入っていない。再利用も移設も承認範囲の外 | `crates/backend-cuda/src/kernels_log_softmax_backward.rs`、`log_softmax_backward.rs` |
+| 既存の起動の合成（`launch_binary_resident(Mul)` と f64 の軸縮約）では dot が f32 に丸められ、第 2 段を f64 で保つ起動もないため bit 一致しない | `elementwise.rs:615`、`reduce.rs` |
+| 起動ヘルパーはカーネルと起動 config を引数で受けない（承認条件 3）ため、汎用の起動へカーネルを差し替える形も取れない | §15 |
+| `launch_three_buffer_resident`（private。`(a, b, out, ints.., floats..)`）は子モジュールに置けば新しい unsafe ブロックなしで 3 本バッファのカーネルを起動できるが、到達範囲が広がる | `elementwise.rs:853` |
+
+§6 N-2 の「未確認」欄は次のとおり確定する（§6 の表自体は書き換えない）。前半は f32 の積、後半は f64 で 1 回だけ丸める。§6 の「`(y as f64)*(g as f64 - dot)`」は前半の f32 積を落とした理解だった。
+
+### 21.2 新設するカーネルの契約（案。承認対象）
+
+- 名前は `softmax_vjp_f32` などとする。入力 `y`・`g`、出力 `dx`。`rows`・`cols` をスカラー引数で受ける（MHA は `[B,H,L,L]` で `cols = L`）。
+- **1 行を 1 スレッドが逐次に処理する**（butterfly 縮約は使わない）。積は `__fmul_rn(g, y)` で f32 に丸めて FMA への縮約を防ぎ、`double` へ広げて昇順に加算する。出力は `(float)((double)y * ((double)g - acc))`。inf・NaN の伝播はホストと同じ式の結果に任せる。
+- REQ-8: `row < rows` のグリッドストライドまたは早期 return、行の起点は `long long`。ホスト側で `rows*cols == len`・`i32::MAX` 以下・`out.len() == y.len() == g.len()` を等値で検査し、`rows == 0 || cols == 0` は起動しない（条件 4）。
+- `float4` は使わずスカラーのロードだけにする（§3 (f) に当たらない）。3 本のバッファは `__restrict__` で別領域を渡す（§3 (e)）。
+
+### 21.3 承認を求める起動形（いずれも承認済みではない。選ぶのは所有者）
+
+| 案 | 内容 | unsafe の増減 | 論点 |
+|----|------|---------------|------|
+| (A) | `elementwise` の子モジュールにカーネルを置き、`launch_three_buffer_resident`（`ints = [rows, cols]`）で起動する | 新しいブロック 0。到達カーネルが 1 本増える | §13 の「件数が同じでも到達範囲が広がる」に当たる。§19 (ii-a) と同じ判断事項 |
+| (B) | 専用モジュール（例 `softmax_vjp.rs`）に専用の起動ブロックを 1 つ新設する | +1 | 到達範囲はこのカーネルだけに閉じる |
+| 不採用 | D2H でホストの `softmax_vjp_rows` を呼ぶ | — | §8・§12 の転送予算（D2H ≤ 1・待ち ≤ 1）を超える |
+
+### 21.4 backward の残りの起動列（見込み。静的な読みであり、実装 PR が bit 一致で確かめる）
+
+| 段 | 見込み | 要確認 |
+|----|--------|--------|
+| forward の中間値の再計算 | #4507 の `launch_forward` と同じ列。ワークスペースを拡張し同じロックの中で積む | — |
+| dA・dW（射影 4 本） | `launch_gemm_dw_device`・`launch_gemm_dinput_device`（§5） | CUDA の Tape の `gemm_fp32_strict` が選ぶカーネルと一致するか |
+| bias 勾配 | `launch_bias_reduce`（N-7。private のため可視性変更を明記）または `launch_sum_axis_generic_into` | `bias_grad_rows_f64` との bit 一致。`B*L == 1` の直接コピー（`-0.0` を保つ） |
+| batched GEMM 4 本 | `launch_tiled_f32_batched_into` | 末尾 2 軸の転置（N-4）の扱い。`gemm_batched_fp32_strict` とカーネル選択が同じか |
+| scale の `mul` | `launch_binary_resident(Mul)` と準備済みスケール定数（#4507 の案 A） | — |
+| `dx = ((dv + dk) + dq)` | `launch_binary_resident(Add)` を 2 回 | — |
+| head の結合・分割の逆 | 転置の合成（N-1・N-4） | — |
+
+再利用のどれかで bit 一致しないと分かった場合は、その時点で新設候補（N-4・N-7）へ移し、改めて承認を受ける。CPU 部品の順序は `crates/backend-cpu/src/ops_train_chain_mha.rs:381-`（8 本の勾配は全部計算してから書く all-or-nothing）。
+
+### 21.5 転送予算とワークスペース
+
+step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 のものを再利用する。ワークスペースは grow-only で `FencedRetire` を使う（承認条件 5(g)）。準備段の H2D が予算に入るかは、#4507 と同じく所有者の確認待ち。
+
+### 21.6 所有者に判断してほしい事項
+
+- N-2 の新設を承認するか
+- 起動形を (A)・(B) のどちらにするか。(A) なら `launch_three_buffer_resident` の到達範囲を広げてよいか（N-6 の判断と揃えるか）
+- 2h の目安を超えるため sub-issue へ分解するか（案: カーネルと単体 parity → 部品の結線と実機 parity → autodiff の結線）
+
+承認の記録が出るまで、#4508 の実装には着手しない。
