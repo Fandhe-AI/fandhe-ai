@@ -1,0 +1,89 @@
+RULE-mlp-4393: MLP の GPU fit parity の合否基準（事前登録）
+================================================================
+
+固定日: 2026-11-27
+固定の時点で、この RULE は実機（CUDA・Metal）の実測値を 1 件も含まない。
+正: docs/compat-gpu-fit-entry-decision.md §10（数値一致）・§12（転送回数）・§13（承認結果）・§17（#4378・#4393）。
+対象: MLP（Linear + ReLU／Sigmoid／Tanh／GELU。Metal は ReLU のみ）。CNN・Transformer は #4523、ROCm は #3159、
+loss の epoch 単位の読み出しは #4435 で扱う（本 RULE の対象外）。
+tolerance（RELATIVE_TOLERANCE／ABSOLUTE_RESCUE_THRESHOLD）・REQ-2 判定式・REQ2_MEASURED・baseline は変えない。
+
+1. 対象の行（各行は独立したプロセス 1 本。run 数は 5）
+------------------------------------------------------
+共通引数: cargo test -p fandhe-ai --release --lib <テストパス> -- --ignored --exact --test-threads=1 --nocapture
+(C5 のみ -p fandhe-ai-backend-cuda を使う)
+
+Metal（M 行。macOS 実機）:
+  M1 compat::training::fit_on_parity_tests_4378::metal::fit_on_matches_same_device_tape_reference
+  M2 compat::training::fit_on_parity_tests_4378::metal::fit_on_matches_cpu_fit_short_run
+  M3 compat::training::fit_on_parity_tests_4378::metal::unobserved_readback_matches_observed_and_cpu_fit
+  M4 compat::training::fit_on_parity_tests_4378::metal::long_run_observation
+  M5 compat::training::fit_on_parity_tests_4378::metal::fit_on_transfer_counts_are_recorded   (転送記録)
+
+CUDA（C 行）:
+  C1 compat::training::fit_on_parity_tests_4378::cuda::fit_on_matches_same_device_tape_reference
+  C2 compat::training::fit_on_parity_tests_4378::cuda::fit_on_matches_cpu_fit_short_run
+  C3 compat::training::fit_on_parity_tests_4378::cuda::unobserved_readback_matches_observed_and_cpu_fit
+  C4 compat::training::fit_on_parity_tests_4378::cuda::long_run_observation
+  C5 (-p fandhe-ai-backend-cuda --lib) fit_on_transfer_diag_tests_4393::fit_on_transfer_counts_are_recorded
+     (転送記録。fit_on の呼び出し列の再現)
+
+2. 既定設定
+-----------
+set_cuda_gemm_precision の opt-in（TF32 等）と FANDHE_AI_CUDA_GRAPH_TRAIN は使わない。
+テスト冒頭の assert_default_gpu_settings（C5 は assert_default_settings）が、設定されていれば値が 0 でも panic にする
+（fail-closed）。形状は小さく（入力 4・隠れ 6・出力 2〜3・学習 11 行・バッチ 4）、CUDA の Tensor Core 経路（TF32 は既定 OFF）・
+Metal の split-K の対象外に置く。baseline 方式は使わない。形状を変える場合は coding-rust.md の条件と各カーネルの決定記録に従う。
+
+3. 判定表（FIT_ON_PARITY 行の class 欄で区別する）
+---------------------------------------------------
+class=ii  浮動小数点値（cmp 由来）: loss・step_loss・val_loss・final_params・predict・ckpt_state・ckpt_file・vm_state・
+          val_logits・val_accuracy・step_grad・es_fed_loss・ckpt_fed_val_loss・rb_loss・rb_es_fed・rb_ckpt_fed 等
+  - 同一デバイスの Tape 参照: 既定は judge=bits（bit 一致。NaN はクラス一致）。
+    CE × Adam／AdamW（c・e3）は judge=req2 の LossGrad（決定 11）。全 step の loss と更新に使った勾配は REQ-2 で合否を決め、
+    更新後のパラメータ由来の量は observe（合否に使わない）。
+    REQ2_MEASURED に登録した（機材キー, 構成名）だけを req2 にする。登録の無い機材は bits のまま。
+  - CPU の fit: 短い学習（3 epoch）は REQ-2 統一複合判定で合否を決める。長い学習（30 epoch。M4・C4）は observe で、
+    合否に使わない（決定 4）。
+class=iii 離散結果（exact／record 由来）: val_classes・predict_classes・stopped_epoch・es_best_epoch・ckpt_best_epoch・
+          ckpt_save_trace・val_metric_best_epoch・lr・rb_* の epoch 等
+  - (ii) の合格から導かず直接比べる。完全一致を要求するのは、bit 一致構成（judge=bits）か、§10 (iii) の前提
+    （logits の REQ-2 合格と首位クラスの分離、callback の比較式を f32 角点で評価しても判断が変わらない）が成り立つ入力だけ。
+    成り立たない入力は judge=record で記録にとどめる（合否に使わない）。
+class=pre 比較できることの前提: *_layout・*_shape・*_len_*・*_is_history*・*_present・*_finite・history_len・ckpt_saved・
+          step_grad_nonzero・readback_* 等。不成立なら失敗にする。比較できなかったことを成功にしない。
+
+4. 行の合格条件
+---------------
+- テストが pass していること。
+- FIT_ON_PARITY ... verdict=FAIL が 0 行であること。
+- verdict=undetermined の行（機材の不在）は pass として扱わない。その run は無効。
+- ログに "running 1 test" と "1 passed" が無い run（0 件実行）は無効。
+- M5・C5 は合否を持たない記録行（5 参照）。テストの pass は健全性（カウンタが 0 でないこと・loss が有限であること）
+  だけを意味する。
+
+5. 転送記録行（FIT_ON_TRANSFER。M5・C5）
+-----------------------------------------
+- 記録だけ。新しい baseline にしない（§12）。within=false は合否に使わない。§12 の承認済み上限を超えた事実として記録し、
+  止めて所有者へ戻す。上限の引き上げや測定の緩和はしない。
+- Metal（M5）: fit_on_with_callbacks の呼び出しだけを窓にし、backend-metal の診断カウンタ（encode・cmdbuf・
+  wait_until_completed・host_uploads／downloads とバイト数）の差分を取る。VAL_BATCH_LOG・TRAIN_STEP_GRAD_LOG は無効にする
+  （本番と同じ読み戻し）。Metal は統合メモリのため回数とバイト数だけを記録し、H2D の所要時間は記録しない。
+- CUDA（C5）: facade から直接数えた値ではない。fit_on_loop.rs の呼び出し列を backend-cuda 内で 1 スレッドに再現して数える
+  （facade 固有のホスト処理はデバイス呼び出しを持たず、コード監査で補う）。H2D の所要時間は upload 呼び出しの壁時計の合計と
+  回数で記録する。
+- c_e（スナップショットの取得回数）は実際の記録（保存・改善した epoch）から求める。上限側に倒した固定値は使わない。
+
+6. 外れたときの扱い（緩めない）
+-------------------------------
+- 未登録の機材（GB10・Metal 等）で judge=bits が外れ、同じ量の REQ-2 が全量合格した場合: 決定 2 に従う。#4394・#4395 が実測を
+  記録したうえで（機材キー, 構成名）を REQ2_MEASURED に足せる。別の機材の実測は流用しない。足すには人間の承認を経る。
+- REQ-2 も外れた場合（LossGrad の loss・勾配を含む）と、CPU の fit の短い学習が REQ-2 を外れた場合: 止めて所有者へ戻す。
+  入力・構成・許容誤差は選び直さない。
+- baseline の追加・更新は実機実測値のみ・人間承認必須。
+
+7. この RULE が保証しないこと
+------------------------------
+- ハンズオン相当の形状（784→128→10・CE × Adam）の parity。Metal では K=784 の forward が split-K の対象になりうるため、
+  CPU との比較は baseline 方式の領域に入る（実測と人間の承認が要る）。必要かどうかは所有者の判断事項（親 #4392・#4394 で扱う）。
+- CUDA の転送回数の facade 直接計数（再現による計数にとどまる）。

@@ -853,3 +853,12 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **追加したテスト**: `crates/facade/tests/compat_sequential_fit_on_transformer_encoder.rs`。M1（embedding → transformer_encoder → mean → linear）と M2（transformer_encoder 単独先頭）を、`Loss::Mse`+SGD・`CrossEntropy`+Adam・`CrossEntropy`+SGD と `fit_on_with_callbacks`（検証データ・EarlyStopping 付き）で `AutodiffError::Backend(BackendError::Unsupported)` になること、拒否の前後でパラメータが bit 一致すること、同じモデルにホストの `fit` が通ること（CPU へ黙ってフォールバックしていない対照）を確かめる。CI で走るのは `Device::Cpu` の 2 件。CUDA・Metal 実機の 2 件は `#[ignore]` で、理由文が層の語を含み `MemoryOps` を含まないこと（モデル判定まで進むこと）も確かめる。ROCm は `memory_ops()` が `None` で能力判定の段で止まり本件の証明にならないため置かない。
 - **未検証**: 実機テストは実行していない（未実測）。tolerance・判定式・許可リスト・CI は変えていない。
 - **後続への申し送り（起票は所有者の確認事項）**: `add_transformer_encoder` の扱いの決定（#4386）、Embedding・LayerNorm・MHA の E1 と eval チェーンの解除、rank 3 と rank 2 の橋渡し。対応が決まった後に、同一デバイスの独立参照との bit 一致・CPU の `fit` との REQ-2 統一複合判定（短い学習のみ）・離散結果の直接比較の結合テストを追加する。
+
+### #4393 の実装結果（MLP の GPU fit parity の事前登録。規範ではない）
+
+- **範囲**: 所有者決定（2026-11-27）で MLP 分に縮小済み。CNN・Transformer は #4523。新しいスイートは作らず、#4378 の `fit_on_parity_tests_4378.rs` を MLP の試験として流用した。
+- **合否基準の事前登録**: `docs/perf/logs/gpu-fit-parity-4392/RULE-mlp-4393.txt`（実機値を含まない）。(ii) 浮動小数点値・(iii) 離散結果・前提を分け、実行コマンド・無効 run の扱い・外れたときの扱いを書いた。
+- **`FIT_ON_PARITY` 行の `class=` 欄**: `ii`／`iii`／`pre`。出力と文書のための欄で、合否のゲート（`Mode`・`Judge`）は変えていない。分類は比較の入口で決まり、前提に当たる名前（形状・配置・長さ・履歴との同一性）だけ `pre` へ振る。
+- **既定設定の前提検査**: GPU の実機テストの冒頭で `FANDHE_AI_CUDA_GRAPH_TRAIN` 未設定・`CudaGemmPrecision::Fp32Strict` を fail-closed で確かめる。
+- **転送・待ち回数の記録**: Metal は `fit_on_with_callbacks` 1 回だけを窓にした記録専用テスト、CUDA は `fit_on_loop.rs` の呼び出し列を backend-cuda 内で再現して数える診断テスト（`fit_on_transfer_diag_tests_4393`。facade から直接数えた値ではない）。`FIT_ON_TRANSFER` 行に §12 の合計上限を並べるが、合否には使わず新しい baseline にもしない。
+- **未実測**: 実機テストは実行していない（GB10・Metal とも）。実測は #4394・#4395。

@@ -392,6 +392,9 @@ mod train_step_parts_sync_diag_tests_3224;
 // イシュー #4376: `download_many` が待ちを 1 回にまとめることの実機検証（兄弟配置の理由は同上）。
 #[cfg(test)]
 mod download_many_sync_diag_tests_4376;
+// イシュー #4393: `fit_on` 1 回ぶんの転送・待ち回数を、呼び出し列の再現で記録する実機診断（兄弟配置の理由は同上）。
+#[cfg(test)]
+mod fit_on_transfer_diag_tests_4393;
 // イシュー #3250: 常駐入力の行列積・推論チェーン層列が窓の中で入力 H2D を起こさないことの
 // 検証（兄弟配置の理由は同上）。
 #[cfg(test)]

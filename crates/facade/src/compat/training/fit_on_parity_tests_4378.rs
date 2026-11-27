@@ -50,6 +50,13 @@
 //!   長い学習は合否に使わず、離散結果を含めすべて観測として記録する（§13 判断 4）。
 //! - すべての比較は量ごとに `FIT_ON_PARITY ...` の 1 行を出力する（実機実測 #4392・#4394・#4395 で集計する）。
 //!
+//! # イシュー #4393 の追記（MLP の合否基準の事前登録）
+//! - 各 `FIT_ON_PARITY` 行に `class=ii|iii|pre`（浮動小数点値・離散結果・前提。[`quantity_class`]）を出す。
+//!   合否のゲートは変えない。合否基準は `docs/perf/logs/gpu-fit-parity-4392/RULE-mlp-4393.txt`。
+//! - 実機テストは冒頭で既定設定（`FANDHE_AI_CUDA_GRAPH_TRAIN` 未設定・`Fp32Strict`）を fail-closed で確かめる。
+//! - Metal は `fit_on_transfer_counts_are_recorded` が `fit_on_with_callbacks` 1 回の転送・待ち回数を `FIT_ON_TRANSFER`
+//!   行で記録する（記録専用。CUDA は backend-cuda の `fit_on_transfer_diag_tests_4393` が呼び出し列の再現で数える）。
+//!
 //! # 実行
 //! - CPU（CI）: `cargo test -p fandhe-ai --lib fit_on_parity_tests_4378`
 //! - CUDA 実機: `cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1`
@@ -117,6 +124,29 @@ impl Judge {
                 );
                 (Mode::Observe, Mode::Req2)
             }
+        }
+    }
+}
+
+/// 量の分類（#4393。`docs/perf/logs/gpu-fit-parity-4392/RULE-mlp-4393.txt` の判定表と同じ）。
+/// 決定記録 §10 の (ii) 浮動小数点値・(iii) 離散結果・前提を `FIT_ON_PARITY` 行の `class=` 欄へ出す。
+/// 出力と文書のための欄で、合否のゲートは変えない。`kind` は比較の入口（`cmp`／`exact`／`record`／`require`）。
+/// `cmp`（値の比較）は常に (ii)、`require` は常に前提、`exact`／`record` は離散結果（(iii)）を既定とし、
+/// 比較できることの確認（形状・配置・長さ・履歴との同一性・保存の有無）に当たる名前だけ前提へ振る。
+fn quantity_class(quantity: &str, kind: &str) -> &'static str {
+    match kind {
+        "cmp" => "ii",
+        "require" => "pre",
+        _ => {
+            let pre = quantity.ends_with("_layout")
+                || quantity.ends_with("_shape")
+                || quantity.contains("_is_history")
+                || quantity.contains("_len_")
+                || matches!(
+                    quantity,
+                    "history_len" | "ckpt_saved" | "ckpt_memory_eq_file"
+                );
+            if pre { "pre" } else { "iii" }
         }
     }
 }
@@ -201,11 +231,12 @@ impl Rec {
         println!(
             "FIT_ON_PARITY case={} device={} quantity={quantity} judge={judge} total={} \
              bit_mismatch={bit_mismatch} req2_fail={req2_fail} max_abs={max_abs:e} \
-             max_rel={max_rel:e} verdict={verdict}{}",
+             max_rel={max_rel:e} verdict={verdict}{} class={}",
             self.case,
             self.device,
             a.len(),
-            if len_ok { "" } else { " (length-mismatch)" }
+            if len_ok { "" } else { " (length-mismatch)" },
+            quantity_class(quantity, "cmp")
         );
         if !pass {
             self.failures.push(format!("{} / {quantity}", self.case));
@@ -228,8 +259,10 @@ impl Rec {
         };
         println!(
             "FIT_ON_PARITY case={} device={} quantity={quantity} judge=exact verdict={verdict} \
-             equal={pass}{detail}",
-            self.case, self.device,
+             equal={pass}{detail} class={}",
+            self.case,
+            self.device,
+            quantity_class(quantity, "exact"),
         );
         if !pass && !self.observe {
             self.failures
@@ -247,8 +280,10 @@ impl Rec {
         };
         println!(
             "FIT_ON_PARITY case={} device={} quantity={quantity} judge=require verdict={verdict} \
-             holds={ok}",
-            self.case, self.device,
+             holds={ok} class={}",
+            self.case,
+            self.device,
+            quantity_class(quantity, "require"),
         );
         if !ok && !self.observe {
             self.failures
@@ -279,10 +314,11 @@ impl Rec {
     fn record<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
         println!(
             "FIT_ON_PARITY case={} device={} quantity={quantity} judge=record verdict=recorded \
-             equal={} left={a:?} right={b:?}",
+             equal={} left={a:?} right={b:?} class={}",
             self.case,
             self.device,
-            a == b
+            a == b,
+            quantity_class(quantity, "record")
         );
     }
 
@@ -769,6 +805,24 @@ fn device_unavailable(device: Device) -> Option<String> {
     }
 }
 
+/// 計数の窓の端で呼ぶフック（引数は「窓に入る」か）。
+type WindowHook = Box<dyn FnMut(bool)>;
+
+thread_local! {
+    /// 計数の窓（#4393）。`fit_once` が学習の呼び出し（`fit_on_with_callbacks`／`fit`）だけを囲んで
+    /// `true`（直前）・`false`（直後）を渡す。実機の転送・待ち回数の記録テストが、前後のカウンタ差分を取るために使う
+    /// （後続の `predict` など窓の外のデバイス呼び出しを数えに入れない）。通常のテストは `None`。
+    static FIT_WINDOW: RefCell<Option<WindowHook>> = const { RefCell::new(None) };
+}
+
+fn fit_window_edge(entering: bool) {
+    FIT_WINDOW.with(|w| {
+        if let Some(f) = w.borrow_mut().as_mut() {
+            f(entering);
+        }
+    });
+}
+
 /// `device = Some` なら `fit_on_with_callbacks`、`None` なら CPU の `fit`。同じシード・同じ callback。
 /// 失敗はすべて panic（デバイス解決の可否は呼び出し側が [`device_unavailable`] で先に確かめる）。
 ///
@@ -857,21 +911,27 @@ fn fit_once(
         .shuffle(cfg.shuffle)
         .drop_last(cfg.drop_last);
     let mut model;
+    // 窓の外で作り、`fit` の呼び出しだけを囲む（モデル構築はホスト処理）。
+    model = if cfg.ce {
+        compiled(mk_model(cfg.act, 3), cfg.opt, Loss::CrossEntropy)
+    } else {
+        compiled(mk_model(cfg.act, 2), cfg.opt, Loss::Mse)
+    };
+    fit_window_edge(true);
     let res = if cfg.ce {
-        model = compiled(mk_model(cfg.act, 3), cfg.opt, Loss::CrossEntropy);
         let v = cfg.validation.then_some((&fx.xv, &fx.yv_i));
         match device {
             Some(d) => model.fit_on_with_callbacks(d, &fx.x, &fx.y_i, fc, v, &mut cbs, &metrics),
             None => model.fit_with_metrics(&fx.x, &fx.y_i, fc, v, &mut cbs, &metrics),
         }
     } else {
-        model = compiled(mk_model(cfg.act, 2), cfg.opt, Loss::Mse);
         let v = cfg.validation.then_some((&fx.xv, &fx.yv_f));
         match device {
             Some(d) => model.fit_on_with_callbacks(d, &fx.x, &fx.y_f, fc, v, &mut cbs, &[]),
             None => model.fit_with_callbacks(&fx.x, &fx.y_f, fc, v, &mut cbs),
         }
     };
+    fit_window_edge(false);
     let batches = TRAIN_BATCH_LOG
         .with(|l| l.borrow_mut().take())
         .unwrap_or_default();
@@ -1902,7 +1962,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             } else {
                 println!(
                     "FIT_ON_PARITY case={}/cpu-fit/e{epochs} device={dname} quantity=ckpt_state \
-                     judge=none verdict=skipped reason=best-epoch-differs",
+                     judge=none verdict=skipped reason=best-epoch-differs class=ii",
                     cfg.label
                 );
             }
@@ -2227,6 +2287,35 @@ fn loss_grad_fails_on_loss_or_grad_but_not_on_params() {
     }
 }
 
+/// 既定設定の fail-closed 前提検査（#4393。決定記録 §10）。GPU の実機テストは、TF32 等の opt-in と
+/// CUDA Graph 学習の環境変数を使わない既定の設定で回す。設定されていれば（値が `0` でも）panic にし、
+/// 別の設定で測った値を既定の parity として記録しない。
+fn assert_default_gpu_settings() {
+    assert!(
+        std::env::var_os("FANDHE_AI_CUDA_GRAPH_TRAIN").is_none(),
+        "FANDHE_AI_CUDA_GRAPH_TRAIN が設定されている。既定の設定でのみ parity を測る"
+    );
+    assert_eq!(
+        crate::cuda_gemm_precision(),
+        crate::CudaGemmPrecision::Fp32Strict,
+        "CUDA GEMM 精度が既定（Fp32Strict）ではない。既定の設定でのみ parity を測る"
+    );
+}
+
+#[test]
+fn quantity_class_separates_float_discrete_and_premise() {
+    assert_eq!(quantity_class("loss", "cmp"), "ii");
+    assert_eq!(quantity_class("final_params", "cmp"), "ii");
+    assert_eq!(quantity_class("stopped_epoch", "exact"), "iii");
+    assert_eq!(quantity_class("val_classes", "exact"), "iii");
+    assert_eq!(quantity_class("ckpt_best_epoch", "record"), "iii");
+    assert_eq!(quantity_class("history_len", "exact"), "pre");
+    assert_eq!(quantity_class("ckpt_state_layout", "exact"), "pre");
+    assert_eq!(quantity_class("predict_shape", "exact"), "pre");
+    assert_eq!(quantity_class("es_fed_is_history_dev", "exact"), "pre");
+    assert_eq!(quantity_class("val_accuracy_finite", "require"), "pre");
+}
+
 // ---------------------------------------------------------------- 実機テスト（#[ignore]）
 
 // 実機テストは `#[ignore]`。理由は ignore 文字列として cargo の出力に出る。
@@ -2236,6 +2325,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_same_device_tape_reference() {
+        assert_default_gpu_settings();
         let mut cases = relu_cases();
         cases.extend(act_cases());
         run_tape_parity(Device::Cuda(0), &cases, 3);
@@ -2244,6 +2334,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_cpu_fit_short_run() {
+        assert_default_gpu_settings();
         let mut cases = relu_cases();
         cases.extend(act_cases());
         run_cpu_fit_parity(Device::Cuda(0), &cases, 3, false);
@@ -2252,6 +2343,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn unobserved_readback_matches_observed_and_cpu_fit() {
+        assert_default_gpu_settings();
         let mut cases = relu_cases();
         cases.extend(act_cases());
         run_readback_parity(Device::Cuda(0), &cases, 3);
@@ -2260,6 +2352,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn long_run_observation() {
+        assert_default_gpu_settings();
         run_cpu_fit_parity(Device::Cuda(0), &long_run_cases(), 30, true);
     }
 }
@@ -2273,6 +2366,7 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_same_device_tape_reference() {
+        assert_default_gpu_settings();
         let cases = relu_cases();
         run_tape_parity(Device::Metal, &cases, 3);
     }
@@ -2280,6 +2374,7 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn fit_on_matches_cpu_fit_short_run() {
+        assert_default_gpu_settings();
         let cases = relu_cases();
         run_cpu_fit_parity(Device::Metal, &cases, 3, false);
     }
@@ -2287,12 +2382,127 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn unobserved_readback_matches_observed_and_cpu_fit() {
+        assert_default_gpu_settings();
         run_readback_parity(Device::Metal, &relu_cases(), 3);
     }
 
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]
     fn long_run_observation() {
+        assert_default_gpu_settings();
         run_cpu_fit_parity(Device::Metal, &long_run_cases(), 30, true);
+    }
+
+    /// `fit_on_with_callbacks` 1 回の転送・待ち回数の記録（#4393・§12。記録専用）。
+    /// 窓は学習の呼び出しだけ（`FIT_WINDOW`）。`VAL_BATCH_LOG`・`TRAIN_STEP_GRAD_LOG`（デバイスの読み出しを
+    /// 増やす観測）は無効にし、本番と同じ読み戻し構成で数える。上限との比較（`within`）は合否に使わない
+    /// （新しい baseline にしない）。Metal は統合メモリのため回数とバイト数だけを出し、H2D の所要時間は出さない。
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::fit_on_transfer_counts_are_recorded -- --ignored --exact --nocapture --test-threads=1"]
+    fn fit_on_transfer_counts_are_recorded() {
+        assert_default_gpu_settings();
+        let _dev = DEVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rng = rng_lock();
+        if let Some(reason) = device_unavailable(Device::Metal) {
+            undetermined(Device::Metal, &reason);
+            return;
+        }
+        let fx = fixture();
+        let picks = [
+            "a_mse_sgd_relu_tail",
+            "c_ce_adamw_relu_metrics",
+            "g_mse_sgd_relu_restore_best",
+        ];
+        for cfg in relu_cases()
+            .into_iter()
+            .filter(|c| picks.contains(&c.label))
+        {
+            // (encode, command_buffers, waits, host_uploads, upload_bytes, host_downloads, download_bytes)
+            type Snap = (usize, usize, usize, u64, u64, u64, u64);
+            let snaps: Rc<RefCell<Vec<Snap>>> = Rc::new(RefCell::new(Vec::new()));
+            let s2 = Rc::clone(&snaps);
+            FIT_WINDOW.with(|w| {
+                *w.borrow_mut() = Some(Box::new(move |_entering| {
+                    let b = fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()
+                        .expect("batch counters");
+                    let f = fandhe_ai_backend_metal::fixed_cost_diag::__diagnostic_fixed_cost_counters_snapshot();
+                    s2.borrow_mut().push((
+                        b.encode_calls,
+                        b.command_buffers,
+                        b.wait_until_completed,
+                        f.host_uploads,
+                        f.upload_bytes,
+                        f.host_downloads,
+                        f.download_bytes,
+                    ));
+                }));
+            });
+            let o = fit_once(Some(Device::Metal), &cfg, &fx, 3, false, false);
+            FIT_WINDOW.with(|w| *w.borrow_mut() = None);
+            let snaps = snaps.borrow();
+            assert_eq!(
+                snaps.len(),
+                2,
+                "{}: 計数の窓の端が 2 回記録されていない",
+                cfg.label
+            );
+            let (a, z) = (snaps[0], snaps[1]);
+            let (encode, cmdbuf, waits) = (z.0 - a.0, z.1 - a.1, z.2 - a.2);
+            let (h2d, d2h) = (z.3 - a.3, z.5 - a.5);
+            let (upload_bytes, download_bytes) = (z.4 - a.4, z.6 - a.6);
+            // 健全性だけを合否にする（カウンタが常に 0 を返す壊れ方の検出）。
+            assert!(
+                h2d > 0 && waits > 0,
+                "{}: 転送・待ちが 1 回も数えられていない",
+                cfg.label
+            );
+            // §12 の記号。
+            let e = o.hist.loss.len();
+            let bt = if cfg.drop_last {
+                11 / 4
+            } else {
+                11usize.div_ceil(4)
+            };
+            let bv = if cfg.validation {
+                6usize.div_ceil(4)
+            } else {
+                0
+            };
+            let p = o.params.len();
+            let s_state = match cfg.opt {
+                Optimizer::Sgd(_) => 0,
+                _ => 2 * p,
+            };
+            let m = if cfg.metrics { 2 } else { 1 };
+            // c_e の合計: スナップショットを要する callback が実際に取得を試みた回数（保存・改善の実記録から）。
+            let es_n = if cfg.restore {
+                es_trace(&o.hist.loss, ES_PATIENCE, ES_MIN_DELTA)
+                    .0
+                    .iter()
+                    .filter(|x| **x)
+                    .count()
+            } else {
+                0
+            };
+            let ck_n = o.save_trace.iter().filter(|x| **x).count();
+            let vm_n = accuracy_series(&o.hist.val_metrics)
+                .map_or(0, |a| max_trace(&a).0.iter().filter(|x| **x).count());
+            let ce = es_n + ck_n + vm_n;
+            let bound_h2d = (p + s_state) + e * 2 * (bt + bv);
+            let bound_d2h = e * (bt + bv * m) + p * ce + p + s_state;
+            let bound_waits = e * (bt + bv * m) + ce + 1;
+            let within =
+                h2d as usize <= bound_h2d && d2h as usize <= bound_d2h && waits <= bound_waits;
+            println!(
+                "FIT_ON_TRANSFER case={} device={} section=total h2d={h2d} d2h={d2h} waits={waits} \
+                 encode={encode} cmdbuf={cmdbuf} upload_bytes={} download_bytes={} bound_h2d={bound_h2d} \
+                 bound_d2h={bound_d2h} bound_waits={bound_waits} E={e} Bt={bt} Bv={bv} P={p} S={s_state} \
+                 m={m} ce={ce} within={within} verdict=observed",
+                cfg.label,
+                log_device(Device::Metal),
+                upload_bytes,
+                download_bytes,
+            );
+        }
     }
 }
