@@ -73,19 +73,19 @@
 | MT-5 | Conv2d d_input の col2im（#4514） | `col2im_f32`（`im2col.rs:263`） | (ii) | 0 | MT-4 と同じ |
 | MT-6 | MaxPool2d forward（#4515） | `max_pool2d_f32`（`pooling.rs:258`） | (ii) | 0 | `PoolDims`（18×u32）の構造体 `setBytes`。argmax 用 `MetalIndexBuffer` も `resources` へ |
 | MT-7 | MaxPool2d backward（#4515） | 新設シェーダー（`pooling.metal` に backward は無い。forward 系 3 カーネルのみ）。argmax を再計算する方式 | (i)（シェーダー新設。`unsafe` なし） | 0 | スカラーは全て u32。`PoolDims` の代わりに MT-2 で個別に渡す。`input`・`g` は view で MT-3 を使う |
-| MT-8 | LayerNorm forward（#4516） | `layer_norm_f32`（`layer_norm.rs:212`） | (ii)＋MT-3 | 0（MT-3 は別行） | f32（`eps`・`inv_n`）・i32（`has_weight`・`has_bias`）は MT-2 の範囲外。既存インラインを流用。`x`・`w`・`b` は view（offset ≠ 0 になりうる） |
-| MT-9 | LayerNorm backward の dx（#4516） | `layer_norm_bwd_dx_f32`（`norm_backward.rs`） | (ii)＋MT-3 | 0 | γ が view。dx は新規確保 |
-| MT-10 | LayerNorm backward の dγ・dβ（#4516） | `layer_norm_bwd_dwdb_f32` | (ii)＋MT-3 | 0 | 書き込み先が `grad` の offset（MT-3 の書き込み側） |
+| MT-8 | LayerNorm forward（#4516） | `layer_norm_f32`（`layer_norm.rs:212`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`layer_norm.rs:235-238` の offset 0 リテラルを引数へ） | f32（`eps`・`inv_n`）・i32（`has_weight`・`has_bias`）は MT-2 の範囲外。`x`・`w`・`b` は view（offset ≠ 0 になりうる）。既存の結線は offset 0 固定のため、MT-3 の新設だけでは足りない |
+| MT-9 | LayerNorm backward の dx（#4516） | `layer_norm_bwd_dx_f32`（`norm_backward.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1） | γ が view。dx は新規確保。`norm_backward.rs` の結線も offset 0 固定かを実装時に読んで確認し、固定なら同じ扱い |
+| MT-10 | LayerNorm backward の dγ・dβ（#4516） | `layer_norm_bwd_dwdb_f32` | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1） | 書き込み先が `grad` の offset（MT-3 の書き込み側）。MT-9 と同じ確認が要る |
 | MT-11 | MHA の softmax forward（#4518） | `softmax_f32_*`（`softmax.rs:219`） | (ii) | 0 | u32 のみだが既存インラインを流用 |
 | MT-12 | MHA の softmax VJP（#4519） | 新設シェーダー | (i)（`unsafe` なし） | 0 | スカラーは u32 のみ |
-| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (ii)＋MT-3 | 0 | `shapes` は `constant uint*` の配列を `setBytes`＝MT-2 の範囲外。weight が view |
+| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view |
 | MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset |
 | MT-15 | Sigmoid／Tanh／GELU の fwd・bwd（#4522） | 新設シェーダー（`ew_relu_mask_select_f32` と同型） | (i) | 0 | u32 引数。view 起点は offset 引数で渡す前例あり（`elementwise.rs:624`） |
 | MT-16 | Conv・MHA の GEMM（dW・d_input・projection・QKᵀ・AV） | `gemm.rs` の byte offset 付き経路（`:5675`・`:5941` ほか）・strided 経路 | (ii) | 0 | 既に a／b／bias／c の byte offset を持つ。追加の変更なし |
 | MT-17 | Conv の bias 勾配縮約（#4514） | `gemm_bias_grad_reduce_f32`（`gemm.rs:5783` 付近） | (ii) | 0 | `bias_offset` を持つ |
 | MT-18 | MHA の head 分割・結合（#4518） | strided GEMM（ld・offset）で表せるかを実装時に確かめる。表せなければ copy／permute の新設シェーダー | (ii) または (i) | 0 | 未確認。表せない場合のみ新設行 |
 
-増減の合計: **新設 `unsafe` は MT-3 の 1 ブロックのみ（推奨案の場合）**。既存ブロックの変更は 0、共有ヘルパーの一般化は 0（4.4 の (c) を採らない場合）。
+増減の合計: **新設 `unsafe` は MT-3 の 1 ブロックのみ（推奨案の場合）**。ただし MT-8〜MT-10・MT-13 は既存の `setBuffer_offset_atIndex(…, 0, i)` が offset 0 固定のため、MT-3 の新設だけでは非ゼロ offset に対応できない。**既存ブロックの変更は 4 件（`layer_norm.rs`・`norm_backward.rs` の 2 関数・`gather_scatter.rs` の `encode_*_dispatch`。ブロック数は不変で offset 引数の追加のみ。ホスト経路の呼び出し元は offset 0 を渡す）**。この変更は区分 (iii) として承認対象で、変更後の SAFETY コメントと既存の `layer_norm`・`gather` 系テストの再確認が要る。共有ヘルパーの一般化は 0（4.4 の (c) を採らない場合）。
 
 ### 4.3 生存前提の変更（MT-4〜MT-13 共通。監査対象）
 
@@ -111,7 +111,7 @@ im2col・pooling・layer_norm・softmax・norm_backward・gather_scatter のイ�
 
 ## 5. offset 結線の要否
 
-`set_buffer_arg`（MT-1）は offset 0 固定（`encoder_args.rs:34`）。連結パラメータの view や `grad` の offset を扱うフックのうち、offset 0 固定のカーネルに当たるものを列挙する。
+`set_buffer_arg`（MT-1）は offset 0 固定（`encoder_args.rs:34`）。連結パラメータの view や `grad` の offset を扱うフックのうち、offset 0 固定のカーネルに当たるものを列挙する。LayerNorm・Embedding の既存 `encode_*_dispatch` も offset 0 を直接書いて結線している（`layer_norm.rs:235-238`・`gather_scatter.rs:334-337`）ため、MT-3 を新設しても既存関数がそれを使わない限り view・`grad` の offset は渡せない。採用方法は次のとおり: **常駐経路から呼ぶ既存 `encode_*_dispatch` へ offset 引数を足して offset 0 リテラルを置換する（区分 (iii)。ブロック数は不変）か、常駐専用の `encode_*_resident` を別に設けて MT-3 で結線する（新設ブロックが増える）かを #4516・#4517 で選ぶ。前者を推奨**。
 
 | 対象 | 既に offset を扱う経路 | offset 0 固定のカーネルに当たる箇所 |
 |------|------------------------|--------------------------------------|
@@ -150,7 +150,7 @@ MT-3 の不変条件:
 
 - `docs/compat-gpu-fit-entry-decision.md` の LayerNorm・Embedding の記述（761 行・776 行付近。#4380・#4387・#4388）は「デバイス入出力で起動するには新しい `unsafe` の起動ブロックが要る」と書く。これは CUDA のホスト専用 launch 経路（`unsafe` の `launch`）を前提にした記述で、同 §14 の「新規 `unsafe` は security-auditor の監査と所有者確認へ戻す」に従って実装を見送った記録である
 - `docs/train-step-resident-parts-design.md` §8 項目 1 は、CUDA の一般化で `unsafe` 数が変わらず成立した前例（#3221〜#3223。155〜156 行付近）を挙げる
-- **Metal での確定**: 本記録の 4.2 のとおり、新規 `unsafe` が要るのは MT-3（+1）だけで、それ以外は既存ブロックの流用（ブロック数は不変）か新設シェーダー（`unsafe` なし）。ただし流用でも生存前提が変わる（4.3）ため「数を変えない」ことは「監査が不要」を意味しない。Metal の LayerNorm・Embedding の「新規 `unsafe` が要る」は、MT-3（offset 結線）の分だけが該当する
+- **Metal での確定**: 本記録の 4.2 のとおり、新規 `unsafe` が要るのは MT-3（+1）だけで、それ以外は既存ブロックの流用・MT-8〜MT-10・MT-13 の既存ブロックの offset 引数化（変更 4 件・ブロック数は不変）か新設シェーダー（`unsafe` なし）。ただし流用でも生存前提が変わる（4.3）ため「数を変えない」ことは「監査が不要」を意味しない。Metal の LayerNorm・Embedding の「新規 `unsafe` が要る」は、MT-3（offset 結線）の分だけが該当する
 - 元の 2 つの doc は書き換えない
 
 ## 8. REQ-8 とバリア・早期 return
