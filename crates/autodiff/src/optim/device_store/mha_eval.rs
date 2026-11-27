@@ -9,8 +9,8 @@
 //!
 //! # 範囲（本 issue の線引き）
 //! - 対応するのは forward と損失（MSE・mean）だけ。self-attention・`batch_first = true`・マスクなし・
-//!   非 causal・kdim = vdim = E。MHA と Linear・Conv2d の混在は `Unsupported`（rank 3 と rank 2 の
-//!   接続は後続）。
+//!   非 causal・kdim = vdim = E。MHA だけの列を担当する。dense（Linear・LayerNorm・Embedding）との混在は
+//!   `dense_seq_eval`（#4492）、Conv2d との混在は `Unsupported`。
 //! - 学習（backward・SGD 更新）は別経路: ノード列版の内部入口 `train_step_device_chain_nodes_with_loss` が
 //!   `ResidentChainNode::MultiheadAttention` を受け、`train_chain/mha_train.rs` が担う（#4390）。
 //!   公開の `train_step_device_chain`（`ChainStep` のタプル）は Linear 専用のまま MHA に届かない。

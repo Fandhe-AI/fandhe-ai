@@ -62,6 +62,10 @@ pub mod resident_param_groups {
 /// - 静的検証の共有述語（`check_chain_static_layout`・`chain_sgd_uses_velocity`。イシュー #4375。
 ///   facade の `fit_on` の事前検査〈E1〉が `plan_train_chain` と同じ関数で判定するための読み取り専用の検査で、
 ///   データ・デバイスバッファに触れない）
+/// - 検証（eval）チェーンの混在列（イシュー #4492。`ResidentChainLayer::LayerNorm`・`Embedding` と、MHA・Linear の
+///   混在。`evaluate_device_chain_layers` が forward・損失・予測クラスを返す読み取り専用の入口。CPU 部品のみ。
+///   CrossEntropy・予測クラスは最終出力が rank 2〈系列でない列〉に限る。同 §17 の #4492。`fit_on` の判定〈E1〉は
+///   広げていない）
 /// - 実機比較テスト用の勾配読み出し `read_train_chain_grads`（`#[doc(hidden)]`。イシュー #4367。
 ///   更新に使った勾配のホストへの読み出しだけで、利用者向けの入口ではない）
 /// - 実機比較テスト用の検証 logits 読み出し `evaluate_device_chain_loss_observed`（`#[doc(hidden)]`。

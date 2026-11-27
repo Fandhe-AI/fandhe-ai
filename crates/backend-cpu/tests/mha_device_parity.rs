@@ -381,16 +381,17 @@ fn chain_rejects_before_any_op_with_typed_errors() {
     assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
     let r = run(&[mha(2)], &y, ResidentChainLoss::Mse, true);
     assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
-    // Linear との混在（どちらの順でも）。
+    // Linear との混在（#4492 で dense_seq_eval が受理する。MHA → Linear は rank 3 を行空間へ付け替えて通り、
+    // 先頭 Linear に rank 3 の x を渡すのは学習側と同じく `x must be rank 2` の InvalidArgument）。
     let lin = ResidentChainLayer::Linear {
         weight: &leaves[8],
         bias: None,
         act: fandhe_ai_tensor_core::Activation::None,
     };
     let r = run(&[mha(2), lin.clone()], &y, ResidentChainLoss::Mse, false);
-    assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+    assert!(r.is_ok(), "{r:?}");
     let r = run(&[lin, mha(2)], &y, ResidentChainLoss::Mse, false);
-    assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+    assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
     // E % H != 0。
     let r = run(&[mha(3)], &y, ResidentChainLoss::Mse, false);
     assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
