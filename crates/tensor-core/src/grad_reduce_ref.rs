@@ -1,0 +1,159 @@
+//! 勾配の長軸縮約（`f64` アキュムレータ）のホスト参照核（イシュー #4381 で `autodiff` から純移設）。
+//!
+//! # 役割
+//! Conv2d の backward で使う 2 種類の縮約を 1 か所に置く。呼び出し元は 2 系統で、同じ核を共有して
+//! CPU の bit 一致を構造で保証する（新しい縮約の核を別に書かない。[`crate::row_norm_ref`] と同じ方針）:
+//! - `fandhe_ai_autodiff`: `grad::vjp` の `Op::Conv2d` 腕・`Op::Add` の bias 勾配など（`reduce_batch_axes_f64`・
+//!   `eval::reduce_bias_grad_rows` が `dense_vec` による連続化・エラー処理だけを残して数値部分を委譲する）
+//! - `fandhe_ai_backend_cpu`: 常駐学習チェーンの Conv2d backward 部品
+//!   （`BackendOps::conv2d_backward_weight_device_tracked`）
+//!
+//! # 契約
+//! 関数本体は移設前と逐語で同一（数値は不変）。縮約は `.claude/rules/coding-rust.md` の f64 契約に従い、
+//! 要素を直接 `f64` へ昇格して index 順に逐次加算し、最後に 1 回だけ `f32` へ downcast する。
+
+use crate::ShapeError;
+
+/// 連続した `data`（形状 `g_shape`）を、`target_shape`（rank が `g_shape` 以下・broadcast で複製された軸は 1）
+/// へ軸ごとに `f64` で縮約する。`g_shape == target_shape` の早期 return と numel 0 の扱いは呼び出し側が
+/// 済ませる前提（契約: `data.len() == numel(g_shape) > 0`・`g_shape.len() >= target_shape.len()`）。
+///
+/// 入力は先に検証し、不整合（rank・各軸が `1` でも `g_shape` と同値でもない・要素数積の overflow・
+/// `data.len()` と要素数積の不一致）は panic せず [`ShapeError`] で返す（A03。本番経路の panic 禁止）。
+pub fn reduce_axes_to_target_f64(
+    data: &[f32],
+    g_shape: &[usize],
+    target_shape: &[usize],
+) -> Result<Vec<f32>, ShapeError> {
+    if g_shape.len() < target_shape.len() {
+        return Err(ShapeError::RankMismatch {
+            expected: target_shape.len(),
+            actual: g_shape.len(),
+        });
+    }
+    let rank_diff = g_shape.len() - target_shape.len();
+    let mut padded_target = vec![1usize; rank_diff];
+    padded_target.extend_from_slice(target_shape);
+    for (g, t) in g_shape.iter().zip(&padded_target) {
+        if *t != 1 && t != g {
+            return Err(ShapeError::ShapeMismatch {
+                lhs: g_shape.to_vec(),
+                rhs: target_shape.to_vec(),
+            });
+        }
+    }
+    let numel = g_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
+
+    let mut acc: Vec<f64> = data.iter().map(|&x| x as f64).collect();
+    let mut cur_shape = g_shape.to_vec();
+    for axis in 0..cur_shape.len() {
+        if padded_target.get(axis).copied() == Some(1) && cur_shape[axis] != 1 {
+            let outer: usize = cur_shape[..axis].iter().product();
+            let axis_len = cur_shape[axis];
+            let inner: usize = cur_shape[axis + 1..].iter().product();
+            let mut reduced = vec![0f64; outer * inner];
+            for o in 0..outer {
+                for a in 0..axis_len {
+                    for i in 0..inner {
+                        let src = (o * axis_len + a) * inner + i;
+                        reduced[o * inner + i] += acc[src];
+                    }
+                }
+            }
+            acc = reduced;
+            cur_shape[axis] = 1;
+        }
+    }
+    Ok(acc.iter().map(|&x| x as f32).collect())
+}
+
+/// 連続した行優先 `[m, n]` の `data` を行方向に縮約した `[n]` を返す（bias 勾配）。行昇順に `f64` で
+/// 逐次加算し 1 回だけ `f32` へ downcast する。`m == 1` は縮約せず直接コピーして `-0.0` 等の符号付き
+/// ゼロを保持する。`m * n` の overflow と `data.len() != m * n` は [`ShapeError`] で返す（panic しない）。
+pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Result<Vec<f32>, ShapeError> {
+    let numel = m.checked_mul(n).ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
+    if m == 1 {
+        return Ok(data.to_vec());
+    }
+    let mut acc = vec![0f64; n];
+    for row in 0..m {
+        for (col, a) in acc.iter_mut().enumerate() {
+            *a += f64::from(data[row * n + col]);
+        }
+    }
+    Ok(acc.into_iter().map(|v| v as f32).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bias_rows_m1_keeps_negative_zero() {
+        let v = bias_grad_rows_f64(&[-0.0, 1.0], 1, 2).unwrap();
+        assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(v[1], 1.0);
+    }
+
+    #[test]
+    fn bias_rows_uses_f64_accumulator() {
+        // f32 の逐次和では 2^24 + 1 が失われるが、f64 蓄積なら最後の 1 回の丸めだけになる。
+        let big = 16_777_216.0f32;
+        let data = [big, 1.0, 1.0, -big];
+        let v = bias_grad_rows_f64(&data, 4, 1).unwrap();
+        assert_eq!(v[0], 2.0);
+    }
+
+    #[test]
+    fn reduce_axes_sums_leading_axis_in_index_order() {
+        // [2, 3] -> [3]（先頭軸を縮約）。
+        let v =
+            reduce_axes_to_target_f64(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0], &[2, 3], &[3]).unwrap();
+        assert_eq!(v, vec![11.0, 22.0, 33.0]);
+    }
+
+    #[test]
+    fn reduce_axes_to_unit_axes() {
+        // [2, 2, 2] -> [1, 2, 1]（軸 0 と 2 を縮約）。
+        let d = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let v = reduce_axes_to_target_f64(&d, &[2, 2, 2], &[1, 2, 1]).unwrap();
+        assert_eq!(v, vec![1.0 + 2.0 + 5.0 + 6.0, 3.0 + 4.0 + 7.0 + 8.0]);
+    }
+
+    #[test]
+    fn bias_rows_rejects_inconsistent_input_without_panic() {
+        assert!(bias_grad_rows_f64(&[], 1, 1).is_err());
+        assert!(bias_grad_rows_f64(&[1.0], 2, 2).is_err());
+        assert!(bias_grad_rows_f64(&[1.0, 2.0, 3.0], 1, 2).is_err());
+        assert_eq!(
+            bias_grad_rows_f64(&[1.0], usize::MAX, 2),
+            Err(ShapeError::ElementCountOverflow)
+        );
+    }
+
+    #[test]
+    fn reduce_axes_rejects_inconsistent_input_without_panic() {
+        assert!(reduce_axes_to_target_f64(&[], &[2], &[1]).is_err());
+        assert!(reduce_axes_to_target_f64(&[1.0, 2.0], &[2], &[1, 1]).is_err());
+        assert!(reduce_axes_to_target_f64(&[1.0, 2.0], &[2], &[3]).is_err());
+        assert_eq!(
+            reduce_axes_to_target_f64(&[1.0], &[usize::MAX, 2], &[1, 1]),
+            Err(ShapeError::ElementCountOverflow)
+        );
+    }
+}
