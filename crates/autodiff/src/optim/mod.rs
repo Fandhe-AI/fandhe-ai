@@ -57,6 +57,8 @@ pub mod resident_param_groups {
 ///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
 /// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の
 ///   #4381。`fit_on` の Conv2d 拒否〈E1〉は解除していない。#4380 の検証入口 `ResidentChainLayer` は検証専用のまま）
+/// - ノード型 `ResidentChainNode::MaxPool2d`（イシュー #4384。Conv2d の直後に置ける。先頭は Conv2d・MSE・SGD 固定・
+///   CPU 部品のみ。同 §17 の #4384。`fit_on` の MaxPool2d 拒否〈E1〉は解除していない）
 /// - 静的検証の共有述語（`check_chain_static_layout`・`chain_sgd_uses_velocity`。イシュー #4375。
 ///   facade の `fit_on` の事前検査〈E1〉が `plan_train_chain` と同じ関数で判定するための読み取り専用の検査で、
 ///   データ・デバイスバッファに触れない）
@@ -73,7 +75,7 @@ pub mod resident_train_chain {
         read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
         train_step_device_chain_nodes_with_loss, train_step_device_chain_with_loss,
         train_step_device_chain_with_optimizer, upload_class_targets, upload_embedding_ids,
-        validate_train_step_device_chain_with_loss,
+        upload_embedding_ids_seq, validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }

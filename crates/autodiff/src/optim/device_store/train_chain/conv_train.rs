@@ -1,16 +1,20 @@
-//! 常駐学習チェーンの Conv2d ノード（イシュー #4381。決定記録 `docs/compat-gpu-fit-entry-decision.md`
-//! §9・§17 の #4381 の節）の事前検証と encode。
+//! 常駐学習チェーンの Conv2d・MaxPool2d ノード（イシュー #4381・#4384。決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4381・#4384 の節）の事前検証と encode。
 //!
 //! # 役割と呼び出し文脈
-//! 親モジュール `train_chain` の `precheck_train_chain_nodes`（事前検証）が Conv2d ノードを含む列を見つけると
+//! 親モジュール `train_chain` の `precheck_train_chain_nodes`（事前検証）が Conv2d・MaxPool2d ノードを含む列を見つけると
 //! [`DeviceParamStore::plan_conv_train_chain`] へ委譲し、`train_step_device_chain_nodes_once` が
 //! [`DeviceParamStore::encode_conv_train_chain`] を Linear・LayerNorm 用の `encode_train_chain` の代わりに
 //! 呼ぶ。SGD の更新・`step_count`・世代・poison の判定・バッファ退避は親の尾部を共有する（二重に書かない）。
 //! 部品は `BackendOps::conv2d_forward_device_tracked`（#4380）・`conv2d_backward_weight_device_tracked`・
-//! `conv2d_backward_input_device_tracked`（#4381。CPU のみ実装。CUDA・Metal・ROCm は既定の `Unsupported`）。
+//! `conv2d_backward_input_device_tracked`（#4381）・`max_pool2d_forward_device_tracked`・
+//! `max_pool2d_backward_device_tracked`（#4384。勝者の索引は持たず backward が入力から再計算する）。
+//! いずれも CPU のみ実装。CUDA・Metal・ROCm は既定の `Unsupported`。
 //!
 //! # 範囲（これ以外は書き込み・デバイス演算の前に型付きエラー）
-//! - 層列は Conv2d だけ（Linear・LayerNorm との混在は `Unsupported`。Flatten 経由の接続は #4385）
+//! - 層列は Conv2d と MaxPool2d だけ（Linear・LayerNorm との混在は `Unsupported`。Flatten 経由の接続は #4385）。
+//!   先頭ノードは Conv2d でなければならない（先頭の MaxPool2d は `Unsupported`）。MaxPool2d は Conv2d または
+//!   MaxPool2d の直後に置け、末尾にも置ける。`H·W <= i32::MAX` を Tape と同じ条件で計画段階に検査する
 //! - 損失は MSE（mean）だけ（CrossEntropy は出力が rank 4 のため `InvalidArgument`）
 //! - 活性化は `None`・`Relu` だけ（それ以外は `Unsupported`。末尾の `Relu` は `allow_final_activation` に従う）
 //! - `x` は rank 4 `[N, Cin, H, W]`・`N > 0`・出力 numel > 0。`y` の shape は最終出力と完全一致
@@ -24,8 +28,8 @@
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{
-    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, ShapeError,
-    conv2d_out_shape,
+    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, Pool2dParams,
+    ShapeError, conv2d_out_shape, pool2d_out_shape,
 };
 
 use crate::optim::resident_input::ResidentInput;
@@ -36,13 +40,34 @@ use super::{
     ResidentChainNode, invalid, produce_act_backward, produce_part,
 };
 
-/// 検証済みの Conv2d 1 層分の計画。
+/// 層の種別ごとの計画（Conv2d は重み slot・活性化を持ち、MaxPool2d はパラメータだけを持つ）。
+#[derive(Debug, Clone)]
+pub(super) enum ConvTrainOp {
+    Conv {
+        w_slot: usize,
+        b_slot: Option<usize>,
+        params: Conv2dParams,
+        act: Activation,
+    },
+    MaxPool {
+        params: Pool2dParams,
+    },
+}
+
+impl ConvTrainOp {
+    /// 再利用鍵の種別コード（Linear・LayerNorm・Embedding の鍵と衝突させない。Conv は従来どおり 3）。
+    pub(super) fn kind_code(&self) -> u8 {
+        match self {
+            Self::Conv { .. } => 3,
+            Self::MaxPool { .. } => 4,
+        }
+    }
+}
+
+/// 検証済みの Conv2d・MaxPool2d 1 層分の計画。
 #[derive(Debug, Clone)]
 pub(super) struct ConvTrainLayer {
-    pub(super) w_slot: usize,
-    pub(super) b_slot: Option<usize>,
-    pub(super) params: Conv2dParams,
-    pub(super) act: Activation,
+    pub(super) op: ConvTrainOp,
     /// この層の入力 shape（`[N, Cin, H, W]`）。
     pub(super) in_shape: Vec<usize>,
     /// この層の出力 shape（`[N, Cout, Hout, Wout]`）。
@@ -84,18 +109,38 @@ impl DeviceParamStore {
         let mut layers: Vec<ConvTrainLayer> = Vec::with_capacity(nodes.len());
         // 先に構造（種別・活性化・テープ）を確かめ、形状はあとで連鎖させる。
         for (i, node) in nodes.iter().enumerate() {
-            let ResidentChainNode::Conv2d {
-                weight,
-                bias,
-                params,
-                act,
-            } = node
-            else {
-                return Err(BackendError::Unsupported(
-                    "DeviceParamStore::train_step_device_chain: mixing Conv2d with Linear or \
-                     LayerNorm is not supported (Conv2d -> Flatten -> Linear is #4385)"
-                        .to_string(),
-                ));
+            let (weight, bias, params, act) = match node {
+                ResidentChainNode::Conv2d {
+                    weight,
+                    bias,
+                    params,
+                    act,
+                } => (weight, bias, params, act),
+                ResidentChainNode::MaxPool2d { params } => {
+                    // 先頭の MaxPool2d は範囲外（Conv2d の出力を受ける位置にだけ置ける）。
+                    if i == 0 {
+                        return Err(BackendError::Unsupported(
+                            "DeviceParamStore::train_step_device_chain: a MaxPool2d node cannot be \
+                              the first node of a chain (it must follow a Conv2d)"
+                                .to_string(),
+                        ));
+                    }
+                    layers.push(ConvTrainLayer {
+                        op: ConvTrainOp::MaxPool {
+                            params: (*params).clone(),
+                        },
+                        in_shape: Vec::new(),
+                        out_shape: Vec::new(),
+                    });
+                    continue;
+                }
+                _ => {
+                    return Err(BackendError::Unsupported(
+                        "DeviceParamStore::train_step_device_chain: mixing Conv2d/MaxPool2d with \
+                          Linear or LayerNorm is not supported (Conv2d -> Flatten -> Linear is #4385)"
+                            .to_string(),
+                    ));
+                }
             };
             if weight.tape_id != tape.id || bias.is_some_and(|b| b.tape_id != tape.id) {
                 return Err(BackendError::TapeMismatch);
@@ -107,7 +152,7 @@ impl DeviceParamStore {
             {
                 return Err(invalid(format!(
                     "Conv2d layer {i} parameter belongs to a different DeviceParamStore \
-                     (store_id mismatch)"
+                      (store_id mismatch)"
                 )));
             }
             let act_ok = match act {
@@ -118,8 +163,8 @@ impl DeviceParamStore {
             if !act_ok {
                 return Err(BackendError::Unsupported(format!(
                     "DeviceParamStore::train_step_device_chain: Conv2d layer {i} activation {act:?} \
-                     is unsupported (None or Relu only; a final Relu needs an entry that allows \
-                     final activations)"
+                      is unsupported (None or Relu only; a final Relu needs an entry that allows \
+                      final activations)"
                 )));
             }
             for slot in std::iter::once(weight.slot).chain(bias.map(|b| b.slot)) {
@@ -128,7 +173,7 @@ impl DeviceParamStore {
                     Some(_) => {
                         return Err(invalid(format!(
                             "parameter slot {slot} is used more than once (weight tying is \
-                             unsupported)"
+                              unsupported)"
                         )));
                     }
                     None => {
@@ -137,10 +182,12 @@ impl DeviceParamStore {
                 }
             }
             layers.push(ConvTrainLayer {
-                w_slot: weight.slot,
-                b_slot: bias.map(|b| b.slot),
-                params: (*params).clone(),
-                act: *act,
+                op: ConvTrainOp::Conv {
+                    w_slot: weight.slot,
+                    b_slot: bias.map(|b| b.slot),
+                    params: (*params).clone(),
+                    act: *act,
+                },
                 in_shape: Vec::new(),
                 out_shape: Vec::new(),
             });
@@ -161,30 +208,56 @@ impl DeviceParamStore {
         // 形状の連鎖（weight の rank・kernel・bias の shape・`conv2d_out_shape`）。
         let mut shape = x.shape().to_vec();
         for l in &mut layers {
-            let w = self.checked_resident_buffer(self.store_id, l.w_slot)?;
-            let ws = w.shape();
-            if ws.len() != 4 {
-                return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
-                    expected: 4,
-                    actual: ws.len(),
-                }));
-            }
-            if [ws[2], ws[3]] != l.params.kernel_size() {
-                return Err(invalid(
-                    "Conv2d weight kernel size does not match Conv2dParams".to_string(),
-                ));
-            }
-            let out =
-                conv2d_out_shape(&shape, ws, &l.params).map_err(BackendError::ShapeMismatch)?;
-            if let Some(s) = l.b_slot {
-                let b = self.checked_resident_buffer(self.store_id, s)?;
-                if b.shape() != [ws[0]] {
-                    return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
-                        lhs: b.shape().to_vec(),
-                        rhs: vec![ws[0]],
-                    }));
+            let out = match &l.op {
+                ConvTrainOp::Conv {
+                    w_slot,
+                    b_slot,
+                    params,
+                    ..
+                } => {
+                    let w = self.checked_resident_buffer(self.store_id, *w_slot)?;
+                    let ws = w.shape();
+                    if ws.len() != 4 {
+                        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                            expected: 4,
+                            actual: ws.len(),
+                        }));
+                    }
+                    if [ws[2], ws[3]] != params.kernel_size() {
+                        return Err(invalid(
+                            "Conv2d weight kernel size does not match Conv2dParams".to_string(),
+                        ));
+                    }
+                    let out = conv2d_out_shape(&shape, ws, params)
+                        .map_err(BackendError::ShapeMismatch)?;
+                    if let Some(s) = b_slot {
+                        let b = self.checked_resident_buffer(self.store_id, *s)?;
+                        if b.shape() != [ws[0]] {
+                            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                                lhs: b.shape().to_vec(),
+                                rhs: vec![ws[0]],
+                            }));
+                        }
+                    }
+                    out
                 }
-            }
+                ConvTrainOp::MaxPool { params } => {
+                    let out =
+                        pool2d_out_shape(&shape, params).map_err(BackendError::ShapeMismatch)?;
+                    // Tape の `Var::max_pool2d` と同じ条件（`H·W <= i32::MAX`）。部品を 1 つも発行する前に拒否する。
+                    let hw = shape[2]
+                        .checked_mul(shape[3])
+                        .ok_or(BackendError::ShapeMismatch(
+                            ShapeError::ElementCountOverflow,
+                        ))?;
+                    if hw > i32::MAX as usize {
+                        return Err(BackendError::ShapeMismatch(
+                            ShapeError::IndexRangeOverflow { index: hw },
+                        ));
+                    }
+                    out
+                }
+            };
             l.in_shape = shape;
             l.out_shape = out.clone();
             shape = out;
@@ -225,20 +298,32 @@ impl DeviceParamStore {
         // forward（層ごとに確保。出力はマスク元・次層の dW 入力として全部保持する）。
         scratch.outs.reserve(n_layers);
         for (i, l) in layers.iter().enumerate() {
-            let w = self
-                .checked_resident_buffer(self.store_id, l.w_slot)
-                .map_err(|e| (e, written))?;
-            let b = match l.b_slot {
-                Some(s) => Some(
-                    self.checked_resident_buffer(self.store_id, s)
-                        .map_err(|e| (e, written))?,
-                ),
-                None => None,
-            };
-            let out = {
-                let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
-                ops.conv2d_forward_device_tracked(src, w, b, &l.params, l.act, token)
-                    .map_err(|e| (e, written))?
+            let out = match &l.op {
+                ConvTrainOp::Conv {
+                    w_slot,
+                    b_slot,
+                    params,
+                    act,
+                } => {
+                    let w = self
+                        .checked_resident_buffer(self.store_id, *w_slot)
+                        .map_err(|e| (e, written))?;
+                    let b = match b_slot {
+                        Some(s) => Some(
+                            self.checked_resident_buffer(self.store_id, *s)
+                                .map_err(|e| (e, written))?,
+                        ),
+                        None => None,
+                    };
+                    let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
+                    ops.conv2d_forward_device_tracked(src, w, b, params, *act, token)
+                        .map_err(|e| (e, written))?
+                }
+                ConvTrainOp::MaxPool { params } => {
+                    let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
+                    ops.max_pool2d_forward_device_tracked(src, params, token)
+                        .map_err(|e| (e, written))?
+                }
             };
             scratch.outs.push(out);
         }
@@ -286,9 +371,30 @@ impl DeviceParamStore {
                     written,
                 )
             })?;
+            let (w_slot, b_slot, params, act) = match &l.op {
+                ConvTrainOp::Conv {
+                    w_slot,
+                    b_slot,
+                    params,
+                    act,
+                } => (*w_slot, *b_slot, params, *act),
+                ConvTrainOp::MaxPool { params } => {
+                    // forward 入力と g から dX を作る（索引は部品が再計算する）。先頭は必ず Conv2d なので `i >= 1`。
+                    let g_view =
+                        DeviceBufferView::new(g_out, 0, &l.out_shape).map_err(|e| (e, written))?;
+                    let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
+                    let in_view =
+                        DeviceBufferView::new(src, 0, &l.in_shape).map_err(|e| (e, written))?;
+                    let dx = ops
+                        .max_pool2d_backward_device_tracked(in_view, g_view, params, token)
+                        .map_err(|e| (after_write(e, written, "MaxPool2d backward"), written))?;
+                    scratch.conv_dx.push(dx);
+                    continue;
+                }
+            };
             let per_sample: usize = l.out_shape[1..].iter().product();
             // ReLU は forward 出力でマスクする（`g` は `[N, C·H·W]` の行優先ビュー。同じ numel の別 shape）。
-            let g_pre: &DeviceBuffer<f32> = if l.act == Activation::Relu {
+            let g_pre: &DeviceBuffer<f32> = if act == Activation::Relu {
                 let flat = [l.out_shape[0], per_sample];
                 let g_view = DeviceBufferView::new(g_out, 0, &flat).map_err(|e| (e, written))?;
                 let out_buf = &scratch.outs[i];
@@ -318,12 +424,12 @@ impl DeviceParamStore {
             let g_view = DeviceBufferView::new(g_pre, 0, &l.out_shape).map_err(|e| (e, written))?;
             let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
             let in_view = DeviceBufferView::new(src, 0, &l.in_shape).map_err(|e| (e, written))?;
-            let w_off = self.layout[l.w_slot].offset;
-            let b_off = l.b_slot.map(|s| self.layout[s].offset);
+            let w_off = self.layout[w_slot].offset;
+            let b_off = b_slot.map(|s| self.layout[s].offset);
             ops.conv2d_backward_weight_device_tracked(
                 in_view,
                 g_view,
-                &l.params,
+                params,
                 grad,
                 (w_off, b_off),
                 token,
@@ -335,10 +441,10 @@ impl DeviceParamStore {
                 continue;
             }
             let w = self
-                .checked_resident_buffer(self.store_id, l.w_slot)
+                .checked_resident_buffer(self.store_id, w_slot)
                 .map_err(|e| (e, written))?;
             let dx = ops
-                .conv2d_backward_input_device_tracked(w, g_view, &l.in_shape, &l.params, token)
+                .conv2d_backward_input_device_tracked(w, g_view, &l.in_shape, params, token)
                 .map_err(|e| (after_write(e, written, "input backward"), written))?;
             scratch.conv_dx.push(dx);
         }

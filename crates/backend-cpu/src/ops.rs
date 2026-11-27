@@ -1390,6 +1390,29 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::conv2d_backward_input_device_core(weight, g, input_shape, params)
     }
 
+    /// 常駐チェーンの MaxPool2d forward（イシュー #4384）。Tape 経路と同じ `max_pool2d` を呼ぶ
+    /// （`train_chain_parts::max_pool2d_forward_device_core`）。CPU は同期実行のため `_token` は使わない。
+    fn max_pool2d_forward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::max_pool2d_forward_device_core(input, params)
+    }
+
+    /// 常駐チェーンの MaxPool2d backward（イシュー #4384。上と同じ位置づけ。
+    /// `train_chain_parts::max_pool2d_backward_device_core`）。
+    fn max_pool2d_backward_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::max_pool2d_backward_device_core(input, g, params)
+    }
+
     /// 常駐チェーンの MultiheadAttention forward（イシュー #4389）。Tape 経路
     /// （`MultiheadAttentionVars::forward`）と同じ関数を同じ順で呼ぶ
     /// （`train_chain_mha::multihead_attention_forward_device_core`）。CPU は同期実行のため

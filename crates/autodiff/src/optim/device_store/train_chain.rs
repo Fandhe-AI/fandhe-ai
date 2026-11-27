@@ -84,7 +84,14 @@
 //!     dx は作らない。書き込み前（Embedding だけのチェーンの backward・forward）の `Unsupported` は poison せず、
 //!     書き込み後の Embedding backward の `Unsupported` は `KernelLaunchFailed` へ変換する
 //!   - **対応バックエンドは CPU だけ**（理由は LayerNorm と同じ）。Graph capture は試さない（`capturable` が
-//!     Linear 以外を含む列を除く）。対応外: ids の rank 2（`[batch, seq]`）・weight tying
+//!     Linear 以外を含む列を除く）。対応外: weight tying
+//! - **系列入力（イシュー #4491）**: ids `[B, L]`（`upload_embedding_ids_seq`）の Embedding 先頭列と、
+//!   先頭 LayerNorm の rank 3 の x `[B, L, D]` を受ける。行優先で `[B, L, d]` と `[B*L, d]` は同じ
+//!   メモリ配置なので、内部バッファ・backend の部品は変えず行空間 `[B*L, d]` で通し、view を取る部品へ
+//!   平坦化 shape を渡す。MSE の `y` は `[B, L, n_last]` を要求し、shape 完全一致を要求する損失の 2 部品へは
+//!   所有している `pred` を `reshape_in_place` で `y` の shape へ付け替えて渡し、dPred は直後に行空間へ戻す。
+//!   系列入力 × CrossEntropy・先頭 Linear の rank 3 の x は encode 前に `InvalidArgument`。Graph capture は
+//!   試さない。P5 の公開入口は Linear だけの列なので系列分岐に入らない
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
 //!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d だけの列**（Linear・LayerNorm との混在は
 //!   `Unsupported`。Flatten 経由は #4385）・損失は MSE だけ（CE は `InvalidArgument`）・活性化は `None`・`Relu`
@@ -93,6 +100,11 @@
 //!   ROCm は既定の `Unsupported`）。バッファ再利用（`_into`）と Graph capture は使わず、生成したバッファは
 //!   すべて次の step の確定まで `train_chain_hold` で保持する。失敗の境界は LayerNorm と同じ（最初の dW より前の
 //!   `Unsupported` はそのまま返り poison しない・後の `Unsupported` は `KernelLaunchFailed`）
+//! - **MaxPool2d ノード（イシュー #4384）**: `ResidentChainNode::MaxPool2d` を Conv2d と同じ `conv_train` で受ける。
+//!   範囲は **Conv2d の直後（または MaxPool2d の連続の後）**で、先頭ノードは Conv2d でなければならない（先頭の
+//!   MaxPool2d・MaxPool2d だけの列・Linear・LayerNorm との混在は `Unsupported`）。部品は
+//!   `max_pool2d_forward_device_tracked`（値だけ）・`max_pool2d_backward_device_tracked`（入力と g から dX。索引は
+//!   入力から再計算する）で CPU だけ実装。再利用鍵の種別コードは 4。失敗の境界は Conv2d と同じ
 //! - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（勾配バッファの
 //!   取りこぼし・weight tying を拒否する）
 //! - バッチが空（`m == 0`）・最終層の出力幅 0（`n == 0`）は `Unsupported`
@@ -165,7 +177,7 @@ use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{
     Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, EmbeddingGradTarget, MseReduction,
-    SgdStepConfig, TrainChainCaptureLayer, TrainChainCapturePlan,
+    Pool2dParams, SgdStepConfig, TrainChainCaptureLayer, TrainChainCapturePlan,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -301,13 +313,39 @@ pub enum ResidentChainNode<'a, 't> {
         params: &'a Conv2dParams,
         act: Activation,
     },
+    /// 2 次元 max pooling（イシュー #4384。`ceil_mode = false` 相当。`Pool2dParams` は `Clone` のみなので
+    /// 参照で持ち、この型の `Copy` を保つ）。**Conv2d の直後（または MaxPool2d の連続の後）にだけ置ける**
+    /// （先頭ノードは Conv2d。先頭の MaxPool2d・Linear・LayerNorm との混在は `Unsupported`）。損失は MSE だけ・
+    /// 更新は SGD だけ。部品は `max_pool2d_{forward,backward}_device_tracked`（CPU のみ実装。勝者の索引は
+    /// 持たず backward が入力から再計算する）。
+    MaxPool2d { params: &'a Pool2dParams },
 }
 
 /// 事前検証が返す計画（イシュー #4381）。Linear・LayerNorm の列は従来の [`ChainLayer`] 列、Conv2d の列は
 /// [`ConvTrainLayer`] 列（`conv_train` が検証・encode を持つ）。両者を混ぜることはできない。
 enum ChainPlan {
-    Dense(Vec<ChainLayer>),
+    Dense {
+        layers: Vec<ChainLayer>,
+        io: DenseIo,
+    },
     Conv(Vec<ConvTrainLayer>),
+}
+
+/// Linear・LayerNorm・Embedding の列の入出力の形（イシュー #4491）。
+///
+/// 系列入力（ids `[B, L]`、先頭 LayerNorm の x `[B, L, D]`）は、行優先で同じメモリ配置の行空間
+/// `[B*L, d]` へ平坦化して通す。内部バッファ・backend の部品は変えず、view を取る部品へ渡す shape と、
+/// shape 完全一致を要求する MSE の `y` との橋渡しだけをここで持つ。rank 2 の既存列では
+/// `x_view_shape == x.shape()`・`loss_shape == None`・`rows == x.shape()[0]` で従来と同値。
+struct DenseIo {
+    /// 行数（`B*L`。rank 2 の入力では `x.shape()[0]`）。再利用鍵・CE の scale に使う。
+    rows: usize,
+    /// 先頭ノードが x を view で受けるときの平坦化 shape（Embedding: `[rows]`、LayerNorm: `[rows, hidden]`）。
+    x_view_shape: Vec<usize>,
+    /// `y` の shape が `[rows, n_last]` と異なるとき（系列入力の MSE）だけ `Some(y.shape())`。
+    loss_shape: Option<Vec<usize>>,
+    /// 系列入力か（capture の対象外にする防御用）。
+    seq: bool,
 }
 
 /// `ChainStep` 列を Linear だけのノード列へ写す（既存入口の薄い変換。数値・確保・検査は変えない）。
@@ -1022,9 +1060,9 @@ impl DeviceParamStore {
         let plan =
             self.precheck_train_chain_nodes(tape, x, y, nodes, mode, allow_final_activation)?;
         // Conv2d の列（#4381）は専用の計画・encode を通る。尾部（SGD・状態確定）は Linear・LayerNorm と共有する。
-        let (layers, conv_layers) = match plan {
-            ChainPlan::Dense(layers) => (layers, None),
-            ChainPlan::Conv(conv) => (Vec::new(), Some(conv)),
+        let (layers, dense_io, conv_layers) = match plan {
+            ChainPlan::Dense { layers, io } => (layers, Some(io), None),
+            ChainPlan::Conv(conv) => (Vec::new(), None, Some(conv)),
         };
         let ChainMode {
             optimizer,
@@ -1061,7 +1099,8 @@ impl DeviceParamStore {
                     .to_string(),
             )
         })?;
-        let m = x.shape()[0];
+        // 行数（系列入力は `B*L`。Conv2d は従来どおり先頭軸）。
+        let m = dense_io.as_ref().map_or(x.shape()[0], |io| io.rows);
         // 式は Tape 経路（`grad.rs` の `Op::MseLoss`／`Op::CrossEntropyLoss` の VJP）と同じ関数を
         // 共有する（二重に書かない）。CE の mean の分母は `m`（`m × C` ではない）。
         let scale = match loss_kind {
@@ -1101,13 +1140,13 @@ impl DeviceParamStore {
         // 再利用する step では、書き込み後の失敗で古いハンドルが新 step の途中値を読めないよう、
         // 取り出した時点で世代を進める。
         let key: ChainKey = match &conv_layers {
-            // Conv2d の鍵: 層ごとの出力 numel と種別コード 3（Linear・LayerNorm の鍵と衝突しない）。
+            // Conv2d の鍵: 層ごとの出力 numel と種別コード（Conv2d は 3・MaxPool2d は 4。#4384）。
             Some(conv) => (
                 m,
                 conv.iter()
                     .map(|l| l.out_shape.iter().product::<usize>())
                     .collect(),
-                vec![3; conv.len()],
+                conv.iter().map(|l| l.op.kind_code()).collect(),
             ),
             None => {
                 let widths: Vec<usize> = layers.iter().map(|l| self.chain_layer_width(l)).collect();
@@ -1134,7 +1173,10 @@ impl DeviceParamStore {
         let capturable = layers.iter().all(|l| {
             matches!(l, ChainLayer::Linear(lin) if matches!(lin.act, Activation::Relu | Activation::None))
         }) && layers.last().is_some_and(|l| l.act() == Activation::None)
-            && conv_layers.is_none();
+            && conv_layers.is_none()
+            && dense_io
+                .as_ref()
+                .is_some_and(|io| !io.seq && io.loss_shape.is_none());
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -1215,7 +1257,7 @@ impl DeviceParamStore {
             }
             None => self.encode_train_chain(
                 ops,
-                (x, y),
+                (x, y, dense_io.as_ref()),
                 &layers,
                 &mut grad,
                 (loss_kind, scale),
@@ -1731,7 +1773,7 @@ impl DeviceParamStore {
             mode,
             allow_final_activation,
         )? {
-            ChainPlan::Dense(layers) => Ok(layers),
+            ChainPlan::Dense { layers, .. } => Ok(layers),
             // `ChainStep` は Linear のタプルなので Conv2d の計画は生じない（内部矛盾）。
             ChainPlan::Conv(_) => Err(invalid(
                 "a ChainStep list produced a Conv2d plan (internal error)".to_string(),
@@ -1878,10 +1920,12 @@ impl DeviceParamStore {
             return Err(invalid("steps must not be empty".to_string()));
         }
         // Conv2d を含む列は専用の検証へ委譲する（#4381。Linear・LayerNorm との混在はそこで拒否する）。
-        if nodes
-            .iter()
-            .any(|n| matches!(n, ResidentChainNode::Conv2d { .. }))
-        {
+        if nodes.iter().any(|n| {
+            matches!(
+                n,
+                ResidentChainNode::Conv2d { .. } | ResidentChainNode::MaxPool2d { .. }
+            )
+        }) {
             return self
                 .plan_conv_train_chain(tape, x, y, nodes, loss_kind, allow_final_activation)
                 .map(ChainPlan::Conv);
@@ -2009,11 +2053,13 @@ impl DeviceParamStore {
                     // 最終軸の幅 `hidden` は直前ノードの出力幅（先頭なら `x` の列数）。
                     let hidden = match prev_n {
                         Some(n) => n,
+                        // rank 3（`[B, L, D]`。#4491）は最終軸が `hidden`、行は先頭 2 軸の積。
                         None => match x.shape() {
-                            [_, cols] => *cols,
+                            [_, cols] | [_, _, cols] => *cols,
                             other => {
                                 return Err(invalid(format!(
-                                    "x must be rank 2, got shape {other:?}"
+                                    "x must be rank 2 or 3 when the first node is LayerNorm, got \
+                                     shape {other:?}"
                                 )));
                             }
                         },
@@ -2050,9 +2096,10 @@ impl DeviceParamStore {
                     })
                 }
                 // Conv2d を含む列は上で委譲済み（ここへは来ない）。
-                ResidentChainNode::Conv2d { .. } => {
+                ResidentChainNode::Conv2d { .. } | ResidentChainNode::MaxPool2d { .. } => {
                     return Err(invalid(
-                        "Conv2d node reached the dense planner (internal error)".to_string(),
+                        "Conv2d/MaxPool2d node reached the dense planner (internal error)"
+                            .to_string(),
                     ));
                 }
             };
@@ -2084,16 +2131,32 @@ impl DeviceParamStore {
                     .to_string(),
             ));
         }
-        // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。
+        // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。系列入力（#4491。先頭が
+        // Embedding の ids `[B, L]`、または先頭 LayerNorm の x `[B, L, D]`）は行空間 `[B*L, d]` へ平坦化して
+        // 通し、y は `[B, L, n_last]` を要求する。
         let first_k = self.chain_layer_in_width(&layers[0]);
         let (xs, ys) = (x.shape(), y.shape());
+        // 系列入力のときだけ `Some([B, L])`。
+        let mut seq_lead: Option<[usize; 2]> = None;
+        let x_view_shape: Vec<usize>;
         if let ChainLayer::Embedding(e) = &layers[0] {
-            // 先頭が Embedding（#4388）: x は `[m]` の検証済み ids ハンドルだけ。生の f32 入力・CE 目標
-            // ハンドル・別の語彙数で検証したハンドルは、部品へ届く前にここで拒否する（A03/A08）。
-            if xs.len() != 1 {
-                return Err(invalid(format!(
-                    "x must be rank 1 (ids) when the first node is Embedding, got shape {xs:?}"
-                )));
+            // 先頭が Embedding（#4388）: x は `[m]`（#4491 から `[B, L]` も）の検証済み ids ハンドルだけ。
+            // 生の f32 入力・CE 目標ハンドル・別の語彙数で検証したハンドルは、部品へ届く前にここで拒否する
+            // （A03/A08）。
+            match xs {
+                [m] => x_view_shape = vec![*m],
+                [b, l] => {
+                    seq_lead = Some([*b, *l]);
+                    x_view_shape = vec![b.checked_mul(*l).ok_or_else(|| {
+                        invalid(format!("ids shape {xs:?} has an overflowing element count"))
+                    })?];
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "x must be rank 1 or 2 (ids) when the first node is Embedding, got shape \
+                         {xs:?}"
+                    )));
+                }
             }
             match (x.embedding_ids(), x.class_targets()) {
                 (Some(v), None) if v == e.num_embeddings => {}
@@ -2111,6 +2174,21 @@ impl DeviceParamStore {
                     ));
                 }
             }
+        } else if matches!(layers[0], ChainLayer::LayerNorm(_)) && xs.len() == 3 {
+            // 先頭 LayerNorm の rank 3 入力（#4491）。最終軸が `hidden`、行は先頭 2 軸の積。
+            if xs[2] != first_k {
+                return Err(BackendError::ShapeMismatch(
+                    fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                        lhs: xs.to_vec(),
+                        rhs: vec![first_k],
+                    },
+                ));
+            }
+            seq_lead = Some([xs[0], xs[1]]);
+            let rows = xs[0].checked_mul(xs[1]).ok_or_else(|| {
+                invalid(format!("x shape {xs:?} has an overflowing element count"))
+            })?;
+            x_view_shape = vec![rows, first_k];
         } else {
             if xs.len() != 2 {
                 return Err(invalid(format!("x must be rank 2, got shape {xs:?}")));
@@ -2123,11 +2201,27 @@ impl DeviceParamStore {
                     },
                 ));
             }
+            x_view_shape = xs.to_vec();
         }
+        let rows = x_view_shape[0];
         let n_last = prev_n.unwrap_or(0);
+        // MSE の `y` が `[rows, n_last]` と異なる（系列入力）ときだけ、loss 段で所有バッファの shape を
+        // 付け替える。
+        let mut loss_shape: Option<Vec<usize>> = None;
         match loss_kind {
             ChainLoss::Mse => {
-                if ys != [xs[0], n_last] {
+                if let Some([b, l]) = seq_lead {
+                    let want = vec![b, l, n_last];
+                    if ys != want.as_slice() {
+                        return Err(BackendError::ShapeMismatch(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: ys.to_vec(),
+                                rhs: want,
+                            },
+                        ));
+                    }
+                    loss_shape = Some(ys.to_vec());
+                } else if ys != [xs[0], n_last] {
                     return Err(BackendError::ShapeMismatch(
                         fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
                             lhs: ys.to_vec(),
@@ -2136,18 +2230,34 @@ impl DeviceParamStore {
                     ));
                 }
             }
-            ChainLoss::CrossEntropy => check_class_target_handle(xs[0], y, n_last)?,
+            ChainLoss::CrossEntropy => {
+                // トークン単位の CE は対象外（#4491）。encode より前に型付きエラーで拒否する。
+                if seq_lead.is_some() {
+                    return Err(invalid(
+                        "CrossEntropy needs rank-2 logits; sequence input ([batch, seq]) is \
+                         unsupported on the resident chain"
+                            .to_string(),
+                    ));
+                }
+                check_class_target_handle(xs[0], y, n_last)?
+            }
         }
-        if xs[0] == 0 {
+        if rows == 0 {
             return Err(BackendError::Unsupported(
                 "DeviceParamStore::train_step_device_chain: empty batch (m == 0) is unsupported"
                     .to_string(),
             ));
         }
+        let io = DenseIo {
+            rows,
+            x_view_shape,
+            loss_shape,
+            seq: seq_lead.is_some(),
+        };
         // 最終層の出力幅 0 は `mse_loss_scale(1.0, 0, Mean)` が inf になり、backward / SGD が
         // 非有限の更新値を書き込むため、scale 計算より前に型付きエラーで拒否する。
         check_chain_output_width(n_last)?;
-        Ok(ChainPlan::Dense(layers))
+        Ok(ChainPlan::Dense { layers, io })
     }
 
     /// forward → loss → MSE backward →（末尾活性化の backward）→ 層ごとの dW（と L2 以降の d_input・活性化 backward）を
@@ -2158,19 +2268,22 @@ impl DeviceParamStore {
     fn encode_train_chain(
         &self,
         ops: &dyn BackendOps,
-        io: (&ResidentInput, &ResidentInput),
+        io: (&ResidentInput, &ResidentInput, Option<&DenseIo>),
         layers: &[ChainLayer],
         grad: &mut DeviceBuffer<f32>,
         loss: (ChainLoss, f32),
         scratch: &mut ChainScratch,
     ) -> Result<(), EncodeFailure> {
-        let (x, y) = io;
+        let (x, y, dio) = io;
         let (loss_kind, scale) = loss;
         let token = &self.failure_token;
         let mut written = false;
         let n_layers = layers.len();
         let x_buf = x.buffer();
         let y_buf = y.buffer();
+        // 先頭ノードが view で受ける x の shape（系列入力は行空間へ平坦化した shape。#4491。rank 2 の列では
+        // `x_buf.shape()` と同じ）。
+        let x_shape: &[usize] = dio.map_or(x_buf.shape(), |d| d.x_view_shape.as_slice());
 
         // forward: 層出力は ReLU マスク元・次層の dW 入力として全部保持する。
         scratch.outs.reserve(n_layers);
@@ -2184,7 +2297,7 @@ impl DeviceParamStore {
                         .map_err(|er| (er, written))?;
                     scratch.pre.push(None);
                     let ids_view =
-                        DeviceBufferView::new(x_buf, 0, x_buf.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(x_buf, 0, x_shape).map_err(|e| (e, written))?;
                     let reuse = scratch.reuse.outs.pop_front();
                     let out = produce_part(
                         PART_EMB,
@@ -2205,8 +2318,9 @@ impl DeviceParamStore {
                     scratch.pre.push(None);
                     let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
                     // view の構築に成功してから再利用バッファを取り出す（失敗経路で `into_held` が回収できなくなるのを避ける）。
+                    let src_shape = if i == 0 { x_shape } else { src.shape() };
                     let src_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, src_shape).map_err(|e| (e, written))?;
                     let reuse = scratch.reuse.outs.pop_front();
                     let out = produce_part(
                         PART_LN,
@@ -2311,6 +2425,18 @@ impl DeviceParamStore {
             scratch.outs.push(out);
         }
 
+        // 系列入力の MSE（#4491）: shape 完全一致を要求する損失の 2 部品へ渡す間だけ、所有している `pred`
+        // （と再利用する dPred）を `y` の shape へメタデータ上で付け替える（データは動かさない）。dPred は
+        // `y` の shape で返るので、作った直後に行空間へ戻す。rank 2 の列（`loss_shape == None`）は通らない。
+        let loss_shape = dio.and_then(|d| d.loss_shape.as_deref());
+        if let Some(ls) = loss_shape {
+            scratch.outs[n_layers - 1]
+                .reshape_in_place(ls)
+                .map_err(|e| (e, written))?;
+            if let Some(d) = scratch.reuse.dpred.as_mut() {
+                d.reshape_in_place(ls).map_err(|e| (e, written))?;
+            }
+        }
         let pred = &scratch.outs[n_layers - 1];
         let reuse_loss = scratch.reuse.loss.take();
         let (loss_part, bwd_part) = match loss_kind {
@@ -2366,6 +2492,15 @@ impl DeviceParamStore {
             )
             .map_err(|e| (e, written))?,
         );
+        if let (Some(d), Some(ls)) = (dio, loss_shape) {
+            let flat = [d.rows, ls.last().copied().unwrap_or(0)];
+            scratch.outs[n_layers - 1]
+                .reshape_in_place(&flat)
+                .map_err(|e| (e, written))?;
+            if let Some(dp) = scratch.dpred.as_mut() {
+                dp.reshape_in_place(&flat).map_err(|e| (e, written))?;
+            }
+        }
 
         // 末尾活性化（#4373）: dPred（`[m, n_last]` 行優先）へ層の活性化の backward を 1 回掛ける。
         // 中間層と同じ部品・同じ `src`（最終層の forward 出力）で、`g` の格納だけが行優先。この段は
@@ -2522,7 +2657,7 @@ impl DeviceParamStore {
                     let g_view =
                         DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
                     let ids_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, x_shape).map_err(|e| (e, written))?;
                     let target = EmbeddingGradTarget {
                         offset: self.layout[e.w_slot].offset,
                         num_embeddings: e.num_embeddings,
@@ -2568,8 +2703,9 @@ impl DeviceParamStore {
                     })?;
                     let g_view =
                         DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
+                    let x_view_shape = if i == 0 { x_shape } else { src.shape() };
                     let x_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, x_view_shape).map_err(|e| (e, written))?;
                     let w = self.ln_param_view(ln.w_slot).map_err(|e| (e, written))?;
                     let dw_off = ln.w_slot.map(|s| self.layout[s].offset);
                     let db_off = ln.b_slot.map(|s| self.layout[s].offset);
@@ -2848,10 +2984,35 @@ pub fn upload_embedding_ids(
     num_embeddings: usize,
     batch: usize,
 ) -> Result<ResidentInput, crate::AutodiffError> {
+    upload_embedding_ids_checked(store, tape, ids, num_embeddings, &[batch])
+}
+
+/// [`upload_embedding_ids`] の系列版（イシュー #4491）。ids の shape は `[batch, seq]` と完全一致を要求する。
+/// 判定順・符号化・H2D 1 回・戻りのハンドルは [`upload_embedding_ids`] と同じ（本体を共有する）。系列の ids を
+/// 受けるのは、ノード列の内部入口（`train_step_device_chain_nodes_with_loss`）の先頭 Embedding だけ。
+pub fn upload_embedding_ids_seq(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    ids: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_embeddings: usize,
+    batch: usize,
+    seq: usize,
+) -> Result<ResidentInput, crate::AutodiffError> {
+    upload_embedding_ids_checked(store, tape, ids, num_embeddings, &[batch, seq])
+}
+
+/// 上 2 関数の共有本体。`expected` は ids に要求する shape。
+fn upload_embedding_ids_checked(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    ids: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_embeddings: usize,
+    expected: &[usize],
+) -> Result<ResidentInput, crate::AutodiffError> {
     use crate::AutodiffError;
     store.check_not_poisoned()?;
     store.check_device(tape)?;
-    fandhe_ai_tensor_core::require_same_shape(ids.shape(), &[batch])?;
+    fandhe_ai_tensor_core::require_same_shape(ids.shape(), expected)?;
     let values = crate::eval::dense_vec_i32(ids);
     for &v in &values {
         if v < 0 || (v as usize) >= num_embeddings {
@@ -2921,6 +3082,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
+    /// 部品が受けた shape の記録 1 件（部品名, 受けた view・buffer の shape 列）。
+    type ShapeLogEntry = (&'static str, Vec<Vec<usize>>);
+
     #[derive(Default)]
     struct Counters {
         forward: AtomicUsize,
@@ -2954,10 +3118,16 @@ mod tests {
         emb_into: AtomicUsize,
         /// Embedding backward が受けた `(g のレイアウト, 勾配の置き場)`。
         emb_bwd_log: Mutex<Vec<(DeviceMatrixLayout, EmbeddingGradTarget)>>,
+        /// 系列入力（#4491）で部品が受けた shape の記録 `(部品名, shape...)`。MSE は pred・target、Embedding は ids、
+        /// LayerNorm forward は src、dW は `(src, g)`。
+        shape_log: Mutex<Vec<ShapeLogEntry>>,
         /// Conv2d 部品（forward・dW〈db 込み〉・dX）の呼び出し回数（イシュー #4381）。
         conv_fwd: AtomicUsize,
         conv_dw: AtomicUsize,
         conv_dx: AtomicUsize,
+        /// MaxPool2d 部品（forward・backward）の呼び出し回数（イシュー #4384）。
+        pool_fwd: AtomicUsize,
+        pool_bwd: AtomicUsize,
         sgd: AtomicUsize,
         /// `adam_step_device_tracked` の呼び出し回数（イシュー #4368）。
         adam: AtomicUsize,
@@ -3088,6 +3258,12 @@ mod tests {
         ConvLaterDwUnsupported,
         /// Conv2d dX が `Unsupported`（最初の dW の後。#4381）。
         ConvDxUnsupported,
+        /// MaxPool2d forward が `Unsupported`（どの勾配書き込みよりも前。#4384）。
+        PoolFwdUnsupported,
+        /// 1 回目の MaxPool2d backward が `Unsupported`（末尾の Pool なら最初の dW の前。#4384）。
+        PoolFirstBwdUnsupported,
+        /// 2 回目以降の MaxPool2d backward が `Unsupported`（最初の dW の後。#4384）。
+        PoolLaterBwdUnsupported,
     }
 
     impl Fault {
@@ -3101,6 +3277,9 @@ mod tests {
                     | Fault::ConvLaterDwUnsupported
                     | Fault::ConvDxUnsupported
                     | Fault::MaskUnsupported
+                    | Fault::PoolFwdUnsupported
+                    | Fault::PoolFirstBwdUnsupported
+                    | Fault::PoolLaterBwdUnsupported
             )
         }
     }
@@ -3337,11 +3516,16 @@ mod tests {
         }
         fn mse_loss_device_tracked(
             &self,
-            _p: &DeviceBuffer<f32>,
-            _t: &DeviceBuffer<f32>,
+            p: &DeviceBuffer<f32>,
+            tg: &DeviceBuffer<f32>,
             _r: MseReduction,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("mse", vec![p.shape().to_vec(), tg.shape().to_vec()]));
             self.c.mse.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             Ok(buf(&[], 0.5))
@@ -3349,10 +3533,15 @@ mod tests {
         fn mse_loss_backward_device_tracked(
             &self,
             p: &DeviceBuffer<f32>,
-            _t: &DeviceBuffer<f32>,
+            tg: &DeviceBuffer<f32>,
             _s: f32,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("mse_bwd", vec![p.shape().to_vec(), tg.shape().to_vec()]));
             self.c.mse_bwd.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             Ok(buf(p.shape(), 1.0))
@@ -3402,15 +3591,20 @@ mod tests {
         }
         fn gemm_fp32_strict_into_device_tracked(
             &self,
-            _a: DeviceBufferView<'_>,
+            a: DeviceBufferView<'_>,
             _al: DeviceMatrixLayout,
-            _b: DeviceBufferView<'_>,
+            b: DeviceBufferView<'_>,
             _bl: DeviceMatrixLayout,
             _out: &mut DeviceBuffer<f32>,
             _off: usize,
             bias: Option<(usize, usize)>,
             t: &DispatchFailureCell,
         ) -> Result<bool, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("dw", vec![a.shape().to_vec(), b.shape().to_vec()]));
             self.c.dw.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             if self.fault == Fault::FirstDwUnsupported {
@@ -3513,6 +3707,11 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.ln_fwd.fetch_add(1, Ordering::SeqCst);
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("ln_fwd", vec![src.shape().to_vec()]));
             self.note(t);
             if self.fault == Fault::LnFwdUnsupported {
                 return Err(BackendError::Unsupported("mock ln fwd".into()));
@@ -3578,6 +3777,11 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.emb_fwd.fetch_add(1, Ordering::SeqCst);
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("emb_fwd", vec![ids.shape().to_vec()]));
             self.note(t);
             if self.fault == Fault::EmbFwdUnsupported {
                 return Err(BackendError::Unsupported("mock emb fwd".into()));
@@ -3671,6 +3875,43 @@ mod tests {
                 return Err(BackendError::Unsupported("mock conv dx".into()));
             }
             Ok(buf(input_shape, 1.0))
+        }
+        fn max_pool2d_forward_device_tracked(
+            &self,
+            input: &DeviceBuffer<f32>,
+            params: &fandhe_ai_tensor_core::Pool2dParams,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            if !self.fault.implements_conv() {
+                return Err(BackendError::Unsupported("mock: no pool fwd".into()));
+            }
+            self.c.pool_fwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::PoolFwdUnsupported {
+                return Err(BackendError::Unsupported("mock pool fwd".into()));
+            }
+            let out = fandhe_ai_tensor_core::pool2d_out_shape(input.shape(), params)
+                .map_err(BackendError::ShapeMismatch)?;
+            Ok(buf(&out, 1.0))
+        }
+        fn max_pool2d_backward_device_tracked(
+            &self,
+            input: DeviceBufferView<'_>,
+            _g: DeviceBufferView<'_>,
+            _params: &fandhe_ai_tensor_core::Pool2dParams,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            if !self.fault.implements_conv() {
+                return Err(BackendError::Unsupported("mock: no pool bwd".into()));
+            }
+            let n = self.c.pool_bwd.fetch_add(1, Ordering::SeqCst) + 1;
+            self.note(t);
+            if (self.fault == Fault::PoolFirstBwdUnsupported && n == 1)
+                || (self.fault == Fault::PoolLaterBwdUnsupported && n >= 2)
+            {
+                return Err(BackendError::Unsupported("mock pool bwd".into()));
+            }
+            Ok(buf(input.shape(), 1.0))
         }
         fn linear_forward_device_into_tracked(
             &self,
@@ -7675,6 +7916,232 @@ mod tests {
         assert_eq!(count(&c.emb_into), 2, "初回の能力確認 + 2 step 目の再利用");
         assert_eq!(store.step_count, 2);
     }
+    // ---- イシュー #4491: 系列入力（ids `[B, L]`・先頭 LayerNorm の rank 3 入力）の行空間への平坦化 ----------
+
+    fn seq_ids(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        b: usize,
+        l: usize,
+    ) -> Result<ResidentInput, crate::AutodiffError> {
+        let v: Vec<i32> = (0..b * l).map(|i| (i % VOCAB) as i32).collect();
+        let ids = fandhe_ai_tensor_core::Tensor::new(v, &[b, l]).unwrap();
+        upload_embedding_ids_seq(store, tape, &ids, VOCAB, b, l)
+    }
+
+    /// Embedding → `lins`（y は `[B, L, n_last]`）の 1 step。
+    fn run_emb_seq(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y_shape: &[usize],
+        lins: &[(usize, Activation)],
+    ) -> Result<TrainStepLoss, BackendError> {
+        let y = store.upload_resident_input(tape, &t(y_shape)).unwrap();
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let mut nodes = vec![ResidentChainNode::Embedding {
+            weight: &leaves[0],
+            padding_idx: None,
+        }];
+        for (i, (_, act)) in lins.iter().enumerate() {
+            nodes.push(ResidentChainNode::Linear {
+                weight: &leaves[1 + 2 * i],
+                bias: Some(&leaves[2 + 2 * i]),
+                act: *act,
+            });
+        }
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, x, &y, &nodes, mode, true)
+    }
+
+    fn log_of(c: &Counters, name: &str) -> Vec<Vec<Vec<usize>>> {
+        c.shape_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    /// ids `[B, L]` は `[B*L]` の view で Embedding へ渡り、MSE は `y` の shape の `pred`・`target` を受け、
+    /// dPred 以降（dW）は行空間 `[B*L, n]` へ戻る。部品の呼び出し回数は rank 1 の ids と同じ。
+    #[test]
+    fn seq_ids_are_flattened_for_parts_and_mse_sees_the_y_shape() {
+        let (b, l) = (2, 2);
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let x = seq_ids(&tape, &store, b, l).unwrap();
+        run_emb_seq(&tape, &mut store, &x, &[b, l, D_OUT], &EMB_LINS).unwrap();
+        assert_eq!(log_of(&c, "emb_fwd"), vec![vec![vec![b * l]]]);
+        for name in ["mse", "mse_bwd"] {
+            assert_eq!(
+                log_of(&c, name),
+                vec![vec![vec![b, l, D_OUT], vec![b, l, D_OUT]]],
+                "{name}: pred と target は y の shape"
+            );
+        }
+        // 最後の dW（層 2）の g は行空間 `[B*L, n_last]` へ戻っている。
+        let dw = log_of(&c, "dw");
+        assert_eq!(dw[0][1], vec![b * l, D_OUT]);
+        assert_eq!(dw[0][0], vec![b * l, D_HID]);
+        // rank 1 の ids と同じ構成の呼び出し回数。
+        assert_eq!(
+            (
+                count(&c.emb_fwd),
+                count(&c.emb_bwd),
+                count(&c.forward),
+                count(&c.dw)
+            ),
+            (1, 1, 2, 2)
+        );
+        assert_eq!(count(&c.mse) + count(&c.mse_bwd), 2);
+        assert_eq!(count(&c.sgd), 1);
+    }
+
+    /// 同じ rows の別の `[B, L]`（`[2, 2]` → `[1, 4]`）では再利用が成功し poison しない。rows が違う
+    /// （`[2, 2]` → `[2, 3]`）ときは scratch を作り直す（確保版を再び呼ぶ）。
+    #[test]
+    fn seq_chain_reuses_buffers_when_rows_match_and_rebuilds_otherwise() {
+        let (tape, mut store, c) = setup_emb(Fault::None, true, &EMB_LINS);
+        let step = |store: &mut DeviceParamStore, b: usize, l: usize| {
+            let x = seq_ids(&tape, store, b, l).unwrap();
+            run_emb_seq(&tape, store, &x, &[b, l, D_OUT], &EMB_LINS).unwrap();
+        };
+        step(&mut store, 2, 2);
+        step(&mut store, 1, 4);
+        step(&mut store, 4, 1);
+        assert_eq!(count(&c.emb_fwd), 1, "rows が同じなら確保は初回だけ");
+        store.check_not_poisoned().unwrap();
+        step(&mut store, 2, 3);
+        assert_eq!(count(&c.emb_fwd), 2, "rows が変わると作り直す");
+        assert_eq!(store.step_count, 4);
+    }
+
+    /// 先頭 LayerNorm の x `[B, L, D]` は `[B*L, D]` の view で渡る。
+    #[test]
+    fn seq_first_layer_norm_gets_a_flattened_src_view() {
+        let (b, l) = (2, 3);
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps = [t(&[D_IN]), t(&[D_IN]), t(&[D_IN, D_OUT]), t(&[D_OUT])];
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let mut store = DeviceParamStore::new(&tape, &refs).unwrap();
+        let x = store
+            .upload_resident_input(&tape, &t(&[b, l, D_IN]))
+            .unwrap();
+        let y = store
+            .upload_resident_input(&tape, &t(&[b, l, D_OUT]))
+            .unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = vec![
+            ResidentChainNode::LayerNorm {
+                weight: Some(&leaves[0]),
+                bias: Some(&leaves[1]),
+                eps: 1e-5,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[2],
+                bias: Some(&leaves[3]),
+                act: Activation::None,
+            },
+        ];
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store
+            .train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true)
+            .unwrap();
+        assert_eq!(log_of(&c, "ln_fwd"), vec![vec![vec![b * l, D_IN]]]);
+        assert_eq!(
+            log_of(&c, "mse"),
+            vec![vec![vec![b, l, D_OUT], vec![b, l, D_OUT]]]
+        );
+    }
+
+    /// 拒否はどれも encode 前（部品の発行なし）で、poison せず `step_count` も進まない。
+    #[test]
+    fn seq_plan_rejects_invalid_inputs_before_any_encode() {
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let ok = seq_ids(&tape, &store, 2, 2).unwrap();
+        let untouched = |c: &Counters, store: &DeviceParamStore, what: &str| {
+            assert_eq!(
+                count(&c.emb_fwd) + count(&c.forward) + count(&c.mse),
+                0,
+                "{what}"
+            );
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0, "{what}");
+        };
+        // y の shape が `[B, L, n]` でない。
+        let r = run_emb_seq(&tape, &mut store, &ok, &[4, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))));
+        untouched(&c, &store, "flat y");
+        let r = run_emb_seq(&tape, &mut store, &ok, &[1, 4, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))));
+        untouched(&c, &store, "wrong y");
+        // 空の系列（B == 0）。
+        let empty = seq_ids(&tape, &store, 0, 3).unwrap();
+        let r = run_emb_seq(&tape, &mut store, &empty, &[0, 3, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))));
+        untouched(&c, &store, "B == 0");
+        // 系列入力 × CE。
+        let tg = {
+            let host = fandhe_ai_tensor_core::Tensor::new(vec![0i32; 4], &[4]).unwrap();
+            upload_class_targets(&store, &tape, &host, D_OUT, 4).unwrap()
+        };
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = vec![
+            ResidentChainNode::Embedding {
+                weight: &leaves[0],
+                padding_idx: None,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[1],
+                bias: Some(&leaves[2]),
+                act: Activation::Relu,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[3],
+                bias: Some(&leaves[4]),
+                act: Activation::None,
+            },
+        ];
+        let ce = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::CrossEntropy,
+            optimizer_entry: false,
+        };
+        let r = store.train_step_device_chain_nodes_once(&tape, &ok, &tg, &nodes, ce, true);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))));
+        drop(nodes);
+        drop(leaves);
+        untouched(&c, &store, "seq CE");
+    }
+
+    /// `upload_embedding_ids_seq` は形状・範囲を H2D より前に検査する。
+    #[test]
+    fn upload_embedding_ids_seq_validates_before_h2d() {
+        let (tape, store, _c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let ids = fandhe_ai_tensor_core::Tensor::new(vec![0, 1, 2, 3], &[2, 2]).unwrap();
+        assert!(upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 4, 1).is_err());
+        assert!(upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 2, 2).is_ok());
+        let bad = fandhe_ai_tensor_core::Tensor::new(vec![0, 1, 2, VOCAB as i32], &[2, 2]).unwrap();
+        assert!(upload_embedding_ids_seq(&store, &tape, &bad, VOCAB, 2, 2).is_err());
+        let x = upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 2, 2).unwrap();
+        assert_eq!(x.shape(), &[2, 2]);
+        assert_eq!(x.embedding_ids(), Some(VOCAB));
+    }
     // ---- イシュー #4381: Conv2d の学習チェーン（記録型モックによる構造・失敗境界・静的検査）-----------------
     // 数値（dX・dW・db・更新後パラメータ）の bit 一致は backend-cpu の部品テストと facade の CPU テストが担う。
     // ここでは「部品の呼び出し回数と順序」「書き込み前後の失敗境界」「静的検査が部品の発行前に起きる」
@@ -8064,5 +8531,334 @@ mod tests {
             store.train_chain_bufs.is_some(),
             "Dense は次 step へ再利用する"
         );
+    }
+
+    // ---- イシュー #4384: Conv2d→MaxPool2d の学習チェーン（記録型モック）-------------------------------
+    // 数値（dX・更新後パラメータの bit 一致）は backend-cpu の部品テストと facade の CPU テストが担う。
+    // ここでは部品の呼び出し回数・書き込み前後の失敗境界・静的拒否が部品の発行前に起きること・
+    // Pool を含むチェーンのバッファが次 step で再利用されず hold へ退避されることを固定する。
+
+    use fandhe_ai_tensor_core::Pool2dParams;
+
+    const POOL_HW: usize = 8;
+
+    /// 層の記述（Conv2d は [`CSpec`]、MaxPool2d は k2 s2）。
+    #[derive(Clone, Copy)]
+    enum PL {
+        C(CSpec),
+        P,
+    }
+
+    fn pcv(cout: usize, act: Activation) -> PL {
+        PL::C(CSpec {
+            cout,
+            bias: true,
+            act,
+        })
+    }
+
+    /// store（Conv の weight・bias を順に並べる）。
+    fn setup_pool(fault: Fault, layers: &[PL]) -> (Tape, DeviceParamStore, Arc<Counters>) {
+        let specs: Vec<CSpec> = layers
+            .iter()
+            .filter_map(|l| match l {
+                PL::C(s) => Some(*s),
+                PL::P => None,
+            })
+            .collect();
+        setup_conv(fault, &specs)
+    }
+
+    /// 最終出力の shape（Conv は空間サイズを保ち、Pool は 1/2）。
+    fn pool_out_shape(layers: &[PL]) -> Vec<usize> {
+        let (mut c, mut hw) = (CONV_CIN, POOL_HW);
+        for l in layers {
+            match l {
+                PL::C(s) => c = s.cout,
+                PL::P => hw /= 2,
+            }
+        }
+        vec![CONV_N, c, hw, hw]
+    }
+
+    fn run_pool_io(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        io: (&ResidentInput, &ResidentInput),
+        layers: &[PL],
+        loss: ChainLoss,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let cp = Conv2dParams::new([3, 3], [1, 1], [1, 1], [1, 1], 1).unwrap();
+        let pp = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+        let mut nodes = Vec::new();
+        let mut slot = 0;
+        for l in layers {
+            match l {
+                PL::C(s) => {
+                    nodes.push(ResidentChainNode::Conv2d {
+                        weight: &leaves[slot],
+                        bias: s.bias.then(|| &leaves[slot + 1]),
+                        params: &cp,
+                        act: s.act,
+                    });
+                    slot += 1 + usize::from(s.bias);
+                }
+                PL::P => nodes.push(ResidentChainNode::MaxPool2d { params: &pp }),
+            }
+        }
+        let opt = ResidentChainOptimizer::Sgd(cfg(0.0));
+        let mode = ChainMode {
+            optimizer: &opt,
+            loss_kind: loss,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, io.0, io.1, &nodes, mode, true)
+    }
+
+    fn pool_io(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        layers: &[PL],
+    ) -> (ResidentInput, ResidentInput) {
+        let x = store
+            .upload_resident_input(tape, &t(&[CONV_N, CONV_CIN, POOL_HW, POOL_HW]))
+            .unwrap();
+        let y = store
+            .upload_resident_input(tape, &t(&pool_out_shape(layers)))
+            .unwrap();
+        (x, y)
+    }
+
+    fn run_pool(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        layers: &[PL],
+    ) -> Result<TrainStepLoss, BackendError> {
+        let (x, y) = pool_io(tape, store, layers);
+        run_pool_io(tape, store, (&x, &y), layers, ChainLoss::Mse)
+    }
+
+    fn conv_pool_conv_pool() -> [PL; 4] {
+        [pcv(3, RELU), PL::P, pcv(2, NONE), PL::P]
+    }
+
+    /// Conv(Relu)→Pool→Conv→Pool: Pool は forward・backward とも 2 回、Conv の dX は 1 回（第 1 層は作らない）。
+    /// マスクは ReLU の Conv だけ。バッファは次 step で再利用せず hold へ退避する。
+    #[test]
+    fn pool_chain_issues_expected_parts_and_holds_every_buffer() {
+        let layers = conv_pool_conv_pool();
+        let (tape, mut store, c) = setup_pool(Fault::ConvOk, &layers);
+        run_pool(&tape, &mut store, &layers).unwrap();
+        assert_eq!(count(&c.pool_fwd), 2);
+        assert_eq!(count(&c.pool_bwd), 2);
+        assert_eq!(count(&c.conv_fwd), 2);
+        assert_eq!(count(&c.conv_dw), 2);
+        assert_eq!(count(&c.conv_dx), 1, "第 1 層の dX は作らない");
+        assert_eq!(count(&c.mask), 1, "ReLU の Conv だけマスクを掛ける");
+        assert_eq!(count(&c.forward), 0, "Linear の部品は呼ばない");
+        assert_eq!(count(&c.sgd), 1);
+        assert_eq!(count(&c.cap_calls), 0, "Graph capture は試さない");
+        assert_eq!(store.step_count, 1);
+        assert!(store.train_chain_bufs.is_none());
+        assert!(
+            store.train_chain_hold.len() >= 6,
+            "{}",
+            store.train_chain_hold.len()
+        );
+        run_pool(&tape, &mut store, &layers).unwrap();
+        assert_eq!(count(&c.pool_fwd), 4);
+        assert_eq!(store.step_count, 2);
+        assert!(store.train_chain_bufs.is_none());
+    }
+
+    /// 連続する Pool（Conv→Pool→Pool）と末尾 Pool 単体（Conv→Pool）も通る。
+    #[test]
+    fn pool_chain_accepts_consecutive_and_trailing_pools() {
+        for layers in [
+            vec![pcv(3, NONE), PL::P],
+            vec![pcv(3, RELU), PL::P, PL::P],
+            vec![pcv(3, NONE), PL::P, PL::P, PL::P],
+        ] {
+            let (tape, mut store, c) = setup_pool(Fault::ConvOk, &layers);
+            run_pool(&tape, &mut store, &layers).unwrap();
+            let pools = layers.iter().filter(|l| matches!(l, PL::P)).count();
+            assert_eq!(count(&c.pool_fwd), pools);
+            assert_eq!(count(&c.pool_bwd), pools);
+            assert_eq!(
+                count(&c.conv_dx),
+                0,
+                "Conv は第 1 層だけなので dX を作らない"
+            );
+        }
+    }
+
+    /// Pool forward・末尾 Pool backward の `Unsupported` は最初の dW の前: そのまま返り poison しない。
+    #[test]
+    fn pool_pre_write_unsupported_returns_as_is_without_poison() {
+        for fault in [Fault::PoolFwdUnsupported, Fault::PoolFirstBwdUnsupported] {
+            let layers = [pcv(3, RELU), PL::P];
+            let (tape, mut store, c) = setup_pool(fault, &layers);
+            let err = run_pool(&tape, &mut store, &layers).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+            assert!(!store.sgd_used);
+            assert_eq!(count(&c.sgd), 0);
+            assert_eq!(count(&c.conv_dw), 0, "dW は書かれていない");
+            assert!(
+                !store.train_chain_hold.is_empty(),
+                "encode 済みのバッファは保持する"
+            );
+        }
+    }
+
+    /// 最初の dW の後の Pool backward の `Unsupported` は `KernelLaunchFailed` へ変換され、store は poison される。
+    #[test]
+    fn pool_post_write_unsupported_is_converted_and_poisons() {
+        let layers = conv_pool_conv_pool();
+        let (tape, mut store, c) = setup_pool(Fault::PoolLaterBwdUnsupported, &layers);
+        let err = run_pool(&tape, &mut store, &layers).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
+        assert_eq!(count(&c.conv_dw), 1, "最終 Conv の dW だけが書かれた後");
+        assert_eq!(count(&c.sgd), 0);
+        assert_eq!(store.step_count, 0);
+        assert!(!store.train_chain_hold.is_empty());
+    }
+
+    /// 静的拒否はすべて部品の発行前に起き、型付きエラーで返る（store は使える状態のまま）。
+    #[test]
+    fn pool_static_rejections_happen_before_any_part() {
+        let ok = [pcv(3, RELU), PL::P];
+        let (tape, mut store, c) = setup_pool(Fault::ConvOk, &ok);
+        let (x, y) = pool_io(&tape, &store, &ok);
+        let no_parts = |c: &Counters| {
+            count(&c.conv_fwd)
+                + count(&c.conv_dw)
+                + count(&c.conv_dx)
+                + count(&c.pool_fwd)
+                + count(&c.pool_bwd)
+                + count(&c.mse)
+                == 0
+        };
+
+        // 先頭の MaxPool2d・MaxPool2d だけの列（store は ok と同じ weight を持つので被覆検査より先に拒否される）。
+        for layers in [vec![PL::P, pcv(3, RELU)], vec![PL::P], vec![PL::P, PL::P]] {
+            let err = run_pool_io(&tape, &mut store, (&x, &y), &layers, ChainLoss::Mse);
+            assert!(matches!(err, Err(BackendError::Unsupported(_))), "{err:?}");
+            assert!(no_parts(&c));
+        }
+        // CrossEntropy。
+        let err = run_pool_io(&tape, &mut store, (&x, &y), &ok, ChainLoss::CrossEntropy);
+        assert!(
+            matches!(err, Err(BackendError::InvalidArgument(_))),
+            "{err:?}"
+        );
+        assert!(no_parts(&c));
+        // y の shape 不一致。
+        let bad_y = store
+            .upload_resident_input(&tape, &t(&[CONV_N, 3, POOL_HW, POOL_HW]))
+            .unwrap();
+        let err = run_pool_io(&tape, &mut store, (&x, &bad_y), &ok, ChainLoss::Mse);
+        assert!(
+            matches!(err, Err(BackendError::ShapeMismatch(_))),
+            "{err:?}"
+        );
+        assert!(no_parts(&c));
+        // 窓が入力より大きい（空窓）: 8x8 に対する k9。
+        {
+            let leaves = store.snapshot_resident_params(&tape).unwrap();
+            let cp = Conv2dParams::new([3, 3], [1, 1], [1, 1], [1, 1], 1).unwrap();
+            let big = Pool2dParams::new([9, 9], None, [0, 0], [1, 1]).unwrap();
+            let nodes = [
+                ResidentChainNode::Conv2d {
+                    weight: &leaves[0],
+                    bias: Some(&leaves[1]),
+                    params: &cp,
+                    act: RELU,
+                },
+                ResidentChainNode::MaxPool2d { params: &big },
+            ];
+            let opt = ResidentChainOptimizer::Sgd(cfg(0.0));
+            let mode = ChainMode {
+                optimizer: &opt,
+                loss_kind: ChainLoss::Mse,
+                optimizer_entry: false,
+            };
+            let err = store.train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true);
+            assert!(
+                matches!(err, Err(BackendError::ShapeMismatch(_))),
+                "{err:?}"
+            );
+            assert!(no_parts(&c));
+        }
+        // 拒否のあとも store は poison されず、正しい step が通る。
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        run_pool_io(&tape, &mut store, (&x, &y), &ok, ChainLoss::Mse).unwrap();
+        assert_eq!(store.step_count, 1);
+    }
+
+    /// Linear・LayerNorm との混在（どの位置でも）は `Unsupported`。部品は発行しない。
+    #[test]
+    fn pool_mixed_with_linear_or_layer_norm_is_rejected() {
+        let layers = [pcv(3, RELU), PL::P];
+        let (tape, mut store, c) = setup_conv(
+            Fault::ConvOk,
+            &[CSpec {
+                cout: 3,
+                bias: true,
+                act: RELU,
+            }],
+        );
+        let _ = &layers;
+        let (x, y) = pool_io(&tape, &store, &layers);
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let cp = Conv2dParams::new([3, 3], [1, 1], [1, 1], [1, 1], 1).unwrap();
+        let pp = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+        let opt = ResidentChainOptimizer::Sgd(cfg(0.0));
+        let lin = ResidentChainNode::Linear {
+            weight: &leaves[0],
+            bias: None,
+            act: NONE,
+        };
+        let ln = ResidentChainNode::LayerNorm {
+            weight: None,
+            bias: None,
+            eps: 1e-5,
+        };
+        let conv = ResidentChainNode::Conv2d {
+            weight: &leaves[0],
+            bias: Some(&leaves[1]),
+            params: &cp,
+            act: RELU,
+        };
+        let pool = ResidentChainNode::MaxPool2d { params: &pp };
+        for nodes in [
+            vec![conv, pool, lin],
+            vec![lin, pool],
+            vec![conv, pool, ln],
+            vec![ln, conv, pool],
+        ] {
+            let mode = ChainMode {
+                optimizer: &opt,
+                loss_kind: ChainLoss::Mse,
+                optimizer_entry: false,
+            };
+            let err = store.train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true);
+            assert!(matches!(err, Err(BackendError::Unsupported(_))), "{err:?}");
+            assert_eq!(
+                count(&c.conv_fwd) + count(&c.pool_fwd) + count(&c.forward) + count(&c.mse),
+                0
+            );
+        }
+        store.check_not_poisoned().unwrap();
     }
 }

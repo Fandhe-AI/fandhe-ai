@@ -20,8 +20,8 @@
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
 use fandhe_ai_tensor_core::{
-    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, ShapeError, Tensor,
-    conv2d_out_shape, im2col_out_shape,
+    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, Pool2dParams,
+    ScatterReduce, ShapeError, Tensor, conv2d_out_shape, im2col_out_shape, pool2d_out_shape,
 };
 
 use super::{CpuBackendOps, shared_cpu_memory};
@@ -1993,4 +1993,108 @@ pub(super) fn conv2d_backward_input_device_core(
         .as_slice()
         .ok_or_else(|| invalid(format!("{NAME}: result is not contiguous")))?;
     wrap(data.to_vec(), input_shape.to_vec())
+}
+
+/// `max_pool2d_forward_device_tracked` の本体（イシュー #4384。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §17）。
+///
+/// # 役割と呼び出し文脈
+/// `autodiff` の学習チェーン（`train_chain/conv_train.rs`）が `BackendOps` 越しに呼ぶ。Tape 経路
+/// `max_pool2d_with_fallback` が CPU で呼ぶのと同じ `CpuBackendOps::max_pool2d`（`pool2d_out_shape`・
+/// `H·W <= i32::MAX` の再検査を含む）をそのまま呼び、値だけをデバイスバッファへ包む。勝者の索引は
+/// 捨てる（backward が `input` から同じ関数で再計算する）。式を写し直さず関数を共有して bit 一致を構造で保つ。
+///
+/// # 境界検査（REQ-8・OWASP A03）
+/// デバイス・ハンドル型・形状・索引範囲はすべて計算より前に検査し、`Err` のとき出力は作らない。
+pub(super) fn max_pool2d_forward_device_core(
+    input: &DeviceBuffer<f32>,
+    params: &Pool2dParams,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    let data = buffer_slice(input)?;
+    let x = tensor_from(data, input.shape())?;
+    let (value, _index) = CpuBackendOps.max_pool2d(&x, params)?;
+    let value = value.contiguous();
+    let out = value.as_slice().ok_or_else(|| {
+        invalid("max_pool2d_forward_device: result is not contiguous".to_string())
+    })?;
+    wrap(out.to_vec(), value.shape().to_vec())
+}
+
+/// `max_pool2d_backward_device_tracked` の本体（イシュー #4384）。Tape の `Op::MaxPool2d` VJP
+/// （`autodiff::grad::vjp`）を逐語で写す: 索引を `CpuBackendOps::max_pool2d` で再計算 →
+/// `[N·C, H·W]`／`[N·C, Hout·Wout]` へ reshape → 索引範囲の検査 → ゼロ `[N·C, H·W]` へ
+/// `CpuBackendOps::scatter(.., Add)` → `[N, C, H, W]` へ戻す。直接代入や別アキュムレータは書かない
+/// （窓が重なる構成の加算順・符号付きゼロの扱いを Tape と一致させるため）。
+///
+/// # 境界検査（REQ-8・OWASP A03）
+/// 形状（rank 4・`g` の shape 一致）・numel の積・索引範囲は計算より前に検査し panic させない。
+pub(super) fn max_pool2d_backward_device_core(
+    input: DeviceBufferView<'_>,
+    g: DeviceBufferView<'_>,
+    params: &Pool2dParams,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    const NAME: &str = "max_pool2d_backward_device";
+    for dev in [input.device(), g.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&input)?;
+    check_cpu_handle(&g)?;
+    let in_shape = input.shape().to_vec();
+    let out_shape = pool2d_out_shape(&in_shape, params).map_err(BackendError::ShapeMismatch)?;
+    if g.shape() != out_shape.as_slice() {
+        return Err(shape_mismatch(g.shape(), &out_shape));
+    }
+    let (n, c, h, w) = (in_shape[0], in_shape[1], in_shape[2], in_shape[3]);
+    let overflow = BackendError::ShapeMismatch(ShapeError::ElementCountOverflow);
+    let hw = h.checked_mul(w).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    let nc = n.checked_mul(c).ok_or(overflow)?;
+    let out_hw = out_shape[2]
+        .checked_mul(out_shape[3])
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    in_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    let ops = CpuBackendOps;
+    let x = tensor_from(view_slice(&input)?, &in_shape)?;
+    let (_value, index) = ops.max_pool2d(&x, params)?;
+    let flat_in = [nc, hw];
+    let flat_out = [nc, out_hw];
+    let g_flat = tensor_from(view_slice(&g)?, g.shape())?
+        .contiguous()
+        .reshape(&flat_out)
+        .map_err(BackendError::ShapeMismatch)?;
+    let index_flat = index
+        .contiguous()
+        .reshape(&flat_out)
+        .map_err(BackendError::ShapeMismatch)?;
+    let idx = index_flat
+        .as_slice()
+        .ok_or_else(|| invalid(format!("{NAME}: index is not contiguous")))?;
+    for &v in idx {
+        let vi = i64::from(v);
+        if vi < 0 || (vi as usize) >= hw {
+            return Err(invalid(format!(
+                "{NAME}: index {vi} is outside [0, H*W)=[0, {hw})"
+            )));
+        }
+    }
+    let zeros = Tensor::zeros(&flat_in).map_err(BackendError::ShapeMismatch)?;
+    let d_flat = ops.scatter(&zeros, 1, &index_flat, &g_flat, ScatterReduce::Add)?;
+    let d_input = d_flat
+        .reshape(&in_shape)
+        .map_err(BackendError::ShapeMismatch)?
+        .contiguous();
+    let data = d_input
+        .as_slice()
+        .ok_or_else(|| invalid(format!("{NAME}: result is not contiguous")))?;
+    wrap(data.to_vec(), in_shape)
 }

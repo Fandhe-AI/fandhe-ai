@@ -263,6 +263,20 @@ pub(super) fn compare_on(
     (losses, stats)
 }
 
+/// 直近の成功 step で更新に使われた勾配連結バッファを bit 列で読む（#4384 のテストが
+/// `api_surface` の許可リストを変えずに使う入口。内部入口 `read_train_chain_grads` の参照はこのファイルに閉じる）。
+pub(super) fn chain_grad_bits(
+    store: &DeviceParamStore,
+    tape: &fandhe_ai_autodiff::Tape,
+) -> Vec<u32> {
+    read_train_chain_grads(store, tape)
+        .unwrap()
+        .expect("成功した step の勾配")
+        .iter()
+        .flat_map(bits)
+        .collect()
+}
+
 fn sgd() -> SgdConfig {
     SgdConfig::new(0.05)
 }
