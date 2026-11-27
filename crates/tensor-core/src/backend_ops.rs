@@ -4590,6 +4590,26 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーンの MaxPool2d backward が使う形状データを、学習 step の外（最初の起動より前）で
+    /// 用意する（イシュー #4504。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §8・§17.3）。
+    /// `autodiff` の常駐チェーンが、層ごとの入力 shape（`[N, C, H, W]`）と `params` で、step の encode
+    /// より前に呼ぶ。同じ shape を何度呼んでも 2 回目以降は何もしない（冪等）。
+    ///
+    /// # 契約
+    /// - これを呼ばずに [`Self::max_pool2d_backward_device_tracked`] を呼んだとき、形状データを
+    ///   必要とするバックエンド（CUDA）は step 中に転送せず、型付きエラーで拒否してよい。
+    /// - 不正な shape・params は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// 何もしない（`Ok(())`。形状データを持たないバックエンドは準備が要らない。CUDA がオーバーライドする）。
+    fn prepare_max_pool2d_device(
+        &self,
+        _input_shape: &[usize],
+        _params: &Pool2dParams,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [B, L, E]` を q = k = v とする
     /// self-attention（`batch_first = true`・マスクなし・非 causal・kdim = vdim = E）を、

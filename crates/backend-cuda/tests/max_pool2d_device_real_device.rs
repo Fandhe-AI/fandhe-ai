@@ -140,6 +140,8 @@ fn part_run(c: &Case, x: &[f32], g: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let p = c.params();
     let xd = dev(&o, x, &c.x_shape());
     let gd = dev(&o, g, &c.g_shape());
+    // 形状配列は step の外で用意する（未準備の backward は転送せず拒否される）。
+    o.prepare_max_pool2d_device(&c.x_shape(), &p).unwrap();
     let y = o
         .max_pool2d_forward_device_tracked(&xd, &p, &token)
         .unwrap();
@@ -228,6 +230,7 @@ fn backward_accepts_offset_views() {
         let (xs, gs) = (c.x_shape(), c.g_shape());
         let xv = DeviceBufferView::new(&xd, x_pad, &xs).unwrap();
         let gv = DeviceBufferView::new(&gd, g_pad, &gs).unwrap();
+        o.prepare_max_pool2d_device(&xs, &c.params()).unwrap();
         let dx = o
             .max_pool2d_backward_device_tracked(xv, gv, &c.params(), &token)
             .unwrap();
@@ -261,6 +264,14 @@ fn interleaved_shapes_reuse_workspace_and_match_tape_bits() {
         let xd = dev(&o, &x, &c.x_shape());
         let gd = dev(&o, &g, &c.g_shape());
         prepared.push((c, xd, gd, ty, tdx, step));
+    }
+    // 形状配列は step の外で全ケース分を先に用意する（以降の積み込みは H2D を作らない）。
+    // 冪等: 同じ形状を 2 回準備しても害がない。
+    for c in CASES {
+        o.prepare_max_pool2d_device(&c.x_shape(), &c.params())
+            .unwrap();
+        o.prepare_max_pool2d_device(&c.x_shape(), &c.params())
+            .unwrap();
     }
     // 読み戻しを挟まず常駐呼び出しだけを積む。
     let mut pending = Vec::new();
@@ -353,4 +364,28 @@ fn rejects_invalid_shapes_without_panic() {
     let o1 = CudaBackendOps::new(1);
     let r = o1.max_pool2d_forward_device_tracked(&x, &p, &token);
     assert!(matches!(r, Err(BackendError::DeviceMismatch)));
+}
+
+/// 未準備の形状の backward は step 中に転送せず型付きエラーで拒否し、準備後は成功する
+/// （16 件超の形状を準備しても追い出されず、後続の呼び出しで再転送が起きない構造）。
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn unprepared_shape_is_rejected_and_many_shapes_stay_prepared() {
+    let o = ops();
+    let token = DispatchFailureCell::new();
+    let p = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+    // 他のテストと共有しない形状（ホスト・デバイスのキャッシュはプロセス内で共有される）。
+    let xs = [1, 1, 62, 62];
+    let x = dev(&o, &vec![0.5; 62 * 62], &xs);
+    let gs = pool2d_out_shape(&xs, &p).unwrap();
+    let g = dev(&o, &vec![1.0; gs.iter().product()], &gs);
+    let r = o.max_pool2d_backward_device_tracked(view(&x), view(&g), &p, &token);
+    assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+    o.prepare_max_pool2d_device(&xs, &p).unwrap();
+    // 20 種類（旧キャッシュ上限 16 超）の形状を準備しても、最初の形状は準備済みのまま。
+    for w in 20..40usize {
+        o.prepare_max_pool2d_device(&[1, 1, w, w], &p).unwrap();
+    }
+    o.max_pool2d_backward_device_tracked(view(&x), view(&g), &p, &token)
+        .unwrap();
 }

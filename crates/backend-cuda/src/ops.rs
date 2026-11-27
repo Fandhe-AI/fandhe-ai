@@ -2885,7 +2885,8 @@ impl CudaBackendOps {
     /// `None` なら forward（出力 `[N, C, Hout, Wout]`）、`Some` なら backward（出力 dX `[N, C, H, W]`）。
     /// 起動は `CudaPooling::launch_max_pool2d_forward`／`launch_max_pool2d_backward` へ委譲し、
     /// ストリームへ積むだけで `download`・`synchronize`・D2H はしない（同期点は呼び出し元の
-    /// `download` へ集約。backward の形状配列がキャッシュミスのときだけ小さな H2D が 1 回）。
+    /// `download` へ集約）。H2D もしない: backward の形状配列は step の外で
+    /// `BackendOps::prepare_max_pool2d_device` が用意し、未準備なら転送せず型付きエラーで拒否する。
     /// 失敗の表現は型付き `Err` のみで、`DispatchFailureCell` は使わない（CUDA は値としての失敗表現を
     /// 持たない。`DispatchFailureCell` は NaN 方式のバックエンド向け）。
     ///
@@ -8096,6 +8097,48 @@ impl BackendOps for CudaBackendOps {
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         let view = DeviceBufferView::new(input, 0, input.shape())?;
         self.max_pool2d_device_core(view, None, params)
+    }
+
+    /// `BackendOps::prepare_max_pool2d_device` の CUDA 実装（イシュー #4504）。backward の形状配列を
+    /// step の外で 1 回だけ H2D して保持する（冪等。追い出さない）。検査は backward と同じ。
+    fn prepare_max_pool2d_device(
+        &self,
+        input_shape: &[usize],
+        params: &Pool2dParams,
+    ) -> Result<(), BackendError> {
+        pool2d_out_shape(input_shape, params).map_err(BackendError::ShapeMismatch)?;
+        let in_shape: [usize; 4] = input_shape.try_into().map_err(|_| {
+            BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 4,
+                actual: input_shape.len(),
+            })
+        })?;
+        crate::pooling::check_max_index_range(in_shape[2], in_shape[3])
+            .map_err(BackendError::ShapeMismatch)?;
+        let device = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let pooling = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_pooling(&device),
+        )?;
+        let gs = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_gather_scatter(&device),
+        )?;
+        let window = (
+            params.kernel_size(),
+            params.stride(),
+            params.padding(),
+            params.dilation(),
+        );
+        self.with_driver_call(&[], map_max_pool_device_error, || {
+            pooling.prepare_max_pool2d_backward_shape(&gs, in_shape, window)
+        })
     }
 
     /// `BackendOps::max_pool2d_backward_device_tracked` の CUDA 実装（イシュー #4504）。

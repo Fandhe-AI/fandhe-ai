@@ -367,11 +367,11 @@ impl<T> RetireQueue<T> {
 enum Retired {
     F32(#[allow(dead_code)] CudaSlice<f32>),
     I32(#[allow(dead_code)] CudaSlice<i32>),
-    Shape(#[allow(dead_code)] ScatterDeviceShape),
 }
 
-/// 形状配列キャッシュの上限（形状の異なる Pool 層が交互に来ても作り直さない。溢れたら最古を退避）。
-const SHAPE_CACHE_CAPACITY: usize = 16;
+/// 準備済み形状配列の上限。形状配列は 1 件 12 要素程度の `i32` で小さい。**追い出しはしない**
+/// （追い出すと後続 step で再転送が起きるため）。溢れたら準備を型付きエラーで拒否する。
+const SHAPE_CACHE_CAPACITY: usize = 256;
 
 /// 常駐 MaxPool2d の scratch（イシュー #4504。承認条件 5(g)）。
 ///
@@ -383,7 +383,8 @@ struct PoolDeviceWorkspace {
     idx: Option<CudaSlice<i32>>,
     val: Option<CudaSlice<f32>>,
     zeros: Option<CudaSlice<f32>>,
-    /// キー `(N·C, H·W, Hout·Wout)`。先頭が最古。
+    /// キー `(N·C, H·W, Hout·Wout)`。学習 step の外で
+    /// [`CudaPooling::prepare_max_pool2d_backward_shape`] が追加する。追い出さない。
     shapes: Vec<((usize, usize, usize), ScatterDeviceShape)>,
     retired: RetireQueue<Retired>,
     fence: Option<CudaEvent>,
@@ -492,25 +493,41 @@ impl PoolDeviceWorkspace {
         Ok(())
     }
 
-    /// `key` の形状配列を返す（キャッシュミス時だけ H2D 1 回）。戻り値は `shapes` の添字。
-    fn ensure_shape(
+    /// `key` の形状配列を準備する（学習 step の外で呼ぶ。未準備のときだけ H2D 1 回。冪等）。
+    /// 上限に達したら追い出さず型付きエラーで拒否する（H2D が後続 step に漏れない構造）。
+    fn prepare_shape(
         &mut self,
         gs: &CudaGatherScatter,
         key: (usize, usize, usize),
         in_shape: &[usize],
         index_shape: &[usize],
-    ) -> Result<usize, CudaError> {
-        if let Some(pos) = self.shapes.iter().position(|(k, _)| *k == key) {
-            return Ok(pos);
+    ) -> Result<(), CudaError> {
+        if self.shapes.iter().any(|(k, _)| *k == key) {
+            return Ok(());
+        }
+        if self.shapes.len() >= SHAPE_CACHE_CAPACITY {
+            return Err(CudaError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d backward: prepared shape capacity ({SHAPE_CACHE_CAPACITY}) exceeded"
+                ),
+            });
         }
         let shape = gs.upload_scatter_shape(in_shape, index_shape)?;
-        if self.shapes.len() >= SHAPE_CACHE_CAPACITY {
-            let (_, oldest) = self.shapes.remove(0);
-            self.retired.retire(Retired::Shape(oldest));
-            self.retired_this_call = true;
-        }
         self.shapes.push((key, shape));
-        Ok(self.shapes.len() - 1)
+        Ok(())
+    }
+
+    /// `key` の準備済み形状配列の添字。未準備なら **転送せず**型付きエラー（step 中の H2D を作らない）。
+    fn find_prepared_shape(&self, key: (usize, usize, usize)) -> Result<usize, CudaError> {
+        self.shapes
+            .iter()
+            .position(|(k, _)| *k == key)
+            .ok_or_else(|| CudaError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d backward: shape {key:?} was not prepared before the step \
+                     (call BackendOps::prepare_max_pool2d_device outside the step)"
+                ),
+            })
     }
 }
 /// `max_pool2d_f32`／`avg_pool2d_f32`／`adaptive_avg_pool2d_f32`
@@ -727,8 +744,8 @@ impl CudaPooling {
     /// 再計算し（CU-9。値と索引は scratch へ。値は捨てる）、ゼロ領域へ `g` を scatter-add
     /// して dX を作る（CU-7。`input` = ゼロ scratch、`out` = `dx`）。Tape の VJP
     /// （`[N·C, H·W]` 上の `scatter(Add)`）と同じカーネル・同じ index 順を使うため
-    /// 同一デバイスで bit 一致する。H2D・D2H・同期なし（形状配列がキャッシュミスの
-    /// ときだけ小さな H2D が 1 回）。
+    /// 同一デバイスで bit 一致する。H2D・D2H・同期なし（形状配列は step の外で
+    /// [`Self::prepare_max_pool2d_backward_shape`] が準備済みでなければならず、未準備なら転送せず型付きエラー）。
     ///
     /// 検査・確保（両段の検証、scratch の確保・拡張、形状配列の用意）はすべて最初の起動より前に済ませる。
     /// scratch を保持するロックは起動を積み終えるまで保持する（idx の書き込みと読み出しの間に他スレッドの
@@ -777,11 +794,12 @@ impl CudaPooling {
 
         let mut guard = self.lock_ws()?;
         let ws = &mut *guard;
+        // 形状配列は準備済みでなければならない（未準備なら転送せず、最初の確保・起動より前に拒否）。
+        let shape_pos = ws.find_prepared_shape((nc, hw, how))?;
         ws.begin_call(&self.stream);
         ws.ensure_idx(&self.stream, numel_out)?;
         ws.ensure_val(&self.stream, numel_out)?;
         ws.ensure_zeros(&self.stream, numel_in)?;
-        let shape_pos = ws.ensure_shape(gs, (nc, hw, how), &scatter_in, &scatter_index)?;
         ws.finish_retire(&self.stream);
 
         let PoolDeviceWorkspace {
@@ -819,6 +837,39 @@ impl CudaPooling {
             1,
             ScatterReduce::Add,
         )
+    }
+
+    /// 常駐 MaxPool2d backward の形状配列を、学習 step の外で用意する（イシュー #4504。冪等。
+    /// 未準備のときだけ H2D 1 回）。`launch_max_pool2d_backward` は準備済みの形状しか使わず、
+    /// 未準備なら転送せず型付きエラーを返す。capture 中は拒否する。
+    pub(crate) fn prepare_max_pool2d_backward_shape(
+        &self,
+        gs: &CudaGatherScatter,
+        in_shape: [usize; 4],
+        params: PoolWindow,
+    ) -> Result<(), CudaError> {
+        let (kernel, stride, padding, dilation) = params;
+        let (_, out_shape) = MaxPoolArgs::new(in_shape, kernel, stride, padding, dilation)?;
+        let numel_out = checked_numel(&out_shape)?;
+        let numel_in = checked_numel(&in_shape)?;
+        if numel_out == 0 || numel_in == 0 {
+            return Ok(());
+        }
+        let nc = in_shape[0] * in_shape[1];
+        let hw = in_shape[2] * in_shape[3];
+        let how = out_shape[2] * out_shape[3];
+        let scatter_in = [nc, hw];
+        let scatter_index = [nc, how];
+        validate_scatter_dims(&scatter_in, &scatter_index, 1).map_err(|e| match e {
+            CudaError::InvalidGatherScatterShape { detail } => {
+                CudaError::InvalidPoolingShape { detail }
+            }
+            other => other,
+        })?;
+        validate_i32_bound(numel_in, "numel_in")?;
+        self.reject_during_capture()?;
+        let mut guard = self.lock_ws()?;
+        guard.prepare_shape(gs, (nc, hw, how), &scatter_in, &scatter_index)
     }
 
     fn reject_during_capture(&self) -> Result<(), CudaError> {
