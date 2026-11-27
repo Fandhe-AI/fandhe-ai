@@ -484,6 +484,13 @@ impl DeviceParamStore {
                             }));
                         }
                     };
+                    if k == 0 || n == 0 {
+                        // 幅 0 は後段の encode で `InvalidArgument` となり store を poison するため、
+                        // encode へ入る前に型付きエラーで拒否する。
+                        return Err(unsupported(
+                            "zero-width Linear (k == 0 or n == 0) is unsupported",
+                        ));
+                    }
                     if k != width {
                         return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
                             lhs: vec![rows, width],
@@ -504,7 +511,7 @@ impl DeviceParamStore {
                 }
                 MixOp::Mha(p) => {
                     let e = width;
-                    if p.num_heads == 0 || !e.is_multiple_of(p.num_heads) {
+                    if e == 0 || p.num_heads == 0 || !e.is_multiple_of(p.num_heads) {
                         return Err(invalid(
                             "embed_dim must be a positive multiple of num_heads".to_string(),
                         ));
@@ -2002,6 +2009,29 @@ mod tests {
         assert!(calls(&c).is_empty(), "{:?}", calls(&c));
         assert_eq!(store.step_count, 0);
         assert!(!store.sgd_used);
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// 幅 0 の Linear（後続の embed_dim 0 の MHA を含む）は encode へ入る前に型付きエラーで拒否され、store を poison しない
+    /// （Bugbot 指摘: 以前は `0.is_multiple_of(num_heads)` が真で事前検査を通り、後段の encode で
+    /// `InvalidArgument` となって永続 poison になっていた）。
+    #[test]
+    fn zero_width_linear_or_mha_is_rejected_before_encode_without_poison() {
+        // Embedding[VOC, E] → Linear[E, 0] → MHA（embed_dim 0）。
+        let mut shapes = vec![vec![VOC, E], vec![E, 0], vec![0]];
+        shapes.extend((0..4).flat_map(|_| [vec![0, 0], vec![0]]));
+        let (tape, mut store, c) = setup_with(Fault::None, &shapes);
+        let x = seq_ids_x(&tape, &store);
+        let y = store.upload_resident_input(&tape, &t(&[B, L, 0])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = vec![
+            emb_at(&leaves),
+            lin_at(&leaves, 1, Activation::None),
+            mha_at(&leaves, 3),
+        ];
+        let r = go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert!(calls(&c).is_empty(), "{:?}", calls(&c));
         store.check_not_poisoned().unwrap();
     }
 
