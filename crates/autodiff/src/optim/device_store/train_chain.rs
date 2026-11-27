@@ -7528,10 +7528,8 @@ mod tests {
             params: conv_params(),
             act: Activation::None,
         };
-        // Linear・Conv2d との混在（どちらの順でも）。
+        // Conv2d との混在（どちらの順でも）。Linear との混在は #4492 から `dense_seq_eval` が受理する。
         for layers in [
-            vec![mha_layer(&leaves, 2, true), lin()],
-            vec![lin(), mha_layer(&leaves, 2, true)],
             vec![mha_layer(&leaves, 2, true), conv()],
             vec![conv(), mha_layer(&leaves, 2, true)],
         ] {
@@ -7585,6 +7583,14 @@ mod tests {
         let x0 = store.upload_resident_input(&tape, &t(&[0, 3, 8])).unwrap();
         let y0 = store.upload_resident_input(&tape, &t(&[0, 3, 8])).unwrap();
         let r = run(&one, &x0, &y0, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // `[lin, mha]`（#4492）: 先頭 Linear に rank 3 の x は演算の発行前に InvalidArgument。
+        let r = run(&[lin(), mha_layer(&leaves, 2, true)], &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        assert_nothing_issued(&c, &store);
+        // `[mha, lin]`（#4492）: 静的検査を通り、MHA 部品の `Unsupported`（Rec の既定）がそのまま返る。
+        // ホストへ落とさず、Linear 部品・損失部品は呼ばれず、poison もしない。
+        let r = run(&[mha_layer(&leaves, 2, true), lin()], &x, &y, mse, want);
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
         assert_nothing_issued(&c, &store);
     }

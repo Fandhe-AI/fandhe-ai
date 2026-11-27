@@ -2,7 +2,9 @@
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
-//! - `ResidentChainLayer` は常駐チェーンの 1 層の記述（`Linear`・`Conv2d`・`MultiheadAttention`）。既存の `ChainStep`
+//! - `ResidentChainLayer` は常駐チェーンの 1 層の記述（`Linear`・`Conv2d`・`MultiheadAttention`・
+//!   `LayerNorm`・`Embedding`）。LayerNorm・Embedding を含む列と MHA・Linear の混在列は `dense_seq_eval`
+//!   （イシュー #4492）が担当する。既存の `ChainStep`
 //!   タプル（`(weight, bias, act)`）は Linear 専用のまま変えない。
 //! - `evaluate_device_chain_layers` は、層記述を受け取る検証入口（`optim::resident_train_chain` だけが
 //!   公開し、facade は再エクスポートしない）。Conv2d を含まない層列は既存の
@@ -73,6 +75,19 @@ pub enum ResidentChainLayer<'a, 't> {
         out_bias: Option<&'a ResidentLeaf<'t>>,
         num_heads: usize,
     },
+    /// `layer_norm(x, weight, bias, eps)`（最終軸。イシュー #4492）。γ・β は `[hidden]` で独立に省略できる。
+    /// `eps` は有限かつ 0 以上。LayerNorm・Embedding を含む列と MHA・Linear の混在列は `dense_seq_eval` が担当する。
+    LayerNorm {
+        weight: Option<&'a ResidentLeaf<'t>>,
+        bias: Option<&'a ResidentLeaf<'t>>,
+        eps: f32,
+    },
+    /// 埋め込み（イシュー #4492）。weight は `[V, D]`。入力 `x` は `upload_embedding_ids`
+    /// （`[m]`）／`upload_embedding_ids_seq`（`[B, L]`）が置いた検証済み ids ハンドルで、先頭にだけ置ける。
+    Embedding {
+        weight: &'a ResidentLeaf<'t>,
+        padding_idx: Option<usize>,
+    },
 }
 
 /// 検証入口が同じ `download_many` で一緒に読むもの（`classes` は予測クラス、`logits` は最終出力で観測専用）。
@@ -98,10 +113,25 @@ pub fn evaluate_device_chain_layers<'t>(
     loss: ResidentChainLoss,
     want: ResidentEvalWant,
 ) -> Result<InnerEval, BackendError> {
-    if layers
+    // LayerNorm・Embedding を含む列、または MHA と Linear の混在列は `dense_seq_eval`（イシュー #4492）。
+    let has_mha = layers
         .iter()
-        .any(|l| matches!(l, ResidentChainLayer::MultiheadAttention { .. }))
-    {
+        .any(|l| matches!(l, ResidentChainLayer::MultiheadAttention { .. }));
+    let has_linear = layers
+        .iter()
+        .any(|l| matches!(l, ResidentChainLayer::Linear { .. }));
+    let has_ln_or_emb = layers.iter().any(|l| {
+        matches!(
+            l,
+            ResidentChainLayer::LayerNorm { .. } | ResidentChainLayer::Embedding { .. }
+        )
+    });
+    if has_ln_or_emb || (has_mha && has_linear) {
+        return super::dense_seq_eval::evaluate_dense_seq_chain(
+            store, tape, x, y, layers, loss, want,
+        );
+    }
+    if has_mha {
         return super::mha_eval::evaluate_mha_chain(store, tape, x, y, layers, loss, want);
     }
     let has_conv = layers
@@ -114,7 +144,9 @@ pub fn evaluate_device_chain_layers<'t>(
                 ResidentChainLayer::Linear { weight, bias, act } => Some((*weight, *bias, *act)),
                 // MultiheadAttention を含む層列は上で `mha_eval` へ回している。
                 ResidentChainLayer::Conv2d { .. }
-                | ResidentChainLayer::MultiheadAttention { .. } => None,
+                | ResidentChainLayer::MultiheadAttention { .. }
+                | ResidentChainLayer::LayerNorm { .. }
+                | ResidentChainLayer::Embedding { .. } => None,
             })
             .collect();
         return evaluate_device_chain_loss_inner(

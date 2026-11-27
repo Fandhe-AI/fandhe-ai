@@ -120,6 +120,7 @@
 // ため（`amp.rs` モジュール冒頭コメント参照）。
 mod amp;
 mod conv_eval;
+mod dense_seq_eval;
 mod distributed;
 mod mha_eval;
 mod param_groups;
