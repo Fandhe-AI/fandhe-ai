@@ -322,6 +322,27 @@ pub struct LambStepSegment {
     pub weight_decay: f32,
 }
 
+/// 常駐チェーンの MultiheadAttention forward（イシュー #4389。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §17）に渡す 4 本の射影と head 数の束。
+///
+/// `BackendOps::multihead_attention_forward_device_tracked` の引数を束ねて
+/// `too_many_arguments` を避け、q・k・v・out の取り違えを名前で防ぐ。weight は `[E, E]`
+/// （`x @ W` の向き。`nn::Linear` と同じ）、bias は `[E]`。bias は 4 つとも `Some` か
+/// 4 つとも `None` でなければならない（`MultiheadAttentionVars::new` の契約と同じ）。
+#[derive(Debug, Clone, Copy)]
+pub struct MhaForwardDeviceParams<'a> {
+    pub q_weight: DeviceBufferView<'a>,
+    pub q_bias: Option<DeviceBufferView<'a>>,
+    pub k_weight: DeviceBufferView<'a>,
+    pub k_bias: Option<DeviceBufferView<'a>>,
+    pub v_weight: DeviceBufferView<'a>,
+    pub v_bias: Option<DeviceBufferView<'a>>,
+    pub out_weight: DeviceBufferView<'a>,
+    pub out_bias: Option<DeviceBufferView<'a>>,
+    /// head 数 H。`E % H == 0` かつ `H > 0`。
+    pub num_heads: usize,
+}
+
 /// Conv2d（`BackendOps::im2col`／`col2im`／`conv2d`）のパラメータ記述子
 /// （イシュー #1764・設計 `docs/conv-ops-design.md` §8）。
 ///
@@ -4449,6 +4470,37 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [B, L, E]` を q = k = v とする
+    /// self-attention（`batch_first = true`・マスクなし・非 causal・kdim = vdim = E）を、
+    /// ホストへ実体化せずデバイスバッファのまま `[B, L, E]` で返す。`autodiff` の常駐チェーン
+    /// forward（`ResidentChainLayer::MultiheadAttention`）から呼ばれる。
+    ///
+    /// # 契約
+    /// - 数値は同じバックエンドの Tape 経路（`MultiheadAttentionVars::forward`）の合成と
+    ///   bit 一致することを目標とする。順序は ①q・k・v を `[B*L, E]` へ reshape して
+    ///   `gemm` → bias の f32 加算 ②`[B, H, L, Dh]` へ head 分割 ③q へスカラー
+    ///   `1/sqrt(Dh)` を乗算 ④`k^T` との `gemm_batched` ⑤最終軸 `softmax` ⑥`v` との
+    ///   `gemm_batched` ⑦head 結合 ⑧out 射影。
+    /// - 実装は形状（rank 3・`[E, E]`・`[E]`・bias の all-or-none・`E % H == 0`・要素数の
+    ///   overflow）を検査し直し、不一致は型付きエラーで返す（fail-closed。REQ-8）。
+    /// - 中間値（射影後の head・softmax の重み）は返さない。backward（#4390）は再計算するか
+    ///   中間値を返す版を足す。
+    ///
+    /// # デフォルト実装
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
+    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    fn multihead_attention_forward_device_tracked(
+        &self,
+        _input: &DeviceBuffer<f32>,
+        _params: &MhaForwardDeviceParams<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "multihead_attention_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// [`Self::mse_loss_device_tracked`] と同じ計算を、**呼び出し元が持つ既存のスカラー出力
     /// `out`（shape `[]`・numel 1）へ書き込む**版（イシュー #3252。学習チェーンの loss
     /// 確保を step 間で再利用して区間内の確保を 0 にする内部 trait の非破壊拡張。公開 API ではない。
@@ -7207,6 +7259,31 @@ mod tests {
 
         let r =
             ops.conv2d_forward_device_tracked(&a, w_view, None, &params, Activation::None, &token);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::multihead_attention_forward_device_tracked`] の既定実装が
+    /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4389）。
+    #[test]
+    fn multihead_attention_forward_device_default_is_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let a = empty_device_buffer(Device::Cpu);
+        let w_buf = empty_device_buffer(Device::Cpu);
+        let w = DeviceBufferView::new(&w_buf, 0, &[1]).unwrap();
+        let params = MhaForwardDeviceParams {
+            q_weight: w,
+            q_bias: None,
+            k_weight: w,
+            k_bias: None,
+            v_weight: w,
+            v_bias: None,
+            out_weight: w,
+            out_bias: None,
+            num_heads: 1,
+        };
+        let token = DispatchFailureCell::new();
+
+        let r = ops.multihead_attention_forward_device_tracked(&a, &params, &token);
         assert!(matches!(r, Err(BackendError::Unsupported(_))));
     }
 
