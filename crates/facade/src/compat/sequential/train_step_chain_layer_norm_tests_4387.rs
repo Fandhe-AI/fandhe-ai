@@ -23,9 +23,10 @@
 //!   構成が出たら止めて所有者へ戻す。
 //!
 //! # 範囲外
-//! CUDA・Metal・ROCm の LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
+//! CUDA の LayerNorm 部品は #4505 で実装済み（本ファイルの `cuda` モジュールが実機で比較する。`#[ignore]`）。
+//! Metal・ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
 //! CPU だけで受理する（#4495。`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。
-//! CUDA・Metal は層フラグ false のまま拒否する。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
+//! CUDA の `fit_on` 解放は #4510 の担当で、CUDA・Metal は層フラグ false のまま拒否する。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
@@ -424,4 +425,106 @@ fn p5_entry_still_rejects_layer_norm_but_fit_on_plan_accepts_it_on_cpu() {
         model.init_device_param_store(&tape),
         Err(BackendError::Unsupported(_))
     ));
+}
+
+/// CUDA 実機（イシュー #4505）。チェーンの LayerNorm 部品（`CudaBackendOps` の `layer_norm_*_device_*`）を、
+/// 同一デバイスの独立した参照経路（Tape 側の演算）と比べる。判定は計画 §5 の方式: 先に LayerNorm を含まない
+/// 対照 MLP の判定を確かめ、LN を含む構成は bit 一致で固定する。bit 不一致が実測で出た構成だけ
+/// `Cmp::BitOrComposite`（定数は不変）へ切り替え、実測値を決定記録 §10 に書く。
+/// ローカル GPU での実行は参考実行で、「実機検証済み」とは扱わない（正式な記録は #4509）。
+#[cfg(unix)]
+mod cuda {
+    use super::*;
+
+    fn run(in_dim: usize, specs: &[Spec], batch: usize, opt: SgdConfig, loss: Loss, cmp: Cmp) {
+        // CUDA コンテキストはプロセス共有のため、他の CUDA チェーンテストと同じロックで直列化する。
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let (_, stats) = compare(Device::Cuda(0), in_dim, specs, batch, opt, 4, loss, cmp);
+        println!(
+            "#4505 cuda {in_dim} {specs:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
+    /// 対照: LayerNorm を含まない MLP（既存の CUDA Linear チェーンテストと同じ判定を引き継ぐ）。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_control_mlp_without_layer_norm() {
+        // MSE は bit 一致、CE は LayerNorm を含まない対照でも不一致が出る（#4364 の実測と同じ。CE の損失
+        // 勾配が Tape 側と最終桁で異なる）ため REQ-2 判定にする。
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            run(6, &[Lin(8, Relu), Lin(5, Nn)], 4, sgd(), loss, cmp);
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_layer_norm_only_matches_reference_path() {
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            run(7, &[Ln], 5, opt, Loss::Mse, Cmp::BitExact);
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_middle_layer_norm_matches_reference_path() {
+        // MSE は bit 一致（LayerNorm の forward・backward は参照経路と同じカーネル）。CE は対照 MLP でも不一致が
+        // 出るため（上記）、その構成だけ REQ-2 判定にする。
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            for opt in [sgd(), momentum_config(), nesterov_config()] {
+                run(6, &[Lin(8, Relu), Ln, Lin(5, Nn)], 4, opt, loss, cmp);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_leading_and_trailing_layer_norm_match_reference_path() {
+        run(
+            6,
+            &[Ln, Lin(8, Relu), Lin(5, Nn)],
+            4,
+            momentum_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            6,
+            &[Lin(8, Relu), Lin(5, Nn), Ln],
+            4,
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+    }
+
+    /// LN が連続する・複数ある構成と、batch 1・端数形状（hidden が 32 を超える）。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_stacked_layer_norms_and_odd_shapes_match_reference_path() {
+        run(
+            5,
+            &[Lin(7, Relu), Ln, Ln, Lin(3, Nn)],
+            4,
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            5,
+            &[Lin(37, Relu), Ln, Lin(3, Nn)],
+            1,
+            momentum_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            9,
+            &[Lin(70, Relu), Ln, Lin(11, Relu), Ln, Lin(4, Nn)],
+            6,
+            nesterov_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+    }
 }

@@ -283,3 +283,72 @@ PR #4541（Conv2d forward。#4502）が §16 を追加するため、番号が�
 - GPU なしの単体テスト: 退避キュー、`MaxPoolArgs`、`validate_scatter_dims`、driver 前の拒否（device 不一致・rank・`g` の shape・空窓・poison）。
 - 未検証: CUDA の Conv→Pool チェーン全体の同一デバイス比較（Conv2d の CUDA 部品は #4502・#4503。チェーンは #4509・#4510）、GB10 の実測、準備段の H2D の §12 判断（上記）・`prepare_max_pool2d_device` を含む実機テスト（ローカルでは `cargo clippy` までで、CUDA 実機テストは未実行）。
 - 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある。
+
+## 18. #4505（LayerNorm。CU-3・CU-4・CU-5 の移設）の実装記録
+
+#4541（Conv2d forward。#4502）が §16 を、#4504 が §17 を使っているため、本節は §18 とした（並列の兄弟 issue が §18 を使う場合は、マージ時に番号を振り直す）。承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。
+
+### 18.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く。`unsafe {`／`fn`／`impl`／`extern`）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`src`・`tests`・`benches` を含む。`origin/main` `5b1157db4` 基準） | 206 | 206 |
+| `layer_norm.rs` | 1 | 1 |
+| `norm_backward.rs` | 4 | 4 |
+| `gemm.rs` | 28 | 28 |
+| `ops.rs` | 0 | 0 |
+| `scratch.rs`（新設。safe の確保・event 記録だけ） | — | 0 |
+
+§17.1 の 168 とは数える範囲が違う（本節は tests・benches を含めた全 `*.rs`）。前後を同じ方法で数えた値が同数であることが要点である。
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-3 | `CudaLayerNorm::launch_layer_norm_f32_into`（旧 `run_layer_norm_f32` から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_f32` のみ | `pub(crate)` |
+| CU-4 | `CudaNormBackward::launch_layer_norm_bwd_dx_into`（旧 `run_layer_norm_backward_f32` の dx から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_bwd_dx_f32` のみ | `pub(crate)` |
+| CU-5 | `CudaNormBackward::launch_layer_norm_bwd_dwdb_into`（同 dwdb から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_bwd_dwdb_f32` のみ | `pub(crate)` |
+| （対象外・不変） | `run_rmsnorm_backward_f32` の 2 ブロック | — | — |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。単一 warp 前提の `LAYER_NORM_BLOCK_DIM`・`NORM_BWD_DX_BLOCK_DIM`（32）は各ファイルの定数のまま。
+- 起動前の再検査は**等値**で行う（承認条件 4。`ops.rs` の事前検査に頼らない。ホスト経路と共有する）。CU-3: `validate_layer_norm_launch`（`eps`・`x.len() == rows*hidden`・`w.len() == b.len() == hidden`〈ダミーも含む〉・`i32` 上限）と `out.len() == x.len()`。CU-4: `validate_norm_backward_launch` と `dx.len() == rows*hidden`・`mean.len() == rstd.len() == rows`。CU-5: 同検査と `mean`／`rstd` = `rows`・`dw`／`db`（ダミー含む）= `hidden`。`rows == 0 || hidden == 0` は何も起動せず `Ok`。
+- `mean`／`rstd`（`f64`）は `CudaArg` を一般化せず、cudarc の `CudaView<f64>`／`CudaViewMut<f64>` のまま渡す（§3 (d)。`pooling.rs` の `CudaViewMut<i32>` と同じ扱い）。
+- ホスト経路 `run_layer_norm_backward_f32` は、dγ／dβ（ダミー含む）の `alloc_zeros` を dx の起動より前へ移した（§3 (a)。確保をまとめて先に済ませる並べ替えだけで、値・結果は変わらない）。
+- `CudaGemm::launch_transpose_f32_into` を private から `pub(crate)` へ可視性だけ変えた（§5 の再利用。`unsafe` は増えない。#4541 も同じ 1 行を変える）。
+- `input` と `out` は別バッファ（`__restrict__`）。ホスト経路は別確保、常駐経路は `ops.rs` が出力を別バッファへ確保または `&mut` で受ける（Rust の借用が別名を許さない）。dγ／dβ は `with_view_mut_pair`（offset の小さい側を先に渡し、`None` は `InvalidArgument`）で重ならない部分ビューを取る。
+
+### 18.2 scratch の保持（承認条件 5(g)）と 5(f)
+
+`CudaLayerNorm` が `LnFwdWorkspace`、`CudaNormBackward` が `LnBwdWorkspace`（いずれも `Mutex`）を持つ。すべて grow-only で offset 0 から使う。
+
+| ワークスペース | 中身 | 用途 |
+|----------------|------|------|
+| `LnFwdWorkspace` | ゼロダミー `f32`（`hidden`） | `w`／`b` が無い側の読み取り専用引数（カーネルは `has_*` が偽なら書かない。predicated load 対策で `hidden` 要素） |
+| `LnBwdWorkspace` | `mean`・`rstd`（`f64`・`rows`）、転置した `g`（`f32`・`rows*hidden`。Transposed のときだけ）、ゼロダミー（`hidden`）、`sink_w`・`sink_b`（`hidden`） | dx が書く統計、転置コピー先、`w` 無しのダミー、dγ／dβ の片側だけが要るときに書かれない側へ渡す 2 本のダミー（同時に `__restrict__` 引数になるため別バッファ） |
+
+- 拡張で外した旧領域は `scratch.rs::FencedRetire` の退避キューへ入れ、退避の直後に `record_event` で記録した fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功した場合だけ解放し、同期も失敗なら保持し続ける（`pooling.rs::PoolDeviceWorkspace` と同じ規律。その型には依存しない）。
+- ワークスペースのロックは、確保・拡張から全起動を積み終えるまで保持する（転置 → dx → dwdb の間に他スレッドの書き込みが割り込まない。同一ストリームの FIFO が前提）。ストリームは `cached_gemm`・`cached_norm_backward`・`cached_layer_norm` とも `device.stream()` の同一ストリーム（`CudaDevice::stream` の `Arc` の複製）である。
+- CUDA Graph capture 中は型付きエラーで拒否する（scratch の拡張・転置を graph へ焼き込まない）。
+- 転送予算: forward・backward とも **H2D 0・D2H 0・待ち 0**（scratch は `alloc_zeros` の device 確保だけ。fence の `synchronize` は record_event が失敗した例外経路に限る）。
+- **5(f)**: LayerNorm・norm_backward・transpose のカーネルに `float4` はない（§3 (f) の確認どおり。`kernels_layer_norm.rs`・`kernels_norm_backward.rs`・`kernels_transpose.rs`）。offset の 16 バイト整列制約は不要で、`weight`／`bias` の view は任意の offset を受ける（実機テスト `forward_accepts_offset_views_for_weight_and_bias`）。
+
+### 18.3 部品の起動列と順序
+
+backward（`ops.rs::layer_norm_backward_device_core` → `CudaNormBackward::launch_layer_norm_backward`）: (1) 全検査・capture 拒否・転置の可否（`transpose_smem_f32_available`・`transpose_rows_fit_grid_y_limit(hidden)`）・scratch の拡張と fence を**最初の起動より前**に済ませる（§3 (a)。ここで `Err` になっても `grad`・`out` は書かれない）→ (2) `g` が Transposed なら `launch_transpose_f32_into` で格納 `[hidden, rows]` を論理 `[rows, hidden]` へ純粋に転置コピー（演算なし。丸めがないので bit 一致は保たれる）→ (3) CU-4（dx。`mean`／`rstd` を書く）→ (4) dγ／dβ のどちらかが要るときだけ CU-5。`mean`／`rstd` は `lane == 0` が全 `rows` 行を書くためゼロ初期化に頼らない。`Unsupported` になりうる判定はすべて (1) に置いたので、チェーン側が書き込み後の `Unsupported` を poison へ変換する経路には乗らない。
+
+- **CU-5 の上書き契約（§14.3 の確認事項）**: カーネルは `dw[col] =`（上書き）で、`BackendOps::layer_norm_backward_device_tracked` の契約も「上書きする（加算しない）」。両者が一致することを確認した。`grad` の範囲外は変わらず、2 回目の呼び出しでも結果は同じ（実機テスト `backward_matches_tape_bit_exact` が検証）。
+- **ゼロ長**: `rows == 0`（`hidden > 0`）では dγ／dβ の範囲を `zero_fill`（`memset`。H2D ではない）で 0 にする（ホスト経路の `vec![0.0; hidden]` と同値）。`hidden == 0` は書く範囲がない。`out` ありの空形状は書き込み前に `Unsupported`（CPU 部品と同じ。確保版へ回る）。いずれも世代・poison を検査してから返す。
+- `ops.rs` の検査（rank・`eps`・shape・`checked_mul` と `i32` 上限・device・ハンドル型・offset の `checked_add`・範囲・重なり・`out` の shape）は CPU 部品と同じ順序・同じエラー型にした。
+
+### 18.4 REQ-8 の維持
+
+カーネルソース（`kernels_layer_norm.rs`・`kernels_norm_backward.rs`）は変更していない。`if (row >= rows) return;`・`if (col >= hidden) return;` 等の手動境界検査はそのまま。既存の `kernels_*` の REQ-8 文字列テストは前後で同じ結果。
+
+### 18.5 検証と未検証
+
+- 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
+  - `backend-cuda/tests/layer_norm_device_real_device.rs` の 7 件（forward・backward の同一デバイス Tape との bit 一致〈hidden 1・4・5・8・32・33・70・257、rows 1〜9、affine の有無 4 通り、RowMajor・Transposed、dγ／dβ の逆順配置、NaN・±inf・-0.0・2e20・相殺する巨大値を含む入力〉、`_into` と確保版の一致、weight／bias の非 0 offset view、不正入力で `grad`・`out` が不変、`rows == 0`、形状を変えた繰り返し〈scratch の拡張〉、感度確認）が通った。判定は `to_bits()` の完全一致（NaN はクラス一致）で、tolerance は使っていない。
+  - facade のチェーン比較（`train_step_chain_layer_norm_tests_4387::cuda`）: **MSE は LayerNorm の全構成が bit 不一致 0**（`Cmp::BitExact` で固定）。**CE は不一致が出た**（中間 LN で 16〜48/472、最大絶対差 1.19e-7）が、**LayerNorm を含まない対照 MLP の CE でも同様に不一致**（4/408、1.49e-8）で、LayerNorm 起因ではない（#4364 の CE 実測と同じ傾向）。CE の構成だけ REQ-2 統一複合判定（`Cmp::BitOrComposite`。定数は不変）で判定し、全 step で合格した。
+  - 既存の LayerNorm・norm_backward の実機テスト（`layer_norm_parity`・`norm_backward_parity`・facade `norm_backend_parity` の `cuda_layer_norm_*`）は移設の前後で回帰なし。
+  - **これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。GB10 は未実測。正式な記録は #4509）。tolerance・閾値・baseline は変更していない（承認条件 8）。
+- GPU なしの単体テスト: 退避キューの状態機械、既存の `validate_*`、`ops.rs` の検査（CPU 部品の `layer_norm_device_parity` が同じ契約を CPU 側で固定している）。
+- 未検証・範囲外: GB10 の実測、`fit_on` の CUDA 解放（#4510）、Graph capture 中の LayerNorm（拒否のまま）、Metal・ROCm の LayerNorm 部品。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。

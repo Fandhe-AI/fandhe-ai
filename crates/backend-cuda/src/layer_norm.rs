@@ -15,16 +15,17 @@
 //! （`docs/norm-ops-design.md`「LayerNorm は本エントリ経由でのみ到達
 //! する」）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::kernels_layer_norm::LAYER_NORM_F32;
-use crate::memory::readback;
+use crate::memory::{CudaArg, CudaArgMut, readback};
 use crate::nvrtc::compile_ptx;
+use crate::scratch::FencedRetire;
 
 /// カーネル起動時の block 幅（32 スレッド = 1 warp 固定。
 /// `kernels_layer_norm.rs` の「1 CTA = 1 warp」設計と一致させる）。
@@ -94,6 +95,15 @@ pub struct CudaLayerNorm {
     /// with_driver_call` を呼ぶ際のキーとして使う）。
     ordinal: usize,
     func: CudaFunction,
+    /// 常駐チェーン（LayerNorm forward）の scratch（イシュー #4505）。
+    ws: Mutex<LnFwdWorkspace>,
+}
+
+/// 常駐 LayerNorm forward の scratch（承認条件 5(g)）。読み取り専用のゼロダミー（`w`／`b` が無い側。
+/// `hidden` 要素。カーネルは書かない）だけを grow-only で持つ。
+struct LnFwdWorkspace {
+    zeros: Option<CudaSlice<f32>>,
+    retire: FencedRetire,
 }
 
 impl CudaLayerNorm {
@@ -111,6 +121,10 @@ impl CudaLayerNorm {
             stream: device.stream().clone(),
             ordinal: device.ordinal(),
             func,
+            ws: Mutex::new(LnFwdWorkspace {
+                zeros: None,
+                retire: FencedRetire::new(),
+            }),
         })
     }
 
@@ -123,6 +137,127 @@ impl CudaLayerNorm {
         f: impl FnOnce() -> Result<T, CudaError>,
     ) -> Result<T, CudaError> {
         context_cache::with_driver_call(self.ordinal, f)
+    }
+
+    /// LayerNorm 順伝播のカーネル起動だけを行う（H2D・D2H・同期なし。イシュー #4505。承認済み移設 CU-3:
+    /// `run_layer_norm_f32` の `unsafe` ブロックを本関数へ移しただけで、到達カーネル
+    /// `layer_norm_f32`・引数列・起動 config は不変）。ホスト経路（[`Self::run_layer_norm_f32`]）と
+    /// 常駐経路（[`Self::launch_layer_norm_forward`]）が共有する。
+    ///
+    /// 呼び出し側は `CudaFunction`・起動 config を渡せない（承認条件 3。単一 warp 前提の
+    /// `LAYER_NORM_BLOCK_DIM` は本ファイルの定数のまま）。起動前に [`validate_layer_norm_launch`] を
+    /// 再実行し、`x.len() == out.len() == rows*hidden`・`w.len() == b.len() == hidden`（ダミーも含む。
+    /// `has_weight == false` でも predicated load が `hidden` 要素を読みうるため）を**等値**で検査する
+    /// （承認条件 4。`ops.rs` の事前検査には頼らない）。`x` と `out` は別バッファでなければならない
+    /// （カーネルの `__restrict__`）。`rows == 0 || hidden == 0` は何も起動せず `Ok`。
+    pub(crate) fn launch_layer_norm_f32_into(
+        &self,
+        (x, w, b): (&CudaArg<'_>, &CudaArg<'_>, &CudaArg<'_>),
+        out: &mut CudaArgMut<'_>,
+        (rows, hidden): (usize, usize),
+        eps: f32,
+        (has_weight, has_bias): (bool, bool),
+    ) -> Result<(), CudaError> {
+        validate_layer_norm_launch(rows, hidden, x.len(), Some(w.len()), Some(b.len()), eps)?;
+        if out.len() != x.len() {
+            return Err(CudaError::InvalidRmsNormShape {
+                detail: format!(
+                    "layer_norm out length mismatch: rows*hidden={}, out.len()={}",
+                    x.len(),
+                    out.len()
+                ),
+            });
+        }
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let rows_i = rows as i32;
+        let hidden_i = hidden as i32;
+        let has_weight_i = i32::from(has_weight);
+        let has_bias_i = i32::from(has_bias);
+        let cfg = LaunchConfig {
+            grid_dim: (rows_i as u32, 1, 1),
+            block_dim: (LAYER_NORM_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: 承認済み移設 CU-3（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // `x`・`out` は `rows*hidden` 要素、`w`／`b` は `hidden` 要素であることを上で等値検査済み
+        // （`has_weight`／`has_bias` が偽のときは書かれず読まれもしない `hidden` 要素ダミー）。カーネルは
+        // 行ごとに全要素を書き、`if (row >= rows) return;` で grid 超過を弾く（REQ-8）。
+        // 寸法は `validate_layer_norm_launch` が `i32` 範囲検査済み。呼び出し側は関数・起動 config を
+        // 差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(&self.func);
+            x.push(&mut builder);
+            w.push(&mut builder);
+            b.push(&mut builder);
+            out.push(&mut builder);
+            builder
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&eps)
+                .arg(&has_weight_i)
+                .arg(&has_bias_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// 常駐チェーンの LayerNorm forward（イシュー #4505）。CU-3 を `out` へ起動するだけ
+    /// （H2D・D2H・同期なし）。`w`／`b` が `None` の側は scratch のゼロダミー（`hidden` 要素）を渡す。
+    /// CUDA Graph capture 中は拒否する（scratch の拡張を graph へ焼き込まない）。
+    ///
+    /// ワークスペースのロックは起動を積み終えるまで保持する（ダミーは読み取り専用で書かれないが、
+    /// 拡張による旧領域の解放を fence 完了まで遅らせる規律のため）。
+    pub(crate) fn launch_layer_norm_forward(
+        &self,
+        x: &CudaArg<'_>,
+        (w, b): (Option<&CudaArg<'_>>, Option<&CudaArg<'_>>),
+        out: &mut CudaArgMut<'_>,
+        (rows, hidden): (usize, usize),
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        validate_layer_norm_launch(
+            rows,
+            hidden,
+            x.len(),
+            w.map(|a| a.len()),
+            b.map(|a| a.len()),
+            eps,
+        )?;
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if context_cache::is_capturing_on_current_thread(self.ordinal) {
+            return Err(CudaError::CaptureExclusionRejected {
+                detail: "layer_norm resident launch is not supported during CUDA Graph capture \
+                         (scratch workspace must not be baked into a graph)"
+                    .to_string(),
+            });
+        }
+        let mut guard = self
+            .ws
+            .lock()
+            .map_err(|_| CudaError::ContextCacheUnavailable {
+                detail: "CudaLayerNorm workspace mutex poisoned".to_string(),
+            })?;
+        let ws = &mut *guard;
+        ws.retire.begin_call(&self.stream);
+        ws.retire.grow_f32(&self.stream, &mut ws.zeros, hidden)?;
+        ws.retire.finish_retire(&self.stream);
+        let Some(zeros) = ws.zeros.as_ref() else {
+            return Err(CudaError::ContextCacheUnavailable {
+                detail: "layer_norm workspace zero dummy missing after ensure".to_string(),
+            });
+        };
+        let dummy = CudaArg::View(zeros.slice(0..hidden));
+        self.launch_layer_norm_f32_into(
+            (x, w.unwrap_or(&dummy), b.unwrap_or(&dummy)),
+            out,
+            (rows, hidden),
+            eps,
+            (w.is_some(), b.is_some()),
+        )
     }
 
     /// LayerNorm（`out = (x − mean(x)) · rsqrt(var(x) + eps) · w + b`。
@@ -154,9 +289,6 @@ impl CudaLayerNorm {
             return Ok(Vec::new());
         }
 
-        let rows_i = rows as i32;
-        let hidden_i = hidden as i32;
-
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
             // `w`／`b` が `None` の場合もカーネル引数としてポインタは
@@ -180,35 +312,17 @@ impl CudaLayerNorm {
                 None => (self.stream.alloc_zeros::<f32>(hidden)?, 0i32),
             };
             let mut out_dev = self.stream.alloc_zeros::<f32>(x.len())?;
-
-            let cfg = LaunchConfig {
-                grid_dim: (rows_i as u32, 1, 1),
-                block_dim: (LAYER_NORM_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `x_dev` は `rows*hidden` 要素の H2D 済みデバイス
-            // バッファ、`w_dev`／`b_dev` は `has_weight`／`has_bias` が
-            // 真のときのみ `hidden` 要素の実データ（偽のときは
-            // デリファレンスされない `hidden` 要素ゼロ初期化ダミー）、`out_dev` は
-            // `x.len()` 要素確保済みでカーネルが行ごとに全要素を書く
-            // （`kernels_layer_norm.rs` 参照）。grid 次元は `rows`
-            // （1 CTA = 1 行）で `kernels_layer_norm.rs` 側の
-            // `if (row >= rows) return;` ガードと合わせて OOB は
-            // 起きない。
-            unsafe {
-                self.stream
-                    .launch_builder(&self.func)
-                    .arg(&x_dev)
-                    .arg(&w_dev)
-                    .arg(&b_dev)
-                    .arg(&mut out_dev)
-                    .arg(&rows_i)
-                    .arg(&hidden_i)
-                    .arg(&eps)
-                    .arg(&has_weight)
-                    .arg(&has_bias)
-                    .launch(cfg)?;
-            }
+            self.launch_layer_norm_f32_into(
+                (
+                    &CudaArg::Slice(&x_dev),
+                    &CudaArg::Slice(&w_dev),
+                    &CudaArg::Slice(&b_dev),
+                ),
+                &mut CudaArgMut::SliceMut(&mut out_dev),
+                (rows, hidden),
+                eps,
+                (has_weight != 0, has_bias != 0),
+            )?;
 
             readback(&self.stream, &out_dev)
         })

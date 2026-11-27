@@ -4911,9 +4911,9 @@ pub trait BackendOps {
     /// - 検査はすべて書き込みより前に行い、`Err` のとき出力は作らない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU だけが実装する
-    /// （CUDA・Metal・ROCm はデバイス入出力の起動経路に `unsafe` が要るため本イシューでは未実装。
-    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU と CUDA（#4505。
+    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）が実装する。
+    /// Metal・ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
     fn layer_norm_forward_device_tracked(
         &self,
         _src: DeviceBufferView<'_>,

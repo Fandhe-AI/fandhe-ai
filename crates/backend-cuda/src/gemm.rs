@@ -5290,7 +5290,7 @@ impl CudaGemm {
     /// 起動のみで同期しない（非同期投入契約 #1013）。完了保証は呼び出し元の
     /// 次の同期点へ委ねる。`dst` の全要素を書き切るカーネルのため、`dst` の
     /// 初期内容は読まれない（`transpose_to_pooled` の alloc_uninit 根拠参照）。
-    fn launch_transpose_f32_into(
+    pub(crate) fn launch_transpose_f32_into(
         &self,
         src: &CudaArg<'_>,
         dst: &mut CudaArgMut<'_>,
