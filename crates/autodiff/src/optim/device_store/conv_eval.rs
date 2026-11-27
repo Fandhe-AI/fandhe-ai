@@ -14,7 +14,7 @@
 //!
 //! # 範囲（本 issue の線引き）
 //! - 対応するのは forward と損失（MSE・mean）だけ。学習チェーン（`encode_train_chain`）への結線・backward・
-//!   更新は #4381、Conv2d → Flatten → Linear の接続は #4385。そのため Conv2d と Linear の混在は
+//!   更新は #4381、Conv2d → Flatten → Linear の接続（eval）は #4493。そのため Conv2d と Linear の混在は
 //!   `Unsupported` で拒否し、学習の入口（`train_step_device_chain*`）は従来どおり Linear のタプルしか
 //!   受け取らない（Conv2d は構造上学習チェーンへ届かない）。
 //! - 活性化は `None`・`Relu` のみ（それ以外は計算の前に `Unsupported`）。
@@ -173,7 +173,7 @@ fn plan_conv_chain<'t>(
 ) -> Result<Vec<ConvLayerPlan>, BackendError> {
     if !matches!(loss, ResidentChainLoss::Mse) {
         return Err(invalid(
-            "a Conv2d chain supports only MSE (CrossEntropy needs rank-2 logits; Flatten is #4385)",
+            "a Conv2d chain supports only MSE (CrossEntropy needs rank-2 logits; Flatten is #4493)",
         ));
     }
     if want.classes {
@@ -191,7 +191,7 @@ fn plan_conv_chain<'t>(
         } = layer
         else {
             return Err(unsupported(
-                "mixing Conv2d with Linear is not supported (Conv2d -> Flatten -> Linear is #4385)",
+                "mixing Conv2d with Linear is not supported (Conv2d -> Flatten -> Linear is #4493)",
             ));
         };
         if weight.tape_id != tape.id || bias.is_some_and(|b| b.tape_id != tape.id) {

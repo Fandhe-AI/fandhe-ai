@@ -93,8 +93,9 @@
 //!   系列入力 × CrossEntropy・先頭 Linear の rank 3 の x は encode 前に `InvalidArgument`。Graph capture は
 //!   試さない。P5 の公開入口は Linear だけの列なので系列分岐に入らない
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
-//!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d だけの列**（Linear・LayerNorm との混在は
-//!   `Unsupported`。Flatten 経由は #4385）・損失は MSE だけ（CE は `InvalidArgument`）・活性化は `None`・`Relu`
+//!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d・MaxPool2d の並び（＋Flatten 1 回＋Linear の並び。
+//!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE だけ（CE は
+//!   `InvalidArgument`）・活性化は `None`・`Relu`
 //!   だけ・更新は SGD 固定。部品は `conv2d_forward_device_tracked`・`conv2d_backward_weight_device_tracked`
 //!   （dW と db を勾配連結バッファへ上書き）・`conv2d_backward_input_device_tracked`（CPU だけ実装。CUDA・Metal・
 //!   ROCm は既定の `Unsupported`）。バッファ再利用（`_into`）と Graph capture は使わず、生成したバッファは
@@ -304,8 +305,9 @@ pub enum ResidentChainNode<'a, 't> {
     },
     /// `y = act(conv2d(x, weight) + bias)`（イシュー #4381。`x` は `[N, Cin, H, W]`）。`weight` は
     /// `[Cout, Cin/groups, kH, kW]`・`bias` は `[Cout]`、`params` の `kernel_size` は weight の `kH, kW` と
-    /// 一致しなければならない。`act` は `None`・`Relu` のみ。**Conv2d だけの列**（Linear・LayerNorm との
-    /// 混在は `Unsupported`。Flatten 経由の接続は #4385）・損失は MSE だけ・更新は SGD だけ。`Conv2dParams` は
+    /// 一致しなければならない。`act` は `None`・`Relu` のみ。**Conv2d・MaxPool2d の並び（＋Flatten 後の
+    /// Linear。#4385）**だけで、Flatten なしの Linear・LayerNorm との混在は `Unsupported`・損失は MSE だけ・
+    /// 更新は SGD だけ。`Conv2dParams` は
     /// `Clone` のみなので参照で持ち、この型の `Copy` を保つ。
     Conv2d {
         weight: &'a ResidentLeaf<'t>,
@@ -319,6 +321,12 @@ pub enum ResidentChainNode<'a, 't> {
     /// 更新は SGD だけ。部品は `max_pool2d_{forward,backward}_device_tracked`（CPU のみ実装。勝者の索引は
     /// 持たず backward が入力から再計算する）。
     MaxPool2d { params: &'a Pool2dParams },
+    /// Conv・Pool 領域（rank 4）と Linear 領域（rank 2）をつなぐ Flatten（イシュー #4385）。受けるのは
+    /// `start_dim == 1`・`end_dim == 3`（`[N, C, H, W]` → `[N, C·H·W]`）だけで、Conv2d・MaxPool2d の直後に
+    /// 列内で 1 回だけ置け、直後に Linear を 1 つ以上置く（それ以外の位置・次元は `Unsupported`）。
+    /// 出力 shape は Tape の `Var::flatten` と同じ `flatten_out_shape` で求める。metadata だけの reshape で
+    /// 専用の部品を持たず、直後の Linear が入力 shape `[N, F]` として吸収する。損失は MSE だけ。
+    Flatten { start_dim: usize, end_dim: usize },
 }
 
 /// 事前検証が返す計画（イシュー #4381）。Linear・LayerNorm の列は従来の [`ChainLayer`] 列、Conv2d の列は
@@ -1923,7 +1931,9 @@ impl DeviceParamStore {
         if nodes.iter().any(|n| {
             matches!(
                 n,
-                ResidentChainNode::Conv2d { .. } | ResidentChainNode::MaxPool2d { .. }
+                ResidentChainNode::Conv2d { .. }
+                    | ResidentChainNode::MaxPool2d { .. }
+                    | ResidentChainNode::Flatten { .. }
             )
         }) {
             return self
@@ -2096,9 +2106,11 @@ impl DeviceParamStore {
                     })
                 }
                 // Conv2d を含む列は上で委譲済み（ここへは来ない）。
-                ResidentChainNode::Conv2d { .. } | ResidentChainNode::MaxPool2d { .. } => {
+                ResidentChainNode::Conv2d { .. }
+                | ResidentChainNode::MaxPool2d { .. }
+                | ResidentChainNode::Flatten { .. } => {
                     return Err(invalid(
-                        "Conv2d/MaxPool2d node reached the dense planner (internal error)"
+                        "Conv2d/MaxPool2d/Flatten node reached the dense planner (internal error)"
                             .to_string(),
                     ));
                 }
@@ -3264,6 +3276,13 @@ mod tests {
         PoolFirstBwdUnsupported,
         /// 2 回目以降の MaxPool2d backward が `Unsupported`（最初の dW の後。#4384）。
         PoolLaterBwdUnsupported,
+        /// Conv2d 系の部品を実装し、Linear forward が `Unsupported`（どの書き込みよりも前。#4385）。
+        FlatFwdUnsupported,
+        /// Conv2d 系の部品を実装し、最初の Linear dW（最終 Linear）が `Unsupported`（書き込み前。#4385）。
+        FlatFirstDwUnsupported,
+        /// Conv2d 系の部品を実装し、Linear の d_input `gemm_resident_lhs` が `Unsupported`（最終 Linear の
+        /// dW の後。#4385）。
+        FlatLhsUnsupported,
     }
 
     impl Fault {
@@ -3280,6 +3299,9 @@ mod tests {
                     | Fault::PoolFwdUnsupported
                     | Fault::PoolFirstBwdUnsupported
                     | Fault::PoolLaterBwdUnsupported
+                    | Fault::FlatFwdUnsupported
+                    | Fault::FlatFirstDwUnsupported
+                    | Fault::FlatLhsUnsupported
             )
         }
     }
@@ -3502,6 +3524,7 @@ mod tests {
             self.c.forward.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             if self.fault == Fault::ForwardUnsupported
+                || self.fault == Fault::FlatFwdUnsupported
                 || (self.fault == Fault::ForwardUnsupportedOnSecondStep
                     && self.c.forward.load(Ordering::SeqCst) == 4)
             {
@@ -3607,7 +3630,9 @@ mod tests {
                 .push(("dw", vec![a.shape().to_vec(), b.shape().to_vec()]));
             self.c.dw.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            if self.fault == Fault::FirstDwUnsupported {
+            if self.fault == Fault::FirstDwUnsupported
+                || self.fault == Fault::FlatFirstDwUnsupported
+            {
                 return Err(BackendError::Unsupported("mock dw".into()));
             }
             if self.fault == Fault::FirstDwCaptureBusy && self.c.dw.load(Ordering::SeqCst) == 1 {
@@ -3624,7 +3649,7 @@ mod tests {
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.lhs.fetch_add(1, Ordering::SeqCst);
             self.note(t);
-            if self.fault == Fault::LhsUnsupported {
+            if self.fault == Fault::LhsUnsupported || self.fault == Fault::FlatLhsUnsupported {
                 return Err(BackendError::Unsupported("mock lhs".into()));
             }
             Ok(buf(&[w.shape()[0], b.shape()[0]], 1.0))
@@ -8378,6 +8403,241 @@ mod tests {
         ));
         assert_eq!(count(&c.conv_dw), 1, "最終層の dW だけが書かれた後");
         assert_eq!(count(&c.sgd), 0);
+    }
+
+    // ---- イシュー #4385: Conv2d → MaxPool2d → Flatten → Linear の混在列（記録型モック）-----------------------
+    // 入力 `[2, 2, 5, 5]`・Conv(2→3, k3, pad1) → Pool(k2 s2) → `[2, 3, 2, 2]` → Flatten → F = 12。
+
+    /// 検査したい列の形（`flat_nodes` が構築する）。
+    #[derive(Clone, Copy, PartialEq)]
+    enum FlatShape {
+        /// Conv(ReLU) → Pool → Flatten → Linear(ReLU) → Linear(None)。
+        Full,
+        /// Conv(None) → Pool → Flatten → Linear(ReLU)（末尾 ReLU）。
+        FinalRelu,
+        /// Flatten の次元違い。
+        Dims(usize, usize),
+        /// Flatten なしの Conv → Linear。
+        NoFlatten,
+        /// 先頭が Flatten。
+        FlattenFirst,
+        /// Flatten で終わる。
+        FlattenLast,
+        /// Flatten が 2 回。
+        DoubleFlatten,
+        /// Flatten の後ろに Conv2d。
+        ConvAfterFlatten,
+        /// Flatten の後ろに MaxPool2d。
+        PoolAfterFlatten,
+        /// Flatten 後の Linear が Sigmoid。
+        SigmoidLinear,
+        /// 最終 Linear の weight の行数が F と合わない（`[4, 2]` を直後に置く）。
+        WrongK,
+    }
+
+    fn flat_param_shapes() -> Vec<Vec<usize>> {
+        vec![
+            vec![3, 2, 3, 3],
+            vec![3],
+            vec![12, 4],
+            vec![4],
+            vec![4, 2],
+            vec![2],
+        ]
+    }
+
+    fn setup_flat(fault: Fault, n_params: usize) -> (Tape, DeviceParamStore, Arc<Counters>) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps: Vec<Tensor<f32>> = flat_param_shapes()
+            .iter()
+            .take(n_params)
+            .map(|s| t(s))
+            .collect();
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        (tape, store, c)
+    }
+
+    fn run_flat(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        shape: FlatShape,
+        loss: ChainLoss,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let cp = Conv2dParams::new([3, 3], [1, 1], [1, 1], [1, 1], 1).unwrap();
+        let pp =
+            fandhe_ai_tensor_core::Pool2dParams::new([2, 2], Some([2, 2]), [0, 0], [1, 1]).unwrap();
+        let conv = |act| ResidentChainNode::Conv2d {
+            weight: &leaves[0],
+            bias: Some(&leaves[1]),
+            params: &cp,
+            act,
+        };
+        let pool = ResidentChainNode::MaxPool2d { params: &pp };
+        let flat = |a, b| ResidentChainNode::Flatten {
+            start_dim: a,
+            end_dim: b,
+        };
+        let l1 = |act| ResidentChainNode::Linear {
+            weight: &leaves[2],
+            bias: Some(&leaves[3]),
+            act,
+        };
+        let l2 = |act| ResidentChainNode::Linear {
+            weight: &leaves[4],
+            bias: Some(&leaves[5]),
+            act,
+        };
+        let nodes = match shape {
+            FlatShape::Full => vec![conv(RELU), pool, flat(1, 3), l1(RELU), l2(NONE)],
+            FlatShape::FinalRelu => {
+                // 末尾が ReLU の Linear（`l1` の出力幅 4 が y の幅になるため、y は別途 `[2, 4]`）。
+                vec![conv(NONE), pool, flat(1, 3), l1(RELU)]
+            }
+            FlatShape::Dims(a, b) => vec![conv(RELU), pool, flat(a, b), l1(RELU), l2(NONE)],
+            FlatShape::NoFlatten => vec![conv(RELU), pool, l1(RELU), l2(NONE)],
+            FlatShape::FlattenFirst => vec![flat(1, 3), l1(RELU), l2(NONE)],
+            FlatShape::FlattenLast => vec![conv(RELU), pool, flat(1, 3)],
+            FlatShape::DoubleFlatten => {
+                vec![conv(RELU), flat(1, 3), flat(1, 3), l1(RELU), l2(NONE)]
+            }
+            FlatShape::ConvAfterFlatten => {
+                vec![conv(RELU), flat(1, 3), conv(RELU), l1(RELU), l2(NONE)]
+            }
+            FlatShape::PoolAfterFlatten => {
+                vec![conv(RELU), flat(1, 3), pool, l1(RELU), l2(NONE)]
+            }
+            FlatShape::SigmoidLinear => {
+                vec![
+                    conv(RELU),
+                    pool,
+                    flat(1, 3),
+                    l1(RELU),
+                    l2(Activation::Sigmoid),
+                ]
+            }
+            FlatShape::WrongK => vec![conv(RELU), pool, flat(1, 3), l2(NONE), l1(RELU)],
+        };
+        let n_last = if shape == FlatShape::FinalRelu { 4 } else { 2 };
+        let x = store
+            .upload_resident_input(tape, &t(&[CONV_N, CONV_CIN, CONV_HW, CONV_HW]))
+            .unwrap();
+        let y = store
+            .upload_resident_input(tape, &t(&[CONV_N, n_last]))
+            .unwrap();
+        let opt = ResidentChainOptimizer::Sgd(cfg(0.0));
+        let mode = ChainMode {
+            optimizer: &opt,
+            loss_kind: loss,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, &x, &y, &nodes, mode, true)
+    }
+
+    /// 部品の呼び出し回数: Linear forward 2・dW 2・d_input 2（Flatten 境界と中間）・マスクは ReLU の Conv と
+    /// Linear の 2 つ・Pool forward／backward 各 1・Conv の dW 1（第 1 層の dX は作らない）。
+    #[test]
+    fn flatten_chain_issues_expected_parts() {
+        let (tape, mut store, c) = setup_flat(Fault::ConvOk, 6);
+        run_flat(&tape, &mut store, FlatShape::Full, ChainLoss::Mse).unwrap();
+        assert_eq!(count(&c.conv_fwd), 1);
+        assert_eq!(count(&c.pool_fwd), 1);
+        assert_eq!(count(&c.forward), 2);
+        assert_eq!(count(&c.dw), 2);
+        assert_eq!(count(&c.lhs), 2);
+        assert_eq!(count(&c.mask), 2);
+        assert_eq!(count(&c.pool_bwd), 1);
+        assert_eq!(count(&c.conv_dw), 1);
+        assert_eq!(count(&c.conv_dx), 0, "第 1 層の dX は作らない");
+        assert_eq!(count(&c.sgd), 1);
+        assert_eq!(count(&c.cap_calls), 0, "Graph capture は試さない");
+        assert_eq!(store.step_count, 1);
+        // 末尾 ReLU の Linear は dPred へマスクを掛ける。
+        let (tape, mut store, c) = setup_flat(Fault::ConvOk, 4);
+        run_flat(&tape, &mut store, FlatShape::FinalRelu, ChainLoss::Mse).unwrap();
+        assert_eq!(count(&c.mask), 1);
+        assert_eq!(count(&c.lhs), 1);
+        // 2 step 目も通る。
+        run_flat(&tape, &mut store, FlatShape::FinalRelu, ChainLoss::Mse).unwrap();
+        assert_eq!(store.step_count, 2);
+    }
+
+    /// 書き込み前の `Unsupported`（Linear forward・最終 Linear の dW・末尾 ReLU のマスク）はそのまま返り poison しない。
+    #[test]
+    fn flatten_pre_write_unsupported_returns_as_is_without_poison() {
+        for (fault, shape) in [
+            (Fault::FlatFwdUnsupported, FlatShape::Full),
+            (Fault::FlatFirstDwUnsupported, FlatShape::Full),
+            (Fault::MaskUnsupported, FlatShape::FinalRelu),
+        ] {
+            let n = if shape == FlatShape::FinalRelu { 4 } else { 6 };
+            let (tape, mut store, c) = setup_flat(fault, n);
+            let err = run_flat(&tape, &mut store, shape, ChainLoss::Mse).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+            assert!(!store.sgd_used);
+            assert_eq!(count(&c.sgd), 0);
+        }
+    }
+
+    /// 書き込み後の `Unsupported`（Linear の d_input・中間 Linear のマスク）は `KernelLaunchFailed` へ変換され、
+    /// store は poison される。SGD 段には到達しない。
+    #[test]
+    fn flatten_post_write_unsupported_is_converted_and_poisons() {
+        for fault in [Fault::FlatLhsUnsupported, Fault::MaskUnsupported] {
+            let (tape, mut store, c) = setup_flat(fault, 6);
+            let err = run_flat(&tape, &mut store, FlatShape::Full, ChainLoss::Mse).unwrap_err();
+            assert!(
+                matches!(err, BackendError::KernelLaunchFailed(_)),
+                "{err:?}"
+            );
+            assert!(matches!(
+                store.check_not_poisoned(),
+                Err(BackendError::StorePoisoned)
+            ));
+            assert_eq!(count(&c.sgd), 0);
+            assert_eq!(store.step_count, 0);
+        }
+    }
+
+    /// 計画段階の拒否は部品を 1 つも発行する前に型付きエラーで返り、store は使える状態のまま。
+    #[test]
+    fn flatten_static_rejections_happen_before_any_part() {
+        let (tape, mut store, c) = setup_flat(Fault::ConvOk, 6);
+        for shape in [
+            FlatShape::Dims(0, 3),
+            FlatShape::Dims(2, 3),
+            FlatShape::Dims(1, 2),
+            FlatShape::NoFlatten,
+            FlatShape::FlattenFirst,
+            FlatShape::FlattenLast,
+            FlatShape::DoubleFlatten,
+            FlatShape::ConvAfterFlatten,
+            FlatShape::PoolAfterFlatten,
+            FlatShape::SigmoidLinear,
+        ] {
+            let err = run_flat(&tape, &mut store, shape, ChainLoss::Mse).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        }
+        let err = run_flat(&tape, &mut store, FlatShape::WrongK, ChainLoss::Mse).unwrap_err();
+        assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
+        let err =
+            run_flat(&tape, &mut store, FlatShape::Full, ChainLoss::CrossEntropy).unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(count(&c.conv_fwd), 0);
+        assert_eq!(count(&c.forward), 0);
+        assert_eq!(count(&c.pool_fwd), 0);
+        store.check_not_poisoned().unwrap();
+        run_flat(&tape, &mut store, FlatShape::Full, ChainLoss::Mse).unwrap();
+        assert_eq!(store.step_count, 1);
     }
 
     /// 計画段階の拒否はすべて部品の発行前に起き、型付きエラーで返る（store は使える状態のまま）。
