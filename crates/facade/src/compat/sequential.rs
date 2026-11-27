@@ -4003,35 +4003,46 @@ impl Sequential {
     /// 消費する走査）の対象外のため、常駐経路の入口で明示的に拒否する
     /// （黙示フォールバックを作らない。`.claude/rules/security.md` A04）。
     fn contains_resident_unsupported_layer(&self) -> bool {
-        self.inner.layers().iter().any(|layer| {
-            // イシュー #3048: 再パラメータ化済み Linear は有効重みを device 常駐で再構成しない
-            // （生の weight を有効重みと誤読して黙って誤る経路を作らない）。
-            layer.as_linear().is_some_and(|l| l.is_parametrized())
-                || layer.as_conv2d().is_some()
-                || layer.as_conv1d().is_some()
-                || layer.as_conv_transpose1d().is_some()
-                || layer.as_conv_transpose2d().is_some()
-                || layer.as_conv3d().is_some()
-                || layer.as_conv_transpose3d().is_some()
-                || layer.as_group_norm().is_some()
-                || layer.as_instance_norm().is_some()
-                || layer.as_layer_norm().is_some()
-                || layer.as_rms_norm().is_some()
-                || layer.as_batch_norm1d().is_some()
-                || layer.as_batch_norm2d().is_some()
-                || layer.as_batch_norm3d().is_some()
-                || layer.as_embedding().is_some()
-                || layer.as_embedding_bag().is_some()
-                || layer.as_prelu().is_some()
-                || layer.as_multihead_attention().is_some()
-                || layer.as_transformer_encoder_layer().is_some()
-                || layer.as_transformer_decoder_layer().is_some()
-                || layer.as_transformer().is_some()
-                || layer.as_unfold().is_some()
-                || layer.as_fold().is_some()
-                || layer.as_local_response_norm().is_some()
-                || layer.is_pooling()
-        })
+        self.inner
+            .layers()
+            .iter()
+            .any(|layer| Self::layer_is_resident_unsupported(&**layer, false))
+    }
+
+    /// [`Self::contains_resident_unsupported_layer`] の 1 層ぶんの述語。`allow_cnn = false` は従来と同じ
+    /// （Conv2d・Pooling を含めて拒否）。`allow_cnn = true` は `fit_on` の CNN 経路（イシュー #4494）専用で、
+    /// 再パラメータ化されていない Conv2d と Pooling 型（MaxPool2d の判別は呼び出し側が spec で行う）だけを
+    /// 許し、ほかの拒否対象はそのまま拒否する。P5 の入口（`init_device_param_store` 等）は `false` のまま。
+    fn layer_is_resident_unsupported(layer: &dyn Module, allow_cnn: bool) -> bool {
+        // イシュー #3048: 再パラメータ化済み Linear は有効重みを device 常駐で再構成しない
+        // （生の weight を有効重みと誤読して黙って誤る経路を作らない）。
+        layer.as_linear().is_some_and(|l| l.is_parametrized())
+            || layer
+                .as_conv2d()
+                .is_some_and(|c| !allow_cnn || c.is_parametrized())
+            || layer.as_conv1d().is_some()
+            || layer.as_conv_transpose1d().is_some()
+            || layer.as_conv_transpose2d().is_some()
+            || layer.as_conv3d().is_some()
+            || layer.as_conv_transpose3d().is_some()
+            || layer.as_group_norm().is_some()
+            || layer.as_instance_norm().is_some()
+            || layer.as_layer_norm().is_some()
+            || layer.as_rms_norm().is_some()
+            || layer.as_batch_norm1d().is_some()
+            || layer.as_batch_norm2d().is_some()
+            || layer.as_batch_norm3d().is_some()
+            || layer.as_embedding().is_some()
+            || layer.as_embedding_bag().is_some()
+            || layer.as_prelu().is_some()
+            || layer.as_multihead_attention().is_some()
+            || layer.as_transformer_encoder_layer().is_some()
+            || layer.as_transformer_decoder_layer().is_some()
+            || layer.as_transformer().is_some()
+            || layer.as_unfold().is_some()
+            || layer.as_fold().is_some()
+            || layer.as_local_response_norm().is_some()
+            || (layer.is_pooling() && !allow_cnn)
     }
 
     /// train／eval モードを切り替え（イシュー #1758。PyTorch
