@@ -666,6 +666,8 @@ fn cuda_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
         .upload(&Tensor::new(vec![1.0f32; 4], &[1, 1, 2, 2]).unwrap())
         .unwrap();
     let pp = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+    // backward は形状を準備していないと InvalidArgument で拒否する（ステップ外で事前に準備する契約）。
+    ops.prepare_max_pool2d_device(x.shape(), &pp).unwrap();
     let token = DispatchFailureCell::new();
     let y = ops
         .max_pool2d_forward_device_tracked(&x, &pp, &token)
