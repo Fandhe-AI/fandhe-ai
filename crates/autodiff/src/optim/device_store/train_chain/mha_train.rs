@@ -863,6 +863,10 @@ mod tests {
         let pool = ResidentChainNode::MaxPool2d { params: &pp };
         let r = go(&mut store, &x, &y, &[all[0], pool], ChainLoss::Mse);
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // 残差との混在（#4496。MHA を挟む残差は対象外で、非 MHA ノードとして拒否する）。
+        let res = ResidentChainNode::Residual { start: 0 };
+        let r = go(&mut store, &x, &y, &[all[0], res], ChainLoss::Mse);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
         // 入力の rank・y の形状・空のバッチ。
         let x2 = store.upload_resident_input(&tape, &t(&[B * L, E])).unwrap();
         let r = go(&mut store, &x2, &y, &all, ChainLoss::Mse);

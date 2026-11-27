@@ -92,6 +92,23 @@
 //!   所有している `pred` を `reshape_in_place` で `y` の shape へ付け替えて渡し、dPred は直後に行空間へ戻す。
 //!   系列入力 × CrossEntropy・先頭 Linear の rank 3 の x は encode 前に `InvalidArgument`。Graph capture は
 //!   試さない。P5 の公開入口は Linear だけの列なので系列分岐に入らない
+//! - **残差ノード（イシュー #4496）**: `ResidentChainNode::Residual { start }`。`out[r] = in(start) + out[r-1]`
+//!   （`in(start)` は `start == 0` ならチェーン入力 x、それ以外は `out[start-1]`。skip が左辺で Tape の
+//!   `input.add(&block)` と同じ順）。backward は同形状の加算の VJP として上流勾配 `g_R` を 2 経路へそのまま流し、
+//!   skip 元（`start` の反復）でブロック先頭ノードの d_input と `g_R + g_prev` に合流する（Tape の `accumulate`
+//!   と同じオペランド順。`Op::Add` の bias 縮約とは別物で縮約はしない）。
+//!   - 範囲: 直後が LayerNorm か列末尾の残差だけ（post-norm の encoder 形）。各 skip 元への合流がちょうど 1 回に
+//!     なるよう、`start` は直前の残差の位置より大きくなければならない（入れ子・重なり・同じ skip 元の共有は
+//!     `Unsupported`）。`start >= 自分の位置`・先頭ノードの残差は `InvalidArgument`、2 経路の幅の不一致は
+//!     `ShapeMismatch`、MHA・Conv2d との混在は `Unsupported`。すべて encode 前・`self` 不変。直前の Linear の
+//!     `None` は直後が残差でも許す（`check_node_activation`。勾配が行優先で dW へ入るため）
+//!   - 部品: `residual_add_device_*`（forward は `PART_RES`、合流は `PART_RES_MERGE` で能力のラッチを分ける）。
+//!     CPU は `CpuBackendOps::add` を呼ぶので Tape と bit 一致。合流バッファは `ChainKey` が `start` を含まない
+//!     ので step を跨いで再利用せず、成否に依らず `hold` へ退避する。forward の `Unsupported` は書き込み前で
+//!     poison せず、合流の `Unsupported` は書き込み後なので `KernelLaunchFailed`（poison）。Graph capture は試さない
+//!   - backward の上流勾配の所在は [`out_grad_loc`] に 1 か所へまとめる（位置規則: 最終ノード→dPred、skip 元→
+//!     合流バッファ、直後が Linear→`t`、LayerNorm→dx、残差→その残差の出力勾配）。残差が受けた `g_R` は添字
+//!     ([`GradLoc`]) で skip 元の反復まで控える
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
 //!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d・MaxPool2d の並び（＋Flatten 1 回＋Linear の並び。
 //!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE だけ（CE は
@@ -234,12 +251,23 @@ struct EmbLayer {
     padding_idx: Option<usize>,
 }
 
-/// 検証済みの 1 ノード分の計画。Linear は従来どおり、LayerNorm（#4387）・Embedding（#4388）は別種のノード。
+/// 検証済みの残差（skip 接続）1 ノード分の計画（イシュー #4496）。`start` は skip 元の入力を持つノード
+/// の位置（`out = in(start) + out[r-1]`。`start == 0` ならチェーン入力 x）、`width` は加算する 2 経路に
+/// 共通の最終軸の幅。パラメータは持たない。
+#[derive(Debug, Clone, Copy)]
+struct ResLayer {
+    start: usize,
+    width: usize,
+}
+
+/// 検証済みの 1 ノード分の計画。Linear は従来どおり、LayerNorm（#4387）・Embedding（#4388）・残差（#4496）は
+/// 別種のノード。
 #[derive(Debug, Clone, Copy)]
 enum ChainLayer {
     Linear(LinearLayer),
     LayerNorm(LnLayer),
     Embedding(EmbLayer),
+    Residual(ResLayer),
 }
 
 impl ChainLayer {
@@ -247,14 +275,16 @@ impl ChainLayer {
     fn act(&self) -> Activation {
         match self {
             ChainLayer::Linear(l) => l.act,
-            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => Activation::None,
+            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) | ChainLayer::Residual(_) => {
+                Activation::None
+            }
         }
     }
 
     fn linear_plan(&self) -> Option<&LinearLayer> {
         match self {
             ChainLayer::Linear(l) => Some(l),
-            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => None,
+            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) | ChainLayer::Residual(_) => None,
         }
     }
 }
@@ -327,6 +357,17 @@ pub enum ResidentChainNode<'a, 't> {
     /// 出力 shape は Tape の `Var::flatten` と同じ `flatten_out_shape` で求める。metadata だけの reshape で
     /// 専用の部品を持たず、直後の Linear が入力 shape `[N, F]` として吸収する。損失は MSE だけ。
     Flatten { start_dim: usize, end_dim: usize },
+    /// 残差（skip 接続。イシュー #4496）。ノードの位置を `r` として `out[r] = in(start) + out[r-1]`
+    /// （`in(start)` はノード `start` の入力。`start == 0` ならチェーン入力 x、それ以外は `out[start-1]`。
+    /// 加算の左辺を skip にするのは Tape の `input.add(&block_out)` と同じ順）。backward は同形状の加算の
+    /// VJP として上流勾配を 2 経路へそのまま流し、skip 元で 2 つの経路の勾配を足し合わせる（`Op::Add` の
+    /// bias 縮約とは別物で縮約はしない）。パラメータは持たない。
+    ///
+    /// 計画段階で次を型付きエラーで拒否する（`self` は不変・デバイス演算の発行前）: `start >= r`（空ブロック）・
+    /// 先頭ノードが Embedding のときの `start == 0`・直前の残差の位置以下の `start`（入れ子・重なり・同じ
+    /// skip 元の共有）・2 経路の幅の不一致・直後が LayerNorm でも列末尾でもない配置（post-norm の
+    /// `Residual → LayerNorm`、または残差で終わる列だけ）。MHA・Conv2d との混在も `Unsupported`。
+    Residual { start: usize },
 }
 
 /// 事前検証が返す計画（イシュー #4381）。Linear・LayerNorm の列は従来の [`ChainLayer`] 列、Conv2d の列は
@@ -391,7 +432,12 @@ const PART_LN_BWD: usize = 14;
 /// Embedding forward 部品（イシュー #4388）。backward は出力バッファを確保しない（`grad` へ上書きするだけ）
 /// ので能力のラッチは要らない。
 const PART_EMB: usize = 15;
-const N_PARTS: usize = 16;
+/// 残差加算部品（イシュー #4496）。forward の `skip + block` と backward の勾配の合流は、部品は同じ
+/// `residual_add_device_*` でも**能力のラッチを分ける**（forward だけ実装するバックエンドが合流で
+/// 書き込み後に `Unsupported` を出すのを、ラッチ越しに forward の判定へ持ち込まないため）。
+const PART_RES: usize = 16;
+const PART_RES_MERGE: usize = 17;
+const N_PARTS: usize = 18;
 
 /// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4372・#4373）。中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと。
 fn chain_act_supported(act: Activation) -> bool {
@@ -466,11 +512,12 @@ pub fn check_chain_static_layout(
 }
 
 /// ノード列版の Linear 活性化の位置規則（データ・バッファに触れない純粋関数。イシュー #4387）。
-/// [`check_chain_layer_activation`] を一般化したもので、**直後が LayerNorm の Linear は `None` を許す**
-/// （LayerNorm の backward は行優先の dx を返すため、Linear の dW が転置格納の勾配を受けず、Metal の
-/// dW が `Unsupported` になる問題が起きない）。それ以外は従来の規則をそのまま呼ぶので、Linear だけの列
-/// （`next_is_layer_norm` が常に `false`）では [`check_chain_layer_activation`] と判定が一致する
-/// （テストで固定）。`is_last` は「ノード列の最後」を指す。
+/// [`check_chain_layer_activation`] を一般化したもので、**直後が LayerNorm または残差（#4496）の Linear は
+/// `None` を許す**（どちらも Linear の dW へ行優先の勾配を渡すため、Linear の dW が転置格納の勾配を受けず、
+/// Metal の dW が `Unsupported` になる問題が起きない）。それ以外は従来の規則をそのまま呼ぶので、Linear
+/// だけの列（`next_is_layer_norm` が常に `false`）では [`check_chain_layer_activation`] と判定が一致する
+/// （テストで固定）。`is_last` は「ノード列の最後」を指す。`next_is_layer_norm` の名は #4387 以来のまま
+/// （残差もここへ含める）。
 fn check_node_activation(
     index: usize,
     act: Activation,
@@ -486,8 +533,9 @@ fn check_node_activation(
 
 /// 各ノードの種別コード（[`ChainKey`] の第 3 要素）。バッファ再利用の添字・個数を決める構造だけを
 /// 表す: 0 = 「勾配の活性化 backward を持つ Linear、または最終ノードの Linear」、1 = 「活性化なしで
-/// 直後が LayerNorm の Linear（mask 後勾配を作らない）」、2 = LayerNorm（dx を作る）、3 = Embedding
-/// （出力だけを持ち dx を作らない。#4388）。Linear だけの
+/// 直後が LayerNorm または残差の Linear（mask 後勾配を作らない）」、2 = LayerNorm（dx を作る）、3 = Embedding
+/// （出力だけを持ち dx を作らない。#4388）、6 = 残差（出力 1 本だけを持つ。#4496。conv の 3・4 と
+/// 衝突しないよう 5 を飛ばす〈5 は #4385 の Flatten 後の Linear〉）。Linear だけの
 /// 正しいチェーンでは全て 0（従来と同値の鍵）。
 fn node_kinds(layers: &[ChainLayer]) -> Vec<u8> {
     let last = layers.len().saturating_sub(1);
@@ -497,6 +545,7 @@ fn node_kinds(layers: &[ChainLayer]) -> Vec<u8> {
         .map(|(i, l)| match l {
             ChainLayer::LayerNorm(_) => 2,
             ChainLayer::Embedding(_) => 3,
+            ChainLayer::Residual(_) => 6,
             ChainLayer::Linear(lin) if i != last && lin.act == Activation::None => 1,
             ChainLayer::Linear(_) => 0,
         })
@@ -651,6 +700,10 @@ struct ChainScratch {
     ln_dx: Vec<DeviceBuffer<f32>>,
     /// Conv2d ノードの dX（後ろの層から生成順。#4381）。再利用せず、成否に依らず `hold` へ退避する。
     conv_dx: Vec<DeviceBuffer<f32>>,
+    /// 残差の skip 元で合流した勾配 `[m, n]`・行優先（後ろの層から生成順。#4496）。`ChainKey` は `start` を
+    /// 含まない（幅と種別が同じでも skip 元の位置が違う列で個数が変わる）ので step を跨いで再利用せず、
+    /// `conv_dx` と同じく成否に依らず `hold` へ退避する。
+    res_g: Vec<DeviceBuffer<f32>>,
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
@@ -710,6 +763,7 @@ impl ChainScratch {
         hold.extend(self.gm);
         hold.extend(self.ln_dx);
         hold.extend(self.conv_dx);
+        hold.extend(self.res_g);
         (self.loss, hold)
     }
 
@@ -753,6 +807,9 @@ impl ChainScratch {
         // Conv2d の dX は次 step で再利用しない（#4381）。GPU 処理の完了まで解放しないよう hold へ退避する。
         let conv_dx = std::mem::take(&mut self.conv_dx);
         self.hold.extend(conv_dx);
+        // 残差の合流バッファも次 step で再利用しない（#4496）。
+        let res_g = std::mem::take(&mut self.res_g);
+        self.hold.extend(res_g);
         (
             self.loss,
             TrainChainBufs {
@@ -768,6 +825,84 @@ impl ChainScratch {
             },
             self.hold,
         )
+    }
+}
+
+/// backward で「あるノードの出力についての勾配」が置かれているバッファの所在（イシュー #4496）。
+/// 参照ではなく添字で持つので、残差の上流勾配 `g_R` を skip 元の反復（`g_R` を作った反復より後）まで
+/// 控えておける（その間に `ln_dx` 等へバッファが積まれても添字は変わらない）。
+#[derive(Debug, Clone, Copy)]
+enum GradLoc {
+    Dpred,
+    Dact,
+    /// `scratch.t[i]`（Linear の d_input。転置格納）。
+    T(usize),
+    /// `scratch.gm[i]`（活性化つき Linear の mask 後勾配）。
+    Gm(usize),
+    /// `scratch.ln_dx[i]`（LayerNorm の dx。行優先）。
+    LnDx(usize),
+    /// `scratch.res_g[i]`（skip 元で合流した勾配。行優先）。
+    ResG(usize),
+}
+
+/// [`GradLoc`] を `ChainScratch` のフィールドから引く。関数にせずマクロにするのは、返した参照が
+/// `scratch` 全体の借用にならず、呼び出し側が `scratch.caps`・`scratch.hold`・`scratch.reuse` を
+/// 同時に可変借用できるようにするため（フィールド単位の借用）。
+macro_rules! grad_ref {
+    ($scratch:expr, $loc:expr) => {
+        match $loc {
+            GradLoc::Dpred => $scratch.dpred.as_ref(),
+            GradLoc::Dact => $scratch.dact.as_ref(),
+            GradLoc::T(i) => $scratch.t.get(i),
+            GradLoc::Gm(i) => $scratch.gm.get(i),
+            GradLoc::LnDx(i) => $scratch.ln_dx.get(i),
+            GradLoc::ResG(i) => $scratch.res_g.get(i),
+        }
+    };
+}
+
+/// ノード `j` の**出力**についての勾配の所在と格納（イシュー #4496）。backward のノード腕が上流勾配を選ぶ
+/// 位置規則を 1 か所にまとめたもの。判定順:
+/// 1. 最終ノードなら末尾活性化の backward 結果（あれば）か dPred（行優先）。
+/// 2. `j` の出力が残差の skip 入力（`Residual { start == j + 1 }`）なら、その合流バッファ（行優先。
+///    合流は `start` の反復で済んでいる）。
+/// 3. それ以外は直後 `j + 1` の種別: Linear なら d_input `t`（転置格納）、LayerNorm なら dx（行優先）、
+///    残差ならその残差の出力についての勾配（残差は 2 経路へ上流勾配をそのまま流す）。
+///
+/// 添字は「最後に積んだバッファ」を指す（直後のノードの反復が積んだ直後に呼ぶ前提）。呼び出しの時点で
+/// 対象が積まれていなければ参照解決（[`grad_ref`]）が `None` になり、呼び出し側が内部矛盾として拒否する。
+fn out_grad_loc(
+    layers: &[ChainLayer],
+    j: usize,
+    s: &ChainScratch,
+) -> (GradLoc, DeviceMatrixLayout) {
+    let last_of = |n: usize| n.saturating_sub(1);
+    if j + 1 == layers.len() {
+        return if s.dact.is_some() {
+            (GradLoc::Dact, DeviceMatrixLayout::RowMajor)
+        } else {
+            (GradLoc::Dpred, DeviceMatrixLayout::RowMajor)
+        };
+    }
+    if layers
+        .iter()
+        .any(|l| matches!(l, ChainLayer::Residual(r) if r.start == j + 1))
+    {
+        return (
+            GradLoc::ResG(last_of(s.res_g.len())),
+            DeviceMatrixLayout::RowMajor,
+        );
+    }
+    match &layers[j + 1] {
+        ChainLayer::Linear(_) => (
+            GradLoc::T(last_of(s.t.len())),
+            DeviceMatrixLayout::Transposed,
+        ),
+        ChainLayer::Residual(_) => out_grad_loc(layers, j + 1, s),
+        ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => (
+            GradLoc::LnDx(last_of(s.ln_dx.len())),
+            DeviceMatrixLayout::RowMajor,
+        ),
     }
 }
 
@@ -1895,6 +2030,7 @@ impl DeviceParamStore {
             ChainLayer::Linear(lin) => self.layout[lin.w_slot].shape.get(1).copied().unwrap_or(0),
             ChainLayer::LayerNorm(ln) => ln.hidden,
             ChainLayer::Embedding(e) => e.dim,
+            ChainLayer::Residual(r) => r.width,
         }
     }
 
@@ -1910,6 +2046,7 @@ impl DeviceParamStore {
             // Embedding の入力は ids（`[m]`）で幅を持たない。呼び出し側（`plan_train_chain`）は
             // 先頭が Embedding のとき x の検査を別に分岐し、この値を使わない。
             ChainLayer::Embedding(_) => 0,
+            ChainLayer::Residual(r) => r.width,
         }
     }
 
@@ -1943,9 +2080,15 @@ impl DeviceParamStore {
         let mut seen = vec![false; self.layout.len()];
         let mut layers = Vec::with_capacity(nodes.len());
         let mut prev_n: Option<usize> = None;
+        // 直前の残差ノードの位置（入れ子・重なり・同じ skip 元の共有の検出に使う。#4496）。
+        let mut last_res: Option<usize> = None;
         let last = nodes.len() - 1;
         for (i, node) in nodes.iter().enumerate() {
-            let next_is_ln = matches!(nodes.get(i + 1), Some(ResidentChainNode::LayerNorm { .. }));
+            // 直後が LayerNorm または残差のとき、この Linear の dW は行優先の勾配を受ける（#4387・#4496）。
+            let next_is_ln = matches!(
+                nodes.get(i + 1),
+                Some(ResidentChainNode::LayerNorm { .. } | ResidentChainNode::Residual { .. })
+            );
             let planned = match node {
                 ResidentChainNode::Linear { weight, bias, act } => {
                     if weight.tape_id != tape.id {
@@ -2105,6 +2248,73 @@ impl DeviceParamStore {
                         hidden,
                     })
                 }
+                ResidentChainNode::Residual { start } => {
+                    // 残差（#4496）。検査はすべてデバイス演算の発行前・`self` 不変の型付きエラー。
+                    if i == 0 {
+                        return Err(invalid(
+                            "layer 0: Residual needs a preceding node (it adds the block output to \
+                             its skip input)"
+                                .to_string(),
+                        ));
+                    }
+                    if *start >= i {
+                        return Err(invalid(format!(
+                            "layer {i}: Residual start {start} must be smaller than its own position \
+                             (the block would be empty)"
+                        )));
+                    }
+                    if *start == 0 && matches!(layers[0], ChainLayer::Embedding(_)) {
+                        return Err(BackendError::Unsupported(format!(
+                            "DeviceParamStore::train_step_device_chain: layer {i}: a Residual whose \
+                             skip input is the chain input is unsupported when the first node is an \
+                             Embedding (the input is ids)"
+                        )));
+                    }
+                    // 各 skip 元への合流がちょうど 1 回になる条件（入れ子・重なり・同じ skip 元の共有を拒否）。
+                    if let Some(p) = last_res
+                        && *start <= p
+                    {
+                        return Err(BackendError::Unsupported(format!(
+                            "DeviceParamStore::train_step_device_chain: layer {i}: Residual start \
+                             {start} must be greater than the previous Residual's position {p} \
+                             (nested, overlapping or shared skip sources are unsupported)"
+                        )));
+                    }
+                    // 直後は LayerNorm（post-norm）か列末尾だけ。直後が Linear 等だと、残差出力の勾配が
+                    // 転置格納になり直前の `Linear(None)` の dW が (Transposed, Transposed) を拒否する。
+                    if !matches!(
+                        nodes.get(i + 1),
+                        None | Some(ResidentChainNode::LayerNorm { .. })
+                    ) {
+                        return Err(BackendError::Unsupported(format!(
+                            "DeviceParamStore::train_step_device_chain: layer {i}: a Residual must \
+                             be followed by a LayerNorm or end the chain"
+                        )));
+                    }
+                    let block_w = prev_n.ok_or_else(|| {
+                        invalid(format!("layer {i}: Residual has no preceding output width"))
+                    })?;
+                    // skip 側の幅: `start == 0` はチェーン入力 x の最終軸（= 先頭ノードの入力幅。x 自体の
+                    // 形は後段の検査で先頭ノードの入力幅と照合される）、それ以外は `out[start-1]` の幅。
+                    let skip_w = if *start == 0 {
+                        self.chain_layer_in_width(&layers[0])
+                    } else {
+                        self.chain_layer_width(&layers[*start - 1])
+                    };
+                    if skip_w != block_w {
+                        return Err(BackendError::ShapeMismatch(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: vec![skip_w],
+                                rhs: vec![block_w],
+                            },
+                        ));
+                    }
+                    last_res = Some(i);
+                    ChainLayer::Residual(ResLayer {
+                        start: *start,
+                        width: block_w,
+                    })
+                }
                 // Conv2d を含む列は上で委譲済み（ここへは来ない）。
                 ResidentChainNode::Conv2d { .. }
                 | ResidentChainNode::MaxPool2d { .. }
@@ -2119,6 +2329,7 @@ impl DeviceParamStore {
                 ChainLayer::Linear(l) => std::iter::once(l.w_slot).chain(l.b_slot).collect(),
                 ChainLayer::LayerNorm(l) => l.w_slot.into_iter().chain(l.b_slot).collect(),
                 ChainLayer::Embedding(e) => vec![e.w_slot],
+                ChainLayer::Residual(_) => Vec::new(),
             };
             for slot in slots {
                 match seen.get_mut(slot) {
@@ -2318,6 +2529,41 @@ impl DeviceParamStore {
                         &mut scratch.hold,
                         &mut |o| ops.embedding_forward_device_into_tracked(ids_view, w, o, token),
                         &mut || ops.embedding_forward_device_tracked(ids_view, w, token),
+                    )
+                    .map_err(|e| (e, written))?;
+                    scratch.outs.push(out);
+                    continue;
+                }
+                ChainLayer::Residual(res) => {
+                    // 残差（#4496）。`out = in(start) + out[i-1]`（skip が左辺。Tape の `input.add(&block)` と
+                    // 同じ順）。前活性値は持たない。skip 側は `start == 0` ならチェーン入力 x（view の shape は
+                    // 先頭ノードが受ける shape）、それ以外は `out[start-1]`。view の構築に成功してから再利用
+                    // バッファを取り出す（失敗経路で `into_held` が回収できなくなるのを避ける）。
+                    scratch.pre.push(None);
+                    let (skip, skip_shape) = if res.start == 0 {
+                        (x_buf, x_shape)
+                    } else {
+                        let b = &scratch.outs[res.start - 1];
+                        (b, b.shape())
+                    };
+                    let blk = &scratch.outs[i - 1];
+                    let skip_view =
+                        DeviceBufferView::new(skip, 0, skip_shape).map_err(|e| (e, written))?;
+                    let blk_view =
+                        DeviceBufferView::new(blk, 0, blk.shape()).map_err(|e| (e, written))?;
+                    let reuse = scratch.reuse.outs.pop_front();
+                    let rm = DeviceMatrixLayout::RowMajor;
+                    let out = produce_part(
+                        PART_RES,
+                        &mut scratch.caps,
+                        reuse,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.residual_add_device_into_tracked(
+                                skip_view, rm, blk_view, rm, o, token,
+                            )
+                        },
+                        &mut || ops.residual_add_device_tracked(skip_view, rm, blk_view, rm, token),
                     )
                     .map_err(|e| (e, written))?;
                     scratch.outs.push(out);
@@ -2557,21 +2803,34 @@ impl DeviceParamStore {
             scratch.dact = Some(dact);
         }
 
+        // 残差（#4496）: 後ろから回る間に各 Residual が受けた上流勾配 `g_R` の所在を、skip 元の位置
+        // `start`（= 合流する反復）で引けるよう控える。`start` は残差ごとに異なる（計画段階で保証）。
+        let mut res_pending: Vec<(usize, GradLoc)> = Vec::new();
         for i in (0..n_layers).rev() {
             let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
-            match &layers[i] {
+            let (mut g_prev_loc, mut g_prev_layout) = match &layers[i] {
                 ChainLayer::Linear(l) => {
-                    // 現在の勾配（`z_i` についての `[m, n]` 行優先）: 最終層は末尾活性化の backward
-                    // 結果（なければ dPred）、直後が LayerNorm の活性化なし Linear はその dx、
-                    // それ以外は最後に作った mask 後勾配。
-                    let g_cur = if i == n_layers - 1 {
-                        scratch.dact.as_ref().or(scratch.dpred.as_ref())
-                    } else if l.act == Activation::None {
-                        scratch.ln_dx.last()
+                    // 現在の勾配（`z_i` についての `[m, n]` 行優先）: 活性化つき Linear（最終層を除く）は
+                    // 最後に作った mask 後勾配、それ以外は [`out_grad_loc`]（最終層は末尾活性化の backward
+                    // 結果〈なければ dPred〉、skip 元は合流バッファ、直後が LayerNorm・残差ならその行優先の勾配）。
+                    let (g_loc, g_loc_layout) = if i != n_layers - 1 && l.act != Activation::None {
+                        (
+                            GradLoc::Gm(scratch.gm.len().saturating_sub(1)),
+                            DeviceMatrixLayout::RowMajor,
+                        )
                     } else {
-                        scratch.gm.last()
+                        out_grad_loc(layers, i, scratch)
+                    };
+                    if g_loc_layout != DeviceMatrixLayout::RowMajor {
+                        return Err((
+                            invalid(
+                                "Linear backward expects a row-major gradient (internal error)"
+                                    .to_string(),
+                            ),
+                            written,
+                        ));
                     }
-                    .ok_or_else(|| {
+                    let g_cur = grad_ref!(scratch, g_loc).ok_or_else(|| {
                         (
                             invalid(
                                 "gradient chain buffer is missing (internal error)".to_string(),
@@ -2646,19 +2905,17 @@ impl DeviceParamStore {
                     // gemm は `t` へ書く GPU 作業を積み済み。後続の view 設定・mask encode が失敗
                     // しても完了前に drop されプールが再利用しないよう、成功直後に scratch へ移す。
                     scratch.t.push(t);
+                    (
+                        GradLoc::T(scratch.t.len() - 1),
+                        DeviceMatrixLayout::Transposed,
+                    )
                 }
                 ChainLayer::Embedding(e) => {
                     // Embedding の backward（#4388）。先頭ノードなので dx は作らない（入力は ids）。
-                    // 勾配の出所: 最終ノードなら dPred（行優先）、直後が Linear ならその d_input `t`
-                    // （転置格納）、直後が LayerNorm ならその dx（行優先）。
-                    let (g_buf, g_layout) = if i == n_layers - 1 {
-                        (scratch.dpred.as_ref(), DeviceMatrixLayout::RowMajor)
-                    } else if matches!(layers[i + 1], ChainLayer::Linear(_)) {
-                        (scratch.t.last(), DeviceMatrixLayout::Transposed)
-                    } else {
-                        (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
-                    };
-                    let g_buf = g_buf.ok_or_else(|| {
+                    // 勾配の出所: [`out_grad_loc`]（最終ノードなら dPred、skip 元なら合流バッファ、
+                    // 直後が Linear ならその d_input `t`〈転置格納〉、LayerNorm ならその dx〈行優先〉）。
+                    let (g_loc, g_layout) = out_grad_loc(layers, i, scratch);
+                    let g_buf = grad_ref!(scratch, g_loc).ok_or_else(|| {
                         (
                             invalid(
                                 "gradient chain buffer is missing (internal error)".to_string(),
@@ -2696,16 +2953,11 @@ impl DeviceParamStore {
                     continue;
                 }
                 ChainLayer::LayerNorm(ln) => {
-                    // LayerNorm の backward（#4387）。勾配の出所: 最終ノードなら dPred（行優先）、
-                    // 直後が Linear ならその d_input `t`（転置格納）、直後が LayerNorm ならその dx（行優先）。
-                    let (g_buf, g_layout) = if i == n_layers - 1 {
-                        (scratch.dpred.as_ref(), DeviceMatrixLayout::RowMajor)
-                    } else if matches!(layers[i + 1], ChainLayer::Linear(_)) {
-                        (scratch.t.last(), DeviceMatrixLayout::Transposed)
-                    } else {
-                        (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
-                    };
-                    let g_buf = g_buf.ok_or_else(|| {
+                    // LayerNorm の backward（#4387）。勾配の出所は [`out_grad_loc`]（最終ノードなら dPred、
+                    // skip 元なら合流バッファ〈#4496〉、直後が Linear ならその d_input `t`〈転置格納〉、
+                    // LayerNorm・残差なら行優先の dx）。
+                    let (g_loc, g_layout) = out_grad_loc(layers, i, scratch);
+                    let g_buf = grad_ref!(scratch, g_loc).ok_or_else(|| {
                         (
                             invalid(
                                 "gradient chain buffer is missing (internal error)".to_string(),
@@ -2781,18 +3033,71 @@ impl DeviceParamStore {
                         // 先頭の dx は使わないが、部品の契約上は計算する。
                         continue;
                     }
+                    (
+                        GradLoc::LnDx(scratch.ln_dx.len() - 1),
+                        DeviceMatrixLayout::RowMajor,
+                    )
                 }
-            }
-
-            // 直前ノードの出力についての勾配（Linear 消費側は転置格納の `t`、LayerNorm 消費側は行優先の dx）。
-            let (g_prev_buf, g_prev_layout) = match &layers[i] {
-                ChainLayer::Linear(_) => (scratch.t.last(), DeviceMatrixLayout::Transposed),
-                // Embedding は上の腕で `continue` 済み（先頭ノードで dx を作らない）。
-                ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => {
-                    (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
+                ChainLayer::Residual(res) => {
+                    // 残差の backward（#4496）は部品を呼ばない: 同形状の加算の VJP は上流勾配 `g_R` を
+                    // ブロック出力側と skip 側の両方へそのまま流す。ブロック出力側は直前ノードがこの勾配を
+                    // 自分の出力勾配として使い（[`out_grad_loc`] の規則 3）、skip 側は `start` の反復で
+                    // ブロック先頭ノードの d_input と合流する。ここでは `g_R` の所在を控えるだけ。
+                    let (loc, layout) = out_grad_loc(layers, i, scratch);
+                    res_pending.push((res.start, loc));
+                    (loc, layout)
                 }
             };
-            let g_prev_buf = g_prev_buf.ok_or_else(|| {
+
+            // skip 元（`start == i`。`start == 0` は x の勾配を作らないので合流しない）での勾配の合流
+            // （#4496）: ノード `i` の d_input（ブロック経路。`g_prev`）に、残差が受けた上流勾配 `g_R`
+            // （skip 経路）を足す。オペランドの順は Tape の `accumulate(existing = g_R, contribution =
+            // g_prev)` と同じ。結果は行優先の新しいバッファで、直前ノードの出力についての勾配になる
+            // （[`out_grad_loc`] の規則 2）。書き込み後の `Unsupported` は書き込み前のフォールバック条件では
+            // ないので `KernelLaunchFailed` へ変換する（LayerNorm backward と同じ扱い）。
+            if let Some(&(_, g_r_loc)) = res_pending.iter().find(|(start, _)| *start == i) {
+                let b_layout = g_prev_layout;
+                let missing = || {
+                    (
+                        invalid(
+                            "residual merge gradient buffer is missing (internal error)"
+                                .to_string(),
+                        ),
+                        written,
+                    )
+                };
+                let a_buf = grad_ref!(scratch, g_r_loc).ok_or_else(missing)?;
+                let b_buf = grad_ref!(scratch, g_prev_loc).ok_or_else(missing)?;
+                let a_view =
+                    DeviceBufferView::new(a_buf, 0, a_buf.shape()).map_err(|e| (e, written))?;
+                let b_view =
+                    DeviceBufferView::new(b_buf, 0, b_buf.shape()).map_err(|e| (e, written))?;
+                let rm = DeviceMatrixLayout::RowMajor;
+                let merged = produce_part(
+                    PART_RES_MERGE,
+                    &mut scratch.caps,
+                    None,
+                    &mut scratch.hold,
+                    &mut |o| {
+                        ops.residual_add_device_into_tracked(a_view, rm, b_view, b_layout, o, token)
+                    },
+                    &mut || ops.residual_add_device_tracked(a_view, rm, b_view, b_layout, token),
+                )
+                .map_err(|e| match e {
+                    BackendError::Unsupported(msg) if written => {
+                        BackendError::KernelLaunchFailed(format!(
+                            "DeviceParamStore::train_step_device_chain: residual merge reported \
+                             Unsupported after the gradient write (do not fall back): {msg}"
+                        ))
+                    }
+                    other => other,
+                })
+                .map_err(|e| (e, written))?;
+                scratch.res_g.push(merged);
+                g_prev_loc = GradLoc::ResG(scratch.res_g.len() - 1);
+                g_prev_layout = DeviceMatrixLayout::RowMajor;
+            }
+            let g_prev_buf = grad_ref!(scratch, g_prev_loc).ok_or_else(|| {
                 (
                     invalid("d_input buffer is missing (internal error)".to_string()),
                     written,
@@ -3097,6 +3402,14 @@ mod tests {
     /// 部品が受けた shape の記録 1 件（部品名, 受けた view・buffer の shape 列）。
     type ShapeLogEntry = (&'static str, Vec<Vec<usize>>);
 
+    /// 確保版の残差加算が受けた `(a の shape, a のレイアウト, b の shape, b のレイアウト)`（#4496）。
+    type ResCall = (
+        Vec<usize>,
+        DeviceMatrixLayout,
+        Vec<usize>,
+        DeviceMatrixLayout,
+    );
+
     #[derive(Default)]
     struct Counters {
         forward: AtomicUsize,
@@ -3130,6 +3443,10 @@ mod tests {
         emb_into: AtomicUsize,
         /// Embedding backward が受けた `(g のレイアウト, 勾配の置き場)`。
         emb_bwd_log: Mutex<Vec<(DeviceMatrixLayout, EmbeddingGradTarget)>>,
+        /// 確保版の残差加算の呼び出し記録（forward と勾配の合流の両方。#4496）。
+        res_calls: Mutex<Vec<ResCall>>,
+        /// 残差加算の `_into_tracked` 版の呼び出し回数。
+        res_into: AtomicUsize,
         /// 系列入力（#4491）で部品が受けた shape の記録 `(部品名, shape...)`。MSE は pred・target、Embedding は ids、
         /// LayerNorm forward は src、dW は `(src, g)`。
         shape_log: Mutex<Vec<ShapeLogEntry>>,
@@ -3255,6 +3572,10 @@ mod tests {
         LnFwdUnsupported,
         /// LayerNorm backward が `Unsupported`（末尾なら書き込み前・中間なら最初の dW の後。#4387）。
         LnBwdUnsupported,
+        /// 残差の forward 加算が `Unsupported`（どの勾配書き込みよりも前。#4496）。
+        ResFwdUnsupported,
+        /// 残差の勾配合流が `Unsupported`（最初の dW の後。#4496）。
+        ResMergeUnsupported,
         /// Embedding forward が `Unsupported`（どの勾配書き込みよりも前。#4388）。
         EmbFwdUnsupported,
         /// Embedding backward が `Unsupported`（単体なら書き込み前・直後にノードがあれば最初の dW の後。#4388）。
@@ -3821,6 +4142,48 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
             self.c.emb_into.fetch_add(1, Ordering::SeqCst);
+            self.run_into_part(t)
+        }
+        fn residual_add_device_tracked(
+            &self,
+            a: DeviceBufferView<'_>,
+            a_layout: DeviceMatrixLayout,
+            b: DeviceBufferView<'_>,
+            b_layout: DeviceMatrixLayout,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.res_calls.lock().unwrap().push((
+                a.shape().to_vec(),
+                a_layout,
+                b.shape().to_vec(),
+                b_layout,
+            ));
+            self.note(t);
+            // forward は最初の dW より前、合流はその後（勾配書き込み済み）に呼ばれる。
+            let is_merge = count(&self.c.dw) > 0;
+            if (self.fault == Fault::ResFwdUnsupported && !is_merge)
+                || (self.fault == Fault::ResMergeUnsupported && is_merge)
+            {
+                return Err(BackendError::Unsupported("mock residual".into()));
+            }
+            let s = a.shape();
+            let logical = if a_layout == DeviceMatrixLayout::Transposed {
+                [s[1], s[0]]
+            } else {
+                [s[0], s[1]]
+            };
+            Ok(buf(&logical, 6.0))
+        }
+        fn residual_add_device_into_tracked(
+            &self,
+            _a: DeviceBufferView<'_>,
+            _a_layout: DeviceMatrixLayout,
+            _b: DeviceBufferView<'_>,
+            _b_layout: DeviceMatrixLayout,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.c.res_into.fetch_add(1, Ordering::SeqCst);
             self.run_into_part(t)
         }
         fn embedding_backward_device_tracked(
@@ -6743,8 +7106,10 @@ mod tests {
         Gamma,
         Beta,
         Bare,
+        /// 残差（`start` は skip 元の入力を持つノードの位置。#4496）。
+        R(usize),
     }
-    use NodeSpec::{Bare, Beta, Gamma, L, N};
+    use NodeSpec::{Bare, Beta, Gamma, L, N, R};
 
     fn eps_ok() -> f32 {
         1e-5
@@ -6766,7 +7131,7 @@ mod tests {
                     out.push(vec![cur]);
                 }
                 Gamma | Beta => out.push(vec![cur]),
-                Bare => {}
+                Bare | R(_) => {}
             }
         }
         out
@@ -6863,6 +7228,7 @@ mod tests {
                     bias: None,
                     eps,
                 }),
+                R(start) => nodes.push(ResidentChainNode::Residual { start }),
             }
         }
         let mode = ChainMode {
@@ -9156,11 +9522,15 @@ mod tests {
             act: RELU,
         };
         let pool = ResidentChainNode::MaxPool2d { params: &pp };
+        let res = ResidentChainNode::Residual { start: 0 };
         for nodes in [
             vec![conv, pool, lin],
             vec![lin, pool],
             vec![conv, pool, ln],
             vec![ln, conv, pool],
+            // 残差との混在（#4496）。
+            vec![conv, pool, res],
+            vec![res, conv, pool],
         ] {
             let mode = ChainMode {
                 optimizer: &opt,
@@ -9175,5 +9545,262 @@ mod tests {
             );
         }
         store.check_not_poisoned().unwrap();
+    }
+
+    // ---- イシュー #4496: 残差（skip 接続）ノード（記録型モックによる構造・失敗境界・静的検査・再利用） ----
+
+    fn res_log(c: &Counters) -> Vec<ResCall> {
+        c.res_calls.lock().unwrap().clone()
+    }
+
+    /// 中間の skip 元（`start = 1`）: forward で加算 1 回、skip 元の反復でブロック先頭の d_input（転置格納）と
+    /// 上流勾配 `g_R`（行優先）を合流し、合流結果が skip 元ノード（LayerNorm）の上流勾配になる。
+    #[test]
+    fn residual_middle_skip_encodes_forward_add_and_gradient_merge() {
+        let specs = [
+            N,
+            L(D_HID, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(1),
+            N,
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+        run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.ln_fwd), 2);
+        assert_eq!(count(&c.forward), 2);
+        assert_eq!(
+            res_log(&c),
+            vec![
+                // forward: skip（out[0]）+ ブロック出力（out[2]）。
+                (vec![M, D_IN], RM, vec![M, D_IN], RM),
+                // 合流: g_R（LayerNorm の dx・行優先）+ ノード 1 の d_input（格納 `[D_IN, M]`・転置）。
+                (vec![M, D_IN], RM, vec![D_IN, M], TR),
+            ]
+        );
+        assert_eq!(count(&c.dw), 2);
+        assert_eq!(count(&c.lhs), 2);
+        assert_eq!(count(&c.mask), 1, "ブロック内の ReLU マスク 1 回");
+        let got: Vec<_> = ln_bwd_log(&c).iter().map(|(l, _, _)| *l).collect();
+        assert_eq!(
+            got,
+            vec![RM, RM],
+            "末尾 LN は dPred 系の行優先、先頭 LN は合流結果（行優先）を受ける"
+        );
+        assert_eq!(count(&c.sgd), 1);
+        assert_eq!(store.step_count, 1);
+    }
+
+    /// skip 元がチェーン入力 x（`start = 0`）: forward の加算だけで、x の勾配は作らないので合流しない。
+    #[test]
+    fn residual_from_chain_input_has_no_gradient_merge() {
+        let specs = [
+            L(D_IN, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(0),
+            N,
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+        run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+        assert_eq!(res_log(&c), vec![(vec![M, D_IN], RM, vec![M, D_IN], RM)]);
+        assert_eq!(count(&c.dw), 2);
+        assert_eq!(count(&c.lhs), 1);
+        assert_eq!(count(&c.mask), 1);
+        let got: Vec<_> = ln_bwd_log(&c).iter().map(|(l, _, _)| *l).collect();
+        assert_eq!(got, vec![RM]);
+    }
+
+    /// 残差が列末尾: 上流勾配は dPred（行優先）で、合流の `a` はその dPred になる。
+    #[test]
+    fn residual_at_chain_end_uses_dpred_as_upstream_gradient() {
+        let specs = [
+            N,
+            L(D_HID, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(1),
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+        run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+        assert_eq!(
+            res_log(&c),
+            vec![
+                (vec![M, D_IN], RM, vec![M, D_IN], RM),
+                (vec![M, D_IN], RM, vec![D_IN, M], TR),
+            ]
+        );
+        let got: Vec<_> = ln_bwd_log(&c).iter().map(|(l, _, _)| *l).collect();
+        assert_eq!(got, vec![RM]);
+        assert_eq!(count(&c.dw), 2);
+    }
+
+    /// 計画段階の拒否は部品の発行前（forward・dW・加算とも 0 回）で、store は使える状態のまま。
+    #[test]
+    fn residual_plan_rejects_invalid_node_lists_before_any_part() {
+        let relu = Activation::Relu;
+        let none = Activation::None;
+        // (構成, 期待する型)。0 = InvalidArgument, 1 = Unsupported, 2 = ShapeMismatch。
+        let cases: Vec<(Vec<NodeSpec>, u8)> = vec![
+            // 先頭ノードが残差。
+            (vec![R(0), L(D_IN, none)], 0),
+            // 空ブロック（start == 自分の位置）。
+            (vec![L(D_IN, relu), R(1), N], 0),
+            // 同じ skip 元の共有・重なり（2 つ目の start が直前の残差の位置以下）。
+            (
+                vec![
+                    L(D_IN, relu),
+                    L(D_IN, none),
+                    R(0),
+                    N,
+                    L(D_IN, relu),
+                    L(D_IN, none),
+                    R(0),
+                    N,
+                ],
+                1,
+            ),
+            // 入れ子（2 つ目の start が直前の残差の位置と同じ）。
+            (
+                vec![
+                    N,
+                    L(D_IN, relu),
+                    L(D_IN, none),
+                    R(1),
+                    N,
+                    L(D_IN, relu),
+                    L(D_IN, none),
+                    R(3),
+                ],
+                1,
+            ),
+            // 2 経路の幅の不一致（skip は x の幅 D_IN・ブロック出力は D_HID）。
+            (vec![L(D_HID, relu), R(0), N], 2),
+            // 直後が Linear（残差出力の勾配が転置格納になる配置）。
+            (vec![L(D_IN, relu), L(D_IN, none), R(0), L(D_IN, none)], 1),
+            // 残差の連続。
+            (vec![L(D_IN, relu), L(D_IN, none), R(0), R(0)], 1),
+        ];
+        for (specs, kind) in cases {
+            let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+            let r = run_nodes(&tape, &mut store, &specs, &cfg(0.0));
+            let ok = match kind {
+                0 => matches!(r, Err(BackendError::InvalidArgument(_))),
+                1 => matches!(r, Err(BackendError::Unsupported(_))),
+                _ => matches!(r, Err(BackendError::ShapeMismatch(_))),
+            };
+            assert!(ok, "{specs:?}: {r:?}");
+            assert_eq!(
+                count(&c.forward) + count(&c.ln_fwd) + count(&c.dw) + count(&c.sgd),
+                0,
+                "{specs:?}"
+            );
+            assert!(res_log(&c).is_empty(), "{specs:?}");
+            assert_eq!(count(&c.res_into), 0, "{specs:?}");
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0, "{specs:?}");
+        }
+    }
+
+    /// 先頭 Embedding を skip 元（入力が ids）にする `start = 0` は部品の発行前に `Unsupported`。
+    #[test]
+    fn residual_from_embedding_input_is_rejected_before_any_part() {
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &[(D_IN, Activation::None)]);
+        let x = emb_ids(&tape, &store, &[0, 1, 1, 5], VOCAB).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [
+            ResidentChainNode::Embedding {
+                weight: &leaves[0],
+                padding_idx: None,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[1],
+                bias: Some(&leaves[2]),
+                act: Activation::None,
+            },
+            ResidentChainNode::Residual { start: 0 },
+        ];
+        let opt = ResidentChainOptimizer::Sgd(cfg(0.0));
+        let mode = ChainMode {
+            optimizer: &opt,
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        let r = store.train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_eq!(count(&c.emb_fwd) + count(&c.forward) + count(&c.dw), 0);
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// forward の加算が `Unsupported`（どの勾配書き込みよりも前）なら store は変わらず poison もしない
+    /// （facade の Tape 経路への全体フォールバック条件のまま）。
+    #[test]
+    fn residual_forward_unsupported_is_a_pre_write_failure() {
+        let specs = [
+            L(D_IN, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(0),
+            N,
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::ResFwdUnsupported, false, &specs);
+        let r = run_nodes(&tape, &mut store, &specs, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_eq!(count(&c.dw) + count(&c.sgd), 0);
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// 書き込み後の合流の `Unsupported` は `KernelLaunchFailed` へ変換され、store は poison される。
+    /// encode 済みのバッファは `train_chain_hold` へ退避される。
+    #[test]
+    fn residual_merge_unsupported_after_write_is_converted_and_poisons() {
+        let specs = [
+            N,
+            L(D_HID, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(1),
+            N,
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::ResMergeUnsupported, false, &specs);
+        let r = run_nodes(&tape, &mut store, &specs, &cfg(0.0));
+        assert!(
+            matches!(r, Err(BackendError::KernelLaunchFailed(_))),
+            "{r:?}"
+        );
+        assert!(store.check_not_poisoned().is_err());
+        assert_eq!(count(&c.sgd), 0);
+        assert!(!store.train_chain_hold.is_empty());
+    }
+
+    /// 残差を含む列は Graph capture を試さない。再利用は forward の加算出力だけで、合流バッファは
+    /// step を跨いで再利用せず毎 step 確保する。鍵の種別は残差が 6・直後が残差の活性化なし Linear が 1。
+    #[test]
+    fn residual_chain_never_tries_capture_and_reuses_only_forward_outputs() {
+        let specs = [
+            N,
+            L(D_HID, Activation::Relu),
+            L(D_IN, Activation::None),
+            R(1),
+            N,
+        ];
+        let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        for _ in 0..2 {
+            run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        }
+        // 1 step 目: forward 確保 1 + 合流確保 1。2 step 目: forward は再利用（`_into`）・合流は確保 1。
+        assert_eq!(res_log(&c).len(), 3);
+        // `_into`: 初回プローブ（forward・合流で 1 回ずつ）+ 2 step 目の forward 再利用 1 回。
+        assert_eq!(count(&c.res_into), 3);
+        assert_eq!(
+            store.train_chain_bufs.as_ref().unwrap().key.2,
+            vec![2u8, 0, 1, 6, 2]
+        );
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        for _ in 0..2 {
+            run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.cap_calls), 0);
+        assert_eq!(count(&c.sgd), 4);
+        assert_eq!(store.step_count, 4);
     }
 }

@@ -205,6 +205,11 @@ mod train_step_chain_embedding_tests_4388;
 #[cfg(test)]
 mod train_step_chain_seq_tests_4491;
 
+// イシュー #4496: 常駐チェーンの残差（skip 接続）ノードと、同一デバイスの独立した参照経路（Tape 側の演算だけ）の
+// bit 一致（CPU。CUDA・Metal・ROCm は残差加算部品が未実装のためテストなし）。
+#[cfg(test)]
+mod train_step_chain_residual_tests_4496;
+
 // イシュー #4380: 常駐チェーンの Conv2d forward と Tape 参照の bit 一致（CPU）・E1 が Conv2d を拒否したままであること。
 #[cfg(test)]
 mod resident_conv_forward_tests_4380;

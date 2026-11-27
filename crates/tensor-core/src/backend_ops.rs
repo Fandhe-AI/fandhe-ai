@@ -5020,6 +5020,54 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐学習チェーンの残差（skip 接続）加算 `out = a + b`（イシュー #4496。`autodiff::DeviceParamStore` の
+    /// ノード列内部入口が `ResidentChainNode::Residual` の forward と、skip 元での勾配の合流の両方で呼ぶ。
+    /// 合流は同形状の加算の VJP の 2 寄与を足すだけで、`Op::Add` の bias 縮約〈`reduce_bias_grad`〉とは別物）。
+    ///
+    /// # 契約
+    /// - `a`・`b` は論理形が同じ `[m, n]` の rank 2。`Transposed` の operand は格納 `[n, m]` を転置して読む
+    ///   （合流で skip 元の d_input が Linear の転置格納 `t` のまま来るため）。戻り値は行優先 `[m, n]` の
+    ///   新規バッファで、要素ごとに `a + b` を **1 回だけ**計算する（FMA 縮約なし。式を写し直さず、同じ
+    ///   バックエンドの `BackendOps::add`＝Tape の `Var::add`／勾配合流 `accumulate` と bit 一致する。
+    ///   NaN はクラス一致。REQ-2）。
+    /// - **境界検査（REQ-8・OWASP A03）**: rank・論理形の一致・デバイス・ハンドル型は書き込み前に検査し、
+    ///   違反は型付きエラー。`Err` のとき出力は作らない。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU だけが実装する（CUDA・Metal・
+    /// ROCm は未実装。デバイス入出力の起動経路に `unsafe` が要るため。`docs/compat-gpu-fit-entry-decision.md`
+    /// §14・§17）。**forward を実装するバックエンドは合流にも同じ部品が要る**（呼び出し側は forward 用と
+    /// 合流用で能力のラッチを分けるため、片方だけ実装すると書き込み後に `Unsupported` が出うる）。
+    fn residual_add_device_tracked(
+        &self,
+        _a: DeviceBufferView<'_>,
+        _a_layout: DeviceMatrixLayout,
+        _b: DeviceBufferView<'_>,
+        _b_layout: DeviceMatrixLayout,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "residual_add_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::residual_add_device_tracked`] を既存の出力 `out`（行優先 `[m, n]`）へ書き込む版（`out` の
+    /// 既存内容は読まず全要素を上書きする。`Err` のとき `out` は不変）。既定は `Unsupported`。
+    #[allow(clippy::too_many_arguments)]
+    fn residual_add_device_into_tracked(
+        &self,
+        _a: DeviceBufferView<'_>,
+        _a_layout: DeviceMatrixLayout,
+        _b: DeviceBufferView<'_>,
+        _b_layout: DeviceMatrixLayout,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "residual_add_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 常駐学習チェーンの Embedding backward（イシュー #4388）。重み勾配を `grad` の
     /// `[target.offset, target.offset + V*D)` へ**上書き**する（勾配バッファは step を跨いで再利用される
     /// ので加算しない）。
@@ -7838,6 +7886,26 @@ mod tests {
                 &mut grad,
                 &token
             ),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #4496: 残差加算の常駐部品 2 フックの既定は `Unsupported`（token 不触）。
+    #[test]
+    fn residual_add_chain_parts_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let mut out = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        let l = DeviceMatrixLayout::RowMajor;
+        assert!(matches!(
+            ops.residual_add_device_tracked(v, l, v, l, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.residual_add_device_into_tracked(v, l, v, l, &mut out, &token),
             Err(BackendError::Unsupported(_))
         ));
         assert!(!token.is_set());
