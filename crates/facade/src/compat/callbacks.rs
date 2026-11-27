@@ -444,6 +444,13 @@ impl EarlyStopping {
         epoch_local: usize,
         snapshot: impl FnOnce() -> Result<HashMap<String, Tensor<f32>>, E>,
     ) -> Result<bool, E> {
+        #[cfg(test)]
+        record_observed(
+            ObservedKind::EarlyStopping,
+            self.monitor,
+            self as *const Self as usize,
+            value,
+        );
         let best_so_far = self.best.unwrap_or(self.mode.initial_best());
         if self.mode.is_improvement(value, best_so_far, self.min_delta) {
             let state = if self.restore_best_weights {
@@ -628,13 +635,12 @@ impl ModelCheckpoint {
         snapshot: impl FnOnce() -> Result<HashMap<String, Tensor<f32>>, E>,
     ) -> Result<(), CheckpointObserveError<E>> {
         #[cfg(test)]
-        if matches!(self.monitor, Monitor::ValMetric(_)) {
-            VAL_METRIC_OBSERVED.with(|l| {
-                if let Some(v) = l.borrow_mut().as_mut() {
-                    v.push(value);
-                }
-            });
-        }
+        record_observed(
+            ObservedKind::ModelCheckpoint,
+            self.monitor,
+            self as *const Self as usize,
+            value,
+        );
         let best_so_far = self.best.unwrap_or(self.mode.initial_best());
         let improved = self.mode.is_improvement(value, best_so_far, 0.0);
         let mut result = Ok(());
@@ -666,15 +672,52 @@ impl ModelCheckpoint {
     }
 }
 
+/// [`CALLBACK_OBSERVED`] の記録元の callback 種別（`cfg(test)` のみ）。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::compat) enum ObservedKind {
+    EarlyStopping,
+    ModelCheckpoint,
+}
+
+/// [`CALLBACK_OBSERVED`] の 1 要素（`try_observe` 1 回分。`cfg(test)` のみ）。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::compat) struct ObservedValue {
+    pub(in crate::compat) kind: ObservedKind,
+    /// その callback の監視指標（Loss・ValLoss・ValMetric のどれを見ているか）。
+    pub(in crate::compat) monitor: Monitor,
+    /// callback インスタンスの識別子（`try_observe` の `self` のアドレス。fit のあいだ callback 列は
+    /// 動かないため、テストが `&cbs[i]` の中身のアドレスと突き合わせて同じ種別の複数インスタンスを区別する）。
+    pub(in crate::compat) instance: usize,
+    /// `try_observe` が判定に実際に受け取った値。
+    pub(in crate::compat) value: f32,
+}
+
 #[cfg(test)]
 thread_local! {
-    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: `Monitor::ValMetric` を監視する
-    /// `ModelCheckpoint` の [`ModelCheckpoint::try_observe`] が**判定に実際に受け取った値**を、`Some` の
-    /// あいだ呼び出し順に記録する。CPU の `fit` と `fit_on` は同じ `observe`／`try_observe` を通るため、
-    /// 1 か所で両方を観測できる（`History` を読み直す Lambda では判定に渡る値の取り違えを検出できない。
-    /// PR #4473 レビュー）。`None` のときは何もしない。
-    pub(in crate::compat) static VAL_METRIC_OBSERVED: std::cell::RefCell<Option<Vec<f32>>> =
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: `EarlyStopping`・`ModelCheckpoint` の
+    /// `try_observe` が**判定に実際に受け取った値**を、すべての [`Monitor`] について `Some` のあいだ呼び出し順に
+    /// 記録する。CPU の `fit` と `fit_on` は同じ `observe`／`try_observe` を通るため、1 か所で両方を観測できる
+    /// （`History` を読み直す Lambda では判定に渡る値の取り違えを検出できない。PR #4473 レビュー）。
+    /// `None` のときは何もしない。
+    pub(in crate::compat) static CALLBACK_OBSERVED: std::cell::RefCell<Option<Vec<ObservedValue>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// [`CALLBACK_OBSERVED`] が `Some` のとき、`try_observe` に渡った値を末尾へ追加する。
+#[cfg(test)]
+fn record_observed(kind: ObservedKind, monitor: Monitor, instance: usize, value: f32) {
+    CALLBACK_OBSERVED.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            v.push(ObservedValue {
+                kind,
+                monitor,
+                instance,
+                value,
+            });
+        }
+    });
 }
 
 /// [`ModelCheckpoint::try_observe`] の失敗種別（イシュー #4377）。`Snapshot` は重みの取得失敗
