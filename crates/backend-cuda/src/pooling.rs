@@ -29,17 +29,21 @@
 //!
 //! [`pool2d_out_shape`]: fandhe_ai_tensor_core::pool2d_out_shape
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
+    PushKernelArg,
+};
 
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
+use crate::gather_scatter::{CudaGatherScatter, ScatterDeviceShape, validate_scatter_dims};
 use crate::kernels_pooling::{self, POOLING_BLOCK_DIM};
-use crate::memory::readback;
+use crate::memory::{CudaArg, CudaArgMut, readback};
 use crate::nvrtc::compile_ptx;
-use fandhe_ai_tensor_core::ShapeError;
+use fandhe_ai_tensor_core::{ScatterReduce, ShapeError};
 
 /// 索引の表現可能範囲検査（`H·W <= i32::MAX`。`BackendOps::
 /// max_pool2d` の索引は `Tensor<i32>` のため。イシュー #2297）。
@@ -296,6 +300,209 @@ impl LaunchShape {
 /// （3 要素タプルの意味は関数 doc を参照）。
 type MaxPool2dOutput = (Vec<f32>, Vec<i32>, [usize; 4]);
 
+/// MaxPool2d の窓パラメータ `(kernel, stride, padding, dilation)`（各 `[h, w]`）。
+pub(crate) type PoolWindow = ([usize; 2], [usize; 2], [usize; 2], [usize; 2]);
+
+/// MaxPool2d カーネルへ渡す寸法・窓引数を `i32` 範囲検査済みで保持する（`LaunchShape` +
+/// `[kh, kw, sh, sw, ph, pw, dh, dw]`）。ホスト経路・常駐経路の両方が起動前に必ず通す。
+struct MaxPoolArgs {
+    shape: LaunchShape,
+    params: [i32; 8],
+}
+
+impl MaxPoolArgs {
+    /// `validate_and_shape`・`validate_index_domain`・各 `i32` 検査を行い、出力 shape も返す。
+    fn new(
+        in_shape: [usize; 4],
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+    ) -> Result<(Self, [usize; 4]), CudaError> {
+        let out_shape = validate_and_shape(in_shape, kernel, stride, padding, dilation)?;
+        validate_index_domain(in_shape[2], in_shape[3])?;
+        let shape = LaunchShape::derive(in_shape, out_shape)?;
+        let params = [
+            validate_i32_bound(kernel[0], "kh")?,
+            validate_i32_bound(kernel[1], "kw")?,
+            validate_i32_bound(stride[0], "sh")?,
+            validate_i32_bound(stride[1], "sw")?,
+            validate_i32_bound(padding[0], "ph")?,
+            validate_i32_bound(padding[1], "pw")?,
+            validate_i32_bound(dilation[0], "dh")?,
+            validate_i32_bound(dilation[1], "dw")?,
+        ];
+        Ok((Self { shape, params }, out_shape))
+    }
+}
+
+/// 退避した scratch を「同期点の後にだけ」解放するためのキュー（承認条件 5(g)。純粋な
+/// 状態機械で GPU なしにテストできる）。`release_if(true)` は、退避時に積んだ全ての
+/// 起動が完了したと確認できたときだけ呼ぶ。
+struct RetireQueue<T> {
+    items: Vec<T>,
+}
+
+impl<T> RetireQueue<T> {
+    fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    fn retire(&mut self, item: T) {
+        self.items.push(item);
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn release_if(&mut self, completed: bool) {
+        if completed {
+            self.items.clear();
+        }
+    }
+}
+
+/// 退避対象（形状配列は内部の `CudaSlice<i32>` ごと退避する）。
+enum Retired {
+    F32(#[allow(dead_code)] CudaSlice<f32>),
+    I32(#[allow(dead_code)] CudaSlice<i32>),
+    Shape(#[allow(dead_code)] ScatterDeviceShape),
+}
+
+/// 形状配列キャッシュの上限（形状の異なる Pool 層が交互に来ても作り直さない。溢れたら最古を退避）。
+const SHAPE_CACHE_CAPACITY: usize = 16;
+
+/// 常駐 MaxPool2d の scratch（イシュー #4504。承認条件 5(g)）。
+///
+/// すべて grow-only で offset 0 から使う。拡張で外した旧領域・追い出した形状配列は
+/// [`RetireQueue`] へ退避し、退避直後に記録した fence（`CudaEvent`）が完了したとき
+/// だけ解放する（旧領域を読む起動が積まれている間に解放しない）。fence を記録できない
+/// ときは `synchronize` に成功した場合だけ解放し、同期も失敗なら保持し続ける。
+struct PoolDeviceWorkspace {
+    idx: Option<CudaSlice<i32>>,
+    val: Option<CudaSlice<f32>>,
+    zeros: Option<CudaSlice<f32>>,
+    /// キー `(N·C, H·W, Hout·Wout)`。先頭が最古。
+    shapes: Vec<((usize, usize, usize), ScatterDeviceShape)>,
+    retired: RetireQueue<Retired>,
+    fence: Option<CudaEvent>,
+    /// 今回の呼び出しで新たに退避したか（fence の再記録が要る）。
+    retired_this_call: bool,
+}
+
+impl Default for PoolDeviceWorkspace {
+    fn default() -> Self {
+        Self {
+            idx: None,
+            val: None,
+            zeros: None,
+            shapes: Vec::new(),
+            retired: RetireQueue::new(),
+            fence: None,
+            retired_this_call: false,
+        }
+    }
+}
+
+fn ws_missing(what: &str) -> CudaError {
+    CudaError::ContextCacheUnavailable {
+        detail: format!("max_pool2d workspace buffer missing after ensure: {what}"),
+    }
+}
+
+impl PoolDeviceWorkspace {
+    /// 呼び出しの冒頭: 前回までに退避した領域が、fence の完了（または同期の成功）を確認できれば解放する。
+    fn begin_call(&mut self, stream: &Arc<CudaStream>) {
+        self.retired_this_call = false;
+        if self.retired.len() == 0 {
+            self.fence = None;
+            return;
+        }
+        let completed = match self.fence.as_ref() {
+            Some(f) => f.is_complete(),
+            // fence を記録できなかった退避分は、同期に成功したときだけ解放する。
+            None => stream.synchronize().is_ok(),
+        };
+        self.retired.release_if(completed);
+        if completed {
+            self.fence = None;
+        }
+    }
+
+    /// 今回の呼び出しで退避した領域があれば、起動を積む前に fence を記録する。
+    fn finish_retire(&mut self, stream: &Arc<CudaStream>) {
+        if !self.retired_this_call || self.retired.len() == 0 {
+            return;
+        }
+        match stream.record_event(None) {
+            Ok(ev) => self.fence = Some(ev),
+            Err(_) => {
+                // fence を記録できない: 同期に成功したときだけ解放する。失敗なら保持する。
+                self.fence = None;
+                let ok = stream.synchronize().is_ok();
+                self.retired.release_if(ok);
+            }
+        }
+    }
+
+    fn ensure_idx(&mut self, stream: &Arc<CudaStream>, n: usize) -> Result<(), CudaError> {
+        if self.idx.as_ref().is_some_and(|b| b.len() >= n) {
+            return Ok(());
+        }
+        let fresh = stream.alloc_zeros::<i32>(n)?;
+        if let Some(old) = self.idx.replace(fresh) {
+            self.retired.retire(Retired::I32(old));
+            self.retired_this_call = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_val(&mut self, stream: &Arc<CudaStream>, n: usize) -> Result<(), CudaError> {
+        if self.val.as_ref().is_some_and(|b| b.len() >= n) {
+            return Ok(());
+        }
+        let fresh = stream.alloc_zeros::<f32>(n)?;
+        if let Some(old) = self.val.replace(fresh) {
+            self.retired.retire(Retired::F32(old));
+            self.retired_this_call = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_zeros(&mut self, stream: &Arc<CudaStream>, n: usize) -> Result<(), CudaError> {
+        if self.zeros.as_ref().is_some_and(|b| b.len() >= n) {
+            return Ok(());
+        }
+        let fresh = stream.alloc_zeros::<f32>(n)?;
+        if let Some(old) = self.zeros.replace(fresh) {
+            self.retired.retire(Retired::F32(old));
+            self.retired_this_call = true;
+        }
+        Ok(())
+    }
+
+    /// `key` の形状配列を返す（キャッシュミス時だけ H2D 1 回）。戻り値は `shapes` の添字。
+    fn ensure_shape(
+        &mut self,
+        gs: &CudaGatherScatter,
+        key: (usize, usize, usize),
+        in_shape: &[usize],
+        index_shape: &[usize],
+    ) -> Result<usize, CudaError> {
+        if let Some(pos) = self.shapes.iter().position(|(k, _)| *k == key) {
+            return Ok(pos);
+        }
+        let shape = gs.upload_scatter_shape(in_shape, index_shape)?;
+        if self.shapes.len() >= SHAPE_CACHE_CAPACITY {
+            let (_, oldest) = self.shapes.remove(0);
+            self.retired.retire(Retired::Shape(oldest));
+            self.retired_this_call = true;
+        }
+        self.shapes.push((key, shape));
+        Ok(self.shapes.len() - 1)
+    }
+}
 /// `max_pool2d_f32`／`avg_pool2d_f32`／`adaptive_avg_pool2d_f32`
 /// カーネルのコンパイル済みハンドルを保持する。
 pub struct CudaPooling {
@@ -307,6 +514,8 @@ pub struct CudaPooling {
     max_pool2d_f32: CudaFunction,
     avg_pool2d_f32: CudaFunction,
     adaptive_avg_pool2d_f32: CudaFunction,
+    /// 常駐チェーン（MaxPool2d forward／backward）の scratch（イシュー #4504）。
+    ws: Mutex<PoolDeviceWorkspace>,
 }
 
 impl CudaPooling {
@@ -335,6 +544,7 @@ impl CudaPooling {
             max_pool2d_f32,
             avg_pool2d_f32,
             adaptive_avg_pool2d_f32,
+            ws: Mutex::new(PoolDeviceWorkspace::default()),
         })
     }
 
@@ -383,62 +593,241 @@ impl CudaPooling {
             });
         }
 
-        let shape = LaunchShape::derive(in_shape, out_shape)?;
-        let kh = validate_i32_bound(kernel[0], "kh")?;
-        let kw = validate_i32_bound(kernel[1], "kw")?;
-        let sh = validate_i32_bound(stride[0], "sh")?;
-        let sw = validate_i32_bound(stride[1], "sw")?;
-        let ph = validate_i32_bound(padding[0], "ph")?;
-        let pw = validate_i32_bound(padding[1], "pw")?;
-        let dh = validate_i32_bound(dilation[0], "dh")?;
-        let dw = validate_i32_bound(dilation[1], "dw")?;
-        let numel_i = validate_i32_bound(numel_out, "numel_out")?;
-
+        // 引数検査は `launch_max_pool2d_f32_into` が（ホスト経路・常駐経路共通で）再実行する。
         self.with_driver_call(|| {
             let in_dev = self.stream.clone_htod(input)?;
             let mut out_dev = self.stream.alloc_zeros::<f32>(numel_out)?;
             let mut idx_dev = self.stream.alloc_zeros::<i32>(numel_out)?;
-
-            let cfg = LaunchConfig {
-                grid_dim: ((numel_out as u32).div_ceil(POOLING_BLOCK_DIM), 1, 1),
-                block_dim: (POOLING_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `in_dev` は `numel_in` 要素の H2D 済みバッファ
-            // （直上の長さ検証でホストスライスと一致することを確認
-            // 済み）。`out_dev`／`idx_dev` はいずれも `numel_out` 要素
-            // 確保済みでカーネルは `idx < numel`（REQ-8）を維持した
-            // まま各出力要素を 1 回だけ書く。`in` への読み出し添字は
-            // カーネル内で `0 <= h < h_in`・`0 <= w < w_in` を検査
-            // してから計算するため範囲外読み出しはない
-            // （`kernels_pooling.rs::MAX_POOL2D_F32` 参照）。
-            unsafe {
-                self.stream
-                    .launch_builder(&self.max_pool2d_f32)
-                    .arg(&in_dev)
-                    .arg(&mut out_dev)
-                    .arg(&mut idx_dev)
-                    .arg(&shape.n_batch)
-                    .arg(&shape.c)
-                    .arg(&shape.h_in)
-                    .arg(&shape.w_in)
-                    .arg(&shape.h_out)
-                    .arg(&shape.w_out)
-                    .arg(&kh)
-                    .arg(&kw)
-                    .arg(&sh)
-                    .arg(&sw)
-                    .arg(&ph)
-                    .arg(&pw)
-                    .arg(&dh)
-                    .arg(&dw)
-                    .arg(&numel_i)
-                    .launch(cfg)?;
-            }
+            self.launch_max_pool2d_f32_into(
+                &CudaArg::Slice(&in_dev),
+                &mut CudaArgMut::SliceMut(&mut out_dev),
+                &mut idx_dev.as_view_mut(),
+                in_shape,
+                (kernel, stride, padding, dilation),
+            )?;
             let values = readback::<f32, _>(&self.stream, &out_dev)?;
             let indices = readback::<i32, _>(&self.stream, &idx_dev)?;
             Ok((values, indices, out_shape))
         })
+    }
+
+    /// MaxPool2d のカーネル起動だけを行う（H2D・D2H・同期なし。イシュー #4504。承認済み移設
+    /// CU-9: `run_max_pool2d_f32` の unsafe ブロックを本関数へ移しただけで、到達カーネル
+    /// `max_pool2d_f32`・引数列は不変）。host 経路（`run_max_pool2d_f32`）と常駐経路
+    /// （[`Self::launch_max_pool2d_forward`]／[`Self::launch_max_pool2d_backward`]）が共有する。
+    ///
+    /// 呼び出し側は `CudaFunction`・起動 config を渡せない。起動前に `validate_and_shape`・
+    /// `validate_index_domain` を再実行し、`input.len() == numel_in`・`out.len() == idx_out.len()
+    /// == numel_out` を等値で検査する（承認条件 4）。出力が空（N=0／C=0）なら何も起動せず Ok。
+    /// `input` と `out` は別バッファでなければならない（カーネルの `__restrict__`）。
+    pub(crate) fn launch_max_pool2d_f32_into(
+        &self,
+        input: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        idx_out: &mut CudaViewMut<'_, i32>,
+        in_shape: [usize; 4],
+        (kernel, stride, padding, dilation): PoolWindow,
+    ) -> Result<(), CudaError> {
+        let (args, out_shape) = MaxPoolArgs::new(in_shape, kernel, stride, padding, dilation)?;
+        let numel_out = checked_numel(&out_shape)?;
+        if numel_out == 0 {
+            return Ok(());
+        }
+        let numel_in = checked_numel(&in_shape)?;
+        if input.len() != numel_in || out.len() != numel_out || idx_out.len() != numel_out {
+            return Err(CudaError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d: buffer lengths (input={}, out={}, idx={}) do not match \
+                     (in numel={numel_in}, out numel={numel_out})",
+                    input.len(),
+                    out.len(),
+                    idx_out.len()
+                ),
+            });
+        }
+        let cfg = LaunchConfig {
+            grid_dim: ((numel_out as u32).div_ceil(POOLING_BLOCK_DIM), 1, 1),
+            block_dim: (POOLING_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let shape = &args.shape;
+        let [kh, kw, sh, sw, ph, pw, dh, dw] = args.params;
+        let numel_i = validate_i32_bound(numel_out, "numel_out")?;
+        // SAFETY: 承認済み移設 CU-9（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // `input` は `numel_in` 要素、`out`／`idx_out` は `numel_out` 要素であることを上で等値検査済み。
+        // カーネルは `idx < numel`（REQ-8）を維持したまま各出力要素を 1 回だけ書き、`in` への読み出し
+        // 添字はカーネル内で `0 <= h < h_in`・`0 <= w < w_in` を検査してから計算する
+        // （`kernels_pooling.rs::MAX_POOL2D_F32`）。寸法・窓の引数は `MaxPoolArgs::new` が
+        // `i32` 範囲検査済み。呼び出し側は関数・起動 config を差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(&self.max_pool2d_f32);
+            input.push(&mut builder);
+            out.push(&mut builder);
+            builder
+                .arg(idx_out)
+                .arg(&shape.n_batch)
+                .arg(&shape.c)
+                .arg(&shape.h_in)
+                .arg(&shape.w_in)
+                .arg(&shape.h_out)
+                .arg(&shape.w_out)
+                .arg(&kh)
+                .arg(&kw)
+                .arg(&sh)
+                .arg(&sw)
+                .arg(&ph)
+                .arg(&pw)
+                .arg(&dh)
+                .arg(&dw)
+                .arg(&numel_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// 常駐チェーンの MaxPool2d forward（イシュー #4504）。CU-9 を、捨てる索引 scratch
+    /// と出力 `out` で起動するだけ（H2D・D2H・同期なし）。CUDA Graph capture 中は拒否する。
+    pub(crate) fn launch_max_pool2d_forward(
+        &self,
+        input: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        in_shape: [usize; 4],
+        params: PoolWindow,
+    ) -> Result<(), CudaError> {
+        let (kernel, stride, padding, dilation) = params;
+        let (_, out_shape) = MaxPoolArgs::new(in_shape, kernel, stride, padding, dilation)?;
+        let numel_out = checked_numel(&out_shape)?;
+        if numel_out == 0 {
+            return Ok(());
+        }
+        self.reject_during_capture()?;
+        let mut guard = self.lock_ws()?;
+        let ws = &mut *guard;
+        ws.begin_call(&self.stream);
+        ws.ensure_idx(&self.stream, numel_out)?;
+        ws.finish_retire(&self.stream);
+        let Some(idx) = ws.idx.as_mut() else {
+            return Err(ws_missing("idx"));
+        };
+        let mut idx_view = idx.slice_mut(0..numel_out);
+        self.launch_max_pool2d_f32_into(input, out, &mut idx_view, in_shape, params)
+    }
+
+    /// 常駐チェーンの MaxPool2d backward（イシュー #4504）。入力 `input` から勝者の索引を
+    /// 再計算し（CU-9。値と索引は scratch へ。値は捨てる）、ゼロ領域へ `g` を scatter-add
+    /// して dX を作る（CU-7。`input` = ゼロ scratch、`out` = `dx`）。Tape の VJP
+    /// （`[N·C, H·W]` 上の `scatter(Add)`）と同じカーネル・同じ index 順を使うため
+    /// 同一デバイスで bit 一致する。H2D・D2H・同期なし（形状配列がキャッシュミスの
+    /// ときだけ小さな H2D が 1 回）。
+    ///
+    /// 検査・確保（両段の検証、scratch の確保・拡張、形状配列の用意）はすべて最初の起動より前に済ませる。
+    /// scratch を保持するロックは起動を積み終えるまで保持する（idx の書き込みと読み出しの間に他スレッドの
+    /// 書き込みが割り込まないようにするため。同一ストリームの FIFO が前提）。
+    pub(crate) fn launch_max_pool2d_backward(
+        &self,
+        gs: &CudaGatherScatter,
+        (input, g): (&CudaArg<'_>, &CudaArg<'_>),
+        dx: &mut CudaArgMut<'_>,
+        in_shape: [usize; 4],
+        params: PoolWindow,
+    ) -> Result<(), CudaError> {
+        let (kernel, stride, padding, dilation) = params;
+        let (_, out_shape) = MaxPoolArgs::new(in_shape, kernel, stride, padding, dilation)?;
+        let numel_out = checked_numel(&out_shape)?;
+        let numel_in = checked_numel(&in_shape)?;
+        if numel_out == 0 {
+            return Ok(());
+        }
+        if input.len() != numel_in || g.len() != numel_out || dx.len() != numel_in {
+            return Err(CudaError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d backward: buffer lengths (input={}, g={}, dx={}) do not match \
+                     (in numel={numel_in}, out numel={numel_out})",
+                    input.len(),
+                    g.len(),
+                    dx.len()
+                ),
+            });
+        }
+        // CU-7 側の形状（`[N·C, H·W]` ← `[N·C, Hout·Wout]`、dim = 1）を最初の起動より前に検査する。
+        // 各積は `numel_in`／`numel_out` の部分積で、上の `checked_numel` が overflow を除外済み。
+        let nc = in_shape[0] * in_shape[1];
+        let hw = in_shape[2] * in_shape[3];
+        let how = out_shape[2] * out_shape[3];
+        let scatter_in = [nc, hw];
+        let scatter_index = [nc, how];
+        validate_scatter_dims(&scatter_in, &scatter_index, 1).map_err(|e| match e {
+            CudaError::InvalidGatherScatterShape { detail } => {
+                CudaError::InvalidPoolingShape { detail }
+            }
+            other => other,
+        })?;
+        validate_i32_bound(numel_in, "numel_in")?;
+        self.reject_during_capture()?;
+
+        let mut guard = self.lock_ws()?;
+        let ws = &mut *guard;
+        ws.begin_call(&self.stream);
+        ws.ensure_idx(&self.stream, numel_out)?;
+        ws.ensure_val(&self.stream, numel_out)?;
+        ws.ensure_zeros(&self.stream, numel_in)?;
+        let shape_pos = ws.ensure_shape(gs, (nc, hw, how), &scatter_in, &scatter_index)?;
+        ws.finish_retire(&self.stream);
+
+        let PoolDeviceWorkspace {
+            idx,
+            val,
+            zeros,
+            shapes,
+            ..
+        } = ws;
+        let (Some(idx), Some(val), Some(zeros)) = (idx.as_mut(), val.as_mut(), zeros.as_mut())
+        else {
+            return Err(ws_missing("idx/val/zeros"));
+        };
+        {
+            let mut val_arg = CudaArgMut::View(val.slice_mut(0..numel_out));
+            let mut idx_view = idx.slice_mut(0..numel_out);
+            self.launch_max_pool2d_f32_into(input, &mut val_arg, &mut idx_view, in_shape, params)?;
+        }
+        {
+            // 毎回使う範囲を memset（H2D ではない）。scatter の `input` は読み取り専用で、
+            // どのカーネルもこの領域へ書かないが、縦深防御として毎回ゼロにする。
+            let mut z = zeros.slice_mut(0..numel_in);
+            self.stream.memset_zeros(&mut z)?;
+        }
+        let zero_arg = CudaArg::View(zeros.slice(0..numel_in));
+        let idx_view: CudaView<'_, i32> = idx.slice(0..numel_out);
+        let shape = &shapes[shape_pos].1;
+        gs.launch_scatter_f32_into(
+            &zero_arg,
+            &idx_view,
+            g,
+            dx,
+            shape,
+            (&scatter_in, &scatter_index),
+            1,
+            ScatterReduce::Add,
+        )
+    }
+
+    fn reject_during_capture(&self) -> Result<(), CudaError> {
+        if context_cache::is_capturing_on_current_thread(self.ordinal) {
+            return Err(CudaError::CaptureExclusionRejected {
+                detail: "max_pool2d resident launch is not supported during CUDA Graph capture \
+                         (scratch workspace and shape upload must not be baked into a graph)"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn lock_ws(&self) -> Result<std::sync::MutexGuard<'_, PoolDeviceWorkspace>, CudaError> {
+        self.ws
+            .lock()
+            .map_err(|_| CudaError::ContextCacheUnavailable {
+                detail: "CudaPooling workspace mutex poisoned".to_string(),
+            })
     }
 
     /// AvgPool2d（設計 doc §7。`dilation` は常に `[1, 1]`）。
@@ -586,6 +975,31 @@ impl CudaPooling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 退避した scratch は、完了を確認できたときだけ解放する（承認条件 5(g)）。
+    #[test]
+    fn retire_queue_releases_only_when_completed() {
+        let mut q = RetireQueue::new();
+        q.retire(1u32);
+        q.retire(2u32);
+        q.release_if(false);
+        assert_eq!(q.len(), 2, "未完了なら保持し続ける");
+        q.release_if(true);
+        assert_eq!(q.len(), 0);
+    }
+
+    /// `MaxPoolArgs::new` は検査をすべて通してから出力 shape を返す（起動前検査の共有点）。
+    #[test]
+    fn max_pool_args_validates_shapes_and_limits() {
+        let ok = MaxPoolArgs::new([2, 3, 8, 8], [2, 2], [2, 2], [0, 0], [1, 1]);
+        assert_eq!(ok.expect("valid").1, [2, 3, 4, 4]);
+        assert!(MaxPoolArgs::new([1, 1, 4, 4], [0, 2], [1, 1], [0, 0], [1, 1]).is_err());
+        // H·W が i32 を超える索引値域は PoolingSizeLimitExceeded。
+        let err = MaxPoolArgs::new([1, 1, 1 << 16, 1 << 16], [2, 2], [2, 2], [0, 0], [1, 1])
+            .err()
+            .expect("index domain");
+        assert!(matches!(err, CudaError::PoolingSizeLimitExceeded { .. }));
+    }
 
     #[test]
     fn validate_i32_bound_rejects_exceeding_i32_max() {

@@ -42,14 +42,14 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, CudaView, LaunchConfig, PushKernelArg};
 use fandhe_ai_tensor_core::ScatterReduce;
 
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::kernels_gather_scatter::{self, GATHER_SCATTER_BLOCK_DIM};
-use crate::memory::readback;
+use crate::memory::{CudaArg, CudaArgMut, readback};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
 
@@ -110,6 +110,58 @@ pub(crate) fn row_major_strides_i32(shape: &[usize]) -> Result<Vec<i32>, CudaErr
         .iter()
         .map(|&s| validate_i32_bound(s, "stride"))
         .collect()
+}
+
+/// scatter カーネルが読む形状配列（`out_shape`・`index_shape`・`index_strides`）を、
+/// ホスト値とアップロード済みデバイス配列の**対**として所有する型（イシュー #4504。
+/// `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` CU-7 の承認条件 4）。
+///
+/// カーネルは shape・stride の値を信頼して添字を作るため、デバイス配列の中身とホスト値が
+/// 常に一致することを型の不変条件にする。構築は [`CudaGatherScatter::upload_scatter_shape`]
+/// だけで、フィールドは private。常駐経路（`pooling.rs` の MaxPool2d backward）は形状ごとに
+/// 本値をキャッシュして再利用し、2 回目以降の起動で H2D を発生させない。
+pub(crate) struct ScatterDeviceShape {
+    out_shape: Vec<i32>,
+    index_shape: Vec<i32>,
+    index_strides: Vec<i32>,
+    /// `[out_shape | index_shape | index_strides]`（各 `rank` 要素）を連結した 1 本の配列
+    /// （H2D 1 回）。起動時に 3 つの部分ビューへ切り分ける。
+    dev: CudaSlice<i32>,
+}
+
+/// scatter の `in_shape`／`index_shape`／`dim` の整合を検査する純関数（host 経路・常駐経路で共有。
+/// `scatter_out_shape` と同じ条件: rank 一致・`dim < rank`・非 `dim` 軸で `index_shape[a] <= in_shape[a]`）。
+/// 以前は `debug_assert` のみだった契約を実検査にする（承認条件 4）。
+pub(crate) fn validate_scatter_dims(
+    in_shape: &[usize],
+    index_shape: &[usize],
+    dim: usize,
+) -> Result<(), CudaError> {
+    let rank = in_shape.len();
+    if index_shape.len() != rank {
+        return Err(CudaError::InvalidGatherScatterShape {
+            detail: format!(
+                "scatter: index_shape rank {} does not match in_shape rank {rank}",
+                index_shape.len()
+            ),
+        });
+    }
+    if dim >= rank {
+        return Err(CudaError::InvalidGatherScatterShape {
+            detail: format!("scatter: dim {dim} out of range for rank {rank}"),
+        });
+    }
+    for a in 0..rank {
+        if a != dim && index_shape[a] > in_shape[a] {
+            return Err(CudaError::InvalidGatherScatterShape {
+                detail: format!(
+                    "scatter: index_shape[{a}]={} exceeds in_shape[{a}]={}",
+                    index_shape[a], in_shape[a]
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// gather／scatter 3 カーネルのコンパイル済みハンドルを保持する。
@@ -344,69 +396,181 @@ impl CudaGatherScatter {
             return Ok(input.to_vec());
         }
 
-        let out_shape_i32 = shape_to_i32(in_shape)?;
-        let index_shape_i32 = shape_to_i32(index_shape)?;
-        let index_strides_i32 = row_major_strides_i32(index_shape)?;
-        let rank_i = validate_i32_bound(rank, "rank")?;
-        let dim_i = validate_i32_bound(dim, "dim")?;
-        let numel_i = validate_i32_bound(numel_out, "numel_out")?;
-
-        // `ScatterReduce` は `#[non_exhaustive]`。未知 variant は
-        // `Overwrite` へ安全側フォールバックする（`backend-cpu::
-        // gather_scatter::scatter` と同じ割り切り方針。`debug_assert!`
-        // で契約違反〈到達しないはず〉を明示する）。
-        let func = match reduce {
-            ScatterReduce::Add => &self.scatter_add_f32,
-            reduce => {
-                debug_assert!(
-                    matches!(reduce, ScatterReduce::Overwrite),
-                    "run_scatter_f32: unknown ScatterReduce variant fell back to Overwrite \
-                     (contract violation)"
-                );
-                &self.scatter_overwrite_f32
-            }
-        };
+        validate_scatter_dims(in_shape, index_shape, dim)?;
 
         self.with_driver_call(|| {
             let input_dev = self.stream.clone_htod(input)?;
             let index_dev = self.stream.clone_htod(index)?;
             let src_dev = self.stream.clone_htod(src)?;
-            let out_shape_dev = self.stream.clone_htod(&out_shape_i32)?;
-            let index_shape_dev = self.stream.clone_htod(&index_shape_i32)?;
-            let index_strides_dev = self.stream.clone_htod(&index_strides_i32)?;
+            let shape_dev = self.upload_scatter_shape(in_shape, index_shape)?;
             let mut out_dev = self.allocator.alloc_uninit_f32(numel_out)?;
-
-            let cfg = LaunchConfig {
-                grid_dim: ((numel_out as u32).div_ceil(GATHER_SCATTER_BLOCK_DIM), 1, 1),
-                block_dim: (GATHER_SCATTER_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `input_dev` は `numel_out` 要素、`index_dev`／
-            // `src_dev` は `numel_index` 要素（直上の長さ検証で確認済み）
-            // の H2D 済みバッファ。`out_dev` は `numel_out` 要素確保済み
-            // でカーネルは `idx < numel`（REQ-8）を維持したまま各出力
-            // 要素を 1 回だけ書く。`index_shape`／`index_strides` の
-            // カーネル内アクセスは `dim`／非 `dim` 軸いずれも `rank`
-            // 要素の配列範囲内（`out_shape` を末尾軸から `rank` 回だけ
-            // 剥がすループでのみ参照する。`kernels_gather_scatter.rs::
-            // SCATTER_OVERWRITE_F32`／`SCATTER_ADD_F32` 参照）。
-            unsafe {
-                self.stream
-                    .launch_builder(func)
-                    .arg(&input_dev)
-                    .arg(&index_dev)
-                    .arg(&src_dev)
-                    .arg(&mut out_dev.as_view_mut())
-                    .arg(&out_shape_dev)
-                    .arg(&index_shape_dev)
-                    .arg(&index_strides_dev)
-                    .arg(&rank_i)
-                    .arg(&dim_i)
-                    .arg(&numel_i)
-                    .launch(cfg)?;
-            }
+            // 起動本体は常駐経路と共有する（CU-7 の unsafe ブロックはここではなく
+            // `launch_scatter_f32_into` の 1 個だけ）。`input_dev` と `out_dev` は別確保。
+            self.launch_scatter_f32_into(
+                &CudaArg::Slice(&input_dev),
+                &index_dev.as_view(),
+                &CudaArg::Slice(&src_dev),
+                &mut CudaArgMut::View(out_dev.as_view_mut()),
+                &shape_dev,
+                (in_shape, index_shape),
+                dim,
+                reduce,
+            )?;
             readback(&self.stream, &out_dev.as_view())
         })
+    }
+
+    /// `in_shape`・`index_shape` から [`ScatterDeviceShape`] を作り、形状配列を 1 回の H2D で
+    /// アップロードする（唯一の構築経路。不変条件はホスト値とデバイス配列の一致）。
+    /// `rank` と各軸の `i32` 範囲・stride の overflow を検査する。dim の整合は
+    /// [`Self::launch_scatter_f32_into`] が起動のたびに再検査する。
+    pub(crate) fn upload_scatter_shape(
+        &self,
+        in_shape: &[usize],
+        index_shape: &[usize],
+    ) -> Result<ScatterDeviceShape, CudaError> {
+        if in_shape.len() != index_shape.len() {
+            return Err(CudaError::InvalidGatherScatterShape {
+                detail: format!(
+                    "scatter: index_shape rank {} does not match in_shape rank {}",
+                    index_shape.len(),
+                    in_shape.len()
+                ),
+            });
+        }
+        validate_i32_bound(in_shape.len(), "rank")?;
+        let out_shape = shape_to_i32(in_shape)?;
+        let index_shape_i32 = shape_to_i32(index_shape)?;
+        let index_strides = row_major_strides_i32(index_shape)?;
+        let mut all = Vec::with_capacity(out_shape.len() * 3);
+        all.extend_from_slice(&out_shape);
+        all.extend_from_slice(&index_shape_i32);
+        all.extend_from_slice(&index_strides);
+        let dev = self.stream.clone_htod(&all)?;
+        Ok(ScatterDeviceShape {
+            out_shape,
+            index_shape: index_shape_i32,
+            index_strides,
+            dev,
+        })
+    }
+
+    /// scatter／scatter_add のカーネル起動だけを行う（H2D・D2H・同期なし。イシュー #4504。
+    /// 承認済み移設 CU-7: `run_scatter_f32` の unsafe ブロックを本関数へ移しただけで、
+    /// 到達カーネル・引数列は不変）。host 経路（`run_scatter_f32`）と常駐経路
+    /// （`pooling.rs::CudaPooling::launch_max_pool2d_backward`）が共有する。
+    ///
+    /// 呼び出し側は `func`・起動 config を渡せない（`ScatterReduce` から内部で
+    /// `scatter_add_f32`／`scatter_overwrite_f32` を選ぶ。承認条件 3）。起動前に次を等値で再検査する
+    /// （承認条件 4）: rank・`dim`・非 `dim` 軸の `index_shape <= in_shape`・`shape` が
+    /// `(in_shape, index_shape)` から作った値と一致・`input`／`out` の長さ = `numel_out`・
+    /// `index`／`src` の長さ = `numel_index`・`i32` 上限。
+    ///
+    /// - `in_shape` に 0 を含むなら何も起動せず Ok（出力が空）。
+    /// - `numel_index == 0` は呼び出し側で処理する契約で、本関数は型付きエラーで拒否する
+    ///   （`input` を `out` へコピーする処理は host 経路が `input.to_vec()` で担う）。
+    /// - `input` と `out` は**別バッファ**でなければならない（カーネルの `__restrict__`）。
+    #[allow(clippy::too_many_arguments)] // scatter の意味論（4 バッファ・shape 2 種・dim・reduce）を 1 関数に集約する設計上の要求
+    pub(crate) fn launch_scatter_f32_into(
+        &self,
+        input: &CudaArg<'_>,
+        index: &CudaView<'_, i32>,
+        src: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        shape: &ScatterDeviceShape,
+        (in_shape, index_shape): (&[usize], &[usize]),
+        dim: usize,
+        reduce: ScatterReduce,
+    ) -> Result<(), CudaError> {
+        validate_scatter_dims(in_shape, index_shape, dim)?;
+        let rank = in_shape.len();
+        let numel_index = checked_numel(index_shape)?;
+        if in_shape.contains(&0) {
+            return Ok(());
+        }
+        let numel_out = checked_numel(in_shape)?;
+        if numel_index == 0 {
+            return Err(CudaError::InvalidGatherScatterShape {
+                detail: "scatter: empty index must be handled by the caller".to_string(),
+            });
+        }
+        if input.len() != numel_out
+            || out.len() != numel_out
+            || index.len() != numel_index
+            || src.len() != numel_index
+        {
+            return Err(CudaError::InvalidGatherScatterShape {
+                detail: format!(
+                    "scatter: buffer lengths (input={}, out={}, index={}, src={}) do not match \
+                     (out numel={numel_out}, index numel={numel_index})",
+                    input.len(),
+                    out.len(),
+                    index.len(),
+                    src.len()
+                ),
+            });
+        }
+        let numel_i = validate_i32_bound(numel_out, "numel_out")?;
+        validate_i32_bound(numel_index, "numel_index")?;
+        // 形状配列がこの呼び出しの shape と一致すること（カーネルは値を信頼して添字を作る）。
+        if shape.out_shape != shape_to_i32(in_shape)?
+            || shape.index_shape != shape_to_i32(index_shape)?
+            || shape.index_strides != row_major_strides_i32(index_shape)?
+            || shape.dev.len() != rank * 3
+        {
+            return Err(CudaError::InvalidGatherScatterShape {
+                detail: "scatter: ScatterDeviceShape does not match in_shape/index_shape"
+                    .to_string(),
+            });
+        }
+        let rank_i = validate_i32_bound(rank, "rank")?;
+        let dim_i = validate_i32_bound(dim, "dim")?;
+
+        // `ScatterReduce` は `#[non_exhaustive]`。未知 variant は `Overwrite` へ安全側
+        // フォールバックする（`backend-cpu::gather_scatter::scatter` と同じ割り切り）。
+        let func = match reduce {
+            ScatterReduce::Add => &self.scatter_add_f32,
+            reduce => {
+                debug_assert!(
+                    matches!(reduce, ScatterReduce::Overwrite),
+                    "launch_scatter_f32_into: unknown ScatterReduce variant fell back to \
+                     Overwrite (contract violation)"
+                );
+                &self.scatter_overwrite_f32
+            }
+        };
+
+        let cfg = LaunchConfig {
+            grid_dim: ((numel_out as u32).div_ceil(GATHER_SCATTER_BLOCK_DIM), 1, 1),
+            block_dim: (GATHER_SCATTER_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let out_shape_v = shape.dev.slice(0..rank);
+        let index_shape_v = shape.dev.slice(rank..2 * rank);
+        let index_strides_v = shape.dev.slice(2 * rank..3 * rank);
+        // SAFETY: 承認済み移設 CU-7（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // `input`／`out` は `numel_out` 要素、`index`／`src` は `numel_index` 要素であることを上で
+        // 等値検査済み。`out` の各要素はカーネルが `idx < numel`（REQ-8）を維持して 1 回だけ書く。
+        // 形状配列 3 本は `rank` 要素ずつで、型 `ScatterDeviceShape` の不変条件（ホスト値と
+        // 一致。上で再照合済み）が成り立ち、カーネルは `rank` 回だけ走査する
+        // （`kernels_gather_scatter.rs::SCATTER_OVERWRITE_F32`／`SCATTER_ADD_F32`）。`func` は
+        // 本関数が `reduce` から選ぶ固定の 2 カーネルのみで、呼び出し側は差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(func);
+            input.push(&mut builder);
+            builder.arg(index);
+            src.push(&mut builder);
+            out.push(&mut builder);
+            builder
+                .arg(&out_shape_v)
+                .arg(&index_shape_v)
+                .arg(&index_strides_v)
+                .arg(&rank_i)
+                .arg(&dim_i)
+                .arg(&numel_i)
+                .launch(cfg)?;
+        }
+        Ok(())
     }
 
     /// `torch.nn.functional.one_hot`／`tf.one_hot` 相当（**非微分演算**。
@@ -486,6 +650,20 @@ impl CudaGatherScatter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 起動前の実検査（承認条件 4）: rank・dim・非 dim 軸の index_shape <= in_shape。
+    #[test]
+    fn validate_scatter_dims_rejects_contract_violations() {
+        assert!(validate_scatter_dims(&[4, 6], &[4, 2], 1).is_ok());
+        // dim 軸は index_shape が in_shape を超えてもよい（scatter_out_shape と同じ契約）。
+        assert!(validate_scatter_dims(&[4, 6], &[4, 9], 1).is_ok());
+        assert!(validate_scatter_dims(&[4, 6], &[4], 1).is_err(), "rank");
+        assert!(validate_scatter_dims(&[4, 6], &[4, 2], 2).is_err(), "dim");
+        assert!(
+            validate_scatter_dims(&[4, 6], &[5, 2], 1).is_err(),
+            "非 dim 軸"
+        );
+    }
 
     #[test]
     fn row_major_strides_i32_decomposes_middle_axis() {
