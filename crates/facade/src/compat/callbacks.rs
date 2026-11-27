@@ -627,6 +627,14 @@ impl ModelCheckpoint {
         value: f32,
         snapshot: impl FnOnce() -> Result<HashMap<String, Tensor<f32>>, E>,
     ) -> Result<(), CheckpointObserveError<E>> {
+        #[cfg(test)]
+        if matches!(self.monitor, Monitor::ValMetric(_)) {
+            VAL_METRIC_OBSERVED.with(|l| {
+                if let Some(v) = l.borrow_mut().as_mut() {
+                    v.push(value);
+                }
+            });
+        }
         let best_so_far = self.best.unwrap_or(self.mode.initial_best());
         let improved = self.mode.is_improvement(value, best_so_far, 0.0);
         let mut result = Ok(());
@@ -656,6 +664,17 @@ impl ModelCheckpoint {
         self.epoch_count += 1;
         result
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: `Monitor::ValMetric` を監視する
+    /// `ModelCheckpoint` の [`ModelCheckpoint::try_observe`] が**判定に実際に受け取った値**を、`Some` の
+    /// あいだ呼び出し順に記録する。CPU の `fit` と `fit_on` は同じ `observe`／`try_observe` を通るため、
+    /// 1 か所で両方を観測できる（`History` を読み直す Lambda では判定に渡る値の取り違えを検出できない。
+    /// PR #4473 レビュー）。`None` のときは何もしない。
+    pub(in crate::compat) static VAL_METRIC_OBSERVED: std::cell::RefCell<Option<Vec<f32>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`ModelCheckpoint::try_observe`] の失敗種別（イシュー #4377）。`Snapshot` は重みの取得失敗

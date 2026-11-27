@@ -16,7 +16,7 @@
 //!   構成（[`REQ2_MEASURED`] に（機材キー, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
 //!   （判定式・tolerance・baseline は変えない。REQ-2 統一複合判定は `composite_close_f32` をそのまま使い、
 //!   同じ NaN・同符号の無限大でも合格にしない）。記録の無い構成は GPU でも [`Judge::Bits`] を既定にする。
-//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成の（`"cuda:sm_86"`, 構成名）だけを持つ（実測値は
+//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成の（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`, 構成名）だけを持つ（実測値は
 //!   決定記録 §17）。キーは機材（compute capability まで）を識別するため、測っていない GB10（sm_121）等は
 //!   `Bits` のまま。Metal は未登録で `Bits`。
 //! - CE × Adam／AdamW（c・e3）は登録しない。決定 11（Mac mini の全構成で loss・勾配を測るまで `Bits` のまま
@@ -59,6 +59,7 @@ use super::fit_on_callbacks_tests_4377::sd_bits;
 use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
+use crate::compat::callbacks::VAL_METRIC_OBSERVED;
 use crate::compat::callbacks::{
     EarlyStopping, LambdaCallback, LrSchedule, ModelCheckpoint, Monitor, MonitorMode,
 };
@@ -278,28 +279,35 @@ fn opt_lr(o: &Optimizer) -> f32 {
 
 /// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（機材キー, 構成名）の組（GPU）。
 /// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
-/// キーは [`device_key`] の文字列（`"cuda:sm_86"`・`"metal"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
+/// キーは [`device_key`] の文字列（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`・`"metal"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
 /// 載せる。現在は RTX 3060（sm_86）の 3 構成のみ（決定記録 §17）。
 const REQ2_MEASURED: &[(&str, &str)] = &[
     // RTX 3060（sm_86）の実測（#4473 修正時。決定記録 §17）。同一デバイスの Tape 参照と bit 不一致・REQ-2 は全量合格。
     // CE × Adam／AdamW（c・e3）は決定 11 の条件（Mac mini の全構成で loss・勾配を測るまで Bits のまま）に
     // より登録しない。RTX 3060 では c・e3 が bit 不一致で不合格のまま残す（判定を緩めない）。
-    ("cuda:sm_86", "d_ce_sgd_relu_droplast_steplr"),
-    ("cuda:sm_86", "h_ce_sgd_relu_restore_best"),
-    ("cuda:sm_86", "e2_mse_sgd_sigmoid"),
+    (
+        "cuda:NVIDIA GeForce RTX 3060:sm_86",
+        "d_ce_sgd_relu_droplast_steplr",
+    ),
+    (
+        "cuda:NVIDIA GeForce RTX 3060:sm_86",
+        "h_ce_sgd_relu_restore_best",
+    ),
+    ("cuda:NVIDIA GeForce RTX 3060:sm_86", "e2_mse_sgd_sigmoid"),
 ];
 
-/// [`REQ2_MEASURED`] のキー（機材を識別できる文字列）。CUDA は compute capability まで含める
-/// （`"cuda:sm_86"`。実測した機材だけに登録を効かせ、測っていない GB10〈sm_121〉等へ流用しない）。
-/// CUDA で capability を取れないときは `"cuda:unknown"`（どの登録にも一致せず `Bits`）。
+/// [`REQ2_MEASURED`] のキー（機材を識別できる文字列）。CUDA は GPU のモデル名と compute capability の
+/// 両方を含む（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`。実測した機材だけに登録を効かせ、同じ sm_86 の
+/// RTX 3070 や測っていない GB10〈sm_121〉等へ流用しない。PR #4473 レビュー）。名前・capability を取れない
+/// ときは `"cuda:unknown"`（どの登録にも一致せず `Bits`）。
 fn device_key(device: Device) -> String {
     match device {
         Device::Cpu => "cpu".to_string(),
         Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::new(ordinal) {
             Ok(d) => {
                 let (major, minor) = d.compute_capability();
-                format!("cuda:sm_{major}{minor}")
+                format!("cuda:{}:sm_{major}{minor}", d.name())
             }
             Err(_) => "cuda:unknown".to_string(),
         },
@@ -616,8 +624,8 @@ struct Out {
     /// `Monitor::ValMetric(Accuracy)` を監視する `ModelCheckpoint`（Max・メモリ内）の最良 epoch。
     /// 分類構成（Accuracy を集計する構成）だけ。callback 自身の結果（§10・§13 P2-7）。
     vm_best_epoch: Option<usize>,
-    /// 上の callback の直後に置いた Lambda が各 epoch に観測した監視値（Accuracy。`Monitor::value_at` と同じ
-    /// `history.val_metrics[epoch].accuracy`）。分類構成だけ。
+    /// 上の `ModelCheckpoint` が判定に**実際に受け取った**監視値（`cfg(test)` の `VAL_METRIC_OBSERVED` が
+    /// `try_observe` の引数を記録。History の読み直しではない）。分類構成だけ。
     monitor_vals: Vec<Option<f32>>,
 }
 
@@ -671,6 +679,7 @@ fn device_unavailable(device: Device) -> Option<String> {
 /// 失敗はすべて panic（デバイス解決の可否は呼び出し側が [`device_unavailable`] で先に確かめる）。
 fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    VAL_METRIC_OBSERVED.with(|l| *l.borrow_mut() = Some(Vec::new()));
     TRAIN_STEP_LOSS_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
     VAL_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
     crate::manual_seed(SEED);
@@ -724,23 +733,13 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
     });
     // 分類構成には `Monitor::ValMetric(Accuracy)` を監視する callback を足す（§10・§13 P2-7）。
     // 改善は Max の厳密な `>`。メモリ内だけで保存し、学習・他の callback の挙動を変えない。
-    let monitor_vals = Rc::new(RefCell::new(Vec::<Option<f32>>::new()));
     let vm_at = (cfg.metrics && cfg.validation).then(|| {
         cbs.push(Callback::ModelCheckpoint(
             ModelCheckpoint::new()
                 .monitor(Monitor::ValMetric(Metrics::Accuracy))
                 .mode(MonitorMode::Max),
         ));
-        let at = cbs.len() - 1;
-        let seen = Rc::clone(&monitor_vals);
-        cbs.push(Callback::Lambda(LambdaCallback::on_epoch_end(
-            move |epoch, h| {
-                seen.borrow_mut()
-                    .push(h.val_metrics.get(epoch).and_then(|m| m.accuracy));
-                Ok(())
-            },
-        )));
-        at
+        cbs.len() - 1
     });
     let metrics: Vec<Metrics> = if cfg.metrics {
         vec![Metrics::Accuracy]
@@ -791,7 +790,13 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize) -> Out {
         Some(Callback::ModelCheckpoint(m)) => m.best_epoch(),
         _ => None,
     };
-    let monitor_vals = monitor_vals.borrow().clone();
+    // `ModelCheckpoint` が判定に実際に受け取った監視値（`try_observe` の引数。History の読み直しではない）。
+    let monitor_vals: Vec<Option<f32>> = VAL_METRIC_OBSERVED
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default()
+        .into_iter()
+        .map(Some)
+        .collect();
     let params: Vec<Tensor<f32>> = model.trainable_parameters().into_iter().cloned().collect();
     let predict = model.predict(&fx.xv).expect("predict");
     let stopped_epoch = hist.stopped_epoch;
@@ -916,6 +921,7 @@ fn tape_reference<T: FitTarget>(
     epochs: usize,
 ) -> RefRun {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = None);
+    VAL_METRIC_OBSERVED.with(|l| *l.borrow_mut() = None);
     crate::manual_seed(SEED);
     let init_tape = crate::tape_for(device).expect("tape_for（事前確認済みのデバイスで失敗）");
     let out = if cfg.ce { 3 } else { 2 };
@@ -1223,6 +1229,12 @@ fn compare_val_batches(
         "val_metric_monitor_is_history",
         &sd_f32_bits(&mon(&a.monitor_vals)),
         &sd_f32_bits(&acc_a),
+    );
+    // 比較先も同じ（CPU の `fit` は callback が実際に受け取った値、Tape 参照は History 由来）。
+    rec.exact(
+        "val_metric_monitor_ref_is_history",
+        &sd_f32_bits(&mon(&b_ref.monitor)),
+        &sd_f32_bits(&acc_b),
     );
     let (ma, mb) = (mon(&a.monitor_vals), mon(&b_ref.monitor));
     let (dma, dmb) = (pick(&ma, true), pick(&mb, true));
