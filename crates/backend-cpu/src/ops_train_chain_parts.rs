@@ -1171,6 +1171,188 @@ pub(super) fn layer_norm_backward_device_core(
     }
 }
 
+/// Embedding の ids（f32 に符号化した行番号。`upload_embedding_ids` が検証済みだが、部品側でも信用せず
+/// 再検査する。REQ-8・A03）を行番号へ戻す。各要素が有限・整数・`0 <= id < num_embeddings` でなければ
+/// `InvalidArgument`。呼び出し側は書き込み前にこれを済ませる（`out`・`grad` を変えずに拒否するため）。
+fn decode_embedding_ids(
+    ids: &[f32],
+    num_embeddings: usize,
+    name: &str,
+) -> Result<Vec<usize>, BackendError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &v in ids {
+        if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || (v as f64) >= num_embeddings as f64 {
+            return Err(invalid(format!(
+                "{name}: id {v} is not an integer in [0, {num_embeddings})"
+            )));
+        }
+        out.push(v as usize);
+    }
+    Ok(out)
+}
+
+/// 常駐チェーンの Embedding forward の共有本体（イシュー #4388）。`Var::embedding` は ids を `[m, D]` へ
+/// 展開して gather するが、gather は値を行単位でコピーするだけ（演算なし）なので、行コピーで bit 一致する
+/// （NaN・符号付きゼロ・inf もそのまま）。検査（形・device・ids の値）はすべて書き込み前。`out` が `Some` で
+/// `numel == 0` のときは契約どおり `Unsupported`（確保版へ任せる）。
+pub(super) fn embedding_forward_device_core(
+    ids: DeviceBufferView<'_>,
+    weight: DeviceBufferView<'_>,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "embedding_forward_device_into_tracked"
+    } else {
+        "embedding_forward_device_tracked"
+    };
+    let (vocab, dim) = ln_rows_hidden(weight.shape())?;
+    let m = match ids.shape() {
+        [m] => *m,
+        other => {
+            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 1,
+                actual: other.len(),
+            }));
+        }
+    };
+    let logical = [m, dim];
+    let numel = m.checked_mul(dim).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    for dev in [ids.device(), weight.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&ids)?;
+    check_cpu_handle(&weight)?;
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &logical)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    let rows = decode_embedding_ids(view_slice(&ids)?, vocab, name)?;
+    let ws = view_slice(&weight)?;
+    let mut data = Vec::with_capacity(numel);
+    for &r in &rows {
+        // `r < vocab` は検査済み。`ws` は `vocab * dim` 要素なので範囲内（`get` で panic も避ける）。
+        let row = ws
+            .get(r * dim..(r + 1) * dim)
+            .ok_or_else(|| invalid(format!("{name}: weight row {r} exceeds the weight buffer")))?;
+        data.extend_from_slice(row);
+    }
+    match out {
+        None => wrap(data, logical.to_vec()).map(Some),
+        Some(o) => {
+            out_slice_mut(o, numel)?.copy_from_slice(&data);
+            Ok(None)
+        }
+    }
+}
+
+/// 常駐チェーンの Embedding backward の共有本体（イシュー #4388）。`Tape` の Embedding VJP
+/// （ゼロ `[V, D]` へ `gather_scatter::scatter(Add)`、続けて `padding_idx` 行を 0 に上書き）と同じ
+/// 算術を直接書く: `f64` アキュムレータ（初期値 0.0）へ ids の行優先順に `g` の要素を加え、最後に 1 回
+/// `f32` へ丸める。scatter の `Add` 分岐と加算順・精度が同一なので bit 一致する。`g` が `Transposed` の
+/// ときは添字を読み替えるだけ（コピー・丸めなし）。`grad[offset..offset+V*D)` を上書きし、範囲の外は
+/// 触らない。検査（形・device・ids の値・offset の範囲と overflow・`padding_idx`）はすべて書き込み前。
+pub(super) fn embedding_backward_device_core(
+    ids: DeviceBufferView<'_>,
+    g: DeviceBufferView<'_>,
+    g_layout: DeviceMatrixLayout,
+    target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+    grad: &mut DeviceBuffer<f32>,
+) -> Result<(), BackendError> {
+    const NAME: &str = "embedding_backward_device_tracked";
+    let m = match ids.shape() {
+        [m] => *m,
+        other => {
+            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 1,
+                actual: other.len(),
+            }));
+        }
+    };
+    let g_shape = g.shape();
+    if g_shape.len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: g_shape.len(),
+        }));
+    }
+    let transposed = match g_layout {
+        DeviceMatrixLayout::RowMajor => false,
+        DeviceMatrixLayout::Transposed => true,
+        _ => {
+            return Err(BackendError::Unsupported(format!(
+                "{NAME}: unsupported layout {g_layout:?}"
+            )));
+        }
+    };
+    let (g_rows, dim) = if transposed {
+        (g_shape[1], g_shape[0])
+    } else {
+        (g_shape[0], g_shape[1])
+    };
+    if g_rows != m {
+        return Err(shape_mismatch(&[g_rows, dim], &[m, dim]));
+    }
+    let vocab = target.num_embeddings;
+    if let Some(p) = target.padding_idx
+        && p >= vocab
+    {
+        return Err(invalid(format!(
+            "{NAME}: padding_idx {p} is outside [0, {vocab})"
+        )));
+    }
+    let total = vocab.checked_mul(dim).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    let end = target
+        .offset
+        .checked_add(total)
+        .ok_or_else(|| invalid(format!("{NAME}: grad offset + V*D overflowed usize")))?;
+    if end > grad.numel() {
+        return Err(invalid(format!(
+            "{NAME}: grad range [{}, {end}) exceeds the gradient buffer ({})",
+            target.offset,
+            grad.numel()
+        )));
+    }
+    for dev in [ids.device(), g.device(), grad.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&ids)?;
+    check_cpu_handle(&g)?;
+    let rows = decode_embedding_ids(view_slice(&ids)?, vocab, NAME)?;
+    let gs = view_slice(&g)?;
+    // ここまで書き込みなし。蓄積は `f64`（index の行優先順＝scatter の `Add` と同じ加算順）。
+    let mut acc = vec![0.0f64; total];
+    for (i, &r) in rows.iter().enumerate() {
+        for d in 0..dim {
+            let v = if transposed {
+                gs[d * m + i]
+            } else {
+                gs[i * dim + d]
+            };
+            acc[r * dim + d] += f64::from(v);
+        }
+    }
+    if let Some(p) = target.padding_idx {
+        for v in &mut acc[p * dim..(p + 1) * dim] {
+            *v = 0.0;
+        }
+    }
+    let dst = grad_range_mut(grad, target.offset, total)?;
+    for (o, v) in dst.iter_mut().zip(&acc) {
+        *o = *v as f32;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod ce_tests_4363 {
     use super::*;

@@ -49,6 +49,11 @@ pub struct ResidentInput {
     /// （`C` は検証に使ったクラス数）。CrossEntropy のチェーン（イシュー #4363）は、生の f32 入力が
     /// 検証を経ずに部品へ届かないよう、このハンドルだけを受ける。非公開フィールドで外から作れない。
     class_targets: Option<usize>,
+    /// 検証済みの Embedding ids（`[m]` の行番号を f32 に符号化したもの）のときだけ `Some(V)`（`V` は検証に
+    /// 使った語彙数。イシュー #4388）。常駐チェーンの先頭 Embedding ノードはこのハンドルだけを受け、
+    /// 生の f32 入力や CE 目標（`class_targets`）が ids として部品へ届かないようにする。`class_targets`
+    /// とは別のフィールドで、両方に値が入ることはない。非公開フィールドで外から作れない。
+    embedding_ids: Option<usize>,
 }
 
 impl ResidentInput {
@@ -59,6 +64,7 @@ impl ResidentInput {
             store_id,
             device,
             class_targets: None,
+            embedding_ids: None,
         }
     }
 
@@ -75,7 +81,30 @@ impl ResidentInput {
             store_id,
             device,
             class_targets: Some(num_classes),
+            embedding_ids: None,
         }
+    }
+
+    /// 検証済み Embedding ids の構築入口（`optim::resident_train_chain::upload_embedding_ids` だけが呼ぶ。
+    /// 範囲検証・符号化上限の検査を済ませた後に限る）。
+    pub(super) fn new_embedding_ids(
+        buf: DeviceBuffer<f32>,
+        store_id: u64,
+        device: Device,
+        num_embeddings: usize,
+    ) -> Self {
+        Self {
+            buf,
+            store_id,
+            device,
+            class_targets: None,
+            embedding_ids: Some(num_embeddings),
+        }
+    }
+
+    /// 検証済み Embedding ids ならその検証時の語彙数 `V`。
+    pub(crate) fn embedding_ids(&self) -> Option<usize> {
+        self.embedding_ids
     }
 
     /// 検証済みクラス target ならその検証時のクラス数 `C`。

@@ -53,6 +53,8 @@ pub mod resident_param_groups {
 /// - MultiheadAttention ノード `ResidentChainNode::MultiheadAttention`（イシュー #4390。MHA だけの列・MSE・
 ///   SGD・CPU 部品のみ。backward は `BackendOps::multihead_attention_backward_device_tracked`。`fit_on` の
 ///   MHA 拒否〈E1〉は解除していない）
+/// - 先頭 Embedding ノードと検証済み ids のアップロード `upload_embedding_ids`（イシュー #4388。同 §17 の
+///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
 /// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の
 ///   #4381。`fit_on` の Conv2d 拒否〈E1〉は解除していない。#4380 の検証入口 `ResidentChainLayer` は検証専用のまま）
 /// - 静的検証の共有述語（`check_chain_static_layout`・`chain_sgd_uses_velocity`。イシュー #4375。
@@ -70,7 +72,7 @@ pub mod resident_train_chain {
         evaluate_device_chain_loss_observed, export_adam_state, import_adam_state,
         read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
         train_step_device_chain_nodes_with_loss, train_step_device_chain_with_loss,
-        train_step_device_chain_with_optimizer, upload_class_targets,
+        train_step_device_chain_with_optimizer, upload_class_targets, upload_embedding_ids,
         validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
