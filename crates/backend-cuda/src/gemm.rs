@@ -3488,45 +3488,21 @@ impl CudaGemm {
         if k == 0 {
             return Ok(vec![0.0f32; batch * mn]);
         }
-        let mk = (m as usize) * (k as usize);
-        let kn = (k as usize) * (n as usize);
 
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
             let b_dev = self.upload_h2d_new(b)?;
             let mut c_dev = self.allocator.alloc_uninit_f32(batch * mn)?;
 
-            // `c_full` を 1 回だけ束縛する（一時値 `CudaViewMut` から
-            // 直接 `slice_mut` するとその場限りの借用になりコンパイル
-            // できないため。以降のループはこの単一の可変ビューから
-            // バッチごとの部分ビューを都度切り出す）。
-            let mut c_full = c_dev.as_view_mut();
-            // 途中の起動失敗でも先行バッチの完了を必ず待ってから
-            // エラーを伝播するため、`?` でその場から抜けずループ内で
-            // `Result` を保持し `break` する（PR #1841 Cursor Bugbot
-            // 指摘対応）。
-            let mut launch_result: Result<(), CudaError> = Ok(());
-            for i in 0..batch {
-                let a_view = CudaArg::View(a_dev.slice(i * mk..(i + 1) * mk));
-                let b_view = CudaArg::View(b_dev.slice(i * kn..(i + 1) * kn));
-                let mut c_view = CudaArgMut::View(c_full.slice_mut(i * mn..(i + 1) * mn));
-                // `a_offset`（cp.async 整列判定用）は連結バッファ先頭
-                // からの要素オフセット。`launch_tiled_f32_resident` の
-                // 唯一の他の呼び出し元（`ops.rs::gemm_resident_lhs`）と
-                // 同じ契約で `i * mk` をそのまま渡す。
-                launch_result =
-                    self.launch_tiled_f32_resident(&a_view, i * mk, &b_view, &mut c_view, m, n, k);
-                if launch_result.is_err() {
-                    break;
-                }
-            }
-            // `c_full`（`c_dev` の可変借用）はループ内の最後の使用
-            // （最終バッチの `slice_mut` 呼び出し、または早期 `break`
-            // 直前の使用）で NLL により借用が終わるため、以降の
-            // `c_dev.as_view()`（不変借用）と両立する。明示 `drop` は
-            // `CudaViewMut` が `Drop` を実装しないため
-            // `clippy::drop_non_drop` に抵触し不要（コンパイラの NLL に
-            // 委ねる）。
+            // 途中の起動失敗でも先行バッチの完了を必ず待ってから drop するため、`?` でその場から
+            // 抜けず `Result` を保持する（PR #1841 Cursor Bugbot 指摘対応）。ループ本体は
+            // 常駐チェーンの MultiheadAttention（#4507）と共有する `launch_tiled_f32_batched_into`。
+            let a_arg = CudaArg::Slice(&a_dev);
+            let b_arg = CudaArg::Slice(&b_dev);
+            let launch_result = {
+                let mut c_arg = CudaArgMut::View(c_dev.as_view_mut());
+                self.launch_tiled_f32_batched_into(&a_arg, &b_arg, &mut c_arg, batch, (m, n, k))
+            };
 
             // 設計判断 A（`launch_tiled_f32_nt_into` 等の doc comment
             // 参照）と同じ根拠: `a_dev`／`b_dev`（`CudaSlice`）・`c_dev`
@@ -3547,6 +3523,61 @@ impl CudaGemm {
             // 同じ設計）。
             crate::memory::readback(&self.stream, &c_dev.as_view())
         })
+    }
+
+    /// 連結バッファ上のバッチ GEMM `c[i] = a[i] @ b[i]`（`i in 0..batch`）を、バッチごとの
+    /// [`Self::launch_tiled_f32_resident`] 起動として積むだけで行う（H2D・D2H・同期なし）。ホスト版
+    /// [`Self::run_tiled_f32_batched`] と常駐チェーンの MultiheadAttention（#4507）が共有する。
+    /// 本関数に `unsafe` はない（起動は `launch_tiled_f32_resident` が担う）。
+    ///
+    /// `a`・`b`・`c` は連結バッファの先頭（offset 0）から `batch*m*k`・`batch*k*n`・`batch*m*n` 要素を
+    /// 等値で持たなければならない（[`validate_batched_gemm_dims`]・出力長の検査を再実行する。
+    /// 呼び出し元の事前検査に頼らない）。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
+    /// 整列判定へそのまま渡すため、ホスト版（同じ連結バッファ先頭からの起動）と同一カーネル・同一
+    /// 累積順序になる。`batch == 0 || m == 0 || n == 0` は何も起動せず `Ok`。`k == 0` は出力を全 0 に
+    /// する処理を呼び出し元が持つため、本関数は [`CudaError::InvalidShape`] で拒否する。
+    ///
+    /// 途中のバッチで起動が失敗すると、先行バッチは既にストリームに積まれている。呼び出し元は失敗時にも
+    /// 同期してからバッファを drop すること（use-after-free の防止。ホスト版はその規律を持つ）。
+    pub(crate) fn launch_tiled_f32_batched_into(
+        &self,
+        a: &CudaArg<'_>,
+        b: &CudaArg<'_>,
+        c: &mut CudaArgMut<'_>,
+        batch: usize,
+        (m, n, k): (u32, u32, u32),
+    ) -> Result<(), CudaError> {
+        validate_batched_gemm_dims(batch, a.len(), b.len(), m, n, k)?;
+        validate_tiled_k_bound(k)?;
+        if batch == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            return Err(CudaError::InvalidShape {
+                detail: "launch_tiled_f32_batched_into: k == 0 must be handled by the caller"
+                    .to_string(),
+            });
+        }
+        let mk = (m as usize) * (k as usize);
+        let kn = (k as usize) * (n as usize);
+        let mn = (m as usize) * (n as usize);
+        // `validate_batched_gemm_dims` が `batch*m*n` の usize オーバーフローを拒否済み。
+        if c.len() != batch * mn {
+            return Err(CudaError::InvalidShape {
+                detail: format!(
+                    "batched gemm output length mismatch: batch*m*n={}, c.len()={}",
+                    batch * mn,
+                    c.len()
+                ),
+            });
+        }
+        for i in 0..batch {
+            let a_view = a.sub_view(i * mk, mk)?;
+            let b_view = b.sub_view(i * kn, kn)?;
+            let mut c_view = c.sub_view_mut(i * mn, mn)?;
+            self.launch_tiled_f32_resident(&a_view, i * mk, &b_view, &mut c_view, m, n, k)?;
+        }
+        Ok(())
     }
 
     /// [`Self::run_tiled_f32`] と同じ選択（`select_tiled_f32_kernel`）
@@ -5276,6 +5307,20 @@ impl CudaGemm {
             cols,
         )?;
         Ok(dst)
+    }
+
+    /// smem 転置カーネルが使えるか（常駐チェーンの MultiheadAttention〈#4507〉が、最初の起動より前に
+    /// 転置の可否を確かめるために使う。使えなければ [`Self::launch_transpose_f32_into`] と同じ
+    /// [`CudaError::TransposeEntryUnavailable`] を返す）。
+    pub(crate) fn check_transpose_entry(&self) -> Result<(), CudaError> {
+        if self.transpose_smem_f32.is_some() {
+            return Ok(());
+        }
+        Err(CudaError::TransposeEntryUnavailable {
+            detail: self.transpose_smem_f32_error.clone().unwrap_or_else(|| {
+                "transpose_smem_f32 kernel unavailable for an unknown reason".to_string()
+            }),
+        })
     }
 
     /// smem 転置カーネルの起動本体（`rows × cols` の `src` を `cols × rows` の

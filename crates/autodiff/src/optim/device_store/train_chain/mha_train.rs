@@ -599,6 +599,13 @@ impl DeviceParamStore {
             .ok_or_else(|| unsupported("backend does not implement MemoryOps"))?;
         let scale = mse_loss_scale(1.0, plan.y_numel, Reduction::Mean);
         let layers = plan.layers;
+        // MHA 層の定数データ（CUDA の `1/sqrt(Dh)`）を、最初の確保・書き込み・起動より前（step の外）で用意する
+        // （#4507。冪等。step 中の転送を作らない。失敗は何も書く前なので store は変わらない）。
+        for l in &layers {
+            if let MixOp::Mha(p) = &l.op {
+                ops.prepare_multihead_attention_device(&l.in_shape, p.num_heads)?;
+            }
+        }
 
         // 勾配バッファを先に確保し、そのあとで velocity を確定する（新規確保した velocity は、poison せず
         // 戻る失敗経路で `None` へ戻す。残すと `sgd_used == false` のまま velocity だけ在り、次回以降の
@@ -1108,6 +1115,8 @@ mod tests {
         /// 混在列の部品呼び出しの記録（`名前 + 入力 shape + レイアウト`。順序と行優先契約の固定に使う）。
         calls: Mutex<Vec<String>>,
         gemm_dw: AtomicUsize,
+        /// `prepare_multihead_attention_device` の呼び出し（入力 shape・head 数・記録時点の forward 回数）。
+        prepares: Mutex<Vec<(Vec<usize>, usize, usize)>>,
     }
 
     struct Rec {
@@ -1208,6 +1217,20 @@ mod tests {
                 return Err(BackendError::Unsupported("mock mha fwd".into()));
             }
             Ok(buf(input.shape(), 1.0))
+        }
+        fn prepare_multihead_attention_device(
+            &self,
+            input_shape: &[usize],
+            num_heads: usize,
+        ) -> Result<(), BackendError> {
+            // 既存の部品呼び出し記録（`calls`）の順序検査を崩さないよう、別の記録へ積む。記録時点の forward
+            // 回数も残し、「最初の forward より前」を検査できるようにする。
+            self.c.prepares.lock().unwrap().push((
+                input_shape.to_vec(),
+                num_heads,
+                self.c.fwd.load(Ordering::SeqCst),
+            ));
+            Ok(())
         }
         fn multihead_attention_backward_device_tracked(
             &self,
@@ -1493,6 +1516,25 @@ mod tests {
         // 2 step 目も通る（loss ハンドルの差し替え・退避）。
         run(&tape, &mut store, &x, &y, 2, ChainLoss::Mse).unwrap();
         assert_eq!(store.step_count, 2);
+    }
+
+    /// 定数データの準備（`prepare_multihead_attention_device`）は、層ごとに最初の forward より前に呼ばれる
+    /// （step 中の転送を作らない。#4507）。
+    #[test]
+    fn prepare_runs_for_every_mha_layer_before_the_first_forward() {
+        let (tape, mut store, c) = setup(Fault::None, 2);
+        let (x, y) = io(&tape, &store);
+        run(&tape, &mut store, &x, &y, 2, ChainLoss::Mse).unwrap();
+        let prepares = c.prepares.lock().unwrap().clone();
+        assert_eq!(prepares.len(), 2, "{prepares:?}");
+        // 記録時点の forward 回数が 0 = 最初の forward より前。
+        assert!(
+            prepares
+                .iter()
+                .all(|(shape, h, fwd)| { shape == &[B, L, E] && *h >= 1 && *fwd == 0 }),
+            "{prepares:?}"
+        );
+        assert_eq!(count(&c.fwd), 2);
     }
 
     /// 事前検証の拒否は部品を 1 つも呼ばず、store を変えない。

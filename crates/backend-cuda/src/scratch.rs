@@ -126,6 +126,13 @@ impl FencedRetire {
         Ok(())
     }
 
+    /// 置き換えで外した f32 領域 `old` を、fence の完了を確認できるまで退避する（`mha.rs` のスケール定数の
+    /// ように、`grow_f32` の slot 形式に収まらない保持構造が領域を差し替えるときに使う。#4507）。
+    pub(crate) fn retire_f32(&mut self, old: CudaSlice<f32>) {
+        self.retired.retire(Retired::F32(old));
+        self.retired_this_call = true;
+    }
+
     /// [`Self::grow_f32`] の f64 版（LayerNorm backward の `mean`／`rstd`）。
     pub(crate) fn grow_f64(
         &mut self,

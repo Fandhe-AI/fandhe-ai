@@ -4,7 +4,7 @@
 //! # 役割と呼び出し文脈
 //! `conv_eval::evaluate_device_chain_layers` が `ResidentChainLayer::MultiheadAttention` を含む層列を
 //! 受け取ったとき、静的検査（[`plan_mha_chain`]）と実行（[`run_mha_chain`]）をここへ委ねる。
-//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU のみ実装。CUDA・Metal・ROCm は
+//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU と CUDA〈#4507〉が実装。Metal・ROCm は
 //! 既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）
@@ -192,6 +192,11 @@ fn run_mha_chain(
     let mem = ops
         .memory_ops()
         .ok_or_else(|| unsupported("backend does not implement MemoryOps"))?;
+    // 層ごとの定数データ（CUDA の `1/sqrt(Dh)`）を、最初の起動より前（step の外）で用意する（#4507。
+    // 冪等。同じ shape・head 数の 2 回目以降は何もしない。step 中の転送を作らない）。
+    for l in plan {
+        ops.prepare_multihead_attention_device(x.shape(), l.num_heads)?;
+    }
     let mut outs = Vec::with_capacity(plan.len());
     for l in plan {
         let view = |i: usize| store.checked_resident_buffer(l.w[i].0, l.w[i].1);

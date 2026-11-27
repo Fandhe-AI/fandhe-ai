@@ -405,6 +405,12 @@ pub enum CudaError {
     /// ドキュメンテーションコメント参照）。
     InvalidSoftmaxShape { detail: String },
 
+    /// 起動ヘルパーが、呼び出し元の配置（バッファの先頭 offset 等）では整列前提を満たせないと判断し、
+    /// 黙って別経路へ落とさずに拒否した（イシュー #4507。承認条件 5(f)。softmax の `cols % 4 == 0` かつ
+    /// 先頭 offset が 4 の倍数でない場合）。入力不正ではなく「この配置は未対応」の意味で、
+    /// `BackendError::Unsupported` へ写像する。
+    UnsupportedLaunchLayout { detail: String },
+
     /// プロセス内キャッシュ（`context_cache.rs`。イシュー #929）が
     /// [`crate::device::CudaDevice`]・[`crate::gemm::CudaGemm`]・
     /// [`crate::elementwise::CudaElementwise`]・[`crate::rmsnorm::CudaRmsNorm`]・
@@ -741,6 +747,9 @@ impl fmt::Display for CudaError {
             }
             CudaError::InvalidSoftmaxShape { detail } => {
                 write!(f, "invalid softmax shape/argument: {detail}")
+            }
+            CudaError::UnsupportedLaunchLayout { detail } => {
+                write!(f, "unsupported launch layout: {detail}")
             }
             CudaError::ContextCacheUnavailable { detail } => {
                 write!(f, "CUDA context/kernel-suite cache unavailable: {detail}")

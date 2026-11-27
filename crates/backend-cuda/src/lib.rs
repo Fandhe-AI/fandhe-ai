@@ -505,6 +505,7 @@ mod kl_div;
 mod layer_norm;
 mod log_softmax_backward;
 pub mod memory;
+mod mha;
 mod module_cache;
 mod mse;
 mod nll;
