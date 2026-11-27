@@ -262,7 +262,7 @@ impl DeviceParamStore {
                 _ => {
                     return Err(BackendError::Unsupported(
                         "DeviceParamStore::train_step_device_chain: mixing Conv2d/MaxPool2d with \
-                          LayerNorm, Embedding or MultiheadAttention is not supported"
+                          LayerNorm, Embedding, Residual or MultiheadAttention is not supported"
                             .to_string(),
                     ));
                 }

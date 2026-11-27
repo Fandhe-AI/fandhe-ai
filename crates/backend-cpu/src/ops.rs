@@ -1719,6 +1719,33 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::embedding_forward_device_core(ids, weight, Some(out)).map(|_| ())
     }
 
+    /// 常駐チェーンの残差加算 `out = a + b`（#4496）。`CpuBackendOps::add`（Tape の `Var::add`・勾配合流と
+    /// 同じ関数）を呼ぶので bit 一致（`train_chain_parts::residual_add_device_core`）。
+    fn residual_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::residual_add_device_core(a, a_layout, b, b_layout, None)?
+            .ok_or_else(no_output)
+    }
+
+    /// [`Self::residual_add_device_tracked`] の `out` 書き込み版（#4496）。
+    fn residual_add_device_into_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::residual_add_device_core(a, a_layout, b, b_layout, Some(out)).map(|_| ())
+    }
+
     /// 常駐チェーンの Embedding backward（重み勾配を `grad` の範囲へ上書き。#4388）。
     fn embedding_backward_device_tracked(
         &self,

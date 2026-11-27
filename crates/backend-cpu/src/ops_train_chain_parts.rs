@@ -1251,6 +1251,103 @@ pub(super) fn embedding_forward_device_core(
     }
 }
 
+/// 常駐チェーンの残差加算 `out = a + b` の共有本体（イシュー #4496）。
+///
+/// # 役割と呼び出し文脈
+/// `autodiff` の学習チェーン（`train_chain.rs` の `ResidentChainNode::Residual`）が、forward の
+/// `skip + block` と、skip 元での勾配の合流（`g_R + g_prev`）の 2 か所で `BackendOps` 越しに呼ぶ。
+/// Tape 経路は `Var::add`（CPU は `CpuBackendOps::add`）と `accumulate`（`vjp_elementwise_add` →
+/// `eval::add`）で同じ加算を行うので、式を写し直さず **`CpuBackendOps::add` をそのまま呼び**、
+/// 要素ごとに 1 回の IEEE 加算で bit 一致を構造的に保つ（FMA 縮約なし。NaN はクラス一致。REQ-2）。
+/// `Transposed` の operand は演算なしの純粋な転置コピーで行優先へ揃えてから加算する
+/// （LayerNorm backward と同じ方式。格納 `[n, m]` の `(j, i)` が論理 `(i, j)`）。
+///
+/// # 境界検査（REQ-8・OWASP A03）
+/// rank・論理形の一致・device・ハンドル型・`out` の shape は、すべて書き込み前に検査する。
+/// `out` が `Some` で要素数 0 のときは契約どおり `Unsupported`（確保版へ任せる）。
+pub(super) fn residual_add_device_core(
+    a: DeviceBufferView<'_>,
+    a_layout: DeviceMatrixLayout,
+    b: DeviceBufferView<'_>,
+    b_layout: DeviceMatrixLayout,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "residual_add_device_into_tracked"
+    } else {
+        "residual_add_device_tracked"
+    };
+    let logical_of = |v: &DeviceBufferView<'_>, layout: DeviceMatrixLayout| {
+        let s = v.shape();
+        if s.len() != 2 {
+            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 2,
+                actual: s.len(),
+            }));
+        }
+        match layout {
+            DeviceMatrixLayout::RowMajor => Ok([s[0], s[1]]),
+            DeviceMatrixLayout::Transposed => Ok([s[1], s[0]]),
+            _ => Err(BackendError::Unsupported(format!(
+                "{name}: unsupported layout {layout:?}"
+            ))),
+        }
+    };
+    let a_logical = logical_of(&a, a_layout)?;
+    let b_logical = logical_of(&b, b_layout)?;
+    if a_logical != b_logical {
+        return Err(shape_mismatch(&a_logical, &b_logical));
+    }
+    let [m, n] = a_logical;
+    let numel = m.checked_mul(n).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    for dev in [a.device(), b.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&a)?;
+    check_cpu_handle(&b)?;
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &a_logical)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    // 行優先の `Tensor` へ揃える（Transposed は純粋な転置コピー）。
+    let to_row_major = |v: &DeviceBufferView<'_>, layout: DeviceMatrixLayout| {
+        let src = view_slice(v)?;
+        let short = || invalid(format!("{name}: view is smaller than its logical shape"));
+        let data: Vec<f32> = match layout {
+            DeviceMatrixLayout::Transposed => {
+                let mut d = vec![0.0f32; numel];
+                for i in 0..m {
+                    for j in 0..n {
+                        d[i * n + j] = src.get(j * m + i).copied().ok_or_else(short)?;
+                    }
+                }
+                d
+            }
+            _ => src.get(..numel).ok_or_else(short)?.to_vec(),
+        };
+        Tensor::new(data, &a_logical).map_err(BackendError::ShapeMismatch)
+    };
+    let ta = to_row_major(&a, a_layout)?;
+    let tb = to_row_major(&b, b_layout)?;
+    let sum = CpuBackendOps.add(&ta, &tb)?.contiguous();
+    let data = sum
+        .as_slice()
+        .ok_or_else(|| invalid(format!("{name}: result is not contiguous")))?;
+    match out {
+        None => wrap(data.to_vec(), a_logical.to_vec()).map(Some),
+        Some(o) => {
+            out_slice_mut(o, numel)?.copy_from_slice(data);
+            Ok(None)
+        }
+    }
+}
+
 /// 常駐チェーンの Embedding backward の共有本体（イシュー #4388）。`Tape` の Embedding VJP
 /// （ゼロ `[V, D]` へ `gather_scatter::scatter(Add)`、続けて `padding_idx` 行を 0 に上書き）と同じ
 /// 算術を直接書く: `f64` アキュムレータ（初期値 0.0）へ ids の行優先順に `g` の要素を加え、最後に 1 回
