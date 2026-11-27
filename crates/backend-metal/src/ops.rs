@@ -2212,6 +2212,154 @@ impl MetalBackendOps {
         Ok(c_dev_buf)
     }
 
+    /// [`BackendOps::conv2d_forward_device_tracked`] の本体（イシュー #4513・親 #4488。承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16）。
+    ///
+    /// # 構成
+    /// 全検査と dispatch 計画は純関数 `conv_forward_model::plan_conv2d_forward_device` が**最初の
+    /// encode より前**に済ませる（A03・A04）。続いて im2col を col のスクラッチへ積み
+    /// （`MetalIm2col::encode_im2col_resident_tracked`）、計画の `call(i)` を既存の
+    /// `encode_strided_bias_act_prepared_with_c_offset` へ順に渡す（bias なしは `(n, g)` ごとの NN、
+    /// bias ありは `(n, co)` ごとの `n = 1` の TN。モジュール `conv_forward_model` の doc 参照）。
+    /// 新しいシェーダーも新規 `unsafe` もない。
+    ///
+    /// # 同期・生存契約
+    /// 待たない（`download`／`synchronize` しない）。同期点は呼び出し元の最終 `download` へ集約される。
+    /// `token` は im2col と全 GEMM の `ctx.encode` へ渡す（L3。`encode` と同一ロック区間で登録）。
+    /// col のスクラッチは `alloc_uninit_pooled`（im2col が全要素を書く）で、プールへの返却は
+    /// `PooledMetalHandle::drop` → `ctx.defer_pool_return` により GPU 完了まで繰り延べられる（L4。
+    /// `gemm.rs` の `zero_bias` と同じ先例）。出力は呼び出し元へ escape するため
+    /// `static_metal_memory()` で確保する。
+    ///
+    /// # 数値契約（bit 一致の目標。実機は未検証）
+    /// 同一デバイスの Tape 経路 `conv2d_with_fallback` と bit 一致する。静的な根拠は
+    /// `conv_forward_model` の doc。成り立たない構成が実測で見つかっても判定は緩めない。
+    fn conv2d_forward_device_impl(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        weight: DeviceBufferView<'_>,
+        bias: Option<DeviceBufferView<'_>>,
+        params: &Conv2dParams,
+        act: Activation,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::conv_forward_model::{ViewSpec, plan_conv2d_forward_device};
+
+        if input.device() != Device::Metal || weight.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        if let Some(b) = bias.as_ref()
+            && b.device() != Device::Metal
+        {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let in_handle = input
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let w_handle = weight
+            .buffer()
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let b_handle = bias
+            .as_ref()
+            .map(|b| {
+                b.buffer()
+                    .downcast_handle::<MetalBufferHandle>()
+                    .ok_or(BackendError::DeviceMismatch)
+            })
+            .transpose()?;
+        // 論理長（確保なしの空バッファは 0）。範囲検査はプランが行う。
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+
+        let plan = plan_conv2d_forward_device(
+            input.shape(),
+            len_of(in_handle),
+            ViewSpec {
+                shape: weight.shape(),
+                offset: weight.offset(),
+                buf_len: len_of(w_handle),
+            },
+            match (bias.as_ref(), b_handle) {
+                (Some(b), Some(h)) => Some(ViewSpec {
+                    shape: b.shape(),
+                    offset: b.offset(),
+                    buf_len: len_of(h),
+                }),
+                _ => None,
+            },
+            params,
+            act,
+        )?;
+
+        let mem = static_metal_memory()?;
+        if plan.out_numel == 0 {
+            return mem.alloc_zeroed(&plan.out_shape);
+        }
+        // 以降、プランが入力・weight・bias の確保を保証している（numel > 0）。
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "conv2d_forward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let in_buf = in_handle.buffer.as_ref().ok_or_else(|| missing("input"))?;
+        let w_buf = w_handle.buffer.as_ref().ok_or_else(|| missing("weight"))?;
+        let b_buf = match b_handle {
+            Some(h) => Some(h.buffer.as_ref().ok_or_else(|| missing("bias"))?),
+            None => None,
+        };
+
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let ic = context_cache::cached_im2col(&ctx).map_err(launch)?;
+        let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+        // 確保はすべて最初の encode より前に行う。
+        let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.col_numel)
+            .map_err(launch)?;
+        let out_dev_buf = mem.alloc_zeroed(&plan.out_shape)?;
+        let out_handle = out_dev_buf
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let out_buf = out_handle
+            .buffer
+            .as_ref()
+            .ok_or_else(|| missing("output"))?;
+
+        ic.encode_im2col_resident_tracked(&ctx, in_buf, &col, &plan.dims, token)
+            .map_err(launch)?;
+        for i in 0..plan.call_count() {
+            let call = plan.call(i);
+            // bias なしは A = weight・B = col、bias ありは A = col・B = weight（TN）。
+            let (a_buf, b_op) = match plan.route {
+                crate::conv_forward_model::ConvForwardRoute::NoBias => (w_buf, &col),
+                crate::conv_forward_model::ConvForwardRoute::BiasPerChannel => (&col, w_buf),
+            };
+            let bias_arg = match (b_buf, call.bias_offset) {
+                (Some(bb), Some(off)) => Some((bb, off)),
+                _ => None,
+            };
+            gemm.encode_strided_bias_act_prepared_with_c_offset(
+                &ctx,
+                a_buf,
+                call.a_offset,
+                call.a_layout,
+                b_op,
+                call.b_offset,
+                call.b_layout,
+                bias_arg,
+                plan.act_relu,
+                out_buf,
+                call.c_offset,
+                call.m,
+                call.n,
+                call.k,
+                Some(token),
+            )
+            .map_err(launch)?;
+        }
+        Ok(out_dev_buf)
+    }
+
     /// [`BackendOps::gemm_resident_rhs_act`] の ON（`act == Relu`）経路
     /// （イシュー #2113）。[`Self::gemm_resident_rhs`] と同じ検証・同じ
     /// カーネル（`gemm_tiled_bias_act`。epilogue の ReLU は融合せず
@@ -3624,6 +3772,20 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.linear_forward_device_impl(a, w, bias, act, Some(token))
+    }
+
+    /// [`BackendOps::conv2d_forward_device_tracked`] の Metal オーバーライド（イシュー #4513）。
+    /// 本体は `conv2d_forward_device_impl`（待たない encode のみ・`token` 登録）。
+    fn conv2d_forward_device_tracked(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        weight: DeviceBufferView<'_>,
+        bias: Option<DeviceBufferView<'_>>,
+        params: &Conv2dParams,
+        act: Activation,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.conv2d_forward_device_impl(input, weight, bias, params, act, token)
     }
 
     /// [`BackendOps::gemm_device`] の Metal 実装（イシュー #3250 P4）。upload 済みの

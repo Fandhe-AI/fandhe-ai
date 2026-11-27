@@ -4473,8 +4473,8 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU のみがオーバーライドする。CUDA・Metal・ROCm は未実装で、呼び出し元は書き込み前に
-    /// `Unsupported` で止まる）。
+    /// CPU と Metal〈#4513。実機 bit 比較は未検証〉がオーバーライドする。CUDA・ROCm は未実装で、
+    /// 呼び出し元は書き込み前に `Unsupported` で止まる）。
     fn conv2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
