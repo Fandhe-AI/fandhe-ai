@@ -7012,7 +7012,7 @@ mod tests {
         assert!(matches!(result, Err(BackendError::Unsupported(_))));
     }
 
-    /// [`BackendOps::conv2d_forward_device_tracked`]／`_into_tracked` の既定実装が
+    /// [`BackendOps::conv2d_forward_device_tracked`] の既定実装が
     /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4380）。
     #[test]
     fn conv2d_forward_device_default_is_unsupported() {
