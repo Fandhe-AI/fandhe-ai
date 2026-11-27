@@ -1,4 +1,4 @@
-//! `CpuBackendOps::conv2d_forward_device_tracked`／`_into_tracked` の受け入れ基準対応テスト
+//! `CpuBackendOps::conv2d_forward_device_tracked` の受け入れ基準対応テスト
 //! （イシュー #4380。決定記録 `docs/compat-gpu-fit-entry-decision.md` §17）。
 //!
 //! 比較先は同じ CPU のホスト経路（Tape の `conv2d_with_fallback` と同じ合成:
