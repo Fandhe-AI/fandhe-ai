@@ -450,9 +450,7 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
 /// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
 fn gpu_conv_chain_rejects_before_writing(device: Device) {
-    use fandhe_ai_autodiff::optim::resident_train_chain::{
-        ResidentChainLayer, ResidentChainLoss, ResidentEvalWant, evaluate_device_chain_layers,
-    };
+    use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainLoss;
     use fandhe_ai_tensor_core::Conv2dParams;
     let case = Owned::build(
         &[2, 2, 6, 6],
@@ -507,39 +505,19 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
         "GPU の Conv2d 部品は未実装なので Unsupported のはず"
     );
     // forward は train 側と同じ store・leaves で評価する（別 store では不変性の検証にならない）。
-    let mut layers = Vec::new();
-    let mut li = 0;
-    for (s, cp) in case.specs.iter().zip(&cps) {
-        layers.push(ResidentChainLayer::Conv2d {
-            weight: &leaves[li],
-            bias: s.bias.then(|| &leaves[li + 1]),
-            params: cp.clone(),
-            act: if s.relu {
-                Activation::Relu
-            } else {
-                Activation::None
-            },
-        });
-        li += 1 + usize::from(s.bias);
-    }
-    let eval = evaluate_device_chain_layers(
+    // 内部入口の参照は許可済みの #4380 ファイルのヘルパーへ閉じる。
+    let eval = super::resident_conv_forward_tests_4380::chain_forward_with_leaves(
         &store,
         &tape.0,
         &x_res.0,
         &y_res,
-        &layers,
-        ResidentChainLoss::Mse,
-        ResidentEvalWant {
-            classes: false,
-            logits: true,
-        },
+        &leaves,
+        &case.specs,
     );
     assert!(
         matches!(eval, Err(BackendError::Unsupported(_))),
-        "forward も Unsupported のはず: {:?}",
-        eval.as_ref().map(|_| ())
+        "forward も Unsupported のはず: {eval:?}"
     );
-    drop(layers);
     drop(nodes);
     drop(leaves);
     let after: Vec<Vec<u32>> = tape

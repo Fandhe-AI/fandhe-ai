@@ -254,3 +254,44 @@ pub(super) fn chain_forward(
     )?;
     Ok((loss, logits.expect("want.logits")))
 }
+
+/// #4382 の GPU 拒否テストから呼ぶ、既存の `store`・`leaves` を使う forward 評価。
+/// 内部入口の参照を許可済みファイルに閉じるため、ここへ置く（`api_surface` の許可リストは変えない）。
+/// 別 store を作らず、呼び出し側が train 側と共有する `store`・`leaves` で評価する。
+pub(super) fn chain_forward_with_leaves(
+    store: &DeviceParamStore,
+    tape: &fandhe_ai_autodiff::Tape,
+    x: &fandhe_ai_autodiff::optim::resident_input::ResidentInput,
+    y: &fandhe_ai_autodiff::optim::resident_input::ResidentInput,
+    leaves: &[fandhe_ai_autodiff::optim::ResidentLeaf<'_>],
+    specs: &[super::train_step_chain_conv_tests_4381::Spec],
+) -> Result<(), BackendError> {
+    let mut layers = Vec::new();
+    let mut li = 0;
+    for s in specs {
+        layers.push(ResidentChainLayer::Conv2d {
+            weight: &leaves[li],
+            bias: s.bias.then(|| &leaves[li + 1]),
+            params: Conv2dParams::new(s.k, s.stride, s.pad, s.dil, s.groups)?,
+            act: if s.relu {
+                Activation::Relu
+            } else {
+                Activation::None
+            },
+        });
+        li += 1 + usize::from(s.bias);
+    }
+    evaluate_device_chain_layers(
+        store,
+        tape,
+        x,
+        y,
+        &layers,
+        ResidentChainLoss::Mse,
+        ResidentEvalWant {
+            classes: false,
+            logits: true,
+        },
+    )
+    .map(|_| ())
+}
