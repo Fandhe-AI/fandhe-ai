@@ -352,3 +352,40 @@ backward（`ops.rs::layer_norm_backward_device_core` → `CudaNormBackward::laun
 - GPU なしの単体テスト: 退避キューの状態機械、既存の `validate_*`、`ops.rs` の検査（CPU 部品の `layer_norm_device_parity` が同じ契約を CPU 側で固定している）。
 - 未検証・範囲外: GB10 の実測、`fit_on` の CUDA 解放（#4510）、Graph capture 中の LayerNorm（拒否のまま）、Metal・ROCm の LayerNorm 部品。
 - 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
+
+## 19. #4506（Embedding。CU-6・CU-7）で N-6 の新設が要ると確定した記録と承認の依頼
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を使っているため、本節は §19 とした（並列の兄弟 issue が §19 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-6 は承認されていない。** 受入基準 1・2 は未達で、#4506 は所有者の承認待ちのまま開いている。
+
+### 19.1 確定事項（基準コミット `198bf1b12`）
+
+#4506 の実装には、Embedding の ids の前処理（§6 N-6）の新設が要る。§15 条件 1 は N-6 を実装 PR で新設が要ると確定した時点で個別に承認を得るとしており、承認の記録はまだない（#4506・#4501 のコメントと §15 を確認した）。条件 6 は ids の扱いを (ii-a)・(ii-b) に絞る制約であり、N-6 の新設の承認ではない。
+
+| 事実 | 出典 |
+|------|------|
+| ids は f32 符号化の `DeviceBuffer`（`[m]`）で届く。ホストでの検証は `upload_embedding_ids_checked` だけ | `crates/autodiff/src/optim/device_store/train_chain.rs:3340-3380` |
+| `gather_f32`・`scatter_add_f32` の `index` は `int` で、出力（scatter は src）と同じ形 `[m, D]` が要る。`[m]` の ids を stride の工夫で代用できない | `crates/backend-cuda/src/kernels_gather_scatter.rs` |
+| デバイス上で f32 を i32 へ変える既存の経路はない。`cast.rs` はホスト入力の `run_f32_to_i32` だけで、移設は CU-1〜CU-9 に入っていない | `crates/backend-cuda/src/cast.rs:168`、§6・§13 |
+| §5 の一般化済みヘルパーは、すべて f32 入出力だけ | `crates/backend-cuda/src/*.rs` の `resident`／`_into` |
+| §7 の起動列は Embedding を「N-6 → CU-6」「`zero_fill` → N-6 → CU-7」と書いている | §7 |
+
+### 19.2 承認を求める案（いずれも承認済みではない）
+
+| 案 | 内容 | `unsafe` の増減 | 転送予算（step 内） | CPU 契約との差 |
+|----|------|-----------------|---------------------|----------------|
+| (ii-a) 推奨 | 専用の NVRTC カーネルを 2 本新設する。`embedding_fwd_f32` は ids `[m]` と weight `[V*D]` から out `[m*D]` を作る。`embedding_bwd_f32` は出力要素 (v, d) ごとに j の昇順で f64 に加算し、最後に 1 回だけ f32 へ丸める（`padding_idx` の行は 0.0）。ids はカーネル内で CE と同じ形に復号する（有限・整数・`0 <= id < V`。違反は NaN）。起動は CE と同じく `elementwise` の子モジュールから `launch_three_buffer_resident` に載せる | 新しいブロック 0（crate 全体の数は不変）。ただし `launch_three_buffer_resident` の到達カーネルが 2 本増える（§13 が指摘する「件数が同じでも到達範囲が広がる」に当たる） | H2D 0・D2H 0・待ち 0（寸法はスカラー引数） | 不正な ids を `InvalidArgument` で事前に止められず NaN を書く（CE の前例と同じ）。部品契約の「書き込み前に `InvalidArgument`」とは非対称 |
+| (ii-b) | `cast.rs` の起動ブロックをデバイス入力へ移設し、ids の出所が `upload_embedding_ids` だけであることをバックエンドの入口で担保する。`[m]` を `[m, D]` へ広げる処理も要る | `cast.rs` の移設 1 件（承認範囲外）。出所の担保は `DeviceBufferView` に出所の印がないため tensor-core の契約変更が要る見込み（別承認） | 展開用の index・形状配列を step の外で準備しないと H2D が増える | 出所の担保が崩れると不正な ids が有効な行に化ける（条件 6 の趣旨に反する） |
+| 不採用 | (i) 検査カーネル＋失敗フラグ、(iii) D2H での読み戻し | — | D2H・待ちが予算を超える | — |
+
+### 19.3 性能の注意
+
+backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ RTX 3060 では TDR の可能性がある（推測）。測定は実装 PR で行い、参考実行として記録する（承認条件 9）。
+
+### 19.4 所有者に判断してほしい事項
+
+- (ii-a) と (ii-b) のどちらを採るか
+- (ii-a) の場合、`launch_three_buffer_resident` の到達範囲を広げてよいか。子モジュールにするか、可視性を変えるか
+- 不正な ids を NaN で表すことによる CPU 契約との差を受け入れるか（出所制約を併用するか）
+- (ii-b) の場合、tensor-core の契約変更を承認するか
+
+承認の記録が出るまで、#4506 の実装には着手しない（受入基準 3）。承認後は (ii-a) の手順（カーネル 2 本・計画型・ops.rs の結線・実機テスト）で実装する。
