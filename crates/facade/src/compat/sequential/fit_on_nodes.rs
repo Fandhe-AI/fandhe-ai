@@ -1,5 +1,5 @@
 //! `Sequential::fit_on` の「ノード経路」（LayerNorm・Embedding・MHA を含むモデル）の計画型・静的検証・
-//! 葉からチェーン入力への写像（イシュー #4495。決定記録 `docs/compat-gpu-fit-entry-decision.md`
+//! 葉からチェーン入力への写像（イシュー #4495・#4536。決定記録 `docs/compat-gpu-fit-entry-decision.md`
 //! §9 段階 3・§17）。
 //!
 //! # 役割
@@ -49,6 +49,12 @@ pub(in crate::compat) enum FitOnNode {
         num_heads: usize,
         has_bias: bool,
     },
+    /// Flatten（#4536。MHA を含む列でだけ `(1, 2)` を 1 回受ける。パラメータなし・metadata だけ）。
+    Flatten {
+        layer_index: usize,
+        start_dim: usize,
+        end_dim: usize,
+    },
 }
 
 /// f32 で厳密に表せる整数の上限（2^24）。Embedding の id は f32 で GPU へ置くため、これを超える範囲の
@@ -61,7 +67,8 @@ impl FitOnNode {
             FitOnNode::Embedding { layer_index, .. }
             | FitOnNode::LayerNorm { layer_index, .. }
             | FitOnNode::Linear { layer_index, .. }
-            | FitOnNode::Mha { layer_index, .. } => layer_index,
+            | FitOnNode::Mha { layer_index, .. }
+            | FitOnNode::Flatten { layer_index, .. } => layer_index,
         }
     }
 
@@ -72,6 +79,9 @@ impl FitOnNode {
             FitOnNode::LayerNorm { hidden, .. } => hidden,
             FitOnNode::Linear { out_features, .. } => out_features,
             FitOnNode::Mha { embed_dim, .. } => embed_dim,
+            // 幅を持たない（`L*d` は入力の系列長に依存し静的に決まらない）。末尾の Flatten は
+            // `validate_nodes` が先に拒否するので、誤って使われても幅 0 で fail-closed になる。
+            FitOnNode::Flatten { .. } => 0,
         }
     }
 
@@ -81,6 +91,7 @@ impl FitOnNode {
             FitOnNode::LayerNorm { .. } => "LayerNorm",
             FitOnNode::Linear { .. } => "Linear",
             FitOnNode::Mha { .. } => "MultiheadAttention",
+            FitOnNode::Flatten { .. } => "Flatten",
         }
     }
 }
@@ -98,10 +109,12 @@ fn act_supported(act: Activation) -> bool {
 
 /// ノード列の構造検証（チェーンの `plan_train_chain`・`plan_mha_train_chain` の静的部分の写し）。
 ///
-/// - MHA を含む列は MHA だけ（Linear・LayerNorm・Embedding との混在は学習チェーンが未対応）。
+/// - MHA を含む列は MHA・Linear・LayerNorm・Embedding・Flatten(1, 2) の混在を受ける（#4536）。Linear の
+///   活性化は `None`・`Relu` だけ（行優先の経路が持つ部品の範囲）。Flatten は先頭以外で 1 回だけ・直後に
+///   Linear か LayerNorm が必要・後ろに MHA を置けない。MHA を含まない列に Flatten は置けない。
 /// - Embedding は先頭にだけ置ける（入力が ids）。
-/// - Linear の活性化は、中間では Relu・Sigmoid・Tanh・Gelu が必須（直後が LayerNorm なら `None` も可）、
-///   末尾は `None` か同じ 4 種。
+/// - MHA を含まない列の Linear の活性化は、中間では Relu・Sigmoid・Tanh・Gelu が必須（直後が LayerNorm なら
+///   `None` も可）、末尾は `None` か同じ 4 種。
 /// - 幅 0 の Embedding・LayerNorm・最終出力、語彙が f32 で厳密に表せない Embedding は拒否する。
 pub(in crate::compat) fn validate_nodes(
     nodes: &[FitOnNode],
@@ -111,15 +124,7 @@ pub(in crate::compat) fn validate_nodes(
         return Err(unsupported(format!("{ctx}: ノード列が空（fail-closed）")));
     };
     let has_mha = nodes.iter().any(|n| matches!(n, FitOnNode::Mha { .. }));
-    if has_mha && let Some(other) = nodes.iter().find(|n| !matches!(n, FitOnNode::Mha { .. })) {
-        return Err(unsupported(format!(
-            "{ctx}: 層 {}（{}）は MultiheadAttention と同じ列に置けない（常駐学習チェーンは\
-             MHA だけの列のみ対応。MHA と Linear・LayerNorm・Embedding の混在は未対応。\
-             決定記録 §17 #4495）",
-            other.layer_index(),
-            other.kind()
-        )));
-    }
+    validate_flatten(nodes, has_mha, ctx)?;
     // 位置の規則は活性化の規則より先に判定する（原因として分かりやすい理由を先に返す）。
     if let Some((_, n)) = nodes
         .iter()
@@ -181,7 +186,10 @@ pub(in crate::compat) fn validate_nodes(
                 ..
             } => {
                 let next_is_ln = matches!(nodes.get(i + 1), Some(FitOnNode::LayerNorm { .. }));
-                let ok = if next_is_ln && activation == Activation::None {
+                let ok = if has_mha {
+                    // MHA を含む列（#4536）は行優先の経路で、Linear は `None`・`Relu` だけ（中間の `None` も可）。
+                    matches!(activation, Activation::None | Activation::Relu)
+                } else if next_is_ln && activation == Activation::None {
                     true
                 } else if i == n_last {
                     activation == Activation::None || act_supported(activation)
@@ -192,7 +200,8 @@ pub(in crate::compat) fn validate_nodes(
                     return Err(unsupported(format!(
                         "{ctx}: 層 {layer_index}（Linear）の活性化 {activation:?} は常駐チェーンの\
                          規則に合わない（中間の Linear は Relu・Sigmoid・Tanh・Gelu が必須で、\
-                         直後が LayerNorm の場合だけ活性化なしも可。末尾は活性化なしか同じ 4 種）"
+                         直後が LayerNorm の場合だけ活性化なしも可。末尾は活性化なしか同じ 4 種。\
+                         MultiheadAttention を含む列の Linear は活性化なしか Relu だけ）"
                     )));
                 }
             }
@@ -208,12 +217,64 @@ pub(in crate::compat) fn validate_nodes(
                     )));
                 }
             }
+            // 位置・次元の規則は `validate_flatten` が先に判定済み。
+            FitOnNode::Flatten { .. } => {}
         }
     }
     if last.out_width() == 0 {
         return Err(unsupported(format!(
             "{ctx}: 最終出力の幅が 0 のため GPU の学習ループでは未対応"
         )));
+    }
+    Ok(())
+}
+
+/// Flatten の構造検証（チェーン `mha_train::plan_mha_train_chain` の Flatten 規則の写し。#4536）。
+/// 位置・回数・次元・前後の層だけを見て、データには依存しない。MHA を含まない列に Flatten があれば
+/// 拒否する（dense チェーンは Flatten を持たない）。
+fn validate_flatten(nodes: &[FitOnNode], has_mha: bool, ctx: &str) -> Result<(), BackendError> {
+    let mut seen_flatten = false;
+    for (i, node) in nodes.iter().enumerate() {
+        match *node {
+            FitOnNode::Flatten {
+                layer_index,
+                start_dim,
+                end_dim,
+            } => {
+                if !has_mha {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Flatten）は MultiheadAttention を含む列でだけ置ける\
+                         （常駐学習チェーンの Linear・LayerNorm・Embedding だけの列は Flatten 未対応）"
+                    )));
+                }
+                if i == 0 || seen_flatten {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Flatten）は先頭以外で 1 回だけ置ける（系列ノードの後）"
+                    )));
+                }
+                if (start_dim, end_dim) != (1, 2) {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Flatten）は start_dim = 1・end_dim = 2 だけが対応\
+                         （[B, L, d] → [B, L·d]。実際は ({start_dim}, {end_dim})）"
+                    )));
+                }
+                if !matches!(
+                    nodes.get(i + 1),
+                    Some(FitOnNode::Linear { .. } | FitOnNode::LayerNorm { .. })
+                ) {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Flatten）の直後に Linear か LayerNorm が必要"
+                    )));
+                }
+                seen_flatten = true;
+            }
+            FitOnNode::Mha { layer_index, .. } if seen_flatten => {
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {layer_index}（MultiheadAttention）は Flatten の後に置けない"
+                )));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

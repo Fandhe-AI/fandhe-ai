@@ -646,6 +646,10 @@ mod fit_on_parity_tests_4378;
 #[cfg(test)]
 mod fit_on_seq_layers_tests_4495;
 
+// イシュー #4536: MHA と Linear・LayerNorm・Embedding・Flatten の混在モデルの E1 解除（CPU）の結合テスト。
+#[cfg(test)]
+mod fit_on_mha_mix_tests_4536;
+
 // イシュー #4494: CNN 層（Conv2d・MaxPool2d・Flatten）の E1 を CPU で解除した `fit_on` のテスト。
 #[cfg(test)]
 mod fit_on_cnn_tests_4494;

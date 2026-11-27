@@ -230,6 +230,10 @@ pub(in crate::compat) fn chain_nodes<'a, 't>(
                     num_heads,
                 }
             }
+            // Flatten はパラメータを持たない（葉を消費しない。#4536）。
+            FitOnNode::Flatten {
+                start_dim, end_dim, ..
+            } => ResidentChainNode::Flatten { start_dim, end_dim },
         });
     }
     cur.next().is_none().then_some(out)
@@ -278,7 +282,9 @@ pub(in crate::compat) fn chain_layers<'a, 't>(
                 out_bias,
                 num_heads,
             }),
-            // `chain_nodes` が作らない種別。
+            // `chain_nodes` が作らない種別。Flatten の入る計画（MHA 列。#4536）は eval チェーンが受けない
+            // ため、E1 の `eval_chain_is_buildable` が検証データ付きを store 生成前に拒否し、ここへは届かない
+            // （届いたら内部契約違反として呼び出し側の `ok_or_else` が型付きエラーにする）。
             _ => None,
         })
         .collect()

@@ -68,12 +68,13 @@
 //!   - **対応バックエンドは CPU だけ**（CUDA・Metal・ROCm は既定の `Unsupported`。デバイス入出力の起動経路に
 //!     新しい `unsafe` が要るため、決定記録 §14 に従い本イシューでは実装しない）。Graph capture は試さない
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
-//! - **MultiheadAttention ノード（イシュー #4390）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
-//!   を受ける。**MHA だけの列**（rank 3 の `[B, L, E]` 入力・MSE・SGD）で、Linear・LayerNorm との混在は
-//!   `Unsupported`。経路は本体と独立の専用モジュール（`train_chain/mha_train.rs`）に置き、確保再利用・
-//!   Graph capture・`PART_*` の能力ラッチは使わない。CPU 部品だけ（`multihead_attention_{forward,backward}_device_tracked`）。
-//!   失敗の境界は LayerNorm と同じ（最終層の backward までの `Unsupported` は書き込み前・以降は
-//!   `KernelLaunchFailed` へ変換して poison）
+//! - **MultiheadAttention ノード（イシュー #4390・#4536）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
+//!   を受ける。MHA（rank 3 の `[B, L, E]`）に加え、Linear・LayerNorm・Embedding・Flatten(1, 2) との**混在列**
+//!   （系列の領域は行空間 `[B*L, d]` で行優先に通し、Flatten 後は `[B, L*d]`。MSE・SGD。Conv2d・MaxPool2d・
+//!   Residual との混在・CE は `Unsupported`／`InvalidArgument`）。経路は本体と独立の専用モジュール
+//!   （`train_chain/mha_train.rs`）に置き、確保再利用・Graph capture・`PART_*` の能力ラッチは使わない。
+//!   CPU 部品だけ。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
+//!   以降は `KernelLaunchFailed` へ変換して poison）
 //! - **Embedding ノード（イシュー #4388）**: 同じ内部入口で、ノード 0 にだけ [`ResidentChainNode::Embedding`]
 //!   （重み `[V, D]`・`padding_idx` 任意）を置ける（ノード 1 以降は `Unsupported`）。入力 `x` は
 //!   `upload_embedding_ids` が検証して置いた `[m]` の ids ハンドルだけ（生の f32 入力・CE 目標・別の語彙数で
@@ -312,8 +313,9 @@ pub enum ResidentChainNode<'a, 't> {
     },
     /// MultiheadAttention（self-attention。`batch_first = true`・マスクなし・非 causal・kdim = vdim = E。
     /// イシュー #4390）。入力は `[B, L, E]`（rank 3）で、weight は `[E, E]`・bias は `[E]`。bias は 4 つとも
-    /// `Some` か 4 つとも `None`。**MHA だけのノード列**（連続可）で、Linear・LayerNorm との混在は対象外
-    /// （rank 3 と rank 2 の接続は後続）。損失は MSE（mean）・更新は SGD に限る。部品は
+    /// `Some` か 4 つとも `None`。連続可で、**Linear・LayerNorm・Embedding・Flatten(1, 2) との混在も受ける**
+    /// （#4536。Flatten の後ろには MHA を置けない。Conv2d・MaxPool2d・Residual との混在は対象外）。
+    /// 損失は MSE（mean）・更新は SGD に限る。部品は
     /// `multihead_attention_{forward,backward}_device_tracked`（CPU のみ実装）。
     MultiheadAttention {
         q_weight: &'a ResidentLeaf<'t>,
@@ -354,6 +356,8 @@ pub enum ResidentChainNode<'a, 't> {
     /// Conv・Pool 領域（rank 4）と Linear 領域（rank 2）をつなぐ Flatten（イシュー #4385）。受けるのは
     /// `start_dim == 1`・`end_dim == 3`（`[N, C, H, W]` → `[N, C·H·W]`）だけで、Conv2d・MaxPool2d の直後に
     /// 列内で 1 回だけ置け、直後に Linear を 1 つ以上置く（それ以外の位置・次元は `Unsupported`）。
+    /// MHA を含む列では `(1, 2)`（`[B, L, d]` → `[B, L*d]`）だけを系列の領域で 1 回受ける（#4536。直後に
+    /// Linear か LayerNorm が要る）。
     /// 出力 shape は Tape の `Var::flatten` と同じ `flatten_out_shape` で求める。metadata だけの reshape で
     /// 専用の部品を持たず、直後の Linear が入力 shape `[N, F]` として吸収する。損失は MSE または CE（#4489）。
     Flatten { start_dim: usize, end_dim: usize },
@@ -1198,7 +1202,7 @@ impl DeviceParamStore {
             .iter()
             .any(|n| matches!(n, ResidentChainNode::MultiheadAttention { .. }))
         {
-            return self.train_step_mha_chain_once(tape, x, y, nodes, mode);
+            return self.train_step_mha_chain_once(tape, x, y, nodes, mode, allow_final_activation);
         }
         let plan =
             self.precheck_train_chain_nodes(tape, x, y, nodes, mode, allow_final_activation)?;
@@ -2149,10 +2153,10 @@ impl DeviceParamStore {
                 }
                 ResidentChainNode::MultiheadAttention { .. } => {
                     // MHA を含む列は `train_step_device_chain_nodes_once` が専用経路へ渡すため通常は届かない
-                    // （混在列は専用経路が `Unsupported` で拒否する）。防御として書き込み前の型付きエラーにする。
+                    // （混在列の受理・拒否は専用経路が決める。#4536）。防御として書き込み前の型付きエラーにする。
                     return Err(BackendError::Unsupported(
-                        "DeviceParamStore::train_step_device_chain: MultiheadAttention nodes must \
-                         form the whole chain"
+                        "DeviceParamStore::train_step_device_chain: a MultiheadAttention node \
+                         reached the dense planner (internal error)"
                             .to_string(),
                     ));
                 }

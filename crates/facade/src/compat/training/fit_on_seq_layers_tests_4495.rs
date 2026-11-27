@@ -31,14 +31,14 @@ const VOCAB: usize = 9;
 const SEED: u64 = 20261127;
 
 /// 決定的な f32 データ（`[n, cols]` 以外の shape も指定できる）。
-fn fdata(shape: &[usize], salt: f32) -> Tensor<f32> {
+pub(super) fn fdata(shape: &[usize], salt: f32) -> Tensor<f32> {
     let n: usize = shape.iter().product();
     let v = (0..n).map(|k| ((k as f32) * 0.37 + salt).sin()).collect();
     Tensor::new(v, shape).expect("fixture")
 }
 
 /// ids（f32 の整数値）`shape`。語彙 `VOCAB` の範囲内。
-fn ids(shape: &[usize], salt: usize) -> Tensor<f32> {
+pub(super) fn ids(shape: &[usize], salt: usize) -> Tensor<f32> {
     let n: usize = shape.iter().product();
     let v = (0..n)
         .map(|k| ((k * 5 + salt * 3 + 1) % VOCAB) as f32)
@@ -144,7 +144,7 @@ fn run<T: FitTarget>(
     })
 }
 
-fn flat(t: &Tensor<f32>) -> Vec<f32> {
+pub(super) fn flat(t: &Tensor<f32>) -> Vec<f32> {
     t.contiguous().as_slice().expect("contiguous").to_vec()
 }
 
@@ -236,7 +236,7 @@ fn compare<T: FitTarget>(
 
 /// 他テストの RNG 消費による撮り直しを最大 8 回許す。
 #[allow(clippy::too_many_arguments)]
-fn compare_retry<T: FitTarget>(
+pub(super) fn compare_retry<T: FitTarget>(
     label: &str,
     build: fn() -> Sequential,
     loss: Loss,
@@ -466,6 +466,18 @@ fn leaf_order_maps_every_model_onto_chain_nodes() {
         ("B", model_b()),
         ("C", model_c()),
         ("D", model_d()),
+        // Flatten（パラメータなし）を挟む MHA 列（#4536）。
+        (
+            "E",
+            Sequential::new()
+                .add_embedding(VOCAB, 4, None, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 2)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_linear(12, 3, 3)
+                .unwrap(),
+        ),
     ] {
         let plan = model.fit_on_layer_plan("ctx").expect("plan");
         let nodes = plan.nodes.as_ref().expect("node plan");
@@ -474,7 +486,12 @@ fn leaf_order_maps_every_model_onto_chain_nodes() {
         let leaves = store.snapshot_resident_params(&tape.0).unwrap();
         assert_eq!(leaves.len(), model.trainable_parameters().len(), "{name}");
         assert!(chain_nodes(nodes, &leaves).is_some(), "{name}");
-        assert!(chain_layers(nodes, &leaves).is_some(), "{name}");
+        // Flatten を含む計画は eval チェーンの層記述へ写せない（E1 が検証データ付きを拒否する）。
+        assert_eq!(
+            chain_layers(nodes, &leaves).is_some(),
+            name != "E",
+            "{name}"
+        );
         // 1 つ余らせる・足りなくすると写像は None（過不足は内部契約違反として検出される）。
         assert!(chain_nodes(nodes, &leaves[1..]).is_none(), "{name}");
         // P5 の公開入口は変わらず拒否する。
@@ -490,7 +507,7 @@ fn leaf_order_maps_every_model_onto_chain_nodes() {
 
 // ---------------------------------------------------------------- (c) 拒否とエラーの対応表
 
-fn params_bits_of(m: &Sequential) -> Vec<Vec<u32>> {
+pub(super) fn params_bits_of(m: &Sequential) -> Vec<Vec<u32>> {
     bits(
         &m.trainable_parameters()
             .into_iter()
@@ -499,7 +516,7 @@ fn params_bits_of(m: &Sequential) -> Vec<Vec<u32>> {
     )
 }
 
-fn norm(e: AutodiffError) -> String {
+pub(super) fn norm(e: AutodiffError) -> String {
     format!("{e:?}").replace("Sequential::fit_on:", "Sequential::fit:")
 }
 
@@ -602,8 +619,10 @@ fn chain_unsupported_configs_are_rejected_by_e1_before_any_write() {
     let e = m.fit_on(Device::Cpu, &xm, &yi, cfg).expect_err("MHA × CE");
     assert!(is_unsupported(&e), "{e:?}");
 
-    // Embedding → MHA → Linear（受け入れ条件 3 の構成）: 学習チェーンが MHA と他ノードの混在を受けないため
-    // E1 で拒否する。この境界が変わったら（混在が実装されたら）このテストを更新する。
+    // Embedding → MHA → Linear（Flatten なし。#4536 で常駐チェーンは混在を受けるようになった）: E1 は通るが、
+    // ホストの Linear は rank 3 を拒否する（`gemm_out_shape`）。ホストの `fit` と同じ `Shape` エラーを、
+    // 最初の更新より前に返す（パラメータは bit 不変）。受け入れ形は Flatten(1, 2) を挟む
+    // `fit_on_mha_mix_tests_4536` が担う。
     let mixed = || {
         Sequential::new()
             .add_embedding(VOCAB, 4, None, 1)
@@ -613,14 +632,45 @@ fn chain_unsupported_configs_are_rejected_by_e1_before_any_write() {
             .add_linear(4, 2, 3)
             .unwrap()
     };
+    let (xi, yf) = (ids(&[6, 3], 0), fdata(&[6, 3, 2], 0.1));
+    let h = compiled(mixed(), sgd(), Loss::Mse).fit(&xi, &yf, cfg);
     let mut m = compiled(mixed(), sgd(), Loss::Mse);
     let before = params_bits_of(&m);
     let e = m
-        .fit_on(Device::Cpu, &ids(&[6, 3], 0), &fdata(&[6, 3, 2], 0.1), cfg)
+        .fit_on(Device::Cpu, &xi, &yf, cfg)
         .expect_err("Embedding → MHA → Linear");
-    assert!(is_unsupported(&e), "{e:?}");
-    assert!(format!("{e:?}").contains("MultiheadAttention"), "{e:?}");
+    assert!(matches!(e, AutodiffError::Shape(_)), "{e:?}");
+    assert_eq!(norm(h.expect_err("host")), norm(e));
     assert_eq!(params_bits_of(&m), before);
+
+    // MHA 列の範囲外は E1 の `Unsupported`（パラメータは bit 不変）: Flatten の次元・2 回目の Flatten・
+    // Linear の Sigmoid。
+    let mha_flat = |dims: (usize, usize), twice: bool, act_sigmoid: bool| {
+        let mut s = Sequential::new()
+            .add_embedding(VOCAB, 4, None, 1)
+            .unwrap()
+            .add_multihead_attention(4, 2, 2)
+            .unwrap()
+            .add_flatten(dims.0, dims.1);
+        if twice {
+            s = s.add_flatten(1, 2);
+        }
+        s = s.add_linear(12, 2, 3).unwrap();
+        if act_sigmoid { s.add_sigmoid() } else { s }
+    };
+    for (name, model) in [
+        ("Flatten(1, 3)", mha_flat((1, 3), false, false)),
+        ("Flatten twice", mha_flat((1, 2), true, false)),
+        ("Sigmoid Linear", mha_flat((1, 2), false, true)),
+    ] {
+        let mut m = compiled(model, sgd(), Loss::Mse);
+        let before = params_bits_of(&m);
+        let e = m
+            .fit_on(Device::Cpu, &xi, &fdata(&[6, 2], 0.1), cfg)
+            .expect_err(name);
+        assert!(is_unsupported(&e), "{name}: {e:?}");
+        assert_eq!(params_bits_of(&m), before, "{name}");
+    }
 
     // Adam・AdamW のノード版は未対応（#4490）。
     let xa = ids(&[6], 0);
