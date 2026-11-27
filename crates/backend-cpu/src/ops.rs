@@ -1617,6 +1617,40 @@ impl BackendOps for CpuBackendOps {
         )
         .map(|_| ())
     }
+    /// 常駐チェーンの Embedding forward（#4388）。`Var::embedding` の gather と bit 一致（行コピー）。
+    fn embedding_forward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::embedding_forward_device_core(ids, weight, None)?.ok_or_else(no_output)
+    }
+
+    /// [`Self::embedding_forward_device_tracked`] の `out` 書き込み版（#4388）。
+    fn embedding_forward_device_into_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::embedding_forward_device_core(ids, weight, Some(out)).map(|_| ())
+    }
+
+    /// 常駐チェーンの Embedding backward（重み勾配を `grad` の範囲へ上書き。#4388）。
+    fn embedding_backward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        g_layout: DeviceMatrixLayout,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::embedding_backward_device_core(ids, g, g_layout, target, grad)
+    }
+
     /// dW の GEMM（bias 縮約の融合を含む）のデバイス版（#3253）。bit 一致の比較先はホストの
     /// `gemm_fp32_strict_into`＋`reduce_bias_grad_rows`。`bias` が `Some` なら必ず書いて `true` を返す。
     #[allow(clippy::too_many_arguments)]

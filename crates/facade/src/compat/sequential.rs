@@ -195,6 +195,11 @@ mod train_step_chain_final_activation_tests_4373;
 #[cfg(test)]
 mod train_step_chain_layer_norm_tests_4387;
 
+// イシュー #4388: 常駐チェーンの先頭 Embedding（ノード列版の内部入口と `upload_embedding_ids`）と、同一デバイスの
+// 独立した参照経路（Tape 側の演算だけ）の一致（CPU は bit 一致・CUDA／Metal は部品未実装のためテストなし）。
+#[cfg(test)]
+mod train_step_chain_embedding_tests_4388;
+
 // イシュー #4380: 常駐チェーンの Conv2d forward と Tape 参照の bit 一致（CPU）・E1 が Conv2d を拒否したままであること。
 #[cfg(test)]
 mod resident_conv_forward_tests_4380;
