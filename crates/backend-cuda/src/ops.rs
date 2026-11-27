@@ -39,9 +39,9 @@ use fandhe_ai_tensor_core::{
     PagedAttentionArgs, PagedKvLayout, Pool2dParams, QrFactors, ScalarBinaryOp, ScalarUnaryOp,
     ScatterReduce, SegmentKey, SegmentResource, SegmentRun, ShapeError, SvdFactors, Tensor,
     TrainChainCapturePlan, UnaryElementwiseOp, adaptive_pool2d_out_shape, batch_norm_layout,
-    gather_out_shape, im2col_out_shape, interpolate_out_shape_for_mode, one_hot_out_shape,
-    pad_out_shape, pool2d_out_shape, reduce_out_shape, require_same_shape, row_norm_layout,
-    row_softmax_layout, scatter_out_shape, sort_out_shape, topk_out_shape,
+    conv2d_out_shape, gather_out_shape, im2col_out_shape, interpolate_out_shape_for_mode,
+    one_hot_out_shape, pad_out_shape, pool2d_out_shape, reduce_out_shape, require_same_shape,
+    row_norm_layout, row_softmax_layout, scatter_out_shape, sort_out_shape, topk_out_shape,
     validate_paged_attention, validate_paged_kv_append,
 };
 // `TypedOps` は意図的に `use` しない（`crate::typed_bf16` 参照）。
@@ -464,6 +464,222 @@ pub struct CudaBackendOps {
 }
 
 impl CudaBackendOps {
+    /// `conv2d_forward_device_tracked` の本体（イシュー #4502。親 #4487。監査記録
+    /// `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+    ///
+    /// 手順は `activation_forward_device_core` と同じ: デバイス → ハンドル型 → act（未対応は書き込み前に
+    /// `Unsupported`）→ rank・kernel_size → `conv2d_out_shape`／`im2col_out_shape` → bias の shape →
+    /// 要素数の overflow・`i32` 上限 → 世代・poison 検査 → 空形状の扱い → 各ハンドルの実長（等値）→
+    /// 出力確保（呼び出し元へ渡るため `static_cuda_memory`）→ 起動列（`CudaIm2col::launch_conv2d_forward`）。
+    /// すべての検査は最初の起動より前に済ませる。`download`・`synchronize`・H2D／D2H はしない。
+    /// ホストへ黙って落とさない（未対応は `Unsupported`）。
+    fn conv2d_forward_device_core(
+        &self,
+        input: &DeviceBuffer<f32>,
+        weight: DeviceBufferView<'_>,
+        bias: Option<DeviceBufferView<'_>>,
+        params: &Conv2dParams,
+        act: Activation,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        const NAME: &str = "conv2d_forward_device_tracked";
+        let device_id = Device::Cuda(self.ordinal);
+        if input.device() != device_id || weight.device() != device_id {
+            return Err(BackendError::DeviceMismatch);
+        }
+        if let Some(b) = bias.as_ref()
+            && b.device() != device_id
+        {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let relu = match act {
+            Activation::None => false,
+            Activation::Relu => true,
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "{NAME}: unsupported activation {act:?}"
+                )));
+            }
+        };
+        let w_shape = weight.shape();
+        if w_shape.len() != 4 {
+            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 4,
+                actual: w_shape.len(),
+            }));
+        }
+        if [w_shape[2], w_shape[3]] != params.kernel_size() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: weight kernel {:?} != params.kernel_size {:?}",
+                [w_shape[2], w_shape[3]],
+                params.kernel_size()
+            )));
+        }
+        let out_shape = conv2d_out_shape(input.shape(), w_shape, params)
+            .map_err(BackendError::ShapeMismatch)?;
+        im2col_out_shape(input.shape(), params).map_err(BackendError::ShapeMismatch)?;
+        let cout = w_shape[0];
+        if let Some(b) = bias.as_ref()
+            && b.shape() != [cout]
+        {
+            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                lhs: b.shape().to_vec(),
+                rhs: vec![cout],
+            }));
+        }
+        let out_numel = out_shape
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or(BackendError::ShapeMismatch(
+                ShapeError::ElementCountOverflow,
+            ))?;
+        if i32::try_from(out_numel).is_err() {
+            return Err(BackendError::Unsupported(format!(
+                "{NAME}: output numel={out_numel} must fit in i32 (kernel argument type)"
+            )));
+        }
+
+        let resident_generations = [
+            Some(input.generation()),
+            Some(weight.buffer().generation()),
+            bias.as_ref().map(|b| b.buffer().generation()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+
+        if out_numel == 0 {
+            // 早期 return でも poison 状態・世代は fail-closed に検査する
+            // （`activation_forward_device_core` の `numel == 0` と同じ理由）。
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(&out_shape)?;
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(empty);
+        }
+
+        // ハンドル型は空出力の早期 return の後で確かめる（`linear_forward_device` と同じ順。空出力は
+        // 世代・poison を検査したうえで確保経路へ進み、ハンドルの実体を読まない）。
+        let input_handle = input
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let weight_handle = weight
+            .buffer()
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let bias_handle = bias
+            .as_ref()
+            .map(|b| {
+                b.buffer()
+                    .downcast_handle::<CudaBufferHandle>()
+                    .ok_or(BackendError::DeviceMismatch)
+            })
+            .transpose()?;
+        // 実長は等値で確かめる（`CudaStorage::view` は範囲外で panic するため先に拒否する）。
+        let Some(input_full) = input_handle.storage.as_ref() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{NAME}: input buffer has numel > 0 but no device allocation"
+            )));
+        };
+        if input_full.len() != input.numel() {
+            return Err(BackendError::ShapeMismatch(
+                ShapeError::ElementCountMismatch {
+                    expected: input.numel(),
+                    actual: input_full.len(),
+                },
+            ));
+        }
+        let Some(weight_full) = weight_handle.storage.as_ref() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{NAME}: weight buffer has numel > 0 but no device allocation"
+            )));
+        };
+        if weight
+            .offset()
+            .checked_add(weight.numel())
+            .is_none_or(|end| end > weight_full.len())
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: weight view range exceeds backing buffer (offset={}, numel={})",
+                weight.offset(),
+                weight.numel()
+            )));
+        }
+        let bias_src = match (bias.as_ref(), bias_handle) {
+            (Some(b), Some(h)) => {
+                let Some(full) = h.storage.as_ref() else {
+                    return Err(BackendError::DeviceAllocationFailed(format!(
+                        "{NAME}: bias buffer has numel > 0 but no device allocation"
+                    )));
+                };
+                if b.offset()
+                    .checked_add(b.numel())
+                    .is_none_or(|end| end > full.len())
+                {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "{NAME}: bias view range exceeds backing buffer (offset={}, numel={})",
+                        b.offset(),
+                        b.numel()
+                    )));
+                }
+                Some((full, b.offset()))
+            }
+            _ => None,
+        };
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        // 出力は呼び出し元へ escape するため `static_cuda_memory` で確保する。
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let mut out_buf = mem.alloc_zeroed(&out_shape)?;
+        let out_storage = cuda_storage_mut(&mut out_buf, out_numel, "conv2d_forward_device: out")?;
+        let (im2col, gemm, ew) = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || {
+                Ok((
+                    context_cache::cached_im2col(&device)?,
+                    context_cache::cached_gemm(&device)?,
+                    context_cache::cached_elementwise(&device)?,
+                ))
+            },
+        )?;
+        let input_arg = input_full.as_arg();
+        self.with_driver_call(&resident_generations, map_conv_forward_error, || {
+            im2col.launch_conv2d_forward(
+                crate::im2col::ConvForwardArgs {
+                    gemm: &gemm,
+                    elementwise: &ew,
+                    input: &input_arg,
+                    in_shape: input.shape(),
+                    weight: weight_full,
+                    weight_offset: weight.offset(),
+                    weight_shape: w_shape,
+                    bias: bias_src,
+                    params,
+                    relu,
+                },
+                out_storage,
+            )
+        })?;
+        // `download` しない: 同期点は呼び出し元へ集約される（同一ストリーム FIFO）。
+        Ok(out_buf)
+    }
     /// `linear_forward_device`／`linear_forward_device_into_tracked` が共有する入力検査
     /// （デバイス・rank・shape・bias・活性化・`k == 0`）。戻り値は `(m, k, n, act_relu)`。
     /// 検査の内容と順序は #3205 以前の `linear_forward_device` 本体と同一（切り出しのみ）。
@@ -2423,6 +2639,17 @@ fn map_im2col_error(err: CudaError) -> BackendError {
         CudaError::InvalidIm2colShape { .. } => {
             BackendError::ShapeMismatch(ShapeError::ElementCountOverflow)
         }
+        other => map_cuda_error(other),
+    }
+}
+
+/// 常駐 Conv2d forward（`im2col.rs::CudaIm2col::launch_conv2d_forward`）のエラーを `BackendError`
+/// へ写す（イシュー #4502）。上限超過は `Unsupported`、形状・長さの内部契約違反は
+/// `InvalidArgument`（`map_im2col_error` の `ElementCountOverflow` 写像と違い詳細を保つ）。
+fn map_conv_forward_error(err: CudaError) -> BackendError {
+    match err {
+        CudaError::Im2colSizeLimitExceeded { .. } => BackendError::Unsupported(err.to_string()),
+        CudaError::InvalidIm2colShape { detail } => BackendError::InvalidArgument(detail),
         other => map_cuda_error(other),
     }
 }
@@ -5114,6 +5341,21 @@ impl BackendOps for CudaBackendOps {
         // execution-design.md` の契約どおり。同一ストリーム FIFO により
         // 次層カーネルは前層の出力完了後に実行される）。
         Ok(c_dev_buf)
+    }
+
+    /// 常駐チェーンの Conv2d forward（イシュー #4502。親 #4487）。本体は
+    /// [`Self::conv2d_forward_device_core`]（検査順・起動列・bit 一致の根拠・同期しない契約）。
+    /// `DispatchFailureCell` は使わない（CUDA は共有コマンドバッファのバッチングを持たない）。
+    fn conv2d_forward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        weight: DeviceBufferView<'_>,
+        bias: Option<DeviceBufferView<'_>>,
+        params: &Conv2dParams,
+        act: Activation,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.conv2d_forward_device_core(input, weight, bias, params, act)
     }
 
     /// [`Self::linear_forward_device`] と同じ融合カーネルで、呼び出し元が持つ既存の出力バッファ
@@ -11066,6 +11308,104 @@ mod tests {
         assert!(
             matches!(result, Err(BackendError::DeviceMismatch)),
             "CPU デバイスの a は DeviceMismatch で拒否されるはず: {result:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // `CudaBackendOps::conv2d_forward_device_tracked`（イシュー #4502）の、driver に触れない
+    // 検査のテスト（CI で実行可能。実機の bit 比較は #4509・facade の `#[ignore]` テスト）。
+    // ---------------------------------------------------------------
+
+    fn conv_params_2x2() -> Conv2dParams {
+        Conv2dParams::new([2, 2], [1, 1], [0, 0], [1, 1], 1).unwrap()
+    }
+
+    /// 検査は driver へ触れる前に済む。戻り値は `conv2d_forward_device_tracked` の結果。
+    fn conv_forward_with(
+        ordinal: usize,
+        input: &DeviceBuffer<f32>,
+        w_shape: &[usize],
+        bias_shape: Option<&[usize]>,
+        act: Activation,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let cuda = CudaBackendOps::new(ordinal);
+        let w_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let w = DeviceBufferView::new(&w_buf, 0, w_shape).expect("weight view");
+        let b_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let bias = bias_shape.map(|s| DeviceBufferView::new(&b_buf, 0, s).expect("bias view"));
+        let token = DispatchFailureCell::default();
+        cuda.conv2d_forward_device_tracked(input, w, bias, &conv_params_2x2(), act, &token)
+    }
+
+    #[test]
+    fn conv2d_forward_device_rejects_device_mismatch_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let cpu_in = DeviceBuffer::new(Device::Cpu, vec![1, 1, 3, 3], Box::new(EmptyHandle));
+        let r = conv_forward_with(ordinal, &cpu_in, &[1, 1, 2, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+        let other = unique_test_ordinal();
+        let x = empty_buf(other, vec![1, 1, 3, 3], 0);
+        let r = conv_forward_with(ordinal, &x, &[1, 1, 2, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+    }
+
+    #[test]
+    fn conv2d_forward_device_rejects_unsupported_activation_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        for act in [Activation::Gelu, Activation::Tanh, Activation::Sigmoid] {
+            let r = conv_forward_with(ordinal, &x, &[1, 1, 2, 2], None, act);
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "{act:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conv2d_forward_device_rejects_bad_shapes_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        // weight の rank 不一致。
+        let r = conv_forward_with(ordinal, &x, &[1, 1, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // weight の kernel が params と不一致。
+        let r = conv_forward_with(ordinal, &x, &[1, 1, 3, 3], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // weight の入力チャネルが groups と不一致。
+        let r = conv_forward_with(ordinal, &x, &[1, 2, 2, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // bias の shape が [Cout] でない。
+        let r = conv_forward_with(ordinal, &x, &[2, 1, 2, 2], Some(&[3]), Activation::Relu);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // 入力 rank 不一致。
+        let x3 = empty_buf(ordinal, vec![1, 3, 3], 0);
+        let r = conv_forward_with(ordinal, &x3, &[1, 1, 2, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+    }
+
+    /// poison 済み ordinal では出力 0 要素の早期 return も fail-closed に拒否される。
+    #[test]
+    fn conv2d_forward_device_rejects_on_poisoned_ordinal_even_via_empty_output() {
+        let ordinal = unique_test_ordinal();
+        poison_ordinal(ordinal);
+        let x = empty_buf(ordinal, vec![0, 1, 3, 3], 0);
+        let r = conv_forward_with(ordinal, &x, &[1, 1, 2, 2], None, Activation::None);
+        assert!(
+            matches!(r, Err(BackendError::DeviceContextPoisoned(_))),
+            "{r:?}"
+        );
+    }
+
+    /// 旧世代の入力バッファは出力 0 要素の早期 return でも `StaleDeviceGeneration` で拒否される。
+    #[test]
+    fn conv2d_forward_device_rejects_stale_generation_even_via_empty_output() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![0, 1, 3, 3], 1);
+        let r = conv_forward_with(ordinal, &x, &[1, 1, 2, 2], None, Activation::None);
+        assert!(
+            matches!(r, Err(BackendError::StaleDeviceGeneration { .. })),
+            "{r:?}"
         );
     }
 

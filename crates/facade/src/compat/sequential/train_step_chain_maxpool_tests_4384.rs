@@ -22,9 +22,10 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA・Metal・ROCm の Conv2d・MaxPool2d 常駐部品は未実装（既定の `Unsupported`）なので、**同一デバイス比較は
-//! GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` とパラメータの bit 不変だけを確かめる。
-//! このチェーンは Conv2d の forward で先に止まり MaxPool2d の部品まで届かないため、MaxPool2d の 2 部品は
+//! Metal・ROCm の Conv2d 常駐部品と、CUDA の Conv2d backward（#4503）・MaxPool2d は未実装（既定の
+//! `Unsupported`）なので、**同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の
+//! `Unsupported` とパラメータの bit 不変だけを確かめる。このチェーンは Metal では Conv2d の forward で先に止まり
+//! MaxPool2d の部品まで届かない（CUDA は Conv2d forward〈#4502〉を通る）ため、MaxPool2d の 2 部品は
 //! バックエンドへ直接呼んで `Unsupported` を固定する。GPU 部品を実装したら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
@@ -692,7 +693,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d・MaxPool2d 部品は未実装なので Unsupported のはず"
+        "GPU は未実装の部品（Conv2d backward〈CUDA は #4503〉・MaxPool2d ほか）で Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape

@@ -11,7 +11,7 @@
 //!   [`super::evaluate_device_chain_loss`] と同じ本体へ委譲し、挙動（追加の割り当て・呼び出し順・出力）を
 //!   変えない。Conv2d を含む層列は本ファイルの forward を通り、MultiheadAttention を含む層列は
 //!   `mha_eval`（イシュー #4389。MHA だけの層列のみ受理）へ回す。
-//! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU のみ実装。CUDA・Metal・ROCm は
+//! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU と CUDA〈#4502〉が実装。Metal・ROCm は
 //!   既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）
@@ -21,7 +21,8 @@
 //!   Flatten・Linear は `Unsupported`。最終出力が rank 4 の列の CrossEntropy・予測クラスは `InvalidArgument`。
 //!   学習の入口（`train_step_device_chain*`）は本ファイルを通らない。
 //! - 活性化は `None`・`Relu` のみ（それ以外は計算の前に `Unsupported`）。
-//! - Conv・Pool の部品は CPU のみ実装で、CUDA・Metal・ROCm の同一デバイス比較は未検証（`Unsupported`）。
+//! - Conv2d forward は CPU と CUDA が実装済み（CUDA の同一デバイス bit 比較は実機で未検証。#4509）。Pool の部品は CPU のみ実装で、
+//!   CUDA・Metal・ROCm は未検証（`Unsupported`）。
 //!
 //! # 失敗の境界（A08）
 //! 形状・活性化・損失の検査はすべてデバイス演算の発行前に済ませる。部品の `Unsupported` はそのまま返し、

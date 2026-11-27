@@ -25,9 +25,12 @@
 //! 下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA・Metal・ROCm の Conv2d 常駐部品は未実装（既定の `Unsupported`）なので、**同一デバイス比較は GPU では
-//! 成立していない**。GPU のテストは書き込み前の `Unsupported` とパラメータの bit 不変だけを確かめる。
-//! 部品を実装したら、このテストを Tape 参照との比較へ置き換える。
+//! CUDA の Conv2d forward（#4502）は実装済みで、**forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`。
+//! 実機・`#[ignore]`）を CPU と同じケース表で行う。backward・SGD 更新（#4503）は CUDA では未実装
+//! （既定の `Unsupported`）なので、学習の比較はまだ成立せず、書き込み前の `Unsupported` とパラメータの bit 不変
+//! だけを確かめる。Metal・ROCm の Conv2d 常駐部品は forward も未実装。部品を実装したら、対応するテストを
+//! Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
+//! うえで #4509 が判断し、本ファイルでは切り替えない。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -87,7 +90,14 @@ impl Owned {
 
     /// forward（loss・logits）を bit で比べる。
     fn forward(&self) -> Stats {
-        forward_on(&self.x, &self.x, &self.y, &self.params, &self.specs)
+        forward_on(
+            Device::Cpu,
+            &self.x,
+            &self.x,
+            &self.y,
+            &self.params,
+            &self.specs,
+        )
     }
 }
 
@@ -105,13 +115,14 @@ fn fill(t: &mut Tensor<f32>, f: impl Fn(usize) -> f32) {
 /// 常駐チェーン（`chain_forward`）と Tape 参照の loss・logits を bit で比べる。
 /// `x_chain` と `x_ref` を分けているのは感度確認のためで、通常は同じ入力を渡す。
 fn forward_on(
+    device: Device,
     x_chain: &Tensor<f32>,
     x_ref: &Tensor<f32>,
     y: &Tensor<f32>,
     params: &[Tensor<f32>],
     specs: &[Spec],
 ) -> Stats {
-    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let tape = crate::tape_for(device).expect("device");
     // Tape 参照。
     let leaves: Vec<_> = params.iter().map(|p| tape.0.var(p)).collect();
     let mut cur = tape.0.var_no_grad(x_ref);
@@ -134,7 +145,7 @@ fn forward_on(
         .clone();
 
     // 常駐チェーン（内部入口の呼び出しは承認済みの #4380 のファイルに置く。api_surface の許可リスト参照）。
-    let (loss, logits) = chain_forward(Device::Cpu, x_chain, y, params, specs).unwrap();
+    let (loss, logits) = chain_forward(device, x_chain, y, params, specs).unwrap();
     assert_eq!(logits.shape(), logits_ref.shape());
     let mut stats = Stats::default();
     check(
@@ -414,7 +425,14 @@ fn cpu_forward_comparison_is_sensitive_to_a_single_element_change() {
     let mut x_chain = case.x.clone();
     let v = case.x.contiguous().as_slice().unwrap()[5];
     set_at(&mut x_chain, 5, v + 1.0);
-    forward_on(&x_chain, &case.x, &case.y, &case.params, &case.specs);
+    forward_on(
+        Device::Cpu,
+        &x_chain,
+        &case.x,
+        &case.y,
+        &case.params,
+        &case.specs,
+    );
 }
 
 /// `check` 自体が +0 と −0 を区別し、NaN 同士は一致とみなす（前提の固定）。
@@ -442,14 +460,16 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
     assert!(r.is_err());
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d 常駐部品が未実装のため、書き込み前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は forward を Tape と比べ、backward が未実装の学習は拒否だけを確かめる ----
 
-/// GPU の Conv2d 常駐部品は未実装（既定の `Unsupported`）。チェーンは最初の書き込み前に `Unsupported` で
-/// 止まり、パラメータが bit 単位で不変であることを確かめる。`Unsupported` 以外（`Ok` を含む）は失敗にする
+/// GPU の学習チェーンが `Unsupported` で止まり、パラメータが bit 単位で不変であることを確かめる。
+/// `forward_supported = false`（Metal。Conv2d 常駐部品が forward も未実装）は forward の評価も
+/// `Unsupported`、`true`（CUDA。forward は #4502 で実装済みで、backward〈#4503〉が未実装のため学習だけが
+/// 拒否される）は forward の評価が成功することを要求する。想定外の結果（`Ok` を含む）は失敗にする
 /// （スキップ・合格にはしない）。部品を実装したら、このテストを Tape 参照との比較へ置き換える。
 /// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
-fn gpu_conv_chain_rejects_before_writing(device: Device) {
+fn gpu_conv_chain_rejects_before_writing(device: Device, forward_supported: bool) {
     use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainLoss;
     use fandhe_ai_tensor_core::Conv2dParams;
     let case = Owned::build(
@@ -502,7 +522,7 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
         );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 部品は未実装なので Unsupported のはず"
+        "GPU の Conv2d backward（CUDA は #4503）は未実装なので Unsupported のはず: {train:?}"
     );
     // forward は train 側と同じ store・leaves で評価する（別 store では不変性の検証にならない）。
     // 内部入口の参照は許可済みの #4380 ファイルのヘルパーへ閉じる。
@@ -514,10 +534,17 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
         &leaves,
         &case.specs,
     );
-    assert!(
-        matches!(eval, Err(BackendError::Unsupported(_))),
-        "forward も Unsupported のはず: {eval:?}"
-    );
+    if forward_supported {
+        assert!(
+            eval.is_ok(),
+            "forward は実装済みなので成功するはず: {eval:?}"
+        );
+    } else {
+        assert!(
+            matches!(eval, Err(BackendError::Unsupported(_))),
+            "forward も Unsupported のはず: {eval:?}"
+        );
+    }
     drop(nodes);
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -533,11 +560,32 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
 mod cuda {
     use super::*;
 
+    /// CUDA の Conv2d forward（#4502）が、同一デバイスの Tape 参照（層ごとの `Var::conv2d`・`relu`）と
+    /// bit 一致する（NaN のみクラス一致。`forward_on`）。代表構成と変種表（depthwise・中間 groups・1x1・
+    /// 非対称 kernel・stride > kernel・特殊値ほか）を回し、bias あり・なし／ReLU あり・なしを含む。
+    /// **未検証**: 実機（GB10・RTX 3060）で実行した結果はまだない（#4509）。bit 不一致が出ても本テストでは
+    /// `BitOrComposite` へ切り替えず、実機で測って所有者へ戻す。学習は backward〈#4503〉が未実装なので
+    /// `Unsupported` で止まり、パラメータは bit 不変であることだけを確かめる。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
-    fn cuda_conv_chain_rejects_before_writing() {
+    fn cuda_conv_chain_forward_matches_tape_bitwise() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
-        gpu_conv_chain_rejects_before_writing(Device::Cuda(0));
+        let dev = Device::Cuda(0);
+        let rep = Owned::build(
+            &[2, 2, 6, 6],
+            vec![spec(3, 3, true, true), spec(2, 2, false, true)],
+        );
+        let s = forward_on(dev, &rep.x, &rep.x, &rep.y, &rep.params, &rep.specs);
+        assert!(s.finite > 0, "代表構成は有限値を含むはず: {s:?}");
+        for (name, case) in variant_cases() {
+            let s = forward_on(dev, &case.x, &case.x, &case.y, &case.params, &case.specs);
+            assert!(s.total > 0, "{name}");
+            println!(
+                "#4502 cuda forward {name}: total={} finite={}",
+                s.total, s.finite
+            );
+        }
+        gpu_conv_chain_rejects_before_writing(dev, true);
     }
 }
 
@@ -549,6 +597,6 @@ mod metal {
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_conv_chain_rejects_before_writing() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_chain_rejects_before_writing(Device::Metal);
+        gpu_conv_chain_rejects_before_writing(Device::Metal, false);
     }
 }

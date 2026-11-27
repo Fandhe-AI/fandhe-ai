@@ -230,3 +230,42 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 7. unsafe の数は backend-cuda crate 全体（`unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`、コメント除外）で数え、ブロックごとの所属関数・到達カーネル・可視性の一覧を PR 本文に添付する（§13 の代替方式）
 8. tolerance・閾値・baseline は変更しない
 9. 実機（GB10・RTX 3060）の確認は #4509 まで未達であり、「実機検証済み」と書かない
+
+## 16. #4502（Conv2d forward）の実装結果（2026-11-27）
+
+出典: 実装 PR（イシュー #4502。親 #4487）。**静的突合とコンパイル・driver 非接触の単体テストのみで、実機・NVRTC の挙動は確認していない（「実機検証済み」ではない。実機は #4509）**。
+
+### 16.1 CU-1（im2col の移設）
+
+- `crates/backend-cuda/src/im2col.rs` の im2col 起動ブロックを、カーネル固定の private 関数 `launch_im2col_kernel`（`CudaArg`／`CudaArgMut` 受け）へ移した。ホスト入力版 `run_im2col_f32`（H2D 後に `CudaArg::Slice`）と常駐版 `launch_im2col_f32_into` の両方がこの 1 か所を通る。`func`・起動 config は引数で受けない（承認条件 3）。`// SAFETY:` は本 doc の CU-1 を引用する。
+- §3 (k) の再検査は `validate_im2col_launch`（rank 4・`groups | cin`・`cin_g >= 1`・`k_g == cin_g*kh*kw`・`out[0] == N`・`P == h_out*w_out`）に集約し、ホスト版・常駐版が共有する（承認条件 4）。rank は `LaunchShape::derive` の添字アクセスより前に検査する。長さは `==` で比べ、`numel_i` の `i32` 検査は `numel_out as u32` より前に置く。`numel_out == 0` は常駐版で何もせず `Ok`。
+- 単体テスト（driver 非接触）: `im2col::tests::validate_im2col_launch_*`。
+
+### 16.2 N-3（bias）の結論: 新設なし。「GEMM の出力レイアウトで吸収」で実装した
+
+- 常駐 GEMM の epilogue（`gemm_tiled_bias_act_f32`）の bias は列（n 軸）方向で、Conv の bias はチャネル（GEMM の行）方向のため、`[Cout_g, P]` の向きでは載らない。そこで `(n, g)` ごとに `Cᵀ [P, Cout_g] = colᵀ [P, K_g] · W_gᵀ [K_g, Cout_g] + bias[col]`（Relu は epilogue の `act` で融合）を `launch_tiled_bias_act_f32_resident` で求め、`launch_transpose_f32_into` で `[Cout_g, P]` へ戻す。**新設カーネル・新規 `unsafe` なし**（既存ヘルパーの再利用。§5 の `launch_transpose_f32_into` は private から `pub(crate)` へ可視性だけ変更した）。
+- bit 一致の静的な根拠: (i) 各出力の積和は同じ k 順・同じ乗数の fma（`fma(a, b, acc)` の乗数は可換）、(ii) epilogue の `v += bias[col]` は Tape の `ew_add_f32`（`a + b`）と同じ単一の IEEE 加算、(iii) Relu の式は `ew_relu_f32` と同じ、(iv) 転置は丸めのないコピー。
+- **未確認（#4509 で実機に回す）**: ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）では、(T) は Classic 構造の epilogue 版になる。Classic と Pipeline の bit 同一性は `kernels_tiled_pipeline.rs` 冒頭の GB10 実測にしか根拠がなく、本形状では未検証（段階 1 の Linear の常駐 forward と同じ前提）。不一致が出たら、判定を緩めずに止めて所有者へ戻す。
+- 精度は常に FP32 strict の tiled 経路（`linear_forward_device` と同じ）。`gemm_precision()` が TF32 系の opt-in のときの Tape 側（per-batch TF32）は bit 一致の対象外。
+
+### 16.3 GEMM のカーネル選択と staging（所有者の確認が要る点）
+
+- ホストの Tape 経路は `(n*G+g)*Cout_g*K_g` を `a_offset` として渡し、`K_g % 4 == 0` なら常に 4 の倍数なので、Pipeline か Classic かは `P`・`K_g` の 4 の倍数性だけで決まる。常駐側の重みは連結バッファ内の view で、offset が 4 の倍数でないことが普通に起こる。
+- そこで bias なしの経路は、ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で重みの offset が 4 の倍数でないときに限り、重みを backend 内ワークスペースの整列スロットへ `copy_from_dtod`（コピーは bit 不変）してから GEMM へ渡す（先例: `launch_gemm_dw_device` の staging）。偽の `a_offset` は渡さない（cp.async の整列違反になる）。それ以外の形状は Classic で整列不要なのでコピーしない。bias あり経路は重みを転置スロット（offset 0）へ作るので staging は不要。
+- **確認事項**: §15 の条件 5 (f) は「softmax の float4 の `_into` では staging コピーを採らず、4 の倍数でない offset は `Unsupported`」と確認している。本件は GEMM のオペランドで §3 (f) の「`launch_gemm_dw_device` と同様に staging する」先例に沿うが、この staging が (f) の確認の範囲に入るかは所有者の判断を要する（入らない場合は、該当形状を `Unsupported` にする変更が小さく済む）。**承認済みとは書かない**。
+
+### 16.4 scratch の保持（§3 (g)・承認条件 5 (g)）
+
+- `col`・`colᵀ`・`W_gᵀ`・`Cᵀ`・活性化前の出力・staging は、`CudaIm2col` が持つ backend 内ワークスペース（`Mutex<ConvDeviceWorkspace>`。grow-only。`GemmDeviceWorkspace` 相当）に置き、起動を積み終えるまで `Mutex` を保持する。`PooledCudaHandle` や呼び出し元へ返さない一時バッファは使わない。autodiff の型（`train_chain_hold`）は変更していない。
+- grow で旧領域を drop する操作は、`GemmDeviceWorkspace::workspace_slot` と同じ前提（cudarc の `CudaSlice` のストリーム順序の解放）に依る。**同期点の後に限る、という承認条件の文言を、追加の待ちを入れずに満たしているとは言えない**（既存ワークスペースと同じ扱いで、実機での確認は未了）。追加の待ちを要する構成にはしていない（§8 の待ち ≤ 1 は未変更）。要確認として所有者へ残す。
+- CUDA Graph capture 中は `CaptureExclusionRejected` で拒否する（ワークスペースのアドレスを Graph へ焼き込む設計は #4503 以降）。
+
+### 16.5 `unsafe` の数
+
+`origin/main`（`9becb0fe9`）と本変更で、`grep -rnE 'unsafe[[:space:]]*(\{|fn|impl|extern)' crates/backend-cuda/src` からコメント行を除いた件数は **168 → 168（増減 0）**。ファイル別: `im2col.rs` 2 → 2（CU-1 を移設。ホスト版・常駐版が同じ 1 ブロックを通る）、`ops.rs` 0 → 0、`gemm.rs` 29 → 29（可視性のみ変更）。到達するカーネルの追加はない（`im2col_f32`・`tiled_f32`／`tiled_pipeline_f32`・`tiled_bias_act_f32`・`transpose_smem_f32`・`ew_relu_f32` はいずれも既存）。
+
+### 16.6 テストと security-auditor の再監査
+
+- driver 非接触（CI で実行可能）: `ops::tests::conv2d_forward_device_*`（デバイス不一致・未対応 act・形状不一致・poison・旧世代）、`im2col::tests::validate_im2col_launch_*`。
+- 実機（`#[ignore]`。**未実行**）: `crates/backend-cuda/tests/conv2d_forward_device_real_device.rs`（Tape 合成との bit 比較。Pipeline・Classic・offset 非整列・groups・特殊値）、facade の `cuda_conv_chain_forward_matches_tape_bitwise`。判定は bit 一致（NaN のみクラス一致）で、緩めていない。
+- **security-auditor の再監査（承認条件 2）は、この実装を作成した実行環境に監査エージェントへの委譲手段がなく、未実施**。実装 PR のレビュー段階で実施し、結果をこの節の後ろへ追記する。
