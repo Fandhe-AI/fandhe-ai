@@ -206,3 +206,95 @@ fn fit_on_layer_plan_still_rejects_conv2d() {
         other => panic!("Unsupported を期待: {other:?}"),
     }
 }
+
+/// イシュー #4382 の網羅テストから呼ばれる、常駐チェーンの forward（loss と logits）の実行部。
+/// 内部入口（`evaluate_device_chain_layers`・`ResidentChainLayer`）を参照できる facade ファイルは
+/// `api_surface` の許可リストで固定されているため、#4382 のテストはここ経由で呼ぶ（許可リストは変えない）。
+/// `device` 上に `DeviceParamStore` を作り、`params`（weight・bias の順）と `specs` の層列を評価する。
+/// 拒否（`Unsupported` 等）はそのまま `Err` で返す。
+pub(super) fn chain_forward(
+    device: Device,
+    x: &Tensor<f32>,
+    y: &Tensor<f32>,
+    params: &[Tensor<f32>],
+    specs: &[super::train_step_chain_conv_tests_4381::Spec],
+) -> Result<(f32, Tensor<f32>), BackendError> {
+    let tape = crate::tape_for(device).expect("device");
+    let refs: Vec<&Tensor<f32>> = params.iter().collect();
+    let store = DeviceParamStore::new(&tape.0, &refs)?;
+    let x_res = store.upload_resident_input(&tape.0, x)?;
+    let y_res = store.upload_resident_input(&tape.0, y)?;
+    let snapshot = store.snapshot_resident_params(&tape.0)?;
+    let mut layers = Vec::new();
+    let mut li = 0;
+    for s in specs {
+        layers.push(ResidentChainLayer::Conv2d {
+            weight: &snapshot[li],
+            bias: s.bias.then(|| &snapshot[li + 1]),
+            params: Conv2dParams::new(s.k, s.stride, s.pad, s.dil, s.groups)?,
+            act: if s.relu {
+                Activation::Relu
+            } else {
+                Activation::None
+            },
+        });
+        li += 1 + usize::from(s.bias);
+    }
+    let (loss, _, logits) = evaluate_device_chain_layers(
+        &store,
+        &tape.0,
+        &x_res,
+        &y_res,
+        &layers,
+        ResidentChainLoss::Mse,
+        ResidentEvalWant {
+            classes: false,
+            logits: true,
+        },
+    )?;
+    Ok((loss, logits.expect("want.logits")))
+}
+
+/// #4382 の GPU 拒否テストから呼ぶ、既存の `store`・`leaves` を使う forward 評価。
+/// 内部入口の参照を許可済みファイルに閉じるため、ここへ置く（`api_surface` の許可リストは変えない）。
+/// 別 store を作らず、呼び出し側が train 側と共有する `store`・`leaves` で評価する。
+// 呼び出し側（#4382 の GPU 拒否テスト）が `cfg(any(unix, target_os = "macos"))` のため、Windows 等の
+// 非 unix では未使用になり dead_code となる。同じ cfg で宣言する。
+#[cfg(any(unix, target_os = "macos"))]
+pub(super) fn chain_forward_with_leaves(
+    store: &DeviceParamStore,
+    tape: &fandhe_ai_autodiff::Tape,
+    x: &fandhe_ai_autodiff::optim::resident_input::ResidentInput,
+    y: &fandhe_ai_autodiff::optim::resident_input::ResidentInput,
+    leaves: &[fandhe_ai_autodiff::optim::ResidentLeaf<'_>],
+    specs: &[super::train_step_chain_conv_tests_4381::Spec],
+) -> Result<(), BackendError> {
+    let mut layers = Vec::new();
+    let mut li = 0;
+    for s in specs {
+        layers.push(ResidentChainLayer::Conv2d {
+            weight: &leaves[li],
+            bias: s.bias.then(|| &leaves[li + 1]),
+            params: Conv2dParams::new(s.k, s.stride, s.pad, s.dil, s.groups)?,
+            act: if s.relu {
+                Activation::Relu
+            } else {
+                Activation::None
+            },
+        });
+        li += 1 + usize::from(s.bias);
+    }
+    evaluate_device_chain_layers(
+        store,
+        tape,
+        x,
+        y,
+        &layers,
+        ResidentChainLoss::Mse,
+        ResidentEvalWant {
+            classes: false,
+            logits: true,
+        },
+    )
+    .map(|_| ())
+}

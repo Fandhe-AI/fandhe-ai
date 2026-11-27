@@ -39,18 +39,18 @@ use super::train_step_chain_tests_3251::xorshift_fill;
 
 /// 1 層ぶんの構成（`Conv2dParams` の引数・活性化・bias の有無）。
 #[derive(Clone, Copy, Debug)]
-struct Spec {
-    cout: usize,
-    k: [usize; 2],
-    stride: [usize; 2],
-    pad: [usize; 2],
-    dil: [usize; 2],
-    groups: usize,
-    relu: bool,
-    bias: bool,
+pub(super) struct Spec {
+    pub(super) cout: usize,
+    pub(super) k: [usize; 2],
+    pub(super) stride: [usize; 2],
+    pub(super) pad: [usize; 2],
+    pub(super) dil: [usize; 2],
+    pub(super) groups: usize,
+    pub(super) relu: bool,
+    pub(super) bias: bool,
 }
 
-const fn spec(cout: usize, k: usize, relu: bool, bias: bool) -> Spec {
+pub(super) const fn spec(cout: usize, k: usize, relu: bool, bias: bool) -> Spec {
     Spec {
         cout,
         k: [k, k],
@@ -63,13 +63,13 @@ const fn spec(cout: usize, k: usize, relu: bool, bias: bool) -> Spec {
     }
 }
 
-fn tensor(seed: u64, shape: &[usize]) -> Tensor<f32> {
+pub(super) fn tensor(seed: u64, shape: &[usize]) -> Tensor<f32> {
     let n: usize = shape.iter().product();
     Tensor::new(xorshift_fill(seed, n), shape).unwrap()
 }
 
 /// 初期パラメータ（weight・bias の順。bias は 0 初期値だと自明になるため決定的な擾乱を入れる）。
-fn init_params(in_channels: usize, specs: &[Spec]) -> Vec<Tensor<f32>> {
+pub(super) fn init_params(in_channels: usize, specs: &[Spec]) -> Vec<Tensor<f32>> {
     let mut cin = in_channels;
     let mut params = Vec::new();
     for (i, s) in specs.iter().enumerate() {
@@ -85,8 +85,37 @@ fn init_params(in_channels: usize, specs: &[Spec]) -> Vec<Tensor<f32>> {
     params
 }
 
-/// 同じ初期値の store を 2 つ作り、A はチェーン（ノード列版の内部入口）・B は Tape 参照で `steps` 回学習し、
-/// step ごとの loss・勾配・全パラメータを比較する。戻り値は各 step の loss（A）と集計。
+/// `compare_on` へ渡す入力一式（x・y・初期パラメータ・層構成）。引数の数を抑え、#4382 の網羅テストが
+/// 特殊値入りの入力を明示して渡せるようにする。
+pub(super) struct ConvCase<'a> {
+    pub(super) x: &'a Tensor<f32>,
+    pub(super) y: &'a Tensor<f32>,
+    pub(super) params: &'a [Tensor<f32>],
+    pub(super) specs: &'a [Spec],
+}
+
+/// Tape で Conv チェーンの出力形状を求める（チェーンの検査とは独立）。
+pub(super) fn out_shape_of(
+    device: Device,
+    x: &Tensor<f32>,
+    params: &[Tensor<f32>],
+    specs: &[Spec],
+) -> Vec<usize> {
+    let t = crate::tape_for(device).unwrap();
+    let mut cur = t.0.var_no_grad(x);
+    let vars: Vec<_> = params.iter().map(|p| t.0.var(p)).collect();
+    let mut li = 0;
+    for s in specs {
+        let b = s.bias.then(|| &vars[li + 1]);
+        cur = cur
+            .conv2d(&vars[li], b, s.stride, s.pad, s.dil, s.groups)
+            .unwrap();
+        li += 1 + usize::from(s.bias);
+    }
+    cur.value().shape().to_vec()
+}
+
+/// seed から x・y・初期パラメータを作り、CPU で `compare_on` を呼ぶ（#4381 の代表構成の入口）。
 fn compare(
     input_shape: &[usize],
     specs: &[Spec],
@@ -94,31 +123,40 @@ fn compare(
     steps: usize,
     cmp: Cmp,
 ) -> (Vec<f32>, Stats) {
-    let device = Device::Cpu;
-    let tape = crate::tape_for(device).expect("CPU");
     let params = init_params(input_shape[1], specs);
+    let x = tensor(1, input_shape);
+    let y = tensor(9, &out_shape_of(Device::Cpu, &x, &params, specs));
+    let case = ConvCase {
+        x: &x,
+        y: &y,
+        params: &params,
+        specs,
+    };
+    compare_on(Device::Cpu, &case, opt, steps, cmp)
+}
+
+/// 同じ初期値の store を 2 つ作り、A はチェーン（ノード列版の内部入口）・B は Tape 参照で `steps` 回学習し、
+/// step ごとの loss・勾配・全パラメータを比較する。戻り値は各 step の loss（A）と集計。
+pub(super) fn compare_on(
+    device: Device,
+    case: &ConvCase<'_>,
+    opt: SgdConfig,
+    steps: usize,
+    cmp: Cmp,
+) -> (Vec<f32>, Stats) {
+    let ConvCase {
+        x,
+        y,
+        params,
+        specs,
+    } = *case;
+    let input_shape = x.shape().to_vec();
+    let tape = crate::tape_for(device).expect("device");
     let refs: Vec<&Tensor<f32>> = params.iter().collect();
     let mut store_a = DeviceParamStore::new(&tape.0, &refs).unwrap();
     let mut store_b = DeviceParamStore::new(&tape.0, &refs).unwrap();
-    let x = tensor(1, input_shape);
-    // 出力形状を Tape で求めて y を作る（チェーンの検査とは独立）。
-    let out_shape = {
-        let t = crate::tape_for(device).unwrap();
-        let mut cur = t.0.var_no_grad(&x);
-        let vars: Vec<_> = params.iter().map(|p| t.0.var(p)).collect();
-        let mut li = 0;
-        for s in specs {
-            let b = s.bias.then(|| &vars[li + 1]);
-            cur = cur
-                .conv2d(&vars[li], b, s.stride, s.pad, s.dil, s.groups)
-                .unwrap();
-            li += 1 + usize::from(s.bias);
-        }
-        cur.value().shape().to_vec()
-    };
-    let y = tensor(9, &out_shape);
-    let x_res = tape.upload_resident(&store_a, &x).unwrap();
-    let y_res = tape.upload_resident(&store_a, &y).unwrap().0;
+    let x_res = tape.upload_resident(&store_a, x).unwrap();
+    let y_res = tape.upload_resident(&store_a, y).unwrap().0;
 
     let mut stats = Stats::default();
     let mut losses = Vec::new();
@@ -168,7 +206,7 @@ fn compare(
         // B: 独立した参照経路（Tape 側の演算だけ）。
         let tape_b = crate::tape_for(device).unwrap();
         let vars = store_b.register_resident_leaves(&tape_b.0).unwrap();
-        let mut h = tape_b.var_no_grad(&x);
+        let mut h = tape_b.var_no_grad(x);
         let mut li = 0;
         for s in specs {
             h = h
@@ -186,7 +224,7 @@ fn compare(
             }
             li += 1 + usize::from(s.bias);
         }
-        let loss = h.mse_loss(&tape_b.var_no_grad(&y)).unwrap();
+        let loss = h.mse_loss(&tape_b.var_no_grad(y)).unwrap();
         let loss_b = loss.to_tensor().get(&[]).unwrap();
         let grads = tape_b.backward_device_param_store(&loss, &store_b).unwrap();
         // 勾配（更新に使われたもの）の比較: B 側はホストへ読んだ勾配、A 側は連結バッファ。

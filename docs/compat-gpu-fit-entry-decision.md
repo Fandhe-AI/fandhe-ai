@@ -804,6 +804,17 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **#4385 への申し送り**: Conv2d → Flatten → Linear の接続（現在は混在を `Unsupported` で拒否）。
 - **範囲外（記録のみ）**: Adam／AdamW のノード版入口、Conv チェーンの CrossEntropy、Conv 直後の Sigmoid・Tanh・Gelu、Conv チェーンの `_into` 版・バッファ再利用・Graph capture、reparam（weight_norm・spectral_norm）つき Conv2d の facade での拒否。
 
+### #4382 の実装結果（常駐チェーンの Conv2d の網羅比較。規範ではない）
+
+- **場所**: `crates/facade/src/compat/sequential/train_step_chain_conv_parity_tests_4382.rs`（新規。`cfg(test)`）。#4381 のヘルパー（`Spec`・`spec`・`tensor`・`init_params`）を `pub(super)` にし、`compare` の本体を `compare_on(device, &ConvCase, opt, steps, cmp)` へ切り出して共有した（既存 `compare` は薄いラッパーで、#4381 の入力・判定は不変）。forward の入口呼び出し（`chain_forward`）は #4380 のファイルへ置いた。内部入口を参照できる facade ファイルは `api_surface` の許可リストで固定されているため、新規ファイルからは名前を参照せず、**許可リストは変えていない**。`Stats` に有限要素の件数 `finite` を足した（`check` の判定は不変）。本番コード・依存・tolerance・判定式・baseline は変えていない。
+- **ケース（CPU。forward と、SGD・momentum・nesterov × 3 step の学習）**: depthwise（先頭以外）、中間 groups（Cout_g = 2）、1×1 単独・1×1 + 3×3、非対称 kernel [1,3]・[3,1]、stride > kernel（dX に 0 の領域）、padding ≥ kernel − 1、非対称 padding、先頭以外の groups + stride + dilation、bias 混在の 3 層、ReLU 全遮断（中間層・最終層）、N = 7、相殺列（2^24・1・−2^24。dW の N 軸縮約と db の行縮約）、非正方・奇数サイズ・N = 1、出力 1×1。
+- **特殊値**: ±0・非正規化数（forward・学習とも全量有限）、NaN（x の 1 画素は forward、y の 1 要素は単層の学習）、±inf（x は forward、y は単層の学習）。x の NaN・inf を学習に入れないのは、1 画素で全チャンネルの dW・db・更新後の全 weight が NaN になり比較が空振りするため。
+- **実測（CPU。Linux x86_64。`cargo test`）**: すべてのケースで loss・勾配・全パラメータ（学習）と loss・logits（forward）が **bit 一致**した（`Cmp::BitExact` のまま。`BitOrComposite` へ切り替えた構成はなく、所有者へ戻す対象はない）。チェーンと Tape で `Ok`／`Err` が食い違う入力もなかった。新規モジュールの合計時間は 0.4 秒前後（debug）。
+- **空振り防止**: 特殊値のケースは `Stats::finite`（両側とも有限だった要素数）の下限を assert する（±0・非正規化数は全量が有限、NaN・inf のケースは logits・学習の要素の半数以上、など）。感度確認として、forward の入力を 1 要素だけ変えると bit 不一致で落ちること、`check` が +0 と −0 を区別し NaN 同士は一致とみなすことを固定した（符号付きゼロの取り違えをチェーンまで通して検出することはできない: 出力の加算が +0 から始まり符号が消えるため。判定の根拠は `check` の bit 比較）。
+- **受け入れ判定（必読）**: **同一デバイスの bit 一致は CPU でだけ成立した**。CUDA・Metal・ROCm では Conv2d の常駐部品（forward の `conv2d_forward_device_tracked`、backward の dX・dW・db）が未実装（既定の `Unsupported`）のため、**同一デバイスの Tape 参照との比較は GPU では成立していない**。GPU の `#[ignore]` テスト（`cuda_conv_chain_rejects_before_writing`・`metal_conv_chain_rejects_before_writing`）は、書き込み前に学習・forward が `Unsupported` で止まることと、params が bit 単位で不変であることだけを検証する（`Unsupported` 以外は失敗。GPU の部品を実装したら Tape 参照との比較へ置き換える）。ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。GPU 部品の実装は新しい `unsafe`（デバイス入力から起動する常駐 im2col／col2im）を要し、security-auditor の監査と所有者の判断が前提で、担当の issue は未起票。CPU 版との比較と実機 parity だけで合否を決めることはしない。
+- **実機**: CUDA は RTX 3060（compute capability 8.6）で `cuda_conv_chain_rejects_before_writing` が通った（`Unsupported` と params 不変を確認）。Metal は Linux で実行できず**未検証**（macOS の cfg は `cargo check -p fandhe-ai --tests --target aarch64-apple-darwin` で型検査のみ通過）。
+- **範囲外（記録のみ）**: Conv2d → Flatten → Linear（#4385）、MaxPool2d（#4384）、Conv チェーンの CrossEntropy・Adam 系・`_into`・Graph capture。
+
 ### #4389 の実装結果（常駐チェーンの MultiheadAttention forward。規範ではない）
 
 - **場所**: 部品フック `BackendOps::multihead_attention_forward_device_tracked` と引数の束 `MhaForwardDeviceParams`（`tensor-core/src/backend_ops.rs`。既定は `Unsupported`）、CPU 実装 `backend-cpu/src/ops_train_chain_mha.rs`、層記述の新しい variant `ResidentChainLayer::MultiheadAttention`（`conv_eval.rs`）と検査・実行 `autodiff/src/optim/device_store/mha_eval.rs`。入口は既存の `evaluate_device_chain_layers` のままで、新しい公開名はない。
