@@ -182,18 +182,10 @@ pub(crate) fn reduce_bias_grad_rows(g: &Tensor<f32>) -> Vec<f32> {
     }
     let (m, n) = (shape[0], shape[1]);
     let data = dense_vec(g);
-    if m == 1 {
-        // `reduce_to_shape` は `m == 1` の軸を縮約しないため、直接
-        // コピーして `-0.0` 等の符号付きゼロを保持する（上記 doc 参照）。
-        return data[0..n].to_vec();
-    }
-    let mut acc = vec![0f64; n];
-    for row in 0..m {
-        for (col, a) in acc.iter_mut().enumerate() {
-            *a += f64::from(data[row * n + col]);
-        }
-    }
-    acc.into_iter().map(|v| v as f32).collect()
+    // 数値核は `tensor-core` の `attention_grad_ref::bias_grad_rows_f64`（イシュー #4390 で逐語移設。
+    // 常駐チェーンの MultiheadAttention backward 部品〈backend-cpu〉と共有して bit 一致を構造で保つ）。
+    // `m == 1` の直接コピー（符号付きゼロの保持。上記 doc 参照）もその核が行う。
+    fandhe_ai_tensor_core::attention_grad_ref::bias_grad_rows_f64(&data, m, n)
 }
 
 /// shape とデータ長の一致を型で保証する非 panic 構築（TASK-12.1d・

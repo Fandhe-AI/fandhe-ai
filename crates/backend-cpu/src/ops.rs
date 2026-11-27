@@ -1376,6 +1376,24 @@ impl BackendOps for CpuBackendOps {
         train_chain_mha::multihead_attention_forward_device_core(input, params)
     }
 
+    /// 常駐チェーンの MultiheadAttention backward（イシュー #4390）。forward と同じ関数・同じ順で
+    /// 中間値を再計算し、Tape の VJP を逆順に再生する
+    /// （`train_chain_mha::multihead_attention_backward_device_core`）。CPU は同期実行のため
+    /// `_token` は使わない。
+    fn multihead_attention_backward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        upstream: &DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        grads: &mut DeviceBuffer<f32>,
+        offsets: &fandhe_ai_tensor_core::MhaBackwardGradOffsets,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_mha::multihead_attention_backward_device_core(
+            input, upstream, params, grads, offsets,
+        )
+    }
+
     /// MSE forward のデバイス版（イシュー #3253）。ホスト `mse_loss` と同じ縮約核・同じ最終式。
     fn mse_loss_device(
         &self,

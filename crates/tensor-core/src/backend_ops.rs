@@ -343,6 +343,25 @@ pub struct MhaForwardDeviceParams<'a> {
     pub num_heads: usize,
 }
 
+/// 常駐チェーンの MultiheadAttention backward（イシュー #4390）が、勾配連結バッファのどこへ 8 本の
+/// パラメータ勾配を書くかを表す offset の束（要素単位。各区間の長さは weight が `E*E`・bias が `E`）。
+///
+/// `BackendOps::multihead_attention_backward_device_tracked` の引数を束ねて `too_many_arguments` を避け、
+/// q・k・v・out の取り違えを名前で防ぐ。bias の offset は [`MhaForwardDeviceParams`] の bias と同じく
+/// 4 つとも `Some` か 4 つとも `None` でなければならない（params の bias の有無とも一致させる）。
+/// 8 区間は互いに重ならず、バッファ長以内でなければならない（実装が書き込み前に検査する）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhaBackwardGradOffsets {
+    pub q_weight: usize,
+    pub q_bias: Option<usize>,
+    pub k_weight: usize,
+    pub k_bias: Option<usize>,
+    pub v_weight: usize,
+    pub v_bias: Option<usize>,
+    pub out_weight: usize,
+    pub out_bias: Option<usize>,
+}
+
 /// Conv2d（`BackendOps::im2col`／`col2im`／`conv2d`）のパラメータ記述子
 /// （イシュー #1764・設計 `docs/conv-ops-design.md` §8）。
 ///
@@ -4488,6 +4507,38 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーンの MultiheadAttention backward（イシュー #4390。決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §9・§17）。[`Self::multihead_attention_forward_device_tracked`]
+    /// と同じ self-attention（`batch_first = true`・マスクなし・非 causal・kdim = vdim = E）の逆伝播で、
+    /// 入力 `input [B, L, E]` と上流勾配 `upstream [B, L, E]`（行優先）から、q・k・v・out の weight／bias の
+    /// 勾配を `grads[offset..]` へ**上書き**し、入力への勾配 `dx [B, L, E]`（行優先）を返す。
+    ///
+    /// # 契約
+    /// - 数値は同じバックエンドの Tape 経路（`MultiheadAttentionVars::forward` の逆伝播）と bit 一致する
+    ///   ことを目標とする（NaN はクラス一致）。中間値（射影後の head・softmax の重み）は返されないので、
+    ///   実装は forward と同じ関数・同じ順で再計算する。`dx` は q・k・v の 3 射影の寄与を
+    ///   `((dv + dk) + dq)` の順で加えた値（Tape が x の 3 本の reshape ノードから累積する順）。
+    /// - 検査（形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積）はすべて最初の
+    ///   書き込みより前に行い、`Err` のとき `grads` も出力も 1 要素も変えない（all-or-nothing）。
+    ///
+    /// # デフォルト実装
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
+    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    fn multihead_attention_backward_device_tracked(
+        &self,
+        _input: &DeviceBuffer<f32>,
+        _upstream: &DeviceBuffer<f32>,
+        _params: &MhaForwardDeviceParams<'_>,
+        _grads: &mut DeviceBuffer<f32>,
+        _offsets: &MhaBackwardGradOffsets,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "multihead_attention_backward_device_tracked: not supported by this backend"
+                .to_string(),
+        ))
+    }
+
     /// [`Self::mse_loss_device_tracked`] と同じ計算を、**呼び出し元が持つ既存のスカラー出力
     /// `out`（shape `[]`・numel 1）へ書き込む**版（イシュー #3252。学習チェーンの loss
     /// 確保を step 間で再利用して区間内の確保を 0 にする内部 trait の非破壊拡張。公開 API ではない。
@@ -7202,6 +7253,23 @@ mod tests {
         let token = DispatchFailureCell::new();
 
         let r = ops.multihead_attention_forward_device_tracked(&a, &params, &token);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))));
+
+        // backward（#4390）の既定実装も fail-safe で、勾配バッファを変えない。
+        let mut grads = empty_device_buffer(Device::Cpu);
+        let offsets = MhaBackwardGradOffsets {
+            q_weight: 0,
+            q_bias: None,
+            k_weight: 0,
+            k_bias: None,
+            v_weight: 0,
+            v_bias: None,
+            out_weight: 0,
+            out_bias: None,
+        };
+        let r = ops.multihead_attention_backward_device_tracked(
+            &a, &a, &params, &mut grads, &offsets, &token,
+        );
         assert!(matches!(r, Err(BackendError::Unsupported(_))));
     }
 

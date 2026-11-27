@@ -68,6 +68,12 @@
 //!   - **対応バックエンドは CPU だけ**（CUDA・Metal・ROCm は既定の `Unsupported`。デバイス入出力の起動経路に
 //!     新しい `unsafe` が要るため、決定記録 §14 に従い本イシューでは実装しない）。Graph capture は試さない
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
+//! - **MultiheadAttention ノード（イシュー #4390）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
+//!   を受ける。**MHA だけの列**（rank 3 の `[B, L, E]` 入力・MSE・SGD）で、Linear・LayerNorm との混在は
+//!   `Unsupported`。経路は本体と独立の専用モジュール（`train_chain/mha_train.rs`）に置き、確保再利用・
+//!   Graph capture・`PART_*` の能力ラッチは使わない。CPU 部品だけ（`multihead_attention_{forward,backward}_device_tracked`）。
+//!   失敗の境界は LayerNorm と同じ（最終層の backward までの `Unsupported` は書き込み前・以降は
+//!   `KernelLaunchFailed` へ変換して poison）
 //! - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（勾配バッファの
 //!   取りこぼし・weight tying を拒否する）
 //! - バッチが空（`m == 0`）・最終層の出力幅 0（`n == 0`）は `Unsupported`
@@ -154,6 +160,8 @@ use crate::var::Reduction;
 use super::train_chain_optim::ResidentChainOptimizer;
 use super::{ChainStep, DeviceParamStore, ResidentLeaf};
 
+mod mha_train;
+
 /// 別スレッドの Graph capture と衝突した step を待って再試行する際の待ち上限（全体）。
 /// `predict_device_chain` の `PREDICT_CAPTURE_WAIT_TIMEOUT` と同じ値（イシュー #3205・#3260）。
 /// テストでは mock の待機が即時に返るため、busy-loop を避けて短くする。
@@ -225,6 +233,22 @@ pub enum ResidentChainNode<'a, 't> {
         weight: Option<&'a ResidentLeaf<'t>>,
         bias: Option<&'a ResidentLeaf<'t>>,
         eps: f32,
+    },
+    /// MultiheadAttention（self-attention。`batch_first = true`・マスクなし・非 causal・kdim = vdim = E。
+    /// イシュー #4390）。入力は `[B, L, E]`（rank 3）で、weight は `[E, E]`・bias は `[E]`。bias は 4 つとも
+    /// `Some` か 4 つとも `None`。**MHA だけのノード列**（連続可）で、Linear・LayerNorm との混在は対象外
+    /// （rank 3 と rank 2 の接続は後続）。損失は MSE（mean）・更新は SGD に限る。部品は
+    /// `multihead_attention_{forward,backward}_device_tracked`（CPU のみ実装）。
+    MultiheadAttention {
+        q_weight: &'a ResidentLeaf<'t>,
+        q_bias: Option<&'a ResidentLeaf<'t>>,
+        k_weight: &'a ResidentLeaf<'t>,
+        k_bias: Option<&'a ResidentLeaf<'t>>,
+        v_weight: &'a ResidentLeaf<'t>,
+        v_bias: Option<&'a ResidentLeaf<'t>>,
+        out_weight: &'a ResidentLeaf<'t>,
+        out_bias: Option<&'a ResidentLeaf<'t>>,
+        num_heads: usize,
     },
 }
 
@@ -918,6 +942,14 @@ impl DeviceParamStore {
         // 勾配の鮮度は試行の開始時に無効化し（事前検証より前。以降の `Err` は全部 `false` のまま）、
         // 成功の確定時にだけ立てる（`read_train_chain_grads`）。
         self.train_chain_grad_fresh = false;
+        // MultiheadAttention ノード（#4390）を含む列は専用の学習経路（`mha_train`）へ渡す。Linear・LayerNorm
+        // だけの列の経路・検査順・確保は一切変えない。
+        if nodes
+            .iter()
+            .any(|n| matches!(n, ResidentChainNode::MultiheadAttention { .. }))
+        {
+            return self.train_step_mha_chain_once(tape, x, y, nodes, mode);
+        }
         let layers =
             self.precheck_train_chain_nodes(tape, x, y, nodes, mode, allow_final_activation)?;
         let ChainMode {
@@ -1615,10 +1647,24 @@ impl DeviceParamStore {
         mode: ChainMode<'_>,
         allow_final_activation: bool,
     ) -> Result<Vec<ChainLayer>, BackendError> {
+        self.precheck_train_chain_common(tape, x, y, mode)?;
+        self.plan_train_chain(tape, x, y, nodes, mode.loss_kind, allow_final_activation)
+    }
+
+    /// ノード列の中身に依らない事前検証（poison・step_count・デバイス・pending・入力の store・optimizer の
+    /// 前提条件）。[`Self::precheck_train_chain_nodes`] と MultiheadAttention 専用経路（`mha_train`。#4390）が
+    /// 共有する。`self` を変更しない。
+    pub(super) fn precheck_train_chain_common(
+        &self,
+        tape: &Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        mode: ChainMode<'_>,
+    ) -> Result<(), BackendError> {
         let ChainMode {
             optimizer,
-            loss_kind,
             optimizer_entry,
+            ..
         } = mode;
         self.check_not_poisoned()?;
         // `step_count` を更新後に 1 進めるため、折り返し・panic を書き込み前に型付きエラーで拒否する
@@ -1688,7 +1734,7 @@ impl DeviceParamStore {
                 }
             }
         }
-        self.plan_train_chain(tape, x, y, nodes, loss_kind, allow_final_activation)
+        Ok(())
     }
 
     /// ノードの出力幅（Linear は weight の列数、LayerNorm は `hidden`）。
@@ -1783,6 +1829,15 @@ impl DeviceParamStore {
                         b_slot: bias.map(|b| b.slot),
                         act: *act,
                     })
+                }
+                ResidentChainNode::MultiheadAttention { .. } => {
+                    // MHA を含む列は `train_step_device_chain_nodes_once` が専用経路へ渡すため通常は届かない
+                    // （混在列は専用経路が `Unsupported` で拒否する）。防御として書き込み前の型付きエラーにする。
+                    return Err(BackendError::Unsupported(
+                        "DeviceParamStore::train_step_device_chain: MultiheadAttention nodes must \
+                         form the whole chain"
+                            .to_string(),
+                    ));
                 }
                 ResidentChainNode::LayerNorm { weight, bias, eps } => {
                     for leaf in [weight, bias].into_iter().flatten() {

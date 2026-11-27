@@ -7144,35 +7144,12 @@ pub(crate) fn softmax_vjp_along(
     if shape.contains(&0) {
         return build_tensor(Vec::new(), &shape);
     }
-    let outer: usize = shape[..axis].iter().product();
-    let axis_len = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
     let y = dense_vec(out_value);
     let g = dense_vec(upstream);
-    let mut out = vec![0f32; y.len()];
-    for o in 0..outer {
-        for i in 0..inner {
-            let mut dot_acc: f64 = 0.0;
-            for a in 0..axis_len {
-                let idx = (o * axis_len + a) * inner + i;
-                let term = g[idx] * y[idx];
-                dot_acc += term as f64;
-            }
-            // `dot_acc`（f64）を乗算前に `f32` へ downcast すると、
-            // `y * (g - dot)` が有限の `f32` 入力でも overflow しうる
-            // （例: `y=[0.25,0.75]`・上流勾配 `g=[3e38,-3e38]` で正しい
-            // 入力勾配 `[~1.125e38, ...]` が `[inf, ...]` になる）。
-            // `log_softmax_vjp_along` と同じ f64 アキュムレータ契約
-            // （`.claude/rules/coding-rust.md`）に従い、`g` からの減算・
-            // `y` との最終乗算まで f64 で保持し、最終書き出しでのみ
-            // `f32` へ downcast する。
-            for a in 0..axis_len {
-                let idx = (o * axis_len + a) * inner + i;
-                let d = (y[idx] as f64) * (g[idx] as f64 - dot_acc);
-                out[idx] = d as f32;
-            }
-        }
-    }
+    // 数値核（f64 アキュムレータ・要素積は f32 確定後に昇格・最終書き出しで 1 回だけ f32 へ downcast）は
+    // `tensor-core` の `attention_grad_ref::softmax_vjp_rows`（イシュー #4390 で逐語移設。常駐チェーンの
+    // MultiheadAttention backward 部品〈backend-cpu〉と共有して bit 一致を構造で保つ）。
+    let out = fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows(&y, &g, &shape, axis);
     build_tensor(out, &shape)
 }
 
