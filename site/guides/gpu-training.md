@@ -1,0 +1,115 @@
+# GPU での学習
+
+`compat::Sequential` を GPU 上で学習する入口が `fit_on`／`fit_on_with_callbacks` です。
+既存の `fit` 系は CPU 固定で、本入口はデバイス上に常駐させたバッファで学習し、
+終了時にホスト側のモデルへ重みを書き戻します。
+
+> **注意**: `fit_on` 系は main ブランチの API で、crates.io の v0.15.0
+> （2026-11-14 公開）には含まれません。試すときは main の `fandhe-ai` を使ってください。
+
+## 使い方
+
+`compile` までは既存の `fit` と同じで、`fit` の代わりに `fit_on` へデバイスを渡します。
+
+```rust
+use fandhe_ai::compat::{FitConfig, Loss, Optimizer, Sequential};
+use fandhe_ai::optim::AdamConfig;
+use fandhe_ai::{Device, Tensor};
+
+let mut model = Sequential::new()
+    .add_linear(2, 8, 1)?
+    .add_relu()
+    .add_linear(8, 1, 2)?;
+model.compile(
+    Optimizer::Adam(AdamConfig { lr: 1e-2, ..AdamConfig::default() }),
+    Loss::Mse,
+)?;
+let x = Tensor::new((0..32).map(|i| i as f32 / 32.0).collect::<Vec<_>>(), &[16, 2])?;
+let y = Tensor::new(vec![0.5f32; 16], &[16, 1])?;
+
+// GPU なら Device::Cuda(0) や Device::Metal を渡す。
+let device = Device::Cpu;
+let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
+```
+
+- `Device::Cuda(ordinal)`／`Device::Metal` を渡すと GPU で学習します。`Device::Cpu` も受け付けますが、
+  CPU の `fit` へは委譲せず、同じ常駐経路で学習します。
+- validation・callbacks・metrics を使う場合は
+  `fit_on_with_callbacks(device, &x, &y, config, validation, &mut callbacks, &metrics)` を使います。
+  引数は `fit_with_callbacks` に `device` を足した形です。
+- デバイスが使えないときに CPU へ切り替える処理は、呼び出し側で `Err` を見て書きます
+  （[バックエンド構成](/guides/backends/)の fail-fast 設計と同じです）。
+
+## 対応範囲
+
+| 項目 | 対応するもの |
+|---|---|
+| 層 | `Linear`（再パラメータ化なし）と、その直後の活性化 `ReLU`・`Sigmoid`・`Tanh`・`GELU`（誤差関数版）。p = 0 の `Dropout`・`Dropout2d`・`AlphaDropout` は恒等写像として通る |
+| 損失 | `Loss::Mse`・`Loss::CrossEntropy` |
+| optimizer | `Sgd`（`momentum = 0` に限る）・`Adam`・`AdamW` |
+| callback | `LrSchedule`・`EarlyStopping`（`restore_best_weights = true` を含む）・`ModelCheckpoint`・`CsvLogger`・`JsonLogger`・`Lambda` |
+| validation | 明示の validation・`metrics`・`FitConfig::validation_split` |
+
+`shuffle`・`drop_last` は既存の `fit` と同じ扱いです。
+
+### デバイス別の差
+
+| デバイス | 対応する活性化 |
+|---|---|
+| CPU・CUDA | `ReLU`・`Sigmoid`・`Tanh`・`GELU` のすべて |
+| Metal | `ReLU` のみ。`Sigmoid`・`Tanh`・`GELU` は `Unsupported` |
+| ROCm（`Device::Rocm`） | 未対応（`Unsupported`） |
+
+## 未対応（`Unsupported` になるもの）
+
+次の構成は学習を始める前の静的な事前検査で拒否され、
+`AutodiffError::Backend(BackendError::Unsupported(String))` が返ります。
+
+- 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
+  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は対応予定ですが、現時点では未対応です。
+  `add_transformer_encoder` は扱いが未定で、現時点では未対応です。`gelu_tanh` も対象外です
+- モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
+  最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、
+  p > 0 の Dropout 系
+- 損失: `Mse`・`CrossEntropy` 以外
+- optimizer: `Sgd`（`momentum = 0`）・`Adam`・`AdamW` 以外（L-BFGS を含む）、`momentum != 0` の `Sgd`
+- 学習設定: AMP（`compile_with_amp`）、param groups、`accumulate_steps > 1`
+- callback: `Callback::Ema`・`Callback::Swa`
+- 検証: 検証の評価経路を組めない構成、分類 metrics と検証データがあるときのクラス数 C が 2^24 を超える構成
+- データ依存: `CrossEntropy` の有効なクラス添字が 2^24 を超える場合（既存のクラス範囲検証の後に判定します）
+
+暗黙の CPU フォールバックや、演算単位のホストフォールバックはしません。
+未対応なら `Err` を返します。
+
+## エラーの種類と優先順位
+
+| 順 | 条件 | 返るもの |
+|---|---|---|
+| 1 | 未 compile、`epochs == 0`、不正な `validation_split` など、既存の `fit_with_callbacks` と同じ検査 | 既存と同じ型・variant |
+| 2 | `batch_first = false` の `MultiheadAttention` | `InvalidArgument`（既存の検査が先に返す） |
+| 3 | 上の「未対応」の構成 | `AutodiffError::Backend(BackendError::Unsupported(_))` |
+| 4 | `batch_size == 0`、x と y の行数不一致 | 既存と同じ `InvalidArgument` |
+| 5 | デバイスの不在・範囲外の ordinal | `AutodiffError::Backend(e)`（`e` は `tape_for` と同じ値。`Unsupported` ではない） |
+| 6 | バックエンドは対応しているが初期化に失敗 | `BackendError::DeviceUnavailable` |
+
+正の `validation_split` を指定した場合は、行数不一致が 3 より前に `InvalidArgument` で返ります。
+
+## `Err` のときの状態
+
+- モデルの重み・optimizer の状態・学習率は呼び出し前のまま残ります。ベスト重みも適用しません。
+- callback の副作用（ログ・最良値）は巻き戻しません。
+- `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい重みを含みます。
+  分けたい場合は、呼び出しごとに新しい `ModelCheckpoint` と保存先を用意してください。
+
+## 数値の扱い
+
+`fit_on(Device::Cpu, ..)` と CPU の `fit` の bit 一致は契約にしません。
+CPU 版との比較は REQ-2 の統一複合判定（[数値一致契約](/guides/numerical-parity/)）で行います。
+`argmax` 系の metrics や `EarlyStopping` の停止 epoch のような離散結果は、一致を保証しません。
+
+## 参考
+
+- 設計判断: [`docs/compat-gpu-fit-entry-decision.md`](https://github.com/Fandhe-AI/fandhe-ai/blob/main/docs/compat-gpu-fit-entry-decision.md)
+- [compat API](/api/compat/)
+- CPU の `fit` の例: [fit による MNIST 学習](/examples/mnist-fit/)
+- [バックエンド構成](/guides/backends/)
