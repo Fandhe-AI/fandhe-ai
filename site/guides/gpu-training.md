@@ -87,10 +87,11 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 |---|---|---|
 | 1 | 未 compile、`epochs == 0`、不正な `validation_split` など、既存の `fit_with_callbacks` と同じ検査 | 既存と同じ型・variant |
 | 2 | `batch_first = false` の `MultiheadAttention` | `InvalidArgument`（既存の検査が先に返す） |
-| 3 | デバイスの不在・範囲外の ordinal、デバイス能力（`MemoryOps`）の不足 | `AutodiffError::Backend(e)`（`e` は `tape_for` と同じ値。`Unsupported` ではない）。未対応の構成より先に判定されるため、CUDA のない環境では未対応のモデルを渡してもこのエラーが返ります |
+| 3 | デバイスの解決失敗（不在・範囲外の ordinal） | `AutodiffError::Backend(e)`（`e` は `tape_for` と同じ値） |
+| 3 | デバイス能力（`MemoryOps`）の不足・初期化失敗 | 未実装のデバイスは `AutodiffError::Backend(BackendError::Unsupported(_))`。実装済みなのに `memory_ops()` が取れない（初期化失敗）場合は `AutodiffError::Backend(BackendError::DeviceUnavailable(_))` |
 | 4 | 上の「未対応」の構成 | `AutodiffError::Backend(BackendError::Unsupported(_))` |
 | 5 | `batch_size == 0`、x と y の行数不一致 | 既存と同じ `InvalidArgument` |
-| 6 | バックエンドは対応しているが初期化に失敗 | `AutodiffError::Backend(BackendError::DeviceUnavailable)`（`AutodiffError::Backend` に包まれます） |
+| 6 | 上記の検査を通過したあとの実行時エラー | それぞれのエラー（`AutodiffError::Backend` などに包まれます） |
 
 正の `validation_split` を指定した場合は、行数不一致が 4 より前に `InvalidArgument` で返ります。
 
