@@ -9,7 +9,7 @@
 | 承認状態 | **#4512 で承認待ち。本記録の推奨（§5・§6）は未承認**。承認済みとは読まない |
 | 監査の種類 | **実装前の監査記録**。対象 SHA は `origin/main` `0328d8d5d`。以降の行番号は同 SHA の `crates/backend-metal/src`・`crates/tensor-core/src` を読んで確認した |
 | 変更範囲 | docs のみ。コード・`Cargo.toml`／`Cargo.lock`・tolerance・baseline・閾値・`docs/spec/` は変更しない。依存追加なし |
-| security-auditor の監査 | **未実施**（本記録を作成したエージェントは subagent を起動できなかった）。§11 の自己点検は security-auditor の代替ではない。受け入れ条件「security-auditor の監査を受け結果を反映」は**未達**で、PR レビュー前に監査を受けて §11 を更新する |
+| security-auditor の監査 | **実施済み（2026-11-27。指摘と対応は §11.1）**。総評は条件付き承認で、静的突合のみ。MT-16・MT-17 の `gemm.rs` と im2col の MSL 本体は未読（「未検証」）。これは承認ではなく、承認は #4512 で所有者が行う。§11.3 の自己点検は監査の代替ではない |
 | 未検証 | aarch64-apple-darwin のクロスビルド、Mac mini 実機での実行。後続の M 系 issue と #4520 で検証する。Linux 上では MSL をコンパイルできない |
 | 後続 PR の義務 | 各 `// SAFETY:` コメントに本記録の行 ID（`MT-n`）を引用する。PR ごとに security-auditor の再監査を受け、結果で本記録を更新する |
 
@@ -78,14 +78,14 @@
 | MT-10 | LayerNorm backward の dγ・dβ（#4516） | `layer_norm_bwd_dwdb_f32` | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1） | 書き込み先が `grad` の offset（MT-3 の書き込み側）。MT-9 と同じ確認が要る |
 | MT-11 | MHA の softmax forward（#4518） | `softmax_f32_*`（`softmax.rs:219`） | (ii) | 0 | u32 のみだが既存インラインを流用 |
 | MT-12 | MHA の softmax VJP（#4519） | 新設シェーダー | (i)（`unsafe` なし） | 0 | スカラーは u32 のみ |
-| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view |
-| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset |
+| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。**監査の条件**: `shapes_buf` は `constant uint*`（`gather_scatter.metal:331`）で O5 の対象。**不正 id の扱いが未解決**: `gather_f32` は不正 id（負値や範囲外）で黙って `return` し、出力を初期値のままにして status を書かない（`gather_scatter.metal:350-353`）。id がデバイス上にあるとホストは書き込み前に検査できず、§10 A04 の「検査は書き込みより前」は成立しない。実装 PR（#4517）で次のいずれかを確定する: 出力をゼロ確保し不正 id をゼロ行として許容する（CPU 契約が `Err` なら契約違反）／status 付きの新カーネルにする（このとき MT-13 は (iii) ではなく (iv)）／ホスト検査可能な経路に限定する。`gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書くため、ホストが検査済みかを実装時に確認する（推測）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view |
+| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset。**監査の条件**: 重複 id の行で競合しない担当割り（行・列所有）にする。不正 id の扱いは MT-13 と同じ（§11.1 の最重要の見落とし） |
 | MT-15 | Sigmoid／Tanh／GELU の fwd・bwd（#4522） | 新設シェーダー（`ew_relu_mask_select_f32` と同型） | (i) | 0 | u32 引数。view 起点は offset 引数で渡す前例あり（`elementwise.rs:624`） |
 | MT-16 | Conv・MHA の GEMM（dW・d_input・projection・QKᵀ・AV） | `gemm.rs` の byte offset 付き経路（`:5675`・`:5941` ほか）・strided 経路 | (ii) | 0 | 既に a／b／bias／c の byte offset を持つ。追加の変更なし |
 | MT-17 | Conv の bias 勾配縮約（#4514） | `gemm_bias_grad_reduce_f32`（`gemm.rs:5783` 付近） | (ii) | 0 | `bias_offset` を持つ |
 | MT-18 | MHA の head 分割・結合（#4518） | strided GEMM（ld・offset）で表せるかを実装時に確かめる。表せなければ copy／permute の新設シェーダー | (ii) または (i) | 0 | 未確認。表せない場合のみ新設行 |
 
-増減の合計: **新設 `unsafe` は MT-3 の 1 ブロックのみ（推奨案の場合）**。ただし MT-8〜MT-10・MT-13 は既存の `setBuffer_offset_atIndex(…, 0, i)` が offset 0 固定のため、MT-3 の新設だけでは非ゼロ offset に対応できない。**既存ブロックの変更は 4 件（`layer_norm.rs`・`norm_backward.rs` の 2 関数・`gather_scatter.rs` の `encode_*_dispatch`。ブロック数は不変で offset 引数の追加のみ。ホスト経路の呼び出し元は offset 0 を渡す）**。この変更は区分 (iii) として承認対象で、変更後の SAFETY コメントと既存の `layer_norm`・`gather` 系テストの再確認が要る。共有ヘルパーの一般化は 0（4.4 の (c) を採らない場合）。
+増減の合計: **新設 `unsafe` は MT-3 の 1 ブロックのみ（推奨案の場合）**。ただし MT-8〜MT-10・MT-13 は既存の `setBuffer_offset_atIndex(…, 0, i)` が offset 0 固定のため、MT-3 の新設だけでは非ゼロ offset に対応できない。**既存ブロックの変更は 4 件（`layer_norm.rs`・`norm_backward.rs` の `run_layer_norm_backward_f32` の 2 つの `dispatch_sync` クロージャ・`gather_scatter.rs` の `encode_*_dispatch`。ブロック数は不変で offset 引数の追加のみ。ホスト経路の呼び出し元は offset 0 を渡す）**。この変更は区分 (iii) として承認対象で、変更後の SAFETY コメントと既存の `layer_norm`・`gather` 系テストの再確認が要る。共有ヘルパーの一般化は 0（4.4 の (c) を採らない場合）。
 
 ### 4.3 生存前提の変更（MT-4〜MT-13 共通。監査対象）
 
@@ -96,6 +96,8 @@ im2col・pooling・layer_norm・softmax・norm_backward・gather_scatter のイ�
 - (L1) 結線する全 `MtlBuffer`（入力・出力・view の元バッファ・`status`・プールの一時バッファ・`MetalIndexBuffer`）を、漏れなく `resources` へ渡す。1 つでも漏れると、解放済みバッファへの GPU アクセスになる
 - (L2) 流用するインラインの `// SAFETY:` コメントの前提文言を「`dispatch_sync` 完了まで」から「`resources` による retain」へ更新し、行 ID（MT-4〜MT-13）を引用する
 - (L3) カーネルが検出する失敗（不正 ids 等）は `encode_with_status` の `status` から `token` へ登録する（段階 1 の CE と同じ。`cross_entropy.rs:158-169`）
+- (L4)（監査で追加）常駐経路で scratch を関数ローカルのプールバッファで確保する場合、返却の GPU 完了までの繰り延べ（`pool.rs:345-363`）が encode 経路でも成立していることを実装時に確認する。Metal 既定の `commandBuffer()`（`context.rs:558`）は束縛リソースを保持するので L1 は二重防御になっていると思われる（推測）が、L1 を緩める理由にはならない
+- 監査の補足: `encode_with_status` は `status` 本体をバッチへ移し、クロージャへは retain 済みの `raw` を渡す（`context.rs:511-535`）ため、`status` を `resources` へ渡す必要はない。逆に `shapes_buf`・`index_buf`・`idx_buf` は `MetalIndexBuffer` で `MetalBuffer` と型が違い、`resources: &[&MtlBuffer]` へ `.raw()` で変換して渡し忘れやすい。`encoder_args.rs:10-12` のモジュール doc は `dispatch_sync` 前提と書き、同 `:23-25` の SAFETY は `encode` も含むため、MT-3 追加時にモジュール doc を直す
 
 この要点が、記録間の「新規 `unsafe` が要る」と「数を変えない」の食い違いを解く（§7）。
 
@@ -112,6 +114,8 @@ im2col・pooling・layer_norm・softmax・norm_backward・gather_scatter のイ�
 ## 5. offset 結線の要否
 
 `set_buffer_arg`（MT-1）は offset 0 固定（`encoder_args.rs:34`）。連結パラメータの view や `grad` の offset を扱うフックのうち、offset 0 固定のカーネルに当たるものを列挙する。LayerNorm・Embedding の既存 `encode_*_dispatch` も offset 0 を直接書いて結線している（`layer_norm.rs:235-238`・`gather_scatter.rs:334-337`）ため、MT-3 を新設しても既存関数がそれを使わない限り view・`grad` の offset は渡せない。採用方法は次のとおり: **常駐経路から呼ぶ既存 `encode_*_dispatch` へ offset 引数を足して offset 0 リテラルを置換する（区分 (iii)。ブロック数は不変）か、常駐専用の `encode_*_resident` を別に設けて MT-3 で結線する（新設ブロックが増える）かを #4516・#4517 で選ぶ。前者を推奨**。
+
+**監査による差し替え（2026-11-27）**: (iii) の 4 件は、既存インライン `setBuffer_offset_atIndex` を MT-3 の呼び出しに置換する（検査と unsafe が 1 か所に集約され、正味のブロック数は純減）。インラインのまま生の `usize` offset を引数化することは、SAFETY の前提（「offset 0 は常に有効」）が呼び出し元全員の検査へ移るため採らない。(iii) の 4 件は `norm_backward.rs` では `run_layer_norm_backward_f32` の 2 つの `dispatch_sync` クロージャ内のインライン結線で、`encode_*` 関数ではない。常駐化には `encode_*` への切り出しリファクタが要り「引数追加のみ」より差分が大きい。rmsnorm（`:205`・`:214`）と共有ヘルパー（`:445`・`:452`）は範囲外で、共有ヘルパーを変えるなら再承認が要る。MT-3 は案 2 を支持するが、シグネチャは `&MtlBuffer` ではなく `&MetalBuffer`（論理長 `len` を持つ型）と `MetalIndexBuffer`、要素オフセット・必要要素数・要素サイズ（4 または 8）を受け、検査をヘルパー内に持って `Result` を返す形にする。`Pooled` バッファは capacity ≥ 論理長（`buffer.rs:30-47`）のため、検査の基準は `MTLBuffer.length` ではなく論理長でなければならない。案 1 は、既存の `layer_norm_f32`・`gather_f32` がホスト経路と共有で bit 同一性に影響し、`uint` 演算が混じると wraparound で境界検査を迂回され得る（`elementwise.metal:154-155` の注記）ため勧めない。新設シェーダーで u32 offset と end を使うのは許容するが添字は `ulong` にし、MT-3 と案 1 の混在は審査面が増えるため、案 1 にする行は PR で理由を書く。
 
 | 対象 | 既に offset を扱う経路 | offset 0 固定のカーネルに当たる箇所 |
 |------|------------------------|--------------------------------------|
@@ -135,8 +139,11 @@ MT-3 の不変条件:
 - (O1) byte 換算は `offset_elems.checked_mul(size_of::<f32>())` で行い、桁あふれは型付きエラー
 - (O2) `offset_elems + 必要要素数 <= buffer の要素数` を `checked_add` で encode より前に検査する
 - (O3) offset は 4 バイト（f32／u32 の型整列）の倍数。ベクトルロード（`float4` 等）を使うカーネルは 16 バイト整列が要るため、対象カーネルが `device const float*` を `float4` で読んでいないかを実装時にカーネルを読んで確かめる（本記録では未確認。`layer_norm_f32` の引数は `device const float*`〈`layer_norm.metal:906-908`〉）
-- (O4) カーネル側の手動境界検査（REQ-8）を維持する。ホスト側の検査があることを理由に外さない
-- (O5) `constant` アドレス空間のバッファには使わない（offset 整列の要件が `device` と異なるため。対象はいずれも `device` 宣言）
+- (O3')（監査で追加）offset は対象カーネルのポインタ型の整列の倍数とする（f32・u32・int は 4 バイト、`ulong` は 8 バイト、`float4` は 16 バイト）。`layer_norm_bwd_dx_f32` の `mean_out`／`rstd_out` は `device ulong*`（`norm_backward.metal:731-732`）、`layer_norm_bwd_dwdb_f32` の `mean_in`／`rstd_in` も `device ulong*`（`:819-820`）で 8 バイト整列が要る。MT-3 は要素サイズを引数に取り、不一致を `Err` にする。監査で grep した範囲（layer_norm・norm_backward・gather_scatter・softmax・pooling・im2col の各 `.metal`）にベクトルロードは無かった（`layer_norm.metal:159` はコメントのみ）が、実装時の再確認は残す
+- (O4) 新設シェーダーは手動境界検査（`gid < numel`・view の `offset + idx < end`、添字は `ulong`）を維持する。既存カーネル（`layer_norm_f32`・`layer_norm_bwd_*`・`gather_f32`）は view 終端を受け取らず（例: `layer_norm_bwd_dx_f32` は `w[idx]`・`dy[row_base+idx]` を `rows`／`hidden` だけで境界検査する。`norm_backward.metal:726-805`）、O2 のホスト検査が view 範囲の唯一の防御となる。これを MT-8〜MT-10・MT-13 の承認条件とする（監査で差し替え。旧: 「ホスト側の検査があることを理由に外さない」）
+- (O5) `constant` アドレス空間のバッファには使わない（offset 整列の要件が `device` と異なるため。対象はいずれも `device` 宣言）。`shapes`（`constant uint*`）には offset ≠ 0 を使わないことを MT-3 で型として強制する。macOS の constant の整列要件が 256 バイトという記憶は**推測（要確認）**
+- (O6)（監査で追加）出力範囲同士、および出力範囲と入力 view の範囲が重なる場合は `Err` とする（dγ・dβ が同じ `grad` を指す場合を含む）。`device` ポインタが別名になる読み書きの競合を防ぐ
+- (O7)（監査で追加）検査は `Result` エラーとし、`debug_assert` に依存しない。MT-3 は `&MetalBuffer`／`MetalIndexBuffer` を受け、論理長 `len` を基準に O1・O2 をヘルパー内で検査する
 
 ## 6. 個別承認の対象（#4512 へ）
 
@@ -159,8 +166,9 @@ MT-3 の不変条件:
 
 - `im2col_f32`・`col2im_f32` は `gid >= dims.numel` で早期 return（`im2col.metal:271-272`・`:309-310`）。`pooling.metal:52` は同方式を明記
 - `gather_f32`・`scatter_add_f32` ほかは `gid >= numel(_out)` の早期 return（`gather_scatter.metal:338`・`:375`・`:438`・`:494`）
-- `layer_norm_bwd_dx_f32`／`layer_norm_bwd_dwdb_f32` は `norm_backward.metal:708`・`:827` に `return;` があり、dx は `row >= rows` の persistent ループ（同 `:52`）。早期 return の位置がバリアや `simd` 集計より前で一様かは**未確認**（実装時に各カーネルを読んで確かめる）
+- `layer_norm_bwd_dx_f32`／`layer_norm_bwd_dwdb_f32` は `norm_backward.metal:708`・`:827` に `return;` があり、dx は `row >= rows` の persistent ループ（同 `:52`）。早期 return の位置がバリアや `simd` 集計より前で一様かは、監査で確認した（下記「監査による更新」）
 - `grep` では `layer_norm.metal`・`norm_backward.metal`・`gather_scatter.metal` に `threadgroup_barrier`／`simdgroup_barrier` の呼び出しは見つからなかった。`softmax.metal` は 2 行ヒットしたが、コメントか呼び出しかは未確認（バリアがあるなら早期 return が全スレッドで一様であることを実装時に確認する）
+- **監査による更新（2026-11-27。main `1d46c7d33` で確認）**: `layer_norm_bwd_dx_f32` は早期 return を持たず、永続ループ（`for (row = tg_id; row < rows; row += grid_size)`。`norm_backward.metal:738`）は threadgroup で一様で、`simd_shuffle_xor` はループ内で全レーンが通り、バリアは無い（tg 幅 32 が前提。ホスト検査 `norm_backward.rs:118-130`・起動 `:241`）。`layer_norm_bwd_dwdb_f32`・`rmsnorm_bwd_dw_f32` の `return`（`:708`・`:827`）は `col >= hidden` でループや縮約より前にあり、shuffle・バリアを含まない。`layer_norm_f32`（`layer_norm.metal:905`〜）は早期 return なしの同型の永続ループ。softmax（`softmax.metal:138`・`:240`）の `simdgroup_barrier` は実際の呼び出しで、直前に早期 return は無く範囲外レーンは `valid` フラグでゲートされる（`:131-136`）。`gather_f32`（`gather_scatter.metal:338`）は `gid >= numel` の早期 return で、縮約・バリアが無いため問題なし。
 - 新設シェーダー（MT-7・MT-12・MT-14・MT-15）は、設計時の要件として次を満たす: `gid >= numel` 型の手動境界検査を維持し、view の読み出しは `offset + idx < end` を検査する（`ew_relu_mask_select_f32` の `g_end`／`mask_end` と同型。`elementwise.metal:161-175`）
 
 ## 9. 申し送り（残リスク）
@@ -174,6 +182,7 @@ MT-3 の不変条件:
 | MHA の head 分割・結合が strided GEMM で表せるか | 未確認 | #4518 |
 | 範囲外の `residual_add_device_tracked` の Metal 実装 | 追跡先なし | main の判断 |
 | MT-3・生存前提の変更の承認 | 承認待ち | #4512 |
+| 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | 未確定 | #4517・#4515 の実装 PR |
 
 ## 10. OWASP 対応
 
@@ -184,11 +193,72 @@ MT-3 の不変条件:
 
 ## 11. 監査結果
 
-### 11.1 security-auditor
+### 11.1 security-auditor（2026-11-27）
 
-**未実施**。この記録の作成者は subagent を起動できなかった。「指摘なし」ではない。後続の PR レビュー前に security-auditor の監査を受け、指摘（P0／P1／P2）と対応をここへ追記し、表（4.2）へ反映する。観点: 不変条件の過不足、生存前提の変更の見落とし、offset・整列・境界、新設行の要否、承認状態の記述。
+実施済み。対象は main `1d46c7d33`（本記録の基準は `0328d8d5d`。以降の行番号は監査側が main 上で確認した値）。総評は**条件付き承認**で、静的突合のみ（実機・MSL コンパイルは未確認）。MT-3 の新設自体は妥当だが、不変条件 O1〜O5 は不足しており、最も重い穴は (1) (iii) の 4 件は offset 引数の追加ではなく MT-3 への置換にすべきこと、(2) デバイス上の id を使う経路（Embedding・MaxPool）ではホスト検査が効かないこと、の 2 つ。これは承認ではなく、承認は #4512 で所有者が行う。MT-16・MT-17 の `gemm.rs` と im2col の MSL 本体は読んでおらず「未検証」。
 
-### 11.2 作成者の自己点検（監査ではない）
+#### 行 ID ごとの判定
+
+| ID | 判定 | 条件・理由 |
+|---|---|---|
+| MT-3 | 条件付き OK | O1〜O7 を満たす形に限る。シグネチャは `&MetalBuffer` を受けて検査をヘルパー内に持つ（§5 の差し替え） |
+| MT-4／MT-5 | 条件付き OK | L1。`input`・`out` に加え一時 col バッファも `resources` へ。`Im2colDims` の `setBytes`（`im2col.rs:253`・`:279`）は即時複製で生存前提の対象外 |
+| MT-6 | 条件付き OK | L1。`idx_buf`（`MetalIndexBuffer`）と `out`・`x` を漏れなく渡す。`pooling.rs:272` 付近の SAFETY 文言を更新 |
+| MT-7 | 条件付き OK | 下記 新設シェーダーの条件 (a)(b)。入力要素ごとに窓を逆引きする gather 型にして競合を避ける |
+| MT-8 | 条件付き OK | (iii) は MT-3 への置換（§5）。`w`・`b` は `has_weight = 0` のダミーでも結線するなら `resources` へ |
+| MT-9 | 条件付き OK | mean・rstd の scratch が 2 起動で共有されるため、両方の `resources` に入れる |
+| MT-10 | 条件付き OK | `dw`・`db` が同一 `grad` 内の別 offset になる場合、範囲の非重複（O6）を要する |
+| MT-11 | 条件付き OK | MHA では hidden＝系列長。onepass の `SOFTMAX_ONEPASS_MAX_HIDDEN = 4096`（`softmax.metal:57`）超過時に twopass へ振り分ける既存経路と、tg 幅 32 の検査（`softmax.rs:85-90`）を維持する |
+| MT-12 | 条件付き OK | 下記 (c)。行方向の集計を持つなら、早期 return は行単位（threadgroup 一様）に限る |
+| MT-13 | 条件付き OK | 不正 id の扱いが未解決（下記「見落とし」1）。`shapes_buf` は `constant uint*` で O5 の対象。`shapes_buf`・`index_buf` は L1 |
+| MT-14 | 条件付き OK | 重複 id の行で競合しない担当割り（行・列所有）にする。id 検査は MT-13 と同じ |
+| MT-15 | OK | `elementwise.metal:161-175` と同型で `idx < numel` と view 終端の両方を維持する。添字は `ulong` |
+| MT-16／MT-17 | 未検証 | `gemm.rs` を読んでいない。記録どおり既存の byte offset 経路の流用なら変更なし |
+| MT-18 | 条件付き OK | strided GEMM で表せなければ新設。そのときは MT-12 と同じ条件 |
+
+#### MT-3・offset 結線方針への意見
+
+案 2（MT-3 新設）を支持する（形は §5 の「監査による差し替え」）。不変条件は O1・O2（方向は妥当。基準を `MetalBuffer::len()` の論理長と明記し、必要要素数は書き込み側にも適用）、O3→O3'（要素サイズ・ポインタ型の整列）、O4（差し替え）、O5（妥当）、O6・O7（追加）に更新した（§5）。
+
+#### 新設シェーダーの条件
+
+- (a) MT-7: 競合しない構成にする。backward を「出力窓から入力へ書き戻す scatter」にすると重なる窓（stride < kernel）で競合する。入力要素ごとに窓を逆引きする gather 型にする。
+- (b) MT-7: 入力 view と `g` の view で、`offset + idx < end` を `ulong` 添字で検査する。
+- (c) MT-12・MT-18: 行縮約に `simd_shuffle` や barrier を使うなら、早期 return は行単位（threadgroup 一様）に限る。要素単位の `gid >= numel` return を縮約より前に置くと shuffle のレーンが欠ける。範囲外レーンは softmax の `valid` と同じく中立値で参加させる。
+- (d) 永続ループの `grid_size` は 1 以上をホストが保証する。0 だと無限ループ（GPU ハング）になる。`rows == 0` は §10 の「grid 0 は起動しない」で閉じるが、`grid_size` 自体の下限は書かれていなかった。
+- (e) `gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書く。ホストが検査済みかは未確認（推測）で、MT-13 の実装時に確認する。
+
+#### 記録が見落としていた点
+
+1. **デバイス上の id が不正なときの扱い（最重要）**: MT-13 の行（§4.2）に反映。MT-14 の backward でも同じ。id がホスト上にあるフックなら問題は小さい。#4517 実装時に確定する。
+2. **保持の依存先**: 常駐経路の scratch（`mean_buf`・`rstd_buf`・`dw_buf`・`db_buf`）は関数ローカルのプールバッファで、返却は GPU 完了まで繰り延べられる（`pool.rs:345-363`）。encode 経路がこの繰り延べの前提を満たしているかは未確認（L4 として §4.3 に反映）。
+3. **ドキュメントのずれ**: `encoder_args.rs:10-12` のモジュール doc（§4.3 に反映）。
+4. **retain 漏れが起きやすい場所**: `status` は不要、`shapes_buf`・`index_buf`・`idx_buf` は型違いで渡し忘れやすい（§4.3 に反映）。
+5. **事実の訂正**: 「`norm_backward.rs` の 2 関数」は、実際は `run_layer_norm_backward_f32`（`:274`）の dx 用と dwdb 用の 2 つの `dispatch_sync` クロージャ内のインライン結線（§4.2 の合計行に反映）。
+6. **§3.2 の件数**: im2col 4・pooling 6・layer_norm 2・softmax 2・norm_backward 8・gather_scatter 6 は main 上で一致した。
+
+#### 要確認（書き換えず残す）
+
+- 監査報告の `norm_backward.rs` の行番号に内部の食い違いがある（`run_layer_norm_backward_f32` の dx 用 `:334`・`:343`、dwdb 用 `:389`・`:398` と、`dispatch_sync` クロージャの `:330`・`:385`）。クロージャ自体は関数名で特定し、行番号は実装 PR で確認する。
+- macOS の `constant` アドレス空間の offset 整列が 256 バイトという点（監査の記憶によるもので、推測）。
+- encode 経路が scratch の返却繰り延べ（`pool.rs:345-363`）の前提を満たすか（L4）。
+- Metal 既定の `commandBuffer()`（`context.rs:558`）が束縛リソースを保持するか（推測）。
+- 本記録の行番号は `0328d8d5d` 基準、監査側の行番号は main `1d46c7d33` 基準。数行のずれがありうるため実装 PR で再確認する。
+- `scatter_add_f32` の加算順が CPU 契約に合うか・MHA の head 分割が strided GEMM で表せるか（監査の範囲外。§9 のまま）。
+
+#### 承認時の条件の候補（所有者判断）
+
+**以下は監査が提案する候補であり、所有者が承認した、という記録ではない**。承認と条件の確定は #4512 で所有者が行う。
+
+1. MT-3 は `&MetalBuffer`／`MetalIndexBuffer` を受け、検査（O1・O2・O3'・O6・O7）をヘルパー内に持つ。生の `&MtlBuffer` と byte offset を受ける版は作らない。
+2. (iii) の 4 件はインライン offset 引数化ではなく MT-3 への置換とする。結果として unsafe ブロックの純増は 0 以下になる。
+3. 生存前提の変更を承認する条件は、L1〜L4 と、SAFETY コメントに行 ID を引用することの 2 点。
+4. 不正 id の扱いは、#4517・#4515 の実装 PR で次のいずれかを事前に確定する: 出力をゼロ確保する／status 付きの新カーネルにする／ホスト検査可能な経路に限定する。決定記録へ反映し、CPU 契約との差異があれば所有者へ戻す。
+5. 新設シェーダーは上記の (a)〜(d) を満たす。
+6. MSL の既存カーネルの引数・挙動を変えない。変える場合は再承認とする。
+7. aarch64-apple-darwin のクロスビルド、Mac mini 実機検証、PR ごとの security-auditor 再監査を前提とする。MT-16・MT-17 は PR で `gemm.rs` を読む監査を受ける。
+
+### 11.3 作成者の自己点検（監査ではない）
 
 - `unsafe {` の件数は 3.2 のとおり `0328d8d5d` で実測した
 - 4.2 で「(ii) 流用」とした行は、既存の `encode_*_dispatch` が `&MetalBuffer` を受けて `ctx.dispatch_sync` のクロージャ内で呼ばれていることを `im2col.rs`・`pooling.rs`・`layer_norm.rs`・`softmax.rs` で読んで確認した。`norm_backward.rs`・`gather_scatter.rs` は `unsafe` の行番号だけを確認しており、結線の内訳（index・型）は**実装時に読み直す必要がある**
