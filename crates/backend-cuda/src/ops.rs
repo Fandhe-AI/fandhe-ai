@@ -2479,6 +2479,49 @@ fn map_pooling_error(err: CudaError) -> BackendError {
     }
 }
 
+/// 常駐 MaxPool2d（イシュー #4504）の入力ビューから CUDA ストレージを取り出し、ビュー範囲を
+/// 型付きエラーで検査する（`CudaStorage::view` は範囲外で panic するため、呼ぶより前に拒否する）。
+fn max_pool_view_storage<'a>(
+    v: &DeviceBufferView<'a>,
+    numel: usize,
+    what: &str,
+) -> Result<&'a crate::memory::CudaStorage, BackendError> {
+    let handle = v
+        .buffer()
+        .downcast_handle::<CudaBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    let Some(full) = handle.storage.as_ref() else {
+        return Err(BackendError::DeviceAllocationFailed(format!(
+            "max_pool2d_device: {what} buffer has numel > 0 but no device allocation"
+        )));
+    };
+    if v.offset()
+        .checked_add(numel)
+        .is_none_or(|end| end > full.len())
+    {
+        return Err(BackendError::InvalidArgument(format!(
+            "max_pool2d_device: {what} view range exceeds backing buffer (offset={}, numel={numel})",
+            v.offset()
+        )));
+    }
+    Ok(full)
+}
+
+/// 常駐 MaxPool2d（イシュー #4504）の `CudaError` を `BackendError` へ写す。
+/// `map_pooling_error` は流用しない（あれは `PoolingSizeLimitExceeded` を Tape のホスト
+/// フォールバック向けに `Unsupported` へ落とす専用写像）。常駐チェーンにはホストへ落ちる経路がなく、
+/// 上限超過は型付きエラーで止まるだけである。形状系は `InvalidArgument`（事前検査済みのため
+/// 防御的経路）、起動失敗は `KernelLaunchFailed`、driver 失敗は `map_cuda_error` に従う。
+fn map_max_pool_device_error(err: CudaError) -> BackendError {
+    match err {
+        CudaError::PoolingSizeLimitExceeded { .. } => BackendError::Unsupported(err.to_string()),
+        CudaError::InvalidPoolingShape { detail }
+        | CudaError::InvalidGatherScatterShape { detail } => BackendError::InvalidArgument(detail),
+        CudaError::CaptureExclusionRejected { detail } => BackendError::Unsupported(detail),
+        other => map_cuda_error(other),
+    }
+}
+
 /// `unique.rs::CudaUnique::run_unique_f32` のエラーを `BackendOps::
 /// unique` の戻り値へ変換する（イシュー #1734）。
 /// [`CudaError::UniqueSizeLimitExceeded`]（対象サイズがバックエンド
@@ -2833,6 +2876,151 @@ impl CudaBackendOps {
         Ok(owned)
     }
 
+    /// `max_pool2d_forward_device_tracked`／`max_pool2d_backward_device_tracked` の共有本体
+    /// （イシュー #4504。親 #4487。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §7 の
+    /// forward = CU-9、backward = CU-9 → ゼロ化 → CU-7）。
+    ///
+    /// # 役割と呼び出し文脈
+    /// `autodiff` の常駐チェーン（`train_chain/conv_train.rs`）が `BackendOps` 越しに呼ぶ。`g` が
+    /// `None` なら forward（出力 `[N, C, Hout, Wout]`）、`Some` なら backward（出力 dX `[N, C, H, W]`）。
+    /// 起動は `CudaPooling::launch_max_pool2d_forward`／`launch_max_pool2d_backward` へ委譲し、
+    /// ストリームへ積むだけで `download`・`synchronize`・D2H はしない（同期点は呼び出し元の
+    /// `download` へ集約）。H2D もしない: backward の形状配列は step の外で
+    /// `BackendOps::prepare_max_pool2d_device` が用意し、未準備なら転送せず型付きエラーで拒否する。
+    /// 失敗の表現は型付き `Err` のみで、`DispatchFailureCell` は使わない（CUDA は値としての失敗表現を
+    /// 持たない。`DispatchFailureCell` は NaN 方式のバックエンド向け）。
+    ///
+    /// # 境界検査（REQ-8・OWASP A03）
+    /// デバイス・形状（rank 4・`g` の shape 一致）・`H·W <= i32::MAX`・ビューの範囲は、確保・起動より前に
+    /// 型付きエラーで検査し panic させない。CPU 部品にある「ホストでの索引範囲検査」は、デバイスでは D2H が
+    /// 要るため置かない（索引は CU-9 が `[0, H·W)` で書いた値だけで、CU-7 は比較にしか使わない。不正が
+    /// あっても範囲外アクセスにはならない）。ホストへ黙って落とさない（`PoolingSizeLimitExceeded` も
+    /// `Unsupported` の型付きエラーで止める）。
+    fn max_pool2d_device_core(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: Option<DeviceBufferView<'_>>,
+        params: &Pool2dParams,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let want = Device::Cuda(self.ordinal);
+        if input.device() != want || g.as_ref().is_some_and(|g| g.device() != want) {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let out_shape =
+            pool2d_out_shape(input.shape(), params).map_err(BackendError::ShapeMismatch)?;
+        let in_shape: [usize; 4] = input.shape().try_into().map_err(|_| {
+            BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 4,
+                actual: input.shape().len(),
+            })
+        })?;
+        crate::pooling::check_max_index_range(in_shape[2], in_shape[3])
+            .map_err(BackendError::ShapeMismatch)?;
+        if let Some(g) = g.as_ref()
+            && g.shape() != out_shape.as_slice()
+        {
+            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                lhs: g.shape().to_vec(),
+                rhs: out_shape.clone(),
+            }));
+        }
+        let numel_in = checked_bytes_for::<f32>(&in_shape)
+            .map_err(BackendError::ShapeMismatch)
+            .map(|_| in_shape.iter().product::<usize>())?;
+        let numel_out: usize = out_shape.iter().product();
+        let result_shape: Vec<usize> = if g.is_some() {
+            in_shape.to_vec()
+        } else {
+            out_shape.clone()
+        };
+
+        let mut resident_generations = vec![input.buffer().generation()];
+        if let Some(g) = g.as_ref() {
+            resident_generations.push(g.buffer().generation());
+        }
+
+        if numel_in == 0 || numel_out == 0 {
+            // 空（N=0／C=0）。poison・世代は早期 return でも fail-closed に検査する。
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(&result_shape)?;
+            // 確保の後に入力世代を再検査する（`relu_backward_mask_device_core` と同じ理由）。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(empty);
+        }
+
+        let in_full = max_pool_view_storage(&input, numel_in, "input")?;
+        let in_arg = in_full.view(input.offset()..input.offset() + numel_in);
+        let g_full = match g.as_ref() {
+            Some(g) => Some(max_pool_view_storage(g, numel_out, "g")?),
+            None => None,
+        };
+        let g_arg = match (g.as_ref(), g_full) {
+            (Some(g), Some(full)) => Some(full.view(g.offset()..g.offset() + numel_out)),
+            _ => None,
+        };
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let mut out_buf = mem.alloc_zeroed(&result_shape)?;
+        let result_numel: usize = result_shape.iter().product();
+        let mut out_arg =
+            cuda_storage_mut(&mut out_buf, result_numel, "max_pool2d_device: out")?.as_arg_mut();
+
+        let pooling = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_pooling(&device),
+        )?;
+        let window = (
+            params.kernel_size(),
+            params.stride(),
+            params.padding(),
+            params.dilation(),
+        );
+        match g_arg {
+            None => {
+                self.with_driver_call(&resident_generations, map_max_pool_device_error, || {
+                    pooling.launch_max_pool2d_forward(&in_arg, &mut out_arg, in_shape, window)
+                })?
+            }
+            Some(g_arg) => {
+                let gs = self.with_driver_call(
+                    &resident_generations,
+                    |e| BackendError::CudaUnavailable(e.to_string()),
+                    || context_cache::cached_gather_scatter(&device),
+                )?;
+                self.with_driver_call(&resident_generations, map_max_pool_device_error, || {
+                    pooling.launch_max_pool2d_backward(
+                        &gs,
+                        (&in_arg, &g_arg),
+                        &mut out_arg,
+                        in_shape,
+                        window,
+                    )
+                })?
+            }
+        }
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(out_buf)
+    }
     /// [`BackendOps::activation_forward_device_tracked`]／`..._into_tracked` の共有本体
     /// （イシュー #4371。常駐学習チェーンの中間層 Sigmoid・Tanh の forward）。
     ///
@@ -7898,6 +8086,73 @@ impl BackendOps for CudaBackendOps {
         ))
     }
 
+    /// `BackendOps::max_pool2d_forward_device_tracked` の CUDA 実装（イシュー #4504）。
+    /// 常駐チェーンの MaxPool2d forward を、デバイスバッファのまま起動だけ積んで返す
+    /// （H2D・D2H・同期なし。本体は `Self::max_pool2d_device_core`）。
+    fn max_pool2d_forward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let view = DeviceBufferView::new(input, 0, input.shape())?;
+        self.max_pool2d_device_core(view, None, params)
+    }
+
+    /// `BackendOps::prepare_max_pool2d_device` の CUDA 実装（イシュー #4504）。backward の形状配列を
+    /// step の外で 1 回だけ H2D して保持する（冪等。追い出さない）。検査は backward と同じ。
+    fn prepare_max_pool2d_device(
+        &self,
+        input_shape: &[usize],
+        params: &Pool2dParams,
+    ) -> Result<(), BackendError> {
+        pool2d_out_shape(input_shape, params).map_err(BackendError::ShapeMismatch)?;
+        let in_shape: [usize; 4] = input_shape.try_into().map_err(|_| {
+            BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 4,
+                actual: input_shape.len(),
+            })
+        })?;
+        crate::pooling::check_max_index_range(in_shape[2], in_shape[3])
+            .map_err(BackendError::ShapeMismatch)?;
+        let device = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let pooling = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_pooling(&device),
+        )?;
+        let gs = self.with_driver_call(
+            &[],
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_gather_scatter(&device),
+        )?;
+        let window = (
+            params.kernel_size(),
+            params.stride(),
+            params.padding(),
+            params.dilation(),
+        );
+        self.with_driver_call(&[], map_max_pool_device_error, || {
+            pooling.prepare_max_pool2d_backward_shape(&gs, in_shape, window)
+        })
+    }
+
+    /// `BackendOps::max_pool2d_backward_device_tracked` の CUDA 実装（イシュー #4504）。
+    /// 勝者の索引は `input` から再計算し、ゼロ領域へ `g` を scatter-add する
+    /// （本体は `Self::max_pool2d_device_core`）。
+    fn max_pool2d_backward_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.max_pool2d_device_core(input, Some(g), params)
+    }
     /// `BackendOps::avg_pool2d` の CUDA 実装（イシュー #1729・
     /// 追従イシュー）。[`pool2d_out_shape`] で `input.shape()`／
     /// `params` を再検査してから `pooling::CudaPooling::
@@ -11667,6 +11922,103 @@ mod tests {
         ));
     }
 
+    /// 常駐 MaxPool2d（#4504）が driver に触れる前に検査で拒否する契約: device 不一致・rank・
+    /// `g` の shape 不一致・空窓。`EmptyHandle` の buffer を使うため、driver に触れていれば
+    /// ここで期待する型付きエラー以外になる。
+    #[test]
+    fn max_pool2d_device_rejects_before_driver() {
+        use fandhe_ai_tensor_core::ShapeError;
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let p = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).expect("params");
+        fn view(b: &DeviceBuffer<f32>) -> DeviceBufferView<'_> {
+            DeviceBufferView::new(b, 0, b.shape()).expect("view")
+        }
+
+        // device 不一致（別 ordinal）。
+        let other = DeviceBuffer::new(
+            Device::Cuda(ordinal + 1),
+            vec![1, 1, 4, 4],
+            Box::new(EmptyHandle),
+        );
+        assert!(matches!(
+            cuda.max_pool2d_forward_device_tracked(&other, &p, &token),
+            Err(BackendError::DeviceMismatch)
+        ));
+
+        // rank 不一致。
+        let x3 = DeviceBuffer::new(dev, vec![2, 2, 2], Box::new(EmptyHandle));
+        assert!(matches!(
+            cuda.max_pool2d_forward_device_tracked(&x3, &p, &token),
+            Err(BackendError::ShapeMismatch(ShapeError::RankMismatch { .. }))
+        ));
+        assert!(matches!(
+            cuda.max_pool2d_backward_device_tracked(view(&x3), view(&x3), &p, &token),
+            Err(BackendError::ShapeMismatch(ShapeError::RankMismatch { .. }))
+        ));
+
+        // g の shape 不一致。
+        let x = DeviceBuffer::new(dev, vec![1, 1, 4, 4], Box::new(EmptyHandle));
+        let g_bad = DeviceBuffer::new(dev, vec![1, 1, 3, 3], Box::new(EmptyHandle));
+        assert!(matches!(
+            cuda.max_pool2d_backward_device_tracked(view(&x), view(&g_bad), &p, &token),
+            Err(BackendError::ShapeMismatch(
+                ShapeError::ShapeMismatch { .. }
+            ))
+        ));
+
+        // 窓が入力より大きい。
+        let p_big = Pool2dParams::new([5, 5], None, [0, 0], [1, 1]).expect("params");
+        assert!(matches!(
+            cuda.max_pool2d_forward_device_tracked(&x, &p_big, &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+    }
+
+    /// 空出力（N=0）の早期 return でも poison 済み ordinal は拒否する（fail-closed）。
+    #[test]
+    fn max_pool2d_device_rejects_poisoned_ordinal_on_empty_output() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+
+        let ordinal = unique_test_ordinal();
+        poison_ordinal(ordinal);
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let p = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).expect("params");
+        let x = DeviceBuffer::new(dev, vec![0, 3, 4, 4], Box::new(EmptyHandle));
+        let r = cuda.max_pool2d_forward_device_tracked(&x, &p, &token);
+        assert!(matches!(r, Err(BackendError::DeviceContextPoisoned(_))));
+        let g = DeviceBuffer::new(dev, vec![0, 3, 2, 2], Box::new(EmptyHandle));
+        let r = cuda.max_pool2d_backward_device_tracked(
+            DeviceBufferView::new(&x, 0, x.shape()).expect("view"),
+            DeviceBufferView::new(&g, 0, g.shape()).expect("view"),
+            &p,
+            &token,
+        );
+        assert!(matches!(r, Err(BackendError::DeviceContextPoisoned(_))));
+    }
+
+    /// `map_max_pool_device_error` はホストへ落とさず型付きエラーに写す。
+    #[test]
+    fn map_max_pool_device_error_keeps_typed_errors() {
+        assert!(matches!(
+            map_max_pool_device_error(CudaError::PoolingSizeLimitExceeded { detail: "x".into() }),
+            BackendError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_max_pool_device_error(CudaError::InvalidPoolingShape { detail: "x".into() }),
+            BackendError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            map_max_pool_device_error(CudaError::CaptureExclusionRejected { detail: "x".into() }),
+            BackendError::Unsupported(_)
+        ));
+    }
     /// poison 済み ordinal は、空形状の早期 return でも `DeviceContextPoisoned`
     /// で拒否する（`numel == 0` でも fail-closed に検査する契約）。tracked 版も同じ。
     #[test]

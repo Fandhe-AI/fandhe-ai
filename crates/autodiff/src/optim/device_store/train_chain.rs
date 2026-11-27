@@ -1240,6 +1240,15 @@ impl DeviceParamStore {
         let use_momentum = sgd.is_some_and(|c| c.momentum != 0.0);
         let is_first_step = !self.sgd_used;
         let ops = tape.ops();
+        // MaxPool2d backward の形状データは、最初の起動・capture 試行より前（step の外）で用意する
+        // （#4504。step 中の転送を作らない。冪等で、同じ shape の 2 step 目以降は何もしない）。
+        if let Some(conv) = conv_layers.as_deref() {
+            for l in conv {
+                if let conv_train::ConvTrainOp::MaxPool { params } = &l.op {
+                    ops.prepare_max_pool2d_device(&l.in_shape, params)?;
+                }
+            }
+        }
         let mem = ops.memory_ops().ok_or_else(|| {
             BackendError::Unsupported(
                 "DeviceParamStore::train_step_device_chain: backend does not implement MemoryOps"

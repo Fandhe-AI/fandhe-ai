@@ -22,10 +22,13 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA・Metal・ROCm の Conv2d・MaxPool2d 常駐部品は未実装（既定の `Unsupported`）なので、**同一デバイス比較は
-//! GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` とパラメータの bit 不変だけを確かめる。
-//! このチェーンは Conv2d の forward で先に止まり MaxPool2d の部品まで届かないため、MaxPool2d の 2 部品は
-//! バックエンドへ直接呼んで `Unsupported` を固定する。GPU 部品を実装したら Tape 参照との比較へ置き換える。
+//! CUDA の MaxPool2d 常駐部品は実装済み（#4504。bit 比較は `backend-cuda` の
+//! `tests/max_pool2d_device_real_device.rs` が同一デバイスの Tape と行う）が、CUDA・Metal・ROCm の Conv2d 常駐部品
+//! （CUDA は forward #4502・backward #4503）と Metal・ROCm の MaxPool2d 部品は未実装（既定の `Unsupported`）なので、
+//! **チェーン全体の同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` と
+//! パラメータの bit 不変だけを確かめる。このチェーンは Conv2d 部品で先に止まるため、MaxPool2d の 2 部品は
+//! バックエンドへ直接呼ぶ（Metal は `Unsupported` を固定。CUDA は `Ok` と出力 shape を確かめる）。
+//! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -620,11 +623,11 @@ fn cpu_maxpool_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d・MaxPool2d 常駐部品が未実装のため、書き込み前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。Conv2d 常駐部品が未実装のため、チェーンは書き込み前の拒否だけを確かめる ----
 
-/// MaxPool2d の 2 部品が既定の `Unsupported` であることを、バックエンドへ直接呼んで確かめる。チェーンは
-/// Conv2d の forward で先に止まり MaxPool2d の部品まで届かないため、部品単体の固定はここで補う。
-#[cfg(any(unix, target_os = "macos"))]
+/// MaxPool2d の 2 部品が既定の `Unsupported` であることを、バックエンドへ直接呼んで確かめる（Metal）。チェーンは
+/// Conv2d の部品で先に止まり MaxPool2d の部品まで届かないため、部品単体の固定はここで補う。
+#[cfg(target_os = "macos")]
 fn gpu_pool_parts_are_unsupported(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
     use fandhe_ai_tensor_core::DispatchFailureCell;
     use fandhe_ai_tensor_core::buffer::DeviceBufferView;
@@ -647,6 +650,35 @@ fn gpu_pool_parts_are_unsupported(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
         ops.max_pool2d_backward_device_tracked(xv, gv, &pp, &token),
         Err(BackendError::Unsupported(_))
     ));
+}
+
+/// CUDA の MaxPool2d の 2 部品（#4504）が `Ok` を返し、出力 shape が正しいことを確かめる。bit 一致の比較は
+/// `backend-cuda` の `tests/max_pool2d_device_real_device.rs`（同一デバイスの Tape との比較）が担う。
+#[cfg(unix)]
+fn cuda_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
+    use fandhe_ai_tensor_core::DispatchFailureCell;
+    use fandhe_ai_tensor_core::buffer::DeviceBufferView;
+    let mem = ops.memory_ops().expect("GPU は MemoryOps を持つ");
+    let x = mem
+        .upload(&Tensor::new(vec![0.5f32; 16], &[1, 1, 4, 4]).unwrap())
+        .unwrap();
+    let g = mem
+        .upload(&Tensor::new(vec![1.0f32; 4], &[1, 1, 2, 2]).unwrap())
+        .unwrap();
+    let pp = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+    // backward は形状を準備していないと InvalidArgument で拒否する（ステップ外で事前に準備する契約）。
+    ops.prepare_max_pool2d_device(x.shape(), &pp).unwrap();
+    let token = DispatchFailureCell::new();
+    let y = ops
+        .max_pool2d_forward_device_tracked(&x, &pp, &token)
+        .unwrap();
+    assert_eq!(y.shape(), &[1, 1, 2, 2]);
+    let xv = DeviceBufferView::new(&x, 0, x.shape()).unwrap();
+    let gv = DeviceBufferView::new(&g, 0, g.shape()).unwrap();
+    let dx = ops
+        .max_pool2d_backward_device_tracked(xv, gv, &pp, &token)
+        .unwrap();
+    assert_eq!(dx.shape(), &[1, 1, 4, 4]);
 }
 
 /// GPU のチェーンは最初の書き込み前に `Unsupported` で止まり、パラメータが bit 単位で不変であることを確かめる。
@@ -692,7 +724,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d・MaxPool2d 部品は未実装なので Unsupported のはず"
+        "GPU の Conv2d 部品は未実装（CUDA は #4502・#4503）なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -713,7 +745,7 @@ mod cuda {
     fn cuda_conv_pool_chain_rejects_before_writing() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
         gpu_conv_pool_chain_rejects_before_writing(Device::Cuda(0));
-        gpu_pool_parts_are_unsupported(&fandhe_ai_backend_cuda::CudaBackendOps::new(0));
+        cuda_pool_parts_run(&fandhe_ai_backend_cuda::CudaBackendOps::new(0));
     }
 }
 

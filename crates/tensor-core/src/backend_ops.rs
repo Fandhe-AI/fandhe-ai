@@ -4557,7 +4557,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU のみがオーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// CPU と CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）がオーバーライドする。Metal・ROCm は未実装）。
     fn max_pool2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4577,7 +4577,7 @@ pub trait BackendOps {
     /// - 数値は Tape の `Op::MaxPool2d` VJP（`[N·C, H·W]` へ reshape した上での `scatter` Add。
     ///   窓が重なるときは f64 で index 順に加算し最後に 1 回 `f32` へ丸める）と bit 一致することを目標とする。
     /// - `g` の shape が `pool2d_out_shape(input, params)` と一致することを書き込み前に検査する。
-    /// - 既定は [`BackendError::Unsupported`]（CPU のみがオーバーライドする）。
+    /// - 既定は [`BackendError::Unsupported`]（CPU と CUDA（#4504）がオーバーライドする。Metal・ROCm は未実装）。
     fn max_pool2d_backward_device_tracked(
         &self,
         _input: DeviceBufferView<'_>,
@@ -4588,6 +4588,26 @@ pub trait BackendOps {
         Err(BackendError::Unsupported(
             "max_pool2d_backward_device_tracked: not supported by this backend".to_string(),
         ))
+    }
+
+    /// 常駐チェーンの MaxPool2d backward が使う形状データを、学習 step の外（最初の起動より前）で
+    /// 用意する（イシュー #4504。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §8・§17.3）。
+    /// `autodiff` の常駐チェーンが、層ごとの入力 shape（`[N, C, H, W]`）と `params` で、step の encode
+    /// より前に呼ぶ。同じ shape を何度呼んでも 2 回目以降は何もしない（冪等）。
+    ///
+    /// # 契約
+    /// - これを呼ばずに [`Self::max_pool2d_backward_device_tracked`] を呼んだとき、形状データを
+    ///   必要とするバックエンド（CUDA）は step 中に転送せず、型付きエラーで拒否してよい。
+    /// - 不正な shape・params は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// 何もしない（`Ok(())`。形状データを持たないバックエンドは準備が要らない。CUDA がオーバーライドする）。
+    fn prepare_max_pool2d_device(
+        &self,
+        _input_shape: &[usize],
+        _params: &Pool2dParams,
+    ) -> Result<(), BackendError> {
+        Ok(())
     }
 
     /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録

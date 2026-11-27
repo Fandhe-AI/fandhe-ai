@@ -230,3 +230,56 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 7. unsafe の数は backend-cuda crate 全体（`unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`、コメント除外）で数え、ブロックごとの所属関数・到達カーネル・可視性の一覧を PR 本文に添付する（§13 の代替方式）
 8. tolerance・閾値・baseline は変更しない
 9. 実機（GB10・RTX 3060）の確認は #4509 まで未達であり、「実機検証済み」と書かない
+
+## 17. #4504（MaxPool2d。CU-9・CU-7 の移設）の実装記録
+
+PR #4541（Conv2d forward。#4502）が §16 を追加するため、番号が衝突しないよう本節は §17 とした。承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。
+
+### 17.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`unsafe {`／`fn`／`impl`／`extern`） | 168 | 168 |
+| `pooling.rs` | 3 | 3 |
+| `gather_scatter.rs` | 3 | 3 |
+| `ops.rs` | 0 | 0 |
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-9 | `CudaPooling::launch_max_pool2d_f32_into`（旧 `run_max_pool2d_f32` から移設。ホスト経路も本関数を呼ぶ） | `max_pool2d_f32` のみ | `pub(crate)` |
+| CU-7 | `CudaGatherScatter::launch_scatter_f32_into`（旧 `run_scatter_f32` から移設。ホスト経路も本関数を呼ぶ） | `reduce` から選ぶ `scatter_add_f32`／`scatter_overwrite_f32` のみ | `pub(crate)` |
+| （対象外・不変） | `run_avg_pool2d_f32`・`run_adaptive_avg_pool2d_f32`・`run_one_hot_f32`・`run_gather_f32`（CU-6 は #4506） | — | — |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。
+- 起動前の再検査は等値で行う（承認条件 4）。CU-9 は `validate_and_shape`・`validate_index_domain`・`input.len() == numel_in`・`out.len() == idx.len() == numel_out`・`i32` 上限。CU-7 は rank・`dim`・非 `dim` 軸の `index_shape <= in_shape`（以前は `debug_assert` のみ。`validate_scatter_dims`）、`ScatterDeviceShape` と `(in_shape, index_shape)` の照合、4 バッファの長さ、`i32` 上限。ホスト経路と共有する。
+- `numel_index == 0` は `_into` が型付きエラーで拒否し、ホスト経路が従来どおり `input` のコピーを返す（常駐 backward は出力が非空のときだけ起動するため到達しない）。
+- `input` と `out` は別バッファ（カーネルの `__restrict__`）。ホスト経路は別確保、常駐 backward は `input` = ゼロ scratch・`out` = dX で満たす。
+
+### 17.2 scratch の保持（承認条件 5(g)）
+
+`CudaPooling` が `PoolDeviceWorkspace`（`Mutex`）を持つ。索引 `i32`・捨て値 `f32`・ゼロ `f32` は grow-only で offset 0 から使い、形状配列（`ScatterDeviceShape`。ホスト値とデバイス配列を対で所有。1 回の H2D）はキー `(N·C, H·W, Hout·Wout)` で保持する。**step の外**で `BackendOps::prepare_max_pool2d_device`（autodiff の常駐チェーンが最初の起動・capture 試行より前に層ごとに呼ぶ。冪等）が準備し、追い出さない（上限 256 件。超えたら準備を型付きエラーで拒否）。backward は準備済みの形状しか使わず、未準備なら転送せず型付きエラー（`InvalidArgument`）で最初の確保・起動より前に拒否する。拡張で外した旧 scratch 領域は退避キューへ入れ、退避の直後に `record_event` で記録した fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功したときだけ解放する（失敗なら保持）。起動を積み終えるまでロックを保持し、backward の「索引の書き込み → 読み出し」に他スレッドの書き込みが割り込まない。CUDA Graph capture 中は `CaptureExclusionRejected` で拒否する。autodiff の型は変えていない。
+
+### 17.3 §8 の転送予算（本 PR は CU-7 の最初の利用者）
+
+| 区間 | H2D | D2H | 同期 |
+|------|-----|-----|------|
+| forward | 0 | 0 | 0 |
+| backward | 0（未準備の形状は転送せず型付きエラー） | 0 | 0 |
+| 準備（`prepare_max_pool2d_device`。step の外・チェーンの最初の起動より前。新しい形状ごと。2 回目以降は 0） | 形状 1 件につき 1（`3 × rank = 6` 個の `i32` = 24 bytes。pageable のため暗黙の待ちを伴いうる） | 0 | 0 |
+
+比較した代替案: (1) 形状配列のキャッシュ（採用）、(2) 配列を持たず寸法をスカラー引数で渡すカーネル（新しいカーネル・新しい unsafe に当たり未承認のため不採用）。`memset` 系の別値書き込みは cudarc 0.19.8 の safe API が `memset_zeros` だけのため採らない（ゼロ領域は毎回 `memset_zeros`。H2D ではない）。
+
+**Codex 指摘（P1）への対応**: 旧実装は backward の中でキャッシュミスの H2D を行い、形状の異なる Pool 層が複数あると初回 step で層数分の転送が起き、16 件超の形状では追い出しで後続 step にも転送が漏れた。いまは転送を準備段（step の encode より前）へ移し、step 中は転送しない構造（未準備は型付きエラー）にした。追い出しはない。
+
+**所有者の確認事項**: 準備段の H2D は形状ごとに 1 回で、1 つのチェーンに形状の異なる Pool 層が複数あると 1 回の準備段で複数回になる（§12 の H2D ≤ 2 は step 当たりの上限として「step の外」に出したが、準備段の回数まで予算に含めるかは判断していない）。含めるとされた場合は形状配列を 1 本へ束ねる、またはスカラー引数のカーネル（別承認）が解消案になる。本記録は「予算内」とは書かない。
+
+### 17.4 REQ-8 の維持・数値契約
+
+カーネル側の手動境界チェックは不変（カーネルは変更していない）。CPU 部品にあるホストでの索引範囲検査は、デバイスでは D2H が要るため置かない。索引は CU-9 が `[0, H·W)` で書いた値だけで、CU-7 は比較にしか使わない（番地に使わない）ため、外部から索引を注入する境界はなく、不正があっても範囲外アクセスにはならず寄与が落ちるだけである。数値は Tape の `Op::MaxPool2d`（forward 値と VJP の `[N·C, H·W]` 上の `scatter(Add)`）と同じカーネル・同じ index 順を使い、同一デバイスの Tape と bit 一致を目標とする。tolerance・閾値・baseline は変更していない。
+
+### 17.5 検証と未検証
+
+- 参考実行（このマシンの RTX 3060。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH` で与えた）: `backend-cuda/tests/max_pool2d_device_real_device.rs` の 7 件（乱数・同値/NaN/±inf/-0.0・offset ビュー・形状交互・感度・N=0・不正入力）が同一デバイスの Tape と bit 一致で通った。判定は緩めていない。既存の `pooling`・`gather_scatter` の実機テストも回帰なし。**これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。正式な記録は #4509）。
+- GPU なしの単体テスト: 退避キュー、`MaxPoolArgs`、`validate_scatter_dims`、driver 前の拒否（device 不一致・rank・`g` の shape・空窓・poison）。
+- 未検証: CUDA の Conv→Pool チェーン全体の同一デバイス比較（Conv2d の CUDA 部品は #4502・#4503。チェーンは #4509・#4510）、GB10 の実測、準備段の H2D の §12 判断（上記）・`prepare_max_pool2d_device` を含む実機テスト（ローカルでは `cargo clippy` までで、CUDA 実機テストは未実行）。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある。
