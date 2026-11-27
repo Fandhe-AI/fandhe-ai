@@ -20,9 +20,11 @@ use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, 
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
+use crate::encoder_args::{self, BufferArg, CheckedBufferArg};
 use crate::error::MetalError;
 use crate::pipeline::{self, MtlPipeline};
 use crate::row_kernel::{self, RowKernelValidationError};
+use fandhe_ai_tensor_core::DispatchFailureCell;
 
 /// `shaders/layer_norm.metal` のソース（単一カーネル）。
 const LAYER_NORM_MSL_SRC: &str = include_str!("shaders/layer_norm.metal");
@@ -168,29 +170,35 @@ impl MetalLayerNorm {
         let hidden_u = hidden as u32;
         let inv_n = 1.0f32 / hidden as f32;
 
-        // 常に「2 パス」相当（threadgroup memory 不使用）のため、
-        // `rmsnorm.rs` の `RowKernelRoute::TwoPass` 分岐と同じく
-        // `smem_bytes_per_group = 0` で persistent grid を導出する。
-        let grid_size = ctx.occupancy_params().map_or_else(
-            || row_kernel::derive_persistent_grid_fallback(rows_u),
-            |p| {
-                row_kernel::derive_persistent_grid(
-                    p.gpu_core_count,
-                    p.max_threadgroup_memory_bytes,
-                    0,
-                    rows_u,
-                )
+        let grid_size = layer_norm_grid_size(ctx, rows_u);
+
+        // バッファ結線は MT-3 の検査済み引数経由（offset 0・論理長 = 各要素数。ホスト経路の挙動は不変）。
+        let args = check_layer_norm_args(
+            LnBuf {
+                buf: &x_buf,
+                offset: 0,
             },
-        );
+            LnBuf {
+                buf: &w_buf,
+                offset: 0,
+            },
+            LnBuf {
+                buf: &b_buf,
+                offset: 0,
+            },
+            &out_buf,
+            x.len(),
+            hidden,
+        )
+        .map_err(|e| MetalError::InvalidRowKernelShape {
+            detail: e.to_string(),
+        })?;
 
         ctx.dispatch_sync(|encoder| {
             encode_layer_norm_dispatch(
                 encoder,
                 &self.pipeline,
-                &x_buf,
-                &w_buf,
-                &b_buf,
-                &out_buf,
+                &args,
                 rows_u,
                 hidden_u,
                 eps,
@@ -203,19 +211,140 @@ impl MetalLayerNorm {
 
         Ok(out_buf.read_to_vec())
     }
+
+    /// 常駐チェーンの LayerNorm forward 用の encode-only 入口（イシュー #4516・承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-8）。[`Self::run_layer_norm_f32`]
+    /// と**同じカーネル・同じスカラー**を、**待たず**に `ctx.encode` でバッファ結線ごとバッチへ積む
+    /// （`ops.rs::layer_norm_forward_device_impl` からのみ呼ばれる）。
+    ///
+    /// - 結線: `x`・`w`・`b` は offset 付きの view（連結パラメータ内の位置になりうる）で、MT-3 の検査
+    ///   （O1・O2・O3'・O6・O7）をここで最初の encode より前に行う。`w`／`b` が無い場合は呼び出し元が
+    ///   `hidden` 要素のゼロ確保ダミーを渡し `has_weight`／`has_bias = false`（`run_layer_norm_f32` と同じ。
+    ///   コンパイラが `w[idx]` を無条件ロードしうるため、範囲外読み出しを避ける。REQ-8）
+    /// - 生存前提（L1）: `x`・`w`・`b`・`out` を `ctx.encode` の `resources` へ漏れなく渡し、GPU 完了まで
+    ///   `Batch::in_flight` が retain する。L3: `token` は `encode` と同一ロック区間で登録される
+    /// - 境界: `rows == 0 || hidden == 0` は何も積まず `Ok`。`rows`・`hidden` の上限は
+    ///   `layer_norm_device_model` が確定済みだが、ここでも独立に再検査する（多層防御）
+    #[allow(clippy::too_many_arguments)] // x・w・b（buffer＋offset）・out・形状・eps・token。部品の契約を 1 か所に保つ。
+    pub(crate) fn encode_layer_norm_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        x: LnBuf<'_>,
+        w: LnBuf<'_>,
+        b: LnBuf<'_>,
+        has_weight: bool,
+        has_bias: bool,
+        out: &MetalBuffer,
+        eps: f32,
+        rows: usize,
+        hidden: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let numel = rows
+            .checked_mul(hidden)
+            .ok_or(MetalError::DimProductOverflow)?;
+        row_kernel::validate_row_kernel_launch(rows, hidden, numel, None, Some(eps))
+            .map_err(map_validation_error)?;
+        validate_hidden_exact_f32(hidden)?;
+        if numel == 0 {
+            return Ok(());
+        }
+        let args = check_layer_norm_args(x, w, b, out, numel, hidden).map_err(|e| {
+            MetalError::InvalidRowKernelShape {
+                detail: e.to_string(),
+            }
+        })?;
+        let rows_u = rows as u32;
+        let hidden_u = hidden as u32;
+        let inv_n = 1.0f32 / hidden as f32;
+        let grid_size = layer_norm_grid_size(ctx, rows_u);
+        ctx.encode(
+            "layer_norm_resident",
+            &[x.buf.raw(), w.buf.raw(), b.buf.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encode_layer_norm_dispatch(
+                    encoder,
+                    &self.pipeline,
+                    &args,
+                    rows_u,
+                    hidden_u,
+                    eps,
+                    inv_n,
+                    i32::from(has_weight),
+                    i32::from(has_bias),
+                    grid_size,
+                );
+            },
+        )
+    }
 }
 
-/// パイプライン設定・バッファ結線（index 0〜3）・スカラー引数
+/// バッファと先頭 offset（f32 要素単位）の組。`w`・`b`・`x` の view を表す。
+#[derive(Clone, Copy)]
+pub(crate) struct LnBuf<'a> {
+    pub(crate) buf: &'a MetalBuffer,
+    pub(crate) offset: usize,
+}
+
+/// persistent grid の導出（`run_layer_norm_f32` と resident 入口で共有。行は threadgroup ごとに独立
+/// なので、grid の大きさは値に影響しない）。
+fn layer_norm_grid_size(ctx: &MetalContext, rows: u32) -> u32 {
+    // 常に「2 パス」相当（threadgroup memory 不使用）のため `smem_bytes_per_group = 0`。
+    ctx.occupancy_params().map_or_else(
+        || row_kernel::derive_persistent_grid_fallback(rows),
+        |p| {
+            row_kernel::derive_persistent_grid(
+                p.gpu_core_count,
+                p.max_threadgroup_memory_bytes,
+                0,
+                rows,
+            )
+        },
+    )
+}
+
+/// `layer_norm_f32` のバッファ結線 4 本（index 0〜3）を MT-3 で検査する。`x`（`numel`）・`w`／`b`
+/// （`hidden`）は読み出し、`out`（`numel`・offset 0）は書き込み。
+fn check_layer_norm_args<'a>(
+    x: LnBuf<'a>,
+    w: LnBuf<'a>,
+    b: LnBuf<'a>,
+    out: &'a MetalBuffer,
+    numel: usize,
+    hidden: usize,
+) -> Result<Vec<CheckedBufferArg<'a>>, crate::buffer_arg_model::BufferArgError> {
+    let read = |v: LnBuf<'a>, n: usize, index: usize| BufferArg {
+        buf: v.buf,
+        offset_elems: v.offset,
+        numel: n,
+        elem_size: 4,
+        writable: false,
+        index,
+    };
+    encoder_args::check_buffer_args(&[
+        read(x, numel, 0),
+        read(w, hidden, 1),
+        read(b, hidden, 2),
+        BufferArg {
+            buf: out,
+            offset_elems: 0,
+            numel,
+            elem_size: 4,
+            writable: true,
+            index: 3,
+        },
+    ])
+}
+
+/// パイプライン設定・バッファ結線（index 0〜3。MT-3 の検査済み引数）・スカラー引数
 /// （index 4〜10）の起動処理（`rmsnorm.rs::encode_rmsnorm_dispatch` と
 /// 同型の構成）。
 #[allow(clippy::too_many_arguments)]
 fn encode_layer_norm_dispatch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipeline: &MtlPipeline,
-    x_buf: &MetalBuffer,
-    w_buf: &MetalBuffer,
-    b_buf: &MetalBuffer,
-    out_buf: &MetalBuffer,
+    args: &[CheckedBufferArg<'_>],
     rows: u32,
     hidden: u32,
     eps: f32,
@@ -226,19 +355,14 @@ fn encode_layer_norm_dispatch(
 ) {
     encoder.setComputePipelineState(pipeline);
 
-    // SAFETY: FFI 境界 1/2。`setBuffer_offset_atIndex` は生存中の
-    // `MTLBuffer` への参照を保持するのみで即座に読み書きしない
-    // （`rmsnorm.rs::encode_rmsnorm_dispatch` の同種コメント参照）。
-    // `x_buf`/`w_buf`/`b_buf`/`out_buf` は呼び出し元 `ctx.dispatch_sync`
-    // が完了するまで生存する。
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(x_buf.raw()), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(w_buf.raw()), 0, 1);
-        encoder.setBuffer_offset_atIndex(Some(b_buf.raw()), 0, 2);
-        encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), 0, 3);
+    // バッファ結線（index 0〜3）は MT-3 の検査済み引数のみ（範囲・整列・重なりは
+    // `encoder_args::check_buffer_args` が最初の encode より前に検査済み。インラインの
+    // `setBuffer_offset_atIndex` は持たない。監査記録 §12 条件 2）。
+    for arg in args {
+        encoder_args::set_buffer_arg_at(encoder, arg);
     }
 
-    // SAFETY: FFI 境界 2/2。`setBytes_length_atIndex` は指定ポインタから
+    // SAFETY: FFI 境界（`setBytes_length_atIndex`）。`setBytes_length_atIndex` は指定ポインタから
     // 指定バイト数を即座に複製する（`rmsnorm.rs` と同じ「即時複製」
     // 契約）。各ローカル変数は本呼び出し中生存しており、型・バイト数は
     // カーネル引数宣言（`shaders/layer_norm.metal` の

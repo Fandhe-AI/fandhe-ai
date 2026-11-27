@@ -602,6 +602,12 @@ pub mod conv_forward_model;
 // 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
 // #4515）。`conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
 pub mod max_pool_device_model;
+// offset 付きバッファ結線（MT-3。`encoder_args::set_buffer_arg_at`）の検査の純関数モデル（イシュー #4516）。
+// 検査を FFI の外へ出し、Linux でも境界・overflow・重なりを単体テストできるよう cfg なしで宣言する。
+pub mod buffer_arg_model;
+// 常駐チェーンの LayerNorm（forward・backward）の検査・計画の純関数モデル（イシュー #4516）。
+// `conv_forward_model`・`max_pool_device_model` と同じ設計判断で FFI に触れないため cfg なし。
+pub mod layer_norm_device_model;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは

@@ -26,11 +26,15 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSize};
 
 use crate::buffer::MetalBuffer;
+use crate::buffer_arg_model::BufferArgError;
 use crate::context::MetalContext;
+use crate::encoder_args::{self, BufferArg, CheckedBufferArg};
 use crate::error::MetalError;
+use crate::layer_norm::LnBuf;
 use crate::norm_backward_model::NORM_BACKWARD_MAX_HIDDEN_EXACT_F32;
 use crate::pipeline::{self, MtlPipeline};
 use crate::row_kernel::{self, RowKernelValidationError};
+use fandhe_ai_tensor_core::DispatchFailureCell;
 
 /// [`MetalNormBackward::run_layer_norm_backward_f32`] の戻り値 `(dx, dw, db)`。
 /// `dw` は `w` 指定時のみ・`db` は `has_bias` 時のみ `Some`（clippy::type_complexity 回避のための別名で意味は不変）。
@@ -327,97 +331,57 @@ impl MetalNormBackward {
             },
         );
 
+        let to_err = |e: BufferArgError| MetalError::InvalidRowKernelShape {
+            detail: e.to_string(),
+        };
+        fn at0(buf: &MetalBuffer) -> LnBuf<'_> {
+            LnBuf { buf, offset: 0 }
+        }
+        let dx_args = check_layer_norm_bwd_dx_args(
+            at0(&x_buf),
+            at0(&w_buf),
+            at0(&dy_buf),
+            &dx_buf,
+            &mean_buf,
+            &rstd_buf,
+            rows,
+            hidden,
+        )
+        .map_err(to_err)?;
         ctx.dispatch_sync(|encoder| {
-            encoder.setComputePipelineState(&self.layer_norm_dx);
-            // SAFETY: FFI 境界（`setBuffer_offset_atIndex`）。各バッファは
-            // 本 `dispatch_sync` 呼び出しが完了するまで生存する。
-            unsafe {
-                encoder.setBuffer_offset_atIndex(Some(x_buf.raw()), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(w_buf.raw()), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(dy_buf.raw()), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(dx_buf.raw()), 0, 3);
-                encoder.setBuffer_offset_atIndex(Some(mean_buf.raw()), 0, 4);
-                encoder.setBuffer_offset_atIndex(Some(rstd_buf.raw()), 0, 5);
-            }
-            // SAFETY: FFI 境界（`setBytes_length_atIndex`。即時複製契約）。
-            unsafe {
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&rows_u).cast(),
-                    std::mem::size_of::<u32>(),
-                    6,
-                );
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&hidden_u).cast(),
-                    std::mem::size_of::<u32>(),
-                    7,
-                );
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&eps).cast(),
-                    std::mem::size_of::<f32>(),
-                    8,
-                );
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&has_weight).cast(),
-                    std::mem::size_of::<i32>(),
-                    9,
-                );
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&grid_size).cast(),
-                    std::mem::size_of::<u32>(),
-                    10,
-                );
-            }
-            let threads_per_tg = MTLSize {
-                width: NORM_BACKWARD_DX_THREADGROUP_WIDTH,
-                height: 1,
-                depth: 1,
-            };
-            let threadgroups = MTLSize {
-                width: grid_size as usize,
-                height: 1,
-                depth: 1,
-            };
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+            encode_layer_norm_bwd_dx_dispatch(
+                encoder,
+                &self.layer_norm_dx,
+                &dx_args,
+                rows_u,
+                hidden_u,
+                eps,
+                has_weight,
+                grid_size,
+            );
         })?;
 
         let dw_buf = MetalBuffer::alloc_uninit_pooled(ctx, hidden)?;
         let db_buf = MetalBuffer::alloc_uninit_pooled(ctx, hidden)?;
+        let dwdb_args = check_layer_norm_bwd_dwdb_args(
+            at0(&x_buf),
+            at0(&dy_buf),
+            &mean_buf,
+            &rstd_buf,
+            at0(&dw_buf),
+            at0(&db_buf),
+            rows,
+            hidden,
+        )
+        .map_err(to_err)?;
         ctx.dispatch_sync(|encoder| {
-            encoder.setComputePipelineState(&self.layer_norm_dwdb);
-            // SAFETY: FFI 境界（`setBuffer_offset_atIndex`）。各バッファは
-            // 本 `dispatch_sync` 呼び出しが完了するまで生存する。
-            unsafe {
-                encoder.setBuffer_offset_atIndex(Some(x_buf.raw()), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(dy_buf.raw()), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(mean_buf.raw()), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(rstd_buf.raw()), 0, 3);
-                encoder.setBuffer_offset_atIndex(Some(dw_buf.raw()), 0, 4);
-                encoder.setBuffer_offset_atIndex(Some(db_buf.raw()), 0, 5);
-            }
-            // SAFETY: FFI 境界（`setBytes_length_atIndex`。即時複製契約）。
-            unsafe {
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&rows_u).cast(),
-                    std::mem::size_of::<u32>(),
-                    6,
-                );
-                encoder.setBytes_length_atIndex(
-                    std::ptr::NonNull::from(&hidden_u).cast(),
-                    std::mem::size_of::<u32>(),
-                    7,
-                );
-            }
-            let threads_per_tg = MTLSize {
-                width: NORM_BACKWARD_REDUCE_TG,
-                height: 1,
-                depth: 1,
-            };
-            let threadgroups = MTLSize {
-                width: (hidden_u as usize).div_ceil(NORM_BACKWARD_REDUCE_TG),
-                height: 1,
-                depth: 1,
-            };
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+            encode_layer_norm_bwd_dwdb_dispatch(
+                encoder,
+                &self.layer_norm_dwdb,
+                &dwdb_args,
+                rows_u,
+                hidden_u,
+            );
         })?;
 
         let dx = dx_buf.read_to_vec();
@@ -425,6 +389,352 @@ impl MetalNormBackward {
         let db = has_bias.then(|| db_buf.read_to_vec());
         Ok((dx, dw, db))
     }
+}
+
+/// 常駐チェーンの LayerNorm backward 1 回ぶんのバッファ結線（イシュー #4516）。
+///
+/// `ops.rs::layer_norm_backward_device_impl` が組み立てる。`dy` は行優先 `[rows, hidden]` の読み出し
+/// 元（`RowMajor` の g の view、または `Transposed` を転置した作業バッファ）。`mean`／`rstd` は
+/// f32 長 `rows * 2` のスクラッチ（カーネル側の宣言は `device ulong*`＝要素 8 バイト・`rows` 要素）。
+/// `dwdb` は `Some((dw, db))` のとき dγ・dβ カーネルを起動する。カーネルは dw・db の**両方を無条件に
+/// 書く**ので、不要な側は呼び出し側が scratch を渡す（`grad` へ誤書き込みしないため。A04）。
+pub(crate) struct LnBwdResident<'a> {
+    pub(crate) x: LnBuf<'a>,
+    pub(crate) w: LnBuf<'a>,
+    pub(crate) has_weight: bool,
+    pub(crate) dy: LnBuf<'a>,
+    pub(crate) dx: &'a MetalBuffer,
+    pub(crate) mean: &'a MetalBuffer,
+    pub(crate) rstd: &'a MetalBuffer,
+    pub(crate) dwdb: Option<(LnBuf<'a>, LnBuf<'a>)>,
+}
+
+impl MetalNormBackward {
+    /// 常駐チェーンの LayerNorm backward 用の encode-only 入口（イシュー #4516・承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-9〔dx〕・MT-10〔dγ・dβ〕）。
+    /// [`Self::run_layer_norm_backward_f32`] と**同じ 2 カーネル・同じスカラー**を、**待たず**に
+    /// `ctx.encode` で積む（`ops.rs` からのみ呼ばれる）。
+    ///
+    /// - 検査: 2 起動ぶんの MT-3 検査（O1・O2・O3'・O6・O7）を**最初の encode より前に**すべて済ませる。
+    ///   `rows == 0`（`hidden > 0`）では dx を積まず、dγ・dβ だけを `rows = 0` で起動する（各列が
+    ///   `+0.0` を書く。ホスト・CPU 部品の「0 行の勾配は +0.0 で上書き」と同じ。読まれない
+    ///   x／dy／mean／rstd は呼び出し側が 1 要素以上のダミーを渡し、numel 0 として結線する）
+    /// - 生存前提（L1）: 各起動で使うバッファを `resources` へ漏れなく渡す。`mean`／`rstd` は 2 起動に
+    ///   またがるので両方の `resources` に入れる（監査 MT-9 の条件）。L3: 両 encode へ `token` を渡す。
+    ///   2 つの encode は同一エンコーダへ順に積まれ、dx が書いた mean／rstd を dγ・dβ が読む順序は
+    ///   既存の常駐チェーン（im2col → GEMM）と同じシリアル dispatch の前提に依る
+    /// - 境界: `rows`・`hidden` の上限は `layer_norm_device_model` が確定済みだが、ここでも独立に
+    ///   再検査する（多層防御）
+    pub(crate) fn encode_layer_norm_backward_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        p: &LnBwdResident<'_>,
+        eps: f32,
+        rows: usize,
+        hidden: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let numel = rows
+            .checked_mul(hidden)
+            .ok_or(MetalError::DimProductOverflow)?;
+        row_kernel::validate_row_kernel_launch(rows, hidden, numel, None, Some(eps))
+            .map_err(map_validation_error)?;
+        validate_hidden_exact_f32(hidden)?;
+        if hidden == 0 {
+            return Ok(());
+        }
+        let to_err = |e: BufferArgError| MetalError::InvalidRowKernelShape {
+            detail: e.to_string(),
+        };
+        let run_dx = rows > 0;
+        let dx_args = if run_dx {
+            Some(
+                check_layer_norm_bwd_dx_args(p.x, p.w, p.dy, p.dx, p.mean, p.rstd, rows, hidden)
+                    .map_err(to_err)?,
+            )
+        } else {
+            None
+        };
+        let dwdb_args = match p.dwdb {
+            Some((dw, db)) => Some((
+                check_layer_norm_bwd_dwdb_args(p.x, p.dy, p.mean, p.rstd, dw, db, rows, hidden)
+                    .map_err(to_err)?,
+                dw,
+                db,
+            )),
+            None => None,
+        };
+        let rows_u = rows as u32;
+        let hidden_u = hidden as u32;
+        if let Some(args) = dx_args {
+            let grid_size = ctx.occupancy_params().map_or_else(
+                || row_kernel::derive_persistent_grid_fallback(rows_u),
+                |o| {
+                    row_kernel::derive_persistent_grid(
+                        o.gpu_core_count,
+                        o.max_threadgroup_memory_bytes,
+                        0,
+                        rows_u,
+                    )
+                },
+            );
+            ctx.encode(
+                "layer_norm_bwd_dx_resident",
+                &[
+                    p.x.buf.raw(),
+                    p.w.buf.raw(),
+                    p.dy.buf.raw(),
+                    p.dx.raw(),
+                    p.mean.raw(),
+                    p.rstd.raw(),
+                ],
+                Some(token),
+                |encoder| {
+                    encode_layer_norm_bwd_dx_dispatch(
+                        encoder,
+                        &self.layer_norm_dx,
+                        &args,
+                        rows_u,
+                        hidden_u,
+                        eps,
+                        i32::from(p.has_weight),
+                        grid_size,
+                    );
+                },
+            )?;
+        }
+        if let Some((args, dw, db)) = dwdb_args {
+            ctx.encode(
+                "layer_norm_bwd_dwdb_resident",
+                &[
+                    p.x.buf.raw(),
+                    p.dy.buf.raw(),
+                    p.mean.raw(),
+                    p.rstd.raw(),
+                    dw.buf.raw(),
+                    db.buf.raw(),
+                ],
+                Some(token),
+                |encoder| {
+                    encode_layer_norm_bwd_dwdb_dispatch(
+                        encoder,
+                        &self.layer_norm_dwdb,
+                        &args,
+                        rows_u,
+                        hidden_u,
+                    );
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// `layer_norm_bwd_dx_f32` のバッファ結線 6 本（index 0〜5）を MT-3 で検査する。x・dy は `numel`・
+/// w は `hidden` の読み出し、dx は `numel`（offset 0）、mean／rstd は `rows` 要素（`ulong`＝8 バイト）の
+/// 書き込み。
+#[allow(clippy::too_many_arguments)] // カーネルの引数 6 本＋形状 2 つ。
+fn check_layer_norm_bwd_dx_args<'a>(
+    x: LnBuf<'a>,
+    w: LnBuf<'a>,
+    dy: LnBuf<'a>,
+    dx: &'a MetalBuffer,
+    mean: &'a MetalBuffer,
+    rstd: &'a MetalBuffer,
+    rows: usize,
+    hidden: usize,
+) -> Result<Vec<CheckedBufferArg<'a>>, BufferArgError> {
+    let numel = rows
+        .checked_mul(hidden)
+        .ok_or(BufferArgError::Overflow { index: 0 })?;
+    let read = |v: LnBuf<'a>, n: usize, index: usize| BufferArg {
+        buf: v.buf,
+        offset_elems: v.offset,
+        numel: n,
+        elem_size: 4,
+        writable: false,
+        index,
+    };
+    let write = |buf: &'a MetalBuffer, n: usize, elem_size: usize, index: usize| BufferArg {
+        buf,
+        offset_elems: 0,
+        numel: n,
+        elem_size,
+        writable: true,
+        index,
+    };
+    encoder_args::check_buffer_args(&[
+        read(x, numel, 0),
+        read(w, hidden, 1),
+        read(dy, numel, 2),
+        write(dx, numel, 4, 3),
+        write(mean, rows, 8, 4),
+        write(rstd, rows, 8, 5),
+    ])
+}
+
+/// `layer_norm_bwd_dwdb_f32` のバッファ結線 6 本（index 0〜5）を MT-3 で検査する。x・dy は `numel`、
+/// mean／rstd は `rows` 要素（`ulong`）の読み出し、dw・db は `hidden` の書き込み（`grad` 内の別 offset
+/// になりうるので O6 の重なり検査が効く）。
+#[allow(clippy::too_many_arguments)] // カーネルの引数 6 本＋形状 2 つ。
+fn check_layer_norm_bwd_dwdb_args<'a>(
+    x: LnBuf<'a>,
+    dy: LnBuf<'a>,
+    mean: &'a MetalBuffer,
+    rstd: &'a MetalBuffer,
+    dw: LnBuf<'a>,
+    db: LnBuf<'a>,
+    rows: usize,
+    hidden: usize,
+) -> Result<Vec<CheckedBufferArg<'a>>, BufferArgError> {
+    let numel = rows
+        .checked_mul(hidden)
+        .ok_or(BufferArgError::Overflow { index: 0 })?;
+    let read = |v: LnBuf<'a>, n: usize, elem_size: usize, index: usize| BufferArg {
+        buf: v.buf,
+        offset_elems: v.offset,
+        numel: n,
+        elem_size,
+        writable: false,
+        index,
+    };
+    let write = |v: LnBuf<'a>, index: usize| BufferArg {
+        buf: v.buf,
+        offset_elems: v.offset,
+        numel: hidden,
+        elem_size: 4,
+        writable: true,
+        index,
+    };
+    encoder_args::check_buffer_args(&[
+        read(x, numel, 4, 0),
+        read(dy, numel, 4, 1),
+        read(
+            LnBuf {
+                buf: mean,
+                offset: 0,
+            },
+            rows,
+            8,
+            2,
+        ),
+        read(
+            LnBuf {
+                buf: rstd,
+                offset: 0,
+            },
+            rows,
+            8,
+            3,
+        ),
+        write(dw, 4),
+        write(db, 5),
+    ])
+}
+
+/// `layer_norm_bwd_dx_f32` のパイプライン設定・バッファ結線（index 0〜5。MT-3 の検査済み引数）・
+/// スカラー引数（index 6〜10）・ディスパッチ。ホスト経路（`dispatch_sync` 内）と常駐経路
+/// （`ctx.encode` 内）が共有する。
+#[allow(clippy::too_many_arguments)] // カーネル引数をそのまま受ける。
+fn encode_layer_norm_bwd_dx_dispatch(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pipeline: &MtlPipeline,
+    args: &[CheckedBufferArg<'_>],
+    rows: u32,
+    hidden: u32,
+    eps: f32,
+    has_weight: i32,
+    grid_size: u32,
+) {
+    encoder.setComputePipelineState(pipeline);
+    // バッファ結線は MT-3 の検査済み引数のみ（インラインの `setBuffer_offset_atIndex` は持たない。
+    // 監査記録 §12 条件 2。MT-9）。
+    for arg in args {
+        encoder_args::set_buffer_arg_at(encoder, arg);
+    }
+    // SAFETY: FFI 境界（`setBytes_length_atIndex`。即時複製契約）。各ローカル変数は本呼び出し中生存し、
+    // 型・バイト数は `shaders/norm_backward.metal::layer_norm_bwd_dx_f32` の `constant uint&`／
+    // `constant float&`／`constant int&` 宣言（index 6〜10）と一致させている。
+    unsafe {
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&rows).cast(),
+            std::mem::size_of::<u32>(),
+            6,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&hidden).cast(),
+            std::mem::size_of::<u32>(),
+            7,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&eps).cast(),
+            std::mem::size_of::<f32>(),
+            8,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&has_weight).cast(),
+            std::mem::size_of::<i32>(),
+            9,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&grid_size).cast(),
+            std::mem::size_of::<u32>(),
+            10,
+        );
+    }
+    let threads_per_tg = MTLSize {
+        width: NORM_BACKWARD_DX_THREADGROUP_WIDTH,
+        height: 1,
+        depth: 1,
+    };
+    let threadgroups = MTLSize {
+        width: grid_size as usize,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+}
+
+/// `layer_norm_bwd_dwdb_f32` のパイプライン設定・バッファ結線（index 0〜5。MT-3 の検査済み引数）・
+/// スカラー引数（index 6〜7）・ディスパッチ（1 スレッド = 1 列）。ホスト経路と常駐経路が共有する。
+fn encode_layer_norm_bwd_dwdb_dispatch(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pipeline: &MtlPipeline,
+    args: &[CheckedBufferArg<'_>],
+    rows: u32,
+    hidden: u32,
+) {
+    encoder.setComputePipelineState(pipeline);
+    // バッファ結線は MT-3 の検査済み引数のみ（監査記録 §12 条件 2。MT-10。dw・db が `grad` 内の別 offset
+    // になる場合の重なりは O6 が最初の encode より前に検査済み）。
+    for arg in args {
+        encoder_args::set_buffer_arg_at(encoder, arg);
+    }
+    // SAFETY: FFI 境界（`setBytes_length_atIndex`。即時複製契約）。型・バイト数は
+    // `layer_norm_bwd_dwdb_f32` の `constant uint&` 宣言（index 6〜7）と一致させている。
+    unsafe {
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&rows).cast(),
+            std::mem::size_of::<u32>(),
+            6,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&hidden).cast(),
+            std::mem::size_of::<u32>(),
+            7,
+        );
+    }
+    let threads_per_tg = MTLSize {
+        width: NORM_BACKWARD_REDUCE_TG,
+        height: 1,
+        depth: 1,
+    };
+    let threadgroups = MTLSize {
+        width: (hidden as usize).div_ceil(NORM_BACKWARD_REDUCE_TG),
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
 
 /// RMSNorm dw カーネル（`rmsnorm_bwd_dw_f32`）のパイプライン設定・
