@@ -44,12 +44,14 @@ use crate::compat::callbacks::CheckpointObserveError;
 use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
 use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
-#[cfg(test)]
-use fandhe_ai_autodiff::optim::resident_train_chain::evaluate_device_chain_loss_observed;
 use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
     snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
     train_step_device_chain_with_optimizer, upload_class_targets,
+};
+#[cfg(test)]
+use fandhe_ai_autodiff::optim::resident_train_chain::{
+    evaluate_device_chain_loss_observed, read_train_chain_grads,
 };
 use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf};
 use fandhe_ai_tensor_core::Activation;
@@ -121,6 +123,16 @@ thread_local! {
     /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとの loss を、`Some` のあいだ
     /// 実際に読み出した順に記録する（#4378。epoch 加重平均に隠れるバッチごとの不一致を比べるため）。
     pub(in crate::compat) static TRAIN_STEP_LOSS_LOG: std::cell::RefCell<Option<Vec<f32>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとに、チェーンの optimizer 段が
+    /// 実際に読んだ勾配ワークスペース（各パラメータの勾配を連結した f32 列。`read_train_chain_grads`）を、
+    /// `Some` のあいだ step 順に記録する（#4378。決定記録 §13 追加の決定 11: CE × Adam／AdamW は
+    /// 各 step の loss と更新に使った勾配を REQ-2 で判定する）。`None` のときは何も読まない。
+    pub(in crate::compat) static TRAIN_STEP_GRAD_LOG: std::cell::RefCell<Option<Vec<Vec<f32>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -389,6 +401,21 @@ impl Sequential {
                     &y_batch,
                     hooks.run_chain,
                 )?;
+                #[cfg(test)]
+                TRAIN_STEP_GRAD_LOG.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        // 直前の step が更新に使った勾配（loss の読み出し後も勾配ワークスペースは有効）。
+                        let grads = read_train_chain_grads(&store, &tape.0)
+                            .expect("read_train_chain_grads（テスト専用の観測）")
+                            .expect("チェーンを 1 step 走らせた直後は勾配ワークスペースがある");
+                        v.push(
+                            grads
+                                .iter()
+                                .flat_map(|g| g.contiguous().as_slice().expect("slice").to_vec())
+                                .collect(),
+                        );
+                    }
+                });
                 #[cfg(test)]
                 TRAIN_STEP_LOSS_LOG.with(|l| {
                     if let Some(v) = l.borrow_mut().as_mut() {

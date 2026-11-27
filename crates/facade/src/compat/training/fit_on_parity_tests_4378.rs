@@ -16,12 +16,16 @@
 //!   構成（[`REQ2_MEASURED`] に（機材キー, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
 //!   （判定式・tolerance・baseline は変えない。REQ-2 統一複合判定は `composite_close_f32` をそのまま使い、
 //!   同じ NaN・同符号の無限大でも合格にしない）。記録の無い構成は GPU でも [`Judge::Bits`] を既定にする。
-//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成の（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`, 構成名）だけを持つ（実測値は
+//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成（d・h・e2。c・e3 は上の `LossGrad`）の（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`, 構成名）だけを持つ（実測値は
 //!   決定記録 §17）。キーは機材（compute capability まで）を識別するため、測っていない GB10（sm_121）等は
 //!   `Bits` のまま。Metal は未登録で `Bits`。
-//! - CE × Adam／AdamW（c・e3）は登録しない。決定 11（Mac mini の全構成で loss・勾配を測るまで `Bits` のまま
-//!   不合格で残す）の条件が CUDA にも適用されるため、RTX 3060 では c・e3 が bit 不一致で不合格になる
-//!   （skip・観測扱いにしない。判定を切り替えるのは決定 11 の条件を満たし実勾配を比較する別 PR）。
+//! - CE × Adam／AdamW（c・e3）は機材によらず [`Judge::LossGrad`]（決定記録 §13 追加の決定 11。条件〈Mac mini の
+//!   全構成の実測〉は §17 の #4367 の節で満たし済み）。合否は**全 step の loss と、各 step で更新に使った勾配**の
+//!   REQ-2 統一複合判定（`fit_on` 側はチェーンの optimizer 段が読んだ勾配ワークスペース〈`cfg(test)` の
+//!   `TRAIN_STEP_GRAD_LOG`〉、Tape 参照側は `step_device_param_store_adam*` へ渡す `Gradients` を更新の直前に
+//!   `param_grads_to_host` で読んだもの）。更新後のパラメータと、それに由来する量（final_params・ckpt の重み・
+//!   val_logits・val_loss・predict）は観測で、bit 不一致件数・最大の絶対誤差・相対誤差・REQ-2 外れ件数を
+//!   出力するだけ（合否に使わない）。CUDA の CE × Adam／AdamW の実測は RTX 3060 だけで、GB10 は未実測。
 //! - 離散結果（予測クラス・`stopped_epoch`）は、§10 (iii) の前提条件（対象 logits／監視値が REQ-2 に合格し、
 //!   首位クラスの許容区間が他候補と分離している／`EarlyStopping` の判断が f32 の全角点で変わらない）が成り立つ
 //!   入力でだけ完全一致を要求し、成り立たない入力は記録に留める。
@@ -56,7 +60,9 @@
 //! `set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない（既定の設定で回す）。
 
 use super::fit_on_callbacks_tests_4377::sd_bits;
-use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
+use super::fit_on_loop::{
+    TRAIN_BATCH_LOG, TRAIN_STEP_GRAD_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord,
+};
 use super::fit_on_loop_tests_4376::{TmpDir, compiled, data, labels, rng_lock};
 use super::*;
 use crate::compat::callbacks::{CALLBACK_OBSERVED, ObservedKind, ObservedValue};
@@ -83,10 +89,40 @@ enum Judge {
     Bits,
     /// 同一デバイスの Tape 参照と REQ-2 統一複合判定（bit 一致が成り立たない構成。§13 判断 2）。
     Req2,
+    /// CE × Adam／AdamW 専用（決定記録 §13 追加の決定 11）。合否は**各 step の loss と更新に使った勾配**の
+    /// REQ-2 統一複合判定で決め、更新後のパラメータとそれに由来する量（final_params・ckpt の重み・
+    /// val_logits・val_loss・predict など）は観測として出力するだけで合否に使わない
+    /// （[`Judge::modes`]）。SGD・MSE の構成には使えない（[`Judge::modes`] が panic）。
+    LossGrad,
+}
+
+/// 構成が CE × Adam／AdamW か（`Judge::LossGrad` の対象。決定 11）。
+fn is_ce_adam(cfg: &Cfg) -> bool {
+    cfg.ce && matches!(cfg.opt, Optimizer::Adam(_) | Optimizer::AdamW(_))
+}
+
+impl Judge {
+    /// 量の種類ごとの `Mode`（`(更新後のパラメータ由来の量, loss・勾配)`）。`LossGrad` は前者が
+    /// `Observe`・後者が `Req2`。`LossGrad` を CE × Adam／AdamW 以外へ使うのは誤用で panic にする
+    /// （#4368 の `compare_ce_chain_with_tape` と同じ。緩和を決定 11 の範囲に閉じる）。
+    fn modes(self, cfg: &Cfg) -> (Mode, Mode) {
+        match self {
+            Judge::Bits => (Mode::Bits, Mode::Bits),
+            Judge::Req2 => (Mode::Req2, Mode::Req2),
+            Judge::LossGrad => {
+                assert!(
+                    is_ce_adam(cfg),
+                    "{}: Judge::LossGrad は CE × Adam／AdamW 専用（SGD・MSE の判定は変えない）",
+                    cfg.label
+                );
+                (Mode::Observe, Mode::Req2)
+            }
+        }
+    }
 }
 
 /// 量ごとの合否の扱い。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
     Bits,
     Req2,
@@ -300,11 +336,10 @@ fn opt_lr(o: &Optimizer) -> f32 {
 /// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
 /// キーは [`device_key`] の文字列（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`・`"metal"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
-/// 載せる。現在は RTX 3060（sm_86）の 3 構成のみ（決定記録 §17）。
+/// 載せる。現在は RTX 3060（sm_86）の 3 構成のみ（決定記録 §17。CE × Adam／AdamW は `LossGrad` で別扱い）。
 const REQ2_MEASURED: &[(&str, &str)] = &[
     // RTX 3060（sm_86）の実測（#4473 修正時。決定記録 §17）。同一デバイスの Tape 参照と bit 不一致・REQ-2 は全量合格。
-    // CE × Adam／AdamW（c・e3）は決定 11 の条件（Mac mini の全構成で loss・勾配を測るまで Bits のまま）に
-    // より登録しない。RTX 3060 では c・e3 が bit 不一致で不合格のまま残す（判定を緩めない）。
+    // CE × Adam／AdamW（c・e3）は機材によらず `Judge::LossGrad`（決定 11。[`judge_for_key`]）なので登録しない。
     (
         "cuda:NVIDIA GeForce RTX 3060:sm_86",
         "d_ce_sgd_relu_droplast_steplr",
@@ -344,7 +379,17 @@ fn judge_for(device: Device, cfg: &Cfg) -> Judge {
     if device == Device::Cpu {
         return Judge::Bits;
     }
-    if REQ2_MEASURED.contains(&(device_key(device).as_str(), cfg.label)) {
+    judge_for_key(&device_key(device), cfg)
+}
+
+/// [`judge_for`] の GPU 側（機材キーから判定を決める純関数。CPU の自己テストで固定できるよう分離）。
+/// CE × Adam／AdamW は機材によらず `LossGrad`（決定 11。REQ2_MEASURED への登録は要らない）、それ以外は
+/// [`REQ2_MEASURED`] の（機材キー, 構成）が `Req2`、未記録は `Bits`。
+fn judge_for_key(key: &str, cfg: &Cfg) -> Judge {
+    if is_ce_adam(cfg) {
+        return Judge::LossGrad;
+    }
+    if REQ2_MEASURED.contains(&(key, cfg.label)) {
         return Judge::Req2;
     }
     Judge::Bits
@@ -654,6 +699,9 @@ struct Out {
     ckpt_file: Option<HashMap<String, Tensor<f32>>>,
     /// `fit_on` の step ごとの loss（バッチ順。CPU の `fit` では空）。
     step_loss: Vec<f32>,
+    /// `fit_on` の step ごとに、チェーンの optimizer 段が更新に使った勾配（各パラメータを連結。
+    /// `fit_once` の `want_grads` が真のときだけ。それ以外は空）。
+    step_grad: Vec<Vec<f32>>,
     /// 検証バッチごとの実際の logits と予測クラス（epoch 順・バッチ順。検証なしなら空）。
     val_log: Vec<ValBatchRecord>,
     /// 実際の `ModelCheckpoint` が各 epoch 末にチェックポイントファイルを更新したか（epoch 順。
@@ -726,10 +774,19 @@ fn device_unavailable(device: Device) -> Option<String> {
 ///
 /// `observe_val` が `false` のとき `VAL_BATCH_LOG` を無効にし、本番と同じ読み戻し構成
 /// （`[loss]`・`[loss, classes]`。logits を足さない）で検証する。`val_log` は空になる。
-fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize, observe_val: bool) -> Out {
+fn fit_once(
+    device: Option<Device>,
+    cfg: &Cfg,
+    fx: &Fx,
+    epochs: usize,
+    observe_val: bool,
+    want_grads: bool,
+) -> Out {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
     CALLBACK_OBSERVED.with(|l| *l.borrow_mut() = Some(Vec::new()));
     TRAIN_STEP_LOSS_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    // `want_grads`: step ごとに更新に使った勾配を読む（`Judge::LossGrad` の比較専用。`fit_on` だけが記録する）。
+    TRAIN_STEP_GRAD_LOG.with(|l| *l.borrow_mut() = (want_grads && device.is_some()).then(Vec::new));
     VAL_BATCH_LOG.with(|l| *l.borrow_mut() = observe_val.then(Vec::new));
     crate::manual_seed(SEED);
     let tmp = TmpDir::new();
@@ -821,6 +878,9 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize, observe_v
     let step_loss = TRAIN_STEP_LOSS_LOG
         .with(|l| l.borrow_mut().take())
         .unwrap_or_default();
+    let step_grad = TRAIN_STEP_GRAD_LOG
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default();
     let val_log = VAL_BATCH_LOG
         .with(|l| l.borrow_mut().take())
         .unwrap_or_default();
@@ -898,6 +958,7 @@ fn fit_once(device: Option<Device>, cfg: &Cfg, fx: &Fx, epochs: usize, observe_v
         ckpt_obs,
         save_trace,
         step_loss,
+        step_grad,
         val_log,
         stopped_epoch,
         hist,
@@ -958,6 +1019,8 @@ struct RefRun {
     predict: Tensor<f32>,
     /// step ごとの loss（バッチ順）。
     step_loss: Vec<f32>,
+    /// step ごとに更新へ渡した勾配（各パラメータを連結。`tape_reference` の `want_grads` が真のときだけ）。
+    step_grad: Vec<Vec<f32>>,
     /// 検証バッチごとの logits と予測クラス（epoch 順・バッチ順）。
     val_log: Vec<ValBatchRecord>,
 }
@@ -1043,9 +1106,9 @@ fn tape_reference<T: FitTarget>(
     cfg: &Cfg,
     x: &Tensor<f32>,
     y: &Tensor<T>,
-    xv: &Tensor<f32>,
-    yv: &Tensor<T>,
+    (xv, yv): (&Tensor<f32>, &Tensor<T>),
     epochs: usize,
+    want_grads: bool,
 ) -> RefRun {
     TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = None);
     CALLBACK_OBSERVED.with(|l| *l.borrow_mut() = None);
@@ -1079,6 +1142,7 @@ fn tape_reference<T: FitTarget>(
         final_params: vec![],
         predict: Tensor::new(vec![0.0], &[1]).expect("t"),
         step_loss: vec![],
+        step_grad: vec![],
         val_log: vec![],
     };
     for e in 0..epochs {
@@ -1111,9 +1175,18 @@ fn tape_reference<T: FitTarget>(
             run.step_loss.push(step);
             wsum += step as f64 * n as f64;
             count += n;
-            let grads = tape
+            let grads_dev = tape
                 .backward_device_param_store(&loss, &store)
                 .expect("backward");
+            // LossGrad: 更新に渡す `Gradients` と同じ勾配を、更新の直前に読み戻す（#4368 の
+            // `compare_ce_chain_with_tape` と同じ。Adam の m からの復元はしない）。
+            if want_grads {
+                let host = tape
+                    .param_grads_to_host(&store, &grads_dev)
+                    .expect("param_grads_to_host");
+                run.step_grad.push(flat_all(&host));
+            }
+            let grads = grads_dev;
             match cfg.opt {
                 Optimizer::Sgd(mut c) => {
                     c.lr = lr;
@@ -1282,7 +1355,7 @@ fn max_best_epoch(values: &[Option<f32>]) -> Option<usize> {
 fn compare_val_batches(
     rec: &mut Rec,
     cfg: &Cfg,
-    mode: Mode,
+    (logits_mode, mode): (Mode, Mode),
     bits_judge: bool,
     (a, b): (&Out, &[ValBatchRecord]),
     (per_epoch, epochs_run): (usize, usize),
@@ -1306,7 +1379,7 @@ fn compare_val_batches(
     }
     let la: Vec<f32> = a.val_log.iter().flat_map(|r| flat(&r.logits)).collect();
     let lb: Vec<f32> = b.iter().flat_map(|r| flat(&r.logits)).collect();
-    rec.cmp("val_logits", mode, &la, &lb);
+    rec.cmp("val_logits", logits_mode, &la, &lb);
     if !cfg.metrics {
         return;
     }
@@ -1412,8 +1485,14 @@ fn sd_f32_bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-/// 同一デバイスの Tape 参照との比較。
+/// 同一デバイスの Tape 参照との比較。判定は [`judge_for`]。
 fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
+    run_tape_parity_with(device, cases, epochs, None);
+}
+
+/// [`run_tape_parity`] の本体。`force` が `Some` なら [`judge_for`] の代わりにその判定を使う（CPU の CI で
+/// `Judge::LossGrad` の経路〈勾配の読み戻しを含む〉を通すためのテスト専用。実機は `None`）。
+fn run_tape_parity_with(device: Device, cases: &[Cfg], epochs: usize, force: Option<Judge>) {
     let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
@@ -1425,16 +1504,33 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
     let per_epoch = fx.xv.shape()[0].div_ceil(4);
     let mut failures: Vec<String> = Vec::new();
     for cfg in cases {
-        let judge = judge_for(device, cfg);
+        let judge = force.unwrap_or_else(|| judge_for(device, cfg));
+        let lossgrad = judge == Judge::LossGrad;
         // 両経路が `manual_seed(SEED)` から処理した学習バッチ列が一致したときだけ比べる（他テストの RNG 消費で
         // ずれうる。数値の不一致では撮り直さない）。一致しないまま上限に達したら比較できていないので失敗にする。
         let mut pair = None;
         for _ in 0..16 {
-            let dev = fit_once(Some(device), cfg, &fx, epochs, true);
+            let dev = fit_once(Some(device), cfg, &fx, epochs, true, lossgrad);
             let r = if cfg.ce {
-                tape_reference(device, cfg, &fx.x, &fx.y_i, &fx.xv, &fx.yv_i, epochs)
+                tape_reference(
+                    device,
+                    cfg,
+                    &fx.x,
+                    &fx.y_i,
+                    (&fx.xv, &fx.yv_i),
+                    epochs,
+                    lossgrad,
+                )
             } else {
-                tape_reference(device, cfg, &fx.x, &fx.y_f, &fx.xv, &fx.yv_f, epochs)
+                tape_reference(
+                    device,
+                    cfg,
+                    &fx.x,
+                    &fx.y_f,
+                    (&fx.xv, &fx.yv_f),
+                    epochs,
+                    lossgrad,
+                )
             };
             if dev.batches == r.batches {
                 pair = Some((dev, r));
@@ -1449,11 +1545,8 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
         };
         let mut rec = Rec::new(cfg.label, &dname);
         // `m`: 更新後のパラメータ（とそれに由来する量）の扱い。`LossGrad` は観測だけ（決定 11）。
-        // `m_loss`: loss（と勾配）の扱い。`LossGrad` でも REQ-2 で合否に使う。
-        let m = match judge {
-            Judge::Bits => Mode::Bits,
-            Judge::Req2 => Mode::Req2,
-        };
+        // `m_loss`: step loss・epoch loss・各 step の勾配の扱い。`LossGrad` でも REQ-2 で合否に使う。
+        let (m, m_loss) = judge.modes(cfg);
         let bits = judge == Judge::Bits;
         let best = ref_best_epoch(&r.val_loss);
         // restore 付きなら最終パラメータは、参照の `EarlyStopping` 判定列から導いた最良 epoch の重み
@@ -1473,21 +1566,47 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
         // 参照の列（Tape 参照には callback が無く、参照自身の列が「受け取るはずの値」）と比べる。
         check_feed(&mut rec, "dev", cfg, &dev);
         if cfg.restore {
-            rec.cmp("es_fed_loss", m, &dev.es_obs, &r.loss);
+            rec.cmp("es_fed_loss", m_loss, &dev.es_obs, &r.loss);
         }
         if cfg.checkpoint && cfg.validation {
             rec.cmp("ckpt_fed_val_loss", m, &dev.ckpt_obs, &r.val_loss);
         }
         // step ごとの loss も比べる（epoch 加重平均だけだと、バッチごとの不一致が平均に隠れる）。
-        rec.cmp("step_loss", m, &dev.step_loss, &r.step_loss);
-        rec.cmp("loss", m, &dev.hist.loss, &r.loss);
+        rec.cmp("step_loss", m_loss, &dev.step_loss, &r.step_loss);
+        rec.cmp("loss", m_loss, &dev.hist.loss, &r.loss);
+        if lossgrad {
+            // 各 step で両経路が実際に更新に使った勾配。step 数の一致・非空・非ゼロを必須にし、
+            // 空列同士・全ゼロ同士の自明な一致を合格にしない。
+            let nz = dev.step_grad.iter().flatten().any(|v| *v != 0.0);
+            rec.require(
+                "step_grad_steps",
+                !dev.step_grad.is_empty()
+                    && dev.step_grad.len() == dev.step_loss.len()
+                    && r.step_grad.len() == r.step_loss.len(),
+            );
+            rec.require("step_grad_nonzero", nz);
+            rec.exact(
+                "step_grad_layout",
+                &dev.step_grad.iter().map(Vec::len).collect::<Vec<_>>(),
+                &r.step_grad.iter().map(Vec::len).collect::<Vec<_>>(),
+            );
+            let flat_steps = |v: &[Vec<f32>]| -> Vec<f32> { v.iter().flatten().copied().collect() };
+            rec.cmp(
+                "step_grad",
+                m_loss,
+                &flat_steps(&dev.step_grad),
+                &flat_steps(&r.step_grad),
+            );
+        }
         if cfg.validation {
             rec.cmp("val_loss", m, &dev.hist.val_loss, &r.val_loss);
             // 各 epoch の実際の検証バッチの logits・予測クラス・Accuracy（val_loss・最終 predict で代用しない）。
             compare_val_batches(
                 &mut rec,
                 cfg,
-                m,
+                // logits は更新後のパラメータ由来（`LossGrad` では観測）。Accuracy・監視値は離散結果で、
+                // 前提（logits の REQ-2 合格と首位の分離）が成り立つ epoch だけ判定する。
+                (m, if lossgrad { Mode::Req2 } else { m }),
                 bits,
                 (&dev, &r.val_log),
                 (per_epoch, dev.hist.loss.len()),
@@ -1636,8 +1755,8 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
     for cfg in cases {
         let mut pair = None;
         for _ in 0..16 {
-            let host = fit_once(None, cfg, &fx, epochs, true);
-            let dev = fit_once(Some(device), cfg, &fx, epochs, true);
+            let host = fit_once(None, cfg, &fx, epochs, true, false);
+            let dev = fit_once(Some(device), cfg, &fx, epochs, true, false);
             if host.batches == dev.batches {
                 pair = Some((host, dev));
                 break;
@@ -1726,7 +1845,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             compare_val_batches(
                 &mut rec,
                 cfg,
-                mode,
+                (mode, mode),
                 false,
                 (&dev, &host.val_log),
                 (per_epoch, dev.hist.loss.len()),
@@ -1825,9 +1944,9 @@ fn run_readback_parity(device: Device, cases: &[Cfg], epochs: usize) {
     for cfg in cases {
         let mut trio = None;
         for _ in 0..16 {
-            let host = fit_once(None, cfg, &fx, epochs, true);
-            let obs = fit_once(Some(device), cfg, &fx, epochs, true);
-            let prod = fit_once(Some(device), cfg, &fx, epochs, false);
+            let host = fit_once(None, cfg, &fx, epochs, true, false);
+            let obs = fit_once(Some(device), cfg, &fx, epochs, true, false);
+            let prod = fit_once(Some(device), cfg, &fx, epochs, false, false);
             if host.batches == obs.batches && obs.batches == prod.batches {
                 trio = Some((host, obs, prod));
                 break;
@@ -1993,6 +2112,119 @@ fn cpu_long_run_observation() {
 fn long_run_cases() -> Vec<Cfg> {
     let c = relu_cases();
     vec![c[0], c[3]]
+}
+
+// ---------------------------------------------------------------- `Judge::LossGrad` の自己テスト（CPU。CI で実行）
+
+fn ce_adam_cfgs() -> Vec<Cfg> {
+    let mut v: Vec<Cfg> = relu_cases()
+        .into_iter()
+        .chain(act_cases())
+        .filter(is_ce_adam)
+        .collect();
+    v.sort_by_key(|c| c.label);
+    v
+}
+
+/// CPU でも `Judge::LossGrad` の経路（`fit_on` 側のチェーン勾配の読み出し・Tape 参照側の勾配の読み戻しを含む）を
+/// 通す。実機で使う比較経路が CI で動くことの担保。CPU は両経路とも同じカーネルのため全量 bit 一致のはず。
+#[test]
+fn cpu_ce_adam_loss_grad_judge_path_runs() {
+    let cases = ce_adam_cfgs();
+    assert_eq!(
+        cases.iter().map(|c| c.label).collect::<Vec<_>>(),
+        ["c_ce_adamw_relu_metrics", "e3_ce_adam_gelu"]
+    );
+    run_tape_parity_with(Device::Cpu, &cases, 3, Some(Judge::LossGrad));
+}
+
+/// 判定の割り当て: CE × Adam／AdamW は機材（未知の機材も）によらず `LossGrad`、ほかは従来どおり
+/// （d・h・e2 は RTX 3060 だけ `Req2`、それ以外は `Bits`、CPU は常に `Bits`）。
+#[test]
+fn judge_assignment_confines_loss_grad_to_ce_adam() {
+    const RTX: &str = "cuda:NVIDIA GeForce RTX 3060:sm_86";
+    let all: Vec<Cfg> = relu_cases().into_iter().chain(act_cases()).collect();
+    for cfg in &all {
+        for key in [RTX, "cuda:NVIDIA GB10:sm_121", "metal", "cuda:unknown"] {
+            let got = judge_for_key(key, cfg);
+            if matches!(cfg.label, "c_ce_adamw_relu_metrics" | "e3_ce_adam_gelu") {
+                assert_eq!(got, Judge::LossGrad, "{key} {}", cfg.label);
+            } else if key == RTX
+                && matches!(
+                    cfg.label,
+                    "d_ce_sgd_relu_droplast_steplr"
+                        | "h_ce_sgd_relu_restore_best"
+                        | "e2_mse_sgd_sigmoid"
+                )
+            {
+                assert_eq!(got, Judge::Req2, "{key} {}", cfg.label);
+            } else {
+                assert_eq!(got, Judge::Bits, "{key} {}", cfg.label);
+            }
+        }
+        assert_eq!(judge_for(Device::Cpu, cfg), Judge::Bits, "{}", cfg.label);
+    }
+}
+
+/// `LossGrad` は SGD・MSE の構成へ使えない（panic）。`Bits`・`Req2` は従来どおり全構成で使える。
+#[test]
+fn loss_grad_rejects_non_ce_adam_cfgs() {
+    let panics = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    let all: Vec<Cfg> = relu_cases().into_iter().chain(act_cases()).collect();
+    for cfg in &all {
+        assert_eq!(
+            panics(&|| {
+                Judge::LossGrad.modes(cfg);
+            }),
+            !is_ce_adam(cfg),
+            "{}",
+            cfg.label
+        );
+        assert_eq!(Judge::Bits.modes(cfg), (Mode::Bits, Mode::Bits));
+        assert_eq!(Judge::Req2.modes(cfg), (Mode::Req2, Mode::Req2));
+        if is_ce_adam(cfg) {
+            assert_eq!(Judge::LossGrad.modes(cfg), (Mode::Observe, Mode::Req2));
+        }
+    }
+}
+
+/// `LossGrad` の合否: loss・勾配（`m_loss`）の REQ-2 外れ・NaN・inf は落とし、パラメータ由来（`m`）の外れ・
+/// bit 不一致・NaN は落とさず出力だけ。1 ulp の差の loss・勾配は合格。
+#[test]
+fn loss_grad_fails_on_loss_or_grad_but_not_on_params() {
+    let cfg = ce_adam_cfgs()[0];
+    let (m, m_loss) = Judge::LossGrad.modes(&cfg);
+    let fails = |loss: (f32, f32), grad: (f32, f32), param: (f32, f32)| -> usize {
+        let mut rec = Rec::new("self-test", "cpu");
+        rec.cmp("step_loss", m_loss, &[loss.0], &[loss.1]);
+        rec.cmp("step_grad", m_loss, &[grad.0], &[grad.1]);
+        rec.cmp("final_params", m, &[param.0], &[param.1]);
+        rec.finish().len()
+    };
+    // パラメータだけの外れ・NaN・inf は合格（観測）。
+    for param in [(1.0f32, 2.0f32), (f32::NAN, 1.0), (1.0, f32::INFINITY)] {
+        assert_eq!(fails((1.0, 1.0), (0.5, 0.5), param), 0, "{param:?}");
+    }
+    // loss・勾配の外れ（非有限・NaN 同士・同符号の inf を含む）は不合格。
+    for bad in [
+        (1.0f32, 1.1f32),
+        (f32::NAN, 1.0),
+        (1.0, f32::NAN),
+        (f32::NAN, f32::NAN),
+        (f32::INFINITY, f32::INFINITY),
+    ] {
+        assert_eq!(fails(bad, (0.5, 0.5), (1.0, 1.0)), 1, "loss {bad:?}");
+        assert_eq!(fails((1.0, 1.0), bad, (1.0, 1.0)), 1, "grad {bad:?}");
+    }
+    let near = f32::from_bits(1.0f32.to_bits() + 1);
+    assert_eq!(fails((1.0, near), (1.0, near), (1.0, 1.0)), 0);
+    // 従来の判定はパラメータの差で落ちる（緩和は LossGrad に閉じる）。
+    for judge in [Judge::Bits, Judge::Req2] {
+        let (pm, _) = judge.modes(&cfg);
+        let mut rec = Rec::new("self-test", "cpu");
+        rec.cmp("final_params", pm, &[1.0], &[2.0]);
+        assert_eq!(rec.finish().len(), 1, "{judge:?}");
+    }
 }
 
 // ---------------------------------------------------------------- 実機テスト（#[ignore]）
