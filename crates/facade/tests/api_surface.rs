@@ -20212,12 +20212,14 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
             // #4380: Conv2d forward の `cfg(test)` 数値テスト（参照だけ）。
             "mention:facade/src/compat/sequential/resident_conv_forward_tests_4380.rs",
             "mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs",
+            // #4381: Conv2d 学習チェーンの `cfg(test)` 数値テスト（`read_train_chain_grads` の参照だけ）。
+            "mention:facade/src/compat/sequential/train_step_chain_conv_tests_4381.rs",
             // #4376: GPU の学習ループ本体（本番コード）とそのテスト。参照だけで、再公開・再宣言はしない
             // （上の pub-use／decl の検出が空であることでこれを固定する）。
             "mention:facade/src/compat/training/fit_on_loop.rs",
             "mention:facade/src/compat/training/fit_on_loop_tests_4376.rs"
         ],
-        "内部入口（関数・型）を参照する facade ファイルは承認済みの 4 件だけのはず（再公開・再宣言は違反）"
+        "内部入口（関数・型）を参照する facade ファイルは承認済みの 5 件だけのはず（再公開・再宣言は違反）"
     );
 
     // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
@@ -20227,6 +20229,10 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     assert!(
         has_cfg_test_mod_decl(&sequential_src, "resident_conv_forward_tests_4380"),
         "sequential.rs の `mod resident_conv_forward_tests_4380;` は #[cfg(test)] 直後でなければならない"
+    );
+    assert!(
+        has_cfg_test_mod_decl(&sequential_src, "train_step_chain_conv_tests_4381"),
+        "sequential.rs の `mod train_step_chain_conv_tests_4381;` は #[cfg(test)] 直後でなければならない"
     );
     assert!(
         has_cfg_test_mod_decl(&sequential_src, "train_step_chain_adam_tests_4368"),

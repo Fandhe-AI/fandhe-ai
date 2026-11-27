@@ -182,18 +182,8 @@ pub(crate) fn reduce_bias_grad_rows(g: &Tensor<f32>) -> Vec<f32> {
     }
     let (m, n) = (shape[0], shape[1]);
     let data = dense_vec(g);
-    if m == 1 {
-        // `reduce_to_shape` は `m == 1` の軸を縮約しないため、直接
-        // コピーして `-0.0` 等の符号付きゼロを保持する（上記 doc 参照）。
-        return data[0..n].to_vec();
-    }
-    let mut acc = vec![0f64; n];
-    for row in 0..m {
-        for (col, a) in acc.iter_mut().enumerate() {
-            *a += f64::from(data[row * n + col]);
-        }
-    }
-    acc.into_iter().map(|v| v as f32).collect()
+    // 数値部分は tensor-core の共有核（イシュー #4381 で純移設。`m == 1` の直接コピー分岐を含む）。
+    fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(&data, m, n)
 }
 
 /// shape とデータ長の一致を型で保証する非 panic 構築（TASK-12.1d・

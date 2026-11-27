@@ -4436,6 +4436,58 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーンの Conv2d backward のうち、重み勾配 dW と bias 勾配 db を勾配連結バッファ `grad` の
+    /// 指定 offset へ**上書き**する部品（イシュー #4381。決定記録 `docs/compat-gpu-fit-entry-decision.md`
+    /// §9・§17）。`autodiff` の学習チェーン（`train_chain/conv_train.rs`）から呼ばれる。
+    ///
+    /// # 契約
+    /// - `input`: 層の入力 `[N, Cin, H, W]`（行優先）。`g`: 層の**前活性値**についての勾配
+    ///   `[N, Cout, Hout, Wout]`（行優先。活性化 backward 済み）。weight の shape
+    ///   `[Cout, Cin/groups, kH, kW]` は `g`・`input`・`params` から導き、`conv2d_out_shape` が
+    ///   `g` の shape と一致することを検査する。
+    /// - `offsets = (dw_offset, db_offset)`。dW を `grad[dw_offset..+numel(W)]`、`db_offset` が `Some` なら
+    ///   db を `grad[db_offset..+Cout]` へ書く（加算ではなく上書き）。範囲の overflow・範囲外・重なり、
+    ///   shape・groups の整合、デバイスとハンドル型はすべて書き込みより前に検査し、`Err` のとき `grad` は
+    ///   変えない。
+    /// - 数値は同じバックエンドの Tape（`Op::Conv2d` の VJP）と bit 一致することを目標とする
+    ///   （縮約は `.claude/rules/coding-rust.md` の `f64` アキュムレータ契約: 要素を直接 `f64` へ昇格して
+    ///   index 順に加算し最後に 1 回だけ `f32` へ丸める）。
+    ///
+    /// # デフォルト実装
+    /// 既定は [`BackendError::Unsupported`]（黙ってホストへ落とさない。A08。CPU のみがオーバーライドし、
+    /// CUDA・Metal・ROCm は未実装）。
+    fn conv2d_backward_weight_device_tracked(
+        &self,
+        _input: DeviceBufferView<'_>,
+        _g: DeviceBufferView<'_>,
+        _params: &Conv2dParams,
+        _grad: &mut DeviceBuffer<f32>,
+        _offsets: (usize, Option<usize>),
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "conv2d_backward_weight_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐チェーンの Conv2d backward のうち、入力勾配 dX（`input_shape`・行優先）を新しく確保して返す部品
+    /// （イシュー #4381）。第 1 層では呼ばれない。`weight`: `[Cout, Cin/groups, kH, kW]`、`g`: 前活性値に
+    /// ついての勾配 `[N, Cout, Hout, Wout]`（行優先）。`im2col_out_shape`・`conv2d_out_shape` を書き込み前に
+    /// 検査する。契約・既定動作・bit 一致の目標は
+    /// [`Self::conv2d_backward_weight_device_tracked`] と同じ（既定は [`BackendError::Unsupported`]）。
+    fn conv2d_backward_input_device_tracked(
+        &self,
+        _weight: DeviceBufferView<'_>,
+        _g: DeviceBufferView<'_>,
+        _input_shape: &[usize],
+        _params: &Conv2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "conv2d_backward_input_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// [`Self::mse_loss_device_tracked`] と同じ計算を、**呼び出し元が持つ既存のスカラー出力
     /// `out`（shape `[]`・numel 1）へ書き込む**版（イシュー #3252。学習チェーンの loss
     /// 確保を step 間で再利用して区間内の確保を 0 にする内部 trait の非破壊拡張。公開 API ではない。
@@ -7126,6 +7178,25 @@ mod tests {
         let r =
             ops.conv2d_forward_device_tracked(&a, w_view, None, &params, Activation::None, &token);
         assert!(matches!(r, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::conv2d_backward_weight_device_tracked`]・
+    /// [`BackendOps::conv2d_backward_input_device_tracked`] の既定実装が
+    /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4381）。
+    #[test]
+    fn conv2d_backward_device_defaults_are_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let a = empty_device_buffer(Device::Cpu);
+        let mut grad = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&a, 0, &[1]).unwrap();
+        let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
+        let token = DispatchFailureCell::new();
+
+        let w =
+            ops.conv2d_backward_weight_device_tracked(v, v, &params, &mut grad, (0, None), &token);
+        assert!(matches!(w, Err(BackendError::Unsupported(_))));
+        let x = ops.conv2d_backward_input_device_tracked(v, v, &[1, 1, 1, 1], &params, &token);
+        assert!(matches!(x, Err(BackendError::Unsupported(_))));
     }
 
     /// [`BackendOps::relu_backward_mask_device`] の既定実装が fail-safe

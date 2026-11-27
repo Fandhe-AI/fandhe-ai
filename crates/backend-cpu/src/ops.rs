@@ -1363,6 +1363,33 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::conv2d_forward_device_core(input, weight, bias, params, act)
     }
 
+    /// 常駐チェーンの Conv2d backward の dW・db（イシュー #4381）。Tape の `Op::Conv2d` VJP と同じ関数を
+    /// 同じ順で呼ぶ（`train_chain_parts::conv2d_backward_weight_device_core`）。CPU は同期実行のため
+    /// `_token` は使わない。
+    fn conv2d_backward_weight_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::conv2d_backward_weight_device_core(input, g, params, grad, offsets)
+    }
+
+    /// 常駐チェーンの Conv2d backward の dX（イシュー #4381。上と同じ位置づけ）。
+    fn conv2d_backward_input_device_tracked(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::conv2d_backward_input_device_core(weight, g, input_shape, params)
+    }
+
     /// MSE forward のデバイス版（イシュー #3253）。ホスト `mse_loss` と同じ縮約核・同じ最終式。
     fn mse_loss_device(
         &self,

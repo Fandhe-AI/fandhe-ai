@@ -6681,10 +6681,6 @@ fn reduce_batch_axes_f64(
         g_shape.len() >= target_shape.len(),
         "reduce_batch_axes_f64: broadcast 後 shape の rank は入力 rank 以上のはず（契約違反）"
     );
-    let rank_diff = g_shape.len() - target_shape.len();
-    let mut padded_target = vec![1usize; rank_diff];
-    padded_target.extend_from_slice(target_shape);
-
     // 勾配が空（いずれかの軸が 0 サイズ）なら縮約結果は `target_shape`
     // のゼロテンソルで確定するため、軸ごとの縮約ループへ入らずに返す
     // （PR #1810 codex-review P2 是正）。空の `k`／`m` 軸を持つ入力は
@@ -6697,27 +6693,12 @@ fn reduce_batch_axes_f64(
     }
 
     let data = dense_vec(g);
-    let mut acc: Vec<f64> = data.iter().map(|&x| x as f64).collect();
-    let mut cur_shape = g_shape;
-    for axis in 0..cur_shape.len() {
-        if padded_target[axis] == 1 && cur_shape[axis] != 1 {
-            let outer: usize = cur_shape[..axis].iter().product();
-            let axis_len = cur_shape[axis];
-            let inner: usize = cur_shape[axis + 1..].iter().product();
-            let mut reduced = vec![0f64; outer * inner];
-            for o in 0..outer {
-                for a in 0..axis_len {
-                    for i in 0..inner {
-                        let src = (o * axis_len + a) * inner + i;
-                        reduced[o * inner + i] += acc[src];
-                    }
-                }
-            }
-            acc = reduced;
-            cur_shape[axis] = 1;
-        }
-    }
-    let out: Vec<f32> = acc.iter().map(|&x| x as f32).collect();
+    // 数値部分は tensor-core の共有核（イシュー #4381 で純移設。常駐チェーンの Conv2d backward と同じ関数）。
+    let out = fandhe_ai_tensor_core::grad_reduce_ref::reduce_axes_to_target_f64(
+        &data,
+        &g_shape,
+        target_shape,
+    );
     Ok(build_tensor(out, target_shape))
 }
 
