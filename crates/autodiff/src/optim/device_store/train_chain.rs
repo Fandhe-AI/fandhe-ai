@@ -84,7 +84,14 @@
 //!     dx は作らない。書き込み前（Embedding だけのチェーンの backward・forward）の `Unsupported` は poison せず、
 //!     書き込み後の Embedding backward の `Unsupported` は `KernelLaunchFailed` へ変換する
 //!   - **対応バックエンドは CPU だけ**（理由は LayerNorm と同じ）。Graph capture は試さない（`capturable` が
-//!     Linear 以外を含む列を除く）。対応外: ids の rank 2（`[batch, seq]`）・weight tying
+//!     Linear 以外を含む列を除く）。対応外: weight tying
+//! - **系列入力（イシュー #4491）**: ids `[B, L]`（`upload_embedding_ids_seq`）の Embedding 先頭列と、
+//!   先頭 LayerNorm の rank 3 の x `[B, L, D]` を受ける。行優先で `[B, L, d]` と `[B*L, d]` は同じ
+//!   メモリ配置なので、内部バッファ・backend の部品は変えず行空間 `[B*L, d]` で通し、view を取る部品へ
+//!   平坦化 shape を渡す。MSE の `y` は `[B, L, n_last]` を要求し、shape 完全一致を要求する損失の 2 部品へは
+//!   所有している `pred` を `reshape_in_place` で `y` の shape へ付け替えて渡し、dPred は直後に行空間へ戻す。
+//!   系列入力 × CrossEntropy・先頭 Linear の rank 3 の x は encode 前に `InvalidArgument`。Graph capture は
+//!   試さない。P5 の公開入口は Linear だけの列なので系列分岐に入らない
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
 //!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d だけの列**（Linear・LayerNorm との混在は
 //!   `Unsupported`。Flatten 経由は #4385）・損失は MSE だけ（CE は `InvalidArgument`）・活性化は `None`・`Relu`
@@ -317,8 +324,28 @@ pub enum ResidentChainNode<'a, 't> {
 /// 事前検証が返す計画（イシュー #4381）。Linear・LayerNorm の列は従来の [`ChainLayer`] 列、Conv2d の列は
 /// [`ConvTrainLayer`] 列（`conv_train` が検証・encode を持つ）。両者を混ぜることはできない。
 enum ChainPlan {
-    Dense(Vec<ChainLayer>),
+    Dense {
+        layers: Vec<ChainLayer>,
+        io: DenseIo,
+    },
     Conv(Vec<ConvTrainLayer>),
+}
+
+/// Linear・LayerNorm・Embedding の列の入出力の形（イシュー #4491）。
+///
+/// 系列入力（ids `[B, L]`、先頭 LayerNorm の x `[B, L, D]`）は、行優先で同じメモリ配置の行空間
+/// `[B*L, d]` へ平坦化して通す。内部バッファ・backend の部品は変えず、view を取る部品へ渡す shape と、
+/// shape 完全一致を要求する MSE の `y` との橋渡しだけをここで持つ。rank 2 の既存列では
+/// `x_view_shape == x.shape()`・`loss_shape == None`・`rows == x.shape()[0]` で従来と同値。
+struct DenseIo {
+    /// 行数（`B*L`。rank 2 の入力では `x.shape()[0]`）。再利用鍵・CE の scale に使う。
+    rows: usize,
+    /// 先頭ノードが x を view で受けるときの平坦化 shape（Embedding: `[rows]`、LayerNorm: `[rows, hidden]`）。
+    x_view_shape: Vec<usize>,
+    /// `y` の shape が `[rows, n_last]` と異なるとき（系列入力の MSE）だけ `Some(y.shape())`。
+    loss_shape: Option<Vec<usize>>,
+    /// 系列入力か（capture の対象外にする防御用）。
+    seq: bool,
 }
 
 /// `ChainStep` 列を Linear だけのノード列へ写す（既存入口の薄い変換。数値・確保・検査は変えない）。
@@ -1033,9 +1060,9 @@ impl DeviceParamStore {
         let plan =
             self.precheck_train_chain_nodes(tape, x, y, nodes, mode, allow_final_activation)?;
         // Conv2d の列（#4381）は専用の計画・encode を通る。尾部（SGD・状態確定）は Linear・LayerNorm と共有する。
-        let (layers, conv_layers) = match plan {
-            ChainPlan::Dense(layers) => (layers, None),
-            ChainPlan::Conv(conv) => (Vec::new(), Some(conv)),
+        let (layers, dense_io, conv_layers) = match plan {
+            ChainPlan::Dense { layers, io } => (layers, Some(io), None),
+            ChainPlan::Conv(conv) => (Vec::new(), None, Some(conv)),
         };
         let ChainMode {
             optimizer,
@@ -1072,7 +1099,8 @@ impl DeviceParamStore {
                     .to_string(),
             )
         })?;
-        let m = x.shape()[0];
+        // 行数（系列入力は `B*L`。Conv2d は従来どおり先頭軸）。
+        let m = dense_io.as_ref().map_or(x.shape()[0], |io| io.rows);
         // 式は Tape 経路（`grad.rs` の `Op::MseLoss`／`Op::CrossEntropyLoss` の VJP）と同じ関数を
         // 共有する（二重に書かない）。CE の mean の分母は `m`（`m × C` ではない）。
         let scale = match loss_kind {
@@ -1145,7 +1173,10 @@ impl DeviceParamStore {
         let capturable = layers.iter().all(|l| {
             matches!(l, ChainLayer::Linear(lin) if matches!(lin.act, Activation::Relu | Activation::None))
         }) && layers.last().is_some_and(|l| l.act() == Activation::None)
-            && conv_layers.is_none();
+            && conv_layers.is_none()
+            && dense_io
+                .as_ref()
+                .is_some_and(|io| !io.seq && io.loss_shape.is_none());
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -1226,7 +1257,7 @@ impl DeviceParamStore {
             }
             None => self.encode_train_chain(
                 ops,
-                (x, y),
+                (x, y, dense_io.as_ref()),
                 &layers,
                 &mut grad,
                 (loss_kind, scale),
@@ -1742,7 +1773,7 @@ impl DeviceParamStore {
             mode,
             allow_final_activation,
         )? {
-            ChainPlan::Dense(layers) => Ok(layers),
+            ChainPlan::Dense { layers, .. } => Ok(layers),
             // `ChainStep` は Linear のタプルなので Conv2d の計画は生じない（内部矛盾）。
             ChainPlan::Conv(_) => Err(invalid(
                 "a ChainStep list produced a Conv2d plan (internal error)".to_string(),
@@ -2022,11 +2053,13 @@ impl DeviceParamStore {
                     // 最終軸の幅 `hidden` は直前ノードの出力幅（先頭なら `x` の列数）。
                     let hidden = match prev_n {
                         Some(n) => n,
+                        // rank 3（`[B, L, D]`。#4491）は最終軸が `hidden`、行は先頭 2 軸の積。
                         None => match x.shape() {
-                            [_, cols] => *cols,
+                            [_, cols] | [_, _, cols] => *cols,
                             other => {
                                 return Err(invalid(format!(
-                                    "x must be rank 2, got shape {other:?}"
+                                    "x must be rank 2 or 3 when the first node is LayerNorm, got \
+                                     shape {other:?}"
                                 )));
                             }
                         },
@@ -2098,16 +2131,32 @@ impl DeviceParamStore {
                     .to_string(),
             ));
         }
-        // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。
+        // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。系列入力（#4491。先頭が
+        // Embedding の ids `[B, L]`、または先頭 LayerNorm の x `[B, L, D]`）は行空間 `[B*L, d]` へ平坦化して
+        // 通し、y は `[B, L, n_last]` を要求する。
         let first_k = self.chain_layer_in_width(&layers[0]);
         let (xs, ys) = (x.shape(), y.shape());
+        // 系列入力のときだけ `Some([B, L])`。
+        let mut seq_lead: Option<[usize; 2]> = None;
+        let x_view_shape: Vec<usize>;
         if let ChainLayer::Embedding(e) = &layers[0] {
-            // 先頭が Embedding（#4388）: x は `[m]` の検証済み ids ハンドルだけ。生の f32 入力・CE 目標
-            // ハンドル・別の語彙数で検証したハンドルは、部品へ届く前にここで拒否する（A03/A08）。
-            if xs.len() != 1 {
-                return Err(invalid(format!(
-                    "x must be rank 1 (ids) when the first node is Embedding, got shape {xs:?}"
-                )));
+            // 先頭が Embedding（#4388）: x は `[m]`（#4491 から `[B, L]` も）の検証済み ids ハンドルだけ。
+            // 生の f32 入力・CE 目標ハンドル・別の語彙数で検証したハンドルは、部品へ届く前にここで拒否する
+            // （A03/A08）。
+            match xs {
+                [m] => x_view_shape = vec![*m],
+                [b, l] => {
+                    seq_lead = Some([*b, *l]);
+                    x_view_shape = vec![b.checked_mul(*l).ok_or_else(|| {
+                        invalid(format!("ids shape {xs:?} has an overflowing element count"))
+                    })?];
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "x must be rank 1 or 2 (ids) when the first node is Embedding, got shape \
+                         {xs:?}"
+                    )));
+                }
             }
             match (x.embedding_ids(), x.class_targets()) {
                 (Some(v), None) if v == e.num_embeddings => {}
@@ -2125,6 +2174,21 @@ impl DeviceParamStore {
                     ));
                 }
             }
+        } else if matches!(layers[0], ChainLayer::LayerNorm(_)) && xs.len() == 3 {
+            // 先頭 LayerNorm の rank 3 入力（#4491）。最終軸が `hidden`、行は先頭 2 軸の積。
+            if xs[2] != first_k {
+                return Err(BackendError::ShapeMismatch(
+                    fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                        lhs: xs.to_vec(),
+                        rhs: vec![first_k],
+                    },
+                ));
+            }
+            seq_lead = Some([xs[0], xs[1]]);
+            let rows = xs[0].checked_mul(xs[1]).ok_or_else(|| {
+                invalid(format!("x shape {xs:?} has an overflowing element count"))
+            })?;
+            x_view_shape = vec![rows, first_k];
         } else {
             if xs.len() != 2 {
                 return Err(invalid(format!("x must be rank 2, got shape {xs:?}")));
@@ -2137,11 +2201,27 @@ impl DeviceParamStore {
                     },
                 ));
             }
+            x_view_shape = xs.to_vec();
         }
+        let rows = x_view_shape[0];
         let n_last = prev_n.unwrap_or(0);
+        // MSE の `y` が `[rows, n_last]` と異なる（系列入力）ときだけ、loss 段で所有バッファの shape を
+        // 付け替える。
+        let mut loss_shape: Option<Vec<usize>> = None;
         match loss_kind {
             ChainLoss::Mse => {
-                if ys != [xs[0], n_last] {
+                if let Some([b, l]) = seq_lead {
+                    let want = vec![b, l, n_last];
+                    if ys != want.as_slice() {
+                        return Err(BackendError::ShapeMismatch(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: ys.to_vec(),
+                                rhs: want,
+                            },
+                        ));
+                    }
+                    loss_shape = Some(ys.to_vec());
+                } else if ys != [xs[0], n_last] {
                     return Err(BackendError::ShapeMismatch(
                         fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
                             lhs: ys.to_vec(),
@@ -2150,18 +2230,34 @@ impl DeviceParamStore {
                     ));
                 }
             }
-            ChainLoss::CrossEntropy => check_class_target_handle(xs[0], y, n_last)?,
+            ChainLoss::CrossEntropy => {
+                // トークン単位の CE は対象外（#4491）。encode より前に型付きエラーで拒否する。
+                if seq_lead.is_some() {
+                    return Err(invalid(
+                        "CrossEntropy needs rank-2 logits; sequence input ([batch, seq]) is \
+                         unsupported on the resident chain"
+                            .to_string(),
+                    ));
+                }
+                check_class_target_handle(xs[0], y, n_last)?
+            }
         }
-        if xs[0] == 0 {
+        if rows == 0 {
             return Err(BackendError::Unsupported(
                 "DeviceParamStore::train_step_device_chain: empty batch (m == 0) is unsupported"
                     .to_string(),
             ));
         }
+        let io = DenseIo {
+            rows,
+            x_view_shape,
+            loss_shape,
+            seq: seq_lead.is_some(),
+        };
         // 最終層の出力幅 0 は `mse_loss_scale(1.0, 0, Mean)` が inf になり、backward / SGD が
         // 非有限の更新値を書き込むため、scale 計算より前に型付きエラーで拒否する。
         check_chain_output_width(n_last)?;
-        Ok(ChainPlan::Dense(layers))
+        Ok(ChainPlan::Dense { layers, io })
     }
 
     /// forward → loss → MSE backward →（末尾活性化の backward）→ 層ごとの dW（と L2 以降の d_input・活性化 backward）を
@@ -2172,19 +2268,22 @@ impl DeviceParamStore {
     fn encode_train_chain(
         &self,
         ops: &dyn BackendOps,
-        io: (&ResidentInput, &ResidentInput),
+        io: (&ResidentInput, &ResidentInput, Option<&DenseIo>),
         layers: &[ChainLayer],
         grad: &mut DeviceBuffer<f32>,
         loss: (ChainLoss, f32),
         scratch: &mut ChainScratch,
     ) -> Result<(), EncodeFailure> {
-        let (x, y) = io;
+        let (x, y, dio) = io;
         let (loss_kind, scale) = loss;
         let token = &self.failure_token;
         let mut written = false;
         let n_layers = layers.len();
         let x_buf = x.buffer();
         let y_buf = y.buffer();
+        // 先頭ノードが view で受ける x の shape（系列入力は行空間へ平坦化した shape。#4491。rank 2 の列では
+        // `x_buf.shape()` と同じ）。
+        let x_shape: &[usize] = dio.map_or(x_buf.shape(), |d| d.x_view_shape.as_slice());
 
         // forward: 層出力は ReLU マスク元・次層の dW 入力として全部保持する。
         scratch.outs.reserve(n_layers);
@@ -2198,7 +2297,7 @@ impl DeviceParamStore {
                         .map_err(|er| (er, written))?;
                     scratch.pre.push(None);
                     let ids_view =
-                        DeviceBufferView::new(x_buf, 0, x_buf.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(x_buf, 0, x_shape).map_err(|e| (e, written))?;
                     let reuse = scratch.reuse.outs.pop_front();
                     let out = produce_part(
                         PART_EMB,
@@ -2219,8 +2318,9 @@ impl DeviceParamStore {
                     scratch.pre.push(None);
                     let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
                     // view の構築に成功してから再利用バッファを取り出す（失敗経路で `into_held` が回収できなくなるのを避ける）。
+                    let src_shape = if i == 0 { x_shape } else { src.shape() };
                     let src_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, src_shape).map_err(|e| (e, written))?;
                     let reuse = scratch.reuse.outs.pop_front();
                     let out = produce_part(
                         PART_LN,
@@ -2325,6 +2425,18 @@ impl DeviceParamStore {
             scratch.outs.push(out);
         }
 
+        // 系列入力の MSE（#4491）: shape 完全一致を要求する損失の 2 部品へ渡す間だけ、所有している `pred`
+        // （と再利用する dPred）を `y` の shape へメタデータ上で付け替える（データは動かさない）。dPred は
+        // `y` の shape で返るので、作った直後に行空間へ戻す。rank 2 の列（`loss_shape == None`）は通らない。
+        let loss_shape = dio.and_then(|d| d.loss_shape.as_deref());
+        if let Some(ls) = loss_shape {
+            scratch.outs[n_layers - 1]
+                .reshape_in_place(ls)
+                .map_err(|e| (e, written))?;
+            if let Some(d) = scratch.reuse.dpred.as_mut() {
+                d.reshape_in_place(ls).map_err(|e| (e, written))?;
+            }
+        }
         let pred = &scratch.outs[n_layers - 1];
         let reuse_loss = scratch.reuse.loss.take();
         let (loss_part, bwd_part) = match loss_kind {
@@ -2380,6 +2492,15 @@ impl DeviceParamStore {
             )
             .map_err(|e| (e, written))?,
         );
+        if let (Some(d), Some(ls)) = (dio, loss_shape) {
+            let flat = [d.rows, ls.last().copied().unwrap_or(0)];
+            scratch.outs[n_layers - 1]
+                .reshape_in_place(&flat)
+                .map_err(|e| (e, written))?;
+            if let Some(dp) = scratch.dpred.as_mut() {
+                dp.reshape_in_place(&flat).map_err(|e| (e, written))?;
+            }
+        }
 
         // 末尾活性化（#4373）: dPred（`[m, n_last]` 行優先）へ層の活性化の backward を 1 回掛ける。
         // 中間層と同じ部品・同じ `src`（最終層の forward 出力）で、`g` の格納だけが行優先。この段は
@@ -2536,7 +2657,7 @@ impl DeviceParamStore {
                     let g_view =
                         DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
                     let ids_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, x_shape).map_err(|e| (e, written))?;
                     let target = EmbeddingGradTarget {
                         offset: self.layout[e.w_slot].offset,
                         num_embeddings: e.num_embeddings,
@@ -2582,8 +2703,9 @@ impl DeviceParamStore {
                     })?;
                     let g_view =
                         DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
+                    let x_view_shape = if i == 0 { x_shape } else { src.shape() };
                     let x_view =
-                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                        DeviceBufferView::new(src, 0, x_view_shape).map_err(|e| (e, written))?;
                     let w = self.ln_param_view(ln.w_slot).map_err(|e| (e, written))?;
                     let dw_off = ln.w_slot.map(|s| self.layout[s].offset);
                     let db_off = ln.b_slot.map(|s| self.layout[s].offset);
@@ -2862,10 +2984,35 @@ pub fn upload_embedding_ids(
     num_embeddings: usize,
     batch: usize,
 ) -> Result<ResidentInput, crate::AutodiffError> {
+    upload_embedding_ids_checked(store, tape, ids, num_embeddings, &[batch])
+}
+
+/// [`upload_embedding_ids`] の系列版（イシュー #4491）。ids の shape は `[batch, seq]` と完全一致を要求する。
+/// 判定順・符号化・H2D 1 回・戻りのハンドルは [`upload_embedding_ids`] と同じ（本体を共有する）。系列の ids を
+/// 受けるのは、ノード列の内部入口（`train_step_device_chain_nodes_with_loss`）の先頭 Embedding だけ。
+pub fn upload_embedding_ids_seq(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    ids: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_embeddings: usize,
+    batch: usize,
+    seq: usize,
+) -> Result<ResidentInput, crate::AutodiffError> {
+    upload_embedding_ids_checked(store, tape, ids, num_embeddings, &[batch, seq])
+}
+
+/// 上 2 関数の共有本体。`expected` は ids に要求する shape。
+fn upload_embedding_ids_checked(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    ids: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_embeddings: usize,
+    expected: &[usize],
+) -> Result<ResidentInput, crate::AutodiffError> {
     use crate::AutodiffError;
     store.check_not_poisoned()?;
     store.check_device(tape)?;
-    fandhe_ai_tensor_core::require_same_shape(ids.shape(), &[batch])?;
+    fandhe_ai_tensor_core::require_same_shape(ids.shape(), expected)?;
     let values = crate::eval::dense_vec_i32(ids);
     for &v in &values {
         if v < 0 || (v as usize) >= num_embeddings {
@@ -2935,6 +3082,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
+    /// 部品が受けた shape の記録 1 件（部品名, 受けた view・buffer の shape 列）。
+    type ShapeLogEntry = (&'static str, Vec<Vec<usize>>);
+
     #[derive(Default)]
     struct Counters {
         forward: AtomicUsize,
@@ -2968,6 +3118,9 @@ mod tests {
         emb_into: AtomicUsize,
         /// Embedding backward が受けた `(g のレイアウト, 勾配の置き場)`。
         emb_bwd_log: Mutex<Vec<(DeviceMatrixLayout, EmbeddingGradTarget)>>,
+        /// 系列入力（#4491）で部品が受けた shape の記録 `(部品名, shape...)`。MSE は pred・target、Embedding は ids、
+        /// LayerNorm forward は src、dW は `(src, g)`。
+        shape_log: Mutex<Vec<ShapeLogEntry>>,
         /// Conv2d 部品（forward・dW〈db 込み〉・dX）の呼び出し回数（イシュー #4381）。
         conv_fwd: AtomicUsize,
         conv_dw: AtomicUsize,
@@ -3363,11 +3516,16 @@ mod tests {
         }
         fn mse_loss_device_tracked(
             &self,
-            _p: &DeviceBuffer<f32>,
-            _t: &DeviceBuffer<f32>,
+            p: &DeviceBuffer<f32>,
+            tg: &DeviceBuffer<f32>,
             _r: MseReduction,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("mse", vec![p.shape().to_vec(), tg.shape().to_vec()]));
             self.c.mse.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             Ok(buf(&[], 0.5))
@@ -3375,10 +3533,15 @@ mod tests {
         fn mse_loss_backward_device_tracked(
             &self,
             p: &DeviceBuffer<f32>,
-            _t: &DeviceBuffer<f32>,
+            tg: &DeviceBuffer<f32>,
             _s: f32,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("mse_bwd", vec![p.shape().to_vec(), tg.shape().to_vec()]));
             self.c.mse_bwd.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             Ok(buf(p.shape(), 1.0))
@@ -3428,15 +3591,20 @@ mod tests {
         }
         fn gemm_fp32_strict_into_device_tracked(
             &self,
-            _a: DeviceBufferView<'_>,
+            a: DeviceBufferView<'_>,
             _al: DeviceMatrixLayout,
-            _b: DeviceBufferView<'_>,
+            b: DeviceBufferView<'_>,
             _bl: DeviceMatrixLayout,
             _out: &mut DeviceBuffer<f32>,
             _off: usize,
             bias: Option<(usize, usize)>,
             t: &DispatchFailureCell,
         ) -> Result<bool, BackendError> {
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("dw", vec![a.shape().to_vec(), b.shape().to_vec()]));
             self.c.dw.fetch_add(1, Ordering::SeqCst);
             self.note(t);
             if self.fault == Fault::FirstDwUnsupported {
@@ -3539,6 +3707,11 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.ln_fwd.fetch_add(1, Ordering::SeqCst);
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("ln_fwd", vec![src.shape().to_vec()]));
             self.note(t);
             if self.fault == Fault::LnFwdUnsupported {
                 return Err(BackendError::Unsupported("mock ln fwd".into()));
@@ -3604,6 +3777,11 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.emb_fwd.fetch_add(1, Ordering::SeqCst);
+            self.c
+                .shape_log
+                .lock()
+                .unwrap()
+                .push(("emb_fwd", vec![ids.shape().to_vec()]));
             self.note(t);
             if self.fault == Fault::EmbFwdUnsupported {
                 return Err(BackendError::Unsupported("mock emb fwd".into()));
@@ -7737,6 +7915,232 @@ mod tests {
         assert_eq!(count(&c.emb_fwd), 1, "確保は初回だけ");
         assert_eq!(count(&c.emb_into), 2, "初回の能力確認 + 2 step 目の再利用");
         assert_eq!(store.step_count, 2);
+    }
+    // ---- イシュー #4491: 系列入力（ids `[B, L]`・先頭 LayerNorm の rank 3 入力）の行空間への平坦化 ----------
+
+    fn seq_ids(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        b: usize,
+        l: usize,
+    ) -> Result<ResidentInput, crate::AutodiffError> {
+        let v: Vec<i32> = (0..b * l).map(|i| (i % VOCAB) as i32).collect();
+        let ids = fandhe_ai_tensor_core::Tensor::new(v, &[b, l]).unwrap();
+        upload_embedding_ids_seq(store, tape, &ids, VOCAB, b, l)
+    }
+
+    /// Embedding → `lins`（y は `[B, L, n_last]`）の 1 step。
+    fn run_emb_seq(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y_shape: &[usize],
+        lins: &[(usize, Activation)],
+    ) -> Result<TrainStepLoss, BackendError> {
+        let y = store.upload_resident_input(tape, &t(y_shape)).unwrap();
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let mut nodes = vec![ResidentChainNode::Embedding {
+            weight: &leaves[0],
+            padding_idx: None,
+        }];
+        for (i, (_, act)) in lins.iter().enumerate() {
+            nodes.push(ResidentChainNode::Linear {
+                weight: &leaves[1 + 2 * i],
+                bias: Some(&leaves[2 + 2 * i]),
+                act: *act,
+            });
+        }
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, x, &y, &nodes, mode, true)
+    }
+
+    fn log_of(c: &Counters, name: &str) -> Vec<Vec<Vec<usize>>> {
+        c.shape_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    /// ids `[B, L]` は `[B*L]` の view で Embedding へ渡り、MSE は `y` の shape の `pred`・`target` を受け、
+    /// dPred 以降（dW）は行空間 `[B*L, n]` へ戻る。部品の呼び出し回数は rank 1 の ids と同じ。
+    #[test]
+    fn seq_ids_are_flattened_for_parts_and_mse_sees_the_y_shape() {
+        let (b, l) = (2, 2);
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let x = seq_ids(&tape, &store, b, l).unwrap();
+        run_emb_seq(&tape, &mut store, &x, &[b, l, D_OUT], &EMB_LINS).unwrap();
+        assert_eq!(log_of(&c, "emb_fwd"), vec![vec![vec![b * l]]]);
+        for name in ["mse", "mse_bwd"] {
+            assert_eq!(
+                log_of(&c, name),
+                vec![vec![vec![b, l, D_OUT], vec![b, l, D_OUT]]],
+                "{name}: pred と target は y の shape"
+            );
+        }
+        // 最後の dW（層 2）の g は行空間 `[B*L, n_last]` へ戻っている。
+        let dw = log_of(&c, "dw");
+        assert_eq!(dw[0][1], vec![b * l, D_OUT]);
+        assert_eq!(dw[0][0], vec![b * l, D_HID]);
+        // rank 1 の ids と同じ構成の呼び出し回数。
+        assert_eq!(
+            (
+                count(&c.emb_fwd),
+                count(&c.emb_bwd),
+                count(&c.forward),
+                count(&c.dw)
+            ),
+            (1, 1, 2, 2)
+        );
+        assert_eq!(count(&c.mse) + count(&c.mse_bwd), 2);
+        assert_eq!(count(&c.sgd), 1);
+    }
+
+    /// 同じ rows の別の `[B, L]`（`[2, 2]` → `[1, 4]`）では再利用が成功し poison しない。rows が違う
+    /// （`[2, 2]` → `[2, 3]`）ときは scratch を作り直す（確保版を再び呼ぶ）。
+    #[test]
+    fn seq_chain_reuses_buffers_when_rows_match_and_rebuilds_otherwise() {
+        let (tape, mut store, c) = setup_emb(Fault::None, true, &EMB_LINS);
+        let step = |store: &mut DeviceParamStore, b: usize, l: usize| {
+            let x = seq_ids(&tape, store, b, l).unwrap();
+            run_emb_seq(&tape, store, &x, &[b, l, D_OUT], &EMB_LINS).unwrap();
+        };
+        step(&mut store, 2, 2);
+        step(&mut store, 1, 4);
+        step(&mut store, 4, 1);
+        assert_eq!(count(&c.emb_fwd), 1, "rows が同じなら確保は初回だけ");
+        store.check_not_poisoned().unwrap();
+        step(&mut store, 2, 3);
+        assert_eq!(count(&c.emb_fwd), 2, "rows が変わると作り直す");
+        assert_eq!(store.step_count, 4);
+    }
+
+    /// 先頭 LayerNorm の x `[B, L, D]` は `[B*L, D]` の view で渡る。
+    #[test]
+    fn seq_first_layer_norm_gets_a_flattened_src_view() {
+        let (b, l) = (2, 3);
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps = [t(&[D_IN]), t(&[D_IN]), t(&[D_IN, D_OUT]), t(&[D_OUT])];
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let mut store = DeviceParamStore::new(&tape, &refs).unwrap();
+        let x = store
+            .upload_resident_input(&tape, &t(&[b, l, D_IN]))
+            .unwrap();
+        let y = store
+            .upload_resident_input(&tape, &t(&[b, l, D_OUT]))
+            .unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = vec![
+            ResidentChainNode::LayerNorm {
+                weight: Some(&leaves[0]),
+                bias: Some(&leaves[1]),
+                eps: 1e-5,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[2],
+                bias: Some(&leaves[3]),
+                act: Activation::None,
+            },
+        ];
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store
+            .train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true)
+            .unwrap();
+        assert_eq!(log_of(&c, "ln_fwd"), vec![vec![vec![b * l, D_IN]]]);
+        assert_eq!(
+            log_of(&c, "mse"),
+            vec![vec![vec![b, l, D_OUT], vec![b, l, D_OUT]]]
+        );
+    }
+
+    /// 拒否はどれも encode 前（部品の発行なし）で、poison せず `step_count` も進まない。
+    #[test]
+    fn seq_plan_rejects_invalid_inputs_before_any_encode() {
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let ok = seq_ids(&tape, &store, 2, 2).unwrap();
+        let untouched = |c: &Counters, store: &DeviceParamStore, what: &str| {
+            assert_eq!(
+                count(&c.emb_fwd) + count(&c.forward) + count(&c.mse),
+                0,
+                "{what}"
+            );
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0, "{what}");
+        };
+        // y の shape が `[B, L, n]` でない。
+        let r = run_emb_seq(&tape, &mut store, &ok, &[4, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))));
+        untouched(&c, &store, "flat y");
+        let r = run_emb_seq(&tape, &mut store, &ok, &[1, 4, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))));
+        untouched(&c, &store, "wrong y");
+        // 空の系列（B == 0）。
+        let empty = seq_ids(&tape, &store, 0, 3).unwrap();
+        let r = run_emb_seq(&tape, &mut store, &empty, &[0, 3, D_OUT], &EMB_LINS);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))));
+        untouched(&c, &store, "B == 0");
+        // 系列入力 × CE。
+        let tg = {
+            let host = fandhe_ai_tensor_core::Tensor::new(vec![0i32; 4], &[4]).unwrap();
+            upload_class_targets(&store, &tape, &host, D_OUT, 4).unwrap()
+        };
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = vec![
+            ResidentChainNode::Embedding {
+                weight: &leaves[0],
+                padding_idx: None,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[1],
+                bias: Some(&leaves[2]),
+                act: Activation::Relu,
+            },
+            ResidentChainNode::Linear {
+                weight: &leaves[3],
+                bias: Some(&leaves[4]),
+                act: Activation::None,
+            },
+        ];
+        let ce = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::CrossEntropy,
+            optimizer_entry: false,
+        };
+        let r = store.train_step_device_chain_nodes_once(&tape, &ok, &tg, &nodes, ce, true);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))));
+        drop(nodes);
+        drop(leaves);
+        untouched(&c, &store, "seq CE");
+    }
+
+    /// `upload_embedding_ids_seq` は形状・範囲を H2D より前に検査する。
+    #[test]
+    fn upload_embedding_ids_seq_validates_before_h2d() {
+        let (tape, store, _c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let ids = fandhe_ai_tensor_core::Tensor::new(vec![0, 1, 2, 3], &[2, 2]).unwrap();
+        assert!(upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 4, 1).is_err());
+        assert!(upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 2, 2).is_ok());
+        let bad = fandhe_ai_tensor_core::Tensor::new(vec![0, 1, 2, VOCAB as i32], &[2, 2]).unwrap();
+        assert!(upload_embedding_ids_seq(&store, &tape, &bad, VOCAB, 2, 2).is_err());
+        let x = upload_embedding_ids_seq(&store, &tape, &ids, VOCAB, 2, 2).unwrap();
+        assert_eq!(x.shape(), &[2, 2]);
+        assert_eq!(x.embedding_ids(), Some(VOCAB));
     }
     // ---- イシュー #4381: Conv2d の学習チェーン（記録型モックによる構造・失敗境界・静的検査）-----------------
     // 数値（dX・dW・db・更新後パラメータ）の bit 一致は backend-cpu の部品テストと facade の CPU テストが担う。

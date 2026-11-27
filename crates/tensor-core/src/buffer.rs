@@ -221,6 +221,35 @@ impl<T: Element> DeviceBuffer<T> {
         self.shape.iter().product()
     }
 
+    /// 要素数を変えずに shape のメタデータだけを付け替える（イシュー #4491）。
+    ///
+    /// 常駐学習チェーン（`autodiff::optim::device_store::train_chain`）が、系列入力 `[B, L, d]` を
+    /// 行空間 `[B*L, d]` へ平坦化して通す際、shape 完全一致を要求する部品（MSE の `pred`／`target`）へ
+    /// 所有バッファを渡す間だけ使う。データの移動・コピーはなく、handle・device・generation は不変
+    /// （行優先なので `[B, L, d]` と `[B*L, d]` は同じメモリ配置）。要素数（`checked_mul`）が現在の
+    /// 要素数と一致しないとき、または overflow したときは [`BackendError::InvalidArgument`] を返し、
+    /// `self` を変えない。
+    pub fn reshape_in_place(&mut self, shape: &[usize]) -> Result<(), BackendError> {
+        let new_numel = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                BackendError::InvalidArgument(format!(
+                    "DeviceBuffer::reshape_in_place: element count of shape {shape:?} overflows usize"
+                ))
+            })?;
+        if new_numel != self.numel() {
+            return Err(BackendError::InvalidArgument(format!(
+                "DeviceBuffer::reshape_in_place: shape {shape:?} has {new_numel} elements but the \
+                 buffer (shape {:?}) has {}",
+                self.shape,
+                self.numel()
+            )));
+        }
+        self.shape = shape.to_vec();
+        Ok(())
+    }
+
     /// 要素数が 0 か判定する（モジュール冒頭「空テンソルの契約」参照。
     /// `clippy::len_without_is_empty` 対応として `numel`/`is_empty` の
     /// ペアで公開する。`MetalBuffer::is_empty`（`backend-metal/src/buffer.rs`）
@@ -584,6 +613,49 @@ mod tests {
         fn as_any_mut(&mut self) -> &mut dyn Any {
             self
         }
+    }
+
+    fn mock_buf(shape: Vec<usize>, generation: u64) -> DeviceBuffer<f32> {
+        let n: usize = shape.iter().product();
+        let handle: Box<dyn BufferHandle> = Box::new(MockHandle {
+            drop_count: Rc::new(Cell::new(0)),
+            payload: vec![1.0; n],
+        });
+        DeviceBuffer::new_with_generation(Device::Cpu, shape, handle, generation)
+    }
+
+    #[test]
+    fn reshape_in_place_changes_only_the_shape_metadata() {
+        let mut buf = mock_buf(vec![2, 3, 4], 7);
+        buf.reshape_in_place(&[6, 4]).unwrap();
+        assert_eq!(buf.shape(), &[6, 4]);
+        assert_eq!(buf.numel(), 24);
+        assert_eq!(buf.generation(), 7);
+        assert_eq!(buf.device(), Device::Cpu);
+        let h = buf.downcast_handle::<MockHandle>().unwrap();
+        assert_eq!(h.payload.len(), 24);
+        // 戻す方向と rank 0 / [1] の往復。
+        buf.reshape_in_place(&[2, 3, 4]).unwrap();
+        assert_eq!(buf.shape(), &[2, 3, 4]);
+        let mut scalar = mock_buf(vec![], 0);
+        scalar.reshape_in_place(&[1]).unwrap();
+        assert_eq!(scalar.shape(), &[1]);
+        scalar.reshape_in_place(&[]).unwrap();
+        assert_eq!(scalar.shape(), &[] as &[usize]);
+    }
+
+    #[test]
+    fn reshape_in_place_rejects_numel_mismatch_and_overflow_without_changing_self() {
+        let mut buf = mock_buf(vec![2, 3], 0);
+        assert!(matches!(
+            buf.reshape_in_place(&[7]),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            buf.reshape_in_place(&[usize::MAX, 2]),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert_eq!(buf.shape(), &[2, 3]);
     }
 
     #[test]

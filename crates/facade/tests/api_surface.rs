@@ -53327,19 +53327,22 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     // イシュー #4387: ノード列（LayerNorm を含む）版の内部入口 `train_step_device_chain_nodes_with_loss` と
     // ノード型 `ResidentChainNode` も同じ扱い（宣言は train_chain.rs に 1 件・facade は再公開しない）。
     // イシュー #4388: 先頭 Embedding ノード用の ids アップロード `upload_embedding_ids` も同じ扱い。
-    const NAMES: [&str; 5] = [
+    // イシュー #4491: 系列（`[batch, seq]`）の ids アップロード `upload_embedding_ids_seq` も同じ扱い。
+    const NAMES: [&str; 6] = [
         "train_step_device_chain_with_loss",
         "train_step_device_chain_nodes_with_loss",
         "upload_class_targets",
         "upload_embedding_ids",
+        "upload_embedding_ids_seq",
         "validate_train_step_device_chain_with_loss",
     ];
-    const MENTIONS: [&str; 8] = [
+    const MENTIONS: [&str; 9] = [
         "resident_train_chain",
         "train_step_device_chain_with_loss",
         "train_step_device_chain_nodes_with_loss",
         "upload_class_targets",
         "upload_embedding_ids",
+        "upload_embedding_ids_seq",
         "ResidentChainLoss",
         "ResidentChainNode",
         "validate_train_step_device_chain_with_loss",
@@ -53431,6 +53434,10 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     assert!(!hits("pub use a::resident_train_chain::upload_embedding_ids;").is_empty());
     assert!(hits("fn f() { upload_embedding_ids(); }").is_empty());
     assert!(hits("use a::resident_train_chain::upload_embedding_ids;").is_empty());
+    // #4491: 系列版の再公開も検出し、内部呼び出し・非公開 use は許容する。
+    assert!(!hits("pub use a::resident_train_chain::upload_embedding_ids_seq;").is_empty());
+    assert!(hits("fn f() { upload_embedding_ids_seq(); }").is_empty());
+    assert!(hits("use a::resident_train_chain::upload_embedding_ids_seq;").is_empty());
     assert!(hits("fn f() { train_step_device_chain_nodes_with_loss(); }").is_empty());
     // 親モジュール経由のうち、検出対象と定めた構文（`reexports_autodiff_optim_parent` の契約）だけを
     // 検出する。`nn::optim` は別モジュールで対象外。
