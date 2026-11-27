@@ -59,12 +59,14 @@ pub mod resident_param_groups {
 ///   イシュー #4378。実行時の fit は呼ばない観測専用の入口）
 pub mod resident_train_chain {
     pub use super::device_store::{
-        ResidentChainLoss, ResidentChainNode, ResidentChainOptimizer, chain_sgd_uses_velocity,
-        check_chain_static_layout, evaluate_device_chain_loss, evaluate_device_chain_loss_observed,
-        export_adam_state, import_adam_state, read_train_chain_grads, snapshot_params_to_host,
-        sync_params_and_optimizer_state_to_host, train_step_device_chain_nodes_with_loss,
-        train_step_device_chain_with_loss, train_step_device_chain_with_optimizer,
-        upload_class_targets, validate_train_step_device_chain_with_loss,
+        ResidentChainLayer, ResidentChainLoss, ResidentChainNode, ResidentChainOptimizer,
+        ResidentEvalWant, chain_sgd_uses_velocity, check_chain_static_layout,
+        evaluate_device_chain_layers, evaluate_device_chain_loss,
+        evaluate_device_chain_loss_observed, export_adam_state, import_adam_state,
+        read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
+        train_step_device_chain_nodes_with_loss, train_step_device_chain_with_loss,
+        train_step_device_chain_with_optimizer, upload_class_targets,
+        validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }

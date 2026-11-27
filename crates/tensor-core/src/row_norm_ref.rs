@@ -13,6 +13,8 @@
 //! 関数本体は移設前と逐語で同一（数値は不変）。縮約は `.claude/rules/coding-rust.md` の f64 契約に従い、
 //! 行内の符号付き総和は butterfly 順の `warp_reduce_f64`（GPU の warp／simdgroup 縮約と同一順序）で求める。
 
+use crate::error::ShapeError;
+
 /// LayerNorm（`(x − mean(x)) · rsqrt(var(x) + eps) · w + b`。分散は
 /// biased ÷N）の行内統計（`mean`・`rstd`）を `f64` で計算する
 /// （イシュー #1596）。`Var::layer_norm` のホスト参照実装
@@ -44,6 +46,11 @@
 /// 早期丸めが出力を大きく歪める）。呼び出し元は `x̂` を書き出す
 /// 直前の 1 回だけ `f32` へ downcast する。
 pub fn row_ln_stats(x_row: &[f32], eps: f32, hidden: usize) -> (f64, f64) {
+    // 公開入口の防御（panic 禁止）: 行長が `hidden` に満たなければ範囲外参照せず `NaN` を返す
+    // （内部の呼び出し元は常に `hidden` 要素の行を渡す）。
+    if x_row.len() < hidden {
+        return (f64::NAN, f64::NAN);
+    }
     let n = hidden as f64;
     let sum = warp_reduce_f64(hidden, |idx, acc| acc + x_row[idx] as f64);
     let mean = sum / n;
@@ -95,6 +102,9 @@ pub fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> 
     lanes[0]
 }
 
+/// [`layer_norm_vjp_rows`] の戻り値 `(dx, dw, db)`。
+pub type LayerNormVjp = (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>);
+
 /// `Op::LayerNorm` の VJP 本体（イシュー #1596）:
 /// `x̂ = (x−μ)·r`・`dx̂ = dy·w`・`dx = r·(dx̂ − mean(dx̂) − x̂·mean(dx̂·x̂))`・
 /// `dw = Σ_rows dy·x̂`・`db = Σ_rows dy`。`rmsnorm_vjp_rows` と同じ
@@ -102,6 +112,9 @@ pub fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> 
 /// してから `f64` 蓄積・`dw`／`db` の行方向蓄積も同型）。`has_bias` は
 /// forward で `bias` が `Some` だったか（`weight` の有無とは独立）を
 /// 表し、`db` を計算するかどうかを決める。
+///
+/// `rows * hidden` のオーバーフロー、`x`・`dy` の長さ不一致、`w` の長さ ≠ `hidden` は
+/// 確保・添字アクセスの前に `ShapeError` で返す（panic しない）。
 pub fn layer_norm_vjp_rows(
     x: &[f32],
     w: Option<&[f32]>,
@@ -110,7 +123,31 @@ pub fn layer_norm_vjp_rows(
     rows: usize,
     hidden: usize,
     dy: &[f32],
-) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
+) -> Result<LayerNormVjp, ShapeError> {
+    // 公開入口の防御（panic 禁止）: 確保・添字アクセスの前に長さを検証し、不一致は型付きエラーで返す。
+    let expected = rows
+        .checked_mul(hidden)
+        .ok_or(ShapeError::ElementCountOverflow)?;
+    if x.len() != expected {
+        return Err(ShapeError::ElementCountMismatch {
+            expected,
+            actual: x.len(),
+        });
+    }
+    if dy.len() != expected {
+        return Err(ShapeError::ElementCountMismatch {
+            expected,
+            actual: dy.len(),
+        });
+    }
+    if let Some(w) = w
+        && w.len() != hidden
+    {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: hidden,
+            actual: w.len(),
+        });
+    }
     let mut dx = vec![0.0f32; x.len()];
     let mut dw_acc: Option<Vec<f64>> = w.map(|_| vec![0.0f64; hidden]);
     let mut db_acc: Option<Vec<f64>> = if has_bias {
@@ -121,7 +158,7 @@ pub fn layer_norm_vjp_rows(
     if rows == 0 || hidden == 0 {
         let dw = dw_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
         let db = db_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-        return (dx, dw, db);
+        return Ok((dx, dw, db));
     }
     let n = hidden as f64;
     for r in 0..rows {
@@ -178,5 +215,25 @@ pub fn layer_norm_vjp_rows(
     }
     let dw = dw_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
     let db = db_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-    (dx, dw, db)
+    Ok((dx, dw, db))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 公開入口は長さ不一致・オーバーフローを panic でなく型付きエラーで返す（#4387 レビュー指摘）。
+    #[test]
+    fn layer_norm_vjp_rows_rejects_bad_lengths_without_panic() {
+        let r = layer_norm_vjp_rows(&[], None, false, 1e-5, 1, 1, &[]);
+        assert!(matches!(r, Err(ShapeError::ElementCountMismatch { .. })));
+        let r = layer_norm_vjp_rows(&[0.0], None, false, 1e-5, 1, 1, &[]);
+        assert!(r.is_err());
+        let r = layer_norm_vjp_rows(&[0.0], Some(&[1.0, 2.0]), false, 1e-5, 1, 1, &[0.0]);
+        assert!(r.is_err());
+        let r = layer_norm_vjp_rows(&[], None, false, 1e-5, usize::MAX, 2, &[]);
+        assert_eq!(r.unwrap_err(), ShapeError::ElementCountOverflow);
+        assert!(layer_norm_vjp_rows(&[0.0, 1.0], None, false, 1e-5, 1, 2, &[1.0, 1.0]).is_ok());
+        assert!(row_ln_stats(&[], 1e-5, 1).0.is_nan());
+    }
 }

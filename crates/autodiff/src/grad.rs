@@ -1952,7 +1952,7 @@ pub(crate) fn vjp(
                         rows,
                         hidden,
                         &dy_slice,
-                    )
+                    )?
                 }
                 Err(other) => return Err(AutodiffError::Backend(other)),
             };
@@ -13072,7 +13072,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
 
         let x_slice = dense_vec(&x);
         let s_slice = dense_vec(&s);
-        let (da, dw, db) = layer_norm_vjp_rows(&x_slice, None, false, eps, rows, hidden, &s_slice);
+        let (da, dw, db) =
+            layer_norm_vjp_rows(&x_slice, None, false, eps, rows, hidden, &s_slice).unwrap();
         assert!(dw.is_none());
         assert!(db.is_none());
         let da = build_tensor(da, &[2, 3]);
@@ -13096,7 +13097,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
         let w_slice = dense_vec(&w);
         let s_slice = dense_vec(&s);
         let (da, dw, db) =
-            layer_norm_vjp_rows(&x_slice, Some(&w_slice), true, eps, rows, hidden, &s_slice);
+            layer_norm_vjp_rows(&x_slice, Some(&w_slice), true, eps, rows, hidden, &s_slice)
+                .unwrap();
         let da = build_tensor(da, &[2, 3]);
         let dw = build_tensor(dw.expect("weight present"), &[3]);
         let db = build_tensor(db.expect("bias present"), &[3]);
@@ -13154,7 +13156,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
         dy[1] = 1.0;
         dy[2] = -1e20;
 
-        let (dx, dw, db) = layer_norm_vjp_rows(&x, None, false, eps, 1, hidden, &dy);
+        let (dx, dw, db) = layer_norm_vjp_rows(&x, None, false, eps, 1, hidden, &dy).unwrap();
         assert!(dw.is_none());
         assert!(db.is_none());
 
@@ -13505,7 +13507,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
         let expected = {
             let x_slice = dense_vec(&x);
             let dy_slice = dense_vec(&g);
-            let (dx, _dw, _db) = layer_norm_vjp_rows(&x_slice, None, false, eps, 1, 4, &dy_slice);
+            let (dx, _dw, _db) =
+                layer_norm_vjp_rows(&x_slice, None, false, eps, 1, 4, &dy_slice).unwrap();
             dx
         };
         assert_eq!(dense_vec(&grads[0].1), expected);

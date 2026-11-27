@@ -119,11 +119,13 @@
 // できる——Rust の可視性は「定義モジュールとその子孫モジュール」単位の
 // ため（`amp.rs` モジュール冒頭コメント参照）。
 mod amp;
+mod conv_eval;
 mod distributed;
 mod param_groups;
 mod train_chain;
 mod train_chain_optim;
 
+pub use conv_eval::{ResidentChainLayer, ResidentEvalWant, evaluate_device_chain_layers};
 pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
     ResidentChainOptimizer, evaluate_device_chain_loss, evaluate_device_chain_loss_observed,

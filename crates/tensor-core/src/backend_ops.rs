@@ -4400,6 +4400,42 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーン向けの Conv2d forward（イシュー #4380。決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [N, Cin, H, W]`・
+    /// `weight [Cout, Cin/groups, kH, kW]`・`bias [Cout]`（任意）から
+    /// `act(conv2d(input, weight) + bias)`（出力 `[N, Cout, Hout, Wout]`）を、ホストへ
+    /// 実体化せずデバイスバッファのまま返す。`autodiff::DeviceParamStore` の常駐チェーン
+    /// forward（`ResidentChainLayer::Conv2d`）から呼ばれる。
+    ///
+    /// # 契約
+    /// - 数値は同じバックエンドの Tape 経路 `conv2d_with_fallback` の合成（im2col →
+    ///   `gemm_batched`〈`w_mat [G, Cout_g, K_g]` × `col [N, G, K_g, P]`〉→ `[1, Cout, 1, 1]` へ
+    ///   reshape した bias の f32 加算 1 回 →（`Relu` のとき）`relu`）と bit 一致することを目標とする。
+    /// - `act` は [`Activation::None`]・[`Activation::Relu`] のみ。それ以外は計算・書き込みの前に
+    ///   [`BackendError::Unsupported`] を返す。
+    /// - 実装は `input`・`weight`・`bias`・`params` の形状を `im2col_out_shape`・`conv2d_out_shape`
+    ///   で検査し直し、不一致は型付きエラーで返す（fail-closed。REQ-8）。`weight` の kH・kW は
+    ///   `params.kernel_size()` と一致しなければならない。
+    /// - col（im2col の結果）は返さない。backward（#4381）は dW 用の col を自前で作り直す。
+    ///
+    /// # デフォルト実装
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
+    /// CPU のみがオーバーライドする。CUDA・Metal・ROCm は未実装で、呼び出し元は書き込み前に
+    /// `Unsupported` で止まる）。
+    fn conv2d_forward_device_tracked(
+        &self,
+        _input: &DeviceBuffer<f32>,
+        _weight: DeviceBufferView<'_>,
+        _bias: Option<DeviceBufferView<'_>>,
+        _params: &Conv2dParams,
+        _act: Activation,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "conv2d_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// [`Self::mse_loss_device_tracked`] と同じ計算を、**呼び出し元が持つ既存のスカラー出力
     /// `out`（shape `[]`・numel 1）へ書き込む**版（イシュー #3252。学習チェーンの loss
     /// 確保を step 間で再利用して区間内の確保を 0 にする内部 trait の非破壊拡張。公開 API ではない。
@@ -7074,6 +7110,22 @@ mod tests {
         let result = ops.linear_forward_device(&a, w_view, None, Activation::None);
 
         assert!(matches!(result, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::conv2d_forward_device_tracked`] の既定実装が
+    /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4380）。
+    #[test]
+    fn conv2d_forward_device_default_is_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let a = empty_device_buffer(Device::Cpu);
+        let w_buf = empty_device_buffer(Device::Cpu);
+        let w_view = DeviceBufferView::new(&w_buf, 0, &[1]).unwrap();
+        let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
+        let token = DispatchFailureCell::new();
+
+        let r =
+            ops.conv2d_forward_device_tracked(&a, w_view, None, &params, Activation::None, &token);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))));
     }
 
     /// [`BackendOps::relu_backward_mask_device`] の既定実装が fail-safe
