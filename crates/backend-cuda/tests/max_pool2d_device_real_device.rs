@@ -248,7 +248,9 @@ fn interleaved_shapes_reuse_workspace_and_match_tape_bits() {
     ]
     .into_iter()
     .collect();
-    let mut pending = Vec::new();
+    // 先に全ケースの Tape 参照結果と入力バッファを用意する（tape_run は同じ ordinal で
+    // ホスト同期するため、常駐呼び出しの間に挟むと「同期前に積む」状況が崩れる）。
+    let mut prepared = Vec::new();
     for (step, &ci) in order.iter().enumerate() {
         let c = &CASES[ci];
         let xn: usize = c.x_shape().iter().product();
@@ -256,19 +258,24 @@ fn interleaved_shapes_reuse_workspace_and_match_tape_bits() {
         let x = fill(400 + step as u64, xn);
         let g = fill(500 + step as u64, gn);
         let (ty, tdx) = tape_run(c, &x, &g);
-        let p = c.params();
         let xd = dev(&o, &x, &c.x_shape());
         let gd = dev(&o, &g, &c.g_shape());
+        prepared.push((c, xd, gd, ty, tdx, step));
+    }
+    // 読み戻しを挟まず常駐呼び出しだけを積む。
+    let mut pending = Vec::new();
+    for (c, xd, gd, ty, tdx, step) in prepared {
+        let p = c.params();
         let y = o
             .max_pool2d_forward_device_tracked(&xd, &p, &token)
             .unwrap();
         let dx = o
             .max_pool2d_backward_device_tracked(view(&xd), view(&gd), &p, &token)
             .unwrap();
-        pending.push((y, dx, ty, tdx, step));
+        pending.push((y, dx, xd, gd, ty, tdx, step));
     }
     // 同期前に積んだ全結果を最後にまとめて読む。
-    for (y, dx, ty, tdx, step) in pending {
+    for (y, dx, _xd, _gd, ty, tdx, step) in pending {
         assert_bits(&read(&o, &y), &ty, &format!("step {step} forward"));
         assert_bits(&read(&o, &dx), &tdx, &format!("step {step} dX"));
     }

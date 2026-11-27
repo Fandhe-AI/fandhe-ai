@@ -8087,7 +8087,7 @@ impl BackendOps for CudaBackendOps {
 
     /// `BackendOps::max_pool2d_forward_device_tracked` の CUDA 実装（イシュー #4504）。
     /// 常駐チェーンの MaxPool2d forward を、デバイスバッファのまま起動だけ積んで返す
-    /// （H2D・D2H・同期なし。本体は [`Self::max_pool2d_device_core`]）。
+    /// （H2D・D2H・同期なし。本体は `Self::max_pool2d_device_core`）。
     fn max_pool2d_forward_device_tracked(
         &self,
         input: &DeviceBuffer<f32>,
@@ -8100,7 +8100,7 @@ impl BackendOps for CudaBackendOps {
 
     /// `BackendOps::max_pool2d_backward_device_tracked` の CUDA 実装（イシュー #4504）。
     /// 勝者の索引は `input` から再計算し、ゼロ領域へ `g` を scatter-add する
-    /// （本体は [`Self::max_pool2d_device_core`]）。
+    /// （本体は `Self::max_pool2d_device_core`）。
     fn max_pool2d_backward_device_tracked(
         &self,
         input: DeviceBufferView<'_>,
