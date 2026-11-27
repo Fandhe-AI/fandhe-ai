@@ -229,6 +229,11 @@ mod train_step_chain_maxpool_tests_4384;
 #[cfg(test)]
 mod train_step_chain_flatten_tests_4385;
 
+// イシュー #4489: 常駐チェーンの Conv2d 列（Flatten→Linear で終わる列）の CrossEntropy を同一デバイスの Tape 参照と
+// bit 比較する（CPU）。rank 4 の最終出力・目標ハンドルの不整合は演算発行前に拒否する。
+#[cfg(test)]
+mod train_step_chain_conv_ce_tests_4489;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]

@@ -87,7 +87,7 @@ impl DeviceParamStore {
     ) -> Result<Vec<MhaPlan>, BackendError> {
         if mode.loss_kind != ChainLoss::Mse {
             return Err(invalid(
-                "a MultiheadAttention chain supports only MSE (CrossEntropy needs rank-2 logits)"
+                "a MultiheadAttention chain supports only MSE (CrossEntropy needs rank-2 logits; the token-wise CE semantics is pending an owner decision, #4489)"
                     .to_string(),
             ));
         }
