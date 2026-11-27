@@ -34,13 +34,16 @@
 
 use std::ptr::NonNull;
 
+use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
+use crate::encoder_args::{set_buffer_arg, set_u32_args};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
+use crate::max_pool_device_model::MaxPoolBackwardPlan;
 use crate::pipeline::{self, MtlPipeline};
 use crate::pooling_model::{self, PoolDims, PoolingPrepareError};
 
@@ -51,6 +54,10 @@ const POOLING_MSL_SRC: &str = include_str!("shaders/pooling.metal");
 /// IM2COL_THREADGROUP_WIDTH` と同じ値・同じ判断根拠。grid-stride 不要
 /// の単純 1 スレッド = 1 出力位置カーネル）。
 const POOLING_THREADGROUP_WIDTH: usize = 256;
+
+/// `shaders/pooling_backward.metal` のソース（常駐チェーンの MaxPool2d backward 用の単一カーネル。
+/// `pooling.metal` と別ファイル・別パイプライン型にする理由はファイル冒頭コメント参照。イシュー #4515）。
+const POOLING_BACKWARD_MSL_SRC: &str = include_str!("shaders/pooling_backward.metal");
 
 /// [`PoolDims`] のバイト数を検証する場所を 1 箇所に集約するための
 /// `size_of` 定数（`im2col.rs::IM2COL_DIMS_SIZE` と同型）。
@@ -156,6 +163,62 @@ impl MetalPooling {
         })?;
 
         Ok((out_buf.read_to_vec(), idx_buf.read_to_vec_i32()))
+    }
+
+    /// 常駐チェーンの MaxPool2d forward を**待たずに積む**（`ops.rs::max_pool2d_forward_device_impl` から
+    /// のみ呼ばれる。イシュー #4515・承認記録 §12 の MT-6・§15）。既存の `max_pool2d_f32` と
+    /// [`encode_max_pool2d_dispatch`] をそのまま使い、新規 `unsafe` はない。
+    ///
+    /// - 索引: トレイト契約が値だけを返すため、`max_pool2d_f32` が必ず書く索引は捨て値の scratch
+    ///   （`MetalIndexBuffer`）へ向ける。backward は入力から勝者を再計算する
+    /// - 生存前提（L1）: `x`・`out`・索引 scratch の 3 つすべてを `ctx.encode` の `resources` へ渡し、
+    ///   GPU 完了（`synchronize`）まで `Batch::in_flight` が retain する。scratch を関数スコープで
+    ///   drop しても GPU 完了前に解放されない
+    /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 境界: `dims.numel_out == 0` は何も積まず `Ok`。`dims` の導出元
+    ///   （`max_pool_device_model::plan_max_pool2d_forward_device`）に加え、`x`・`out` の長さもここで
+    ///   独立に検査する（多層防御。カーネル側の `gid >= numel_out` ガードは維持）
+    pub(crate) fn encode_max_pool2d_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        x: &MetalBuffer,
+        out: &MetalBuffer,
+        dims: &PoolDims,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let numel_in = (dims.n as usize)
+            .checked_mul(dims.c as usize)
+            .and_then(|v| v.checked_mul(dims.plane_in as usize))
+            .ok_or(MetalError::DimProductOverflow)?;
+        if x.len() != numel_in {
+            return Err(MetalError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d(resident): x.len()={} does not match in numel={numel_in}",
+                    x.len()
+                ),
+            });
+        }
+        let numel_out = dims.numel_out as usize;
+        if out.len() < numel_out {
+            return Err(MetalError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d(resident): out.len()={} is smaller than out numel={numel_out}",
+                    out.len()
+                ),
+            });
+        }
+        if numel_out == 0 {
+            return Ok(());
+        }
+        let idx = MetalIndexBuffer::new_zeroed_i32(ctx, numel_out)?;
+        ctx.encode(
+            "max_pool2d_resident",
+            &[x.raw(), out.raw(), idx.raw()],
+            Some(token),
+            |encoder| {
+                encode_max_pool2d_dispatch(encoder, &self.max_pool2d_f32, x, out, &idx, dims);
+            },
+        )
     }
 
     /// AvgPool2d（`in_shape: [N, C, H, W]`）を実行する。
@@ -267,8 +330,11 @@ fn encode_max_pool2d_dispatch(
 
     // SAFETY: FFI 境界 1/2（`im2col.rs::encode_im2col_dispatch` と同じ
     // 契約）。`setBuffer_offset_atIndex` は生存中の `MTLBuffer` への
-    // 参照を保持するのみで即座に読み書きしない。各バッファは呼び出し
-    // 元 `ctx.dispatch_sync` が完了するまで生存する。
+    // 参照を保持するのみで即座に読み書きしない。各バッファは、呼び出し
+    // 元 `ctx.dispatch_sync` が完了するまで、または呼び出し元 `ctx.encode`
+    // の `resources` による retain（GPU 完了まで `Batch::in_flight` が保持。
+    // `encode_max_pool2d_resident_tracked`・監査記録 §12 の MT-6）によって
+    // 生存する。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(x_buf.raw()), 0, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), 0, 1);
@@ -341,6 +407,98 @@ fn encode_adaptive_avg_pool2d_dispatch(
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
 
+/// 常駐チェーンの MaxPool2d backward カーネル（`shaders/pooling_backward.metal::
+/// max_pool2d_backward_f32`）のコンパイル済みパイプライン（イシュー #4515・承認記録 §12 の MT-7）。
+///
+/// [`MetalPooling`] と別の型・別のライブラリにする理由は MSL 冒頭コメント参照（このカーネルが
+/// コンパイル不能でも既存 3 カーネルを巻き込まない）。`context_cache::cached_pooling_backward` が
+/// プロセス内でキャッシュし、`ops.rs::max_pool2d_backward_device_impl` からのみ呼ばれる。
+pub struct MetalPoolingBackward {
+    max_pool2d_backward_f32: objc2::rc::Retained<MtlPipeline>,
+}
+
+impl MetalPoolingBackward {
+    /// `ctx` のデバイス上で backward カーネルを実行時コンパイルする（[`MetalPooling::new`] と同一手順）。
+    pub fn new(ctx: &MetalContext) -> Result<Self, MetalError> {
+        let src = objc2_foundation::NSString::from_str(POOLING_BACKWARD_MSL_SRC);
+        let options = pipeline::compile_options();
+        let library = ctx
+            .device()
+            .newLibraryWithSource_options_error(&src, Some(&options))
+            .map_err(|err| MetalError::LibraryCompilation {
+                message: err.localizedDescription().to_string(),
+            })?;
+        let max_pool2d_backward_f32 =
+            pipeline::make_pipeline(ctx.device(), &library, "max_pool2d_backward_f32")?;
+        Ok(Self {
+            max_pool2d_backward_f32,
+        })
+    }
+
+    /// backward を**待たずに積む**。`x`・`g` は view の裏のバッファ全体（起点・終端は `plan` が持つ）、
+    /// `dx` は `plan.in_numel` 以上の長さの出力（全要素をカーネルが書く）。
+    ///
+    /// - 生存前提（L1）: `x`・`g`・`dx` を `ctx.encode` の `resources` へ渡す
+    /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 境界: `plan.in_numel == 0` は何も積まない。`x`・`g`・`dx` の長さと view 終端の整合を
+    ///   ここでも独立に検査する（多層防御。カーネル側の `gid >= numel_in` と view 終端検査は維持）
+    /// - スカラーは `set_u32_args`（MT-2）で `[[buffer(3)]]` から順に渡し、バッファは `set_buffer_arg`（MT-1）
+    ///   で渡す。このメソッドに `unsafe` はない
+    pub(crate) fn encode_max_pool2d_backward_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        x: &MetalBuffer,
+        g: &MetalBuffer,
+        dx: &MetalBuffer,
+        plan: &MaxPoolBackwardPlan,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        if plan.in_numel == 0 || plan.out_numel == 0 {
+            return Ok(());
+        }
+        if (plan.x_end as usize) > x.len() || (plan.g_end as usize) > g.len() {
+            return Err(MetalError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d_backward(resident): view end (x={}, g={}) exceeds buffer length (x={}, g={})",
+                    plan.x_end,
+                    plan.g_end,
+                    x.len(),
+                    g.len()
+                ),
+            });
+        }
+        if dx.len() < plan.in_numel {
+            return Err(MetalError::InvalidPoolingShape {
+                detail: format!(
+                    "max_pool2d_backward(resident): dx.len()={} is smaller than in numel={}",
+                    dx.len(),
+                    plan.in_numel
+                ),
+            });
+        }
+        let numel_in = u32::try_from(plan.in_numel).map_err(|_| MetalError::DimProductOverflow)?;
+        let d = &plan.dims;
+        let scalars: [u32; 17] = [
+            numel_in, d.h_in, d.w_in, d.h_out, d.w_out, d.kh, d.kw, d.sh, d.sw, d.ph, d.pw, d.dh,
+            d.dw, plan.x_off, plan.x_end, plan.g_off, plan.g_end,
+        ];
+        ctx.encode(
+            "max_pool2d_backward_resident",
+            &[x.raw(), g.raw(), dx.raw()],
+            Some(token),
+            |encoder| {
+                encoder.setComputePipelineState(&self.max_pool2d_backward_f32);
+                set_buffer_arg(encoder, x.raw(), 0);
+                set_buffer_arg(encoder, g.raw(), 1);
+                set_buffer_arg(encoder, dx.raw(), 2);
+                set_u32_args(encoder, &scalars, 3);
+                let (threadgroups, threads_per_tg) = pooling_dispatch_sizes(numel_in);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +508,10 @@ mod tests {
         assert!(POOLING_MSL_SRC.contains("kernel void max_pool2d_f32("));
         assert!(POOLING_MSL_SRC.contains("kernel void avg_pool2d_f32("));
         assert!(POOLING_MSL_SRC.contains("kernel void adaptive_avg_pool2d_f32("));
+    }
+
+    #[test]
+    fn pooling_backward_msl_source_declares_kernel() {
+        assert!(POOLING_BACKWARD_MSL_SRC.contains("kernel void max_pool2d_backward_f32("));
     }
 }

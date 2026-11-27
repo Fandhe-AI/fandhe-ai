@@ -4557,7 +4557,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU と CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）がオーバーライドする。Metal・ROCm は未実装）。
+    /// CPU・CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）・Metal（#4515。コマンドバッファへ積むだけで同期せず、索引は捨て値の scratch へ向ける）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4577,7 +4577,7 @@ pub trait BackendOps {
     /// - 数値は Tape の `Op::MaxPool2d` VJP（`[N·C, H·W]` へ reshape した上での `scatter` Add。
     ///   窓が重なるときは f64 で index 順に加算し最後に 1 回 `f32` へ丸める）と bit 一致することを目標とする。
     /// - `g` の shape が `pool2d_out_shape(input, params)` と一致することを書き込み前に検査する。
-    /// - 既定は [`BackendError::Unsupported`]（CPU と CUDA（#4504）がオーバーライドする。Metal・ROCm は未実装）。
+    /// - 既定は [`BackendError::Unsupported`]（CPU・CUDA（#4504）・Metal（#4515。勝者を再計算して soft-f64 で index 順に加算する gather 型の専用カーネル）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_backward_device_tracked(
         &self,
         _input: DeviceBufferView<'_>,

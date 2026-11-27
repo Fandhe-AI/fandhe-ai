@@ -599,6 +599,9 @@ pub mod im2col_model;
 // #4513）。`im2col_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
 // 呼び出し元は macOS 限定の `ops.rs`。
 pub mod conv_forward_model;
+// 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
+// #4515）。`conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
+pub mod max_pool_device_model;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは

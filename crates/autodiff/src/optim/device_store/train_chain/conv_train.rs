@@ -11,7 +11,7 @@
 //! `max_pool2d_backward_device_tracked`（#4384。勝者の索引は持たず backward が入力から再計算する）。
 //! Flatten 後の Linear は dense チェーンと同じ `linear_forward_device_tracked`・
 //! `gemm_fp32_strict_into_device_tracked` と、行優先の d_input を作る `gemm_resident_lhs_device_tracked`
-//! （#4385。下記）を使う。いずれも CPU が実装し、CUDA は MaxPool2d の 2 部品だけ実装済み（#4504）。それ以外の CUDA 部品と Metal・ROCm は既定の `Unsupported`（Metal は Conv2d forward のみ実装済み。#4513・実機 bit 比較は未検証）。
+//! （#4385。下記）を使う。いずれも CPU が実装し、CUDA は MaxPool2d の 2 部品だけ実装済み（#4504）。Metal は Conv2d forward（#4513）と MaxPool2d の 2 部品（#4515）が実装済み（実機 bit 比較は未検証）。それ以外の CUDA・Metal 部品と ROCm は既定の `Unsupported`。
 //!
 //! # 範囲（これ以外は書き込み・デバイス演算の前に型付きエラー）
 //! - 層列は「Conv2d・MaxPool2d の並び」＋「Flatten 1 回＋Linear の並び（任意）」だけ。Flatten なしの

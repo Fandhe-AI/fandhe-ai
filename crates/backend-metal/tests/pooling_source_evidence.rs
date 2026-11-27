@@ -222,3 +222,100 @@ fn pool_f64_from_uint_is_defined_and_used_for_divisor_conversion() {
          pool_f64_from_uint 経由で soft-f64 除算に渡す必要があります"
     );
 }
+// ---- 常駐チェーンの MaxPool2d backward（イシュー #4515・`pooling_backward.metal`）----
+
+/// `crates/backend-metal/src/shaders/pooling_backward.metal` のソース全文。
+const POOLING_BACKWARD_METAL_SOURCE: &str = include_str!("../src/shaders/pooling_backward.metal");
+
+/// backward カーネルが `gid >= numel_in` の手動境界検査を持ち、grid-stride・barrier・simd 演算を
+/// 使わず、添字を `ulong`、`x`／`g` の読み取りを view 終端で検査することを固定する（REQ-8。
+/// 各スレッドは `dx[gid]` だけを書くので書き込みは競合しない）。
+#[test]
+fn backward_kernel_keeps_manual_bounds_checks() {
+    assert!(
+        POOLING_BACKWARD_METAL_SOURCE.contains("if (gid >= numel_in) {\n        return;\n    }"),
+        "backward カーネルに gid >= numel_in の手動境界検査が必要です"
+    );
+    for forbidden in ["+= stride", "threadgroup_barrier", "simd_", "atomic_"] {
+        assert!(
+            !POOLING_BACKWARD_METAL_SOURCE.contains(forbidden),
+            "backward カーネルは `{forbidden}` を使わない設計のはず"
+        );
+    }
+    for needle in [
+        "if (x_pos >= (ulong)x_end) {",
+        "if (g_pos >= (ulong)g_end) {",
+        "ulong x_pos = (ulong)x_off + plane * hw_in",
+        "ulong g_pos = (ulong)g_off + plane * hw_out",
+        "dx[gid] = poolb_f64_narrow(acc);",
+    ] {
+        assert!(
+            POOLING_BACKWARD_METAL_SOURCE.contains(needle),
+            "backward カーネルの境界検査・書き込みの契約文字列 `{needle}` が見つかりません"
+        );
+    }
+    // 書き込みは dx[gid] の 1 箇所だけ。
+    assert_eq!(
+        POOLING_BACKWARD_METAL_SOURCE.matches("dx[gid] =").count(),
+        1
+    );
+}
+
+/// 勝者の選択式（タイは先勝ち・最初の NaN で固定）と加算の契約が forward カーネルと同じ文字列で
+/// あることを固定する（`max_pool2d_f32` の選択式を変えたら backward も追従させるドリフトガード）。
+#[test]
+fn backward_kernel_reuses_forward_selection_rule_and_soft_f64_accumulation() {
+    let forward_rule = "} else if (v > best || (isnan(v) && !isnan(best))) {";
+    assert!(POOLING_METAL_SOURCE.contains(forward_rule));
+    assert!(POOLING_BACKWARD_METAL_SOURCE.contains(forward_rule));
+    for needle in [
+        "if (first) {",
+        "ulong acc = poolb_f64_widen(0u);",
+        "acc = poolb_f64_add(acc, poolb_f64_widen(as_type<uint>(g[g_pos])));",
+        "(long)best_idx != own_idx",
+    ] {
+        assert!(
+            POOLING_BACKWARD_METAL_SOURCE.contains(needle),
+            "backward カーネルの契約文字列 `{needle}` が見つかりません"
+        );
+    }
+}
+
+/// `poolb_f64_*`（backward）が `pool_f64_*`（`pooling.metal`）の対応する関数本体と接頭辞以外で
+/// 逐語一致することを固定する（複製契約のドリフトガード）。
+#[test]
+fn poolb_f64_primitives_match_pool_f64_primitives_verbatim_modulo_prefix() {
+    let renamed = POOLING_METAL_SOURCE
+        .replace("pool_f64_", "poolb_f64_")
+        .replace("POOL_F64_", "POOLB_F64_")
+        .replace("POOL_F32_", "POOLB_F32_");
+    for name in [
+        "poolb_f64_clz64",
+        "poolb_f64_widen",
+        "poolb_f64_add",
+        "poolb_f64_narrow",
+    ] {
+        let a = extract_fn_body(POOLING_BACKWARD_METAL_SOURCE, name)
+            .unwrap_or_else(|| panic!("pooling_backward.metal に {name} の本体が見つかりません"));
+        let b = extract_fn_body(&renamed, name)
+            .unwrap_or_else(|| panic!("pooling.metal（接頭辞置換後）に {name} の本体がありません"));
+        assert_eq!(
+            a, b,
+            "{name} が pooling.metal の対応関数と逐語一致しません（複製契約からのドリフト）"
+        );
+    }
+}
+
+/// 別ファイル・別パイプラインの契約: `pooling.metal` は backward カーネルを含まない
+/// （既存 3 カーネルのコンパイル単位を変えない。承認条件 6）。
+#[test]
+fn backward_kernel_lives_in_its_own_source_file() {
+    assert!(!POOLING_METAL_SOURCE.contains("max_pool2d_backward_f32"));
+    assert!(POOLING_BACKWARD_METAL_SOURCE.contains("kernel void max_pool2d_backward_f32("));
+    assert_eq!(
+        POOLING_BACKWARD_METAL_SOURCE
+            .matches("kernel void ")
+            .count(),
+        1
+    );
+}
