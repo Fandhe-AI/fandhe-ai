@@ -52,6 +52,8 @@ pub mod resident_param_groups {
 ///   §17 の #4387。`fit_on` の LayerNorm 拒否〈E1〉は解除していない）
 /// - 先頭 Embedding ノードと検証済み ids のアップロード `upload_embedding_ids`（イシュー #4388。同 §17 の
 ///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
+/// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の
+///   #4381。`fit_on` の Conv2d 拒否〈E1〉は解除していない。#4380 の検証入口 `ResidentChainLayer` は検証専用のまま）
 /// - 静的検証の共有述語（`check_chain_static_layout`・`chain_sgd_uses_velocity`。イシュー #4375。
 ///   facade の `fit_on` の事前検査〈E1〉が `plan_train_chain` と同じ関数で判定するための読み取り専用の検査で、
 ///   データ・デバイスバッファに触れない）

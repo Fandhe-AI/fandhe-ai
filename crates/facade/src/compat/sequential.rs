@@ -204,6 +204,11 @@ mod train_step_chain_embedding_tests_4388;
 #[cfg(test)]
 mod resident_conv_forward_tests_4380;
 
+// イシュー #4381: 常駐チェーンの Conv2d 学習（forward・backward・SGD 更新）と、同一デバイス（CPU）の独立した
+// 参照経路（Tape 側の演算だけ）の bit 比較。E1 が Conv2d を拒否したままであること。
+#[cfg(test)]
+mod train_step_chain_conv_tests_4381;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
