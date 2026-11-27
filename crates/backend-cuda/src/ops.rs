@@ -2779,7 +2779,7 @@ fn map_ln_device_error(err: CudaError) -> BackendError {
 /// 範囲の検査（`checked_add`・`end <= numel`・重なり）は呼び出し側が書き込み前に済ませている。破れた場合は
 /// panic せず `InvalidArgument`。
 fn with_ln_grad_views<R>(
-    storage: &mut CudaStorage,
+    storage: Option<&mut CudaStorage>,
     hidden: usize,
     (dw_off, db_off): (Option<usize>, Option<usize>),
     f: impl FnOnce(Option<CudaArgMut<'_>>, Option<CudaArgMut<'_>>) -> R,
@@ -2789,6 +2789,13 @@ fn with_ln_grad_views<R>(
             "layer_norm backward: dw/db ranges are not disjoint views of the gradient buffer"
                 .to_string(),
         )
+    };
+    // dγ／dβ がともに不要（affine なし）なら grad のストレージは要らない（空の grad ハンドルでも成立させる）。
+    if dw_off.is_none() && db_off.is_none() {
+        return Ok(f(None, None));
+    }
+    let Some(storage) = storage else {
+        return Err(bad());
     };
     match (dw_off, db_off) {
         (None, None) => Ok(f(None, None)),
@@ -3424,11 +3431,20 @@ impl CudaBackendOps {
                     "{name}: empty output is handled by the allocating path"
                 )));
             }
-            if hidden > 0 {
+            // 失敗しうる処理（確保・確保後の世代再確認）を先にすべて終え、成功が確定してから grad を書く
+            // （`Err` のとき grad に触れない契約）。
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(&logical)?;
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            if hidden > 0 && (dw_offset.is_some() || db_offset.is_some()) {
                 // rows == 0: dγ／dβ をゼロで埋める（`memset`。H2D ではない）。
                 let stream = device.stream().clone();
                 let storage = cuda_storage_mut(grad, grad_numel, name)?;
-                with_ln_grad_views(storage, hidden, (dw_offset, db_offset), |dw, db| {
+                with_ln_grad_views(Some(storage), hidden, (dw_offset, db_offset), |dw, db| {
                     self.with_driver_call(
                         &resident_generations,
                         |e| BackendError::KernelLaunchFailed(e.to_string()),
@@ -3441,13 +3457,6 @@ impl CudaBackendOps {
                     )
                 })??;
             }
-            let mem = static_cuda_memory(self.ordinal, &device)?;
-            let empty = mem.alloc_zeroed(&logical)?;
-            drop(context_cache::begin_driver_call_waiting(
-                self.ordinal,
-                &resident_generations,
-                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
-            )?);
             return Ok(Some(empty));
         }
 
@@ -3486,7 +3495,12 @@ impl CudaBackendOps {
             |e| BackendError::CudaUnavailable(e.to_string()),
             || context_cache::cached_gemm(&device),
         )?;
-        let grad_storage = cuda_storage_mut(grad, grad_numel, name)?;
+        // affine なし（dγ・dβ とも不要）では grad のストレージを取得しない。
+        let grad_storage = if dw_offset.is_some() || db_offset.is_some() {
+            Some(cuda_storage_mut(grad, grad_numel, name)?)
+        } else {
+            None
+        };
         with_ln_grad_views(grad_storage, hidden, (dw_offset, db_offset), |dw, db| {
             self.with_driver_call(&resident_generations, map_ln_device_error, || {
                 nb.launch_layer_norm_backward(

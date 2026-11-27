@@ -578,3 +578,51 @@ fn repeated_calls_with_growing_shapes_stay_bit_exact() {
         );
     }
 }
+
+/// affine なし（weight・dw・db ともなし）では grad を使わないので、空の grad ハンドル（`storage: None`）でも
+/// 成功する（PR #4543 レビュー指摘）。rows == 0 の経路と非空の経路の両方を確かめる。
+#[test]
+#[ignore = "CUDA 実機必須"]
+fn no_affine_backward_accepts_an_empty_grad_buffer() {
+    let o = ops();
+    let token = DispatchFailureCell::new();
+    let hidden = 4usize;
+    let x = dev(&o, &[], &[0, hidden]);
+    let g = dev(&o, &[], &[0, hidden]);
+    let mut grad = dev(&o, &[], &[0]);
+    let dx = o
+        .layer_norm_backward_device_tracked(
+            view(&x),
+            None,
+            view(&g),
+            DeviceMatrixLayout::RowMajor,
+            1e-5,
+            &mut grad,
+            None,
+            None,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(dx.shape(), [0, hidden]);
+    // 非空: Tape（affine なし）と dx が bit 一致する。
+    let rows = 3usize;
+    let xv = tricky_x(rows, hidden);
+    let dy = fill(5, rows * hidden);
+    let (rdx, _, _) = tape_backward(&xv, None, None, &dy, rows, hidden, 1e-5);
+    let xd = dev(&o, &xv, &[rows, hidden]);
+    let gd = dev(&o, &dy, &[rows, hidden]);
+    let dx = o
+        .layer_norm_backward_device_tracked(
+            view(&xd),
+            None,
+            view(&gd),
+            DeviceMatrixLayout::RowMajor,
+            1e-5,
+            &mut grad,
+            None,
+            None,
+            &token,
+        )
+        .unwrap();
+    assert_bits(&read(&o, &dx), &rdx, "no-affine dx");
+}
