@@ -44,35 +44,35 @@ use super::train_step_chain_conv_tests_4381::{Spec, chain_grad_bits, init_params
 
 /// MaxPool2d 1 層ぶんの構成（`ceil_mode` は常に false）。
 #[derive(Clone, Copy, Debug)]
-struct PoolSpec {
-    k: [usize; 2],
-    stride: Option<[usize; 2]>,
+pub(super) struct PoolSpec {
+    pub(super) k: [usize; 2],
+    pub(super) stride: Option<[usize; 2]>,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum L {
+pub(super) enum L {
     Conv(Spec),
     Pool(PoolSpec),
     Flatten,
     Lin { n: usize, relu: bool, bias: bool },
 }
 
-fn c(cout: usize, k: usize, relu: bool, bias: bool) -> L {
+pub(super) fn c(cout: usize, k: usize, relu: bool, bias: bool) -> L {
     L::Conv(spec(cout, k, relu, bias))
 }
 
-fn pool(k: usize) -> L {
+pub(super) fn pool(k: usize) -> L {
     L::Pool(PoolSpec {
         k: [k, k],
         stride: Some([k, k]),
     })
 }
 
-fn lin(n: usize, relu: bool, bias: bool) -> L {
+pub(super) fn lin(n: usize, relu: bool, bias: bool) -> L {
     L::Lin { n, relu, bias }
 }
 
-fn conv_specs(layers: &[L]) -> Vec<Spec> {
+pub(super) fn conv_specs(layers: &[L]) -> Vec<Spec> {
     layers
         .iter()
         .filter_map(|l| match l {
@@ -110,15 +110,15 @@ fn conv_region_shape(x: &Tensor<f32>, params: &[Tensor<f32>], layers: &[L]) -> V
 }
 
 /// 比較の入力一式。`params` は Conv の (weight, bias) → Linear の (weight, bias) の順（層の並び順）。
-struct Case {
-    x: Tensor<f32>,
-    y: Tensor<f32>,
-    params: Vec<Tensor<f32>>,
-    layers: Vec<L>,
+pub(super) struct Case {
+    pub(super) x: Tensor<f32>,
+    pub(super) y: Tensor<f32>,
+    pub(super) params: Vec<Tensor<f32>>,
+    pub(super) layers: Vec<L>,
 }
 
 impl Case {
-    fn build(input_shape: &[usize], layers: Vec<L>) -> Self {
+    pub(super) fn build(input_shape: &[usize], layers: Vec<L>) -> Self {
         let mut params = init_params(input_shape[1], &conv_specs(&layers));
         let x = tensor(1, input_shape);
         let region = conv_region_shape(&x, &params, &layers);
@@ -315,7 +315,7 @@ fn compare(case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
     (losses, stats)
 }
 
-fn sgd() -> SgdConfig {
+pub(super) fn sgd() -> SgdConfig {
     SgdConfig::new(0.05)
 }
 
@@ -671,14 +671,14 @@ fn cpu_flatten_chain_rejections_are_typed_and_leave_the_store_usable() {
         ),
         "sigmoid after flatten",
     );
-    // CrossEntropy は対象外。
+    // CrossEntropy は生の f32 `y`（目標ハンドルでない）を shape `[N]` の検査で拒否する（#4489。成功系は 4489 のテスト）。
     assert!(matches!(
         run(
             &mut store,
             &[conv, pool_node, flat, l1, l2],
             ResidentChainLoss::CrossEntropyMean
         ),
-        Err(BackendError::InvalidArgument(_))
+        Err(BackendError::ShapeMismatch(_))
     ));
     // weight の行数 k が F と合わない（l2 の weight `[4, 2]` を Flatten 直後に置く。被覆検査は通るよう l1 も末尾に置く）。
     let wrong_k = ResidentChainNode::Linear {

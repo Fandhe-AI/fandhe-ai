@@ -111,8 +111,8 @@
 //!     ([`GradLoc`]) で skip 元の反復まで控える
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
 //!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d・MaxPool2d の並び（＋Flatten 1 回＋Linear の並び。
-//!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE だけ（CE は
-//!   `InvalidArgument`）・活性化は `None`・`Relu`
+//!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE、または CE（#4489。最終出力が
+//!   rank 2 の Flatten→Linear で終わる列に限り、rank 4 の最終出力は `InvalidArgument`）・活性化は `None`・`Relu`
 //!   だけ・更新は SGD 固定。部品は `conv2d_forward_device_tracked`・`conv2d_backward_weight_device_tracked`
 //!   （dW と db を勾配連結バッファへ上書き）・`conv2d_backward_input_device_tracked`（CPU だけ実装。CUDA・Metal・
 //!   ROCm は既定の `Unsupported`）。バッファ再利用（`_into`）と Graph capture は使わず、生成したバッファは
@@ -336,8 +336,8 @@ pub enum ResidentChainNode<'a, 't> {
     /// `y = act(conv2d(x, weight) + bias)`（イシュー #4381。`x` は `[N, Cin, H, W]`）。`weight` は
     /// `[Cout, Cin/groups, kH, kW]`・`bias` は `[Cout]`、`params` の `kernel_size` は weight の `kH, kW` と
     /// 一致しなければならない。`act` は `None`・`Relu` のみ。**Conv2d・MaxPool2d の並び（＋Flatten 後の
-    /// Linear。#4385）**だけで、Flatten なしの Linear・LayerNorm との混在は `Unsupported`・損失は MSE だけ・
-    /// 更新は SGD だけ。`Conv2dParams` は
+    /// Linear。#4385）**だけで、Flatten なしの Linear・LayerNorm との混在は `Unsupported`・損失は MSE または
+    /// CE（#4489。最終出力が rank 2 の列のみ）・更新は SGD だけ。`Conv2dParams` は
     /// `Clone` のみなので参照で持ち、この型の `Copy` を保つ。
     Conv2d {
         weight: &'a ResidentLeaf<'t>,
@@ -347,15 +347,15 @@ pub enum ResidentChainNode<'a, 't> {
     },
     /// 2 次元 max pooling（イシュー #4384。`ceil_mode = false` 相当。`Pool2dParams` は `Clone` のみなので
     /// 参照で持ち、この型の `Copy` を保つ）。**Conv2d の直後（または MaxPool2d の連続の後）にだけ置ける**
-    /// （先頭ノードは Conv2d。先頭の MaxPool2d・Linear・LayerNorm との混在は `Unsupported`）。損失は MSE だけ・
-    /// 更新は SGD だけ。部品は `max_pool2d_{forward,backward}_device_tracked`（CPU のみ実装。勝者の索引は
+    /// （先頭ノードは Conv2d。先頭の MaxPool2d・Linear・LayerNorm との混在は `Unsupported`）。損失は MSE または CE（#4489。
+    /// 最終出力が rank 2 の列のみ）・更新は SGD だけ。部品は `max_pool2d_{forward,backward}_device_tracked`（CPU のみ実装。勝者の索引は
     /// 持たず backward が入力から再計算する）。
     MaxPool2d { params: &'a Pool2dParams },
     /// Conv・Pool 領域（rank 4）と Linear 領域（rank 2）をつなぐ Flatten（イシュー #4385）。受けるのは
     /// `start_dim == 1`・`end_dim == 3`（`[N, C, H, W]` → `[N, C·H·W]`）だけで、Conv2d・MaxPool2d の直後に
     /// 列内で 1 回だけ置け、直後に Linear を 1 つ以上置く（それ以外の位置・次元は `Unsupported`）。
     /// 出力 shape は Tape の `Var::flatten` と同じ `flatten_out_shape` で求める。metadata だけの reshape で
-    /// 専用の部品を持たず、直後の Linear が入力 shape `[N, F]` として吸収する。損失は MSE だけ。
+    /// 専用の部品を持たず、直後の Linear が入力 shape `[N, F]` として吸収する。損失は MSE または CE（#4489）。
     Flatten { start_dim: usize, end_dim: usize },
     /// 残差（skip 接続。イシュー #4496）。ノードの位置を `r` として `out[r] = in(start) + out[r-1]`
     /// （`in(start)` はノード `start` の入力。`start == 0` ならチェーン入力 x、それ以外は `out[start-1]`。
@@ -1395,9 +1395,14 @@ impl DeviceParamStore {
         }
         let mut scratch = ChainScratch::with_reuse(reuse_bufs, reuse_loss, self.train_chain_caps);
         let encoded = match &conv_layers {
-            Some(conv) => {
-                self.encode_conv_train_chain(ops, (x, y), conv, &mut grad, scale, &mut scratch)
-            }
+            Some(conv) => self.encode_conv_train_chain(
+                ops,
+                (x, y),
+                conv,
+                &mut grad,
+                (loss_kind, scale),
+                &mut scratch,
+            ),
             None => self.encode_train_chain(
                 ops,
                 (x, y, dense_io.as_ref()),
@@ -9052,7 +9057,8 @@ mod tests {
         assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
         let err =
             run_flat(&tape, &mut store, FlatShape::Full, ChainLoss::CrossEntropy).unwrap_err();
-        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        // 生の f32 `y` `[m, n]` は CE の目標ハンドル検査（shape `[m]`）で止まる（#4489）。
+        assert!(matches!(err, BackendError::ShapeMismatch(_)), "{err:?}");
         assert_eq!(count(&c.conv_fwd), 0);
         assert_eq!(count(&c.forward), 0);
         assert_eq!(count(&c.pool_fwd), 0);
