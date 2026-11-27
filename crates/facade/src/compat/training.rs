@@ -81,7 +81,9 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
-use super::sequential::fit_on_precheck::{FitOnInputShapes, FitOnLayerPlan, check_memory_ops};
+use super::sequential::fit_on_precheck::{
+    FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops,
+};
 use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
 use fandhe_ai_tensor_core::{BackendError, Device};
 
@@ -643,6 +645,10 @@ mod fit_on_parity_tests_4378;
 // イシュー #4495: LayerNorm・Embedding・MHA の E1 解除（CPU）の結合テスト。
 #[cfg(test)]
 mod fit_on_seq_layers_tests_4495;
+
+// イシュー #4494: CNN 層（Conv2d・MaxPool2d・Flatten）の E1 を CPU で解除した `fit_on` のテスト。
+#[cfg(test)]
+mod fit_on_cnn_tests_4494;
 
 #[cfg(test)]
 mod fit_config_default_tests {
@@ -3505,6 +3511,8 @@ impl Sequential {
     ///
     /// - 既存の [`Self::fit_with_callbacks`] が返す引数・組合せの検査（未 compile・`epochs == 0`・
     ///   `accumulate_steps == 0` 等）は、同じ位置で同じ型・同じ variant を返す（E1 より先）。
+    /// - CPU デバイスだけ、`Conv2d`・`MaxPool2d`・`Flatten`（`start_dim = 1`・`end_dim = 3`）と `Linear` の列
+    ///   （CNN。SGD〈`momentum = 0`〉だけ。#4494）を学習できる。CUDA・Metal・ROCm では `Unsupported`。
     /// - GPU 固有の未対応（段階 1・段階 3 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
     ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
     ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
@@ -3669,11 +3677,16 @@ impl Sequential {
         // 3) モデル（層の許可リスト）。
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
         plan.check_device_activations(device, &ctx).map_err(bk)?;
-        // ノード経路（LayerNorm・Embedding・MHA。#4495）は、デバイスの層フラグ（CPU だけ true）を
-        // 常駐チェーンの静的検証より先に判定する。
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
+        // デバイスの層フラグ（CPU だけ true）を常駐チェーンの静的検証より先に判定する。
         plan.check_device_layers(device, &ctx).map_err(bk)?;
-        // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。
-        plan.check_chain_static(&ctx).map_err(bk)?;
+        // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
+        // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
+        // dense の述語は使わない）。ノード経路は `validate_nodes` が済ませてある（`check_chain_static` が
+        // 何もしない）。
+        if matches!(plan.route, FitOnRoute::Dense) {
+            plan.check_chain_static(&ctx).map_err(bk)?;
+        }
         // 4) 損失。
         match compiled.loss {
             Loss::Mse | Loss::CrossEntropy => {}
@@ -3693,8 +3706,14 @@ impl Sequential {
         // 5) optimizer。
         match &compiled.optimizer {
             OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {
-                // ノード経路の更新は SGD 固定（常駐チェーンのノード版入口に optimizer 指定がない。
-                // Adam 系のノード版は #4490 の承認後）。store 生成前に拒否する。
+                // ノード列のチェーン（CNN・LayerNorm・Embedding・MHA）は SGD 固定（Adam 系の入口は #4490・
+                // 所有者承認待ち）。store 生成前に拒否する。
+                if matches!(plan.route, FitOnRoute::Conv(_)) {
+                    return Err(unsup(format!(
+                        "{ctx}: CNN（Conv2d・MaxPool2d・Flatten）を含むモデルの GPU 学習ループは SGD〈momentum = 0〉\
+                         だけに対応する（ノード列の常駐チェーンは SGD 固定。Adam・AdamW は #4490 の承認後）"
+                    )));
+                }
                 if plan.nodes.is_some() {
                     return Err(unsup(format!(
                         "{ctx}: LayerNorm・Embedding・MultiheadAttention を含むモデルの GPU の学習ループは \
@@ -3791,14 +3810,14 @@ impl Sequential {
         // epoch の更新より前に拒否する（検証の argmax で初めて落ちると、更新後のエラーになる）。
         if has_validation
             && has_metrics
-            && let Some(last_width) = plan.final_out_width()
-            && last_width > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
+            && let Some(c) = plan.final_out_features()
+            && c > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
         {
             return Err(unsup(format!(
                 "{ctx}: 分類 metrics はクラス数 C <= {}（予測クラスを f32 の添字で表すため）でなければ GPU の\
                  学習ループでは未対応（最終層の幅 {}）",
                 fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES,
-                last_width
+                c
             )));
         }
         Ok(plan)

@@ -44,7 +44,7 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 
 | 項目 | 対応するもの |
 |---|---|
-| 層 | `Linear`（再パラメータ化なし）と、その直後の活性化 `ReLU`・`Sigmoid`・`Tanh`・`GELU`（誤差関数版）。p = 0 の `Dropout`・`Dropout2d`・`AlphaDropout` は恒等写像として通る |
+| 層 | `Linear`（再パラメータ化なし）と、その直後の活性化 `ReLU`・`Sigmoid`・`Tanh`・`GELU`（誤差関数版）。p = 0 の `Dropout`・`Dropout2d`・`AlphaDropout` は恒等写像として通る。**CPU だけ**、`Conv2d`・`MaxPool2d`・`Flatten`（CNN）の列にも対応する（下の「CNN の対応範囲」） |
 | 損失 | `Loss::Mse`・`Loss::CrossEntropy` |
 | optimizer | `Sgd`（`momentum = 0` に限る）・`Adam`・`AdamW` |
 | callback | `LrSchedule`・`EarlyStopping`（`restore_best_weights = true` を含む）・`ModelCheckpoint`・`CsvLogger`・`JsonLogger`・`Lambda` |
@@ -59,6 +59,17 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 | CPU・CUDA | `ReLU`・`Sigmoid`・`Tanh`・`GELU` のすべて |
 | Metal | `ReLU` のみ。`Sigmoid`・`Tanh`・`GELU` は `Unsupported` |
 | ROCm（`Device::Rocm`） | 未対応（`Unsupported`） |
+
+### CNN の対応範囲（CPU だけ）
+
+`Device::Cpu` では、`Conv2d`・`MaxPool2d`・`Flatten`・`Linear` の列を `fit_on` で学習できます。
+CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品が未実装のため `Unsupported` です。
+
+- 先頭は `Conv2d`。`Conv2d`・`Linear` の直後の活性化は `ReLU` だけです
+- `MaxPool2d` は `Conv2d` の並びの中にだけ置けます
+- `Flatten` は `start_dim = 1`・`end_dim = 3` を 1 回だけ、`Conv2d`・`MaxPool2d` の並びの直後に置き、直後に `Linear` が要ります
+- optimizer は `Sgd`（`momentum = 0`）だけです。`Adam`・`AdamW` は `Unsupported` です
+- `LayerNorm`・`Embedding`・`MultiheadAttention` との混在は未対応です
 
 ## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU のみ）
 
@@ -79,9 +90,9 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 次の構成は学習を始める前の静的な事前検査で拒否され、
 `AutodiffError::Backend(BackendError::Unsupported(String))` が返ります。
 
-- 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）は対応予定ですが、現時点では未対応です。
-  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU（`Device::Cpu`）だけ**、次の構成に限って対応しています。
-  CUDA・Metal では引き続き `Unsupported` です（対応予定）
+- 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
+  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU（`Device::Cpu`）だけ**、上の構成に限って対応しています。
+  CUDA・Metal・ROCm では `Unsupported` です（対応予定）
   `add_transformer_encoder` は扱いが未定で、現時点では未対応です。`gelu_tanh` も対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、

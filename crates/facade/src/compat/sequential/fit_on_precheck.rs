@@ -15,6 +15,9 @@
 //!   判定する。ただし E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため
 //!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
 //!   その計画は GPU の検証（`fit_on_evaluate`）が `chain_steps` として使う（#4377 で結線済み）。
+//! - 段階 2（CNN。#4494）: Conv2d・MaxPool2d・Flatten を含む計画は CNN 経路（[`FitOnRoute::Conv`]）になり、
+//!   CPU だけが通る（[`DeviceFitCaps::cnn_layers`]）。静的規則は `Sequential::fit_on_conv_nodes`、store の生成は
+//!   `init_fit_on_param_store`（P5 の公開入口は変えない）。
 //! - デバイス能力（`MemoryOps`）の判定。
 //!
 //! # 呼び出し元
@@ -25,8 +28,9 @@
 use super::fit_on_nodes::{self, FitOnNode};
 use super::*;
 use crate::compat::Loss;
+use fandhe_ai_autodiff::optim::DeviceParamStore;
 use fandhe_ai_autodiff::optim::resident_train_chain::check_chain_static_layout;
-use fandhe_ai_tensor_core::{BackendOps, Device};
+use fandhe_ai_tensor_core::{BackendOps, Conv2dParams, Device, Pool2dParams};
 
 /// 結線計画の 1 要素（Linear 1 層と、その直後の活性化 1 つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +48,11 @@ pub(in crate::compat) struct FitOnLinearStep {
 /// E1 を通ったモデルの結線計画（p = 0 の Dropout 系は恒等写像として列から外してある）。
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::compat) struct FitOnLayerPlan {
-    /// Linear 経路（段階 1。Linear と直後の活性化だけ）の結線計画。ノード経路のときは空。
+    /// 経路。Dense（段階 1）のとき `steps` が結線計画、Conv（段階 2・CNN）のとき `steps` は空で
+    /// [`FitOnRoute::Conv`] のノード列が結線計画になる（#4494）。ノード経路（#4495）のときは
+    /// `route` は `Dense` のまま `nodes` が `Some` になる（`steps` は空）。
+    pub(in crate::compat) route: FitOnRoute,
+    /// Linear 経路（段階 1。Linear と直後の活性化だけ）の結線計画。ノード経路・CNN 経路のときは空。
     pub(in crate::compat) steps: Vec<FitOnLinearStep>,
     /// ノード経路（LayerNorm・Embedding・MHA を 1 つ以上含むモデル。イシュー #4495）の計画。
     /// `Some` のとき `steps` は空で、学習・検証・要約・幅の判定はこちらを使う。Linear だけのモデルは
@@ -56,9 +64,54 @@ pub(in crate::compat) struct FitOnLayerPlan {
     pub(in crate::compat) forward_checks: Vec<ForwardCheck>,
 }
 
+/// 結線計画の経路（#4494）。
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::compat) enum FitOnRoute {
+    /// 段階 1: Linear と活性化の列（`ChainStep` 列のチェーン）。
+    Dense,
+    /// 段階 2: Conv2d・MaxPool2d・Flatten・Linear のノード列（`ResidentChainNode` 列のチェーン。CPU だけ）。
+    Conv(Vec<FitOnConvNode>),
+}
+
+/// CNN 経路の結線計画の 1 ノード。`layer_index` は `inner.layers()` 上の添字（理由文用）。
+/// パラメータ（`Conv2dParams`・`Pool2dParams`）は計画が所有し、チェーンのノードは参照で持つ
+/// （`ResidentChainNode` が `Copy` を保つため）。
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::compat) enum FitOnConvNode {
+    /// `act(conv2d(x, w) + b)`。`act` は `None`・`Relu` のみ。
+    Conv2d {
+        layer_index: usize,
+        has_bias: bool,
+        params: Conv2dParams,
+        act: Activation,
+    },
+    MaxPool2d {
+        layer_index: usize,
+        params: Pool2dParams,
+    },
+    /// `flatten(1, 3)` だけを受ける。
+    Flatten { layer_index: usize },
+    /// Flatten の後の Linear。`act` は `None`・`Relu` のみ。
+    Linear {
+        layer_index: usize,
+        has_bias: bool,
+        out_features: usize,
+        act: Activation,
+    },
+}
+
 /// ホスト forward の形状検査の対象（[`FitOnLayerPlan::forward_checks`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::compat) enum ForwardCheck {
+    /// Conv2d（`Var::conv2d` と同じ `conv2d_out_shape`）。
+    Conv2d {
+        weight_shape: Vec<usize>,
+        params: Conv2dParams,
+    },
+    /// MaxPool2d（`Var::max_pool2d` と同じ `pool2d_out_shape`）。
+    MaxPool2d { params: Pool2dParams },
+    /// Flatten（`Var::flatten` と同じ `flatten_out_shape`）。
+    Flatten { start_dim: usize, end_dim: usize },
     /// Linear（重み `[in, out]`）。入力は rank 2 で列数が `in` と一致する必要がある。
     Linear {
         in_features: usize,
@@ -87,6 +140,11 @@ impl FitOnLayerPlan {
         if self.nodes.is_some() {
             return true;
         }
+        // CNN 経路の eval（`evaluate_device_chain_layers`）は学習チェーンと同じ範囲で、構造検査
+        // （`fit_on_layer_plan`）を通った計画ならすべて組める。
+        if matches!(self.route, FitOnRoute::Conv(_)) {
+            return true;
+        }
         !self.steps.is_empty()
             && self.steps.iter().all(|s| {
                 matches!(
@@ -109,13 +167,29 @@ impl FitOnLayerPlan {
     ) -> Result<Vec<usize>, AutodiffError> {
         let mut cur: Vec<usize> = x_shape.to_vec();
         for c in &self.forward_checks {
-            match *c {
+            match c {
+                ForwardCheck::Conv2d {
+                    weight_shape,
+                    params,
+                } => {
+                    cur = fandhe_ai_tensor_core::conv2d_out_shape(&cur, weight_shape, params)
+                        .map_err(AutodiffError::Shape)?;
+                }
+                ForwardCheck::MaxPool2d { params } => {
+                    cur = fandhe_ai_tensor_core::pool2d_out_shape(&cur, params)
+                        .map_err(AutodiffError::Shape)?;
+                }
+                ForwardCheck::Flatten { start_dim, end_dim } => {
+                    cur = fandhe_ai_tensor_core::flatten_out_shape(&cur, *start_dim, *end_dim)
+                        .map_err(AutodiffError::Shape)?;
+                }
                 ForwardCheck::Linear {
                     in_features,
                     out_features,
                 } => {
-                    cur = fandhe_ai_tensor_core::gemm_out_shape(&cur, &[in_features, out_features])
-                        .map_err(AutodiffError::Shape)?;
+                    cur =
+                        fandhe_ai_tensor_core::gemm_out_shape(&cur, &[*in_features, *out_features])
+                            .map_err(AutodiffError::Shape)?;
                 }
                 ForwardCheck::Dropout2d => {
                     if cur.len() != 4 {
@@ -127,7 +201,7 @@ impl FitOnLayerPlan {
                         ));
                     }
                 }
-                ForwardCheck::Embedding { dim } => cur.push(dim),
+                ForwardCheck::Embedding { dim } => cur.push(*dim),
                 ForwardCheck::LayerNorm { hidden } => {
                     // `Var::layer_norm` は最終軸を hidden とみなし、γ・β の shape `[normalized]` と照合する。
                     let Some(&last) = cur.last() else {
@@ -138,10 +212,10 @@ impl FitOnLayerPlan {
                             },
                         ));
                     };
-                    if last != hidden {
+                    if last != *hidden {
                         return Err(AutodiffError::Shape(
                             fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                                lhs: vec![hidden],
+                                lhs: vec![*hidden],
                                 rhs: vec![last],
                             },
                         ));
@@ -156,11 +230,11 @@ impl FitOnLayerPlan {
                             },
                         ));
                     }
-                    if cur[2] != embed_dim {
+                    if cur[2] != *embed_dim {
                         return Err(AutodiffError::Shape(
                             fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
                                 lhs: cur.clone(),
-                                rhs: vec![embed_dim],
+                                rhs: vec![*embed_dim],
                             },
                         ));
                     }
@@ -197,6 +271,37 @@ impl FitOnLayerPlan {
             out.push((weight, bias, s.activation));
         }
         cursor.next().is_none().then_some(out)
+    }
+
+    /// 最終出力が rank 2 `[N, C]` のときの C（最終 Linear の幅）。Dense は最終 Linear、CNN 経路は最終ノードが
+    /// Linear のときだけ `Some`（Conv・Pool・Flatten 終わりの rank 4 出力などは `None`）。
+    pub(in crate::compat) fn final_out_features(&self) -> Option<usize> {
+        if let Some(nodes) = &self.nodes {
+            return nodes.last().map(FitOnNode::out_width);
+        }
+        match &self.route {
+            FitOnRoute::Dense => self.steps.last().map(|s| s.out_features),
+            FitOnRoute::Conv(nodes) => match nodes.last() {
+                Some(FitOnConvNode::Linear { out_features, .. }) => Some(*out_features),
+                _ => None,
+            },
+        }
+    }
+
+    /// 計画が消費する学習パラメータの個数（層順に weight → bias〈ある場合のみ〉。
+    /// `trainable_parameters().len()` との一致検査に使う）。
+    pub(in crate::compat) fn param_count(&self) -> usize {
+        match &self.route {
+            FitOnRoute::Dense => self.steps.iter().map(|s| 1 + usize::from(s.has_bias)).sum(),
+            FitOnRoute::Conv(nodes) => nodes
+                .iter()
+                .map(|n| match n {
+                    FitOnConvNode::Conv2d { has_bias, .. }
+                    | FitOnConvNode::Linear { has_bias, .. } => 1 + usize::from(*has_bias),
+                    FitOnConvNode::MaxPool2d { .. } | FitOnConvNode::Flatten { .. } => 0,
+                })
+                .sum(),
+        }
     }
 
     /// 理由文・ログ用の 1 行要約（層添字・bias・活性化）。
@@ -239,6 +344,9 @@ fn spec_kind(spec: &LayerSpec) -> String {
 enum Class {
     Linear,
     Act(Activation),
+    Conv2d(Conv2dParams),
+    MaxPool2d(Pool2dParams),
+    Flatten(usize, usize),
     /// p = 0 の Dropout 系（恒等写像として列から外す）。
     Identity,
     /// LayerNorm・Embedding・MHA（ノード経路。イシュー #4495）。
@@ -267,17 +375,21 @@ pub(in crate::compat) struct DeviceFitCaps {
     pub(in crate::compat) embedding: bool,
     /// 常駐チェーンの MultiheadAttention ノードを実装するか。
     pub(in crate::compat) multihead_attention: bool,
+    /// 常駐チェーンの CNN 部品（Conv2d・MaxPool2d の forward・backward。Flatten は metadata だけ）を
+    /// 実装するか。CPU だけ true（#4494）。CUDA・Metal・ROCm は既定の `Unsupported` のまま E1 で拒否し、
+    /// 解除は #4510・#4521（実機の結合テストを含む）が担当する。
+    pub(in crate::compat) cnn_layers: bool,
 }
 
 pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
     match device {
-        // CPU だけが LayerNorm・Embedding・MHA の常駐チェーン部品を持つ（#4387・#4388・#4390）。
         Device::Cpu => DeviceFitCaps {
             memory_ops: true,
             resident_activations: true,
             layer_norm: true,
             embedding: true,
             multihead_attention: true,
+            cnn_layers: true,
         },
         // CUDA は層フラグを #4510 で true にするまで false（E1 で拒否する。暗黙の CPU フォールバックはしない）。
         Device::Cuda(_) => DeviceFitCaps {
@@ -286,6 +398,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            cnn_layers: false,
         },
         #[cfg(target_os = "macos")]
         Device::Metal => DeviceFitCaps {
@@ -294,6 +407,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            cnn_layers: false,
         },
         // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
         // 未対応として扱う（対応を足すときはここへ明示の腕を足す）。
@@ -303,6 +417,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            cnn_layers: false,
         },
     }
 }
@@ -356,6 +471,58 @@ impl FitOnLayerPlan {
             )),
             other => other,
         })
+    }
+
+    /// CNN 経路（Conv2d・MaxPool2d・Flatten を含む計画）が、対象デバイスの常駐チェーンで処理できるか
+    /// （#4494。決定記録 §6）。できなければ最初の CNN 層の添字・種別を示す `Unsupported` を返す
+    /// （store 生成前。暗黙の CPU・Tape フォールバックはしない）。Dense 経路の計画は常に `Ok`。
+    pub(in crate::compat) fn check_device_layers(
+        &self,
+        device: Device,
+        ctx: &str,
+    ) -> Result<(), BackendError> {
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）は `DeviceFitCaps` の層フラグで判定する
+        // （CUDA・Metal は #4510・#4521 までここで拒否する）。
+        if let Some(nodes) = &self.nodes {
+            let caps = device_fit_caps(device);
+            for n in nodes {
+                let ok = match n {
+                    FitOnNode::Embedding { .. } => caps.embedding,
+                    FitOnNode::LayerNorm { .. } => caps.layer_norm,
+                    FitOnNode::Mha { .. } => caps.multihead_attention,
+                    FitOnNode::Linear { .. } => true,
+                };
+                if !ok {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {}（{}）はこのデバイスのバックエンドが常駐チェーンの部品を\
+                         実装しないため GPU の学習ループでは未対応（CPU だけ対応。決定記録 §9 段階 3）",
+                        n.layer_index(),
+                        n.kind()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        let FitOnRoute::Conv(nodes) = &self.route else {
+            return Ok(());
+        };
+        if device_fit_caps(device).cnn_layers {
+            return Ok(());
+        }
+        let (idx, kind) = nodes
+            .iter()
+            .find_map(|n| match n {
+                FitOnConvNode::Conv2d { layer_index, .. } => Some((*layer_index, "Conv2d")),
+                FitOnConvNode::MaxPool2d { layer_index, .. } => Some((*layer_index, "MaxPool2d")),
+                FitOnConvNode::Flatten { layer_index } => Some((*layer_index, "Flatten")),
+                FitOnConvNode::Linear { .. } => None,
+            })
+            .unwrap_or((0, "Conv2d"));
+        Err(unsupported(format!(
+            "{ctx}: 層 {idx}（{kind}）はこのデバイスのバックエンドが常駐チェーンの Conv2d・MaxPool2d 部品を\
+             実装しないため GPU の学習ループでは未対応（暗黙の CPU フォールバックはしない。決定記録 §6。\
+             CPU だけが対応する）"
+        )))
     }
 
     /// 計画中の Sigmoid・Tanh・Gelu が、対象デバイスの常駐チェーンのフックで処理できるか。
@@ -459,48 +626,191 @@ impl FitOnLayerPlan {
         }
         Ok(())
     }
-
-    /// ノード経路の層（LayerNorm・Embedding・MHA）が、対象デバイスの常駐チェーンで処理できるか
-    /// （イシュー #4495。`DeviceFitCaps` の層フラグ）。できなければ層の添字と種別名を示す
-    /// `Unsupported` を返す（store 生成前。CUDA・Metal は #4510・#4521 までここで拒否する）。
-    pub(in crate::compat) fn check_device_layers(
-        &self,
-        device: Device,
-        ctx: &str,
-    ) -> Result<(), BackendError> {
-        let Some(nodes) = &self.nodes else {
-            return Ok(());
-        };
-        let caps = device_fit_caps(device);
-        for n in nodes {
-            let ok = match n {
-                FitOnNode::Embedding { .. } => caps.embedding,
-                FitOnNode::LayerNorm { .. } => caps.layer_norm,
-                FitOnNode::Mha { .. } => caps.multihead_attention,
-                FitOnNode::Linear { .. } => true,
-            };
-            if !ok {
-                return Err(unsupported(format!(
-                    "{ctx}: 層 {}（{}）はこのデバイスのバックエンドが常駐チェーンの部品を\
-                     実装しないため GPU の学習ループでは未対応（CPU だけ対応。決定記録 §9 段階 3）",
-                    n.layer_index(),
-                    n.kind()
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// 最終出力の最終軸の幅（metrics のクラス幅の静的判定用）。
-    pub(in crate::compat) fn final_out_width(&self) -> Option<usize> {
-        match &self.nodes {
-            Some(nodes) => nodes.last().map(FitOnNode::out_width),
-            None => self.steps.last().map(|s| s.out_features),
-        }
-    }
 }
 
 impl Sequential {
+    /// CNN 経路の構造検査（store・データなし）。`plan_conv_train_chain`・`evaluate_device_chain_layers` の
+    /// 範囲を写す: 先頭は Conv2d・Conv2d と Linear の直後の活性化は ReLU だけ・MaxPool2d は Conv 領域内・
+    /// Flatten は `(1, 3)` を 1 回だけ（Conv 領域の直後）かつ直後に Linear が 1 つ以上・Flatten 後に
+    /// Conv2d・MaxPool2d は置けない・最終 Linear の幅 0 は拒否。`seq` は恒等層を除いた (層添字, 分類) の列。
+    /// 違反はすべて `Unsupported`（層種名と位置を含める）。dense の `check_chain_static_layout` は使わない
+    /// （CNN の Linear 領域では活性化のない中間 Linear が合法なため）。
+    fn fit_on_conv_nodes(
+        ctx: &str,
+        seq: &[&(usize, Class)],
+        model: &Sequential,
+    ) -> Result<Vec<FitOnConvNode>, BackendError> {
+        #[derive(PartialEq, Clone, Copy)]
+        enum Region {
+            Conv,
+            Linear,
+        }
+        let layers = model.inner.layers();
+        let bad = |i: usize, why: &str| {
+            unsupported(format!(
+                "{ctx}: 層 {i}（{}）は {why}（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 \
+                 段階 2（CNN）の常駐チェーンの範囲外）",
+                spec_kind(&model.specs[i])
+            ))
+        };
+        // 直後の活性化を 1 つだけ取る（ReLU のみ。ほかは拒否）。
+        let take_act = |idx: &mut usize| -> Result<Activation, BackendError> {
+            match seq.get(*idx + 1) {
+                Some((_, Class::Act(Activation::Relu))) => {
+                    *idx += 1;
+                    Ok(Activation::Relu)
+                }
+                Some((j, Class::Act(_))) => Err(bad(
+                    *j,
+                    "Conv2d・Linear の直後の活性化は ReLU だけが対応（Sigmoid・Tanh・GELU は未対応）",
+                )),
+                _ => Ok(Activation::None),
+            }
+        };
+        if !matches!(seq.first(), Some((_, Class::Conv2d(_)))) {
+            let i = seq.first().map(|e| e.0).unwrap_or(0);
+            return Err(bad(i, "CNN 経路の先頭は Conv2d でなければならない"));
+        }
+        let mut nodes: Vec<FitOnConvNode> = Vec::new();
+        let mut region = Region::Conv;
+        let mut need_linear = false;
+        let mut idx = 0;
+        while idx < seq.len() {
+            let (i, class) = (seq[idx].0, &seq[idx].1);
+            match class {
+                Class::Conv2d(params) => {
+                    if region != Region::Conv {
+                        return Err(bad(i, "Flatten の後に Conv2d は置けない"));
+                    }
+                    // 再パラメータ化は分類で拒否済み。ここでも判定して多層防御にする（api_surface の下流消費ゲート）。
+                    let has_bias = layers[i]
+                        .as_conv2d()
+                        .is_some_and(|c| !c.is_parametrized() && c.bias().is_some());
+                    let act = take_act(&mut idx)?;
+                    nodes.push(FitOnConvNode::Conv2d {
+                        layer_index: i,
+                        has_bias,
+                        params: params.clone(),
+                        act,
+                    });
+                }
+                Class::MaxPool2d(params) => {
+                    if region != Region::Conv {
+                        return Err(bad(i, "Flatten の後に MaxPool2d は置けない"));
+                    }
+                    nodes.push(FitOnConvNode::MaxPool2d {
+                        layer_index: i,
+                        params: params.clone(),
+                    });
+                }
+                Class::Flatten(start_dim, end_dim) => {
+                    if region != Region::Conv {
+                        return Err(bad(i, "Flatten は 1 回だけ置ける"));
+                    }
+                    if (*start_dim, *end_dim) != (1, 3) {
+                        return Err(bad(
+                            i,
+                            "Flatten は start_dim = 1・end_dim = 3 だけが対応（[N, C, H, W] → [N, C·H·W]）",
+                        ));
+                    }
+                    region = Region::Linear;
+                    need_linear = true;
+                    nodes.push(FitOnConvNode::Flatten { layer_index: i });
+                }
+                Class::Linear => {
+                    if region != Region::Linear {
+                        return Err(bad(
+                            i,
+                            "Linear は Flatten の後にだけ置ける（Flatten なしの Conv2d → Linear は未対応）",
+                        ));
+                    }
+                    need_linear = false;
+                    let has_bias = layers[i]
+                        .as_linear()
+                        .is_some_and(|l| !l.is_parametrized() && l.bias().is_some());
+                    let out_features = layers[i]
+                        .as_linear()
+                        .and_then(|l| l.weight().shape().get(1).copied())
+                        .unwrap_or(0);
+                    let act = take_act(&mut idx)?;
+                    nodes.push(FitOnConvNode::Linear {
+                        layer_index: i,
+                        has_bias,
+                        out_features,
+                        act,
+                    });
+                }
+                Class::Act(_) => {
+                    return Err(bad(
+                        i,
+                        "活性化が Conv2d・Linear の直後にない（連続する活性化、または MaxPool2d・Flatten 直後の活性化は未対応）",
+                    ));
+                }
+                // 恒等層は呼び出し側が除いてある。
+                Class::Identity => {}
+                // ノード経路の層は `fit_on_node_plan` へ分岐済みで、Conv 経路には混在させない。
+                Class::LayerNorm | Class::Embedding | Class::Mha => {
+                    return Err(bad(
+                        i,
+                        "LayerNorm・Embedding・MultiheadAttention は CNN 経路と同じモデルに置けない",
+                    ));
+                }
+            }
+            idx += 1;
+        }
+        if need_linear {
+            let i = seq.last().map(|e| e.0).unwrap_or(0);
+            return Err(bad(i, "Flatten の直後に Linear が必要"));
+        }
+        if let Some(FitOnConvNode::Linear {
+            layer_index,
+            out_features: 0,
+            ..
+        }) = nodes.last()
+        {
+            return Err(bad(*layer_index, "最終 Linear の出力幅が 0"));
+        }
+        Ok(nodes)
+    }
+
+    /// `fit_on` 専用の store 生成（#4494）。Dense 経路は公開入口 `init_device_param_store` をそのまま呼ぶ
+    /// （bit 同一。P5 の入口の挙動は変えない）。CNN 経路は、`init_device_param_store` が Conv2d・Pooling を
+    /// 拒否するため、追跡外の学習可能層を拒否したうえで、計画が消費するパラメータ数と
+    /// `trainable_parameters()` の一致を確かめてから `DeviceParamStore::new` を直接呼ぶ。
+    pub(in crate::compat) fn init_fit_on_param_store(
+        &self,
+        tape: &Tape,
+        plan: &FitOnLayerPlan,
+    ) -> Result<DeviceParamStore, BackendError> {
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）は、公開入口が拒否する層を fit_on 専用の判定
+        // （`contains_fit_on_unsupported_layer`）で絞って通す。
+        if plan.nodes.is_some() {
+            if self.contains_fit_on_unsupported_layer() {
+                return Err(BackendError::Unsupported(
+                    "Sequential::fit_on: 常駐チェーンが対応しない層を含む（内部契約違反）"
+                        .to_string(),
+                ));
+            }
+            self.reject_untracked_parametric_layer_resident("Sequential::fit_on")?;
+            let params = self.trainable_parameters();
+            return DeviceParamStore::new(&tape.0, &params);
+        }
+        if matches!(plan.route, FitOnRoute::Dense) {
+            return self.init_device_param_store(tape);
+        }
+        self.reject_untracked_parametric_layer_resident("Sequential::fit_on")?;
+        let params = self.trainable_parameters();
+        if params.len() != plan.param_count() {
+            return Err(BackendError::InvalidArgument(format!(
+                "Sequential::fit_on: 結線計画（パラメータ {} 個）と trainable_parameters（{} 個）が\
+                 一致しない（内部契約違反。fail-closed）",
+                plan.param_count(),
+                params.len()
+            )));
+        }
+        DeviceParamStore::new(&tape.0, &params)
+    }
+
     /// E1 の層判定。許可する構成だけ [`FitOnLayerPlan`] を返し、それ以外は `Unsupported`。
     pub(in crate::compat) fn fit_on_layer_plan(
         &self,
@@ -560,6 +870,42 @@ impl Sequential {
                 LayerSpec::Relu | LayerSpec::Sigmoid | LayerSpec::Gelu => {
                     return Err(reject(i, spec, "構成記録と実体が食い違うため未対応"));
                 }
+                LayerSpec::Conv2d {
+                    kernel_size,
+                    stride,
+                    padding,
+                    dilation,
+                    groups,
+                    ..
+                } => {
+                    // 多層防御: 実体が Conv2d でない、または再パラメータ化されているものは拒否する。
+                    if layer.as_conv2d().is_none_or(|c| c.is_parametrized()) {
+                        return Err(reject(
+                            i,
+                            spec,
+                            "実体が Conv2d でない、または再パラメータ化されているため未対応",
+                        ));
+                    }
+                    let params =
+                        Conv2dParams::new(*kernel_size, *stride, *padding, *dilation, *groups)
+                            .map_err(|e| reject(i, spec, &format!("Conv2d の引数が不正: {e}")))?;
+                    Class::Conv2d(params)
+                }
+                LayerSpec::MaxPool2d {
+                    kernel_size,
+                    stride,
+                    padding,
+                    dilation,
+                } => {
+                    if !layer.is_pooling() {
+                        return Err(reject(i, spec, "構成記録と実体が食い違うため未対応"));
+                    }
+                    let params = Pool2dParams::new(*kernel_size, *stride, *padding, *dilation)
+                        .map_err(|e| reject(i, spec, &format!("MaxPool2d の引数が不正: {e}")))?;
+                    Class::MaxPool2d(params)
+                }
+                // Flatten は trait に判別子がないため Tanh と同じく spec で判別する。
+                LayerSpec::Flatten { start_dim, end_dim } => Class::Flatten(*start_dim, *end_dim),
                 // ノード経路（#4495）。実体との一致を多層防御する。
                 LayerSpec::LayerNorm { .. } if layer.as_layer_norm().is_some() => Class::LayerNorm,
                 LayerSpec::Embedding { .. } if layer.as_embedding().is_some() => Class::Embedding,
@@ -586,8 +932,6 @@ impl Sequential {
                 | LayerSpec::Softmax { .. }
                 | LayerSpec::LogSoftmax { .. }
                 | LayerSpec::Softplus { .. }
-                | LayerSpec::Flatten { .. }
-                | LayerSpec::Conv2d { .. }
                 | LayerSpec::Conv3d { .. }
                 | LayerSpec::ConvTranspose2d { .. }
                 | LayerSpec::ConvTranspose3d { .. }
@@ -620,7 +964,6 @@ impl Sequential {
                 | LayerSpec::TransformerEncoder { .. }
                 | LayerSpec::TransformerDecoderLayer { .. }
                 | LayerSpec::Transformer { .. }
-                | LayerSpec::MaxPool2d { .. }
                 | LayerSpec::MaxPool1d { .. }
                 | LayerSpec::MaxPool3d { .. }
                 | LayerSpec::AvgPool3d { .. }
@@ -660,19 +1003,36 @@ impl Sequential {
         }
 
         // 2) 多層防御: 拒否リスト方式の既存判定にも掛ける。ノード経路の層（LayerNorm・Embedding・MHA）を
-        // 含むときは、それらだけを許す fit_on 専用の判定（共有の `contains_resident_unsupported_layer` は
-        // P5 の公開入口が使うため変えない）。
+        // 含むときは、それらだけを許す fit_on 専用の判定、CNN 層（Conv2d・MaxPool2d）を含む計画は CNN 層だけを
+        // 許す同じ述語（`layer_is_resident_unsupported(_, true)`）で判定する（共有の
+        // `contains_resident_unsupported_layer` は P5 の公開入口が使うため変えない）。
         let has_node_layer = kept
             .iter()
             .any(|(_, c)| matches!(c, Class::LayerNorm | Class::Embedding | Class::Mha));
-        let defense_hit = if has_node_layer {
+        let is_conv_route = kept.iter().any(|(_, c)| {
+            matches!(
+                c,
+                Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..)
+            )
+        });
+        if has_node_layer && is_conv_route {
+            return Err(unsupported(format!(
+                "{ctx}: Conv2d・MaxPool2d・Flatten と LayerNorm・Embedding・MultiheadAttention を同じモデルに \
+                 置く構成は GPU の学習ループでは未対応（fail-closed）"
+            )));
+        }
+        let defence_hit = if has_node_layer {
             self.contains_fit_on_unsupported_layer()
+        } else if is_conv_route {
+            layers
+                .iter()
+                .any(|l| Self::layer_is_resident_unsupported(&**l, true))
         } else {
             self.contains_resident_unsupported_layer()
         };
-        if defense_hit {
+        if defence_hit {
             return Err(unsupported(format!(
-                "{ctx}: 常駐経路が対応しない層を含む（決定記録 §9 段階 1 の対象外）"
+                "{ctx}: 常駐経路が対応しない層を含む（決定記録 §9 段階 1・2 の対象外）"
             )));
         }
 
@@ -680,48 +1040,68 @@ impl Sequential {
         if has_node_layer {
             return self.fit_on_node_plan(ctx, &kept);
         }
-        let mut steps: Vec<FitOnLinearStep> = Vec::new();
-        let mut iter = kept
+        let seq: Vec<&(usize, Class)> = kept
             .iter()
             .filter(|(_, c)| !matches!(c, Class::Identity))
-            .peekable();
-        if iter.peek().is_none() {
+            .collect();
+        if seq.is_empty() {
             return Err(unsupported(format!(
                 "{ctx}: 学習対象の層がない空モデルは GPU の学習ループでは未対応"
             )));
         }
-        while let Some((i, class)) = iter.next() {
-            match class {
-                Class::Linear => {
-                    let has_bias = layers[*i].as_linear().is_some_and(|l| l.bias().is_some());
-                    // 再パラメータ化は分類で拒否済みで、重みは `[in, out]`。形状が想定外なら
-                    // 幅 0 扱い（fail-closed。最終層なら静的検査が拒否する）。
-                    let out_features = layers[*i]
-                        .as_linear()
-                        .and_then(|l| l.weight().shape().get(1).copied())
-                        .unwrap_or(0);
-                    let activation = match iter.peek() {
-                        Some((_, Class::Act(a))) => {
-                            let a = *a;
-                            iter.next();
-                            a
-                        }
-                        _ => Activation::None,
-                    };
-                    steps.push(FitOnLinearStep {
-                        layer_index: *i,
-                        has_bias,
-                        out_features,
-                        activation,
-                    });
+        let route = if is_conv_route {
+            FitOnRoute::Conv(Self::fit_on_conv_nodes(ctx, &seq, self)?)
+        } else {
+            FitOnRoute::Dense
+        };
+        let mut steps: Vec<FitOnLinearStep> = Vec::new();
+        if !is_conv_route {
+            let mut iter = seq.iter().peekable();
+            while let Some((i, class)) = iter.next().map(|e| (&e.0, &e.1)) {
+                match class {
+                    Class::Linear => {
+                        let has_bias = layers[*i].as_linear().is_some_and(|l| l.bias().is_some());
+                        // 再パラメータ化は分類で拒否済みで、重みは `[in, out]`。形状が想定外なら
+                        // 幅 0 扱い（fail-closed。最終層なら静的検査が拒否する）。
+                        let out_features = layers[*i]
+                            .as_linear()
+                            .and_then(|l| l.weight().shape().get(1).copied())
+                            .unwrap_or(0);
+                        let activation = match iter.peek().map(|e| &e.1) {
+                            Some(Class::Act(a)) => {
+                                let a = *a;
+                                iter.next();
+                                a
+                            }
+                            _ => Activation::None,
+                        };
+                        steps.push(FitOnLinearStep {
+                            layer_index: *i,
+                            has_bias,
+                            out_features,
+                            activation,
+                        });
+                    }
+                    Class::Act(_) => {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭または連続する活性化は \
+                             GPU の学習ループでは未対応。決定記録 §9 段階 1）"
+                        )));
+                    }
+                    // Dense 経路では CNN 層を含まない（`is_conv_route` が偽）ため到達しない。
+                    Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..) => {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i} は内部の経路判定と食い違う（fail-closed）"
+                        )));
+                    }
+                    Class::Identity => {}
+                    // ノード経路の層は `fit_on_node_plan` へ分岐済みのため到達しない。
+                    Class::LayerNorm | Class::Embedding | Class::Mha => {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i} は内部の経路判定と食い違う（fail-closed）"
+                        )));
+                    }
                 }
-                Class::Act(_) => {
-                    return Err(unsupported(format!(
-                        "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭または連続する活性化は \
-                         GPU の学習ループでは未対応。決定記録 §9 段階 1）"
-                    )));
-                }
-                Class::Identity | Class::LayerNorm | Class::Embedding | Class::Mha => {}
             }
         }
         // 4) ホスト forward の形状検査の対象を元の層順に並べる（Linear と Dropout2d）。
@@ -738,10 +1118,32 @@ impl Sequential {
                     }
                 }
                 LayerSpec::Dropout2d { .. } => forward_checks.push(ForwardCheck::Dropout2d),
+                LayerSpec::Conv2d { .. } => {
+                    if let (Some(c), Some((_, Class::Conv2d(p)))) =
+                        (layers[i].as_conv2d(), kept.iter().find(|(k, _)| *k == i))
+                    {
+                        forward_checks.push(ForwardCheck::Conv2d {
+                            weight_shape: c.weight().shape().to_vec(),
+                            params: p.clone(),
+                        });
+                    }
+                }
+                LayerSpec::MaxPool2d { .. } => {
+                    if let Some((_, Class::MaxPool2d(p))) = kept.iter().find(|(k, _)| *k == i) {
+                        forward_checks.push(ForwardCheck::MaxPool2d { params: p.clone() });
+                    }
+                }
+                LayerSpec::Flatten { start_dim, end_dim } => {
+                    forward_checks.push(ForwardCheck::Flatten {
+                        start_dim: *start_dim,
+                        end_dim: *end_dim,
+                    });
+                }
                 _ => {}
             }
         }
         Ok(FitOnLayerPlan {
+            route,
             steps,
             nodes: None,
             forward_checks,
@@ -864,6 +1266,12 @@ impl Sequential {
                     });
                 }
                 Class::Identity => {}
+                Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..) => {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {i} は LayerNorm・Embedding・MultiheadAttention と同じモデルに置けない\
+                         （Conv2d・MaxPool2d・Flatten は CNN 経路。fail-closed）"
+                    )));
+                }
             }
         }
         fit_on_nodes::validate_nodes(&nodes, ctx)?;
@@ -902,6 +1310,7 @@ impl Sequential {
             }
         }
         Ok(FitOnLayerPlan {
+            route: FitOnRoute::Dense,
             steps: Vec::new(),
             nodes: Some(nodes),
             forward_checks,
