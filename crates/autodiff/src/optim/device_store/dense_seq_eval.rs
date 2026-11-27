@@ -263,7 +263,7 @@ fn plan_dense_seq_chain<'t>(
                 }
                 _ => {
                     return Err(unsupported(
-                        "mixing Conv2d with LayerNorm/Embedding/Linear/MultiheadAttention is not \
+                        "mixing Conv2d/MaxPool2d/Flatten with LayerNorm/Embedding/Linear/MultiheadAttention is not \
                          supported",
                     ));
                 }
@@ -423,7 +423,7 @@ fn plan_dense_seq_chain<'t>(
             }
             _ => {
                 return Err(unsupported(
-                    "mixing Conv2d with LayerNorm/Embedding/Linear/MultiheadAttention is not \
+                    "mixing Conv2d/MaxPool2d/Flatten with LayerNorm/Embedding/Linear/MultiheadAttention is not \
                      supported",
                 ));
             }
