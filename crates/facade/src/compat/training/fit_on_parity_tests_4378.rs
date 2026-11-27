@@ -384,9 +384,11 @@ fn top_class_separated(logits: &Tensor<f32>) -> bool {
     })
 }
 
-/// 予測クラスの完全一致を要求できる入力か（§10 (iii)。logits 同士が REQ-2 合格かつ両側とも首位が分離）。
-fn classes_decidable(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
-    req2_all(&flat(a), &flat(b)) && top_class_separated(a) && top_class_separated(b)
+/// 予測クラスの完全一致を要求できる入力か（§10 (iii)。logits 同士が REQ-2 合格かつ**参照側**の首位が分離）。
+/// `reference` は CPU の `fit` との比較では CPU 側、同一デバイスの Tape 参照との比較では Tape 側。
+/// 実測側（`actual`）の分離は求めない（決定記録 §10 (iii) の前提 (2) は参照側のみ）。
+fn classes_decidable(actual: &Tensor<f32>, reference: &Tensor<f32>) -> bool {
+    req2_all(&flat(actual), &flat(reference)) && top_class_separated(reference)
 }
 
 /// f64 の下端を f32 へ**外向き（下向き）**に丸める（最近接丸めは区間の内側へ入りうるため。§10 (iii)）。
@@ -1269,7 +1271,7 @@ fn max_best_epoch(values: &[Option<f32>]) -> Option<usize> {
 /// - 件数が `epochs × バッチ数` と一致しなければ失敗（欠落を成功にしない）
 /// - logits は `mode`（Bits／Req2／Observe）で全バッチを比べる
 /// - 予測クラスは、バッチごとに `bits_judge`（logits の bit 一致を要求する構成）または
-///   [`classes_decidable`]（logits が REQ-2 合格かつ両側の首位クラスが分離）が成り立つバッチだけ完全一致を要求し、
+///   [`classes_decidable`]（logits が REQ-2 合格かつ参照側 `b` の首位クラスが分離）が成り立つバッチだけ完全一致を要求し、
 ///   他は記録に留める
 /// - Accuracy は各 epoch に有限値があることを全 epoch で必須にし、一致（`mode`）は**その epoch の全検証
 ///   バッチで前提が成り立つ epoch だけ**要求する（成り立たない epoch は記録のみ。首位が分離していない
@@ -1309,7 +1311,7 @@ fn compare_val_batches(
         return;
     }
     let (mut ca, mut cb, mut ra, mut rb) = (vec![], vec![], vec![], vec![]);
-    // epoch ごとに、全検証バッチで §10 (iii) の前提（logits の REQ-2 合格と首位クラスの分離）が成り立つか。
+    // epoch ごとに、全検証バッチで §10 (iii) の前提（logits の REQ-2 合格と参照側の首位クラスの分離）が成り立つか。
     let mut epoch_decidable = vec![true; epochs_run];
     for (k, (x, y)) in a.val_log.iter().zip(b).enumerate() {
         let (Some(xc), Some(yc)) = (&x.classes, &y.classes) else {
@@ -1677,7 +1679,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
         );
         rec.cmp("predict", mode, &flat(&dev.predict), &flat(&host.predict));
         if cfg.ce {
-            // §10 (iii): logits が REQ-2 合格かつ両側の首位クラスが許容区間で他候補と分離した入力でだけ
+            // §10 (iii): logits が REQ-2 合格かつ参照側の首位クラスが許容区間で他候補と分離した入力でだけ
             // 完全一致を要求する。成り立たない入力は記録に留める。
             let (dc, hc) = (pred_classes(&dev.predict), pred_classes(&host.predict));
             rec.judged(
@@ -1935,7 +1937,7 @@ fn run_readback_parity(device: Device, cases: &[Cfg], epochs: usize) {
     assert_no_failures(&failures);
 }
 
-/// epoch ごとに、全検証バッチで §10 (iii) の前提（logits の REQ-2 合格と首位クラスの分離）が成り立つか。
+/// epoch ごとに、全検証バッチで §10 (iii) の前提（logits の REQ-2 合格と参照側の首位クラスの分離）が成り立つか。
 /// 検証バッチ数が `epochs × per_epoch` と一致しないときは全 epoch で不成立。
 fn decidable_epochs(
     a: &[ValBatchRecord],
