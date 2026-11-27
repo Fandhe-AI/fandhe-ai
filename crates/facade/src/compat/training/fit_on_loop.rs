@@ -41,13 +41,16 @@
 
 use super::*;
 use crate::compat::callbacks::CheckpointObserveError;
+use crate::compat::sequential::fit_on_nodes::{self, FitOnNode};
 use crate::compat::sequential::fit_on_precheck::FitOnLayerPlan;
 use fandhe_ai_autodiff::nn::optim::{AdamConfig, AdamWConfig};
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};
 use fandhe_ai_autodiff::optim::resident_train_chain::{
-    ResidentChainLoss, ResidentChainOptimizer, evaluate_device_chain_loss, import_adam_state,
+    ResidentChainLayer, ResidentChainLoss, ResidentChainNode, ResidentChainOptimizer,
+    ResidentEvalWant, evaluate_device_chain_layers, evaluate_device_chain_loss, import_adam_state,
     snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
-    train_step_device_chain_with_optimizer, upload_class_targets,
+    train_step_device_chain_nodes_with_loss, train_step_device_chain_with_optimizer,
+    upload_class_targets, upload_embedding_ids, upload_embedding_ids_seq,
 };
 #[cfg(test)]
 use fandhe_ai_autodiff::optim::resident_train_chain::{
@@ -164,6 +167,121 @@ pub(in crate::compat) fn record_val_batch(logits: Tensor<f32>, classes: Option<V
             v.push(ValBatchRecord { logits, classes });
         }
     });
+}
+
+/// 学習チェーンのノード列へ葉を割り当てる。`leaves` は `trainable_parameters()` と同じ順。
+pub(in crate::compat) fn chain_nodes<'a, 't>(
+    nodes: &[FitOnNode],
+    leaves: &'a [ResidentLeaf<'t>],
+) -> Option<Vec<ResidentChainNode<'a, 't>>> {
+    let mut cur = leaves.iter();
+    let mut out = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        out.push(match *n {
+            FitOnNode::Embedding { padding_idx, .. } => ResidentChainNode::Embedding {
+                weight: cur.next()?,
+                padding_idx,
+            },
+            FitOnNode::LayerNorm {
+                eps,
+                has_weight,
+                has_bias,
+                ..
+            } => {
+                let weight = if has_weight { Some(cur.next()?) } else { None };
+                let bias = if has_bias { Some(cur.next()?) } else { None };
+                ResidentChainNode::LayerNorm { weight, bias, eps }
+            }
+            FitOnNode::Linear {
+                has_bias,
+                activation,
+                ..
+            } => {
+                let weight = cur.next()?;
+                let bias = if has_bias { Some(cur.next()?) } else { None };
+                ResidentChainNode::Linear {
+                    weight,
+                    bias,
+                    act: activation,
+                }
+            }
+            FitOnNode::Mha {
+                num_heads,
+                has_bias,
+                ..
+            } => {
+                let q_weight = cur.next()?;
+                let q_bias = if has_bias { Some(cur.next()?) } else { None };
+                let k_weight = cur.next()?;
+                let k_bias = if has_bias { Some(cur.next()?) } else { None };
+                let v_weight = cur.next()?;
+                let v_bias = if has_bias { Some(cur.next()?) } else { None };
+                let out_weight = cur.next()?;
+                let out_bias = if has_bias { Some(cur.next()?) } else { None };
+                ResidentChainNode::MultiheadAttention {
+                    q_weight,
+                    q_bias,
+                    k_weight,
+                    k_bias,
+                    v_weight,
+                    v_bias,
+                    out_weight,
+                    out_bias,
+                    num_heads,
+                }
+            }
+        });
+    }
+    cur.next().is_none().then_some(out)
+}
+
+/// 検証（eval）チェーンの層記述へ葉を割り当てる（[`chain_nodes`] と同じ消費順）。
+pub(in crate::compat) fn chain_layers<'a, 't>(
+    nodes: &[FitOnNode],
+    leaves: &'a [ResidentLeaf<'t>],
+) -> Option<Vec<ResidentChainLayer<'a, 't>>> {
+    let mapped = chain_nodes(nodes, leaves)?;
+    mapped
+        .into_iter()
+        .map(|n| match n {
+            ResidentChainNode::Linear { weight, bias, act } => {
+                Some(ResidentChainLayer::Linear { weight, bias, act })
+            }
+            ResidentChainNode::LayerNorm { weight, bias, eps } => {
+                Some(ResidentChainLayer::LayerNorm { weight, bias, eps })
+            }
+            ResidentChainNode::Embedding {
+                weight,
+                padding_idx,
+            } => Some(ResidentChainLayer::Embedding {
+                weight,
+                padding_idx,
+            }),
+            ResidentChainNode::MultiheadAttention {
+                q_weight,
+                q_bias,
+                k_weight,
+                k_bias,
+                v_weight,
+                v_bias,
+                out_weight,
+                out_bias,
+                num_heads,
+            } => Some(ResidentChainLayer::MultiheadAttention {
+                q_weight,
+                q_bias,
+                k_weight,
+                k_bias,
+                v_weight,
+                v_bias,
+                out_weight,
+                out_bias,
+                num_heads,
+            }),
+            // `chain_nodes` が作らない種別。
+            _ => None,
+        })
+        .collect()
 }
 
 impl FitOnHooks {
@@ -347,7 +465,7 @@ impl Sequential {
 
         // store の生成（H2D 1 回）と、ホストの Adam 系の状態の取り込み（持ち越し。状態がなければ no-op）。
         let tape = (hooks.make_tape)(device).map_err(AutodiffError::Backend)?;
-        let mut store = self.init_device_param_store(&tape)?;
+        let mut store = self.init_fit_on_param_store(&tape, plan)?;
         if matches!(
             compiled.optimizer,
             OptimizerState::Adam(_) | OptimizerState::AdamW(_)
@@ -675,6 +793,13 @@ impl Sequential {
         y_batch: &Tensor<T>,
         run_chain: FitOnChainRunner,
     ) -> Result<f32, AutodiffError> {
+        if let Some(nodes) = &plan.nodes {
+            // ノード経路（LayerNorm・Embedding・MHA。#4495）は本番入口を直接呼ぶ（`FitOnChainRunner` は
+            // Linear 経路の差し替え点で、型を変えない）。
+            return Self::fit_on_train_step_nodes::<T>(
+                store, tape, plan, nodes, leaves, loss, opt, x_batch, y_batch,
+            );
+        }
         let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
         let n_batch = x_batch.shape().first().copied().unwrap_or(0);
         let (y_res, chain_loss) =
@@ -693,6 +818,120 @@ impl Sequential {
         // 書き込み前の `Unsupported` もそのまま返す（Tape 経路・CPU へ落とさない。§6・§9）。
         let handle = run_chain(store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss)?;
         Ok(store.read_train_step_loss(&tape.0, &handle)?)
+    }
+
+    /// ノード経路の入力 x の常駐化。先頭が Embedding のときは x（f32）を ids（i32）へ厳密に変換し
+    /// （ホストの `Embedding::forward_from_var` と同じ判定・文言）、`upload_embedding_ids`（rank 1）
+    /// または `upload_embedding_ids_seq`（rank 2）で置く（範囲検査もそこで行う）。それ以外は従来どおり
+    /// f32 の入力として置く。
+    fn fit_on_upload_nodes_x(
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+        nodes: &[FitOnNode],
+        x: &Tensor<f32>,
+    ) -> Result<ResidentInput, AutodiffError> {
+        let Some(FitOnNode::Embedding { num_embeddings, .. }) = nodes.first() else {
+            return Ok(store.upload_resident_input(&tape.0, x)?);
+        };
+        let ids = fit_on_nodes::ids_from_f32(x)?;
+        match x.shape() {
+            [b] => upload_embedding_ids(store, &tape.0, &ids, *num_embeddings, *b),
+            [b, l] => upload_embedding_ids_seq(store, &tape.0, &ids, *num_embeddings, *b, *l),
+            other => Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+                "Sequential::fit_on: Embedding の ids は rank 1・2 だけ対応（実際は {other:?}。E1 が\
+                 拒否する構成。内部契約違反）"
+            )))),
+        }
+    }
+
+    /// ノード経路の学習 1 step。ホスト forward と同じ形状エラー → x の常駐化（Embedding は ids の変換と
+    /// 範囲検査）→ 損失と `T` の整合・y の upload → チェーン → loss の読み出し。更新は SGD 固定
+    /// （E1 が Adam 系を拒否する）。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_on_train_step_nodes<T: FitTarget>(
+        store: &mut DeviceParamStore,
+        tape: &crate::Tape,
+        plan: &FitOnLayerPlan,
+        nodes: &[FitOnNode],
+        leaves: &[ResidentLeaf<'_>],
+        loss: Loss,
+        opt: &ResidentChainOptimizer,
+        x_batch: &Tensor<f32>,
+        y_batch: &Tensor<T>,
+    ) -> Result<f32, AutodiffError> {
+        let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
+        let n_batch = x_batch.shape().first().copied().unwrap_or(0);
+        let x_res = Self::fit_on_upload_nodes_x(store, tape, nodes, x_batch)?;
+        let (y_res, chain_loss) =
+            Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, y_batch)?;
+        let chain = chain_nodes(nodes, leaves).ok_or_else(|| {
+            AutodiffError::InvalidArgument(
+                "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
+                    .to_string(),
+            )
+        })?;
+        let ResidentChainOptimizer::Sgd(cfg) = opt else {
+            return Err(AutodiffError::Backend(BackendError::Unsupported(
+                "Sequential::fit_on: ノード経路の更新は SGD だけ対応（E1 が拒否する構成。内部契約違反）"
+                    .to_string(),
+            )));
+        };
+        let handle = train_step_device_chain_nodes_with_loss(
+            store, &tape.0, &x_res, &y_res, &chain, cfg, chain_loss,
+        )?;
+        Ok(store.read_train_step_loss(&tape.0, &handle)?)
+    }
+
+    /// ノード経路の検証 1 バッチ（`evaluate_device_chain_layers`）。戻りは `(loss, 予測クラス)`。
+    /// テストで `VAL_BATCH_LOG` が有効なときだけ logits も同じ読み戻しで受け取り記録する。
+    #[allow(clippy::too_many_arguments)]
+    fn fit_on_eval_nodes<T: FitTarget>(
+        store: &DeviceParamStore,
+        tape: &crate::Tape,
+        nodes: &[FitOnNode],
+        leaves: &[ResidentLeaf<'_>],
+        loss: Loss,
+        want_classes: bool,
+        x_batch: &Tensor<f32>,
+        y_batch: &Tensor<T>,
+        out_shape: &[usize],
+        n_batch: usize,
+    ) -> Result<(f32, Option<Tensor<i32>>), AutodiffError> {
+        let x_res = Self::fit_on_upload_nodes_x(store, tape, nodes, x_batch)?;
+        let (y_res, chain_loss) =
+            Self::fit_on_prepare_targets(store, tape, loss, out_shape, n_batch, y_batch)?;
+        let layers = chain_layers(nodes, leaves).ok_or_else(|| {
+            AutodiffError::InvalidArgument(
+                "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
+                    .to_string(),
+            )
+        })?;
+        #[cfg(test)]
+        let want_logits = VAL_BATCH_LOG.with(|l| l.borrow().is_some());
+        #[cfg(not(test))]
+        let want_logits = false;
+        let (loss_scalar, classes, _logits) = evaluate_device_chain_layers(
+            store,
+            &tape.0,
+            &x_res,
+            &y_res,
+            &layers,
+            chain_loss,
+            ResidentEvalWant {
+                classes: want_classes,
+                logits: want_logits,
+            },
+        )?;
+        #[cfg(test)]
+        if let Some(logits) = _logits {
+            record_val_batch(
+                logits,
+                classes
+                    .as_ref()
+                    .and_then(|t| t.contiguous().as_slice().map(<[i32]>::to_vec)),
+            );
+        }
+        Ok((loss_scalar, classes))
     }
 
     /// 検証（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。forward・損失（mean）・（metrics が
@@ -732,55 +971,74 @@ impl Sequential {
             })?;
             let n_batch = x_batch.shape().first().copied().unwrap_or(0);
             let out_shape = plan.host_forward_shape_check(x_batch.shape())?;
-            let (y_res, chain_loss) =
-                Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, &y_batch)?;
-            let x_res = store.upload_resident_input(&tape.0, &x_batch)?;
-            let steps = plan.chain_steps(leaves).ok_or_else(|| {
-                AutodiffError::InvalidArgument(
+            let (loss_scalar, pred_classes) = match &plan.nodes {
+                Some(nodes) => Self::fit_on_eval_nodes::<T>(
+                    store,
+                    tape,
+                    nodes,
+                    leaves,
+                    loss,
+                    !metrics.is_empty(),
+                    &x_batch,
+                    &y_batch,
+                    &out_shape,
+                    n_batch,
+                )?,
+                None => {
+                    let (y_res, chain_loss) = Self::fit_on_prepare_targets(
+                        store, tape, loss, &out_shape, n_batch, &y_batch,
+                    )?;
+                    let x_res = store.upload_resident_input(&tape.0, &x_batch)?;
+                    let steps = plan.chain_steps(leaves).ok_or_else(|| {
+                        AutodiffError::InvalidArgument(
                     "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
                         .to_string(),
                 )
-            })?;
-            // テスト専用の観測（#4378）: `VAL_BATCH_LOG` が有効なときだけ、同じ forward の logits も同じ
-            // 読み戻しで受け取って記録する。損失・クラスの値は本番の入口と同じ経路で求まる。
-            #[cfg(test)]
-            let (loss_scalar, pred_classes) = if VAL_BATCH_LOG.with(|l| l.borrow().is_some()) {
-                let (l, c, logits) = evaluate_device_chain_loss_observed(
-                    store,
-                    &tape.0,
-                    &x_res,
-                    &y_res,
-                    &steps,
-                    chain_loss,
-                    !metrics.is_empty(),
-                )?;
-                record_val_batch(
-                    logits,
-                    c.as_ref()
-                        .and_then(|t| t.contiguous().as_slice().map(<[i32]>::to_vec)),
-                );
-                (l, c)
-            } else {
-                evaluate_device_chain_loss(
-                    store,
-                    &tape.0,
-                    &x_res,
-                    &y_res,
-                    &steps,
-                    chain_loss,
-                    !metrics.is_empty(),
-                )?
+                    })?;
+                    // テスト専用の観測（#4378）: `VAL_BATCH_LOG` が有効なときだけ、同じ forward の logits も同じ
+                    // 読み戻しで受け取って記録する。損失・クラスの値は本番の入口と同じ経路で求まる。
+                    #[cfg(test)]
+                    let (loss_scalar, pred_classes) =
+                        if VAL_BATCH_LOG.with(|l| l.borrow().is_some()) {
+                            let (l, c, logits) = evaluate_device_chain_loss_observed(
+                                store,
+                                &tape.0,
+                                &x_res,
+                                &y_res,
+                                &steps,
+                                chain_loss,
+                                !metrics.is_empty(),
+                            )?;
+                            record_val_batch(
+                                logits,
+                                c.as_ref()
+                                    .and_then(|t| t.contiguous().as_slice().map(<[i32]>::to_vec)),
+                            );
+                            (l, c)
+                        } else {
+                            evaluate_device_chain_loss(
+                                store,
+                                &tape.0,
+                                &x_res,
+                                &y_res,
+                                &steps,
+                                chain_loss,
+                                !metrics.is_empty(),
+                            )?
+                        };
+                    #[cfg(not(test))]
+                    let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
+                        store,
+                        &tape.0,
+                        &x_res,
+                        &y_res,
+                        &steps,
+                        chain_loss,
+                        !metrics.is_empty(),
+                    )?;
+                    (loss_scalar, pred_classes)
+                }
             };
-            #[cfg(not(test))]
-            let (loss_scalar, pred_classes) = evaluate_device_chain_loss(
-                store,
-                &tape.0,
-                &x_res,
-                &y_res,
-                &steps,
-                chain_loss,
-                !metrics.is_empty(),
-            )?;
             weighted_sum += loss_scalar as f64 * n_batch as f64;
             count += n_batch;
 

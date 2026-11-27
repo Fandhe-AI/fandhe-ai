@@ -140,7 +140,6 @@ fn rejects_every_layer_outside_stage1() {
         ("PRelu", base().add_prelu(1, 0.25).unwrap()),
         ("Flatten", base().add_flatten(1, 1)),
         ("Identity", base().add_identity()),
-        ("LayerNorm", base().add_layer_norm(4, 1e-5).unwrap()),
         ("RmsNorm", base().add_rms_norm(4, 1e-5).unwrap()),
         (
             "BatchNorm1d",
@@ -148,11 +147,6 @@ fn rejects_every_layer_outside_stage1() {
         ),
         ("GroupNorm", base().add_group_norm(2, 1e-5).unwrap()),
         ("InstanceNorm", base().add_instance_norm(1e-5).unwrap()),
-        ("Embedding", base().add_embedding(4, 4, None, 1).unwrap()),
-        (
-            "MultiheadAttention",
-            base().add_multihead_attention(4, 2, 1).unwrap(),
-        ),
         (
             "TransformerEncoder",
             base().add_transformer_encoder(4, 2, 8, 1).unwrap(),
@@ -518,4 +512,147 @@ fn chain_static_check_agrees_with_resident_chain_validation() {
         }
     }
     assert_eq!((agreed_ok, agreed_err), (2, 3));
+}
+
+/// 段階 3（イシュー #4495）: LayerNorm・Embedding・MHA はノード経路の規則で判定する。受理する構成と
+/// 拒否する構成を両方並べ、拒否の理由文が層の種別名と ctx を含むことを確かめる。
+#[test]
+fn stage3_layers_follow_fit_on_node_rules() {
+    let accepted: Vec<(&str, Sequential)> = vec![
+        // Linear の直後が LayerNorm なら活性化なしも可。
+        ("Linear→LayerNorm", base().add_layer_norm(4, 1e-5).unwrap()),
+        (
+            "Embedding→LayerNorm→Linear",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_linear(4, 3, 2)
+                .unwrap(),
+        ),
+        (
+            "LayerNorm→Linear(Tanh)→Linear",
+            Sequential::new()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_linear(4, 4, 1)
+                .unwrap()
+                .add_tanh()
+                .add_linear(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "MHA→MHA",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 2)
+                .unwrap(),
+        ),
+    ];
+    for (name, m) in &accepted {
+        let plan = m
+            .fit_on_layer_plan(CTX)
+            .unwrap_or_else(|e| panic!("{name} は通るはず: {e:?}"));
+        assert!(plan.nodes.is_some(), "{name}: ノード経路の計画のはず");
+        assert!(plan.steps.is_empty(), "{name}");
+        assert!(plan.eval_chain_is_buildable(), "{name}");
+    }
+    let rejected: Vec<(&str, &str, Sequential)> = vec![
+        // Embedding は先頭にだけ置ける。
+        (
+            "Linear→Embedding",
+            "Embedding",
+            base().add_embedding(4, 4, None, 1).unwrap(),
+        ),
+        // MHA と他ノードの混在は学習チェーンが未対応。
+        (
+            "Linear→MHA",
+            "MultiheadAttention",
+            base().add_multihead_attention(4, 2, 1).unwrap(),
+        ),
+        (
+            "Embedding→MHA",
+            "MultiheadAttention",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap(),
+        ),
+        // LayerNorm の直後の活性化は置けない。
+        (
+            "LayerNorm→ReLU",
+            "活性化",
+            base().add_layer_norm(4, 1e-5).unwrap().add_relu(),
+        ),
+        // 中間の Linear は活性化が必須（直後が LayerNorm でない場合）。
+        (
+            "Linear→Linear→LayerNorm",
+            "Linear",
+            base()
+                .add_linear(4, 4, 2)
+                .unwrap()
+                .add_layer_norm(4, 1e-5)
+                .unwrap(),
+        ),
+        (
+            "TransformerEncoder",
+            "TransformerEncoder",
+            base()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap(),
+        ),
+    ];
+    for (name, kind, m) in &rejected {
+        let msg = plan_err(m);
+        assert!(msg.contains(kind), "{name}: 種別が理由文に出ない: {msg}");
+        assert!(msg.contains(CTX), "{name}: {msg}");
+    }
+}
+
+/// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除）。
+/// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
+#[test]
+fn device_layer_flags_accept_cpu_only() {
+    use super::fit_on_precheck::device_fit_caps;
+    let cpu = device_fit_caps(Device::Cpu);
+    assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention);
+    for d in [Device::Cuda(0), Device::Rocm(0)] {
+        let c = device_fit_caps(d);
+        assert!(
+            !c.layer_norm && !c.embedding && !c.multihead_attention,
+            "{d:?}"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let c = device_fit_caps(Device::Metal);
+        assert!(!c.layer_norm && !c.embedding && !c.multihead_attention);
+    }
+    // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
+    let cuda = device_fit_caps(Device::Cuda(0));
+    assert!(cuda.memory_ops && cuda.resident_activations);
+
+    let m = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap();
+    let plan = m.fit_on_layer_plan(CTX).unwrap();
+    assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
+    for d in [Device::Cuda(0), Device::Rocm(0)] {
+        match plan.check_device_layers(d, CTX) {
+            Err(BackendError::Unsupported(msg)) => {
+                assert!(msg.contains("Embedding") && msg.contains("層 0"), "{msg}")
+            }
+            other => panic!("{d:?}: Unsupported を期待: {other:?}"),
+        }
+    }
+    // Linear だけの計画は層フラグの対象外。
+    let lin = base().fit_on_layer_plan(CTX).unwrap();
+    assert!(lin.check_device_layers(Device::Cuda(0), CTX).is_ok());
 }
