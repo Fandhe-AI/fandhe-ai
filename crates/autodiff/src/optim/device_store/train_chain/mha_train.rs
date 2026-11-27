@@ -858,6 +858,11 @@ mod tests {
         };
         let r = go(&mut store, &x, &y, &[all[0], lin], ChainLoss::Mse);
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // MaxPool2d との混在（#4384。MHA を含む列は mha_train が受け、非 MHA ノードとして拒否する）。
+        let pp = fandhe_ai_tensor_core::Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+        let pool = ResidentChainNode::MaxPool2d { params: &pp };
+        let r = go(&mut store, &x, &y, &[all[0], pool], ChainLoss::Mse);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
         // 入力の rank・y の形状・空のバッチ。
         let x2 = store.upload_resident_input(&tape, &t(&[B * L, E])).unwrap();
         let r = go(&mut store, &x2, &y, &all, ChainLoss::Mse);

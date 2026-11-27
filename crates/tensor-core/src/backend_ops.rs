@@ -4541,6 +4541,55 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐チェーン向けの MaxPool2d forward（イシュー #4384。決定記録
+    /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [N, C, H, W]` から値
+    /// `[N, C, Hout, Wout]` だけを、ホストへ実体化せずデバイスバッファのまま返す。
+    /// `autodiff` の学習チェーン（`train_chain/conv_train.rs`）から呼ばれる。
+    ///
+    /// # 契約
+    /// - 勝者の索引は返さない。backward（[`Self::max_pool2d_backward_device_tracked`]）が
+    ///   `input` から再計算する（Conv2d の col と同じ扱い。索引バッファを別途持たない）。
+    ///   **この形は GPU 部品（U3・M3）の実装も拘束する**（索引を保存したい場合は別部品として後から足す）。
+    /// - 数値は同じバックエンドの Tape 経路（`Var::max_pool2d`。`ops.max_pool2d`）と bit 一致
+    ///   することを目標とする（タイは先勝ち・NaN は最初の NaN）。
+    /// - 実装は `input`・`params` を [`crate::ops_shape::pool2d_out_shape`] で検査し直し、
+    ///   `H·W <= i32::MAX` も検査して、不一致は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
+    /// CPU のみがオーバーライドする。CUDA・Metal・ROCm は未実装）。
+    fn max_pool2d_forward_device_tracked(
+        &self,
+        _input: &DeviceBuffer<f32>,
+        _params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "max_pool2d_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐チェーンの MaxPool2d backward（イシュー #4384）。層の入力 `input [N, C, H, W]` と
+    /// 出力についての勾配 `g [N, C, Hout, Wout]` から、入力勾配 dX `[N, C, H, W]` を新しく確保して返す。
+    /// 勝者の索引は `input` から再計算する（[`Self::max_pool2d_forward_device_tracked`] と同じ選択規則）。
+    ///
+    /// # 契約
+    /// - 数値は Tape の `Op::MaxPool2d` VJP（`[N·C, H·W]` へ reshape した上での `scatter` Add。
+    ///   窓が重なるときは f64 で index 順に加算し最後に 1 回 `f32` へ丸める）と bit 一致することを目標とする。
+    /// - `g` の shape が `pool2d_out_shape(input, params)` と一致することを書き込み前に検査する。
+    /// - 既定は [`BackendError::Unsupported`]（CPU のみがオーバーライドする）。
+    fn max_pool2d_backward_device_tracked(
+        &self,
+        _input: DeviceBufferView<'_>,
+        _g: DeviceBufferView<'_>,
+        _params: &Pool2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "max_pool2d_backward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [B, L, E]` を q = k = v とする
     /// self-attention（`batch_first = true`・マスクなし・非 causal・kdim = vdim = E）を、
@@ -7382,6 +7431,23 @@ mod tests {
         assert!(matches!(w, Err(BackendError::Unsupported(_))));
         let x = ops.conv2d_backward_input_device_tracked(v, v, &[1, 1, 1, 1], &params, &token);
         assert!(matches!(x, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::max_pool2d_forward_device_tracked`]・
+    /// [`BackendOps::max_pool2d_backward_device_tracked`] の既定実装が
+    /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4384）。
+    #[test]
+    fn max_pool2d_device_defaults_are_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let a = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&a, 0, &[1]).unwrap();
+        let params = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
+        let token = DispatchFailureCell::new();
+
+        let f = ops.max_pool2d_forward_device_tracked(&a, &params, &token);
+        assert!(matches!(f, Err(BackendError::Unsupported(_))));
+        let b = ops.max_pool2d_backward_device_tracked(v, v, &params, &token);
+        assert!(matches!(b, Err(BackendError::Unsupported(_))));
     }
 
     /// [`BackendOps::multihead_attention_forward_device_tracked`] の既定実装が
