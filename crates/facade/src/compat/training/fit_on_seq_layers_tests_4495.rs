@@ -1,0 +1,703 @@
+//! イシュー #4495: `fit_on` の E1 を LayerNorm・Embedding・MHA について CPU で解除したことの結合テスト
+//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 段階 3・§17 の #4495 の節）。
+//!
+//! # 構成
+//! - (a) 受理する構成（A: Embedding→Linear→LayerNorm→Linear の CE、B: Embedding→LayerNorm→LayerNorm の
+//!   系列 MSE、C: 先頭 LayerNorm→Linear→Linear の MSE、D: MHA→MHA の MSE）で、`fit_on(Device::Cpu)` が
+//!   ホストの CPU `fit` と同じシード・同じデータで、`History`・実際の学習バッチ列・最終パラメータ・
+//!   検証 logits を REQ-2 統一複合判定（`composite_close_f32`。tolerance は変えない）で満たす。
+//!   shuffle なし・ありの両方、端数バッチ、検証つき・metrics つきを含める。
+//! - (b) 離散結果（予測クラス・EarlyStopping の `stopped_epoch`）は `val_loss` や `predict` の合格から導かず、
+//!   決定記録 §10 (iii) の前提（検証 logits の合格と首位の許容区間の分離）が成り立つ入力でだけ完全一致を要求する。
+//! - (c) 拒否とエラーの対応表: ids の不正値・範囲外は `fit` と同じエラー、ホストが拒否する shape は同じ
+//!   variant、ホストは通るがチェーンが受けない構成〈系列出力 × CE・MHA の混在・Adam〉は E1 の `Unsupported` で、
+//!   E1 の拒否ではパラメータが bit 不変。
+//!
+//! # 範囲外（本テストが主張しないこと）
+//! - 同一デバイスの Tape 参照との bit 一致は `train_step_chain_*_tests_4387・4388・4390・4491`（チェーン直呼び）が
+//!   担う。本ファイルはホストの CPU `fit` との REQ-2 判定で比べる。
+//! - CUDA・Metal は層フラグ false のまま拒否する（実機は未実測。#4510・#4521）。
+
+use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
+use super::fit_on_loop_tests_4376::{
+    compiled, labels, logits_composite_close, rng_lock, rows_have_separated_top, sgd,
+};
+use super::*;
+use crate::compat::callbacks::EarlyStopping;
+use crate::optim::AdamConfig;
+use fandhe_ai_tensor_core::tolerance::composite_close_f32;
+
+const VOCAB: usize = 9;
+const SEED: u64 = 20261127;
+
+/// 決定的な f32 データ（`[n, cols]` 以外の shape も指定できる）。
+fn fdata(shape: &[usize], salt: f32) -> Tensor<f32> {
+    let n: usize = shape.iter().product();
+    let v = (0..n).map(|k| ((k as f32) * 0.37 + salt).sin()).collect();
+    Tensor::new(v, shape).expect("fixture")
+}
+
+/// ids（f32 の整数値）`shape`。語彙 `VOCAB` の範囲内。
+fn ids(shape: &[usize], salt: usize) -> Tensor<f32> {
+    let n: usize = shape.iter().product();
+    let v = (0..n)
+        .map(|k| ((k * 5 + salt * 3 + 1) % VOCAB) as f32)
+        .collect();
+    Tensor::new(v, shape).expect("ids")
+}
+
+/// A: Embedding → Linear(ReLU) → LayerNorm → Linear（CE の分類）。
+fn model_a() -> Sequential {
+    Sequential::new()
+        .add_embedding(VOCAB, 6, None, 101)
+        .unwrap()
+        .add_linear(6, 8, 102)
+        .unwrap()
+        .add_relu()
+        .add_layer_norm(8, 1e-5)
+        .unwrap()
+        .add_linear(8, 3, 103)
+        .unwrap()
+}
+
+/// B: Embedding（padding_idx あり）→ LayerNorm → LayerNorm（系列出力の MSE）。
+fn model_b() -> Sequential {
+    Sequential::new()
+        .add_embedding(VOCAB, 4, Some(0), 111)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .add_layer_norm(4, 1e-3)
+        .unwrap()
+}
+
+/// C: 先頭 LayerNorm → Linear(Tanh) → Linear（MSE）。
+fn model_c() -> Sequential {
+    Sequential::new()
+        .add_layer_norm(5, 1e-5)
+        .unwrap()
+        .add_linear(5, 6, 121)
+        .unwrap()
+        .add_tanh()
+        .add_linear(6, 2, 122)
+        .unwrap()
+}
+
+/// D: MHA → MHA（MSE）。
+fn model_d() -> Sequential {
+    Sequential::new()
+        .add_multihead_attention(4, 2, 131)
+        .unwrap()
+        .add_multihead_attention(4, 2, 132)
+        .unwrap()
+}
+
+/// 1 回の実行結果。
+struct Out {
+    history: History,
+    batches: Vec<Vec<u32>>,
+    val: Vec<ValBatchRecord>,
+    params: Vec<Tensor<f32>>,
+    step_losses: Vec<f32>,
+}
+
+/// 同じシードで host の `fit` か `fit_on(Device::Cpu)` を 1 回走らせる。
+#[allow(clippy::too_many_arguments)]
+fn run<T: FitTarget>(
+    device: bool,
+    build: fn() -> Sequential,
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    val: Option<(&Tensor<f32>, &Tensor<T>)>,
+    cfg: FitConfig,
+    callbacks: &mut [Callback],
+    metrics: &[Metrics],
+) -> Result<Out, AutodiffError> {
+    TRAIN_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    VAL_BATCH_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    TRAIN_STEP_LOSS_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    crate::manual_seed(SEED);
+    let mut model = compiled(build(), sgd(), loss);
+    let r = if device {
+        model.fit_on_with_callbacks(Device::Cpu, x, y, cfg, val, callbacks, metrics)
+    } else {
+        model.fit_with_metrics(x, y, cfg, val, callbacks, metrics)
+    };
+    let batches = TRAIN_BATCH_LOG
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default();
+    let vals = VAL_BATCH_LOG
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default();
+    let step_losses = TRAIN_STEP_LOSS_LOG
+        .with(|l| l.borrow_mut().take())
+        .unwrap_or_default();
+    let history = r?;
+    let params = model.trainable_parameters().into_iter().cloned().collect();
+    Ok(Out {
+        history,
+        batches,
+        val: vals,
+        params,
+        step_losses,
+    })
+}
+
+fn flat(t: &Tensor<f32>) -> Vec<f32> {
+    t.contiguous().as_slice().expect("contiguous").to_vec()
+}
+
+fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
+    ts.iter()
+        .map(|t| flat(t).iter().map(|v| v.to_bits()).collect())
+        .collect()
+}
+
+/// host と device の比較結果。`Interfered` は他テストのグローバル RNG 消費で実バッチ列がそろわなかった
+/// （比較の対象外。再試行する）。
+enum Compared {
+    Interfered,
+    Done,
+}
+
+/// 両経路を走らせて REQ-2 判定で突き合わせる。判定に落ちたら panic（回帰を再試行で隠さない）。
+#[allow(clippy::too_many_arguments)]
+fn compare<T: FitTarget>(
+    label: &str,
+    build: fn() -> Sequential,
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    val: Option<(&Tensor<f32>, &Tensor<T>)>,
+    cfg: FitConfig,
+    metrics: &[Metrics],
+) -> Compared {
+    let host = run(false, build, loss, x, y, val, cfg, &mut [], metrics).expect("host fit");
+    let dev = run(true, build, loss, x, y, val, cfg, &mut [], metrics).expect("fit_on");
+    if host.batches != dev.batches {
+        return Compared::Interfered;
+    }
+    assert!(!host.batches.is_empty(), "{label}: 学習バッチが 0 件");
+    // History（loss・val_loss・lr・件数）。
+    assert_eq!(host.history.loss.len(), dev.history.loss.len(), "{label}");
+    for (a, b) in host.history.loss.iter().zip(&dev.history.loss) {
+        assert!(composite_close_f32(*a, *b), "{label}: loss {a} / {b}");
+    }
+    assert_eq!(
+        host.history.val_loss.len(),
+        dev.history.val_loss.len(),
+        "{label}"
+    );
+    for (a, b) in host.history.val_loss.iter().zip(&dev.history.val_loss) {
+        assert!(composite_close_f32(*a, *b), "{label}: val_loss {a} / {b}");
+    }
+    assert_eq!(host.history.lr, dev.history.lr, "{label}");
+    // 有限性: 学習が NaN に発散して比較がクラス一致に潜らないようにする。
+    assert!(
+        dev.history.loss.iter().all(|v| v.is_finite()),
+        "{label}: loss が非有限 {:?}",
+        dev.history.loss
+    );
+    assert!(dev.step_losses.iter().all(|v| v.is_finite()), "{label}");
+    // 最終パラメータ。
+    assert_eq!(host.params.len(), dev.params.len(), "{label}");
+    for (i, (a, b)) in host.params.iter().zip(&dev.params).enumerate() {
+        assert_eq!(a.shape(), b.shape(), "{label}: param {i} の形状");
+        for (u, v) in flat(a).iter().zip(flat(b).iter()) {
+            assert!(composite_close_f32(*u, *v), "{label}: param {i} {u} / {v}");
+        }
+    }
+    // 検証バッチごとの logits（実際の検証 forward）。
+    assert_eq!(host.val.len(), dev.val.len(), "{label}: 検証バッチ件数");
+    for (k, (h, d)) in host.val.iter().zip(&dev.val).enumerate() {
+        assert!(
+            logits_composite_close(&h.logits, &d.logits),
+            "{label}: 検証バッチ {k} の logits"
+        );
+        // 離散結果（予測クラス）: 首位の許容区間が分離しているバッチだけ完全一致を要求する（§10 (iii)）。
+        if h.logits.shape().len() == 2 && rows_have_separated_top(&h.logits) {
+            assert_eq!(h.classes, d.classes, "{label}: 検証バッチ {k} の予測クラス");
+        }
+    }
+    // 観測（合否に使わない）: bit 一致した最終パラメータ数。
+    let exact = bits(&host.params)
+        .iter()
+        .zip(bits(&dev.params).iter())
+        .filter(|(a, b)| a == b)
+        .count();
+    eprintln!(
+        "FIT_ON_SEQ_4495 {label}: params bit 一致 {exact}/{} 件・step 数 {}",
+        host.params.len(),
+        dev.step_losses.len()
+    );
+    Compared::Done
+}
+
+/// 他テストの RNG 消費による撮り直しを最大 8 回許す。
+#[allow(clippy::too_many_arguments)]
+fn compare_retry<T: FitTarget>(
+    label: &str,
+    build: fn() -> Sequential,
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    val: Option<(&Tensor<f32>, &Tensor<T>)>,
+    cfg: FitConfig,
+    metrics: &[Metrics],
+) {
+    let _g = rng_lock();
+    for _ in 0..8 {
+        if matches!(
+            compare(label, build, loss, x, y, val, cfg, metrics),
+            Compared::Done
+        ) {
+            return;
+        }
+    }
+    panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
+}
+
+// ---------------------------------------------------------------- (a) 受理する構成
+
+#[test]
+fn a_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
+    let x = ids(&[11], 0);
+    let xv = ids(&[6], 1);
+    let (y, yv) = (labels(11, 3), labels(6, 3));
+    for shuffle in [false, true] {
+        let cfg = FitConfig::new(3, 4).shuffle(shuffle);
+        compare_retry(
+            "A",
+            model_a,
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            cfg,
+            &[Metrics::Accuracy],
+        );
+    }
+    // drop_last と検証なし。
+    compare_retry(
+        "A-drop_last",
+        model_a,
+        Loss::CrossEntropy,
+        &x,
+        &y,
+        None,
+        FitConfig::new(2, 4).drop_last(true),
+        &[],
+    );
+}
+
+#[test]
+fn b_embedding_layer_norm_sequence_mse_matches_host_fit() {
+    let x = ids(&[11, 3], 2);
+    let xv = ids(&[6, 3], 3);
+    let (y, yv) = (fdata(&[11, 3, 4], 0.2), fdata(&[6, 3, 4], 0.3));
+    for shuffle in [false, true] {
+        compare_retry(
+            "B",
+            model_b,
+            Loss::Mse,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            FitConfig::new(3, 4).shuffle(shuffle),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn c_first_layer_norm_linear_mse_matches_host_fit() {
+    let x = fdata(&[11, 5], 0.1);
+    let xv = fdata(&[6, 5], 0.7);
+    let (y, yv) = (fdata(&[11, 2], 0.2), fdata(&[6, 2], 0.3));
+    for shuffle in [false, true] {
+        compare_retry(
+            "C",
+            model_c,
+            Loss::Mse,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            FitConfig::new(3, 4).shuffle(shuffle),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn c_rank3_first_layer_norm_sequence_mse_matches_host_fit() {
+    // 先頭 LayerNorm の rank 3 入力は、直後の Linear をホストが拒否するため LayerNorm だけのモデルで見る。
+    fn only_ln() -> Sequential {
+        Sequential::new().add_layer_norm(4, 1e-5).unwrap()
+    }
+    let x = fdata(&[10, 3, 4], 0.4);
+    let y = fdata(&[10, 3, 4], 0.5);
+    compare_retry(
+        "C-rank3",
+        only_ln,
+        Loss::Mse,
+        &x,
+        &y,
+        None,
+        FitConfig::new(2, 4),
+        &[],
+    );
+}
+
+#[test]
+fn d_mha_mha_mse_matches_host_fit() {
+    let x = fdata(&[11, 3, 4], 0.1);
+    let xv = fdata(&[6, 3, 4], 0.7);
+    let (y, yv) = (fdata(&[11, 3, 4], 0.2), fdata(&[6, 3, 4], 0.3));
+    for shuffle in [false, true] {
+        compare_retry(
+            "D",
+            model_d,
+            Loss::Mse,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            FitConfig::new(3, 4).shuffle(shuffle),
+            &[],
+        );
+    }
+}
+
+/// (b) EarlyStopping の `stopped_epoch` は、`val_loss` の REQ-2 合格だけでなく実際の判断（改善の有無）を
+/// host と device で直接比べる。両経路の val_loss 列が REQ-2 で一致し、かつ改善判定の列が一致するとき、
+/// 停止 epoch も一致する（判断の分岐が許容幅の内側にまたがる入力では比較しない）。
+#[test]
+fn early_stopping_decision_matches_host_for_embedding_model() {
+    let _g = rng_lock();
+    let x = ids(&[11], 0);
+    let xv = ids(&[6], 1);
+    let (y, yv) = (labels(11, 3), labels(6, 3));
+    let cfg = FitConfig::new(6, 4);
+    let mut cb_h = [Callback::EarlyStopping(EarlyStopping::new(1))];
+    let mut cb_d = [Callback::EarlyStopping(EarlyStopping::new(1))];
+    let h = run(
+        false,
+        model_a,
+        Loss::CrossEntropy,
+        &x,
+        &y,
+        Some((&xv, &yv)),
+        cfg,
+        &mut cb_h,
+        &[],
+    )
+    .unwrap();
+    let d = run(
+        true,
+        model_a,
+        Loss::CrossEntropy,
+        &x,
+        &y,
+        Some((&xv, &yv)),
+        cfg,
+        &mut cb_d,
+        &[],
+    )
+    .unwrap();
+    // shuffle は無効（`FitConfig` の既定）で、バッチ列は乱数に依らず決まる。実バッチ列の不一致を
+    // 「他テストの RNG 消費」とみなして正常 return すると、片方が早く停止する EarlyStopping の回帰を
+    // 見逃す。全 epoch 分の `TRAIN_BATCH_LOG` は停止 epoch が違えば長さが違うため、全体の一致は求めず、
+    // 両経路が実際に走った共通 epoch の入力列（バッチごとの添字）を比べる。
+    assert!(!h.batches.is_empty() && !d.batches.is_empty());
+    let common = h.batches.len().min(d.batches.len());
+    assert_eq!(
+        h.batches[..common],
+        d.batches[..common],
+        "共通 epoch の学習バッチ列（入力列）が両経路で一致しない"
+    );
+    // 改善判定（min_delta = 0・patience = 1）の列。
+    let improves = |v: &[f32]| -> Vec<bool> {
+        let mut best = f32::INFINITY;
+        v.iter()
+            .map(|x| {
+                let better = *x < best;
+                if better {
+                    best = *x;
+                }
+                better
+            })
+            .collect()
+    };
+    let n = h.history.val_loss.len().min(d.history.val_loss.len());
+    assert!(n > 0);
+    // 共通 epoch の val_loss は REQ-2 判定で一致する。
+    for (a, b) in h.history.val_loss[..n].iter().zip(&d.history.val_loss[..n]) {
+        assert!(composite_close_f32(*a, *b), "val_loss {a} / {b}");
+    }
+    // 共通 epoch の改善判定が一致するなら、実行 epoch 数（val_loss の件数）と停止 epoch も一致しなければ
+    // ならない（一方だけが早く止まる回帰をここで検出する）。判定が許容幅の内側で分かれた入力だけは
+    // 比較せず記録にとどめる。
+    if improves(&h.history.val_loss[..n]) == improves(&d.history.val_loss[..n]) {
+        assert_eq!(
+            h.history.val_loss.len(),
+            d.history.val_loss.len(),
+            "実行 epoch 数が両経路で異なる"
+        );
+        assert_eq!(h.history.stopped_epoch, d.history.stopped_epoch);
+        assert_eq!(
+            h.batches, d.batches,
+            "実行 epoch 数が同じなのにバッチ列が異なる"
+        );
+    } else {
+        eprintln!(
+            "FIT_ON_SEQ_4495 early_stopping: 改善判定が分かれたため停止 epoch は記録のみ host {:?} / dev {:?}",
+            h.history.stopped_epoch, d.history.stopped_epoch
+        );
+    }
+}
+
+// ---------------------------------------------------------------- 葉の順序・写像
+
+#[test]
+fn leaf_order_maps_every_model_onto_chain_nodes() {
+    use super::fit_on_loop::{chain_layers, chain_nodes};
+    for (name, model) in [
+        ("A", model_a()),
+        ("B", model_b()),
+        ("C", model_c()),
+        ("D", model_d()),
+    ] {
+        let plan = model.fit_on_layer_plan("ctx").expect("plan");
+        let nodes = plan.nodes.as_ref().expect("node plan");
+        let tape = crate::tape_for(Device::Cpu).unwrap();
+        let store = model.init_fit_on_param_store(&tape, &plan).expect("store");
+        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
+        assert_eq!(leaves.len(), model.trainable_parameters().len(), "{name}");
+        assert!(chain_nodes(nodes, &leaves).is_some(), "{name}");
+        assert!(chain_layers(nodes, &leaves).is_some(), "{name}");
+        // 1 つ余らせる・足りなくすると写像は None（過不足は内部契約違反として検出される）。
+        assert!(chain_nodes(nodes, &leaves[1..]).is_none(), "{name}");
+        // P5 の公開入口は変わらず拒否する。
+        assert!(
+            matches!(
+                model.init_device_param_store(&tape),
+                Err(BackendError::Unsupported(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- (c) 拒否とエラーの対応表
+
+fn params_bits_of(m: &Sequential) -> Vec<Vec<u32>> {
+    bits(
+        &m.trainable_parameters()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn norm(e: AutodiffError) -> String {
+    format!("{e:?}").replace("Sequential::fit_on:", "Sequential::fit:")
+}
+
+/// 不正な ids は host の `fit` と同じ variant・同じ文言のエラー（同じバッチ位置）。
+#[test]
+fn invalid_ids_error_like_the_host_fit() {
+    let y = labels(6, 3);
+    for bad in [1.5f32, -1.0, f32::NAN, f32::INFINITY, VOCAB as f32, 3.0e9] {
+        let mut v: Vec<f32> = (0..6).map(|k| (k % VOCAB) as f32).collect();
+        v[4] = bad;
+        let x = Tensor::new(v, &[6]).unwrap();
+        let cfg = FitConfig::new(1, 3);
+        let h = compiled(model_a(), sgd(), Loss::CrossEntropy).fit(&x, &y, cfg);
+        let mut m = compiled(model_a(), sgd(), Loss::CrossEntropy);
+        let before = params_bits_of(&m);
+        let d = m.fit_on(Device::Cpu, &x, &y, cfg);
+        assert_eq!(
+            norm(h.expect_err("host")),
+            norm(d.expect_err("device")),
+            "bad id {bad}"
+        );
+        assert_eq!(params_bits_of(&m), before, "E2: パラメータ不変 ({bad})");
+    }
+}
+
+/// ホストが拒否する shape は、host の `fit` と同じ variant。
+#[test]
+fn host_rejected_shapes_return_the_host_error() {
+    // 系列の Embedding の直後の Linear は、ホストの Linear が rank 3 を拒否する（RankMismatch）。
+    fn emb_linear() -> Sequential {
+        Sequential::new()
+            .add_embedding(VOCAB, 4, None, 1)
+            .unwrap()
+            .add_linear(4, 2, 2)
+            .unwrap()
+    }
+    let x = ids(&[6, 3], 0);
+    let y = fdata(&[6, 3, 2], 0.1);
+    let cfg = FitConfig::new(1, 3);
+    let h = compiled(emb_linear(), sgd(), Loss::Mse).fit(&x, &y, cfg);
+    let d = compiled(emb_linear(), sgd(), Loss::Mse).fit_on(Device::Cpu, &x, &y, cfg);
+    let (h, d) = (h.expect_err("host"), d.expect_err("device"));
+    assert!(matches!(h, AutodiffError::Shape(_)), "{h:?}");
+    assert_eq!(norm(h), norm(d));
+
+    // LayerNorm の幅と x の最終軸の不一致。
+    let x = fdata(&[6, 4], 0.1);
+    let y = fdata(&[6, 2], 0.2);
+    let h = compiled(model_c(), sgd(), Loss::Mse).fit(&x, &y, cfg);
+    let d = compiled(model_c(), sgd(), Loss::Mse).fit_on(Device::Cpu, &x, &y, cfg);
+    assert!(matches!(h.expect_err("host"), AutodiffError::Shape(_)));
+    assert!(matches!(d.expect_err("device"), AutodiffError::Shape(_)));
+
+    // MHA は rank 3 が必要。
+    let x = fdata(&[6, 4], 0.1);
+    let y = fdata(&[6, 4], 0.2);
+    let h = compiled(model_d(), sgd(), Loss::Mse).fit(&x, &y, cfg);
+    let d = compiled(model_d(), sgd(), Loss::Mse).fit_on(Device::Cpu, &x, &y, cfg);
+    assert!(h.is_err() && d.is_err());
+}
+
+/// ホストは通るがチェーンが受けない構成は E1 の `Unsupported`（store を作る前。パラメータは bit 不変）。
+#[test]
+fn chain_unsupported_configs_are_rejected_by_e1_before_any_write() {
+    fn is_unsupported(e: &AutodiffError) -> bool {
+        matches!(e, AutodiffError::Backend(BackendError::Unsupported(_)))
+    }
+    let cfg = FitConfig::new(1, 3);
+
+    // 系列出力 × CrossEntropy（ids `[B, L]` → LayerNorm → `[B, L, D]`）。
+    fn emb_ln() -> Sequential {
+        Sequential::new()
+            .add_embedding(VOCAB, 4, None, 1)
+            .unwrap()
+            .add_layer_norm(4, 1e-5)
+            .unwrap()
+    }
+    let x = ids(&[6, 3], 0);
+    let yi = labels(6, 4);
+    let mut m = compiled(emb_ln(), sgd(), Loss::CrossEntropy);
+    let before = params_bits_of(&m);
+    let e = m.fit_on(Device::Cpu, &x, &yi, cfg).expect_err("seq × CE");
+    assert!(is_unsupported(&e), "{e:?}");
+    assert_eq!(params_bits_of(&m), before);
+
+    // ids が rank 3 の Embedding。
+    let x3 = ids(&[6, 3, 2], 0);
+    let y3 = fdata(&[6, 3, 2, 4], 0.1);
+    let mut m = compiled(emb_ln(), sgd(), Loss::Mse);
+    let before = params_bits_of(&m);
+    let e = m
+        .fit_on(Device::Cpu, &x3, &y3, cfg)
+        .expect_err("ids rank 3");
+    assert!(is_unsupported(&e), "{e:?}");
+    assert_eq!(params_bits_of(&m), before);
+
+    // MHA × CE（意味論が未定）。
+    let xm = fdata(&[6, 3, 4], 0.1);
+    let mut m = compiled(model_d(), sgd(), Loss::CrossEntropy);
+    let e = m.fit_on(Device::Cpu, &xm, &yi, cfg).expect_err("MHA × CE");
+    assert!(is_unsupported(&e), "{e:?}");
+
+    // Embedding → MHA → Linear（受け入れ条件 3 の構成）: 学習チェーンが MHA と他ノードの混在を受けないため
+    // E1 で拒否する。この境界が変わったら（混在が実装されたら）このテストを更新する。
+    let mixed = || {
+        Sequential::new()
+            .add_embedding(VOCAB, 4, None, 1)
+            .unwrap()
+            .add_multihead_attention(4, 2, 2)
+            .unwrap()
+            .add_linear(4, 2, 3)
+            .unwrap()
+    };
+    let mut m = compiled(mixed(), sgd(), Loss::Mse);
+    let before = params_bits_of(&m);
+    let e = m
+        .fit_on(Device::Cpu, &ids(&[6, 3], 0), &fdata(&[6, 3, 2], 0.1), cfg)
+        .expect_err("Embedding → MHA → Linear");
+    assert!(is_unsupported(&e), "{e:?}");
+    assert!(format!("{e:?}").contains("MultiheadAttention"), "{e:?}");
+    assert_eq!(params_bits_of(&m), before);
+
+    // Adam・AdamW のノード版は未対応（#4490）。
+    let xa = ids(&[6], 0);
+    let ya = labels(6, 3);
+    let mut m = compiled(
+        model_a(),
+        Optimizer::Adam(AdamConfig::default()),
+        Loss::CrossEntropy,
+    );
+    let before = params_bits_of(&m);
+    let e = m.fit_on(Device::Cpu, &xa, &ya, cfg).expect_err("Adam");
+    assert!(is_unsupported(&e), "{e:?}");
+    assert!(format!("{e:?}").contains("SGD"), "{e:?}");
+    assert_eq!(params_bits_of(&m), before);
+
+    // 検証データ側の rank も同じ検査を受ける。
+    let mut m = compiled(emb_ln(), sgd(), Loss::Mse);
+    let e = m
+        .fit_on_with_callbacks(
+            Device::Cpu,
+            &ids(&[6, 3], 0),
+            &fdata(&[6, 3, 4], 0.1),
+            cfg,
+            Some((&x3, &y3)),
+            &mut [],
+            &[],
+        )
+        .expect_err("validation ids rank 3");
+    assert!(is_unsupported(&e), "{e:?}");
+}
+
+/// CUDA・Metal は層フラグ false のまま公開入口でも拒否する（CI では `resolve_ops` が先に落ちる環境があるため、
+/// 落ちたときは別の型でも通す。拒否の本体は `fit_on_precheck_tests_4375` が純関数で固定している）。
+#[test]
+fn non_cpu_devices_never_reach_the_node_chain() {
+    let x = ids(&[6], 0);
+    let y = labels(6, 3);
+    let mut m = compiled(model_a(), sgd(), Loss::CrossEntropy);
+    let before = params_bits_of(&m);
+    let r = m.fit_on(Device::Cuda(0), &x, &y, FitConfig::new(1, 3));
+    assert!(r.is_err());
+    assert_eq!(params_bits_of(&m), before);
+}
+
+/// 感度確認: 入力 ids を 1 つ替えると結果が変わる（比較が「何を入れても通る」ものではないこと）。
+#[test]
+fn sensitivity_changing_one_id_changes_the_trained_params() {
+    let _g = rng_lock();
+    let y = labels(8, 3);
+    let x0 = ids(&[8], 0);
+    let mut v = flat(&x0);
+    v[3] = ((v[3] as usize + 1) % VOCAB) as f32;
+    let x1 = Tensor::new(v, &[8]).unwrap();
+    let cfg = FitConfig::new(2, 4);
+    let a = run(
+        true,
+        model_a,
+        Loss::CrossEntropy,
+        &x0,
+        &y,
+        None,
+        cfg,
+        &mut [],
+        &[],
+    )
+    .unwrap();
+    let b = run(
+        true,
+        model_a,
+        Loss::CrossEntropy,
+        &x1,
+        &y,
+        None,
+        cfg,
+        &mut [],
+        &[],
+    )
+    .unwrap();
+    assert_ne!(bits(&a.params), bits(&b.params));
+}

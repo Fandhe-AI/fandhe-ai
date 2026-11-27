@@ -81,7 +81,9 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
-use super::sequential::fit_on_precheck::{FitOnLayerPlan, FitOnRoute, check_memory_ops};
+use super::sequential::fit_on_precheck::{
+    FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops,
+};
 use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
 use fandhe_ai_tensor_core::{BackendError, Device};
 
@@ -639,6 +641,10 @@ mod fit_on_callbacks_tests_4377;
 // イシュー #4378: `fit_on` 系を同一デバイスの Tape 参照・CPU の `fit` と比べるテスト（実機は `#[ignore]`）。
 #[cfg(test)]
 mod fit_on_parity_tests_4378;
+
+// イシュー #4495: LayerNorm・Embedding・MHA の E1 解除（CPU）の結合テスト。
+#[cfg(test)]
+mod fit_on_seq_layers_tests_4495;
 
 // イシュー #4494: CNN 層（Conv2d・MaxPool2d・Flatten）の E1 を CPU で解除した `fit_on` のテスト。
 #[cfg(test)]
@@ -3488,6 +3494,14 @@ impl Sequential {
     /// 対応する。ただし Sigmoid・Tanh・GELU は CPU・CUDA でだけ使える（Metal・ROCm は層検査が拒否する）
     /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
     ///
+    /// **段階 3（#4495。`Device::Cpu` だけ）**: `LayerNorm`・`Embedding`・`MultiheadAttention`（`batch_first = true`）を
+    /// 含むモデルも学習・検証できる（CUDA・Metal は層ごとの能力フラグが false のため `Unsupported`）。
+    /// 受理する構成は、Embedding は先頭にだけ置き（x は ids の f32 整数値で rank 1 か 2）、LayerNorm・Linear が
+    /// 続く列（Linear の直後に活性化 1 つ。LayerNorm の直後には置けない）か、MultiheadAttention だけの列
+    /// （x・y は rank 3）。MHA と Linear・LayerNorm・Embedding の混在、系列出力（rank 3）や MHA 列と
+    /// `CrossEntropy` の組合せ、Adam・AdamW は `Unsupported`（SGD〈momentum = 0〉と `Mse`、出力が rank 2 の
+    /// 構成の `CrossEntropy` だけ）。
+    ///
     /// `Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより
     /// 新しい重みを含みうる（呼び出し前の状態へ戻すのはホストのモデル・optimizer の状態・学習率で、
     /// callback の副作用〈ファイル・ログ・最良値〉は巻き戻さない。確実に分けたい場合は呼び出しごとに新しい
@@ -3499,7 +3513,7 @@ impl Sequential {
     ///   `accumulate_steps == 0` 等）は、同じ位置で同じ型・同じ variant を返す（E1 より先）。
     /// - CPU デバイスだけ、`Conv2d`・`MaxPool2d`・`Flatten`（`start_dim = 1`・`end_dim = 3`）と `Linear` の列
     ///   （CNN。SGD〈`momentum = 0`〉だけ。#4494）を学習できる。CUDA・Metal・ROCm では `Unsupported`。
-    /// - GPU 固有の未対応（段階 1 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
+    /// - GPU 固有の未対応（段階 1・段階 3 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
     ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
     ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
     ///   同じ述語）・AMP・param groups・`accumulate_steps > 1`・
@@ -3649,9 +3663,10 @@ impl Sequential {
         config: &FitConfig,
         compiled: &Compiled,
         callbacks: &[Callback],
-        has_validation: bool,
+        shapes: FitOnInputShapes<'_>,
         has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
+        let has_validation = shapes.validation_x.is_some();
         let ctx = format!("Sequential::{method}");
         let bk = AutodiffError::Backend;
         let unsup = |msg: String| AutodiffError::Backend(BackendError::Unsupported(msg));
@@ -3662,11 +3677,13 @@ impl Sequential {
         // 3) モデル（層の許可リスト）。
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
         plan.check_device_activations(device, &ctx).map_err(bk)?;
-        // CNN 層（Conv2d・MaxPool2d・Flatten）は CPU の常駐チェーンだけが対応する（#4494。§6）。
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
+        // デバイスの層フラグ（CPU だけ true）を常駐チェーンの静的検証より先に判定する。
         plan.check_device_layers(device, &ctx).map_err(bk)?;
         // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
         // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
-        // dense の述語は使わない）。
+        // dense の述語は使わない）。ノード経路は `validate_nodes` が済ませてある（`check_chain_static` が
+        // 何もしない）。
         if matches!(plan.route, FitOnRoute::Dense) {
             plan.check_chain_static(&ctx).map_err(bk)?;
         }
@@ -3689,11 +3706,18 @@ impl Sequential {
         // 5) optimizer。
         match &compiled.optimizer {
             OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {
-                // CNN 経路のノード列チェーンは SGD 固定（Adam 系の入口は #4490・所有者承認待ち）。
+                // ノード列のチェーン（CNN・LayerNorm・Embedding・MHA）は SGD 固定（Adam 系の入口は #4490・
+                // 所有者承認待ち）。store 生成前に拒否する。
                 if matches!(plan.route, FitOnRoute::Conv(_)) {
                     return Err(unsup(format!(
                         "{ctx}: CNN（Conv2d・MaxPool2d・Flatten）を含むモデルの GPU 学習ループは SGD〈momentum = 0〉\
                          だけに対応する（ノード列の常駐チェーンは SGD 固定。Adam・AdamW は #4490 の承認後）"
+                    )));
+                }
+                if plan.nodes.is_some() {
+                    return Err(unsup(format!(
+                        "{ctx}: LayerNorm・Embedding・MultiheadAttention を含むモデルの GPU の学習ループは \
+                         SGD（momentum = 0）だけ対応（Adam・AdamW のノード版は未対応。#4490）"
                     )));
                 }
             }
@@ -3721,6 +3745,15 @@ impl Sequential {
                     compiled.optimizer
                 )));
             }
+        }
+        // 5.5) ノード経路の入力 shape（学習 x・検証 x）。ホストも受け付けるがチェーンが受けない構成
+        // だけを `Unsupported` にする（ホストが拒否する shape は従来どおりバッチごとの
+        // `host_forward_shape_check` が同じ variant で返す。#4495 計画 §4.3）。
+        plan.check_nodes_input(shapes.train_x, compiled.loss, &ctx, "学習データ")
+            .map_err(bk)?;
+        if let Some(vx) = shapes.validation_x {
+            plan.check_nodes_input(vx, compiled.loss, &ctx, "検証データ")
+                .map_err(bk)?;
         }
         // 6) 組合せ。
         if compiled.amp.is_some() {
@@ -4246,7 +4279,10 @@ impl Sequential {
                 &config,
                 &compiled,
                 callbacks,
-                validation.is_some(),
+                FitOnInputShapes {
+                    train_x: x.shape(),
+                    validation_x: validation.map(|(xv, _)| xv.shape()),
+                },
                 !metrics.is_empty(),
             ) {
                 Ok(plan) => Some((device, plan)),

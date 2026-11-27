@@ -694,11 +694,13 @@ fn rejected_inputs_do_not_change_params_or_poison() {
     assert_ne!(bits(&before[2]), bits(&after[2]));
 }
 
-/// P5 の公開入口の判定は変わらない: Embedding を含むモデルは引き続き `fit_on` 経路（`init_device_param_store`）で
-/// `Unsupported`。
+/// P5 の公開入口の判定は変わらない: Embedding を含むモデルは引き続き `init_device_param_store` で
+/// `Unsupported`。`fit_on` の E1 は #4495 で CPU に限り受理する。
 #[test]
-fn fit_on_layer_plan_still_rejects_embedding() {
+fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
     let f = fixture(emb(9, 5, None), &[Lin(4, Nn)]);
+    let plan = f.model.fit_on_layer_plan("Sequential::fit_on").unwrap();
+    assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
     assert!(f.model.contains_resident_unsupported_layer());
     assert!(matches!(
         f.model.init_device_param_store(&f.tape),

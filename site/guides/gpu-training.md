@@ -71,13 +71,28 @@ CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品
 - optimizer は `Sgd`（`momentum = 0`）だけです。`Adam`・`AdamW` は `Unsupported` です
 - `LayerNorm`・`Embedding`・`MultiheadAttention` との混在は未対応です
 
+## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU のみ）
+
+| 構成 | 対応 |
+|---|---|
+| `Embedding`（先頭だけ。x は ids の整数値の f32 で rank 1 `[B]` か rank 2 `[B, L]`）→ `Linear`・`LayerNorm` の列 | 対応（SGD・`Mse`。出力が rank 2 なら `CrossEntropy` も） |
+| 先頭が `LayerNorm`（x は rank 2 か rank 3）→ `Linear`・`LayerNorm` の列 | 対応（同上） |
+| `MultiheadAttention`（`batch_first = true`）だけの列（x・y は rank 3） | 対応（SGD・`Mse` のみ） |
+| `MultiheadAttention` と `Linear`・`LayerNorm`・`Embedding` の混在（例: `Embedding → MultiheadAttention → Linear`） | 未対応 |
+| 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ | 未対応 |
+| `Adam`・`AdamW` | 未対応（SGD の `momentum = 0` だけ） |
+
+`Linear` の直後には活性化を 1 つ置けますが、`LayerNorm`・`Embedding`・`MultiheadAttention` の直後には置けません。
+ホストの `fit` が受け付けない shape（例: 系列の `Embedding` の直後の `Linear`）は、`fit` と同じエラーになります。
+
 ## 未対応（`Unsupported` になるもの）
 
 次の構成は学習を始める前の静的な事前検査で拒否され、
 `AutodiffError::Backend(BackendError::Unsupported(String))` が返ります。
 
-- 層: 上の表にない層すべて。CUDA・Metal・ROCm の `Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
-  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は対応予定ですが、現時点では未対応です。
+- 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
+  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU（`Device::Cpu`）だけ**、上の構成に限って対応しています。
+  CUDA・Metal・ROCm では `Unsupported` です（対応予定）
   `add_transformer_encoder` は扱いが未定で、現時点では未対応です。`gelu_tanh` も対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、

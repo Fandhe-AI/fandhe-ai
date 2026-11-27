@@ -23,8 +23,9 @@
 //!   構成が出たら止めて所有者へ戻す。
 //!
 //! # 範囲外
-//! CUDA・Metal・ROCm の LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は LayerNorm を
-//! 引き続き `Unsupported` で拒否する（`fit_on_precheck_tests_4375`）。Adam／AdamW の optimizer 入口は
+//! CUDA・Metal・ROCm の LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
+//! CPU だけで受理する（#4495。`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。
+//! CUDA・Metal は層フラグ false のまま拒否する。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
@@ -409,10 +410,14 @@ fn cpu_layer_norm_chain_trains_and_loss_decreases() {
     );
 }
 
-/// `fit_on` の事前検査（E1）は LayerNorm を引き続き `Unsupported` で拒否する（本イシューは内部チェーンまで）。
+/// P5 の公開入口（`init_device_param_store`）は LayerNorm を引き続き `Unsupported` で拒否する。`fit_on` の
+/// E1 は #4495 で CPU に限り受理し、CUDA・Metal は層フラグ false のまま拒否する。
 #[test]
-fn fit_on_layer_plan_still_rejects_layer_norm() {
+fn p5_entry_still_rejects_layer_norm_but_fit_on_plan_accepts_it_on_cpu() {
     let model = build_model(6, &[Lin(8, Relu), Ln, Lin(5, Nn)]);
+    let plan = model.fit_on_layer_plan("Sequential::fit_on").unwrap();
+    assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
+    assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_err());
     assert!(model.contains_resident_unsupported_layer());
     let tape = crate::tape_for(Device::Cpu).unwrap();
     assert!(matches!(

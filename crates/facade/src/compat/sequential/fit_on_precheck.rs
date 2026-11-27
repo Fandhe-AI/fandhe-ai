@@ -25,7 +25,9 @@
 //! store の生成・転送・モデルとロガーへの副作用は一切ない（副作用なしの純関数）。
 //! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
 
+use super::fit_on_nodes::{self, FitOnNode};
 use super::*;
+use crate::compat::Loss;
 use fandhe_ai_autodiff::optim::DeviceParamStore;
 use fandhe_ai_autodiff::optim::resident_train_chain::check_chain_static_layout;
 use fandhe_ai_tensor_core::{BackendOps, Conv2dParams, Device, Pool2dParams};
@@ -47,9 +49,15 @@ pub(in crate::compat) struct FitOnLinearStep {
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::compat) struct FitOnLayerPlan {
     /// 経路。Dense（段階 1）のとき `steps` が結線計画、Conv（段階 2・CNN）のとき `steps` は空で
-    /// [`FitOnRoute::Conv`] のノード列が結線計画になる（#4494）。
+    /// [`FitOnRoute::Conv`] のノード列が結線計画になる（#4494）。ノード経路（#4495）のときは
+    /// `route` は `Dense` のまま `nodes` が `Some` になる（`steps` は空）。
     pub(in crate::compat) route: FitOnRoute,
+    /// Linear 経路（段階 1。Linear と直後の活性化だけ）の結線計画。ノード経路・CNN 経路のときは空。
     pub(in crate::compat) steps: Vec<FitOnLinearStep>,
+    /// ノード経路（LayerNorm・Embedding・MHA を 1 つ以上含むモデル。イシュー #4495）の計画。
+    /// `Some` のとき `steps` は空で、学習・検証・要約・幅の判定はこちらを使う。Linear だけのモデルは
+    /// 従来どおり `None`（挙動を変えない）。
+    pub(in crate::compat) nodes: Option<Vec<FitOnNode>>,
     /// ホスト forward が形状検査をする層（Linear と、p = 0 でも rank 4 を要求する Dropout2d）を
     /// 元の層順に並べたもの。`run_fit_on` が「ホストの `fit` と同じ形状エラー」を同じバッチ位置で返す
     /// ために使う（決定記録 §9。恒等層を列から外した `steps` だけでは再現できない）。
@@ -111,6 +119,12 @@ pub(in crate::compat) enum ForwardCheck {
     },
     /// p = 0 の Dropout2d。恒等写像だが `dropout2d_forward` は p = 0 でも rank 4 を要求する。
     Dropout2d,
+    /// Embedding（イシュー #4495）。ids の shape の末尾へ `dim` を足す（`Embedding::forward`）。
+    Embedding { dim: usize },
+    /// LayerNorm（最終軸が `hidden` と一致する必要がある。`Var::layer_norm` の形状検査）。
+    LayerNorm { hidden: usize },
+    /// MultiheadAttention（rank 3 `[B, L, E]` で最終軸が `E`）。
+    Mha { embed_dim: usize },
 }
 
 impl FitOnLayerPlan {
@@ -121,6 +135,11 @@ impl FitOnLayerPlan {
     /// 恒等層を外した列で判定する（決定記録 §9。`predict_chain_layout_is_buildable` は元の層列を
     /// 見るため p = 0 の Dropout を含むモデルを誤って拒否する。P1 指摘の是正）。
     pub(in crate::compat) fn eval_chain_is_buildable(&self) -> bool {
+        // ノード経路（#4495）は、学習側の静的検証（`validate_nodes`）を通った計画だけがここへ来る。
+        // 検証の eval 入口（`evaluate_device_chain_layers`）はその範囲を含む（一致テストで固定）。
+        if self.nodes.is_some() {
+            return true;
+        }
         // CNN 経路の eval（`evaluate_device_chain_layers`）は学習チェーンと同じ範囲で、構造検査
         // （`fit_on_layer_plan`）を通った計画ならすべて組める。
         if matches!(self.route, FitOnRoute::Conv(_)) {
@@ -182,6 +201,44 @@ impl FitOnLayerPlan {
                         ));
                     }
                 }
+                ForwardCheck::Embedding { dim } => cur.push(*dim),
+                ForwardCheck::LayerNorm { hidden } => {
+                    // `Var::layer_norm` は最終軸を hidden とみなし、γ・β の shape `[normalized]` と照合する。
+                    let Some(&last) = cur.last() else {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::RankMismatch {
+                                expected: 1,
+                                actual: 0,
+                            },
+                        ));
+                    };
+                    if last != *hidden {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: vec![*hidden],
+                                rhs: vec![last],
+                            },
+                        ));
+                    }
+                }
+                ForwardCheck::Mha { embed_dim } => {
+                    if cur.len() != 3 {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::RankMismatch {
+                                expected: 3,
+                                actual: cur.len(),
+                            },
+                        ));
+                    }
+                    if cur[2] != *embed_dim {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: cur.clone(),
+                                rhs: vec![*embed_dim],
+                            },
+                        ));
+                    }
+                }
             }
         }
         Ok(cur)
@@ -219,6 +276,9 @@ impl FitOnLayerPlan {
     /// 最終出力が rank 2 `[N, C]` のときの C（最終 Linear の幅）。Dense は最終 Linear、CNN 経路は最終ノードが
     /// Linear のときだけ `Some`（Conv・Pool・Flatten 終わりの rank 4 出力などは `None`）。
     pub(in crate::compat) fn final_out_features(&self) -> Option<usize> {
+        if let Some(nodes) = &self.nodes {
+            return nodes.last().map(FitOnNode::out_width);
+        }
         match &self.route {
             FitOnRoute::Dense => self.steps.last().map(|s| s.out_features),
             FitOnRoute::Conv(nodes) => match nodes.last() {
@@ -231,6 +291,24 @@ impl FitOnLayerPlan {
     /// 計画が消費する学習パラメータの個数（層順に weight → bias〈ある場合のみ〉。
     /// `trainable_parameters().len()` との一致検査に使う）。
     pub(in crate::compat) fn param_count(&self) -> usize {
+        // ノード経路（#4495）は `steps` が空なので、`nodes` を走査して数える（走査しないと常に 0 になり
+        // 件数検査が効かない）。
+        if let Some(nodes) = &self.nodes {
+            return nodes
+                .iter()
+                .map(|n| match *n {
+                    FitOnNode::Embedding { .. } => 1,
+                    FitOnNode::LayerNorm {
+                        has_weight,
+                        has_bias,
+                        ..
+                    } => usize::from(has_weight) + usize::from(has_bias),
+                    FitOnNode::Linear { has_bias, .. } => 1 + usize::from(has_bias),
+                    // q・k・v・out の 4 射影それぞれが weight（+ bias）を持つ。
+                    FitOnNode::Mha { has_bias, .. } => 4 * (1 + usize::from(has_bias)),
+                })
+                .sum();
+        }
         match &self.route {
             FitOnRoute::Dense => self.steps.iter().map(|s| 1 + usize::from(s.has_bias)).sum(),
             FitOnRoute::Conv(nodes) => nodes
@@ -246,6 +324,13 @@ impl FitOnLayerPlan {
 
     /// 理由文・ログ用の 1 行要約（層添字・bias・活性化）。
     pub(in crate::compat) fn summary(&self) -> String {
+        if let Some(nodes) = &self.nodes {
+            return nodes
+                .iter()
+                .map(|n| format!("{}:{}", n.layer_index(), n.kind()))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
         self.steps
             .iter()
             .map(|s| {
@@ -282,6 +367,10 @@ enum Class {
     Flatten(usize, usize),
     /// p = 0 の Dropout 系（恒等写像として列から外す）。
     Identity,
+    /// LayerNorm・Embedding・MHA（ノード経路。イシュー #4495）。
+    LayerNorm,
+    Embedding,
+    Mha,
 }
 
 /// デバイス種別ごとの常駐学習チェーン向け静的能力（実装の有無だけ。初期化は伴わない）。
@@ -297,6 +386,13 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// backward）を実装するか。Metal・ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
     /// 落とさず E1 で拒否する）。
     pub(in crate::compat) resident_activations: bool,
+    /// 常駐チェーンの LayerNorm ノード（forward・backward 部品）を実装するか（イシュー #4495。
+    /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA・Metal は #4510・#4521）。
+    pub(in crate::compat) layer_norm: bool,
+    /// 常駐チェーンの Embedding ノードを実装するか。
+    pub(in crate::compat) embedding: bool,
+    /// 常駐チェーンの MultiheadAttention ノードを実装するか。
+    pub(in crate::compat) multihead_attention: bool,
     /// 常駐チェーンの CNN 部品（Conv2d・MaxPool2d の forward・backward。Flatten は metadata だけ）を
     /// 実装するか。CPU だけ true（#4494）。CUDA・Metal・ROCm は既定の `Unsupported` のまま E1 で拒否し、
     /// 解除は #4510・#4521（実機の結合テストを含む）が担当する。
@@ -308,17 +404,27 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
         Device::Cpu => DeviceFitCaps {
             memory_ops: true,
             resident_activations: true,
+            layer_norm: true,
+            embedding: true,
+            multihead_attention: true,
             cnn_layers: true,
         },
+        // CUDA は層フラグを #4510 で true にするまで false（E1 で拒否する。暗黙の CPU フォールバックはしない）。
         Device::Cuda(_) => DeviceFitCaps {
             memory_ops: true,
             resident_activations: true,
+            layer_norm: false,
+            embedding: false,
+            multihead_attention: false,
             cnn_layers: false,
         },
         #[cfg(target_os = "macos")]
         Device::Metal => DeviceFitCaps {
             memory_ops: true,
             resident_activations: false,
+            layer_norm: false,
+            embedding: false,
+            multihead_attention: false,
             cnn_layers: false,
         },
         // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
@@ -326,6 +432,9 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
         _ => DeviceFitCaps {
             memory_ops: false,
             resident_activations: false,
+            layer_norm: false,
+            embedding: false,
+            multihead_attention: false,
             cnn_layers: false,
         },
     }
@@ -364,6 +473,10 @@ impl FitOnLayerPlan {
     /// 活性化がない）と最終出力幅 0 を store 生成前に `Unsupported` で拒否する（決定記録 §4 E1・§6）。
     /// 末尾活性化は fit の入口が許す側（`allow_final_activation = true`）で判定する。
     pub(in crate::compat) fn check_chain_static(&self, ctx: &str) -> Result<(), BackendError> {
+        // ノード経路は `fit_on_nodes::validate_nodes`（`fit_on_layer_plan` が呼び済み）が同じ位置づけ。
+        if self.nodes.is_some() {
+            return Ok(());
+        }
         let layers: Vec<(Activation, usize)> = self
             .steps
             .iter()
@@ -386,6 +499,28 @@ impl FitOnLayerPlan {
         device: Device,
         ctx: &str,
     ) -> Result<(), BackendError> {
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）は `DeviceFitCaps` の層フラグで判定する
+        // （CUDA・Metal は #4510・#4521 までここで拒否する）。
+        if let Some(nodes) = &self.nodes {
+            let caps = device_fit_caps(device);
+            for n in nodes {
+                let ok = match n {
+                    FitOnNode::Embedding { .. } => caps.embedding,
+                    FitOnNode::LayerNorm { .. } => caps.layer_norm,
+                    FitOnNode::Mha { .. } => caps.multihead_attention,
+                    FitOnNode::Linear { .. } => true,
+                };
+                if !ok {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {}（{}）はこのデバイスのバックエンドが常駐チェーンの部品を\
+                         実装しないため GPU の学習ループでは未対応（CPU だけ対応。決定記録 §9 段階 3）",
+                        n.layer_index(),
+                        n.kind()
+                    )));
+                }
+            }
+            return Ok(());
+        }
         let FitOnRoute::Conv(nodes) = &self.route else {
             return Ok(());
         };
@@ -416,6 +551,26 @@ impl FitOnLayerPlan {
         device: Device,
         ctx: &str,
     ) -> Result<(), BackendError> {
+        // ノード経路（#4495）の Linear 直後の活性化も同じ能力フラグで判定する。
+        if let Some(nodes) = &self.nodes {
+            if device_fit_caps(device).resident_activations {
+                return Ok(());
+            }
+            for n in nodes {
+                if let FitOnNode::Linear {
+                    layer_index,
+                    activation: act @ (Activation::Sigmoid | Activation::Tanh | Activation::Gelu),
+                    ..
+                } = *n
+                {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスのバックエンドが\
+                         常駐チェーンの活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）"
+                    )));
+                }
+            }
+            return Ok(());
+        }
         if device_fit_caps(device).resident_activations {
             return Ok(());
         }
@@ -430,6 +585,62 @@ impl FitOnLayerPlan {
                     s.layer_index, s.activation
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+/// E1 に渡す入力の shape（学習 x・検証 x。`validation_split` 後の実効値。イシュー #4495）。
+#[derive(Debug, Clone, Copy)]
+pub(in crate::compat) struct FitOnInputShapes<'a> {
+    pub(in crate::compat) train_x: &'a [usize],
+    pub(in crate::compat) validation_x: Option<&'a [usize]>,
+}
+
+impl FitOnLayerPlan {
+    /// ノード経路の入力 shape の静的検査（イシュー #4495。計画 §4.3）。
+    ///
+    /// `Unsupported` にするのは「ホストの forward は通るが常駐チェーンが受けない」構成に限る:
+    /// ids が rank 3 以上の Embedding 先頭、rank 2・3 以外の x の LayerNorm 先頭、出力が rank 2 でない
+    /// CrossEntropy（MHA 列・系列出力のトークン単位 CE は意味論が未定で未対応）。ホストの forward が
+    /// 拒否する shape は先取りせず、バッチごとの [`Self::host_forward_shape_check`] が同じ variant で
+    /// 返す。Linear だけの計画では何もしない。
+    pub(in crate::compat) fn check_nodes_input(
+        &self,
+        x_shape: &[usize],
+        loss: Loss,
+        ctx: &str,
+        what: &str,
+    ) -> Result<(), BackendError> {
+        let Some(nodes) = &self.nodes else {
+            return Ok(());
+        };
+        let Ok(out_shape) = self.host_forward_shape_check(x_shape) else {
+            return Ok(());
+        };
+        let rank = x_shape.len();
+        match nodes.first() {
+            Some(FitOnNode::Embedding { layer_index, .. }) if rank > 2 => {
+                return Err(unsupported(format!(
+                    "{ctx}: {what}の ids が rank {rank}（層 {layer_index} の Embedding）。常駐チェーンは\
+                     ids が rank 1 `[B]` か rank 2 `[B, L]` のときだけ対応（GPU の学習ループでは未対応）"
+                )));
+            }
+            Some(FitOnNode::LayerNorm { layer_index, .. }) if !matches!(rank, 2 | 3) => {
+                return Err(unsupported(format!(
+                    "{ctx}: {what}の x が rank {rank}（層 {layer_index} の LayerNorm 先頭）。常駐チェーンは\
+                     rank 2 `[N, D]` か rank 3 `[B, L, D]` のときだけ対応（GPU の学習ループでは未対応）"
+                )));
+            }
+            _ => {}
+        }
+        if loss == Loss::CrossEntropy && out_shape.len() != 2 {
+            return Err(unsupported(format!(
+                "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
+                 shape は rank {}。MHA 列・系列出力のトークン単位 CE は意味論が未定で GPU の学習\
+                 ループでは未対応。決定記録 §17 #4495）",
+                out_shape.len()
+            )));
         }
         Ok(())
     }
@@ -555,6 +766,13 @@ impl Sequential {
                 }
                 // 恒等層は呼び出し側が除いてある。
                 Class::Identity => {}
+                // ノード経路の層は `fit_on_node_plan` へ分岐済みで、Conv 経路には混在させない。
+                Class::LayerNorm | Class::Embedding | Class::Mha => {
+                    return Err(bad(
+                        i,
+                        "LayerNorm・Embedding・MultiheadAttention は CNN 経路と同じモデルに置けない",
+                    ));
+                }
             }
             idx += 1;
         }
@@ -582,6 +800,27 @@ impl Sequential {
         tape: &Tape,
         plan: &FitOnLayerPlan,
     ) -> Result<DeviceParamStore, BackendError> {
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）は、公開入口が拒否する層を fit_on 専用の判定
+        // （`contains_fit_on_unsupported_layer`）で絞って通す。
+        if plan.nodes.is_some() {
+            if self.contains_fit_on_unsupported_layer() {
+                return Err(BackendError::Unsupported(
+                    "Sequential::fit_on: 常駐チェーンが対応しない層を含む（内部契約違反）"
+                        .to_string(),
+                ));
+            }
+            self.reject_untracked_parametric_layer_resident("Sequential::fit_on")?;
+            let params = self.trainable_parameters();
+            if params.len() != plan.param_count() {
+                return Err(BackendError::InvalidArgument(format!(
+                    "Sequential::fit_on: 結線計画（パラメータ {} 個）と trainable_parameters（{} 個）が\
+                     一致しない（内部契約違反。fail-closed）",
+                    plan.param_count(),
+                    params.len()
+                )));
+            }
+            return DeviceParamStore::new(&tape.0, &params);
+        }
         if matches!(plan.route, FitOnRoute::Dense) {
             return self.init_device_param_store(tape);
         }
@@ -693,6 +932,21 @@ impl Sequential {
                 }
                 // Flatten は trait に判別子がないため Tanh と同じく spec で判別する。
                 LayerSpec::Flatten { start_dim, end_dim } => Class::Flatten(*start_dim, *end_dim),
+                // ノード経路（#4495）。実体との一致を多層防御する。
+                LayerSpec::LayerNorm { .. } if layer.as_layer_norm().is_some() => Class::LayerNorm,
+                LayerSpec::Embedding { .. } if layer.as_embedding().is_some() => Class::Embedding,
+                LayerSpec::MultiheadAttention { .. }
+                | LayerSpec::MultiheadAttentionConfig { .. }
+                    if layer.as_multihead_attention().is_some() =>
+                {
+                    Class::Mha
+                }
+                LayerSpec::LayerNorm { .. }
+                | LayerSpec::Embedding { .. }
+                | LayerSpec::MultiheadAttention { .. }
+                | LayerSpec::MultiheadAttentionConfig { .. } => {
+                    return Err(reject(i, spec, "構成記録と実体が食い違うため未対応"));
+                }
                 LayerSpec::Dropout { p }
                 | LayerSpec::Dropout2d { p }
                 | LayerSpec::AlphaDropout { p } => dropout(i, spec, *p)?,
@@ -712,12 +966,10 @@ impl Sequential {
                 | LayerSpec::Unflatten { .. }
                 | LayerSpec::Permute { .. }
                 | LayerSpec::Transpose { .. }
-                | LayerSpec::LayerNorm { .. }
                 | LayerSpec::RmsNorm { .. }
                 | LayerSpec::BatchNorm1d { .. }
                 | LayerSpec::BatchNorm2d { .. }
                 | LayerSpec::BatchNorm3d { .. }
-                | LayerSpec::Embedding { .. }
                 | LayerSpec::Mish
                 | LayerSpec::Selu
                 | LayerSpec::Softsign
@@ -735,8 +987,6 @@ impl Sequential {
                 | LayerSpec::Glu { .. }
                 | LayerSpec::PRelu { .. }
                 | LayerSpec::EmbeddingBag { .. }
-                | LayerSpec::MultiheadAttention { .. }
-                | LayerSpec::MultiheadAttentionConfig { .. }
                 | LayerSpec::TransformerEncoder { .. }
                 | LayerSpec::TransformerDecoderLayer { .. }
                 | LayerSpec::Transformer { .. }
@@ -778,16 +1028,28 @@ impl Sequential {
             kept.push((i, class));
         }
 
-        // 2) 多層防御: 拒否リスト方式の既存判定にも掛ける。CNN 層（Conv2d・MaxPool2d）を含む計画は、
-        // 共有の `contains_resident_unsupported_layer`（P5 の入口と共有で、Conv2d・Pooling を一律拒否する）を
-        // 変えずに、CNN 層だけを許す同じ述語（`layer_is_resident_unsupported(_, true)`）で判定する。
+        // 2) 多層防御: 拒否リスト方式の既存判定にも掛ける。ノード経路の層（LayerNorm・Embedding・MHA）を
+        // 含むときは、それらだけを許す fit_on 専用の判定、CNN 層（Conv2d・MaxPool2d）を含む計画は CNN 層だけを
+        // 許す同じ述語（`layer_is_resident_unsupported(_, true)`）で判定する（共有の
+        // `contains_resident_unsupported_layer` は P5 の公開入口が使うため変えない）。
+        let has_node_layer = kept
+            .iter()
+            .any(|(_, c)| matches!(c, Class::LayerNorm | Class::Embedding | Class::Mha));
         let is_conv_route = kept.iter().any(|(_, c)| {
             matches!(
                 c,
                 Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..)
             )
         });
-        let defence_hit = if is_conv_route {
+        if has_node_layer && is_conv_route {
+            return Err(unsupported(format!(
+                "{ctx}: Conv2d・MaxPool2d・Flatten と LayerNorm・Embedding・MultiheadAttention を同じモデルに \
+                 置く構成は GPU の学習ループでは未対応（fail-closed）"
+            )));
+        }
+        let defence_hit = if has_node_layer {
+            self.contains_fit_on_unsupported_layer()
+        } else if is_conv_route {
             layers
                 .iter()
                 .any(|l| Self::layer_is_resident_unsupported(&**l, true))
@@ -801,6 +1063,9 @@ impl Sequential {
         }
 
         // 3) 構造の検査（p = 0 の Dropout 系を外した列）。
+        if has_node_layer {
+            return self.fit_on_node_plan(ctx, &kept);
+        }
         let seq: Vec<&(usize, Class)> = kept
             .iter()
             .filter(|(_, c)| !matches!(c, Class::Identity))
@@ -856,6 +1121,12 @@ impl Sequential {
                         )));
                     }
                     Class::Identity => {}
+                    // ノード経路の層は `fit_on_node_plan` へ分岐済みのため到達しない。
+                    Class::LayerNorm | Class::Embedding | Class::Mha => {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i} は内部の経路判定と食い違う（fail-closed）"
+                        )));
+                    }
                 }
             }
         }
@@ -900,6 +1171,174 @@ impl Sequential {
         Ok(FitOnLayerPlan {
             route,
             steps,
+            nodes: None,
+            forward_checks,
+        })
+    }
+
+    /// ノード経路（LayerNorm・Embedding・MHA を含むモデル。イシュー #4495）の計画を作る。
+    /// `kept` は分類済みの層（添字つき）。p = 0 の Dropout 系は外し、Linear の直後の活性化を畳み込む。
+    /// 構造の静的検証は [`fit_on_nodes::validate_nodes`]（チェーンの規則の写し）。
+    fn fit_on_node_plan(
+        &self,
+        ctx: &str,
+        kept: &[(usize, Class)],
+    ) -> Result<FitOnLayerPlan, BackendError> {
+        let layers = self.inner.layers();
+        // 再パラメータ化（`LayerSpec::Reparam`）は分類（`fit_on_layer_plan`）で拒否済み。ノード計画でも
+        // 実体を読む前に fail-closed で再確認する（生の重みを有効重みと誤読する経路を作らない。#3048）。
+        if self
+            .specs
+            .iter()
+            .any(|s| matches!(s, LayerSpec::Reparam { .. }))
+            || layers
+                .iter()
+                .any(|l| l.as_linear().is_some_and(|lin| lin.is_parametrized()))
+        {
+            return Err(unsupported(format!(
+                "{ctx}: 再パラメータ化した層は GPU の学習ループでは未対応"
+            )));
+        }
+        let mut nodes: Vec<FitOnNode> = Vec::new();
+        let mut iter = kept
+            .iter()
+            .filter(|(_, c)| !matches!(c, Class::Identity))
+            .peekable();
+        while let Some((i, class)) = iter.next() {
+            let i = *i;
+            match class {
+                Class::Linear => {
+                    let (has_bias, out_features) = layers[i]
+                        .as_linear()
+                        .map(|l| {
+                            (
+                                l.bias().is_some(),
+                                l.weight().shape().get(1).copied().unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((false, 0));
+                    let activation = match iter.peek() {
+                        Some((_, Class::Act(a))) => {
+                            let a = *a;
+                            iter.next();
+                            a
+                        }
+                        _ => Activation::None,
+                    };
+                    nodes.push(FitOnNode::Linear {
+                        layer_index: i,
+                        has_bias,
+                        out_features,
+                        activation,
+                    });
+                }
+                Class::Act(_) => {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭・連続する活性化・\
+                         LayerNorm／Embedding／MHA の直後の活性化は GPU の学習ループでは未対応。\
+                         決定記録 §9 段階 3）"
+                    )));
+                }
+                Class::LayerNorm => {
+                    let (hidden, eps) = match &self.specs[i] {
+                        LayerSpec::LayerNorm {
+                            normalized_size,
+                            eps,
+                        } => (*normalized_size, *eps),
+                        _ => (0, 0.0),
+                    };
+                    let (has_weight, has_bias) = layers[i]
+                        .as_layer_norm()
+                        .map(|l| (l.weight().is_some(), l.bias().is_some()))
+                        .unwrap_or((false, false));
+                    nodes.push(FitOnNode::LayerNorm {
+                        layer_index: i,
+                        hidden,
+                        eps,
+                        has_weight,
+                        has_bias,
+                    });
+                }
+                Class::Embedding => {
+                    let (num_embeddings, dim, padding_idx) = layers[i]
+                        .as_embedding()
+                        .map(|e| (e.num_embeddings(), e.embedding_dim(), e.padding_idx()))
+                        .unwrap_or((0, 0, None));
+                    nodes.push(FitOnNode::Embedding {
+                        layer_index: i,
+                        num_embeddings,
+                        dim,
+                        padding_idx,
+                    });
+                }
+                Class::Mha => {
+                    let Some(m) = layers[i].as_multihead_attention() else {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（MultiheadAttention）の実体を取得できない（fail-closed）"
+                        )));
+                    };
+                    if !m.batch_first() || m.kdim() != m.embed_dim() || m.vdim() != m.embed_dim() {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（MultiheadAttention）は batch_first = true かつ \
+                             kdim = vdim = embed_dim の self-attention だけ GPU の学習ループに対応"
+                        )));
+                    }
+                    let has_bias = m.q_proj().bias().is_some();
+                    nodes.push(FitOnNode::Mha {
+                        layer_index: i,
+                        embed_dim: m.embed_dim(),
+                        num_heads: m.num_heads(),
+                        has_bias,
+                    });
+                }
+                Class::Identity => {}
+                Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..) => {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {i} は LayerNorm・Embedding・MultiheadAttention と同じモデルに置けない\
+                         （Conv2d・MaxPool2d・Flatten は CNN 経路。fail-closed）"
+                    )));
+                }
+            }
+        }
+        fit_on_nodes::validate_nodes(&nodes, ctx)?;
+
+        // ホスト forward の形状検査の対象を元の層順に並べる。
+        let mut forward_checks = Vec::new();
+        for (i, spec) in self.specs.iter().enumerate() {
+            match spec {
+                LayerSpec::Linear { .. } => {
+                    if let Some(l) = layers[i].as_linear() {
+                        let w = l.weight().shape();
+                        forward_checks.push(ForwardCheck::Linear {
+                            in_features: w.first().copied().unwrap_or(0),
+                            out_features: w.get(1).copied().unwrap_or(0),
+                        });
+                    }
+                }
+                LayerSpec::Dropout2d { .. } => forward_checks.push(ForwardCheck::Dropout2d),
+                LayerSpec::Embedding { embedding_dim, .. } => {
+                    forward_checks.push(ForwardCheck::Embedding {
+                        dim: *embedding_dim,
+                    });
+                }
+                LayerSpec::LayerNorm {
+                    normalized_size, ..
+                } => forward_checks.push(ForwardCheck::LayerNorm {
+                    hidden: *normalized_size,
+                }),
+                LayerSpec::MultiheadAttention { embed_dim, .. }
+                | LayerSpec::MultiheadAttentionConfig { embed_dim, .. } => {
+                    forward_checks.push(ForwardCheck::Mha {
+                        embed_dim: *embed_dim,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(FitOnLayerPlan {
+            route: FitOnRoute::Dense,
+            steps: Vec::new(),
+            nodes: Some(nodes),
             forward_checks,
         })
     }
