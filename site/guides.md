@@ -13,3 +13,5 @@
 - [性能の考え方](/guides/performance/): REQ-8 段階的下限・計測規約
 - [ONNX・safetensors 相互運用](/guides/interop/): 相互運用層の設計と
   現在のサポート境界
+- [GPU での学習](/guides/gpu-training/): `fit_on` の使い方・対応範囲・
+  未対応のときのエラー

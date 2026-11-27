@@ -60,6 +60,11 @@ title = "ONNX・safetensors 相互運用"
 source = "site/guides/interop.md"
 path = "/guides/interop/"
 
+[[section.page]]
+title = "GPU での学習"
+source = "site/guides/gpu-training.md"
+path = "/guides/gpu-training/"
+
 [[section]]
 title = "Examples"
 index_path = "/examples/"

@@ -36,7 +36,8 @@ PoC 実測（PoC-v2-1／PoC-v2-3／PoC-v2-5）根拠は
 --example backend_switching` で実行確認済み。転記コードは
 [Getting Started の「バックエンド切替」節](/getting-started/)参照）が
 示すとおり、`Device::Cuda(0)` が失敗した場合の CPU フォールバックは
-呼び出し側が `Result` を見て自分で書く処理です。
+呼び出し側が `Result` を見て自分で書く処理です。`Sequential` を GPU で学習する方法は
+[GPU での学習](/guides/gpu-training/)を参照してください。
 
 ## fail-fast 設計（自動フォールバックはしない）
 
