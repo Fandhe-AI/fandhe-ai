@@ -61,7 +61,7 @@ use crate::elementwise::CudaElementwise;
 use crate::elementwise::cross_entropy::{CrossEntropyPlan, plan_cross_entropy};
 use crate::error::CudaError;
 use crate::fused_elementwise::{self, gpu_elementwise_fusion_enabled, match_elementwise_plan};
-use crate::memory::{CudaBufferHandle, CudaMemory, CudaStorage, map_cuda_error};
+use crate::memory::{CudaArgMut, CudaBufferHandle, CudaMemory, CudaStorage, map_cuda_error};
 use crate::rmsnorm::match_rmsnorm_plan;
 use crate::softmax::match_softmax_plan;
 
@@ -2707,6 +2707,102 @@ fn chain_act_code(act: Activation, name: &str) -> Result<i32, BackendError> {
     }
 }
 
+/// 常駐チェーンの LayerNorm 部品（イシュー #4505）が受ける rank 2 入力 `[rows, hidden]` の形状取り出し
+/// （rank 違いは `ShapeMismatch`。CPU 部品 `ops_train_chain_parts::ln_rows_hidden` と同じ契約）。
+fn ln_rows_hidden(shape: &[usize]) -> Result<(usize, usize), BackendError> {
+    match shape {
+        [rows, hidden] => Ok((*rows, *hidden)),
+        other => Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: other.len(),
+        })),
+    }
+}
+
+/// LayerNorm の `eps` 検査（有限かつ 0 以上。CPU 部品と同じ条件を書き込み前に型付きで拒否する）。
+fn ln_check_eps(eps: f32, name: &str) -> Result<(), BackendError> {
+    if eps.is_finite() && eps >= 0.0 {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidArgument(format!(
+            "{name}: eps must be finite and non-negative, got {eps}"
+        )))
+    }
+}
+
+/// `v`（部分ビュー）の裏の CUDA ストレージを取り出し、ビュー範囲を型付きエラーで検査する
+/// （`CudaStorage::view` は範囲外で panic するため、呼ぶより前に拒否する。A03）。
+fn ln_view_storage<'a>(
+    v: &DeviceBufferView<'a>,
+    numel: usize,
+    name: &str,
+    what: &str,
+) -> Result<&'a crate::memory::CudaStorage, BackendError> {
+    let handle = v
+        .buffer()
+        .downcast_handle::<CudaBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    let Some(full) = handle.storage.as_ref() else {
+        return Err(BackendError::DeviceAllocationFailed(format!(
+            "{name}: {what} buffer has numel > 0 but no device allocation"
+        )));
+    };
+    if v.offset()
+        .checked_add(numel)
+        .is_none_or(|end| end > full.len())
+    {
+        return Err(BackendError::InvalidArgument(format!(
+            "{name}: {what} view range exceeds backing buffer (offset={}, numel={numel})",
+            v.offset()
+        )));
+    }
+    Ok(full)
+}
+
+/// 常駐 LayerNorm（イシュー #4505）の `CudaError` を `BackendError` へ写す。常駐チェーンにはホストへ落ちる
+/// 経路がなく、未対応（capture 中・転置カーネル不在）は `Unsupported` の型付きエラーで止める（A08）。
+/// 形状系は `InvalidArgument`（事前検査済みのため防御的経路）、起動失敗は `KernelLaunchFailed`、
+/// driver 失敗は `map_cuda_error` に従う。
+fn map_ln_device_error(err: CudaError) -> BackendError {
+    match err {
+        CudaError::InvalidRmsNormShape { detail } => BackendError::InvalidArgument(detail),
+        CudaError::CaptureExclusionRejected { detail }
+        | CudaError::TransposeEntryUnavailable { detail } => BackendError::Unsupported(detail),
+        CudaError::ContextCacheUnavailable { detail } => BackendError::KernelLaunchFailed(detail),
+        other => map_cuda_error(other),
+    }
+}
+
+/// 勾配連結バッファ `storage` の dγ・dβ の範囲（`[off, off + hidden)`）を、互いに重ならない書き込みビューとして
+/// `f` へ渡す（イシュー #4505。承認条件 5・監査 §3 (e)）。両方あるときは `with_view_mut_pair`（`first.end <=
+/// second.start` が前提）のため、offset の小さい側を先にして渡し、`f` へは常に `(dw, db)` の順で返す。
+/// 範囲の検査（`checked_add`・`end <= numel`・重なり）は呼び出し側が書き込み前に済ませている。破れた場合は
+/// panic せず `InvalidArgument`。
+fn with_ln_grad_views<R>(
+    storage: &mut CudaStorage,
+    hidden: usize,
+    (dw_off, db_off): (Option<usize>, Option<usize>),
+    f: impl FnOnce(Option<CudaArgMut<'_>>, Option<CudaArgMut<'_>>) -> R,
+) -> Result<R, BackendError> {
+    let bad = || {
+        BackendError::InvalidArgument(
+            "layer_norm backward: dw/db ranges are not disjoint views of the gradient buffer"
+                .to_string(),
+        )
+    };
+    match (dw_off, db_off) {
+        (None, None) => Ok(f(None, None)),
+        (Some(a), None) => Ok(f(Some(storage.view_mut(a..a + hidden)), None)),
+        (None, Some(b)) => Ok(f(None, Some(storage.view_mut(b..b + hidden)))),
+        (Some(a), Some(b)) if a <= b => storage
+            .with_view_mut_pair(a..a + hidden, b..b + hidden, |dw, db| f(Some(dw), Some(db)))
+            .ok_or_else(bad),
+        (Some(a), Some(b)) => storage
+            .with_view_mut_pair(b..b + hidden, a..a + hidden, |db, dw| f(Some(dw), Some(db)))
+            .ok_or_else(bad),
+    }
+}
+
 /// 確保版の本体 `*_core(.., None)` が返す `Some(出力)` を取り出す（`None` は内部矛盾）。
 fn expect_owned_out(
     r: Option<DeviceBuffer<f32>>,
@@ -3021,6 +3117,392 @@ impl CudaBackendOps {
         // `download` しない: 同期点は呼び出し元の `download` へ集約。
         Ok(out_buf)
     }
+    /// [`BackendOps::layer_norm_forward_device_tracked`]／`..._into_tracked` の共有本体（イシュー #4505。
+    /// 親 #4487。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18 の CU-3）。
+    ///
+    /// # 役割と呼び出し文脈
+    /// `autodiff` の常駐チェーン（`train_chain.rs` の `PART_LN`）が `BackendOps` 越しに呼ぶ。CPU 部品
+    /// （`backend-cpu::ops_train_chain_parts::layer_norm_forward_device_core`）と**同じ検査・同じエラー型・
+    /// 同じ順序**で、起動は `CudaLayerNorm::launch_layer_norm_forward` へ委譲する（ホスト経路
+    /// `BackendOps::layer_norm` と同じカーネル・同じ起動 config なので同一デバイスの Tape と bit 一致する）。
+    /// ストリームへ積むだけで `download`・`synchronize`・H2D・D2H はしない。`out` が `Some` で `numel == 0` の
+    /// ときは契約どおり `Unsupported`（確保版へ任せる）。失敗の表現は型付き `Err` のみで
+    /// `DispatchFailureCell` は使わない（CUDA は値としての失敗表現を持たない）。
+    ///
+    /// # 境界検査（REQ-8・OWASP A03）
+    /// rank・`eps`・`weight`／`bias` の shape・要素数の overflow と `i32` 上限・デバイス・ハンドル型・
+    /// ビュー範囲は、確保・起動より前に型付きエラーで検査し panic させない。
+    fn layer_norm_forward_device_core(
+        &self,
+        src: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        bias: Option<DeviceBufferView<'_>>,
+        eps: f32,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let name = if out.is_some() {
+            "layer_norm_forward_device_into_tracked"
+        } else {
+            "layer_norm_forward_device_tracked"
+        };
+        let (rows, hidden) = ln_rows_hidden(src.shape())?;
+        ln_check_eps(eps, name)?;
+        let logical = [rows, hidden];
+        for p in [weight.as_ref(), bias.as_ref()].into_iter().flatten() {
+            if p.shape() != [hidden] {
+                return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                    lhs: p.shape().to_vec(),
+                    rhs: vec![hidden],
+                }));
+            }
+        }
+        let numel = rows.checked_mul(hidden).ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+        if numel > i32::MAX as usize {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: rows*hidden={numel} exceeds i32::MAX"
+            )));
+        }
+        let want = Device::Cuda(self.ordinal);
+        for dev in [
+            Some(src.device()),
+            weight.as_ref().map(|w| w.device()),
+            bias.as_ref().map(|b| b.device()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dev != want {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        // 空形状の早期 return より前にハンドル型を検証する（正規の空ハンドル `storage: None` は許容）。
+        for v in [Some(&src), weight.as_ref(), bias.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            v.buffer()
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+        }
+        let mut resident_generations = vec![src.buffer().generation()];
+        for v in [weight.as_ref(), bias.as_ref()].into_iter().flatten() {
+            resident_generations.push(v.buffer().generation());
+        }
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &logical)?;
+            o.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+            resident_generations.push(o.generation());
+        }
+
+        if numel == 0 {
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            // `out` ありの空形状は確保経路へ任せる `Unsupported` だが、返す前に全バッファの世代・poison を
+            // 検査済みにする（`StaleDeviceGeneration` を `Unsupported` で隠さない）。
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(&logical)?;
+            // 確保の後に入力世代を再検査する（`activation_backward_device_core` と同じ理由）。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(Some(empty));
+        }
+
+        let x_full = ln_view_storage(&src, numel, name, "src")?;
+        let x_arg = x_full.view(src.offset()..src.offset() + numel);
+        let w_arg = match weight.as_ref() {
+            Some(w) => Some(
+                ln_view_storage(w, hidden, name, "weight")?.view(w.offset()..w.offset() + hidden),
+            ),
+            None => None,
+        };
+        let b_arg = match bias.as_ref() {
+            Some(b) => Some(
+                ln_view_storage(b, hidden, name, "bias")?.view(b.offset()..b.offset() + hidden),
+            ),
+            None => None,
+        };
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => {
+                let mem = static_cuda_memory(self.ordinal, &device)?;
+                owned.insert(mem.alloc_zeroed(&logical)?)
+            }
+        };
+        let mut out_arg = cuda_storage_mut(out_buf, numel, name)?.as_arg_mut();
+        let ln = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_layer_norm(&device),
+        )?;
+        self.with_driver_call(&resident_generations, map_ln_device_error, || {
+            ln.launch_layer_norm_forward(
+                &x_arg,
+                (w_arg.as_ref(), b_arg.as_ref()),
+                &mut out_arg,
+                (rows, hidden),
+                eps,
+            )
+        })?;
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(owned)
+    }
+
+    /// [`BackendOps::layer_norm_backward_device_tracked`]／`..._into_tracked` の共有本体（イシュー #4505。
+    /// 監査 §18 の CU-4・CU-5）。契約・検査・エラー型・順序は CPU 部品
+    /// （`backend-cpu::ops_train_chain_parts::layer_norm_backward_device_core`）と同じで、起動は
+    /// `CudaNormBackward::launch_layer_norm_backward`（転置 → dx → dγ／dβ を同一ストリームへ積む）へ委譲する。
+    ///
+    /// dγ・dβ は `grad` の指定範囲へ**上書き**する（加算しない。trait の契約とカーネルの `dw[col] =` が一致
+    /// することを監査 §14.3 の項目として確認済み）。`Err` のとき `grad` も出力も書かない（検査はすべて最初の
+    /// 書き込み・起動より前）。`rows == 0` では dγ／dβ の範囲を 0 で埋める（ホスト経路の `vec![0.0; hidden]` と
+    /// 同値）。`out` が `Some` で `numel == 0` のときは書き込み前に `Unsupported`。
+    #[allow(clippy::too_many_arguments)] // 部品の契約（trait）と同じ引数列。
+    fn layer_norm_backward_device_core(
+        &self,
+        x: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        eps: f32,
+        grad: &mut DeviceBuffer<f32>,
+        dw_offset: Option<usize>,
+        db_offset: Option<usize>,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        use fandhe_ai_tensor_core::DeviceMatrixLayout;
+        let name = if out.is_some() {
+            "layer_norm_backward_device_into_tracked"
+        } else {
+            "layer_norm_backward_device_tracked"
+        };
+        let (rows, hidden) = ln_rows_hidden(x.shape())?;
+        ln_check_eps(eps, name)?;
+        let g_shape = g.shape();
+        if g_shape.len() != 2 {
+            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                expected: 2,
+                actual: g_shape.len(),
+            }));
+        }
+        let g_logical = match g_layout {
+            DeviceMatrixLayout::RowMajor => [g_shape[0], g_shape[1]],
+            DeviceMatrixLayout::Transposed => [g_shape[1], g_shape[0]],
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: unsupported layout {g_layout:?}"
+                )));
+            }
+        };
+        let logical = [rows, hidden];
+        if g_logical != logical {
+            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                lhs: g_logical.to_vec(),
+                rhs: logical.to_vec(),
+            }));
+        }
+        if let Some(w) = weight.as_ref()
+            && w.shape() != [hidden]
+        {
+            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                lhs: w.shape().to_vec(),
+                rhs: vec![hidden],
+            }));
+        }
+        // dγ は weight があるときだけ、dβ は bias があるときだけ要る（呼び出し側が offset の有無で伝える）。
+        if weight.is_some() != dw_offset.is_some() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: dw_offset must be Some exactly when weight is Some"
+            )));
+        }
+        let numel = rows.checked_mul(hidden).ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+        if numel > i32::MAX as usize {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: rows*hidden={numel} exceeds i32::MAX"
+            )));
+        }
+        let want = Device::Cuda(self.ordinal);
+        for dev in [
+            Some(x.device()),
+            Some(g.device()),
+            Some(grad.device()),
+            weight.as_ref().map(|w| w.device()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dev != want {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        for v in [Some(&x), Some(&g), weight.as_ref()].into_iter().flatten() {
+            v.buffer()
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+        }
+        grad.downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        // grad の範囲（overflow・範囲外・dγ と dβ の重なり）を書き込み前に確かめる。
+        let grad_numel = grad.numel();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+        for off in [dw_offset, db_offset].into_iter().flatten() {
+            let end = off.checked_add(hidden).ok_or_else(|| {
+                BackendError::InvalidArgument(format!(
+                    "{name}: grad offset + hidden overflowed usize"
+                ))
+            })?;
+            if end > grad_numel {
+                return Err(BackendError::InvalidArgument(format!(
+                    "{name}: grad range [{off}, {end}) exceeds the gradient buffer ({grad_numel})"
+                )));
+            }
+            ranges.push((off, end));
+        }
+        if let [(a0, a1), (b0, b1)] = ranges[..]
+            && hidden > 0
+            && a0 < b1
+            && b0 < a1
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{name}: dw and db ranges overlap in the gradient buffer"
+            )));
+        }
+        let mut resident_generations = vec![x.buffer().generation(), g.buffer().generation()];
+        if let Some(w) = weight.as_ref() {
+            resident_generations.push(w.buffer().generation());
+        }
+        resident_generations.push(grad.generation());
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &logical)?;
+            o.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+            resident_generations.push(o.generation());
+        }
+        let g_transposed = matches!(g_layout, DeviceMatrixLayout::Transposed);
+
+        if numel == 0 {
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            // `out` ありの空形状は書き込み前に `Unsupported`（世代・poison は上で検査済み）。
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
+            if hidden > 0 {
+                // rows == 0: dγ／dβ をゼロで埋める（`memset`。H2D ではない）。
+                let stream = device.stream().clone();
+                let storage = cuda_storage_mut(grad, grad_numel, name)?;
+                with_ln_grad_views(storage, hidden, (dw_offset, db_offset), |dw, db| {
+                    self.with_driver_call(
+                        &resident_generations,
+                        |e| BackendError::KernelLaunchFailed(e.to_string()),
+                        || {
+                            for mut a in [dw, db].into_iter().flatten() {
+                                a.zero_fill(&stream)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                })??;
+            }
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(&logical)?;
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(Some(empty));
+        }
+
+        let x_full = ln_view_storage(&x, numel, name, "x")?;
+        let x_arg = x_full.view(x.offset()..x.offset() + numel);
+        let g_full = ln_view_storage(&g, numel, name, "g")?;
+        let g_arg = g_full.view(g.offset()..g.offset() + numel);
+        let w_arg = match weight.as_ref() {
+            Some(w) => Some(
+                ln_view_storage(w, hidden, name, "weight")?.view(w.offset()..w.offset() + hidden),
+            ),
+            None => None,
+        };
+
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => {
+                let mem = static_cuda_memory(self.ordinal, &device)?;
+                owned.insert(mem.alloc_zeroed(&logical)?)
+            }
+        };
+        let mut dx_arg = cuda_storage_mut(out_buf, numel, name)?.as_arg_mut();
+        let nb = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_norm_backward(&device),
+        )?;
+        let gemm = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_gemm(&device),
+        )?;
+        let grad_storage = cuda_storage_mut(grad, grad_numel, name)?;
+        with_ln_grad_views(grad_storage, hidden, (dw_offset, db_offset), |dw, db| {
+            self.with_driver_call(&resident_generations, map_ln_device_error, || {
+                nb.launch_layer_norm_backward(
+                    &gemm,
+                    (&x_arg, w_arg.as_ref()),
+                    (&g_arg, g_transposed),
+                    &mut dx_arg,
+                    (dw, db),
+                    (rows, hidden, eps),
+                )
+            })
+        })??;
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(owned)
+    }
+
     /// [`BackendOps::activation_forward_device_tracked`]／`..._into_tracked` の共有本体
     /// （イシュー #4371。常駐学習チェーンの中間層 Sigmoid・Tanh の forward）。
     ///
@@ -5960,6 +6442,82 @@ impl BackendOps for CudaBackendOps {
     ) -> Result<(), BackendError> {
         self.activation_backward_device_core(act, g, g_layout, src, Some(out))
             .map(|_| ())
+    }
+
+    /// 常駐チェーンの LayerNorm forward（イシュー #4505。契約は `BackendOps::layer_norm_forward_device_tracked`）。
+    fn layer_norm_forward_device_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        bias: Option<DeviceBufferView<'_>>,
+        eps: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.layer_norm_forward_device_core(src, weight, bias, eps, None)?;
+        expect_owned_out(r, "layer_norm_forward_device")
+    }
+
+    /// [`Self::layer_norm_forward_device_tracked`] の既存出力版（確保しない。#4505）。
+    fn layer_norm_forward_device_into_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        bias: Option<DeviceBufferView<'_>>,
+        eps: f32,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.layer_norm_forward_device_core(src, weight, bias, eps, Some(out))
+            .map(|_| ())
+    }
+
+    /// 常駐チェーンの LayerNorm backward（イシュー #4505。契約は `BackendOps::layer_norm_backward_device_tracked`）。
+    #[allow(clippy::too_many_arguments)] // trait と同じ引数列。
+    fn layer_norm_backward_device_tracked(
+        &self,
+        x: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        eps: f32,
+        grad: &mut DeviceBuffer<f32>,
+        dw_offset: Option<usize>,
+        db_offset: Option<usize>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.layer_norm_backward_device_core(
+            x, weight, g, g_layout, eps, grad, dw_offset, db_offset, None,
+        )?;
+        expect_owned_out(r, "layer_norm_backward_device")
+    }
+
+    /// [`Self::layer_norm_backward_device_tracked`] の `dx` 既存出力版（確保しない。#4505）。
+    #[allow(clippy::too_many_arguments)] // trait と同じ引数列。
+    fn layer_norm_backward_device_into_tracked(
+        &self,
+        x: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        eps: f32,
+        grad: &mut DeviceBuffer<f32>,
+        dw_offset: Option<usize>,
+        db_offset: Option<usize>,
+        out_dx: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.layer_norm_backward_device_core(
+            x,
+            weight,
+            g,
+            g_layout,
+            eps,
+            grad,
+            dw_offset,
+            db_offset,
+            Some(out_dx),
+        )
+        .map(|_| ())
     }
 
     /// デバイス常駐 `w` のまま `c = w @ b` を計算する（イシュー #1022・

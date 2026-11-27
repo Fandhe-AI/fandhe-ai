@@ -513,6 +513,7 @@ mod paged_kv;
 mod readback_policy;
 mod readback_prefetch;
 mod rnn_cell;
+mod scratch;
 // イシュー #1584: 汎用 reduction（`sum`／`max`）起動 API・カーネル
 // ソース。`mse.rs`／`kernels_mse.rs` と同じ 2 ファイル構成
 // （起動 API／NVRTC カーネル文字列の責務分離）。

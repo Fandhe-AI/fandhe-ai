@@ -760,6 +760,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   - **部品単体**（`crates/backend-cpu/tests/layer_norm_device_parity.rs`）: forward は `CpuBackendOps::layer_norm` と、backward は Tape の LayerNorm 逆伝播（dx・dγ・dβ）と bit 一致（相殺する行・NaN・inf を含む。`RowMajor`・`Transposed`・affine の有無）。`grad` の offset 範囲の外は変わらず、dγ・dβ は加算でなく上書き。検査エラー（rank・eps・長さ・offset の不一致／範囲外／overflow／重なり）では `out`・`grad` が不変。
 - **未実装・未実測**: CUDA・Metal・ROCm の LayerNorm 部品は**実装していない**（既定の `Unsupported`。実機 parity は未実測）。既存の LayerNorm カーネルがホストスライス専用の起動経路（`unsafe` の `launch`）しか持たず、デバイス入出力で起動するには新しい `unsafe` の起動ブロックか既存の前提の変更が要るため、§14（新規 `unsafe` は security-auditor の監査と所有者確認へ戻す）に従い本 issue では実装しなかった。着手には監査と所有者の確認が要る。Adam／AdamW × LayerNorm の実デバイス比較は、optimizer 入口を参照してよい facade ファイルの許可リスト（`api_surface`・承認済みの 3 件）の変更が要るため行っていない（ノード版の optimizer 入口もまだない）。
 
+### #4505 の実装結果（常駐チェーンの LayerNorm の CUDA 部品。規範ではない）
+
+- **範囲**: `CudaBackendOps` に `layer_norm_forward_device_tracked`・`_into_tracked`・`layer_norm_backward_device_tracked`・`_into_tracked` を実装した（#4387 の「CUDA は未実装」を解消）。起動は承認済み移設 CU-3・CU-4・CU-5（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）で、新しい `unsafe` はない（crate 全体の前後が同数）。`fit_on` の E1 は変えていない（CUDA の解放は #4510）。
+- **検査・順序**: CPU 部品と同じ検査・同じエラー型・同じ順序。最初の勾配書き込み・起動より前にすべて検査し、転置の可否など `Unsupported` になりうる判定も起動前に置く（チェーン側が書き込み後の `Unsupported` を poison へ変換するため）。
+- **参考実行（RTX 3060・sm_86・x86_64。NVRTC 13 は wheel から一時展開。GB10・ROCm・Metal は未実測。「実機検証済み」ではない）**:
+  - 部品単体（`crates/backend-cuda/tests/layer_norm_device_real_device.rs`。同一デバイスの Tape と `to_bits()` 完全一致）: 全ケースで一致（hidden 1〜257、affine の有無、RowMajor・Transposed、dγ／dβ の逆順配置、NaN・inf・-0.0・巨大値）。
+  - チェーン（`cargo test -p fandhe-ai --release --lib train_step_chain_layer_norm_tests_4387::cuda -- --ignored --nocapture --test-threads=1`）: 対照 MLP（LayerNorm なし）は **MSE で bit 不一致 0**、**CE で 4/408（最大絶対差 1.49e-8）**。LayerNorm を含む構成は **MSE で全構成 bit 不一致 0**（単体・中間・先頭・末尾・連続・batch 1・hidden 70 の端数。`Cmp::BitExact` で固定）、**CE の中間 LayerNorm で 16〜48/472（最大絶対差 1.19e-7）**。CE の不一致は LayerNorm を含まない対照でも出るため LayerNorm 起因ではない（#4364 の CE 実測と同じ傾向）。判定の切替は構成ごと（CE の構成だけ `Cmp::BitOrComposite`。REQ-2 統一複合判定で全 step 合格。定数・tolerance・baseline は変えていない）。所有者へ戻す対象はない。
+
 ### #4388 の実装結果（常駐チェーンの Embedding。規範ではない）
 
 - **範囲**: 内部チェーンが先頭の Embedding ノードを積めるようにした（CPU だけ）。#4387 と同じく facade の `fit_on` の E1（`fit_on_layer_plan`・`contains_resident_unsupported_layer`）と eval チェーン（`evaluate_device_chain_loss`・`predict_device_chain`）は**変えていない**ため、`fit_on` は Embedding を含むモデルを引き続き `Unsupported` で拒否する（`fit_on_precheck_tests_4375` と #4388 のテストが通る）。E1 の解除は eval チェーンの対応と一緒に行う別の作業で、担当の issue はまだない（所有者の判断待ち。#4391 の結合テストの前提になる）。
