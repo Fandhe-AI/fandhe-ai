@@ -270,11 +270,11 @@ fn conv2d_forward_device_rejects_bad_inputs_before_writing() {
     assert!(matches!(r, Err(BackendError::ShapeMismatch(_))));
 
     // bias の形状違い。
-    let b2 = upload(&ops, &[0.0; 3], &[3]);
+    let b2 = upload(&ops, &[0.0; 2], &[2]);
     let r = ops.conv2d_forward_device_tracked(
         &xd,
         wv(),
-        Some(DeviceBufferView::new(&b2, 0, &[3]).unwrap()),
+        Some(DeviceBufferView::new(&b2, 0, &[2]).unwrap()),
         &p,
         Activation::None,
         &token,

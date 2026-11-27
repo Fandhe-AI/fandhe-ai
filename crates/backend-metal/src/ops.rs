@@ -3775,7 +3775,7 @@ impl BackendOps for MetalBackendOps {
     }
 
     /// [`BackendOps::conv2d_forward_device_tracked`] の Metal オーバーライド（イシュー #4513）。
-    /// 本体は [`Self::conv2d_forward_device_impl`]（待たない encode のみ・`token` 登録）。
+    /// 本体は `conv2d_forward_device_impl`（待たない encode のみ・`token` 登録）。
     fn conv2d_forward_device_tracked(
         &self,
         input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
