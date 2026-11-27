@@ -18,7 +18,7 @@
 //! - 部品は CPU のみ実装（CUDA・Metal・ROCm は既定の `Unsupported`。実機は未実測）。
 //! - 損失は MSE（mean）。CrossEntropy と予測クラスは**最終出力が rank 2（系列でない列）**に限る。ホストの
 //!   `fit` は class 軸 1 の CE で、デバイスの CE 部品も `[m, C]` と `[m]` しか受けず、学習チェーン（#4491）も
-//!   「系列入力 × CE」を拒否しているため、系列列のトークン単位 CE は意味論が未定義（MHA 列の CE は #4489）。
+//!   「系列入力 × CE」を拒否しているため、系列列のトークン単位 CE は意味論が未定義（MHA 列の CE は #4489 で意味論が決まらず所有者判断待ち）。
 //! - Embedding は先頭にだけ置ける。Conv2d との混在は `Unsupported`。
 //! - Linear の活性化は `None`・`Relu`（融合）と `Sigmoid`・`Tanh`・`Gelu`（`Linear(None)` → 活性化部品の
 //!   2 段。既存 eval チェーンの #4377 と同じ）。それ以外は `Unsupported`。

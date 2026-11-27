@@ -25,9 +25,11 @@
 //! - Flatten 境界の Linear の d_input は `gemm_resident_lhs_device_tracked(g [m,n], W [k,n], Transposed)` が返す
 //!   **行優先 `[m, k]`**（dense チェーンの転置格納 `[k, m]` は使わない。Conv の dW・dX と MaxPool の backward が
 //!   行優先 4 次元しか読めないため）。GPU 実装（U・M 系）もこの 2 点（metadata-only の Flatten・行優先 dX）に従う
-//! - 損失は MSE（mean）だけ（CrossEntropy は本 issue の対象外で `InvalidArgument`）
+//! - 損失は MSE（mean）、または CrossEntropy（mean。#4489）。CE は最終出力が rank 2（Flatten→Linear で終わる列）
+//!   に限り、目標は `upload_class_targets` のハンドルで C は最終 Linear の幅（dense と共有の
+//!   `check_class_target_handle`）。rank 4 の最終出力は演算発行前に `InvalidArgument`
 //! - 活性化は `None`・`Relu` だけ（それ以外は `Unsupported`。末尾の `Relu` は `allow_final_activation` に従う）
-//! - `x` は rank 4 `[N, Cin, H, W]`・`N > 0`・出力 numel > 0。`y` の shape は最終出力と完全一致
+//! - `x` は rank 4 `[N, Cin, H, W]`・`N > 0`・出力 numel > 0。MSE の `y` の shape は最終出力と完全一致
 //! - バッファ再利用（`_into`）と Graph capture は使わない（部品は層ごとに確保する）
 //!
 //! # 失敗の境界（A08。親モジュールの doc と同じ契約）
@@ -46,8 +48,9 @@ use crate::optim::resident_input::ResidentInput;
 use crate::tape::Tape;
 
 use super::{
-    ChainLoss, ChainScratch, DeviceParamStore, EncodeFailure, PART_MSE, PART_MSE_BWD,
-    ResidentChainNode, invalid, produce_act_backward, produce_part,
+    ChainLoss, ChainScratch, DeviceParamStore, EncodeFailure, PART_CE, PART_CE_BWD, PART_MSE,
+    PART_MSE_BWD, ResidentChainNode, check_class_target_handle, invalid, produce_act_backward,
+    produce_part,
 };
 
 /// 層の種別ごとの計画（Conv2d は重み slot・活性化を持ち、MaxPool2d はパラメータだけを持つ）。
@@ -126,12 +129,6 @@ impl DeviceParamStore {
         loss_kind: ChainLoss,
         allow_final_activation: bool,
     ) -> Result<Vec<ConvTrainLayer>, BackendError> {
-        if loss_kind != ChainLoss::Mse {
-            return Err(invalid(
-                "a Conv2d chain supports only MSE (CrossEntropy is not supported on a Conv2d chain)"
-                    .to_string(),
-            ));
-        }
         let last = nodes.len().saturating_sub(1);
         let mut seen = vec![false; self.layout.len()];
         let mut layers: Vec<ConvTrainLayer> = Vec::with_capacity(nodes.len());
@@ -438,11 +435,26 @@ impl DeviceParamStore {
                     .to_string(),
             ));
         }
-        if y.shape() != shape.as_slice() {
-            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
-                lhs: y.shape().to_vec(),
-                rhs: shape,
-            }));
+        match loss_kind {
+            ChainLoss::Mse => {
+                if y.shape() != shape.as_slice() {
+                    return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                        lhs: y.shape().to_vec(),
+                        rhs: shape,
+                    }));
+                }
+            }
+            ChainLoss::CrossEntropy => {
+                // CE の logits は `[N, C]`（class 軸 1。ホスト `fit` と同じ）。rank 4 の最終出力
+                // （Flatten なしで終わる列）は意味論が無いので、演算発行前に拒否する（#4489）。
+                if shape.len() != 2 {
+                    return Err(invalid(format!(
+                        "CrossEntropy on a Conv2d chain needs rank-2 logits (end the chain with \
+                         Flatten -> Linear), got final shape {shape:?}"
+                    )));
+                }
+                check_class_target_handle(shape[0], y, shape[1])?;
+            }
         }
         Ok(layers)
     }
@@ -455,10 +467,11 @@ impl DeviceParamStore {
         io: (&ResidentInput, &ResidentInput),
         layers: &[ConvTrainLayer],
         grad: &mut DeviceBuffer<f32>,
-        scale: f32,
+        loss: (ChainLoss, f32),
         scratch: &mut ChainScratch,
     ) -> Result<(), EncodeFailure> {
         let (x, y) = io;
+        let (loss_kind, scale) = loss;
         let token = &self.failure_token;
         let mut written = false;
         let n_layers = layers.len();
@@ -528,31 +541,59 @@ impl DeviceParamStore {
             scratch.outs.push(out);
         }
 
-        // 損失と dPred（MSE・mean。親の `encode_train_chain` と同じ部品・同じ引数）。
+        // 損失と dPred（MSE・mean、または CE・mean。親の `encode_train_chain` と同じ部品・同じ引数。#4489）。
         let pred = &scratch.outs[n_layers - 1];
         let reuse_loss = scratch.reuse.loss.take();
+        let (loss_part, bwd_part) = match loss_kind {
+            ChainLoss::Mse => (PART_MSE, PART_MSE_BWD),
+            ChainLoss::CrossEntropy => (PART_CE, PART_CE_BWD),
+        };
+        let mut into_loss = |o: &mut DeviceBuffer<f32>| match loss_kind {
+            ChainLoss::Mse => {
+                ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
+            }
+            ChainLoss::CrossEntropy => {
+                ops.cross_entropy_loss_device_into_tracked(pred, y_buf, o, token)
+            }
+        };
+        let mut alloc_loss = || match loss_kind {
+            ChainLoss::Mse => ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token),
+            ChainLoss::CrossEntropy => ops.cross_entropy_loss_device_tracked(pred, y_buf, token),
+        };
         scratch.loss = Some(
             produce_part(
-                PART_MSE,
+                loss_part,
                 &mut scratch.caps,
                 reuse_loss,
                 &mut scratch.hold,
-                &mut |o| {
-                    ops.mse_loss_device_into_tracked(pred, y_buf, MseReduction::Mean, o, token)
-                },
-                &mut || ops.mse_loss_device_tracked(pred, y_buf, MseReduction::Mean, token),
+                &mut into_loss,
+                &mut alloc_loss,
             )
             .map_err(|e| (e, written))?,
         );
         let reuse_dpred = scratch.reuse.dpred.take();
         scratch.dpred = Some(
             produce_part(
-                PART_MSE_BWD,
+                bwd_part,
                 &mut scratch.caps,
                 reuse_dpred,
                 &mut scratch.hold,
-                &mut |o| ops.mse_loss_backward_device_into_tracked(pred, y_buf, scale, o, token),
-                &mut || ops.mse_loss_backward_device_tracked(pred, y_buf, scale, token),
+                &mut |o| match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_backward_device_into_tracked(pred, y_buf, scale, o, token)
+                    }
+                    ChainLoss::CrossEntropy => ops.cross_entropy_loss_backward_device_into_tracked(
+                        pred, y_buf, scale, o, token,
+                    ),
+                },
+                &mut || match loss_kind {
+                    ChainLoss::Mse => {
+                        ops.mse_loss_backward_device_tracked(pred, y_buf, scale, token)
+                    }
+                    ChainLoss::CrossEntropy => {
+                        ops.cross_entropy_loss_backward_device_tracked(pred, y_buf, scale, token)
+                    }
+                },
             )
             .map_err(|e| (e, written))?,
         );
