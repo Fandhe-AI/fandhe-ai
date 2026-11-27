@@ -471,6 +471,19 @@ fn cpu_conv_chain_rejections_are_typed_and_leave_the_store_usable() {
         ),
         Err(BackendError::ShapeMismatch(_))
     ));
+    // 別の DeviceParamStore の葉（同じ Tape・slot は被覆条件を満たす）は黙って受理せず InvalidArgument。
+    let other_store = DeviceParamStore::new(&tape.0, &refs).unwrap();
+    let other_leaves = other_store.snapshot_resident_params(&tape.0).unwrap();
+    let foreign = [ResidentChainNode::Conv2d {
+        weight: &other_leaves[0],
+        bias: Some(&other_leaves[1]),
+        params: &cp,
+        act: Activation::Relu,
+    }];
+    assert!(matches!(
+        run(&mut store, &foreign, &y_res, ResidentChainLoss::Mse),
+        Err(BackendError::InvalidArgument(_))
+    ));
     // 拒否のあとも store は poison されず、正しい step が通る。
     run(
         &mut store,

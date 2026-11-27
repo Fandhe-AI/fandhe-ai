@@ -100,6 +100,16 @@ impl DeviceParamStore {
             if weight.tape_id != tape.id || bias.is_some_and(|b| b.tape_id != tape.id) {
                 return Err(BackendError::TapeMismatch);
             }
+            // 別の `DeviceParamStore` の葉は、slot が被覆条件を満たしても自 store のパラメータへ黙って
+            // 置き換わって更新されるため、計画段階で拒否する（Linear 経路・`checked_resident_buffer` の
+            // 所有元検証契約と同じ。A08）。
+            if weight.store_id != self.store_id || bias.is_some_and(|b| b.store_id != self.store_id)
+            {
+                return Err(invalid(format!(
+                    "Conv2d layer {i} parameter belongs to a different DeviceParamStore \
+                     (store_id mismatch)"
+                )));
+            }
             let act_ok = match act {
                 Activation::None => true,
                 Activation::Relu => i != last || allow_final_activation,

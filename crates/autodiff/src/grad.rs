@@ -6698,7 +6698,8 @@ fn reduce_batch_axes_f64(
         &data,
         &g_shape,
         target_shape,
-    );
+    )
+    .map_err(|err| AutodiffError::Backend(BackendError::ShapeMismatch(err)))?;
     Ok(build_tensor(out, target_shape))
 }
 

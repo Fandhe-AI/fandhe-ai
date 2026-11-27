@@ -12,17 +12,46 @@
 //! 関数本体は移設前と逐語で同一（数値は不変）。縮約は `.claude/rules/coding-rust.md` の f64 契約に従い、
 //! 要素を直接 `f64` へ昇格して index 順に逐次加算し、最後に 1 回だけ `f32` へ downcast する。
 
+use crate::ShapeError;
+
 /// 連続した `data`（形状 `g_shape`）を、`target_shape`（rank が `g_shape` 以下・broadcast で複製された軸は 1）
 /// へ軸ごとに `f64` で縮約する。`g_shape == target_shape` の早期 return と numel 0 の扱いは呼び出し側が
 /// 済ませる前提（契約: `data.len() == numel(g_shape) > 0`・`g_shape.len() >= target_shape.len()`）。
+///
+/// 入力は先に検証し、不整合（rank・各軸が `1` でも `g_shape` と同値でもない・要素数積の overflow・
+/// `data.len()` と要素数積の不一致）は panic せず [`ShapeError`] で返す（A03。本番経路の panic 禁止）。
 pub fn reduce_axes_to_target_f64(
     data: &[f32],
     g_shape: &[usize],
     target_shape: &[usize],
-) -> Vec<f32> {
-    let rank_diff = g_shape.len().saturating_sub(target_shape.len());
+) -> Result<Vec<f32>, ShapeError> {
+    if g_shape.len() < target_shape.len() {
+        return Err(ShapeError::RankMismatch {
+            expected: target_shape.len(),
+            actual: g_shape.len(),
+        });
+    }
+    let rank_diff = g_shape.len() - target_shape.len();
     let mut padded_target = vec![1usize; rank_diff];
     padded_target.extend_from_slice(target_shape);
+    for (g, t) in g_shape.iter().zip(&padded_target) {
+        if *t != 1 && t != g {
+            return Err(ShapeError::ShapeMismatch {
+                lhs: g_shape.to_vec(),
+                rhs: target_shape.to_vec(),
+            });
+        }
+    }
+    let numel = g_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
 
     let mut acc: Vec<f64> = data.iter().map(|&x| x as f64).collect();
     let mut cur_shape = g_shape.to_vec();
@@ -44,15 +73,22 @@ pub fn reduce_axes_to_target_f64(
             cur_shape[axis] = 1;
         }
     }
-    acc.iter().map(|&x| x as f32).collect()
+    Ok(acc.iter().map(|&x| x as f32).collect())
 }
 
 /// 連続した行優先 `[m, n]` の `data` を行方向に縮約した `[n]` を返す（bias 勾配）。行昇順に `f64` で
 /// 逐次加算し 1 回だけ `f32` へ downcast する。`m == 1` は縮約せず直接コピーして `-0.0` 等の符号付き
-/// ゼロを保持する。契約: `data.len() >= m * n`。
-pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Vec<f32> {
+/// ゼロを保持する。`m * n` の overflow と `data.len() != m * n` は [`ShapeError`] で返す（panic しない）。
+pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Result<Vec<f32>, ShapeError> {
+    let numel = m.checked_mul(n).ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
     if m == 1 {
-        return data[0..n].to_vec();
+        return Ok(data.to_vec());
     }
     let mut acc = vec![0f64; n];
     for row in 0..m {
@@ -60,7 +96,7 @@ pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Vec<f32> {
             *a += f64::from(data[row * n + col]);
         }
     }
-    acc.into_iter().map(|v| v as f32).collect()
+    Ok(acc.into_iter().map(|v| v as f32).collect())
 }
 
 #[cfg(test)]
@@ -69,7 +105,7 @@ mod tests {
 
     #[test]
     fn bias_rows_m1_keeps_negative_zero() {
-        let v = bias_grad_rows_f64(&[-0.0, 1.0], 1, 2);
+        let v = bias_grad_rows_f64(&[-0.0, 1.0], 1, 2).unwrap();
         assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
         assert_eq!(v[1], 1.0);
     }
@@ -79,14 +115,15 @@ mod tests {
         // f32 の逐次和では 2^24 + 1 が失われるが、f64 蓄積なら最後の 1 回の丸めだけになる。
         let big = 16_777_216.0f32;
         let data = [big, 1.0, 1.0, -big];
-        let v = bias_grad_rows_f64(&data, 4, 1);
+        let v = bias_grad_rows_f64(&data, 4, 1).unwrap();
         assert_eq!(v[0], 2.0);
     }
 
     #[test]
     fn reduce_axes_sums_leading_axis_in_index_order() {
         // [2, 3] -> [3]（先頭軸を縮約）。
-        let v = reduce_axes_to_target_f64(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0], &[2, 3], &[3]);
+        let v =
+            reduce_axes_to_target_f64(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0], &[2, 3], &[3]).unwrap();
         assert_eq!(v, vec![11.0, 22.0, 33.0]);
     }
 
@@ -94,7 +131,29 @@ mod tests {
     fn reduce_axes_to_unit_axes() {
         // [2, 2, 2] -> [1, 2, 1]（軸 0 と 2 を縮約）。
         let d = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let v = reduce_axes_to_target_f64(&d, &[2, 2, 2], &[1, 2, 1]);
+        let v = reduce_axes_to_target_f64(&d, &[2, 2, 2], &[1, 2, 1]).unwrap();
         assert_eq!(v, vec![1.0 + 2.0 + 5.0 + 6.0, 3.0 + 4.0 + 7.0 + 8.0]);
+    }
+
+    #[test]
+    fn bias_rows_rejects_inconsistent_input_without_panic() {
+        assert!(bias_grad_rows_f64(&[], 1, 1).is_err());
+        assert!(bias_grad_rows_f64(&[1.0], 2, 2).is_err());
+        assert!(bias_grad_rows_f64(&[1.0, 2.0, 3.0], 1, 2).is_err());
+        assert_eq!(
+            bias_grad_rows_f64(&[1.0], usize::MAX, 2),
+            Err(ShapeError::ElementCountOverflow)
+        );
+    }
+
+    #[test]
+    fn reduce_axes_rejects_inconsistent_input_without_panic() {
+        assert!(reduce_axes_to_target_f64(&[], &[2], &[1]).is_err());
+        assert!(reduce_axes_to_target_f64(&[1.0, 2.0], &[2], &[1, 1]).is_err());
+        assert!(reduce_axes_to_target_f64(&[1.0, 2.0], &[2], &[3]).is_err());
+        assert_eq!(
+            reduce_axes_to_target_f64(&[1.0], &[usize::MAX, 2], &[1, 1]),
+            Err(ShapeError::ElementCountOverflow)
+        );
     }
 }

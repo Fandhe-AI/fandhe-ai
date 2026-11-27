@@ -1727,6 +1727,7 @@ pub(super) fn conv2d_backward_weight_device_core(
             dw_full.shape(),
             &[groups, cout_g, k_g],
         )
+        .map_err(BackendError::ShapeMismatch)?
     };
     if dw.len() != w_numel {
         return Err(invalid(format!(
@@ -1744,11 +1745,10 @@ pub(super) fn conv2d_backward_weight_device_core(
         let data = rows
             .as_slice()
             .ok_or_else(|| invalid(format!("{NAME}: db rows are not contiguous")))?;
-        Some(fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(
-            data,
-            n_batch * p,
-            cout,
-        ))
+        Some(
+            fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(data, n_batch * p, cout)
+                .map_err(BackendError::ShapeMismatch)?,
+        )
     } else {
         None
     };
