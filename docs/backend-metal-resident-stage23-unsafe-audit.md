@@ -6,7 +6,7 @@
 
 | 項目 | 内容 |
 |------|------|
-| 承認状態 | **#4512 で承認待ち。本記録の推奨（§5・§6）は未承認**。承認済みとは読まない |
+| 承認状態 | **所有者が条件 7 項付きで承認済み（2026-11-27。§12）**。MT-3 の新設、§4.4 の推奨 (a)、§5 の推奨 案 2、MT-4〜MT-18 の流用・置換・新設シェーダーが対象 |
 | 監査の種類 | **実装前の監査記録**。対象 SHA は `origin/main` `0328d8d5d`。以降の行番号は同 SHA の `crates/backend-metal/src`・`crates/tensor-core/src` を読んで確認した |
 | 変更範囲 | docs のみ。コード・`Cargo.toml`／`Cargo.lock`・tolerance・baseline・閾値・`docs/spec/` は変更しない。依存追加なし |
 | security-auditor の監査 | **実施済み（2026-11-27。指摘と対応は §11.1）**。総評は条件付き承認で、静的突合のみ。MT-16・MT-17 の `gemm.rs` と im2col の MSL 本体は未読（「未検証」）。これは承認ではなく、承認は #4512 で所有者が行う。§11.3 の自己点検は監査の代替ではない |
@@ -109,7 +109,7 @@ im2col・pooling・layer_norm・softmax・norm_backward・gather_scatter のイ�
 | (b) | CE の前例のように、f32 を `to_bits()` の u32 で渡し MSL を `as_type<float>` に変える | ホスト経路と共有する MSL を変えるため bit 同一性・既存テストへの影響が大きい。見送り |
 | (c) | `repr(C)` の全 u32 構造体だけを受ける共有ヘルパー（非公開 trait で型を限定）へ移設する | ブロックは純減するが、新しい行として承認対象になる。型限定の仕組みと `size_of` の一致検査を不変条件に含める必要があり、本ツリーの目的に対して過大。見送り |
 
-推奨は (a)。**承認待ち（#4512）**。
+推奨は (a)。**承認済み（2026-11-27。§12）**。
 
 ## 5. offset 結線の要否
 
@@ -132,7 +132,7 @@ im2col・pooling・layer_norm・softmax・norm_backward・gather_scatter のイ�
 2. **byte offset を受ける兄弟ヘルパー `set_buffer_arg_at`（MT-3）を `encoder_args` に足す**。MT-1 は変更しない。新しい行として承認対象になる。前例は `adam.rs:277`・`gemm.rs:5675`（byte offset 付き `setBuffer`）
 3. **`set_buffer_arg` 自体を変える**。既存の呼び出し元（linalg・rnn_cell・sort・CE・relu mask など）が全て再監査の対象になる。見送り
 
-**推奨は案 2（MT-3）。承認待ち（#4512）**。新規 `unsafe` は 1 ブロックで、新しい承認単位はここだけ。新設シェーダー（MT-7・MT-12・MT-14・MT-15）は新規に引数を設計できるので、view 起点を u32 の offset 引数で渡す案 1 を使い、MT-3 を使わなくてもよい（実装担当が行ごとに選び、PR で記録する）。
+**推奨は案 2（MT-3）。承認済み（2026-11-27。§12）**。新規 `unsafe` は 1 ブロックで、新しい承認単位はここだけ。新設シェーダー（MT-7・MT-12・MT-14・MT-15）は新規に引数を設計できるので、view 起点を u32 の offset 引数で渡す案 1 を使い、MT-3 を使わなくてもよい（実装担当が行ごとに選び、PR で記録する）。
 
 MT-3 の不変条件:
 
@@ -181,7 +181,7 @@ MT-3 の不変条件:
 | `scatter_add_f32` の加算順が CPU 契約に合うか | 未確認 | #4517 |
 | MHA の head 分割・結合が strided GEMM で表せるか | 未確認 | #4518 |
 | 範囲外の `residual_add_device_tracked` の Metal 実装 | 追跡先なし | main の判断 |
-| MT-3・生存前提の変更の承認 | 承認待ち | #4512 |
+| MT-3・生存前提の変更の承認 | 承認済み（2026-11-27。§12） | #4512 |
 | 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | 未確定 | #4517・#4515 の実装 PR |
 
 ## 10. OWASP 対応
@@ -263,3 +263,17 @@ MT-3 の不変条件:
 - `unsafe {` の件数は 3.2 のとおり `0328d8d5d` で実測した
 - 4.2 で「(ii) 流用」とした行は、既存の `encode_*_dispatch` が `&MetalBuffer` を受けて `ctx.dispatch_sync` のクロージャ内で呼ばれていることを `im2col.rs`・`pooling.rs`・`layer_norm.rs`・`softmax.rs` で読んで確認した。`norm_backward.rs`・`gather_scatter.rs` は `unsafe` の行番号だけを確認しており、結線の内訳（index・型）は**実装時に読み直す必要がある**
 - 4.2 の MT-14・MT-18 は未確認事項を含む。実装担当が確定した時点で本記録を更新する
+
+## 12. 所有者の承認（2026-11-27）
+
+出典: #4512 の承認コメント（https://github.com/Fandhe-AI/fandhe-ai/issues/4512#issuecomment-7220294444）。チャットでの回答「条件 7 項を付けて承認」による。
+
+MT-3 の新設と、MT-4〜MT-18 の既存ブロックの流用・置換・新設シェーダーを、次の条件付きで承認した。承認した範囲が #4513〜#4519・#4522 の実装の上限となる。
+
+1. MT-3 は `&MetalBuffer`／`MetalIndexBuffer` を受け、論理長 `len` を基準に範囲（O1・O2）・整列（O3'）・重なり（O6）の検査をヘルパー内で行い、`Result` で拒否する（O7）。生の `&MtlBuffer` と byte offset を受ける版は作らない
+2. 既存のインライン結線 4 件（区分 (iii)）は、offset 引数の追加ではなく MT-3 の呼び出しへ置き換える（unsafe ブロックの純増は 0 以下）
+3. 生存前提の変更（`dispatch_sync` 完了まで → `resources` への retain）は、§4.3 の L1〜L4 を満たし、SAFETY コメントに行 ID を引用する
+4. 不正な Embedding id の扱い（出力のゼロ確保／status 付きの新カーネル／ホストで検査できる経路への限定）は、#4517・#4515 の実装 PR の前に確定して決定記録へ反映する。CPU 契約と差がある場合は所有者へ戻す
+5. 新設シェーダーは §11.1 の (a)〜(d)（競合しない担当割り・`ulong` 添字の境界検査・threadgroup 一様な早期 return・`grid_size` ≥ 1）を満たす
+6. 既存 MSL カーネルの引数・挙動は変えない。変える場合は再承認
+7. aarch64-apple-darwin のクロスビルド、Mac mini 実機での検証（#4520）、PR ごとの security-auditor 再監査を前提とする。MT-16・MT-17 は PR で `gemm.rs` を読む監査を受ける
