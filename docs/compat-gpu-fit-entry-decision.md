@@ -835,3 +835,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **#4391 以降への申し送り**: facade の `Sequential` から層列への写像と E1 の解除、eval チェーンとの統合、MHA と Linear・Embedding・LayerNorm の接続（rank 3 と rank 2 の橋渡し）、`add_transformer_encoder` の扱い、マスク・causal・`key_padding_mask`・kdim／vdim・seq-first・低精度、Adam 系のノード版入口、中間値の保存（`_with_saved`）・`_into`・バッファ再利用・Graph capture による最適化は対象外のまま。
 - **#4478（Conv2d backward）との統合**: 共有の数値核を別名のモジュール `tensor-core/src/attention_grad_ref.rs` に置いた（#4478 が追加する `grad_reduce_ref.rs` との衝突を避けるため）。#4478 のマージ後に `grad_reduce_ref` へ統合できる（本 PR では行わない）。
 - **未検証**: GPU（CUDA・Metal・ROCm）での MHA backward は未実装のため未実測。
+
+### #4391 の実装結果（transformer_encoder を含むモデルの GPU fit。規範ではない）
+
+- **適用した分岐**: 2026-11-27 時点で #4386 に `add_transformer_encoder` の扱いの決定は記録されておらず、§9 の表も保留のまま、E1（`fit_on_precheck.rs`）も `Embedding`・`LayerNorm`・`MultiheadAttention`・`TransformerEncoder` を拒否している。§13 判断 9 に従い「`Unsupported` のまま段階 3 を完了扱い」とし、GPU `fit` の結合テストは書かず、拒否の確認にとどめた。
+- **追加したテスト**: `crates/facade/tests/compat_sequential_fit_on_transformer_encoder.rs`。M1（embedding → transformer_encoder → mean → linear）と M2（transformer_encoder 単独先頭）を、`Loss::Mse`+SGD・`CrossEntropy`+Adam・`CrossEntropy`+SGD と `fit_on_with_callbacks`（検証データ・EarlyStopping 付き）で `AutodiffError::Backend(BackendError::Unsupported)` になること、拒否の前後でパラメータが bit 一致すること、同じモデルにホストの `fit` が通ること（CPU へ黙ってフォールバックしていない対照）を確かめる。CI で走るのは `Device::Cpu` の 2 件。CUDA・Metal 実機の 2 件は `#[ignore]` で、理由文が層の語を含み `MemoryOps` を含まないこと（モデル判定まで進むこと）も確かめる。ROCm は `memory_ops()` が `None` で能力判定の段で止まり本件の証明にならないため置かない。
+- **未検証**: 実機テストは実行していない（未実測）。tolerance・判定式・許可リスト・CI は変えていない。
+- **後続への申し送り（起票は所有者の確認事項）**: `add_transformer_encoder` の扱いの決定（#4386）、Embedding・LayerNorm・MHA の E1 と eval チェーンの解除、rank 3 と rank 2 の橋渡し。対応が決まった後に、同一デバイスの独立参照との bit 一致・CPU の `fit` との REQ-2 統一複合判定（短い学習のみ）・離散結果の直接比較の結合テストを追加する。
