@@ -190,6 +190,10 @@ mod train_step_chain_gelu_tests_4372;
 #[cfg(test)]
 mod train_step_chain_final_activation_tests_4373;
 
+// イシュー #4380: 常駐チェーンの Conv2d forward と Tape 参照の bit 一致（CPU）・E1 が Conv2d を拒否したままであること。
+#[cfg(test)]
+mod resident_conv_forward_tests_4380;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]

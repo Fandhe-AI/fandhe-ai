@@ -20069,8 +20069,12 @@ fn workspace_declares_resident_param_group_entry_only_in_allowed_locations() {
 /// テストも参照するため `mention` の対象にしない）。
 fn resident_train_chain_facade_violations(rel: &str, cleaned: &str) -> Vec<String> {
     const MODULE: &str = "resident_train_chain";
-    const NAMES: [&str; 10] = [
+    const NAMES: [&str; 13] = [
         "ResidentChainOptimizer",
+        // #4380: 層記述を受け取る検証入口（Conv2d forward）。
+        "ResidentChainLayer",
+        "ResidentEvalWant",
+        "evaluate_device_chain_layers",
         "evaluate_device_chain_loss",
         "evaluate_device_chain_loss_observed",
         "train_step_device_chain_with_optimizer",
@@ -20131,7 +20135,9 @@ fn has_cfg_test_mod_decl(src: &str, name: &str) -> bool {
 /// [`reexports_autodiff_optim_parent`] の契約に限る。
 #[test]
 fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
-    const FNS: [&str; 9] = [
+    const FNS: [&str; 10] = [
+        // #4380: 宣言位置は `conv_eval.rs`（下の `expected` で個別に固定する）。
+        "evaluate_device_chain_layers",
         "evaluate_device_chain_loss",
         "evaluate_device_chain_loss_observed",
         "train_step_device_chain_with_optimizer",
@@ -20185,7 +20191,11 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
             (
                 (
                     n.to_string(),
-                    "autodiff/src/optim/device_store/train_chain_optim.rs".to_string(),
+                    if *n == "evaluate_device_chain_layers" {
+                        "autodiff/src/optim/device_store/conv_eval.rs".to_string()
+                    } else {
+                        "autodiff/src/optim/device_store/train_chain_optim.rs".to_string()
+                    },
                 ),
                 1usize,
             )
@@ -20199,19 +20209,25 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
     assert_eq!(
         facade_findings,
         [
+            // #4380: Conv2d forward の `cfg(test)` 数値テスト（参照だけ）。
+            "mention:facade/src/compat/sequential/resident_conv_forward_tests_4380.rs",
             "mention:facade/src/compat/sequential/train_step_chain_adam_tests_4368.rs",
             // #4376: GPU の学習ループ本体（本番コード）とそのテスト。参照だけで、再公開・再宣言はしない
             // （上の pub-use／decl の検出が空であることでこれを固定する）。
             "mention:facade/src/compat/training/fit_on_loop.rs",
             "mention:facade/src/compat/training/fit_on_loop_tests_4376.rs"
         ],
-        "内部入口（関数・型）を参照する facade ファイルは承認済みの 3 件だけのはず（再公開・再宣言は違反）"
+        "内部入口（関数・型）を参照する facade ファイルは承認済みの 4 件だけのはず（再公開・再宣言は違反）"
     );
 
     // 許可した数値テストファイルは `#[cfg(test)]` つきの `mod` 宣言で取り込まれていること
     // （無条件の `mod` だと非 test ビルドで内部入口を参照するコードが facade に入る）。
     let sequential_src =
         read_to_string_or_panic(&facade_crate_root().join("src/compat/sequential.rs"));
+    assert!(
+        has_cfg_test_mod_decl(&sequential_src, "resident_conv_forward_tests_4380"),
+        "sequential.rs の `mod resident_conv_forward_tests_4380;` は #[cfg(test)] 直後でなければならない"
+    );
     assert!(
         has_cfg_test_mod_decl(&sequential_src, "train_step_chain_adam_tests_4368"),
         "sequential.rs の `mod train_step_chain_adam_tests_4368;` は #[cfg(test)] 直後でなければならない"

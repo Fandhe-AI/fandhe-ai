@@ -5401,4 +5401,260 @@ mod tests {
         import_adam_state(&mut store, &tape, &opt, &st).unwrap();
         assert_eq!(store.step_count, 1);
     }
+
+    // ---- イシュー #4380: 常駐チェーンの Conv2d forward（検証入口）----------------------------------
+    // Rec は Conv2d の部品を実装しない（既定の `Unsupported`）。数値の比較は facade の CPU テストが担い、
+    // ここでは「拒否が演算の発行前に型付きエラーで起きる」「部品が `Unsupported` のときホストへ落とさず
+    // poison もしない」「Linear だけの層列は既存入口と同じ結果」を固定する。
+
+    use crate::optim::device_store::{
+        ResidentChainLayer, ResidentEvalWant, evaluate_device_chain_layers,
+        evaluate_device_chain_loss,
+    };
+
+    fn conv_params() -> fandhe_ai_tensor_core::Conv2dParams {
+        fandhe_ai_tensor_core::Conv2dParams::new([3, 3], [1, 1], [1, 1], [1, 1], 1).unwrap()
+    }
+
+    /// Conv2d(2→3) → Conv2d(3→2) の store（bias あり）と、入力 `[2, 2, 6, 6]`・目標 `[2, 2, 6, 6]`。
+    fn conv_setup() -> (
+        Tape,
+        DeviceParamStore,
+        Arc<Counters>,
+        ResidentInput,
+        ResidentInput,
+    ) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps = [t(&[3, 2, 3, 3]), t(&[3]), t(&[2, 3, 3, 3]), t(&[2])];
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        let x = store
+            .upload_resident_input(&tape, &t(&[2, 2, 6, 6]))
+            .unwrap();
+        let y = store
+            .upload_resident_input(&tape, &t(&[2, 2, 6, 6]))
+            .unwrap();
+        (tape, store, c, x, y)
+    }
+
+    fn conv_layers<'a, 't>(
+        leaves: &'a [crate::optim::device_store::ResidentLeaf<'t>],
+        acts: [Activation; 2],
+    ) -> Vec<ResidentChainLayer<'a, 't>> {
+        (0..2)
+            .map(|i| ResidentChainLayer::Conv2d {
+                weight: &leaves[2 * i],
+                bias: Some(&leaves[2 * i + 1]),
+                params: conv_params(),
+                act: acts[i],
+            })
+            .collect()
+    }
+
+    fn eval_layers(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        layers: &[ResidentChainLayer<'_, '_>],
+        loss: ResidentChainLoss,
+        want: ResidentEvalWant,
+    ) -> Result<crate::optim::device_store::train_chain_optim::InnerEval, BackendError> {
+        evaluate_device_chain_layers(store, tape, x, y, layers, loss, want)
+    }
+
+    fn assert_nothing_issued(c: &Counters, store: &DeviceParamStore) {
+        assert_eq!(count(&c.forward), 0, "Linear の部品は呼ばない");
+        assert_eq!(count(&c.mse), 0, "損失部品へ届かない");
+        assert_eq!(count(&c.ce), 0);
+        assert_eq!(count(&c.into_calls), 0, "scratch 再利用（_into）を試さない");
+        assert_eq!(count(&c.cap_calls), 0, "Graph capture を試さない");
+        assert!(!store.poisoned.load(Ordering::SeqCst));
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// 部品が `Unsupported`（Conv2d の既定）なら、そのまま返し、ホスト計算へ落とさず、store を汚さない。
+    #[test]
+    fn conv_chain_returns_unsupported_from_the_part_without_host_fallback() {
+        let (tape, store, c, x, y) = conv_setup();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let layers = conv_layers(&leaves, [Activation::Relu, Activation::None]);
+        let downloads = count(&c.download);
+        let r = eval_layers(
+            &tape,
+            &store,
+            &x,
+            &y,
+            &layers,
+            ResidentChainLoss::Mse,
+            ResidentEvalWant::default(),
+        );
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_nothing_issued(&c, &store);
+        assert_eq!(count(&c.download), downloads, "読み戻しへ進まない");
+    }
+
+    /// 静的検査で拒否するもの（演算の発行前・型付きエラー）。
+    #[test]
+    fn conv_chain_rejects_unsupported_shapes_before_any_device_op() {
+        let (tape, store, c, x, y) = conv_setup();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let ok = [Activation::Relu, Activation::None];
+        let mse = ResidentChainLoss::Mse;
+        let want = ResidentEvalWant::default();
+        let run = |layers: &[ResidentChainLayer<'_, '_>],
+                   x: &ResidentInput,
+                   y: &ResidentInput,
+                   loss,
+                   want| eval_layers(&tape, &store, x, y, layers, loss, want);
+
+        // 未対応の活性化。
+        let layers = conv_layers(&leaves, [Activation::Sigmoid, Activation::None]);
+        let r = run(&layers, &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // Conv2d → Linear（Flatten は #4385）。
+        let mixed = [
+            ResidentChainLayer::Conv2d {
+                weight: &leaves[0],
+                bias: Some(&leaves[1]),
+                params: conv_params(),
+                act: Activation::None,
+            },
+            ResidentChainLayer::Linear {
+                weight: &leaves[2],
+                bias: None,
+                act: Activation::None,
+            },
+        ];
+        let r = run(&mixed, &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // Linear → Conv2d。
+        let mixed = [
+            ResidentChainLayer::Linear {
+                weight: &leaves[2],
+                bias: None,
+                act: Activation::None,
+            },
+            ResidentChainLayer::Conv2d {
+                weight: &leaves[0],
+                bias: Some(&leaves[1]),
+                params: conv_params(),
+                act: Activation::None,
+            },
+        ];
+        let r = run(&mixed, &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        let layers = conv_layers(&leaves, ok);
+        // CrossEntropy・予測クラス（最終出力が rank 4）。
+        let r = run(&layers, &x, &y, ResidentChainLoss::CrossEntropyMean, want);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        let r = run(
+            &layers,
+            &x,
+            &y,
+            mse,
+            ResidentEvalWant {
+                classes: true,
+                logits: false,
+            },
+        );
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // x の rank・Cin の不一致。
+        let x3 = store.upload_resident_input(&tape, &t(&[2, 6, 6])).unwrap();
+        let r = run(&layers, &x3, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        let x_cin = store
+            .upload_resident_input(&tape, &t(&[2, 3, 6, 6]))
+            .unwrap();
+        let r = run(&layers, &x_cin, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // 目標の形状が最終出力と違う。
+        let y_bad = store
+            .upload_resident_input(&tape, &t(&[2, 2, 6, 5]))
+            .unwrap();
+        let r = run(&layers, &x, &y_bad, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // 空バッチ。
+        let x0 = store
+            .upload_resident_input(&tape, &t(&[0, 2, 6, 6]))
+            .unwrap();
+        let y0 = store
+            .upload_resident_input(&tape, &t(&[0, 2, 6, 6]))
+            .unwrap();
+        let r = run(&layers, &x0, &y0, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // params の kernel と weight が食い違う。
+        let bad_params =
+            fandhe_ai_tensor_core::Conv2dParams::new([2, 2], [1, 1], [0, 0], [1, 1], 1).unwrap();
+        let bad = [ResidentChainLayer::Conv2d {
+            weight: &leaves[0],
+            bias: Some(&leaves[1]),
+            params: bad_params,
+            act: Activation::None,
+        }];
+        let r = run(&bad, &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        assert_nothing_issued(&c, &store);
+    }
+
+    /// Linear だけの層列は既存の `evaluate_device_chain_loss` と同じ本体を通る（結果と呼び出し回数が同一）。
+    #[test]
+    fn linear_only_layers_match_the_existing_evaluate_entry() {
+        let run = |new_entry: bool| {
+            let (tape, store, c) = setup(Fault::None);
+            let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+            let y = store.upload_resident_input(&tape, &t(&[M, D_OUT])).unwrap();
+            let leaves = store.snapshot_resident_params(&tape).unwrap();
+            let r = if new_entry {
+                let layers: Vec<ResidentChainLayer<'_, '_>> = ACTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| ResidentChainLayer::Linear {
+                        weight: &leaves[2 * i],
+                        bias: Some(&leaves[2 * i + 1]),
+                        act: *a,
+                    })
+                    .collect();
+                eval_layers(
+                    &tape,
+                    &store,
+                    &x,
+                    &y,
+                    &layers,
+                    ResidentChainLoss::Mse,
+                    ResidentEvalWant::default(),
+                )
+                .map(|(l, c, _)| (l, c))
+            } else {
+                let steps: Vec<ChainStep<'_, '_>> = ACTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
+                    .collect();
+                evaluate_device_chain_loss(
+                    &store,
+                    &tape,
+                    &x,
+                    &y,
+                    &steps,
+                    ResidentChainLoss::Mse,
+                    false,
+                )
+            };
+            let counts = (
+                count(&c.forward),
+                count(&c.mse),
+                count(&c.download),
+                count(&c.into_calls),
+            );
+            (r.unwrap().0.to_bits(), counts)
+        };
+        assert_eq!(run(true), run(false));
+    }
 }
