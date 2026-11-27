@@ -1348,6 +1348,21 @@ impl BackendOps for CpuBackendOps {
             .map(|_| ())
     }
 
+    /// 常駐チェーンの Conv2d forward（イシュー #4380）。Tape 経路 `conv2d_with_fallback` と同じ関数を
+    /// 同じ順で呼ぶ（`train_chain_parts::conv2d_forward_device_core`）。CPU は同期実行のため
+    /// `_token` は使わない。
+    fn conv2d_forward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        weight: DeviceBufferView<'_>,
+        bias: Option<DeviceBufferView<'_>>,
+        params: &Conv2dParams,
+        act: Activation,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::conv2d_forward_device_core(input, weight, bias, params, act)
+    }
+
     /// MSE forward のデバイス版（イシュー #3253）。ホスト `mse_loss` と同じ縮約核・同じ最終式。
     fn mse_loss_device(
         &self,

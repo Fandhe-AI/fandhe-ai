@@ -19,9 +19,12 @@
 
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
-use fandhe_ai_tensor_core::{Activation, DeviceMatrixLayout, MseReduction, ShapeError};
+use fandhe_ai_tensor_core::{
+    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, ShapeError, Tensor,
+    conv2d_out_shape, im2col_out_shape,
+};
 
-use super::shared_cpu_memory;
+use super::{CpuBackendOps, shared_cpu_memory};
 use crate::gemm_blis::{gemm_blis_parallel, gemm_blis_parallel_nt, gemm_blis_parallel_tn};
 use crate::memory::CpuBufferHandle;
 use crate::mse;
@@ -1224,4 +1227,118 @@ mod argmax_rows_tests_4376 {
             ));
         }
     }
+}
+
+/// `conv2d_forward_device_tracked` の本体（イシュー #4380。決定記録
+/// `docs/compat-gpu-fit-entry-decision.md` §17）。
+///
+/// # 役割と呼び出し文脈
+/// `autodiff` の常駐チェーン forward（`ResidentChainLayer::Conv2d`）が `BackendOps` 越しに呼ぶ。
+/// CPU の「デバイス」はホストメモリそのものなので、デバイスバッファのスライスから `Tensor` を
+/// 組み、Tape 経路 `conv2d_with_fallback` が CPU で実際に呼ぶ関数
+/// （`CpuBackendOps::im2col`／`gemm_batched`／`add`／`relu`）を**同じ順で**呼ぶ。式を写し直さず
+/// 関数そのものを共有することで、bit 一致を構造で保つ（FMA 契約・tolerance は不変）。
+///
+/// # 境界検査（REQ-8・OWASP A03）
+/// 入力・重み・bias・`out` の形状を `conv2d_out_shape`／`im2col_out_shape` で検査し直す。
+/// 検査はすべて計算より前に済ませる。出力 `out` を呼び出し元から受け取る版は、組み立てた手順が
+/// 層ごとに確保する本チェーンでは使わないため設けない（backward を足す #4381 が必要なら足す）。
+pub(super) fn conv2d_forward_device_core(
+    input: &DeviceBuffer<f32>,
+    weight: DeviceBufferView<'_>,
+    bias: Option<DeviceBufferView<'_>>,
+    params: &Conv2dParams,
+    act: Activation,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    if input.device() != Device::Cpu || weight.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    // ハンドル型は形状検査より前に確かめる（空形状でも別型ハンドルを DeviceMismatch で拒否する）。
+    check_cpu_handle(&weight)?;
+    if let Some(b) = bias.as_ref() {
+        if b.device() != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+        check_cpu_handle(b)?;
+    }
+    input
+        .downcast_handle::<CpuBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    // 未対応 act は計算・書き込みの前に拒否する（fail-closed）。
+    match act {
+        Activation::None | Activation::Relu => {}
+        _ => {
+            return Err(BackendError::Unsupported(format!(
+                "conv2d_forward_device: unsupported activation {act:?}"
+            )));
+        }
+    }
+    let w_shape = weight.shape();
+    if w_shape.len() != 4 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 4,
+            actual: w_shape.len(),
+        }));
+    }
+    if [w_shape[2], w_shape[3]] != params.kernel_size() {
+        return Err(invalid(format!(
+            "conv2d_forward_device: weight kernel {:?} != params.kernel_size {:?}",
+            [w_shape[2], w_shape[3]],
+            params.kernel_size()
+        )));
+    }
+    let out_shape =
+        conv2d_out_shape(input.shape(), w_shape, params).map_err(BackendError::ShapeMismatch)?;
+    let im2col_shape =
+        im2col_out_shape(input.shape(), params).map_err(BackendError::ShapeMismatch)?;
+    let cout = w_shape[0];
+    if let Some(b) = bias.as_ref()
+        && b.shape() != [cout]
+    {
+        return Err(shape_mismatch(b.shape(), &[cout]));
+    }
+    let out_numel = out_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+
+    let to_tensor = |data: &[f32], shape: &[usize]| -> Result<Tensor<f32>, BackendError> {
+        Tensor::new(data.to_vec(), shape).map_err(BackendError::ShapeMismatch)
+    };
+    let x = to_tensor(buffer_slice(input)?, input.shape())?;
+    let w = to_tensor(view_slice(&weight)?, w_shape)?;
+    let ops = CpuBackendOps;
+    // `conv2d_with_fallback` と同じ手順（im2col → gemm_batched → reshape → bias add）。
+    let col = ops.im2col(&x, params)?;
+    let groups = im2col_shape[1];
+    let k_g = im2col_shape[2];
+    let cout_g = cout / groups.max(1);
+    let w_mat = w
+        .contiguous()
+        .reshape(&[groups, cout_g, k_g])
+        .map_err(BackendError::ShapeMismatch)?;
+    let out_mat = ops.gemm_batched(&w_mat, &col)?;
+    let mut y = out_mat
+        .reshape(&out_shape)
+        .map_err(BackendError::ShapeMismatch)?;
+    if let Some(b) = bias.as_ref() {
+        let bt = to_tensor(view_slice(b)?, b.shape())?
+            .contiguous()
+            .reshape(&[1, cout, 1, 1])
+            .map_err(BackendError::ShapeMismatch)?;
+        y = ops.add(&y, &bt)?;
+    }
+    if act == Activation::Relu {
+        y = ops.relu(&y)?;
+    }
+    let y = y.contiguous();
+    let data = y
+        .as_slice()
+        .ok_or_else(|| invalid("conv2d_forward_device: result is not contiguous".to_string()))?;
+    if y.shape() != out_shape.as_slice() || data.len() != out_numel {
+        return Err(shape_mismatch(y.shape(), &out_shape));
+    }
+    wrap(data.to_vec(), out_shape)
 }

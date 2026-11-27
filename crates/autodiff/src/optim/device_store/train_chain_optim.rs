@@ -177,19 +177,16 @@ pub fn evaluate_device_chain_loss_observed<'t>(
 type ObservedEval = (f32, Option<Tensor<i32>>, Tensor<f32>);
 
 /// 共通本体の戻り値 `(loss, 予測クラス, logits)`（logits は `want_logits` のときだけ `Some`）。
-type InnerEval = (f32, Option<Tensor<i32>>, Option<Tensor<f32>>);
+pub(super) type InnerEval = (f32, Option<Tensor<i32>>, Option<Tensor<f32>>);
 
-/// 2 本の入口の共通本体。`want` は `(want_classes, want_logits)`。
-fn evaluate_device_chain_loss_inner<'t>(
+/// 検証入口が共有する前提検査（poison・デバイス・`x`／`y` が同じ store とデバイスのハンドルか）。
+/// 層記述を受け取る入口（`conv_eval.rs`。#4380）と同じ検査・同じエラー本文にそろえる。
+pub(super) fn check_eval_handles(
     store: &DeviceParamStore,
-    tape: &'t Tape,
+    tape: &Tape,
     x: &ResidentInput,
     y: &ResidentInput,
-    steps: &[ChainStep<'_, 't>],
-    loss: ResidentChainLoss,
-    want: (bool, bool),
-) -> Result<InnerEval, BackendError> {
-    let (want_classes, want_logits) = want;
+) -> Result<(), BackendError> {
     store.check_not_poisoned()?;
     store.check_device(tape)?;
     for h in [x, y] {
@@ -204,6 +201,21 @@ fn evaluate_device_chain_loss_inner<'t>(
             return Err(BackendError::DeviceMismatch);
         }
     }
+    Ok(())
+}
+
+/// 2 本の入口の共通本体。`want` は `(want_classes, want_logits)`。
+pub(super) fn evaluate_device_chain_loss_inner<'t>(
+    store: &DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    steps: &[ChainStep<'_, 't>],
+    loss: ResidentChainLoss,
+    want: (bool, bool),
+) -> Result<InnerEval, BackendError> {
+    let (want_classes, want_logits) = want;
+    check_eval_handles(store, tape, x, y)?;
     // CrossEntropy の目標ハンドルは forward の発行前に学習側と同じ検査（検証済みハンドルか・クラス数が
     // 最終層の出力幅に一致するか）に通す。通さないと、同じ store の生の f32 入力や幅違いのハンドルが損失
     // 部品へ届き、CUDA では不正な添字が NaN の損失になりうる（PR #4470 レビュー指摘）。
