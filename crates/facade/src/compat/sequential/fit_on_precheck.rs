@@ -137,8 +137,10 @@ impl FitOnLayerPlan {
     pub(in crate::compat) fn eval_chain_is_buildable(&self) -> bool {
         // ノード経路（#4495）は、学習側の静的検証（`validate_nodes`）を通った計画だけがここへ来る。
         // 検証の eval 入口（`evaluate_device_chain_layers`）はその範囲を含む（一致テストで固定）。
-        if self.nodes.is_some() {
-            return true;
+        if let Some(nodes) = &self.nodes {
+            // Flatten を含むノード計画（MHA 列。#4536）は eval チェーンが受けない（`dense_seq_eval` は Flatten を
+            // 拒否する）。検証データ付きの `fit_on` は E1 で拒否し、1 epoch 目の更新後に eval で落ちるのを防ぐ。
+            return !nodes.iter().any(|n| matches!(n, FitOnNode::Flatten { .. }));
         }
         // CNN 経路の eval（`evaluate_device_chain_layers`）は学習チェーンと同じ範囲で、構造検査
         // （`fit_on_layer_plan`）を通った計画ならすべて組める。
@@ -306,6 +308,7 @@ impl FitOnLayerPlan {
                     FitOnNode::Linear { has_bias, .. } => 1 + usize::from(has_bias),
                     // q・k・v・out の 4 射影それぞれが weight（+ bias）を持つ。
                     FitOnNode::Mha { has_bias, .. } => 4 * (1 + usize::from(has_bias)),
+                    FitOnNode::Flatten { .. } => 0,
                 })
                 .sum();
         }
@@ -508,7 +511,8 @@ impl FitOnLayerPlan {
                     FitOnNode::Embedding { .. } => caps.embedding,
                     FitOnNode::LayerNorm { .. } => caps.layer_norm,
                     FitOnNode::Mha { .. } => caps.multihead_attention,
-                    FitOnNode::Linear { .. } => true,
+                    // Flatten は metadata だけ（MHA を必ず含むため CUDA・Metal は MHA の層で拒否される）。
+                    FitOnNode::Linear { .. } | FitOnNode::Flatten { .. } => true,
                 };
                 if !ok {
                     return Err(unsupported(format!(
@@ -634,7 +638,11 @@ impl FitOnLayerPlan {
             }
             _ => {}
         }
-        if loss == Loss::CrossEntropy && out_shape.len() != 2 {
+        // Flatten→Linear で終わる MHA 列は出力が rank 2 になるが、MHA を含む列の CE は常駐チェーンが
+        // `InvalidArgument` で拒否する（トークン単位 CE の意味論は #4537）。store 生成前に同じ理由で拒否する。
+        let mha_ce =
+            loss == Loss::CrossEntropy && nodes.iter().any(|n| matches!(n, FitOnNode::Mha { .. }));
+        if mha_ce || (loss == Loss::CrossEntropy && out_shape.len() != 2) {
             return Err(unsupported(format!(
                 "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
                  shape は rank {}。MHA 列・系列出力のトークン単位 CE は意味論が未定で GPU の学習\
@@ -1035,11 +1043,13 @@ impl Sequential {
         let has_node_layer = kept
             .iter()
             .any(|(_, c)| matches!(c, Class::LayerNorm | Class::Embedding | Class::Mha));
-        let is_conv_route = kept.iter().any(|(_, c)| {
-            matches!(
-                c,
-                Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..)
-            )
+        // Flatten だけでは CNN 経路にしない: ノード層（MHA 列。#4536）と同居する Flatten はノード経路で扱い、
+        // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は従来どおり
+        // CNN 経路の規則（`fit_on_conv_nodes`）が拒否する。
+        let is_conv_route = kept.iter().any(|(_, c)| match c {
+            Class::Conv2d(_) | Class::MaxPool2d(_) => true,
+            Class::Flatten(..) => !has_node_layer,
+            _ => false,
         });
         if has_node_layer && is_conv_route {
             return Err(unsupported(format!(
@@ -1292,10 +1302,17 @@ impl Sequential {
                     });
                 }
                 Class::Identity => {}
-                Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..) => {
+                Class::Flatten(start_dim, end_dim) => {
+                    nodes.push(FitOnNode::Flatten {
+                        layer_index: i,
+                        start_dim: *start_dim,
+                        end_dim: *end_dim,
+                    });
+                }
+                Class::Conv2d(_) | Class::MaxPool2d(_) => {
                     return Err(unsupported(format!(
                         "{ctx}: 層 {i} は LayerNorm・Embedding・MultiheadAttention と同じモデルに置けない\
-                         （Conv2d・MaxPool2d・Flatten は CNN 経路。fail-closed）"
+                         （Conv2d・MaxPool2d は CNN 経路。fail-closed）"
                     )));
                 }
             }
@@ -1316,6 +1333,12 @@ impl Sequential {
                     }
                 }
                 LayerSpec::Dropout2d { .. } => forward_checks.push(ForwardCheck::Dropout2d),
+                LayerSpec::Flatten { start_dim, end_dim } => {
+                    forward_checks.push(ForwardCheck::Flatten {
+                        start_dim: *start_dim,
+                        end_dim: *end_dim,
+                    });
+                }
                 LayerSpec::Embedding { embedding_dim, .. } => {
                     forward_checks.push(ForwardCheck::Embedding {
                         dim: *embedding_dim,

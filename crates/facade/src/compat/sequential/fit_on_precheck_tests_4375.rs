@@ -503,6 +503,18 @@ fn chain_static_check_agrees_with_resident_chain_validation() {
     assert_eq!((agreed_ok, agreed_err), (2, 3));
 }
 
+/// `Embedding → MHA → Flatten(1, 2) → Linear`（`L = 3`・`E = 4`。#4536 の受け入れ形）。
+fn emb_mha_flatten_linear() -> Sequential {
+    Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_multihead_attention(4, 2, 2)
+        .unwrap()
+        .add_flatten(1, 2)
+        .add_linear(12, 3, 3)
+        .unwrap()
+}
+
 /// 段階 3（イシュー #4495）: LayerNorm・Embedding・MHA はノード経路の規則で判定する。受理する構成と
 /// 拒否する構成を両方並べ、拒否の理由文が層の種別名と ctx を含むことを確かめる。
 #[test]
@@ -539,6 +551,40 @@ fn stage3_layers_follow_fit_on_node_rules() {
                 .add_multihead_attention(4, 2, 2)
                 .unwrap(),
         ),
+        // MHA と他ノードの混在（#4536）。Linear→MHA は構造としてだけ受理する（Linear は rank 3 を
+        // 受けないので、データではホストと同じ形状エラーになる）。
+        (
+            "Linear→MHA",
+            base().add_multihead_attention(4, 2, 1).unwrap(),
+        ),
+        (
+            "Embedding→MHA",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap(),
+        ),
+        (
+            "Embedding→MHA→Linear",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_linear(4, 3, 2)
+                .unwrap(),
+        ),
+        (
+            "LayerNorm→MHA→LayerNorm",
+            Sequential::new()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_layer_norm(4, 1e-5)
+                .unwrap(),
+        ),
     ];
     for (name, m) in &accepted {
         let plan = m
@@ -547,7 +593,23 @@ fn stage3_layers_follow_fit_on_node_rules() {
         assert!(plan.nodes.is_some(), "{name}: ノード経路の計画のはず");
         assert!(plan.steps.is_empty(), "{name}");
         assert!(plan.eval_chain_is_buildable(), "{name}");
+        assert_eq!(plan.param_count(), m.trainable_parameters().len(), "{name}");
     }
+    // Flatten(1, 2) を含む MHA 列（#4536）: ノード経路で受理し、eval チェーンが受けないため検証データ付きは
+    // 拒否する（`eval_chain_is_buildable` が偽）。`param_count` は Flatten を 0 と数える。
+    let flat_model = emb_mha_flatten_linear();
+    let plan = flat_model
+        .fit_on_layer_plan(CTX)
+        .unwrap_or_else(|e| panic!("Embedding→MHA→Flatten→Linear は通るはず: {e:?}"));
+    assert!(plan.nodes.is_some());
+    assert!(!plan.eval_chain_is_buildable());
+    assert_eq!(plan.param_count(), flat_model.trainable_parameters().len());
+    assert!(plan.summary().contains("Flatten"), "{}", plan.summary());
+    // MHA を含むので CUDA・Metal は層フラグで拒否し、CPU は通す。
+    assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
+    assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_err());
+    // 検証データなしの E1 は通る（Flatten の次元・位置の規則は計画段階で判定済み）。
+    assert!(plan.check_chain_static(CTX).is_ok());
     let rejected: Vec<(&str, &str, Sequential)> = vec![
         // Embedding は先頭にだけ置ける。
         (
@@ -555,19 +617,96 @@ fn stage3_layers_follow_fit_on_node_rules() {
             "Embedding",
             base().add_embedding(4, 4, None, 1).unwrap(),
         ),
-        // MHA と他ノードの混在は学習チェーンが未対応。
+        // MHA 列の Linear は活性化なしか Relu だけ（#4536）。
         (
-            "Linear→MHA",
-            "MultiheadAttention",
-            base().add_multihead_attention(4, 2, 1).unwrap(),
+            "MHA→Flatten→Linear(Sigmoid)",
+            "Linear",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_linear(12, 3, 2)
+                .unwrap()
+                .add_sigmoid(),
+        ),
+        // Flatten は (1, 2) を 1 回だけ・直後に Linear か LayerNorm・後ろに MHA は置けない・末尾は不可。
+        (
+            "MHA→Flatten(1,3)→Linear",
+            "Flatten",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_flatten(1, 3)
+                .add_linear(12, 3, 2)
+                .unwrap(),
         ),
         (
-            "Embedding→MHA",
-            "MultiheadAttention",
+            "MHA→Flatten→Flatten→Linear",
+            "Flatten",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_flatten(1, 2)
+                .add_linear(12, 3, 2)
+                .unwrap(),
+        ),
+        (
+            "MHA→Flatten",
+            "Flatten",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_flatten(1, 2),
+        ),
+        (
+            "MHA→Flatten→MHA",
+            "Flatten",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_multihead_attention(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "Flatten→MHA（先頭の Flatten）",
+            "Flatten",
+            Sequential::new()
+                .add_flatten(1, 2)
+                .add_multihead_attention(4, 2, 1)
+                .unwrap(),
+        ),
+        // MHA を含まない列に Flatten は置けない。
+        (
+            "Embedding→LayerNorm→Flatten→Linear",
+            "Flatten",
             Sequential::new()
                 .add_embedding(8, 4, None, 1)
                 .unwrap()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_linear(12, 3, 2)
+                .unwrap(),
+        ),
+        // Conv2d・MaxPool2d と MHA は同じモデルに置けない。
+        (
+            "Conv2d→MHA",
+            "同じモデル",
+            Sequential::new()
+                .add_conv2d(1, 2, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
+                .unwrap()
+                .add_multihead_attention(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "MHA→MaxPool2d",
+            "同じモデル",
+            Sequential::new()
                 .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
                 .unwrap(),
         ),
         // LayerNorm の直後の活性化は置けない。
