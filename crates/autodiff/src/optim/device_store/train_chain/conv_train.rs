@@ -120,7 +120,8 @@ impl DeviceParamStore {
                     // 先頭の MaxPool2d は範囲外（Conv2d の出力を受ける位置にだけ置ける）。
                     if i == 0 {
                         return Err(BackendError::Unsupported(
-                            "DeviceParamStore::train_step_device_chain: a MaxPool2d node cannot be                              the first node of a chain (it must follow a Conv2d)"
+                            "DeviceParamStore::train_step_device_chain: a MaxPool2d node cannot be \
+                              the first node of a chain (it must follow a Conv2d)"
                                 .to_string(),
                         ));
                     }
@@ -135,7 +136,8 @@ impl DeviceParamStore {
                 }
                 _ => {
                     return Err(BackendError::Unsupported(
-                        "DeviceParamStore::train_step_device_chain: mixing Conv2d/MaxPool2d with                          Linear or LayerNorm is not supported (Conv2d -> Flatten -> Linear is #4385)"
+                        "DeviceParamStore::train_step_device_chain: mixing Conv2d/MaxPool2d with \
+                          Linear or LayerNorm is not supported (Conv2d -> Flatten -> Linear is #4385)"
                             .to_string(),
                     ));
                 }
@@ -149,7 +151,8 @@ impl DeviceParamStore {
             if weight.store_id != self.store_id || bias.is_some_and(|b| b.store_id != self.store_id)
             {
                 return Err(invalid(format!(
-                    "Conv2d layer {i} parameter belongs to a different DeviceParamStore                      (store_id mismatch)"
+                    "Conv2d layer {i} parameter belongs to a different DeviceParamStore \
+                      (store_id mismatch)"
                 )));
             }
             let act_ok = match act {
@@ -159,7 +162,9 @@ impl DeviceParamStore {
             };
             if !act_ok {
                 return Err(BackendError::Unsupported(format!(
-                    "DeviceParamStore::train_step_device_chain: Conv2d layer {i} activation {act:?}                      is unsupported (None or Relu only; a final Relu needs an entry that allows                      final activations)"
+                    "DeviceParamStore::train_step_device_chain: Conv2d layer {i} activation {act:?} \
+                      is unsupported (None or Relu only; a final Relu needs an entry that allows \
+                      final activations)"
                 )));
             }
             for slot in std::iter::once(weight.slot).chain(bias.map(|b| b.slot)) {
@@ -167,7 +172,8 @@ impl DeviceParamStore {
                     Some(flag) if !*flag => *flag = true,
                     Some(_) => {
                         return Err(invalid(format!(
-                            "parameter slot {slot} is used more than once (weight tying is                              unsupported)"
+                            "parameter slot {slot} is used more than once (weight tying is \
+                              unsupported)"
                         )));
                     }
                     None => {
