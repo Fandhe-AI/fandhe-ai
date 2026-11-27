@@ -2624,8 +2624,8 @@ impl MetalBackendOps {
     /// 〔dx〕・MT-10〔dγ・dβ〕・§16）。
     ///
     /// 検査は純関数 `plan_layer_norm_backward_device` が最初の確保・encode より前に済ませ、MT-3 の検査
-    /// （範囲・整列・重なり）は `encode_layer_norm_backward_resident_tracked` が 2 起動ぶんをまとめて最初の
-    /// encode より前に行う。`g_layout == Transposed`（直後が Linear の常用構成）は、既存の `im2col_f32`
+    /// （範囲・整列・重なり）は `precheck_layer_norm_backward_resident` が 2 起動ぶんをまとめて、転置を含む
+    /// **最初の encode より前**に行う（検査 → 転置 → dx → dwdb の順に積む）。`g_layout == Transposed`（直後が Linear の常用構成）は、既存の `im2col_f32`
     /// （純コピー）を転置器として行優先の作業バッファへ写す（`layer_norm_device_model` の doc。MT-4 の
     /// 流用先の追加）。dx は呼び出し元へ escape するので `static_metal_memory()` で確保する。dγ・dβ は
     /// `grad` の `dw_offset`・`db_offset` へ**上書き**する。dwdb カーネルは両方を無条件に書くため、不要な
@@ -2778,15 +2778,9 @@ impl MetalBackendOps {
             (_, b) => b.ok_or_else(|| missing("rstd"))?,
         };
 
-        // ---- Transposed の g を行優先へ（im2col を転置器として流用。待たない）----
+        // ---- dx 起動が読む dy（Transposed は転置後の作業バッファ。転置の encode は検査の後）----
         let dy = match (&plan.transpose, g_rm.as_ref()) {
-            (Some(t), Some(rm)) => {
-                let im2col = context_cache::cached_im2col(&ctx).map_err(launch)?;
-                im2col
-                    .encode_im2col_resident_tracked(&ctx, g_buf, rm, &t.dims, token)
-                    .map_err(launch)?;
-                LnBuf { buf: rm, offset: 0 }
-            }
+            (Some(_), Some(rm)) => LnBuf { buf: rm, offset: 0 },
             _ => LnBuf {
                 buf: g_buf,
                 offset: if rows == 0 { 0 } else { plan.g_off },
@@ -2821,30 +2815,36 @@ impl MetalBackendOps {
             None
         };
 
+        let resident = LnBwdResident {
+            x: LnBuf {
+                buf: x_buf,
+                offset: if rows == 0 { 0 } else { plan.x_off },
+            },
+            w: LnBuf {
+                buf: w_buf,
+                offset: plan.w_off.unwrap_or(0),
+            },
+            has_weight: plan.w_off.is_some(),
+            dy,
+            dx: dx_buf,
+            mean: mean_ref,
+            rstd: rstd_ref,
+            dwdb,
+        };
+        // 最初の encode（転置を含む）より前に、MT-3 の検査（範囲・整列・重なり）を 2 起動ぶんすべて済ませる
+        // （§10 A04。`Err` なら `grad` も出力も書かない）。
         norm_bwd
-            .encode_layer_norm_backward_resident_tracked(
-                &ctx,
-                &LnBwdResident {
-                    x: LnBuf {
-                        buf: x_buf,
-                        offset: if rows == 0 { 0 } else { plan.x_off },
-                    },
-                    w: LnBuf {
-                        buf: w_buf,
-                        offset: plan.w_off.unwrap_or(0),
-                    },
-                    has_weight: plan.w_off.is_some(),
-                    dy,
-                    dx: dx_buf,
-                    mean: mean_ref,
-                    rstd: rstd_ref,
-                    dwdb,
-                },
-                eps,
-                rows,
-                hidden,
-                token,
-            )
+            .precheck_layer_norm_backward_resident(&resident, eps, rows, hidden)
+            .map_err(launch)?;
+        // Transposed の g を行優先へ（im2col を転置器として流用。待たない）。
+        if let (Some(t), Some(rm)) = (&plan.transpose, g_rm.as_ref()) {
+            let im2col = context_cache::cached_im2col(&ctx).map_err(launch)?;
+            im2col
+                .encode_im2col_resident_tracked(&ctx, g_buf, rm, &t.dims, token)
+                .map_err(launch)?;
+        }
+        norm_bwd
+            .encode_layer_norm_backward_resident_tracked(&ctx, &resident, eps, rows, hidden, token)
             .map_err(launch)?;
         Ok(dx_dev_buf)
     }

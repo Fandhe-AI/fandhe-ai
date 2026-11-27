@@ -410,6 +410,22 @@ pub(crate) struct LnBwdResident<'a> {
 }
 
 impl MetalNormBackward {
+    /// [`Self::encode_layer_norm_backward_resident_tracked`] が最初の encode より前に行う検査だけを実行する
+    /// （検査結果は捨てる）。呼び出し側（`ops.rs`）が、Transposed の転置 encode など**この入口の外にある
+    /// encode より前**にも MT-3 の検査を済ませるために使う（監査 §10 A04。`Err` なら何も書かない）。
+    pub(crate) fn precheck_layer_norm_backward_resident(
+        &self,
+        p: &LnBwdResident<'_>,
+        eps: f32,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), MetalError> {
+        if hidden == 0 {
+            return Ok(());
+        }
+        check_layer_norm_backward_resident(p, eps, rows, hidden).map(|_| ())
+    }
+
     /// 常駐チェーンの LayerNorm backward 用の encode-only 入口（イシュー #4516・承認記録
     /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-9〔dx〕・MT-10〔dγ・dβ〕）。
     /// [`Self::run_layer_norm_backward_f32`] と**同じ 2 カーネル・同じスカラー**を、**待たず**に
@@ -434,36 +450,10 @@ impl MetalNormBackward {
         hidden: usize,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
-        let numel = rows
-            .checked_mul(hidden)
-            .ok_or(MetalError::DimProductOverflow)?;
-        row_kernel::validate_row_kernel_launch(rows, hidden, numel, None, Some(eps))
-            .map_err(map_validation_error)?;
-        validate_hidden_exact_f32(hidden)?;
         if hidden == 0 {
             return Ok(());
         }
-        let to_err = |e: BufferArgError| MetalError::InvalidRowKernelShape {
-            detail: e.to_string(),
-        };
-        let run_dx = rows > 0;
-        let dx_args = if run_dx {
-            Some(
-                check_layer_norm_bwd_dx_args(p.x, p.w, p.dy, p.dx, p.mean, p.rstd, rows, hidden)
-                    .map_err(to_err)?,
-            )
-        } else {
-            None
-        };
-        let dwdb_args = match p.dwdb {
-            Some((dw, db)) => Some((
-                check_layer_norm_bwd_dwdb_args(p.x, p.dy, p.mean, p.rstd, dw, db, rows, hidden)
-                    .map_err(to_err)?,
-                dw,
-                db,
-            )),
-            None => None,
-        };
+        let (dx_args, dwdb_args) = check_layer_norm_backward_resident(p, eps, rows, hidden)?;
         let rows_u = rows as u32;
         let hidden_u = hidden as u32;
         if let Some(args) = dx_args {
@@ -528,6 +518,48 @@ impl MetalNormBackward {
         }
         Ok(())
     }
+}
+
+/// 検査済みの dx 起動・dwdb 起動の結線（dwdb は `dw`・`db` の宛先も持つ）。
+type DwdbChecked<'a> = (Vec<CheckedBufferArg<'a>>, LnBuf<'a>, LnBuf<'a>);
+
+/// 常駐 backward の事前検査: 行カーネルの上限（`rows`・`hidden`・`numel`・`eps`・`hidden <= 2^24`）と、
+/// 2 起動ぶんの MT-3 検査（O1・O2・O3'・O6・O7）。`rows == 0` では dx を検査しない（起動しない）。
+/// `hidden == 0` は呼び出し側が先に除外する。
+#[allow(clippy::type_complexity)] // dx と dwdb の検査結果の組。呼び出し側 2 か所だけが使う。
+fn check_layer_norm_backward_resident<'a>(
+    p: &LnBwdResident<'a>,
+    eps: f32,
+    rows: usize,
+    hidden: usize,
+) -> Result<(Option<Vec<CheckedBufferArg<'a>>>, Option<DwdbChecked<'a>>), MetalError> {
+    let numel = rows
+        .checked_mul(hidden)
+        .ok_or(MetalError::DimProductOverflow)?;
+    row_kernel::validate_row_kernel_launch(rows, hidden, numel, None, Some(eps))
+        .map_err(map_validation_error)?;
+    validate_hidden_exact_f32(hidden)?;
+    let to_err = |e: BufferArgError| MetalError::InvalidRowKernelShape {
+        detail: e.to_string(),
+    };
+    let dx_args = if rows > 0 {
+        Some(
+            check_layer_norm_bwd_dx_args(p.x, p.w, p.dy, p.dx, p.mean, p.rstd, rows, hidden)
+                .map_err(to_err)?,
+        )
+    } else {
+        None
+    };
+    let dwdb_args = match p.dwdb {
+        Some((dw, db)) => Some((
+            check_layer_norm_bwd_dwdb_args(p.x, p.dy, p.mean, p.rstd, dw, db, rows, hidden)
+                .map_err(to_err)?,
+            dw,
+            db,
+        )),
+        None => None,
+    };
+    Ok((dx_args, dwdb_args))
 }
 
 /// `layer_norm_bwd_dx_f32` のバッファ結線 6 本（index 0〜5）を MT-3 で検査する。x・dy は `numel`・

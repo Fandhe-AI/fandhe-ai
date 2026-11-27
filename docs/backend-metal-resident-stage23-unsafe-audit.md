@@ -378,7 +378,7 @@ Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatt
 | 行 ID | 変更 | `unsafe {` の増減 |
 |---|---|---|
 | MT-3 | `encoder_args.rs` に `BufferArg`（検査前）・`CheckedBufferArg`（検査済み。フィールド非公開）・`check_buffer_args`・`set_buffer_arg_at` を新設。`unsafe` は `set_buffer_arg_at` 内の 1 ブロック。検査（O1・O2・O3'・O6・O7）は cfg なしの純関数 `buffer_arg_model::check_buffer_args`（Linux 単体テストあり）。`set_buffer_arg_at` は `&CheckedBufferArg` だけを受け、生の `&MtlBuffer`＋byte offset を受ける版は作っていない（§12 条件 1）。モジュール doc を `ctx.encode` の `resources` による retain を含む記述へ更新（§4.3 の補足） | `encoder_args.rs` 2 → 3（+1） |
-| MT-8 | `layer_norm.rs::encode_layer_norm_dispatch` のバッファ結線 4 本のインライン `unsafe` を削除し、`CheckedBufferArg` を受けて `set_buffer_arg_at` を呼ぶ形へ置換（区分 (iii)＝置換。§12 条件 2）。ホスト経路 `run_layer_norm_f32` は offset 0 の検査済み引数を渡す（挙動不変）。encode-only の `encode_layer_norm_resident_tracked` を追加（`ctx.encode`・`resources`・`token`）。スカラーの `setBytes` ブロックはインラインのまま（§4.4 の (a)。SAFETY 文言は据え置き） | `layer_norm.rs` 2 → 1（−1） |
+| MT-8 | `layer_norm.rs::encode_layer_norm_dispatch` のバッファ結線 4 本のインライン `unsafe` を削除し、`CheckedBufferArg` を受けて `set_buffer_arg_at` を呼ぶ形へ置換（区分 (iii)＝置換。§12 条件 2）。ホスト経路 `run_layer_norm_f32` は offset 0 の検査済み引数を渡す（挙動不変）。encode-only の `encode_layer_norm_resident_tracked` を追加（`ctx.encode`・`resources`・`token`）。スカラーの `setBytes` ブロックはインラインのまま（§4.4 の (a)。SAFETY 文言は接頭辞を直しただけで内容は据え置き） | `layer_norm.rs` 2 → 1（−1） |
 | MT-9 | `norm_backward.rs::run_layer_norm_backward_f32` の dx 用クロージャを `encode_layer_norm_bwd_dx_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。スカラーの `setBytes` ブロックは切り出した関数へ移動（数は不変）。mean／rstd は `ulong`（`elem_size = 8`・`numel = rows`）で結線（O3'） | `norm_backward.rs` 8 → 6（−2。MT-9・MT-10 の合計） |
 | MT-10 | 同 dγ・dβ 用クロージャを `encode_layer_norm_bwd_dwdb_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。書き込み先 `dw`・`db` は `grad` の offset（O6 の重なり検査が効く）。encode-only の `encode_layer_norm_backward_resident_tracked`（dx → dwdb の 2 起動。2 起動ぶんの MT-3 検査を最初の encode より前に済ませる）を追加 | 上記に含む |
 | MT-4（流用） | Transposed の g（直後が Linear の常用構成）を、`MetalIm2col::encode_im2col_resident_tracked` で行優先の作業バッファへ純コピー（格納 `[hidden, rows]` を image `[1,1,hidden,rows]`・kernel `(1, rows)` とみなす）。**既存ブロックの流用先の追加で `unsafe` 数は不変**。MT-4 の行は Conv 向けに書かれているため、LayerNorm への流用は所有者・security-auditor の確認事項として挙げる（16.5） | 0 |
@@ -392,10 +392,10 @@ Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatt
 ### 16.2 §4.3 の条件
 
 - **L1**: forward の `resources` は x・w・b（ダミーを含む）・out の 4 本。backward の dx 起動は x・w・dy（g の元バッファ、または転置後の作業バッファ）・dx・mean・rstd、dwdb 起動は x・dy・mean・rstd・dw・db の各バッファ。**mean／rstd は 2 起動にまたがるので両方に入れた**（MT-9 の条件）。作業バッファ（転置）は im2col の `resources`（入力と出力）に入る
-- **L2**: `encode_layer_norm_dispatch`・`encode_layer_norm_bwd_*_dispatch` の SAFETY 文言を「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」へ更新し、`set_buffer_arg_at` の SAFETY に O1・O2・O3'・O6 と L1 を引用した
+- **L2**: バッファ結線の `unsafe` は `set_buffer_arg_at` の 1 か所へ集約した。その SAFETY に「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」（L1）と O1・O2・O3'・O6 を引用した。`encode_layer_norm_dispatch`・`encode_layer_norm_bwd_*_dispatch` からはバッファ結線の SAFETY ブロックが消え（MT-3 呼び出しへ置換）、残る `setBytes` の SAFETY は文言の接頭辞（「FFI 境界 2/2」→「FFI 境界（`setBytes_length_atIndex`）」）だけを直した（内容は据え置き）
 - **L3**: すべての encode へ `token` を渡す
 - **L4**: 出力 dx は呼び出し元へ escape するので `static_metal_memory().alloc_zeroed`。プールのスクラッチ（ダミー・mean／rstd・転置の作業バッファ・未使用の dw／db）は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる
-- **検査の位置**: 計画（`layer_norm_device_model`）は device／ハンドル型の後・最初の確保より前に、rank・eps・重みの shape・要素数 overflow・layout・g の論理形・`weight.is_some() == dw_offset.is_some()`・grad の範囲（`checked_add`・範囲外・dw と db の重なり）・Metal 上限（`rows`／`hidden`／`numel <= i32::MAX`・`hidden <= 2^24`。超過は書き込み前に `Unsupported`）・view の範囲（`offset + numel <= 論理長`）を検査する。MT-3 の検査は `encode_*_resident_tracked` が最初の encode より前に 2 起動ぶんまとめて行う。順序とエラー型は CPU 部品に揃えた（device 検査だけは buffer 長を得るため先頭で行う）
+- **検査の位置**: 計画（`layer_norm_device_model`）は device／ハンドル型の後・最初の確保より前に、rank・eps・重みの shape・要素数 overflow・layout・g の論理形・`weight.is_some() == dw_offset.is_some()`・grad の範囲（`checked_add`・範囲外・dw と db の重なり）・Metal 上限（`rows`／`hidden`／`numel <= i32::MAX`・`hidden <= 2^24`。超過は書き込み前に `Unsupported`）・view の範囲（`offset + numel <= 論理長`）を検査する。MT-3 の検査は、forward は `encode_layer_norm_resident_tracked` の中で最初の encode より前に行い、backward は `MetalNormBackward::precheck_layer_norm_backward_resident`（2 起動ぶんの検査だけを実行する入口）を `ops.rs` が **Transposed の転置 encode より前**に呼ぶ（転置も encode のため。検査後に転置 → dx → dwdb の順に積む）。順序とエラー型は CPU 部品に揃えた（device 検査だけは buffer 長を得るため先頭で行う）
 
 ### 16.3 MT-3 の不変条件 O1〜O7 の実装箇所
 
@@ -414,6 +414,7 @@ Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatt
 - **dwdb カーネルは dw・db を無条件に両方書く**（`norm_backward.metal` の dwdb）。`weight` なし・`bias` なし（`dw_offset`／`db_offset` が `None`）の側は `hidden` 要素の scratch へ向け、`grad` には絶対に結線しない。両方 `None` なら dwdb を起動しない
 - **`rows == 0`（`hidden > 0`）**: dx は積まず、dwdb だけを `rows = 0` で起動する（ループ 0 回で各列が `+0.0` を書く。CPU・CUDA 部品の「0 行の勾配は +0.0 で上書き」と同じ）。読まれない x／dy／mean／rstd は 1 要素のダミーを `numel = 0` として結線する。**実機で未確認**（#4520）
 - **Transposed の g は offset 0・バッファ全体のときだけ受ける**（`encode_im2col_resident_tracked` が `input.len() == in_numel` を要求するため）。それ以外は書き込み前に `InvalidArgument`。チェーンの `g_view`（offset 0・全体 shape）は常にこれを満たす。この制限は計画のテストで固定した
+- **ダミー・scratch の確保は待たない**: `alloc_zeroed_pooled` の再利用時ゼロクリアはホスト書き込みのみで `synchronize` を呼ばない（`pool.rs::alloc_inner` の #1099 の注記。フリーリスト上のバッファは GPU 未参照が構造的に保証される）。よって forward の w／b ダミー・backward の w／`rows == 0` ダミー・scratch は部品の「待たない」契約を破らない
 - **Metal 上限の扱い**: Tape 経路は `hidden > 2^24` 等をホストへフォールバックするが、常駐経路にフォールバックはないので `Unsupported` を書き込み前に返す
 - **転置の写像**: `layer_norm_device_model::transpose_via_im2col_model`（im2col の逐語モデル）が CPU 部品の転置ループと bit 一致することを、非正方・rows 1・hidden 1・hidden > 32 と NaN／inf の構成で単体テストした。im2col は演算を含まない純コピーなので bit は保存される
 
