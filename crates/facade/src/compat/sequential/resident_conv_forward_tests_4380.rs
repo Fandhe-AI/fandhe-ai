@@ -258,6 +258,9 @@ pub(super) fn chain_forward(
 /// #4382 の GPU 拒否テストから呼ぶ、既存の `store`・`leaves` を使う forward 評価。
 /// 内部入口の参照を許可済みファイルに閉じるため、ここへ置く（`api_surface` の許可リストは変えない）。
 /// 別 store を作らず、呼び出し側が train 側と共有する `store`・`leaves` で評価する。
+// 呼び出し側（#4382 の GPU 拒否テスト）が `cfg(any(unix, target_os = "macos"))` のため、Windows 等の
+// 非 unix では未使用になり dead_code となる。同じ cfg で宣言する。
+#[cfg(any(unix, target_os = "macos"))]
 pub(super) fn chain_forward_with_leaves(
     store: &DeviceParamStore,
     tape: &fandhe_ai_autodiff::Tape,
