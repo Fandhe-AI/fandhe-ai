@@ -7347,6 +7347,55 @@ mod tests {
         assert_eq!(count(&c.download), downloads, "読み戻しへ進まない");
     }
 
+    /// イシュー #4493: Conv 系（MaxPool2d・Flatten）を含む列は Linear だけの列として素通りしない。
+    /// Conv2d 始まりでない列・Flatten で終わる列は演算の発行前に `Unsupported`。Conv→Pool→Flatten→Linear は
+    /// 計画段階（weight の形状検査）で型付きエラーになり、Linear・損失部品へ届かず、ホストへ落ちず、poison もしない。
+    /// 部品の `Unsupported` の透過は CPU 実機の parity テスト側で担う。
+    #[test]
+    fn conv_family_chain_is_never_evaluated_as_linear_only() {
+        let (tape, store, c, x, y) = conv_setup();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let pool = || ResidentChainLayer::MaxPool2d {
+            params: fandhe_ai_tensor_core::Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap(),
+        };
+        let flat = || ResidentChainLayer::Flatten {
+            start_dim: 1,
+            end_dim: 3,
+        };
+        let lin = || ResidentChainLayer::Linear {
+            weight: &leaves[2],
+            bias: None,
+            act: Activation::None,
+        };
+        let conv = || ResidentChainLayer::Conv2d {
+            weight: &leaves[0],
+            bias: Some(&leaves[1]),
+            params: conv_params(),
+            act: Activation::None,
+        };
+        let mse = ResidentChainLoss::Mse;
+        let want = ResidentEvalWant::default();
+        for (name, layers) in [
+            ("flatten, linear", vec![flat(), lin()]),
+            ("pool, linear", vec![pool(), lin()]),
+            ("pool", vec![pool()]),
+            ("conv, flatten", vec![conv(), flat()]),
+        ] {
+            let r = eval_layers(&tape, &store, &x, &y, &layers, mse, want);
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "{name}: {r:?}"
+            );
+            assert_nothing_issued(&c, &store);
+        }
+        // Conv → Pool → Flatten → Linear（store の Linear weight は rank 4 のため形状検査で止まる）。
+        let layers = vec![conv(), pool(), flat(), lin()];
+        let downloads = count(&c.download);
+        let _ = eval_layers(&tape, &store, &x, &y, &layers, mse, want);
+        assert_nothing_issued(&c, &store);
+        assert_eq!(count(&c.download), downloads, "読み戻しへ進まない");
+    }
+
     /// 静的検査で拒否するもの（演算の発行前・型付きエラー）。
     #[test]
     fn conv_chain_rejects_unsupported_shapes_before_any_device_op() {
@@ -7365,7 +7414,7 @@ mod tests {
         let layers = conv_layers(&leaves, [Activation::Sigmoid, Activation::None]);
         let r = run(&layers, &x, &y, mse, want);
         assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
-        // Conv2d → Linear（Flatten は #4385）。
+        // Flatten を挟まない Conv2d → Linear は `Unsupported`（Flatten 経由は #4493 の別テスト）。
         let mixed = [
             ResidentChainLayer::Conv2d {
                 weight: &leaves[0],
