@@ -459,6 +459,27 @@ impl<'d> CudaArg<'d> {
         })
     }
 
+    /// `[offset, offset + len)` の部分ビュー（配置・部分ビューに依らない。イシュー #4507。バッチ GEMM が
+    /// バッチごとの行列を切り出すために使う）。`cudarc` の `slice` は範囲外で panic するため、
+    /// 範囲外（`offset + len` の overflow を含む）は型付きエラーで先に拒否する。
+    pub(crate) fn sub_view(&self, offset: usize, len: usize) -> Result<CudaArg<'_>, CudaError> {
+        let end = offset
+            .checked_add(len)
+            .filter(|&e| e <= self.len())
+            .ok_or_else(|| CudaError::InvalidShape {
+                detail: format!(
+                    "CudaArg::sub_view: range {offset}+{len} exceeds len ({})",
+                    self.len()
+                ),
+            })?;
+        Ok(match self {
+            CudaArg::Slice(s) => CudaArg::View(s.slice(offset..end)),
+            CudaArg::View(v) => CudaArg::View(v.slice(offset..end)),
+            CudaArg::Unified(s) => CudaArg::UnifiedView(s.slice(offset..end)),
+            CudaArg::UnifiedView(v) => CudaArg::UnifiedView(v.slice(offset..end)),
+        })
+    }
+
     /// `builder` へ本引数を積む。`CudaArg` のバリアントに応じて
     /// cudarc 側の対応する `PushKernelArg` 実装（`&CudaSlice`／
     /// `&CudaView`／`&UnifiedSlice`／`&UnifiedView`）へ委譲するだけの
@@ -515,6 +536,29 @@ impl<'d> CudaArgMut<'d> {
             CudaArgMut::View(v) => v.len(),
             CudaArgMut::UnifiedView(v) => v.len(),
         }
+    }
+
+    /// [`CudaArg::sub_view`] の可変版（範囲外は型付きエラー）。
+    pub(crate) fn sub_view_mut(
+        &mut self,
+        offset: usize,
+        len: usize,
+    ) -> Result<CudaArgMut<'_>, CudaError> {
+        let total = self.len();
+        let end = offset
+            .checked_add(len)
+            .filter(|&e| e <= total)
+            .ok_or_else(|| CudaError::InvalidShape {
+                detail: format!(
+                    "CudaArgMut::sub_view_mut: range {offset}+{len} exceeds len ({total})"
+                ),
+            })?;
+        Ok(match self {
+            CudaArgMut::SliceMut(s) => CudaArgMut::View(s.slice_mut(offset..end)),
+            CudaArgMut::UnifiedMut(s) => CudaArgMut::UnifiedView(s.slice_mut(offset..end)),
+            CudaArgMut::View(v) => CudaArgMut::View(v.slice_mut(offset..end)),
+            CudaArgMut::UnifiedView(v) => CudaArgMut::UnifiedView(v.slice_mut(offset..end)),
+        })
     }
 
     /// [`CudaArg::push`] の可変版。`'d: 'a` の理由は同じ（`self` が持つ

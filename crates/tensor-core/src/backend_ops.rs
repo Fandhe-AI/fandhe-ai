@@ -4610,6 +4610,26 @@ pub trait BackendOps {
         Ok(())
     }
 
+    /// 常駐チェーンの MultiheadAttention forward が使う定数データを、学習・評価 step の外（最初の起動より
+    /// 前）で用意する（イシュー #4507。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20）。
+    /// `autodiff` の常駐チェーンが、層ごとの入力 shape（`[B, L, E]`）と head 数で、step の encode より前に
+    /// 呼ぶ。同じ値を何度呼んでも 2 回目以降は何もしない（冪等）。
+    ///
+    /// # 契約
+    /// - これを呼ばずに [`Self::multihead_attention_forward_device_tracked`] を呼んだとき、定数データを
+    ///   必要とするバックエンド（CUDA の `1/sqrt(Dh)` スケール）は step 中に転送せず、型付きエラーで拒否してよい。
+    /// - 不正な shape・head 数は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// 何もしない（`Ok(())`。定数データを持たないバックエンドは準備が要らない。CUDA がオーバーライドする）。
+    fn prepare_multihead_attention_device(
+        &self,
+        _input_shape: &[usize],
+        _num_heads: usize,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [B, L, E]` を q = k = v とする
     /// self-attention（`batch_first = true`・マスクなし・非 causal・kdim = vdim = E）を、
@@ -4628,8 +4648,8 @@ pub trait BackendOps {
     ///   中間値を返す版を足す。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と CUDA
+    /// （#4507）がオーバーライドする。Metal・ROCm は未実装）。
     fn multihead_attention_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -7516,6 +7536,18 @@ mod tests {
         assert!(matches!(f, Err(BackendError::Unsupported(_))));
         let b = ops.max_pool2d_backward_device_tracked(v, v, &params, &token);
         assert!(matches!(b, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::prepare_multihead_attention_device`] の既定実装が何もしない（`Ok`）ことを確認する
+    /// （イシュー #4507。定数データを持たないバックエンドは準備が要らない）。
+    #[test]
+    fn prepare_multihead_attention_device_default_is_a_noop() {
+        let ops = MockOps(Device::Cpu);
+        assert!(
+            ops.prepare_multihead_attention_device(&[2, 3, 8], 2)
+                .is_ok()
+        );
+        assert!(ops.prepare_multihead_attention_device(&[], 0).is_ok());
     }
 
     /// [`BackendOps::multihead_attention_forward_device_tracked`] の既定実装が

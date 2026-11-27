@@ -768,6 +768,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   - 部品単体（`crates/backend-cuda/tests/layer_norm_device_real_device.rs`。同一デバイスの Tape と `to_bits()` 完全一致）: 全ケースで一致（hidden 1〜257、affine の有無、RowMajor・Transposed、dγ／dβ の逆順配置、NaN・inf・-0.0・巨大値）。
   - チェーン（`cargo test -p fandhe-ai --release --lib train_step_chain_layer_norm_tests_4387::cuda -- --ignored --nocapture --test-threads=1`）: 対照 MLP（LayerNorm なし）は **MSE で bit 不一致 0**、**CE で 4/408（最大絶対差 1.49e-8）**。LayerNorm を含む構成は **MSE で全構成 bit 不一致 0**（単体・中間・先頭・末尾・連続・batch 1・hidden 70 の端数。`Cmp::BitExact` で固定）、**CE の中間 LayerNorm で 16〜48/472（最大絶対差 1.19e-7）**。CE の不一致は LayerNorm を含まない対照でも出るため LayerNorm 起因ではない（#4364 の CE 実測と同じ傾向）。判定の切替は構成ごと（CE の構成だけ `Cmp::BitOrComposite`。REQ-2 統一複合判定で全 step 合格。定数・tolerance・baseline は変えていない）。所有者へ戻す対象はない。
 
+### #4507 の実装結果（常駐チェーンの MultiheadAttention forward の CUDA 部品。規範ではない）
+
+- **範囲**: `CudaBackendOps` に `multihead_attention_forward_device_tracked` と、スケール定数を step の外で用意する `prepare_multihead_attention_device`（`BackendOps` の内部拡張。既定は何もしない）を実装した。起動は承認済み移設 CU-8（softmax。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20）と既存の起動ヘルパーの合成で、新しい `unsafe` はない（crate 全体の前後が同数）。backward は #4508、`fit_on` の CUDA 解放は #4510 で、E1（`DeviceFitCaps.multihead_attention = false`）・`layer_is_resident_unsupported`・P5 の公開入口は変えていない。公開経路から CUDA の MHA 学習チェーンには到達しない。
+- **autodiff**: eval の 2 入口（`mha_eval.rs`・`dense_seq_eval.rs`）と学習チェーン（`mha_train.rs`）が、最初の起動・確保より前に層ごとに `prepare_multihead_attention_device` を呼ぶ（冪等。CPU は何もしない）。CUDA は未準備のまま forward が呼ばれたとき、step 中に転送せず `InvalidArgument` で拒否する。
+- **検査・順序**: CPU 部品と同じ検査・同じエラー型・同じ順序。出力の確保・最初の起動より前にすべて検査し、TF32 系精度モード・Graph capture・転置の可否・スケール定数の準備も起動前に拒否する（チェーン側が書き込み後の `Unsupported` を poison へ変換するため）。
+- **参考実行（RTX 3060・sm_86・x86_64。NVRTC 13 は wheel から一時展開。GB10・ROCm・Metal は未実測。「実機検証済み」ではない）**: `crates/backend-cuda/tests/mha_forward_device_real_device.rs`（同一デバイスの Tape〈`MultiheadAttentionVars::forward`〉と `to_bits()` 完全一致）が、(B,L,E,H) の 8 形状・bias の有無・連結バッファ内の非整列 offset・NaN／±inf／-0.0／非正規化数／大きな値・形状を変えた繰り返しの全ケースで一致した。重みを 1 要素変えると不一致になることも確認した（感度確認）。複合判定へ切り替えた構成はなく、所有者へ戻す対象はない。判定式・tolerance は変えていない。
+- **未実装・未実測**: CUDA の MHA backward（#4508）、Metal・ROCm の部品、GB10 の実測（#4509）。準備段の H2D が §12 の転送予算に入るかは所有者の確認待ち（監査記録 §20.4）。
+
 ### #4388 の実装結果（常駐チェーンの Embedding。規範ではない）
 
 - **範囲**: 内部チェーンが先頭の Embedding ノードを積めるようにした（CPU だけ）。#4387 と同じく facade の `fit_on` の E1（`fit_on_layer_plan`・`contains_resident_unsupported_layer`）と eval チェーン（`evaluate_device_chain_loss`・`predict_device_chain`）は**変えていない**ため、`fit_on` は Embedding を含むモデルを引き続き `Unsupported` で拒否する（`fit_on_precheck_tests_4375` と #4388 のテストが通る）。E1 の解除は eval チェーンの対応と一緒に行う別の作業で、担当の issue はまだない（所有者の判断待ち。#4391 の結合テストの前提になる）。

@@ -389,3 +389,95 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 - (ii-b) の場合、tensor-core の契約変更を承認するか
 
 承認の記録が出るまで、#4506 の実装には着手しない（受入基準 3）。承認後は (ii-a) の手順（カーネル 2 本・計画型・ops.rs の結線・実機テスト）で実装する。
+
+## 20. #4507（MultiheadAttention forward。CU-8 の移設）の実装記録
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を、#4506 の承認依頼が §19 を使っているため、本節は §20 とした（並列の兄弟 issue が §20 を使う場合は、マージ時に番号を振り直す）。承認（§15）の範囲内の移設（CU-8）だけを行い、N-1〜N-7 の新設はない（N-1・N-3・N-4・N-5 の結論は 20.4）。`unsafe` ブロックは増えていない。
+
+### 20.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く。`unsafe {`／`fn`／`impl`／`extern`）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`src`・`tests`・`benches` を含む。`origin/main` `cb1a6a5cb` 基準。§18.1 と同じ数え方） | 205 | 205 |
+| `softmax.rs` | 1 | 1 |
+| `gemm.rs` | 28 | 28 |
+| `memory.rs` | 3 | 3 |
+| `ops.rs`・`scratch.rs` | 0 | 0 |
+| `mha.rs`（新設。起動は既存の承認済みヘルパーだけ） | — | 0 |
+| `autodiff`／`facade`／`tensor-core` | 4／28／1 | 4／28／1 |
+
+§18.1 は基準を `5b1157db4`（206）としている。本節の前値 205 は `cb1a6a5cb` 時点で同じ方法で数え直した値で、前後を同じ方法で数えて同数であることが要点である。
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-8 | `CudaSoftmax::launch_row_kernel_f32_into`（旧 `run_row_kernel_f32_raw` の起動ブロックから移設。ホスト経路 `run_softmax_f32_raw`・`run_log_softmax_f32` も本関数を呼ぶ） | `softmax_f32_onepass`／`softmax_f32_twopass`／`log_softmax_f32_onepass`／`log_softmax_f32_twopass`（旧ブロックと同じ 4 本。`RowKernel` の enum で選ぶ） | `pub(crate)` |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。カーネルは内部 enum `RowKernel::{Softmax, LogSoftmax}` で選ぶ。ブロックを 2 つに分けると `unsafe` が 1 件増えるため、1 つのブロックのまま 4 本を enum で切り替える。
+- 起動前の再検査は**等値**で行う（承認条件 4。ホスト経路と共有する）: `validate_softmax_launch`（`rows*cols == x.len()`・`i32` 上限）に加え `out.len() == x.len()`。`rows == 0 || cols == 0` は何も起動せず `Ok`。
+- **5(f)**: 先頭 offset を `(x, x_offset)`・`(out, out_offset)` として引数で受け、`cols % 4 == 0` かつどちらかの offset が 4 の倍数でなければ `CudaError::UnsupportedLaunchLayout`（`BackendError::Unsupported` へ写像）で拒否する。staging はしない。`cols % 4 != 0` の経路は offset を問わない。`CudaError` に variant を 1 つ足した（`#[non_exhaustive]` のため呼び出し側の網羅 match は壊れない）。MHA は常に offset 0 のワークスペースを渡すので、この拒否には当たらない（当たる構成が出た場合は実装を止めて所有者へ戻す前提）。
+- 経路選択（`softmax_route`）・persistent grid 導出・SMEM バイト数・引数の並びは旧コードのまま。`with_driver_call`（capture 排他参加）は呼び出し元（ホスト経路・`ops.rs`）が包む。
+- `CudaGemm::launch_tiled_f32_batched_into`（新設。`unsafe` なし）: `run_tiled_f32_batched` のバッチループ本体を切り出した。バッチごとに `launch_tiled_f32_resident(a_offset = i*m*k)` を呼ぶだけで、ホスト版と同じカーネル選択・同じ累積順序になる（`k == 0` は呼び出し元が分岐する）。ホスト版は同関数を呼び、失敗時にも同期してから drop する規律を保つ。
+- `CudaArg::sub_view`・`CudaArgMut::sub_view_mut`（新設。範囲外は型付きエラー。`unsafe` なし）。`CudaGemm::check_transpose_entry`（転置カーネルの有無の事前確認）、`FencedRetire::retire_f32`（スケール定数の置き換えで外した領域の退避）は safe の補助。
+
+### 20.2 scratch の保持（承認条件 5(g)）
+
+`mha.rs::CudaMha`（`context_cache::cached_mha`。device ごとに 1 つ）が `MhaWorkspace`（`Mutex`）を持つ。autodiff の型（`train_chain_hold` 等）は変えていない。
+
+| 領域（`f32`） | 長さ | 用途 |
+|----------------|------|------|
+| `qp`・`kp`・`vp` | `B*L*E` | q・k・v 射影 |
+| `qs` | `B*L*E` | `qp` × `1/sqrt(Dh)` |
+| `t` | `B*L*E` | 転置の一時領域（head 分割・結合で再利用。同一ストリームの FIFO で順序が保たれる） |
+| `qh`・`kt`・`vh` | `B*L*E` | `[B,H,L,Dh]` の q・v、`k^T`（`[B,H,Dh,L]`） |
+| `scores`・`weights` | `B*H*L*L` | softmax の入力と出力（`__restrict__` のため別領域） |
+| `attn`・`merged` | `B*L*E` | `weights @ v`、head 結合後 |
+| スケール定数（`scale` のビット列 → 全要素が `scale` の領域） | 準備した最大の `B*L*E` | `qp` に掛ける定数（20.4） |
+
+- すべて grow-only で offset 0 から使い、利用側は必要な長さの先頭ビューだけを渡す（等値検査が通るように）。拡張で外した旧領域は `scratch.rs::FencedRetire` の退避キューへ入れ、fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功した場合だけ解放し、同期も失敗なら保持し続ける。
+- ロックは確保・拡張から全起動を積み終えるまで保持する。**同期しない**（同期点は呼び出し元の `download`）。
+- CUDA Graph capture 中・TF32 系精度モード（`Tf32`／`Tf32x3`）は、出力の確保より前に `Unsupported` で拒否する（黙って別精度・別経路で計算しない）。
+
+### 20.3 部品の起動列と順序（Tape との対応）
+
+`ops.rs::multihead_attention_forward_device_core` → `mha.rs::CudaMha::launch_forward`。同じ `CudaBackendOps` の Tape（`MultiheadAttentionVars::forward`）が呼ぶ演算と 1 対 1 に合わせる。
+
+| 段 | Tape（CUDA・Fp32Strict） | 本実装 | 新しい `unsafe` |
+|----|---------------------------|--------|-----------------|
+| ① q・k・v 射影 | `matmul` → bias の `add` | `launch_tiled_bias_act_f32_resident`（bias は epilogue） | なし |
+| ② スケール | `Var::mul`（スカラー） | `launch_binary_resident(Mul)` と定数バッファ（分割の前の `qp` に掛ける） | なし |
+| ③ head 分割・`k^T` | `reshape`→`permute`→`contiguous` | `launch_transpose_f32_into` の合成（転置 2 段）。`k^T` はバッチごとに 1 回の転置 | なし |
+| ④ scores | `gemm_batched`（`run_tiled_f32_batched`） | `launch_tiled_f32_batched_into`（m=L・n=L・k=Dh） | なし |
+| ⑤ softmax | `run_softmax_f32`（`scale = log2(e)`） | CU-8（同じ `scale`・同じカーネル） | 移設（数は不変） |
+| ⑥ attn | `gemm_batched` | `launch_tiled_f32_batched_into`（m=L・n=Dh・k=L） | なし |
+| ⑦ head 結合 | `permute`→`contiguous`→`reshape` | 転置の合成 | なし |
+| ⑧ out 射影 | ①と同じ | ①と同じ（出力は呼び出し元の `out`。ここで初めて書く） | なし |
+
+- 転置の合成はすべて丸めのないコピーで、Tape の `contiguous` と同じ値になる。
+- **bit 一致の前提（未確認の事項として明記）**: ① 射影を Tape の「`matmul` → `add`」ではなく epilogue で行う点は、段階 1 の Linear・#4541 §16.2 と同じ前提（Classic と Pipeline のカーネル選択、epilogue の `v += bias` が単一の IEEE 加算であること）に依る。今回の参考実行（20.5）では全ケースで bit 一致したが、正式な確認は #4509 が担う。
+- 検査の順序・エラー型は CPU 部品（`backend-cpu::ops_train_chain_mha::check_and_load`）と同じ: device・ハンドル型 → rank 3 → head 数 → bias の all-or-none → 要素数の積（`checked_mul`。`B*H*L*L` を含む）→ 各射影の device・shape → 空形状（世代・poison を検査してから `Unsupported`）。そのあとに `i32` 上限・TF32 系精度モード・転置の grid.y 上限・転置カーネルの有無・スケール定数の準備済みかを、**出力の確保・最初の起動より前**に検査する（チェーン側は書き込み後の `Unsupported` を poison へ変換するため）。
+
+### 20.4 N-1・N-3・N-4・N-5 の結論と §8 転送予算
+
+| 候補 | 結論 |
+|------|------|
+| N-1（permute コピー） | 新設しない。`launch_transpose_f32_into` の合成で head 分割・結合を行う（起動数は多い。性能は対象外） |
+| N-3（`mask`／`scale` の扱い） | マスクなし・非 causal のみ。新設なし |
+| N-4（`k^T`） | 新設しない。バッチごとの転置で作る |
+| N-5（スカラー乗算） | **新しい `unsafe` なしで実装した**（案 A）。スケール定数バッファを step の外で用意する |
+
+案 A の内訳: `BackendOps::prepare_multihead_attention_device(input_shape, num_heads)`（tensor-core の内部 trait の非破壊拡張。既定は `Ok(())`）を新設し、CUDA は `1/sqrt(Dh)` で埋めた `B*L*E` 要素のバッファを 1 回だけ H2D して保持する（冪等。足りないときだけ拡張）。autodiff の 3 か所（`mha_eval.rs`・`dense_seq_eval.rs`・`mha_train.rs`）が、最初の確保・起動より前に層ごとに呼ぶ。未準備のまま forward が呼ばれたときは、step 中に転送せず、最初の確保・起動より前に `InvalidArgument` で拒否する（実機テスト `rejects_unprepared_scale_without_changing_anything`）。
+
+- **所有者に確認してほしい事項**: 準備段の H2D（MHA 層・形状ごとに 1 回、pageable のため暗黙の待ちを伴いうる）が §12 の転送予算「待ち ≤ 1」に入るかは、#4504 の MaxPool（§17.3）と同じく確認していない。「予算内」とは書かない。step 内の H2D・D2H・待ちは 0（scratch は `alloc_zeros` の device 確保だけ。fence の `synchronize` は record_event が失敗した例外経路に限る）。
+- 停止案 B（スカラー引数のカーネルの新設）には当たらなかったため、コードを止めていない。
+
+### 20.5 REQ-8・検証と未検証
+
+- カーネルソース（`kernels_softmax.rs`・`kernels_transpose.rs` ほか）は変更していない。手動境界検査（`if (base+3 < cols)`・グリッドストライド `row < rows`）はそのまま。
+- 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
+  - `backend-cuda/tests/mha_forward_device_real_device.rs` の 7 件が通った: 同一デバイスの Tape（`MultiheadAttentionVars::forward`）との bit 一致（(B,L,E,H) = (2,5,8,2)・(1,1,4,1)・(3,7,12,3)・(2,4,6,6)〈Dh=1〉・(2,9,16,1)・(4,16,32,4)・(2,5,10,2)・(1,6,9,3)、bias あり・なし）、重み・bias の連結バッファ内 offset が 4 の倍数でないビュー、NaN・±inf・-0.0・非正規化数・大きな値、形状を変えた繰り返し（ワークスペースの拡張・短いバッチ）、重みを 1 要素変えると不一致になる感度確認、未準備の拒否と準備後の成功・冪等、不正入力の型付き拒否。判定は `to_bits()` の完全一致（NaN はクラス一致）で、tolerance は使っていない。
+  - 既存の softmax・log_softmax・`gemm_batched` の実機テスト（`softmax_parity`・`log_softmax_parity`・`gemm_batched_parity`・`log_softmax_backward_parity`）は移設の前後で回帰なし。
+  - **これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。GB10 は未実測。正式な記録は #4509）。tolerance・閾値・baseline は変更していない（承認条件 8）。
+- GPU なしの単体テスト: `MhaDims` の検査（head 数・空形状・overflow・`i32` 上限・転置の grid.y 上限）、`validate_row_kernel_alignment`（5(f)）、`ops.rs` の拒否テスト（device 不一致・別型ハンドル・rank・head 数・bias の混在・weight の shape・`prepare` の rank／head 数・空形状での poison 検査）、tensor-core の既定実装テスト、autodiff の mock テスト（準備が最初の forward より前に層ごとに呼ばれる）。
+- 既知のリスク: autodiff 内部の `train_step_device_chain_nodes_with_loss` を直接呼ぶと、MHA → Linear の混在列で「Linear の勾配を書いたあとに MHA backward が `Unsupported`（#4508 まで）」になり、`KernelLaunchFailed`・poison へ変換される（#4541 の Conv2d forward と同じ状態）。公開経路は `fit_on` の E1（`DeviceFitCaps.multihead_attention = false`）と `layer_is_resident_unsupported` が MHA を拒否するため到達しない。どちらも変えていない。
+- 未検証・範囲外: GB10 の実測、MHA backward（#4508。softmax の VJP の新設 N-2 は #4508 で承認を受ける）、`fit_on` の CUDA 解放（#4510）、Graph capture 中の MHA（拒否のまま）、Metal・ROCm の MHA 部品、転置の起動数を減らす最適化（permute カーネルの新設には別承認が要る）、中間値の保存（`_with_saved`）。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
