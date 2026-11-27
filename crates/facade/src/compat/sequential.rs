@@ -190,6 +190,11 @@ mod train_step_chain_gelu_tests_4372;
 #[cfg(test)]
 mod train_step_chain_final_activation_tests_4373;
 
+// イシュー #4387: 常駐チェーンの LayerNorm（ノード列版の内部入口）と、同一デバイスの独立した参照経路
+// （Tape 側の演算だけ）の一致（CPU は bit 一致・CUDA／Metal は部品未実装のためテストなし）。
+#[cfg(test)]
+mod train_step_chain_layer_norm_tests_4387;
+
 // イシュー #4365: 常駐チェーンの CrossEntropy を Metal で動かし、同一デバイス（Metal）の Tape 参照と
 // 突き合わせる（macOS 実機・`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]

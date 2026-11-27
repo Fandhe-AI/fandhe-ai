@@ -1526,6 +1526,82 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::activation_backward_device_core(act, g, g_layout, src, Some(out))
             .map(|_| ())
     }
+
+    /// 常駐チェーンの LayerNorm forward（#4387）。ホスト版 `layer_norm` と同じ核で bit 一致。
+    fn layer_norm_forward_device_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        bias: Option<DeviceBufferView<'_>>,
+        eps: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::layer_norm_forward_device_core(src, weight, bias, eps, None)?
+            .ok_or_else(no_output)
+    }
+
+    /// [`Self::layer_norm_forward_device_tracked`] の `out` 書き込み版（#4387）。
+    fn layer_norm_forward_device_into_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        bias: Option<DeviceBufferView<'_>>,
+        eps: f32,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::layer_norm_forward_device_core(src, weight, bias, eps, Some(out))
+            .map(|_| ())
+    }
+
+    /// 常駐チェーンの LayerNorm backward（dx を返し、dγ・dβ を `grad` の offset へ上書き。#4387）。
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_backward_device_tracked(
+        &self,
+        x: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        g: DeviceBufferView<'_>,
+        g_layout: DeviceMatrixLayout,
+        eps: f32,
+        grad: &mut DeviceBuffer<f32>,
+        dw_offset: Option<usize>,
+        db_offset: Option<usize>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::layer_norm_backward_device_core(
+            x, weight, g, g_layout, eps, grad, dw_offset, db_offset, None,
+        )?
+        .ok_or_else(no_output)
+    }
+
+    /// [`Self::layer_norm_backward_device_tracked`] の dx 書き込み先指定版（#4387）。
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_backward_device_into_tracked(
+        &self,
+        x: DeviceBufferView<'_>,
+        weight: Option<DeviceBufferView<'_>>,
+        g: DeviceBufferView<'_>,
+        g_layout: DeviceMatrixLayout,
+        eps: f32,
+        grad: &mut DeviceBuffer<f32>,
+        dw_offset: Option<usize>,
+        db_offset: Option<usize>,
+        out_dx: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        train_chain_parts::layer_norm_backward_device_core(
+            x,
+            weight,
+            g,
+            g_layout,
+            eps,
+            grad,
+            dw_offset,
+            db_offset,
+            Some(out_dx),
+        )
+        .map(|_| ())
+    }
     /// dW の GEMM（bias 縮約の融合を含む）のデバイス版（#3253）。bit 一致の比較先はホストの
     /// `gemm_fp32_strict_into`＋`reduce_bias_grad_rows`。`bias` が `Some` なら必ず書いて `true` を返す。
     #[allow(clippy::too_many_arguments)]

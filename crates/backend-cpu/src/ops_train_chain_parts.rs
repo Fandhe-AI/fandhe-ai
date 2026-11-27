@@ -927,6 +927,246 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     }
 }
 
+/// LayerNorm の `eps` 検査（有限かつ 0 以上。`run_layer_norm_f32` と同じ条件を書き込み前に型付きで拒否する）。
+fn check_ln_eps(eps: f32, name: &str) -> Result<(), BackendError> {
+    if eps.is_finite() && eps >= 0.0 {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{name}: eps must be finite and non-negative, got {eps}"
+        )))
+    }
+}
+
+/// LayerNorm 部品が受ける rank 2 入力 `[rows, hidden]` の形状取り出し（rank 違いは `ShapeMismatch`）。
+fn ln_rows_hidden(shape: &[usize]) -> Result<(usize, usize), BackendError> {
+    match shape {
+        [rows, hidden] => Ok((*rows, *hidden)),
+        other => Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: other.len(),
+        })),
+    }
+}
+
+/// 常駐チェーンの LayerNorm forward の共有本体（イシュー #4387）。ホスト経路 `CpuBackendOps::layer_norm`
+/// と**同じ核 `layer_norm::run_layer_norm_f32`** を呼ぶので、Tape の forward と bit 一致する（新しい縮約を
+/// 書かない。モジュール doc「bit 一致の方針」）。`out` が `Some` で `numel == 0` のときは契約どおり
+/// `Unsupported`（確保版へ任せる）。検査はすべて書き込み前。
+pub(super) fn layer_norm_forward_device_core(
+    src: DeviceBufferView<'_>,
+    weight: Option<DeviceBufferView<'_>>,
+    bias: Option<DeviceBufferView<'_>>,
+    eps: f32,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "layer_norm_forward_device_into_tracked"
+    } else {
+        "layer_norm_forward_device_tracked"
+    };
+    let (rows, hidden) = ln_rows_hidden(src.shape())?;
+    check_ln_eps(eps, name)?;
+    let logical = [rows, hidden];
+    for p in [weight.as_ref(), bias.as_ref()].into_iter().flatten() {
+        if p.shape() != [hidden] {
+            return Err(shape_mismatch(p.shape(), &[hidden]));
+        }
+    }
+    let numel = rows.checked_mul(hidden).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    if src.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    check_cpu_handle(&src)?;
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &logical)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    let xs = view_slice(&src)?;
+    let ws = weight.as_ref().map(view_slice).transpose()?;
+    let bs = bias.as_ref().map(view_slice).transpose()?;
+    let data = crate::layer_norm::run_layer_norm_f32(xs, ws, bs, eps, rows, hidden)
+        .map_err(|e| BackendError::KernelLaunchFailed(e.to_string()))?;
+    match out {
+        None => wrap(data, logical.to_vec()).map(Some),
+        Some(o) => {
+            let dst = out_slice_mut(o, numel)?;
+            if data.len() != dst.len() {
+                return Err(invalid(format!(
+                    "{name}: kernel produced {} elements, expected {}",
+                    data.len(),
+                    dst.len()
+                )));
+            }
+            dst.copy_from_slice(&data);
+            Ok(None)
+        }
+    }
+}
+
+/// `grad` の `[offset, offset + len)` への可変スライス（範囲は `checked_add` と `get_mut` で検査し panic させない）。
+fn grad_range_mut(
+    grad: &mut DeviceBuffer<f32>,
+    offset: usize,
+    len: usize,
+) -> Result<&mut [f32], BackendError> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| invalid("grad offset + hidden overflowed usize".into()))?;
+    let numel = grad.numel();
+    let handle = grad
+        .downcast_handle_mut::<CpuBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    handle
+        .data_mut()
+        .get_mut(..numel)
+        .and_then(|s| s.get_mut(offset..end))
+        .ok_or_else(|| {
+            invalid(format!(
+                "grad range [{offset}, {end}) exceeds the gradient buffer"
+            ))
+        })
+}
+
+/// 常駐チェーンの LayerNorm backward の共有本体（イシュー #4387）。ホスト経路（`CpuBackendOps` が
+/// `layer_norm_backward` を上書きしないため Tape が使う）と**同じ核 `row_norm_ref::layer_norm_vjp_rows`** を
+/// 呼ぶので、dx・dγ・dβ とも Tape の LayerNorm 逆伝播と bit 一致する（f64 縮約契約もその核が満たす）。
+/// `g` が `Transposed` のときは行優先へ純粋に転置コピー（演算なし）してから核を呼ぶ。dγ・dβ は
+/// `grad` の指定範囲へ**上書き**する。検査（形・device・offset の範囲と重なり・`out`）はすべて書き込み前。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layer_norm_backward_device_core(
+    x: DeviceBufferView<'_>,
+    weight: Option<DeviceBufferView<'_>>,
+    g: DeviceBufferView<'_>,
+    g_layout: DeviceMatrixLayout,
+    eps: f32,
+    grad: &mut DeviceBuffer<f32>,
+    dw_offset: Option<usize>,
+    db_offset: Option<usize>,
+    out: Option<&mut DeviceBuffer<f32>>,
+) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+    let name = if out.is_some() {
+        "layer_norm_backward_device_into_tracked"
+    } else {
+        "layer_norm_backward_device_tracked"
+    };
+    let (rows, hidden) = ln_rows_hidden(x.shape())?;
+    check_ln_eps(eps, name)?;
+    let g_shape = g.shape();
+    if g_shape.len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: g_shape.len(),
+        }));
+    }
+    let g_logical = match g_layout {
+        DeviceMatrixLayout::RowMajor => [g_shape[0], g_shape[1]],
+        DeviceMatrixLayout::Transposed => [g_shape[1], g_shape[0]],
+        _ => {
+            return Err(BackendError::Unsupported(format!(
+                "{name}: unsupported layout {g_layout:?}"
+            )));
+        }
+    };
+    let logical = [rows, hidden];
+    if g_logical != logical {
+        return Err(shape_mismatch(&g_logical, &logical));
+    }
+    if let Some(w) = weight.as_ref()
+        && w.shape() != [hidden]
+    {
+        return Err(shape_mismatch(w.shape(), &[hidden]));
+    }
+    // dγ は weight があるときだけ、dβ は bias があるときだけ要る（呼び出し側が offset の有無で伝える）。
+    if weight.is_some() != dw_offset.is_some() {
+        return Err(invalid(format!(
+            "{name}: dw_offset must be Some exactly when weight is Some"
+        )));
+    }
+    let numel = rows.checked_mul(hidden).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    for dev in [x.device(), g.device(), grad.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&x)?;
+    check_cpu_handle(&g)?;
+    // grad の範囲（overflow・範囲外・dγ と dβ の重なり）を書き込み前に確かめる。
+    let grad_numel = grad.numel();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+    for off in [dw_offset, db_offset].into_iter().flatten() {
+        let end = off
+            .checked_add(hidden)
+            .ok_or_else(|| invalid(format!("{name}: grad offset + hidden overflowed usize")))?;
+        if end > grad_numel {
+            return Err(invalid(format!(
+                "{name}: grad range [{off}, {end}) exceeds the gradient buffer ({grad_numel})"
+            )));
+        }
+        ranges.push((off, end));
+    }
+    if let [(a0, a1), (b0, b1)] = ranges[..]
+        && hidden > 0
+        && a0 < b1
+        && b0 < a1
+    {
+        return Err(invalid(format!(
+            "{name}: dw and db ranges overlap in the gradient buffer"
+        )));
+    }
+    if let Some(o) = out.as_deref() {
+        check_cpu_into_out(o, &logical)?;
+    }
+    if out.is_some() && numel == 0 {
+        return Err(unsupported_empty(name));
+    }
+    let xs = view_slice(&x)?;
+    let gs = view_slice(&g)?;
+    let ws = weight.as_ref().map(view_slice).transpose()?;
+    // 核は行優先の dy を受ける。Transposed は純粋な転置コピー（格納 [hidden, rows] の (j, i) が論理 (i, j)）。
+    let g_rm: std::borrow::Cow<'_, [f32]> = match g_layout {
+        DeviceMatrixLayout::Transposed => {
+            let mut v = vec![0.0f32; numel];
+            for i in 0..rows {
+                for j in 0..hidden {
+                    v[i * hidden + j] = gs[j * rows + i];
+                }
+            }
+            std::borrow::Cow::Owned(v)
+        }
+        _ => std::borrow::Cow::Borrowed(gs),
+    };
+    let (dx, dw, db) = fandhe_ai_tensor_core::row_norm_ref::layer_norm_vjp_rows(
+        xs,
+        ws,
+        db_offset.is_some(),
+        eps,
+        rows,
+        hidden,
+        &g_rm,
+    );
+    // ここから書き込み（以降の失敗は内部矛盾のみ）。
+    if let (Some(off), Some(dw)) = (dw_offset, dw) {
+        grad_range_mut(grad, off, hidden)?.copy_from_slice(&dw);
+    }
+    if let (Some(off), Some(db)) = (db_offset, db) {
+        grad_range_mut(grad, off, hidden)?.copy_from_slice(&db);
+    }
+    match out {
+        None => wrap(dx, logical.to_vec()).map(Some),
+        Some(o) => {
+            out_slice_mut(o, numel)?.copy_from_slice(&dx);
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod ce_tests_4363 {
     use super::*;
