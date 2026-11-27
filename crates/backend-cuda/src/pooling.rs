@@ -387,7 +387,8 @@ struct PoolDeviceWorkspace {
     shapes: Vec<((usize, usize, usize), ScatterDeviceShape)>,
     retired: RetireQueue<Retired>,
     fence: Option<CudaEvent>,
-    /// 今回の呼び出しで新たに退避したか（fence の再記録が要る）。
+    /// 今回の呼び出しで新たに退避したか（fence の再記録が要る）。`finish_retire` に
+    /// 到達せず true のまま次の `begin_call` を迎えた場合は、既存 fence を stale とみなす。
     retired_this_call: bool,
 }
 
@@ -414,14 +415,21 @@ fn ws_missing(what: &str) -> CudaError {
 impl PoolDeviceWorkspace {
     /// 呼び出しの冒頭: 前回までに退避した領域が、fence の完了（または同期の成功）を確認できれば解放する。
     fn begin_call(&mut self, stream: &Arc<CudaStream>) {
+        // 前回の呼び出しが ensure_* の途中エラーで finish_retire に到達しなかった場合
+        // （retired_this_call が true のまま）、既存 fence は新たに退避した領域を覆わない。
+        // 古い fence を信用せず破棄し、同期に成功したときだけ解放する。
+        let fence_stale = self.retired_this_call;
         self.retired_this_call = false;
         if self.retired.len() == 0 {
             self.fence = None;
             return;
         }
+        if fence_stale {
+            self.fence = None;
+        }
         let completed = match self.fence.as_ref() {
             Some(f) => f.is_complete(),
-            // fence を記録できなかった退避分は、同期に成功したときだけ解放する。
+            // fence を記録できなかった・信用できない退避分は、同期に成功したときだけ解放する。
             None => stream.synchronize().is_ok(),
         };
         self.retired.release_if(completed);
@@ -435,6 +443,8 @@ impl PoolDeviceWorkspace {
         if !self.retired_this_call || self.retired.len() == 0 {
             return;
         }
+        // 以降の fence はこの退避分を覆う（stale ではない）。
+        self.retired_this_call = false;
         match stream.record_event(None) {
             Ok(ev) => self.fence = Some(ev),
             Err(_) => {
