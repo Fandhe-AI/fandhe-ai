@@ -73,7 +73,7 @@ pub mod resident_train_chain {
         read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
         train_step_device_chain_nodes_with_loss, train_step_device_chain_with_loss,
         train_step_device_chain_with_optimizer, upload_class_targets, upload_embedding_ids,
-        validate_train_step_device_chain_with_loss,
+        upload_embedding_ids_seq, validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }

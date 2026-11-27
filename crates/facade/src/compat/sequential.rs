@@ -200,6 +200,11 @@ mod train_step_chain_layer_norm_tests_4387;
 #[cfg(test)]
 mod train_step_chain_embedding_tests_4388;
 
+// イシュー #4491: 常駐チェーンの系列入力（ids `[batch, seq]` の先頭 Embedding・先頭 LayerNorm の rank 3 入力）と、
+// 同一デバイスの独立した参照経路（Tape 側の演算だけ）の一致（CPU は bit 一致・CUDA／Metal は部品未実装のためテストなし）。
+#[cfg(test)]
+mod train_step_chain_seq_tests_4491;
+
 // イシュー #4380: 常駐チェーンの Conv2d forward と Tape 参照の bit 一致（CPU）・E1 が Conv2d を拒否したままであること。
 #[cfg(test)]
 mod resident_conv_forward_tests_4380;
