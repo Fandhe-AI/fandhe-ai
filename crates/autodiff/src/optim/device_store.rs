@@ -121,6 +121,7 @@
 mod amp;
 mod conv_eval;
 mod distributed;
+mod mha_eval;
 mod param_groups;
 mod train_chain;
 mod train_chain_optim;

@@ -6841,6 +6841,170 @@ mod tests {
         assert_nothing_issued(&c, &store);
     }
 
+    // ---- イシュー #4389: 常駐チェーンの MultiheadAttention forward（検証入口）-----------------------
+    // Rec は MHA の部品を実装しない（既定の `Unsupported`）。数値の比較は backend-cpu の統合テスト
+    // （`tests/mha_device_parity.rs`）が担い、ここでは拒否が演算の発行前に型付きエラーで起きること・
+    // 部品が `Unsupported` のときホストへ落ちず poison もしないこと・Conv2d／Linear との混在拒否を固定する。
+
+    /// MHA（E = 8・bias あり）1 層ぶんの store と、入力・目標 `[2, 3, 8]`。最後の 2 本は混在用の Conv2d
+    /// weight `[3, 2, 3, 3]` と Linear weight `[8, 8]`。
+    fn mha_setup() -> (
+        Tape,
+        DeviceParamStore,
+        Arc<Counters>,
+        ResidentInput,
+        ResidentInput,
+    ) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps = [
+            t(&[8, 8]),
+            t(&[8]),
+            t(&[8, 8]),
+            t(&[8]),
+            t(&[8, 8]),
+            t(&[8]),
+            t(&[8, 8]),
+            t(&[8]),
+            t(&[3, 2, 3, 3]),
+            t(&[8, 8]),
+        ];
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        let x = store.upload_resident_input(&tape, &t(&[2, 3, 8])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[2, 3, 8])).unwrap();
+        (tape, store, c, x, y)
+    }
+
+    fn mha_layer<'a, 't>(
+        leaves: &'a [crate::optim::device_store::ResidentLeaf<'t>],
+        heads: usize,
+        bias: bool,
+    ) -> ResidentChainLayer<'a, 't> {
+        let b = |i: usize| bias.then(|| &leaves[i]);
+        ResidentChainLayer::MultiheadAttention {
+            q_weight: &leaves[0],
+            q_bias: b(1),
+            k_weight: &leaves[2],
+            k_bias: b(3),
+            v_weight: &leaves[4],
+            v_bias: b(5),
+            out_weight: &leaves[6],
+            out_bias: b(7),
+            num_heads: heads,
+        }
+    }
+
+    /// 部品が `Unsupported`（MHA の既定）なら、そのまま返し、ホスト計算へ落とさず、store を汚さない。
+    #[test]
+    fn mha_chain_returns_unsupported_from_the_part_without_host_fallback() {
+        let (tape, store, c, x, y) = mha_setup();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let layers = [mha_layer(&leaves, 2, true)];
+        let downloads = count(&c.download);
+        let r = eval_layers(
+            &tape,
+            &store,
+            &x,
+            &y,
+            &layers,
+            ResidentChainLoss::Mse,
+            ResidentEvalWant::default(),
+        );
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_nothing_issued(&c, &store);
+        assert_eq!(count(&c.download), downloads, "読み戻しへ進まない");
+    }
+
+    /// 静的検査で拒否するもの（演算の発行前・型付きエラー）。
+    #[test]
+    fn mha_chain_rejects_unsupported_before_any_device_op() {
+        let (tape, store, c, x, y) = mha_setup();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let mse = ResidentChainLoss::Mse;
+        let want = ResidentEvalWant::default();
+        let run = |layers: &[ResidentChainLayer<'_, '_>],
+                   x: &ResidentInput,
+                   y: &ResidentInput,
+                   loss,
+                   want| eval_layers(&tape, &store, x, y, layers, loss, want);
+        let lin = || ResidentChainLayer::Linear {
+            weight: &leaves[9],
+            bias: None,
+            act: Activation::None,
+        };
+        let conv = || ResidentChainLayer::Conv2d {
+            weight: &leaves[8],
+            bias: None,
+            params: conv_params(),
+            act: Activation::None,
+        };
+        // Linear・Conv2d との混在（どちらの順でも）。
+        for layers in [
+            vec![mha_layer(&leaves, 2, true), lin()],
+            vec![lin(), mha_layer(&leaves, 2, true)],
+            vec![mha_layer(&leaves, 2, true), conv()],
+            vec![conv(), mha_layer(&leaves, 2, true)],
+        ] {
+            let r = run(&layers, &x, &y, mse, want);
+            assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        }
+        let one = [mha_layer(&leaves, 2, true)];
+        // CrossEntropy・予測クラス。
+        let r = run(&one, &x, &y, ResidentChainLoss::CrossEntropyMean, want);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        let r = run(
+            &one,
+            &x,
+            &y,
+            mse,
+            ResidentEvalWant {
+                classes: true,
+                logits: false,
+            },
+        );
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // E % H != 0・H == 0。
+        for h in [3usize, 0] {
+            let r = run(&[mha_layer(&leaves, h, true)], &x, &y, mse, want);
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        }
+        // bias の混在（q だけ bias なし）。
+        let mixed = [ResidentChainLayer::MultiheadAttention {
+            q_weight: &leaves[0],
+            q_bias: None,
+            k_weight: &leaves[2],
+            k_bias: Some(&leaves[3]),
+            v_weight: &leaves[4],
+            v_bias: Some(&leaves[5]),
+            out_weight: &leaves[6],
+            out_bias: Some(&leaves[7]),
+            num_heads: 2,
+        }];
+        let r = run(&mixed, &x, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // x の rank・E の不一致・目標の形状違い・空バッチ。
+        let x2 = store.upload_resident_input(&tape, &t(&[3, 8])).unwrap();
+        let r = run(&one, &x2, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        let x6 = store.upload_resident_input(&tape, &t(&[2, 3, 6])).unwrap();
+        let r = run(&one, &x6, &y, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        let y_bad = store.upload_resident_input(&tape, &t(&[2, 4, 8])).unwrap();
+        let r = run(&one, &x, &y_bad, mse, want);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        let x0 = store.upload_resident_input(&tape, &t(&[0, 3, 8])).unwrap();
+        let y0 = store.upload_resident_input(&tape, &t(&[0, 3, 8])).unwrap();
+        let r = run(&one, &x0, &y0, mse, want);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_nothing_issued(&c, &store);
+    }
+
     /// Linear だけの層列は既存の `evaluate_device_chain_loss` と同じ本体を通る（結果と呼び出し回数が同一）。
     #[test]
     fn linear_only_layers_match_the_existing_evaluate_entry() {

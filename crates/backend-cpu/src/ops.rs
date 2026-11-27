@@ -1390,6 +1390,19 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::conv2d_backward_input_device_core(weight, g, input_shape, params)
     }
 
+    /// 常駐チェーンの MultiheadAttention forward（イシュー #4389）。Tape 経路
+    /// （`MultiheadAttentionVars::forward`）と同じ関数を同じ順で呼ぶ
+    /// （`train_chain_mha::multihead_attention_forward_device_core`）。CPU は同期実行のため
+    /// `_token` は使わない。
+    fn multihead_attention_forward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_mha::multihead_attention_forward_device_core(input, params)
+    }
+
     /// MSE forward のデバイス版（イシュー #3253）。ホスト `mse_loss` と同じ縮約核・同じ最終式。
     fn mse_loss_device(
         &self,
@@ -5922,6 +5935,10 @@ mod resident_w_prepack_tests;
 // `linear_forward_device_core` を子モジュールとして参照するため `ops` 配下に置く。
 #[path = "ops_train_chain_parts.rs"]
 mod train_chain_parts;
+
+// 常駐チェーンの MultiheadAttention forward（イシュー #4389）。`train_chain_parts` の検査ヘルパーを共有する。
+#[path = "ops_train_chain_mha.rs"]
+mod train_chain_mha;
 
 #[cfg(test)]
 mod synchronize_device_tests_3254 {

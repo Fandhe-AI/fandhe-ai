@@ -788,3 +788,18 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **#4382 への申し送り**: 網羅的な同一デバイス比較（形状の全変種・特殊値の全量・GPU の `#[ignore]` テスト）。本 issue の比較は結線が正しいことを示す代表構成に絞った。
 - **#4385 への申し送り**: Conv2d → Flatten → Linear の接続（現在は混在を `Unsupported` で拒否）。
 - **範囲外（記録のみ）**: Adam／AdamW のノード版入口、Conv チェーンの CrossEntropy、Conv 直後の Sigmoid・Tanh・Gelu、Conv チェーンの `_into` 版・バッファ再利用・Graph capture、reparam（weight_norm・spectral_norm）つき Conv2d の facade での拒否。
+
+### #4389 の実装結果（常駐チェーンの MultiheadAttention forward。規範ではない）
+
+- **場所**: 部品フック `BackendOps::multihead_attention_forward_device_tracked` と引数の束 `MhaForwardDeviceParams`（`tensor-core/src/backend_ops.rs`。既定は `Unsupported`）、CPU 実装 `backend-cpu/src/ops_train_chain_mha.rs`、層記述の新しい variant `ResidentChainLayer::MultiheadAttention`（`conv_eval.rs`）と検査・実行 `autodiff/src/optim/device_store/mha_eval.rs`。入口は既存の `evaluate_device_chain_layers` のままで、新しい公開名はない。
+- **範囲**: forward と損失（MSE・mean）だけ。self-attention（q = k = v = 入力）・`batch_first = true`・マスクなし・非 causal・kdim = vdim = E・入出力 `[B, L, E]`。MHA だけの層列（連続可）を受理する。学習の入口（`train_step_device_chain*`）と `fit_on` の E1 は MHA を含むモデルを引き続き拒否する（facade は変えていない）。seq-first は `reject_seq_first_layer_for_fit` が先に拒否するため本 issue では扱わない（§9）。
+- **拒否（演算の発行前・型付きエラー）**: Linear・Conv2d との混在（`Unsupported`）、空の B・L・E（`Unsupported`）、CrossEntropy・予測クラス（出力が rank 3。`InvalidArgument`）、`E % H != 0`・`H == 0`・bias の混在（`InvalidArgument`）、x の rank・E・weight `[E, E]`・bias `[E]`・目標 y の形状の不一致（`ShapeMismatch`）。部品側（CPU）も形状・head 数・bias の all-or-none・`B*H*L*L` などの積の overflow（`checked_mul`）を検査し直す。MHA を含むチェーンは scratch 再利用と Graph capture を使わない。
+- **bit 一致（CPU・実測）**: 部品は Tape 経路（`MultiheadAttentionVars::forward` の `project`・`split_heads`・`sdpa_compose`）が CPU で呼ぶ関数（`gemm`・`add`・`mul`・`gemm_batched`・`softmax`）を同じ順で呼ぶ。遅延ノードの bias の `add`・スケールの `mul` は `ops.add`・`ops.mul` に置き換えても bit が変わらなかった（単一の IEEE 演算で積和の形でないため）。比較は `backend-cpu/tests/mha_device_parity.rs`。参照経路はテスト内で組んだ `MultiheadAttentionVars::forward`（Sequential の Tape 経路と同じ関数）で、チェーンの部品を共有しない。
+  - 部品単体: (B, L, E, H) = (2,5,8,2)・(1,1,4,1)・(3,7,12,3)・(2,4,6,6)（Dh = 1）・(2,9,16,1)・(4,16,32,4)、bias の有無、NaN・±inf・±0・非正規化数・大きな値（softmax の max シフト）を含む入力で、すべて `to_bits()` 一致（NaN はクラス一致）。
+  - チェーン単位（`evaluate_device_chain_layers` の loss と logits）: MHA 1 層（bias 有り・無し）・MHA → MHA・batch 1 で bit 一致。複合判定へ切り替えた構成はなく、所有者へ戻す対象はない。tolerance・定数・判定式は変えていない。
+  - **感度確認**: チェーン側のスケールを `1/sqrt(Dh)` から `1/Dh` に一時的に変えると、部品単体・チェーンの比較が bit 不一致で落ちる（テストが数値を実際に比べていることの確認。確認後に元へ戻した）。
+- **置き場の判断**: 同一デバイスの比較は facade の `src/` ではなく `backend-cpu/tests/` に置いた。`api_surface` の許可リスト（承認済みの facade ファイル）を変えずに済むため。facade の `src/` へ置く場合は許可リストの拡張が要り、所有者の承認事項（#4391 で扱う）。
+- **CUDA・Metal・ROCm は未実装（所有者判断が要る事項）**: 3 つとも新しいフックは既定の `Unsupported` のままで、MHA を含むチェーンは書き込み前に止まる。デバイス入出力から起動する経路に新しい `unsafe` が要るため、§14 に従い security-auditor の監査と所有者の確認へ戻す。実機 parity は未実測。
+- **#4390 への申し送り**: 部品は出力だけを返し、中間値（射影後の q・k・v の head・softmax の重み・結合後の値）は返さない。backward では同じ核の再計算（決定的なので bit は変わらない）か、中間値を返す `_with_saved` 版を足す。学習チェーン（`encode_train_chain`）へ分岐を入れる際は `ResidentChainLayer` を学習側の層記述へ広げる。
+- **#4391 以降への申し送り**: MHA と Linear・Embedding・LayerNorm の接続（rank 3 と rank 2 の橋渡し）、facade の `Sequential` から層列への写像と E1・eval チェーンの解除、マスク・causal・`key_padding_mask`・kdim／vdim・低精度は対象外のまま。
+- **未検証**: GPU（CUDA・Metal・ROCm）での MHA forward は未実装のため未実測。
