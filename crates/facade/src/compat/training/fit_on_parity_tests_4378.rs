@@ -581,6 +581,11 @@ fn flat(t: &Tensor<f32>) -> Vec<f32> {
     t.contiguous().as_slice().expect("slice").to_vec()
 }
 
+/// テンソル列の形状（本数と各形状）。平坦化比較の前に一致を確かめる。
+fn shapes_of(ts: &[Tensor<f32>]) -> Vec<Vec<usize>> {
+    ts.iter().map(|t| t.shape().to_vec()).collect()
+}
+
 fn flat_all(ts: &[Tensor<f32>]) -> Vec<f32> {
     ts.iter().flat_map(flat).collect()
 }
@@ -1055,9 +1060,16 @@ fn saved(o: &Out) -> bool {
     o.ckpt_epoch.is_some() && o.ckpt_state.is_some() && o.ckpt_file.is_some()
 }
 
+/// 計測ログ `FIT_ON_PARITY` の device 欄。判定の選択に使う [`device_key`] と同じ機材キーで、空白を含む
+/// モデル名は `_` へ置き換える（ログは空白区切りの `key=value` 列のため。集計側が 1 欄として読める）。
+fn log_device(device: Device) -> String {
+    device_key(device).replace(char::is_whitespace, "_")
+}
+
 fn undetermined(device: Device, reason: &str) {
     println!(
-        "FIT_ON_PARITY device={device:?} verdict=undetermined reason=device-unavailable: {reason}"
+        "FIT_ON_PARITY device={} verdict=undetermined reason=device-unavailable: {reason}",
+        log_device(device)
     );
 }
 
@@ -1097,6 +1109,24 @@ struct BMetricRef<'a> {
     monitor: Vec<Option<f32>>,
     /// 比較先で `Monitor::ValMetric(Accuracy)`（Max・厳密 `>`）の callback が選ぶ最良 epoch。
     vm_best: Option<usize>,
+}
+
+/// `Monitor::ValMetric` を Max で監視する `ModelCheckpoint` の epoch ごとの改善判定の列と最良 epoch
+/// （厳密な `>`。初期値は -inf）。角点評価（[`stable_at_corners`]）の `decide` に使う。
+fn max_trace(values: &[f32]) -> (Vec<bool>, Option<usize>) {
+    let mut best = f32::NEG_INFINITY;
+    let mut at = None;
+    let mut improved = Vec::new();
+    for (e, v) in values.iter().enumerate() {
+        if *v > best {
+            best = *v;
+            at = Some(e);
+            improved.push(true);
+        } else {
+            improved.push(false);
+        }
+    }
+    (improved, at)
 }
 
 /// `Monitor::ValMetric` を Max で監視する `ModelCheckpoint` の最良 epoch（厳密な `>`。初期値は -inf）。
@@ -1243,7 +1273,13 @@ fn compare_val_batches(
     }
     // callback の結果（最良 epoch）は、全 epoch で前提が成り立ち監視値が一致する入力でだけ完全一致を要求する
     // （Accuracy は 1/検証件数刻みの離散値で、REQ-2 に合格すれば等しい）。成り立たない入力は記録に留める。
-    if epoch_decidable.iter().all(|d| *d) && req2_all(&ma, &mb) {
+    // 連続 epoch で Accuracy が同値のとき、許容区間の端点で厳密 `>` の判断が反転するため、f32 の角点評価で
+    // 両側とも判断が変わらないと確かめた入力だけ要求する（§10 (iii)。Min 側の `best_epoch_decidable` と同じ書き方）。
+    if epoch_decidable.iter().all(|d| *d)
+        && req2_all(&ma, &mb)
+        && stable_at_corners(&ma, max_trace)
+        && stable_at_corners(&mb, max_trace)
+    {
         rec.exact("val_metric_best_epoch", &a.vm_best_epoch, &b_ref.vm_best);
     } else {
         rec.record("val_metric_best_epoch", &a.vm_best_epoch, &b_ref.vm_best);
@@ -1260,7 +1296,7 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
     let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
-    let dname = format!("{device:?}");
+    let dname = log_device(device);
     if let Some(reason) = device_unavailable(device) {
         undetermined(device, &reason);
         return;
@@ -1331,6 +1367,16 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
                 },
             );
         }
+        rec.exact(
+            "final_params_layout",
+            &shapes_of(&dev.params),
+            &shapes_of(&want_params),
+        );
+        rec.exact(
+            "predict_shape",
+            &dev.predict.shape().to_vec(),
+            &want_predict.shape().to_vec(),
+        );
         rec.cmp(
             "final_params",
             m,
@@ -1430,7 +1476,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
     let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
-    let dname = format!("{device:?}");
+    let dname = log_device(device);
     if let Some(reason) = device_unavailable(device) {
         undetermined(device, &reason);
         return;
@@ -1465,6 +1511,16 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
             // 持ち越し 3: 短い学習で監視値（val_loss）が REQ-2 不合格なら失敗にする。
             rec.cmp("val_loss", mode, &dev.hist.val_loss, &host.hist.val_loss);
         }
+        rec.exact(
+            "final_params_layout",
+            &shapes_of(&dev.params),
+            &shapes_of(&host.params),
+        );
+        rec.exact(
+            "predict_shape",
+            &dev.predict.shape().to_vec(),
+            &host.predict.shape().to_vec(),
+        );
         rec.cmp(
             "final_params",
             mode,
