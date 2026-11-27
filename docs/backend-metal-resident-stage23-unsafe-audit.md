@@ -320,3 +320,50 @@ Tape 経路 `conv2d_with_fallback` は `im2col` → `(n, g)` ごとの NN の GE
 - Linux の単体テスト・clippy・`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`・`-p fandhe-ai --lib --tests` のクロス型検査は通した
 - **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ、(c) SAFETY 文言と MT-4 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_act` を読んで MT-16 の流用（TN・`n = 1`・`ld = 1`・要素 offset）、(e) pooled スクラッチの返却の繰り延べ（L4）
 - Mac mini 実機での検証（#4520）: 未実施
+
+## 14. #4514（Conv2d backward）の実装結果
+
+対象は `MetalBackendOps::conv2d_backward_weight_device_tracked`（dW・db）と `conv2d_backward_input_device_tracked`（dX。親 #4488）。使った行は **MT-4（im2col の流用）・MT-5（col2im の流用）・MT-16（GEMM の byte offset 経路の流用）・MT-17（`gemm_bias_grad_reduce_f32` の流用）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。
+
+### 14.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-4 | 既存 `encode_im2col_resident_tracked`（#4513）を 2 通りに使う。(a) dW 用の im2col(input)。(b) db 用の転置器: `g` を `[N, 1, Cout, P]`・kernel `[1, P]`・stride 1・padding 0 の入力とみなすと col `[N, 1, P, Cout]` が `permute([0,2,3,1])` と同一配置の純コピーになる（`im2col_f32` は `value = in[in_idx]` の純コピーで、padding 分岐は常に真）。**view の offset は 0 固定**（MT-4 の結線は変えない）なので、計画は `input`・`g` の view に `offset == 0` かつ論理長 == numel を要求し、違えば `Unsupported` | `im2col.rs` 4 → 4（0） |
+| MT-5 | `im2col.rs` に encode-only の `MetalIm2col::encode_col2im_resident_tracked` を追加。中身は既存 `encode_col2im_dispatch` の呼び出しだけ。`ctx.encode` の `resources` に d_col と出力を渡す（L1）。`encode_col2im_dispatch` の SAFETY 文言を MT-5・L1・L2 の引用へ更新 | `im2col.rs` 4 → 4（0） |
+| MT-16 | `ops.rs` が既存の `encode_strided_bias_act_prepared_with_c_offset` を呼ぶ。dW は `(n, g)` ごとの NT（A = `g` の NN・B = col の転置 view）、dX は `(n, g)` ごとの TN（A = weight の転置 view・B = `g`）。offset は GEMM の要素 offset で渡す。bias・act なし | `ops.rs` 0 → 0（0） |
+| MT-17 | `gemm.rs` に `encode_bias_grad_reduces_with_offsets` を追加。1〜2 件の縮約（dW の N 軸・db の行方向）を**1 回の `ctx.encode`** に積み、中身は既存 `encode_dispatch_bias_grad_reduce` の呼び出しだけ。検査は純関数 `layout::validate_bias_grad_reduce_calls`（m・n・ld の u32 上限・縮約元と出力の範囲・出力同士の非重複・`m == 0` 拒否）で、最初の encode より前に行う。`encode_dispatch_bias_grad_reduce` の SAFETY 文言を「`ctx.encode` の `resources` による retain」へ更新し MT-17 を引用（L2） | `gemm.rs` 20 → 20（0） |
+| 新規 | `conv_backward_model.rs`（`objc2` 非依存の純関数。検査・offset・layout の写像・縮約の引数） | 0 |
+
+`elementwise.rs`（12）・`encoder_args.rs`（2）の `unsafe {` も不変。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。新しいシェーダーもない。
+
+### 14.2 §4.3 の条件
+
+- **L1**: im2col・col2im の `resources` は入出力。縮約の `resources` は縮約元（dW 縮約前・転置済み行）と `grad`。GEMM は既存契約どおり a・b・bias（ゼロ bias を含む）・c の 4 本
+- **L3**: `token` を全 encode へ渡す。status を書くカーネルはないので `encode_with_status` は使わない
+- **L4**: スクラッチ（col・dW 縮約前・転置済み行・d_col）は `alloc_uninit_pooled`。GEMM・im2col が全要素を書く（被覆は `conv_backward_model::tests` が全 call を列挙して検証）。返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる。#4513 と同じ前提で、実機での確認は未了
+- **失敗時に `grad` を変えない**: `grad` を書くのは最後の 1 回の `ctx.encode` だけで、検査・確保・他の encode が失敗した場合は `grad` へ何も積まれない（encode 時点で検出できる範囲。GPU 実行時エラーは `token` で報告される）
+- **範囲外（書き込み前に `Unsupported`）**: dW・db の `N == 0`・`Cout == 0`・`K_g == 0`。`Ok` で古い勾配を残さないため。dX は入力が空なら確保だけを返す
+
+### 14.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` → `reduce_axes_to_target_f64`、db = `permute` → `bias_grad_rows_f64`、dX = `gemm_batched_fp32_strict(w_matᵀ, g4)` → `col2im`。
+
+1. `gemm_tiled_bias_act` は NN・NT・TN とも TILE 順に `fma` で積み、転置はロード元の添字だけが変わるので各出力要素の k 順・丸めは Tape の contiguous 化した NN と同じ
+2. `gemm_bias_grad_reduce_f32` は `acc = +0.0`（f64）から行昇順に加算し 1 回だけ f32 へ丸める。`m == 1` は直接コピーで、`reduce_axes_to_target_f64`（N 軸が 1 のとき恒等・`-0.0` を保つ）・`bias_grad_rows_f64`（m == 1 のコピー）と一致する
+3. db の `(n, p)` 順の和は、n ごとの部分和を f32 へ丸めると Tape と一致しないため、転置器で `[N·P, Cout]` を作って 1 回の縮約にする
+4. im2col・col2im は Tape と同じカーネル
+
+単体テスト（`conv_backward_model::tests`）は offset・layout の写像と縮約順を、カーネルの添字式・TILE 順 `mul_add`・`soft_f64` の逐語モデルで Tape の合成と突き合わせる（groups・stride・padding・dilation・非対称 kernel・非整列 offset・特殊値・相殺列・N = 1）。これは写像の検証で、GPU の挙動の検証ではない。実機テストは `crates/backend-metal/tests/conv2d_backward_device_real_device.rs`（`#[ignore]`）と facade の `metal_conv_chain_training_matches_tape_bitwise`。**どちらも実機では未実行**。bit 不一致が出ても `BitOrComposite` へ切り替えず、実測結果を所有者へ戻す。
+
+### 14.4 申し送り
+
+- 性能: dW・dX は `N * G` 回、縮約は 1 回の encode。正しさを優先した構成で、スクラッチ（`N * numel(W)` など）が大きい場合の改善は本 PR の対象外
+- `fit_on` の E1 解除（#4521。`check_device_layers(Device::Metal)` の拒否は維持）・MaxPool2d（#4515）・Mac mini 実機検証（#4520）は本 issue の対象外
+- 1 PR のまま実装した（計画では 2h 粒度を超える見込みだった）。dW と dX は 1 つの学習ステップで揃って成立しないと、チェーンは書き込み後に `KernelLaunchFailed`（poison）へ倒れるため、分割しても facade の学習比較は全部が揃った時点でしか有効化できない
+
+### 14.5 検証状況
+
+- Linux の単体テスト（`conv_backward_model`・`layout`）・clippy・`scripts/check-cross.sh metal-tests`（aarch64-apple-darwin のクロス型検査と clippy）は通した
+- **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ（特に `encode_bias_grad_reduces_with_offsets`）、(c) SAFETY 文言と MT-4・MT-5・MT-17 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_grad_reduce` を読んで MT-16・MT-17 の流用（NT・TN・byte offset）、(e) pooled スクラッチの返却の繰り延べ（L4）、(f) 転置器の `Im2colDims` が純コピーであること
+- Mac mini 実機での検証（#4520）: 未実施

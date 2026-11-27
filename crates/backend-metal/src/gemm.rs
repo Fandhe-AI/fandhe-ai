@@ -4526,6 +4526,56 @@ impl MetalGemm {
         Ok(bias_written)
     }
 
+    /// 常駐 Conv2d backward（イシュー #4514・承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md`
+    /// §12 の MT-17）が、勾配連結バッファ `out_buf` へ書く縮約（dW の N 軸・db の行方向）を **1 回の
+    /// `ctx.encode`** にまとめて積む入口。`reduces` の各要素は `(縮約元バッファ, ReduceCall)` で、
+    /// 中身は既存 `encode_dispatch_bias_grad_reduce`（`gemm_bias_grad_reduce_f32`。`f64` 逐次和の
+    /// ソフトウェアエミュレーション）の呼び出しだけ。
+    ///
+    /// - 検査（最初の encode より前。A03・A04）: `layout::validate_bias_grad_reduce_calls`
+    ///   （m・n・ld の u32 上限・縮約元と出力の範囲・出力同士の非重複）。`n == 0` の縮約は起動しない
+    /// - 生存前提（L1）: 縮約元と `out_buf` の全バッファを `resources` として渡し、GPU 完了
+    ///   （`synchronize`）まで `Batch::in_flight` が retain する
+    /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 呼び出し元は、`out_buf`（grad）を書く encode をこの 1 回だけにする（途中の encode が失敗しても
+    ///   grad へは何も積まれない）
+    pub(crate) fn encode_bias_grad_reduces_with_offsets(
+        &self,
+        ctx: &MetalContext,
+        out_buf: &MetalBuffer,
+        reduces: &[(&MetalBuffer, crate::conv_backward_model::ReduceCall)],
+        token: Option<&DispatchFailureCell>,
+    ) -> Result<(), MetalError> {
+        let calls: Vec<_> = reduces
+            .iter()
+            .map(|(src, r)| (src.len(), r.g_offset, r.layout, r.out_offset))
+            .collect();
+        layout::validate_bias_grad_reduce_calls(&calls, out_buf.len())
+            .map_err(|detail| MetalError::InvalidElementwiseShape { detail })?;
+        let live: Vec<&(&MetalBuffer, crate::conv_backward_model::ReduceCall)> =
+            reduces.iter().filter(|(_, r)| r.layout.cols > 0).collect();
+        if live.is_empty() {
+            return Ok(());
+        }
+        let mut resources: Vec<_> = live.iter().map(|(src, _)| src.raw()).collect();
+        resources.push(out_buf.raw());
+        ctx.encode("gemm_bias_grad_reduces", &resources, token, |encoder| {
+            for (src, r) in &live {
+                encode_dispatch_bias_grad_reduce(
+                    encoder,
+                    &self.pipeline_bias_grad_reduce,
+                    src,
+                    r.g_offset,
+                    r.layout,
+                    out_buf,
+                    r.out_offset,
+                );
+                BIAS_GRAD_REDUCE_LAUNCH_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        })?;
+        Ok(())
+    }
+
     /// f16 GEMM（`C = A @ B`。TASK-8.3b・#156）を実行し、結果をホストへ
     /// 読み出す。`gemm_simdgroup_f16`（`shaders/gemm.metal`）のみを対象と
     /// する明示ディスパッチ入口であり、[`Self::dispatch_auto`]／
@@ -5777,8 +5827,9 @@ fn encode_dispatch_bias_grad_reduce(
     let bias_byte_offset = bias_offset * std::mem::size_of::<f32>();
 
     // SAFETY: FFI 境界 1/2。`encode_dispatch_bias_act` の同種コメントと
-    // 同一の契約（`b_buf`/`out_buf` は `ctx.encode` の同期完了まで
-    // 呼び出し元スタックフレームで生存する）。
+    // 同一の契約（`b_buf`/`out_buf` は `ctx.encode` の `resources` として retain され、GPU 完了
+    // 〈`synchronize`〉まで生存する。承認記録 MT-17・L1・L2。呼び出し元
+    // `encode_weight_and_bias_grad_with_offsets`／`encode_bias_grad_reduces_with_offsets` が範囲検査済み）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(b_buf.raw()), b_byte_offset, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), bias_byte_offset, 1);

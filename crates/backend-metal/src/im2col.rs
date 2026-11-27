@@ -217,6 +217,58 @@ impl MetalIm2col {
         )
     }
 
+    /// 常駐チェーンの Conv2d backward（dX）用の encode-only 入口（イシュー #4514・承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-5）。[`Self::run_col2im_f32`] と同じ
+    /// `col2im_f32` を、**待たず**に `ctx.encode` でバッチへ積む（`ops.rs::conv2d_backward_input_device_impl`
+    /// からのみ呼ばれる）。`d_col` は dX 用 GEMM の出力 `[N, G, K_g, P]`、`out` は dX（`dims.numel` 個ちょうど）。
+    ///
+    /// - 生存前提（L1）: `d_col`・`out` を `ctx.encode` の `resources` へ渡し、GPU 完了（`synchronize`）まで
+    ///   `Batch::in_flight` が retain する（スクラッチのプール返却は `ctx.defer_pool_return` で繰り延べ）
+    /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`d_col`・`out` の長さを `dims` から独立に検査する
+    ///   （多層防御。カーネル側の `gid >= numel` ガードは維持）
+    pub(crate) fn encode_col2im_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        d_col: &MetalBuffer,
+        out: &MetalBuffer,
+        dims: &Im2colDims,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let col_numel = [dims.n_batch, dims.groups, dims.k_g, dims.p]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d as usize))
+            .ok_or(MetalError::DimProductOverflow)?;
+        if d_col.len() < col_numel {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "col2im(resident): d_col.len()={} is smaller than col numel={col_numel}",
+                    d_col.len()
+                ),
+            });
+        }
+        if out.len() != dims.numel as usize {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "col2im(resident): out.len()={} does not match in numel={}",
+                    out.len(),
+                    dims.numel
+                ),
+            });
+        }
+        if dims.numel == 0 {
+            return Ok(());
+        }
+        ctx.encode(
+            "col2im_resident",
+            &[d_col.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encode_col2im_dispatch(encoder, &self.col2im_f32, d_col, out, dims);
+            },
+        )
+    }
+
     /// Conv2d の col2im（[`Self::run_im2col_f32`] の随伴。
     /// `shaders/im2col.metal` 冒頭コメント参照）。`d_col: [N, G, K_g,
     /// P]`・`input_shape: [N, Cin, H, W]`（呼び出し元 `ops.rs` が
@@ -329,7 +381,9 @@ fn encode_col2im_dispatch(
 ) {
     encoder.setComputePipelineState(pipeline);
 
-    // SAFETY: `encode_im2col_dispatch` と同じ契約。
+    // SAFETY: `encode_im2col_dispatch` と同じ契約。`d_col_buf`・`out_buf` は呼び出し元
+    // `ctx.dispatch_sync` の完了まで、または `encode_col2im_resident_tracked` の `ctx.encode` が
+    // `resources` として retain する GPU 完了まで生存する（承認記録 MT-5・L1・L2）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(d_col_buf.raw()), 0, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), 0, 1);
