@@ -184,6 +184,16 @@ mod tests {
     }
 
     #[test]
+    fn default_device_matches_cfg() {
+        // 実機を使わず、cfg ごとの既定デバイスの variant だけを確かめる。
+        #[cfg(target_os = "macos")]
+        assert!(matches!(default_device(), Device::Metal));
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(default_device(), Device::Cuda(0)));
+    }
+
+    #[test]
+    #[ignore = "実機 GPU（CUDA/Metal）で 20 epoch の学習を実行するため、実機依存テストとして分離する"]
     fn default_device_never_errors() {
         assert!(matches!(
             run(default_device()),
