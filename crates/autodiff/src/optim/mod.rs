@@ -50,6 +50,9 @@ pub mod resident_param_groups {
 /// - ノード列版（LayerNorm を含む列）の学習入口 `train_step_device_chain_nodes_with_loss` とノード型
 ///   `ResidentChainNode`（イシュー #4387。SGD 固定・CPU 部品のみ。決定記録 `docs/compat-gpu-fit-entry-decision.md`
 ///   §17 の #4387。`fit_on` の LayerNorm 拒否〈E1〉は解除していない）
+/// - MultiheadAttention ノード `ResidentChainNode::MultiheadAttention`（イシュー #4390。MHA だけの列・MSE・
+///   SGD・CPU 部品のみ。backward は `BackendOps::multihead_attention_backward_device_tracked`。`fit_on` の
+///   MHA 拒否〈E1〉は解除していない）
 /// - 先頭 Embedding ノードと検証済み ids のアップロード `upload_embedding_ids`（イシュー #4388。同 §17 の
 ///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
 /// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の
