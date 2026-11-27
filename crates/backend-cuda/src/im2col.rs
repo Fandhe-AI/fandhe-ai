@@ -559,6 +559,20 @@ fn ensure_slot(
     Ok(())
 }
 
+/// fence なしで残った退避領域を、`sync`（ストリーム同期）が成功した場合に限り解放する。
+/// 同期に失敗したら領域は保持したままエラーを返す（使用中のカーネルが残りうるため drop しない）。
+fn drain_retired_after_sync<T>(
+    retired: &mut Vec<T>,
+    sync: impl FnOnce() -> Result<(), CudaError>,
+) -> Result<(), CudaError> {
+    if retired.is_empty() {
+        return Ok(());
+    }
+    sync()?;
+    retired.clear();
+    Ok(())
+}
+
 /// `ensure_slot` 済みのスロットを取り出す（未確保は内部契約違反）。
 fn slot_ref(slot: &mut Option<CudaSlice<f32>>) -> Result<&mut CudaSlice<f32>, CudaError> {
     slot.as_mut().ok_or_else(|| CudaError::InvalidKernelConfig {
@@ -736,6 +750,9 @@ impl CudaIm2col {
         if fence.as_ref().is_some_and(CudaEvent::is_complete) {
             retired.clear();
             *fence = None;
+        } else if fence.is_none() {
+            // 前回 fence の記録に失敗して退避領域が残っている場合は、ストリーム同期を経てから解放する。
+            drain_retired_after_sync(retired, || self.stream.synchronize().map_err(Into::into))?;
         }
         let retired_before = retired.len();
         // bias なしでは重みを A として直接渡す。ホストが Pipeline を選ぶ形状（`P % 4 == 0 &&
@@ -760,7 +777,18 @@ impl CudaIm2col {
         })();
         if retired.len() > retired_before {
             // 退避した旧領域を使う作業はすべてこの記録より前に積まれている（途中失敗でも記録する）。
-            *fence = Some(self.stream.record_event(None)?);
+            match self.stream.record_event(None) {
+                Ok(ev) => *fence = Some(ev),
+                Err(e) => {
+                    // 古い fence を残すと、後続の完了判定が「以前の退避時点」の完了を根拠に今回退避した
+                    // 領域まで解放しうる。fence を無効化し、同期してから解放する（同期も失敗なら保持）。
+                    *fence = None;
+                    let _ = drain_retired_after_sync(retired, || {
+                        self.stream.synchronize().map_err(Into::into)
+                    });
+                    return Err(e.into());
+                }
+            }
         }
         ensured?;
 
@@ -883,6 +911,28 @@ impl CudaIm2col {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fence 記録失敗後の退避領域は、同期成功時のみ解放され、同期失敗時は保持される（#4541 指摘）。
+    #[test]
+    fn drain_retired_after_sync_frees_only_after_successful_sync() {
+        let mut retired = vec![1u8, 2];
+        let err = drain_retired_after_sync(&mut retired, || {
+            Err(CudaError::InvalidKernelConfig {
+                detail: "sync failed".to_string(),
+            })
+        });
+        assert!(err.is_err());
+        assert_eq!(retired.len(), 2, "同期失敗では保持する");
+        let mut called = false;
+        drain_retired_after_sync(&mut retired, || {
+            called = true;
+            Ok(())
+        })
+        .expect("sync ok");
+        assert!(called && retired.is_empty());
+        // 空なら同期しない。
+        drain_retired_after_sync(&mut retired, || panic!("must not sync")).expect("empty");
+    }
 
     #[test]
     fn validate_i32_bound_rejects_exceeding_i32_max() {
