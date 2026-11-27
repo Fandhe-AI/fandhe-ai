@@ -131,3 +131,9 @@ path = "examples/gemm_bench.rs"
 [[example]]
 name = "mnist_mlp"
 test = true
+
+# イシュー #4398: `examples/gpu_fit.rs` 内の `#[test]`（GPU 不在経路・CPU 学習・述語）を
+# `cargo test --workspace` で実行させる（GitHub ホステッド CI でも毎回 GPU なしの経路を通す）。
+[[example]]
+name = "gpu_fit"
+test = true
