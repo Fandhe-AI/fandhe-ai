@@ -26,7 +26,8 @@
 //! `tests/max_pool2d_device_real_device.rs` が同一デバイスの Tape と行う）が、CUDA・Metal・ROCm の Conv2d 常駐部品
 //! （CUDA は forward #4502・backward #4503）と Metal・ROCm の MaxPool2d 部品は未実装（既定の `Unsupported`）なので、
 //! **チェーン全体の同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` と
-//! パラメータの bit 不変だけを確かめる。このチェーンは Conv2d 部品で先に止まるため、MaxPool2d の 2 部品は
+//! パラメータの bit 不変だけを確かめる。Metal の Conv2d forward は #4513 で実装済みだが、backward と MaxPool2d は
+//! 未実装のためチェーンは MaxPool2d（または Conv2d backward）で止まる（パラメータ更新の前）。MaxPool2d の 2 部品は
 //! バックエンドへ直接呼ぶ（Metal は `Unsupported` を固定。CUDA は `Ok` と出力 shape を確かめる）。
 //! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
@@ -623,10 +624,10 @@ fn cpu_maxpool_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d 常駐部品が未実装のため、チェーンは書き込み前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。Conv2d backward・MaxPool2d 部品が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
 
 /// MaxPool2d の 2 部品が既定の `Unsupported` であることを、バックエンドへ直接呼んで確かめる（Metal）。チェーンは
-/// Conv2d の部品で先に止まり MaxPool2d の部品まで届かないため、部品単体の固定はここで補う。
+/// 先に止まる部品（CUDA は Conv2d、Metal は MaxPool2d forward）の手前で打ち切られうるため、部品単体の固定はここで補う。
 #[cfg(target_os = "macos")]
 fn gpu_pool_parts_are_unsupported(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
     use fandhe_ai_tensor_core::DispatchFailureCell;
@@ -724,7 +725,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 部品は未実装（CUDA は #4502・#4503）なので Unsupported のはず"
+        "GPU の Conv2d／MaxPool2d 部品は未実装（CUDA は #4502・#4503。Metal は Conv2d forward のみ #4513）なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape

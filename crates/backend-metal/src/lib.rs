@@ -595,6 +595,10 @@ pub mod half_buffer;
 #[cfg(target_os = "macos")]
 pub mod huber;
 pub mod im2col_model;
+// 常駐チェーンの Conv2d forward の dispatch 計画（検査・offset・layout の純関数モデル。イシュー
+// #4513）。`im2col_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
+// 呼び出し元は macOS 限定の `ops.rs`。
+pub mod conv_forward_model;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは

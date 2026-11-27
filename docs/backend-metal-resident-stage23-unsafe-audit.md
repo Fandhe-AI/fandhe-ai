@@ -277,3 +277,46 @@ MT-3 の新設と、MT-4〜MT-18 の既存ブロックの流用・置換・新�
 5. 新設シェーダーは §11.1 の (a)〜(d)（競合しない担当割り・`ulong` 添字の境界検査・threadgroup 一様な早期 return・`grid_size` ≥ 1）を満たす
 6. 既存 MSL カーネルの引数・挙動は変えない。変える場合は再承認
 7. aarch64-apple-darwin のクロスビルド、Mac mini 実機での検証（#4520）、PR ごとの security-auditor 再監査を前提とする。MT-16・MT-17 は PR で `gemm.rs` を読む監査を受ける
+
+## 13. #4513（Conv2d forward）の実装結果
+
+対象は `MetalBackendOps::conv2d_forward_device_tracked`（親 #4488）。使った行は **MT-4（im2col の流用）と MT-16（GEMM の byte offset 経路の流用）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。
+
+### 13.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-4 | `im2col.rs` に encode-only の `MetalIm2col::encode_im2col_resident_tracked` を追加。中身は既存 `encode_im2col_dispatch` の呼び出しだけ。`ctx.encode` の `resources` に入力と col を渡す（L1）。`encode_im2col_dispatch` の SAFETY 文言を「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」へ更新し MT-4 を引用（L2） | `im2col.rs` 4 → 4（0） |
+| MT-16 | `ops.rs::conv2d_forward_device_impl` が既存の `encode_strided_bias_act_prepared_with_c_offset` を呼ぶ。bias なしは `(n, g)` ごとの NN、bias ありは `(n, co)` ごとの `n = 1` の TN（A = colᵀ・B = weight の `co` 行・bias は要素 offset で 1 要素）。weight・bias の offset は GEMM の要素 offset で渡す | `ops.rs` 0 → 0（0） |
+| 新規 | `conv_forward_model.rs`（`objc2` 非依存の純関数。検査・offset・layout の写像） | 0 |
+
+`gemm.rs`（20）・`elementwise.rs`（12）・`encoder_args.rs`（2）の `unsafe {` は不変。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。新しいシェーダーもない。
+
+### 13.2 §4.3 の条件
+
+- **L1**: im2col の `resources` は入力と col。GEMM は既存契約どおり a・b・bias（ゼロ bias を含む）・c の 4 本を `resources` へ渡す
+- **L3**: `token` を im2col と全 GEMM の `ctx.encode` へ渡し、`encode` と同じロック区間で登録させる。status を書くカーネルはないので `encode_with_status` は使わない
+- **L4**: col のスクラッチは `MetalBuffer::alloc_uninit_pooled`（im2col が全要素を書く）。返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる。先例は `gemm.rs` の `zero_bias`（`alloc_zeroed_pooled`）。encode 経路でこの繰り延べが成立することは `zero_bias` と同じ前提に依るが、実機での確認は未了
+- **検査の位置**: 全検査（device・ハンドル型・act・shape・view の範囲・u32 上限）は最初の encode より前。`K_g == 0` は `InvalidArgument` で拒否する。出力は空のとき起動せずゼロ確保だけを返す。GEMM 側の `validate_strided_dims_impl` は encode のたびに範囲を再検査するので、範囲検査はプランと GEMM の二重になっている
+
+### 13.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路 `conv2d_with_fallback` は `im2col` → `(n, g)` ごとの NN の GEMM → `ew_add_f32` → `ew_relu_f32`。
+
+1. `gemm_tiled_bias_act` は NN・TN とも TILE 順に `acc = fma(tile_a, tile_b, acc)` で積む。`fma` の乗数は可換なので、各出力要素の積和は同じ k 順・同じ丸め。k 側のゼロ詰めは両オペランドとも 0 で、向きに依らない（`acc` は +0 から始まり -0 にならないので、ゼロ項の符号は結果に効かない）
+2. epilogue の `v += bias[col]` は Tape の加算と同じ単一の f32 加算
+3. epilogue の relu は `ew_relu_f32` と同一式
+4. im2col は Tape と同じカーネル
+
+単体テスト（`conv_forward_model::tests`）は offset・layout の写像を、カーネルの添字式と TILE 順 `mul_add` のホスト模型で Tape の合成と突き合わせる（groups・stride・padding・dilation・非対称 kernel・非整列 offset・特殊値）。これは写像の検証で、GPU の挙動の検証ではない。実機テストは `crates/backend-metal/tests/conv2d_forward_device_real_device.rs`（`#[ignore]`）と facade の `metal_conv_chain_forward_matches_tape_bitwise`。**どちらも実機では未実行**。bit 不一致が出ても `BitOrComposite` へ切り替えず、実測結果を所有者へ戻す。
+
+### 13.4 申し送り
+
+- 性能: bias ありは `N * Cout` 回、bias なしは `N * G` 回の encode になる。正しさを優先した構成で、Cout が大きい場合の改善は本 PR の対象外。選択肢は、既存 `im2col_f32` を転置器として使う案（`[N,G,P,Cout_g]` に kernel `(1, Cout_g)`）と、新シェーダー（所有者の承認が必要）。起票は承認後
+- Metal の Conv2d backward・MaxPool2d・`fit_on` の E1 解除は本 issue の対象外（`check_device_layers(Device::Metal)` の拒否は維持）
+
+### 13.5 検証状況
+
+- Linux の単体テスト・clippy・`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`・`-p fandhe-ai --lib --tests` のクロス型検査は通した
+- **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ、(c) SAFETY 文言と MT-4 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_act` を読んで MT-16 の流用（TN・`n = 1`・`ld = 1`・要素 offset）、(e) pooled スクラッチの返却の繰り延べ（L4）
+- Mac mini 実機での検証（#4520）: 未実施

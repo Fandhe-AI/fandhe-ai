@@ -195,8 +195,8 @@ fn single_sample_relu_conv_matches_tape_bitwise() {
 }
 
 /// `fit_on` の E1 は Conv2d を含むモデルを CPU だけ通す（#4494 で CPU 分を解除。#4380 時点では拒否固定だった）。
-/// CUDA・Metal などの GPU は常駐チェーンの Conv2d 部品がなく、デバイス層フラグ（`cnn_layers`）で
-/// store 生成前に `Unsupported` となる。
+/// CUDA・Metal などの GPU は、デバイス層フラグ（`cnn_layers`）で store 生成前に `Unsupported` となる
+/// （Metal は Conv2d forward を #4513 で実装済みだが、backward・実機 bit 比較が未了のため E1 は閉じたまま。親 #4488）。
 #[test]
 fn fit_on_layer_plan_accepts_conv2d_and_only_cpu_passes_the_device_check() {
     let model = Sequential::new()
