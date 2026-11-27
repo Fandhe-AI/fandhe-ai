@@ -29,11 +29,11 @@ use crate::gemm_blis::{gemm_blis_parallel, gemm_blis_parallel_nt, gemm_blis_para
 use crate::memory::CpuBufferHandle;
 use crate::mse;
 
-fn invalid(msg: String) -> BackendError {
+pub(super) fn invalid(msg: String) -> BackendError {
     BackendError::InvalidArgument(msg)
 }
 
-fn shape_mismatch(lhs: &[usize], rhs: &[usize]) -> BackendError {
+pub(super) fn shape_mismatch(lhs: &[usize], rhs: &[usize]) -> BackendError {
     BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
         lhs: lhs.to_vec(),
         rhs: rhs.to_vec(),
@@ -101,7 +101,7 @@ pub(super) fn out_slice_mut(
 }
 
 /// view の範囲をスライスとして取り出す（範囲外は panic ではなく `InvalidArgument`）。
-fn view_slice<'a>(v: &DeviceBufferView<'a>) -> Result<&'a [f32], BackendError> {
+pub(super) fn view_slice<'a>(v: &DeviceBufferView<'a>) -> Result<&'a [f32], BackendError> {
     if v.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
     }
@@ -121,14 +121,14 @@ fn view_slice<'a>(v: &DeviceBufferView<'a>) -> Result<&'a [f32], BackendError> {
 
 /// ビューのバッファが CPU ハンドルであることだけを検証する（範囲・要素は見ない）。
 /// 空形状の早期 return より前に呼び、ハンドル型違いの空ビューを `DeviceMismatch` で拒否する（設計 §3）。
-fn check_cpu_handle(v: &DeviceBufferView<'_>) -> Result<(), BackendError> {
+pub(super) fn check_cpu_handle(v: &DeviceBufferView<'_>) -> Result<(), BackendError> {
     v.buffer()
         .downcast_handle::<CpuBufferHandle>()
         .map(|_| ())
         .ok_or(BackendError::DeviceMismatch)
 }
 
-fn buffer_slice(b: &DeviceBuffer<f32>) -> Result<&[f32], BackendError> {
+pub(super) fn buffer_slice(b: &DeviceBuffer<f32>) -> Result<&[f32], BackendError> {
     if b.device() != Device::Cpu {
         return Err(BackendError::DeviceMismatch);
     }
@@ -156,7 +156,7 @@ fn cpu_buffer_prefix(b: &DeviceBuffer<f32>, len: usize) -> Result<&[f32], Backen
         .ok_or_else(|| invalid("buffer length is smaller than its element count".into()))
 }
 
-fn wrap(data: Vec<f32>, shape: Vec<usize>) -> Result<DeviceBuffer<f32>, BackendError> {
+pub(super) fn wrap(data: Vec<f32>, shape: Vec<usize>) -> Result<DeviceBuffer<f32>, BackendError> {
     shared_cpu_memory().wrap_vec(data, shape)
 }
 

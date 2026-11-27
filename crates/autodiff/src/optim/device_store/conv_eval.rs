@@ -2,12 +2,13 @@
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
-//! - `ResidentChainLayer` は常駐チェーンの 1 層の記述（`Linear` か `Conv2d`）。既存の `ChainStep`
+//! - `ResidentChainLayer` は常駐チェーンの 1 層の記述（`Linear`・`Conv2d`・`MultiheadAttention`）。既存の `ChainStep`
 //!   タプル（`(weight, bias, act)`）は Linear 専用のまま変えない。
 //! - `evaluate_device_chain_layers` は、層記述を受け取る検証入口（`optim::resident_train_chain` だけが
 //!   公開し、facade は再エクスポートしない）。Conv2d を含まない層列は既存の
 //!   [`super::evaluate_device_chain_loss`] と同じ本体へ委譲し、挙動（追加の割り当て・呼び出し順・出力）を
-//!   変えない。Conv2d を含む層列は本ファイルの forward を通る。
+//!   変えない。Conv2d を含む層列は本ファイルの forward を通り、MultiheadAttention を含む層列は
+//!   `mha_eval`（イシュー #4389。MHA だけの層列のみ受理）へ回す。
 //! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU のみ実装。CUDA・Metal・ROCm は
 //!   既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
@@ -58,6 +59,20 @@ pub enum ResidentChainLayer<'a, 't> {
         params: Conv2dParams,
         act: Activation,
     },
+    /// self-attention の MultiheadAttention（イシュー #4389。q = k = v = 入力・`batch_first = true`・
+    /// マスクなし・非 causal・kdim = vdim = E）。weight は `[E, E]`・bias は `[E]` で、bias は 4 つとも
+    /// `Some` か 4 つとも `None`。入力・出力は `[B, L, E]`。MHA だけの層列（連続可）を受理する。
+    MultiheadAttention {
+        q_weight: &'a ResidentLeaf<'t>,
+        q_bias: Option<&'a ResidentLeaf<'t>>,
+        k_weight: &'a ResidentLeaf<'t>,
+        k_bias: Option<&'a ResidentLeaf<'t>>,
+        v_weight: &'a ResidentLeaf<'t>,
+        v_bias: Option<&'a ResidentLeaf<'t>>,
+        out_weight: &'a ResidentLeaf<'t>,
+        out_bias: Option<&'a ResidentLeaf<'t>>,
+        num_heads: usize,
+    },
 }
 
 /// 検証入口が同じ `download_many` で一緒に読むもの（`classes` は予測クラス、`logits` は最終出力で観測専用）。
@@ -83,6 +98,12 @@ pub fn evaluate_device_chain_layers<'t>(
     loss: ResidentChainLoss,
     want: ResidentEvalWant,
 ) -> Result<InnerEval, BackendError> {
+    if layers
+        .iter()
+        .any(|l| matches!(l, ResidentChainLayer::MultiheadAttention { .. }))
+    {
+        return super::mha_eval::evaluate_mha_chain(store, tape, x, y, layers, loss, want);
+    }
     let has_conv = layers
         .iter()
         .any(|l| matches!(l, ResidentChainLayer::Conv2d { .. }));
@@ -91,7 +112,9 @@ pub fn evaluate_device_chain_layers<'t>(
             .iter()
             .filter_map(|l| match l {
                 ResidentChainLayer::Linear { weight, bias, act } => Some((*weight, *bias, *act)),
-                ResidentChainLayer::Conv2d { .. } => None,
+                // MultiheadAttention を含む層列は上で `mha_eval` へ回している。
+                ResidentChainLayer::Conv2d { .. }
+                | ResidentChainLayer::MultiheadAttention { .. } => None,
             })
             .collect();
         return evaluate_device_chain_loss_inner(
@@ -168,7 +191,7 @@ fn plan_conv_chain<'t>(
         } = layer
         else {
             return Err(unsupported(
-                "mixing Linear and Conv2d is not supported (Conv2d -> Flatten -> Linear is #4385)",
+                "mixing Conv2d with Linear is not supported (Conv2d -> Flatten -> Linear is #4385)",
             ));
         };
         if weight.tape_id != tape.id || bias.is_some_and(|b| b.tape_id != tape.id) {
