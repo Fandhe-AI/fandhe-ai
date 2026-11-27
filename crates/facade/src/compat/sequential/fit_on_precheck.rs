@@ -291,6 +291,24 @@ impl FitOnLayerPlan {
     /// 計画が消費する学習パラメータの個数（層順に weight → bias〈ある場合のみ〉。
     /// `trainable_parameters().len()` との一致検査に使う）。
     pub(in crate::compat) fn param_count(&self) -> usize {
+        // ノード経路（#4495）は `steps` が空なので、`nodes` を走査して数える（走査しないと常に 0 になり
+        // 件数検査が効かない）。
+        if let Some(nodes) = &self.nodes {
+            return nodes
+                .iter()
+                .map(|n| match *n {
+                    FitOnNode::Embedding { .. } => 1,
+                    FitOnNode::LayerNorm {
+                        has_weight,
+                        has_bias,
+                        ..
+                    } => usize::from(has_weight) + usize::from(has_bias),
+                    FitOnNode::Linear { has_bias, .. } => 1 + usize::from(has_bias),
+                    // q・k・v・out の 4 射影それぞれが weight（+ bias）を持つ。
+                    FitOnNode::Mha { has_bias, .. } => 4 * (1 + usize::from(has_bias)),
+                })
+                .sum();
+        }
         match &self.route {
             FitOnRoute::Dense => self.steps.iter().map(|s| 1 + usize::from(s.has_bias)).sum(),
             FitOnRoute::Conv(nodes) => nodes
@@ -793,6 +811,14 @@ impl Sequential {
             }
             self.reject_untracked_parametric_layer_resident("Sequential::fit_on")?;
             let params = self.trainable_parameters();
+            if params.len() != plan.param_count() {
+                return Err(BackendError::InvalidArgument(format!(
+                    "Sequential::fit_on: 結線計画（パラメータ {} 個）と trainable_parameters（{} 個）が\
+                     一致しない（内部契約違反。fail-closed）",
+                    plan.param_count(),
+                    params.len()
+                )));
+            }
             return DeviceParamStore::new(&tape.0, &params);
         }
         if matches!(plan.route, FitOnRoute::Dense) {

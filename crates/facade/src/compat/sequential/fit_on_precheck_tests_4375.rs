@@ -645,3 +645,38 @@ fn device_layer_flags_accept_cpu_only() {
     let lin = base().fit_on_layer_plan(CTX).unwrap();
     assert!(lin.check_device_layers(Device::Cuda(0), CTX).is_ok());
 }
+
+/// ノード経路の件数検査（#4495 レビュー指摘）。`param_count` が `trainable_parameters()` と一致し、
+/// 計画を壊すと `init_fit_on_param_store` が件数不一致で fail-closed に拒否する。
+#[test]
+fn node_route_param_count_matches_and_mismatch_is_rejected() {
+    let m = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .add_linear(4, 4, 1)
+        .unwrap();
+    let plan = m.fit_on_layer_plan(CTX).unwrap();
+    assert!(plan.nodes.is_some());
+    assert_eq!(plan.param_count(), m.trainable_parameters().len());
+    let tape = Tape(fandhe_ai_autodiff::Tape::new_with_ops(Box::new(
+        CpuBackendOps::new(),
+    )));
+    let r = m.init_fit_on_param_store(&tape, &plan);
+    assert!(r.is_ok(), "{:?}", r.err());
+
+    // MHA（q・k・v・out の 4 射影 × weight・bias）も件数が一致する。
+    let mha = Sequential::new().add_multihead_attention(4, 2, 1).unwrap();
+    let mha_plan = mha.fit_on_layer_plan(CTX).unwrap();
+    assert_eq!(mha_plan.param_count(), mha.trainable_parameters().len());
+
+    let mut bad = plan.clone();
+    if let Some(nodes) = bad.nodes.as_mut() {
+        nodes.pop();
+    }
+    match m.init_fit_on_param_store(&tape, &bad) {
+        Err(BackendError::InvalidArgument(msg)) => assert!(msg.contains("一致しない"), "{msg}"),
+        other => panic!("件数不一致の拒否を期待: {:?}", other.map(|_| ())),
+    }
+}
