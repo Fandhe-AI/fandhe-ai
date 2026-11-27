@@ -365,5 +365,23 @@ Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict
 ### 14.5 検証状況
 
 - Linux の単体テスト（`conv_backward_model`・`layout`）・clippy・`scripts/check-cross.sh metal-tests`（aarch64-apple-darwin のクロス型検査と clippy）は通した
-- **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ（特に `encode_bias_grad_reduces_with_offsets`）、(c) SAFETY 文言と MT-4・MT-5・MT-17 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_grad_reduce` を読んで MT-16・MT-17 の流用（NT・TN・byte offset）、(e) pooled スクラッチの返却の繰り延べ（L4）、(f) 転置器の `Im2colDims` が純コピーであること
+- **条件 7 の再監査（Codex P1 指摘への対応。2026-11-27）**: 本 PR の作成時点では未実施だった。修正ラウンドで、security-auditor エージェントを起動できない実行環境のため、**修正担当エージェントが `gemm.rs`・`im2col.rs`・`layout.rs`・`ops.rs` の差分と関連箇所を静的に読む自己点検**を行い §14.6 に記録した。これは security-auditor の監査の代替ではなく、条件 7 の「PR ごとの security-auditor 再監査」を満たしたとは主張しない。条件の変更も所有者から得ていない（承認の拡張なし）。security-auditor による再監査は **マージ前の未了項目として残る**
+- 再監査の観点: (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ（特に `encode_bias_grad_reduces_with_offsets`）、(c) SAFETY 文言と MT-4・MT-5・MT-17 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_grad_reduce` を読んで MT-16・MT-17 の流用（NT・TN・byte offset）、(e) pooled スクラッチの返却の繰り延べ（L4）、(f) 転置器の `Im2colDims` が純コピーであること
 - Mac mini 実機での検証（#4520）: 未実施
+
+### 14.6 条件 7 の静的自己点検の結果（MT-16・MT-17・MT-5 の生存前提）
+
+実施者は本 PR の修正担当エージェント（security-auditor ではない）。静的な読解のみで、MSL のコンパイル・実機実行は未確認。
+
+| 観点 | 結果 |
+|---|---|
+| (a) 検査が最初の encode より前か | dW・dX とも計画（`plan_conv2d_backward_*_device`）が view の範囲・offset・u32 上限を先に検査する。`grad` を書く encode は最後の `encode_bias_grad_reduces_with_offsets` 1 回だけで、dX は最後の col2im だけが dX を書く。GEMM 側は `validate_strided_dims_impl` が encode ごとに a・b・c の範囲（`checked_add`）と `m`・`n`・`k` の u32 上限を検査する。途中の GEMM が失敗しても書き込み済みなのはスクラッチだけ |
+| (b) `resources` の漏れ | GEMM は a・b・bias（ゼロ bias を含む）・c の 4 本（`encode_strided_bias_act_prepared_impl`）。縮約は live な縮約元すべてと `out_buf`。col2im は `d_col`・`out`。漏れなし |
+| (c) SAFETY 文言 | `encode_dispatch_bias_grad_reduce`・`encode_col2im_dispatch` の文言は MT-17／MT-5・L1・L2 を引用し、実装（`ctx.encode` の `resources` による retain）と一致する |
+| (d) MT-16 の流用 | `GemmStrides::from_layouts` が `ld` の u32 上限を検査し、`required_span` が転置・非転置の双方で最終要素までの範囲を求める。offset は要素単位で渡り、バイト変換（`* size_of::<f32>()`）は範囲検査済みの値にだけ掛かる。NT・TN も同じ検査を通る。新規の `unsafe` はない |
+| (d) MT-17 の流用 | `validate_bias_grad_reduce_calls` は `m == 0` 拒否・`m`／`n`／`ld` の u32 上限・縮約元と出力の範囲（overflow 安全）・出力同士の非重複を検査する。縮約元（スクラッチ）と出力（`grad`）は別バッファで alias しない。カーネル `gemm_bias_grad_reduce_f32` は `gid >= p.n` の手動境界検査を維持している（REQ-8） |
+| (e) pooled スクラッチ | 返却は `ctx.defer_pool_return` で GPU 完了まで繰り延べる前提（#4513 と同じ）。実機での確認は未了 |
+| (f) 転置器 | `Im2colDims` は純コピー（padding 分岐は常に真）。view の offset を 0 固定・論理長 == numel とし、違えば `Unsupported` |
+| MT-5 の生存前提の変更 | 旧 `run_col2im_f32` は `dispatch_sync` で呼び出し中に完了を待った。新入口は待たず `resources` の retain に依存する。`d_col`・`out` の両方を `resources` へ渡し、`out.len() == numel`・`d_col.len() >= col_numel` を独立に検査する |
+
+**指摘事項**: 重大な指摘なし。未了は (1) security-auditor エージェントによる再監査、(2) MSL 本体（`gemm_tiled_bias_act`・`im2col_f32`・`col2im_f32`）の再読解（本点検では `gemm_bias_grad_reduce_f32` の境界検査のみ確認）、(3) Mac mini 実機（#4520）。
