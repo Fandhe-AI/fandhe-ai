@@ -320,3 +320,51 @@ Tape 経路 `conv2d_with_fallback` は `im2col` → `(n, g)` ごとの NN の GE
 - Linux の単体テスト・clippy・`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`・`-p fandhe-ai --lib --tests` のクロス型検査は通した
 - **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ、(c) SAFETY 文言と MT-4 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_act` を読んで MT-16 の流用（TN・`n = 1`・`ld = 1`・要素 offset）、(e) pooled スクラッチの返却の繰り延べ（L4）
 - Mac mini 実機での検証（#4520）: 未実施
+
+## 15. #4515（MaxPool2d forward・backward）の実装結果
+
+対象は `MetalBackendOps::max_pool2d_forward_device_tracked`・`max_pool2d_backward_device_tracked`（親 #4488）。使った行は **MT-6（forward。既存 `max_pool2d_f32` と `encode_max_pool2d_dispatch` の流用）と MT-7（backward。argmax を再計算する新設シェーダー）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）の次を使った。
+
+### 15.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-6 | `pooling.rs` に encode-only の `MetalPooling::encode_max_pool2d_resident_tracked` を追加。中身は既存 `encode_max_pool2d_dispatch` の呼び出しだけ。`ctx.encode` の `resources` に入力・出力・索引 scratch を渡す（L1）。`encode_max_pool2d_dispatch` の SAFETY 文言を「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」へ更新し MT-6 を引用（L2） | `pooling.rs` 6 → 6（0） |
+| MT-7 | 新設 `shaders/pooling_backward.metal::max_pool2d_backward_f32`（gather 型。1 スレッド = dX の 1 要素）と、別型 `MetalPoolingBackward`（`pooling.rs`。`context_cache::cached_pooling_backward` でキャッシュ）。結線は `encoder_args::set_buffer_arg`（MT-1）と `set_u32_args`（MT-2）だけで、構造体の `setBytes` は使わない。スカラー 17 個を `[[buffer(3)]]〜[[buffer(19)]]` に u32 で渡す（バッファ 3 本と合わせて 20 スロット） | `pooling.rs` 6 → 6（0）。`encoder_args.rs` 2 → 2（0） |
+| 結線 | `ops.rs` の `max_pool2d_{forward,backward}_device_impl` とトレイトのオーバーライド 2 つ | `ops.rs` 0 → 0（0） |
+| 新規 | `max_pool_device_model.rs`（`objc2` 非依存の純関数。検査・計画・backward のホスト逐語モデル） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（コメント行を除く）は **186 → 186**（`origin/main` の `66e020518` と本ブランチで同じ `grep` を実行した値）。`prepare_max_pool2d_device` は既定の `Ok(())` のまま（Metal は形状配列を持たない）。
+
+既存 MSL カーネルの引数・挙動は変えていない（条件 6）。`pooling.metal` は無変更で、新カーネルは別ファイル・別ライブラリ・別パイプライン型に置いた（新カーネルがコンパイル不能でも既存の Max／Avg／AdaptiveAvg を巻き込まないため）。
+
+### 15.2 §4.3 の条件
+
+- **L1**: forward の `resources` は入力・出力・**索引 scratch（`MetalIndexBuffer::raw()`）**の 3 本。`max_pool2d_f32` は索引を必ず書くので、scratch を渡し忘れると関数スコープの drop で GPU 完了前に解放されうる。backward は x・g・dx の 3 本
+- **L2**: SAFETY 文言を更新済み（15.1）
+- **L3**: `token` を `ctx.encode` へ渡し、`encode` と同じロック区間で登録させる。status を書くカーネルはないので `encode_with_status` は使わない
+- **L4**: 出力と dX は呼び出し元へ escape するので `static_metal_memory().alloc_zeroed` で確保する。プールのスクラッチは使わない（索引 scratch は `MetalIndexBuffer`。`resources` が retain する）
+- **検査の位置**: 全検査（device・ハンドル型・rank・`pool2d_out_shape`・`g` の shape・`H·W <= i32::MAX`・u32 上限・view の範囲）は最初の確保・encode より前。view の範囲は `offset.checked_add(numel) <= 論理長 len`。空（`N == 0` 等）は起動せずゼロ確保だけを返す。`encode_*` 側でも `x`・`out`・`dx` の長さを独立に検査する（多層防御）
+
+### 15.3 承認条件 4・5・6
+
+- **条件 4（索引の扱い）**: 索引は外部から受け取らない。forward は捨て値の scratch へ書くだけで、backward はカーネル内で入力から勝者を再計算し、窓の比較にだけ使う（番地には使わない）。CPU 部品はホスト側で索引の範囲を検査するが、Metal は検査する対象そのものを持たない。窓が空にならないことは `derive_pool_dims` が起動前に保証する（空窓構成の拒否）ので、不正な索引は構造上発生しない。この点で CPU 契約との差はなく、所有者へ戻す事項はない
+- **条件 5（§11.1 の (a)〜(d)）**: (a) 各スレッドは `dx[gid]` だけを書く（競合なし）。(b) 添字は `ulong`、`x`・`g` の読みは view 終端（`x_end`・`g_end`。裏のバッファの論理長を超えない値をホストが渡す）を検査してから行う。(c) 早期 return は `gid >= numel_in` のスレッド単位。barrier・simd 演算・atomic は使わない。(d) `numel == 0` では dispatch しない（`grid_size >= 1`）。いずれも `tests/pooling_source_evidence.rs` の文字列証跡で固定した
+- **条件 6**: `pooling.metal`・`encode_*_dispatch`（既存 3 関数）の引数・挙動は変えていない
+
+### 15.4 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatter_add_f32`（`acc = widen(+0)` から始め、`j = oh*W_out + ow` の昇順に、勝者の索引が一致した `src` を soft-f64 で加算し、最後に 1 回 narrow）。
+
+1. forward は同じカーネル・同じ入力なので値は bit 一致する（索引の scratch は出力に影響しない）
+2. backward は、位置 `(h, w)` を含みうる窓の範囲を保守的に求め、`(oh, ow)` の昇順（= `j` の昇順）に回し、各窓で `max_pool2d_f32` と同じ選択式で勝者を再計算し、一致した窓だけ同じ soft-f64 加算を行う。初期値・加算順・丸めは `scatter_add_f32` と同じで、含まない窓を飛ばしても同値（`scatter_add_f32` も一致しない `j` は加算しない）
+3. 寄与が 1 つのときも bit コピーへ近道しない（`+0 + (-0) = +0` を揃えるため）
+
+単体テスト（`max_pool_device_model::tests`。Linux で実行）は、カーネルのホスト逐語モデル `max_pool2d_backward_model` が `max_pool2d_model`（索引）＋`scatter_model`（Add）の合成と bit 一致することを、9 構成（非重なり・重なり・dilation・padding・非対称・stride 省略・1×1 出力・C > 1）× NaN の有無で確かめる。窓範囲の保守的な計算が、位置を含む窓を取りこぼさないことは、小さなパラメータ格子の全数で全窓走査と突き合わせた。これはモデルの検証で、GPU の挙動の検証ではない。実機テストは `crates/backend-metal/tests/max_pool2d_device_real_device.rs`（`#[ignore]`）。**実機では未実行**。bit 不一致が出ても REQ-2 の統一複合判定へ切り替えず、実測結果を所有者へ戻す。
+
+### 15.5 申し送り・検証状況
+
+- backward は窓を走査して勝者を再計算するため、窓が大きい構成では出力 1 要素あたりのコストが増える。性能の最適化は本 PR の対象外
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
+- 検証済み: Linux の単体テスト・証跡テスト・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、bit 一致の実測（#4520 で実施）。**security-auditor の再監査（条件 7）は、本ブランチの作成時点では未実施**。観点は (a) 全範囲の検査が最初の確保・encode より前か、(b) `resources` の漏れ（特に `MetalIndexBuffer`）、(c) SAFETY 文言と MT-6 の引用、(d) 新カーネルの `ulong` 添字と view 終端の検査、(e) 窓範囲の取りこぼしがないか、(f) `unsafe` の数が不変か

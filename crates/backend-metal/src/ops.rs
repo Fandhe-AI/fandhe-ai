@@ -2360,6 +2360,135 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
+    /// [`BackendOps::max_pool2d_forward_device_tracked`] の本体（イシュー #4515・親 #4488。承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-6・§15）。
+    ///
+    /// 全検査は純関数 `max_pool_device_model::plan_max_pool2d_forward_device` が**最初の確保・encode
+    /// より前**に済ませる（A03・A04）。続いて出力を `static_metal_memory()` で確保し、既存の
+    /// `max_pool2d_f32` を `MetalPooling::encode_max_pool2d_resident_tracked` で積む（新しいシェーダー・
+    /// 新規 `unsafe` なし）。索引はトレイト契約により返さず、scratch へ捨てる。
+    ///
+    /// 待たない（`download`／`synchronize` しない）。`token` は `ctx.encode` へ渡す（L3）。空出力
+    /// （`N == 0` 等）は起動せずゼロ確保だけ返す。数値は同じカーネル・同じ入力なので Tape 経路
+    /// （`MetalBackendOps::max_pool2d`）の値と bit 一致する（実機は未検証）。
+    fn max_pool2d_forward_device_impl(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        params: &Pool2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::max_pool_device_model::plan_max_pool2d_forward_device;
+
+        if input.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let in_handle = input
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let in_len = in_handle
+            .buffer
+            .as_ref()
+            .map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = plan_max_pool2d_forward_device(input.shape(), in_len, params)?;
+
+        let mem = static_metal_memory()?;
+        if plan.out_numel == 0 {
+            return mem.alloc_zeroed(&plan.out_shape);
+        }
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "max_pool2d_forward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let in_buf = in_handle.buffer.as_ref().ok_or_else(|| missing("input"))?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let pooling = context_cache::cached_pooling(&ctx).map_err(launch)?;
+        // 確保はすべて最初の encode より前に行う。
+        let out_dev_buf = mem.alloc_zeroed(&plan.out_shape)?;
+        let out_handle = out_dev_buf
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let out_buf = out_handle
+            .buffer
+            .as_ref()
+            .ok_or_else(|| missing("output"))?;
+        pooling
+            .encode_max_pool2d_resident_tracked(&ctx, in_buf, out_buf, &plan.dims, token)
+            .map_err(launch)?;
+        Ok(out_dev_buf)
+    }
+
+    /// [`BackendOps::max_pool2d_backward_device_tracked`] の本体（イシュー #4515。承認記録 §12 の MT-7・
+    /// §15）。新設シェーダー `max_pool2d_backward_f32`（unsafe なし）が、勝者を `input` から再計算して
+    /// 1 スレッド = dX の 1 要素で `g` を加算する。
+    ///
+    /// 検査は純関数 `plan_max_pool2d_backward_device` が最初の確保・encode より前に済ませる。dX は
+    /// 呼び出し元へ escape するので `static_metal_memory()` で確保する。待たない。数値は Tape の
+    /// `Op::MaxPool2d` VJP（`[N*C, H*W]` 上の `scatter` Add）と同じ加算順・初期値・丸めで、bit 一致を
+    /// 目標とする（静的な根拠は `max_pool_device_model`・`shaders/pooling_backward.metal`。実機は未検証）。
+    fn max_pool2d_backward_device_impl(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Pool2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::conv_forward_model::ViewSpec;
+        use crate::max_pool_device_model::plan_max_pool2d_backward_device;
+
+        if input.device() != Device::Metal || g.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let x_handle = input
+            .buffer()
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let g_handle = g
+            .buffer()
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = plan_max_pool2d_backward_device(
+            ViewSpec {
+                shape: input.shape(),
+                offset: input.offset(),
+                buf_len: len_of(x_handle),
+            },
+            ViewSpec {
+                shape: g.shape(),
+                offset: g.offset(),
+                buf_len: len_of(g_handle),
+            },
+            params,
+        )?;
+
+        let mem = static_metal_memory()?;
+        if plan.in_numel == 0 || plan.out_numel == 0 {
+            return mem.alloc_zeroed(&plan.in_shape);
+        }
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "max_pool2d_backward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let x_buf = x_handle.buffer.as_ref().ok_or_else(|| missing("input"))?;
+        let g_buf = g_handle.buffer.as_ref().ok_or_else(|| missing("g"))?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let pooling_bwd = context_cache::cached_pooling_backward(&ctx).map_err(launch)?;
+        let dx_dev_buf = mem.alloc_zeroed(&plan.in_shape)?;
+        let dx_handle = dx_dev_buf
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let dx_buf = dx_handle.buffer.as_ref().ok_or_else(|| missing("dx"))?;
+        pooling_bwd
+            .encode_max_pool2d_backward_resident_tracked(&ctx, x_buf, g_buf, dx_buf, &plan, token)
+            .map_err(launch)?;
+        Ok(dx_dev_buf)
+    }
+
     /// [`BackendOps::gemm_resident_rhs_act`] の ON（`act == Relu`）経路
     /// （イシュー #2113）。[`Self::gemm_resident_rhs`] と同じ検証・同じ
     /// カーネル（`gemm_tiled_bias_act`。epilogue の ReLU は融合せず
@@ -3786,6 +3915,30 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.conv2d_forward_device_impl(input, weight, bias, params, act, token)
+    }
+
+    /// [`BackendOps::max_pool2d_forward_device_tracked`] の Metal オーバーライド（イシュー #4515）。
+    /// 本体は `max_pool2d_forward_device_impl`（待たない encode のみ・`token` 登録）。
+    fn max_pool2d_forward_device_tracked(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        params: &Pool2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.max_pool2d_forward_device_impl(input, params, token)
+    }
+
+    /// [`BackendOps::max_pool2d_backward_device_tracked`] の Metal オーバーライド（イシュー #4515）。
+    /// 本体は `max_pool2d_backward_device_impl`（待たない encode のみ・`token` 登録）。
+    /// `prepare_max_pool2d_device` は既定（`Ok(())`）のまま: Metal は形状配列を持たない。
+    fn max_pool2d_backward_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Pool2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.max_pool2d_backward_device_impl(input, g, params, token)
     }
 
     /// [`BackendOps::gemm_device`] の Metal 実装（イシュー #3250 P4）。upload 済みの

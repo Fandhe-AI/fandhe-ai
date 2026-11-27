@@ -400,6 +400,20 @@ pub(crate) fn cached_pooling(
     get_or_build(cache, on_poison, || crate::pooling::MetalPooling::new(ctx))
 }
 
+/// [`crate::pooling::MetalPoolingBackward`]（常駐チェーンの MaxPool2d backward カーネル）をプロセス内
+/// キャッシュから取得する（イシュー #4515。`cached_pooling` と同型で、`pooling.metal` とは別ライブラリ）。
+/// `ops::MetalBackendOps::max_pool2d_backward_device_impl` の唯一の呼び出し先。
+pub(crate) fn cached_pooling_backward(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::pooling::MetalPoolingBackward>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::pooling::MetalPoolingBackward>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::pooling::MetalPoolingBackward::new(ctx)
+    })
+}
+
 /// `unique` カーネル（`unique.rs::MetalUnique`）のコンパイル済み
 /// パイプラインをプロセス内キャッシュから取得する（イシュー #1734。
 /// `cached_gather_scatter` と同型）。
