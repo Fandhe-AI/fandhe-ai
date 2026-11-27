@@ -257,7 +257,7 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 ### 16.4 scratch の保持（§3 (g)・承認条件 5 (g)）
 
 - `col`・`colᵀ`・`W_gᵀ`・`Cᵀ`・活性化前の出力・staging は、`CudaIm2col` が持つ backend 内ワークスペース（`Mutex<ConvDeviceWorkspace>`。grow-only。`GemmDeviceWorkspace` 相当）に置き、起動を積み終えるまで `Mutex` を保持する。`PooledCudaHandle` や呼び出し元へ返さない一時バッファは使わない。autodiff の型（`train_chain_hold`）は変更していない。
-- grow で旧領域を drop する操作は、`GemmDeviceWorkspace::workspace_slot` と同じ前提（cudarc の `CudaSlice` のストリーム順序の解放）に依る。**同期点の後に限る、という承認条件の文言を、追加の待ちを入れずに満たしているとは言えない**（既存ワークスペースと同じ扱いで、実機での確認は未了）。追加の待ちを要する構成にはしていない（§8 の待ち ≤ 1 は未変更）。要確認として所有者へ残す。
+- grow（作り直し）で外れた旧領域は**直ちに drop せず**、`ConvDeviceWorkspace::retired` へ退避する。退避の直後（途中失敗時も）に `record_event` で `fence` を記録し、次回の起動の冒頭で `fence.is_complete()`（非ブロッキングの問い合わせ）が真のときだけ `retired` を drop する。fence 完了は、旧領域を使う作業がすべて完了した（同期点を越えた）ことを意味するため、承認条件 5 (g)「旧 scratch の drop は同期点の後に限る」を、追加の待ち（§8 の待ち ≤ 1 は未変更）なしで満たす。ストリーム順序の解放だけを根拠にしない（§3 (g)）。`is_complete` はエラー時も偽を返すので保守側に倒れる。この方式の実機での確認は未了（#4509）。
 - CUDA Graph capture 中は `CaptureExclusionRejected` で拒否する（ワークスペースのアドレスを Graph へ焼き込む設計は #4503 以降）。
 
 ### 16.5 `unsafe` の数
@@ -269,3 +269,9 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 - driver 非接触（CI で実行可能）: `ops::tests::conv2d_forward_device_*`（デバイス不一致・未対応 act・形状不一致・poison・旧世代）、`im2col::tests::validate_im2col_launch_*`。
 - 実機（`#[ignore]`。**未実行**）: `crates/backend-cuda/tests/conv2d_forward_device_real_device.rs`（Tape 合成との bit 比較。Pipeline・Classic・offset 非整列・groups・特殊値）、facade の `cuda_conv_chain_forward_matches_tape_bitwise`。判定は bit 一致（NaN のみクラス一致）で、緩めていない。
 - **security-auditor の再監査（承認条件 2）は、この実装を作成した実行環境に監査エージェントへの委譲手段がなく、未実施**。実装 PR のレビュー段階で実施し、結果をこの節の後ろへ追記する。
+
+### 16.7 security-auditor の再監査（承認条件 2）
+
+- **状態: 未実施**。本修正ラウンドの実行環境に security-auditor への委譲手段（サブエージェント起動）がなく、再監査の結果を記録できない。unsafe 件数は不変（168）だが、常駐デバイス入力から unsafe 起動へ至る経路（`launch_conv2d_forward` の入力・重み・bias の view と、scratch の寿命）が増えているため、承認条件 2 の再監査は引き続き必須であり、省略しない。
+- 監査に渡す観点: (1) 入力・重み・bias の長さ・offset 検査（等値検査と `i32` 上限）が最初の起動より前にあること、(2) scratch の grow・退避・fence による drop 順序（§16.4）、(3) staging（§16.3。所有者の確認待ち）、(4) CUDA Graph capture 拒否。
+- **所有者の承認は得ていない**（§15 は CU-1〜CU-9 の移設承認であり、本節の再監査・§16.3 の確認事項への承認ではない）。

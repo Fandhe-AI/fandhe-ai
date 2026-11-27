@@ -5344,7 +5344,7 @@ impl BackendOps for CudaBackendOps {
     }
 
     /// 常駐チェーンの Conv2d forward（イシュー #4502。親 #4487）。本体は
-    /// [`Self::conv2d_forward_device_core`]（検査順・起動列・bit 一致の根拠・同期しない契約）。
+    /// `Self::conv2d_forward_device_core`（検査順・起動列・bit 一致の根拠・同期しない契約）。
     /// `DispatchFailureCell` は使わない（CUDA は共有コマンドバッファのバッチングを持たない）。
     fn conv2d_forward_device_tracked(
         &self,

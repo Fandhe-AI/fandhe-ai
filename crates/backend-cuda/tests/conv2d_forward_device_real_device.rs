@@ -221,8 +221,10 @@ fn run_case(ops: &CudaBackendOps, c: &Case) {
         .reshape(&[groups, c.cout / groups, k_g])
         .unwrap();
     let out_mat = ops.gemm_batched(&w_mat, &col).unwrap();
-    let h_out = out_mat.shape()[2..].iter().product::<usize>();
-    let out_shape = [c.input[0], c.cout, h_out];
+    // out_mat は `[N, G, Cout_g, P]`。空間長 `P` は col の最終軸（`Cout_g` を含む積にしない）。
+    // 要素の並びは `[N, Cout, P]`（= `[N, Cout, Ho, Wo]` を平坦化したもの）で、bias は `[1, Cout, 1]` で加算する。
+    let p_len = col_shape[3];
+    let out_shape = [c.input[0], c.cout, p_len];
     let mut y = out_mat.reshape(&out_shape).unwrap();
     if c.bias {
         let bt = bias_t.reshape(&[1, c.cout, 1]).unwrap();

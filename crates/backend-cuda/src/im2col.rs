@@ -31,7 +31,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaEvent, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use fandhe_ai_tensor_core::{Conv2dParams, UnaryElementwiseOp, conv_out_len, im2col_out_shape};
 
 use crate::context_cache;
@@ -518,10 +518,16 @@ impl CudaIm2col {
 /// `CudaIm2col::conv_ws`）。いずれも offset 0 から使い、必要長を超えるときだけ作り直す
 /// （grow-only）。プール由来の [`crate::pool::PooledCudaHandle`] は drop 時にストリーム順序なしで
 /// プールへ戻るため、ストリームへ積んだだけで同期しない本入口の scratch には使わない
-/// （`gemm.rs::GemmDeviceWorkspace` と同じ判断。監査記録 §3 (g)）。作り直しで旧領域を drop する
-/// 操作は cudarc がストリーム順序で解放する（`GemmDeviceWorkspace::workspace_slot` と同じ前提）。
+/// （`gemm.rs::GemmDeviceWorkspace` と同じ判断。監査記録 §3 (g)）。作り直しで置き換えた旧領域は
+/// 直ちに drop せず `retired` へ退避し、退避の直後に記録した `fence`（イベント）の完了を次回の
+/// 起動の冒頭で確認できた後にだけ drop する（承認条件 5 (g)「旧 scratch の drop は同期点の後」。
+/// 追加の待ちは入れない。イベントの問い合わせは非ブロッキング）。
 #[derive(Default)]
 struct ConvDeviceWorkspace {
+    /// 作り直しで置き換えられた旧領域（`fence` 完了まで保持）。
+    retired: Vec<CudaSlice<f32>>,
+    /// 退避時点までに積んだ全作業の完了を示すイベント。
+    fence: Option<CudaEvent>,
     /// im2col の結果 `[N, G, K_g, P]`。
     col: Option<CudaSlice<f32>>,
     /// bias あり経路: 1 つの `(n, g)` の `colᵀ [P, K_g]`。
@@ -537,13 +543,18 @@ struct ConvDeviceWorkspace {
 }
 
 /// `slot` を `len` 要素以上に保つ（grow-only）。
+/// 作り直しで外れた旧領域は drop せず `retired` へ移す（使用中のカーネルが残りうるため）。
 fn ensure_slot(
     stream: &Arc<CudaStream>,
     slot: &mut Option<CudaSlice<f32>>,
+    retired: &mut Vec<CudaSlice<f32>>,
     len: usize,
 ) -> Result<(), CudaError> {
     if slot.as_ref().is_none_or(|s| s.len() < len) {
-        *slot = Some(stream.alloc_zeros::<f32>(len)?);
+        let fresh = stream.alloc_zeros::<f32>(len)?;
+        if let Some(old) = slot.replace(fresh) {
+            retired.push(old);
+        }
     }
     Ok(())
 }
@@ -712,6 +723,8 @@ impl CudaIm2col {
                 detail: "conv device workspace mutex poisoned".to_string(),
             })?;
         let ConvDeviceWorkspace {
+            retired,
+            fence,
             col,
             col_t,
             w_t,
@@ -719,23 +732,37 @@ impl CudaIm2col {
             out_pre,
             staged,
         } = &mut *guard;
-        ensure_slot(&self.stream, col, numel_col)?;
-        if bias.is_some() {
-            ensure_slot(&self.stream, col_t, k_g * p)?;
-            ensure_slot(&self.stream, w_t, numel_w)?;
-            ensure_slot(&self.stream, c_t, p * cout_g)?;
-        } else if relu {
-            ensure_slot(&self.stream, out_pre, numel_out)?;
+        // 前回までに退避した旧領域は、fence が完了していれば（同期点を越えていれば）ここで drop する。
+        if fence.as_ref().is_some_and(CudaEvent::is_complete) {
+            retired.clear();
+            *fence = None;
         }
+        let retired_before = retired.len();
         // bias なしでは重みを A として直接渡す。ホストが Pipeline を選ぶ形状（`P % 4 == 0 &&
         // K_g % 4 == 0`。ホストの A offset は常に 4 の倍数）で view の offset が 4 要素境界でなければ、
         // 整列スロットへ写して `tiled_f32_kernel_kind` の選択をホスト側と一致させる（コピーは bit 不変。
         // 先例: `gemm.rs::launch_gemm_dw_device` の staging）。それ以外の形状はどちらでも Classic なので
         // コピーしない。
         let stage_weight = bias.is_none() && weight_offset % 4 != 0 && p % 4 == 0 && k_g % 4 == 0;
-        if stage_weight {
-            ensure_slot(&self.stream, staged, numel_w)?;
+        let ensured: Result<(), CudaError> = (|| {
+            ensure_slot(&self.stream, col, retired, numel_col)?;
+            if bias.is_some() {
+                ensure_slot(&self.stream, col_t, retired, k_g * p)?;
+                ensure_slot(&self.stream, w_t, retired, numel_w)?;
+                ensure_slot(&self.stream, c_t, retired, p * cout_g)?;
+            } else if relu {
+                ensure_slot(&self.stream, out_pre, retired, numel_out)?;
+            }
+            if stage_weight {
+                ensure_slot(&self.stream, staged, retired, numel_w)?;
+            }
+            Ok(())
+        })();
+        if retired.len() > retired_before {
+            // 退避した旧領域を使う作業はすべてこの記録より前に積まれている（途中失敗でも記録する）。
+            *fence = Some(self.stream.record_event(None)?);
         }
+        ensured?;
 
         // (1) im2col（CU-1）。
         {
