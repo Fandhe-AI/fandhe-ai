@@ -203,6 +203,7 @@ pub mod tolerance;
 // は `PoolStats` の再エクスポートのみ。`docs/device-memory-pool-design.md` §3.1・
 // §8。`#[doc(hidden)]` により docs.rs・rustdoc から隠し、semver 互換性の対象外で
 // あることを明示する）。
+pub mod grad_reduce_ref;
 #[doc(hidden)]
 pub mod pool_core;
 pub mod rng;

@@ -1583,3 +1583,232 @@ pub(super) fn conv2d_forward_device_core(
     }
     wrap(data.to_vec(), out_shape)
 }
+/// Conv2d backward の共通検査（weight 形状の導出・shape の連鎖）。返す `(w_shape, im2col_shape)` は
+/// `conv2d_out_shape(input, w_shape, params) == g_shape` を満たす。`w_shape` が `None` のときは
+/// `g`・`input`・`params` から `[Cout, Cin/groups, kH, kW]` を導く。
+fn conv2d_backward_shapes(
+    name: &str,
+    input_shape: &[usize],
+    g_shape: &[usize],
+    w_shape: Option<&[usize]>,
+    params: &Conv2dParams,
+) -> Result<(Vec<usize>, Vec<usize>), BackendError> {
+    let im2col_shape =
+        im2col_out_shape(input_shape, params).map_err(BackendError::ShapeMismatch)?;
+    if g_shape.len() != 4 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 4,
+            actual: g_shape.len(),
+        }));
+    }
+    let groups = params.groups();
+    let cout = g_shape[1];
+    if groups == 0 || !cout.is_multiple_of(groups) {
+        return Err(invalid(format!(
+            "{name}: Cout {cout} is not divisible by groups {groups}"
+        )));
+    }
+    let [kh, kw] = params.kernel_size();
+    let w_shape: Vec<usize> = match w_shape {
+        Some(w) => {
+            if w.len() != 4 {
+                return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                    expected: 4,
+                    actual: w.len(),
+                }));
+            }
+            if [w[2], w[3]] != params.kernel_size() {
+                return Err(invalid(format!(
+                    "{name}: weight kernel {:?} != params.kernel_size {:?}",
+                    [w[2], w[3]],
+                    params.kernel_size()
+                )));
+            }
+            w.to_vec()
+        }
+        None => vec![cout, input_shape[1] / groups, kh, kw],
+    };
+    let out_shape =
+        conv2d_out_shape(input_shape, &w_shape, params).map_err(BackendError::ShapeMismatch)?;
+    if out_shape != g_shape {
+        return Err(shape_mismatch(g_shape, &out_shape));
+    }
+    Ok((w_shape, im2col_shape))
+}
+
+/// `data`（形状 `shape`）を `Tensor` へ複製する。
+fn tensor_from(data: &[f32], shape: &[usize]) -> Result<Tensor<f32>, BackendError> {
+    Tensor::new(data.to_vec(), shape).map_err(BackendError::ShapeMismatch)
+}
+
+/// 常駐チェーンの Conv2d backward（dW・db）の本体（イシュー #4381）。Tape の `Op::Conv2d` VJP
+/// （`autodiff::grad::vjp`）と**同じ関数を同じ順で**呼ぶ: `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` →
+/// N 軸の `f64` 縮約（`grad_reduce_ref::reduce_axes_to_target_f64`。Tape の `reduce_batch_axes_f64` と同じ核）。
+/// db は `permute([0,2,3,1])` → `[N·P, Cout]` → `grad_reduce_ref::bias_grad_rows_f64`（Tape の
+/// `reduce_bias_grad_rows` と同じ核）。bit 一致を構造で保つ。
+///
+/// # 境界検査（REQ-8・OWASP A03）
+/// shape・groups・offset の範囲（`checked_add`・重なり）・デバイスとハンドル型はすべて計算より前に、
+/// 計算はすべて書き込みより前に済ませる。`Err` のとき `grad` は変えない。dW・db は上書き（加算しない）。
+pub(super) fn conv2d_backward_weight_device_core(
+    input: DeviceBufferView<'_>,
+    g: DeviceBufferView<'_>,
+    params: &Conv2dParams,
+    grad: &mut DeviceBuffer<f32>,
+    offsets: (usize, Option<usize>),
+) -> Result<(), BackendError> {
+    const NAME: &str = "conv2d_backward_weight_device";
+    let (dw_offset, db_offset) = offsets;
+    for dev in [input.device(), g.device(), grad.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&input)?;
+    check_cpu_handle(&g)?;
+    grad.downcast_handle::<CpuBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    let (w_shape, im2col_shape) =
+        conv2d_backward_shapes(NAME, input.shape(), g.shape(), None, params)?;
+    let w_numel = w_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    let cout = w_shape[0];
+    // grad の範囲（overflow・範囲外・dW と db の重なり）を書き込み前に確かめる。
+    let grad_numel = grad.numel();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+    for (off, len) in [(Some(dw_offset), w_numel), (db_offset, cout)] {
+        let Some(off) = off else { continue };
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| invalid(format!("{NAME}: grad offset + length overflowed usize")))?;
+        if end > grad_numel {
+            return Err(invalid(format!(
+                "{NAME}: grad range [{off}, {end}) exceeds the gradient buffer ({grad_numel})"
+            )));
+        }
+        ranges.push((off, end));
+    }
+    if let [(a0, a1), (b0, b1)] = ranges[..]
+        && a0 < b1
+        && b0 < a1
+    {
+        return Err(invalid(format!(
+            "{NAME}: dW and db ranges overlap in the gradient buffer"
+        )));
+    }
+
+    let groups = im2col_shape[1];
+    let k_g = im2col_shape[2];
+    let p = im2col_shape[3];
+    let n_batch = input.shape()[0];
+    let cout_g = cout / groups;
+    let ops = CpuBackendOps;
+    let x = tensor_from(view_slice(&input)?, input.shape())?;
+    let gt = tensor_from(view_slice(&g)?, g.shape())?;
+    let g4 = gt
+        .contiguous()
+        .reshape(&[n_batch, groups, cout_g, p])
+        .map_err(BackendError::ShapeMismatch)?;
+    let col = ops.im2col(&x, params)?;
+    let col_t = col.transpose(2, 3).map_err(BackendError::ShapeMismatch)?;
+    let dw_full = ops.gemm_batched_fp32_strict(&g4, &col_t)?.contiguous();
+    let dw_data = dw_full
+        .as_slice()
+        .ok_or_else(|| invalid(format!("{NAME}: dW partials are not contiguous")))?;
+    let dw: Vec<f32> = if dw_full.numel() == 0 {
+        vec![0.0; w_numel]
+    } else {
+        fandhe_ai_tensor_core::grad_reduce_ref::reduce_axes_to_target_f64(
+            dw_data,
+            dw_full.shape(),
+            &[groups, cout_g, k_g],
+        )
+        .map_err(BackendError::ShapeMismatch)?
+    };
+    if dw.len() != w_numel {
+        return Err(invalid(format!(
+            "{NAME}: dW length {} != weight numel {w_numel}",
+            dw.len()
+        )));
+    }
+    let db: Option<Vec<f32>> = if db_offset.is_some() {
+        let rows = gt
+            .permute(&[0, 2, 3, 1])
+            .map_err(BackendError::ShapeMismatch)?
+            .contiguous()
+            .reshape(&[n_batch * p, cout])
+            .map_err(BackendError::ShapeMismatch)?;
+        let data = rows
+            .as_slice()
+            .ok_or_else(|| invalid(format!("{NAME}: db rows are not contiguous")))?;
+        Some(
+            fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(data, n_batch * p, cout)
+                .map_err(BackendError::ShapeMismatch)?,
+        )
+    } else {
+        None
+    };
+    // ここから書き込み（以降の失敗は内部矛盾のみ）。
+    grad_range_mut(grad, dw_offset, w_numel)?.copy_from_slice(&dw);
+    if let (Some(off), Some(db)) = (db_offset, db) {
+        grad_range_mut(grad, off, cout)?.copy_from_slice(&db);
+    }
+    Ok(())
+}
+
+/// 常駐チェーンの Conv2d backward（dX）の本体（イシュー #4381）。Tape の `Op::Conv2d` VJP と同じ手順
+/// （`gemm_batched_fp32_strict(w_matᵀ, g4)` → `col2im`）を同じ関数で行う。検査は計算より前に済ませる。
+pub(super) fn conv2d_backward_input_device_core(
+    weight: DeviceBufferView<'_>,
+    g: DeviceBufferView<'_>,
+    input_shape: &[usize],
+    params: &Conv2dParams,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    const NAME: &str = "conv2d_backward_input_device";
+    for dev in [weight.device(), g.device()] {
+        if dev != Device::Cpu {
+            return Err(BackendError::DeviceMismatch);
+        }
+    }
+    check_cpu_handle(&weight)?;
+    check_cpu_handle(&g)?;
+    let (_w_shape, im2col_shape) =
+        conv2d_backward_shapes(NAME, input_shape, g.shape(), Some(weight.shape()), params)?;
+    input_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    let groups = im2col_shape[1];
+    let k_g = im2col_shape[2];
+    let p = im2col_shape[3];
+    let n_batch = input_shape[0];
+    let cout = weight.shape()[0];
+    let cout_g = cout / groups;
+    let ops = CpuBackendOps;
+    let w = tensor_from(view_slice(&weight)?, weight.shape())?;
+    let gt = tensor_from(view_slice(&g)?, g.shape())?;
+    let g4 = gt
+        .contiguous()
+        .reshape(&[n_batch, groups, cout_g, p])
+        .map_err(BackendError::ShapeMismatch)?;
+    let w_mat = w
+        .contiguous()
+        .reshape(&[groups, cout_g, k_g])
+        .map_err(BackendError::ShapeMismatch)?;
+    let w_mat_t = w_mat.transpose(1, 2).map_err(BackendError::ShapeMismatch)?;
+    let d_col = ops.gemm_batched_fp32_strict(&w_mat_t, &g4)?;
+    let d_input = ops.col2im(&d_col, input_shape, params)?.contiguous();
+    if d_input.shape() != input_shape {
+        return Err(shape_mismatch(d_input.shape(), input_shape));
+    }
+    let data = d_input
+        .as_slice()
+        .ok_or_else(|| invalid(format!("{NAME}: result is not contiguous")))?;
+    wrap(data.to_vec(), input_shape.to_vec())
+}

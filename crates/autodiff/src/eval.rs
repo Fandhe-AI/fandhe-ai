@@ -182,10 +182,15 @@ pub(crate) fn reduce_bias_grad_rows(g: &Tensor<f32>) -> Vec<f32> {
     }
     let (m, n) = (shape[0], shape[1]);
     let data = dense_vec(g);
-    // 数値核は `tensor-core` の `attention_grad_ref::bias_grad_rows_f64`（イシュー #4390 で逐語移設。
-    // 常駐チェーンの MultiheadAttention backward 部品〈backend-cpu〉と共有して bit 一致を構造で保つ）。
-    // `m == 1` の直接コピー（符号付きゼロの保持。上記 doc 参照）もその核が行う。
-    fandhe_ai_tensor_core::attention_grad_ref::bias_grad_rows_f64(&data, m, n)
+    // 数値部分は tensor-core の共有核（イシュー #4381 で純移設。`m == 1` の直接コピー分岐を含む）。
+    // 不整合は型付きエラーで返る。rank-2 契約違反と同じ安全側（空 `Vec`）へ倒し panic しない。
+    fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(&data, m, n).unwrap_or_else(|_| {
+        debug_assert!(
+            false,
+            "reduce_bias_grad_rows: g の要素数が shape と不一致（契約違反）"
+        );
+        Vec::new()
+    })
 }
 
 /// shape とデータ長の一致を型で保証する非 panic 構築（TASK-12.1d・
