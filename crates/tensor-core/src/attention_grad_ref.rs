@@ -1,10 +1,10 @@
 //! MultiheadAttention の逆伝播が使うホスト参照核（イシュー #4390 で `autodiff` から純移設）。
 //!
 //! # 役割
-//! `softmax_vjp_rows`（`Op::Softmax` の VJP 本体）と `bias_grad_rows_f64`（bias 勾配の行方向 `f64` 縮約）
-//! の 2 関数を 1 か所に置く。呼び出し元は 2 系統で、同じ核を共有して CPU の bit 一致を構造で保つ
+//! `softmax_vjp_rows`（`Op::Softmax` の VJP 本体）を置く。bias 勾配の行方向縮約は既存の
+//! `grad_reduce_ref::bias_grad_rows_f64` を共有する（重複実装しない）。呼び出し元は 2 系統で、同じ核を共有して CPU の bit 一致を構造で保つ
 //! （新しい縮約の核を別に書かない。`row_norm_ref` と同じ方針）:
-//! - `fandhe_ai_autodiff`: `grad::softmax_vjp_along`・`eval::reduce_bias_grad_rows`（Tape の逆伝播。
+//! - `fandhe_ai_autodiff`: `grad::softmax_vjp_along`（Tape の逆伝播。
 //!   テンソルのホスト実体化と形状検査はそちらに残り、数値部分だけをここへ委譲する）
 //! - `fandhe_ai_backend_cpu`: 常駐チェーンの MultiheadAttention backward 部品
 //!   （`BackendOps::multihead_attention_backward_device_tracked`）
@@ -25,9 +25,20 @@ pub fn softmax_vjp_rows(y: &[f32], g: &[f32], shape: &[usize], axis: usize) -> V
     if shape.contains(&0) || axis >= shape.len() {
         return Vec::new();
     }
-    let outer: usize = shape[..axis].iter().product();
+    // 外部入力の shape は積が overflow しうるため checked_mul で畳み、overflow は空で拒否する。
+    let Some(outer) = shape[..axis]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+    else {
+        return Vec::new();
+    };
     let axis_len = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
+    let Some(inner) = shape[axis + 1..]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+    else {
+        return Vec::new();
+    };
     let expected = outer
         .checked_mul(axis_len)
         .and_then(|v| v.checked_mul(inner));
@@ -53,27 +64,6 @@ pub fn softmax_vjp_rows(y: &[f32], g: &[f32], shape: &[usize], axis: usize) -> V
     out
 }
 
-/// bias 勾配の行方向縮約: 行優先 `[m, n]` の `data` を行 `0..m` で `f64` 逐次和し、列ごとに 1 回だけ
-/// `f32` へ丸めて返す（`eval::reduce_bias_grad_rows` の数値核。`Op::Add` の bias パターンの VJP が使う）。
-///
-/// `m == 1` は縮約せず直接コピーして `-0.0` 等の符号付きゼロを保つ（`0.0 + (-0.0) == +0.0` になるのを
-/// 避ける）。`data.len() != m * n` のときは panic せず空を返す。
-pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Vec<f32> {
-    if m.checked_mul(n) != Some(data.len()) {
-        return Vec::new();
-    }
-    if m == 1 {
-        return data[0..n].to_vec();
-    }
-    let mut acc = vec![0f64; n];
-    for row in 0..m {
-        for (col, a) in acc.iter_mut().enumerate() {
-            *a += f64::from(data[row * n + col]);
-        }
-    }
-    acc.into_iter().map(|v| v as f32).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,15 +80,8 @@ mod tests {
         assert!(softmax_vjp_rows(&[], &[], &[0, 3], 1).is_empty());
         assert!(softmax_vjp_rows(&[1.0], &[1.0], &[1], 5).is_empty());
         assert!(softmax_vjp_rows(&[1.0, 2.0], &[1.0], &[2], 0).is_empty());
-    }
-
-    #[test]
-    fn bias_grad_rows_keeps_signed_zero_for_single_row_and_sums_in_f64() {
-        let one = bias_grad_rows_f64(&[-0.0, 1.0], 1, 2);
-        assert_eq!(one[0].to_bits(), (-0.0f32).to_bits());
-        // 相殺列: f32 逐次和なら 0 になる並びでも f64 では 1 が残る。
-        let col = bias_grad_rows_f64(&[1e8, 1.0, -1e8], 3, 1);
-        assert_eq!(col, vec![1.0]);
-        assert!(bias_grad_rows_f64(&[1.0], 2, 2).is_empty());
+        // outer・inner の積が overflow しても panic せず拒否する。
+        assert!(softmax_vjp_rows(&[], &[], &[usize::MAX, 2, 1], 2).is_empty());
+        assert!(softmax_vjp_rows(&[], &[], &[1, 2, usize::MAX, 2], 1).is_empty());
     }
 }

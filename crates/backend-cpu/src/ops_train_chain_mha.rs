@@ -23,7 +23,7 @@
 //! `gemm_fp32_strict`（`dA = g·Bᵀ`・`dB = Aᵀ·g`）、rank 4 の matmul は `gemm_batched_fp32_strict`
 //! （末尾 2 軸の転置 view。broadcast なしのバッチ軸縮約は恒等）、softmax は `tensor-core` の
 //! `attention_grad_ref::softmax_vjp_rows`（Tape の `softmax_vjp_along` と同じ核）、bias 勾配は
-//! `attention_grad_ref::bias_grad_rows_f64`（`Op::Add` の bias パターンと同じ核）、scale の `mul` は
+//! `grad_reduce_ref::bias_grad_rows_f64`（`Op::Add` の bias パターンと同じ核）、scale の `mul` は
 //! `ops.mul`。`dx` は Tape が x の 3 本の reshape ノードを生成の逆順（v → k → q）に累積する順
 //! `((dv + dk) + dq)` で加える。
 //!
@@ -33,9 +33,10 @@
 //! 範囲・重なりも書き込み前に検査し、8 本の勾配は全部計算し終えてからまとめて書く（all-or-nothing）。
 //! 新しい `unsafe` はない。
 
-use fandhe_ai_tensor_core::attention_grad_ref::{bias_grad_rows_f64, softmax_vjp_rows};
+use fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows;
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
+use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64;
 use fandhe_ai_tensor_core::{
     BackendOps, MhaBackwardGradOffsets, MhaForwardDeviceParams, ShapeError, Tensor,
 };
@@ -332,7 +333,7 @@ fn project_backward(
 ) -> Result<ProjGrads, BackendError> {
     let g_y = reshape_vjp(d_y, &[bl, e])?;
     let db = if has_bias {
-        Some(bias_grad_rows_f64(&dense(&g_y)?, bl, e))
+        Some(bias_grad_rows_f64(&dense(&g_y)?, bl, e).map_err(BackendError::ShapeMismatch)?)
     } else {
         None
     };
