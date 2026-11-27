@@ -4663,6 +4663,106 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐学習チェーンの LayerNorm forward（イシュー #4387。`autodiff::DeviceParamStore` の
+    /// ノード列内部入口 `train_step_device_chain_nodes_with_loss` が LayerNorm ノードで呼ぶ）。
+    ///
+    /// # 契約
+    /// - `src` は行優先 rank 2 の `[rows, hidden]`。統計は行方向。意味論は [`Self::layer_norm`] と同じ
+    ///   （biased 分散・f64 統計・`x̂` を確定する直前の 1 回だけ `f32` へ丸める）。
+    /// - `weight`／`bias` は `Some` なら shape `[hidden]`。`eps` は有限かつ 0 以上（不正は
+    ///   `InvalidArgument`）。戻り値は `src` と同 shape の新規バッファ。
+    /// - 検査はすべて書き込みより前に行い、`Err` のとき出力は作らない。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU だけが実装する
+    /// （CUDA・Metal・ROCm はデバイス入出力の起動経路に `unsafe` が要るため本イシューでは未実装。
+    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    fn layer_norm_forward_device_tracked(
+        &self,
+        _src: DeviceBufferView<'_>,
+        _weight: Option<DeviceBufferView<'_>>,
+        _bias: Option<DeviceBufferView<'_>>,
+        _eps: f32,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "layer_norm_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::layer_norm_forward_device_tracked`] を既存の出力 `out`（`src` と同 shape）へ書き込む版
+    /// （`out` の既存内容は読まず全要素を上書きする。`_into_tracked` 系と同契約）。既定は `Unsupported`
+    /// （呼び出し元は「確保版の `_tracked` を使う」合図として消費する）。
+    fn layer_norm_forward_device_into_tracked(
+        &self,
+        _src: DeviceBufferView<'_>,
+        _weight: Option<DeviceBufferView<'_>>,
+        _bias: Option<DeviceBufferView<'_>>,
+        _eps: f32,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "layer_norm_forward_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐学習チェーンの LayerNorm backward（イシュー #4387）。戻り値は `dx`（`[rows, hidden]`・行優先）。
+    ///
+    /// # 契約
+    /// - `x` は論理形 `[rows, hidden]` と一致する行優先。`g` は格納形 rank 2 で、`g_layout` が
+    ///   `Transposed` なら格納行列の転置を論理形 `[rows, hidden]` として読む（上流 Linear の d_input は
+    ///   転置格納 `[hidden, rows]` のため）。`weight` は forward に渡した値と同一。
+    /// - `dγ`・`dβ` は `grad[dw_offset..+hidden]`・`grad[db_offset..+hidden]` へ**上書き**する（加算しない）。
+    ///   `weight.is_none()` なら `dw_offset` は `None`、`dβ` を要らない（bias なし）なら `db_offset` は
+    ///   `None` を要求する。不一致・範囲外・`checked_add` の overflow は `InvalidArgument`。
+    /// - 数値方式は `.claude/rules/coding-rust.md` の長軸縮約契約に従う（dγ は要素積を `f32` で確定して
+    ///   から `f64` へ昇格して蓄積、dβ は要素を直接 `f64` へ昇格、行内の `sum(dx̂)`・`dot(dx̂, x̂)` は
+    ///   butterfly 順の `f64`、最終書き出しは 1 回だけ `f32` へ丸める）。
+    /// - 検査はすべて書き込みより前に行い、`Err` のとき `grad` も出力も書かない。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（A08）。
+    #[allow(clippy::too_many_arguments)] // 入力 4 ＋ grad の offset 2 組＋ token。部品の契約を 1 か所に保つ。
+    fn layer_norm_backward_device_tracked(
+        &self,
+        _x: DeviceBufferView<'_>,
+        _weight: Option<DeviceBufferView<'_>>,
+        _g: DeviceBufferView<'_>,
+        _g_layout: DeviceMatrixLayout,
+        _eps: f32,
+        _grad: &mut DeviceBuffer<f32>,
+        _dw_offset: Option<usize>,
+        _db_offset: Option<usize>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "layer_norm_backward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::layer_norm_backward_device_tracked`] の `dx` を既存の出力 `out_dx`
+    /// （論理形 `[rows, hidden]`・行優先）へ書き込む版。契約・既定動作は
+    /// [`Self::layer_norm_forward_device_into_tracked`] と同じ。
+    #[allow(clippy::too_many_arguments)] // 確保版と同じ引数に出力先を足した版。
+    fn layer_norm_backward_device_into_tracked(
+        &self,
+        _x: DeviceBufferView<'_>,
+        _weight: Option<DeviceBufferView<'_>>,
+        _g: DeviceBufferView<'_>,
+        _g_layout: DeviceMatrixLayout,
+        _eps: f32,
+        _grad: &mut DeviceBuffer<f32>,
+        _dw_offset: Option<usize>,
+        _db_offset: Option<usize>,
+        _out_dx: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "layer_norm_backward_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 平均二乗誤差の forward をデバイス入出力で行う（イシュー #3219・設計
     /// `docs/train-step-resident-parts-design.md` §3）。意味論は
     /// [`Self::mse_loss`] と同じで、`pred`・`target` はデバイス常駐の
@@ -7307,6 +7407,39 @@ mod tests {
             other => panic!("expected both to return the same Unsupported error: {other:?}"),
         }
         // デフォルト委譲は token に一切触れない。
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #4387: LayerNorm の常駐部品 4 フックの既定は `Unsupported`（token 不触）。
+    #[test]
+    fn layer_norm_chain_parts_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let mut out = empty_device_buffer(Device::Cpu);
+        let mut grad = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        let l = DeviceMatrixLayout::RowMajor;
+        assert!(matches!(
+            ops.layer_norm_forward_device_tracked(v, None, None, 1e-5, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.layer_norm_forward_device_into_tracked(v, None, None, 1e-5, &mut out, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.layer_norm_backward_device_tracked(
+                v, None, v, l, 1e-5, &mut grad, None, None, &token
+            ),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.layer_norm_backward_device_into_tracked(
+                v, None, v, l, 1e-5, &mut grad, None, None, &mut out, &token
+            ),
+            Err(BackendError::Unsupported(_))
+        ));
         assert!(!token.is_set());
     }
 

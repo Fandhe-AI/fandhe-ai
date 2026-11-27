@@ -954,7 +954,7 @@ pub(crate) fn layer_norm_cgrads<'c>(
         rows,
         hidden,
         &dy,
-    );
+    )?;
 
     // 構造: 安定な中心化（x_ref を先に引き、補正パスを 1 回加える）。
     let x_m = get(mirror, targets.input)?;

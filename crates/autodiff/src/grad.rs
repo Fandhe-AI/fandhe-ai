@@ -1952,7 +1952,7 @@ pub(crate) fn vjp(
                         rows,
                         hidden,
                         &dy_slice,
-                    )
+                    )?
                 }
                 Err(other) => return Err(AutodiffError::Backend(other)),
             };
@@ -6251,92 +6251,9 @@ pub(crate) fn rmsnorm_vjp_rows(
     (dx, dw)
 }
 
-/// `Op::LayerNorm` の VJP 本体（イシュー #1596）:
-/// `x̂ = (x−μ)·r`・`dx̂ = dy·w`・`dx = r·(dx̂ − mean(dx̂) − x̂·mean(dx̂·x̂))`・
-/// `dw = Σ_rows dy·x̂`・`db = Σ_rows dy`。[`rmsnorm_vjp_rows`] と同じ
-/// f64 縮約方針（行内 `mean(dx̂)`／`mean(dx̂·x̂)` は要素を `f32` で確定
-/// してから `f64` 蓄積・`dw`／`db` の行方向蓄積も同型）。`has_bias` は
-/// forward で `bias` が `Some` だったか（`weight` の有無とは独立）を
-/// 表し、`db` を計算するかどうかを決める。
-pub(crate) fn layer_norm_vjp_rows(
-    x: &[f32],
-    w: Option<&[f32]>,
-    has_bias: bool,
-    eps: f32,
-    rows: usize,
-    hidden: usize,
-    dy: &[f32],
-) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
-    let mut dx = vec![0.0f32; x.len()];
-    let mut dw_acc: Option<Vec<f64>> = w.map(|_| vec![0.0f64; hidden]);
-    let mut db_acc: Option<Vec<f64>> = if has_bias {
-        Some(vec![0.0f64; hidden])
-    } else {
-        None
-    };
-    if rows == 0 || hidden == 0 {
-        let dw = dw_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-        let db = db_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-        return (dx, dw, db);
-    }
-    let n = hidden as f64;
-    for r in 0..rows {
-        let row = &x[r * hidden..(r + 1) * hidden];
-        let dy_row = &dy[r * hidden..(r + 1) * hidden];
-        let (mean, rstd) = eval::row_ln_stats(row, eps, hidden);
-        // `mean`／`rstd` を `f64` のまま偏差計算に使い、`x̂` を確定する
-        // 直前の 1 回だけ `f32` へ downcast する（forward `eval::
-        // layer_norm_rows` と同じ理由。codex-review 指摘: `mean` の
-        // 早期丸めは forward・backward 双方の `x̂` を歪める）。
-        let xhat_at = |i: usize| -> f32 { ((row[i] as f64 - mean) * rstd) as f32 };
-        let dxhat_at = |i: usize| -> f32 {
-            match w {
-                Some(w) => dy_row[i] * w[i],
-                None => dy_row[i],
-            }
-        };
-        // イシュー #1950・PR #1995 codex-review P1 是正: `sum_dxhat`／
-        // `dot`（ともに符号付き項の行内総和）は CUDA
-        // `kernels_norm_backward.rs::layer_norm_bwd_dx_f32` の
-        // レーンストライド＋butterfly 縮約と同一順序（`eval::
-        // warp_reduce_f64`）で計算する（`mean`／`rstd`〈上の
-        // `row_ln_stats` 呼び出し〉と同じ理由。`eval::warp_reduce_f64`
-        // doc comment 参照）。
-        let sum_dxhat = eval::warp_reduce_f64(hidden, |i, acc| acc + dxhat_at(i) as f64);
-        let dot_acc = eval::warp_reduce_f64(hidden, |i, acc| {
-            let xhat = xhat_at(i);
-            let dxhat = dxhat_at(i);
-            let term = dxhat * xhat;
-            acc + term as f64
-        });
-        // `mean` と同じ理由（`row_ln_stats` doc 参照）で、事前丸めした
-        // 逆数との積ではなく `hidden` による直接除算で求める。
-        let mean_dxhat = sum_dxhat / n;
-        let mean_dot = dot_acc / n;
-        let dx_row = &mut dx[r * hidden..(r + 1) * hidden];
-        for (i, dxv) in dx_row.iter_mut().enumerate() {
-            let xhat = xhat_at(i);
-            let dxhat = dxhat_at(i);
-            let d = rstd * (dxhat as f64 - mean_dxhat - (xhat as f64) * mean_dot);
-            *dxv = d as f32;
-        }
-        if let Some(dw_acc) = dw_acc.as_mut() {
-            for (i, &dyv) in dy_row.iter().enumerate() {
-                let xhat = xhat_at(i);
-                let term = dyv * xhat;
-                dw_acc[i] += term as f64;
-            }
-        }
-        if let Some(db_acc) = db_acc.as_mut() {
-            for (acc, &dyv) in db_acc.iter_mut().zip(dy_row.iter()) {
-                *acc += dyv as f64;
-            }
-        }
-    }
-    let dw = dw_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-    let db = db_acc.map(|v| v.into_iter().map(|a| a as f32).collect());
-    (dx, dw, db)
-}
+// `layer_norm_vjp_rows` の本体は `fandhe_ai_tensor_core::row_norm_ref` へ移設した（イシュー #4387。
+// 常駐チェーンの CPU backward 部品と核を共有する。本体は逐語同一・呼び出し元は不変）。
+pub(crate) use fandhe_ai_tensor_core::row_norm_ref::layer_norm_vjp_rows;
 
 /// `Op::BatchNorm` の VJP 本体（イシュー #1732・親 #1608）:
 /// [`layer_norm_vjp_rows`] のチャネル方向版。`x̂ = (x−μ_c)·r_c`・
@@ -13155,7 +13072,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
 
         let x_slice = dense_vec(&x);
         let s_slice = dense_vec(&s);
-        let (da, dw, db) = layer_norm_vjp_rows(&x_slice, None, false, eps, rows, hidden, &s_slice);
+        let (da, dw, db) =
+            layer_norm_vjp_rows(&x_slice, None, false, eps, rows, hidden, &s_slice).unwrap();
         assert!(dw.is_none());
         assert!(db.is_none());
         let da = build_tensor(da, &[2, 3]);
@@ -13179,7 +13097,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
         let w_slice = dense_vec(&w);
         let s_slice = dense_vec(&s);
         let (da, dw, db) =
-            layer_norm_vjp_rows(&x_slice, Some(&w_slice), true, eps, rows, hidden, &s_slice);
+            layer_norm_vjp_rows(&x_slice, Some(&w_slice), true, eps, rows, hidden, &s_slice)
+                .unwrap();
         let da = build_tensor(da, &[2, 3]);
         let dw = build_tensor(dw.expect("weight present"), &[3]);
         let db = build_tensor(db.expect("bias present"), &[3]);
@@ -13237,7 +13156,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
         dy[1] = 1.0;
         dy[2] = -1e20;
 
-        let (dx, dw, db) = layer_norm_vjp_rows(&x, None, false, eps, 1, hidden, &dy);
+        let (dx, dw, db) = layer_norm_vjp_rows(&x, None, false, eps, 1, hidden, &dy).unwrap();
         assert!(dw.is_none());
         assert!(db.is_none());
 
@@ -13588,7 +13507,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
         let expected = {
             let x_slice = dense_vec(&x);
             let dy_slice = dense_vec(&g);
-            let (dx, _dw, _db) = layer_norm_vjp_rows(&x_slice, None, false, eps, 1, 4, &dy_slice);
+            let (dx, _dw, _db) =
+                layer_norm_vjp_rows(&x_slice, None, false, eps, 1, 4, &dy_slice).unwrap();
             dx
         };
         assert_eq!(dense_vec(&grads[0].1), expected);

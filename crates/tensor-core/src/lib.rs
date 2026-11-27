@@ -205,6 +205,7 @@ pub mod tolerance;
 #[doc(hidden)]
 pub mod pool_core;
 pub mod rng;
+pub mod row_norm_ref;
 mod tensor;
 mod tensor_fmt;
 pub mod typed;

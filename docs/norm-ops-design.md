@@ -510,3 +510,9 @@ Tier 1 として列挙済みのため §5 の範囲拡張手続きは不要（�
 **LocalResponseNorm・weight_norm・spectral_norm はイシュー #2646 で内部実装済み**
 （`docs/autodiff-lrn-weight-reparam-decision.md`。共有ホストカーネル＋専用 `Op`・内部クレート限定・facade 公開は承認待ち
 〈承認依頼 #2677〉。層化・parametrization 結線は #2679）。
+
+## 12. 常駐学習チェーンからの利用（#4387）
+
+- **核の移設**: `eval::row_ln_stats`・`eval::warp_reduce_f64`・`grad::layer_norm_vjp_rows`（本記録 §4・縮約精度契約の対象）の本体を、逐語のまま `tensor-core::row_norm_ref` へ移した。`autodiff` 側は `pub(crate) use` で従来の名前を残し、呼び出し元（`grad.rs`・`eval.rs`・`create_graph_norm.rs`）とテストは変えていない。数値は不変（既存の LayerNorm・butterfly 順のテストが通ることで確認）。
+- **目的**: 常駐学習チェーンの CPU 部品（`BackendOps::layer_norm_forward_device_*`・`layer_norm_backward_device_*`。`backend-cpu::ops_train_chain_parts`）が、Tape の LayerNorm 逆伝播と**同じ核**を呼べるようにするため（`backend-cpu` は `autodiff` に依存できない）。`CpuBackendOps` は `layer_norm_backward` を上書きせず Tape はこの核へフォールバックするので、核の共有で dx・dγ・dβ の bit 一致を構造的に保つ。
+- **範囲**: CPU だけ。CUDA・Metal の常駐部品（デバイス入出力で既存カーネルを起動する経路）は新しい `unsafe` を伴うため未実装・未実測（`docs/compat-gpu-fit-entry-decision.md` §14・§17 の #4387）。

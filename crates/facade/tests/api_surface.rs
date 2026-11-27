@@ -53318,16 +53318,21 @@ fn rocm_device_usage_doctests_are_present_and_compiled() {
 /// 限る（それ以外の構文は対象外で、未検出であることまでは保証しない）。
 #[test]
 fn workspace_keeps_resident_train_chain_entry_internal() {
-    const NAMES: [&str; 3] = [
+    // イシュー #4387: ノード列（LayerNorm を含む）版の内部入口 `train_step_device_chain_nodes_with_loss` と
+    // ノード型 `ResidentChainNode` も同じ扱い（宣言は train_chain.rs に 1 件・facade は再公開しない）。
+    const NAMES: [&str; 4] = [
         "train_step_device_chain_with_loss",
+        "train_step_device_chain_nodes_with_loss",
         "upload_class_targets",
         "validate_train_step_device_chain_with_loss",
     ];
-    const MENTIONS: [&str; 5] = [
+    const MENTIONS: [&str; 7] = [
         "resident_train_chain",
         "train_step_device_chain_with_loss",
+        "train_step_device_chain_nodes_with_loss",
         "upload_class_targets",
         "ResidentChainLoss",
+        "ResidentChainNode",
         "validate_train_step_device_chain_with_loss",
     ];
     let crates_dir = workspace_crates_dir();
@@ -53407,6 +53412,13 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
     );
     assert!(!hits("pub(crate) use a::{b, train_step_device_chain_with_loss};").is_empty());
     assert!(!hits("pub use a::resident_train_chain::*;").is_empty());
+    // #4387: ノード列版の入口名・ノード型の再公開も検出する。
+    assert!(
+        !hits("pub use a::resident_train_chain::train_step_device_chain_nodes_with_loss;")
+            .is_empty()
+    );
+    assert!(!hits("pub use a::{ResidentChainNode, Other};").is_empty());
+    assert!(hits("fn f() { train_step_device_chain_nodes_with_loss(); }").is_empty());
     // 親モジュール経由のうち、検出対象と定めた構文（`reexports_autodiff_optim_parent` の契約）だけを
     // 検出する。`nn::optim` は別モジュールで対象外。
     let parent = |src: &str| reexports_autodiff_optim_parent(&tokenize_including_punctuation(src));

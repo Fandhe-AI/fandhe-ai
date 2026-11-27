@@ -52,6 +52,22 @@
 //!   更新は SGD（`step()` と同じ前提条件を通す）、または内部入口 `train_chain_optim` 経由の
 //!   Adam／AdamW（`step_adam_impl` と同じ検証・状態種別ガードを共有。イシュー #4368。Adam 系は
 //!   capture を試さず、`Unsupported`・capture 衝突は poison しない）
+//! - **LayerNorm ノード（イシュー #4387）**: 内部入口 `optim::resident_train_chain::
+//!   train_step_device_chain_nodes_with_loss`（ノード列 [`ResidentChainNode`]）だけが `Linear` に加えて
+//!   LayerNorm（最終軸・γ／β は独立に省略可）を積める。`ChainStep`（公開メソッドの引数型）は変えず、
+//!   既存入口は Linear だけのノード列へ写して同じ本体を通る（部品を呼ぶ順・確保・capture の可否は不変）。
+//!   更新は SGD 固定（Adam 系のノード版入口は facade の結線と一緒に後続で足す）。
+//!   - 位置: 先頭・中間・末尾のいずれにも置け、連続してもよい。**直後が LayerNorm の Linear は活性化なし
+//!     （`None`）を許す**（LayerNorm の backward が行優先の dx を返すため dW が転置格納を受けない）。
+//!     直後に活性化は置けない（ReLU 等の単体 forward フックが無い）。位置述語は純粋関数
+//!     `check_node_activation` に 1 か所で持つ（Linear だけの列では従来の述語と判定が一致）
+//!   - 部品: `layer_norm_forward_device_*`・`layer_norm_backward_device_*`（`PART_LN`・`PART_LN_BWD`）。
+//!     backward は dγ・dβ を勾配連結バッファの offset へ**上書き**し、行優先の dx を返す。最初の勾配書き込み
+//!     より前（末尾 LayerNorm の backward・forward）の `Unsupported` は書き込み前のまま返り poison しない。
+//!     書き込み後の LayerNorm backward の `Unsupported` は入口を問わず `KernelLaunchFailed` へ変換する
+//!   - **対応バックエンドは CPU だけ**（CUDA・Metal・ROCm は既定の `Unsupported`。デバイス入出力の起動経路に
+//!     新しい `unsafe` が要るため、決定記録 §14 に従い本イシューでは実装しない）。Graph capture は試さない
+//!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
 //! - `steps` が store の全パラメータをちょうど 1 回ずつ覆うこと（勾配バッファの
 //!   取りこぼし・weight tying を拒否する）
 //! - バッチが空（`m == 0`）・最終層の出力幅 0（`n == 0`）は `Unsupported`
@@ -81,8 +97,9 @@
 //! トークンを再検査し、セット済みなら poison して `StorePoisoned` を返す。
 //!
 //! # 確保について（イシュー #3252）
-//! 勾配連結バッファ・loss スカラー・層出力・dPred・層ごとの d_input と mask 後勾配は store が
-//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各層の出力幅)`。変わったら作り直す）。
+//! 勾配連結バッファ・loss スカラー・層出力・dPred・層ごとの d_input と mask 後勾配・LayerNorm の dx は store が
+//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各ノードの出力幅, 各ノードの種別)`。変わったら作り直す。
+//! 種別列は Linear だけのチェーンでは全て 0 で、従来の鍵と同値）。
 //! 層ごとの活性化列（ReLU／Sigmoid／Tanh）は鍵に含めない（#4371）。列だけが変わった step は、形状が
 //! 合う共通バッファを引き継ぎ、前活性値は層ごとのスロットで再利用する（使わない層のスロットは解放せず
 //! 残す。CUDA managed 配置の drop はイベント完了待ちを伴うため、encode-only の契約を保つ）。
@@ -135,7 +152,7 @@ use crate::tape::Tape;
 use crate::var::Reduction;
 
 use super::train_chain_optim::ResidentChainOptimizer;
-use super::{ChainStep, DeviceParamStore};
+use super::{ChainStep, DeviceParamStore, ResidentLeaf};
 
 /// 別スレッドの Graph capture と衝突した step を待って再試行する際の待ち上限（全体）。
 /// `predict_device_chain` の `PREDICT_CAPTURE_WAIT_TIMEOUT` と同じ値（イシュー #3205・#3260）。
@@ -145,12 +162,78 @@ const TRAIN_CAPTURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 #[cfg(test)]
 const TRAIN_CAPTURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// 検証済みの 1 層分の計画。
+/// 検証済みの Linear（＋直後の活性化）1 層分の計画。
 #[derive(Debug, Clone, Copy)]
-struct ChainLayer {
+struct LinearLayer {
     w_slot: usize,
     b_slot: Option<usize>,
     act: Activation,
+}
+
+/// 検証済みの LayerNorm 1 層分の計画（イシュー #4387）。`hidden` は最終軸の幅（直前ノードの出力幅）。
+/// affine（`weight`＝γ・`bias`＝β）は独立に省略できる（facade の `add_layer_norm` は両方持つが、
+/// ノード型の契約としては両方 `None` も通す）。
+#[derive(Debug, Clone, Copy)]
+struct LnLayer {
+    w_slot: Option<usize>,
+    b_slot: Option<usize>,
+    eps: f32,
+    hidden: usize,
+}
+
+/// 検証済みの 1 ノード分の計画。Linear は従来どおり、LayerNorm（#4387）は別種のノード。
+#[derive(Debug, Clone, Copy)]
+enum ChainLayer {
+    Linear(LinearLayer),
+    LayerNorm(LnLayer),
+}
+
+impl ChainLayer {
+    /// Linear の活性化（LayerNorm は活性化を持たないので `None`）。
+    fn act(&self) -> Activation {
+        match self {
+            ChainLayer::Linear(l) => l.act,
+            ChainLayer::LayerNorm(_) => Activation::None,
+        }
+    }
+
+    fn linear_plan(&self) -> Option<&LinearLayer> {
+        match self {
+            ChainLayer::Linear(l) => Some(l),
+            ChainLayer::LayerNorm(_) => None,
+        }
+    }
+}
+
+/// 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss` が受ける 1 ノード
+/// （イシュー #4387）。`ChainStep`（`(weight, bias, act)` のタプル。`DeviceParamStore` の公開メソッドの
+/// 引数型で、形を変えると SemVer 破壊になる）はそのままにし、層の種別を持つ列はこの型で別に表す。
+/// `Activation` に LayerNorm を相乗りさせない（活性化は Linear ノードが持つ）。facade は再エクスポート
+/// しない（`ResidentChainLoss` と同じ内部入口の一員）。
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum ResidentChainNode<'a, 't> {
+    /// `y = act(x · W + b)`。`ChainStep` と同じ意味。
+    Linear {
+        weight: &'a ResidentLeaf<'t>,
+        bias: Option<&'a ResidentLeaf<'t>>,
+        act: Activation,
+    },
+    /// 最終軸の LayerNorm（`weight`＝γ・`bias`＝β は shape `[hidden]`。`eps` は有限かつ 0 以上）。
+    /// 直後に活性化は置けない（ReLU 等の単体 forward フックが無い）。
+    LayerNorm {
+        weight: Option<&'a ResidentLeaf<'t>>,
+        bias: Option<&'a ResidentLeaf<'t>>,
+        eps: f32,
+    },
+}
+
+/// `ChainStep` 列を Linear だけのノード列へ写す（既存入口の薄い変換。数値・確保・検査は変えない）。
+fn steps_as_nodes<'a, 't>(steps: &[ChainStep<'a, 't>]) -> Vec<ResidentChainNode<'a, 't>> {
+    steps
+        .iter()
+        .map(|&(weight, bias, act)| ResidentChainNode::Linear { weight, bias, act })
+        .collect()
 }
 
 /// encode 中の失敗。`written` は勾配バッファへ 1 回以上書いたか。
@@ -174,7 +257,10 @@ const PART_TANH_BWD: usize = 10;
 /// GELU（誤差関数版。イシュー #4372）。Sigmoid／Tanh と同じく種別ごと・方向ごとに分ける。
 const PART_GELU: usize = 11;
 const PART_GELU_BWD: usize = 12;
-const N_PARTS: usize = 13;
+/// LayerNorm 部品（イシュー #4387）。forward・backward は別部品として能力をラッチする。
+const PART_LN: usize = 13;
+const PART_LN_BWD: usize = 14;
+const N_PARTS: usize = 15;
 
 /// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4372・#4373）。中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと。
 fn chain_act_supported(act: Activation) -> bool {
@@ -246,6 +332,42 @@ pub fn check_chain_static_layout(
         check_chain_layer_activation(i, *act, i == last, allow_final_activation)?;
     }
     check_chain_output_width(layers.last().map_or(0, |(_, n)| *n))
+}
+
+/// ノード列版の Linear 活性化の位置規則（データ・バッファに触れない純粋関数。イシュー #4387）。
+/// [`check_chain_layer_activation`] を一般化したもので、**直後が LayerNorm の Linear は `None` を許す**
+/// （LayerNorm の backward は行優先の dx を返すため、Linear の dW が転置格納の勾配を受けず、Metal の
+/// dW が `Unsupported` になる問題が起きない）。それ以外は従来の規則をそのまま呼ぶので、Linear だけの列
+/// （`next_is_layer_norm` が常に `false`）では [`check_chain_layer_activation`] と判定が一致する
+/// （テストで固定）。`is_last` は「ノード列の最後」を指す。
+fn check_node_activation(
+    index: usize,
+    act: Activation,
+    is_last: bool,
+    next_is_layer_norm: bool,
+    allow_final_activation: bool,
+) -> Result<(), BackendError> {
+    if next_is_layer_norm && act == Activation::None {
+        return Ok(());
+    }
+    check_chain_layer_activation(index, act, is_last, allow_final_activation)
+}
+
+/// 各ノードの種別コード（[`ChainKey`] の第 3 要素）。バッファ再利用の添字・個数を決める構造だけを
+/// 表す: 0 = 「勾配の活性化 backward を持つ Linear、または最終ノードの Linear」、1 = 「活性化なしで
+/// 直後が LayerNorm の Linear（mask 後勾配を作らない）」、2 = LayerNorm（dx を作る）。Linear だけの
+/// 正しいチェーンでは全て 0（従来と同値の鍵）。
+fn node_kinds(layers: &[ChainLayer]) -> Vec<u8> {
+    let last = layers.len().saturating_sub(1);
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| match l {
+            ChainLayer::LayerNorm(_) => 2,
+            ChainLayer::Linear(lin) if i != last && lin.act == Activation::None => 1,
+            ChainLayer::Linear(_) => 0,
+        })
+        .collect()
 }
 
 /// SGD の更新が速度バッファ（velocity）を使うか（`momentum != 0.0`）。チェーンの更新段・事前検証と
@@ -320,13 +442,17 @@ pub(super) struct TrainChainCaps {
     probed: [bool; N_PARTS],
 }
 
+/// [`TrainChainBufs`] の再利用鍵 `(m, 各ノードの出力幅, 各ノードの種別)`（種別は [`node_kinds`]）。
+/// Linear だけのチェーンでは種別列が全て 0 になるため、従来の `(m, 幅)` と同値の比較になる（#4387）。
+type ChainKey = (usize, Vec<usize>, Vec<u8>);
+
 /// step を跨いで保持する学習チェーンの出力バッファ群。`key`（`m` と各層の出力幅）が変わったら
 /// 破棄して作り直す。成功した step の分だけを戻す（失敗した step のバッファは残さない）。
 /// 活性化列だけが変わった step では破棄しない（形状が合う `outs`・`t`・`gm`・`dpred` は引き継ぎ、
 /// 前活性値 `pre` は層ごとのスロットで引き継ぐ。#4371 PR #4454 Codex P1）。
 #[derive(Debug)]
 pub(super) struct TrainChainBufs {
-    key: (usize, Vec<usize>),
+    key: ChainKey,
     /// この組を作った step の層ごとの活性化列。再利用の条件には使わない（変わっても形状が合う
     /// バッファは引き継ぐ）。Graph capture の適用条件（前 step と同じ列のときだけ試す）にだけ使う。
     acts: Vec<Activation>,
@@ -343,6 +469,8 @@ pub(super) struct TrainChainBufs {
     t: Vec<DeviceBuffer<f32>>,
     /// 同順の mask 後勾配（`[m, k]`）。
     gm: Vec<DeviceBuffer<f32>>,
+    /// LayerNorm ノードの dx（`[m, hidden]`・行優先）。LayerNorm ノードを後ろから数えた生成順（#4387）。
+    ln_dx: Vec<DeviceBuffer<f32>>,
 }
 
 impl TrainChainBufs {
@@ -353,6 +481,7 @@ impl TrainChainBufs {
         v.extend(self.dact);
         v.extend(self.t);
         v.extend(self.gm);
+        v.extend(self.ln_dx);
         v
     }
 }
@@ -367,6 +496,7 @@ struct ReuseQueues {
     dact: Option<DeviceBuffer<f32>>,
     t: VecDeque<DeviceBuffer<f32>>,
     gm: VecDeque<DeviceBuffer<f32>>,
+    ln_dx: VecDeque<DeviceBuffer<f32>>,
     loss: Option<DeviceBuffer<f32>>,
 }
 
@@ -384,6 +514,8 @@ struct ChainScratch {
     dact: Option<DeviceBuffer<f32>>,
     t: Vec<DeviceBuffer<f32>>,
     gm: Vec<DeviceBuffer<f32>>,
+    /// LayerNorm ノードの dx（生成順。#4387）。
+    ln_dx: Vec<DeviceBuffer<f32>>,
     /// 再利用できず捨てるバッファ（世代切れ・`Unsupported` 確定後・未消費分）。実行中の GPU 処理が
     /// 触れうるため解放せず退避する。
     hold: Vec<DeviceBuffer<f32>>,
@@ -409,6 +541,7 @@ impl ChainScratch {
             reuse.dact = b.dact;
             reuse.t = b.t.into();
             reuse.gm = b.gm.into();
+            reuse.ln_dx = b.ln_dx.into();
         }
         Self {
             reuse,
@@ -426,6 +559,7 @@ impl ChainScratch {
         self.hold.extend(r.dact);
         self.hold.extend(r.t);
         self.hold.extend(r.gm);
+        self.hold.extend(r.ln_dx);
         self.hold.extend(r.loss);
     }
 
@@ -439,13 +573,14 @@ impl ChainScratch {
         hold.extend(self.pre.into_iter().flatten());
         hold.extend(self.t);
         hold.extend(self.gm);
+        hold.extend(self.ln_dx);
         (self.loss, hold)
     }
 
     /// 成功経路: loss・次 step へ引き継ぐバッファ群・捨てるバッファに分けて返す。
     fn finish(
         mut self,
-        key: (usize, Vec<usize>),
+        key: ChainKey,
         acts: Vec<Activation>,
     ) -> (
         Option<DeviceBuffer<f32>>,
@@ -490,6 +625,7 @@ impl ChainScratch {
                 dact,
                 t: self.t,
                 gm: self.gm,
+                ln_dx: self.ln_dx,
             },
             self.hold,
         )
@@ -713,10 +849,32 @@ impl DeviceParamStore {
         mode: ChainMode<'_>,
         allow_final_activation: bool,
     ) -> Result<TrainStepLoss, BackendError> {
+        // `ChainStep` 列は Linear だけのノード列へ写して同じ本体へ渡す（挙動・確保は不変）。
+        let nodes = steps_as_nodes(steps);
+        self.train_step_device_chain_nodes_with(tape, x, y, &nodes, mode, allow_final_activation)
+    }
+
+    /// [`Self::train_step_device_chain_with`] のノード列版（待機・再試行ループ。イシュー #4387）。
+    /// LayerNorm を含むノード列を受ける内部入口 `train_step_device_chain_nodes_with_loss` の本体。
+    pub(super) fn train_step_device_chain_nodes_with<'t>(
+        &mut self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        nodes: &[ResidentChainNode<'_, 't>],
+        mode: ChainMode<'_>,
+        allow_final_activation: bool,
+    ) -> Result<TrainStepLoss, BackendError> {
         let deadline = std::time::Instant::now() + TRAIN_CAPTURE_WAIT_TIMEOUT;
         loop {
-            match self.train_step_device_chain_once(tape, x, y, steps, mode, allow_final_activation)
-            {
+            match self.train_step_device_chain_nodes_once(
+                tape,
+                x,
+                y,
+                nodes,
+                mode,
+                allow_final_activation,
+            ) {
                 Err(BackendError::DeviceContextCaptureInProgress { ordinal })
                     if !self.poisoned.load(Ordering::SeqCst) =>
                 {
@@ -731,7 +889,9 @@ impl DeviceParamStore {
         }
     }
 
-    /// [`Self::train_step_device_chain`] の 1 回分（待機・再試行なし）。
+    /// [`Self::train_step_device_chain`] の 1 回分（待機・再試行なし）。テストが `ChainStep` 列で
+    /// 直接呼ぶための薄い入口（実体は [`Self::train_step_device_chain_nodes_once`]）。
+    #[cfg(test)]
     fn train_step_device_chain_once<'t>(
         &mut self,
         tape: &'t Tape,
@@ -741,10 +901,25 @@ impl DeviceParamStore {
         mode: ChainMode<'_>,
         allow_final_activation: bool,
     ) -> Result<TrainStepLoss, BackendError> {
+        let nodes = steps_as_nodes(steps);
+        self.train_step_device_chain_nodes_once(tape, x, y, &nodes, mode, allow_final_activation)
+    }
+
+    /// 1 回分（待機・再試行なし）の本体。ノード列（Linear・LayerNorm）を受ける。
+    fn train_step_device_chain_nodes_once<'t>(
+        &mut self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        nodes: &[ResidentChainNode<'_, 't>],
+        mode: ChainMode<'_>,
+        allow_final_activation: bool,
+    ) -> Result<TrainStepLoss, BackendError> {
         // 勾配の鮮度は試行の開始時に無効化し（事前検証より前。以降の `Err` は全部 `false` のまま）、
         // 成功の確定時にだけ立てる（`read_train_chain_grads`）。
         self.train_chain_grad_fresh = false;
-        let layers = self.precheck_train_chain(tape, x, y, steps, mode, allow_final_activation)?;
+        let layers =
+            self.precheck_train_chain_nodes(tape, x, y, nodes, mode, allow_final_activation)?;
         let ChainMode {
             optimizer,
             loss_kind,
@@ -821,11 +996,8 @@ impl DeviceParamStore {
         // managed 配置ではイベント完了待ちを伴いうる。鍵の変更はこの変更の対象外）。loss バッファを
         // 再利用する step では、書き込み後の失敗で古いハンドルが新 step の途中値を読めないよう、
         // 取り出した時点で世代を進める。
-        let widths: Vec<usize> = layers
-            .iter()
-            .map(|l| self.layout[l.w_slot].shape.get(1).copied().unwrap_or(0))
-            .collect();
-        let key = (m, widths);
+        let widths: Vec<usize> = layers.iter().map(|l| self.chain_layer_width(l)).collect();
+        let key: ChainKey = (m, widths, node_kinds(&layers));
         let step_config = sgd.map(|config| SgdStepConfig {
             lr: config.lr,
             momentum: config.momentum,
@@ -842,10 +1014,10 @@ impl DeviceParamStore {
         // Sigmoid／Tanh／Gelu を含むチェーンも対象外（capture の部品集合は ReLU／None 専用。#4371・#4372）。
         // 末尾が活性化のチェーンも対象外（capture 本体 `launch_train_chain` は dPred にマスクを掛けず、
         // 再生すると誤った勾配になるため。#4373）。
-        let capturable = layers
-            .iter()
-            .all(|l| matches!(l.act, Activation::Relu | Activation::None))
-            && layers.last().is_some_and(|l| l.act == Activation::None);
+        // LayerNorm を含むチェーンも対象外（capture 本体 `launch_train_chain` は LayerNorm 部品を持たない。#4387）。
+        let capturable = layers.iter().all(|l| {
+            matches!(l, ChainLayer::Linear(lin) if matches!(lin.act, Activation::Relu | Activation::None))
+        }) && layers.last().is_some_and(|l| l.act() == Activation::None);
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -907,7 +1079,7 @@ impl DeviceParamStore {
             }
         };
 
-        let acts: Vec<Activation> = layers.iter().map(|l| l.act).collect();
+        let acts: Vec<Activation> = layers.iter().map(ChainLayer::act).collect();
         // 再利用の条件は鍵（バッチ・各層の幅）だけ。活性化列の変更では破棄せず、形状が合う共通
         // バッファと前活性値のスロットを引き継ぐ（PR #4454 Codex P1。CUDA managed 配置では drop が
         // イベント完了待ちを伴い、encode-only の契約に反するため）。鍵が変わったときの解放は従来どおり
@@ -1097,7 +1269,7 @@ impl DeviceParamStore {
         ops: &dyn BackendOps,
         io: (&ResidentInput, &ResidentInput),
         layers: &[ChainLayer],
-        key: &(usize, Vec<usize>),
+        key: &ChainKey,
         scale: f32,
         sgd: SgdStepConfig,
         grad: &mut DeviceBuffer<f32>,
@@ -1116,7 +1288,10 @@ impl DeviceParamStore {
         let use_momentum = sgd.momentum != 0.0;
         let shapes_fit = self.train_chain_bufs.as_ref().is_some_and(|b| {
             b.key == *key
-                && b.acts.iter().copied().eq(layers.iter().map(|l| l.act))
+                && b.acts
+                    .iter()
+                    .copied()
+                    .eq(layers.iter().map(ChainLayer::act))
                 && b.outs.len() == n_layers
                 && b.dpred.is_some()
                 && b.t.len() == n_layers - 1
@@ -1132,19 +1307,25 @@ impl DeviceParamStore {
         {
             return Ok(false);
         }
-        let descs: Vec<TrainChainCaptureLayer> = layers
+        // capture は Linear だけのチェーンに限る（呼び出し側の `capturable`）。LayerNorm が混ざっていれば
+        // 不適用として従来のチェーンへ戻す（#4387。ここへ来ない想定の防御）。
+        let Some(descs) = layers
             .iter()
             .map(|l| {
+                let l = l.linear_plan()?;
                 let w = &self.layout[l.w_slot];
-                TrainChainCaptureLayer {
+                Some(TrainChainCaptureLayer {
                     w_offset: w.offset,
                     k: w.shape.first().copied().unwrap_or(0),
                     n: w.shape.get(1).copied().unwrap_or(0),
                     bias_offset: l.b_slot.map(|s| self.layout[s].offset),
                     act: l.act,
-                }
+                })
             })
-            .collect();
+            .collect::<Option<Vec<TrainChainCaptureLayer>>>()
+        else {
+            return Ok(false);
+        };
 
         // loss バッファを書き換える step では、書き込み後の失敗で古いハンドルが新 step の途中値を
         // 読めないよう、先に世代を進める（既存チェーンの `reuse_loss` と同じ）。`Ok(None)` で従来の
@@ -1230,8 +1411,15 @@ impl DeviceParamStore {
         mode: ChainMode<'_>,
         allow_final_activation: bool,
     ) -> Result<(), BackendError> {
-        self.precheck_train_chain(tape, x, y, steps, mode, allow_final_activation)
-            .map(|_| ())
+        self.precheck_train_chain_nodes(
+            tape,
+            x,
+            y,
+            &steps_as_nodes(steps),
+            mode,
+            allow_final_activation,
+        )
+        .map(|_| ())
     }
 
     /// 常駐入力をホストへ download する（イシュー #3254。Tape 経路フォールバック専用。D2H が入る
@@ -1407,6 +1595,26 @@ impl DeviceParamStore {
         mode: ChainMode<'_>,
         allow_final_activation: bool,
     ) -> Result<Vec<ChainLayer>, BackendError> {
+        self.precheck_train_chain_nodes(
+            tape,
+            x,
+            y,
+            &steps_as_nodes(steps),
+            mode,
+            allow_final_activation,
+        )
+    }
+
+    /// [`Self::precheck_train_chain`] のノード列版（LayerNorm を含む列を受ける。#4387）。
+    fn precheck_train_chain_nodes<'t>(
+        &self,
+        tape: &'t Tape,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        nodes: &[ResidentChainNode<'_, 't>],
+        mode: ChainMode<'_>,
+        allow_final_activation: bool,
+    ) -> Result<Vec<ChainLayer>, BackendError> {
         let ChainMode {
             optimizer,
             loss_kind,
@@ -1480,71 +1688,156 @@ impl DeviceParamStore {
                 }
             }
         }
-        self.plan_train_chain(tape, x, y, steps, loss_kind, allow_final_activation)
+        self.plan_train_chain(tape, x, y, nodes, loss_kind, allow_final_activation)
     }
 
-    /// encode より前の事前検証。`self` を変更しない。
+    /// ノードの出力幅（Linear は weight の列数、LayerNorm は `hidden`）。
+    fn chain_layer_width(&self, l: &ChainLayer) -> usize {
+        match l {
+            ChainLayer::Linear(lin) => self.layout[lin.w_slot].shape.get(1).copied().unwrap_or(0),
+            ChainLayer::LayerNorm(ln) => ln.hidden,
+        }
+    }
+
+    /// ノードの入力幅（Linear は weight の行数、LayerNorm は `hidden`）。
+    fn chain_layer_in_width(&self, l: &ChainLayer) -> usize {
+        match l {
+            ChainLayer::Linear(lin) => self
+                .layout
+                .get(lin.w_slot)
+                .and_then(|l| l.shape.first().copied())
+                .unwrap_or(0),
+            ChainLayer::LayerNorm(ln) => ln.hidden,
+        }
+    }
+
+    /// encode より前の事前検証。`self` を変更しない。ノード列は Linear（＋活性化）と LayerNorm
+    /// （イシュー #4387）で、Linear だけの列では従来と同じ検査順・エラーを返す。
     fn plan_train_chain<'t>(
         &self,
         tape: &Tape,
         x: &ResidentInput,
         y: &ResidentInput,
-        steps: &[ChainStep<'_, 't>],
+        nodes: &[ResidentChainNode<'_, 't>],
         loss_kind: ChainLoss,
         allow_final_activation: bool,
     ) -> Result<Vec<ChainLayer>, BackendError> {
-        if steps.is_empty() {
+        if nodes.is_empty() {
             return Err(invalid("steps must not be empty".to_string()));
         }
         let mut seen = vec![false; self.layout.len()];
-        let mut layers = Vec::with_capacity(steps.len());
+        let mut layers = Vec::with_capacity(nodes.len());
         let mut prev_n: Option<usize> = None;
-        let last = steps.len() - 1;
-        for (i, (weight, bias, act)) in steps.iter().enumerate() {
-            if weight.tape_id != tape.id {
-                return Err(BackendError::TapeMismatch);
-            }
-            if let Some(b) = bias
-                && b.tape_id != tape.id
-            {
-                return Err(BackendError::TapeMismatch);
-            }
-            let w = self.checked_resident_buffer(weight.store_id, weight.slot)?;
-            let (k, n) = match w.shape() {
-                [k, n] => (*k, *n),
-                other => {
-                    return Err(invalid(format!(
-                        "layer {i}: weight must be rank 2, got shape {other:?}"
-                    )));
+        let last = nodes.len() - 1;
+        for (i, node) in nodes.iter().enumerate() {
+            let next_is_ln = matches!(nodes.get(i + 1), Some(ResidentChainNode::LayerNorm { .. }));
+            let planned = match node {
+                ResidentChainNode::Linear { weight, bias, act } => {
+                    if weight.tape_id != tape.id {
+                        return Err(BackendError::TapeMismatch);
+                    }
+                    if let Some(b) = bias
+                        && b.tape_id != tape.id
+                    {
+                        return Err(BackendError::TapeMismatch);
+                    }
+                    let w = self.checked_resident_buffer(weight.store_id, weight.slot)?;
+                    let (k, n) = match w.shape() {
+                        [k, n] => (*k, *n),
+                        other => {
+                            return Err(invalid(format!(
+                                "layer {i}: weight must be rank 2, got shape {other:?}"
+                            )));
+                        }
+                    };
+                    if let Some(b) = bias {
+                        let bv = self.checked_resident_buffer(b.store_id, b.slot)?;
+                        if bv.shape() != [n] {
+                            return Err(BackendError::ShapeMismatch(
+                                fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                    lhs: bv.shape().to_vec(),
+                                    rhs: vec![n],
+                                },
+                            ));
+                        }
+                    }
+                    if let Some(pn) = prev_n
+                        && pn != k
+                    {
+                        return Err(BackendError::ShapeMismatch(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: vec![pn],
+                                rhs: vec![k, n],
+                            },
+                        ));
+                    }
+                    prev_n = Some(n);
+                    // 活性化の位置規則（中間層は活性化必須・末尾は `None` または同じ述語。直後が
+                    // LayerNorm の Linear だけは `None` も許す）は、データ・バッファに触れない純粋な検査
+                    // `check_node_activation`（Linear だけの列では `check_chain_layer_activation` と一致）に
+                    // 1 か所で持つ（facade の `fit_on` の静的事前検査〈E1〉も同じ述語を呼び、両者が
+                    // 食い違わない。#4375）。
+                    check_node_activation(i, *act, i == last, next_is_ln, allow_final_activation)?;
+                    ChainLayer::Linear(LinearLayer {
+                        w_slot: weight.slot,
+                        b_slot: bias.map(|b| b.slot),
+                        act: *act,
+                    })
+                }
+                ResidentChainNode::LayerNorm { weight, bias, eps } => {
+                    for leaf in [weight, bias].into_iter().flatten() {
+                        if leaf.tape_id != tape.id {
+                            return Err(BackendError::TapeMismatch);
+                        }
+                    }
+                    // 最終軸の幅 `hidden` は直前ノードの出力幅（先頭なら `x` の列数）。
+                    let hidden = match prev_n {
+                        Some(n) => n,
+                        None => match x.shape() {
+                            [_, cols] => *cols,
+                            other => {
+                                return Err(invalid(format!(
+                                    "x must be rank 2, got shape {other:?}"
+                                )));
+                            }
+                        },
+                    };
+                    if !eps.is_finite() || *eps < 0.0 {
+                        return Err(invalid(format!(
+                            "layer {i}: LayerNorm eps must be finite and non-negative, got {eps}"
+                        )));
+                    }
+                    if hidden == 0 {
+                        return Err(BackendError::Unsupported(
+                            "DeviceParamStore::train_step_device_chain: zero-width LayerNorm \
+                             (hidden == 0) is unsupported"
+                                .to_string(),
+                        ));
+                    }
+                    for leaf in [weight, bias].into_iter().flatten() {
+                        let v = self.checked_resident_buffer(leaf.store_id, leaf.slot)?;
+                        if v.shape() != [hidden] {
+                            return Err(BackendError::ShapeMismatch(
+                                fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                    lhs: v.shape().to_vec(),
+                                    rhs: vec![hidden],
+                                },
+                            ));
+                        }
+                    }
+                    prev_n = Some(hidden);
+                    ChainLayer::LayerNorm(LnLayer {
+                        w_slot: weight.map(|l| l.slot),
+                        b_slot: bias.map(|l| l.slot),
+                        eps: *eps,
+                        hidden,
+                    })
                 }
             };
-            if let Some(b) = bias {
-                let bv = self.checked_resident_buffer(b.store_id, b.slot)?;
-                if bv.shape() != [n] {
-                    return Err(BackendError::ShapeMismatch(
-                        fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                            lhs: bv.shape().to_vec(),
-                            rhs: vec![n],
-                        },
-                    ));
-                }
-            }
-            if let Some(pn) = prev_n
-                && pn != k
-            {
-                return Err(BackendError::ShapeMismatch(
-                    fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                        lhs: vec![pn],
-                        rhs: vec![k, n],
-                    },
-                ));
-            }
-            prev_n = Some(n);
-            // 活性化の位置規則（中間層は活性化必須・末尾は `None` または同じ述語）は、データ・バッファに
-            // 触れない純粋な検査 `check_chain_layer_activation` に 1 か所で持つ（facade の `fit_on` の
-            // 静的事前検査〈E1〉も同じ関数を呼び、両者が食い違わない。#4375）。
-            check_chain_layer_activation(i, *act, i == last, allow_final_activation)?;
-            let slots = std::iter::once(weight.slot).chain(bias.map(|b| b.slot));
+            let slots: Vec<usize> = match &planned {
+                ChainLayer::Linear(l) => std::iter::once(l.w_slot).chain(l.b_slot).collect(),
+                ChainLayer::LayerNorm(l) => l.w_slot.into_iter().chain(l.b_slot).collect(),
+            };
             for slot in slots {
                 match seen.get_mut(slot) {
                     Some(flag) if !*flag => *flag = true,
@@ -1559,11 +1852,7 @@ impl DeviceParamStore {
                     }
                 }
             }
-            layers.push(ChainLayer {
-                w_slot: weight.slot,
-                b_slot: bias.map(|b| b.slot),
-                act: *act,
-            });
+            layers.push(planned);
         }
         if seen.iter().any(|s| !s) {
             return Err(BackendError::Unsupported(
@@ -1572,12 +1861,8 @@ impl DeviceParamStore {
                     .to_string(),
             ));
         }
-        // 入力の形状: x は rank 2 で列数が第 1 層の行数、y は [m, n_last]。
-        let first_k = self
-            .layout
-            .get(layers[0].w_slot)
-            .and_then(|l| l.shape.first().copied())
-            .unwrap_or(0);
+        // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。
+        let first_k = self.chain_layer_in_width(&layers[0]);
         let (xs, ys) = (x.shape(), y.shape());
         if xs.len() != 2 {
             return Err(invalid(format!("x must be rank 2, got shape {xs:?}")));
@@ -1640,7 +1925,38 @@ impl DeviceParamStore {
 
         // forward: 層出力は ReLU マスク元・次層の dW 入力として全部保持する。
         scratch.outs.reserve(n_layers);
-        for (i, l) in layers.iter().enumerate() {
+        for (i, node) in layers.iter().enumerate() {
+            let l = match node {
+                ChainLayer::Linear(l) => l,
+                ChainLayer::LayerNorm(ln) => {
+                    // LayerNorm（#4387）。前活性値は持たない（スロットの添字を層番号とそろえるため `None`）。
+                    let w = self.ln_param_view(ln.w_slot).map_err(|e| (e, written))?;
+                    let b = self.ln_param_view(ln.b_slot).map_err(|e| (e, written))?;
+                    scratch.pre.push(None);
+                    let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
+                    // view の構築に成功してから再利用バッファを取り出す（失敗経路で `into_held` が回収できなくなるのを避ける）。
+                    let src_view =
+                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                    let reuse = scratch.reuse.outs.pop_front();
+                    let out = produce_part(
+                        PART_LN,
+                        &mut scratch.caps,
+                        reuse,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.layer_norm_forward_device_into_tracked(
+                                src_view, w, b, ln.eps, o, token,
+                            )
+                        },
+                        &mut || {
+                            ops.layer_norm_forward_device_tracked(src_view, w, b, ln.eps, token)
+                        },
+                    )
+                    .map_err(|e| (e, written))?;
+                    scratch.outs.push(out);
+                    continue;
+                }
+            };
             let w = self
                 .checked_resident_buffer(self.store_id, l.w_slot)
                 .map_err(|e| (e, written))?;
@@ -1785,7 +2101,8 @@ impl DeviceParamStore {
         // 中間層と同じ部品・同じ `src`（最終層の forward 出力）で、`g` の格納だけが行優先。この段は
         // 最初の dW 書き込みより前（`written == false`）なので、部品の `Unsupported` は書き込み前の
         // フォールバック条件のまま返る（中間層用の「書き込み後の変換」は `written` で条件付け済み）。
-        let last_act = layers[n_layers - 1].act;
+        // 末尾が LayerNorm のチェーンは活性化を持たない（`act()` が `None`）ので、この段は通らない。
+        let last_act = layers[n_layers - 1].act();
         if last_act != Activation::None {
             // `src`: Sigmoid／Tanh は最終層の forward 出力、Gelu は最終層の前活性値 `pre[last]`
             // （中間層と同じ規約。forward が Gelu 層の `pre` を保持する。#4372）。
@@ -1824,98 +2141,206 @@ impl DeviceParamStore {
         }
 
         for i in (0..n_layers).rev() {
-            let l = &layers[i];
             let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
-            // 現在の勾配: 最終層は末尾活性化の backward 結果（なければ dPred）、
-            // それ以外は最後に作った mask 後勾配。
-            let g_cur = if i == n_layers - 1 {
-                scratch.dact.as_ref().or(scratch.dpred.as_ref())
-            } else {
-                scratch.gm.last()
-            }
-            .ok_or_else(|| {
-                (
-                    invalid("gradient chain buffer is missing (internal error)".to_string()),
-                    written,
-                )
-            })?;
-            let w_off = self.layout[l.w_slot].offset;
-            let n = self.layout[l.w_slot].shape.get(1).copied().unwrap_or(0);
-            let bias = l.b_slot.map(|s| (self.layout[s].offset, n));
+            match &layers[i] {
+                ChainLayer::Linear(l) => {
+                    // 現在の勾配（`z_i` についての `[m, n]` 行優先）: 最終層は末尾活性化の backward
+                    // 結果（なければ dPred）、直後が LayerNorm の活性化なし Linear はその dx、
+                    // それ以外は最後に作った mask 後勾配。
+                    let g_cur = if i == n_layers - 1 {
+                        scratch.dact.as_ref().or(scratch.dpred.as_ref())
+                    } else if l.act == Activation::None {
+                        scratch.ln_dx.last()
+                    } else {
+                        scratch.gm.last()
+                    }
+                    .ok_or_else(|| {
+                        (
+                            invalid(
+                                "gradient chain buffer is missing (internal error)".to_string(),
+                            ),
+                            written,
+                        )
+                    })?;
+                    let w_off = self.layout[l.w_slot].offset;
+                    let n = self.layout[l.w_slot].shape.get(1).copied().unwrap_or(0);
+                    let bias = l.b_slot.map(|s| (self.layout[s].offset, n));
 
-            let src_view = DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
-            let g_view =
-                DeviceBufferView::new(g_cur, 0, g_cur.shape()).map_err(|e| (e, written))?;
-            let bias_filled = ops
-                .gemm_fp32_strict_into_device_tracked(
-                    src_view,
-                    DeviceMatrixLayout::Transposed,
-                    g_view,
-                    DeviceMatrixLayout::RowMajor,
-                    grad,
-                    w_off,
-                    bias,
-                    token,
-                )
-                .map_err(|e| (e, written))?;
-            written = true;
-            if bias.is_some() && !bias_filled {
-                return Err((
-                    invalid(
-                        "backend did not fuse the bias gradient reduction (contract \
-                         violation: bias gradient would be missing)"
-                            .to_string(),
-                    ),
-                    written,
-                ));
-            }
-            if i == 0 {
-                // 第 1 層の d_input は使わないので計算しない（#3245）。
-                continue;
-            }
-            let w = self
-                .checked_resident_buffer(self.store_id, l.w_slot)
-                .map_err(|e| (e, written))?;
-            // 格納 `[k, m]` で中身は d_out_{i-1} の転置。
-            let reuse_t = scratch.reuse.t.pop_front();
-            let t = produce_part(
-                PART_LHS,
-                &mut scratch.caps,
-                reuse_t,
-                &mut scratch.hold,
-                &mut |o| {
-                    ops.gemm_resident_lhs_device_into_tracked(
-                        w,
-                        g_view,
-                        DeviceMatrixLayout::Transposed,
-                        o,
-                        token,
+                    let src_view =
+                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                    let g_view =
+                        DeviceBufferView::new(g_cur, 0, g_cur.shape()).map_err(|e| (e, written))?;
+                    let bias_filled = ops
+                        .gemm_fp32_strict_into_device_tracked(
+                            src_view,
+                            DeviceMatrixLayout::Transposed,
+                            g_view,
+                            DeviceMatrixLayout::RowMajor,
+                            grad,
+                            w_off,
+                            bias,
+                            token,
+                        )
+                        .map_err(|e| (e, written))?;
+                    written = true;
+                    if bias.is_some() && !bias_filled {
+                        return Err((
+                            invalid(
+                                "backend did not fuse the bias gradient reduction (contract \
+                                 violation: bias gradient would be missing)"
+                                    .to_string(),
+                            ),
+                            written,
+                        ));
+                    }
+                    if i == 0 {
+                        // 第 1 層の d_input は使わないので計算しない（#3245）。
+                        continue;
+                    }
+                    let w = self
+                        .checked_resident_buffer(self.store_id, l.w_slot)
+                        .map_err(|e| (e, written))?;
+                    // 格納 `[k, m]` で中身は d_out_{i-1} の転置。
+                    let reuse_t = scratch.reuse.t.pop_front();
+                    let t = produce_part(
+                        PART_LHS,
+                        &mut scratch.caps,
+                        reuse_t,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.gemm_resident_lhs_device_into_tracked(
+                                w,
+                                g_view,
+                                DeviceMatrixLayout::Transposed,
+                                o,
+                                token,
+                            )
+                        },
+                        &mut || {
+                            ops.gemm_resident_lhs_device_tracked(
+                                w,
+                                g_view,
+                                DeviceMatrixLayout::Transposed,
+                                token,
+                            )
+                        },
                     )
-                },
-                &mut || {
-                    ops.gemm_resident_lhs_device_tracked(
-                        w,
-                        g_view,
-                        DeviceMatrixLayout::Transposed,
-                        token,
+                    .map_err(|e| (e, written))?;
+                    // gemm は `t` へ書く GPU 作業を積み済み。後続の view 設定・mask encode が失敗
+                    // しても完了前に drop されプールが再利用しないよう、成功直後に scratch へ移す。
+                    scratch.t.push(t);
+                }
+                ChainLayer::LayerNorm(ln) => {
+                    // LayerNorm の backward（#4387）。勾配の出所: 最終ノードなら dPred（行優先）、
+                    // 直後が Linear ならその d_input `t`（転置格納）、直後が LayerNorm ならその dx（行優先）。
+                    let (g_buf, g_layout) = if i == n_layers - 1 {
+                        (scratch.dpred.as_ref(), DeviceMatrixLayout::RowMajor)
+                    } else if matches!(layers[i + 1], ChainLayer::Linear(_)) {
+                        (scratch.t.last(), DeviceMatrixLayout::Transposed)
+                    } else {
+                        (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
+                    };
+                    let g_buf = g_buf.ok_or_else(|| {
+                        (
+                            invalid(
+                                "gradient chain buffer is missing (internal error)".to_string(),
+                            ),
+                            written,
+                        )
+                    })?;
+                    let g_view =
+                        DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
+                    let x_view =
+                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                    let w = self.ln_param_view(ln.w_slot).map_err(|e| (e, written))?;
+                    let dw_off = ln.w_slot.map(|s| self.layout[s].offset);
+                    let db_off = ln.b_slot.map(|s| self.layout[s].offset);
+                    let reuse_dx = scratch.reuse.ln_dx.pop_front();
+                    // 確保版と `_into` 版のクロージャが同じ `grad` を可変で借りるため RefCell を介する
+                    // （同時に走らない。`produce_part` は一方ずつ呼ぶ）。
+                    let gcell = std::cell::RefCell::new(&mut *grad);
+                    let dx = produce_part(
+                        PART_LN_BWD,
+                        &mut scratch.caps,
+                        reuse_dx,
+                        &mut scratch.hold,
+                        &mut |o| {
+                            ops.layer_norm_backward_device_into_tracked(
+                                x_view,
+                                w,
+                                g_view,
+                                g_layout,
+                                ln.eps,
+                                &mut gcell.borrow_mut(),
+                                dw_off,
+                                db_off,
+                                o,
+                                token,
+                            )
+                        },
+                        &mut || {
+                            ops.layer_norm_backward_device_tracked(
+                                x_view,
+                                w,
+                                g_view,
+                                g_layout,
+                                ln.eps,
+                                &mut gcell.borrow_mut(),
+                                dw_off,
+                                db_off,
+                                token,
+                            )
+                        },
                     )
-                },
-            )
-            .map_err(|e| (e, written))?;
-            // gemm は `t` へ書く GPU 作業を積み済み。後続の view 設定・mask encode が失敗
-            // しても完了前に drop されプールが再利用しないよう、成功直後に scratch へ移す。
-            scratch.t.push(t);
-            let t = scratch.t.last().ok_or_else(|| {
+                    // 最初の書き込み（dW か LayerNorm の dγ・dβ）より後の `Unsupported` は書き込み前の
+                    // フォールバック条件ではないため、入口を問わず `KernelLaunchFailed` へ変換する
+                    // （store は呼び出し側で poison される。活性化 backward と同じ扱い）。
+                    .map_err(|e| match e {
+                        BackendError::Unsupported(msg) if written => {
+                            BackendError::KernelLaunchFailed(format!(
+                                "DeviceParamStore::train_step_device_chain: LayerNorm backward \
+                                 reported Unsupported after the gradient write (do not fall \
+                                 back): {msg}"
+                            ))
+                        }
+                        other => other,
+                    })
+                    .map_err(|e| (e, written))?;
+                    // dγ・dβ の上書きは encode 済み（部品の契約）。affine なし（`dw_off`・`db_off` とも
+                    // `None`）の LayerNorm は勾配バッファへ何も書かないため、書いたことにしない
+                    // （後続の失敗を書き込み後の失敗と誤判定して poison・再試行省略を招かない）。
+                    written |= dw_off.is_some() || db_off.is_some();
+                    scratch.ln_dx.push(dx);
+                    if i == 0 {
+                        // 先頭の dx は使わないが、部品の契約上は計算する。
+                        continue;
+                    }
+                }
+            }
+
+            // 直前ノードの出力についての勾配（Linear 消費側は転置格納の `t`、LayerNorm 消費側は行優先の dx）。
+            let (g_prev_buf, g_prev_layout) = match &layers[i] {
+                ChainLayer::Linear(_) => (scratch.t.last(), DeviceMatrixLayout::Transposed),
+                ChainLayer::LayerNorm(_) => (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor),
+            };
+            let g_prev_buf = g_prev_buf.ok_or_else(|| {
                 (
                     invalid("d_input buffer is missing (internal error)".to_string()),
                     written,
                 )
             })?;
-            let t_view = DeviceBufferView::new(t, 0, t.shape()).map_err(|e| (e, written))?;
+            // 直前ノードが活性化つき Linear のときだけ、その活性化の backward を掛けて mask 後勾配にする。
+            // 直前が LayerNorm なら勾配をそのまま次の反復が使う。活性化なしの Linear は直後が LayerNorm の
+            // ときだけ許され（計画段階で検査済み）、その dx を dW の入力にそのまま使う。
+            let prev_act = layers[i - 1].act();
+            if !matches!(layers[i - 1], ChainLayer::Linear(_)) || prev_act == Activation::None {
+                continue;
+            }
+            let t_view = DeviceBufferView::new(g_prev_buf, 0, g_prev_buf.shape())
+                .map_err(|e| (e, written))?;
             // backward の `src`: Sigmoid／Tanh は前層の forward 出力 `v`、Gelu は前活性値 `x`
             // （係数 `gelu_erf_grad(x)` は出力値から作れない。#4372）。Gelu 層の `pre` は forward で
             // 必ず保持される（`act_part` が `Some`）ので、欠けていれば内部矛盾として拒否する。
-            let prev_act = layers[i - 1].act;
             let prev_out = if prev_act == Activation::Gelu {
                 scratch
                     .pre
@@ -1946,7 +2371,7 @@ impl DeviceParamStore {
                 reuse_g,
                 prev_act,
                 t_view,
-                DeviceMatrixLayout::Transposed,
+                g_prev_layout,
                 prev_view,
             )
             // 活性化 backward は最初の dW 書き込みより後に走る。ここでの `Unsupported` は
@@ -1965,6 +2390,15 @@ impl DeviceParamStore {
             scratch.gm.push(g_prev);
         }
         Ok(())
+    }
+
+    /// LayerNorm の γ／β のビュー（省略されていれば `None`）。
+    fn ln_param_view(
+        &self,
+        slot: Option<usize>,
+    ) -> Result<Option<DeviceBufferView<'_>>, BackendError> {
+        slot.map(|s| self.checked_resident_buffer(self.store_id, s))
+            .transpose()
     }
 }
 
@@ -1989,6 +2423,34 @@ pub fn train_step_device_chain_with_loss<'t>(
 ) -> Result<TrainStepLoss, BackendError> {
     // 損失指定入口は事前検証 `validate_train_step_device_chain_with_loss` と同じく末尾活性化を許す。
     store.train_step_device_chain_loss(tape, x, y, steps, config, (loss.into(), true))
+}
+
+/// 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（イシュー #4387）。
+/// [`train_step_device_chain_with_loss`] のノード列版で、Linear（＋活性化）に加えて LayerNorm
+/// （[`ResidentChainNode::LayerNorm`]）を含む列を 1 step 積む。更新は SGD 固定（optimizer〈Adam 系〉の
+/// ノード版入口は作らない。facade の結線と一緒に後続で足す）。`DeviceParamStore` の inherent `pub fn`
+/// にはせず、facade が再エクスポートしないモジュールのフリー関数にする（§17 項目 1 と同じ形）。
+///
+/// 失敗の境界・loss ハンドルの寿命は [`train_step_device_chain_with_loss`] と同じ。LayerNorm 部品が
+/// `Unsupported` のバックエンド（CUDA・Metal・ROCm。本イシューでは CPU だけが実装）では、forward か
+/// 末尾 LayerNorm の backward（どちらも最初の勾配書き込みより前）の `Unsupported` がそのまま返り
+/// （poison しない）、書き込み後の LayerNorm backward の `Unsupported` は `KernelLaunchFailed` になる。
+pub fn train_step_device_chain_nodes_with_loss<'t>(
+    store: &mut DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    nodes: &[ResidentChainNode<'_, 't>],
+    config: &SgdConfig,
+    loss: ResidentChainLoss,
+) -> Result<TrainStepLoss, BackendError> {
+    let mode = ChainMode {
+        optimizer: &ResidentChainOptimizer::Sgd(*config),
+        loss_kind: loss.into(),
+        optimizer_entry: false,
+    };
+    // 損失指定入口と同じく末尾活性化を許す。
+    store.train_step_device_chain_nodes_with(tape, x, y, nodes, mode, true)
 }
 
 /// クラス添字 `Tensor<i32>`（shape `[m]`）を検証し、f32 に符号化して **1 回だけ** H2D する
@@ -2103,6 +2565,13 @@ mod tests {
         act_bwd_src: Mutex<Vec<(Activation, f32)>>,
         /// 活性化 backward の `_into_tracked` 版の呼び出し回数（末尾活性化の能力プローブ・定常の検査用）。
         act_bwd_into: AtomicUsize,
+        /// LayerNorm 部品の確保版 forward／backward の呼び出し回数（イシュー #4387）。
+        ln_fwd: AtomicUsize,
+        ln_bwd: AtomicUsize,
+        /// LayerNorm 部品の `_into_tracked` 版の呼び出し回数（forward・backward の合計）。
+        ln_into: AtomicUsize,
+        /// 確保版 LayerNorm backward が受けた `(g のレイアウト, dγ の offset, dβ の offset)`。
+        ln_bwd_log: Mutex<Vec<LnBwdRecord>>,
         sgd: AtomicUsize,
         /// `adam_step_device_tracked` の呼び出し回数（イシュー #4368）。
         adam: AtomicUsize,
@@ -2214,6 +2683,10 @@ mod tests {
         ActFwdUnsupported,
         /// 活性化 backward が `Unsupported`（最初の dW の後。#4371）。
         ActBwdUnsupported,
+        /// LayerNorm forward が `Unsupported`（どの勾配書き込みよりも前。#4387）。
+        LnFwdUnsupported,
+        /// LayerNorm backward が `Unsupported`（末尾なら書き込み前・中間なら最初の dW の後。#4387）。
+        LnBwdUnsupported,
     }
 
     struct Rec {
@@ -2613,6 +3086,73 @@ mod tests {
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
             self.c.act_bwd_into.fetch_add(1, Ordering::SeqCst);
+            self.run_into_part(t)
+        }
+        fn layer_norm_forward_device_tracked(
+            &self,
+            src: DeviceBufferView<'_>,
+            _w: Option<DeviceBufferView<'_>>,
+            _b: Option<DeviceBufferView<'_>>,
+            _eps: f32,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.ln_fwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::LnFwdUnsupported {
+                return Err(BackendError::Unsupported("mock ln fwd".into()));
+            }
+            Ok(buf(src.shape(), 3.0))
+        }
+        fn layer_norm_forward_device_into_tracked(
+            &self,
+            _src: DeviceBufferView<'_>,
+            _w: Option<DeviceBufferView<'_>>,
+            _b: Option<DeviceBufferView<'_>>,
+            _eps: f32,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.c.ln_into.fetch_add(1, Ordering::SeqCst);
+            self.run_into_part(t)
+        }
+        fn layer_norm_backward_device_tracked(
+            &self,
+            x: DeviceBufferView<'_>,
+            _w: Option<DeviceBufferView<'_>>,
+            _g: DeviceBufferView<'_>,
+            g_layout: DeviceMatrixLayout,
+            _eps: f32,
+            _grad: &mut DeviceBuffer<f32>,
+            dw_offset: Option<usize>,
+            db_offset: Option<usize>,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.ln_bwd.fetch_add(1, Ordering::SeqCst);
+            self.c
+                .ln_bwd_log
+                .lock()
+                .unwrap()
+                .push((g_layout, dw_offset, db_offset));
+            self.note(t);
+            if self.fault == Fault::LnBwdUnsupported {
+                return Err(BackendError::Unsupported("mock ln bwd".into()));
+            }
+            Ok(buf(x.shape(), 4.0))
+        }
+        fn layer_norm_backward_device_into_tracked(
+            &self,
+            _x: DeviceBufferView<'_>,
+            _w: Option<DeviceBufferView<'_>>,
+            _g: DeviceBufferView<'_>,
+            _g_layout: DeviceMatrixLayout,
+            _eps: f32,
+            _grad: &mut DeviceBuffer<f32>,
+            _dw_offset: Option<usize>,
+            _db_offset: Option<usize>,
+            _out_dx: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.c.ln_into.fetch_add(1, Ordering::SeqCst);
             self.run_into_part(t)
         }
         fn linear_forward_device_into_tracked(
@@ -5400,6 +5940,530 @@ mod tests {
         let st = build(1, f64::from(hp.beta1), f64::from(hp.beta2), 1.0);
         import_adam_state(&mut store, &tape, &opt, &st).unwrap();
         assert_eq!(store.step_count, 1);
+    }
+    /// 確保版 LayerNorm backward の記録 `(g のレイアウト, dγ の offset, dβ の offset)`。
+    type LnBwdRecord = (DeviceMatrixLayout, Option<usize>, Option<usize>);
+
+    /// LayerNorm 位置の期待値 `(構成, backward のレイアウト列, dW 回数, d_input 回数, マスク回数)`。
+    type LnCase = (Vec<NodeSpec>, Vec<DeviceMatrixLayout>, usize, usize, usize);
+
+    // ---- イシュー #4387: LayerNorm ノード（記録型モックによる構造・失敗境界・静的検査・再利用） ----
+
+    /// ノード列の宣言（幅は直前の出力幅から導く）。
+    #[derive(Clone, Copy, Debug)]
+    enum NodeSpec {
+        /// `Linear(out)` ＋ 活性化。
+        L(usize, Activation),
+        /// affine ありの LayerNorm（γ・β）。
+        N,
+        /// γ だけ・β だけ・affine なしの LayerNorm。
+        Gamma,
+        Beta,
+        Bare,
+    }
+    use NodeSpec::{Bare, Beta, Gamma, L, N};
+
+    fn eps_ok() -> f32 {
+        1e-5
+    }
+
+    /// ノード列から param の shape 列（store の slot 順）を作る。
+    fn ln_param_shapes(specs: &[NodeSpec]) -> Vec<Vec<usize>> {
+        let mut cur = D_IN;
+        let mut out = Vec::new();
+        for s in specs {
+            match *s {
+                L(n, _) => {
+                    out.push(vec![cur, n]);
+                    out.push(vec![n]);
+                    cur = n;
+                }
+                N => {
+                    out.push(vec![cur]);
+                    out.push(vec![cur]);
+                }
+                Gamma | Beta => out.push(vec![cur]),
+                Bare => {}
+            }
+        }
+        out
+    }
+
+    fn ln_out_width(specs: &[NodeSpec]) -> usize {
+        specs.iter().fold(D_IN, |cur, s| match s {
+            L(n, _) => *n,
+            _ => cur,
+        })
+    }
+
+    fn setup_ln(
+        fault: Fault,
+        into_supported: bool,
+        specs: &[NodeSpec],
+    ) -> (Tape, DeviceParamStore, Arc<Counters>) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault,
+            into_supported,
+            into_stale: false,
+        }));
+        let ps: Vec<Tensor<f32>> = ln_param_shapes(specs).iter().map(|s| t(s)).collect();
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        (tape, store, c)
+    }
+
+    /// `specs` から `ResidentChainNode` 列を組んで 1 step（`_once`。待機なし）走らせる。
+    fn run_nodes_eps(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        specs: &[NodeSpec],
+        eps: f32,
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let x = store.upload_resident_input(tape, &t(&[M, D_IN])).unwrap();
+        let y = store
+            .upload_resident_input(tape, &t(&[M, ln_out_width(specs)]))
+            .unwrap();
+        run_nodes_io(tape, store, &x, &y, specs, eps, config)
+    }
+
+    fn run_nodes_io(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        y: &ResidentInput,
+        specs: &[NodeSpec],
+        eps: f32,
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let mut nodes = Vec::new();
+        let mut slot = 0;
+        for s in specs {
+            match *s {
+                L(_, act) => {
+                    nodes.push(ResidentChainNode::Linear {
+                        weight: &leaves[slot],
+                        bias: Some(&leaves[slot + 1]),
+                        act,
+                    });
+                    slot += 2;
+                }
+                N => {
+                    nodes.push(ResidentChainNode::LayerNorm {
+                        weight: Some(&leaves[slot]),
+                        bias: Some(&leaves[slot + 1]),
+                        eps,
+                    });
+                    slot += 2;
+                }
+                Gamma => {
+                    nodes.push(ResidentChainNode::LayerNorm {
+                        weight: Some(&leaves[slot]),
+                        bias: None,
+                        eps,
+                    });
+                    slot += 1;
+                }
+                Beta => {
+                    nodes.push(ResidentChainNode::LayerNorm {
+                        weight: None,
+                        bias: Some(&leaves[slot]),
+                        eps,
+                    });
+                    slot += 1;
+                }
+                Bare => nodes.push(ResidentChainNode::LayerNorm {
+                    weight: None,
+                    bias: None,
+                    eps,
+                }),
+            }
+        }
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, x, y, &nodes, mode, true)
+    }
+
+    fn run_nodes(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        specs: &[NodeSpec],
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        run_nodes_eps(tape, store, specs, eps_ok(), config)
+    }
+
+    fn ln_bwd_log(c: &Counters) -> Vec<LnBwdRecord> {
+        c.ln_bwd_log.lock().unwrap().clone()
+    }
+
+    const RM: DeviceMatrixLayout = DeviceMatrixLayout::RowMajor;
+    const TR: DeviceMatrixLayout = DeviceMatrixLayout::Transposed;
+
+    /// 中間 LayerNorm: 部品の呼び出し回数・LayerNorm backward の勾配レイアウト（直後が Linear なら転置格納）と
+    /// γ・β の offset（連結バッファ内の slot の offset）。
+    #[test]
+    fn ln_middle_node_encodes_parts_with_transposed_upstream_gradient() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+        run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.forward), 2);
+        assert_eq!(count(&c.ln_fwd), 1);
+        assert_eq!(count(&c.ln_bwd), 1);
+        assert_eq!(count(&c.dw), 2);
+        assert_eq!(count(&c.lhs), 1, "第 1 層の d_input は作らない");
+        assert_eq!(
+            count(&c.mask),
+            1,
+            "LayerNorm の dx に直前の ReLU マスクを掛ける"
+        );
+        assert_eq!(count(&c.sgd), 1);
+        // slot: w1(0)・b1(1)・γ(2)・β(3)・w2(4)・b2(5)。連結バッファ内の offset は slot の配置と同じ。
+        let g_off = store.layout[2].offset;
+        let b_off = store.layout[3].offset;
+        assert_eq!(ln_bwd_log(&c), vec![(TR, Some(g_off), Some(b_off))]);
+        assert_eq!(store.step_count, 1);
+    }
+
+    /// 末尾 LayerNorm（dPred が行優先のまま LayerNorm backward へ入る）・単体・先頭・連続・活性化なし Linear。
+    #[test]
+    fn ln_position_variants_encode_expected_gradient_layouts() {
+        // (構成, LayerNorm backward のレイアウト列〈生成順＝後ろから〉, dW 回数, d_input 回数, マスク回数)
+        let cases: Vec<LnCase> = vec![
+            (vec![L(5, Activation::Relu), N], vec![RM], 1, 0, 1),
+            (vec![N], vec![RM], 0, 0, 0),
+            (
+                vec![N, L(5, Activation::Relu), L(2, Activation::None)],
+                vec![TR],
+                2,
+                2,
+                1,
+            ),
+            (vec![L(5, Activation::Relu), N, N], vec![RM, RM], 1, 0, 1),
+            (
+                vec![L(5, Activation::None), N, L(2, Activation::None)],
+                vec![TR],
+                2,
+                1,
+                0,
+            ),
+        ];
+        for (specs, layouts, dw, lhs, mask) in cases {
+            let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+            run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+            let got: Vec<_> = ln_bwd_log(&c).iter().map(|(l, _, _)| *l).collect();
+            assert_eq!(got, layouts, "{specs:?}");
+            assert_eq!(count(&c.dw), dw, "{specs:?} dW");
+            assert_eq!(count(&c.lhs), lhs, "{specs:?} d_input");
+            assert_eq!(count(&c.mask), mask, "{specs:?} mask");
+            assert_eq!(count(&c.sgd), 1, "{specs:?}");
+            assert_eq!(store.step_count, 1, "{specs:?}");
+        }
+    }
+
+    /// affine なし・片側だけの LayerNorm もノード型の契約として通り、offset は存在する側だけ渡る。
+    #[test]
+    fn ln_without_affine_passes_only_the_present_offsets() {
+        for (specs, expect) in [
+            (vec![L(5, Activation::Relu), Bare], (false, false)),
+            (vec![L(5, Activation::Relu), Gamma], (true, false)),
+            (vec![L(5, Activation::Relu), Beta], (false, true)),
+        ] {
+            let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+            run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap();
+            let log = ln_bwd_log(&c);
+            assert_eq!(log.len(), 1, "{specs:?}");
+            assert_eq!(
+                (log[0].1.is_some(), log[0].2.is_some()),
+                expect,
+                "{specs:?}"
+            );
+        }
+    }
+
+    /// affine なしの LayerNorm は勾配バッファへ書かないため、その後の最初の dW の `Unsupported` や capture 衝突は
+    /// 書き込み前の失敗のまま扱われ、poison せず再試行も省かれない（#4387 レビュー指摘）。
+    #[test]
+    fn bare_ln_does_not_mark_gradients_written() {
+        let specs = [L(5, Activation::Relu), Bare];
+        let (tape, mut store, _c) = setup_ln(Fault::FirstDwUnsupported, false, &specs);
+        let err = run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// 末尾 LayerNorm の backward が `Unsupported`（最初の勾配書き込みより前）: そのまま返り、poison せず、
+    /// params・velocity・`step_count`・`sgd_used` が不変。中間バッファは GPU 完了まで保持する。
+    #[test]
+    fn ln_trailing_backward_unsupported_is_a_pre_write_failure() {
+        let specs = [L(5, Activation::Relu), N];
+        let (tape, mut store, c) = setup_ln(Fault::LnBwdUnsupported, false, &specs);
+        let err = run_nodes(&tape, &mut store, &specs, &cfg(0.9)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        assert!(!store.sgd_used);
+        assert!(store.velocity.is_none());
+        assert_eq!(count(&c.sgd), 0);
+        assert_eq!(count(&c.dw), 0, "勾配は書いていない");
+        // forward 出力 2 + dPred + loss が退避される（encode 済みの GPU 作業が触れうる）。
+        assert!(
+            store.train_chain_hold.len() >= 4,
+            "{}",
+            store.train_chain_hold.len()
+        );
+    }
+
+    /// 中間 LayerNorm の backward が `Unsupported`（最初の dW の後）: `KernelLaunchFailed` へ変換して区別し、
+    /// store は poison される。SGD 段には到達しない。
+    #[test]
+    fn ln_middle_backward_unsupported_after_write_is_converted_and_poisons() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::LnBwdUnsupported, false, &specs);
+        let err = run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
+        assert_eq!(count(&c.sgd), 0);
+        assert_eq!(store.step_count, 0);
+        // forward 出力 3・dPred・loss・d_input が退避される。
+        assert!(
+            store.train_chain_hold.len() >= 6,
+            "{}",
+            store.train_chain_hold.len()
+        );
+    }
+
+    /// LayerNorm forward の `Unsupported` は書き込み前の失敗（forward はどの勾配書き込みよりも前）。
+    #[test]
+    fn ln_forward_unsupported_is_a_pre_write_failure() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::LnFwdUnsupported, false, &specs);
+        let err = run_nodes(&tape, &mut store, &specs, &cfg(0.0)).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        assert_eq!(count(&c.dw), 0);
+        assert_eq!(count(&c.sgd), 0);
+        assert_eq!(
+            store.train_chain_hold.len(),
+            1,
+            "encode 済みの Linear 出力を保持する"
+        );
+    }
+
+    /// 静的検査: 位置規則・eps・形状・被覆・weight tying・hidden 不一致。
+    #[test]
+    fn ln_plan_rejects_invalid_node_lists_before_any_write() {
+        // 活性化なしの Linear の直後が Linear: 従来どおり `Unsupported`。直後が LayerNorm なら通る。
+        let (tape, mut store, c) = setup_ln(
+            Fault::None,
+            false,
+            &[L(5, Activation::None), L(2, Activation::None)],
+        );
+        let r = run_nodes(
+            &tape,
+            &mut store,
+            &[L(5, Activation::None), L(2, Activation::None)],
+            &cfg(0.0),
+        );
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert_eq!(count(&c.forward), 0);
+        // eps は有限かつ 0 以上。
+        let specs = [L(5, Activation::Relu), N];
+        for eps in [f32::NAN, f32::INFINITY, -1.0] {
+            let (tape, mut store, c) = setup_ln(Fault::None, false, &specs);
+            let r = run_nodes_eps(&tape, &mut store, &specs, eps, &cfg(0.0));
+            assert!(
+                matches!(r, Err(BackendError::InvalidArgument(_))),
+                "{eps}: {r:?}"
+            );
+            assert_eq!(count(&c.forward), 0);
+        }
+        // γ の shape が直前の出力幅と違う（hidden 不一致）: store を別構成で作って渡す。
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault: Fault::None,
+            into_supported: false,
+            into_stale: false,
+        }));
+        let ps = [t(&[D_IN, 5]), t(&[5]), t(&[4]), t(&[4])];
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let mut store = DeviceParamStore::new(&tape, &refs).unwrap();
+        let r = run_nodes(&tape, &mut store, &[L(5, Activation::Relu), N], &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        assert_eq!(count(&c.forward), 0);
+        // LayerNorm の slot を覆わない（Bare の LayerNorm なのに store に γ・β がある）: `Unsupported`。
+        let (tape, mut store, _c) = setup_ln(Fault::None, false, &[L(5, Activation::Relu), N]);
+        let r = run_nodes_via_leaves(&tape, &mut store, |leaves| {
+            vec![
+                ResidentChainNode::Linear {
+                    weight: &leaves[0],
+                    bias: Some(&leaves[1]),
+                    act: Activation::Relu,
+                },
+                ResidentChainNode::LayerNorm {
+                    weight: None,
+                    bias: None,
+                    eps: eps_ok(),
+                },
+            ]
+        });
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        // weight tying（同じ γ を 2 つの LayerNorm で共有）。
+        let (tape, mut store, _c) = setup_ln(Fault::None, false, &[L(5, Activation::Relu), N]);
+        let r = run_nodes_via_leaves(&tape, &mut store, |leaves| {
+            vec![
+                ResidentChainNode::Linear {
+                    weight: &leaves[0],
+                    bias: Some(&leaves[1]),
+                    act: Activation::Relu,
+                },
+                ResidentChainNode::LayerNorm {
+                    weight: Some(&leaves[2]),
+                    bias: Some(&leaves[3]),
+                    eps: eps_ok(),
+                },
+                ResidentChainNode::LayerNorm {
+                    weight: Some(&leaves[2]),
+                    bias: None,
+                    eps: eps_ok(),
+                },
+            ]
+        });
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+    }
+
+    /// 任意のノード列（leaves から組む）を `_once` で走らせる。
+    fn run_nodes_via_leaves<'t>(
+        tape: &'t Tape,
+        store: &mut DeviceParamStore,
+        build: impl for<'a> Fn(&'a [ResidentLeaf<'t>]) -> Vec<ResidentChainNode<'a, 't>>,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let x = store.upload_resident_input(tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(tape, &t(&[M, 5])).unwrap();
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let nodes = build(&leaves);
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, &x, &y, &nodes, mode, true)
+    }
+
+    /// 新しい位置述語は、Linear だけの列（`next_is_layer_norm == false`）では従来の
+    /// `check_chain_layer_activation` と判定（成否）が一致する。
+    #[test]
+    fn node_activation_predicate_matches_the_linear_only_predicate() {
+        let acts = [
+            Activation::None,
+            Activation::Relu,
+            Activation::Sigmoid,
+            Activation::Tanh,
+            Activation::Gelu,
+        ];
+        for act in acts {
+            for is_last in [false, true] {
+                for allow in [false, true] {
+                    let old = check_chain_layer_activation(0, act, is_last, allow).is_ok();
+                    let new = check_node_activation(0, act, is_last, false, allow).is_ok();
+                    assert_eq!(old, new, "{act:?} last={is_last} allow={allow}");
+                }
+            }
+        }
+        // 直後が LayerNorm なら活性化なしを許す（それ以外の判定は従来どおり）。
+        assert!(check_node_activation(0, Activation::None, false, true, true).is_ok());
+        assert!(check_node_activation(0, Activation::None, false, false, true).is_err());
+        assert!(check_node_activation(0, Activation::Relu, false, true, false).is_ok());
+    }
+
+    /// `ChainStep` 列の既存入口は、`steps_as_nodes` を経由しても従来と同じ計画（`Linear` だけ）になる。
+    #[test]
+    fn linear_only_node_kinds_are_all_zero() {
+        let (tape, mut store, _c) = setup(Fault::None);
+        run(&tape, &mut store, &ACTS, &cfg(0.0)).unwrap();
+        let b = store.train_chain_bufs.as_ref().unwrap();
+        assert_eq!(
+            b.key.2,
+            vec![0u8, 0, 0],
+            "Linear だけの鍵は従来と同値（種別は全て 0）"
+        );
+        assert!(b.ln_dx.is_empty());
+    }
+
+    /// LayerNorm を含むチェーンは Graph capture を試さない（capture 本体は LayerNorm 部品を持たない）。
+    #[test]
+    fn ln_chain_never_tries_capture() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, 2])).unwrap();
+        run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        for _ in 0..3 {
+            run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.cap_calls), 0);
+        assert_eq!(count(&c.sgd), 4);
+    }
+
+    /// 再利用: 同じノード列の 2 step 目以降は LayerNorm の出力・dx を `_into` で再利用し（確保版の呼び出しは
+    /// 増えない）、ノード種別の並びが変わると作り直す。
+    #[test]
+    fn ln_buffers_are_reused_in_steady_state_and_rebuilt_when_kinds_change() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, 2])).unwrap();
+        run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        let (fwd1, bwd1) = (count(&c.ln_fwd), count(&c.ln_bwd));
+        assert_eq!((fwd1, bwd1), (1, 1), "初回は確保版で確保して能力を確定する");
+        for _ in 0..2 {
+            run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+        }
+        assert_eq!(
+            (count(&c.ln_fwd), count(&c.ln_bwd)),
+            (fwd1, bwd1),
+            "定常は `_into` だけ（確保版を呼ばない）"
+        );
+        assert_eq!(
+            count(&c.ln_into),
+            2 + 2 * 2,
+            "初回プローブ 2 回 + 2 step × 2 部品"
+        );
+        let b = store.train_chain_bufs.as_ref().unwrap();
+        assert_eq!(b.key.2, vec![0u8, 2, 0]);
+        assert_eq!((b.ln_dx.len(), b.outs.len()), (1, 3));
+    }
+
+    /// 構成だけが変わる step（ノード種別の並びが変わる）でも古い形状のバッファを読まず、動く。
+    #[test]
+    fn ln_chain_with_changed_node_kinds_runs_with_fresh_buffers() {
+        let a = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let b = [L(5, Activation::None), N, L(2, Activation::None)];
+        // 同じ shape の param 構成（L(5)→N→L(2)）なので同じ store を使える。
+        let (tape, mut store, _c) = setup_ln(Fault::None, true, &a);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, 2])).unwrap();
+        for specs in [&a[..], &b[..], &a[..], &b[..]] {
+            run_nodes_io(&tape, &mut store, &x, &y, specs, eps_ok(), &cfg(0.9)).unwrap();
+        }
+        assert_eq!(store.step_count, 4);
+        store.check_not_poisoned().unwrap();
     }
 
     // ---- イシュー #4380: 常駐チェーンの Conv2d forward（検証入口）----------------------------------
