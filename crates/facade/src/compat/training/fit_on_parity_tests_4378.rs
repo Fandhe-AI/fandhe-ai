@@ -2474,20 +2474,23 @@ mod metal {
                 _ => 2 * p,
             };
             let m = if cfg.metrics { 2 } else { 1 };
-            // c_e の合計: スナップショットを要する callback が実際に取得を試みた回数（保存・改善の実記録から）。
-            let es_n = if cfg.restore {
-                es_trace(&o.hist.loss, ES_PATIENCE, ES_MIN_DELTA)
-                    .0
-                    .iter()
-                    .filter(|x| **x)
-                    .count()
+            // c_e: いずれかの callback が改善した epoch の数（和集合）。run_fit_on は shared_epoch_snapshot で
+            // epoch ごとに 1 つのスナップショットを全 callback で共有するため、callback ごとの和では過大になる。
+            let es_t: Vec<bool> = if cfg.restore {
+                es_trace(&o.hist.loss, ES_PATIENCE, ES_MIN_DELTA).0
             } else {
-                0
+                Vec::new()
             };
-            let ck_n = o.save_trace.iter().filter(|x| **x).count();
-            let vm_n = accuracy_series(&o.hist.val_metrics)
-                .map_or(0, |a| max_trace(&a).0.iter().filter(|x| **x).count());
-            let ce = es_n + ck_n + vm_n;
+            let ck_t: Vec<bool> = o.save_trace.clone();
+            let vm_t: Vec<bool> =
+                accuracy_series(&o.hist.val_metrics).map_or_else(Vec::new, |a| max_trace(&a).0);
+            let ce = (0..es_t.len().max(ck_t.len()).max(vm_t.len()))
+                .filter(|&i| {
+                    [&es_t, &ck_t, &vm_t]
+                        .iter()
+                        .any(|t| t.get(i).copied().unwrap_or(false))
+                })
+                .count();
             let bound_h2d = (p + s_state) + e * 2 * (bt + bv);
             let bound_d2h = e * (bt + bv * m) + p * ce + p + s_state;
             let bound_waits = e * (bt + bv * m) + ce + 1;

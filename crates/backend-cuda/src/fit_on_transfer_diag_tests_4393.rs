@@ -148,7 +148,11 @@ fn run_case(case: &Case) {
     let mut h2d_uploads = 0u64;
 
     // 開始時: store 構築と葉の取得（fit_on_loop の `init_device_param_store`・`snapshot_resident_params`）。
+    // store 構築の初期 upload も H2D 全体（`h2d_wall_us`・`h2d_upload_calls`）に含めるため時間を測り 1 回と数える。
+    let t_store = Instant::now();
     let (mut store, sec_start) = measure(|| DeviceParamStore::new(&tape, &refs).expect("store"));
+    h2d_time += t_store.elapsed();
+    h2d_uploads += 1;
     let leaves: Vec<ResidentLeaf<'_>> = store.snapshot_resident_params(&tape).expect("leaves");
     let steps = [
         (&leaves[0], Some(&leaves[1]), Activation::Relu),
@@ -171,6 +175,19 @@ fn run_case(case: &Case) {
         *n += 1;
         r
     };
+    // CE の target 転送（`upload_class_targets` 直呼び）も同じ計測に入れる（RULE §5「全 upload 呼び出しの合計」）。
+    let upload_y_ce = |store: &DeviceParamStore,
+                       n: usize,
+                       tag: &str,
+                       time: &mut Duration,
+                       cnt: &mut u64|
+     -> ResidentInput {
+        let t0 = Instant::now();
+        let r = upload_class_targets(store, &tape, &labels(n, out), out, n).expect(tag);
+        *time += t0.elapsed();
+        *cnt += 1;
+        r
+    };
 
     for epoch in 0..EPOCHS {
         // 学習: バッチ 4・4・3（B_t=3）。
@@ -182,8 +199,7 @@ fn run_case(case: &Case) {
                 let (r, sec) = measure(|| {
                     let x_res = upload_x(&store, &xb, &mut h2d_time, &mut h2d_uploads);
                     let y_res: ResidentInput = if case.ce {
-                        upload_class_targets(&store, &tape, &labels(n, out), out, n)
-                            .expect("upload y")
+                        upload_y_ce(&store, n, "upload y", &mut h2d_time, &mut h2d_uploads)
                     } else {
                         upload_x(
                             &store,
@@ -220,7 +236,7 @@ fn run_case(case: &Case) {
             let (res, sec_one) = measure(|| {
                 let x_res = upload_x(&store, &xb, &mut h2d_time, &mut h2d_uploads);
                 let y_res: ResidentInput = if case.ce {
-                    upload_class_targets(&store, &tape, &labels(n, out), out, n).expect("val y")
+                    upload_y_ce(&store, n, "val y", &mut h2d_time, &mut h2d_uploads)
                 } else {
                     upload_x(
                         &store,
