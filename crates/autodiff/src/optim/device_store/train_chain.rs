@@ -68,6 +68,17 @@
 //!   - **対応バックエンドは CPU だけ**（CUDA・Metal・ROCm は既定の `Unsupported`。デバイス入出力の起動経路に
 //!     新しい `unsafe` が要るため、決定記録 §14 に従い本イシューでは実装しない）。Graph capture は試さない
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
+//! - **Embedding ノード（イシュー #4388）**: 同じ内部入口で、ノード 0 にだけ [`ResidentChainNode::Embedding`]
+//!   （重み `[V, D]`・`padding_idx` 任意）を置ける（ノード 1 以降は `Unsupported`）。入力 `x` は
+//!   `upload_embedding_ids` が検証して置いた `[m]` の ids ハンドルだけ（生の f32 入力・CE 目標・別の語彙数で
+//!   検証したハンドルは `InvalidArgument`）。直後に Linear・LayerNorm を置け、Embedding だけの 1 ノード列
+//!   （出力 `[m, D]` をそのまま予測にする）も許す。
+//!   - 部品: `embedding_forward_device_*`（`PART_EMB`）・`embedding_backward_device_tracked`。backward は
+//!     重み勾配を勾配連結バッファの範囲へ**上書き**する（ids の行優先順の `f64` 蓄積・`padding_idx` 行は 0）。
+//!     dx は作らない。書き込み前（Embedding だけのチェーンの backward・forward）の `Unsupported` は poison せず、
+//!     書き込み後の Embedding backward の `Unsupported` は `KernelLaunchFailed` へ変換する
+//!   - **対応バックエンドは CPU だけ**（理由は LayerNorm と同じ）。Graph capture は試さない（`capturable` が
+//!     Linear 以外を含む列を除く）。対応外: ids の rank 2（`[batch, seq]`）・weight tying
 //! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
 //!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d だけの列**（Linear・LayerNorm との混在は
 //!   `Unsupported`。Flatten 経由は #4385）・損失は MSE だけ（CE は `InvalidArgument`）・活性化は `None`・`Relu`
@@ -147,8 +158,8 @@
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{
-    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, MseReduction, SgdStepConfig,
-    TrainChainCaptureLayer, TrainChainCapturePlan,
+    Activation, BackendOps, Conv2dParams, DeviceMatrixLayout, EmbeddingGradTarget, MseReduction,
+    SgdStepConfig, TrainChainCaptureLayer, TrainChainCapturePlan,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -192,11 +203,22 @@ struct LnLayer {
     hidden: usize,
 }
 
-/// 検証済みの 1 ノード分の計画。Linear は従来どおり、LayerNorm（#4387）は別種のノード。
+/// 検証済みの Embedding 1 層分の計画（イシュー #4388）。重みは `[num_embeddings, dim]`。先頭ノードにだけ置け、
+/// 入力は検証済みの ids ハンドル（`upload_embedding_ids`）なので dx を作らない。
+#[derive(Debug, Clone, Copy)]
+struct EmbLayer {
+    w_slot: usize,
+    num_embeddings: usize,
+    dim: usize,
+    padding_idx: Option<usize>,
+}
+
+/// 検証済みの 1 ノード分の計画。Linear は従来どおり、LayerNorm（#4387）・Embedding（#4388）は別種のノード。
 #[derive(Debug, Clone, Copy)]
 enum ChainLayer {
     Linear(LinearLayer),
     LayerNorm(LnLayer),
+    Embedding(EmbLayer),
 }
 
 impl ChainLayer {
@@ -204,14 +226,14 @@ impl ChainLayer {
     fn act(&self) -> Activation {
         match self {
             ChainLayer::Linear(l) => l.act,
-            ChainLayer::LayerNorm(_) => Activation::None,
+            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => Activation::None,
         }
     }
 
     fn linear_plan(&self) -> Option<&LinearLayer> {
         match self {
             ChainLayer::Linear(l) => Some(l),
-            ChainLayer::LayerNorm(_) => None,
+            ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => None,
         }
     }
 }
@@ -236,6 +258,13 @@ pub enum ResidentChainNode<'a, 't> {
         weight: Option<&'a ResidentLeaf<'t>>,
         bias: Option<&'a ResidentLeaf<'t>>,
         eps: f32,
+    },
+    /// 行 gather の Embedding（イシュー #4388。`weight` は `[V, D]`）。**ノード 0 にだけ置ける**
+    /// （入力が ids のため。ノード 1 以降は `Unsupported`）。このとき `x` は `upload_embedding_ids` が置いた
+    /// 検証済み ids ハンドルだけを受ける。`padding_idx` の行は勾配を 0 にする（`Var::embedding` と同じ）。
+    Embedding {
+        weight: &'a ResidentLeaf<'t>,
+        padding_idx: Option<usize>,
     },
     /// `y = act(conv2d(x, weight) + bias)`（イシュー #4381。`x` は `[N, Cin, H, W]`）。`weight` は
     /// `[Cout, Cin/groups, kH, kW]`・`bias` は `[Cout]`、`params` の `kernel_size` は weight の `kH, kW` と
@@ -289,7 +318,10 @@ const PART_GELU_BWD: usize = 12;
 /// LayerNorm 部品（イシュー #4387）。forward・backward は別部品として能力をラッチする。
 const PART_LN: usize = 13;
 const PART_LN_BWD: usize = 14;
-const N_PARTS: usize = 15;
+/// Embedding forward 部品（イシュー #4388）。backward は出力バッファを確保しない（`grad` へ上書きするだけ）
+/// ので能力のラッチは要らない。
+const PART_EMB: usize = 15;
+const N_PARTS: usize = 16;
 
 /// チェーンの層が受ける活性化（中間層・末尾共通。#4371・#4372・#4373）。中間層は常にこの述語、末尾は `None` またはこの述語を満たすこと。
 fn chain_act_supported(act: Activation) -> bool {
@@ -384,7 +416,8 @@ fn check_node_activation(
 
 /// 各ノードの種別コード（[`ChainKey`] の第 3 要素）。バッファ再利用の添字・個数を決める構造だけを
 /// 表す: 0 = 「勾配の活性化 backward を持つ Linear、または最終ノードの Linear」、1 = 「活性化なしで
-/// 直後が LayerNorm の Linear（mask 後勾配を作らない）」、2 = LayerNorm（dx を作る）。Linear だけの
+/// 直後が LayerNorm の Linear（mask 後勾配を作らない）」、2 = LayerNorm（dx を作る）、3 = Embedding
+/// （出力だけを持ち dx を作らない。#4388）。Linear だけの
 /// 正しいチェーンでは全て 0（従来と同値の鍵）。
 fn node_kinds(layers: &[ChainLayer]) -> Vec<u8> {
     let last = layers.len().saturating_sub(1);
@@ -393,6 +426,7 @@ fn node_kinds(layers: &[ChainLayer]) -> Vec<u8> {
         .enumerate()
         .map(|(i, l)| match l {
             ChainLayer::LayerNorm(_) => 2,
+            ChainLayer::Embedding(_) => 3,
             ChainLayer::Linear(lin) if i != last && lin.act == Activation::None => 1,
             ChainLayer::Linear(_) => 0,
         })
@@ -1764,6 +1798,7 @@ impl DeviceParamStore {
         match l {
             ChainLayer::Linear(lin) => self.layout[lin.w_slot].shape.get(1).copied().unwrap_or(0),
             ChainLayer::LayerNorm(ln) => ln.hidden,
+            ChainLayer::Embedding(e) => e.dim,
         }
     }
 
@@ -1776,6 +1811,9 @@ impl DeviceParamStore {
                 .and_then(|l| l.shape.first().copied())
                 .unwrap_or(0),
             ChainLayer::LayerNorm(ln) => ln.hidden,
+            // Embedding の入力は ids（`[m]`）で幅を持たない。呼び出し側（`plan_train_chain`）は
+            // 先頭が Embedding のとき x の検査を別に分岐し、この値を使わない。
+            ChainLayer::Embedding(_) => 0,
         }
     }
 
@@ -1861,6 +1899,52 @@ impl DeviceParamStore {
                         act: *act,
                     })
                 }
+                ResidentChainNode::Embedding {
+                    weight,
+                    padding_idx,
+                } => {
+                    // 入力が ids のため先頭にだけ置ける（構造上の未対応。書き込み前の純粋な検査なので
+                    // poison しない）。
+                    if i != 0 {
+                        return Err(BackendError::Unsupported(format!(
+                            "DeviceParamStore::train_step_device_chain: layer {i}: Embedding is \
+                             supported only as the first node (its input is ids)"
+                        )));
+                    }
+                    if weight.tape_id != tape.id {
+                        return Err(BackendError::TapeMismatch);
+                    }
+                    let w = self.checked_resident_buffer(weight.store_id, weight.slot)?;
+                    let (v, d) = match w.shape() {
+                        [v, d] => (*v, *d),
+                        other => {
+                            return Err(invalid(format!(
+                                "layer {i}: Embedding weight must be rank 2, got shape {other:?}"
+                            )));
+                        }
+                    };
+                    if let Some(p) = padding_idx
+                        && *p >= v
+                    {
+                        return Err(invalid(format!(
+                            "layer {i}: Embedding padding_idx {p} is outside [0, {v})"
+                        )));
+                    }
+                    if v == 0 || d == 0 {
+                        return Err(BackendError::Unsupported(
+                            "DeviceParamStore::train_step_device_chain: Embedding with zero rows \
+                             or zero width is unsupported"
+                                .to_string(),
+                        ));
+                    }
+                    prev_n = Some(d);
+                    ChainLayer::Embedding(EmbLayer {
+                        w_slot: weight.slot,
+                        num_embeddings: v,
+                        dim: d,
+                        padding_idx: *padding_idx,
+                    })
+                }
                 ResidentChainNode::LayerNorm { weight, bias, eps } => {
                     for leaf in [weight, bias].into_iter().flatten() {
                         if leaf.tape_id != tape.id {
@@ -1920,6 +2004,7 @@ impl DeviceParamStore {
             let slots: Vec<usize> = match &planned {
                 ChainLayer::Linear(l) => std::iter::once(l.w_slot).chain(l.b_slot).collect(),
                 ChainLayer::LayerNorm(l) => l.w_slot.into_iter().chain(l.b_slot).collect(),
+                ChainLayer::Embedding(e) => vec![e.w_slot],
             };
             for slot in slots {
                 match seen.get_mut(slot) {
@@ -1947,16 +2032,42 @@ impl DeviceParamStore {
         // 入力の形状: x は rank 2 で列数が第 1 ノードの入力幅、y は [m, n_last]。
         let first_k = self.chain_layer_in_width(&layers[0]);
         let (xs, ys) = (x.shape(), y.shape());
-        if xs.len() != 2 {
-            return Err(invalid(format!("x must be rank 2, got shape {xs:?}")));
-        }
-        if xs[1] != first_k {
-            return Err(BackendError::ShapeMismatch(
-                fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
-                    lhs: xs.to_vec(),
-                    rhs: vec![first_k],
-                },
-            ));
+        if let ChainLayer::Embedding(e) = &layers[0] {
+            // 先頭が Embedding（#4388）: x は `[m]` の検証済み ids ハンドルだけ。生の f32 入力・CE 目標
+            // ハンドル・別の語彙数で検証したハンドルは、部品へ届く前にここで拒否する（A03/A08）。
+            if xs.len() != 1 {
+                return Err(invalid(format!(
+                    "x must be rank 1 (ids) when the first node is Embedding, got shape {xs:?}"
+                )));
+            }
+            match (x.embedding_ids(), x.class_targets()) {
+                (Some(v), None) if v == e.num_embeddings => {}
+                (Some(v), None) => {
+                    return Err(invalid(format!(
+                        "embedding ids were validated for {v} rows but the weight has {}",
+                        e.num_embeddings
+                    )));
+                }
+                _ => {
+                    return Err(invalid(
+                        "Embedding needs ids uploaded by upload_embedding_ids (a raw resident \
+                         input or class targets are not accepted)"
+                            .to_string(),
+                    ));
+                }
+            }
+        } else {
+            if xs.len() != 2 {
+                return Err(invalid(format!("x must be rank 2, got shape {xs:?}")));
+            }
+            if xs[1] != first_k {
+                return Err(BackendError::ShapeMismatch(
+                    fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                        lhs: xs.to_vec(),
+                        rhs: vec![first_k],
+                    },
+                ));
+            }
         }
         let n_last = prev_n.unwrap_or(0);
         match loss_kind {
@@ -2011,6 +2122,27 @@ impl DeviceParamStore {
         for (i, node) in layers.iter().enumerate() {
             let l = match node {
                 ChainLayer::Linear(l) => l,
+                ChainLayer::Embedding(e) => {
+                    // Embedding（#4388）。先頭ノードで、入力 `x_buf` は検証済み ids `[m]`。前活性値は持たない。
+                    let w = self
+                        .checked_resident_buffer(self.store_id, e.w_slot)
+                        .map_err(|er| (er, written))?;
+                    scratch.pre.push(None);
+                    let ids_view =
+                        DeviceBufferView::new(x_buf, 0, x_buf.shape()).map_err(|e| (e, written))?;
+                    let reuse = scratch.reuse.outs.pop_front();
+                    let out = produce_part(
+                        PART_EMB,
+                        &mut scratch.caps,
+                        reuse,
+                        &mut scratch.hold,
+                        &mut |o| ops.embedding_forward_device_into_tracked(ids_view, w, o, token),
+                        &mut || ops.embedding_forward_device_tracked(ids_view, w, token),
+                    )
+                    .map_err(|e| (e, written))?;
+                    scratch.outs.push(out);
+                    continue;
+                }
                 ChainLayer::LayerNorm(ln) => {
                     // LayerNorm（#4387）。前活性値は持たない（スロットの添字を層番号とそろえるため `None`）。
                     let w = self.ln_param_view(ln.w_slot).map_err(|e| (e, written))?;
@@ -2313,6 +2445,54 @@ impl DeviceParamStore {
                     // しても完了前に drop されプールが再利用しないよう、成功直後に scratch へ移す。
                     scratch.t.push(t);
                 }
+                ChainLayer::Embedding(e) => {
+                    // Embedding の backward（#4388）。先頭ノードなので dx は作らない（入力は ids）。
+                    // 勾配の出所: 最終ノードなら dPred（行優先）、直後が Linear ならその d_input `t`
+                    // （転置格納）、直後が LayerNorm ならその dx（行優先）。
+                    let (g_buf, g_layout) = if i == n_layers - 1 {
+                        (scratch.dpred.as_ref(), DeviceMatrixLayout::RowMajor)
+                    } else if matches!(layers[i + 1], ChainLayer::Linear(_)) {
+                        (scratch.t.last(), DeviceMatrixLayout::Transposed)
+                    } else {
+                        (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
+                    };
+                    let g_buf = g_buf.ok_or_else(|| {
+                        (
+                            invalid(
+                                "gradient chain buffer is missing (internal error)".to_string(),
+                            ),
+                            written,
+                        )
+                    })?;
+                    let g_view =
+                        DeviceBufferView::new(g_buf, 0, g_buf.shape()).map_err(|e| (e, written))?;
+                    let ids_view =
+                        DeviceBufferView::new(src, 0, src.shape()).map_err(|e| (e, written))?;
+                    let target = EmbeddingGradTarget {
+                        offset: self.layout[e.w_slot].offset,
+                        num_embeddings: e.num_embeddings,
+                        padding_idx: e.padding_idx,
+                    };
+                    ops.embedding_backward_device_tracked(
+                        ids_view, g_view, g_layout, target, grad, token,
+                    )
+                    // 最初の書き込みより後の `Unsupported` は書き込み前のフォールバック条件ではないため
+                    // `KernelLaunchFailed` へ変換する（LayerNorm backward と同じ扱い）。Embedding だけの
+                    // チェーンは書き込み前なので、そのまま返って poison しない。
+                    .map_err(|er| match er {
+                        BackendError::Unsupported(msg) if written => {
+                            BackendError::KernelLaunchFailed(format!(
+                                "DeviceParamStore::train_step_device_chain: Embedding backward \
+                                 reported Unsupported after the gradient write (do not fall \
+                                 back): {msg}"
+                            ))
+                        }
+                        other => other,
+                    })
+                    .map_err(|er| (er, written))?;
+                    written = true;
+                    continue;
+                }
                 ChainLayer::LayerNorm(ln) => {
                     // LayerNorm の backward（#4387）。勾配の出所: 最終ノードなら dPred（行優先）、
                     // 直後が Linear ならその d_input `t`（転置格納）、直後が LayerNorm ならその dx（行優先）。
@@ -2404,7 +2584,10 @@ impl DeviceParamStore {
             // 直前ノードの出力についての勾配（Linear 消費側は転置格納の `t`、LayerNorm 消費側は行優先の dx）。
             let (g_prev_buf, g_prev_layout) = match &layers[i] {
                 ChainLayer::Linear(_) => (scratch.t.last(), DeviceMatrixLayout::Transposed),
-                ChainLayer::LayerNorm(_) => (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor),
+                // Embedding は上の腕で `continue` 済み（先頭ノードで dx を作らない）。
+                ChainLayer::LayerNorm(_) | ChainLayer::Embedding(_) => {
+                    (scratch.ln_dx.last(), DeviceMatrixLayout::RowMajor)
+                }
             };
             let g_prev_buf = g_prev_buf.ok_or_else(|| {
                 (
@@ -2591,6 +2774,60 @@ pub fn upload_class_targets(
     ))
 }
 
+/// Embedding の ids（`Tensor<i32>`・shape `[batch]`）を検証し、f32 に符号化して **1 回だけ** H2D する
+/// （イシュー #4388。決定記録 `docs/compat-gpu-fit-entry-decision.md` §17）。常駐チェーンの先頭 Embedding
+/// ノードはこのハンドルだけを `x` として受ける（生の f32 入力・CE 目標を ids として受けない。A03/A08）。
+/// 戻りのハンドルは `num_embeddings`（重みの行数 `V`）を覚え、チェーンの事前検証が weight の行数との
+/// 一致を強制する。
+///
+/// # 判定順（H2D より前にすべて済ませる）
+/// 1. shape が `[batch]` と完全一致すること（rank・長さの不一致は `require_same_shape` の
+///    `ShapeError::ShapeMismatch`）
+/// 2. 全 id が `0 <= id < num_embeddings`（`Var::embedding` と同じ `InvalidArgument`）
+/// 3. id が 2^24 を超えるとき（f32 で厳密に表せない）だけ `Unsupported`（H2D は起きない）
+/// 4. 符号化（`id as f32`）して upload
+pub fn upload_embedding_ids(
+    store: &DeviceParamStore,
+    tape: &Tape,
+    ids: &fandhe_ai_tensor_core::Tensor<i32>,
+    num_embeddings: usize,
+    batch: usize,
+) -> Result<ResidentInput, crate::AutodiffError> {
+    use crate::AutodiffError;
+    store.check_not_poisoned()?;
+    store.check_device(tape)?;
+    fandhe_ai_tensor_core::require_same_shape(ids.shape(), &[batch])?;
+    let values = crate::eval::dense_vec_i32(ids);
+    for &v in &values {
+        if v < 0 || (v as usize) >= num_embeddings {
+            return Err(AutodiffError::InvalidArgument(format!(
+                "Var::embedding: index 添字 {v} が範囲 [0, {num_embeddings}) を外れている"
+            )));
+        }
+    }
+    // f32 で厳密に表せる整数の上限（2^24）。範囲検証済みなので `v >= 0`。
+    const F32_EXACT_MAX: i64 = 1 << 24;
+    if let Some(v) = values.iter().find(|&&v| i64::from(v) > F32_EXACT_MAX) {
+        return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
+            "upload_embedding_ids: id {v} exceeds 2^24 and cannot be encoded exactly as f32"
+        ))));
+    }
+    let mem = tape.ops().memory_ops().ok_or_else(|| {
+        AutodiffError::Backend(BackendError::Unsupported(
+            "upload_embedding_ids: backend does not implement MemoryOps".to_string(),
+        ))
+    })?;
+    let encoded: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+    let host = fandhe_ai_tensor_core::Tensor::new(encoded, ids.shape())?;
+    let buf = mem.upload(&host)?;
+    Ok(ResidentInput::new_embedding_ids(
+        buf,
+        store.store_id,
+        store.device,
+        num_embeddings,
+    ))
+}
+
 /// [`train_step_device_chain_with_loss`] の事前検証だけ（副作用なし）。
 pub fn validate_train_step_device_chain_with_loss<'t>(
     store: &DeviceParamStore,
@@ -2655,6 +2892,13 @@ mod tests {
         ln_into: AtomicUsize,
         /// 確保版 LayerNorm backward が受けた `(g のレイアウト, dγ の offset, dβ の offset)`。
         ln_bwd_log: Mutex<Vec<LnBwdRecord>>,
+        /// Embedding 部品の確保版 forward／backward の呼び出し回数（イシュー #4388）。
+        emb_fwd: AtomicUsize,
+        emb_bwd: AtomicUsize,
+        /// Embedding forward の `_into_tracked` 版の呼び出し回数。
+        emb_into: AtomicUsize,
+        /// Embedding backward が受けた `(g のレイアウト, 勾配の置き場)`。
+        emb_bwd_log: Mutex<Vec<(DeviceMatrixLayout, EmbeddingGradTarget)>>,
         /// Conv2d 部品（forward・dW〈db 込み〉・dX）の呼び出し回数（イシュー #4381）。
         conv_fwd: AtomicUsize,
         conv_dw: AtomicUsize,
@@ -2774,6 +3018,10 @@ mod tests {
         LnFwdUnsupported,
         /// LayerNorm backward が `Unsupported`（末尾なら書き込み前・中間なら最初の dW の後。#4387）。
         LnBwdUnsupported,
+        /// Embedding forward が `Unsupported`（どの勾配書き込みよりも前。#4388）。
+        EmbFwdUnsupported,
+        /// Embedding backward が `Unsupported`（単体なら書き込み前・直後にノードがあれば最初の dW の後。#4388）。
+        EmbBwdUnsupported,
         /// Conv2d 部品を実装する（#4381）。これ以外の fault では Conv2d 部品は既定どおり `Unsupported`
         /// （#4380 の検証入口のテストが前提とする挙動）。
         ConvOk,
@@ -3267,6 +3515,46 @@ mod tests {
         ) -> Result<(), BackendError> {
             self.c.ln_into.fetch_add(1, Ordering::SeqCst);
             self.run_into_part(t)
+        }
+        fn embedding_forward_device_tracked(
+            &self,
+            ids: DeviceBufferView<'_>,
+            w: DeviceBufferView<'_>,
+            t: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.emb_fwd.fetch_add(1, Ordering::SeqCst);
+            self.note(t);
+            if self.fault == Fault::EmbFwdUnsupported {
+                return Err(BackendError::Unsupported("mock emb fwd".into()));
+            }
+            Ok(buf(&[ids.shape()[0], w.shape()[1]], 5.0))
+        }
+        fn embedding_forward_device_into_tracked(
+            &self,
+            _ids: DeviceBufferView<'_>,
+            _w: DeviceBufferView<'_>,
+            _out: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.c.emb_into.fetch_add(1, Ordering::SeqCst);
+            self.run_into_part(t)
+        }
+        fn embedding_backward_device_tracked(
+            &self,
+            _ids: DeviceBufferView<'_>,
+            _g: DeviceBufferView<'_>,
+            g_layout: DeviceMatrixLayout,
+            target: EmbeddingGradTarget,
+            _grad: &mut DeviceBuffer<f32>,
+            t: &DispatchFailureCell,
+        ) -> Result<(), BackendError> {
+            self.c.emb_bwd.fetch_add(1, Ordering::SeqCst);
+            self.c.emb_bwd_log.lock().unwrap().push((g_layout, target));
+            self.note(t);
+            if self.fault == Fault::EmbBwdUnsupported {
+                return Err(BackendError::Unsupported("mock emb bwd".into()));
+            }
+            Ok(())
         }
         fn conv2d_forward_device_tracked(
             &self,
@@ -7058,6 +7346,279 @@ mod tests {
             (r.unwrap().0.to_bits(), counts)
         };
         assert_eq!(run(true), run(false));
+    }
+
+    // ---- イシュー #4388: Embedding ノード（記録型モックによる構造・失敗境界・静的検査・再利用） ----
+
+    const VOCAB: usize = 6;
+
+    /// 先頭 Embedding `[VOCAB, D_IN]` ＋ `lins`（出力幅・活性化）の Linear 列の param shape（slot 順）。
+    fn emb_param_shapes(lins: &[(usize, Activation)]) -> Vec<Vec<usize>> {
+        let mut out = vec![vec![VOCAB, D_IN]];
+        let mut cur = D_IN;
+        for (n, _) in lins {
+            out.push(vec![cur, *n]);
+            out.push(vec![*n]);
+            cur = *n;
+        }
+        out
+    }
+
+    fn setup_emb(
+        fault: Fault,
+        into_supported: bool,
+        lins: &[(usize, Activation)],
+    ) -> (Tape, DeviceParamStore, Arc<Counters>) {
+        let c = Arc::new(Counters::default());
+        let tape = Tape::new_with_ops(Box::new(Rec {
+            c: Arc::clone(&c),
+            fault,
+            into_supported,
+            into_stale: false,
+        }));
+        let ps: Vec<Tensor<f32>> = emb_param_shapes(lins).iter().map(|s| t(s)).collect();
+        let refs: Vec<&Tensor<f32>> = ps.iter().collect();
+        let store = DeviceParamStore::new(&tape, &refs).unwrap();
+        (tape, store, c)
+    }
+
+    fn emb_ids(
+        tape: &Tape,
+        store: &DeviceParamStore,
+        v: &[i32],
+        vocab: usize,
+    ) -> Result<ResidentInput, crate::AutodiffError> {
+        let ids = fandhe_ai_tensor_core::Tensor::new(v.to_vec(), &[v.len()]).unwrap();
+        upload_embedding_ids(store, tape, &ids, vocab, v.len())
+    }
+
+    /// Embedding → `lins` の 1 step（`_once`。待機なし）。`x` を差し替えられる。
+    fn run_emb_io(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        x: &ResidentInput,
+        padding_idx: Option<usize>,
+        lins: &[(usize, Activation)],
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let n_last = lins.last().map_or(D_IN, |(n, _)| *n);
+        let y = store.upload_resident_input(tape, &t(&[M, n_last])).unwrap();
+        let leaves = store.snapshot_resident_params(tape).unwrap();
+        let mut nodes = vec![ResidentChainNode::Embedding {
+            weight: &leaves[0],
+            padding_idx,
+        }];
+        for (i, (_, act)) in lins.iter().enumerate() {
+            nodes.push(ResidentChainNode::Linear {
+                weight: &leaves[1 + 2 * i],
+                bias: Some(&leaves[2 + 2 * i]),
+                act: *act,
+            });
+        }
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        store.train_step_device_chain_nodes_once(tape, x, &y, &nodes, mode, true)
+    }
+
+    fn run_emb(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        padding_idx: Option<usize>,
+        lins: &[(usize, Activation)],
+        config: &SgdConfig,
+    ) -> Result<TrainStepLoss, BackendError> {
+        let x = emb_ids(tape, store, &[0, 1, 1, 5], VOCAB).unwrap();
+        run_emb_io(tape, store, &x, padding_idx, lins, config)
+    }
+
+    const EMB_LINS: [(usize, Activation); 2] =
+        [(D_HID, Activation::Relu), (D_OUT, Activation::None)];
+
+    /// 先頭 Embedding: forward・backward を 1 回ずつ呼び、backward の勾配は直後が Linear なら転置格納、
+    /// 置き場は slot の offset・語彙数・`padding_idx`。Embedding の dx は作らない。
+    #[test]
+    fn emb_first_node_encodes_parts_with_transposed_upstream_gradient() {
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        run_emb(&tape, &mut store, Some(1), &EMB_LINS, &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.emb_fwd), 1);
+        assert_eq!(count(&c.emb_bwd), 1);
+        assert_eq!(count(&c.forward), 2);
+        assert_eq!(count(&c.dw), 2);
+        assert_eq!(
+            count(&c.lhs),
+            2,
+            "node 1 と node 2 の Linear が d_input を作る"
+        );
+        assert_eq!(
+            count(&c.mask),
+            1,
+            "Embedding には活性化 backward を掛けない"
+        );
+        assert_eq!(count(&c.sgd), 1);
+        let target = EmbeddingGradTarget {
+            offset: store.layout[0].offset,
+            num_embeddings: VOCAB,
+            padding_idx: Some(1),
+        };
+        assert_eq!(
+            *c.emb_bwd_log.lock().unwrap(),
+            vec![(TR, target)],
+            "直後が Linear の d_input は転置格納"
+        );
+        assert_eq!(store.step_count, 1);
+    }
+
+    /// Embedding だけの 1 ノード列: dPred が行優先のまま backward へ入る。dW・d_input は無い。
+    #[test]
+    fn emb_only_chain_uses_row_major_dpred() {
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &[]);
+        let x = emb_ids(&tape, &store, &[0, 1, 1, 5], VOCAB).unwrap();
+        run_emb_io(&tape, &mut store, &x, None, &[], &cfg(0.0)).unwrap();
+        assert_eq!(count(&c.emb_fwd), 1);
+        assert_eq!(count(&c.emb_bwd), 1);
+        assert_eq!(count(&c.dw) + count(&c.lhs) + count(&c.mask), 0);
+        assert_eq!(c.emb_bwd_log.lock().unwrap()[0].0, RM);
+        assert_eq!(count(&c.sgd), 1);
+    }
+
+    /// 事前検査: 位置・入力ハンドル・語彙数・rank・`padding_idx` は encode 前に拒否（デバイス演算なし・poison なし）。
+    #[test]
+    fn emb_plan_rejects_invalid_inputs_before_any_encode() {
+        let untouched = |c: &Counters, store: &DeviceParamStore| {
+            assert_eq!(count(&c.emb_fwd) + count(&c.forward) + count(&c.emb_bwd), 0);
+            store.check_not_poisoned().unwrap();
+            assert_eq!(store.step_count, 0);
+        };
+        // 生の入力・CE 目標・rank 2 の x。
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let raw = store.upload_resident_input(&tape, &t(&[M])).unwrap();
+        let r = run_emb_io(&tape, &mut store, &raw, None, &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        let tg = fandhe_ai_tensor_core::Tensor::new(vec![0i32, 1, 1, 0], &[M]).unwrap();
+        let ce = upload_class_targets(&store, &tape, &tg, VOCAB, M).unwrap();
+        let r = run_emb_io(&tape, &mut store, &ce, None, &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        let rank2 = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let r = run_emb_io(&tape, &mut store, &rank2, None, &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        untouched(&c, &store);
+        // 別の語彙数で検証した ids。
+        let wrong = emb_ids(&tape, &store, &[0, 1, 1, 2], VOCAB + 1).unwrap();
+        let r = run_emb_io(&tape, &mut store, &wrong, None, &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        untouched(&c, &store);
+        // padding_idx が範囲外。
+        let ok = emb_ids(&tape, &store, &[0, 1, 1, 2], VOCAB).unwrap();
+        let r = run_emb_io(&tape, &mut store, &ok, Some(VOCAB), &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        untouched(&c, &store);
+        // Embedding がノード 1 以降（構造上未対応）。
+        let (tape, mut store, c) = setup_emb(Fault::None, false, &EMB_LINS);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[M, D_HID])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [
+            ResidentChainNode::Linear {
+                weight: &leaves[1],
+                bias: Some(&leaves[2]),
+                act: Activation::Relu,
+            },
+            ResidentChainNode::Embedding {
+                weight: &leaves[0],
+                padding_idx: None,
+            },
+        ];
+        let mode = ChainMode {
+            optimizer: &ResidentChainOptimizer::Sgd(cfg(0.0)),
+            loss_kind: ChainLoss::Mse,
+            optimizer_entry: false,
+        };
+        let r = store.train_step_device_chain_nodes_once(&tape, &x, &y, &nodes, mode, true);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        untouched(&c, &store);
+    }
+
+    /// `upload_embedding_ids`: 範囲外・形状違いは H2D の前に拒否し、2^24 超は `Unsupported`。
+    #[test]
+    fn upload_embedding_ids_validates_before_h2d() {
+        use crate::AutodiffError;
+        let (tape, store, c) = setup_emb(Fault::None, false, &[]);
+        let base = count(&c.upload);
+        for bad in [[0, -1, 1, 1], [0, VOCAB as i32, 1, 1]] {
+            let r = emb_ids(&tape, &store, &bad, VOCAB);
+            assert!(matches!(r, Err(AutodiffError::InvalidArgument(_))), "{r:?}");
+        }
+        let ids = fandhe_ai_tensor_core::Tensor::new(vec![0i32, 1, 2], &[3]).unwrap();
+        let r = upload_embedding_ids(&store, &tape, &ids, VOCAB, 4);
+        assert!(matches!(r, Err(AutodiffError::Shape(_))), "{r:?}");
+        let ids2 = fandhe_ai_tensor_core::Tensor::new(vec![0i32, 1, 2, 3], &[2, 2]).unwrap();
+        let r = upload_embedding_ids(&store, &tape, &ids2, VOCAB, 4);
+        assert!(matches!(r, Err(AutodiffError::Shape(_))), "{r:?}");
+        let big = (1usize << 24) + 2;
+        let r = emb_ids(&tape, &store, &[(1 << 24) + 1], big);
+        assert!(
+            matches!(r, Err(AutodiffError::Backend(BackendError::Unsupported(_)))),
+            "{r:?}"
+        );
+        assert_eq!(count(&c.upload), base, "拒否は H2D の前");
+        let ok = emb_ids(&tape, &store, &[0, 1, 1, 5], VOCAB).unwrap();
+        assert_eq!(ok.embedding_ids(), Some(VOCAB));
+        assert_eq!(ok.class_targets(), None);
+        assert_eq!(ok.shape(), [4]);
+        assert_eq!(count(&c.upload), base + 1);
+    }
+
+    /// Embedding forward の `Unsupported` は書き込み前の失敗（poison しない・勾配は書かない）。
+    #[test]
+    fn emb_forward_unsupported_is_a_pre_write_failure() {
+        let (tape, mut store, c) = setup_emb(Fault::EmbFwdUnsupported, false, &EMB_LINS);
+        let r = run_emb(&tape, &mut store, None, &EMB_LINS, &cfg(0.0));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        assert_eq!(count(&c.dw) + count(&c.sgd), 0);
+    }
+
+    /// Embedding だけのチェーンの backward `Unsupported` は最初の書き込みより前: poison しない。
+    /// 直後に Linear があれば最初の dW の後なので `KernelLaunchFailed` へ変換され poison する。
+    #[test]
+    fn emb_backward_unsupported_depends_on_whether_gradients_were_written() {
+        let (tape, mut store, c) = setup_emb(Fault::EmbBwdUnsupported, false, &[]);
+        let x = emb_ids(&tape, &store, &[0, 1, 1, 5], VOCAB).unwrap();
+        let r = run_emb_io(&tape, &mut store, &x, None, &[], &cfg(0.9));
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(store.step_count, 0);
+        assert!(!store.sgd_used && store.velocity.is_none());
+        assert_eq!(count(&c.sgd), 0);
+
+        let (tape, mut store, c) = setup_emb(Fault::EmbBwdUnsupported, false, &EMB_LINS);
+        let r = run_emb(&tape, &mut store, None, &EMB_LINS, &cfg(0.0));
+        assert!(
+            matches!(r, Err(BackendError::KernelLaunchFailed(_))),
+            "{r:?}"
+        );
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
+        assert_eq!(count(&c.sgd), 0);
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// 再利用: 2 step 目以降は Embedding の出力を `_into` で再利用し、確保版は呼ばない。
+    #[test]
+    fn emb_chain_reuses_the_output_buffer_across_steps() {
+        let (tape, mut store, c) = setup_emb(Fault::None, true, &EMB_LINS);
+        for _ in 0..2 {
+            run_emb(&tape, &mut store, Some(0), &EMB_LINS, &cfg(0.0)).unwrap();
+        }
+        assert_eq!(count(&c.emb_fwd), 1, "確保は初回だけ");
+        assert_eq!(count(&c.emb_into), 2, "初回の能力確認 + 2 step 目の再利用");
+        assert_eq!(store.step_count, 2);
     }
     // ---- イシュー #4381: Conv2d の学習チェーン（記録型モックによる構造・失敗境界・静的検査）-----------------
     // 数値（dX・dW・db・更新後パラメータ）の bit 一致は backend-cpu の部品テストと facade の CPU テストが担う。

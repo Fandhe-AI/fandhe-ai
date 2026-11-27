@@ -1296,6 +1296,19 @@ pub enum DeviceMatrixLayout {
     Transposed,
 }
 
+/// 常駐チェーンの Embedding backward（[`BackendOps::embedding_backward_device_tracked`]。イシュー #4388）が
+/// 書く勾配の置き場。`grad[offset .. offset + num_embeddings * D)` が重み `[V, D]` の勾配範囲で、
+/// `padding_idx` の行は 0 に上書きする（`Var::embedding` の VJP と同じ意味論）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingGradTarget {
+    /// 勾配連結バッファ内の重み勾配の先頭位置（要素単位）。
+    pub offset: usize,
+    /// 重みの行数 `V`（ids の範囲検査の上限）。
+    pub num_embeddings: usize,
+    /// 勾配を流さない行（`Some(p)` は `p < V` が必要）。
+    pub padding_idx: Option<usize>,
+}
+
 /// 各バックエンド（CPU／CUDA／Metal）が実装するカーネル入口
 /// （`docs/public-api-design.md` §4.2。差分はモジュール冒頭コメント参照）。
 ///
@@ -4867,6 +4880,75 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐学習チェーンの Embedding forward（イシュー #4388。`autodiff::DeviceParamStore` のノード列
+    /// 内部入口 `train_step_device_chain_nodes_with_loss` が先頭の Embedding ノードで呼ぶ）。
+    ///
+    /// # 契約
+    /// - `ids` は rank 1 の `[m]`。要素は f32 に符号化した行番号（`upload_embedding_ids` が検証済みの
+    ///   値だけを置く）。`weight` は行優先 `[V, D]`。戻り値は `[m, D]`・行優先の新規バッファで、
+    ///   `out[i, :] = weight[ids[i], :]`（行の純粋なコピー。`Var::embedding` の gather と bit 一致）。
+    /// - **境界検査（REQ-8）**: 実装は各 id が有限・整数・`0 <= id < V` であることを書き込み前に確かめ、
+    ///   違反は `InvalidArgument`（範囲外アクセスをしない。カーネルへ移すときも手動の境界チェックを
+    ///   省略しない）。`Err` のとき出力は作らない。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU だけが実装する（CUDA・Metal・
+    /// ROCm はデバイス入出力の起動経路に `unsafe` が要るため本イシューでは未実装。
+    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    fn embedding_forward_device_tracked(
+        &self,
+        _ids: DeviceBufferView<'_>,
+        _weight: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// [`Self::embedding_forward_device_tracked`] を既存の出力 `out`（`[m, D]`）へ書き込む版
+    /// （`out` の既存内容は読まず全要素を上書きする）。既定は `Unsupported`。
+    fn embedding_forward_device_into_tracked(
+        &self,
+        _ids: DeviceBufferView<'_>,
+        _weight: DeviceBufferView<'_>,
+        _out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_forward_device_into_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐学習チェーンの Embedding backward（イシュー #4388）。重み勾配を `grad` の
+    /// `[target.offset, target.offset + V*D)` へ**上書き**する（勾配バッファは step を跨いで再利用される
+    /// ので加算しない）。
+    ///
+    /// # 契約
+    /// - `g` は論理形 `[m, D]`。`g_layout` が `Transposed` なら格納行列の転置を論理形として読む
+    ///   （直後が Linear のとき d_input は転置格納 `[D, m]`）。
+    /// - 意味論は `Tape` の Embedding VJP と同じ: 範囲全体を 0 にし、ids の行優先順に `grad[id, :] += g[i, :]`
+    ///   （`f64` アキュムレータで蓄積し最後に 1 回 `f32` へ丸める。`.claude/rules/coding-rust.md` の長軸縮約契約）、
+    ///   最後に `padding_idx` の行を 0 にする。
+    /// - **境界検査（REQ-8）**: ids の値・offset の範囲（`checked_*`）・`padding_idx < V`・形状を書き込み前に
+    ///   すべて確かめ、`Err` のとき `grad` を書かない。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（A08）。
+    fn embedding_backward_device_tracked(
+        &self,
+        _ids: DeviceBufferView<'_>,
+        _g: DeviceBufferView<'_>,
+        _g_layout: DeviceMatrixLayout,
+        _target: EmbeddingGradTarget,
+        _grad: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_backward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 平均二乗誤差の forward をデバイス入出力で行う（イシュー #3219・設計
     /// `docs/train-step-resident-parts-design.md` §3）。意味論は
     /// [`Self::mse_loss`] と同じで、`pred`・`target` はデバイス常駐の
@@ -7585,6 +7667,42 @@ mod tests {
         assert!(matches!(
             ops.layer_norm_backward_device_into_tracked(
                 v, None, v, l, 1e-5, &mut grad, None, None, &mut out, &token
+            ),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #4388: Embedding の常駐部品 3 フックの既定は `Unsupported`（token 不触）。
+    #[test]
+    fn embedding_chain_parts_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let mut out = empty_device_buffer(Device::Cpu);
+        let mut grad = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        let target = EmbeddingGradTarget {
+            offset: 0,
+            num_embeddings: 1,
+            padding_idx: None,
+        };
+        assert!(matches!(
+            ops.embedding_forward_device_tracked(v, v, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.embedding_forward_device_into_tracked(v, v, &mut out, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.embedding_backward_device_tracked(
+                v,
+                v,
+                DeviceMatrixLayout::RowMajor,
+                target,
+                &mut grad,
+                &token
             ),
             Err(BackendError::Unsupported(_))
         ));
