@@ -541,3 +541,35 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - 2h の目安を超えるため sub-issue へ分解するか（案: カーネルと単体 parity → 部品の結線と実機 parity → autodiff の結線）
 
 承認の記録が出るまで、#4508 の実装には着手しない。
+
+## 22. 事後監査と所有者の追認（2026-11-28）
+
+### 22.1 経緯
+
+#4542（MaxPool2d）・#4543（LayerNorm）・#4545（MHA forward）は、§15 の条件 2（移設 PR ごとの security-auditor の再監査）を受けないままマージされた。各 PR の本文も「再監査は未実施」と書いていた。条件 7（unsafe のブロック一覧を PR 本文に添付する）も満たしていない。一覧は本記録の §17〜§20 にしかない。2026-11-28 に security-auditor が、この 3 件と未マージの #4541（Conv2d forward）を事後に監査した。監査は静的な突合だけで、実機と NVRTC での確認はしていない。本節はその結果と、それを受けた所有者の判断を記録する。
+
+### 22.2 監査の結果
+
+| PR | 判定 | unsafe の増減 | 当たる行 |
+|----|------|---------------|----------|
+| #4542 | P0・P1 なし（P2 のみ） | 0 | CU-9（`pooling.rs` `launch_max_pool2d_f32_into`）・CU-7（`gather_scatter.rs` `launch_scatter_f32_into`） |
+| #4543 | P0・P1 なし（P2 のみ） | 0 | CU-3（`layer_norm.rs`）・CU-4・CU-5（`norm_backward.rs`） |
+| #4545 | P0・P1 なし（P2 のみ） | 0 | CU-8（`softmax.rs` `launch_row_kernel_f32_into`） |
+| #4541（未マージ） | 要対応（重みのステージング。§22.3） | 0 | CU-1（`im2col.rs` `launch_im2col_kernel`） |
+
+- 未承認の新設（N-x 相当）はない。backend-cuda 全体の unsafe 数は 206 で変わっていない
+- 条件 3 を満たす。起動ヘルパーはどれも、カーネルと起動 config を引数で受けない
+- 条件 5 (f) を満たす。任意 offset の view を渡すカーネルに `float4`・`cp.async` はない。行カーネルは `validate_row_kernel_alignment` で、整列しない offset を起動前に `Unsupported` で拒否する
+- 条件 5 (g) を満たす。scratch は backend 内のワークスペースにあり、旧 scratch を drop するのは fence の完了後か、`synchronize` の成功後に限る
+- 条件 8・9 を満たす。tolerance・閾値・baseline の変更はなく、「実機検証済み」とも書いていない
+- 条件 2 は、本節の事後監査で満たしたとみなす。条件 7 は、本記録 §17〜§20 の一覧と本節の表で代える
+- P2 は #4563 に持ち越した
+
+### 22.3 所有者の決定と追認
+
+出典はチャットでの所有者の回答（2026-11-28）。「該当形状は Unsupported」「追認し事後監査を記録」の 2 つ。
+
+1. **#4541 の重みのステージング（`stage_weight` による D2D コピー）は採らない**。§15 の条件 5 (f) を当てはめ、GEMM の `cp.async` の整列を満たさない重み view の offset には、起動前に `Unsupported` を返す。staging のコピーは外す。CUDA で Conv2d を使える構成は狭まりうる
+2. **準備段の H2D は追認する**。対象は MaxPool2d の `prepare_max_pool2d_device` と MHA の `prepare_scale`。§8 の転送予算への算入方法は、#4509 の実測で記録する
+3. **#4543 の `#[ignore]` テストの判定方式を追認する**。このテストは CE 構成だけを `Cmp::BitOrComposite` で判定する。判定の定数は変えていない。ただし根拠は RTX 3060 での実測だけなので、GB10 では #4509 で確かめる
+
