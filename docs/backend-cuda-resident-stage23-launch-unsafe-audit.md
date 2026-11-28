@@ -534,6 +534,8 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 
 #4541 が §16 を、#4504 が §17 を、#4505 が §18 を、#4506 が §19 を、#4507 が §20 を使っているため、本節は §21 とした（並列の兄弟 issue が §21 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-2 は承認されていない。** 受入基準 1〜4 は未達で、#4508 は所有者の承認待ちのまま開いている。
 
+（追記 2026-11-28）上の「N-2 は承認されていない」「コード変更を伴わない」は §21.1〜21.6 を書いた時点の記述である。その後の承認の記録は §21.7、#4578 の実装記録は §21.8 に書く（過去の記述の本文は書き換えない）。
+
 ### 21.1 確定事項（基準コミット `f91fb660e`）
 
 MHA backward の実装には、softmax の VJP（§6 N-2）の新設が要る。§15 条件 1 は N-1〜N-7 を「実装 PR で新設が要ると確定した時点で個別に承認を得る」としており、N-2 の承認の記録はまだない（#4508・#4501 のコメント、§15 を確認した。#4507 の §20 も「N-2 は #4508 で承認を受ける」と書くのみ）。
@@ -589,6 +591,43 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - 2h の目安を超えるため sub-issue へ分解するか（案: カーネルと単体 parity → 部品の結線と実機 parity → autodiff の結線）
 
 承認の記録が出るまで、#4508 の実装には着手しない。
+
+### 21.7 所有者の承認（2026-11-28）
+
+出典は #4508 のコメント（<https://github.com/Fandhe-AI/fandhe-ai/issues/4508#issuecomment-7237618835>）で、2026-11-28 のチャットでの所有者回答として次が記録されている。承認の範囲はこの記述を超えない。
+
+- N-2（softmax の VJP カーネル）の新設
+- 起動形 (A): `elementwise` の子モジュールにカーネルを置き、`launch_three_buffer_resident`（`ints = [rows, cols]`）で起動する。到達カーネルは 1 本増え、新しい `unsafe` ブロックは 0
+- 3 分割: #4578（カーネルと単体 parity）・#4579（部品の結線と実機 parity）・#4580（autodiff の結線）
+
+### 21.8 #4578（softmax VJP カーネルの新設）の実装記録
+
+基準コミットは `4b2c64f7a`。部品への結線（ops.rs）・autodiff の結線・MHA backward 全体の parity は範囲外（#4579・#4580）。
+
+1. **カーネルの契約と CPU 核との対応**（`crates/backend-cuda/src/kernels_softmax_vjp.rs`。エントリ `softmax_vjp_f32(y, g, dx, rows, cols)`・1 スレッド 1 行・ブロック幅 256）
+
+   | CPU 核 `softmax_vjp_rows` | カーネル |
+   |---|---|
+   | `term = g*y`（f32 で丸め） | `__fmul_rn(g, y)` |
+   | `dot_acc += term as f64`（軸の昇順） | `acc = __dadd_rn(acc, (double)term)`（昇順） |
+   | `(y as f64) * (g as f64 - dot_acc)` | `__dmul_rn((double)y, __dsub_rn((double)g, acc))` |
+   | `as f32`（1 回） | `__double2float_rn` |
+
+   NVRTC は `fmad` 既定のため、非縮約 intrinsic で暗黙の FMA 縮約を防ぐ。`float4`・`atomicAdd`・`fmaf`・`#include` は使わない。
+2. **`unsafe` の数**: backend-cuda crate 全体で前後とも 206（§24.1 と同じ数え方）。`elementwise.rs` は 7 のまま、新しい 2 ファイルは 0。追加行に `unsafe` を含むコード行はない。
+
+   | `unsafe` ブロックの所属関数 | 到達カーネル | 可視性 |
+   |---|---|---|
+   | `launch_three_buffer_resident`（`elementwise.rs`） | `binary_*`・`ce_loss_f32`・`ce_loss_backward_f32`・`softmax_vjp_f32`（新） | private（呼び出し元は子モジュール `cross_entropy`・`softmax_vjp` のみ） |
+3. **SAFETY コメントの追記**: `launch_three_buffer_resident` の doc と SAFETY コメントに softmax VJP の項（`lens = [numel; 3]`・`ints = [rows, cols]` が同じ `SoftmaxVjpPlan`〈`revalidate` 済み〉から作られること、`off + j` が `numel` 未満に収まること、起動構成、到達カーネルが 1 本増えること）を足した。コードは変えていない。
+4. **REQ-8**: `r >= rows` で早期 return、`j < cols` の手動境界チェック、行起点・添字は `long long`。ホスト側は `plan_softmax_vjp`（`checked_mul`・`i32::MAX` 以下）と起動プリミティブの実長の等値検査。
+5. **空形状**: `rows == 0 || cols == 0` は `plan_softmax_vjp` が `InvalidElementwiseShape` で拒否し、起動しない（起動プリミティブが長さ 0 を拒むため手前で型付きエラーにそろえた。MHA は `MhaDims::new` が `b, l > 0` を保証する）。
+6. **dead code の扱い**: 本番の呼び出し元がないため、`lib.rs` の `mod kernels_softmax_vjp;` と `elementwise.rs` の `mod softmax_vjp;` を `#[cfg(test)]` にした（`#[allow(dead_code)]` は使わない）。**#4579 への申し送り**: ops.rs へ結線するときにこの 2 つの `cfg(test)` を外し、`context_cache` に `cached_softmax_vjp` と `assert_send_sync` のエントリを足す。
+7. **検証**:
+   - 検証済み: `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo build -p fandhe-ai-backend-cuda`。`cargo test -p fandhe-ai-backend-cuda --lib softmax_vjp` は 9 件 pass・5 件 ignored。ホスト逐語モデルと CPU 核の bit 一致（一般乱数・MHA 形・NaN／±inf／`-0.0`／非正規化数／`±3e38`・相殺列）を含む。
+   - **未検証**: GPU 上の `#[ignore]` 実機テスト（5 件）は、このマシン（RTX 3060 搭載）で `libnvrtc` が見つからず（`NvrtcUnavailable`）実行できなかった。したがって **カーネルの実機 parity は未検証**。GB10 での確認は #4509 の範囲。実行コマンドは `softmax_vjp_real_device_tests.rs` の冒頭にある。
+8. **security-auditor の再監査**: この実装セッションでは subagent を起動できなかったため**未実施**。承認条件 2 の再監査は、PR のレビュー段階で security-auditor が静的な突合で行う必要がある（確認対象: `unsafe` 数 206・SAFETY コメントの前提と新しい呼び出し元の不変条件の対応・到達カーネルが 1 本増えたこと・境界検査と `i32` の上限・別名）。
+
 
 ## 22. 事後監査と所有者の追認（2026-11-28）
 

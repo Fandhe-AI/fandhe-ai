@@ -447,6 +447,9 @@ mod kernels_kl_div;
 mod kernels_layer_norm;
 mod kernels_linalg;
 mod kernels_paged_kv;
+// softmax VJP（#4578）。呼び出し元（ops.rs）が入る #4579 まで dead code を避けるため cfg(test)。
+#[cfg(test)]
+mod kernels_softmax_vjp;
 // 分解系 3 カーネル（cholesky・QR・eigh。イシュー #2675・docs/backend-gpu-linalg-decision.md）
 mod kernels_cross_entropy;
 mod kernels_linalg_factor;
