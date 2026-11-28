@@ -437,6 +437,20 @@ pub(crate) fn cached_mha_backward(
     })
 }
 
+/// [`crate::activation_chain::MetalActivationChain`]（常駐チェーンの Sigmoid・Tanh・GELU 部品）を
+/// プロセス内キャッシュから取得する（イシュー #4522。`cached_mha_backward` と同型）。
+/// `ops::MetalBackendOps::activation_{forward,backward}_device_impl` の唯一の呼び出し先。
+pub(crate) fn cached_activation_chain(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::activation_chain::MetalActivationChain>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::activation_chain::MetalActivationChain>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::activation_chain::MetalActivationChain::new(ctx)
+    })
+}
+
 /// `unique` カーネル（`unique.rs::MetalUnique`）のコンパイル済み
 /// パイプラインをプロセス内キャッシュから取得する（イシュー #1734。
 /// `cached_gather_scatter` と同型）。

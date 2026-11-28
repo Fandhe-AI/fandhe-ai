@@ -386,8 +386,9 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// `MemoryOps` を実装するか（ROCm は未実装）。
     pub(in crate::compat) memory_ops: bool,
     /// 常駐チェーンの Sigmoid・Tanh・Gelu 用フック（`activation_forward_device_tracked` と
-    /// backward）を実装するか。Metal・ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
-    /// 落とさず E1 で拒否する）。
+    /// backward）を実装するか。ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
+    /// 落とさず E1 で拒否する）。Metal は部品を実装済み（#4522）だが、実機テストの結果を記録するまで
+    /// `false` のままにする（未実測のまま開けない。開けるのは #4520 の記録後）。
     pub(in crate::compat) resident_activations: bool,
     /// 常駐チェーンの LayerNorm ノード（forward・backward 部品）を実装するか（イシュー #4495。
     /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA・Metal は #4510・#4521）。

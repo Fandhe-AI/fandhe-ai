@@ -1731,6 +1731,88 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
+    /// [`BackendOps::activation_forward_device_tracked`] の本体（イシュー #4522・親 #4488。
+    /// 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-15）。
+    ///
+    /// 手順は 種別検査（`Unsupported` はデバイス取得より前。A08）→ device 一致 →
+    /// `activation_device_model::plan_activation_forward`（全検査を確保・encode より前に行う）→
+    /// 出力の確保（REQ-14 の単一計測系列）→ encode のみ（待たない・`token` 登録）。出力は新規確保のため
+    /// 入力との別名は生じない。`_into_tracked` は既定（`Unsupported`）のまま: 常駐チェーンは確保版へ落ちる。
+    fn activation_forward_device_impl(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        let kind = crate::activation_device_model::chain_kind(act)?;
+        let handle = ln_handle_of(&src)?;
+        let buf_len = handle
+            .buffer
+            .as_ref()
+            .map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = crate::activation_device_model::plan_activation_forward(
+            src.shape(),
+            src.offset(),
+            buf_len,
+        )?;
+        if plan.numel == 0 {
+            return static_metal_memory()?.alloc_zeroed(&plan.out_shape);
+        }
+        let src_buf = metal_buffer_ref(src.buffer(), "activation_forward_device: src")?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let chain = context_cache::cached_activation_chain(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = static_metal_memory()?.alloc_zeroed(&plan.out_shape)?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "activation_forward_device: output")?;
+        chain
+            .encode_activation_forward_resident_tracked(&ctx, kind, src_buf, out_buf, &plan, token)
+            .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
+    /// [`BackendOps::activation_backward_device_tracked`] の本体（`activation_forward_device_impl` と同じ
+    /// 手順・同じ承認範囲）。`g` は格納形 rank 2 で `g_layout` に従い読み、`src` は論理形と一致させる。
+    fn activation_backward_device_impl(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        let kind = crate::activation_device_model::chain_kind(act)?;
+        let g_handle = ln_handle_of(&g)?;
+        let v_handle = ln_handle_of(&src)?;
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = crate::activation_device_model::plan_activation_backward(
+            g.shape(),
+            g.offset(),
+            g_layout,
+            len_of(g_handle),
+            src.shape(),
+            src.offset(),
+            len_of(v_handle),
+        )?;
+        let logical = plan.mask.logical_shape();
+        if plan.mask.numel == 0 {
+            return static_metal_memory()?.alloc_zeroed(&logical);
+        }
+        let g_buf = metal_buffer_ref(g.buffer(), "activation_backward_device: g")?;
+        let v_buf = metal_buffer_ref(src.buffer(), "activation_backward_device: src")?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let chain = context_cache::cached_activation_chain(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = static_metal_memory()?.alloc_zeroed(&logical)?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "activation_backward_device: output")?;
+        chain
+            .encode_activation_backward_resident_tracked(
+                &ctx, kind, g_buf, v_buf, out_buf, &plan, token,
+            )
+            .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
     /// [`BackendOps::gemm_fp32_strict_into_device`]／
     /// [`BackendOps::gemm_fp32_strict_into_device_tracked`] の共有本体（イシュー
     /// #3220。`relu_backward_mask_device_impl` と同じ二重化回避パターン）。
@@ -4907,6 +4989,31 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.max_pool2d_backward_device_impl(input, g, params, token)
+    }
+
+    /// [`BackendOps::activation_forward_device_tracked`] の Metal オーバーライド（イシュー #4522）。
+    /// 本体は `activation_forward_device_impl`（待たない encode のみ・`token` 登録）。
+    /// `activation_forward_device_into_tracked` は既定（`Unsupported`）のまま: 常駐チェーンは確保版へ落ちる。
+    fn activation_forward_device_tracked(
+        &self,
+        act: Activation,
+        src: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.activation_forward_device_impl(act, src, token)
+    }
+
+    /// [`BackendOps::activation_backward_device_tracked`] の Metal オーバーライド（イシュー #4522）。
+    /// `_into_tracked` は既定（`Unsupported`）のまま。
+    fn activation_backward_device_tracked(
+        &self,
+        act: Activation,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        src: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.activation_backward_device_impl(act, g, g_layout, src, token)
     }
 
     /// [`BackendOps::multihead_attention_forward_device_tracked`] の Metal オーバーライド（イシュー #4518）。

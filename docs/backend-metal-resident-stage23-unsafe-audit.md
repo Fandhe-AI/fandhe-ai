@@ -532,3 +532,43 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch・grads）(c) SAFETY 文言と MT-12・MT-16〜MT-18 の引用 (d) `gemm.rs` を読んだうえで、MT-16・MT-17 の流用と NT／TN／batched が split-K を通らないことの妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 18.4 の確認事項 (1)・(2)
 - Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
 
+
+## 19. #4522（Sigmoid・Tanh・GELU の活性化部品）の実装結果
+
+対象は `MetalBackendOps::activation_forward_device_tracked`・`activation_backward_device_tracked`（親 #4488）。使った行は **MT-15（新設シェーダー・区分 (i)・`unsafe` なし・スカラーは u32 のみ・view 起点は offset 引数）**と、MT-1・MT-2 による結線だけ。MT-3 は使わない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §18（#4519）の次を使った。§14（#4514。PR #4548 が追記）や #4517 が並行で §19 を取った場合は、マージ順で振り直す。
+
+### 19.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-15（backward） | 新設 `shaders/activation_chain_backward.metal`（`chain_{sigmoid,tanh,gelu}_bwd_f32`。`#pragma clang fp contract(off)`・`factor` を f32 で確定してから 1 回だけ `g` を掛ける）。ホスト起動は新設 `activation_chain.rs::MetalActivationChain`（結線は MT-1・MT-2 のみ） | 0 |
+| MT-15（forward） | 実行時生成の MSL（`activation_device_model::forward_kernel_source`）。GELU は `scalar_op_source` の prelude・式と同じ文字列、Tanh は Tape と同じ `metal::precise::tanh`、Sigmoid は Tape の符号分岐形を `metal::precise::exp` で書く。pragma なし・`pipeline::compile_source`（`compile_options()`）でコンパイル | 0 |
+| 検査 | 新設 `activation_device_model.rs`（種別写像・forward/backward の計画・添字の逐語モデル）。backward の形状契約は `relu_mask_model::plan_relu_mask` を流用 | 0 |
+| 結線 | `ops.rs` に `activation_{forward,backward}_device_impl` と `BackendOps` のオーバーライド 2 本、`context_cache::cached_activation_chain`、`scalar_op_source::{unary_expr,unary_prelude}` を `pub(crate)` 化（挙動・生成ソースは不変） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0。`git diff -U0 -- crates/backend-metal/src/` で `unsafe` を含む追加・削除行はコメントのみ）。既存 MSL カーネル（`elementwise.metal` ほか）と `scalar_op_source` の生成結果は変えていない（条件 6）。`_into_tracked` の 2 本は既定の `Unsupported` のまま（チェーンの `produce_part` が確保版へ落ちる）。
+
+### 19.2 §4.3 の条件と新設シェーダーの条件
+
+- **L1**: encode は入出力バッファ（view の元バッファ・出力）を `resources` へ渡す。**L3**: `token` を渡す（kernel 側の失敗 status は無い）。出力は `static_metal_memory()` の新規確保で、入力との別名（O6）は生じない
+- **検査の位置**: 種別（`Unsupported` はデバイス取得より前）・device・形状・offset・要素数・u32 範囲・view 終端は純関数が最初の確保・encode より前に済ませる。`None`・`Relu`・未知の variant は黙って落とさず `Unsupported`
+- **新設シェーダー（条件 5＝§11.1 の (a)〜(d)）**: (a) 1 スレッドが出力 1 要素だけを書く (b) 添字は `ulong`・`gid >= numel` の早期 return・`g_off + gi < g_end`／`v_off + idx < v_end` の検査 (c) バリア・simd 演算・threadgroup memory なし (d) ホストは `numel >= 1` のときだけ起動し grid は 1 以上。`tests/activation_chain_source_evidence.rs` で固定した
+
+### 19.3 Tape 参照との bit 一致の見込み（**未検証**）
+
+| 部品 | Tape が計算する場所と式 | 見込み |
+|---|---|---|
+| Sigmoid forward | ホスト `eval::sigmoid_scalar`（`f32::exp`） | 部品は `metal::precise::exp`。ホスト libm と最終桁がずれうるため**不一致の可能性が高い** |
+| Tanh forward | Metal `ew_tanh_f32`（`metal::precise::tanh`） | 同じ式・同じ `compile_options()` で一致の見込み |
+| GELU forward | Metal `scalar_unary_gelu`（`scalar_op_source` の式） | 同じ文字列から生成するため一致の見込み |
+| Sigmoid／Tanh backward | ホストの係数（`v*(1-v)`／`1-v*v`）に上流勾配を掛ける | `contract(off)` で同じ丸め。同じ `v` が来れば一致の見込み（Sigmoid は forward の差を引き継ぐ） |
+| GELU backward | ホスト `gelu_erf_grad`（f64 の A-S erf と f64 `exp`） | MSL に `double` が無く f32 計算のため**構造上 bit 一致しない見込み** |
+
+判定は `Cmp::BitExact`（NaN のみクラス一致）を既定にし、**予測で REQ-2 統一複合判定へ切り替えていない**。不一致が実測で出た構成だけ、記録した後に切り替える（判定式・定数は不変）。
+
+### 19.4 検証と申し送り
+
+- 検証済み: Linux の単体テスト（`activation_device_model`。生成ソースの内容・GELU の式の共有・backward の erf 複製の一致を含む）・証跡テスト（`activation_chain_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal -p fandhe-ai --all-targets --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/activation_device_real_device.rs`・facade の `mod metal`〈#4371／#4372／#4373 のテストを `Unsupported` 期待から Tape 比較へ反転〉）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- **E1 は開けていない**: `DeviceFitCaps::resident_activations`（Metal）は `false` のまま。実機テストの結果を記録した後（受入基準 4）に #4520／#4521 で `true` にする
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ (c) 新設 MSL が (a)〜(d) を満たすか (d) `unsafe` の純増が 0 か (e) 生成ソースが `compile_options()` を迂回していないか

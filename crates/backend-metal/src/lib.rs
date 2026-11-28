@@ -759,6 +759,12 @@ pub mod adam_model;
 // 検証・ホストモデル。`adam_model` と同じ設計判断で `objc2` 系 FFI に
 // 触れないため cfg なし（Linux CI でも単体テストが回る）。
 pub mod relu_mask_model;
+// 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU。イシュー #4522）の検査・計画・生成ソースの純関数モデル。
+// `relu_mask_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI でも単体テストが回る）。
+pub mod activation_device_model;
+// 同部品の起動 API（`activation_chain.rs`。macOS 限定）。
+#[cfg(target_os = "macos")]
+pub mod activation_chain;
 #[cfg(target_os = "macos")]
 pub(crate) mod sgd;
 // デバイス常駐 KV（K-3。イシュー #3111）の起動 API（`sgd` と同じ構成。`objc2` 系 FFI に
