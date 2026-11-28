@@ -328,6 +328,13 @@ impl CudaNormBackward {
     /// **等値**で検査する（承認条件 4）。`mean`／`rstd` は `f64` のため [`CudaArg`] を一般化せず cudarc の
     /// `CudaViewMut<f64>` のまま受ける（監査 §3 (d)）。カーネルは `lane == 0` が全 `rows` 行を書くので
     /// 初期化は要らない。入出力は互いに別バッファ（`__restrict__`）。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_layer_norm_bwd_dx_into(
         &self,
         (x, w, dy): (&CudaArg<'_>, &CudaArg<'_>, &CudaArg<'_>),
@@ -394,6 +401,13 @@ impl CudaNormBackward {
     /// 渡す（`has_weight`／`has_bias` が偽の側はカーネルが書かない）。カーネルは `dw[col] =`
     /// （上書き）で、累積は `f64`（`coding-rust.md` の勾配の長軸縮約契約）。
     /// 起動前に `x`・`dy` = `rows*hidden`・`mean`・`rstd` = `rows`・`dw`・`db` = `hidden` を等値で検査する。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_layer_norm_bwd_dwdb_into(
         &self,
         (x, dy): (&CudaArg<'_>, &CudaArg<'_>),

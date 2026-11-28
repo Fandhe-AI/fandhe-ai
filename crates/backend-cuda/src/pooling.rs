@@ -647,6 +647,13 @@ impl CudaPooling {
     /// `validate_index_domain` を再実行し、`input.len() == numel_in`・`out.len() == idx_out.len()
     /// == numel_out` を等値で検査する（承認条件 4）。出力が空（N=0／C=0）なら何も起動せず Ok。
     /// `input` と `out` は別バッファでなければならない（カーネルの `__restrict__`）。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_max_pool2d_f32_into(
         &self,
         input: &CudaArg<'_>,
