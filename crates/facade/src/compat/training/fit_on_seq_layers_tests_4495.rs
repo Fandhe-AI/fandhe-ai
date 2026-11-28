@@ -672,19 +672,23 @@ fn chain_unsupported_configs_are_rejected_by_e1_before_any_write() {
         assert_eq!(params_bits_of(&m), before, "{name}");
     }
 
-    // Adam・AdamW のノード版は未対応（#4490）。
-    let xa = ids(&[6], 0);
-    let ya = labels(6, 3);
-    let mut m = compiled(
-        model_a(),
+    // MHA を含む計画 × Adam・AdamW は E1 が store 生成前に拒否する（#4490。`mha_train` の更新段が
+    // SGD 専用）。Embedding・LayerNorm のノード版 Adam は下の
+    // `adam_family_node_chain_matches_host_fit` が受理を固定する。
+    for opt in [
         Optimizer::Adam(AdamConfig::default()),
-        Loss::CrossEntropy,
-    );
-    let before = params_bits_of(&m);
-    let e = m.fit_on(Device::Cpu, &xa, &ya, cfg).expect_err("Adam");
-    assert!(is_unsupported(&e), "{e:?}");
-    assert!(format!("{e:?}").contains("SGD"), "{e:?}");
-    assert_eq!(params_bits_of(&m), before);
+        Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+    ] {
+        let mut m = compiled(model_d(), opt, Loss::Mse);
+        let before = params_bits_of(&m);
+        let ym = fdata(&[6, 3, 4], 0.2);
+        let e = m
+            .fit_on(Device::Cpu, &xm, &ym, cfg)
+            .expect_err("MHA × Adam");
+        assert!(is_unsupported(&e), "{e:?}");
+        assert!(format!("{e:?}").contains("SGD"), "{e:?}");
+        assert_eq!(params_bits_of(&m), before);
+    }
 
     // 検証データ側の rank も同じ検査を受ける。
     let mut m = compiled(emb_ln(), sgd(), Loss::Mse);
@@ -700,6 +704,63 @@ fn chain_unsupported_configs_are_rejected_by_e1_before_any_write() {
         )
         .expect_err("validation ids rank 3");
     assert!(is_unsupported(&e), "{e:?}");
+}
+
+/// #4490: Embedding→Linear→LayerNorm→Linear のノード経路は Adam・AdamW でも `fit_on(Device::Cpu)` で学習でき、
+/// 同じシードのホスト `fit` と REQ-2 統一複合判定で履歴・パラメータが合う（tolerance は不変）。
+#[test]
+fn adam_family_node_chain_matches_host_fit() {
+    let _g = rng_lock();
+    let x = ids(&[8], 0);
+    let y = labels(8, 3);
+    let cfg = FitConfig::new(3, 4);
+    for (name, mk) in [
+        (
+            "Adam",
+            (|| Optimizer::Adam(AdamConfig::default())) as fn() -> Optimizer,
+        ),
+        ("AdamW", || {
+            Optimizer::AdamW(crate::optim::AdamWConfig::default())
+        }),
+    ] {
+        crate::manual_seed(SEED);
+        let mut dev = compiled(model_a(), mk(), Loss::CrossEntropy);
+        let hd = dev.fit_on(Device::Cpu, &x, &y, cfg).expect(name);
+        crate::manual_seed(SEED);
+        let mut host = compiled(model_a(), mk(), Loss::CrossEntropy);
+        let hh = host.fit(&x, &y, cfg).expect("host");
+        let close = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(p, q)| composite_close_f32(*p, *q))
+        };
+        assert!(
+            close(&hd.loss, &hh.loss),
+            "{name}: {:?} / {:?}",
+            hd.loss,
+            hh.loss
+        );
+        let pd: Vec<f32> = dev
+            .trainable_parameters()
+            .iter()
+            .flat_map(|t| flat(t))
+            .collect();
+        let ph: Vec<f32> = host
+            .trainable_parameters()
+            .iter()
+            .flat_map(|t| flat(t))
+            .collect();
+        assert!(close(&pd, &ph), "{name}: パラメータが REQ-2 を満たさない");
+        assert_ne!(pd, flat_all_initial(), "{name}: 学習で動いている");
+    }
+}
+
+/// 学習前の初期パラメータ（同じシード・同じ構築順）。
+fn flat_all_initial() -> Vec<f32> {
+    crate::manual_seed(SEED);
+    let m = compiled(model_a(), sgd(), Loss::CrossEntropy);
+    m.trainable_parameters()
+        .iter()
+        .flat_map(|t| flat(t))
+        .collect()
 }
 
 /// CUDA・Metal は層フラグ false のまま公開入口でも拒否する（CI では `resolve_ops` が先に落ちる環境があるため、

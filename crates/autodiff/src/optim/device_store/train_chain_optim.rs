@@ -45,7 +45,7 @@ use crate::optim::resident_input::{ResidentInput, TrainStepLoss};
 use crate::optim::sgd::SgdConfig;
 use crate::tape::Tape;
 
-use super::train_chain::{ChainMode, ResidentChainLoss};
+use super::train_chain::{ChainMode, ResidentChainLoss, ResidentChainNode};
 use super::{
     AdamHyperparams, AdamStepKind, AdamStoreState, ChainInput, ChainOutcome, ChainStep, ChainTail,
     DeviceParamStore, PREDICT_CAPTURE_WAIT_TIMEOUT,
@@ -121,6 +121,32 @@ pub fn train_step_device_chain_with_optimizer<'t>(
         optimizer_entry: true,
     };
     store.train_step_device_chain_with(tape, x, y, steps, mode, true)
+}
+
+/// [`train_step_device_chain_with_optimizer`] のノード列版（内部入口。イシュー #4490。所有者承認は
+/// 同 issue のコメントで取得済み）。Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・Residual を含む列を
+/// SGD／Adam／AdamW のどれでも 1 step 積む。facade の `fit_on`（`fit_on_loop.rs`）が CNN 経路・ノード経路で
+/// 呼ぶ。本体は SGD 版の `train_step_device_chain_nodes_with_loss` と同じ（Adam の更新段・状態種別ガードは
+/// `train_chain` の共通の尾部を共有し、式を二重に書かない）。ChainStep 版と同じく Adam 履歴つき store への
+/// SGD を拒否し、勾配書き込み後の `Unsupported` を `KernelLaunchFailed` へ変換する（`optimizer_entry`）。
+///
+/// MultiheadAttention を含む列は Adam 系に未対応（`mha_train` の更新段が SGD 専用）で、`InvalidArgument` を
+/// 書き込み前に返す。失敗の境界・loss ハンドルの寿命は ChainStep 版と同じ。検証専用の入口は足さない。
+pub fn train_step_device_chain_nodes_with_optimizer<'t>(
+    store: &mut DeviceParamStore,
+    tape: &'t Tape,
+    x: &ResidentInput,
+    y: &ResidentInput,
+    nodes: &[ResidentChainNode<'_, 't>],
+    optimizer: &ResidentChainOptimizer,
+    loss: ResidentChainLoss,
+) -> Result<TrainStepLoss, BackendError> {
+    let mode = ChainMode {
+        optimizer,
+        loss_kind: loss.into(),
+        optimizer_entry: true,
+    };
+    store.train_step_device_chain_nodes_with(tape, x, y, nodes, mode, true)
 }
 
 /// 常駐チェーンの検証（読み取り専用）: forward → **デバイス上の損失（mean）** →

@@ -49,7 +49,7 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLayer, ResidentChainLoss, ResidentChainNode, ResidentChainOptimizer,
     ResidentEvalWant, evaluate_device_chain_layers, evaluate_device_chain_loss, import_adam_state,
     snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
-    train_step_device_chain_nodes_with_loss, train_step_device_chain_with_optimizer,
+    train_step_device_chain_nodes_with_optimizer, train_step_device_chain_with_optimizer,
     upload_class_targets, upload_embedding_ids, upload_embedding_ids_seq,
 };
 #[cfg(test)]
@@ -919,20 +919,15 @@ impl Sequential {
             Self::fit_on_prepare_targets(store, tape, loss, &out_shape, n_batch, y_batch)?;
         let x_res = store.upload_resident_input(&tape.0, x_batch)?;
         if let FitOnRoute::Conv(conv) = &plan.route {
-            // CNN 経路（#4494）: ノード列の常駐チェーン（SGD 固定。E1 が Adam 系を拒否済み）。
+            // CNN 経路（#4494・#4490）: ノード列の常駐チェーン（SGD・Adam・AdamW。optimizer 選択入口）。
             let nodes = conv_chain_nodes(conv, leaves).ok_or_else(|| {
                 AutodiffError::InvalidArgument(
                     "Sequential::fit_on: 結線計画と常駐パラメータの個数が一致しない（内部契約違反）"
                         .to_string(),
                 )
             })?;
-            let ResidentChainOptimizer::Sgd(cfg) = opt else {
-                return Err(AutodiffError::Backend(BackendError::Unsupported(
-                    "Sequential::fit_on: CNN 経路は SGD だけに対応する（内部契約違反）".to_string(),
-                )));
-            };
-            let handle = train_step_device_chain_nodes_with_loss(
-                store, &tape.0, &x_res, &y_res, &nodes, cfg, chain_loss,
+            let handle = train_step_device_chain_nodes_with_optimizer(
+                store, &tape.0, &x_res, &y_res, &nodes, opt, chain_loss,
             )?;
             return Ok(store.read_train_step_loss(&tape.0, &handle)?);
         }
@@ -976,8 +971,8 @@ impl Sequential {
     }
 
     /// ノード経路の学習 1 step。ホスト forward と同じ形状エラー → x の常駐化（Embedding は ids の変換と
-    /// 範囲検査）→ 損失と `T` の整合・y の upload → チェーン → loss の読み出し。更新は SGD 固定
-    /// （E1 が Adam 系を拒否する）。
+    /// 範囲検査）→ 損失と `T` の整合・y の upload → チェーン → loss の読み出し。更新は optimizer 選択入口で SGD・Adam・AdamW
+    /// （MHA を含む計画の Adam 系は E1 が拒否する。#4490）。
     #[allow(clippy::too_many_arguments)]
     fn fit_on_train_step_nodes<T: FitTarget>(
         store: &mut DeviceParamStore,
@@ -1001,14 +996,8 @@ impl Sequential {
                     .to_string(),
             )
         })?;
-        let ResidentChainOptimizer::Sgd(cfg) = opt else {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(
-                "Sequential::fit_on: ノード経路の更新は SGD だけ対応（E1 が拒否する構成。内部契約違反）"
-                    .to_string(),
-            )));
-        };
-        let handle = train_step_device_chain_nodes_with_loss(
-            store, &tape.0, &x_res, &y_res, &chain, cfg, chain_loss,
+        let handle = train_step_device_chain_nodes_with_optimizer(
+            store, &tape.0, &x_res, &y_res, &chain, opt, chain_loss,
         )?;
         Ok(store.read_train_step_loss(&tape.0, &handle)?)
     }

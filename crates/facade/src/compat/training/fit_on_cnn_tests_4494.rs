@@ -780,21 +780,64 @@ fn e1_rejects_unsupported_cnn_structures_before_store_creation() {
     }
 }
 
+/// #4490: Adam・AdamW の CNN は `fit_on(Device::Cpu)` で学習でき、パラメータと optimizer 状態が書き戻され、
+/// 同じシードのホスト `fit` と REQ-2 統一複合判定で合う。幅 0 の拒否（E1）は従来どおり。
 #[test]
-fn e1_rejects_adam_family_and_zero_width_for_cnn() {
+fn adam_family_cnn_trains_and_zero_width_is_rejected() {
     let x = images(N_TRAIN, 0.0);
     let y = mse_target(N_TRAIN, 2, 0.3);
     let _g = rng_lock();
-    for opt in [
-        Optimizer::Adam(AdamConfig::default()),
-        Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+    for (name, mk) in [
+        (
+            "Adam",
+            (|| Optimizer::Adam(AdamConfig::default())) as fn() -> Optimizer,
+        ),
+        ("AdamW", || {
+            Optimizer::AdamW(crate::optim::AdamWConfig::default())
+        }),
     ] {
-        let counter = Rc::new(Cell::new(0usize));
-        let _h = HookGuard::counting(&counter);
-        let mut m = compiled(cnn(2), opt, Loss::Mse);
-        let msg = unsupported_msg(&fit_on_err(&mut m, Device::Cpu, &x, &y));
-        assert!(msg.contains("SGD"), "{msg}");
-        assert_eq!(counter.get(), 0);
+        crate::manual_seed(SEED);
+        let mut dev = compiled(cnn(2), mk(), Loss::Mse);
+        let before = flat(
+            &dev.trainable_parameters()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let hd = dev
+            .fit_on(Device::Cpu, &x, &y, FitConfig::new(2, BATCH))
+            .expect(name);
+        let after = flat(
+            &dev.trainable_parameters()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        assert_ne!(before, after, "{name}: パラメータが書き戻されていない");
+        crate::manual_seed(SEED);
+        let mut host = compiled(cnn(2), mk(), Loss::Mse);
+        let hh = host.fit(&x, &y, FitConfig::new(2, BATCH)).expect("host");
+        assert!(
+            close_all(&hd.loss, &hh.loss),
+            "{name}: {:?} / {:?}",
+            hd.loss,
+            hh.loss
+        );
+        let ph = flat(
+            &host
+                .trainable_parameters()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            close_all(&after, &ph),
+            "{name}: パラメータが REQ-2 を満たさない"
+        );
+        assert!(
+            !dev.optimizer_state_for_test().is_empty(),
+            "{name}: optimizer 状態が書き戻されていない"
+        );
     }
     let mut m = mse_model(cnn(0));
     let msg = unsupported_msg(&fit_on_err(

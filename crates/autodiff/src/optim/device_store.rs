@@ -132,8 +132,8 @@ pub use param_groups::device_param_store_with_slot_groups;
 pub use train_chain_optim::{
     ResidentChainOptimizer, evaluate_device_chain_loss, evaluate_device_chain_loss_observed,
     export_adam_state, import_adam_state, read_train_chain_grads, snapshot_params_to_host,
-    sync_params_and_optimizer_state_to_host, train_step_device_chain_with_optimizer,
-    validate_train_step_device_chain_with_optimizer,
+    sync_params_and_optimizer_state_to_host, train_step_device_chain_nodes_with_optimizer,
+    train_step_device_chain_with_optimizer, validate_train_step_device_chain_with_optimizer,
 };
 // 常駐チェーンの CrossEntropy 内部入口（イシュー #4363）。`optim::resident_train_chain` が
 // 再公開する（`DeviceParamStore` の inherent `pub fn` にはしない）。
