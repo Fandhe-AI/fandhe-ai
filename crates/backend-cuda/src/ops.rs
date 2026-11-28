@@ -61,7 +61,9 @@ use crate::elementwise::CudaElementwise;
 use crate::elementwise::cross_entropy::{CrossEntropyPlan, plan_cross_entropy};
 use crate::error::CudaError;
 use crate::fused_elementwise::{self, gpu_elementwise_fusion_enabled, match_elementwise_plan};
-use crate::memory::{CudaArgMut, CudaBufferHandle, CudaMemory, CudaStorage, map_cuda_error};
+use crate::memory::{
+    BasedArg, CudaArgMut, CudaBufferHandle, CudaMemory, CudaStorage, map_cuda_error,
+};
 use crate::rmsnorm::match_rmsnorm_plan;
 use crate::softmax::match_softmax_plan;
 
@@ -4706,12 +4708,15 @@ impl CudaBackendOps {
                 b.offset()
             )));
         }
-        let a_arg = a_full.view(a.offset()..a.offset() + a.numel());
-        let b_arg = b_full.view(b.offset()..b.offset() + b.numel());
-        let direct_offset = match kind {
-            DwDeviceKind::Tn => b.offset(),
-            DwDeviceKind::Nt => a.offset(),
+        // #4573: ビューは確保全体（offset 0）から `sub` で切り出し、offset をビューと一体で運ぶ
+        // （直接渡す側の整列判定は `launch_gemm_dw_device` が `base_offset()` から導く）。範囲は
+        // 上の `in_range` で検査済みのため `sub` の `Err` は到達しない防御的な分岐（panic しない）。
+        let (a_origin, b_origin) = (BasedArg::storage(a_full), BasedArg::storage(b_full));
+        let based_err = |e: CudaError| {
+            BackendError::InvalidArgument(format!("gemm_fp32_strict_into_device: {e}"))
         };
+        let a_arg = a_origin.sub(a.offset(), a.numel()).map_err(based_err)?;
+        let b_arg = b_origin.sub(b.offset(), b.numel()).map_err(based_err)?;
 
         let out_gen = out.generation();
         let generations = [a.buffer().generation(), b.buffer().generation(), out_gen];
@@ -4756,17 +4761,7 @@ impl CudaBackendOps {
                 out_offset..end,
                 bias_target(bias, reduce.as_deref(), n),
                 |c_arg, bias_t| {
-                    gemm.launch_gemm_dw_device(
-                        kind,
-                        &a_arg,
-                        &b_arg,
-                        direct_offset,
-                        c_arg,
-                        m32,
-                        n32,
-                        k32,
-                        bias_t,
-                    )
+                    gemm.launch_gemm_dw_device(kind, &a_arg, &b_arg, c_arg, m32, n32, k32, bias_t)
                 },
             )
         })?;
@@ -4880,8 +4875,13 @@ impl CudaBackendOps {
                 b.offset()
             )));
         }
-        let w_arg = w_full.view(w.offset()..w.offset() + w.numel());
-        let b_arg = b_full.view(b.offset()..b.offset() + b.numel());
+        // #4573: ビューは確保全体（offset 0）から `sub` で切り出し、offset をビューと一体で運ぶ。
+        // 範囲は上の `in_range` で検査済みのため `sub` の `Err` は到達しない防御的な分岐。
+        let (w_origin, b_origin) = (BasedArg::storage(w_full), BasedArg::storage(b_full));
+        let based_err =
+            |e: CudaError| BackendError::InvalidArgument(format!("gemm_resident_lhs_device: {e}"));
+        let w_arg = w_origin.sub(w.offset(), w.numel()).map_err(based_err)?;
+        let b_arg = b_origin.sub(b.offset(), b.numel()).map_err(based_err)?;
 
         let device = self.with_driver_call(
             &generations,
@@ -4912,9 +4912,7 @@ impl CudaBackendOps {
         self.with_driver_call(&generations, map_device_gemm_launch_error, || {
             gemm.launch_gemm_dinput_device(
                 &w_arg,
-                w.offset(),
                 &b_arg,
-                b.offset(),
                 plan.b_transposed,
                 &mut out_arg,
                 p32,
@@ -7486,7 +7484,12 @@ impl BackendOps for CudaBackendOps {
                 "gemm_resident_lhs: w buffer has numel > 0 but no device allocation".into(),
             ));
         };
-        let w_view = w_full.view(w.offset()..w.offset() + w.numel());
+        // #4573: ビューと確保先頭からの offset を一体で保持する（`DeviceBufferView::new` が範囲を
+        // 検査済みのため `sub` の `Err` は到達しない防御的な分岐。driver 呼び出しより前に拒否する）。
+        let w_origin = BasedArg::storage(w_full);
+        let w_view = w_origin
+            .sub(w.offset(), w.numel())
+            .map_err(|e| BackendError::InvalidArgument(format!("gemm_resident_lhs: {e}")))?;
 
         // `w` のみがデバイス常駐入力（`b` はこの呼び出し内で毎回
         // アップロードし直すため世代を跨がない。イシュー #1013 設計文書
@@ -7544,13 +7547,7 @@ impl BackendOps for CudaBackendOps {
                     // GEMM カーネル完了前に走りうる）。`_b_std` として
                     // 束縛し、`readback` 呼び出しが終わるまで生存させる。
                     let _b_std = gemm.launch_tiled_f32_resident_nt(
-                        &w_view,
-                        w.offset(),
-                        &bt_dev,
-                        &mut c_dev,
-                        p as u32,
-                        r as u32,
-                        q as u32,
+                        &w_view, &bt_dev, &mut c_dev, p as u32, r as u32, q as u32,
                     )?;
                     crate::memory::readback(device.stream(), &c_dev)
                 },
@@ -7592,13 +7589,7 @@ impl BackendOps for CudaBackendOps {
             |e| BackendError::KernelLaunchFailed(e.to_string()),
             || {
                 gemm.launch_tiled_f32_resident(
-                    &w_view,
-                    w.offset(),
-                    &b_arg,
-                    &mut c_arg,
-                    p as u32,
-                    r as u32,
-                    q as u32,
+                    &w_view, &b_arg, &mut c_arg, p as u32, r as u32, q as u32,
                 )
             },
         )?;

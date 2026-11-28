@@ -660,7 +660,7 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - `launch_row_kernel_f32_into` の `validate_row_kernel_alignment` は判定式を変えず、型が持つ offset を渡す。
 - `launch_tiled_f32_batched_into` は、バッチループの最初の起動より前に `check_batched_base_alignment` を呼ぶ。Pipeline 対象形状（`n % 4 == 0 && k % 4 == 0`）で A・B のどちらかの base offset が 4 の倍数でなければ `UnsupportedLaunchLayout`（`Unsupported` へ写像）。これは §22.3-1 の所有者決定（cp.async の整列を満たさない view の offset は起動前に `Unsupported`、staging しない）を、バッチ GEMM の B 側にも当てはめたもの。カーネル選択（`tiled_f32_kernel_kind`）は従来 `a_offset` だけを見て B は先頭を暗黙に前提としていた。
 - 既存の呼び出し元（ホスト版・MHA）はすべて base 0 を渡す。カーネル選択とバッチごとの `a_offset`（`base + i*m*k`）は改修の前後で同じで、新しい拒否に当たる構成はない。
-- **範囲外（#4573 で扱う）**: `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset`（#1164 からの既存設計。`ops.rs` の `w.offset()`、`im2col.rs` の `weight_offset` など）は本イシューでは変えていない。同じ型へ寄せることは、所有者が 2026-11-28 のチャットでの回答で #4573 へ回すと決定した（本 PR では扱わない）。
+- **範囲外（#4573 で扱う）**: `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset`（#1164 からの既存設計。`ops.rs` の `w.offset()`、`im2col.rs` の `weight_offset` など）は本イシューでは変えていない。同じ型へ寄せることは、所有者が 2026-11-28 のチャットでの回答で #4573 へ回すと決定した（本 PR では扱わない）。→ #4573 で対応済み（§25）。
 
 ### 23.4 `prepare_scale` の上限（R3）
 
@@ -703,7 +703,7 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 |----|------|
 | pooling の別バッファ前提 | 直った（7 関数に doc を追記。実行時の検査は入れない） |
 | softmax の offset を型で縛る | 直った（`BasedArg`／`BasedArgMut` は offset を申告して作るコンストラクタを持たない） |
-| gemm の `a_offset` | 一部。`launch_tiled_f32_batched_into` は直した。`launch_tiled_f32_resident` 系は #4573 へ持ち越し |
+| gemm の `a_offset` | 一部。`launch_tiled_f32_batched_into` は直した。`launch_tiled_f32_resident` 系は #4573 へ持ち越し（→ #4573 で対応。§25） |
 | `prepare_scale` の上限 | 直った（`mha.rs` の `check_scale_prep_len`） |
 | §20.1・§20.4 の訂正 | 直った |
 | CU-5 の上書き契約テスト | 一部（mock 上で構造を見るテスト。カーネル自体の確認は #4509） |
@@ -712,8 +712,8 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 - 再監査で出た新しい P2 と扱い:
   1. `ops.rs` の `k_g == 0` 拒否のコメントが「ホストフォールバックへ委ねる」と書いていたが、常駐チェーンはホストへ戻さない。**本 PR で直した**（コメントのみ。挙動は不変）。Tape との挙動差は 23.4・23.6 に記録した
   2. CU-5 のテストは mock 上の契約確認だけ。**#4509** で実機確認する
-  3. `check_batched_base_alignment` が `tiled_pipeline.is_some()` を見ない保守的な判定。**#4573**
-  4. `im2col.rs` の `k_g == 0` 検査が他の検査より後にある。**#4573**
+  3. `check_batched_base_alignment` が `tiled_pipeline.is_some()` を見ない保守的な判定。**#4573**（§25.3 で対応）
+  4. `im2col.rs` の `k_g == 0` 検査が他の検査より後にある。**#4573**（§25.4 で対応）
 - 所有者決定（出典: 2026-11-28 チャットでの回答）: (1) 小さな P2 は直し、残りは持ち越してマージする。(2) MHA の上限と `k_g == 0` の `Unsupported` による Tape との挙動差 2 件を受け入れ、記録に残す。(3) `launch_tiled_f32_resident` 系の offset を型で縛る件は #4573 で扱う。
 - 所有者の承認を要する新設・緩和はない。tolerance・閾値・baseline に差分はない。
 
@@ -804,3 +804,74 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 - P2: (1) PR 本文に条件 7 の一覧がない → 本文へ転記した。(2) §24.1 の `gemm.rs` が 29 → 28 の実測と違う → 訂正した。(3) 「独立再監査は未実施」の記述 → 本節に置き換え、README の索引も更新した。(4) RTX 3060 の実行は参考実行 → 「実機検証済みではない（#4509 まで未達）」を併記した。(5) `check_conv_backward_g_alignment` は Pipeline 選択条件と一致する（dX の B 側 offset は選択関数に渡らず、拒否はこの検査だけが担う。保守側）。(6) `scratch.rs` の `begin_call` は、退避があって fence がない異常系でだけ `synchronize` する（forward〈#4502〉から継承）。(5)(6) は対処不要。
 - 未確認: Pipeline カーネル内部の B・C 側の整列要件、基底確保の 256 バイト整列、f64 縮約・GEMM の bit 一致の実機確認（#4509）。
 - 所有者の承認ではなく監査の結果。所有者は小さな P2 を直し、残りを持ち越してマージする方針とした。
+
+
+## 25. #4573（常駐 GEMM の `a_offset` を型で縛る・#4571 の持ち越し P2）の実装記録
+
+### 25.1 範囲と結論
+
+- 対象: (1) `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset` を `BasedArg` へ寄せる。(2) `check_batched_base_alignment` をカーネル選択の条件と揃える。(3) `launch_conv2d_forward` の `k_g == 0` 検査を前へ寄せる。(4) Issue コメントで範囲に加えられた Cursor Bugbot（#4570、Low）の指摘: db なしの Conv2d dW が大きな `Cout` を不要に拒否する。
+- 結論: 4 件とも直した。`unsafe` ブロックの内側（SAFETY コメントの前提・引数列・起動 config）は変えていない。tolerance・閾値・baseline の差分はない。公開面は変えない（新しい型・関数はすべて `pub(crate)`）。
+- Issue 本文は「現行の呼び出し元はすべて offset 0」と書くが、実コードでは `w.offset()`・`weight_offset + w_lo`・`g_offset + ng*g_ng_len`・`gi * w_g_len` など非 0 になりうる。不変性は 25.2 の表で示す。
+
+### 25.2 `BasedArg::storage` と呼び出し元ごとの offset の対応
+
+- 新しいコンストラクタ `BasedArg::storage(&CudaStorage)` は、確保そのもの（device／managed とも 1 確保）を offset 0 で包むだけ（`CudaStorage::as_arg()` に委ねる。`unsafe` なし）。offset を引数に取るコンストラクタは置かない。`memory.rs` のテストが `pub(crate) fn` の集合を棚卸しして固定する。
+- 入口の変更: `launch_tiled_f32_resident`／`_resident_nt` は A を `&BasedArg` で受け（`a_offset` を廃止）、`launch_gemm_dinput_device` は `w`・`b` を、`launch_gemm_dw_device` は `a`・`b` を `&BasedArg` で受ける（`w_offset`・`b_offset`・`direct_offset` を廃止）。`gemm.rs` のテストがこの 4 入口のシグネチャに offset 引数が戻らないことを棚卸しする。
+
+| 呼び出し元 | 旧 offset | 新（`BasedArg` の `base_offset()`） |
+|---|---|---|
+| `ops.rs::gemm_resident_lhs`（A、通常・NT） | `w.offset()` | `storage(w_full).sub(w.offset(), w.numel())` = `w.offset()` |
+| `ops.rs::gemm_resident_lhs_device_core`（w・b） | `w.offset()`・`b.offset()` | 同様に `sub` = それぞれ `w.offset()`・`b.offset()` |
+| `ops.rs::gemm_fp32_strict_into_device_impl`（dW の a・b） | `direct_offset`（Tn: `b.offset()`、Nt: `a.offset()`） | `a`・`b` を `sub`。`launch_gemm_dw_device` が同じ側の `base_offset()` から導く |
+| `im2col.rs` forward（bias なし、A = 重み） | `weight_offset + w_lo` | `storage(weight).sub(weight_offset + w_lo, w_g_len)` |
+| `im2col.rs` dW（A = `g`） | `a_off = g_offset + ng*g_ng_len` | `storage(g).sub(g_offset + ng*g_ng_len, g_ng_len)` |
+| `im2col.rs` dX（A = `W_gᵀ`） | `gi * w_g_len` | `whole(w_t_slot).sub(gi * w_g_len, w_g_len)` |
+| `gemm.rs::launch_tiled_f32_batched_into` | `base + i*m*k` | `a.sub(i*mk, mk)` の結果をそのまま渡す（従来と同値） |
+
+- 数値が変わるのは `launch_gemm_dw_device` の Nt で staging しない分岐だけ。旧は `0`、新は実 offset だが、この分岐は `!needs_staging(offset)`（offset が 4 の倍数）のときにしか通らず、`tiled_pipeline_offset_aligned` の結果は同じで、カーネル選択は変わらない。Tn の `a_std`・staging 側（ワークスペース先頭）は従来どおり offset 0（`BasedArg::head`）。
+- ループ内の `sub(..)?` が最初の起動より後に失敗して部分書き込みを残さないこと: 範囲は最初の起動より前の既存検査（`weight_offset + numel_w <= weight.len()`、`g_offset + numel_g <= g.len()`、`w_t` は `grow_f32(numel_w)`）が保証する。ops.rs の `sub` の `Err` は、既存の `in_range`／`DeviceBufferView::new` の検査の後にある到達しない防御的な分岐で、`BackendError::InvalidArgument`（driver 呼び出しより前）へ写す。panic はしない。
+- 残リスク: B 側（`b_dev`）の offset は型で縛っていない（呼び出し元の staging と `check_conv_backward_g_alignment` が保証。従来どおり）。`select_tiled_f32_kernel(0, …)` を直接呼ぶ新規確保バッファ専用の入口は範囲外。
+
+### 25.3 `check_batched_base_alignment`
+
+- `pipeline_available`（`self.tiled_pipeline.is_some()`）を引数に足し、拒否は `pipeline_available && tiled_pipeline_alignment_ok(n, k) && !(A・B とも整列)` のときだけにした（`tiled_f32_kernel_kind` が Pipeline を選ぶ条件と同値）。
+- 挙動の変化は「pipeline カーネルが無い環境で、非整列 base のバッチ GEMM を受けるようになる」ことだけ。その環境では常に Classic（整列不要）で、ホスト版も同じ Classic を選ぶため、bit 一致の根拠は崩れない。現行の呼び出し元はすべて base 0 のため、到達する経路はない。
+
+### 25.4 `k_g == 0` の位置
+
+- 純関数 `check_forward_k_g_nonempty(numel_out, k_g)` に切り出し、`launch_conv2d_forward` の `numel_*` の計算の直後（長さの検査・`validate_i32_bound`・転置 grid.y・`validate_tiled_k_bound`・`check_transpose_entry` より前）で呼ぶ。条件は `numel_out != 0 && k_g == 0`、エラー型は `UnsupportedLaunchLayout` のまま、空出力は従来どおり `Ok`。`ops.rs::conv2d_forward_device_core` の事前拒否が先に効くため、いまの経路での挙動は変わらず、多層防御の整理である。位置はテストが棚卸しする。
+
+### 25.5 db なし dW の `Cout`
+
+- `check_backward_weight_transpose_rows(k_g, cout, has_db)` に切り出した。`cout` 行の転置は db を書くときだけ使うため、`has_db == false` では `cout` の grid.y 上限を見ない（`k_g` は常に見る）。dW の GEMM は `m = Cout_g`、縮約は `numel_w` で、`N*P*Cout` の上限は `derive_backward_dims` の `validate_i32_bound` が別に見る。エラー型・文言は変えない。`ops.rs::conv2d_backward_weight_device_core` に `Cout` の grid.y 事前検査がないことは静的に確かめた。
+
+### 25.6 `unsafe` の数
+
+| 範囲 | 前 | 後 |
+|---|---|---|
+| `crates/backend-cuda` 全体（§24.1 と同じ数え方） | 206 | 206 |
+| `ops.rs`・`gemm.rs`・`im2col.rs` | 0・28・2 | 0・28・2 |
+
+- `git diff` に `unsafe` を含む追加行はない（コメントを除く）。
+
+### 25.7 検証と未検証
+
+- 検証済み: `cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test -p fandhe-ai-backend-cuda --lib`（GPU 非依存。1334 件成功）。新規テスト: `check_batched_base_alignment` の pipeline 不在、シグネチャの棚卸し、`BasedArg` のコンストラクタ棚卸し、`k_g == 0` の位置と純関数、db なし dW の `Cout`。
+- 未検証: CUDA 実機（RTX 3060・GB10）での bit 一致とカーネル選択の実測（#4509 の範囲）。
+
+### 25.8 security-auditor の再監査（承認条件 2）
+
+- 実施日 2026-11-28。対象 head `50a6a29e12e59ebcfebe746594ebf4429890c913`。静的突合のみ（ビルド・テスト・CUDA 実機・NVRTC は未実行）。所有者の承認ではなく、監査の結果である
+- 判定: マージ可（P0・P1 なし）。`unsafe` 数（backend-cuda crate 全体の src と tests、コメント除外）は 206 → 206。`crates/` の差分に `unsafe` を含む行はなく、`unsafe` ブロックの中（引数列・launch config）も変わっていない
+- #4573 の 4 項目はすべて直った
+  - (1) `launch_tiled_f32_resident`・`_nt`・`launch_gemm_dinput_device`・`launch_gemm_dw_device` の offset 引数は `BasedArg` に置き換わった。新しく足したのは `BasedArg::storage`（offset 0 固定）だけで、offset を申告して作れるコンストラクタはない。旧 offset と新しい `base_offset()` は、すべての呼び出し元で同じ値になる。値が変わるのは Nt で staging しない分岐だけで、この分岐は offset が 4 の倍数のときしか通らないため、カーネルの選択は変わらない
+  - (2) `check_batched_base_alignment` は `pipeline_available` を見るようになった。`tiled_f32_kernel_kind` の Pipeline 選択条件と一致する（B 側の整列を別に見る分だけ厳しい）
+  - (3) `k_g == 0` の検査は、形状と `weight numel` の検査の直後に移った。ほかの起動前検査より前に置かれ、エラー型は変わらない
+  - (4) dW の `Cout` の転置上限は、`db` があるときだけ検査する。転置の起動と `rows` の確保も `db.is_some()` のときだけなので、検査の有無と一致する
+- 条件 3・4・5(f)・5(g)・8・9 は維持されている。公開 API の変更はない（新しい型と関数は `pub(crate)` のみ）。依存・docs/spec・CI の変更もない。新しいテストは純関数とソースの棚卸しだけで、GPU を使わない
+- 新しい指摘
+  1. P2: `db` なしの dW では `Cout` の転置検査が外れる。そのため、`Cout_g` が極端に大きい（200 万超）と、tiled GEMM の grid.y が上限を超えるおそれがある（推測）。その場合も UB ではなく起動時エラーになり、`dw` は書かれない。実用上はほぼ到達しないので、GEMM 側の grid 上限は #4509 の実機確認で見る
+  2. P3: 否定ガード `resident_gemm_entry_signatures_have_no_declared_offset_param` が探す語は `_offset: usize` だけで、別名の申告引数（例 `a_off: usize`）は検出できない。主な防御は型のコンストラクタの棚卸し（memory.rs）で、このガードは補助にとどまる。対処不要
+  3. P3: docs/README.md の索引で、§25 の説明が §24 より前に入っていた。本 PR で並べ直した
+- 未確認: CUDA 実機でのカーネル選択と bit 一致、基底確保の 256 バイト整列、GEMM の grid.y 上限の挙動（#4509）

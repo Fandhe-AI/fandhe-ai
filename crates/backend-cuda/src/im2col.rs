@@ -42,7 +42,7 @@ use crate::elementwise::CudaElementwise;
 use crate::error::CudaError;
 use crate::gemm::{CudaGemm, validate_tiled_k_bound};
 use crate::kernels_im2col::{self, IM2COL_BLOCK_DIM};
-use crate::memory::{CudaArg, CudaArgMut, CudaStorage, readback};
+use crate::memory::{BasedArg, CudaArg, CudaArgMut, CudaStorage, readback};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
 use crate::reduce::CudaReduce;
@@ -780,6 +780,9 @@ impl CudaIm2col {
                 "conv2d forward: weight numel {numel_w} != cout*k_g"
             )));
         }
+        // `k_g == 0`（出力は空でない）の拒否は、長さ・範囲・`i32`・転置 grid.y・`k` 上限・転置カーネルの
+        // 各検査より前に置く（直接の呼び出し元にも、構成として未対応という理由が先に返る。#4573）。
+        check_forward_k_g_nonempty(numel_out, k_g)?;
         // 長さは等値で確かめる（`>=` に緩めない）。重み・bias は裏のバッファ上の範囲を確かめる。
         if input.len() != numel_in || out.len() != numel_out {
             return Err(bad(format!(
@@ -833,15 +836,6 @@ impl CudaIm2col {
         }
         if numel_out == 0 {
             return Ok(());
-        }
-        // `k_g == 0`（出力は空でない）は Tape・CPU では k=0 の GEMM（ゼロ＋bias）だが、本経路は k=0 の
-        // 起動列を持たない。ワークスペース確保・最初の起動より前に `UnsupportedLaunchLayout` で拒否する
-        // （`ops.rs::conv2d_forward_device_core` と同じ判定の多層防御。#4563 R6）。
-        if k_g == 0 {
-            return Err(CudaError::UnsupportedLaunchLayout {
-                detail: "conv2d forward: K_g == 0 with non-empty output is not supported"
-                    .to_string(),
-            });
         }
         check_conv_weight_alignment(bias.is_some(), weight_offset, p, k_g)?;
         if context_cache::is_capturing_on_current_thread(self.ordinal) {
@@ -945,28 +939,24 @@ impl CudaIm2col {
         }
 
         // bias なし。重みは裏のバッファの view のまま A 引数へ渡す（整列は上の検査で保証済み）。
+        // A は確保全体（offset 0）から `sub` で切り出し、ビューと offset を一体で運ぶ（#4573）。範囲は
+        // 上の `weight_offset + numel_w <= weight.len()` で検査済みのため、ループ内の `sub` は `Err` に
+        // ならない（最初の起動より後に失敗して部分書き込みを残さない）。
+        let weight_origin = BasedArg::storage(weight);
         let mut out_pre_slot = if relu { Some(slot_ref(out_pre)?) } else { None };
         // 各 `(n, g)` の GEMM。Relu ありは活性化前の値を `out_pre` へ書き、最後にまとめて Relu。
         for ni in 0..n_batch {
             for gi in 0..g {
                 let ng = ni * g + gi;
                 let w_lo = gi * w_g_len;
-                let a = weight.view(weight_offset + w_lo..weight_offset + w_lo + w_g_len);
+                let a = weight_origin.sub(weight_offset + w_lo, w_g_len)?;
                 let b = CudaArg::View(col_slot.slice(ng * col_ng_len..(ng + 1) * col_ng_len));
                 let range = ng * out_ng_len..(ng + 1) * out_ng_len;
                 let mut c = match out_pre_slot.as_deref_mut() {
                     Some(s) => CudaArgMut::View(s.slice_mut(range)),
                     None => out.view_mut(range),
                 };
-                gemm.launch_tiled_f32_resident(
-                    &a,
-                    weight_offset + w_lo,
-                    &b,
-                    &mut c,
-                    cout_g_u,
-                    p_u,
-                    k_g_u,
-                )?;
+                gemm.launch_tiled_f32_resident(&a, &b, &mut c, cout_g_u, p_u, k_g_u)?;
             }
         }
         if let Some(pre) = out_pre_slot.as_deref() {
@@ -983,6 +973,47 @@ impl CudaIm2col {
         Ok(())
     }
 }
+/// dW の転置の行数（grid.y 上限）を検査する純関数（driver 非接触。#4573）。col スライス `[K_g, P]`
+/// （行数 `k_g`）は常に転置する。`g` の n 番目 `[Cout, P]` の転置（行数 `cout`）は **db を書くときだけ**
+/// 使う（dW の GEMM は `m = Cout_g`、縮約は `numel_w`。`N*P*Cout` の上限は `validate_i32_bound` が別に見る）ため、
+/// `has_db == false` では `cout` を検査しない（従来は db なしでも大きな `Cout` を不要に拒否していた）。
+pub(crate) fn check_backward_weight_transpose_rows(
+    k_g: u32,
+    cout: u32,
+    has_db: bool,
+) -> Result<(), CudaError> {
+    let checks: &[(u32, &str)] = if has_db {
+        &[(k_g, "k_g"), (cout, "cout")]
+    } else {
+        &[(k_g, "k_g")]
+    };
+    for &(rows, what) in checks {
+        if !crate::transpose::transpose_rows_fit_grid_y_limit(rows) {
+            return Err(CudaError::InvalidKernelConfig {
+                detail: format!(
+                    "conv2d backward weight: transpose rows {what}={rows} exceed grid.y limit"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `k_g == 0`（出力は空でない）の常駐 Conv2d forward を拒否する純関数（driver 非接触。#4563 R6・#4573）。
+///
+/// Tape・CPU では k=0 の GEMM（ゼロ＋bias）だが、本経路は k=0 の起動列を持たない。ワークスペース確保・
+/// 最初の起動より前に `UnsupportedLaunchLayout` で拒否する（`ops.rs::conv2d_forward_device_core` と同じ
+/// 判定の多層防御）。空出力（`numel_out == 0`）は従来どおり拒否しない（呼び出し側が `Ok` で戻る）。
+/// `launch_conv2d_forward` は他の検査より前にこれを呼ぶ。
+pub(crate) fn check_forward_k_g_nonempty(numel_out: usize, k_g: usize) -> Result<(), CudaError> {
+    if numel_out != 0 && k_g == 0 {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: "conv2d forward: K_g == 0 with non-empty output is not supported".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// backward の対象（[`check_conv_backward_g_alignment`] が GEMM の Pipeline 選択条件を切り替える）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConvBackwardPart {
@@ -1228,15 +1259,7 @@ impl CudaIm2col {
                 .map_err(|_| bad("conv2d backward: cout exceeds u32".to_string()))?,
         );
         // 転置の行数（grid.y 上限）: col スライス `[K_g, P]`（行数 K_g）、db は `g` の n 番目 `[Cout, P]`（行数 Cout）。
-        for (rows, what) in [(k_g_u, "k_g"), (cout_u, "cout")] {
-            if !crate::transpose::transpose_rows_fit_grid_y_limit(rows) {
-                return Err(CudaError::InvalidKernelConfig {
-                    detail: format!(
-                        "conv2d backward weight: transpose rows {what}={rows} exceed grid.y limit"
-                    ),
-                });
-            }
-        }
+        check_backward_weight_transpose_rows(k_g_u, cout_u, db.is_some())?;
         // 後続の GEMM（tiled。`k = P`）・転置・縮約が最初の起動の後で失敗しないよう先に確かめる。
         validate_tiled_k_bound(p_u)?;
         gemm.check_transpose_entry()?;
@@ -1296,6 +1319,10 @@ impl CudaIm2col {
         let col_ng_len = k_g * p;
         let g_ng_len = cout_g * p;
         let w_ng_len = cout_g * k_g;
+        // A（`g`）は確保全体（offset 0）から `sub` で切り出し、ビューと offset を一体で運ぶ（#4573）。範囲は
+        // 上の `g_offset + numel_g <= g.len()` で検査済みのため、ループ内の `sub` は `Err` にならない
+        // （最初の起動より後に失敗して部分書き込みを残さない）。
+        let g_origin = BasedArg::storage(g);
         for ni in 0..n_batch {
             for gi in 0..groups {
                 let ng = ni * groups + gi;
@@ -1304,12 +1331,11 @@ impl CudaIm2col {
                     let mut dst = CudaArgMut::View(col_t_slot.slice_mut(0..col_ng_len));
                     gemm.launch_transpose_f32_into(&src, &mut dst, k_g_u, p_u)?;
                 }
-                let a_off = g_offset + ng * g_ng_len;
-                let a = g.view(a_off..a_off + g_ng_len);
+                let a = g_origin.sub(g_offset + ng * g_ng_len, g_ng_len)?;
                 let b = CudaArg::View(col_t_slot.slice(0..col_ng_len));
                 let mut c =
                     CudaArgMut::View(dw_full_slot.slice_mut(ng * w_ng_len..(ng + 1) * w_ng_len));
-                gemm.launch_tiled_f32_resident(&a, a_off, &b, &mut c, cout_g_u, k_g_u, p_u)?;
+                gemm.launch_tiled_f32_resident(&a, &b, &mut c, cout_g_u, k_g_u, p_u)?;
             }
         }
 
@@ -1458,6 +1484,9 @@ impl CudaIm2col {
         }
         let w_t_slot = slot_ref(w_t)?;
         let d_col_slot = slot_ref(col)?;
+        // A（`W_gᵀ`）はワークスペースのスロット（確保の先頭 = offset 0）から `sub` で切り出す（#4573）。範囲は
+        // `grow_f32(w_t, numel_w)` 済みで `gi * w_g_len + w_g_len <= numel_w`、ループ内の `sub` は `Err` にならない。
+        let w_t_origin = BasedArg::whole(w_t_slot);
 
         // (2) `d_col_ng [K_g, P] = W_gᵀ [K_g, Cout_g] · g_ng [Cout_g, P]`。
         let g_ng_len = cout_g * p;
@@ -1465,12 +1494,12 @@ impl CudaIm2col {
         for ni in 0..n_batch {
             for gi in 0..groups {
                 let ng = ni * groups + gi;
-                let a = CudaArg::View(w_t_slot.slice(gi * w_g_len..(gi + 1) * w_g_len));
+                let a = w_t_origin.sub(gi * w_g_len, w_g_len)?;
                 let b_off = g_offset + ng * g_ng_len;
                 let b = g.view(b_off..b_off + g_ng_len);
                 let mut c =
                     CudaArgMut::View(d_col_slot.slice_mut(ng * col_ng_len..(ng + 1) * col_ng_len));
-                gemm.launch_tiled_f32_resident(&a, gi * w_g_len, &b, &mut c, k_g_u, p_u, cout_g_u)?;
+                gemm.launch_tiled_f32_resident(&a, &b, &mut c, k_g_u, p_u, cout_g_u)?;
             }
         }
 
@@ -1483,6 +1512,55 @@ impl CudaIm2col {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4573: `k_g == 0` かつ出力が空でない場合だけ拒否する（空出力は従来どおり拒否しない）。
+    #[test]
+    fn forward_k_g_nonempty_rejects_only_nonempty_output() {
+        assert!(matches!(
+            check_forward_k_g_nonempty(8, 0),
+            Err(CudaError::UnsupportedLaunchLayout { .. })
+        ));
+        assert!(check_forward_k_g_nonempty(0, 0).is_ok());
+        assert!(check_forward_k_g_nonempty(8, 4).is_ok());
+    }
+
+    /// #4573: `k_g == 0` の拒否が、長さ検査・`i32` 上限・転置 grid.y・`k` 上限・転置カーネル検査より前に
+    /// 呼ばれていること（ソース上の呼び出し位置の棚卸し。直接の呼び出し元に別のエラーが先に返らない）。
+    #[test]
+    fn forward_k_g_check_precedes_other_launch_checks() {
+        let src = include_str!("im2col.rs");
+        let start = src.find("fn launch_conv2d_forward(").expect("fn");
+        let body = &src[start..];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let k_g = at("check_forward_k_g_nonempty(numel_out");
+        for later in [
+            "if input.len() != numel_in",
+            "validate_i32_bound(numel_col",
+            "validate_tiled_k_bound(k_g_u)",
+            "gemm.check_transpose_entry()",
+        ] {
+            assert!(k_g < at(later), "k_g check must precede `{later}`");
+        }
+    }
+
+    /// #4573: db なしの dW は大きな `cout`（転置 grid.y 上限を 1 超える行数）を拒否しない。db ありは拒否する。
+    /// `k_g` の超過は db に関係なく拒否する。
+    #[test]
+    fn backward_weight_transpose_rows_checks_cout_only_with_db() {
+        let over = 2_097_121u32; // 65_535 * 32 + 1（grid.y 上限を 1 超える）
+        assert!(check_backward_weight_transpose_rows(8, over, false).is_ok());
+        assert!(matches!(
+            check_backward_weight_transpose_rows(8, over, true),
+            Err(CudaError::InvalidKernelConfig { .. })
+        ));
+        for has_db in [false, true] {
+            assert!(matches!(
+                check_backward_weight_transpose_rows(over, 8, has_db),
+                Err(CudaError::InvalidKernelConfig { .. })
+            ));
+            assert!(check_backward_weight_transpose_rows(8, 8, has_db).is_ok());
+        }
+    }
 
     /// bias なしで重みの offset が 4 要素境界でなく、ホストが Pipeline を選ぶ形状（`P`・`K_g` とも 4 の倍数）の
     /// ときだけ、起動前に `UnsupportedLaunchLayout` で拒否する（staging は採らない。所有者決定 2026-11-28）。

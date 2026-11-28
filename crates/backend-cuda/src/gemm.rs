@@ -1071,17 +1071,22 @@ pub(crate) fn tiled_pipeline_offset_aligned(a_offset: usize) -> bool {
 
 /// バッチ GEMM の A・B の確保先頭からの base offset を、tiled pipeline の cp.async（A・B とも 16 バイト）
 /// 整列要件へ照らす純関数（#4563。GPU 非依存でテストできる。`launch_tiled_f32_batched_into` が最初の
-/// 起動より前に呼ぶ）。Pipeline 対象形状（[`tiled_pipeline_alignment_ok`]）で、どちらかの base が 4 の
-/// 倍数でなければ [`CudaError::UnsupportedLaunchLayout`]。対象外形状は classic 版で整列を要さず `Ok`。
-/// カーネル選択（[`tiled_f32_kernel_kind`]）は `a_offset` しか見ず B は暗黙に先頭（offset 0）を前提と
+/// 起動より前に呼ぶ）。`pipeline_available`（`self.tiled_pipeline.is_some()`）かつ Pipeline 対象形状
+/// （[`tiled_pipeline_alignment_ok`]）で、どちらかの base が 4 の倍数でなければ
+/// [`CudaError::UnsupportedLaunchLayout`]。pipeline カーネルが無い環境（常に classic 版を選ぶ）と対象外
+/// 形状は classic 版で整列を要さず `Ok`（#4573: カーネル選択 [`tiled_f32_kernel_kind`] が Pipeline を
+/// 選ぶ条件と揃えた。従来は pipeline 不在でも非整列 base を拒否していた）。
+/// カーネル選択は `a_offset` しか見ず B は暗黙に先頭（offset 0）を前提と
 /// していたため、B 側の整列をここで明示的に縛る。
 pub(crate) fn check_batched_base_alignment(
+    pipeline_available: bool,
     a_base: usize,
     b_base: usize,
     n: u32,
     k: u32,
 ) -> Result<(), CudaError> {
-    if tiled_pipeline_alignment_ok(n, k)
+    if pipeline_available
+        && tiled_pipeline_alignment_ok(n, k)
         && !(tiled_pipeline_offset_aligned(a_base) && tiled_pipeline_offset_aligned(b_base))
     {
         return Err(CudaError::UnsupportedLaunchLayout {
@@ -3594,7 +3599,13 @@ impl CudaGemm {
         }
         // 起動前（最初の起動・出力書き込みより前）に A・B の確保先頭からの offset を cp.async の整列要件へ
         // 照らす（#4563。§22.3-1 の所有者決定と同じ扱い: staging せず `UnsupportedLaunchLayout`）。
-        check_batched_base_alignment(a.base_offset(), b.base_offset(), n, k)?;
+        check_batched_base_alignment(
+            self.tiled_pipeline.is_some(),
+            a.base_offset(),
+            b.base_offset(),
+            n,
+            k,
+        )?;
         let mk = (m as usize) * (k as usize);
         let kn = (k as usize) * (n as usize);
         let mn = (m as usize) * (n as usize);
@@ -3612,15 +3623,7 @@ impl CudaGemm {
             let a_view = a.sub(i * mk, mk)?;
             let b_view = b.sub(i * kn, kn)?;
             let mut c_view = c.sub_view_mut(i * mn, mn)?;
-            self.launch_tiled_f32_resident(
-                a_view.arg(),
-                a_view.base_offset(),
-                b_view.arg(),
-                &mut c_view,
-                m,
-                n,
-                k,
-            )?;
+            self.launch_tiled_f32_resident(&a_view, b_view.arg(), &mut c_view, m, n, k)?;
         }
         Ok(())
     }
@@ -5830,6 +5833,19 @@ impl CudaGemm {
         Ok(CudaArg::View(s.slice(0..len)))
     }
 
+    /// [`Self::workspace_view`] の based 版（確保の先頭 = offset 0。#4573。検査・エラーは同じ）。
+    fn workspace_based(
+        slot: &Option<CudaSlice<f32>>,
+        len: usize,
+    ) -> Result<BasedArg<'_>, CudaError> {
+        let s = slot.as_ref().filter(|s| s.len() >= len).ok_or_else(|| {
+            CudaError::InvalidKernelConfig {
+                detail: "gemm device workspace slot shorter than requested".to_string(),
+            }
+        })?;
+        BasedArg::head(s, len)
+    }
+
     /// `src` をワークスペースの staging スロットへストリーム順序のまま D2D コピー
     /// する（cp.async 整列のため。呼び出し元は [`Self::workspace_view`] で読む）。
     /// コピーなので値は bit 不変で、起動のみ・同期なし。
@@ -5888,8 +5904,9 @@ impl CudaGemm {
     ///   ワークスペースへ転置して GEMM。bias は `b` を `outer=1, axis=k, inner=n`。
     /// - `Nt`: `a` は `[m, k]`、`b` は格納 `[n, k]`。`b` を転置して GEMM。bias は
     ///   `b` の格納を `outer=n, axis=k, inner=1`。
-    /// - `direct_offset`: 転置せず直接 GEMM へ渡す側（Tn は `b`、Nt は `a`）の、
-    ///   裏のバッファ上の要素 offset。`tiled_f32_kernel_kind` の整列ゲートは A の
+    /// - `a`・`b` は [`BasedArg`]（ビューと確保先頭からの要素 offset を一体で保持。#4573 で
+    ///   従来の `direct_offset` 自己申告引数を廃止）。転置せず直接 GEMM へ渡す側（Tn は `b`、Nt は `a`）の
+    ///   `base_offset()` を使う。`tiled_f32_kernel_kind` の整列ゲートは A の
     ///   offset しか見ないため、直接渡す側が 4 要素（16 バイト）境界でなければ
     ///   staging スロットへコピーしてから渡す（cp.async の非整列ロードを構造的に
     ///   避ける。カーネル選択はホスト版の offset 0 と同一になり bit 一致の根拠が
@@ -5903,16 +5920,20 @@ impl CudaGemm {
     pub(crate) fn launch_gemm_dw_device(
         &self,
         kind: DwDeviceKind,
-        a: &CudaArg<'_>,
-        b: &CudaArg<'_>,
-        direct_offset: usize,
+        a: &BasedArg<'_>,
+        b: &BasedArg<'_>,
         c_dev: &mut CudaArgMut<'_>,
         m: u32,
         n: u32,
         k: u32,
         mut bias: Option<BiasReduceTarget<'_, '_>>,
     ) -> Result<(), CudaError> {
-        validate_gemm_dims(a.len(), b.len(), m, n, k)?;
+        let direct_offset = match kind {
+            DwDeviceKind::Tn => b.base_offset(),
+            DwDeviceKind::Nt => a.base_offset(),
+        };
+        let (a_arg, b_arg) = (a.arg(), b.arg());
+        validate_gemm_dims(a_arg.len(), b_arg.len(), m, n, k)?;
         validate_tiled_k_bound(k)?;
         validate_output_len(c_dev.len(), m, n)?;
         if m == 0 || n == 0 || k == 0 {
@@ -5932,13 +5953,14 @@ impl CudaGemm {
         }
         if let Some(t) = bias.as_ref() {
             // bias 縮約の元は常に `b`（Tn は `[k, n]`、Nt は格納 `[n, k]`）。
-            self.validate_bias_target(t, n, b.len(), outer, axis_len, inner)?;
+            self.validate_bias_target(t, n, b_arg.len(), outer, axis_len, inner)?;
         }
 
         let (m_us, n_us, k_us) = (m as usize, n as usize, k as usize);
         let mut ws = self.lock_device_workspace()?;
         let GemmDeviceWorkspace { transposed, staged } = &mut *ws;
         let staged_view;
+        let staged_based;
         match kind {
             DwDeviceKind::Tn => {
                 // `a`（格納 [k, m]）を標準 `[m, k]` へ。
@@ -5946,18 +5968,18 @@ impl CudaGemm {
                 {
                     let slot = self.workspace_slot(transposed, len)?;
                     let mut dst = CudaArgMut::View(slot.slice_mut(0..len));
-                    self.launch_transpose_f32_into(a, &mut dst, k, m)?;
+                    self.launch_transpose_f32_into(a_arg, &mut dst, k, m)?;
                 }
-                let a_std = Self::workspace_view(transposed, len)?;
+                let a_std = Self::workspace_based(transposed, len)?;
                 let b_eff: &CudaArg<'_> = if crate::gemm_device_model::needs_staging(direct_offset)
                 {
-                    self.stage_copy(staged, b)?;
-                    staged_view = Self::workspace_view(staged, b.len())?;
+                    self.stage_copy(staged, b_arg)?;
+                    staged_view = Self::workspace_view(staged, b_arg.len())?;
                     &staged_view
                 } else {
-                    b
+                    b_arg
                 };
-                self.launch_tiled_f32_resident(&a_std, 0, b_eff, c_dev, m, n, k)?;
+                self.launch_tiled_f32_resident(&a_std, b_eff, c_dev, m, n, k)?;
             }
             DwDeviceKind::Nt => {
                 // `b`（格納 [n, k]）を標準 `[k, n]` へ。
@@ -5965,24 +5987,26 @@ impl CudaGemm {
                 {
                     let slot = self.workspace_slot(transposed, len)?;
                     let mut dst = CudaArgMut::View(slot.slice_mut(0..len));
-                    self.launch_transpose_f32_into(b, &mut dst, n, k)?;
+                    self.launch_transpose_f32_into(b_arg, &mut dst, n, k)?;
                 }
                 let b_std = Self::workspace_view(transposed, len)?;
-                let a_eff: &CudaArg<'_> = if crate::gemm_device_model::needs_staging(direct_offset)
+                // staging したときは確保先頭（offset 0）、しないときは `a` 自身（実 offset。4 の倍数なので
+                // `tiled_pipeline_offset_aligned` の結果は offset 0 と同じ）。
+                let a_eff: &BasedArg<'_> = if crate::gemm_device_model::needs_staging(direct_offset)
                 {
-                    self.stage_copy(staged, a)?;
-                    staged_view = Self::workspace_view(staged, a.len())?;
-                    &staged_view
+                    self.stage_copy(staged, a_arg)?;
+                    staged_based = Self::workspace_based(staged, a_arg.len())?;
+                    &staged_based
                 } else {
                     a
                 };
-                self.launch_tiled_f32_resident(a_eff, 0, &b_std, c_dev, m, n, k)?;
+                self.launch_tiled_f32_resident(a_eff, &b_std, c_dev, m, n, k)?;
             }
         }
         if let Some(t) = bias.as_mut() {
             // 元の device view をそのまま読む（縮約カーネルはスカラーロードで
             // 整列制約がない）。GEMM と同一ストリーム上の起動で順序は保証される。
-            self.launch_bias_reduce(t, b, outer, axis_len, inner)?;
+            self.launch_bias_reduce(t, b_arg, outer, axis_len, inner)?;
         }
         Ok(())
     }
@@ -5996,24 +6020,24 @@ impl CudaGemm {
     ///   ワークスペースへ転置して GEMM。
     /// - `b_transposed = false`: `b` は `[q, r]`。`b_offset` が 4 要素境界でなければ
     ///   staging へコピーしてから渡す（[`Self::launch_gemm_dw_device`] と同じ理由）。
-    /// - `w_offset` はホスト版と同じく実 offset を `select_tiled_f32_kernel` へ渡す
+    /// - `w`・`b` は [`BasedArg`]（#4573 で従来の `w_offset`・`b_offset` 自己申告引数を廃止）。
+    ///   `w.base_offset()` はホスト版と同じく実 offset を `select_tiled_f32_kernel` へ渡す
     ///   （A の整列ゲートが選択入力としてホスト版と同一になる）。
     ///
     /// 同期しない。`p`・`r`・`q` が 0 の形状は呼び出し元が先に処理する契約。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_gemm_dinput_device(
         &self,
-        w: &CudaArg<'_>,
-        w_offset: usize,
-        b: &CudaArg<'_>,
-        b_offset: usize,
+        w: &BasedArg<'_>,
+        b: &BasedArg<'_>,
         b_transposed: bool,
         c_dev: &mut CudaArgMut<'_>,
         p: u32,
         r: u32,
         q: u32,
     ) -> Result<(), CudaError> {
-        validate_gemm_dims(w.len(), b.len(), p, r, q)?;
+        let b_arg = b.arg();
+        validate_gemm_dims(w.arg().len(), b_arg.len(), p, r, q)?;
         validate_tiled_k_bound(q)?;
         validate_output_len(c_dev.len(), p, r)?;
         if p == 0 || r == 0 || q == 0 {
@@ -6035,16 +6059,16 @@ impl CudaGemm {
             {
                 let slot = self.workspace_slot(transposed, len)?;
                 let mut dst = CudaArgMut::View(slot.slice_mut(0..len));
-                self.launch_transpose_f32_into(b, &mut dst, r, q)?;
+                self.launch_transpose_f32_into(b_arg, &mut dst, r, q)?;
             }
             let b_std = Self::workspace_view(transposed, len)?;
-            self.launch_tiled_f32_resident(w, w_offset, &b_std, c_dev, p, r, q)
-        } else if crate::gemm_device_model::needs_staging(b_offset) {
-            self.stage_copy(staged, b)?;
-            let b_eff = Self::workspace_view(staged, b.len())?;
-            self.launch_tiled_f32_resident(w, w_offset, &b_eff, c_dev, p, r, q)
+            self.launch_tiled_f32_resident(w, &b_std, c_dev, p, r, q)
+        } else if crate::gemm_device_model::needs_staging(b.base_offset()) {
+            self.stage_copy(staged, b_arg)?;
+            let b_eff = Self::workspace_view(staged, b_arg.len())?;
+            self.launch_tiled_f32_resident(w, &b_eff, c_dev, p, r, q)
         } else {
-            self.launch_tiled_f32_resident(w, w_offset, b, c_dev, p, r, q)
+            self.launch_tiled_f32_resident(w, b_arg, c_dev, p, r, q)
         }
     }
 
@@ -6598,44 +6622,37 @@ impl CudaGemm {
     /// `CudaView`、`b_dev`／`c_dev` は毎回新規 upload/確保される全体
     /// バッファのまま `&CudaSlice<f32>`。
     ///
-    /// `a_offset`（`a_dev` の連結バッファ先頭からの要素オフセット。
-    /// 呼び出し元が `CudaView` 構築に使った値をそのまま渡す）は
-    /// `select_tiled_f32_kernel` の cp.async 経路選択にのみ使う
-    /// （codex-review P0／Cursor Bugbot High 指摘・PR #1164:
-    /// `CudaView` は cudarc 側でポインタフィールドが非公開のため、この
-    /// メソッド内から `a_dev` の整列を検査できず、呼び出し元がすでに
-    /// 把握しているオフセットを明示的に受け取る形にした。オフセットが
-    /// 4 要素の倍数でない場合は cp.async 16 バイト整列制約
-    /// （`tiled_pipeline_offset_aligned`）を満たさないため常に classic
-    /// 版へ fail-closed にフォールバックする。`validate_gemm_dims`
-    /// 等の既存境界検証には影響しない）。
+    /// A（`a`）は [`BasedArg`]（ビューと「確保先頭からの要素 offset」を一体で保持する型。#4573）。
+    /// `a.base_offset()` は `select_tiled_f32_kernel` の cp.async 経路選択にのみ使う
+    /// （codex-review P0／Cursor Bugbot High 指摘・PR #1164 の経緯: `CudaView` は cudarc 側で
+    /// ポインタフィールドが非公開のためビュー自身から整列を検査できない。従来は呼び出し元が offset を
+    /// 別引数で自己申告していたが、#4573 で [`BasedArg`] へ寄せ、ビューと offset が食い違う経路を型で
+    /// 閉じた）。offset が 4 要素の倍数でない場合は cp.async 16 バイト整列制約
+    /// （`tiled_pipeline_offset_aligned`）を満たさないため常に classic 版へ fail-closed に
+    /// フォールバックする。`validate_gemm_dims` 等の既存境界検証には影響しない。
     ///
-    /// **可視性は `pub(crate)` に限定する**（codex-review P0 再指摘・
-    /// PR #1164: `a_offset` を `a_dev` から独立した引数として受け取る
-    /// 設計上、この関数を crate 外の safe 公開 API のままにすると、
-    /// 呼び出し元が `a_dev` の実際の開始位置と無関係な `a_offset`
-    /// （例えば非整列ビューに対して偽の `a_offset = 0`）を渡すことで
-    /// 上記の cp.async 整列 fail-closed フォールバックを迂回しうる。
-    /// 現状の唯一の呼び出し元は `ops.rs::CudaBackendOps::gemm_resident_lhs`
-    /// で、`w.offset()`（`DeviceParamStore` が管理する `CudaView` 自身の
-    /// オフセット）をそのまま渡す信頼できる構築経路のみを通るため、
-    /// `pub(crate)` へ絞ることで「検証不能な外部入力では選択できない」
-    /// を型システムで保証する（REQ-8 の手動境界チェック省略禁止）。
-    #[allow(clippy::too_many_arguments)]
+    /// **可視性は `pub(crate)` に限定する**（PR #1164: 検証不能な外部入力では選択できないことを
+    /// 型システムで保証する。REQ-8 の手動境界チェック省略禁止）。[`BasedArg`] は確保そのもの
+    /// （[`BasedArg::storage`]・[`BasedArg::whole`]・[`BasedArg::head`]）か既存 based ビューの
+    /// `sub` からしか作れないため、呼び出し元が offset だけを偽ることはできない。B 側（`b_dev`）の
+    /// 整列は従来どおり呼び出し元が保証する（dinput の staging・Conv の `check_conv_backward_g_alignment`）。
     ///
     /// **配置非依存化（イシュー #1352）**: `a_dev`／`b_dev`／`c_dev` は
     /// [`CudaArg`]／[`CudaArgMut`] を受け取る（`launch_tiled_bias_act_f32_resident`
     /// ドキュメンテーションコメントと同じ理由・同じ公開範囲判断）。
     pub(crate) fn launch_tiled_f32_resident(
         &self,
-        a_dev: &CudaArg<'_>,
-        a_offset: usize,
+        a: &BasedArg<'_>,
         b_dev: &CudaArg<'_>,
         c_dev: &mut CudaArgMut<'_>,
         m: u32,
         n: u32,
         k: u32,
     ) -> Result<(), CudaError> {
+        // #4573: A はビューと確保先頭からの offset を一体で保持する [`BasedArg`]。offset を別引数で
+        // 自己申告する経路を型で閉じた（以降の本体は従来と同一）。
+        let a_dev = a.arg();
+        let a_offset = a.base_offset();
         validate_gemm_dims(a_dev.len(), b_dev.len(), m, n, k)?;
         validate_tiled_k_bound(k)?;
         validate_output_len(c_dev.len(), m, n)?;
@@ -6674,11 +6691,11 @@ impl CudaGemm {
     /// [`Self::launch_tiled_f32_resident`] と同じくデバイス常駐 `CudaView`
     /// のまま渡す（この呼び出し元は `w` を毎回 upload し直さないため）。
     ///
-    /// `a_offset`（`select_tiled_f32_kernel` の cp.async 整列判定用）の
+    /// `a`（[`BasedArg`]。`a.base_offset()` は `select_tiled_f32_kernel` の cp.async 整列判定用）の
     /// 意味・可視性制約（`pub(crate)` に限定する理由）は
     /// [`Self::launch_tiled_f32_resident`] のドキュメンテーションコメント
     /// と同一。
-    #[allow(clippy::too_many_arguments)]
+    ///
     /// 戻り値の `PooledCudaHandle<f32>`（`b_std`。転置カーネルの出力
     /// バッファ）は**呼び出し元が保持し続けなければならない**（advisor
     /// 指摘）: `PooledCudaHandle::Drop` はプールへの返却（`release_cached`
@@ -6702,14 +6719,16 @@ impl CudaGemm {
     /// placement-decision.md` スコープ外事項）。
     pub(crate) fn launch_tiled_f32_resident_nt(
         &self,
-        a_dev: &CudaArg<'_>,
-        a_offset: usize,
+        a: &BasedArg<'_>,
         bt_dev: &CudaSlice<f32>,
         c_dev: &mut CudaSlice<f32>,
         m: u32,
         n: u32,
         k: u32,
     ) -> Result<PooledCudaHandle<f32>, CudaError> {
+        // #4573: A はビューと offset を一体で保持する [`BasedArg`]（自己申告 offset を廃止）。
+        let a_dev = a.arg();
+        let a_offset = a.base_offset();
         validate_gemm_dims(a_dev.len(), bt_dev.len(), m, n, k)?;
         validate_tiled_k_bound(k)?;
         validate_output_len(c_dev.len(), m, n)?;
@@ -8985,18 +9004,60 @@ mod tests {
     /// base が 4 の倍数でなければ拒否、対象外形状（n または k が 4 の倍数でない）は classic のため可。
     #[test]
     fn batched_base_alignment_check_rejects_only_pipeline_shapes() {
-        assert!(check_batched_base_alignment(0, 0, 256, 256).is_ok());
-        assert!(check_batched_base_alignment(4, 8, 256, 256).is_ok());
+        assert!(check_batched_base_alignment(true, 0, 0, 256, 256).is_ok());
+        assert!(check_batched_base_alignment(true, 4, 8, 256, 256).is_ok());
         assert!(matches!(
-            check_batched_base_alignment(1, 0, 256, 256),
+            check_batched_base_alignment(true, 1, 0, 256, 256),
             Err(CudaError::UnsupportedLaunchLayout { .. })
         ));
         assert!(matches!(
-            check_batched_base_alignment(0, 6, 256, 256),
+            check_batched_base_alignment(true, 0, 6, 256, 256),
             Err(CudaError::UnsupportedLaunchLayout { .. })
         ));
-        assert!(check_batched_base_alignment(1, 3, 257, 256).is_ok());
-        assert!(check_batched_base_alignment(1, 3, 256, 255).is_ok());
+        assert!(check_batched_base_alignment(true, 1, 3, 257, 256).is_ok());
+        assert!(check_batched_base_alignment(true, 1, 3, 256, 255).is_ok());
+    }
+
+    /// #4573: pipeline カーネルが無い環境は常に classic を選ぶため、非整列 base も拒否しない
+    /// （カーネル選択 `tiled_f32_kernel_kind` と同じ条件）。拒否と Pipeline 選択が同値であることも見る。
+    #[test]
+    fn batched_base_alignment_check_accepts_unaligned_base_without_pipeline() {
+        assert!(check_batched_base_alignment(false, 1, 0, 256, 256).is_ok());
+        assert!(check_batched_base_alignment(false, 0, 6, 256, 256).is_ok());
+        for (a, b) in [(0usize, 0usize), (1, 0), (0, 6), (4, 8)] {
+            for avail in [false, true] {
+                let rejected = check_batched_base_alignment(avail, a, b, 256, 256).is_err();
+                let pipeline =
+                    tiled_f32_kernel_kind(avail, 0, 256, 256) == TiledF32Kernel::Pipeline;
+                let aligned = tiled_pipeline_offset_aligned(a) && tiled_pipeline_offset_aligned(b);
+                assert_eq!(rejected, pipeline && !aligned);
+            }
+        }
+    }
+
+    /// 否定ガード（#4573）: 常駐 GEMM の入口シグネチャに offset を自己申告する引数を戻させない
+    /// （ソースの棚卸し。検索語は自己一致を避けるため分割して組む）。
+    #[test]
+    fn resident_gemm_entry_signatures_have_no_declared_offset_param() {
+        let src = include_str!("gemm.rs");
+        let needle_tail = format!("_offset: {}", "usize");
+        for name in [
+            "launch_tiled_f32_resident",
+            "launch_tiled_f32_resident_nt",
+            "launch_gemm_dinput_device",
+            "launch_gemm_dw_device",
+        ] {
+            let head = format!("pub(crate) fn {name}(");
+            let start = src
+                .find(&head)
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &src[start..];
+            let end = rest.find(") ->").expect("signature end");
+            assert!(
+                !rest[..end].contains(&needle_tail),
+                "{name} must take BasedArg, not a declared offset"
+            );
+        }
     }
 
     #[test]
