@@ -608,6 +608,12 @@ pub mod buffer_arg_model;
 // 常駐チェーンの LayerNorm（forward・backward）の検査・計画の純関数モデル（イシュー #4516）。
 // `conv_forward_model`・`max_pool_device_model` と同じ設計判断で FFI に触れないため cfg なし。
 pub mod layer_norm_device_model;
+// 常駐チェーンの MultiheadAttention forward の検査・dispatch 計画の純関数モデル（イシュー #4518）。
+// `conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
+pub mod mha_device_model;
+// 常駐チェーンの MultiheadAttention forward が使う新設カーネル（scale・head 結合）の起動 API（イシュー #4518）。
+#[cfg(target_os = "macos")]
+pub mod mha;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは
