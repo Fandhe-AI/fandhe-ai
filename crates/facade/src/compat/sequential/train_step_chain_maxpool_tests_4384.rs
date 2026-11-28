@@ -132,7 +132,11 @@ impl Case {
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で `steps` 回学習し、step ごとの loss・勾配・
 /// 全パラメータを bit 比較する。戻り値は各 step の loss（A）と集計。
 fn compare(case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
-    let device = Device::Cpu;
+    compare_on(Device::Cpu, case, opt, steps)
+}
+
+/// [`compare`] の実行デバイス指定版。A（チェーン）・B（Tape 参照）・store を同じ `device` に置く（Metal 実機テストが使う）。
+fn compare_on(device: Device, case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
     let Case {
         x,
         y,
@@ -728,10 +732,31 @@ mod metal {
     use super::*;
 
     #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
     fn metal_pool_parts_run() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         // Metal は Conv2d forward／backward・MaxPool2d が揃い、チェーンは拒否されない。拒否検査は CUDA だけが行う。
         gpu_pool_parts_run(&fandhe_ai_backend_metal::MetalBackendOps::new());
+    }
+
+    /// チェーン全体（Conv2d → MaxPool2d → Mse → SGD 系）を同一デバイスの Tape 参照と `Cmp::BitExact` で比べる。
+    /// 判定は実測の前に緩めない。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_pool_chain_matches_tape_bit_exact() {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let case = Case::build(
+            &[3, 2, 8, 8],
+            vec![c(4, 3, false, true), L::Pool(pool(2, Some(2)))],
+        );
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            let (losses, stats) = compare_on(Device::Metal, &case, opt, 3);
+            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+            assert!(
+                stats.finite > 0 && stats.finite * 2 > stats.total,
+                "{stats:?}"
+            );
+        }
     }
 }

@@ -27,7 +27,7 @@
 //! CUDA・ROCm の Conv2d 常駐部品は未実装（既定の `Unsupported`）なので、**CUDA ではこのチェーンの学習の同一デバイス
 //! 比較は成立していない**。CUDA のテストは書き込み前の `Unsupported`（Conv2d forward で止まる）とパラメータの bit 不変
 //! だけを確かめる。Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・Linear・Mse・SGD が
-//! 揃い、チェーンは拒否されないため、拒否検査は置かない。Tape との BitExact 比較は Metal 実機（#4520）で行う
+//! 揃い、チェーンは拒否されないため、拒否検査は置かず、`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で比べる（実機は #4520）
 //! （判定は実測の前に緩めない）。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
@@ -149,7 +149,11 @@ impl Case {
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で `steps` 回学習し、step ごとの loss・勾配・
 /// 全パラメータを bit 比較する。戻り値は各 step の loss（A）と集計。
 fn compare(case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
-    let device = Device::Cpu;
+    compare_on(Device::Cpu, case, opt, steps)
+}
+
+/// [`compare`] の実行デバイス指定版。A（チェーン）・B（Tape 参照）・store を同じ `device` に置く（Metal 実機テストが使う）。
+fn compare_on(device: Device, case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
     let Case {
         x,
         y,
@@ -807,4 +811,46 @@ mod cuda {
     }
 }
 
-// Metal は部品が揃ったため拒否検査を持たない。実機の Tape 比較（BitExact）は #4520 で追加する。
+/// Metal 実機: チェーン全体（Conv2d・MaxPool2d・Flatten・Linear・Mse・SGD 系）を同一デバイスの Tape 参照と
+/// `Cmp::BitExact` で比べる。Pool・Flatten・Linear の間の shape の引き継ぎと勾配の接続を検証する。判定は実測の前に緩めない。
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+
+    fn run_on_metal(input_shape: &[usize], layers: Vec<L>) {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let case = Case::build(input_shape, layers);
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            let (losses, stats) = compare_on(Device::Metal, &case, opt, 3);
+            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+            assert!(
+                stats.finite > 0 && stats.finite * 2 > stats.total,
+                "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_flatten_linear_matches_tape_bit_exact() {
+        run_on_metal(
+            &[3, 2, 6, 6],
+            vec![c(4, 3, false, true), L::Flatten, lin(5, false, true)],
+        );
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_pool_flatten_linear_matches_tape_bit_exact() {
+        run_on_metal(
+            &[3, 2, 8, 8],
+            vec![
+                c(4, 3, false, true),
+                pool(2),
+                L::Flatten,
+                lin(6, false, true),
+            ],
+        );
+    }
+}
