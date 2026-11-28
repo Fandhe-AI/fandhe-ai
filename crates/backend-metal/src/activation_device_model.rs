@@ -138,14 +138,24 @@ pub fn plan_activation_backward(
 }
 
 /// `shaders/activation_chain_backward.metal::chain_g_index` の逐語ホストモデル（論理要素 `idx` に
-/// 対応する `g` の連結バッファ内位置）。`plan.cols != 0` が前提（`numel > 0` なら成立）。
-pub fn backward_g_index(plan: &ReluMaskPlan, idx: usize) -> usize {
+/// 対応する `g` の連結バッファ内位置）。`plan` は全フィールド公開で未検証の値が渡りうるため、
+/// `cols == 0` と添字計算の overflow を checked 演算で拒否し `InvalidArgument` を返す（panic しない）。
+pub fn backward_g_index(plan: &ReluMaskPlan, idx: usize) -> Result<usize, BackendError> {
+    let invalid = |msg: &str| BackendError::InvalidArgument(format!("backward_g_index: {msg}"));
     if plan.g_transposed {
+        if plan.cols == 0 {
+            return Err(invalid("cols == 0"));
+        }
         let r_l = idx / plan.cols;
         let c_l = idx % plan.cols;
-        plan.g_off + c_l * plan.rows + r_l
+        c_l.checked_mul(plan.rows)
+            .and_then(|v| v.checked_add(r_l))
+            .and_then(|v| v.checked_add(plan.g_off))
+            .ok_or_else(|| invalid("index computation overflows usize"))
     } else {
-        plan.g_off + idx
+        plan.g_off
+            .checked_add(idx)
+            .ok_or_else(|| invalid("g_off + idx overflows usize"))
     }
 }
 
@@ -190,7 +200,7 @@ pub fn activation_backward_host_model(
         return Ok(out);
     }
     for (idx, slot) in out.iter_mut().enumerate() {
-        let gi = backward_g_index(&plan.mask, idx);
+        let gi = backward_g_index(&plan.mask, idx)?;
         let vi = plan.mask.mask_off + idx;
         if gi < plan.g_end && vi < plan.v_end {
             *slot = g_storage[gi] * factor(v_storage[vi]);
@@ -487,6 +497,40 @@ mod tests {
             activation_backward_host_model(&p, &[], &[], |x| x),
             Err(BackendError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn backward_g_index_rejects_overflow_and_zero_cols_without_panic() {
+        let p = ReluMaskPlan {
+            rows: 1,
+            cols: 1,
+            numel: 1,
+            g_transposed: false,
+            g_off: usize::MAX,
+            mask_off: 0,
+        };
+        assert!(matches!(
+            backward_g_index(&p, 1),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let mut t = p;
+        t.g_transposed = true;
+        t.rows = usize::MAX;
+        t.cols = 2;
+        t.g_off = 0;
+        assert!(matches!(
+            backward_g_index(&t, 3),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        t.cols = 0;
+        assert!(matches!(
+            backward_g_index(&t, 0),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            backward_g_index(&ReluMaskPlan { g_off: 3, ..p }, 2).unwrap(),
+            5
+        );
     }
 
     #[test]
