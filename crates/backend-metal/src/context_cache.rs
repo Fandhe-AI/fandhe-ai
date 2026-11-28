@@ -423,6 +423,20 @@ pub(crate) fn cached_mha(ctx: &Arc<MetalContext>) -> Result<Arc<crate::mha::Meta
     get_or_build(cache, on_poison, || crate::mha::MetalMha::new(ctx))
 }
 
+/// [`crate::mha_backward::MetalMhaBackward`]（常駐チェーンの MHA backward が使う softmax VJP・加算カーネル）を
+/// プロセス内キャッシュから取得する（イシュー #4519。`cached_mha` と同型）。
+/// `ops::MetalBackendOps::multihead_attention_backward_device_impl` の唯一の呼び出し先。
+pub(crate) fn cached_mha_backward(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::mha_backward::MetalMhaBackward>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::mha_backward::MetalMhaBackward>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::mha_backward::MetalMhaBackward::new(ctx)
+    })
+}
+
 /// `unique` カーネル（`unique.rs::MetalUnique`）のコンパイル済み
 /// パイプラインをプロセス内キャッシュから取得する（イシュー #1734。
 /// `cached_gather_scatter` と同型）。

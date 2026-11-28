@@ -614,6 +614,9 @@ pub mod mha_device_model;
 // 常駐チェーンの MultiheadAttention forward が使う新設カーネル（scale・head 結合）の起動 API（イシュー #4518）。
 #[cfg(target_os = "macos")]
 pub mod mha;
+// 常駐チェーンの MultiheadAttention backward が使う新設カーネル（softmax VJP・加算）の起動 API（イシュー #4519）。
+#[cfg(target_os = "macos")]
+pub mod mha_backward;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは

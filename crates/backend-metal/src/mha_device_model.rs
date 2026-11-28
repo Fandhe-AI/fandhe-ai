@@ -314,6 +314,307 @@ impl MhaForwardPlan {
     }
 }
 
+/// 勾配連結バッファ上の 8 区間の配置（`MhaBackwardGradOffsets` を `objc2` 非依存の形へ写したもの）。
+/// 区間の長さは weight が `E*E`・bias が `E`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhaGradLayout {
+    /// 勾配連結バッファの論理要素数（`DeviceBuffer::numel`）。
+    pub grad_numel: usize,
+    /// q・k・v・out の weight 勾配の要素 offset。
+    pub w_offsets: [usize; 4],
+    /// q・k・v・out の bias 勾配の要素 offset（params の bias と同じく all-or-none）。
+    pub b_offsets: [Option<usize>; 4],
+}
+
+/// [`plan_mha_backward_device`] の結果。検査はすべて済んでいる。
+///
+/// backward は forward の中間値を受け取らないので、`fwd`（forward と同じ計画）で射影・scale・QKᵀ・
+/// softmax・AV・head 結合を再計算してから、このモデルが返す GEMM 呼び出しで逆伝播を積む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MhaBackwardPlan {
+    pub(crate) fwd: MhaForwardPlan,
+    pub(crate) grad: MhaGradLayout,
+}
+
+/// backward の検査（最初の確保・encode より前に呼ぶ。A03・A04）。
+///
+/// `fwd` は [`plan_mha_forward_device`] の結果（forward と同じ形状・head 数・bias・view 範囲・空形状・
+/// u32／i32 上限の検査を通過済み。したがって backward が拒否する形状の集合は forward と同じ）。ここでは
+/// CPU 部品（`multihead_attention_backward_device_core`）と同じ順序で、upstream の shape・長さ →
+/// offset の bias の有無（params と一致・all-or-none）→ 8 区間の範囲（`checked_add`）→ 重なりを検査する。
+pub fn plan_mha_backward_device(
+    fwd: MhaForwardPlan,
+    upstream_shape: &[usize],
+    upstream_len: usize,
+    grad: MhaGradLayout,
+) -> Result<MhaBackwardPlan, BackendError> {
+    const NAME: &str = "multihead_attention_backward_device_tracked";
+    let want = [fwd.b, fwd.l, fwd.e];
+    if upstream_shape != want {
+        return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+            lhs: upstream_shape.to_vec(),
+            rhs: want.to_vec(),
+        }));
+    }
+    if upstream_len != fwd.io_numel {
+        return Err(invalid(format!(
+            "{NAME}: upstream buffer length {upstream_len} != numel(input) {}",
+            fwd.io_numel
+        )));
+    }
+    let any_off = grad.b_offsets.iter().any(Option::is_some);
+    let all_off = grad.b_offsets.iter().all(Option::is_some);
+    if any_off != fwd.has_bias || any_off != all_off {
+        return Err(invalid(format!(
+            "{NAME}: bias offsets must be all present exactly when the biases are present"
+        )));
+    }
+    let ee = fwd.e.checked_mul(fwd.e).ok_or_else(overflow)?;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut push = |what: &str, off: usize, len: usize| -> Result<(), BackendError> {
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| invalid(format!("{NAME}: {what} grad offset + length overflowed")))?;
+        if end > grad.grad_numel {
+            return Err(invalid(format!(
+                "{NAME}: {what} grad range [{off}, {end}) exceeds the gradient buffer ({})",
+                grad.grad_numel
+            )));
+        }
+        ranges.push((off, end));
+        Ok(())
+    };
+    for off in grad.w_offsets {
+        push("weight", off, ee)?;
+    }
+    for off in grad.b_offsets.iter().flatten() {
+        push("bias", *off, fwd.e)?;
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err(invalid(format!(
+            "{NAME}: gradient ranges overlap in the gradient buffer"
+        )));
+    }
+    Ok(MhaBackwardPlan { fwd, grad })
+}
+
+impl MhaBackwardPlan {
+    fn check_proj(&self, p: usize) -> Result<(), BackendError> {
+        if p >= 4 {
+            return Err(invalid(format!(
+                "multihead_attention_backward_device_tracked: 射影番号 {p} は範囲外（0..4）"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 射影 `p`（0 = q・1 = k・2 = v・3 = out）の weight 勾配 `dW_p = srcᵀ · g_p` の GEMM 引数。
+    /// A は `src`（q・k・v は入力 x、out は head 結合後の merged。どちらも `[B*L, E]` の連続バッファ）を
+    /// 転置して読む `[E, B*L]`、B は `g_p`（`[B*L, E]` の連続バッファ。out は upstream）。C は勾配連結バッファの
+    /// weight 区間で、`bias_offset` が `Some` のとき同じ encode が `g_p` の行方向和（bias 勾配）を書く。
+    pub fn dw_call(&self, p: usize) -> Result<StridedGemmCall, BackendError> {
+        self.check_proj(p)?;
+        let f = &self.fwd;
+        Ok(StridedGemmCall {
+            a_offset: 0,
+            a_layout: MatrixLayout {
+                rows: f.e,
+                cols: f.bl,
+                ld: f.e,
+                transposed: true,
+            },
+            b_offset: 0,
+            b_layout: MatrixLayout {
+                rows: f.bl,
+                cols: f.e,
+                ld: f.e,
+                transposed: false,
+            },
+            bias_offset: self.grad.b_offsets[p],
+            c_offset: self.grad.w_offsets[p],
+            m: f.e,
+            n: f.e,
+            k: f.bl,
+        })
+    }
+
+    /// 射影 `p` の入力側勾配 `dx_p = g_p · W_pᵀ` の GEMM 引数（out 射影では `d_merged`）。A は `g_p`
+    /// （`[B*L, E]`）、B は weight の view を転置して読む `[E, E]`、C は `[B*L, E]` の連続バッファ全体。
+    pub fn dx_call(&self, p: usize) -> Result<StridedGemmCall, BackendError> {
+        self.check_proj(p)?;
+        let f = &self.fwd;
+        Ok(StridedGemmCall {
+            a_offset: 0,
+            a_layout: MatrixLayout {
+                rows: f.bl,
+                cols: f.e,
+                ld: f.e,
+                transposed: false,
+            },
+            b_offset: f.w_offsets[p],
+            b_layout: MatrixLayout {
+                rows: f.e,
+                cols: f.e,
+                ld: f.e,
+                transposed: true,
+            },
+            bias_offset: None,
+            c_offset: 0,
+            m: f.bl,
+            n: f.e,
+            k: f.e,
+        })
+    }
+
+    /// `(b, h)` の `i = b * H + h` 番目の head view の要素 offset（`[B, L, E]` バッファ上）。
+    fn head_offset(&self, i: usize) -> usize {
+        let f = &self.fwd;
+        (i / f.h) * f.l * f.e + (i % f.h) * f.dh
+    }
+
+    /// `i = b * H + h` 番目の `d_weights = d_attn · v_hᵀ`。A は `d_merged` の view（`[L, Dh]`・`ld = E`。
+    /// head 結合の逆はコピーせず view で読む）、B は `vp` の同じ view を転置して読む `[Dh, L]`、C は
+    /// `[B*H, L, L]` の `i` 番目の連続領域。
+    pub fn dweights_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.fwd.check_pair(i)?;
+        let f = &self.fwd;
+        let head_off = self.head_offset(i);
+        Ok(StridedGemmCall {
+            a_offset: head_off,
+            a_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.dh,
+                ld: f.e,
+                transposed: false,
+            },
+            b_offset: head_off,
+            b_layout: MatrixLayout {
+                rows: f.dh,
+                cols: f.l,
+                ld: f.e,
+                transposed: true,
+            },
+            bias_offset: None,
+            c_offset: i * f.l * f.l,
+            m: f.l,
+            n: f.l,
+            k: f.dh,
+        })
+    }
+
+    /// `i` 番目の `d_v_h = weightsᵀ · d_attn`。A は weights の `i` 番目の連続領域を転置して読む `[L, L]`、
+    /// B は `d_merged` の view（`[L, Dh]`・`ld = E`）、C は `[B*H, L, Dh]` の `i` 番目の連続領域。
+    pub fn dv_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.fwd.check_pair(i)?;
+        let f = &self.fwd;
+        Ok(StridedGemmCall {
+            a_offset: i * f.l * f.l,
+            a_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.l,
+                ld: f.l,
+                transposed: true,
+            },
+            b_offset: self.head_offset(i),
+            b_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.dh,
+                ld: f.e,
+                transposed: false,
+            },
+            bias_offset: None,
+            c_offset: i * f.l * f.dh,
+            m: f.l,
+            n: f.dh,
+            k: f.l,
+        })
+    }
+
+    /// `i` 番目の `d_qs_h = d_scores · k_h`。A は `d_scores` の `i` 番目の連続領域 `[L, L]`、B は `kp` の
+    /// view（`[L, Dh]`・`ld = E`）、C は `[B*H, L, Dh]` の `i` 番目の連続領域。
+    pub fn dqs_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.fwd.check_pair(i)?;
+        let f = &self.fwd;
+        Ok(StridedGemmCall {
+            a_offset: i * f.l * f.l,
+            a_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.l,
+                ld: f.l,
+                transposed: false,
+            },
+            b_offset: self.head_offset(i),
+            b_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.dh,
+                ld: f.e,
+                transposed: false,
+            },
+            bias_offset: None,
+            c_offset: i * f.l * f.dh,
+            m: f.l,
+            n: f.dh,
+            k: f.l,
+        })
+    }
+
+    /// `i` 番目の `d_k_h = d_scoresᵀ · qs_h`。Tape は `d_k_t = qs_hᵀ · d_scores`（`[Dh, L]`）を積んでから
+    /// 転置するが、各出力要素の積和は同じ k 順の `fma(a, b, acc)`（`fma` は a と b の入れ替えで bit 不変）
+    /// なので、`[L, Dh]` を直接積んでも同一になる（単体テストで写像を検証）。A は `d_scores` の `i` 番目の
+    /// 連続領域を転置して読む `[L, L]`、B は `qs` の view（`[L, Dh]`・`ld = E`）、C は `[B*H, L, Dh]` の
+    /// `i` 番目の連続領域。
+    pub fn dk_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.fwd.check_pair(i)?;
+        let f = &self.fwd;
+        Ok(StridedGemmCall {
+            a_offset: i * f.l * f.l,
+            a_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.l,
+                ld: f.l,
+                transposed: true,
+            },
+            b_offset: self.head_offset(i),
+            b_layout: MatrixLayout {
+                rows: f.l,
+                cols: f.dh,
+                ld: f.e,
+                transposed: false,
+            },
+            bias_offset: None,
+            c_offset: i * f.l * f.dh,
+            m: f.l,
+            n: f.dh,
+            k: f.l,
+        })
+    }
+}
+
+/// `shaders/mha_backward.metal::mha_softmax_vjp_f32` のホスト側逐語モデル（1 行ぶん）。`soft_f64` の
+/// 関数を MSL と同じ演算列で呼ぶ: `term = narrow(widen(g) * widen(y))`（f32 の積と同じ丸め）→
+/// `dot` を `+0` から index 昇順に `add(dot, widen(term))` → `d = narrow(widen(y) * (widen(g) - dot))`。
+/// 単体テスト専用（`#[cfg(test)]`）。長さを検証しないため、本番経路へ公開しない。
+#[cfg(test)]
+pub fn softmax_vjp_model(y: &[f32], g: &[f32]) -> Vec<f32> {
+    use crate::soft_f64::{
+        add_f64_bits, mul_f64_bits, narrow_f64_bits, sub_f64_bits, widen_f32_bits,
+    };
+    let mut dot = widen_f32_bits(0.0f32.to_bits());
+    for (&yv, &gv) in y.iter().zip(g) {
+        let prod = mul_f64_bits(widen_f32_bits(gv.to_bits()), widen_f32_bits(yv.to_bits()));
+        let term = narrow_f64_bits(prod);
+        dot = add_f64_bits(dot, widen_f32_bits(term));
+    }
+    y.iter()
+        .zip(g)
+        .map(|(&yv, &gv)| {
+            let diff = sub_f64_bits(widen_f32_bits(gv.to_bits()), dot);
+            let d = mul_f64_bits(widen_f32_bits(yv.to_bits()), diff);
+            f32::from_bits(narrow_f64_bits(d))
+        })
+        .collect()
+}
 /// `shaders/mha.metal::mha_permute_0213_f32` のホスト側逐語モデル。`src` は `[d0, d1, d2, d3]` の
 /// 連続バッファで、`[d0, d2, d1, d3]` の連続バッファを返す。出力の線形 index `gid` を下位軸から分解して
 /// 入力 index を求める式は MSL と同一。
@@ -807,6 +1108,437 @@ mod tests {
                 };
                 assert!(same, "({b},{l},{e},{h}) idx {idx}: {a} vs {t}");
             }
+        }
+    }
+
+    // ---- backward（イシュー #4519）----
+
+    fn same_bits(a: f32, b: f32) -> bool {
+        if a.is_nan() || b.is_nan() {
+            a.is_nan() && b.is_nan()
+        } else {
+            a.to_bits() == b.to_bits()
+        }
+    }
+
+    fn assert_same(what: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert!(same_bits(*a, *b), "{what} idx {i}: {a} vs {b}");
+        }
+    }
+
+    fn nn(rows: usize, cols: usize) -> MatrixLayout {
+        MatrixLayout {
+            rows,
+            cols,
+            ld: cols,
+            transposed: false,
+        }
+    }
+
+    /// contiguous な NN の GEMM（Tape の `normalize_batched_operand` 後の積に相当）。
+    fn gemm_nn(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+        tiled_gemm_model((a, 0, nn(m, k)), (b, 0, nn(k, n)), (m, n, k))
+    }
+
+    /// `[rows, cols]` → `[cols, rows]` のホスト転置（contiguous 化）。
+    fn transpose(a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|idx| {
+                let (c, r) = (idx / rows, idx % rows);
+                a[r * cols + c]
+            })
+            .collect()
+    }
+
+    fn grad_layout(e: usize, bias: bool) -> MhaGradLayout {
+        let stride = e * e + 3;
+        let b_base = 4 * stride;
+        MhaGradLayout {
+            grad_numel: b_base + 4 * (e + 2) + 7,
+            w_offsets: [0, stride, 2 * stride, 3 * stride],
+            b_offsets: if bias {
+                [
+                    Some(b_base),
+                    Some(b_base + e + 2),
+                    Some(b_base + 2 * (e + 2)),
+                    Some(b_base + 3 * (e + 2)),
+                ]
+            } else {
+                [None; 4]
+            },
+        }
+    }
+
+    #[test]
+    fn softmax_vjp_model_matches_host_f64_reference_bitwise() {
+        use fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows;
+        for len in [1usize, 2, 31, 32, 33, 257] {
+            let mut y = rand_vec(11 + len as u64, len);
+            let mut g = rand_vec(12 + len as u64, len);
+            for v in &mut y {
+                *v = v.abs();
+            }
+            let cases: Vec<(Vec<f32>, Vec<f32>)> = {
+                let mut c = vec![(y.clone(), g.clone())];
+                // ±0・サブノーマル・大きい値・相殺する行。
+                let mut y2 = y.clone();
+                let mut g2 = g.clone();
+                y2[0] = -0.0;
+                g2[0] = 0.0;
+                if len > 1 {
+                    y2[1] = f32::from_bits(1);
+                    g2[1] = 3e38;
+                }
+                c.push((y2, g2));
+                if len > 1 {
+                    let mut y3 = vec![0.25f32; len];
+                    let mut g3 = vec![1.0f32; len];
+                    y3[0] = 3e38;
+                    g3[0] = 1e30;
+                    g3[1] = -1e30;
+                    c.push((y3, g3));
+                }
+                // inf・NaN（クラス一致）。
+                let mut y4 = y.clone();
+                let mut g4 = g.clone();
+                y4[0] = f32::INFINITY;
+                g4[len - 1] = f32::NAN;
+                c.push((y4, g4));
+                g.iter_mut().for_each(|v| *v *= 1e20);
+                c.push((y, g));
+                c
+            };
+            for (idx, (y, g)) in cases.iter().enumerate() {
+                let want = softmax_vjp_rows(y, g, &[1, len], 1);
+                let got = softmax_vjp_model(y, g);
+                assert_same(&format!("len {len} case {idx}"), &got, &want);
+            }
+        }
+    }
+
+    #[test]
+    fn backward_plan_validates_before_anything_else() {
+        let p = plan_ok(2, 3, 4, 2, true);
+        let shape = [2usize, 3, 4];
+        let good = grad_layout(4, true);
+        assert!(plan_mha_backward_device(p.clone(), &shape, 24, good).is_ok());
+        // upstream の shape・長さ
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &[2, 3, 5], 24, good),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 23, good),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // bias offset の all-or-none・params との不一致
+        let mut mixed = good;
+        mixed.b_offsets[1] = None;
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, mixed),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, grad_layout(4, false)),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let nb = plan_ok(2, 3, 4, 2, false);
+        assert!(matches!(
+            plan_mha_backward_device(nb.clone(), &shape, 24, good),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(plan_mha_backward_device(nb, &shape, 24, grad_layout(4, false)).is_ok());
+        // 範囲外・overflow
+        let mut oob = good;
+        oob.grad_numel = good.b_offsets[3].unwrap() + 3;
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, oob),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let mut ovf = good;
+        ovf.w_offsets[0] = usize::MAX;
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, ovf),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // 重なり（weight 同士・weight と bias）
+        let mut dup = good;
+        dup.w_offsets[1] = dup.w_offsets[0] + 1;
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, dup),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let mut wb = good;
+        wb.b_offsets[0] = Some(good.w_offsets[2] + 1);
+        assert!(matches!(
+            plan_mha_backward_device(p.clone(), &shape, 24, wb),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // 隣接（終端 == 次の始端）は重ならない。
+        let mut adj = good;
+        adj.w_offsets = [0, 16, 32, 48];
+        adj.b_offsets = [Some(64), Some(68), Some(72), Some(76)];
+        adj.grad_numel = 80;
+        assert!(plan_mha_backward_device(p, &shape, 24, adj).is_ok());
+    }
+
+    #[test]
+    fn backward_calls_are_typed_errors_out_of_range_and_stay_within_buffers() {
+        let f = plan_ok(2, 5, 8, 2, true);
+        let bp = plan_mha_backward_device(f.clone(), &[2, 5, 8], 80, grad_layout(8, true)).unwrap();
+        assert!(bp.dw_call(3).is_ok() && bp.dx_call(3).is_ok());
+        assert!(matches!(
+            bp.dw_call(4),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bp.dx_call(4),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        for r in [
+            bp.dweights_call(f.head_pairs()),
+            bp.dv_call(f.head_pairs()),
+            bp.dqs_call(usize::MAX),
+            bp.dk_call(f.head_pairs()),
+        ] {
+            assert!(matches!(r, Err(BackendError::InvalidArgument(_))));
+        }
+        let span = |ly: &MatrixLayout| {
+            if ly.transposed {
+                (ly.cols - 1) * ly.ld + ly.rows
+            } else {
+                (ly.rows - 1) * ly.ld + ly.cols
+            }
+        };
+        for i in 0..f.head_pairs() {
+            for (call, a_len, b_len, c_len) in [
+                (
+                    bp.dweights_call(i).unwrap(),
+                    f.io_numel,
+                    f.io_numel,
+                    f.scores_numel,
+                ),
+                (
+                    bp.dv_call(i).unwrap(),
+                    f.scores_numel,
+                    f.io_numel,
+                    f.io_numel,
+                ),
+                (
+                    bp.dqs_call(i).unwrap(),
+                    f.scores_numel,
+                    f.io_numel,
+                    f.io_numel,
+                ),
+                (
+                    bp.dk_call(i).unwrap(),
+                    f.scores_numel,
+                    f.io_numel,
+                    f.io_numel,
+                ),
+            ] {
+                assert!(call.a_offset + span(&call.a_layout) <= a_len);
+                assert!(call.b_offset + span(&call.b_layout) <= b_len);
+                assert!(call.c_offset + call.m * call.n <= c_len);
+            }
+        }
+        for q in 0..4 {
+            let dw = bp.dw_call(q).unwrap();
+            assert_eq!((dw.m, dw.n, dw.k), (8, 8, f.bl));
+            assert_eq!(dw.c_offset, bp.grad.w_offsets[q]);
+            assert_eq!(dw.bias_offset, bp.grad.b_offsets[q]);
+            let dx = bp.dx_call(q).unwrap();
+            assert_eq!((dx.m, dx.n, dx.k), (f.bl, 8, 8));
+            assert_eq!(dx.b_offset, f.w_offsets[q]);
+        }
+    }
+
+    /// backward の dispatch 列（strided view・転置 view の直読み）が、Tape の合成（contiguous 化・
+    /// `d_k_t` の転置・permute）と各要素 bit 一致することをホスト模型で確かめる。NaN はクラス一致。
+    /// これは offset・layout の写像の検証で、GPU の挙動の検証ではない。
+    #[test]
+    fn backward_dispatch_matches_tape_composition_bitwise() {
+        use fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows;
+        for (b, l, e, h, special) in [
+            (1, 1, 4, 1, false),
+            (2, 3, 8, 2, false),
+            (2, 5, 12, 4, true),
+            (1, 33, 8, 2, false),
+            (2, 4, 6, 3, true),
+            (1, 6, 6, 1, false),
+        ] {
+            let f = plan_ok(b, l, e, h, true);
+            let bp =
+                plan_mha_backward_device(f.clone(), &[b, l, e], f.io_numel, grad_layout(e, true))
+                    .unwrap();
+            let (bl, dh, ee) = (f.bl, f.dh, e * e);
+            let x = rand_vec(21, f.io_numel);
+            let mut g = rand_vec(22, f.io_numel);
+            if special {
+                g[0] = -0.0;
+                g[1] = f32::INFINITY;
+                g[2] = f32::NAN;
+            }
+            // 各 weight は自前のバッファ（offset = 0..3 の view）。
+            let wbuf: Vec<Vec<f32>> = (0..4).map(|p| rand_vec(30 + p as u64, ee + 5)).collect();
+            let wv = |p: usize| &wbuf[p][f.w_offsets[p]..f.w_offsets[p] + ee];
+
+            // forward の再計算（backward の入力側。bias は両経路に共通なので省く）。
+            let proj = |p: usize, src: &[f32]| {
+                let c = f.proj_call(p).unwrap();
+                tiled_gemm_model(
+                    (src, c.a_offset, c.a_layout),
+                    (&wbuf[p], c.b_offset, c.b_layout),
+                    (c.m, c.n, c.k),
+                )
+            };
+            let (qp, kp, vp) = (proj(0, &x), proj(1, &x), proj(2, &x));
+            let scale = f32::from_bits(f.scale_bits);
+            let qs: Vec<f32> = qp.iter().map(|t| t * scale).collect();
+            let mut scores = vec![0.0f32; f.scores_numel];
+            for i in 0..f.head_pairs() {
+                let c = f.qk_call(i).unwrap();
+                let out = tiled_gemm_model(
+                    (&qs, c.a_offset, c.a_layout),
+                    (&kp, c.b_offset, c.b_layout),
+                    (c.m, c.n, c.k),
+                );
+                scores[c.c_offset..c.c_offset + c.m * c.n].copy_from_slice(&out);
+            }
+            let mut weights = scores;
+            softmax_rows(&mut weights, l);
+            let mut attn = vec![0.0f32; f.io_numel];
+            for i in 0..f.head_pairs() {
+                let c = f.av_call(i).unwrap();
+                let out = tiled_gemm_model(
+                    (&weights, c.a_offset, c.a_layout),
+                    (&vp, c.b_offset, c.b_layout),
+                    (c.m, c.n, c.k),
+                );
+                attn[c.c_offset..c.c_offset + c.m * c.n].copy_from_slice(&out);
+            }
+            let merged = permute_0213_model(&attn, b, h, l, dh);
+
+            // ---- 本実装の dispatch 列 ----
+            let run = |call: StridedGemmCall, a: &[f32], bb: &[f32]| {
+                tiled_gemm_model(
+                    (a, call.a_offset, call.a_layout),
+                    (bb, call.b_offset, call.b_layout),
+                    (call.m, call.n, call.k),
+                )
+            };
+            let d_merged = run(bp.dx_call(3).unwrap(), &g, &wbuf[3]);
+            let n_heads = f.head_pairs();
+            let mut dweights = vec![0.0f32; f.scores_numel];
+            let mut dv_heads = vec![0.0f32; f.io_numel];
+            for i in 0..n_heads {
+                let c = bp.dweights_call(i).unwrap();
+                dweights[c.c_offset..c.c_offset + c.m * c.n]
+                    .copy_from_slice(&run(c, &d_merged, &vp));
+                let c = bp.dv_call(i).unwrap();
+                dv_heads[c.c_offset..c.c_offset + c.m * c.n]
+                    .copy_from_slice(&run(c, &weights, &d_merged));
+            }
+            let mut dscores = vec![0.0f32; f.scores_numel];
+            for r in 0..b * h * l {
+                let row = r * l..(r + 1) * l;
+                dscores[row.clone()]
+                    .copy_from_slice(&softmax_vjp_model(&weights[row.clone()], &dweights[row]));
+            }
+            let mut dqs_heads = vec![0.0f32; f.io_numel];
+            let mut dk_heads = vec![0.0f32; f.io_numel];
+            for i in 0..n_heads {
+                let c = bp.dqs_call(i).unwrap();
+                dqs_heads[c.c_offset..c.c_offset + c.m * c.n]
+                    .copy_from_slice(&run(c, &dscores, &kp));
+                let c = bp.dk_call(i).unwrap();
+                dk_heads[c.c_offset..c.c_offset + c.m * c.n]
+                    .copy_from_slice(&run(c, &dscores, &qs));
+            }
+            let dq_heads: Vec<f32> = dqs_heads.iter().map(|t| t * scale).collect();
+            let gs = [
+                permute_0213_model(&dq_heads, b, h, l, dh),
+                permute_0213_model(&dk_heads, b, h, l, dh),
+                permute_0213_model(&dv_heads, b, h, l, dh),
+            ];
+            let dx_p: Vec<Vec<f32>> = (0..3)
+                .map(|p| run(bp.dx_call(p).unwrap(), &gs[p], &wbuf[p]))
+                .collect();
+            let add = |a: &[f32], c: &[f32]| -> Vec<f32> {
+                a.iter().zip(c).map(|(p, q)| p + q).collect()
+            };
+            let dx = add(&add(&dx_p[2], &dx_p[1]), &dx_p[0]);
+            let dw: Vec<Vec<f32>> = (0..4)
+                .map(|p| {
+                    let (src, gp) = match p {
+                        0..=2 => (&x, &gs[p]),
+                        _ => (&merged, &g),
+                    };
+                    run(bp.dw_call(p).unwrap(), src, gp)
+                })
+                .collect();
+
+            // ---- Tape の合成（contiguous 化・転置コピー・permute）----
+            let d_merged_ref = gemm_nn(&g, &transpose(wv(3), e, e), bl, e, e);
+            assert_same("d_merged", &d_merged, &d_merged_ref);
+            let d_attn = permute_0213_model(&d_merged_ref, b, l, h, dh);
+            let v_heads = permute_0213_model(&vp, b, l, h, dh);
+            let k_heads = permute_0213_model(&kp, b, l, h, dh);
+            let q_scaled_heads = permute_0213_model(&qs, b, l, h, dh);
+            let mut dweights_ref = vec![0.0f32; f.scores_numel];
+            let mut dv_ref = vec![0.0f32; f.io_numel];
+            for i in 0..n_heads {
+                let da = &d_attn[i * l * dh..(i + 1) * l * dh];
+                let vh = &v_heads[i * l * dh..(i + 1) * l * dh];
+                let wi = &weights[i * l * l..(i + 1) * l * l];
+                dweights_ref[i * l * l..(i + 1) * l * l].copy_from_slice(&gemm_nn(
+                    da,
+                    &transpose(vh, l, dh),
+                    l,
+                    l,
+                    dh,
+                ));
+                dv_ref[i * l * dh..(i + 1) * l * dh].copy_from_slice(&gemm_nn(
+                    &transpose(wi, l, l),
+                    da,
+                    l,
+                    dh,
+                    l,
+                ));
+            }
+            assert_same("dweights", &dweights, &dweights_ref);
+            let dscores_ref = softmax_vjp_rows(&weights, &dweights_ref, &[b, h, l, l], 3);
+            assert_same("dscores", &dscores, &dscores_ref);
+            let mut dqs_ref = vec![0.0f32; f.io_numel];
+            let mut dk_ref = vec![0.0f32; f.io_numel];
+            for i in 0..n_heads {
+                let ds = &dscores_ref[i * l * l..(i + 1) * l * l];
+                let kh = &k_heads[i * l * dh..(i + 1) * l * dh];
+                let qh = &q_scaled_heads[i * l * dh..(i + 1) * l * dh];
+                dqs_ref[i * l * dh..(i + 1) * l * dh].copy_from_slice(&gemm_nn(ds, kh, l, dh, l));
+                let d_k_t = gemm_nn(&transpose(qh, l, dh), ds, dh, l, l);
+                dk_ref[i * l * dh..(i + 1) * l * dh].copy_from_slice(&transpose(&d_k_t, dh, l));
+            }
+            let dq_ref: Vec<f32> = dqs_ref.iter().map(|t| t * scale).collect();
+            let gs_ref = [
+                permute_0213_model(&dq_ref, b, h, l, dh),
+                permute_0213_model(&dk_ref, b, h, l, dh),
+                permute_0213_model(&dv_ref, b, h, l, dh),
+            ];
+            let mut dx_ref_p = Vec::new();
+            for p in 0..3 {
+                assert_same(&format!("g_{p}"), &gs[p], &gs_ref[p]);
+                dx_ref_p.push(gemm_nn(&gs_ref[p], &transpose(wv(p), e, e), bl, e, e));
+                assert_same(&format!("dx_{p}"), &dx_p[p], &dx_ref_p[p]);
+                let dw_ref = gemm_nn(&transpose(&x, bl, e), &gs_ref[p], e, e, bl);
+                assert_same(&format!("dw_{p}"), &dw[p], &dw_ref);
+            }
+            let dx_ref = add(&add(&dx_ref_p[2], &dx_ref_p[1]), &dx_ref_p[0]);
+            assert_same("dx", &dx, &dx_ref);
+            let dwo_ref = gemm_nn(&transpose(&merged, bl, e), &g, e, e, bl);
+            assert_same("dw_3", &dw[3], &dwo_ref);
         }
     }
 }

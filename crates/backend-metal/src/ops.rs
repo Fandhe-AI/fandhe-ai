@@ -1175,6 +1175,178 @@ fn static_metal_memory() -> Result<&'static MetalMemory, BackendError> {
     Ok(mem)
 }
 
+/// 常駐チェーンの MHA（forward・backward）が既存の encode-only 入口を積むときの共通の結線
+/// （イシュー #4518・#4519）。`multihead_attention_forward_device_impl` と
+/// `multihead_attention_backward_device_impl`（forward の再計算段）が共有する。encode の順序・引数は
+/// 抽出前の forward と同一で、`unsafe` はない。
+struct MhaEncoder<'a> {
+    ctx: &'a MetalContext,
+    gemm: &'a crate::gemm::MetalGemm,
+    softmax: &'a crate::softmax::MetalSoftmax,
+    mha: &'a crate::mha::MetalMha,
+    token: &'a DispatchFailureCell,
+}
+
+/// forward の再計算段が読み書くスクラッチ（いずれも全要素を書いてから読む）。
+struct MhaStageBufs<'a> {
+    qp: &'a crate::buffer::MetalBuffer,
+    kp: &'a crate::buffer::MetalBuffer,
+    vp: &'a crate::buffer::MetalBuffer,
+    qs: &'a crate::buffer::MetalBuffer,
+    scores: &'a crate::buffer::MetalBuffer,
+    weights: &'a crate::buffer::MetalBuffer,
+    attn: &'a crate::buffer::MetalBuffer,
+    merged: &'a crate::buffer::MetalBuffer,
+}
+
+impl MhaEncoder<'_> {
+    fn launch(e: MetalError) -> BackendError {
+        BackendError::KernelLaunchFailed(e.to_string())
+    }
+
+    /// 射影 GEMM 1 本（`p` = 0 q・1 k・2 v・3 out）。bias は epilogue の `v += bias[col]`。
+    fn projection(
+        &self,
+        plan: &crate::mha_device_model::MhaForwardPlan,
+        p: usize,
+        src: &crate::buffer::MetalBuffer,
+        w: &crate::buffer::MetalBuffer,
+        bias: Option<&crate::buffer::MetalBuffer>,
+        dst: &crate::buffer::MetalBuffer,
+    ) -> Result<(), BackendError> {
+        let call = plan.proj_call(p)?;
+        let bias_arg = match (bias, call.bias_offset) {
+            (Some(bb), Some(off)) => Some((bb, off)),
+            _ => None,
+        };
+        self.strided(call, src, w, bias_arg, dst)
+    }
+
+    /// `(b, h)` ごとの head GEMM など、bias なしの strided GEMM 1 本。
+    fn head_gemm(
+        &self,
+        call: crate::conv_forward_model::StridedGemmCall,
+        a: &crate::buffer::MetalBuffer,
+        b: &crate::buffer::MetalBuffer,
+        c: &crate::buffer::MetalBuffer,
+    ) -> Result<(), BackendError> {
+        self.strided(call, a, b, None, c)
+    }
+
+    fn strided(
+        &self,
+        call: crate::conv_forward_model::StridedGemmCall,
+        a: &crate::buffer::MetalBuffer,
+        b: &crate::buffer::MetalBuffer,
+        bias: Option<(&crate::buffer::MetalBuffer, usize)>,
+        c: &crate::buffer::MetalBuffer,
+    ) -> Result<(), BackendError> {
+        self.gemm
+            .encode_strided_bias_act_prepared_with_c_offset(
+                self.ctx,
+                a,
+                call.a_offset,
+                call.a_layout,
+                b,
+                call.b_offset,
+                call.b_layout,
+                bias,
+                false,
+                c,
+                call.c_offset,
+                call.m,
+                call.n,
+                call.k,
+                Some(self.token),
+            )
+            .map_err(Self::launch)
+    }
+
+    /// 射影 `p` の weight 勾配 `dW_p = srcᵀ · g_p` を grads の weight 区間へ、bias があれば同じ encode で
+    /// `g_p` の行方向和（bias 勾配。ホスト `f64` 逐次和と bit 一致する `gemm_bias_grad_reduce_f32`）を
+    /// bias 区間へ書く。既存の encode-only 入口 `encode_weight_and_bias_grad_with_offsets`（MT-16・MT-17）を
+    /// そのまま呼ぶだけで、範囲検査は入口側と `plan_mha_backward_device` の二重で持つ。
+    fn weight_grad(
+        &self,
+        plan: &crate::mha_device_model::MhaBackwardPlan,
+        p: usize,
+        src: &crate::buffer::MetalBuffer,
+        g: &crate::buffer::MetalBuffer,
+        grads: &crate::buffer::MetalBuffer,
+    ) -> Result<(), BackendError> {
+        let call = plan.dw_call(p)?;
+        self.gemm
+            .encode_weight_and_bias_grad_with_offsets(
+                self.ctx,
+                src,
+                call.a_offset,
+                call.a_layout,
+                g,
+                call.b_offset,
+                call.b_layout,
+                grads,
+                call.c_offset,
+                call.bias_offset.map(|off| (off, call.n)),
+                call.m,
+                call.n,
+                call.k,
+                Some(self.token),
+            )
+            .map(|_| ())
+            .map_err(Self::launch)
+    }
+
+    /// forward の段（q・k・v 射影 → q の scale → QKᵀ → softmax → AV → head 結合）を積む。out 射影は含まない。
+    fn forward_stages(
+        &self,
+        plan: &crate::mha_device_model::MhaForwardPlan,
+        x: &crate::buffer::MetalBuffer,
+        w_bufs: &[&crate::buffer::MetalBuffer],
+        b_bufs: &[Option<&crate::buffer::MetalBuffer>],
+        s: &MhaStageBufs<'_>,
+    ) -> Result<(), BackendError> {
+        self.projection(plan, 0, x, w_bufs[0], b_bufs[0], s.qp)?;
+        self.projection(plan, 1, x, w_bufs[1], b_bufs[1], s.kp)?;
+        self.projection(plan, 2, x, w_bufs[2], b_bufs[2], s.vp)?;
+        // q へスカラー 1/sqrt(Dh)（分割の前。要素ごとの演算なので head 分割と可換）。
+        self.mha
+            .encode_scale_resident_tracked(
+                self.ctx,
+                s.qp,
+                s.qs,
+                plan.io_numel,
+                plan.scale_bits,
+                self.token,
+            )
+            .map_err(Self::launch)?;
+        for i in 0..plan.head_pairs() {
+            self.head_gemm(plan.qk_call(i)?, s.qs, s.kp, s.scores)?;
+        }
+        self.softmax
+            .encode_softmax_resident_tracked(
+                self.ctx,
+                s.scores,
+                s.weights,
+                plan.b * plan.h * plan.l,
+                plan.l,
+                self.token,
+            )
+            .map_err(Self::launch)?;
+        for i in 0..plan.head_pairs() {
+            self.head_gemm(plan.av_call(i)?, s.weights, s.vp, s.attn)?;
+        }
+        self.mha
+            .encode_permute_0213_resident_tracked(
+                self.ctx,
+                s.attn,
+                s.merged,
+                [plan.b, plan.h, plan.l, plan.dh],
+                self.token,
+            )
+            .map_err(Self::launch)
+    }
+}
+
 /// `DeviceBuffer` から Metal の確保実体（[`crate::buffer::MetalBuffer`]）を取り出す
 /// （`downcast` 失敗は `DeviceMismatch`、未確保は型付きエラー。`linear_forward_device_impl` の
 /// 取り出しと同じ検査を paged KV 用にまとめたもの）。
@@ -2531,7 +2703,7 @@ impl MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         use crate::buffer::MetalBuffer;
-        use crate::conv_forward_model::{StridedGemmCall, ViewSpec};
+        use crate::conv_forward_model::ViewSpec;
         use crate::mha_device_model::plan_mha_forward_device;
 
         if input.device() != Device::Metal {
@@ -2639,90 +2811,300 @@ impl MetalBackendOps {
             .as_ref()
             .ok_or_else(|| missing("output"))?;
 
-        // 射影 GEMM 1 本（`p` = 0 q・1 k・2 v・3 out）。bias は epilogue の `v += bias[col]`。
-        let project =
-            |p: usize, src: &MetalBuffer, dst: &MetalBuffer| -> Result<(), BackendError> {
-                let call = plan.proj_call(p)?;
-                let bias_arg = match (b_bufs[p], call.bias_offset) {
-                    (Some(bb), Some(off)) => Some((bb, off)),
-                    _ => None,
-                };
-                gemm.encode_strided_bias_act_prepared_with_c_offset(
-                    &ctx,
-                    src,
-                    call.a_offset,
-                    call.a_layout,
-                    w_bufs[p],
-                    call.b_offset,
-                    call.b_layout,
-                    bias_arg,
-                    false,
-                    dst,
-                    call.c_offset,
-                    call.m,
-                    call.n,
-                    call.k,
-                    Some(token),
-                )
-                .map_err(launch)
-            };
-        let head_gemm = |call: StridedGemmCall,
-                         a: &MetalBuffer,
-                         b: &MetalBuffer,
-                         c: &MetalBuffer|
-         -> Result<(), BackendError> {
-            gemm.encode_strided_bias_act_prepared_with_c_offset(
-                &ctx,
-                a,
-                call.a_offset,
-                call.a_layout,
-                b,
-                call.b_offset,
-                call.b_layout,
-                None,
-                false,
-                c,
-                call.c_offset,
-                call.m,
-                call.n,
-                call.k,
-                Some(token),
-            )
-            .map_err(launch)
+        let enc = MhaEncoder {
+            ctx: &ctx,
+            gemm: &gemm,
+            softmax: &softmax,
+            mha: &mha,
+            token,
+        };
+        enc.forward_stages(
+            &plan,
+            x_buf,
+            &w_bufs,
+            &b_bufs,
+            &MhaStageBufs {
+                qp: &qp,
+                kp: &kp,
+                vp: &vp,
+                qs: &qs,
+                scores: &scores,
+                weights: &weights,
+                attn: &attn,
+                merged: &merged,
+            },
+        )?;
+        enc.projection(&plan, 3, &merged, w_bufs[3], b_bufs[3], out_buf)?;
+        Ok(out_dev_buf)
+    }
+
+    /// [`BackendOps::multihead_attention_backward_device_tracked`] の本体（イシュー #4519・親 #4488。
+    /// 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-12・MT-16・MT-17・MT-18、§18）。
+    ///
+    /// # 構成
+    /// 全検査と dispatch 計画は純関数 `plan_mha_forward_device`（形状・head 数・bias・view 範囲・u32／i32 上限）と
+    /// `plan_mha_backward_device`（upstream・勾配 offset の範囲と重なり）が**最初の確保・encode より前**に済ませる
+    /// （A03・A04）。続いて forward の段（射影・scale・QKᵀ・softmax・AV・head 結合）を再計算し（中間値は
+    /// 受け取らない契約）、CPU 部品と同じ順で逆伝播を待たずに積む。
+    /// 1. out 射影: `dWo`＋`dbo`（1 回の encode で grads の 2 つの offset へ）・`d_merged = g·Woᵀ`
+    /// 2. head 結合の逆はコピーしない（`d_merged` の strided view を直読み）
+    /// 3. AV の逆: `d_weights = d_attn·v_hᵀ`・`d_v_h = weightsᵀ·d_attn`（`(b, h)` ごと）
+    /// 4. softmax の逆（新設 `mha_softmax_vjp_f32`。MT-12・soft-f64）
+    /// 5. QKᵀ の逆: `d_qs_h = d_scores·k_h`・`d_k_h = d_scoresᵀ·qs_h`
+    /// 6. scale の逆（forward の `mha_scale_f32` を流用）→ head 分割の逆（`mha_permute_0213_f32` を流用）
+    /// 7. q・k・v 射影の逆: `dW_p`＋`db_p`・`dx_p = g_p·W_pᵀ`
+    /// 8. `dx = (dx_v + dx_k) + dx_q`（新設 `mha_add_f32` を 2 回）
+    ///
+    /// 新設は MSL 2 本（`shaders/mha_backward.metal`）だけで、この関数に `unsafe` はない。
+    ///
+    /// # 失敗の境界（fail-closed。いずれも最初の確保・書き込みより前）
+    /// device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・
+    /// u32／i32 の上限・view 範囲。空形状と、Tape の射影・head GEMM が split-K 経路へ振り向けられる
+    /// 形状（forward と同じ判定）は `Unsupported`。**backward が拒否する形状の集合は forward と同じ**
+    /// （学習チェーンは書き込み後の `Unsupported` を poison に変えるため、backward だけが余分に拒否する形を作らない）。
+    /// backward 固有の GEMM は Tape 側も classic の strided カーネル（NT／TN・`gemm_batched`）なので拒否しない。
+    ///
+    /// # 同期・生存契約
+    /// 待たない（`download`／`synchronize` しない）。`token` は全 `ctx.encode` へ渡す（L3）。scratch は
+    /// pooled で、全要素を書いてから読む（`alloc_uninit_pooled`）。返却は `PooledMetalHandle::drop` →
+    /// `ctx.defer_pool_return` により GPU 完了まで繰り延べられる（L4）。出力 `dx` は呼び出し元へ escape
+    /// するため `static_metal_memory()` で確保する。
+    ///
+    /// # 数値契約（bit 一致の目標。実機は未検証）
+    /// 同一デバイスの Tape 経路の逆伝播と bit 一致する（NaN はクラス一致）。静的な根拠は `mha_device_model` の
+    /// doc と監査記録 §18。成り立たない構成が実測で見つかっても判定は緩めない（実測は #4520）。
+    fn multihead_attention_backward_device_impl(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        upstream: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        grads: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        offsets: &fandhe_ai_tensor_core::MhaBackwardGradOffsets,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::buffer::MetalBuffer;
+        use crate::conv_forward_model::ViewSpec;
+        use crate::mha_device_model::{
+            MhaGradLayout, plan_mha_backward_device, plan_mha_forward_device,
         };
 
-        project(0, x_buf, &qp)?;
-        project(1, x_buf, &kp)?;
-        project(2, x_buf, &vp)?;
-        // q へスカラー 1/sqrt(Dh)（分割の前。要素ごとの演算なので head 分割と可換）。
-        mha.encode_scale_resident_tracked(&ctx, &qp, &qs, n_io, plan.scale_bits, token)
-            .map_err(launch)?;
-        for i in 0..plan.head_pairs() {
-            head_gemm(plan.qk_call(i)?, &qs, &kp, &scores)?;
+        if input.device() != Device::Metal
+            || upstream.device() != Device::Metal
+            || grads.device() != Device::Metal
+        {
+            return Err(BackendError::DeviceMismatch);
         }
-        softmax
-            .encode_softmax_resident_tracked(
-                &ctx,
-                &scores,
-                &weights,
-                plan.b * plan.h * plan.l,
-                plan.l,
-                token,
-            )
-            .map_err(launch)?;
-        for i in 0..plan.head_pairs() {
-            head_gemm(plan.av_call(i)?, &weights, &vp, &attn)?;
+        let in_handle = input
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let up_handle = upstream
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        grads
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let w_views = [
+            params.q_weight,
+            params.k_weight,
+            params.v_weight,
+            params.out_weight,
+        ];
+        let b_views = [params.q_bias, params.k_bias, params.v_bias, params.out_bias];
+        let mut w_handles: Vec<&MetalBufferHandle> = Vec::with_capacity(4);
+        for w in &w_views {
+            w_handles.push(ln_handle_of(w)?);
         }
-        mha.encode_permute_0213_resident_tracked(
+        let mut b_handles: Vec<Option<&MetalBufferHandle>> = Vec::with_capacity(4);
+        for b in &b_views {
+            b_handles.push(b.as_ref().map(ln_handle_of).transpose()?);
+        }
+        let w_specs = [0, 1, 2, 3].map(|i| ViewSpec {
+            shape: w_views[i].shape(),
+            offset: w_views[i].offset(),
+            buf_len: len_of(w_handles[i]),
+        });
+        let b_specs = [0, 1, 2, 3].map(|i| match (b_views[i].as_ref(), b_handles[i]) {
+            (Some(v), Some(h)) => Some(ViewSpec {
+                shape: v.shape(),
+                offset: v.offset(),
+                buf_len: len_of(h),
+            }),
+            _ => None,
+        });
+        let fwd_plan = plan_mha_forward_device(
+            input.shape(),
+            len_of(in_handle),
+            w_specs,
+            b_specs,
+            params.num_heads,
+        )?;
+        let plan = plan_mha_backward_device(
+            fwd_plan,
+            upstream.shape(),
+            len_of(up_handle),
+            MhaGradLayout {
+                grad_numel: grads.numel(),
+                w_offsets: [
+                    offsets.q_weight,
+                    offsets.k_weight,
+                    offsets.v_weight,
+                    offsets.out_weight,
+                ],
+                b_offsets: [
+                    offsets.q_bias,
+                    offsets.k_bias,
+                    offsets.v_bias,
+                    offsets.out_bias,
+                ],
+            },
+        )?;
+        let f = &plan.fwd;
+
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "multihead_attention_backward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let x_buf = in_handle.buffer.as_ref().ok_or_else(|| missing("input"))?;
+        let up_buf = up_handle
+            .buffer
+            .as_ref()
+            .ok_or_else(|| missing("upstream"))?;
+        let mut w_bufs: Vec<&MetalBuffer> = Vec::with_capacity(4);
+        for h in &w_handles {
+            w_bufs.push(h.buffer.as_ref().ok_or_else(|| missing("weight"))?);
+        }
+        let mut b_bufs: Vec<Option<&MetalBuffer>> = Vec::with_capacity(4);
+        for h in &b_handles {
+            b_bufs.push(match h {
+                Some(h) => Some(h.buffer.as_ref().ok_or_else(|| missing("bias"))?),
+                None => None,
+            });
+        }
+
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+        let softmax = context_cache::cached_softmax(&ctx).map_err(launch)?;
+        let mha = context_cache::cached_mha(&ctx).map_err(launch)?;
+        let bwd = context_cache::cached_mha_backward(&ctx).map_err(launch)?;
+        // forward と同じ集合を、確保・書き込みより前に拒否する（forward の doc を参照）。再計算する forward の
+        // 段が Tape と同じカーネルで積めない形状では、backward も bit 一致を主張できない。
+        for (name, (gm, gn, gk)) in [
+            ("projection", (f.bl, f.e, f.e)),
+            ("QK^T head", (f.l, f.l, f.dh)),
+            ("AV head", (f.l, f.dh, f.l)),
+        ] {
+            if gemm.auto_route_is_split_k(&ctx, gm, gn, gk) {
+                return Err(BackendError::Unsupported(format!(
+                    "multihead_attention_backward_device_tracked: {name} GEMM shape ({gm}, {gn}, {gk}) \
+                     takes the split-K route on the Tape path and is not reproduced bit-for-bit"
+                )));
+            }
+        }
+
+        // 確保はすべて最初の encode より前に行う。scratch は全要素を書いてから読む。
+        let n_io = f.io_numel;
+        let n_sc = f.scores_numel;
+        let alloc = |len: usize| MetalBuffer::alloc_uninit_pooled(&ctx, len).map_err(launch);
+        let qp = alloc(n_io)?;
+        let kp = alloc(n_io)?;
+        let vp = alloc(n_io)?;
+        let qs = alloc(n_io)?;
+        let scores = alloc(n_sc)?;
+        let weights = alloc(n_sc)?;
+        let attn = alloc(n_io)?;
+        let merged = alloc(n_io)?;
+        let d_merged = alloc(n_io)?;
+        let d_weights = alloc(n_sc)?;
+        let d_scores = alloc(n_sc)?;
+        let dv_heads = alloc(n_io)?;
+        let dqs_heads = alloc(n_io)?;
+        let dk_heads = alloc(n_io)?;
+        let dq_heads = alloc(n_io)?;
+        let g_proj = [alloc(n_io)?, alloc(n_io)?, alloc(n_io)?];
+        let dx_proj = [alloc(n_io)?, alloc(n_io)?, alloc(n_io)?];
+        let dx_tmp = alloc(n_io)?;
+        let mem = static_metal_memory()?;
+        let dx_dev_buf = mem.alloc_zeroed(input.shape())?;
+        let dx_handle = dx_dev_buf
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let dx_buf = dx_handle.buffer.as_ref().ok_or_else(|| missing("dx"))?;
+        let grads_buf = metal_buffer_ref(grads, "multihead_attention_backward_device: grads")?;
+
+        let enc = MhaEncoder {
+            ctx: &ctx,
+            gemm: &gemm,
+            softmax: &softmax,
+            mha: &mha,
+            token,
+        };
+        // 1. forward の段の再計算（out 射影は不要）。
+        enc.forward_stages(
+            f,
+            x_buf,
+            &w_bufs,
+            &b_bufs,
+            &MhaStageBufs {
+                qp: &qp,
+                kp: &kp,
+                vp: &vp,
+                qs: &qs,
+                scores: &scores,
+                weights: &weights,
+                attn: &attn,
+                merged: &merged,
+            },
+        )?;
+        // 2. out 射影の逆（dWo・dbo は 1 回の encode で grads の 2 つの offset へ）。
+        enc.weight_grad(&plan, 3, &merged, up_buf, grads_buf)?;
+        enc.strided(plan.dx_call(3)?, up_buf, w_bufs[3], None, &d_merged)?;
+        // 3. AV の逆（head 結合の逆はコピーせず `d_merged` の view を読む）。
+        for i in 0..f.head_pairs() {
+            enc.head_gemm(plan.dweights_call(i)?, &d_merged, &vp, &d_weights)?;
+            enc.head_gemm(plan.dv_call(i)?, &weights, &d_merged, &dv_heads)?;
+        }
+        // 4. softmax の逆（新設。soft-f64）。
+        bwd.encode_softmax_vjp_resident_tracked(
             &ctx,
-            &attn,
-            &merged,
-            [plan.b, plan.h, plan.l, plan.dh],
+            &weights,
+            &d_weights,
+            &d_scores,
+            f.b * f.h * f.l,
+            f.l,
             token,
         )
         .map_err(launch)?;
-        project(3, &merged, out_buf)?;
-        Ok(out_dev_buf)
+        // 5. QKᵀ の逆。
+        for i in 0..f.head_pairs() {
+            enc.head_gemm(plan.dqs_call(i)?, &d_scores, &kp, &dqs_heads)?;
+            enc.head_gemm(plan.dk_call(i)?, &d_scores, &qs, &dk_heads)?;
+        }
+        // 6. scale の逆と head 分割の逆（`[B, H, L, Dh]` → `[B, L, H, Dh]` = `[B*L, E]`）。
+        mha.encode_scale_resident_tracked(&ctx, &dqs_heads, &dq_heads, n_io, f.scale_bits, token)
+            .map_err(launch)?;
+        for (src, dst) in [
+            (&dq_heads, &g_proj[0]),
+            (&dk_heads, &g_proj[1]),
+            (&dv_heads, &g_proj[2]),
+        ] {
+            mha.encode_permute_0213_resident_tracked(&ctx, src, dst, [f.b, f.h, f.l, f.dh], token)
+                .map_err(launch)?;
+        }
+        // 7. q・k・v 射影の逆。
+        for p in 0..3 {
+            enc.weight_grad(&plan, p, x_buf, &g_proj[p], grads_buf)?;
+            enc.strided(plan.dx_call(p)?, &g_proj[p], w_bufs[p], None, &dx_proj[p])?;
+        }
+        // 8. dx = (dx_v + dx_k) + dx_q（Tape が x の 3 本の reshape ノードを v → k → q の順に累積する順）。
+        bwd.encode_add_resident_tracked(&ctx, &dx_proj[2], &dx_proj[1], &dx_tmp, n_io, token)
+            .map_err(launch)?;
+        bwd.encode_add_resident_tracked(&ctx, &dx_tmp, &dx_proj[0], dx_buf, n_io, token)
+            .map_err(launch)?;
+        Ok(dx_dev_buf)
     }
 
     /// [`BackendOps::layer_norm_forward_device_tracked`] の本体（イシュー #4516・親 #4488。承認記録
@@ -4529,7 +4911,7 @@ impl BackendOps for MetalBackendOps {
 
     /// [`BackendOps::multihead_attention_forward_device_tracked`] の Metal オーバーライド（イシュー #4518）。
     /// 本体は `multihead_attention_forward_device_impl`（待たない encode のみ・`token` 登録）。
-    /// backward は既定（`Unsupported`。#4519）のまま。
+    /// backward は `multihead_attention_backward_device_tracked`（#4519）が担う。
     fn multihead_attention_forward_device_tracked(
         &self,
         input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -4537,6 +4919,22 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.multihead_attention_forward_device_impl(input, params, token)
+    }
+
+    /// [`BackendOps::multihead_attention_backward_device_tracked`] の Metal オーバーライド（イシュー #4519）。
+    /// 本体は `multihead_attention_backward_device_impl`（待たない encode のみ・`token` 登録）。
+    fn multihead_attention_backward_device_tracked(
+        &self,
+        input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        upstream: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        grads: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        offsets: &fandhe_ai_tensor_core::MhaBackwardGradOffsets,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.multihead_attention_backward_device_impl(
+            input, upstream, params, grads, offsets, token,
+        )
     }
 
     /// [`BackendOps::layer_norm_forward_device_tracked`] の Metal オーバーライド（イシュー #4516）。

@@ -4676,8 +4676,8 @@ pub trait BackendOps {
     ///   書き込みより前に行い、`Err` のとき `grads` も出力も 1 要素も変えない（all-or-nothing）。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と Metal（#4519）が
+    /// オーバーライドする。CUDA・ROCm は未実装）。
     fn multihead_attention_backward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,

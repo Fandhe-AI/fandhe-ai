@@ -483,3 +483,52 @@ Metal では MHA の forward が `Ok`、backward が既定の `Unsupported`（#4
 - **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/mha_forward_device_real_device.rs`）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
 - **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch）(c) SAFETY 文言と MT-11・MT-16 の引用 (d) `gemm.rs` を読んだうえで、MT-16 の流用と `auto_route_is_split_k` の妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 17.4 の確認事項 (1)・(2)
 - 適格性の扱い（所有者判断の事項）: 本実装は 8 の倍数・offset の整列を要しない（classic カーネルは任意の m・n・k・ld・offset を受ける）。split-K 形状だけが `Unsupported` で、この拒否をチェーンの上流（`DeviceFitCaps` の形状条件）で扱うかは #4521 の判断
+
+## 18. #4519（MultiheadAttention backward）の実装結果
+
+対象は `MetalBackendOps::multihead_attention_backward_device_tracked`（親 #4488）。使った行は **MT-12（softmax VJP の新設シェーダー・区分 (i)・`unsafe` なし・スカラーは u32 のみ）・MT-16（GEMM の byte offset・strided 経路の流用）・MT-17（bias 勾配縮約）・MT-18（head 分割・結合）**と、MT-1・MT-2 による結線だけ。MT-3 は使わない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §17（#4518）の次を使った。§14（#4514。PR #4548 が追記）や #4517・#4522 が並行で §18 を取った場合は、マージ順で振り直す。
+
+### 18.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-12 | 新設 `shaders/mha_backward.metal::mha_softmax_vjp_f32`（1 スレッド = 1 行。`+0` から index 昇順の f64 逐次和・`term = g*y` は f32 の積と同じ丸め・最後に 1 回だけ narrow。`log_softmax_backward.metal` の `lsb_f64_*` を接頭辞だけ替えて逐語複製〈証跡テストで一致を固定〉）。ホスト起動は新設 `mha_backward.rs::MetalMhaBackward`（結線は MT-1・MT-2 のみ） | 0 |
+| (i) | 新設 `mha_add_f32`（`dx` の合流。単一の f32 加算。forward の `mha_scale_f32` と同じ扱い） | 0 |
+| MT-16 | `ops.rs::multihead_attention_backward_device_impl` が既存の `encode_strided_bias_act_prepared_with_c_offset` を NN／NT／TN の strided view で呼ぶ（`gemm.rs` の既存関数は変えていない） | 0 |
+| MT-16・MT-17 | 既存の encode-only 入口 `encode_weight_and_bias_grad_with_offsets` を流用し、dW と db を 1 回の encode で grads の 2 つの offset へ書く | 0 |
+| MT-18 | head 結合の逆はコピーせず `d_merged` の strided view を直読み。head 分割の逆は forward で新設した `mha_permute_0213_f32`、scale の逆は `mha_scale_f32` を流用 | 0 |
+| 新規・整理 | `mha_device_model.rs` に `plan_mha_backward_device`・GEMM 呼び出し・ホスト模型を追加。`ops.rs` は forward の段を `MhaEncoder` へ切り出して共有（encode の順序・引数は不変） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0。`git diff -U0 -- crates/backend-metal/src/` で `unsafe {` を含む追加・削除行は 0）。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。
+
+### 18.2 §4.3 の条件と新設シェーダーの条件
+
+- **L1**: すべての encode は入出力バッファ（view の元バッファ・scratch・grads・ゼロ bias を含む）を `resources` へ渡す。**L3**: 全 encode へ `token` を渡す。**L4**: scratch は `alloc_uninit_pooled` で、全要素を書いてから読む。出力 `dx` は `static_metal_memory()`。実機での確認は未了
+- **検査の位置**: device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・u32／i32 の上限・view の範囲は純関数（`plan_mha_forward_device`・`plan_mha_backward_device`）が最初の確保・encode より前に済ませる。`Err` のとき grads と出力は変わらない
+- **新設シェーダー（条件 5＝§11.1 の (a)〜(d)）**: (a) 1 スレッドが自分の行（softmax VJP）または 1 要素（add）だけを書く (b) 添字は `ulong`・`gid >= rows`／`gid >= numel` の早期 return (c) バリア・simdgroup 演算なし (d) ホストは `rows >= 1 && len >= 1`／`numel >= 1` のときだけ起動し grid は 1 以上。`tests/mha_backward_device_source_evidence.rs` で固定した
+
+### 18.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路は out 射影の VJP（`dA = g·Bᵀ`・`dB = Aᵀ·g`。NT／TN の classic strided カーネル）→ rank 4 の `gemm_batched`（`(b, h)` ごとに同じ strided カーネルの NN。split-K へ分岐しない）→ softmax VJP（ホスト f64 実装）→ scale の `mul` → 射影の VJP → x の 3 本の寄与を v → k → q の順に `add`。
+
+1. dW・dX・head GEMM は同じ classic カーネルで、転置フラグと `ld`・offset で添字を変えるだけ。各出力要素の積和は同じ k 順の `fma`
+2. `d_k` は Tape が `d_k_t = qsᵀ·d_scores` を積んでから転置するのに対し、本実装は `d_scoresᵀ·qs` を `[L, Dh]` で直接積む。`fma(a, b, acc)` は a と b の入れ替えで bit 不変なので各要素は同一（単体テスト `backward_dispatch_matches_tape_composition_bitwise` のホスト模型で検証）
+3. softmax VJP は MSL の soft-f64 とホスト実装が同じ式・同じ順序（模型 `softmax_vjp_model` とホスト `softmax_vjp_rows` の bit 一致を L ∈ {1, 2, 31, 32, 33, 257}・±0・サブノーマル・inf・NaN〈クラス一致〉・`3e38` 級・相殺する行で検証）
+4. bias 勾配は `gemm_bias_grad_reduce_f32`（ホスト f64 逐次和と bit 一致する既存契約。`.claude/rules/coding-rust.md`）
+5. scale・合流の加算は単一の f32 演算
+
+split-K の保護: 再計算する forward の段は forward と同じ判定（射影・QKᵀ・AV の `auto_route_is_split_k`）で拒否する。backward 固有の GEMM は Tape 側が split-K を通らない（`gemm_strided_nt_tn`・`gemm_batched` はどちらも classic の strided カーネルだけを呼ぶ）ことを `ops.rs` で確認した。**これは写像の検証で、GPU の挙動の検証ではない**。
+
+### 18.4 確認事項（承認済みとは書かない）
+
+- **(1) MT-17 の流用**: MT-17 の行は Conv2d 向けの記述。MHA の bias 勾配に使うのは流用先の追加（§16 で MT-4 を LayerNorm へ流用したのと同じ扱い）。既存の encode-only 入口のままで、生存前提は変わらない
+- **(2) `mha_add_f32`**: 表の行にない補助の新設シェーダー。`unsafe` は増えず、MT-1・MT-2 の結線だけを使う（forward の `mha_scale_f32` と同じ扱い）。代わりに既存の `encode_binary_dispatch` を `ctx.encode` の下で流用すると記録外のブロックの生存前提を変えることになるため採らなかった
+- **(3) 性能**: `(b, h)` ごとの GEMM を encode し、softmax VJP は 1 行 1 スレッドの soft-f64（正しさ優先の構成）。batched 化・中間値の保存・`_into`・Graph capture は対象外
+
+### 18.5 申し送り・検証状況
+
+- 検証済み: Linux の単体テスト（`mha_device_model`）・証跡テスト（`mha_backward_device_source_evidence`・`mha_forward_device_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/mha_backward_device_real_device.rs`）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch・grads）(c) SAFETY 文言と MT-12・MT-16〜MT-18 の引用 (d) `gemm.rs` を読んだうえで、MT-16・MT-17 の流用と NT／TN／batched が split-K を通らないことの妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 18.4 の確認事項 (1)・(2)
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
+
