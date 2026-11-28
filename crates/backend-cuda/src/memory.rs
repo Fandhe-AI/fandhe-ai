@@ -664,7 +664,7 @@ pub(crate) fn based_sub_offset(
 /// `validate_row_kernel_alignment`）は「ビューが確保の先頭から何要素目か」に依存する。従来は呼び出し元が
 /// `(view, offset)` を別々に渡す自己申告だったため、ビューと offset が食い違うと整列判定が実態と
 /// ずれうる。本型はビューを切り出した位置そのものを offset として保持し、**確保そのもの**
-/// （[`Self::whole`]・[`Self::head`]）または**既存の based ビューからの切り出し**（[`Self::sub`]）からだけ
+/// （[`Self::whole`]・[`Self::head`]・[`Self::storage`]）または**既存の based ビューからの切り出し**（[`Self::sub`]）からだけ
 /// 作れる。任意の [`CudaArg`] から offset を申告して作るコンストラクタは意図的に置かない。
 ///
 /// 前提: 確保の先頭は 16 バイト以上に整列している（`cuMemAlloc`／`cuMemAllocAsync`／
@@ -680,6 +680,16 @@ impl<'a> BasedArg<'a> {
     pub(crate) fn whole(s: &'a CudaSlice<f32>) -> Self {
         Self {
             arg: CudaArg::Slice(s),
+            base_offset: 0,
+        }
+    }
+
+    /// 確保（[`CudaStorage`]。device／managed のどちらの配置でも `cuMemAlloc`／`cuMemAllocManaged` の
+    /// 1 確保）全体（offset 0）。常駐 GEMM の A 側（連結バッファから `sub` で切り出す起点）が使う（#4573）。
+    /// 中身は [`CudaStorage::as_arg`] と offset 0 のみで、offset を申告する引数は持たない。
+    pub(crate) fn storage(s: &'a CudaStorage) -> Self {
+        Self {
+            arg: s.as_arg(),
             base_offset: 0,
         }
     }
@@ -2323,6 +2333,42 @@ mod tests {
         assert!(based_sub_offset(0, 16, 9, 8).is_err());
         assert!(based_sub_offset(0, 16, usize::MAX, 2).is_err());
         assert!(based_sub_offset(usize::MAX, 16, 1, 1).is_err());
+    }
+
+    /// 正のプローブ（#4573）: `storage`（offset 0）から `sub` を重ねた offset は `base + rel` になる
+    /// （純関数で再現。`CudaStorage` の実確保は GPU 依存のため使わない）。
+    #[test]
+    fn based_storage_origin_then_sub_accumulates_offsets() {
+        let first = based_sub_offset(0, 32, 8, 16).unwrap();
+        assert_eq!(first, 8);
+        assert_eq!(based_sub_offset(first, 16, 4, 8).unwrap(), 12);
+    }
+
+    /// 否定ガード（#4573）: `BasedArg`／`BasedArgMut` の `pub(crate) fn` 集合を固定する。
+    /// offset を呼び出し元が申告できるコンストラクタが足されるとこのテストが落ちる
+    /// （stable rustdoc の `compile_fail` はエラーコードを照合しないため、ソースの棚卸しで組む）。
+    #[test]
+    fn based_arg_constructor_inventory_has_no_offset_declaring_ctor() {
+        let src = include_str!("memory.rs");
+        let names_in = |t: &str| -> Vec<String> {
+            let header = format!("impl<'a> {t}<'a> {{");
+            let start = src.find(&header).expect("impl header");
+            let rest = &src[start..];
+            let end = rest.find("\n}\n").expect("impl end");
+            rest[..end]
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("pub(crate) fn "))
+                .map(|l| l.split(['(', '<']).next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            names_in("BasedArg"),
+            ["whole", "storage", "head", "sub", "arg", "base_offset"]
+        );
+        assert_eq!(
+            names_in("BasedArgMut"),
+            ["head_mut", "pooled_mut", "arg_mut", "base_offset"]
+        );
     }
 
     /// [`ReadbackSentinel::SENTINEL`] が非ゼロであることを固定する
