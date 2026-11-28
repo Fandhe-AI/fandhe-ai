@@ -14,8 +14,9 @@
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える（#4369 の方針）。bit 不一致数・最大差は
 //!   標準出力へ出す。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と `Cmp::BitExact` で突き合わせる（未実測。
-//!   実測前に緩めない。実測と記録は #4520）。
+//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と突き合わせ、既定は bit 一致。Mac で
+//!   bit 不一致を実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須。`METAL_REQ2_MEASURED`・
+//!   `Cmp::Tally`）へ切り替える（#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
@@ -29,6 +30,7 @@ use fandhe_ai_tensor_core::Device;
 #[cfg(unix)]
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
+use super::train_step_chain_adam_tests_4368::{Judge, Req2Tally};
 use super::train_step_chain_tests_3251::xorshift_fill;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +48,11 @@ pub(super) enum Cmp {
     /// CUDA 実機テスト（`cfg(unix)`）だけが構築する。非 unix では未構築で dead_code になるため cfg で外す。
     #[cfg(unix)]
     BitOrComposite,
+    /// 落とさずに集計だけする（Metal 実機。#4576・所有者決定 2026-11-28）。bit 不一致・最大誤差・REQ-2 外れを
+    /// `Stats::req2`（`Req2Tally`。非有限は不合格で、同じ NaN も合格にしない）へ溜め、合否は呼び出し側が
+    /// 構成ごとの判定（[`judge_for_metal_key`]）で全構成の集計を出力し終えてから決める。
+    #[cfg(target_os = "macos")]
+    Tally,
 }
 
 /// 比較結果の集計（GPU 実機の記録用に標準出力へ出す）。
@@ -56,6 +63,9 @@ pub(super) struct Stats {
     pub(super) finite: usize,
     pub(super) bit_mismatch: usize,
     pub(super) max_abs_diff: f32,
+    /// `Cmp::Tally` のときの REQ-2 集計（最大相対誤差・外れ件数を含む）。
+    #[cfg(target_os = "macos")]
+    pub(super) req2: Req2Tally,
 }
 
 pub(super) fn build_model(dims: &[usize], hidden: &[Activation]) -> Sequential {
@@ -90,6 +100,10 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
     assert_eq!(actual.len(), expected.len(), "{what}: len");
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
         let (fa, fe) = (f32::from_bits(*a), f32::from_bits(*e));
+        #[cfg(target_os = "macos")]
+        if cmp == Cmp::Tally {
+            stats.req2.add(&[fa], &[fe], what);
+        }
         stats.total += 1;
         if fa.is_finite() && fe.is_finite() {
             stats.finite += 1;
@@ -103,6 +117,8 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
         }
         match cmp {
             Cmp::BitExact => panic!("{what} idx {i}: {fa} vs {fe} (bit mismatch)"),
+            #[cfg(target_os = "macos")]
+            Cmp::Tally => {}
             // 長さ・有限性の食い違いは複合判定が不合格にする（非有限は false）。
             #[cfg(unix)]
             Cmp::BitOrComposite => assert!(
@@ -110,6 +126,96 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
                 "{what} idx {i}: {fa} vs {fe} (outside the unified composite judgement)"
             ),
         }
+    }
+}
+
+/// Tape 参照と bit 一致しないと**Mac で実測して記録された** Metal の（機材キー, 構成名）の組（#4576・#4371・#4372）。
+/// ここに無い組は bit 一致を要求する（未実測の機材・構成を緩めない。別機材の実測を流用しない）。
+/// キーは `"metal:<MTLDevice.name>"`（例 `"metal:Apple M4"`。M4 Max 等の未実測機には効かない）。
+/// 原因は 2 つ。(1) Sigmoid: Tape（ホスト）は macOS の `expf`（正しく丸められない入力が約 0.05% ある）を使い、
+/// 常駐チェーンは正しく丸める `exp` を使う。(2) CE: Metal の CE 部品の `exp`／`log` が Tape のホスト計算と違う
+/// （#4365 と同じ）。判定式・tolerance・baseline は変えない（REQ-2 統一複合判定の `composite_close_f32`）。
+/// 登録は Mac mini（Apple M4）の実測で bit 不一致を確かめた 14 構成だけ（Sigmoid 由来の MSE 3・CE 11。うち CE は
+/// Tanh・GELU・混在・切替を含む）。REQ-2 は全量合格が必須。実測値は
+/// `docs/backend-metal-resident-stage23-unsafe-audit.md` §23.10。
+pub(super) const METAL_REQ2_MEASURED: &[(&str, &str)] = &[
+    ("metal:Apple M4", "4371:sigmoid_plain:ce"),
+    ("metal:Apple M4", "4371:sigmoid_momentum:ce"),
+    ("metal:Apple M4", "4371:sigmoid_momentum:mse"),
+    ("metal:Apple M4", "4371:tanh_plain:ce"),
+    ("metal:Apple M4", "4371:tanh2_nesterov:ce"),
+    ("metal:Apple M4", "4371:mixed:ce"),
+    ("metal:Apple M4", "4371:switching:ce"),
+    ("metal:Apple M4", "4371:switching:mse"),
+    ("metal:Apple M4", "4372:gelu_plain:ce"),
+    ("metal:Apple M4", "4372:gelu_momentum:ce"),
+    ("metal:Apple M4", "4372:gelu2_nesterov:ce"),
+    ("metal:Apple M4", "4372:mixed_gelu:ce"),
+    ("metal:Apple M4", "4372:mixed_gelu:mse"),
+    ("metal:Apple M4", "4372:switching_gelu:ce"),
+];
+
+/// 機材キーと構成名から Metal の判定方式を決める純関数（Linux の単体テストで固定できるよう実機から分離）。
+/// 登録済みの組だけ `Judge::Req2`、それ以外は `Judge::Bits`。
+pub(super) fn judge_for_metal_key(key: &str, label: &str) -> Judge {
+    if METAL_REQ2_MEASURED.contains(&(key, label)) {
+        Judge::Req2
+    } else {
+        Judge::Bits
+    }
+}
+
+/// 集計から合否を決める純関数。`Bits` は bit 不一致 0、`Req2` は統一複合判定の外れ 0 が合格
+/// （非有限は不合格・同じ NaN も合格にしない）。`LossGrad` はこの経路では使わない。
+pub(super) fn verdict(judge: Judge, t: &Req2Tally) -> Result<(), String> {
+    match judge {
+        Judge::Bits if t.bit_mismatch == 0 => Ok(()),
+        Judge::Bits => Err(format!(
+            "bit 不一致 {} 件 {:?}",
+            t.bit_mismatch, t.first_bit_mismatch
+        )),
+        Judge::Req2 if t.fails == 0 => Ok(()),
+        Judge::Req2 => Err(format!("REQ-2 外れ {} 件 {:?}", t.fails, t.first_fail)),
+        Judge::LossGrad => Err("Judge::LossGrad は Metal の活性化構成では使わない".to_string()),
+    }
+}
+
+/// Metal 実機の機材キー（`MetalDeviceProvider::select` → `DeviceInfo::name` = `MTLDevice.name`）。
+/// 取れないときは `"metal:unknown"`（どの登録にも一致せず `Bits`）。
+#[cfg(target_os = "macos")]
+pub(super) fn metal_device_key() -> String {
+    use fandhe_ai_tensor_core::DeviceProvider;
+    match fandhe_ai_backend_metal::MetalDeviceProvider::new().select(Device::Metal) {
+        Ok(info) => format!("metal:{}", info.name),
+        Err(_) => "metal:unknown".to_string(),
+    }
+}
+
+/// Metal 実機テストの構成別判定の集約。各構成の集計を判定より先に出力し、全構成を出し切ってから
+/// `finish` で合否を決める（最初の外れで打ち切らない）。
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(super) struct Verdicts {
+    failures: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Verdicts {
+    pub(super) fn record(&mut self, label: &str, stats: &Stats) {
+        let key = metal_device_key();
+        let judge = judge_for_metal_key(&key, label);
+        stats.req2.report(
+            "[metal-activation]",
+            &format!("{label} key={key} judge={judge:?}"),
+        );
+        if let Err(e) = verdict(judge, &stats.req2) {
+            self.failures
+                .push(format!("{label} ({key}, {judge:?}): {e}"));
+        }
+    }
+
+    pub(super) fn finish(self) {
+        assert!(self.failures.is_empty(), "判定外れ: {:#?}", self.failures);
     }
 }
 
@@ -552,20 +658,69 @@ mod cuda {
     }
 }
 
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_metal_keys_and_unknown_machines_stay_bit_exact() {
+        // 未実測の機材（M4 Max 等）・名前を取れない機材は、登録済みの構成名でも bit 一致のまま。
+        for (key, label) in METAL_REQ2_MEASURED {
+            assert_eq!(judge_for_metal_key(key, label), Judge::Req2);
+            assert_eq!(
+                judge_for_metal_key("metal:Apple M4 Max", label),
+                Judge::Bits
+            );
+            assert_eq!(judge_for_metal_key("metal:unknown", label), Judge::Bits);
+        }
+        assert_eq!(
+            judge_for_metal_key("metal:Apple M4", "no-such-config"),
+            Judge::Bits
+        );
+    }
+
+    #[test]
+    fn verdict_never_accepts_non_finite_or_same_nan() {
+        let mut t = Req2Tally::default();
+        t.add(&[f32::NAN], &[f32::NAN], "nan");
+        assert!(verdict(Judge::Req2, &t).is_err());
+        // NaN のクラス一致は bit 判定では不一致に数えない（既存の判定どおり）。
+        assert!(verdict(Judge::Bits, &t).is_ok());
+        let mut t = Req2Tally::default();
+        t.add(&[1.0, 2.0], &[1.0, 2.0], "eq");
+        assert!(verdict(Judge::Bits, &t).is_ok());
+        assert!(verdict(Judge::Req2, &t).is_ok());
+        let mut t = Req2Tally::default();
+        t.add(&[1.0], &[1.0000001], "one ulp");
+        assert!(verdict(Judge::Bits, &t).is_err());
+        assert!(verdict(Judge::Req2, &t).is_ok());
+        let mut t = Req2Tally::default();
+        t.add(&[1.0], &[1.1], "far");
+        assert!(verdict(Judge::Req2, &t).is_err());
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
 
     /// Metal の活性化部品（#4522。`activation_forward_device_tracked`／`activation_backward_device_tracked`）の
-    /// 実機検証。判定は `Cmp::BitExact` のまま**緩めない**（#4576。tolerance・判定方式は変えない）。
-    /// 活性化部品は soft-f64 で Tape の演算列を再現する（bit 一致は Mac 実機で未検証）。
-    /// **CE を含む構成は活性化とは別の原因で不一致になりうる**: #4365 の記録
-    /// （`docs/compat-gpu-fit-entry-decision.md`）で、Metal の SGD × CE は ReLU だけの構成でも Tape と
-    /// bit 一致しないと実測済み（CE 部品の `exp`／`log` がホスト libm と違う）。判定の扱いは所有者判断待ち
-    /// （監査記録 §23.8）。1 回の実行で MSE と CE のどちらが落ちたか分かるよう loss ごとにテストを分ける。
-    const CMP: Cmp = Cmp::BitExact;
+    /// 実機検証。判定は構成ごとに決める（#4576・所有者決定 2026-11-28）。実測して記録した（機材, 構成）
+    /// （[`METAL_REQ2_MEASURED`]。Sigmoid と CE の構成）だけ REQ-2 統一複合判定（`composite_close_f32`。
+    /// 全量合格が必須）、それ以外は bit 一致（Tanh・GELU・ReLU は bit 一致のまま）。tolerance・判定式は不変。
+    /// 原因は、Tape が macOS の `expf`（正しく丸められない入力が約 0.05% ある）を使い常駐チェーンは正しく
+    /// 丸める `exp` を使うこと（Sigmoid）と、Metal の CE 部品の `exp`／`log` がホスト計算と違うこと（CE。#4365）。
+    /// 1 回の実行で全構成の集計を出し切ってから合否を決める（[`Verdicts`]）。
+    const CMP: Cmp = Cmp::Tally;
 
-    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
+    fn run(
+        v: &mut Verdicts,
+        label: &str,
+        hidden: &[Activation],
+        dims: &[usize],
+        loss: Loss,
+        config: &SgdConfig,
+    ) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         let (_, stats) =
             compare_with_tape_path(Device::Metal, dims, hidden, 16, config, 4, loss, CMP);
@@ -573,11 +728,32 @@ mod metal {
             "#4371 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        v.record(label, &stats);
+    }
+
+    fn name(base: &str, loss: Loss) -> String {
+        format!("4371:{base}:{}", format!("{loss:?}").to_lowercase())
     }
 
     fn sigmoid_chain(loss: Loss) {
-        run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-        run(&[Sigmoid], &[32, 24, 10], loss, &momentum_config());
+        let mut v = Verdicts::default();
+        run(
+            &mut v,
+            &name("sigmoid_plain", loss),
+            &[Sigmoid],
+            &[32, 24, 10],
+            loss,
+            &SgdConfig::new(0.05),
+        );
+        run(
+            &mut v,
+            &name("sigmoid_momentum", loss),
+            &[Sigmoid],
+            &[32, 24, 10],
+            loss,
+            &momentum_config(),
+        );
+        v.finish();
     }
 
     #[test]
@@ -593,8 +769,24 @@ mod metal {
     }
 
     fn tanh_chain(loss: Loss) {
-        run(&[Tanh], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-        run(&[Tanh, Tanh], &[32, 24, 16, 10], loss, &nesterov_config());
+        let mut v = Verdicts::default();
+        run(
+            &mut v,
+            &name("tanh_plain", loss),
+            &[Tanh],
+            &[32, 24, 10],
+            loss,
+            &SgdConfig::new(0.05),
+        );
+        run(
+            &mut v,
+            &name("tanh2_nesterov", loss),
+            &[Tanh, Tanh],
+            &[32, 24, 16, 10],
+            loss,
+            &nesterov_config(),
+        );
+        v.finish();
     }
 
     #[test]
@@ -635,6 +827,9 @@ mod metal {
             "#4371 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        let mut v = Verdicts::default();
+        v.record(&name("switching", loss), &stats);
+        v.finish();
     }
 
     #[test]
@@ -650,12 +845,16 @@ mod metal {
     }
 
     fn mixed_chain(loss: Loss) {
+        let mut v = Verdicts::default();
         run(
+            &mut v,
+            &name("mixed", loss),
             &[Relu, Sigmoid, Tanh],
             &[32, 24, 20, 16, 10],
             loss,
             &momentum_config(),
         );
+        v.finish();
     }
 
     #[test]

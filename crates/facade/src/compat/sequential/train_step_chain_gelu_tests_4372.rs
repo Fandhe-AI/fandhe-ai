@@ -16,11 +16,14 @@
 //! - CUDA（`#[ignore]`・実機）: `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した構成だけ
 //!   `Cmp::BitOrComposite`（bit 一致、または不一致要素がすべて REQ-2 統一複合判定に合格。判定式・定数は不変）
 //!   へ切り替える（#4369 の方針）。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と `Cmp::BitExact` で突き合わせる（未実測。
-//!   実測前に緩めない。実測と記録は #4520）。
+//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と突き合わせ、既定は bit 一致。Mac で
+//!   bit 不一致を実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須。#4371 の
+//!   `METAL_REQ2_MEASURED`・`Cmp::Tally`）へ切り替える（#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4372）。
 
+#[cfg(target_os = "macos")]
+use super::train_step_chain_activation_tests_4371::Verdicts;
 use super::train_step_chain_activation_tests_4371::{
     Cmp, Loss, bits, compare_switching_with_tape_path, compare_with_tape_path, momentum_config,
     nesterov_config,
@@ -303,15 +306,20 @@ mod cuda {
 mod metal {
     use super::*;
 
-    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` のまま**緩めない**
-    /// （#4576。tolerance・判定方式は変えない）。GELU forward は Tape と同じ式、backward は soft-f64 で
-    /// Tape（ホスト f64）の演算列を再現する（bit 一致は Mac 実機で未検証）。**CE を含む構成は活性化とは
-    /// 別の原因で不一致になりうる**: #4365 の記録（`docs/compat-gpu-fit-entry-decision.md`）で、Metal の
-    /// SGD × CE は ReLU だけの構成でも Tape と bit 一致しないと実測済み。判定の扱いは所有者判断待ち
-    /// （監査記録 §23.8）。1 回の実行で MSE と CE のどちらが落ちたか分かるよう loss ごとにテストを分ける。
-    const CMP: Cmp = Cmp::BitExact;
+    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は構成ごとに決める（#4576・所有者決定
+    /// 2026-11-28）。実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須）、GELU 自体は
+    /// bit 一致のまま。REQ-2 にした構成は、CE の部品（`exp`／`log`。#4365）または Sigmoid（Tape が macOS の
+    /// `expf` を使う）が原因で、GELU の差ではない。tolerance・判定式は不変。
+    const CMP: Cmp = Cmp::Tally;
 
-    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
+    fn run(
+        v: &mut Verdicts,
+        label: &str,
+        hidden: &[Activation],
+        dims: &[usize],
+        loss: Loss,
+        config: &SgdConfig,
+    ) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         let (_, stats) =
             compare_with_tape_path(Device::Metal, dims, hidden, 16, config, 4, loss, CMP);
@@ -319,12 +327,41 @@ mod metal {
             "#4372 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        v.record(label, &stats);
+    }
+
+    fn name(base: &str, loss: Loss) -> String {
+        format!("4372:{base}:{}", format!("{loss:?}").to_lowercase())
     }
 
     fn gelu_chain(loss: Loss) {
-        run(&[Gelu], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-        run(&[Gelu], &[32, 24, 10], loss, &momentum_config());
-        run(&[Gelu, Gelu], &[32, 24, 16, 10], loss, &nesterov_config());
+        let mut v = Verdicts::default();
+        let dims = [32, 24, 10];
+        run(
+            &mut v,
+            &name("gelu_plain", loss),
+            &[Gelu],
+            &dims,
+            loss,
+            &SgdConfig::new(0.05),
+        );
+        run(
+            &mut v,
+            &name("gelu_momentum", loss),
+            &[Gelu],
+            &dims,
+            loss,
+            &momentum_config(),
+        );
+        run(
+            &mut v,
+            &name("gelu2_nesterov", loss),
+            &[Gelu, Gelu],
+            &[32, 24, 16, 10],
+            loss,
+            &nesterov_config(),
+        );
+        v.finish();
     }
 
     #[test]
@@ -340,12 +377,16 @@ mod metal {
     }
 
     fn mixed_gelu_chain(loss: Loss) {
+        let mut v = Verdicts::default();
         run(
+            &mut v,
+            &name("mixed_gelu", loss),
             &[Gelu, Relu, Sigmoid],
             &[32, 24, 20, 16, 10],
             loss,
             &momentum_config(),
         );
+        v.finish();
     }
 
     #[test]
@@ -384,6 +425,9 @@ mod metal {
             "#4372 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        let mut v = Verdicts::default();
+        v.record(&name("switching_gelu", loss), &stats);
+        v.finish();
     }
 
     #[test]

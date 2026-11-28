@@ -21,11 +21,14 @@
 //! plan を通さずにカーネルを起動する経路を作ってはならない。
 //!
 //! # 数値
-//! Tape とは bit 一致を目標にする（イシュー #4576。判定は緩めない）。Tanh・GELU の forward は Tape
+//! Tape とは bit 一致を目標にする（イシュー #4576）。Sigmoid だけは、Tape が使う macOS の `expf` が正しく
+//! 丸められない入力を持つため、Mac で実測した構成に限り REQ-2 統一複合判定で比べる（所有者決定 2026-11-28。
+//! tolerance・判定式は不変。監査記録 §23.10）。Tanh・GELU の forward は Tape
 //! （`MetalBackendOps` の演算）と同じ式・同じ `compile_options()`（pragma なし）。Sigmoid forward と
 //! backward 3 本は、ホスト libm の `expf`・ホストの f64 `exp`・ホストの f32 演算と最終桁がずれる原因を
 //! 避けるため、整数演算の soft-f64（`shaders/activation_chain_soft_f64.metal`。ホストモデルは
-//! `activation_soft_model`）で Tape と同じ演算列を再現する。bit 一致は Mac 実機で未検証（監査記録 §23）。
+//! `activation_soft_model`）で Tape と同じ演算列を再現する（Sigmoid forward の `exp` は正しく丸める実装。
+//! Mac 実機の結果は監査記録 §23.10）。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2_metal::{MTLComputeCommandEncoder, MTLSize};

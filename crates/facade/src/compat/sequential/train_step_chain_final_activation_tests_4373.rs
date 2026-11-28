@@ -14,8 +14,9 @@
 //! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える。bit 不一致数・最大差は標準出力へ出す。
-//! - Metal（`#[ignore]`・実機）: 末尾 ReLU・Sigmoid・Tanh を Tape 参照と突き合わせる（未実測。#4522 で部品を実装。
-//!   判定は `Cmp::BitExact` を既定とし、実測前に緩めない）。
+//! - Metal（`#[ignore]`・実機）: 末尾 ReLU・Sigmoid・Tanh を Tape 参照と突き合わせる（#4522 で部品を実装）。
+//!   既定は bit 一致で、Mac で bit 不一致を実測して記録した（機材, 構成）だけ REQ-2（#4371 の
+//!   `METAL_REQ2_MEASURED`・`Cmp::Tally`。#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §17 の #4373 の節。
 
@@ -573,9 +574,11 @@ mod cuda {
 
 #[cfg(target_os = "macos")]
 mod metal {
+    use super::super::train_step_chain_activation_tests_4371::Verdicts;
     use super::*;
 
-    /// 末尾 ReLU は Metal に ReLU 部品があるため Tape 参照と比べる（未実測。判定は bit 一致を既定とする）。
+    /// 末尾 ReLU は Metal に ReLU 部品があるため Tape 参照と比べる。判定は構成ごと（#4576・所有者決定
+    /// 2026-11-28。実測して記録した（機材, 構成）だけ REQ-2、ほかは bit 一致。tolerance・判定式は不変）。
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_final_relu_matches_tape_path() {
@@ -588,17 +591,19 @@ mod metal {
             sgd(),
             4,
             Loss::Mse,
-            Cmp::BitExact,
+            Cmp::Tally,
         );
         println!(
             "#4373 metal final relu: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        let mut v = Verdicts::default();
+        v.record("4373:final_relu:mse", &stats);
+        v.finish();
     }
 
-    /// Metal の末尾 Sigmoid／Tanh 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` のまま
-    /// **緩めない**（#4576）。Sigmoid forward・backward は soft-f64 で Tape の演算列を再現する
-    /// （bit 一致は Mac 実機で未検証）。loss は MSE のみ（CE は含まない）。
+    /// Metal の末尾 Sigmoid／Tanh 部品（#4522）を Tape 参照と突き合わせる。判定は構成ごと（上と同じ）。
+    /// loss は MSE のみ（CE は含まない）。
     fn final_activation(last: Activation) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         let (_, stats) = compare_fixed(
@@ -609,12 +614,18 @@ mod metal {
             sgd(),
             4,
             Loss::Mse,
-            Cmp::BitExact,
+            Cmp::Tally,
         );
         println!(
             "#4373 metal final {last:?}: total={} bit_mismatch={} max_abs_diff={:e}",
             stats.total, stats.bit_mismatch, stats.max_abs_diff
         );
+        let mut v = Verdicts::default();
+        v.record(
+            &format!("4373:final_{}:mse", format!("{last:?}").to_lowercase()),
+            &stats,
+        );
+        v.finish();
     }
 
     #[test]
