@@ -1,0 +1,65 @@
+# main の CI（ci.yml・name: CI）の push の run が success 以外で終わったら Issue で知らせ、
+# success に戻ったら close する。
+#
+# Fandhe-AI/actions の main-red-issue action を呼ぶ wrapper。判定・Issue の管理（ラベル
+# `main-red:<workflow_id>`）・前提条件は Fandhe-AI/actions の main-red-issue/README.md を正とする
+# （本ファイルの規約上の位置づけは .claude/rules/ci.md「main-red-notify.yml」節）。
+# - 監視するのは ci.yml の main への push の run だけ。判定は起動元の run ではなく、その時点の
+#   最新の push の run で行う（新しい push に置き換えられて cancel された run は通知しない）。
+#   success 以外（failure・cancelled・timed_out・skipped など）は起票する。ci.yml の push の run は
+#   集約ジョブ `ci-complete` が `always()` で必ず動くため、run 全体が skipped にはならない
+# - ci.yml の push は `paths` で Markdown のみの変更を起動しない。その push では CI の run が
+#   できないため、直前の run の結果が最新として残る（Issue も次のコードの push まで残る）
+# - 監視する workflow の ID（327853482 = ci.yml の `CI`）は、ジョブの `if` と `workflow-id` の
+#   両方に固定で書く（`workflows:` は名前で購読するため、同じ名前の別 workflow の完了でも
+#   起動されうる）。ci.yml の作り直しで ID が変わったら両方を書き換え、ci.yml の `name:` を
+#   変えたら `workflows:` と `workflow-name` も同時に直す（直さないと黙って起動しなくなる）。読み方:
+#   gh api repos/Fandhe-AI/fandhe-ai/actions/workflows/ci.yml --jq '.id, .name, .path'
+# - 前提: ci.yml の on.push は branches で絞り、tags / tags-ignore を付けない
+# - concurrency は付けない（待機中の run が置き換えられ、新しい run の完了通知を取りこぼすため）
+# - ci.yml のジョブにせず別 workflow にするのは、workflow_run でしか CI の run の完了後の結果を
+#   見られないため。workflow_run は既定ブランチの commit に check-run を付けるので、PR の HEAD に
+#   required 外の check-run（client-only context）を残さない。品質ゲートではないため ruleset の
+#   required status checks には登録しない
+# - fork PR 対策（AGENTS.md「CI 規約」・.claude/rules/ci.md「fork PR 対策」）: workflow_run は
+#   既定ブランチの定義と権限で動くトリガーだが、この workflow は checkout も artifact の取得も
+#   せず（PR のコードを動かさない）、`secrets.*` を参照せず、github.token のジョブ単位の 3 権限
+#   （下の permissions）だけを使う。ジョブの `if` で、同じリポジトリの main への push の run に限る
+#   （fork PR の run は event が pull_request のため起動しない）。この条件を崩さない
+name: main-red-notify
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# 既定は権限なし。必要な権限はジョブ単位で最小に付ける
+permissions: {}
+
+jobs:
+  notify:
+    # 327853482 は ci.yml（name: CI）の workflow ID（下の workflow-id と同じ値）。
+    # main への push で起動した CI に限る（PR・schedule・workflow_dispatch・同名 head ブランチの
+    # fork PR では動かさない）
+    if: >-
+      github.event.workflow_run.workflow_id == 327853482 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # 監視する ci.yml のジョブと同じ runner（public 区分は GitHub ホステッド。.claude/rules/ci.md）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Issue の起票・更新・close とラベルの作成に issues: write、監視する workflow の run の一覧に
+    # actions: read、ブランチの ref の確認に contents: read が要る（.claude/rules/ci.md・security.md）。
+    # PAT は使わない
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      # Fandhe-AI/actions は @latest（AGENTS.md「Fandhe-AI/actions の参照方式（@latest）」）
+      - uses: Fandhe-AI/actions/main-red-issue@latest
+        with:
+          workflow-id: '327853482'
+          workflow-name: CI
