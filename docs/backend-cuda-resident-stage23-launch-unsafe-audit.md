@@ -402,7 +402,7 @@ backward（`ops.rs::layer_norm_backward_device_core` → `CudaNormBackward::laun
 
 ## 19. #4506（Embedding。CU-6・CU-7）で N-6 の新設が要ると確定した記録と承認の依頼
 
-#4541 が §16 を、#4504 が §17 を、#4505 が §18 を使っているため、本節は §19 とした（並列の兄弟 issue が §19 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-6 は承認されていない。** 受入基準 1・2 は未達で、#4506 は所有者の承認待ちのまま開いている。
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を使っているため、本節は §19 とした（並列の兄弟 issue が §19 を使う場合は、マージ時に番号を振り直す）。**§19.1〜§19.4 はコード変更を伴わない確定事項と承認の依頼で、記述時点では N-6 は承認されていなかった（受入基準 1・2 は未達で、#4506 は所有者の承認待ちだった）。その後、2026-11-28 に所有者が (ii-a) を承認し、§19.5 に承認の内容、§19.6 に実装記録、§19.7 に再監査を追記した。**
 
 ### 19.1 確定事項（基準コミット `198bf1b12`）
 
@@ -436,6 +436,67 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 - (ii-b) の場合、tensor-core の契約変更を承認するか
 
 承認の記録が出るまで、#4506 の実装には着手しない（受入基準 3）。承認後は (ii-a) の手順（カーネル 2 本・計画型・ops.rs の結線・実機テスト）で実装する。
+
+### 19.5 所有者の承認（2026-11-28）
+
+出典: <https://github.com/Fandhe-AI/fandhe-ai/issues/4506#issuecomment-7237563630>。§19.4 の判断事項に答えたもので、要点は次のとおり。承認の範囲はこれを超えない。
+
+1. (ii-a) を採る。専用の NVRTC カーネル `embedding_fwd_f32`・`embedding_bwd_f32` を 2 本新設する。ids はカーネル内で CE と同じ形に復号し（有限・整数・`0 <= id < V`）、違反は NaN にする。backward は j（ids の行）の昇順に f64 で加算し、最後に 1 回だけ f32 へ丸める。
+2. 起動経路は `elementwise` の子モジュールから `launch_three_buffer_resident` に載せる。到達カーネルが 2 本増えることは認められている。新しい `unsafe` ブロックは 0 で、可視性は変えない。
+3. 不正な ids を事前に `InvalidArgument` で止めず NaN で表す。CE の前例と同じこの CPU 契約との差は受け入れ済み。
+4. (ii-b) と tensor-core の契約変更は採らない。
+5. 実装 PR の義務は 3 つ: §15 の承認条件 1〜9 を維持する・security-auditor の再監査を受けて結果を §19 に追記する・実機テストは `#[ignore]` で分ける。
+
+### 19.6 実装記録（#4506）
+
+**カーネルの契約と CPU・Tape との対応**
+
+| 項目 | CUDA（`kernels_embedding.rs`） | CPU 部品・Tape との関係 |
+|------|------|------|
+| 復号 | `emb_decode_id`: `!(f >= 0 && f < 2^31)`・`floorf(f) != f` で -1、`int t = (int)f; t < V ? t : -1`（整数比較。`(float)V` と比べない） | CE の `ce_decode_target` と同形。CPU は `decode_embedding_ids` で `InvalidArgument` |
+| forward | 1 スレッド 1 出力要素。`out[i,d] = weight[t*D + d]`（純コピー。NaN payload・`-0.0`・inf も保存） | `Var::embedding` の gather と bit 一致（実機で確認） |
+| backward | 1 スレッド 1 grad 要素。f64 の `acc` へ j 昇順に `__dadd_rn`、最後に `__double2float_rn` を 1 回。`padding_idx` の行は `+0.0` | Tape の CUDA `scatter_add_f32`＋`with_row_zeroed`・CPU `embedding_backward_device_core` と同順（bit 一致） |
+| 不正 id（forward） | 該当行 `out[i, :]` の全要素を NaN | CPU は書き込み前に `InvalidArgument`（承認済みの差） |
+| 不正 id（backward） | ids に 1 つでも不正値があれば grad の範囲 `[V, D]` 全体を NaN（`padding_idx` の行も） | 同上。CUDA には status がないため、不正 id を「どの行にも一致しない」扱いにすると勾配が黙って欠ける（A08）。値で観測させる |
+| 禁止事項 | `atomicAdd`・`float4`・`cp.async`・`#include`・`__trap()`・`fmaf` を使わない（ソースの棚卸しテストで固定） | — |
+
+**空形状と host で決まるケース**（起動プリミティブは長さ 0 を拒むため、起動前に処理する。poison・世代の検査は経由する）
+
+| ケース | CPU 部品 | CUDA |
+|------|------|------|
+| forward 確保版で `m*D == 0` | 空の `[m, D]` を返す（ids は検査する） | 空の `[m, D]` を確保して返す。起動しない。`m > 0 && D == 0` では ids を検査できない（書く要素がない）。**差として記録する** |
+| forward `_into` で `m*D == 0` | `Unsupported` | 書き込み前に `Unsupported` |
+| forward で `V == 0 && m > 0` | ids の検査で `InvalidArgument` | host で `InvalidArgument`（D によらない） |
+| backward で `m == 0`・`V*D > 0` | 範囲を 0 で上書き | 範囲を `zero_fill`（memset。H2D ではない） |
+| backward で `V*D == 0` | 書く要素なし | Ok（書かない） |
+| backward で `V == 0 && m > 0` | `InvalidArgument` | host で `InvalidArgument` |
+| backward で `m > 0 && D == 0 && V > 0` | ids を検査し、書く要素はない | Ok（ids は検査できない）。**差として記録する** |
+
+**`unsafe` と起動経路（条件 7 の一覧）**
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| `crates/backend-cuda` 全体（§18.1・§24.1 と同じ数え方） | 206 | 206 |
+| `elementwise.rs` | 7 | 7 |
+| 新設ファイル（`kernels_embedding.rs`・`elementwise/embedding.rs`） | — | 0・0 |
+
+- 差分に `unsafe` を含むコード行はない（コメントと doc のみ）。
+- `launch_three_buffer_resident` は private のまま。呼び出し元（子モジュール）は `cross_entropy`・`embedding`・`softmax_vjp`。可視性は変えていない。到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32` の 2 本増えた。SAFETY コメントに Embedding の項（plan から `lens`・`ints` を作ること・読み書きの範囲が `lens` に収まること・起動構成）を足した。
+- 条件 5(f)（整列拒否）: カーネルは `float4`・`cp.async` を使わないため対象外。条件 5(g)（scratch）: 形状配列も i32・f64 の scratch も持たないため該当なし。
+- REQ-8: `idx` の上限・`i < m`・`id < V` の手動境界チェックを残した。添字は `long long`。host 側は `checked_mul`・`checked_add`・`i32::MAX` 以下・view の範囲（`ln_view_storage`）・`padding_idx < V` を書き込み・起動より前に型付きエラーで検査する。
+- §8 転送予算: H2D 0・D2H 0・待ち 0（寸法はスカラー引数）。
+- 計算量: backward は O(V·D·m)。実行時間は参考値で、性能ゲートではない。
+
+**検証と未検証**
+
+- 検証済み（GPU 不要）: `cargo fmt --all --check`、`cargo clippy -p fandhe-ai-backend-cuda -p fandhe-ai-tensor-core -p fandhe-ai --all-targets --all-features -- -D warnings`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo test -p fandhe-ai-backend-cuda --lib embedding`（plan・ソースの棚卸し・ホスト逐語モデルと CPU 部品の bit 比較・driver 前の拒否）、`cargo test -p fandhe-ai --lib train_step_chain_embedding_tests_4388`（CPU の既存テスト不変）。
+- 参考実行（RTX 3060・sm_86・driver 595.91.07。toolkit 非搭載のため CUDA 13.0 の NVRTC と include を一時的に展開して `LD_LIBRARY_PATH`・`CUDA_INCLUDE_PATH` で渡した。コードは変えていない）: `tests/embedding_device_real_device.rs` の `#[ignore]` 7 件が全 pass（Tape と bit 一致・offset 付き view・不正 id の NaN・拒否で書かない・空形状・1 要素の感度）。facade の `cuda` モジュールの 5 件が全 pass（MSE は全構成 bit 不一致 0。CE は対照 MLP と同様に bit 不一致が出るため `BitOrComposite`、最大差 3.6e-7）。
+- **GB10 での実機検証は未実施**（#4509 の範囲。上の参考実行を「実機検証済み」と書かない。承認条件 9）。`fit_on` の E1 は閉じたまま（#4510）。
+
+### 19.7 security-auditor の再監査（承認条件 2）
+
+- **未実施**。実装セッションでは subagent を起動できなかったため、再監査は PR のレビュー段階で security-auditor が静的な突合で行う必要がある。結果は本節に追記する。
+- 確認対象: `unsafe` 数 206 の維持（新設ファイルが 0）・SAFETY コメントの前提と新しい呼び出し元の不変条件（plan・`revalidate`・`lens`／`ints`）の対応・到達カーネルの 2 本増加・backward の別名（`grad` の部分ビューと `g`・`ids` は別バッファ。`&mut` 借用）・境界検査と `i32` の上限・不正 id の NaN 契約が勾配を黙って欠かさないこと。
 
 ## 20. #4507（MultiheadAttention forward。CU-8 の移設）の実装記録
 
