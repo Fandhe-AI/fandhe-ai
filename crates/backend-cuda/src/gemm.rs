@@ -3563,8 +3563,8 @@ impl CudaGemm {
     /// `a`・`b` と `c` は別バッファでなければならない（カーネルの `__restrict__`）。実行時のポインタ比較は
     /// 入れず（`device_ptr` は multi-stream mode でストリーム待ちを伴う）、借用規則と呼び出し元の確保方式
     /// （ホスト版は新規確保、MHA はワークスペースの別スロット）で静的に保証する（監査記録 §23）。
-    /// 現在の呼び出し元はすべて base 0 を渡す。以下は従来どおり:（[`validate_batched_gemm_dims`]・出力長の検査を再実行する。
-    /// 呼び出し元の事前検査に頼らない）。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
+    /// 現在の呼び出し元はすべて base 0 を渡す。以下は従来どおり。
+    /// [`validate_batched_gemm_dims`]・出力長の検査を再実行し、呼び出し元の事前検査に頼らない。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
     /// 整列判定へそのまま渡すため、ホスト版（同じ連結バッファ先頭からの起動）と同一カーネル・同一
     /// 累積順序になる。`batch == 0 || m == 0 || n == 0` は何も起動せず `Ok`。`k == 0` は出力を全 0 に
     /// する処理を呼び出し元が持つため、本関数は [`CudaError::InvalidShape`] で拒否する。
