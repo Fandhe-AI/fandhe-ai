@@ -4473,8 +4473,9 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU と Metal〈#4513。実機 bit 比較は未検証〉がオーバーライドする。CUDA・ROCm は未実装で、
-    /// 呼び出し元は書き込み前に `Unsupported` で止まる）。
+    /// CPU・CUDA（イシュー #4502）・Metal〈#4513。実機 bit 比較は未検証〉がオーバーライドする。ROCm は未実装で、
+    /// 呼び出し元は書き込み前に `Unsupported` で止まる）。CUDA は bias あり・なしとも常に FP32 strict の経路で計算し、
+    /// ストリームへ積むだけで同期しない（同期点は呼び出し元）。
     fn conv2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
