@@ -40,7 +40,7 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::gemm_auto::read_clamped_smem_budget_bytes;
 use crate::kernels_softmax::{self, SOFTMAX_BLOCK_DIM};
-use crate::memory::{CudaArg, CudaArgMut};
+use crate::memory::{BasedArg, BasedArgMut};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
 use crate::rmsnorm::{
@@ -434,10 +434,11 @@ impl CudaSoftmax {
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
             let mut out_dev = self.allocator.alloc_zeroed_f32(x.len())?;
+            // 入力は直前の H2D で作った新規確保、出力は新規のプール確保（別バッファ。`__restrict__` の前提）。
             self.launch_row_kernel_f32_into(
                 kind,
-                (&CudaArg::Slice(&x_dev), 0),
-                (&mut CudaArgMut::View(out_dev.as_view_mut()), 0),
+                &BasedArg::whole(&x_dev),
+                &mut BasedArgMut::pooled_mut(&mut out_dev),
                 scale,
                 (rows, cols),
             )?;
@@ -455,8 +456,12 @@ impl CudaSoftmax {
     /// 呼び出し側は `CudaFunction`・起動 config を渡せず、カーネルは `kind` の enum でのみ選ぶ
     /// （承認条件 3）。起動前に [`validate_softmax_launch`] へ加え `x.len() == out.len() == rows*cols`
     /// を**等値**で再検査する（承認条件 4。呼び出し元の事前検査に頼らない）。`x` と `out` は別バッファで
-    /// なければならない（カーネルの `__restrict__`）。`(x, x_offset)`・`(out, out_offset)` の offset は
-    /// 各バッファの確保先頭からの f32 要素数で、`cols % 4 == 0` かつ offset が 4 の倍数でないとき、
+    /// なければならない（カーネルの `__restrict__`）。実行時のポインタ比較は入れない（`device_ptr` は
+    /// multi-stream mode でストリーム待ち・イベント記録を伴い「待ちなし」契約を崩すため）。別バッファは
+    /// 借用規則（`&BasedArg` と `&mut BasedArgMut` の同時借用）と呼び出し元の確保方式（新規確保・
+    /// ワークスペースの別スロット）で静的に保証され、破れる経路は unsafe の `upgrade_device_ptr` だけ
+    /// （新しい呼び出し元を足すときは別バッファであることを確かめる。監査記録 §23）。`x`・`out` の offset は
+    /// 型 [`BasedArg`]／[`BasedArgMut`] が保持する各バッファの確保先頭からの f32 要素数（自己申告しない）で、`cols % 4 == 0` かつ offset が 4 の倍数でないとき、
     /// ベクトル化ロード・ストアの整列を保証できないため staging せず
     /// [`CudaError::UnsupportedLaunchLayout`] で拒否する（承認条件 5(f)）。
     /// `rows == 0 || cols == 0` は何も起動せず `Ok`。ストリームへ積むだけで、完了保証は呼び出し元の
@@ -464,11 +469,13 @@ impl CudaSoftmax {
     pub(crate) fn launch_row_kernel_f32_into(
         &self,
         kind: RowKernel,
-        (x, x_offset): (&CudaArg<'_>, usize),
-        (out, out_offset): (&mut CudaArgMut<'_>, usize),
+        x: &BasedArg<'_>,
+        out: &mut BasedArgMut<'_>,
         scale: f32,
         (rows, cols): (usize, usize),
     ) -> Result<(), CudaError> {
+        let (x_offset, out_offset) = (x.base_offset(), out.base_offset());
+        let (x, out) = (x.arg(), out.arg_mut());
         validate_softmax_launch(rows, cols, x.len())?;
         if out.len() != x.len() {
             return Err(CudaError::InvalidSoftmaxShape {

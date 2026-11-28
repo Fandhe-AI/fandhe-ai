@@ -150,6 +150,13 @@ impl CudaLayerNorm {
     /// `has_weight == false` でも predicated load が `hidden` 要素を読みうるため）を**等値**で検査する
     /// （承認条件 4。`ops.rs` の事前検査には頼らない）。`x` と `out` は別バッファでなければならない
     /// （カーネルの `__restrict__`）。`rows == 0 || hidden == 0` は何も起動せず `Ok`。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_layer_norm_f32_into(
         &self,
         (x, w, b): (&CudaArg<'_>, &CudaArg<'_>, &CudaArg<'_>),

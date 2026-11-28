@@ -470,6 +470,13 @@ impl CudaGatherScatter {
     /// - `numel_index == 0` は呼び出し側で処理する契約で、本関数は型付きエラーで拒否する
     ///   （`input` を `out` へコピーする処理は host 経路が `input.to_vec()` で担う）。
     /// - `input` と `out` は**別バッファ**でなければならない（カーネルの `__restrict__`）。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     #[allow(clippy::too_many_arguments)] // scatter の意味論（4 バッファ・shape 2 種・dim・reduce）を 1 関数に集約する設計上の要求
     pub(crate) fn launch_scatter_f32_into(
         &self,

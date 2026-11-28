@@ -641,6 +641,124 @@ impl<'d> CudaArgMut<'d> {
     }
 }
 
+/// `base` からの相対範囲 `[rel, rel + len)` を `total` 要素の範囲内で検査し、新しい確保先頭からの
+/// offset（`base + rel`）を返す純関数（GPU 非依存でテストできる。[`BasedArg::sub`] が使う）。
+pub(crate) fn based_sub_offset(
+    base: usize,
+    total: usize,
+    rel: usize,
+    len: usize,
+) -> Result<usize, CudaError> {
+    let exceeds = || CudaError::InvalidShape {
+        detail: format!("BasedArg::sub: range {rel}+{len} exceeds len ({total}) or overflows"),
+    };
+    rel.checked_add(len)
+        .filter(|&e| e <= total)
+        .ok_or_else(exceeds)?;
+    base.checked_add(rel).ok_or_else(exceeds)
+}
+
+/// 確保の先頭からの f32 要素 offset を伴う読み取りビュー（#4563・事後監査 P2）。
+///
+/// cp.async／ベクトル化ロードの整列判定（`tiled_pipeline_offset_aligned`・
+/// `validate_row_kernel_alignment`）は「ビューが確保の先頭から何要素目か」に依存する。従来は呼び出し元が
+/// `(view, offset)` を別々に渡す自己申告だったため、ビューと offset が食い違うと整列判定が実態と
+/// ずれうる。本型はビューを切り出した位置そのものを offset として保持し、**確保そのもの**
+/// （[`Self::whole`]・[`Self::head`]）または**既存の based ビューからの切り出し**（[`Self::sub`]）からだけ
+/// 作れる。任意の [`CudaArg`] から offset を申告して作るコンストラクタは意図的に置かない。
+///
+/// 前提: 確保の先頭は 16 バイト以上に整列している（`cuMemAlloc`／`cuMemAllocAsync`／
+/// `cuMemAllocManaged` は 256 バイト境界。プールのクラスバッファも独立した確保）。したがって
+/// `base_offset % 4 == 0` なら 16 バイト整列が成り立つ（`tiled_pipeline_offset_aligned` と同じ論拠）。
+pub(crate) struct BasedArg<'a> {
+    arg: CudaArg<'a>,
+    base_offset: usize,
+}
+
+impl<'a> BasedArg<'a> {
+    /// 確保（`CudaSlice`）全体（offset 0）。
+    pub(crate) fn whole(s: &'a CudaSlice<f32>) -> Self {
+        Self {
+            arg: CudaArg::Slice(s),
+            base_offset: 0,
+        }
+    }
+
+    /// 確保の先頭 `len` 要素（offset 0）。範囲外は型付きエラー（panic しない）。
+    pub(crate) fn head(s: &'a CudaSlice<f32>, len: usize) -> Result<Self, CudaError> {
+        if len > s.len() {
+            return Err(CudaError::InvalidShape {
+                detail: format!("BasedArg::head: len ({len}) exceeds len ({})", s.len()),
+            });
+        }
+        Ok(Self {
+            arg: CudaArg::View(s.slice(0..len)),
+            base_offset: 0,
+        })
+    }
+
+    /// 本ビューの `[rel, rel + len)`。offset は `base_offset + rel`（overflow・範囲外は型付きエラー）。
+    pub(crate) fn sub(&self, rel: usize, len: usize) -> Result<BasedArg<'_>, CudaError> {
+        let base_offset = based_sub_offset(self.base_offset, self.arg.len(), rel, len)?;
+        Ok(BasedArg {
+            arg: self.arg.sub_view(rel, len)?,
+            base_offset,
+        })
+    }
+
+    /// 起動へ渡すビュー。
+    pub(crate) fn arg(&self) -> &CudaArg<'a> {
+        &self.arg
+    }
+
+    /// 確保の先頭からの f32 要素 offset。
+    pub(crate) fn base_offset(&self) -> usize {
+        self.base_offset
+    }
+}
+
+/// [`BasedArg`] の書き込み版（出力側）。前提・コンストラクタ方針は同じ。
+pub(crate) struct BasedArgMut<'a> {
+    arg: CudaArgMut<'a>,
+    base_offset: usize,
+}
+
+impl<'a> BasedArgMut<'a> {
+    /// 確保の先頭 `len` 要素（offset 0）。範囲外は型付きエラー。
+    pub(crate) fn head_mut(s: &'a mut CudaSlice<f32>, len: usize) -> Result<Self, CudaError> {
+        if len > s.len() {
+            return Err(CudaError::InvalidShape {
+                detail: format!(
+                    "BasedArgMut::head_mut: len ({len}) exceeds len ({})",
+                    s.len()
+                ),
+            });
+        }
+        Ok(Self {
+            arg: CudaArgMut::View(s.slice_mut(0..len)),
+            base_offset: 0,
+        })
+    }
+
+    /// プール確保ハンドルの論理長ビュー（offset 0。クラスバッファは独立した確保）。
+    pub(crate) fn pooled_mut(h: &'a mut crate::pool::PooledCudaHandle<f32>) -> Self {
+        Self {
+            arg: CudaArgMut::View(h.as_view_mut()),
+            base_offset: 0,
+        }
+    }
+
+    /// 起動へ渡す書き込みビュー。
+    pub(crate) fn arg_mut(&mut self) -> &mut CudaArgMut<'a> {
+        &mut self.arg
+    }
+
+    /// 確保の先頭からの f32 要素 offset。
+    pub(crate) fn base_offset(&self) -> usize {
+        self.base_offset
+    }
+}
+
 /// `MemoryOps` の CUDA 実装。`CudaDevice::new` を経由して初期化済みの
 /// ハンドルからのみ構築できる（受け入れ条件「CUDA 非搭載環境で実行時に
 /// panic せず型付きエラーが返る」を、確保・転送呼び出し前の構築段階から
@@ -2196,6 +2314,16 @@ impl PoolZeroFill for CudaMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `based_sub_offset`: offset は base + rel、範囲外・overflow は型付きエラー（#4563）。
+    #[test]
+    fn based_sub_offset_adds_and_rejects_out_of_range() {
+        assert_eq!(based_sub_offset(0, 16, 4, 8).unwrap(), 4);
+        assert_eq!(based_sub_offset(8, 16, 4, 12).unwrap(), 12);
+        assert!(based_sub_offset(0, 16, 9, 8).is_err());
+        assert!(based_sub_offset(0, 16, usize::MAX, 2).is_err());
+        assert!(based_sub_offset(usize::MAX, 16, 1, 1).is_err());
+    }
 
     /// [`ReadbackSentinel::SENTINEL`] が非ゼロであることを固定する
     /// （イシュー #1437）。`0` だと `vec![T::SENTINEL; n]` が

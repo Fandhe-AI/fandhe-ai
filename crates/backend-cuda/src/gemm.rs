@@ -47,7 +47,7 @@ use crate::kernels_tiled_pipeline;
 use crate::kernels_tiled_pipeline_128x64;
 use crate::kernels_transpose;
 use crate::kernels_wmma_opt;
-use crate::memory::{CudaArg, CudaArgMut, GuardedSlice};
+use crate::memory::{BasedArg, CudaArg, CudaArgMut, GuardedSlice};
 use crate::module_cache::load_function_cached;
 use crate::nvrtc::{CompiledDims, CudaKernelDescriptor};
 use crate::pool::CudaAllocator;
@@ -1067,6 +1067,31 @@ pub(crate) fn tiled_pipeline_alignment_ok(n: u32, k: u32) -> bool {
 /// classic へ fail-closed にフォールバックする契約）。
 pub(crate) fn tiled_pipeline_offset_aligned(a_offset: usize) -> bool {
     a_offset.is_multiple_of(4)
+}
+
+/// バッチ GEMM の A・B の確保先頭からの base offset を、tiled pipeline の cp.async（A・B とも 16 バイト）
+/// 整列要件へ照らす純関数（#4563。GPU 非依存でテストできる。`launch_tiled_f32_batched_into` が最初の
+/// 起動より前に呼ぶ）。Pipeline 対象形状（[`tiled_pipeline_alignment_ok`]）で、どちらかの base が 4 の
+/// 倍数でなければ [`CudaError::UnsupportedLaunchLayout`]。対象外形状は classic 版で整列を要さず `Ok`。
+/// カーネル選択（[`tiled_f32_kernel_kind`]）は `a_offset` しか見ず B は暗黙に先頭（offset 0）を前提と
+/// していたため、B 側の整列をここで明示的に縛る。
+pub(crate) fn check_batched_base_alignment(
+    a_base: usize,
+    b_base: usize,
+    n: u32,
+    k: u32,
+) -> Result<(), CudaError> {
+    if tiled_pipeline_alignment_ok(n, k)
+        && !(tiled_pipeline_offset_aligned(a_base) && tiled_pipeline_offset_aligned(b_base))
+    {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: format!(
+                "batched gemm: base offsets (a={a_base}, b={b_base}) must be multiples of 4 f32 \
+                 elements for the cp.async pipeline kernel (n={n}, k={k})"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// tiled pipeline カーネル固有の `k` 追加上限検証（イシュー #1033）。
@@ -3497,8 +3522,8 @@ impl CudaGemm {
             // 途中の起動失敗でも先行バッチの完了を必ず待ってから drop するため、`?` でその場から
             // 抜けず `Result` を保持する（PR #1841 Cursor Bugbot 指摘対応）。ループ本体は
             // 常駐チェーンの MultiheadAttention（#4507）と共有する `launch_tiled_f32_batched_into`。
-            let a_arg = CudaArg::Slice(&a_dev);
-            let b_arg = CudaArg::Slice(&b_dev);
+            let a_arg = BasedArg::whole(&a_dev);
+            let b_arg = BasedArg::whole(&b_dev);
             let launch_result = {
                 let mut c_arg = CudaArgMut::View(c_dev.as_view_mut());
                 self.launch_tiled_f32_batched_into(&a_arg, &b_arg, &mut c_arg, batch, (m, n, k))
@@ -3530,9 +3555,18 @@ impl CudaGemm {
     /// [`Self::run_tiled_f32_batched`] と常駐チェーンの MultiheadAttention（#4507）が共有する。
     /// 本関数に `unsafe` はない（起動は `launch_tiled_f32_resident` が担う）。
     ///
-    /// `a`・`b`・`c` は連結バッファの先頭（offset 0）から `batch*m*k`・`batch*k*n`・`batch*m*n` 要素を
-    /// 等値で持たなければならない（[`validate_batched_gemm_dims`]・出力長の検査を再実行する。
-    /// 呼び出し元の事前検査に頼らない）。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
+    /// `a`・`b` は [`BasedArg`]（確保先頭からの offset をビューと一体で保持する型。#4563。自己申告の offset を
+    /// 受けない）で、`a`・`b`・`c` は各ビューの先頭から `batch*m*k`・`batch*k*n`・`batch*m*n` 要素を
+    /// 等値で持たなければならない。Pipeline 対象形状（`tiled_pipeline_alignment_ok(n, k)`）で `a`・`b` の
+    /// base offset が 4 の倍数でないときは、起動前に [`CudaError::UnsupportedLaunchLayout`] で拒否する
+    /// （[`check_batched_base_alignment`]）。`c` は要素ごとのスカラー store のため整列を要しない。
+    /// `a`・`b` と `c` は別バッファでなければならない（カーネルの `__restrict__`）。実行時のポインタ比較は
+    /// 入れず（`device_ptr` は multi-stream mode でストリーム待ちを伴う）、借用規則と呼び出し元の確保方式
+    /// （ホスト版は新規確保、MHA はワークスペースの別スロット）で静的に保証する（監査記録 §23）。
+    /// 現在の呼び出し元はすべて base 0 を渡す。
+    ///
+    /// 以下は従来どおり。[`validate_batched_gemm_dims`]・出力長の検査を再実行し、呼び出し元の事前検査に
+    /// 頼らない。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
     /// 整列判定へそのまま渡すため、ホスト版（同じ連結バッファ先頭からの起動）と同一カーネル・同一
     /// 累積順序になる。`batch == 0 || m == 0 || n == 0` は何も起動せず `Ok`。`k == 0` は出力を全 0 に
     /// する処理を呼び出し元が持つため、本関数は [`CudaError::InvalidShape`] で拒否する。
@@ -3541,13 +3575,13 @@ impl CudaGemm {
     /// 同期してからバッファを drop すること（use-after-free の防止。ホスト版はその規律を持つ）。
     pub(crate) fn launch_tiled_f32_batched_into(
         &self,
-        a: &CudaArg<'_>,
-        b: &CudaArg<'_>,
+        a: &BasedArg<'_>,
+        b: &BasedArg<'_>,
         c: &mut CudaArgMut<'_>,
         batch: usize,
         (m, n, k): (u32, u32, u32),
     ) -> Result<(), CudaError> {
-        validate_batched_gemm_dims(batch, a.len(), b.len(), m, n, k)?;
+        validate_batched_gemm_dims(batch, a.arg().len(), b.arg().len(), m, n, k)?;
         validate_tiled_k_bound(k)?;
         if batch == 0 || m == 0 || n == 0 {
             return Ok(());
@@ -3558,6 +3592,9 @@ impl CudaGemm {
                     .to_string(),
             });
         }
+        // 起動前（最初の起動・出力書き込みより前）に A・B の確保先頭からの offset を cp.async の整列要件へ
+        // 照らす（#4563。§22.3-1 の所有者決定と同じ扱い: staging せず `UnsupportedLaunchLayout`）。
+        check_batched_base_alignment(a.base_offset(), b.base_offset(), n, k)?;
         let mk = (m as usize) * (k as usize);
         let kn = (k as usize) * (n as usize);
         let mn = (m as usize) * (n as usize);
@@ -3572,10 +3609,18 @@ impl CudaGemm {
             });
         }
         for i in 0..batch {
-            let a_view = a.sub_view(i * mk, mk)?;
-            let b_view = b.sub_view(i * kn, kn)?;
+            let a_view = a.sub(i * mk, mk)?;
+            let b_view = b.sub(i * kn, kn)?;
             let mut c_view = c.sub_view_mut(i * mn, mn)?;
-            self.launch_tiled_f32_resident(&a_view, i * mk, &b_view, &mut c_view, m, n, k)?;
+            self.launch_tiled_f32_resident(
+                a_view.arg(),
+                a_view.base_offset(),
+                b_view.arg(),
+                &mut c_view,
+                m,
+                n,
+                k,
+            )?;
         }
         Ok(())
     }
@@ -5335,6 +5380,13 @@ impl CudaGemm {
     /// 起動のみで同期しない（非同期投入契約 #1013）。完了保証は呼び出し元の
     /// 次の同期点へ委ねる。`dst` の全要素を書き切るカーネルのため、`dst` の
     /// 初期内容は読まれない（`transpose_to_pooled` の alloc_uninit 根拠参照）。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_transpose_f32_into(
         &self,
         src: &CudaArg<'_>,
@@ -8921,6 +8973,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `check_batched_base_alignment`（#4563）: base 0 は常に可、Pipeline 対象形状で a・b いずれかの
+    /// base が 4 の倍数でなければ拒否、対象外形状（n または k が 4 の倍数でない）は classic のため可。
+    #[test]
+    fn batched_base_alignment_check_rejects_only_pipeline_shapes() {
+        assert!(check_batched_base_alignment(0, 0, 256, 256).is_ok());
+        assert!(check_batched_base_alignment(4, 8, 256, 256).is_ok());
+        assert!(matches!(
+            check_batched_base_alignment(1, 0, 256, 256),
+            Err(CudaError::UnsupportedLaunchLayout { .. })
+        ));
+        assert!(matches!(
+            check_batched_base_alignment(0, 6, 256, 256),
+            Err(CudaError::UnsupportedLaunchLayout { .. })
+        ));
+        assert!(check_batched_base_alignment(1, 3, 257, 256).is_ok());
+        assert!(check_batched_base_alignment(1, 3, 256, 255).is_ok());
     }
 
     #[test]
