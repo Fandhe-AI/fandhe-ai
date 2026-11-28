@@ -157,12 +157,34 @@ pub fn activation_backward_host_model(
     v_storage: &[f32],
     factor: impl Fn(f32) -> f32,
 ) -> Result<Vec<f32>, BackendError> {
-    if g_storage.len() < plan.g_end || v_storage.len() < plan.v_end {
-        return Err(BackendError::InvalidArgument(
-            "activation_backward_host_model: storage shorter than view end".to_string(),
-        ));
+    let invalid =
+        |msg: &str| BackendError::InvalidArgument(format!("activation_backward_host_model: {msg}"));
+    // 公開フィールドの計画値は信頼せず再検証する（不正計画で添字加算が overflow し panic しないよう、
+    // `relu_mask_select_host_model` と同じく checked 演算で numel・終端を突合する）。
+    let numel = plan
+        .mask
+        .rows
+        .checked_mul(plan.mask.cols)
+        .ok_or_else(|| invalid("rows * cols overflows usize"))?;
+    if numel != plan.mask.numel {
+        return Err(invalid("plan.numel != rows * cols"));
     }
-    let numel = plan.mask.numel;
+    let g_end = plan
+        .mask
+        .g_off
+        .checked_add(numel)
+        .ok_or_else(|| invalid("g_off + numel overflows usize"))?;
+    let v_end = plan
+        .mask
+        .mask_off
+        .checked_add(numel)
+        .ok_or_else(|| invalid("mask_off + numel overflows usize"))?;
+    if g_end != plan.g_end || v_end != plan.v_end {
+        return Err(invalid("stored view end != offset + numel"));
+    }
+    if g_storage.len() < g_end || v_storage.len() < v_end {
+        return Err(invalid("storage shorter than view end"));
+    }
     let mut out = vec![0.0f32; numel];
     if plan.mask.cols == 0 {
         return Ok(out);
@@ -423,6 +445,48 @@ mod tests {
         assert_eq!(out, vec![6.0, 8.0, 10.0, 12.0]);
         // storage が view 終端より短ければ型付きエラー。
         assert!(activation_backward_host_model(&plan, &g[..5], &v, |x| x).is_err());
+    }
+
+    #[test]
+    fn backward_host_model_rejects_inconsistent_plan_without_panic() {
+        let base = ActBackwardPlan {
+            mask: ReluMaskPlan {
+                rows: 2,
+                cols: 1,
+                numel: 2,
+                g_transposed: false,
+                g_off: usize::MAX,
+                mask_off: 0,
+            },
+            g_end: 0,
+            v_end: 0,
+        };
+        // g_off + numel が overflow する不正計画は panic せず InvalidArgument。
+        let e = activation_backward_host_model(&base, &[], &[], |x| x).unwrap_err();
+        assert!(matches!(e, BackendError::InvalidArgument(_)));
+        // numel 不一致。
+        let mut p = base;
+        p.mask.g_off = 0;
+        p.mask.numel = 3;
+        assert!(matches!(
+            activation_backward_host_model(&p, &[0.0; 4], &[0.0; 4], |x| x),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // 保存終端が offset + numel と不一致。
+        let mut p = base;
+        p.mask.g_off = 0;
+        assert!(matches!(
+            activation_backward_host_model(&p, &[], &[], |x| x),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // rows * cols が overflow。
+        let mut p = base;
+        p.mask.rows = usize::MAX;
+        p.mask.cols = 2;
+        assert!(matches!(
+            activation_backward_host_model(&p, &[], &[], |x| x),
+            Err(BackendError::InvalidArgument(_))
+        ));
     }
 
     #[test]
