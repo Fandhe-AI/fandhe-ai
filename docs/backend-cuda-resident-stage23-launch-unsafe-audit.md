@@ -495,8 +495,18 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 
 ### 19.7 security-auditor の再監査（承認条件 2）
 
-- **未実施**。実装セッションでは subagent を起動できなかったため、再監査は PR のレビュー段階で security-auditor が静的な突合で行う必要がある。結果は本節に追記する。
-- 確認対象: `unsafe` 数 206 の維持（新設ファイルが 0）・SAFETY コメントの前提と新しい呼び出し元の不変条件（plan・`revalidate`・`lens`／`ints`）の対応・到達カーネルの 2 本増加・backward の別名（`grad` の部分ビューと `g`・`ids` は別バッファ。`&mut` 借用）・境界検査と `i32` の上限・不正 id の NaN 契約が勾配を黙って欠かさないこと。
+- 日付: 2026-11-28。対象コミット: `c71a3f541`（PR #4586 の head）。方法: 静的な突合（`git diff origin/main...c71a3f541`）。実機・NVRTC での確認はしていない。
+- **監査の実施者に関する限定**: 実装セッションとは別のコンテキストで、レビュー指摘（Codex P1）への対応として fix エージェントが security-auditor の観点で実施した。この環境にも監査用 subagent を起動する手段がなく、専用の security-auditor エージェントによる実施ではない。所有者が専用 security-auditor による再実施を求める場合は、本節の確認項目をそのまま引き継げる。
+- 判定: マージ可（P0・P1 なし、P2 1 件）。承認条件（§19.5: (ii-a) の専用カーネル 2 本・新しい `unsafe` 0・可視性不変）を満たす。
+- `unsafe`: 差分の追加行に `unsafe` を含むコード行はなく（コメントと doc のみ）、新設の `kernels_embedding.rs`・`elementwise/embedding.rs` は 0。crate 全体 206 → 206。
+- 起動形: `launch_three_buffer_resident` は private のまま。呼び出し元は `cross_entropy`・`embedding`・`softmax_vjp` で、到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32` の 2 本増（承認済み）。SAFETY コメントの前提は、plan（非公開フィールド・起動前に `revalidate`）から作る `lens`・`ints` と対応している（forward は `lens = [m, V*D, m*D]`、backward は `[m, m*D, V*D]`）。
+- 境界検査（REQ-8）: カーネルは `idx >= m*D`（forward）・`idx >= V*D`（backward）で戻り、`i < m`・`t < V`（整数比較。`(float)V` と比べない）の手動チェックと `long long` の添字を維持している。host は `checked_mul`・`checked_add`、`m`・`m*D`・`V*D` が `i32::MAX` 以下であること、grad の範囲 `offset + V*D <= grad_numel`、`padding_idx < V` を起動・書き込みより前に検査する。積が `i32::MAX` 以下に制限されるため、`grid_dim` の `as u32` で切り詰めは起きない。
+- 別名: backward の `grad` は `&mut DeviceBuffer` の部分ビューで、`g`・`ids` は共有借用のため、同一バッファとの重なりは借用規則で排除される。forward の `out` も同様。
+- 不正 id の NaN 契約: forward は該当行を NaN、backward は ids に不正値が 1 つでもあれば範囲全体（`padding_idx` の行を含む）を NaN にする。勾配が黙って欠ける経路はない（A08）。承認済みの CPU 契約との差。
+- 数値: backward は f64 アキュムレータへ j 昇順に `__dadd_rn`、最後に `__double2float_rn` を 1 回。`atomicAdd`・`float4`・`cp.async`・`#include`・`__trap`・`fmaf` は使わない（ソース棚卸しテストで固定）。
+- OWASP: 本番経路に `unwrap`・`expect`・panic はない。入力検証は型付きエラー。依存・公開面・可視性の変更はない。
+- P2-1: 空形状で `m > 0 && D == 0` のとき ids を検査できない（書く要素がない）。§19.6 に差として記録済みで、対処不要。
+- 未検証: GB10 の実機検証は #4509 の範囲。RTX 3060 の参考実行は §19.6 のとおりで、本節の静的監査はそれを代替しない。
 
 ## 20. #4507（MultiheadAttention forward。CU-8 の移設）の実装記録
 
