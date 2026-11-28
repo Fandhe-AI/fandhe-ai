@@ -31,6 +31,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - schedule は頻度を必要最小限にする。日次: `guardrail-regression-schedule.yml`・`clippy-nocache-schedule.yml`・`update-external.yml`、月次: `verification-gate-bench.yml`（週次では 180 分の timeout に到達し続けたため月次化）。閾値判定を持たない重い計測を高頻度で回さない
 - draft PR: `ai-review.yml` は reusable workflow 呼び出しのため `if:` でスキップしない（上記）。draft の扱いを変える場合は reusable workflow 側（Fandhe-AI/actions）で対応する
 - `merge_group` は使っていない（merge queue 未使用）。導入する場合は必須チェックの報告タイミングを確認してから
+- `main-red-notify.yml`: `workflow_run`（`CI` の `completed`・`branches: [main]`。ジョブの `if` で main への push の run に限る）。`concurrency` を付けない（上の `concurrency` の方針の例外。理由と権限・fork PR 対策との関係は `ci.md`「main-red-notify.yml」節）
 
 ## 新規ジョブ・ワークフロー追加のチェックリスト
 
@@ -45,6 +46,8 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - [ ] キャッシュを追加・変更する PR では、下記「キャッシュ方針」の効果測定・main 限定保存・キー設計・サイズ見積もりを確認したことを PR 本文に書く
 - [ ] lefthook と同じ検査を CI にもフックにも置かない（フックに置くのは 1 秒未満のものだけ。`git-hooks.md`）
 - [ ] 追加後に `actionlint` と `bash scripts/check-workflow-runner-policy.sh check` を通す
+
+例外: `main-red-notify.yml` は「既存ワークフローへのジョブ追加を優先する」「`ci-complete` の `needs` と完遂判定へ追加」「検査ロジックは `scripts/`」「checkout・キャッシュ」の対象外（`workflow_run` で別 workflow として動く通知で、検査でも必須チェックでもなく、checkout もしない。`ci.md`「main-red-notify.yml」節）。`runs-on: ubuntu-latest`・`timeout-minutes`・最小の `permissions`・actionlint と runner-policy の検査は他と同じく満たす
 
 ## キャッシュ方針
 
@@ -125,5 +128,6 @@ gh run view <run-id> --json jobs -q '.jobs[]|{name,s:((.completedAt|fromdate)-(.
 | `update-external.yml` | 日次 | 約 1.7 分 |
 | `verification-gate-bench.yml` | 月次（旧 週次） | 約 180 分（直近 10 回中 8 回が timeout で cancelled） |
 | `release.yml` / `release-all.yml` | 手動 | verify 約 1〜2 分（publish 時は承認待ちを含み最大 4 時間） |
+| `main-red-notify.yml` | `CI` の完了（main への push の run） | 2026-11-28 追加（棚卸しの後）。マージ後の最初の run で計測する |
 
 直近 40 件の main コミットのうち 39 件が docs 系の変更（多くは Markdown）だったため、Markdown のみの push は CI を起動せず、PR は固有ジョブの cargo 系ステップを省く。

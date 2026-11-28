@@ -36,7 +36,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 - `permissions` はワークフロー既定を `contents: read` の最小とし、必要なジョブのみ個別に昇格する
 - サードパーティ actions は**コミット SHA に固定**する（タグ参照禁止。`actions/checkout@<sha>` 等）
 - checkout 後に GITHUB_TOKEN を使わないジョブは `persist-credentials: false` を指定する。ホステッドランナーはジョブごとに使い捨ての VM だが、codex 専用 runner（唯一の self-hosted 例外）は永続環境のため、認証情報を workspace に残さない多層防御として維持する
-- **fork PR 対策（新規。public 化に伴い fork PR が現実化するため明文化）**: fork PR へ secrets を露出するトリガー（`pull_request_target`・secrets を渡す `workflow_run` 等）を新規に追加しない。codex 専用 runner（永続環境）に対する fork PR 実行拒否等の多層防御を弱体化しない
+- **fork PR 対策（新規。public 化に伴い fork PR が現実化するため明文化）**: fork PR へ secrets を露出するトリガー（`pull_request_target`・secrets を渡す `workflow_run` 等）を新規に追加しない。codex 専用 runner（永続環境）に対する fork PR 実行拒否等の多層防御を弱体化しない（`main-red-notify.yml` の `workflow_run` は secrets を使わず PR のコードを動かさないため当たらない。条件は「main-red-notify.yml」節）
 - `concurrency` で同一 ref の重複実行を直列化・キャンセルする
 - **グローバル状態を汚す処理を workflow に書かない**。ツール導入は「未導入の場合のみ導入する」冪等セルフヒール（Ensure rustup / Ensure component パターン）とする。ホステッドランナーへの実体移行後（Phase 2）は使い捨て VM のため常に新規導入側へ倒れるが、導入ステップ（バージョン固定・検証）は弱体化しない
 - branch protection の required status check は**設計上**集約ジョブ（`ci-complete`）を核とし、needs の result を明示検査して fail-closed で判定する。`rust-ci`（reusable workflow 呼び出し）の result は共通側の全ジョブ（fmt / clippy / test / deny / rust-base-ci-complete）を集約した結果になるため、`ci-complete` の needs に含めれば共通側の失敗も fail-closed に伝播する
@@ -66,6 +66,16 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 ## update-external.yml
 
 - `.github/workflows/update-external.yml` は Fandhe-AI/rust-ai-library-v1 の同名ワークフローをほぼ変更せず流用する（docs/spec サブモジュール・.claude/skills の自動追従）。改変時は upstream と差分が出た理由をコメントに残す
+
+## main-red-notify.yml
+
+- `.github/workflows/main-red-notify.yml` は、`ci.yml`（name: `CI`）の main への push の run が success 以外で終わったら Issue で知らせ、success に戻ったら close する。Fandhe-AI/actions の `main-red-issue` action を `@latest` で呼ぶ wrapper で、判定・Issue の管理（ラベル `main-red:<workflow_id>`）・前提条件は上流の `main-red-issue/README.md` を正とする
+- **新規 workflow を作らない（`github-actions.md` のチェックリスト）の例外**: `workflow_run` は監視する workflow の完了で別の workflow として起動する仕組みのため、`ci.yml` へのジョブ追加では作れない。`ci.yml` のジョブではないため `ci-complete` の `needs` に入れず、ruleset の required status checks にも登録しない（`workflow_run` の check-run は既定ブランチの commit に付き、PR の HEAD には出ない。品質ゲートではなく通知）
+- **権限**: トップレベルは `permissions: {}` とし、ジョブにだけ `actions: read`・`contents: read`・`issues: write` を付ける（Issue の起票・close とラベルの作成に `issues: write`、監視する workflow の run の一覧に `actions: read`、ブランチの ref の確認に `contents: read`。`github.token` だけを使い PAT は使わない）。`guardrail-regression-schedule.yml` などの `report` ジョブと同じく、Issue の操作に限って昇格する
+- **fork PR 対策（上の「ワークフロー設計」節）との関係**: `workflow_run` は `pull_request_target` と同じく既定ブランチの定義と権限で動くトリガーだが、この workflow は checkout も artifact の取得もせず（PR のコードを動かさない）、`secrets.*` を参照せず、`github.token`（ジョブ単位の上記 3 権限）だけを使い、ジョブの `if` で同じリポジトリの main への push の run に限る（fork PR の run は event が `pull_request` のため起動しない）。「secrets を渡す `workflow_run`」には当たらない。この条件（checkout しない・secrets を使わない・`if` で絞る）を崩さない
+- `concurrency` は付けない（同じ group の待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）。`runs-on: ubuntu-latest`・`timeout-minutes: 5`
+- 監視する workflow の ID（`327853482`）は、ジョブの `if` と `workflow-id` の両方に固定値で書く（`workflows:` は名前で購読するため）。`ci.yml` の作り直しで ID が変わったら両方を書き換え、`ci.yml` の `name:` を変えたら `workflows:` と `workflow-name` も合わせる。ID は `gh api repos/Fandhe-AI/fandhe-ai/actions/workflows/ci.yml --jq '.id, .name, .path'` で読む
+- 前提: `ci.yml` の `on.push` は `branches` で絞り、`tags` / `tags-ignore` を付けない（タグの push の run を見分けられないため）。`ci.yml` の push は `paths` で Markdown のみの変更を起動しないため、その push では CI の run ができず、直前の run の結果が最新として残る
 
 ## 秘密情報
 
