@@ -368,3 +368,61 @@ Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatt
 - Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
 - 検証済み: Linux の単体テスト・証跡テスト・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin`）
 - **未検証**: Metal 実機での MSL のコンパイルと実行、bit 一致の実測（#4520 で実施）。**security-auditor の再監査（条件 7）は、本ブランチの作成時点では未実施**。観点は (a) 全範囲の検査が最初の確保・encode より前か、(b) `resources` の漏れ（特に `MetalIndexBuffer`）、(c) SAFETY 文言と MT-6 の引用、(d) 新カーネルの `ulong` 添字と view 終端の検査、(e) 窓範囲の取りこぼしがないか、(f) `unsafe` の数が不変か
+
+## 16. #4516（LayerNorm forward・backward）の実装結果
+
+対象は `MetalBackendOps::layer_norm_forward_device_tracked`・`layer_norm_backward_device_tracked`（親 #4488）。使った行は **MT-3（`encoder_args::set_buffer_arg_at` の新設。+1）・MT-8（forward）・MT-9（dx）・MT-10（dγ・dβ）**と、Transposed の g の転置に流用した **MT-4（im2col。流用先の追加）**。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）・§15（#4515）の次を使った。#4517・#4518 が並行で §16 を取った場合は、マージ順で振り直す。
+
+### 16.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-3 | `encoder_args.rs` に `BufferArg`（検査前）・`CheckedBufferArg`（検査済み。フィールド非公開）・`check_buffer_args`・`set_buffer_arg_at` を新設。`unsafe` は `set_buffer_arg_at` 内の 1 ブロック。検査（O1・O2・O3'・O6・O7）は cfg なしの純関数 `buffer_arg_model::check_buffer_args`（Linux 単体テストあり）。`set_buffer_arg_at` は `&CheckedBufferArg` だけを受け、生の `&MtlBuffer`＋byte offset を受ける版は作っていない（§12 条件 1）。モジュール doc を `ctx.encode` の `resources` による retain を含む記述へ更新（§4.3 の補足） | `encoder_args.rs` 2 → 3（+1） |
+| MT-8 | `layer_norm.rs::encode_layer_norm_dispatch` のバッファ結線 4 本のインライン `unsafe` を削除し、`CheckedBufferArg` を受けて `set_buffer_arg_at` を呼ぶ形へ置換（区分 (iii)＝置換。§12 条件 2）。ホスト経路 `run_layer_norm_f32` は offset 0 の検査済み引数を渡す（挙動不変）。encode-only の `encode_layer_norm_resident_tracked` を追加（`ctx.encode`・`resources`・`token`）。スカラーの `setBytes` ブロックはインラインのまま（§4.4 の (a)。SAFETY 文言は接頭辞を直しただけで内容は据え置き） | `layer_norm.rs` 2 → 1（−1） |
+| MT-9 | `norm_backward.rs::run_layer_norm_backward_f32` の dx 用クロージャを `encode_layer_norm_bwd_dx_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。スカラーの `setBytes` ブロックは切り出した関数へ移動（数は不変）。mean／rstd は `ulong`（`elem_size = 8`・`numel = rows`）で結線（O3'） | `norm_backward.rs` 8 → 6（−2。MT-9・MT-10 の合計） |
+| MT-10 | 同 dγ・dβ 用クロージャを `encode_layer_norm_bwd_dwdb_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。書き込み先 `dw`・`db` は `grad` の offset（O6 の重なり検査が効く）。encode-only の `encode_layer_norm_backward_resident_tracked`（dx → dwdb の 2 起動。2 起動ぶんの MT-3 検査を最初の encode より前に済ませる）を追加 | 上記に含む |
+| MT-4（流用） | Transposed の g（直後が Linear の常用構成）を、`MetalIm2col::encode_im2col_resident_tracked` で行優先の作業バッファへ純コピー（格納 `[hidden, rows]` を image `[1,1,hidden,rows]`・kernel `(1, rows)` とみなす）。**既存ブロックの流用先の追加で `unsafe` 数は不変**。MT-4 の行は Conv 向けに書かれているため、LayerNorm への流用は所有者・security-auditor の確認事項として挙げる（16.5） | 0 |
+| 結線 | `ops.rs` の `layer_norm_{forward,backward}_device_impl` とトレイトのオーバーライド 2 つ。`_into_tracked` は既定の `Unsupported` のまま（Metal は確保版へ落ちる） | `ops.rs` 0 → 0（0） |
+| 新規 | `buffer_arg_model.rs`・`layer_norm_device_model.rs`（`objc2` 非依存の純関数。検査・計画・転置写像のホスト参照） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（コメント行を除く。`cat src/*.rs | grep -v '^\s*//' | grep -c 'unsafe {\|unsafe fn\|unsafe impl\|unsafe extern'`）は **186 → 184**（純増 −2。§12 条件 2 の「純増 0 以下」を満たす）。触らなかったもの: `run_rmsnorm_backward_f32` のクロージャと共有ヘルパー `encode_reduce_dispatch`（変えるには再承認が要る）、`gather_scatter.rs`（MT-13 は #4517）。
+
+既存 MSL（`layer_norm.metal`・`norm_backward.metal`）は変えていない（条件 6）。新設シェーダーはない（条件 5 に該当なし）。引数宣言は `tests/layer_norm_device_source_evidence.rs` で固定した。
+
+### 16.2 §4.3 の条件
+
+- **L1**: forward の `resources` は x・w・b（ダミーを含む）・out の 4 本。backward の dx 起動は x・w・dy（g の元バッファ、または転置後の作業バッファ）・dx・mean・rstd、dwdb 起動は x・dy・mean・rstd・dw・db の各バッファ。**mean／rstd は 2 起動にまたがるので両方に入れた**（MT-9 の条件）。作業バッファ（転置）は im2col の `resources`（入力と出力）に入る
+- **L2**: バッファ結線の `unsafe` は `set_buffer_arg_at` の 1 か所へ集約した。その SAFETY に「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」（L1）と O1・O2・O3'・O6 を引用した。`encode_layer_norm_dispatch`・`encode_layer_norm_bwd_*_dispatch` からはバッファ結線の SAFETY ブロックが消え（MT-3 呼び出しへ置換）、残る `setBytes` の SAFETY は文言の接頭辞（「FFI 境界 2/2」→「FFI 境界（`setBytes_length_atIndex`）」）だけを直した（内容は据え置き）
+- **L3**: すべての encode へ `token` を渡す
+- **L4**: 出力 dx は呼び出し元へ escape するので `static_metal_memory().alloc_zeroed`。プールのスクラッチ（ダミー・mean／rstd・転置の作業バッファ・未使用の dw／db）は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる
+- **検査の位置**: 計画（`layer_norm_device_model`）は device／ハンドル型の後・最初の確保より前に、rank・eps・重みの shape・要素数 overflow・layout・g の論理形・`weight.is_some() == dw_offset.is_some()`・grad の範囲（`checked_add`・範囲外・dw と db の重なり）・Metal 上限（`rows`／`hidden`／`numel <= i32::MAX`・`hidden <= 2^24`。超過は書き込み前に `Unsupported`）・view の範囲（`offset + numel <= 論理長`）を検査する。MT-3 の検査は、forward は `encode_layer_norm_resident_tracked` の中で最初の encode より前に行い、backward は `MetalNormBackward::precheck_layer_norm_backward_resident`（2 起動ぶんの検査だけを実行する入口）を `ops.rs` が **Transposed の転置 encode より前**に呼ぶ（転置も encode のため。検査後に転置 → dx → dwdb の順に積む）。順序とエラー型は CPU 部品に揃えた（device 検査だけは buffer 長を得るため先頭で行う）
+
+### 16.3 MT-3 の不変条件 O1〜O7 の実装箇所
+
+| 条件 | 実装 |
+|---|---|
+| O1 | `buffer_arg_model::check_buffer_args` の `checked_mul`（`buf_len*4`・`offset*elem_size`・`(offset+numel)*elem_size`）と `checked_add`。単体テスト `rejects_overflow_in_every_multiplication` |
+| O2 | 同関数の `end <= buf_len_f32 * 4`。基準は `MetalBuffer::len()` の論理長（`MTLBuffer.length` は使わない）。`numel == 0` でも `offset` 自体が範囲内であることを要求 |
+| O3' | `elem_size` は 4 か 8 のみ（他は `BadElemSize`）。byte offset は `offset_elems * elem_size` なので要素サイズの倍数。mean／rstd は `elem_size = 8` |
+| O4 | 既存カーネルは view 終端を受け取らないので、ホストの O2 検査が唯一の防御。`layer_norm_device_model`・MT-3 の両方で検査し、実機テストの拒否系で grad 不変を確かめる |
+| O5 | LayerNorm の引数はすべて `device`。`constant` には使わない（`check_buffer_args` の doc に明記） |
+| O6 | 同一 `MTLBuffer`（`buf_id` はポインタ同一性）上で、書き込み範囲が他の範囲と重なれば `Overlap`。byte 範囲で判定（要素サイズ混在も可）。dγ・dβ が同じ `grad` にある場合を含む |
+| O7 | すべて `Result`。`debug_assert` に依存しない。`CheckedBufferArg` は `check_buffer_args` でしか構築できず、`set_buffer_arg_at` は検査済み型だけを受ける（`tests/layer_norm_device_source_evidence.rs` が構築箇所 1 か所を固定） |
+
+### 16.4 設計上の判断（確認事項を含む）
+
+- **dwdb カーネルは dw・db を無条件に両方書く**（`norm_backward.metal` の dwdb）。`weight` なし・`bias` なし（`dw_offset`／`db_offset` が `None`）の側は `hidden` 要素の scratch へ向け、`grad` には絶対に結線しない。両方 `None` なら dwdb を起動しない
+- **`rows == 0`（`hidden > 0`）**: dx は積まず、dwdb だけを `rows = 0` で起動する（ループ 0 回で各列が `+0.0` を書く。CPU・CUDA 部品の「0 行の勾配は +0.0 で上書き」と同じ）。読まれない x／dy／mean／rstd は 1 要素のダミーを `numel = 0` として結線する。**実機で未確認**（#4520）
+- **Transposed の g は offset 0・バッファ全体のときだけ受ける**（`encode_im2col_resident_tracked` が `input.len() == in_numel` を要求するため）。それ以外は書き込み前に `InvalidArgument`。チェーンの `g_view`（offset 0・全体 shape）は常にこれを満たす。この制限は計画のテストで固定した
+- **ダミー・scratch の確保は待たない**: `alloc_zeroed_pooled` の再利用時ゼロクリアはホスト書き込みのみで `synchronize` を呼ばない（`pool.rs::alloc_inner` の #1099 の注記。フリーリスト上のバッファは GPU 未参照が構造的に保証される）。よって forward の w／b ダミー・backward の w／`rows == 0` ダミー・scratch は部品の「待たない」契約を破らない
+- **Metal 上限の扱い**: Tape 経路は `hidden > 2^24` 等をホストへフォールバックするが、常駐経路にフォールバックはないので `Unsupported` を書き込み前に返す
+- **転置の写像**: `layer_norm_device_model::transpose_via_im2col_model`（im2col の逐語モデル）が CPU 部品の転置ループと bit 一致することを、非正方・rows 1・hidden 1・hidden > 32 と NaN／inf の構成で単体テストした。im2col は演算を含まない純コピーなので bit は保存される
+
+### 16.5 申し送り・検証状況
+
+- **所有者・security-auditor への確認事項**: (1) MT-4 の LayerNorm への流用（Transposed の g の転置。16.1）が §12 の範囲内か。(2) `rows == 0` の dwdb 起動（16.4）。範囲外と判断された場合は、書き込み前に型付きで拒否する形（PR #4548 の前例）へ変える
+- bit 一致の静的な根拠: forward・dx・dγ・dβ とも Tape 経路（`MetalBackendOps::layer_norm`／`layer_norm_backward`）と**同じカーネル・同じスカラー・同じ入力値**で動く。違いはバッファの offset 結線とダミーの由来だけで、ダミーはどちらもゼロ確保。行ごとの処理は threadgroup 内で完結するので `grid_size` の差は値に影響しない。Transposed の dy は純コピーで値が同じ。**実機で bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- 検証済み: Linux の単体テスト（`buffer_arg_model`・`layer_norm_device_model`）・証跡テスト・clippy（`--workspace --all-targets --all-features -D warnings`）、`aarch64-apple-darwin` へのクロス型検査（`scripts/check-cross.sh metal-tests`・`cargo clippy -p fandhe-ai --lib --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/layer_norm_device_real_device.rs`・facade の `train_step_chain_layer_norm_tests_4387::metal`）、bit 一致の実測（#4520 で実施）
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全範囲の検査（計画と MT-3）が最初の確保・encode より前か、(b) `resources` の漏れ（特に mean／rstd と転置の作業バッファ）、(c) SAFETY 文言と MT-3・MT-8〜MT-10 の引用、(d) `CheckedBufferArg` の構築が `check_buffer_args` に限られること、(e) dwdb の未使用出力が `grad` に結線されないこと、(f) `unsafe` の数が純増 0 以下であること（186 → 184）、(g) MT-4 流用の可否
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外

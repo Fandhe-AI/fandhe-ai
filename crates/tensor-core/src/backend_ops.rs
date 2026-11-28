@@ -4932,8 +4932,9 @@ pub trait BackendOps {
     ///
     /// # 既定実装
     /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU と CUDA（#4505。
-    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）が実装する。
-    /// Metal・ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）と
+    /// Metal（#4516。確保版のみ・`_into` は既定のまま。`docs/backend-metal-resident-stage23-unsafe-audit.md` §16）が
+    /// 実装する。ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
     fn layer_norm_forward_device_tracked(
         &self,
         _src: DeviceBufferView<'_>,
