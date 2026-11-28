@@ -722,3 +722,85 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 - 新しい拒否（バッチ GEMM の base 整列・`prepare_scale` の上限・`k_g == 0`）はいずれも最初の起動・出力確保の前にあり、`checked_mul`／`checked_add` を使って panic しない
 - `BasedArg` に、任意の `CudaArg` と offset から作るコンストラクタはない
 - tolerance・閾値・baseline に差分はない
+
+## 24. #4503（Conv2d backward。CU-1・CU-2。dW・db・dX）の実装記録
+
+承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。CU-2（col2im）は §4 の予定どおり本 PR で `launch_col2im_kernel` へ移した。並列でマージされた #4571（#4563）が先に §23 を使ったため、本節はマージ時に §23 から §24 へ振り直した。
+
+### 24.1 `unsafe` の前後の数と、変更したブロック
+
+数え方は §18.1 と同じ（`git grep -hE 'unsafe[[:space:]]*(\{|fn|impl|extern)' -- crates/backend-cuda` からコメント行を除く。`origin/main` `7f54c1b2c` 基準）。
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体 | 206 | 206 |
+| `im2col.rs` | 2 | 2 |
+| `ops.rs` | 0 | 0 |
+| `gemm.rs` | 28 | 28（safe の `stream()` アクセサを 1 つ足しただけ。旧記載の「29」は誤りで、`origin/main` と HEAD をコメント行除外で数えた実測は 28） |
+| `reduce.rs` | 12 | 12（変更なし） |
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 | CU の行 |
+|----------|----------|--------------|--------|---------|
+| im2col | `CudaIm2col::launch_im2col_kernel`（#4502 で移設済み。不変） | `im2col_f32` のみ | private | CU-1 |
+| col2im | `CudaIm2col::launch_col2im_kernel`（旧 `run_col2im_f32` の本体から移設。ホスト経路 `run_col2im_f32` も本関数を呼ぶ） | `col2im_f32` のみ | private | CU-2 |
+
+- `launch_col2im_kernel` は `CudaFunction`・起動 config を引数で受けない（承認条件 3）。起動の直前に `d_col.len() == numel_col`・`out.len() == numel_out`・`numel_i == numel_out`（`i32` 検査は `as u32` より前）を等値で再検査する。
+- 常駐入口 `launch_col2im_f32_into`（`pub(crate)`）は `validate_im2col_launch(input_shape, col_shape, params)` で再検査する（rank 4・`groups | cin`・`cin_g >= 1`〈CU-2 の監査条件〉・`k_g`・`N`・`P`）。ホスト経路 `run_col2im_f32` も同じ関数を通す（従来の `debug_assert` だけに頼る経路をなくした）。
+- dW・db・dX の新しい起動は、既存の一般化済みヘルパー（§5 の再利用。`unsafe` は増えない）だけを使う: `launch_im2col_f32_into`（CU-1）、`launch_transpose_f32_into`（N-4 の確定・新設なし）、`launch_tiled_f32_resident`、`launch_sum_axis_generic_into`（N-7 の確定・新設なし）、`copy_from_dtod`・`zero_fill`。`launch_gemm_dw_device`／`launch_gemm_dinput_device` は、非整列 offset を黙って staging するため使わない（§16.3）。
+
+### 24.2 N-4・N-7 の結論: 新設なし
+
+| 候補 | 結論 |
+|------|------|
+| N-4（col・`g`・重みの転置） | 既存の `launch_transpose_f32_into`（丸めのない純コピー）で足りる。dW は col の `(n, g)` スライス `[K_g, P]` を `[P, K_g]` へ、db は `g` の n 番目 `[Cout, P]` を `[P, Cout]` へ（`permute([0,2,3,1])` と同じ配置）、dX は `W_g [Cout_g, K_g]` を `[K_g, Cout_g]` へ |
+| N-7（f64 縮約） | 既存の `launch_sum_axis_generic_into`（`double acc = 0.0` から軸を昇順に逐次加算し 1 回だけ f32 へ丸める）で足りる。ホストの `reduce_axes_to_target_f64`・`bias_grad_rows_f64` と同じ順序。軸長 1（`N == 1`・`N·P == 1`）はホストが和を取らず `-0.0` を保つので、`copy_from_dtod` にする。db は 2 段に分けず 1 回（`axis_len = N·P`）で縮約する（丸めが 2 回にならない）。dW は `outer = 1`・`axis_len = N`・`inner = numel(W)` |
+
+### 24.3 起動列（Tape の `Op::Conv2d` VJP との対応）
+
+| 部品 | 起動列 |
+|------|--------|
+| dW | im2col（CU-1）→ `(n, g)` ごとに col スライスを転置 → `launch_tiled_f32_resident`（`m = Cout_g`・`n = K_g`・`k = P`。A は `g` の view で `a_offset` は裏のバッファ上の実際の offset）→ N 軸の縮約を `grad[dw_off..]` へ上書き |
+| db（`db_offset` が `Some`） | `g` の n 番目を `rows [N·P, Cout]` へ転置 → 1 回の縮約を `grad[db_off..]` へ上書き |
+| dX | 全 group の `W_g` を転置 → `(n, g)` ごとに `launch_tiled_f32_resident`（`m = K_g`・`n = P`・`k = Cout_g`。B は `g` の view）→ col2im（CU-2）。d_col はワークスペースの `col` スロットを再利用する（dX では im2col を使わない） |
+
+- 検査（形状の連鎖・`i32` 上限・grad の範囲と重なり・世代・poison・ハンドル型・実長・view の範囲・転置の grid.y 上限・`k` 上限・転置カーネルの有無・stream の同一性・Graph capture・`g` の整列）は、すべて最初の起動より前に済ませる。`Err` のとき `grad`・出力は書かれない（driver の失敗を除く）。
+- `ops.rs` は CPU 部品 `conv2d_backward_*_device_core` と同じ検査の連鎖・同じエラー型にした（grad の範囲は `InvalidArgument`、`i32` 上限は `Unsupported`、形状は `ShapeMismatch`）。ホスト（CPU）へ黙って落とさない。
+
+### 24.4 `g` の整列（staging は採らない。所有者決定 2026-11-28 に合わせる）
+
+`check_conv_backward_g_alignment`（driver 非接触の純関数）が、ホストが Pipeline を選ぶ形状で `g` の view の offset が 4 要素境界でない構成を、起動前に `UnsupportedLaunchLayout`（`BackendError::Unsupported`）で拒否する。dW は `P % 4 == 0 && K_g % 4 == 0`、dX は `P % 4 == 0 && Cout_g % 4 == 0`。Classic のままの形状は offset に依らずホストと一致するので通す。常駐学習チェーン（`conv_train.rs`）は `g` を常に offset 0 の view で渡すため、チェーンからは当たらない。チェーンでこの拒否に当たる構成が出たら、実装を止めて所有者へ戻す。
+
+### 24.5 ワークスペース（承認条件 5(g)）
+
+#4502 の `ConvDeviceWorkspace`（`CudaIm2col::conv_ws`）を広げた（同じ `Mutex` と `FencedRetire`）。追加は `dw_full`（`N·numel(W)`）と `rows`（`N·P·Cout`。db のときだけ）。`col`・`col_t`・`w_t` は forward と共有する。
+
+- grow は最初の起動より前にすべて済ませ、確保が途中で失敗しても `finish_retire` を呼ぶ。起動を積み終えるまで `Mutex` を持つ。旧領域の解放は fence の完了後（または `synchronize` の成功後）に限る。
+- 転送予算: H2D 0・D2H 0・待ち 0（`alloc_zeros` の device 確保だけ）。CUDA Graph capture 中は拒否する（forward と同じ。`CaptureExclusionRejected` → `Unsupported`）。
+- 5(f): 転置・縮約・col2im のカーネルに `float4`・`cp.async` はない。tiled の GEMM だけが整列を要し、それは 23.4 で扱う。
+
+### 24.6 空の形状
+
+- dW・db: `N == 0` は dW・db の範囲を `zero_fill`（memset。H2D ではない）で `+0.0` にする（CPU 部品・Tape・LayerNorm backward の `rows == 0` と同じ契約。Metal #4514 は `Unsupported` にしたが、CUDA は CPU の契約に合わせた）。`Cout == 0` は書く範囲がない。いずれも世代・poison を検査してから返す。
+- dX: 入力の要素数が 0、または `N == 0`・`Cout == 0` のときは、`alloc_zeroed` を返すだけで起動しない（`+0.0`。Tape の col2im(0) と bit 一致）。
+- `cin_g == 0` は `validate_im2col_launch` で拒否する。
+
+### 24.7 REQ-8・検証と未検証
+
+- カーネルソース（`kernels_im2col.rs`・`kernels_transpose.rs`・`kernels_reduce.rs`）は変更していない。手動の境界検査はそのまま。
+- GPU なしの単体テスト（CI で実行）: `check_conv_backward_g_alignment`、`derive_backward_dims`、col2im の形状再検査、`ops::tests::conv2d_backward_*`（デバイス・形状・grad の範囲・整列・poison・世代）、`conv_backward_check_sizes`。
+- 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
+  - `backend-cuda/tests/conv2d_backward_device_real_device.rs`（dW・db・dX を同一デバイスの Tape 合成と `to_bits()` 完全一致で比較。Pipeline・Classic、N = 1・3、groups・depthwise・1x1・stride > kernel・padding・dilation、特殊値〈±0・NaN・Inf・相殺列〉、db あり・なし、db が dW の前の配置、`g` の非整列拒否、ワークスペースの再利用、`N = 0`）の 3 件が通った。
+  - facade の学習の同一デバイス比較 `cuda_conv_chain_training_matches_tape_bitwise`・`cuda_conv_flatten_linear_matches_tape_bit_exact`・`cuda_conv_pool_flatten_linear_matches_tape_bit_exact`・`cuda_conv_pool_chain_matches_tape_bit_exact`（いずれも `Cmp::BitExact`。判定は緩めていない）が通った。
+  - **これはローカルでの参考実行であり、実機検証済みではない**（承認条件 9。#4509 まで未達）。GB10 は未実測で、正式な記録は #4509。tolerance・閾値・baseline は変更していない（承認条件 8）。
+- 未検証・範囲外: GB10 の実測、bit 不一致が出た場合の判定方式の所有者判断（#4509）、`fit_on` の CUDA 解放（#4510）、Graph capture 中の Conv2d 常駐部品、dW を N 軸で融合する性能改善、`residual_add_device_tracked` の CUDA 実装（§12 で範囲外・未起票）。
+- 再監査（承認条件 2）: 実施済み（2026-11-28）。結果は §24.8。
+
+### 24.8 security-auditor の再監査（承認条件 2）
+
+- **状態: 実施済み（2026-11-28）**。対象は head `bba11abd71a9598fc3201fdb54fd6f9431d5fa09`（base `origin/main` `7f54c1b2c`）。静的な突合だけで、実機・NVRTC・ビルドは実行していない。
+- **判定: マージ可（P0・P1 なし）**。条件 7 の一覧を PR 本文へ転記することを条件とした（転記済み）。
+- `unsafe` の数（backend-cuda crate 全体 src＋tests、コメント除外）: 206 → 206。`im2col.rs` 2 → 2、`ops.rs` 0 → 0、`gemm.rs` 28 → 28、`reduce.rs` 12 → 12。変更は `run_col2im_f32` の `unsafe` ブロック 1 つを `launch_col2im_kernel`（private。到達カーネルは `col2im_f32` のみ）へ移したことだけ。N-1〜N-7 の新設はなく、`kernels_*.rs` は無変更。`gemm.rs` の `stream()` は safe な `pub(crate)` アクセサの追加。
+- 条件 1〜9: 1 充足（CU-2 のみ。N-4・N-7 は既存の `pub(crate)` ヘルパーの再利用）。2 この監査で充足。3 充足（`launch_col2im_kernel` は `func`・`LaunchConfig` を引数で受けない）。4 充足（`launch_col2im_f32_into` は `validate_im2col_launch` で再検査し、ホスト経路と共有）。5(f) 充足（拒否は起動前で staging なし）。5(g) 充足（scratch は `ConvDeviceWorkspace`。`FencedRetire` は fence 完了後に解放。H2D・D2H は 0）。6 充足。7 部分充足（一覧が §24.1 のみで PR 本文になかった。PR 本文へ転記して閉じた）。8 充足（`BitExact` のまま）。9 充足。
+- P2: (1) PR 本文に条件 7 の一覧がない → 本文へ転記した。(2) §24.1 の `gemm.rs` が 29 → 28 の実測と違う → 訂正した。(3) 「独立再監査は未実施」の記述 → 本節に置き換え、README の索引も更新した。(4) RTX 3060 の実行は参考実行 → 「実機検証済みではない（#4509 まで未達）」を併記した。(5) `check_conv_backward_g_alignment` は Pipeline 選択条件と一致する（dX の B 側 offset は選択関数に渡らず、拒否はこの検査だけが担う。保守側）。(6) `scratch.rs` の `begin_call` は、退避があって fence がない異常系でだけ `synchronize` する（forward〈#4502〉から継承）。(5)(6) は対処不要。
+- 未確認: Pipeline カーネル内部の B・C 側の整列要件、基底確保の 256 バイト整列、f64 縮約・GEMM の bit 一致の実機確認（#4509）。
+- 所有者の承認ではなく監査の結果。所有者は小さな P2 を直し、残りを持ち越してマージする方針とした。

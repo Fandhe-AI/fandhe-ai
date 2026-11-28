@@ -701,6 +701,264 @@ impl CudaBackendOps {
         // `download` しない: 同期点は呼び出し元へ集約される（同一ストリーム FIFO）。
         Ok(out_buf)
     }
+    /// `conv2d_backward_weight_device_tracked` の本体（イシュー #4503。親 #4487。監査記録
+    /// `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §23）。dW を `grad[dw_offset..+numel(W)]`、
+    /// `db_offset` が `Some` なら db を `grad[db_offset..+Cout]` へ**上書き**する。
+    ///
+    /// 手順: デバイス → shape の連鎖（CPU 部品 `conv2d_backward_shapes` と同じ意味）→ 要素数の overflow・
+    /// `i32` 上限 → grad の範囲（overflow・範囲外・dW と db の重なり。CPU 部品と同じ型・文言）→ 世代・poison →
+    /// 空形状（`N == 0`／`Cout == 0` は dW・db を +0.0 で埋める。CPU 部品・Tape・LayerNorm backward の
+    /// `rows == 0` と同じ契約）→ ハンドル型・各ストレージの実長と view の範囲 → 整列 → 起動列
+    /// （`CudaIm2col::launch_conv2d_backward_weight`）。`Err` のとき `grad` は変えない（起動前の検査で
+    /// 弾く）。`download`・`synchronize`・H2D／D2H はしない。ホストへ黙って落とさない。
+    fn conv2d_backward_weight_device_core(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+    ) -> Result<(), BackendError> {
+        const NAME: &str = "conv2d_backward_weight_device_tracked";
+        let (dw_offset, db_offset) = offsets;
+        let want = Device::Cuda(self.ordinal);
+        for dev in [input.device(), g.device(), grad.device()] {
+            if dev != want {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        let (w_shape, col_shape) =
+            conv_backward_shapes(NAME, input.shape(), g.shape(), None, params)?;
+        let w_numel =
+            conv_backward_check_sizes(NAME, input.shape(), g.shape(), &w_shape, &col_shape)?;
+        let cout = w_shape[0];
+        let n_batch = input.shape()[0];
+        // grad の範囲（overflow・範囲外・dW と db の重なり）を書き込み前に確かめる。
+        let grad_numel = grad.numel();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+        for (off, len) in [(Some(dw_offset), w_numel), (db_offset, cout)] {
+            let Some(off) = off else { continue };
+            let end = off.checked_add(len).ok_or_else(|| {
+                BackendError::InvalidArgument(format!(
+                    "{NAME}: grad offset + length overflowed usize"
+                ))
+            })?;
+            if end > grad_numel {
+                return Err(BackendError::InvalidArgument(format!(
+                    "{NAME}: grad range [{off}, {end}) exceeds the gradient buffer ({grad_numel})"
+                )));
+            }
+            ranges.push((off, end));
+        }
+        if let [(a0, a1), (b0, b1)] = ranges[..]
+            && a0 < b1
+            && b0 < a1
+        {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: dW and db ranges overlap in the gradient buffer"
+            )));
+        }
+        let resident_generations = [
+            input.buffer().generation(),
+            g.buffer().generation(),
+            grad.generation(),
+        ];
+
+        // `P == 0`（Hout／Wout が 0。例: カーネルがパディング後の入力より大きい）も空の総和で +0.0。
+        // k = 0 の GEMM・axis_len = 0 の bias 縮約へは到達させない（CPU/Tape と同じ契約）。
+        if n_batch == 0 || cout == 0 || col_shape[3] == 0 {
+            // 早期 return でも poison 状態・世代は fail-closed に検査する。
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            if cout == 0 {
+                // dW・db とも長さ 0。書くものがない（grad のストレージも要らない）。
+                return Ok(());
+            }
+            // `N == 0` または `P == 0`: 総和は空なので dW・db は +0.0（memset。H2D ではない）。
+            grad.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let stream = device.stream().clone();
+            let storage = cuda_storage_mut(grad, grad_numel, NAME)?;
+            return with_conv_grad_views(
+                storage,
+                (dw_offset, w_numel),
+                db_offset.map(|o| (o, cout)),
+                |dw, db| {
+                    self.with_driver_call(&resident_generations, map_conv_forward_error, || {
+                        for mut a in [Some(dw), db].into_iter().flatten() {
+                            if a.len() > 0 {
+                                a.zero_fill(&stream)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
+        }
+
+        // `g` の offset が GEMM の整列を満たさない構成は、起動より前に `Unsupported` で拒否する
+        // （staging は採らない。所有者決定 2026-11-28）。
+        crate::im2col::check_conv_backward_g_alignment(
+            crate::im2col::ConvBackwardPart::Weight,
+            g.offset(),
+            col_shape[3],
+            col_shape[2],
+            cout / col_shape[1],
+        )
+        .map_err(map_conv_forward_error)?;
+        // ハンドル型・実長・view の範囲は、空形状の早期 return の後で確かめる。
+        let input_full = ln_view_storage(&input, input.numel(), NAME, "input")?;
+        let g_full = ln_view_storage(&g, g.numel(), NAME, "g")?;
+        grad.downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let (im2col, gemm, reduce) = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || {
+                Ok((
+                    context_cache::cached_im2col(&device)?,
+                    context_cache::cached_gemm(&device)?,
+                    context_cache::cached_reduce(&device)?,
+                ))
+            },
+        )?;
+        let input_arg = input_full.view(input.offset()..input.offset() + input.numel());
+        let grad_storage = cuda_storage_mut(grad, grad_numel, NAME)?;
+        with_conv_grad_views(
+            grad_storage,
+            (dw_offset, w_numel),
+            db_offset.map(|o| (o, cout)),
+            |mut dw, mut db| {
+                self.with_driver_call(&resident_generations, map_conv_forward_error, || {
+                    im2col.launch_conv2d_backward_weight(
+                        crate::im2col::ConvBackwardWeightArgs {
+                            gemm: &gemm,
+                            reduce: &reduce,
+                            input: &input_arg,
+                            in_shape: input.shape(),
+                            g: g_full,
+                            g_offset: g.offset(),
+                            g_shape: g.shape(),
+                            params,
+                        },
+                        &mut dw,
+                        db.as_mut(),
+                    )
+                })
+            },
+        )??;
+        // `download` しない: 同期点は呼び出し元へ集約される（同一ストリーム FIFO）。
+        Ok(())
+    }
+
+    /// `conv2d_backward_input_device_tracked` の本体（イシュー #4503。監査記録 §23）。dX
+    /// （`input_shape`・行優先）を新しく確保して返す。手順は dW と同じ（shape の連鎖 → サイズ上限 →
+    /// 世代・poison → 空形状〈入力が空、または `N == 0`／`Cout == 0` は +0.0 の確保だけ返す。Tape の
+    /// col2im(0) と bit 一致〉→ ハンドル型・範囲 → 整列 → 出力確保 → 起動列）。
+    fn conv2d_backward_input_device_core(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        const NAME: &str = "conv2d_backward_input_device_tracked";
+        let want = Device::Cuda(self.ordinal);
+        if weight.device() != want || g.device() != want {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let (w_shape, col_shape) =
+            conv_backward_shapes(NAME, input_shape, g.shape(), Some(weight.shape()), params)?;
+        conv_backward_check_sizes(NAME, input_shape, g.shape(), &w_shape, &col_shape)?;
+        let n_batch = input_shape[0];
+        let cout = w_shape[0];
+        let in_numel = input_shape.iter().product::<usize>();
+        let resident_generations = [weight.buffer().generation(), g.buffer().generation()];
+
+        // `P == 0` も dx は +0.0（出力が空で入力へ寄与しない）。col2im・GEMM へは到達させない。
+        if in_numel == 0 || n_batch == 0 || cout == 0 || col_shape[3] == 0 {
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            let device = self.with_driver_call(
+                &resident_generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            let empty = mem.alloc_zeroed(input_shape)?;
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &resident_generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(empty);
+        }
+
+        crate::im2col::check_conv_backward_g_alignment(
+            crate::im2col::ConvBackwardPart::Input,
+            g.offset(),
+            col_shape[3],
+            col_shape[2],
+            cout / col_shape[1],
+        )
+        .map_err(map_conv_forward_error)?;
+        let weight_full = ln_view_storage(&weight, weight.numel(), NAME, "weight")?;
+        let g_full = ln_view_storage(&g, g.numel(), NAME, "g")?;
+        let device = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        // 出力は呼び出し元へ escape するため `static_cuda_memory` で確保する。
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let mut out_buf = mem.alloc_zeroed(input_shape)?;
+        let out_storage =
+            cuda_storage_mut(&mut out_buf, in_numel, "conv2d_backward_input_device: out")?;
+        let (im2col, gemm) = self.with_driver_call(
+            &resident_generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || {
+                Ok((
+                    context_cache::cached_im2col(&device)?,
+                    context_cache::cached_gemm(&device)?,
+                ))
+            },
+        )?;
+        self.with_driver_call(&resident_generations, map_conv_forward_error, || {
+            im2col.launch_conv2d_backward_input(
+                crate::im2col::ConvBackwardInputArgs {
+                    gemm: &gemm,
+                    weight: weight_full,
+                    weight_offset: weight.offset(),
+                    weight_shape: weight.shape(),
+                    g: g_full,
+                    g_offset: g.offset(),
+                    g_shape: g.shape(),
+                    input_shape,
+                    params,
+                },
+                out_storage,
+            )
+        })?;
+        // `download` しない: 同期点は呼び出し元へ集約される（同一ストリーム FIFO）。
+        Ok(out_buf)
+    }
     /// `linear_forward_device`／`linear_forward_device_into_tracked` が共有する入力検査
     /// （デバイス・rank・shape・bias・活性化・`k == 0`）。戻り値は `(m, k, n, act_relu)`。
     /// 検査の内容と順序は #3205 以前の `linear_forward_device` 本体と同一（切り出しのみ）。
@@ -2664,6 +2922,141 @@ fn map_im2col_error(err: CudaError) -> BackendError {
     }
 }
 
+/// 常駐 Conv2d backward の共通 shape 検査（CPU 部品 `backend-cpu::ops_train_chain_parts::
+/// conv2d_backward_shapes` と同じ連鎖と型。イシュー #4503）。返す `(w_shape, im2col_shape)` は
+/// `conv2d_out_shape(input, w_shape, params) == g_shape` を満たす。`w_shape` が `None` のときは `g`・
+/// `input`・`params` から `[Cout, Cin/groups, kH, kW]` を導く。
+fn conv_backward_shapes(
+    name: &str,
+    input_shape: &[usize],
+    g_shape: &[usize],
+    w_shape: Option<&[usize]>,
+    params: &Conv2dParams,
+) -> Result<(Vec<usize>, Vec<usize>), BackendError> {
+    let im2col_shape =
+        im2col_out_shape(input_shape, params).map_err(BackendError::ShapeMismatch)?;
+    if g_shape.len() != 4 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 4,
+            actual: g_shape.len(),
+        }));
+    }
+    let groups = params.groups();
+    let cout = g_shape[1];
+    if groups == 0 || !cout.is_multiple_of(groups) {
+        return Err(BackendError::InvalidArgument(format!(
+            "{name}: Cout {cout} is not divisible by groups {groups}"
+        )));
+    }
+    let [kh, kw] = params.kernel_size();
+    let w_shape: Vec<usize> = match w_shape {
+        Some(w) => {
+            if w.len() != 4 {
+                return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+                    expected: 4,
+                    actual: w.len(),
+                }));
+            }
+            if [w[2], w[3]] != params.kernel_size() {
+                return Err(BackendError::InvalidArgument(format!(
+                    "{name}: weight kernel {:?} != params.kernel_size {:?}",
+                    [w[2], w[3]],
+                    params.kernel_size()
+                )));
+            }
+            w.to_vec()
+        }
+        None => vec![cout, input_shape[1] / groups, kh, kw],
+    };
+    let out_shape =
+        conv2d_out_shape(input_shape, &w_shape, params).map_err(BackendError::ShapeMismatch)?;
+    if out_shape != g_shape {
+        return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+            lhs: g_shape.to_vec(),
+            rhs: out_shape,
+        }));
+    }
+    Ok((w_shape, im2col_shape))
+}
+
+/// 常駐 Conv2d backward の要素数検査（overflow は `ElementCountOverflow`、カーネル引数・縮約の添字が
+/// `int` に収まらない形状は `Unsupported`）。`numel(W)` を返す。ホストの Tape は `i32` 上限を超える形状を
+/// ホストの `col2im` へ落としうるが、常駐経路は黙って落とさず `Unsupported` で止める。
+fn conv_backward_check_sizes(
+    name: &str,
+    input_shape: &[usize],
+    g_shape: &[usize],
+    w_shape: &[usize],
+    col_shape: &[usize],
+) -> Result<usize, BackendError> {
+    let overflow = || BackendError::ShapeMismatch(ShapeError::ElementCountOverflow);
+    let product = |s: &[usize]| {
+        s.iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(overflow)
+    };
+    let w_numel = product(w_shape)?;
+    let (n_batch, p, cout) = (input_shape[0], col_shape[3], w_shape[0]);
+    let dw_full = n_batch.checked_mul(w_numel).ok_or_else(overflow)?;
+    let rows = n_batch
+        .checked_mul(p)
+        .and_then(|v| v.checked_mul(cout))
+        .ok_or_else(overflow)?;
+    for (what, v) in [
+        ("numel(input)", product(input_shape)?),
+        ("numel(g)", product(g_shape)?),
+        ("numel(col)", product(col_shape)?),
+        ("N*numel(W)", dw_full),
+        ("N*P*Cout", rows),
+    ] {
+        if i32::try_from(v).is_err() {
+            return Err(BackendError::Unsupported(format!(
+                "{name}: {what}={v} must fit in i32 (kernel argument type)"
+            )));
+        }
+    }
+    Ok(w_numel)
+}
+
+/// 勾配連結バッファの dW・db の 2 範囲（互いに重ならないことは検査済み）を、同時に生存できる書き込み
+/// view として `f` へ渡す（`with_ln_grad_views` の長さ可変版。イシュー #4503）。`dw`／`db` は
+/// `(offset, len)`。重なりや範囲外は panic せず `InvalidArgument`。
+fn with_conv_grad_views<R>(
+    storage: &mut CudaStorage,
+    (dw_off, dw_len): (usize, usize),
+    db: Option<(usize, usize)>,
+    f: impl FnOnce(CudaArgMut<'_>, Option<CudaArgMut<'_>>) -> R,
+) -> Result<R, BackendError> {
+    let bad = || {
+        BackendError::InvalidArgument(
+            "conv2d backward: dw/db ranges are not disjoint views of the gradient buffer"
+                .to_string(),
+        )
+    };
+    let Some((db_off, db_len)) = db else {
+        if dw_off.checked_add(dw_len).is_none_or(|e| e > storage.len()) {
+            return Err(bad());
+        }
+        return Ok(f(storage.view_mut(dw_off..dw_off + dw_len), None));
+    };
+    if dw_off + dw_len <= db_off {
+        storage
+            .with_view_mut_pair(
+                dw_off..dw_off + dw_len,
+                db_off..db_off + db_len,
+                |dw, db| f(dw, Some(db)),
+            )
+            .ok_or_else(bad)
+    } else {
+        storage
+            .with_view_mut_pair(
+                db_off..db_off + db_len,
+                dw_off..dw_off + dw_len,
+                |db, dw| f(dw, Some(db)),
+            )
+            .ok_or_else(bad)
+    }
+}
 /// 常駐 Conv2d forward（`im2col.rs::CudaIm2col::launch_conv2d_forward`）のエラーを `BackendError`
 /// へ写す（イシュー #4502）。上限超過は `Unsupported`、形状・長さの内部契約違反は
 /// `InvalidArgument`（`map_im2col_error` の `ElementCountOverflow` 写像と違い詳細を保つ）。
@@ -2681,7 +3074,9 @@ fn map_conv_forward_error(err: CudaError) -> BackendError {
         CudaError::Im2colSizeLimitExceeded { .. }
         | CudaError::UnsupportedLaunchLayout { .. }
         | CudaError::TransposeEntryUnavailable { .. } => BackendError::Unsupported(err.to_string()),
-        CudaError::InvalidIm2colShape { detail } => BackendError::InvalidArgument(detail),
+        CudaError::InvalidIm2colShape { detail } | CudaError::InvalidReduceShape { detail } => {
+            BackendError::InvalidArgument(detail)
+        }
         CudaError::CaptureExclusionRejected { detail } => BackendError::Unsupported(detail),
         other => map_cuda_error(other),
     }
@@ -6253,6 +6648,34 @@ impl BackendOps for CudaBackendOps {
         _token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.conv2d_forward_device_core(input, weight, bias, params, act)
+    }
+
+    /// 常駐チェーンの Conv2d backward の dW・db（イシュー #4503。親 #4487）。本体は
+    /// `Self::conv2d_backward_weight_device_core`。`DispatchFailureCell` は使わない（CUDA は共有コマンド
+    /// バッファのバッチングを持たない）。
+    fn conv2d_backward_weight_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.conv2d_backward_weight_device_core(input, g, params, grad, offsets)
+    }
+
+    /// 常駐チェーンの Conv2d backward の dX（イシュー #4503）。本体は
+    /// `Self::conv2d_backward_input_device_core`。
+    fn conv2d_backward_input_device_tracked(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.conv2d_backward_input_device_core(weight, g, input_shape, params)
     }
 
     /// [`Self::linear_forward_device`] と同じ融合カーネルで、呼び出し元が持つ既存の出力バッファ
@@ -12497,6 +12920,244 @@ mod tests {
         let r = conv_forward_with(ordinal, &x, &[1, 1, 2, 2], None, Activation::None);
         assert!(
             matches!(r, Err(BackendError::StaleDeviceGeneration { .. })),
+            "{r:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // `CudaBackendOps::conv2d_backward_{weight,input}_device_tracked`（イシュー #4503）の、driver に
+    // 触れない検査のテスト（CI で実行可能。実機の bit 比較は #4509・`tests/conv2d_backward_device_real_device.rs`）。
+    // 検査はいずれも書き込み・driver 呼び出しより前に済む（`Err` のとき grad・出力は変わらない）。
+    // ---------------------------------------------------------------
+
+    /// dW・db の入口。`g_off` は `g` の view の offset（`g` の裏のバッファは numel 64）。
+    fn conv_bw_weight_with(
+        ordinal: usize,
+        input: &DeviceBuffer<f32>,
+        g_shape: &[usize],
+        g_off: usize,
+        grad: &mut DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+    ) -> Result<(), BackendError> {
+        let cuda = CudaBackendOps::new(ordinal);
+        let g_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let g = DeviceBufferView::new(&g_buf, g_off, g_shape).expect("g view");
+        let in_view = DeviceBufferView::new(input, 0, input.shape()).expect("input view");
+        let token = DispatchFailureCell::default();
+        cuda.conv2d_backward_weight_device_tracked(
+            in_view,
+            g,
+            &conv_params_2x2(),
+            grad,
+            offsets,
+            &token,
+        )
+    }
+
+    /// dX の入口。`w_shape` の重みと `g`（offset `g_off`）から `input_shape` の dX を求める。
+    fn conv_bw_input_with(
+        ordinal: usize,
+        w_shape: &[usize],
+        g_shape: &[usize],
+        g_off: usize,
+        input_shape: &[usize],
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let cuda = CudaBackendOps::new(ordinal);
+        let w_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let w = DeviceBufferView::new(&w_buf, 0, w_shape).expect("weight view");
+        let g_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let g = DeviceBufferView::new(&g_buf, g_off, g_shape).expect("g view");
+        let token = DispatchFailureCell::default();
+        cuda.conv2d_backward_input_device_tracked(w, g, input_shape, &conv_params_2x2(), &token)
+    }
+
+    #[test]
+    fn conv2d_backward_weight_device_rejects_device_mismatch_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        let mut cpu_grad = DeviceBuffer::new(Device::Cpu, vec![32], Box::new(EmptyHandle));
+        let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 2, 2], 0, &mut cpu_grad, (0, None));
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+        let cpu_x = DeviceBuffer::new(Device::Cpu, vec![1, 1, 3, 3], Box::new(EmptyHandle));
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        let r = conv_bw_weight_with(ordinal, &cpu_x, &[1, 1, 2, 2], 0, &mut grad, (0, None));
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+    }
+
+    #[test]
+    fn conv2d_backward_weight_device_rejects_bad_shapes_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        // g の空間形状が conv の出力と不一致。
+        let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 3, 3], 0, &mut grad, (0, None));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // g の rank 不一致。
+        let r = conv_bw_weight_with(ordinal, &x, &[1, 4], 0, &mut grad, (0, None));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // 入力 rank 不一致。
+        let x3 = empty_buf(ordinal, vec![1, 3, 3], 0);
+        let r = conv_bw_weight_with(ordinal, &x3, &[1, 1, 2, 2], 0, &mut grad, (0, None));
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn conv2d_backward_weight_device_rejects_bad_grad_ranges_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        // numel(W) = 4・Cout = 1。範囲外・usize overflow・dW と db の重なり。
+        for offsets in [
+            (30usize, None),
+            (usize::MAX, None),
+            (0, Some(32)),
+            (0, Some(usize::MAX)),
+            (0, Some(2)),
+            (3, Some(3)),
+        ] {
+            let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 2, 2], 0, &mut grad, offsets);
+            assert!(
+                matches!(r, Err(BackendError::InvalidArgument(_))),
+                "{offsets:?}: {r:?}"
+            );
+        }
+        // 隣接（重ならない）範囲は検査を通り、次の検査（ハンドル型）で止まる。
+        let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 2, 2], 0, &mut grad, (0, Some(4)));
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+    }
+
+    /// `P`・`K_g` とも 4 の倍数（Pipeline）で `g` の offset が 4 の倍数でない構成は `Unsupported`。
+    #[test]
+    fn conv2d_backward_weight_device_rejects_unaligned_g_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 1, 3, 3], 0);
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        for off in [1usize, 2, 3] {
+            let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 2, 2], off, &mut grad, (0, None));
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "off={off}: {r:?}"
+            );
+        }
+        // 整列した offset は拒否されず、次の検査（ハンドル型）へ進む。
+        let r = conv_bw_weight_with(ordinal, &x, &[1, 1, 2, 2], 4, &mut grad, (0, None));
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+    }
+
+    /// 空形状（`N == 0`）でも poison・古い世代は fail-closed に拒否される。
+    #[test]
+    fn conv2d_backward_weight_device_rejects_poison_and_stale_even_via_empty_batch() {
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![0, 1, 3, 3], 1);
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        let r = conv_bw_weight_with(ordinal, &x, &[0, 1, 2, 2], 0, &mut grad, (0, None));
+        assert!(
+            matches!(r, Err(BackendError::StaleDeviceGeneration { .. })),
+            "{r:?}"
+        );
+        let ordinal = unique_test_ordinal();
+        poison_ordinal(ordinal);
+        let x = empty_buf(ordinal, vec![0, 1, 3, 3], 0);
+        let mut grad = empty_buf(ordinal, vec![32], 0);
+        let r = conv_bw_weight_with(ordinal, &x, &[0, 1, 2, 2], 0, &mut grad, (0, None));
+        assert!(
+            matches!(r, Err(BackendError::DeviceContextPoisoned(_))),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn conv2d_backward_input_device_rejects_device_mismatch_and_bad_shapes_before_driver() {
+        let ordinal = unique_test_ordinal();
+        let cpu_w = DeviceBuffer::new(Device::Cpu, vec![64], Box::new(EmptyHandle));
+        let g_buf = DeviceBuffer::new(Device::Cuda(ordinal), vec![64], Box::new(EmptyHandle));
+        let w = DeviceBufferView::new(&cpu_w, 0, &[1, 1, 2, 2]).expect("w");
+        let g = DeviceBufferView::new(&g_buf, 0, &[1, 1, 2, 2]).expect("g");
+        let token = DispatchFailureCell::default();
+        let cuda = CudaBackendOps::new(ordinal);
+        let r = cuda.conv2d_backward_input_device_tracked(
+            w,
+            g,
+            &[1, 1, 3, 3],
+            &conv_params_2x2(),
+            &token,
+        );
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+        // weight の rank 不一致。
+        let r = conv_bw_input_with(ordinal, &[1, 1, 2], &[1, 1, 2, 2], 0, &[1, 1, 3, 3]);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // weight の kernel が params と不一致。
+        let r = conv_bw_input_with(ordinal, &[1, 1, 3, 3], &[1, 1, 2, 2], 0, &[1, 1, 3, 3]);
+        assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
+        // g の空間形状が不一致。
+        let r = conv_bw_input_with(ordinal, &[1, 1, 2, 2], &[1, 1, 3, 3], 0, &[1, 1, 3, 3]);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+        // 入力 shape の rank 不一致。
+        let r = conv_bw_input_with(ordinal, &[1, 1, 2, 2], &[1, 1, 2, 2], 0, &[1, 3, 3]);
+        assert!(matches!(r, Err(BackendError::ShapeMismatch(_))), "{r:?}");
+    }
+
+    /// `P`・`Cout_g` とも 4 の倍数（Pipeline）で `g` の offset が 4 の倍数でない構成は `Unsupported`。
+    #[test]
+    fn conv2d_backward_input_device_rejects_unaligned_g_before_driver() {
+        let ordinal = unique_test_ordinal();
+        // Cout = 4・Cin = 4・kernel 2x2・入力 3x3 → g [1, 4, 2, 2]（numel 16。P = 4・Cout_g = 4）。
+        for off in [1usize, 2, 3] {
+            let r = conv_bw_input_with(ordinal, &[4, 4, 2, 2], &[1, 4, 2, 2], off, &[1, 4, 3, 3]);
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "off={off}: {r:?}"
+            );
+        }
+        let r = conv_bw_input_with(ordinal, &[4, 4, 2, 2], &[1, 4, 2, 2], 4, &[1, 4, 3, 3]);
+        assert!(matches!(r, Err(BackendError::DeviceMismatch)), "{r:?}");
+    }
+
+    /// 空形状（`N == 0`）でも poison は fail-closed に拒否される。
+    #[test]
+    fn conv2d_backward_input_device_rejects_poison_even_via_empty_batch() {
+        let ordinal = unique_test_ordinal();
+        poison_ordinal(ordinal);
+        let r = conv_bw_input_with(ordinal, &[1, 1, 2, 2], &[0, 1, 2, 2], 0, &[0, 1, 3, 3]);
+        assert!(
+            matches!(r, Err(BackendError::DeviceContextPoisoned(_))),
+            "{r:?}"
+        );
+    }
+
+    /// `i32` に収まらない形状は `Unsupported`、overflow は `ElementCountOverflow`（ホストへ落とさない）。
+    #[test]
+    fn conv_backward_check_sizes_maps_limits_to_typed_errors() {
+        let ok = conv_backward_check_sizes(
+            "t",
+            &[1, 1, 3, 3],
+            &[1, 1, 2, 2],
+            &[1, 1, 2, 2],
+            &[1, 1, 4, 4],
+        );
+        assert_eq!(ok.unwrap(), 4);
+        let r = conv_backward_check_sizes(
+            "t",
+            &[1, 1, 100_000, 100_000],
+            &[1, 1, 99_999, 99_999],
+            &[1, 1, 2, 2],
+            &[1, 1, 4, 99_999 * 99_999],
+        );
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        let r = conv_backward_check_sizes(
+            "t",
+            &[usize::MAX, 2, 3, 3],
+            &[1, 1, 2, 2],
+            &[1, 1, 2, 2],
+            &[1, 1, 4, 4],
+        );
+        assert!(
+            matches!(
+                r,
+                Err(BackendError::ShapeMismatch(
+                    ShapeError::ElementCountOverflow
+                ))
+            ),
             "{r:?}"
         );
     }
