@@ -167,7 +167,7 @@ use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarOpKind, ScalarUnaryOp};
 
 /// [`ScalarUnaryOp`] の MSL 式（変数名は `x`）。未実装 kind は `None`
 /// （呼び出し元がホスト参照実装へフォールバックする）。
-fn unary_expr(op: ScalarUnaryOp) -> Option<&'static str> {
+pub(crate) fn unary_expr(op: ScalarUnaryOp) -> Option<&'static str> {
     match op {
         // `metal::precise::sqrt` は correctly rounded（モジュール doc
         // 「コンパイルオプションと数値契約」参照）。`fast::sqrt`／
@@ -333,7 +333,7 @@ fn unary_preamble(op: ScalarUnaryOp) -> &'static str {
 /// float&` ではないため `payload_param_count_matches_source_for_all_
 /// implemented_unary_kinds` の「`p0`/`p1` 宣言数＝payload 数」検査を
 /// 阻害しない）。
-fn unary_prelude(op: ScalarUnaryOp) -> &'static str {
+pub(crate) fn unary_prelude(op: ScalarUnaryOp) -> &'static str {
     match op {
         // `tensor-core::scalar_op::erf_f64`（Abramowitz–Stegun 7.1.26。
         // 最大絶対誤差 `1.5e-7`）と同一の多項式係数を `float` 精度で
