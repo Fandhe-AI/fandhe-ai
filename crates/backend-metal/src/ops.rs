@@ -1295,6 +1295,7 @@ impl MhaEncoder<'_> {
             .map(|_| ())
             .map_err(Self::launch)
     }
+
     /// forward の段（q・k・v 射影 → q の scale → QKᵀ → softmax → AV → head 結合）を積む。out 射影は含まない。
     fn forward_stages(
         &self,
@@ -1345,6 +1346,7 @@ impl MhaEncoder<'_> {
             .map_err(Self::launch)
     }
 }
+
 /// `DeviceBuffer` から Metal の確保実体（[`crate::buffer::MetalBuffer`]）を取り出す
 /// （`downcast` 失敗は `DeviceMismatch`、未確保は型付きエラー。`linear_forward_device_impl` の
 /// 取り出しと同じ検査を paged KV 用にまとめたもの）。
@@ -3104,6 +3106,7 @@ impl MetalBackendOps {
             .map_err(launch)?;
         Ok(dx_dev_buf)
     }
+
     /// [`BackendOps::layer_norm_forward_device_tracked`] の本体（イシュー #4516・親 #4488。承認記録
     /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-8・§16）。
     ///
