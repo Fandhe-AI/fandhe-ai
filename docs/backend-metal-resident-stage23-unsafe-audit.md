@@ -824,7 +824,7 @@ Tape と同じ IEEE の演算列を、整数演算の soft-f64 で GPU 上に再
 |---|---|---|
 | MT-15 | 新設 `shaders/activation_chain_soft_f64.metal`（関数群のみ・カーネルなし）。`activation_chain_backward.metal` は `act_*_bwd` を呼ぶ形（f32 の erf 複製を削除）。`activation_device_model.rs` で soft + backward を連結（`BACKWARD_MSL_SRC`）し、Sigmoid forward の生成ソースの先頭へ soft を置く。固定の `&'static str` の連結だけで外部入力は入らない | 0 |
 | 検証 | 新設 `activation_soft_model.rs`（GPU 非依存のホストモデル。`Soft`＝GPU と同じ整数実装、`Native`＝同じ演算列をハードウェア f64 で実行）、`tests/activation_soft_model_exhaustive.rs`（G1。`#[ignore]`）、`tests/activation_device_real_device.rs`（G2 の GPU 全数照合を追加・不一致を出し切る集計方式へ変更。`#[ignore]`・macOS） | 0 |
-| テスト | facade の `mod metal`（#4371・#4372・#4373）を loss ごと（MSE／CE）に分割。`Cmp::BitExact` は変えていない | 0 |
+| テスト | facade の `mod metal`（#4371・#4372・#4373）を loss ごと（MSE／CE）に分割。`Cmp::BitExact` は変えていない（実装時点。§23.10 で実測した構成だけ `Cmp::Tally`〈REQ-2 判定〉へ変更） | 0 |
 
 `crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0）。tolerance・閾値・baseline は変えていない（判定の切り替えは §23.10。実装時点では `Cmp`・`REQ2_MEASURED` は未変更だった）。
 
@@ -843,7 +843,7 @@ soft-f64 の `exp` と除算は要素あたりの命令数が多い（旧 `metal
 - **Linux（glibc）での参考値**（G1 の合否ではない）: 新設 `exp` を使うモデルと glibc のホスト関数の全数照合は、GELU の係数が 0 件不一致、Sigmoid forward が 83,489 / 2^32 件の不一致。`expf` 単体では 170,648 件の不一致で、抽出入力ではその全件で新設 `exp` の結果が `f64::exp` を f32 へ丸めた値と一致している。すなわち glibc の `expf` が正しく丸められない入力で食い違っている。macOS の `expf` の結果は Mac 実機の全数照合で確かめた（§23.10）
 - **Mac 実機の結果**: §23.10（G1・G2・backend・facade の metal テストを Mac mini で実行済み）
 - Mac mini で main が実行する（正は結果が出た後に本節へ追記）:
-  - G1: `cargo test -p fandhe-ai-backend-metal --release --test activation_soft_model_exhaustive -- --ignored --nocapture --test-threads=1`（新設 `exp` モデル vs macOS のホスト関数。**不一致が 1 件でもあれば所有者へ戻す**。例外表で埋めない。一致は測った macOS・libm の版に限る）
+  - G1: `cargo test -p fandhe-ai-backend-metal --release --test activation_soft_model_exhaustive -- --ignored --nocapture --test-threads=1`（新設 `exp` モデル vs macOS のホスト関数。**不一致が 1 件でもあれば所有者へ戻す**。例外表で埋めない。一致は測った macOS・libm の版に限る。**§23.10 で契約を変更: 合否は GELU の係数のみで、Sigmoid forward と `expf` 単体の不一致は件数の記録だけ**）
   - G2: `cargo test -p fandhe-ai-backend-metal --release --test activation_device_real_device -- --ignored --nocapture --test-threads=1`（`gpu_matches_soft_model_over_all_f32` は GPU と全 2^32 照合、ほかは Tape との照合）
   - facade: `cargo test -p fandhe-ai --release --lib train_step_chain_activation_tests_4371::metal train_step_chain_gelu_tests_4372::metal train_step_chain_final_activation_tests_4373::metal -- --ignored --nocapture --test-threads=1`（テスト名は loss ごとに分割: `…_mse`・`…_ce`）
 
@@ -860,12 +860,14 @@ soft-f64 の `exp` と除算は要素あたりの命令数が多い（旧 `metal
 
 追加コミット（判定の切り替え。§23.10）は main が改めて再監査する。
 
+- 追加コミット `41bf75180` の再監査（security-auditor・2026-11-28・静的）: P0 0 件・P1 0 件・P2 3 件（§23.4・§23.7 の旧記述と §23.10 の Tanh・GELU の書き方。本節の直後のコミットで注記を足した）。新規 `unsafe` 0（src の差分は doc コメントのみ）。REQ-2 への切り替えは「機材キー＋構成名」の登録に限り、未実測の機材・未登録の構成は bit 一致。判定関数・定数は tensor-core の正本（`composite_close_f32`）で、非有限・同じ NaN は不合格。`Cmp::Tally` は集計だけで合否は `Verdicts::record` が決める。G1 の合否は GELU の係数に限り、Sigmoid forward と `expf` は記録のみ。Apple のバイナリ由来の内容はコード・docs・テストにない。Mac の実測値は監査側では再現していない（記録のとおり受容）。
+
 ### 23.10 Mac 実測と判定の切り替え（所有者決定 2026-11-28）
 
 #### 決定
 
 - 逆アセンブル由来の `expf` の再現（macOS のライブラリの解析に基づく実装）は、所有者の判断で**取り下げた**。本リポジトリのコード・コメント・docs・コミットメッセージ・PR 本文に Apple のバイナリ由来の値・演算列・テーブルは含めない
-- 判定の切り替えは §23.8 項 1 の選択肢 (a) にあたり、所有者が承認した。**Sigmoid と CE は、Mac で実測した構成だけ REQ-2 統一複合判定（`composite_close_f32`。全量合格が必須）へ切り替える**。Tanh・GELU・ReLU は bit 一致のまま。MSE 構成は（Sigmoid 由来の 3 件を除き）bit 一致のまま
+- 判定の切り替えは §23.8 項 1 の選択肢 (a) にあたり、所有者が承認した。**Sigmoid と CE は、Mac で実測した構成だけ REQ-2 統一複合判定（`composite_close_f32`。全量合格が必須）へ切り替える**。Tanh・GELU・ReLU は bit 一致のまま。MSE 構成は（Sigmoid 由来の 3 件を除き）bit 一致のまま。活性化単体の bit 一致は、backend の random・G2 の全数照合と MSE 構成で担保する。CE を含む構成（Tanh・GELU の CE を含む）は、原因が CE 部品のため構成単位で REQ-2 判定になり、その構成では Tanh・GELU 自身の bit 一致は検査しない
 - tolerance（`RELATIVE_TOLERANCE` 1e-3・`ABSOLUTE_RESCUE_THRESHOLD` 1e-5）・判定式・baseline は変えていない。REQ-2 の判定関数は tensor-core の正本をそのまま使い、新しい比較式は作っていない。非有限は不合格で、同じ NaN・同符号の inf も REQ-2 側では合格にしない
 - 未実測の機材（M4 Max 等）は bit 一致のまま。機材は `MetalDeviceProvider::select` の `DeviceInfo::name`（`"metal:Apple M4"`）で区別する
 
