@@ -2642,7 +2642,7 @@ impl MetalBackendOps {
         // 射影 GEMM 1 本（`p` = 0 q・1 k・2 v・3 out）。bias は epilogue の `v += bias[col]`。
         let project =
             |p: usize, src: &MetalBuffer, dst: &MetalBuffer| -> Result<(), BackendError> {
-                let call = plan.proj_call(p);
+                let call = plan.proj_call(p)?;
                 let bias_arg = match (b_bufs[p], call.bias_offset) {
                     (Some(bb), Some(off)) => Some((bb, off)),
                     _ => None,
@@ -2698,7 +2698,7 @@ impl MetalBackendOps {
         mha.encode_scale_resident_tracked(&ctx, &qp, &qs, n_io, plan.scale_bits, token)
             .map_err(launch)?;
         for i in 0..plan.head_pairs() {
-            head_gemm(plan.qk_call(i), &qs, &kp, &scores)?;
+            head_gemm(plan.qk_call(i)?, &qs, &kp, &scores)?;
         }
         softmax
             .encode_softmax_resident_tracked(
@@ -2711,7 +2711,7 @@ impl MetalBackendOps {
             )
             .map_err(launch)?;
         for i in 0..plan.head_pairs() {
-            head_gemm(plan.av_call(i), &weights, &vp, &attn)?;
+            head_gemm(plan.av_call(i)?, &weights, &vp, &attn)?;
         }
         mha.encode_permute_0213_resident_tracked(
             &ctx,

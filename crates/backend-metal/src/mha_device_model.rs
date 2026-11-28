@@ -54,24 +54,24 @@ fn overflow() -> BackendError {
 /// [`plan_mha_forward_device`] の結果。検査はすべて済んでいる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MhaForwardPlan {
-    pub b: usize,
-    pub l: usize,
-    pub e: usize,
-    pub h: usize,
-    pub dh: usize,
+    pub(crate) b: usize,
+    pub(crate) l: usize,
+    pub(crate) e: usize,
+    pub(crate) h: usize,
+    pub(crate) dh: usize,
     /// `B * L`（射影 GEMM の `m`）。
-    pub bl: usize,
+    pub(crate) bl: usize,
     /// `B * L * E`（入力・出力・各射影の要素数）。
-    pub io_numel: usize,
+    pub(crate) io_numel: usize,
     /// `B * H * L * L`（scores・weights の要素数）。
-    pub scores_numel: usize,
+    pub(crate) scores_numel: usize,
     /// `1 / sqrt(Dh)` の f32 ビット列（`mha_scale_f32` の u32 引数）。
-    pub scale_bits: u32,
-    pub has_bias: bool,
+    pub(crate) scale_bits: u32,
+    pub(crate) has_bias: bool,
     /// q・k・v・out の weight の要素 offset（`[E, E]`）。
-    pub w_offsets: [usize; 4],
+    pub(crate) w_offsets: [usize; 4],
     /// q・k・v・out の bias の要素 offset（`[E]`）。
-    pub b_offsets: [Option<usize>; 4],
+    pub(crate) b_offsets: [Option<usize>; 4],
 }
 
 /// Tape と同じ `scale = 1.0f32 / (dh as f32).sqrt()`。
@@ -208,6 +208,18 @@ pub fn plan_mha_forward_device(
 }
 
 impl MhaForwardPlan {
+    /// `(b, h)` 番号 `i` の範囲検査。計画由来の `h >= 1`・`b*h*L*L` 検査済みを前提に、
+    /// 外部から渡る `i` だけが未検証のため、ゼロ除算・添字溢れを型付きエラーで閉じる。
+    fn check_pair(&self, i: usize) -> Result<(), BackendError> {
+        if self.h == 0 || i >= self.head_pairs() {
+            return Err(invalid(format!(
+                "multihead_attention_forward_device_tracked: head 組番号 {i} は範囲外（0..{}）",
+                self.head_pairs()
+            )));
+        }
+        Ok(())
+    }
+
     /// `(b, h)` の組の数（QKᵀ・AV の GEMM 回数）。
     pub fn head_pairs(&self) -> usize {
         self.b * self.h
@@ -215,8 +227,13 @@ impl MhaForwardPlan {
 
     /// 射影 `p`（0 = q・1 = k・2 = v・3 = out）の GEMM 引数。A は `[B*L, E]` の連続バッファ全体
     /// （offset 0）、B は weight の view、bias は epilogue、C は `[B*L, E]` の連続バッファ全体。
-    pub fn proj_call(&self, p: usize) -> StridedGemmCall {
-        StridedGemmCall {
+    pub fn proj_call(&self, p: usize) -> Result<StridedGemmCall, BackendError> {
+        if p >= self.w_offsets.len() {
+            return Err(invalid(format!(
+                "multihead_attention_forward_device_tracked: 射影番号 {p} は範囲外（0..4）"
+            )));
+        }
+        Ok(StridedGemmCall {
             a_offset: 0,
             a_layout: MatrixLayout {
                 rows: self.bl,
@@ -236,15 +253,16 @@ impl MhaForwardPlan {
             m: self.bl,
             n: self.e,
             k: self.e,
-        }
+        })
     }
 
     /// `(b, h)` の `i = b * H + h` 番目の QKᵀ の GEMM 引数。A は q_scaled の view（`[L, Dh]`・`ld = E`）、
     /// B は k の同じ view を転置して読む `[Dh, L]`、C は `[B*H, L, L]` の `i` 番目の連続領域。
-    pub fn qk_call(&self, i: usize) -> StridedGemmCall {
+    pub fn qk_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.check_pair(i)?;
         let (bi, hi) = (i / self.h, i % self.h);
         let head_off = bi * self.l * self.e + hi * self.dh;
-        StridedGemmCall {
+        Ok(StridedGemmCall {
             a_offset: head_off,
             a_layout: MatrixLayout {
                 rows: self.l,
@@ -264,14 +282,15 @@ impl MhaForwardPlan {
             m: self.l,
             n: self.l,
             k: self.dh,
-        }
+        })
     }
 
     /// `i = b * H + h` 番目の AV の GEMM 引数。A は weights の `i` 番目の連続領域 `[L, L]`、B は v の
     /// view（`[L, Dh]`・`ld = E`）、C は `[B*H, L, Dh]` の `i` 番目の連続領域。
-    pub fn av_call(&self, i: usize) -> StridedGemmCall {
+    pub fn av_call(&self, i: usize) -> Result<StridedGemmCall, BackendError> {
+        self.check_pair(i)?;
         let (bi, hi) = (i / self.h, i % self.h);
-        StridedGemmCall {
+        Ok(StridedGemmCall {
             a_offset: i * self.l * self.l,
             a_layout: MatrixLayout {
                 rows: self.l,
@@ -291,7 +310,7 @@ impl MhaForwardPlan {
             m: self.l,
             n: self.dh,
             k: self.l,
-        }
+        })
     }
 }
 
@@ -564,6 +583,36 @@ mod tests {
         ));
     }
 
+    /// 範囲外の射影番号・head 組番号は panic せず型付きエラーを返す。
+    #[test]
+    fn out_of_range_calls_are_typed_errors() {
+        let p = plan_ok(2, 5, 8, 2, true);
+        assert!(p.proj_call(3).is_ok());
+        assert!(matches!(
+            p.proj_call(4),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(p.qk_call(p.head_pairs() - 1).is_ok());
+        assert!(matches!(
+            p.qk_call(p.head_pairs()),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            p.av_call(usize::MAX),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let mut z = p.clone();
+        z.h = 0;
+        assert!(matches!(
+            z.qk_call(0),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            z.av_call(0),
+            Err(BackendError::InvalidArgument(_))
+        ));
+    }
+
     /// 全 call の範囲（A・B・C）が裏のバッファ（入力・scores・attn）に収まる。
     #[test]
     fn calls_stay_within_buffers() {
@@ -571,8 +620,18 @@ mod tests {
             let p = plan_ok(b, l, e, h, true);
             for i in 0..p.head_pairs() {
                 for (call, a_len, b_len, c_len) in [
-                    (p.qk_call(i), p.io_numel, p.io_numel, p.scores_numel),
-                    (p.av_call(i), p.scores_numel, p.io_numel, p.io_numel),
+                    (
+                        p.qk_call(i).unwrap(),
+                        p.io_numel,
+                        p.io_numel,
+                        p.scores_numel,
+                    ),
+                    (
+                        p.av_call(i).unwrap(),
+                        p.scores_numel,
+                        p.io_numel,
+                        p.io_numel,
+                    ),
                 ] {
                     let span = |ly: &MatrixLayout| {
                         if ly.transposed {
@@ -593,7 +652,7 @@ mod tests {
                 }
             }
             for q in 0..4 {
-                let c = p.proj_call(q);
+                let c = p.proj_call(q).unwrap();
                 assert_eq!((c.m, c.n, c.k), (p.bl, e, e));
                 assert_eq!(c.bias_offset, p.b_offsets[q]);
             }
@@ -664,7 +723,7 @@ mod tests {
             // chain: strided view を GEMM 模型へ。
             let mut scores = vec![0.0f32; p.scores_numel];
             for i in 0..p.head_pairs() {
-                let c = p.qk_call(i);
+                let c = p.qk_call(i).unwrap();
                 let out = tiled_gemm_model(
                     (&qs, c.a_offset, c.a_layout),
                     (&k, c.b_offset, c.b_layout),
@@ -676,7 +735,7 @@ mod tests {
             softmax_rows(&mut weights, l);
             let mut attn = vec![0.0f32; p.io_numel];
             for i in 0..p.head_pairs() {
-                let c = p.av_call(i);
+                let c = p.av_call(i).unwrap();
                 let out = tiled_gemm_model(
                     (&weights, c.a_offset, c.a_layout),
                     (&v, c.b_offset, c.b_layout),
