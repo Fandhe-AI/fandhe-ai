@@ -540,7 +540,9 @@ impl CudaBackendOps {
         // `k_g = (cin/groups)*kh*kw == 0` で出力が空でないとき、Tape・CPU は k=0 の GEMM（ゼロ＋bias）として
         // 動くが、常駐経路は im2col・GEMM の k=0 起動列を持たず（実機で確かめていない）、起動後に
         // `InvalidArgument` を返すと書き込み後の失敗になりうる。driver に触れる前・出力確保の前に
-        // `Unsupported`（呼び出し側のホストフォールバックへ委ねる。#4563 R6）で拒否する。
+        // `Unsupported`（#4563 R6）で拒否する。常駐チェーン（autodiff の `conv_eval.rs`）は部品の
+        // `Unsupported` をホストへ戻さないため、この形状では fit が止まる（Tape はゼロ＋bias を返す。
+        // 所有者が 2026-11-28 に挙動差として受け入れた）。
         if out_numel != 0 && conv_k_g_is_zero(w_shape, params.kernel_size()) {
             return Err(BackendError::Unsupported(format!(
                 "{NAME}: K_g == 0 (cin/groups * kh * kw == 0) with non-empty output is not supported \

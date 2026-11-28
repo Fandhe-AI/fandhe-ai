@@ -204,6 +204,8 @@ fn wr_based(s: &mut Option<CudaSlice<f32>>, n: usize) -> Result<BasedArgMut<'_>,
 /// 数値を作らず、既存のホスト確保の上限 `HOST_STAGING_CAP_BYTES`（256 MiB）を再利用する。超過・バイト数の
 /// overflow は [`CudaError::UnsupportedLaunchLayout`]（`map_mha_device_error` で `Unsupported` に写り、
 /// 呼び出し元は確保・起動の前に `?` で返す）。これにより常駐 MHA の対象形状は `B*L*E <= 64Mi` 要素に限られる。
+/// 常駐チェーンは `Unsupported` をホストへ戻さないため、超過形状では fit が止まる（Tape は処理する。
+/// 所有者が 2026-11-28 に挙動差として受け入れた）。
 pub(crate) fn check_scale_prep_len(n: usize) -> Result<(), CudaError> {
     let cap = crate::host_staging::HOST_STAGING_CAP_BYTES;
     let bytes = (n as u64).checked_mul(std::mem::size_of::<f32>() as u64);

@@ -660,13 +660,13 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - `launch_row_kernel_f32_into` の `validate_row_kernel_alignment` は判定式を変えず、型が持つ offset を渡す。
 - `launch_tiled_f32_batched_into` は、バッチループの最初の起動より前に `check_batched_base_alignment` を呼ぶ。Pipeline 対象形状（`n % 4 == 0 && k % 4 == 0`）で A・B のどちらかの base offset が 4 の倍数でなければ `UnsupportedLaunchLayout`（`Unsupported` へ写像）。これは §22.3-1 の所有者決定（cp.async の整列を満たさない view の offset は起動前に `Unsupported`、staging しない）を、バッチ GEMM の B 側にも当てはめたもの。カーネル選択（`tiled_f32_kernel_kind`）は従来 `a_offset` だけを見て B は先頭を暗黙に前提としていた。
 - 既存の呼び出し元（ホスト版・MHA）はすべて base 0 を渡す。カーネル選択とバッチごとの `a_offset`（`base + i*m*k`）は改修の前後で同じで、新しい拒否に当たる構成はない。
-- **範囲外（申し送り。起票はしていない）**: `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset`（#1164 からの既存設計。`ops.rs` の `w.offset()`、`im2col.rs` の `weight_offset` など）は本イシューでは変えていない。同じ型へ寄せるかは所有者の判断を待つ。
+- **範囲外（#4573 で扱う）**: `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset`（#1164 からの既存設計。`ops.rs` の `w.offset()`、`im2col.rs` の `weight_offset` など）は本イシューでは変えていない。同じ型へ寄せることは、所有者が 2026-11-28 のチャットでの回答で #4573 へ回すと決定した（本 PR では扱わない）。
 
 ### 23.4 `prepare_scale` の上限（R3）
 
 `mha.rs::check_scale_prep_len` が、ロック・ホスト確保・H2D より前に、`B*L*E` 個の f32 のバイト数（`checked_mul`）を `HOST_STAGING_CAP_BYTES` と比べる。超過とバイト数の overflow は `UnsupportedLaunchLayout`（`map_mha_device_error` で `Unsupported`）で、autodiff の 3 か所は確保・起動の前に `?` で返す。ホストの `vec![scale; n]` は上限により最大 256 MiB に抑えられる（それでも確保に失敗すれば abort しうる点は変わらない）。
 
-- **所有者の確認事項（承認済みではない）**: 上限の導入で、CUDA の常駐 MHA の対象形状は `B*L*E <= 64Mi` 要素に狭まる。新しい数値は作らず既存の上限を再利用した。リソースの上限であって tolerance・guardrail の閾値ではないが、狭まる範囲の判断は所有者に確認してほしい。
+- **所有者決定（出典: 2026-11-28 チャットでの回答）**: 上限の導入で、CUDA の常駐 MHA の対象形状は `B*L*E <= 64Mi` 要素に狭まる。新しい数値は作らず既存の上限を再利用した。リソースの上限であって tolerance・guardrail の閾値ではない。常駐チェーン（`conv_eval.rs:28-29`・`:490`）は部品の `Unsupported` をホストへ戻さないため、超過形状では fit が止まる（Tape は処理する）。この Tape との挙動差を所有者は受け入れた。fail-closed で止まるだけで、誤った値は返さない。
 
 ### 23.5 CU-5 の上書き契約のテスト（R5）
 
@@ -679,6 +679,7 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 - `ops.rs::conv2d_forward_device_core`: `i32` 上限の検査の直後、driver に触れる処理より前（GPU 非依存のテストあり）。出力が空なら従来どおり。
 - `im2col.rs::launch_conv2d_forward`: 空出力の早期 return の後、重み整列の検査・capture 検査・ワークスペース確保・最初の起動より前に `UnsupportedLaunchLayout`（多層防御）。
 - `conv_train.rs` は、最初の dW を勾配バッファへ書く前の forward の `Unsupported` を、書き込み前のフォールバック条件としてそのまま返す（poison しない）。`conv_eval.rs` も `Unsupported` をそのまま返す。
+- **所有者決定（出典: 2026-11-28 チャットでの回答）**: この `Unsupported` により、常駐チェーン（`conv_eval.rs:28-29`・`:490`。部品の `Unsupported` をホストへ戻さない）では `k_g == 0` かつ出力が空でない形状の fit が止まる。Tape はゼロ＋bias を返すため挙動差になるが、所有者は受け入れた。fail-closed で止まるだけで、誤った値は返さない。
 
 ### 23.7 unsafe の数
 
@@ -694,10 +695,29 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 
 ### 23.9 security-auditor の再監査
 
-**独立した security-auditor の再監査は、この実装コミットの時点では未実施**（実装エージェントの自己確認だけ）。push 前の review フェーズで依頼し、結果をこの節と PR 本文に追記する。承認済みとは書かない。
+- **状態: 実施済み（2026-11-28）**。対象 head は `7187b2cceed4f5c4de0c509362f2bfd287436d0e`。静的突合のみで、実機・NVRTC での確認は含まない。
+- 判定: マージ可（P0・P1 なし）。`unsafe` 数は 206 → 206（diff で `unsafe` を含む追加行はコメントのみ）。公開面の変更なし（新しい型はすべて `pub(crate)`）。依存・spec の変更なし。条件 3・4・5(f)・5(g)・8・9 は維持。
+- #4563 の P2 の対応状況:
 
-自己確認した点（静的な読み。監査の代わりではない）:
+| P2 | 状況 |
+|----|------|
+| pooling の別バッファ前提 | 直った（7 関数に doc を追記。実行時の検査は入れない） |
+| softmax の offset を型で縛る | 直った（`BasedArg`／`BasedArgMut` は offset を申告して作るコンストラクタを持たない） |
+| gemm の `a_offset` | 一部。`launch_tiled_f32_batched_into` は直した。`launch_tiled_f32_resident` 系は #4573 へ持ち越し |
+| `prepare_scale` の上限 | 直った（`mha.rs` の `check_scale_prep_len`） |
+| §20.1・§20.4 の訂正 | 直った |
+| CU-5 の上書き契約テスト | 一部（mock 上で構造を見るテスト。カーネル自体の確認は #4509） |
+| Bugbot の zero-channel conv | 直った（`ops.rs` で driver と確保の前に `Unsupported`） |
 
+- 再監査で出た新しい P2 と扱い:
+  1. `ops.rs` の `k_g == 0` 拒否のコメントが「ホストフォールバックへ委ねる」と書いていたが、常駐チェーンはホストへ戻さない。**本 PR で直した**（コメントのみ。挙動は不変）。Tape との挙動差は 23.4・23.6 に記録した
+  2. CU-5 のテストは mock 上の契約確認だけ。**#4509** で実機確認する
+  3. `check_batched_base_alignment` が `tiled_pipeline.is_some()` を見ない保守的な判定。**#4573**
+  4. `im2col.rs` の `k_g == 0` 検査が他の検査より後にある。**#4573**
+- 所有者決定（出典: 2026-11-28 チャットでの回答）: (1) 小さな P2 は直し、残りは持ち越してマージする。(2) MHA の上限と `k_g == 0` の `Unsupported` による Tape との挙動差 2 件を受け入れ、記録に残す。(3) `launch_tiled_f32_resident` 系の offset を型で縛る件は #4573 で扱う。
+- 所有者の承認を要する新設・緩和はない。tolerance・閾値・baseline に差分はない。
+
+実装時の自己確認（静的な読み。監査の代わりではない）:
 - `unsafe` の差分に追加はなく、`unsafe` ブロックの内側（SAFETY コメントの前提・引数列・起動 config）は触っていない
 - 新しい拒否（バッチ GEMM の base 整列・`prepare_scale` の上限・`k_g == 0`）はいずれも最初の起動・出力確保の前にあり、`checked_mul`／`checked_add` を使って panic しない
 - `BasedArg` に、任意の `CudaArg` と offset から作るコンストラクタはない
