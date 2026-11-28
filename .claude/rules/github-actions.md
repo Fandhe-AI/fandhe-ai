@@ -26,7 +26,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 
 ## 発火条件の方針
 
-- `ci.yml`: `pull_request`（`branches: [main]`）と `push`（`branches: [main]`）。push は Markdown のみの変更なら `paths`（否定パターン）で起動しない。`site/**`・`crates/**` は docs-site のテスト・doc 属性が実読込しうるため、また `docs/` 配下の `.json`（テスト入力）・`.sh` は文書ではないため、省略対象にしない
+- `ci.yml`: `pull_request`（`branches: [main]`）と `push`（`branches: [main]`）。push には `paths` / `paths-ignore` を付けず、main への push は変更ファイルによらず全体を検査する（組織の CI 方針 Fandhe-AI/actions#227。2026-11-28 に Markdown のみの push を省く `paths` を外した）。省略するのは PR だけ（上の `ci-detect.sh`・`skip-globs`）
 - `concurrency`: PR は `cancel-in-progress: true`。release / pages-deploy（`release.yml`・`release-all.yml`・`docs-site.yml`）は取り消さない
     - **例外は `ci.yml` の main への push だけ**（オーナー判断 2026-11-28。組織の CI 方針 Fandhe-AI/actions#227）: `ci.yml` は main への push の run も、新しい push で古い run を取り消してよい。式は `cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}` の形で、group（`ci-${{ github.workflow }}-${{ github.ref }}`）は変えない。main への push は常に全体を検査し、置き換えられた commit の検査は main の先端の run（後の commit を含めて全体を検査する）と `main-red-notify.yml`（main への push の最新の run が success 以外なら Issue で通知）が担う。target キャッシュの保存はキー未保存時の 1 回だけで、キーがソースを含まない（toolchain 版数と `Cargo.lock`）ため、最後まで走った新しい run が同じキーで保存する
     - 例外の条件を外れるものは従来どおり規約違反とする: `ci.yml` 以外の workflow の push の取り消し、deploy・release・publish・タグ更新の workflow の取り消し、schedule・`workflow_dispatch` の run を新たに取り消し対象にすること（既存の `verification-gate-bench.yml` の、同じ workflow の重複起動を取り消す設定は従来どおり）、main 以外のブランチへの push の取り消し、`main-red-notify.yml` を外したままの main の取り消し
@@ -132,4 +132,4 @@ gh run view <run-id> --json jobs -q '.jobs[]|{name,s:((.completedAt|fromdate)-(.
 | `release.yml` / `release-all.yml` | 手動 | verify 約 1〜2 分（publish 時は承認待ちを含み最大 4 時間） |
 | `main-red-notify.yml` | `CI` の完了（main への push の run） | 2026-11-28 追加（棚卸しの後）。マージ後の最初の run で計測する |
 
-直近 40 件の main コミットのうち 39 件が docs 系の変更（多くは Markdown）だったため、Markdown のみの push は CI を起動せず、PR は固有ジョブの cargo 系ステップを省く。
+直近 40 件の main コミットのうち 39 件が docs 系の変更（多くは Markdown）だったため、PR は固有ジョブの cargo 系ステップを省く（Markdown のみの変更の場合）。main への push は #227 で Markdown のみでも全体を検査する方針に改めた（この集計は改定前の記録）。

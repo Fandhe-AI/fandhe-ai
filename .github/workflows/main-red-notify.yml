@@ -8,8 +8,8 @@
 #   最新の push の run で行う（新しい push に置き換えられて cancel された run は通知しない）。
 #   success 以外（failure・cancelled・timed_out・skipped など）は起票する。ci.yml の push の run は
 #   集約ジョブ `ci-complete` が `always()` で必ず動くため、run 全体が skipped にはならない
-# - ci.yml の push は `paths` で Markdown のみの変更を起動しない。その push では CI の run が
-#   できないため、直前の run の結果が最新として残る（Issue も次のコードの push まで残る）
+# - ci.yml の main への push は変更ファイルによらず必ず起動する（`paths` を付けない。
+#   Fandhe-AI/actions#227）ため、Markdown のみの push でも最新の run の結果で判定される
 # - 監視する workflow の ID（327853482 = ci.yml の `CI`）は、ジョブの `if` と `workflow-id` の
 #   両方に固定で書く（`workflows:` は名前で購読するため、同じ名前の別 workflow の完了でも
 #   起動されうる）。ci.yml の作り直しで ID が変わったら両方を書き換え、ci.yml の `name:` を
