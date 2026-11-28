@@ -633,7 +633,7 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 | crate 全体 | 206 | 206 |
 | `im2col.rs` | 2 | 2 |
 | `ops.rs` | 0 | 0 |
-| `gemm.rs` | 29 | 29（safe の `stream()` アクセサを 1 つ足しただけ） |
+| `gemm.rs` | 28 | 28（safe の `stream()` アクセサを 1 つ足しただけ。旧記載の「29」は誤りで、`origin/main` と HEAD をコメント行除外で数えた実測は 28） |
 | `reduce.rs` | 12 | 12（変更なし） |
 
 | ブロック | 所属関数 | 到達カーネル | 可視性 | CU の行 |
@@ -688,6 +688,16 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
   - `backend-cuda/tests/conv2d_backward_device_real_device.rs`（dW・db・dX を同一デバイスの Tape 合成と `to_bits()` 完全一致で比較。Pipeline・Classic、N = 1・3、groups・depthwise・1x1・stride > kernel・padding・dilation、特殊値〈±0・NaN・Inf・相殺列〉、db あり・なし、db が dW の前の配置、`g` の非整列拒否、ワークスペースの再利用、`N = 0`）の 3 件が通った。
   - facade の学習の同一デバイス比較 `cuda_conv_chain_training_matches_tape_bitwise`・`cuda_conv_flatten_linear_matches_tape_bit_exact`・`cuda_conv_pool_flatten_linear_matches_tape_bit_exact`・`cuda_conv_pool_chain_matches_tape_bit_exact`（いずれも `Cmp::BitExact`。判定は緩めていない）が通った。
-  - **これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9）。GB10 は未実測で、正式な記録は #4509。tolerance・閾値・baseline は変更していない（承認条件 8）。
+  - **これはローカルでの参考実行であり、実機検証済みではない**（承認条件 9。#4509 まで未達）。GB10 は未実測で、正式な記録は #4509。tolerance・閾値・baseline は変更していない（承認条件 8）。
 - 未検証・範囲外: GB10 の実測、bit 不一致が出た場合の判定方式の所有者判断（#4509）、`fit_on` の CUDA 解放（#4510）、Graph capture 中の Conv2d 常駐部品、dW を N 軸で融合する性能改善、`residual_add_device_tracked` の CUDA 実装（§12 で範囲外・未起票）。
-- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。この環境には security-auditor を呼び出す手段がなく、独立した再監査は**未実施**である。PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
+- 再監査（承認条件 2）: 実施済み（2026-11-28）。結果は §23.8。
+
+### 23.8 security-auditor の再監査（承認条件 2）
+
+- **状態: 実施済み（2026-11-28）**。対象は head `bba11abd71a9598fc3201fdb54fd6f9431d5fa09`（base `origin/main` `7f54c1b2c`）。静的な突合だけで、実機・NVRTC・ビルドは実行していない。
+- **判定: マージ可（P0・P1 なし）**。条件 7 の一覧を PR 本文へ転記することを条件とした（転記済み）。
+- `unsafe` の数（backend-cuda crate 全体 src＋tests、コメント除外）: 206 → 206。`im2col.rs` 2 → 2、`ops.rs` 0 → 0、`gemm.rs` 28 → 28、`reduce.rs` 12 → 12。変更は `run_col2im_f32` の `unsafe` ブロック 1 つを `launch_col2im_kernel`（private。到達カーネルは `col2im_f32` のみ）へ移したことだけ。N-1〜N-7 の新設はなく、`kernels_*.rs` は無変更。`gemm.rs` の `stream()` は safe な `pub(crate)` アクセサの追加。
+- 条件 1〜9: 1 充足（CU-2 のみ。N-4・N-7 は既存の `pub(crate)` ヘルパーの再利用）。2 この監査で充足。3 充足（`launch_col2im_kernel` は `func`・`LaunchConfig` を引数で受けない）。4 充足（`launch_col2im_f32_into` は `validate_im2col_launch` で再検査し、ホスト経路と共有）。5(f) 充足（拒否は起動前で staging なし）。5(g) 充足（scratch は `ConvDeviceWorkspace`。`FencedRetire` は fence 完了後に解放。H2D・D2H は 0）。6 充足。7 部分充足（一覧が §23.1 のみで PR 本文になかった。PR 本文へ転記して閉じた）。8 充足（`BitExact` のまま）。9 充足。
+- P2: (1) PR 本文に条件 7 の一覧がない → 本文へ転記した。(2) §23.1 の `gemm.rs` が 29 → 28 の実測と違う → 訂正した。(3) 「独立再監査は未実施」の記述 → 本節に置き換え、README の索引も更新した。(4) RTX 3060 の実行は参考実行 → 「実機検証済みではない（#4509 まで未達）」を併記した。(5) `check_conv_backward_g_alignment` は Pipeline 選択条件と一致する（dX の B 側 offset は選択関数に渡らず、拒否はこの検査だけが担う。保守側）。(6) `scratch.rs` の `begin_call` は、退避があって fence がない異常系でだけ `synchronize` する（forward〈#4502〉から継承）。(5)(6) は対処不要。
+- 未確認: Pipeline カーネル内部の B・C 側の整列要件、基底確保の 256 バイト整列、f64 縮約・GEMM の bit 一致の実機確認（#4509）。
+- 所有者の承認ではなく監査の結果。所有者は小さな P2 を直し、残りを持ち越してマージする方針とした。
