@@ -33,6 +33,11 @@ use crate::pool::CudaAllocator;
 // 常駐チェーンの CrossEntropy（イシュー #4364）。非公開の起動プリミティブ `launch_three_buffer_resident`
 // を使うため子モジュールにしている（`cross_entropy.rs` 冒頭参照）。
 pub(crate) mod cross_entropy;
+// 常駐チェーンの softmax VJP（イシュー #4578。MHA backward 用）。同じく非公開の起動プリミティブを使う
+// 子モジュール。本番の呼び出し元（ops.rs）は #4579 で入るため、それまで dead code にならないよう
+// `cfg(test)` で外している（`#[allow(dead_code)]` で黙らせない）。#4579 で結線するときに外す。
+#[cfg(test)]
+pub(crate) mod softmax_vjp;
 
 /// elementwise 演算 1 回あたりのブロック次元（1 次元、`EW_BLOCK_DIM` 幅）。
 const EW_BLOCK: (u32, u32, u32) = (EW_BLOCK_DIM, 1, 1);
@@ -843,7 +848,7 @@ struct ThreeBufferLaunch<'a> {
 ///
 /// 二項 elementwise（3 本とも同長）に加え、CrossEntropy（`logits [m*C]`・`targets [m]`・出力）のように
 /// 3 本の長さが異なるカーネルも通せるよう、期待長を `lens` で明示して受ける。呼び出し元は
-/// 本モジュールと子モジュール（`cross_entropy`）だけで、`pub(crate)` には広げない
+/// 本モジュールと子モジュール（`cross_entropy`・`softmax_vjp`）だけで、`pub(crate)` には広げない
 /// （カーネルのシグネチャ一致〈`(a, b, out, int.., float..)`〉は本関数では検査できないため、
 /// 到達範囲を増やさない）。
 ///
@@ -892,6 +897,12 @@ fn launch_three_buffer_resident(
     //   （カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return する）、チャンクの
     //   スレッド添字は `row_loss` の範囲に収まる。backward は 1 スレッド 1 行で `grid = ceil(m / 256)`、
     //   余剰スレッドは `sl >= m` で戻る。
+    // - softmax VJP（`softmax_vjp`。イシュー #4578）: `SoftmaxVjpPlan`（非公開フィールド・`revalidate`
+    //   済みで `rows*cols == numel`）から `lens = [numel; 3]`・`ints = [rows, cols]` を作る。カーネルが
+    //   読み書きする `off + j`（`off = r*cols`、`r < rows`、`j < cols`、`long long`）は `numel` 未満に
+    //   収まり、3 本の長さはちょうど `numel`。起動は 1 スレッド 1 行・`grid = ceil(rows/256)`・共有メモリなしで、
+    //   余剰スレッドは `r >= rows` で戻る。この呼び出し元の追加で到達カーネルが 1 本増える
+    //   （`softmax_vjp_f32`。監査記録 §13・§21.3 (A)）。`unsafe` ブロック自体は増えない。
     // カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
     // `kernels_cross_entropy.rs` 参照）で OOB を防ぐ。前提（本関数では検査できない）: `func` の
     // シグネチャは `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` は
