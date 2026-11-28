@@ -42,7 +42,7 @@ use crate::device::CudaDevice;
 use crate::elementwise::CudaElementwise;
 use crate::error::CudaError;
 use crate::gemm::{CudaGemm, validate_tiled_k_bound};
-use crate::memory::{CudaArg, CudaArgMut};
+use crate::memory::{BasedArg, BasedArgMut, CudaArg, CudaArgMut};
 use crate::scratch::FencedRetire;
 use crate::softmax::{CudaSoftmax, RowKernel};
 use crate::transpose::transpose_rows_fit_grid_y_limit;
@@ -188,6 +188,37 @@ fn wr(s: &mut Option<CudaSlice<f32>>, n: usize) -> Result<CudaArgMut<'_>, CudaEr
     Ok(CudaArgMut::View(s.slice_mut(0..n)))
 }
 
+/// ワークスペースの先頭 `n` 要素（確保の先頭 = offset 0）を [`BasedArg`] として読む（softmax・バッチ GEMM 用）。
+fn rd_based(s: &Option<CudaSlice<f32>>, n: usize) -> Result<BasedArg<'_>, CudaError> {
+    let s = s.as_ref().ok_or_else(missing)?;
+    BasedArg::head(s, n).map_err(|_| missing())
+}
+
+/// [`rd_based`] の書き込み版。
+fn wr_based(s: &mut Option<CudaSlice<f32>>, n: usize) -> Result<BasedArgMut<'_>, CudaError> {
+    let s = s.as_mut().ok_or_else(missing)?;
+    BasedArgMut::head_mut(s, n).map_err(|_| missing())
+}
+
+/// `prepare_scale` が作るホストバッファ（`n` 要素の f32）の上限検査（#4563・事後監査 P2）。上限は新しい
+/// 数値を作らず、既存のホスト確保の上限 `HOST_STAGING_CAP_BYTES`（256 MiB）を再利用する。超過・バイト数の
+/// overflow は [`CudaError::UnsupportedLaunchLayout`]（`map_mha_device_error` で `Unsupported` に写り、
+/// 呼び出し元は確保・起動の前に `?` で返す）。これにより常駐 MHA の対象形状は `B*L*E <= 64Mi` 要素に限られる。
+/// 常駐チェーンは `Unsupported` をホストへ戻さないため、超過形状では fit が止まる（Tape は処理する。
+/// 所有者が 2026-11-28 に挙動差として受け入れた）。
+pub(crate) fn check_scale_prep_len(n: usize) -> Result<(), CudaError> {
+    let cap = crate::host_staging::HOST_STAGING_CAP_BYTES;
+    let bytes = (n as u64).checked_mul(std::mem::size_of::<f32>() as u64);
+    if bytes.is_none_or(|b| b > cap) {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: format!(
+                "mha scale preparation: B*L*E={n} f32 elements exceeds the host buffer cap of {cap} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn missing() -> CudaError {
     CudaError::ContextCacheUnavailable {
         detail: "mha workspace buffer missing after ensure (internal error)".to_string(),
@@ -271,6 +302,8 @@ impl CudaMha {
         let scale = dims.scale();
         let bits = scale.to_bits();
         let n = dims.io_numel();
+        // ホストの `vec![scale; n]` が無制限に膨らむのを、ロック・確保・H2D より前に拒否する（#4563 R3）。
+        check_scale_prep_len(n)?;
         let mut guard = self.ws.lock().map_err(|_| poisoned())?;
         let ws = &mut *guard;
         ws.retire.begin_call(&self.stream);
@@ -414,8 +447,8 @@ impl CudaMha {
         }
         // ④ scores = q_scaled @ k^T（m=L・n=L・k=Dh、バッチ B*H）
         gemm.launch_tiled_f32_batched_into(
-            &rd(qh, n)?,
-            &rd(kt, n)?,
+            &rd_based(qh, n)?,
+            &rd_based(kt, n)?,
             &mut wr(scores, nscores)?,
             b * h,
             (l32, l32, dh32),
@@ -423,15 +456,15 @@ impl CudaMha {
         // ⑤ 最終軸 softmax（Tape の `run_softmax_f32` と同じ `scale = log2(e)`・同じカーネル。offset は 0）
         softmax.launch_row_kernel_f32_into(
             RowKernel::Softmax,
-            (&rd(scores, nscores)?, 0),
-            (&mut wr(weights, nscores)?, 0),
+            &rd_based(scores, nscores)?,
+            &mut wr_based(weights, nscores)?,
             std::f32::consts::LOG2_E,
             (b * h * l, l),
         )?;
         // ⑥ attn = weights @ v（m=L・n=Dh・k=L、バッチ B*H）
         gemm.launch_tiled_f32_batched_into(
-            &rd(weights, nscores)?,
-            &rd(vh, n)?,
+            &rd_based(weights, nscores)?,
+            &rd_based(vh, n)?,
             &mut wr(attn, n)?,
             b * h,
             (l32, dh32, l32),
@@ -541,6 +574,20 @@ fn merge_heads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `check_scale_prep_len`（#4563）: 上限ちょうどは可、超過・overflow は `UnsupportedLaunchLayout`。
+    #[test]
+    fn scale_prep_len_is_capped_by_host_staging_cap() {
+        let cap_elems = (crate::host_staging::HOST_STAGING_CAP_BYTES / 4) as usize;
+        assert!(check_scale_prep_len(0).is_ok());
+        assert!(check_scale_prep_len(cap_elems).is_ok());
+        for n in [cap_elems + 1, usize::MAX] {
+            assert!(matches!(
+                check_scale_prep_len(n),
+                Err(CudaError::UnsupportedLaunchLayout { .. })
+            ));
+        }
+    }
 
     #[test]
     fn dims_accepts_ordinary_shapes() {

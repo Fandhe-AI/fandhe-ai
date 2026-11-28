@@ -402,6 +402,13 @@ impl CudaIm2col {
     /// バッファで、H2D・D2H・同期はしない。`ops.rs` の事前検査には頼らず、rank・groups 整除・
     /// `k_g`・`P`・`N` の整合と、バッファ長の**等値**をここで検査する（`>=` に緩めない）。
     /// `out` 要素数 0 は何もせず `Ok`。
+    ///
+    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
+    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
+    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
+    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
+    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
+    /// 確かめる（呼び出し元の表は監査記録 §23）。
     pub(crate) fn launch_im2col_f32_into(
         &self,
         input: &CudaArg<'_>,
@@ -826,6 +833,15 @@ impl CudaIm2col {
         }
         if numel_out == 0 {
             return Ok(());
+        }
+        // `k_g == 0`（出力は空でない）は Tape・CPU では k=0 の GEMM（ゼロ＋bias）だが、本経路は k=0 の
+        // 起動列を持たない。ワークスペース確保・最初の起動より前に `UnsupportedLaunchLayout` で拒否する
+        // （`ops.rs::conv2d_forward_device_core` と同じ判定の多層防御。#4563 R6）。
+        if k_g == 0 {
+            return Err(CudaError::UnsupportedLaunchLayout {
+                detail: "conv2d forward: K_g == 0 with non-empty output is not supported"
+                    .to_string(),
+            });
         }
         check_conv_weight_alignment(bias.is_some(), weight_offset, p, k_g)?;
         if context_cache::is_capturing_on_current_thread(self.ordinal) {

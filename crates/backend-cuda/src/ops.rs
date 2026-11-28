@@ -537,6 +537,18 @@ impl CudaBackendOps {
                 "{NAME}: output numel={out_numel} must fit in i32 (kernel argument type)"
             )));
         }
+        // `k_g = (cin/groups)*kh*kw == 0` で出力が空でないとき、Tape・CPU は k=0 の GEMM（ゼロ＋bias）として
+        // 動くが、常駐経路は im2col・GEMM の k=0 起動列を持たず（実機で確かめていない）、起動後に
+        // `InvalidArgument` を返すと書き込み後の失敗になりうる。driver に触れる前・出力確保の前に
+        // `Unsupported`（#4563 R6）で拒否する。常駐チェーン（autodiff の `conv_eval.rs`）は部品の
+        // `Unsupported` をホストへ戻さないため、この形状では fit が止まる（Tape はゼロ＋bias を返す。
+        // 所有者が 2026-11-28 に挙動差として受け入れた）。
+        if out_numel != 0 && conv_k_g_is_zero(w_shape, params.kernel_size()) {
+            return Err(BackendError::Unsupported(format!(
+                "{NAME}: K_g == 0 (cin/groups * kh * kw == 0) with non-empty output is not supported \
+                 by the resident conv2d forward"
+            )));
+        }
 
         let resident_generations = [
             Some(input.generation()),
@@ -3048,6 +3060,15 @@ fn with_conv_grad_views<R>(
 /// 常駐 Conv2d forward（`im2col.rs::CudaIm2col::launch_conv2d_forward`）のエラーを `BackendError`
 /// へ写す（イシュー #4502）。上限超過は `Unsupported`、形状・長さの内部契約違反は
 /// `InvalidArgument`（`map_im2col_error` の `ElementCountOverflow` 写像と違い詳細を保つ）。
+/// 重み形状 `[cout, cin/groups, kh, kw]` と kernel_size から `k_g == 0`（`w_shape[1]*kh*kw` が 0。
+/// overflow は 0 ではない扱い）かを返す（driver 非依存。#4563 R6）。
+fn conv_k_g_is_zero(w_shape: &[usize], kernel: [usize; 2]) -> bool {
+    w_shape[1]
+        .checked_mul(kernel[0])
+        .and_then(|v| v.checked_mul(kernel[1]))
+        .is_some_and(|v| v == 0)
+}
+
 fn map_conv_forward_error(err: CudaError) -> BackendError {
     match err {
         CudaError::Im2colSizeLimitExceeded { .. }
@@ -12842,6 +12863,18 @@ mod tests {
                 "{act:?}: {r:?}"
             );
         }
+    }
+
+    /// #4563 R6: `k_g == 0`（cin/groups == 0）で出力が空でないときは、driver に触れる前に `Unsupported`。
+    #[test]
+    fn conv2d_forward_device_rejects_zero_k_g_before_driver() {
+        assert!(conv_k_g_is_zero(&[1, 0, 2, 2], [2, 2]));
+        assert!(!conv_k_g_is_zero(&[1, 1, 2, 2], [2, 2]));
+        assert!(!conv_k_g_is_zero(&[1, usize::MAX, 2, 2], [2, 2]));
+        let ordinal = unique_test_ordinal();
+        let x = empty_buf(ordinal, vec![1, 0, 3, 3], 0);
+        let r = conv_forward_with(ordinal, &x, &[1, 0, 2, 2], None, Activation::None);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
     }
 
     #[test]
