@@ -9,18 +9,22 @@
 //! （`fandhe_ai_tensor_core::BackendOps::rmsnorm_backward`／
 //! `layer_norm_backward` の CUDA 実装）から直接呼ばれる。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig, PushKernelArg,
+};
 
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
+use crate::gemm::CudaGemm;
 use crate::kernels_norm_backward::{
     LAYER_NORM_BWD_DWDB_F32, LAYER_NORM_BWD_DX_F32, RMSNORM_BWD_DW_NEW_F32, RMSNORM_BWD_DX_NEW_F32,
 };
-use crate::memory::readback;
+use crate::memory::{CudaArg, CudaArgMut, readback};
 use crate::nvrtc::compile_ptx;
+use crate::scratch::FencedRetire;
 
 /// dx カーネル（1 CTA = 1 warp = 1 行）の block 幅。`kernels_layer_norm.rs::
 /// LAYER_NORM_BLOCK_DIM`（`layer_norm.rs`）と同じ 32（1 warp）固定。
@@ -129,6 +133,22 @@ pub struct CudaNormBackward {
     rmsnorm_dw: CudaFunction,
     layer_norm_dx: CudaFunction,
     layer_norm_dwdb: CudaFunction,
+    /// 常駐チェーン（LayerNorm backward）の scratch（イシュー #4505）。
+    ws: Mutex<LnBwdWorkspace>,
+}
+
+/// 常駐 LayerNorm backward の scratch（承認条件 5(g)。すべて grow-only で offset 0 から使う）。
+/// `mean`／`rstd` は dx カーネルが全 `rows` 行を書く `f64`、`gt` は転置した `g`（Transposed のときだけ確保）、
+/// `zeros` は `w` が無いときの読み取り専用ダミー、`sink_w`／`sink_b` は dγ／dβ の片側だけが要るとき
+/// 書かれない側へ渡すダミー（カーネルは書かない。2 本は同時に `__restrict__` 引数になるため別バッファ）。
+struct LnBwdWorkspace {
+    mean: Option<CudaSlice<f64>>,
+    rstd: Option<CudaSlice<f64>>,
+    gt: Option<CudaSlice<f32>>,
+    zeros: Option<CudaSlice<f32>>,
+    sink_w: Option<CudaSlice<f32>>,
+    sink_b: Option<CudaSlice<f32>>,
+    retire: FencedRetire,
 }
 
 impl CudaNormBackward {
@@ -168,6 +188,15 @@ impl CudaNormBackward {
             rmsnorm_dw,
             layer_norm_dx,
             layer_norm_dwdb,
+            ws: Mutex::new(LnBwdWorkspace {
+                mean: None,
+                rstd: None,
+                gt: None,
+                zeros: None,
+                sink_w: None,
+                sink_b: None,
+                retire: FencedRetire::new(),
+            }),
         })
     }
 
@@ -288,6 +317,297 @@ impl CudaNormBackward {
         })
     }
 
+    /// LayerNorm backward の dx 起動だけを行う（H2D・D2H・同期なし。イシュー #4505。承認済み移設 CU-4:
+    /// `run_layer_norm_backward_f32` の dx `unsafe` ブロックを本関数へ移しただけで、到達カーネル
+    /// `layer_norm_bwd_dx_f32`・引数列・起動 config は不変）。ホスト経路と常駐経路
+    /// （[`Self::launch_layer_norm_backward`]）が共有する。
+    ///
+    /// 呼び出し側は `CudaFunction`・起動 config を渡せない（承認条件 3。単一 warp 前提の
+    /// `NORM_BWD_DX_BLOCK_DIM` は本ファイルの定数のまま）。起動前に [`validate_norm_backward_launch`] を
+    /// 再実行し、`x`・`dy`・`dx` = `rows*hidden`・`w`（ダミー含む）= `hidden`・`mean`・`rstd` = `rows` を
+    /// **等値**で検査する（承認条件 4）。`mean`／`rstd` は `f64` のため [`CudaArg`] を一般化せず cudarc の
+    /// `CudaViewMut<f64>` のまま受ける（監査 §3 (d)）。カーネルは `lane == 0` が全 `rows` 行を書くので
+    /// 初期化は要らない。入出力は互いに別バッファ（`__restrict__`）。
+    pub(crate) fn launch_layer_norm_bwd_dx_into(
+        &self,
+        (x, w, dy): (&CudaArg<'_>, &CudaArg<'_>, &CudaArg<'_>),
+        dx: &mut CudaArgMut<'_>,
+        (mean, rstd): (&mut CudaViewMut<'_, f64>, &mut CudaViewMut<'_, f64>),
+        (rows, hidden): (usize, usize),
+        eps: f32,
+        has_weight: bool,
+    ) -> Result<(), CudaError> {
+        validate_norm_backward_launch(rows, hidden, x.len(), dy.len(), Some(w.len()), eps)?;
+        if dx.len() != x.len() || mean.len() != rows || rstd.len() != rows {
+            return Err(CudaError::InvalidRmsNormShape {
+                detail: format!(
+                    "layer_norm backward dx buffer lengths mismatch: dx={}, mean={}, rstd={} \
+                     (rows={rows}, rows*hidden={})",
+                    dx.len(),
+                    mean.len(),
+                    rstd.len(),
+                    x.len()
+                ),
+            });
+        }
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let rows_i = rows as i32;
+        let hidden_i = hidden as i32;
+        let has_weight_i = i32::from(has_weight);
+        let cfg = LaunchConfig {
+            grid_dim: (rows_i as u32, 1, 1),
+            block_dim: (NORM_BWD_DX_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: 承認済み移設 CU-4（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // `x`・`dy`・`dx` は `rows*hidden` 要素、`w` は `hidden` 要素（`has_weight` が偽のときは
+        // デリファレンスされないダミー）、`mean`／`rstd` は `rows` 要素の `f64` であることを上で等値検査
+        // 済み。カーネルは `lane == 0` のときのみ `row` の範囲内へ `mean`／`rstd` を書き、
+        // `if (row >= rows) return;` で grid 超過を弾く（REQ-8）。寸法は `i32` 範囲検査済み。
+        // 呼び出し側は関数・起動 config を差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(&self.layer_norm_dx);
+            x.push(&mut builder);
+            w.push(&mut builder);
+            dy.push(&mut builder);
+            dx.push(&mut builder);
+            builder
+                .arg(mean)
+                .arg(rstd)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&eps)
+                .arg(&has_weight_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// LayerNorm backward の dγ／dβ 起動だけを行う（H2D・D2H・同期なし。イシュー #4505。承認済み移設
+    /// CU-5: `run_layer_norm_backward_f32` の dwdb `unsafe` ブロックを本関数へ移しただけで、到達カーネル
+    /// `layer_norm_bwd_dwdb_f32`・引数列・起動 config は不変）。
+    ///
+    /// `mean`／`rstd` は [`Self::launch_layer_norm_bwd_dx_into`] の出力で、**同一ストリームの投入順**に
+    /// 依存する（呼び出し側が dx の直後に積む）。`dw`／`db` は書かない側も `hidden` 要素のダミーを
+    /// 渡す（`has_weight`／`has_bias` が偽の側はカーネルが書かない）。カーネルは `dw[col] =`
+    /// （上書き）で、累積は `f64`（`coding-rust.md` の勾配の長軸縮約契約）。
+    /// 起動前に `x`・`dy` = `rows*hidden`・`mean`・`rstd` = `rows`・`dw`・`db` = `hidden` を等値で検査する。
+    pub(crate) fn launch_layer_norm_bwd_dwdb_into(
+        &self,
+        (x, dy): (&CudaArg<'_>, &CudaArg<'_>),
+        (mean, rstd): (&CudaView<'_, f64>, &CudaView<'_, f64>),
+        (dw, db): (&mut CudaArgMut<'_>, &mut CudaArgMut<'_>),
+        (rows, hidden): (usize, usize),
+        (has_weight, has_bias): (bool, bool),
+    ) -> Result<(), CudaError> {
+        validate_norm_backward_launch(rows, hidden, x.len(), dy.len(), None, 0.0)?;
+        if mean.len() != rows || rstd.len() != rows || dw.len() != hidden || db.len() != hidden {
+            return Err(CudaError::InvalidRmsNormShape {
+                detail: format!(
+                    "layer_norm backward dwdb buffer lengths mismatch: mean={}, rstd={}, dw={}, \
+                     db={} (rows={rows}, hidden={hidden})",
+                    mean.len(),
+                    rstd.len(),
+                    dw.len(),
+                    db.len()
+                ),
+            });
+        }
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let rows_i = rows as i32;
+        let hidden_i = hidden as i32;
+        let has_weight_i = i32::from(has_weight);
+        let has_bias_i = i32::from(has_bias);
+        let cfg = LaunchConfig {
+            grid_dim: (dwdb_grid_dim(hidden), 1, 1),
+            block_dim: (NORM_BWD_DWDB_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: 承認済み移設 CU-5（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // `x`・`dy` は `rows*hidden` 要素、`mean`／`rstd` は `rows` 要素の `f64`（dx 起動が同一ストリームの
+        // 投入順で全行を書き終える）、`dw`／`db` は `hidden` 要素であることを上で等値検査済み。カーネルは
+        // 1 スレッド 1 列で `if (col >= hidden) return;` により範囲外を弾き、`has_weight`／`has_bias` が
+        // 真の側だけ書く（REQ-8）。寸法は `i32` 範囲検査済み。呼び出し側は関数・起動 config を差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(&self.layer_norm_dwdb);
+            x.push(&mut builder);
+            dy.push(&mut builder);
+            builder.arg(mean).arg(rstd);
+            dw.push(&mut builder);
+            db.push(&mut builder);
+            builder
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&has_weight_i)
+                .arg(&has_bias_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// 常駐チェーンの LayerNorm backward（イシュー #4505）。`g_transposed` なら格納 `[hidden, rows]` の `g` を
+    /// 論理 `[rows, hidden]` へ純粋に転置コピー（演算なし）してから CU-4（dx）→ CU-5（dγ／dβ）を同一ストリームで
+    /// 積む。H2D・D2H・同期なし。`dw`／`db` は `Some` の側だけ書く（上書き）。
+    ///
+    /// 検査・確保（全バッファ長・転置の可否・scratch の拡張と fence の記録）はすべて最初の起動より前に済ませる
+    /// （監査 §3 (a)。ここで `Err` になっても何も書かれない）。scratch を保持するロックは起動を積み終えるまで
+    /// 保持する。CUDA Graph capture 中は拒否する。
+    pub(crate) fn launch_layer_norm_backward(
+        &self,
+        gemm: &CudaGemm,
+        (x, w): (&CudaArg<'_>, Option<&CudaArg<'_>>),
+        (g, g_transposed): (&CudaArg<'_>, bool),
+        dx: &mut CudaArgMut<'_>,
+        (mut dw, mut db): (Option<CudaArgMut<'_>>, Option<CudaArgMut<'_>>),
+        (rows, hidden, eps): (usize, usize, f32),
+    ) -> Result<(), CudaError> {
+        validate_norm_backward_launch(rows, hidden, x.len(), g.len(), w.map(|a| a.len()), eps)?;
+        if dx.len() != x.len()
+            || dw.as_ref().is_some_and(|a| a.len() != hidden)
+            || db.as_ref().is_some_and(|a| a.len() != hidden)
+        {
+            return Err(CudaError::InvalidRmsNormShape {
+                detail: format!(
+                    "layer_norm backward resident buffer lengths mismatch (rows={rows}, hidden={hidden})"
+                ),
+            });
+        }
+        if rows == 0 || hidden == 0 {
+            // dγ／dβ はゼロ（ホスト経路の `vec![0.0; hidden]` と同値。`memset` で H2D ではない）。
+            if hidden > 0 {
+                if let Some(a) = dw.as_mut() {
+                    a.zero_fill(&self.stream)?;
+                }
+                if let Some(a) = db.as_mut() {
+                    a.zero_fill(&self.stream)?;
+                }
+            }
+            return Ok(());
+        }
+        if context_cache::is_capturing_on_current_thread(self.ordinal) {
+            return Err(CudaError::CaptureExclusionRejected {
+                detail: "layer_norm backward resident launch is not supported during CUDA Graph \
+                         capture (scratch workspace must not be baked into a graph)"
+                    .to_string(),
+            });
+        }
+        // 転置の可否は最初の起動・確保より前に確かめる（`Unsupported` を書き込み後に出さない）。
+        let rows_u32 = u32::try_from(rows).ok();
+        let hidden_u32 = u32::try_from(hidden).ok();
+        if g_transposed {
+            let fits = hidden_u32.is_some_and(crate::transpose::transpose_rows_fit_grid_y_limit);
+            if !gemm.transpose_smem_f32_available() || !fits || rows_u32.is_none() {
+                return Err(CudaError::TransposeEntryUnavailable {
+                    detail: format!(
+                        "layer_norm backward: transpose of g unavailable (hidden={hidden}, rows={rows})"
+                    ),
+                });
+            }
+        }
+        let numel = rows * hidden; // `validate_norm_backward_launch` が overflow を除外済み。
+        let mut guard = self
+            .ws
+            .lock()
+            .map_err(|_| CudaError::ContextCacheUnavailable {
+                detail: "CudaNormBackward workspace mutex poisoned".to_string(),
+            })?;
+        let ws = &mut *guard;
+        ws.retire.begin_call(&self.stream);
+        ws.retire.grow_f64(&self.stream, &mut ws.mean, rows)?;
+        ws.retire.grow_f64(&self.stream, &mut ws.rstd, rows)?;
+        if g_transposed {
+            ws.retire.grow_f32(&self.stream, &mut ws.gt, numel)?;
+        }
+        ws.retire.grow_f32(&self.stream, &mut ws.zeros, hidden)?;
+        ws.retire.grow_f32(&self.stream, &mut ws.sink_w, hidden)?;
+        ws.retire.grow_f32(&self.stream, &mut ws.sink_b, hidden)?;
+        ws.retire.finish_retire(&self.stream);
+
+        let LnBwdWorkspace {
+            mean,
+            rstd,
+            gt,
+            zeros,
+            sink_w,
+            sink_b,
+            ..
+        } = ws;
+        let (Some(mean), Some(rstd), Some(zeros), Some(sink_w), Some(sink_b)) = (
+            mean.as_mut(),
+            rstd.as_mut(),
+            zeros.as_ref(),
+            sink_w.as_mut(),
+            sink_b.as_mut(),
+        ) else {
+            return Err(CudaError::ContextCacheUnavailable {
+                detail: "layer_norm backward workspace buffer missing after ensure".to_string(),
+            });
+        };
+        let zero_w = CudaArg::View(zeros.slice(0..hidden));
+
+        // 1. 転置（Transposed のとき）。格納 `[hidden, rows]` → 論理 `[rows, hidden]`。
+        let g_rm_view;
+        let g_rm: &CudaArg<'_> = if g_transposed {
+            let Some(gt) = gt.as_mut() else {
+                return Err(CudaError::ContextCacheUnavailable {
+                    detail: "layer_norm backward transpose scratch missing after ensure"
+                        .to_string(),
+                });
+            };
+            {
+                let mut dst = CudaArgMut::View(gt.slice_mut(0..numel));
+                // 上の検査で `u32` に収まることを確認済み。
+                gemm.launch_transpose_f32_into(
+                    g,
+                    &mut dst,
+                    hidden_u32.unwrap_or(0),
+                    rows_u32.unwrap_or(0),
+                )?;
+            }
+            g_rm_view = CudaArg::View(gt.slice(0..numel));
+            &g_rm_view
+        } else {
+            g
+        };
+
+        // 2. dx（mean／rstd も書く）。
+        {
+            let mut mean_v = mean.slice_mut(0..rows);
+            let mut rstd_v = rstd.slice_mut(0..rows);
+            self.launch_layer_norm_bwd_dx_into(
+                (x, w.unwrap_or(&zero_w), g_rm),
+                dx,
+                (&mut mean_v, &mut rstd_v),
+                (rows, hidden),
+                eps,
+                w.is_some(),
+            )?;
+        }
+
+        // 3. dγ／dβ（どちらかが要るときだけ。書かない側は sink〈hidden 要素〉へ向ける）。
+        if dw.is_some() || db.is_some() {
+            let (has_weight, has_bias) = (dw.is_some(), db.is_some());
+            let mean_r = mean.slice(0..rows);
+            let rstd_r = rstd.slice(0..rows);
+            let mut sink_w_arg = CudaArgMut::View(sink_w.slice_mut(0..hidden));
+            let mut sink_b_arg = CudaArgMut::View(sink_b.slice_mut(0..hidden));
+            let dw_ref = dw.as_mut().unwrap_or(&mut sink_w_arg);
+            let db_ref = db.as_mut().unwrap_or(&mut sink_b_arg);
+            self.launch_layer_norm_bwd_dwdb_into(
+                (x, g_rm),
+                (&mean_r, &rstd_r),
+                (dw_ref, db_ref),
+                (rows, hidden),
+                (has_weight, has_bias),
+            )?;
+        }
+        Ok(())
+    }
+
     /// [`fandhe_ai_tensor_core::BackendOps::layer_norm_backward`] の CUDA
     /// 実装本体。`(dx, dw, db)` を返す（`dw` は `w.is_some()`・`db` は
     /// `has_bias` のときのみ `Some`）。`rows == 0 || hidden == 0` は
@@ -318,11 +638,6 @@ impl CudaNormBackward {
             return Ok((Vec::new(), dw, db));
         }
 
-        let rows_i = rows as i32;
-        let hidden_i = hidden as i32;
-        let has_weight = i32::from(w.is_some());
-        let has_bias_i = i32::from(has_bias);
-
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
             let dy_dev = self.stream.clone_htod(dy)?;
@@ -333,84 +648,39 @@ impl CudaNormBackward {
             let mut dx_dev = self.stream.alloc_zeros::<f32>(x.len())?;
             let mut mean_dev = self.stream.alloc_zeros::<f64>(rows)?;
             let mut rstd_dev = self.stream.alloc_zeros::<f64>(rows)?;
+            // dγ／dβ の確保は dx の起動より前にまとめて済ませる（監査 §3 (a)。値は変わらない並べ替え）。
+            // `w`／`b` いずれか一方のみ必要な場合も、未使用側は `has_weight`／`has_bias == 0` で
+            // 書かれないダミー（`hidden` 要素）を渡す。
+            let mut dw_dev = self.stream.alloc_zeros::<f32>(hidden)?;
+            let mut db_dev = self.stream.alloc_zeros::<f32>(hidden)?;
+            let dims = (rows, hidden);
 
-            let dx_cfg = LaunchConfig {
-                grid_dim: (rows_i as u32, 1, 1),
-                block_dim: (NORM_BWD_DX_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `run_rmsnorm_backward_f32` と同じ根拠（`mean_dev`も
-            // `rstd_dev` と同じ `rows` 要素・`lane==0` 限定書き込み）。
-            unsafe {
-                self.stream
-                    .launch_builder(&self.layer_norm_dx)
-                    .arg(&x_dev)
-                    .arg(&w_dev)
-                    .arg(&dy_dev)
-                    .arg(&mut dx_dev)
-                    .arg(&mut mean_dev)
-                    .arg(&mut rstd_dev)
-                    .arg(&rows_i)
-                    .arg(&hidden_i)
-                    .arg(&eps)
-                    .arg(&has_weight)
-                    .launch(dx_cfg)?;
+            self.launch_layer_norm_bwd_dx_into(
+                (
+                    &CudaArg::Slice(&x_dev),
+                    &CudaArg::Slice(&w_dev),
+                    &CudaArg::Slice(&dy_dev),
+                ),
+                &mut CudaArgMut::SliceMut(&mut dx_dev),
+                (&mut mean_dev.as_view_mut(), &mut rstd_dev.as_view_mut()),
+                dims,
+                eps,
+                w.is_some(),
+            )?;
+            if w.is_some() || has_bias {
+                self.launch_layer_norm_bwd_dwdb_into(
+                    (&CudaArg::Slice(&x_dev), &CudaArg::Slice(&dy_dev)),
+                    (&mean_dev.as_view(), &rstd_dev.as_view()),
+                    (
+                        &mut CudaArgMut::SliceMut(&mut dw_dev),
+                        &mut CudaArgMut::SliceMut(&mut db_dev),
+                    ),
+                    dims,
+                    (w.is_some(), has_bias),
+                )?;
             }
-
-            let mut dw_dev = if w.is_some() {
-                Some(self.stream.alloc_zeros::<f32>(hidden)?)
-            } else {
-                None
-            };
-            let mut db_dev = if has_bias {
-                Some(self.stream.alloc_zeros::<f32>(hidden)?)
-            } else {
-                None
-            };
-            if dw_dev.is_some() || db_dev.is_some() {
-                // `w`／`b` いずれか一方のみ必要な場合も、未使用側は
-                // `has_weight`／`has_bias == 0` で書かれないダミー
-                // （`hidden` 要素）を渡す（dx カーネルの `w` ダミーと同じ
-                // predicated-write 対策——書き込みは条件分岐で完全に
-                // 抑制されるため 1 要素でも安全だが、`alloc_zeros` の
-                // コストは無視できるため hidden 要素で揃える）。
-                let mut dw_scratch = match dw_dev.take() {
-                    Some(buf) => buf,
-                    None => self.stream.alloc_zeros::<f32>(hidden)?,
-                };
-                let mut db_scratch = match db_dev.take() {
-                    Some(buf) => buf,
-                    None => self.stream.alloc_zeros::<f32>(hidden)?,
-                };
-                let grid = dwdb_grid_dim(hidden);
-                let dwdb_cfg = LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (NORM_BWD_DWDB_BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                // SAFETY: `mean_dev`／`rstd_dev` は dx カーネルが全 `rows`
-                // 行分を書き終えている（同一ストリーム上の投入順）。
-                // `dw_scratch`／`db_scratch` は `hidden` 要素確保済みで
-                // `has_weight`／`has_bias` が真の側のみ `col < hidden` の
-                // 範囲へ書く。
-                unsafe {
-                    self.stream
-                        .launch_builder(&self.layer_norm_dwdb)
-                        .arg(&x_dev)
-                        .arg(&dy_dev)
-                        .arg(&mean_dev)
-                        .arg(&rstd_dev)
-                        .arg(&mut dw_scratch)
-                        .arg(&mut db_scratch)
-                        .arg(&rows_i)
-                        .arg(&hidden_i)
-                        .arg(&has_weight)
-                        .arg(&has_bias_i)
-                        .launch(dwdb_cfg)?;
-                }
-                dw_dev = if w.is_some() { Some(dw_scratch) } else { None };
-                db_dev = if has_bias { Some(db_scratch) } else { None };
-            }
+            let dw_dev = w.is_some().then_some(dw_dev);
+            let db_dev = has_bias.then_some(db_dev);
 
             let dx = readback(&self.stream, &dx_dev)?;
             let dw = match dw_dev {

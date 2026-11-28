@@ -760,6 +760,22 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   - **部品単体**（`crates/backend-cpu/tests/layer_norm_device_parity.rs`）: forward は `CpuBackendOps::layer_norm` と、backward は Tape の LayerNorm 逆伝播（dx・dγ・dβ）と bit 一致（相殺する行・NaN・inf を含む。`RowMajor`・`Transposed`・affine の有無）。`grad` の offset 範囲の外は変わらず、dγ・dβ は加算でなく上書き。検査エラー（rank・eps・長さ・offset の不一致／範囲外／overflow／重なり）では `out`・`grad` が不変。
 - **未実装・未実測**: CUDA・Metal・ROCm の LayerNorm 部品は**実装していない**（既定の `Unsupported`。実機 parity は未実測）。既存の LayerNorm カーネルがホストスライス専用の起動経路（`unsafe` の `launch`）しか持たず、デバイス入出力で起動するには新しい `unsafe` の起動ブロックか既存の前提の変更が要るため、§14（新規 `unsafe` は security-auditor の監査と所有者確認へ戻す）に従い本 issue では実装しなかった。着手には監査と所有者の確認が要る。Adam／AdamW × LayerNorm の実デバイス比較は、optimizer 入口を参照してよい facade ファイルの許可リスト（`api_surface`・承認済みの 3 件）の変更が要るため行っていない（ノード版の optimizer 入口もまだない）。
 
+### #4505 の実装結果（常駐チェーンの LayerNorm の CUDA 部品。規範ではない）
+
+- **範囲**: `CudaBackendOps` に `layer_norm_forward_device_tracked`・`_into_tracked`・`layer_norm_backward_device_tracked`・`_into_tracked` を実装した（#4387 の「CUDA は未実装」を解消）。起動は承認済み移設 CU-3・CU-4・CU-5（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）で、新しい `unsafe` はない（crate 全体の前後が同数）。`fit_on` の E1 は変えていない（CUDA の解放は #4510）。
+- **検査・順序**: CPU 部品と同じ検査・同じエラー型・同じ順序。最初の勾配書き込み・起動より前にすべて検査し、転置の可否など `Unsupported` になりうる判定も起動前に置く（チェーン側が書き込み後の `Unsupported` を poison へ変換するため）。
+- **参考実行（RTX 3060・sm_86・x86_64。NVRTC 13 は wheel から一時展開。GB10・ROCm・Metal は未実測。「実機検証済み」ではない）**:
+  - 部品単体（`crates/backend-cuda/tests/layer_norm_device_real_device.rs`。同一デバイスの Tape と `to_bits()` 完全一致）: 全ケースで一致（hidden 1〜257、affine の有無、RowMajor・Transposed、dγ／dβ の逆順配置、NaN・inf・-0.0・巨大値）。
+  - チェーン（`cargo test -p fandhe-ai --release --lib train_step_chain_layer_norm_tests_4387::cuda -- --ignored --nocapture --test-threads=1`）: 対照 MLP（LayerNorm なし）は **MSE で bit 不一致 0**、**CE で 4/408（最大絶対差 1.49e-8）**。LayerNorm を含む構成は **MSE で全構成 bit 不一致 0**（単体・中間・先頭・末尾・連続・batch 1・hidden 70 の端数。`Cmp::BitExact` で固定）、**CE の中間 LayerNorm で 16〜48/472（最大絶対差 1.19e-7）**。CE の不一致は LayerNorm を含まない対照でも出るため LayerNorm 起因ではない（#4364 の CE 実測と同じ傾向）。判定の切替は構成ごと（CE の構成だけ `Cmp::BitOrComposite`。REQ-2 統一複合判定で全 step 合格。定数・tolerance・baseline は変えていない）。所有者へ戻す対象はない。
+
+### #4507 の実装結果（常駐チェーンの MultiheadAttention forward の CUDA 部品。規範ではない）
+
+- **範囲**: `CudaBackendOps` に `multihead_attention_forward_device_tracked` と、スケール定数を step の外で用意する `prepare_multihead_attention_device`（`BackendOps` の内部拡張。既定は何もしない）を実装した。起動は承認済み移設 CU-8（softmax。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20）と既存の起動ヘルパーの合成で、新しい `unsafe` はない（crate 全体の前後が同数）。backward は #4508、`fit_on` の CUDA 解放は #4510 で、E1（`DeviceFitCaps.multihead_attention = false`）・`layer_is_resident_unsupported`・P5 の公開入口は変えていない。公開経路から CUDA の MHA 学習チェーンには到達しない。
+- **autodiff**: eval の 2 入口（`mha_eval.rs`・`dense_seq_eval.rs`）と学習チェーン（`mha_train.rs`）が、最初の起動・確保より前に層ごとに `prepare_multihead_attention_device` を呼ぶ（冪等。CPU は何もしない）。CUDA は未準備のまま forward が呼ばれたとき、step 中に転送せず `InvalidArgument` で拒否する。
+- **検査・順序**: CPU 部品と同じ検査・同じエラー型・同じ順序。出力の確保・最初の起動より前にすべて検査し、TF32 系精度モード・Graph capture・転置の可否・スケール定数の準備も起動前に拒否する（チェーン側が書き込み後の `Unsupported` を poison へ変換するため）。
+- **参考実行（RTX 3060・sm_86・x86_64。NVRTC 13 は wheel から一時展開。GB10・ROCm・Metal は未実測。「実機検証済み」ではない）**: `crates/backend-cuda/tests/mha_forward_device_real_device.rs`（同一デバイスの Tape〈`MultiheadAttentionVars::forward`〉と `to_bits()` 完全一致）が、(B,L,E,H) の 8 形状・bias の有無・連結バッファ内の非整列 offset・NaN／±inf／-0.0／非正規化数／大きな値・形状を変えた繰り返しの全ケースで一致した。重みを 1 要素変えると不一致になることも確認した（感度確認）。複合判定へ切り替えた構成はなく、所有者へ戻す対象はない。判定式・tolerance は変えていない。
+- **未実装・未実測**: CUDA の MHA backward（#4508）、Metal・ROCm の部品、GB10 の実測（#4509）。準備段の H2D が §12 の転送予算に入るかは所有者の確認待ち（監査記録 §20.4）。
+
 ### #4388 の実装結果（常駐チェーンの Embedding。規範ではない）
 
 - **範囲**: 内部チェーンが先頭の Embedding ノードを積めるようにした（CPU だけ）。#4387 と同じく facade の `fit_on` の E1（`fit_on_layer_plan`・`contains_resident_unsupported_layer`）と eval チェーン（`evaluate_device_chain_loss`・`predict_device_chain`）は**変えていない**ため、`fit_on` は Embedding を含むモデルを引き続き `Unsupported` で拒否する（`fit_on_precheck_tests_4375` と #4388 のテストが通る）。E1 の解除は eval チェーンの対応と一緒に行う別の作業で、担当の issue はまだない（所有者の判断待ち。#4391 の結合テストの前提になる）。
@@ -984,3 +1000,17 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **実測（CPU。Linux x86_64）**: `crates/backend-cpu/tests/mha_mixed_train_chain_parity.rs`。参照は同じ CPU の独立した Tape 経路（`Var::embedding`・`MultiheadAttentionVars::forward`・`reshape`→`matmul`→`add`→活性化・`layer_norm`・`flatten(1, 2)`→`mse_loss`→`backward`→`step`）。Embedding→MHA→Linear（トークンごと。`B=1・L=1` の端を含み step ごとに `(B, L)` を替える）、Embedding→MHA→Flatten→Linear(ReLU)→Linear（plain・momentum・nesterov＋weight decay）、LayerNorm→MHA→LayerNorm→Linear、Embedding→Linear(ReLU)→MHA→LayerNorm、MHA→MHA→Flatten→LayerNorm→Linear、Embedding〈padding_idx〉→LayerNorm→bias なし MHA→Flatten→bias なし Linear、末尾 Linear(ReLU) で、step ごとの loss・全パラメータ勾配・最終パラメータが**すべて bit 一致**した。REQ-2 判定へ切り替えた構成はなく、所有者へ戻す対象はない。`fit_on` は `crates/facade/src/compat/training/fit_on_mha_mix_tests_4536.rs` で、ホストの CPU `fit` と同じシード・同じデータの `History`・実バッチ列・最終パラメータが REQ-2 統一複合判定を満たすことを確かめた（shuffle なし・あり・端数バッチ・`drop_last`）。tolerance・判定式・baseline は変えていない。
 - **新規 `unsafe`・依存**: なし。
 - **未検証・対象外（起票していない）**: 系列出力・MHA 列の CrossEntropy（#4537）、eval チェーンの MHA と Flatten の混在（`dense_seq_eval` の Flatten 対応まで E1 が検証データ付きを拒否する）、Mean・GlobalPool 等のプーリング、MHA 列の Linear の Sigmoid・Tanh・Gelu、MHA と Residual・Conv2d・MaxPool2d の混在、Adam・AdamW（#4490）、CUDA・Metal・ROCm の部品と実機 parity、`_into`・Graph capture・確保の再利用。
+
+### #4518 の実装結果（常駐チェーンの MultiheadAttention forward の Metal 部品。規範ではない）
+
+- **範囲**: `MetalBackendOps` に `multihead_attention_forward_device_tracked` を実装した（`prepare_multihead_attention_device` は既定の何もしない実装のまま。scale はカーネル内で乗算するため準備データがない）。起動は承認済み MT-11（softmax）・MT-16（GEMM の byte offset・strided 経路）・MT-18（head 分割は strided GEMM・結合は新設シェーダー）で、`unsafe {` の数は前後で同数（184）。詳細・確認事項は `docs/backend-metal-resident-stage23-unsafe-audit.md` §17。backward は #4519、`fit_on` の Metal 解除（E1）と `DeviceFitCaps` は #4521 で、`check_device_layers(Device::Metal)`・`layer_is_resident_unsupported`・P5 の公開入口は変えていない。公開経路から Metal の MHA 学習チェーンには到達しない。
+- **検査・順序**: CPU・CUDA 部品と同じ検査・同じエラー型・同じ順序。出力の確保・最初の encode より前にすべて検査し、空形状と Tape の射影 GEMM が split-K へ振り向ける形状は書き込み前に `Unsupported`（確保版へ任せる）。
+- **未実測**: Metal 実機では未実行（MSL のコンパイルを含む）。実機テストは `crates/backend-metal/tests/mha_forward_device_real_device.rs`（`#[ignore]`）。実測と記録は #4520。
+
+### #4519 の実装結果（常駐チェーンの MultiheadAttention backward の Metal 部品。規範ではない）
+
+- **範囲**: `MetalBackendOps` に `multihead_attention_backward_device_tracked` を実装した。forward の段（射影・scale・QKᵀ・softmax・AV・head 結合）を再計算し、CPU 部品と同じ順で out 射影 → AV → softmax → QKᵀ → scale → head 分割 → q・k・v 射影の逆を待たずに積む。8 本の勾配は 1 回の encode で weight と bias を grads の offset へ書き（`encode_weight_and_bias_grad_with_offsets`）、`dx` は `((dx_v + dx_k) + dx_q)`。新設は MSL 2 本（`shaders/mha_backward.metal` の `mha_softmax_vjp_f32`〈MT-12・soft-f64〉・`mha_add_f32`）だけで、新規 `unsafe` はない。
+- **検査・順序**: forward と同じ検査（`plan_mha_forward_device`）に、upstream の shape・長さ、bias offset の all-or-none、8 区間の範囲・重なり（`plan_mha_backward_device`）を加え、確保・最初の encode より前にすべて検査する。**backward が拒否する形状の集合は forward と同じ**（空形状・Tape の射影／head GEMM が split-K へ振り向ける形状は書き込み前に `Unsupported`）。backward 固有の GEMM は Tape 側も classic の strided カーネル（NT／TN・`gemm_batched`）なので追加の拒否はなく、学習チェーンの「書き込み後の `Unsupported` → poison」を新たに作らない。
+- **検証（Linux）**: `mha_device_model` の単体テスト 12 件（softmax VJP のホスト模型とホスト f64 実装の bit 一致、backward の offset・layout の写像と Tape の合成〈contiguous 化・`d_k_t` の転置・permute〉の bit 一致、検査の順序）と証跡テスト。
+- **未実測**: Metal 実機では未実行（MSL のコンパイルを含む）。実機テストは `crates/backend-metal/tests/mha_backward_device_real_device.rs`（`#[ignore]`）。実測と記録は #4520。bit 不一致が出ても判定は緩めず所有者へ戻す。
+- **対象外**: Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、性能最適化（batched 化・中間値の保存・`_into`・Graph capture）、CUDA・ROCm の MHA backward。

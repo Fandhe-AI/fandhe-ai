@@ -499,6 +499,15 @@ fn run_dense_seq_chain(
     let opt_view = |s: Option<Slot>| -> Result<Option<DeviceBufferView<'_>>, BackendError> {
         s.map(view).transpose()
     };
+    // MHA 層の定数データ（CUDA の `1/sqrt(Dh)`）を、最初の起動より前（step の外）で用意する（#4507。
+    // 冪等。step 中の転送を作らない）。
+    if let Some([bb, ll]) = plan.seq {
+        for node in &plan.nodes {
+            if let Node::Mha { layer, e } = node {
+                ops.prepare_multihead_attention_device(&[bb, ll, *e], layer.num_heads)?;
+            }
+        }
+    }
     let mut outs: Vec<DeviceBuffer<f32>> = Vec::with_capacity(plan.nodes.len());
     let mut held_pre: Vec<DeviceBuffer<f32>> = Vec::new();
     for (i, node) in plan.nodes.iter().enumerate() {

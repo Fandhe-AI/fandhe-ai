@@ -4473,8 +4473,8 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU と CUDA（イシュー #4502）がオーバーライドする。Metal・ROCm は未実装で、呼び出し元は書き込み前に
-    /// `Unsupported` で止まる）。CUDA は bias あり・なしとも常に FP32 strict の経路で計算し、
+    /// CPU・CUDA（イシュー #4502）・Metal〈#4513。実機 bit 比較は未検証〉がオーバーライドする。ROCm は未実装で、
+    /// 呼び出し元は書き込み前に `Unsupported` で止まる）。CUDA は bias あり・なしとも常に FP32 strict の経路で計算し、
     /// ストリームへ積むだけで同期しない（同期点は呼び出し元）。
     fn conv2d_forward_device_tracked(
         &self,
@@ -4558,7 +4558,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU のみがオーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// CPU・CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）・Metal（#4515。コマンドバッファへ積むだけで同期せず、索引は捨て値の scratch へ向ける）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4578,7 +4578,7 @@ pub trait BackendOps {
     /// - 数値は Tape の `Op::MaxPool2d` VJP（`[N·C, H·W]` へ reshape した上での `scatter` Add。
     ///   窓が重なるときは f64 で index 順に加算し最後に 1 回 `f32` へ丸める）と bit 一致することを目標とする。
     /// - `g` の shape が `pool2d_out_shape(input, params)` と一致することを書き込み前に検査する。
-    /// - 既定は [`BackendError::Unsupported`]（CPU のみがオーバーライドする）。
+    /// - 既定は [`BackendError::Unsupported`]（CPU・CUDA（#4504）・Metal（#4515。勝者を再計算して soft-f64 で index 順に加算する gather 型の専用カーネル）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_backward_device_tracked(
         &self,
         _input: DeviceBufferView<'_>,
@@ -4589,6 +4589,46 @@ pub trait BackendOps {
         Err(BackendError::Unsupported(
             "max_pool2d_backward_device_tracked: not supported by this backend".to_string(),
         ))
+    }
+
+    /// 常駐チェーンの MaxPool2d backward が使う形状データを、学習 step の外（最初の起動より前）で
+    /// 用意する（イシュー #4504。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §8・§17.3）。
+    /// `autodiff` の常駐チェーンが、層ごとの入力 shape（`[N, C, H, W]`）と `params` で、step の encode
+    /// より前に呼ぶ。同じ shape を何度呼んでも 2 回目以降は何もしない（冪等）。
+    ///
+    /// # 契約
+    /// - これを呼ばずに [`Self::max_pool2d_backward_device_tracked`] を呼んだとき、形状データを
+    ///   必要とするバックエンド（CUDA）は step 中に転送せず、型付きエラーで拒否してよい。
+    /// - 不正な shape・params は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// 何もしない（`Ok(())`。形状データを持たないバックエンドは準備が要らない。CUDA がオーバーライドする）。
+    fn prepare_max_pool2d_device(
+        &self,
+        _input_shape: &[usize],
+        _params: &Pool2dParams,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// 常駐チェーンの MultiheadAttention forward が使う定数データを、学習・評価 step の外（最初の起動より
+    /// 前）で用意する（イシュー #4507。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20）。
+    /// `autodiff` の常駐チェーンが、層ごとの入力 shape（`[B, L, E]`）と head 数で、step の encode より前に
+    /// 呼ぶ。同じ値を何度呼んでも 2 回目以降は何もしない（冪等）。
+    ///
+    /// # 契約
+    /// - これを呼ばずに [`Self::multihead_attention_forward_device_tracked`] を呼んだとき、定数データを
+    ///   必要とするバックエンド（CUDA の `1/sqrt(Dh)` スケール）は step 中に転送せず、型付きエラーで拒否してよい。
+    /// - 不正な shape・head 数は書き込み前に型付きエラーで返す（fail-closed。REQ-8）。
+    ///
+    /// # デフォルト実装
+    /// 何もしない（`Ok(())`。定数データを持たないバックエンドは準備が要らない。CUDA がオーバーライドする）。
+    fn prepare_multihead_attention_device(
+        &self,
+        _input_shape: &[usize],
+        _num_heads: usize,
+    ) -> Result<(), BackendError> {
+        Ok(())
     }
 
     /// 常駐チェーン向けの MultiheadAttention forward（イシュー #4389。決定記録
@@ -4609,8 +4649,8 @@ pub trait BackendOps {
     ///   中間値を返す版を足す。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と CUDA
+    /// （#4507）・Metal（#4518）がオーバーライドする。ROCm は未実装）。
     fn multihead_attention_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4637,8 +4677,8 @@ pub trait BackendOps {
     ///   書き込みより前に行い、`Err` のとき `grads` も出力も 1 要素も変えない（all-or-nothing）。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と Metal（#4519）が
+    /// オーバーライドする。CUDA・ROCm は未実装）。
     fn multihead_attention_backward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4815,6 +4855,8 @@ pub trait BackendOps {
     /// # 既定実装
     /// [`BackendError::Unsupported`]。トークンなしの encode-only 入口は作らない（設計 §5）。
     /// `token` は失敗の共有セル（`relu_backward_mask_device_tracked` と同じ扱い）。
+    /// Metal はこの確保版と [`Self::activation_backward_device_tracked`] をオーバーライドする（イシュー #4522）。
+    /// `_into_tracked` の 2 本は既定のままで、チェーンは確保版へ落ちる。
     fn activation_forward_device_tracked(
         &self,
         _act: Activation,
@@ -4892,9 +4934,10 @@ pub trait BackendOps {
     /// - 検査はすべて書き込みより前に行い、`Err` のとき出力は作らない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU だけが実装する
-    /// （CUDA・Metal・ROCm はデバイス入出力の起動経路に `unsafe` が要るため本イシューでは未実装。
-    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU と CUDA（#4505。
+    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）と
+    /// Metal（#4516。確保版のみ・`_into` は既定のまま。`docs/backend-metal-resident-stage23-unsafe-audit.md` §16）が
+    /// 実装する。ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
     fn layer_norm_forward_device_tracked(
         &self,
         _src: DeviceBufferView<'_>,
@@ -7497,6 +7540,18 @@ mod tests {
         assert!(matches!(f, Err(BackendError::Unsupported(_))));
         let b = ops.max_pool2d_backward_device_tracked(v, v, &params, &token);
         assert!(matches!(b, Err(BackendError::Unsupported(_))));
+    }
+
+    /// [`BackendOps::prepare_multihead_attention_device`] の既定実装が何もしない（`Ok`）ことを確認する
+    /// （イシュー #4507。定数データを持たないバックエンドは準備が要らない）。
+    #[test]
+    fn prepare_multihead_attention_device_default_is_a_noop() {
+        let ops = MockOps(Device::Cpu);
+        assert!(
+            ops.prepare_multihead_attention_device(&[2, 3, 8], 2)
+                .is_ok()
+        );
+        assert!(ops.prepare_multihead_attention_device(&[], 0).is_ok());
     }
 
     /// [`BackendOps::multihead_attention_forward_device_tracked`] の既定実装が

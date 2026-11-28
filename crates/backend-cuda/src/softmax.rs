@@ -40,6 +40,7 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::gemm_auto::read_clamped_smem_budget_bytes;
 use crate::kernels_softmax::{self, SOFTMAX_BLOCK_DIM};
+use crate::memory::{CudaArg, CudaArgMut};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
 use crate::rmsnorm::{
@@ -383,7 +384,7 @@ impl CudaSoftmax {
         rows: usize,
         cols: usize,
     ) -> Result<Vec<f32>, CudaError> {
-        self.run_row_kernel_f32_raw(x, scale, rows, cols, &self.onepass_f32, &self.twopass_f32)
+        self.run_row_kernel_f32_raw(RowKernel::Softmax, x, scale, rows, cols)
     }
 
     /// `out[r, :] = log_softmax(x[r, :])`（行方向・最終軸。イシュー
@@ -399,38 +400,28 @@ impl CudaSoftmax {
         cols: usize,
     ) -> Result<Vec<f32>, CudaError> {
         self.run_row_kernel_f32_raw(
+            RowKernel::LogSoftmax,
             x,
             std::f32::consts::LOG2_E,
             rows,
             cols,
-            &self.log_onepass_f32,
-            &self.log_twopass_f32,
         )
     }
 
-    /// [`Self::run_softmax_f32_raw`]／[`Self::run_log_softmax_f32`]
-    /// 共通の起動本体（イシュー #2155 でリファクタ抽出。旧
-    /// `run_softmax_f32_raw` の本体をそのまま移動しただけで、経路選択
-    /// （[`softmax_route`]）・persistent grid 導出
-    /// （[`derive_persistent_grid_one_pass`]／
-    /// [`derive_persistent_grid_two_pass`]）・`validate_softmax_launch`
-    /// による起動前検証・`with_driver_call` による capture 排他参加は
-    /// 変更しない。`onepass`／`twopass` は呼び出し元が渡すカーネル
-    /// ハンドル（`softmax_f32_*` または `log_softmax_f32_*`）で、
-    /// バッファ・スカラー引数のレイアウト（x・out・rows・cols・scale）
-    /// はどちらの組でも同一のため共通化できる（`kernels_softmax.rs::
-    /// LOG_SOFTMAX_F32_ONEPASS`／`LOG_SOFTMAX_F32_TWOPASS` の doc コメント
-    /// 「`log_softmax` は `softmax` と最終書き出しの式のみが異なる」旨の
-    /// 記述参照）。既存の unsafe 起動ブロックは本関数へ移動する
-    /// だけで、新たな unsafe は追加しない（SAFETY コメントは維持）。
+    /// [`Self::run_softmax_f32_raw`]／[`Self::run_log_softmax_f32`] 共通のホスト入口（H2D → 起動 → 同期 →
+    /// D2H）。起動そのものは [`Self::launch_row_kernel_f32_into`]（承認済み移設 CU-8。常駐チェーンの
+    /// MultiheadAttention〈#4507〉と共有する唯一の `unsafe` ブロック）へ委譲する。経路選択
+    /// （[`softmax_route`]）・persistent grid 導出・`validate_softmax_launch` による起動前検証・
+    /// `with_driver_call` による capture 排他参加は従来から不変で、`kind` が選ぶカーネル対
+    /// （`softmax_f32_*` または `log_softmax_f32_*`）のレイアウト（x・out・rows・cols・scale）は同一
+    /// （`kernels_softmax.rs::LOG_SOFTMAX_F32_ONEPASS` の doc 参照）。
     fn run_row_kernel_f32_raw(
         &self,
+        kind: RowKernel,
         x: &[f32],
         scale: f32,
         rows: usize,
         cols: usize,
-        onepass: &CudaFunction,
-        twopass: &CudaFunction,
     ) -> Result<Vec<f32>, CudaError> {
         validate_softmax_launch(rows, cols, x.len())?;
 
@@ -438,83 +429,147 @@ impl CudaSoftmax {
             return Ok(Vec::new());
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
-        // で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
-        // させる（`elementwise.rs::run_binary` と同じ「1 回の呼び出しに
-        // まとめて包む」方式）。早期 return（`rows == 0 || cols == 0`）は
-        // driver に一切触れないためこのヘルパーの外側で処理済み。
+        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call` で本体（H2D・確保・起動・
+        // readback）全体を capture 排他へ参加させる。早期 return は driver に触れないため外側で処理済み。
         self.with_driver_call(|| {
-            let route = softmax_route(cols, self.smem_per_block_budget_bytes);
-
             let x_dev = self.stream.clone_htod(x)?;
             let mut out_dev = self.allocator.alloc_zeroed_f32(x.len())?;
-
-            let rows_i = rows as i32;
-            let cols_i = cols as i32;
-
-            let (func, cfg): (&CudaFunction, LaunchConfig) = match route {
-                RmsNormRoute::OnePassSmem => {
-                    // `derive_persistent_grid_one_pass` の `smem_bytes_per_block`
-                    // 契約は「1 ブロックが実際に確保する SMEM バイト数」
-                    // （`rmsnorm.rs::CudaRmsNorm::run_rmsnorm_f32_raw` の同種
-                    // コメント参照。予算上限〈通常 48KiB〉ではなく実バイト数
-                    // を渡さないと `blocks_per_sm` が過小評価される）。
-                    let smem_bytes_per_block = (cols as u64).saturating_mul(4);
-                    let grid = derive_persistent_grid_one_pass(
-                        self.smem_per_sm_budget_bytes,
-                        self.sm_count,
-                        smem_bytes_per_block,
-                        rows_i as u32,
-                    );
-                    let shared_mem_bytes = smem_bytes_per_block.min(u32::MAX as u64) as u32;
-                    (
-                        onepass,
-                        LaunchConfig {
-                            grid_dim: (grid, 1, 1),
-                            block_dim: (SOFTMAX_BLOCK_DIM, 1, 1),
-                            shared_mem_bytes,
-                        },
-                    )
-                }
-                RmsNormRoute::TwoPass => {
-                    let grid = derive_persistent_grid_two_pass(self.sm_count, rows_i as u32);
-                    (
-                        twopass,
-                        LaunchConfig {
-                            grid_dim: (grid, 1, 1),
-                            block_dim: (SOFTMAX_BLOCK_DIM, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                    )
-                }
-            };
-
-            // SAFETY: カーネル引数（x_dev/out_dev・rows_i/cols_i・scale）は
-            // `validate_softmax_launch` で検証済みの形状と 1:1 対応する
-            // デバイスバッファ長・値であり、カーネル内の手動境界チェック
-            // （`if (base+3 < cols)`／グリッドストライド `row < rows`・
-            // REQ-8）と合わせて OOB 読み書きが起きない根拠とする。1 パス
-            // 経路の `shared_mem_bytes` は `cols * 4`（実際に確保する SMEM
-            // バイト数）であり、`softmax_route` が判定した
-            // `smem_per_block_budget_bytes` 以下であることを既に確認済み
-            // （`rmsnorm.rs::CudaRmsNorm::run_rmsnorm_f32_raw` の同種
-            // SAFETY コメントと同じ不変条件）。
-            unsafe {
-                self.stream
-                    .launch_builder(func)
-                    .arg(&x_dev)
-                    .arg(&mut out_dev.as_view_mut())
-                    .arg(&rows_i)
-                    .arg(&cols_i)
-                    .arg(&scale)
-                    .launch(cfg)?;
-            }
-            // 同期点は readback ヘルパーへ集約（#1013）。プール割当ハンドル
-            // （`PooledCudaHandle`。イシュー #1020）は `DevicePtr` を直接実装しない
-            // ため、論理長ビュー（`as_view()`）を渡す。
+            self.launch_row_kernel_f32_into(
+                kind,
+                (&CudaArg::Slice(&x_dev), 0),
+                (&mut CudaArgMut::View(out_dev.as_view_mut()), 0),
+                scale,
+                (rows, cols),
+            )?;
+            // 同期点は readback ヘルパーへ集約（#1013）。プール割当ハンドル（`PooledCudaHandle`。
+            // イシュー #1020）は `DevicePtr` を直接実装しないため、論理長ビュー（`as_view()`）を渡す。
             crate::memory::readback(&self.stream, &out_dev.as_view())
         })
     }
+
+    /// 行方向カーネル（softmax／log_softmax）の起動だけを行う（H2D・D2H・同期なし）。承認済み移設
+    /// CU-8（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §15・§20）: 旧
+    /// `run_row_kernel_f32_raw` の `unsafe` 起動ブロックを本関数へ移しただけで、到達カーネル・引数列・
+    /// 起動 config・経路選択は不変。ホスト経路と常駐経路（`mha.rs`）が共有する。
+    ///
+    /// 呼び出し側は `CudaFunction`・起動 config を渡せず、カーネルは `kind` の enum でのみ選ぶ
+    /// （承認条件 3）。起動前に [`validate_softmax_launch`] へ加え `x.len() == out.len() == rows*cols`
+    /// を**等値**で再検査する（承認条件 4。呼び出し元の事前検査に頼らない）。`x` と `out` は別バッファで
+    /// なければならない（カーネルの `__restrict__`）。`(x, x_offset)`・`(out, out_offset)` の offset は
+    /// 各バッファの確保先頭からの f32 要素数で、`cols % 4 == 0` かつ offset が 4 の倍数でないとき、
+    /// ベクトル化ロード・ストアの整列を保証できないため staging せず
+    /// [`CudaError::UnsupportedLaunchLayout`] で拒否する（承認条件 5(f)）。
+    /// `rows == 0 || cols == 0` は何も起動せず `Ok`。ストリームへ積むだけで、完了保証は呼び出し元の
+    /// 次の同期点が担う。driver 呼び出しの capture 排他参加は呼び出し元が行う。
+    pub(crate) fn launch_row_kernel_f32_into(
+        &self,
+        kind: RowKernel,
+        (x, x_offset): (&CudaArg<'_>, usize),
+        (out, out_offset): (&mut CudaArgMut<'_>, usize),
+        scale: f32,
+        (rows, cols): (usize, usize),
+    ) -> Result<(), CudaError> {
+        validate_softmax_launch(rows, cols, x.len())?;
+        if out.len() != x.len() {
+            return Err(CudaError::InvalidSoftmaxShape {
+                detail: format!(
+                    "softmax out length mismatch: rows*cols={}, out.len()={}",
+                    x.len(),
+                    out.len()
+                ),
+            });
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        validate_row_kernel_alignment(cols, x_offset, out_offset)?;
+
+        let route = softmax_route(cols, self.smem_per_block_budget_bytes);
+        let (onepass, twopass) = match kind {
+            RowKernel::Softmax => (&self.onepass_f32, &self.twopass_f32),
+            RowKernel::LogSoftmax => (&self.log_onepass_f32, &self.log_twopass_f32),
+        };
+        let rows_i = rows as i32;
+        let cols_i = cols as i32;
+
+        let (func, cfg): (&CudaFunction, LaunchConfig) = match route {
+            RmsNormRoute::OnePassSmem => {
+                // `derive_persistent_grid_one_pass` の `smem_bytes_per_block` 契約は「1 ブロックが実際に
+                // 確保する SMEM バイト数」（`rmsnorm.rs::CudaRmsNorm::run_rmsnorm_f32_raw` の同種コメント
+                // 参照。予算上限ではなく実バイト数を渡さないと `blocks_per_sm` が過小評価される）。
+                let smem_bytes_per_block = (cols as u64).saturating_mul(4);
+                let grid = derive_persistent_grid_one_pass(
+                    self.smem_per_sm_budget_bytes,
+                    self.sm_count,
+                    smem_bytes_per_block,
+                    rows_i as u32,
+                );
+                let shared_mem_bytes = smem_bytes_per_block.min(u32::MAX as u64) as u32;
+                (
+                    onepass,
+                    LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (SOFTMAX_BLOCK_DIM, 1, 1),
+                        shared_mem_bytes,
+                    },
+                )
+            }
+            RmsNormRoute::TwoPass => {
+                let grid = derive_persistent_grid_two_pass(self.sm_count, rows_i as u32);
+                (
+                    twopass,
+                    LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (SOFTMAX_BLOCK_DIM, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )
+            }
+        };
+
+        // SAFETY: 承認済み移設 CU-8（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`）。
+        // カーネル引数（x・out・rows_i/cols_i・scale）は上で検証済みの形状と 1:1 対応し、`x`・`out` は
+        // いずれも `rows*cols` 要素（等値検査済み）。カーネル内の手動境界チェック
+        // （`if (base+3 < cols)`／グリッドストライド `row < rows`・REQ-8）と合わせて OOB 読み書きが
+        // 起きない根拠とする。1 パス経路の `shared_mem_bytes` は `cols * 4`（実際に確保する SMEM
+        // バイト数）で、`softmax_route` が `smem_per_block_budget_bytes` 以下と判定済み
+        // （`rmsnorm.rs::CudaRmsNorm::run_rmsnorm_f32_raw` の同種 SAFETY コメントと同じ不変条件）。
+        // 呼び出し側は関数・起動 config を差し替えられない。
+        unsafe {
+            let mut builder = self.stream.launch_builder(func);
+            x.push(&mut builder);
+            out.push(&mut builder);
+            builder.arg(&rows_i).arg(&cols_i).arg(&scale).launch(cfg)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`CudaSoftmax::launch_row_kernel_f32_into`] が選ぶカーネル対（1 パス／2 パス）の種別。起動ヘルパーが
+/// `CudaFunction` を引数で受けないための enum（承認条件 3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKernel {
+    Softmax,
+    LogSoftmax,
+}
+
+/// 承認条件 5(f): `cols % 4 == 0`（ベクトル化経路）で `x`／`out` の先頭 offset が 4 要素の倍数でなければ
+/// 拒否する（staging しない）。`cols % 4 != 0` はスカラー経路のため offset を問わない。
+pub(crate) fn validate_row_kernel_alignment(
+    cols: usize,
+    x_offset: usize,
+    out_offset: usize,
+) -> Result<(), CudaError> {
+    if cols.is_multiple_of(4) && (!x_offset.is_multiple_of(4) || !out_offset.is_multiple_of(4)) {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: format!(
+                "softmax: cols={cols} is a multiple of 4 but a buffer offset is not 4-aligned \
+                 (x_offset={x_offset}, out_offset={out_offset}); the vectorized path needs \
+                 16-byte aligned rows and staging is not performed"
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -552,6 +607,27 @@ mod tests {
         // 早期 return する契約（`numel == 0 == x_len`）。
         assert!(validate_softmax_launch(0, 8, 0).is_ok());
         assert!(validate_softmax_launch(8, 0, 0).is_ok());
+    }
+
+    // --- validate_row_kernel_alignment（承認条件 5(f)） ---
+
+    #[test]
+    fn row_kernel_alignment_rejects_unaligned_offset_on_vectorized_cols() {
+        assert!(validate_row_kernel_alignment(8, 0, 0).is_ok());
+        assert!(validate_row_kernel_alignment(8, 4, 8).is_ok());
+        assert!(matches!(
+            validate_row_kernel_alignment(8, 1, 0),
+            Err(CudaError::UnsupportedLaunchLayout { .. })
+        ));
+        assert!(matches!(
+            validate_row_kernel_alignment(8, 0, 3),
+            Err(CudaError::UnsupportedLaunchLayout { .. })
+        ));
+    }
+
+    #[test]
+    fn row_kernel_alignment_ignores_offset_on_scalar_cols() {
+        assert!(validate_row_kernel_alignment(7, 1, 3).is_ok());
     }
 
     // --- softmax_route（rmsnorm_route への委譲確認） ---

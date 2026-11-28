@@ -14,8 +14,8 @@
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える（#4369 の方針）。bit 不一致数・最大差は
 //!   標準出力へ出す。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: **活性化部品は未実装**（既定の `Unsupported`）。書き込み前の `Unsupported` と
-//!   パラメータ不変だけを検証する（未実測）。Tape 参照との一致検証は Metal 実装と同時に有効にする。
+//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と `Cmp::BitExact` で突き合わせる（未実測。
+//!   実測前に緩めない。実測と記録は #4520）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
@@ -556,59 +556,83 @@ mod cuda {
 mod metal {
     use super::*;
 
-    /// Metal の活性化部品は未実装（既定の `Unsupported`）。チェーンは最初の書き込み前に `Unsupported`
-    /// で止まり、パラメータが bit 単位で不変であることを確認する。Tape 参照との一致検証
-    /// （`compare_with_tape_path`）は、Metal の活性化部品を実装するイシューで実機測定と同時に有効にする
-    /// （未実装のまま学習成功を前提にすると `unwrap` で失敗するため）。CE は #4365 に依存するため MSE のみ。
+    /// Metal の活性化部品（#4522。`activation_forward_device_tracked`／`activation_backward_device_tracked`）の
+    /// 実機検証。判定は `Cmp::BitExact` を既定とし、**未実測のまま `BitOrComposite` へ緩めない**
+    /// （実機で bit 不一致を記録してから切り替える。#4369 の方針）。構造上の予測（**未検証**）: Sigmoid は
+    /// Tape 側がホストの `eval::sigmoid`、部品は `metal::precise::exp` で最終桁が異なりうる。Tanh は同じ
+    /// `metal::precise::tanh` で一致する見込み。実測と記録は #4520 で行う。
+    const CMP: Cmp = Cmp::BitExact;
+
+    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let (_, stats) =
+            compare_with_tape_path(Device::Metal, dims, hidden, 16, config, 4, loss, CMP);
+        println!(
+            "#4371 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_sigmoid_and_tanh_chain_reject_before_writing() {
+    fn metal_sigmoid_chain_matches_tape_path() {
+        for loss in [Loss::Mse, Loss::Ce] {
+            run(&[Sigmoid], &[32, 24, 10], loss, &SgdConfig::new(0.05));
+            run(&[Sigmoid], &[32, 24, 10], loss, &momentum_config());
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_tanh_chain_matches_tape_path() {
+        for loss in [Loss::Mse, Loss::Ce] {
+            run(&[Tanh], &[32, 24, 10], loss, &SgdConfig::new(0.05));
+            run(&[Tanh, Tanh], &[32, 24, 16, 10], loss, &nesterov_config());
+        }
+    }
+
+    /// 同じバッチ・層幅のまま活性化列を切り替える step が、各 step で新しく組んだ Tape 参照と一致する
+    /// （永続バッファと前活性値のスロットの引き継ぎ経路の実機確認。切替 step の同期回数は未実測）。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_switching_activation_sequence_matches_tape_path() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        for hidden in [[Sigmoid], [Tanh]] {
-            let dims = [32usize, 24, 10];
-            let model = build_model(&dims, &hidden);
-            let batch = 16;
-            let x = Tensor::new(xorshift_fill(31, batch * dims[0]), &[batch, dims[0]]).unwrap();
-            let y = Tensor::new(xorshift_fill(32, batch * dims[2]), &[batch, dims[2]]).unwrap();
-            let tape = crate::tape_for(Device::Metal).expect("実機が必要");
-            let mut store = model.init_device_param_store(&tape).unwrap();
-            let x_res = tape.upload_resident(&store, &x).unwrap();
-            let y_res = tape.upload_resident(&store, &y).unwrap().0;
-            let before: Vec<Vec<u32>> = tape
-                .sync_device_param_store_to_host(&store)
-                .unwrap()
-                .iter()
-                .map(bits)
-                .collect();
-            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-            let acts = [hidden[0], Activation::None];
-            let chain_steps: Vec<_> = acts
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
-                .collect();
-            let r = train_step_device_chain_with_loss(
-                &mut store,
-                &tape.0,
-                &x_res.0,
-                &y_res,
-                &chain_steps,
-                &SgdConfig::new(0.05),
-                ResidentChainLoss::Mse,
+        let seqs: Vec<Vec<Activation>> = vec![
+            vec![Relu, Relu],
+            vec![Sigmoid, Tanh],
+            vec![Tanh, Sigmoid],
+            vec![Relu, Tanh],
+            vec![Sigmoid, Relu],
+            vec![Relu, Relu],
+            vec![Tanh, Tanh],
+        ];
+        for loss in [Loss::Mse, Loss::Ce] {
+            let (_, stats) = compare_switching_with_tape_path(
+                Device::Metal,
+                &[32, 24, 20, 10],
+                &seqs,
+                16,
+                &momentum_config(),
+                loss,
+                CMP,
             );
-            assert!(
-                matches!(r, Err(BackendError::Unsupported(_))),
-                "{hidden:?}: Metal の活性化部品は未実装なので Unsupported のはず"
+            println!(
+                "#4371 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+                stats.total, stats.bit_mismatch, stats.max_abs_diff
             );
-            drop(chain_steps);
-            drop(leaves);
-            let after: Vec<Vec<u32>> = tape
-                .sync_device_param_store_to_host(&store)
-                .unwrap()
-                .iter()
-                .map(bits)
-                .collect();
-            assert_eq!(before, after, "{hidden:?}: 拒否時は params 不変");
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mixed_chain_matches_tape_path() {
+        for loss in [Loss::Mse, Loss::Ce] {
+            run(
+                &[Relu, Sigmoid, Tanh],
+                &[32, 24, 20, 16, 10],
+                loss,
+                &momentum_config(),
+            );
         }
     }
 }

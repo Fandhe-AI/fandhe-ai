@@ -25,12 +25,13 @@
 //! 下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA の Conv2d forward（#4502）は実装済みで、**forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`。
-//! 実機・`#[ignore]`）を CPU と同じケース表で行う。backward・SGD 更新（#4503）は CUDA では未実装
-//! （既定の `Unsupported`）なので、学習の比較はまだ成立せず、書き込み前の `Unsupported` とパラメータの bit 不変
-//! だけを確かめる。Metal・ROCm の Conv2d 常駐部品は forward も未実装。部品を実装したら、対応するテストを
-//! Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
-//! うえで #4509 が判断し、本ファイルでは切り替えない。
+//! CUDA の Conv2d forward（#4502）と Metal の Conv2d forward（#4513）は実装済みで、**forward の同一デバイス比較**
+//! （`cuda_conv_chain_forward_matches_tape_bitwise`・`metal_conv_chain_forward_matches_tape_bitwise`。実機・
+//! `#[ignore]`）を CPU と同じケース表で行う。backward・SGD 更新（CUDA は #4503）は GPU では未実装（既定の
+//! `Unsupported`）なので、学習の比較はまだ成立せず、書き込み前の `Unsupported` とパラメータの bit 不変だけを
+//! 確かめる。ROCm の Conv2d 常駐部品は未実装。部品を実装したら、対応するテストを Tape 参照との比較へ置き換える。
+//! bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測ったうえで所有者（CUDA は #4509）が
+//! 判断し、本ファイルでは切り替えない。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -460,12 +461,12 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
     assert!(r.is_err());
 }
 
-// ---- GPU（`#[ignore]`・実機）。CUDA は forward を Tape と比べ、backward が未実装の学習は拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA・Metal は forward を Tape と比べ、backward が未実装の学習は拒否だけを確かめる ----
 
 /// GPU の学習チェーンが `Unsupported` で止まり、パラメータが bit 単位で不変であることを確かめる。
-/// `forward_supported = false`（Metal。Conv2d 常駐部品が forward も未実装）は forward の評価も
-/// `Unsupported`、`true`（CUDA。forward は #4502 で実装済みで、backward〈#4503〉が未実装のため学習だけが
-/// 拒否される）は forward の評価が成功することを要求する。想定外の結果（`Ok` を含む）は失敗にする
+/// `forward_supported = false` は forward の評価も `Unsupported`、`true`（CUDA は #4502・Metal は #4513 で
+/// forward 実装済み。backward が未実装のため学習だけが拒否される）は forward の評価が成功することを要求する。
+/// 想定外の結果（`Ok` を含む）は失敗にする
 /// （スキップ・合格にはしない）。部品を実装したら、このテストを Tape 参照との比較へ置き換える。
 /// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
@@ -593,10 +594,31 @@ mod cuda {
 mod metal {
     use super::*;
 
+    /// Metal の Conv2d forward（#4513）が、同一デバイスの Tape 参照（層ごとの `Var::conv2d`・`relu`）と
+    /// bit 一致する（NaN のみクラス一致。`forward_on`）。代表構成と変種表（depthwise・中間 groups・1x1・
+    /// 非対称 kernel・stride > kernel・特殊値ほか）を回し、bias あり・なし／ReLU あり・なしを含む。
+    /// **未検証**: Metal 実機で実行した結果はまだない。bit 不一致が出ても本テストでは `BitOrComposite` へ
+    /// 切り替えず、実機で測って所有者へ戻す。学習は backward が未実装なので `Unsupported` で止まり、
+    /// パラメータは bit 不変であることだけを確かめる。
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_conv_chain_rejects_before_writing() {
+    fn metal_conv_chain_forward_matches_tape_bitwise() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_chain_rejects_before_writing(Device::Metal, false);
+        let dev = Device::Metal;
+        let rep = Owned::build(
+            &[2, 2, 6, 6],
+            vec![spec(3, 3, true, true), spec(2, 2, false, true)],
+        );
+        let s = forward_on(dev, &rep.x, &rep.x, &rep.y, &rep.params, &rep.specs);
+        assert!(s.finite > 0, "代表構成は有限値を含むはず: {s:?}");
+        for (name, case) in variant_cases() {
+            let s = forward_on(dev, &case.x, &case.x, &case.y, &case.params, &case.specs);
+            assert!(s.total > 0, "{name}");
+            println!(
+                "#4513 metal forward {name}: total={} finite={}",
+                s.total, s.finite
+            );
+        }
+        gpu_conv_chain_rejects_before_writing(dev, true);
     }
 }

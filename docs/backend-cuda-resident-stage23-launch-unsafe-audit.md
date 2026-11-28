@@ -276,3 +276,314 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 - 監査に渡す観点: (1) 入力・重み・bias の長さ・offset 検査（等値検査と `i32` 上限）が最初の起動より前にあること、(2) scratch の grow・退避・fence による drop 順序（§16.4）、(3) staging（§16.3。所有者の確認待ち）、(4) CUDA Graph capture 拒否。
 - 再監査の観点追記（PR #4541 のレビュー指摘への対応）: 退避 scratch の寿命管理に「fence の記録が失敗した場合は古い fence を完了判定に使わず、fence を無効化してストリーム同期に成功したときだけ退避領域を解放する（同期も失敗なら保持）」を加えた（`im2col.rs::drain_retired_after_sync`）。再監査では、この経路でも drop が同期点の後になることを確認すること。再監査自体は未実施のまま。
 - **所有者の承認は得ていない**（§15 は CU-1〜CU-9 の移設承認であり、本節の再監査・§16.3 の確認事項への承認ではない）。
+
+## 17. #4504（MaxPool2d。CU-9・CU-7 の移設）の実装記録
+
+PR #4541（Conv2d forward。#4502）が §16 を追加するため、番号が衝突しないよう本節は §17 とした。承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。
+
+### 17.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`unsafe {`／`fn`／`impl`／`extern`） | 168 | 168 |
+| `pooling.rs` | 3 | 3 |
+| `gather_scatter.rs` | 3 | 3 |
+| `ops.rs` | 0 | 0 |
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-9 | `CudaPooling::launch_max_pool2d_f32_into`（旧 `run_max_pool2d_f32` から移設。ホスト経路も本関数を呼ぶ） | `max_pool2d_f32` のみ | `pub(crate)` |
+| CU-7 | `CudaGatherScatter::launch_scatter_f32_into`（旧 `run_scatter_f32` から移設。ホスト経路も本関数を呼ぶ） | `reduce` から選ぶ `scatter_add_f32`／`scatter_overwrite_f32` のみ | `pub(crate)` |
+| （対象外・不変） | `run_avg_pool2d_f32`・`run_adaptive_avg_pool2d_f32`・`run_one_hot_f32`・`run_gather_f32`（CU-6 は #4506） | — | — |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。
+- 起動前の再検査は等値で行う（承認条件 4）。CU-9 は `validate_and_shape`・`validate_index_domain`・`input.len() == numel_in`・`out.len() == idx.len() == numel_out`・`i32` 上限。CU-7 は rank・`dim`・非 `dim` 軸の `index_shape <= in_shape`（以前は `debug_assert` のみ。`validate_scatter_dims`）、`ScatterDeviceShape` と `(in_shape, index_shape)` の照合、4 バッファの長さ、`i32` 上限。ホスト経路と共有する。
+- `numel_index == 0` は `_into` が型付きエラーで拒否し、ホスト経路が従来どおり `input` のコピーを返す（常駐 backward は出力が非空のときだけ起動するため到達しない）。
+- `input` と `out` は別バッファ（カーネルの `__restrict__`）。ホスト経路は別確保、常駐 backward は `input` = ゼロ scratch・`out` = dX で満たす。
+
+### 17.2 scratch の保持（承認条件 5(g)）
+
+`CudaPooling` が `PoolDeviceWorkspace`（`Mutex`）を持つ。索引 `i32`・捨て値 `f32`・ゼロ `f32` は grow-only で offset 0 から使い、形状配列（`ScatterDeviceShape`。ホスト値とデバイス配列を対で所有。1 回の H2D）はキー `(N·C, H·W, Hout·Wout)` で保持する。**step の外**で `BackendOps::prepare_max_pool2d_device`（autodiff の常駐チェーンが最初の起動・capture 試行より前に層ごとに呼ぶ。冪等）が準備し、追い出さない（上限 256 件。超えたら準備を型付きエラーで拒否）。backward は準備済みの形状しか使わず、未準備なら転送せず型付きエラー（`InvalidArgument`）で最初の確保・起動より前に拒否する。拡張で外した旧 scratch 領域は退避キューへ入れ、退避の直後に `record_event` で記録した fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功したときだけ解放する（失敗なら保持）。起動を積み終えるまでロックを保持し、backward の「索引の書き込み → 読み出し」に他スレッドの書き込みが割り込まない。CUDA Graph capture 中は `CaptureExclusionRejected` で拒否する。autodiff の型は変えていない。
+
+### 17.3 §8 の転送予算（本 PR は CU-7 の最初の利用者）
+
+| 区間 | H2D | D2H | 同期 |
+|------|-----|-----|------|
+| forward | 0 | 0 | 0 |
+| backward | 0（未準備の形状は転送せず型付きエラー） | 0 | 0 |
+| 準備（`prepare_max_pool2d_device`。step の外・チェーンの最初の起動より前。新しい形状ごと。2 回目以降は 0） | 形状 1 件につき 1（`3 × rank = 6` 個の `i32` = 24 bytes。pageable のため暗黙の待ちを伴いうる） | 0 | 0 |
+
+比較した代替案: (1) 形状配列のキャッシュ（採用）、(2) 配列を持たず寸法をスカラー引数で渡すカーネル（新しいカーネル・新しい unsafe に当たり未承認のため不採用）。`memset` 系の別値書き込みは cudarc 0.19.8 の safe API が `memset_zeros` だけのため採らない（ゼロ領域は毎回 `memset_zeros`。H2D ではない）。
+
+**Codex 指摘（P1）への対応**: 旧実装は backward の中でキャッシュミスの H2D を行い、形状の異なる Pool 層が複数あると初回 step で層数分の転送が起き、16 件超の形状では追い出しで後続 step にも転送が漏れた。いまは転送を準備段（step の encode より前）へ移し、step 中は転送しない構造（未準備は型付きエラー）にした。追い出しはない。
+
+**所有者の確認事項**: 準備段の H2D は形状ごとに 1 回で、1 つのチェーンに形状の異なる Pool 層が複数あると 1 回の準備段で複数回になる（§12 の H2D ≤ 2 は step 当たりの上限として「step の外」に出したが、準備段の回数まで予算に含めるかは判断していない）。含めるとされた場合は形状配列を 1 本へ束ねる、またはスカラー引数のカーネル（別承認）が解消案になる。本記録は「予算内」とは書かない。
+
+### 17.4 REQ-8 の維持・数値契約
+
+カーネル側の手動境界チェックは不変（カーネルは変更していない）。CPU 部品にあるホストでの索引範囲検査は、デバイスでは D2H が要るため置かない。索引は CU-9 が `[0, H·W)` で書いた値だけで、CU-7 は比較にしか使わない（番地に使わない）ため、外部から索引を注入する境界はなく、不正があっても範囲外アクセスにはならず寄与が落ちるだけである。数値は Tape の `Op::MaxPool2d`（forward 値と VJP の `[N·C, H·W]` 上の `scatter(Add)`）と同じカーネル・同じ index 順を使い、同一デバイスの Tape と bit 一致を目標とする。tolerance・閾値・baseline は変更していない。
+
+### 17.5 検証と未検証
+
+- 参考実行（このマシンの RTX 3060。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH` で与えた）: `backend-cuda/tests/max_pool2d_device_real_device.rs` の 7 件（乱数・同値/NaN/±inf/-0.0・offset ビュー・形状交互・感度・N=0・不正入力）が同一デバイスの Tape と bit 一致で通った。判定は緩めていない。既存の `pooling`・`gather_scatter` の実機テストも回帰なし。**これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。正式な記録は #4509）。
+- GPU なしの単体テスト: 退避キュー、`MaxPoolArgs`、`validate_scatter_dims`、driver 前の拒否（device 不一致・rank・`g` の shape・空窓・poison）。
+- 未検証: CUDA の Conv→Pool チェーン全体の同一デバイス比較（Conv2d の CUDA 部品は #4502・#4503。チェーンは #4509・#4510）、GB10 の実測、準備段の H2D の §12 判断（上記）・`prepare_max_pool2d_device` を含む実機テスト（ローカルでは `cargo clippy` までで、CUDA 実機テストは未実行）。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある。
+
+## 18. #4505（LayerNorm。CU-3・CU-4・CU-5 の移設）の実装記録
+
+#4541（Conv2d forward。#4502）が §16 を、#4504 が §17 を使っているため、本節は §18 とした（並列の兄弟 issue が §18 を使う場合は、マージ時に番号を振り直す）。承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。
+
+### 18.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く。`unsafe {`／`fn`／`impl`／`extern`）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`src`・`tests`・`benches` を含む。`origin/main` `5b1157db4` 基準） | 206 | 206 |
+| `layer_norm.rs` | 1 | 1 |
+| `norm_backward.rs` | 4 | 4 |
+| `gemm.rs` | 28 | 28 |
+| `ops.rs` | 0 | 0 |
+| `scratch.rs`（新設。safe の確保・event 記録だけ） | — | 0 |
+
+§17.1 の 168 とは数える範囲が違う（本節は tests・benches を含めた全 `*.rs`）。前後を同じ方法で数えた値が同数であることが要点である。
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-3 | `CudaLayerNorm::launch_layer_norm_f32_into`（旧 `run_layer_norm_f32` から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_f32` のみ | `pub(crate)` |
+| CU-4 | `CudaNormBackward::launch_layer_norm_bwd_dx_into`（旧 `run_layer_norm_backward_f32` の dx から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_bwd_dx_f32` のみ | `pub(crate)` |
+| CU-5 | `CudaNormBackward::launch_layer_norm_bwd_dwdb_into`（同 dwdb から移設。ホスト経路も本関数を呼ぶ） | `layer_norm_bwd_dwdb_f32` のみ | `pub(crate)` |
+| （対象外・不変） | `run_rmsnorm_backward_f32` の 2 ブロック | — | — |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。単一 warp 前提の `LAYER_NORM_BLOCK_DIM`・`NORM_BWD_DX_BLOCK_DIM`（32）は各ファイルの定数のまま。
+- 起動前の再検査は**等値**で行う（承認条件 4。`ops.rs` の事前検査に頼らない。ホスト経路と共有する）。CU-3: `validate_layer_norm_launch`（`eps`・`x.len() == rows*hidden`・`w.len() == b.len() == hidden`〈ダミーも含む〉・`i32` 上限）と `out.len() == x.len()`。CU-4: `validate_norm_backward_launch` と `dx.len() == rows*hidden`・`mean.len() == rstd.len() == rows`。CU-5: 同検査と `mean`／`rstd` = `rows`・`dw`／`db`（ダミー含む）= `hidden`。`rows == 0 || hidden == 0` は何も起動せず `Ok`。
+- `mean`／`rstd`（`f64`）は `CudaArg` を一般化せず、cudarc の `CudaView<f64>`／`CudaViewMut<f64>` のまま渡す（§3 (d)。`pooling.rs` の `CudaViewMut<i32>` と同じ扱い）。
+- ホスト経路 `run_layer_norm_backward_f32` は、dγ／dβ（ダミー含む）の `alloc_zeros` を dx の起動より前へ移した（§3 (a)。確保をまとめて先に済ませる並べ替えだけで、値・結果は変わらない）。
+- `CudaGemm::launch_transpose_f32_into` を private から `pub(crate)` へ可視性だけ変えた（§5 の再利用。`unsafe` は増えない。#4541 も同じ 1 行を変える）。
+- `input` と `out` は別バッファ（`__restrict__`）。ホスト経路は別確保、常駐経路は `ops.rs` が出力を別バッファへ確保または `&mut` で受ける（Rust の借用が別名を許さない）。dγ／dβ は `with_view_mut_pair`（offset の小さい側を先に渡し、`None` は `InvalidArgument`）で重ならない部分ビューを取る。
+
+### 18.2 scratch の保持（承認条件 5(g)）と 5(f)
+
+`CudaLayerNorm` が `LnFwdWorkspace`、`CudaNormBackward` が `LnBwdWorkspace`（いずれも `Mutex`）を持つ。すべて grow-only で offset 0 から使う。
+
+| ワークスペース | 中身 | 用途 |
+|----------------|------|------|
+| `LnFwdWorkspace` | ゼロダミー `f32`（`hidden`） | `w`／`b` が無い側の読み取り専用引数（カーネルは `has_*` が偽なら書かない。predicated load 対策で `hidden` 要素） |
+| `LnBwdWorkspace` | `mean`・`rstd`（`f64`・`rows`）、転置した `g`（`f32`・`rows*hidden`。Transposed のときだけ）、ゼロダミー（`hidden`）、`sink_w`・`sink_b`（`hidden`） | dx が書く統計、転置コピー先、`w` 無しのダミー、dγ／dβ の片側だけが要るときに書かれない側へ渡す 2 本のダミー（同時に `__restrict__` 引数になるため別バッファ） |
+
+- 拡張で外した旧領域は `scratch.rs::FencedRetire` の退避キューへ入れ、退避の直後に `record_event` で記録した fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功した場合だけ解放し、同期も失敗なら保持し続ける（`pooling.rs::PoolDeviceWorkspace` と同じ規律。その型には依存しない）。
+- ワークスペースのロックは、確保・拡張から全起動を積み終えるまで保持する（転置 → dx → dwdb の間に他スレッドの書き込みが割り込まない。同一ストリームの FIFO が前提）。ストリームは `cached_gemm`・`cached_norm_backward`・`cached_layer_norm` とも `device.stream()` の同一ストリーム（`CudaDevice::stream` の `Arc` の複製）である。
+- CUDA Graph capture 中は型付きエラーで拒否する（scratch の拡張・転置を graph へ焼き込まない）。
+- 転送予算: forward・backward とも **H2D 0・D2H 0・待ち 0**（scratch は `alloc_zeros` の device 確保だけ。fence の `synchronize` は record_event が失敗した例外経路に限る）。
+- **5(f)**: LayerNorm・norm_backward・transpose のカーネルに `float4` はない（§3 (f) の確認どおり。`kernels_layer_norm.rs`・`kernels_norm_backward.rs`・`kernels_transpose.rs`）。offset の 16 バイト整列制約は不要で、`weight`／`bias` の view は任意の offset を受ける（実機テスト `forward_accepts_offset_views_for_weight_and_bias`）。
+
+### 18.3 部品の起動列と順序
+
+backward（`ops.rs::layer_norm_backward_device_core` → `CudaNormBackward::launch_layer_norm_backward`）: (1) 全検査・capture 拒否・転置の可否（`transpose_smem_f32_available`・`transpose_rows_fit_grid_y_limit(hidden)`）・scratch の拡張と fence を**最初の起動より前**に済ませる（§3 (a)。ここで `Err` になっても `grad`・`out` は書かれない）→ (2) `g` が Transposed なら `launch_transpose_f32_into` で格納 `[hidden, rows]` を論理 `[rows, hidden]` へ純粋に転置コピー（演算なし。丸めがないので bit 一致は保たれる）→ (3) CU-4（dx。`mean`／`rstd` を書く）→ (4) dγ／dβ のどちらかが要るときだけ CU-5。`mean`／`rstd` は `lane == 0` が全 `rows` 行を書くためゼロ初期化に頼らない。`Unsupported` になりうる判定はすべて (1) に置いたので、チェーン側が書き込み後の `Unsupported` を poison へ変換する経路には乗らない。
+
+- **CU-5 の上書き契約（§14.3 の確認事項）**: カーネルは `dw[col] =`（上書き）で、`BackendOps::layer_norm_backward_device_tracked` の契約も「上書きする（加算しない）」。両者が一致することを確認した。`grad` の範囲外は変わらず、2 回目の呼び出しでも結果は同じ（実機テスト `backward_matches_tape_bit_exact` が検証）。
+- **ゼロ長**: `rows == 0`（`hidden > 0`）では dγ／dβ の範囲を `zero_fill`（`memset`。H2D ではない）で 0 にする（ホスト経路の `vec![0.0; hidden]` と同値）。`hidden == 0` は書く範囲がない。`out` ありの空形状は書き込み前に `Unsupported`（CPU 部品と同じ。確保版へ回る）。いずれも世代・poison を検査してから返す。
+- `ops.rs` の検査（rank・`eps`・shape・`checked_mul` と `i32` 上限・device・ハンドル型・offset の `checked_add`・範囲・重なり・`out` の shape）は CPU 部品と同じ順序・同じエラー型にした。
+
+### 18.4 REQ-8 の維持
+
+カーネルソース（`kernels_layer_norm.rs`・`kernels_norm_backward.rs`）は変更していない。`if (row >= rows) return;`・`if (col >= hidden) return;` 等の手動境界検査はそのまま。既存の `kernels_*` の REQ-8 文字列テストは前後で同じ結果。
+
+### 18.5 検証と未検証
+
+- 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
+  - `backend-cuda/tests/layer_norm_device_real_device.rs` の 7 件（forward・backward の同一デバイス Tape との bit 一致〈hidden 1・4・5・8・32・33・70・257、rows 1〜9、affine の有無 4 通り、RowMajor・Transposed、dγ／dβ の逆順配置、NaN・±inf・-0.0・2e20・相殺する巨大値を含む入力〉、`_into` と確保版の一致、weight／bias の非 0 offset view、不正入力で `grad`・`out` が不変、`rows == 0`、形状を変えた繰り返し〈scratch の拡張〉、感度確認）が通った。判定は `to_bits()` の完全一致（NaN はクラス一致）で、tolerance は使っていない。
+  - facade のチェーン比較（`train_step_chain_layer_norm_tests_4387::cuda`）: **MSE は LayerNorm の全構成が bit 不一致 0**（`Cmp::BitExact` で固定）。**CE は不一致が出た**（中間 LN で 16〜48/472、最大絶対差 1.19e-7）が、**LayerNorm を含まない対照 MLP の CE でも同様に不一致**（4/408、1.49e-8）で、LayerNorm 起因ではない（#4364 の CE 実測と同じ傾向）。CE の構成だけ REQ-2 統一複合判定（`Cmp::BitOrComposite`。定数は不変）で判定し、全 step で合格した。
+  - 既存の LayerNorm・norm_backward の実機テスト（`layer_norm_parity`・`norm_backward_parity`・facade `norm_backend_parity` の `cuda_layer_norm_*`）は移設の前後で回帰なし。
+  - **これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。GB10 は未実測。正式な記録は #4509）。tolerance・閾値・baseline は変更していない（承認条件 8）。
+- GPU なしの単体テスト: 退避キューの状態機械、既存の `validate_*`、`ops.rs` の検査（CPU 部品の `layer_norm_device_parity` が同じ契約を CPU 側で固定している）。
+- 未検証・範囲外: GB10 の実測、`fit_on` の CUDA 解放（#4510）、Graph capture 中の LayerNorm（拒否のまま）、Metal・ROCm の LayerNorm 部品。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
+
+## 19. #4506（Embedding。CU-6・CU-7）で N-6 の新設が要ると確定した記録と承認の依頼
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を使っているため、本節は §19 とした（並列の兄弟 issue が §19 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-6 は承認されていない。** 受入基準 1・2 は未達で、#4506 は所有者の承認待ちのまま開いている。
+
+### 19.1 確定事項（基準コミット `198bf1b12`）
+
+#4506 の実装には、Embedding の ids の前処理（§6 N-6）の新設が要る。§15 条件 1 は N-6 を実装 PR で新設が要ると確定した時点で個別に承認を得るとしており、承認の記録はまだない（#4506・#4501 のコメントと §15 を確認した）。条件 6 は ids の扱いを (ii-a)・(ii-b) に絞る制約であり、N-6 の新設の承認ではない。
+
+| 事実 | 出典 |
+|------|------|
+| ids は f32 符号化の `DeviceBuffer`（`[m]`）で届く。ホストでの検証は `upload_embedding_ids_checked` だけ | `crates/autodiff/src/optim/device_store/train_chain.rs:3340-3380` |
+| `gather_f32`・`scatter_add_f32` の `index` は `int` で、出力（scatter は src）と同じ形 `[m, D]` が要る。`[m]` の ids を stride の工夫で代用できない | `crates/backend-cuda/src/kernels_gather_scatter.rs` |
+| デバイス上で f32 を i32 へ変える既存の経路はない。`cast.rs` はホスト入力の `run_f32_to_i32` だけで、移設は CU-1〜CU-9 に入っていない | `crates/backend-cuda/src/cast.rs:168`、§6・§13 |
+| §5 の一般化済みヘルパーは、すべて f32 入出力だけ | `crates/backend-cuda/src/*.rs` の `resident`／`_into` |
+| §7 の起動列は Embedding を「N-6 → CU-6」「`zero_fill` → N-6 → CU-7」と書いている | §7 |
+
+### 19.2 承認を求める案（いずれも承認済みではない）
+
+| 案 | 内容 | `unsafe` の増減 | 転送予算（step 内） | CPU 契約との差 |
+|----|------|-----------------|---------------------|----------------|
+| (ii-a) 推奨 | 専用の NVRTC カーネルを 2 本新設する。`embedding_fwd_f32` は ids `[m]` と weight `[V*D]` から out `[m*D]` を作る。`embedding_bwd_f32` は出力要素 (v, d) ごとに j の昇順で f64 に加算し、最後に 1 回だけ f32 へ丸める（`padding_idx` の行は 0.0）。ids はカーネル内で CE と同じ形に復号する（有限・整数・`0 <= id < V`。違反は NaN）。起動は CE と同じく `elementwise` の子モジュールから `launch_three_buffer_resident` に載せる | 新しいブロック 0（crate 全体の数は不変）。ただし `launch_three_buffer_resident` の到達カーネルが 2 本増える（§13 が指摘する「件数が同じでも到達範囲が広がる」に当たる） | H2D 0・D2H 0・待ち 0（寸法はスカラー引数） | 不正な ids を `InvalidArgument` で事前に止められず NaN を書く（CE の前例と同じ）。部品契約の「書き込み前に `InvalidArgument`」とは非対称 |
+| (ii-b) | `cast.rs` の起動ブロックをデバイス入力へ移設し、ids の出所が `upload_embedding_ids` だけであることをバックエンドの入口で担保する。`[m]` を `[m, D]` へ広げる処理も要る | `cast.rs` の移設 1 件（承認範囲外）。出所の担保は `DeviceBufferView` に出所の印がないため tensor-core の契約変更が要る見込み（別承認） | 展開用の index・形状配列を step の外で準備しないと H2D が増える | 出所の担保が崩れると不正な ids が有効な行に化ける（条件 6 の趣旨に反する） |
+| 不採用 | (i) 検査カーネル＋失敗フラグ、(iii) D2H での読み戻し | — | D2H・待ちが予算を超える | — |
+
+### 19.3 性能の注意
+
+backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ RTX 3060 では TDR の可能性がある（推測）。測定は実装 PR で行い、参考実行として記録する（承認条件 9）。
+
+### 19.4 所有者に判断してほしい事項
+
+- (ii-a) と (ii-b) のどちらを採るか
+- (ii-a) の場合、`launch_three_buffer_resident` の到達範囲を広げてよいか。子モジュールにするか、可視性を変えるか
+- 不正な ids を NaN で表すことによる CPU 契約との差を受け入れるか（出所制約を併用するか）
+- (ii-b) の場合、tensor-core の契約変更を承認するか
+
+承認の記録が出るまで、#4506 の実装には着手しない（受入基準 3）。承認後は (ii-a) の手順（カーネル 2 本・計画型・ops.rs の結線・実機テスト）で実装する。
+
+## 20. #4507（MultiheadAttention forward。CU-8 の移設）の実装記録
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を、#4506 の承認依頼が §19 を使っているため、本節は §20 とした（並列の兄弟 issue が §20 を使う場合は、マージ時に番号を振り直す）。承認（§15）の範囲内の移設（CU-8）だけを行い、N-1〜N-7 の新設はない（N-1・N-3・N-4・N-5 の結論は 20.4）。`unsafe` ブロックは増えていない。
+
+### 20.1 移設したブロック（backend-cuda crate 全体の `unsafe` 出現数。コメント除く。`unsafe {`／`fn`／`impl`／`extern`）
+
+| 項目 | 前 | 後 |
+|------|----|----|
+| crate 全体（`src`・`tests`・`benches` を含む。`origin/main` `cb1a6a5cb` 基準。§18.1 と同じ数え方） | 205 | 205 |
+| `softmax.rs` | 1 | 1 |
+| `gemm.rs` | 28 | 28 |
+| `memory.rs` | 3 | 3 |
+| `ops.rs`・`scratch.rs` | 0 | 0 |
+| `mha.rs`（新設。起動は既存の承認済みヘルパーだけ） | — | 0 |
+| `autodiff`／`facade`／`tensor-core` | 4／28／1 | 4／28／1 |
+
+§18.1 は基準を `5b1157db4`（206）としている。本節の前値 205 は `cb1a6a5cb` 時点で同じ方法で数え直した値で、前後を同じ方法で数えて同数であることが要点である。
+
+| ブロック | 所属関数 | 到達カーネル | 可視性 |
+|----------|----------|--------------|--------|
+| CU-8 | `CudaSoftmax::launch_row_kernel_f32_into`（旧 `run_row_kernel_f32_raw` の起動ブロックから移設。ホスト経路 `run_softmax_f32_raw`・`run_log_softmax_f32` も本関数を呼ぶ） | `softmax_f32_onepass`／`softmax_f32_twopass`／`log_softmax_f32_onepass`／`log_softmax_f32_twopass`（旧ブロックと同じ 4 本。`RowKernel` の enum で選ぶ） | `pub(crate)` |
+
+- ヘルパーは `CudaFunction`・起動 config を引数で受けない（承認条件 3）。カーネルは内部 enum `RowKernel::{Softmax, LogSoftmax}` で選ぶ。ブロックを 2 つに分けると `unsafe` が 1 件増えるため、1 つのブロックのまま 4 本を enum で切り替える。
+- 起動前の再検査は**等値**で行う（承認条件 4。ホスト経路と共有する）: `validate_softmax_launch`（`rows*cols == x.len()`・`i32` 上限）に加え `out.len() == x.len()`。`rows == 0 || cols == 0` は何も起動せず `Ok`。
+- **5(f)**: 先頭 offset を `(x, x_offset)`・`(out, out_offset)` として引数で受け、`cols % 4 == 0` かつどちらかの offset が 4 の倍数でなければ `CudaError::UnsupportedLaunchLayout`（`BackendError::Unsupported` へ写像）で拒否する。staging はしない。`cols % 4 != 0` の経路は offset を問わない。`CudaError` に variant を 1 つ足した（`#[non_exhaustive]` のため呼び出し側の網羅 match は壊れない）。MHA は常に offset 0 のワークスペースを渡すので、この拒否には当たらない（当たる構成が出た場合は実装を止めて所有者へ戻す前提）。
+- 経路選択（`softmax_route`）・persistent grid 導出・SMEM バイト数・引数の並びは旧コードのまま。`with_driver_call`（capture 排他参加）は呼び出し元（ホスト経路・`ops.rs`）が包む。
+- `CudaGemm::launch_tiled_f32_batched_into`（新設。`unsafe` なし）: `run_tiled_f32_batched` のバッチループ本体を切り出した。バッチごとに `launch_tiled_f32_resident(a_offset = i*m*k)` を呼ぶだけで、ホスト版と同じカーネル選択・同じ累積順序になる（`k == 0` は呼び出し元が分岐する）。ホスト版は同関数を呼び、失敗時にも同期してから drop する規律を保つ。
+- `CudaArg::sub_view`・`CudaArgMut::sub_view_mut`（新設。範囲外は型付きエラー。`unsafe` なし）。`CudaGemm::check_transpose_entry`（転置カーネルの有無の事前確認）、`FencedRetire::retire_f32`（スケール定数の置き換えで外した領域の退避）は safe の補助。
+
+### 20.2 scratch の保持（承認条件 5(g)）
+
+`mha.rs::CudaMha`（`context_cache::cached_mha`。device ごとに 1 つ）が `MhaWorkspace`（`Mutex`）を持つ。autodiff の型（`train_chain_hold` 等）は変えていない。
+
+| 領域（`f32`） | 長さ | 用途 |
+|----------------|------|------|
+| `qp`・`kp`・`vp` | `B*L*E` | q・k・v 射影 |
+| `qs` | `B*L*E` | `qp` × `1/sqrt(Dh)` |
+| `t` | `B*L*E` | 転置の一時領域（head 分割・結合で再利用。同一ストリームの FIFO で順序が保たれる） |
+| `qh`・`kt`・`vh` | `B*L*E` | `[B,H,L,Dh]` の q・v、`k^T`（`[B,H,Dh,L]`） |
+| `scores`・`weights` | `B*H*L*L` | softmax の入力と出力（`__restrict__` のため別領域） |
+| `attn`・`merged` | `B*L*E` | `weights @ v`、head 結合後 |
+| スケール定数（`scale` のビット列 → 全要素が `scale` の領域） | 準備した最大の `B*L*E` | `qp` に掛ける定数（20.4） |
+
+- すべて grow-only で offset 0 から使い、利用側は必要な長さの先頭ビューだけを渡す（等値検査が通るように）。拡張で外した旧領域は `scratch.rs::FencedRetire` の退避キューへ入れ、fence が完了したときだけ解放する。fence を記録できないときは `synchronize` に成功した場合だけ解放し、同期も失敗なら保持し続ける。
+- ロックは確保・拡張から全起動を積み終えるまで保持する。**同期しない**（同期点は呼び出し元の `download`）。
+- CUDA Graph capture 中・TF32 系精度モード（`Tf32`／`Tf32x3`）は、出力の確保より前に `Unsupported` で拒否する（黙って別精度・別経路で計算しない）。
+
+### 20.3 部品の起動列と順序（Tape との対応）
+
+`ops.rs::multihead_attention_forward_device_core` → `mha.rs::CudaMha::launch_forward`。同じ `CudaBackendOps` の Tape（`MultiheadAttentionVars::forward`）が呼ぶ演算と 1 対 1 に合わせる。
+
+| 段 | Tape（CUDA・Fp32Strict） | 本実装 | 新しい `unsafe` |
+|----|---------------------------|--------|-----------------|
+| ① q・k・v 射影 | `matmul` → bias の `add` | `launch_tiled_bias_act_f32_resident`（bias は epilogue） | なし |
+| ② スケール | `Var::mul`（スカラー） | `launch_binary_resident(Mul)` と定数バッファ（分割の前の `qp` に掛ける） | なし |
+| ③ head 分割・`k^T` | `reshape`→`permute`→`contiguous` | `launch_transpose_f32_into` の合成（転置 2 段）。`k^T` はバッチごとに 1 回の転置 | なし |
+| ④ scores | `gemm_batched`（`run_tiled_f32_batched`） | `launch_tiled_f32_batched_into`（m=L・n=L・k=Dh） | なし |
+| ⑤ softmax | `run_softmax_f32`（`scale = log2(e)`） | CU-8（同じ `scale`・同じカーネル） | 移設（数は不変） |
+| ⑥ attn | `gemm_batched` | `launch_tiled_f32_batched_into`（m=L・n=Dh・k=L） | なし |
+| ⑦ head 結合 | `permute`→`contiguous`→`reshape` | 転置の合成 | なし |
+| ⑧ out 射影 | ①と同じ | ①と同じ（出力は呼び出し元の `out`。ここで初めて書く） | なし |
+
+- 転置の合成はすべて丸めのないコピーで、Tape の `contiguous` と同じ値になる。
+- **bit 一致の前提（未確認の事項として明記）**: ① 射影を Tape の「`matmul` → `add`」ではなく epilogue で行う点は、段階 1 の Linear・#4541 §16.2 と同じ前提（Classic と Pipeline のカーネル選択、epilogue の `v += bias` が単一の IEEE 加算であること）に依る。今回の参考実行（20.5）では全ケースで bit 一致したが、正式な確認は #4509 が担う。
+- 検査の順序・エラー型は CPU 部品（`backend-cpu::ops_train_chain_mha::check_and_load`）と同じ: device・ハンドル型 → rank 3 → head 数 → bias の all-or-none → 要素数の積（`checked_mul`。`B*H*L*L` を含む）→ 各射影の device・shape → 空形状（世代・poison を検査してから `Unsupported`）。そのあとに `i32` 上限・TF32 系精度モード・転置の grid.y 上限・転置カーネルの有無・スケール定数の準備済みかを、**出力の確保・最初の起動より前**に検査する（チェーン側は書き込み後の `Unsupported` を poison へ変換するため）。
+
+### 20.4 N-1・N-3・N-4・N-5 の結論と §8 転送予算
+
+| 候補 | 結論 |
+|------|------|
+| N-1（permute コピー） | 新設しない。`launch_transpose_f32_into` の合成で head 分割・結合を行う（起動数は多い。性能は対象外） |
+| N-3（`mask`／`scale` の扱い） | マスクなし・非 causal のみ。新設なし |
+| N-4（`k^T`） | 新設しない。バッチごとの転置で作る |
+| N-5（スカラー乗算） | **新しい `unsafe` なしで実装した**（案 A）。スケール定数バッファを step の外で用意する |
+
+案 A の内訳: `BackendOps::prepare_multihead_attention_device(input_shape, num_heads)`（tensor-core の内部 trait の非破壊拡張。既定は `Ok(())`）を新設し、CUDA は `1/sqrt(Dh)` で埋めた `B*L*E` 要素のバッファを 1 回だけ H2D して保持する（冪等。足りないときだけ拡張）。autodiff の 3 か所（`mha_eval.rs`・`dense_seq_eval.rs`・`mha_train.rs`）が、最初の確保・起動より前に層ごとに呼ぶ。未準備のまま forward が呼ばれたときは、step 中に転送せず、最初の確保・起動より前に `InvalidArgument` で拒否する（実機テスト `rejects_unprepared_scale_without_changing_anything`）。
+
+- **所有者に確認してほしい事項**: 準備段の H2D（MHA 層・形状ごとに 1 回、pageable のため暗黙の待ちを伴いうる）が §12 の転送予算「待ち ≤ 1」に入るかは、#4504 の MaxPool（§17.3）と同じく確認していない。「予算内」とは書かない。step 内の H2D・D2H・待ちは 0（scratch は `alloc_zeros` の device 確保だけ。fence の `synchronize` は record_event が失敗した例外経路に限る）。
+- 停止案 B（スカラー引数のカーネルの新設）には当たらなかったため、コードを止めていない。
+
+### 20.5 REQ-8・検証と未検証
+
+- カーネルソース（`kernels_softmax.rs`・`kernels_transpose.rs` ほか）は変更していない。手動境界検査（`if (base+3 < cols)`・グリッドストライド `row < rows`）はそのまま。
+- 参考実行（このマシンの RTX 3060・sm_86。NVRTC は CUDA 13 の共有ライブラリを `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で与えた）:
+  - `backend-cuda/tests/mha_forward_device_real_device.rs` の 7 件が通った: 同一デバイスの Tape（`MultiheadAttentionVars::forward`）との bit 一致（(B,L,E,H) = (2,5,8,2)・(1,1,4,1)・(3,7,12,3)・(2,4,6,6)〈Dh=1〉・(2,9,16,1)・(4,16,32,4)・(2,5,10,2)・(1,6,9,3)、bias あり・なし）、重み・bias の連結バッファ内 offset が 4 の倍数でないビュー、NaN・±inf・-0.0・非正規化数・大きな値、形状を変えた繰り返し（ワークスペースの拡張・短いバッチ）、重みを 1 要素変えると不一致になる感度確認、未準備の拒否と準備後の成功・冪等、不正入力の型付き拒否。判定は `to_bits()` の完全一致（NaN はクラス一致）で、tolerance は使っていない。
+  - 既存の softmax・log_softmax・`gemm_batched` の実機テスト（`softmax_parity`・`log_softmax_parity`・`gemm_batched_parity`・`log_softmax_backward_parity`）は移設の前後で回帰なし。
+  - **これはローカルでの参考実行であり「実機検証済み」ではない**（承認条件 9。GB10 は未実測。正式な記録は #4509）。tolerance・閾値・baseline は変更していない（承認条件 8）。
+- GPU なしの単体テスト: `MhaDims` の検査（head 数・空形状・overflow・`i32` 上限・転置の grid.y 上限）、`validate_row_kernel_alignment`（5(f)）、`ops.rs` の拒否テスト（device 不一致・別型ハンドル・rank・head 数・bias の混在・weight の shape・`prepare` の rank／head 数・空形状での poison 検査）、tensor-core の既定実装テスト、autodiff の mock テスト（準備が最初の forward より前に層ごとに呼ばれる）。
+- 既知のリスク: autodiff 内部の `train_step_device_chain_nodes_with_loss` を直接呼ぶと、MHA → Linear の混在列で「Linear の勾配を書いたあとに MHA backward が `Unsupported`（#4508 まで）」になり、`KernelLaunchFailed`・poison へ変換される（#4541 の Conv2d forward と同じ状態）。公開経路は `fit_on` の E1（`DeviceFitCaps.multihead_attention = false`）と `layer_is_resident_unsupported` が MHA を拒否するため到達しない。どちらも変えていない。
+- 未検証・範囲外: GB10 の実測、MHA backward（#4508。softmax の VJP の新設 N-2 は #4508 で承認を受ける）、`fit_on` の CUDA 解放（#4510）、Graph capture 中の MHA（拒否のまま）、Metal・ROCm の MHA 部品、転置の起動数を減らす最適化（permute カーネルの新設には別承認が要る）、中間値の保存（`_with_saved`）。
+- 再監査（承認条件 2）: 実装担当エージェントによる自己点検のみ。独立した security-auditor の再監査は**未実施**で、PR のレビューで実施する必要がある（この記録は「監査済み」を意味しない）。
+
+## 21. #4508（MultiheadAttention backward）で N-2 の新設が要ると確定した記録と承認の依頼
+
+#4541 が §16 を、#4504 が §17 を、#4505 が §18 を、#4506 が §19 を、#4507 が §20 を使っているため、本節は §21 とした（並列の兄弟 issue が §21 を使う場合は、マージ時に番号を振り直す）。**この節はコード変更を伴わない。unsafe の増減はなく、N-2 は承認されていない。** 受入基準 1〜4 は未達で、#4508 は所有者の承認待ちのまま開いている。
+
+### 21.1 確定事項（基準コミット `f91fb660e`）
+
+MHA backward の実装には、softmax の VJP（§6 N-2）の新設が要る。§15 条件 1 は N-1〜N-7 を「実装 PR で新設が要ると確定した時点で個別に承認を得る」としており、N-2 の承認の記録はまだない（#4508・#4501 のコメント、§15 を確認した。#4507 の §20 も「N-2 は #4508 で承認を受ける」と書くのみ）。
+
+| 事実 | 出典 |
+|------|------|
+| CUDA の Tape は softmax の VJP をホストで計算する（`Op::Softmax` → `softmax_vjp_along` → `softmax_vjp_rows`） | `crates/autodiff/src/grad.rs:386`・`:7118` |
+| `softmax_vjp_rows` の数値契約: 行ごとに `term = g[idx] * y[idx]` を **f32 で丸めて**から `dot_acc: f64` へ軸の昇順に逐次加算し、`(y as f64) * (g as f64 - dot_acc)` を f64 で計算して 1 回だけ f32 へ丸める | `crates/tensor-core/src/attention_grad_ref.rs:25-` |
+| 既存の CUDA `log_softmax_backward` は式が違い（`dx = g − exp(y)·Σg`。要素積がなく `expf` を使う）、起動もホスト入力専用で CU-1〜CU-9 にも入っていない。再利用も移設も承認範囲の外 | `crates/backend-cuda/src/kernels_log_softmax_backward.rs`、`log_softmax_backward.rs` |
+| 既存の起動の合成（`launch_binary_resident(Mul)` と f64 の軸縮約）では dot が f32 に丸められ、第 2 段を f64 で保つ起動もないため bit 一致しない | `elementwise.rs:615`、`reduce.rs` |
+| 起動ヘルパーはカーネルと起動 config を引数で受けない（承認条件 3）ため、汎用の起動へカーネルを差し替える形も取れない | §15 |
+| `launch_three_buffer_resident`（private。`(a, b, out, ints.., floats..)`）は子モジュールに置けば新しい unsafe ブロックなしで 3 本バッファのカーネルを起動できるが、到達範囲が広がる | `elementwise.rs:853` |
+
+§6 N-2 の「未確認」欄は次のとおり確定する（§6 の表自体は書き換えない）。前半は f32 の積、後半は f64 で 1 回だけ丸める。§6 の「`(y as f64)*(g as f64 - dot)`」は前半の f32 積を落とした理解だった。
+
+### 21.2 新設するカーネルの契約（案。承認対象）
+
+- 名前は `softmax_vjp_f32` などとする。入力 `y`・`g`、出力 `dx`。`rows`・`cols` をスカラー引数で受ける（MHA は `[B,H,L,L]` で `cols = L`）。
+- **1 行を 1 スレッドが逐次に処理する**（butterfly 縮約は使わない）。積は `__fmul_rn(g, y)` で f32 に丸めて FMA への縮約を防ぎ、`double` へ広げて昇順に加算する。出力は `(float)((double)y * ((double)g - acc))`。inf・NaN の伝播はホストと同じ式の結果に任せる。
+- REQ-8: `row < rows` のグリッドストライドまたは早期 return、行の起点は `long long`。ホスト側で `rows*cols == len`・`i32::MAX` 以下・`out.len() == y.len() == g.len()` を等値で検査し、`rows == 0 || cols == 0` は起動しない（条件 4）。
+- `float4` は使わずスカラーのロードだけにする（§3 (f) に当たらない）。3 本のバッファは `__restrict__` で別領域を渡す（§3 (e)）。
+
+### 21.3 承認を求める起動形（いずれも承認済みではない。選ぶのは所有者）
+
+| 案 | 内容 | unsafe の増減 | 論点 |
+|----|------|---------------|------|
+| (A) | `elementwise` の子モジュールにカーネルを置き、`launch_three_buffer_resident`（`ints = [rows, cols]`）で起動する | 新しいブロック 0。到達カーネルが 1 本増える | §13 の「件数が同じでも到達範囲が広がる」に当たる。§19 (ii-a) と同じ判断事項 |
+| (B) | 専用モジュール（例 `softmax_vjp.rs`）に専用の起動ブロックを 1 つ新設する | +1 | 到達範囲はこのカーネルだけに閉じる |
+| 不採用 | D2H でホストの `softmax_vjp_rows` を呼ぶ | — | §8・§12 の転送予算（D2H ≤ 1・待ち ≤ 1）を超える |
+
+### 21.4 backward の残りの起動列（見込み。静的な読みであり、実装 PR が bit 一致で確かめる）
+
+| 段 | 見込み | 要確認 |
+|----|--------|--------|
+| forward の中間値の再計算 | #4507 の `launch_forward` と同じ列。ワークスペースを拡張し同じロックの中で積む | — |
+| dA・dW（射影 4 本） | `launch_gemm_dw_device`・`launch_gemm_dinput_device`（§5） | CUDA の Tape の `gemm_fp32_strict` が選ぶカーネルと一致するか |
+| bias 勾配 | `launch_bias_reduce`（N-7。private のため可視性変更を明記）または `launch_sum_axis_generic_into` | `bias_grad_rows_f64` との bit 一致。`B*L == 1` の直接コピー（`-0.0` を保つ） |
+| batched GEMM 4 本 | `launch_tiled_f32_batched_into` | 末尾 2 軸の転置（N-4）の扱い。`gemm_batched_fp32_strict` とカーネル選択が同じか |
+| scale の `mul` | `launch_binary_resident(Mul)` と準備済みスケール定数（#4507 の案 A） | — |
+| `dx = ((dv + dk) + dq)` | `launch_binary_resident(Add)` を 2 回 | — |
+| head の結合・分割の逆 | 転置の合成（N-1・N-4） | — |
+
+再利用のどれかで bit 一致しないと分かった場合は、その時点で新設候補（N-4・N-7）へ移し、改めて承認を受ける。CPU 部品の順序は `crates/backend-cpu/src/ops_train_chain_mha.rs:381-`（8 本の勾配は全部計算してから書く all-or-nothing）。
+
+### 21.5 転送予算とワークスペース
+
+step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 のものを再利用する。ワークスペースは grow-only で `FencedRetire` を使う（承認条件 5(g)）。準備段の H2D が予算に入るかは、#4507 と同じく所有者の確認待ち。
+
+### 21.6 所有者に判断してほしい事項
+
+- N-2 の新設を承認するか
+- 起動形を (A)・(B) のどちらにするか。(A) なら `launch_three_buffer_resident` の到達範囲を広げてよいか（N-6 の判断と揃えるか）
+- 2h の目安を超えるため sub-issue へ分解するか（案: カーネルと単体 parity → 部品の結線と実機 parity → autodiff の結線）
+
+承認の記録が出るまで、#4508 の実装には着手しない。

@@ -14,8 +14,8 @@
 //! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える。bit 不一致数・最大差は標準出力へ出す。
-//! - Metal（`#[ignore]`・実機）: 末尾 ReLU は Tape 参照と突き合わせる（未実測）。末尾 Sigmoid／Tanh は
-//!   活性化部品が未実装のため、書き込み前の `Unsupported` とパラメータ不変だけを検証する。
+//! - Metal（`#[ignore]`・実機）: 末尾 ReLU・Sigmoid・Tanh を Tape 参照と突き合わせる（未実測。#4522 で部品を実装。
+//!   判定は `Cmp::BitExact` を既定とし、実測前に緩めない）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §17 の #4373 の節。
 
@@ -596,57 +596,28 @@ mod metal {
         );
     }
 
-    /// Metal の Sigmoid／Tanh 部品は未実装（既定の `Unsupported`）。チェーンは最初の書き込み前に
-    /// `Unsupported` で止まり、パラメータが bit 単位で不変であることを確認する。
+    /// Metal の末尾 Sigmoid／Tanh 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` を既定とし、
+    /// **未実測のまま緩めない**（実機で bit 不一致を記録してから切り替える）。Sigmoid は Tape 側がホストの
+    /// `eval::sigmoid` のため bit 不一致の可能性が高い（**未検証**）。実測と記録は #4520 で行う。
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_final_sigmoid_and_tanh_reject_before_writing() {
+    fn metal_final_sigmoid_and_tanh_match_tape_path() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         for last in [Sigmoid, Tanh] {
-            let dims = [32usize, 24, 10];
-            let acts = [Relu, last];
-            let model = build_model(&dims, &acts);
-            let batch = 16;
-            let x = Tensor::new(xorshift_fill(31, batch * dims[0]), &[batch, dims[0]]).unwrap();
-            let y = Tensor::new(xorshift_fill(32, batch * dims[2]), &[batch, dims[2]]).unwrap();
-            let tape = crate::tape_for(Device::Metal).expect("実機が必要");
-            let mut store = model.init_device_param_store(&tape).unwrap();
-            let x_res = tape.upload_resident(&store, &x).unwrap();
-            let y_res = tape.upload_resident(&store, &y).unwrap().0;
-            let before: Vec<Vec<u32>> = tape
-                .sync_device_param_store_to_host(&store)
-                .unwrap()
-                .iter()
-                .map(bits)
-                .collect();
-            let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-            let chain_steps: Vec<_> = acts
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
-                .collect();
-            let r = train_step_device_chain_with_loss(
-                &mut store,
-                &tape.0,
-                &x_res.0,
-                &y_res,
-                &chain_steps,
-                &sgd(),
-                ResidentChainLoss::Mse,
+            let (_, stats) = compare_fixed(
+                Device::Metal,
+                &[32, 24, 10],
+                &[Relu, last],
+                16,
+                sgd(),
+                4,
+                Loss::Mse,
+                Cmp::BitExact,
             );
-            assert!(
-                matches!(r, Err(BackendError::Unsupported(_))),
-                "{last:?}: Metal の活性化部品は未実装なので Unsupported のはず"
+            println!(
+                "#4373 metal final {last:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+                stats.total, stats.bit_mismatch, stats.max_abs_diff
             );
-            drop(chain_steps);
-            drop(leaves);
-            let after: Vec<Vec<u32>> = tape
-                .sync_device_param_store_to_host(&store)
-                .unwrap()
-                .iter()
-                .map(bits)
-                .collect();
-            assert_eq!(before, after, "{last:?}: 拒否時は params 不変");
         }
     }
 }

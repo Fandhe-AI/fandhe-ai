@@ -24,10 +24,10 @@
 //! `cpu_flatten_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! Metal・ROCm の Conv2d 常駐部品と、CUDA の Conv2d backward（#4503）・MaxPool2d は未実装（既定の
-//! `Unsupported`）なので、**学習の同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の
-//! `Unsupported`（CUDA は Conv2d forward〈#4502〉の後、MaxPool2d ほかの未実装部品で止まる）とパラメータの bit
-//! 不変だけを確かめる。GPU 部品を実装したら Tape 参照との比較へ置き換える。
+//! ROCm の Conv2d 常駐部品と、CUDA・Metal の Conv2d backward（CUDA は #4503）は未実装（既定の `Unsupported`。
+//! Conv2d forward は CUDA が #4502・Metal が #4513 で実装済み）なので、**学習の同一デバイス比較は GPU では
+//! 成立していない**。GPU のテストは書き込み前の `Unsupported`（Conv2d backward 等の未実装部品で止まる）と
+//! パラメータの bit 不変だけを確かめる。GPU 部品を実装したら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -722,7 +722,7 @@ fn cpu_flatten_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d 常駐部品が未実装のため、書き込み前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。Conv2d backward 等が未実装のため、パラメータ更新前の拒否だけを確かめる ----
 
 /// GPU のチェーンは書き込み前に `Unsupported`（CUDA は Conv2d forward 実装済みで、MaxPool2d ほか未実装の部品）で止まり、パラメータが bit 単位で不変で
 /// あることを確かめる。`Unsupported` 以外（`Ok` を含む）は失敗にする。ROCm は `memory_ops()` が `None` で
@@ -782,7 +782,7 @@ fn gpu_conv_flatten_linear_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU は未実装の部品（Conv2d backward〈CUDA は #4503〉・MaxPool2d ほか）で Unsupported のはず"
+        "GPU の Conv2d 部品（backward。CUDA は #4503）は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape

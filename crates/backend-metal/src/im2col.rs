@@ -33,7 +33,7 @@ use std::ptr::NonNull;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
 
-use fandhe_ai_tensor_core::Conv2dParams;
+use fandhe_ai_tensor_core::{Conv2dParams, DispatchFailureCell};
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
@@ -160,6 +160,63 @@ impl MetalIm2col {
         Ok(out_buf.read_to_vec())
     }
 
+    /// 常駐チェーンの Conv2d forward 用の encode-only 入口（イシュー #4513・承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4）。
+    /// [`Self::run_im2col_f32`] と同じカーネルを、**待たず**に `ctx.encode` でバッチへ積む
+    /// （`ops.rs::conv2d_forward_device_impl` からのみ呼ばれる）。`input` は常駐の入力バッファ
+    /// （offset 0・論理長が `dims` の入力要素数と等しいこと）、`out` は col のスクラッチ
+    /// （`dims.numel` 以上の長さ）。
+    ///
+    /// - 生存前提（L1）: `input`・`out` を `ctx.encode` の `resources` へ渡し、GPU 完了
+    ///   （`synchronize`）まで `Batch::in_flight` が retain する。呼び出し元が `out` を関数スコープで
+    ///   drop しても（プール返却は `PooledMetalHandle::drop` が `ctx.defer_pool_return` で繰り延べる）
+    ///   GPU 完了前に解放・再利用されない
+    /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 境界: `dims.numel == 0` は何も積まず `Ok`。範囲の再検査は `dims` 導出元
+    ///   （`conv_forward_model::plan_conv2d_forward_device` が確定済み）に加え、ここでも `input`／`out`
+    ///   の長さを独立に検査する（多層防御。カーネル側の `gid >= numel` ガードは維持）
+    pub(crate) fn encode_im2col_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        input: &MetalBuffer,
+        out: &MetalBuffer,
+        dims: &Im2colDims,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let in_numel = [dims.n_batch, dims.cin, dims.h_in, dims.w_in]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d as usize))
+            .ok_or(MetalError::DimProductOverflow)?;
+        if input.len() != in_numel {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "im2col(resident): input.len()={} does not match in numel={in_numel}",
+                    input.len()
+                ),
+            });
+        }
+        if out.len() < dims.numel as usize {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "im2col(resident): out.len()={} is smaller than col numel={}",
+                    out.len(),
+                    dims.numel
+                ),
+            });
+        }
+        if dims.numel == 0 {
+            return Ok(());
+        }
+        ctx.encode(
+            "im2col_resident",
+            &[input.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encode_im2col_dispatch(encoder, &self.im2col_f32, input, out, dims);
+            },
+        )
+    }
+
     /// Conv2d の col2im（[`Self::run_im2col_f32`] の随伴。
     /// `shaders/im2col.metal` 冒頭コメント参照）。`d_col: [N, G, K_g,
     /// P]`・`input_shape: [N, Cin, H, W]`（呼び出し元 `ops.rs` が
@@ -238,7 +295,10 @@ fn encode_im2col_dispatch(
     // SAFETY: FFI 境界 1/2（`scan.rs::encode_scan_dispatch` と同じ
     // 契約）。`setBuffer_offset_atIndex` は生存中の `MTLBuffer` への
     // 参照を保持するのみで即座に読み書きしない。各バッファは呼び出し
-    // 元 `ctx.dispatch_sync` が完了するまで生存する。
+    // 元 `ctx.dispatch_sync` が完了するまで、または
+    // `encode_im2col_resident_tracked` の `ctx.encode` が `resources`
+    // として retain する GPU 完了（`synchronize`）まで生存する
+    // （承認記録 MT-4・L1・L2）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(input_buf.raw()), 0, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), 0, 1);

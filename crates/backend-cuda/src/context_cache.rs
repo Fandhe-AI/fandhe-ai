@@ -575,6 +575,17 @@ pub(crate) fn cached_layer_norm(
     })
 }
 
+/// `device` の `CudaContext` に対応する [`crate::mha::CudaMha`]（常駐チェーンの MultiheadAttention の
+/// scratch・スケール定数を持つ。イシュー #4507）をプロセス内キャッシュから取得する
+/// （キーは [`ContextKey`]。`cached_layer_norm` と同型）。
+pub(crate) fn cached_mha(device: &CudaDevice) -> Result<Arc<crate::mha::CudaMha>, CudaError> {
+    static CACHE: OnceLock<SingleFlightCache<ContextKey, crate::mha::CudaMha>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    get_or_build(cache, ContextKey::from_device(device), || {
+        crate::mha::CudaMha::new(device)
+    })
+}
+
 /// `device` の `CudaContext` に対応する [`crate::norm_backward::
 /// CudaNormBackward`] スイートをプロセス内キャッシュから取得する
 /// （イシュー #1950。キーは [`ContextKey`]。`cached_layer_norm` と

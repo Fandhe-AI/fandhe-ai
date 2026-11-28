@@ -11,8 +11,8 @@
 //!   [`super::evaluate_device_chain_loss`] と同じ本体へ委譲し、挙動（追加の割り当て・呼び出し順・出力）を
 //!   変えない。Conv2d を含む層列は本ファイルの forward を通り、MultiheadAttention を含む層列は
 //!   `mha_eval`（イシュー #4389。MHA だけの層列のみ受理）へ回す。
-//! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU と CUDA〈#4502〉が実装。Metal・ROCm は
-//!   既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
+//! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU・CUDA〈#4502〉・Metal〈#4513。実機 bit 比較は未検証〉
+//!   が実装。ROCm は既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）
 //! - 対応するのは forward と損失（MSE・mean。rank 2 で終わる列は CrossEntropy・予測クラスも。イシュー #4493）。

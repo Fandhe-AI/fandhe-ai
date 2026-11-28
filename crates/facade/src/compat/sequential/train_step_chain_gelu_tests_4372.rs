@@ -16,8 +16,8 @@
 //! - CUDA（`#[ignore]`・実機）: `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した構成だけ
 //!   `Cmp::BitOrComposite`（bit 一致、または不一致要素がすべて REQ-2 統一複合判定に合格。判定式・定数は不変）
 //!   へ切り替える（#4369 の方針）。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: GELU 部品は未実装（既定の `Unsupported`）。書き込み前の `Unsupported` と
-//!   パラメータ不変だけを検証する（未実測）。
+//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と `Cmp::BitExact` で突き合わせる（未実測。
+//!   実測前に緩めない。実測と記録は #4520）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4372）。
 
@@ -301,62 +301,75 @@ mod cuda {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use super::train_step_chain_activation_tests_4371::build_model;
     use super::*;
-    use fandhe_ai_autodiff::optim::resident_train_chain::{
-        ResidentChainLoss, train_step_device_chain_with_loss,
-    };
 
-    /// Metal の GELU 部品は未実装（既定の `Unsupported`）。チェーンは最初の書き込み前に `Unsupported` で
-    /// 止まり、パラメータが bit 単位で不変であることを確認する（未実測。Tape 参照との一致検証は Metal の
-    /// GELU 部品を実装するイシューで実機測定と同時に有効にする）。
+    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` を既定とし、
+    /// **未実測のまま `BitOrComposite` へ緩めない**（実機で bit 不一致を記録してから切り替える。
+    /// #4369 の方針）。構造上の予測（**未検証**）: GELU forward は Tape と同じ式・同じ
+    /// `compile_options()` で一致する見込みだが、backward は Tape がホストの f64、部品が f32 のため
+    /// bit 一致しない可能性が高い。実測と記録は #4520 で行う。
+    const CMP: Cmp = Cmp::BitExact;
+
+    fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let (_, stats) =
+            compare_with_tape_path(Device::Metal, dims, hidden, 16, config, 4, loss, CMP);
+        println!(
+            "#4372 metal {hidden:?} {dims:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_gelu_chain_rejects_before_writing() {
+    fn metal_gelu_chain_matches_tape_path() {
+        for loss in [Loss::Mse, Loss::Ce] {
+            run(&[Gelu], &[32, 24, 10], loss, &SgdConfig::new(0.05));
+            run(&[Gelu], &[32, 24, 10], loss, &momentum_config());
+            run(&[Gelu, Gelu], &[32, 24, 16, 10], loss, &nesterov_config());
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mixed_gelu_chain_matches_tape_path() {
+        for loss in [Loss::Mse, Loss::Ce] {
+            run(
+                &[Gelu, Relu, Sigmoid],
+                &[32, 24, 20, 16, 10],
+                loss,
+                &momentum_config(),
+            );
+        }
+    }
+
+    /// 活性化列を切り替える step が、各 step で新しく組んだ Tape 参照と一致する。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_switching_gelu_activation_sequence_matches_tape_path() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        let dims = [32usize, 24, 10];
-        let model = build_model(&dims, &[Gelu]);
-        let batch = 16;
-        let x = Tensor::new(xorshift_fill(31, batch * dims[0]), &[batch, dims[0]]).unwrap();
-        let y = Tensor::new(xorshift_fill(32, batch * dims[2]), &[batch, dims[2]]).unwrap();
-        let tape = crate::tape_for(Device::Metal).expect("実機が必要");
-        let mut store = model.init_device_param_store(&tape).unwrap();
-        let x_res = tape.upload_resident(&store, &x).unwrap();
-        let y_res = tape.upload_resident(&store, &y).unwrap().0;
-        let before: Vec<Vec<u32>> = tape
-            .sync_device_param_store_to_host(&store)
-            .unwrap()
-            .iter()
-            .map(bits)
-            .collect();
-        let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-        let acts = [Gelu, Activation::None];
-        let chain_steps: Vec<_> = acts
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (&leaves[2 * i], Some(&leaves[2 * i + 1]), *a))
-            .collect();
-        let r = train_step_device_chain_with_loss(
-            &mut store,
-            &tape.0,
-            &x_res.0,
-            &y_res,
-            &chain_steps,
-            &SgdConfig::new(0.05),
-            ResidentChainLoss::Mse,
-        );
-        assert!(
-            matches!(r, Err(BackendError::Unsupported(_))),
-            "Metal の GELU 部品は未実装なので Unsupported のはず"
-        );
-        drop(chain_steps);
-        drop(leaves);
-        let after: Vec<Vec<u32>> = tape
-            .sync_device_param_store_to_host(&store)
-            .unwrap()
-            .iter()
-            .map(bits)
-            .collect();
-        assert_eq!(before, after, "拒否時は params 不変");
+        let seqs: Vec<Vec<Activation>> = vec![
+            vec![Relu, Relu],
+            vec![Gelu, Gelu],
+            vec![Gelu, Sigmoid],
+            vec![Relu, Gelu],
+            vec![Gelu, Relu],
+            vec![Relu, Relu],
+        ];
+        for loss in [Loss::Mse, Loss::Ce] {
+            let (_, stats) = compare_switching_with_tape_path(
+                Device::Metal,
+                &[32, 24, 20, 10],
+                &seqs,
+                16,
+                &momentum_config(),
+                loss,
+                CMP,
+            );
+            println!(
+                "#4372 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+                stats.total, stats.bit_mismatch, stats.max_abs_diff
+            );
+        }
     }
 }
