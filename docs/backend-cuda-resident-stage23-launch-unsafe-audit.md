@@ -626,8 +626,25 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 7. **検証**:
    - 検証済み: `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo build -p fandhe-ai-backend-cuda`。`cargo test -p fandhe-ai-backend-cuda --lib softmax_vjp` は 9 件 pass・5 件 ignored。ホスト逐語モデルと CPU 核の bit 一致（一般乱数・MHA 形・NaN／±inf／`-0.0`／非正規化数／`±3e38`・相殺列）を含む。
    - **未検証**: GPU 上の `#[ignore]` 実機テスト（5 件）は、このマシン（RTX 3060 搭載）で `libnvrtc` が見つからず（`NvrtcUnavailable`）実行できなかった。したがって **カーネルの実機 parity は未検証**。GB10 での確認は #4509 の範囲。実行コマンドは `softmax_vjp_real_device_tests.rs` の冒頭にある。
+   - **追記（2026-11-28・main）**: 実装時に未検証だった実機テストは、§21.9 のとおり RTX 3060 で main が回し、全件 pass した。GB10 は #4509 の範囲のまま。
 8. **security-auditor の再監査**: この実装セッションでは subagent を起動できなかったため**未実施**。承認条件 2 の再監査は、PR のレビュー段階で security-auditor が静的な突合で行う必要がある（確認対象: `unsafe` 数 206・SAFETY コメントの前提と新しい呼び出し元の不変条件の対応・到達カーネルが 1 本増えたこと・境界検査と `i32` の上限・別名）。
+   - **追記（2026-11-28）**: 再監査は実施済み（§21.9）。この項の「未実施」は実装時点の記述として残す。
 
+
+
+### 21.9 再監査と実機確認（#4581・head `802c7aaeb`）
+
+- 日付: 2026-11-28。監査者: security-auditor。方法: 静的な突合（`git diff origin/main...802c7aaeb`）。実機テストは main が別に回した（下記）。
+- 判定: マージ可（P0・P1 なし、P2 2 件）。承認条件（§21.7: N-2 の新設・起動形 (A)・新しい `unsafe` 0）を満たす。
+- `unsafe`: crate 全体 206 → 206（§18.1・§24.1 と同じ数え方。コメント行を除く）。`elementwise.rs` は 7 のまま、新しい 2 ファイルは 0。追加行の `unsafe` はコメントと doc のみ。
+- 起動形: `launch_three_buffer_resident` は private のまま（呼び出し元は `cross_entropy`・`softmax_vjp` のみ）。到達カーネルは `softmax_vjp_f32` の 1 本増。SAFETY コメントの前提は `SoftmaxVjpPlan`（非公開フィールド・`revalidate` 済み）と対応している。
+- REQ-8: `r >= rows` の return・`j < cols`・`long long` の添字、host の `checked_mul`・`i32` 上限・実長の等値検査を確認した。整数 overflow の経路はない。
+- 数値: 演算順は `softmax_vjp_rows` と一致（f32 `term` → f64 昇順加算 → f64 で `y*(g-acc)` → 1 回 f32 丸め）。非縮約 intrinsic を使い、ftz 指定はない。
+- OWASP: 本番経路に `unwrap`・`expect`・panic はない。入力検証は型付きエラー。依存・公開面の変更はない。
+- **実機（RTX 3060・sm_86・driver 595.91.07、main が実行）**: `softmax_vjp_real_device_tests` の `#[ignore]` 5 件が全 pass（CPU 核と bit 一致。MHA 形・一般形・特殊値・offset 付き view・長さ不一致の拒否）。退行確認の `tests/mha_forward_device_real_device.rs` 7 件も全 pass。toolkit 非搭載のため、NVIDIA 公式の CUDA 13.0.88 の NVRTC と include を一時的に展開して `LD_LIBRARY_PATH`・`CUDA_INCLUDE_PATH` で渡した（コードは変えていない）。GB10 は #4509 の範囲。
+- P2-1: 本節の追加に合わせ、§21.8 の 7・8 と `docs/README.md` の「未実施」を更新した。
+- P2-2: `softmax_vjp_smoke_environment_adaptive` は `#[ignore]` なしで、CUDA・NVRTC がなければ skip して pass する。parity の根拠には `--ignored` の 5 件の結果だけを使う。
+- 申し送り: #4579 で `cfg(test)` を外して結線するときは、`unsafe` の数と到達カーネルの数を数え直す。
 
 ## 22. 事後監査と所有者の追認（2026-11-28）
 
