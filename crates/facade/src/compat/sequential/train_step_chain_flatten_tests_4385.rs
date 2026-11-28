@@ -24,10 +24,11 @@
 //! `cpu_flatten_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA・ROCm の Conv2d 常駐部品と Metal の MaxPool2d は未実装（既定の `Unsupported`。Metal の Conv2d forward・backward は
-//! #4513・#4514 で実装済み）なので、**このチェーン（MaxPool2d を含む）の学習の同一デバイス比較は GPU では
-//! 成立していない**。GPU のテストは書き込み前の `Unsupported`（CUDA は Conv2d forward、Metal は MaxPool2d forward で止まる）とパラメータの bit 不変
-//! だけを確かめる。GPU 部品を実装したら Tape 参照との比較へ置き換える。
+//! CUDA・ROCm の Conv2d 常駐部品は未実装（既定の `Unsupported`）なので、**CUDA ではこのチェーンの学習の同一デバイス
+//! 比較は成立していない**。CUDA のテストは書き込み前の `Unsupported`（Conv2d forward で止まる）とパラメータの bit 不変
+//! だけを確かめる。Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・Linear・Mse・SGD が
+//! 揃い、チェーンは拒否されないため、拒否検査は置かない。Tape との BitExact 比較は Metal 実機（#4520）で行う
+//! （判定は実測の前に緩めない）。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -722,9 +723,9 @@ fn cpu_flatten_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d backward 等が未実装のため、パラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d 部品が未実装のため、パラメータ更新前の拒否だけを確かめる ----
 
-/// GPU のチェーンは最初の書き込み前に `Unsupported`（CUDA は Conv2d forward、Metal は MaxPool2d forward）で止まり、パラメータが bit 単位で不変で
+/// CUDA のチェーンは最初の書き込み前に `Unsupported`（Conv2d forward）で止まり、パラメータが bit 単位で不変で
 /// あることを確かめる。`Unsupported` 以外（`Ok` を含む）は失敗にする。ROCm は `memory_ops()` が `None` で
 /// `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
@@ -782,7 +783,7 @@ fn gpu_conv_flatten_linear_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 部品（CUDA）・MaxPool2d 部品（Metal）は未実装なので Unsupported のはず"
+        "CUDA の Conv2d 部品は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -806,14 +807,4 @@ mod cuda {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod metal {
-    use super::*;
-
-    #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_conv_flatten_linear_chain_rejects_before_writing() {
-        let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_flatten_linear_chain_rejects_before_writing(Device::Metal);
-    }
-}
+// Metal は部品が揃ったため拒否検査を持たない。実機の Tape 比較（BitExact）は #4520 で追加する。
