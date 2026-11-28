@@ -14,6 +14,12 @@
 //! （L3）。結線は `encoder_args::set_buffer_arg`（MT-1）と `set_u32_args`（MT-2）だけで、
 //! このファイルに `unsafe` はない。出力は呼び出し元が新規確保するため入力との別名は生じない（O6）。
 //!
+//! # 範囲の防御（#4564）
+//! backward カーネル（`shaders/activation_chain_backward.metal`）は view の範囲外で status を返さず、
+//! 範囲外のスレッドは 0 を書くだけである。範囲の防御はホスト側の
+//! `activation_device_model::plan_activation_backward`（`g_end`・`v_end` が論理長に収まる検査）だけが担う。
+//! plan を通さずにカーネルを起動する経路を作ってはならない。
+//!
 //! # 数値
 //! forward は Tape（`MetalBackendOps` の演算）と同じ式・同じ `compile_options()`（pragma なし）。
 //! backward は `factor` を f32 で確定してから 1 回だけ `g` を掛ける（`contract(off)`）。

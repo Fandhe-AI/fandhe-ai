@@ -175,6 +175,12 @@ impl MetalIm2col {
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。範囲の再検査は `dims` 導出元
     ///   （`conv_forward_model::plan_conv2d_forward_device` が確定済み）に加え、ここでも `input`／`out`
     ///   の長さを独立に検査する（多層防御。カーネル側の `gid >= numel` ガードは維持）
+    /// - 連結バッファの view は受けない（#4564）: `input` はバッファ全体（offset 0・論理長 == 入力要素数）
+    ///   を厳密に要求するため、offset ≠ 0 の view やより長いバッファを渡すと常に `Err` になる。結線は
+    ///   offset 0 固定（MT-4。区分 (ii) では変えない）。呼び出し元の計画
+    ///   （`conv_forward_model::plan_conv2d_forward_device`・`conv_backward_model`・`layer_norm_device_model`）が
+    ///   最初の encode より前に同じ条件で拒否するため、ここでの `Err` は多層防御である。検査を範囲検査
+    ///   （`>=`）へ緩めても view は通らず防御が弱まるだけなので緩めない
     pub(crate) fn encode_im2col_resident_tracked(
         &self,
         ctx: &MetalContext,

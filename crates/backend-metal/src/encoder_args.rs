@@ -7,10 +7,13 @@
 //! objc2-metal の `setBuffer_offset_atIndex`／`setBytes_length_atIndex` は
 //! `unsafe fn` である。`rnn_cell.rs`・`sort.rs` に個別にあった同型の
 //! ヘルパー（MT-1・MT-2）を本モジュールへ移設し、`linalg_kernel.rs` を含む
-//! 呼び出し元が共有する（正味の新規 `unsafe` ブロックは 0）。各呼び出し元は
-//! `ctx.dispatch_sync` 内で本ヘルパーを呼び、コマンドバッファ完了までの
-//! バッファ生存を関数スコープで保証する（`ctx.encode` から呼ぶ場合は `resources` による retain が
-//! 同じ役割を果たす。監査記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §4.3 の L1）。
+//! 呼び出し元が共有する。`unsafe` ブロック数の内訳は、MT-1・MT-2 の移設が
+//! 正味 0、MT-3（#4516）の `set_buffer_arg_at` が 1 ブロックの新設、同じ PR で
+//! MT-8〜MT-10 のインライン結線 3 つを MT-3 へ置き換えて −3（クレート全体で
+//! 186 → 184。監査記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §21.2）。
+//! 各呼び出し元は `ctx.dispatch_sync` 内（関数スコープでバッファ生存を保証）か
+//! `ctx.encode` 内（`resources` による retain が同じ役割を果たす。同 §4.3 の L1）で
+//! 本ヘルパーを呼ぶ。
 //!
 //! # offset 付き結線（MT-3。イシュー #4516）
 //! [`set_buffer_arg_at`] は byte offset を伴う結線の**唯一の入口**で、検査済みの [`CheckedBufferArg`]
