@@ -23,13 +23,23 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
         .find(&key)
         .unwrap_or_else(|| panic!("fn {name} not found"));
     let rest = &src[start + key.len()..];
-    let end = rest
-        .find("\n    fn ")
-        .into_iter()
-        .chain(rest.find("\n    pub(crate) fn "))
-        .chain(rest.find("\nfn "))
-        .min()
-        .unwrap_or(rest.len());
+    // 次の関数宣言（可視性・async・インデント違いを含む）の最も手前を終端とする。
+    let end = [
+        "\n    fn ",
+        "\n    pub fn ",
+        "\n    pub(crate) fn ",
+        "\n    pub(super) fn ",
+        "\n    async fn ",
+        "\nfn ",
+        "\npub fn ",
+        "\npub(crate) fn ",
+        "\npub(super) fn ",
+        "\nasync fn ",
+    ]
+    .iter()
+    .filter_map(|m| rest.find(m))
+    .min()
+    .unwrap_or(rest.len());
     &rest[..end]
 }
 
@@ -89,4 +99,15 @@ fn mha_backward_alias_check_precedes_context() {
         .expect("cached_context present");
     let alloc = body.find("alloc_uninit_pooled").expect("alloc present");
     assert!(alias < ctx && alias < alloc);
+}
+
+/// `fn_body` の終端検出が `pub fn` を認識し、本文が次の関数へ伸びない（偽陽性の再発防止。再監査 P2）。
+#[test]
+fn fn_body_stops_at_next_pub_fn() {
+    let code = code_only(GEMM_RS);
+    let body = fn_body(&code, "dispatch_auto_with_route_impl");
+    assert!(!body.contains("fn dispatch_f16_auto_unverified"));
+    assert!(body.len() < code.len() / 2);
+    let sample = "fn a() {\n}\n    pub fn b() {}\n";
+    assert!(!fn_body(sample, "a").contains("pub fn b"));
 }

@@ -681,7 +681,7 @@ pub fn tiled_gemm_model(
 /// `MetalBuffer::raw()` のポインタ値（`encoder_args::check_buffer_args` と同じ作り方）で、
 /// `None`（bias なし）は呼び出し側が比較対象に入れない。`Unsupported` は確保版へ落ちる合図として
 /// 消費されるため、契約違反であるここでは使わない。
-pub fn check_grads_not_aliased(
+pub(crate) fn check_grads_not_aliased(
     grads_id: usize,
     others: &[(&'static str, usize)],
 ) -> Result<(), BackendError> {

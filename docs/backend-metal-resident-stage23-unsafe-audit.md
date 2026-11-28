@@ -775,5 +775,15 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 ### 22.5 申し送り
 
 - #4517 で `shapes_buf`（`MetalIndexBuffer`・`constant uint*`）を offset 付きで結線する場合の前提: MT-3（`set_buffer_arg_at`／`check_buffer_args`）は `&MetalBuffer` だけを受け、`MetalIndexBuffer` を受ける口がない（§12 条件 1 は両方を受ける形を想定していた）。offset 付きで結線するには MT-3 の拡張（新しい `unsafe` の要否を含む）を別に承認する必要がある。offset 0 のまま MT-1 で結線する場合は、`resources` へ `.raw()` で渡し忘れないことが L1 の前提になる。本 PR では実装しない
-- security-auditor の再監査結果は PR 本文に記す
+
+### 22.6 再監査の結果（PR #4569）
+
+- 実施日 2026-11-28。対象 sha `15522de5d74ef78f43c92b24c8f7ef35e02391de`。静的突合のみ（Metal 実機・cargo は未実行。CI は全 SUCCESS）
+- 判定: マージ可（P0・P1 なし）。`unsafe` 数（`backend-metal` の `src`、コメント除外）は 184 → 184
+- #4564 の P2 7 項目はすべて直っていた: MT-16・MT-17 の SAFETY、`encoder_args.rs` の doc、`auto_route_is_split_k` の判定式の共通化（評価順・経路選択は元と同じ）、MHA backward の `grads` 別名検査（ポインタ比較・`InvalidArgument`・確保の前。ヒープ共有による別名は検出しない）、範囲外 0 書き込みの doc と `numel == 0` の突き合わせ、`im2col.rs` の厳密長検査（doc のみ）、MT-3 の `MetalIndexBuffer` の口（§22.5）
+- §12 の 7 条件は維持（shaders・Cargo・spec の差分 0、「実機検証済み」と書いていない）。REQ-8 は緩めていない
+- 新しい P2:
+  1. `resident_stage23_post_audit_source_evidence.rs` の `fn_body` の終端検出に `pub fn` がなく、本文がファイル末尾まで伸びて偽陽性になり得た。本 PR で直した（可視性・`async` の各形を追加し、次の関数を含まないことをテストで確認）
+  2. `mha_device_model::check_grads_not_aliased` が `pub` だった。呼び出しは `ops.rs` と同モジュールの単体テストだけのため `pub(crate)` に下げた。本 PR で直した
+  3. `ops.rs` の別名検査は後段の `Unsupported` 判定より前にあり、先に `InvalidArgument` を返す。契約違反を先に拒む意図どおりなので対処不要
 
