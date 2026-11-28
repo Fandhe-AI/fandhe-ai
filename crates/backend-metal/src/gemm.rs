@@ -2770,6 +2770,41 @@ impl MetalGemm {
     /// その `MetalGemm` の寿命のあいだは steel を使わない。
     /// split-K の classic フォールバック内の選択は対象外（スコープ 3 点は split-K に入らず、パス 1 では load unroll が no-op の
     /// 既存契約と揃える）。
+    /// Tape 経路の NN GEMM（`dispatch_auto`）が `(m, n, k)` を split-K 2 パス経路へ振り向けるかを返す
+    /// （イシュー #4518。`dispatch_auto_resident`・`dispatch_auto_with_route_impl` と同じ 3 段ゲート
+    /// 〈`split_k_auto_enabled`・`SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル〉と、8 の倍数へ
+    /// パディングした実効次元での `select_route_for_verified_device` 判定）。
+    ///
+    /// 常駐チェーンの MHA forward は射影の GEMM を単一の連続 K ループの strided カーネル
+    /// （`encode_strided_bias_act_prepared_with_c_offset`）で積む。split-K は部分和の結合順序が異なり
+    /// 構造上 bit 一致しないため、ホストが書き込み前にこの関数で判定し、`true` の形状は
+    /// `Unsupported`（確保版へ任せる）として拒否する（黙って別カーネルで計算しない。A04）。
+    /// 状態を変えず、既存経路の挙動も変えない。
+    pub(crate) fn auto_route_is_split_k(
+        &self,
+        ctx: &MetalContext,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        if !(self.split_k_auto_enabled
+            && SPLIT_K_NUMERIC_CONTRACT_APPROVED
+            && crate::split_k_runtime::split_k_enabled())
+        {
+            return false;
+        }
+        let (m_eff, n_eff, k_eff) = (pad8(m), pad8(n), pad8(k));
+        matches!(
+            tile::select_route_for_verified_device(
+                m_eff,
+                n_eff,
+                k_eff,
+                ctx.verified_tile_table_device()
+            ),
+            tile::GemmRoute::SplitK(_)
+        )
+    }
+
     fn classic_plan(
         &self,
         ctx: &MetalContext,

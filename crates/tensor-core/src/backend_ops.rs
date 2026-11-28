@@ -4649,7 +4649,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と CUDA
-    /// （#4507）がオーバーライドする。Metal・ROCm は未実装）。
+    /// （#4507）・Metal（#4518）がオーバーライドする。ROCm は未実装）。
     fn multihead_attention_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
