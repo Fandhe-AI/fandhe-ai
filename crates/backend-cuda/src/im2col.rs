@@ -1149,7 +1149,7 @@ impl CudaIm2col {
     ///   （丸めが 2 回にならない）。転置・並べ替えは丸めのないコピー。
     ///
     /// # 検査
-    /// 形状・長さ（等値）・`i32` 上限・転置の grid.y 上限・整列は最初の起動より前に済ませる。`N == 0` や
+    /// 形状・長さ（等値）・`i32` 上限・転置の grid.y 上限・整列は最初の起動より前に済ませる。`N == 0`・`P == 0` や
     /// `Cout == 0` は呼び出し元（`ops.rs`）が分岐する前提で拒否する。CUDA Graph capture 中は拒否する。
     pub(crate) fn launch_conv2d_backward_weight(
         &self,
@@ -1181,9 +1181,9 @@ impl CudaIm2col {
             col_shape,
             numel_col,
         } = derive_backward_dims(in_shape, g_shape, None, params)?;
-        if n_batch == 0 || cout == 0 {
+        if n_batch == 0 || cout == 0 || p == 0 {
             return Err(bad(
-                "conv2d backward weight: empty N/Cout must be handled by the caller".to_string(),
+                "conv2d backward weight: empty N/Cout/P must be handled by the caller".to_string(),
             ));
         }
         if input.len() != numel_in {
@@ -1361,7 +1361,7 @@ impl CudaIm2col {
             col_shape,
             numel_col,
         } = derive_backward_dims(input_shape, g_shape, Some(weight_shape), params)?;
-        if n_batch == 0 || cout == 0 || numel_in == 0 {
+        if n_batch == 0 || cout == 0 || numel_in == 0 || p == 0 {
             return Err(bad(
                 "conv2d backward input: empty shapes must be handled by the caller".to_string(),
             ));
@@ -1657,6 +1657,17 @@ mod tests {
         assert!(bad(&[2, 4, 3, 3], &[2, 5, 2, 2], None));
         assert!(bad(&[2, 4, 3], &[2, 6, 2, 2], None));
         assert!(bad(&[2, 4, 3, 3], &[2, 6, 2], None));
+    }
+
+    /// カーネルがパディング後の入力より大きい形状・空間 0 は shape 導出（`im2col_out_shape`）が拒否するため、
+    /// `P == 0` は通常は到達しない。`ops.rs` の `P == 0` 早期 return は多層防御（PR #4570 指摘）。
+    #[test]
+    fn derive_backward_dims_rejects_oversized_kernel_and_empty_spatial() {
+        let params = Conv2dParams::new([3, 3], [1, 1], [0, 0], [1, 1], 1).unwrap();
+        for (in_s, g_s) in [([1, 1, 2, 2], [1, 2, 0, 0]), ([1, 1, 0, 4], [1, 2, 0, 2])] {
+            let r = derive_backward_dims(&in_s, &g_s, Some(&[2, 1, 3, 3]), &params);
+            assert!(matches!(r, Err(CudaError::InvalidIm2colShape { .. })));
+        }
     }
 
     /// col2im の常駐入口・ホスト入口が共有する再検査（`cin_g == 0` を含む。CU-2 の監査条件）。

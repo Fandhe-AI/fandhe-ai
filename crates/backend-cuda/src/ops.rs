@@ -752,7 +752,9 @@ impl CudaBackendOps {
             grad.generation(),
         ];
 
-        if n_batch == 0 || cout == 0 {
+        // `P == 0`（Hout／Wout が 0。例: カーネルがパディング後の入力より大きい）も空の総和で +0.0。
+        // k = 0 の GEMM・axis_len = 0 の bias 縮約へは到達させない（CPU/Tape と同じ契約）。
+        if n_batch == 0 || cout == 0 || col_shape[3] == 0 {
             // 早期 return でも poison 状態・世代は fail-closed に検査する。
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
@@ -763,7 +765,7 @@ impl CudaBackendOps {
                 // dW・db とも長さ 0。書くものがない（grad のストレージも要らない）。
                 return Ok(());
             }
-            // `N == 0`: 総和は空なので dW・db は +0.0（memset。H2D ではない）。
+            // `N == 0` または `P == 0`: 総和は空なので dW・db は +0.0（memset。H2D ではない）。
             grad.downcast_handle::<CudaBufferHandle>()
                 .ok_or(BackendError::DeviceMismatch)?;
             let device = self.with_driver_call(
@@ -874,7 +876,8 @@ impl CudaBackendOps {
         let in_numel = input_shape.iter().product::<usize>();
         let resident_generations = [weight.buffer().generation(), g.buffer().generation()];
 
-        if in_numel == 0 || n_batch == 0 || cout == 0 {
+        // `P == 0` も dx は +0.0（出力が空で入力へ寄与しない）。col2im・GEMM へは到達させない。
+        if in_numel == 0 || n_batch == 0 || cout == 0 || col_shape[3] == 0 {
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
                 &resident_generations,
