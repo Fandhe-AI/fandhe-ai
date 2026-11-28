@@ -3430,6 +3430,105 @@ fn map_ln_device_error(err: CudaError) -> BackendError {
     }
 }
 
+/// 常駐 MultiheadAttention（forward・backward 共通）の入口検査の結果（形状と、driver 呼び出しの世代検査に渡す
+/// リソース世代）。`mha_check_params` だけが作る。
+struct MhaChecked {
+    b: usize,
+    l: usize,
+    e: usize,
+    h: usize,
+    io_numel: usize,
+    generations: Vec<u64>,
+}
+
+/// MultiheadAttention の forward・backward が共有する入口検査（イシュー #4507・#4579。CPU 部品
+/// `backend-cpu::ops_train_chain_mha::check_and_load` と同じ検査・同じエラー型・同じ順序）: デバイス・
+/// ハンドル型・rank 3・head 数・bias の all-or-none・要素数の積（`checked_mul`）・各射影のデバイスと形状。
+/// 最初の確保・起動より前に型付きエラーで返す（REQ-8・OWASP A03）。
+fn mha_check_params(
+    name: &str,
+    ordinal: usize,
+    input: &DeviceBuffer<f32>,
+    params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+) -> Result<MhaChecked, BackendError> {
+    let want = Device::Cuda(ordinal);
+    if input.device() != want {
+        return Err(BackendError::DeviceMismatch);
+    }
+    input
+        .downcast_handle::<CudaBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
+    let in_shape = input.shape();
+    if in_shape.len() != 3 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 3,
+            actual: in_shape.len(),
+        }));
+    }
+    let (b, l, e) = (in_shape[0], in_shape[1], in_shape[2]);
+    let h = params.num_heads;
+    if h == 0 || e == 0 || !e.is_multiple_of(h) {
+        return Err(BackendError::InvalidArgument(format!(
+            "{name}: embed_dim {e} must be a positive multiple of num_heads {h}"
+        )));
+    }
+    let projs_in = [
+        (&params.q_weight, params.q_bias.as_ref()),
+        (&params.k_weight, params.k_bias.as_ref()),
+        (&params.v_weight, params.v_bias.as_ref()),
+        (&params.out_weight, params.out_bias.as_ref()),
+    ];
+    // bias は 4 つとも有るか 4 つとも無い（`MultiheadAttentionVars::new` と同じ契約）。
+    let any_bias = projs_in.iter().any(|(_, bias)| bias.is_some());
+    let all_bias = projs_in.iter().all(|(_, bias)| bias.is_some());
+    if any_bias != all_bias {
+        return Err(BackendError::InvalidArgument(format!(
+            "{name}: biases must be all present or all absent"
+        )));
+    }
+    // 要素数の積はすべて checked で先に確かめる（scores は B*H*L*L）。
+    let overflow = || BackendError::ShapeMismatch(ShapeError::ElementCountOverflow);
+    let bl = b.checked_mul(l).ok_or_else(overflow)?;
+    let io_numel = bl.checked_mul(e).ok_or_else(overflow)?;
+    b.checked_mul(h)
+        .and_then(|x| x.checked_mul(l))
+        .and_then(|x| x.checked_mul(l))
+        .ok_or_else(overflow)?;
+    let want_shape = |got: &[usize], rhs: &[usize]| {
+        BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+            lhs: got.to_vec(),
+            rhs: rhs.to_vec(),
+        })
+    };
+    let mut generations = vec![input.generation()];
+    for (w, bias) in projs_in.iter() {
+        if w.device() != want {
+            return Err(BackendError::DeviceMismatch);
+        }
+        if w.shape() != [e, e] {
+            return Err(want_shape(w.shape(), &[e, e]));
+        }
+        generations.push(w.buffer().generation());
+        if let Some(bias) = bias {
+            if bias.device() != want {
+                return Err(BackendError::DeviceMismatch);
+            }
+            if bias.shape() != [e] {
+                return Err(want_shape(bias.shape(), &[e]));
+            }
+            generations.push(bias.buffer().generation());
+        }
+    }
+    Ok(MhaChecked {
+        b,
+        l,
+        e,
+        h,
+        io_numel,
+        generations,
+    })
+}
+
 /// 常駐チェーンの MultiheadAttention の起動列（`mha.rs`）のエラーを `BackendError` へ写す（イシュー #4507）。
 /// 入力起因の形状・引数エラーは `InvalidArgument`、配置・環境が未対応のもの（capture 中・転置カーネル不在・
 /// 転置の grid 上限・softmax の整列拒否）は書き込み前の `Unsupported`、ほかは既存の `map_cuda_error`。
@@ -3976,74 +4075,22 @@ impl CudaBackendOps {
         params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         const NAME: &str = "multihead_attention_forward_device_tracked";
-        let want = Device::Cuda(self.ordinal);
-        if input.device() != want {
-            return Err(BackendError::DeviceMismatch);
-        }
-        input
-            .downcast_handle::<CudaBufferHandle>()
-            .ok_or(BackendError::DeviceMismatch)?;
         let in_shape = input.shape();
-        if in_shape.len() != 3 {
-            return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
-                expected: 3,
-                actual: in_shape.len(),
-            }));
-        }
-        let (b, l, e) = (in_shape[0], in_shape[1], in_shape[2]);
-        let h = params.num_heads;
-        if h == 0 || e == 0 || !e.is_multiple_of(h) {
-            return Err(BackendError::InvalidArgument(format!(
-                "{NAME}: embed_dim {e} must be a positive multiple of num_heads {h}"
-            )));
-        }
+        let MhaChecked {
+            b,
+            l,
+            e,
+            h,
+            io_numel,
+            generations,
+            ..
+        } = mha_check_params(NAME, self.ordinal, input, params)?;
         let projs_in = [
             (&params.q_weight, params.q_bias.as_ref()),
             (&params.k_weight, params.k_bias.as_ref()),
             (&params.v_weight, params.v_bias.as_ref()),
             (&params.out_weight, params.out_bias.as_ref()),
         ];
-        // bias は 4 つとも有るか 4 つとも無い（`MultiheadAttentionVars::new` と同じ契約）。
-        let any_bias = projs_in.iter().any(|(_, bias)| bias.is_some());
-        let all_bias = projs_in.iter().all(|(_, bias)| bias.is_some());
-        if any_bias != all_bias {
-            return Err(BackendError::InvalidArgument(format!(
-                "{NAME}: biases must be all present or all absent"
-            )));
-        }
-        // 要素数の積はすべて checked で先に確かめる（scores は B*H*L*L）。
-        let overflow = || BackendError::ShapeMismatch(ShapeError::ElementCountOverflow);
-        let bl = b.checked_mul(l).ok_or_else(overflow)?;
-        let io_numel = bl.checked_mul(e).ok_or_else(overflow)?;
-        b.checked_mul(h)
-            .and_then(|x| x.checked_mul(l))
-            .and_then(|x| x.checked_mul(l))
-            .ok_or_else(overflow)?;
-        let want_shape = |got: &[usize], rhs: &[usize]| {
-            BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
-                lhs: got.to_vec(),
-                rhs: rhs.to_vec(),
-            })
-        };
-        let mut generations = vec![input.generation()];
-        for (w, bias) in projs_in.iter() {
-            if w.device() != want {
-                return Err(BackendError::DeviceMismatch);
-            }
-            if w.shape() != [e, e] {
-                return Err(want_shape(w.shape(), &[e, e]));
-            }
-            generations.push(w.buffer().generation());
-            if let Some(bias) = bias {
-                if bias.device() != want {
-                    return Err(BackendError::DeviceMismatch);
-                }
-                if bias.shape() != [e] {
-                    return Err(want_shape(bias.shape(), &[e]));
-                }
-                generations.push(bias.buffer().generation());
-            }
-        }
         // 空形状は世代・poison を検査してから `Unsupported`（確保版へ任せる。`StaleDeviceGeneration` を隠さない）。
         if io_numel == 0 {
             context_cache::begin_driver_call_waiting(
@@ -4117,6 +4164,222 @@ impl CudaBackendOps {
         Ok(out_buf)
     }
 
+    /// [`BackendOps::multihead_attention_backward_device_tracked`] の本体（イシュー #4579。親 #4508。
+    /// `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §21.10）。
+    ///
+    /// # 役割と呼び出し文脈
+    /// `autodiff` の常駐チェーン（`mha_train.rs`）が `BackendOps` 越しに呼ぶ。CPU 部品
+    /// （`backend-cpu::ops_train_chain_mha::multihead_attention_backward_device_core`）と**同じ検査・同じ
+    /// エラー型・同じ順序**で入力を検査し直し、起動列は `mha::CudaMha::launch_backward` へ委譲する
+    /// （起動はすべて既存の承認済みヘルパーで、本関数に `unsafe` はない）。dx は `static_cuda_memory` で確保して
+    /// 返し、8 本の勾配は `grads` の指定区間へ上書きする。同期・H2D・D2H はしない（同期点は呼び出し元の
+    /// `download` へ集約）。
+    ///
+    /// # 失敗の境界（all-or-nothing）
+    /// 形状・head 数・bias の all-or-none・bias offset の一致・8 区間の範囲と重なり・要素数の積・`i32` の上限・
+    /// `k = B*L` の上限と転置の grid.y 上限・デバイス・ハンドル型・TF32 系精度モード・CUDA Graph capture・
+    /// スケール定数が準備済みかは、dx の確保・最初の起動より前に型付きエラーで返す。この範囲の `Err` では
+    /// `grads` も dx も 1 要素も変えない。**書き込み開始後**（dx の最終加算以降。`grads` への D2D コピー途中を含む）の
+    /// driver 失敗はロールバックできない。その場合は `with_driver_call` が ordinal を poison し、チェーン側の
+    /// poison 検査が以降の step を止める（監査記録 §21.10）。空形状は世代・poison を検査したうえで `Unsupported`。
+    fn multihead_attention_backward_device_core(
+        &self,
+        input: &DeviceBuffer<f32>,
+        upstream: &DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        grads: &mut DeviceBuffer<f32>,
+        offsets: &fandhe_ai_tensor_core::MhaBackwardGradOffsets,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        const NAME: &str = "multihead_attention_backward_device_tracked";
+        let want = Device::Cuda(self.ordinal);
+        let in_shape = input.shape();
+        let MhaChecked {
+            b,
+            l,
+            e,
+            h,
+            io_numel,
+            mut generations,
+            ..
+        } = mha_check_params(NAME, self.ordinal, input, params)?;
+        // 上流勾配は入力と同じ `[B, L, E]` の行優先（CPU 部品と同じ順序で検査する）。
+        if upstream.device() != want || grads.device() != want {
+            return Err(BackendError::DeviceMismatch);
+        }
+        upstream
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        grads
+            .downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        if upstream.shape() != in_shape {
+            return Err(BackendError::ShapeMismatch(ShapeError::ShapeMismatch {
+                lhs: upstream.shape().to_vec(),
+                rhs: in_shape.to_vec(),
+            }));
+        }
+        // offset の bias の有無は params の bias と一致させる。
+        let has_bias = params.q_bias.is_some();
+        let off_bias = [
+            offsets.q_bias,
+            offsets.k_bias,
+            offsets.v_bias,
+            offsets.out_bias,
+        ];
+        let any_off = off_bias.iter().any(Option::is_some);
+        if any_off != has_bias || any_off != off_bias.iter().all(Option::is_some) {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: bias offsets must be all present exactly when the biases are present"
+            )));
+        }
+        let dest = crate::mha::MhaGradDest {
+            w: [
+                offsets.q_weight,
+                offsets.k_weight,
+                offsets.v_weight,
+                offsets.out_weight,
+            ],
+            b: match off_bias {
+                [Some(q), Some(k), Some(v), Some(o)] => Some([q, k, v, o]),
+                _ => None,
+            },
+        };
+        // 8 区間の範囲と重なりを書き込み前に確かめる（`checked_add`・バッファ長以内・互いに素）。
+        dest.validate(grads.numel(), e)
+            .map_err(map_mha_device_error)?;
+        generations.push(upstream.generation());
+        generations.push(grads.generation());
+        // 空形状は世代・poison を検査してから `Unsupported`（確保版へ任せる。`StaleDeviceGeneration` を隠さない）。
+        if io_numel == 0 {
+            context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?;
+            return Err(BackendError::Unsupported(format!(
+                "{NAME}: empty/degenerate shape is left to the allocating path"
+            )));
+        }
+        let dims = crate::mha::MhaDims::new(b, l, e, h).map_err(map_mha_device_error)?;
+        dims.check_backward_bounds().map_err(map_mha_device_error)?;
+        // 本経路は FP32-strict の GEMM（Tape の `gemm`／`gemm_batched` と同じ関数）だけを再現する。
+        // TF32 系の opt-in 中は黙って別精度で計算せず、書き込み前に拒否する（A04・A08）。
+        if crate::precision::gemm_precision() != crate::precision::CudaGemmPrecision::Fp32Strict {
+            return Err(BackendError::Unsupported(format!(
+                "{NAME}: only the FP32-strict GEMM precision mode is reproduced bit-for-bit"
+            )));
+        }
+
+        // storage の取り出しとビュー範囲の検査（確保・起動より前）。入力・上流勾配は確保の先頭から切り出す。
+        let based_err = |e: CudaError| BackendError::InvalidArgument(format!("{NAME}: {e}"));
+        let in_view = DeviceBufferView::new(input, 0, in_shape)?;
+        let x_full = ln_view_storage(&in_view, io_numel, NAME, "input")?;
+        let x_origin = BasedArg::storage(x_full);
+        let x_based = x_origin.sub(0, io_numel).map_err(based_err)?;
+        let up_view = DeviceBufferView::new(upstream, 0, in_shape)?;
+        let up_full = ln_view_storage(&up_view, io_numel, NAME, "upstream")?;
+        let up_origin = BasedArg::storage(up_full);
+        let up_based = up_origin.sub(0, io_numel).map_err(based_err)?;
+        let projs_in = [
+            (&params.q_weight, params.q_bias.as_ref()),
+            (&params.k_weight, params.k_bias.as_ref()),
+            (&params.v_weight, params.v_bias.as_ref()),
+            (&params.out_weight, params.out_bias.as_ref()),
+        ];
+        // weight は確保全体を起点にして `sub` で切り出す（offset をビューと一体で運ぶ。#4573）。
+        let mut w_origins: Vec<BasedArg<'_>> = Vec::with_capacity(4);
+        for (w, _) in projs_in.iter() {
+            w_origins.push(BasedArg::storage(ln_view_storage(
+                w,
+                e * e,
+                NAME,
+                "weight",
+            )?));
+        }
+        let mut proj_args: Vec<crate::mha::MhaBackwardProj<'_>> = Vec::with_capacity(4);
+        for ((w, bias), origin) in projs_in.iter().zip(w_origins.iter()) {
+            let w_based = origin.sub(w.offset(), e * e).map_err(based_err)?;
+            let b_arg = match bias {
+                Some(bv) => {
+                    Some(ln_view_storage(bv, e, NAME, "bias")?.view(bv.offset()..bv.offset() + e))
+                }
+                None => None,
+            };
+            proj_args.push(crate::mha::MhaBackwardProj {
+                w: w_based,
+                b: b_arg,
+            });
+        }
+        let Ok(projs): Result<[crate::mha::MhaBackwardProj<'_>; 4], _> = proj_args.try_into()
+        else {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: projection list length mismatch (internal error)"
+            )));
+        };
+
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let (gemm, softmax, ew, reduce, softmax_vjp, mha) = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || {
+                Ok((
+                    context_cache::cached_gemm(&device)?,
+                    context_cache::cached_softmax(&device)?,
+                    context_cache::cached_elementwise(&device)?,
+                    context_cache::cached_reduce(&device)?,
+                    context_cache::cached_softmax_vjp(&device)?,
+                    context_cache::cached_mha(&device)?,
+                ))
+            },
+        )?;
+        // dx の確保より前に、起動できる状態かを検査する（capture 中・転置の可否・スケール定数の準備）。
+        mha.check_ready(&gemm, &dims)
+            .map_err(map_mha_device_error)?;
+
+        // 出力は呼び出し元へ escape するため `static_cuda_memory`（`memory_ops()` と同一インスタンス）で確保する。
+        let mem = static_cuda_memory(self.ordinal, &device)?;
+        let mut dx_buf = mem.alloc_zeroed(in_shape)?;
+        let mut dx_arg = cuda_storage_mut(&mut dx_buf, io_numel, NAME)?.as_arg_mut();
+        let grad_numel = grads.numel();
+        let grads_handle = grads
+            .downcast_handle_mut::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let Some(grads_storage) = grads_handle.storage.as_mut() else {
+            return Err(BackendError::DeviceAllocationFailed(format!(
+                "{NAME}: gradient buffer has numel > 0 but no device allocation"
+            )));
+        };
+        if grads_storage.len() < grad_numel {
+            return Err(BackendError::InvalidArgument(format!(
+                "{NAME}: gradient buffer is shorter than its shape"
+            )));
+        }
+        let suite = crate::mha::MhaBackwardSuite {
+            gemm: &gemm,
+            softmax: &softmax,
+            ew: &ew,
+            reduce: &reduce,
+            softmax_vjp: &softmax_vjp,
+        };
+        self.with_driver_call(&generations, map_mha_device_error, || {
+            mha.launch_backward(
+                &suite,
+                &x_based,
+                &up_based,
+                &projs,
+                &mut dx_arg,
+                grads_storage,
+                &dest,
+                &dims,
+            )
+        })?;
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(dx_buf)
+    }
     /// [`BackendOps::layer_norm_backward_device_tracked`]／`..._into_tracked` の共有本体（イシュー #4505。
     /// 監査 §18 の CU-4・CU-5）。契約・検査・エラー型・順序は CPU 部品
     /// （`backend-cpu::ops_train_chain_parts::layer_norm_backward_device_core`）と同じで、起動は
@@ -9594,6 +9857,21 @@ impl BackendOps for CudaBackendOps {
         self.multihead_attention_forward_device_core(input, params)
     }
 
+    /// `BackendOps::multihead_attention_backward_device_tracked` の CUDA 実装（イシュー #4579。親 #4508）。
+    /// 常駐チェーンの MultiheadAttention backward を、デバイスバッファのまま起動だけ積んで返す
+    /// （H2D・D2H・同期なし。本体は `Self::multihead_attention_backward_device_core`）。
+    fn multihead_attention_backward_device_tracked(
+        &self,
+        input: &DeviceBuffer<f32>,
+        upstream: &DeviceBuffer<f32>,
+        params: &fandhe_ai_tensor_core::MhaForwardDeviceParams<'_>,
+        grads: &mut DeviceBuffer<f32>,
+        offsets: &fandhe_ai_tensor_core::MhaBackwardGradOffsets,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.multihead_attention_backward_device_core(input, upstream, params, grads, offsets)
+    }
+
     /// `BackendOps::prepare_multihead_attention_device` の CUDA 実装（イシュー #4507）。forward が使う
     /// `1/sqrt(Dh)` のスケール定数バッファを step の外で 1 回だけ H2D して保持する（冪等。足りないときだけ
     /// 拡張し、旧領域は fence 後に解放する）。検査は forward と同じ（rank 3・head 数・要素数の積）。
@@ -13938,6 +14216,185 @@ mod tests {
         assert!(r.is_err());
     }
 
+    /// 常駐 MultiheadAttention backward（#4579）が driver に触れる前に検査で拒否する契約（`empty_cuda_buffer`
+    /// の入力は driver に触れていれば期待する型付きエラー以外になる）: device 不一致・別型ハンドル・rank・
+    /// head 数・bias の混在・upstream の device／shape・bias offset の不一致・8 区間の範囲外／重なり／overflow。
+    #[test]
+    fn mha_backward_device_rejects_before_driver() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+        use fandhe_ai_tensor_core::{MhaBackwardGradOffsets, MhaForwardDeviceParams, ShapeError};
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let token = DispatchFailureCell::default();
+        let e = 8usize;
+        let w = empty_cuda_buffer(ordinal, &[e, e]);
+        let b = empty_cuda_buffer(ordinal, &[e]);
+        let (w_shape, b_shape) = ([e, e], [e]);
+        let wv = || DeviceBufferView::new(&w, 0, &w_shape).expect("w view");
+        let bv = || DeviceBufferView::new(&b, 0, &b_shape).expect("b view");
+        let params = |heads: usize, bias: [bool; 4]| MhaForwardDeviceParams {
+            q_weight: wv(),
+            q_bias: bias[0].then(bv),
+            k_weight: wv(),
+            k_bias: bias[1].then(bv),
+            v_weight: wv(),
+            v_bias: bias[2].then(bv),
+            out_weight: wv(),
+            out_bias: bias[3].then(bv),
+            num_heads: heads,
+        };
+        let x = empty_cuda_buffer(ordinal, &[2, 3, e]);
+        let up = empty_cuda_buffer(ordinal, &[2, 3, e]);
+        let glen = 4 * e * e + 4 * e;
+        let mut grads = empty_cuda_buffer(ordinal, &[glen]);
+        let good = MhaBackwardGradOffsets {
+            q_weight: 0,
+            q_bias: Some(4 * e * e),
+            k_weight: e * e,
+            k_bias: Some(4 * e * e + e),
+            v_weight: 2 * e * e,
+            v_bias: Some(4 * e * e + 2 * e),
+            out_weight: 3 * e * e,
+            out_bias: Some(4 * e * e + 3 * e),
+        };
+        let run = |x: &DeviceBuffer<f32>,
+                   up: &DeviceBuffer<f32>,
+                   p: &MhaForwardDeviceParams<'_>,
+                   grads: &mut DeviceBuffer<f32>,
+                   o: &MhaBackwardGradOffsets| {
+            cuda.multihead_attention_backward_device_tracked(x, up, p, grads, o, &token)
+        };
+
+        // device 不一致（入力・upstream）・別型ハンドル。
+        let other = DeviceBuffer::new(
+            Device::Cuda(ordinal + 1),
+            vec![2, 3, e],
+            Box::new(EmptyHandle),
+        );
+        let p = params(2, [true; 4]);
+        assert!(matches!(
+            run(&other, &up, &p, &mut grads, &good),
+            Err(BackendError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            run(&x, &other, &p, &mut grads, &good),
+            Err(BackendError::DeviceMismatch)
+        ));
+        let foreign =
+            DeviceBuffer::new(Device::Cuda(ordinal), vec![2, 3, e], Box::new(EmptyHandle));
+        assert!(matches!(
+            run(&x, &foreign, &p, &mut grads, &good),
+            Err(BackendError::DeviceMismatch)
+        ));
+        // rank 2。
+        let x2 = empty_cuda_buffer(ordinal, &[6, e]);
+        assert!(matches!(
+            run(&x2, &up, &p, &mut grads, &good),
+            Err(BackendError::ShapeMismatch(ShapeError::RankMismatch { .. }))
+        ));
+        // head 数が 0・割り切れない。
+        for h in [0usize, 3] {
+            assert!(matches!(
+                run(&x, &up, &params(h, [true; 4]), &mut grads, &good),
+                Err(BackendError::InvalidArgument(_))
+            ));
+        }
+        // bias の混在。
+        assert!(matches!(
+            run(
+                &x,
+                &up,
+                &params(2, [true, false, true, true]),
+                &mut grads,
+                &good
+            ),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // upstream の shape 不一致。
+        let up_bad = empty_cuda_buffer(ordinal, &[6, e]);
+        assert!(matches!(
+            run(&x, &up_bad, &p, &mut grads, &good),
+            Err(BackendError::ShapeMismatch(
+                ShapeError::ShapeMismatch { .. }
+            ))
+        ));
+        // bias offset の有無が params と食い違う・一部欠落。
+        let mut no_bias_off = good;
+        no_bias_off.q_bias = None;
+        no_bias_off.k_bias = None;
+        no_bias_off.v_bias = None;
+        no_bias_off.out_bias = None;
+        assert!(matches!(
+            run(&x, &up, &p, &mut grads, &no_bias_off),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        let mut partial = good;
+        partial.v_bias = None;
+        assert!(matches!(
+            run(&x, &up, &p, &mut grads, &partial),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // 区間: 範囲外・重なり・usize overflow。
+        let mut oob = good;
+        oob.out_bias = Some(glen - e + 1);
+        let mut overlap = good;
+        overlap.k_weight = 1;
+        let mut overflow = good;
+        overflow.q_weight = usize::MAX - 3;
+        for bad in [oob, overlap, overflow] {
+            assert!(matches!(
+                run(&x, &up, &p, &mut grads, &bad),
+                Err(BackendError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    /// 空の系列でも、poison 済み ordinal は `Unsupported` で隠さず拒否する（fail-closed。#4579）。
+    #[test]
+    fn mha_backward_device_empty_shape_checks_poison_before_unsupported() {
+        use fandhe_ai_tensor_core::{MhaBackwardGradOffsets, MhaForwardDeviceParams};
+
+        let ordinal = unique_test_ordinal();
+        poison_ordinal(ordinal);
+        let cuda = CudaBackendOps::new(ordinal);
+        let token = DispatchFailureCell::default();
+        let e = 4usize;
+        let w = empty_cuda_buffer(ordinal, &[e, e]);
+        let w_shape = [e, e];
+        let wv = || DeviceBufferView::new(&w, 0, &w_shape).expect("w view");
+        let params = MhaForwardDeviceParams {
+            q_weight: wv(),
+            q_bias: None,
+            k_weight: wv(),
+            k_bias: None,
+            v_weight: wv(),
+            v_bias: None,
+            out_weight: wv(),
+            out_bias: None,
+            num_heads: 1,
+        };
+        let x = empty_cuda_buffer(ordinal, &[2, 0, e]);
+        let mut grads = empty_cuda_buffer(ordinal, &[4 * e * e]);
+        let offsets = MhaBackwardGradOffsets {
+            q_weight: 0,
+            q_bias: None,
+            k_weight: e * e,
+            k_bias: None,
+            v_weight: 2 * e * e,
+            v_bias: None,
+            out_weight: 3 * e * e,
+            out_bias: None,
+        };
+        let r = cuda.multihead_attention_backward_device_tracked(
+            &x, &x, &params, &mut grads, &offsets, &token,
+        );
+        assert!(
+            !matches!(r, Err(BackendError::Unsupported(_))),
+            "poison must not be hidden by Unsupported: {r:?}"
+        );
+        assert!(r.is_err());
+    }
     /// 空出力（N=0）の早期 return でも poison 済み ordinal は拒否する（fail-closed）。
     #[test]
     fn max_pool2d_device_rejects_poisoned_ordinal_on_empty_output() {

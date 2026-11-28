@@ -395,6 +395,9 @@ mod download_many_sync_diag_tests_4376;
 // イシュー #4393: `fit_on` 1 回ぶんの転送・待ち回数を、呼び出し列の再現で記録する実機診断（兄弟配置の理由は同上）。
 #[cfg(test)]
 mod fit_on_transfer_diag_tests_4393;
+// イシュー #4579: 常駐 MHA backward 部品の転送・待ちが step 内で 0 であることの実機診断（兄弟配置の理由は同上）。
+#[cfg(test)]
+mod mha_backward_transfer_diag_tests_4579;
 // イシュー #3250: 常駐入力の行列積・推論チェーン層列が窓の中で入力 H2D を起こさないことの
 // 検証（兄弟配置の理由は同上）。
 #[cfg(test)]
@@ -447,8 +450,7 @@ mod kernels_kl_div;
 mod kernels_layer_norm;
 mod kernels_linalg;
 mod kernels_paged_kv;
-// softmax VJP（#4578）。呼び出し元（ops.rs）が入る #4579 まで dead code を避けるため cfg(test)。
-#[cfg(test)]
+// softmax VJP（#4578）。呼び出し元は `elementwise::softmax_vjp`（MHA backward 部品。#4579 で結線）。
 mod kernels_softmax_vjp;
 // 分解系 3 カーネル（cholesky・QR・eigh。イシュー #2675・docs/backend-gpu-linalg-decision.md）
 mod kernels_cross_entropy;

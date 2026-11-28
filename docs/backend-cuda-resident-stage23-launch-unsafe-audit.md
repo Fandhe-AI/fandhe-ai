@@ -624,7 +624,7 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 5. **空形状**: `rows == 0 || cols == 0` は `plan_softmax_vjp` が `InvalidElementwiseShape` で拒否し、起動しない（起動プリミティブが長さ 0 を拒むため手前で型付きエラーにそろえた。MHA は `MhaDims::new` が `b, l > 0` を保証する）。
 6. **dead code の扱い**: 本番の呼び出し元がないため、`lib.rs` の `mod kernels_softmax_vjp;` と `elementwise.rs` の `mod softmax_vjp;` を `#[cfg(test)]` にした（`#[allow(dead_code)]` は使わない）。**#4579 への申し送り**: ops.rs へ結線するときにこの 2 つの `cfg(test)` を外し、`context_cache` に `cached_softmax_vjp` と `assert_send_sync` のエントリを足す。
 7. **検証**:
-   - 検証済み: `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo build -p fandhe-ai-backend-cuda`。`cargo test -p fandhe-ai-backend-cuda --lib softmax_vjp` は 9 件 pass・5 件 ignored。ホスト逐語モデルと CPU 核の bit 一致（一般乱数・MHA 形・NaN／±inf／`-0.0`／非正規化数／`±3e38`・相殺列）を含む。
+   - 検証済み: `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test -p fandhe-ai-tensor-core -p fandhe-ai-autodiff`（mock テストの回帰なし）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo build -p fandhe-ai-backend-cuda`。`cargo test -p fandhe-ai-backend-cuda --lib softmax_vjp` は 9 件 pass・5 件 ignored。ホスト逐語モデルと CPU 核の bit 一致（一般乱数・MHA 形・NaN／±inf／`-0.0`／非正規化数／`±3e38`・相殺列）を含む。
    - **未検証**: GPU 上の `#[ignore]` 実機テスト（5 件）は、このマシン（RTX 3060 搭載）で `libnvrtc` が見つからず（`NvrtcUnavailable`）実行できなかった。したがって **カーネルの実機 parity は未検証**。GB10 での確認は #4509 の範囲。実行コマンドは `softmax_vjp_real_device_tests.rs` の冒頭にある。
    - **追記（2026-11-28・main）**: 実装時に未検証だった実機テストは、§21.9 のとおり RTX 3060 で main が回し、全件 pass した。GB10 は #4509 の範囲のまま。
 8. **security-auditor の再監査**: この実装セッションでは subagent を起動できなかったため**未実施**。承認条件 2 の再監査は、PR のレビュー段階で security-auditor が静的な突合で行う必要がある（確認対象: `unsafe` 数 206・SAFETY コメントの前提と新しい呼び出し元の不変条件の対応・到達カーネルが 1 本増えたこと・境界検査と `i32` の上限・別名）。
@@ -645,6 +645,55 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 - P2-1: 本節の追加に合わせ、§21.8 の 7・8 と `docs/README.md` の「未実施」を更新した。
 - P2-2: `softmax_vjp_smoke_environment_adaptive` は `#[ignore]` なしで、CUDA・NVRTC がなければ skip して pass する。parity の根拠には `--ignored` の 5 件の結果だけを使う。
 - 申し送り: #4579 で `cfg(test)` を外して結線するときは、`unsafe` の数と到達カーネルの数を数え直す。
+
+### 21.10 #4579（MHA backward 部品の CUDA 結線）の実装記録
+
+基準コミットは `81825425a`。autodiff のノード列への結線と、そこでの実機 parity は #4580、`fit_on` E1 の CUDA 解放は U8（#4510 系）、GB10 での正式な実測は #4509 の範囲。`DeviceFitCaps.multihead_attention`・`layer_is_resident_unsupported`・P5 公開入口は変えていない（公開経路は閉じたまま）。
+
+1. **結論: 再利用した起動はすべて Tape と bit 一致した。N-4（`k^T` 系の転置）・N-7（bias 縮約）の新設は不要**（§21.4 の「要確認」の確定）。新しいカーネル・新しい `unsafe` はない。
+2. **起動列**（`mha.rs::CudaMha::launch_backward`。記号: `n = B*L*E`・`ns = B*H*L*L`・`bl = B*L`。「転置」は `launch_transpose_f32_into`〈丸めのないコピー〉、「batched」は `launch_tiled_f32_batched_into`〈バッチ数 `B*H`〉、dw は `CudaGemm::launch_gemm_dw_device`）
+
+   | 段 | Tape（CUDA・Fp32Strict） | 本実装 | (m, n, k) |
+   |---|---|---|---|
+   | B0 | forward の再計算 | `encode_forward_stages`（`launch_forward` と同じ関数で段①〜⑦） | — |
+   | B1 | `dWo = merged^T @ g`（TN）＋ `bias_grad_rows_f64(g)`、`d_merged = g @ Wo^T`（NT） | dw(Tn。bias は同じ起動内の縮約)、dw(Nt) | (E,E,bl)・(bl,E,E) |
+   | B2 | `reshape`→`permute` | `split_heads(d_merged)` | — |
+   | B3 | `d_weights = d_attn @ v^T` | 転置（v の head ごと）→ batched | (L,L,Dh) |
+   | B4 | `d_vh = weights^T @ d_attn` | 転置（weights の head ごと）→ batched | (L,Dh,L) |
+   | B5 | `softmax_vjp_rows` | `CudaSoftmaxVjp::launch_device_f32`（#4578・起動形 (A)） | — |
+   | B6 | `d_qs = d_scores @ k_t^T` | 転置（k_t の head ごと）→ batched | (L,Dh,L) |
+   | B7 | `d_kt = q_scaled^T @ d_scores` | 転置（q_scaled の head ごと）→ batched | (Dh,L,L) |
+   | B8 | `d_qh = d_qs * scale` | `launch_binary_resident(Mul)`（#4507 の準備済みスケール定数） | — |
+   | B9 | `merge_head_grad` | `merge_heads`（q・v）、k はバッチごとに `[E,L]` を転置して `[L,E]` | — |
+   | B10 | q・k・v の `project_backward` | 射影ごとに dw(Tn。bias あり)＋dw(Nt) | (E,E,bl)・(bl,E,E) |
+   | B11 | `((dx_v + dx_k) + dx_q)` | `launch_binary_resident(Add)` を 2 回（`dx` は 2 回目で初めて書く） | — |
+   | B12 | 全勾配の確定後にまとめて書く | ワークスペースの dW×4・db×4 を `grads` の各区間へ D2D コピー | — |
+
+   `launch_forward` は段①〜⑦を `encode_forward_stages` へ切り出し、段⑧（out 射影）だけを残した。起動の順序・引数は変えていない（`mha_forward_device_real_device` の 7 件で回帰を確認）。
+3. **ワークスペース**（承認条件 5(g)。`MhaWorkspace` に `MhaBackwardBufs` を足した。forward と同じ `Mutex`・`FencedRetire::grow_f32`・offset 0・grow-only）
+
+   | 領域 | 長さ | 用途 |
+   |---|---|---|
+   | `d_merged`・`d_attn`・`vt`・`d_vh`・`kh`・`d_qs`・`qst`・`d_kt`・`d_qh`・`gq`・`gk`・`gv`・`dxq`・`dxk`・`dxv`・`dsum` | `n` | 表 B1〜B11 の各段 |
+   | `wt`・`d_weights`・`d_scores` | `ns` | B3〜B5 |
+   | `dw4` | `4*E*E` | q・k・v・out の dW（区間 i が射影 i） |
+   | `db4` | `4*E`（bias ありのとき） | q・k・v・out の db |
+
+   領域の再利用はしていない（1 回の起動の入力と出力は必ず別の領域。`__restrict__`）。`grads` への書き込みは `CudaStorage::view_mut` を逐次に借用する（同時に可変ビューを 2 つ作らない）。`upstream` と `grads` は Rust の借用規則上、別名にならない。
+4. **ロック順**: 「MHA のワークスペース mutex → `CudaGemm` の device workspace mutex（`launch_gemm_dw_device` の内側）」の一方向だけで、逆順の経路はない。ロックは確保から B12 まで保持し、同期しない。
+5. **`CudaGemm` の device workspace の拡張**（#3223 からある既存の挙動で、本 PR では変えていない）: `workspace_slot` は拡張時に旧スライスを置き換えて drop する。MHA の列の中では、`E*E` の転置のあとに `E*bl` の転置が来るため、1 回目の呼び出しの途中で拡張が起きうる。旧スライスの解放は cudarc 0.19.8 の `CudaSlice::Drop` に従う（`has_async_alloc` が真ならストリーム順序つきの `free_async`、偽なら `synchronize` のあと `free_sync`）。したがって同期が出うるのは「非 async-alloc 環境で拡張したとき」だけで、2 回目以降（定常）は確保ゼロ・同期ゼロ（項 8 の診断で確認）。
+6. **挙動差・all-or-nothing の範囲**
+   - 検査はすべて dx の確保・最初の起動より前: device・ハンドル型・rank・head 数・bias の all-or-none・bias offset の一致・`upstream` の shape・8 区間（`checked_add`・バッファ長以内・互いに素）・要素数の積（`checked_mul`）・`i32` の上限・`k = B*L` の上限（`validate_tiled_k_bound`）・TF32 系モード・capture 中・転置カーネルの有無・スケール定数の準備。この範囲の `Err` では `grads` も dx も 1 要素も変えない（`rejections_leave_grads_untouched` が番兵値で確認）。
+   - **grid.y 上限の挙動差**: `B*L`（dW の `Tn` の転置行数）が smem 転置の grid.y 上限を超えるとき、Tape は NN fallback で計算するが、本部品は書き込み前に `Unsupported`（`MhaDims::check_backward_bounds`）。常駐チェーンは `Unsupported` をホストへ戻さないため、その形状では fit が止まる（#4563 の「scale 準備の上限」と同じ扱い）。
+   - **書き込み開始後の失敗はロールバックできない**: B11 の最終加算以降（B12 の D2D コピー途中を含む）の driver 失敗では、dx と `grads` の一部が書かれたままになる。`with_driver_call` が ordinal を poison し、チェーン側の poison 検査が以降の step を止める。CPU 部品は書き込み前に全勾配を確定するが、GPU では起動の失敗が非同期に現れるため同じ保証は置けない。
+7. **`unsafe` の数**: backend-cuda crate 全体（`src`・`tests`・`benches`。§18.1 と同じ数え方）で前後とも 206。追加行の `unsafe` はコメントと doc のみ。`launch_three_buffer_resident` は private のまま（呼び出し元は子モジュール `cross_entropy`・`softmax_vjp` だけ）で、到達カーネルの数は §21.9 と同じ（本 PR では増えない）。§21.8 の 6・§21.9 の申し送りのとおり、`lib.rs` の `mod kernels_softmax_vjp;` と `elementwise.rs` の `mod softmax_vjp;` の `cfg(test)` を外し、`context_cache` に `cached_softmax_vjp` と `assert_send_sync::<CudaSoftmaxVjp>()` を足した（`#[allow(dead_code)]` は使っていない）。
+8. **転送予算（AC3）**: クレートルートの兄弟 `mha_backward_transfer_diag_tests_4579.rs`（`#[ignore]`。非公開の診断カウンタへ届くため `tests/` ではなく兄弟配置）が、準備と 1 回目の呼び出しを窓の外で済ませたあとの 2 回目を計測する。実測（RTX 3060・参考）: `h2d_calls = 0`・`mem_uploads = 0`・`d2h_calls = 0`・`stream_syncs = 0`・`event_syncs = 0`・`mem_allocs = 1`（dx の出力確保のみ）。対照として upload 区間では転送が数えられる。診断カウンタは `mha.rs` が直接呼ぶ `stream.clone_htod`・`memcpy_dtoh`・`synchronize` を数えないため、`launch_backward` にそれらの呼び出しがないことをコード監査で確認した（`prepare_scale` の `clone_htod` は step の外）。
+9. **REQ-8・OWASP**: shape・head 数・8 区間・要素数の積・`i32` 上限・k 上限・転置の grid.y 上限をすべて最初の確保・起動より前に型付きエラーで検査する（A03）。黙ったホスト fallback や別精度の計算はしない（TF32 系・capture 中・grid 上限超過は書き込み前に `Unsupported`。A04）。カーネル側の境界チェック（softmax VJP の `r >= rows`・`j < cols`、転置・GEMM の既存チェック）は変えていない。本番経路に `unwrap`・`expect`・panic はない。依存の追加・更新はない（A06）。
+10. **検証**
+    - 検証済み: `cargo fmt --all --check`、`cargo clippy -p fandhe-ai-backend-cuda --all-targets -- -D warnings`（feature 無効）、`cargo build -p fandhe-ai-backend-cuda`、`cargo test -p fandhe-ai-backend-cuda`（ホスト側の拒否テスト `mha_backward_device_rejects_before_driver`・`mha_backward_device_empty_shape_checks_poison_before_unsupported`・`MhaDims::check_backward_bounds`・`MhaGradDest::validate` を含む）。
+    - 実機（RTX 3060・sm_86・参考実行。toolkit 非搭載のため CUDA 13 の NVRTC を `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で渡した。コードは変えていない）: `tests/mha_backward_device_real_device.rs` の 6 件が全 pass。同一デバイスの Tape（`loss = Σ(y * upstream)` の `Tape::backward`）と dx・8 本の勾配が `to_bits()` で完全一致（NaN はクラス一致）。形状 10 種×bias あり／なし・連結バッファ内の 4 の倍数でない offset（pad = 1・3）・NaN／±inf／`-0.0`／非正規化数／`3e19`・形状を変えた繰り返し（ワークスペースの拡張）・感度確認・未準備スケールの拒否。勾配区間の外の要素は番兵値のまま。退行確認の `mha_forward_device_real_device` 7 件・`softmax_vjp` の実機 5 件・転送診断 1 件も pass。**tolerance・判定は緩めていない（REQ-2 統一複合判定への切り替えは不要だった）**。
+    - **未検証**: GB10（DGX Spark）での実測は #4509 の範囲。本節の実機結果は RTX 3060 の参考実行であり「実機検証済み」とは扱わない。
+11. **security-auditor の再監査（承認条件 2・AC4）**: この実装セッションでは subagent を起動できなかったため**未実施**。PR のレビュー段階で security-auditor が静的な突合で行う必要がある（確認対象: `unsafe` 数 206・新しい `unsafe` がないこと・到達カーネルが増えていないこと・8 区間と次元の検査が最初の書き込みより前にあること・ロック順・別名・書き込み開始後の失敗の扱い〈項 6〉）。実際に得ていない承認はここに書かない。
 
 ## 22. 事後監査と所有者の追認（2026-11-28）
 
