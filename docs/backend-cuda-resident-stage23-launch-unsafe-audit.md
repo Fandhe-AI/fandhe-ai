@@ -231,6 +231,53 @@ LayerNorm・norm_backward・softmax は warp 内の縮約を使う。`row >= row
 8. tolerance・閾値・baseline は変更しない
 9. 実機（GB10・RTX 3060）の確認は #4509 まで未達であり、「実機検証済み」と書かない
 
+## 16. #4502（Conv2d forward）の実装結果（2026-11-27）
+
+出典: 実装 PR（イシュー #4502。親 #4487）。**静的突合とコンパイル・driver 非接触の単体テストのみで、実機・NVRTC の挙動は確認していない（「実機検証済み」ではない。実機は #4509）**。
+
+### 16.1 CU-1（im2col の移設）
+
+- `crates/backend-cuda/src/im2col.rs` の im2col 起動ブロックを、カーネル固定の private 関数 `launch_im2col_kernel`（`CudaArg`／`CudaArgMut` 受け）へ移した。ホスト入力版 `run_im2col_f32`（H2D 後に `CudaArg::Slice`）と常駐版 `launch_im2col_f32_into` の両方がこの 1 か所を通る。`func`・起動 config は引数で受けない（承認条件 3）。`// SAFETY:` は本 doc の CU-1 を引用する。
+- §3 (k) の再検査は `validate_im2col_launch`（rank 4・`groups | cin`・`cin_g >= 1`・`k_g == cin_g*kh*kw`・`out[0] == N`・`P == h_out*w_out`）に集約し、ホスト版・常駐版が共有する（承認条件 4）。rank は `LaunchShape::derive` の添字アクセスより前に検査する。長さは `==` で比べ、`numel_i` の `i32` 検査は `numel_out as u32` より前に置く。`numel_out == 0` は常駐版で何もせず `Ok`。
+- 単体テスト（driver 非接触）: `im2col::tests::validate_im2col_launch_*`。
+
+### 16.2 N-3（bias）の結論: 新設なし。「GEMM の出力レイアウトで吸収」で実装した
+
+- 常駐 GEMM の epilogue（`gemm_tiled_bias_act_f32`）の bias は列（n 軸）方向で、Conv の bias はチャネル（GEMM の行）方向のため、`[Cout_g, P]` の向きでは載らない。そこで `(n, g)` ごとに `Cᵀ [P, Cout_g] = colᵀ [P, K_g] · W_gᵀ [K_g, Cout_g] + bias[col]`（Relu は epilogue の `act` で融合）を `launch_tiled_bias_act_f32_resident` で求め、`launch_transpose_f32_into` で `[Cout_g, P]` へ戻す。**新設カーネル・新規 `unsafe` なし**（既存ヘルパーの再利用。§5 の `launch_transpose_f32_into` は private から `pub(crate)` へ可視性だけ変更した）。
+- bit 一致の静的な根拠: (i) 各出力の積和は同じ k 順・同じ乗数の fma（`fma(a, b, acc)` の乗数は可換）、(ii) epilogue の `v += bias[col]` は Tape の `ew_add_f32`（`a + b`）と同じ単一の IEEE 加算、(iii) Relu の式は `ew_relu_f32` と同じ、(iv) 転置は丸めのないコピー。
+- **未確認（#4509 で実機に回す）**: ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）では、(T) は Classic 構造の epilogue 版になる。Classic と Pipeline の bit 同一性は `kernels_tiled_pipeline.rs` 冒頭の GB10 実測にしか根拠がなく、本形状では未検証（段階 1 の Linear の常駐 forward と同じ前提）。不一致が出たら、判定を緩めずに止めて所有者へ戻す。
+- 精度は常に FP32 strict の tiled 経路（`linear_forward_device` と同じ）。`gemm_precision()` が TF32 系の opt-in のときの Tape 側（per-batch TF32）は bit 一致の対象外。
+
+### 16.3 GEMM のカーネル選択と重み view の整列（staging は採らない。所有者決定 2026-11-28）
+
+- ホストの Tape 経路は `(n*G+g)*Cout_g*K_g` を `a_offset` として渡し、`K_g % 4 == 0` なら常に 4 の倍数なので、Pipeline か Classic かは `P`・`K_g` の 4 の倍数性だけで決まる。常駐側の重みは連結バッファ内の view で、offset が 4 の倍数でないことが普通に起こる。
+- 当初案は、bias なし・ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で offset が 4 の倍数でない重みを整列スロットへ D2D コピー（staging）して渡すものだった。**所有者の決定（2026-11-28）で staging は採らない**。当該構成は `check_conv_weight_alignment`（`im2col.rs`。driver 非接触の純関数）が `CudaError::UnsupportedLaunchLayout`（`BackendError::Unsupported`）で拒否する。偽の `a_offset` は渡さない（cp.async の整列違反になる）。
+- 検査は 2 か所: `ops.rs::conv2d_forward_device_core` が**出力の確保より前**（空出力の分岐の後）、`launch_conv2d_forward` が最初の起動より前。bias あり経路は重みを転置スロット（offset 0）へ作るので整列に依らず対象外。それ以外の形状（Classic になる形状）は整列不要で対象外。
+- staging 用のコピー・`staged` scratch・`copy_from_dtod` は削除した。固定するテスト: `im2col::tests::check_conv_weight_alignment_rejects_only_unaligned_pipeline_no_bias`・`ops::tests::map_conv_forward_error_maps_rejections_to_typed_errors`（Linux で回る）、実機テストの `rejected` ケース。
+
+### 16.4 scratch の保持（§3 (g)・承認条件 5 (g)）
+
+- `col`・`colᵀ`・`W_gᵀ`・`Cᵀ`・活性化前の出力は、`CudaIm2col` が持つ backend 内ワークスペース（`Mutex<ConvDeviceWorkspace>`。grow-only。`GemmDeviceWorkspace` 相当）に置き、起動を積み終えるまで `Mutex` を保持する。`PooledCudaHandle` や呼び出し元へ返さない一時バッファは使わない。autodiff の型（`train_chain_hold`）は変更していない。
+- grow（作り直し）で外れた旧領域は**直ちに drop せず**、`scratch.rs::FencedRetire`（LayerNorm・MHA と共通の状態機械。独自実装は廃止）へ退避する。退避の直後（途中失敗時も）に `finish_retire` が `record_event` で fence を記録し（記録に失敗したら同期に成功したときだけ解放、同期も失敗なら保持）、次回の起動の冒頭の `begin_call` で fence の完了（非ブロッキングの問い合わせ）が確認できたときだけ drop する。fence 完了は、旧領域を使う作業がすべて完了した（同期点を越えた）ことを意味するため、承認条件 5 (g)「旧 scratch の drop は同期点の後に限る」を、追加の待ち（§8 の待ち ≤ 1 は未変更）なしで満たす。ストリーム順序の解放だけを根拠にしない（§3 (g)）。`is_complete` はエラー時も偽を返すので保守側に倒れる。この方式の実機での確認は未了（#4509）。
+- CUDA Graph capture 中は `CaptureExclusionRejected` で拒否する（ワークスペースのアドレスを Graph へ焼き込む設計は #4503 以降）。
+
+### 16.5 `unsafe` の数
+
+merge 後（`origin/main` `04ab57d70` を取り込んだ状態）の実測。`git grep -hE 'unsafe[[:space:]]*(\{|fn|impl|extern)' -- crates/backend-cuda` からコメント行を除いた件数（`src`・`tests` 込み）は、`origin/main` **206**・本 PR の修正前 **206**・修正後 **206**（増減 0）。ファイル別（`src`）: `im2col.rs` 2 → 2（CU-1 を移設。ホスト版・常駐版が同じ 1 ブロックを通る。もう 1 つは既存の `run_col2im_f32`）、`ops.rs` 0 → 0、`gemm.rs` **28** → 28（本 PR で `gemm.rs` は変更しない。#4543 の `launch_transpose_f32_into` の `pub(crate)` 化が main に入っているため）。旧記載の「29」は誤りで、実測は 28 である。新しい `unsafe` は足していない。到達するカーネルの追加はない（`im2col_f32`・`tiled_f32`／`tiled_pipeline_f32`・`tiled_bias_act_f32`・`transpose_smem_f32`・`ew_relu_f32` はいずれも既存）。`launch_im2col_kernel`（`unsafe` を持つ）は、`input.len()`・`out.len()` の等値検査を起動の直前に自身でも行う（`numel_in` を引数で受ける）。
+
+### 16.6 テストと security-auditor の再監査
+
+- driver 非接触（CI で実行可能）: `ops::tests::conv2d_forward_device_*`（デバイス不一致・未対応 act・形状不一致・poison・旧世代）、`im2col::tests::validate_im2col_launch_*`。
+- 実機（`#[ignore]`。**未実行**）: `crates/backend-cuda/tests/conv2d_forward_device_real_device.rs`（Tape 合成との bit 比較。Pipeline・Classic・offset 非整列〈Pipeline 形状・bias なしは `Unsupported` を確認〉・groups・特殊値）、facade の `cuda_conv_chain_forward_matches_tape_bitwise`。判定は bit 一致（NaN のみクラス一致）で、緩めていない。
+- **security-auditor の再監査（承認条件 2）は、この実装を作成した実行環境に監査エージェントへの委譲手段がなく、未実施**。実装 PR のレビュー段階で実施し、結果をこの節の後ろへ追記する。
+
+### 16.7 security-auditor の再監査（承認条件 2）
+
+- **状態: 実施済み（2026-11-28）**。security-auditor が 2 回監査した。1 回目は取り込み前（b2d2c54f7）の事後監査で、重みの staging が条件 5 (f) に反するという P1 が出た。2 回目は修正後（d752360ea）の再監査で、判定は「マージ可」、P0・P1 はなかった。2 回目で確かめた点は次のとおり。unsafe は 206 → 206 で、当たる行は CU-1（`launch_im2col_kernel`）だけ。`check_conv_weight_alignment` の拒否条件は、`gemm.rs` の `tiled_f32_kernel_kind` が Pipeline を選ぶ条件（`a_offset % 4 == 0 && n % 4 == 0 && k % 4 == 0`）と過不足なく一致する。拒否と事前検査は、出力の確保と最初の起動より前にある。`FencedRetire` が旧 scratch を drop するのは同期点の後に限る（確保失敗の経路も同じ）。取り込みで main 側の部品を壊していない。P2 のうち、エラーメッセージの空白と本節の更新は本 PR で直した。残る 1 件（bias あり・Pipeline 形状の実機での bit 一致）は #4509 の実測で確かめ、不一致なら緩めずに止めて所有者へ戻す
+- 監査に渡す観点: (1) 入力・重み・bias の長さ・offset 検査（等値検査と `i32` 上限）が最初の起動より前にあること、(2) scratch の grow・退避・fence による drop 順序（§16.4）、(3) 重み view の整列拒否（§16.3。staging は採らない）と、`validate_tiled_k_bound`・転置カーネルの有無の事前検査（最初の起動より前）、(4) CUDA Graph capture 拒否。
+- 再監査の観点追記（PR #4541 のレビュー指摘への対応）: 退避 scratch の寿命管理に「fence の記録が失敗した場合は古い fence を完了判定に使わず、fence を無効化してストリーム同期に成功したときだけ退避領域を解放する（同期も失敗なら保持）」を加えた（現在は `scratch.rs::FencedRetire::finish_retire` が同じ規律を担う。`im2col.rs` 独自の `drain_retired_after_sync` は廃止）。再監査では、この経路でも drop が同期点の後になることを確認した（上記）。
+- **所有者の承認は得ていない**（§15 は CU-1〜CU-9 の移設承認であり、本節の再監査への承認ではない。§16.3 の staging 不採用は所有者決定 2026-11-28。事後監査と追認の記録は §22）。
+
 ## 17. #4504（MaxPool2d。CU-9・CU-7 の移設）の実装記録
 
 PR #4541（Conv2d forward。#4502）が §16 を追加するため、番号が衝突しないよう本節は §17 とした。承認（§15）の範囲内の移設だけを行い、N-1〜N-7 の新設はない。
