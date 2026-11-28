@@ -16,9 +16,10 @@
 //!   構成（[`REQ2_MEASURED`] に（機材キー, 構成名）の組で列挙）だけを、決定記録 §13 判断 2 に従って [`Judge::Req2`] で緩める
 //!   （判定式・tolerance・baseline は変えない。REQ-2 統一複合判定は `composite_close_f32` をそのまま使い、
 //!   同じ NaN・同符号の無限大でも合格にしない）。記録の無い構成は GPU でも [`Judge::Bits`] を既定にする。
-//!   [`REQ2_MEASURED`] は RTX 3060（sm_86）で実測した 3 構成（d・h・e2。c・e3 は上の `LossGrad`）の（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`, 構成名）だけを持つ（実測値は
-//!   決定記録 §17）。キーは機材（compute capability まで）を識別するため、測っていない GB10（sm_121）等は
-//!   `Bits` のまま。Metal は未登録で `Bits`。
+//!   [`REQ2_MEASURED`] は実測した機材の構成だけを持つ: RTX 3060（sm_86）の d・h・e2、GB10（sm_121）の d・h・e2、
+//!   Apple M4（Mac mini）の d・h（c・e3 は上の `LossGrad`。実測値は決定記録 §17）。キーは機材（CUDA は
+//!   compute capability まで、Metal は `MTLDevice.name`）を識別するため、測っていない機材（M4 Max 等）は
+//!   `Bits` のまま。
 //! - CE × Adam／AdamW（c・e3）は機材によらず [`Judge::LossGrad`]（決定記録 §13 追加の決定 11。条件〈Mac mini の
 //!   全構成の実測〉は §17 の #4367 の節で満たし済み）。合否は**全 step の loss と、各 step で更新に使った勾配**の
 //!   REQ-2 統一複合判定（`fit_on` 側はチェーンの optimizer 段が読んだ勾配ワークスペース〈`cfg(test)` の
@@ -370,9 +371,9 @@ fn opt_lr(o: &Optimizer) -> f32 {
 
 /// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（機材キー, 構成名）の組（GPU）。
 /// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
-/// キーは [`device_key`] の文字列（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`・`"metal"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
+/// キーは [`device_key`] の文字列（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`・`"metal:Apple M4"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
-/// 載せる。現在は RTX 3060（sm_86）の 3 構成のみ（決定記録 §17。CE × Adam／AdamW は `LossGrad` で別扱い）。
+/// 載せる。現在は RTX 3060（sm_86）3 構成・GB10（sm_121）3 構成・Apple M4 2 構成（決定記録 §17。CE × Adam／AdamW は `LossGrad` で別扱い）。
 const REQ2_MEASURED: &[(&str, &str)] = &[
     // RTX 3060（sm_86）の実測（#4473 修正時。決定記録 §17）。同一デバイスの Tape 参照と bit 不一致・REQ-2 は全量合格。
     // CE × Adam／AdamW（c・e3）は機材によらず `Judge::LossGrad`（決定 11。[`judge_for_key`]）なので登録しない。
@@ -385,12 +386,21 @@ const REQ2_MEASURED: &[(&str, &str)] = &[
         "h_ce_sgd_relu_restore_best",
     ),
     ("cuda:NVIDIA GeForce RTX 3060:sm_86", "e2_mse_sgd_sigmoid"),
+    // GB10（sm_121）の実測（2026-11-28・#4395。決定記録 §17）。d・h・e2 が bit 不一致・REQ-2 は全量合格。
+    ("cuda:NVIDIA GB10:sm_121", "d_ce_sgd_relu_droplast_steplr"),
+    ("cuda:NVIDIA GB10:sm_121", "h_ce_sgd_relu_restore_best"),
+    ("cuda:NVIDIA GB10:sm_121", "e2_mse_sgd_sigmoid"),
+    // Metal（Mac mini・Apple M4）の実測（2026-11-28・#4394。決定記録 §17）。d・h が bit 不一致・REQ-2 は全量合格。
+    // キーは機材単位（`MTLDevice.name`）で、M4 Max 等の未実測機には効かない。
+    ("metal:Apple M4", "d_ce_sgd_relu_droplast_steplr"),
+    ("metal:Apple M4", "h_ce_sgd_relu_restore_best"),
 ];
 
 /// [`REQ2_MEASURED`] のキー（機材を識別できる文字列）。CUDA は GPU のモデル名と compute capability の
 /// 両方を含む（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`。実測した機材だけに登録を効かせ、同じ sm_86 の
-/// RTX 3070 や測っていない GB10〈sm_121〉等へ流用しない。PR #4473 レビュー）。名前・capability を取れない
-/// ときは `"cuda:unknown"`（どの登録にも一致せず `Bits`）。
+/// RTX 3070 等へ流用しない。PR #4473 レビュー）。名前・capability を取れないときは `"cuda:unknown"`
+/// （どの登録にも一致せず `Bits`）。Metal も `MTLDevice.name` を含む `"metal:<name>"`（例 `"metal:Apple M4"`。
+/// M4 Max 等の未実測機へ流用しない）。名前を取れないときは `"metal:unknown"`。
 fn device_key(device: Device) -> String {
     match device {
         Device::Cpu => "cpu".to_string(),
@@ -403,7 +413,14 @@ fn device_key(device: Device) -> String {
         },
         Device::Rocm(_) => "rocm".to_string(),
         #[cfg(target_os = "macos")]
-        Device::Metal => "metal".to_string(),
+        Device::Metal => {
+            use fandhe_ai_tensor_core::DeviceProvider;
+            // 既存の公開 API（`MetalDeviceProvider::select` → `DeviceInfo::name` = `MTLDevice.name`）だけで取る。
+            match fandhe_ai_backend_metal::MetalDeviceProvider::new().select(Device::Metal) {
+                Ok(info) => format!("metal:{}", info.name),
+                Err(_) => "metal:unknown".to_string(),
+            }
+        }
         _ => "other".to_string(),
     }
 }
@@ -2199,23 +2216,37 @@ fn cpu_ce_adam_loss_grad_judge_path_runs() {
 }
 
 /// 判定の割り当て: CE × Adam／AdamW は機材（未知の機材も）によらず `LossGrad`、ほかは従来どおり
-/// （d・h・e2 は RTX 3060 だけ `Req2`、それ以外は `Bits`、CPU は常に `Bits`）。
+/// （実測済みの機材の d・h・e2〈M4 は d・h〉だけ `Req2`、それ以外は `Bits`、CPU は常に `Bits`）。
 #[test]
 fn judge_assignment_confines_loss_grad_to_ce_adam() {
     const RTX: &str = "cuda:NVIDIA GeForce RTX 3060:sm_86";
+    const GB10: &str = "cuda:NVIDIA GB10:sm_121";
+    const M4: &str = "metal:Apple M4";
     let all: Vec<Cfg> = relu_cases().into_iter().chain(act_cases()).collect();
     for cfg in &all {
-        for key in [RTX, "cuda:NVIDIA GB10:sm_121", "metal", "cuda:unknown"] {
+        for key in [
+            RTX,
+            GB10,
+            M4,
+            "metal:Apple M4 Max",
+            "metal:unknown",
+            "cuda:unknown",
+        ] {
             let got = judge_for_key(key, cfg);
             if matches!(cfg.label, "c_ce_adamw_relu_metrics" | "e3_ce_adam_gelu") {
                 assert_eq!(got, Judge::LossGrad, "{key} {}", cfg.label);
-            } else if key == RTX
+            } else if (matches!(key, RTX | GB10)
                 && matches!(
                     cfg.label,
                     "d_ce_sgd_relu_droplast_steplr"
                         | "h_ce_sgd_relu_restore_best"
                         | "e2_mse_sgd_sigmoid"
-                )
+                ))
+                || (key == M4
+                    && matches!(
+                        cfg.label,
+                        "d_ce_sgd_relu_droplast_steplr" | "h_ce_sgd_relu_restore_best"
+                    ))
             {
                 assert_eq!(got, Judge::Req2, "{key} {}", cfg.label);
             } else {
