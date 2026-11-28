@@ -585,7 +585,7 @@ pub(crate) fn check_conv_weight_alignment(
     {
         return Err(CudaError::UnsupportedLaunchLayout {
             detail: format!(
-                "conv2d forward (no bias): weight view offset={weight_offset} is not a multiple of 4                  elements while P={p} and K_g={k_g} select the Pipeline GEMM; the resident path does                  not stage the weight"
+                "conv2d forward (no bias): weight view offset={weight_offset} is not a multiple of 4 elements while P={p} and K_g={k_g} select the Pipeline GEMM; the resident path does not stage the weight"
             ),
         });
     }
