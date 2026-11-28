@@ -596,28 +596,36 @@ mod metal {
         );
     }
 
-    /// Metal の末尾 Sigmoid／Tanh 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` を既定とし、
-    /// **未実測のまま緩めない**（実機で bit 不一致を記録してから切り替える）。Sigmoid は Tape 側がホストの
-    /// `eval::sigmoid` のため bit 不一致の可能性が高い（**未検証**）。実測と記録は #4520 で行う。
+    /// Metal の末尾 Sigmoid／Tanh 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` のまま
+    /// **緩めない**（#4576）。Sigmoid forward・backward は soft-f64 で Tape の演算列を再現する
+    /// （bit 一致は Mac 実機で未検証）。loss は MSE のみ（CE は含まない）。
+    fn final_activation(last: Activation) {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let (_, stats) = compare_fixed(
+            Device::Metal,
+            &[32, 24, 10],
+            &[Relu, last],
+            16,
+            sgd(),
+            4,
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        println!(
+            "#4373 metal final {last:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_final_sigmoid_and_tanh_match_tape_path() {
-        let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        for last in [Sigmoid, Tanh] {
-            let (_, stats) = compare_fixed(
-                Device::Metal,
-                &[32, 24, 10],
-                &[Relu, last],
-                16,
-                sgd(),
-                4,
-                Loss::Mse,
-                Cmp::BitExact,
-            );
-            println!(
-                "#4373 metal final {last:?}: total={} bit_mismatch={} max_abs_diff={:e}",
-                stats.total, stats.bit_mismatch, stats.max_abs_diff
-            );
-        }
+    fn metal_final_sigmoid_matches_tape_path() {
+        final_activation(Sigmoid);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_final_tanh_matches_tape_path() {
+        final_activation(Tanh);
     }
 }

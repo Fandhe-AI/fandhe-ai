@@ -229,33 +229,45 @@ pub fn backward_kernel_name(kind: ChainActKind) -> &'static str {
     }
 }
 
-/// backward の MSL ソース（静的ファイル。`#pragma clang fp contract(off)` つき）。
-pub const BACKWARD_MSL_SRC: &str = include_str!("shaders/activation_chain_backward.metal");
+/// soft-f64 ヘルパー群の MSL ソース（`act_f64_*`・`act_f32_*`・`act_sigmoid`・`act_*_bwd`。先頭に
+/// `#include <metal_stdlib>` を持つ。イシュー #4576）。Sigmoid forward と backward 3 本の先頭へ連結する。
+pub const SOFT_F64_MSL_SRC: &str = include_str!("shaders/activation_chain_soft_f64.metal");
 
-/// Sigmoid forward の prelude（符号分岐形。Tape の `eval::sigmoid_scalar` と同じ分岐）。
-const SIGMOID_PRELUDE: &str = "inline float chain_sigmoid_f32(float x) {\n\
-     \x20   if (x >= 0.0f) {\n\
-     \x20       return 1.0f / (1.0f + metal::precise::exp(-x));\n\
-     \x20   }\n\
-     \x20   float e = metal::precise::exp(x);\n\
-     \x20   return e / (1.0f + e);\n\
-     }\n\n";
+/// backward の MSL ソース（soft-f64 ヘルパー群 + 静的ファイル。`#pragma clang fp contract(off)` つき）。
+/// `activation_chain_backward.metal` 単体では `act_*_bwd` が未定義なので、必ず本定数（連結後）を
+/// コンパイルする。連結は固定の `&'static str` 同士で、外部入力は入らない（A03）。
+pub const BACKWARD_MSL_SRC: &str = concat!(
+    include_str!("shaders/activation_chain_soft_f64.metal"),
+    "\n",
+    include_str!("shaders/activation_chain_backward.metal")
+);
+
+/// Tanh・GELU の forward ソースの先頭（Tape の `scalar_unary`／`ew_tanh_f32` と同じ。pragma なし）。
+const FORWARD_HEAD: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
 
 /// forward の MSL ソースを生成する（Tape 参照との bit 一致を狙うため、Tape が使う式を共有する）。
 ///
 /// - Gelu: `scalar_op_source` の prelude（`scalar_erf_f32`）と式の**同じ文字列**から作る
 ///   （Tape の `scalar_unary_gelu` と同じ式・同じ `compile_options()`。pragma は付けない）。
 /// - Tanh: Tape の `ew_tanh_f32` と同じ `metal::precise::tanh`。
-/// - Sigmoid: Tape はホストの `eval::sigmoid_scalar`（符号分岐形）で計算するため、同じ分岐形を
-///   `metal::precise::exp` で書く。ホスト libm の `expf` と最終桁がずれうるため bit 一致は未検証。
+/// - Sigmoid: Tape はホストの `eval::sigmoid_scalar`（符号分岐形・ホスト libm の `expf`）で計算する。
+///   `metal::precise::exp` はホスト libm と最終桁がずれる（#4520 で最大 5.96e-8 を実測）ため使わず、
+///   soft-f64 の `act_sigmoid`（ホストモデル `activation_soft_model::sigmoid_bits`）で再現する
+///   （イシュー #4576。ホスト libm との bit 一致は Mac 実機で未検証）。
 ///
 /// 外部入力は埋め込まず、固定の `&'static str` だけを連結する（A03）。
 pub fn forward_kernel_source(kind: ChainActKind) -> String {
     use fandhe_ai_tensor_core::ScalarUnaryOp;
-    let (prelude, expr): (&str, &str) = match kind {
-        ChainActKind::Sigmoid => (SIGMOID_PRELUDE, "chain_sigmoid_f32(x)"),
-        ChainActKind::Tanh => ("", "metal::precise::tanh(x)"),
+    // Sigmoid は soft-f64 ヘルパー（自前の `#include` を持つ）を先頭に置く。他は従来どおりの先頭。
+    let (head, prelude, expr): (&str, &str, &str) = match kind {
+        ChainActKind::Sigmoid => (
+            SOFT_F64_MSL_SRC,
+            "",
+            "as_type<float>(act_sigmoid(as_type<uint>(x)))",
+        ),
+        ChainActKind::Tanh => (FORWARD_HEAD, "", "metal::precise::tanh(x)"),
         ChainActKind::Gelu => (
+            FORWARD_HEAD,
             crate::scalar_op_source::unary_prelude(ScalarUnaryOp::Gelu),
             crate::scalar_op_source::unary_expr(ScalarUnaryOp::Gelu)
                 .unwrap_or("0.0f /* unreachable: Gelu is implemented */"),
@@ -263,9 +275,7 @@ pub fn forward_kernel_source(kind: ChainActKind) -> String {
     };
     let name = forward_kernel_name(kind);
     format!(
-        r#"#include <metal_stdlib>
-using namespace metal;
-
+        r#"{head}
 {prelude}kernel void {name}(
     device const float* a [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -293,8 +303,12 @@ using namespace metal;
 mod tests {
     use super::*;
 
-    fn squash_ws(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    /// コメント行（`//`）を除いた本文（soft-f64 ヘルパーの説明コメントが禁止語を含むため）。
+    fn code_only(s: &str) -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     const KINDS: [ChainActKind; 3] = [
@@ -306,7 +320,7 @@ mod tests {
     #[test]
     fn forward_sources_have_bounds_and_no_cross_thread_ops() {
         for kind in KINDS {
-            let src = forward_kernel_source(kind);
+            let src = code_only(&forward_kernel_source(kind));
             assert!(src.contains(&format!("kernel void {}(", forward_kernel_name(kind))));
             assert!(src.contains("if (gid >= numel)"));
             assert!(src.contains("(ulong)src_off + (ulong)gid"));
@@ -364,11 +378,30 @@ mod tests {
         }
     }
 
+    /// Sigmoid forward と backward は `metal::precise::exp`・f32 の erf・浮動小数点の係数計算を使わない
+    /// （Tape とのずれの原因。イシュー #4576）。soft-f64 ヘルパーを連結している。
     #[test]
-    fn backward_erf_helper_matches_scalar_op_source_prelude() {
-        use fandhe_ai_tensor_core::ScalarUnaryOp;
-        let prelude = crate::scalar_op_source::unary_prelude(ScalarUnaryOp::Gelu);
-        assert!(squash_ws(BACKWARD_MSL_SRC).contains(&squash_ws(prelude)));
+    fn sigmoid_and_backward_use_soft_f64_not_precise_exp() {
+        let sig = code_only(&forward_kernel_source(ChainActKind::Sigmoid));
+        let bwd = code_only(BACKWARD_MSL_SRC);
+        for (name, src) in [("sigmoid forward", &sig), ("backward", &bwd)] {
+            assert!(src.contains("inline ulong act_f64_exp("), "{name}");
+            assert!(!src.contains("metal::precise::exp"), "{name}");
+            assert!(!src.contains("fast::"), "{name}");
+            assert!(!src.contains("scalar_erf_f32"), "{name}");
+        }
+        assert!(sig.contains("act_sigmoid(as_type<uint>(x))"));
+        for f in ["act_sigmoid_bwd", "act_tanh_bwd", "act_gelu_bwd"] {
+            assert!(bwd.contains(&format!("{f}(as_type<uint>(g[gi])")), "{f}");
+        }
+        // 連結後の先頭は `#include <metal_stdlib>`（ヘルパーより前に宣言が来る）。
+        assert!(BACKWARD_MSL_SRC.contains("#include <metal_stdlib>"));
+        assert!(
+            BACKWARD_MSL_SRC.find("act_f64_exp").unwrap()
+                < BACKWARD_MSL_SRC
+                    .find("kernel void chain_sigmoid_bwd_f32(")
+                    .unwrap()
+        );
     }
 
     #[test]

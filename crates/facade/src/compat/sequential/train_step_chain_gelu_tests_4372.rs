@@ -303,11 +303,12 @@ mod cuda {
 mod metal {
     use super::*;
 
-    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` を既定とし、
-    /// **未実測のまま `BitOrComposite` へ緩めない**（実機で bit 不一致を記録してから切り替える。
-    /// #4369 の方針）。構造上の予測（**未検証**）: GELU forward は Tape と同じ式・同じ
-    /// `compile_options()` で一致する見込みだが、backward は Tape がホストの f64、部品が f32 のため
-    /// bit 一致しない可能性が高い。実測と記録は #4520 で行う。
+    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は `Cmp::BitExact` のまま**緩めない**
+    /// （#4576。tolerance・判定方式は変えない）。GELU forward は Tape と同じ式、backward は soft-f64 で
+    /// Tape（ホスト f64）の演算列を再現する（bit 一致は Mac 実機で未検証）。**CE を含む構成は活性化とは
+    /// 別の原因で不一致になりうる**: #4365 の記録（`docs/compat-gpu-fit-entry-decision.md`）で、Metal の
+    /// SGD × CE は ReLU だけの構成でも Tape と bit 一致しないと実測済み。判定の扱いは所有者判断待ち
+    /// （監査記録 §23.8）。1 回の実行で MSE と CE のどちらが落ちたか分かるよう loss ごとにテストを分ける。
     const CMP: Cmp = Cmp::BitExact;
 
     fn run(hidden: &[Activation], dims: &[usize], loss: Loss, config: &SgdConfig) {
@@ -320,33 +321,47 @@ mod metal {
         );
     }
 
-    #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_gelu_chain_matches_tape_path() {
-        for loss in [Loss::Mse, Loss::Ce] {
-            run(&[Gelu], &[32, 24, 10], loss, &SgdConfig::new(0.05));
-            run(&[Gelu], &[32, 24, 10], loss, &momentum_config());
-            run(&[Gelu, Gelu], &[32, 24, 16, 10], loss, &nesterov_config());
-        }
+    fn gelu_chain(loss: Loss) {
+        run(&[Gelu], &[32, 24, 10], loss, &SgdConfig::new(0.05));
+        run(&[Gelu], &[32, 24, 10], loss, &momentum_config());
+        run(&[Gelu, Gelu], &[32, 24, 16, 10], loss, &nesterov_config());
     }
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_mixed_gelu_chain_matches_tape_path() {
-        for loss in [Loss::Mse, Loss::Ce] {
-            run(
-                &[Gelu, Relu, Sigmoid],
-                &[32, 24, 20, 16, 10],
-                loss,
-                &momentum_config(),
-            );
-        }
+    fn metal_gelu_chain_matches_tape_path_mse() {
+        gelu_chain(Loss::Mse);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_gelu_chain_matches_tape_path_ce() {
+        gelu_chain(Loss::Ce);
+    }
+
+    fn mixed_gelu_chain(loss: Loss) {
+        run(
+            &[Gelu, Relu, Sigmoid],
+            &[32, 24, 20, 16, 10],
+            loss,
+            &momentum_config(),
+        );
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mixed_gelu_chain_matches_tape_path_mse() {
+        mixed_gelu_chain(Loss::Mse);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mixed_gelu_chain_matches_tape_path_ce() {
+        mixed_gelu_chain(Loss::Ce);
     }
 
     /// 活性化列を切り替える step が、各 step で新しく組んだ Tape 参照と一致する。
-    #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_switching_gelu_activation_sequence_matches_tape_path() {
+    fn switching_sequence(loss: Loss) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
         let seqs: Vec<Vec<Activation>> = vec![
             vec![Relu, Relu],
@@ -356,20 +371,30 @@ mod metal {
             vec![Gelu, Relu],
             vec![Relu, Relu],
         ];
-        for loss in [Loss::Mse, Loss::Ce] {
-            let (_, stats) = compare_switching_with_tape_path(
-                Device::Metal,
-                &[32, 24, 20, 10],
-                &seqs,
-                16,
-                &momentum_config(),
-                loss,
-                CMP,
-            );
-            println!(
-                "#4372 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
-                stats.total, stats.bit_mismatch, stats.max_abs_diff
-            );
-        }
+        let (_, stats) = compare_switching_with_tape_path(
+            Device::Metal,
+            &[32, 24, 20, 10],
+            &seqs,
+            16,
+            &momentum_config(),
+            loss,
+            CMP,
+        );
+        println!(
+            "#4372 metal switching {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_switching_gelu_activation_sequence_matches_tape_path_mse() {
+        switching_sequence(Loss::Mse);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_switching_gelu_activation_sequence_matches_tape_path_ce() {
+        switching_sequence(Loss::Ce);
     }
 }

@@ -8,11 +8,11 @@
 //! `loss = sum(act(x) * G)` で上流勾配がちょうど `G` になるので、部品へ同じ `G` を渡し `to_bits()` の
 //! 完全一致（NaN はクラス一致）で比べる。不一致数と最大絶対差は標準出力へ出す（`--nocapture`）。
 //!
-//! **bit 不一致が出ても本ファイルでは REQ-2 の統一複合判定へ切り替えない**（実測値を記録してから
-//! 所有者判断・別 PR で切り替える。tolerance・baseline は不変）。構造上の予測（**未検証**）:
-//! Sigmoid forward（Tape はホスト `expf`、部品は `metal::precise::exp`）と GELU backward（Tape はホストの
-//! f64、部品は f32）は bit 一致しない可能性が高い。Tanh forward・GELU forward は同じ式・同じ
-//! `compile_options()` のため一致する見込み。
+//! **bit 不一致が出ても本ファイルでは REQ-2 の統一複合判定へ切り替えない**（tolerance・baseline は不変）。
+//! 常駐チェーン側は、ホスト（Tape）の演算列を整数演算の soft-f64 で再現する（イシュー #4576。
+//! `activation_soft_model`・`shaders/activation_chain_soft_f64.metal`）。全構成の不一致を 1 回の実行で
+//! 出し切るため、`check` は落とさず不一致数を返し、各テストが最後に合計 0 を判定する。Tanh forward・
+//! GELU forward は従来どおり Tape と同じ式・同じ `compile_options()` で、一致する見込み（**未検証**）。
 //!
 //! # 未検証
 //! 本ファイルの作成時点で Metal 実機では実行していない（Mac mini で別途実行する。#4520）。
@@ -59,8 +59,8 @@ fn same(x: &f32, y: &f32) -> bool {
     x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
 }
 
-/// 不一致数と最大絶対差を出力し、1 要素でも bit が違えば落とす（`Cmp::BitExact`）。
-fn assert_bits(a: &[f32], b: &[f32], what: &str) {
+/// 不一致数と最大絶対差を出力し、不一致数を返す（`Cmp::BitExact`。判定は bit 一致のまま）。
+fn count_bits(a: &[f32], b: &[f32], what: &str) -> usize {
     assert_eq!(a.len(), b.len(), "{what}: len");
     let mut mismatches = 0usize;
     let mut max_abs = 0.0f32;
@@ -77,7 +77,12 @@ fn assert_bits(a: &[f32], b: &[f32], what: &str) {
         "[{what}] n={} mismatches={mismatches} max_abs_diff={max_abs:e}",
         a.len()
     );
-    assert_eq!(mismatches, 0, "{what}: bit mismatch");
+    mismatches
+}
+
+/// 1 要素でも bit が違えば落とす（`Cmp::BitExact`）。
+fn assert_bits(a: &[f32], b: &[f32], what: &str) {
+    assert_eq!(count_bits(a, b, what), 0, "{what}: bit mismatch");
 }
 
 /// 決定的な擬似乱数列（xorshift）。`[-4, 4)`。
@@ -188,23 +193,35 @@ fn part_run(
     (yv, read(&o, &dx))
 }
 
-fn check(act: Activation, name: &str, x: &[f32], g: &[f32], shape: (usize, usize), what: &str) {
+/// 全構成を走査して不一致数を返す（落とさない。1 回の Mac 実行で全活性化・全形状・forward と dX の
+/// 不一致を出し切るため。合否は呼び出し側が最後に不一致数 0 で判定する）。
+fn check(
+    act: Activation,
+    name: &str,
+    x: &[f32],
+    g: &[f32],
+    shape: (usize, usize),
+    what: &str,
+) -> usize {
     let (ty, tdx) = tape_run(act, x, g, shape);
+    let mut total = 0;
     for g_transposed in [false, true] {
         let (py, pdx) = part_run(act, x, g, shape, g_transposed);
         let tag = format!("{name} {what} {shape:?} gT={g_transposed}");
-        assert_bits(&py, &ty, &format!("{tag} forward"));
-        assert_bits(&pdx, &tdx, &format!("{tag} dX"));
+        total += count_bits(&py, &ty, &format!("{tag} forward"));
+        total += count_bits(&pdx, &tdx, &format!("{tag} dX"));
     }
+    total
 }
 
 #[test]
 #[ignore = "Metal 実機必須"]
 fn random_cases_match_tape_bits() {
+    let mut total = 0;
     for (act, name) in ACTS {
         for (i, &shape) in SHAPES.iter().enumerate() {
             let n = shape.0 * shape.1;
-            check(
+            total += check(
                 act,
                 name,
                 &fill(10 + i as u64, n),
@@ -214,6 +231,7 @@ fn random_cases_match_tape_bits() {
             );
         }
     }
+    assert_eq!(total, 0, "random: bit mismatch の合計");
 }
 
 /// 飽和域（Sigmoid の符号分岐）・0・NaN・±inf を含む入力。
@@ -232,12 +250,14 @@ fn special_values_match_tape_bits() {
         f32::NEG_INFINITY,
         1e-3,
     ];
+    let mut total = 0;
     for (act, name) in ACTS {
         let shape = (4, 5);
         let n = shape.0 * shape.1;
         let x: Vec<f32> = (0..n).map(|i| specials[i % specials.len()]).collect();
-        check(act, name, &x, &fill(77, n), shape, "special");
+        total += check(act, name, &x, &fill(77, n), shape, "special");
     }
+    assert_eq!(total, 0, "special: bit mismatch の合計");
 }
 
 /// forward・backward の入力を offset ≠ 0 の部分ビュー（大きいバッファの中）で渡す。
@@ -371,4 +391,120 @@ fn rejects_unsupported_kinds_and_handles_empty() {
         .activation_forward_device_tracked(Activation::Gelu, view(&empty), &token)
         .unwrap();
     assert_eq!(y.shape(), &[0, 4]);
+}
+// ---- G2: GPU カーネルとホストモデルの全数照合（イシュー #4576） ----
+
+/// `f(i) -> 一致したか` を並列に走査し、不一致数と最初の不一致位置を返す。
+fn par_mismatches(n: usize, f: impl Fn(usize) -> bool + Sync) -> (usize, Option<usize>) {
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1);
+    let chunk = n.div_ceil(threads);
+    let f = &f;
+    let res: Vec<(usize, Option<usize>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(n));
+                    let mut bad = 0;
+                    let mut first = None;
+                    for i in lo..hi {
+                        if !f(i) {
+                            bad += 1;
+                            first.get_or_insert(i);
+                        }
+                    }
+                    (bad, first)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    (
+        res.iter().map(|r| r.0).sum(),
+        res.iter().filter_map(|r| r.1).min(),
+    )
+}
+
+/// 全 2^32 の f32 ビット列（2^24 要素ずつ 256 回）を GPU の Sigmoid forward・3 種の backward へ通し、
+/// ホストモデル（`activation_soft_model` の `Native`。`Soft` と bit 一致を単体テストで固定済み）と
+/// bit 一致することを確かめる。GPU カーネルの MSL 転記ミス・コンパイラ最適化による差を検出する。
+/// 上流勾配 `g` は固定の擬似乱数ビット列（NaN・inf・非正規数を含む全域）。
+#[test]
+#[ignore = "Metal 実機必須（全 2^32 入力。数分〜）"]
+fn gpu_matches_soft_model_over_all_f32() {
+    use fandhe_ai_backend_metal::activation_soft_model::{
+        Native, gelu_bwd_bits, sigmoid_bits, sigmoid_bwd_bits, tanh_bwd_bits,
+    };
+    const CHUNK: usize = 1 << 24;
+    let o = ops();
+    let token = DispatchFailureCell::new();
+    let dims = [4096usize, 4096];
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let g_bits: Vec<u32> = (0..CHUNK)
+        .map(|_| {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+        })
+        .collect();
+    let g_f32: Vec<f32> = g_bits.iter().map(|&b| f32::from_bits(b)).collect();
+    let gd = dev(&o, &g_f32, &dims);
+    let mut totals = [0usize; 4];
+    let names = ["sigmoid fwd", "sigmoid bwd", "tanh bwd", "gelu bwd"];
+    for c in 0..256u64 {
+        let x_bits: Vec<u32> = (0..CHUNK as u64).map(|i| ((c << 24) | i) as u32).collect();
+        let x_f32: Vec<f32> = x_bits.iter().map(|&b| f32::from_bits(b)).collect();
+        let xd = dev(&o, &x_f32, &dims);
+        let y = o
+            .activation_forward_device_tracked(Activation::Sigmoid, view(&xd), &token)
+            .unwrap();
+        let yv = read(&o, &y);
+        let (bad, first) = par_mismatches(CHUNK, |i| {
+            let want = sigmoid_bits::<Native>(x_bits[i]);
+            yv[i].to_bits() == want || (yv[i].is_nan() && f32::from_bits(want).is_nan())
+        });
+        totals[0] += bad;
+        if let Some(i) = first {
+            println!("[{}] chunk {c} first bad x={:#010x}", names[0], x_bits[i]);
+        }
+        for (k, act) in [Activation::Sigmoid, Activation::Tanh, Activation::Gelu]
+            .into_iter()
+            .enumerate()
+        {
+            let dx = o
+                .activation_backward_device_tracked(
+                    act,
+                    view(&gd),
+                    DeviceMatrixLayout::RowMajor,
+                    view(&xd),
+                    &token,
+                )
+                .unwrap();
+            let dv = read(&o, &dx);
+            let (bad, first) = par_mismatches(CHUNK, |i| {
+                let (g, v) = (g_bits[i], x_bits[i]);
+                let want = match k {
+                    0 => sigmoid_bwd_bits::<Native>(g, v),
+                    1 => tanh_bwd_bits::<Native>(g, v),
+                    _ => gelu_bwd_bits::<Native>(g, v),
+                };
+                dv[i].to_bits() == want || (dv[i].is_nan() && f32::from_bits(want).is_nan())
+            });
+            totals[k + 1] += bad;
+            if let Some(i) = first {
+                println!(
+                    "[{}] chunk {c} first bad g={:#010x} v={:#010x}",
+                    names[k + 1],
+                    g_bits[i],
+                    x_bits[i]
+                );
+            }
+        }
+    }
+    for (n, t) in names.iter().zip(totals) {
+        println!("[{n}] mismatches vs model = {t} / {}", 1u64 << 32);
+    }
+    assert_eq!(totals, [0; 4], "GPU とホストモデルの bit 不一致");
 }

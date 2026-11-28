@@ -635,7 +635,7 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 | Sigmoid／Tanh backward | ホストの係数（`v*(1-v)`／`1-v*v`）に上流勾配を掛ける | `contract(off)` で同じ丸め。同じ `v` が来れば一致の見込み（Sigmoid は forward の差を引き継ぐ） |
 | GELU backward | ホスト `gelu_erf_grad`（f64 の A-S erf と f64 `exp`） | MSL に `double` が無く f32 計算のため**構造上 bit 一致しない見込み** |
 
-判定は `Cmp::BitExact`（NaN のみクラス一致）を既定にし、**予測で REQ-2 統一複合判定へ切り替えていない**。不一致が実測で出た構成だけ、記録した後に切り替える（判定式・定数は不変）。
+**この表の見込みは #4520 の実測と §23 で更新した（原因と直し方は §23）。**判定は `Cmp::BitExact`（NaN のみクラス一致）を既定にし、**予測で REQ-2 統一複合判定へ切り替えていない**。不一致が実測で出た構成だけ、記録した後に切り替える（判定式・定数は不変）。
 
 ### 19.4 検証と申し送り
 
@@ -787,3 +787,73 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
   2. `mha_device_model::check_grads_not_aliased` が `pub` だった。呼び出しは `ops.rs` と同モジュールの単体テストだけだが、`ops.rs` の呼び出しは `cfg(target_os = "macos")` 限定のため、`pub(crate)` に下げると Linux のビルド（CI の clippy `-D warnings`）で `dead_code` になる。`#[allow]` で黙らせず、同モジュールの `plan_*` と同じ `pub` に留める（backend-metal は内部クレートで facade の公開面には出ない）。理由は関数の doc に書いた。対処不要として閉じる
   3. `ops.rs` の別名検査は後段の `Unsupported` 判定より前にあり、先に `InvalidArgument` を返す。契約違反を先に拒む意図どおりなので対処不要
 
+
+## 23. #4576（常駐チェーンの Sigmoid・Tanh・GELU を Tape と bit 一致させる）の実装結果
+
+対象は #4522 の活性化部品（親 #4488）。使った行は MT-15（新設シェーダーと生成 MSL）の範囲内で、承認は §12 のまま。本節について新しい承認は得ていない。節番号は §22 の次を使った。並行 PR が §23 を取った場合はマージ順で振り直す。**Mac 実機では未検証**で、bit 一致が成り立ったとはどこにも書かない。
+
+### 23.1 経緯
+
+#4520（Mac mini・main `489ee911a`）の実測で、Sigmoid forward が Tape と 1 要素以上 bit 不一致（最大絶対差 5.96e-8）だった。backend の `activation_device_real_device` は最初の Sigmoid の assert で止まり、GELU 以降は未測定。facade の #4371・#4372・#4373 は Tanh の MSE 2 構成だけが一致し、CE を含む構成が不一致だった。所有者の決定は 3 点: (1) 判定を緩めない（REQ-2 へ切り替えない）(2) Tape 側は変えない (3) 揃えられない場合は止めて所有者へ戻す。
+
+### 23.2 原因
+
+| 部品 | Tape が計算する場所と式 | 旧・常駐チェーン | 状態 |
+|---|---|---|---|
+| Sigmoid forward | ホストの `eval::sigmoid_scalar`（符号分岐形。`f32::exp` = ホスト libm の `expf`） | 同じ分岐形を `metal::precise::exp` で計算 | **実測で不一致**。式・演算順は同じで、`exp` の実装（ホスト libm と MSL）の違いが原因 |
+| Tanh forward | Metal `ew_tanh_f32`（`metal::precise::tanh`） | 同じ式 | 実測で一致（4 形状）。変更なし |
+| GELU forward | Metal の生成カーネル（`scalar_op_source`） | prelude・式は同じ文字列 | 未測定（一致の見込み）。変更なし |
+| Sigmoid／Tanh backward | 係数 `v*(1-v)`／`1-v*v` も上流勾配との積もホストの f32 | GPU の f32 演算 | 未測定。正規数なら一致の見込みだが、GPU の flush-to-zero で非正規数が 0 になれば不一致（MSL は FTZ を許容する）|
+| GELU backward | ホストの `gelu_erf_grad`（f64 の A-S erf と f64 `exp`。最後に 1 回 f32 へ丸める）に f32 の積 | f32 で同じ式 | **構造上不一致**（MSL に `double` が無い）|
+
+CE を含む facade 構成の不一致は**活性化とは別の原因**: #4365 の記録（`docs/compat-gpu-fit-entry-decision.md`）で、Metal の SGD × CE は ReLU だけの構成でも Tape と bit 一致しないと実測済み（CE 部品の `exp`／`log` がホスト libm と違う）。測定済みなのは Sigmoid forward の不一致と Tanh MSE の一致だけで、ほかは構造からの推定。
+
+### 23.3 直し方
+
+Tape と同じ IEEE の演算列を、整数演算の soft-f64 で GPU 上に再現する（浮動小数点命令を使わない）。
+
+- f32 の `+ - * /` は「f32 → f64（無損失）→ soft-f64 演算（最近接偶数丸め）→ f32 へ 1 回丸め」。仮数 53 ≥ 2×24+2 なので二重丸めは直接の f32 演算と結果が変わらない（Figueroa の条件）。非正規数は `narrow` が正しく扱い、GPU の FTZ に依存しない
+- 分岐（`x >= 0.0`・`x < 0.0`）はビット列の整数演算で、ホストの f32／f64 の意味どおり（NaN・±0 を含む）に判定する
+- `exp` は fdlibm `e_exp.c` の演算列（引数縮約 + 有理近似。誤差 1 ulp 未満）を soft-f64 だけで組んだ `act_f64_exp`（反復なし）。Sigmoid forward は `narrow(act_f64_exp(widen(x)))` で `expf` を再現し、GELU backward は erf 内の `exp(-ax*ax)` と pdf の `exp(-0.5*x*x)` に使う。ほかの f64 演算（Horner・除算・加算）は `gelu_erf_grad` と同じ順序
+- 基礎演算 `act_f64_*` は `batch_norm.metal` の `bn_f64_*` の接頭辞違いの逐語複製（ドリフトガード: `activation_chain_source_evidence.rs`）
+- Tanh forward・GELU forward の生成ソースは変えていない。Tape 側（`autodiff`・`tensor-core`）・`elementwise.metal`・`scalar_op_source` の差分は 0
+
+### 23.4 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-15 | 新設 `shaders/activation_chain_soft_f64.metal`（関数群のみ・カーネルなし）。`activation_chain_backward.metal` は `act_*_bwd` を呼ぶ形（f32 の erf 複製を削除）。`activation_device_model.rs` で soft + backward を連結（`BACKWARD_MSL_SRC`）し、Sigmoid forward の生成ソースの先頭へ soft を置く。固定の `&'static str` の連結だけで外部入力は入らない | 0 |
+| 検証 | 新設 `activation_soft_model.rs`（GPU 非依存のホストモデル。`Soft`＝GPU と同じ整数実装、`Native`＝同じ演算列をハードウェア f64 で実行）、`tests/activation_soft_model_exhaustive.rs`（G1。`#[ignore]`）、`tests/activation_device_real_device.rs`（G2 の GPU 全数照合を追加・不一致を出し切る集計方式へ変更。`#[ignore]`・macOS） | 0 |
+| テスト | facade の `mod metal`（#4371・#4372・#4373）を loss ごと（MSE／CE）に分割。`Cmp::BitExact` は変えていない | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0）。tolerance・閾値・`Cmp`・baseline・`REQ2_MEASURED` は変えていない。
+
+### 23.5 §11.1 の (a)〜(d) と REQ-8
+
+- (a) 1 スレッドが出力 1 要素だけを書く (b) 添字 `ulong`・`gid >= numel` の早期 return・`g_off + gi < g_end`／`v_off + idx < v_end` の検査・範囲外は 0 を書く、は変更なし (c) barrier・simd 演算・threadgroup memory・atomic・pragma（forward）なし (d) ホストの起動条件は変更なし
+- ループはデータ非依存の固定回数のみ（`act_f64_div64_wide` の 128 回。`act_f64_exp` は分岐だけで反復しない）。GPU がデータ依存でハングする経路を作らない。`tests/activation_chain_source_evidence.rs` で固定した
+
+### 23.6 性能への影響（**未計測**）
+
+soft-f64 の `exp` と除算は要素あたりの命令数が多い（旧 `metal::precise::exp` より大きい）。常駐チェーンの活性化はチェーン全体の一部で、規模が小さい構成では問題にならない見込みだが、計測していない。性能の悪化が問題になった場合は所有者へ戻す（判定を緩める方向では解決しない）。
+
+### 23.7 検証状況
+
+- **検証済み（Linux）**: ホストモデルの単体テスト。ホストの `expf`／`f64::exp` を差し込んだモデルは `sigmoid_scalar`・`gelu_erf_grad` と **全 2^32 の f32 入力で bit 一致**（`model_with_host_exp_matches_tape_over_all_f32`。演算列・演算順・分岐・非正規数の再現の全数証明）。f32 の 4 則は抽出入力（特殊値を含む）でハードウェアと bit 一致。soft／native の bit 一致。MSL の転記は、soft ファイルを C++ 互換のシムでコンパイルして Rust モデルと 80 万入力で bit 一致を確認した（一時検証で、リポジトリには入れていない）。clippy・`aarch64-apple-darwin` のクロス型検査
+- **Linux（glibc）での参考値**（G1 の合否ではない）: 新設 `exp` を使うモデルと glibc のホスト関数の全数照合は、GELU の係数が 0 件不一致、Sigmoid forward が 83,489 / 2^32 件の不一致。`expf` 単体では 170,648 件の不一致で、抽出入力ではその全件で新設 `exp` の結果が `f64::exp` を f32 へ丸めた値と一致している。すなわち glibc の `expf` が正しく丸められない入力で食い違っている。**macOS の libm の `expf` が正しく丸められるかはどこにも記録がなく、Mac 実機の全数照合で決まる**
+- **未検証**: Metal 実機での MSL のコンパイルと実行、下記の G1・G2、facade の metal テスト
+- Mac mini で main が実行する（正は結果が出た後に本節へ追記）:
+  - G1: `cargo test -p fandhe-ai-backend-metal --release --test activation_soft_model_exhaustive -- --ignored --nocapture --test-threads=1`（新設 `exp` モデル vs macOS のホスト関数。**不一致が 1 件でもあれば所有者へ戻す**。例外表で埋めない。一致は測った macOS・libm の版に限る）
+  - G2: `cargo test -p fandhe-ai-backend-metal --release --test activation_device_real_device -- --ignored --nocapture --test-threads=1`（`gpu_matches_soft_model_over_all_f32` は GPU と全 2^32 照合、ほかは Tape との照合）
+  - facade: `cargo test -p fandhe-ai --release --lib train_step_chain_activation_tests_4371::metal train_step_chain_gelu_tests_4372::metal train_step_chain_final_activation_tests_4373::metal -- --ignored --nocapture --test-threads=1`（テスト名は loss ごとに分割: `…_mse`・`…_ce`）
+
+### 23.8 所有者へ戻す事項
+
+1. **CE を含む facade の metal 構成**: #4365 の実測で Metal の CE は Tape と bit 一致しない（REQ-2 は合格）。活性化を直しても、#4371・#4372 の CE 側は `Cmp::BitExact` のままでは pass しない見込み。選択肢: (a) CE 側だけ、#4365 と同じ実測後の REQ-2 判定にする（判定方式の変更なので所有者承認が要る）(b) CE 部品も soft-f64 の `exp`・`log` で bit 一致させる（別 issue）。本 PR は `Cmp` を変えない
+2. **G1 で不一致が出た場合**: 入力・件数・macOS の版を記録して止め、所有者へ戻す。macOS の `expf` が正しく丸められない入力があれば、同じ結果を再現するには macOS の libm の挙動を別途特定する必要がある
+3. **GELU forward が Mac で一致しなかった場合**: 生成カーネルの外形の違いによるコンパイル結果の差が疑われる。Tape 側は変えられないため記録して戻す
+4. 受入基準の「Mac の全件 pass」は本 PR のマージだけでは満たせない（1 の判断と G1・G2 の実測が要る）。PR は `Refs #4576`、閉じるのは実測後
+
+### 23.9 security-auditor の再監査
+
+本ブランチの作成時点では**未実施**（委譲できない実行環境）。PR で実施し結果を追記する。観点: (a) 新規 `unsafe` が 0 か (b) REQ-8 の手動境界検査が維持されているか (c) 反復が固定回数か (d) `compile_options()` を迂回していないか (e) 生成ソースに外部入力が入っていないか (f) tolerance・判定方式を変えていないか。
