@@ -24,7 +24,7 @@ using namespace metal;
 #pragma clang fp contract(off)
 
 // `scalar_op_source.rs::unary_prelude(Gelu)` と同じ本体（crate 境界による意図的複製。
-// 一致は `activation_chain.rs` の単体テストが空白を正規化して固定する）。
+// 一致は `activation_device_model.rs` の単体テスト `backward_erf_helper_matches_scalar_op_source_prelude`が空白を正規化して固定する）。
 inline float scalar_erf_f32(float x) {
     float sign = (x < 0.0f) ? -1.0f : 1.0f;
     float ax = metal::precise::fabs(x);
