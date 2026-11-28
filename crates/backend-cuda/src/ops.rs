@@ -639,6 +639,15 @@ impl CudaBackendOps {
             _ => None,
         };
 
+        // 重み view の offset が GEMM の整列を満たさない構成は、出力の確保より前に `Unsupported` で拒否する
+        // （staging は採らない。所有者決定 2026-11-28）。`P`・`K_g` は launch 側の導出と同じ式。
+        crate::im2col::check_conv_weight_alignment(
+            bias_src.is_some(),
+            weight.offset(),
+            out_shape[2] * out_shape[3],
+            w_shape[1] * w_shape[2] * w_shape[3],
+        )
+        .map_err(map_conv_forward_error)?;
         let device = self.with_driver_call(
             &resident_generations,
             |e| BackendError::CudaUnavailable(e.to_string()),
@@ -2648,8 +2657,11 @@ fn map_im2col_error(err: CudaError) -> BackendError {
 /// `InvalidArgument`（`map_im2col_error` の `ElementCountOverflow` 写像と違い詳細を保つ）。
 fn map_conv_forward_error(err: CudaError) -> BackendError {
     match err {
-        CudaError::Im2colSizeLimitExceeded { .. } => BackendError::Unsupported(err.to_string()),
+        CudaError::Im2colSizeLimitExceeded { .. }
+        | CudaError::UnsupportedLaunchLayout { .. }
+        | CudaError::TransposeEntryUnavailable { .. } => BackendError::Unsupported(err.to_string()),
         CudaError::InvalidIm2colShape { detail } => BackendError::InvalidArgument(detail),
+        CudaError::CaptureExclusionRejected { detail } => BackendError::Unsupported(detail),
         other => map_cuda_error(other),
     }
 }
@@ -13263,6 +13275,27 @@ mod tests {
             &token,
         );
         assert!(matches!(r, Err(BackendError::DeviceContextPoisoned(_))));
+    }
+
+    /// `map_conv_forward_error` は capture 排他・重み整列拒否を `Unsupported` へ、形状系を `InvalidArgument` へ写す。
+    #[test]
+    fn map_conv_forward_error_maps_rejections_to_typed_errors() {
+        assert!(matches!(
+            map_conv_forward_error(CudaError::CaptureExclusionRejected { detail: "x".into() }),
+            BackendError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_conv_forward_error(CudaError::UnsupportedLaunchLayout { detail: "x".into() }),
+            BackendError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_conv_forward_error(CudaError::Im2colSizeLimitExceeded { detail: "x".into() }),
+            BackendError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_conv_forward_error(CudaError::InvalidIm2colShape { detail: "x".into() }),
+            BackendError::InvalidArgument(_)
+        ));
     }
 
     /// `map_max_pool_device_error` はホストへ落とさず型付きエラーに写す。

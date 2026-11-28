@@ -31,18 +31,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaEvent, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use fandhe_ai_tensor_core::{Conv2dParams, UnaryElementwiseOp, conv_out_len, im2col_out_shape};
 
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::elementwise::CudaElementwise;
 use crate::error::CudaError;
-use crate::gemm::CudaGemm;
+use crate::gemm::{CudaGemm, validate_tiled_k_bound};
 use crate::kernels_im2col::{self, IM2COL_BLOCK_DIM};
 use crate::memory::{CudaArg, CudaArgMut, CudaStorage, readback};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
+use crate::scratch::FencedRetire;
 
 /// `value` が `i32::MAX` に収まることを検証する（カーネル引数 `int` は
 /// C の 32bit 符号付き整数のため。`scan.rs::validate_i32_bound` と同じ
@@ -311,6 +312,7 @@ impl CudaIm2col {
                 &CudaArg::Slice(&in_dev),
                 &mut CudaArgMut::View(out_dev.as_view_mut()),
                 &shape,
+                numel_in,
                 numel_out,
                 numel_i,
             )?;
@@ -325,20 +327,28 @@ impl CudaIm2col {
     /// 使う（起動先を呼び出し元から差し替えられない。承認条件 3）。
     ///
     /// 呼び出し元は `input.len() == numel_in`・`out.len() == numel_out`（等値）・
-    /// `numel_i == numel_out as i32` を検査済みであること（両呼び出し元とも自身で検査する）。
+    /// `numel_i == numel_out as i32` を検査済みであること（両呼び出し元とも自身で検査し、本関数も
+    /// 起動の直前に同じ等値を再検査する）。
     fn launch_im2col_kernel(
         &self,
         input: &CudaArg<'_>,
         out: &mut CudaArgMut<'_>,
         shape: &LaunchShape,
+        numel_in: usize,
         numel_out: usize,
         numel_i: i32,
     ) -> Result<(), CudaError> {
-        // `i32` 検査（`numel_i`）を `as u32` より前に済ませた呼び出し元の契約。ここでも二重に確かめる。
-        if usize::try_from(numel_i).ok() != Some(numel_out) || out.len() != numel_out {
+        // `i32` 検査（`numel_i`）を `as u32` より前に済ませた呼び出し元の契約。入出力の長さ（等値）とあわせ、
+        // unsafe 起動の直前でも二重に確かめる。
+        if usize::try_from(numel_i).ok() != Some(numel_out)
+            || out.len() != numel_out
+            || input.len() != numel_in
+        {
             return Err(CudaError::InvalidIm2colShape {
                 detail: format!(
-                    "im2col launch: out.len()={} numel_out={numel_out} numel_i={numel_i}",
+                    "im2col launch: input.len()={} (expected {numel_in}) out.len()={} \
+                     numel_out={numel_out} numel_i={numel_i}",
+                    input.len(),
                     out.len()
                 ),
             });
@@ -415,7 +425,7 @@ impl CudaIm2col {
                 ),
             });
         }
-        self.launch_im2col_kernel(input, out, &shape, numel_out, numel_i)
+        self.launch_im2col_kernel(input, out, &shape, numel_in, numel_out, numel_i)
     }
 
     /// Conv2d の col2im（[`Self::run_im2col_f32`] の随伴。
@@ -518,16 +528,12 @@ impl CudaIm2col {
 /// `CudaIm2col::conv_ws`）。いずれも offset 0 から使い、必要長を超えるときだけ作り直す
 /// （grow-only）。プール由来の [`crate::pool::PooledCudaHandle`] は drop 時にストリーム順序なしで
 /// プールへ戻るため、ストリームへ積んだだけで同期しない本入口の scratch には使わない
-/// （`gemm.rs::GemmDeviceWorkspace` と同じ判断。監査記録 §3 (g)）。作り直しで置き換えた旧領域は
-/// 直ちに drop せず `retired` へ退避し、退避の直後に記録した `fence`（イベント）の完了を次回の
-/// 起動の冒頭で確認できた後にだけ drop する（承認条件 5 (g)「旧 scratch の drop は同期点の後」。
-/// 追加の待ちは入れない。イベントの問い合わせは非ブロッキング）。
-#[derive(Default)]
+/// （`gemm.rs::GemmDeviceWorkspace` と同じ判断。監査記録 §3 (g)）。作り直しで置き換えた旧領域の
+/// 退避・fence・解放は `scratch.rs::FencedRetire`（LayerNorm・MHA と共通の状態機械）に任せる
+/// （承認条件 5 (g)「旧 scratch の drop は同期点の後」）。
 struct ConvDeviceWorkspace {
-    /// 作り直しで置き換えられた旧領域（`fence` 完了まで保持）。
-    retired: Vec<CudaSlice<f32>>,
-    /// 退避時点までに積んだ全作業の完了を示すイベント。
-    fence: Option<CudaEvent>,
+    /// 旧領域の退避キューと fence。
+    retire: FencedRetire,
     /// im2col の結果 `[N, G, K_g, P]`。
     col: Option<CudaSlice<f32>>,
     /// bias あり経路: 1 つの `(n, g)` の `colᵀ [P, K_g]`。
@@ -538,39 +544,19 @@ struct ConvDeviceWorkspace {
     c_t: Option<CudaSlice<f32>>,
     /// bias なし・Relu 経路: 活性化前の出力 `[N, Cout, Hout, Wout]`。
     out_pre: Option<CudaSlice<f32>>,
-    /// 重みの view の offset が 4 要素境界でないときのコピー先（cp.async 整列のため）。
-    staged: Option<CudaSlice<f32>>,
 }
 
-/// `slot` を `len` 要素以上に保つ（grow-only）。
-/// 作り直しで外れた旧領域は drop せず `retired` へ移す（使用中のカーネルが残りうるため）。
-fn ensure_slot(
-    stream: &Arc<CudaStream>,
-    slot: &mut Option<CudaSlice<f32>>,
-    retired: &mut Vec<CudaSlice<f32>>,
-    len: usize,
-) -> Result<(), CudaError> {
-    if slot.as_ref().is_none_or(|s| s.len() < len) {
-        let fresh = stream.alloc_zeros::<f32>(len)?;
-        if let Some(old) = slot.replace(fresh) {
-            retired.push(old);
+impl Default for ConvDeviceWorkspace {
+    fn default() -> Self {
+        Self {
+            retire: FencedRetire::new(),
+            col: None,
+            col_t: None,
+            w_t: None,
+            c_t: None,
+            out_pre: None,
         }
     }
-    Ok(())
-}
-
-/// fence なしで残った退避領域を、`sync`（ストリーム同期）が成功した場合に限り解放する。
-/// 同期に失敗したら領域は保持したままエラーを返す（使用中のカーネルが残りうるため drop しない）。
-fn drain_retired_after_sync<T>(
-    retired: &mut Vec<T>,
-    sync: impl FnOnce() -> Result<(), CudaError>,
-) -> Result<(), CudaError> {
-    if retired.is_empty() {
-        return Ok(());
-    }
-    sync()?;
-    retired.clear();
-    Ok(())
 }
 
 /// `ensure_slot` 済みのスロットを取り出す（未確保は内部契約違反）。
@@ -578,6 +564,32 @@ fn slot_ref(slot: &mut Option<CudaSlice<f32>>) -> Result<&mut CudaSlice<f32>, Cu
     slot.as_mut().ok_or_else(|| CudaError::InvalidKernelConfig {
         detail: "conv device workspace slot unavailable".to_string(),
     })
+}
+
+/// 重みの view の offset が GEMM の `cp.async` 整列を満たさないために常駐 Conv2d forward が受けられない
+/// 構成かを判定する（driver 非接触の純関数。`ops.rs::conv2d_forward_device_core` が確保より前に、
+/// `launch_conv2d_forward` が最初の起動より前に呼ぶ）。
+///
+/// bias なしでは重みを GEMM の A 引数へ view のまま渡す。ホストの Tape 経路が Pipeline を選ぶ形状
+/// （`P % 4 == 0 && K_g % 4 == 0`）で view の offset が 4 要素境界でないと、`tiled_f32_kernel_kind` は
+/// Classic を選び、ホストと異なるカーネルになって bit 一致が崩れる。所有者の決定（2026-11-28）により
+/// 整列コピー（staging）は採らず、この構成は起動前に `Unsupported` で拒否する。bias あり経路は重みを
+/// 転置カーネルで写してから使うため offset の整列に依らず、対象外。
+pub(crate) fn check_conv_weight_alignment(
+    has_bias: bool,
+    weight_offset: usize,
+    p: usize,
+    k_g: usize,
+) -> Result<(), CudaError> {
+    if !has_bias && !weight_offset.is_multiple_of(4) && p.is_multiple_of(4) && k_g.is_multiple_of(4)
+    {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: format!(
+                "conv2d forward (no bias): weight view offset={weight_offset} is not a multiple of 4                  elements while P={p} and K_g={k_g} select the Pipeline GEMM; the resident path does                  not stage the weight"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// [`CudaIm2col::launch_conv2d_forward`] の入力束（`clippy::too_many_arguments` を避ける）。
@@ -606,9 +618,11 @@ impl CudaIm2col {
     /// # bit 一致の根拠（静的。実機の bit 比較は #4509）
     /// - **bias なし**: GEMM は Tape の `gemm_batched`（`run_tiled_f32_batched`）と同じ
     ///   `launch_tiled_f32_resident` を `(n, g)` ごとに呼ぶ。ホストが Pipeline を選ぶ形状で重みの view の
-    ///   offset が 4 要素境界でないときは整列スロットへ D2D コピーして渡すため、Pipeline／Classic の選択は
-    ///   ホスト側（offset `(n*G+g)*Cout_g*K_g`）と一致する（`tiled_f32_kernel_kind` は A の offset と `n`・`k` の 4 の倍数性
-    ///   だけを見る）。Relu は Tape と同じ `ew_relu_f32`。
+    ///   offset が 4 要素境界でないときは、ホストと異なる Classic が選ばれてしまうため、整列コピーはせず
+    ///   起動前に `UnsupportedLaunchLayout` で拒否する（[`check_conv_weight_alignment`]。所有者決定
+    ///   2026-11-28）。拒否に当たらない構成では Pipeline／Classic の選択がホスト側
+    ///   （offset `(n*G+g)*Cout_g*K_g`）と一致する（`tiled_f32_kernel_kind` は A の offset と `n`・`k` の
+    ///   4 の倍数性だけを見る）。Relu は Tape と同じ `ew_relu_f32`。
     /// - **bias あり**（監査記録 §6 N-3 の代替案「GEMM の出力レイアウトで吸収」）: bias はチャネル
     ///   （GEMM の行）方向で、常駐 GEMM の epilogue は列方向なので、`Cᵀ [P, Cout_g] = colᵀ · W_gᵀ + bias`
     ///   を epilogue 融合の GEMM で求め、転置して戻す。各出力の積和は同じ k 順・同じ乗数の fma で、
@@ -721,9 +735,16 @@ impl CudaIm2col {
                 }
             }
         }
+        // 後続の GEMM（tiled）・転置が最初の起動の後で失敗しないよう、`k` 上限と転置カーネルの有無、
+        // 重み view の整列もここで確かめる（一部だけ書いた状態を作らない。監査記録 §3 (a)）。
+        validate_tiled_k_bound(k_g_u)?;
+        if bias.is_some() {
+            gemm.check_transpose_entry()?;
+        }
         if numel_out == 0 {
             return Ok(());
         }
+        check_conv_weight_alignment(bias.is_some(), weight_offset, p, k_g)?;
         if context_cache::is_capturing_on_current_thread(self.ordinal) {
             return Err(CudaError::CaptureExclusionRejected {
                 detail: "conv2d forward device workspace is not graph-capturable".to_string(),
@@ -737,59 +758,28 @@ impl CudaIm2col {
                 detail: "conv device workspace mutex poisoned".to_string(),
             })?;
         let ConvDeviceWorkspace {
-            retired,
-            fence,
+            retire,
             col,
             col_t,
             w_t,
             c_t,
             out_pre,
-            staged,
         } = &mut *guard;
-        // 前回までに退避した旧領域は、fence が完了していれば（同期点を越えていれば）ここで drop する。
-        if fence.as_ref().is_some_and(CudaEvent::is_complete) {
-            retired.clear();
-            *fence = None;
-        } else if fence.is_none() {
-            // 前回 fence の記録に失敗して退避領域が残っている場合は、ストリーム同期を経てから解放する。
-            drain_retired_after_sync(retired, || self.stream.synchronize().map_err(Into::into))?;
-        }
-        let retired_before = retired.len();
-        // bias なしでは重みを A として直接渡す。ホストが Pipeline を選ぶ形状（`P % 4 == 0 &&
-        // K_g % 4 == 0`。ホストの A offset は常に 4 の倍数）で view の offset が 4 要素境界でなければ、
-        // 整列スロットへ写して `tiled_f32_kernel_kind` の選択をホスト側と一致させる（コピーは bit 不変。
-        // 先例: `gemm.rs::launch_gemm_dw_device` の staging）。それ以外の形状はどちらでも Classic なので
-        // コピーしない。
-        let stage_weight = bias.is_none() && weight_offset % 4 != 0 && p % 4 == 0 && k_g % 4 == 0;
+        // 前回までに退避した旧領域は、fence の完了（同期点を越えた）を確認できればここで解放する。
+        retire.begin_call(&self.stream);
         let ensured: Result<(), CudaError> = (|| {
-            ensure_slot(&self.stream, col, retired, numel_col)?;
+            retire.grow_f32(&self.stream, col, numel_col)?;
             if bias.is_some() {
-                ensure_slot(&self.stream, col_t, retired, k_g * p)?;
-                ensure_slot(&self.stream, w_t, retired, numel_w)?;
-                ensure_slot(&self.stream, c_t, retired, p * cout_g)?;
+                retire.grow_f32(&self.stream, col_t, k_g * p)?;
+                retire.grow_f32(&self.stream, w_t, numel_w)?;
+                retire.grow_f32(&self.stream, c_t, p * cout_g)?;
             } else if relu {
-                ensure_slot(&self.stream, out_pre, retired, numel_out)?;
-            }
-            if stage_weight {
-                ensure_slot(&self.stream, staged, retired, numel_w)?;
+                retire.grow_f32(&self.stream, out_pre, numel_out)?;
             }
             Ok(())
         })();
-        if retired.len() > retired_before {
-            // 退避した旧領域を使う作業はすべてこの記録より前に積まれている（途中失敗でも記録する）。
-            match self.stream.record_event(None) {
-                Ok(ev) => *fence = Some(ev),
-                Err(e) => {
-                    // 古い fence を残すと、後続の完了判定が「以前の退避時点」の完了を根拠に今回退避した
-                    // 領域まで解放しうる。fence を無効化し、同期してから解放する（同期も失敗なら保持）。
-                    *fence = None;
-                    let _ = drain_retired_after_sync(retired, || {
-                        self.stream.synchronize().map_err(Into::into)
-                    });
-                    return Err(e.into());
-                }
-            }
-        }
+        // 退避した旧領域を使う作業はすべてこの記録より前に積まれている（確保が途中で失敗しても記録する）。
+        retire.finish_retire(&self.stream);
         ensured?;
 
         // (1) im2col（CU-1）。
@@ -854,29 +844,14 @@ impl CudaIm2col {
             return Ok(());
         }
 
-        // bias なし。重みの A 引数は整列スロットか裏のバッファの view。
-        if stage_weight {
-            let staged_slot = slot_ref(staged)?;
-            let src = weight.view(weight_offset..weight_offset + numel_w);
-            let mut dst = CudaArgMut::View(staged_slot.slice_mut(0..numel_w));
-            dst.copy_from_dtod(&self.stream, &src)?;
-        }
-        let staged_slot = if stage_weight {
-            Some(slot_ref(staged)?)
-        } else {
-            None
-        };
+        // bias なし。重みは裏のバッファの view のまま A 引数へ渡す（整列は上の検査で保証済み）。
         let mut out_pre_slot = if relu { Some(slot_ref(out_pre)?) } else { None };
-        let a_base_offset = if stage_weight { 0 } else { weight_offset };
         // 各 `(n, g)` の GEMM。Relu ありは活性化前の値を `out_pre` へ書き、最後にまとめて Relu。
         for ni in 0..n_batch {
             for gi in 0..g {
                 let ng = ni * g + gi;
                 let w_lo = gi * w_g_len;
-                let a = match staged_slot.as_deref() {
-                    Some(s) => CudaArg::View(s.slice(w_lo..w_lo + w_g_len)),
-                    None => weight.view(weight_offset + w_lo..weight_offset + w_lo + w_g_len),
-                };
+                let a = weight.view(weight_offset + w_lo..weight_offset + w_lo + w_g_len);
                 let b = CudaArg::View(col_slot.slice(ng * col_ng_len..(ng + 1) * col_ng_len));
                 let range = ng * out_ng_len..(ng + 1) * out_ng_len;
                 let mut c = match out_pre_slot.as_deref_mut() {
@@ -885,7 +860,7 @@ impl CudaIm2col {
                 };
                 gemm.launch_tiled_f32_resident(
                     &a,
-                    a_base_offset + w_lo,
+                    weight_offset + w_lo,
                     &b,
                     &mut c,
                     cout_g_u,
@@ -912,26 +887,28 @@ impl CudaIm2col {
 mod tests {
     use super::*;
 
-    /// fence 記録失敗後の退避領域は、同期成功時のみ解放され、同期失敗時は保持される（#4541 指摘）。
+    /// bias なしで重みの offset が 4 要素境界でなく、ホストが Pipeline を選ぶ形状（`P`・`K_g` とも 4 の倍数）の
+    /// ときだけ、起動前に `UnsupportedLaunchLayout` で拒否する（staging は採らない。所有者決定 2026-11-28）。
     #[test]
-    fn drain_retired_after_sync_frees_only_after_successful_sync() {
-        let mut retired = vec![1u8, 2];
-        let err = drain_retired_after_sync(&mut retired, || {
-            Err(CudaError::InvalidKernelConfig {
-                detail: "sync failed".to_string(),
-            })
-        });
-        assert!(err.is_err());
-        assert_eq!(retired.len(), 2, "同期失敗では保持する");
-        let mut called = false;
-        drain_retired_after_sync(&mut retired, || {
-            called = true;
-            Ok(())
-        })
-        .expect("sync ok");
-        assert!(called && retired.is_empty());
-        // 空なら同期しない。
-        drain_retired_after_sync(&mut retired, || panic!("must not sync")).expect("empty");
+    fn check_conv_weight_alignment_rejects_only_unaligned_pipeline_no_bias() {
+        let rejected = |bias, off, p, k| {
+            matches!(
+                check_conv_weight_alignment(bias, off, p, k),
+                Err(CudaError::UnsupportedLaunchLayout { .. })
+            )
+        };
+        for off in [1usize, 2, 3, 5, 1023] {
+            assert!(rejected(false, off, 8, 4), "off={off}");
+        }
+        // 4 の倍数の offset は通す。
+        for off in [0usize, 4, 8, 1024] {
+            assert!(!rejected(false, off, 8, 4), "off={off}");
+        }
+        // Pipeline を選ばない形状（Classic のまま）はホストと一致するため通す。
+        assert!(!rejected(false, 3, 6, 4));
+        assert!(!rejected(false, 3, 8, 6));
+        // bias あり経路は重みを転置で写すため offset に依らない。
+        assert!(!rejected(true, 3, 8, 4));
     }
 
     #[test]

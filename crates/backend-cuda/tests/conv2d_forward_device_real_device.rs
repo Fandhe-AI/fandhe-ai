@@ -63,6 +63,9 @@ struct Case {
     pre_pad: usize,
     /// 特殊値を入れるか。
     special: bool,
+    /// 重みの整列（Pipeline の形状で offset が 4 の倍数でない）により、起動前に `Unsupported` で拒否される
+    /// 構成か（重みのステージングは採らない。所有者決定 2026-11-28）。
+    rejected: bool,
 }
 
 fn cases() -> Vec<Case> {
@@ -79,6 +82,7 @@ fn cases() -> Vec<Case> {
         relu: true,
         pre_pad: 0,
         special: false,
+        rejected: false,
     };
     vec![
         // Pipeline が選ばれる形状（K_g = 16・P = 16）。
@@ -98,18 +102,21 @@ fn cases() -> Vec<Case> {
             relu: false,
             ..base("pipeline bias only")
         },
-        // 重みの view の offset が 4 の倍数でない（staging 経路）。
+        // bias なし・Pipeline の形状で重みの view の offset が 4 の倍数でない（起動前に `Unsupported`）。
         Case {
             pre_pad: 1,
             bias: false,
+            rejected: true,
             ..base("pipeline misaligned offset 1")
         },
         Case {
             pre_pad: 3,
             bias: false,
             relu: false,
+            rejected: true,
             ..base("pipeline misaligned offset 3")
         },
+        // bias あり経路は重みを転置で写すので offset に依らない。
         Case {
             pre_pad: 2,
             ..base("pipeline misaligned offset 2 + bias")
@@ -178,6 +185,7 @@ fn cases() -> Vec<Case> {
             special: true,
             bias: false,
             pre_pad: 1,
+            rejected: true,
             ..base("special values no bias")
         },
     ]
@@ -254,15 +262,22 @@ fn run_case(ops: &CudaBackendOps, c: &Case) {
         Activation::None
     };
     let token = DispatchFailureCell::default();
-    let out = ops
-        .conv2d_forward_device_tracked(&x_buf, w_view, b_view, &params, act, &token)
-        .unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
+    let r = ops.conv2d_forward_device_tracked(&x_buf, w_view, b_view, &params, act, &token);
+    if c.rejected {
+        assert!(
+            matches!(r, Err(BackendError::Unsupported(_))),
+            "{}: 整列を満たさない重みは Unsupported のはず: {r:?}",
+            c.name
+        );
+        return;
+    }
+    let out = r.unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
     let got = mem.download(&out).unwrap();
     let got = got.contiguous();
     assert_bits_or_nan(got.as_slice().unwrap(), want, c.name);
 }
 
-/// (a) bias あり・なし／Relu あり・なし／groups／offset の非整列／特殊値を、Tape 参照と bit 比較する。
+/// (a) bias あり・なし／Relu あり・なし／groups／offset の非整列（Pipeline 形状・bias なしは `Unsupported`）／特殊値を、Tape 参照と bit 比較する。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn conv2d_forward_device_matches_tape_composition_bitwise_on_real_device() {
