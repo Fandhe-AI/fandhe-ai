@@ -10,7 +10,8 @@
 #      workflow 単位の `paths` フィルタではなく「ジョブは起動して成功する」形で重い処理だけを
 #      省く。差分は checkout の fetch-depth: 2 で取得したマージコミットの第 1 親との比較で
 #      求める。差分を取得できない・空の場合は fail-closed で true（通常どおり実行）にする。
-#      push は ci.yml の `paths-ignore` で workflow ごと省くため本スクリプトでは判定しない。
+#      push（main）は全体を検査するため本スクリプトでは判定しない（EVENT_NAME が
+#      pull_request のときだけ docs 判定をする）。
 #
 # 環境変数: EVENT_NAME（github.event_name。未設定なら docs 判定をしない）
 set -euo pipefail

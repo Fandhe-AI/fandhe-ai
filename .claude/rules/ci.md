@@ -75,7 +75,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 - **fork PR 対策（上の「ワークフロー設計」節）との関係**: `workflow_run` は `pull_request_target` と同じく既定ブランチの定義と権限で動くトリガーだが、この workflow は checkout も artifact の取得もせず（PR のコードを動かさない）、`secrets.*` を参照せず、`github.token`（ジョブ単位の上記 3 権限）だけを使い、ジョブの `if` で同じリポジトリの main への push の run に限る（fork PR の run は event が `pull_request` のため起動しない）。「secrets を渡す `workflow_run`」には当たらない。この条件（checkout しない・secrets を使わない・`if` で絞る）を崩さない
 - `concurrency` は付けない（同じ group の待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）。`runs-on: ubuntu-latest`・`timeout-minutes: 5`
 - 監視する workflow の ID（`327853482`）は、ジョブの `if` と `workflow-id` の両方に固定値で書く（`workflows:` は名前で購読するため）。`ci.yml` の作り直しで ID が変わったら両方を書き換え、`ci.yml` の `name:` を変えたら `workflows:` と `workflow-name` も合わせる。ID は `gh api repos/Fandhe-AI/fandhe-ai/actions/workflows/ci.yml --jq '.id, .name, .path'` で読む
-- 前提: `ci.yml` の `on.push` は `branches` で絞り、`tags` / `tags-ignore` を付けない（タグの push の run を見分けられないため）。`ci.yml` の push は `paths` で Markdown のみの変更を起動しないため、その push では CI の run ができず、直前の run の結果が最新として残る
+- 前提: `ci.yml` の `on.push` は `branches` で絞り、`tags` / `tags-ignore` を付けない（タグの push の run を見分けられないため）。`ci.yml` の push には `paths` / `paths-ignore` を付けない（main への push は Markdown のみの変更でも全体を検査する。組織の CI 方針 Fandhe-AI/actions#227）ため、main への push は必ず CI の run ができ、その最新の run の結果で判定する
 
 ## 秘密情報
 
