@@ -3455,6 +3455,14 @@ mod tests {
         ln_into: AtomicUsize,
         /// 確保版 LayerNorm backward が受けた `(g のレイアウト, dγ の offset, dβ の offset)`。
         ln_bwd_log: Mutex<Vec<LnBwdRecord>>,
+        /// `true` なら LayerNorm backward の部品（確保版・`_into` 版とも）が、呼び出し回数 `k` に対し
+        /// `k + 0.5` を dγ・dβ の範囲へ**上書き**する（CU-5 の上書き契約の検査用。#4563）。既定の `false` は
+        /// 勾配バッファへ何も書かない（既存テストの挙動は不変）。
+        ln_overwrite: std::sync::atomic::AtomicBool,
+        /// 上書きモードでの LayerNorm backward 部品の書き込み回数（`k` の採番）。
+        ln_writes: AtomicUsize,
+        /// 上書きモードで SGD が受けた `(その時点の書き込み回数, 勾配バッファのスナップショット)`（step ごとに 1 要素）。
+        sgd_grads: Mutex<Vec<(usize, Vec<f32>)>>,
         /// Embedding 部品の確保版 forward／backward の呼び出し回数（イシュー #4388）。
         emb_fwd: AtomicUsize,
         emb_bwd: AtomicUsize,
@@ -3695,6 +3703,30 @@ mod tests {
             Ok(())
         }
 
+        /// 上書きモード（`ln_overwrite`）のとき、dγ・dβ の範囲 `[off, off + hidden)` を `k + 0.5` で**上書き**する
+        /// （カーネルの `dw[col] = …` と同じ。`k` は呼び出し回数。#4563）。`+=` ではない点が検査の要。
+        fn overwrite_ln_grads(
+            &self,
+            grad: &mut DeviceBuffer<f32>,
+            hidden: usize,
+            dw_offset: Option<usize>,
+            db_offset: Option<usize>,
+        ) {
+            if !self.c.ln_overwrite.load(Ordering::SeqCst) {
+                return;
+            }
+            let k = self.c.ln_writes.fetch_add(1, Ordering::SeqCst);
+            let v = k as f32 + 0.5;
+            if let Some(h) = grad.downcast_handle_mut::<H>() {
+                let mut data = h.0.borrow_mut();
+                for off in [dw_offset, db_offset].into_iter().flatten() {
+                    for e in &mut data[off..off + hidden] {
+                        *e = v;
+                    }
+                }
+            }
+        }
+
         fn note(&self, t: &DispatchFailureCell) {
             self.c
                 .tokens
@@ -3806,12 +3838,22 @@ mod tests {
         fn sgd_step_device_tracked(
             &self,
             _p: &mut DeviceBuffer<f32>,
-            _g: &DeviceBuffer<f32>,
+            g: &DeviceBuffer<f32>,
             _v: Option<&mut DeviceBuffer<f32>>,
             c: &SgdStepConfig,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
             self.c.sgd.fetch_add(1, Ordering::SeqCst);
+            if self.c.ln_overwrite.load(Ordering::SeqCst)
+                && let Some(h) = g.downcast_handle::<H>()
+            {
+                let writes = self.c.ln_writes.load(Ordering::SeqCst);
+                self.c
+                    .sgd_grads
+                    .lock()
+                    .unwrap()
+                    .push((writes, h.0.borrow().clone()));
+            }
             self.c
                 .live_at_sgd
                 .lock()
@@ -4102,12 +4144,13 @@ mod tests {
             _g: DeviceBufferView<'_>,
             g_layout: DeviceMatrixLayout,
             _eps: f32,
-            _grad: &mut DeviceBuffer<f32>,
+            grad: &mut DeviceBuffer<f32>,
             dw_offset: Option<usize>,
             db_offset: Option<usize>,
             t: &DispatchFailureCell,
         ) -> Result<DeviceBuffer<f32>, BackendError> {
             self.c.ln_bwd.fetch_add(1, Ordering::SeqCst);
+            self.overwrite_ln_grads(grad, x.shape()[1], dw_offset, db_offset);
             self.c
                 .ln_bwd_log
                 .lock()
@@ -4121,18 +4164,22 @@ mod tests {
         }
         fn layer_norm_backward_device_into_tracked(
             &self,
-            _x: DeviceBufferView<'_>,
+            x: DeviceBufferView<'_>,
             _w: Option<DeviceBufferView<'_>>,
             _g: DeviceBufferView<'_>,
             _g_layout: DeviceMatrixLayout,
             _eps: f32,
-            _grad: &mut DeviceBuffer<f32>,
-            _dw_offset: Option<usize>,
-            _db_offset: Option<usize>,
+            grad: &mut DeviceBuffer<f32>,
+            dw_offset: Option<usize>,
+            db_offset: Option<usize>,
             _out_dx: &mut DeviceBuffer<f32>,
             t: &DispatchFailureCell,
         ) -> Result<(), BackendError> {
             self.c.ln_into.fetch_add(1, Ordering::SeqCst);
+            // 能力プローブ（`into_supported == false` の `Unsupported`）では書かない。
+            if self.into_supported {
+                self.overwrite_ln_grads(grad, x.shape()[1], dw_offset, db_offset);
+            }
             self.run_into_part(t)
         }
         fn embedding_forward_device_tracked(
@@ -7616,6 +7663,60 @@ mod tests {
         let b = store.train_chain_bufs.as_ref().unwrap();
         assert_eq!(b.key.2, vec![0u8, 2, 0]);
         assert_eq!((b.ln_dx.len(), b.outs.len()), (1, 3));
+    }
+
+    /// CU-5（LayerNorm backward の dγ・dβ は**上書き**）の契約が、step 間で再利用される勾配連結バッファの上で
+    /// 成り立つこと（#4563）。連結バッファは 2 step 目以降ゼロ化されず再利用されるため、部品が `+=` だったり
+    /// チェーンが前の step の値へ加算する前提を持つと、SGD が見る dγ・dβ が step ごとの書き込み値からずれる。
+    /// モックは呼び出し回数 `k` に対し `k + 0.5` を上書きするので、各 step の SGD が見た範囲は `k + 0.5` と
+    /// **等しく**（前の step の値との和にならない）、確保版・`_into` 版の両入口で成り立つ。
+    /// 手元の変異確認: モックを `+=` に変えると 2 step 目以降の値が `k + 0.5 + 前回値` となりこのテストは失敗する。
+    /// 数値面の裏づけは facade の `train_step_chain_layer_norm_tests_4387`（複数 step で Tape と bit 一致）と
+    /// CUDA の `#[ignore]` 実機テスト（実機は #4509。本テストは契約の構造だけを見る）。
+    #[test]
+    fn ln_backward_overwrite_contract_holds_across_reused_grad_buffer() {
+        for into_supported in [false, true] {
+            let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+            let (tape, mut store, c) = setup_ln(Fault::None, into_supported, &specs);
+            c.ln_overwrite.store(true, Ordering::SeqCst);
+            let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+            let y = store.upload_resident_input(&tape, &t(&[M, 2])).unwrap();
+            let g_off = store.layout[2].offset;
+            let b_off = store.layout[3].offset;
+            let hidden = 5;
+            let mut allocs = Vec::new();
+            let steps = 3;
+            for _ in 0..steps {
+                run_nodes_io(&tape, &mut store, &x, &y, &specs, eps_ok(), &cfg(0.0)).unwrap();
+                allocs.push(count(&c.alloc));
+            }
+            let grads = c.sgd_grads.lock().unwrap().clone();
+            assert_eq!(grads.len(), steps, "into_supported={into_supported}");
+            // 初回 step は確保版の後に `_into` の能力プローブも書くため、SGD が見るべき値は「その時点までの
+            // 最後の書き込み」= `(書き込み回数 - 1) + 0.5`。書き込み回数は step ごとに必ず増える。
+            let mut prev_writes = 0;
+            for (step, (writes, g)) in grads.iter().enumerate() {
+                assert!(
+                    *writes > prev_writes,
+                    "step={step}: LayerNorm backward が書いていない"
+                );
+                prev_writes = *writes;
+                let want = (*writes - 1) as f32 + 0.5;
+                for off in [g_off, b_off] {
+                    assert!(
+                        g[off..off + hidden].iter().all(|&e| e == want),
+                        "into_supported={into_supported} step={step}: 上書きされた値 {want} と一致しない（前の step の値が混ざっている）: {:?}",
+                        &g[off..off + hidden]
+                    );
+                }
+            }
+            if into_supported {
+                assert_eq!(
+                    allocs[1], allocs[2],
+                    "定常状態では勾配バッファを再利用し新規確保しない"
+                );
+            }
+        }
     }
 
     /// 構成だけが変わる step（ノード種別の並びが変わる）でも古い形状のバッファを読まず、動く。
