@@ -71,8 +71,10 @@
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
 //! - **MultiheadAttention ノード（イシュー #4390・#4536）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
 //!   を受ける。MHA（rank 3 の `[B, L, E]`）に加え、Linear・LayerNorm・Embedding・Flatten(1, 2) との**混在列**
-//!   （系列の領域は行空間 `[B*L, d]` で行優先に通し、Flatten 後は `[B, L*d]`。MSE・SGD。Conv2d・MaxPool2d・
-//!   Residual との混在・CE は `Unsupported`／`InvalidArgument`）。経路は本体と独立の専用モジュール
+//!   （系列の領域は行空間 `[B*L, d]` で行優先に通し、Flatten 後は `[B, L*d]`。MSE・SGD。Conv2d・MaxPool2d との
+//!   混在・CE は `Unsupported`／`InvalidArgument`。**Residual との混在は #4497 から受ける**。
+//!   `TransformerEncoderLayer` の内部合成〈MHA → 残差 → LayerNorm → Linear(ReLU) → Linear → 残差 → LayerNorm〉
+//!   を学習できる。残差の規則・失敗の境界は `mha_train.rs` のモジュール doc）。経路は本体と独立の専用モジュール
 //!   （`train_chain/mha_train.rs`）に置き、確保再利用・Graph capture・`PART_*` の能力ラッチは使わない。
 //!   CPU 部品だけ。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
 //!   以降は `KernelLaunchFailed` へ変換して poison）
@@ -102,7 +104,8 @@
 //!   - 範囲: 直後が LayerNorm か列末尾の残差だけ（post-norm の encoder 形）。各 skip 元への合流がちょうど 1 回に
 //!     なるよう、`start` は直前の残差の位置より大きくなければならない（入れ子・重なり・同じ skip 元の共有は
 //!     `Unsupported`）。`start >= 自分の位置`・先頭ノードの残差は `InvalidArgument`、2 経路の幅の不一致は
-//!     `ShapeMismatch`、MHA・Conv2d との混在は `Unsupported`。すべて encode 前・`self` 不変。直前の Linear の
+//!     `ShapeMismatch`、Conv2d との混在は `Unsupported`（MHA との混在は #4497 から `mha_train.rs` が受ける）。すべて
+//!     encode 前・`self` 不変。直前の Linear の
 //!     `None` は直後が残差でも許す（`check_node_activation`。勾配が行優先で dW へ入るため）
 //!   - 部品: `residual_add_device_*`（forward は `PART_RES`、合流は `PART_RES_MERGE` で能力のラッチを分ける）。
 //!     CPU は `CpuBackendOps::add` を呼ぶので Tape と bit 一致。合流バッファは `ChainKey` が `start` を含まない
@@ -315,7 +318,8 @@ pub enum ResidentChainNode<'a, 't> {
     /// MultiheadAttention（self-attention。`batch_first = true`・マスクなし・非 causal・kdim = vdim = E。
     /// イシュー #4390）。入力は `[B, L, E]`（rank 3）で、weight は `[E, E]`・bias は `[E]`。bias は 4 つとも
     /// `Some` か 4 つとも `None`。連続可で、**Linear・LayerNorm・Embedding・Flatten(1, 2) との混在も受ける**
-    /// （#4536。Flatten の後ろには MHA を置けない。Conv2d・MaxPool2d・Residual との混在は対象外）。
+    /// （#4536。Flatten の後ろには MHA を置けない。Conv2d・MaxPool2d との混在は対象外。Residual との混在は
+    /// #4497 から受ける）。
     /// 損失は MSE（mean）・更新は SGD に限る。部品は
     /// `multihead_attention_{forward,backward}_device_tracked`（CPU のみ実装）。
     MultiheadAttention {
@@ -371,7 +375,8 @@ pub enum ResidentChainNode<'a, 't> {
     /// 計画段階で次を型付きエラーで拒否する（`self` は不変・デバイス演算の発行前）: `start >= r`（空ブロック）・
     /// 先頭ノードが Embedding のときの `start == 0`・直前の残差の位置以下の `start`（入れ子・重なり・同じ
     /// skip 元の共有）・2 経路の幅の不一致・直後が LayerNorm でも列末尾でもない配置（post-norm の
-    /// `Residual → LayerNorm`、または残差で終わる列だけ）。MHA・Conv2d との混在も `Unsupported`。
+    /// `Residual → LayerNorm`、または残差で終わる列だけ）。Conv2d との混在は `Unsupported`。MHA を含む列の残差は
+    /// `mha_train.rs` が受ける（#4497。Flatten より後ろの残差は `Unsupported`）。
     Residual { start: usize },
 }
 
