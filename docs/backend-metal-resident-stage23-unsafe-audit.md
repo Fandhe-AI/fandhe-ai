@@ -462,6 +462,8 @@ Tape 経路は `project`（`matmul` → `add`）→ `split_heads` → `sdpa_comp
 4. softmax は Tape と同じ行カーネル・同じ経路選択・同じ grid 式
 5. head 結合は純コピー（演算なし）
 
+split-K の保護: 射影 `(B*L, E, E)` に加え、head GEMM の QKᵀ `(L, L, Dh)`・AV `(L, Dh, L)` にも `auto_route_is_split_k` を適用し、`true` なら書き込み前に `Unsupported` とする。Tape の `gemm_batched` が head GEMM を `dispatch_auto` へ通さず strided カーネルで積む点は静的に確認しているが、`dispatch_auto` が split-K へ振り向ける形状を黙って別カーネルで計算しないよう、保守側（拒否）に倒した（対応案 (a)）。
+
 単体テスト（`mha_device_model::tests::strided_dispatch_matches_tape_composition_bitwise`）は、offset・layout の写像を TILE 順 `mul_add` のホスト模型で Tape の合成（contiguous な head 分割・転置の contiguous 化・permute）と突き合わせる（H ∈ {1, 2, 3, 4}・L > 32・-0・inf・NaN）。**これは写像の検証で、GPU の挙動の検証ではない**。
 
 ### 17.4 確認事項（承認済みとは書かない）

@@ -2511,7 +2511,7 @@ impl MetalBackendOps {
     ///
     /// # 失敗の境界（fail-closed。いずれも最初の確保・書き込みより前）
     /// device・ハンドル型・形状・head 数・bias の all-or-none・要素数の積・u32／i32 の上限・view 範囲。
-    /// 空形状と、Tape の射影 GEMM が split-K 経路へ振り向けられる形状（`MetalGemm::auto_route_is_split_k`。
+    /// 空形状と、Tape の射影・head GEMM（QKᵀ・AV）が split-K 経路へ振り向けられる形状（`MetalGemm::auto_route_is_split_k`。
     /// 結合順序が異なり構造上 bit 一致しない）は `Unsupported`（確保版へ任せる。黙って別カーネルで
     /// 計算しない）。
     ///
@@ -2601,14 +2601,20 @@ impl MetalBackendOps {
         let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
         let softmax = context_cache::cached_softmax(&ctx).map_err(launch)?;
         let mha = context_cache::cached_mha(&ctx).map_err(launch)?;
-        // Tape の射影 GEMM（`dispatch_auto`）が split-K へ振り向ける形状は bit 一致しないので、
-        // 確保・書き込みより前に拒否する（4 本とも同じ `(B*L, E, E)`）。
-        if gemm.auto_route_is_split_k(&ctx, plan.bl, plan.e, plan.e) {
-            return Err(BackendError::Unsupported(format!(
-                "multihead_attention_forward_device_tracked: projection GEMM shape ({}, {}, {}) \
-                 takes the split-K route on the Tape path and is not reproduced bit-for-bit",
-                plan.bl, plan.e, plan.e
-            )));
+        // Tape の GEMM（`dispatch_auto`）が split-K へ振り向ける形状は bit 一致しないので、確保・書き込み
+        // より前に拒否する。射影 4 本は `(B*L, E, E)`、`(b, h)` ごとの QKᵀ は `(L, L, Dh)`、AV は
+        // `(L, Dh, L)`（k=L が大きく m・n が小さい AV は特に振り向けられやすい）。
+        for (name, (gm, gn, gk)) in [
+            ("projection", (plan.bl, plan.e, plan.e)),
+            ("QK^T head", (plan.l, plan.l, plan.dh)),
+            ("AV head", (plan.l, plan.dh, plan.l)),
+        ] {
+            if gemm.auto_route_is_split_k(&ctx, gm, gn, gk) {
+                return Err(BackendError::Unsupported(format!(
+                    "multihead_attention_forward_device_tracked: {name} GEMM shape ({gm}, {gn}, {gk}) \
+                     takes the split-K route on the Tape path and is not reproduced bit-for-bit"
+                )));
+            }
         }
 
         // 確保はすべて最初の encode より前に行う。scratch は全要素を書いてから読む。

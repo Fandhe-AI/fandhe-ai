@@ -2758,18 +2758,6 @@ impl MetalGemm {
         Ok(true)
     }
 
-    /// classic 経路のタイル構成とゲート組を決める（イシュー #4160）。fresh（
-    /// `dispatch_auto_with_route_impl`）と reuse（`dispatch_auto_resident`）が同じ式を
-    /// 共有する。`steel_large_n_enabled` が `false`、または `select_steel_large_n` が `None`
-    /// （M4Base の正方 1024／2048／4096 以外・M4Max・非検証機）なら従来の
-    /// `select_for_verified_device` + `Instance`（結線後の本番既定は `true`。#4166）。
-    /// steel の組み直しが記録済みの形状（[`Self::steel_large_n_failed`]）も表経路を返す
-    /// （#4265）。steel の primary が作れない・縮退した場合の組み直しは encode 側の
-    /// [`Self::plan_classic_with_steel_fallback`] が行う。そのため初回だけ、本関数（と fresh の
-    /// 診断 route）は steel の cfg を報告し、実際に使われる構成と食い違う。一過性の失敗でも
-    /// その `MetalGemm` の寿命のあいだは steel を使わない。
-    /// split-K の classic フォールバック内の選択は対象外（スコープ 3 点は split-K に入らず、パス 1 では load unroll が no-op の
-    /// 既存契約と揃える）。
     /// Tape 経路の NN GEMM（`dispatch_auto`）が `(m, n, k)` を split-K 2 パス経路へ振り向けるかを返す
     /// （イシュー #4518。`dispatch_auto_resident`・`dispatch_auto_with_route_impl` と同じ 3 段ゲート
     /// 〈`split_k_auto_enabled`・`SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル〉と、8 の倍数へ
@@ -2805,6 +2793,18 @@ impl MetalGemm {
         )
     }
 
+    /// classic 経路のタイル構成とゲート組を決める（イシュー #4160）。fresh（
+    /// `dispatch_auto_with_route_impl`）と reuse（`dispatch_auto_resident`）が同じ式を
+    /// 共有する。`steel_large_n_enabled` が `false`、または `select_steel_large_n` が `None`
+    /// （M4Base の正方 1024／2048／4096 以外・M4Max・非検証機）なら従来の
+    /// `select_for_verified_device` + `Instance`（結線後の本番既定は `true`。#4166）。
+    /// steel の組み直しが記録済みの形状（[`Self::steel_large_n_failed`]）も表経路を返す
+    /// （#4265）。steel の primary が作れない・縮退した場合の組み直しは encode 側の
+    /// [`Self::plan_classic_with_steel_fallback`] が行う。そのため初回だけ、本関数（と fresh の
+    /// 診断 route）は steel の cfg を報告し、実際に使われる構成と食い違う。一過性の失敗でも
+    /// その `MetalGemm` の寿命のあいだは steel を使わない。
+    /// split-K の classic フォールバック内の選択は対象外（スコープ 3 点は split-K に入らず、パス 1 では load unroll が no-op の
+    /// 既存契約と揃える）。
     fn classic_plan(
         &self,
         ctx: &MetalContext,
