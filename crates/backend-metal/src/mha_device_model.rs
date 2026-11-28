@@ -32,7 +32,7 @@
 //! `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランドとも 0 で、`acc` は +0 から
 //! 始まるので結果に効かない。したがって strided view の読みは、Tape の `normalize_batched_operand`
 //! （ホストでの contiguous 化）後の NN と各出力要素で同じ積和列になる（単体テストのホスト模型
-//! [`tiled_gemm_model`] が突き合わせる）。これは写像の検証であり GPU の挙動の検証ではない。
+//! `tiled_gemm_model`（テスト専用）が突き合わせる）。これは写像の検証であり GPU の挙動の検証ではない。
 //!
 //! # 範囲
 //! 新規 `unsafe` は持たない。
@@ -298,6 +298,8 @@ impl MhaForwardPlan {
 /// `shaders/mha.metal::mha_permute_0213_f32` のホスト側逐語モデル。`src` は `[d0, d1, d2, d3]` の
 /// 連続バッファで、`[d0, d2, d1, d3]` の連続バッファを返す。出力の線形 index `gid` を下位軸から分解して
 /// 入力 index を求める式は MSL と同一。
+/// 単体テスト専用（`#[cfg(test)]`）。入力長・次元積を検証しないため、本番経路へ公開しない。
+#[cfg(test)]
 pub fn permute_0213_model(src: &[f32], d0: usize, d1: usize, d2: usize, d3: usize) -> Vec<f32> {
     let numel = d0 * d1 * d2 * d3;
     let mut dst = vec![0.0f32; numel];
@@ -317,6 +319,8 @@ pub fn permute_0213_model(src: &[f32], d0: usize, d1: usize, d2: usize, d3: usiz
 
 /// `gemm_tiled_bias_act` の 1 出力要素のホスト模型（k 昇順の `mul_add` 累積。epilogue なし）。
 /// strided view の読みと contiguous 化後の読みが同じ積和列になることの単体テストに使う。
+/// 単体テスト専用（`#[cfg(test)]`）。スライス長・次元積を検証しないため、本番経路へ公開しない。
+#[cfg(test)]
 pub fn tiled_gemm_model(
     (a, a_off, al): (&[f32], usize, MatrixLayout),
     (b, b_off, bl): (&[f32], usize, MatrixLayout),
