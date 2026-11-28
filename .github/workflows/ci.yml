@@ -239,9 +239,16 @@ env:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # PR は新 push で古い run を取り消す。main（push）は取り消さない（途中で止めると
-  # main 基盤の target キャッシュ保存が欠けるため）。
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # PR は新 push で古い run を取り消す。main への push も新しい push で古い run を取り消す
+  # （.claude/rules/github-actions.md「発火条件の方針」の `concurrency` の例外: ci.yml の
+  # main への push だけ。オーナー判断 2026-11-28・組織の CI 方針 Fandhe-AI/actions#227）。
+  # 置き換えられた commit の検査は main の先端の run（後の commit を含めて全体を検査する）と
+  # main-red-notify.yml（main への push の最新の run で判定し、取り消された run は通知しない）が
+  # 担う。target キャッシュの保存はキー未保存時の 1 回だけで、キーがソースを含まない
+  # （toolchain 版数と Cargo.lock）ため、最後まで走った新しい run が同じキーで保存する。
+  # 本 workflow には schedule・workflow_dispatch のトリガーが無く、release・pages-deploy は
+  # 別 workflow・別 group のため取り消さない。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # --------------------------------------------------
