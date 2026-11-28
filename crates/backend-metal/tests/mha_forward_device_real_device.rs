@@ -295,7 +295,6 @@ fn comparison_is_sensitive_to_the_weights() {
 fn prepare_is_a_noop_and_idempotent() {
     let _g = serialize();
     // Metal は scale をカーネル内で乗算するため準備データを持たない（既定の `Ok(())`）。
-    let _g = serialize();
     let o = ops();
     o.prepare_multihead_attention_device(&[2, 3, 8], 2).unwrap();
     o.prepare_multihead_attention_device(&[2, 3, 8], 2).unwrap();

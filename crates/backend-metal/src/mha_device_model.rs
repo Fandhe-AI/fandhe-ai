@@ -133,6 +133,8 @@ pub fn plan_mha_forward_device(
             rhs: rhs.to_vec(),
         })
     };
+    // weight 1 枚の要素数 E*E。巨大 E で乗算が溢れても panic せず型付きエラーで返す。
+    let ee = e.checked_mul(e).ok_or_else(overflow)?;
     let mut w_offsets = [0usize; 4];
     let mut b_offsets = [None; 4];
     for (i, w) in weights.iter().enumerate() {
@@ -141,7 +143,7 @@ pub fn plan_mha_forward_device(
         }
         let end = w
             .offset
-            .checked_add(e * e)
+            .checked_add(ee)
             .ok_or_else(|| invalid(format!("{NAME}: weight view range overflows")))?;
         if end > w.buf_len {
             return Err(invalid(format!(
@@ -533,6 +535,28 @@ mod tests {
         assert!(matches!(
             plan_mha_forward_device(&[1, big_l, 1], big_l, w1(), [None; 4], 1),
             Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    /// E*E が usize を溢れる形状は panic せず ElementCountOverflow を返す（64bit のみ）。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn plan_rejects_weight_numel_overflow() {
+        let e = 1usize << 32;
+        let ee = [e, e];
+        let ws = || {
+            [
+                spec(&ee, 0, 1),
+                spec(&ee, 0, 1),
+                spec(&ee, 0, 1),
+                spec(&ee, 0, 1),
+            ]
+        };
+        assert!(matches!(
+            plan_mha_forward_device(&[0, 1, e], 0, ws(), [None; 4], 1),
+            Err(BackendError::ShapeMismatch(
+                ShapeError::ElementCountOverflow
+            ))
         ));
     }
 
