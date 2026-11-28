@@ -3220,8 +3220,8 @@ pub fn train_step_device_chain_with_loss<'t>(
 
 /// 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（イシュー #4387）。
 /// [`train_step_device_chain_with_loss`] のノード列版で、Linear（＋活性化）に加えて LayerNorm
-/// （[`ResidentChainNode::LayerNorm`]）を含む列を 1 step 積む。更新は SGD 固定（optimizer〈Adam 系〉の
-/// ノード版入口は作らない。facade の結線と一緒に後続で足す）。`DeviceParamStore` の inherent `pub fn`
+/// （[`ResidentChainNode::LayerNorm`]）を含む列を 1 step 積む。更新は SGD 固定（Adam 系は
+/// `train_chain_optim::train_step_device_chain_nodes_with_optimizer`〈#4490〉が受ける）。`DeviceParamStore` の inherent `pub fn`
 /// にはせず、facade が再エクスポートしないモジュールのフリー関数にする（§17 項目 1 と同じ形）。
 ///
 /// 失敗の境界・loss ハンドルの寿命は [`train_step_device_chain_with_loss`] と同じ。LayerNorm 部品が
@@ -7252,6 +7252,27 @@ mod tests {
         eps: f32,
         config: &SgdConfig,
     ) -> Result<TrainStepLoss, BackendError> {
+        run_nodes_io_opt(
+            tape,
+            store,
+            (x, y),
+            specs,
+            eps,
+            &ResidentChainOptimizer::Sgd(*config),
+            false,
+        )
+    }
+
+    /// optimizer と `optimizer_entry` を指定できる版（#4490。ノード版 optimizer 選択入口の相当）。
+    fn run_nodes_io_opt(
+        tape: &Tape,
+        store: &mut DeviceParamStore,
+        (x, y): (&ResidentInput, &ResidentInput),
+        specs: &[NodeSpec],
+        eps: f32,
+        optimizer: &ResidentChainOptimizer,
+        optimizer_entry: bool,
+    ) -> Result<TrainStepLoss, BackendError> {
         let leaves = store.snapshot_resident_params(tape).unwrap();
         let mut nodes = Vec::new();
         let mut slot = 0;
@@ -7298,9 +7319,9 @@ mod tests {
             }
         }
         let mode = ChainMode {
-            optimizer: &ResidentChainOptimizer::Sgd(*config),
+            optimizer,
             loss_kind: ChainLoss::Mse,
-            optimizer_entry: false,
+            optimizer_entry,
         };
         store.train_step_device_chain_nodes_once(tape, x, y, &nodes, mode, true)
     }
@@ -7459,6 +7480,82 @@ mod tests {
             "{}",
             store.train_chain_hold.len()
         );
+    }
+
+    /// #4490: ノード列 × Adam／AdamW は Adam 部品を 1 step に 1 回だけ呼び、SGD 部品・capture を使わない。
+    #[test]
+    fn node_chain_adam_issues_one_adam_part_per_step() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        for opt in [adam_cfg(1e-2, 0.0), adamw_cfg(1e-2, 1e-2)] {
+            let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+            let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+            let y = store
+                .upload_resident_input(&tape, &t(&[M, ln_out_width(&specs)]))
+                .unwrap();
+            for step in 1..=2usize {
+                run_nodes_io_opt(&tape, &mut store, (&x, &y), &specs, eps_ok(), &opt, true)
+                    .unwrap();
+                assert_eq!(count(&c.adam), step);
+            }
+            assert_eq!(count(&c.sgd), 0);
+            assert_eq!(count(&c.cap_calls), 0, "Adam 系は capture を試さない");
+            assert!(!store.sgd_used);
+            assert!(store.adam_m.is_some() && store.adam_v.is_some());
+            store.check_not_poisoned().unwrap();
+        }
+    }
+
+    /// #4490: Adam 履歴つき store へのノード版 SGD は、部品を呼ぶ前に拒否され store は変わらない。
+    #[test]
+    fn node_chain_sgd_after_adam_is_rejected_before_any_part() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::None, true, &specs);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store
+            .upload_resident_input(&tape, &t(&[M, ln_out_width(&specs)]))
+            .unwrap();
+        let adam = adam_cfg(1e-2, 0.0);
+        run_nodes_io_opt(&tape, &mut store, (&x, &y), &specs, eps_ok(), &adam, true).unwrap();
+        let (steps, dw) = (store.step_count, count(&c.dw));
+        let sgd = ResidentChainOptimizer::Sgd(cfg(0.0));
+        let err = run_nodes_io_opt(&tape, &mut store, (&x, &y), &specs, eps_ok(), &sgd, true)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(store.step_count, steps);
+        assert_eq!(count(&c.dw), dw, "部品は呼ばれない");
+        assert_eq!(count(&c.sgd), 0);
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// #4490: 書き込み後の LayerNorm backward の `Unsupported` は Adam でも `KernelLaunchFailed` へ変換され、
+    /// Adam 段には到達しない。
+    #[test]
+    fn node_chain_adam_converts_post_write_unsupported() {
+        let specs = [L(5, Activation::Relu), N, L(2, Activation::None)];
+        let (tape, mut store, c) = setup_ln(Fault::LnBwdUnsupported, false, &specs);
+        let x = store.upload_resident_input(&tape, &t(&[M, D_IN])).unwrap();
+        let y = store
+            .upload_resident_input(&tape, &t(&[M, ln_out_width(&specs)]))
+            .unwrap();
+        let err = run_nodes_io_opt(
+            &tape,
+            &mut store,
+            (&x, &y),
+            &specs,
+            eps_ok(),
+            &adam_cfg(1e-2, 0.0),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BackendError::KernelLaunchFailed(_)),
+            "{err:?}"
+        );
+        assert_eq!(count(&c.adam), 0);
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
     }
 
     /// LayerNorm forward の `Unsupported` は書き込み前の失敗（forward はどの勾配書き込みよりも前）。

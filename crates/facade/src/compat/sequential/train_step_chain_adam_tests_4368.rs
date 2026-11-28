@@ -2163,3 +2163,360 @@ mod metal {
         }
     }
 }
+/// イシュー #4490: ノード列版の optimizer 選択入口
+/// （`train_step_device_chain_nodes_with_optimizer`）の Adam／AdamW を、**同一デバイス上の独立した参照経路**
+/// （非推奨の `register_resident_leaves` → Tape 側の演算を層ごとに組む → `backward_device_param_store` →
+/// `step_device_param_store_adam`／`_adamw`）と step ごとの loss・全パラメータで比べる。
+///
+/// 判定は bit 一致（NaN のみクラス一致。[`Judge::Bits`]）。入力・step 数・tolerance は選び直さない。
+/// 外れる構成が出た場合は [`Judge::Req2`] へその構成だけ切り替えて実測を出力する（定数は不変）。
+/// 置き場が本ファイルなのは、`api_surface` が内部入口の名前に触れてよい facade ファイルを固定しているため。
+#[allow(deprecated)] // 参照経路は `register_resident_leaves` を意図的に使う。
+mod node_adam_4490 {
+    use super::*;
+    use fandhe_ai_autodiff::optim::resident_train_chain::{
+        ResidentChainNode, train_step_device_chain_nodes_with_optimizer, upload_embedding_ids,
+    };
+    use fandhe_ai_tensor_core::{Conv2dParams, Pool2dParams};
+
+    /// 1 ノードの構成（出力幅・形状は `init` が追跡する）。
+    #[derive(Clone, Copy, Debug)]
+    enum N {
+        /// 先頭 Embedding（語彙数・埋め込み幅。ids は rank 1）。
+        Emb(usize, usize),
+        /// `Linear(out)` ＋ 直後の活性化。
+        Lin(usize, Activation),
+        /// 最終軸の LayerNorm。
+        Ln,
+        /// `Conv2d(cout, k=3)`（bias あり・ReLU）。
+        Conv(usize),
+        /// `MaxPool2d(2, stride 2)`。
+        Pool,
+        /// `Flatten(1, 3)`。
+        Flat,
+    }
+    use N::{Conv, Emb, Flat, Lin, Ln, Pool};
+
+    const EPS: f32 = 1e-5;
+
+    /// 構成から初期パラメータ（決定的）と出力幅を作る。`in_dims` はバッチ軸を除く入力形状。
+    fn init(in_dims: &[usize], nodes: &[N]) -> (Vec<Tensor<f32>>, usize) {
+        let mut params = Vec::new();
+        let mut seed = 500u64;
+        let mut t = |shape: &[usize]| {
+            seed += 1;
+            Tensor::new(xorshift_fill(seed, shape.iter().product()), shape).unwrap()
+        };
+        let mut dims: Vec<usize> = in_dims.to_vec();
+        for n in nodes {
+            match *n {
+                Emb(v, d) => {
+                    params.push(t(&[v, d]));
+                    dims = vec![d];
+                }
+                Lin(out, _) => {
+                    let cur = *dims.last().unwrap();
+                    params.push(t(&[cur, out]));
+                    params.push(t(&[out]));
+                    *dims.last_mut().unwrap() = out;
+                }
+                Ln => {
+                    let cur = *dims.last().unwrap();
+                    params.push(t(&[cur]));
+                    params.push(t(&[cur]));
+                }
+                Conv(cout) => {
+                    params.push(t(&[cout, dims[0], 3, 3]));
+                    params.push(t(&[cout]));
+                    dims = vec![cout, dims[1] - 2, dims[2] - 2];
+                }
+                Pool => dims = vec![dims[0], dims[1] / 2, dims[2] / 2],
+                Flat => dims = vec![dims.iter().product()],
+            }
+        }
+        (params, *dims.last().unwrap())
+    }
+
+    fn apply_act<'t>(h: Var<'t>, act: Activation) -> Var<'t> {
+        match act {
+            Activation::None => h,
+            Activation::Relu => h.relu(),
+            Activation::Tanh => h.tanh(),
+            Activation::Sigmoid => h.sigmoid(),
+            other => panic!("unsupported activation {other:?}"),
+        }
+    }
+
+    /// A はチェーン（新入口）・B は Tape 参照で `opts`（1 要素が 1 step）どおり学習し、比較を集計して返す。
+    /// `chain_lr_scale` は感度確認用に、チェーン側だけ lr を掛け直す（通常は 1.0）。
+    fn compare(
+        label: &str,
+        in_dims: &[usize],
+        batch: usize,
+        nodes: &[N],
+        ce: bool,
+        opts: &[ResidentChainOptimizer],
+        chain_lr_scale: f32,
+    ) -> Req2Tally {
+        let device = Device::Cpu;
+        let (params, d_out) = init(in_dims, nodes);
+        let tape = crate::tape_for(device).unwrap();
+        let refs: Vec<&Tensor<f32>> = params.iter().collect();
+        let mut store_a = DeviceParamStore::new(&tape.0, &refs).unwrap();
+        let mut store_b = DeviceParamStore::new(&tape.0, &refs).unwrap();
+        let emb = matches!(nodes.first(), Some(Emb(..)));
+        let mut shape = vec![batch];
+        shape.extend_from_slice(in_dims);
+        let x = Tensor::new(xorshift_fill(31, shape.iter().product()), &shape).unwrap();
+        let ids = Tensor::new(
+            (0..batch)
+                .map(|i| ((i * 5 + 1) % 7) as i32)
+                .collect::<Vec<_>>(),
+            &[batch],
+        )
+        .unwrap();
+        let y = Tensor::new(xorshift_fill(32, batch * d_out), &[batch, d_out]).unwrap();
+        let targets = ce_targets(33, batch, d_out);
+        let x_res = if emb {
+            upload_embedding_ids(&store_a, &tape.0, &ids, 7, batch).unwrap()
+        } else {
+            tape.upload_resident(&store_a, &x).unwrap().0
+        };
+        let (y_res, rloss) = if ce {
+            (
+                upload_class_targets(&store_a, &tape.0, &targets, d_out, batch).unwrap(),
+                ResidentChainLoss::CrossEntropyMean,
+            )
+        } else {
+            (
+                tape.upload_resident(&store_a, &y).unwrap().0,
+                ResidentChainLoss::Mse,
+            )
+        };
+        let conv_p = Conv2dParams::new([3, 3], [1, 1], [0, 0], [1, 1], 1).unwrap();
+        let pool_p = Pool2dParams::new([2, 2], Some([2, 2]), [0, 0], [1, 1]).unwrap();
+
+        let mut tally = Req2Tally::default();
+        for (step, opt) in opts.iter().enumerate() {
+            let chain_opt = match opt {
+                ResidentChainOptimizer::Adam(c) => ResidentChainOptimizer::Adam(AdamConfig {
+                    lr: c.lr * chain_lr_scale,
+                    ..*c
+                }),
+                ResidentChainOptimizer::AdamW(c) => ResidentChainOptimizer::AdamW(AdamWConfig {
+                    lr: c.lr * chain_lr_scale,
+                    ..*c
+                }),
+                other => *other,
+            };
+            // A: チェーン（新入口）。
+            let leaves = store_a.snapshot_resident_params(&tape.0).unwrap();
+            let mut chain: Vec<ResidentChainNode<'_, '_>> = Vec::new();
+            let mut slot = 0;
+            for n in nodes {
+                match *n {
+                    Emb(..) => {
+                        chain.push(ResidentChainNode::Embedding {
+                            weight: &leaves[slot],
+                            padding_idx: None,
+                        });
+                        slot += 1;
+                    }
+                    Lin(_, act) => {
+                        chain.push(ResidentChainNode::Linear {
+                            weight: &leaves[slot],
+                            bias: Some(&leaves[slot + 1]),
+                            act,
+                        });
+                        slot += 2;
+                    }
+                    Ln => {
+                        chain.push(ResidentChainNode::LayerNorm {
+                            weight: Some(&leaves[slot]),
+                            bias: Some(&leaves[slot + 1]),
+                            eps: EPS,
+                        });
+                        slot += 2;
+                    }
+                    Conv(_) => {
+                        chain.push(ResidentChainNode::Conv2d {
+                            weight: &leaves[slot],
+                            bias: Some(&leaves[slot + 1]),
+                            params: &conv_p,
+                            act: Activation::Relu,
+                        });
+                        slot += 2;
+                    }
+                    Pool => chain.push(ResidentChainNode::MaxPool2d { params: &pool_p }),
+                    Flat => chain.push(ResidentChainNode::Flatten {
+                        start_dim: 1,
+                        end_dim: 3,
+                    }),
+                }
+            }
+            let handle = train_step_device_chain_nodes_with_optimizer(
+                &mut store_a,
+                &tape.0,
+                &x_res,
+                &y_res,
+                &chain,
+                &chain_opt,
+                rloss,
+            )
+            .unwrap();
+            drop(chain);
+            drop(leaves);
+            let loss_a = store_a.read_train_step_loss(&tape.0, &handle).unwrap();
+
+            // B: 独立した参照経路（Tape 側の演算だけ）。
+            let tape_b = crate::tape_for(device).unwrap();
+            let vars = store_b.register_resident_leaves(&tape_b.0).unwrap();
+            let mut h = tape_b.var_no_grad(&x);
+            let mut slot = 0;
+            for n in nodes {
+                h = match *n {
+                    Emb(..) => {
+                        slot += 1;
+                        vars[0].embedding(&ids, None).unwrap()
+                    }
+                    Lin(_, act) => {
+                        let z = h.matmul(&vars[slot]).unwrap().add(&vars[slot + 1]).unwrap();
+                        slot += 2;
+                        apply_act(z, act)
+                    }
+                    Ln => {
+                        let r = h
+                            .layer_norm(Some(&vars[slot]), Some(&vars[slot + 1]), EPS)
+                            .unwrap();
+                        slot += 2;
+                        r
+                    }
+                    Conv(_) => {
+                        let r = h
+                            .conv2d(
+                                &vars[slot],
+                                Some(&vars[slot + 1]),
+                                [1, 1],
+                                [0, 0],
+                                [1, 1],
+                                1,
+                            )
+                            .unwrap()
+                            .relu();
+                        slot += 2;
+                        r
+                    }
+                    Pool => {
+                        h.max_pool2d([2, 2], Some([2, 2]), [0, 0], [1, 1], false)
+                            .unwrap()
+                            .0
+                    }
+                    Flat => h.flatten(1, 3).unwrap(),
+                };
+            }
+            let loss = if ce {
+                h.cross_entropy_loss(&targets, 1, Reduction::Mean).unwrap()
+            } else {
+                h.mse_loss(&tape_b.var_no_grad(&y)).unwrap()
+            };
+            let loss_b = loss.to_tensor().get(&[]).unwrap();
+            let grads = tape_b.backward_device_param_store(&loss, &store_b).unwrap();
+            match opt {
+                ResidentChainOptimizer::Adam(c) => {
+                    tape_b.step_device_param_store_adam(&mut store_b, &grads, c)
+                }
+                ResidentChainOptimizer::AdamW(c) => {
+                    tape_b.step_device_param_store_adamw(&mut store_b, &grads, c)
+                }
+                _ => unreachable!("Adam／AdamW のみ"),
+            }
+            .unwrap();
+
+            tally.add(&[loss_a], &[loss_b], &format!("{label} step {step} loss"));
+            let pa = tape.sync_device_param_store_to_host(&store_a).unwrap();
+            let pb = tape.sync_device_param_store_to_host(&store_b).unwrap();
+            assert_eq!(pa.len(), pb.len());
+            for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
+                tally.add(
+                    &flat(a),
+                    &flat(b),
+                    &format!("{label} step {step} param {i}"),
+                );
+            }
+        }
+        tally
+    }
+
+    fn run(label: &str, in_dims: &[usize], batch: usize, nodes: &[N], ce: bool, judge: Judge) {
+        for decoupled in [false, true] {
+            for wd in [0.0f32, 1e-2] {
+                let opts = constant_lr(decoupled, 1e-2, wd, 3);
+                let l = format!(
+                    "{label} {} wd={wd} {}",
+                    if decoupled { "AdamW" } else { "Adam" },
+                    if ce { "CE" } else { "MSE" }
+                );
+                compare(&l, in_dims, batch, nodes, ce, &opts, 1.0).finish(&l, judge);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_layer_norm_mlp_adam_matches_tape_path() {
+        let nodes = [Lin(8, Activation::Relu), Ln, Lin(4, Activation::None)];
+        for ce in [false, true] {
+            run("LN-mid", &[6], 5, &nodes, ce, Judge::Bits);
+        }
+        // 末尾 LayerNorm。
+        run(
+            "LN-tail",
+            &[6],
+            5,
+            &[Lin(8, Activation::Tanh), Ln],
+            false,
+            Judge::Bits,
+        );
+    }
+
+    #[test]
+    fn cpu_embedding_adam_matches_tape_path() {
+        let nodes = [
+            Emb(7, 6),
+            Lin(8, Activation::Relu),
+            Ln,
+            Lin(4, Activation::None),
+        ];
+        for ce in [false, true] {
+            run("Emb", &[], 6, &nodes, ce, Judge::Bits);
+        }
+    }
+
+    #[test]
+    fn cpu_conv_pool_flatten_linear_adam_matches_tape_path() {
+        let nodes = [Conv(3), Conv(4), Pool, Flat, Lin(5, Activation::None)];
+        for ce in [false, true] {
+            run("CNN", &[2, 8, 8], 3, &nodes, ce, Judge::Bits);
+        }
+    }
+
+    /// epoch ごとに lr が変わる列（呼び出しごとの `config.lr` を使う契約）。
+    #[test]
+    fn cpu_node_adam_uses_the_lr_passed_at_each_call() {
+        let nodes = [Lin(8, Activation::Relu), Ln, Lin(4, Activation::None)];
+        let opts: Vec<_> = [1e-2f32, 5e-3, 1e-3, 1e-3]
+            .iter()
+            .map(|&lr| adam_opt(true, lr, 1e-2))
+            .collect();
+        compare("per-epoch-lr", &[6], 5, &nodes, false, &opts, 1.0)
+            .finish("per-epoch-lr", Judge::Bits);
+    }
+
+    /// 感度確認: チェーン側の lr だけ 1% ずらすと一致が崩れる（比較が「何を入れても通る」ものではない）。
+    #[test]
+    fn sensitivity_changed_chain_lr_is_detected() {
+        let nodes = [Lin(8, Activation::Relu), Ln, Lin(4, Activation::None)];
+        let opts = constant_lr(false, 1e-2, 0.0, 3);
+        let tally = compare("sens", &[6], 5, &nodes, false, &opts, 1.01);
+        assert!(tally.bit_mismatch > 0, "lr の差が検出されない: {tally:?}");
+    }
+}

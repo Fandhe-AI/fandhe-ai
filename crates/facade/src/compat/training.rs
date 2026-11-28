@@ -81,6 +81,7 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
+use super::sequential::fit_on_nodes::FitOnNode;
 use super::sequential::fit_on_precheck::{
     FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops,
 };
@@ -3710,18 +3711,17 @@ impl Sequential {
         // 5) optimizer。
         match &compiled.optimizer {
             OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {
-                // ノード列のチェーン（CNN・LayerNorm・Embedding・MHA）は SGD 固定（Adam 系の入口は #4490・
-                // 所有者承認待ち）。store 生成前に拒否する。
-                if matches!(plan.route, FitOnRoute::Conv(_)) {
+                // ノード列のチェーンは #4490 で Adam・AdamW に対応した（CNN・LayerNorm・Embedding）。
+                // MultiheadAttention を含む計画だけは `mha_train` の更新段が SGD 専用のため、チェーンが
+                // store 生成後に拒否する構成を通さず、ここで store 生成前に拒否する。
+                if plan
+                    .nodes
+                    .as_ref()
+                    .is_some_and(|ns| ns.iter().any(|n| matches!(n, FitOnNode::Mha { .. })))
+                {
                     return Err(unsup(format!(
-                        "{ctx}: CNN（Conv2d・MaxPool2d・Flatten）を含むモデルの GPU 学習ループは SGD〈momentum = 0〉\
-                         だけに対応する（ノード列の常駐チェーンは SGD 固定。Adam・AdamW は #4490 の承認後）"
-                    )));
-                }
-                if plan.nodes.is_some() {
-                    return Err(unsup(format!(
-                        "{ctx}: LayerNorm・Embedding・MultiheadAttention を含むモデルの GPU の学習ループは \
-                         SGD（momentum = 0）だけ対応（Adam・AdamW のノード版は未対応。#4490）"
+                        "{ctx}: MultiheadAttention を含むモデルの GPU の学習ループは SGD（momentum = 0）\
+                         だけ対応（Adam・AdamW の MHA 更新段は未対応。#4490）"
                     )));
                 }
             }

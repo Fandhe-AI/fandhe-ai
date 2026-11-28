@@ -61,6 +61,8 @@ pub mod resident_param_groups {
 ///   MSE・SGD 固定・CPU 部品のみ。同 §17 の #4496。`fit_on` の E1・公開入口は変えていない）
 /// - ノード型 `ResidentChainNode::MaxPool2d`（イシュー #4384。Conv2d の直後に置ける。先頭は Conv2d・MSE・SGD 固定・
 ///   CPU 部品のみ。同 §17 の #4384。`fit_on` の MaxPool2d 拒否〈E1〉は CPU について #4494 で解除済み・GPU は未解除）
+/// - ノード列版の optimizer 選択入口 `train_step_device_chain_nodes_with_optimizer`（イシュー #4490。SGD／Adam／AdamW。
+///   MultiheadAttention を含む列は SGD のみで、Adam 系は `InvalidArgument`。`fit_on` の CPU の CNN・ノード経路が呼ぶ）
 /// - 静的検証の共有述語（`check_chain_static_layout`・`chain_sgd_uses_velocity`。イシュー #4375。
 ///   facade の `fit_on` の事前検査〈E1〉が `plan_train_chain` と同じ関数で判定するための読み取り専用の検査で、
 ///   データ・デバイスバッファに触れない）
@@ -79,9 +81,10 @@ pub mod resident_train_chain {
         evaluate_device_chain_layers, evaluate_device_chain_loss,
         evaluate_device_chain_loss_observed, export_adam_state, import_adam_state,
         read_train_chain_grads, snapshot_params_to_host, sync_params_and_optimizer_state_to_host,
-        train_step_device_chain_nodes_with_loss, train_step_device_chain_with_loss,
-        train_step_device_chain_with_optimizer, upload_class_targets, upload_embedding_ids,
-        upload_embedding_ids_seq, validate_train_step_device_chain_with_loss,
+        train_step_device_chain_nodes_with_loss, train_step_device_chain_nodes_with_optimizer,
+        train_step_device_chain_with_loss, train_step_device_chain_with_optimizer,
+        upload_class_targets, upload_embedding_ids, upload_embedding_ids_seq,
+        validate_train_step_device_chain_with_loss,
         validate_train_step_device_chain_with_optimizer,
     };
 }
