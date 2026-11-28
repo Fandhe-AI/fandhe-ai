@@ -23,10 +23,10 @@
 //!   構成が出たら止めて所有者へ戻す。
 //!
 //! # 範囲外
-//! CUDA の LayerNorm 部品は #4505 で実装済み（本ファイルの `cuda` モジュールが実機で比較する。`#[ignore]`）。
-//! Metal・ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
+//! CUDA の LayerNorm 部品は #4505、Metal は #4516 で実装済み（本ファイルの `cuda`・`metal` モジュールが実機で
+//! 比較する。`#[ignore]`）。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
 //! CPU だけで受理する（#4495。`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。
-//! CUDA の `fit_on` 解放は #4510 の担当で、CUDA・Metal は層フラグ false のまま拒否する。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
+//! CUDA の `fit_on` 解放は #4510 の担当で、CUDA・Metal は層フラグ false のまま拒否する（Metal の解放は #4521）。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
@@ -502,6 +502,106 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
     fn cuda_stacked_layer_norms_and_odd_shapes_match_reference_path() {
+        run(
+            5,
+            &[Lin(7, Relu), Ln, Ln, Lin(3, Nn)],
+            4,
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            5,
+            &[Lin(37, Relu), Ln, Lin(3, Nn)],
+            1,
+            momentum_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            9,
+            &[Lin(70, Relu), Ln, Lin(11, Relu), Ln, Lin(4, Nn)],
+            6,
+            nesterov_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+    }
+}
+
+/// Metal 実機（イシュー #4516）。チェーンの LayerNorm 部品（`MetalBackendOps` の
+/// `layer_norm_*_device_tracked`。`_into` は持たず確保版へ落ちる）を、同一デバイスの独立した参照経路
+/// （Tape 側の演算）と比べる。判定は MSE が `Cmp::BitExact`、CE が `Cmp::BitOrComposite`（既存の Metal CE
+/// チェーン `train_step_chain_ce_metal_tests_4365` が REQ-2 判定を使うのと同じ。CE の損失勾配が Tape 側と
+/// 最終桁で異なるため）。実機で LayerNorm 起因の bit 不一致が出た構成の切り替えは、実測（#4520）の後に
+/// 所有者の確認を経て行う（本ファイルでは先回りして緩めない）。
+/// 本ファイルの作成時点では Metal 実機で実行していない（「実機検証済み」とは扱わない。正式な記録は #4520）。
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+
+    fn run(in_dim: usize, specs: &[Spec], batch: usize, opt: SgdConfig, loss: Loss, cmp: Cmp) {
+        // Metal コンテキストはプロセス共有のため、他の Metal チェーンテストと同じロックで直列化する。
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let (_, stats) = compare(Device::Metal, in_dim, specs, batch, opt, 4, loss, cmp);
+        println!(
+            "#4516 metal {in_dim} {specs:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            stats.total, stats.bit_mismatch, stats.max_abs_diff
+        );
+    }
+
+    /// 対照: LayerNorm を含まない MLP（Linear・活性化部品の判定を先に確かめる）。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_control_mlp_without_layer_norm() {
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            run(6, &[Lin(8, Relu), Lin(5, Nn)], 4, sgd(), loss, cmp);
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_layer_norm_only_matches_reference_path() {
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            run(7, &[Ln], 5, opt, Loss::Mse, Cmp::BitExact);
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_middle_layer_norm_matches_reference_path() {
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            for opt in [sgd(), momentum_config(), nesterov_config()] {
+                run(6, &[Lin(8, Relu), Ln, Lin(5, Nn)], 4, opt, loss, cmp);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_leading_and_trailing_layer_norm_match_reference_path() {
+        run(
+            6,
+            &[Ln, Lin(8, Relu), Lin(5, Nn)],
+            4,
+            momentum_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            6,
+            &[Lin(8, Relu), Lin(5, Nn), Ln],
+            4,
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+    }
+
+    /// LN が連続する・複数ある構成と、batch 1・端数形状（hidden が 32 を超える）。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_stacked_layer_norms_and_odd_shapes_match_reference_path() {
         run(
             5,
             &[Lin(7, Relu), Ln, Ln, Lin(3, Nn)],

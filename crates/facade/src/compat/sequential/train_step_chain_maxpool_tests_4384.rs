@@ -22,13 +22,12 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA の MaxPool2d 常駐部品は実装済み（#4504。bit 比較は `backend-cuda` の
-//! `tests/max_pool2d_device_real_device.rs` が同一デバイスの Tape と行う）が、CUDA・Metal・ROCm の Conv2d 常駐部品
-//! （CUDA は forward #4502・backward #4503）と Metal・ROCm の MaxPool2d 部品は未実装（既定の `Unsupported`）なので、
-//! **チェーン全体の同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` と
-//! パラメータの bit 不変だけを確かめる。Metal の Conv2d forward（#4513）・backward（#4514）は実装済みだが、MaxPool2d は
-//! 未実装のためチェーンは MaxPool2d forward で止まる（パラメータ更新の前）。MaxPool2d の 2 部品は
-//! バックエンドへ直接呼ぶ（Metal は `Unsupported` を固定。CUDA は `Ok` と出力 shape を確かめる）。
+//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は Metal（forward #4513・backward #4514）で
+//! 実装済み（bit 比較は各バックエンドの実機テストが同一デバイスの Tape と行う）。一方、CUDA の Conv2d 常駐部品
+//! （forward #4502・backward #4503）と ROCm の常駐部品は未実装（既定の `Unsupported`）なので、
+//! **CUDA ではチェーン全体の同一デバイス比較は成立していない**。CUDA のテストは書き込み前の `Unsupported` と
+//! パラメータの bit 不変だけを確かめる。Metal は部品が揃ったためチェーンは拒否されない（Metal の MaxPool2d 2 部品は
+//! バックエンドへ直接呼んで `Ok` と出力 shape を確かめる。Metal 実機でのチェーン全体の Tape 比較は未実施）。
 //! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
@@ -624,39 +623,13 @@ fn cpu_maxpool_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d backward・MaxPool2d 部品が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d 部品が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
 
-/// MaxPool2d の 2 部品が既定の `Unsupported` であることを、バックエンドへ直接呼んで確かめる（Metal）。チェーンは
-/// 先に止まる部品（CUDA は Conv2d、Metal は MaxPool2d forward）の手前で打ち切られうるため、部品単体の固定はここで補う。
-#[cfg(target_os = "macos")]
-fn gpu_pool_parts_are_unsupported(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
-    use fandhe_ai_tensor_core::DispatchFailureCell;
-    use fandhe_ai_tensor_core::buffer::DeviceBufferView;
-    let mem = ops.memory_ops().expect("GPU は MemoryOps を持つ");
-    let x = mem
-        .upload(&Tensor::new(vec![0.5f32; 16], &[1, 1, 4, 4]).unwrap())
-        .unwrap();
-    let g = mem
-        .upload(&Tensor::new(vec![1.0f32; 4], &[1, 1, 2, 2]).unwrap())
-        .unwrap();
-    let pp = Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
-    let token = DispatchFailureCell::new();
-    assert!(matches!(
-        ops.max_pool2d_forward_device_tracked(&x, &pp, &token),
-        Err(BackendError::Unsupported(_))
-    ));
-    let xv = DeviceBufferView::new(&x, 0, x.shape()).unwrap();
-    let gv = DeviceBufferView::new(&g, 0, g.shape()).unwrap();
-    assert!(matches!(
-        ops.max_pool2d_backward_device_tracked(xv, gv, &pp, &token),
-        Err(BackendError::Unsupported(_))
-    ));
-}
-
-/// CUDA の MaxPool2d の 2 部品（#4504）が `Ok` を返し、出力 shape が正しいことを確かめる。bit 一致の比較は
-/// `backend-cuda` の `tests/max_pool2d_device_real_device.rs`（同一デバイスの Tape との比較）が担う。
+/// GPU の MaxPool2d の 2 部品（CUDA は #4504、Metal は #4515）が `Ok` を返し、出力 shape が正しいことを確かめる。
+/// bit 一致の比較は `backend-cuda`・`backend-metal` の `tests/max_pool2d_device_real_device.rs`（同一デバイスの
+/// Tape との比較）が担う。`prepare_max_pool2d_device` は CUDA だけが形状配列を持ち、Metal は既定の `Ok(())`。
 #[cfg(unix)]
-fn cuda_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
+fn gpu_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
     use fandhe_ai_tensor_core::DispatchFailureCell;
     use fandhe_ai_tensor_core::buffer::DeviceBufferView;
     let mem = ops.memory_ops().expect("GPU は MemoryOps を持つ");
@@ -725,7 +698,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d／MaxPool2d 部品は未実装（CUDA は #4502・#4503。Metal は Conv2d forward #4513・backward #4514 で実装済みだが MaxPool2d は未実装）なので Unsupported のはず"
+        "CUDA の Conv2d 部品（#4502・#4503）は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -746,7 +719,7 @@ mod cuda {
     fn cuda_conv_pool_chain_rejects_before_writing() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
         gpu_conv_pool_chain_rejects_before_writing(Device::Cuda(0));
-        cuda_pool_parts_run(&fandhe_ai_backend_cuda::CudaBackendOps::new(0));
+        gpu_pool_parts_run(&fandhe_ai_backend_cuda::CudaBackendOps::new(0));
     }
 }
 
@@ -756,9 +729,9 @@ mod metal {
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_conv_pool_chain_rejects_before_writing() {
+    fn metal_pool_parts_run() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_pool_chain_rejects_before_writing(Device::Metal);
-        gpu_pool_parts_are_unsupported(&fandhe_ai_backend_metal::MetalBackendOps::new());
+        // Metal は Conv2d forward／backward・MaxPool2d が揃い、チェーンは拒否されない。拒否検査は CUDA だけが行う。
+        gpu_pool_parts_run(&fandhe_ai_backend_metal::MetalBackendOps::new());
     }
 }

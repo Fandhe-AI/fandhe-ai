@@ -78,8 +78,8 @@
 | MT-10 | LayerNorm backward の dγ・dβ（#4516） | `layer_norm_bwd_dwdb_f32` | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1） | 書き込み先が `grad` の offset（MT-3 の書き込み側）。MT-9 と同じ確認が要る |
 | MT-11 | MHA の softmax forward（#4518） | `softmax_f32_*`（`softmax.rs:219`） | (ii) | 0 | u32 のみだが既存インラインを流用 |
 | MT-12 | MHA の softmax VJP（#4519） | 新設シェーダー | (i)（`unsafe` なし） | 0 | スカラーは u32 のみ |
-| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。**監査の条件**: `shapes_buf` は `constant uint*`（`gather_scatter.metal:331`）で O5 の対象。**不正 id の扱いが未解決**: `gather_f32` は不正 id（負値や範囲外）で黙って `return` し、出力を初期値のままにして status を書かない（`gather_scatter.metal:350-353`）。id がデバイス上にあるとホストは書き込み前に検査できず、§10 A04 の「検査は書き込みより前」は成立しない。実装 PR（#4517）で次のいずれかを確定する: 出力をゼロ確保し不正 id をゼロ行として許容する（CPU 契約が `Err` なら契約違反）／status 付きの新カーネルにする（このとき MT-13 は (iii) ではなく (iv)）／ホスト検査可能な経路に限定する。`gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書くため、ホストが検査済みかを実装時に確認する（推測）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view |
-| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset。**監査の条件**: 重複 id の行で競合しない担当割り（行・列所有）にする。不正 id の扱いは MT-13 と同じ（§11.1 の最重要の見落とし） |
+| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。**監査の条件**: `shapes_buf` は `constant uint*`（`gather_scatter.metal:331`）で O5 の対象。**不正 id の扱いが未解決**: `gather_f32` は不正 id（負値や範囲外）で黙って `return` し、出力を初期値のままにして status を書かない（`gather_scatter.metal:350-353`）。id がデバイス上にあるとホストは書き込み前に検査できず、§10 A04 の「検査は書き込みより前」は成立しない。実装 PR（#4517）で次のいずれかを確定する: 出力をゼロ確保し不正 id をゼロ行として許容する（CPU 契約が `Err` なら契約違反）／status 付きの新カーネルにする（このとき MT-13 は (iii) ではなく (iv)）／ホスト検査可能な経路に限定する。`gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書くため、ホストが検査済みかを実装時に確認する（推測）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view **#4517 の調査で、前提（`gather_f32` の流用）が成り立たないと分かった（ids が f32 の `[m]` で届き、`gather_f32` は `[m, D]` の int index を要する）。§20 参照** |
+| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset。**監査の条件**: 重複 id の行で競合しない担当割り（行・列所有）にする。不正 id の扱いは MT-13 と同じ（§11.1 の最重要の見落とし）。**#4517 の調査で、MT-13 の前提（`gather_f32` 流用）が成り立たないと分かった。§20 参照** |
 | MT-15 | Sigmoid／Tanh／GELU の fwd・bwd（#4522） | 新設シェーダー（`ew_relu_mask_select_f32` と同型） | (i) | 0 | u32 引数。view 起点は offset 引数で渡す前例あり（`elementwise.rs:624`） |
 | MT-16 | Conv・MHA の GEMM（dW・d_input・projection・QKᵀ・AV） | `gemm.rs` の byte offset 付き経路（`:5675`・`:5941` ほか）・strided 経路 | (ii) | 0 | 既に a／b／bias／c の byte offset を持つ。追加の変更なし |
 | MT-17 | Conv の bias 勾配縮約（#4514） | `gemm_bias_grad_reduce_f32`（`gemm.rs:5783` 付近） | (ii) | 0 | `bias_offset` を持つ |
@@ -178,11 +178,11 @@ MT-3 の不変条件:
 | aarch64-apple-darwin クロスビルド・Mac mini 実機での実行 | 未検証 | 各 M 系 issue・#4520 |
 | view の offset と整列（O3）・ベクトルロードの有無 | 未確認 | MT-3 を使う各 issue（#4514〜#4517） |
 | `u32`／`isize::MAX` の上限（形状・要素数・offset） | 実装時にホストで検査 | 各 M 系 issue |
-| `scatter_add_f32` の加算順が CPU 契約に合うか | 未確認 | #4517 |
+| `scatter_add_f32` の加算順が CPU 契約に合うか | 静的には合う（`gather_scatter.metal` の出力定常方式・soft-f64・`j` 昇順。§20.1）。実機は未検証 | #4517・#4520 |
 | MHA の head 分割・結合が strided GEMM で表せるか | 未確認 | #4518 |
 | 範囲外の `residual_add_device_tracked` の Metal 実装 | 追跡先なし | main の判断 |
 | MT-3・生存前提の変更の承認 | 承認済み（2026-11-27。§12） | #4512 |
-| 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | 未確定 | #4517・#4515 の実装 PR |
+| 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | #4517 は所有者の承認待ち（§20。条件 4 により実装を停止） | #4517・#4515 の実装 PR |
 
 ## 10. OWASP 対応
 
@@ -365,7 +365,7 @@ Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict
 ### 14.5 検証状況
 
 - Linux の単体テスト（`conv_backward_model`・`layout`）・clippy・`scripts/check-cross.sh metal-tests`（aarch64-apple-darwin のクロス型検査と clippy）は通した
-- **条件 7 の再監査（Codex P1 指摘への対応。2026-11-27）**: 本 PR の作成時点では未実施だった。修正ラウンドで、security-auditor エージェントを起動できない実行環境のため、**修正担当エージェントが `gemm.rs`・`im2col.rs`・`layout.rs`・`ops.rs` の差分と関連箇所を静的に読む自己点検**を行い §14.6 に記録した。これは security-auditor の監査の代替ではなく、条件 7 の「PR ごとの security-auditor 再監査」を満たしたとは主張しない。条件の変更も所有者から得ていない（承認の拡張なし）。security-auditor による再監査は **マージ前の未了項目として残る**
+- **条件 7 の再監査（Codex P1 指摘への対応。2026-11-27）**: 本 PR の作成時点では未実施だった。修正ラウンドで、security-auditor エージェントを起動できない実行環境のため、**修正担当エージェントが `gemm.rs`・`im2col.rs`・`layout.rs`・`ops.rs` の差分と関連箇所を静的に読む自己点検**を行い §14.6 に記録した。これは security-auditor の監査の代替ではなく、条件 7 の「PR ごとの security-auditor 再監査」を満たしたとは主張しない。条件の変更も所有者から得ていない（承認の拡張なし）。security-auditor による再監査は 2026-11-28 の事後監査で実施済み（P0・P1 なし。結果は §21）
 - 再監査の観点: (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ（特に `encode_bias_grad_reduces_with_offsets`）、(c) SAFETY 文言と MT-4・MT-5・MT-17 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_grad_reduce` を読んで MT-16・MT-17 の流用（NT・TN・byte offset）、(e) pooled スクラッチの返却の繰り延べ（L4）、(f) 転置器の `Im2colDims` が純コピーであること
 - Mac mini 実機での検証（#4520）: 未実施
 
@@ -384,4 +384,317 @@ Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict
 | (f) 転置器 | `Im2colDims` は純コピー（padding 分岐は常に真）。view の offset を 0 固定・論理長 == numel とし、違えば `Unsupported` |
 | MT-5 の生存前提の変更 | 旧 `run_col2im_f32` は `dispatch_sync` で呼び出し中に完了を待った。新入口は待たず `resources` の retain に依存する。`d_col`・`out` の両方を `resources` へ渡し、`out.len() == numel`・`d_col.len() >= col_numel` を独立に検査する |
 
-**指摘事項**: 重大な指摘なし。未了は (1) security-auditor エージェントによる再監査、(2) MSL 本体（`gemm_tiled_bias_act`・`im2col_f32`・`col2im_f32`）の再読解（本点検では `gemm_bias_grad_reduce_f32` の境界検査のみ確認）、(3) Mac mini 実機（#4520）。
+**指摘事項**: 重大な指摘なし。(1) security-auditor エージェントによる再監査は 2026-11-28 の事後監査で P0・P1 なし（結果は §21）。未了は (2) MSL 本体（`gemm_tiled_bias_act`・`im2col_f32`・`col2im_f32`）の再読解（本点検では `gemm_bias_grad_reduce_f32` の境界検査のみ確認）、(3) Mac mini 実機（#4520）。
+
+### 14.7 事後監査（2026-11-28）の P2 への対応
+
+- 指摘: `layout::validate_bias_grad_reduce_calls` は出力範囲同士の重なりしか見ず、縮約元のバッファが `out_buf` と同じ `MTLBuffer` の場合を拒否していなかった（O6 相当）
+- 対応: `gemm.rs::encode_bias_grad_reduces_with_offsets` が `std::ptr::eq(src.raw(), out_buf.raw())` で同一性を判定し、純関数へ `src_is_out` として渡す。1 件でも同一なら範囲が交わらなくても最初の encode より前に拒否する。長さ不一致も拒否する。`layout::tests::bias_grad_reduce_calls_reject_source_aliasing_output` で固定した。`unsafe` の追加・MSL・tolerance の変更はない
+
+## 15. #4515（MaxPool2d forward・backward）の実装結果
+
+対象は `MetalBackendOps::max_pool2d_forward_device_tracked`・`max_pool2d_backward_device_tracked`（親 #4488）。使った行は **MT-6（forward。既存 `max_pool2d_f32` と `encode_max_pool2d_dispatch` の流用）と MT-7（backward。argmax を再計算する新設シェーダー）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）の次を使った。
+
+### 15.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-6 | `pooling.rs` に encode-only の `MetalPooling::encode_max_pool2d_resident_tracked` を追加。中身は既存 `encode_max_pool2d_dispatch` の呼び出しだけ。`ctx.encode` の `resources` に入力・出力・索引 scratch を渡す（L1）。`encode_max_pool2d_dispatch` の SAFETY 文言を「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」へ更新し MT-6 を引用（L2） | `pooling.rs` 6 → 6（0） |
+| MT-7 | 新設 `shaders/pooling_backward.metal::max_pool2d_backward_f32`（gather 型。1 スレッド = dX の 1 要素）と、別型 `MetalPoolingBackward`（`pooling.rs`。`context_cache::cached_pooling_backward` でキャッシュ）。結線は `encoder_args::set_buffer_arg`（MT-1）と `set_u32_args`（MT-2）だけで、構造体の `setBytes` は使わない。スカラー 17 個を `[[buffer(3)]]〜[[buffer(19)]]` に u32 で渡す（バッファ 3 本と合わせて 20 スロット） | `pooling.rs` 6 → 6（0）。`encoder_args.rs` 2 → 2（0） |
+| 結線 | `ops.rs` の `max_pool2d_{forward,backward}_device_impl` とトレイトのオーバーライド 2 つ | `ops.rs` 0 → 0（0） |
+| 新規 | `max_pool_device_model.rs`（`objc2` 非依存の純関数。検査・計画・backward のホスト逐語モデル） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（コメント行を除く）は **186 → 186**（`origin/main` の `66e020518` と本ブランチで同じ `grep` を実行した値）。`prepare_max_pool2d_device` は既定の `Ok(())` のまま（Metal は形状配列を持たない）。
+
+既存 MSL カーネルの引数・挙動は変えていない（条件 6）。`pooling.metal` は無変更で、新カーネルは別ファイル・別ライブラリ・別パイプライン型に置いた（新カーネルがコンパイル不能でも既存の Max／Avg／AdaptiveAvg を巻き込まないため）。
+
+### 15.2 §4.3 の条件
+
+- **L1**: forward の `resources` は入力・出力・**索引 scratch（`MetalIndexBuffer::raw()`）**の 3 本。`max_pool2d_f32` は索引を必ず書くので、scratch を渡し忘れると関数スコープの drop で GPU 完了前に解放されうる。backward は x・g・dx の 3 本
+- **L2**: SAFETY 文言を更新済み（15.1）
+- **L3**: `token` を `ctx.encode` へ渡し、`encode` と同じロック区間で登録させる。status を書くカーネルはないので `encode_with_status` は使わない
+- **L4**: 出力と dX は呼び出し元へ escape するので `static_metal_memory().alloc_zeroed` で確保する。プールのスクラッチは使わない（索引 scratch は `MetalIndexBuffer`。`resources` が retain する）
+- **検査の位置**: 全検査（device・ハンドル型・rank・`pool2d_out_shape`・`g` の shape・`H·W <= i32::MAX`・u32 上限・view の範囲）は最初の確保・encode より前。view の範囲は `offset.checked_add(numel) <= 論理長 len`。空（`N == 0` 等）は起動せずゼロ確保だけを返す。`encode_*` 側でも `x`・`out`・`dx` の長さを独立に検査する（多層防御）
+
+### 15.3 承認条件 4・5・6
+
+- **条件 4（索引の扱い）**: 索引は外部から受け取らない。forward は捨て値の scratch へ書くだけで、backward はカーネル内で入力から勝者を再計算し、窓の比較にだけ使う（番地には使わない）。CPU 部品はホスト側で索引の範囲を検査するが、Metal は検査する対象そのものを持たない。窓が空にならないことは `derive_pool_dims` が起動前に保証する（空窓構成の拒否）ので、不正な索引は構造上発生しない。この点で CPU 契約との差はなく、所有者へ戻す事項はない
+- **条件 5（§11.1 の (a)〜(d)）**: (a) 各スレッドは `dx[gid]` だけを書く（競合なし）。(b) 添字は `ulong`、`x`・`g` の読みは view 終端（`x_end`・`g_end`。裏のバッファの論理長を超えない値をホストが渡す）を検査してから行う。(c) 早期 return は `gid >= numel_in` のスレッド単位。barrier・simd 演算・atomic は使わない。(d) `numel == 0` では dispatch しない（`grid_size >= 1`）。いずれも `tests/pooling_source_evidence.rs` の文字列証跡で固定した
+- **条件 6**: `pooling.metal`・`encode_*_dispatch`（既存 3 関数）の引数・挙動は変えていない
+
+### 15.4 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路は forward が `max_pool2d_f32`、VJP が `[N*C, H*W]` 上の `scatter_add_f32`（`acc = widen(+0)` から始め、`j = oh*W_out + ow` の昇順に、勝者の索引が一致した `src` を soft-f64 で加算し、最後に 1 回 narrow）。
+
+1. forward は同じカーネル・同じ入力なので値は bit 一致する（索引の scratch は出力に影響しない）
+2. backward は、位置 `(h, w)` を含みうる窓の範囲を保守的に求め、`(oh, ow)` の昇順（= `j` の昇順）に回し、各窓で `max_pool2d_f32` と同じ選択式で勝者を再計算し、一致した窓だけ同じ soft-f64 加算を行う。初期値・加算順・丸めは `scatter_add_f32` と同じで、含まない窓を飛ばしても同値（`scatter_add_f32` も一致しない `j` は加算しない）
+3. 寄与が 1 つのときも bit コピーへ近道しない（`+0 + (-0) = +0` を揃えるため）
+
+単体テスト（`max_pool_device_model::tests`。Linux で実行）は、カーネルのホスト逐語モデル `max_pool2d_backward_model` が `max_pool2d_model`（索引）＋`scatter_model`（Add）の合成と bit 一致することを、9 構成（非重なり・重なり・dilation・padding・非対称・stride 省略・1×1 出力・C > 1）× NaN の有無で確かめる。窓範囲の保守的な計算が、位置を含む窓を取りこぼさないことは、小さなパラメータ格子の全数で全窓走査と突き合わせた。これはモデルの検証で、GPU の挙動の検証ではない。実機テストは `crates/backend-metal/tests/max_pool2d_device_real_device.rs`（`#[ignore]`）。**実機では未実行**。bit 不一致が出ても REQ-2 の統一複合判定へ切り替えず、実測結果を所有者へ戻す。
+
+### 15.5 申し送り・検証状況
+
+- backward は窓を走査して勝者を再計算するため、窓が大きい構成では出力 1 要素あたりのコストが増える。性能の最適化は本 PR の対象外
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
+- 検証済み: Linux の単体テスト・証跡テスト・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、bit 一致の実測（#4520 で実施）。**security-auditor の再監査（条件 7）は、本ブランチの作成時点では未実施**。観点は (a) 全範囲の検査が最初の確保・encode より前か、(b) `resources` の漏れ（特に `MetalIndexBuffer`）、(c) SAFETY 文言と MT-6 の引用、(d) 新カーネルの `ulong` 添字と view 終端の検査、(e) 窓範囲の取りこぼしがないか、(f) `unsafe` の数が不変か
+
+## 16. #4516（LayerNorm forward・backward）の実装結果
+
+対象は `MetalBackendOps::layer_norm_forward_device_tracked`・`layer_norm_backward_device_tracked`（親 #4488）。使った行は **MT-3（`encoder_args::set_buffer_arg_at` の新設。+1）・MT-8（forward）・MT-9（dx）・MT-10（dγ・dβ）**と、Transposed の g の転置に流用した **MT-4（im2col。流用先の追加）**。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）・§15（#4515）の次を使った。#4517・#4518 が並行で §16 を取った場合は、マージ順で振り直す。
+
+### 16.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-3 | `encoder_args.rs` に `BufferArg`（検査前）・`CheckedBufferArg`（検査済み。フィールド非公開）・`check_buffer_args`・`set_buffer_arg_at` を新設。`unsafe` は `set_buffer_arg_at` 内の 1 ブロック。検査（O1・O2・O3'・O6・O7）は cfg なしの純関数 `buffer_arg_model::check_buffer_args`（Linux 単体テストあり）。`set_buffer_arg_at` は `&CheckedBufferArg` だけを受け、生の `&MtlBuffer`＋byte offset を受ける版は作っていない（§12 条件 1）。モジュール doc を `ctx.encode` の `resources` による retain を含む記述へ更新（§4.3 の補足） | `encoder_args.rs` 2 → 3（+1） |
+| MT-8 | `layer_norm.rs::encode_layer_norm_dispatch` のバッファ結線 4 本のインライン `unsafe` を削除し、`CheckedBufferArg` を受けて `set_buffer_arg_at` を呼ぶ形へ置換（区分 (iii)＝置換。§12 条件 2）。ホスト経路 `run_layer_norm_f32` は offset 0 の検査済み引数を渡す（挙動不変）。encode-only の `encode_layer_norm_resident_tracked` を追加（`ctx.encode`・`resources`・`token`）。スカラーの `setBytes` ブロックはインラインのまま（§4.4 の (a)。SAFETY 文言は接頭辞を直しただけで内容は据え置き） | `layer_norm.rs` 2 → 1（−1） |
+| MT-9 | `norm_backward.rs::run_layer_norm_backward_f32` の dx 用クロージャを `encode_layer_norm_bwd_dx_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。スカラーの `setBytes` ブロックは切り出した関数へ移動（数は不変）。mean／rstd は `ulong`（`elem_size = 8`・`numel = rows`）で結線（O3'） | `norm_backward.rs` 8 → 6（−2。MT-9・MT-10 の合計） |
+| MT-10 | 同 dγ・dβ 用クロージャを `encode_layer_norm_bwd_dwdb_dispatch` へ切り出し、バッファ結線 6 本を MT-3 へ置換。書き込み先 `dw`・`db` は `grad` の offset（O6 の重なり検査が効く）。encode-only の `encode_layer_norm_backward_resident_tracked`（dx → dwdb の 2 起動。2 起動ぶんの MT-3 検査を最初の encode より前に済ませる）を追加 | 上記に含む |
+| MT-4（流用） | Transposed の g（直後が Linear の常用構成）を、`MetalIm2col::encode_im2col_resident_tracked` で行優先の作業バッファへ純コピー（格納 `[hidden, rows]` を image `[1,1,hidden,rows]`・kernel `(1, rows)` とみなす）。**既存ブロックの流用先の追加で `unsafe` 数は不変**。MT-4 の行は Conv 向けに書かれているため、LayerNorm への流用は所有者・security-auditor の確認事項として挙げる（16.5） | 0 |
+| 結線 | `ops.rs` の `layer_norm_{forward,backward}_device_impl` とトレイトのオーバーライド 2 つ。`_into_tracked` は既定の `Unsupported` のまま（Metal は確保版へ落ちる） | `ops.rs` 0 → 0（0） |
+| 新規 | `buffer_arg_model.rs`・`layer_norm_device_model.rs`（`objc2` 非依存の純関数。検査・計画・転置写像のホスト参照） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（コメント行を除く。`cat src/*.rs | grep -v '^\s*//' | grep -c 'unsafe {\|unsafe fn\|unsafe impl\|unsafe extern'`）は **186 → 184**（純増 −2。§12 条件 2 の「純増 0 以下」を満たす）。触らなかったもの: `run_rmsnorm_backward_f32` のクロージャと共有ヘルパー `encode_reduce_dispatch`（変えるには再承認が要る）、`gather_scatter.rs`（MT-13 は #4517）。
+
+既存 MSL（`layer_norm.metal`・`norm_backward.metal`）は変えていない（条件 6）。新設シェーダーはない（条件 5 に該当なし）。引数宣言は `tests/layer_norm_device_source_evidence.rs` で固定した。
+
+### 16.2 §4.3 の条件
+
+- **L1**: forward の `resources` は x・w・b（ダミーを含む）・out の 4 本。backward の dx 起動は x・w・dy（g の元バッファ、または転置後の作業バッファ）・dx・mean・rstd、dwdb 起動は x・dy・mean・rstd・dw・db の各バッファ。**mean／rstd は 2 起動にまたがるので両方に入れた**（MT-9 の条件）。作業バッファ（転置）は im2col の `resources`（入力と出力）に入る
+- **L2**: バッファ結線の `unsafe` は `set_buffer_arg_at` の 1 か所へ集約した。その SAFETY に「`dispatch_sync` 完了まで、または `ctx.encode` の `resources` による retain」（L1）と O1・O2・O3'・O6 を引用した。`encode_layer_norm_dispatch`・`encode_layer_norm_bwd_*_dispatch` からはバッファ結線の SAFETY ブロックが消え（MT-3 呼び出しへ置換）、残る `setBytes` の SAFETY は文言の接頭辞（「FFI 境界 2/2」→「FFI 境界（`setBytes_length_atIndex`）」）だけを直した（内容は据え置き）
+- **L3**: すべての encode へ `token` を渡す
+- **L4**: 出力 dx は呼び出し元へ escape するので `static_metal_memory().alloc_zeroed`。プールのスクラッチ（ダミー・mean／rstd・転置の作業バッファ・未使用の dw／db）は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる
+- **検査の位置**: 計画（`layer_norm_device_model`）は device／ハンドル型の後・最初の確保より前に、rank・eps・重みの shape・要素数 overflow・layout・g の論理形・`weight.is_some() == dw_offset.is_some()`・grad の範囲（`checked_add`・範囲外・dw と db の重なり）・Metal 上限（`rows`／`hidden`／`numel <= i32::MAX`・`hidden <= 2^24`。超過は書き込み前に `Unsupported`）・view の範囲（`offset + numel <= 論理長`）を検査する。MT-3 の検査は、forward は `encode_layer_norm_resident_tracked` の中で最初の encode より前に行い、backward は `MetalNormBackward::precheck_layer_norm_backward_resident`（2 起動ぶんの検査だけを実行する入口）を `ops.rs` が **Transposed の転置 encode より前**に呼ぶ（転置も encode のため。検査後に転置 → dx → dwdb の順に積む）。順序とエラー型は CPU 部品に揃えた（device 検査だけは buffer 長を得るため先頭で行う）
+
+### 16.3 MT-3 の不変条件 O1〜O7 の実装箇所
+
+| 条件 | 実装 |
+|---|---|
+| O1 | `buffer_arg_model::check_buffer_args` の `checked_mul`（`buf_len*4`・`offset*elem_size`・`(offset+numel)*elem_size`）と `checked_add`。単体テスト `rejects_overflow_in_every_multiplication` |
+| O2 | 同関数の `end <= buf_len_f32 * 4`。基準は `MetalBuffer::len()` の論理長（`MTLBuffer.length` は使わない）。`numel == 0` でも `offset` 自体が範囲内であることを要求 |
+| O3' | `elem_size` は 4 か 8 のみ（他は `BadElemSize`）。byte offset は `offset_elems * elem_size` なので要素サイズの倍数。mean／rstd は `elem_size = 8` |
+| O4 | 既存カーネルは view 終端を受け取らないので、ホストの O2 検査が唯一の防御。`layer_norm_device_model`・MT-3 の両方で検査し、実機テストの拒否系で grad 不変を確かめる |
+| O5 | LayerNorm の引数はすべて `device`。`constant` には使わない（`check_buffer_args` の doc に明記） |
+| O6 | 同一 `MTLBuffer`（`buf_id` はポインタ同一性）上で、書き込み範囲が他の範囲と重なれば `Overlap`。byte 範囲で判定（要素サイズ混在も可）。dγ・dβ が同じ `grad` にある場合を含む |
+| O7 | すべて `Result`。`debug_assert` に依存しない。`CheckedBufferArg` は `check_buffer_args` でしか構築できず、`set_buffer_arg_at` は検査済み型だけを受ける（`tests/layer_norm_device_source_evidence.rs` が構築箇所 1 か所を固定） |
+
+### 16.4 設計上の判断（確認事項を含む）
+
+- **dwdb カーネルは dw・db を無条件に両方書く**（`norm_backward.metal` の dwdb）。`weight` なし・`bias` なし（`dw_offset`／`db_offset` が `None`）の側は `hidden` 要素の scratch へ向け、`grad` には絶対に結線しない。両方 `None` なら dwdb を起動しない
+- **`rows == 0`（`hidden > 0`）**: dx は積まず、dwdb だけを `rows = 0` で起動する（ループ 0 回で各列が `+0.0` を書く。CPU・CUDA 部品の「0 行の勾配は +0.0 で上書き」と同じ）。読まれない x／dy／mean／rstd は 1 要素のダミーを `numel = 0` として結線する。**実機で未確認**（#4520）
+- **Transposed の g は offset 0・バッファ全体のときだけ受ける**（`encode_im2col_resident_tracked` が `input.len() == in_numel` を要求するため）。それ以外は書き込み前に `InvalidArgument`。チェーンの `g_view`（offset 0・全体 shape）は常にこれを満たす。この制限は計画のテストで固定した
+- **ダミー・scratch の確保は待たない**: `alloc_zeroed_pooled` の再利用時ゼロクリアはホスト書き込みのみで `synchronize` を呼ばない（`pool.rs::alloc_inner` の #1099 の注記。フリーリスト上のバッファは GPU 未参照が構造的に保証される）。よって forward の w／b ダミー・backward の w／`rows == 0` ダミー・scratch は部品の「待たない」契約を破らない
+- **Metal 上限の扱い**: Tape 経路は `hidden > 2^24` 等をホストへフォールバックするが、常駐経路にフォールバックはないので `Unsupported` を書き込み前に返す
+- **転置の写像**: `layer_norm_device_model::transpose_via_im2col_model`（im2col の逐語モデル）が CPU 部品の転置ループと bit 一致することを、非正方・rows 1・hidden 1・hidden > 32 と NaN／inf の構成で単体テストした。im2col は演算を含まない純コピーなので bit は保存される
+
+### 16.5 申し送り・検証状況
+
+- **所有者・security-auditor への確認事項**: (1) MT-4 の LayerNorm への流用（Transposed の g の転置。16.1）が §12 の範囲内か。(2) `rows == 0` の dwdb 起動（16.4）。範囲外と判断された場合は、書き込み前に型付きで拒否する形（PR #4548 の前例）へ変える
+- bit 一致の静的な根拠: forward・dx・dγ・dβ とも Tape 経路（`MetalBackendOps::layer_norm`／`layer_norm_backward`）と**同じカーネル・同じスカラー・同じ入力値**で動く。違いはバッファの offset 結線とダミーの由来だけで、ダミーはどちらもゼロ確保。行ごとの処理は threadgroup 内で完結するので `grid_size` の差は値に影響しない。Transposed の dy は純コピーで値が同じ。**実機で bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- 検証済み: Linux の単体テスト（`buffer_arg_model`・`layer_norm_device_model`）・証跡テスト・clippy（`--workspace --all-targets --all-features -D warnings`）、`aarch64-apple-darwin` へのクロス型検査（`scripts/check-cross.sh metal-tests`・`cargo clippy -p fandhe-ai --lib --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/layer_norm_device_real_device.rs`・facade の `train_step_chain_layer_norm_tests_4387::metal`）、bit 一致の実測（#4520 で実施）
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全範囲の検査（計画と MT-3）が最初の確保・encode より前か、(b) `resources` の漏れ（特に mean／rstd と転置の作業バッファ）、(c) SAFETY 文言と MT-3・MT-8〜MT-10 の引用、(d) `CheckedBufferArg` の構築が `check_buffer_args` に限られること、(e) dwdb の未使用出力が `grad` に結線されないこと、(f) `unsafe` の数が純増 0 以下であること（186 → 184）、(g) MT-4 流用の可否
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
+
+## 17. #4518（MultiheadAttention forward）の実装結果
+
+対象は `MetalBackendOps::multihead_attention_forward_device_tracked`（親 #4488）。使った行は **MT-11（softmax の流用）・MT-16（GEMM の byte offset・strided 経路の流用）・MT-18（head 分割は strided GEMM で表し、結合だけ新設シェーダー）**と、MT-1・MT-2 による結線だけ。MT-3 は使わない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）・§15（#4515）・§16（#4516）の次を使った。#4517・#4519・#4522 が並行で §17 を取った場合は、マージ順で振り直す。
+
+### 17.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-11 | `softmax.rs` に encode-only の `MetalSoftmax::encode_softmax_resident_tracked` を追加。検証（`validate_row_kernel_launch`）・経路選択・persistent grid の式は `run_row_kernel_f32` と同一で、共有のため `select_pipeline_and_grid` へ切り出した（ホスト経路の挙動は不変）。起動は既存の `encode_softmax_dispatch` をコードを変えずに呼び、`ctx.encode` の `resources`（x・out）で retain する（L1）。`encode_softmax_dispatch` の SAFETY 文言へ「`dispatch_sync` 完了まで、または `resources` による retain」と MT-11 を追記（L2） | `softmax.rs` 2 → 2（0） |
+| MT-16 | `ops.rs::multihead_attention_forward_device_impl` が既存の `encode_strided_bias_act_prepared_with_c_offset` を呼ぶ。射影 4 本は NN の GEMM（bias は epilogue の `v += bias[col]`）、`(b, h)` ごとの QKᵀ・AV は strided view の直読み。`gemm.rs` の既存関数は変えていない。分岐判定の読み取り専用ヘルパー `MetalGemm::auto_route_is_split_k`（`dispatch_auto` と同じ 3 段ゲート＋ `select_route_for_verified_device`）だけを追加した | `gemm.rs` 20 → 20（0） |
+| MT-18 | head 分割はコピーしない。QKᵀ は A = q_scaled の view（offset `b*L*E + h*Dh`・`ld = E`）、B = k の同じ view を `transposed = true` で読む `[Dh, L]`。AV は B = v の view。head **結合**は GEMM の C に leading dimension が無く strided GEMM では表せないため、新設シェーダー `mha_permute_0213_f32`（区分 (i)） | 0 |
+| (i) | 新設 `shaders/mha.metal`（`mha_scale_f32`・`mha_permute_0213_f32`）と `mha.rs`（`MetalMha`）。結線は `set_buffer_arg`（MT-1）と `set_u32_args`（MT-2）だけ。scale は f32 のビット列を `uint` で渡す | 0 |
+| 新規 | `mha_device_model.rs`（`objc2` 非依存の純関数。検査・offset・layout の写像・ホスト参照模型） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（コメント行を除く。`cat src/*.rs | grep -v '^\s*//' | grep -c 'unsafe {\|unsafe fn\|unsafe impl\|unsafe extern'`）は **184 → 184**（純増 0。`git diff -U0 -- crates/backend-metal/src/` で `unsafe {` を含む追加・削除行は 0）。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。新設シェーダーの引数宣言は `tests/mha_forward_device_source_evidence.rs` で固定した。
+
+### 17.2 §4.3 の条件と新設シェーダーの条件
+
+- **L1**: 射影・QKᵀ・AV の GEMM は既存契約どおり a・b・bias（ゼロ bias を含む）・c の 4 本を `resources` へ渡す（view の元バッファを含む）。scale は x・out、permute は src・dst、softmax は x・out
+- **L2**: softmax の SAFETY 文言を更新（MT-11 を引用）。GEMM の `encode_dispatch_bias_act` は #4513・#4515 以前から `ctx.encode` の `resources` を前提としており変更なし
+- **L3**: すべての encode へ `token` を渡す（`encode` と同一ロック区間で登録）
+- **L4**: scratch（qp・kp・vp・qs・scores・weights・attn・merged）は `alloc_uninit_pooled`。**すべて書いてから読む**（射影・scale・QKᵀ・softmax・AV・permute のいずれも対象の全要素を書く）。返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる。出力は `static_metal_memory()`。実機での確認は未了
+- **検査の位置**: device・ハンドル型・形状・head 数・bias の all-or-none・要素数の積・u32／i32 の上限・view の範囲は純関数 `plan_mha_forward_device` が最初の確保・encode より前に済ませる。Tape の射影 GEMM が split-K へ振り向ける形状と空形状は、確保・書き込みより前に `Unsupported`（確保版へ任せる）
+- **新設シェーダー（条件 5＝§11.1 の (a)〜(d)）**: (a) 1 スレッドが出力 1 要素だけを書く (b) 添字は `ulong`・`gid >= numel` の早期 return (c) バリア・simdgroup 演算なし（スレッド単位の早期 return でよい）(d) ホストは `numel >= 1` のときだけ起動し grid は 1 以上
+
+### 17.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路は `project`（`matmul` → `add`）→ `split_heads` → `sdpa_compose`（q へ `mul`〈スカラー Leaf〉→ `gemm_batched`〈`k` を転置〉→ `softmax` → `gemm_batched`）→ head 結合（permute → contiguous）→ `project`。
+
+1. `gemm_tiled_bias_act` は転置フラグと `lda`／`ldb` で添字を変えるだけで、k の累積は TILE 順の `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランドとも 0 で `acc` は +0 から始まるので結果に効かない。NT の strided 読みは、Tape の `normalize_batched_operand`（ホストでの contiguous 化）後の NN と各出力要素で同じ積和列になる。Tape の `gemm_batched` は実際にこの同じ `encode_strided_bias_act_prepared_with_c_offset` を `(b, h)` ごとに NN で呼ぶので、scores・AV は**同じカーネル・同じ view の値**
+2. 射影の bias は epilogue の `v += bias[col]`。Tape の `add` と同じ単一の f32 加算（`gemm.metal` 冒頭の数値契約）
+3. scale は Tape の `ew_mul_f32` と同じ単一の f32 乗算（q 射影の後・head 分割の前。要素ごとの演算なので分割と可換）
+4. softmax は Tape と同じ行カーネル・同じ経路選択・同じ grid 式
+5. head 結合は純コピー（演算なし）
+
+split-K の保護: 射影 `(B*L, E, E)` に加え、head GEMM の QKᵀ `(L, L, Dh)`・AV `(L, Dh, L)` にも `auto_route_is_split_k` を適用し、`true` なら書き込み前に `Unsupported` とする。Tape の `gemm_batched` が head GEMM を `dispatch_auto` へ通さず strided カーネルで積む点は静的に確認しているが、`dispatch_auto` が split-K へ振り向ける形状を黙って別カーネルで計算しないよう、保守側（拒否）に倒した（対応案 (a)）。
+
+単体テスト（`mha_device_model::tests::strided_dispatch_matches_tape_composition_bitwise`）は、offset・layout の写像を TILE 順 `mul_add` のホスト模型で Tape の合成（contiguous な head 分割・転置の contiguous 化・permute）と突き合わせる（H ∈ {1, 2, 3, 4}・L > 32・-0・inf・NaN）。**これは写像の検証で、GPU の挙動の検証ではない**。
+
+### 17.4 確認事項（承認済みとは書かない）
+
+- **(1) 射影の GEMM は Tape の `dispatch_auto`（simdgroup／steel／split-K）ではなく strided の classic カーネル**で積む。#4513（Conv2d）・`linear_forward_device` と同じ前提（`gemm.metal` の数値契約）を MHA の射影へ広げたもの。split-K だけは構造上 bit 一致しないので `auto_route_is_split_k` で書き込み前に拒否する（`Unsupported`）。simdgroup／steel 経路との bit 一致は実機の実測（#4520）で確かめる
+- **(2) `MetalGemm::auto_route_is_split_k`** は `gemm.rs` への読み取り専用の追加（`dispatch_auto_resident` と同じ判定式の複製）。条件 7 のとおり `gemm.rs` を読む監査の対象にする
+- **(3) MT-18 の分担**: head 分割は strided GEMM で表した（(ii)）。結合は新設シェーダー（(i)）。#4519 で backward を足す際、`mha_permute_0213_f32` を逆写像（`[B, L, H, Dh]` → `[B, H, L, Dh]`。同じカーネルで d1・d2 を入れ替えて呼べる）に流用できる
+- **(4) 性能**: `(b, h)` ごとに `2·B·H` 回の GEMM を encode する（正しさを優先した構成）。batched 化・中間値の保存・Graph capture・`_into` 版は対象外
+
+### 17.5 学習チェーンの現状
+
+Metal では MHA の forward が `Ok`、backward が既定の `Unsupported`（#4519）になる。MHA の後ろに勾配を書く層がある列（例: MHA → Flatten → Linear）では、`mha_train.rs` の規則で「書き込み後の `Unsupported` → `KernelLaunchFailed`」と poison に変わる（CUDA の #4545 後と同じ状態）。facade の `fit_on` は `DeviceFitCaps` で Metal の MHA を拒否したまま（#4521）なので、公開経路からは到達しない。
+
+### 17.6 申し送り・検証状況
+
+- 検証済み: Linux の単体テスト（`mha_device_model`）・証跡テスト（`mha_forward_device_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/mha_forward_device_real_device.rs`）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch）(c) SAFETY 文言と MT-11・MT-16 の引用 (d) `gemm.rs` を読んだうえで、MT-16 の流用と `auto_route_is_split_k` の妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 17.4 の確認事項 (1)・(2)
+- 適格性の扱い（所有者判断の事項）: 本実装は 8 の倍数・offset の整列を要しない（classic カーネルは任意の m・n・k・ld・offset を受ける）。split-K 形状だけが `Unsupported` で、この拒否をチェーンの上流（`DeviceFitCaps` の形状条件）で扱うかは #4521 の判断
+
+## 18. #4519（MultiheadAttention backward）の実装結果
+
+対象は `MetalBackendOps::multihead_attention_backward_device_tracked`（親 #4488）。使った行は **MT-12（softmax VJP の新設シェーダー・区分 (i)・`unsafe` なし・スカラーは u32 のみ）・MT-16（GEMM の byte offset・strided 経路の流用）・MT-17（bias 勾配縮約）・MT-18（head 分割・結合）**と、MT-1・MT-2 による結線だけ。MT-3 は使わない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §17（#4518）の次を使った。§14（#4514。PR #4548 が追記）や #4517・#4522 が並行で §18 を取った場合は、マージ順で振り直す。
+
+### 18.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-12 | 新設 `shaders/mha_backward.metal::mha_softmax_vjp_f32`（1 スレッド = 1 行。`+0` から index 昇順の f64 逐次和・`term = g*y` は f32 の積と同じ丸め・最後に 1 回だけ narrow。`log_softmax_backward.metal` の `lsb_f64_*` を接頭辞だけ替えて逐語複製〈証跡テストで一致を固定〉）。ホスト起動は新設 `mha_backward.rs::MetalMhaBackward`（結線は MT-1・MT-2 のみ） | 0 |
+| (i) | 新設 `mha_add_f32`（`dx` の合流。単一の f32 加算。forward の `mha_scale_f32` と同じ扱い） | 0 |
+| MT-16 | `ops.rs::multihead_attention_backward_device_impl` が既存の `encode_strided_bias_act_prepared_with_c_offset` を NN／NT／TN の strided view で呼ぶ（`gemm.rs` の既存関数は変えていない） | 0 |
+| MT-16・MT-17 | 既存の encode-only 入口 `encode_weight_and_bias_grad_with_offsets` を流用し、dW と db を 1 回の encode で grads の 2 つの offset へ書く | 0 |
+| MT-18 | head 結合の逆はコピーせず `d_merged` の strided view を直読み。head 分割の逆は forward で新設した `mha_permute_0213_f32`、scale の逆は `mha_scale_f32` を流用 | 0 |
+| 新規・整理 | `mha_device_model.rs` に `plan_mha_backward_device`・GEMM 呼び出し・ホスト模型を追加。`ops.rs` は forward の段を `MhaEncoder` へ切り出して共有（encode の順序・引数は不変） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0。`git diff -U0 -- crates/backend-metal/src/` で `unsafe {` を含む追加・削除行は 0）。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。
+
+### 18.2 §4.3 の条件と新設シェーダーの条件
+
+- **L1**: すべての encode は入出力バッファ（view の元バッファ・scratch・grads・ゼロ bias を含む）を `resources` へ渡す。**L3**: 全 encode へ `token` を渡す。**L4**: scratch は `alloc_uninit_pooled` で、全要素を書いてから読む。出力 `dx` は `static_metal_memory()`。実機での確認は未了
+- **検査の位置**: device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・u32／i32 の上限・view の範囲は純関数（`plan_mha_forward_device`・`plan_mha_backward_device`）が最初の確保・encode より前に済ませる。`Err` のとき grads と出力は変わらない
+- **新設シェーダー（条件 5＝§11.1 の (a)〜(d)）**: (a) 1 スレッドが自分の行（softmax VJP）または 1 要素（add）だけを書く (b) 添字は `ulong`・`gid >= rows`／`gid >= numel` の早期 return (c) バリア・simdgroup 演算なし (d) ホストは `rows >= 1 && len >= 1`／`numel >= 1` のときだけ起動し grid は 1 以上。`tests/mha_backward_device_source_evidence.rs` で固定した
+
+### 18.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路は out 射影の VJP（`dA = g·Bᵀ`・`dB = Aᵀ·g`。NT／TN の classic strided カーネル）→ rank 4 の `gemm_batched`（`(b, h)` ごとに同じ strided カーネルの NN。split-K へ分岐しない）→ softmax VJP（ホスト f64 実装）→ scale の `mul` → 射影の VJP → x の 3 本の寄与を v → k → q の順に `add`。
+
+1. dW・dX・head GEMM は同じ classic カーネルで、転置フラグと `ld`・offset で添字を変えるだけ。各出力要素の積和は同じ k 順の `fma`
+2. `d_k` は Tape が `d_k_t = qsᵀ·d_scores` を積んでから転置するのに対し、本実装は `d_scoresᵀ·qs` を `[L, Dh]` で直接積む。`fma(a, b, acc)` は a と b の入れ替えで bit 不変なので各要素は同一（単体テスト `backward_dispatch_matches_tape_composition_bitwise` のホスト模型で検証）
+3. softmax VJP は MSL の soft-f64 とホスト実装が同じ式・同じ順序（模型 `softmax_vjp_model` とホスト `softmax_vjp_rows` の bit 一致を L ∈ {1, 2, 31, 32, 33, 257}・±0・サブノーマル・inf・NaN〈クラス一致〉・`3e38` 級・相殺する行で検証）
+4. bias 勾配は `gemm_bias_grad_reduce_f32`（ホスト f64 逐次和と bit 一致する既存契約。`.claude/rules/coding-rust.md`）
+5. scale・合流の加算は単一の f32 演算
+
+split-K の保護: 再計算する forward の段は forward と同じ判定（射影・QKᵀ・AV の `auto_route_is_split_k`）で拒否する。backward 固有の GEMM は Tape 側が split-K を通らない（`gemm_strided_nt_tn`・`gemm_batched` はどちらも classic の strided カーネルだけを呼ぶ）ことを `ops.rs` で確認した。**これは写像の検証で、GPU の挙動の検証ではない**。
+
+### 18.4 確認事項（承認済みとは書かない）
+
+- **(1) MT-17 の流用**: MT-17 の行は Conv2d 向けの記述。MHA の bias 勾配に使うのは流用先の追加（§16 で MT-4 を LayerNorm へ流用したのと同じ扱い）。既存の encode-only 入口のままで、生存前提は変わらない
+- **(2) `mha_add_f32`**: 表の行にない補助の新設シェーダー。`unsafe` は増えず、MT-1・MT-2 の結線だけを使う（forward の `mha_scale_f32` と同じ扱い）。代わりに既存の `encode_binary_dispatch` を `ctx.encode` の下で流用すると記録外のブロックの生存前提を変えることになるため採らなかった
+- **(3) 性能**: `(b, h)` ごとの GEMM を encode し、softmax VJP は 1 行 1 スレッドの soft-f64（正しさ優先の構成）。batched 化・中間値の保存・`_into`・Graph capture は対象外
+
+### 18.5 申し送り・検証状況
+
+- 検証済み: Linux の単体テスト（`mha_device_model`）・証跡テスト（`mha_backward_device_source_evidence`・`mha_forward_device_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/mha_backward_device_real_device.rs`）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch・grads）(c) SAFETY 文言と MT-12・MT-16〜MT-18 の引用 (d) `gemm.rs` を読んだうえで、MT-16・MT-17 の流用と NT／TN／batched が split-K を通らないことの妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 18.4 の確認事項 (1)・(2)
+- Metal の `fit_on` の E1 解除・`DeviceFitCaps`（#4521）、Mac mini 実機での記録（#4520）は本 issue の対象外
+
+
+## 19. #4522（Sigmoid・Tanh・GELU の活性化部品）の実装結果
+
+対象は `MetalBackendOps::activation_forward_device_tracked`・`activation_backward_device_tracked`（親 #4488）。使った行は **MT-15（新設シェーダー・区分 (i)・`unsafe` なし・スカラーは u32 のみ・view 起点は offset 引数）**と、MT-1・MT-2 による結線だけ。MT-3 は使わない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §18（#4519）の次を使った。§14（#4514。PR #4548 が追記）や #4517 が並行で §19 を取った場合は、マージ順で振り直す。
+
+### 19.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-15（backward） | 新設 `shaders/activation_chain_backward.metal`（`chain_{sigmoid,tanh,gelu}_bwd_f32`。`#pragma clang fp contract(off)`・`factor` を f32 で確定してから 1 回だけ `g` を掛ける）。ホスト起動は新設 `activation_chain.rs::MetalActivationChain`（結線は MT-1・MT-2 のみ） | 0 |
+| MT-15（forward） | 実行時生成の MSL（`activation_device_model::forward_kernel_source`）。GELU は `scalar_op_source` の prelude・式と同じ文字列、Tanh は Tape と同じ `metal::precise::tanh`、Sigmoid は Tape の符号分岐形を `metal::precise::exp` で書く。pragma なし・`pipeline::compile_source`（`compile_options()`）でコンパイル | 0 |
+| 検査 | 新設 `activation_device_model.rs`（種別写像・forward/backward の計画・添字の逐語モデル）。backward の形状契約は `relu_mask_model::plan_relu_mask` を流用 | 0 |
+| 結線 | `ops.rs` に `activation_{forward,backward}_device_impl` と `BackendOps` のオーバーライド 2 本、`context_cache::cached_activation_chain`、`scalar_op_source::{unary_expr,unary_prelude}` を `pub(crate)` 化（挙動・生成ソースは不変） | 0 |
+
+`crates/backend-metal/src` 全体の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§17.1 と同じコマンド）は **184 → 184**（純増 0。`git diff -U0 -- crates/backend-metal/src/` で `unsafe` を含む追加・削除行はコメントのみ）。既存 MSL カーネル（`elementwise.metal` ほか）と `scalar_op_source` の生成結果は変えていない（条件 6）。`_into_tracked` の 2 本は既定の `Unsupported` のまま（チェーンの `produce_part` が確保版へ落ちる）。
+
+### 19.2 §4.3 の条件と新設シェーダーの条件
+
+- **L1**: encode は入出力バッファ（view の元バッファ・出力）を `resources` へ渡す。**L3**: `token` を渡す（kernel 側の失敗 status は無い）。出力は `static_metal_memory()` の新規確保で、入力との別名（O6）は生じない
+- **検査の位置**: 種別（`Unsupported` はデバイス取得より前）・device・形状・offset・要素数・u32 範囲・view 終端は純関数が最初の確保・encode より前に済ませる。`None`・`Relu`・未知の variant は黙って落とさず `Unsupported`
+- **新設シェーダー（条件 5＝§11.1 の (a)〜(d)）**: (a) 1 スレッドが出力 1 要素だけを書く (b) 添字は `ulong`・`gid >= numel` の早期 return・`g_off + gi < g_end`／`v_off + idx < v_end` の検査 (c) バリア・simd 演算・threadgroup memory なし (d) ホストは `numel >= 1` のときだけ起動し grid は 1 以上。`tests/activation_chain_source_evidence.rs` で固定した
+
+### 19.3 Tape 参照との bit 一致の見込み（**未検証**）
+
+| 部品 | Tape が計算する場所と式 | 見込み |
+|---|---|---|
+| Sigmoid forward | ホスト `eval::sigmoid_scalar`（`f32::exp`） | 部品は `metal::precise::exp`。ホスト libm と最終桁がずれうるため**不一致の可能性が高い** |
+| Tanh forward | Metal `ew_tanh_f32`（`metal::precise::tanh`） | 同じ式・同じ `compile_options()` で一致の見込み |
+| GELU forward | Metal `scalar_unary_gelu`（`scalar_op_source` の式） | 同じ文字列から生成するため一致の見込み |
+| Sigmoid／Tanh backward | ホストの係数（`v*(1-v)`／`1-v*v`）に上流勾配を掛ける | `contract(off)` で同じ丸め。同じ `v` が来れば一致の見込み（Sigmoid は forward の差を引き継ぐ） |
+| GELU backward | ホスト `gelu_erf_grad`（f64 の A-S erf と f64 `exp`） | MSL に `double` が無く f32 計算のため**構造上 bit 一致しない見込み** |
+
+判定は `Cmp::BitExact`（NaN のみクラス一致）を既定にし、**予測で REQ-2 統一複合判定へ切り替えていない**。不一致が実測で出た構成だけ、記録した後に切り替える（判定式・定数は不変）。
+
+### 19.4 検証と申し送り
+
+- 検証済み: Linux の単体テスト（`activation_device_model`。生成ソースの内容・GELU の式の共有・backward の erf 複製の一致を含む）・証跡テスト（`activation_chain_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal -p fandhe-ai --all-targets --target aarch64-apple-darwin`）
+- **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/activation_device_real_device.rs`・facade の `mod metal`〈#4371／#4372／#4373 のテストを `Unsupported` 期待から Tape 比較へ反転〉）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
+- **E1 は開けていない**: `DeviceFitCaps::resident_activations`（Metal）は `false` のまま。実機テストの結果を記録した後（受入基準 4）に #4520／#4521 で `true` にする
+- **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ (c) 新設 MSL が (a)〜(d) を満たすか (d) `unsafe` の純増が 0 か (e) 生成ソースが `compile_options()` を迂回していないか
+
+## 20. #4517（Embedding forward・backward）の不正 id の扱い: 所有者への承認依頼
+
+この節はコード変更を伴わない。`unsafe` の増減はない。**不正 id の扱いは未承認**で、§12 条件 4 に従い #4517 の実装を停止した。#4517 の受入基準（実装・bit 一致）は未達で、所有者の判断待ちのまま open に残す。承認の有無を事実以上に書かない。作成時は §17 だったが、兄弟 issue の節と衝突したため §20 へ振り直した。
+
+### 20.1 調査で確定した事実（基準 `origin/main` 9c9215a2e）
+
+| 事実 | 出典 |
+|------|------|
+| ids は f32 に符号化した `[m]` の `DeviceBuffer` で届く。ホストでの検証は `upload_embedding_ids_checked`（範囲・2^24 上限）だけ | `crates/autodiff/src/optim/device_store/train_chain.rs:3341` |
+| フックの CPU 契約: 各 id が有限・整数・`0 <= id < V` であることを書き込み前に確かめ、違反は `InvalidArgument`。`Err` のとき出力も `grad` も作らない・書かない | `crates/tensor-core/src/backend_ops.rs:5039`・`:5052`・`:5127` |
+| 既存 `gather_f32` は出力と同じ形 `[m, D]` の int index（`MetalIndexBuffer`）と `shapes` バッファを要る。`run_gather_f32` は host の `&[i32]` から step ごとに index を作る。f32 の `[m]` の ids はそのまま渡せない | `crates/backend-metal/src/gather_scatter.rs:131`・`:315` |
+| Metal でホストから読む経路は `synchronize()` を挟む。同期なしで読むには `unsafe fn as_host_slice`（前提は「同期済み」）を新しい呼び出し元から使う必要があり、記録にない `unsafe` の新設になる。同期を挟むと、積んである forward・backward の GPU 作業をすべて待ち、§6 が退けた「同期回数の増加」に当たる | `crates/backend-metal/src/buffer.rs:310` |
+| Tape 経路（参照）の forward は `gather_with_fallback` → `gather_f32`（行のコピー。値は bit そのまま）。backward はゼロ `[V, D]` への `scatter_with_fallback(Add)` → `padding_idx` 行を `0.0` で上書き。`scatter_add_f32` は出力定常方式で、`acc = widen(input[pos])`（ここでは +0）から `j` の昇順に、index が一致した `src` を soft-f64 で加算し、最後に 1 回だけ narrow する。したがって §9 の残リスク（加算順）は**静的には CPU の f64 逐次和と一致する**（実機は未検証） | `crates/autodiff/src/grad.rs` の `with_row_zeroed`・`crates/backend-metal/src/shaders/gather_scatter.metal` の `scatter_add_f32` |
+| チェーンは forward を `produce_part` で呼び、`_into` が書き込み前に `Unsupported` を返すと確保版へフォールバックする。Metal は `_into` を実装しない前例に合わせられる | `train_chain.rs` の `produce_part` |
+| CE の前例: Metal は `_tracked` で `Ok` を返し、不正ラベルはカーネルが `status` に書いて、同期の完了時に `token` へ `InvalidArgument` を登録する（出力は NaN）。この非対称は CE のフック doc に Metal 固有として明記されている | `backend_ops.rs`（CE のフック doc）・`crates/backend-metal/src/cross_entropy.rs` |
+| `token` が立つとチェーンは store を poison し `StorePoisoned` を返す（CPU は書き込み前の `InvalidArgument` で poison しない） | `train_chain.rs` |
+| MT-3（`set_buffer_arg_at`）は `origin/main` に導入済み（`encoder_args.rs`。LayerNorm が使用） | `crates/backend-metal/src/encoder_args.rs` |
+
+**判断**: CPU 契約と差が出ない案は「ホストで検査できる経路への限定」だけだが、Metal では同期の増加か、記録にない `unsafe` の新設なしには成り立たない。残る案（status 付き新カーネル・ゼロ行の許容）は CPU 契約と差がある。よって条件 4 に従い所有者へ戻す。
+
+### 20.2 承認を求める案
+
+| 案 | 内容 | `unsafe` | 同期・転送 | CPU 契約との差 |
+|----|------|----------|-----------|----------------|
+| **(A) 推奨** | status 付きの新設シェーダー 2 本（`shaders/embedding_resident.metal`。別ファイル）。forward は 1 スレッド 1 出力要素で id を復号（有限・整数・`0 <= id < V`）し、不正なら NaN を書き `status = 1`。backward は 1 スレッド 1 `grad` 要素で、`padding_idx` 行は +0、それ以外は `acc = widen(+0)` から `i` の昇順に `id_i == v` の `g` を soft-f64 で加算して最後に 1 回 narrow し上書きする（不正 id はどの行にも一致せず範囲外アクセスしない。加えて `status = 1`）。view 起点は u32 の offset・end 引数（§5 の案 1。MT-3 不要）。結線は MT-1・MT-2 と `encode_with_status` のみ | 0 | 同期 0・H2D 0・D2H 0 | あり（下記） |
+| (B) | `gather_f32` の流用＋ids のホスト復号 | 0 | 同期が増える・index の H2D が step ごとに発生 | なし（ただし不採用） |
+| (C) | 出所の印＋`as_host_slice` を同期なしで新たに呼ぶ | 新設（記録外） | 0 | なし。`DeviceBufferView` への印で tensor-core の契約変更も要る。別承認・不採用を推奨 |
+| (D) | 不正 id をゼロ行として許容 | 0 | 0 | 最大（CPU は `Err`）。不採用 |
+
+(A) の CPU 契約との差（所有者に受け入れを求める点）:
+
+- フックは `Ok` を返し、不正 id は同期の完了時に `token` から `InvalidArgument` として遅れて伝わる。出力は NaN、`grad` は書かれた後になり、チェーンは poison して `StorePoisoned` を返す。CE（#4365）の Metal の扱いと同じで、フック doc に Metal 固有として明記する
+- 通常の経路（`upload_embedding_ids`）では不正 id は H2D の前に CPU と同じ `InvalidArgument` で止まる。差が出るのは内部フックを直接呼んだときだけ
+- MT-13 は「`gather_f32` の流用（区分 (iii)）＋MT-3」から「新設シェーダー（区分 (iv)）」に変わる。§6 の新設シェーダー一覧に MT-13 は入っていないため、この変更自体も承認対象
+
+### 20.3 案 (A) の実装設計（承認後に #4517 を再開して行う。本節では実装しない）
+
+- 配置: `embedding_resident.rs`（encode 専用 2 関数）・`embedding_device_model.rs`（`plan_*` の純関数とホスト逐語モデル）・`context_cache` への cached 取得・`ops.rs` にトレイトのオーバーライド 2 つ。`_into` は実装せず `Unsupported` のまま（`produce_part` が確保版へフォールバック）。出力は `alloc_zeroed`（escape するため pool は使わない）
+- 検査は最初の確保・encode より前に `plan_*` で行う: device とハンドル型・rank・形状・`padding_idx < V`・`offset + V*D` の `checked_add` と論理長・u32 上限・出力範囲と入力 view の非重複（O6）。空の形状は起動しない
+- §4.3 の L1〜L4: `resources` に ids・weight 元バッファ・出力（backward は ids・g・grad）を渡す。SAFETY 文言の変更は不要（新しい `unsafe` なし）
+- §11.1 の (a)〜(d): 各スレッドは自分の 1 要素だけを書く（重複 id でも競合しない）・添字は `ulong` で view の終端を検査・早期 return は `gid >= numel` のみ（barrier・simd・atomic なし）・`numel == 0` では dispatch しない。既存の `gather_scatter.metal` は変えない（条件 6）
+- bit 一致の静的な根拠: forward は行のコピーで `gather_f32` と同じ。backward は `scatter_add_f32` と初期値・加算順・丸めが同じ（寄与が 1 つでも bit コピーへ近道しない。`+0 + (-0) = +0` を揃えるため）。padding 行の +0 は `with_row_zeroed` と同じ
+- テスト: Linux の単体テスト（ホスト逐語モデルを `gather_model`＋`scatter_model`＋行のゼロ化と突き合わせ。重複 id・padding あり／なし・`Transposed`・非ゼロ offset・`m = 0`・NaN／±0／inf・検査の書き込み前拒否）・証跡テスト・`#[ignore]` の実機テストと facade の `mod metal`（判定は `Cmp::BitExact`。実測前に `BitOrComposite` へ切り替えない）。Metal の `Unsupported` を期待する既存テストは `git grep` で洗い出して反転する。`DeviceFitCaps` の Metal 層フラグは #4521 まで変えない
+- 申し送り: backward は O(V·D·m)。性能改善は対象外
+
+### 20.4 所有者に判断してほしい事項
+
+- (A) を採るか。採る場合は次の 3 点を受け入れるか: (1) 不正 id を `token` 経由で遅れて通知すること（CPU 契約との差）、(2) MT-13 を新設シェーダーに変えること、(3) フック doc を CE と同じ形で改めること
+- (C) を検討する場合、tensor-core の契約変更と `unsafe` の新設を別途承認するか
+- CUDA の N-6（`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）と扱いを揃えるか
+
+### 20.5 検証状況
+
+- 静的な調査だけ。Metal 実機・MSL のコンパイルは**未実施**。security-auditor の再監査は、本節についてはコード変更がないため未実施
+- 承認前のため、#4520（実機記録）・#4521（`fit_on` 解放）は対象外

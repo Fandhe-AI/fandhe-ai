@@ -358,6 +358,41 @@ jobs:
       # 保存は main の push のみ（PR は restore のみ）。本ファイル冒頭コメントの
       # キャッシュ設計「保存タイミング」と同じ方針（Fandhe-AI/actions#165 で追加された入力）
       cache-save: ${{ github.ref == 'refs/heads/main' }}
+      # PR の差分検査（組織の CI 方針 Fandhe-AI/actions#227。共通側 rust-base-ci/README.md
+      # 「差分実行」節）。PR の変更がすべて skip-globs に一致したときだけ、fmt / clippy / test
+      # の cargo の step を省く（ジョブは起動して success になり、required context は必ず
+      # 報告される。deny は skip しない）。判定は共通側の changed-paths が行い、判定できない
+      # とき・PR 以外のイベント（main への push を含む）・symlink の変更・`.github/**` 等の
+      # 組み込みの常時実行パスでは全体実行になる（fail-closed）。
+      # skip-globs は fmt / clippy / test が一切読まないパスだけに限る: ルート直下の *.md
+      # （README・CLAUDE・AGENTS）・LICENSE 本文・docs/ 配下の Markdown・.claude/ 配下
+      # （Claude Code の規約・agent 定義と、.agents/skills・skills の script への symlink）。
+      # crates/ 配下の md（`readme =`・include_str!・doc 属性）と site/（docs-site のテストが
+      # 読む）は含めない。docs/ 配下の .json・.jsonl・.log・.tsv・.sh 等（テスト入力）と
+      # docs/spec（submodule）も含めない（`git grep` で crates/ のテスト・ビルドが docs/ の
+      # Markdown・ルートの Markdown・.claude/ を読まないことを確認済み）。.agents/** と
+      # skills-lock.json は skills 更新 PR の検証を残すため含めない（.claude/skills/<name> の
+      # symlink の指し先の変更は .agents/skills/** のパスとして差分に出るため全体実行になる）。
+      # .claude/ を `**/*.md` でなく `.claude/**` で覆うのは、changed-paths がツリー内の
+      # symlink を、リンクのパスとその配下が skip-globs に覆われるときだけ許すため（覆わないと
+      # 常に symlink-in-tree で全体実行になる。changed-paths/README.md「シンボリックリンク」）。
+      # always-run-globs は Claude Code の hooks・settings（文書でなく挙動を持つ）。
+      # .claude/ に挙動を持つファイル（symlink でない実行物）を足したら always-run-globs に入れる。
+      skip-globs: |
+        *.md
+        LICENSE-APACHE
+        LICENSE-MIT
+        docs/**/*.md
+        .claude/**
+      always-run-globs: |
+        .claude/hooks/**
+        .claude/settings*.json
+      # test ジョブの範囲の絞り込みは observe（判定をログに出すだけで、cargo test は従来どおり
+      # `--workspace --all-features`）。on にしないのは、依存グラフに現れない入力（guardrail の
+      # テストが fixture の Cargo.toml を他 crate のソースへ書き換えてビルドする・self-repair /
+      # bench-harness がリポジトリルートを読む等）を共通側 rust-affected が判定できず
+      # （extra-edges 未提供）、範囲が狭すぎうるため。observe の結果で妥当性を確かめてから再検討する
+      affected-mode: observe
 
   # --------------------------------------------------
   # cargo build（TASK-2.1b・イシュー #50）。

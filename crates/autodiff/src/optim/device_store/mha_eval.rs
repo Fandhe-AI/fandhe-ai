@@ -4,7 +4,7 @@
 //! # 役割と呼び出し文脈
 //! `conv_eval::evaluate_device_chain_layers` が `ResidentChainLayer::MultiheadAttention` を含む層列を
 //! 受け取ったとき、静的検査（[`plan_mha_chain`]）と実行（[`run_mha_chain`]）をここへ委ねる。
-//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU と CUDA〈#4507〉が実装。Metal・ROCm は
+//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU・CUDA〈#4507〉・Metal〈#4518〉が実装。ROCm は
 //! 既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）

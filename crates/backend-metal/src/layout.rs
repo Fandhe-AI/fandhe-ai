@@ -276,10 +276,26 @@ pub fn validate_gemm_bias_write_ranges(
 /// 3. 縮約元の読み取り範囲 `[g_offset, g_offset + required_span)` が `src_len` 以内（overflow 安全）
 /// 4. 出力の書き込み範囲 `[out_offset, out_offset + n)` が `out_len` 以内（overflow 安全）
 /// 5. 出力範囲同士が重ならない（`n == 0` は空範囲として除外）
+/// 6. 縮約元のバッファが出力（`out_buf`）と同一の `MTLBuffer` でない（O6 相当。範囲が交わらなくても拒否する。
+///    同一バッファだと読み取りと書き込みが同じ encode 内で競合し、`f64` 逐次和の bit 一致契約が崩れる）。
+///    `src_is_out[i]` は `calls[i]` の縮約元が出力と同一バッファかどうか（呼び出し側がオブジェクト同一性で判定する）
 pub fn validate_bias_grad_reduce_calls(
     calls: &[(usize, usize, MatrixLayout, usize)],
+    src_is_out: &[bool],
     out_len: usize,
 ) -> Result<(), String> {
+    if src_is_out.len() != calls.len() {
+        return Err(format!(
+            "bias_grad_reduce: src_is_out length {} does not match calls length {}",
+            src_is_out.len(),
+            calls.len()
+        ));
+    }
+    if let Some(i) = src_is_out.iter().position(|&b| b) {
+        return Err(format!(
+            "bias_grad_reduce: source buffer of call {i} is the same buffer as the output"
+        ));
+    }
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(calls.len());
     for &(src_len, g_offset, layout, out_offset) in calls {
         if layout.rows == 0 {
@@ -481,31 +497,53 @@ mod tests {
     fn bias_grad_reduce_calls_accept_disjoint_in_range() {
         // dW（4 行 × 6 列）と db（8 行 × 3 列）が別スクラッチから 1 つの出力へ。
         let calls = [(24, 0, rl(4, 6), 2), (24, 0, rl(8, 3), 8)];
-        assert!(validate_bias_grad_reduce_calls(&calls, 11).is_ok());
+        assert!(validate_bias_grad_reduce_calls(&calls, &[false, false], 11).is_ok());
+    }
+
+    #[test]
+    fn bias_grad_reduce_calls_reject_source_aliasing_output() {
+        // 範囲が交わらなくても、縮約元が出力と同一バッファなら拒否する（O6 相当）。
+        let calls = [(24, 0, rl(4, 6), 2), (24, 0, rl(8, 3), 8)];
+        assert!(validate_bias_grad_reduce_calls(&calls, &[false, true], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&calls, &[true, false], 11).is_err());
+        // 同一バッファの別領域（src_len が大きく出力範囲と交わらない形）でも拒否する。
+        assert!(validate_bias_grad_reduce_calls(&[(40, 0, rl(4, 6), 30)], &[true], 36).is_err());
+        // 長さ不一致は fail-closed。
+        assert!(validate_bias_grad_reduce_calls(&calls, &[false], 11).is_err());
     }
 
     #[test]
     fn bias_grad_reduce_calls_reject_bad_ranges() {
         // 出力の範囲外・overflow・重なり。
-        assert!(validate_bias_grad_reduce_calls(&[(24, 0, rl(4, 6), 6)], 11).is_err());
-        assert!(validate_bias_grad_reduce_calls(&[(24, 0, rl(4, 6), usize::MAX)], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&[(24, 0, rl(4, 6), 6)], &[false], 11).is_err());
         assert!(
-            validate_bias_grad_reduce_calls(&[(24, 0, rl(4, 6), 0), (24, 0, rl(8, 3), 5)], 20)
+            validate_bias_grad_reduce_calls(&[(24, 0, rl(4, 6), usize::MAX)], &[false], 11)
                 .is_err()
         );
+        assert!(
+            validate_bias_grad_reduce_calls(
+                &[(24, 0, rl(4, 6), 0), (24, 0, rl(8, 3), 5)],
+                &[false, false],
+                20
+            )
+            .is_err()
+        );
         // 縮約元の範囲外・overflow。
-        assert!(validate_bias_grad_reduce_calls(&[(23, 0, rl(4, 6), 0)], 11).is_err());
-        assert!(validate_bias_grad_reduce_calls(&[(24, 1, rl(4, 6), 0)], 11).is_err());
-        assert!(validate_bias_grad_reduce_calls(&[(24, usize::MAX, rl(4, 6), 0)], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&[(23, 0, rl(4, 6), 0)], &[false], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&[(24, 1, rl(4, 6), 0)], &[false], 11).is_err());
+        assert!(
+            validate_bias_grad_reduce_calls(&[(24, usize::MAX, rl(4, 6), 0)], &[false], 11)
+                .is_err()
+        );
         // m == 0 と u32 超過。
-        assert!(validate_bias_grad_reduce_calls(&[(0, 0, rl(0, 6), 0)], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&[(0, 0, rl(0, 6), 0)], &[false], 11).is_err());
         let big = MatrixLayout {
             rows: 2,
             cols: 1,
             ld: u32::MAX as usize + 1,
             transposed: false,
         };
-        assert!(validate_bias_grad_reduce_calls(&[(usize::MAX, 0, big, 0)], 11).is_err());
+        assert!(validate_bias_grad_reduce_calls(&[(usize::MAX, 0, big, 0)], &[false], 11).is_err());
     }
 
     #[test]

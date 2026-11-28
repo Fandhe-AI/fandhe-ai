@@ -4557,7 +4557,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。
-    /// CPU と CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）がオーバーライドする。Metal・ROCm は未実装）。
+    /// CPU・CUDA（#4504。ストリームへ積むだけで同期せず、索引は backend 内の scratch で再計算する）・Metal（#4515。コマンドバッファへ積むだけで同期せず、索引は捨て値の scratch へ向ける）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4577,7 +4577,7 @@ pub trait BackendOps {
     /// - 数値は Tape の `Op::MaxPool2d` VJP（`[N·C, H·W]` へ reshape した上での `scatter` Add。
     ///   窓が重なるときは f64 で index 順に加算し最後に 1 回 `f32` へ丸める）と bit 一致することを目標とする。
     /// - `g` の shape が `pool2d_out_shape(input, params)` と一致することを書き込み前に検査する。
-    /// - 既定は [`BackendError::Unsupported`]（CPU と CUDA（#4504）がオーバーライドする。Metal・ROCm は未実装）。
+    /// - 既定は [`BackendError::Unsupported`]（CPU・CUDA（#4504）・Metal（#4515。勝者を再計算して soft-f64 で index 順に加算する gather 型の専用カーネル）がオーバーライドする。ROCm は未実装）。
     fn max_pool2d_backward_device_tracked(
         &self,
         _input: DeviceBufferView<'_>,
@@ -4649,7 +4649,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と CUDA
-    /// （#4507）がオーバーライドする。Metal・ROCm は未実装）。
+    /// （#4507）・Metal（#4518）がオーバーライドする。ROCm は未実装）。
     fn multihead_attention_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4676,8 +4676,8 @@ pub trait BackendOps {
     ///   書き込みより前に行い、`Err` のとき `grads` も出力も 1 要素も変えない（all-or-nothing）。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と Metal（#4519）が
+    /// オーバーライドする。CUDA・ROCm は未実装）。
     fn multihead_attention_backward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4854,6 +4854,8 @@ pub trait BackendOps {
     /// # 既定実装
     /// [`BackendError::Unsupported`]。トークンなしの encode-only 入口は作らない（設計 §5）。
     /// `token` は失敗の共有セル（`relu_backward_mask_device_tracked` と同じ扱い）。
+    /// Metal はこの確保版と [`Self::activation_backward_device_tracked`] をオーバーライドする（イシュー #4522）。
+    /// `_into_tracked` の 2 本は既定のままで、チェーンは確保版へ落ちる。
     fn activation_forward_device_tracked(
         &self,
         _act: Activation,
@@ -4932,8 +4934,9 @@ pub trait BackendOps {
     ///
     /// # 既定実装
     /// [`BackendError::Unsupported`]（ホストや恒等写像へ黙って落とさない。A08）。CPU と CUDA（#4505。
-    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）が実装する。
-    /// Metal・ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    /// 承認済み移設 CU-3〜CU-5。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §18）と
+    /// Metal（#4516。確保版のみ・`_into` は既定のまま。`docs/backend-metal-resident-stage23-unsafe-audit.md` §16）が
+    /// 実装する。ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
     fn layer_norm_forward_device_tracked(
         &self,
         _src: DeviceBufferView<'_>,

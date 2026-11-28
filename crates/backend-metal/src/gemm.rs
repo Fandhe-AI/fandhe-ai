@@ -2758,6 +2758,41 @@ impl MetalGemm {
         Ok(true)
     }
 
+    /// Tape 経路の NN GEMM（`dispatch_auto`）が `(m, n, k)` を split-K 2 パス経路へ振り向けるかを返す
+    /// （イシュー #4518。`dispatch_auto_resident`・`dispatch_auto_with_route_impl` と同じ 3 段ゲート
+    /// 〈`split_k_auto_enabled`・`SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル〉と、8 の倍数へ
+    /// パディングした実効次元での `select_route_for_verified_device` 判定）。
+    ///
+    /// 常駐チェーンの MHA forward は射影の GEMM を単一の連続 K ループの strided カーネル
+    /// （`encode_strided_bias_act_prepared_with_c_offset`）で積む。split-K は部分和の結合順序が異なり
+    /// 構造上 bit 一致しないため、ホストが書き込み前にこの関数で判定し、`true` の形状は
+    /// `Unsupported`（確保版へ任せる）として拒否する（黙って別カーネルで計算しない。A04）。
+    /// 状態を変えず、既存経路の挙動も変えない。
+    pub(crate) fn auto_route_is_split_k(
+        &self,
+        ctx: &MetalContext,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        if !(self.split_k_auto_enabled
+            && SPLIT_K_NUMERIC_CONTRACT_APPROVED
+            && crate::split_k_runtime::split_k_enabled())
+        {
+            return false;
+        }
+        let (m_eff, n_eff, k_eff) = (pad8(m), pad8(n), pad8(k));
+        matches!(
+            tile::select_route_for_verified_device(
+                m_eff,
+                n_eff,
+                k_eff,
+                ctx.verified_tile_table_device()
+            ),
+            tile::GemmRoute::SplitK(_)
+        )
+    }
+
     /// classic 経路のタイル構成とゲート組を決める（イシュー #4160）。fresh（
     /// `dispatch_auto_with_route_impl`）と reuse（`dispatch_auto_resident`）が同じ式を
     /// 共有する。`steel_large_n_enabled` が `false`、または `select_steel_large_n` が `None`
@@ -4533,7 +4568,7 @@ impl MetalGemm {
     /// ソフトウェアエミュレーション）の呼び出しだけ。
     ///
     /// - 検査（最初の encode より前。A03・A04）: `layout::validate_bias_grad_reduce_calls`
-    ///   （m・n・ld の u32 上限・縮約元と出力の範囲・出力同士の非重複）。`n == 0` の縮約は起動しない
+    ///   （m・n・ld の u32 上限・縮約元と出力の範囲・出力同士の非重複・縮約元と `out_buf` が同一バッファでないこと）。`n == 0` の縮約は起動しない
     /// - 生存前提（L1）: 縮約元と `out_buf` の全バッファを `resources` として渡し、GPU 完了
     ///   （`synchronize`）まで `Batch::in_flight` が retain する
     /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
@@ -4550,7 +4585,12 @@ impl MetalGemm {
             .iter()
             .map(|(src, r)| (src.len(), r.g_offset, r.layout, r.out_offset))
             .collect();
-        layout::validate_bias_grad_reduce_calls(&calls, out_buf.len())
+        // 縮約元が `out_buf` と同一の `MTLBuffer` かどうかはオブジェクトのアドレスで判定する（O6 相当）。
+        let src_is_out: Vec<bool> = reduces
+            .iter()
+            .map(|(src, _)| std::ptr::eq(src.raw(), out_buf.raw()))
+            .collect();
+        layout::validate_bias_grad_reduce_calls(&calls, &src_is_out, out_buf.len())
             .map_err(|detail| MetalError::InvalidElementwiseShape { detail })?;
         let live: Vec<&(&MetalBuffer, crate::conv_backward_model::ReduceCall)> =
             reduces.iter().filter(|(_, r)| r.layout.cols > 0).collect();
