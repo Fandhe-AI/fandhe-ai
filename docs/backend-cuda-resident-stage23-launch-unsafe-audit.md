@@ -860,6 +860,18 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 - 検証済み: `cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test -p fandhe-ai-backend-cuda --lib`（GPU 非依存。1334 件成功）。新規テスト: `check_batched_base_alignment` の pipeline 不在、シグネチャの棚卸し、`BasedArg` のコンストラクタ棚卸し、`k_g == 0` の位置と純関数、db なし dW の `Cout`。
 - 未検証: CUDA 実機（RTX 3060・GB10）での bit 一致とカーネル選択の実測（#4509 の範囲）。
 
-### 25.8 security-auditor の再監査
+### 25.8 security-auditor の再監査（承認条件 2）
 
-- 未実施（実装エージェントは監査を代行しない。push 前レビューの security-auditor が `unsafe` 周辺・offset の不変性の表・部分書き込みなし・公開面の不変を見る）。結果は実施後にここへ事実として追記する。
+- 実施日 2026-11-28。対象 head `50a6a29e12e59ebcfebe746594ebf4429890c913`。静的突合のみ（ビルド・テスト・CUDA 実機・NVRTC は未実行）。所有者の承認ではなく、監査の結果である
+- 判定: マージ可（P0・P1 なし）。`unsafe` 数（backend-cuda crate 全体の src と tests、コメント除外）は 206 → 206。`crates/` の差分に `unsafe` を含む行はなく、`unsafe` ブロックの中（引数列・launch config）も変わっていない
+- #4573 の 4 項目はすべて直った
+  - (1) `launch_tiled_f32_resident`・`_nt`・`launch_gemm_dinput_device`・`launch_gemm_dw_device` の offset 引数は `BasedArg` に置き換わった。新しく足したのは `BasedArg::storage`（offset 0 固定）だけで、offset を申告して作れるコンストラクタはない。旧 offset と新しい `base_offset()` は、すべての呼び出し元で同じ値になる。値が変わるのは Nt で staging しない分岐だけで、この分岐は offset が 4 の倍数のときしか通らないため、カーネルの選択は変わらない
+  - (2) `check_batched_base_alignment` は `pipeline_available` を見るようになった。`tiled_f32_kernel_kind` の Pipeline 選択条件と一致する（B 側の整列を別に見る分だけ厳しい）
+  - (3) `k_g == 0` の検査は、形状と `weight numel` の検査の直後に移った。ほかの起動前検査より前に置かれ、エラー型は変わらない
+  - (4) dW の `Cout` の転置上限は、`db` があるときだけ検査する。転置の起動と `rows` の確保も `db.is_some()` のときだけなので、検査の有無と一致する
+- 条件 3・4・5(f)・5(g)・8・9 は維持されている。公開 API の変更はない（新しい型と関数は `pub(crate)` のみ）。依存・docs/spec・CI の変更もない。新しいテストは純関数とソースの棚卸しだけで、GPU を使わない
+- 新しい指摘
+  1. P2: `db` なしの dW では `Cout` の転置検査が外れる。そのため、`Cout_g` が極端に大きい（200 万超）と、tiled GEMM の grid.y が上限を超えるおそれがある（推測）。その場合も UB ではなく起動時エラーになり、`dw` は書かれない。実用上はほぼ到達しないので、GEMM 側の grid 上限は #4509 の実機確認で見る
+  2. P3: 否定ガード `resident_gemm_entry_signatures_have_no_declared_offset_param` が探す語は `_offset: usize` だけで、別名の申告引数（例 `a_off: usize`）は検出できない。主な防御は型のコンストラクタの棚卸し（memory.rs）で、このガードは補助にとどまる。対処不要
+  3. P3: docs/README.md の索引で、§25 の説明が §24 より前に入っていた。本 PR で並べ直した
+- 未確認: CUDA 実機でのカーネル選択と bit 一致、基底確保の 256 バイト整列、GEMM の grid.y 上限の挙動（#4509）
