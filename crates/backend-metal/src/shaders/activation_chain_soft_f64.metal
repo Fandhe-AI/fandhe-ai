@@ -635,8 +635,8 @@ inline ulong act_f64_exp(ulong x) {
         return 0ul;
     }
     ulong t = act_f64_mul(x, ACT_C_EXP_INV_LN2);
-    ulong half = ((x & ACT_F64_SIGN) != 0ul) ? ACT_C_NEG_HALF : ACT_C_HALF;
-    int k = act_f64_trunc_i32(act_f64_add(t, half));
+    ulong half_bit = ((x & ACT_F64_SIGN) != 0ul) ? ACT_C_NEG_HALF : ACT_C_HALF;
+    int k = act_f64_trunc_i32(act_f64_add(t, half_bit));
     ulong kf = act_f64_from_i32(k);
     ulong hi = act_f64_sub(x, act_f64_mul(kf, ACT_C_EXP_LN2_HI));
     ulong lo = act_f64_mul(kf, ACT_C_EXP_LN2_LO);
