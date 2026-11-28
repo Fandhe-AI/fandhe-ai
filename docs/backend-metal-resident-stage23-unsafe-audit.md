@@ -784,6 +784,6 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - §12 の 7 条件は維持（shaders・Cargo・spec の差分 0、「実機検証済み」と書いていない）。REQ-8 は緩めていない
 - 新しい P2:
   1. `resident_stage23_post_audit_source_evidence.rs` の `fn_body` の終端検出に `pub fn` がなく、本文がファイル末尾まで伸びて偽陽性になり得た。本 PR で直した（可視性・`async` の各形を追加し、次の関数を含まないことをテストで確認）
-  2. `mha_device_model::check_grads_not_aliased` が `pub` だった。呼び出しは `ops.rs` と同モジュールの単体テストだけのため `pub(crate)` に下げた。本 PR で直した
+  2. `mha_device_model::check_grads_not_aliased` が `pub` だった。呼び出しは `ops.rs` と同モジュールの単体テストだけだが、`ops.rs` の呼び出しは `cfg(target_os = "macos")` 限定のため、`pub(crate)` に下げると Linux のビルド（CI の clippy `-D warnings`）で `dead_code` になる。`#[allow]` で黙らせず、同モジュールの `plan_*` と同じ `pub` に留める（backend-metal は内部クレートで facade の公開面には出ない）。理由は関数の doc に書いた。対処不要として閉じる
   3. `ops.rs` の別名検査は後段の `Unsupported` 判定より前にあり、先に `InvalidArgument` を返す。契約違反を先に拒む意図どおりなので対処不要
 
