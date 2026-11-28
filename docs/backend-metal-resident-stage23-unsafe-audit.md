@@ -390,6 +390,7 @@ Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict
 
 - 指摘: `layout::validate_bias_grad_reduce_calls` は出力範囲同士の重なりしか見ず、縮約元のバッファが `out_buf` と同じ `MTLBuffer` の場合を拒否していなかった（O6 相当）
 - 対応: `gemm.rs::encode_bias_grad_reduces_with_offsets` が `std::ptr::eq(src.raw(), out_buf.raw())` で同一性を判定し、純関数へ `src_is_out` として渡す。1 件でも同一なら範囲が交わらなくても最初の encode より前に拒否する。長さ不一致も拒否する。`layout::tests::bias_grad_reduce_calls_reject_source_aliasing_output` で固定した。`unsafe` の追加・MSL・tolerance の変更はない
+- §21.2 の表（#4548: P0・P1 なし。base を取り込んだ後に再確認が要る）に対する再確認: origin/main（#4541・#4565 を含む）取り込み後も `crates/backend-metal/src` の `unsafe` は 184 で main と同数（純増 0）。MSL・既存カーネルの引数と挙動は変えていない
 
 ## 15. #4515（MaxPool2d forward・backward）の実装結果
 
@@ -698,3 +699,39 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 
 - 静的な調査だけ。Metal 実機・MSL のコンパイルは**未実施**。security-auditor の再監査は、本節についてはコード変更がないため未実施
 - 承認前のため、#4520（実機記録）・#4521（`fit_on` 解放）は対象外
+
+## 21. 事後監査と所有者の追認（2026-11-28）
+
+### 21.1 経緯
+
+#4547（Conv2d forward）・#4549（MaxPool2d）・#4550（LayerNorm）・#4552（MHA forward）・#4555（MHA backward）・#4558（Sigmoid・Tanh・GELU）は、§12 の条件 7 にある「PR ごとの security-auditor の再監査」を受けないままマージされた。各 PR の本文と本記録の §13〜§19 も「未実施」と書いていた。2026-11-28 に security-auditor が、この 6 件と未マージの #4548（Conv2d backward）を事後に監査した。監査は静的な突合だけで、Mac 実機・MSL のコンパイル・クロスビルドは再現していない。本節はその結果と、それを受けた所有者の判断を記録する。§13〜§19 にある「再監査は未実施」の記述は、本節で置き換える。
+
+### 21.2 監査の結果
+
+| PR | 判定 | unsafe（`crates/backend-metal/src`） | 当たる行 |
+|----|------|--------------------------------------|----------|
+| #4547 | P0・P1 なし | 186 → 186 | MT-4・MT-16 |
+| #4549 | P0・P1 なし | 186 → 186 | MT-6・MT-7（新設シェーダー `pooling_backward.metal`） |
+| #4550 | P0・P1 なし | 186 → 184 | MT-3（新設 +1）・MT-8〜MT-10（既存の結線の置き換え −3） |
+| #4552 | P0・P1 なし（P2 のみ） | 184 → 184 | MT-11・MT-16・MT-18（新設シェーダー `mha.metal`） |
+| #4555 | P0・P1 なし（P2 のみ） | 184 → 184 | MT-12・MT-16・MT-17・MT-18（新設シェーダー `mha_backward.metal`） |
+| #4558 | P0・P1 なし（P2 のみ） | 184 → 184 | MT-15（新設シェーダー） |
+| #4548（未マージ） | P0・P1 なし。base を取り込んだ後に再確認が要る | 純増 0 | MT-5・MT-16・MT-17 |
+
+- 条件 1・2 を満たす。MT-3 は `&MetalBuffer` を受け、論理長を基準に O1・O2・O3'・O6・O7 の検査をする。`CheckedBufferArg` は `check_buffer_args` の中でしか作れない
+- 条件 3 を満たす。生存前提（L1〜L4）は成り立つ。`resources` を retain しており、プールに確保した scratch の返却は `defer_pool_return` で繰り延べる
+- 条件 5 を満たす。新設シェーダーはどれも §11.1 (a)〜(d) に合う
+- 条件 6 を満たす。既存の MSL カーネルの引数と挙動は変えていない
+- 条件 7 のうち、`gemm.rs` を読む監査を済ませた。読んだのは `validate_strided_dims_impl`・`required_span`・`gemm_tiled_bias_act`・`gemm_bias_grad_reduce_f32` で、PR ごとの再監査も本節で満たしたとみなす。クロスビルドと Mac mini での実機確認は、引き続き #4520 で行う
+- tolerance・閾値・baseline の変更はなく、「実機検証済み」とも書いていない
+- P2 は #4564 に持ち越した
+
+### 21.3 所有者の追認
+
+出典はチャットでの所有者の回答（2026-11-28「追認し事後監査を記録」）。次の使い方は §4・§6 の表になかったが、unsafe を増やさず、既存カーネルの引数と挙動も変えないため、承認範囲に含めて追認する。
+
+1. `mha_scale_f32`（`shaders/mha.metal`）と `mha_add_f32`（`shaders/mha_backward.metal`）を、新設シェーダーとして足すこと
+2. MT-17（`gemm_bias_grad_reduce_f32`）を、MHA の bias 勾配（#4555）と Conv2d の dW の N 軸縮約（#4548）に流用すること
+3. MT-4（im2col）を、転置器として流用すること（#4550 の転置 g、#4548 の db）
+4. `rows == 0` のときに `layer_norm_bwd_dwdb_f32` を起動すること（#4550。dγ・dβ に +0 を書くだけ）
+

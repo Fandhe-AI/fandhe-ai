@@ -23,11 +23,12 @@
 //!
 //! # GPU（`#[ignore]`）
 //! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は Metal（forward #4513・backward #4514）で
-//! 実装済み（bit 比較は各バックエンドの実機テストが同一デバイスの Tape と行う）。一方、CUDA の Conv2d 常駐部品
-//! （forward #4502・backward #4503）と ROCm の常駐部品は未実装（既定の `Unsupported`）なので、
-//! **CUDA ではチェーン全体の同一デバイス比較は成立していない**。CUDA のテストは書き込み前の `Unsupported` と
-//! パラメータの bit 不変だけを確かめる。Metal は部品が揃ったためチェーンは拒否されない（Metal の MaxPool2d 2 部品は
-//! バックエンドへ直接呼んで `Ok` と出力 shape を確かめる。Metal 実機でのチェーン全体の Tape 比較は未実施）。
+//! 実装済み（bit 比較は各バックエンドの実機テストが同一デバイスの Tape と行う）。CUDA の Conv2d は forward（#4502）
+//! だけ実装済みで backward（#4503）は未実装（既定の `Unsupported`）、ROCm の常駐部品も未実装なので、
+//! **CUDA ではチェーン全体の同一デバイス比較は成立していない**。CUDA のテストは書き込み前の `Unsupported`
+//! （Conv2d backward で止まる。パラメータ更新の前）とパラメータの bit 不変だけを確かめる。Metal は部品が揃ったため
+//! チェーンは拒否されず、`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で比べる（実機は #4520）。
+//! MaxPool2d の 2 部品はバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
 //! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
@@ -627,7 +628,7 @@ fn cpu_maxpool_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d 部品が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d backward が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
 
 /// GPU の MaxPool2d の 2 部品（CUDA は #4504、Metal は #4515）が `Ok` を返し、出力 shape が正しいことを確かめる。
 /// bit 一致の比較は `backend-cuda`・`backend-metal` の `tests/max_pool2d_device_real_device.rs`（同一デバイスの
@@ -702,7 +703,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "CUDA の Conv2d 部品（#4502・#4503）は未実装なので Unsupported のはず"
+        "CUDA の Conv2d backward（#4503）は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape

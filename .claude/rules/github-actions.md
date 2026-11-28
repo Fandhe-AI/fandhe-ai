@@ -27,7 +27,9 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 ## 発火条件の方針
 
 - `ci.yml`: `pull_request`（`branches: [main]`）と `push`（`branches: [main]`）。push は Markdown のみの変更なら `paths`（否定パターン）で起動しない。`site/**`・`crates/**` は docs-site のテスト・doc 属性が実読込しうるため、また `docs/` 配下の `.json`（テスト入力）・`.sh` は文書ではないため、省略対象にしない
-- `concurrency`: PR は `cancel-in-progress: true`、main への push と release / pages-deploy は取り消さない（`cancel-in-progress: ${{ github.event_name == 'pull_request' }}` の形）
+- `concurrency`: PR は `cancel-in-progress: true`。release / pages-deploy（`release.yml`・`release-all.yml`・`docs-site.yml`）は取り消さない
+    - **例外は `ci.yml` の main への push だけ**（オーナー判断 2026-11-28。組織の CI 方針 Fandhe-AI/actions#227）: `ci.yml` は main への push の run も、新しい push で古い run を取り消してよい。式は `cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}` の形で、group（`ci-${{ github.workflow }}-${{ github.ref }}`）は変えない。main への push は常に全体を検査し、置き換えられた commit の検査は main の先端の run（後の commit を含めて全体を検査する）と `main-red-notify.yml`（main への push の最新の run が success 以外なら Issue で通知）が担う。target キャッシュの保存はキー未保存時の 1 回だけで、キーがソースを含まない（toolchain 版数と `Cargo.lock`）ため、最後まで走った新しい run が同じキーで保存する
+    - 例外の条件を外れるものは従来どおり規約違反とする: `ci.yml` 以外の workflow の push の取り消し、deploy・release・publish・タグ更新の workflow の取り消し、schedule・`workflow_dispatch` の run を新たに取り消し対象にすること（既存の `verification-gate-bench.yml` の、同じ workflow の重複起動を取り消す設定は従来どおり）、main 以外のブランチへの push の取り消し、`main-red-notify.yml` を外したままの main の取り消し
 - schedule は頻度を必要最小限にする。日次: `guardrail-regression-schedule.yml`・`clippy-nocache-schedule.yml`・`update-external.yml`、月次: `verification-gate-bench.yml`（週次では 180 分の timeout に到達し続けたため月次化）。閾値判定を持たない重い計測を高頻度で回さない
 - draft PR: `ai-review.yml` は reusable workflow 呼び出しのため `if:` でスキップしない（上記）。draft の扱いを変える場合は reusable workflow 側（Fandhe-AI/actions）で対応する
 - `merge_group` は使っていない（merge queue 未使用）。導入する場合は必須チェックの報告タイミングを確認してから

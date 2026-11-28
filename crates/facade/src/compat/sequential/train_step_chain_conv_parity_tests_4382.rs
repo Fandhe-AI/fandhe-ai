@@ -25,13 +25,15 @@
 //! 下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! Metal の Conv2d forward（#4513）・backward（dW・db・dX。#4514）は実装済みで、**forward と学習の同一デバイス
-//! 比較**（`metal_conv_chain_forward_matches_tape_bitwise`・`metal_conv_chain_training_matches_tape_bitwise`。
-//! 実機・`#[ignore]`）を CPU と同じケース表で行う。**Metal 実機での実行結果はまだない**（#4520 で測る）。
-//! CUDA は Conv2d 常駐部品が未実装（既定の `Unsupported`）なので、書き込み前の `Unsupported` とパラメータの bit
-//! 不変だけを確かめる。ROCm・CUDA の状態は各 issue（#4502 ほか）を参照。部品を実装したら、対応するテストを
+//! CUDA の Conv2d forward（#4502）と Metal の Conv2d forward（#4513）・backward（dW・db・dX。#4514）は実装済みで、
+//! **forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`・
+//! `metal_conv_chain_forward_matches_tape_bitwise`）と、**Metal の学習の同一デバイス比較**
+//! （`metal_conv_chain_training_matches_tape_bitwise`）を CPU と同じケース表で行う（実機・`#[ignore]`）。
+//! **Metal 実機での実行結果はまだない**（#4520 で測る）。CUDA の backward・SGD 更新（#4503）は未実装
+//! （既定の `Unsupported`）なので、CUDA の学習の比較はまだ成立せず、書き込み前の `Unsupported` と
+//! パラメータの bit 不変だけを確かめる。ROCm の Conv2d 常駐部品は未実装。部品を実装したら、対応するテストを
 //! Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
-//! うえで所有者が判断し、本ファイルでは切り替えない。
+//! うえで所有者（CUDA は #4509）が判断し、本ファイルでは切り替えない。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -466,12 +468,12 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
     assert!(r.is_err());
 }
 
-// ---- GPU（`#[ignore]`・実機）。Metal は forward・学習を Tape と比べ、CUDA（部品が未実装）は拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。Metal は forward・学習を Tape と比べ、CUDA は forward を Tape と比べて backward が未実装の学習は拒否だけを確かめる ----
 
-/// GPU の学習チェーンが `Unsupported` で止まり、パラメータが bit 単位で不変であることを確かめる
-/// （CUDA。Conv2d 常駐部品が forward も未実装なので forward の評価も `Unsupported`）。想定外の結果
-/// （`Ok` を含む）は失敗にする（スキップ・合格にはしない）。部品を実装したら、このテストを Tape 参照との
-/// 比較へ置き換える（Metal は #4513・#4514 で置き換え済み）。
+/// CUDA の学習チェーンが `Unsupported`（Conv2d backward〈#4503〉が未実装）で止まり、パラメータが bit 単位で不変であることを
+/// 確かめる。forward は #4502 で実装済みなので、forward の評価は成功することを要求する。想定外の結果（`Ok` を含む）は
+/// 失敗にする（スキップ・合格にはしない）。backward を実装したら、このテストを Tape 参照との比較へ置き換える
+/// （Metal は #4513・#4514 で置き換え済み）。
 /// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
 #[cfg(unix)]
 fn gpu_conv_chain_rejects_before_writing(device: Device) {
@@ -527,7 +529,7 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
         );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 常駐部品は未実装なので Unsupported のはず: {train:?}"
+        "GPU の Conv2d backward（CUDA は #4503）は未実装なので Unsupported のはず: {train:?}"
     );
     // forward は train 側と同じ store・leaves で評価する（別 store では不変性の検証にならない）。
     // 内部入口の参照は許可済みの #4380 ファイルのヘルパーへ閉じる。
@@ -540,8 +542,8 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
         &case.specs,
     );
     assert!(
-        matches!(eval, Err(BackendError::Unsupported(_))),
-        "forward も Unsupported のはず: {eval:?}"
+        eval.is_ok(),
+        "forward は実装済み（#4502）なので成功するはず: {eval:?}"
     );
     drop(nodes);
     drop(leaves);
@@ -558,11 +560,32 @@ fn gpu_conv_chain_rejects_before_writing(device: Device) {
 mod cuda {
     use super::*;
 
+    /// CUDA の Conv2d forward（#4502）が、同一デバイスの Tape 参照（層ごとの `Var::conv2d`・`relu`）と
+    /// bit 一致する（NaN のみクラス一致。`forward_on`）。代表構成と変種表（depthwise・中間 groups・1x1・
+    /// 非対称 kernel・stride > kernel・特殊値ほか）を回し、bias あり・なし／ReLU あり・なしを含む。
+    /// **未検証**: 実機（GB10・RTX 3060）で実行した結果はまだない（#4509）。bit 不一致が出ても本テストでは
+    /// `BitOrComposite` へ切り替えず、実機で測って所有者へ戻す。学習は backward〈#4503〉が未実装なので
+    /// `Unsupported` で止まり、パラメータは bit 不変であることだけを確かめる。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
-    fn cuda_conv_chain_rejects_before_writing() {
+    fn cuda_conv_chain_forward_matches_tape_bitwise() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
-        gpu_conv_chain_rejects_before_writing(Device::Cuda(0));
+        let dev = Device::Cuda(0);
+        let rep = Owned::build(
+            &[2, 2, 6, 6],
+            vec![spec(3, 3, true, true), spec(2, 2, false, true)],
+        );
+        let s = forward_on(dev, &rep.x, &rep.x, &rep.y, &rep.params, &rep.specs);
+        assert!(s.finite > 0, "代表構成は有限値を含むはず: {s:?}");
+        for (name, case) in variant_cases() {
+            let s = forward_on(dev, &case.x, &case.x, &case.y, &case.params, &case.specs);
+            assert!(s.total > 0, "{name}");
+            println!(
+                "#4502 cuda forward {name}: total={} finite={}",
+                s.total, s.finite
+            );
+        }
+        gpu_conv_chain_rejects_before_writing(dev);
     }
 }
 
