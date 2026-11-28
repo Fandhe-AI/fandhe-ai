@@ -24,10 +24,12 @@
 //! `cpu_flatten_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! ROCm の Conv2d 常駐部品と、CUDA・Metal の Conv2d backward（CUDA は #4503）は未実装（既定の `Unsupported`。
-//! Conv2d forward は CUDA が #4502・Metal が #4513 で実装済み）なので、**学習の同一デバイス比較は GPU では
-//! 成立していない**。GPU のテストは書き込み前の `Unsupported`（Conv2d backward 等の未実装部品で止まる）と
-//! パラメータの bit 不変だけを確かめる。GPU 部品を実装したら Tape 参照との比較へ置き換える。
+//! ROCm の Conv2d 常駐部品と CUDA の Conv2d backward（#4503）は未実装（既定の `Unsupported`。Conv2d forward は
+//! CUDA が #4502 で実装済み）なので、**CUDA ではこのチェーンの学習の同一デバイス比較は成立していない**。CUDA の
+//! テストは書き込み前の `Unsupported`（Conv2d backward 等の未実装部品で止まる。パラメータ更新の前）と
+//! パラメータの bit 不変だけを確かめる。Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・
+//! Linear・Mse・SGD が揃い、チェーンは拒否されないため、拒否検査は置かず、`mod metal` の `#[ignore]` テストが
+//! 同一デバイスの Tape と BitExact で比べる（実機は #4520。判定は実測の前に緩めない）。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -148,7 +150,11 @@ impl Case {
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で `steps` 回学習し、step ごとの loss・勾配・
 /// 全パラメータを bit 比較する。戻り値は各 step の loss（A）と集計。
 fn compare(case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
-    let device = Device::Cpu;
+    compare_on(Device::Cpu, case, opt, steps)
+}
+
+/// [`compare`] の実行デバイス指定版。A（チェーン）・B（Tape 参照）・store を同じ `device` に置く（Metal 実機テストが使う）。
+fn compare_on(device: Device, case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
     let Case {
         x,
         y,
@@ -722,9 +728,9 @@ fn cpu_flatten_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d backward 等が未実装のため、パラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d backward が未実装のため、パラメータ更新前の拒否だけを確かめる ----
 
-/// GPU のチェーンは書き込み前に `Unsupported`（CUDA は Conv2d forward 実装済みで、MaxPool2d ほか未実装の部品）で止まり、パラメータが bit 単位で不変で
+/// CUDA のチェーンは書き込み前に `Unsupported`（Conv2d backward〈#4503〉の未実装で止まる。forward は #4502 で実装済み）で止まり、パラメータが bit 単位で不変で
 /// あることを確かめる。`Unsupported` 以外（`Ok` を含む）は失敗にする。ROCm は `memory_ops()` が `None` で
 /// `DeviceParamStore` を作れないため対象外。
 #[cfg(any(unix, target_os = "macos"))]
@@ -782,7 +788,7 @@ fn gpu_conv_flatten_linear_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 部品（backward。CUDA は #4503）は未実装なので Unsupported のはず"
+        "CUDA の Conv2d backward（#4503）は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -806,14 +812,46 @@ mod cuda {
     }
 }
 
+/// Metal 実機: チェーン全体（Conv2d・MaxPool2d・Flatten・Linear・Mse・SGD 系）を同一デバイスの Tape 参照と
+/// `Cmp::BitExact` で比べる。Pool・Flatten・Linear の間の shape の引き継ぎと勾配の接続を検証する。判定は実測の前に緩めない。
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
 
-    #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_conv_flatten_linear_chain_rejects_before_writing() {
+    fn run_on_metal(input_shape: &[usize], layers: Vec<L>) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_flatten_linear_chain_rejects_before_writing(Device::Metal);
+        let case = Case::build(input_shape, layers);
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            let (losses, stats) = compare_on(Device::Metal, &case, opt, 3);
+            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+            assert!(
+                stats.finite > 0 && stats.finite * 2 > stats.total,
+                "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_flatten_linear_matches_tape_bit_exact() {
+        run_on_metal(
+            &[3, 2, 6, 6],
+            vec![c(4, 3, false, true), L::Flatten, lin(5, false, true)],
+        );
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_pool_flatten_linear_matches_tape_bit_exact() {
+        run_on_metal(
+            &[3, 2, 8, 8],
+            vec![
+                c(4, 3, false, true),
+                pool(2),
+                L::Flatten,
+                lin(6, false, true),
+            ],
+        );
     }
 }

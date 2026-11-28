@@ -116,7 +116,7 @@
 //!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE、または CE（#4489。最終出力が
 //!   rank 2 の Flatten→Linear で終わる列に限り、rank 4 の最終出力は `InvalidArgument`）・活性化は `None`・`Relu`
 //!   だけ・更新は SGD 固定。部品は `conv2d_forward_device_tracked`・`conv2d_backward_weight_device_tracked`
-//!   （dW と db を勾配連結バッファへ上書き）・`conv2d_backward_input_device_tracked`（CPU だけ実装。CUDA・Metal・
+//!   （dW と db を勾配連結バッファへ上書き）・`conv2d_backward_input_device_tracked`（CPU と Metal〈#4514。実機 bit 比較は未検証〉が実装。CUDA・
 //!   ROCm は既定の `Unsupported`）。バッファ再利用（`_into`）と Graph capture は使わず、生成したバッファは
 //!   すべて次の step の確定まで `train_chain_hold` で保持する。失敗の境界は LayerNorm と同じ（最初の dW より前の
 //!   `Unsupported` はそのまま返り poison しない・後の `Unsupported` は `KernelLaunchFailed`）

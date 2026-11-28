@@ -598,6 +598,7 @@ pub mod im2col_model;
 // 常駐チェーンの Conv2d forward の dispatch 計画（検査・offset・layout の純関数モデル。イシュー
 // #4513）。`im2col_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
 // 呼び出し元は macOS 限定の `ops.rs`。
+pub mod conv_backward_model;
 pub mod conv_forward_model;
 // 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
 // #4515）。`conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。

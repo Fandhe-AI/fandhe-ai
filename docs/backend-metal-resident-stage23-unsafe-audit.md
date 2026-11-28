@@ -321,6 +321,77 @@ Tape 経路 `conv2d_with_fallback` は `im2col` → `(n, g)` ごとの NN の GE
 - **security-auditor の再監査（条件 7）: 本 PR の作成時点では未実施**。委譲できない実行環境だったため。観点は (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ、(c) SAFETY 文言と MT-4 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_act` を読んで MT-16 の流用（TN・`n = 1`・`ld = 1`・要素 offset）、(e) pooled スクラッチの返却の繰り延べ（L4）
 - Mac mini 実機での検証（#4520）: 未実施
 
+## 14. #4514（Conv2d backward）の実装結果
+
+対象は `MetalBackendOps::conv2d_backward_weight_device_tracked`（dW・db）と `conv2d_backward_input_device_tracked`（dX。親 #4488）。使った行は **MT-4（im2col の流用）・MT-5（col2im の流用）・MT-16（GEMM の byte offset 経路の流用）・MT-17（`gemm_bias_grad_reduce_f32` の流用）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。
+
+### 14.1 変更の内訳
+
+| 行 ID | 変更 | `unsafe {` の増減 |
+|---|---|---|
+| MT-4 | 既存 `encode_im2col_resident_tracked`（#4513）を 2 通りに使う。(a) dW 用の im2col(input)。(b) db 用の転置器: `g` を `[N, 1, Cout, P]`・kernel `[1, P]`・stride 1・padding 0 の入力とみなすと col `[N, 1, P, Cout]` が `permute([0,2,3,1])` と同一配置の純コピーになる（`im2col_f32` は `value = in[in_idx]` の純コピーで、padding 分岐は常に真）。**view の offset は 0 固定**（MT-4 の結線は変えない）なので、計画は `input`・`g` の view に `offset == 0` かつ論理長 == numel を要求し、違えば `Unsupported` | `im2col.rs` 4 → 4（0） |
+| MT-5 | `im2col.rs` に encode-only の `MetalIm2col::encode_col2im_resident_tracked` を追加。中身は既存 `encode_col2im_dispatch` の呼び出しだけ。`ctx.encode` の `resources` に d_col と出力を渡す（L1）。`encode_col2im_dispatch` の SAFETY 文言を MT-5・L1・L2 の引用へ更新 | `im2col.rs` 4 → 4（0） |
+| MT-16 | `ops.rs` が既存の `encode_strided_bias_act_prepared_with_c_offset` を呼ぶ。dW は `(n, g)` ごとの NT（A = `g` の NN・B = col の転置 view）、dX は `(n, g)` ごとの TN（A = weight の転置 view・B = `g`）。offset は GEMM の要素 offset で渡す。bias・act なし | `ops.rs` 0 → 0（0） |
+| MT-17 | `gemm.rs` に `encode_bias_grad_reduces_with_offsets` を追加。1〜2 件の縮約（dW の N 軸・db の行方向）を**1 回の `ctx.encode`** に積み、中身は既存 `encode_dispatch_bias_grad_reduce` の呼び出しだけ。検査は純関数 `layout::validate_bias_grad_reduce_calls`（m・n・ld の u32 上限・縮約元と出力の範囲・出力同士の非重複・`m == 0` 拒否）で、最初の encode より前に行う。`encode_dispatch_bias_grad_reduce` の SAFETY 文言を「`ctx.encode` の `resources` による retain」へ更新し MT-17 を引用（L2） | `gemm.rs` 20 → 20（0） |
+| 新規 | `conv_backward_model.rs`（`objc2` 非依存の純関数。検査・offset・layout の写像・縮約の引数） | 0 |
+
+`elementwise.rs`（12）・`encoder_args.rs`（2）の `unsafe {` も不変。既存 MSL カーネルの引数・挙動は変えていない（条件 6）。新しいシェーダーもない。
+
+### 14.2 §4.3 の条件
+
+- **L1**: im2col・col2im の `resources` は入出力。縮約の `resources` は縮約元（dW 縮約前・転置済み行）と `grad`。GEMM は既存契約どおり a・b・bias（ゼロ bias を含む）・c の 4 本
+- **L3**: `token` を全 encode へ渡す。status を書くカーネルはないので `encode_with_status` は使わない
+- **L4**: スクラッチ（col・dW 縮約前・転置済み行・d_col）は `alloc_uninit_pooled`。GEMM・im2col が全要素を書く（被覆は `conv_backward_model::tests` が全 call を列挙して検証）。返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` で GPU 完了まで繰り延べられる。#4513 と同じ前提で、実機での確認は未了
+- **失敗時に `grad` を変えない**: `grad` を書くのは最後の 1 回の `ctx.encode` だけで、検査・確保・他の encode が失敗した場合は `grad` へ何も積まれない（encode 時点で検出できる範囲。GPU 実行時エラーは `token` で報告される）
+- **範囲外（書き込み前に `Unsupported`）**: dW・db の `N == 0`・`Cout == 0`・`K_g == 0`。`Ok` で古い勾配を残さないため。dX は入力が空なら確保だけを返す
+
+### 14.3 bit 一致の静的な根拠（実機は未検証）
+
+Tape 経路（`Op::Conv2d` VJP）は dW = `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` → `reduce_axes_to_target_f64`、db = `permute` → `bias_grad_rows_f64`、dX = `gemm_batched_fp32_strict(w_matᵀ, g4)` → `col2im`。
+
+1. `gemm_tiled_bias_act` は NN・NT・TN とも TILE 順に `fma` で積み、転置はロード元の添字だけが変わるので各出力要素の k 順・丸めは Tape の contiguous 化した NN と同じ
+2. `gemm_bias_grad_reduce_f32` は `acc = +0.0`（f64）から行昇順に加算し 1 回だけ f32 へ丸める。`m == 1` は直接コピーで、`reduce_axes_to_target_f64`（N 軸が 1 のとき恒等・`-0.0` を保つ）・`bias_grad_rows_f64`（m == 1 のコピー）と一致する
+3. db の `(n, p)` 順の和は、n ごとの部分和を f32 へ丸めると Tape と一致しないため、転置器で `[N·P, Cout]` を作って 1 回の縮約にする
+4. im2col・col2im は Tape と同じカーネル
+
+単体テスト（`conv_backward_model::tests`）は offset・layout の写像と縮約順を、カーネルの添字式・TILE 順 `mul_add`・`soft_f64` の逐語モデルで Tape の合成と突き合わせる（groups・stride・padding・dilation・非対称 kernel・非整列 offset・特殊値・相殺列・N = 1）。これは写像の検証で、GPU の挙動の検証ではない。実機テストは `crates/backend-metal/tests/conv2d_backward_device_real_device.rs`（`#[ignore]`）と facade の `metal_conv_chain_training_matches_tape_bitwise`。**どちらも実機では未実行**。bit 不一致が出ても `BitOrComposite` へ切り替えず、実測結果を所有者へ戻す。
+
+### 14.4 申し送り
+
+- 性能: dW・dX は `N * G` 回、縮約は 1 回の encode。正しさを優先した構成で、スクラッチ（`N * numel(W)` など）が大きい場合の改善は本 PR の対象外
+- `fit_on` の E1 解除（#4521。`check_device_layers(Device::Metal)` の拒否は維持）・MaxPool2d（#4515）・Mac mini 実機検証（#4520）は本 issue の対象外
+- 1 PR のまま実装した（計画では 2h 粒度を超える見込みだった）。dW と dX は 1 つの学習ステップで揃って成立しないと、チェーンは書き込み後に `KernelLaunchFailed`（poison）へ倒れるため、分割しても facade の学習比較は全部が揃った時点でしか有効化できない
+
+### 14.5 検証状況
+
+- Linux の単体テスト（`conv_backward_model`・`layout`）・clippy・`scripts/check-cross.sh metal-tests`（aarch64-apple-darwin のクロス型検査と clippy）は通した
+- **条件 7 の再監査（Codex P1 指摘への対応。2026-11-27）**: 本 PR の作成時点では未実施だった。修正ラウンドで、security-auditor エージェントを起動できない実行環境のため、**修正担当エージェントが `gemm.rs`・`im2col.rs`・`layout.rs`・`ops.rs` の差分と関連箇所を静的に読む自己点検**を行い §14.6 に記録した。これは security-auditor の監査の代替ではなく、条件 7 の「PR ごとの security-auditor 再監査」を満たしたとは主張しない。条件の変更も所有者から得ていない（承認の拡張なし）。security-auditor による再監査は 2026-11-28 の事後監査で実施済み（P0・P1 なし。結果は §21）
+- 再監査の観点: (a) 全範囲の検査が最初の encode より前か、(b) `resources` の漏れ（特に `encode_bias_grad_reduces_with_offsets`）、(c) SAFETY 文言と MT-4・MT-5・MT-17 の引用、(d) `gemm.rs` の `encode_strided_bias_act_prepared_with_c_offset`・`validate_strided_dims_impl`・`encode_dispatch_bias_grad_reduce` を読んで MT-16・MT-17 の流用（NT・TN・byte offset）、(e) pooled スクラッチの返却の繰り延べ（L4）、(f) 転置器の `Im2colDims` が純コピーであること
+- Mac mini 実機での検証（#4520）: 未実施
+
+### 14.6 条件 7 の静的自己点検の結果（MT-16・MT-17・MT-5 の生存前提）
+
+実施者は本 PR の修正担当エージェント（security-auditor ではない）。静的な読解のみで、MSL のコンパイル・実機実行は未確認。
+
+| 観点 | 結果 |
+|---|---|
+| (a) 検査が最初の encode より前か | dW・dX とも計画（`plan_conv2d_backward_*_device`）が view の範囲・offset・u32 上限を先に検査する。`grad` を書く encode は最後の `encode_bias_grad_reduces_with_offsets` 1 回だけで、dX は最後の col2im だけが dX を書く。GEMM 側は `validate_strided_dims_impl` が encode ごとに a・b・c の範囲（`checked_add`）と `m`・`n`・`k` の u32 上限を検査する。途中の GEMM が失敗しても書き込み済みなのはスクラッチだけ |
+| (b) `resources` の漏れ | GEMM は a・b・bias（ゼロ bias を含む）・c の 4 本（`encode_strided_bias_act_prepared_impl`）。縮約は live な縮約元すべてと `out_buf`。col2im は `d_col`・`out`。漏れなし |
+| (c) SAFETY 文言 | `encode_dispatch_bias_grad_reduce`・`encode_col2im_dispatch` の文言は MT-17／MT-5・L1・L2 を引用し、実装（`ctx.encode` の `resources` による retain）と一致する |
+| (d) MT-16 の流用 | `GemmStrides::from_layouts` が `ld` の u32 上限を検査し、`required_span` が転置・非転置の双方で最終要素までの範囲を求める。offset は要素単位で渡り、バイト変換（`* size_of::<f32>()`）は範囲検査済みの値にだけ掛かる。NT・TN も同じ検査を通る。新規の `unsafe` はない |
+| (d) MT-17 の流用 | `validate_bias_grad_reduce_calls` は `m == 0` 拒否・`m`／`n`／`ld` の u32 上限・縮約元と出力の範囲（overflow 安全）・出力同士の非重複を検査する。縮約元（スクラッチ）と出力（`grad`）は別バッファで alias しない。カーネル `gemm_bias_grad_reduce_f32` は `gid >= p.n` の手動境界検査を維持している（REQ-8） |
+| (e) pooled スクラッチ | 返却は `ctx.defer_pool_return` で GPU 完了まで繰り延べる前提（#4513 と同じ）。実機での確認は未了 |
+| (f) 転置器 | `Im2colDims` は純コピー（padding 分岐は常に真）。view の offset を 0 固定・論理長 == numel とし、違えば `Unsupported` |
+| MT-5 の生存前提の変更 | 旧 `run_col2im_f32` は `dispatch_sync` で呼び出し中に完了を待った。新入口は待たず `resources` の retain に依存する。`d_col`・`out` の両方を `resources` へ渡し、`out.len() == numel`・`d_col.len() >= col_numel` を独立に検査する |
+
+**指摘事項**: 重大な指摘なし。(1) security-auditor エージェントによる再監査は 2026-11-28 の事後監査で P0・P1 なし（結果は §21）。未了は (2) MSL 本体（`gemm_tiled_bias_act`・`im2col_f32`・`col2im_f32`）の再読解（本点検では `gemm_bias_grad_reduce_f32` の境界検査のみ確認）、(3) Mac mini 実機（#4520）。
+
+### 14.7 事後監査（2026-11-28）の P2 への対応
+
+- 指摘: `layout::validate_bias_grad_reduce_calls` は出力範囲同士の重なりしか見ず、縮約元のバッファが `out_buf` と同じ `MTLBuffer` の場合を拒否していなかった（O6 相当）
+- 対応: `gemm.rs::encode_bias_grad_reduces_with_offsets` が `std::ptr::eq(src.raw(), out_buf.raw())` で同一性を判定し、純関数へ `src_is_out` として渡す。1 件でも同一なら範囲が交わらなくても最初の encode より前に拒否する。長さ不一致も拒否する。`layout::tests::bias_grad_reduce_calls_reject_source_aliasing_output` で固定した。`unsafe` の追加・MSL・tolerance の変更はない
+- §21.2 の表（#4548: P0・P1 なし。base を取り込んだ後に再確認が要る）に対する再確認: origin/main（#4541・#4565 を含む）取り込み後も `crates/backend-metal/src` の `unsafe` は 184 で main と同数（純増 0）。MSL・既存カーネルの引数と挙動は変えていない
+
 ## 15. #4515（MaxPool2d forward・backward）の実装結果
 
 対象は `MetalBackendOps::max_pool2d_forward_device_tracked`・`max_pool2d_backward_device_tracked`（親 #4488）。使った行は **MT-6（forward。既存 `max_pool2d_f32` と `encode_max_pool2d_dispatch` の流用）と MT-7（backward。argmax を再計算する新設シェーダー）だけ**。MT-3（`set_buffer_arg_at`）は使わず、新設もしない。承認は §12 の範囲内であり、本節について新しい承認は得ていない。節番号は §14（#4514。PR #4548 が追記）の次を使った。

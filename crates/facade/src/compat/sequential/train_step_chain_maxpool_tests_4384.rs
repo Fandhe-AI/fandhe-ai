@@ -22,11 +22,12 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）で実装済み（bit 比較は各バックエンドの
-//! `tests/max_pool2d_device_real_device.rs` が同一デバイスの Tape と行う）。Conv2d forward も CUDA（#4502）・
-//! Metal（#4513）で実装済みだが、Conv2d backward（CUDA は #4503）は未実装（既定の `Unsupported`）なので、
-//! **チェーン全体の同一デバイス比較は GPU では成立していない**。GPU のテストは書き込み前の `Unsupported` と
-//! パラメータの bit 不変だけを確かめる（Conv2d backward で止まる。パラメータ更新の前）。
+//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は Metal（forward #4513・backward #4514）で
+//! 実装済み（bit 比較は各バックエンドの実機テストが同一デバイスの Tape と行う）。CUDA の Conv2d は forward（#4502）
+//! だけ実装済みで backward（#4503）は未実装（既定の `Unsupported`）、ROCm の常駐部品も未実装なので、
+//! **CUDA ではチェーン全体の同一デバイス比較は成立していない**。CUDA のテストは書き込み前の `Unsupported`
+//! （Conv2d backward で止まる。パラメータ更新の前）とパラメータの bit 不変だけを確かめる。Metal は部品が揃ったため
+//! チェーンは拒否されず、`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で比べる（実機は #4520）。
 //! MaxPool2d の 2 部品はバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
 //! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
@@ -132,7 +133,11 @@ impl Case {
 /// 同じ初期値の store を 2 つ作り、A はチェーン・B は Tape 参照で `steps` 回学習し、step ごとの loss・勾配・
 /// 全パラメータを bit 比較する。戻り値は各 step の loss（A）と集計。
 fn compare(case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
-    let device = Device::Cpu;
+    compare_on(Device::Cpu, case, opt, steps)
+}
+
+/// [`compare`] の実行デバイス指定版。A（チェーン）・B（Tape 参照）・store を同じ `device` に置く（Metal 実機テストが使う）。
+fn compare_on(device: Device, case: &Case, opt: SgdConfig, steps: usize) -> (Vec<f32>, Stats) {
     let Case {
         x,
         y,
@@ -623,7 +628,7 @@ fn cpu_maxpool_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。Conv2d backward 部品が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d backward が未実装のため、チェーンはパラメータ更新前の拒否だけを確かめる ----
 
 /// GPU の MaxPool2d の 2 部品（CUDA は #4504、Metal は #4515）が `Ok` を返し、出力 shape が正しいことを確かめる。
 /// bit 一致の比較は `backend-cuda`・`backend-metal` の `tests/max_pool2d_device_real_device.rs`（同一デバイスの
@@ -698,7 +703,7 @@ fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
     );
     assert!(
         matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d 部品（backward。CUDA は #4503）は未実装なので Unsupported のはず"
+        "CUDA の Conv2d backward（#4503）は未実装なので Unsupported のはず"
     );
     drop(leaves);
     let after: Vec<Vec<u32>> = tape
@@ -728,10 +733,31 @@ mod metal {
     use super::*;
 
     #[test]
-    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn metal_conv_pool_chain_rejects_before_writing() {
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_pool_parts_run() {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        gpu_conv_pool_chain_rejects_before_writing(Device::Metal);
+        // Metal は Conv2d forward／backward・MaxPool2d が揃い、チェーンは拒否されない。拒否検査は CUDA だけが行う。
         gpu_pool_parts_run(&fandhe_ai_backend_metal::MetalBackendOps::new());
+    }
+
+    /// チェーン全体（Conv2d → MaxPool2d → Mse → SGD 系）を同一デバイスの Tape 参照と `Cmp::BitExact` で比べる。
+    /// 判定は実測の前に緩めない。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存・実機 bit 比較は #4520 で実施。CI では実行しない"]
+    fn metal_conv_pool_chain_matches_tape_bit_exact() {
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let case = Case::build(
+            &[3, 2, 8, 8],
+            vec![c(4, 3, false, true), L::Pool(pool(2, Some(2)))],
+        );
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            let (losses, stats) = compare_on(Device::Metal, &case, opt, 3);
+            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+            assert!(
+                stats.finite > 0 && stats.finite * 2 > stats.total,
+                "{stats:?}"
+            );
+        }
     }
 }

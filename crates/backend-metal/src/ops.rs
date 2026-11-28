@@ -2624,6 +2624,216 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
+    /// [`BackendOps::conv2d_backward_weight_device_tracked`] の本体（イシュー #4514・親 #4488。承認記録
+    /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16・MT-17）。
+    ///
+    /// # 構成
+    /// 全検査と dispatch 計画は純関数 `conv_backward_model::plan_conv2d_backward_weight_device` が**最初の
+    /// encode より前**に済ませる（A03・A04）。確保（col・dW 縮約前・db 用の転置済み行）をすべて済ませてから、
+    /// im2col(input) → `(n, g)` ごとの NT の GEMM → （db ありなら）`g` の転置 im2col の順に積み、
+    /// **`grad` を書く 2 つの縮約を最後に 1 回の `ctx.encode`** で積む（途中の encode が失敗しても `grad` へは
+    /// 何も積まれない。encode 時点で検出できる範囲）。新しいシェーダーも新規 `unsafe` もない。
+    ///
+    /// # 同期・生存契約
+    /// 待たない。同期点は呼び出し元の最終 `download` へ集約される。`token` は全 encode へ渡す（L3）。
+    /// スクラッチは `alloc_uninit_pooled`（GEMM・im2col が全要素を書く。被覆は単体テストで検証）で、
+    /// プール返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` により GPU 完了まで繰り延べる（L4）。
+    ///
+    /// # 数値契約（bit 一致の目標。実機は未検証）
+    /// 同一デバイスの Tape 経路と bit 一致する（`conv_backward_model` の doc）。成り立たない構成が実測で
+    /// 見つかっても判定は緩めない。
+    fn conv2d_backward_weight_device_impl(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        use crate::conv_backward_model::plan_conv2d_backward_weight_device;
+        use crate::conv_forward_model::ViewSpec;
+
+        for dev in [input.device(), g.device(), grad.device()] {
+            if dev != Device::Metal {
+                return Err(BackendError::DeviceMismatch);
+            }
+        }
+        fn handle_of(
+            b: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        ) -> Result<&MetalBufferHandle, BackendError> {
+            b.downcast_handle::<MetalBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)
+        }
+        let (in_handle, g_handle, grad_handle) = (
+            handle_of(input.buffer())?,
+            handle_of(g.buffer())?,
+            handle_of(grad)?,
+        );
+        // 論理長（確保なしの空バッファは 0）。範囲検査はプランが行う。
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = plan_conv2d_backward_weight_device(
+            ViewSpec {
+                shape: input.shape(),
+                offset: input.offset(),
+                buf_len: len_of(in_handle),
+            },
+            ViewSpec {
+                shape: g.shape(),
+                offset: g.offset(),
+                buf_len: len_of(g_handle),
+            },
+            params,
+            len_of(grad_handle),
+            offsets,
+        )?;
+
+        // 以降、プランが入力・g・grad の確保を保証している（numel > 0）。
+        let in_buf = metal_buffer_ref(input.buffer(), "conv2d_backward_weight_device: input")?;
+        let g_buf = metal_buffer_ref(g.buffer(), "conv2d_backward_weight_device: g")?;
+        let grad_buf = metal_buffer_ref(grad, "conv2d_backward_weight_device: grad")?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let ic = context_cache::cached_im2col(&ctx).map_err(launch)?;
+        let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+        // 確保はすべて最初の encode より前に行う。
+        let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.col_numel)
+            .map_err(launch)?;
+        let dw_full = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.dw_full_numel)
+            .map_err(launch)?;
+        let rows = match plan.transpose_dims {
+            Some(_) => Some(
+                crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.rows_numel)
+                    .map_err(launch)?,
+            ),
+            None => None,
+        };
+
+        ic.encode_im2col_resident_tracked(&ctx, in_buf, &col, &plan.col_dims, token)
+            .map_err(launch)?;
+        for i in 0..plan.dw_call_count() {
+            let call = plan.dw_call(i);
+            gemm.encode_strided_bias_act_prepared_with_c_offset(
+                &ctx,
+                g_buf,
+                call.a_offset,
+                call.a_layout,
+                &col,
+                call.b_offset,
+                call.b_layout,
+                None,
+                false,
+                &dw_full,
+                call.c_offset,
+                call.m,
+                call.n,
+                call.k,
+                Some(token),
+            )
+            .map_err(launch)?;
+        }
+        if let (Some(td), Some(rows)) = (plan.transpose_dims.as_ref(), rows.as_ref()) {
+            ic.encode_im2col_resident_tracked(&ctx, g_buf, rows, td, token)
+                .map_err(launch)?;
+        }
+        // `grad` を書くのはこの 1 回の encode だけ。
+        let mut reduces = vec![(&dw_full, plan.dw_reduce())];
+        if let (Some(rows), Some(db)) = (rows.as_ref(), plan.db_reduce()) {
+            reduces.push((rows, db));
+        }
+        gemm.encode_bias_grad_reduces_with_offsets(&ctx, grad_buf, &reduces, Some(token))
+            .map_err(launch)?;
+        Ok(())
+    }
+
+    /// [`BackendOps::conv2d_backward_input_device_tracked`] の本体（イシュー #4514。承認記録 §12 の
+    /// MT-5・MT-16）。検査と計画は `conv_backward_model::plan_conv2d_backward_input_device` が最初の encode
+    /// より前に済ませる。`(n, g)` ごとの TN の GEMM（`w_gᵀ @ g`）で d_col `[N, G, K_g, P]` を作り、
+    /// `MetalIm2col::encode_col2im_resident_tracked` で dX へ積む（待たない・`token` は全 encode へ。L3）。
+    /// d_col は `alloc_uninit_pooled`（GEMM が全要素を書く）、dX は呼び出し元へ escape するため
+    /// `static_metal_memory()` で確保する。入力が空なら確保だけを返す。
+    fn conv2d_backward_input_device_impl(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::conv_backward_model::plan_conv2d_backward_input_device;
+        use crate::conv_forward_model::ViewSpec;
+
+        if weight.device() != Device::Metal || g.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let w_handle = weight
+            .buffer()
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let g_handle = g
+            .buffer()
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let plan = plan_conv2d_backward_input_device(
+            ViewSpec {
+                shape: weight.shape(),
+                offset: weight.offset(),
+                buf_len: len_of(w_handle),
+            },
+            ViewSpec {
+                shape: g.shape(),
+                offset: g.offset(),
+                buf_len: len_of(g_handle),
+            },
+            input_shape,
+            params,
+        )?;
+
+        let mem = static_metal_memory()?;
+        if plan.in_numel == 0 {
+            return mem.alloc_zeroed(&plan.input_shape);
+        }
+        let w_buf = metal_buffer_ref(weight.buffer(), "conv2d_backward_input_device: weight")?;
+        let g_buf = metal_buffer_ref(g.buffer(), "conv2d_backward_input_device: g")?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let ic = context_cache::cached_im2col(&ctx).map_err(launch)?;
+        let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+        // 確保はすべて最初の encode より前に行う。
+        let d_col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.col_numel)
+            .map_err(launch)?;
+        let dx_dev_buf = mem.alloc_zeroed(&plan.input_shape)?;
+        let dx_buf = metal_buffer_ref(&dx_dev_buf, "conv2d_backward_input_device: output")?;
+
+        for i in 0..plan.call_count() {
+            let call = plan.call(i);
+            gemm.encode_strided_bias_act_prepared_with_c_offset(
+                &ctx,
+                w_buf,
+                call.a_offset,
+                call.a_layout,
+                g_buf,
+                call.b_offset,
+                call.b_layout,
+                None,
+                false,
+                &d_col,
+                call.c_offset,
+                call.m,
+                call.n,
+                call.k,
+                Some(token),
+            )
+            .map_err(launch)?;
+        }
+        ic.encode_col2im_resident_tracked(&ctx, &d_col, dx_buf, &plan.dims, token)
+            .map_err(launch)?;
+        Ok(dx_dev_buf)
+    }
+
     /// [`BackendOps::max_pool2d_forward_device_tracked`] の本体（イシュー #4515・親 #4488。承認記録
     /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-6・§15）。
     ///
@@ -4965,6 +5175,33 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.conv2d_forward_device_impl(input, weight, bias, params, act, token)
+    }
+
+    /// [`BackendOps::conv2d_backward_weight_device_tracked`] の Metal オーバーライド（イシュー #4514）。
+    /// 本体は `conv2d_backward_weight_device_impl`（待たない encode のみ・`token` 登録）。
+    fn conv2d_backward_weight_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.conv2d_backward_weight_device_impl(input, g, params, grad, offsets, token)
+    }
+
+    /// [`BackendOps::conv2d_backward_input_device_tracked`] の Metal オーバーライド（イシュー #4514）。
+    /// 本体は `conv2d_backward_input_device_impl`（待たない encode のみ・`token` 登録）。
+    fn conv2d_backward_input_device_tracked(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.conv2d_backward_input_device_impl(weight, g, input_shape, params, token)
     }
 
     /// [`BackendOps::max_pool2d_forward_device_tracked`] の Metal オーバーライド（イシュー #4515）。
