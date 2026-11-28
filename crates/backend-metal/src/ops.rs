@@ -1738,6 +1738,9 @@ impl MetalBackendOps {
     /// `activation_device_model::plan_activation_forward`（全検査を確保・encode より前に行う）→
     /// 出力の確保（REQ-14 の単一計測系列）→ encode のみ（待たない・`token` 登録）。出力は新規確保のため
     /// 入力との別名は生じない。`_into_tracked` は既定（`Unsupported`）のまま: 常駐チェーンは確保版へ落ちる。
+    ///
+    /// `numel == 0` の契約（#4564 で CPU・CUDA と突き合わせ済み。監査記録 §22.4）: plan が shape・offset・範囲を
+    /// 検査した後、確保版は同 shape の空バッファを成功で返す（encode しない）。CPU・CUDA も同じ。
     fn activation_forward_device_impl(
         &self,
         act: Activation,
@@ -1772,6 +1775,8 @@ impl MetalBackendOps {
 
     /// [`BackendOps::activation_backward_device_tracked`] の本体（`activation_forward_device_impl` と同じ
     /// 手順・同じ承認範囲）。`g` は格納形 rank 2 で `g_layout` に従い読み、`src` は論理形と一致させる。
+    /// 空形状の契約は forward と同じ。backward カーネルは view 範囲外で status を返さず 0 を書くため、範囲の防御は
+    /// `plan_activation_backward` だけが担う（#4564）。
     fn activation_backward_device_impl(
         &self,
         act: Activation,
@@ -3152,9 +3157,12 @@ impl MetalBackendOps {
     /// # 失敗の境界（fail-closed。いずれも最初の確保・書き込みより前）
     /// device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・
     /// u32／i32 の上限・view 範囲。空形状と、Tape の射影・head GEMM が split-K 経路へ振り向けられる
-    /// 形状（forward と同じ判定）は `Unsupported`。**backward が拒否する形状の集合は forward と同じ**
+    /// 形状（forward と同じ判定）は `Unsupported`。**`Unsupported` として拒否する形状の集合は forward と同じ**
     /// （学習チェーンは書き込み後の `Unsupported` を poison に変えるため、backward だけが余分に拒否する形を作らない）。
     /// backward 固有の GEMM は Tape 側も classic の strided カーネル（NT／TN・`gemm_batched`）なので拒否しない。
+    /// 別名（`grads` の裏の MTLBuffer が input・upstream・weight・bias のいずれかと同一）は形状ではなく契約違反として
+    /// `InvalidArgument` で拒否する（多層防御。`mha_device_model::check_grads_not_aliased`。#4564）。確保版へ落ちる合図の
+    /// `Unsupported` は使わない。
     ///
     /// # 同期・生存契約
     /// 待たない（`download`／`synchronize` しない）。`token` は全 `ctx.encode` へ渡す（L3）。scratch は
@@ -3192,7 +3200,7 @@ impl MetalBackendOps {
         let up_handle = upstream
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
-        grads
+        let grads_handle = grads
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
         let len_of =
@@ -3275,6 +3283,32 @@ impl MetalBackendOps {
                 None => None,
             });
         }
+
+        // 多層防御（#4564）: `grads`（書き込み先）の裏の MTLBuffer が読み取り専用の入力系と同一なら、
+        // GPU 上で読み書きが競合するため最初の確保・encode より前に `InvalidArgument` で拒否する。
+        // `grad_numel > 0` は plan が保証している。id の作り方は `encoder_args::check_buffer_args` と同じ。
+        let grads_buf = grads_handle
+            .buffer
+            .as_ref()
+            .ok_or_else(|| missing("grads"))?;
+        let buf_id = |b: &MetalBuffer| std::ptr::from_ref(b.raw()).cast::<()>() as usize;
+        let mut alias_others: Vec<(&'static str, usize)> =
+            vec![("input", buf_id(x_buf)), ("upstream", buf_id(up_buf))];
+        for (name, b) in ["q_weight", "k_weight", "v_weight", "out_weight"]
+            .into_iter()
+            .zip(&w_bufs)
+        {
+            alias_others.push((name, buf_id(b)));
+        }
+        for (name, b) in ["q_bias", "k_bias", "v_bias", "out_bias"]
+            .into_iter()
+            .zip(&b_bufs)
+        {
+            if let Some(b) = b {
+                alias_others.push((name, buf_id(b)));
+            }
+        }
+        crate::mha_device_model::check_grads_not_aliased(buf_id(grads_buf), &alias_others)?;
 
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
         let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());

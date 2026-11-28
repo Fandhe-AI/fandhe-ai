@@ -2715,31 +2715,25 @@ impl MetalGemm {
             return Err(MetalError::DimProductOverflow);
         }
         let dims = validate_effective_dims(m, n, k)?;
-        if self.split_k_auto_enabled
-            && SPLIT_K_NUMERIC_CONTRACT_APPROVED
-            && crate::split_k_runtime::split_k_enabled()
+        if self.split_k_auto_gates_open()
+            && let Some(plan) = self.split_k_route_for_effective(ctx, m, n, k)
         {
-            let core = ctx.verified_tile_table_device();
-            if let tile::GemmRoute::SplitK(plan) =
-                tile::select_route_for_verified_device(m, n, k, core)
-            {
-                let a_layout = MatrixLayout {
-                    rows: m,
-                    cols: k,
-                    ld: k,
-                    transposed: false,
-                };
-                let b_layout = MatrixLayout {
-                    rows: k,
-                    cols: n,
-                    ld: n,
-                    transposed: false,
-                };
-                self.dispatch_split_k_strided_prepared_with_plan(
-                    ctx, a_buf, 0, a_layout, b_buf, 0, b_layout, c_buf, m, n, k, plan,
-                )?;
-                return Ok(true);
-            }
+            let a_layout = MatrixLayout {
+                rows: m,
+                cols: k,
+                ld: k,
+                transposed: false,
+            };
+            let b_layout = MatrixLayout {
+                rows: k,
+                cols: n,
+                ld: n,
+                transposed: false,
+            };
+            self.dispatch_split_k_strided_prepared_with_plan(
+                ctx, a_buf, 0, a_layout, b_buf, 0, b_layout, c_buf, m, n, k, plan,
+            )?;
+            return Ok(true);
         }
         let (cfg, profile) = self.classic_plan(ctx, m, n, k);
         self.encode_tiled_by_class_with_profile(
@@ -2775,22 +2769,45 @@ impl MetalGemm {
         n: usize,
         k: usize,
     ) -> bool {
-        if !(self.split_k_auto_enabled
+        // 判定式は `dispatch_auto_resident`・`dispatch_auto_with_route_impl` と
+        // ヘルパー（`split_k_auto_gates_open`・`split_k_route_for_effective`）を
+        // 共有する（#4564。複製による食い違いの防止）。判定から実 dispatch までの間に
+        // 実行時トグルが切り替わる余地は従来どおり残る（既存の前提）。
+        self.split_k_auto_gates_open()
+            && self
+                .split_k_route_for_effective(ctx, pad8(m), pad8(n), pad8(k))
+                .is_some()
+    }
+
+    /// split-K 自動経路の 3 段ゲート（`split_k_auto_enabled`・
+    /// `SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル
+    /// `split_k_runtime::split_k_enabled()`）の唯一の実装点（#4564）。
+    /// `dispatch_auto_resident`・`auto_route_is_split_k`・
+    /// `dispatch_auto_with_route_impl` が共有する。
+    fn split_k_auto_gates_open(&self) -> bool {
+        self.split_k_auto_enabled
             && SPLIT_K_NUMERIC_CONTRACT_APPROVED
-            && crate::split_k_runtime::split_k_enabled())
-        {
-            return false;
+            && crate::split_k_runtime::split_k_enabled()
+    }
+
+    /// 実効次元（8 の倍数）に対する経路選択が split-K なら、その plan を返す（#4564）。
+    /// 3 段ゲートの判定は呼び出し側が `split_k_auto_gates_open` で先に行う。
+    fn split_k_route_for_effective(
+        &self,
+        ctx: &MetalContext,
+        m_eff: usize,
+        n_eff: usize,
+        k_eff: usize,
+    ) -> Option<tile::SplitKPlan> {
+        match tile::select_route_for_verified_device(
+            m_eff,
+            n_eff,
+            k_eff,
+            ctx.verified_tile_table_device(),
+        ) {
+            tile::GemmRoute::SplitK(plan) => Some(plan),
+            _ => None,
         }
-        let (m_eff, n_eff, k_eff) = (pad8(m), pad8(n), pad8(k));
-        matches!(
-            tile::select_route_for_verified_device(
-                m_eff,
-                n_eff,
-                k_eff,
-                ctx.verified_tile_table_device()
-            ),
-            tile::GemmRoute::SplitK(_)
-        )
     }
 
     /// classic 経路のタイル構成とゲート組を決める（イシュー #4160）。fresh（
@@ -2939,10 +2956,7 @@ impl MetalGemm {
         // （`facade::set_metal_split_k_gemm_enabled` から委譲される
         // プロセスワイドな設定。`split_k_runtime` モジュール冒頭
         // コメントの契約参照）。
-        if self.split_k_auto_enabled
-            && SPLIT_K_NUMERIC_CONTRACT_APPROVED
-            && crate::split_k_runtime::split_k_enabled()
-        {
+        if self.split_k_auto_gates_open() {
             validate_dims(a, b, m, n, k)?;
             let (m_eff, n_eff, k_eff) = (pad8(m), pad8(n), pad8(k));
             // `dispatch_variant`（classic 経路）が実効次元確定後に必ず通す
@@ -2953,9 +2967,7 @@ impl MetalGemm {
             // なしでスクラッチ確保サイズへ使うため、その手前で桁あふれを
             // 検出しておく必要がある。
             validate_effective_dims(m_eff, n_eff, k_eff)?;
-            let core = ctx.verified_tile_table_device();
-            let decision = tile::select_route_for_verified_device(m_eff, n_eff, k_eff, core);
-            if let tile::GemmRoute::SplitK(plan) = decision {
+            if let Some(plan) = self.split_k_route_for_effective(ctx, m_eff, n_eff, k_eff) {
                 let (out, executed_route) = self
                     .dispatch_split_k_auto_padded(ctx, a, b, m, n, k, m_eff, n_eff, k_eff, plan)?;
                 // `select_route_for_device` の事前判定（`should_split_k`
@@ -5758,9 +5770,14 @@ fn encode_dispatch_bias_act(
     let bias_byte_offset = bias_offset * std::mem::size_of::<f32>();
     let c_byte_offset = c_offset * std::mem::size_of::<f32>();
 
-    // SAFETY: FFI 境界 1/2。`encode_dispatch` の同種コメントと同一の
-    // 契約（`a_buf`/`b_buf`/`bias_buf`/`c_buf` は `dispatch_sync` の同期
-    // 完了まで呼び出し元スタックフレームで生存する）。
+    // SAFETY: FFI 境界 1/2（承認記録 MT-16）。`a_buf`/`b_buf`/`bias_buf`/
+    // `c_buf` の生存前提は呼び出し元で 2 種類ある。(1) `dispatch_sync`
+    // 経路（`run_tiled_bias_act_f32` 系）は呼び出し元スタックフレームで
+    // 同期完了まで生存する。(2) `ctx.encode` 経路（encode-only 入口）は
+    // `resources` として渡した全バッファを `Batch::in_flight` が GPU 完了
+    // 〈`synchronize`〉まで retain する（L1）。範囲検査は呼び出し元
+    // （`dispatch_bias_act_prepared`・`validate_strided_dims_impl`／
+    // `required_span`）が済ませている。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(a_buf.raw()), a_byte_offset, 0);
         encoder.setBuffer_offset_atIndex(Some(b_buf.raw()), b_byte_offset, 1);
@@ -5768,8 +5785,9 @@ fn encode_dispatch_bias_act(
         encoder.setBuffer_offset_atIndex(Some(c_buf.raw()), c_byte_offset, 3);
     }
 
-    // SAFETY: FFI 境界 2/2。`encode_dispatch` の同種コメントと同一の
-    // 契約（各ローカル変数は本呼び出し中生存し、型・バイト数は
+    // SAFETY: FFI 境界 2/2（承認記録 MT-16）。`setBytes` は呼び出し時に
+    // 値を即時複製するため生存前提は要らない（`dispatch_sync`／`ctx.encode`
+    // 共通）。各ローカル変数は本呼び出し中生存し、型・バイト数は
     // `shaders/gemm.metal::gemm_tiled_bias_act` の
     // `constant Dims&`/`constant int&` 宣言と一致させている）。
     unsafe {
@@ -5866,16 +5884,17 @@ fn encode_dispatch_bias_grad_reduce(
     let b_byte_offset = b_offset * std::mem::size_of::<f32>();
     let bias_byte_offset = bias_offset * std::mem::size_of::<f32>();
 
-    // SAFETY: FFI 境界 1/2。`encode_dispatch_bias_act` の同種コメントと
-    // 同一の契約（`b_buf`/`out_buf` は `ctx.encode` の `resources` として retain され、GPU 完了
-    // 〈`synchronize`〉まで生存する。承認記録 MT-17・L1・L2。呼び出し元
+    // SAFETY: FFI 境界 1/2（承認記録 MT-17）。`b_buf`/`out_buf` は
+    // `ctx.encode` の `resources` として `Batch::in_flight` に retain され、
+    // GPU 完了〈`synchronize`〉まで生存する（L1・L2）。呼び出し元
     // `encode_weight_and_bias_grad_with_offsets`／`encode_bias_grad_reduces_with_offsets` が範囲検査済み）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(b_buf.raw()), b_byte_offset, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), bias_byte_offset, 1);
     }
-    // SAFETY: FFI 境界 2/2。`encode_dispatch_bias_act` の同種コメントと
-    // 同一の契約（`params` はローカル変数、長さは `size_of::
+    // SAFETY: FFI 境界 2/2（承認記録 MT-17）。`setBytes` は即時複製の
+    // ため生存前提は要らない（`encode_dispatch_bias_act` の 2/2 と同じ）。
+    // `params` はローカル変数、長さは `size_of::
     // <BiasGradReduceParams>()` と一致し `shaders/gemm.metal::
     // gemm_bias_grad_reduce_f32` の `constant BiasGradReduceParams&`
     // 宣言と一致させている）。
@@ -6026,8 +6045,10 @@ fn encode_dispatch_tiled(
     let b_byte_offset = b_offset * std::mem::size_of::<f32>();
 
     // SAFETY: `encode_dispatch` の SAFETY コメント（FFI 境界 1/2）と同一の
-    // 契約。`a_buf`/`b_buf`/`c_buf` は `dispatch_sync` の同期完了まで
-    // 呼び出し元スタックフレームで生存する。
+    // 契約（承認記録 MT-16）。`a_buf`/`b_buf`/`c_buf` は `dispatch_sync`
+    // 経路では呼び出し元スタックフレームで同期完了まで生存し、`ctx.encode`
+    // 経路（`encode_tiled_plan` 経由）では `resources` が GPU 完了まで
+    // retain する（L1）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(a_buf.raw()), a_byte_offset, 0);
         encoder.setBuffer_offset_atIndex(Some(b_buf.raw()), b_byte_offset, 1);

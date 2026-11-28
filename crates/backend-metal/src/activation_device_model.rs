@@ -114,6 +114,8 @@ pub struct ActBackwardPlan {
 }
 
 /// backward の形状・layout・offset・バッファ長を検証する（encode より前）。
+/// backward カーネルは view の範囲外で status を返さず 0 を書くだけなので、範囲（`g_end`・`v_end` が
+/// 論理長に収まること）の防御はこの plan だけが担う。plan を通さずに起動してはならない（#4564）。
 /// 形状契約は [`plan_relu_mask`] と同じ（`g` は格納形 rank 2、`src` は論理形と一致）。
 pub fn plan_activation_backward(
     g_shape: &[usize],

@@ -673,9 +673,41 @@ pub fn tiled_gemm_model(
     out
 }
 
+/// MHA backward の `grads` の裏のバッファが、読み取り専用の入力系（input・upstream・weight・bias）の
+/// 裏のバッファと同一なら `InvalidArgument` で拒否する（多層防御。#4564・監査記録 §21.2 の P2）。
+///
+/// 同じ MTLBuffer を GPU が読みながら書くと結果が壊れる。`ops.rs` の
+/// `multihead_attention_backward_device_impl` が最初の確保・encode より前に呼ぶ。`id` は
+/// `MetalBuffer::raw()` のポインタ値（`encoder_args::check_buffer_args` と同じ作り方）で、
+/// `None`（bias なし）は呼び出し側が比較対象に入れない。`Unsupported` は確保版へ落ちる合図として
+/// 消費されるため、契約違反であるここでは使わない。
+pub fn check_grads_not_aliased(
+    grads_id: usize,
+    others: &[(&'static str, usize)],
+) -> Result<(), BackendError> {
+    for (name, id) in others {
+        if *id == grads_id {
+            return Err(invalid(format!(
+                "multihead_attention_backward_device: grads aliases the {name} buffer (read-only inputs must not share a buffer with grads)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grads_alias_check_accepts_distinct_and_rejects_same() {
+        assert!(check_grads_not_aliased(1, &[("input", 2), ("upstream", 3)]).is_ok());
+        assert!(check_grads_not_aliased(1, &[]).is_ok());
+        assert!(matches!(
+            check_grads_not_aliased(3, &[("input", 2), ("out_bias", 3)]),
+            Err(BackendError::InvalidArgument(m)) if m.contains("out_bias")
+        ));
+    }
 
     fn spec(shape: &[usize], offset: usize, buf_len: usize) -> ViewSpec<'_> {
         ViewSpec {

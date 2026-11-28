@@ -735,3 +735,45 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 3. MT-4（im2col）を、転置器として流用すること（#4550 の転置 g、#4548 の db）
 4. `rows == 0` のときに `layer_norm_bwd_dwdb_f32` を起動すること（#4550。dγ・dβ に +0 を書くだけ）
 
+## 22. #4564（事後監査の P2）の対応結果
+
+### 22.1 経緯
+
+§21.2 の事後監査で出た P2 7 件を #4564 で直した。`unsafe` の増減は 0（`crates/backend-metal/src` 全体で 184 → 184。`gemm.rs` 20・`encoder_args.rs` 3・`ops.rs` 0・`im2col.rs` 4 で不変）。`shaders/` の差分は 0（条件 6）。tolerance・閾値・baseline は変えていない。実機は未検証（#4520）。
+
+### 22.2 変更の内訳
+
+| 項目 | ファイル | 内容 |
+|------|----------|------|
+| MT-16・MT-17 の SAFETY | `gemm.rs` | `dispatch_sync`（関数スコープ）と `ctx.encode`（`resources` の retain。L1）を併記し、行 ID を引用した。`setBytes` は即時複製で生存前提が要らないと明記した |
+| モジュール doc | `encoder_args.rs` | `unsafe` の内訳を MT-1・MT-2（移設で 0）・MT-3（+1）・MT-8〜MT-10 の置き換え（−3）に直した |
+| split-K 判定の共通化 | `gemm.rs` | `split_k_auto_gates_open`・`split_k_route_for_effective` に集約した。順序と結果は変えていない |
+| MHA backward の別名検査 | `ops.rs`・`mha_device_model.rs` | `grads` の裏の MTLBuffer が input・upstream・weight・bias と同一なら `InvalidArgument`。最初の確保・`cached_context` より前に判定する。`Unsupported` は確保版へ落ちる合図のため使わない |
+| 活性化 backward の範囲防御 | `activation_chain.rs`・`activation_device_model.rs` | カーネルは範囲外で status を返さず 0 を書くため、防御は `plan_activation_backward` だけであることを doc に書いた |
+| im2col の連結 view | `im2col.rs` | `input.len() == in_numel` の厳密要求により view は常に `Err` になることを doc に書いた。検査は緩めない |
+
+### 22.3 SAFETY の棚卸し
+
+| 関数 | 呼び出し元 | 生存前提 | 本 PR |
+|------|-----------|----------|-------|
+| `encode_dispatch_bias_act` | `dispatch_sync`・`ctx.encode` | 併記 | 直した |
+| `encode_dispatch_bias_grad_reduce` | `ctx.encode` | `resources` の retain | 参照先を自己完結に直した |
+| `encode_dispatch_tiled` | `dispatch_sync`・`ctx.encode`（`encode_tiled_plan` 経由） | 併記 | 直した |
+| `encode_dispatch`・`encode_dispatch_f16`・`encode_splitk_reduce`・`encode_dispatch_tiled_f16` | `dispatch_sync` | 関数スコープ | 変更なし（`dispatch_sync` 専用） |
+| `encode_dispatch_tiled_hfrag` | 両方 | 既に併記 | 変更なし |
+
+### 22.4 `numel == 0` の突き合わせ（活性化 forward・backward）
+
+| バックエンド | 確保版 | `_into` 版 |
+|--------------|--------|-----------|
+| Metal | plan が shape・offset・範囲を検査した後、同 shape の空バッファを成功で返す（encode しない） | 既定の `Unsupported` |
+| CPU | device・ハンドル型を検査した後、空の `Vec` を同 shape で包んで返す | `Unsupported` |
+| CUDA | ハンドル型・世代・poison を検査した後、`alloc_zeroed` で同 shape を返す | `Unsupported` |
+
+確保版が同 shape の空バッファを成功で返す点で 3 者は揃っている。違うのは空形状のときの前段検査（Metal は offset の範囲、CUDA は世代、CPU はハンドル）だけで、不一致は見つからなかった。
+
+### 22.5 申し送り
+
+- #4517 で `shapes_buf`（`MetalIndexBuffer`・`constant uint*`）を offset 付きで結線する場合の前提: MT-3（`set_buffer_arg_at`／`check_buffer_args`）は `&MetalBuffer` だけを受け、`MetalIndexBuffer` を受ける口がない（§12 条件 1 は両方を受ける形を想定していた）。offset 付きで結線するには MT-3 の拡張（新しい `unsafe` の要否を含む）を別に承認する必要がある。offset 0 のまま MT-1 で結線する場合は、`resources` へ `.raw()` で渡し忘れないことが L1 の前提になる。本 PR では実装しない
+- security-auditor の再監査結果は PR 本文に記す
+
