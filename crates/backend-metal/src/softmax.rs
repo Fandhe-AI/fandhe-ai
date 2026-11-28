@@ -170,36 +170,7 @@ impl MetalSoftmax {
         let rows_u = rows as u32;
         let hidden_u = hidden as u32;
 
-        let (pipeline, grid_size) = match route {
-            RowKernelRoute::OnePass => {
-                let grid_size = ctx.occupancy_params().map_or_else(
-                    || row_kernel::derive_persistent_grid_fallback(rows_u),
-                    |p| {
-                        row_kernel::derive_persistent_grid(
-                            p.gpu_core_count,
-                            p.max_threadgroup_memory_bytes,
-                            ONEPASS_SMEM_BYTES_PER_GROUP,
-                            rows_u,
-                        )
-                    },
-                );
-                (onepass, grid_size)
-            }
-            RowKernelRoute::TwoPass => {
-                let grid_size = ctx.occupancy_params().map_or_else(
-                    || row_kernel::derive_persistent_grid_fallback(rows_u),
-                    |p| {
-                        row_kernel::derive_persistent_grid(
-                            p.gpu_core_count,
-                            p.max_threadgroup_memory_bytes,
-                            0,
-                            rows_u,
-                        )
-                    },
-                );
-                (twopass, grid_size)
-            }
-        };
+        let (pipeline, grid_size) = select_pipeline_and_grid(ctx, route, rows_u, onepass, twopass);
 
         ctx.dispatch_sync(|encoder| {
             encode_softmax_dispatch(
@@ -208,6 +179,97 @@ impl MetalSoftmax {
         })?;
 
         Ok(out_buf.read_to_vec())
+    }
+}
+
+/// 経路（1 パス／2 パス）に応じたパイプラインと persistent grid 幅を決める（`run_row_kernel_f32` と
+/// [`MetalSoftmax::encode_softmax_resident_tracked`] の共有。イシュー #4518 で切り出した。式は切り出し前と
+/// 同一で、ホスト経路の挙動は変えない）。
+fn select_pipeline_and_grid<'p>(
+    ctx: &MetalContext,
+    route: RowKernelRoute,
+    rows_u: u32,
+    onepass: &'p objc2::rc::Retained<MtlPipeline>,
+    twopass: &'p objc2::rc::Retained<MtlPipeline>,
+) -> (&'p objc2::rc::Retained<MtlPipeline>, u32) {
+    match route {
+        RowKernelRoute::OnePass => {
+            let grid_size = ctx.occupancy_params().map_or_else(
+                || row_kernel::derive_persistent_grid_fallback(rows_u),
+                |p| {
+                    row_kernel::derive_persistent_grid(
+                        p.gpu_core_count,
+                        p.max_threadgroup_memory_bytes,
+                        ONEPASS_SMEM_BYTES_PER_GROUP,
+                        rows_u,
+                    )
+                },
+            );
+            (onepass, grid_size)
+        }
+        RowKernelRoute::TwoPass => {
+            let grid_size = ctx.occupancy_params().map_or_else(
+                || row_kernel::derive_persistent_grid_fallback(rows_u),
+                |p| {
+                    row_kernel::derive_persistent_grid(
+                        p.gpu_core_count,
+                        p.max_threadgroup_memory_bytes,
+                        0,
+                        rows_u,
+                    )
+                },
+            );
+            (twopass, grid_size)
+        }
+    }
+}
+
+impl MetalSoftmax {
+    /// 最終軸 softmax（`x` は `[rows, hidden]` の行優先連続バッファ）を**待たずに積む**
+    /// （イシュー #4518。承認記録 §12 の MT-11。常駐チェーンの MHA forward が scores → weights に使う）。
+    ///
+    /// 検証（`validate_row_kernel_launch`）・経路選択（`select_route`）・persistent grid 導出・起動は
+    /// [`MetalSoftmax::run_softmax_f32`] と同一で、既存の `encode_softmax_dispatch`（インライン `unsafe`）を
+    /// コードを変えずに呼ぶ。違いは生存前提だけ（`dispatch_sync` 完了まで → `ctx.encode` の `resources`
+    /// による retain。L1）。`token` は `encode` と同一ロック区間で登録する（L3）。
+    /// `x`・`out` の長さは `rows * hidden` とちょうど一致しなければならない。`rows == 0 || hidden == 0` は
+    /// 何も積まない。
+    pub(crate) fn encode_softmax_resident_tracked(
+        &self,
+        ctx: &MetalContext,
+        x: &MetalBuffer,
+        out: &MetalBuffer,
+        rows: usize,
+        hidden: usize,
+        token: &fandhe_ai_tensor_core::DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        row_kernel::validate_row_kernel_launch(rows, hidden, x.len(), None, None)
+            .map_err(map_validation_error)?;
+        if out.len() != x.len() {
+            return Err(MetalError::InvalidElementwiseShape {
+                detail: format!(
+                    "softmax(resident): out_len={} != x_len={}",
+                    out.len(),
+                    x.len()
+                ),
+            });
+        }
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let route = row_kernel::select_route(hidden);
+        let rows_u = rows as u32;
+        let hidden_u = hidden as u32;
+        let (pipeline, grid_size) =
+            select_pipeline_and_grid(ctx, route, rows_u, &self.onepass, &self.twopass);
+        ctx.encode(
+            "softmax_resident",
+            &[x.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encode_softmax_dispatch(encoder, pipeline, x, out, rows_u, hidden_u, grid_size);
+            },
+        )
     }
 }
 
@@ -228,7 +290,10 @@ fn encode_softmax_dispatch(
     encoder.setComputePipelineState(pipeline);
 
     // SAFETY: FFI 境界 1/2。`crate::rmsnorm::encode_rmsnorm_dispatch` と
-    // 同じ「生存中の参照を保持するのみ」契約。
+    // 同じ「生存中の参照を保持するのみ」契約。`x_buf`／`out_buf` の生存は、ホスト経路
+    // （`run_row_kernel_f32`）では呼び出し元 `ctx.dispatch_sync` の完了まで、常駐経路
+    // （`encode_softmax_resident_tracked`。承認記録 §12 の MT-11・§4.3 の L1）では `ctx.encode` の
+    // `resources` による retain が保証する。ブロック数・引数・挙動は不変。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(x_buf.raw()), 0, 0);
         encoder.setBuffer_offset_atIndex(Some(out_buf.raw()), 0, 1);

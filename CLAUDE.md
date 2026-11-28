@@ -62,6 +62,7 @@ fandhe-ai/
 │   ├── clippy-nocache-schedule.yml # キャッシュなしフルビルド clippy の定期検証・失敗時 Issue 可視化
 │   ├── release.yml          # crates.io publish（workflow_dispatch + `CARGO_REGISTRY_TOKEN`・environment `crates-io-release` 承認ゲート。手順は `docs/crates-io-publishing-order.md` §9〜11・`.claude/rules/ci.md` release.yml 節）
 │   ├── update-external.yml  # docs/spec・.claude/skills の自動追従
+│   ├── main-red-notify.yml  # main の CI（push）が success 以外なら Issue で通知・緑に戻ったら close（workflow_run。Fandhe-AI/actions main-red-issue を `@latest` 呼び出し）
 │   └── docs-site.yml        # GitHub Pages ビルド・デプロイ（Fandhe-AI/actions `pages-deploy.yml` 呼び出し）
 ├── site/                    # GitHub Pages 公開原稿（`nav.toml` + Markdown。`docs/spec` の内容は含めない）
 ├── .claude/

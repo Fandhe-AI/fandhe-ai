@@ -608,6 +608,15 @@ pub mod buffer_arg_model;
 // 常駐チェーンの LayerNorm（forward・backward）の検査・計画の純関数モデル（イシュー #4516）。
 // `conv_forward_model`・`max_pool_device_model` と同じ設計判断で FFI に触れないため cfg なし。
 pub mod layer_norm_device_model;
+// 常駐チェーンの MultiheadAttention forward の検査・dispatch 計画の純関数モデル（イシュー #4518）。
+// `conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
+pub mod mha_device_model;
+// 常駐チェーンの MultiheadAttention forward が使う新設カーネル（scale・head 結合）の起動 API（イシュー #4518）。
+#[cfg(target_os = "macos")]
+pub mod mha;
+// 常駐チェーンの MultiheadAttention backward が使う新設カーネル（softmax VJP・加算）の起動 API（イシュー #4519）。
+#[cfg(target_os = "macos")]
+pub mod mha_backward;
 // Conv2d の im2col／col2im（`torch.nn.functional.unfold` の grouped 版
 // 相当・その随伴）起動 API（イシュー #1768・親 #1644）。`scan.rs`・
 // `constant_pad.rs` と同じ「カーネル起動は macOS 限定・ホストモデルは
@@ -750,6 +759,12 @@ pub mod adam_model;
 // 検証・ホストモデル。`adam_model` と同じ設計判断で `objc2` 系 FFI に
 // 触れないため cfg なし（Linux CI でも単体テストが回る）。
 pub mod relu_mask_model;
+// 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU。イシュー #4522）の検査・計画・生成ソースの純関数モデル。
+// `relu_mask_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI でも単体テストが回る）。
+pub mod activation_device_model;
+// 同部品の起動 API（`activation_chain.rs`。macOS 限定）。
+#[cfg(target_os = "macos")]
+pub mod activation_chain;
 #[cfg(target_os = "macos")]
 pub(crate) mod sgd;
 // デバイス常駐 KV（K-3。イシュー #3111）の起動 API（`sgd` と同じ構成。`objc2` 系 FFI に

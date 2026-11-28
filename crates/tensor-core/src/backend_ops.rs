@@ -4649,7 +4649,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と CUDA
-    /// （#4507）がオーバーライドする。Metal・ROCm は未実装）。
+    /// （#4507）・Metal（#4518）がオーバーライドする。ROCm は未実装）。
     fn multihead_attention_forward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4676,8 +4676,8 @@ pub trait BackendOps {
     ///   書き込みより前に行い、`Err` のとき `grads` も出力も 1 要素も変えない（all-or-nothing）。
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU のみが
-    /// オーバーライドする。CUDA・Metal・ROCm は未実装）。
+    /// [`BackendError::Unsupported`]（黙示のホストフォールバックを作らない fail-safe。CPU と Metal（#4519）が
+    /// オーバーライドする。CUDA・ROCm は未実装）。
     fn multihead_attention_backward_device_tracked(
         &self,
         _input: &DeviceBuffer<f32>,
@@ -4854,6 +4854,8 @@ pub trait BackendOps {
     /// # 既定実装
     /// [`BackendError::Unsupported`]。トークンなしの encode-only 入口は作らない（設計 §5）。
     /// `token` は失敗の共有セル（`relu_backward_mask_device_tracked` と同じ扱い）。
+    /// Metal はこの確保版と [`Self::activation_backward_device_tracked`] をオーバーライドする（イシュー #4522）。
+    /// `_into_tracked` の 2 本は既定のままで、チェーンは確保版へ落ちる。
     fn activation_forward_device_tracked(
         &self,
         _act: Activation,
