@@ -175,8 +175,96 @@ pub(in crate::compat) fn chain_nodes<'a, 't>(
     leaves: &'a [ResidentLeaf<'t>],
 ) -> Option<Vec<ResidentChainNode<'a, 't>>> {
     let mut cur = leaves.iter();
-    let mut out = Vec::with_capacity(nodes.len());
+    let mut out: Vec<ResidentChainNode<'a, 't>> = Vec::with_capacity(nodes.len());
     for n in nodes {
+        // TransformerEncoder（#4498）は 7 ノードへ展開して追加し、次のノードへ進む。
+        if let FitOnNode::TransformerEncoder {
+            num_heads,
+            mha_bias,
+            linear1_bias,
+            linear2_bias,
+            norm1_weight,
+            norm1_bias,
+            norm1_eps,
+            norm2_weight,
+            norm2_bias,
+            norm2_eps,
+            ..
+        } = *n
+        {
+            // 葉は `TransformerEncoderLayer::named_parameters` の順（self_attn → linear1 → linear2 →
+            // norm1 → norm2）に並ぶが、チェーンのノード順は MHA → Residual → norm1 → linear1 → linear2 →
+            // Residual → norm2 で異なる。先に葉を名前付きで取り出してからノードを組む。
+            let q_weight = cur.next()?;
+            let q_bias = if mha_bias { Some(cur.next()?) } else { None };
+            let k_weight = cur.next()?;
+            let k_bias = if mha_bias { Some(cur.next()?) } else { None };
+            let v_weight = cur.next()?;
+            let v_bias = if mha_bias { Some(cur.next()?) } else { None };
+            let out_weight = cur.next()?;
+            let out_bias = if mha_bias { Some(cur.next()?) } else { None };
+            let l1_weight = cur.next()?;
+            let l1_bias = if linear1_bias {
+                Some(cur.next()?)
+            } else {
+                None
+            };
+            let l2_weight = cur.next()?;
+            let l2_bias = if linear2_bias {
+                Some(cur.next()?)
+            } else {
+                None
+            };
+            let n1_weight = if norm1_weight {
+                Some(cur.next()?)
+            } else {
+                None
+            };
+            let n1_bias = if norm1_bias { Some(cur.next()?) } else { None };
+            let n2_weight = if norm2_weight {
+                Some(cur.next()?)
+            } else {
+                None
+            };
+            let n2_bias = if norm2_bias { Some(cur.next()?) } else { None };
+            // skip 元は「この層への入力」＝展開前に出力済みのノード数（Flatten より後ろの TEL は
+            // `validate_flatten` が拒否するため、チェーンのノード添字と一致する）。
+            let k = out.len();
+            out.push(ResidentChainNode::MultiheadAttention {
+                q_weight,
+                q_bias,
+                k_weight,
+                k_bias,
+                v_weight,
+                v_bias,
+                out_weight,
+                out_bias,
+                num_heads,
+            });
+            out.push(ResidentChainNode::Residual { start: k });
+            out.push(ResidentChainNode::LayerNorm {
+                weight: n1_weight,
+                bias: n1_bias,
+                eps: norm1_eps,
+            });
+            out.push(ResidentChainNode::Linear {
+                weight: l1_weight,
+                bias: l1_bias,
+                act: Activation::Relu,
+            });
+            out.push(ResidentChainNode::Linear {
+                weight: l2_weight,
+                bias: l2_bias,
+                act: Activation::None,
+            });
+            out.push(ResidentChainNode::Residual { start: k + 3 });
+            out.push(ResidentChainNode::LayerNorm {
+                weight: n2_weight,
+                bias: n2_bias,
+                eps: norm2_eps,
+            });
+            continue;
+        }
         out.push(match *n {
             FitOnNode::Embedding { padding_idx, .. } => ResidentChainNode::Embedding {
                 weight: cur.next()?,
@@ -234,6 +322,8 @@ pub(in crate::compat) fn chain_nodes<'a, 't>(
             FitOnNode::Flatten {
                 start_dim, end_dim, ..
             } => ResidentChainNode::Flatten { start_dim, end_dim },
+            // 上の `if let` で処理済み。
+            FitOnNode::TransformerEncoder { .. } => return None,
         });
     }
     cur.next().is_none().then_some(out)

@@ -3982,9 +3982,10 @@ impl Sequential {
         }
     }
 
-    /// `fit_on` 専用の拒否リスト判定（イシュー #4495）。[`Self::contains_resident_unsupported_layer`]
+    /// `fit_on` 専用の拒否リスト判定（イシュー #4495・#4498）。[`Self::contains_resident_unsupported_layer`]
     /// （P5 の公開入口 `init_device_param_store` 等が使う。**変えない**）から、`fit_on` が常駐チェーンの
-    /// ノードとして受ける LayerNorm・Embedding・MultiheadAttention だけを外したもの。許可リスト
+    /// ノードとして受ける LayerNorm・Embedding・MultiheadAttention・TransformerEncoderLayer（#4498。
+    /// 内部合成の 7 ノード列）だけを外したもの。許可リスト
     /// （`fit_on_layer_plan`）の多層防御として、ノード経路を含むモデルに掛ける。
     pub(in crate::compat) fn contains_fit_on_unsupported_layer(&self) -> bool {
         self.inner.layers().iter().any(|layer| {
@@ -4003,7 +4004,6 @@ impl Sequential {
                 || layer.as_batch_norm3d().is_some()
                 || layer.as_embedding_bag().is_some()
                 || layer.as_prelu().is_some()
-                || layer.as_transformer_encoder_layer().is_some()
                 || layer.as_transformer_decoder_layer().is_some()
                 || layer.as_transformer().is_some()
                 || layer.as_unfold().is_some()

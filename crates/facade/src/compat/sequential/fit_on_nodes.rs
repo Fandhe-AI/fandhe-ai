@@ -1,4 +1,4 @@
-//! `Sequential::fit_on` の「ノード経路」（LayerNorm・Embedding・MHA を含むモデル）の計画型・静的検証・
+//! `Sequential::fit_on` の「ノード経路」（LayerNorm・Embedding・MHA・TransformerEncoder を含むモデル）の計画型・静的検証・
 //! 葉からチェーン入力への写像（イシュー #4495・#4536。決定記録 `docs/compat-gpu-fit-entry-decision.md`
 //! §9 段階 3・§17）。
 //!
@@ -55,6 +55,36 @@ pub(in crate::compat) enum FitOnNode {
         start_dim: usize,
         end_dim: usize,
     },
+    /// TransformerEncoderLayer 1 層（#4498。post-norm・FFN は ReLU・dropout なし）。計画ではまとまりで持ち、
+    /// 7 ノード列（MHA → Residual → LayerNorm → Linear(Relu) → Linear → Residual → LayerNorm）への展開は
+    /// チェーン入力を組む `fit_on_loop::chain_nodes` の中だけで行う。E1 の理由文とデバイスフラグ
+    /// （`DeviceFitCaps::transformer_encoder`）を 1 ノード単位で判定するためのまとまり。
+    TransformerEncoder {
+        layer_index: usize,
+        d_model: usize,
+        num_heads: usize,
+        dim_feedforward: usize,
+        mha_bias: bool,
+        linear1_bias: bool,
+        linear2_bias: bool,
+        norm1_weight: bool,
+        norm1_bias: bool,
+        norm1_eps: f32,
+        norm2_weight: bool,
+        norm2_bias: bool,
+        norm2_eps: f32,
+    },
+}
+
+/// MHA 系のチェーン（`mha_train`）へ入るノードか（MHA・TransformerEncoder）。MHA 列に固有の規則
+/// （Linear の活性化・CE と Adam 系の拒否・Flatten の後ろの配置）を 1 か所に集める述語。
+pub(in crate::compat) fn has_mha_chain_node(nodes: &[FitOnNode]) -> bool {
+    nodes.iter().any(|n| {
+        matches!(
+            n,
+            FitOnNode::Mha { .. } | FitOnNode::TransformerEncoder { .. }
+        )
+    })
 }
 
 /// f32 で厳密に表せる整数の上限（2^24）。Embedding の id は f32 で GPU へ置くため、これを超える範囲の
@@ -68,7 +98,8 @@ impl FitOnNode {
             | FitOnNode::LayerNorm { layer_index, .. }
             | FitOnNode::Linear { layer_index, .. }
             | FitOnNode::Mha { layer_index, .. }
-            | FitOnNode::Flatten { layer_index, .. } => layer_index,
+            | FitOnNode::Flatten { layer_index, .. }
+            | FitOnNode::TransformerEncoder { layer_index, .. } => layer_index,
         }
     }
 
@@ -79,6 +110,7 @@ impl FitOnNode {
             FitOnNode::LayerNorm { hidden, .. } => hidden,
             FitOnNode::Linear { out_features, .. } => out_features,
             FitOnNode::Mha { embed_dim, .. } => embed_dim,
+            FitOnNode::TransformerEncoder { d_model, .. } => d_model,
             // 幅を持たない（`L*d` は入力の系列長に依存し静的に決まらない）。末尾の Flatten は
             // `validate_nodes` が先に拒否するので、誤って使われても幅 0 で fail-closed になる。
             FitOnNode::Flatten { .. } => 0,
@@ -92,6 +124,7 @@ impl FitOnNode {
             FitOnNode::Linear { .. } => "Linear",
             FitOnNode::Mha { .. } => "MultiheadAttention",
             FitOnNode::Flatten { .. } => "Flatten",
+            FitOnNode::TransformerEncoder { .. } => "TransformerEncoder",
         }
     }
 }
@@ -123,7 +156,7 @@ pub(in crate::compat) fn validate_nodes(
     let Some(last) = nodes.last() else {
         return Err(unsupported(format!("{ctx}: ノード列が空（fail-closed）")));
     };
-    let has_mha = nodes.iter().any(|n| matches!(n, FitOnNode::Mha { .. }));
+    let has_mha = has_mha_chain_node(nodes);
     validate_flatten(nodes, has_mha, ctx)?;
     // 位置の規則は活性化の規則より先に判定する（原因として分かりやすい理由を先に返す）。
     if let Some((_, n)) = nodes
@@ -217,6 +250,30 @@ pub(in crate::compat) fn validate_nodes(
                     )));
                 }
             }
+            FitOnNode::TransformerEncoder {
+                layer_index,
+                d_model,
+                num_heads,
+                dim_feedforward,
+                norm1_eps,
+                norm2_eps,
+                ..
+            } => {
+                if d_model == 0 || num_heads == 0 || dim_feedforward == 0 {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（TransformerEncoder）は幅 0 のため GPU の学習ループでは未対応"
+                    )));
+                }
+                if !norm1_eps.is_finite()
+                    || norm1_eps < 0.0
+                    || !norm2_eps.is_finite()
+                    || norm2_eps < 0.0
+                {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（TransformerEncoder）の LayerNorm の eps が有限かつ 0 以上でない"
+                    )));
+                }
+            }
             // 位置・次元の規則は `validate_flatten` が先に判定済み。
             FitOnNode::Flatten { .. } => {}
         }
@@ -271,6 +328,11 @@ fn validate_flatten(nodes: &[FitOnNode], has_mha: bool, ctx: &str) -> Result<(),
             FitOnNode::Mha { layer_index, .. } if seen_flatten => {
                 return Err(unsupported(format!(
                     "{ctx}: 層 {layer_index}（MultiheadAttention）は Flatten の後に置けない"
+                )));
+            }
+            FitOnNode::TransformerEncoder { layer_index, .. } if seen_flatten => {
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {layer_index}（TransformerEncoder）は Flatten の後に置けない"
                 )));
             }
             _ => {}
