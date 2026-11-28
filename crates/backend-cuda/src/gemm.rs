@@ -5309,6 +5309,12 @@ impl CudaGemm {
         Ok(dst)
     }
 
+    /// 起動先のストリーム（常駐 Conv2d backward〈#4503〉が `CudaReduce` との同一ストリームを起動前に
+    /// 確かめるために使う。GEMM と縮約が別ストリームだと実行順が保証されない）。
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
     /// smem 転置カーネルが使えるか（常駐チェーンの MultiheadAttention〈#4507〉が、最初の起動より前に
     /// 転置の可否を確かめるために使う。使えなければ [`Self::launch_transpose_f32_into`] と同じ
     /// [`CudaError::TransposeEntryUnavailable`] を返す）。

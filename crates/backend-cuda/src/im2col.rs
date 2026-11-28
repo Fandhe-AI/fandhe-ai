@@ -32,7 +32,9 @@
 use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use fandhe_ai_tensor_core::{Conv2dParams, UnaryElementwiseOp, conv_out_len, im2col_out_shape};
+use fandhe_ai_tensor_core::{
+    Conv2dParams, UnaryElementwiseOp, conv_out_len, conv2d_out_shape, im2col_out_shape,
+};
 
 use crate::context_cache;
 use crate::device::CudaDevice;
@@ -43,6 +45,7 @@ use crate::kernels_im2col::{self, IM2COL_BLOCK_DIM};
 use crate::memory::{CudaArg, CudaArgMut, CudaStorage, readback};
 use crate::nvrtc::compile_ptx;
 use crate::pool::CudaAllocator;
+use crate::reduce::CudaReduce;
 use crate::scratch::FencedRetire;
 
 /// `value` が `i32::MAX` に収まることを検証する（カーネル引数 `int` は
@@ -469,58 +472,132 @@ impl CudaIm2col {
             });
         }
 
-        let groups = col_shape[1];
-        let k_g = col_shape[2];
-        let p = col_shape[3];
-        let shape = LaunchShape::derive(input_shape, groups, k_g, p, params)?;
+        // 常駐版 `launch_col2im_f32_into` と同じ再検査（rank・groups 整除・`cin_g >= 1`・`k_g`・`N`・`P`）を
+        // 通す（監査記録 §3 (k)・承認条件 4。`debug_assert` だけに頼る経路を作らない）。
+        let shape = validate_im2col_launch(input_shape, col_shape, params)?;
         let numel_i = validate_i32_bound(numel_out, "numel_out")?;
 
         self.with_driver_call(|| {
             let col_dev = self.stream.clone_htod(d_col)?;
             let mut out_dev = self.allocator.alloc_uninit_f32(numel_out)?;
-
-            let cfg = LaunchConfig {
-                grid_dim: ((numel_out as u32).div_ceil(IM2COL_BLOCK_DIM), 1, 1),
-                block_dim: (IM2COL_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `col_dev` は `numel_col` 要素の H2D 済みバッファ
-            // （直上の長さ検証でホストスライスと一致することを確認
-            // 済み）。`out_dev` は `numel_out` 要素確保済みでカーネルは
-            // `idx < numel`（REQ-8）を維持したまま各出力要素を 1 回
-            // だけ書く（atomic 不使用・1 スレッド 1 出力要素の入力位置
-            // 定常走査）。`d_col` への読み出し添字（`col_idx`）は
-            // カーネル内で `0 <= oh < h_out`・`0 <= ow < w_out` を
-            // 検査してから計算するため範囲外読み出しはない
-            // （`kernels_im2col.rs::COL2IM_F32` 参照）。
-            unsafe {
-                self.stream
-                    .launch_builder(&self.col2im_f32)
-                    .arg(&col_dev)
-                    .arg(&mut out_dev.as_view_mut())
-                    .arg(&shape.n_batch)
-                    .arg(&shape.cin)
-                    .arg(&shape.groups)
-                    .arg(&shape.cin_g)
-                    .arg(&shape.h_in)
-                    .arg(&shape.w_in)
-                    .arg(&shape.h_out)
-                    .arg(&shape.w_out)
-                    .arg(&shape.kh)
-                    .arg(&shape.kw)
-                    .arg(&shape.sh)
-                    .arg(&shape.sw)
-                    .arg(&shape.ph)
-                    .arg(&shape.pw)
-                    .arg(&shape.dh)
-                    .arg(&shape.dw)
-                    .arg(&shape.k_g)
-                    .arg(&shape.p)
-                    .arg(&numel_i)
-                    .launch(cfg)?;
-            }
+            // `col_dev`／`out_dev` の実長は直上までの検証済みの `numel_col`／`numel_out` と一致する。
+            self.launch_col2im_kernel(
+                &CudaArg::Slice(&col_dev),
+                &mut CudaArgMut::View(out_dev.as_view_mut()),
+                &shape,
+                numel_col,
+                numel_out,
+                numel_i,
+            )?;
             readback(&self.stream, &out_dev.as_view())
         })
+    }
+
+    /// col2im カーネルの起動を 1 か所へ集約した非公開プリミティブ（監査記録
+    /// `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` の CU-2。イシュー #4503）。
+    /// ホスト入力版 [`Self::run_col2im_f32`] と常駐版 [`Self::launch_col2im_f32_into`] の両方が通る。
+    /// `func` と起動 config は引数で受けず、常に `self.col2im_f32` と固定の 1 次元グリッドを使う
+    /// （起動先を呼び出し元から差し替えられない。承認条件 3）。
+    ///
+    /// 呼び出し元は `d_col.len() == numel_col`・`out.len() == numel_out`（等値）・
+    /// `numel_i == numel_out as i32`（`i32` 検査は `as u32` より前）を検査済みであること。本関数も
+    /// 起動の直前に同じ等値を再検査する。
+    fn launch_col2im_kernel(
+        &self,
+        d_col: &CudaArg<'_>,
+        out: &mut CudaArgMut<'_>,
+        shape: &LaunchShape,
+        numel_col: usize,
+        numel_out: usize,
+        numel_i: i32,
+    ) -> Result<(), CudaError> {
+        if usize::try_from(numel_i).ok() != Some(numel_out)
+            || out.len() != numel_out
+            || d_col.len() != numel_col
+        {
+            return Err(CudaError::InvalidIm2colShape {
+                detail: format!(
+                    "col2im launch: d_col.len()={} (expected {numel_col}) out.len()={} \
+                     numel_out={numel_out} numel_i={numel_i}",
+                    d_col.len(),
+                    out.len()
+                ),
+            });
+        }
+        let cfg = LaunchConfig {
+            grid_dim: ((numel_out as u32).div_ceil(IM2COL_BLOCK_DIM), 1, 1),
+            block_dim: (IM2COL_BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `d_col` は呼び出し元が `numel_col` 要素と等値検査済み（上でも再検査）、`out` は
+        // `numel_out` 要素と等値検査したバッファで、カーネルは `idx < numel`（REQ-8）を維持したまま
+        // 各出力要素を 1 回だけ書く（atomic 不使用・1 スレッド 1 出力要素の入力位置定常走査）。
+        // `d_col` への読み出し添字（`col_idx`）はカーネル内で `0 <= oh < h_out`・`0 <= ow < w_out` を
+        // 検査してから計算するため範囲外読み出しはない（`kernels_im2col.rs::COL2IM_F32` 参照）。
+        // `shape` は `validate_im2col_launch` 由来で全値が `i32` 範囲。入出力は別バッファ
+        // （`__restrict__` 前提。呼び出し元が分ける）。監査記録 CU-2（承認 #4501）の移設で、`unsafe` の
+        // 個数は増やしていない（`run_col2im_f32` にあったブロックを本関数へ移しただけ）。
+        unsafe {
+            let mut builder = self.stream.launch_builder(&self.col2im_f32);
+            d_col.push(&mut builder);
+            out.push(&mut builder);
+            builder
+                .arg(&shape.n_batch)
+                .arg(&shape.cin)
+                .arg(&shape.groups)
+                .arg(&shape.cin_g)
+                .arg(&shape.h_in)
+                .arg(&shape.w_in)
+                .arg(&shape.h_out)
+                .arg(&shape.w_out)
+                .arg(&shape.kh)
+                .arg(&shape.kw)
+                .arg(&shape.sh)
+                .arg(&shape.sw)
+                .arg(&shape.ph)
+                .arg(&shape.pw)
+                .arg(&shape.dh)
+                .arg(&shape.dw)
+                .arg(&shape.k_g)
+                .arg(&shape.p)
+                .arg(&numel_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// 常駐版の col2im 入口（イシュー #4503。監査記録 CU-2・§3 (k)）。`d_col`（`[N, G, K_g, P]`）・
+    /// `out`（`[N, Cin, H, W]`）はともにデバイス上のバッファで、H2D・D2H・同期はしない。`ops.rs` の
+    /// 事前検査には頼らず、rank・groups 整除・`cin_g >= 1`・`k_g`・`P`・`N` の整合と、バッファ長の
+    /// **等値**をここで検査する。`out` 要素数 0 は何もせず `Ok`。出力は全要素を書く（`acc = 0` から
+    /// 始めるため、確保時の内容は読まれない）。
+    pub(crate) fn launch_col2im_f32_into(
+        &self,
+        d_col: &CudaArg<'_>,
+        col_shape: &[usize],
+        out: &mut CudaArgMut<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+    ) -> Result<(), CudaError> {
+        let shape = validate_im2col_launch(input_shape, col_shape, params)?;
+        let numel_col = checked_numel(col_shape)?;
+        let numel_out = checked_numel(input_shape)?;
+        // `numel_i` の `i32` 検査は `numel_out as u32`（起動 config）より前に置く。
+        let numel_i = validate_i32_bound(numel_out, "numel_out")?;
+        if numel_out == 0 {
+            return Ok(());
+        }
+        if d_col.len() != numel_col || out.len() != numel_out {
+            return Err(CudaError::InvalidIm2colShape {
+                detail: format!(
+                    "col2im(device): d_col.len()={} (expected {numel_col}) out.len()={} \
+                     (expected {numel_out})",
+                    d_col.len(),
+                    out.len()
+                ),
+            });
+        }
+        self.launch_col2im_kernel(d_col, out, &shape, numel_col, numel_out, numel_i)
     }
 }
 
@@ -544,6 +621,10 @@ struct ConvDeviceWorkspace {
     c_t: Option<CudaSlice<f32>>,
     /// bias なし・Relu 経路: 活性化前の出力 `[N, Cout, Hout, Wout]`。
     out_pre: Option<CudaSlice<f32>>,
+    /// backward dW（イシュー #4503）: `(n, g)` ごとの dW 部分和 `[N, G, Cout_g, K_g]`（N 軸の縮約前）。
+    dw_full: Option<CudaSlice<f32>>,
+    /// backward db（イシュー #4503）: `g` を `[N·P, Cout]` へ並べ替えた行（`permute([0,2,3,1])` と同じ配置）。
+    rows: Option<CudaSlice<f32>>,
 }
 
 impl Default for ConvDeviceWorkspace {
@@ -555,6 +636,8 @@ impl Default for ConvDeviceWorkspace {
             w_t: None,
             c_t: None,
             out_pre: None,
+            dw_full: None,
+            rows: None,
         }
     }
 }
@@ -636,7 +719,7 @@ impl CudaIm2col {
     /// # 検査
     /// rank・groups・`k_g`・`P`・長さ（等値）・`i32` 上限・転置の grid.y 上限はすべて最初の起動より前に
     /// 済ませる（途中で失敗して一部だけ書く状態を作らない）。CUDA Graph capture 中は拒否する
-    /// （ワークスペースのアドレスを Graph へ焼き込む設計は #4503 以降）。
+    /// （ワークスペースのアドレスを Graph へ焼き込む設計は別 issue。#4503 の backward も同じ理由で拒否する）。
     pub(crate) fn launch_conv2d_forward(
         &self,
         args: ConvForwardArgs<'_>,
@@ -764,6 +847,7 @@ impl CudaIm2col {
             w_t,
             c_t,
             out_pre,
+            ..
         } = &mut *guard;
         // 前回までに退避した旧領域は、fence の完了（同期点を越えた）を確認できればここで解放する。
         retire.begin_call(&self.stream);
@@ -881,6 +965,503 @@ impl CudaIm2col {
             )?;
         }
         Ok(())
+    }
+}
+/// backward の対象（[`check_conv_backward_g_alignment`] が GEMM の Pipeline 選択条件を切り替える）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvBackwardPart {
+    /// dW・db。GEMM は `m = Cout_g`・`n = K_g`・`k = P`（A が `g`）。
+    Weight,
+    /// dX。GEMM は `m = K_g`・`n = P`・`k = Cout_g`（B が `g`）。
+    Input,
+}
+
+/// `g` の view の offset が GEMM の `cp.async` 整列を満たさないために常駐 Conv2d backward が受けられない
+/// 構成かを判定する（driver 非接触の純関数。`ops.rs` が確保より前に、`launch_conv2d_backward_*` が最初の
+/// 起動より前に呼ぶ。[`check_conv_weight_alignment`] の backward 版）。
+///
+/// ホストの Tape 経路が Pipeline を選ぶ形状（dW: `P % 4 == 0 && K_g % 4 == 0`、dX: `P % 4 == 0 &&
+/// Cout_g % 4 == 0`）で `g` の offset が 4 要素境界でないと、dW では `tiled_f32_kernel_kind` が Classic を
+/// 選んで（dX では B の `cp.async` 整列が崩れ）ホストと異なる結果になりうる。所有者の決定（2026-11-28）により
+/// 整列コピー（staging）は採らず、起動前に `Unsupported` で拒否する。チェーン（`conv_train.rs`）は `g` を
+/// 常に offset 0 の view で渡すため、チェーンからは当たらない。
+pub(crate) fn check_conv_backward_g_alignment(
+    part: ConvBackwardPart,
+    g_offset: usize,
+    p: usize,
+    k_g: usize,
+    cout_g: usize,
+) -> Result<(), CudaError> {
+    let other = match part {
+        ConvBackwardPart::Weight => k_g,
+        ConvBackwardPart::Input => cout_g,
+    };
+    if !g_offset.is_multiple_of(4) && p.is_multiple_of(4) && other.is_multiple_of(4) {
+        return Err(CudaError::UnsupportedLaunchLayout {
+            detail: format!(
+                "conv2d backward ({part:?}): g view offset={g_offset} is not a multiple of 4 elements while P={p}, K_g={k_g}, Cout_g={cout_g} select the Pipeline GEMM; the resident path does not stage g"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// backward の形状一式（検査済み）。
+struct ConvBackwardDims {
+    n_batch: usize,
+    groups: usize,
+    k_g: usize,
+    p: usize,
+    cout: usize,
+    cout_g: usize,
+    numel_w: usize,
+    numel_in: usize,
+    numel_g: usize,
+    col_shape: [usize; 4],
+    numel_col: usize,
+}
+
+/// dW・dX 共通の形状検査（CPU 部品 `conv2d_backward_shapes` と同じ連鎖: `im2col_out_shape` → rank 4 →
+/// `Cout % groups` → weight の shape〈`w_shape` が `None` なら導く〉→ `conv2d_out_shape == g_shape`）。
+/// 要素数の overflow と `i32` 上限（カーネル引数・縮約の添字）もここで確かめる。driver に触れない。
+fn derive_backward_dims(
+    in_shape: &[usize],
+    g_shape: &[usize],
+    w_shape: Option<&[usize]>,
+    params: &Conv2dParams,
+) -> Result<ConvBackwardDims, CudaError> {
+    let bad = |detail: String| CudaError::InvalidIm2colShape { detail };
+    if in_shape.len() != 4 || g_shape.len() != 4 {
+        return Err(bad(
+            "conv2d backward: input and g must be rank 4".to_string()
+        ));
+    }
+    let col_vec =
+        im2col_out_shape(in_shape, params).map_err(|e| bad(format!("im2col shape: {e:?}")))?;
+    let col_shape: [usize; 4] = col_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad("conv2d backward: im2col shape must be rank 4".to_string()))?;
+    let (n_batch, groups, k_g, p) = (col_shape[0], col_shape[1], col_shape[2], col_shape[3]);
+    let cout = g_shape[1];
+    if groups == 0 || !cout.is_multiple_of(groups) {
+        return Err(bad(format!(
+            "conv2d backward: cout={cout} % groups={groups} != 0"
+        )));
+    }
+    let cout_g = cout / groups;
+    let [kh, kw] = params.kernel_size();
+    let expect_w = [cout, in_shape[1] / groups, kh, kw];
+    if let Some(w) = w_shape
+        && w != expect_w
+    {
+        return Err(bad(format!(
+            "conv2d backward: weight shape {w:?} != expected {expect_w:?}"
+        )));
+    }
+    let out_shape = conv2d_out_shape(in_shape, &expect_w, params)
+        .map_err(|e| bad(format!("conv2d_out_shape: {e:?}")))?;
+    if out_shape != g_shape {
+        return Err(bad(format!(
+            "conv2d backward: g shape {g_shape:?} != conv output shape {out_shape:?}"
+        )));
+    }
+    let numel_w = checked_numel(&expect_w)?;
+    let numel_in = checked_numel(in_shape)?;
+    let numel_g = checked_numel(g_shape)?;
+    let numel_col = checked_numel(&col_shape)?;
+    // dW の部分和 `N * numel(W)` と db の行 `N * P * Cout`（縮約カーネルの添字は `int`）。
+    let dw_full = n_batch
+        .checked_mul(numel_w)
+        .ok_or_else(|| bad("conv2d backward: N*numel(W) overflow".to_string()))?;
+    let rows = n_batch
+        .checked_mul(p)
+        .and_then(|v| v.checked_mul(cout))
+        .ok_or_else(|| bad("conv2d backward: N*P*Cout overflow".to_string()))?;
+    for (v, name) in [
+        (numel_col, "numel_col"),
+        (numel_in, "numel_in"),
+        (numel_g, "numel_g"),
+        (dw_full, "N*numel(W)"),
+        (rows, "N*P*Cout"),
+    ] {
+        validate_i32_bound(v, name)?;
+    }
+    Ok(ConvBackwardDims {
+        n_batch,
+        groups,
+        k_g,
+        p,
+        cout,
+        cout_g,
+        numel_w,
+        numel_in,
+        numel_g,
+        col_shape,
+        numel_col,
+    })
+}
+
+/// [`CudaIm2col::launch_conv2d_backward_weight`] の入力束（`clippy::too_many_arguments` を避ける）。
+pub(crate) struct ConvBackwardWeightArgs<'a> {
+    pub gemm: &'a CudaGemm,
+    pub reduce: &'a CudaReduce,
+    /// 層の入力 `[N, Cin, H, W]` の全体バッファ（長さは要素数と等値）。
+    pub input: &'a CudaArg<'a>,
+    pub in_shape: &'a [usize],
+    /// 前活性値の勾配 `g [N, Cout, Hout, Wout]` の裏のバッファと、その上の要素 offset。
+    pub g: &'a CudaStorage,
+    pub g_offset: usize,
+    pub g_shape: &'a [usize],
+    pub params: &'a Conv2dParams,
+}
+
+/// [`CudaIm2col::launch_conv2d_backward_input`] の入力束。
+pub(crate) struct ConvBackwardInputArgs<'a> {
+    pub gemm: &'a CudaGemm,
+    /// 重み `[Cout, Cin/G, kH, kW]` の裏のバッファと offset・shape。
+    pub weight: &'a CudaStorage,
+    pub weight_offset: usize,
+    pub weight_shape: &'a [usize],
+    pub g: &'a CudaStorage,
+    pub g_offset: usize,
+    pub g_shape: &'a [usize],
+    /// dX の shape `[N, Cin, H, W]`。
+    pub input_shape: &'a [usize],
+    pub params: &'a Conv2dParams,
+}
+
+impl CudaIm2col {
+    /// 常駐チェーンの Conv2d backward の dW・db（イシュー #4503。親 #4487）。dW を `dw`、`db` が `Some` なら
+    /// db を `db` へ**上書き**する（H2D・D2H・同期なしでストリームへ積む）。起動列は Tape 経路
+    /// （`autodiff::grad` の `Op::Conv2d` VJP）の合成に対応する:
+    /// im2col（CU-1）→ `(n, g)` ごとの GEMM（`g4 · colᵀ`）→ N 軸の f64 縮約、db は `g` を `[N·P, Cout]` へ
+    /// 並べ替えて 1 回の f64 縮約。
+    ///
+    /// # bit 一致の根拠（静的。実機の bit 比較は #4509）
+    /// - GEMM は Tape の `gemm_batched_fp32_strict`（`run_tiled_f32_batched`）と同じ
+    ///   `launch_tiled_f32_resident` を `(n, g)` ごとに、実際の offset を `a_offset` に渡して呼ぶ。
+    ///   `g` の offset が整列せずホストと異なるカーネルになる構成は起動前に拒否する
+    ///   （[`check_conv_backward_g_alignment`]）。
+    /// - 縮約は `launch_sum_axis_generic_into`（`double acc = 0.0` から軸を昇順に逐次加算し 1 回だけ f32 へ）
+    ///   で、ホストの f64 逐次和（`reduce_axes_to_target_f64`・`bias_grad_rows_f64`）と同じ順序。軸長 1 は
+    ///   ホストが和を取らない（`-0.0` を保つ）ため D2D コピーにする。db は 2 段に分けず 1 回で縮約する
+    ///   （丸めが 2 回にならない）。転置・並べ替えは丸めのないコピー。
+    ///
+    /// # 検査
+    /// 形状・長さ（等値）・`i32` 上限・転置の grid.y 上限・整列は最初の起動より前に済ませる。`N == 0` や
+    /// `Cout == 0` は呼び出し元（`ops.rs`）が分岐する前提で拒否する。CUDA Graph capture 中は拒否する。
+    pub(crate) fn launch_conv2d_backward_weight(
+        &self,
+        args: ConvBackwardWeightArgs<'_>,
+        dw: &mut CudaArgMut<'_>,
+        db: Option<&mut CudaArgMut<'_>>,
+    ) -> Result<(), CudaError> {
+        let ConvBackwardWeightArgs {
+            gemm,
+            reduce,
+            input,
+            in_shape,
+            g,
+            g_offset,
+            g_shape,
+            params,
+        } = args;
+        let bad = |detail: String| CudaError::InvalidIm2colShape { detail };
+        let ConvBackwardDims {
+            n_batch,
+            groups,
+            k_g,
+            p,
+            cout,
+            cout_g,
+            numel_w,
+            numel_in,
+            numel_g,
+            col_shape,
+            numel_col,
+        } = derive_backward_dims(in_shape, g_shape, None, params)?;
+        if n_batch == 0 || cout == 0 {
+            return Err(bad(
+                "conv2d backward weight: empty N/Cout must be handled by the caller".to_string(),
+            ));
+        }
+        if input.len() != numel_in {
+            return Err(bad(format!(
+                "conv2d backward weight: input.len()={} (expected {numel_in})",
+                input.len()
+            )));
+        }
+        if g_offset.checked_add(numel_g).is_none_or(|e| e > g.len()) {
+            return Err(bad(
+                "conv2d backward weight: g range exceeds backing buffer".to_string(),
+            ));
+        }
+        if dw.len() != numel_w || db.as_ref().is_some_and(|v| v.len() != cout) {
+            return Err(bad(format!(
+                "conv2d backward weight: dw.len()={} (expected {numel_w}), db.len() mismatch (expected {cout})",
+                dw.len()
+            )));
+        }
+        let (p_u, cout_g_u, k_g_u, cout_u) = (
+            u32::try_from(p).map_err(|_| bad("conv2d backward: P exceeds u32".to_string()))?,
+            u32::try_from(cout_g)
+                .map_err(|_| bad("conv2d backward: cout_g exceeds u32".to_string()))?,
+            u32::try_from(k_g).map_err(|_| bad("conv2d backward: k_g exceeds u32".to_string()))?,
+            u32::try_from(cout)
+                .map_err(|_| bad("conv2d backward: cout exceeds u32".to_string()))?,
+        );
+        // 転置の行数（grid.y 上限）: col スライス `[K_g, P]`（行数 K_g）、db は `g` の n 番目 `[Cout, P]`（行数 Cout）。
+        for (rows, what) in [(k_g_u, "k_g"), (cout_u, "cout")] {
+            if !crate::transpose::transpose_rows_fit_grid_y_limit(rows) {
+                return Err(CudaError::InvalidKernelConfig {
+                    detail: format!(
+                        "conv2d backward weight: transpose rows {what}={rows} exceed grid.y limit"
+                    ),
+                });
+            }
+        }
+        // 後続の GEMM（tiled。`k = P`）・転置・縮約が最初の起動の後で失敗しないよう先に確かめる。
+        validate_tiled_k_bound(p_u)?;
+        gemm.check_transpose_entry()?;
+        check_conv_backward_g_alignment(ConvBackwardPart::Weight, g_offset, p, k_g, cout_g)?;
+        if !Arc::ptr_eq(reduce.stream(), &self.stream) || !Arc::ptr_eq(gemm.stream(), &self.stream)
+        {
+            return Err(CudaError::InvalidKernelConfig {
+                detail: "conv2d backward weight: CudaIm2col, CudaGemm and CudaReduce must share one stream"
+                    .to_string(),
+            });
+        }
+        if context_cache::is_capturing_on_current_thread(self.ordinal) {
+            return Err(CudaError::CaptureExclusionRejected {
+                detail: "conv2d backward device workspace is not graph-capturable".to_string(),
+            });
+        }
+        let np = n_batch * p;
+
+        let mut guard = self
+            .conv_ws
+            .lock()
+            .map_err(|_| CudaError::InvalidKernelConfig {
+                detail: "conv device workspace mutex poisoned".to_string(),
+            })?;
+        let ConvDeviceWorkspace {
+            retire,
+            col,
+            col_t,
+            dw_full,
+            rows,
+            ..
+        } = &mut *guard;
+        retire.begin_call(&self.stream);
+        let ensured: Result<(), CudaError> = (|| {
+            retire.grow_f32(&self.stream, col, numel_col)?;
+            retire.grow_f32(&self.stream, col_t, k_g * p)?;
+            retire.grow_f32(&self.stream, dw_full, n_batch * numel_w)?;
+            if db.is_some() {
+                retire.grow_f32(&self.stream, rows, np * cout)?;
+            }
+            Ok(())
+        })();
+        retire.finish_retire(&self.stream);
+        ensured?;
+
+        // (1) im2col（CU-1）。
+        {
+            let col_slot = slot_ref(col)?;
+            let mut col_arg = CudaArgMut::View(col_slot.slice_mut(0..numel_col));
+            self.launch_im2col_f32_into(input, in_shape, &mut col_arg, &col_shape, params)?;
+        }
+        let col_slot = slot_ref(col)?;
+        let col_t_slot = slot_ref(col_t)?;
+        let dw_full_slot = slot_ref(dw_full)?;
+
+        // (2) `(n, g)` ごとに `dW_ng [Cout_g, K_g] = g_ng [Cout_g, P] · col_ngᵀ [P, K_g]`。
+        let col_ng_len = k_g * p;
+        let g_ng_len = cout_g * p;
+        let w_ng_len = cout_g * k_g;
+        for ni in 0..n_batch {
+            for gi in 0..groups {
+                let ng = ni * groups + gi;
+                {
+                    let src = CudaArg::View(col_slot.slice(ng * col_ng_len..(ng + 1) * col_ng_len));
+                    let mut dst = CudaArgMut::View(col_t_slot.slice_mut(0..col_ng_len));
+                    gemm.launch_transpose_f32_into(&src, &mut dst, k_g_u, p_u)?;
+                }
+                let a_off = g_offset + ng * g_ng_len;
+                let a = g.view(a_off..a_off + g_ng_len);
+                let b = CudaArg::View(col_t_slot.slice(0..col_ng_len));
+                let mut c =
+                    CudaArgMut::View(dw_full_slot.slice_mut(ng * w_ng_len..(ng + 1) * w_ng_len));
+                gemm.launch_tiled_f32_resident(&a, a_off, &b, &mut c, cout_g_u, k_g_u, p_u)?;
+            }
+        }
+
+        // (3) N 軸の縮約（`N == 1` は和を取らずコピー。ホストの `-0.0` 保存と一致）。
+        let src = CudaArg::View(dw_full_slot.slice(0..n_batch * numel_w));
+        if n_batch == 1 {
+            dw.copy_from_dtod(&self.stream, &src)?;
+        } else {
+            reduce.launch_sum_axis_generic_into(&src, dw, 1, n_batch, numel_w)?;
+        }
+
+        // (4) db: `g` の n 番目 `[Cout, P]` を `[P, Cout]` へ並べ替えて `[N·P, Cout]` を作り、1 回で縮約する。
+        if let Some(db) = db {
+            let rows_slot = slot_ref(rows)?;
+            for ni in 0..n_batch {
+                let g_lo = g_offset + ni * cout * p;
+                let src = g.view(g_lo..g_lo + cout * p);
+                let mut dst =
+                    CudaArgMut::View(rows_slot.slice_mut(ni * p * cout..(ni + 1) * p * cout));
+                gemm.launch_transpose_f32_into(&src, &mut dst, cout_u, p_u)?;
+            }
+            let rows_arg = CudaArg::View(rows_slot.slice(0..np * cout));
+            if np == 1 {
+                db.copy_from_dtod(&self.stream, &rows_arg)?;
+            } else {
+                reduce.launch_sum_axis_generic_into(&rows_arg, db, 1, np, cout)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 常駐チェーンの Conv2d backward の dX（イシュー #4503）。`out`（`[N, Cin, H, W]`）へ書く。
+    /// 起動列は Tape 経路に対応する: 重みの転置（`W_gᵀ [K_g, Cout_g]`）→ `(n, g)` ごとの GEMM
+    /// （`W_gᵀ · g_ng` → d_col）→ col2im（CU-2）。転置は丸めのないコピー、col2im は Tape と同じカーネルで、
+    /// GEMM は dW と同じ根拠（`launch_tiled_f32_resident` を実際の offset で）。d_col はワークスペースの
+    /// `col` スロットを再利用する（dX では im2col を使わない）。`g` の整列（[`check_conv_backward_g_alignment`]）・
+    /// capture・長さの扱いは [`Self::launch_conv2d_backward_weight`] と同じ。
+    pub(crate) fn launch_conv2d_backward_input(
+        &self,
+        args: ConvBackwardInputArgs<'_>,
+        out: &mut CudaStorage,
+    ) -> Result<(), CudaError> {
+        let ConvBackwardInputArgs {
+            gemm,
+            weight,
+            weight_offset,
+            weight_shape,
+            g,
+            g_offset,
+            g_shape,
+            input_shape,
+            params,
+        } = args;
+        let bad = |detail: String| CudaError::InvalidIm2colShape { detail };
+        let ConvBackwardDims {
+            n_batch,
+            groups,
+            k_g,
+            p,
+            cout,
+            cout_g,
+            numel_w,
+            numel_in,
+            numel_g,
+            col_shape,
+            numel_col,
+        } = derive_backward_dims(input_shape, g_shape, Some(weight_shape), params)?;
+        if n_batch == 0 || cout == 0 || numel_in == 0 {
+            return Err(bad(
+                "conv2d backward input: empty shapes must be handled by the caller".to_string(),
+            ));
+        }
+        if out.len() != numel_in {
+            return Err(bad(format!(
+                "conv2d backward input: out.len()={} (expected {numel_in})",
+                out.len()
+            )));
+        }
+        if weight_offset
+            .checked_add(numel_w)
+            .is_none_or(|e| e > weight.len())
+            || g_offset.checked_add(numel_g).is_none_or(|e| e > g.len())
+        {
+            return Err(bad(
+                "conv2d backward input: weight/g range exceeds backing buffer".to_string(),
+            ));
+        }
+        let (p_u, cout_g_u, k_g_u) = (
+            u32::try_from(p).map_err(|_| bad("conv2d backward: P exceeds u32".to_string()))?,
+            u32::try_from(cout_g)
+                .map_err(|_| bad("conv2d backward: cout_g exceeds u32".to_string()))?,
+            u32::try_from(k_g).map_err(|_| bad("conv2d backward: k_g exceeds u32".to_string()))?,
+        );
+        // 重みの転置 `W_g [Cout_g, K_g]` の行数は Cout_g。
+        if !crate::transpose::transpose_rows_fit_grid_y_limit(cout_g_u) {
+            return Err(CudaError::InvalidKernelConfig {
+                detail: format!(
+                    "conv2d backward input: transpose rows cout_g={cout_g_u} exceed grid.y limit"
+                ),
+            });
+        }
+        validate_tiled_k_bound(cout_g_u)?;
+        gemm.check_transpose_entry()?;
+        check_conv_backward_g_alignment(ConvBackwardPart::Input, g_offset, p, k_g, cout_g)?;
+        if !Arc::ptr_eq(gemm.stream(), &self.stream) {
+            return Err(CudaError::InvalidKernelConfig {
+                detail: "conv2d backward input: CudaIm2col and CudaGemm must share one stream"
+                    .to_string(),
+            });
+        }
+        if context_cache::is_capturing_on_current_thread(self.ordinal) {
+            return Err(CudaError::CaptureExclusionRejected {
+                detail: "conv2d backward device workspace is not graph-capturable".to_string(),
+            });
+        }
+
+        let mut guard = self
+            .conv_ws
+            .lock()
+            .map_err(|_| CudaError::InvalidKernelConfig {
+                detail: "conv device workspace mutex poisoned".to_string(),
+            })?;
+        let ConvDeviceWorkspace {
+            retire, col, w_t, ..
+        } = &mut *guard;
+        retire.begin_call(&self.stream);
+        let ensured: Result<(), CudaError> = (|| {
+            retire.grow_f32(&self.stream, col, numel_col)?;
+            retire.grow_f32(&self.stream, w_t, numel_w)?;
+            Ok(())
+        })();
+        retire.finish_retire(&self.stream);
+        ensured?;
+
+        let w_g_len = cout_g * k_g;
+        // (1) 全 group の `W_gᵀ`（転置のみ。丸めなし）。
+        {
+            let w_t_slot = slot_ref(w_t)?;
+            for gi in 0..groups {
+                let src =
+                    weight.view(weight_offset + gi * w_g_len..weight_offset + (gi + 1) * w_g_len);
+                let mut dst =
+                    CudaArgMut::View(w_t_slot.slice_mut(gi * w_g_len..(gi + 1) * w_g_len));
+                gemm.launch_transpose_f32_into(&src, &mut dst, cout_g_u, k_g_u)?;
+            }
+        }
+        let w_t_slot = slot_ref(w_t)?;
+        let d_col_slot = slot_ref(col)?;
+
+        // (2) `d_col_ng [K_g, P] = W_gᵀ [K_g, Cout_g] · g_ng [Cout_g, P]`。
+        let g_ng_len = cout_g * p;
+        let col_ng_len = k_g * p;
+        for ni in 0..n_batch {
+            for gi in 0..groups {
+                let ng = ni * groups + gi;
+                let a = CudaArg::View(w_t_slot.slice(gi * w_g_len..(gi + 1) * w_g_len));
+                let b_off = g_offset + ng * g_ng_len;
+                let b = g.view(b_off..b_off + g_ng_len);
+                let mut c =
+                    CudaArgMut::View(d_col_slot.slice_mut(ng * col_ng_len..(ng + 1) * col_ng_len));
+                gemm.launch_tiled_f32_resident(&a, gi * w_g_len, &b, &mut c, k_g_u, p_u, cout_g_u)?;
+            }
+        }
+
+        // (3) col2im（CU-2）。
+        let d_col = CudaArg::View(d_col_slot.slice(0..numel_col));
+        let mut out_arg = out.as_arg_mut();
+        self.launch_col2im_f32_into(&d_col, &col_shape, &mut out_arg, input_shape, params)
     }
 }
 #[cfg(test)]
@@ -1021,5 +1602,71 @@ mod tests {
             let e = validate_im2col_launch(&[1, 1, 3, 3], &out, &p22()).unwrap_err();
             assert!(matches!(e, CudaError::InvalidIm2colShape { .. }), "{out:?}");
         }
+    }
+    // 常駐 backward（イシュー #4503）が使う driver 非接触の検査。
+
+    #[test]
+    fn check_conv_backward_g_alignment_rejects_only_unaligned_pipeline_shapes() {
+        use ConvBackwardPart::{Input, Weight};
+        let rejected = |part, off, p, k_g, cout_g| {
+            matches!(
+                check_conv_backward_g_alignment(part, off, p, k_g, cout_g),
+                Err(CudaError::UnsupportedLaunchLayout { .. })
+            )
+        };
+        // dW は P・K_g、dX は P・Cout_g が 4 の倍数のときだけ Pipeline。
+        for off in [1usize, 2, 3, 5, 1023] {
+            assert!(rejected(Weight, off, 8, 4, 3), "dW off={off}");
+            assert!(rejected(Input, off, 8, 3, 4), "dX off={off}");
+        }
+        for off in [0usize, 4, 8, 1024] {
+            assert!(!rejected(Weight, off, 8, 4, 3), "dW off={off}");
+            assert!(!rejected(Input, off, 8, 3, 4), "dX off={off}");
+        }
+        // Pipeline を選ばない形状（Classic のまま）はホストと一致するため通す。
+        assert!(!rejected(Weight, 3, 6, 4, 4));
+        assert!(!rejected(Weight, 3, 8, 6, 4));
+        assert!(!rejected(Input, 3, 6, 4, 4));
+        assert!(!rejected(Input, 3, 8, 4, 6));
+        // dW の判定は Cout_g に、dX の判定は K_g に依らない。
+        assert!(!rejected(Weight, 3, 8, 6, 4));
+        assert!(!rejected(Input, 3, 8, 4, 6));
+    }
+
+    #[test]
+    fn derive_backward_dims_accepts_consistent_shapes_and_rejects_mismatches() {
+        // in [2, 4, 3, 3]・k=2・groups=2・Cout=6 → g [2, 6, 2, 2]（P=4・K_g=2*2*2=8・Cout_g=3）。
+        let params = Conv2dParams::new([2, 2], [1, 1], [0, 0], [1, 1], 2).unwrap();
+        let d = derive_backward_dims(&[2, 4, 3, 3], &[2, 6, 2, 2], Some(&[6, 2, 2, 2]), &params)
+            .unwrap();
+        assert_eq!(
+            (d.n_batch, d.groups, d.k_g, d.p, d.cout, d.cout_g, d.numel_w),
+            (2, 2, 8, 4, 6, 3, 48)
+        );
+        assert_eq!(d.col_shape, [2, 2, 8, 4]);
+        assert_eq!(d.numel_col, 2 * 2 * 8 * 4);
+        // weight の shape 不一致 / g の shape 不一致 / Cout が groups で割れない / rank。
+        let bad = |in_s: &[usize], g_s: &[usize], w: Option<&[usize]>| {
+            matches!(
+                derive_backward_dims(in_s, g_s, w, &params),
+                Err(CudaError::InvalidIm2colShape { .. })
+            )
+        };
+        assert!(bad(&[2, 4, 3, 3], &[2, 6, 2, 2], Some(&[6, 4, 2, 2])));
+        assert!(bad(&[2, 4, 3, 3], &[2, 6, 3, 3], None));
+        assert!(bad(&[2, 4, 3, 3], &[2, 5, 2, 2], None));
+        assert!(bad(&[2, 4, 3], &[2, 6, 2, 2], None));
+        assert!(bad(&[2, 4, 3, 3], &[2, 6, 2], None));
+    }
+
+    /// col2im の常駐入口・ホスト入口が共有する再検査（`cin_g == 0` を含む。CU-2 の監査条件）。
+    #[test]
+    fn validate_im2col_launch_covers_col2im_shape_checks() {
+        // col2im では `col_shape` が `out_shape` 側、`input_shape` が `in_shape` 側。
+        assert!(validate_im2col_launch(&[1, 1, 3, 3], &[1, 1, 4, 4], &p22()).is_ok());
+        let e = validate_im2col_launch(&[1, 0, 3, 3], &[1, 1, 0, 4], &p22()).unwrap_err();
+        assert!(matches!(e, CudaError::InvalidIm2colShape { .. }));
+        let e = validate_im2col_launch(&[1, 1, 3], &[1, 1, 4, 4], &p22()).unwrap_err();
+        assert!(matches!(e, CudaError::InvalidIm2colShape { .. }));
     }
 }

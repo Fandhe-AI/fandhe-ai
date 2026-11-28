@@ -24,12 +24,10 @@
 //! `cpu_flatten_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! ROCm の Conv2d 常駐部品と CUDA の Conv2d backward（#4503）は未実装（既定の `Unsupported`。Conv2d forward は
-//! CUDA が #4502 で実装済み）なので、**CUDA ではこのチェーンの学習の同一デバイス比較は成立していない**。CUDA の
-//! テストは書き込み前の `Unsupported`（Conv2d backward 等の未実装部品で止まる。パラメータ更新の前）と
-//! パラメータの bit 不変だけを確かめる。Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・
-//! Linear・Mse・SGD が揃い、チェーンは拒否されないため、拒否検査は置かず、`mod metal` の `#[ignore]` テストが
-//! 同一デバイスの Tape と BitExact で比べる（実機は #4520。判定は実測の前に緩めない）。
+//! ROCm の Conv2d 常駐部品は未実装。CUDA は Conv2d forward（#4502）・backward（#4503）・MaxPool2d（#4504）・Flatten・
+//! Linear・Mse・SGD が、Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・Linear・Mse・SGD が
+//! 揃い、チェーンは拒否されないため、`mod cuda`・`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で
+//! 比べる（実機は CUDA が #4509、Metal が #4520。**いずれも実行結果はまだない**。判定は実測の前に緩めない）。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -728,87 +726,55 @@ fn cpu_flatten_chain_rejections_are_typed_and_leave_the_store_usable() {
     .unwrap();
 }
 
-// ---- GPU（`#[ignore]`・実機）。CUDA は Conv2d backward が未実装のため、パラメータ更新前の拒否だけを確かめる ----
+// ---- GPU（`#[ignore]`・実機）。CUDA・Metal とも同一デバイスの Tape と BitExact で比べる ----
 
-/// CUDA のチェーンは書き込み前に `Unsupported`（Conv2d backward〈#4503〉の未実装で止まる。forward は #4502 で実装済み）で止まり、パラメータが bit 単位で不変で
-/// あることを確かめる。`Unsupported` 以外（`Ok` を含む）は失敗にする。ROCm は `memory_ops()` が `None` で
-/// `DeviceParamStore` を作れないため対象外。
+/// GPU 実機のチェーン比較（Conv2d・MaxPool2d・Flatten・Linear・Mse・SGD 系）の共通本体。Pool・Flatten・Linear の間の
+/// shape の引き継ぎと勾配の接続を検証する。判定は実測の前に緩めない。
 #[cfg(any(unix, target_os = "macos"))]
-fn gpu_conv_flatten_linear_chain_rejects_before_writing(device: Device) {
-    let case = Case::build(
-        &[2, 2, 8, 8],
-        vec![
-            c(3, 3, true, true),
-            pool(2),
-            L::Flatten,
-            lin(4, false, true),
-        ],
-    );
-    let tape = crate::tape_for(device).expect("実機が必要");
-    let refs: Vec<&Tensor<f32>> = case.params.iter().collect();
-    let mut store = DeviceParamStore::new(&tape.0, &refs).unwrap();
-    let x_res = tape.upload_resident(&store, &case.x).unwrap();
-    let y_res = tape.upload_resident(&store, &case.y).unwrap().0;
-    let before: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-    let s = conv_specs(&case.layers)[0];
-    let cp = Conv2dParams::new(s.k, s.stride, s.pad, s.dil, s.groups).unwrap();
-    let pp = Pool2dParams::new([2, 2], Some([2, 2]), [0, 0], [1, 1]).unwrap();
-    let nodes = [
-        ResidentChainNode::Conv2d {
-            weight: &leaves[0],
-            bias: Some(&leaves[1]),
-            params: &cp,
-            act: Activation::Relu,
-        },
-        ResidentChainNode::MaxPool2d { params: &pp },
-        ResidentChainNode::Flatten {
-            start_dim: 1,
-            end_dim: 3,
-        },
-        ResidentChainNode::Linear {
-            weight: &leaves[2],
-            bias: Some(&leaves[3]),
-            act: Activation::None,
-        },
-    ];
-    let train = train_step_device_chain_nodes_with_loss(
-        &mut store,
-        &tape.0,
-        &x_res.0,
-        &y_res,
-        &nodes,
-        &SgdConfig::new(0.05),
-        ResidentChainLoss::Mse,
-    );
-    assert!(
-        matches!(train, Err(BackendError::Unsupported(_))),
-        "CUDA の Conv2d backward（#4503）は未実装なので Unsupported のはず"
-    );
-    drop(leaves);
-    let after: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    assert_eq!(before, after, "拒否時は params 不変");
+fn run_on_gpu(device: Device, input_shape: &[usize], layers: Vec<L>) {
+    let case = Case::build(input_shape, layers);
+    for opt in [sgd(), momentum_config(), nesterov_config()] {
+        let (losses, stats) = compare_on(device, &case, opt, 3);
+        assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+        assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+        assert!(
+            stats.finite > 0 && stats.finite * 2 > stats.total,
+            "{stats:?}"
+        );
+    }
 }
 
+/// CUDA 実機（Conv2d forward #4502・backward #4503・MaxPool2d #4504 が揃った構成）: 同一デバイスの Tape 参照と
+/// `Cmp::BitExact` で比べる。**GB10 での実行結果はまだない**（#4509）。
 #[cfg(unix)]
 mod cuda {
     use super::*;
 
     #[test]
-    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
-    fn cuda_conv_flatten_linear_chain_rejects_before_writing() {
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存・実機 bit 比較は #4509 で実施。CI では実行しない"]
+    fn cuda_conv_flatten_linear_matches_tape_bit_exact() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
-        gpu_conv_flatten_linear_chain_rejects_before_writing(Device::Cuda(0));
+        run_on_gpu(
+            Device::Cuda(0),
+            &[3, 2, 6, 6],
+            vec![c(4, 3, false, true), L::Flatten, lin(5, false, true)],
+        );
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存・実機 bit 比較は #4509 で実施。CI では実行しない"]
+    fn cuda_conv_pool_flatten_linear_matches_tape_bit_exact() {
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        run_on_gpu(
+            Device::Cuda(0),
+            &[3, 2, 8, 8],
+            vec![
+                c(4, 3, false, true),
+                pool(2),
+                L::Flatten,
+                lin(6, false, true),
+            ],
+        );
     }
 }
 
@@ -820,16 +786,7 @@ mod metal {
 
     fn run_on_metal(input_shape: &[usize], layers: Vec<L>) {
         let _g = super::super::train_step_chain_tests_3251::metal::lock();
-        let case = Case::build(input_shape, layers);
-        for opt in [sgd(), momentum_config(), nesterov_config()] {
-            let (losses, stats) = compare_on(Device::Metal, &case, opt, 3);
-            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
-            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
-            assert!(
-                stats.finite > 0 && stats.finite * 2 > stats.total,
-                "{stats:?}"
-            );
-        }
+        run_on_gpu(Device::Metal, input_shape, layers);
     }
 
     #[test]

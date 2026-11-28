@@ -22,14 +22,11 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は Metal（forward #4513・backward #4514）で
-//! 実装済み（bit 比較は各バックエンドの実機テストが同一デバイスの Tape と行う）。CUDA の Conv2d は forward（#4502）
-//! だけ実装済みで backward（#4503）は未実装（既定の `Unsupported`）、ROCm の常駐部品も未実装なので、
-//! **CUDA ではチェーン全体の同一デバイス比較は成立していない**。CUDA のテストは書き込み前の `Unsupported`
-//! （Conv2d backward で止まる。パラメータ更新の前）とパラメータの bit 不変だけを確かめる。Metal は部品が揃ったため
-//! チェーンは拒否されず、`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で比べる（実機は #4520）。
+//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は CUDA（forward #4502・backward #4503）と
+//! Metal（forward #4513・backward #4514）で実装済み。部品が揃った CUDA・Metal は、`mod cuda`・`mod metal` の
+//! `#[ignore]` テストがチェーン全体を同一デバイスの Tape と BitExact で比べる（実機は CUDA が #4509、Metal が #4520。
+//! **いずれも本ファイルでの実行結果はまだ記録していない**）。ROCm の常駐部品は未実装。
 //! MaxPool2d の 2 部品はバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
-//! GPU のチェーン部品が揃ったら Tape 参照との比較へ置き換える。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
@@ -660,71 +657,37 @@ fn gpu_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
     assert_eq!(dx.shape(), &[1, 1, 4, 4]);
 }
 
-/// GPU のチェーンは最初の書き込み前に `Unsupported` で止まり、パラメータが bit 単位で不変であることを確かめる。
-/// `Unsupported` 以外（`Ok` を含む）は失敗にする（スキップ・合格にはしない）。ROCm は `memory_ops()` が `None` で
-/// `DeviceParamStore` を作れないため対象外。
-#[cfg(any(unix, target_os = "macos"))]
-fn gpu_conv_pool_chain_rejects_before_writing(device: Device) {
-    let case = Case::build(
-        &[2, 2, 8, 8],
-        vec![c(3, 3, true, true), L::Pool(pool(2, Some(2)))],
-    );
-    let tape = crate::tape_for(device).expect("実機が必要");
-    let refs: Vec<&Tensor<f32>> = case.params.iter().collect();
-    let mut store = DeviceParamStore::new(&tape.0, &refs).unwrap();
-    let x_res = tape.upload_resident(&store, &case.x).unwrap();
-    let y_res = tape.upload_resident(&store, &case.y).unwrap().0;
-    let before: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-    let cp = Conv2dParams::new([3, 3], [1, 1], [0, 0], [1, 1], 1).unwrap();
-    let pp = Pool2dParams::new([2, 2], Some([2, 2]), [0, 0], [1, 1]).unwrap();
-    let nodes = [
-        ResidentChainNode::Conv2d {
-            weight: &leaves[0],
-            bias: Some(&leaves[1]),
-            params: &cp,
-            act: Activation::Relu,
-        },
-        ResidentChainNode::MaxPool2d { params: &pp },
-    ];
-    let train = train_step_device_chain_nodes_with_loss(
-        &mut store,
-        &tape.0,
-        &x_res.0,
-        &y_res,
-        &nodes,
-        &SgdConfig::new(0.05),
-        ResidentChainLoss::Mse,
-    );
-    assert!(
-        matches!(train, Err(BackendError::Unsupported(_))),
-        "CUDA の Conv2d backward（#4503）は未実装なので Unsupported のはず"
-    );
-    drop(leaves);
-    let after: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    assert_eq!(before, after, "拒否時は params 不変");
-}
-
 #[cfg(unix)]
 mod cuda {
     use super::*;
 
+    /// MaxPool2d の 2 部品（CUDA #4504）をバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
-    fn cuda_conv_pool_chain_rejects_before_writing() {
+    fn cuda_pool_parts_run() {
         let _g = super::super::train_step_chain_tests_3251::cuda::lock();
-        gpu_conv_pool_chain_rejects_before_writing(Device::Cuda(0));
         gpu_pool_parts_run(&fandhe_ai_backend_cuda::CudaBackendOps::new(0));
+    }
+
+    /// チェーン全体（Conv2d〈forward #4502・backward #4503〉→ MaxPool2d〈#4504〉→ Mse → SGD 系）を同一デバイスの
+    /// Tape 参照と `Cmp::BitExact` で比べる。判定は実測の前に緩めない。**GB10 での実行結果はまだない**（#4509）。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存・実機 bit 比較は #4509 で実施。CI では実行しない"]
+    fn cuda_conv_pool_chain_matches_tape_bit_exact() {
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let case = Case::build(
+            &[3, 2, 8, 8],
+            vec![c(4, 3, false, true), L::Pool(pool(2, Some(2)))],
+        );
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            let (losses, stats) = compare_on(Device::Cuda(0), &case, opt, 3);
+            assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+            assert_eq!(stats.bit_mismatch, 0, "{stats:?}");
+            assert!(
+                stats.finite > 0 && stats.finite * 2 > stats.total,
+                "{stats:?}"
+            );
+        }
     }
 }
 

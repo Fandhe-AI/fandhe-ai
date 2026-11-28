@@ -25,14 +25,13 @@
 //! 下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA の Conv2d forward（#4502）と Metal の Conv2d forward（#4513）・backward（dW・db・dX。#4514）は実装済みで、
-//! **forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`・
-//! `metal_conv_chain_forward_matches_tape_bitwise`）と、**Metal の学習の同一デバイス比較**
-//! （`metal_conv_chain_training_matches_tape_bitwise`）を CPU と同じケース表で行う（実機・`#[ignore]`）。
-//! **Metal 実機での実行結果はまだない**（#4520 で測る）。CUDA の backward・SGD 更新（#4503）は未実装
-//! （既定の `Unsupported`）なので、CUDA の学習の比較はまだ成立せず、書き込み前の `Unsupported` と
-//! パラメータの bit 不変だけを確かめる。ROCm の Conv2d 常駐部品は未実装。部品を実装したら、対応するテストを
-//! Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
+//! CUDA の Conv2d forward（#4502）・backward（dW・db・dX。#4503）と Metal の Conv2d forward（#4513）・
+//! backward（#4514）は実装済みで、**forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`・
+//! `metal_conv_chain_forward_matches_tape_bitwise`）と、**学習の同一デバイス比較**
+//! （`cuda_conv_chain_training_matches_tape_bitwise`・`metal_conv_chain_training_matches_tape_bitwise`）を
+//! CPU と同じケース表で行う（実機・`#[ignore]`）。**Metal 実機での実行結果はまだない**（#4520 で測る）。
+//! **CUDA は GB10 での実行結果がまだない**（#4509 で測る）。ROCm の Conv2d 常駐部品は未実装。部品を実装したら、
+//! 対応するテストを Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
 //! うえで所有者（CUDA は #4509）が判断し、本ファイルでは切り替えない。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
@@ -468,93 +467,7 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
     assert!(r.is_err());
 }
 
-// ---- GPU（`#[ignore]`・実機）。Metal は forward・学習を Tape と比べ、CUDA は forward を Tape と比べて backward が未実装の学習は拒否だけを確かめる ----
-
-/// CUDA の学習チェーンが `Unsupported`（Conv2d backward〈#4503〉が未実装）で止まり、パラメータが bit 単位で不変であることを
-/// 確かめる。forward は #4502 で実装済みなので、forward の評価は成功することを要求する。想定外の結果（`Ok` を含む）は
-/// 失敗にする（スキップ・合格にはしない）。backward を実装したら、このテストを Tape 参照との比較へ置き換える
-/// （Metal は #4513・#4514 で置き換え済み）。
-/// ROCm は `memory_ops()` が `None` で `DeviceParamStore` を作れないため対象外。
-#[cfg(unix)]
-fn gpu_conv_chain_rejects_before_writing(device: Device) {
-    use fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainLoss;
-    use fandhe_ai_tensor_core::Conv2dParams;
-    let case = Owned::build(
-        &[2, 2, 6, 6],
-        vec![spec(3, 3, true, true), spec(2, 2, false, true)],
-    );
-    let tape = crate::tape_for(device).expect("実機が必要");
-    let refs: Vec<&Tensor<f32>> = case.params.iter().collect();
-    let mut store = DeviceParamStore::new(&tape.0, &refs).unwrap();
-    let x_res = tape.upload_resident(&store, &case.x).unwrap();
-    let y_res = tape.upload_resident(&store, &case.y).unwrap().0;
-    let before: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    let leaves = store.snapshot_resident_params(&tape.0).unwrap();
-    let cps: Vec<Conv2dParams> = case
-        .specs
-        .iter()
-        .map(|s| Conv2dParams::new(s.k, s.stride, s.pad, s.dil, s.groups).unwrap())
-        .collect();
-    let mut nodes = Vec::new();
-    let mut li = 0;
-    for (s, cp) in case.specs.iter().zip(&cps) {
-        nodes.push(
-            fandhe_ai_autodiff::optim::resident_train_chain::ResidentChainNode::Conv2d {
-                weight: &leaves[li],
-                bias: s.bias.then(|| &leaves[li + 1]),
-                params: cp,
-                act: if s.relu {
-                    Activation::Relu
-                } else {
-                    Activation::None
-                },
-            },
-        );
-        li += 1 + usize::from(s.bias);
-    }
-    let train =
-        fandhe_ai_autodiff::optim::resident_train_chain::train_step_device_chain_nodes_with_loss(
-            &mut store,
-            &tape.0,
-            &x_res.0,
-            &y_res,
-            &nodes,
-            &SgdConfig::new(0.05),
-            ResidentChainLoss::Mse,
-        );
-    assert!(
-        matches!(train, Err(BackendError::Unsupported(_))),
-        "GPU の Conv2d backward（CUDA は #4503）は未実装なので Unsupported のはず: {train:?}"
-    );
-    // forward は train 側と同じ store・leaves で評価する（別 store では不変性の検証にならない）。
-    // 内部入口の参照は許可済みの #4380 ファイルのヘルパーへ閉じる。
-    let eval = super::resident_conv_forward_tests_4380::chain_forward_with_leaves(
-        &store,
-        &tape.0,
-        &x_res.0,
-        &y_res,
-        &leaves,
-        &case.specs,
-    );
-    assert!(
-        eval.is_ok(),
-        "forward は実装済み（#4502）なので成功するはず: {eval:?}"
-    );
-    drop(nodes);
-    drop(leaves);
-    let after: Vec<Vec<u32>> = tape
-        .sync_device_param_store_to_host(&store)
-        .unwrap()
-        .iter()
-        .map(bits)
-        .collect();
-    assert_eq!(before, after, "拒否時は params 不変");
-}
+// ---- GPU（`#[ignore]`・実機）。Metal・CUDA とも forward・学習を同一デバイスの Tape と比べる ----
 
 #[cfg(unix)]
 mod cuda {
@@ -564,8 +477,7 @@ mod cuda {
     /// bit 一致する（NaN のみクラス一致。`forward_on`）。代表構成と変種表（depthwise・中間 groups・1x1・
     /// 非対称 kernel・stride > kernel・特殊値ほか）を回し、bias あり・なし／ReLU あり・なしを含む。
     /// **未検証**: 実機（GB10・RTX 3060）で実行した結果はまだない（#4509）。bit 不一致が出ても本テストでは
-    /// `BitOrComposite` へ切り替えず、実機で測って所有者へ戻す。学習は backward〈#4503〉が未実装なので
-    /// `Unsupported` で止まり、パラメータは bit 不変であることだけを確かめる。
+    /// `BitOrComposite` へ切り替えず、実機で測って所有者へ戻す。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
     fn cuda_conv_chain_forward_matches_tape_bitwise() {
@@ -585,7 +497,33 @@ mod cuda {
                 s.total, s.finite
             );
         }
-        gpu_conv_chain_rejects_before_writing(dev);
+    }
+
+    /// CUDA の Conv2d 学習（forward・dW・db・dX・SGD 更新。#4503）が、同一デバイスの Tape 参照
+    /// （層ごとの `Var::conv2d`・`relu`・`mse_loss` → `backward_device_param_store` → `step_device_param_store`）と
+    /// step ごとの loss・勾配・全パラメータで bit 一致する（NaN のみクラス一致。`compare_on`）。
+    /// 代表構成と変種表を SGD・momentum・nesterov で回し、第 1 層（dX なし）・2 層目以降（dX あり）の両方を通す。
+    /// **未検証**: GB10 では実行した結果がない（#4509 で測る）。bit 不一致が出ても本テストでは
+    /// `BitOrComposite` へ切り替えず、実機で測って所有者へ戻す。
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_conv_chain_training_matches_tape_bitwise() {
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let dev = Device::Cuda(0);
+        let rep = Owned::build(
+            &[2, 2, 6, 6],
+            vec![spec(3, 3, true, true), spec(2, 2, false, true)],
+        );
+        let s = rep.train_all_on(dev, 3);
+        assert!(s.finite > 0, "代表構成は有限値を含むはず: {s:?}");
+        for (name, case) in variant_cases() {
+            let s = case.train_all_on(dev, 2);
+            assert!(s.total > 0, "{name}");
+            println!(
+                "#4503 cuda train {name}: total={} finite={}",
+                s.total, s.finite
+            );
+        }
     }
 }
 
