@@ -1650,6 +1650,25 @@ impl BackendOps for CpuBackendOps {
             .map(|_| ())
     }
 
+    /// 常駐チェーンの系列平均 forward（#4499）。ホストの `mean_dims(&[1], false)` と同じ核で bit 一致。
+    fn mean_seq_forward_device_tracked(
+        &self,
+        x: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::mean_seq_forward_device_core(x)
+    }
+
+    /// 常駐チェーンの系列平均 backward（#4499）。Tape の `mean_vjp` と bit 一致。
+    fn mean_seq_backward_device_tracked(
+        &self,
+        g: DeviceBufferView<'_>,
+        seq_len: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        train_chain_parts::mean_seq_backward_device_core(g, seq_len)
+    }
+
     /// 常駐チェーンの LayerNorm backward（dx を返し、dγ・dβ を `grad` の offset へ上書き。#4387）。
     #[allow(clippy::too_many_arguments)]
     fn layer_norm_backward_device_tracked(
