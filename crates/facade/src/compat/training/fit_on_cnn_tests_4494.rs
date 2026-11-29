@@ -1272,22 +1272,29 @@ mod cuda {
     /// CrossEntropy を含む構成は CUDA の `expf` とホストの差で bit 一致しない（#4364・#4509）ため、実測のうえで
     /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で判定する。定数・判定式は変えない。
     fn on_cuda_ce() -> CudaTestState {
-        let state = on_cuda();
         // 実測済みの機材だけ REQ-2 判定。未登録機材は bit 一致のまま。
-        COMPOSITE.with(|c| c.set(ce_req2_allowed(Device::Cuda(0))));
+        on_cuda_with_composite(ce_req2_allowed(Device::Cuda(0)))
+    }
+
+    /// `on_cuda` の後に比較モードを `composite` へ設定する。機材判定（`ce_req2_allowed`）と、状態を戻す仕組み
+    /// （`CudaTestState` の Drop）を分けて検査できるようにするための内部関数。
+    fn on_cuda_with_composite(composite: bool) -> CudaTestState {
+        let state = on_cuda();
+        COMPOSITE.with(|c| c.set(composite));
         state
     }
 
     /// CE の直後に MSE を同一スレッドで始めても比較モードが bit 一致（false）であることの回帰（Bugbot 指摘）。
+    /// GPU の無い CI では機材判定が常に false になるため、比較モードを明示的に true にして漏れだけを検査する。
     #[test]
     fn composite_mode_does_not_leak_from_ce_to_mse() {
         {
-            let _ce = on_cuda_ce();
+            let _ce = on_cuda_with_composite(true);
             assert!(composite_mode());
         }
         assert!(!composite_mode());
         assert_eq!(test_device(), Device::Cpu);
-        let _ce = on_cuda_ce();
+        let _ce = on_cuda_with_composite(true);
         let _mse = on_cuda();
         assert!(!composite_mode());
     }
