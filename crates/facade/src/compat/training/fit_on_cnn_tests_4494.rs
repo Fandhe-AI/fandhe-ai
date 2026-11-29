@@ -31,7 +31,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 thread_local! {
-    /// このテストスレッドが `fit_on` と Tape 参照で使うデバイス（既定 CPU。`mod cuda` が #4510 で CUDA へ切り替える。
+    /// このテストスレッドが `fit_on` と Tape 参照で使うデバイス（既定 CPU。`mod cuda`（#4510）・`mod metal`（#4521）が切り替える。
     /// テストごとに別スレッドで動くため、切り替えは他のテストへ漏れない）。
     static TEST_DEVICE: Cell<Device> = const { Cell::new(Device::Cpu) };
 }
@@ -571,8 +571,35 @@ fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
     ];
     let dev = fit_on_run::<i32>(&s, cbs, &[]).expect("fit_on");
     let r = ref_run::<i32>(&s);
-    // 停止 epoch は参照の学習 loss 列に同じ判定規則を当てて直接比べる（loss 列は bit 一致）。
+    // loss 列は既定で bit 一致。CE の Metal（#4521・決定 2）では REQ-2 統一複合判定になる（COMPOSITE）。
     assert!(same_bits(&dev.hist.loss, &r.loss[..dev.hist.loss.len()]));
+    // 停止 epoch は loss 列が bit 一致でなくても決まるように、REQ-2 の差で改善判定が変わらないことを示す:
+    // 全 epoch の loss が有限で |loss| < 1e3 なら、最良との差は min_delta（1e6）に届かず、参照・device の
+    // どちらでも epoch 0 以外は改善にならない。この前提のもとで停止 epoch・長さを直接比べる。
+    for v in dev.hist.loss.iter().chain(&r.loss) {
+        assert!(
+            v.is_finite() && v.abs() < 1.0e3,
+            "min_delta 判定の余裕がない: {v}"
+        );
+    }
+    let stopped_by_ref_rule = {
+        // 参照の loss 列へ同じ規則（min_delta 1e6・patience 2・最良は epoch 0）を当てる。
+        let (mut best, mut wait, mut stop) = (r.loss[0], 0usize, None);
+        for (e, v) in r.loss.iter().enumerate().skip(1) {
+            if best - *v > 1.0e6 {
+                best = *v;
+                wait = 0;
+            } else {
+                wait += 1;
+                if wait >= 2 {
+                    stop = Some(e);
+                    break;
+                }
+            }
+        }
+        stop
+    };
+    assert_eq!(dev.hist.stopped_epoch, stopped_by_ref_rule, "停止 epoch");
     assert_eq!(dev.hist.stopped_epoch, Some(2), "{:?}", dev.hist);
     assert_eq!(dev.hist.loss.len(), 3);
     // restore_best_weights: 最良 epoch（0）の重みへ戻る。
@@ -597,6 +624,17 @@ fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
             if *v < bv { (i, *v) } else { (bi, bv) }
         })
         .0;
+    // 最良 epoch（離散）は device の val_loss 列からも同じ index になる（REQ-2 の差で順位が入れ替わらない）。
+    let best_dev = dev
+        .hist
+        .val_loss
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |(bi, bv), (i, v)| {
+            if *v < bv { (i, *v) } else { (bi, bv) }
+        })
+        .0;
+    assert_eq!(best_dev, best, "ModelCheckpoint の最良 epoch");
     let saved = crate::interop::safetensors::load_safetensors_f32(&path).expect("保存物の読み戻し");
     let mut refm = cnn(3);
     refm.apply_parameters(r.epoch_params[best].clone()).unwrap();
@@ -922,18 +960,27 @@ fn adam_family_cnn_trains_and_zero_width_is_rejected() {
 }
 
 #[test]
-fn device_layer_flags_open_cnn_for_cpu_and_cuda() {
+fn device_layer_flags_open_cnn_for_cpu_cuda_and_metal() {
     use crate::compat::sequential::fit_on_precheck::device_fit_caps;
     assert!(device_fit_caps(Device::Cpu).cnn_layers);
     // CUDA は #4510 で解除（実機の結合テストは `mod cuda`）。
     assert!(device_fit_caps(Device::Cuda(0)).cnn_layers);
+    // Metal は #4521 で開いた（表は Linux CI でも `metal_fit_caps` で固定する）。
+    assert!(crate::compat::sequential::fit_on_precheck::metal_fit_caps().cnn_layers);
     #[cfg(target_os = "macos")]
-    assert!(!device_fit_caps(Device::Metal).cnn_layers);
+    assert!(device_fit_caps(Device::Metal).cnn_layers);
     // 未登録のデバイスは fail-closed。
     assert!(!device_fit_caps(Device::Rocm(0)).cnn_layers);
     let m = cnn(2);
     let plan = m.fit_on_layer_plan("Sequential::fit_on").unwrap();
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
+    assert!(
+        plan.check_device_layers_with_caps(
+            crate::compat::sequential::fit_on_precheck::metal_fit_caps(),
+            "ctx"
+        )
+        .is_ok()
+    );
     assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_ok());
     let msg = match plan.check_device_layers(Device::Rocm(0), "ctx") {
         Err(BackendError::Unsupported(m)) => m,
@@ -1253,5 +1300,130 @@ mod cuda {
             assert!(unsupported_msg(&e).contains("SGD"), "{e:?}");
             assert_eq!(bits_of(m.trainable_parameters()[0]), before);
         }
+    }
+}
+
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。CPU 版と同じ本体（`fit_on_run`・`ref_run`）を
+/// `test_device()` だけ Metal に差し替えて回す。参照経路は同一デバイス（Metal）の Tape で、チェーンの部品を
+/// 共有しない。判定は既定で bit 一致（NaN はクラス一致）。bit 不一致が出ても判定は緩めない: 実測を
+/// 記録してから所有者の決定で REQ-2 統一複合判定へ切り替える（承認記録の決定 2・3。測定済みリストは空）。
+/// CPU 版 `fit` との比較は短い学習だけ合否に使い、長い学習は観測だけ（決定 4）。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+    use crate::compat::training::fit_on_parity_tests_4378::{
+        DEVICE_LOCK, assert_default_gpu_settings, device_unavailable,
+    };
+
+    /// `test_device()` を Metal にして `f` を回し、終わったら CPU に戻す。機材が無いときだけ判定不能として
+    /// 返す（それ以外のエラーはテスト失敗）。
+    fn on_metal(f: impl FnOnce()) {
+        let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_default_gpu_settings();
+        if let Some(reason) = device_unavailable(Device::Metal) {
+            println!("FIT_ON_PARITY_CNN device=metal verdict=undetermined reason={reason}");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_DEVICE.with(|d| d.set(Device::Cpu));
+            }
+        }
+        let _r = Reset;
+        TEST_DEVICE.with(|d| d.set(Device::Metal));
+        f();
+    }
+
+    /// CrossEntropy を含む構成の Metal 実機。同一デバイスの Tape 参照と bit 一致しなかったため（Apple M4 実測）、
+    /// 所有者の決定 2（#4361 issuecomment-7088709078。「CE が Tape 参照と bit 一致しない場合は同一デバイスの
+    /// Tape 参照と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す」）に従い、浮動小数点値は
+    /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で比べる。tolerance 定数・判定式は不変。離散結果
+    /// （バッチ列・停止 epoch・予測クラス）は従来どおり直接比べる。MSE 構成は `on_metal` のまま bit 一致。
+    fn on_metal_ce(f: impl FnOnce()) {
+        struct ResetComposite;
+        impl Drop for ResetComposite {
+            fn drop(&mut self) {
+                COMPOSITE.with(|c| c.set(false));
+            }
+        }
+        on_metal(|| {
+            let _r = ResetComposite;
+            COMPOSITE.with(|c| c.set(true));
+            f();
+        });
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_mse_matches_tape_reference() {
+        on_metal(cnn_mse_matches_tape_reference_bit_exact);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_ce_matches_tape_reference_with_step_lr() {
+        on_metal_ce(cnn_ce_matches_tape_reference_bit_exact_with_step_lr);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_validation_and_accuracy_match_tape_reference() {
+        // CE（accuracy 付き）は BitOrComposite、MSE は bit 一致のまま。
+        on_metal_ce(cnn_validation_ce_matches_tape_reference);
+        on_metal(cnn_validation_mse_matches_tape_reference);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_early_stopping_restore_and_checkpoint_match_reference_epochs() {
+        on_metal_ce(early_stopping_restore_and_checkpoint_match_reference_epochs);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_fit_on_matches_cpu_fit_short_run() {
+        on_metal(cnn_fit_on_matches_cpu_fit_short_run);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_fit_on_long_run_is_observed_only() {
+        on_metal(cnn_fit_on_long_run_is_observed_only);
+    }
+
+    /// Metal × Adam・AdamW の CNN は E1 が store 生成前に拒否し、パラメータは bit 不変。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_adam_family_cnn_is_rejected_before_store() {
+        on_metal(|| {
+            let _g = rng_lock();
+            let x = images(N_TRAIN, 0.0);
+            let y = mse_target(N_TRAIN, 2, 0.3);
+            for opt in [
+                Optimizer::Adam(AdamConfig::default()),
+                Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+            ] {
+                crate::manual_seed(SEED);
+                let mut m = compiled(cnn(2), opt, Loss::Mse);
+                let before = bits_of_params(&m);
+                let e = m
+                    .fit_on(Device::Metal, &x, &y, FitConfig::new(1, BATCH))
+                    .expect_err("Adam 系は拒否されるはず");
+                let msg = format!("{e:?}");
+                assert!(msg.contains("Unsupported") && msg.contains("SGD"), "{msg}");
+                assert_eq!(before, bits_of_params(&m), "パラメータは不変");
+            }
+        });
+    }
+
+    fn bits_of_params(m: &Sequential) -> Vec<Vec<u32>> {
+        m.trainable_parameters()
+            .iter()
+            .map(|p| bits_of(p))
+            .collect()
     }
 }

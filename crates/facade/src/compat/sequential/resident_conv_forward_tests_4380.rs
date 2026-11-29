@@ -194,9 +194,9 @@ fn single_sample_relu_conv_matches_tape_bitwise() {
     );
 }
 
-/// `fit_on` の E1 は Conv2d を含むモデルを CPU・CUDA だけ通す（#4494 で CPU、#4510 で CUDA を解除。#4380 時点では拒否固定だった）。
-/// Metal・ROCm などは、デバイス層フラグ（`cnn_layers`）で store 生成前に `Unsupported` となる
-/// （Metal は Conv2d forward〈#4513〉・backward〈#4514〉を実装済みだが、実機 bit 比較が未了（#4520）のため E1 は閉じたまま。解除は #4521。親 #4488）。
+/// `fit_on` の E1 は Conv2d を含むモデルを CPU・CUDA・Metal で通す（#4494 で CPU、#4510 で CUDA、#4521 で Metal を解除。
+/// #4380 時点では拒否固定だった）。ROCm などは、デバイス層フラグ（`cnn_layers`）で store 生成前に
+/// `Unsupported` となる（親 #4488）。
 #[test]
 fn fit_on_layer_plan_accepts_conv2d_and_cpu_and_cuda_pass_the_device_check() {
     let model = Sequential::new()
@@ -214,10 +214,11 @@ fn fit_on_layer_plan_accepts_conv2d_and_cpu_and_cuda_pass_the_device_check() {
         other => panic!("Unsupported を期待: {other:?}"),
     }
     #[cfg(target_os = "macos")]
-    assert!(matches!(
-        plan.check_device_layers(Device::Metal, "Sequential::fit_on"),
-        Err(BackendError::Unsupported(_))
-    ));
+    assert!(
+        plan.check_device_layers(Device::Metal, "Sequential::fit_on")
+            .is_ok(),
+        "Metal は #4521 で CNN 層を受理する"
+    );
 }
 
 /// イシュー #4382 の網羅テストから呼ばれる、常駐チェーンの forward（loss と logits）の実行部。

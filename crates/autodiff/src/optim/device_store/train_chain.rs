@@ -67,7 +67,7 @@
 //!     書き込み後の LayerNorm backward の `Unsupported` は入口を問わず `KernelLaunchFailed` へ変換する
 //!   - **対応バックエンドは CPU・CUDA・Metal**（CUDA は #4505 で実装。承認済み移設 CU-3〜CU-5 の起動を使う。
 //!     `fit_on` の CUDA 解放は #4510。Metal は #4516 で実装し、`_into` を持たず確保版へ落ちる。承認済みの
-//!     MT-3・MT-8〜MT-10 を使い、`fit_on` の Metal 解放は #4521）。ROCm は既定の `Unsupported`（決定記録 §14）。Graph capture は試さない
+//!     MT-3・MT-8〜MT-10 を使い、`fit_on` の Metal 解放は #4521 で済み）。ROCm は既定の `Unsupported`（決定記録 §14）。Graph capture は試さない
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
 //! - **MultiheadAttention ノード（イシュー #4390・#4536）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
 //!   を受ける。MHA（rank 3 の `[B, L, E]`）に加え、Linear・LayerNorm・Embedding・Flatten(1, 2) との**混在列**

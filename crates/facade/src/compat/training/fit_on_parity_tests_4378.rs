@@ -84,7 +84,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 /// 実機（GPU）を使うテストの直列化。グローバル RNG は `rng_lock()` が別に直列化する。
-static DEVICE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
 const SEED: u64 = 20261126;
 
@@ -786,7 +786,7 @@ struct Out {
 /// `available_devices`（列挙で probe の失敗を除外する実装）で検出するため、Linux で確かめられない Metal の
 /// 同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない。PR #4473 レビュー）。
 /// 本番の `select` の挙動は変えず、テスト側で検出を分ける。
-fn device_unavailable(device: Device) -> Option<String> {
+pub(super) fn device_unavailable(device: Device) -> Option<String> {
     match device {
         Device::Cpu => {}
         Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::device_count() {
@@ -2321,7 +2321,7 @@ fn loss_grad_fails_on_loss_or_grad_but_not_on_params() {
 /// 既定設定の fail-closed 前提検査（#4393。決定記録 §10）。GPU の実機テストは、TF32 等の opt-in と
 /// CUDA Graph 学習の環境変数を使わない既定の設定で回す。設定されていれば（値が `0` でも）panic にし、
 /// 別の設定で測った値を既定の parity として記録しない。
-fn assert_default_gpu_settings() {
+pub(super) fn assert_default_gpu_settings() {
     assert!(
         std::env::var_os("FANDHE_AI_CUDA_GRAPH_TRAIN").is_none(),
         "FANDHE_AI_CUDA_GRAPH_TRAIN が設定されている。既定の設定でのみ parity を測る"

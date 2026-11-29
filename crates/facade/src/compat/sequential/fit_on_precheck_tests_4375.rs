@@ -3,7 +3,7 @@
 //!
 //! 判定の正は `docs/compat-gpu-fit-entry-decision.md` §4 E1・§9 段階 1・§17 項目 4。
 
-use super::fit_on_precheck::check_memory_ops;
+use super::fit_on_precheck::{FitOnLayerPlan, check_memory_ops};
 use super::*;
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_rocm::{GfxTarget, RocmBackendOps};
@@ -649,8 +649,14 @@ fn stage3_layers_follow_fit_on_node_rules() {
     assert!(!plan.eval_chain_is_buildable());
     assert_eq!(plan.param_count(), flat_model.trainable_parameters().len());
     assert!(plan.summary().contains("Flatten"), "{}", plan.summary());
-    // MHA・Embedding・Linear だけなので CPU・CUDA（#4510 で解除）は通し、ROCm は層フラグで拒否する。
+    // MHA・Embedding・Linear だけなので CPU・CUDA（#4510）・Metal（#4521）は通し、ROCm は層フラグで拒否する。
     assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
+    assert!(
+        plan.check_device_layers_with_caps(super::fit_on_precheck::metal_fit_caps(), CTX)
+            .is_ok()
+    );
+    #[cfg(target_os = "macos")]
+    assert!(plan.check_device_layers(Device::Metal, CTX).is_ok());
     assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_ok());
     assert!(plan.check_device_layers(Device::Rocm(0), CTX).is_err());
     // 検証データなしの E1 は通る（Flatten の次元・位置の規則は計画段階で判定済み）。
@@ -940,41 +946,37 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
 /// CUDA は #4510 で LayerNorm・Embedding・MHA・CNN を解除し、TEL・Mean・ノード経路の Adam は閉じたまま）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
-fn device_layer_flags_open_cuda_for_stage23() {
+fn device_layer_flags_open_cuda_and_metal_for_stage23() {
     use super::fit_on_precheck::device_fit_caps;
     let cpu = device_fit_caps(Device::Cpu);
     assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention && cpu.transformer_encoder);
     // Mean（#4499）は専用フラグで、CPU だけ true（CUDA・Metal・ROCm は部品が未実装のため false のまま）。
-    assert!(cpu.mean && cpu.node_chain_adam);
+    assert!(cpu.mean && cpu.node_chain_adam && cpu.layer_norm_max_hidden.is_none());
     // CUDA（#4510）: 段階 2・3 の層は true。残差・Mean の部品がなく、ノード経路の Adam も未実測のため
     // TEL・Mean・`node_chain_adam` は false。
     let cu = device_fit_caps(Device::Cuda(0));
     assert!(cu.layer_norm && cu.embedding && cu.multihead_attention && cu.cnn_layers);
     assert!(!cu.transformer_encoder && !cu.mean && !cu.node_chain_adam);
-    let c = device_fit_caps(Device::Rocm(0));
+    let r = device_fit_caps(Device::Rocm(0));
     assert!(
-        !c.layer_norm
-            && !c.embedding
-            && !c.multihead_attention
-            && !c.cnn_layers
-            && !c.transformer_encoder
-            && !c.mean
-            && !c.node_chain_adam,
+        !r.layer_norm
+            && !r.embedding
+            && !r.multihead_attention
+            && !r.cnn_layers
+            && !r.transformer_encoder
+            && !r.mean
+            && !r.node_chain_adam,
         "Rocm"
     );
+    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開いた。TEL・Mean・活性化・Adam は閉じたまま。
+    // 表は cfg を外した `metal_fit_caps` で Linux CI でも固定する。
+    let c = super::fit_on_precheck::metal_fit_caps();
+    assert!(c.layer_norm && c.embedding && c.multihead_attention && c.cnn_layers);
+    assert!(!c.transformer_encoder && !c.mean && !c.resident_activations && !c.node_chain_adam);
+    assert!(c.memory_ops);
+    assert_eq!(c.layer_norm_max_hidden, Some(1 << 24));
     #[cfg(target_os = "macos")]
-    {
-        let c = device_fit_caps(Device::Metal);
-        assert!(
-            !c.layer_norm
-                && !c.embedding
-                && !c.multihead_attention
-                && !c.cnn_layers
-                && !c.transformer_encoder
-                && !c.mean
-                && !c.node_chain_adam
-        );
-    }
+    assert_eq!(device_fit_caps(Device::Metal), c);
     // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
     let cuda = device_fit_caps(Device::Cuda(0));
     assert!(cuda.memory_ops && cuda.resident_activations);
@@ -1031,6 +1033,115 @@ fn node_route_param_count_matches_and_mismatch_is_rejected() {
         Err(BackendError::InvalidArgument(msg)) => assert!(msg.contains("一致しない"), "{msg}"),
         other => panic!("件数不一致の拒否を期待: {:?}", other.map(|_| ())),
     }
+}
+// ---------------------------------------------------------------- Metal の E1 解除（#4521）
+
+/// Metal の表で層を判定する（`Device::Metal` は macOS だけの variant のため、Linux CI でも
+/// 回るよう表を直接渡す）。
+fn metal_layers(plan: &FitOnLayerPlan) -> Result<(), BackendError> {
+    plan.check_device_layers_with_caps(super::fit_on_precheck::metal_fit_caps(), CTX)
+}
+
+#[test]
+fn metal_caps_accept_stage23_layers_and_reject_tel_and_mean() {
+    // CNN。
+    let cnn_model = Sequential::new()
+        .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
+        .unwrap();
+    assert!(metal_layers(&cnn_model.fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // Embedding → LayerNorm。
+    let seq = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap();
+    assert!(metal_layers(&seq.fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // Embedding → MHA → Flatten → Linear。
+    assert!(metal_layers(&emb_mha_flatten_linear().fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // TEL は Metal に残差部品がないため層名つきで拒否する。
+    let tel = Sequential::new()
+        .add_transformer_encoder(4, 2, 8, 3)
+        .unwrap()
+        .add_flatten(1, 2)
+        .add_linear(8, 2, 4)
+        .unwrap();
+    match metal_layers(&tel.fit_on_layer_plan(CTX).unwrap()) {
+        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("TransformerEncoder"), "{msg}"),
+        other => panic!("TEL の拒否を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn metal_caps_gate_layer_norm_hidden_at_two_pow_24() {
+    let model = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap();
+    let mut plan = model.fit_on_layer_plan(CTX).unwrap();
+    let max = super::fit_on_precheck::METAL_LN_MAX_HIDDEN;
+    assert_eq!(max, 1 << 24);
+    let set_hidden = |plan: &mut FitOnLayerPlan, h: usize| {
+        for n in plan.nodes.as_mut().unwrap() {
+            if let super::fit_on_nodes::FitOnNode::LayerNorm { hidden, .. } = n {
+                *hidden = h;
+            }
+        }
+    };
+    set_hidden(&mut plan, max);
+    assert!(metal_layers(&plan).is_ok());
+    set_hidden(&mut plan, max + 1);
+    match metal_layers(&plan) {
+        Err(BackendError::Unsupported(msg)) => {
+            assert!(msg.contains("LayerNorm") && msg.contains("層 1"), "{msg}")
+        }
+        other => panic!("hidden 上限超過の拒否を期待: {other:?}"),
+    }
+    // 上限のない表（CPU）は通す。
+    assert!(
+        plan.check_device_layers_with_caps(
+            super::fit_on_precheck::device_fit_caps(Device::Cpu),
+            CTX
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn adam_family_is_gated_for_stage23_plans_by_node_chain_adam_flag() {
+    use super::fit_on_precheck::{device_fit_caps, metal_fit_caps};
+    let cnn_model = Sequential::new()
+        .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
+        .unwrap();
+    let cnn_plan = cnn_model.fit_on_layer_plan(CTX).unwrap();
+    let node_plan = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .fit_on_layer_plan(CTX)
+        .unwrap();
+    let dense_plan = base().fit_on_layer_plan(CTX).unwrap();
+    let metal = metal_fit_caps();
+    let cpu = device_fit_caps(Device::Cpu);
+    for p in [&cnn_plan, &node_plan] {
+        match p.check_device_optimizer_with_caps(metal, true, CTX) {
+            Err(BackendError::Unsupported(msg)) => assert!(msg.contains("SGD"), "{msg}"),
+            other => panic!("Metal × Adam の拒否を期待: {other:?}"),
+        }
+        assert!(
+            p.check_device_optimizer_with_caps(metal, false, CTX)
+                .is_ok()
+        );
+        assert!(p.check_device_optimizer_with_caps(cpu, true, CTX).is_ok());
+        assert!(p.check_device_optimizer_with_caps(cpu, false, CTX).is_ok());
+    }
+    // Dense 経路（段階 1）の Metal × Adam は従来どおり通す。
+    assert!(
+        dense_plan
+            .check_device_optimizer_with_caps(metal, true, CTX)
+            .is_ok()
+    );
 }
 
 /// #4510: CNN 経路・ノード経路の Adam・AdamW は `node_chain_adam` が false のデバイス（CUDA・ROCm）で

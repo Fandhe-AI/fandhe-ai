@@ -16,7 +16,7 @@
 //!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
 //!   その計画は GPU の検証（`fit_on_evaluate`）が `chain_steps` として使う（#4377 で結線済み）。
 //! - 段階 2（CNN。#4494）: Conv2d・MaxPool2d・Flatten を含む計画は CNN 経路（[`FitOnRoute::Conv`]）になり、
-//!   CPU と CUDA が通る（[`DeviceFitCaps::cnn_layers`]。CUDA は #4510 で解除）。静的規則は `Sequential::fit_on_conv_nodes`、store の生成は
+//!   CPU・CUDA・Metal が通る（[`DeviceFitCaps::cnn_layers`]。CUDA は #4510、Metal は #4521 で解除。CNN・ノード経路の Adam は CPU だけ）。静的規則は `Sequential::fit_on_conv_nodes`、store の生成は
 //!   `init_fit_on_param_store`（P5 の公開入口は変えない）。
 //! - デバイス能力（`MemoryOps`）の判定。
 //!
@@ -464,11 +464,11 @@ pub(in crate::compat) struct DeviceFitCaps {
     pub(in crate::compat) memory_ops: bool,
     /// 常駐チェーンの Sigmoid・Tanh・Gelu 用フック（`activation_forward_device_tracked` と
     /// backward）を実装するか。ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
-    /// 落とさず E1 で拒否する）。Metal は部品を実装済み（#4522）だが、実機テストの結果を記録するまで
-    /// `false` のままにする（未実測のまま開けない。開けるのは #4520 の記録後）。
+    /// 落とさず E1 で拒否する）。Metal は部品を実装済み（#4522）だが、本 issue（#4521）の範囲外のため
+    /// `false` のままにする（開けるかは所有者判断。決定記録 §17）。
     pub(in crate::compat) resident_activations: bool,
     /// 常駐チェーンの LayerNorm ノード（forward・backward 部品）を実装するか（イシュー #4495。
-    /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA は #4510 で解除済み、Metal は #4521）。
+    /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA は #4510、Metal は #4521 で解除済み）。
     pub(in crate::compat) layer_norm: bool,
     /// 常駐チェーンの Embedding ノードを実装するか。
     pub(in crate::compat) embedding: bool,
@@ -486,13 +486,49 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// ないまま黙って開かないため）。
     pub(in crate::compat) mean: bool,
     /// 常駐チェーンの CNN 部品（Conv2d・MaxPool2d の forward・backward。Flatten は metadata だけ）を
-    /// 実装するか。CPU（#4494）と CUDA（#4510。RTX 3060・GB10 の実機結合テストで確認）が true。Metal・ROCm は
-    /// 既定の `Unsupported` のまま E1 で拒否し、Metal の解除は #4521 が担当する。
+    /// 実装するか。CPU（#4494）・CUDA（#4510。RTX 3060・GB10 の実機結合テストで確認）・Metal（#4521）が true。
+    /// ROCm は既定の `Unsupported` のまま E1 で拒否する。
     pub(in crate::compat) cnn_layers: bool,
     /// CNN 経路・ノード経路（LayerNorm・Embedding を含む計画）の Adam・AdamW を受けるか（#4490 の CPU 実測）。
     /// CPU だけ true。CUDA の SGD 解放（#4510）で黙って開かないよう他フラグから導出しない専用フラグで、
     /// CUDA は A2 の承認と実測の後に開く。Dense 経路（段階 1。#4369）の Adam は対象外でこのフラグを見ない。
     pub(in crate::compat) node_chain_adam: bool,
+    /// LayerNorm の `hidden` の上限（超えると常駐チェーンの部品が受けない）。`None` は上限なし
+    /// （または未対応デバイスで層フラグ側が拒否する）。Metal は `hidden <= 2^24`
+    /// （`backend-metal/src/layer_norm_device_model.rs` の `LN_DEVICE_MAX_HIDDEN_EXACT_F32`）。
+    pub(in crate::compat) layer_norm_max_hidden: Option<usize>,
+}
+
+/// Metal の LayerNorm の `hidden` 上限。macOS では backend-metal の
+/// `LN_DEVICE_MAX_HIDDEN_EXACT_F32` への別名で、値を二重に持たない（閾値の分散定義の禁止）。
+/// `backend-metal` は macOS 限定依存のため、非 macOS のテストビルド（能力表を Linux CI で検査する用）
+/// だけは同値のテスト専用フォールバックを置く。
+#[cfg(target_os = "macos")]
+pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize =
+    fandhe_ai_backend_metal::layer_norm_device_model::LN_DEVICE_MAX_HIDDEN_EXACT_F32;
+#[cfg(all(test, not(target_os = "macos")))]
+pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize = 1 << 24;
+
+/// Metal の能力表（#4521）。`Device::Metal` は macOS でしか存在しないため、表を Linux CI でも
+/// 検査できるよう cfg を外した関数に切り出す（非テストの Linux ビルドでは dead_code を避けて除外）。
+/// 段階 2・3 の層（Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・MHA）は #4520 の Mac 実測で
+/// 同一デバイスの Tape と bit 一致したため開く。`transformer_encoder`・`mean` は Metal に部品
+/// （`residual_add_device_tracked`・`mean_seq_*`）がなく、`resident_activations` は本 issue の範囲外のため
+/// false のまま。
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::compat) fn metal_fit_caps() -> DeviceFitCaps {
+    DeviceFitCaps {
+        memory_ops: true,
+        resident_activations: false,
+        layer_norm: true,
+        embedding: true,
+        multihead_attention: true,
+        transformer_encoder: false,
+        mean: false,
+        cnn_layers: true,
+        node_chain_adam: false,
+        layer_norm_max_hidden: Some(METAL_LN_MAX_HIDDEN),
+    }
 }
 
 pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
@@ -507,6 +543,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             mean: true,
             cnn_layers: true,
             node_chain_adam: true,
+            layer_norm_max_hidden: None,
         },
         // CUDA は #4510 で段階 2・3 の層（Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・MHA）を開いた。
         // 残差・Mean の部品（`residual_add_device_tracked`・`mean_seq_*_device_tracked`）は CUDA に無いため
@@ -522,19 +559,11 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             mean: false,
             cnn_layers: true,
             node_chain_adam: false,
+            layer_norm_max_hidden: None,
         },
+        // Metal は段階 2・3 の層を開く（#4521。SGD だけ。表は `metal_fit_caps` に集約）。
         #[cfg(target_os = "macos")]
-        Device::Metal => DeviceFitCaps {
-            memory_ops: true,
-            resident_activations: false,
-            layer_norm: false,
-            embedding: false,
-            multihead_attention: false,
-            transformer_encoder: false,
-            mean: false,
-            cnn_layers: false,
-            node_chain_adam: false,
-        },
+        Device::Metal => metal_fit_caps(),
         // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
         // 未対応として扱う（対応を足すときはここへ明示の腕を足す）。
         _ => DeviceFitCaps {
@@ -547,6 +576,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             mean: false,
             cnn_layers: false,
             node_chain_adam: false,
+            layer_norm_max_hidden: None,
         },
     }
 }
@@ -611,8 +641,19 @@ impl FitOnLayerPlan {
         is_adam_family: bool,
         ctx: &str,
     ) -> Result<(), BackendError> {
+        self.check_device_optimizer_with_caps(device_fit_caps(device), is_adam_family, ctx)
+    }
+
+    /// [`Self::check_device_optimizer`] の本体。能力表を引数に取り、Linux CI から Metal の表で
+    /// 検査できるようにする（#4521）。
+    pub(in crate::compat) fn check_device_optimizer_with_caps(
+        &self,
+        caps: DeviceFitCaps,
+        is_adam_family: bool,
+        ctx: &str,
+    ) -> Result<(), BackendError> {
         let non_dense = self.nodes.is_some() || matches!(self.route, FitOnRoute::Conv(_));
-        if !is_adam_family || !non_dense || device_fit_caps(device).node_chain_adam {
+        if !is_adam_family || !non_dense || caps.node_chain_adam {
             return Ok(());
         }
         Err(unsupported(format!(
@@ -630,11 +671,29 @@ impl FitOnLayerPlan {
         device: Device,
         ctx: &str,
     ) -> Result<(), BackendError> {
-        // ノード経路（LayerNorm・Embedding・MHA。#4495）は `DeviceFitCaps` の層フラグで判定する
-        // （CUDA は #4510 で解除。Metal・ROCm は #4521 までここで拒否する）。
+        self.check_device_layers_with_caps(device_fit_caps(device), ctx)
+    }
+
+    /// [`Self::check_device_layers`] の本体。能力表を引数に取り、Linux CI から Metal の表で
+    /// 検査できるようにする（#4521）。
+    pub(in crate::compat) fn check_device_layers_with_caps(
+        &self,
+        caps: DeviceFitCaps,
+        ctx: &str,
+    ) -> Result<(), BackendError> {
+        // ノード経路（LayerNorm・Embedding・MHA。#4495）は `DeviceFitCaps` の層フラグで判定する。
         if let Some(nodes) = &self.nodes {
-            let caps = device_fit_caps(device);
             for n in nodes {
+                if let (FitOnNode::LayerNorm { hidden, .. }, Some(max)) =
+                    (n, caps.layer_norm_max_hidden)
+                    && *hidden > max
+                {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {}（LayerNorm）の hidden = {hidden} はこのデバイスの常駐チェーン部品が\
+                         受けない上限 {max} を超えるため GPU の学習ループでは未対応",
+                        n.layer_index()
+                    )));
+                }
                 let ok = match n {
                     FitOnNode::Embedding { .. } => caps.embedding,
                     FitOnNode::LayerNorm { .. } => caps.layer_norm,
@@ -647,7 +706,7 @@ impl FitOnLayerPlan {
                 if !ok {
                     return Err(unsupported(format!(
                         "{ctx}: 層 {}（{}）はこのデバイスのバックエンドが常駐チェーンの部品を\
-                         実装しないため GPU の学習ループでは未対応（決定記録 §9 段階 3）",
+                         実装しない（または開いていない）ため GPU の学習ループでは未対応（決定記録 §9 段階 3）",
                         n.layer_index(),
                         n.kind()
                     )));
@@ -658,7 +717,7 @@ impl FitOnLayerPlan {
         let FitOnRoute::Conv(nodes) = &self.route else {
             return Ok(());
         };
-        if device_fit_caps(device).cnn_layers {
+        if caps.cnn_layers {
             return Ok(());
         }
         let (idx, kind) = nodes
@@ -672,8 +731,8 @@ impl FitOnLayerPlan {
             .unwrap_or((0, "Conv2d"));
         Err(unsupported(format!(
             "{ctx}: 層 {idx}（{kind}）はこのデバイスのバックエンドが常駐チェーンの Conv2d・MaxPool2d 部品を\
-             実装しないため GPU の学習ループでは未対応（暗黙の CPU フォールバックはしない。決定記録 §6。\
-             対応は CPU・CUDA だけ）"
+             実装しない（または開いていない）ため GPU の学習ループでは未対応（暗黙の CPU フォールバックは\
+             しない。決定記録 §6）"
         )))
     }
 

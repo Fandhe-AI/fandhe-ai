@@ -16,7 +16,9 @@
 //! 担う。本ファイルは公開の `fit_on` だけを呼び、`api_surface` が固定する内部入口名を一切書かない。
 
 use super::fit_on_loop_tests_4376::{compiled, labels, sgd};
-use super::fit_on_seq_layers_tests_4495::{compare_retry, fdata, ids, norm, params_bits_of};
+use super::fit_on_seq_layers_tests_4495::{
+    RefLayer, compare_retry, compare_tape_retry, fdata, ids, norm, params_bits_of,
+};
 use super::*;
 use crate::optim::AdamConfig;
 
@@ -163,6 +165,62 @@ pub(super) fn d_layer_norm_mha_flatten_mlp_mse_matches_host_fit() {
     }
 }
 
+// ---------------------------------------------------------------- 同一デバイスの Tape 参照（#4521）
+
+/// `fit_on` と同一デバイスの Tape 参照を bit 一致で比べる 4 構成（決定記録 §10 (ii)(a)。CPU でも回し、Metal は
+/// `metal` モジュールが `dev()` を差し替えて同じ本体を呼ぶ）。
+pub(super) fn tape_reference_cases() {
+    use RefLayer::*;
+    let cfgs = [FitConfig::new(3, 4), FitConfig::new(3, 4).shuffle(true)];
+    for cfg in cfgs {
+        compare_tape_retry(
+            "4536-emb-mha-flat-lin-tape",
+            emb_mha_flatten_linear,
+            &[Emb(Some(0)), Mha(2), Flatten, Lin],
+            Loss::Mse,
+            &ids(&[11, 3], 0),
+            &fdata(&[11, 4], 0.2),
+            cfg,
+            false,
+        );
+        compare_tape_retry(
+            "4536-emb-mha-flat-mlp-tape",
+            emb_mha_flatten_mlp,
+            &[Emb(None), Mha(2), Flatten, Lin, Relu, Lin],
+            Loss::Mse,
+            &ids(&[10, 3], 1),
+            &fdata(&[10, 2], 0.3),
+            cfg,
+            false,
+        );
+        compare_tape_retry(
+            "4536-emb-mha-ln-tape",
+            emb_mha_layer_norm,
+            &[Emb(None), Mha(2), Ln(1e-5)],
+            Loss::Mse,
+            &ids(&[11, 3], 2),
+            &fdata(&[11, 3, 4], 0.2),
+            cfg,
+            false,
+        );
+        compare_tape_retry(
+            "4536-ln-mha-flat-mlp-tape",
+            layer_norm_mha_flatten_mlp,
+            &[Ln(1e-5), Mha(2), Flatten, Lin, Relu, Lin],
+            Loss::Mse,
+            &fdata(&[11, 3, 4], 0.1),
+            &fdata(&[11, 2], 0.2),
+            cfg,
+            false,
+        );
+    }
+}
+
+#[test]
+fn mha_mix_fit_on_matches_the_same_device_tape_reference() {
+    tape_reference_cases();
+}
+
 // ---------------------------------------------------------------- (b) 拒否
 
 /// 解放していないデバイス（ROCm。CUDA は #4510 で解放済みのため対象外）は公開入口でも拒否する（`resolve_ops` が先に落ちても通す。
@@ -254,4 +312,74 @@ fn host_rejected_shapes_return_the_host_error_for_the_flatten_model() {
     assert!(matches!(h, AutodiffError::Shape(_)), "{h:?}");
     assert_eq!(norm(h), norm(d));
     assert_eq!(params_bits_of(&m), before);
+}
+
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。受理する 4 構成を、Metal の `fit_on` とホストの
+/// CPU `fit` で REQ-2 統一複合判定（tolerance 不変）で比べ、拒否（Flatten + 検証・CE・Adam）が store 生成前に
+/// 効きパラメータが bit 不変であることを確かめる。同一デバイスの Tape 参照との bit 一致は
+/// `tape_reference_cases` が見る（実測は Mac 側。bit 不一致なら記録して所有者の決定で REQ-2 統一複合判定へ）。MHA の GEMM が split-K へ振り向けられる形状は書き込み前の `Unsupported`
+/// （E5 扱い）になりうるが、ここの小さな形状は入らない想定。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_mha_mix_tests_4536::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::super::fit_on_loop_tests_4376::rng_lock;
+    use super::super::fit_on_seq_layers_tests_4495::metal::on_metal;
+    use super::*;
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_models_match_host_fit() {
+        on_metal(a_embedding_mha_flatten_linear_mse_matches_host_fit);
+        on_metal(b_embedding_mha_flatten_mlp_mse_matches_host_fit);
+        on_metal(c_embedding_mha_layer_norm_sequence_mse_matches_host_fit);
+        on_metal(d_layer_norm_mha_flatten_mlp_mse_matches_host_fit);
+    }
+
+    /// 拒否: Flatten + 検証データ、MHA 列の CE・Adam。パラメータは bit 不変。
+    /// 同一デバイス（Metal）の Tape 参照との bit 一致（NaN はクラス一致。判定は緩めない）。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_models_match_tape_reference() {
+        on_metal(tape_reference_cases);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_rejections_keep_params_bit_identical() {
+        on_metal(|| {
+            let _g = rng_lock();
+            let x = ids(&[8, 3], 0);
+            let y = fdata(&[8, 4], 0.1);
+            let (xv, yv) = (ids(&[4, 3], 1), fdata(&[4, 4], 0.2));
+            let mut m = compiled(emb_mha_flatten_linear(), sgd(), Loss::Mse);
+            let before = params_bits_of(&m);
+            let e = m
+                .fit_on_with_callbacks(
+                    Device::Metal,
+                    &x,
+                    &y,
+                    FitConfig::new(1, 4),
+                    Some((&xv, &yv)),
+                    &mut [],
+                    &[],
+                )
+                .expect_err("Flatten + 検証データは E1 が拒否");
+            assert!(format!("{e:?}").contains("Unsupported"), "{e:?}");
+            assert_eq!(params_bits_of(&m), before);
+
+            let mut m = compiled(
+                emb_mha_flatten_linear(),
+                Optimizer::Adam(AdamConfig::default()),
+                Loss::Mse,
+            );
+            let before = params_bits_of(&m);
+            let e = m
+                .fit_on(Device::Metal, &x, &y, FitConfig::new(1, 4))
+                .expect_err("MHA 列の Adam は E1 が拒否");
+            assert!(format!("{e:?}").contains("Unsupported"), "{e:?}");
+            assert_eq!(params_bits_of(&m), before);
+        });
+    }
 }

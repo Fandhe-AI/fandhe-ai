@@ -3511,8 +3511,10 @@ impl Sequential {
     /// 対応する。ただし Sigmoid・Tanh・GELU は CPU・CUDA でだけ使える（Metal・ROCm は層検査が拒否する）
     /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
     ///
-    /// **段階 3（#4495。`Device::Cpu` だけ）**: `LayerNorm`・`Embedding`・`MultiheadAttention`（`batch_first = true`）を
-    /// 含むモデルも学習・検証できる（CUDA・Metal は層ごとの能力フラグが false のため `Unsupported`）。
+    /// **段階 3（#4495。`Device::Cpu`・#4510 から `Device::Cuda`・#4521 から `Device::Metal`）**: `LayerNorm`・
+    /// `Embedding`・`MultiheadAttention`（`batch_first = true`）を含むモデルも学習・検証できる（CUDA・Metal は
+    /// SGD〈momentum = 0〉だけで、Adam・AdamW、`TransformerEncoder`、`Mean` は `Unsupported` のまま。
+    /// Metal は Sigmoid・Tanh・GELU も `Unsupported`、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
     /// 受理する構成は、Embedding は先頭にだけ置き（x は ids の f32 整数値で rank 1 か 2）、LayerNorm・Linear が
     /// 続く列（Linear の直後に活性化 1 つ。LayerNorm の直後には置けない）か、MultiheadAttention だけの列
     /// （x・y は rank 3）。MHA と Linear・LayerNorm・Embedding の混在、系列出力（rank 3）や MHA 列と
@@ -3528,8 +3530,9 @@ impl Sequential {
     ///
     /// - 既存の [`Self::fit_with_callbacks`] が返す引数・組合せの検査（未 compile・`epochs == 0`・
     ///   `accumulate_steps == 0` 等）は、同じ位置で同じ型・同じ variant を返す（E1 より先）。
-    /// - CPU デバイスだけ、`Conv2d`・`MaxPool2d`・`Flatten`（`start_dim = 1`・`end_dim = 3`）と `Linear` の列
-    ///   （CNN。SGD〈`momentum = 0`〉だけ。#4494）を学習できる。CUDA・Metal・ROCm では `Unsupported`。
+    /// - CPU・CUDA（#4510）・Metal（#4521）だけ、`Conv2d`・`MaxPool2d`・`Flatten`（`start_dim = 1`・`end_dim = 3`）と
+    ///   `Linear` の列（CNN。#4494）を学習できる。CUDA・Metal は SGD〈`momentum = 0`〉だけ（CPU は Adam・AdamW も可）。
+    ///   ROCm では `Unsupported`。
     /// - GPU 固有の未対応（段階 1・段階 3 の表にない層・`Mse`／`CrossEntropy` 以外の損失・
     ///   `Sgd`／`Adam`／`AdamW` 以外の optimizer・`momentum != 0` の `Sgd`（速度バッファを書き戻す
     ///   経路がない）・活性化のない中間 `Linear`・最終出力幅 0 の `Linear`（常駐チェーンの静的検証と
@@ -3695,7 +3698,7 @@ impl Sequential {
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
         plan.check_device_activations(device, &ctx).map_err(bk)?;
         // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
-        // デバイスの層フラグ（CPU・CUDA が開いた層だけ true）を常駐チェーンの静的検証より先に判定する。
+        // デバイスの層フラグ（CPU・CUDA・Metal が開いた層だけ true。#4510・#4521）を常駐チェーンの静的検証より先に判定する。
         plan.check_device_layers(device, &ctx).map_err(bk)?;
         // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
         // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
@@ -3736,7 +3739,7 @@ impl Sequential {
                          だけ対応（Adam・AdamW の MHA 更新段は未対応。#4490）"
                     )));
                 }
-                // CNN・ノード経路の Adam はデバイスの専用フラグで判定する（CUDA は A2 の承認まで SGD だけ。#4510）。
+                // CNN・ノード経路の Adam はデバイスの専用フラグで判定する（CUDA・Metal は A2 の承認まで SGD だけ。#4510・#4521）。
                 plan.check_device_optimizer(device, true, &ctx)
                     .map_err(bk)?;
             }

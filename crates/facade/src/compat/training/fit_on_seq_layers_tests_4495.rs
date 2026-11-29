@@ -14,9 +14,10 @@
 //!   E1 の拒否ではパラメータが bit 不変。
 //!
 //! # 範囲外（本テストが主張しないこと）
-//! - 同一デバイスの Tape 参照との bit 一致は `train_step_chain_*_tests_4387・4388・4390・4491`（チェーン直呼び）が
-//!   担う。本ファイルはホストの CPU `fit` との REQ-2 判定で比べる。
-//! - CUDA は #4510 で解放済み（実機テストは `fit_on_cuda_seq_tests_4510`）。Metal・ROCm は層フラグ false のまま拒否する（Metal は #4521）。
+//! - `fit_on` の結線（バッチ処理・書き戻し）は、同一デバイスの Tape 参照との bit 一致を `tape_reference` 系で
+//!   見る（チェーン直呼びの `train_step_chain_*_tests_4387・4388・4390・4491` と合わせて担う）。ホストの CPU `fit` とは
+//!   REQ-2 判定で比べる。
+//! - CUDA は #4510 で解放済み（実機テストは `fit_on_cuda_seq_tests_4510`）。Metal は #4521 で解除。ROCm は層フラグ false のまま拒否する。
 
 use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{
@@ -93,9 +94,13 @@ fn model_d() -> Sequential {
 }
 
 thread_local! {
-    /// `run` の `device = true` が使うデバイス（既定 CPU。CUDA 実機テスト〈#4510〉が切り替える。
-    /// テストごとに別スレッドで動くため他のテストへ漏れない）。
+    /// `run` の `device = true` が使うデバイス（既定 CPU。CUDA 実機テスト〈#4510〉と Metal 実機テスト
+    /// 〈`mod metal`。#4521〉が切り替える。テストごとに別スレッドで動くため他のテストへ漏れない）。
     pub(super) static SEQ_TEST_DEVICE: std::cell::Cell<Device> = const { std::cell::Cell::new(Device::Cpu) };
+}
+
+pub(super) fn dev() -> Device {
+    SEQ_TEST_DEVICE.with(|d| d.get())
 }
 
 /// 1 回の実行結果。
@@ -825,4 +830,373 @@ fn sensitivity_changing_one_id_changes_the_trained_params() {
     )
     .unwrap();
     assert_ne!(bits(&a.params), bits(&b.params));
+}
+
+// ---------------------------------------------------------------- 同一デバイスの Tape 参照（#4521）
+
+/// Tape 参照経路が層ごとに組む演算。葉の消費数は Emb 1・Lin 2（重み・bias）・Ln 2（γ・β）・Mha 8
+/// （q・k・v・out の各 重み・bias）・Relu／Flatten 0（`trainable_parameters` の層順と同じ）。
+#[derive(Clone, Copy)]
+pub(super) enum RefLayer {
+    Emb(Option<usize>),
+    Lin,
+    Relu,
+    Ln(f32),
+    Mha(usize),
+    Flatten,
+}
+
+/// Tape 参照の学習結果（epoch ごとの加重平均 loss・最終パラメータ・実際の学習バッチ列）。
+pub(super) struct TapeRunResult {
+    pub(super) loss: Vec<f32>,
+    pub(super) params: Vec<Tensor<f32>>,
+    pub(super) batches: Vec<Vec<u32>>,
+}
+
+/// 同一デバイス（`dev()`）の独立した Tape 参照経路で SGD 学習する。チェーンの部品を共有せず、
+/// `DeviceParamStore::new` → `register_resident_leaves` → `Var` の演算 → `backward_device_param_store` →
+/// `step_device_param_store` を公開入口のまま組む（決定記録 §10 (ii)(a)。#4378・`fit_on_cnn_tests_4494::ref_run`
+/// と同じ方式。MHA は `MultiheadAttentionVars`、Embedding は `Var::embedding` を使う）。
+/// 検証データは持たない（学習の結線〈バッチ処理・書き戻し〉だけを比べる）。
+#[allow(deprecated)] // `register_resident_leaves` は非推奨だが、独立した参照経路として意図的に使う。
+pub(super) fn tape_reference<T: FitTarget>(
+    build: fn() -> Sequential,
+    spec: &[RefLayer],
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    cfg: FitConfig,
+) -> TapeRunResult {
+    use crate::LinearVars;
+    use crate::data::{DataLoader, DataLoaderConfig, TensorDataset};
+    use fandhe_ai_autodiff::nn::MultiheadAttentionVars;
+    use fandhe_ai_autodiff::optim::DeviceParamStore;
+    crate::manual_seed(SEED);
+    let model = build();
+    let device = dev();
+    let tape = crate::tape_for(device).expect("tape_for");
+    let params = model.trainable_parameters();
+    let mut store = DeviceParamStore::new(&tape.0, &params).expect("store");
+    let ds = (
+        TensorDataset::new(x.clone()).expect("ds"),
+        TensorDataset::new(y.clone()).expect("ds"),
+    );
+    let loader = DataLoader::new(
+        ds,
+        DataLoaderConfig::new(cfg.batch_size)
+            .shuffle(cfg.shuffle)
+            .drop_last(cfg.drop_last),
+    )
+    .expect("loader");
+    let sgd_cfg = SgdConfig::new(0.05);
+    let mut out = TapeRunResult {
+        loss: vec![],
+        params: vec![],
+        batches: vec![],
+    };
+    for _ in 0..cfg.epochs {
+        let (mut wsum, mut count) = (0.0f64, 0usize);
+        for b in loader.iter() {
+            let (xb, yb) = b.expect("batch");
+            out.batches
+                .push(flat(&xb).iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
+            let n = xb.shape()[0];
+            let t = crate::tape_for(device).expect("tape");
+            let v = store.register_resident_leaves(&t.0).expect("leaves");
+            let mut slot = 0;
+            // 先頭が Emb のときは ids から始め、それ以外は入力 Var（勾配なし）から始める。
+            let mut h = match spec.first() {
+                Some(RefLayer::Emb(_)) => None,
+                _ => Some(t.var_no_grad(&xb)),
+            };
+            for l in spec {
+                let cur = match (*l, h.take()) {
+                    (RefLayer::Emb(pad), None) => {
+                        let ids: Vec<i32> = flat(&xb).iter().map(|f| *f as i32).collect();
+                        let ids = Tensor::new(ids, xb.shape()).expect("ids");
+                        slot += 1;
+                        v[slot - 1].embedding(&ids, pad).expect("embedding")
+                    }
+                    (_, None) => unreachable!("Embedding 以外の層は入力 Var を受ける"),
+                    (RefLayer::Emb(_), Some(_)) => unreachable!("Embedding は先頭だけ"),
+                    (RefLayer::Lin, Some(h)) => {
+                        slot += 2;
+                        h.matmul(&v[slot - 2])
+                            .expect("matmul")
+                            .add(&v[slot - 1])
+                            .expect("bias")
+                    }
+                    (RefLayer::Relu, Some(h)) => h.relu(),
+                    (RefLayer::Ln(eps), Some(h)) => {
+                        slot += 2;
+                        h.layer_norm(Some(&v[slot - 2]), Some(&v[slot - 1]), eps)
+                            .expect("layer_norm")
+                    }
+                    (RefLayer::Mha(heads), Some(h)) => {
+                        let lin = |i: usize| LinearVars {
+                            weight: v[slot + i],
+                            bias: Some(v[slot + i + 1]),
+                        };
+                        let mha =
+                            MultiheadAttentionVars::new(heads, lin(0), lin(2), lin(4), lin(6))
+                                .expect("mha vars");
+                        slot += 8;
+                        mha.forward(&h, &h, &h, None, false).expect("mha forward")
+                    }
+                    (RefLayer::Flatten, Some(h)) => h.flatten(1, 2).expect("flatten"),
+                };
+                h = Some(cur);
+            }
+            let pred = h.expect("pred");
+            let lv = T::loss_for(loss, &t, &pred, &yb).expect("loss_for");
+            let l = lv.to_tensor().get(&[]).expect("scalar");
+            wsum += l as f64 * n as f64;
+            count += n;
+            let g = t
+                .backward_device_param_store(&lv, &store)
+                .expect("backward");
+            t.step_device_param_store(&mut store, &g, &sgd_cfg)
+                .expect("step");
+        }
+        out.loss.push((wsum / count as f64) as f32);
+    }
+    out.params = tape
+        .sync_device_param_store_to_host(&store)
+        .expect("sync_to_host");
+    out
+}
+
+/// bit 一致（NaN はクラス一致）で 2 つの f32 列を比べる。
+fn same_bits_or_both_nan(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+/// `fit_on`（`dev()`）と同一デバイスの Tape 参照を、同じシード・同じデータで走らせて bit 一致で突き合わせる
+/// （決定記録 §10 (ii)(a)。`History.loss`・最終パラメータ・実際の学習バッチ列）。判定は緩めない: bit 不一致が
+/// 出たら実測を記録してから所有者の決定で REQ-2 統一複合判定へ切り替える（承認記録の決定 2・3）。
+/// `req2` が true のときだけ浮動小数点値（loss・パラメータ）を bit 一致または REQ-2 統一複合判定
+/// （`composite_close_f32`。tolerance・判定式は不変）で比べる。CE の Metal（Apple M4 実測で bit 不一致）に限る適用で、
+/// 決定 2（#4361 issuecomment-7088709078）に基づく。バッチ列・件数は常に完全一致。
+/// 他テストの RNG 消費で実バッチ列がそろわないときだけ撮り直す（最大 8 回）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compare_tape_retry<T: FitTarget>(
+    label: &str,
+    build: fn() -> Sequential,
+    spec: &[RefLayer],
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    cfg: FitConfig,
+    req2: bool,
+) {
+    let eq = |a: f32, b: f32| same_bits_or_both_nan(a, b) || (req2 && composite_close_f32(a, b));
+    let _g = rng_lock();
+    for _ in 0..8 {
+        let (mut total, mut mismatch, mut max_abs) = (0usize, 0usize, 0f64);
+        let dev_run = run(true, build, loss, x, y, None, cfg, &mut [], &[]).expect("fit_on");
+        let r = tape_reference(build, spec, loss, x, y, cfg);
+        if dev_run.batches != r.batches {
+            continue;
+        }
+        assert!(!r.batches.is_empty(), "{label}: 学習バッチが 0 件");
+        assert_eq!(dev_run.history.loss.len(), r.loss.len(), "{label}");
+        for (e, (a, b)) in dev_run.history.loss.iter().zip(&r.loss).enumerate() {
+            total += 1;
+            if !same_bits_or_both_nan(*a, *b) {
+                mismatch += 1;
+                max_abs = max_abs.max((f64::from(*a) - f64::from(*b)).abs());
+            }
+            assert!(eq(*a, *b), "{label}: epoch {e} loss {a} / {b}");
+        }
+        assert_eq!(dev_run.params.len(), r.params.len(), "{label}");
+        for (i, (a, b)) in dev_run.params.iter().zip(&r.params).enumerate() {
+            assert_eq!(a.shape(), b.shape(), "{label}: param {i} の形状");
+            for (u, w) in flat(a).iter().zip(flat(b).iter()) {
+                total += 1;
+                if !same_bits_or_both_nan(*u, *w) {
+                    mismatch += 1;
+                    max_abs = max_abs.max((f64::from(*u) - f64::from(*w)).abs());
+                }
+                assert!(eq(*u, *w), "{label}: param {i} {u} / {w}");
+            }
+        }
+        println!(
+            "FIT_ON_SEQ_4495 tape {label}: elems={total} bit_mismatch={mismatch} max_abs_diff={max_abs:e} verdict={}",
+            if req2 {
+                "bit-or-composite"
+            } else {
+                "bit-exact"
+            }
+        );
+        return;
+    }
+    panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
+}
+
+fn only_ln_4() -> Sequential {
+    Sequential::new().add_layer_norm(4, 1e-5).unwrap()
+}
+
+/// `fit_on` と同一デバイスの Tape 参照の bit 一致（#4521。CPU でも回し、Metal は `metal` モジュールが
+/// `dev()` を差し替えて同じ本体を呼ぶ）。
+pub(super) fn a_matches_tape_reference() {
+    use RefLayer::*;
+    let (x, y) = (ids(&[11], 0), labels(11, 3));
+    for shuffle in [false, true] {
+        compare_tape_retry(
+            "A-tape",
+            model_a,
+            &[Emb(None), Lin, Relu, Ln(1e-5), Lin],
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            FitConfig::new(3, 4).shuffle(shuffle),
+            // CE は CPU では bit 一致のまま。CPU 以外（Metal）だけ REQ-2（決定 2）。
+            dev() != Device::Cpu,
+        );
+    }
+}
+
+pub(super) fn b_matches_tape_reference() {
+    use RefLayer::*;
+    let (x, y) = (ids(&[11, 3], 2), fdata(&[11, 3, 4], 0.2));
+    for shuffle in [false, true] {
+        compare_tape_retry(
+            "B-tape",
+            model_b,
+            &[Emb(Some(0)), Ln(1e-5), Ln(1e-3)],
+            Loss::Mse,
+            &x,
+            &y,
+            FitConfig::new(3, 4).shuffle(shuffle),
+            false,
+        );
+    }
+}
+
+pub(super) fn c_rank3_matches_tape_reference() {
+    let (x, y) = (fdata(&[10, 3, 4], 0.4), fdata(&[10, 3, 4], 0.5));
+    compare_tape_retry(
+        "C-rank3-tape",
+        only_ln_4,
+        &[RefLayer::Ln(1e-5)],
+        Loss::Mse,
+        &x,
+        &y,
+        FitConfig::new(2, 4),
+        false,
+    );
+}
+
+pub(super) fn d_matches_tape_reference() {
+    use RefLayer::*;
+    let (x, y) = (fdata(&[11, 3, 4], 0.1), fdata(&[11, 3, 4], 0.2));
+    for shuffle in [false, true] {
+        compare_tape_retry(
+            "D-tape",
+            model_d,
+            &[Mha(2), Mha(2)],
+            Loss::Mse,
+            &x,
+            &y,
+            FitConfig::new(3, 4).shuffle(shuffle),
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_fit_on_matches_the_same_device_tape_reference() {
+    a_matches_tape_reference();
+}
+
+#[test]
+fn b_fit_on_matches_the_same_device_tape_reference() {
+    b_matches_tape_reference();
+}
+
+#[test]
+fn c_rank3_fit_on_matches_the_same_device_tape_reference() {
+    c_rank3_matches_tape_reference();
+}
+
+#[test]
+fn d_fit_on_matches_the_same_device_tape_reference() {
+    d_matches_tape_reference();
+}
+
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。CPU 版と同じ本体を `dev()` だけ Metal に
+/// 差し替えて回し、ホストの CPU `fit` と REQ-2 統一複合判定（tolerance 不変）で比べる。離散結果は
+/// §10 (iii) の前提が成り立つ入力でだけ完全一致を要求する（`compare` 内）。
+/// 同一デバイスの Tape 参照との bit 一致（決定記録 §10 (ii)(a)）は `*_matches_tape_reference` が見る（実測は Mac 側）。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_seq_layers_tests_4495::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+pub(super) mod metal {
+    use super::*;
+    use crate::compat::training::fit_on_parity_tests_4378::{
+        DEVICE_LOCK, assert_default_gpu_settings, device_unavailable,
+    };
+
+    /// `dev()` を Metal にして `f` を回し、終わったら CPU に戻す。機材が無いときだけ判定不能として返す。
+    pub(in crate::compat::training) fn on_metal(f: impl FnOnce()) {
+        let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_default_gpu_settings();
+        if let Some(reason) = device_unavailable(Device::Metal) {
+            println!("FIT_ON_PARITY_STAGE23 device=metal verdict=undetermined reason={reason}");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SEQ_TEST_DEVICE.with(|d| d.set(Device::Cpu));
+            }
+        }
+        let _r = Reset;
+        SEQ_TEST_DEVICE.with(|d| d.set(Device::Metal));
+        f();
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
+        on_metal(a_embedding_linear_layer_norm_linear_ce_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_layer_norm_sequence_mse_matches_host_fit() {
+        on_metal(b_embedding_layer_norm_sequence_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_first_layer_norm_linear_mse_matches_host_fit() {
+        // `model_c` は Linear の後に Tanh を置く。Metal の `fit_on` は `resident_activations` を閉じたままで
+        // E1 が Tanh を訓練前に拒否するため、Metal では LayerNorm だけの rank 3 構成だけを見る。
+        on_metal(c_rank3_first_layer_norm_sequence_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mha_mse_matches_host_fit() {
+        on_metal(d_mha_mha_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_seq_layers_match_the_same_device_tape_reference() {
+        // `model_c`（Tanh を含む）は E1 が拒否するため、LayerNorm だけの rank 3 構成で見る。
+        on_metal(a_matches_tape_reference);
+        on_metal(b_matches_tape_reference);
+        on_metal(c_rank3_matches_tape_reference);
+        on_metal(d_matches_tape_reference);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_early_stopping_decision_matches_host_for_embedding_model() {
+        on_metal(early_stopping_decision_matches_host_for_embedding_model);
+    }
 }
