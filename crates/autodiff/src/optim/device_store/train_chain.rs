@@ -76,7 +76,7 @@
 //!   `TransformerEncoderLayer` の内部合成〈MHA → 残差 → LayerNorm → Linear(ReLU) → Linear → 残差 → LayerNorm〉
 //!   を学習できる。残差の規則・失敗の境界は `mha_train.rs` のモジュール doc）。経路は本体と独立の専用モジュール
 //!   （`train_chain/mha_train.rs`）に置き、確保再利用・Graph capture・`PART_*` の能力ラッチは使わない。
-//!   CPU 部品だけ。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
+//!   部品は CPU が基準で、CUDA は Residual 以外を実装済み（#4579・#4580）。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
 //!   以降は `KernelLaunchFailed` へ変換して poison）
 //! - **Embedding ノード（イシュー #4388）**: 同じ内部入口で、ノード 0 にだけ [`ResidentChainNode::Embedding`]
 //!   （重み `[V, D]`・`padding_idx` 任意）を置ける（ノード 1 以降は `Unsupported`）。入力 `x` は
@@ -321,7 +321,7 @@ pub enum ResidentChainNode<'a, 't> {
     /// （#4536。Flatten の後ろには MHA を置けない。Conv2d・MaxPool2d との混在は対象外。Residual との混在は
     /// #4497 から受ける）。
     /// 損失は MSE（mean）・更新は SGD に限る。部品は
-    /// `multihead_attention_{forward,backward}_device_tracked`（CPU のみ実装）。
+    /// `multihead_attention_{forward,backward}_device_tracked`（CPU・CUDA〈#4579・#4580〉・Metal が実装）。
     MultiheadAttention {
         q_weight: &'a ResidentLeaf<'t>,
         q_bias: Option<&'a ResidentLeaf<'t>>,

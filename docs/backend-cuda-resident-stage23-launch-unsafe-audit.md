@@ -786,6 +786,28 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
     - 申し送り: trait の既定が `Unsupported` から CUDA の実実装に変わるため、autodiff 側の呼び出し経路（`mha_train.rs`）が閉じていることは #4580 の監査で確かめる。
     - **実機（RTX 3060・sm_86・driver 595.91.07、main が 2026-11-29 に再実行）**: `mha_backward_device_real_device` 6 件・転送診断 1 件・`softmax_vjp` の実機 5 件・`mha_forward_device_real_device` 7 件が全 pass（NVRTC 13.0.88 を項 10 と同じ方法で渡した）。GB10 は #4509 の範囲。
 
+### 21.11 #4580（MHA backward の autodiff ノード列への結線）の実装記録
+
+基準コミットは `c8986f8c6`。**autodiff のノード列のロジックは変えていない**（doc コメントの更新だけ）。`train_step_device_chain_nodes_with_loss` → `mha_train.rs` の経路は `&dyn BackendOps` 越しに部品を呼ぶだけで CPU 限定の分岐も `PART_*` ラッチもなく、#4579 で CUDA の MHA backward が既定の `Unsupported` から実実装に変わった時点で、CUDA でも MHA を含む列が流れる状態になっていた。本 issue はその経路を実機で固めた。`DeviceFitCaps` の CUDA フラグ・`layer_is_resident_unsupported`・P5 公開入口・facade の公開 API・tolerance・依存は変えていない。
+
+1. **新しい `unsafe`・カーネル・起動ヘルパーはない**。追加は実機テスト 1 ファイル（`crates/backend-cuda/tests/mha_train_chain_real_device.rs`。すべて `#[ignore]`）と doc だけ。backend-cuda crate 全体の `unsafe` は §18.1 と同じ数え方で前後とも 206。
+2. **経路が閉じていること（§21.10 項 11 の申し送りの確認）**: `fit_on_precheck.rs::device_fit_caps` の CUDA は `multihead_attention`・`transformer_encoder`・`layer_norm`・`embedding` が `false`（E1 で拒否）、P5 入口は `layer_is_resident_unsupported` が MHA を拒否する。CUDA の MHA 学習チェーンに届くのは autodiff の内部 API `resident_train_chain::train_step_device_chain_nodes_with_loss` だけで、facade の公開面からは届かない。
+3. **parity の結果（RTX 3060・sm_86・参考実行）**: 同一デバイス（CUDA）の Tape 経路と、step ごとの loss・全パラメータ勾配・更新後パラメータを `to_bits()` で比べた構成 10 件（Embedding→MHA→Linear 系、MHA→Flatten→Linear(Relu)→Linear の plain・momentum・nesterov・weight_decay、LayerNorm→MHA→LayerNorm→Linear、Embedding→Linear→MHA→LayerNorm、MHA→MHA→Flatten→LayerNorm→Linear、padding_idx 付き Embedding→LayerNorm→bias なし MHA→Flatten、末尾 Linear(Relu)、MHA だけの列〈head 1・2・4・bias 有無〉、MHA→Linear(Relu)→Linear、感度確認）が**すべて bit 完全一致**した。各構成は step ごとに `(B, L)` を替える（ワークスペースの拡張を通す）。**REQ-2 統一複合判定への切り替えは不要だった**。tolerance・判定は緩めていない。
+4. **契約（実機で固定）**:
+   - Residual を含む列（`TransformerEncoderLayer` の内部合成）は CUDA に `residual_add_device_tracked` がなく、forward の書き込み前に `Unsupported`。store は poison せず、パラメータは bit 不変で、続く MHA だけの列の step は成功する。したがって CUDA での TEL の学習はできない（Tape へ戻る）。
+   - `B*L` が転置の grid.y 上限（`65_535 * 32 = 2_097_120`）を 1 超える形（`E=1`・`h=1`）。MHA が末尾の列は backward の `Unsupported` が書き込み前で、poison しない。MHA → Flatten → Linear の列（Linear の行数は `B` で上限内）は Linear の dW 書き込み後なので `KernelLaunchFailed` へ変換されて poison する。境界の `B*L = 2_097_120` は通る。
+   - MHA の直前にある Linear の行数も `B*L` になるため、その形では Linear の GEMM が同じ上限で先に（書き込み前に）拒否する。
+   - 方針: tensor-core の trait は広げず、既存契約（書き込み後の `Unsupported` は `KernelLaunchFailed` に変換して poison）のまま扱う。**書き込み前に拒否したい場合は backward 専用の prepare フックを足す案があり、所有者判断**（U8〈#4510〉への申し送り）。
+5. **#4508 の受け入れ条件の突合**:
+   | 条件 | 満たす根拠 |
+   |---|---|
+   | (1) 常駐チェーンで動く | 部品は #4579、ノード列での forward・backward・SGD は本節の項 3 |
+   | (2) 同一デバイスの独立参照との bit 一致 | 部品単体は #4579（§21.10 項 10）、ノード列は本節の項 3 |
+   | (3) U0a の範囲の `unsafe` と security-auditor の監査 | §21.9・§21.10 項 11・本節の項 1・2・6 |
+   | (4) REQ-8 | §21.8・§21.9。本 issue ではカーネルを新設していない |
+6. **security-auditor の独立再監査**: **未実施**（本実装エージェントは自分の変更を静的に突合しただけ。`unsafe` 数が変わらないこと・経路が閉じていること・書き込み後の失敗が poison で止まること・実機テストが `#[ignore]` で分かれていることを確認した）。独立監査は後続のレビューで行う。
+7. **未検証・対象外**: GB10 での正式な実測と step 単位の転送予算の計測は #4509。`fit_on` の E1 の CUDA 解放は U8（#4510 系）。CUDA の Residual 部品と TEL の学習。Adam・AdamW と CrossEntropy の MHA 列（`mha_train` は SGD・MSE のみ）。Metal・ROCm のノード列での実機 parity。実機結果は RTX 3060 の参考実行（NVRTC 13.0.88 を `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で渡した。コードは変えていない）であり「実機検証済み」とは扱わない。
+
 ## 22. 事後監査と所有者の追認（2026-11-28）
 
 ### 22.1 経緯

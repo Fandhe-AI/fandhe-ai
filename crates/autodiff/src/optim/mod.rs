@@ -51,8 +51,9 @@ pub mod resident_param_groups {
 ///   `ResidentChainNode`（イシュー #4387。SGD 固定・CPU 部品のみ。決定記録 `docs/compat-gpu-fit-entry-decision.md`
 ///   §17 の #4387。`fit_on` の LayerNorm 拒否〈E1〉は解除していない）
 /// - MultiheadAttention ノード `ResidentChainNode::MultiheadAttention`（イシュー #4390。MHA だけの列・MSE・
-///   SGD・CPU 部品のみ。backward は `BackendOps::multihead_attention_backward_device_tracked`。`fit_on` の
-///   MHA 拒否〈E1〉は解除していない）
+///   SGD・CPU 部品が基準。backward は `BackendOps::multihead_attention_backward_device_tracked`。CUDA の部品は #4579・
+///   ノード列での実機 parity は #4580〈内部 API だけで届く。Residual は CUDA 未実装〉。`fit_on` の MHA 拒否〈E1〉は
+///   CPU 以外で解除していない〈#4510〉）
 /// - 先頭 Embedding ノードと検証済み ids のアップロード `upload_embedding_ids`（イシュー #4388。同 §17 の
 ///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
 /// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の

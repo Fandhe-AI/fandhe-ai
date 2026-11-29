@@ -9,8 +9,13 @@
 //! `BackendOps::multihead_attention_{forward,backward}_device_tracked`（#4390）に加え、混在列では dense・conv
 //! チェーンと同じ `linear_forward_device_tracked`・`gemm_fp32_strict_into_device_tracked`・
 //! `gemm_resident_lhs_device_tracked`・`layer_norm_*_device_tracked`・`embedding_*_device_tracked`・
-//! `relu_backward_mask_device_tracked`・`residual_add_device_tracked`（いずれも CPU のみ実装。CUDA・Metal・ROCm は
-//! 既定の `Unsupported`）。
+//! `relu_backward_mask_device_tracked`・`residual_add_device_tracked`。実装状況は CPU が全部品、CUDA は MHA（forward #4507・
+//! backward #4579）・Linear・LayerNorm・Embedding・ReLU マスクを実装済みで `residual_add_device_tracked` だけが既定の
+//! `Unsupported`（Residual を含む列は CUDA では書き込み前に `Unsupported` となり poison せず Tape へ戻る）、Metal は MHA
+//! （#4518・#4519）を含む部品を持つ。ROCm は既定の `Unsupported`。CUDA の MHA 列の実機 parity は #4580
+//! （`backend-cuda/tests/mha_train_chain_real_device.rs`）。CUDA の MHA backward は `B*L` が転置の grid.y 上限を超えると
+//! `Unsupported` を返す。MHA が末尾なら書き込み前、後ろに Linear などがあれば書き込み後なので `KernelLaunchFailed` へ
+//! 変換して poison する（下の失敗の境界のとおり）。
 //! 入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）
