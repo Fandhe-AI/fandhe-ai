@@ -4923,6 +4923,49 @@ pub trait BackendOps {
         ))
     }
 
+    /// 常駐学習チェーンの系列平均 forward（イシュー #4499。`ResidentChainNode::Mean { dim: 1, keepdim: false }`。
+    /// `autodiff` の MHA 系列チェーン〈`mha_train`〉が Mean ノードで呼ぶ）。
+    ///
+    /// # 契約
+    /// - `x` は行優先 rank 3 の論理形 `[B, L, D]`。戻り値は新規の行優先 `[B, D]`。
+    /// - 計算は Tape の `Var::mean_dims(&[1], false)` と同じ順序で、**bit 一致**する（NaN はクラス一致）:
+    ///   L 方向の和（`f64` アキュムレータで逐次加算し最後に 1 回 `f32` へ丸める。ホストの `sum(x, Some(1))`
+    ///   と同じ核）を求めてから、`f32` の結果を `/ L as f32` で 1 回だけ割る（逆数の乗算にも `f64` 除算にも
+    ///   しない）。
+    /// - 検査（rank・デバイス・ハンドル型・要素数の `checked_mul`・`B`／`L`／`D` が 0 でないこと・view が
+    ///   論理形を覆うこと）はすべて書き込みより前に行い、`Err` のとき出力は作らない（REQ-8・A03）。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU だけが実装する
+    /// （CUDA・Metal・ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §17）。`token` は失敗の共有セル。
+    fn mean_seq_forward_device_tracked(
+        &self,
+        _x: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "mean_seq_forward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// 常駐学習チェーンの系列平均 backward（イシュー #4499）。上流勾配 `g`（行優先 `[B, D]`）を
+    /// `g / seq_len as f32`（`f32` で 1 回だけ割る。Tape の `mean_vjp` と同じ）にして、L 方向へそのまま
+    /// 複製した行優先 `[B, seq_len, D]` を返す（Tape の勾配と bit 一致）。
+    ///
+    /// 検査は [`Self::mean_seq_forward_device_tracked`] と同じ方針（`seq_len == 0` は `InvalidArgument`。
+    /// `B * seq_len * D` のオーバーフローは `ShapeMismatch`）で、書き込み前に済ませる。
+    /// 既定は `Unsupported`。
+    fn mean_seq_backward_device_tracked(
+        &self,
+        _g: DeviceBufferView<'_>,
+        _seq_len: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "mean_seq_backward_device_tracked: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 常駐学習チェーンの LayerNorm forward（イシュー #4387。`autodiff::DeviceParamStore` の
     /// ノード列内部入口 `train_step_device_chain_nodes_with_loss` が LayerNorm ノードで呼ぶ）。
     ///
@@ -7882,6 +7925,24 @@ mod tests {
             other => panic!("expected both to return the same Unsupported error: {other:?}"),
         }
         // デフォルト委譲は token に一切触れない。
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #4499: 系列平均の常駐部品 2 フックの既定は `Unsupported`（token 不触）。
+    #[test]
+    fn mean_seq_chain_parts_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let token = DispatchFailureCell::new();
+        assert!(matches!(
+            ops.mean_seq_forward_device_tracked(v, &token),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ops.mean_seq_backward_device_tracked(v, 2, &token),
+            Err(BackendError::Unsupported(_))
+        ));
         assert!(!token.is_set());
     }
 

@@ -93,17 +93,17 @@ fn model_d() -> Sequential {
 }
 
 /// 1 回の実行結果。
-struct Out {
-    history: History,
-    batches: Vec<Vec<u32>>,
-    val: Vec<ValBatchRecord>,
-    params: Vec<Tensor<f32>>,
-    step_losses: Vec<f32>,
+pub(super) struct Out {
+    pub(super) history: History,
+    pub(super) batches: Vec<Vec<u32>>,
+    pub(super) val: Vec<ValBatchRecord>,
+    pub(super) params: Vec<Tensor<f32>>,
+    pub(super) step_losses: Vec<f32>,
 }
 
 /// 同じシードで host の `fit` か `fit_on(Device::Cpu)` を 1 回走らせる。
 #[allow(clippy::too_many_arguments)]
-fn run<T: FitTarget>(
+pub(super) fn run<T: FitTarget>(
     device: bool,
     build: fn() -> Sequential,
     loss: Loss,
@@ -148,7 +148,7 @@ pub(super) fn flat(t: &Tensor<f32>) -> Vec<f32> {
     t.contiguous().as_slice().expect("contiguous").to_vec()
 }
 
-fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
+pub(super) fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
     ts.iter()
         .map(|t| flat(t).iter().map(|v| v.to_bits()).collect())
         .collect()

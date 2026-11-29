@@ -25,6 +25,8 @@
 //! # bit 一致の構成・REQ-2 に切り替えた構成
 //! - bit 一致: TEL 単独・TEL→Linear・TEL→Flatten→Linear・momentum／nesterov（TEL が先頭で、最初の残差は
 //!   `start == 0` で合流せず、FFN 側の残差の skip 元〈linear1〉の勾配は Tape と同じ 2 項・同じ順になる）。
+//! - bit 一致（#4499。Mean）: MHA→Mean→Linear・TEL→Mean（末尾）・TEL→Mean→Linear・TEL→Mean→LayerNorm→Linear・
+//!   momentum／nesterov。Embedding→TEL→Mean→Linear（ハンズオン形）は Embedding の勾配が REQ-2（下と同じ理由）。
 //! - REQ-2: MHA を先頭に持つブロックの skip 元より前にパラメータがある列（Embedding→TEL・LayerNorm→TEL・TEL×2）。
 //!   Tape は skip 元の勾配を `((g_R + dv) + dk) + dq` の順に累積し、チェーンは MHA backward 部品の内部の
 //!   `(dv + dk) + dq` へ `g_R` を足す（`g_R + ((dv + dk) + dq)`）ので結合順が違う。skip 元より前のパラメータの
@@ -107,6 +109,10 @@ enum S {
     /// `(γ を持つか, β を持つか)`。
     Ln(bool, bool),
     Flat,
+    /// 系列軸の平均 `Mean(dim = 1, keepdim = false)`（#4499）。
+    Mean,
+    /// MHA 単体（残差・LayerNorm なし）: `(head 数, bias を持つか)`（#4499）。
+    Mha(usize, bool),
     /// `(出力幅, 活性化, bias を持つか)`。
     Lin(usize, Activation, bool),
     /// TEL 1 層（7 ノード）: `(head 数, FFN の中間幅, MHA・Linear が bias を持つか)`。
@@ -130,6 +136,7 @@ enum D {
         h: usize,
     },
     Flat,
+    Mean,
     Lin {
         w: usize,
         b: Option<usize>,
@@ -196,6 +203,25 @@ fn build(e: usize, l: usize, layers: &[S], seed: u64) -> Built {
                 ds.push(D::Flat);
                 width *= l;
                 flat = true;
+            }
+            S::Mean => {
+                // 系列軸が消えるので y は `[B, n]`（`flat` と同じ扱い）。
+                ds.push(D::Mean);
+                flat = true;
+            }
+            S::Mha(h, bias) => {
+                let d = width;
+                let mut w = [0usize; 4];
+                let mut b = [None; 4];
+                for i in 0..4 {
+                    w[i] = ps.len();
+                    ps.push(scaled(next(), &[d, d], d));
+                    if bias {
+                        b[i] = Some(ps.len());
+                        ps.push(scaled(next(), &[d], d));
+                    }
+                }
+                ds.push(D::Mha { w, b, h });
             }
             S::Lin(n, act, bias) => {
                 let w = ps.len();
@@ -365,6 +391,7 @@ fn tape_run(built: &Built, steps: &[StepData], sgd: &SgdConfig, drop_res: bool) 
                     cur = mha.forward(&cur, &cur, &cur, None, false).unwrap();
                 }
                 D::Flat => cur = cur.flatten(1, 2).unwrap(),
+                D::Mean => cur = cur.mean_dims(&[1], false).unwrap(),
             }
         }
         let loss = cur.mse_loss(&tape.var_no_grad(&st.y)).unwrap();
@@ -485,6 +512,10 @@ fn compare(
             D::Flat => ResidentChainNode::Flatten {
                 start_dim: 1,
                 end_dim: 2,
+            },
+            D::Mean => ResidentChainNode::Mean {
+                dim: 1,
+                keepdim: false,
             },
             D::Lin { w, b, act } => ResidentChainNode::Linear {
                 weight: &leaves[w],
@@ -818,5 +849,98 @@ fn reference_path_equals_the_transformer_encoder_layer_module() {
     for (slot, var) in pairs {
         let g = data(grads.get(&var).unwrap().expect("勾配がある"));
         slice_bits_eq(&g, &want.grads[0][slot], &format!("grad[{slot}]"));
+    }
+}
+
+/// (f) Mean（#4499）。TEL・MHA の後ろの系列平均をチェーンで通し、Tape（`mean_dims(&[1], false)`）と bit で比べる。
+/// 対象: MHA→Mean→Linear・TEL→Mean（末尾）・TEL→Mean→Linear・TEL→Mean→LayerNorm→Linear・
+/// TEL→Flatten→Linear とは別に Mean を含む momentum／nesterov。
+#[test]
+fn mean_after_attention_matches_tape() {
+    cmp(
+        "mha-mean-lin",
+        (
+            E,
+            &[S::Mha(2, true), S::Mean, S::Lin(5, Activation::None, true)],
+        ),
+        &[(2, 3), (3, 4), (1, 1), (2, 5)],
+        &plain_sgd(),
+        31,
+    );
+    cmp(
+        "tel-mean",
+        (E, &[S::Tel(2, 12, true), S::Mean]),
+        &[(2, 3), (3, 4), (1, 1)],
+        &plain_sgd(),
+        32,
+    );
+    cmp(
+        "tel-mean-lin",
+        (
+            E,
+            &[
+                S::Tel(2, 12, true),
+                S::Mean,
+                S::Lin(6, Activation::Relu, true),
+                S::Lin(3, Activation::None, true),
+            ],
+        ),
+        &[(2, 3), (3, 4), (1, 2)],
+        &plain_sgd(),
+        33,
+    );
+    cmp(
+        "tel-mean-ln-lin",
+        (
+            E,
+            &[
+                S::Tel(2, 12, true),
+                S::Mean,
+                S::Ln(true, true),
+                S::Lin(4, Activation::None, true),
+            ],
+        ),
+        &[(2, 3), (3, 4)],
+        &plain_sgd(),
+        34,
+    );
+    let sgd = SgdConfig::new(2e-2).with_momentum(0.9).with_nesterov(true);
+    cmp(
+        "tel-mean-lin momentum",
+        (
+            E,
+            &[
+                S::Tel(2, 12, true),
+                S::Mean,
+                S::Lin(3, Activation::None, true),
+            ],
+        ),
+        &[(2, 3), (3, 3), (1, 3)],
+        &sgd,
+        35,
+    );
+}
+
+/// (g) ハンズオン形: Embedding → TEL → Mean → Linear（skip 元より前に Embedding のパラメータがあるため、
+/// TEL 内の残差合流の結合順が Tape と違い REQ-2 で比べる。#4497 と同じ分割）。
+#[test]
+fn handson_shape_embedding_tel_mean_linear_matches_tape() {
+    for pad in [None, Some(1)] {
+        cmp_req2(
+            &format!("emb-tel-mean-lin pad={pad:?}"),
+            (
+                E,
+                &[
+                    S::Emb(7, E, pad),
+                    S::Tel(2, 12, true),
+                    S::Mean,
+                    S::Lin(3, Activation::None, true),
+                ],
+            ),
+            &[(2, 3), (3, 4), (1, 2)],
+            &plain_sgd(),
+            36,
+            1,
+        );
     }
 }

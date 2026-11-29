@@ -1011,6 +1011,103 @@ pub(super) fn layer_norm_forward_device_core(
     }
 }
 
+/// 系列平均の部品が受ける rank 3 入力 `[B, L, D]` の形状取り出しと検査（rank 違いは `ShapeMismatch`、
+/// 0 長は `InvalidArgument`、要素数のオーバーフローは `ElementCountOverflow`。書き込み前に呼ぶ）。
+fn mean_seq_dims(
+    shape: &[usize],
+    name: &str,
+) -> Result<(usize, usize, usize, usize), BackendError> {
+    let &[b, l, d] = shape else {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 3,
+            actual: shape.len(),
+        }));
+    };
+    if b == 0 || l == 0 || d == 0 {
+        return Err(invalid(format!(
+            "{name}: B, L and D must be non-zero, got [{b}, {l}, {d}]"
+        )));
+    }
+    let numel =
+        b.checked_mul(l)
+            .and_then(|v| v.checked_mul(d))
+            .ok_or(BackendError::ShapeMismatch(
+                ShapeError::ElementCountOverflow,
+            ))?;
+    Ok((b, l, d, numel))
+}
+
+/// 常駐チェーンの系列平均 forward の共有本体（イシュー #4499。`CpuBackendOps::mean_seq_forward_device_tracked`
+/// から呼ぶ）。Tape の `Var::mean_dims(&[1], false)` と同じ核を同じ順で呼ぶ（新しい縮約を書かない）:
+/// ホストの `sum(x, Some(1))`（`reduction::sum`。`f64` アキュムレータ）の `f32` 結果を `/ L as f32` で
+/// 1 回だけ割る（`crate::reduce_dims::mean_value` 相当。逆数の乗算にしない）ので bit 一致する。
+pub(super) fn mean_seq_forward_device_core(
+    x: DeviceBufferView<'_>,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    let name = "mean_seq_forward_device_tracked";
+    let (b, l, d, _numel) = mean_seq_dims(x.shape(), name)?;
+    if x.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    check_cpu_handle(&x)?;
+    let xs = view_slice(&x)?;
+    let t = Tensor::new(xs.to_vec(), &[b, l, d]).map_err(BackendError::ShapeMismatch)?;
+    let summed = crate::reduction::sum(&t, Some(1))
+        .map_err(|e| BackendError::KernelLaunchFailed(format!("{name}: {e}")))?;
+    let sums = summed
+        .contiguous()
+        .as_slice()
+        .map(<[f32]>::to_vec)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{name}: reduction produced a non-contiguous tensor"
+            ))
+        })?;
+    if sums.len() != b * d {
+        return Err(invalid(format!(
+            "{name}: reduction produced {} elements, expected {}",
+            sums.len(),
+            b * d
+        )));
+    }
+    let n = l as f32;
+    let data: Vec<f32> = sums.into_iter().map(|v| v / n).collect();
+    wrap(data, vec![b, d])
+}
+
+/// 常駐チェーンの系列平均 backward の共有本体（イシュー #4499）。Tape の `mean_vjp` と同じく
+/// `g / L as f32` を `f32` で 1 回だけ計算し、L 方向へそのまま複製する（bit 一致）。
+pub(super) fn mean_seq_backward_device_core(
+    g: DeviceBufferView<'_>,
+    seq_len: usize,
+) -> Result<DeviceBuffer<f32>, BackendError> {
+    let name = "mean_seq_backward_device_tracked";
+    let &[b, d] = g.shape() else {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: g.shape().len(),
+        }));
+    };
+    let (_, l, _, numel) = mean_seq_dims(&[b, seq_len, d], name)?;
+    if g.device() != Device::Cpu {
+        return Err(BackendError::DeviceMismatch);
+    }
+    check_cpu_handle(&g)?;
+    let gs = view_slice(&g)?;
+    let n = l as f32;
+    let mut data = fandhe_ai_tensor_core::alloc::take_zeroed_f32(numel);
+    for bi in 0..b {
+        let src = &gs[bi * d..(bi + 1) * d];
+        for li in 0..l {
+            let at = (bi * l + li) * d;
+            for (o, &v) in data[at..at + d].iter_mut().zip(src) {
+                *o = v / n;
+            }
+        }
+    }
+    wrap(data, vec![b, l, d])
+}
+
 /// `grad` の `[offset, offset + len)` への可変スライス（範囲は `checked_add` と `get_mut` で検査し panic させない）。
 fn grad_range_mut(
     grad: &mut DeviceBuffer<f32>,

@@ -659,6 +659,10 @@ mod fit_on_cnn_tests_4494;
 #[cfg(test)]
 mod fit_on_transformer_encoder_tests_4498;
 
+// イシュー #4499: Mean（系列軸の平均）を含む構成（ハンズオン形）の E1 を CPU で解除した `fit_on` のテスト。
+#[cfg(test)]
+mod fit_on_mean_tests_4499;
+
 #[cfg(test)]
 mod fit_config_default_tests {
     use super::{FitConfig, Verbosity};

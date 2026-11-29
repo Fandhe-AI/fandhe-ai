@@ -3026,8 +3026,11 @@ impl Sequential {
     ///   軸が入力の rank を超える場合と、縮約軸の長さが 0 の場合は forward 時の `Err`
     ///   （前者は `Shape(AxisOutOfRange)`、後者は `InvalidArgument`）。
     /// - padding マスクには対応しない（padding トークンも平均に入る）。系列方向の最大値も対象外。
-    /// - 学習可能パラメータを持たず、学習経路（`fit`）をそのまま通過する。常駐経路は他の
-    ///   Pooling 層と同じく `Unsupported` で fail-closed に拒否される。`save_model`／`load_model`
+    /// - 学習可能パラメータを持たず、学習経路（`fit`）をそのまま通過する。常駐経路（P5 の
+    ///   `init_device_param_store` 等）は他の Pooling 層と同じく `Unsupported` で fail-closed に拒否される
+    ///   （不変）。`fit_on` は #4499 で、MultiheadAttention・TransformerEncoder を含む列の
+    ///   `add_mean(1, false)`（1 回だけ・Flatten と同居不可）に限り CPU で対応する
+    ///   （MSE・SGD〈momentum なし〉・検証データなし。CUDA・Metal・ROCm は未対応）。`save_model`／`load_model`
     ///   （`save_functional_model` も同じ）は kind `mean` で往復できる（イシュー #4407）。
     ///   ONNX export は `UnsupportedLayer`（`ReduceMean` は対象外）。
     ///
@@ -3988,7 +3991,13 @@ impl Sequential {
     /// 内部合成の 7 ノード列）だけを外したもの。許可リスト
     /// （`fit_on_layer_plan`）の多層防御として、ノード経路を含むモデルに掛ける。
     pub(in crate::compat) fn contains_fit_on_unsupported_layer(&self) -> bool {
-        self.inner.layers().iter().any(|layer| {
+        // Mean（#4499）は `fit_on` の MHA 列がノードとして受けるため、Pooling 扱いの拒否から外す。判別は
+        // spec で行う（`Module` に判別子がない）。層と spec の長さが食い違うときは判別できないので
+        // fail-closed で拒否する。MHA を含まない列の Mean は `fit_on_layer_plan` が先に拒否する。
+        if self.specs.len() != self.inner.layers().len() {
+            return true;
+        }
+        self.inner.layers().iter().enumerate().any(|(i, layer)| {
             layer.as_linear().is_some_and(|l| l.is_parametrized())
                 || layer.as_conv2d().is_some()
                 || layer.as_conv1d().is_some()
@@ -4009,7 +4018,7 @@ impl Sequential {
                 || layer.as_unfold().is_some()
                 || layer.as_fold().is_some()
                 || layer.as_local_response_norm().is_some()
-                || layer.is_pooling()
+                || (layer.is_pooling() && !matches!(self.specs[i], LayerSpec::Mean { .. }))
         })
     }
 

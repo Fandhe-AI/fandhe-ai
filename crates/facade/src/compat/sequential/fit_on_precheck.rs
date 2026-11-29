@@ -125,6 +125,8 @@ pub(in crate::compat) enum ForwardCheck {
     LayerNorm { hidden: usize },
     /// MultiheadAttention（rank 3 `[B, L, E]` で最終軸が `E`）。
     Mha { embed_dim: usize },
+    /// Mean（#4499。`nn::Mean::forward` と同じ判定順: 軸範囲外 → 縮約長 0。ホストと同じ variant・payload）。
+    Mean { dim: usize, keepdim: bool },
     /// TransformerEncoderLayer（#4498。rank 3 `[B, L, d_model]`。ホストの
     /// `TransformerEncoderLayerVars::forward` と同じ variant・payload を返す。出力 shape は入力と同じ）。
     TransformerEncoder { d_model: usize },
@@ -144,11 +146,14 @@ impl FitOnLayerPlan {
             // Flatten を含むノード計画（MHA 列。#4536）は eval チェーンが受けない（`dense_seq_eval` は Flatten を
             // 拒否する）。検証データ付きの `fit_on` は E1 で拒否し、1 epoch 目の更新後に eval で落ちるのを防ぐ。
             // 残差を含む TransformerEncoder（#4498）も eval チェーン（`mha_eval`・`dense_seq_eval`）が残差を
-            // 受けないため同様に拒否する（eval への残差対応は別 issue）。
+            // 受けないため同様に拒否する（eval への残差対応は別 issue）。Mean（#4499）も eval チェーンが
+            // 受けないため同じ扱い（検証データ付きの `fit_on` は store 生成前に拒否する）。
             return !nodes.iter().any(|n| {
                 matches!(
                     n,
-                    FitOnNode::Flatten { .. } | FitOnNode::TransformerEncoder { .. }
+                    FitOnNode::Flatten { .. }
+                        | FitOnNode::TransformerEncoder { .. }
+                        | FitOnNode::Mean { .. }
                 )
             });
         }
@@ -251,6 +256,28 @@ impl FitOnLayerPlan {
                         ));
                     }
                 }
+                ForwardCheck::Mean { dim, keepdim } => {
+                    // `Mean::forward` → `Var::mean_dims` と同じ順: 軸の範囲検査（`plan_reduce_dims`）→
+                    // 縮約長 0 の拒否（`mean_reduced_len`）。出力 shape は縮約軸を消す（keepdim は 1 にする）。
+                    let Some(&n) = cur.get(*dim) else {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::AxisOutOfRange {
+                                axis: *dim,
+                                rank: cur.len(),
+                            },
+                        ));
+                    };
+                    if n == 0 {
+                        return Err(AutodiffError::InvalidArgument(
+                            "Var::mean: 縮約対象の要素数が 0 です".to_string(),
+                        ));
+                    }
+                    if *keepdim {
+                        cur[*dim] = 1;
+                    } else {
+                        cur.remove(*dim);
+                    }
+                }
                 ForwardCheck::TransformerEncoder { d_model } => {
                     if cur.len() != 3 {
                         return Err(AutodiffError::Shape(
@@ -336,7 +363,7 @@ impl FitOnLayerPlan {
                     FitOnNode::Linear { has_bias, .. } => 1 + usize::from(has_bias),
                     // q・k・v・out の 4 射影それぞれが weight（+ bias）を持つ。
                     FitOnNode::Mha { has_bias, .. } => 4 * (1 + usize::from(has_bias)),
-                    FitOnNode::Flatten { .. } => 0,
+                    FitOnNode::Flatten { .. } | FitOnNode::Mean { .. } => 0,
                     // MHA 4 射影 + linear1 + linear2 + norm1 + norm2（#4498。`named_parameters` の順）。
                     FitOnNode::TransformerEncoder {
                         mha_bias,
@@ -415,6 +442,8 @@ enum Class {
     Conv2d(Conv2dParams),
     MaxPool2d(Pool2dParams),
     Flatten(usize, usize),
+    /// 系列軸の平均 `Mean(dim, keepdim)`（#4499。MHA を含むノード経路でだけ受ける）。
+    Mean(usize, bool),
     /// p = 0 の Dropout 系（恒等写像として列から外す）。
     Identity,
     /// LayerNorm・Embedding・MHA・TransformerEncoder（ノード経路。イシュー #4495・#4498）。
@@ -450,6 +479,10 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// `multihead_attention && layer_norm` から導出しない（CUDA・Metal の MHA・LayerNorm フラグが
     /// #4510・#4521 で開いたとき、残差部品のない TEL まで黙って開かないため）。
     pub(in crate::compat) transformer_encoder: bool,
+    /// 常駐チェーンの Mean（系列軸の平均。#4499。部品 `mean_seq_{forward,backward}_device_tracked`）を
+    /// 実装するか。CPU だけ true。他のフラグから導出しない（CUDA・Metal の MHA・TEL が開いても、Mean の部品が
+    /// ないまま黙って開かないため）。
+    pub(in crate::compat) mean: bool,
     /// 常駐チェーンの CNN 部品（Conv2d・MaxPool2d の forward・backward。Flatten は metadata だけ）を
     /// 実装するか。CPU だけ true（#4494）。CUDA・Metal・ROCm は既定の `Unsupported` のまま E1 で拒否し、
     /// 解除は #4510・#4521（実機の結合テストを含む）が担当する。
@@ -465,6 +498,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             embedding: true,
             multihead_attention: true,
             transformer_encoder: true,
+            mean: true,
             cnn_layers: true,
         },
         // CUDA は層フラグを #4510 で true にするまで false（E1 で拒否する。暗黙の CPU フォールバックはしない）。
@@ -475,6 +509,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             embedding: false,
             multihead_attention: false,
             transformer_encoder: false,
+            mean: false,
             cnn_layers: false,
         },
         #[cfg(target_os = "macos")]
@@ -485,6 +520,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             embedding: false,
             multihead_attention: false,
             transformer_encoder: false,
+            mean: false,
             cnn_layers: false,
         },
         // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
@@ -496,6 +532,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             embedding: false,
             multihead_attention: false,
             transformer_encoder: false,
+            mean: false,
             cnn_layers: false,
         },
     }
@@ -570,6 +607,7 @@ impl FitOnLayerPlan {
                     FitOnNode::LayerNorm { .. } => caps.layer_norm,
                     FitOnNode::Mha { .. } => caps.multihead_attention,
                     FitOnNode::TransformerEncoder { .. } => caps.transformer_encoder,
+                    FitOnNode::Mean { .. } => caps.mean,
                     // Flatten は metadata だけ（MHA を必ず含むため CUDA・Metal は MHA の層で拒否される）。
                     FitOnNode::Linear { .. } | FitOnNode::Flatten { .. } => true,
                 };
@@ -833,10 +871,14 @@ impl Sequential {
                 // 恒等層は呼び出し側が除いてある。
                 Class::Identity => {}
                 // ノード経路の層は `fit_on_node_plan` へ分岐済みで、Conv 経路には混在させない。
-                Class::LayerNorm | Class::Embedding | Class::Mha | Class::TransformerEncoder => {
+                Class::LayerNorm
+                | Class::Embedding
+                | Class::Mha
+                | Class::TransformerEncoder
+                | Class::Mean(..) => {
                     return Err(bad(
                         i,
-                        "LayerNorm・Embedding・MultiheadAttention は CNN 経路と同じモデルに置けない",
+                        "LayerNorm・Embedding・MultiheadAttention・Mean は CNN 経路と同じモデルに置けない",
                     ));
                 }
             }
@@ -998,6 +1040,14 @@ impl Sequential {
                 }
                 // Flatten は trait に判別子がないため Tanh と同じく spec で判別する。
                 LayerSpec::Flatten { start_dim, end_dim } => Class::Flatten(*start_dim, *end_dim),
+                // Mean（#4499）は trait に判別子がないため spec で判別し、実体が Pooling 型であることを確認する
+                // （`nn::Mean` は `is_pooling() == true`）。MHA を含まない列では下で拒否する。
+                LayerSpec::Mean { dim, keepdim } if layer.is_pooling() => {
+                    Class::Mean(*dim, *keepdim)
+                }
+                LayerSpec::Mean { .. } => {
+                    return Err(reject(i, spec, "構成記録と実体が食い違うため未対応"));
+                }
                 // ノード経路（#4495）。実体との一致を多層防御する。
                 LayerSpec::LayerNorm { .. } if layer.as_layer_norm().is_some() => Class::LayerNorm,
                 LayerSpec::Embedding { .. } if layer.as_embedding().is_some() => Class::Embedding,
@@ -1075,7 +1125,6 @@ impl Sequential {
                 | LayerSpec::FractionalMaxPool2d { .. }
                 | LayerSpec::FractionalMaxPool3d { .. }
                 | LayerSpec::GlobalPool { .. }
-                | LayerSpec::Mean { .. }
                 | LayerSpec::Upsample { .. }
                 | LayerSpec::UpsampleScaleFactor { .. }
                 | LayerSpec::ZeroPad2d { .. }
@@ -1109,6 +1158,17 @@ impl Sequential {
                 Class::LayerNorm | Class::Embedding | Class::Mha | Class::TransformerEncoder
             )
         });
+        // Mean（#4499）はノード経路（MHA 列）の中だけで受ける。ノード層を含まないモデル（Linear・Conv だけ）では
+        // 従来どおり Pooling 扱いの拒否（層種名つき）にする。
+        if !has_node_layer
+            && let Some((i, _)) = kept.iter().find(|(_, c)| matches!(c, Class::Mean(..)))
+        {
+            return Err(reject(
+                *i,
+                &self.specs[*i],
+                "MultiheadAttention・TransformerEncoder を含まない列では GPU の学習ループでは未対応",
+            ));
+        }
         // Flatten だけでは CNN 経路にしない: ノード層（MHA 列。#4536）と同居する Flatten はノード経路で扱い、
         // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は従来どおり
         // CNN 経路の規則（`fit_on_conv_nodes`）が拒否する。
@@ -1191,7 +1251,10 @@ impl Sequential {
                         )));
                     }
                     // Dense 経路では CNN 層を含まない（`is_conv_route` が偽）ため到達しない。
-                    Class::Conv2d(_) | Class::MaxPool2d(_) | Class::Flatten(..) => {
+                    Class::Conv2d(_)
+                    | Class::MaxPool2d(_)
+                    | Class::Flatten(..)
+                    | Class::Mean(..) => {
                         return Err(unsupported(format!(
                             "{ctx}: 層 {i} は内部の経路判定と食い違う（fail-closed）"
                         )));
@@ -1426,6 +1489,17 @@ impl Sequential {
                     });
                 }
                 Class::Identity => {}
+                Class::Mean(dim, keepdim) => {
+                    // Mean は幅を変えない。直前ノードの出力幅を引き継ぐ（先頭の Mean は幅 0 で、
+                    // `validate_nodes` が位置の規則で拒否する）。
+                    let width = nodes.last().map_or(0, FitOnNode::out_width);
+                    nodes.push(FitOnNode::Mean {
+                        layer_index: i,
+                        dim: *dim,
+                        keepdim: *keepdim,
+                        width,
+                    });
+                }
                 Class::Flatten(start_dim, end_dim) => {
                     nodes.push(FitOnNode::Flatten {
                         layer_index: i,
@@ -1481,6 +1555,12 @@ impl Sequential {
                 }
                 LayerSpec::TransformerEncoder { d_model, .. } => {
                     forward_checks.push(ForwardCheck::TransformerEncoder { d_model: *d_model });
+                }
+                LayerSpec::Mean { dim, keepdim } => {
+                    forward_checks.push(ForwardCheck::Mean {
+                        dim: *dim,
+                        keepdim: *keepdim,
+                    });
                 }
                 _ => {}
             }

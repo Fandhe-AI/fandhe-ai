@@ -1,17 +1,18 @@
 //! `transformer_encoder` を含むモデルの `Sequential::fit_on`（GPU 学習入口）の結合テスト
-//! （イシュー #4391・親 #4386 で拒否を固定し、#4498 で CPU の E1 を Mean を含まない構成について解除した）。
+//! （イシュー #4391・親 #4386 で拒否を固定し、#4498 で CPU の E1 を Mean を含まない構成について、#4499 で
+//! Mean を含む構成について解除した）。
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §9・§10・§13 判断 9・§17。公開 API のみを使う。
 //!
-//! # 適用した分岐（#4498 後）
-//! - **CPU・Mean を含まない TEL**（M2'）: `fit_on` が通り、パラメータが更新される。MHA 列の CrossEntropy・
-//!   Adam 系・検証データは E1 が `Unsupported` で拒否する（パラメータは bit 不変）。CPU の `fit` との REQ-2 比較・
-//!   バッチ列の一致は `compat/training/fit_on_transformer_encoder_tests_4498.rs`（lib 内テスト）が担う。
-//! - **Mean を含む構成**（M1 ハンズオン形・M2）: Mean（系列平均）は #4499 の担当で、E1 が理由 "Mean" で
-//!   拒否したまま。型付きの `Unsupported` で止まり、CPU へ黙ってフォールバックせず、モデルも壊さない。
-//! - **CUDA・Metal**: `DeviceFitCaps::transformer_encoder` が false のまま E1 が拒否する（実機は未実測。
-//!   残差部品の実装と実機 parity は別 issue）。
+//! # 適用した分岐（#4499 後）
+//! - **CPU・TEL（Mean あり・なし）**（M1 ハンズオン形・M2・M2'）: `fit_on`（MSE・SGD・検証データなし）が通り、
+//!   パラメータが更新される。MHA 列の CrossEntropy（#4537）・Adam 系・検証データは E1 が `Unsupported` で拒否する
+//!   （パラメータは bit 不変）。ハンズオンは分類器の形だが、CE での学習は本 issue では開かない。CPU の `fit` との
+//!   比較・バッチ列の一致は `compat/training/fit_on_{transformer_encoder_tests_4498,mean_tests_4499}.rs`
+//!   （lib 内テスト）が担う。
+//! - **CUDA・Metal**: `DeviceFitCaps::transformer_encoder`・`mean` が false のまま E1 が拒否する（実機は未実測。
+//!   残差・Mean 部品の実装と実機 parity は別 issue）。
 //!
-//! - CI で実行: `Device::Cpu` での受理（M2'）・拒否（M1・M2・M2' の CE・Adam・検証データ）
+//! - CI で実行: `Device::Cpu` での受理（M1・M2・M2'）・拒否（CE・Adam・検証データ）
 //! - `#[ignore]`: CUDA・Metal 実機での拒否（実機は未実測）。ROCm は `memory_ops()` が `None` で
 //!   モデル判定の前に別の理由で止まり本件の証明にならないため置かない。
 //!
@@ -93,7 +94,7 @@ fn encoder_flatten_model() -> Sequential {
         .unwrap()
 }
 
-/// M2: 層 0 が TransformerEncoder で Mean を含む（入力は f32 の rank 3）。Mean は #4499 の担当で拒否される。
+/// M2: 層 0 が TransformerEncoder で Mean を含む（入力は f32 の rank 3）。
 fn encoder_only_model() -> Sequential {
     Sequential::new()
         .add_transformer_encoder(D_MODEL, 2, 16, 2)
@@ -209,24 +210,75 @@ fn assert_mse_sgd_rejected(
 }
 
 fn assert_all_models_rejected(device: Device) {
-    // Mean を含む構成（M1・M2）は分類（Mean）が先に走るため、どのデバイスでも理由は "Mean"。
-    assert_rejected(device, handson_model, &token_ids(), Some(&["Mean"]));
+    // CUDA・Metal は層フラグ（Embedding・TransformerEncoder・Mean）で拒否される。先頭の層から判定するため、
+    // 理由に出る層名はモデルごとに違う（M1 は Embedding、M2・M2' は TransformerEncoder）。
+    let layer_words = ["Embedding", "TransformerEncoder", "Mean"];
+    assert_rejected(device, handson_model, &token_ids(), Some(&layer_words));
     let x3 = ramp(&[BATCH, SEQ, D_MODEL], 0.1);
-    assert_rejected(device, encoder_only_model, &x3, Some(&["Mean"]));
-    // Mean を含まない M2' は層フラグ（`DeviceFitCaps::transformer_encoder`）で拒否される。
+    assert_rejected(device, encoder_only_model, &x3, Some(&layer_words));
     assert_mse_sgd_rejected(device, encoder_flatten_model, &x3, &["TransformerEncoder"]);
 }
 
+/// #4499: Mean を含む M1（ハンズオン形）・M2 は CPU の `fit_on` で学習できる（MSE・SGD・検証データなし）。
+/// CrossEntropy・Adam・検証データは E1 が拒否し、パラメータは bit 不変。
 #[test]
-fn fit_on_cpu_rejects_handson_transformer_model() {
-    // Mean（#4499）を含むため CPU でも拒否される。
-    assert_rejected(Device::Cpu, handson_model, &token_ids(), Some(&["Mean"]));
-}
-
-#[test]
-fn fit_on_cpu_rejects_transformer_encoder_with_mean() {
+fn fit_on_cpu_trains_models_with_mean() {
+    let cfg = || FitConfig::new(2, 2).shuffle(false);
+    let y = ramp(&[BATCH, CLASSES], 0.3);
     let x3 = ramp(&[BATCH, SEQ, D_MODEL], 0.1);
-    assert_rejected(Device::Cpu, encoder_only_model, &x3, Some(&["Mean"]));
+    let x_ids = token_ids();
+    for (name, build, x) in [
+        ("M1", handson_model as fn() -> Sequential, &x_ids),
+        ("M2", encoder_only_model as fn() -> Sequential, &x3),
+    ] {
+        let mut m = build();
+        m.compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
+            .unwrap();
+        let before = bits(&m);
+        let h = m
+            .fit_on(Device::Cpu, x, &y, cfg())
+            .unwrap_or_else(|e| panic!("{name}: Mean を含むモデルは CPU の fit_on が通る: {e:?}"));
+        assert!(h.loss.iter().all(|l| l.is_finite()), "{name}: {:?}", h.loss);
+        assert_ne!(before[0], bits(&m)[0], "{name}: 先頭パラメータが更新される");
+
+        // CrossEntropy（#4537）・Adam・検証データは E1 が拒否し、パラメータは bit 不変。
+        let mut m = build();
+        m.compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::CrossEntropy)
+            .unwrap();
+        let before = bits(&m);
+        let err = m
+            .fit_on(Device::Cpu, x, &class_ids(), cfg())
+            .expect_err("CE は拒否");
+        unsupported_reason(err);
+        assert_eq!(before, bits(&m), "{name}: CE");
+
+        let mut m = build();
+        m.compile(
+            Optimizer::Adam(AdamConfig {
+                lr: 0.01,
+                ..AdamConfig::default()
+            }),
+            Loss::Mse,
+        )
+        .unwrap();
+        let before = bits(&m);
+        let err = m
+            .fit_on(Device::Cpu, x, &y, cfg())
+            .expect_err("Adam は拒否");
+        unsupported_reason(err);
+        assert_eq!(before, bits(&m), "{name}: Adam");
+
+        let mut m = build();
+        m.compile(Optimizer::Sgd(SgdConfig::new(0.05)), Loss::Mse)
+            .unwrap();
+        let before = bits(&m);
+        let mut cbs = [Callback::EarlyStopping(EarlyStopping::new(3))];
+        let err = m
+            .fit_on_with_callbacks(Device::Cpu, x, &y, cfg(), Some((x, &y)), &mut cbs, &[])
+            .expect_err("検証データ付きは拒否");
+        unsupported_reason(err);
+        assert_eq!(before, bits(&m), "{name}: 検証データ");
+    }
 }
 
 /// #4498: Mean を含まない TEL 入りモデルは CPU の `fit_on` で学習できる。

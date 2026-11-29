@@ -80,8 +80,8 @@ CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品
 | `MultiheadAttention`（`batch_first = true`）だけの列（x・y は rank 3） | 対応（SGD・`Mse` のみ） |
 | `MultiheadAttention` と `Linear`・`LayerNorm`・`Embedding`・`Flatten` の混在（例: `Embedding → MultiheadAttention → Flatten → Linear`） | 対応（SGD・`Mse`。`Flatten` は `(1, 2)` を 1 回だけ） |
 | `add_transformer_encoder`（層型 `TransformerEncoderLayer`。`Mean` を含まない構成。例: `TransformerEncoder → Flatten → Linear`） | 対応（CPU だけ。SGD の `momentum = 0`・`Mse`・検証データなし。`Flatten` の後ろには置けない） |
-| `Mean`（系列平均）を含むモデル | 未対応 |
-| 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ | 未対応 |
+| `Mean`（系列平均。`add_mean(1, false)` だけ）を含むモデル（例: `Embedding → TransformerEncoder → Mean → Linear`） | 対応（CPU だけ。`MultiheadAttention`・`add_transformer_encoder` の後ろに 1 回だけ置け、`Flatten` とは同じモデルに置けません。SGD の `momentum = 0`・`Mse`・検証データなし。`dim = 1` 以外・`keepdim = true`・`MultiheadAttention` を含まないモデルの `Mean` は未対応） |
+| 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ（`Mean` を含むハンズオンの分類器の形も同じで、`CrossEntropy` での学習は未対応） | 未対応 |
 | `Adam`・`AdamW` | 未対応（SGD の `momentum = 0` だけ） |
 
 `Linear` の直後には活性化を 1 つ置けますが、`LayerNorm`・`Embedding`・`MultiheadAttention` の直後には置けません。
@@ -95,7 +95,7 @@ CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品
 - 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
   `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU（`Device::Cpu`）だけ**、上の構成に限って対応しています。
   CUDA・Metal・ROCm では `Unsupported` です（対応予定）
-  `add_transformer_encoder` も CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` を含む構成は未対応）。`gelu_tanh` は対象外です
+  `add_transformer_encoder` も CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、
   p > 0 の Dropout 系

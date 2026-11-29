@@ -75,6 +75,17 @@ pub enum DeviceMatrixLayout { RowMajor, Transposed }
 - **Conv2d backward 部品（#4381。常駐チェーンのノード列〈`ResidentChainNode`〉の Conv2d ノード）**: `conv2d_backward_weight_device_tracked(input, g, params, grad, (dw_offset, db_offset), token)`（`g` は前活性値についての勾配 `[N, Cout, Hout, Wout]`・行優先。dW と db を `grad` の offset へ**上書き**し、weight の shape は `g`・`input`・`params` から導く）・`conv2d_backward_input_device_tracked(weight, g, input_shape, params, token)`（dX を確保して返す。第 1 層では呼ばない）。ReLU マスクは既存の `relu_backward_mask_device_*` を `[N, C·H·W]` の行優先ビューで流用する。検査はすべて書き込み前で、`Err` のとき `grad` は不変。縮約は `.claude/rules/coding-rust.md` の長軸縮約契約（要素を直接 f64 へ昇格し index 順に加算・最後に 1 回だけ f32）。既定は `Unsupported`。**実装は CPU だけ**（`backend-cpu::ops_train_chain_parts`。Tape と同じ関数と `tensor-core::grad_reduce_ref` の核を呼び bit 一致。新しい `unsafe` はない）。CUDA・Metal・ROCm は未実装・未実測（`docs/compat-gpu-fit-entry-decision.md` §17 の #4381）。
 - 呼び出し元 `DeviceParamStore::train_step_device_chain` は `Unsupported` を部品単位で消費し、確保版 `_tracked` へ進む。名前を変えるときは同じ PR で §12 と本節を更新する。
 
+### 3.x 系列平均の部品（#4499）
+
+`BackendOps` に次の 2 つを足した（既定は `Unsupported`・CPU だけ実装・`unsafe` なし。`ResidentChainNode::Mean { dim: 1, keepdim: false }` が MHA 系列チェーン〈`mha_train`〉で呼ぶ）。
+
+| 部品 | シグネチャ | bit 契約（Tape と一致） |
+|---|---|---|
+| `mean_seq_forward_device_tracked` | `(x: DeviceBufferView /*[B, L, D] 行優先*/, token) -> DeviceBuffer<f32> /*[B, D]*/` | `reduction::sum(x, Some(1))`（`f64` アキュムレータ）の `f32` 結果を `/ L as f32` で 1 回だけ割る（`Var::mean_dims(&[1], false)`） |
+| `mean_seq_backward_device_tracked` | `(g: DeviceBufferView /*[B, D] 行優先*/, seq_len: usize, token) -> DeviceBuffer<f32> /*[B, L, D]*/` | `g / L as f32` を L 方向へ複製（`mean_vjp`） |
+
+境界検査（rank・デバイス・ハンドル型・`checked_mul`・0 長・view の範囲）は書き込み前で、違反は型付きエラー。`g` が行優先だけなのは、チェーンの Linear の dX・LayerNorm の dx・dPred がいずれも行優先のため（layout 引数は持たない）。
+
 ## 4. bit 一致の基準
 
 | 部品 | bit 一致の比較先 | CPU 参照との関係 |

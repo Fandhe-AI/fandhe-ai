@@ -322,6 +322,8 @@ pub(in crate::compat) fn chain_nodes<'a, 't>(
             FitOnNode::Flatten {
                 start_dim, end_dim, ..
             } => ResidentChainNode::Flatten { start_dim, end_dim },
+            // Mean はパラメータを持たない（葉を消費しない。#4499）。
+            FitOnNode::Mean { dim, keepdim, .. } => ResidentChainNode::Mean { dim, keepdim },
             // 上の `if let` で処理済み。
             FitOnNode::TransformerEncoder { .. } => return None,
         });
