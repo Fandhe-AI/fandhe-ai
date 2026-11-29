@@ -1,0 +1,96 @@
+RULE-cnn-transformer-4523: CNN・Transformer の GPU fit parity の合否基準（事前登録）
+=====================================================================================
+
+固定日: 2026-11-29
+固定の時点で、この RULE は実機（CUDA・Metal）の実測値を 1 件も含まない。実測後に書き換えて合否を変えない。
+正: docs/compat-gpu-fit-entry-decision.md §10（数値一致）・§12（転送回数）・§13（承認結果）・
+    §17（#4494・#4495・#4510・#4521・#4536・#4498・#4499。#4510 の節に RTX 3060 の段階 2・3 の実測表がある。値はここへ写さない）。
+対象: 段階 2（CNN: Conv2d・MaxPool2d・Flatten）・段階 3（Transformer: Embedding・LayerNorm・MultiheadAttention）。
+MLP は RULE-mlp-4393.txt、ROCm は #3159 で扱う（本 RULE の対象外）。
+tolerance（RELATIVE_TOLERANCE／ABSOLUTE_RESCUE_THRESHOLD）・REQ-2 判定式・REQ2_MEASURED・baseline は変えない。
+
+1. 対象の行（各行は独立したプロセス 1 本。run 数は 5）
+------------------------------------------------------
+共通引数: cargo test -p fandhe-ai --release --lib <テストパス> -- --ignored --exact --test-threads=1 --nocapture
+テストの置き場: crates/facade/src/compat/training/fit_on_parity_tests_4523.rs
+（CPU の CI 版と GPU の実機版は同じ本体を対象デバイスだけ替えて回す。パスは compat::training::fit_on_parity_tests_4523::）
+
+Metal（M 行。macOS 実機）:
+  M1 metal::same_device_tape_cnn            (CNN: MSE・MSE+検証・CE+検証+accuracy)
+  M2 metal::same_device_tape_seq            (系列: A=Emb→Lin→LN→Lin CE+検証、B=Emb→LN→LN MSE+検証、D=MHA→MHA MSE+検証)
+  M3 metal::cpu_fit_short_run               (CPU の fit との比較。短い学習)
+  M4 metal::long_run_observation            (長い学習。観測のみ)
+  M5 metal::rejections_are_fixed            (拒否の固定: §7)
+  M6 metal::fit_on_transfer_counts_are_recorded   (転送記録)
+
+CUDA（C 行）:
+  C1 cuda::same_device_tape_cnn
+  C2 cuda::same_device_tape_seq
+  C3 cuda::cpu_fit_short_run
+  C4 cuda::long_run_observation
+  C5 cuda::rejections_are_fixed
+
+2. 既定設定
+-----------
+set_cuda_gemm_precision の opt-in（TF32 等）と FANDHE_AI_CUDA_GRAPH_TRAIN は使わない。各テスト冒頭の
+assert_default_gpu_settings が、設定されていれば値が 0 でも panic にする（fail-closed）。形状は小さく
+（CNN は 6×6 画像・学習 10 行・バッチ 4、系列は語彙 9・学習 11 行・バッチ 4）、CUDA の Tensor Core 経路（TF32 は既定 OFF）・
+Metal の split-K の対象外に置く。baseline 方式は使わない。形状を変える場合は coding-rust.md の条件と各カーネルの決定記録に従う。
+
+3. 判定表（FIT_ON_PARITY 行の class 欄で区別する）
+---------------------------------------------------
+class=ii  浮動小数点値: step_loss・loss・val_loss・final_params・val_logits
+  - 同一デバイスの Tape 参照: 既定は judge=bits（bit 一致。NaN はクラス一致）。
+    REQ2_MEASURED_4523 に登録した（機材キー, 構成名）だけを req2 にする。登録できるのは、決定記録 §17 に
+    「その機材・その構成で bit 不一致・REQ-2 は全量合格」の実測があり、構成（モデル・データ・シード・callback）が
+    その実測と完全に同じものだけ。初期値は空（登録なし）。未登録の機材は bits のまま。
+  - CPU の fit: 短い学習（CNN 3 epoch・系列 3 epoch）は REQ-2 統一複合判定で合否を決める。
+    長い学習（15 epoch）は observe で、合否に使わない（決定 4）。
+class=iii 離散結果: val_classes（検証 logits の argmax）
+  - (ii) の合格から導かず直接比べる。完全一致を要求するのは、bit 一致構成（judge=bits）か、§10 (iii) の前提
+    （logits の REQ-2 合格と参照側の首位クラスの分離）が成り立つ入力だけ。成り立たない入力は judge=record で記録にとどめる。
+class=pre 比較できることの前提: train_batches_layout・history_len・val_batches_len_*・step_loss_finite・
+    val_loss_finite・rejected_*。不成立なら失敗にする。比較できなかったこと（学習バッチ列が 16 回の撮り直しで
+    そろわない・0 件実行）を成功にしない。
+
+4. 行の合格条件
+---------------
+- テストが pass していること。
+- FIT_ON_PARITY ... verdict=FAIL が 0 行であること。
+- verdict=undetermined の行（機材の不在）は pass として扱わない。その run は無効。
+- ログに "running 1 test" と "1 passed" が無い run（0 件実行）は無効。
+- M6 は合否を持たない記録行（5 参照）。
+
+5. 転送記録行（FIT_ON_TRANSFER。M6）
+------------------------------------
+- 記録だけ。新しい baseline にしない（§12）。within=false は合否に使わない。§12 の承認済み上限を超えた事実として記録し、
+  止めて所有者へ戻す。上限の引き上げや測定の緩和はしない。
+- Metal: fit_on_with_callbacks の呼び出しだけを窓にし、backend-metal の診断カウンタの差分を取る。VAL_BATCH_LOG・
+  TRAIN_STEP_GRAD_LOG は無効にする（本番と同じ読み戻し）。
+- CUDA の転送記録（backend-cuda 内の呼び出し列の再現）は本 issue では用意していない（8 を参照）。
+
+6. 外れたときの扱い（緩めない）
+-------------------------------
+- 未登録の機材で judge=bits が外れ、同じ量の REQ-2 が全量合格した場合: 実測を記録したうえで、人間の承認を経て
+  REQ2_MEASURED_4523 へ（機材キー, 構成名）を足せる。別の機材の実測は流用しない。
+- REQ-2 も外れた場合と、CPU の fit の短い学習が REQ-2 を外れた場合: 止めて所有者へ戻す。入力・構成・許容誤差は選び直さない。
+- baseline の追加・更新は実機実測値のみ・人間承認必須。
+
+7. 拒否の固定（GPU 行を用意できない層。所有者判断: 未取得）
+-----------------------------------------------------------
+次は E1 が store 生成前に Unsupported で拒否し、パラメータが bit 不変であることだけを固定する（class=pre）。parity は測れない。
+  - TransformerEncoderLayer（add_transformer_encoder）・Mean: CUDA・Metal に残差加算・Mean の部品がない。
+    GPU parity は不可能。部品の追加と開放は所有者の判断事項で、承認は未取得（承認を装わない）。
+  - Metal の Sigmoid・Tanh・GELU（resident_activations=false）。
+  - CNN・ノード経路の Adam・AdamW（node_chain_adam=false）。
+  - MHA 列の CrossEntropy（#4537）。
+  - Flatten・TEL・Mean を含む計画の検証データ。
+CPU の TEL の比較は #4498・#4499（ホストの fit との比較）と #4497（チェーン単体の同一デバイス Tape）が担う。
+
+8. この RULE が保証しないこと
+------------------------------
+- GB10・Apple M4・RTX 3060 で本 RULE の行を実行すること（担当は所有者が決める。#4392 配下）。
+- CUDA の転送・待ち回数の記録（RULE-mlp-4393 の C5 に当たるもの）。未実装で、別の作業として残る。
+- Metal・CUDA の CNN・系列の Dropout・形状の大きな構成（split-K・Tensor Core の領域）。
+- EarlyStopping・ModelCheckpoint 等 callback の GPU parity は #4494・#4495・#4510・#4536 の既存テストが担う
+  （本 RULE の行には含めない）。
