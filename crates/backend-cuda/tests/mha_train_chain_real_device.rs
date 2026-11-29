@@ -24,6 +24,8 @@
 //! - `B*L` が転置の grid.y 上限を超える形: MHA backward の `Unsupported` は、MHA が末尾なら書き込み前
 //!   （poison しない）、後ろに Linear があれば書き込み後（`KernelLaunchFailed` へ変換して poison）。
 
+// Tape 側の参照で非推奨の `DeviceParamStore::register_resident_leaves`（D2H を伴う旧経路）を使うため。
+// 比較用の参照を `register_resident_params` 系へ移したら外す。
 #![allow(deprecated)]
 
 use bench_harness::rng::Xorshift64Star;
