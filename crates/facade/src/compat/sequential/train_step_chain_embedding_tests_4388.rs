@@ -630,7 +630,7 @@ mod metal {
         );
     }
 
-    fn all(loss: Loss) {
+    fn run_all_losses(loss: Loss) {
         let mut v = Verdicts::default();
         for (i, opt) in [sgd(), momentum_config(), nesterov_config()]
             .into_iter()
@@ -707,12 +707,12 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_embedding_chain_matches_reference_path_mse() {
-        all(Loss::Mse);
+        run_all_losses(Loss::Mse);
     }
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_embedding_chain_matches_reference_path_ce() {
-        all(Loss::Ce);
+        run_all_losses(Loss::Ce);
     }
 }
