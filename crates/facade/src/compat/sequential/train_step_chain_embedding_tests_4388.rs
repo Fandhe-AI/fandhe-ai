@@ -23,9 +23,9 @@
 //!   構成が出たら止めて所有者へ戻す（本ファイルの構成はすべて bit 一致する）。
 //!
 //! # 範囲外
-//! CUDA・Metal・ROCm の Embedding 部品は未実装（既定の `Unsupported`。決定記録 §14）なので、`#[ignore]` の
-//! 実機テストも置かない。`fit_on` は Embedding を引き続き `Unsupported` で拒否する
-//! （`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
+//! CUDA の Embedding 部品は #4506 で実装し、`#[ignore]` の実機テスト（末尾の `mod cuda`）を置く。Metal・ROCm は
+//! 未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA・Metal で Embedding を引き続き拒否する
+//! （E1 の解除は #4510。`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
 //! 参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
@@ -143,7 +143,20 @@ fn compare(
     cmp: Cmp,
     ids_for_chain: Option<&[i32]>,
 ) -> (Vec<f32>, Stats, Vec<Tensor<f32>>) {
-    let device = Device::Cpu;
+    compare_on(Device::Cpu, case, opt, steps, loss_kind, cmp, ids_for_chain)
+}
+
+/// [`compare`] のデバイス指定版（CUDA の `#[ignore]` 実機テスト〈#4506〉が使う。CPU の既存テストは
+/// [`compare`] 経由で `Device::Cpu` のまま挙動は変わらない）。
+fn compare_on(
+    device: Device,
+    case: &Case<'_>,
+    opt: SgdConfig,
+    steps: usize,
+    loss_kind: Loss,
+    cmp: Cmp,
+    ids_for_chain: Option<&[i32]>,
+) -> (Vec<f32>, Stats, Vec<Tensor<f32>>) {
     let model = build_model(case);
     let batch = case.ids.len();
     let d_out = out_width(case);
@@ -151,7 +164,7 @@ fn compare(
     let targets = class_indices(33, batch, d_out);
     let ids_ref = Tensor::new(case.ids.to_vec(), &[batch]).unwrap();
     let ids_chain = Tensor::new(ids_for_chain.unwrap_or(case.ids).to_vec(), &[batch]).unwrap();
-    let tape = crate::tape_for(device).expect("CPU");
+    let tape = crate::tape_for(device).expect("デバイスが必要");
     let params = init_params(&model);
     let refs: Vec<&Tensor<f32>> = params.iter().collect();
     let mut store_a = DeviceParamStore::new(&tape.0, &refs).unwrap();
@@ -468,4 +481,119 @@ fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
         model.init_device_param_store(&tape),
         Err(BackendError::Unsupported(_))
     ));
+}
+
+/// CUDA の実機テスト（#4506。`#[ignore]`。CI では実行しない）。参照経路は同一デバイス（CUDA）の Tape で、
+/// チェーンの部品を共有しない。判定は既定で bit 一致。CE は対照（Embedding を含まない MLP）でも損失勾配が
+/// Tape 側と最終桁で異なる（#4364・#4505 の実測）ため、CE の構成だけ REQ-2 統一複合判定にする。
+/// bit 不一致の構成を推測で切り替えない（実測で bit 不一致が出た構成だけに限る）。
+#[cfg(unix)]
+mod cuda {
+    use super::*;
+
+    fn run(c: &Case<'_>, opt: SgdConfig, loss: Loss, cmp: Cmp) {
+        // CUDA コンテキストはプロセス共有のため、他の CUDA チェーンテストと同じロックで直列化する。
+        let _g = super::super::train_step_chain_tests_3251::cuda::lock();
+        let (_, stats, _) = compare_on(Device::Cuda(0), c, opt, 4, loss, cmp, None);
+        println!(
+            "#4506 cuda V={} D={} pad={:?} {:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            c.vocab,
+            c.dim,
+            c.padding_idx,
+            c.specs,
+            stats.total,
+            stats.bit_mismatch,
+            stats.max_abs_diff
+        );
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_embedding_only_matches_reference_path() {
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            run(&case(&IDS, None, &[]), opt, Loss::Mse, Cmp::BitExact);
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_embedding_then_linear_and_mlp_match_reference_path() {
+        for opt in [sgd(), momentum_config(), nesterov_config()] {
+            run(
+                &case(&IDS, None, &[Lin(4, Nn)]),
+                opt,
+                Loss::Mse,
+                Cmp::BitExact,
+            );
+        }
+        // MSE は bit 一致を要求し、CE は対照 MLP でも不一致が出うるため REQ-2 判定にする。
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            for act in [Relu, Tanh] {
+                run(
+                    &case(&IDS, None, &[Lin(8, act), Lin(4, Nn)]),
+                    sgd(),
+                    loss,
+                    cmp,
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_embedding_then_layer_norm_matches_reference_path() {
+        for (loss, cmp) in [(Loss::Mse, Cmp::BitExact), (Loss::Ce, Cmp::BitOrComposite)] {
+            run(
+                &case(&IDS, None, &[Ln, Lin(4, Nn)]),
+                nesterov_config(),
+                loss,
+                cmp,
+            );
+        }
+        run(&case(&IDS, None, &[Ln]), sgd(), Loss::Mse, Cmp::BitExact);
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_embedding_padding_idx_matches_reference_path() {
+        let c = case(&IDS, Some(3), &[Lin(8, Relu), Lin(4, Nn)]);
+        run(&c, momentum_config(), Loss::Mse, Cmp::BitExact);
+        run(&c, sgd(), Loss::Mse, Cmp::BitExact);
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
+    fn cuda_embedding_edge_shapes_match_reference_path() {
+        run(
+            &case(&[4], None, &[Lin(3, Nn)]),
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        run(
+            &Case {
+                vocab: 1,
+                dim: 1,
+                ids: &[0, 0, 0],
+                padding_idx: None,
+                specs: &[],
+            },
+            sgd(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+        // 端数形状（語彙 300・幅 37）。
+        run(
+            &Case {
+                vocab: 300,
+                dim: 37,
+                ids: &[299, 0, 150, 299, 299, 17, 17, 255],
+                padding_idx: Some(299),
+                specs: &[Lin(9, Relu), Ln, Lin(5, Nn)],
+            },
+            nesterov_config(),
+            Loss::Mse,
+            Cmp::BitExact,
+        );
+    }
 }

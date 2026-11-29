@@ -59,6 +59,9 @@ use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::elementwise::CudaElementwise;
 use crate::elementwise::cross_entropy::{CrossEntropyPlan, plan_cross_entropy};
+use crate::elementwise::embedding::{
+    EmbeddingBwdTarget, plan_embedding_backward, plan_embedding_forward,
+};
 use crate::error::CudaError;
 use crate::fused_elementwise::{self, gpu_elementwise_fusion_enabled, match_elementwise_plan};
 use crate::memory::{
@@ -3448,6 +3451,18 @@ fn map_mha_device_error(err: CudaError) -> BackendError {
     }
 }
 
+/// 常駐チェーンの Embedding（イシュー #4506。`elementwise/embedding.rs`）の `CudaError` を `BackendError` へ写す。
+/// 形状系は `InvalidArgument`（plan で事前検査済みのため防御的経路）、capture 中の排他は書き込み前の
+/// `Unsupported`、ほかは既存の `map_cuda_error`。
+fn map_embedding_device_error(err: CudaError) -> BackendError {
+    match err {
+        CudaError::InvalidElementwiseShape { detail } => BackendError::InvalidArgument(detail),
+        CudaError::CaptureExclusionRejected { detail } => BackendError::Unsupported(detail),
+        CudaError::ContextCacheUnavailable { detail } => BackendError::KernelLaunchFailed(detail),
+        other => map_cuda_error(other),
+    }
+}
+
 /// 勾配連結バッファ `storage` の dγ・dβ の範囲（`[off, off + hidden)`）を、互いに重ならない書き込みビューとして
 /// `f` へ渡す（イシュー #4505。承認条件 5・監査 §3 (e)）。両方あるときは `with_view_mut_pair`（`first.end <=
 /// second.start` が前提）のため、offset の小さい側を先にして渡し、`f` へは常に `(dw, db)` の順で返す。
@@ -5280,6 +5295,202 @@ impl CudaBackendOps {
             || ce.launch_backward_device_f32(&logits_arg, &targets_arg, &mut out_arg, plan, scale),
         )?;
         Ok(owned)
+    }
+
+    /// [`BackendOps::embedding_forward_device_tracked`]／`..._into_tracked` の共有本体（イシュー #4506。
+    /// 承認記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）。専用カーネル
+    /// `embedding_fwd_f32` が ids をカーネル内で復号して行をコピーする（`out[i, :] = weight[ids[i], :]`。
+    /// bit 保存）。CPU 部品との意図的な差: 不正な ids は事前に `InvalidArgument` で止めず、**該当行の全要素を
+    /// NaN にして**値で表す（CE と同じ前例。正規経路は `upload_embedding_ids` が H2D 前に止める）。
+    ///
+    /// 検査（形状・device・ハンドル型・`out` の shape・`i32` の上限・view の範囲）はすべて書き込み・起動より前に
+    /// 型付きエラーで止める。`m*D == 0` は起動せず、確保版は空の `[m, D]` を返し、`out` ありは書き込み前に
+    /// `Unsupported`（世代・poison は検査する）。同期・`download`・H2D・D2H はしない（ストリーム順序契約）。
+    fn embedding_forward_device_core(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        out: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<Option<DeviceBuffer<f32>>, BackendError> {
+        let name = if out.is_some() {
+            "embedding_forward_device_into_tracked"
+        } else {
+            "embedding_forward_device_tracked"
+        };
+        let plan = plan_embedding_forward(ids.shape(), weight.shape(), name)?;
+        let logical = [plan.m(), plan.dim()];
+        let want = Device::Cuda(self.ordinal);
+        if ids.device() != want || weight.device() != want {
+            return Err(BackendError::DeviceMismatch);
+        }
+        for v in [&ids, &weight] {
+            v.buffer()
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+        }
+        let mut generations = vec![ids.buffer().generation(), weight.buffer().generation()];
+        if let Some(o) = out.as_deref() {
+            check_into_out(o, self.ordinal, &logical)?;
+            o.downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+            generations.push(o.generation());
+        }
+
+        if plan.is_empty() {
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            let device = self.with_driver_call(
+                &generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            // `out` ありの空形状は書き込み前に `Unsupported`（世代・poison は上で検査済み）。
+            if out.is_some() {
+                return Err(BackendError::Unsupported(format!(
+                    "{name}: empty output is handled by the allocating path"
+                )));
+            }
+            let mem = static_cuda_memory(self.ordinal, &device)?;
+            return Ok(Some(mem.alloc_zeroed(&logical)?));
+        }
+
+        let ids_arg = ln_view_storage(&ids, plan.m(), name, "ids")?
+            .view(ids.offset()..ids.offset() + plan.m());
+        let weight_arg = ln_view_storage(&weight, plan.weight_numel(), name, "weight")?
+            .view(weight.offset()..weight.offset() + plan.weight_numel());
+
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut owned: Option<DeviceBuffer<f32>> = None;
+        let out_buf: &mut DeviceBuffer<f32> = match out {
+            Some(o) => o,
+            None => {
+                let mem = static_cuda_memory(self.ordinal, &device)?;
+                owned.insert(mem.alloc_zeroed(&logical)?)
+            }
+        };
+        let mut out_arg = cuda_storage_mut(out_buf, plan.out_numel(), name)?.as_arg_mut();
+        let emb = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_embedding(&device),
+        )?;
+        self.with_driver_call(&generations, map_embedding_device_error, || {
+            emb.launch_forward_device_f32(&ids_arg, &weight_arg, &mut out_arg, plan)
+        })?;
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(owned)
+    }
+
+    /// [`BackendOps::embedding_backward_device_tracked`] の本体（イシュー #4506。承認記録 §19）。
+    /// 重み勾配を `grad[offset, offset + V*D)` へ**上書き**する（加算しない）。専用カーネル `embedding_bwd_f32` が
+    /// 1 スレッド 1 要素で、ids の行（j）の昇順に `f64` で加算し 1 回だけ `f32` へ丸める（Tape の VJP・CPU 部品と
+    /// bit 一致）。`padding_idx` の行は 0。CPU 部品との意図的な差: ids に不正値があれば、範囲**全体**を NaN にする
+    /// （`padding_idx` の行も。勾配が黙って欠けないように値で観測させる。A08）。
+    ///
+    /// `m == 0` は範囲を 0 で埋める（`memset`）。`V*D == 0` は何も書かない。いずれも世代・poison は検査する。
+    /// 検査はすべて最初の書き込み・起動より前で、`Err` のとき `grad` を書かない。範囲の外は触らない。
+    fn embedding_backward_device_core(
+        &self,
+        ids: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut DeviceBuffer<f32>,
+    ) -> Result<(), BackendError> {
+        use fandhe_ai_tensor_core::DeviceMatrixLayout;
+        const NAME: &str = "embedding_backward_device_tracked";
+        let g_transposed = match g_layout {
+            DeviceMatrixLayout::RowMajor => false,
+            DeviceMatrixLayout::Transposed => true,
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "{NAME}: unsupported layout {g_layout:?}"
+                )));
+            }
+        };
+        let grad_numel = grad.numel();
+        let plan = plan_embedding_backward(
+            ids.shape(),
+            g.shape(),
+            g_transposed,
+            EmbeddingBwdTarget {
+                offset: target.offset,
+                vocab: target.num_embeddings,
+                padding_idx: target.padding_idx,
+                grad_numel,
+            },
+            NAME,
+        )?;
+        let want = Device::Cuda(self.ordinal);
+        if ids.device() != want || g.device() != want || grad.device() != want {
+            return Err(BackendError::DeviceMismatch);
+        }
+        for v in [&ids, &g] {
+            v.buffer()
+                .downcast_handle::<CudaBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+        }
+        grad.downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let generations = [
+            ids.buffer().generation(),
+            g.buffer().generation(),
+            grad.generation(),
+        ];
+
+        if plan.is_noop() {
+            // 書く要素がない。早期 return でも poison・世代は fail-closed に検査する。
+            drop(context_cache::begin_driver_call_waiting(
+                self.ordinal,
+                &generations,
+                context_cache::DRIVER_CALL_CAPTURE_WAIT_TIMEOUT,
+            )?);
+            return Ok(());
+        }
+        let range = plan.offset()..plan.offset() + plan.total();
+        if plan.needs_zero_fill_only() {
+            // m == 0: 範囲を 0 で埋める（`memset`。H2D ではない）。
+            let device = self.with_driver_call(
+                &generations,
+                |e| BackendError::CudaUnavailable(e.to_string()),
+                || self.device_handle_raw(),
+            )?;
+            let stream = device.stream().clone();
+            let mut grad_arg = cuda_storage_mut(grad, grad_numel, NAME)?.view_mut(range);
+            return self.with_driver_call(
+                &generations,
+                |e| BackendError::KernelLaunchFailed(e.to_string()),
+                || grad_arg.zero_fill(&stream),
+            );
+        }
+
+        let ids_arg = ln_view_storage(&ids, plan.m(), NAME, "ids")?
+            .view(ids.offset()..ids.offset() + plan.m());
+        let g_arg = ln_view_storage(&g, plan.g_numel(), NAME, "g")?
+            .view(g.offset()..g.offset() + plan.g_numel());
+        let device = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || self.device_handle_raw(),
+        )?;
+        let mut grad_arg = cuda_storage_mut(grad, grad_numel, NAME)?.view_mut(range);
+        let emb = self.with_driver_call(
+            &generations,
+            |e| BackendError::CudaUnavailable(e.to_string()),
+            || context_cache::cached_embedding(&device),
+        )?;
+        self.with_driver_call(&generations, map_embedding_device_error, || {
+            emb.launch_backward_device_f32(&ids_arg, &g_arg, &mut grad_arg, plan)
+        })?;
+        // `download` しない: 同期点は呼び出し元の `download` へ集約。
+        Ok(())
     }
 
     /// [`BackendOps::run_fused`] の GPU elementwise allowlist 融合経路
@@ -7408,6 +7619,42 @@ impl BackendOps for CudaBackendOps {
             Some(out_dx),
         )
         .map(|_| ())
+    }
+
+    /// 常駐チェーンの Embedding forward（イシュー #4506。契約は `BackendOps::embedding_forward_device_tracked`）。
+    fn embedding_forward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        _token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        let r = self.embedding_forward_device_core(ids, weight, None)?;
+        expect_owned_out(r, "embedding_forward_device_tracked")
+    }
+
+    /// [`Self::embedding_forward_device_tracked`] の既存出力版（確保しない。#4506）。
+    fn embedding_forward_device_into_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.embedding_forward_device_core(ids, weight, Some(out))
+            .map(|_| ())
+    }
+
+    /// 常駐チェーンの Embedding backward（イシュー #4506。契約は `BackendOps::embedding_backward_device_tracked`）。
+    fn embedding_backward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.embedding_backward_device_core(ids, g, g_layout, target, grad)
     }
 
     /// デバイス常駐 `w` のまま `c = w @ b` を計算する（イシュー #1022・
@@ -13367,6 +13614,120 @@ mod tests {
             &t,
             MseReduction::Mean
         )));
+    }
+
+    /// Embedding デバイス版（#4506）: driver 前の拒否（rank・語彙が空・`padding_idx`・grad 範囲・offset の
+    /// overflow・device 不一致・別型ハンドル）。いずれも書き込み・起動より前に型付きエラーになる。
+    #[test]
+    fn embedding_device_rejects_before_driver() {
+        use fandhe_ai_tensor_core::buffer::DeviceBuffer;
+        use fandhe_ai_tensor_core::{DeviceMatrixLayout, EmbeddingGradTarget};
+
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let dev = Device::Cuda(ordinal);
+        let token = DispatchFailureCell::default();
+        let mk = |shape: Vec<usize>| DeviceBuffer::<f32>::new(dev, shape, Box::new(EmptyHandle));
+        fn view(b: &DeviceBuffer<f32>) -> DeviceBufferView<'_> {
+            DeviceBufferView::new(b, 0, b.shape()).expect("view")
+        }
+        let tgt = |offset, num_embeddings, padding_idx| EmbeddingGradTarget {
+            offset,
+            num_embeddings,
+            padding_idx,
+        };
+
+        // forward: rank。
+        let (ids, w) = (mk(vec![3]), mk(vec![4, 2]));
+        assert!(matches!(
+            cuda.embedding_forward_device_tracked(view(&mk(vec![3, 1])), view(&w), &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            cuda.embedding_forward_device_tracked(view(&ids), view(&mk(vec![8])), &token),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        // forward: 語彙が空で行がある（D によらず InvalidArgument）。
+        for d in [0usize, 2] {
+            assert!(matches!(
+                cuda.embedding_forward_device_tracked(view(&ids), view(&mk(vec![0, d])), &token),
+                Err(BackendError::InvalidArgument(_))
+            ));
+        }
+        // forward: device 不一致・別型ハンドル（`EmptyHandle` は CUDA のハンドルではない）。
+        let other = DeviceBuffer::<f32>::new(
+            Device::Cuda(unique_test_ordinal()),
+            vec![3],
+            Box::new(EmptyHandle),
+        );
+        assert!(matches!(
+            cuda.embedding_forward_device_tracked(view(&other), view(&w), &token),
+            Err(BackendError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            cuda.embedding_forward_device_tracked(view(&ids), view(&w), &token),
+            Err(BackendError::DeviceMismatch)
+        ));
+
+        // backward: grad 範囲の検査（範囲外・offset の overflow・padding_idx）は書き込み前。
+        let (g, mut grad) = (mk(vec![3, 2]), mk(vec![8]));
+        let rm = DeviceMatrixLayout::RowMajor;
+        for (target, what) in [
+            (tgt(1, 4, None), "range exceeds"),
+            (tgt(usize::MAX, 4, None), "offset overflow"),
+            (tgt(0, 4, Some(4)), "padding_idx"),
+        ] {
+            assert!(
+                matches!(
+                    cuda.embedding_backward_device_tracked(
+                        view(&ids),
+                        view(&g),
+                        rm,
+                        target,
+                        &mut grad,
+                        &token
+                    ),
+                    Err(BackendError::InvalidArgument(_))
+                ),
+                "{what}"
+            );
+        }
+        // backward: 語彙が空で行がある。
+        assert!(matches!(
+            cuda.embedding_backward_device_tracked(
+                view(&ids),
+                view(&g),
+                rm,
+                tgt(0, 0, None),
+                &mut grad,
+                &token
+            ),
+            Err(BackendError::InvalidArgument(_))
+        ));
+        // backward: g の論理形が ids の行数と合わない。
+        assert!(matches!(
+            cuda.embedding_backward_device_tracked(
+                view(&ids),
+                view(&mk(vec![4, 2])),
+                rm,
+                tgt(0, 4, None),
+                &mut grad,
+                &token
+            ),
+            Err(BackendError::ShapeMismatch(_))
+        ));
+        // backward: 別型ハンドル。
+        assert!(matches!(
+            cuda.embedding_backward_device_tracked(
+                view(&ids),
+                view(&g),
+                rm,
+                tgt(0, 4, None),
+                &mut grad,
+                &token
+            ),
+            Err(BackendError::DeviceMismatch)
+        ));
     }
 
     /// CrossEntropy デバイス版（#4364）: driver 前の拒否（device・rank・targets shape・空形状・

@@ -5036,9 +5036,15 @@ pub trait BackendOps {
     ///   省略しない）。`Err` のとき出力は作らない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU だけが実装する（CUDA・Metal・
-    /// ROCm はデバイス入出力の起動経路に `unsafe` が要るため本イシューでは未実装。
-    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU（#4388）と CUDA（#4506）が
+    /// 実装する（Metal・ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は
+    /// 失敗の共有セル。
+    ///
+    /// # CUDA の契約差（#4506。所有者承認済み。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）
+    /// - 不正な ids（非有限・非整数・負・`>= V`）を書き込み前に `InvalidArgument` で止めず、カーネル内の復号で
+    ///   **該当行の全要素を NaN にして**値で表す（backward は範囲全体を NaN にする。CE の前例と同じ）。
+    /// - 書く要素が 0 の形状（`m > 0 && D == 0`）では ids を検査しない。`V == 0 && m > 0` は形状だけで
+    ///   `InvalidArgument`。`m * D == 0` の確保版は空の `[m, D]` を返し、`_into` 版は書き込み前に `Unsupported`。
     fn embedding_forward_device_tracked(
         &self,
         _ids: DeviceBufferView<'_>,
@@ -5126,7 +5132,8 @@ pub trait BackendOps {
     ///   すべて確かめ、`Err` のとき `grad` を書かない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（A08）。
+    /// [`BackendError::Unsupported`]（A08）。CPU（#4388）と CUDA（#4506）が実装する。CUDA は ids に不正値が
+    /// あると `grad` の範囲全体を NaN にする（上の forward の「CUDA の契約差」と同じ。`padding_idx` の行も）。
     fn embedding_backward_device_tracked(
         &self,
         _ids: DeviceBufferView<'_>,
