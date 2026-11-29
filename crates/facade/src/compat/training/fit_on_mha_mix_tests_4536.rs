@@ -7,7 +7,7 @@
 //!   実際の学習バッチ列・最終パラメータを REQ-2 統一複合判定（`composite_close_f32`。tolerance は変えない）で
 //!   満たす。shuffle なし・あり・端数バッチ・`drop_last` を含む。`Embedding → MHA → Flatten(1, 2) → Linear` が
 //!   受け入れ形（ホストの `Linear` は rank 3 を拒否するため、Flatten で行へ畳む）。
-//! - (b) 拒否: CUDA・Metal は層フラグ false のまま、Flatten を含むモデルへの検証データは E1 が store 生成前に
+//! - (b) 拒否: ROCm・Metal は層フラグ false のまま（CUDA は #4510 で解放）、Flatten を含むモデルへの検証データは E1 が store 生成前に
 //!   `Unsupported`（eval チェーンは MHA と Flatten の混在を受けない）、MHA 列の CE・Adam も `Unsupported`で、
 //!   いずれもパラメータは bit 不変。
 //!
@@ -25,7 +25,7 @@ use crate::optim::AdamConfig;
 const VOCAB: usize = 9;
 
 /// Embedding → MHA → Flatten(1, 2) → Linear（`L = 3`・`E = 4`）。MSE の回帰（y は `[B, 4]`）。
-fn emb_mha_flatten_linear() -> Sequential {
+pub(super) fn emb_mha_flatten_linear() -> Sequential {
     Sequential::new()
         .add_embedding(VOCAB, 4, Some(0), 201)
         .unwrap()
@@ -37,7 +37,7 @@ fn emb_mha_flatten_linear() -> Sequential {
 }
 
 /// Embedding → MHA → Flatten → Linear(ReLU) → Linear。
-fn emb_mha_flatten_mlp() -> Sequential {
+pub(super) fn emb_mha_flatten_mlp() -> Sequential {
     Sequential::new()
         .add_embedding(VOCAB, 4, None, 211)
         .unwrap()
@@ -52,7 +52,7 @@ fn emb_mha_flatten_mlp() -> Sequential {
 }
 
 /// Embedding → MHA → LayerNorm（系列出力の MSE。Flatten なしなので検証データも使える）。
-fn emb_mha_layer_norm() -> Sequential {
+pub(super) fn emb_mha_layer_norm() -> Sequential {
     Sequential::new()
         .add_embedding(VOCAB, 4, None, 221)
         .unwrap()
@@ -63,7 +63,7 @@ fn emb_mha_layer_norm() -> Sequential {
 }
 
 /// 先頭 LayerNorm（rank 3 の x）→ MHA → Flatten → Linear(ReLU) → Linear。
-fn layer_norm_mha_flatten_mlp() -> Sequential {
+pub(super) fn layer_norm_mha_flatten_mlp() -> Sequential {
     Sequential::new()
         .add_layer_norm(4, 1e-5)
         .unwrap()
@@ -81,7 +81,7 @@ fn layer_norm_mha_flatten_mlp() -> Sequential {
 
 /// 受け入れ形: `Embedding → MHA → Flatten(1, 2) → Linear`。
 #[test]
-fn a_embedding_mha_flatten_linear_mse_matches_host_fit() {
+pub(super) fn a_embedding_mha_flatten_linear_mse_matches_host_fit() {
     let x = ids(&[11, 3], 0);
     let y = fdata(&[11, 4], 0.2);
     for shuffle in [false, true] {
@@ -110,7 +110,7 @@ fn a_embedding_mha_flatten_linear_mse_matches_host_fit() {
 }
 
 #[test]
-fn b_embedding_mha_flatten_mlp_mse_matches_host_fit() {
+pub(super) fn b_embedding_mha_flatten_mlp_mse_matches_host_fit() {
     let x = ids(&[10, 3], 1);
     let y = fdata(&[10, 2], 0.3);
     for shuffle in [false, true] {
@@ -129,7 +129,7 @@ fn b_embedding_mha_flatten_mlp_mse_matches_host_fit() {
 
 /// Flatten なし: 系列出力の MSE と検証データ（eval チェーンが受ける範囲）。
 #[test]
-fn c_embedding_mha_layer_norm_sequence_mse_matches_host_fit() {
+pub(super) fn c_embedding_mha_layer_norm_sequence_mse_matches_host_fit() {
     let x = ids(&[11, 3], 2);
     let xv = ids(&[6, 3], 3);
     let (y, yv) = (fdata(&[11, 3, 4], 0.2), fdata(&[6, 3, 4], 0.3));
@@ -148,7 +148,7 @@ fn c_embedding_mha_layer_norm_sequence_mse_matches_host_fit() {
 }
 
 #[test]
-fn d_layer_norm_mha_flatten_mlp_mse_matches_host_fit() {
+pub(super) fn d_layer_norm_mha_flatten_mlp_mse_matches_host_fit() {
     let x = fdata(&[11, 3, 4], 0.1);
     let y = fdata(&[11, 2], 0.2);
     for shuffle in [false, true] {
@@ -219,15 +219,15 @@ fn mha_mix_fit_on_matches_the_same_device_tape_reference() {
 
 // ---------------------------------------------------------------- (b) 拒否
 
-/// CUDA・Metal は層フラグ false のまま公開入口でも拒否する（CI では `resolve_ops` が先に落ちる環境があるため、
-/// 落ちたときは別の型でも通す。拒否の本体は `fit_on_precheck_tests_4375` が純関数で固定している）。
+/// 解放していないデバイス（ROCm。CUDA は #4510 で解放済みのため対象外）は公開入口でも拒否する（`resolve_ops` が先に落ちても通す。
+/// 拒否の本体は `fit_on_precheck_tests_4375` が純関数で固定している）。
 #[test]
-fn non_cpu_devices_never_reach_the_mha_mix_chain() {
+fn unopened_devices_never_reach_the_mha_mix_chain() {
     let x = ids(&[6, 3], 0);
     let y = fdata(&[6, 4], 0.1);
     let mut m = compiled(emb_mha_flatten_linear(), sgd(), Loss::Mse);
     let before = params_bits_of(&m);
-    let r = m.fit_on(Device::Cuda(0), &x, &y, FitConfig::new(1, 3));
+    let r = m.fit_on(Device::Rocm(0), &x, &y, FitConfig::new(1, 3));
     assert!(r.is_err());
     assert_eq!(params_bits_of(&m), before);
 }

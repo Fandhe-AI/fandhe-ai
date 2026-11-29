@@ -597,7 +597,7 @@ fn stage3_layers_follow_fit_on_node_rules() {
     }
     // TransformerEncoder（#4498）: ノード経路で受理する。残差を eval チェーンが受けないため検証データ付きは
     // 拒否し（`eval_chain_is_buildable` が偽）、パラメータ数は q・k・v・out・linear1・linear2・norm1・norm2 の
-    // 16 個。CPU は通し、CUDA は専用フラグで拒否する。
+    // 16 個。CPU は通し、CUDA は専用フラグ（`transformer_encoder`。残差部品なし）で拒否する。
     for (name, m) in [
         (
             "TEL",
@@ -633,10 +633,8 @@ fn stage3_layers_follow_fit_on_node_rules() {
         assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok(), "{name}");
         match plan.check_device_layers(Device::Cuda(0), CTX) {
             Err(BackendError::Unsupported(msg)) => {
-                // 先頭の LayerNorm・Embedding が先に拒否される構成は層名が TEL とは限らない。
-                if name == "TEL" {
-                    assert!(msg.contains("TransformerEncoder"), "{name}: {msg}");
-                }
+                // 先頭の LayerNorm・Embedding は #4510 で CUDA でも通るため、拒否の理由は常に TEL（残差部品なし）。
+                assert!(msg.contains("TransformerEncoder"), "{name}: {msg}");
             }
             other => panic!("{name}: CUDA は Unsupported を期待: {other:?}"),
         }
@@ -651,7 +649,7 @@ fn stage3_layers_follow_fit_on_node_rules() {
     assert!(!plan.eval_chain_is_buildable());
     assert_eq!(plan.param_count(), flat_model.trainable_parameters().len());
     assert!(plan.summary().contains("Flatten"), "{}", plan.summary());
-    // MHA を含むので CUDA は層フラグで拒否し、CPU・Metal は通す。
+    // MHA・Embedding・Linear だけなので CPU・CUDA（#4510）・Metal（#4521）は通し、ROCm は層フラグで拒否する。
     assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
     assert!(
         plan.check_device_layers_with_caps(super::fit_on_precheck::metal_fit_caps(), CTX)
@@ -659,7 +657,8 @@ fn stage3_layers_follow_fit_on_node_rules() {
     );
     #[cfg(target_os = "macos")]
     assert!(plan.check_device_layers(Device::Metal, CTX).is_ok());
-    assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_err());
+    assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_ok());
+    assert!(plan.check_device_layers(Device::Rocm(0), CTX).is_err());
     // 検証データなしの E1 は通る（Flatten の次元・位置の規則は計画段階で判定済み）。
     assert!(plan.check_chain_static(CTX).is_ok());
     let rejected: Vec<(&str, &str, Sequential)> = vec![
@@ -932,11 +931,9 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
         assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok(), "{name}");
         match plan.check_device_layers(Device::Cuda(0), CTX) {
             Err(BackendError::Unsupported(msg)) => {
+                // Embedding・MHA・LayerNorm は #4510 で開いたため、拒否の理由は TEL か Mean（部品なし）に限る。
                 assert!(
-                    msg.contains("MultiheadAttention")
-                        || msg.contains("TransformerEncoder")
-                        || msg.contains("Mean")
-                        || msg.contains("Embedding"),
+                    msg.contains("TransformerEncoder") || msg.contains("Mean"),
                     "{name}: {msg}"
                 )
             }
@@ -945,34 +942,39 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
     }
 }
 
-/// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除）。
+/// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除。
+/// CUDA は #4510 で LayerNorm・Embedding・MHA・CNN を解除し、TEL・Mean・ノード経路の Adam は閉じたまま）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
-fn device_layer_flags_accept_cpu_and_metal_only() {
+fn device_layer_flags_open_cuda_and_metal_for_stage23() {
     use super::fit_on_precheck::device_fit_caps;
     let cpu = device_fit_caps(Device::Cpu);
     assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention && cpu.transformer_encoder);
     // Mean（#4499）は専用フラグで、CPU だけ true（CUDA・Metal・ROCm は部品が未実装のため false のまま）。
-    assert!(cpu.mean);
-    for d in [Device::Cuda(0), Device::Rocm(0)] {
-        let c = device_fit_caps(d);
-        assert!(
-            !c.layer_norm
-                && !c.embedding
-                && !c.multihead_attention
-                && !c.transformer_encoder
-                && !c.mean,
-            "{d:?}"
-        );
-    }
+    assert!(cpu.mean && cpu.node_chain_adam && cpu.layer_norm_max_hidden.is_none());
+    // CUDA（#4510）: 段階 2・3 の層は true。残差・Mean の部品がなく、ノード経路の Adam も未実測のため
+    // TEL・Mean・`node_chain_adam` は false。
+    let cu = device_fit_caps(Device::Cuda(0));
+    assert!(cu.layer_norm && cu.embedding && cu.multihead_attention && cu.cnn_layers);
+    assert!(!cu.transformer_encoder && !cu.mean && !cu.node_chain_adam);
+    let r = device_fit_caps(Device::Rocm(0));
+    assert!(
+        !r.layer_norm
+            && !r.embedding
+            && !r.multihead_attention
+            && !r.cnn_layers
+            && !r.transformer_encoder
+            && !r.mean
+            && !r.node_chain_adam,
+        "Rocm"
+    );
     // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開いた。TEL・Mean・活性化・Adam は閉じたまま。
     // 表は cfg を外した `metal_fit_caps` で Linux CI でも固定する。
     let c = super::fit_on_precheck::metal_fit_caps();
     assert!(c.layer_norm && c.embedding && c.multihead_attention && c.cnn_layers);
-    assert!(!c.transformer_encoder && !c.mean && !c.resident_activations && !c.stage23_adam);
+    assert!(!c.transformer_encoder && !c.mean && !c.resident_activations && !c.node_chain_adam);
     assert!(c.memory_ops);
     assert_eq!(c.layer_norm_max_hidden, Some(1 << 24));
-    assert!(cpu.stage23_adam && cpu.layer_norm_max_hidden.is_none());
     #[cfg(target_os = "macos")]
     assert_eq!(device_fit_caps(Device::Metal), c);
     // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
@@ -986,13 +988,12 @@ fn device_layer_flags_accept_cpu_and_metal_only() {
         .unwrap();
     let plan = m.fit_on_layer_plan(CTX).unwrap();
     assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
-    for d in [Device::Cuda(0), Device::Rocm(0)] {
-        match plan.check_device_layers(d, CTX) {
-            Err(BackendError::Unsupported(msg)) => {
-                assert!(msg.contains("Embedding") && msg.contains("層 0"), "{msg}")
-            }
-            other => panic!("{d:?}: Unsupported を期待: {other:?}"),
+    assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_ok());
+    match plan.check_device_layers(Device::Rocm(0), CTX) {
+        Err(BackendError::Unsupported(msg)) => {
+            assert!(msg.contains("Embedding") && msg.contains("層 0"), "{msg}")
         }
+        other => panic!("Rocm: Unsupported を期待: {other:?}"),
     }
     // Linear だけの計画は層フラグの対象外。
     let lin = base().fit_on_layer_plan(CTX).unwrap();
@@ -1107,7 +1108,7 @@ fn metal_caps_gate_layer_norm_hidden_at_two_pow_24() {
 }
 
 #[test]
-fn adam_family_is_gated_for_stage23_plans_by_stage23_adam_flag() {
+fn adam_family_is_gated_for_stage23_plans_by_node_chain_adam_flag() {
     use super::fit_on_precheck::{device_fit_caps, metal_fit_caps};
     let cnn_model = Sequential::new()
         .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
@@ -1124,14 +1125,69 @@ fn adam_family_is_gated_for_stage23_plans_by_stage23_adam_flag() {
     let metal = metal_fit_caps();
     let cpu = device_fit_caps(Device::Cpu);
     for p in [&cnn_plan, &node_plan] {
-        match p.check_device_optimizer(metal, true, CTX) {
+        match p.check_device_optimizer_with_caps(metal, true, CTX) {
             Err(BackendError::Unsupported(msg)) => assert!(msg.contains("SGD"), "{msg}"),
             other => panic!("Metal × Adam の拒否を期待: {other:?}"),
         }
-        assert!(p.check_device_optimizer(metal, false, CTX).is_ok());
-        assert!(p.check_device_optimizer(cpu, true, CTX).is_ok());
-        assert!(p.check_device_optimizer(cpu, false, CTX).is_ok());
+        assert!(
+            p.check_device_optimizer_with_caps(metal, false, CTX)
+                .is_ok()
+        );
+        assert!(p.check_device_optimizer_with_caps(cpu, true, CTX).is_ok());
+        assert!(p.check_device_optimizer_with_caps(cpu, false, CTX).is_ok());
     }
     // Dense 経路（段階 1）の Metal × Adam は従来どおり通す。
-    assert!(dense_plan.check_device_optimizer(metal, true, CTX).is_ok());
+    assert!(
+        dense_plan
+            .check_device_optimizer_with_caps(metal, true, CTX)
+            .is_ok()
+    );
+}
+
+/// #4510: CNN 経路・ノード経路の Adam・AdamW は `node_chain_adam` が false のデバイス（CUDA・ROCm）で
+/// store 生成前に拒否し（SGD だけ対応）、CPU は通す。Dense 経路は段階 1 の CUDA Adam（#4369）を退行
+/// させないため常に通る。SGD 側（`is_adam_family = false`）はどのデバイスでも対象外。
+#[test]
+fn node_and_cnn_adam_is_gated_by_the_dedicated_device_flag() {
+    let cnn = Sequential::new()
+        .add_conv2d(1, 2, [3, 3], [1, 1], [0, 0], [1, 1], 1, 1)
+        .unwrap()
+        .add_flatten(1, 3)
+        .add_linear(2, 2, 2)
+        .unwrap();
+    let node = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_linear(4, 4, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .add_linear(4, 2, 2)
+        .unwrap();
+    for (name, m) in [("CNN", cnn), ("ノード", node)] {
+        let plan = match m.fit_on_layer_plan(CTX) {
+            Ok(p) => p,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert!(
+            plan.check_device_optimizer(Device::Cpu, true, CTX).is_ok(),
+            "{name}"
+        );
+        for d in [Device::Cuda(0), Device::Rocm(0)] {
+            match plan.check_device_optimizer(d, true, CTX) {
+                Err(BackendError::Unsupported(msg)) => {
+                    assert!(msg.contains("SGD"), "{name} {d:?}: {msg}")
+                }
+                other => panic!("{name} {d:?}: Unsupported を期待: {other:?}"),
+            }
+            assert!(
+                plan.check_device_optimizer(d, false, CTX).is_ok(),
+                "{name} {d:?}"
+            );
+        }
+    }
+    let dense = base().fit_on_layer_plan(CTX).unwrap();
+    for d in [Device::Cpu, Device::Cuda(0)] {
+        assert!(dense.check_device_optimizer(d, true, CTX).is_ok(), "{d:?}");
+    }
 }

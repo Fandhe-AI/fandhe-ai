@@ -17,7 +17,7 @@
 //! - `fit_on` の結線（バッチ処理・書き戻し）は、同一デバイスの Tape 参照との bit 一致を `tape_reference` 系で
 //!   見る（チェーン直呼びの `train_step_chain_*_tests_4387・4388・4390・4491` と合わせて担う）。ホストの CPU `fit` とは
 //!   REQ-2 判定で比べる。
-//! - CUDA は層フラグ false のまま拒否する（#4510）。Metal は #4521 で解除。
+//! - CUDA は #4510 で解放済み（実機テストは `fit_on_cuda_seq_tests_4510`）。Metal は #4521 で解除。ROCm は層フラグ false のまま拒否する。
 
 use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{
@@ -30,15 +30,6 @@ use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 const VOCAB: usize = 9;
 const SEED: u64 = 20261127;
-
-thread_local! {
-    /// `run` の `fit_on` 側が使うデバイス（既定 CPU）。Metal の実機テスト（`mod metal`。#4521）だけが差し替える。
-    pub(super) static DEV: std::cell::Cell<Device> = const { std::cell::Cell::new(Device::Cpu) };
-}
-
-pub(super) fn dev() -> Device {
-    DEV.with(|d| d.get())
-}
 
 /// 決定的な f32 データ（`[n, cols]` 以外の shape も指定できる）。
 pub(super) fn fdata(shape: &[usize], salt: f32) -> Tensor<f32> {
@@ -57,7 +48,7 @@ pub(super) fn ids(shape: &[usize], salt: usize) -> Tensor<f32> {
 }
 
 /// A: Embedding → Linear(ReLU) → LayerNorm → Linear（CE の分類）。
-fn model_a() -> Sequential {
+pub(super) fn model_a() -> Sequential {
     Sequential::new()
         .add_embedding(VOCAB, 6, None, 101)
         .unwrap()
@@ -71,7 +62,7 @@ fn model_a() -> Sequential {
 }
 
 /// B: Embedding（padding_idx あり）→ LayerNorm → LayerNorm（系列出力の MSE）。
-fn model_b() -> Sequential {
+pub(super) fn model_b() -> Sequential {
     Sequential::new()
         .add_embedding(VOCAB, 4, Some(0), 111)
         .unwrap()
@@ -102,6 +93,16 @@ fn model_d() -> Sequential {
         .unwrap()
 }
 
+thread_local! {
+    /// `run` の `device = true` が使うデバイス（既定 CPU。CUDA 実機テスト〈#4510〉と Metal 実機テスト
+    /// 〈`mod metal`。#4521〉が切り替える。テストごとに別スレッドで動くため他のテストへ漏れない）。
+    pub(super) static SEQ_TEST_DEVICE: std::cell::Cell<Device> = const { std::cell::Cell::new(Device::Cpu) };
+}
+
+pub(super) fn dev() -> Device {
+    SEQ_TEST_DEVICE.with(|d| d.get())
+}
+
 /// 1 回の実行結果。
 pub(super) struct Out {
     pub(super) history: History,
@@ -111,7 +112,7 @@ pub(super) struct Out {
     pub(super) step_losses: Vec<f32>,
 }
 
-/// 同じシードで host の `fit` か `fit_on(Device::Cpu)` を 1 回走らせる。
+/// 同じシードで host の `fit` か `fit_on(SEQ_TEST_DEVICE。既定 CPU)` を 1 回走らせる。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run<T: FitTarget>(
     device: bool,
@@ -130,7 +131,15 @@ pub(super) fn run<T: FitTarget>(
     crate::manual_seed(SEED);
     let mut model = compiled(build(), sgd(), loss);
     let r = if device {
-        model.fit_on_with_callbacks(dev(), x, y, cfg, val, callbacks, metrics)
+        model.fit_on_with_callbacks(
+            SEQ_TEST_DEVICE.with(|d| d.get()),
+            x,
+            y,
+            cfg,
+            val,
+            callbacks,
+            metrics,
+        )
     } else {
         model.fit_with_metrics(x, y, cfg, val, callbacks, metrics)
     };
@@ -271,7 +280,7 @@ pub(super) fn compare_retry<T: FitTarget>(
 // ---------------------------------------------------------------- (a) 受理する構成
 
 #[test]
-fn a_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
+pub(super) fn a_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
     let x = ids(&[11], 0);
     let xv = ids(&[6], 1);
     let (y, yv) = (labels(11, 3), labels(6, 3));
@@ -302,7 +311,7 @@ fn a_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
 }
 
 #[test]
-fn b_embedding_layer_norm_sequence_mse_matches_host_fit() {
+pub(super) fn b_embedding_layer_norm_sequence_mse_matches_host_fit() {
     let x = ids(&[11, 3], 2);
     let xv = ids(&[6, 3], 3);
     let (y, yv) = (fdata(&[11, 3, 4], 0.2), fdata(&[6, 3, 4], 0.3));
@@ -321,7 +330,7 @@ fn b_embedding_layer_norm_sequence_mse_matches_host_fit() {
 }
 
 #[test]
-fn c_first_layer_norm_linear_mse_matches_host_fit() {
+pub(super) fn c_first_layer_norm_linear_mse_matches_host_fit() {
     let x = fdata(&[11, 5], 0.1);
     let xv = fdata(&[6, 5], 0.7);
     let (y, yv) = (fdata(&[11, 2], 0.2), fdata(&[6, 2], 0.3));
@@ -340,7 +349,7 @@ fn c_first_layer_norm_linear_mse_matches_host_fit() {
 }
 
 #[test]
-fn c_rank3_first_layer_norm_sequence_mse_matches_host_fit() {
+pub(super) fn c_rank3_first_layer_norm_sequence_mse_matches_host_fit() {
     // 先頭 LayerNorm の rank 3 入力は、直後の Linear をホストが拒否するため LayerNorm だけのモデルで見る。
     fn only_ln() -> Sequential {
         Sequential::new().add_layer_norm(4, 1e-5).unwrap()
@@ -360,7 +369,7 @@ fn c_rank3_first_layer_norm_sequence_mse_matches_host_fit() {
 }
 
 #[test]
-fn d_mha_mha_mse_matches_host_fit() {
+pub(super) fn d_mha_mha_mse_matches_host_fit() {
     let x = fdata(&[11, 3, 4], 0.1);
     let xv = fdata(&[6, 3, 4], 0.7);
     let (y, yv) = (fdata(&[11, 3, 4], 0.2), fdata(&[6, 3, 4], 0.3));
@@ -382,7 +391,7 @@ fn d_mha_mha_mse_matches_host_fit() {
 /// host と device で直接比べる。両経路の val_loss 列が REQ-2 で一致し、かつ改善判定の列が一致するとき、
 /// 停止 epoch も一致する（判断の分岐が許容幅の内側にまたがる入力では比較しない）。
 #[test]
-fn early_stopping_decision_matches_host_for_embedding_model() {
+pub(super) fn early_stopping_decision_matches_host_for_embedding_model() {
     let _g = rng_lock();
     let x = ids(&[11], 0);
     let xv = ids(&[6], 1);
@@ -773,15 +782,15 @@ fn flat_all_initial() -> Vec<f32> {
         .collect()
 }
 
-/// CUDA・Metal は層フラグ false のまま公開入口でも拒否する（CI では `resolve_ops` が先に落ちる環境があるため、
-/// 落ちたときは別の型でも通す。拒否の本体は `fit_on_precheck_tests_4375` が純関数で固定している）。
+/// 解放していないデバイス（ROCm。CUDA は #4510 で解放済みのため対象外）は公開入口でも拒否する（`resolve_ops` が先に落ちても通す。
+/// 拒否の本体は `fit_on_precheck_tests_4375` が純関数で固定している）。
 #[test]
-fn non_cpu_devices_never_reach_the_node_chain() {
+fn unopened_devices_never_reach_the_node_chain() {
     let x = ids(&[6], 0);
     let y = labels(6, 3);
     let mut m = compiled(model_a(), sgd(), Loss::CrossEntropy);
     let before = params_bits_of(&m);
-    let r = m.fit_on(Device::Cuda(0), &x, &y, FitConfig::new(1, 3));
+    let r = m.fit_on(Device::Rocm(0), &x, &y, FitConfig::new(1, 3));
     assert!(r.is_err());
     assert_eq!(params_bits_of(&m), before);
 }
@@ -1118,11 +1127,11 @@ pub(super) mod metal {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                DEV.with(|d| d.set(Device::Cpu));
+                SEQ_TEST_DEVICE.with(|d| d.set(Device::Cpu));
             }
         }
         let _r = Reset;
-        DEV.with(|d| d.set(Device::Metal));
+        SEQ_TEST_DEVICE.with(|d| d.set(Device::Metal));
         f();
     }
 

@@ -1086,10 +1086,39 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **新規 `unsafe`・依存**: なし。
 - **未検証・対象外（起票していない）**: GB10 の正式実測（#4509）、`fit_on` の E1 の CUDA 解放（#4510）、CUDA の Residual と TEL の学習、MHA 列の Adam・AdamW・CE、Metal・ROCm のノード列の実機 parity。
 
+### #4510 の実装結果（`fit_on` の E1 を CUDA で段階 2・3 の層について開く。規範ではない）
+
+- **開いたフラグ**: CUDA の `DeviceFitCaps` の `cnn_layers`（Conv2d・MaxPool2d・Flatten）・`layer_norm`・`embedding`・`multihead_attention` を true にした。上の #4494・#4495・#4387・#4388・#4390 の節と §9 の段階表にある「CUDA は #4510 まで拒否」は当時の記録で、この節で上書きされる。
+- **閉じたままのフラグ**: `transformer_encoder`・`mean` は CUDA で false のまま。CUDA に `residual_add_device_tracked`・`mean_seq_{forward,backward}_device_tracked` の部品がないため（`crates/backend-cuda/src/ops.rs` の override と、autodiff の学習・検証チェーンが呼ぶ `BackendOps` のフックを突き合わせて確認）。Metal・ROCm・未登録デバイスも変えていない。TEL・Mean が黙って開かないことは `fit_on_precheck_tests_4375`・`fit_on_mean_tests_4499` が純関数で、`fit_on_cuda_seq_tests_4510` が実機で固定する。
+- **Adam・AdamW のガード**: 層フラグを開くだけだと、#4490 で CPU 向けに受理した CNN・ノード経路の Adam・AdamW が、未実測の CUDA で黙って開く。専用フラグ `DeviceFitCaps::node_chain_adam`（CPU だけ true）と `FitOnLayerPlan::check_device_optimizer` を足し、E1 の optimizer 判定（store 生成前）で CNN 経路・ノード経路の Adam 系を CUDA・ROCm では「SGD（momentum = 0）だけ対応」の `Unsupported` にした。Dense 経路（段階 1 の CUDA Adam。#4369）は対象外で退行しない。CUDA の CNN・ノード経路の Adam は A2 の承認と実測の後に開く（要件 5）。
+- **形状依存の CUDA 制約は E1 へ写さない**: MHA の `B*L*E` ホストバッファ上限・転置 grid.y の上限 `B*L <= 2_097_120`・Conv の出力 numel の i32 上限・MaxPool の index 範囲は、段階 1 の Dense 経路と同じく実行時の型付きエラー（書き込み前の `Unsupported`、書き込み後は `KernelLaunchFailed` と poison。E2 でホストの重みは戻る）のままにした。理由は、backend-cuda の `pub(crate)` 定数を facade へ二重に持つとドリフトすること、書き込み前に拒否する prepare フックには tensor-core の trait 変更が要り所有者判断事項であること（監査記録 §21.11 項 4。本 issue では採らない）。`K_g == 0` は `add_conv2d` が `in_channels == 0` を拒否し、`kernel_size` 0 も `Conv2d::new` が拒否するため構築できず、E1 の静的拒否は足していない。
+- **反転・修正したテスト（CI で実行）**: `fit_on_precheck_tests_4375`（`device_layer_flags_open_cuda_for_stage23`。TEL 系の拒否理由を TEL に限定・`emb_mha_flatten_linear` の CUDA を受理・Mean 系の理由を TEL か Mean に限定）、`fit_on_cnn_tests_4494`（`device_layer_flags_open_cnn_for_cpu_and_cuda`）、`resident_conv_forward_tests_4380`（CPU と CUDA が通る）、`train_step_chain_layer_norm_tests_4387`・`train_step_chain_embedding_tests_4388`（CUDA は `Ok`・ROCm は拒否。P5 入口の拒否は不変）。CUDA の有無に依存していた `fit_on_seq_layers_tests_4495`・`fit_on_mha_mix_tests_4536` の `unopened_devices_never_reach_*` は ROCm を使う形に直した。`fit_on_mean_tests_4499` に「MHA が開いても `MHA→Mean→Linear` は Mean で拒否」を足した。新規の純関数テスト `node_and_cnn_adam_is_gated_by_the_dedicated_device_flag` は Adam ガードを固定する。
+- **実機結合テスト（`#[ignore]`）**: `fit_on_cnn_tests_4494::cuda`（CNN）と新規 `fit_on_cuda_seq_tests_4510`（Embedding・MHA・LayerNorm の系列）。同一デバイス（CUDA）の Tape 参照（テスト内で層ごとに組む）との比較と、ホストの CPU `fit` との REQ-2 統一複合判定（短い学習が合否。15 epoch の学習は観測のみ）。
+- **実測**（RTX 3060・driver 595.91.07・CUDA 13.2・NVRTC 13.0.88〈pip wheel〉・`origin/main` `e61200031`・`cargo test -p fandhe-ai --release --locked --lib <モジュール> -- --ignored --nocapture --test-threads=1`・GEMM 精度 `Fp32Strict`・Graph capture なし）。判定は bit 一致を既定とし、bit 不一致が出た構成だけを実測してから BitOrComposite に切り替えた。比較した要素数は step 損失・step 勾配・History・最終パラメータ・検証 logits の合計。
+
+  | 構成 | 判定 | 要素数 | bit 不一致 | 最大絶対差 |
+  |---|---|---|---|---|
+  | CNN（conv2d×2・maxpool・flatten・linear）MSE（shuffle なし／あり） | bit 一致 | 1042 | 0 | 0 |
+  | CNN MSE・検証データつき | bit 一致 | 1042 | 0 | 0 |
+  | CNN CE・StepLr（shuffle なし／あり） | BitOrComposite | 1172 | 389／422 | 1.19e-7 |
+  | CNN CE・検証データ・accuracy | BitOrComposite | 1172 | 476 | 1.19e-7 |
+  | CNN CE の EarlyStopping（restore_best_weights）・ModelCheckpoint | BitOrComposite | — | — | 停止 epoch・保存 epoch・保存重みが参照と一致 |
+  | Embedding→MHA→Flatten→Linear MSE（shuffle なし／あり） | bit 一致 | 1692 | 0 | 0 |
+  | Embedding→MHA→Flatten→Linear(ReLU)→Linear MSE | bit 一致 | 2092 | 0 | 0 |
+  | Embedding→MHA→LayerNorm MSE・検証データ | bit 一致 | 1471 | 0 | 0 |
+  | Embedding→Linear(ReLU)→LayerNorm→Linear CE・検証・accuracy（shuffle なし／あり） | BitOrComposite | 1599 | 405／583 | 4.77e-7／2.09e-7 |
+  | Embedding→LayerNorm→LayerNorm 系列 MSE・検証データ | bit 一致 | 751 | 0 | 0 |
+
+  CE を含む構成の bit 不一致は CUDA の `expf` とホストの差による既知の挙動（#4364・#4509）で、REQ-2 統一複合判定（定数・判定式は不変）の内側に収まった。CE の離散結果（予測クラス・停止 epoch・保存 epoch）は同一デバイス Tape 参照と完全一致した。CPU `fit` との比較は、既存の CPU 用本体テスト（`fit_on_seq_layers_tests_4495`・`fit_on_mha_mix_tests_4536`）を CUDA に替えて回し、すべて REQ-2 を満たした。CNN の 2 epoch（MSE・CE）も満たし、15 epoch も `req2=true` だった。
+- **回帰（RTX 3060）**: `fit_on_parity_tests_4378::cuda`・`train_step_chain_{embedding_4388,layer_norm_4387,flatten_4385,conv_parity_4382,adam_4368}::cuda`・`compat_sequential_fit_on_transformer_encoder`（CUDA で TEL・Mean が拒否のまま）・`compat_sequential_fit_on_validation_split` の CUDA 版がすべて通った。
+- **変えていないもの**: P5 の公開入口（`init_device_param_store` ほか）と `contains_resident_unsupported_layer`・tolerance・判定式・baseline・autodiff と backend の挙動（doc コメントのみ更新）。
+- **新規 `unsafe`・依存**: なし（`unsafe` は backend-cuda 206・autodiff 4 で不変。facade は 0 増）。
+- **未検証・対象外（起票していない）**: GB10 での本 issue の結合テストの正式な実測（所有者の作業）。CUDA の CNN・ノード経路の Adam・AdamW（A2 の承認後）。CUDA の Residual・Mean の部品（TEL・Mean の解放の前提）。#4592（bias なし Conv2d の dW の grid.y 上限の実機確認）。Metal 版は #4521。
+
 ### #4521 の実装結果（fit_on の E1 を Metal で段階 2・3 の層について解除。規範ではない）
 
 - **開けたもの**: Metal の `DeviceFitCaps` で `cnn_layers`・`layer_norm`・`embedding`・`multihead_attention` を true にした（表は cfg を外した `metal_fit_caps()` に集約し、Linux CI でも固定する）。#4520 の Mac mini（Apple M4）実測で M1〜M7 が同一デバイスの Tape と bit 一致したことが根拠。
-- **新設ゲート**: (1) `stage23_adam`（CNN・ノード経路の Adam・AdamW の更新段。CPU だけ true。層フラグから導出しない。E1 の optimizer 検査が store 生成前に `Unsupported`）。Adam 系の Metal 解除は A2 の承認後。(2) `layer_norm_max_hidden`（Metal は `hidden <= 2^24`。`backend-metal` の `LN_DEVICE_MAX_HIDDEN_EXACT_F32` の写し。E1 が層の添字つきで拒否）。
+- **新設ゲート**: (1) `node_chain_adam`（CNN・ノード経路の Adam・AdamW の更新段。CPU だけ true。層フラグから導出しない。E1 の optimizer 検査が store 生成前に `Unsupported`）。Adam 系の Metal 解除は A2 の承認後。(2) `layer_norm_max_hidden`（Metal は `hidden <= 2^24`。`backend-metal` の `LN_DEVICE_MAX_HIDDEN_EXACT_F32` の写し。E1 が層の添字つきで拒否）。
 - **Metal で拒否のまま**: `TransformerEncoder`（`residual_add_device_tracked` が Metal に無い）・`Mean`（`mean_seq_*` が無い）・Sigmoid／Tanh／GELU（`resident_activations`。監査記録 §19.4 は「#4520／#4521 で true」と書くが、本 issue の受け入れ条件と結合テストの範囲外のため false のまま。開けるかは所有者の判断）・MHA 列の CE と Adam・Flatten を含む MHA モデルの検証データ・Adam × 段階 2・3。
 - **E5 扱い（E1 で判定しない）**: MHA の fwd／bwd で Tape 側の GEMM が split-K へ振り向けられる形状は、書き込み前の `Unsupported` になる（`MetalGemm::auto_route_is_split_k` は `pub(crate)`。E1 で拒否するには新しい `pub` かフックが要るため所有者判断）。`fit_on` は `Err` のときホストのモデル・optimizer を呼び出し前の状態へ戻す。
 - **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375` の `metal_caps_*`・`adam_family_is_gated_*`、拒否固定テストの Metal 分の反転）。Metal 実機の `#[ignore]` テストは `fit_on_cnn_tests_4494::metal`（CNN 7 件。同一デバイスの Tape 参照と bit 一致）・`fit_on_seq_layers_tests_4495::metal`・`fit_on_mha_mix_tests_4536::metal`（ホストの CPU `fit` と REQ-2 判定。MHA 列の拒否の bit 不変確認を含む）。

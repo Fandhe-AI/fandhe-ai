@@ -997,5 +997,5 @@ facade のみの変更で、`unsafe`・依存・シェーダーの追加はな�
 
 - `crates/backend-metal/src` の `unsafe`（`unsafe {`・`unsafe fn`・`unsafe impl`・`unsafe extern`）は 184 → 184（増減 0。§17.1 と同じ数え方）。facade も純増 0。
 - §19.4 の「#4520／#4521 で `resident_activations` を true」とは異なる判断をした: 本 issue の受け入れ条件は段階 2・3 の層で、`fit_on` 層の Metal 活性化の結合テストが無いため false のまま。開けるかは所有者の判断。
-- 新設した E1 の検査は 2 つ（CNN・ノード経路の Adam 拒否 `stage23_adam`、LayerNorm の `hidden <= 2^24`）。いずれも拒否側（fail-closed）に倒す検査で、受理範囲を広げるものではない。
+- 新設した E1 の検査は 2 つ（CNN・ノード経路の Adam 拒否 `node_chain_adam`、LayerNorm の `hidden <= 2^24`）。いずれも拒否側（fail-closed）に倒す検査で、受理範囲を広げるものではない。
 - security-auditor の監査: 本変更では未実施（自動運転のため。facade のみで新規 `unsafe` が 0 であることを数えて確認した）。実施済みとは扱わない。

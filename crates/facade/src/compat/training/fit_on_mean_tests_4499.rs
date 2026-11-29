@@ -404,6 +404,19 @@ fn c_non_cpu_devices_reject_mean_by_caps() {
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
     let caps = crate::compat::sequential::fit_on_precheck::device_fit_caps(Device::Cuda(0));
     assert!(!caps.mean);
+    // CUDA は #4510 で MHA が開いたが、Mean の部品がないため `MHA→Mean→Linear` も Mean で拒否する。
+    let mha_mean = Sequential::new()
+        .add_multihead_attention(4, 2, 1)
+        .unwrap()
+        .add_mean(1, false)
+        .unwrap()
+        .add_linear(4, 2, 2)
+        .unwrap();
+    let mha_plan = mha_mean.fit_on_layer_plan("ctx").unwrap();
+    match mha_plan.check_device_layers(Device::Cuda(0), "ctx") {
+        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("Mean"), "{msg}"),
+        other => panic!("Unsupported を期待: {other:?}"),
+    }
     // Mean だけが false のデバイス（MHA・TEL が先に開いた状況）でも黙って開かないことを、能力表を写して確かめる。
     let nodes = plan.nodes.as_ref().expect("node route");
     assert!(nodes.iter().any(|n| matches!(

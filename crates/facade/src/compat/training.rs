@@ -655,6 +655,10 @@ mod fit_on_mha_mix_tests_4536;
 #[cfg(test)]
 mod fit_on_cnn_tests_4494;
 
+// イシュー #4510: Embedding・LayerNorm・MHA の E1 を CUDA で解除した `fit_on` の実機結合テスト（`#[ignore]`）。
+#[cfg(test)]
+mod fit_on_cuda_seq_tests_4510;
+
 // イシュー #4498: TransformerEncoderLayer（Mean を含まない構成）の E1 を CPU で解除した `fit_on` のテスト。
 #[cfg(test)]
 mod fit_on_transformer_encoder_tests_4498;
@@ -3694,7 +3698,7 @@ impl Sequential {
         let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
         plan.check_device_activations(device, &ctx).map_err(bk)?;
         // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
-        // デバイスの層フラグ（CPU と Metal が true。#4521）を常駐チェーンの静的検証より先に判定する。
+        // デバイスの層フラグ（CPU・CUDA・Metal が開いた層だけ true。#4510・#4521）を常駐チェーンの静的検証より先に判定する。
         plan.check_device_layers(device, &ctx).map_err(bk)?;
         // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
         // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
@@ -3735,13 +3739,9 @@ impl Sequential {
                          だけ対応（Adam・AdamW の MHA 更新段は未対応。#4490）"
                     )));
                 }
-                // Metal など層を開いたデバイスでも、段階 2・3 の Adam 更新段は `stage23_adam` が開くまで拒否（#4521）。
-                plan.check_device_optimizer(
-                    super::sequential::fit_on_precheck::device_fit_caps(device),
-                    true,
-                    &ctx,
-                )
-                .map_err(bk)?;
+                // CNN・ノード経路の Adam はデバイスの専用フラグで判定する（CUDA・Metal は A2 の承認まで SGD だけ。#4510・#4521）。
+                plan.check_device_optimizer(device, true, &ctx)
+                    .map_err(bk)?;
             }
             // momentum != 0 は更新のたびに速度バッファが変わるが、常駐 store にはそれをホストの SGD へ
             // 書き戻す経路がない（`export_adam_state` は Adam 系だけ。決定記録 §4・§17 項目 7）。

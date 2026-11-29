@@ -24,8 +24,8 @@
 //!
 //! # 範囲外
 //! CUDA の Embedding 部品は #4506、Metal は #4517 で実装し、`#[ignore]` の実機テスト（末尾の `mod cuda`・
-//! `mod metal`）を置く。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA・Metal で Embedding を引き続き拒否する
-//! （E1 の解除は #4510。`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
+//! `mod metal`）を置く。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA で #4510 に解除済み、Metal では Embedding を引き続き拒否する
+//! （`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
 //! 参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
@@ -468,13 +468,14 @@ fn sensitivity_changed_ids_or_padding_idx_are_detected() {
 }
 
 /// P5 の公開入口（`init_device_param_store`）は Embedding を引き続き `Unsupported` で拒否する。`fit_on` の
-/// E1 は #4495 で CPU、#4521 で Metal を受理し、CUDA は層フラグ false のまま拒否する。
+/// E1 は #4495 で CPU、#4510 で CUDA、#4521 で Metal を受理し、ROCm は層フラグ false のまま拒否する。
 #[test]
 fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
     let model = build_model(&case(&IDS, None, &[Lin(4, Nn)]));
     let plan = model.fit_on_layer_plan("Sequential::fit_on").unwrap();
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
-    assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_err());
+    assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_ok());
+    assert!(plan.check_device_layers(Device::Rocm(0), "ctx").is_err());
     // Metal は #4521 で解除（表は Linux CI でも `metal_fit_caps` で固定）。
     assert!(
         plan.check_device_layers_with_caps(

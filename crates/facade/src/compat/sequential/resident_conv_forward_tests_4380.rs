@@ -194,11 +194,11 @@ fn single_sample_relu_conv_matches_tape_bitwise() {
     );
 }
 
-/// `fit_on` の E1 は Conv2d を含むモデルを CPU と Metal で通す（#4494 で CPU、#4521 で Metal を解除。
-/// #4380 時点では拒否固定だった）。CUDA などは、デバイス層フラグ（`cnn_layers`）で store 生成前に
-/// `Unsupported` となる（CUDA の解除は #4510。親 #4488）。
+/// `fit_on` の E1 は Conv2d を含むモデルを CPU・CUDA・Metal で通す（#4494 で CPU、#4510 で CUDA、#4521 で Metal を解除。
+/// #4380 時点では拒否固定だった）。ROCm などは、デバイス層フラグ（`cnn_layers`）で store 生成前に
+/// `Unsupported` となる（親 #4488）。
 #[test]
-fn fit_on_layer_plan_accepts_conv2d_and_only_cpu_passes_the_device_check() {
+fn fit_on_layer_plan_accepts_conv2d_and_cpu_and_cuda_pass_the_device_check() {
     let model = Sequential::new()
         .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
         .unwrap();
@@ -207,7 +207,9 @@ fn fit_on_layer_plan_accepts_conv2d_and_only_cpu_passes_the_device_check() {
         .expect("Conv2d だけの列は計画を組める");
     plan.check_device_layers(Device::Cpu, "Sequential::fit_on")
         .expect("CPU は CNN 層に対応する");
-    match plan.check_device_layers(Device::Cuda(0), "Sequential::fit_on") {
+    plan.check_device_layers(Device::Cuda(0), "Sequential::fit_on")
+        .expect("CUDA は #4510 で CNN 層に対応する");
+    match plan.check_device_layers(Device::Rocm(0), "Sequential::fit_on") {
         Err(BackendError::Unsupported(msg)) => assert!(msg.contains("Conv2d"), "{msg}"),
         other => panic!("Unsupported を期待: {other:?}"),
     }

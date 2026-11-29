@@ -10,7 +10,7 @@
 //! 比較先は同じ `CudaBackendOps` を使う Tape（`Var::max_pool2d` → `backward`。`Op::MaxPool2d` の VJP）の
 //! 値と dX。`loss = sum(max_pool2d(x).0 * G)` で上流勾配がちょうど `G` になるので、部品へ同じ `G` を
 //! 渡し `to_bits()` の完全一致（NaN はクラス一致）で比べる。tolerance・baseline は変えない。
-//! 本テストは部品単体の同一デバイス比較で、Conv→Pool チェーン全体の比較は #4503・#4509・#4510 に委ねる。
+//! 本テストは部品単体の同一デバイス比較で、Conv→Pool チェーン全体の比較は #4503・#4509（`fit_on` 側は #4510）に委ねる。
 //! ローカル GPU での参考実行は「実機検証済み」とは扱わない（正式な記録は #4509）。
 
 use fandhe_ai_autodiff::Tape;
