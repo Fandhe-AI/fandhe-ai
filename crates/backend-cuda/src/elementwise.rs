@@ -33,6 +33,8 @@ use crate::pool::CudaAllocator;
 // 常駐チェーンの CrossEntropy（イシュー #4364）。非公開の起動プリミティブ `launch_three_buffer_resident`
 // を使うため子モジュールにしている（`cross_entropy.rs` 冒頭参照）。
 pub(crate) mod cross_entropy;
+// 常駐チェーンの Embedding（イシュー #4506）。同じく非公開の起動プリミティブを使う子モジュール。
+pub(crate) mod embedding;
 // 常駐チェーンの softmax VJP（イシュー #4578。MHA backward 用）。同じく非公開の起動プリミティブを使う
 // 子モジュール。本番の呼び出し元は `ops.rs` の MHA backward 部品（`mha.rs::CudaMha::launch_backward`。
 // イシュー #4579）で、`context_cache::cached_softmax_vjp` が構築を共有する。
@@ -847,7 +849,7 @@ struct ThreeBufferLaunch<'a> {
 ///
 /// 二項 elementwise（3 本とも同長）に加え、CrossEntropy（`logits [m*C]`・`targets [m]`・出力）のように
 /// 3 本の長さが異なるカーネルも通せるよう、期待長を `lens` で明示して受ける。呼び出し元は
-/// 本モジュールと子モジュール（`cross_entropy`・`softmax_vjp`）だけで、`pub(crate)` には広げない
+/// 本モジュールと子モジュール（`cross_entropy`・`embedding`・`softmax_vjp`）だけで、`pub(crate)` には広げない
 /// （カーネルのシグネチャ一致〈`(a, b, out, int.., float..)`〉は本関数では検査できないため、
 /// 到達範囲を増やさない）。
 ///
@@ -902,6 +904,17 @@ fn launch_three_buffer_resident(
     //   収まり、3 本の長さはちょうど `numel`。起動は 1 スレッド 1 行・`grid = ceil(rows/256)`・共有メモリなしで、
     //   余剰スレッドは `r >= rows` で戻る。この呼び出し元の追加で到達カーネルが 1 本増える
     //   （`softmax_vjp_f32`。監査記録 §13・§21.3 (A)）。`unsafe` ブロック自体は増えない。
+    // - Embedding（`embedding`。イシュー #4506）: forward は `EmbeddingFwdPlan`（非公開フィールド・
+    //   `revalidate` 済みで `out_numel == m*D`・`weight_numel == V*D`・全寸法 `i32::MAX` 以下）から
+    //   `lens = [m, V*D, m*D]`・`ints = [m, V, D]` を作る。カーネルが読む `ids[i]`（`i < m`）・
+    //   `weight[t*D + d]`（`0 <= t < V` を復号で確かめた後。`d < D`、`long long`）と書く `out[idx]`
+    //   （`idx < m*D`）は、この 3 本の長さに収まる。backward は `EmbeddingBwdPlan`（同様）から
+    //   `lens = [m, m*D, V*D]`・`ints = [m, V, D, transposed, padding_idx]` を作り、読む `ids[i]`・
+    //   `g[i*D + d]` または `g[d*m + i]`（`i < m`・`d < D`）と書く `out[idx]`（`idx < V*D`。grad 範囲の部分
+    //   ビュー）は同様に収まる。起動は 1 スレッド 1 出力要素・`grid = ceil(要素数/256)`・共有メモリなしで、
+    //   余剰スレッドは `idx >= 要素数` で戻る。`ints` の値と `lens` の整合は plan が同じ値から作ることで
+    //   担保する（本関数は検査しない）。この呼び出し元の追加で到達カーネルが 2 本増える
+    //   （`embedding_fwd_f32`・`embedding_bwd_f32`。承認記録 §19）。`unsafe` ブロック自体は増えない。
     // カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
     // `kernels_cross_entropy.rs` 参照）で OOB を防ぐ。前提（本関数では検査できない）: `func` の
     // シグネチャは `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` は

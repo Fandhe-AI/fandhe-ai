@@ -454,6 +454,7 @@ mod kernels_paged_kv;
 mod kernels_softmax_vjp;
 // 分解系 3 カーネル（cholesky・QR・eigh。イシュー #2675・docs/backend-gpu-linalg-decision.md）
 mod kernels_cross_entropy;
+mod kernels_embedding;
 mod kernels_linalg_factor;
 mod kernels_log_softmax_backward;
 mod kernels_mma;

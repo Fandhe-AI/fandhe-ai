@@ -159,6 +159,7 @@ const _: fn() = || {
     assert_send_sync::<crate::mse::CudaMse>();
     assert_send_sync::<crate::elementwise::cross_entropy::CudaCrossEntropy>();
     assert_send_sync::<crate::elementwise::softmax_vjp::CudaSoftmaxVjp>();
+    assert_send_sync::<crate::elementwise::embedding::CudaEmbedding>();
     assert_send_sync::<crate::linalg::CudaLinalg>();
     assert_send_sync::<crate::gemm_mma_tf32x3::CudaMmaTf32x3Gemm>();
     // イシュー #1700: `cached_scalar_unary_kernel`／`cached_scalar_binary_kernel`
@@ -475,6 +476,21 @@ pub(crate) fn cached_cross_entropy(
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     get_or_build(cache, ContextKey::from_device(device), || {
         crate::elementwise::cross_entropy::CudaCrossEntropy::new(device)
+    })
+}
+
+/// `device` の `CudaContext` に対応する [`crate::elementwise::embedding::CudaEmbedding`]（常駐チェーンの
+/// Embedding 2 カーネル）をプロセス内キャッシュから取得する（イシュー #4506。`cached_cross_entropy` と同型で、
+/// 初回利用時に遅延構築する）。`ops::CudaBackendOps::embedding_*_device*_tracked` の唯一の呼び出し先。
+pub(crate) fn cached_embedding(
+    device: &CudaDevice,
+) -> Result<Arc<crate::elementwise::embedding::CudaEmbedding>, CudaError> {
+    static CACHE: OnceLock<
+        SingleFlightCache<ContextKey, crate::elementwise::embedding::CudaEmbedding>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    get_or_build(cache, ContextKey::from_device(device), || {
+        crate::elementwise::embedding::CudaEmbedding::new(device)
     })
 }
 
