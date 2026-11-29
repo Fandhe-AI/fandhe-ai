@@ -870,7 +870,8 @@ pub(super) mod metal {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_first_layer_norm_linear_mse_matches_host_fit() {
-        on_metal(c_first_layer_norm_linear_mse_matches_host_fit);
+        // `model_c` は Linear の後に Tanh を置く。Metal の `fit_on` は `resident_activations` を閉じたままで
+        // E1 が Tanh を訓練前に拒否するため、Metal では LayerNorm だけの rank 3 構成だけを見る。
         on_metal(c_rank3_first_layer_norm_sequence_mse_matches_host_fit);
     }
 

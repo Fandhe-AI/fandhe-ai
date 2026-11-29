@@ -498,10 +498,14 @@ pub(in crate::compat) struct DeviceFitCaps {
     pub(in crate::compat) layer_norm_max_hidden: Option<usize>,
 }
 
-/// Metal の LayerNorm の `hidden` 上限（`LN_DEVICE_MAX_HIDDEN_EXACT_F32 = 1 << 24` の写し。
-/// backend-metal の内部定数は参照しないため、出典を `layer_norm_device_model.rs` として境界値を
-/// テストで固定する）。
-#[cfg(any(target_os = "macos", test))]
+/// Metal の LayerNorm の `hidden` 上限。macOS では backend-metal の
+/// `LN_DEVICE_MAX_HIDDEN_EXACT_F32` への別名で、値を二重に持たない（閾値の分散定義の禁止）。
+/// `backend-metal` は macOS 限定依存のため、非 macOS のテストビルド（能力表を Linux CI で検査する用）
+/// だけは同値のテスト専用フォールバックを置く。
+#[cfg(target_os = "macos")]
+pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize =
+    fandhe_ai_backend_metal::layer_norm_device_model::LN_DEVICE_MAX_HIDDEN_EXACT_F32;
+#[cfg(all(test, not(target_os = "macos")))]
 pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize = 1 << 24;
 
 /// Metal の能力表（#4521）。`Device::Metal` は macOS でしか存在しないため、表を Linux CI でも
