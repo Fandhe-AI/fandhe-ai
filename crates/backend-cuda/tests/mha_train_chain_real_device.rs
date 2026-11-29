@@ -220,7 +220,14 @@ struct StepData {
     l: usize,
 }
 
-fn make_steps(built: &Built, e: usize, steps: &[(usize, usize)], data_seed: u64) -> Vec<StepData> {
+/// `data_seed` は入力（ids / x）の種、`y_seed` は目標 y の種。通常は同値で、感度確認だけ y を固定して ids を替える。
+fn make_steps(
+    built: &Built,
+    e: usize,
+    steps: &[(usize, usize)],
+    data_seed: u64,
+    y_seed: u64,
+) -> Vec<StepData> {
     steps
         .iter()
         .enumerate()
@@ -240,7 +247,7 @@ fn make_steps(built: &Built, e: usize, steps: &[(usize, usize)], data_seed: u64)
             StepData {
                 ids,
                 x,
-                y: tensor(sd + 500, &y_shape),
+                y: tensor(y_seed + 1000 * i as u64 + 500, &y_shape),
                 b,
                 l,
             }
@@ -334,6 +341,18 @@ fn compare(
     sgd: &SgdConfig,
     data_seed: u64,
 ) -> Vec<f32> {
+    compare_with_y_seed(ctx, (e, layers), steps, sgd, data_seed, data_seed)
+}
+
+/// `compare` の本体。目標 y の種を入力の種と別に指定できる。
+fn compare_with_y_seed(
+    ctx: &str,
+    (e, layers): (usize, &[S]),
+    steps: &[(usize, usize)],
+    sgd: &SgdConfig,
+    data_seed: u64,
+    y_seed: u64,
+) -> Vec<f32> {
     let _guard = serialize();
     let l0 = steps[0].1;
     if layers.iter().any(|s| matches!(s, S::Flat)) {
@@ -343,7 +362,7 @@ fn compare(
         );
     }
     let built = build(e, l0, layers, 100);
-    let step_data = make_steps(&built, e, steps, data_seed);
+    let step_data = make_steps(&built, e, steps, data_seed, y_seed);
     let want = tape_run(&built, &step_data, sgd);
     assert!(
         want.losses.iter().all(|v| v.is_finite()),
@@ -601,7 +620,7 @@ fn trailing_relu_linear_matches_tape() {
     );
 }
 
-/// 感度確認: 入力 ids を替えると loss が変わる（入力に依存しない定数を比べていない）。
+/// 感度確認: 目標 y とパラメータを固定して入力 ids だけを替えると loss が変わる（入力に依存しない定数を比べていない）。
 #[test]
 #[ignore = "CUDA 実機必須（GB10 の正式記録は #4509）"]
 fn the_comparison_is_sensitive_to_the_input_ids() {
@@ -611,8 +630,8 @@ fn the_comparison_is_sensitive_to_the_input_ids() {
         S::Flat,
         S::Lin(4, Activation::None, true),
     ];
-    let a = compare("sens-a", (E, &layers), &[(2, 3)], &plain_sgd(), 11);
-    let b = compare("sens-b", (E, &layers), &[(2, 3)], &plain_sgd(), 12);
+    let a = compare_with_y_seed("sens-a", (E, &layers), &[(2, 3)], &plain_sgd(), 11, 11);
+    let b = compare_with_y_seed("sens-b", (E, &layers), &[(2, 3)], &plain_sgd(), 12, 11);
     assert_ne!(a[0].to_bits(), b[0].to_bits());
 }
 /// (h) MHA だけの列（bias あり・なし × head 数 1・2・4）。step ごとに `(B, L)` を替える。momentum・nesterov・
