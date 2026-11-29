@@ -55,6 +55,14 @@ pub(in crate::compat) enum FitOnNode {
         start_dim: usize,
         end_dim: usize,
     },
+    /// 系列軸の平均 `Mean(dim, keepdim)`（#4499。MHA を含む列で `dim = 1`・`keepdim = false` だけを 1 回受ける。
+    /// パラメータなし。`width` は直前ノードの出力幅（Mean は幅を変えない。最終層になったときの出力幅に使う）。
+    Mean {
+        layer_index: usize,
+        dim: usize,
+        keepdim: bool,
+        width: usize,
+    },
     /// TransformerEncoderLayer 1 層（#4498。post-norm・FFN は ReLU・dropout なし）。計画ではまとまりで持ち、
     /// 7 ノード列（MHA → Residual → LayerNorm → Linear(Relu) → Linear → Residual → LayerNorm）への展開は
     /// チェーン入力を組む `fit_on_loop::chain_nodes` の中だけで行う。E1 の理由文とデバイスフラグ
@@ -99,6 +107,7 @@ impl FitOnNode {
             | FitOnNode::Linear { layer_index, .. }
             | FitOnNode::Mha { layer_index, .. }
             | FitOnNode::Flatten { layer_index, .. }
+            | FitOnNode::Mean { layer_index, .. }
             | FitOnNode::TransformerEncoder { layer_index, .. } => layer_index,
         }
     }
@@ -111,6 +120,7 @@ impl FitOnNode {
             FitOnNode::Linear { out_features, .. } => out_features,
             FitOnNode::Mha { embed_dim, .. } => embed_dim,
             FitOnNode::TransformerEncoder { d_model, .. } => d_model,
+            FitOnNode::Mean { width, .. } => width,
             // 幅を持たない（`L*d` は入力の系列長に依存し静的に決まらない）。末尾の Flatten は
             // `validate_nodes` が先に拒否するので、誤って使われても幅 0 で fail-closed になる。
             FitOnNode::Flatten { .. } => 0,
@@ -124,6 +134,7 @@ impl FitOnNode {
             FitOnNode::Linear { .. } => "Linear",
             FitOnNode::Mha { .. } => "MultiheadAttention",
             FitOnNode::Flatten { .. } => "Flatten",
+            FitOnNode::Mean { .. } => "Mean",
             FitOnNode::TransformerEncoder { .. } => "TransformerEncoder",
         }
     }
@@ -158,6 +169,7 @@ pub(in crate::compat) fn validate_nodes(
     };
     let has_mha = has_mha_chain_node(nodes);
     validate_flatten(nodes, has_mha, ctx)?;
+    validate_mean(nodes, has_mha, ctx)?;
     // 位置の規則は活性化の規則より先に判定する（原因として分かりやすい理由を先に返す）。
     if let Some((_, n)) = nodes
         .iter()
@@ -274,8 +286,8 @@ pub(in crate::compat) fn validate_nodes(
                     )));
                 }
             }
-            // 位置・次元の規則は `validate_flatten` が先に判定済み。
-            FitOnNode::Flatten { .. } => {}
+            // 位置・次元の規則は `validate_flatten`・`validate_mean` が先に判定済み。
+            FitOnNode::Flatten { .. } | FitOnNode::Mean { .. } => {}
         }
     }
     if last.out_width() == 0 {
@@ -333,6 +345,60 @@ fn validate_flatten(nodes: &[FitOnNode], has_mha: bool, ctx: &str) -> Result<(),
             FitOnNode::TransformerEncoder { layer_index, .. } if seen_flatten => {
                 return Err(unsupported(format!(
                     "{ctx}: 層 {layer_index}（TransformerEncoder）は Flatten の後に置けない"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Mean の構造検証（チェーン `mha_train::plan_mha_train_chain` の Mean 規則の写し。#4499）。
+/// MHA を含む列でだけ置け、`dim = 1`・`keepdim = false` を先頭以外で 1 回だけ、Flatten とは同居させず、
+/// 後ろに MultiheadAttention・TransformerEncoder を置けない（直後は Linear・LayerNorm か列末尾）。
+fn validate_mean(nodes: &[FitOnNode], has_mha: bool, ctx: &str) -> Result<(), BackendError> {
+    let mut seen_mean = false;
+    let has_flatten = nodes.iter().any(|n| matches!(n, FitOnNode::Flatten { .. }));
+    for (i, node) in nodes.iter().enumerate() {
+        match *node {
+            FitOnNode::Mean {
+                layer_index,
+                dim,
+                keepdim,
+                ..
+            } => {
+                if !has_mha {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Mean）は MultiheadAttention・TransformerEncoder を含む列でだけ\
+                         置ける（常駐学習チェーンの系列平均は MHA 系列の後ろだけ対応）"
+                    )));
+                }
+                if (dim, keepdim) != (1, false) {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Mean）は dim = 1・keepdim = false だけが対応\
+                         （[B, L, D] → [B, D]。実際は ({dim}, {keepdim})）"
+                    )));
+                }
+                if i == 0 || seen_mean {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Mean）は先頭以外で 1 回だけ置ける（系列ノードの後）"
+                    )));
+                }
+                if has_flatten {
+                    return Err(unsupported(format!(
+                        "{ctx}: 層 {layer_index}（Mean）は Flatten と同じ列に置けない"
+                    )));
+                }
+                seen_mean = true;
+            }
+            FitOnNode::Mha { layer_index, .. } if seen_mean => {
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {layer_index}（MultiheadAttention）は Mean の後に置けない"
+                )));
+            }
+            FitOnNode::TransformerEncoder { layer_index, .. } if seen_mean => {
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {layer_index}（TransformerEncoder）は Mean の後に置けない"
                 )));
             }
             _ => {}
