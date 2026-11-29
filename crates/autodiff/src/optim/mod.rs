@@ -49,13 +49,13 @@ pub mod resident_param_groups {
 ///   （イシュー #4368。同 §9 段階 1）
 /// - ノード列版（LayerNorm を含む列）の学習入口 `train_step_device_chain_nodes_with_loss` とノード型
 ///   `ResidentChainNode`（イシュー #4387。SGD 固定・CPU 部品のみ。決定記録 `docs/compat-gpu-fit-entry-decision.md`
-///   §17 の #4387。`fit_on` の LayerNorm 拒否〈E1〉は解除していない）
+///   §17 の #4387。`fit_on` の LayerNorm 拒否〈E1〉は CUDA で #4510 に解除済み）
 /// - MultiheadAttention ノード `ResidentChainNode::MultiheadAttention`（イシュー #4390。MHA だけの列・MSE・
 ///   SGD・CPU 部品が基準。backward は `BackendOps::multihead_attention_backward_device_tracked`。CUDA の部品は #4579・
-///   ノード列での実機 parity は #4580〈内部 API だけで届く。Residual は CUDA 未実装〉。`fit_on` の MHA 拒否〈E1〉は
-///   CPU 以外で解除していない〈#4510〉）
+///   ノード列での実機 parity は #4580〈内部 API だけで届く。Residual は CUDA 未実装〉。`fit_on` の MHA 拒否〈E1〉は CUDA で
+///   #4510 に解除済み〈Residual・Mean・Adam は閉じたまま。Metal・ROCm は拒否のまま〉）
 /// - 先頭 Embedding ノードと検証済み ids のアップロード `upload_embedding_ids`（イシュー #4388。同 §17 の
-///   #4388。SGD 固定・CPU 部品のみ。`fit_on` の Embedding 拒否〈E1〉は解除していない）
+///   #4388。SGD 固定。`fit_on` の Embedding 拒否〈E1〉は CUDA で #4510 に解除済み）
 /// - ノード型 `ResidentChainNode::Conv2d`（イシュー #4381。Conv2d だけの列・MSE・SGD 固定・CPU 部品のみ。同 §17 の
 ///   #4381。`fit_on` の Conv2d 拒否〈E1〉は CPU について #4494 で解除済み・GPU は未解除。#4380 の検証入口 `ResidentChainLayer` は検証専用のまま）
 /// - ノード型 `ResidentChainNode::Residual`（イシュー #4496。post-norm の skip 接続。直後は LayerNorm か列末尾・

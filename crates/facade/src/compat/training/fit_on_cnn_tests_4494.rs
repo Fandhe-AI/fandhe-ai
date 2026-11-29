@@ -16,7 +16,6 @@
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4385 と同じ理由）。
 
-use super::fit_on_callbacks_tests_4377::sd_bits;
 use super::fit_on_loop::{
     FitOnHooks, HOOKS_OVERRIDE, TRAIN_BATCH_LOG, TRAIN_STEP_GRAD_LOG, TRAIN_STEP_LOSS_LOG,
     VAL_BATCH_LOG, ValBatchRecord,
@@ -31,7 +30,29 @@ use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 use std::cell::Cell;
 use std::rc::Rc;
 
-const SEED: u64 = 20261127;
+thread_local! {
+    /// このテストスレッドが `fit_on` と Tape 参照で使うデバイス（既定 CPU。`mod cuda` が #4510 で CUDA へ切り替える。
+    /// テストごとに別スレッドで動くため、切り替えは他のテストへ漏れない）。
+    static TEST_DEVICE: Cell<Device> = const { Cell::new(Device::Cpu) };
+}
+
+fn test_device() -> Device {
+    TEST_DEVICE.with(Cell::get)
+}
+
+thread_local! {
+    /// true のとき `same_bits` を BitOrComposite（bit 一致、または REQ-2 統一複合判定）に切り替える（#4510。
+    /// CUDA の CrossEntropy 構成だけ。bit 一致を既定とし、実測で外れた構成に限って使う。定数・判定式は不変）。
+    pub(super) static COMPOSITE: Cell<bool> = const { Cell::new(false) };
+    /// BitOrComposite で比べた要素数・bit 不一致の要素数・最大絶対差（記録用。§17 へ転記する）。
+    pub(super) static CMP_STATS: Cell<(usize, usize, f64)> = const { Cell::new((0, 0, 0.0)) };
+}
+
+pub(super) fn composite_mode() -> bool {
+    COMPOSITE.with(Cell::get)
+}
+
+pub(super) const SEED: u64 = 20261127;
 const N_TRAIN: usize = 10;
 const N_VAL: usize = 5;
 const BATCH: usize = 4;
@@ -72,7 +93,7 @@ fn sgd(lr: f32) -> Optimizer {
     Optimizer::Sgd(SgdConfig::new(lr))
 }
 
-fn bits_of(t: &Tensor<f32>) -> Vec<u32> {
+pub(super) fn bits_of(t: &Tensor<f32>) -> Vec<u32> {
     t.contiguous()
         .as_slice()
         .expect("slice")
@@ -81,18 +102,51 @@ fn bits_of(t: &Tensor<f32>) -> Vec<u32> {
         .collect()
 }
 
-fn flat(ts: &[Tensor<f32>]) -> Vec<f32> {
+pub(super) fn flat(ts: &[Tensor<f32>]) -> Vec<f32> {
     ts.iter()
         .flat_map(|t| t.contiguous().as_slice().expect("slice").to_vec())
         .collect()
 }
 
 /// bit 一致（NaN 同士はクラス一致）。
-fn same_bits(a: &[f32], b: &[f32]) -> bool {
+pub(super) fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let composite = composite_mode();
+    let mut ok = true;
+    let (mut total, mut mismatch, mut max_abs) = CMP_STATS.with(Cell::get);
+    for (x, y) in a.iter().zip(b) {
+        total += 1;
+        if x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()) {
+            continue;
+        }
+        mismatch += 1;
+        max_abs = max_abs.max((f64::from(*x) - f64::from(*y)).abs());
+        if !(composite && composite_close_f32(*x, *y)) {
+            ok = false;
+        }
+    }
+    CMP_STATS.with(|c| c.set((total, mismatch, max_abs)));
+    ok
+}
+
+/// テンソル同士の `same_bits`（predict・検証 logits 用）。
+pub(super) fn tensors_same(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
+    same_bits(
+        a.contiguous().as_slice().expect("slice"),
+        b.contiguous().as_slice().expect("slice"),
+    )
+}
+
+/// `state_dict` 同士の `same_bits`（`ModelCheckpoint` の保存物用）。
+fn state_dicts_same(
+    a: &std::collections::HashMap<String, Tensor<f32>>,
+    b: &std::collections::HashMap<String, Tensor<f32>>,
+) -> bool {
     a.len() == b.len()
         && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+            .all(|(k, t)| b.get(k).is_some_and(|u| tensors_same(t, u)))
 }
 
 fn finite_count(a: &[f32]) -> usize {
@@ -100,7 +154,9 @@ fn finite_count(a: &[f32]) -> usize {
 }
 
 /// 参照経路の目標の型ごとの損失（`fit` と同じ意味。CE は mean・クラス軸 1）。
-trait RefTarget: FitTarget + Fixture + Sized + fandhe_ai_tensor_core::Element {
+pub(super) trait RefTarget:
+    FitTarget + Fixture + Sized + fandhe_ai_tensor_core::Element
+{
     const CE: bool;
     fn loss<'t>(tape: &'t crate::Tape, pred: &crate::Var<'t>, y: &Tensor<Self>) -> crate::Var<'t>;
 }
@@ -120,11 +176,11 @@ impl RefTarget for i32 {
     }
 }
 
-fn out_dim<T: RefTarget>() -> usize {
+pub(super) fn out_dim<T: RefTarget>() -> usize {
     if T::CE { 3 } else { 2 }
 }
 
-fn loss_kind<T: RefTarget>() -> Loss {
+pub(super) fn loss_kind<T: RefTarget>() -> Loss {
     if T::CE { Loss::CrossEntropy } else { Loss::Mse }
 }
 
@@ -167,7 +223,8 @@ fn fit_on_run<T: RefTarget>(
     }
     cbs.extend(extra);
     let cfg = FitConfig::new(s.epochs, BATCH).shuffle(s.shuffle);
-    let hist = model.fit_on_with_callbacks(Device::Cpu, s.x, s.y, cfg, s.val, &mut cbs, metrics)?;
+    let hist =
+        model.fit_on_with_callbacks(test_device(), s.x, s.y, cfg, s.val, &mut cbs, metrics)?;
     Ok(DevRun {
         hist,
         model,
@@ -208,7 +265,7 @@ fn ref_forward<'t>(tape: &'t crate::Tape, v: &[crate::Var<'t>], x: &Tensor<f32>)
 fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
     crate::manual_seed(SEED);
     let model = cnn(out_dim::<T>());
-    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let tape = crate::tape_for(test_device()).unwrap();
     let params = model.trainable_parameters();
     let mut store = DeviceParamStore::new(&tape.0, &params).unwrap();
     let ds = (
@@ -240,7 +297,7 @@ fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
             let (xb, yb) = b.unwrap();
             out.batches.push(bits_of(&xb));
             let n = xb.shape()[0];
-            let t = crate::tape_for(Device::Cpu).unwrap();
+            let t = crate::tape_for(test_device()).unwrap();
             let vars = store.register_resident_leaves(&t.0).unwrap();
             let pred = ref_forward(&t, &vars, &xb);
             let loss = T::loss(&t, &pred, &yb);
@@ -269,7 +326,7 @@ fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
                 let (xb, yb) = b.unwrap();
                 let n = xb.shape()[0];
                 let mut vs = vstore_src_clone(&vstore_src, &tape);
-                let t = crate::tape_for(Device::Cpu).unwrap();
+                let t = crate::tape_for(test_device()).unwrap();
                 let vars = vs.register_resident_leaves(&t.0).unwrap();
                 let pred = ref_forward(&t, &vars, &xb);
                 let loss = T::loss(&t, &pred, &yb);
@@ -286,13 +343,13 @@ fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
 
 /// 検証用 store の作り直し（`register_resident_leaves` は store を pending 状態にするため、バッチごとに
 /// 同じ重みで新しく作る）。
-fn vstore_src_clone(src: &DeviceParamStore, tape: &crate::Tape) -> DeviceParamStore {
+pub(super) fn vstore_src_clone(src: &DeviceParamStore, tape: &crate::Tape) -> DeviceParamStore {
     let host = tape.sync_device_param_store_to_host(src).unwrap();
     let refs: Vec<&Tensor<f32>> = host.iter().collect();
     DeviceParamStore::new(&tape.0, &refs).unwrap()
 }
 
-fn argmax_rows(logits: &Tensor<f32>) -> Vec<i32> {
+pub(super) fn argmax_rows(logits: &Tensor<f32>) -> Vec<i32> {
     let (n, c) = (logits.shape()[0], logits.shape()[1]);
     let v = logits.contiguous();
     let s = v.as_slice().unwrap();
@@ -312,6 +369,7 @@ fn argmax_rows(logits: &Tensor<f32>) -> Vec<i32> {
 /// 1 構成を fit_on と Tape 参照で走らせ、量ごとに比較する。bit 不一致は失敗にする（黙って緩めない）。
 fn compare_with_tape<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Metrics]) {
     let _g = rng_lock();
+    CMP_STATS.with(|c| c.set((0, 0, 0.0)));
     let dev = fit_on_run::<T>(s, vec![], metrics).expect("fit_on");
     let r = ref_run::<T>(s);
     let tag = |q: &str| format!("{label} / {q}");
@@ -351,11 +409,17 @@ fn compare_with_tape<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Met
         "{}",
         tag("最終パラメータ")
     );
+    let (total, mismatch, max_abs) = CMP_STATS.with(Cell::get);
     println!(
-        "FIT_ON_PARITY_CNN case={label} step_loss={} grads={} epochs={} verdict=bit-exact",
+        "FIT_ON_PARITY_CNN case={label} step_loss={} grads={} epochs={} elems={total} bit_mismatch={mismatch} max_abs_diff={max_abs:e} verdict={}",
         dev.step_loss.len(),
         dev.step_grad.len(),
-        dev.hist.loss.len()
+        dev.hist.loss.len(),
+        if composite_mode() {
+            "bit-or-composite"
+        } else {
+            "bit-exact"
+        }
     );
 
     // predict（学習後のホストモデル）。参照は同じ重みを持つ別モデルの predict。
@@ -364,7 +428,7 @@ fn compare_with_tape<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Met
     let xv = images(N_VAL, 2.5);
     let pa = dev.model.predict(&xv).unwrap();
     let pb = refm.predict(&xv).unwrap();
-    assert_eq!(bits_of(&pa), bits_of(&pb), "{}", tag("predict"));
+    assert!(tensors_same(&pa, &pb), "{}", tag("predict"));
 
     if s.val.is_some() {
         assert!(
@@ -379,9 +443,8 @@ fn compare_with_tape<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Met
             tag("検証バッチ件数")
         );
         for (i, (rec, lg)) in dev.val_log.iter().zip(&r.val_logits).enumerate() {
-            assert_eq!(
-                bits_of(&rec.logits),
-                bits_of(lg),
+            assert!(
+                tensors_same(&rec.logits, lg),
                 "{} batch {i}",
                 tag("val logits")
             );
@@ -447,6 +510,11 @@ fn cnn_ce_matches_tape_reference_bit_exact_with_step_lr() {
 
 #[test]
 fn cnn_validation_and_accuracy_match_tape_reference_bit_exact() {
+    cnn_validation_ce_matches_tape_reference();
+    cnn_validation_mse_matches_tape_reference();
+}
+
+fn cnn_validation_ce_matches_tape_reference() {
     let x = images(N_TRAIN, 0.0);
     let xv = images(N_VAL, 2.5);
     let y = labels(N_TRAIN, 3);
@@ -460,6 +528,11 @@ fn cnn_validation_and_accuracy_match_tape_reference_bit_exact() {
         epochs: 3,
     };
     compare_with_tape::<i32>("ce validation accuracy", &s, &[Metrics::Accuracy]);
+}
+
+fn cnn_validation_mse_matches_tape_reference() {
+    let x = images(N_TRAIN, 0.0);
+    let xv = images(N_VAL, 2.5);
     let ym = mse_target(N_TRAIN, 2, 0.3);
     let yvm = mse_target(N_VAL, 2, 0.9);
     let sm = mse_setup(&x, &ym, Some((&xv, &yvm)), false, false);
@@ -527,9 +600,8 @@ fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
     let saved = crate::interop::safetensors::load_safetensors_f32(&path).expect("保存物の読み戻し");
     let mut refm = cnn(3);
     refm.apply_parameters(r.epoch_params[best].clone()).unwrap();
-    assert_eq!(
-        sd_bits(&saved),
-        sd_bits(&refm.state_dict()),
+    assert!(
+        state_dicts_same(&saved, &refm.state_dict()),
         "保存重みが参照の最良 epoch と一致しない"
     );
 }
@@ -576,7 +648,7 @@ fn fit_vs_fit_on<T: RefTarget>(label: &str, epochs: usize, gate: bool) {
     }
 }
 
-trait Fixture: Sized + fandhe_ai_tensor_core::Element {
+pub(super) trait Fixture: Sized + fandhe_ai_tensor_core::Element {
     fn fixture(n: usize, nv: usize) -> (Tensor<Self>, Tensor<Self>);
 }
 impl Fixture for f32 {
@@ -850,10 +922,11 @@ fn adam_family_cnn_trains_and_zero_width_is_rejected() {
 }
 
 #[test]
-fn device_layer_flags_gate_cnn_to_cpu_only() {
+fn device_layer_flags_open_cnn_for_cpu_and_cuda() {
     use crate::compat::sequential::fit_on_precheck::device_fit_caps;
     assert!(device_fit_caps(Device::Cpu).cnn_layers);
-    assert!(!device_fit_caps(Device::Cuda(0)).cnn_layers);
+    // CUDA は #4510 で解除（実機の結合テストは `mod cuda`）。
+    assert!(device_fit_caps(Device::Cuda(0)).cnn_layers);
     #[cfg(target_os = "macos")]
     assert!(!device_fit_caps(Device::Metal).cnn_layers);
     // 未登録のデバイスは fail-closed。
@@ -861,13 +934,12 @@ fn device_layer_flags_gate_cnn_to_cpu_only() {
     let m = cnn(2);
     let plan = m.fit_on_layer_plan("Sequential::fit_on").unwrap();
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
-    for d in [Device::Cuda(0), Device::Rocm(0)] {
-        let msg = match plan.check_device_layers(d, "ctx") {
-            Err(BackendError::Unsupported(m)) => m,
-            other => panic!("Unsupported を期待: {other:?}"),
-        };
-        assert!(msg.contains("Conv2d"), "{msg}");
-    }
+    assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_ok());
+    let msg = match plan.check_device_layers(Device::Rocm(0), "ctx") {
+        Err(BackendError::Unsupported(m)) => m,
+        other => panic!("Unsupported を期待: {other:?}"),
+    };
+    assert!(msg.contains("Conv2d"), "{msg}");
     // Dense の計画は層フラグの影響を受けない。
     let dense = Sequential::new().add_linear(2, 2, 1).unwrap();
     let dp = dense.fit_on_layer_plan("Sequential::fit_on").unwrap();
@@ -1055,4 +1127,102 @@ fn p5_entries_still_reject_cnn() {
         m.init_device_param_store(&tape),
         Err(BackendError::Unsupported(_))
     ));
+}
+
+// ---------------------------------------------------------------- CUDA 実機（#4510）
+
+/// CUDA 実機（#4510。親 #4487）。CPU の本体テストと同じ構成・同じ参照経路を `Device::Cuda(0)` で回す
+/// （同一デバイスの独立した Tape 参照との比較は bit 一致を既定とし、CPU `fit` との比較は REQ-2 統一複合判定。
+/// 外れた構成は黙って緩めず、実測を `docs/compat-gpu-fit-entry-decision.md` §17 へ記録する）。
+#[cfg(test)]
+mod cuda {
+    use super::*;
+
+    fn on_cuda() {
+        assert!(
+            std::env::var_os("FANDHE_AI_CUDA_GRAPH_TRAIN").is_none(),
+            "FANDHE_AI_CUDA_GRAPH_TRAIN が設定されている。既定の設定でのみ parity を測る"
+        );
+        assert_eq!(
+            crate::cuda_gemm_precision(),
+            crate::CudaGemmPrecision::Fp32Strict,
+            "CUDA GEMM 精度が既定（Fp32Strict）ではない。既定の設定でのみ parity を測る"
+        );
+        TEST_DEVICE.with(|d| d.set(Device::Cuda(0)));
+    }
+
+    /// CrossEntropy を含む構成は CUDA の `expf` とホストの差で bit 一致しない（#4364・#4509）ため、実測のうえで
+    /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で判定する。定数・判定式は変えない。
+    fn on_cuda_ce() {
+        on_cuda();
+        COMPOSITE.with(|c| c.set(true));
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn cnn_mse_matches_same_device_tape_reference() {
+        on_cuda();
+        cnn_mse_matches_tape_reference_bit_exact();
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn cnn_ce_matches_same_device_tape_reference_with_step_lr() {
+        on_cuda_ce();
+        cnn_ce_matches_tape_reference_bit_exact_with_step_lr();
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn cnn_validation_and_accuracy_match_same_device_tape_reference() {
+        // CE（accuracy 付き）は BitOrComposite、MSE は bit 一致のまま。
+        on_cuda_ce();
+        cnn_validation_ce_matches_tape_reference();
+        COMPOSITE.with(|c| c.set(false));
+        cnn_validation_mse_matches_tape_reference();
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn early_stopping_restore_and_checkpoint_match_same_device_reference() {
+        on_cuda_ce();
+        early_stopping_restore_and_checkpoint_match_reference_epochs();
+    }
+
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn cnn_fit_on_matches_cpu_fit_short_run_on_cuda() {
+        on_cuda();
+        cnn_fit_on_matches_cpu_fit_short_run();
+    }
+
+    /// 長い学習は合否に使わず観測だけ（承認記録 決定 4）。
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn cnn_fit_on_long_run_is_observed_only_on_cuda() {
+        on_cuda();
+        cnn_fit_on_long_run_is_observed_only();
+    }
+
+    /// CUDA の CNN 経路の Adam・AdamW は E1 が store 生成前に拒否する（実機 Device で `resolve_ops` を通したうえで、
+    /// SGD だけ対応と示す）。A2 の承認後に開く。
+    #[test]
+    #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
+    fn adam_family_cnn_is_rejected_on_cuda_before_any_update() {
+        on_cuda();
+        let x = images(N_TRAIN, 0.0);
+        let y = mse_target(N_TRAIN, 2, 0.3);
+        for opt in [
+            Optimizer::Adam(AdamConfig::default()),
+            Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+        ] {
+            let mut m = compiled(cnn(2), opt, Loss::Mse);
+            let before = bits_of(m.trainable_parameters()[0]);
+            let e = m
+                .fit_on(Device::Cuda(0), &x, &y, FitConfig::new(1, BATCH))
+                .expect_err("CUDA の CNN の Adam は拒否");
+            assert!(unsupported_msg(&e).contains("SGD"), "{e:?}");
+            assert_eq!(bits_of(m.trainable_parameters()[0]), before);
+        }
+    }
 }
