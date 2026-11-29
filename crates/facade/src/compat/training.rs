@@ -81,7 +81,7 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
-use super::sequential::fit_on_nodes::FitOnNode;
+use super::sequential::fit_on_nodes;
 use super::sequential::fit_on_precheck::{
     FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops,
 };
@@ -654,6 +654,10 @@ mod fit_on_mha_mix_tests_4536;
 // イシュー #4494: CNN 層（Conv2d・MaxPool2d・Flatten）の E1 を CPU で解除した `fit_on` のテスト。
 #[cfg(test)]
 mod fit_on_cnn_tests_4494;
+
+// イシュー #4498: TransformerEncoderLayer（Mean を含まない構成）の E1 を CPU で解除した `fit_on` のテスト。
+#[cfg(test)]
+mod fit_on_transformer_encoder_tests_4498;
 
 #[cfg(test)]
 mod fit_config_default_tests {
@@ -3717,7 +3721,7 @@ impl Sequential {
                 if plan
                     .nodes
                     .as_ref()
-                    .is_some_and(|ns| ns.iter().any(|n| matches!(n, FitOnNode::Mha { .. })))
+                    .is_some_and(|ns| fit_on_nodes::has_mha_chain_node(ns))
                 {
                     return Err(unsup(format!(
                         "{ctx}: MultiheadAttention を含むモデルの GPU の学習ループは SGD（momentum = 0）\

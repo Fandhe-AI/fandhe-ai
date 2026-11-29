@@ -147,8 +147,8 @@ fn rejects_every_layer_outside_stage1() {
         ("GroupNorm", base().add_group_norm(2, 1e-5).unwrap()),
         ("InstanceNorm", base().add_instance_norm(1e-5).unwrap()),
         (
-            "TransformerEncoder",
-            base().add_transformer_encoder(4, 2, 8, 1).unwrap(),
+            "TransformerDecoderLayer",
+            base().add_transformer_decoder_layer(4, 2, 8, 1).unwrap(),
         ),
         ("Conv1d", base().add_conv1d(1, 1, 1, 1, 0, 1, 1, 1).unwrap()),
         (
@@ -595,6 +595,52 @@ fn stage3_layers_follow_fit_on_node_rules() {
         assert!(plan.eval_chain_is_buildable(), "{name}");
         assert_eq!(plan.param_count(), m.trainable_parameters().len(), "{name}");
     }
+    // TransformerEncoder（#4498）: ノード経路で受理する。残差を eval チェーンが受けないため検証データ付きは
+    // 拒否し（`eval_chain_is_buildable` が偽）、パラメータ数は q・k・v・out・linear1・linear2・norm1・norm2 の
+    // 16 個。CPU は通し、CUDA は専用フラグで拒否する。
+    for (name, m) in [
+        (
+            "TEL",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap(),
+        ),
+        (
+            "LayerNorm→TEL",
+            Sequential::new()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap(),
+        ),
+        (
+            "Embedding→TEL→TEL",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 2)
+                .unwrap(),
+        ),
+    ] {
+        let plan = m
+            .fit_on_layer_plan(CTX)
+            .unwrap_or_else(|e| panic!("{name} は通るはず: {e:?}"));
+        assert!(plan.nodes.is_some(), "{name}");
+        assert!(!plan.eval_chain_is_buildable(), "{name}");
+        assert_eq!(plan.param_count(), m.trainable_parameters().len(), "{name}");
+        assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok(), "{name}");
+        match plan.check_device_layers(Device::Cuda(0), CTX) {
+            Err(BackendError::Unsupported(msg)) => {
+                // 先頭の LayerNorm・Embedding が先に拒否される構成は層名が TEL とは限らない。
+                if name == "TEL" {
+                    assert!(msg.contains("TransformerEncoder"), "{name}: {msg}");
+                }
+            }
+            other => panic!("{name}: CUDA は Unsupported を期待: {other:?}"),
+        }
+    }
     // Flatten(1, 2) を含む MHA 列（#4536）: ノード経路で受理し、eval チェーンが受けないため検証データ付きは
     // 拒否する（`eval_chain_is_buildable` が偽）。`param_count` は Flatten を 0 と数える。
     let flat_model = emb_mha_flatten_linear();
@@ -725,13 +771,14 @@ fn stage3_layers_follow_fit_on_node_rules() {
                 .add_layer_norm(4, 1e-5)
                 .unwrap(),
         ),
+        // Mean（#4499 の担当）は TransformerEncoder が通っても拒否する。
         (
-            "TransformerEncoder",
-            "TransformerEncoder",
-            base()
-                .add_layer_norm(4, 1e-5)
-                .unwrap()
+            "TransformerEncoder→Mean",
+            "Mean",
+            Sequential::new()
                 .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
                 .unwrap(),
         ),
     ];
@@ -748,18 +795,18 @@ fn stage3_layers_follow_fit_on_node_rules() {
 fn device_layer_flags_accept_cpu_only() {
     use super::fit_on_precheck::device_fit_caps;
     let cpu = device_fit_caps(Device::Cpu);
-    assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention);
+    assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention && cpu.transformer_encoder);
     for d in [Device::Cuda(0), Device::Rocm(0)] {
         let c = device_fit_caps(d);
         assert!(
-            !c.layer_norm && !c.embedding && !c.multihead_attention,
+            !c.layer_norm && !c.embedding && !c.multihead_attention && !c.transformer_encoder,
             "{d:?}"
         );
     }
     #[cfg(target_os = "macos")]
     {
         let c = device_fit_caps(Device::Metal);
-        assert!(!c.layer_norm && !c.embedding && !c.multihead_attention);
+        assert!(!c.layer_norm && !c.embedding && !c.multihead_attention && !c.transformer_encoder);
     }
     // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
     let cuda = device_fit_caps(Device::Cuda(0));

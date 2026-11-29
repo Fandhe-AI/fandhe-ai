@@ -125,6 +125,9 @@ pub(in crate::compat) enum ForwardCheck {
     LayerNorm { hidden: usize },
     /// MultiheadAttention（rank 3 `[B, L, E]` で最終軸が `E`）。
     Mha { embed_dim: usize },
+    /// TransformerEncoderLayer（#4498。rank 3 `[B, L, d_model]`。ホストの
+    /// `TransformerEncoderLayerVars::forward` と同じ variant・payload を返す。出力 shape は入力と同じ）。
+    TransformerEncoder { d_model: usize },
 }
 
 impl FitOnLayerPlan {
@@ -140,7 +143,14 @@ impl FitOnLayerPlan {
         if let Some(nodes) = &self.nodes {
             // Flatten を含むノード計画（MHA 列。#4536）は eval チェーンが受けない（`dense_seq_eval` は Flatten を
             // 拒否する）。検証データ付きの `fit_on` は E1 で拒否し、1 epoch 目の更新後に eval で落ちるのを防ぐ。
-            return !nodes.iter().any(|n| matches!(n, FitOnNode::Flatten { .. }));
+            // 残差を含む TransformerEncoder（#4498）も eval チェーン（`mha_eval`・`dense_seq_eval`）が残差を
+            // 受けないため同様に拒否する（eval への残差対応は別 issue）。
+            return !nodes.iter().any(|n| {
+                matches!(
+                    n,
+                    FitOnNode::Flatten { .. } | FitOnNode::TransformerEncoder { .. }
+                )
+            });
         }
         // CNN 経路の eval（`evaluate_device_chain_layers`）は学習チェーンと同じ範囲で、構造検査
         // （`fit_on_layer_plan`）を通った計画ならすべて組める。
@@ -241,6 +251,24 @@ impl FitOnLayerPlan {
                         ));
                     }
                 }
+                ForwardCheck::TransformerEncoder { d_model } => {
+                    if cur.len() != 3 {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::RankMismatch {
+                                expected: 3,
+                                actual: cur.len(),
+                            },
+                        ));
+                    }
+                    if cur[2] != *d_model {
+                        return Err(AutodiffError::Shape(
+                            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                                lhs: cur.clone(),
+                                rhs: vec![cur[0], cur[1], *d_model],
+                            },
+                        ));
+                    }
+                }
             }
         }
         Ok(cur)
@@ -309,6 +337,25 @@ impl FitOnLayerPlan {
                     // q・k・v・out の 4 射影それぞれが weight（+ bias）を持つ。
                     FitOnNode::Mha { has_bias, .. } => 4 * (1 + usize::from(has_bias)),
                     FitOnNode::Flatten { .. } => 0,
+                    // MHA 4 射影 + linear1 + linear2 + norm1 + norm2（#4498。`named_parameters` の順）。
+                    FitOnNode::TransformerEncoder {
+                        mha_bias,
+                        linear1_bias,
+                        linear2_bias,
+                        norm1_weight,
+                        norm1_bias,
+                        norm2_weight,
+                        norm2_bias,
+                        ..
+                    } => {
+                        4 * (1 + usize::from(mha_bias))
+                            + (1 + usize::from(linear1_bias))
+                            + (1 + usize::from(linear2_bias))
+                            + usize::from(norm1_weight)
+                            + usize::from(norm1_bias)
+                            + usize::from(norm2_weight)
+                            + usize::from(norm2_bias)
+                    }
                 })
                 .sum();
         }
@@ -370,10 +417,11 @@ enum Class {
     Flatten(usize, usize),
     /// p = 0 の Dropout 系（恒等写像として列から外す）。
     Identity,
-    /// LayerNorm・Embedding・MHA（ノード経路。イシュー #4495）。
+    /// LayerNorm・Embedding・MHA・TransformerEncoder（ノード経路。イシュー #4495・#4498）。
     LayerNorm,
     Embedding,
     Mha,
+    TransformerEncoder,
 }
 
 /// デバイス種別ごとの常駐学習チェーン向け静的能力（実装の有無だけ。初期化は伴わない）。
@@ -397,6 +445,11 @@ pub(in crate::compat) struct DeviceFitCaps {
     pub(in crate::compat) embedding: bool,
     /// 常駐チェーンの MultiheadAttention ノードを実装するか。
     pub(in crate::compat) multihead_attention: bool,
+    /// TransformerEncoderLayer（MHA → 残差 → LayerNorm → FFN → 残差 → LayerNorm の内部合成。#4498）を
+    /// 実装するか。残差部品（`ResidentChainNode::Residual`）は CPU だけ実装のため CPU だけ true。
+    /// `multihead_attention && layer_norm` から導出しない（CUDA・Metal の MHA・LayerNorm フラグが
+    /// #4510・#4521 で開いたとき、残差部品のない TEL まで黙って開かないため）。
+    pub(in crate::compat) transformer_encoder: bool,
     /// 常駐チェーンの CNN 部品（Conv2d・MaxPool2d の forward・backward。Flatten は metadata だけ）を
     /// 実装するか。CPU だけ true（#4494）。CUDA・Metal・ROCm は既定の `Unsupported` のまま E1 で拒否し、
     /// 解除は #4510・#4521（実機の結合テストを含む）が担当する。
@@ -411,6 +464,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: true,
             embedding: true,
             multihead_attention: true,
+            transformer_encoder: true,
             cnn_layers: true,
         },
         // CUDA は層フラグを #4510 で true にするまで false（E1 で拒否する。暗黙の CPU フォールバックはしない）。
@@ -420,6 +474,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            transformer_encoder: false,
             cnn_layers: false,
         },
         #[cfg(target_os = "macos")]
@@ -429,6 +484,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            transformer_encoder: false,
             cnn_layers: false,
         },
         // 未実装の ROCm と、将来増えるデバイス（`Device` は `non_exhaustive`）は fail-closed で
@@ -439,6 +495,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
+            transformer_encoder: false,
             cnn_layers: false,
         },
     }
@@ -512,6 +569,7 @@ impl FitOnLayerPlan {
                     FitOnNode::Embedding { .. } => caps.embedding,
                     FitOnNode::LayerNorm { .. } => caps.layer_norm,
                     FitOnNode::Mha { .. } => caps.multihead_attention,
+                    FitOnNode::TransformerEncoder { .. } => caps.transformer_encoder,
                     // Flatten は metadata だけ（MHA を必ず含むため CUDA・Metal は MHA の層で拒否される）。
                     FitOnNode::Linear { .. } | FitOnNode::Flatten { .. } => true,
                 };
@@ -641,8 +699,7 @@ impl FitOnLayerPlan {
         }
         // Flatten→Linear で終わる MHA 列は出力が rank 2 になるが、MHA を含む列の CE は常駐チェーンが
         // `InvalidArgument` で拒否する（トークン単位 CE の意味論は #4537）。store 生成前に同じ理由で拒否する。
-        let mha_ce =
-            loss == Loss::CrossEntropy && nodes.iter().any(|n| matches!(n, FitOnNode::Mha { .. }));
+        let mha_ce = loss == Loss::CrossEntropy && fit_on_nodes::has_mha_chain_node(nodes);
         if mha_ce || (loss == Loss::CrossEntropy && out_shape.len() != 2) {
             return Err(unsupported(format!(
                 "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
@@ -776,7 +833,7 @@ impl Sequential {
                 // 恒等層は呼び出し側が除いてある。
                 Class::Identity => {}
                 // ノード経路の層は `fit_on_node_plan` へ分岐済みで、Conv 経路には混在させない。
-                Class::LayerNorm | Class::Embedding | Class::Mha => {
+                Class::LayerNorm | Class::Embedding | Class::Mha | Class::TransformerEncoder => {
                     return Err(bad(
                         i,
                         "LayerNorm・Embedding・MultiheadAttention は CNN 経路と同じモデルに置けない",
@@ -950,7 +1007,13 @@ impl Sequential {
                 {
                     Class::Mha
                 }
-                LayerSpec::LayerNorm { .. }
+                LayerSpec::TransformerEncoder { .. }
+                    if layer.as_transformer_encoder_layer().is_some() =>
+                {
+                    Class::TransformerEncoder
+                }
+                LayerSpec::TransformerEncoder { .. }
+                | LayerSpec::LayerNorm { .. }
                 | LayerSpec::Embedding { .. }
                 | LayerSpec::MultiheadAttention { .. }
                 | LayerSpec::MultiheadAttentionConfig { .. } => {
@@ -996,7 +1059,6 @@ impl Sequential {
                 | LayerSpec::Glu { .. }
                 | LayerSpec::PRelu { .. }
                 | LayerSpec::EmbeddingBag { .. }
-                | LayerSpec::TransformerEncoder { .. }
                 | LayerSpec::TransformerDecoderLayer { .. }
                 | LayerSpec::Transformer { .. }
                 | LayerSpec::MaxPool1d { .. }
@@ -1041,9 +1103,12 @@ impl Sequential {
         // 含むときは、それらだけを許す fit_on 専用の判定、CNN 層（Conv2d・MaxPool2d）を含む計画は CNN 層だけを
         // 許す同じ述語（`layer_is_resident_unsupported(_, true)`）で判定する（共有の
         // `contains_resident_unsupported_layer` は P5 の公開入口が使うため変えない）。
-        let has_node_layer = kept
-            .iter()
-            .any(|(_, c)| matches!(c, Class::LayerNorm | Class::Embedding | Class::Mha));
+        let has_node_layer = kept.iter().any(|(_, c)| {
+            matches!(
+                c,
+                Class::LayerNorm | Class::Embedding | Class::Mha | Class::TransformerEncoder
+            )
+        });
         // Flatten だけでは CNN 経路にしない: ノード層（MHA 列。#4536）と同居する Flatten はノード経路で扱い、
         // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は従来どおり
         // CNN 経路の規則（`fit_on_conv_nodes`）が拒否する。
@@ -1133,7 +1198,10 @@ impl Sequential {
                     }
                     Class::Identity => {}
                     // ノード経路の層は `fit_on_node_plan` へ分岐済みのため到達しない。
-                    Class::LayerNorm | Class::Embedding | Class::Mha => {
+                    Class::LayerNorm
+                    | Class::Embedding
+                    | Class::Mha
+                    | Class::TransformerEncoder => {
                         return Err(unsupported(format!(
                             "{ctx}: 層 {i} は内部の経路判定と食い違う（fail-closed）"
                         )));
@@ -1202,9 +1270,12 @@ impl Sequential {
             .specs
             .iter()
             .any(|s| matches!(s, LayerSpec::Reparam { .. }))
-            || layers
-                .iter()
-                .any(|l| l.as_linear().is_some_and(|lin| lin.is_parametrized()))
+            || layers.iter().any(|l| {
+                l.as_linear().is_some_and(|lin| lin.is_parametrized())
+                    || l.as_transformer_encoder_layer().is_some_and(|t| {
+                        t.linear1().is_parametrized() || t.linear2().is_parametrized()
+                    })
+            })
         {
             return Err(unsupported(format!(
                 "{ctx}: 再パラメータ化した層は GPU の学習ループでは未対応"
@@ -1302,6 +1373,58 @@ impl Sequential {
                         has_bias,
                     });
                 }
+                Class::TransformerEncoder => {
+                    let Some(t) = layers[i].as_transformer_encoder_layer() else {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（TransformerEncoder）の実体を取得できない（fail-closed）"
+                        )));
+                    };
+                    // チェーンの内部合成は FFN が ReLU の post-norm だけ（`add_transformer_encoder` は Relu 固定。
+                    // 実体から読み直して fail-closed に再確認する）。
+                    if t.activation() != FeedForwardActivation::Relu {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（TransformerEncoder）の FFN 活性化が ReLU でないため GPU の学習ループでは未対応"
+                        )));
+                    }
+                    let m = t.self_attn();
+                    let d = t.d_model();
+                    if !m.batch_first()
+                        || m.embed_dim() != d
+                        || m.kdim() != d
+                        || m.vdim() != d
+                        || m.num_heads() != t.num_heads()
+                    {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（TransformerEncoder）の self_attn は batch_first = true かつ \
+                             kdim = vdim = d_model の self-attention だけ GPU の学習ループに対応"
+                        )));
+                    }
+                    // 4 射影の bias は揃っていること（チェーンの MHA ノードは 4 つとも Some か None）。
+                    let mha_bias = m.q_proj().bias().is_some();
+                    if [m.k_proj().bias(), m.v_proj().bias(), m.out_proj().bias()]
+                        .iter()
+                        .any(|b| b.is_some() != mha_bias)
+                    {
+                        return Err(unsupported(format!(
+                            "{ctx}: 層 {i}（TransformerEncoder）の MHA 射影の bias の有無が揃わない"
+                        )));
+                    }
+                    nodes.push(FitOnNode::TransformerEncoder {
+                        layer_index: i,
+                        d_model: d,
+                        num_heads: t.num_heads(),
+                        dim_feedforward: t.dim_feedforward(),
+                        mha_bias,
+                        linear1_bias: t.linear1().bias().is_some(),
+                        linear2_bias: t.linear2().bias().is_some(),
+                        norm1_weight: t.norm1().weight().is_some(),
+                        norm1_bias: t.norm1().bias().is_some(),
+                        norm1_eps: t.norm1().eps(),
+                        norm2_weight: t.norm2().weight().is_some(),
+                        norm2_bias: t.norm2().bias().is_some(),
+                        norm2_eps: t.norm2().eps(),
+                    });
+                }
                 Class::Identity => {}
                 Class::Flatten(start_dim, end_dim) => {
                     nodes.push(FitOnNode::Flatten {
@@ -1355,6 +1478,9 @@ impl Sequential {
                     forward_checks.push(ForwardCheck::Mha {
                         embed_dim: *embed_dim,
                     });
+                }
+                LayerSpec::TransformerEncoder { d_model, .. } => {
+                    forward_checks.push(ForwardCheck::TransformerEncoder { d_model: *d_model });
                 }
                 _ => {}
             }
