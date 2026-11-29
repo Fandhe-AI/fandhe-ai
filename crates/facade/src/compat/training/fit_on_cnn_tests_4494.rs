@@ -52,6 +52,32 @@ pub(super) fn composite_mode() -> bool {
     COMPOSITE.with(Cell::get)
 }
 
+/// CE の `fit_on` を同一デバイスの Tape 参照と REQ-2 統一複合判定（BitOrComposite）で比べてよい機材キー
+/// （`fit_on_parity_tests_4378::device_key` の書式）。実測と人間承認のある機材だけを載せ、未登録機材
+/// （M4 Max・`cuda:unknown`・`metal:unknown` 等）は bit 一致のまま（RULE §3・§6。tolerance・判定式は不変）。
+pub(super) const CE_REQ2_MEASURED_KEYS: &[&str] = &[
+    // #4595 の決定記録（`docs/compat-gpu-fit-entry-decision.md` §17 の #4510 の節・
+    // `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §26.4）。RTX 3060 の参考実行、最大絶対差 4.77e-7。
+    "cuda:NVIDIA GeForce RTX 3060:sm_86",
+    // 2026-11-29・main 0d1732afa の実測。4494 cuda の CE は bit 不一致 389・422・476/1172（最大絶対誤差 1.19e-7）、
+    // 4510 の node-chain-ce は 583/1599（2.09e-7）でいずれも pass。
+    "cuda:NVIDIA GB10:sm_121",
+    // 2026-11-29 の実測。4494 metal の CE は bit 不一致 395・316・320/1172、4495 構成 A は 19・29/156、
+    // validation つきは 666303094 で pass（`docs/backend-metal-resident-stage23-unsafe-audit.md` §24）。
+    "metal:Apple M4",
+];
+
+/// 機材キーが [`CE_REQ2_MEASURED_KEYS`] に完全一致するか（純関数。CPU の CI で固定する）。
+pub(super) fn ce_req2_allowed_for_key(key: &str) -> bool {
+    CE_REQ2_MEASURED_KEYS.contains(&key)
+}
+
+/// CE を REQ-2 判定へ切り替えてよいデバイスか。CPU は常に bit 一致。GPU は実測済み機材キーに一致するときだけ true。
+pub(super) fn ce_req2_allowed(device: Device) -> bool {
+    device != Device::Cpu
+        && ce_req2_allowed_for_key(&super::fit_on_parity_tests_4378::device_key(device))
+}
+
 pub(super) const SEED: u64 = 20261127;
 pub(super) const N_TRAIN: usize = 10;
 pub(super) const N_VAL: usize = 5;
@@ -1178,6 +1204,37 @@ fn p5_entries_still_reject_cnn() {
 
 // ---------------------------------------------------------------- CUDA 実機（#4510）
 
+/// CE の REQ-2 切り替えは登録 3 機材に限り、未登録機材は bit 一致のままであること（RULE §3・§6。CPU の CI で回る）。
+#[test]
+fn ce_req2_switch_is_limited_to_registered_device_keys() {
+    assert_eq!(
+        CE_REQ2_MEASURED_KEYS,
+        [
+            "cuda:NVIDIA GeForce RTX 3060:sm_86",
+            "cuda:NVIDIA GB10:sm_121",
+            "metal:Apple M4",
+        ]
+    );
+    for k in CE_REQ2_MEASURED_KEYS {
+        assert!(ce_req2_allowed_for_key(k), "{k}");
+    }
+    for k in [
+        "cpu",
+        "metal:Apple M4 Max",
+        "metal:Apple M4 Pro",
+        "metal:unknown",
+        "cuda:unknown",
+        "cuda:NVIDIA GeForce RTX 3070:sm_86",
+        "cuda:NVIDIA GeForce RTX 3060:sm_87",
+        "rocm",
+        "other",
+        "",
+    ] {
+        assert!(!ce_req2_allowed_for_key(k), "{k}");
+    }
+    assert!(!ce_req2_allowed(Device::Cpu));
+}
+
 /// CUDA 実機（#4510。親 #4487）。CPU の本体テストと同じ構成・同じ参照経路を `Device::Cuda(0)` で回す
 /// （同一デバイスの独立した Tape 参照との比較は bit 一致を既定とし、CPU `fit` との比較は REQ-2 統一複合判定。
 /// 外れた構成は黙って緩めず、実測を `docs/compat-gpu-fit-entry-decision.md` §17 へ記録する）。
@@ -1216,7 +1273,8 @@ mod cuda {
     /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で判定する。定数・判定式は変えない。
     fn on_cuda_ce() -> CudaTestState {
         let state = on_cuda();
-        COMPOSITE.with(|c| c.set(true));
+        // 実測済みの機材だけ REQ-2 判定。未登録機材は bit 一致のまま。
+        COMPOSITE.with(|c| c.set(ce_req2_allowed(Device::Cuda(0))));
         state
     }
 
@@ -1352,7 +1410,8 @@ mod metal {
         }
         on_metal(|| {
             let _r = ResetComposite;
-            COMPOSITE.with(|c| c.set(true));
+            // 実測済みの機材だけ REQ-2 判定。未登録機材（M4 Max 等）は bit 一致のまま。
+            COMPOSITE.with(|c| c.set(ce_req2_allowed(Device::Metal)));
             f();
         });
     }

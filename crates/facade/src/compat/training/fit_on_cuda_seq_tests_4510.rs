@@ -21,8 +21,8 @@
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4385 と同じ理由）。
 
 use super::fit_on_cnn_tests_4494::{
-    CMP_STATS, COMPOSITE, RefTarget, SEED, argmax_rows, bits_of, composite_mode, flat, same_bits,
-    tensors_same, vstore_src_clone,
+    CMP_STATS, COMPOSITE, RefTarget, SEED, argmax_rows, bits_of, ce_req2_allowed, composite_mode,
+    flat, same_bits, tensors_same, vstore_src_clone,
 };
 use super::fit_on_loop::{
     TRAIN_BATCH_LOG, TRAIN_STEP_GRAD_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord,
@@ -51,7 +51,8 @@ fn on_cuda(composite: bool) {
         "CUDA GEMM 精度が既定（Fp32Strict）ではない。既定の設定でのみ parity を測る"
     );
     SEQ_TEST_DEVICE.with(|d| d.set(CUDA));
-    COMPOSITE.with(|c| c.set(composite));
+    // CE の REQ-2 判定は実測済み機材キーに限る。未登録機材は bit 一致のまま。
+    COMPOSITE.with(|c| c.set(composite && ce_req2_allowed(CUDA)));
 }
 
 // ---------------------------------------------------------------- 参照経路（Tape の演算を層ごとに組む）
