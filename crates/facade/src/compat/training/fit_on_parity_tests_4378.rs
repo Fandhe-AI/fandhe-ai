@@ -154,7 +154,7 @@ fn quantity_class(quantity: &str, kind: &str) -> &'static str {
 
 /// 量ごとの合否の扱い。
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mode {
+pub(super) enum Mode {
     Bits,
     Req2,
     /// 記録だけ（合否に使わない）。
@@ -162,7 +162,7 @@ enum Mode {
 }
 
 /// 比較結果の集約。全量を出力してから `finish` でまとめて判定する。
-struct Rec {
+pub(super) struct Rec {
     case: String,
     device: String,
     failures: Vec<String>,
@@ -171,7 +171,7 @@ struct Rec {
 }
 
 impl Rec {
-    fn new(case: &str, device: &str) -> Self {
+    pub(super) fn new(case: &str, device: &str) -> Self {
         Rec {
             case: case.to_string(),
             device: device.to_string(),
@@ -180,13 +180,13 @@ impl Rec {
         }
     }
 
-    fn observing(mut self, observe: bool) -> Self {
+    pub(super) fn observing(mut self, observe: bool) -> Self {
         self.observe = observe;
         self
     }
 
     /// 2 本の f32 列を比べて 1 行出力し、合否を集約する。
-    fn cmp(&mut self, quantity: &str, mode: Mode, a: &[f32], b: &[f32]) {
+    pub(super) fn cmp(&mut self, quantity: &str, mode: Mode, a: &[f32], b: &[f32]) {
         let mut bit_mismatch = 0usize;
         let mut req2_fail = 0usize;
         let (mut max_abs, mut max_rel) = (0.0f64, 0.0f64);
@@ -245,7 +245,7 @@ impl Rec {
     }
 
     /// 完全一致を要求する離散結果。
-    fn exact<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
+    pub(super) fn exact<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
         let pass = a == b;
         let verdict = match (self.observe, pass) {
             (true, _) => "observed",
@@ -273,7 +273,7 @@ impl Rec {
 
     /// 成立が必須の事実（保存物の存在・検証値の有限性・件数など）。成立しなければ失敗にする
     /// （長い学習の観測では合否に使わず出力だけ）。
-    fn require(&mut self, quantity: &str, ok: bool) {
+    pub(super) fn require(&mut self, quantity: &str, ok: bool) {
         let verdict = match (self.observe, ok) {
             (true, _) => "observed",
             (false, true) => "pass",
@@ -296,7 +296,7 @@ impl Rec {
     /// 必ず一致する）か、§10 (iii) の前提（両経路の監視値が REQ-2 合格で、全角点で判断が変わらない等。
     /// `premise`）が成り立つときだけ。成り立たない入力は記録に留める。ゲートの書き方をここへ集め、
     /// 判断ごとに条件が食い違わないようにする（PR #4473 レビュー）。
-    fn judged<T: PartialEq + std::fmt::Debug>(
+    pub(super) fn judged<T: PartialEq + std::fmt::Debug>(
         &mut self,
         quantity: &str,
         bits: bool,
@@ -312,7 +312,7 @@ impl Rec {
     }
 
     /// 離散結果の記録（合否に使わない。前提条件が成り立たない入力用）。
-    fn record<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
+    pub(super) fn record<T: PartialEq + std::fmt::Debug>(&mut self, quantity: &str, a: &T, b: &T) {
         println!(
             "FIT_ON_PARITY case={} device={} quantity={quantity} judge=record verdict=recorded \
              equal={} left={a:?} right={b:?} class={}",
@@ -324,13 +324,13 @@ impl Rec {
     }
 
     /// この構成の不合格を返す。全構成のログを出し切ってから `assert_no_failures` で失敗させる。
-    fn finish(self) -> Vec<String> {
+    pub(super) fn finish(self) -> Vec<String> {
         self.failures
     }
 }
 
 /// 全構成分の不合格をまとめて判定する（途中の構成の失敗で後続構成のログが欠けないようにする）。
-fn assert_no_failures(failures: &[String]) {
+pub(super) fn assert_no_failures(failures: &[String]) {
     assert!(failures.is_empty(), "FIT_ON_PARITY の不合格: {failures:?}");
 }
 
@@ -401,7 +401,7 @@ const REQ2_MEASURED: &[(&str, &str)] = &[
 /// RTX 3070 等へ流用しない。PR #4473 レビュー）。名前・capability を取れないときは `"cuda:unknown"`
 /// （どの登録にも一致せず `Bits`）。Metal も `MTLDevice.name` を含む `"metal:<name>"`（例 `"metal:Apple M4"`。
 /// M4 Max 等の未実測機へ流用しない）。名前を取れないときは `"metal:unknown"`。
-fn device_key(device: Device) -> String {
+pub(super) fn device_key(device: Device) -> String {
     match device {
         Device::Cpu => "cpu".to_string(),
         Device::Cuda(ordinal) => match fandhe_ai_backend_cuda::CudaDevice::new(ordinal) {
@@ -485,7 +485,7 @@ fn top_class_separated(logits: &Tensor<f32>) -> bool {
 /// 予測クラスの完全一致を要求できる入力か（§10 (iii)。logits 同士が REQ-2 合格かつ**参照側**の首位が分離）。
 /// `reference` は CPU の `fit` との比較では CPU 側、同一デバイスの Tape 参照との比較では Tape 側。
 /// 実測側（`actual`）の分離は求めない（決定記録 §10 (iii) の前提 (2) は参照側のみ）。
-fn classes_decidable(actual: &Tensor<f32>, reference: &Tensor<f32>) -> bool {
+pub(super) fn classes_decidable(actual: &Tensor<f32>, reference: &Tensor<f32>) -> bool {
     req2_all(&flat(actual), &flat(reference)) && top_class_separated(reference)
 }
 
@@ -1334,11 +1334,11 @@ fn saved(o: &Out) -> bool {
 
 /// 計測ログ `FIT_ON_PARITY` の device 欄。判定の選択に使う [`device_key`] と同じ機材キーで、空白を含む
 /// モデル名は `_` へ置き換える（ログは空白区切りの `key=value` 列のため。集計側が 1 欄として読める）。
-fn log_device(device: Device) -> String {
+pub(super) fn log_device(device: Device) -> String {
     device_key(device).replace(char::is_whitespace, "_")
 }
 
-fn undetermined(device: Device, reason: &str) {
+pub(super) fn undetermined(device: Device, reason: &str) {
     println!(
         "FIT_ON_PARITY device={} verdict=undetermined reason=device-unavailable: {reason}",
         log_device(device)

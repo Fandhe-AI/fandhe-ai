@@ -667,6 +667,10 @@ mod fit_on_transformer_encoder_tests_4498;
 #[cfg(test)]
 mod fit_on_mean_tests_4499;
 
+// イシュー #4523: CNN・Transformer の GPU fit parity の集約テスト（実機は `#[ignore]`）。
+#[cfg(test)]
+mod fit_on_parity_tests_4523;
+
 #[cfg(test)]
 mod fit_config_default_tests {
     use super::{FitConfig, Verbosity};

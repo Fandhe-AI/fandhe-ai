@@ -33,7 +33,7 @@ use std::rc::Rc;
 thread_local! {
     /// このテストスレッドが `fit_on` と Tape 参照で使うデバイス（既定 CPU。`mod cuda`（#4510）・`mod metal`（#4521）が切り替える。
     /// テストごとに別スレッドで動くため、切り替えは他のテストへ漏れない）。
-    static TEST_DEVICE: Cell<Device> = const { Cell::new(Device::Cpu) };
+    pub(super) static TEST_DEVICE: Cell<Device> = const { Cell::new(Device::Cpu) };
 }
 
 fn test_device() -> Device {
@@ -53,20 +53,20 @@ pub(super) fn composite_mode() -> bool {
 }
 
 pub(super) const SEED: u64 = 20261127;
-const N_TRAIN: usize = 10;
-const N_VAL: usize = 5;
-const BATCH: usize = 4;
+pub(super) const N_TRAIN: usize = 10;
+pub(super) const N_VAL: usize = 5;
+pub(super) const BATCH: usize = 4;
 
 // ---------------------------------------------------------------- 入力とモデル
 
-fn images(n: usize, salt: f32) -> Tensor<f32> {
+pub(super) fn images(n: usize, salt: f32) -> Tensor<f32> {
     let v: Vec<f32> = (0..n * 36)
         .map(|k| ((k as f32) * 0.37 + salt).sin())
         .collect();
     Tensor::new(v, &[n, 1, 6, 6]).expect("images")
 }
 
-fn mse_target(n: usize, out: usize, salt: f32) -> Tensor<f32> {
+pub(super) fn mse_target(n: usize, out: usize, salt: f32) -> Tensor<f32> {
     let v: Vec<f32> = (0..n * out)
         .map(|k| ((k as f32) * 0.61 + salt).cos())
         .collect();
@@ -74,7 +74,7 @@ fn mse_target(n: usize, out: usize, salt: f32) -> Tensor<f32> {
 }
 
 /// `conv2d(1→2, 3×3)+ReLU → conv2d(2→3, 3×3, padding 1)+ReLU → max_pool2d(2) → flatten(1,3) → linear(12→out)`。
-fn cnn(out: usize) -> Sequential {
+pub(super) fn cnn(out: usize) -> Sequential {
     Sequential::new()
         .add_conv2d(1, 2, [3, 3], [1, 1], [0, 0], [1, 1], 1, 21)
         .unwrap()
@@ -186,25 +186,25 @@ pub(super) fn loss_kind<T: RefTarget>() -> Loss {
 
 // ---------------------------------------------------------------- fit_on 側
 
-struct Setup<'a, T: fandhe_ai_tensor_core::Element> {
-    x: &'a Tensor<f32>,
-    y: &'a Tensor<T>,
-    val: Option<(&'a Tensor<f32>, &'a Tensor<T>)>,
-    shuffle: bool,
-    step_lr: bool,
-    epochs: usize,
+pub(super) struct Setup<'a, T: fandhe_ai_tensor_core::Element> {
+    pub(super) x: &'a Tensor<f32>,
+    pub(super) y: &'a Tensor<T>,
+    pub(super) val: Option<(&'a Tensor<f32>, &'a Tensor<T>)>,
+    pub(super) shuffle: bool,
+    pub(super) step_lr: bool,
+    pub(super) epochs: usize,
 }
 
-struct DevRun {
-    hist: History,
-    model: Sequential,
-    step_loss: Vec<f32>,
-    step_grad: Vec<Vec<f32>>,
-    batches: Vec<Vec<u32>>,
-    val_log: Vec<ValBatchRecord>,
+pub(super) struct DevRun {
+    pub(super) hist: History,
+    pub(super) model: Sequential,
+    pub(super) step_loss: Vec<f32>,
+    pub(super) step_grad: Vec<Vec<f32>>,
+    pub(super) batches: Vec<Vec<u32>>,
+    pub(super) val_log: Vec<ValBatchRecord>,
 }
 
-fn fit_on_run<T: RefTarget>(
+pub(super) fn fit_on_run<T: RefTarget>(
     s: &Setup<'_, T>,
     extra: Vec<Callback>,
     metrics: &[Metrics],
@@ -237,14 +237,14 @@ fn fit_on_run<T: RefTarget>(
 
 // ---------------------------------------------------------------- Tape 参照側
 
-struct RefRun {
-    step_loss: Vec<f32>,
-    step_grad: Vec<Vec<f32>>,
-    batches: Vec<Vec<u32>>,
-    loss: Vec<f32>,
-    val_loss: Vec<f32>,
-    val_logits: Vec<Tensor<f32>>,
-    epoch_params: Vec<Vec<Tensor<f32>>>,
+pub(super) struct RefRun {
+    pub(super) step_loss: Vec<f32>,
+    pub(super) step_grad: Vec<Vec<f32>>,
+    pub(super) batches: Vec<Vec<u32>>,
+    pub(super) loss: Vec<f32>,
+    pub(super) val_loss: Vec<f32>,
+    pub(super) val_logits: Vec<Tensor<f32>>,
+    pub(super) epoch_params: Vec<Vec<Tensor<f32>>>,
 }
 
 fn ref_forward<'t>(tape: &'t crate::Tape, v: &[crate::Var<'t>], x: &Tensor<f32>) -> crate::Var<'t> {
@@ -262,7 +262,7 @@ fn ref_forward<'t>(tape: &'t crate::Tape, v: &[crate::Var<'t>], x: &Tensor<f32>)
     h.matmul(&v[4]).unwrap().add(&v[5]).unwrap()
 }
 
-fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
+pub(super) fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
     crate::manual_seed(SEED);
     let model = cnn(out_dim::<T>());
     let tape = crate::tape_for(test_device()).unwrap();
