@@ -1099,3 +1099,30 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
   2. P3: 否定ガード `resident_gemm_entry_signatures_have_no_declared_offset_param` が探す語は `_offset: usize` だけで、別名の申告引数（例 `a_off: usize`）は検出できない。主な防御は型のコンストラクタの棚卸し（memory.rs）で、このガードは補助にとどまる。対処不要
   3. P3: docs/README.md の索引で、§25 の説明が §24 より前に入っていた。本 PR で並べ直した
 - 未確認: CUDA 実機でのカーネル選択と bit 一致、基底確保の 256 バイト整列、GEMM の grid.y 上限の挙動（#4509）
+
+## 26. #4510（U8。`fit_on` の E1 を CUDA で段階 2・3 の層について開く）の実装記録
+
+### 26.1 範囲と結論
+
+- facade の能力表（`DeviceFitCaps`）の CUDA の層フラグ（`cnn_layers`・`layer_norm`・`embedding`・`multihead_attention`）を true にし、Adam 系を閉じる専用フラグ `node_chain_adam` と `check_device_optimizer` を足した。backend-cuda と autodiff の実装（`unsafe`・起動・検査）は変えていない（autodiff・backend-cuda の差分は doc コメントのみ）。
+- **`unsafe` の前後**: backend-cuda 206 → 206、autodiff 4 → 4。facade は 0 増。数え方は §15 条件 7・§18.1 と同じ（`git grep -hE 'unsafe[[:space:]]*(\{|fn|impl|extern)'` からコメント行を除く）。差分の追加行に `unsafe` を含む行は 0 件。新設も移設もない。
+
+### 26.2 開いた範囲と閉じたままの範囲
+
+- 開いた: Conv2d・MaxPool2d・Flatten（CNN 経路）と、Embedding・LayerNorm・MHA（ノード経路）の SGD の学習・検証（`fit_on(Device::Cuda)`）。
+- 閉じたまま: TransformerEncoder（`residual_add_device_tracked` が CUDA にない）・Mean（`mean_seq_*_device_tracked` が CUDA にない）。CNN・ノード経路の Adam・AdamW（A2 の承認まで）。P5 の公開入口（`init_device_param_store` ほか。`contains_resident_unsupported_layer` は変えていない）。Metal・ROCm。
+- 暗黙の CPU・Tape フォールバックはない（§6）。E1 は store 生成前に拒否する。
+
+### 26.3 §21.11 項 4（書き込み前に拒否する backward 専用 prepare フック）
+
+本 issue では採らない。tensor-core の trait 変更が要り所有者判断事項であるため。grid.y 上限超過（`B*L <= 2_097_120`）などの形状依存の制約は、これまでどおり実行時の型付きエラー（書き込み前の `Unsupported`、書き込み後は `KernelLaunchFailed` と poison。E2 でホストの重みは戻る）で、E1 へ写していない（定数の二重管理がドリフトするため）。
+
+### 26.4 検証と未検証
+
+- RTX 3060 の参考実行で、CNN と系列の `fit_on` が同一デバイス Tape 参照と bit 一致または REQ-2 統一複合判定（CE を含む構成のみ。最大絶対差 4.77e-7）に収まった。表は `docs/compat-gpu-fit-entry-decision.md` §17 の #4510 の節。
+- 未確認: GB10 での実測（所有者の作業）、#4592。
+
+### 26.5 security-auditor の監査
+
+本実装（facade の能力表・optimizer ガード・テストだけ。`unsafe` なし）は、実装エージェントが次の観点を自己確認した。独立した security-auditor の監査はこの実装セッションでは実施できていない（未実施。PR のレビューで実施する）。
+- `unsafe` の増減なし・P5 入口が不変・暗黙のフォールバックなし・E1 が store 生成前に拒否・判定式と tolerance が不変・CUDA の TEL・Mean・Adam が黙って開かない（純関数テストと実機テストで固定）。

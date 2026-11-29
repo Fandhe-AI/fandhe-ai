@@ -21,8 +21,8 @@
 //!   Flatten・Linear は `Unsupported`。最終出力が rank 4 の列の CrossEntropy・予測クラスは `InvalidArgument`。
 //!   学習の入口（`train_step_device_chain*`）は本ファイルを通らない。
 //! - 活性化は `None`・`Relu` のみ（それ以外は計算の前に `Unsupported`）。
-//! - Conv2d forward は CPU と CUDA が実装済み（CUDA の同一デバイス bit 比較は実機で未検証。#4509）。Pool の部品は CPU のみ実装で、
-//!   CUDA・Metal・ROCm は未検証（`Unsupported`）。
+//! - Conv2d forward・Pool の部品は CPU と CUDA が実装済み（CUDA は #4509 の実機で同一デバイス bit 一致。#4510 で `fit_on` を解放）。
+//!   Metal は #4521、ROCm は既定の `Unsupported`。
 //!
 //! # 失敗の境界（A08）
 //! 形状・活性化・損失の検査はすべてデバイス演算の発行前に済ませる。部品の `Unsupported` はそのまま返し、

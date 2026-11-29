@@ -210,8 +210,8 @@ fn assert_mse_sgd_rejected(
 }
 
 fn assert_all_models_rejected(device: Device) {
-    // CUDA・Metal は層フラグ（Embedding・TransformerEncoder・Mean）で拒否される。先頭の層から判定するため、
-    // 理由に出る層名はモデルごとに違う（M1 は Embedding、M2・M2' は TransformerEncoder）。
+    // CUDA は #4510 で Embedding が開いたため、TransformerEncoder・Mean（残差・Mean の部品なし）の層フラグで拒否される。
+    // Metal・ROCm は先頭の層から判定するため Embedding でも拒否される。
     let layer_words = ["Embedding", "TransformerEncoder", "Mean"];
     assert_rejected(device, handson_model, &token_ids(), Some(&layer_words));
     let x3 = ramp(&[BATCH, SEQ, D_MODEL], 0.1);
