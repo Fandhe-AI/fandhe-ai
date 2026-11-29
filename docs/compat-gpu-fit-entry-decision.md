@@ -211,7 +211,7 @@ impl Sequential {
 | 段階 1（MLP） | 層: `Linear`（再パラメータ化なし）、活性化は `ReLU`・`Sigmoid`・`Tanh`・`GELU`（モデル末尾の活性化も許す。`gelu_tanh` を含めるかは #4372 が決め、含めないなら `Unsupported`）、Dropout 系は p = 0 のものに限り恒等写像として通す（下記「範囲外」の Dropout 系の項。#4375 の事前拒否判定は p = 0 を通し、p > 0 を拒否する）／損失: `Loss::Mse`・`Loss::CrossEntropy`（mean）／optimizer: `Optimizer::Sgd`（チェーンの `step()` 前提条件の範囲）・`Adam`・`AdamW`／callback: `LrSchedule`・`EarlyStopping`・`ModelCheckpoint`・`CsvLogger`・`JsonLogger`・`Lambda`／明示の validation・metrics、`validation_split` | #4362・#4367・#4370 → #4374（#4375〜#4378）→ #4420 |
 | 段階 2（CNN） | `Conv2d`・`MaxPool2d`・`Flatten` | #4379・#4383 |
 | 段階 3（Transformer） | `LayerNorm`・`Embedding`・`MultiheadAttention`（batch_first のみ。seq-first は既存の `reject_seq_first_layer_for_fit` が先に `InvalidArgument` を返す）。`add_transformer_encoder`（層型 `TransformerEncoderLayer`）は**内部合成**（MHA → 残差 → LayerNorm → FFN〈ReLU〉→ 残差 → LayerNorm、dropout = 0）で対応する範囲に加える（2026-11-28 所有者承認・<https://github.com/Fandhe-AI/fandhe-ai/issues/4497#issuecomment-7237564671>。下の判断表の行も参照）。常駐チェーンの対応は #4497、`fit_on` の E1 の解除は #4498（CPU。実装済み。Mean を含まない構成。§17 の #4498 の節）。CUDA・Metal・ROCm は専用フラグ `transformer_encoder` で拒否を続ける。**`Mean`（系列軸の平均）は `dim = 1`・`keepdim = false` を MHA・TransformerEncoder を含む列の中で 1 回だけ、`fit_on` の E1 と常駐チェーンで CPU に限り対応する**（2026-11-28 所有者承認・<https://github.com/Fandhe-AI/fandhe-ai/issues/4499#issuecomment-7237565131>。#4499。実装済み。専用フラグ `mean` は CPU だけ true。条件: bit 一致を既定にし成り立たない構成は実測してから REQ-2 に切り替える・P5 の公開入口は変えない・tolerance は変えない。§17 の #4499 の節）。MSE・SGD〈momentum なし〉・検証データなしの範囲は MHA 列の既存の制約と同じで、CrossEntropy（#4537）・Adam 系は拒否のまま | #4386（#4387〜#4391）・#4497・#4498・#4499 |
-| 検証・文書 | 実機 parity（段階 1〜3）／site（段階 1 の完了後） | #4392（#4393〜#4395）／#4396 |
+| 検証・文書 | 実機 parity（段階 1〜3）／site（段階 1 の完了後） | #4392（#4393〜#4395・#4523）／#4396 |
 
 ### Phase 3 の範囲外（`Unsupported` のまま）
 
@@ -1124,3 +1124,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375` の `metal_caps_*`・`adam_family_is_gated_*`、拒否固定テストの Metal 分の反転）。Metal 実機の `#[ignore]` テストは `fit_on_cnn_tests_4494::metal`（CNN 7 件。同一デバイスの Tape 参照と bit 一致）・`fit_on_seq_layers_tests_4495::metal`・`fit_on_mha_mix_tests_4536::metal`（ホストの CPU `fit` と REQ-2 判定。MHA 列の拒否の bit 不変確認を含む）。
 - **未了（Mac 実測）**: 上記の Metal 実機テストは Linux でコンパイルと clippy（`aarch64-apple-darwin`）を通しただけで未実行。bit 不一致が出た構成は実測を記録してから所有者の決定で REQ-2 判定へ切り替える（測定済みリストは空のまま。判定は緩めていない）。非 MHA 系列モデルの同一デバイス Tape 参照との bit 比較（`compare_tape_retry`・Metal ラッパー）は比較コードを実装済みで、実機での確認は未了（Mac 実測待ち。検証データを使う構成の比較は含まない）。
 - **新規 `unsafe`・依存**: なし（facade のみの変更）。
+
+### #4523 の実装結果（CNN・Transformer の GPU fit parity の事前登録と集約テスト。規範ではない）
+
+- **事前登録**: 合否基準を実機で測る前に `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt` へ固定した（実機値を含まない。(ii) 浮動小数点値・(iii) 離散結果・前提を分け、同一デバイス参照とは bit 一致を既定、CPU の `fit` とは短い学習を REQ-2・長い学習を観測のみにする）。tolerance・判定式・`REQ2_MEASURED`・baseline は変えていない。
+- **集約テスト**: `crates/facade/src/compat/training/fit_on_parity_tests_4523.rs`。#4378 の `Rec`（`FIT_ON_PARITY ... class=ii|iii|pre`）で、CNN（MSE・MSE+検証・CE+検証+accuracy）と系列（Emb→Lin→LN→Lin の CE+検証、Emb→LN→LN の MSE+検証、MHA→MHA の MSE+検証、Emb→MHA→LN の MSE+検証、Emb→MHA→Flatten→Linear の MSE）を同一デバイスの Tape 参照（4494 の `ref_run`・4495 の `tape_reference`）とホストの CPU `fit` に対して比べる。CPU 版は CI で実行し、CUDA・Metal は同じ本体の `#[ignore]` 版（RULE の M1〜M6・C1〜C5）。判定方式の表 `REQ2_MEASURED_4523` は**空**（§17 の #4510 の実測は構成〈callback・データ〉が完全に同じと確認できないため流用せず、外れたら実測を記録して人間の承認で足す）。
+- **持ち越し P2（#4594 のコメント 7257224440）**: 4495 の `tape_reference` に検証データ・epoch ごとの重み・step loss を足し、検証つきの `fit_on` と `val_loss`・検証 logits・step loss・最終重みまで比べる CPU テスト（感度確認つき）と Metal 行を追加した。既存の `compare_tape_retry` は `val = None` を渡し挙動を変えない。
+- **拒否の固定（parity は測れない）**: TransformerEncoderLayer・Mean は CUDA・Metal に残差・Mean の部品がなく E1 が拒否する。CNN・ノード経路の Adam 系・MHA 列の CE・Flatten／TEL を含む計画の検証データ・Metal の Tanh も同様。拒否が store 生成前の `Unsupported` でパラメータ bit 不変であることだけを固定した。**部品の追加・開放は所有者判断で、承認は未取得**。
+- **転送記録**: Metal は facade から診断カウンタの差分を取る記録専用テスト（callback なし・c_e = 0。合否は健全性のみ）。CUDA の転送記録（backend-cuda 内の呼び出し列の再現）は本 issue では用意していない。
+- **変えていないもの**: P5 の公開入口・`contains_resident_unsupported_layer`・tolerance・判定式・baseline・公開 API。新規 `unsafe`・依存なし。既存テストは可視性を `pub(super)` に広げただけ。
+- **未検証**: CUDA・Metal の実機行は実行していない（Linux CI ホストには機材なし。コンパイルと clippy〈`aarch64-apple-darwin` を含む〉だけ確認）。GB10・Apple M4・RTX 3060 での実測は所有者の作業。
+- **既存テストとの食い違い（本 issue では変えない）**: `fit_on_cnn_tests_4494::metal::on_metal_ce` と `fit_on_seq_layers_tests_4495` の Metal の CE は、本記録に実測のない「Apple M4 で bit 不一致」を根拠に REQ-2 を使っている（#4521 の節は Mac 実測待ちと書く）。所有者の確認事項。

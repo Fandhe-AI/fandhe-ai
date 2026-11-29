@@ -846,18 +846,83 @@ pub(super) enum RefLayer {
     Flatten,
 }
 
-/// Tape 参照の学習結果（epoch ごとの加重平均 loss・最終パラメータ・実際の学習バッチ列）。
+/// Tape 参照の学習結果。`val` を渡したときだけ `val_loss`・`val_logits` が埋まる（#4523 持ち越し P2）。
 pub(super) struct TapeRunResult {
+    /// epoch ごとの加重平均 loss。
     pub(super) loss: Vec<f32>,
     pub(super) params: Vec<Tensor<f32>>,
     pub(super) batches: Vec<Vec<u32>>,
+    /// 学習 step ごとの loss（`fit_on` の `TRAIN_STEP_LOSS_LOG` と同じ並び）。
+    pub(super) step_loss: Vec<f32>,
+    /// epoch 末の検証 loss（検証データなしなら空）。
+    pub(super) val_loss: Vec<f32>,
+    /// 検証バッチごとの logits（epoch 順・バッチ順）。
+    pub(super) val_logits: Vec<Tensor<f32>>,
+    /// epoch 末にホストへ戻した重み（`ModelCheckpoint`・`restore_best_weights` の期待値の元）。
+    pub(super) epoch_params: Vec<Vec<Tensor<f32>>>,
+}
+
+/// 層列 `spec` を Tape の `Var` 演算で 1 回 forward する（参照経路の共通部。学習と検証の両方が使う）。
+fn ref_forward_spec<'t>(
+    t: &'t crate::Tape,
+    v: &[crate::Var<'t>],
+    spec: &[RefLayer],
+    xb: &Tensor<f32>,
+) -> crate::Var<'t> {
+    use crate::LinearVars;
+    use fandhe_ai_autodiff::nn::MultiheadAttentionVars;
+    let mut slot = 0;
+    // 先頭が Emb のときは ids から始め、それ以外は入力 Var（勾配なし）から始める。
+    let mut h = match spec.first() {
+        Some(RefLayer::Emb(_)) => None,
+        _ => Some(t.var_no_grad(xb)),
+    };
+    for l in spec {
+        let cur = match (*l, h.take()) {
+            (RefLayer::Emb(pad), None) => {
+                let ids: Vec<i32> = flat(xb).iter().map(|f| *f as i32).collect();
+                let ids = Tensor::new(ids, xb.shape()).expect("ids");
+                slot += 1;
+                v[slot - 1].embedding(&ids, pad).expect("embedding")
+            }
+            (_, None) => unreachable!("Embedding 以外の層は入力 Var を受ける"),
+            (RefLayer::Emb(_), Some(_)) => unreachable!("Embedding は先頭だけ"),
+            (RefLayer::Lin, Some(h)) => {
+                slot += 2;
+                h.matmul(&v[slot - 2])
+                    .expect("matmul")
+                    .add(&v[slot - 1])
+                    .expect("bias")
+            }
+            (RefLayer::Relu, Some(h)) => h.relu(),
+            (RefLayer::Ln(eps), Some(h)) => {
+                slot += 2;
+                h.layer_norm(Some(&v[slot - 2]), Some(&v[slot - 1]), eps)
+                    .expect("layer_norm")
+            }
+            (RefLayer::Mha(heads), Some(h)) => {
+                let lin = |i: usize| LinearVars {
+                    weight: v[slot + i],
+                    bias: Some(v[slot + i + 1]),
+                };
+                let mha = MultiheadAttentionVars::new(heads, lin(0), lin(2), lin(4), lin(6))
+                    .expect("mha vars");
+                slot += 8;
+                mha.forward(&h, &h, &h, None, false).expect("mha forward")
+            }
+            (RefLayer::Flatten, Some(h)) => h.flatten(1, 2).expect("flatten"),
+        };
+        h = Some(cur);
+    }
+    h.expect("pred")
 }
 
 /// 同一デバイス（`dev()`）の独立した Tape 参照経路で SGD 学習する。チェーンの部品を共有せず、
 /// `DeviceParamStore::new` → `register_resident_leaves` → `Var` の演算 → `backward_device_param_store` →
 /// `step_device_param_store` を公開入口のまま組む（決定記録 §10 (ii)(a)。#4378・`fit_on_cnn_tests_4494::ref_run`
 /// と同じ方式。MHA は `MultiheadAttentionVars`、Embedding は `Var::embedding` を使う）。
-/// 検証データは持たない（学習の結線〈バッチ処理・書き戻し〉だけを比べる）。
+/// `val` を渡すと epoch 末に、ホストへ戻した重みで別 store を作って検証 loss・logits を求める（学習 store は
+/// 読み取り専用。`fit_on_cnn_tests_4494::ref_run` と同じ方式。#4523 持ち越し P2）。`None` なら学習の結線だけを比べる。
 #[allow(deprecated)] // `register_resident_leaves` は非推奨だが、独立した参照経路として意図的に使う。
 pub(super) fn tape_reference<T: FitTarget>(
     build: fn() -> Sequential,
@@ -865,11 +930,10 @@ pub(super) fn tape_reference<T: FitTarget>(
     loss: Loss,
     x: &Tensor<f32>,
     y: &Tensor<T>,
+    val: Option<(&Tensor<f32>, &Tensor<T>)>,
     cfg: FitConfig,
 ) -> TapeRunResult {
-    use crate::LinearVars;
     use crate::data::{DataLoader, DataLoaderConfig, TensorDataset};
-    use fandhe_ai_autodiff::nn::MultiheadAttentionVars;
     use fandhe_ai_autodiff::optim::DeviceParamStore;
     crate::manual_seed(SEED);
     let model = build();
@@ -893,6 +957,10 @@ pub(super) fn tape_reference<T: FitTarget>(
         loss: vec![],
         params: vec![],
         batches: vec![],
+        step_loss: vec![],
+        val_loss: vec![],
+        val_logits: vec![],
+        epoch_params: vec![],
     };
     for _ in 0..cfg.epochs {
         let (mut wsum, mut count) = (0.0f64, 0usize);
@@ -903,53 +971,10 @@ pub(super) fn tape_reference<T: FitTarget>(
             let n = xb.shape()[0];
             let t = crate::tape_for(device).expect("tape");
             let v = store.register_resident_leaves(&t.0).expect("leaves");
-            let mut slot = 0;
-            // 先頭が Emb のときは ids から始め、それ以外は入力 Var（勾配なし）から始める。
-            let mut h = match spec.first() {
-                Some(RefLayer::Emb(_)) => None,
-                _ => Some(t.var_no_grad(&xb)),
-            };
-            for l in spec {
-                let cur = match (*l, h.take()) {
-                    (RefLayer::Emb(pad), None) => {
-                        let ids: Vec<i32> = flat(&xb).iter().map(|f| *f as i32).collect();
-                        let ids = Tensor::new(ids, xb.shape()).expect("ids");
-                        slot += 1;
-                        v[slot - 1].embedding(&ids, pad).expect("embedding")
-                    }
-                    (_, None) => unreachable!("Embedding 以外の層は入力 Var を受ける"),
-                    (RefLayer::Emb(_), Some(_)) => unreachable!("Embedding は先頭だけ"),
-                    (RefLayer::Lin, Some(h)) => {
-                        slot += 2;
-                        h.matmul(&v[slot - 2])
-                            .expect("matmul")
-                            .add(&v[slot - 1])
-                            .expect("bias")
-                    }
-                    (RefLayer::Relu, Some(h)) => h.relu(),
-                    (RefLayer::Ln(eps), Some(h)) => {
-                        slot += 2;
-                        h.layer_norm(Some(&v[slot - 2]), Some(&v[slot - 1]), eps)
-                            .expect("layer_norm")
-                    }
-                    (RefLayer::Mha(heads), Some(h)) => {
-                        let lin = |i: usize| LinearVars {
-                            weight: v[slot + i],
-                            bias: Some(v[slot + i + 1]),
-                        };
-                        let mha =
-                            MultiheadAttentionVars::new(heads, lin(0), lin(2), lin(4), lin(6))
-                                .expect("mha vars");
-                        slot += 8;
-                        mha.forward(&h, &h, &h, None, false).expect("mha forward")
-                    }
-                    (RefLayer::Flatten, Some(h)) => h.flatten(1, 2).expect("flatten"),
-                };
-                h = Some(cur);
-            }
-            let pred = h.expect("pred");
+            let pred = ref_forward_spec(&t, &v, spec, &xb);
             let lv = T::loss_for(loss, &t, &pred, &yb).expect("loss_for");
             let l = lv.to_tensor().get(&[]).expect("scalar");
+            out.step_loss.push(l);
             wsum += l as f64 * n as f64;
             count += n;
             let g = t
@@ -959,6 +984,34 @@ pub(super) fn tape_reference<T: FitTarget>(
                 .expect("step");
         }
         out.loss.push((wsum / count as f64) as f32);
+        let synced = tape
+            .sync_device_param_store_to_host(&store)
+            .expect("sync_to_host");
+        if let Some((xv, yv)) = val {
+            let refs: Vec<&Tensor<f32>> = synced.iter().collect();
+            let vstore_src = DeviceParamStore::new(&tape.0, &refs).expect("vstore");
+            let vds = (
+                TensorDataset::new(xv.clone()).expect("ds"),
+                TensorDataset::new(yv.clone()).expect("ds"),
+            );
+            let vloader =
+                DataLoader::new(vds, DataLoaderConfig::new(cfg.batch_size)).expect("vloader");
+            let (mut vw, mut vc) = (0.0f64, 0usize);
+            for b in &vloader {
+                let (xb, yb) = b.expect("vbatch");
+                let n = xb.shape()[0];
+                let mut vs = super::fit_on_cnn_tests_4494::vstore_src_clone(&vstore_src, &tape);
+                let t = crate::tape_for(device).expect("tape");
+                let vars = vs.register_resident_leaves(&t.0).expect("vleaves");
+                let pred = ref_forward_spec(&t, &vars, spec, &xb);
+                let lv = T::loss_for(loss, &t, &pred, &yb).expect("loss_for");
+                vw += lv.to_tensor().get(&[]).expect("scalar") as f64 * n as f64;
+                vc += n;
+                out.val_logits.push(pred.to_tensor().contiguous());
+            }
+            out.val_loss.push((vw / vc as f64) as f32);
+        }
+        out.epoch_params.push(synced);
     }
     out.params = tape
         .sync_device_param_store_to_host(&store)
@@ -994,7 +1047,7 @@ pub(super) fn compare_tape_retry<T: FitTarget>(
     for _ in 0..8 {
         let (mut total, mut mismatch, mut max_abs) = (0usize, 0usize, 0f64);
         let dev_run = run(true, build, loss, x, y, None, cfg, &mut [], &[]).expect("fit_on");
-        let r = tape_reference(build, spec, loss, x, y, cfg);
+        let r = tape_reference(build, spec, loss, x, y, None, cfg);
         if dev_run.batches != r.batches {
             continue;
         }
@@ -1035,6 +1088,94 @@ pub(super) fn compare_tape_retry<T: FitTarget>(
 
 fn only_ln_4() -> Sequential {
     Sequential::new().add_layer_norm(4, 1e-5).unwrap()
+}
+
+/// #4523 持ち越し P2: 検証つきの `fit_on` が、検証を拡張した Tape 参照と `val_loss`・検証 logits・epoch ごとの重みまで
+/// 一致する。参照側の検証データを 1 行変えると不一致になること（感度）も確かめる。`dev()` を差し替えた
+/// Metal 版は `fit_on_parity_tests_4523` の Metal 行が回す。
+pub(super) fn a_with_validation_matches_tape_reference() {
+    a_with_validation_matches_tape_reference_with(false);
+}
+
+/// `req2` は既定 false（bit 一致）。true にしてよいのは、同じ機材・構成の実測と人間承認が決定記録にあるときだけ（RULE 3・6）。
+pub(super) fn a_with_validation_matches_tape_reference_with(req2: bool) {
+    use RefLayer::*;
+    let spec = [Emb(None), Lin, Relu, Ln(1e-5), Lin];
+    let (x, y) = (ids(&[11], 0), labels(11, 3));
+    let (xv, yv) = (ids(&[6], 3), labels(6, 3));
+    let cfg = FitConfig::new(3, 4);
+    let eq = |a: f32, b: f32| same_bits_or_both_nan(a, b) || (req2 && composite_close_f32(a, b));
+    let _g = rng_lock();
+    for _ in 0..8 {
+        let d = run(
+            true,
+            model_a,
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            cfg,
+            &mut [],
+            &[],
+        )
+        .expect("fit_on");
+        let r = tape_reference(
+            model_a,
+            &spec,
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            cfg,
+        );
+        if d.batches != r.batches {
+            continue;
+        }
+        assert_eq!(d.history.val_loss.len(), r.val_loss.len());
+        for (a, b) in d.history.val_loss.iter().zip(&r.val_loss) {
+            assert!(eq(*a, *b), "val_loss {a} / {b}");
+        }
+        assert_eq!(d.step_losses.len(), r.step_loss.len());
+        for (a, b) in d.step_losses.iter().zip(&r.step_loss) {
+            assert!(eq(*a, *b), "step_loss {a} / {b}");
+        }
+        assert_eq!(d.val.len(), r.val_logits.len());
+        for (a, b) in d.val.iter().zip(&r.val_logits) {
+            for (u, w) in flat(&a.logits).iter().zip(flat(b).iter()) {
+                assert!(eq(*u, *w), "val logits {u} / {w}");
+            }
+        }
+        assert_eq!(r.epoch_params.len(), cfg.epochs);
+        let last = r.epoch_params.last().expect("epoch_params");
+        for (a, b) in last.iter().zip(&r.params) {
+            assert_eq!(bits(std::slice::from_ref(a)), bits(std::slice::from_ref(b)));
+        }
+        // 感度: 検証データを替えた参照は val_loss が変わる。
+        let xv2 = ids(&[6], 5);
+        let r2 = tape_reference(
+            model_a,
+            &spec,
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            Some((&xv2, &yv)),
+            cfg,
+        );
+        assert!(
+            r.val_loss
+                .iter()
+                .zip(&r2.val_loss)
+                .any(|(a, b)| !same_bits_or_both_nan(*a, *b)),
+            "検証データを替えても val_loss が変わらない（参照が検証を見ていない）"
+        );
+        return;
+    }
+    panic!("8 回撮り直しても学習バッチ列がそろわなかった");
+}
+
+#[test]
+fn a_with_validation_fit_on_matches_the_same_device_tape_reference() {
+    a_with_validation_matches_tape_reference();
 }
 
 /// `fit_on` と同一デバイスの Tape 参照の bit 一致（#4521。CPU でも回し、Metal は `metal` モジュールが
@@ -1192,6 +1333,8 @@ pub(super) mod metal {
         on_metal(b_matches_tape_reference);
         on_metal(c_rank3_matches_tape_reference);
         on_metal(d_matches_tape_reference);
+        // #4523 持ち越し P2: 検証つき（val_loss・検証 logits・step loss）も同一デバイス参照と比べる。
+        on_metal(a_with_validation_matches_tape_reference);
     }
 
     #[test]
