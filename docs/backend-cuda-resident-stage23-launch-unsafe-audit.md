@@ -794,7 +794,7 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 2. **経路が閉じていること（§21.10 項 11 の申し送りの確認）**: `fit_on_precheck.rs::device_fit_caps` の CUDA は `multihead_attention`・`transformer_encoder`・`layer_norm`・`embedding` が `false`（E1 で拒否）、P5 入口は `layer_is_resident_unsupported` が MHA を拒否する。CUDA の MHA 学習チェーンに届くのは autodiff の内部 API `resident_train_chain::train_step_device_chain_nodes_with_loss` だけで、facade の公開面からは届かない。
 3. **parity の結果（RTX 3060・sm_86・参考実行）**: 同一デバイス（CUDA）の Tape 経路と、step ごとの loss・全パラメータ勾配・更新後パラメータを `to_bits()` で比べた構成 10 件（Embedding→MHA→Linear 系、MHA→Flatten→Linear(Relu)→Linear の plain・momentum・nesterov・weight_decay、LayerNorm→MHA→LayerNorm→Linear、Embedding→Linear→MHA→LayerNorm、MHA→MHA→Flatten→LayerNorm→Linear、padding_idx 付き Embedding→LayerNorm→bias なし MHA→Flatten、末尾 Linear(Relu)、MHA だけの列〈head 1・2・4・bias 有無〉、MHA→Linear(Relu)→Linear、感度確認）が**すべて bit 完全一致**した。各構成は step ごとに `(B, L)` を替える（ワークスペースの拡張を通す）。**REQ-2 統一複合判定への切り替えは不要だった**。tolerance・判定は緩めていない。
 4. **契約（実機で固定）**:
-   - Residual を含む列（`TransformerEncoderLayer` の内部合成）は CUDA に `residual_add_device_tracked` がなく、forward の書き込み前に `Unsupported`。store は poison せず、パラメータは bit 不変で、続く MHA だけの列の step は成功する。したがって CUDA での TEL の学習はできない（Tape へ戻る）。
+   - Residual を含む列（`TransformerEncoderLayer` の内部合成）は CUDA に `residual_add_device_tracked` がなく、forward の書き込み前に `Unsupported`。store は poison せず、パラメータは bit 不変で、続く MHA だけの列の step は成功する。したがって CUDA での TEL の学習はできない（自動の fallback はなく、呼び出し側が Tape の経路を選ぶ）。
    - `B*L` が転置の grid.y 上限（`65_535 * 32 = 2_097_120`）を 1 超える形（`E=1`・`h=1`）。MHA が末尾の列は backward の `Unsupported` が書き込み前で、poison しない。MHA → Flatten → Linear の列（Linear の行数は `B` で上限内）は Linear の dW 書き込み後なので `KernelLaunchFailed` へ変換されて poison する。境界の `B*L = 2_097_120` は通る。
    - MHA の直前にある Linear の行数も `B*L` になるため、その形では Linear の GEMM が同じ上限で先に（書き込み前に）拒否する。
    - 方針: tensor-core の trait は広げず、既存契約（書き込み後の `Unsupported` は `KernelLaunchFailed` に変換して poison）のまま扱う。**書き込み前に拒否したい場合は backward 専用の prepare フックを足す案があり、所有者判断**（U8〈#4510〉への申し送り）。
@@ -805,7 +805,13 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
    | (2) 同一デバイスの独立参照との bit 一致 | 部品単体は #4579（§21.10 項 10）、ノード列は本節の項 3 |
    | (3) U0a の範囲の `unsafe` と security-auditor の監査 | §21.9・§21.10 項 11・本節の項 1・2・6 |
    | (4) REQ-8 | §21.8・§21.9。本 issue ではカーネルを新設していない |
-6. **security-auditor の独立再監査**: **未実施**（本実装エージェントは自分の変更を静的に突合しただけ。`unsafe` 数が変わらないこと・経路が閉じていること・書き込み後の失敗が poison で止まること・実機テストが `#[ignore]` で分かれていることを確認した）。独立監査は後続のレビューで行う。
+6. **security-auditor の独立再監査**: **事後に実施済み（2026-11-29。PR #4588 は自動マージ済みのため事後監査。対象はマージコミット `18ae1c650`、静的な突合）**。判定は**問題なし（P0・P1 なし）**。
+   - `unsafe`: backend-cuda 206・autodiff 4 で前後同数。新しい依存・公開 API の変更はない。コード差分は doc コメントと `#[ignore]` の実機テスト 1 ファイルだけで、autodiff のノード列のロジックは変えていない。
+   - 経路: `device_fit_caps` の CUDA の層フラグと `layer_is_resident_unsupported` は閉じたままで、`fit_on` の E1・P5 入口は #4510 まで開かない。CUDA の MHA 学習チェーンに届くのは autodiff の内部 API だけ。§21.10 項 11 の申し送りは満たされた。
+   - 判定方式: 実機テスト 12 本はすべて `#[ignore]` で、同一デバイスの Tape 経路との `to_bits()` 完全一致。tolerance・baseline は不変。項 4 の契約（Residual 列は書き込み前の `Unsupported`、grid.y 上限超過は位置に応じて書き込み前の `Unsupported` か `KernelLaunchFailed` と poison）がテストで固定されている。
+   - **実機（RTX 3060・sm_86・driver 595.91.07・NVRTC 13.0.88、main が 2026-11-29 に main `7e31f3ea2` で再実行）**: `mha_train_chain_real_device` 12 件が全 pass。退行確認の `mha_backward_device_real_device` 6 件・`mha_forward_device_real_device` 7 件・`embedding_device_real_device` 7 件・facade の `train_step_chain_embedding_tests_4388` の CUDA 5 件も全 pass。参考実行であり、GB10 の正式な記録は #4509。
+   - P2（本項で対応）: 項 4 と決定記録の「Tape へ戻る」を、自動の fallback がないことが分かる書き方に直した。実機テストの `#![allow(deprecated)]` に理由（`register_resident_leaves` の比較用の旧経路）と外す条件をコメントした。実測ログを `docs/perf/logs/` に残していない点は、本記録が「参考実行」と書く範囲に留める（正式な記録は #4509）。
+   - 実装時の記述（2026-11-29 時点の自己記入）: 未実施（本実装エージェントは自分の変更を静的に突合しただけ）。
 7. **未検証・対象外**: GB10 での正式な実測と step 単位の転送予算の計測は #4509。`fit_on` の E1 の CUDA 解放は U8（#4510 系）。CUDA の Residual 部品と TEL の学習。Adam・AdamW と CrossEntropy の MHA 列（`mha_train` は SGD・MSE のみ）。Metal・ROCm のノード列での実機 parity。実機結果は RTX 3060 の参考実行（NVRTC 13.0.88 を `LD_LIBRARY_PATH`、ヘッダを `CUDA_INCLUDE_PATH` で渡した。コードは変えていない）であり「実機検証済み」とは扱わない。
 
 ## 22. 事後監査と所有者の追認（2026-11-28）

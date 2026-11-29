@@ -1080,7 +1080,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 
 - **範囲**: autodiff のノード列のロジックは変えていない。`mha_train.rs` は `&dyn BackendOps` 越しに部品を呼ぶだけで、#4579 で CUDA の MHA backward が実装に変わった時点で CUDA でも MHA 列が流れる。ここでは `crates/backend-cuda/tests/mha_train_chain_real_device.rs`（`#[ignore]`）で実機 parity と契約を固め、doc の「CPU のみ」記述を直した。上の #4390 の節の「CUDA・Metal・ROCm は未実装」は当時の記録で、CUDA はこの節で上書きされる（Residual を除く）。
 - **判定**: 同一デバイス（CUDA）の Tape 経路と、step ごとの loss・全勾配・更新後パラメータを `to_bits()` で比べた 10 構成がすべて bit 一致（RTX 3060 の参考実行）。REQ-2 統一複合判定への切り替えは不要。
-- **契約**: Residual を含む列は CUDA では書き込み前に `Unsupported`（poison しない・Tape へ戻る）。`B*L` が転置の grid.y 上限を超える形は、MHA が末尾なら書き込み前の `Unsupported`、後ろに Linear があれば書き込み後なので `KernelLaunchFailed` と poison。書き込み前に拒否する backward 専用 prepare フックは所有者判断。詳細は監査記録 §21.11。
+- **契約**: Residual を含む列は CUDA では書き込み前に `Unsupported`（poison しない。自動の fallback はなく、呼び出し側が Tape の経路を選ぶ）。`B*L` が転置の grid.y 上限を超える形は、MHA が末尾なら書き込み前の `Unsupported`、後ろに Linear があれば書き込み後なので `KernelLaunchFailed` と poison。書き込み前に拒否する backward 専用 prepare フックは所有者判断。詳細は監査記録 §21.11。
 - **公開経路は閉じたまま**: `DeviceFitCaps` の CUDA の MHA・LayerNorm・Embedding フラグ、`layer_is_resident_unsupported`、P5 入口は変えていない。
 - **新規 `unsafe`・依存**: なし。
 - **未検証・対象外（起票していない）**: GB10 の正式実測（#4509）、`fit_on` の E1 の CUDA 解放（#4510）、CUDA の Residual と TEL の学習、MHA 列の Adam・AdamW・CE、Metal・ROCm のノード列の実機 parity。
