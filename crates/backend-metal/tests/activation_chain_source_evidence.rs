@@ -8,6 +8,8 @@
 const CHAIN_RS: &str = include_str!("../src/activation_chain.rs");
 const MODEL_RS: &str = include_str!("../src/activation_device_model.rs");
 const BWD_MSL: &str = include_str!("../src/shaders/activation_chain_backward.metal");
+const SOFT_MSL: &str = include_str!("../src/shaders/activation_chain_soft_f64.metal");
+const BATCH_NORM_MSL: &str = include_str!("../src/shaders/batch_norm.metal");
 
 /// コメント行（`//`・`///`・`//!`）を除いた本文。
 fn code_only(src: &str) -> String {
@@ -157,4 +159,122 @@ fn host_skips_empty_and_launches_at_least_one_group() {
     assert!(code.contains("plan.numel == 0"));
     assert!(code.contains("m.numel == 0"));
     assert!(code.contains(".max(1)"));
+}
+// ---- イシュー #4576: soft-f64 ヘルパー（`activation_chain_soft_f64.metal`）の証跡 ----
+
+/// 関数本体（最初の `{` から対応する `}` まで）を取り出す（`pooling_source_evidence.rs` と同型）。
+fn extract_fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!(" {name}(");
+    let sig_start = source.find(&needle)?;
+    let brace_start = source[sig_start..].find('{').map(|i| sig_start + i)?;
+    let mut depth: i32 = 0;
+    for (offset, ch) in source[brace_start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&source[brace_start..=brace_start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `act_f64_*` の基礎演算は `batch_norm.metal` の `bn_f64_*` の接頭辞違いの逐語複製（ドリフトガード）。
+#[test]
+fn act_f64_primitives_match_bn_f64_primitives_verbatim_modulo_prefix() {
+    let renamed = BATCH_NORM_MSL
+        .replace("bn_f64_", "act_f64_")
+        .replace("BN_F64_", "ACT_F64_")
+        .replace("BN_F32_", "ACT_F32_")
+        .replace("BnU128", "ActU128")
+        .replace("BnNormMantissa", "ActNormMantissa");
+    for name in [
+        "act_f64_clz64",
+        "act_f64_widen",
+        "act_f64_neg",
+        "act_f64_add",
+        "act_f64_sub",
+        "act_f64_narrow",
+        "act_f64_mul64_wide",
+        "act_f64_shr128",
+        "act_f64_low_bits128",
+        "act_f64_cmp128",
+        "act_f64_normalize_mantissa",
+        "act_f64_mul",
+        "act_f64_div64_wide",
+        "act_f64_div",
+    ] {
+        let a = extract_fn_body(SOFT_MSL, name)
+            .unwrap_or_else(|| panic!("soft に {name} の本体がありません"));
+        let b = extract_fn_body(&renamed, name)
+            .unwrap_or_else(|| panic!("batch_norm（接頭辞置換後）に {name} の本体がありません"));
+        assert_eq!(
+            a, b,
+            "{name} が batch_norm.metal の逐語複製からずれています"
+        );
+    }
+}
+
+/// 定数表（Rust ホストモデルと MSL の `ACT_C_*`）が同じ bit・同じ並び。
+#[test]
+fn soft_msl_constants_match_host_model_table() {
+    use fandhe_ai_backend_metal::activation_soft_model::CONST_TABLE;
+    let mut last = 0usize;
+    for (name, bits) in CONST_TABLE {
+        let line = format!("#define ACT_C_{name} 0x{bits:016X}ul");
+        let pos = SOFT_MSL
+            .find(&line)
+            .unwrap_or_else(|| panic!("MSL に `{line}` がありません"));
+        assert!(pos >= last, "{name} の並びが表と違います");
+        last = pos;
+    }
+}
+
+/// 契約 (c)・REQ-8: 浮動小数点命令・barrier・simd・threadgroup・atomic・pragma・`double`・組込み `exp` を
+/// 使わず、反復は `act_f64_div64_wide` の固定 128 回だけ（データ非依存。GPU のハング回避）。
+#[test]
+fn soft_msl_has_no_float_ops_cross_thread_ops_or_loops() {
+    // `act_f64_exp(`・`act_expf(` は自前関数なので除外して数える。
+    // 反復は `act_f64_div64_wide` の固定 128 回（`for (int i = 127; i >= 0; i--)`。データ非依存）だけを許す。
+    let full = code_only(SOFT_MSL);
+    let div_body = extract_fn_body(&full, "act_f64_div64_wide").expect("div64_wide");
+    assert!(div_body.contains("for (int i = 127; i >= 0; i--)"));
+    let code = full
+        .replace(div_body, "")
+        .replace("act_f64_exp(", "")
+        .replace("act_expf(", "");
+    for banned in [
+        "threadgroup",
+        "simd",
+        "atomic",
+        "pragma",
+        "double",
+        "float ",
+        "precise::",
+        "fast::",
+        "while (",
+        "while(",
+        "for (",
+        "for(",
+        "exp(",
+    ] {
+        assert!(!code.contains(banned), "soft MSL に `{banned}` があります");
+    }
+    let code = code_only(SOFT_MSL);
+    assert!(code.contains("inline ulong act_f64_exp(ulong x)"));
+    assert!(
+        !code.contains("kernel void"),
+        "soft は関数群だけ（カーネルを持たない）"
+    );
+}
+
+/// 新規 Rust ファイルに `unsafe` が無い。
+#[test]
+fn soft_model_has_no_unsafe() {
+    const MODEL: &str = include_str!("../src/activation_soft_model.rs");
+    assert!(!production_code(MODEL).contains("unsafe"));
 }

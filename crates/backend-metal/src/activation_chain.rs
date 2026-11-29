@@ -3,7 +3,7 @@
 //!
 //! # 役割と呼び出し文脈
 //! [`MetalActivationChain::new`] が forward 3 本（`activation_device_model::forward_kernel_source` の生成
-//! ソース）と backward 3 本（`shaders/activation_chain_backward.metal`）を実行時コンパイルして
+//! ソース）と backward 3 本（`activation_device_model::BACKWARD_MSL_SRC` = soft-f64 ヘルパー + `shaders/activation_chain_backward.metal`）を実行時コンパイルして
 //! パイプラインを保持する。`context_cache::cached_activation_chain` がプロセス内でキャッシュし、
 //! `ops.rs::activation_{forward,backward}_device_impl` からのみ呼ばれる。検査・計画は
 //! `activation_device_model` の純関数モデルが encode より前に済ませる。
@@ -21,8 +21,14 @@
 //! plan を通さずにカーネルを起動する経路を作ってはならない。
 //!
 //! # 数値
-//! forward は Tape（`MetalBackendOps` の演算）と同じ式・同じ `compile_options()`（pragma なし）。
-//! backward は `factor` を f32 で確定してから 1 回だけ `g` を掛ける（`contract(off)`）。
+//! Tape とは bit 一致を目標にする（イシュー #4576）。Sigmoid だけは、Tape が使う macOS の `expf` が正しく
+//! 丸められない入力を持つため、Mac で実測した構成に限り REQ-2 統一複合判定で比べる（所有者決定 2026-11-28。
+//! tolerance・判定式は不変。監査記録 §23.10）。Tanh・GELU の forward は Tape
+//! （`MetalBackendOps` の演算）と同じ式・同じ `compile_options()`（pragma なし）。Sigmoid forward と
+//! backward 3 本は、ホスト libm の `expf`・ホストの f64 `exp`・ホストの f32 演算と最終桁がずれる原因を
+//! 避けるため、整数演算の soft-f64（`shaders/activation_chain_soft_f64.metal`。ホストモデルは
+//! `activation_soft_model`）で Tape と同じ演算列を再現する（Sigmoid forward の `exp` は正しく丸める実装。
+//! Mac 実機の結果は監査記録 §23.10）。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2_metal::{MTLComputeCommandEncoder, MTLSize};

@@ -763,6 +763,9 @@ pub mod relu_mask_model;
 // 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU。イシュー #4522）の検査・計画・生成ソースの純関数モデル。
 // `relu_mask_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI でも単体テストが回る）。
 pub mod activation_device_model;
+// 同部品の Sigmoid forward・backward 3 種を Tape と bit 一致させる soft-f64 ホストモデル（イシュー #4576）。
+// GPU 非依存で cfg なし（Linux CI でも G0 の単体テストが回る）。
+pub mod activation_soft_model;
 // 同部品の起動 API（`activation_chain.rs`。macOS 限定）。
 #[cfg(target_os = "macos")]
 pub mod activation_chain;
