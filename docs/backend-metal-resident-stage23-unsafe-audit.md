@@ -78,8 +78,8 @@
 | MT-10 | LayerNorm backward の dγ・dβ（#4516） | `layer_norm_bwd_dwdb_f32` | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1） | 書き込み先が `grad` の offset（MT-3 の書き込み側）。MT-9 と同じ確認が要る |
 | MT-11 | MHA の softmax forward（#4518） | `softmax_f32_*`（`softmax.rs:219`） | (ii) | 0 | u32 のみだが既存インラインを流用 |
 | MT-12 | MHA の softmax VJP（#4519） | 新設シェーダー | (i)（`unsafe` なし） | 0 | スカラーは u32 のみ |
-| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。**監査の条件**: `shapes_buf` は `constant uint*`（`gather_scatter.metal:331`）で O5 の対象。**不正 id の扱いが未解決**: `gather_f32` は不正 id（負値や範囲外）で黙って `return` し、出力を初期値のままにして status を書かない（`gather_scatter.metal:350-353`）。id がデバイス上にあるとホストは書き込み前に検査できず、§10 A04 の「検査は書き込みより前」は成立しない。実装 PR（#4517）で次のいずれかを確定する: 出力をゼロ確保し不正 id をゼロ行として許容する（CPU 契約が `Err` なら契約違反）／status 付きの新カーネルにする（このとき MT-13 は (iii) ではなく (iv)）／ホスト検査可能な経路に限定する。`gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書くため、ホストが検査済みかを実装時に確認する（推測）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view **#4517 の調査で、前提（`gather_f32` の流用）が成り立たないと分かった（ids が f32 の `[m]` で届き、`gather_f32` は `[m, D]` の int index を要する）。§20 参照** |
-| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset。**監査の条件**: 重複 id の行で競合しない担当割り（行・列所有）にする。不正 id の扱いは MT-13 と同じ（§11.1 の最重要の見落とし）。**#4517 の調査で、MT-13 の前提（`gather_f32` 流用）が成り立たないと分かった。§20 参照** |
+| MT-13 | Embedding forward（#4517） | `gather_f32`（`gather_scatter.rs`） | (iii)（結線の offset 引数化。5 節）＋MT-3 | 0（既存ブロックの変更 1。`gather_scatter.rs:334-337` の offset 0 リテラルを引数へ） | `shapes` は `setBytes` ではなく `shapes_buf: &MetalIndexBuffer`（`gather_scatter.rs:321`）を `setBuffer_offset_atIndex` で結線する（`:337`）。即時複製されるスカラーと違い GPU 完了まで保持が必要なため、`shapes_buf` は `index_buf` と並べて `resources` へ渡す（L1 の対象）。**監査の条件**: `shapes_buf` は `constant uint*`（`gather_scatter.metal:331`）で O5 の対象。**不正 id の扱いが未解決**: `gather_f32` は不正 id（負値や範囲外）で黙って `return` し、出力を初期値のままにして status を書かない（`gather_scatter.metal:350-353`）。id がデバイス上にあるとホストは書き込み前に検査できず、§10 A04 の「検査は書き込みより前」は成立しない。実装 PR（#4517）で次のいずれかを確定する: 出力をゼロ確保し不正 id をゼロ行として許容する（CPU 契約が `Err` なら契約違反）／status 付きの新カーネルにする（このとき MT-13 は (iii) ではなく (iv)）／ホスト検査可能な経路に限定する。`gather_f32` の `thread ulong coords[GS_MAX_RANK]` は `rank > GS_MAX_RANK` や `dim >= rank` でスタックを超えて書くため、ホストが検査済みかを実装時に確認する（推測）。スカラー 3 つ（`rank`・`dim`・`numel`）は `setBytes` の u32。weight が view **#4517 の調査で、前提（`gather_f32` の流用）が成り立たないと分かった（ids が f32 の `[m]` で届き、`gather_f32` は `[m, D]` の int index を要する）。§20 参照**。**§20.6 で区分 (iv)・新設シェーダー `embedding_fwd_f32` へ変更（所有者承認済み）。実装結果は §20.7** |
+| MT-14 | Embedding backward（#4517） | 決定的な順序の f64 蓄積カーネル（新設）。既存 `scatter_add_f32` の加算順が CPU 契約に合うかは**未確認**で、実装時にカーネルを読んで判断する | (i)（合わなければ新設シェーダー。`unsafe` なし）＋MT-3 | 0 | 書き込み先が `grad` の offset。**監査の条件**: 重複 id の行で競合しない担当割り（行・列所有）にする。不正 id の扱いは MT-13 と同じ（§11.1 の最重要の見落とし）。**#4517 の調査で、MT-13 の前提（`gather_f32` 流用）が成り立たないと分かった。§20 参照**。**新設シェーダー `embedding_bwd_f32`（区分 (i)・`unsafe` なし）で実装した（§20.7。`scatter_add_f32` と同じ加算順・精度）** |
 | MT-15 | Sigmoid／Tanh／GELU の fwd・bwd（#4522） | 新設シェーダー（`ew_relu_mask_select_f32` と同型） | (i) | 0 | u32 引数。view 起点は offset 引数で渡す前例あり（`elementwise.rs:624`） |
 | MT-16 | Conv・MHA の GEMM（dW・d_input・projection・QKᵀ・AV） | `gemm.rs` の byte offset 付き経路（`:5675`・`:5941` ほか）・strided 経路 | (ii) | 0 | 既に a／b／bias／c の byte offset を持つ。追加の変更なし |
 | MT-17 | Conv の bias 勾配縮約（#4514） | `gemm_bias_grad_reduce_f32`（`gemm.rs:5783` 付近） | (ii) | 0 | `bias_offset` を持つ |
@@ -178,11 +178,11 @@ MT-3 の不変条件:
 | aarch64-apple-darwin クロスビルド・Mac mini 実機での実行 | 未検証 | 各 M 系 issue・#4520 |
 | view の offset と整列（O3）・ベクトルロードの有無 | 未確認 | MT-3 を使う各 issue（#4514〜#4517） |
 | `u32`／`isize::MAX` の上限（形状・要素数・offset） | 実装時にホストで検査 | 各 M 系 issue |
-| `scatter_add_f32` の加算順が CPU 契約に合うか | 静的には合う（`gather_scatter.metal` の出力定常方式・soft-f64・`j` 昇順。§20.1）。実機は未検証 | #4517・#4520 |
+| `scatter_add_f32` の加算順が CPU 契約に合うか | 静的には合う（`gather_scatter.metal` の出力定常方式・soft-f64・`j` 昇順。§20.1）。#4517 は新設の `embedding_bwd_f32` で同じ加算順・精度を再現した（ホスト逐語モデルが CPU 部品と bit 一致。§20.7）。実機は未検証 | #4520 |
 | MHA の head 分割・結合が strided GEMM で表せるか | 未確認 | #4518 |
 | 範囲外の `residual_add_device_tracked` の Metal 実装 | 追跡先なし | main の判断 |
 | MT-3・生存前提の変更の承認 | 承認済み（2026-11-27。§12） | #4512 |
-| 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | #4517 は所有者の承認待ち（§20。条件 4 により実装を停止） | #4517・#4515 の実装 PR |
+| 不正 id（デバイス上）の扱い（MT-13・MT-14。§11.1） | #4517 は案 (A) を所有者が承認済み（2026-11-28。§20.6）。実装済み（§20.7）。実機は未検証 | #4517・#4520（#4515 は別途） |
 
 ## 10. OWASP 対応
 
@@ -646,7 +646,7 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 
 ## 20. #4517（Embedding forward・backward）の不正 id の扱い: 所有者への承認依頼
 
-この節はコード変更を伴わない。`unsafe` の増減はない。**不正 id の扱いは未承認**で、§12 条件 4 に従い #4517 の実装を停止した。#4517 の受入基準（実装・bit 一致）は未達で、所有者の判断待ちのまま open に残す。承認の有無を事実以上に書かない。作成時は §17 だったが、兄弟 issue の節と衝突したため §20 へ振り直した。
+§20.1〜§20.5 は承認依頼の時点（コード変更なし）の記録で、そのまま残す。**案 (A) は所有者が 2026-11-28 に承認した**（§20.6）。実装結果は §20.7、再監査は §20.8。実機（MSL のコンパイルと bit 一致の実測）は未検証で、#4520 で取る。承認の有無を事実以上に書かない。作成時は §17 だったが、兄弟 issue の節と衝突したため §20 へ振り直した。
 
 ### 20.1 調査で確定した事実（基準 `origin/main` 9c9215a2e）
 
@@ -699,6 +699,38 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 
 - 静的な調査だけ。Metal 実機・MSL のコンパイルは**未実施**。security-auditor の再監査は、本節についてはコード変更がないため未実施
 - 承認前のため、#4520（実機記録）・#4521（`fit_on` 解放）は対象外
+
+### 20.6 所有者の承認（2026-11-28）
+
+所有者は #4517 のコメント（<https://github.com/Fandhe-AI/fandhe-ai/issues/4517#issuecomment-7237564168>。チャットでの回答「承認します」）で、案 (A) を承認した。承認の範囲は次のとおりで、これを超える変更は含まない。
+
+- status 付きの新設シェーダー 2 本（`shaders/embedding_resident.metal`）。view の起点は u32 の offset 引数（MT-3 は使わない）。結線は MT-1・MT-2・`encode_with_status` だけで、**新しい `unsafe` は 0**
+- 受け入れた 3 点: (1) 不正 id を `token` 経由で遅れて通知する（CPU 契約との差）、(2) MT-13 を新設シェーダー（区分 (iv)）へ変える、(3) フック doc を CE と同じ形に改める
+- (C)（tensor-core の契約変更と `unsafe` の新設）は採らない。CUDA の N-6 と扱いをそろえる
+- 実装 PR は §12 の条件（REQ-8・新規 `unsafe` なし・既存 MSL 不変〈条件 6〉）を守り、security-auditor の再監査の結果を本節に追記する。実機テストは `#[ignore]` に分け、Mac mini で main が回す
+
+### 20.7 実装結果（#4517）
+
+| 項目 | 内容 |
+|------|------|
+| 新設 | `shaders/embedding_resident.metal`（`embedding_fwd_f32`・`embedding_bwd_f32`。ヘルパー `emb_f64_*` は `gather_scatter.metal::gs_f64_*`、`emb_decode_id` は `cross_entropy.metal::ce_decode_target` の接頭辞だけを変えた逐語複製。既存の `.metal` は変更なし）、`embedding_device_model.rs`（`plan_*`・ホスト逐語モデル）、`embedding_resident.rs`（macOS 限定の encode 2 本）、`context_cache::cached_embedding_resident`、`ops.rs` のオーバーライド 2 つ（`_into` は実装せず `Unsupported`。チェーンは確保版へ落ちる） |
+| `unsafe` | `crates/backend-metal/src` の `unsafe {`／`unsafe fn`／`unsafe impl`／`unsafe extern`（§16.1 と同じ数え方）は **184 → 184（増減 0）** |
+| §4.3 L1〜L4 | `resources` に ids・weight・出力（backward は ids・g・grad）を渡す（L1）。`token` は `encode_with_status` が同一ロック区間で登録（L3）。`m == 0` のダミーはプールから確保し GPU 完了まで繰り延べて返る（L4）。SAFETY 文言の変更なし（L2） |
+| §11.1 (a)〜(d) | (a) 各スレッドは自分の 1 要素だけを書く（重複 id でも競合しない）。(b) 添字は `ulong` で、id は bit 列だけで復号し不正値では weight・grad を索引しない。(c) 早期 return は `gid >= numel`／`gid >= total` の 1 形だけ。(d) barrier・simdgroup・threadgroup memory・pragma なし。`numel == 0`・`V*D == 0` では dispatch しない |
+| REQ-8 | カーネル側の手動境界検査を維持。ホストは `plan_*` で rank・形状・layout・`padding_idx < V`・`checked_*` の offset・view の範囲・u32 上限（`i32::MAX`）・`grad` と ids・g の別名を、最初の確保・`cached_context()`・encode より前に検査する（`tests/embedding_resident_source_evidence.rs` が順序を固定） |
+| 空形状 | CUDA の表にそろえる: `V == 0 && m > 0` は `InvalidArgument`、`m*D == 0` の確保版は空の `[m, D]`（dispatch なし）、`m > 0 && D == 0` は ids を検査しない、backward の `m == 0 && V*D > 0` は範囲を +0 で上書き（ダミーを結線）、`V*D == 0` は何も書かない |
+| bit 一致の静的な根拠 | forward は行の bit コピー。backward は `scatter_add_f32` と初期値（+0）・加算順（`i` 昇順）・丸め（最後に 1 回 narrow）が同じ。加算が 1 回でも bit コピーへ近道しない。padding 行は +0。Linux の単体テストで、カーネルの逐語ホストモデルが `CpuBackendOps::embedding_*_device_tracked` と bit 一致すること（重複 id・padding あり／なし・RowMajor／Transposed・非ゼロ offset・NaN／±0／±inf／非正規化数）と、復号が CPU の規則と一致すること（境界ビット列の網羅＋乱択）を固定した |
+
+**確認事項（承認の文言そのままではない選択。所有者への申し送り）**
+
+1. 不正 id があるときの backward の `grad`: §20.2 (A) は「どの行にも一致せず `status = 1`」と書くが、承認コメントは CUDA（範囲全体を NaN）と扱いをそろえるとする。全スレッドが ids を全走査するので、「不正 id が 1 つでもあれば、そのスレッドの要素を NaN にして `status = 1`」とし、両方を満たした（範囲全体が NaN になる。padding 行も）。どちらの形でも `token` が立てばチェーンは poison するので安全性は変わらない
+2. §20.3 は「atomic なし」と書くが、`status` の書き込みは `cross_entropy.metal` と同じ relaxed store（複数スレッドが同じ値 1 を書くだけ）になる。fetch 系・barrier は使わない
+
+**検証状況**: Linux の単体テスト（モデル 6 件・証跡 5 件・既存 712 件）・clippy（Linux と `aarch64-apple-darwin`）・クロス型検査（backend-metal の tests と facade の lib tests）は pass。**未検証**: Metal 実機での MSL のコンパイルと実行、Tape との bit 一致の実測（`tests/embedding_device_real_device.rs`・facade の `train_step_chain_embedding_tests_4388::metal` は #4520 で実行。`METAL_REQ2_MEASURED` には何も登録していないので全構成が bit 一致を要求する）。backward は O(V·D·m) で、性能は未計測（対象外）。`fit_on` の E1 と `DeviceFitCaps` の Metal 層フラグは変えていない（#4521）。
+
+### 20.8 security-auditor の再監査
+
+実装エージェントの実行環境から security-auditor へ委譲できなかったため、**独立した再監査は本節の作成時点では未実施**（承認の条件どおり、PR のレビューまたは main が実施して本節へ追記する）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` に漏れがないか (c) 新設 MSL が §11.1 (a)〜(d) を満たすか (d) `unsafe` の純増が 0 か (e) 生成ソースが `compile_options()` を迂回していないか、に加えて、複製したヘルパーが元と一致すること（証跡テストで機械検査済み）と `status` の relaxed store の扱い。
 
 ## 21. 事後監査と所有者の追認（2026-11-28）
 

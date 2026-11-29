@@ -2174,6 +2174,170 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
+    /// [`BackendOps::embedding_forward_device_tracked`] の Metal 実装本体（イシュー #4517。親 #4488。
+    /// 方式の承認は監査記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §20）。
+    ///
+    /// 検査（device・ハンドル型・rank・view の範囲・u32 上限）は純関数 `plan_embedding_forward` が、
+    /// 最初の確保と `cached_context()` より前に済ませる（A03・REQ-8）。続いて出力を
+    /// `static_metal_memory()` で確保し、新設の `embedding_fwd_f32` を待たない encode で積む。
+    /// 不正 id はカーネルが出力を NaN にして `status` を立て、同期完了時に `token` へ `InvalidArgument` が
+    /// 登録される（CPU の「書き込み前に拒否」との契約差。所有者承認済み）。`m * D == 0` は起動せず空の
+    /// `[m, D]` を返す。数値は Tape の `Var::embedding`（gather）と同じ行コピーで bit 一致を目標とする
+    /// （実機は未検証）。新規 `unsafe` はない。
+    fn embedding_forward_device_impl(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        use crate::conv_forward_model::ViewSpec;
+        use crate::embedding_device_model::plan_embedding_forward;
+        use crate::embedding_resident::EmbForwardBuffers;
+
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let ids_handle = ln_handle_of(&ids)?;
+        let w_handle = ln_handle_of(&weight)?;
+        let plan = plan_embedding_forward(
+            ViewSpec {
+                shape: ids.shape(),
+                offset: ids.offset(),
+                buf_len: len_of(ids_handle),
+            },
+            ViewSpec {
+                shape: weight.shape(),
+                offset: weight.offset(),
+                buf_len: len_of(w_handle),
+            },
+        )?;
+        let mem = static_metal_memory()?;
+        if plan.numel == 0 {
+            return mem.alloc_zeroed(&plan.out_shape);
+        }
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "embedding_forward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let ids_buf = ids_handle.buffer.as_ref().ok_or_else(|| missing("ids"))?;
+        let w_buf = w_handle.buffer.as_ref().ok_or_else(|| missing("weight"))?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let emb = context_cache::cached_embedding_resident(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let out_dev_buf = mem.alloc_zeroed(&plan.out_shape)?;
+        let out_buf = metal_buffer_ref(&out_dev_buf, "embedding_forward_device: output")?;
+        emb.encode_forward_tracked(
+            &ctx,
+            &plan,
+            EmbForwardBuffers {
+                ids: ids_buf,
+                weight: w_buf,
+                out: out_buf,
+            },
+            token,
+        )
+        .map_err(map_metal_error)?;
+        Ok(out_dev_buf)
+    }
+
+    /// [`BackendOps::embedding_backward_device_tracked`] の Metal 実装本体（イシュー #4517）。
+    ///
+    /// 検査は `plan_embedding_backward` と `grad` の別名検査（`grad` の裏の MTLBuffer が ids・g と同一なら
+    /// `InvalidArgument`。O6）を、最初の確保・encode より前に済ませる。`grad[offset, offset + V*D)` を
+    /// `embedding_bwd_f32` が**上書き**する（soft-f64 の逐次加算＝Tape の `scatter_add_f32` と同じ加算順・
+    /// 精度。範囲の外は書かない）。`m == 0 && V*D > 0` も範囲の上書き（+0）が要るので起動し、ids・g の
+    /// 実バッファが無いときは 1 要素のダミーを結線する。待たない。不正 id はカーネルが NaN にして `status`
+    /// を立て、同期完了時に `token` へ登録される。新規 `unsafe` はない。
+    fn embedding_backward_device_impl(
+        &self,
+        ids: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        use crate::buffer::MetalBuffer;
+        use crate::conv_forward_model::ViewSpec;
+        use crate::embedding_device_model::plan_embedding_backward;
+        use crate::embedding_resident::EmbBackwardBuffers;
+
+        let len_of =
+            |h: &MetalBufferHandle| h.buffer.as_ref().map_or(0, crate::buffer::MetalBuffer::len);
+        let ids_handle = ln_handle_of(&ids)?;
+        let g_handle = ln_handle_of(&g)?;
+        if grad.device() != Device::Metal {
+            return Err(BackendError::DeviceMismatch);
+        }
+        let grad_numel = grad.numel();
+        let grad_handle = grad
+            .downcast_handle::<MetalBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
+        let plan = plan_embedding_backward(
+            ViewSpec {
+                shape: ids.shape(),
+                offset: ids.offset(),
+                buf_len: len_of(ids_handle),
+            },
+            ViewSpec {
+                shape: g.shape(),
+                offset: g.offset(),
+                buf_len: len_of(g_handle),
+            },
+            g_layout,
+            target,
+            grad_numel,
+        )?;
+        if plan.total == 0 {
+            return Ok(());
+        }
+        let missing = |what: &str| {
+            BackendError::DeviceAllocationFailed(format!(
+                "embedding_backward_device: {what} buffer has numel > 0 but no device allocation"
+            ))
+        };
+        let grad_buf = grad_handle.buffer.as_ref().ok_or_else(|| missing("grad"))?;
+        // 別名検査（多層防御。確保・encode より前）。実バッファがあるものだけを比べる。
+        let buf_id = |b: &MetalBuffer| std::ptr::from_ref(b.raw()).cast::<()>() as usize;
+        let mut alias_others: Vec<(&'static str, usize)> = Vec::new();
+        if let Some(b) = ids_handle.buffer.as_ref() {
+            alias_others.push(("ids", buf_id(b)));
+        }
+        if let Some(b) = g_handle.buffer.as_ref() {
+            alias_others.push(("g", buf_id(b)));
+        }
+        crate::mha_device_model::check_grads_not_aliased(buf_id(grad_buf), &alias_others)?;
+
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
+        let emb = context_cache::cached_embedding_resident(&ctx).map_err(launch)?;
+        // `m == 0` のとき ids・g は読まれない。実バッファが無いので 1 要素のダミーを結線する
+        // （GPU 完了まで繰り延べてプールへ返る。L4）。
+        let dummy = if plan.m == 0 {
+            Some(MetalBuffer::alloc_zeroed_pooled(&ctx, 1).map_err(launch)?)
+        } else {
+            None
+        };
+        let (ids_buf, g_buf) = match dummy.as_ref() {
+            Some(d) => (d, d),
+            None => (
+                ids_handle.buffer.as_ref().ok_or_else(|| missing("ids"))?,
+                g_handle.buffer.as_ref().ok_or_else(|| missing("g"))?,
+            ),
+        };
+        emb.encode_backward_tracked(
+            &ctx,
+            &plan,
+            EmbBackwardBuffers {
+                ids: ids_buf,
+                g: g_buf,
+                grad: grad_buf,
+            },
+            token,
+        )
+        .map_err(launch)
+    }
+
     /// [`BackendOps::adam_step_device`]／
     /// [`BackendOps::adam_step_device_tracked`] 共通の検証・ディスパッチ
     /// 本体（イシュー #2070。`sgd_step_device_impl` と同じ二重化回避
@@ -5532,6 +5696,37 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.cross_entropy_loss_backward_device_impl(logits, targets, scale, token)
+    }
+
+    /// 常駐チェーンの Embedding forward の Metal オーバーライド（イシュー #4517）。encode のみで待たない。
+    /// `embedding_forward_device_into_tracked` は既定（`Unsupported`）のまま: チェーンは部品単位で確保版へ
+    /// 落ちて成立する（CE と同じ）。
+    ///
+    /// # Metal の契約差（#4517。所有者承認済み。監査記録 §20）
+    /// 不正な ids（非有限・非整数・負・`>= V`）は書き込み前の `InvalidArgument` ではなく、カーネル内の復号で
+    /// 該当行の全要素を NaN にし、同期完了時に `token` へ `InvalidArgument` が登録される（`_tracked` 自体は
+    /// `Ok`）。
+    fn embedding_forward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        weight: DeviceBufferView<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        self.embedding_forward_device_impl(ids, weight, token)
+    }
+
+    /// 常駐チェーンの Embedding backward の Metal オーバーライド（イシュー #4517）。契約差・`_into` の扱いは
+    /// [`Self::embedding_forward_device_tracked`] と同じ。不正 id があると `grad` の範囲全体が NaN になる。
+    fn embedding_backward_device_tracked(
+        &self,
+        ids: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        g_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.embedding_backward_device_impl(ids, g, g_layout, target, grad, token)
     }
 
     /// dW の GEMM（デバイス入力版。イシュー #3220）。非 tracked 版は復帰時点で

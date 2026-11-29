@@ -21,8 +21,9 @@
 //! 参照との REQ-2 統一複合判定へ切り替え、決定記録 §17 に実測として書く（本ファイルの構成はすべて bit 一致する）。
 //!
 //! # 範囲外
-//! CUDA・Metal・ROCm の Embedding 部品、ROCm の LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）なので
-//! `#[ignore]` の実機テストも置かない。CUDA の LayerNorm 部品は #4505、Metal は #4516 で実装済みで、実機比較は
+//! ROCm の Embedding・LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）なので `#[ignore]` の実機テストも
+//! 置かない。Embedding 部品は CUDA が #4506、Metal が #4517 で実装済みで、実機比較は
+//! `train_step_chain_embedding_tests_4388` の `cuda`・`metal` モジュールが担う（系列入力は #4491 の CPU のみ）。CUDA の LayerNorm 部品は #4505、Metal は #4516 で実装済みで、実機比較は
 //! `train_step_chain_layer_norm_tests_4387` の `cuda`・`metal` モジュールが担う。`fit_on` は Embedding を引き続き `Unsupported` で拒否する。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
