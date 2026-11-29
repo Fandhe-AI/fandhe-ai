@@ -998,4 +998,26 @@ facade のみの変更で、`unsafe`・依存・シェーダーの追加はな�
 - `crates/backend-metal/src` の `unsafe`（`unsafe {`・`unsafe fn`・`unsafe impl`・`unsafe extern`）は 184 → 184（増減 0。§17.1 と同じ数え方）。facade も純増 0。
 - §19.4 の「#4520／#4521 で `resident_activations` を true」とは異なる判断をした: 本 issue の受け入れ条件は段階 2・3 の層で、`fit_on` 層の Metal 活性化の結合テストが無いため false のまま。開けるかは所有者の判断。
 - 新設した E1 の検査は 2 つ（CNN・ノード経路の Adam 拒否 `node_chain_adam`、LayerNorm の `hidden <= 2^24`）。いずれも拒否側（fail-closed）に倒す検査で、受理範囲を広げるものではない。
-- security-auditor の監査: 本変更では未実施（自動運転のため。facade のみで新規 `unsafe` が 0 であることを数えて確認した）。実施済みとは扱わない。
+- security-auditor の監査（head 0f876026eb84bb560620624a485f1295fafe3dc6・読み取り専用・2026-11-29）: 実施済み。結論は P0・P1 なし。
+  - `crates/backend-metal/src` の `unsafe (\{|fn|impl|extern)`（`git grep -hE` の行数。§17.1 の数え方とは別で絶対値は 184 と一致しない）は main 193 → head 193（差 0）。PR の追加行にも一致は 0 行。facade・autodiff も純増 0。
+  - 能力表 `metal_fit_caps` を backend 側の検証と突き合わせた。確認した検証は次の 3 つ。これがあるので E1 を開いても未検証の形状は渡らない。
+    - LayerNorm: hidden 上限（2^24。`layer_norm_device_model::LN_DEVICE_MAX_HIDDEN_EXACT_F32` を参照）
+    - Embedding: 次元上限と `checked_mul` による桁あふれ検査、不正 id を NaN・status で返す経路
+    - MHA・CNN: plan 段階の検証
+  - 活性化・TransformerEncoder・Mean・ノード経路の Adam は拒否のまま。
+  - 本番経路に新規の unwrap/expect・算術はなく、依存・workflow・秘密情報の変更もない。
+  - Metal 実機の `#[ignore]` テスト（`fit_on_cnn_tests_4494::metal`・`fit_on_seq_layers_tests_4495::metal`・`fit_on_mha_mix_tests_4536::metal`）は Mac mini（Apple M4）で実行した。
+  - head 0f876026e の結果は 13 件 pass、4 件 fail。fail は CE 構成の 4 件で、同一デバイスの Tape 参照と bit 一致しなかった。
+    - `metal_cnn_ce_matches_tape_reference_with_step_lr`
+    - `metal_cnn_validation_and_accuracy_match_tape_reference`
+    - `metal_early_stopping_restore_and_checkpoint_match_reference_epochs`
+    - `metal_seq_layers_match_the_same_device_tape_reference` の構成 A
+  - 承認記録 #4361 issuecomment-7088709078 の決定 2 に従い、CE 構成の浮動小数点値を同一デバイスの Tape 参照と REQ-2 統一複合判定で比べるよう変えた。CUDA の `on_cuda_ce` と同じ形で、tolerance は変えていない。MSE 構成と離散結果は完全一致のまま。
+  - 変更後（a84a4a26d）は 3 モジュール 16 件がすべて pass した。
+  - CE の bit 不一致と最大絶対誤差は次のとおり。いずれも REQ-2 で合格した。
+    | テスト | bit 不一致 | 最大絶対誤差 |
+    |---|---|---|
+    | CNN ce step_lr | 395/1172・316/1172 | 2.4e-7 |
+    | CNN ce validation | 320/1172 | 1.2e-7 |
+    | 系列 A | 19/156・29/156 | 6.0e-8 |
+  - MSE 構成（CNN mse、系列 B・C・D、MHA 混在 4 構成）は Tape 参照と bit 一致（不一致 0）。
