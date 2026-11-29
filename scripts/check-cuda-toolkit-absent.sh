@@ -11,6 +11,8 @@
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の build-no-cuda-toolkit ジョブ（self-test → assert の順で呼ぶ）
+#   - .github/workflows/ci.yml の verification-gates ジョブ（assert のみ。PR で省く
+#     build-no-cuda-toolkit の cargo test の代わりに、ゲートの release テストの前提を確かめる）
 #   - Makefile の build-no-cuda ターゲット（CI と同一判定をローカル再現。probe でスキップ分岐）
 #
 # 判定対象は toolkit の構成物に限定する（ドライバ libcuda.so は対象外。TASK-1.7d の主旨は

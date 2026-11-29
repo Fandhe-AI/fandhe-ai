@@ -139,6 +139,11 @@
 # runner の toolkit 搭載状況に関わらず常に green になるため、「toolkit 非搭載環境での
 # ビルド成立」という TASK-1.7 の維持条件（cudarc の dynamic-loading 動的ロード契約）を
 # 暗黙の前提のまま検証されないリスクがある。本ジョブはその前提自体を機械検査に変える。
+# 本ジョブの debug・既定 feature の cargo test は main への push だけで実行し、PR では
+# 省く（PR の待ち時間短縮。組織の CI 方針 Fandhe-AI/actions#227「PR は差分・main は全体」）。
+# PR での「toolkit／ROCm 非搭載環境での実行成立」は、同じ assert を行う verification-gates
+# ジョブの cargo test --release（既定 feature）が担う（下の build-no-cuda-toolkit ジョブの
+# コメント参照）。
 #
 # build ジョブ（TASK-2.1b・イシュー #50）は「両プラットフォームで cargo build が green」
 # という受け入れ条件に対応する。本ワークフローは macOS runner を一切使用せず全ジョブ
@@ -645,6 +650,21 @@ jobs:
   # cudarc の dynamic-loading 経由で CudaDevice::is_available() が false に縮退し、
   # CudaError::DriverUnavailable へ型付きエラーとして落ちる分岐（panic しない契約）と、
   # backend-cpu・tensor-core を含む workspace 全体の実行成立を担保する。
+  #
+  # PR では本ジョブの cargo test を省き、main への push（PR 以外のイベント）だけで実行する
+  # （PR の待ち時間短縮。組織の CI 方針 Fandhe-AI/actions#227「PR は差分・main は全体」）。
+  # 本ジョブの cargo test（debug・既定 feature）は PR では次の 2 つと重複するため:
+  #   - 既定 feature のテストを toolkit／ROCm 非搭載環境で実行すること: verification-gates
+  #     ジョブが同じ assert（scripts/check-cuda-toolkit-absent.sh・scripts/check-rocm-absent.sh）
+  #     の後に cargo test --workspace --release（既定 feature）を実行する
+  #   - debug_assertions・overflow-checks 付きでの実行: rust-ci / cargo test
+  #     （`--workspace --all-features`・debug）が実行する
+  # crates/ に `cfg(debug_assertions)` で分岐するコードは無い（2026-11-30 時点）。feature 無効時
+  # だけのコード（backend-cuda・backend-metal の `not(feature = "internal-diagnostics")`）は
+  # verification-gates の既定 feature の release テストが通る。PR で残る差は、その既定 feature
+  # だけのコードの中の `debug_assert!`・overflow-checks を debug で通さないことで、これは
+  # main への push の本ジョブが検査する。ジョブ・cargo build・cargo clippy のステップは PR でも
+  # 従来どおり実行する（ジョブ名〈required context〉は変えない）。
   # --------------------------------------------------
   build-no-cuda-toolkit:
     name: cargo build / test (CUDA toolkit 非搭載検証)
@@ -746,8 +766,10 @@ jobs:
       # 「ビルド成立」だけでなく「実行成立」（DriverUnavailable への型付きエラー縮退・
       # backend-cpu 経由の演算実行を含む）を検証する。実機必須テストは #[ignore] 分離済み
       # のため非搭載 runner でも green になる設計（.claude/rules/coding-rust.md）。
+      # PR では省き、PR 以外（main への push）でだけ実行する（`!=` にするのは将来トリガーを
+      # 足しても実行側へ倒すため。理由と PR での代替は本ジョブ直上のコメント参照）。
       - name: cargo test（toolkit 非搭載）
-        if: steps.detect.outputs.has_cargo == 'true'
+        if: steps.detect.outputs.has_cargo == 'true' && github.event_name != 'pull_request'
         run: cargo test --workspace --locked
 
       # イシュー #2299: workspace は resolver = "3" のため
@@ -1301,6 +1323,19 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: bash scripts/ci-detect.sh
+
+      # fail-closed: CUDA toolkit・ROCm の非搭載を確かめてからゲートを回す。PR では
+      # build-no-cuda-toolkit ジョブの cargo test（debug・既定 feature）を省くため、
+      # 「toolkit／ROCm 非搭載環境での既定 feature のテストの実行成立」（TASK-2.3・#56・#3154）は
+      # 本ジョブのゲート 2/3（cargo test --release・既定 feature）が担う（build-no-cuda-toolkit
+      # ジョブ直上のコメント参照）。検査ロジックは build-no-cuda-toolkit ジョブと同じ単一ソースで、
+      # self-test は同ジョブが PR でも実行する。scripts/run-verification-gates.sh には入れない
+      # （`make verification-gates`・verification-gate-bench.yml は GPU 搭載環境でも動かすため）。
+      - name: CUDA toolkit 非搭載の検証
+        run: bash scripts/check-cuda-toolkit-absent.sh assert
+
+      - name: ROCm 非搭載の検証
+        run: bash scripts/check-rocm-absent.sh assert
 
       # ubuntu-latest は rustup プリインストール済みのため実質 no-op で通過し、
       # rust-toolchain.toml（stable + rustfmt/clippy）へ同期する（build ジョブと同一方針。

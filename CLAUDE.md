@@ -39,7 +39,7 @@ fandhe-ai/
 │   ├── ci-detect.sh         # ci.yml 各ジョブの detect ステップ（Cargo.toml 有無・PR が docs のみなら cargo 系を省く）
 │   ├── ci-prune-target.sh   # ci.yml の target キャッシュ保存前に workspace メンバー成果物を削除（依存 crate の成果物のみ残す。CI 専用）
 │   ├── check-forbidden-deps.sh # 依存禁止リストの検査ロジック（ci.yml・Makefile 共用。TASK-1.2）
-│   ├── check-rocm-absent.sh # ROCm 非搭載の fail-closed 検査（probe／assert／self-test。ci.yml の build-no-cuda-toolkit ジョブ・build-no-cuda.sh 共用）
+│   ├── check-rocm-absent.sh # ROCm 非搭載の fail-closed 検査（probe／assert／self-test。ci.yml の build-no-cuda-toolkit・verification-gates ジョブ・build-no-cuda.sh 共用）
 │   ├── check-workflow-runner-policy.sh # self-hosted runner 逆戻り防止の fail-closed 契約検査の呼び出し面（ci.yml・Makefile 共用）
 │   ├── check-workflow-runner-policy.py # 同検査の本体（python3 標準ライブラリのみの自前 YAML サブセットパーサー方式。追加依存なしで表記トリック迂回を遮断）
 │   ├── tally-compat-tracker.py # 追跡表 docs/compat-matrix-ari-tracker.md の形式検査と行別残件の集計（python3 標準ライブラリのみ・--self-test つき・CI 非接続。手動実行）

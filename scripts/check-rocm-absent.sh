@@ -10,6 +10,8 @@
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の build-no-cuda-toolkit ジョブ（self-test → assert）
+#   - .github/workflows/ci.yml の verification-gates ジョブ（assert のみ。PR で省く
+#     build-no-cuda-toolkit の cargo test の代わりに、ゲートの release テストの前提を確かめる）
 #   - scripts/build-no-cuda.sh（make build-no-cuda。probe でスキップ分岐）
 #
 # 判定対象（ROCm の構成物）:
