@@ -306,9 +306,12 @@ fn non_cpu_devices_reject_transformer_encoder_by_caps() {
         .fit_on_layer_plan("Sequential::fit_on")
         .expect("TEL → Flatten → Linear は E1 の層判定を通る");
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
-    let devices = vec![Device::Cuda(0)];
+    // Metal は macOS でだけ列に入れる。cfg ごとに配列を宣言し、可変束縛と
+    // Linux での unused_mut を避ける。
+    #[cfg(not(target_os = "macos"))]
+    let devices = [Device::Cuda(0)];
     #[cfg(target_os = "macos")]
-    devices.push(Device::Metal);
+    let devices = [Device::Cuda(0), Device::Metal];
     for d in devices {
         let msg = match plan.check_device_layers(d, "ctx") {
             Err(BackendError::Unsupported(m)) => m,
