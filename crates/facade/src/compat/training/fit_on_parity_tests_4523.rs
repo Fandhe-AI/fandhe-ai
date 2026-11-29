@@ -78,6 +78,32 @@ struct Norm {
     val_loss: Vec<f32>,
     params: Vec<f32>,
     val_logits: Vec<Tensor<f32>>,
+    /// epoch ごとの検証 accuracy（`Metrics::Accuracy` を指定した構成だけ `Some`。決定記録 §10 (iii)）。
+    val_acc: Option<Vec<f32>>,
+}
+
+/// `History::val_metrics` から epoch ごとの accuracy を取り出す（指標なしなら `None`。未記録は NaN にして不一致で落とす）。
+fn hist_accuracy(h: &History) -> Option<Vec<f32>> {
+    (!h.val_metrics.is_empty()).then(|| {
+        h.val_metrics
+            .iter()
+            .map(|m| m.accuracy.unwrap_or(f32::NAN))
+            .collect()
+    })
+}
+
+/// Tape 参照側の accuracy。実装の集計に頼らず、epoch ごとの検証 logits と検証ラベルから独立に求める
+/// （検証は shuffle しないので、各 epoch の logits バッチを順に連結した行順がラベル順に一致する）。
+fn independent_accuracy(logits: &[Tensor<f32>], labels: &[i32], epochs: usize) -> Vec<f32> {
+    let per_epoch = logits.len() / epochs.max(1);
+    logits
+        .chunks(per_epoch.max(1))
+        .map(|chunk| {
+            let classes: Vec<i32> = chunk.iter().flat_map(argmax_classes).collect();
+            let correct = classes.iter().zip(labels).filter(|(c, l)| c == l).count();
+            (correct as f64 / labels.len().max(1) as f64) as f32
+        })
+        .collect()
 }
 
 fn flat_all(ts: &[Tensor<f32>]) -> Vec<f32> {
@@ -114,14 +140,22 @@ fn compare(rec: &mut Rec, mode: Mode, same_device: bool, ce: bool, a: &Norm, b: 
     let (la, lb) = (flat_all(&a.val_logits), flat_all(&b.val_logits));
     rec.cmp("val_logits", mode, &la, &lb);
     if ce && !a.val_logits.is_empty() && a.val_logits.len() == b.val_logits.len() {
-        let ca: Vec<Vec<i32>> = a.val_logits.iter().map(argmax_classes).collect();
-        let cb: Vec<Vec<i32>> = b.val_logits.iter().map(argmax_classes).collect();
         let premise = || {
             a.val_logits
                 .iter()
                 .zip(&b.val_logits)
                 .all(|(x, r)| classes_decidable(x, r))
         };
+        match (&a.val_acc, &b.val_acc) {
+            (None, None) => {}
+            (Some(x), Some(y)) => {
+                rec.require("val_accuracy_len", x.len() == y.len());
+                rec.judged("val_accuracy", mode == Mode::Bits, premise, x, y);
+            }
+            _ => rec.require("val_accuracy_presence", false),
+        }
+        let ca: Vec<Vec<i32>> = a.val_logits.iter().map(argmax_classes).collect();
+        let cb: Vec<Vec<i32>> = b.val_logits.iter().map(argmax_classes).collect();
         rec.judged("val_classes", mode == Mode::Bits, premise, &ca, &cb);
     }
 }
@@ -178,6 +212,7 @@ fn cnn_dev_norm(d: &super::fit_on_cnn_tests_4494::DevRun) -> Norm {
                 .collect::<Vec<_>>(),
         ),
         val_logits: d.val_log.iter().map(|v| v.logits.contiguous()).collect(),
+        val_acc: hist_accuracy(&d.hist),
     }
 }
 
@@ -193,6 +228,7 @@ fn cnn_ref_norm(r: &super::fit_on_cnn_tests_4494::RefRun) -> Norm {
             .map(|p| flat_all(p))
             .unwrap_or_default(),
         val_logits: r.val_logits.clone(),
+        val_acc: None,
     }
 }
 
@@ -210,6 +246,7 @@ fn cnn_host_norm<T: RefTarget>(s: &Setup<'_, T>, metrics: &[Metrics]) -> Norm {
     let hist = model
         .fit_with_metrics(s.x, s.y, cfg, s.val, &mut [], metrics)
         .expect("host fit");
+    let val_acc = hist_accuracy(&hist);
     Norm {
         batches: TRAIN_BATCH_LOG.with(|l| l.borrow_mut().take().unwrap_or_default()),
         step_loss: Vec::new(),
@@ -227,6 +264,7 @@ fn cnn_host_norm<T: RefTarget>(s: &Setup<'_, T>, metrics: &[Metrics]) -> Norm {
             .iter()
             .map(|v| v.logits.contiguous())
             .collect(),
+        val_acc,
     }
 }
 
@@ -238,13 +276,26 @@ enum Kind {
     LongRun,
 }
 
-fn cnn_case<T: RefTarget>(label: &str, s: &Setup<'_, T>, metrics: &[Metrics], kind: Kind) {
+fn cnn_case<T: RefTarget>(
+    label: &str,
+    s: &Setup<'_, T>,
+    metrics: &[Metrics],
+    val_labels: Option<&[i32]>,
+    kind: Kind,
+) {
     let device = current();
     let _g = rng_lock();
     for _ in 0..RETRIES {
         let d = fit_on_run(s, vec![], metrics).expect("fit_on");
         let (mode, same, other) = match kind {
-            Kind::Tape => (mode_for(device, label), true, cnn_ref_norm(&ref_run(s))),
+            Kind::Tape => {
+                let mut r = cnn_ref_norm(&ref_run(s));
+                // Tape 参照の accuracy は、検証ラベルと logits から独立に求める。
+                if let Some(l) = val_labels.filter(|_| metrics.contains(&Metrics::Accuracy)) {
+                    r.val_acc = Some(independent_accuracy(&r.val_logits, l, s.epochs));
+                }
+                (mode_for(device, label), true, r)
+            }
             Kind::CpuFit | Kind::LongRun => (Mode::Req2, false, cnn_host_norm(s, metrics)),
         };
         let dn = cnn_dev_norm(&d);
@@ -275,8 +326,8 @@ fn run_cnn_cases(kind: Kind) {
             step_lr: false,
             epochs,
         };
-        cnn_case(&format!("cnn_mse_{tag}"), &mk(false), &[], kind);
-        cnn_case(&format!("cnn_mse_val_{tag}"), &mk(true), &[], kind);
+        cnn_case(&format!("cnn_mse_{tag}"), &mk(false), &[], None, kind);
+        cnn_case(&format!("cnn_mse_val_{tag}"), &mk(true), &[], None, kind);
         let sc = Setup::<i32> {
             x: &x,
             y: &yc,
@@ -289,6 +340,7 @@ fn run_cnn_cases(kind: Kind) {
             &format!("cnn_ce_val_acc_{tag}"),
             &sc,
             &[Metrics::Accuracy],
+            Some(yvc.as_slice().expect("labels contiguous")),
             kind,
         );
     }
@@ -304,6 +356,7 @@ fn seq_dev_norm(o: &super::fit_on_seq_layers_tests_4495::Out) -> Norm {
         val_loss: o.history.val_loss.clone(),
         params: flat_all(&o.params),
         val_logits: o.val.iter().map(|v| v.logits.contiguous()).collect(),
+        val_acc: hist_accuracy(&o.history),
     }
 }
 
@@ -315,6 +368,7 @@ fn seq_tape_norm(r: &super::fit_on_seq_layers_tests_4495::TapeRunResult) -> Norm
         val_loss: r.val_loss.clone(),
         params: flat_all(&r.params),
         val_logits: r.val_logits.iter().map(|t| t.contiguous()).collect(),
+        val_acc: None,
     }
 }
 
@@ -747,6 +801,7 @@ fn comparator_fails_on_a_single_bit_difference_in_bits_mode() {
         val_loss: vec![0.25],
         params: vec![1.0, 2.0],
         val_logits: vec![Tensor::new(vec![0.1, 0.9], &[1, 2]).unwrap()],
+        val_acc: Some(vec![1.0]),
     };
     let same = Norm {
         batches: base.batches.clone(),
@@ -755,6 +810,7 @@ fn comparator_fails_on_a_single_bit_difference_in_bits_mode() {
         val_loss: base.val_loss.clone(),
         params: base.params.clone(),
         val_logits: base.val_logits.clone(),
+        val_acc: base.val_acc.clone(),
     };
     let mut ok = Rec::new("self_test_same", "cpu");
     compare(&mut ok, Mode::Bits, true, true, &base, &same);
@@ -766,6 +822,26 @@ fn comparator_fails_on_a_single_bit_difference_in_bits_mode() {
     assert!(
         !bad.finish().is_empty(),
         "1 bit の差が bits 判定で不合格にならない"
+    );
+    // accuracy の 1 値の差も bits 判定で不合格になる（val_metrics を直接比べている）。
+    let mut acc_off = Norm {
+        batches: base.batches.clone(),
+        step_loss: base.step_loss.clone(),
+        loss: base.loss.clone(),
+        val_loss: base.val_loss.clone(),
+        params: base.params.clone(),
+        val_logits: base.val_logits.clone(),
+        val_acc: Some(vec![0.5]),
+    };
+    let mut acc = Rec::new("self_test_acc", "cpu");
+    compare(&mut acc, Mode::Bits, true, true, &base, &acc_off);
+    assert!(!acc.finish().is_empty(), "accuracy の差が検出されない");
+    acc_off.val_acc = None;
+    let mut missing = Rec::new("self_test_acc_missing", "cpu");
+    compare(&mut missing, Mode::Bits, true, true, &base, &acc_off);
+    assert!(
+        !missing.finish().is_empty(),
+        "accuracy の欠落が検出されない"
     );
     // 同じ差でも Req2 なら通る（判定の使い分けが効いている）。
     let mut req2 = Rec::new("self_test_req2", "cpu");
