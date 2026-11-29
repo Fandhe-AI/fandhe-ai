@@ -87,7 +87,8 @@
 //!     重み勾配を勾配連結バッファの範囲へ**上書き**する（ids の行優先順の `f64` 蓄積・`padding_idx` 行は 0）。
 //!     dx は作らない。書き込み前（Embedding だけのチェーンの backward・forward）の `Unsupported` は poison せず、
 //!     書き込み後の Embedding backward の `Unsupported` は `KernelLaunchFailed` へ変換する
-//!   - **対応バックエンドは CPU だけ**（理由は LayerNorm と同じ）。Graph capture は試さない（`capturable` が
+//!   - **対応バックエンドは CPU・CUDA（#4506）・Metal（#4517）**（ROCm は未実装で `Unsupported`。Metal の不正 id は
+//!     書き込み前の拒否ではなく、カーネルが NaN にして同期完了時に `token` で伝わる）。Graph capture は試さない（`capturable` が
 //!     Linear 以外を含む列を除く）。対応外: weight tying
 //! - **系列入力（イシュー #4491）**: ids `[B, L]`（`upload_embedding_ids_seq`）の Embedding 先頭列と、
 //!   先頭 LayerNorm の rank 3 の x `[B, L, D]` を受ける。行優先で `[B, L, d]` と `[B*L, d]` は同じ

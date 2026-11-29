@@ -766,6 +766,13 @@ pub mod activation_device_model;
 // 同部品の Sigmoid forward・backward 3 種を Tape と bit 一致させる soft-f64 ホストモデル（イシュー #4576）。
 // GPU 非依存で cfg なし（Linux CI でも G0 の単体テストが回る）。
 pub mod activation_soft_model;
+// 常駐学習チェーンの Embedding 部品（forward・backward。イシュー #4517）の検査・計画・カーネル逐語ホスト
+// モデル。`activation_device_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI で回る）。
+// `pub mod` も同じ前例による（backend-metal は内部クレートで、facade の公開面には出ない）。
+pub mod embedding_device_model;
+// 同部品の起動 API（`embedding_resident.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod embedding_resident;
 // 同部品の起動 API（`activation_chain.rs`。macOS 限定）。
 #[cfg(target_os = "macos")]
 pub mod activation_chain;

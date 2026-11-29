@@ -23,8 +23,8 @@
 //!   構成が出たら止めて所有者へ戻す（本ファイルの構成はすべて bit 一致する）。
 //!
 //! # 範囲外
-//! CUDA の Embedding 部品は #4506 で実装し、`#[ignore]` の実機テスト（末尾の `mod cuda`）を置く。Metal・ROCm は
-//! 未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA・Metal で Embedding を引き続き拒否する
+//! CUDA の Embedding 部品は #4506、Metal は #4517 で実装し、`#[ignore]` の実機テスト（末尾の `mod cuda`・
+//! `mod metal`）を置く。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA・Metal で Embedding を引き続き拒否する
 //! （E1 の解除は #4510。`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
 //! 参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
@@ -595,5 +595,124 @@ mod cuda {
             Loss::Mse,
             Cmp::BitExact,
         );
+    }
+}
+
+/// Metal の実機テスト（#4517。`#[ignore]`。CI では実行しない）。参照経路は同一デバイス（Metal）の Tape で、
+/// チェーンの部品を共有しない。判定は構成ごとに決める（#4576 と同じ `Verdicts`／`judge_for_metal_key`）。
+/// **`METAL_REQ2_MEASURED` には何も登録しない**ので、Mac で実測して記録するまでは全構成が bit 一致を要求する
+/// （未実測の構成を緩めない。所有者決定 2026-11-28）。bit 不一致が出た構成は、実測値を記録してからその構成
+/// だけを登録する（登録は #4520 で Mac の結果を見て main が行う）。
+/// MSE と CE は別の `#[test]` に分ける（Metal の CE 部品は #4365 の実測で Tape と bit 一致しないと分かっており、
+/// CE 側の外れで MSE 側の合否を巻き込まないため）。
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::super::train_step_chain_activation_tests_4371::Verdicts;
+    use super::*;
+
+    fn run(v: &mut Verdicts, tag: &str, c: &Case<'_>, opt: SgdConfig, loss: Loss) {
+        // Metal コンテキストはプロセス共有のため、他の Metal チェーンテストと同じロックで直列化する。
+        let _g = super::super::train_step_chain_tests_3251::metal::lock();
+        let (_, stats, _) = compare_on(Device::Metal, c, opt, 4, loss, Cmp::Tally, None);
+        println!(
+            "#4517 metal {tag} V={} D={} pad={:?} {:?} {loss:?}: total={} bit_mismatch={} max_abs_diff={:e}",
+            c.vocab,
+            c.dim,
+            c.padding_idx,
+            c.specs,
+            stats.total,
+            stats.bit_mismatch,
+            stats.max_abs_diff
+        );
+        v.record(
+            &format!("4388:metal:{tag}:{}", format!("{loss:?}").to_lowercase()),
+            &stats,
+        );
+    }
+
+    fn run_all_losses(loss: Loss) {
+        let mut v = Verdicts::default();
+        for (i, opt) in [sgd(), momentum_config(), nesterov_config()]
+            .into_iter()
+            .enumerate()
+        {
+            run(
+                &mut v,
+                &format!("emb_only_{i}"),
+                &case(&IDS, None, &[]),
+                opt,
+                loss,
+            );
+        }
+        run(
+            &mut v,
+            "emb_linear",
+            &case(&IDS, None, &[Lin(4, Nn)]),
+            sgd(),
+            loss,
+        );
+        for act in [Relu, Tanh] {
+            run(
+                &mut v,
+                &format!("emb_mlp_{act:?}").to_lowercase(),
+                &case(&IDS, None, &[Lin(8, act), Lin(4, Nn)]),
+                sgd(),
+                loss,
+            );
+        }
+        run(
+            &mut v,
+            "emb_ln",
+            &case(&IDS, None, &[Ln, Lin(4, Nn)]),
+            nesterov_config(),
+            loss,
+        );
+        run(
+            &mut v,
+            "emb_padding",
+            &case(&IDS, Some(3), &[Lin(8, Relu), Lin(4, Nn)]),
+            momentum_config(),
+            loss,
+        );
+        run(
+            &mut v,
+            "emb_edge_1x1",
+            &Case {
+                vocab: 1,
+                dim: 1,
+                ids: &[0, 0, 0],
+                padding_idx: None,
+                specs: &[],
+            },
+            sgd(),
+            loss,
+        );
+        // 端数形状（語彙 300・幅 37）。
+        run(
+            &mut v,
+            "emb_fraction",
+            &Case {
+                vocab: 300,
+                dim: 37,
+                ids: &[299, 0, 150, 299, 299, 17, 17, 255],
+                padding_idx: Some(299),
+                specs: &[Lin(9, Relu), Ln, Lin(5, Nn)],
+            },
+            nesterov_config(),
+            loss,
+        );
+        v.finish();
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_chain_matches_reference_path_mse() {
+        run_all_losses(Loss::Mse);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_chain_matches_reference_path_ce() {
+        run_all_losses(Loss::Ce);
     }
 }

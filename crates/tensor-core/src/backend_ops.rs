@@ -5079,8 +5079,8 @@ pub trait BackendOps {
     ///   省略しない）。`Err` のとき出力は作らない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU（#4388）と CUDA（#4506）が
-    /// 実装する（Metal・ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU（#4388）・CUDA（#4506）・
+    /// Metal（#4517）が実装する（ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は
     /// 失敗の共有セル。
     ///
     /// # CUDA の契約差（#4506。所有者承認済み。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）
@@ -5088,6 +5088,13 @@ pub trait BackendOps {
     ///   **該当行の全要素を NaN にして**値で表す（backward は範囲全体を NaN にする。CE の前例と同じ）。
     /// - 書く要素が 0 の形状（`m > 0 && D == 0`）では ids を検査しない。`V == 0 && m > 0` は形状だけで
     ///   `InvalidArgument`。`m * D == 0` の確保版は空の `[m, D]` を返し、`_into` 版は書き込み前に `Unsupported`。
+    ///
+    /// # Metal の契約差（#4517。所有者承認済み。`docs/backend-metal-resident-stage23-unsafe-audit.md` §20）
+    /// - フックは `Ok` を返す。不正な ids は書き込み前に止めず、カーネル内の復号で**該当行の全要素を NaN にし**、
+    ///   同期の完了時に `token` へ `InvalidArgument` が遅れて登録される（CE の Metal と同じ。チェーンは poison する）。
+    ///   backward は不正 id が 1 つでもあれば `grad` の範囲全体を NaN にして同様に通知する。
+    /// - `_into` 版は Metal では実装しない（`Unsupported`。チェーンは確保版へ落ちる）。空形状の契約は CUDA と同じ。
+    /// - 通常の経路（`upload_embedding_ids`）では、不正 id は H2D の前に CPU と同じ `InvalidArgument` で止まる。
     fn embedding_forward_device_tracked(
         &self,
         _ids: DeviceBufferView<'_>,
@@ -5175,8 +5182,9 @@ pub trait BackendOps {
     ///   すべて確かめ、`Err` のとき `grad` を書かない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（A08）。CPU（#4388）と CUDA（#4506）が実装する。CUDA は ids に不正値が
-    /// あると `grad` の範囲全体を NaN にする（上の forward の「CUDA の契約差」と同じ。`padding_idx` の行も）。
+    /// [`BackendError::Unsupported`]（A08）。CPU（#4388）・CUDA（#4506）・Metal（#4517）が実装する。CUDA・Metal は
+    /// ids に不正値があると `grad` の範囲全体を NaN にする（上の forward の「契約差」と同じ。`padding_idx` の行も。
+    /// Metal は加えて同期完了時に `token` へ `InvalidArgument` を登録する）。
     fn embedding_backward_device_tracked(
         &self,
         _ids: DeviceBufferView<'_>,
