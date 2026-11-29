@@ -838,7 +838,7 @@ pub(super) enum RefLayer {
 }
 
 /// Tape 参照の学習結果（epoch ごとの加重平均 loss・最終パラメータ・実際の学習バッチ列）。
-pub(super) struct TapeRef {
+pub(super) struct TapeRunResult {
     pub(super) loss: Vec<f32>,
     pub(super) params: Vec<Tensor<f32>>,
     pub(super) batches: Vec<Vec<u32>>,
@@ -857,7 +857,7 @@ pub(super) fn tape_reference<T: FitTarget>(
     x: &Tensor<f32>,
     y: &Tensor<T>,
     cfg: FitConfig,
-) -> TapeRef {
+) -> TapeRunResult {
     use crate::LinearVars;
     use crate::data::{DataLoader, DataLoaderConfig, TensorDataset};
     use fandhe_ai_autodiff::nn::MultiheadAttentionVars;
@@ -880,7 +880,7 @@ pub(super) fn tape_reference<T: FitTarget>(
     )
     .expect("loader");
     let sgd_cfg = SgdConfig::new(0.05);
-    let mut out = TapeRef {
+    let mut out = TapeRunResult {
         loss: vec![],
         params: vec![],
         batches: vec![],
