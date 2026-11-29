@@ -1094,7 +1094,10 @@ fn only_ln_4() -> Sequential {
 /// 一致する。参照側の検証データを 1 行変えると不一致になること（感度）も確かめる。`dev()` を差し替えた
 /// Metal 版は `fit_on_parity_tests_4523` の Metal 行が回す。
 pub(super) fn a_with_validation_matches_tape_reference() {
-    a_with_validation_matches_tape_reference_with(false);
+    // CE は CPU では bit 一致のまま。CPU 以外（Metal・CUDA）は bit 一致または REQ-2 統一複合判定（`a_matches_tape_reference` と同じ）。
+    // 根拠: 承認記録 #4361 issuecomment-7088709078 の決定 2、実測は M4 で `val_loss 0.94240046 / 0.9424005`
+    // （2026-11-29 所有者承認。RULE-cnn-transformer-4523 §6）。離散結果（バッチ列・件数）は完全一致のまま。
+    a_with_validation_matches_tape_reference_with(dev() != Device::Cpu);
 }
 
 /// `req2` は既定 false（bit 一致）。true にしてよいのは、同じ機材・構成の実測と人間承認が決定記録にあるときだけ（RULE 3・6）。
