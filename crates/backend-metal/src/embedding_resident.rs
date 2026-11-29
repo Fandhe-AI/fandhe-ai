@@ -171,19 +171,18 @@ impl MetalEmbeddingResident {
     ) -> Result<(), MetalError> {
         let EmbBackwardBuffers { ids, g, grad } = bufs;
         let g_numel = plan.m.saturating_mul(plan.d);
+        // `m == 0` では ids・g にダミー（長さ 1）を結線するため、長さ検査の前に offset を 0 へ正規化する
+        // （元の offset のままだと有効な空ビューが誤って buffer/plan mismatch になる）。
+        let (ids_off, g_off) = if plan.m == 0 {
+            (0, 0)
+        } else {
+            (plan.ids_off, plan.g_off)
+        };
         if plan.total == 0
             || plan.d == 0
             || plan.total != plan.v.saturating_mul(plan.d)
-            || ids.len()
-                < plan
-                    .ids_off
-                    .saturating_add(plan.m)
-                    .max(usize::from(plan.m == 0))
-            || g.len()
-                < plan
-                    .g_off
-                    .saturating_add(g_numel)
-                    .max(usize::from(g_numel == 0))
+            || ids.len() < ids_off.saturating_add(plan.m).max(usize::from(plan.m == 0))
+            || g.len() < g_off.saturating_add(g_numel).max(usize::from(g_numel == 0))
             || grad.len() < plan.grad_off.saturating_add(plan.total)
         {
             return Err(invalid(format!(
@@ -198,12 +197,6 @@ impl MetalEmbeddingResident {
             )));
         }
         let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?;
-        // `m == 0` では offset を 0 として扱う（ダミーを結線するため。カーネルは読まない）。
-        let (ids_off, g_off) = if plan.m == 0 {
-            (0, 0)
-        } else {
-            (plan.ids_off, plan.g_off)
-        };
         ctx.encode_with_status(
             "embedding_bwd_f32",
             &[ids.raw(), g.raw(), grad.raw()],

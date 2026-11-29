@@ -485,6 +485,26 @@ fn empty_shape_contracts() {
     let got = download(&mt, &grad);
     assert!(got[2..2 + v * d].iter().all(|x| *x == 0.0));
     assert!(got[..2].iter().all(|x| *x == 5.0) && got[2 + v * d..].iter().all(|x| *x == 5.0));
+    // backward: m == 0 で ids・g のビューに非 0 offset があっても範囲を 0 で埋める。
+    let ib_big = upload(&mt, &[0.0; 6], &[6]);
+    let g_big = upload(&mt, &[0.0; 6], &[6]);
+    let mut grad_off = upload(&mt, &vec![5.0; 2 + v * d + 2], &[2 + v * d + 2]);
+    mt.embedding_backward_device_tracked(
+        view(&ib_big, 5, &ids_shape),
+        view(&g_big, 6, &g0_shape),
+        rm,
+        EmbeddingGradTarget {
+            offset: 2,
+            num_embeddings: v,
+            padding_idx: None,
+        },
+        &mut grad_off,
+        &token,
+    )
+    .expect("m == 0 backward with offset views");
+    let got = download(&mt, &grad_off);
+    assert!(got[2..2 + v * d].iter().all(|x| *x == 0.0));
+    assert!(got[..2].iter().all(|x| *x == 5.0) && got[2 + v * d..].iter().all(|x| *x == 5.0));
     // backward: V*D == 0 は何も書かない（Ok）。
     let mut grad2 = upload(&mt, &[5.0; 4], &[4]);
     let (s3, g3_shape) = ([3usize], [3usize, 0usize]);
