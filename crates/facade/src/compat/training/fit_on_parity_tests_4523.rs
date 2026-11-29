@@ -52,14 +52,19 @@ const RETRIES: usize = 16;
 /// RULE `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt` §6・承認記録 #4361
 /// issuecomment-7088709078 の決定 2「CE が Tape と bit 一致しない場合は同一デバイスの Tape 参照と REQ-2 統一複合判定」）。
 /// 機材キーは `device_key()`（`fit_on_parity_tests_4378.rs`）の書式（ログ中の `_` 区切りは表示用）。
-/// MSE 構成は全量 bit 一致だったため登録しない。shuffle=true の同名構成は、同じテスト関数が shuffle=false の
-/// FAIL で先に止まり未実測のため登録しない（実測してから足す）。
+/// MSE 構成は全量 bit 一致だったため登録しない。shuffle=true の CE 2 構成は、最初の測定では同じテスト関数が
+/// shuffle=false の FAIL で先に止まり未実測だった。再測定（main 666303094・2026-11-29）で GB10・M4 とも
+/// `judge=bits verdict=FAIL`（REQ-2 外れ 0）と確認し、所有者が同日チャットで追加登録を承認した（原文「4 組を追加登録 (推奨)」）。
 ///
 /// 実測値（bit 不一致件数 / 総数・最大絶対誤差。REQ-2 外れはすべて 0）:
 /// - GB10 `cnn_ce_val_acc_shuffle=false`: step_loss 5/9・final_params 7/116・val_logits 9/45、最大絶対誤差 1.19e-7（step_loss）。
 /// - GB10 `seq_a_..._ce_val_shuffle=false`: step_loss 3/9・loss 1/3・val_loss 2/3・final_params 16/153・val_logits 3/54、最大絶対誤差 1.79e-7（val_logits）。
 /// - M4 `cnn_ce_val_acc_shuffle=false`: step_loss 4/9・loss 1/3・val_loss 2/3・final_params 6/116・val_logits 12/45、最大絶対誤差 1.19e-7。
 /// - M4 `seq_a_..._ce_val_shuffle=false`: step_loss 3/9・loss 1/3・val_loss 1/3・final_params 18/153・val_logits 5/54、最大絶対誤差 1.19e-7（val_logits）。
+/// - GB10 `cnn_ce_val_acc_shuffle=true`: step_loss 3/9・loss 1/3・final_params 14/116・val_logits 20/45、最大絶対誤差 1.19e-7（step_loss・loss）。
+/// - GB10 `seq_a_..._ce_val_shuffle=true`: step_loss 1/9・val_loss 1/3・final_params 24/153・val_logits 28/54、最大絶対誤差 1.34e-7（val_logits）。
+/// - M4 `cnn_ce_val_acc_shuffle=true`: step_loss 7/9・loss 3/3・val_loss 2/3・final_params 11/116・val_logits 20/45、最大絶対誤差 1.19e-7。
+/// - M4 `seq_a_..._ce_val_shuffle=true`: step_loss 3/9・loss 1/3・val_loss 3/3・final_params 28/153・val_logits 29/54、最大絶対誤差 1.49e-7（val_logits）。
 const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
     (
@@ -71,6 +76,13 @@ const REQ2_MEASURED_4523: &[(&str, &str)] = &[
         "metal:Apple M4",
         "seq_a_emb_lin_ln_lin_ce_val_shuffle=false",
     ),
+    ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=true"),
+    (
+        "cuda:NVIDIA GB10:sm_121",
+        "seq_a_emb_lin_ln_lin_ce_val_shuffle=true",
+    ),
+    ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
+    ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
 ];
 
 fn mode_for_key(key: &str, label: &str) -> Mode {
@@ -827,8 +839,8 @@ fn cpu_rejections_that_hold_on_every_device_are_fixed() {
 
 #[test]
 fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits() {
-    // 登録は実測記録済みの 4 組だけ（足す・外すは人間の承認。RULE 6）。
-    let expected: [(&str, &str); 4] = [
+    // 登録は実測記録済みの 8 組だけ（足す・外すは人間の承認。RULE 6）。
+    let expected: [(&str, &str); 8] = [
         ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
         (
             "cuda:NVIDIA GB10:sm_121",
@@ -839,13 +851,17 @@ fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits
             "metal:Apple M4",
             "seq_a_emb_lin_ln_lin_ce_val_shuffle=false",
         ),
+        ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=true"),
+        (
+            "cuda:NVIDIA GB10:sm_121",
+            "seq_a_emb_lin_ln_lin_ce_val_shuffle=true",
+        ),
+        ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
+        ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
     ];
     assert_eq!(REQ2_MEASURED_4523, &expected[..]);
     for (key, label) in expected {
         assert_eq!(mode_for_key(key, label), Mode::Req2, "{key} {label}");
-        // shuffle=true は未実測なので Bits のまま。
-        let shuffled = label.replace("shuffle=false", "shuffle=true");
-        assert_eq!(mode_for_key(key, &shuffled), Mode::Bits, "{key} {shuffled}");
     }
     // MSE 構成は全量 bit 一致のため登録しない。
     for key in ["cuda:NVIDIA GB10:sm_121", "metal:Apple M4"] {
