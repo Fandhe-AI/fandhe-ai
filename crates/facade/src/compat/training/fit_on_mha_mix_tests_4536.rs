@@ -181,6 +181,7 @@ pub(super) fn tape_reference_cases() {
             &ids(&[11, 3], 0),
             &fdata(&[11, 4], 0.2),
             cfg,
+            false,
         );
         compare_tape_retry(
             "4536-emb-mha-flat-mlp-tape",
@@ -190,6 +191,7 @@ pub(super) fn tape_reference_cases() {
             &ids(&[10, 3], 1),
             &fdata(&[10, 2], 0.3),
             cfg,
+            false,
         );
         compare_tape_retry(
             "4536-emb-mha-ln-tape",
@@ -199,6 +201,7 @@ pub(super) fn tape_reference_cases() {
             &ids(&[11, 3], 2),
             &fdata(&[11, 3, 4], 0.2),
             cfg,
+            false,
         );
         compare_tape_retry(
             "4536-ln-mha-flat-mlp-tape",
@@ -208,6 +211,7 @@ pub(super) fn tape_reference_cases() {
             &fdata(&[11, 3, 4], 0.1),
             &fdata(&[11, 2], 0.2),
             cfg,
+            false,
         );
     }
 }

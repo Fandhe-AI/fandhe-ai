@@ -571,8 +571,35 @@ fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
     ];
     let dev = fit_on_run::<i32>(&s, cbs, &[]).expect("fit_on");
     let r = ref_run::<i32>(&s);
-    // 停止 epoch は参照の学習 loss 列に同じ判定規則を当てて直接比べる（loss 列は bit 一致）。
+    // loss 列は既定で bit 一致。CE の Metal（#4521・決定 2）では REQ-2 統一複合判定になる（COMPOSITE）。
     assert!(same_bits(&dev.hist.loss, &r.loss[..dev.hist.loss.len()]));
+    // 停止 epoch は loss 列が bit 一致でなくても決まるように、REQ-2 の差で改善判定が変わらないことを示す:
+    // 全 epoch の loss が有限で |loss| < 1e3 なら、最良との差は min_delta（1e6）に届かず、参照・device の
+    // どちらでも epoch 0 以外は改善にならない。この前提のもとで停止 epoch・長さを直接比べる。
+    for v in dev.hist.loss.iter().chain(&r.loss) {
+        assert!(
+            v.is_finite() && v.abs() < 1.0e3,
+            "min_delta 判定の余裕がない: {v}"
+        );
+    }
+    let stopped_by_ref_rule = {
+        // 参照の loss 列へ同じ規則（min_delta 1e6・patience 2・最良は epoch 0）を当てる。
+        let (mut best, mut wait, mut stop) = (r.loss[0], 0usize, None);
+        for (e, v) in r.loss.iter().enumerate().skip(1) {
+            if best - *v > 1.0e6 {
+                best = *v;
+                wait = 0;
+            } else {
+                wait += 1;
+                if wait >= 2 {
+                    stop = Some(e);
+                    break;
+                }
+            }
+        }
+        stop
+    };
+    assert_eq!(dev.hist.stopped_epoch, stopped_by_ref_rule, "停止 epoch");
     assert_eq!(dev.hist.stopped_epoch, Some(2), "{:?}", dev.hist);
     assert_eq!(dev.hist.loss.len(), 3);
     // restore_best_weights: 最良 epoch（0）の重みへ戻る。
@@ -597,6 +624,17 @@ fn early_stopping_restore_and_checkpoint_match_reference_epochs() {
             if *v < bv { (i, *v) } else { (bi, bv) }
         })
         .0;
+    // 最良 epoch（離散）は device の val_loss 列からも同じ index になる（REQ-2 の差で順位が入れ替わらない）。
+    let best_dev = dev
+        .hist
+        .val_loss
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |(bi, bv), (i, v)| {
+            if *v < bv { (i, *v) } else { (bi, bv) }
+        })
+        .0;
+    assert_eq!(best_dev, best, "ModelCheckpoint の最良 epoch");
     let saved = crate::interop::safetensors::load_safetensors_f32(&path).expect("保存物の読み戻し");
     let mut refm = cnn(3);
     refm.apply_parameters(r.epoch_params[best].clone()).unwrap();
@@ -1300,6 +1338,25 @@ mod metal {
         f();
     }
 
+    /// CrossEntropy を含む構成の Metal 実機。同一デバイスの Tape 参照と bit 一致しなかったため（Apple M4 実測）、
+    /// 所有者の決定 2（#4361 issuecomment-7088709078。「CE が Tape 参照と bit 一致しない場合は同一デバイスの
+    /// Tape 参照と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す」）に従い、浮動小数点値は
+    /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で比べる。tolerance 定数・判定式は不変。離散結果
+    /// （バッチ列・停止 epoch・予測クラス）は従来どおり直接比べる。MSE 構成は `on_metal` のまま bit 一致。
+    fn on_metal_ce(f: impl FnOnce()) {
+        struct ResetComposite;
+        impl Drop for ResetComposite {
+            fn drop(&mut self) {
+                COMPOSITE.with(|c| c.set(false));
+            }
+        }
+        on_metal(|| {
+            let _r = ResetComposite;
+            COMPOSITE.with(|c| c.set(true));
+            f();
+        });
+    }
+
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_cnn_mse_matches_tape_reference() {
@@ -1309,19 +1366,21 @@ mod metal {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_cnn_ce_matches_tape_reference_with_step_lr() {
-        on_metal(cnn_ce_matches_tape_reference_bit_exact_with_step_lr);
+        on_metal_ce(cnn_ce_matches_tape_reference_bit_exact_with_step_lr);
     }
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_cnn_validation_and_accuracy_match_tape_reference() {
-        on_metal(cnn_validation_and_accuracy_match_tape_reference_bit_exact);
+        // CE（accuracy 付き）は BitOrComposite、MSE は bit 一致のまま。
+        on_metal_ce(cnn_validation_ce_matches_tape_reference);
+        on_metal(cnn_validation_mse_matches_tape_reference);
     }
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_early_stopping_restore_and_checkpoint_match_reference_epochs() {
-        on_metal(early_stopping_restore_and_checkpoint_match_reference_epochs);
+        on_metal_ce(early_stopping_restore_and_checkpoint_match_reference_epochs);
     }
 
     #[test]

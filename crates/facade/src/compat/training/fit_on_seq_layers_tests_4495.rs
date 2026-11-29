@@ -974,6 +974,9 @@ fn same_bits_or_both_nan(a: f32, b: f32) -> bool {
 /// `fit_on`（`dev()`）と同一デバイスの Tape 参照を、同じシード・同じデータで走らせて bit 一致で突き合わせる
 /// （決定記録 §10 (ii)(a)。`History.loss`・最終パラメータ・実際の学習バッチ列）。判定は緩めない: bit 不一致が
 /// 出たら実測を記録してから所有者の決定で REQ-2 統一複合判定へ切り替える（承認記録の決定 2・3）。
+/// `req2` が true のときだけ浮動小数点値（loss・パラメータ）を bit 一致または REQ-2 統一複合判定
+/// （`composite_close_f32`。tolerance・判定式は不変）で比べる。CE の Metal（Apple M4 実測で bit 不一致）に限る適用で、
+/// 決定 2（#4361 issuecomment-7088709078）に基づく。バッチ列・件数は常に完全一致。
 /// 他テストの RNG 消費で実バッチ列がそろわないときだけ撮り直す（最大 8 回）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compare_tape_retry<T: FitTarget>(
@@ -984,9 +987,12 @@ pub(super) fn compare_tape_retry<T: FitTarget>(
     x: &Tensor<f32>,
     y: &Tensor<T>,
     cfg: FitConfig,
+    req2: bool,
 ) {
+    let eq = |a: f32, b: f32| same_bits_or_both_nan(a, b) || (req2 && composite_close_f32(a, b));
     let _g = rng_lock();
     for _ in 0..8 {
+        let (mut total, mut mismatch, mut max_abs) = (0usize, 0usize, 0f64);
         let dev_run = run(true, build, loss, x, y, None, cfg, &mut [], &[]).expect("fit_on");
         let r = tape_reference(build, spec, loss, x, y, cfg);
         if dev_run.batches != r.batches {
@@ -995,21 +1001,33 @@ pub(super) fn compare_tape_retry<T: FitTarget>(
         assert!(!r.batches.is_empty(), "{label}: 学習バッチが 0 件");
         assert_eq!(dev_run.history.loss.len(), r.loss.len(), "{label}");
         for (e, (a, b)) in dev_run.history.loss.iter().zip(&r.loss).enumerate() {
-            assert!(
-                same_bits_or_both_nan(*a, *b),
-                "{label}: epoch {e} loss {a} / {b}"
-            );
+            total += 1;
+            if !same_bits_or_both_nan(*a, *b) {
+                mismatch += 1;
+                max_abs = max_abs.max((f64::from(*a) - f64::from(*b)).abs());
+            }
+            assert!(eq(*a, *b), "{label}: epoch {e} loss {a} / {b}");
         }
         assert_eq!(dev_run.params.len(), r.params.len(), "{label}");
         for (i, (a, b)) in dev_run.params.iter().zip(&r.params).enumerate() {
             assert_eq!(a.shape(), b.shape(), "{label}: param {i} の形状");
             for (u, w) in flat(a).iter().zip(flat(b).iter()) {
-                assert!(
-                    same_bits_or_both_nan(*u, *w),
-                    "{label}: param {i} {u} / {w}"
-                );
+                total += 1;
+                if !same_bits_or_both_nan(*u, *w) {
+                    mismatch += 1;
+                    max_abs = max_abs.max((f64::from(*u) - f64::from(*w)).abs());
+                }
+                assert!(eq(*u, *w), "{label}: param {i} {u} / {w}");
             }
         }
+        println!(
+            "FIT_ON_SEQ_4495 tape {label}: elems={total} bit_mismatch={mismatch} max_abs_diff={max_abs:e} verdict={}",
+            if req2 {
+                "bit-or-composite"
+            } else {
+                "bit-exact"
+            }
+        );
         return;
     }
     panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
@@ -1033,6 +1051,8 @@ pub(super) fn a_matches_tape_reference() {
             &x,
             &y,
             FitConfig::new(3, 4).shuffle(shuffle),
+            // CE は CPU では bit 一致のまま。CPU 以外（Metal）だけ REQ-2（決定 2）。
+            dev() != Device::Cpu,
         );
     }
 }
@@ -1049,6 +1069,7 @@ pub(super) fn b_matches_tape_reference() {
             &x,
             &y,
             FitConfig::new(3, 4).shuffle(shuffle),
+            false,
         );
     }
 }
@@ -1063,6 +1084,7 @@ pub(super) fn c_rank3_matches_tape_reference() {
         &x,
         &y,
         FitConfig::new(2, 4),
+        false,
     );
 }
 
@@ -1078,6 +1100,7 @@ pub(super) fn d_matches_tape_reference() {
             &x,
             &y,
             FitConfig::new(3, 4).shuffle(shuffle),
+            false,
         );
     }
 }
