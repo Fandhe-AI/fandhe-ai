@@ -16,7 +16,7 @@
 //! # 範囲外（本テストが主張しないこと）
 //! - 同一デバイスの Tape 参照との bit 一致は `train_step_chain_*_tests_4387・4388・4390・4491`（チェーン直呼び）が
 //!   担う。本ファイルはホストの CPU `fit` との REQ-2 判定で比べる。
-//! - CUDA・Metal は層フラグ false のまま拒否する（実機は未実測。#4510・#4521）。
+//! - CUDA は層フラグ false のまま拒否する（#4510）。Metal は #4521 で解除。
 
 use super::fit_on_loop::{TRAIN_BATCH_LOG, TRAIN_STEP_LOSS_LOG, VAL_BATCH_LOG, ValBatchRecord};
 use super::fit_on_loop_tests_4376::{
@@ -29,6 +29,15 @@ use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 const VOCAB: usize = 9;
 const SEED: u64 = 20261127;
+
+thread_local! {
+    /// `run` の `fit_on` 側が使うデバイス（既定 CPU）。Metal の実機テスト（`mod metal`。#4521）だけが差し替える。
+    pub(super) static DEV: std::cell::Cell<Device> = const { std::cell::Cell::new(Device::Cpu) };
+}
+
+pub(super) fn dev() -> Device {
+    DEV.with(|d| d.get())
+}
 
 /// 決定的な f32 データ（`[n, cols]` 以外の shape も指定できる）。
 pub(super) fn fdata(shape: &[usize], salt: f32) -> Tensor<f32> {
@@ -120,7 +129,7 @@ pub(super) fn run<T: FitTarget>(
     crate::manual_seed(SEED);
     let mut model = compiled(build(), sgd(), loss);
     let r = if device {
-        model.fit_on_with_callbacks(Device::Cpu, x, y, cfg, val, callbacks, metrics)
+        model.fit_on_with_callbacks(dev(), x, y, cfg, val, callbacks, metrics)
     } else {
         model.fit_with_metrics(x, y, cfg, val, callbacks, metrics)
     };
@@ -811,4 +820,69 @@ fn sensitivity_changing_one_id_changes_the_trained_params() {
     )
     .unwrap();
     assert_ne!(bits(&a.params), bits(&b.params));
+}
+
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。CPU 版と同じ本体を `dev()` だけ Metal に
+/// 差し替えて回し、ホストの CPU `fit` と REQ-2 統一複合判定（tolerance 不変）で比べる。離散結果は
+/// §10 (iii) の前提が成り立つ入力でだけ完全一致を要求する（`compare` 内）。
+/// 同一デバイスの Tape 参照との bit 比較は未実装（Mac で実測してから足す。申し送り）。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_seq_layers_tests_4495::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+pub(super) mod metal {
+    use super::*;
+    use crate::compat::training::fit_on_parity_tests_4378::{
+        DEVICE_LOCK, assert_default_gpu_settings, device_unavailable,
+    };
+
+    /// `dev()` を Metal にして `f` を回し、終わったら CPU に戻す。機材が無いときだけ判定不能として返す。
+    pub(in crate::compat::training) fn on_metal(f: impl FnOnce()) {
+        let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_default_gpu_settings();
+        if let Some(reason) = device_unavailable(Device::Metal) {
+            println!("FIT_ON_PARITY_STAGE23 device=metal verdict=undetermined reason={reason}");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DEV.with(|d| d.set(Device::Cpu));
+            }
+        }
+        let _r = Reset;
+        DEV.with(|d| d.set(Device::Metal));
+        f();
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_linear_layer_norm_linear_ce_matches_host_fit() {
+        on_metal(a_embedding_linear_layer_norm_linear_ce_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_embedding_layer_norm_sequence_mse_matches_host_fit() {
+        on_metal(b_embedding_layer_norm_sequence_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_first_layer_norm_linear_mse_matches_host_fit() {
+        on_metal(c_first_layer_norm_linear_mse_matches_host_fit);
+        on_metal(c_rank3_first_layer_norm_sequence_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mha_mse_matches_host_fit() {
+        on_metal(d_mha_mha_mse_matches_host_fit);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_early_stopping_decision_matches_host_for_embedding_model() {
+        on_metal(early_stopping_decision_matches_host_for_embedding_model);
+    }
 }

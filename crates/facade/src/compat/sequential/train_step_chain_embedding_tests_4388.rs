@@ -468,13 +468,21 @@ fn sensitivity_changed_ids_or_padding_idx_are_detected() {
 }
 
 /// P5 の公開入口（`init_device_param_store`）は Embedding を引き続き `Unsupported` で拒否する。`fit_on` の
-/// E1 は #4495 で CPU に限り受理し、CUDA・Metal は層フラグ false のまま拒否する。
+/// E1 は #4495 で CPU、#4521 で Metal を受理し、CUDA は層フラグ false のまま拒否する。
 #[test]
 fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
     let model = build_model(&case(&IDS, None, &[Lin(4, Nn)]));
     let plan = model.fit_on_layer_plan("Sequential::fit_on").unwrap();
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
     assert!(plan.check_device_layers(Device::Cuda(0), "ctx").is_err());
+    // Metal は #4521 で解除（表は Linux CI でも `metal_fit_caps` で固定）。
+    assert!(
+        plan.check_device_layers_with_caps(
+            crate::compat::sequential::fit_on_precheck::metal_fit_caps(),
+            "ctx"
+        )
+        .is_ok()
+    );
     assert!(model.contains_resident_unsupported_layer());
     let tape = crate::tape_for(Device::Cpu).unwrap();
     assert!(matches!(

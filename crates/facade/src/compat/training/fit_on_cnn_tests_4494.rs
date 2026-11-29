@@ -36,6 +36,15 @@ const N_TRAIN: usize = 10;
 const N_VAL: usize = 5;
 const BATCH: usize = 4;
 
+thread_local! {
+    /// `fit_on_run`・`ref_run` が使うデバイス（既定 CPU）。Metal の実機テスト（`mod metal`）だけが差し替える（#4521）。
+    static DEV: Cell<Device> = const { Cell::new(Device::Cpu) };
+}
+
+fn dev() -> Device {
+    DEV.with(|d| d.get())
+}
+
 // ---------------------------------------------------------------- 入力とモデル
 
 fn images(n: usize, salt: f32) -> Tensor<f32> {
@@ -167,7 +176,7 @@ fn fit_on_run<T: RefTarget>(
     }
     cbs.extend(extra);
     let cfg = FitConfig::new(s.epochs, BATCH).shuffle(s.shuffle);
-    let hist = model.fit_on_with_callbacks(Device::Cpu, s.x, s.y, cfg, s.val, &mut cbs, metrics)?;
+    let hist = model.fit_on_with_callbacks(dev(), s.x, s.y, cfg, s.val, &mut cbs, metrics)?;
     Ok(DevRun {
         hist,
         model,
@@ -208,7 +217,7 @@ fn ref_forward<'t>(tape: &'t crate::Tape, v: &[crate::Var<'t>], x: &Tensor<f32>)
 fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
     crate::manual_seed(SEED);
     let model = cnn(out_dim::<T>());
-    let tape = crate::tape_for(Device::Cpu).unwrap();
+    let tape = crate::tape_for(dev()).unwrap();
     let params = model.trainable_parameters();
     let mut store = DeviceParamStore::new(&tape.0, &params).unwrap();
     let ds = (
@@ -240,7 +249,7 @@ fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
             let (xb, yb) = b.unwrap();
             out.batches.push(bits_of(&xb));
             let n = xb.shape()[0];
-            let t = crate::tape_for(Device::Cpu).unwrap();
+            let t = crate::tape_for(dev()).unwrap();
             let vars = store.register_resident_leaves(&t.0).unwrap();
             let pred = ref_forward(&t, &vars, &xb);
             let loss = T::loss(&t, &pred, &yb);
@@ -269,7 +278,7 @@ fn ref_run<T: RefTarget>(s: &Setup<'_, T>) -> RefRun {
                 let (xb, yb) = b.unwrap();
                 let n = xb.shape()[0];
                 let mut vs = vstore_src_clone(&vstore_src, &tape);
-                let t = crate::tape_for(Device::Cpu).unwrap();
+                let t = crate::tape_for(dev()).unwrap();
                 let vars = vs.register_resident_leaves(&t.0).unwrap();
                 let pred = ref_forward(&t, &vars, &xb);
                 let loss = T::loss(&t, &pred, &yb);
@@ -850,17 +859,26 @@ fn adam_family_cnn_trains_and_zero_width_is_rejected() {
 }
 
 #[test]
-fn device_layer_flags_gate_cnn_to_cpu_only() {
+fn device_layer_flags_gate_cnn_to_cpu_and_metal() {
     use crate::compat::sequential::fit_on_precheck::device_fit_caps;
     assert!(device_fit_caps(Device::Cpu).cnn_layers);
     assert!(!device_fit_caps(Device::Cuda(0)).cnn_layers);
+    // Metal は #4521 で開いた（表は Linux CI でも `metal_fit_caps` で固定する）。
+    assert!(crate::compat::sequential::fit_on_precheck::metal_fit_caps().cnn_layers);
     #[cfg(target_os = "macos")]
-    assert!(!device_fit_caps(Device::Metal).cnn_layers);
+    assert!(device_fit_caps(Device::Metal).cnn_layers);
     // 未登録のデバイスは fail-closed。
     assert!(!device_fit_caps(Device::Rocm(0)).cnn_layers);
     let m = cnn(2);
     let plan = m.fit_on_layer_plan("Sequential::fit_on").unwrap();
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
+    assert!(
+        plan.check_device_layers_with_caps(
+            crate::compat::sequential::fit_on_precheck::metal_fit_caps(),
+            "ctx"
+        )
+        .is_ok()
+    );
     for d in [Device::Cuda(0), Device::Rocm(0)] {
         let msg = match plan.check_device_layers(d, "ctx") {
             Err(BackendError::Unsupported(m)) => m,
@@ -1055,4 +1073,107 @@ fn p5_entries_still_reject_cnn() {
         m.init_device_param_store(&tape),
         Err(BackendError::Unsupported(_))
     ));
+}
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。CPU 版と同じ本体（`fit_on_run`・`ref_run`）を
+/// `dev()` だけ Metal に差し替えて回す。参照経路は同一デバイス（Metal）の Tape で、チェーンの部品を
+/// 共有しない。判定は既定で bit 一致（NaN はクラス一致）。bit 不一致が出ても判定は緩めない: 実測を
+/// 記録してから所有者の決定で REQ-2 統一複合判定へ切り替える（承認記録の決定 2・3。測定済みリストは空）。
+/// CPU 版 `fit` との比較は短い学習だけ合否に使い、長い学習は観測だけ（決定 4）。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+    use crate::compat::training::fit_on_parity_tests_4378::{
+        DEVICE_LOCK, assert_default_gpu_settings, device_unavailable,
+    };
+
+    /// `dev()` を Metal にして `f` を回し、終わったら CPU に戻す。機材が無いときだけ判定不能として
+    /// 返す（それ以外のエラーはテスト失敗）。
+    fn on_metal(f: impl FnOnce()) {
+        let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_default_gpu_settings();
+        if let Some(reason) = device_unavailable(Device::Metal) {
+            println!("FIT_ON_PARITY_CNN device=metal verdict=undetermined reason={reason}");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DEV.with(|d| d.set(Device::Cpu));
+            }
+        }
+        let _r = Reset;
+        DEV.with(|d| d.set(Device::Metal));
+        f();
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_mse_matches_tape_reference() {
+        on_metal(cnn_mse_matches_tape_reference_bit_exact);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_ce_matches_tape_reference_with_step_lr() {
+        on_metal(cnn_ce_matches_tape_reference_bit_exact_with_step_lr);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_validation_and_accuracy_match_tape_reference() {
+        on_metal(cnn_validation_and_accuracy_match_tape_reference_bit_exact);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_early_stopping_restore_and_checkpoint_match_reference_epochs() {
+        on_metal(early_stopping_restore_and_checkpoint_match_reference_epochs);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_fit_on_matches_cpu_fit_short_run() {
+        on_metal(cnn_fit_on_matches_cpu_fit_short_run);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_cnn_fit_on_long_run_is_observed_only() {
+        on_metal(cnn_fit_on_long_run_is_observed_only);
+    }
+
+    /// Metal × Adam・AdamW の CNN は E1 が store 生成前に拒否し、パラメータは bit 不変。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_adam_family_cnn_is_rejected_before_store() {
+        on_metal(|| {
+            let _g = rng_lock();
+            let x = images(N_TRAIN, 0.0);
+            let y = mse_target(N_TRAIN, 2, 0.3);
+            for opt in [
+                Optimizer::Adam(AdamConfig::default()),
+                Optimizer::AdamW(crate::optim::AdamWConfig::default()),
+            ] {
+                crate::manual_seed(SEED);
+                let mut m = compiled(cnn(2), opt, Loss::Mse);
+                let before = bits_of_params(&m);
+                let e = m
+                    .fit_on(Device::Metal, &x, &y, FitConfig::new(1, BATCH))
+                    .expect_err("Adam 系は拒否されるはず");
+                let msg = format!("{e:?}");
+                assert!(msg.contains("Unsupported") && msg.contains("SGD"), "{msg}");
+                assert_eq!(before, bits_of_params(&m), "パラメータは不変");
+            }
+        });
+    }
+
+    fn bits_of_params(m: &Sequential) -> Vec<Vec<u32>> {
+        m.trainable_parameters()
+            .iter()
+            .map(|p| bits_of(p))
+            .collect()
+    }
 }

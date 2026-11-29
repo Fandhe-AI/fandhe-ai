@@ -3,7 +3,7 @@
 //!
 //! 判定の正は `docs/compat-gpu-fit-entry-decision.md` §4 E1・§9 段階 1・§17 項目 4。
 
-use super::fit_on_precheck::check_memory_ops;
+use super::fit_on_precheck::{FitOnLayerPlan, check_memory_ops};
 use super::*;
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_rocm::{GfxTarget, RocmBackendOps};
@@ -651,8 +651,14 @@ fn stage3_layers_follow_fit_on_node_rules() {
     assert!(!plan.eval_chain_is_buildable());
     assert_eq!(plan.param_count(), flat_model.trainable_parameters().len());
     assert!(plan.summary().contains("Flatten"), "{}", plan.summary());
-    // MHA を含むので CUDA・Metal は層フラグで拒否し、CPU は通す。
+    // MHA を含むので CUDA は層フラグで拒否し、CPU・Metal は通す。
     assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok());
+    assert!(
+        plan.check_device_layers_with_caps(super::fit_on_precheck::metal_fit_caps(), CTX)
+            .is_ok()
+    );
+    #[cfg(target_os = "macos")]
+    assert!(plan.check_device_layers(Device::Metal, CTX).is_ok());
     assert!(plan.check_device_layers(Device::Cuda(0), CTX).is_err());
     // 検証データなしの E1 は通る（Flatten の次元・位置の規則は計画段階で判定済み）。
     assert!(plan.check_chain_static(CTX).is_ok());
@@ -942,7 +948,7 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
 /// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
-fn device_layer_flags_accept_cpu_only() {
+fn device_layer_flags_accept_cpu_and_metal_only() {
     use super::fit_on_precheck::device_fit_caps;
     let cpu = device_fit_caps(Device::Cpu);
     assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention && cpu.transformer_encoder);
@@ -959,17 +965,16 @@ fn device_layer_flags_accept_cpu_only() {
             "{d:?}"
         );
     }
+    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開いた。TEL・Mean・活性化・Adam は閉じたまま。
+    // 表は cfg を外した `metal_fit_caps` で Linux CI でも固定する。
+    let c = super::fit_on_precheck::metal_fit_caps();
+    assert!(c.layer_norm && c.embedding && c.multihead_attention && c.cnn_layers);
+    assert!(!c.transformer_encoder && !c.mean && !c.resident_activations && !c.stage23_adam);
+    assert!(c.memory_ops);
+    assert_eq!(c.layer_norm_max_hidden, Some(1 << 24));
+    assert!(cpu.stage23_adam && cpu.layer_norm_max_hidden.is_none());
     #[cfg(target_os = "macos")]
-    {
-        let c = device_fit_caps(Device::Metal);
-        assert!(
-            !c.layer_norm
-                && !c.embedding
-                && !c.multihead_attention
-                && !c.transformer_encoder
-                && !c.mean
-        );
-    }
+    assert_eq!(device_fit_caps(Device::Metal), c);
     // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
     let cuda = device_fit_caps(Device::Cuda(0));
     assert!(cuda.memory_ops && cuda.resident_activations);
@@ -1027,4 +1032,106 @@ fn node_route_param_count_matches_and_mismatch_is_rejected() {
         Err(BackendError::InvalidArgument(msg)) => assert!(msg.contains("一致しない"), "{msg}"),
         other => panic!("件数不一致の拒否を期待: {:?}", other.map(|_| ())),
     }
+}
+// ---------------------------------------------------------------- Metal の E1 解除（#4521）
+
+/// Metal の表で層を判定する（`Device::Metal` は macOS だけの variant のため、Linux CI でも
+/// 回るよう表を直接渡す）。
+fn metal_layers(plan: &FitOnLayerPlan) -> Result<(), BackendError> {
+    plan.check_device_layers_with_caps(super::fit_on_precheck::metal_fit_caps(), CTX)
+}
+
+#[test]
+fn metal_caps_accept_stage23_layers_and_reject_tel_and_mean() {
+    // CNN。
+    let cnn_model = Sequential::new()
+        .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
+        .unwrap();
+    assert!(metal_layers(&cnn_model.fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // Embedding → LayerNorm。
+    let seq = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap();
+    assert!(metal_layers(&seq.fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // Embedding → MHA → Flatten → Linear。
+    assert!(metal_layers(&emb_mha_flatten_linear().fit_on_layer_plan(CTX).unwrap()).is_ok());
+    // TEL は Metal に残差部品がないため層名つきで拒否する。
+    let tel = Sequential::new()
+        .add_transformer_encoder(4, 2, 8, 3)
+        .unwrap()
+        .add_flatten(1, 2)
+        .add_linear(8, 2, 4)
+        .unwrap();
+    match metal_layers(&tel.fit_on_layer_plan(CTX).unwrap()) {
+        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("TransformerEncoder"), "{msg}"),
+        other => panic!("TEL の拒否を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn metal_caps_gate_layer_norm_hidden_at_two_pow_24() {
+    let model = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap();
+    let mut plan = model.fit_on_layer_plan(CTX).unwrap();
+    let max = super::fit_on_precheck::METAL_LN_MAX_HIDDEN;
+    assert_eq!(max, 1 << 24);
+    let set_hidden = |plan: &mut FitOnLayerPlan, h: usize| {
+        for n in plan.nodes.as_mut().unwrap() {
+            if let super::fit_on_nodes::FitOnNode::LayerNorm { hidden, .. } = n {
+                *hidden = h;
+            }
+        }
+    };
+    set_hidden(&mut plan, max);
+    assert!(metal_layers(&plan).is_ok());
+    set_hidden(&mut plan, max + 1);
+    match metal_layers(&plan) {
+        Err(BackendError::Unsupported(msg)) => {
+            assert!(msg.contains("LayerNorm") && msg.contains("層 1"), "{msg}")
+        }
+        other => panic!("hidden 上限超過の拒否を期待: {other:?}"),
+    }
+    // 上限のない表（CPU）は通す。
+    assert!(
+        plan.check_device_layers_with_caps(
+            super::fit_on_precheck::device_fit_caps(Device::Cpu),
+            CTX
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn adam_family_is_gated_for_stage23_plans_by_stage23_adam_flag() {
+    use super::fit_on_precheck::{device_fit_caps, metal_fit_caps};
+    let cnn_model = Sequential::new()
+        .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
+        .unwrap();
+    let cnn_plan = cnn_model.fit_on_layer_plan(CTX).unwrap();
+    let node_plan = Sequential::new()
+        .add_embedding(8, 4, None, 1)
+        .unwrap()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .fit_on_layer_plan(CTX)
+        .unwrap();
+    let dense_plan = base().fit_on_layer_plan(CTX).unwrap();
+    let metal = metal_fit_caps();
+    let cpu = device_fit_caps(Device::Cpu);
+    for p in [&cnn_plan, &node_plan] {
+        match p.check_device_optimizer(metal, true, CTX) {
+            Err(BackendError::Unsupported(msg)) => assert!(msg.contains("SGD"), "{msg}"),
+            other => panic!("Metal × Adam の拒否を期待: {other:?}"),
+        }
+        assert!(p.check_device_optimizer(metal, false, CTX).is_ok());
+        assert!(p.check_device_optimizer(cpu, true, CTX).is_ok());
+        assert!(p.check_device_optimizer(cpu, false, CTX).is_ok());
+    }
+    // Dense 経路（段階 1）の Metal × Adam は従来どおり通す。
+    assert!(dense_plan.check_device_optimizer(metal, true, CTX).is_ok());
 }

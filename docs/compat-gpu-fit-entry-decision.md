@@ -1085,3 +1085,13 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **公開経路は閉じたまま**: `DeviceFitCaps` の CUDA の MHA・LayerNorm・Embedding フラグ、`layer_is_resident_unsupported`、P5 入口は変えていない。
 - **新規 `unsafe`・依存**: なし。
 - **未検証・対象外（起票していない）**: GB10 の正式実測（#4509）、`fit_on` の E1 の CUDA 解放（#4510）、CUDA の Residual と TEL の学習、MHA 列の Adam・AdamW・CE、Metal・ROCm のノード列の実機 parity。
+
+### #4521 の実装結果（fit_on の E1 を Metal で段階 2・3 の層について解除。規範ではない）
+
+- **開けたもの**: Metal の `DeviceFitCaps` で `cnn_layers`・`layer_norm`・`embedding`・`multihead_attention` を true にした（表は cfg を外した `metal_fit_caps()` に集約し、Linux CI でも固定する）。#4520 の Mac mini（Apple M4）実測で M1〜M7 が同一デバイスの Tape と bit 一致したことが根拠。
+- **新設ゲート**: (1) `stage23_adam`（CNN・ノード経路の Adam・AdamW の更新段。CPU だけ true。層フラグから導出しない。E1 の optimizer 検査が store 生成前に `Unsupported`）。Adam 系の Metal 解除は A2 の承認後。(2) `layer_norm_max_hidden`（Metal は `hidden <= 2^24`。`backend-metal` の `LN_DEVICE_MAX_HIDDEN_EXACT_F32` の写し。E1 が層の添字つきで拒否）。
+- **Metal で拒否のまま**: `TransformerEncoder`（`residual_add_device_tracked` が Metal に無い）・`Mean`（`mean_seq_*` が無い）・Sigmoid／Tanh／GELU（`resident_activations`。監査記録 §19.4 は「#4520／#4521 で true」と書くが、本 issue の受け入れ条件と結合テストの範囲外のため false のまま。開けるかは所有者の判断）・MHA 列の CE と Adam・Flatten を含む MHA モデルの検証データ・Adam × 段階 2・3。
+- **E5 扱い（E1 で判定しない）**: MHA の fwd／bwd で Tape 側の GEMM が split-K へ振り向けられる形状は、書き込み前の `Unsupported` になる（`MetalGemm::auto_route_is_split_k` は `pub(crate)`。E1 で拒否するには新しい `pub` かフックが要るため所有者判断）。`fit_on` は `Err` のときホストのモデル・optimizer を呼び出し前の状態へ戻す。
+- **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375` の `metal_caps_*`・`adam_family_is_gated_*`、拒否固定テストの Metal 分の反転）。Metal 実機の `#[ignore]` テストは `fit_on_cnn_tests_4494::metal`（CNN 7 件。同一デバイスの Tape 参照と bit 一致）・`fit_on_seq_layers_tests_4495::metal`・`fit_on_mha_mix_tests_4536::metal`（ホストの CPU `fit` と REQ-2 判定。MHA 列の拒否の bit 不変確認を含む）。
+- **未了（Mac 実測）**: 上記の Metal 実機テストは Linux でコンパイルと clippy（`aarch64-apple-darwin`）を通しただけで未実行。bit 不一致が出た構成は実測を記録してから所有者の決定で REQ-2 判定へ切り替える（測定済みリストは空のまま。判定は緩めていない）。Embedding→MHA 系と非 MHA 系列モデルの同一デバイス Tape 参照との bit 比較は未実装（Mac 実測後に足す）。
+- **新規 `unsafe`・依存**: なし（facade のみの変更）。

@@ -990,3 +990,12 @@ Tape（ホスト）の Sigmoid は macOS の `expf` を使う。この `expf` �
 - backend: `activation_device_real_device.rs` の `random_cases_match_tape_bits` を（機材, 活性化, 形状）の判定表に変更。ほかのテストは bit 一致のまま
 - `activation_soft_model_exhaustive.rs`: G1 の合否を GELU の係数に限り、Sigmoid forward は件数の記録だけにした
 - `unsafe`: `crates/backend-metal/src` は 184 → 184（増減 0）。依存・Tape 側・`docs/spec` の変更なし
+
+## 24. #4521（fit_on の E1 を Metal で解除）の実装結果
+
+facade のみの変更で、`unsafe`・依存・シェーダーの追加はない。使った行・承認は §12 のまま。本節について新しい承認は得ていない。
+
+- `crates/backend-metal/src` の `unsafe`（`unsafe {`・`unsafe fn`・`unsafe impl`・`unsafe extern`）は 184 → 184（増減 0。§17.1 と同じ数え方）。facade も純増 0。
+- §19.4 の「#4520／#4521 で `resident_activations` を true」とは異なる判断をした: 本 issue の受け入れ条件は段階 2・3 の層で、`fit_on` 層の Metal 活性化の結合テストが無いため false のまま。開けるかは所有者の判断。
+- 新設した E1 の検査は 2 つ（CNN・ノード経路の Adam 拒否 `stage23_adam`、LayerNorm の `hidden <= 2^24`）。いずれも拒否側（fail-closed）に倒す検査で、受理範囲を広げるものではない。
+- security-auditor の監査: 本変更では未実施（自動運転のため。facade のみで新規 `unsafe` が 0 であることを数えて確認した）。実施済みとは扱わない。

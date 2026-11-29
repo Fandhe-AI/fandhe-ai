@@ -44,7 +44,7 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 
 | 項目 | 対応するもの |
 |---|---|
-| 層 | `Linear`（再パラメータ化なし）と、その直後の活性化 `ReLU`・`Sigmoid`・`Tanh`・`GELU`（誤差関数版）。p = 0 の `Dropout`・`Dropout2d`・`AlphaDropout` は恒等写像として通る。**CPU だけ**、`Conv2d`・`MaxPool2d`・`Flatten`（CNN）の列にも対応する（下の「CNN の対応範囲」） |
+| 層 | `Linear`（再パラメータ化なし）と、その直後の活性化 `ReLU`・`Sigmoid`・`Tanh`・`GELU`（誤差関数版）。p = 0 の `Dropout`・`Dropout2d`・`AlphaDropout` は恒等写像として通る。**CPU と Metal だけ**、`Conv2d`・`MaxPool2d`・`Flatten`（CNN）の列にも対応する（下の「CNN の対応範囲」。Metal は SGD だけ） |
 | 損失 | `Loss::Mse`・`Loss::CrossEntropy` |
 | optimizer | `Sgd`（`momentum = 0` に限る）・`Adam`・`AdamW` |
 | callback | `LrSchedule`・`EarlyStopping`（`restore_best_weights = true` を含む）・`ModelCheckpoint`・`CsvLogger`・`JsonLogger`・`Lambda` |
@@ -60,18 +60,20 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 | Metal | `ReLU` のみ。`Sigmoid`・`Tanh`・`GELU` は `Unsupported` |
 | ROCm（`Device::Rocm`） | 未対応（`Unsupported`） |
 
-### CNN の対応範囲（CPU だけ）
+### CNN の対応範囲（CPU と Metal）
 
-`Device::Cpu` では、`Conv2d`・`MaxPool2d`・`Flatten`・`Linear` の列を `fit_on` で学習できます。
-CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品が未実装のため `Unsupported` です。
+`Device::Cpu` と `Device::Metal` では、`Conv2d`・`MaxPool2d`・`Flatten`・`Linear` の列を `fit_on` で学習できます。
+CUDA・ROCm は `Unsupported` です。
 
 - 先頭は `Conv2d`。`Conv2d`・`Linear` の直後の活性化は `ReLU` だけです
 - `MaxPool2d` は `Conv2d` の並びの中にだけ置けます
 - `Flatten` は `start_dim = 1`・`end_dim = 3` を 1 回だけ、`Conv2d`・`MaxPool2d` の並びの直後に置き、直後に `Linear` が要ります
-- optimizer は `Sgd`（`momentum = 0`）だけです。`Adam`・`AdamW` は `Unsupported` です
+- optimizer は `Sgd`（`momentum = 0`）に対応します。`Adam`・`AdamW` は CPU だけで、Metal では `Unsupported` です
 - `LayerNorm`・`Embedding`・`MultiheadAttention` との混在は未対応です
 
-## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU のみ）
+## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU と Metal）
+
+`add_transformer_encoder`・`Mean` を除き、Metal も CPU と同じ構成を SGD（`momentum = 0`）で学習できます（`LayerNorm` の `hidden` は 2^24 まで）。
 
 | 構成 | 対応 |
 |---|---|
@@ -82,7 +84,7 @@ CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品
 | `add_transformer_encoder`（層型 `TransformerEncoderLayer`。`Mean` を含まない構成。例: `TransformerEncoder → Flatten → Linear`） | 対応（CPU だけ。SGD の `momentum = 0`・`Mse`・検証データなし。`Flatten` の後ろには置けない） |
 | `Mean`（系列平均。`add_mean(1, false)` だけ）を含むモデル（例: `Embedding → TransformerEncoder → Mean → Linear`） | 対応（CPU だけ。`MultiheadAttention`・`add_transformer_encoder` の後ろに 1 回だけ置け、`Flatten` とは同じモデルに置けません。SGD の `momentum = 0`・`Mse`・検証データなし。`dim = 1` 以外・`keepdim = true`・`MultiheadAttention` を含まないモデルの `Mean` は未対応） |
 | 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ（`Mean` を含むハンズオンの分類器の形も同じで、`CrossEntropy` での学習は未対応） | 未対応 |
-| `Adam`・`AdamW` | 未対応（SGD の `momentum = 0` だけ） |
+| `Adam`・`AdamW` | `MultiheadAttention` を含むモデルは未対応。それ以外は CPU だけ（Metal では未対応。SGD の `momentum = 0` だけ） |
 
 `Linear` の直後には活性化を 1 つ置けますが、`LayerNorm`・`Embedding`・`MultiheadAttention` の直後には置けません。
 ホストの `fit` が受け付けない shape（例: 系列の `Embedding` の直後の `Linear`）は、`fit` と同じエラーになります。
@@ -93,9 +95,9 @@ CUDA・Metal・ROCm は、常駐チェーンの `Conv2d`・`MaxPool2d` の部品
 `AutodiffError::Backend(BackendError::Unsupported(String))` が返ります。
 
 - 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
-  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU（`Device::Cpu`）だけ**、上の構成に限って対応しています。
-  CUDA・Metal・ROCm では `Unsupported` です（対応予定）
-  `add_transformer_encoder` も CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
+  `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU と Metal だけ**、上の構成に限って対応しています。
+  CUDA・ROCm では `Unsupported` です（CUDA は対応予定）。Metal の `Sigmoid`・`Tanh`・`GELU` は引き続き `Unsupported` です
+  `add_transformer_encoder` と `Mean` は CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、
   p > 0 の Dropout 系

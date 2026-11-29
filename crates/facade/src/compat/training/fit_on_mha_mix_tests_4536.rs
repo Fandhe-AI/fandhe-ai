@@ -255,3 +255,66 @@ fn host_rejected_shapes_return_the_host_error_for_the_flatten_model() {
     assert_eq!(norm(h), norm(d));
     assert_eq!(params_bits_of(&m), before);
 }
+
+// ---------------------------------------------------------------- Metal 実機（#4521）
+
+/// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。受理する 4 構成を、Metal の `fit_on` とホストの
+/// CPU `fit` で REQ-2 統一複合判定（tolerance 不変）で比べ、拒否（Flatten + 検証・CE・Adam）が store 生成前に
+/// 効きパラメータが bit 不変であることを確かめる。同一デバイスの Tape 参照との bit 比較は未実装（Mac で
+/// 実測してから足す。申し送り）。MHA の GEMM が split-K へ振り向けられる形状は書き込み前の `Unsupported`
+/// （E5 扱い）になりうるが、ここの小さな形状は入らない想定。
+/// 実行: `cargo test -p fandhe-ai --release --lib fit_on_mha_mix_tests_4536::metal -- --ignored --nocapture --test-threads=1`
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::super::fit_on_loop_tests_4376::rng_lock;
+    use super::super::fit_on_seq_layers_tests_4495::metal::on_metal;
+    use super::*;
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_models_match_host_fit() {
+        on_metal(a_embedding_mha_flatten_linear_mse_matches_host_fit);
+        on_metal(b_embedding_mha_flatten_mlp_mse_matches_host_fit);
+        on_metal(c_embedding_mha_layer_norm_sequence_mse_matches_host_fit);
+        on_metal(d_layer_norm_mha_flatten_mlp_mse_matches_host_fit);
+    }
+
+    /// 拒否: Flatten + 検証データ、MHA 列の CE・Adam。パラメータは bit 不変。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_rejections_keep_params_bit_identical() {
+        on_metal(|| {
+            let _g = rng_lock();
+            let x = ids(&[8, 3], 0);
+            let y = fdata(&[8, 4], 0.1);
+            let (xv, yv) = (ids(&[4, 3], 1), fdata(&[4, 4], 0.2));
+            let mut m = compiled(emb_mha_flatten_linear(), sgd(), Loss::Mse);
+            let before = params_bits_of(&m);
+            let e = m
+                .fit_on_with_callbacks(
+                    Device::Metal,
+                    &x,
+                    &y,
+                    FitConfig::new(1, 4),
+                    Some((&xv, &yv)),
+                    &mut [],
+                    &[],
+                )
+                .expect_err("Flatten + 検証データは E1 が拒否");
+            assert!(format!("{e:?}").contains("Unsupported"), "{e:?}");
+            assert_eq!(params_bits_of(&m), before);
+
+            let mut m = compiled(
+                emb_mha_flatten_linear(),
+                Optimizer::Adam(AdamConfig::default()),
+                Loss::Mse,
+            );
+            let before = params_bits_of(&m);
+            let e = m
+                .fit_on(Device::Metal, &x, &y, FitConfig::new(1, 4))
+                .expect_err("MHA 列の Adam は E1 が拒否");
+            assert!(format!("{e:?}").contains("Unsupported"), "{e:?}");
+            assert_eq!(params_bits_of(&m), before);
+        });
+    }
+}
