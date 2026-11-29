@@ -768,6 +768,7 @@ pub mod activation_device_model;
 pub mod activation_soft_model;
 // 常駐学習チェーンの Embedding 部品（forward・backward。イシュー #4517）の検査・計画・カーネル逐語ホスト
 // モデル。`activation_device_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI で回る）。
+// `pub mod` も同じ前例による（backend-metal は内部クレートで、facade の公開面には出ない）。
 pub mod embedding_device_model;
 // 同部品の起動 API（`embedding_resident.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]

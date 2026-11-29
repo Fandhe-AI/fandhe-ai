@@ -553,6 +553,18 @@ Metal では MHA の forward が `Ok`、backward が既定の `Unsupported`（#4
 - 検証済み: Linux の単体テスト（`mha_device_model`）・証跡テスト（`mha_forward_device_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal --lib --tests --target aarch64-apple-darwin`）
 - **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/mha_forward_device_real_device.rs`）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
 - **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ（view の元バッファ・scratch）(c) SAFETY 文言と MT-11・MT-16 の引用 (d) `gemm.rs` を読んだうえで、MT-16 の流用と `auto_route_is_split_k` の妥当性 (e) 新設 MSL が (a)〜(d) を満たすか (f) `unsafe` の純増が 0 であること (g) 17.4 の確認事項 (1)・(2)
+
+**独立再監査（security-auditor。2026-11-29・PR #4589 head `417903d3b`。静的な読み取りのみで、ビルド・MSL のコンパイル・Metal 実機は未実施）**
+
+- 判定: **マージ可（P0・P1 なし）**。§20.6 の承認（案 (A)。status 付きの新設 MSL 2 本・§20.4 の 3 点・CUDA の N-6 とそろえる）の範囲内。本項が §12 条件 7 の独立再監査に当たる。
+- `unsafe`: `crates/backend-metal/src` の非コメント行の `unsafe {`・`unsafe fn`・`unsafe impl`・`unsafe extern`（§16.1 の数え方）で 184 → 184。新しい `unsafe`・encode ヘルパーの公開・可視性の拡大はない。結線は既存の `encoder_args::{set_buffer_arg, set_u32_args}` と `encode_with_status` のみ。
+- MSL（観点 (c)）: 早期 return は `gid` の範囲検査 1 形のみで、添字は `ulong`、id は整数比較で復号し、不正値では weight・grad を索引しない。`gid / d` の 0 除算はない（host が `d > 0` を保証）。host と MSL の buffer・u32 の引数順は一致する。
+- 検査の順序（観点 (a)）: `plan_*`（checked 演算・view 範囲・`i32::MAX` 上限・`padding < V`）と grad の別名検査は、最初の確保・context 取得・encode より前にある。encode 側でも buffer 長を再検証する。
+- 不正 id（A08）: forward は該当行、backward は範囲全体を NaN にし、`status` を立てる。同期完了時に `token` へ `InvalidArgument` が登録されるため、勾配は黙って欠けない（CUDA の N-6 と同じ契約）。
+- 数値: soft-f64 の `emb_f64_*` は `gs_f64_*` の逐語複製（証跡テストで機械検査）。ホスト逐語モデルと加算順・初期値 +0・丸め 1 回・padding 行 +0 が対応する。tolerance・baseline・`METAL_REQ2_MEASURED` は不変。
+- OWASP・公開面: 本番経路に `unwrap`・`expect`・panic の追加はない。依存の変更はない。`tensor-core`・autodiff は doc コメントのみ、facade はテストのみの変更で、Metal の E1 は閉じたまま。実機テストは `cfg(target_os = "macos")` と `#[ignore]` で分かれている。
+- P2（本項で対応）: §20.3 の「atomic なし」に §20.7 の訂正を注記した。`docs/README.md` の「未実施」を直した。`embedding_device_model` が `pub mod` であることは `activation_device_model` と同じ前例（内部クレート）で、`lib.rs` のコメントに明記した。
+- 申し送り: backward は O(V·D·m) で、本番形状では GPU の watchdog に当たる余地がある。#4520 の実測で時間を記録し、必要なら別 issue にする。MSL のコンパイルと Tape との bit 一致は未実測で、#4520 で確認する（未実測のため Metal の E1 は開かない）。
 - 適格性の扱い（所有者判断の事項）: 本実装は 8 の倍数・offset の整列を要しない（classic カーネルは任意の m・n・k・ld・offset を受ける）。split-K 形状だけが `Unsupported` で、この拒否をチェーンの上流（`DeviceFitCaps` の形状条件）で扱うかは #4521 の判断
 
 ## 18. #4519（MultiheadAttention backward）の実装結果
@@ -684,7 +696,7 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - 配置: `embedding_resident.rs`（encode 専用 2 関数）・`embedding_device_model.rs`（`plan_*` の純関数とホスト逐語モデル）・`context_cache` への cached 取得・`ops.rs` にトレイトのオーバーライド 2 つ。`_into` は実装せず `Unsupported` のまま（`produce_part` が確保版へフォールバック）。出力は `alloc_zeroed`（escape するため pool は使わない）
 - 検査は最初の確保・encode より前に `plan_*` で行う: device とハンドル型・rank・形状・`padding_idx < V`・`offset + V*D` の `checked_add` と論理長・u32 上限・出力範囲と入力 view の非重複（O6）。空の形状は起動しない
 - §4.3 の L1〜L4: `resources` に ids・weight 元バッファ・出力（backward は ids・g・grad）を渡す。SAFETY 文言の変更は不要（新しい `unsafe` なし）
-- §11.1 の (a)〜(d): 各スレッドは自分の 1 要素だけを書く（重複 id でも競合しない）・添字は `ulong` で view の終端を検査・早期 return は `gid >= numel` のみ（barrier・simd・atomic なし）・`numel == 0` では dispatch しない。既存の `gather_scatter.metal` は変えない（条件 6）
+- §11.1 の (a)〜(d): 各スレッドは自分の 1 要素だけを書く（重複 id でも競合しない）・添字は `ulong` で view の終端を検査・早期 return は `gid >= numel` のみ（barrier・simd・atomic なし。**§20.7 確認事項 2 で訂正**: 実装は `status` を relaxed store で書く）・`numel == 0` では dispatch しない。既存の `gather_scatter.metal` は変えない（条件 6）
 - bit 一致の静的な根拠: forward は行のコピーで `gather_f32` と同じ。backward は `scatter_add_f32` と初期値・加算順・丸めが同じ（寄与が 1 つでも bit コピーへ近道しない。`+0 + (-0) = +0` を揃えるため）。padding 行の +0 は `with_row_zeroed` と同じ
 - テスト: Linux の単体テスト（ホスト逐語モデルを `gather_model`＋`scatter_model`＋行のゼロ化と突き合わせ。重複 id・padding あり／なし・`Transposed`・非ゼロ offset・`m = 0`・NaN／±0／inf・検査の書き込み前拒否）・証跡テスト・`#[ignore]` の実機テストと facade の `mod metal`（判定は `Cmp::BitExact`。実測前に `BitOrComposite` へ切り替えない）。Metal の `Unsupported` を期待する既存テストは `git grep` で洗い出して反転する。`DeviceFitCaps` の Metal 層フラグは #4521 まで変えない
 - 申し送り: backward は O(V·D·m)。性能改善は対象外
