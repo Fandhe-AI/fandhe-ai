@@ -495,6 +495,19 @@ backward は O(V·D·m) で、CU-7 と同じくディスプレイをつないだ
 
 ### 19.7 security-auditor の再監査（承認条件 2）
 
+**独立再監査（security-auditor。2026-11-29・対象 head `bf84d5b99`）**
+
+- 方法: 静的な突合（`git diff 81825425a...bf84d5b99`）。実機テストは main が別に回した（下記）。判定: **マージ可（P0・P1 なし）**。§19.5 の承認条件（(ii-a) の専用カーネル 2 本・新しい `unsafe` 0・可視性不変）を満たす。本項が §15 条件 2 の独立再監査に当たる。
+- `unsafe`: backend-cuda 全体で 206 → 206（§18.1 と同じ数え方。コメント行を除く）。差分の追加行に `unsafe` を含むコード行はなく（コメントと doc のみ）、新設の 2 ファイルは 0。
+- 起動形: `launch_three_buffer_resident` は private のまま。呼び出し元は `elementwise.rs` 本体と子モジュール 3 つ（`cross_entropy`・`embedding`・`softmax_vjp`）の計 6 か所。到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32` の 2 本増（承認済み）。SAFETY の前提（plan の `revalidate`、plan から作る `lens`・`ints`）は新しい呼び出し元でも成り立つ。
+- REQ-8: カーネルの手動チェック（`idx`・`i < m`・整数比較の `t < V`）と `long long` の添字を維持。host は checked 演算・`i32::MAX` 以下・grad 範囲・`padding_idx < V` を起動前に検査し、`as u32` の切り詰めは起きない。
+- 別名と A08: 書き込み先は `&mut` で、読み取り側の view と重ならない。不正 id は forward で該当行、backward で範囲全体（padding 行も）を NaN にし、勾配が黙って欠ける経路はない。
+- 数値・OWASP: f64 アキュムレータ・j 昇順・f32 への丸め 1 回で、`atomicAdd` 等は使わない。本番経路に `unwrap`・`expect`・panic はなく、依存・公開面・可視性の変更もない（`tensor-core` の変更は doc コメントのみ）。
+- **実機（RTX 3060・sm_86・driver 595.91.07、main が実行）**: `tests/embedding_device_real_device.rs` の `#[ignore]` 7 件、facade の `train_step_chain_embedding_tests_4388` の CUDA 5 件が全 pass。退行確認の `mha_forward_device_real_device` 7 件・`softmax_vjp` の実機 5 件も全 pass。toolkit 非搭載のため NVIDIA 公式の CUDA 13.0.88 の NVRTC と include を一時的に展開して `LD_LIBRARY_PATH`・`CUDA_INCLUDE_PATH` で渡した（コードは変えていない）。GB10 は #4509 の範囲。
+- 下の自己記入（2026-11-28）の訂正: 対象コミットは `c71a3f541` ではなく `bf84d5b99`。呼び出し元に `elementwise.rs` 本体を加える。それ以外の記述はコードと一致した。
+
+**実装側の自己記入（2026-11-28。履歴として残す）**
+
 - 日付: 2026-11-28。対象コミット: `c71a3f541`（PR #4586 の head）。方法: 静的な突合（`git diff origin/main...c71a3f541`）。実機・NVRTC での確認はしていない。
 - **監査の実施者に関する限定**: 実装セッションとは別のコンテキストで、レビュー指摘（Codex P1）への対応として fix エージェントが security-auditor の観点で実施した。この環境にも監査用 subagent を起動する手段がなく、専用の security-auditor エージェントによる実施ではない。所有者が専用 security-auditor による再実施を求める場合は、本節の確認項目をそのまま引き継げる。
 - 判定: マージ可（P0・P1 なし、P2 1 件）。承認条件（§19.5: (ii-a) の専用カーネル 2 本・新しい `unsafe` 0・可視性不変）を満たす。
