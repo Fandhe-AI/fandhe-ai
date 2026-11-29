@@ -1138,7 +1138,18 @@ fn p5_entries_still_reject_cnn() {
 mod cuda {
     use super::*;
 
-    fn on_cuda() {
+    /// 設定したテスト状態（デバイス・比較モード）を抜けるときに既定へ戻す。`--test-threads=1` では全テストが
+    /// 同一スレッドで動くため、戻さないと CE の BitOrComposite が後続の MSE ケースへ漏れ bit 一致判定が緩む。
+    struct CudaTestState;
+
+    impl Drop for CudaTestState {
+        fn drop(&mut self) {
+            TEST_DEVICE.with(|d| d.set(Device::Cpu));
+            COMPOSITE.with(|c| c.set(false));
+        }
+    }
+
+    fn on_cuda() -> CudaTestState {
         assert!(
             std::env::var_os("FANDHE_AI_CUDA_GRAPH_TRAIN").is_none(),
             "FANDHE_AI_CUDA_GRAPH_TRAIN が設定されている。既定の設定でのみ parity を測る"
@@ -1149,26 +1160,44 @@ mod cuda {
             "CUDA GEMM 精度が既定（Fp32Strict）ではない。既定の設定でのみ parity を測る"
         );
         TEST_DEVICE.with(|d| d.set(Device::Cuda(0)));
+        // 前のテストの比較モードを引き継がない（既定は bit 一致）。
+        COMPOSITE.with(|c| c.set(false));
+        CudaTestState
     }
 
     /// CrossEntropy を含む構成は CUDA の `expf` とホストの差で bit 一致しない（#4364・#4509）ため、実測のうえで
     /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で判定する。定数・判定式は変えない。
-    fn on_cuda_ce() {
-        on_cuda();
+    fn on_cuda_ce() -> CudaTestState {
+        let state = on_cuda();
         COMPOSITE.with(|c| c.set(true));
+        state
+    }
+
+    /// CE の直後に MSE を同一スレッドで始めても比較モードが bit 一致（false）であることの回帰（Bugbot 指摘）。
+    #[test]
+    fn composite_mode_does_not_leak_from_ce_to_mse() {
+        {
+            let _ce = on_cuda_ce();
+            assert!(composite_mode());
+        }
+        assert!(!composite_mode());
+        assert_eq!(test_device(), Device::Cpu);
+        let _ce = on_cuda_ce();
+        let _mse = on_cuda();
+        assert!(!composite_mode());
     }
 
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn cnn_mse_matches_same_device_tape_reference() {
-        on_cuda();
+        let _state = on_cuda();
         cnn_mse_matches_tape_reference_bit_exact();
     }
 
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn cnn_ce_matches_same_device_tape_reference_with_step_lr() {
-        on_cuda_ce();
+        let _state = on_cuda_ce();
         cnn_ce_matches_tape_reference_bit_exact_with_step_lr();
     }
 
@@ -1176,7 +1205,7 @@ mod cuda {
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn cnn_validation_and_accuracy_match_same_device_tape_reference() {
         // CE（accuracy 付き）は BitOrComposite、MSE は bit 一致のまま。
-        on_cuda_ce();
+        let _state = on_cuda_ce();
         cnn_validation_ce_matches_tape_reference();
         COMPOSITE.with(|c| c.set(false));
         cnn_validation_mse_matches_tape_reference();
@@ -1185,14 +1214,14 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn early_stopping_restore_and_checkpoint_match_same_device_reference() {
-        on_cuda_ce();
+        let _state = on_cuda_ce();
         early_stopping_restore_and_checkpoint_match_reference_epochs();
     }
 
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn cnn_fit_on_matches_cpu_fit_short_run_on_cuda() {
-        on_cuda();
+        let _state = on_cuda();
         cnn_fit_on_matches_cpu_fit_short_run();
     }
 
@@ -1200,7 +1229,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn cnn_fit_on_long_run_is_observed_only_on_cuda() {
-        on_cuda();
+        let _state = on_cuda();
         cnn_fit_on_long_run_is_observed_only();
     }
 
@@ -1209,7 +1238,7 @@ mod cuda {
     #[test]
     #[ignore = "CUDA 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_cnn_tests_4494::cuda -- --ignored --nocapture --test-threads=1"]
     fn adam_family_cnn_is_rejected_on_cuda_before_any_update() {
-        on_cuda();
+        let _state = on_cuda();
         let x = images(N_TRAIN, 0.0);
         let y = mse_target(N_TRAIN, 2, 0.3);
         for opt in [
