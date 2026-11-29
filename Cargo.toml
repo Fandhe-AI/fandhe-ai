@@ -288,3 +288,32 @@ debug = "line-tables-only"
 # - `test` は `dev` を継承する。`release`・`bench` は影響しない
 [profile.dev]
 debug = "line-tables-only"
+
+# 計算の中心の workspace メンバー（tensor-core・backend-cpu・autodiff）だけ、dev／test の
+# 最適化を opt-level 1 に上げる（`rust-ci / cargo test`〈`--workspace --all-features`・debug〉の
+# 短縮。同ジョブの時間の大半は、この 3 クレートの演算を最適化なしで回すテストの実行時間だった。
+# PR の待ち時間は、この後は release テストを回す verification-gates ジョブが上限になる）。
+# - 変えるのは `opt-level` だけ。`debug-assertions`・`overflow-checks` は dev の既定（有効）の
+#   まま、debug_assertions 付きの検査は従来どおり働く。debuginfo も上の `[profile.dev]` の値のまま
+# - Rust は fast-math・FMA の自動縮約をしない（FMA は `f32::mul_add` の明示呼び出しだけ）。
+#   同じテストは verification-gates の `cargo test --release`（opt-level 3・x86_64 Linux）でも
+#   通っている。加えてローカルで `cargo test --workspace` を
+#   `--all-features` と既定 feature の両方で流し、合否が変わらない（落ちるテストが増えない。
+#   総数・passed・ignored も同数）ことを確かめた
+# - 上書きはそのパッケージの全ターゲット（lib・統合テスト・example）に効く。依存
+#   （`package."*"`）と他のメンバーは変えない。他のメンバーで単相化されるジェネリクスは
+#   そのメンバーの設定（opt-level 0）のまま
+# - 代わりにこの 3 クレートのコンパイルが重くなる。ローカル実測（2026-11-30・aarch64 macOS・
+#   メンバーの成果物を消してから `cargo test --workspace --all-features`。コンパイルは `-j 4`。
+#   値は CPU 時間）: コンパイル 764 → 913 秒（+149 秒）・テスト実行 879 → 430 秒（−449 秒）。
+#   `cargo build --workspace`（debug。verification-gates のゲート 1/3 等）は 30 → 74 秒（壁時計 9 → 21 秒）。
+#   x86_64 Linux（GitHub ホステッド）での効果は PR の run のジョブ時間で確かめる
+# - `release`・`bench`（verification-gates の `cargo test --release` 等）は影響しない
+[profile.dev.package.fandhe-ai-tensor-core]
+opt-level = 1
+
+[profile.dev.package.fandhe-ai-backend-cpu]
+opt-level = 1
+
+[profile.dev.package.fandhe-ai-autodiff]
+opt-level = 1
