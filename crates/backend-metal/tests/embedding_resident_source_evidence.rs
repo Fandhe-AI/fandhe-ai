@@ -97,10 +97,24 @@ fn kernels_keep_bounds_checks_and_forbidden_constructs_are_absent() {
         stores,
         "status 以外への atomic store がある"
     );
-    assert!(stores >= 2);
     // 早期 return は `gid >= numel|total` の形だけ（カーネル冒頭）。
     let fwd = kernel_body("embedding_fwd_f32");
     let bwd = kernel_body("embedding_bwd_f32");
+    // status の store はカーネルごとに個数を固定する（どれか 1 つを消すと落ちる）。
+    // forward: out 終端・ids 終端・不正 id・weight 終端の 4 か所。
+    // backward: grad 終端と、ids・g の終端と不正 id をまとめた `bad` の 2 か所。
+    let store = "atomic_store_explicit(status, 1u, memory_order_relaxed)";
+    assert_eq!(
+        fwd.matches(store).count(),
+        4,
+        "forward の status store の個数が変わった"
+    );
+    assert_eq!(
+        bwd.matches(store).count(),
+        2,
+        "backward の status store の個数が変わった"
+    );
+    assert_eq!(stores, 6, "カーネル外に atomic store がある");
     assert!(fwd.contains("if ((ulong)gid >= numel) {\n        return;\n    }"));
     assert!(bwd.contains("if ((ulong)gid >= total) {\n        return;\n    }"));
     // forward: 復号失敗時は weight を索引せず NaN と status。添字は ulong。

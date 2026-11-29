@@ -747,6 +747,15 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - 申し送り: backward は O(V·D·m) で、本番形状では GPU の watchdog に当たる余地がある。#4520 の実測で時間を記録し、必要なら別 issue にする。MSL のコンパイルと Tape との bit 一致は未実測で、#4520 で確認する（未実測のため Metal の E1 は開かない）。
 - P1（Codex。view 終端検査の欠落）への対応: 所有者承認（2026-11-29）で終端検査を追加。範囲外は status＋NaN
 
+**終端検査の差分の再監査（security-auditor。2026-11-29・コミット `f23dfe4f3` を対象。静的な読み取りのみで、MSL のコンパイル・Metal 実機は未実施）**
+
+- 判定: **マージ可（P0・P1 なし）**。
+- 添字: forward の `out`・`ids`・`weight`、backward の `grad`・`ids`・`g` のすべての読み書きの前に `ulong` の終端比較がある（加算は `ulong` へ広げてから行う）。backward の `g` は `id == r` の行だけ読むため、読まない行の検査は要らない。
+- host と MSL: buffer 番号（forward 9〜11、backward 13〜15）と引数順は一致する。`end_u32` は `u32::MAX` に飽和するが、`plan_*` が各寸法・offset・`m*D`・`V*D` を `i32::MAX` 以下に抑えるため有効な添字は `u32::MAX` 未満に収まり、検査は無効にならない。
+- 範囲外は不正 id と同じく `status` の relaxed store に乗り、書ける出力要素は NaN になる（黙って欠けない）。`unsafe` は 184 → 184、本番経路に `unwrap`・`expect`・panic の追加はなく、`end_u32` は private。
+- P2（本項で対応）: 証跡テストの `status` store の個数検査が `>= 2` に弱まっていたため、カーネルごとに固定した（forward 4・backward 2・合計 6）。
+- 未検証（申し送り）: ホスト逐語モデル（`forward_model`・`backward_model`）は検証済みのプランを前提に終端検査を持たないため、範囲外の経路は Linux のテストでは通らない。挙動は #4520 の実機で確認する。
+
 ## 21. 事後監査と所有者の追認（2026-11-28）
 
 ### 21.1 経緯
