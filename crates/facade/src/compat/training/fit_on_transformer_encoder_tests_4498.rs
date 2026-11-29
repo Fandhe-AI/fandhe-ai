@@ -1,4 +1,5 @@
-//! イシュー #4498: `fit_on` の E1 が TransformerEncoderLayer（Mean を含まない構成）を CPU で受理することの
+//! イシュー #4498: `fit_on` の E1 が TransformerEncoderLayer（Mean を含まない構成。Mean は #4499 の
+//! `fit_on_mean_tests_4499.rs`）を CPU で受理することの
 //! 結合テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4498 の節。内部合成の 7 ノード列は
 //! #4497〈PR #4583〉の常駐チェーン側が実装済み）。
 //!
@@ -8,7 +9,7 @@
 //!   （norm1・norm2 の γ・β や q・k・v の入れ替え）は、複数 epoch の学習後のパラメータ比較で検出する。
 //!   skip 元より前にパラメータがある構成（Embedding・LayerNorm・TEL の前置）はチェーンが bit 一致しない
 //!   （#4497 の実測。REQ-2 で比べる）。
-//! - (b) 拒否: 検証データ・`validation_split`・CrossEntropy・Adam・momentum != 0 の SGD・TEL → Mean・
+//! - (b) 拒否: 検証データ・`validation_split`・CrossEntropy・Adam・momentum != 0 の SGD・
 //!   Flatten → TEL は store 生成前に `Unsupported`（パラメータは bit 不変）。CUDA・ROCm・Metal は
 //!   `DeviceFitCaps::transformer_encoder` が false のまま E1 が拒否する。
 //! - (c) ホストと同じ形状エラー・P5 の公開入口は TEL を拒否したまま。
@@ -263,23 +264,6 @@ fn ce_adam_and_momentum_are_rejected_by_e1() {
         assert_unsupported(m.fit_on(Device::Cpu, &x, &yf, cfg), "optimizer");
         assert_eq!(params_bits_of(&m), before);
     }
-}
-
-/// Mean（系列平均。#4499 の担当）を含むモデルは、TEL が通っても理由 "Mean" で拒否される。
-#[test]
-fn tel_with_mean_is_still_rejected_for_mean() {
-    let x = fdata(&[6, SEQ, D], 0.1);
-    let y = fdata(&[6, D], 0.2);
-    let model = Sequential::new()
-        .add_transformer_encoder(D, 2, 8, 361)
-        .unwrap()
-        .add_mean(1, false)
-        .unwrap();
-    let mut m = compiled(model, sgd(), Loss::Mse);
-    let before = params_bits_of(&m);
-    let msg = assert_unsupported(m.fit_on(Device::Cpu, &x, &y, FitConfig::new(1, 3)), "Mean");
-    assert!(msg.contains("Mean"), "{msg}");
-    assert_eq!(params_bits_of(&m), before);
 }
 
 /// Flatten の後ろの TEL は拒否する（チェーンの残差は Flatten より後ろを受けない）。

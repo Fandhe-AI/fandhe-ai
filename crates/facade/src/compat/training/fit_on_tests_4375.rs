@@ -102,11 +102,11 @@ fn rejection_cases() -> Vec<Case> {
             .add_gelu_tanh()),
         "GeluTanh",
     ));
-    // TransformerEncoder 単独は #4498 で CPU の E1 を通る。Mean（#4499 の担当）を足すと理由 "Mean" で拒否される。
+    // TransformerEncoder→Mean は #4499 で CPU の E1 を通る。MHA を含まない列の Mean は理由 "Mean" で拒否される。
     v.push(case(
-        "TransformerEncoder→Mean",
+        "Linear→Mean",
         mse(Sequential::new()
-            .add_transformer_encoder(4, 2, 8, 1)
+            .add_linear(4, 2, 1)
             .unwrap()
             .add_mean(1, false)
             .unwrap()),

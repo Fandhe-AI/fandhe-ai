@@ -771,13 +771,91 @@ fn stage3_layers_follow_fit_on_node_rules() {
                 .add_layer_norm(4, 1e-5)
                 .unwrap(),
         ),
-        // Mean（#4499 の担当）は TransformerEncoder が通っても拒否する。
+        // Mean（#4499）は MHA 系列の後ろの `dim = 1`・`keepdim = false` だけを 1 回受ける。
         (
-            "TransformerEncoder→Mean",
+            "Linear→Mean（MHA なし）",
+            "Mean",
+            base().add_mean(1, false).unwrap(),
+        ),
+        (
+            "Embedding→Mean→Linear（MHA なし）",
+            "Mean",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_linear(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean(dim=2)",
             "Mean",
             Sequential::new()
                 .add_transformer_encoder(4, 2, 8, 1)
                 .unwrap()
+                .add_mean(2, false)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean(keepdim)",
+            "Mean",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, true)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean→Mean",
+            "Mean",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap(),
+        ),
+        (
+            "Mean→MHA（先頭の Mean）",
+            "Mean",
+            Sequential::new()
+                .add_mean(1, false)
+                .unwrap()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean→TEL",
+            "TransformerEncoder",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 2)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean→Flatten→Linear",
+            "Mean",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_linear(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "TEL→Flatten→Mean",
+            "Flatten",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_flatten(1, 2)
                 .add_mean(1, false)
                 .unwrap(),
         ),
@@ -789,6 +867,78 @@ fn stage3_layers_follow_fit_on_node_rules() {
     }
 }
 
+/// Mean（#4499）: MHA 系列の後ろの `Mean(1, false)` はノード経路で受理する。ハンズオン形（Embedding→TEL→Mean→Linear）
+/// を含む。eval チェーンは Mean を受けないため検証データ付きは拒否し（`eval_chain_is_buildable` が偽）、
+/// パラメータ数は計画と一致する。CPU は通し、CUDA は専用フラグ `mean` で層名つきに拒否する。
+#[test]
+fn mean_after_attention_is_accepted_on_cpu_only() {
+    let accepted: Vec<(&str, Sequential)> = vec![
+        (
+            "TEL→Mean",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap(),
+        ),
+        (
+            "MHA→Mean→Linear",
+            Sequential::new()
+                .add_multihead_attention(4, 2, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_linear(4, 2, 2)
+                .unwrap(),
+        ),
+        (
+            "Embedding→TEL→Mean→Linear",
+            Sequential::new()
+                .add_embedding(8, 4, None, 1)
+                .unwrap()
+                .add_transformer_encoder(4, 2, 8, 2)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_linear(4, 3, 3)
+                .unwrap(),
+        ),
+        (
+            "TEL→Mean→LayerNorm→Linear",
+            Sequential::new()
+                .add_transformer_encoder(4, 2, 8, 1)
+                .unwrap()
+                .add_mean(1, false)
+                .unwrap()
+                .add_layer_norm(4, 1e-5)
+                .unwrap()
+                .add_linear(4, 3, 2)
+                .unwrap(),
+        ),
+    ];
+    for (name, m) in &accepted {
+        let plan = m
+            .fit_on_layer_plan(CTX)
+            .unwrap_or_else(|e| panic!("{name} は通るはず: {e:?}"));
+        assert!(plan.nodes.is_some(), "{name}: ノード経路の計画のはず");
+        assert!(!plan.eval_chain_is_buildable(), "{name}");
+        assert_eq!(plan.param_count(), m.trainable_parameters().len(), "{name}");
+        assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok(), "{name}");
+        match plan.check_device_layers(Device::Cuda(0), CTX) {
+            Err(BackendError::Unsupported(msg)) => {
+                assert!(
+                    msg.contains("MultiheadAttention")
+                        || msg.contains("TransformerEncoder")
+                        || msg.contains("Mean")
+                        || msg.contains("Embedding"),
+                    "{name}: {msg}"
+                )
+            }
+            other => panic!("{name}: CUDA は Unsupported を期待: {other:?}"),
+        }
+    }
+}
+
 /// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
@@ -796,17 +946,29 @@ fn device_layer_flags_accept_cpu_only() {
     use super::fit_on_precheck::device_fit_caps;
     let cpu = device_fit_caps(Device::Cpu);
     assert!(cpu.layer_norm && cpu.embedding && cpu.multihead_attention && cpu.transformer_encoder);
+    // Mean（#4499）は専用フラグで、CPU だけ true（CUDA・Metal・ROCm は部品が未実装のため false のまま）。
+    assert!(cpu.mean);
     for d in [Device::Cuda(0), Device::Rocm(0)] {
         let c = device_fit_caps(d);
         assert!(
-            !c.layer_norm && !c.embedding && !c.multihead_attention && !c.transformer_encoder,
+            !c.layer_norm
+                && !c.embedding
+                && !c.multihead_attention
+                && !c.transformer_encoder
+                && !c.mean,
             "{d:?}"
         );
     }
     #[cfg(target_os = "macos")]
     {
         let c = device_fit_caps(Device::Metal);
-        assert!(!c.layer_norm && !c.embedding && !c.multihead_attention && !c.transformer_encoder);
+        assert!(
+            !c.layer_norm
+                && !c.embedding
+                && !c.multihead_attention
+                && !c.transformer_encoder
+                && !c.mean
+        );
     }
     // 既存の段階 1 の 2 フラグは CUDA で true のまま（層フラグの追加で退行しない）。
     let cuda = device_fit_caps(Device::Cuda(0));
