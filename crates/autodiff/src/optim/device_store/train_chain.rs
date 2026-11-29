@@ -378,6 +378,13 @@ pub enum ResidentChainNode<'a, 't> {
     /// `Residual → LayerNorm`、または残差で終わる列だけ）。Conv2d との混在は `Unsupported`。MHA を含む列の残差は
     /// `mha_train.rs` が受ける（#4497。Flatten より後ろの残差は `Unsupported`）。
     Residual { start: usize },
+    /// 系列軸の平均（`Mean(dim = 1, keepdim = false)`。`[B, L, D]` → `[B, D]`。イシュー #4499）。受けるのは
+    /// **MHA を含む列だけ**（`mha_train`。MHA・TransformerEncoderLayer の後ろの系列プーリング）で、
+    /// `dim == 1 && !keepdim` 以外・先頭・列内 2 回目・Flatten との同居・直後が MHA／Residual・MHA を含まない
+    /// 列（dense・conv の計画）は `Unsupported`（書き込み前・`self` 不変）。直後は Linear・LayerNorm か列末尾。
+    /// 部品は `mean_seq_{forward,backward}_device_tracked`（CPU のみ実装。Tape の `mean_dims` と bit 一致）。
+    /// パラメータは持たない。損失は MSE（mean）・更新は SGD に限る。
+    Mean { dim: usize, keepdim: bool },
 }
 
 /// 事前検証が返す計画（イシュー #4381）。Linear・LayerNorm の列は従来の [`ChainLayer`] 列、Conv2d の列は
@@ -2165,6 +2172,15 @@ impl DeviceParamStore {
                         b_slot: bias.map(|b| b.slot),
                         act: *act,
                     })
+                }
+                ResidentChainNode::Mean { .. } => {
+                    // Mean は MHA 系列チェーン（`mha_train`）だけが受ける（#4499）。MHA を含まない列では
+                    // 系列の領域がなく意味論を持たないので、書き込み前の型付きエラーで拒否する。
+                    return Err(BackendError::Unsupported(
+                        "DeviceParamStore::train_step_device_chain: a Mean node is supported only in \
+                         a MultiheadAttention chain"
+                            .to_string(),
+                    ));
                 }
                 ResidentChainNode::MultiheadAttention { .. } => {
                     // MHA を含む列は `train_step_device_chain_nodes_once` が専用経路へ渡すため通常は届かない

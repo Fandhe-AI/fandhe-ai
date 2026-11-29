@@ -1,4 +1,4 @@
-//! 常駐学習チェーンの MultiheadAttention ノード（イシュー #4390・#4536・#4497。決定記録
+//! 常駐学習チェーンの MultiheadAttention ノード（イシュー #4390・#4536・#4497・#4499。決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
@@ -14,7 +14,7 @@
 //! 入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
 //! # 範囲（本 issue の線引き）
-//! - MHA を 1 つ以上含み、MHA・Linear・LayerNorm・Embedding・Residual・Flatten(1, 2) で組んだ列。損失は MSE
+//! - MHA を 1 つ以上含み、MHA・Linear・LayerNorm・Embedding・Residual・Flatten(1, 2)・Mean(1, false) で組んだ列。損失は MSE
 //!   （mean）・更新は SGD（momentum・nesterov は `step()` と同じ前提条件）。CrossEntropy・Adam 系・Conv2d・
 //!   MaxPool2d は `Unsupported`／`InvalidArgument`。
 //! - **残差ノード（#4497）**: `Residual { start }` は `out[r] = in(start) + out[r-1]`（skip が左辺。Tape の
@@ -28,6 +28,11 @@
 //!   `g_R + d_input`（Tape の `accumulate` と同じオペランド順）へ合流する。MHA を先頭に持つブロックの skip 元に
 //!   勾配が要る構成は、Tape の累積順 `((g_R + dv) + dk) + dq` とチェーンの `g_R + ((dv + dk) + dq)` で結合順が
 //!   違い bit 一致しない（`backend-cpu/tests/transformer_encoder_train_chain_parity.rs` が REQ-2 で比べる）。
+//! - **Mean ノード（#4499）**: `Mean { dim: 1, keepdim: false }`（`[B, L, D]` → `[B, D]`。ハンズオンの
+//!   Embedding → TransformerEncoder → Mean → Linear の系列プーリング）。系列の領域で 1 回だけ置け（先頭・Flatten との
+//!   同居・後ろの MHA／Residual は `Unsupported`）、直後は Linear・LayerNorm か列末尾。以降の行空間は `[B, 幅]`。
+//!   部品は `mean_seq_{forward,backward}_device_tracked`（CPU のみ実装。Tape の `mean_dims` と bit 一致）。
+//!   Mean の backward は勾配バッファへ書かない（パラメータなし）。
 //! - 系列の領域は `[B, L, d]` を行優先の行空間 `[B*L, d]` として扱う（MHA の直前だけ `[B, L, E]` へ
 //!   `reshape_in_place` で付け替える。データは動かない）。先頭は Embedding（ids `[B, L]`）・LayerNorm・MHA の
 //!   rank 3 入力。Flatten(1, 2) は系列領域で 1 回だけ置け（直後に Linear か LayerNorm が要る・後ろに MHA は置けない）、
@@ -99,6 +104,9 @@ enum MixOp {
     Residual {
         start: usize,
     },
+    /// 系列軸の平均（#4499。`[B, L, D]` → `[B, D]`）。計画上の 1 層として数える（Flatten と違い
+    /// ノードの添字と層の添字は一致する）。以降の行空間は `[B, 幅]`。
+    Mean,
 }
 
 /// backward の上流勾配の所在（添字で持つ。`dxs.last()` という暗黙の規約に頼らない。残差は上流勾配を
@@ -203,6 +211,7 @@ impl DeviceParamStore {
         let mut seen = vec![false; self.layout.len()];
         let mut flatten_seen = false;
         let mut flatten_pending = false;
+        let mut mean_seen = false;
         let mut last_res: Option<usize> = None;
         for (i, node) in nodes.iter().enumerate() {
             let flatten_before = std::mem::take(&mut flatten_pending);
@@ -218,9 +227,10 @@ impl DeviceParamStore {
             }
             let op = match node {
                 ResidentChainNode::Flatten { start_dim, end_dim } => {
-                    if i == 0 || flatten_seen {
+                    if i == 0 || flatten_seen || mean_seen {
                         return Err(unsupported(
-                            "Flatten must follow a sequence node and appear only once",
+                            "Flatten must follow a sequence node and appear only once (and not \
+                             together with Mean)",
                         ));
                     }
                     if (*start_dim, *end_dim) != (1, 2) {
@@ -244,9 +254,9 @@ impl DeviceParamStore {
                     out_bias,
                     num_heads,
                 } => {
-                    if flatten_seen {
+                    if flatten_seen || mean_seen {
                         return Err(unsupported(
-                            "a MultiheadAttention node cannot follow Flatten",
+                            "a MultiheadAttention node cannot follow Flatten or Mean",
                         ));
                     }
                     let ws = [*q_weight, *k_weight, *v_weight, *out_weight];
@@ -378,9 +388,10 @@ impl DeviceParamStore {
                 ResidentChainNode::Residual { start } => {
                     // 残差（#4497）。規則は dense チェーン（`train_chain.rs`）と同じ順・同じエラー種別。
                     // 検査はすべてデバイス演算の発行前・`self` 不変。
-                    if flatten_seen {
+                    if flatten_seen || mean_seen {
                         return Err(unsupported(
-                            "a Residual after Flatten is unsupported in a MultiheadAttention chain",
+                            "a Residual after Flatten or Mean is unsupported in a \
+                             MultiheadAttention chain",
                         ));
                     }
                     if i == 0 {
@@ -422,11 +433,32 @@ impl DeviceParamStore {
                     last_res = Some(i);
                     MixOp::Residual { start: *start }
                 }
+                ResidentChainNode::Mean { dim, keepdim } => {
+                    // 系列軸の平均（#4499）。`dim == 1 && !keepdim` だけを受け、先頭には置けず（系列の入力が
+                    // 要る）、列内で 1 回だけ・Flatten とは同居させない。後ろに MHA・Residual は置けない
+                    // （各腕が `mean_seen` で拒否する）。検査はすべて書き込み前。
+                    if i == 0 {
+                        return Err(unsupported("Mean cannot be the first node"));
+                    }
+                    if (*dim, *keepdim) != (1, false) {
+                        return Err(unsupported(&format!(
+                            "Mean in a MultiheadAttention chain supports only dim = 1 and \
+                             keepdim = false, got ({dim}, {keepdim})"
+                        )));
+                    }
+                    if mean_seen || flatten_seen {
+                        return Err(unsupported(
+                            "Mean must appear only once and not together with Flatten",
+                        ));
+                    }
+                    mean_seen = true;
+                    MixOp::Mean
+                }
                 // Conv2d・MaxPool2d（と将来の追加ノード）は MHA 列の対象外。
                 _ => {
                     return Err(unsupported(
                         "a MultiheadAttention chain supports only MultiheadAttention, Linear, \
-                         LayerNorm, Embedding, Residual and Flatten(1, 2) nodes",
+                         LayerNorm, Embedding, Residual, Mean and Flatten(1, 2) nodes",
                     ));
                 }
             };
@@ -492,9 +524,9 @@ impl DeviceParamStore {
                 }
                 width = xs[2];
             }
-            MixOp::Residual { .. } => {
+            MixOp::Residual { .. } | MixOp::Mean => {
                 return Err(invalid(
-                    "a Residual cannot be the first node (internal error)".to_string(),
+                    "a Residual or Mean cannot be the first node (internal error)".to_string(),
                 ));
             }
             MixOp::Linear { .. } => {
@@ -522,6 +554,7 @@ impl DeviceParamStore {
         let x_width = width;
         let mut rows = b * l;
         let mut flattened = false;
+        let mut meaned = false;
         // 各層の出力幅（残差の skip 側の幅の照合に使う。残差より前に Flatten はないので添字は層と一致）。
         let mut widths: Vec<usize> = Vec::with_capacity(layers.len());
         for layer in &mut layers {
@@ -592,6 +625,17 @@ impl DeviceParamStore {
                     layer.out_shape = vec![rows, n];
                     width = n;
                 }
+                MixOp::Mean => {
+                    // `[B, L, D]` → `[B, D]`。以降の行空間は `[B, 幅]`（Flatten と同居しないので
+                    // 直前の行空間は `[B*L, 幅]`）。
+                    if width == 0 {
+                        return Err(unsupported("zero-width Mean (D == 0) is unsupported"));
+                    }
+                    layer.in_shape = vec![b, l, width];
+                    layer.out_shape = vec![b, width];
+                    rows = b;
+                    meaned = true;
+                }
                 MixOp::Residual { start } => {
                     // skip 側の幅: `start == 0` は x の最終軸、それ以外は層 `start-1` の出力幅。
                     let skip_w = if *start == 0 {
@@ -646,8 +690,8 @@ impl DeviceParamStore {
             widths.push(width);
         }
         // 最終出力の shape。系列の領域のまま終わるなら `[B, L, n]`（行空間ではなく y と同じ rank 3）、
-        // Flatten 後なら `[B, n]`。
-        let final_shape = if flattened {
+        // Flatten・Mean 後なら `[B, n]`。
+        let final_shape = if flattened || meaned {
             vec![b, width]
         } else {
             vec![b, l, width]
@@ -967,6 +1011,16 @@ impl DeviceParamStore {
                     let src = if i == 0 { x_buf } else { &scratch.outs[i - 1] };
                     ops.multihead_attention_forward_device_tracked(src, &params, token)
                 }
+                MixOp::Mean => {
+                    // 系列平均（#4499）。入力は直前の出力を明示 shape `[B, L, D]` の view で読む
+                    // （所有バッファの shape は付け替えない）。出力は新規の `[B, D]`。
+                    let Some(prev) = i.checked_sub(1) else {
+                        return Err(missing("the Mean input buffer", written));
+                    };
+                    let src = DeviceBufferView::new(&scratch.outs[prev], 0, &l.in_shape)
+                        .map_err(|e| (e, written))?;
+                    ops.mean_seq_forward_device_tracked(src, token)
+                }
                 MixOp::Residual { start } => {
                     // 残差（#4497）。`out = in(start) + out[i-1]`（skip が左辺。Tape の `input.add(&block)` と
                     // 同じ順）。両オペランドは明示 shape `[rows, 幅]` の view で読む（MHA の前後で所有
@@ -1196,6 +1250,17 @@ impl DeviceParamStore {
                         .map_err(|e| (e, written))?;
                         written = true;
                     }
+                    MixOp::Mean => {
+                        // 系列平均の backward（#4499）。上流勾配は行優先 `[B, D]`（Linear の dX・LayerNorm の
+                        // dx・dPred はいずれも行優先）。dx は `[B, L, D]` で、前の層へは行空間 `[B*L, D]` の
+                        // view として渡る。勾配バッファへは書かない（`written` は変えない）。
+                        let g_view = DeviceBufferView::new(g_out, 0, &l.out_shape)
+                            .map_err(|e| (e, written))?;
+                        let dx = ops
+                            .mean_seq_backward_device_tracked(g_view, l.in_shape[1], token)
+                            .map_err(|e| (e, written))?;
+                        scratch.dxs.push(dx);
+                    }
                     MixOp::Mha(_) | MixOp::Residual { .. } => {
                         return Err(missing("the MultiheadAttention backward branch", written));
                     }
@@ -1274,6 +1339,10 @@ mod tests {
         EmbBwdUnsupported,
         /// `n` 回目（0 始まり）の残差部品（forward・合流の通し番号）が `Unsupported`。
         ResUnsupported(usize),
+        /// 系列平均 forward（#4499）が `Unsupported`（どの書き込みよりも前）。
+        MeanFwdUnsupported,
+        /// 系列平均 backward が `Unsupported`（呼ばれる位置で書き込み前後が決まる）。
+        MeanBwdUnsupported,
     }
 
     #[derive(Default)]
@@ -1475,6 +1544,29 @@ mod tests {
                 return Err(BackendError::Unsupported("mock emb bwd".into()));
             }
             Ok(())
+        }
+        fn mean_seq_forward_device_tracked(
+            &self,
+            x: DeviceBufferView<'_>,
+            _token: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.log(format!("mean_fwd{:?}", x.shape()));
+            if self.fault == Fault::MeanFwdUnsupported {
+                return Err(BackendError::Unsupported("mock mean fwd".into()));
+            }
+            Ok(buf(&[x.shape()[0], x.shape()[2]], 1.0))
+        }
+        fn mean_seq_backward_device_tracked(
+            &self,
+            g: DeviceBufferView<'_>,
+            seq_len: usize,
+            _token: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.log(format!("mean_bwd{:?}/L{seq_len}", g.shape()));
+            if self.fault == Fault::MeanBwdUnsupported {
+                return Err(BackendError::Unsupported("mock mean bwd".into()));
+            }
+            Ok(buf(&[g.shape()[0], seq_len, g.shape()[1]], 0.5))
         }
         fn layer_norm_forward_device_tracked(
             &self,
@@ -2596,5 +2688,197 @@ mod tests {
         assert_eq!(count(&c.sgd), 0);
         assert_eq!(store.step_count, 0);
         assert!(!store.train_chain_grad_fresh);
+    }
+    // ---- イシュー #4499: Mean（系列軸の平均）----
+
+    /// slot 0〜7: MHA、8〜9: Linear `[E, OUT]`・`[OUT]`（Mean の後ろ）。
+    fn mean_chain_shapes() -> Vec<Vec<usize>> {
+        let mut v = mha_shapes();
+        v.extend([vec![E, OUT], vec![OUT]]);
+        v
+    }
+
+    fn mean_node<'a, 't>(dim: usize, keepdim: bool) -> ResidentChainNode<'a, 't> {
+        ResidentChainNode::Mean { dim, keepdim }
+    }
+
+    /// MHA → Mean → Linear: 呼び出し順・各部品へ渡る明示 shape（Mean forward は `[B, L, E]`・backward は `[B, E]` と L）。
+    #[test]
+    fn mha_mean_linear_runs_with_explicit_shapes() {
+        let (tape, mut store, c) = setup_with(Fault::None, &mean_chain_shapes());
+        let x = store.upload_resident_input(&tape, &t(&[B, L, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, OUT])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [
+            mha_at(&leaves, 0),
+            mean_node(1, false),
+            lin_at(&leaves, 8, Activation::None),
+        ];
+        go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse).unwrap();
+        assert_eq!(
+            calls(&c),
+            strs(&[
+                "mha_fwd[2, 3, 4]",
+                "mean_fwd[2, 3, 4]",
+                "lin_fwd[2, 4]",
+                "mse[2, 3]",
+                "mse_bwd[2, 3]",
+                "gemm_dw[2, 4]/[2, 3]:Transposed/RowMajor",
+                "gemm_dx[2, 3]:Transposed",
+                "mean_bwd[2, 4]/L3",
+                "mha_bwd[2, 3, 4]",
+                "sgd",
+            ])
+        );
+        assert_eq!(store.step_count, 1);
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// 末尾の Mean（y は `[B, E]`）。
+    #[test]
+    fn mha_mean_at_the_end_uses_dpred_as_the_upstream() {
+        let (tape, mut store, c) = setup_with(Fault::None, &mha_shapes());
+        let x = store.upload_resident_input(&tape, &t(&[B, L, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, E])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [mha_at(&leaves, 0), mean_node(1, false)];
+        go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse).unwrap();
+        assert_eq!(
+            calls(&c),
+            strs(&[
+                "mha_fwd[2, 3, 4]",
+                "mean_fwd[2, 3, 4]",
+                "mse[2, 4]",
+                "mse_bwd[2, 4]",
+                "mean_bwd[2, 4]/L3",
+                "mha_bwd[2, 3, 4]",
+                "sgd",
+            ])
+        );
+    }
+
+    /// 範囲外の Mean は部品を 1 つも呼ばず、store を変えない。
+    #[test]
+    fn mean_rejections_happen_before_any_part() {
+        let (tape, mut store, c) = setup_with(Fault::None, &mean_chain_shapes());
+        let x = store.upload_resident_input(&tape, &t(&[B, L, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, OUT])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let lin = || lin_at(&leaves, 8, Activation::None);
+        let cases: Vec<(&str, Vec<ResidentChainNode<'_, '_>>)> = vec![
+            (
+                "dim = 2",
+                vec![mha_at(&leaves, 0), mean_node(2, false), lin()],
+            ),
+            (
+                "keepdim",
+                vec![mha_at(&leaves, 0), mean_node(1, true), lin()],
+            ),
+            (
+                "first node",
+                vec![mean_node(1, false), mha_at(&leaves, 0), lin()],
+            ),
+            (
+                "twice",
+                vec![
+                    mha_at(&leaves, 0),
+                    mean_node(1, false),
+                    mean_node(1, false),
+                    lin(),
+                ],
+            ),
+            (
+                "with Flatten (Mean first)",
+                vec![
+                    mha_at(&leaves, 0),
+                    mean_node(1, false),
+                    flat_at(1, 2),
+                    lin(),
+                ],
+            ),
+            (
+                "with Flatten (Flatten first)",
+                vec![
+                    mha_at(&leaves, 0),
+                    flat_at(1, 2),
+                    mean_node(1, false),
+                    lin(),
+                ],
+            ),
+            (
+                "MHA after Mean",
+                vec![mha_at(&leaves, 0), mean_node(1, false), mha_at(&leaves, 0)],
+            ),
+            (
+                "Residual after Mean",
+                vec![mha_at(&leaves, 0), mean_node(1, false), res_at(0)],
+            ),
+        ];
+        for (name, nodes) in &cases {
+            let r = go_nodes(&tape, &mut store, (&x, &y), nodes, ChainLoss::Mse);
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "{name}: {r:?}"
+            );
+        }
+        assert!(calls(&c).is_empty(), "{:?}", calls(&c));
+        assert_eq!(store.step_count, 0);
+        store.check_not_poisoned().unwrap();
+    }
+
+    /// forward の Mean が `Unsupported`（書き込み前）はそのまま返り、poison しない。
+    #[test]
+    fn mean_forward_unsupported_is_a_pre_write_failure() {
+        let (tape, mut store, c) = setup_with(Fault::MeanFwdUnsupported, &mean_chain_shapes());
+        let x = store.upload_resident_input(&tape, &t(&[B, L, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, OUT])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [
+            mha_at(&leaves, 0),
+            mean_node(1, false),
+            lin_at(&leaves, 8, Activation::None),
+        ];
+        let r = go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        store.check_not_poisoned().unwrap();
+        assert_eq!(count(&c.bwd) + count(&c.sgd), 0);
+        assert_eq!(store.step_count, 0);
+    }
+
+    /// backward の Mean が後段 Linear の dW 書き込み後に `Unsupported` なら `KernelLaunchFailed` へ変換し poison する。
+    #[test]
+    fn mean_backward_unsupported_after_write_is_converted_and_poisons() {
+        let (tape, mut store, _c) = setup_with(Fault::MeanBwdUnsupported, &mean_chain_shapes());
+        let x = store.upload_resident_input(&tape, &t(&[B, L, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, OUT])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [
+            mha_at(&leaves, 0),
+            mean_node(1, false),
+            lin_at(&leaves, 8, Activation::None),
+        ];
+        let r = go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse);
+        assert!(
+            matches!(r, Err(BackendError::KernelLaunchFailed(_))),
+            "{r:?}"
+        );
+        assert!(matches!(
+            store.check_not_poisoned(),
+            Err(BackendError::StorePoisoned)
+        ));
+    }
+
+    /// MHA を含まない列の Mean は dense の計画が `Unsupported` で拒否し、部品を呼ばない。
+    #[test]
+    fn mean_without_mha_is_rejected_by_the_dense_planner() {
+        let (tape, mut store, c) = setup_with(Fault::None, &[vec![E, OUT], vec![OUT]]);
+        let x = store.upload_resident_input(&tape, &t(&[B, E])).unwrap();
+        let y = store.upload_resident_input(&tape, &t(&[B, OUT])).unwrap();
+        let leaves = store.snapshot_resident_params(&tape).unwrap();
+        let nodes = [lin_at(&leaves, 0, Activation::None), mean_node(1, false)];
+        let r = go_nodes(&tape, &mut store, (&x, &y), &nodes, ChainLoss::Mse);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+        assert!(calls(&c).is_empty());
+        store.check_not_poisoned().unwrap();
     }
 }
