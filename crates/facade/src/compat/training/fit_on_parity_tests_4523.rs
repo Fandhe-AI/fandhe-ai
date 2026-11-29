@@ -150,7 +150,34 @@ fn compare(rec: &mut Rec, mode: Mode, same_device: bool, ce: bool, a: &Norm, b: 
             (None, None) => {}
             (Some(x), Some(y)) => {
                 rec.require("val_accuracy_len", x.len() == y.len());
-                rec.judged("val_accuracy", mode == Mode::Bits, premise, x, y);
+                if x.len() == y.len() {
+                    // accuracy は epoch 集計なので、判定可能性も epoch ごとに見る（MLP ハーネスと同じ。
+                    // 1 バッチでも判定不能な epoch だけ記録に留め、ほかの epoch の不一致は落とす）。
+                    let epochs = x.len().max(1);
+                    let per_epoch = (a.val_logits.len() / epochs).max(1);
+                    let decidable = |k: usize| {
+                        let lo = (k * per_epoch).min(a.val_logits.len());
+                        let hi = (lo + per_epoch).min(a.val_logits.len());
+                        a.val_logits[lo..hi]
+                            .iter()
+                            .zip(&b.val_logits[lo..hi])
+                            .all(|(p, r)| classes_decidable(p, r))
+                    };
+                    let (mut da, mut db, mut ua, mut ub) = (vec![], vec![], vec![], vec![]);
+                    for k in 0..x.len() {
+                        if mode == Mode::Bits || decidable(k) {
+                            da.push(x[k]);
+                            db.push(y[k]);
+                        } else {
+                            ua.push(x[k]);
+                            ub.push(y[k]);
+                        }
+                    }
+                    rec.exact("val_accuracy", &da, &db);
+                    if !ua.is_empty() {
+                        rec.record("val_accuracy_undecidable_epochs", &ua, &ub);
+                    }
+                }
             }
             _ => rec.require("val_accuracy_presence", false),
         }
@@ -176,6 +203,10 @@ impl Drop for DeviceGuard {
 
 /// `device` で `f` を回す。GPU は機材の不在を事前に検出したときだけ判定不能として戻る（成功にしない）。
 fn on_device(device: Device, f: impl FnOnce()) {
+    // ロック順は 4378 の各テストと同じ rng → DEVICE に固定する（逆順だと並列実行で ABBA デッドロックし、
+    // no-cuda 検証ジョブが 45 分で打ち切られた）。RNG ロックは std の Mutex で再入できないため、
+    // 内側（`cnn_case` 等）では取らず、ここで 1 回だけ取る。
+    let _r = rng_lock();
     let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if device != Device::Cpu {
         assert_default_gpu_settings();
@@ -284,7 +315,6 @@ fn cnn_case<T: RefTarget>(
     kind: Kind,
 ) {
     let device = current();
-    let _g = rng_lock();
     for _ in 0..RETRIES {
         let d = fit_on_run(s, vec![], metrics).expect("fit_on");
         let (mode, same, other) = match kind {
@@ -387,7 +417,6 @@ fn seq_case<T: FitTarget>(
 ) {
     let device = current();
     let ce = loss == Loss::CrossEntropy;
-    let _g = rng_lock();
     for _ in 0..RETRIES {
         let d = run(true, build, loss, x, y, val, cfg, &mut [], &[]).expect("fit_on");
         let (mode, same, other) = match kind {
@@ -953,7 +982,6 @@ mod metal {
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
     fn fit_on_transfer_counts_are_recorded() {
         on_device(Device::Metal, || {
-            let _rng = rng_lock();
             let x = images(N_TRAIN, 0.0);
             let xv = images(N_VAL, 2.5);
             let (yc, yvc) = (labels(N_TRAIN, 3), labels(N_VAL, 3));
