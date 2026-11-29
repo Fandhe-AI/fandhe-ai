@@ -1,5 +1,5 @@
-//! 常駐チェーンの MultiheadAttention forward の起動列と scratch（イシュー #4507。親 #4487。
-//! 監査記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20）。
+//! 常駐チェーンの MultiheadAttention forward・backward の起動列と scratch（forward はイシュー #4507。親 #4487。
+//! 監査記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20。backward は #4579。親 #4508。同 §21.10）。
 //!
 //! # 役割と呼び出し文脈
 //! `ops.rs::CudaBackendOps::multihead_attention_forward_device_tracked`（`BackendOps` の常駐チェーン用
@@ -21,6 +21,13 @@
 //! tolerance は不変）。Classic と Pipeline のカーネル選択が bit 同一であることは段階 1 の Linear・#4541 §16.2 と
 //! 同じ前提で、実機での確認は #4509 が担う。
 //!
+//! # backward（[`CudaMha::launch_backward`]。イシュー #4579）
+//! forward の中間値を [`encode_forward_stages`]（`launch_forward` と同じ関数）で再計算し、Tape の逆伝播
+//! （`matmul_vjp`・`softmax_vjp_rows`・`project_backward`）へ 1 対 1 で合わせて積む。dW・bias 勾配は
+//! `CudaGemm::launch_gemm_dw_device`（ホスト版 TN／NT と同じ手順）、rank 4 の GEMM は末尾 2 軸の転置を
+//! 実体化したバッチ GEMM、softmax の VJP は `CudaSoftmaxVjp`、`dx = ((dv + dk) + dq)`。8 本の勾配は全部計算
+//! してから `grads` の区間へ D2D コピーする（all-or-nothing）。対応表・ワークスペース・ロック順は監査記録 §21.10。
+//!
 //! # scratch と同期（承認条件 5(g)）
 //! 中間値は本モジュールのワークスペース（grow-only。`FencedRetire`）に置く。拡張で外した旧領域は、fence の完了を
 //! 確認できたときだけ解放する。ロックは確保・拡張から全起動を積み終えるまで保持する。**同期しない**:
@@ -40,9 +47,11 @@ use fandhe_ai_tensor_core::BinaryElementwiseOp;
 use crate::context_cache;
 use crate::device::CudaDevice;
 use crate::elementwise::CudaElementwise;
+use crate::elementwise::softmax_vjp::{CudaSoftmaxVjp, plan_softmax_vjp};
 use crate::error::CudaError;
-use crate::gemm::{CudaGemm, validate_tiled_k_bound};
-use crate::memory::{BasedArg, BasedArgMut, CudaArg, CudaArgMut};
+use crate::gemm::{BiasReduceTarget, CudaGemm, DwDeviceKind, validate_tiled_k_bound};
+use crate::memory::{BasedArg, BasedArgMut, CudaArg, CudaArgMut, CudaStorage};
+use crate::reduce::CudaReduce;
 use crate::scratch::FencedRetire;
 use crate::softmax::{CudaSoftmax, RowKernel};
 use crate::transpose::transpose_rows_fit_grid_y_limit;
@@ -128,6 +137,22 @@ impl MhaDims {
         Ok(())
     }
 
+    /// backward だけが要る次元の検査（最初の確保・起動より前。イシュー #4579）。dW の GEMM は `k = B*L`
+    /// （`validate_tiled_k_bound`）で、`Tn` は格納 `[B*L, E]` の転置のため行数 `B*L` が smem 転置カーネルの
+    /// grid.y 上限に収まる必要がある。超過は `InvalidKernelConfig`（`map_mha_device_error` で `Unsupported`）。
+    /// Tape はこのとき NN fallback で計算するため挙動差になる（監査記録 §21.10。常駐チェーンは `Unsupported` を
+    /// ホストへ戻さず fit が止まる）。`B*L <= B*L*E <= i32::MAX`（`new` で検査済み）なので `u32` に収まる。
+    pub(crate) fn check_backward_bounds(&self) -> Result<(), CudaError> {
+        let bl = (self.b * self.l) as u32;
+        validate_tiled_k_bound(bl)?;
+        if !transpose_rows_fit_grid_y_limit(bl) {
+            return Err(CudaError::InvalidKernelConfig {
+                detail: format!("mha backward: transpose rows {bl} (B*L) exceed the grid.y limit"),
+            });
+        }
+        Ok(())
+    }
+
     /// スケール `1/sqrt(Dh)`。式は Tape 経路（`forward_with_key_padding_mask`）・CPU 部品と逐語で同じ。
     pub(crate) fn scale(&self) -> f32 {
         1.0f32 / (self.dh as f32).sqrt()
@@ -155,8 +180,112 @@ struct MhaWorkspace {
     weights: Option<CudaSlice<f32>>,
     attn: Option<CudaSlice<f32>>,
     merged: Option<CudaSlice<f32>>,
+    /// backward 用の領域（イシュー #4579。forward 専用の呼び出しでは確保しない）。
+    bw: MhaBackwardBufs,
     /// `scale` の f32 ビット列 → 全要素が `scale` の定数バッファ（長さは準備した最大の `B*L*E`）。
     scales: HashMap<u32, CudaSlice<f32>>,
+}
+
+/// backward の scratch（grow-only。`MhaWorkspace` と同じ `FencedRetire` で拡張する）。`n = B*L*E`・
+/// `ns = B*H*L*L`。`__restrict__` のため、1 回の起動の入力と出力は必ず別の領域にする（表は監査記録 §21.10）。
+#[derive(Default)]
+struct MhaBackwardBufs {
+    /// out 射影の入力勾配 `[B, L, E]`（n）。
+    d_merged: Option<CudaSlice<f32>>,
+    /// head 分割した `d_merged` `[B, H, L, Dh]`（n）。
+    d_attn: Option<CudaSlice<f32>>,
+    /// `v_heads` の head ごとの転置 `[B*H, Dh, L]`（n）。
+    vt: Option<CudaSlice<f32>>,
+    /// `weights` の head ごとの転置（ns）。
+    wt: Option<CudaSlice<f32>>,
+    /// `d_attn @ v^T`（ns）。
+    d_weights: Option<CudaSlice<f32>>,
+    /// `weights^T @ d_attn` `[B, H, L, Dh]`（n）。
+    d_vh: Option<CudaSlice<f32>>,
+    /// softmax VJP の出力（ns）。
+    d_scores: Option<CudaSlice<f32>>,
+    /// `k_t` の head ごとの転置 `[B*H, L, Dh]`（n）。
+    kh: Option<CudaSlice<f32>>,
+    /// `d_scores @ k_heads`（n。Tape の `d_q_scaled`）。
+    d_qs: Option<CudaSlice<f32>>,
+    /// `q_scaled` の head ごとの転置 `[B*H, Dh, L]`（n）。
+    qst: Option<CudaSlice<f32>>,
+    /// `q_scaled^T @ d_scores` `[B, H, Dh, L]`（n。Tape の `d_k_t`）。
+    d_kt: Option<CudaSlice<f32>>,
+    /// `d_qs * scale`（n）。
+    d_qh: Option<CudaSlice<f32>>,
+    /// q・k・v 射影の出力への勾配 `[B, L, E]`（各 n）。
+    gq: Option<CudaSlice<f32>>,
+    gk: Option<CudaSlice<f32>>,
+    gv: Option<CudaSlice<f32>>,
+    /// q・k・v 射影の入力への勾配（各 n）。
+    dxq: Option<CudaSlice<f32>>,
+    dxk: Option<CudaSlice<f32>>,
+    dxv: Option<CudaSlice<f32>>,
+    /// `dxv + dxk`（n）。
+    dsum: Option<CudaSlice<f32>>,
+    /// q・k・v・out の dW を連続に置く（`4*E*E`。区間 i が射影 i）。
+    dw4: Option<CudaSlice<f32>>,
+    /// q・k・v・out の db（`4*E`。bias があるときだけ確保）。
+    db4: Option<CudaSlice<f32>>,
+}
+
+/// 8 本の勾配の書き込み先（勾配連結バッファの要素 offset。weight は `E*E`・bias は `E` の区間）。q・k・v・out の順。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MhaGradDest {
+    pub(crate) w: [usize; 4],
+    pub(crate) b: Option<[usize; 4]>,
+}
+
+impl MhaGradDest {
+    /// 8 区間の範囲（`checked_add`・`grad_numel` 以内）と相互の重なりを検査する（書き込みの前。panic しない）。
+    /// 文言は CPU 部品の `grad_range` と同じ型（`InvalidShape` → `InvalidArgument`）。
+    pub(crate) fn validate(&self, grad_numel: usize, e: usize) -> Result<(), CudaError> {
+        let ee = e
+            .checked_mul(e)
+            .ok_or_else(|| bad("mha: e*e overflows usize".to_string()))?;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
+        let mut push = |off: usize, len: usize| -> Result<(), CudaError> {
+            let end = off.checked_add(len).ok_or_else(|| {
+                bad("mha backward: grad offset + length overflowed usize".to_string())
+            })?;
+            if end > grad_numel {
+                return Err(bad(format!(
+                    "mha backward: grad range [{off}, {end}) exceeds the gradient buffer ({grad_numel})"
+                )));
+            }
+            ranges.push((off, end));
+            Ok(())
+        };
+        for off in self.w {
+            push(off, ee)?;
+        }
+        for off in self.b.iter().flatten() {
+            push(*off, e)?;
+        }
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(bad(
+                "mha backward: gradient ranges overlap in the gradient buffer".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// backward の射影 1 本の入力（weight `[E, E]` は offset を伴う [`BasedArg`]。bias は forward の再計算にだけ使う）。
+pub(crate) struct MhaBackwardProj<'a> {
+    pub(crate) w: BasedArg<'a>,
+    pub(crate) b: Option<CudaArg<'a>>,
+}
+
+/// backward が使う既存部品の束。
+pub(crate) struct MhaBackwardSuite<'a> {
+    pub(crate) gemm: &'a CudaGemm,
+    pub(crate) softmax: &'a CudaSoftmax,
+    pub(crate) ew: &'a CudaElementwise,
+    pub(crate) reduce: &'a CudaReduce,
+    pub(crate) softmax_vjp: &'a CudaSoftmaxVjp,
 }
 
 /// 常駐 MultiheadAttention のハンドル（device ごとに 1 つ。`context_cache::cached_mha`）。
@@ -246,6 +375,7 @@ impl CudaMha {
                 weights: None,
                 attn: None,
                 merged: None,
+                bw: MhaBackwardBufs::default(),
                 scales: HashMap::new(),
             }),
         })
@@ -331,10 +461,9 @@ impl CudaMha {
         dims: &MhaDims,
     ) -> Result<(), CudaError> {
         let (gemm, softmax, ew) = suite;
-        let MhaDims { b, l, e, h, dh } = *dims;
+        let MhaDims { b, l, e, .. } = *dims;
         let n = dims.io_numel();
-        let nscores = dims.scores_numel();
-        let (le, bl) = (l * e, b * l);
+        let bl = b * l;
 
         // ---- 起動前の検査（確保・起動より前） ----
         if x.len() != n || out.len() != n {
@@ -361,130 +490,521 @@ impl CudaMha {
 
         let mut guard = self.ws.lock().map_err(|_| poisoned())?;
         let ws = &mut *guard;
+        Self::check_scale_ready(ws, dims)?;
+
+        // ---- scratch の確保・拡張（grow-only。旧領域は fence 後に解放） ----
+        ws.retire.begin_call(&self.stream);
+        grow_forward_buffers(&self.stream, ws, dims)?;
+        ws.retire.finish_retire(&self.stream);
+        // ①〜⑦（backward の再計算と同じ関数・同じ順）。
+        encode_forward_stages(
+            (gemm, softmax, ew),
+            ws,
+            x,
+            [
+                (&projs[0].w, projs[0].b.as_ref()),
+                (&projs[1].w, projs[1].b.as_ref()),
+                (&projs[2].w, projs[2].b.as_ref()),
+            ],
+            dims,
+        )?;
+        // ⑧ out 射影（出力は呼び出し元の `out`。ここで初めて書く）
+        let o = &projs[3];
+        gemm.launch_tiled_bias_act_f32_resident(
+            &rd(&ws.merged, n)?,
+            &o.w,
+            o.b.as_ref(),
+            false,
+            out,
+            bl as u32,
+            e as u32,
+            e as u32,
+        )?;
+        Ok(())
+    }
+
+    /// backward 本体（H2D・D2H・同期なし。イシュー #4579。親 #4508。監査記録 §21.10）。`x`・`upstream` は
+    /// `[B, L, E]` 行優先の `B*L*E` 要素（確保の先頭〈offset 0〉から切り出した [`BasedArg`]）、`dx` は
+    /// `B*L*E` 要素（`x`・`upstream` とは別領域）。8 本の勾配は**全部計算してから**末尾でまとめて `grads` の
+    /// `dest` 区間へ書く（all-or-nothing。CPU 部品 `multihead_attention_backward_device_core` と同じ）。
+    /// 検査（長さ・bias の一貫性・区間・次元の上限・capture 排他・スケール定数）はすべて最初の確保・起動より前。
+    ///
+    /// 起動列は forward を [`encode_forward_stages`] で再計算し、Tape の逆伝播（`matmul_vjp`・
+    /// `softmax_vjp_rows`・`project_backward` 相当）へ 1 対 1 で合わせる（表は本ファイル冒頭）。
+    /// ロックは確保から末尾の書き出しまで保持し、同期しない。`CudaGemm` の device workspace の mutex は
+    /// `launch_gemm_dw_device` の内側で取る（順序は「MHA の ws → gemm の device workspace」の一方向のみ）。
+    #[allow(clippy::too_many_arguments)] // 部品の契約（trait の引数列）と同じ。束ねると取り違えが型で防げない。
+    pub(crate) fn launch_backward(
+        &self,
+        suite: &MhaBackwardSuite<'_>,
+        x: &BasedArg<'_>,
+        upstream: &BasedArg<'_>,
+        projs: &[MhaBackwardProj<'_>; 4],
+        dx: &mut CudaArgMut<'_>,
+        grads: &mut CudaStorage,
+        dest: &MhaGradDest,
+        dims: &MhaDims,
+    ) -> Result<(), CudaError> {
+        let MhaBackwardSuite {
+            gemm,
+            softmax,
+            ew,
+            reduce,
+            softmax_vjp,
+        } = *suite;
+        let MhaDims { b, l, e, h, dh } = *dims;
+        let n = dims.io_numel();
+        let nscores = dims.scores_numel();
+        let ee = e * e;
+        let (le, bl, bh) = (l * e, b * l, b * h);
+
+        // ---- 起動前の検査（確保・起動より前） ----
+        if x.arg().len() != n || upstream.arg().len() != n || dx.len() != n {
+            return Err(bad(format!(
+                "mha backward: x/upstream/dx length mismatch: B*L*E={n}, x.len()={}, \
+                 upstream.len()={}, dx.len()={}",
+                x.arg().len(),
+                upstream.arg().len(),
+                dx.len()
+            )));
+        }
+        let has_bias = projs[0].b.is_some();
+        for p in projs.iter() {
+            if p.w.arg().len() != ee || p.b.as_ref().is_some_and(|v| v.len() != e) {
+                return Err(bad(
+                    "mha backward: projection weight/bias length mismatch".to_string()
+                ));
+            }
+            if p.b.is_some() != has_bias {
+                return Err(bad(
+                    "mha backward: biases must be all present or all absent".to_string(),
+                ));
+            }
+        }
+        if dest.b.is_some() != has_bias {
+            return Err(bad(
+                "mha backward: bias gradient offsets must be present exactly when the biases are"
+                    .to_string(),
+            ));
+        }
+        dest.validate(grads.len(), e)?;
+        dims.check_backward_bounds()?;
+        let vjp_plan = plan_softmax_vjp(b * h * l, l)?;
+        self.precheck_unlocked(gemm, dims)?;
+
+        let mut guard = self.ws.lock().map_err(|_| poisoned())?;
+        let ws = &mut *guard;
         let bits = dims.scale().to_bits();
         Self::check_scale_ready(ws, dims)?;
 
         // ---- scratch の確保・拡張（grow-only。旧領域は fence 後に解放） ----
         ws.retire.begin_call(&self.stream);
+        grow_forward_buffers(&self.stream, ws, dims)?;
         {
             let st = &self.stream;
             let r = &mut ws.retire;
+            let bw = &mut ws.bw;
             for (slot, len) in [
-                (&mut ws.qp, n),
-                (&mut ws.kp, n),
-                (&mut ws.vp, n),
-                (&mut ws.qs, n),
-                (&mut ws.t, n),
-                (&mut ws.qh, n),
-                (&mut ws.kt, n),
-                (&mut ws.vh, n),
-                (&mut ws.scores, nscores),
-                (&mut ws.weights, nscores),
-                (&mut ws.attn, n),
-                (&mut ws.merged, n),
+                (&mut bw.d_merged, n),
+                (&mut bw.d_attn, n),
+                (&mut bw.vt, n),
+                (&mut bw.wt, nscores),
+                (&mut bw.d_weights, nscores),
+                (&mut bw.d_vh, n),
+                (&mut bw.d_scores, nscores),
+                (&mut bw.kh, n),
+                (&mut bw.d_qs, n),
+                (&mut bw.qst, n),
+                (&mut bw.d_kt, n),
+                (&mut bw.d_qh, n),
+                (&mut bw.gq, n),
+                (&mut bw.gk, n),
+                (&mut bw.gv, n),
+                (&mut bw.dxq, n),
+                (&mut bw.dxk, n),
+                (&mut bw.dxv, n),
+                (&mut bw.dsum, n),
+                (&mut bw.dw4, 4 * ee),
             ] {
                 r.grow_f32(st, slot, len)?;
             }
+            if has_bias {
+                r.grow_f32(st, &mut bw.db4, 4 * e)?;
+            }
             r.finish_retire(st);
         }
+
+        // B0: forward の中間値の再計算（q・k・v 射影 → scale → 分割 → scores → softmax → attn → 結合）。
+        encode_forward_stages(
+            (gemm, softmax, ew),
+            ws,
+            x.arg(),
+            [
+                (projs[0].w.arg(), projs[0].b.as_ref()),
+                (projs[1].w.arg(), projs[1].b.as_ref()),
+                (projs[2].w.arg(), projs[2].b.as_ref()),
+            ],
+            dims,
+        )?;
+
         let MhaWorkspace {
-            qp,
-            kp,
-            vp,
-            qs,
             t,
             qh,
             kt,
             vh,
-            scores,
             weights,
-            attn,
             merged,
             scales,
+            bw,
             ..
         } = ws;
+        let MhaBackwardBufs {
+            d_merged,
+            d_attn,
+            vt,
+            wt,
+            d_weights,
+            d_vh,
+            d_scores,
+            kh,
+            d_qs,
+            qst,
+            d_kt,
+            d_qh,
+            gq,
+            gk,
+            gv,
+            dxq,
+            dxk,
+            dxv,
+            dsum,
+            dw4,
+            db4,
+        } = bw;
         let scale_buf = scales.get(&bits).ok_or_else(missing)?;
         let scale_arg = CudaArg::View(scale_buf.slice(0..n));
         let (bl32, e32, l32, dh32) = (bl as u32, e as u32, l as u32, dh as u32);
+        let dw = DwCtx {
+            gemm,
+            reduce,
+            has_bias,
+            e,
+            bl,
+        };
 
-        // ① q・k・v 射影（bias は epilogue。Tape の `matmul` → `add` と同じ値）
-        for (p, dst) in [
-            (&projs[0], &mut *qp),
-            (&projs[1], &mut *kp),
-            (&projs[2], &mut *vp),
+        // B1: out 射影。dWo = merged^T @ g（TN。bias 勾配は g の行方向縮約）、d_merged = g @ Wo^T（NT）。
+        dw.tn(&rd_based(merged, n)?, upstream, dw4, db4, 3)?;
+        gemm.launch_gemm_dw_device(
+            DwDeviceKind::Nt,
+            upstream,
+            &projs[3].w,
+            &mut wr(d_merged, n)?,
+            bl32,
+            e32,
+            e32,
+            None,
+        )?;
+        // B2: head 分割の逆（reshape → permute）。
+        split_heads(gemm, &rd(d_merged, n)?, t, d_attn, dims)?;
+        // B3: d_weights = d_attn @ v_heads^T（rank 4 の `matmul_vjp`: 末尾 2 軸を転置して実体化 → バッチ GEMM）。
+        transpose_each(gemm, &rd(vh, n)?, vt, bh, l, dh)?;
+        gemm.launch_tiled_f32_batched_into(
+            &rd_based(d_attn, n)?,
+            &rd_based(vt, n)?,
+            &mut wr(d_weights, nscores)?,
+            bh,
+            (l32, l32, dh32),
+        )?;
+        // B4: d_vh = weights^T @ d_attn。
+        transpose_each(gemm, &rd(weights, nscores)?, wt, bh, l, l)?;
+        gemm.launch_tiled_f32_batched_into(
+            &rd_based(wt, nscores)?,
+            &rd_based(d_attn, n)?,
+            &mut wr(d_vh, n)?,
+            bh,
+            (l32, dh32, l32),
+        )?;
+        // B5: softmax の VJP（最終軸。`dscores = y ⊙ (dattn − Σ(dattn ⊙ y))`）。
+        softmax_vjp.launch_device_f32(
+            &rd(weights, nscores)?,
+            &rd(d_weights, nscores)?,
+            &mut wr(d_scores, nscores)?,
+            vjp_plan,
+        )?;
+        // B6: d_qs = d_scores @ k_t^T（`k_t` の head ごとの転置が `k_heads`）。
+        transpose_each(gemm, &rd(kt, n)?, kh, bh, dh, l)?;
+        gemm.launch_tiled_f32_batched_into(
+            &rd_based(d_scores, nscores)?,
+            &rd_based(kh, n)?,
+            &mut wr(d_qs, n)?,
+            bh,
+            (l32, dh32, l32),
+        )?;
+        // B7: d_kt = q_scaled^T @ d_scores。
+        transpose_each(gemm, &rd(qh, n)?, qst, bh, l, dh)?;
+        gemm.launch_tiled_f32_batched_into(
+            &rd_based(qst, n)?,
+            &rd_based(d_scores, nscores)?,
+            &mut wr(d_kt, n)?,
+            bh,
+            (dh32, l32, l32),
+        )?;
+        // B8: d_qh = d_qs * scale（`Var::mul` の VJP。スカラー側の勾配は葉でパラメータではない）。
+        ew.launch_binary_resident(
+            BinaryElementwiseOp::Mul,
+            &rd(d_qs, n)?,
+            &scale_arg,
+            &mut wr(d_qh, n)?,
+            n,
+        )?;
+        // B9: head 結合の逆（`merge_head_grad`）。k は `k_t = k_heads^T` の逆（バッチごとに `[E, L]` → `[L, E]`）。
+        merge_heads(gemm, &rd(d_qh, n)?, t, gq, dims)?;
+        merge_heads(gemm, &rd(d_vh, n)?, t, gv, dims)?;
+        let d_kt_arg = rd(d_kt, n)?;
+        for bi in 0..b {
+            gemm.launch_transpose_f32_into(
+                &d_kt_arg.sub_view(bi * le, le)?,
+                &mut sub_mut(gk, bi * le, le)?,
+                e32,
+                l32,
+            )?;
+        }
+        // B10: q・k・v 射影の逆（dW・db は dw4／db4 の区間 0・1・2。dx_p = g_p @ W_p^T）。
+        for (idx, g, dxp) in [
+            (0usize, &*gq, &mut *dxq),
+            (1, &*gk, &mut *dxk),
+            (2, &*gv, &mut *dxv),
         ] {
-            gemm.launch_tiled_bias_act_f32_resident(
-                x,
-                &p.w,
-                p.b.as_ref(),
-                false,
-                &mut wr(dst, n)?,
+            dw.tn(x, &rd_based(g, n)?, dw4, db4, idx)?;
+            gemm.launch_gemm_dw_device(
+                DwDeviceKind::Nt,
+                &rd_based(g, n)?,
+                &projs[idx].w,
+                &mut wr(dxp, n)?,
                 bl32,
                 e32,
                 e32,
+                None,
             )?;
         }
-        // ② q にスカラー `1/sqrt(Dh)` を乗算（分割の前。要素ごとの演算で、分割はコピーなので bit は同じ）
+        // B11: `dx = ((dv + dk) + dq)`（Tape が x の 3 本の reshape ノードを v → k → q の順に累積する順）。
         ew.launch_binary_resident(
-            BinaryElementwiseOp::Mul,
-            &rd(qp, n)?,
-            &scale_arg,
-            &mut wr(qs, n)?,
+            BinaryElementwiseOp::Add,
+            &rd(dxv, n)?,
+            &rd(dxk, n)?,
+            &mut wr(dsum, n)?,
             n,
         )?;
-        // ③ head 分割: `[B, L, E]` → `[B, H, L, Dh]`（q_scaled → qh、v_proj → vh）
-        split_heads(gemm, &rd(qs, n)?, t, qh, dims)?;
-        split_heads(gemm, &rd(vp, n)?, t, vh, dims)?;
-        // ③' k^T: バッチ b の `[L, E]` を転置すると `[E, L]` = `[H, Dh, L]`（そのまま `k_t[b]`）
-        let kp_arg = rd(kp, n)?;
-        for bi in 0..b {
-            gemm.launch_transpose_f32_into(
-                &kp_arg.sub_view(bi * le, le)?,
-                &mut sub_mut(kt, bi * le, le)?,
-                l32,
-                e32,
-            )?;
+        ew.launch_binary_resident(BinaryElementwiseOp::Add, &rd(dsum, n)?, &rd(dxq, n)?, dx, n)?;
+        // B12: 全勾配が積み終わってから `grads` の区間へ書く（D2D コピー）。
+        for (i, off) in dest.w.iter().enumerate() {
+            grads
+                .view_mut(*off..*off + ee)
+                .copy_from_dtod(&self.stream, &sub_ref(dw4, i * ee, ee)?)?;
         }
-        // ④ scores = q_scaled @ k^T（m=L・n=L・k=Dh、バッチ B*H）
-        gemm.launch_tiled_f32_batched_into(
-            &rd_based(qh, n)?,
-            &rd_based(kt, n)?,
-            &mut wr(scores, nscores)?,
-            b * h,
-            (l32, l32, dh32),
-        )?;
-        // ⑤ 最終軸 softmax（Tape の `run_softmax_f32` と同じ `scale = log2(e)`・同じカーネル。offset は 0）
-        softmax.launch_row_kernel_f32_into(
-            RowKernel::Softmax,
-            &rd_based(scores, nscores)?,
-            &mut wr_based(weights, nscores)?,
-            std::f32::consts::LOG2_E,
-            (b * h * l, l),
-        )?;
-        // ⑥ attn = weights @ v（m=L・n=Dh・k=L、バッチ B*H）
-        gemm.launch_tiled_f32_batched_into(
-            &rd_based(weights, nscores)?,
-            &rd_based(vh, n)?,
-            &mut wr(attn, n)?,
-            b * h,
-            (l32, dh32, l32),
-        )?;
-        // ⑦ head 結合: `[B, H, L, Dh]` → `[B, L, E]`
-        merge_heads(gemm, &rd(attn, n)?, t, merged, dims)?;
-        // ⑧ out 射影（出力は呼び出し元の `out`。ここで初めて書く）
-        let o = &projs[3];
+        if let Some(offs) = dest.b {
+            for (i, off) in offs.iter().enumerate() {
+                grads
+                    .view_mut(*off..*off + e)
+                    .copy_from_dtod(&self.stream, &sub_ref(db4, i * e, e)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// forward の中間値の領域を `dims` に合わせて拡張する（grow-only。呼び出し元が `begin_call`／`finish_retire` で挟む）。
+fn grow_forward_buffers(
+    st: &Arc<CudaStream>,
+    ws: &mut MhaWorkspace,
+    dims: &MhaDims,
+) -> Result<(), CudaError> {
+    let n = dims.io_numel();
+    let nscores = dims.scores_numel();
+    let r = &mut ws.retire;
+    for (slot, len) in [
+        (&mut ws.qp, n),
+        (&mut ws.kp, n),
+        (&mut ws.vp, n),
+        (&mut ws.qs, n),
+        (&mut ws.t, n),
+        (&mut ws.qh, n),
+        (&mut ws.kt, n),
+        (&mut ws.vh, n),
+        (&mut ws.scores, nscores),
+        (&mut ws.weights, nscores),
+        (&mut ws.attn, n),
+        (&mut ws.merged, n),
+    ] {
+        r.grow_f32(st, slot, len)?;
+    }
+    Ok(())
+}
+
+/// forward の段①〜⑦（q・k・v 射影 → scale → head 分割 → `k^T` → scores → softmax → attn → head 結合）を積み、
+/// 中間値を `ws` に残す。`launch_forward`（⑧ の out 射影が続く）と `launch_backward`（再計算）が**同じ関数**を
+/// 呼ぶので、backward の中間値は Tape の forward・forward 部品と bit で同じになる。領域は呼び出し元が確保済み。
+fn encode_forward_stages(
+    suite: (&CudaGemm, &CudaSoftmax, &CudaElementwise),
+    ws: &mut MhaWorkspace,
+    x: &CudaArg<'_>,
+    projs: [(&CudaArg<'_>, Option<&CudaArg<'_>>); 3],
+    dims: &MhaDims,
+) -> Result<(), CudaError> {
+    let (gemm, softmax, ew) = suite;
+    let MhaDims { b, l, e, h, dh } = *dims;
+    let n = dims.io_numel();
+    let nscores = dims.scores_numel();
+    let (le, bl) = (l * e, b * l);
+    let bits = dims.scale().to_bits();
+    let MhaWorkspace {
+        qp,
+        kp,
+        vp,
+        qs,
+        t,
+        qh,
+        kt,
+        vh,
+        scores,
+        weights,
+        attn,
+        merged,
+        scales,
+        ..
+    } = ws;
+    let scale_buf = scales.get(&bits).ok_or_else(missing)?;
+    let scale_arg = CudaArg::View(scale_buf.slice(0..n));
+    let (bl32, e32, l32, dh32) = (bl as u32, e as u32, l as u32, dh as u32);
+
+    // ① q・k・v 射影（bias は epilogue。Tape の `matmul` → `add` と同じ値）
+    for ((w, bias), dst) in projs.into_iter().zip([&mut *qp, &mut *kp, &mut *vp]) {
         gemm.launch_tiled_bias_act_f32_resident(
-            &rd(merged, n)?,
-            &o.w,
-            o.b.as_ref(),
+            x,
+            w,
+            bias,
             false,
-            out,
+            &mut wr(dst, n)?,
             bl32,
             e32,
             e32,
         )?;
-        Ok(())
     }
+    // ② q にスカラー `1/sqrt(Dh)` を乗算（分割の前。要素ごとの演算で、分割はコピーなので bit は同じ）
+    ew.launch_binary_resident(
+        BinaryElementwiseOp::Mul,
+        &rd(qp, n)?,
+        &scale_arg,
+        &mut wr(qs, n)?,
+        n,
+    )?;
+    // ③ head 分割: `[B, L, E]` → `[B, H, L, Dh]`（q_scaled → qh、v_proj → vh）
+    split_heads(gemm, &rd(qs, n)?, t, qh, dims)?;
+    split_heads(gemm, &rd(vp, n)?, t, vh, dims)?;
+    // ③' k^T: バッチ b の `[L, E]` を転置すると `[E, L]` = `[H, Dh, L]`（そのまま `k_t[b]`）
+    let kp_arg = rd(kp, n)?;
+    for bi in 0..b {
+        gemm.launch_transpose_f32_into(
+            &kp_arg.sub_view(bi * le, le)?,
+            &mut sub_mut(kt, bi * le, le)?,
+            l32,
+            e32,
+        )?;
+    }
+    // ④ scores = q_scaled @ k^T（m=L・n=L・k=Dh、バッチ B*H）
+    gemm.launch_tiled_f32_batched_into(
+        &rd_based(qh, n)?,
+        &rd_based(kt, n)?,
+        &mut wr(scores, nscores)?,
+        b * h,
+        (l32, l32, dh32),
+    )?;
+    // ⑤ 最終軸 softmax（Tape の `run_softmax_f32` と同じ `scale = log2(e)`・同じカーネル。offset は 0）
+    softmax.launch_row_kernel_f32_into(
+        RowKernel::Softmax,
+        &rd_based(scores, nscores)?,
+        &mut wr_based(weights, nscores)?,
+        std::f32::consts::LOG2_E,
+        (b * h * l, l),
+    )?;
+    // ⑥ attn = weights @ v（m=L・n=Dh・k=L、バッチ B*H）
+    gemm.launch_tiled_f32_batched_into(
+        &rd_based(weights, nscores)?,
+        &rd_based(vh, n)?,
+        &mut wr(attn, n)?,
+        b * h,
+        (l32, dh32, l32),
+    )?;
+    // ⑦ head 結合: `[B, H, L, Dh]` → `[B, L, E]`
+    merge_heads(gemm, &rd(attn, n)?, t, merged, dims)?;
+    Ok(())
+}
+
+/// dW（と bias 勾配）の GEMM の共通引数（`launch_backward` 内の `Tn` 起動用）。
+struct DwCtx<'a> {
+    gemm: &'a CudaGemm,
+    reduce: &'a CudaReduce,
+    has_bias: bool,
+    e: usize,
+    bl: usize,
+}
+
+impl DwCtx<'_> {
+    /// `dW_idx = a^T @ g`（`Tn`。`a` は格納 `[B*L, E]`・`g` は `[B*L, E]`）を `dw4` の区間 `idx` へ、bias があれば
+    /// `db_idx = Σ_rows g` を `db4` の区間 `idx` へ積む（Tape の `project_backward`: `x^T @ g` と
+    /// `bias_grad_rows_f64(g)` に対応。縮約は `launch_gemm_dw_device` が GEMM と同じ起動内で積む）。
+    fn tn(
+        &self,
+        a: &BasedArg<'_>,
+        g: &BasedArg<'_>,
+        dw4: &mut Option<CudaSlice<f32>>,
+        db4: &mut Option<CudaSlice<f32>>,
+        idx: usize,
+    ) -> Result<(), CudaError> {
+        let (e, bl) = (self.e, self.bl);
+        let mut c = sub_mut(dw4, idx * e * e, e * e)?;
+        let mut bias_out = if self.has_bias {
+            Some(sub_mut(db4, idx * e, e)?)
+        } else {
+            None
+        };
+        let target = bias_out.as_mut().map(|out| BiasReduceTarget {
+            reduce: self.reduce,
+            out,
+        });
+        self.gemm.launch_gemm_dw_device(
+            DwDeviceKind::Tn,
+            a,
+            g,
+            &mut c,
+            e as u32,
+            e as u32,
+            bl as u32,
+            target,
+        )
+    }
+}
+
+/// `src` を `count` 個の `[rows, cols]` 行列とみなし、各行列を転置して `dst` の同じ位置へ書く
+/// （丸めのないコピー。Tape の `t_last2` の実体化に対応）。
+fn transpose_each(
+    gemm: &CudaGemm,
+    src: &CudaArg<'_>,
+    dst: &mut Option<CudaSlice<f32>>,
+    count: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    let rc = rows * cols;
+    for i in 0..count {
+        gemm.launch_transpose_f32_into(
+            &src.sub_view(i * rc, rc)?,
+            &mut sub_mut(dst, i * rc, rc)?,
+            rows as u32,
+            cols as u32,
+        )?;
+    }
+    Ok(())
 }
 
 fn sub_mut(
@@ -637,5 +1157,52 @@ mod tests {
                 .check_transpose_grid()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn backward_bounds_accept_ordinary_and_reject_huge_rows() {
+        assert!(
+            MhaDims::new(2, 5, 8, 2)
+                .unwrap()
+                .check_backward_bounds()
+                .is_ok()
+        );
+        // B*L が転置の grid.y 上限（65_535 * TILE 行）を超える（L=1・E=1 なので B*H*L*L・B*L*E も i32 に収まる）。
+        let d = MhaDims::new(2_097_121, 1, 1, 1).unwrap();
+        assert!(matches!(
+            d.check_backward_bounds(),
+            Err(CudaError::InvalidKernelConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn grad_dest_validates_ranges_before_any_write() {
+        let e = 4;
+        let ee = e * e;
+        let good = MhaGradDest {
+            w: [0, ee, 2 * ee, 3 * ee],
+            b: Some([4 * ee, 4 * ee + e, 4 * ee + 2 * e, 4 * ee + 3 * e]),
+        };
+        let total = 4 * ee + 4 * e;
+        assert!(good.validate(total, e).is_ok());
+        // バッファが短い。
+        assert!(matches!(
+            good.validate(total - 1, e),
+            Err(CudaError::InvalidShape { .. })
+        ));
+        // 重なり。
+        let mut overlap = good;
+        overlap.w[1] = 1;
+        assert!(overlap.validate(total, e).is_err());
+        // overflow。
+        let mut ov = good;
+        ov.w[0] = usize::MAX - 1;
+        assert!(ov.validate(total, e).is_err());
+        // 隣接（重ならない）は許す。
+        let adjacent = MhaGradDest {
+            w: [0, ee, 2 * ee, 3 * ee],
+            b: None,
+        };
+        assert!(adjacent.validate(4 * ee, e).is_ok());
     }
 }

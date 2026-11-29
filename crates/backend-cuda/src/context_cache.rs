@@ -158,6 +158,7 @@ const _: fn() = || {
     // イシュー #3203: `CudaMse` は target キャッシュ（`Mutex`）を持つ。
     assert_send_sync::<crate::mse::CudaMse>();
     assert_send_sync::<crate::elementwise::cross_entropy::CudaCrossEntropy>();
+    assert_send_sync::<crate::elementwise::softmax_vjp::CudaSoftmaxVjp>();
     assert_send_sync::<crate::elementwise::embedding::CudaEmbedding>();
     assert_send_sync::<crate::linalg::CudaLinalg>();
     assert_send_sync::<crate::gemm_mma_tf32x3::CudaMmaTf32x3Gemm>();
@@ -599,6 +600,22 @@ pub(crate) fn cached_mha(device: &CudaDevice) -> Result<Arc<crate::mha::CudaMha>
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     get_or_build(cache, ContextKey::from_device(device), || {
         crate::mha::CudaMha::new(device)
+    })
+}
+
+/// `device` の `CudaContext` に対応する [`crate::elementwise::softmax_vjp::CudaSoftmaxVjp`]
+/// （MHA backward の softmax VJP カーネル）をプロセス内キャッシュから取得する（イシュー #4579。キーは
+/// [`ContextKey`]。`cached_cross_entropy` と同型）。`ops::CudaBackendOps::multihead_attention_backward_device_tracked`
+/// の唯一の呼び出し先。
+pub(crate) fn cached_softmax_vjp(
+    device: &CudaDevice,
+) -> Result<Arc<crate::elementwise::softmax_vjp::CudaSoftmaxVjp>, CudaError> {
+    static CACHE: OnceLock<
+        SingleFlightCache<ContextKey, crate::elementwise::softmax_vjp::CudaSoftmaxVjp>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    get_or_build(cache, ContextKey::from_device(device), || {
+        crate::elementwise::softmax_vjp::CudaSoftmaxVjp::new(device)
     })
 }
 

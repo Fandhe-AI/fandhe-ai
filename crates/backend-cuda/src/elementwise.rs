@@ -36,9 +36,8 @@ pub(crate) mod cross_entropy;
 // 常駐チェーンの Embedding（イシュー #4506）。同じく非公開の起動プリミティブを使う子モジュール。
 pub(crate) mod embedding;
 // 常駐チェーンの softmax VJP（イシュー #4578。MHA backward 用）。同じく非公開の起動プリミティブを使う
-// 子モジュール。本番の呼び出し元（ops.rs）は #4579 で入るため、それまで dead code にならないよう
-// `cfg(test)` で外している（`#[allow(dead_code)]` で黙らせない）。#4579 で結線するときに外す。
-#[cfg(test)]
+// 子モジュール。本番の呼び出し元は `ops.rs` の MHA backward 部品（`mha.rs::CudaMha::launch_backward`。
+// イシュー #4579）で、`context_cache::cached_softmax_vjp` が構築を共有する。
 pub(crate) mod softmax_vjp;
 
 /// elementwise 演算 1 回あたりのブロック次元（1 次元、`EW_BLOCK_DIM` 幅）。

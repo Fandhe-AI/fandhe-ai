@@ -13,8 +13,8 @@
 //! [`plan_softmax_vjp`] は driver を呼ぶ前の純関数検査（0 次元・overflow・`i32` 上限）。
 //! `rows`＝軸以外の積（MHA なら `B*H*L`）、`cols`＝softmax 軸長（`L`）。
 //!
-//! 本番の呼び出し元（`ops.rs` の MHA backward 部品）は #4579 で入る。それまでの dead code を
-//! `#[allow]` で黙らせず、`elementwise.rs` の `mod` 宣言を `cfg(test)` で外している。
+//! 本番の呼び出し元は `mha.rs::CudaMha::launch_backward`（`ops.rs` の MHA backward 部品。イシュー #4579）。
+//! `context_cache::cached_softmax_vjp` が device ごとに 1 つ構築して共有する。
 
 use std::sync::Arc;
 
