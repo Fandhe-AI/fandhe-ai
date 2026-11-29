@@ -845,7 +845,10 @@ soft-f64 の `exp` と除算は要素あたりの命令数が多い（旧 `metal
 - Mac mini で main が実行する（正は結果が出た後に本節へ追記）:
   - G1: `cargo test -p fandhe-ai-backend-metal --release --test activation_soft_model_exhaustive -- --ignored --nocapture --test-threads=1`（新設 `exp` モデル vs macOS のホスト関数。**不一致が 1 件でもあれば所有者へ戻す**。例外表で埋めない。一致は測った macOS・libm の版に限る。**§23.10 で契約を変更: 合否は GELU の係数のみで、Sigmoid forward と `expf` 単体の不一致は件数の記録だけ**）
   - G2: `cargo test -p fandhe-ai-backend-metal --release --test activation_device_real_device -- --ignored --nocapture --test-threads=1`（`gpu_matches_soft_model_over_all_f32` は GPU と全 2^32 照合、ほかは Tape との照合）
-  - facade: `cargo test -p fandhe-ai --release --lib train_step_chain_activation_tests_4371::metal train_step_chain_gelu_tests_4372::metal train_step_chain_final_activation_tests_4373::metal -- --ignored --nocapture --test-threads=1`（テスト名は loss ごとに分割: `…_mse`・`…_ce`）
+  - facade: Cargo の位置引数のフィルターは 1 個だけなので、次の 3 つのコマンドに分けて回す（テスト名は loss ごとに分割: `…_mse`・`…_ce`）
+    - `cargo test -p fandhe-ai --release --lib train_step_chain_activation_tests_4371::metal -- --ignored --nocapture --test-threads=1`
+    - `cargo test -p fandhe-ai --release --lib train_step_chain_gelu_tests_4372::metal -- --ignored --nocapture --test-threads=1`
+    - `cargo test -p fandhe-ai --release --lib train_step_chain_final_activation_tests_4373::metal -- --ignored --nocapture --test-threads=1`
 
 ### 23.8 所有者へ戻す事項
 
