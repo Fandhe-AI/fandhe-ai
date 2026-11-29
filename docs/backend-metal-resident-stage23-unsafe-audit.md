@@ -756,6 +756,27 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - P2（本項で対応）: 証跡テストの `status` store の個数検査が `>= 2` に弱まっていたため、カーネルごとに固定した（forward 4・backward 2・合計 6）。
 - 未検証（申し送り）: ホスト逐語モデル（`forward_model`・`backward_model`）は検証済みのプランを前提に終端検査を持たないため、範囲外の経路は Linux のテストでは通らない。挙動は #4520 の実機で確認する。
 
+### 20.9 Mac 実測と判定の切り替え（#4520・所有者決定 2026-11-29）
+
+main `1c0cf829f` を Mac mini（Apple M4・GPU 10 コア・macOS 27.0.1・rustc 1.100.0）で `--release --ignored --test-threads=1` で回した（#4520 のコメント）。
+
+- backend `embedding_device_real_device` の 7 件は、MSL がコンパイルでき、Tape と bit 一致した（重複 id・padding・`Transposed`・非ゼロ offset を含む）。backward は O(V·D·m) だが、最大構成（m=257・V=300・D=37 など）でも 7 件で 0.23 秒で、watchdog には当たらなかった。範囲外の経路（§20.8）は実機でも通していない（テストが範囲外を作らないため）。
+- facade `train_step_chain_embedding_tests_4388::metal`: MSE の 10 構成はすべて bit 一致。CE は次の 7 構成で bit 不一致が出た（REQ-2 は全構成で合格）。
+
+| 構成（機材 `metal:Apple M4`） | 比較要素数 | bit 不一致 | 最大絶対差 | 最大相対誤差 | `req2_fail` |
+|---|---|---|---|---|---|
+| 4388 emb_only_1:ce | 184 | 2 | 1.19e-7 | 9.82e-8 | 0 |
+| 4388 emb_linear:ce | 280 | 7 | 2.38e-7 | 1.81e-7 | 0 |
+| 4388 emb_mlp_relu:ce | 520 | 12 | 2.38e-7 | 1.46e-7 | 0 |
+| 4388 emb_mlp_tanh:ce | 520 | 18 | 1.49e-8 | 1.61e-6 | 0 |
+| 4388 emb_ln:ce | 320 | 26 | 2.38e-7 | 4.20e-7 | 0 |
+| 4388 emb_padding:ce | 520 | 5 | 1.49e-8 | 9.81e-8 | 0 |
+| 4388 emb_fraction:ce | 46044 | 250 | 1.19e-7 | 1.87e-5 | 0 |
+
+- 不一致 0 の CE は `emb_only_0`・`emb_only_2`・`emb_edge_1x1`。MSE と backend の部品単体が一致し、最初の不一致が loss（例 `emb_linear:ce` の step 1 で `1.5138413` と `1.5138415`）に出るので、§23.10 の CE 11 構成と同じく CE 部品の `exp`／`log` 由来と見ている（推測。確定はしていない）。
+- **所有者決定（2026-11-29。チャットでの選択。原文「実測した CE 構成を REQ-2 判定に」。記録は #4520 のコメント）**: 上の 7 構成だけを `train_step_chain_activation_tests_4371::METAL_REQ2_MEASURED` に登録し、REQ-2 統一複合判定（全量合格が必須）にする。判定式・tolerance・baseline は変えない。MSE と不一致 0 の CE 3 構成は bit 一致のまま。ほかの機材には流用しない（キーは `metal:Apple M4`）。
+- 登録後の実測（Mac mini・2026-11-29・本 PR のコミット `12693307d`。前後の ps でほかのジョブがないことを確認）: `train_step_chain_embedding_tests_4388::metal` 2 件・`train_step_chain_activation_tests_4371::metal` 8 件・`train_step_chain_gelu_tests_4372::metal` 6 件・`train_step_chain_final_activation_tests_4373::metal` 3 件がすべて pass。登録した 7 構成は上の表と同じ値で `judge=Req2`・`req2_fails=0`、ほかの構成は bit 一致のまま。
+
 ## 21. 事後監査と所有者の追認（2026-11-28）
 
 ### 21.1 経緯

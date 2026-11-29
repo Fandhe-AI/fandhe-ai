@@ -135,9 +135,10 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
 /// 原因は 2 つ。(1) Sigmoid: Tape（ホスト）は macOS の `expf`（正しく丸められない入力が約 0.05% ある）を使い、
 /// 常駐チェーンは正しく丸める `exp` を使う。(2) CE: Metal の CE 部品の `exp`／`log` が Tape のホスト計算と違う
 /// （#4365 と同じ）。判定式・tolerance・baseline は変えない（REQ-2 統一複合判定の `composite_close_f32`）。
-/// 登録は Mac mini（Apple M4）の実測で bit 不一致を確かめた 14 構成だけ（Sigmoid 由来の MSE 3・CE 11。うち CE は
-/// Tanh・GELU・混在・切替を含む）。REQ-2 は全量合格が必須。実測値は
-/// `docs/backend-metal-resident-stage23-unsafe-audit.md` §23.10。
+/// 登録は Mac mini（Apple M4）の実測で bit 不一致を確かめた 21 構成だけ。内訳は活性化の 14 構成（Sigmoid 由来の
+/// MSE 3・CE 11。うち CE は Tanh・GELU・混在・切替を含む。§23.10）と、Embedding チェーン（#4388・#4517）の CE 7 構成
+/// （MSE と不一致 0 の CE 3 構成は bit 一致のまま。#4520・所有者決定 2026-11-29。§20.9）。REQ-2 は全量合格が必須。
+/// 実測値は `docs/backend-metal-resident-stage23-unsafe-audit.md` §23.10・§20.9。
 pub(super) const METAL_REQ2_MEASURED: &[(&str, &str)] = &[
     ("metal:Apple M4", "4371:sigmoid_plain:ce"),
     ("metal:Apple M4", "4371:sigmoid_momentum:ce"),
@@ -153,6 +154,13 @@ pub(super) const METAL_REQ2_MEASURED: &[(&str, &str)] = &[
     ("metal:Apple M4", "4372:mixed_gelu:ce"),
     ("metal:Apple M4", "4372:mixed_gelu:mse"),
     ("metal:Apple M4", "4372:switching_gelu:ce"),
+    ("metal:Apple M4", "4388:metal:emb_only_1:ce"),
+    ("metal:Apple M4", "4388:metal:emb_linear:ce"),
+    ("metal:Apple M4", "4388:metal:emb_mlp_relu:ce"),
+    ("metal:Apple M4", "4388:metal:emb_mlp_tanh:ce"),
+    ("metal:Apple M4", "4388:metal:emb_ln:ce"),
+    ("metal:Apple M4", "4388:metal:emb_padding:ce"),
+    ("metal:Apple M4", "4388:metal:emb_fraction:ce"),
 ];
 
 /// 機材キーと構成名から Metal の判定方式を決める純関数（Linux の単体テストで固定できるよう実機から分離）。

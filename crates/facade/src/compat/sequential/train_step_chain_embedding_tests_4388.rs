@@ -600,9 +600,10 @@ mod cuda {
 
 /// Metal の実機テスト（#4517。`#[ignore]`。CI では実行しない）。参照経路は同一デバイス（Metal）の Tape で、
 /// チェーンの部品を共有しない。判定は構成ごとに決める（#4576 と同じ `Verdicts`／`judge_for_metal_key`）。
-/// **`METAL_REQ2_MEASURED` には何も登録しない**ので、Mac で実測して記録するまでは全構成が bit 一致を要求する
-/// （未実測の構成を緩めない。所有者決定 2026-11-28）。bit 不一致が出た構成は、実測値を記録してからその構成
-/// だけを登録する（登録は #4520 で Mac の結果を見て main が行う）。
+/// `METAL_REQ2_MEASURED` には、Mac mini（Apple M4）で bit 不一致を実測した CE の 7 構成だけを登録した
+/// （#4520・所有者決定 2026-11-29。`docs/backend-metal-resident-stage23-unsafe-audit.md` §20.9）。MSE の全構成と、
+/// 不一致 0 だった CE の 3 構成（`emb_only_0`・`emb_only_2`・`emb_edge_1x1`）は bit 一致を要求したまま
+/// （未実測の構成・機材を緩めない。所有者決定 2026-11-28）。
 /// MSE と CE は別の `#[test]` に分ける（Metal の CE 部品は #4365 の実測で Tape と bit 一致しないと分かっており、
 /// CE 側の外れで MSE 側の合否を巻き込まないため）。
 #[cfg(target_os = "macos")]
