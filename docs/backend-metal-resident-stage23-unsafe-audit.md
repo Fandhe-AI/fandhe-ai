@@ -721,6 +721,8 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 | 空形状 | CUDA の表にそろえる: `V == 0 && m > 0` は `InvalidArgument`、`m*D == 0` の確保版は空の `[m, D]`（dispatch なし）、`m > 0 && D == 0` は ids を検査しない、backward の `m == 0 && V*D > 0` は範囲を +0 で上書き（ダミーを結線）、`V*D == 0` は何も書かない |
 | bit 一致の静的な根拠 | forward は行の bit コピー。backward は `scatter_add_f32` と初期値（+0）・加算順（`i` 昇順）・丸め（最後に 1 回 narrow）が同じ。加算が 1 回でも bit コピーへ近道しない。padding 行は +0。Linux の単体テストで、カーネルの逐語ホストモデルが `CpuBackendOps::embedding_*_device_tracked` と bit 一致すること（重複 id・padding あり／なし・RowMajor／Transposed・非ゼロ offset・NaN／±0／±inf／非正規化数）と、復号が CPU の規則と一致すること（境界ビット列の網羅＋乱択）を固定した |
 
+**view 終端検査の追加（所有者承認 2026-11-29。Codex P1）**: 両カーネルに `ids_end`・`w_end`／`g_end`・`out_end`／`grad_end`（要素単位のバッファ実長。`constant uint&`。fwd は buffer(9〜11)、bwd は buffer(13〜15)）を足し、読み書きの前に `ulong` で `index < end` を検査する（`ew_relu_mask_select_f32` と同型）。範囲外は `status` ＋ NaN（書き込み先が範囲外なら status のみ）。ホストは `end_u32(buf.len())` で渡し、`plan_*` は弱めていない。`unsafe` は 184 のまま。
+
 **確認事項（承認の文言そのままではない選択。所有者への申し送り）**
 
 1. 不正 id があるときの backward の `grad`: §20.2 (A) は「どの行にも一致せず `status = 1`」と書くが、承認コメントは CUDA（範囲全体を NaN）と扱いをそろえるとする。全スレッドが ids を全走査するので、「不正 id が 1 つでもあれば、そのスレッドの要素を NaN にして `status = 1`」とし、両方を満たした（範囲全体が NaN になる。padding 行も）。どちらの形でも `token` が立てばチェーンは poison するので安全性は変わらない
@@ -743,6 +745,7 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 - OWASP・公開面: 本番経路に `unwrap`・`expect`・panic の追加はない。依存の変更はない。`tensor-core`・autodiff は doc コメントのみ、facade はテストのみの変更で、Metal の E1 は閉じたまま。実機テストは `cfg(target_os = "macos")` と `#[ignore]` で分かれている。
 - P2（本項で対応）: §20.3 の「atomic なし」に §20.7 の訂正を注記した。`docs/README.md` の「未実施」を直した。`embedding_device_model` が `pub mod` であることは `activation_device_model` と同じ前例（内部クレート）で、`lib.rs` のコメントに明記した。
 - 申し送り: backward は O(V·D·m) で、本番形状では GPU の watchdog に当たる余地がある。#4520 の実測で時間を記録し、必要なら別 issue にする。MSL のコンパイルと Tape との bit 一致は未実測で、#4520 で確認する（未実測のため Metal の E1 は開かない）。
+- P1（Codex。view 終端検査の欠落）への対応: 所有者承認（2026-11-29）で終端検査を追加。範囲外は status＋NaN
 
 ## 21. 事後監査と所有者の追認（2026-11-28）
 

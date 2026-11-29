@@ -19,11 +19,19 @@
 //     （`tests/embedding_resident_source_evidence.rs` がドリフトを検出する）。
 //
 // # REQ-8（手動境界チェックを省略しない）
-//   - 早期 return は `gid >= numel` の 1 形だけ。id はデバイスバッファ由来の外部値で、`emb_decode_id` が
+//   - 早期 return は `gid >= numel` の 1 形だけ（ほかの return は終端検査の失敗＝status を立てる経路）。id はデバイスバッファ由来の外部値で、`emb_decode_id` が
 //     bit 列だけで復号し（Apple GPU は浮動小数比較で非正規化数を 0 へ潰す〈#3218〉ため比較は使わない）、
 //     不正値では weight も grad も索引しない。添字は `ulong`。
 //   - barrier・simdgroup・threadgroup memory・pragma は使わない。atomic は `status` への relaxed store
 //     だけ（`cross_entropy.metal` と同じ。複数スレッドが同じ値 1 を書くだけで競合しない）。
+//
+// # view 終端の検査（所有者承認 2026-11-29。Codex P1。監査記録 §9・§20.3・§20.8）
+// ホストの検査（`plan_*`・`encode_*` の実長検証）に加え、シェーダー側でも手動境界チェックを持つ
+// （`elementwise.metal::ew_relu_mask_select_f32` の `g_end`／`mask_end` と同型）。各バッファの終端
+// （`*_end`。要素単位の**バッファ実長**）を `constant uint&` で受け、すべての読み出し・書き込みの前に
+// `ulong` で `index < end` を比べる。範囲外は不正 id と同じく `status[0] = 1`（relaxed store）を立て、
+// 書ける出力要素には NaN（`0x7FC00000`）を書く。書き込み先自体が範囲外なら書かずに status だけ立てる。
+// 黙って欠けさせない。ホスト検証を通った起動では発火しない（二重防御）。
 //
 // # 不正 id の失敗通知（所有者承認 2026-11-28。監査記録 §20）
 // forward は該当要素を NaN にして `status[0] = 1`、backward は不正 id が 1 つでもあればそのスレッドの
@@ -257,6 +265,8 @@ inline bool emb_decode_id(float tf, uint c, thread uint &idx) {
 }
 
 // forward: 1 スレッド 1 出力要素。`out[i, col] = weight[ids[i], col]`（bit のコピー）。
+// REQ-8: `ids_end`・`w_end`・`out_end` は各バッファの要素単位の実長。範囲外は status＋NaN（書き込み先が
+// 範囲外なら書かずに status のみ）。ホスト逐語モデル `forward_model` は検証済みプランを前提に終端検査を省く。
 kernel void embedding_fwd_f32(
     device const float* ids [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -267,24 +277,45 @@ kernel void embedding_fwd_f32(
     constant uint& v [[buffer(6)]],
     constant uint& ids_off [[buffer(7)]],
     constant uint& w_off [[buffer(8)]],
+    constant uint& ids_end [[buffer(9)]],
+    constant uint& w_end [[buffer(10)]],
+    constant uint& out_end [[buffer(11)]],
     uint gid [[thread_position_in_grid]]
 ) {
     ulong numel = (ulong)m * (ulong)d;
     if ((ulong)gid >= numel) {
         return;
     }
+    if ((ulong)gid >= (ulong)out_end) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
+        return;
+    }
     uint i = gid / d;
     uint col = gid % d;
-    uint id = 0u;
-    if (!emb_decode_id(ids[(ulong)ids_off + (ulong)i], v, id)) {
+    ulong ids_idx = (ulong)ids_off + (ulong)i;
+    if (ids_idx >= (ulong)ids_end) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
         out[gid] = as_type<float>(0x7FC00000u);
         return;
     }
-    out[gid] = as_type<float>(as_type<uint>(weight[(ulong)w_off + (ulong)id * (ulong)d + (ulong)col]));
+    uint id = 0u;
+    if (!emb_decode_id(ids[ids_idx], v, id)) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
+        out[gid] = as_type<float>(0x7FC00000u);
+        return;
+    }
+    ulong w_idx = (ulong)w_off + (ulong)id * (ulong)d + (ulong)col;
+    if (w_idx >= (ulong)w_end) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
+        out[gid] = as_type<float>(0x7FC00000u);
+        return;
+    }
+    out[gid] = as_type<float>(as_type<uint>(weight[w_idx]));
 }
 
 // backward: 1 スレッド `grad` の 1 要素（`gid < v * d`）。`grad` の範囲を上書きする（加算ではない）。
+// REQ-8: `ids_end`・`g_end`・`grad_end` は各バッファの要素単位の実長。ids・g の範囲外読み出しは行わず
+// `bad` として status＋NaN にする。`grad` の書き込み先が範囲外なら書かずに status のみ。
 kernel void embedding_bwd_f32(
     device const float* ids [[buffer(0)]],
     device const float* g [[buffer(1)]],
@@ -299,10 +330,18 @@ kernel void embedding_bwd_f32(
     constant uint& transposed [[buffer(10)]],
     constant uint& has_pad [[buffer(11)]],
     constant uint& pad [[buffer(12)]],
+    constant uint& ids_end [[buffer(13)]],
+    constant uint& g_end [[buffer(14)]],
+    constant uint& grad_end [[buffer(15)]],
     uint gid [[thread_position_in_grid]]
 ) {
     ulong total = (ulong)v * (ulong)d;
     if ((ulong)gid >= total) {
+        return;
+    }
+    ulong dst = (ulong)grad_off + (ulong)gid;
+    if (dst >= (ulong)grad_end) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
         return;
     }
     uint r = gid / d;
@@ -310,8 +349,13 @@ kernel void embedding_bwd_f32(
     ulong acc = emb_f64_widen(0u);
     bool bad = false;
     for (uint i = 0u; i < m; ++i) {
+        ulong ids_idx = (ulong)ids_off + (ulong)i;
+        if (ids_idx >= (ulong)ids_end) {
+            bad = true;
+            continue;
+        }
         uint id = 0u;
-        if (!emb_decode_id(ids[(ulong)ids_off + (ulong)i], v, id)) {
+        if (!emb_decode_id(ids[ids_idx], v, id)) {
             bad = true;
             continue;
         }
@@ -319,10 +363,14 @@ kernel void embedding_bwd_f32(
             ulong gi = (transposed != 0u)
                 ? ((ulong)col * (ulong)m + (ulong)i)
                 : ((ulong)i * (ulong)d + (ulong)col);
-            acc = emb_f64_add(acc, emb_f64_widen(as_type<uint>(g[(ulong)g_off + gi])));
+            ulong g_idx = (ulong)g_off + gi;
+            if (g_idx >= (ulong)g_end) {
+                bad = true;
+                continue;
+            }
+            acc = emb_f64_add(acc, emb_f64_widen(as_type<uint>(g[g_idx])));
         }
     }
-    ulong dst = (ulong)grad_off + (ulong)gid;
     if (bad) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
         grad[dst] = as_type<float>(0x7FC00000u);

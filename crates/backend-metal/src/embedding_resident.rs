@@ -16,7 +16,7 @@
 //! # 入力の前提
 //! 形状・offset・範囲・上限の検査は呼び出し側が [`crate::embedding_device_model`] の `plan_*` で済ませ、
 //! 本モジュールは検査済みプランの不変条件とバッファ実長の再検証（fail-closed）を encode 前に行う
-//! （REQ-8。カーネル側の手動境界チェックも維持する）。引数の結線は既存の安全ヘルパ（`encoder_args`）
+//! （REQ-8。カーネル側の手動境界チェックも維持する。各バッファの実長を終端引数として渡す）。引数の結線は既存の安全ヘルパ（`encoder_args`）
 //! だけを使い、新規 `unsafe` を持たない。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
@@ -45,6 +45,12 @@ pub struct MetalEmbeddingResident {
 
 fn invalid(detail: String) -> MetalError {
     MetalError::InvalidElementwiseShape { detail }
+}
+
+/// バッファ実長（要素数）を MSL の終端引数（`uint`）へ。`u32` を超える長さは飽和させる
+/// （カーネルの添字は `u32` の `offset + 要素` で、ホストが `u32::MAX` 以内を検証済みのため緩みにならない）。
+fn end_u32(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 /// forward の 1 回の起動で結線するバッファ（`ids`・`weight`・出力 `[m, D]`）。
@@ -152,6 +158,10 @@ impl MetalEmbeddingResident {
                         plan.v as u32,
                         plan.ids_off as u32,
                         plan.w_off as u32,
+                        // 終端（要素単位のバッファ実長。MSL の `ids_end`・`w_end`・`out_end`）。
+                        end_u32(ids.len()),
+                        end_u32(weight.len()),
+                        end_u32(out.len()),
                     ],
                     4,
                 );
@@ -220,6 +230,10 @@ impl MetalEmbeddingResident {
                         u32::from(plan.transposed),
                         u32::from(plan.padding.is_some()),
                         plan.padding.unwrap_or(0) as u32,
+                        // 終端（要素単位のバッファ実長。MSL の `ids_end`・`g_end`・`grad_end`）。
+                        end_u32(ids.len()),
+                        end_u32(g.len()),
+                        end_u32(grad.len()),
                     ],
                     4,
                 );

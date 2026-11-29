@@ -90,12 +90,14 @@ fn kernels_keep_bounds_checks_and_forbidden_constructs_are_absent() {
         assert!(!code.contains(banned), "禁止構文 {banned} が含まれる");
     }
     // atomic は status への relaxed store だけ。
-    assert_eq!(code.matches("atomic_store_explicit(").count(), 2);
+    let stores = code.matches("atomic_store_explicit(").count();
     assert_eq!(
         code.matches("atomic_store_explicit(status, 1u, memory_order_relaxed)")
             .count(),
-        2
+        stores,
+        "status 以外への atomic store がある"
     );
+    assert!(stores >= 2);
     // 早期 return は `gid >= numel|total` の形だけ（カーネル冒頭）。
     let fwd = kernel_body("embedding_fwd_f32");
     let bwd = kernel_body("embedding_bwd_f32");
@@ -105,6 +107,39 @@ fn kernels_keep_bounds_checks_and_forbidden_constructs_are_absent() {
     assert!(fwd.contains("if (!emb_decode_id("));
     assert!(fwd.contains("(ulong)id * (ulong)d"));
     assert!(fwd.contains("out[gid] = as_type<float>(0x7FC00000u);"));
+    // view 終端検査（REQ-8。`ew_relu_mask_select_f32` の `*_end` と同型）: 引数順と、すべての添字の前の
+    // `ulong` 比較が残っていること。
+    for (body, ends) in [
+        (&fwd, [("ids_end", 9), ("w_end", 10), ("out_end", 11)]),
+        (&bwd, [("ids_end", 13), ("g_end", 14), ("grad_end", 15)]),
+    ] {
+        for (name, slot) in ends {
+            assert!(
+                MSL.contains(&format!("constant uint& {name} [[buffer({slot})]]")),
+                "{name} の引数が buffer({slot}) でない"
+            );
+            assert!(
+                body.contains(&format!(">= (ulong){name}")),
+                "{name} 検査なし"
+            );
+        }
+    }
+    assert!(fwd.contains("if (ids_idx >= (ulong)ids_end) {"));
+    assert!(fwd.contains("if (w_idx >= (ulong)w_end) {"));
+    assert!(fwd.contains("if ((ulong)gid >= (ulong)out_end) {"));
+    assert!(bwd.contains("if (ids_idx >= (ulong)ids_end) {"));
+    assert!(bwd.contains("if (g_idx >= (ulong)g_end) {"));
+    assert!(bwd.contains("if (dst >= (ulong)grad_end) {"));
+    // 読み出しは検査より後（検査の位置が添字の使用より前）。
+    assert!(fwd.find("ids_idx >= (ulong)ids_end").unwrap() < fwd.find("ids[ids_idx]").unwrap());
+    assert!(fwd.find("w_idx >= (ulong)w_end").unwrap() < fwd.find("weight[w_idx]").unwrap());
+    assert!(bwd.find("ids_idx >= (ulong)ids_end").unwrap() < bwd.find("ids[ids_idx]").unwrap());
+    assert!(bwd.find("g_idx >= (ulong)g_end").unwrap() < bwd.find("g[g_idx]").unwrap());
+    // ホストは各バッファの実長を同じ順で渡す。
+    let host_fwd = fn_body(EMB_RS, "encode_forward_tracked");
+    assert!(host_fwd.contains("end_u32(ids.len()),\n                        end_u32(weight.len()),\n                        end_u32(out.len()),"));
+    let host_bwd = fn_body(EMB_RS, "encode_backward_tracked");
+    assert!(host_bwd.contains("end_u32(ids.len()),\n                        end_u32(g.len()),\n                        end_u32(grad.len()),"));
     // backward: 全 id を走査（break しない）・昇順の soft-f64 加算・最後に 1 回 narrow・bit コピーへ近道しない。
     assert!(bwd.contains("for (uint i = 0u; i < m; ++i)"));
     assert!(!bwd.contains("break;"));
