@@ -1094,12 +1094,16 @@ fn only_ln_4() -> Sequential {
 /// 一致する。参照側の検証データを 1 行変えると不一致になること（感度）も確かめる。`dev()` を差し替えた
 /// Metal 版は `fit_on_parity_tests_4523` の Metal 行が回す。
 pub(super) fn a_with_validation_matches_tape_reference() {
+    a_with_validation_matches_tape_reference_with(false);
+}
+
+/// `req2` は既定 false（bit 一致）。true にしてよいのは、同じ機材・構成の実測と人間承認が決定記録にあるときだけ（RULE 3・6）。
+pub(super) fn a_with_validation_matches_tape_reference_with(req2: bool) {
     use RefLayer::*;
     let spec = [Emb(None), Lin, Relu, Ln(1e-5), Lin];
     let (x, y) = (ids(&[11], 0), labels(11, 3));
     let (xv, yv) = (ids(&[6], 3), labels(6, 3));
     let cfg = FitConfig::new(3, 4);
-    let req2 = dev() != Device::Cpu;
     let eq = |a: f32, b: f32| same_bits_or_both_nan(a, b) || (req2 && composite_close_f32(a, b));
     let _g = rng_lock();
     for _ in 0..8 {

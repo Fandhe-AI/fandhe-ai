@@ -49,7 +49,12 @@ const RETRIES: usize = 16;
 const REQ2_MEASURED_4523: &[(&str, &str)] = &[];
 
 fn mode_for_key(key: &str, label: &str) -> Mode {
-    if REQ2_MEASURED_4523.contains(&(key, label)) {
+    mode_in(REQ2_MEASURED_4523, key, label)
+}
+
+/// 登録表 `table` に（機材キー, case ラベル）があれば Req2、なければ Bits。CNN・系列の両系統がこの 1 規則で引く。
+fn mode_in(table: &[(&str, &str)], key: &str, label: &str) -> Mode {
+    if table.contains(&(key, label)) {
         Mode::Req2
     } else {
         Mode::Bits
@@ -313,11 +318,10 @@ fn seq_tape_norm(r: &super::fit_on_seq_layers_tests_4495::TapeRunResult) -> Norm
     }
 }
 
-/// 系列の 1 構成を `kind` の相手と比べる。`ce` は CE（予測クラスを (iii) として比べる）か。
+/// 系列の 1 構成を `kind` の相手と比べる。`label` は shuffle 修飾つきで REQ2 登録の鍵にもなる。`ce` は CE（予測クラスを (iii) として比べる）か。
 #[allow(clippy::too_many_arguments)]
 fn seq_case<T: FitTarget>(
     label: &str,
-    base: &str,
     build: fn() -> Sequential,
     spec: &[RefLayer],
     loss: Loss,
@@ -334,7 +338,7 @@ fn seq_case<T: FitTarget>(
         let d = run(true, build, loss, x, y, val, cfg, &mut [], &[]).expect("fit_on");
         let (mode, same, other) = match kind {
             Kind::Tape => (
-                mode_for(device, base),
+                mode_for(device, label),
                 true,
                 seq_tape_norm(&tape_reference(build, spec, loss, x, y, val, cfg)),
             ),
@@ -381,7 +385,6 @@ fn run_seq_cases(kind: Kind) {
         // A: Embedding → Linear(ReLU) → LayerNorm → Linear の CE・検証つき。
         seq_case(
             &format!("seq_a_emb_lin_ln_lin_ce_val_{tag}"),
-            "seq_a_emb_lin_ln_lin_ce_val",
             model_a,
             &[Emb(None), Lin, Relu, Ln(1e-5), Lin],
             Loss::CrossEntropy,
@@ -394,7 +397,6 @@ fn run_seq_cases(kind: Kind) {
         // B: Embedding → LayerNorm → LayerNorm の系列 MSE・検証つき。
         seq_case(
             &format!("seq_b_emb_ln_ln_mse_val_{tag}"),
-            "seq_b_emb_ln_ln_mse_val",
             model_b,
             &[Emb(Some(0)), Ln(1e-5), Ln(1e-3)],
             Loss::Mse,
@@ -407,7 +409,6 @@ fn run_seq_cases(kind: Kind) {
         // D: MHA → MHA の MSE・検証つき。
         seq_case(
             &format!("seq_d_mha_mha_mse_val_{tag}"),
-            "seq_d_mha_mha_mse_val",
             mha_mha,
             &[Mha(2), Mha(2)],
             Loss::Mse,
@@ -420,7 +421,6 @@ fn run_seq_cases(kind: Kind) {
         // 4536: Embedding → MHA → LayerNorm の MSE・検証つき。
         seq_case(
             &format!("mix_emb_mha_ln_mse_val_{tag}"),
-            "mix_emb_mha_ln_mse_val",
             emb_mha_layer_norm,
             &[Emb(None), Mha(2), Ln(1e-5)],
             Loss::Mse,
@@ -433,7 +433,6 @@ fn run_seq_cases(kind: Kind) {
         // 4536: Embedding → MHA → Flatten → Linear の MSE（Flatten を含むため検証データなし）。
         seq_case(
             &format!("mix_emb_mha_flat_lin_mse_{tag}"),
-            "mix_emb_mha_flat_lin_mse",
             emb_mha_flatten_linear,
             &[Emb(Some(0)), Mha(2), Flatten, Lin],
             Loss::Mse,
@@ -725,10 +724,18 @@ fn req2_measured_table_is_empty_and_modes_default_to_bits() {
         "登録は人間の承認を経て足す（RULE 6）"
     );
     assert_eq!(mode_for(Device::Cpu, "cnn_mse_shuffle=false"), Mode::Bits);
-    assert_eq!(
-        mode_for_key("cuda:NVIDIA GeForce RTX 3060:sm_86", "cnn_ce_val_acc"),
-        Mode::Bits
-    );
+    // 鍵は CNN・系列とも shuffle 修飾つきの case ラベル（Rec に渡すものと同一）。両系統が同じ規則で引く。
+    for label in [
+        "cnn_ce_val_acc_shuffle=false",
+        "seq_a_emb_lin_ln_lin_ce_val_shuffle=true",
+    ] {
+        assert_eq!(
+            mode_for_key("cuda:NVIDIA GeForce RTX 3060:sm_86", label),
+            Mode::Bits
+        );
+        // 登録表に載せた鍵だけが Req2 になる（鍵の食い違いで黙って Bits に留まらない）。
+        assert_eq!(mode_in(&[("k", label)], "k", label), Mode::Req2, "{label}");
+    }
 }
 
 #[test]
