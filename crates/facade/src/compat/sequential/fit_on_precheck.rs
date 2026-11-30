@@ -454,6 +454,15 @@ enum Class {
     TransformerEncoder,
 }
 
+/// LayerNorm の `hidden` がデバイス上限を超えるときの理由文（`scan_kept` と
+/// `check_device_layers_collect` が同じ文面を共有する。#4639）。
+fn ln_hidden_cap_msg(ctx: &str, layer_index: usize, hidden: usize, max: usize) -> String {
+    format!(
+        "{ctx}: 層 {layer_index}（LayerNorm）の hidden = {hidden} はこのデバイスの常駐チェーン部品が\
+         受けない上限 {max} を超えるため GPU の学習ループでは未対応"
+    )
+}
+
 /// ノード層（LayerNorm・Embedding・MHA・TransformerEncoder・Mean）をデバイスが受けないときの理由文。
 /// 成功経路の `check_device_layers_with_caps` と、失敗経路の部分走査（[`LayerPlanFailure::scan_kept`]）が共有する。
 fn node_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
@@ -602,6 +611,18 @@ impl LayerPlanFailure {
             };
             if let Some((kind, false)) = flag {
                 self.push(node_cap_msg(ctx, *i, kind));
+            }
+            // 計画が作れない場合も LayerNorm の幅上限違反を収集する（`check_device_layers_collect` と同じ判定）。
+            if matches!(c, Class::LayerNorm)
+                && let (
+                    Some(LayerSpec::LayerNorm {
+                        normalized_size, ..
+                    }),
+                    Some(max),
+                ) = (specs.get(*i), caps.layer_norm_max_hidden)
+                && *normalized_size > max
+            {
+                self.push(ln_hidden_cap_msg(ctx, *i, *normalized_size, max));
             }
             if let Class::Act(a) = c
                 && let Some(m) = act_cap_msg(caps, ctx, last_linear.unwrap_or(*i), *a)
@@ -911,11 +932,7 @@ impl FitOnLayerPlan {
                     (n, caps.layer_norm_max_hidden)
                     && *hidden > max
                 {
-                    out.push(format!(
-                        "{ctx}: 層 {}（LayerNorm）の hidden = {hidden} はこのデバイスの常駐チェーン部品が\
-                         受けない上限 {max} を超えるため GPU の学習ループでは未対応",
-                        n.layer_index()
-                    ));
+                    out.push(ln_hidden_cap_msg(ctx, n.layer_index(), *hidden, max));
                 }
                 let ok = match n {
                     FitOnNode::Embedding { .. } => caps.embedding,

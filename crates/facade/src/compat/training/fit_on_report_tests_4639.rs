@@ -154,6 +154,28 @@ fn metal_tanh_and_unsupported_layer_are_reported_together() {
     assert!(msg.contains("層 0（Linear 直後の活性化 Tanh）"), "{msg}");
 }
 
+/// 計画が作れない場合も、LayerNorm の幅上限違反（Metal の hidden 上限超過）を未対応の Silu と
+/// 同時に報告する（`check_device_layers_collect` と同じ判定・同じ文面）。
+#[test]
+fn metal_layer_norm_width_limit_is_reported_with_unsupported_layer() {
+    use crate::compat::sequential::fit_on_precheck::METAL_LN_MAX_HIDDEN;
+    let hidden = METAL_LN_MAX_HIDDEN + 1;
+    let m = compile(
+        Sequential::new()
+            .add_layer_norm(hidden, 1e-5)
+            .unwrap()
+            .add_silu(),
+        sgd(),
+        Loss::Mse,
+    );
+    let msg = report(check(&m, metal_fit_caps(), &FitConfig::new(1, 4), &[]));
+    assert!(msg.contains("層 1（Silu）"), "{msg}");
+    assert!(
+        msg.contains(&format!("層 0（LayerNorm）の hidden = {hidden}")),
+        "{msg}"
+    );
+}
+
 /// 計画が作れる場合も、デバイス能力の拒否は全層分を集める（最初の 1 件で打ち切らない）。
 /// 層番号は活性化が付く Linear の番号で、計画が作れない経路と同じ表示になる。
 #[test]
