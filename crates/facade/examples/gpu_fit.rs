@@ -8,8 +8,8 @@
 //!   `docs/compat-gpu-fit-entry-decision.md` §5）。検証データ・callbacks・metrics が要らなければ
 //!   `fit_on(device, &x, &y, config)` で足りる。`DeviceParamStore` 等の低レベル入口は使わない。
 //! - モデルは `Linear → ReLU → Linear`、損失は `CrossEntropy`、optimizer は `Adam`
-//!   （同 §9 の段階 1 の範囲）。Sigmoid・Tanh・GELU は Metal の `device_fit_caps`
-//!   （`resident_activations: false`）で `Unsupported` になるため、どのデバイスでも通る ReLU に限る。
+//!   （同 §9 の段階 1 の範囲）。Metal の Tanh は `device_fit_caps`
+//!   （`resident_tanh: false`。所有者決定 #4602）で `Unsupported` になるため、どのデバイスでも通る ReLU に限る。
 //! - GPU がない環境（CUDA ドライバ不在・デバイス 0 個・範囲外 ordinal・Metal デバイス不在）では、
 //!   `fit_on` 系が返す `AutodiffError::Backend(CudaUnavailable | DeviceUnavailable)`（同 §4 エラー表）
 //!   だけを「GPU が使えない」と判定し、理由を stderr に出して終了コード 0 で終わる

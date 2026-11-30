@@ -641,7 +641,7 @@ split-K の保護: 再計算する forward の段は forward と同じ判定（�
 
 - 検証済み: Linux の単体テスト（`activation_device_model`。生成ソースの内容・GELU の式の共有・backward の erf 複製の一致を含む）・証跡テスト（`activation_chain_source_evidence`）・clippy、`aarch64-apple-darwin` へのクロス型検査（`cargo clippy -p fandhe-ai-backend-metal -p fandhe-ai --all-targets --target aarch64-apple-darwin`）
 - **未検証**: Metal 実機での MSL のコンパイルと実行、`#[ignore]` の実機テスト（`tests/activation_device_real_device.rs`・facade の `mod metal`〈#4371／#4372／#4373 のテストを `Unsupported` 期待から Tape 比較へ反転〉）、bit 一致の実測（#4520）。**bit 不一致が出ても REQ-2 判定へ切り替えず、実測値を所有者へ戻す**
-- **E1 は開けていない**: `DeviceFitCaps::resident_activations`（Metal）は `false` のまま。実機テストの結果を記録した後（受入基準 4）に #4520／#4521 で `true` にする
+- **E1 は開けていない**: `DeviceFitCaps::resident_activations`（Metal）は `false` のまま。実機テストの結果を記録した後（受入基準 4）に #4520／#4521 で `true` にする（→ #4606 で Sigmoid・GELU について果たした。Tanh は所有者決定 #4602 で拒否のまま。結果は §25）
 - **security-auditor の再監査（§12 条件 7）は、本ブランチの作成時点では未実施**（委譲できない実行環境）。観点は (a) 全検査が最初の確保・encode より前か (b) `resources` の漏れ (c) 新設 MSL が (a)〜(d) を満たすか (d) `unsafe` の純増が 0 か (e) 生成ソースが `compile_options()` を迂回していないか
 
 ## 20. #4517（Embedding forward・backward）の不正 id の扱い: 所有者への承認依頼
@@ -996,7 +996,7 @@ Tape（ホスト）の Sigmoid は macOS の `expf` を使う。この `expf` �
 facade のみの変更で、`unsafe`・依存・シェーダーの追加はない。使った行・承認は §12 のまま。本節について新しい承認は得ていない。
 
 - `crates/backend-metal/src` の `unsafe`（`unsafe {`・`unsafe fn`・`unsafe impl`・`unsafe extern`）は 184 → 184（増減 0。§17.1 と同じ数え方）。facade も純増 0。
-- §19.4 の「#4520／#4521 で `resident_activations` を true」とは異なる判断をした: 本 issue の受け入れ条件は段階 2・3 の層で、`fit_on` 層の Metal 活性化の結合テストが無いため false のまま。開けるかは所有者の判断。
+- §19.4 の「#4520／#4521 で `resident_activations` を true」とは異なる判断をした: 本 issue の受け入れ条件は段階 2・3 の層で、`fit_on` 層の Metal 活性化の結合テストが無いため false のまま。開けるかは所有者の判断（→ #4606 で解消。§25）。
 - 新設した E1 の検査は 2 つ（CNN・ノード経路の Adam 拒否 `node_chain_adam`、LayerNorm の `hidden <= 2^24`）。いずれも拒否側（fail-closed）に倒す検査で、受理範囲を広げるものではない。
 - security-auditor の監査（head 0f876026eb84bb560620624a485f1295fafe3dc6・読み取り専用・2026-11-29）: 実施済み。結論は P0・P1 なし。
   - `crates/backend-metal/src` の `unsafe (\{|fn|impl|extern)`（`git grep -hE` の行数。§17.1 の数え方とは別で絶対値は 184 と一致しない）は main 193 → head 193（差 0）。PR の追加行にも一致は 0 行。facade・autodiff も純増 0。
@@ -1021,3 +1021,14 @@ facade のみの変更で、`unsafe`・依存・シェーダーの追加はな�
     | CNN ce validation | 320/1172 | 1.2e-7 |
     | 系列 A | 19/156・29/156 | 6.0e-8 |
   - MSE 構成（CNN mse、系列 B・C・D、MHA 混在 4 構成）は Tape 参照と bit 一致（不一致 0）。
+
+## 25. #4606（fit_on の E1 で Metal の Sigmoid・GELU を開く）の実装結果
+
+facade のみの変更で、`unsafe`・依存・シェーダー・backend の変更はない。使った行・承認は §12 のまま。本節について新しい承認は得ていない。根拠は人の作業 #4602 の所有者決定（案 (a)。`fit_on` の層の結合テストを足したうえで Sigmoid・GELU を開く。Tanh は拒否のまま）。
+
+- **開けたもの**: `metal_fit_caps()` の `resident_activations` を true にした。Dense 経路・ノード経路（LayerNorm・Embedding を含む列の `Linear(act)`）・検証データの eval チェーンを同時に開く。
+- **Tanh のゲート**: `DeviceFitCaps::resident_tanh` を新設した（Metal は false。CPU・CUDA は true、ROCm・未登録は false。他のフラグから導出しない）。`check_device_activations` は `check_device_activations_with_caps` へ委譲し、Linux CI から Metal の表を検査できるようにした。`fit_on_parity_tests_4523` の `rejected_metal_activation` は変えず、引き続き拒否される。
+- **拒否のまま**: Metal の Tanh・TransformerEncoder・Mean・Adam × 段階 2・3。
+- **unsafe**: `crates/backend-metal/src` は 184 → 184（増減 0。§17.1 の数え方）。facade も純増 0。シェーダー・境界検査は触れていないため、issue の制約による再監査は必須ではない。受理範囲を広げる変更（E1）のため、レビュー時の security-auditor の読み取り監査の結果は PR に記録する。
+- **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375::metal_caps_accept_sigmoid_gelu_and_reject_tanh_on_dense_and_node_routes`）、CPU で回る構成表（`fit_on_parity_tests_4378::cpu_metal_act_cases_*`・`fit_on_seq_layers_tests_4495::act_node_fit_on_*`）、Metal 実機の `#[ignore]` テスト（`fit_on_parity_tests_4378::metal::act_*`・`fit_on_seq_layers_tests_4495::metal::metal_node_activation_*`）。判定は浮動小数点値が bit 一致、CE の構成に限り `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2、離散結果は完全一致。登録表・tolerance・RULE は変えていない。
+- **Mac 実測**: 測ったツリー `7179cb2ab`（main + #4610 + #4611）・Apple M4・`--release --ignored --test-threads=1` で実測した（2026-11-30）。bit 一致を外れたのは `fit_on_seq_layers_tests_4495::act_node_mse_matches_tape_reference` の `C-sigmoid-tape` だけで、`final_params` 60 要素のうち 1 要素が不一致、最大絶対誤差 5.820766091346741e-11（REQ-2 内）。loss・step_loss・val_loss・val_logits・predict・予測クラスは bit 一致。3 回測って 3 回とも同じ。`C-gelu-tape` と Dense 経路（4378 `act_*`）の MSE 2 構成は bit 一致、CE（`A-*-tape`・4378 の CE）は `CE_REQ2_MEASURED_KEYS` の範囲で REQ-2 合格、回帰（4494・4523・4536・4371・4372・4373 の Metal）は pass。RULE-mlp-4393 §6 に従って所有者へ戻し、2026-11-30 に所有者が `C-sigmoid-tape` の 1 構成だけを REQ-2 判定へ登録することを承認した（記録 https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361 、チャットでの選択の原文「C-sigmoid を登録 (推奨)」）。登録は `fit_on_seq_layers_tests_4495.rs` の `REQ2_MEASURED_4606_NODE_MSE`（`("metal:Apple M4", "C-sigmoid-tape")` の 1 件。CPU の CI で中身と引き当てを固定）。C-gelu と Dense の MSE は bit 一致のため登録しない。unsafe・シェーダー・backend は変えていない。

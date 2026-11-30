@@ -311,22 +311,105 @@ fn device_activation_capability_rejects_unsupported_backends_before_store() {
         let plan = m.fit_on_layer_plan(CTX).unwrap();
         assert!(plan.check_device_activations(Device::Cpu, CTX).is_ok());
         assert!(plan.check_device_activations(Device::Cuda(0), CTX).is_ok());
-        #[cfg(target_os = "macos")]
-        let devices = vec![Device::Rocm(1), Device::Metal];
-        #[cfg(not(target_os = "macos"))]
-        let devices = vec![Device::Rocm(1)];
-        for d in devices {
-            match plan.check_device_activations(d, CTX) {
-                Err(BackendError::Unsupported(msg)) => {
-                    assert!(msg.contains(act) && msg.contains("層 "), "{msg}")
-                }
-                other => panic!("Unsupported を期待: {other:?}"),
+        // ROCm は 3 つとも拒否。
+        match plan.check_device_activations(Device::Rocm(1), CTX) {
+            Err(BackendError::Unsupported(msg)) => {
+                assert!(msg.contains(act) && msg.contains("層 "), "{msg}")
             }
+            other => panic!("Unsupported を期待: {other:?}"),
+        }
+        // Metal は #4606 で Sigmoid・Gelu を開けた。Tanh は所有者決定（#4602）で拒否のまま。
+        #[cfg(target_os = "macos")]
+        match (act, plan.check_device_activations(Device::Metal, CTX)) {
+            ("Tanh", Err(BackendError::Unsupported(msg))) => {
+                assert!(msg.contains("Tanh") && msg.contains("層 "), "{msg}")
+            }
+            ("Sigmoid" | "Gelu", Ok(())) => {}
+            (_, other) => panic!("Metal の期待と不一致: {act} {other:?}"),
         }
     }
     // ReLU・活性化なしはどのデバイスでも通る。
     let plan = base().add_relu().fit_on_layer_plan(CTX).unwrap();
     assert!(plan.check_device_activations(Device::Rocm(1), CTX).is_ok());
+}
+
+/// #4606: Metal の能力表（Linux CI でも `metal_fit_caps` で検査できる）は Sigmoid・Gelu を受け、
+/// Tanh だけを Dense 経路・ノード経路の両方で拒否する。ほかのデバイスの表との対応も固定する。
+#[test]
+fn metal_caps_accept_sigmoid_gelu_and_reject_tanh_on_dense_and_node_routes() {
+    use super::fit_on_precheck::metal_fit_caps;
+    let ln_head = |act: fn(Sequential) -> Sequential| {
+        act(Sequential::new()
+            .add_layer_norm(4, 1e-5)
+            .unwrap()
+            .add_linear(4, 4, 1)
+            .unwrap())
+        .add_linear(4, 2, 2)
+        .unwrap()
+    };
+    let emb_head = |act: fn(Sequential) -> Sequential| {
+        act(Sequential::new()
+            .add_embedding(8, 4, None, 1)
+            .unwrap()
+            .add_linear(4, 4, 1)
+            .unwrap())
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .add_linear(4, 2, 2)
+        .unwrap()
+    };
+    let dense = |act: fn(Sequential) -> Sequential| act(base()).add_linear(4, 2, 2).unwrap();
+    let sig: fn(Sequential) -> Sequential = Sequential::add_sigmoid;
+    let gel: fn(Sequential) -> Sequential = Sequential::add_gelu;
+    let tan: fn(Sequential) -> Sequential = Sequential::add_tanh;
+    let plans = |act: fn(Sequential) -> Sequential| {
+        vec![
+            ("dense", dense(act)),
+            ("LayerNorm→Linear(act)", ln_head(act)),
+            ("Embedding→Linear(act)→LayerNorm", emb_head(act)),
+        ]
+    };
+    for act in [sig, gel] {
+        for (label, m) in plans(act) {
+            let plan = m.fit_on_layer_plan(CTX).unwrap();
+            assert!(
+                plan.check_device_activations_with_caps(metal_fit_caps(), CTX)
+                    .is_ok(),
+                "{label}"
+            );
+            assert!(plan.check_device_activations(Device::Cpu, CTX).is_ok());
+            assert!(plan.check_device_activations(Device::Cuda(0), CTX).is_ok());
+            assert!(plan.check_device_activations(Device::Rocm(0), CTX).is_err());
+        }
+    }
+    for (label, m) in plans(tan) {
+        let plan = m.fit_on_layer_plan(CTX).unwrap();
+        match plan.check_device_activations_with_caps(metal_fit_caps(), CTX) {
+            Err(BackendError::Unsupported(msg)) => assert!(
+                msg.contains("Tanh") && msg.contains("層 ") && msg.contains("#4602"),
+                "{label}: {msg}"
+            ),
+            other => panic!("{label}: Metal の Tanh は拒否のはず: {other:?}"),
+        }
+        assert!(plan.check_device_activations(Device::Cpu, CTX).is_ok());
+        assert!(plan.check_device_activations(Device::Cuda(0), CTX).is_ok());
+        assert!(plan.check_device_activations(Device::Rocm(0), CTX).is_err());
+    }
+    // Sigmoid の層の後ろに Tanh の層がある混在計画は、Tanh の層の添字で拒否される。
+    let mixed = base()
+        .add_sigmoid()
+        .add_linear(4, 4, 2)
+        .unwrap()
+        .add_tanh()
+        .add_linear(4, 2, 3)
+        .unwrap();
+    let plan = mixed.fit_on_layer_plan(CTX).unwrap();
+    match plan.check_device_activations_with_caps(metal_fit_caps(), CTX) {
+        Err(BackendError::Unsupported(msg)) => {
+            assert!(msg.contains("層 2") && msg.contains("Tanh"), "{msg}")
+        }
+        other => panic!("Unsupported を期待: {other:?}"),
+    }
 }
 
 /// 静的拒否条件の列挙（チェーンの `plan_train_chain` が、データを見ずにモデル構造だけで
@@ -968,11 +1051,14 @@ fn device_layer_flags_open_cuda_and_metal_for_stage23() {
             && !r.node_chain_adam,
         "Rocm"
     );
-    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開いた。TEL・Mean・活性化・Adam は閉じたまま。
+    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開き、#4606 で Sigmoid・Gelu の活性化を開いた。
+    // TEL・Mean・Adam・Tanh（所有者決定 #4602）は閉じたまま。
     // 表は cfg を外した `metal_fit_caps` で Linux CI でも固定する。
     let c = super::fit_on_precheck::metal_fit_caps();
     assert!(c.layer_norm && c.embedding && c.multihead_attention && c.cnn_layers);
-    assert!(!c.transformer_encoder && !c.mean && !c.resident_activations && !c.node_chain_adam);
+    assert!(!c.transformer_encoder && !c.mean && !c.node_chain_adam);
+    assert!(c.resident_activations && !c.resident_tanh);
+    assert!(device_fit_caps(Device::Cpu).resident_tanh && cu.resident_tanh && !r.resident_tanh);
     assert!(c.memory_ops);
     assert_eq!(c.layer_norm_max_hidden, Some(1 << 24));
     #[cfg(target_os = "macos")]
