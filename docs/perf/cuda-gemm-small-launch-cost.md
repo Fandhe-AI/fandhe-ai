@@ -28,6 +28,7 @@
 - `dev_kernel_b2b` は「1 回起動」と「9 回連続キューイング」の device 時間差 /8 で求める推定値（launch latency を差し引く近似。厳密値ではない）
 - 出力一致の検証（PR #2454 指摘）: 所要時間を比較する全腕（L0・L1・L2・L2S・D・b2b・tiny・H2D・件数走行）の出力を、計測窓の外で `run_tiled_f32` の参照出力（計測前に 1 回取得）または既知の期待値と bit 一致で確認し、不一致・非有限値は panic する（純関数 `verify_bit_identical`。CPU 単体テストあり）。全腕が同一カーネル選択・単一の連続 K ループのため bit 一致が成立する構造で、許容誤差は新設・変更していない。保証は「実行した反復の出力が参照と一致した」ことまでで、参照の数学的正しさ（CPU 参照との一致）は対象外。実施結果は `verify` 行として出力され `aggregate.py` が全腕の存在を検査する
 - D2H は本番 `memory::readback` を 1 区間として測るだけ。宛先方式の帰属は #2107 の担当
+- 追記（#4621）: `kernel_launches` の増分を `launch_tiled_f32_resident`／`launch_tiled_f32_resident_nt` の起動成功後にも置いた（`gemm_device` が経由するため）。#2109 の N=256 件数契約（`run_tiled_f32`・`gemm_fp32_strict` で 1）は経路が異なるため不変
 
 ## 4. v0.9.0..HEAD の差分の扱い
 

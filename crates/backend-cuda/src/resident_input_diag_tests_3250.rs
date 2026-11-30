@@ -13,6 +13,8 @@
 //! 入力の H2D は `MemoryOps::upload`（`mem_uploads`）と `upload_h2d_new`（`h2d_calls`）の両方を
 //! 0 と断言する。D2H は結果の読み出し（`download` の同期。先読みの有無で件数が揺れうるため
 //! 1 以上で確かめ、カウンタが生きていることの対照を兼ねる）。
+//! `kernel_launches` は `gemm_device` が経由する `launch_tiled_f32_resident` の起動を数える
+//! （#4621 で計装。それまでは `run_f32_kernel` 専用で常に 0 だった）。対照として 1 以上を確かめる。
 //!
 //! 実行: `cargo test -p fandhe-ai-backend-cuda --release resident_input_diag_tests_3250 -- --ignored --test-threads=1`
 
