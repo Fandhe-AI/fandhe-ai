@@ -1155,4 +1155,13 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **CE の REQ-2 切り替えの対象機材（Codex P1 への対応）**: 4494・4495・4510 の CE を REQ-2 判定へ切り替えるのは実測済み機材 `cuda:NVIDIA GeForce RTX 3060:sm_86`・`cuda:NVIDIA GB10:sm_121`・`metal:Apple M4` に限る（表 `CE_REQ2_MEASURED_KEYS`・`device_key()` で引く）。未登録機材（M4 Max・unknown 等）は bit 一致のまま。純関数テスト `ce_req2_switch_is_limited_to_registered_device_keys` が CPU の CI で固定する。tolerance・判定式は不変。
 - **#4521 の Metal CE を REQ-2 にした根拠**: M4 の実測記録は `docs/backend-metal-resident-stage23-unsafe-audit.md` §24 にある（上の「既存テストとの食い違い」の指摘は、本節の実測と登録で解消した）。
 - **security-auditor の事後監査（#4596）**: unsafe の増減は 0。本番コード・依存・workflow の変更なし。判定は P0 0・P1 0・P2 2。tolerance 定数・判定式は不変。RULE は実機値を含まない事前登録。CPU fit との比較は短い学習だけ REQ-2、長い学習は観測だけ。P2 の内訳: Metal CE の実測記録の参照（§24 で解消）／CUDA の転送記録が未実装（RULE §5・§8。残件）。
-- **残件（#4523 へ持ち越した P2 の残り）**: `fit_on_mha_mix_tests_4536.rs` に validation の Tape 参照比較がまだ無い。CUDA の転送記録も未実装。
+- **残件（#4523 へ持ち越した P2 の残り）**: `fit_on_mha_mix_tests_4536.rs` に validation の Tape 参照比較がまだ無い。CUDA の転送記録は #4601 で記録テストを追加（GB10 の実測は別。下記）。
+
+### #4601 の実装結果（CNN・Transformer の CUDA fit_on の転送・待ち回数の記録テスト。規範ではない）
+
+- **方式**: facade の `fit_on` から診断カウンタへ届かないため、#4393 の MLP 記録（C5）と同じく `fit_on_loop.rs` の呼び出し列を backend-cuda の中で 1 スレッドに再現して数える（`crates/backend-cuda/src/fit_on_transfer_diag_tests_4601.rs`。#4393 の共通ヘルパーを `pub(super)` で再利用）。facade から直接数えた値ではない。出力は既存の `FIT_ON_TRANSFER`（`device=cuda-repro`）の形式。
+- **ケース**: Metal M6 と同じラベルの `cnn_ce_val_acc`・`seq_a_ce_val`（要素数の合計 116・153 を前提として固定）と、MHA の `seq_d_mha_mha_mse_val`。upload の順序は経路どおり（CNN は y→x、ノード経路は x→y）。
+- **観測できない範囲**: 診断カウンタを経ない `clone_htod`・`synchronize`（`pooling.rs` の解放リングの同期、`mha.rs` のスケール定数の初回 H2D 等）は数えられず、過少計数の可能性がある。`within` を合否として解釈しない。
+- **記録専用**: 合否は健全性（確保・H2D・待ちが数えられる・loss が有限）だけ。新しい baseline にしない。§12 の上限を超えた場合は事実として記録し所有者へ戻す。
+- **変えていないもの**: tolerance・§12 の上限と式・RULE（RULE-cnn-transformer-4523・RULE-mlp-4393）・依存・公開 API・本番コード。unsafe 0。
+- **未検証**: GB10 の実測は所有者の作業（#4601 の受入基準 3 は未達）。実装時のホスト（RTX 3060）は NVRTC 非搭載で実行できず、コンパイルのみ確認。RULE へ C6 行を付属として事前登録するかは所有者判断。

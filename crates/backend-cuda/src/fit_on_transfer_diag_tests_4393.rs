@@ -49,13 +49,13 @@ const TRAIN_ROWS: usize = 11;
 const VAL_ROWS: usize = 6;
 const BATCH: usize = 4;
 
-fn pattern(n: usize, salt: usize) -> Vec<f32> {
+pub(super) fn pattern(n: usize, salt: usize) -> Vec<f32> {
     (0..n)
         .map(|i| (((i * 31 + salt * 17) % 23) as f32 - 11.0) * 0.011)
         .collect()
 }
 
-fn tensor(salt: usize, shape: &[usize]) -> Tensor<f32> {
+pub(super) fn tensor(salt: usize, shape: &[usize]) -> Tensor<f32> {
     let n: usize = shape.iter().product();
     Tensor::new(pattern(n, salt), shape).expect("tensor")
 }
@@ -65,7 +65,7 @@ fn labels(n: usize, classes: usize) -> Tensor<i32> {
 }
 
 /// 既定設定の fail-closed 前提検査（facade の `assert_default_gpu_settings` と同じ契約）。
-fn assert_default_settings() {
+pub(super) fn assert_default_settings() {
     assert!(
         std::env::var_os("FANDHE_AI_CUDA_GRAPH_TRAIN").is_none(),
         "FANDHE_AI_CUDA_GRAPH_TRAIN が設定されている。既定の設定でのみ記録する"
@@ -79,15 +79,15 @@ fn assert_default_settings() {
 
 /// 区間ごとの差分を取り、出力用に保持する。`h2d` は `mem_uploads + h2d_calls`（upload の 2 経路）。
 #[derive(Clone, Copy, Default)]
-struct Sec {
-    h2d: u64,
-    d2h: u64,
-    waits: u64,
-    allocs: u64,
+pub(super) struct Sec {
+    pub(super) h2d: u64,
+    pub(super) d2h: u64,
+    pub(super) waits: u64,
+    pub(super) allocs: u64,
 }
 
 impl Sec {
-    fn of(d: GemmLaunchDiagCounters) -> Self {
+    pub(super) fn of(d: GemmLaunchDiagCounters) -> Self {
         Sec {
             h2d: d.mem_uploads + d.h2d_calls,
             d2h: d.d2h_calls,
@@ -95,7 +95,7 @@ impl Sec {
             allocs: d.mem_allocs,
         }
     }
-    fn add(&mut self, o: Sec) {
+    pub(super) fn add(&mut self, o: Sec) {
         self.h2d += o.h2d;
         self.d2h += o.d2h;
         self.waits += o.waits;
@@ -104,7 +104,7 @@ impl Sec {
 }
 
 /// 区間 `f` を数える（スレッドローカルのカウンタを区間の前後で差し引く）。
-fn measure<R>(f: impl FnOnce() -> R) -> (R, Sec) {
+pub(super) fn measure<R>(f: impl FnOnce() -> R) -> (R, Sec) {
     let before = gemm_launch_diag_snapshot();
     let r = f();
     (r, Sec::of(gemm_launch_diag_snapshot().since(before)))

@@ -16,7 +16,8 @@
 //! - 拒否の固定（TEL・Mean・CNN／ノード経路の Adam・MHA 列の CE・Flatten 計画の検証データ・Metal の Tanh）。
 //!   これらは GPU の部品がなく parity を測れない。E1 が store 生成前に `Unsupported` で拒否し、パラメータが
 //!   bit 不変であることだけを固定する。
-//! - Metal の転送・待ち回数の記録（記録のみ。合否にしない）。CUDA の転送記録は本ファイルの範囲外（RULE 8）。
+//! - Metal の転送・待ち回数の記録（記録のみ。合否にしない）。CUDA の転送記録は本ファイルの範囲外（RULE 8）で、
+//!   `crates/backend-cuda/src/fit_on_transfer_diag_tests_4601.rs`（呼び出し列の再現。#4601）が記録する。
 //!
 //! CPU 版（CI で実行）と GPU 版（`#[ignore]`）は同じ本体を対象デバイスだけ替えて回す。公開の `fit_on` と
 //! 観測用 `cfg(test)` ログだけを使い、`api_surface` が固定する内部入口名は書かない。
