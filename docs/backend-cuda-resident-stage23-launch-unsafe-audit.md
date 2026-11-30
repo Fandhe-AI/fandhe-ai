@@ -1134,3 +1134,39 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 実装エージェントの自己確認（上の監査より前の記述）:
 本実装（facade の能力表・optimizer ガード・テストだけ。`unsafe` なし）の観点。
 - `unsafe` の増減なし・P5 入口が不変・暗黙のフォールバックなし・E1 が store 生成前に拒否・判定式と tolerance が不変・CUDA の TEL・Mean・Adam が黙って開かない（純関数テストと実機テストで固定）。
+
+## 27. #4592（bias なし Conv2d dW の GEMM grid.y 上限）の確認記録
+
+### 27.1 範囲
+
+- テストの追加だけ。製品コード・`unsafe`（backend-cuda 206 → 206）・依存・tolerance・`docs/spec` は変えていない。
+- 追加: `src/im2col.rs` の GPU を使わない閾値の固定テスト `dw_gemm_grid_y_limit_constants_4592`、`tests/conv2d_backward_device_real_device.rs` の `#[ignore]` 実機テスト 8 件（A・B・C は Classic と Pipeline 64×64 の各 2 件、D は 1 件）。
+
+### 27.2 閾値の整理（§25.8 P2 の訂正）
+
+| 軸 | 式 | 上限 |
+|---|---|---|
+| dW の GEMM（tiled。Classic・Pipeline 64×64。BM = 64） | `Cout_g.div_ceil(64) <= 65_535` | `Cout_g <= 4_194_240` |
+| 転置（tile 32。db があるときだけ起動前に検査） | `Cout.div_ceil(32) <= 65_535` | `Cout <= 2_097_120` |
+| Pipeline 128×64 | `n, k >= 1024` のときだけ選ばれ、`m * k <= i32::MAX` により m が上限に届かない | 到達不能 |
+
+§25.8 の「`Cout_g` が 200 万超なら GEMM の grid.y が超えるおそれ」は、転置の上限（2_097_120）と取り違えていた。GEMM の上限は約 419 万。bias なしの `Cout_g = 2_097_121` は正常に通る（下の A）。
+
+### 27.3 RTX 3060 の観測（参考実行）
+
+- 環境: RTX 3060・sm_86・driver 595.91.07・main 4dc1b5eef・2026-11-30。toolkit 非搭載のため CUDA 13.0.88 の NVRTC と include を `LD_LIBRARY_PATH`・`CUDA_INCLUDE_PATH` で渡した（コードは変えていない）。
+- 実行: 追加 8 件と既存 (a)〜(c) の計 10 件が全 pass。
+
+| ケース | Cout | bias | 観測 |
+|---|---|---|---|
+| A（転置の上限 +1）Classic・Pipeline | 2_097_121 | なし | `Ok`。dW は期待値と bit 一致。番兵は不変 |
+| B（GEMM の上限ちょうど）Classic・Pipeline | 4_194_240 | なし | `Ok`。同上 |
+| C（GEMM の上限 +1）Classic・Pipeline | 4_194_241 | なし | `Err(TransferFailed("DriverError(CUDA_ERROR_INVALID_VALUE, \"invalid argument\")"))`。**起動前の型付き検査ではなく、`cuLaunchKernel` の起動時エラー**。grad 全体（dW 領域と番兵）は bit 不変で、続く小さいケースが通った（context は poison されない） |
+| D（対照）bias あり | 2_097_121 | あり | 起動前に `Err(KernelLaunchFailed("invalid kernel template config: conv2d backward weight: transpose rows cout=2097121 exceed grid.y limit"))`。grad 不変。続く小さいケースが通った |
+
+C の `dw` は書かれない（最初の GEMM 起動で失敗し、dW の縮約・コピーに届かない）。UB・誤書き込みはない。
+
+### 27.4 未検証と所有者に戻す論点
+
+- **GB10 は未実測**（実機担当・所有者）。`cargo test -p fandhe-ai-backend-cuda --release --test conv2d_backward_device_real_device -- --ignored --nocapture --test-threads=1`。この参考実行は「実機検証済み」ではない。
+- 所有者判断はまだ得ていない。論点: (i) `launch_tiled_f32_resident`（または dW の起動前検査）に grid.y の起動前検査を足し、`Unsupported` 等の型付きエラーで止めるか。C は書き込み前に失敗し poison もしないため、現状のまま受け入れる選択もある。(ii) driver の起動時エラーが `TransferFailed` に写る variant の扱い（起動失敗に合わない名前。D の `KernelLaunchFailed` とも不統一）。(iii) 到達には `Cout_g` が約 419 万超の形状が要り、実用上ほぼ到達しない。
