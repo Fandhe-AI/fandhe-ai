@@ -560,6 +560,16 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo check -p fandhe-ai-backend-rocm --tests --locked --target aarch64-apple-darwin
 
+      # イシュー #4620（決定記録 D4）: 保存・復元の公開判定の const assert と cfg なし
+      # 一致テスト（tests/compat_model_io_support.rs）を macOS ターゲットでも型検査する
+      # （scripts/check-cross.sh facade-tests と同一コマンド）。ジョブ ID・name は不変
+      # （ruleset の required contexts を変えない）。aarch64 Linux は vendored OpenSSL の
+      # クロス C ビルドにクロス gcc が要り、ホステッドに無いため対象外
+      # （docs/compat-model-io-support-query-decision.md §6）。
+      - name: cargo check（facade の lib・テスト・macOS ターゲット）
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin
+
       # イシュー #2349: onnx-interop の ONNX external data（Windows 向け封じ込め
       # オープン `win_contained_open`・字句検査）を x86_64-pc-windows-msvc で
       # 継続的に clippy 検査する（Makefile の check-cross-windows-interop と

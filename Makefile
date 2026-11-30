@@ -32,7 +32,7 @@ export SIZE
 
 .PHONY: help setup rustup submodule hooks \
 	fmt fmt-check lint test test-ignored test-ignored-cuda test-ignored-metal test-ignored-metal-facade \
-	build-cross build-no-cuda check-cross-metal-tests check-cross-cpu-tests check-cross-rocm-tests check-cross-windows-interop \
+	build-cross build-no-cuda check-cross-metal-tests check-cross-cpu-tests check-cross-rocm-tests check-cross-windows-interop check-cross-facade-tests \
 	doc-warnings deny deps-forbidden runner-policy guardrail-regression verification-gates verification-gate-bench \
 	startup-bench peak-memory-bench ci docker-build docker-shell docker-ci
 
@@ -104,6 +104,9 @@ check-cross-rocm-tests: ## backend-rocm の cfg 分岐（非 Linux の HIP 候�
 check-cross-windows-interop: ## onnx-interop・facade（Windows ビルド可能性）を x86_64-pc-windows-msvc で clippy 検査する。直接: scripts/check-cross.sh windows-interop
 	@scripts/check-cross.sh windows-interop
 
+check-cross-facade-tests: ## facade の lib・テスト（保存・復元の判定の一致テスト）を aarch64-apple-darwin で型検査する。直接: scripts/check-cross.sh facade-tests
+	@scripts/check-cross.sh facade-tests
+
 doc-warnings: ## cargo doc -D warnings を Linux ホスト・aarch64-apple-darwin・backend-cuda internal-diagnostics の 3 通りで検証する。直接: scripts/doc-warnings.sh
 	@scripts/doc-warnings.sh
 
@@ -131,7 +134,7 @@ startup-bench: ## プロセス起動コスト計測を実行する（既定 CPU�
 peak-memory-bench: ## GEMM ピークメモリ計測を実行する（既定 CPU・4096³。BACKEND=cuda|metal・SIZE=N で切替）。直接: scripts/bench-harness.sh peak-memory
 	@scripts/bench-harness.sh peak-memory
 
-ci: fmt-check lint build-cross build-no-cuda check-cross-metal-tests check-cross-cpu-tests check-cross-rocm-tests check-cross-windows-interop doc-warnings test deny deps-forbidden runner-policy guardrail-regression verification-gates ## CI（ci.yml）と同一チェックを一括実行する
+ci: fmt-check lint build-cross build-no-cuda check-cross-metal-tests check-cross-cpu-tests check-cross-rocm-tests check-cross-windows-interop check-cross-facade-tests doc-warnings test deny deps-forbidden runner-policy guardrail-regression verification-gates ## CI（ci.yml）と同一チェックを一括実行する
 
 # --------------------------------------------------
 # Docker（環境非依存の開発。CPU バックエンドのみ。詳細は README 参照）
