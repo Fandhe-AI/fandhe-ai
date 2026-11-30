@@ -26,6 +26,8 @@
 //! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
 
 use super::fit_on_nodes::{self, FitOnNode};
+#[cfg(test)]
+use super::fit_on_report::FitOnFindings;
 use super::*;
 use crate::compat::Loss;
 use fandhe_ai_autodiff::optim::DeviceParamStore;
@@ -453,6 +455,195 @@ enum Class {
     TransformerEncoder,
 }
 
+/// ノード層（LayerNorm・Embedding・MHA・TransformerEncoder・Mean）をデバイスが受けないときの理由文。
+/// 成功経路の `check_device_layers_with_caps` と、失敗経路の部分走査（[`LayerPlanFailure::scan_kept`]）が共有する。
+fn node_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
+    format!(
+        "{ctx}: 層 {layer_index}（{kind}）はこのデバイスのバックエンドが常駐チェーンの部品を\
+         実装しない（または開いていない）ため GPU の学習ループでは未対応"
+    )
+}
+
+/// CNN 層（Conv2d・MaxPool2d・Flatten）をデバイスが受けないときの理由文（`node_cap_msg` と同じ共有）。
+fn cnn_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
+    format!(
+        "{ctx}: 層 {layer_index}（{kind}）はこのデバイスのバックエンドが常駐チェーンの Conv2d・MaxPool2d 部品を\
+         実装しない（または開いていない）ため GPU の学習ループでは未対応（暗黙の CPU フォールバックは\
+         しない）"
+    )
+}
+
+/// Sigmoid・Tanh・Gelu をデバイスの常駐チェーンのフックが受けないときの理由文。受けるなら `None`。
+fn act_cap_msg(
+    caps: DeviceFitCaps,
+    ctx: &str,
+    layer_index: usize,
+    act: Activation,
+) -> Option<String> {
+    let needs_hook = matches!(
+        act,
+        Activation::Sigmoid | Activation::Tanh | Activation::Gelu
+    );
+    if !needs_hook || caps.resident_activations && (act != Activation::Tanh || caps.resident_tanh) {
+        return None;
+    }
+    if caps.resident_activations {
+        // 活性化フック自体は開いているが Tanh だけ閉じているデバイス（Metal。所有者決定 #4602）。
+        return Some(format!(
+            "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスでは Tanh を開いていない\
+             ため GPU の学習ループでは未対応（所有者決定 #4602。暗黙の CPU フォールバックはしない）"
+        ));
+    }
+    Some(format!(
+        "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスのバックエンドが\
+         常駐チェーンの活性化フックを実装しないため GPU の学習ループでは未対応"
+    ))
+}
+
+/// 層の拒否理由文（`fit_on_layer_plan_collect` の分類で使う）。設計記録の節番号は利用者向けの文字列に出さない。
+fn reject_msg(ctx: &str, i: usize, spec: &LayerSpec, why: &str) -> String {
+    format!("{ctx}: 層 {i}（{}）は {why}", spec_kind(spec))
+}
+
+/// Mean が MHA・TransformerEncoder なしの列にあるときの理由文（#4499）。
+fn mean_reject_msg(ctx: &str, i: usize, spec: &LayerSpec) -> String {
+    reject_msg(
+        ctx,
+        i,
+        spec,
+        "MultiheadAttention・TransformerEncoder を含まない列では GPU の学習ループでは未対応",
+    )
+}
+
+/// 層判定の失敗（[`Sequential::fit_on_layer_plan_collect`]）。計画が作れなかったときに、`training.rs` の
+/// `fit_on_static_check` が損失・optimizer の判定に使う手掛かりも運ぶ（#4639）。
+#[derive(Debug)]
+pub(in crate::compat) struct LayerPlanFailure {
+    /// 集めた `Unsupported` の理由文（重複は除く）。
+    pub(in crate::compat) findings: Vec<String>,
+    /// `Unsupported` 以外の最初のエラー（`findings` が空のときだけ意味を持つ）。
+    pub(in crate::compat) hard: Option<BackendError>,
+    /// 層の並びの規則を評価できなかったか（分類で拒否した層があるとき true）。
+    pub(in crate::compat) structure_unchecked: bool,
+    /// 分類済みの層に MHA・TransformerEncoder があるか。
+    pub(in crate::compat) has_mha_chain: bool,
+    /// 分類済みの層がノード経路・CNN 経路か（Adam の `node_chain_adam` 判定に使う）。
+    pub(in crate::compat) non_dense: bool,
+}
+
+impl LayerPlanFailure {
+    fn from_errors(errs: Vec<BackendError>) -> Self {
+        let mut f = Self {
+            findings: Vec::new(),
+            hard: None,
+            structure_unchecked: false,
+            has_mha_chain: false,
+            non_dense: false,
+        };
+        for e in errs {
+            match e {
+                BackendError::Unsupported(m) => f.push(m),
+                other => {
+                    if f.hard.is_none() {
+                        f.hard = Some(other);
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    fn push(&mut self, m: String) {
+        if !self.findings.contains(&m) {
+            self.findings.push(m);
+        }
+    }
+
+    /// 分類済みの層（`kept`）だけで判断できる、経路の手掛かりとデバイス能力・Mean の規則の拒否を足す。
+    /// 判定の述語は成功経路の `check_device_*_with_caps` と同じフラグを引くだけで、理由文は共有ヘルパー経由。
+    fn scan_kept(
+        &mut self,
+        ctx: &str,
+        specs: &[LayerSpec],
+        kept: &[(usize, Class)],
+        caps: Option<DeviceFitCaps>,
+    ) {
+        let has_node = kept.iter().any(|(_, c)| {
+            matches!(
+                c,
+                Class::LayerNorm | Class::Embedding | Class::Mha | Class::TransformerEncoder
+            )
+        });
+        let has_cnn = kept
+            .iter()
+            .any(|(_, c)| matches!(c, Class::Conv2d(_) | Class::MaxPool2d(_)));
+        self.has_mha_chain = kept
+            .iter()
+            .any(|(_, c)| matches!(c, Class::Mha | Class::TransformerEncoder));
+        self.non_dense = has_node || has_cnn;
+        if !has_node && let Some((i, _)) = kept.iter().find(|(_, c)| matches!(c, Class::Mean(..))) {
+            self.push(mean_reject_msg(ctx, *i, &specs[*i]));
+        }
+        let Some(caps) = caps else {
+            return;
+        };
+        for (i, c) in kept {
+            let flag = match c {
+                Class::LayerNorm => Some(("LayerNorm", caps.layer_norm)),
+                Class::Embedding => Some(("Embedding", caps.embedding)),
+                Class::Mha => Some(("MultiheadAttention", caps.multihead_attention)),
+                Class::TransformerEncoder => Some(("TransformerEncoder", caps.transformer_encoder)),
+                Class::Mean(..) if has_node => Some(("Mean", caps.mean)),
+                _ => None,
+            };
+            if let Some((kind, false)) = flag {
+                self.push(node_cap_msg(ctx, *i, kind));
+            }
+            if let Class::Act(a) = c
+                && let Some(m) = act_cap_msg(caps, ctx, *i, *a)
+            {
+                self.push(m);
+            }
+        }
+        if !has_node
+            && has_cnn
+            && !caps.cnn_layers
+            && let Some((i, kind)) = kept.iter().find_map(|(i, c)| match c {
+                Class::Conv2d(_) => Some((*i, "Conv2d")),
+                Class::MaxPool2d(_) => Some((*i, "MaxPool2d")),
+                Class::Flatten(..) => Some((*i, "Flatten")),
+                _ => None,
+            })
+        {
+            self.push(cnn_cap_msg(ctx, i, kind));
+        }
+    }
+
+    /// 単独の層判定（`fit_on_layer_plan`）向け: 集めた理由を 1 つの `Unsupported` にする。
+    /// `Unsupported` が 1 件もなく別の型のエラーだけならそれをそのまま返す。
+    #[cfg(test)]
+    pub(in crate::compat) fn into_error(self, ctx: &str) -> BackendError {
+        let mut fs = FitOnFindings::new();
+        for m in self.findings {
+            fs.push(m);
+        }
+        if self.structure_unchecked {
+            fs.mark_structure_unchecked();
+        }
+        if fs.is_empty() {
+            return self.hard.unwrap_or_else(|| {
+                unsupported(format!(
+                    "{ctx}: 層判定が理由なしに失敗した（内部契約違反。fail-closed）"
+                ))
+            });
+        }
+        match fs.finish(ctx) {
+            Err(e) => e,
+            Ok(()) => unsupported(format!("{ctx}: 内部契約違反（fail-closed）")),
+        }
+    }
+}
+
 /// デバイス種別ごとの常駐学習チェーン向け静的能力（実装の有無だけ。初期化は伴わない）。
 /// 決定記録 §4 E1・§6。バックエンドの実装状況（`memory_ops` と活性化フックの上書き）を写した表で、
 /// `Device` は `non_exhaustive` で `_` 腕が新しいデバイスも受けるため、デバイスを足してもコンパイル
@@ -644,6 +835,7 @@ impl FitOnLayerPlan {
     /// CNN 経路・ノード経路の計画に、対象デバイスで Adam 系を使えるか（#4510。store 生成前）。
     /// `DeviceFitCaps::node_chain_adam` が false のデバイス（CUDA ほか）では SGD（momentum = 0）だけを受ける。
     /// Dense 経路は段階 1 の CUDA Adam（#4369）を退行させないため常に `Ok`。
+    #[cfg(test)]
     pub(in crate::compat) fn check_device_optimizer(
         &self,
         device: Device,
@@ -675,6 +867,7 @@ impl FitOnLayerPlan {
     /// CNN 経路（Conv2d・MaxPool2d・Flatten を含む計画）が、対象デバイスの常駐チェーンで処理できるか
     /// （#4494。決定記録 §6）。できなければ最初の CNN 層の添字・種別を示す `Unsupported` を返す
     /// （store 生成前。暗黙の CPU・Tape フォールバックはしない）。Dense 経路の計画は常に `Ok`。
+    #[cfg(test)]
     pub(in crate::compat) fn check_device_layers(
         &self,
         device: Device,
@@ -713,12 +906,7 @@ impl FitOnLayerPlan {
                     FitOnNode::Linear { .. } | FitOnNode::Flatten { .. } => true,
                 };
                 if !ok {
-                    return Err(unsupported(format!(
-                        "{ctx}: 層 {}（{}）はこのデバイスのバックエンドが常駐チェーンの部品を\
-                         実装しない（または開いていない）ため GPU の学習ループでは未対応（決定記録 §9 段階 3）",
-                        n.layer_index(),
-                        n.kind()
-                    )));
+                    return Err(unsupported(node_cap_msg(ctx, n.layer_index(), n.kind())));
                 }
             }
             return Ok(());
@@ -738,16 +926,13 @@ impl FitOnLayerPlan {
                 FitOnConvNode::Linear { .. } => None,
             })
             .unwrap_or((0, "Conv2d"));
-        Err(unsupported(format!(
-            "{ctx}: 層 {idx}（{kind}）はこのデバイスのバックエンドが常駐チェーンの Conv2d・MaxPool2d 部品を\
-             実装しない（または開いていない）ため GPU の学習ループでは未対応（暗黙の CPU フォールバックは\
-             しない。決定記録 §6）"
-        )))
+        Err(unsupported(cnn_cap_msg(ctx, idx, kind)))
     }
 
     /// 計画中の Sigmoid・Tanh・Gelu が、対象デバイスの常駐チェーンのフックで処理できるか。
     /// できなければ層と活性化を示す `Unsupported` を返す（store 生成前。#4376 の暫定エラーに
     /// 落とさない）。
+    #[cfg(test)]
     pub(in crate::compat) fn check_device_activations(
         &self,
         device: Device,
@@ -765,26 +950,10 @@ impl FitOnLayerPlan {
         ctx: &str,
     ) -> Result<(), BackendError> {
         let check = |layer_index: usize, act: Activation| -> Result<(), BackendError> {
-            let needs_hook = matches!(
-                act,
-                Activation::Sigmoid | Activation::Tanh | Activation::Gelu
-            );
-            if !needs_hook
-                || caps.resident_activations && (act != Activation::Tanh || caps.resident_tanh)
-            {
-                return Ok(());
+            match act_cap_msg(caps, ctx, layer_index, act) {
+                Some(m) => Err(unsupported(m)),
+                None => Ok(()),
             }
-            if caps.resident_activations {
-                // 活性化フック自体は開いているが Tanh だけ閉じているデバイス（Metal。所有者決定 #4602）。
-                return Err(unsupported(format!(
-                    "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスでは Tanh を開いていない\
-                     ため GPU の学習ループでは未対応（所有者決定 #4602。暗黙の CPU フォールバックはしない）"
-                )));
-            }
-            Err(unsupported(format!(
-                "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスのバックエンドが\
-                 常駐チェーンの活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）"
-            )))
         };
         // ノード経路（#4495）の Linear 直後の活性化も同じ能力フラグで判定する。
         if let Some(nodes) = &self.nodes {
@@ -858,7 +1027,7 @@ impl FitOnLayerPlan {
             return Err(unsupported(format!(
                 "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
                  shape は rank {}。MHA 列・系列出力のトークン単位 CE は意味論が未定で GPU の学習\
-                 ループでは未対応。決定記録 §17 #4495）",
+                 ループでは未対応）",
                 out_shape.len()
             )));
         }
@@ -886,8 +1055,7 @@ impl Sequential {
         let layers = model.inner.layers();
         let bad = |i: usize, why: &str| {
             unsupported(format!(
-                "{ctx}: 層 {i}（{}）は {why}（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 \
-                 段階 2（CNN）の常駐チェーンの範囲外）",
+                "{ctx}: 層 {i}（{}）は {why}（CNN の常駐チェーンの範囲外）",
                 spec_kind(&model.specs[i])
             ))
         };
@@ -1061,26 +1229,36 @@ impl Sequential {
         DeviceParamStore::new(&tape.0, &params)
     }
 
-    /// E1 の層判定。許可する構成だけ [`FitOnLayerPlan`] を返し、それ以外は `Unsupported`。
+    /// E1 の層判定。許可する構成だけ [`FitOnLayerPlan`] を返し、それ以外は `Unsupported`
+    /// （層の拒否は全層を分類したうえで 1 つの報告文にまとめる。#4639）。
+    #[cfg(test)]
     pub(in crate::compat) fn fit_on_layer_plan(
         &self,
         ctx: &str,
     ) -> Result<FitOnLayerPlan, BackendError> {
+        self.fit_on_layer_plan_collect(ctx, None)
+            .map_err(|f| f.into_error(ctx))
+    }
+
+    /// [`Self::fit_on_layer_plan`] の本体。最初の拒否で打ち切らず、全層を分類して拒否を集める（#4639）。
+    /// 失敗時は [`LayerPlanFailure`] に、集めた理由・経路の手掛かり・（`caps` があれば）分類済みの層だけで
+    /// 判断できるデバイス能力の拒否を載せる。`fit_on_static_check`（training.rs）が損失・optimizer・
+    /// 組合せの検査と合わせて 1 つの `Unsupported` にする。
+    pub(in crate::compat) fn fit_on_layer_plan_collect(
+        &self,
+        ctx: &str,
+        caps: Option<DeviceFitCaps>,
+    ) -> Result<FitOnLayerPlan, LayerPlanFailure> {
         let layers = self.inner.layers();
         if self.specs.len() != layers.len() {
-            return Err(unsupported(format!(
+            return Err(LayerPlanFailure::from_errors(vec![unsupported(format!(
                 "{ctx}: 層の構成記録（{}）と層数（{}）が一致しない（fail-closed）",
                 self.specs.len(),
                 layers.len()
-            )));
+            ))]));
         }
-        let reject = |i: usize, spec: &LayerSpec, why: &str| {
-            unsupported(format!(
-                "{ctx}: 層 {i}（{}）は {why}（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 \
-                 段階 1 の対象外）",
-                spec_kind(spec)
-            ))
-        };
+        let reject =
+            |i: usize, spec: &LayerSpec, why: &str| unsupported(reject_msg(ctx, i, spec, why));
         let dropout = |i: usize, spec: &LayerSpec, p: f32| {
             if p == 0.0 {
                 Ok(Class::Identity)
@@ -1093,9 +1271,8 @@ impl Sequential {
             }
         };
 
-        // 1) 層ごとの分類（網羅 match。`_` 腕を使わない）。
-        let mut kept: Vec<(usize, Class)> = Vec::new();
-        for (i, spec) in self.specs.iter().enumerate() {
+        // 1) 層ごとの分類（網羅 match。`_` 腕を使わない）。拒否は集めて全層を見る（#4639）。
+        let classify = |i: usize, spec: &LayerSpec| -> Result<Class, BackendError> {
             let layer = &layers[i];
             let class = match spec {
                 LayerSpec::Linear { .. } => {
@@ -1261,8 +1438,36 @@ impl Sequential {
                     return Err(reject(i, spec, "GPU の学習ループでは未対応"));
                 }
             };
-            kept.push((i, class));
+            Ok(class)
+        };
+        let mut kept: Vec<(usize, Class)> = Vec::new();
+        let mut rejects: Vec<BackendError> = Vec::new();
+        for (i, spec) in self.specs.iter().enumerate() {
+            match classify(i, spec) {
+                Ok(class) => kept.push((i, class)),
+                Err(e) => rejects.push(e),
+            }
         }
+        if !rejects.is_empty() {
+            let mut f = LayerPlanFailure::from_errors(rejects);
+            f.structure_unchecked = true;
+            f.scan_kept(ctx, &self.specs, &kept, caps);
+            return Err(f);
+        }
+        self.fit_on_layer_plan_rest(ctx, &kept).map_err(|e| {
+            let mut f = LayerPlanFailure::from_errors(vec![e]);
+            f.scan_kept(ctx, &self.specs, &kept, caps);
+            f
+        })
+    }
+
+    /// [`Self::fit_on_layer_plan_collect`] の 2) 以降（分類を全層通ったあとの構造検査と計画の組み立て）。
+    fn fit_on_layer_plan_rest(
+        &self,
+        ctx: &str,
+        kept: &[(usize, Class)],
+    ) -> Result<FitOnLayerPlan, BackendError> {
+        let layers = self.inner.layers();
 
         // 2) 多層防御: 拒否リスト方式の既存判定にも掛ける。ノード経路の層（LayerNorm・Embedding・MHA）を
         // 含むときは、それらだけを許す fit_on 専用の判定、CNN 層（Conv2d・MaxPool2d）を含む計画は CNN 層だけを
@@ -1279,11 +1484,7 @@ impl Sequential {
         if !has_node_layer
             && let Some((i, _)) = kept.iter().find(|(_, c)| matches!(c, Class::Mean(..)))
         {
-            return Err(reject(
-                *i,
-                &self.specs[*i],
-                "MultiheadAttention・TransformerEncoder を含まない列では GPU の学習ループでは未対応",
-            ));
+            return Err(unsupported(mean_reject_msg(ctx, *i, &self.specs[*i])));
         }
         // Flatten だけでは CNN 経路にしない: ノード層（MHA 列。#4536）と同居する Flatten はノード経路で扱い、
         // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は従来どおり
@@ -1309,14 +1510,12 @@ impl Sequential {
             self.contains_resident_unsupported_layer()
         };
         if defence_hit {
-            return Err(unsupported(format!(
-                "{ctx}: 常駐経路が対応しない層を含む（決定記録 §9 段階 1・2 の対象外）"
-            )));
+            return Err(unsupported(format!("{ctx}: 常駐経路が対応しない層を含む")));
         }
 
         // 3) 構造の検査（p = 0 の Dropout 系を外した列）。
         if has_node_layer {
-            return self.fit_on_node_plan(ctx, &kept);
+            return self.fit_on_node_plan(ctx, kept);
         }
         let seq: Vec<&(usize, Class)> = kept
             .iter()
@@ -1363,7 +1562,7 @@ impl Sequential {
                     Class::Act(_) => {
                         return Err(unsupported(format!(
                             "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭または連続する活性化は \
-                             GPU の学習ループでは未対応。決定記録 §9 段階 1）"
+                             GPU の学習ループでは未対応）"
                         )));
                     }
                     // Dense 経路では CNN 層を含まない（`is_conv_route` が偽）ため到達しない。
@@ -1496,8 +1695,7 @@ impl Sequential {
                 Class::Act(_) => {
                     return Err(unsupported(format!(
                         "{ctx}: 層 {i} の活性化が Linear の直後にない（先頭・連続する活性化・\
-                         LayerNorm／Embedding／MHA の直後の活性化は GPU の学習ループでは未対応。\
-                         決定記録 §9 段階 3）"
+                         LayerNorm／Embedding／MHA の直後の活性化は GPU の学習ループでは未対応）"
                     )));
                 }
                 Class::LayerNorm => {

@@ -154,6 +154,12 @@ GPU 推論の入口を足すには新しい公開 API が要るため、別途�
 - 検証: 検証の評価経路を組めない構成、分類 metrics と検証データがあるときのクラス数 C が 2^24 を超える構成
 - データ依存: `CrossEntropy` の有効なクラス添字が 2^24 を超える場合（既存のクラス範囲検証の後に判定します）
 
+静的に分かる未対応（層・損失・optimizer・学習設定・callback の組合せ）は、最初の 1 件で止まらず
+**まとめて 1 つの `Unsupported`** に列挙されます。メッセージの先頭は件数とこのガイドの
+「対応範囲」節への案内で、続く行に層の添字つきで箇所を並べます（20 件を超える分は「ほか N 件」）。
+一度に直してから実行してください。ただし層の並びの規則（活性化の位置など）は、未対応の層が
+あるあいだは評価できないため、メッセージにその旨が付いたときは、直したあとに追加で出ることがあります。
+
 暗黙の CPU フォールバックや、演算単位のホストフォールバックはしません。
 未対応なら `Err` を返します。
 
@@ -165,7 +171,7 @@ GPU 推論の入口を足すには新しい公開 API が要るため、別途�
 | 2 | `batch_first = false` の `MultiheadAttention` | `InvalidArgument`（既存の検査が先に返す） |
 | 3 | デバイスの解決失敗（不在・範囲外の ordinal） | `AutodiffError::Backend(e)`（`e` は `tape_for` と同じ値） |
 | 3 | デバイス能力（`MemoryOps`）の不足・初期化失敗 | 未実装のデバイスは `AutodiffError::Backend(BackendError::Unsupported(_))`。実装済みなのに `memory_ops()` が取れない（初期化失敗）場合は `AutodiffError::Backend(BackendError::DeviceUnavailable(_))` |
-| 4 | 上の「未対応」の構成 | `AutodiffError::Backend(BackendError::Unsupported(_))` |
+| 4 | 上の「未対応」の構成（静的に分かる分をまとめて 1 つに列挙。1〜3 の検査は単独で返ります） | `AutodiffError::Backend(BackendError::Unsupported(_))` |
 | 5 | `batch_size == 0`、x と y の行数不一致 | 既存と同じ `InvalidArgument` |
 | 6 | 上記の検査を通過したあとの実行時エラー | それぞれのエラー（`AutodiffError::Backend` などに包まれます） |
 
