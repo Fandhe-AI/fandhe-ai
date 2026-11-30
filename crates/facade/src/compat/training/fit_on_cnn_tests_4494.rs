@@ -166,7 +166,7 @@ pub(super) fn tensors_same(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
 }
 
 /// `state_dict` 同士の `same_bits`（`ModelCheckpoint` の保存物用）。
-fn state_dicts_same(
+pub(super) fn state_dicts_same(
     a: &std::collections::HashMap<String, Tensor<f32>>,
     b: &std::collections::HashMap<String, Tensor<f32>>,
 ) -> bool {

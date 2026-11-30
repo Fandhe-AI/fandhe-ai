@@ -1155,7 +1155,17 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **CE の REQ-2 切り替えの対象機材（Codex P1 への対応）**: 4494・4495・4510 の CE を REQ-2 判定へ切り替えるのは実測済み機材 `cuda:NVIDIA GeForce RTX 3060:sm_86`・`cuda:NVIDIA GB10:sm_121`・`metal:Apple M4` に限る（表 `CE_REQ2_MEASURED_KEYS`・`device_key()` で引く）。未登録機材（M4 Max・unknown 等）は bit 一致のまま。純関数テスト `ce_req2_switch_is_limited_to_registered_device_keys` が CPU の CI で固定する。tolerance・判定式は不変。
 - **#4521 の Metal CE を REQ-2 にした根拠**: M4 の実測記録は `docs/backend-metal-resident-stage23-unsafe-audit.md` §24 にある（上の「既存テストとの食い違い」の指摘は、本節の実測と登録で解消した）。
 - **security-auditor の事後監査（#4596）**: unsafe の増減は 0。本番コード・依存・workflow の変更なし。判定は P0 0・P1 0・P2 2。tolerance 定数・判定式は不変。RULE は実機値を含まない事前登録。CPU fit との比較は短い学習だけ REQ-2、長い学習は観測だけ。P2 の内訳: Metal CE の実測記録の参照（§24 で解消）／CUDA の転送記録が未実装（RULE §5・§8。残件）。
-- **残件（#4523 へ持ち越した P2 の残り）**: `fit_on_mha_mix_tests_4536.rs` に validation の Tape 参照比較がまだ無い。CUDA の転送記録は #4601 で記録テストを追加（GB10 の実測は別。下記）。
+- **残件（#4523 へ持ち越した P2 の残り）**: どちらも対応した。`fit_on_mha_mix_tests_4536.rs` の validation の Tape 参照比較は #4600、CUDA の転送記録は #4601 で足した（下の 2 節）。
+
+### #4600 の実装結果（MHA 混在構成の validation・predict・callback 重みの Tape 参照比較。規範ではない）
+
+上の「残件」のうち、`fit_on_mha_mix_tests_4536.rs` の validation 比較を本節で対応した（CUDA の転送記録は #4601、Metal の `resident_activations` は #4602 のまま）。
+
+- **範囲**: `tape_reference_with_validation_and_callbacks_cases`（CPU の `#[test]` と Metal の `#[ignore]` テスト `metal_mha_mix_validation_and_callbacks_match_tape_reference` が共有）。比べる値は `History.loss`・step loss・`val_loss`・検証 logits・`EarlyStopping(restore_best_weights)` の復元重み・`ModelCheckpoint` の保存ファイルと in-memory の重み・`predict`。浮動小数点は bit 一致（NaN はクラス一致）、離散結果（バッチ列の先頭一致・停止 epoch・epoch 数・最良 epoch の index）は完全一致。
+- **Flatten を含む 3 構成は検証データなし**: E1 が Flatten を含むモデルへの検証データを store 生成前に `Unsupported` とする（RULE §7。eval チェーンが MHA と Flatten の混在を受けない）ため、validation を付けられるのは Embedding→MHA→LayerNorm だけ。Flatten 構成は `Monitor::Loss` で callback を動かし、predict と保存・復元重みを比べる。E1・eval チェーンは変えていない。
+- **CE の構成はない**: MHA 列の CrossEntropy は E1 が拒否する（#4537）。構成はすべて MSE で、判定は bit 一致だけ（`req2` は CE かつ `CE_REQ2_MEASURED_KEYS` 登録機材のときだけ真になる 4495 と同じ式を使うため、本構成では常に偽）。
+- **不変**: tolerance・判定式・`CE_REQ2_MEASURED_KEYS`・`REQ2_MEASURED_4523`・RULE。unsafe・依存・本番コード・workflow の追加なし。
+- **Metal 実機の実測（2026-11-30、HEAD 0d122be6b。Mac mini・Apple M4・macOS 27.0.1・rustc 1.100.0）**: `fit_on_mha_mix_tests_4536` は 4 件すべて pass（`--release --ignored --test-threads=1`。他の重い計算プロセスはなかった）。Tape 参照比較は、4 構成 × 2 回、validation・callback つきの 5 ケースともすべて bit 一致だった。離散結果（3 epoch・`stopped_epoch=Some(2)`・バッチ列）も完全一致した。REQ-2 の経路は一度も使っていない。回帰では `fit_on_cnn_tests_4494::metal`（7 件）と `fit_on_seq_layers_tests_4495`（6 件）がすべて pass した。bit 一致を外れたのは CE の構成だけで、その件数は 2026-11-29 の登録時と同じだった（登録済みの `metal:Apple M4` の REQ-2 で pass）。RULE §6 の登録が要る新しい bit 不一致は出ていない。
 
 ### #4601 の実装結果（CNN・Transformer の CUDA fit_on の転送・待ち回数の記録テスト。規範ではない）
 
