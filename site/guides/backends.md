@@ -2,7 +2,7 @@
 
 ## feature フラグなしの cfg ベース切替
 
-`fandhe-ai` はバックエンド（CPU・CUDA・Metal）の切替に Cargo
+`fandhe-ai` はバックエンド（CPU・CUDA・Metal・ROCm）の切替に Cargo
 feature を使いません。**`target_os`／条件付きコンパイル（`cfg`）だけで
 切り替わる構成**です。
 
@@ -11,6 +11,7 @@ feature を使いません。**`target_os`／条件付きコンパイル（`cfg`
 | CPU（`rayon`） | 無条件依存 | 常に利用可能な既定バックエンド |
 | CUDA（`cudarc`） | 無条件依存＋動的ロード（`dynamic-loading` feature） | CUDA toolkit 非搭載環境でも `cargo build` が成立し、toolkit の要求は実行時のみ |
 | Metal（`objc2`・`objc2-foundation`・`objc2-metal`） | `[target.'cfg(target_os = "macos")'.dependencies]` 分離 | 非 macOS ではコード・依存ごとビルド対象から外れる |
+| ROCm（`libloading`） | 無条件依存＋実行時の動的ロード（ビルド時リンクなし） | ROCm 非搭載でも `cargo build` が成立する。HIP・HIPRTC・gfx942 の code object のロードがそろうホストだけで使える。条件付き・実験的で、実機 parity は未実測 |
 
 feature の組合せが増えるほど CI の検証マトリクスが組合せ的に増加し、
 feature 指定漏れによる経路欠落が起きえます。cfg ベースはターゲットから
@@ -28,9 +29,14 @@ PoC 実測（PoC-v2-1／PoC-v2-3／PoC-v2-5）根拠は
   構築します。デバイスの存在検証が不要なため非 fallible（`Result` を
   返しません）。
 - `fandhe_ai::tape_for(Device)`: `Device::Cpu`／`Device::Cuda(ordinal)`／
-  `Device::Metal`（macOS 限定）を明示的に指定します。CUDA・Metal は
-  構築時にドライバ・デバイスの存在検証を行い、`Result<Tape, BackendError>`
-  を返します。
+  `Device::Metal`（macOS 限定）／`Device::Rocm(0)` を明示的に指定します。
+  CUDA・Metal・ROCm は構築時にドライバ・デバイスの存在検証を行い、
+  `Result<Tape, BackendError>` を返します。
+  - `Device::Rocm(0)`（AMD GPU）は**条件付き・実験的**です。ROCm 搭載ホスト
+    （HIP・HIPRTC・gfx942 の code object のロードがそろうホスト）でだけ
+    `Ok` になります。`Rocm(n >= 1)`・HIP 不在・gfx942 のロード失敗は
+    `DeviceUnavailable`（`Err`）で、自動フォールバックはしません。
+    実機 parity は未実測です。
 
 `crates/facade/examples/backend_switching.rs`（`cargo run -p fandhe-ai
 --example backend_switching` で実行確認済み。転記コードは
@@ -41,15 +47,59 @@ PoC 実測（PoC-v2-1／PoC-v2-3／PoC-v2-5）根拠は
 
 ## fail-fast 設計（自動フォールバックはしない）
 
-`Device::Cuda(ordinal)`／`Device::Metal` はいずれも構築時にデバイスの
+`Device::Cuda(ordinal)`／`Device::Metal`／`Device::Rocm(0)` はいずれも構築時にデバイスの
 存在を検証し、ドライバ不在・範囲外 ordinal の場合は
 `BackendError` を返します。**`fandhe-ai` はデバイスが利用できないときに
 自動的に別のバックエンドへフォールバックすることはしません。**
 フォールバックが必要なら、呼び出し側で `Result` を見て分岐してください。
 
-`Device::available()` 相当の自動デバイス検出・列挙 API は現時点では
-提供していません（サポート境界は
-[API Reference](/api/)参照）。
+## 利用できるデバイスの列挙（`available_devices()`）
+
+`fandhe_ai::available_devices()` は実行時に利用可能な `Device` を
+`Vec<Device>` で返します。
+
+- **順序契約**: `Device::Cpu`（常に含まれる）→ `Device::Cuda(0..n)`
+  （ordinal 昇順。CUDA ドライバ不在なら 0 件）→ `Device::Metal`
+  （macOS 限定）→ `Device::Rocm(0)`。同一プロセス内では決定的です。
+  `Rocm(0)` は HIP・HIPRTC・gfx942 の code object のロードがそろうときだけ
+  含まれます（条件付き・実験的）。
+- **fail-safe**: 個々のバックエンドの列挙が失敗しても panic せず、その分を
+  除いた結果を返します。
+- **一貫性**: 返った各 `Device` は `tape_for` が `Ok` を返すことを意図して
+  いますが、列挙後に状態が変わる場合は契約の対象外です。
+- **`#[non_exhaustive]`**: `Device` は `#[non_exhaustive]` のため、下流で
+  網羅的な `match` を書くときは `_` 腕が必要です。
+- **副作用**: CUDA では列挙時にコンテキストを初期化します。ROCm では HIP の
+  動的ロード試行が入り、ROCm ホストでは初回に gfx942 の GEMM カーネルの
+  コンパイルが走ります。
+- **公開面**: 返すのは `Device` 識別子のみで、`DeviceProvider`／
+  `DeviceInfo` は公開しません。
+
+```rust
+use fandhe_ai::{Device, available_devices, tape_for};
+
+let devices = available_devices();
+assert!(devices.contains(&Device::Cpu));
+for d in &devices {
+    match d {
+        Device::Cpu | Device::Cuda(_) | Device::Rocm(_) => {}
+        #[cfg(target_os = "macos")]
+        Device::Metal => {}
+        _ => {}
+    }
+}
+// 列挙された Device は tape_for が Ok を返すことを意図する。
+assert!(tape_for(Device::Cpu).is_ok());
+// ROCm が列挙されないホストでは Rocm(0) も Err になる。
+if !devices.contains(&Device::Rocm(0)) {
+    assert!(tape_for(Device::Rocm(0)).is_err());
+}
+```
+
+どのデバイスを使うかを列挙結果から選ぶのも呼び出し側の責務です
+（自動フォールバックはしません）。`Device::Rocm(0)` の条件は
+[Getting Started の「バックエンド切替」節](/getting-started/)も参照して
+ください。
 
 ## バックエンド間の丸め方針（FMA 契約）
 
