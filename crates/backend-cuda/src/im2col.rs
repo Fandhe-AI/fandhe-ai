@@ -1788,6 +1788,7 @@ mod tests {
         use crate::kernels::TILED_F32_BM;
         use crate::kernels_tiled_pipeline::TP_BM;
         use crate::kernels_tiled_pipeline_128x64::TP128_BM;
+        use crate::kernels_transpose::TRANSPOSE_TILE;
         use crate::transpose::MAX_GRID_DIM_Y;
         assert_eq!(MAX_GRID_DIM_Y, 65_535);
         assert_eq!(TILED_F32_BM, 64);
@@ -1799,8 +1800,11 @@ mod tests {
             MAX_GRID_DIM_Y
         );
         assert!((limit_m + 1).div_ceil(TILED_F32_BM as usize) as u32 > MAX_GRID_DIM_Y);
-        // 転置の上限（bias あり dW の起動前検査）。
-        assert_eq!((MAX_GRID_DIM_Y * 32) as usize, 2_097_120);
+        // 転置の上限（bias あり dW の起動前検査）。実際に使うタイル定数から導く。実機テストの
+        // `TRANSPOSE_TILE`（32）・`TRANSPOSE_ROWS_LIMIT` はこの値の写しなので、タイルが変わると
+        // ここが落ちる。
+        assert_eq!(TRANSPOSE_TILE, 32);
+        assert_eq!((MAX_GRID_DIM_Y * TRANSPOSE_TILE) as usize, 2_097_120);
         // 128×64 は m*k <= i32::MAX から上限に届かない。
         let min_k = TILED_PIPELINE_128X64_MIN_K.expect("128x64 は k 下限を持つ") as usize;
         assert!(TILED_PIPELINE_128X64_MIN_N.is_some());

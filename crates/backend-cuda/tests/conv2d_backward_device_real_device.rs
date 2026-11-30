@@ -505,7 +505,10 @@ fn conv2d_backward_device_handles_zero_batch_on_real_device() {
 /// 変わったらそのテストが落ちるので、ここの形状を見直す。
 const GEMM_GRID_Y_LIMIT_M: usize = 65_535 * 64;
 /// 転置（tile 32）の grid.y 上限。bias ありの dW はこの値を超えると起動前に拒否される（#4573）。
-const TRANSPOSE_ROWS_LIMIT: usize = 65_535 * 32;
+/// タイル一辺は `kernels_transpose::TRANSPOSE_TILE`（32）の写し（統合テストから非公開モジュールを
+/// 参照できないため）。`src/im2col.rs` の `dw_gemm_grid_y_limit_constants_4592` が実定数との一致を固定する。
+const TRANSPOSE_TILE_MIRROR: usize = 32;
+const TRANSPOSE_ROWS_LIMIT: usize = 65_535 * TRANSPOSE_TILE_MIRROR;
 
 const BIG_SENTINEL: f32 = 7.5;
 
