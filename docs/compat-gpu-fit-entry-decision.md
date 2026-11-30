@@ -1245,7 +1245,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 読み方（事実の整理。判断は #4435）:
 
 - read は「その step の GPU の実行待ち + 4 バイトの D2H」で、純粋な D2H はこのうちのごく一部である。
-- CUDA は issue（ホスト側の upload・起動）が 57〜83% を占め、read は 17〜43%。カーネルは起動と並行して進むので、read は step の末尾に残った GPU の仕事の待ちになる。
+- CUDA は issue（ホスト側の upload・起動。issue ÷ train_loop）が 56〜80% を占め、read は 17〜43%。カーネルは起動と並行して進むので、read は step の末尾に残った GPU の仕事の待ちになる。
 - Metal は read が 79〜95% を占め、issue（encode）は 5〜21%。encode が短く、GPU の実行の大半を read の完了待ちで受けていると読める（内訳は測っていない）。
-- step ごとの同期をやめて次の step の issue と重ねられたとしても、減るのは重なる分だけで、上限はおおよそ min(issue, read) である（CUDA は read 側、Metal は issue 側）。ratio そのものは削減量ではない。
+- ratio は「read がすべて消えた場合」の緩い上限である（上の「解釈」と同じ）。実際には step ごとの同期をやめても GPU の仕事は残り、減るのは次の step の issue と重なる分だけとみられる。この見方での削減は min(issue, read) 程度（CUDA は read 側、Metal は issue 側）と見積もれるが、**見積りであり測っていない**。
 - いずれも 256 行の小さな構成で、step あたりの固定費が大きく出る条件である。
