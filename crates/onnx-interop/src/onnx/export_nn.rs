@@ -73,8 +73,9 @@
 //! フィールドは `Module` trait が公開する既存ダウンキャストフックのうち
 //! 本モジュールが未対応のもの（`as_conv1d`／`as_rms_norm`／
 //! `as_batch_norm1d`／`as_batch_norm2d`／`as_embedding`／
-//! `as_multihead_attention`）で判別できる範囲のみ具体名を報告し、
-//! それ以外は `"unknown"` とする。
+//! `as_multihead_attention`）で判別できるものはその具体名を報告し、
+//! それ以外は `Module::type_name` の短縮名（`MaxPool2d`・`Tanh` 等。
+//! ベストエフォートの表示用名。#4638）を報告する。
 //!
 //! `Module::as_permute`／`as_transpose` も `as_sigmoid` と同じ既定実装つきのフック追加で、
 //! 単体の `cargo publish --dry-run` は registry 上の autodiff に未収録の間失敗しうる
@@ -234,7 +235,8 @@ fn usize_slice_to_i64(index: usize, what: &str, values: &[usize]) -> Result<Vec<
 
 /// この層が判別可能な `Module` 実装のうち [`export_parts_from_layers`] が
 /// 未対応のものであれば、報告用の種別名を返す（モジュール冒頭「対応層」
-/// 節参照）。判別できない場合は `"unknown"`。
+/// 節参照）。判別フックのない層は `Module::type_name` の短縮名（表示用の
+/// ベストエフォート名。#4638）、短縮名が空のときだけ `"unknown"`。
 fn layer_kind_name(layer: &dyn Module) -> &'static str {
     if layer.as_conv1d().is_some() {
         "Conv1d"
@@ -253,8 +255,17 @@ fn layer_kind_name(layer: &dyn Module) -> &'static str {
     } else if layer.as_transpose().is_some() {
         "Transpose"
     } else {
-        "unknown"
+        short_type_name(layer.type_name())
     }
+}
+
+/// `std::any::type_name` 由来の完全修飾名から、ジェネリクス部分とモジュール
+/// パスを除いた末尾の型名を取り出す（`layer_kind_name` から呼ばれる。#4638）。
+/// 出力形式は標準ライブラリが保証しないため表示専用。空になる異常時は `"unknown"`。
+fn short_type_name(full: &'static str) -> &'static str {
+    let head = full.split('<').next().unwrap_or(full);
+    let name = head.rsplit("::").next().unwrap_or(head);
+    if name.is_empty() { "unknown" } else { name }
 }
 
 /// 層が要求する入力ランクと現在のランクを照合し、通過後のランク（`expected`）を返す。
