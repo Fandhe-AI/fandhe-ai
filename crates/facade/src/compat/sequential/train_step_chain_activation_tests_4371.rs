@@ -27,7 +27,7 @@ use fandhe_ai_autodiff::optim::resident_train_chain::{
     ResidentChainLoss, train_step_device_chain_with_loss, upload_class_targets,
 };
 use fandhe_ai_tensor_core::Device;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 use super::train_step_chain_adam_tests_4368::{Judge, Req2Tally};
@@ -45,8 +45,8 @@ pub(super) enum Cmp {
     /// 全要素 bit 一致（NaN のみクラス一致）。CPU。
     BitExact,
     /// bit 一致、または不一致要素がすべて統一複合判定に合格。GPU 実機。
-    /// CUDA 実機テスト（`cfg(unix)`）だけが構築する。非 unix では未構築で dead_code になるため cfg で外す。
-    #[cfg(unix)]
+    /// CUDA 実機テスト（`cfg(all(unix, not(target_os = "macos")))`）だけが構築する。非 unix・macOS では未構築で dead_code になるため cfg で外す。
+    #[cfg(all(unix, not(target_os = "macos")))]
     BitOrComposite,
     /// 落とさずに集計だけする（Metal 実機。#4576・所有者決定 2026-11-28）。bit 不一致・最大誤差・REQ-2 外れを
     /// `Stats::req2`（`Req2Tally`。非有限は不合格で、同じ NaN も合格にしない）へ溜め、合否は呼び出し側が
@@ -120,7 +120,7 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
             #[cfg(target_os = "macos")]
             Cmp::Tally => {}
             // 長さ・有限性の食い違いは複合判定が不合格にする（非有限は false）。
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             Cmp::BitOrComposite => assert!(
                 composite_close_f32(fa, fe),
                 "{what} idx {i}: {fa} vs {fe} (outside the unified composite judgement)"
