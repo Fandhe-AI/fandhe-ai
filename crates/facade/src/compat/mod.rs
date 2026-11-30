@@ -146,7 +146,8 @@
 //! Sequential`] 参照）が対応する種類に限る。当初の Linear・ReLU・
 //! Sigmoid・Tanh の 3 種限定は、`Dropout`（#1603）・Conv2d／Conv1d
 //! （#1770）・LayerNorm／RmsNorm／BatchNorm1d／BatchNorm2d／BatchNorm3d（#3820）／
-//! Embedding／MultiheadAttention（#1760・親 #1618）を経て拡張済み。
+//! Embedding／MultiheadAttention（#1760・親 #1618）ほかを経て数十種へ拡張済み
+//! （現在の集合の正は `sequential.rs` 冒頭と各 `add_*` の rustdoc）。
 //! `Sequential` 経由の学習
 //! （勾配取得・パラメータ更新）は #294 で対応済み（`sequential.rs`
 //! 冒頭 doc・`SequentialVars` 参照）。Keras 風 `compile()`／`fit()`／
@@ -162,7 +163,7 @@
 //! 親 #2059・`metrics` モジュール）で実装済み。`DataLoader` を直接
 //! 受ける `fit` 入口は対象外のまま。層構成ごとのディレクトリ保存・復元
 //! （[`crate::compat::save_model`]・[`crate::compat::load_model`]・[`crate::compat::ModelIoError`]。イシュー #2369・親 #2362）は
-//! `add_*` 全 50 層（`add_module` の利用者定義層を除く。イシュー #2370）と、`compile`／
+//! `add_*` の全層（`add_module` の利用者定義層を除く。イシュー #2370）と、`compile`／
 //! `compile_with_amp` 済みの状態（loss・optimizer 内部状態・AMP。#2372・#2373）に対応する
 //! （BatchNorm の running stats も保存・復元する〈`num_batches_tracked` は非復元。#2371〉。
 //! 旧世代ファイルの手動掃除・並行 save／load の非サポート・fsync 非保証の契約は

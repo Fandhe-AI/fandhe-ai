@@ -4,7 +4,9 @@
 被せた薄いラッパーです。数値ロジック・shape 検査は一切持ち込まず、
 `fandhe_ai_tensor_core::Tensor::new` や `fandhe_ai_autodiff::nn::Module` へ委譲します。
 
-対象レイヤーは Linear・ReLU・Sigmoid・Tanh の 4 種限定です。
+`Sequential` は `add_*` で数十種の層を積めます（全件の一覧は rustdoc
+`fandhe_ai::compat::Sequential` が正で、本ページは主な分類だけを載せます）。
+範囲は閉集合で、`Module` を実装した利用者定義層は `add_module` で追加できます。
 
 ## `compat::array`
 
@@ -42,8 +44,17 @@ Keras `Sequential` 慣習でレイヤーを積み上げるビルダーです。`
 |---|---|
 | `add_linear(in_features, out_features, seed)` | 全結合層を追加する（bias あり既定）。`in_features == 0` は拒否されるため `Result` を返す |
 | `add_relu()` / `add_sigmoid()` / `add_tanh()` | 活性化層を追加する（shape 不変のため `Result` を返さない） |
+| `add_silu()` / `add_gelu()` / `add_leaky_relu(..)` / `add_elu(..)` / `add_softmax(..)` ほか | 活性化層の追加（上記以外の活性化も `add_*` で揃う） |
+| `add_conv1d` / `add_conv2d` / `add_conv3d` / `add_conv_transpose1d`／`2d`／`3d` | 畳み込み層・転置畳み込み層を追加する |
+| `add_layer_norm` / `add_rms_norm` / `add_group_norm` / `add_instance_norm` / `add_batch_norm1d`／`2d`／`3d` | 正規化層を追加する |
+| `add_max_pool1d`／`2d`／`3d` / `add_avg_pool1d`／`2d`／`3d` / `add_adaptive_*` / `add_flatten` / `add_permute` / `add_mean` ほか | プーリング・形状変換層を追加する |
+| `add_embedding` / `add_multihead_attention` / `add_transformer_encoder` / `add_transformer_decoder_layer` / `add_transformer` | 埋め込み・Attention・Transformer 層を追加する |
+| `add_dropout` / `add_dropout2d` / `add_alpha_dropout` | 正則化層を追加する |
+| `add_module(..)` | `Module` を実装した利用者定義層を追加する |
 | `predict(&input)` | 推論の入口。既定バックエンド（CPU）で 1 ステップ分の `Tape` を構築して forward し、追跡を外した `Tensor<f32>` を返す |
 | `forward(&tape, &input)` | 呼び出し元が用意した `Tape` 上で forward する（外部 `Tape` に記録をつなげたいとき向け） |
+
+層によって GPU の `fit_on` や ONNX export の対応範囲は異なります。詳細は [GPU 学習](/guides/gpu-training/) と [相互運用](/guides/interop/) を参照してください。
 
 ### 学習（勾配取得・パラメータ更新）
 

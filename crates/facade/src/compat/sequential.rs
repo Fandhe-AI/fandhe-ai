@@ -3355,10 +3355,10 @@ impl Sequential {
     /// （`BackendError::Unsupported`）の場合のみ旧経路
     /// （`predict_via_tape`。同じく非公開。`Tape::var` の葉
     /// クローン・ノード記録を伴う）へ fail-closed にフォールバックする。
-    /// `docs/compat-api-scope.md` §1 の 3 種（Linear・ReLU/Sigmoid/Tanh）
-    /// はいずれも tape 不要経路に対応済みのため（`nn/module.rs` の
-    /// 各 `forward_host` オーバーライド）、通常はフォールバックへ
-    /// 到達しない。公開シグネチャ・戻り値・数値結果は変更しない
+    /// `add_*` で積める層（範囲は `docs/compat-api-scope.md` §1 の拡張手続きを
+    /// 経て Linear・活性化から Conv・正規化・Attention・プーリング等へ拡張済み）は、
+    /// `Module::forward_host` を実装している層であれば tape 不要経路を通る。
+    /// 未対応の層を含む構成だけがフォールバックへ到達しうる。公開シグネチャ・戻り値・数値結果は変更しない
     /// （新旧経路の bit 完全一致は `sequential_predict_tape_free_matches_via_tape_bit_exact`
     /// で検証）。
     ///
