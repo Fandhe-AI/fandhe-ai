@@ -672,6 +672,10 @@ mod fit_on_mean_tests_4499;
 #[cfg(test)]
 mod fit_on_parity_tests_4523;
 
+// イシュー #4622: GPU fit の step ごとの loss 読み出し時間の記録テスト（記録専用。実機は `#[ignore]`）。
+#[cfg(test)]
+mod fit_on_d2h_timing_tests_4622;
+
 #[cfg(test)]
 mod fit_config_default_tests {
     use super::{FitConfig, Verbosity};

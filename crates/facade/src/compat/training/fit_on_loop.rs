@@ -121,6 +121,60 @@ pub(in crate::compat) fn record_train_batch(x: &Tensor<f32>) {
     });
 }
 
+/// 1 epoch 分の計時（#4622。記録専用。`cfg(test)` のみで本番ビルドには存在しない）。
+#[cfg(test)]
+pub(in crate::compat) struct EpochTiming {
+    /// (2) バッチループの開始から終了まで（分母。分子の Σread と同じ窓）。
+    pub(in crate::compat) train_loop: std::time::Duration,
+    /// epoch 先頭（LR 同期の前）から callback 処理の後まで（参考値）。
+    pub(in crate::compat) epoch_total: std::time::Duration,
+    /// 学習 step ごとの計時。
+    pub(in crate::compat) steps: Vec<StepTiming>,
+}
+
+/// 学習 1 step の計時（#4622）。
+#[cfg(test)]
+pub(in crate::compat) struct StepTiming {
+    /// `fit_on_train_step` 全体（upload・チェーンの積み込み・loss の読み出し）。
+    pub(in crate::compat) step: std::time::Duration,
+    /// `read_train_step_loss`（GPU の実行待ちと D2H。純粋な D2H だけではない）。
+    pub(in crate::compat) read: std::time::Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト専用: `Some` のあいだ epoch・step ごとの壁時計を記録する（#4622。決定記録 §17・#4435 の判断材料）。
+    /// `None`（既定）では `Instant::now()` もデバイス呼び出しも足さず、§12 の転送・待ちの回数は変わらない。
+    pub(in crate::compat) static FIT_ON_TIMING_LOG: std::cell::RefCell<Option<Vec<EpochTiming>>> =
+        const { std::cell::RefCell::new(None) };
+    /// 直近の `read_step_loss` の所要時間（`fit_on_epochs` が step の計時と組にして取り出す）。
+    static LAST_STEP_READ: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn timing_enabled() -> bool {
+    FIT_ON_TIMING_LOG.with(|l| l.borrow().is_some())
+}
+
+/// 学習 step の loss の読み出し（`fit_on_train_step`・`fit_on_train_step_nodes` の 3 経路が共有する）。
+/// 本番では `DeviceParamStore::read_train_step_loss` への委譲だけ。`cfg(test)` で計時ログが有効なときだけ
+/// 前後の時間を `LAST_STEP_READ` に残す（#4622）。
+fn read_step_loss(
+    store: &DeviceParamStore,
+    tape: &crate::Tape,
+    handle: &TrainStepLoss,
+) -> Result<f32, BackendError> {
+    #[cfg(test)]
+    if timing_enabled() {
+        let t0 = Instant::now();
+        let r = store.read_train_step_loss(&tape.0, handle);
+        LAST_STEP_READ.with(|c| c.set(Some(t0.elapsed())));
+        return r;
+    }
+    store.read_train_step_loss(&tape.0, handle)
+}
+
 #[cfg(test)]
 thread_local! {
     /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習 step ごとの loss を、`Some` のあいだ
@@ -693,6 +747,12 @@ impl Sequential {
 
         for epoch_local in 0..config.epochs {
             let epoch_start = (config.verbose != Verbosity::Silent).then(Instant::now);
+            #[cfg(test)]
+            let timing_on = timing_enabled();
+            #[cfg(test)]
+            let epoch_t0 = timing_on.then(Instant::now);
+            #[cfg(test)]
+            let mut step_timings: Vec<StepTiming> = Vec::new();
             // (1) epoch 開始 LR 同期（`run_fit` と同じ。`history.lr` は常に記録する）。
             for cb in callbacks.iter() {
                 if let Callback::LrSchedule(ls) = cb {
@@ -704,6 +764,8 @@ impl Sequential {
             let opt = resident_optimizer(&compiled.optimizer, epoch_lr)?;
 
             // (2) バッチループ。
+            #[cfg(test)]
+            let loop_t0 = timing_on.then(Instant::now);
             let mut weighted_sum = 0.0f64;
             let mut count = 0usize;
             for batch in loader.iter() {
@@ -713,6 +775,8 @@ impl Sequential {
                 #[cfg(test)]
                 record_train_batch(&x_batch);
                 let n_batch = x_batch.shape().first().copied().unwrap_or(0);
+                #[cfg(test)]
+                let step_t0 = timing_on.then(Instant::now);
                 let loss_scalar = self.fit_on_train_step::<T>(
                     &mut store,
                     &tape,
@@ -724,6 +788,17 @@ impl Sequential {
                     &y_batch,
                     hooks.run_chain,
                 )?;
+                #[cfg(test)]
+                if let Some(t0) = step_t0 {
+                    // 読み出しが記録されない経路は 0 で隠さず fail-closed にする（テスト専用）。
+                    let read = LAST_STEP_READ
+                        .with(|c| c.take())
+                        .expect("loss の読み出し時間が記録されていない（経路の取りこぼし）");
+                    step_timings.push(StepTiming {
+                        step: t0.elapsed(),
+                        read,
+                    });
+                }
                 #[cfg(test)]
                 TRAIN_STEP_GRAD_LOG.with(|l| {
                     if let Some(v) = l.borrow_mut().as_mut() {
@@ -754,6 +829,8 @@ impl Sequential {
                      （drop_last により全バッチが切り捨てられた可能性がある）"
                 )));
             }
+            #[cfg(test)]
+            let train_loop = loop_t0.map(|t| t.elapsed());
             history.loss.push((weighted_sum / count as f64) as f32);
 
             // (3) validation（`run_evaluate_with_metrics` と同じ分割・集計・エラー順）。
@@ -844,6 +921,18 @@ impl Sequential {
                         ))));
                     }
                 }
+            }
+            #[cfg(test)]
+            if let (Some(t0), Some(train_loop)) = (epoch_t0, train_loop) {
+                FIT_ON_TIMING_LOG.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        v.push(EpochTiming {
+                            train_loop,
+                            epoch_total: t0.elapsed(),
+                            steps: std::mem::take(&mut step_timings),
+                        });
+                    }
+                });
             }
             if stop {
                 history.stopped_epoch = Some(epoch_local);
@@ -1021,7 +1110,7 @@ impl Sequential {
             let handle = train_step_device_chain_nodes_with_optimizer(
                 store, &tape.0, &x_res, &y_res, &nodes, opt, chain_loss,
             )?;
-            return Ok(store.read_train_step_loss(&tape.0, &handle)?);
+            return Ok(read_step_loss(store, tape, &handle)?);
         }
         let steps = plan.chain_steps(leaves).ok_or_else(|| {
             AutodiffError::InvalidArgument(
@@ -1035,7 +1124,7 @@ impl Sequential {
         // [`FitOnChainRunner`] の契約どおり同じ事前検証を通すこと。
         // 書き込み前の `Unsupported` もそのまま返す（Tape 経路・CPU へ落とさない。§6・§9）。
         let handle = run_chain(store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss)?;
-        Ok(store.read_train_step_loss(&tape.0, &handle)?)
+        Ok(read_step_loss(store, tape, &handle)?)
     }
 
     /// ノード経路の入力 x の常駐化。先頭が Embedding のときは x（f32）を ids（i32）へ厳密に変換し
@@ -1091,7 +1180,7 @@ impl Sequential {
         let handle = train_step_device_chain_nodes_with_optimizer(
             store, &tape.0, &x_res, &y_res, &chain, opt, chain_loss,
         )?;
-        Ok(store.read_train_step_loss(&tape.0, &handle)?)
+        Ok(read_step_loss(store, tape, &handle)?)
     }
 
     /// ノード経路の検証 1 バッチ（`evaluate_device_chain_layers`）。戻りは `(loss, 予測クラス)`。
