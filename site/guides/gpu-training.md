@@ -91,6 +91,50 @@ ROCm は `Unsupported` です。
 `Linear` の直後には活性化を 1 つ置けますが、`LayerNorm`・`Embedding`・`MultiheadAttention` の直後には置けません。
 ホストの `fit` が受け付けない shape（例: 系列の `Embedding` の直後の `Linear`）は、`fit` と同じエラーになります。
 
+## 学習後の推論（GPU）
+
+`predict`・`evaluate` はホストの CPU で動きます。`fit_on` で GPU 学習したモデルを GPU で推論する公開の経路は、
+`Linear` と活性化だけで組んだ MLP に限り、次の 3 手順です。
+
+```rust
+use fandhe_ai::compat::{FitConfig, Loss, Optimizer, Sequential};
+use fandhe_ai::{Device, SgdConfig, Tensor};
+
+let mut model = Sequential::new()
+    .add_linear(8, 16, 1)?
+    .add_relu()
+    .add_linear(16, 3, 2)?;
+model.compile(Optimizer::Sgd(SgdConfig::new(1e-2)), Loss::Mse)?;
+let x = Tensor::new((0..256).map(|i| i as f32 / 256.0).collect::<Vec<_>>(), &[32, 8])?;
+let y = Tensor::new(vec![0.5f32; 96], &[32, 3])?;
+
+// GPU なら Device::Cuda(0) を渡す。
+let device = Device::Cpu;
+model.fit_on(device, &x, &y, FitConfig::new(3, 8))?;
+
+// fit_on は終了時にホスト側のモデルへ重みを書き戻すので、その重みを GPU の store へ載せる。
+let tape = fandhe_ai::tape_for(device)?;
+let store = model.init_device_param_store(&tape)?;
+let out = model.predict_resident(&store, &x)?; // 2 回目以降は常駐した重みを再利用する
+```
+
+- 出力は CPU の `predict` と REQ-2 の統一複合判定（[数値一致契約](/guides/numerical-parity/)）で一致します
+  （`crates/facade/tests/fit_on_predict_resident_cuda_4637.rs`。CUDA 実機の検証は `#[ignore]` で、
+  実行機材と結果は PR に記録します。GB10 は未実測です）。
+- `init_device_param_store` は重みのコピー（H2D）を伴います。重みを更新（再学習など）したら store を作り直してください。
+- 入力の H2D も窓の外へ出したい場合は、`Tape::upload_resident` で常駐化した入力を `predict_resident_input` に渡せます（上級者向け）。
+- `evaluate` の GPU 版はありません。損失が要るときは、出力の `Tensor` から呼び出し側で計算します。
+- 未対応の構成で暗黙の CPU フォールバックはしません。デバイスが使えないときの切替は、`fit_on` と同じく呼び出し側で `Err` を見て書きます。
+
+### CNN など、公開の GPU 推論経路がない構成
+
+`Conv2d`・`MaxPool2d`・`LayerNorm`・`Embedding`・`MultiheadAttention`・`TransformerEncoder`・`PReLU`・
+再パラメータ化した `Linear` を含むモデルは `init_device_param_store` が `Unsupported` を返します。
+`fit_on` では GPU で学習できても、**`predict`・`evaluate` はホストの CPU で動きます**。
+目安として、2026-11-30 のハンズオン検証（未再測の参考値）では、CNN の 10000 件の `predict` が約 4.4 秒でした。
+これは同じ CNN の CUDA 学習（12000 件・3 epoch）の 6.5 秒に近い長さです。
+GPU 推論の入口を足すには新しい公開 API が要るため、別途の所有者判断になります（#4637）。
+
 ## 未対応（`Unsupported` になるもの）
 
 次の構成は学習を始める前の静的な事前検査で拒否され、
@@ -143,6 +187,6 @@ CPU 版との比較は REQ-2 の統一複合判定（[数値一致契約](/guide
 ## 参考
 
 - 設計判断: [`docs/compat-gpu-fit-entry-decision.md`](https://github.com/Fandhe-AI/fandhe-ai/blob/main/docs/compat-gpu-fit-entry-decision.md)
-- [compat API](/api/compat/)
+- [compat API](/api/compat/)（`init_device_param_store`・`predict_resident`）
 - CPU の `fit` の例: [fit による MNIST 学習](/examples/mnist-fit/)
 - [バックエンド構成](/guides/backends/)

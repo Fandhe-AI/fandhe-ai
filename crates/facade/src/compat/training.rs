@@ -3520,6 +3520,8 @@ impl Sequential {
     /// 対応する。ただし Sigmoid・GELU は CPU・CUDA・Metal、Tanh は CPU・CUDA でだけ使える（Metal の Tanh と ROCm は層検査が拒否する。
     /// Metal の Tanh は所有者決定 #4602）
     /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
+    /// 学習後の推論は、`Linear`・活性化だけの MLP に限り `tape_for` → `init_device_param_store` →
+    /// `predict_resident` の公開経路がある（#4637。`site/guides/gpu-training.md`）。CNN などは CPU の `predict`。
     ///
     /// **段階 3（#4495。`Device::Cpu`・#4510 から `Device::Cuda`・#4521 から `Device::Metal`）**: `LayerNorm`・
     /// `Embedding`・`MultiheadAttention`（`batch_first = true`）を含むモデルも学習・検証できる（CUDA・Metal は
