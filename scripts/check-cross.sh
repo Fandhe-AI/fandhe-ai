@@ -49,7 +49,7 @@ case "${1:-}" in
     # ターゲットでも型検査する（ci.yml の build ジョブと同一コマンド）。
     # aarch64-unknown-linux-gnu は ureq → native-tls の vendored OpenSSL が C のクロス
     # ビルド（aarch64-linux-gnu-gcc）を要し、クロス gcc 非搭載の環境では build script が
-    # 失敗するため本サブコマンドの対象外（所有者判断待ち。同 doc §6 に記録）。
+    # 失敗するため本サブコマンドの対象外（2026-11-30 の所有者判断で現状維持・GB10 実機に委ねる。同 doc §6 に記録）。
     ensure_rust_target aarch64-apple-darwin
     cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin
     ;;

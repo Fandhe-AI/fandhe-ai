@@ -37,7 +37,7 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 | x86_64 Linux | build・clippy・test を実行 | 実行される |
 | x86_64-pc-windows-msvc | `cargo clippy -p fandhe-ai --lib --tests` | 型検査のみ |
 | aarch64-apple-darwin | `cargo build --workspace --lib` に加え `cargo check -p fandhe-ai --lib --tests`（#4620） | テストは型検査のみ（example は `test = true` の 2 本のみ型検査） |
-| aarch64-unknown-linux-gnu | なし（所有者判断待ち。#4620） | 実機（GB10）頼み |
+| aarch64-unknown-linux-gnu | なし（2026-11-30 所有者判断で現状維持。#4620） | 実機（GB10）頼み |
 
 `#[test]` で検出できるのはホスト上のずれだけで、クロスターゲットで効くのはコンパイル時の検査に限られる。
 
@@ -104,7 +104,7 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
   - `cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin`: **成功**。cold で約 26 秒（wall。初回測定では約 16 秒）。macOS の `native-tls` は Security.framework を使い、`cargo tree -p fandhe-ai --target aarch64-apple-darwin -i openssl-sys` に `openssl-sys` が現れない。
   - `cargo check -p fandhe-ai --lib --tests --locked --target aarch64-unknown-linux-gnu`: **失敗**。`openssl-sys`〈`ureq` → `native-tls` の vendored 機能〉の build script が `openssl-src` で OpenSSL を C からビルドし、`aarch64-linux-gnu-gcc` が見つからず停止する（`cargo check` でも build script は走るため回避できない）。
   - 採否: macOS は追加（`scripts/check-cross.sh facade-tests`〈`make check-cross-facade-tests`〉と、ci.yml の build ジョブへ同一コマンドの step を 1 つ。ジョブ ID・name は不変で ruleset の required contexts は変わらない。依存追加なし）。`--tests` の対象は lib の単体テスト・`tests/` の統合テスト・`test = true` の example のみ。
-  - aarch64 Linux は追加しない（所有者判断待ち）。通すには次のいずれかが要る。(1) build ジョブで `gcc-aarch64-linux-gnu`（必要なら `libc6-dev-arm64-cross`）を apt 導入する（ローカルと `make ci` にも要る）、(2) `OPENSSL_NO_VENDOR` 等で vendored を外しホストの OpenSSL へ差し替える（検査の忠実度が落ちるため非推奨）、(3) GB10 実機に委ねる現状維持。
+  - aarch64 Linux は追加しない。2026-11-30 の所有者判断で (3) 現状維持（GB10 実機に委ねる）とした。通すには次のいずれかが要る。(1) build ジョブで `gcc-aarch64-linux-gnu`（必要なら `libc6-dev-arm64-cross`）を apt 導入する（ローカルと `make ci` にも要る）、(2) `OPENSSL_NO_VENDOR` 等で vendored を外しホストの OpenSSL へ差し替える（検査の忠実度が落ちるため非推奨）、(3) GB10 実機に委ねる現状維持。
   - 所要時間の増分: PR #4626 の CI（run 46363040078）で、新 step は 38 秒、build ジョブ全体は 292 秒だった（直近の main の push の build ジョブは 165〜236 秒）。build ジョブの target キャッシュは保存が 1 回だけ（キーは toolchain 版数と `Cargo.lock`）のため、新 step の darwin 向け check 成果物は次のキー切替まで保存されず、それまで毎回コンパイルされる。
 - 退けた案: example のプローブを各ターゲットで実行する（CI に macOS・aarch64 Linux の runner がなく、実行時検証を CI に持ち込めない）。
 
@@ -141,7 +141,7 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 
 - #4429（承認）、#4430（facade 実装）、#4431（example・site）
 - `ModelRegistry` の対応判定の公開（条件が別。必要なら所有者判断で起票）
-- `check-cross.sh`／`ci.yml` への facade クロス型検査の追加: macOS は #4620 で対応済み。aarch64 Linux は所有者判断待ち（§6）
+- `check-cross.sh`／`ci.yml` への facade クロス型検査の追加: macOS は #4620 で対応済み。aarch64 Linux は所有者判断で現状維持（GB10 実機。§6）
 - `compat-api-scope.md` §5 の記録（承認後）
 - Windows 向け no-follow 実装（既存の別件）
 
