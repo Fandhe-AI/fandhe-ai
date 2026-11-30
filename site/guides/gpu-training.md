@@ -71,7 +71,7 @@ ROCm は `Unsupported` です。
 - `MaxPool2d` は `Conv2d` の並びの中にだけ置けます
 - `Flatten` は `start_dim = 1`・`end_dim = 3` を 1 回だけ、`Conv2d`・`MaxPool2d` の並びの直後に置き、直後に `Linear` が要ります
 - optimizer は `Sgd`（`momentum = 0`）に対応します。`Adam`・`AdamW` は CPU だけで、CUDA・Metal では `Unsupported` です
-- `LayerNorm`・`Embedding`・`MultiheadAttention` との混在は未対応です
+- この CNN の列（`Conv2d`・`MaxPool2d`）に `LayerNorm`・`Embedding`・`MultiheadAttention` を混ぜることは未対応です（これらの混在は次の段階 3 の列で扱います）
 
 ## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU・CUDA・Metal）
 
@@ -82,7 +82,7 @@ ROCm は `Unsupported` です。
 | `Embedding`（先頭だけ。x は ids の整数値の f32 で rank 1 `[B]` か rank 2 `[B, L]`）→ `Linear`・`LayerNorm` の列 | 対応（SGD・`Mse`。出力が rank 2 なら `CrossEntropy` も） |
 | 先頭が `LayerNorm`（x は rank 2 か rank 3）→ `Linear`・`LayerNorm` の列 | 対応（同上） |
 | `MultiheadAttention`（`batch_first = true`）だけの列（x・y は rank 3） | 対応（SGD・`Mse` のみ） |
-| `MultiheadAttention` と `Linear`・`LayerNorm`・`Embedding`・`Flatten` の混在（例: `Embedding → MultiheadAttention → Flatten → Linear`） | 対応（SGD・`Mse`。`Flatten` は `(1, 2)` を 1 回だけ） |
+| `MultiheadAttention` と `Linear`・`LayerNorm`・`Embedding`・`Flatten` の混在（例: `Embedding → MultiheadAttention → Flatten → Linear`） | 対応（SGD・`Mse`。`Flatten` は `(1, 2)` を 1 回だけ置け、`Flatten` を含むモデルは検証データなし。この列の `Linear` の活性化は `ReLU` だけ） |
 | `add_transformer_encoder`（層型 `TransformerEncoderLayer`。`Mean` を含まない構成。例: `TransformerEncoder → Flatten → Linear`） | 対応（CPU だけ。SGD の `momentum = 0`・`Mse`・検証データなし。`Flatten` の後ろには置けない。CUDA・Metal は `Unsupported`） |
 | `Mean`（系列平均。`add_mean(1, false)` だけ）を含むモデル（例: `Embedding → TransformerEncoder → Mean → Linear`） | 対応（CPU だけ。`MultiheadAttention`・`add_transformer_encoder` の後ろに 1 回だけ置け、`Flatten` とは同じモデルに置けません。SGD の `momentum = 0`・`Mse`・検証データなし。`dim = 1` 以外・`keepdim = true`・`MultiheadAttention` を含まないモデルの `Mean` は未対応） |
 | 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ（`Mean` を含むハンズオンの分類器の形も同じで、`CrossEntropy` での学習は未対応） | 未対応 |
@@ -99,7 +99,7 @@ ROCm は `Unsupported` です。
 - 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
   `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU・CUDA・Metal だけ**、上の構成に限って対応しています。
   ROCm では `Unsupported` です。Metal の `Tanh` は引き続き `Unsupported` です
-  `add_transformer_encoder` と `Mean` は CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
+  `add_transformer_encoder` と `Mean` は CPU だけ、上の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、
   p > 0 の Dropout 系
