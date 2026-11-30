@@ -1479,8 +1479,39 @@ fn d_fit_on_matches_the_same_device_tape_reference() {
     d_matches_tape_reference();
 }
 
+/// #4606 のノード経路（Linear 直後の Sigmoid・GELU）の MSE で、同一デバイスの Tape 参照との比較を REQ-2 統一複合判定へ
+/// 切り替えてよい（機材キー, case ラベル）。機材キーは `fit_on_parity_tests_4378::device_key` の書式。
+/// 登録は所有者承認の 1 構成だけ（RULE-mlp-4393 §6）。tolerance 定数・判定式・他の登録表は不変。
+///
+/// 実測（2026-11-30・Mac mini Apple M4・測ったツリー `7179cb2ab`〈main + #4610 + #4611〉・
+/// `--release --ignored --test-threads=1`）: `C-sigmoid-tape` の `final_params` 60 要素のうち 1 要素が bit 不一致、
+/// 最大絶対誤差 5.820766091346741e-11（REQ-2 内）。loss・step_loss・val_loss・val_logits・predict・予測クラスは
+/// bit 一致。3 回測って 3 回とも同じ。`C-gelu-tape` は bit 一致。
+///
+/// 所有者承認: 2026-11-30。記録 <https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361>、
+/// チャットでの選択の原文「C-sigmoid を登録 (推奨)」。
+///
+/// 登録しないもの: `C-gelu-tape` と、4378 の Dense 経路 `act_*` の MSE 2 構成（いずれも bit 一致）。
+/// CE（`A-*-tape`）は本表ではなく従来どおり `CE_REQ2_MEASURED_KEYS` で判定する。
+const REQ2_MEASURED_4606_NODE_MSE: &[(&str, &str)] = &[("metal:Apple M4", "C-sigmoid-tape")];
+
+/// 登録表 `table` に（機材キー, ラベル）が完全一致で載っているか（純関数。CPU の CI で固定する）。
+fn node_mse_req2_in(table: &[(&str, &str)], key: &str, label: &str) -> bool {
+    table.contains(&(key, label))
+}
+
+/// 実行中のデバイスと case ラベルが登録表に当たるか。CPU は常に bit 一致。
+fn node_mse_req2_allowed(device: Device, label: &str) -> bool {
+    device != Device::Cpu
+        && node_mse_req2_in(
+            REQ2_MEASURED_4606_NODE_MSE,
+            &super::fit_on_parity_tests_4378::device_key(device),
+            label,
+        )
+}
+
 /// #4606: Sigmoid・GELU の Linear 直後の活性化を含むノード経路（LayerNorm 先頭の MSE。Embedding 先頭の CE）を
-/// 同一デバイスの Tape 参照と比べる。MSE は常に bit 一致。CE は `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2。
+/// 同一デバイスの Tape 参照と比べる。MSE は bit 一致（`REQ2_MEASURED_4606_NODE_MSE` の 1 構成だけ REQ-2）。CE は `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2。
 /// Metal は `mod metal` が `dev()` を差し替えて同じ本体を呼ぶ。
 pub(super) fn act_node_mse_matches_tape_reference() {
     use RefLayer::*;
@@ -1505,7 +1536,7 @@ pub(super) fn act_node_mse_matches_tape_reference() {
             (&xv, &yv),
             &xp,
             FitConfig::new(3, 4),
-            false,
+            node_mse_req2_allowed(dev(), label),
             false,
         );
     }
@@ -1539,6 +1570,28 @@ pub(super) fn act_node_ce_matches_tape_reference() {
             true,
         );
     }
+}
+
+#[test]
+fn node_mse_req2_table_is_exactly_the_owner_approved_entry() {
+    assert_eq!(
+        REQ2_MEASURED_4606_NODE_MSE,
+        &[("metal:Apple M4", "C-sigmoid-tape")][..]
+    );
+    let t = REQ2_MEASURED_4606_NODE_MSE;
+    assert!(node_mse_req2_in(t, "metal:Apple M4", "C-sigmoid-tape"));
+    // 別の機材キー・別ラベル・部分一致は bit 一致側。
+    assert!(!node_mse_req2_in(t, "metal:Apple M4 Max", "C-sigmoid-tape"));
+    assert!(!node_mse_req2_in(t, "metal:Apple M4", "C-gelu-tape"));
+    assert!(!node_mse_req2_in(t, "metal:unknown", "C-sigmoid-tape"));
+    assert!(!node_mse_req2_in(
+        t,
+        "cuda:NVIDIA GB10:sm_121",
+        "C-sigmoid-tape"
+    ));
+    assert!(!node_mse_req2_in(t, "metal:Apple M4", "C-sigmoid"));
+    // CPU は表に当たらず bit 一致のまま。
+    assert!(!node_mse_req2_allowed(Device::Cpu, "C-sigmoid-tape"));
 }
 
 #[test]
