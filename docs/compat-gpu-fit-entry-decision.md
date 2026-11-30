@@ -1208,3 +1208,21 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **不変**: 数値（再利用バッファは書き込み前に全要素を上書きする既存契約）・tolerance・公開 API・失敗 step のバッファはキャッシュへ戻さず hold へ退避する契約・capture の適用条件。
 - **テスト**: `train_chain` の mock テスト `fractional_batch_alternation_neither_allocates_nor_releases_after_warmup`・`third_key_retires_until_a_sync_and_releases_after_it`・`retired_sets_are_bounded_without_sync`・`alt_slot_survives_repeated_key_changes`（drop 数を区間で数える）。CPU の bit 一致回帰（`fit_on`・`train_step_chain`）は無変更で pass。
 - **未実測**: CUDA 実機（GB10 を含む）での managed 配置の計測は未実施。受け入れ条件 (a) は mock で「チェーン区間の解放 0」を示した。実機の診断カウンタ（バッファ解放の計数）は別 issue 候補。
+
+### #4622 の実装結果（GPU fit の step ごとの loss 読み出し時間の記録テスト。規範ではない）
+
+#4435（loss を epoch 単位で読む方式を入れるか）の判断材料として、step ごとの `read_train_step_loss` が学習時間に占める割合を測る記録テストを足した。**値は未実測**（GB10・Mac mini の実測は main セッションが取る）。§12 の上限・式・tolerance・判定式・RULE・依存・公開 API・本番の挙動は変えない（計時は `cfg(test)` 限定。unsafe の増減 0）。
+
+- 方式: `fit_on_loop.rs` の `FIT_ON_TIMING_LOG`（`cfg(test)` のスレッドローカル。`None` なら `Instant` もデバイス呼び出しも足さない）。3 か所の読み出し（CNN・Linear・ノード経路）は private helper `read_step_loss` に集約した。分母は epoch の (2) バッチループの壁時計、分子は同じ窓の Σread。参考値として epoch 全体も出す。
+- 既存カウンタで足りない理由: Metal の診断カウンタは回数・バイト数だけで時間を持たない。CUDA の `FIT_ON_TRANSFER`（#4393・#4601）は呼び出し列の再現で、facade の `fit_on` からは届かない。
+- 構成: `mlp_relu_mse`・`cnn_ce`・`seq_mha_mha_mse`（MSE/CE・SGD 0.05・検証なし・callback なし）。E1 が GPU で拒否する TransformerEncoderLayer の代わりに MHA→MHA を使う。行数 256・バッチ 4（Bt=64）と 32（Bt=8）・3 epoch。構成ごとに warm-up 1 回の後、5 回計測して中央値を出す。
+- 解釈: read には GPU の実行待ちが入り、純粋な D2H だけではない。`issue = step - read`（upload・encode のホスト側時間）と組で読み、ratio は epoch 単位の読み出しで減らせる時間の上限とする。
+- 健全性（CI の CPU で固定）: step 数 = Bt、read ≤ step、Σstep ≤ train_loop ≤ epoch_total、計時の有無で loss と最終パラメータが bit 一致。合否の閾値は持たない。
+- 実行: GB10 `cargo test -p fandhe-ai --release --lib fit_on_d2h_timing_tests_4622::cuda -- --ignored --test-threads=1 --nocapture`、Mac mini は `...::metal ...`。出力は `FIT_ON_D2H_TIMING` 行。
+
+実測の記入欄（未実測。他の GPU ジョブがないことを確かめて測る）:
+
+| 機材キー | 構成 | batch | train_loop 中央値 (us) | read 中央値 (us) | ratio 中央値 | µs/step | HEAD・driver/OS |
+|---|---|---|---|---|---|---|---|
+| GB10 | mlp_relu_mse / cnn_ce / seq_mha_mha_mse | 4・32 | 未実測 | 未実測 | 未実測 | 未実測 | 未実測 |
+| Mac mini | 同上 | 4・32 | 未実測 | 未実測 | 未実測 | 未実測 | 未実測 |
