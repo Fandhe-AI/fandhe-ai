@@ -17,12 +17,25 @@ compat 公開面（`compat::array`／`compat::Sequential`）・optimizer 公開�
 fandhe-ai = "0.15.0"
 ```
 
-開発版を試す場合は Git 依存でも参照できます。
+開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
+
+```bash
+# --recurse-submodules は付けない（docs/spec は非公開 submodule のため不要）
+git clone https://github.com/Fandhe-AI/fandhe-ai.git
+```
 
 ```toml
 [dependencies]
-fandhe-ai = { git = "https://github.com/Fandhe-AI/fandhe-ai" }
+fandhe-ai = { path = "<clone 先>/crates/facade" }
 ```
+
+> **注意**: `fandhe-ai = { git = "https://github.com/Fandhe-AI/fandhe-ai" }` は使えません。
+> cargo は git 依存の submodule も再帰取得し、非公開の `docs/spec` を取得できない環境では
+> `failed to update submodule docs/spec` で依存解決に失敗します。
+>
+> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.15.0）のままです。cargo の出力が
+> `fandhe-ai v0.15.0` でも crates.io の 0.15.0 とは中身が異なり、main には `fit_on` など
+> 公開版にない API が含まれます。
 
 ## ビルド要件
 
