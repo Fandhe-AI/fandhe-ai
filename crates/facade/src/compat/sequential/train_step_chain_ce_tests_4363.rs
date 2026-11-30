@@ -67,13 +67,13 @@ pub(super) fn class_indices(seed: u64, batch: usize, classes: usize) -> Tensor<i
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Judge {
     Bits,
-    /// CUDA 実機テスト（`cfg(unix)` の `cuda_ce`）だけが使う。非 unix では未構築で dead_code になるため cfg で外す。
-    #[cfg(unix)]
+    /// CUDA 実機テスト（`cfg(all(unix, not(target_os = "macos")))` の `cuda_ce`）だけが使う。非 unix・macOS では未構築で dead_code になるため cfg で外す。
+    #[cfg(all(unix, not(target_os = "macos")))]
     Req2,
 }
 
-/// CUDA 側の集計（bit 不一致件数・総数・最大絶対差・最大相対差）。CUDA 実機テストと同じ `cfg(unix)`。
-#[cfg(unix)]
+/// CUDA 側の集計（bit 不一致件数・総数・最大絶対差・最大相対差）。CUDA 実機テストと同じ `cfg(all(unix, not(target_os = "macos")))`。
+#[cfg(all(unix, not(target_os = "macos")))]
 #[derive(Default)]
 struct Req2Tally {
     bit_mismatch: usize,
@@ -82,7 +82,7 @@ struct Req2Tally {
     max_rel: f64,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl Req2Tally {
     /// `actual`（チェーン）と `expected`（Tape）を REQ-2 統一複合判定で比べ、集計へ足す。
     fn judge(&mut self, actual: &[f32], expected: &[f32], what: &str) {
@@ -110,10 +110,10 @@ impl Req2Tally {
     }
 }
 
-/// `compare_ce_with_tape_path_on` の戻り値。集計を使うのは unix の CUDA 実機テストだけ。
-#[cfg(unix)]
+/// `compare_ce_with_tape_path_on` の戻り値。集計を使うのは CUDA 実機テストだけ。
+#[cfg(all(unix, not(target_os = "macos")))]
 type CeTally = Req2Tally;
-#[cfg(not(unix))]
+#[cfg(not(all(unix, not(target_os = "macos"))))]
 type CeTally = ();
 
 /// 同じ初期値の store を 2 つ作り、A はチェーン（CE）・B は Tape 参照で `steps` 回学習し、
@@ -130,7 +130,7 @@ fn compare_ce_with_tape_path_on(
     config: &SgdConfig,
     steps: usize,
 ) -> CeTally {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let mut tally = CeTally::default();
     let model = build_mlp(dims);
     let d_in = dims[0];
@@ -188,7 +188,7 @@ fn compare_ce_with_tape_path_on(
                     assert_bits_or_nan_class(&bits(a), &bits(b), &format!("{what} param {i}"));
                 }
             }
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             Judge::Req2 => {
                 tally.judge(&[loss_a], &[loss_b], &format!("{what} loss"));
                 for (i, (a, b)) in pa.iter().zip(&pb).enumerate() {
@@ -202,7 +202,7 @@ fn compare_ce_with_tape_path_on(
             }
         }
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     tally
 }
 
@@ -282,7 +282,8 @@ fn e5_returns_unsupported_and_keeps_store_usable() {
 /// bit 不一致の件数・最大差を出力する（決定記録 `docs/compat-gpu-fit-entry-decision.md` §10 へ記録する）。
 /// CUDA の CE カーネルは演算順を CPU 参照へ揃えるが、`expf`／`logf` とホスト libm の bit 一致は
 /// 実機でしか決まらないため、bit 一致を要件にはしない。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda_ce {
     use super::*;
 

@@ -648,7 +648,8 @@ pub(super) mod metal {
 
 /// CUDA 実機（GB10）。部品の `_into_tracked` 版が再利用バッファへ書く経路（2 step 目以降）が、
 /// 確保版と同じ bit を出す（Tape 経路と一致する）ことを確かめる（イシュー #3252）。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(super) mod cuda {
     use super::*;
     use std::sync::Mutex;

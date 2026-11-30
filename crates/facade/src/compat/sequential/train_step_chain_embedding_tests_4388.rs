@@ -496,7 +496,8 @@ fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
 /// チェーンの部品を共有しない。判定は既定で bit 一致。CE は対照（Embedding を含まない MLP）でも損失勾配が
 /// Tape 側と最終桁で異なる（#4364・#4505 の実測）ため、CE の構成だけ REQ-2 統一複合判定にする。
 /// bit 不一致の構成を推測で切り替えない（実測で bit 不一致が出た構成だけに限る）。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

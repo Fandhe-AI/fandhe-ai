@@ -569,7 +569,8 @@ fn public_entry_still_rejects_sigmoid_and_tanh() {
     }
 }
 
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

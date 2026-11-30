@@ -1238,7 +1238,8 @@ fn ce_req2_switch_is_limited_to_registered_device_keys() {
 /// CUDA 実機（#4510。親 #4487）。CPU の本体テストと同じ構成・同じ参照経路を `Device::Cuda(0)` で回す
 /// （同一デバイスの独立した Tape 参照との比較は bit 一致を既定とし、CPU `fit` との比較は REQ-2 統一複合判定。
 /// 外れた構成は黙って緩めず、実測を `docs/compat-gpu-fit-entry-decision.md` §17 へ記録する）。
-#[cfg(test)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(not(target_os = "macos"))]
 mod cuda {
     use super::*;
 
