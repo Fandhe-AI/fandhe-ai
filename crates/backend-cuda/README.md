@@ -17,12 +17,19 @@ crates.io にも公開されています（依存解決のため）。
 fandhe-ai = "0.15.0"
 ```
 
-開発版を試す場合は Git 依存でも参照できます。
+開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
+
+```bash
+git clone https://github.com/Fandhe-AI/fandhe-ai.git   # --recurse-submodules は付けない
+```
 
 ```toml
 [dependencies]
-fandhe-ai = { git = "https://github.com/Fandhe-AI/fandhe-ai" }
+fandhe-ai = { path = "<clone 先>/crates/facade" }
 ```
+
+git 依存は非公開 submodule（`docs/spec`）の取得で失敗するため使えません。
+詳細は [`fandhe-ai` の README](https://github.com/Fandhe-AI/fandhe-ai/blob/main/README.md#インストール) を参照してください。
 
 インストール・最小コード例は
 [`fandhe-ai` の README](https://github.com/Fandhe-AI/fandhe-ai/blob/main/README.md#最小コード例)
