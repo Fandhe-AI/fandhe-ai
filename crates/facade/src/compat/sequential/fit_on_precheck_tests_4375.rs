@@ -165,7 +165,8 @@ fn rejects_every_layer_outside_stage1() {
         let msg = plan_err(&m);
         assert!(msg.contains(kind), "{kind} が理由文に出ない: {msg}");
         assert!(msg.contains(CTX), "{msg}");
-        assert!(msg.contains("段階 1"), "{msg}");
+        assert!(msg.contains("gpu-training.md"), "{msg}");
+        assert!(!msg.contains("決定記録"), "{msg}");
     }
 }
 

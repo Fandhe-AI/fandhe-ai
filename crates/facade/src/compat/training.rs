@@ -83,8 +83,9 @@ use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 use super::sequential::Sequential;
 use super::sequential::fit_on_nodes;
 use super::sequential::fit_on_precheck::{
-    FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops,
+    DeviceFitCaps, FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops, device_fit_caps,
 };
+use super::sequential::fit_on_report::FitOnFindings;
 use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
 use fandhe_ai_tensor_core::{BackendError, Device};
 
@@ -630,6 +631,10 @@ mod fit_verbose_tests;
 mod fit_on_tests_4375;
 #[cfg(test)]
 mod fit_on_validation_split_tests_4420;
+
+// イシュー #4639: E1 の静的な未対応をまとめて報告する（複数箇所・対応表の案内）。
+#[cfg(test)]
+mod fit_on_report_tests_4639;
 
 // イシュー #4376: `fit_on` 系の学習ループ（epoch ループ・転送の計数・E2・学習率）のテスト。
 #[cfg(test)]
@@ -3557,6 +3562,8 @@ impl Sequential {
     ///   同じ述語）・AMP・param groups・`accumulate_steps > 1`・
     ///   `Callback::Ema`／`Callback::Swa`・空モデル・学習中に p > 0 の
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
+    ///   静的に分かる未対応は最初の 1 件で止めず、1 つの `Unsupported` に層の添字つきで**まとめて列挙**し、
+    ///   `site/guides/gpu-training.md` の「対応範囲」節を案内する（#4639）。
     ///   p = 0 の Dropout 系は恒等写像として通る。
     /// - `FitConfig::validation_split` は既存 `fit_with_callbacks` と同じ分割（シャッフル前に末尾を
     ///   検証側へ）で使える。不正値（非有限・負・`1` 以上・分割後に学習側／検証側が 0 件になる値）と、
@@ -3692,7 +3699,9 @@ impl Sequential {
 
     /// GPU 固有の静的事前検査（E1。決定記録 §4）。副作用なし（store 生成・転送・モデル／
     /// ロガーへの書き込みをしない）。順序は決定記録の列挙順: デバイス → 能力 → モデル →
-    /// 損失 → optimizer → 組合せ → eval 経路。
+    /// 損失 → optimizer → 組合せ → eval 経路。デバイスの解決と能力（`MemoryOps`）は利用者が先に
+    /// 直す問題が違うため単独で早期に返し、その後の静的な未対応は [`Self::fit_on_static_check`] が
+    /// まとめて 1 つの `Unsupported` にする（#4639）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fit_on_precheck(
         &self,
@@ -3704,26 +3713,82 @@ impl Sequential {
         shapes: FitOnInputShapes<'_>,
         has_metrics: bool,
     ) -> Result<FitOnLayerPlan, AutodiffError> {
-        let has_validation = shapes.validation_x.is_some();
         let ctx = format!("Sequential::{method}");
         let bk = AutodiffError::Backend;
-        let unsup = |msg: String| AutodiffError::Backend(BackendError::Unsupported(msg));
         // 1) デバイスの解決（不在・範囲外 ordinal は tape_for と同じ BackendError）。
         let ops = crate::resolve_ops(device).map_err(bk)?;
         // 2) デバイス能力（MemoryOps）。
         check_memory_ops(&*ops, device, &ctx).map_err(bk)?;
-        // 3) モデル（層の許可リスト）。
-        let plan = self.fit_on_layer_plan(&ctx).map_err(bk)?;
-        plan.check_device_activations(device, &ctx).map_err(bk)?;
-        // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
-        // デバイスの層フラグ（CPU・CUDA・Metal が開いた層だけ true。#4510・#4521）を常駐チェーンの静的検証より先に判定する。
-        plan.check_device_layers(device, &ctx).map_err(bk)?;
-        // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
-        // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
-        // dense の述語は使わない）。ノード経路は `validate_nodes` が済ませてある（`check_chain_static` が
-        // 何もしない）。
-        if matches!(plan.route, FitOnRoute::Dense) {
-            plan.check_chain_static(&ctx).map_err(bk)?;
+        // 3) 以降はデバイスの静的能力表だけで決まる検査（副作用なし）。
+        self.fit_on_static_check(
+            device_fit_caps(device),
+            method,
+            config,
+            compiled,
+            callbacks,
+            shapes,
+            has_metrics,
+        )
+        .map_err(bk)
+    }
+
+    /// [`Self::fit_on_precheck`] の静的な検査の本体（層・損失・optimizer・組合せ・eval 経路）。
+    /// 能力表を引数に取るため、Linux CI から CUDA・Metal・CPU の表で複数箇所の報告を検査できる
+    /// （`check_device_*_with_caps` と同じ方針）。最初の 1 件で打ち切らず、`Unsupported` を全部集めて
+    /// 1 つの報告文にする（イシュー #4639。拒否する構成の集合・エラーの型は変えない）。`Unsupported`
+    /// 以外のエラーは、先に `Unsupported` が集まっていなければ従来どおりそのまま返す。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fit_on_static_check(
+        &self,
+        caps: DeviceFitCaps,
+        method: &'static str,
+        config: &FitConfig,
+        compiled: &Compiled,
+        callbacks: &[Callback],
+        shapes: FitOnInputShapes<'_>,
+        has_metrics: bool,
+    ) -> Result<FitOnLayerPlan, BackendError> {
+        let has_validation = shapes.validation_x.is_some();
+        let ctx = format!("Sequential::{method}");
+        let mut fs = FitOnFindings::new();
+        // 3) モデル（層の許可リスト）。計画が作れなくても、分類済みの層だけで分かる拒否は集める。
+        let mut fail_has_mha = false;
+        let mut fail_non_dense = false;
+        let plan = match self.fit_on_layer_plan_collect(&ctx, Some(caps)) {
+            Ok(plan) => Some(plan),
+            Err(f) => {
+                if f.findings.is_empty()
+                    && let Some(hard) = f.hard
+                {
+                    return Err(hard);
+                }
+                for m in f.findings {
+                    fs.push(m);
+                }
+                if f.structure_unchecked {
+                    fs.mark_structure_unchecked();
+                }
+                fail_has_mha = f.has_mha_chain;
+                fail_non_dense = f.non_dense;
+                None
+            }
+        };
+        if let Some(plan) = &plan {
+            let mut cap_msgs = Vec::new();
+            plan.check_device_activations_collect(caps, &ctx, &mut cap_msgs);
+            // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
+            // デバイスの層フラグ（CPU・CUDA・Metal が開いた層だけ true。#4510・#4521）を常駐チェーンの静的検証より先に判定する。
+            plan.check_device_layers_collect(caps, &ctx, &mut cap_msgs);
+            for m in cap_msgs {
+                fs.push(m);
+            }
+            // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
+            // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
+            // dense の述語は使わない）。ノード経路は `validate_nodes` が済ませてある（`check_chain_static` が
+            // 何もしない）。
+            if matches!(plan.route, FitOnRoute::Dense) {
+                fs.absorb(plan.check_chain_static(&ctx))?;
+            }
         }
         // 4) 損失。
         match compiled.loss {
@@ -3735,10 +3800,10 @@ impl Sequential {
             | Loss::KlDiv
             | Loss::Huber
             | Loss::SmoothL1 => {
-                return Err(unsup(format!(
+                fs.push(format!(
                     "{ctx}: 損失 {:?} は GPU の学習ループでは未対応（Mse・CrossEntropy のみ）",
                     compiled.loss
-                )));
+                ));
             }
         }
         // 5) optimizer。
@@ -3747,29 +3812,41 @@ impl Sequential {
                 // ノード列のチェーンは #4490 で Adam・AdamW に対応した（CNN・LayerNorm・Embedding）。
                 // MultiheadAttention を含む計画だけは `mha_train` の更新段が SGD 専用のため、チェーンが
                 // store 生成後に拒否する構成を通さず、ここで store 生成前に拒否する。
-                if plan
-                    .nodes
-                    .as_ref()
-                    .is_some_and(|ns| fit_on_nodes::has_mha_chain_node(ns))
-                {
-                    return Err(unsup(format!(
+                let has_mha = match &plan {
+                    Some(p) => p
+                        .nodes
+                        .as_ref()
+                        .is_some_and(|ns| fit_on_nodes::has_mha_chain_node(ns)),
+                    None => fail_has_mha,
+                };
+                if has_mha {
+                    fs.push(format!(
                         "{ctx}: MultiheadAttention を含むモデルの GPU の学習ループは SGD（momentum = 0）\
-                         だけ対応（Adam・AdamW の MHA 更新段は未対応。#4490）"
-                    )));
+                         だけ対応（Adam・AdamW の MHA 更新段は未対応）"
+                    ));
                 }
                 // CNN・ノード経路の Adam はデバイスの専用フラグで判定する（CUDA・Metal は A2 の承認まで SGD だけ。#4510・#4521）。
-                plan.check_device_optimizer(device, true, &ctx)
-                    .map_err(bk)?;
+                match &plan {
+                    Some(p) => fs.absorb(p.check_device_optimizer_with_caps(caps, true, &ctx))?,
+                    None => {
+                        if fail_non_dense && !caps.node_chain_adam {
+                            fs.push(format!(
+                                "{ctx}: CNN・LayerNorm・Embedding・MultiheadAttention・TransformerEncoder を含むモデルの \
+                                 Adam・AdamW はこのデバイスの GPU の学習ループでは未対応（SGD〈momentum = 0〉だけ対応）"
+                            ));
+                        }
+                    }
+                }
             }
             // momentum != 0 は更新のたびに速度バッファが変わるが、常駐 store にはそれをホストの SGD へ
             // 書き戻す経路がない（`export_adam_state` は Adam 系だけ。決定記録 §4・§17 項目 7）。
             // 呼び出し間で状態を持ち越せないため書き戻しが入るまで拒否する。述語はチェーンの更新段と共有。
             OptimizerState::Sgd(sgd) => {
                 if chain_sgd_uses_velocity(sgd.config()) {
-                    return Err(unsup(format!(
+                    fs.push(format!(
                         "{ctx}: momentum != 0 の SGD は GPU の学習ループでは未対応（速度バッファを\
                          ホストの optimizer へ書き戻す経路がない。momentum = 0 の SGD・Adam・AdamW は対応）"
-                    )));
+                    ));
                 }
             }
             OptimizerState::RmsProp(_)
@@ -3780,48 +3857,57 @@ impl Sequential {
             | OptimizerState::Adamax(_)
             | OptimizerState::NAdam(_)
             | OptimizerState::RAdam(_) => {
-                return Err(unsup(format!(
+                fs.push(format!(
                     "{ctx}: optimizer {:?} は GPU の学習ループでは未対応（Sgd〈momentum = 0〉・Adam・AdamW のみ）",
                     compiled.optimizer
-                )));
+                ));
             }
         }
         // 5.5) ノード経路の入力 shape（学習 x・検証 x）。ホストも受け付けるがチェーンが受けない構成
         // だけを `Unsupported` にする（ホストが拒否する shape は従来どおりバッチごとの
         // `host_forward_shape_check` が同じ variant で返す。#4495 計画 §4.3）。
-        plan.check_nodes_input(shapes.train_x, compiled.loss, &ctx, "学習データ")
-            .map_err(bk)?;
-        if let Some(vx) = shapes.validation_x {
-            plan.check_nodes_input(vx, compiled.loss, &ctx, "検証データ")
-                .map_err(bk)?;
+        match &plan {
+            Some(plan) => {
+                plan.check_nodes_input(shapes.train_x, compiled.loss, &ctx, "学習データ", &mut fs);
+                if let Some(vx) = shapes.validation_x {
+                    plan.check_nodes_input(vx, compiled.loss, &ctx, "検証データ", &mut fs);
+                }
+            }
+            None => {
+                // 出力 rank が要る判定は計画があるときだけ。MHA 列の CE は rank によらず拒否なので先に出せる。
+                if compiled.loss == Loss::CrossEntropy && fail_has_mha {
+                    fs.push(format!(
+                        "{ctx}: CrossEntropy は MultiheadAttention・TransformerEncoder を含むモデルでは GPU の学習\
+                         ループでは未対応（トークン単位 CE の意味論が未定）"
+                    ));
+                }
+            }
         }
         // 6) 組合せ。
         if compiled.amp.is_some() {
-            return Err(unsup(format!(
+            fs.push(format!(
                 "{ctx}: AMP（compile_with_amp）は GPU の学習ループでは未対応"
-            )));
+            ));
         }
         if !compiled.param_groups.is_empty() {
-            return Err(unsup(format!(
-                "{ctx}: param groups は GPU の学習ループでは未対応"
-            )));
+            fs.push(format!("{ctx}: param groups は GPU の学習ループでは未対応"));
         }
         if config.accumulate_steps > 1 {
-            return Err(unsup(format!(
+            fs.push(format!(
                 "{ctx}: accumulate_steps > 1（勾配累積）は GPU の学習ループでは未対応"
-            )));
+            ));
         }
         for cb in callbacks {
             match cb {
                 Callback::Ema(_) => {
-                    return Err(unsup(format!(
+                    fs.push(format!(
                         "{ctx}: Callback::Ema は GPU の学習ループでは未対応"
-                    )));
+                    ));
                 }
                 Callback::Swa(_) => {
-                    return Err(unsup(format!(
+                    fs.push(format!(
                         "{ctx}: Callback::Swa は GPU の学習ループでは未対応"
-                    )));
+                    ));
                 }
                 // 重みのスナップショットを要する `ModelCheckpoint`・`restore_best_weights = true` の
                 // `EarlyStopping` は #4377 で対応した（常駐 store の現在の重みから取る。ホストの
@@ -3836,33 +3922,42 @@ impl Sequential {
         }
         // `validation_split` は拒否しない（#4420 で解除）。分割は呼び出し側の (1.9) がホスト側で
         // 済ませ、`has_validation` には分割後の検証データの有無が渡る。よって次の 7)・8) は
-        // 分割による検証データにも明示の validation と同じく適用される。
-        // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
-        if has_validation && !plan.eval_chain_is_buildable() {
-            return Err(unsup(format!(
-                "{ctx}: 検証データの評価経路は Linear と直後の ReLU・Sigmoid・Tanh・GELU だけに\
-                対応する（このモデルの構成では GPU で評価できない）"
-            )));
+        // 分割による検証データにも明示の validation と同じく適用される。計画がないと静的に決まらないため
+        // 計画があるときだけ判定する。
+        if let Some(plan) = &plan {
+            // 7) eval 経路（検証データ。決定記録 §17 項目 4）。
+            if has_validation && !plan.eval_chain_is_buildable() {
+                fs.push(format!(
+                    "{ctx}: 検証データの評価経路は Linear と直後の ReLU・Sigmoid・Tanh・GELU だけに\
+                    対応する（このモデルの構成では GPU で評価できない）"
+                ));
+            }
+            // 8) 分類 metrics のクラス幅（決定記録 §4・§6）。検証でデバイス行 argmax を使うのは、検証データと
+            // metrics がともにあるときだけ。予測クラスは f32 の添字で表すため C <= 2^24 でなければならず、
+            // 最終 Linear の幅（ホストの形状メタデータ）から静的に判定できる。ログ初期化・store 作成・最初の
+            // epoch の更新より前に拒否する（検証の argmax で初めて落ちると、更新後のエラーになる）。
+            if has_validation
+                && has_metrics
+                && let Some(c) = plan.final_out_features()
+                && c > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
+            {
+                fs.push(format!(
+                    "{ctx}: 分類 metrics はクラス数 C <= {}（予測クラスを f32 の添字で表すため）でなければ GPU の\
+                     学習ループでは未対応（最終層の幅 {}）",
+                    fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES,
+                    c
+                ));
+            }
         }
-        // 8) 分類 metrics のクラス幅（決定記録 §4・§6）。検証でデバイス行 argmax を使うのは、検証データと
-        // metrics がともにあるときだけ。予測クラスは f32 の添字で表すため C <= 2^24 でなければならず、
-        // 最終 Linear の幅（ホストの形状メタデータ）から静的に判定できる。ログ初期化・store 作成・最初の
-        // epoch の更新より前に拒否する（検証の argmax で初めて落ちると、更新後のエラーになる）。
-        if has_validation
-            && has_metrics
-            && let Some(c) = plan.final_out_features()
-            && c > fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES
-        {
-            return Err(unsup(format!(
-                "{ctx}: 分類 metrics はクラス数 C <= {}（予測クラスを f32 の添字で表すため）でなければ GPU の\
-                 学習ループでは未対応（最終層の幅 {}）",
-                fandhe_ai_tensor_core::ARGMAX_ROWS_MAX_CLASSES,
-                c
-            )));
+        let empty = fs.is_empty();
+        fs.finish(&ctx)?;
+        match plan {
+            Some(plan) if empty => Ok(plan),
+            _ => Err(BackendError::Unsupported(format!(
+                "{ctx}: 静的検査の結果が不整合（内部契約違反。fail-closed）"
+            ))),
         }
-        Ok(plan)
     }
-
     /// `method`（呼び出し元の公開メソッド名。[`Self::fit`]／
     /// [`Self::fit_with_callbacks`]／[`Self::fit_with_metrics`] の
     /// いずれか）を渡し、エラーメッセージが実際に呼ばれた公開メソッド

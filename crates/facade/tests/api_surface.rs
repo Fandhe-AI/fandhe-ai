@@ -46400,6 +46400,10 @@ const PARAMETRIZE_DOWNCAST_EXEMPT: &[(&str, &str)] = &[
         "常駐経路。入口 `contains_resident_unsupported_layer` が再パラメータ化済み Linear・Conv を型付きで拒否するため到達しない",
     ),
     (
+        "facade/src/compat/sequential/fit_on_precheck.rs::impl Sequential::fit_on_layer_plan_rest",
+        "`fit_on_layer_plan_collect` の分類（`classify`）が再パラメータ化済み Linear・Conv2d を型付きで拒否済みで、渡される `kept` には入らない（#4639 で分類と構造検査を分割しただけで判定の範囲は不変）",
+    ),
+    (
         "facade/src/compat/sequential.rs::impl Sequential::first_untracked_parametric_layer",
         "層種別の判定のみ（weight を読まない）",
     ),
