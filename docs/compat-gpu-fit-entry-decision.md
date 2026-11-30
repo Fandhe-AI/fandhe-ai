@@ -1135,3 +1135,24 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **変えていないもの**: P5 の公開入口・`contains_resident_unsupported_layer`・tolerance・判定式・baseline・公開 API。新規 `unsafe`・依存なし。既存テストは可視性を `pub(super)` に広げただけ。
 - **未検証**: CUDA・Metal の実機行は実行していない（Linux CI ホストには機材なし。コンパイルと clippy〈`aarch64-apple-darwin` を含む〉だけ確認）。GB10・Apple M4・RTX 3060 での実測は所有者の作業。
 - **既存テストとの食い違い（本 issue では変えない）**: `fit_on_cnn_tests_4494::metal::on_metal_ce` と `fit_on_seq_layers_tests_4495` の Metal の CE は、本記録に実測のない「Apple M4 で bit 不一致」を根拠に REQ-2 を使っている（#4521 の節は Mac 実測待ちと書く）。所有者の確認事項。
+
+#### #4523 の実機実測と登録（2026-11-29。main 0d1732afa）
+
+- **結果（pass/fail）**: GB10（`cuda:NVIDIA GB10:sm_121`）は `fit_on_parity_tests_4523::cuda` が 3 pass・2 fail（`same_device_tape_cnn`・`same_device_tape_seq`）、ほかに `fit_on_cuda_seq_tests_4510`（7）・`fit_on_cnn_tests_4494::cuda`（7）・`fit_on_parity_tests_4378::cuda`（4）は pass。Apple M4（`metal:Apple M4`）は `fit_on_parity_tests_4523::metal` が 4 pass・2 fail（同 2 件）、`fit_on_seq_layers_tests_4495::metal` が 5 pass・1 fail（検証つき Tape 比較。`val_loss 0.94240046 / 0.9424005`）、`fit_on_cnn_tests_4494::metal`（7）・`fit_on_parity_tests_4378::metal`（5）・`fit_on_mha_mix_tests_4536::metal`（3）は pass。MSE の全構成は bit 一致。
+- **失敗の内容**: CE の 2 構成（`cnn_ce_val_acc_shuffle=false`・`seq_a_emb_lin_ln_lin_ce_val_shuffle=false`）が同一デバイス Tape 参照と bit 不一致（`judge=bits verdict=FAIL`）。REQ-2 統一複合判定の外れは全量 0。
+- **登録した 4 組（`REQ2_MEASURED_4523`。追加後は計 8 組）と実測（bit 不一致 / 総数。最大絶対誤差はすべて 1.8e-7 以下）**:
+  - GB10 `cnn_ce_val_acc_shuffle=false`: step_loss 5/9・final_params 7/116・val_logits 9/45（loss・val_loss は一致）。
+  - GB10 `seq_a_emb_lin_ln_lin_ce_val_shuffle=false`: step_loss 3/9・loss 1/3・val_loss 2/3・final_params 16/153・val_logits 3/54。
+  - M4 `cnn_ce_val_acc_shuffle=false`: step_loss 4/9・loss 1/3・val_loss 2/3・final_params 6/116・val_logits 12/45。
+  - M4 `seq_a_emb_lin_ln_lin_ce_val_shuffle=false`: step_loss 3/9・loss 1/3・val_loss 1/3・final_params 18/153・val_logits 5/54。
+  - shuffle=true の同名構成は、最初の測定では同じテスト関数が shuffle=false の FAIL で先に止まり未実測だったため登録しなかった。登録後に測り直し（main 666303094・2026-11-29）、次の 4 組を追加登録した（すべて `judge=bits verdict=FAIL`・REQ-2 外れ 0）。
+  - 追加 GB10 `cnn_ce_val_acc_shuffle=true`: step_loss 3/9・loss 1/3・final_params 14/116・val_logits 20/45、最大絶対誤差 1.19e-7。
+  - 追加 GB10 `seq_a_emb_lin_ln_lin_ce_val_shuffle=true`: step_loss 1/9・val_loss 1/3・final_params 24/153・val_logits 28/54、最大絶対誤差 1.34e-7。
+  - 追加 M4 `cnn_ce_val_acc_shuffle=true`: step_loss 7/9・loss 3/3・val_loss 2/3・final_params 11/116・val_logits 20/45、最大絶対誤差 1.19e-7。
+  - 追加 M4 `seq_a_emb_lin_ln_lin_ce_val_shuffle=true`: step_loss 3/9・loss 1/3・val_loss 3/3・final_params 28/153・val_logits 29/54、最大絶対誤差 1.49e-7。
+- **承認**: 2026-11-29 に所有者がチャットで登録を承認した（原文「4 組を登録して直す (推奨)」）。shuffle=true の追加 4 組も同日にチャットで承認した（原文「4 組を追加登録 (推奨)」）。根拠は RULE `RULE-cnn-transformer-4523.txt` §6 と承認記録 #4361 issuecomment-7088709078 の決定 2（CE が Tape と bit 一致しない場合は同一デバイスの Tape 参照と REQ-2 統一複合判定）。tolerance 定数・判定式・MSE 構成の判定は変えていない。未実測機材（M4 Max・RTX 3060・unknown）は Bits のまま。登録内容は CPU の CI で回るテスト `req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits` が固定する。
+- **4495 の Metal 検証つき比較**: `a_with_validation_matches_tape_reference` は CE のため、CPU は bit 一致のまま、CPU 以外は bit 一致または REQ-2 統一複合判定に改めた（`compare_tape_retry` の `req2` と同じ。決定 2）。離散結果（バッチ列・件数）は完全一致のまま。
+- **CE の REQ-2 切り替えの対象機材（Codex P1 への対応）**: 4494・4495・4510 の CE を REQ-2 判定へ切り替えるのは実測済み機材 `cuda:NVIDIA GeForce RTX 3060:sm_86`・`cuda:NVIDIA GB10:sm_121`・`metal:Apple M4` に限る（表 `CE_REQ2_MEASURED_KEYS`・`device_key()` で引く）。未登録機材（M4 Max・unknown 等）は bit 一致のまま。純関数テスト `ce_req2_switch_is_limited_to_registered_device_keys` が CPU の CI で固定する。tolerance・判定式は不変。
+- **#4521 の Metal CE を REQ-2 にした根拠**: M4 の実測記録は `docs/backend-metal-resident-stage23-unsafe-audit.md` §24 にある（上の「既存テストとの食い違い」の指摘は、本節の実測と登録で解消した）。
+- **security-auditor の事後監査（#4596）**: unsafe の増減は 0。本番コード・依存・workflow の変更なし。判定は P0 0・P1 0・P2 2。tolerance 定数・判定式は不変。RULE は実機値を含まない事前登録。CPU fit との比較は短い学習だけ REQ-2、長い学習は観測だけ。P2 の内訳: Metal CE の実測記録の参照（§24 で解消）／CUDA の転送記録が未実装（RULE §5・§8。残件）。
+- **残件（#4523 へ持ち越した P2 の残り）**: `fit_on_mha_mix_tests_4536.rs` に validation の Tape 参照比較がまだ無い。CUDA の転送記録も未実装。

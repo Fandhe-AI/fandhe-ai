@@ -1120,9 +1120,17 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 ### 26.4 検証と未検証
 
 - RTX 3060 の参考実行で、CNN と系列の `fit_on` が同一デバイス Tape 参照と bit 一致または REQ-2 統一複合判定（CE を含む構成のみ。最大絶対差 4.77e-7）に収まった。表は `docs/compat-gpu-fit-entry-decision.md` §17 の #4510 の節。
-- 未確認: GB10 での実測（所有者の作業）、#4592。
+- GB10（`cuda:NVIDIA GB10:sm_121`、main 0d1732afa、2026-11-29）で `fit_on_cuda_seq_tests_4510`（7 件）・`fit_on_cnn_tests_4494::cuda`（7 件）・`fit_on_parity_tests_4378::cuda`（4 件）が pass した。これで CE の BitOrComposite の根拠が RTX 3060 だけという点は解消した（P2 解消）。`fit_on_parity_tests_4523::cuda` の CE 2 構成は bit 不一致・REQ-2 全量合格で、登録の経緯は `docs/compat-gpu-fit-entry-decision.md` の #4523 節。
+- 未確認: #4592。
 
 ### 26.5 security-auditor の監査
 
-本実装（facade の能力表・optimizer ガード・テストだけ。`unsafe` なし）は、実装エージェントが次の観点を自己確認した。独立した security-auditor の監査はこの実装セッションでは実施できていない（未実施。PR のレビューで実施する）。
+#4595（77a653c51）は security-auditor が事後に監査した（2026-11-29。判定は P0 0・P1 0・P2 3）。
+- `unsafe`（`git grep -hE 'unsafe (\{|fn|impl|extern)'`）は 77a653c51^→77a653c51 で backend-cuda/src 184→184・backend-metal/src 193→193・facade 32→32・autodiff 6→6（増減 0。docs の 206 とは数え方が違う）。依存・workflow・秘密情報の変更なし。
+- 開いた層は cnn_layers・layer_norm・embedding・multihead_attention。backend-cuda の core（`ops.rs:481`・`3791`・`3931`・`4087` ほか）が、起動前に形状・numel・i32 上限・K_g==0 を検査する。embedding カーネルは `emb_decode_id` の手動境界チェックを保つ（REQ-8）。TransformerEncoder・Mean・CNN/ノード経路の Adam は、E1 で store 生成前に拒否する（`fit_on_precheck.rs:529-578`、`training.rs:3747`）。
+- 本番経路に unwrap/expect/panic の追加なし。
+- P2 の内訳: (1) CE の根拠が RTX 3060 だけだった（上の GB10 実測で解消）。(2) 形状に依存する制約を E1 へ写さない既知の残リスク（fail-closed）。(3) 監査が事後であること。
+
+実装エージェントの自己確認（上の監査より前の記述）:
+本実装（facade の能力表・optimizer ガード・テストだけ。`unsafe` なし）の観点。
 - `unsafe` の増減なし・P5 入口が不変・暗黙のフォールバックなし・E1 が store 生成前に拒否・判定式と tolerance が不変・CUDA の TEL・Mean・Adam が黙って開かない（純関数テストと実機テストで固定）。
