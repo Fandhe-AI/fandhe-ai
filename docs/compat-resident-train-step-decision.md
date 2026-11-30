@@ -421,7 +421,7 @@ L1 の d_input は計算しない = #3245〉→ SGD）を encode-only で積み�
 - CI（GitHub ホステッド）: tensor-core の既定動作（4 部品とも `Unsupported`・`token` 非接触）、backend-cuda の
   `out` のデバイス／shape 不一致を driver より前に拒否する単体テスト、autodiff の記録型モック 5 件（`_into` 対応時に
   2 step 目以降の確保版部品呼び出し・`alloc_zeroed`・upload・download がすべて 0／`_into` 未対応時に従来経路で同じ結果で
-  `Unsupported` を表に出さない／鍵が変わったら作り直す／世代切れで確保し直す／失敗 step のバッファは再利用せず hold に残る）。
+  `Unsupported` を表に出さない／鍵が変わったら作り直す（#4457 以降は古い組を代替スロット・退避組へ回す。`compat-gpu-fit-entry-decision.md` の「#4457 の実装結果」）／世代切れで確保し直す／失敗 step のバッファは再利用せず hold に残る）。
   既存モック 12 件（L1 の d_input 無し・poison 境界・失敗トークンほか）は変更なしで通る
 - 実機 `#[ignore]`（GB10・5 run 各すべて pass。記録は `docs/perf/logs/train-step-chain-cuda-3252/`。RULE.txt を事前登録）:
   - B1（`train_step_chain_diag_tests_3252`）: 784-256-10・batch 64・momentum 0.9・ウォームアップ 3 step の後の窓で
