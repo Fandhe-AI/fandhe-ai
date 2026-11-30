@@ -255,6 +255,12 @@ thread_local! {
 // となり、既定ビルドの生成コードに何も残らない（呼び出し側に cfg を
 // 散らさないための設計）。
 //
+// kernel_launches の対象（#4621 で拡張）: `run_f32_kernel`・
+// `launch_tiled_f32_resident`・`launch_tiled_f32_resident_nt`（常駐 A 経路。
+// `gemm_device` が経由）の本体起動成功回数。`launch_tiled_f32`（bench 向け）・
+// bias_act 融合（`BIAS_ACT_FUSED_LAUNCH_COUNT` で別観測）・転置／staging・
+// WMMA/MMA は数えない。
+//
 // 観測できない範囲: cudarc 内部の `cuEventCreate`／`cuEventDestroy`・
 // `cuMemAllocAsync`／`cuMemFreeAsync`・`cuCtxGetCurrent` は本カウンタの
 // 対象外（`docs/perf/cuda-gemm-small-launch-cost.md` の理論数表と
@@ -274,6 +280,9 @@ pub(crate) struct GemmLaunchDiagCounters {
     /// プールからの出力バッファ確保回数。
     pub pool_allocs: u64,
     /// カーネル起動（`launch`）の成功回数。
+    /// `run_f32_kernel`・`launch_tiled_f32_resident`・`launch_tiled_f32_resident_nt` の
+    /// 本体起動成功回数（#4621 で常駐 A 経路へ拡張）。bias_act 融合・転置・staging・
+    /// WMMA/MMA・`launch_tiled_f32` は数えない。
     pub kernel_launches: u64,
     /// `memory::readback`（D2H）の成功回数。
     pub d2h_calls: u64,
@@ -6674,6 +6683,8 @@ impl CudaGemm {
             c_dev.push(&mut builder);
             builder.arg(&m_i).arg(&n_i).arg(&k_i).launch(cfg)?;
         }
+        // #4621: 常駐 A 経路（`gemm_device` 等）の本体起動も数える（成功後のみ）。
+        diag_count_kernel_launch();
         // 非同期投入契約（#1013）。完了保証は呼び出し元の次の同期点
         // （`download_f32`／`MemoryOps::download`／明示 `synchronize`）へ
         // 委ねる（設計文書 §3〜§4）。
@@ -6754,6 +6765,8 @@ impl CudaGemm {
                 .arg(&k_i)
                 .launch(cfg)?;
         }
+        // #4621: NT 版も同じ類型として本体起動を数える（成功後のみ）。
+        diag_count_kernel_launch();
         // 非同期投入契約（#1013）。完了保証は呼び出し元の次の同期点
         // （`download_f32`／`MemoryOps::download`／明示 `synchronize`）へ
         // 委ねる（設計文書 §3〜§4）。`b_std` は上記 SAFETY コメントの

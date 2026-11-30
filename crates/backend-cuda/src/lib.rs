@@ -1192,7 +1192,8 @@ pub mod diagnostics {
     /// h2d_bytes, pool_allocs, kernel_launches, d2h_calls, d2h_bytes,
     /// stream_syncs]` の順で返す。crate 外の実機ハーネスが「1 回の
     /// `run_tiled_f32` が踏む driver 境界の回数」を読むための入口で、
-    /// 内部型を公開面へ出さないため配列で返す。`internal-diagnostics`
+    /// 内部型を公開面へ出さないため配列で返す。`kernel_launches` は常駐 A 経路
+    /// （`launch_tiled_f32_resident`／`_nt`）の起動も含む（#4621）。`internal-diagnostics`
     /// 限定（既定ビルドの公開 API 面は変わらない）。
     pub fn gemm_launch_counters_snapshot() -> [u64; 8] {
         let c = crate::gemm::gemm_launch_diag_snapshot();
