@@ -8118,12 +8118,15 @@ fn model_registry_download_usage_doctest_is_present_and_compiled() {
 
 /// `src/compat/model_io.rs` の公開アイテム（`pub` 直後が `(` でないもの。`pub(crate)`／
 /// `pub(super)` は対象外）が承認範囲の `fn save_model`・`fn load_model`・`enum ModelIoError`
-/// の 3 件だけであることを走査する（`scan_unapproved_model_pub_items` と同型の独自許可リスト）。
+/// と、#4430（承認: `docs/compat-model-io-support-query-decision.md` §1）の
+/// `fn model_save_supported`・`fn model_load_supported` の 5 件だけであることを走査する（`scan_unapproved_model_pub_items` と同型の独自許可リスト）。
 fn scan_unapproved_model_io_pub_items(original: &str) -> Vec<String> {
-    const ALLOWED_PUB_ITEMS: [(&str, &str); 3] = [
+    const ALLOWED_PUB_ITEMS: [(&str, &str); 5] = [
         ("fn", "save_model"),
         ("fn", "load_model"),
         ("enum", "ModelIoError"),
+        ("fn", "model_save_supported"),
+        ("fn", "model_load_supported"),
     ];
     let cleaned: String = strip_comments_and_literals(original).into_iter().collect();
     let tokens = tokenize_including_punctuation(&cleaned);
@@ -8149,10 +8152,35 @@ fn model_io_module_exposes_only_approved_surface() {
         offenses.is_empty(),
         "src/compat/model_io.rs に承認範囲外の公開アイテムが見つかった: {offenses:?}"
     );
-    // 承認済みの 3 件が実在すること（走査の空振りで通過しない）。
+    // 承認済みの 5 件が実在すること（走査の空振りで通過しない）。
     assert!(content.contains("pub fn save_model("));
     assert!(content.contains("pub fn load_model("));
     assert!(content.contains("pub enum ModelIoError"));
+    assert!(content.contains("pub fn model_save_supported() -> bool"));
+    assert!(content.contains("pub fn model_load_supported() -> bool"));
+    // #4430: 判定関数は `#[must_use]` つきの非 const 関数で、doc に対応環境と契約を書く。
+    assert!(!content.contains("pub const fn model_save_supported"));
+    assert!(!content.contains("pub const fn model_load_supported"));
+    for name in ["model_save_supported", "model_load_supported"] {
+        let doc = doc_lines_above_fn(&content, &format!("pub fn {name}("));
+        assert!(
+            doc.iter().any(|l| l.contains("Unsupported")),
+            "{name} の doc に Unsupported の契約がない"
+        );
+        assert!(
+            doc.iter()
+                .any(|l| l.contains("unix") || l.contains("macOS")),
+            "{name} の doc に対応環境の記載がない"
+        );
+        let idx = content
+            .find(&format!("pub fn {name}("))
+            .expect("関数が実在するはず");
+        let head = &content[..idx];
+        assert!(
+            head.trim_end().ends_with("#[must_use]"),
+            "{name} の直前に #[must_use] がない"
+        );
+    }
 }
 
 /// [`scan_unapproved_model_io_pub_items`] の自己テスト（承認済みは違反 0、
@@ -8166,6 +8194,18 @@ fn scan_unapproved_model_io_pub_items_detects_offense() {
     assert_eq!(offenses.len(), 2, "offenses={offenses:?}");
     assert!(offenses[0].contains("rogue"));
     assert!(!scan_unapproved_model_io_pub_items("pub fn save_model_v2() {}").is_empty());
+    // #4430: 判定関数 2 件は承認済み。近い名前・別種別は違反（正のプローブ）。
+    assert!(
+        scan_unapproved_model_io_pub_items(
+            "pub fn model_save_supported() -> bool { true }\npub fn model_load_supported() -> bool { true }\n"
+        )
+        .is_empty()
+    );
+    assert!(!scan_unapproved_model_io_pub_items("pub fn model_save_supported_v2() {}").is_empty());
+    assert!(
+        !scan_unapproved_model_io_pub_items("pub const model_load_supported: bool = true;")
+            .is_empty()
+    );
 }
 
 /// `fandhe_ai::compat::{save_model, load_model, ModelIoError}` が facade から到達可能で、
@@ -8196,6 +8236,9 @@ fn model_io_items_are_reachable_via_facade() {
         let _: Result<Sequential, ModelIoError> =
             fandhe_ai::compat::load_model(std::path::PathBuf::new());
     }
+    // #4430: 判定関数のシグネチャ（引数なし・`bool`）。
+    let _: fn() -> bool = fandhe_ai::compat::model_save_supported;
+    let _: fn() -> bool = fandhe_ai::compat::model_load_supported;
     // `std::error::Error` を実装していること（`?` で `Box<dyn Error>` へ流せる）。
     fn _assert_error_trait<E: std::error::Error + Send + Sync + 'static>() {}
     _assert_error_trait::<ModelIoError>();
@@ -10137,6 +10180,9 @@ const LOWERCASE_PUB_USE_LEAF_ALLOWLIST: &[&str] = &[
     // `compat/mod.rs`（イシュー #2679。Functional API の保存・読込入口）。
     "save_functional_model",
     "load_functional_model",
+    // `compat/mod.rs`（イシュー #4430。保存・復元の対応環境の判定 2 関数）。
+    "model_save_supported",
+    "model_load_supported",
     // `nn/init.rs`（イシュー #2504。`torch.nn.init.*` 相当の初期化関数 9 個＋補助関数 2 個）。
     "uniform",
     "normal",
@@ -25497,12 +25543,17 @@ struct ModelIoFileScan {
     save_model_fns: usize,
     /// `fn load_model` 宣言数。
     load_model_fns: usize,
+    /// `fn model_save_supported` 宣言数（#4430）。
+    save_supported_fns: usize,
+    /// `fn model_load_supported` 宣言数（#4430）。
+    load_supported_fns: usize,
     /// `impl Sequential { .. }` 内の `fn save`／`fn load` 宣言数（代替案。承認外）。
     alt_impl_offenses: usize,
 }
 
 /// `crates/facade/src/` 内で承認済みの `pub use`（compat 公開面。`compat/mod.rs` の 1 文 1 行）。
-const MODEL_IO_APPROVED_PUB_USE: &str = "model_io::{ModelIoError,load_model,save_model}";
+const MODEL_IO_APPROVED_PUB_USE: &str =
+    "model_io::{ModelIoError,load_model,model_load_supported,model_save_supported,save_model}";
 /// `mod model_io;` と承認済み `pub use` を置く唯一のファイル（`src/` からの相対パス）。
 const MODEL_IO_MOD_FILE: &str = "compat/mod.rs";
 /// `save_model`／`load_model`／`ModelIoError` の唯一の定義ファイル（同上）。
@@ -25512,7 +25563,14 @@ const MODEL_IO_IMPL_FILE: &str = "compat/model_io.rs";
 /// `scan_train_step_reexports_and_declarations` と同型で、単一行・複数行・ネストした
 /// group・別名の `pub use` も葉の単位で検出する）。
 fn scan_model_io_file(content: &str) -> ModelIoFileScan {
-    const REEXPORT_LEAF_NAMES: [&str; 4] = ["model_io", "save_model", "load_model", "ModelIoError"];
+    const REEXPORT_LEAF_NAMES: [&str; 6] = [
+        "model_io",
+        "save_model",
+        "load_model",
+        "ModelIoError",
+        "model_save_supported",
+        "model_load_supported",
+    ];
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     let tokens = tokenize_including_punctuation(&cleaned);
     let mut scan = ModelIoFileScan::default();
@@ -25558,6 +25616,8 @@ fn scan_model_io_file(content: &str) -> ModelIoFileScan {
 
     scan.save_model_fns = count_fn_declarations_by_name(&tokens, "save_model");
     scan.load_model_fns = count_fn_declarations_by_name(&tokens, "load_model");
+    scan.save_supported_fns = count_fn_declarations_by_name(&tokens, "model_save_supported");
+    scan.load_supported_fns = count_fn_declarations_by_name(&tokens, "model_load_supported");
     scan.alt_impl_offenses = scan_sequential_alt_save_load_impls(content).len();
     scan
 }
@@ -25567,7 +25627,9 @@ fn scan_model_io_file(content: &str) -> ModelIoFileScan {
 ///
 /// - `mod model_io;` は `compat/mod.rs` にちょうど 1 件で、`pub` 等の修飾子なし
 /// - `model_io`／`save_model`／`load_model`／`ModelIoError` を葉に持つ `pub use` は
-///   `compat/mod.rs` の固定形 `pub use model_io::{ModelIoError, load_model, save_model};`
+///   `compat/mod.rs` の固定形
+///   `pub use model_io::{ModelIoError, load_model, model_load_supported, model_save_supported, save_model};`
+///   （#4430 で判定関数 2 名を追加）
 ///   ちょうど 1 文だけ（別名・分割・他ファイルからの再エクスポートは違反）
 /// - `ModelIoError` の型宣言は `compat/model_io.rs` の `enum` 1 件だけ
 /// - `fn save_model`／`fn load_model` は `compat/model_io.rs` に各 1 件だけ
@@ -25580,6 +25642,8 @@ fn model_io_contract_violations(files: &[(String, String)]) -> Vec<String> {
     let mut impl_enums = 0usize;
     let mut impl_save_fns = 0usize;
     let mut impl_load_fns = 0usize;
+    let mut impl_save_supported_fns = 0usize;
+    let mut impl_load_supported_fns = 0usize;
 
     for (rel, content) in files {
         let scan = scan_model_io_file(content);
@@ -25622,6 +25686,16 @@ fn model_io_contract_violations(files: &[(String, String)]) -> Vec<String> {
         for (name, count, slot) in [
             ("save_model", scan.save_model_fns, &mut impl_save_fns),
             ("load_model", scan.load_model_fns, &mut impl_load_fns),
+            (
+                "model_save_supported",
+                scan.save_supported_fns,
+                &mut impl_save_supported_fns,
+            ),
+            (
+                "model_load_supported",
+                scan.load_supported_fns,
+                &mut impl_load_supported_fns,
+            ),
         ] {
             if is_impl_file {
                 *slot += count;
@@ -25644,6 +25718,8 @@ fn model_io_contract_violations(files: &[(String, String)]) -> Vec<String> {
         ("enum ModelIoError", impl_enums),
         ("fn save_model", impl_save_fns),
         ("fn load_model", impl_load_fns),
+        ("fn model_save_supported", impl_save_supported_fns),
+        ("fn model_load_supported", impl_load_supported_fns),
     ] {
         if actual != 1 {
             violations.push(format!("{what} がちょうど 1 件ではない（{actual} 件）"));
@@ -25776,12 +25852,13 @@ fn facade_model_io_public_surface_detects_each_category() {
         vec![
             (
                 "compat/mod.rs".to_string(),
-                "mod model_io;\npub use model_io::{ModelIoError, load_model, save_model};\n"
+                "mod model_io;\npub use model_io::{ModelIoError, load_model, model_load_supported, model_save_supported, save_model};\n"
                     .to_string(),
             ),
             (
                 "compat/model_io.rs".to_string(),
-                "pub enum ModelIoError {}\npub fn save_model() {}\npub fn load_model() {}\n"
+                "pub enum ModelIoError {}\npub fn save_model() {}\npub fn load_model() {}\n\
+                 pub fn model_save_supported() -> bool { true }\npub fn model_load_supported() -> bool { true }\n"
                     .to_string(),
             ),
         ]
@@ -25796,7 +25873,7 @@ fn facade_model_io_public_surface_detects_each_category() {
     assert!(model_io_contract_violations(&baseline()).is_empty());
     assert!(
         with(|f| {
-            f[0].1 = "mod model_io;\npub use model_io::{\n    ModelIoError,\n    load_model,\n    save_model,\n};\n"
+            f[0].1 = "mod model_io;\npub use model_io::{\n    ModelIoError,\n    load_model,\n    model_load_supported,\n    model_save_supported,\n    save_model,\n};\n"
                 .to_string();
         })
         .is_empty()
@@ -25830,14 +25907,14 @@ fn facade_model_io_public_surface_detects_each_category() {
     // 違反: 別名・分割・他ファイルからの再エクスポート。
     assert!(
         !with(|f| {
-            f[0].1 = "mod model_io;\npub use model_io::ModelIoError as Foo;\npub use model_io::{load_model, save_model};\n"
+            f[0].1 = "mod model_io;\npub use model_io::ModelIoError as Foo;\npub use model_io::{load_model, model_load_supported, model_save_supported, save_model};\n"
                 .to_string();
         })
         .is_empty()
     );
     assert!(
         !with(|f| {
-            f[0].1 = "mod model_io;\npub use model_io::{ModelIoError, load_model};\npub use model_io::save_model;\n"
+            f[0].1 = "mod model_io;\npub use model_io::{ModelIoError, load_model, model_load_supported, model_save_supported};\npub use model_io::save_model;\n"
                 .to_string();
         })
         .is_empty()
@@ -25869,6 +25946,30 @@ fn facade_model_io_public_surface_detects_each_category() {
         !with(|f| f.push(("lib.rs".to_string(), "pub fn load_model() {}".to_string()))).is_empty()
     );
     assert!(!with(|f| f[1].1.push_str("pub fn save_model() {}\n")).is_empty());
+    // 違反（#4430）: 判定関数の他ファイルからの再エクスポート・他ファイルでの宣言・重複・欠落。
+    assert!(
+        !with(|f| f.push((
+            "lib.rs".to_string(),
+            "pub use crate::compat::model_load_supported;".to_string()
+        )))
+        .is_empty()
+    );
+    assert!(
+        !with(|f| f.push((
+            "lib.rs".to_string(),
+            "pub fn model_save_supported() -> bool { true }".to_string()
+        )))
+        .is_empty()
+    );
+    assert!(
+        !with(|f| f[1]
+            .1
+            .push_str("pub fn model_load_supported() -> bool { true }\n"))
+        .is_empty()
+    );
+    assert!(
+        !with(|f| f[1].1 = f[1].1.replace("pub fn model_save_supported", "fn renamed")).is_empty()
+    );
     // 違反: 代替案の inherent メソッド（承認外）。
     assert!(
         !with(|f| f[1]

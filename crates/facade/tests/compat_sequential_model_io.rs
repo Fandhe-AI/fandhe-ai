@@ -423,9 +423,10 @@ fn save_model_is_unsupported_on_non_unix() {
 }
 
 /// 非 unix では `load_model` も `Unsupported` で fail-closed する（`save_model` 側と対）。
-/// `fs_guard::open_leaf_checked` は `symlink_metadata` を先に呼ぶため、manifest が無いと
-/// `NotFound` になる。通常ファイルの `manifest.json` を先に置き、no-follow オープンの
-/// 拒否まで到達させる。Linux CI では型検査のみで、実行は Windows 実機検証（#2393）。
+/// #4430 以降は `load_model` がファイルシステムに触れる前に拒否するため、manifest の有無に
+/// 依らず `Unsupported` になる（ここでは manifest を置いた場合を固定。置かない場合は
+/// `compat_model_io_support.rs` が判定関数と突き合わせて検査する）。
+/// Linux CI では型検査のみで、実行は Windows 実機検証（#2393）。
 #[cfg(not(unix))]
 #[test]
 fn load_model_is_unsupported_on_non_unix() {

@@ -57,12 +57,8 @@
 //! let pred = model.predict(&x)?;
 //! assert_eq!(pred.shape(), &[4, 1]);
 //!
-//! // 保存・復元は Linux（x86_64／aarch64）と macOS 限定（load_model の対応範囲）。
-//! #[cfg(any(
-//!     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-//!     target_os = "macos"
-//! ))]
-//! {
+//! // 保存・復元は対応環境（`model_save_supported`／`model_load_supported`）に限る。
+//! if fandhe_ai::compat::model_save_supported() && fandhe_ai::compat::model_load_supported() {
 //!     use fandhe_ai::compat::{load_model, save_model};
 //!     let nanos = std::time::SystemTime::now()
 //!         .duration_since(std::time::UNIX_EPOCH)?
@@ -196,7 +192,9 @@ pub use fandhe_ai_autodiff::nn::MultiheadAttentionConfig;
 pub use functional::{FunctionalBuilder, FunctionalModel, Node};
 pub use metrics::{Metrics, MetricsResult};
 pub use model_io::functional_io::{load_functional_model, save_functional_model};
-pub use model_io::{ModelIoError, load_model, save_model};
+pub use model_io::{
+    ModelIoError, load_model, model_load_supported, model_save_supported, save_model,
+};
 pub use sequential::{Sequential, SequentialVars};
 pub use training::{
     AmpConfig, AmpDType, FitConfig, FitTarget, FitWeights, History, Loss, Optimizer, TrainStepFn,

@@ -50,9 +50,10 @@ use super::{
     CheckedState, Json, LoadedTensors, MANIFEST_FILE_NAME, MAX_ARRAY_LEN, MAX_LAYERS,
     MAX_MANIFEST_BYTES, ModelIoError, ParamFields, Params, ParsedLayers, Parser, as_arr, as_str,
     as_u64, as_usize, build_model, collect_checked_state, exact_fields,
-    is_valid_safetensors_file_name, manifest_error, map_leaf_error, parse_layers_and_keys, put_num,
-    put_opt, put_opt_pair, put_opt_triple, put_pair, put_triple, read_checked_tensors,
-    render_fields, render_key_shapes, render_params, save_platform_check, spec_kind,
+    is_valid_safetensors_file_name, load_platform_check, manifest_error, map_leaf_error,
+    parse_layers_and_keys, put_num, put_opt, put_opt_pair, put_opt_triple, put_pair, put_triple,
+    read_checked_tensors, render_fields, render_key_shapes, render_params, save_platform_check,
+    spec_kind,
 };
 use crate::compat::functional::{
     FunctionalBuilder, FunctionalModel, MergeKind, Node, NodeDef, PoolSpec, UnpoolSpec,
@@ -635,7 +636,10 @@ fn render_functional_manifest(
 ///
 /// 重みと BatchNorm の running stats は safetensors の値を bit のまま設定し、`training` と compile
 /// 状態も復元する。途中で失敗しても部分的に構築したモデルは返さない。
+/// 対応可否は `compat::model_load_supported` で事前に判定できる（`false` なら常に `Io(Unsupported)`）。
 pub fn load_functional_model(dir: impl AsRef<Path>) -> Result<FunctionalModel, ModelIoError> {
+    // 非対応環境ではファイルシステムに触れる前に拒否する（#4430。`model_load_supported` の契約）。
+    load_platform_check()?;
     load_functional_with_limits(dir.as_ref(), MAX_MANIFEST_BYTES, MAX_MODEL_FILE_BYTES)
 }
 
