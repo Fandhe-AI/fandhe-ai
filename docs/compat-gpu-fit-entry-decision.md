@@ -1211,7 +1211,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 
 ### #4622 の実装結果（GPU fit の step ごとの loss 読み出し時間の記録テスト。規範ではない）
 
-#4435（loss を epoch 単位で読む方式を入れるか）の判断材料として、step ごとの `read_train_step_loss` が学習時間に占める割合を測る記録テストを足した。**値は未実測**（GB10・Mac mini の実測は main セッションが取る）。§12 の上限・式・tolerance・判定式・RULE・依存・公開 API・本番の挙動は変えない（計時は `cfg(test)` 限定。unsafe の増減 0）。
+#4435（loss を epoch 単位で読む方式を入れるか）の判断材料として、step ごとの `read_train_step_loss` が学習時間に占める割合を測る記録テストを足した。値は下の「実測」に記す（GB10・Mac mini。main セッションが測った）。§12 の上限・式・tolerance・判定式・RULE・依存・公開 API・本番の挙動は変えない（計時は `cfg(test)` 限定。unsafe の増減 0）。
 
 - 方式: `fit_on_loop.rs` の `FIT_ON_TIMING_LOG`（`cfg(test)` のスレッドローカル。`None` なら `Instant` もデバイス呼び出しも足さない）。3 か所の読み出し（CNN・Linear・ノード経路）は private helper `read_step_loss` に集約した。分母は epoch の (2) バッチループの壁時計、分子は同じ窓の Σread。参考値として epoch 全体も出す。
 - 既存カウンタで足りない理由: Metal の診断カウンタは回数・バイト数だけで時間を持たない。CUDA の `FIT_ON_TRANSFER`（#4393・#4601）は呼び出し列の再現で、facade の `fit_on` からは届かない。
@@ -1220,9 +1220,32 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - 健全性（CI の CPU で固定）: step 数 = Bt、read ≤ step、Σstep ≤ train_loop ≤ epoch_total、計時の有無で loss と最終パラメータが bit 一致。合否の閾値は持たない。
 - 実行: GB10 `cargo test -p fandhe-ai --release --lib fit_on_d2h_timing_tests_4622::cuda -- --ignored --test-threads=1 --nocapture`、Mac mini は `...::metal ...`。出力は `FIT_ON_D2H_TIMING` 行。
 
-実測の記入欄（未実測。他の GPU ジョブがないことを確かめて測る）:
+実測（2026-11-30。HEAD は main 4dc1b5eef に #4625・#4627・#4628 を重ねた tree。前後で他の GPU ジョブがないことを確かめた）:
 
-| 機材キー | 構成 | batch | train_loop 中央値 (us) | read 中央値 (us) | ratio 中央値 | µs/step | HEAD・driver/OS |
+- GB10（`cuda:NVIDIA GB10:sm_121`）: driver 580.173.02・CUDA 13.0
+- Mac mini（`metal:Apple M4`）: macOS 27.0.1。1 回目は転送直後の Spotlight の索引作成（`mds_stores` が CPU 230〜330%）と重なったため捨て、索引作成が収まってから測り直した値を載せる（1 回目の ratio も 0.77〜0.95 で同じ傾向）
+
+値は 5 回の中央値。train_loop・read は 3 epoch 分の合計、µs/step は read ÷（Bt × E）。
+
+| 機材キー | 構成 | batch（Bt） | train_loop (us) | read (us) | issue (us) | ratio | read µs/step |
 |---|---|---|---|---|---|---|---|
-| GB10 | mlp_relu_mse / cnn_ce / seq_mha_mha_mse | 4・32 | 未実測 | 未実測 | 未実測 | 未実測 | 未実測 |
-| Mac mini | 同上 | 4・32 | 未実測 | 未実測 | 未実測 | 未実測 | 未実測 |
+| GB10 | mlp_relu_mse | 4（64） | 10351 | 1799 | 8311 | 0.1738 | 9.4 |
+| GB10 | mlp_relu_mse | 32（8） | 1641 | 442 | 1063 | 0.2691 | 18.4 |
+| GB10 | cnn_ce | 4（64） | 49825 | 13461 | 36169 | 0.2702 | 70.1 |
+| GB10 | cnn_ce | 32（8） | 33386 | 14382 | 18849 | 0.4306 | 599.3 |
+| GB10 | seq_mha_mha_mse | 4（64） | 281422 | 107837 | 173445 | 0.3832 | 561.7 |
+| GB10 | seq_mha_mha_mse | 32（8） | 231873 | 70115 | 161586 | 0.3024 | 2921.5 |
+| Mac mini | mlp_relu_mse | 4（64） | 58665 | 55422 | 3076 | 0.9467 | 288.7 |
+| Mac mini | mlp_relu_mse | 32（8） | 6091 | 5520 | 426 | 0.9153 | 230.0 |
+| Mac mini | cnn_ce | 4（64） | 83530 | 77802 | 5528 | 0.9318 | 405.2 |
+| Mac mini | cnn_ce | 32（8） | 30835 | 28588 | 2143 | 0.9273 | 1191.2 |
+| Mac mini | seq_mha_mha_mse | 4（64） | 150420 | 134069 | 16048 | 0.8912 | 698.3 |
+| Mac mini | seq_mha_mha_mse | 32（8） | 63954 | 50260 | 13545 | 0.7859 | 2094.2 |
+
+読み方（事実の整理。判断は #4435）:
+
+- read は「その step の GPU の実行待ち + 4 バイトの D2H」で、純粋な D2H はこのうちのごく一部である。
+- CUDA は issue（ホスト側の upload・起動）が 57〜83% を占め、read は 17〜43%。カーネルは起動と並行して進むので、read は step の末尾に残った GPU の仕事の待ちになる。
+- Metal は read が 79〜95% を占め、issue（encode）は 5〜21%。encode が短く、GPU の実行の大半を read の完了待ちで受けていると読める（内訳は測っていない）。
+- step ごとの同期をやめて次の step の issue と重ねられたとしても、減るのは重なる分だけで、上限はおおよそ min(issue, read) である（CUDA は read 側、Metal は issue 側）。ratio そのものは削減量ではない。
+- いずれも 256 行の小さな構成で、step あたりの固定費が大きく出る条件である。
