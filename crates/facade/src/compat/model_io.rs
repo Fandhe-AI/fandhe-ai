@@ -100,7 +100,9 @@ use self::compiled::{
     check_slot_shapes, parse_compiled, render_compiled, split_optimizer_tensors,
 };
 use super::sequential::{LayerSpec, ReparamSpec, Sequential, spectral_state_of};
-use crate::fs_guard::{LeafError, MAX_MODEL_FILE_BYTES, OpenedLeaf, open_leaf_checked};
+use crate::fs_guard::{
+    LEAF_OPEN_SUPPORTED, LeafError, MAX_MODEL_FILE_BYTES, OpenedLeaf, open_leaf_checked,
+};
 #[cfg(unix)]
 use crate::fs_write::{self, MAX_TMP_NAME_ATTEMPTS, name_entropy, remove_own_tmp};
 use crate::interop::safetensors::{load_safetensors_f32_from_bytes, save_safetensors_f32_to_bytes};
@@ -279,7 +281,8 @@ impl std::error::Error for ModelIoError {
 /// # プラットフォーム
 ///
 /// Windows（非 unix）では `ErrorKind::Unsupported` で fail-closed にし、`dir` へ副作用を
-/// 起こさない（理由と緩和条件は決定記録 §12.4）。
+/// 起こさない（理由と緩和条件は決定記録 §12.4）。対応可否は [`model_save_supported`] で
+/// 事前に判定できる。
 pub fn save_model(model: &Sequential, dir: impl AsRef<Path>) -> Result<(), ModelIoError> {
     // 非 unix では `dir` への副作用（`create_dir_all` 等）より前にここで拒否する（§12.4 item 5）。
     save_platform_check()?;
@@ -301,9 +304,14 @@ pub fn save_model(model: &Sequential, dir: impl AsRef<Path>) -> Result<(), Model
 /// （決定記録 `docs/autodiff-param-groups-decision.md` §18・§18.13）。
 ///
 /// 同じ `dir` への並行する [`save_model`] 中の読み込みは非サポート（決定記録 §12.3 手順 7）。
-/// 非 unix では `ErrorKind::Unsupported` で拒否し、対応範囲は Linux x86_64／aarch64・macOS
+/// 非対応環境では `ErrorKind::Unsupported` で拒否し（manifest の有無にかかわらずファイルシステムへ
+/// 触れる前に拒否する）、対応範囲は Linux x86_64／aarch64・macOS。対応可否は
+/// [`model_load_supported`] で事前に判定できる
 /// （旧世代ファイルの手動掃除・耐久性は [`save_model`] の doc を参照）。
 pub fn load_model(dir: impl AsRef<Path>) -> Result<Sequential, ModelIoError> {
+    // 非対応環境ではファイルシステムに触れる前に `Unsupported` で拒否する（#4430。
+    // `model_load_supported` が `false` のとき常に `Io(Unsupported)` という契約）。
+    load_platform_check()?;
     load_from_dir_with_limits(dir.as_ref(), MAX_MANIFEST_BYTES, MAX_MODEL_FILE_BYTES)
 }
 
@@ -322,9 +330,60 @@ fn save_platform_supported(is_unix: bool) -> io::Result<()> {
     }
 }
 
-/// [`save_platform_supported`] を実行環境の cfg で呼ぶ薄いラッパー。
+/// 保存側の対応可否（`unix`）。[`model_save_supported`] と [`save_platform_check`] の
+/// 定義元（#4430）。
+pub(crate) const SAVE_SUPPORTED: bool = cfg!(unix);
+
+// 読み込みが可能な環境では保存も可能であること（load できるのに save できない状態を作らない）。
+// 述語を書き直すものではなく、2 つの定義元の値の関係だけを検査する。
+const _: () = assert!(!LEAF_OPEN_SUPPORTED || SAVE_SUPPORTED);
+
+/// [`save_platform_supported`] を実行環境の対応可否で呼ぶ薄いラッパー。
 fn save_platform_check() -> Result<(), ModelIoError> {
-    save_platform_supported(cfg!(unix)).map_err(ModelIoError::Io)
+    save_platform_supported(SAVE_SUPPORTED).map_err(ModelIoError::Io)
+}
+
+/// 読み込みが可能なプラットフォームかを判定する純関数（引数化は
+/// [`save_platform_supported`] と同じ理由）。
+fn load_platform_supported(supported: bool) -> io::Result<()> {
+    if supported {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// [`load_platform_supported`] に葉オープンの対応可否（`LEAF_OPEN_SUPPORTED`）を渡す薄い
+/// ラッパー。`load_model`／`load_functional_model` が先頭で呼ぶ。
+fn load_platform_check() -> Result<(), ModelIoError> {
+    load_platform_supported(LEAF_OPEN_SUPPORTED).map_err(ModelIoError::Io)
+}
+
+/// [`save_model`]／`save_functional_model` が
+/// この環境で動作するかを返す（対応環境は unix）。
+///
+/// `false` のとき、これらの関数は常に [`ModelIoError::Io`]（`ErrorKind::Unsupported`）を
+/// 返し、`dir` には触れない。`true` は実装があることだけを意味し、保存の成功は保証しない
+/// （ディスク容量・権限などで失敗しうる）。値はコンパイル時に決まり、実行中に変わらず、
+/// 環境変数や設定からは変えられない。保存と復元の往復ができるかは
+/// `model_save_supported() && model_load_supported()` で判定する。
+/// `ModelRegistry` の保存・読み込みは対象外（条件が別）。
+#[must_use]
+pub fn model_save_supported() -> bool {
+    SAVE_SUPPORTED
+}
+
+/// [`load_model`]／`load_functional_model` が
+/// この環境で動作するかを返す（対応環境は Linux の x86_64／aarch64 と macOS）。
+///
+/// `false` のとき、これらの関数は常に [`ModelIoError::Io`]（`ErrorKind::Unsupported`）を
+/// 返し、何も読まない。`true` は実装があることだけを意味し、復元の成功は保証しない
+/// （ファイルの欠落・破損・不一致などで失敗しうる）。値はコンパイル時に決まり、実行中に
+/// 変わらず、環境変数や設定からは変えられない。往復の判定は [`model_save_supported`] の
+/// doc を参照。`ModelRegistry` の読み込みは対象外（条件が別）。
+#[must_use]
+pub fn model_load_supported() -> bool {
+    LEAF_OPEN_SUPPORTED
 }
 
 // ---------------------------------------------------------------------
@@ -4983,6 +5042,9 @@ mod tests {
         let err = save_platform_supported(false).expect_err("非 unix は拒否されるはず");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(save_platform_supported(true).is_ok());
+        let err = load_platform_supported(false).expect_err("非対応は拒否されるはず");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(load_platform_supported(true).is_ok());
     }
 
     /// 単体テスト用: BN の weight／bias／running stats を初期値で補って `build_model` を呼ぶ。

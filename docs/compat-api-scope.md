@@ -591,6 +591,8 @@ P1」）を受けた是正である。
 
 **適用記録（イシュー #4375・親 #4374。#4361 の公開形の実装）**: `Sequential::fit_on`・`Sequential::fit_on_with_callbacks` を `compat/training.rs` に承認形のまま追加した（`pub use` なし・新しいエラー型や variant なし・署名に `BackendOps`／`MemoryOps`／`DeviceBuffer`／`DeviceParamStore`／`ResidentTensor` を出さない）。範囲は公開入口と GPU 固有の静的事前検査（E1）まで。学習ループ本体は #4376 で、それまで E1 を通る構成も `Unsupported` を返す（CPU の `fit` へは委譲しない）。`tests/api_surface.rs` に名前・置き場所・inherent `pub fn` 集合・関数ポインタ型の署名プローブ・利用例 doctest の正ガードを追加した（`facade_fit_on_*`）。`facade_does_not_reexport_tape_or_backend_ops` と #4363・#4368 の内部入口ガードは不変。実装結果と拒否一覧は `docs/compat-gpu-fit-entry-decision.md` §17 の「#4375 の実装結果」。
 
+**適用記録（イシュー #4430・親 #4427。承認: `https://github.com/Fandhe-AI/fandhe-ai/issues/4429#issuecomment-7269372498`〈所有者承認 2026-11-30。#4429 に代筆で記録〉）**: `compat::model_save_supported`・`compat::model_load_supported` の 2 名を追加した（`#[must_use] pub fn … -> bool`・非 `const`。`false` のとき対応する保存・復元の関数は常に `Io(Unsupported)`）。追加のみで、`compat/mod.rs` の既存 `pub use model_io::{..}` に名前を足し、`pub use` 文は新設していない。依存・新規 `unsafe` なし。`tests/api_surface.rs` の正ガード（承認 5 件・固定形の `pub use`・定義の件数・署名プローブ・doc の契約）を更新した。判定の定義元は `fs_guard` の項目単位の cfg モジュールと `SAVE_SUPPORTED`。詳細は `docs/compat-model-io-support-query-decision.md` §12。
+
 ### 5.1 Phase 4 公開形一覧（承認依頼 #2677。#2678・#2679 担当の行と行 19・20 の損失 3 本・オプション型を取る 5 本と 5 型〈#2854 で公開済み〉・行 30 の gradcheck〈#2847 で公開済み〉は承認・公開済み。行 12〜15 の `Var` 委譲は #2850・#2851 で公開済み〈層化は ~~保留継続~~ → 2026-10-11 D-A により推奨形で実装へ進む。公開形は `compat-sequential-3d-fold-lrn-layers-decision.md`〈#3025〉を正とする〉）
 
 **本節は、承認依頼（#2677）として集約した公開形一覧である。** 親 #2625・ルート #2499 の Phase 4

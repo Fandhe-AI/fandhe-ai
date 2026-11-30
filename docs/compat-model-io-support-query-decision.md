@@ -3,7 +3,7 @@
 ## 1. 位置づけ・承認状態
 
 - 本書は `compat::save_model`／`load_model`（および functional 系）の対応判定を facade が公開する場合の形を決め、後続 #4429 の所有者承認の材料にする。
-- **承認状態: 未承認**（承認は #4429 で求める。本書は承認を得たとは書かない）。
+- **承認状態: 承認済み**（所有者がチャットで推奨案を承認し、#4429 に代筆で記録。<https://github.com/Fandhe-AI/fandhe-ai/issues/4429#issuecomment-7269372498>・2026-11-30）。
 - 境界: コード・テスト・CI・公開 API は変更しない。`docs/compat-api-scope.md` §5 は承認後に別途書く（先例: `docs/facade-handson-usability-decision.md`）。シンボルは名前で引用し行番号は書かない。基準 sha は `60c2d44cd`。
 - 出典: PR #4425 の Codex P2 指摘。`crates/facade/examples/mnist_mlp.rs` の `ROUND_TRIP_SUPPORTED` が `fs_guard::open_leaf_no_follow` の cfg 条件の写しで、一致を確かめる `probe_load_model_supported` は実行中ターゲットでしか動かない。facade だけが対応範囲を変えると、Linux x86_64 の CI ではずれを検出できない。
 
@@ -137,3 +137,11 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 - `check-cross.sh`／`ci.yml` への facade クロス型検査の追加
 - `compat-api-scope.md` §5 の記録（承認後）
 - Windows 向け no-follow 実装（既存の別件）
+
+## 12. 実装記録（イシュー #4430）
+
+- 実装: `fs_guard` の葉のオープンを項目単位の cfg モジュール `leaf_open`（対応側・非対応側）へ移し、`LEAF_OPEN_SUPPORTED` がその値を読む。`compat::model_io` に `SAVE_SUPPORTED = cfg!(unix)`・`const _: () = assert!(!LEAF_OPEN_SUPPORTED || SAVE_SUPPORTED)`・公開関数 `model_save_supported`／`model_load_supported`（`#[must_use]`・非 `const`）を置いた。`compat/mod.rs` の既存 `pub use model_io::{..}` へ 2 名を足しただけで、`pub use` 文は新設していない。
+- 判断（契約に実装を合わせた点）: 従来の `load_model` は `open_leaf_checked` が `symlink_metadata` を先に呼ぶため、非対応環境で manifest が無いと `NotFound`、リンクやディレクトリだと `InvalidInput` を返し、承認した契約（`false` なら常に `Io(Unsupported)`・何も読まない）を満たさなかった。そこで `load_model`／`load_functional_model` の先頭に `load_platform_check()` を置き、ファイルシステムに触れる前に `Unsupported` で拒否する。対応環境の挙動は変わらない。`ModelRegistry` の経路は変えていない。
+- テスト: `tests/compat_model_io_support.rs`（判定関数の値から期待値を導き、save／load・Functional 版の実挙動と突き合わせる。cfg を付けず全ターゲットで型検査される）、`fs_guard` の単体テスト 3 本を `LEAF_OPEN_SUPPORTED` で分岐する 1 本へ統合、`api_surface.rs` を 5 名形へ更新。
+- 検証: x86_64 Linux で fmt・clippy（`-D warnings`）・`cargo test -p fandhe-ai`・`make check-cross-windows-interop`・`cargo check -p fandhe-ai --tests --target aarch64-apple-darwin`（型検査のみ）。`aarch64-unknown-linux-gnu` の型検査はクロス C ビルドで失敗し、**未検証**。
+- 未実施（人の作業）: Mac mini（macOS）と GB10（aarch64 Linux）での `cargo check -p fandhe-ai --tests`・`cargo test -p fandhe-ai --test compat_model_io_support`・`fs_guard` の単体テストの実行。CI（`check-cross.sh`・`ci.yml`・ruleset）は変えていない。

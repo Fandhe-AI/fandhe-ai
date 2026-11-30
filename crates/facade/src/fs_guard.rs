@@ -7,7 +7,8 @@
 //! 独自の `O_NOFOLLOW` 定数を持たない）。`model.rs` の読み取り手順を本ヘルパーへ
 //! 寄せる整理は将来の課題（挙動を変えない純粋な移設として別途行う）。
 //!
-//! cfg の前提: Linux の x86_64／aarch64 と macOS だけが実オープンを行い、
+//! cfg の前提（定義元は非公開モジュール `leaf_open` の 1 組の cfg。`LEAF_OPEN_SUPPORTED` が
+//! その値を出す。#4430）: Linux の x86_64／aarch64 と macOS だけが実オープンを行い、
 //! それ以外（Windows・他の Linux アーキ等）は `ErrorKind::Unsupported` で
 //! fail-closed にする。Linux では `O_NOFOLLOW` の値がアーキ間で異なる。
 //! `libc` は #3124 で facade の `cfg(unix)` 直接依存として宣言済み（第 10 区分の
@@ -130,28 +131,55 @@ pub(crate) mod open_flags {
 /// Windows 実装（`file_index`／`volume_serial_number` によるハンドル
 /// 識別子照合を含む）の追加はスコープ外として別イシューで追跡する。
 pub(crate) fn open_leaf_no_follow(leaf: &Path) -> std::io::Result<File> {
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    {
+    leaf_open::open(leaf)
+}
+
+/// 葉ファイルの no-follow オープンが実装されているか（`load_model`／`load_functional_model` の
+/// 対応判定の定義元。#4430）。値は `leaf_open::SUPPORTED` を読むだけで、`cfg!` による
+/// 述語の写しは持たない。`compat::model_io::model_load_supported` と `load_platform_check` が
+/// この値を参照するため、判定と実際のオープン可否は同じ cfg 項目から導かれる。
+pub(crate) const LEAF_OPEN_SUPPORTED: bool = leaf_open::SUPPORTED;
+
+/// [`open_leaf_no_follow`] の実体と対応可否を、1 組の cfg 項目へ同居させる非公開モジュール。
+/// 対応環境は Linux の x86_64／aarch64 と macOS。`open_flags` の cfg（上）は `model.rs` も
+/// 参照するため別に残るが、対応側 `open` は `open_flags` を参照するので、本モジュールだけを
+/// 広げると該当ターゲットでコンパイルエラーになり、ずれは構造上検出される。
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+))]
+mod leaf_open {
+    use std::fs::File;
+    use std::path::Path;
+
+    pub(super) const SUPPORTED: bool = true;
+
+    pub(super) fn open(leaf: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(open_flags::O_NOFOLLOW | open_flags::O_NONBLOCK)
+            .custom_flags(super::open_flags::O_NOFOLLOW | super::open_flags::O_NONBLOCK)
             .open(leaf)
     }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    )))]
-    {
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+)))]
+mod leaf_open {
+    use std::fs::File;
+    use std::path::Path;
+
+    pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn open(leaf: &Path) -> std::io::Result<File> {
         let _ = leaf;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -161,6 +189,7 @@ pub(crate) fn open_leaf_no_follow(leaf: &Path) -> std::io::Result<File> {
         ))
     }
 }
+
 /// [`open_leaf_checked`]／[`OpenedLeaf::read_exact_len`] の失敗種別。
 /// 呼び出し元（`compat::model_io`）が型付きエラー（`Io`／`TooLarge`）へ写す。
 #[derive(Debug)]
@@ -293,78 +322,37 @@ mod tests {
         dir
     }
 
-    // 対応環境の述語は `open_leaf_no_follow`（本ファイル上部）の cfg と同一。
-    // 変更時は同期すること。対応側テストと `cfg(not)` 側テストが対になり、
-    // 実装の対応範囲がずれるとどちらかが該当プラットフォームで落ちる。
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
+    /// 葉オープンの対応可否（`LEAF_OPEN_SUPPORTED`）と実挙動の一致。対応環境では読めて
+    /// 上限超過は `TooLarge`、非対応環境（Windows 等）では上限超過ファイルでもサイズ判定より
+    /// 先に `Unsupported` で拒否する。cfg の写しを持たず定数で分岐するため、対応範囲が
+    /// ずれても同じテストが落ちる。非対応側は Windows クロス clippy と実機検証（#2393）で担保。
     #[test]
-    fn open_leaf_checked_reads_regular_file_exactly() {
-        let dir = temp_dir("ok");
-        let path = dir.join("a.bin");
-        std::fs::File::create(&path)
-            .and_then(|mut f| f.write_all(b"hello"))
-            .expect("書き込めるはず");
-        let opened = open_leaf_checked(&path, 16).expect("開けるはず");
-        assert_eq!(opened.len(), 5);
-        assert_eq!(opened.read_exact_len().expect("読めるはず"), b"hello");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    #[test]
-    fn open_leaf_checked_rejects_over_bound_without_reading() {
-        let dir = temp_dir("big");
-        let path = dir.join("a.bin");
-        std::fs::write(&path, vec![0u8; 17]).expect("書き込めるはず");
-        assert!(matches!(
-            open_leaf_checked(&path, 16),
-            Err(LeafError::TooLarge { limit: 16 })
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 非対応プラットフォーム（Windows 等）の fail-closed 契約の回帰検査。
-    /// 葉オープンは `ErrorKind::Unsupported` で拒否され、上限超過ファイルでも
-    /// サイズ判定（`TooLarge`）より先に拒否される。Linux／macOS の CI では
-    /// コンパイル対象外のため、Windows クロス clippy と実機検証（#2393）で担保する。
-    /// 述語の正は `open_leaf_no_follow`。
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    )))]
-    #[test]
-    fn open_leaf_checked_is_unsupported_on_non_supported_platform() {
-        let dir = temp_dir("unsupported");
-        // 先に実在させないと symlink_metadata が NotFound を返し open 拒否へ到達しない。
+    fn open_leaf_checked_matches_leaf_open_supported() {
+        let dir = temp_dir("support");
         let small = dir.join("small.bin");
         std::fs::File::create(&small)
             .and_then(|mut f| f.write_all(b"hello"))
             .expect("書き込めるはず");
         let big = dir.join("big.bin");
         std::fs::write(&big, vec![0u8; 17]).expect("書き込めるはず");
-        assert!(matches!(
-            open_leaf_checked(&small, 16),
-            Err(LeafError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
-        ));
-        assert!(matches!(
-            open_leaf_checked(&big, 16),
-            Err(LeafError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
-        ));
+        if LEAF_OPEN_SUPPORTED {
+            let opened = open_leaf_checked(&small, 16).expect("開けるはず");
+            assert_eq!(opened.len(), 5);
+            assert_eq!(opened.read_exact_len().expect("読めるはず"), b"hello");
+            assert!(matches!(
+                open_leaf_checked(&big, 16),
+                Err(LeafError::TooLarge { limit: 16 })
+            ));
+        } else {
+            assert!(matches!(
+                open_leaf_checked(&small, 16),
+                Err(LeafError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
+            ));
+            assert!(matches!(
+                open_leaf_checked(&big, 16),
+                Err(LeafError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
+            ));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
