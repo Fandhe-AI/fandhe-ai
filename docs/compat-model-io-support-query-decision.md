@@ -105,7 +105,7 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
   - `cargo check -p fandhe-ai --lib --tests --locked --target aarch64-unknown-linux-gnu`: **失敗**。`openssl-sys`〈`ureq` → `native-tls` の vendored 機能〉の build script が `openssl-src` で OpenSSL を C からビルドし、`aarch64-linux-gnu-gcc` が見つからず停止する（`cargo check` でも build script は走るため回避できない）。
   - 採否: macOS は追加（`scripts/check-cross.sh facade-tests`〈`make check-cross-facade-tests`〉と、ci.yml の build ジョブへ同一コマンドの step を 1 つ。ジョブ ID・name は不変で ruleset の required contexts は変わらない。依存追加なし）。`--tests` の対象は lib の単体テスト・`tests/` の統合テスト・`test = true` の example のみ。
   - aarch64 Linux は追加しない（所有者判断待ち）。通すには次のいずれかが要る。(1) build ジョブで `gcc-aarch64-linux-gnu`（必要なら `libc6-dev-arm64-cross`）を apt 導入する（ローカルと `make ci` にも要る）、(2) `OPENSSL_NO_VENDOR` 等で vendored を外しホストの OpenSSL へ差し替える（検査の忠実度が落ちるため非推奨）、(3) GB10 実機に委ねる現状維持。
-  - 所要時間の増分: ホステッドの step 所要時間は PR の build ジョブで計測する（本記録時点では未記録）。build ジョブの target キャッシュは保存が 1 回だけ（キーは toolchain 版数と `Cargo.lock`）のため、新 step の darwin 向け check 成果物は次のキー切替まで保存されず、それまで毎回コンパイルされる。
+  - 所要時間の増分: PR #4626 の CI（run 46363040078）で、新 step は 38 秒、build ジョブ全体は 292 秒だった（直近の main の push の build ジョブは 165〜236 秒）。build ジョブの target キャッシュは保存が 1 回だけ（キーは toolchain 版数と `Cargo.lock`）のため、新 step の darwin 向け check 成果物は次のキー切替まで保存されず、それまで毎回コンパイルされる。
 - 退けた案: example のプローブを各ターゲットで実行する（CI に macOS・aarch64 Linux の runner がなく、実行時検証を CI に持ち込めない）。
 
 ## 7. D5 移行
