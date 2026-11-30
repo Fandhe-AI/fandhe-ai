@@ -3523,7 +3523,7 @@ impl Sequential {
     ///
     /// **段階 3（#4495。`Device::Cpu`・#4510 から `Device::Cuda`・#4521 から `Device::Metal`）**: `LayerNorm`・
     /// `Embedding`・`MultiheadAttention`（`batch_first = true`）を含むモデルも学習・検証できる（CUDA・Metal は
-    /// SGD〈momentum = 0〉だけで、Adam・AdamW、`TransformerEncoder`、`Mean` は `Unsupported` のまま。
+    /// SGD〈momentum = 0〉だけで、Adam・AdamW、`TransformerEncoder`、`Mean` は `Unsupported` のまま。CPU の `TransformerEncoder`・`Mean` は下記のとおり所定の構成に対応する。
     /// Metal は Tanh が `Unsupported`（Sigmoid・GELU は #4606 で対応）、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
     /// 受理する構成は、Embedding は先頭にだけ置き（x は ids の f32 整数値で rank 1 か 2）、LayerNorm・Linear が
     /// 続く列（Linear の直後に活性化 1 つ。LayerNorm の直後には置けない）か、先頭が LayerNorm の列、
@@ -3534,7 +3534,7 @@ impl Sequential {
     /// MHA の後ろにだけ置け、Flatten を含むモデルは検証データ付きだと `Unsupported`。
     /// 次は `Unsupported`: 系列出力（rank 3）の `CrossEntropy`、MHA 列の `CrossEntropy`（出力が rank 2 でも。
     /// トークン単位 CE は #4537 の範囲外）、MHA 列の Adam・AdamW、CUDA・Metal の Adam・AdamW、
-    /// `TransformerEncoder`・`Mean`（CPU だけ）、ROCm。
+    /// CUDA・Metal の `TransformerEncoder`・`Mean`、ROCm（CPU の `TransformerEncoder`・`Mean` は所定の構成〈Mse・SGD・検証データなし〉に対応する）。
     /// 受理するのは SGD〈momentum = 0〉と `Mse`、MHA を含まない出力が rank 2 の構成の `CrossEntropy` だけ。
     ///
     /// `Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより
