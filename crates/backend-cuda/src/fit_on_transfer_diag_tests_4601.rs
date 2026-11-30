@@ -42,7 +42,9 @@
 //! - §12 の上限との比較（`within`）は出力するだけで、合否に使わない。新しい baseline にしない。超過は事実として
 //!   記録し、所有者へ戻す（上限・式・RULE は変えない）。
 //!
-//! 既定の設定でのみ回す。実行: `cargo test -p fandhe-ai-backend-cuda --release --lib fit_on_transfer_diag_tests_4601 -- --ignored --nocapture --test-threads=1`
+//! 既定の設定でのみ回す。ビルドモードは debug・`--release` のどちらでも回る（記録専用。RULE の行ではない）。
+//! 実行: `cargo test -p fandhe-ai-backend-cuda [--release] --lib fit_on_transfer_diag_tests_4601 -- --ignored --nocapture --test-threads=1`
+//! （GB10 での実行条件と結果は `docs/compat-gpu-fit-entry-decision.md` §17「#4601 の実装結果」）
 
 use std::time::{Duration, Instant};
 
