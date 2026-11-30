@@ -20297,6 +20297,26 @@ fn workspace_keeps_resident_train_chain_optimizer_entry_internal() {
             "{src}"
         );
     }
+    // #4449: グループの途中の glob・生識別子・crate:: 始まりもコメント・リテラル除去を経由して検出する。
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::{Sgd as ChainSgd, *};",
+        "pub use r#fandhe_ai_autodiff::optim::*;",
+        "pub use crate::fandhe_ai_autodiff::{optim::{Sgd, *}};",
+    ] {
+        assert!(
+            probe("facade/src/lib.rs", src)
+                .iter()
+                .any(|m| m.starts_with("pub-use:")),
+            "{src}"
+        );
+    }
+    assert!(
+        probe(
+            "facade/src/lib.rs",
+            "pub use fandhe_ai_autodiff::nn::{optim as nn_optim};"
+        )
+        .is_empty()
+    );
     // 非公開の `use` は再公開ではない。
     assert!(probe("facade/src/lib.rs", "use fandhe_ai_autodiff::optim::*;").is_empty());
     for name in FNS {
@@ -53463,6 +53483,42 @@ fn workspace_keeps_resident_train_chain_entry_internal() {
         "pub use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig};"
     ));
     assert!(!parent("use fandhe_ai_autodiff::optim::*;"));
+    // #4449: グループ内の位置を問わない glob・入れ子・生識別子・先頭パスの各形（検出する）。
+    for src in [
+        "pub use fandhe_ai_autodiff::optim::{Sgd as ChainSgd, *};",
+        "pub use fandhe_ai_autodiff::optim::{Sgd, {*}};",
+        "pub use fandhe_ai_autodiff::{optim::{Sgd, *}};",
+        "pub use fandhe_ai_autodiff::{Tape, {optim}};",
+        "pub use r#fandhe_ai_autodiff::optim::*;",
+        "pub use fandhe_ai_autodiff::r#optim::*;",
+        "pub use fandhe_ai_autodiff::{r#optim};",
+        "pub use ::fandhe_ai_autodiff::optim::*;",
+        "pub use self::fandhe_ai_autodiff::optim::*;",
+        "pub use crate::fandhe_ai_autodiff::optim::{Sgd, *};",
+        "pub use super::fandhe_ai_autodiff::*;",
+        "pub(crate) use fandhe_ai_autodiff::optim::{Sgd, *};",
+        "pub(crate) use r#fandhe_ai_autodiff;",
+        // 下限（従来走査が残る形）。別の枝・別名の衝突・解析不能は検出側に倒れる。
+        "pub use {fandhe_ai_autodiff::Tape, other::optim::*};",
+        "pub use foo as fandhe_ai_autodiff;",
+        "pub use $crate::fandhe_ai_autodiff::nn::{optim};",
+    ] {
+        assert!(parent(src), "{src}");
+    }
+    // #4449: `nn::optim` は別モジュール（誤検出の解消）・下位モジュールの glob・承認済みの対象外。
+    for src in [
+        "pub use fandhe_ai_autodiff::nn::{optim};",
+        "pub use fandhe_ai_autodiff::nn::{optim as nn_optim};",
+        "pub use fandhe_ai_autodiff::nn::{optim::{Adam, *}};",
+        "pub use fandhe_ai_autodiff::nn::r#optim::*;",
+        "pub use fandhe_ai_autodiff::optim::{Sgd, sub::*};",
+        "pub use fandhe_ai_autodiff::optim::{sub::{*}};",
+        "pub use fandhe_ai_autodiff::optim::{self};",
+        "pub use fandhe_ai_autodiff::optim::{self as o};",
+        "pub(crate) use fandhe_ai_autodiff::nn::{optim};",
+    ] {
+        assert!(!parent(src), "{src}");
+    }
     assert!(hits("fn f() { upload_class_targets(); }").is_empty());
     assert!(hits("use a::resident_train_chain::upload_class_targets;").is_empty());
 }
@@ -53506,17 +53562,30 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// # 検出対象の範囲（契約。網羅的な保証ではなく、次の構文に限る）
 /// 検出する（いずれも `pub`／`pub(...)` の `use` 文のトークン列上）:
 /// - `optim::*`・`optim::{*}`（`optim` 直下の glob）
+/// - グループ内の位置を問わない `optim` 直下の glob（`optim::{Sgd as ChainSgd, *}`）と、
+///   パス接頭辞のない入れ子（`optim::{Sgd, {*}}`・`{optim::{Sgd, *}}`・`{Tape, {optim}}`）（#4449）
 /// - `optim` モジュール名そのものの再公開（`...::optim;`・`...::optim as x;`・グループ内の
 ///   `{optim, ..}`）
 /// - crate ルートの glob（`fandhe_ai_autodiff::*`）
 /// - crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・`{fandhe_ai_autodiff, ..}`）
+/// - 上記は生識別子（`r#fandhe_ai_autodiff`・`r#optim`）と、`self::`・`crate::`・`super::`・`::` で
+///   始まる形でも同じく検出する（#4449。判定の前に生識別子を正規化する）
 ///
 /// 検出しない（対象外。検出機構は足さない。所有者承認 2026-11-23・#4363/PR #4440）:
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
 ///
-/// `nn::optim` は別モジュールのため対象外。facade は autodiff を直接参照する前提での検査である。
+/// #4449 で判定を直した形（承認済みの対象外ではない。`nn::optim` は別モジュールのため誤検出の解消）:
+/// - `nn::{optim}`・`nn::{optim as nn_optim}`・`nn::{optim::{Adam, *}}`・`nn::r#optim::*`
+/// - `optim` の下位モジュールの glob（`optim::{Sgd, sub::*}`・`optim::{sub::{*}}`）
+///
+/// # 判定の仕組み（#4449。後退させないための下限）
+/// 最終判定は「従来のトークン隣接走査（[`legacy_optim_parent_hits`]）OR use ツリーの葉の展開
+/// （[`collect_use_leaf_paths`]）」とする。従来走査のヒットを取り消せるのは、文がきれいに
+/// 解析でき、use ツリーの判定が偽で、かつ全ヒットが「直前のセグメントが `nn` の `optim`」の
+/// ときだけである。解析不能（マクロ断片等）・別名の衝突・別の枝の `optim` は従来どおり検出側に倒れる。
+/// facade は autodiff を直接参照する前提での検査である。
 fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
@@ -53529,56 +53598,179 @@ fn reexports_autodiff_optim_parent(tokens: &[String]) -> bool {
                 j += 1;
             }
             if tokens.get(j).is_some_and(|t| t == "use") {
-                let mut k = j + 1;
+                let k = j + 1;
                 let mut end = k;
                 while end < tokens.len() && tokens[end] != ";" {
                     end += 1;
                 }
-                let stmt = &tokens[k..end.min(tokens.len())];
-                if stmt.iter().any(|t| t == "fandhe_ai_autodiff") {
-                    for (n, t) in stmt.iter().enumerate() {
-                        // crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・
-                        // `pub use {fandhe_ai_autodiff, ..};`）。パスの続き（`::`）が無い場合だけ該当。
-                        if t == "fandhe_ai_autodiff"
-                            && matches!(
-                                stmt.get(n + 1).map(String::as_str),
-                                None | Some(";") | Some(",") | Some("}") | Some("as")
-                            )
-                        {
-                            return true;
-                        }
-                        let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
-                        let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
-                        let next = stmt.get(n + 1).map(String::as_str);
-                        if t == "optim"
-                            && !after_nn
-                            && (matches!(
-                                next,
-                                None | Some(";") | Some(",") | Some("}") | Some("as")
-                            ) || (next == Some(":")
-                                && stmt.get(n + 3).is_some_and(|x| x == "*"))
-                                || (next == Some(":")
-                                    && stmt.get(n + 3).is_some_and(|x| x == "{")
-                                    && stmt.get(n + 4).is_some_and(|x| x == "*")))
-                        {
-                            return true;
-                        }
-                        if t == "*"
-                            && prev_is_path_sep
-                            && n >= 3
-                            && stmt[n - 3] == "fandhe_ai_autodiff"
-                        {
-                            return true;
-                        }
-                    }
+                let stmt = normalize_raw_identifier_tokens(&tokens[k..end.min(tokens.len())]);
+                if stmt.iter().any(|t| t == "fandhe_ai_autodiff")
+                    && optim_parent_stmt_reexports(&stmt)
+                {
+                    return true;
                 }
-                k = end;
-                i = k;
+                i = end;
             }
         }
         i += 1;
     }
     false
+}
+
+/// [`legacy_optim_parent_hits`] のヒット種別。
+#[derive(PartialEq, Clone, Copy)]
+enum LegacyHit {
+    /// `fandhe_ai_autodiff` 自体の再公開・crate ルートの glob。
+    CrateOrGlob,
+    /// `optim` トークン（`optim` モジュール・直下の glob）。
+    Optim,
+}
+
+/// 従来のトークン隣接走査（#4363 の実装そのもの。ヒット位置を返す形に切り出しただけ）。
+/// [`reexports_autodiff_optim_parent`] の下限として残す。
+fn legacy_optim_parent_hits(stmt: &[String]) -> Vec<(usize, LegacyHit)> {
+    let mut hits = Vec::new();
+    for (n, t) in stmt.iter().enumerate() {
+        if t == "fandhe_ai_autodiff"
+            && matches!(
+                stmt.get(n + 1).map(String::as_str),
+                None | Some(";") | Some(",") | Some("}") | Some("as")
+            )
+        {
+            hits.push((n, LegacyHit::CrateOrGlob));
+        }
+        let prev_is_path_sep = n >= 2 && stmt[n - 1] == ":" && stmt[n - 2] == ":";
+        let after_nn = n >= 3 && prev_is_path_sep && stmt[n - 3] == "nn";
+        let next = stmt.get(n + 1).map(String::as_str);
+        if t == "optim"
+            && !after_nn
+            && (matches!(next, None | Some(";") | Some(",") | Some("}") | Some("as"))
+                || (next == Some(":") && stmt.get(n + 3).is_some_and(|x| x == "*"))
+                || (next == Some(":")
+                    && stmt.get(n + 3).is_some_and(|x| x == "{")
+                    && stmt.get(n + 4).is_some_and(|x| x == "*")))
+        {
+            hits.push((n, LegacyHit::Optim));
+        }
+        if t == "*" && prev_is_path_sep && n >= 3 && stmt[n - 3] == "fandhe_ai_autodiff" {
+            hits.push((n, LegacyHit::CrateOrGlob));
+        }
+    }
+    hits
+}
+
+/// use ツリーの葉のパス（セグメント名と文内のトークン index）。glob は末尾セグメント `*`。
+type UseLeafPath = Vec<(String, usize)>;
+
+/// `use` 文のトークン列（`use` の後・`;` の前）を葉のパスへ展開する（#4449）。
+/// `self` もセグメントとして残し（共有の `parse_use_tree_entries` のように親へ畳み込まない。
+/// 承認済みの対象外 `optim::{self}` を検出側へ変えないため）、`as` の別名は読み飛ばす。
+/// 識別子・`::`・`{`・`}`・`,`・`*`・`as` 以外のトークン（マクロ断片の `$` 等）や読み切れない
+/// 場合は `None`（解析不能）。
+fn collect_use_leaf_paths(stmt: &[String]) -> Option<Vec<UseLeafPath>> {
+    fn is_ident(t: &str) -> bool {
+        t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    fn parse(
+        stmt: &[String],
+        mut pos: usize,
+        prefix: &UseLeafPath,
+        out: &mut Vec<UseLeafPath>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        let mut path = prefix.clone();
+        loop {
+            let t = stmt.get(pos)?;
+            if t == "{" {
+                pos += 1;
+                loop {
+                    if stmt.get(pos)? == "}" {
+                        pos += 1;
+                        break;
+                    }
+                    pos = parse(stmt, pos, &path, out, depth + 1)?;
+                    match stmt.get(pos)?.as_str() {
+                        "," => pos += 1,
+                        "}" => {}
+                        _ => return None,
+                    }
+                }
+                return Some(pos);
+            }
+            if t == "*" {
+                path.push(("*".to_string(), pos));
+                out.push(path);
+                return Some(pos + 1);
+            }
+            if !is_ident(t) {
+                return None;
+            }
+            path.push((t.clone(), pos));
+            pos += 1;
+            if stmt.get(pos).is_some_and(|x| x == ":")
+                && stmt.get(pos + 1).is_some_and(|x| x == ":")
+            {
+                pos += 2;
+                continue;
+            }
+            if stmt.get(pos).is_some_and(|x| x == "as") {
+                if !stmt.get(pos + 1).is_some_and(|x| is_ident(x)) {
+                    return None;
+                }
+                pos += 2;
+            }
+            out.push(path);
+            return Some(pos);
+        }
+    }
+    let mut pos = 0;
+    if stmt.first().is_some_and(|x| x == ":") && stmt.get(1).is_some_and(|x| x == ":") {
+        pos = 2;
+    }
+    let mut out = Vec::new();
+    let end = parse(stmt, pos, &Vec::new(), &mut out, 0)?;
+    (end == stmt.len()).then_some(out)
+}
+
+/// 葉のパスが `fandhe_ai_autodiff` 以降 `[]`・`[*]`・`[optim]`・`[optim, *]` のいずれかか。
+fn leaf_path_reexports_optim_parent(path: &UseLeafPath) -> bool {
+    let Some(p) = path.iter().position(|(s, _)| s == "fandhe_ai_autodiff") else {
+        return false;
+    };
+    let rest: Vec<&str> = path[p + 1..].iter().map(|(s, _)| s.as_str()).collect();
+    matches!(rest.as_slice(), [] | ["*"] | ["optim"] | ["optim", "*"])
+}
+
+/// 1 文（正規化済み）が親モジュール経由の公開か。従来走査 OR use ツリー、取り消しは nn 配下のみ。
+fn optim_parent_stmt_reexports(stmt: &[String]) -> bool {
+    let hits = legacy_optim_parent_hits(stmt);
+    let leaves = collect_use_leaf_paths(stmt);
+    if leaves
+        .as_ref()
+        .is_some_and(|l| l.iter().any(leaf_path_reexports_optim_parent))
+    {
+        return true;
+    }
+    if hits.is_empty() {
+        return false;
+    }
+    let Some(leaves) = leaves else {
+        return true;
+    };
+    let after_nn = |idx: usize| {
+        leaves.iter().any(|path| {
+            path.iter()
+                .position(|(_, i)| *i == idx)
+                .is_some_and(|q| q >= 1 && path[q - 1].0 == "nn")
+        })
+    };
+    !hits
+        .iter()
+        .all(|(idx, kind)| *kind == LegacyHit::Optim && after_nn(*idx))
 }
 // =====================================================================
 // イシュー #4406（親 #4405。設計 #4400・承認 #4401）: `compat::Sequential::add_mean`

@@ -293,15 +293,17 @@ impl<'g, 't> BoundGraph<'g, 't> {
     /// グラフを実行する。`feeds` の検証順序は [`super::interp::run`] と同一
     /// （1. `MissingFeed` → 2. `UnknownFeed`）。initializer と同名の feed は
     /// initializer を上書きする（ONNX のデフォルト値セマンティクス。
-    /// `interp::run` doc 参照）。
+    /// `interp::run` doc 参照）。必須入力の判定は `interp::run` と共通の単一実装
+    /// [`Graph::required_inputs`] を使う（片側だけの変更で検証順序・判定が
+    /// ずれるのを防ぐ。イシュー #4447）。
     pub fn run(
         &self,
         feeds: HashMap<String, AutogradValue<'t>>,
     ) -> Result<HashMap<String, AutogradValue<'t>>, AutogradError> {
-        for input in &self.graph.inputs {
-            if !self.graph.initializers.contains_key(input) && !feeds.contains_key(input) {
+        for input in self.graph.required_inputs() {
+            if !feeds.contains_key(input) {
                 return Err(AutogradError::MissingFeed {
-                    input: input.clone(),
+                    input: input.to_string(),
                 });
             }
         }
@@ -343,20 +345,17 @@ impl<'g, 't> BoundGraph<'g, 't> {
     /// ショートカット）。入出力が単一でないグラフは
     /// [`AutogradError::NotSingleInputOutput`] で拒否する。
     pub fn forward(&self, input: &Var<'t>) -> Result<Var<'t>, AutogradError> {
-        let non_init_inputs: Vec<&String> = self
-            .graph
-            .inputs
-            .iter()
-            .filter(|n| !self.graph.initializers.contains_key(n.as_str()))
-            .collect();
-        if non_init_inputs.len() != 1 || self.graph.outputs.len() != 1 {
+        // 数え方は `run` の `MissingFeed` 検査と同じ `required_inputs`
+        // （宣言順・重複と空名は正規化しない）。
+        let required: Vec<&str> = self.graph.required_inputs().collect();
+        if required.len() != 1 || self.graph.outputs.len() != 1 {
             return Err(AutogradError::NotSingleInputOutput {
-                inputs: non_init_inputs.len(),
+                inputs: required.len(),
                 outputs: self.graph.outputs.len(),
             });
         }
         let mut feeds = HashMap::new();
-        feeds.insert(non_init_inputs[0].clone(), AutogradValue::Var(*input));
+        feeds.insert(required[0].to_string(), AutogradValue::Var(*input));
         let out_name = self.graph.outputs[0].clone();
         let mut out = self.run(feeds)?;
         match out.remove(&out_name) {

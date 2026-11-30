@@ -1191,6 +1191,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **不変**: tolerance・判定式・既存の登録表 3 つ（4495 には #4606 のノード経路 MSE 用に 1 件の表 `REQ2_MEASURED_4606_NODE_MSE` を新設した。下の Mac 実測を参照）・RULE 2 本・backend・autodiff・シェーダー・依存・公開 API。`unsafe` 純増 0。
 - **Mac 実測**: 測ったツリー `7179cb2ab`（main + #4610 + #4611）・Apple M4・`--release --ignored --test-threads=1` で実測した（2026-11-30）。bit 一致を外れたのは `fit_on_seq_layers_tests_4495::act_node_mse_matches_tape_reference` の `C-sigmoid-tape` だけで、`final_params` 60 要素のうち 1 要素が不一致、最大絶対誤差 5.820766091346741e-11（REQ-2 内）。loss・step_loss・val_loss・val_logits・predict・予測クラスは bit 一致。3 回測って 3 回とも同じ。`C-gelu-tape` と Dense 経路（4378 `act_*`）の MSE 2 構成は bit 一致、CE（`A-*-tape`・4378 の CE）は `CE_REQ2_MEASURED_KEYS` の範囲で REQ-2 合格、回帰（4494・4523・4536・4371・4372・4373 の Metal）は pass。RULE-mlp-4393 §6 に従って所有者へ戻し、2026-11-30 に所有者が `C-sigmoid-tape` の 1 構成だけを REQ-2 判定へ登録することを承認した（記録 https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361 、チャットでの選択の原文「C-sigmoid を登録 (推奨)」）。登録は `fit_on_seq_layers_tests_4495.rs` の `REQ2_MEASURED_4606_NODE_MSE`（`("metal:Apple M4", "C-sigmoid-tape")` の 1 件。CPU の CI で中身と引き当てを固定）。C-gelu と Dense の MSE は bit 一致のため登録しない。
 
+### #4449 の実装結果（公開面検査の optim グループ glob の見逃しと `nn::{optim}` の誤検出。規範ではない）
+
+- **直した 2 件**: `reexports_autodiff_optim_parent`（`crates/facade/tests/api_surface.rs`）が、グループ内の先頭以外にある glob（`optim::{Sgd as ChainSgd, *}`）と接頭辞のない入れ子（`optim::{Sgd, {*}}`）を見逃していた点、`nn::{optim}`・`nn::{optim as nn_optim}`・`nn::{optim::{Adam, *}}` を検出側へ倒していた点（#4368 の持ち越し P2）。
+- **下限の仕組み**: 判定は「従来のトークン隣接走査 OR use ツリーの葉の展開」とした。従来走査のヒットを取り消せるのは、文がきれいに解析でき、use ツリーの判定が偽で、全ヒットが `nn` 直後の `optim` のときだけ。解析不能・別名の衝突・別の枝の `optim` は従来どおり検出側に倒れる。判定の前に生識別子を正規化するため、`r#fandhe_ai_autodiff::optim::*` も検出する（#4444 の後退を起こさない）。
+- **変わる形**: `nn::r#optim::*` は検出から非検出へ変わる（`nn::{optim}` の修正と同種。`nn::optim` は別モジュール）。
+- **据え置き**: 所有者承認済みの対象外（グループ内の `self`・別名経由・マクロ展開・`#[path]`・`pub mod` 内部）は広げていない。共有の `parse_use_tree_entries` も変えていない（専用の展開器を新設）。
+- **テスト**: `workspace_keeps_resident_train_chain_entry_internal` と `..._optimizer_entry_internal` に正・負・下限の例を追加した。
+
 ### #4457 の実装結果（常駐チェーンの鍵変更時の解放。規範ではない）
 
 - **変更の動機**: 上の「鍵の変更による解放は従来どおりその場で行う（別 issue）」の別 issue。端数バッチ（例: 11 行・バッチ 4 → 4,4,3 の繰り返し）では epoch ごとに鍵 `(m, 層幅, 種別)` が変わり、古い組をその場で drop すると CUDA managed 配置では `UnifiedSlice::drop` のイベント完了待ちが encode 区間に入りうる。この記述は旧挙動を指す履歴であり、本節で置き換える。

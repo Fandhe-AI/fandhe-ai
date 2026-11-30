@@ -225,8 +225,8 @@ impl Graph {
     ///
     /// initializer と同名のグラフ入力（feed で上書き可能な任意入力。モデルの
     /// `ir_version` には依らない）は含めない。判定はここ 1 か所に置き、`interp::run` 系の
-    /// `MissingFeed` 検査と facade の `OnnxModel::input_names` の双方が
-    /// 利用する（片側だけの変更で「返された名前で feed を組んでも
+    /// `MissingFeed` 検査・`autograd::BoundGraph::run`／`forward`（#4447）と
+    /// facade の `OnnxModel::input_names` が利用する（片側だけの変更で「返された名前で feed を組んでも
     /// `MissingFeed`」となるドリフトを防ぐ。イシュー #4355・PR #4439）。
     pub fn required_inputs(&self) -> impl Iterator<Item = &str> + '_ {
         self.inputs
