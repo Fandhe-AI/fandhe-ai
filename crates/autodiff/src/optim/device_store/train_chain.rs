@@ -1359,6 +1359,10 @@ impl DeviceParamStore {
             && dense_io
                 .as_ref()
                 .is_some_and(|io| !io.seq && io.loss_shape.is_none());
+        // 同期が観測された退避組は、capture 経路で step が完結する場合（`take_train_chain_bufs_for` に
+        // 到達しない）でもここで解放する（#4457 の契約「同期後の次の step 入口で解放」。完了済みなので
+        // 待たない）。
+        self.release_synced_retired();
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -5271,6 +5275,37 @@ mod tests {
         store.wait_device(&tape).unwrap();
         let (_l, d) = step_rows(&tape, &mut store, 7);
         assert!(d > 0);
+        assert!(store.train_chain_retired.is_empty());
+    }
+
+    #[test]
+    fn captured_steady_state_releases_retired_sets_after_a_sync() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        for m in [4usize, 3, 5] {
+            step_rows(&tape, &mut store, m);
+        }
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同じ鍵（m=5）の定常状態で capture 再生に入る。同期前は退避組を保持する。
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        let sgd = count(&c.sgd);
+        let (loss, _d) = step_rows(&tape, &mut store, 5);
+        assert_eq!(count(&c.sgd), sgd, "capture 経路で完結している");
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同期後の capture step 入口で、take_train_chain_bufs_for を通らずに解放される。
+        store.read_train_step_loss(&tape, &loss).unwrap();
+        step_rows(&tape, &mut store, 5);
+        assert_eq!(count(&c.sgd), sgd, "capture 経路で完結している");
+        assert!(store.train_chain_retired.is_empty());
+        // wait_device でも同じ。
+        c.cap_mode.store(CAP_NONE, Ordering::SeqCst);
+        for m in [6usize, 7] {
+            step_rows(&tape, &mut store, m);
+        }
+        assert_eq!(store.train_chain_retired.len(), 2);
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        step_rows(&tape, &mut store, 7);
+        store.wait_device(&tape).unwrap();
+        step_rows(&tape, &mut store, 7);
         assert!(store.train_chain_retired.is_empty());
     }
 
