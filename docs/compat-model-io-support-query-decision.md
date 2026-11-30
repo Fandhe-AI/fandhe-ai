@@ -36,8 +36,8 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 |---|---|---|
 | x86_64 Linux | build・clippy・test を実行 | 実行される |
 | x86_64-pc-windows-msvc | `cargo clippy -p fandhe-ai --lib --tests` | 型検査のみ |
-| aarch64-apple-darwin | `cargo build --workspace --lib` | テスト・example は型検査されない |
-| aarch64-unknown-linux-gnu | なし | 実機（GB10）頼み |
+| aarch64-apple-darwin | `cargo build --workspace --lib` に加え `cargo check -p fandhe-ai --lib --tests`（#4620） | テストは型検査のみ（example は `test = true` の 2 本のみ型検査） |
+| aarch64-unknown-linux-gnu | なし（所有者判断待ち。#4620） | 実機（GB10）頼み |
 
 `#[test]` で検出できるのはホスト上のずれだけで、クロスターゲットで効くのはコンパイル時の検査に限られる。
 
@@ -95,10 +95,17 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 |---|---|---|---|---|
 | x86_64 Linux | ○ | ○ | 実行 | CI |
 | Windows | ○ | ○（clippy） | 型検査のみ | 実機（#2393 系） |
-| macOS | ○ | ○（`build --lib`） | 未検査 | Mac mini 実機 |
+| macOS | ○ | ○（`build --lib`） | 型検査のみ（#4620） | Mac mini 実機 |
 | aarch64 Linux | ○ | 未検査 | 未検査 | GB10 実機 |
 
 - 推奨・未決（#4430 で採否判断、CI と ruleset の変更は所有者判断）: `scripts/check-cross.sh` へ `cargo check -p fandhe-ai --lib --tests --target aarch64-apple-darwin` 相当と aarch64 Linux の型検査を足す。`ureq` の vendored OpenSSL のクロス C ビルドが通るかは未実測。
+- **実測と採否（イシュー #4620）**
+  - 証拠の区分: x86_64 Linux でのローカル実行（基準 `4dc1b5eef`・空の `CARGO_TARGET_DIR`・registry 温存）と、actions/runner-images の Ubuntu 24.04 イメージ一覧（Image Version 20261122.23.1。`gcc-aarch64-linux-gnu` と arm64 sysroot の記載なし）。aarch64 Linux をホステッドで実行してはいない。
+  - `cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin`: **成功**。cold で約 26 秒（wall。初回測定では約 16 秒）。macOS の `native-tls` は Security.framework を使い、`cargo tree -p fandhe-ai --target aarch64-apple-darwin -i openssl-sys` に `openssl-sys` が現れない。
+  - `cargo check -p fandhe-ai --lib --tests --locked --target aarch64-unknown-linux-gnu`: **失敗**。`openssl-sys`〈`ureq` → `native-tls` の vendored 機能〉の build script が `openssl-src` で OpenSSL を C からビルドし、`aarch64-linux-gnu-gcc` が見つからず停止する（`cargo check` でも build script は走るため回避できない）。
+  - 採否: macOS は追加（`scripts/check-cross.sh facade-tests`〈`make check-cross-facade-tests`〉と、ci.yml の build ジョブへ同一コマンドの step を 1 つ。ジョブ ID・name は不変で ruleset の required contexts は変わらない。依存追加なし）。`--tests` の対象は lib の単体テスト・`tests/` の統合テスト・`test = true` の example のみ。
+  - aarch64 Linux は追加しない（所有者判断待ち）。通すには次のいずれかが要る。(1) build ジョブで `gcc-aarch64-linux-gnu`（必要なら `libc6-dev-arm64-cross`）を apt 導入する（ローカルと `make ci` にも要る）、(2) `OPENSSL_NO_VENDOR` 等で vendored を外しホストの OpenSSL へ差し替える（検査の忠実度が落ちるため非推奨）、(3) GB10 実機に委ねる現状維持。
+  - 所要時間の増分: ホステッドの step 所要時間は PR の build ジョブで計測する（本記録時点では未記録）。build ジョブの target キャッシュは保存が 1 回だけ（キーは toolchain 版数と `Cargo.lock`）のため、新 step の darwin 向け check 成果物は次のキー切替まで保存されず、それまで毎回コンパイルされる。
 - 退けた案: example のプローブを各ターゲットで実行する（CI に macOS・aarch64 Linux の runner がなく、実行時検証を CI に持ち込めない）。
 
 ## 7. D5 移行
@@ -134,7 +141,7 @@ P_leaf は `unix` の真部分集合である。P_leaf の外の unix（FreeBSD�
 
 - #4429（承認）、#4430（facade 実装）、#4431（example・site）
 - `ModelRegistry` の対応判定の公開（条件が別。必要なら所有者判断で起票）
-- `check-cross.sh`／`ci.yml` への facade クロス型検査の追加
+- `check-cross.sh`／`ci.yml` への facade クロス型検査の追加: macOS は #4620 で対応済み。aarch64 Linux は所有者判断待ち（§6）
 - `compat-api-scope.md` §5 の記録（承認後）
 - Windows 向け no-follow 実装（既存の別件）
 
