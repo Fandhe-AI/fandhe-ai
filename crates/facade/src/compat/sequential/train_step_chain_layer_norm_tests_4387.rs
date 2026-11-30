@@ -441,7 +441,8 @@ fn p5_entry_still_rejects_layer_norm_but_fit_on_plan_accepts_it_on_cpu() {
 /// 対照 MLP の判定を確かめ、LN を含む構成は bit 一致で固定する。bit 不一致が実測で出た構成だけ
 /// `Cmp::BitOrComposite`（定数は不変）へ切り替え、実測値を決定記録 §10 に書く。
 /// ローカル GPU での実行は参考実行で、「実機検証済み」とは扱わない（正式な記録は #4509）。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

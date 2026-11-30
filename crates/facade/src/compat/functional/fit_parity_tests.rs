@@ -333,6 +333,8 @@ fn device_matches_cpu(device: crate::Device) {
 
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10）依存。docs/perf/logs/functional-fit-2667/README.md"]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(not(target_os = "macos"))]
 fn cuda_parameter_gradients_match_cpu_reference() {
     device_matches_cpu(crate::Device::Cuda(0));
 }

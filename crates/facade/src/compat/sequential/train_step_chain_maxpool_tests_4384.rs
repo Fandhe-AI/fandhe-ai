@@ -657,7 +657,8 @@ fn gpu_pool_parts_run(ops: &dyn fandhe_ai_tensor_core::BackendOps) {
     assert_eq!(dx.shape(), &[1, 1, 4, 4]);
 }
 
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

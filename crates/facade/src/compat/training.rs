@@ -656,7 +656,8 @@ mod fit_on_mha_mix_tests_4536;
 mod fit_on_cnn_tests_4494;
 
 // イシュー #4510: Embedding・LayerNorm・MHA の E1 を CUDA で解除した `fit_on` の実機結合テスト（`#[ignore]`）。
-#[cfg(test)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(test, not(target_os = "macos")))]
 mod fit_on_cuda_seq_tests_4510;
 
 // イシュー #4498: TransformerEncoderLayer（Mean を含まない構成）の E1 を CPU で解除した `fit_on` のテスト。
