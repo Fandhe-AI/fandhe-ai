@@ -24,7 +24,8 @@
 //!
 //! 既定の設定（`FANDHE_AI_CUDA_GRAPH_TRAIN` 未設定・`CudaGemmPrecision::Fp32Strict`）でのみ回す。
 //!
-//! 実行: `cargo test -p fandhe-ai-backend-cuda --release --lib fit_on_transfer_diag_tests_4393 -- --ignored --nocapture --test-threads=1`
+//! 実行（debug・`--release` のどちらでも回る）: `cargo test -p fandhe-ai-backend-cuda [--release] --lib fit_on_transfer_diag_tests_4393 -- --ignored --nocapture --test-threads=1`
+//! RULE-mlp-4393 の C5 行として回すときは、RULE の共通引数（`--release`・`--exact`）に従う。
 
 use std::time::{Duration, Instant};
 

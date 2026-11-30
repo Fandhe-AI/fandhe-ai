@@ -1174,9 +1174,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **観測できない範囲**: 診断カウンタを経ない `clone_htod`・`synchronize`（`pooling.rs` の解放リングの同期、`mha.rs` のスケール定数の初回 H2D 等）は数えられず、過少計数の可能性がある。`within` を合否として解釈しない。
 - **記録専用**: 合否は健全性（確保・H2D・待ちが数えられる・loss が有限）だけ。新しい baseline にしない。§12 の上限を超えた場合は事実として記録し所有者へ戻す。
 - **変えていないもの**: tolerance・§12 の上限と式・RULE（RULE-cnn-transformer-4523・RULE-mlp-4393）・依存・公開 API・本番コード。unsafe 0。
-- **GB10 の実測（2026-11-30、HEAD 2e59ef3cd。NVIDIA GB10・driver 580.173.02・CUDA／NVRTC 13.0.88）**: `fit_on_transfer_diag_tests_4601` と回帰の `fit_on_transfer_diag_tests_4393` は、どちらも pass（`--ignored --test-threads=1`。他の GPU ジョブなし）。NVRTC を積んだ環境で回したのは初めて。3 ケースとも健全性検査を通った。total 行は次のとおりで、§12 の上限を超えた区間は無い（区間ごとも上限内）。`within` は合否に使っていない。
+- **GB10 の実測（2026-11-30、HEAD 2e59ef3cd。NVIDIA GB10・driver 580.173.02・CUDA／NVRTC 13.0.88）**: `fit_on_transfer_diag_tests_4601` と回帰の `fit_on_transfer_diag_tests_4393` は、どちらも pass（`--ignored --test-threads=1`。他の GPU ジョブなし）。NVRTC を積んだ環境で回したのは初めて。実行条件は debug ビルド（`--release` なし）。`--release` でも 1 回回して pass し、回数は同じで、違ったのは `h2d_wall_us`（upload の壁時計時間）だけだった（#4608 の記載）。回帰の `fit_on_transfer_diag_tests_4393` は、RULE-mlp-4393 の C5 行の共通引数（`--release`・`--exact`）どおりの実行ではなく、回帰確認として回した（RULE は変えない）。3 ケースとも健全性検査を通った。total 行は次のとおりで、§12 の上限を超えた区間は無い（区間ごとも上限内）。`within` は合否に使っていない。
   - `cnn_ce_val_acc`: h2d=31・d2h=22・waits=16・allocs=129（上限 36・27・22）
   - `seq_a_ce_val`: h2d=31・d2h=16・waits=16・allocs=86（上限 37・22・16。waits は上限ちょうど）
   - `seq_d_mha_mha_mse_val`: h2d=31・d2h=16・waits=16・allocs=74（上限 46・31・16。waits は上限ちょうど）
   - CNN と MHA は、診断カウンタを経ない転送を数えていない（上の「観測できない範囲」）。そのため実際の回数はこれより多い可能性がある。
-- **所有者判断として残るもの**: RULE へ C6 行を付属として事前登録するか。実装時のホスト（RTX 3060）は NVRTC を積んでおらず、コンパイルしか確かめていない。
+- **C6 行は登録しない**（記録専用のまま。2026-11-30 所有者判断。#4602 のコメントに記録）。理由は、診断カウンタを経ない転送を数えていない過少計数であること（上の「観測できない範囲」）と、§12 が実機の回数を記録だけにし新しい baseline にしないとしていること。
+- 実装時のホスト（RTX 3060）は NVRTC を積んでおらず、コンパイルしか確かめていない。
