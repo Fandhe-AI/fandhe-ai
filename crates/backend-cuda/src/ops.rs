@@ -3334,7 +3334,9 @@ fn validate_cross_entropy_scale(scale: f32, what: &str) -> Result<(), BackendErr
 }
 
 /// `*_into_tracked` が受け取る `out` の driver 前検査（イシュー #3252。A03）: デバイス一致 →
-/// shape 一致。世代（`StaleDeviceGeneration`）は各本体が `out.generation()` を
+/// shape 一致 → ハンドル型（`CudaBufferHandle`。正規の空ハンドル `storage: None` は許容。イシュー #4463）。
+/// 型の誤りを空形状の早期 return の `Unsupported` や driver 接触後の検出へ回さない（CPU の
+/// `check_cpu_into_out` と同順）。世代（`StaleDeviceGeneration`）は各本体が `out.generation()` を
 /// `resident_generations` へ含めて `begin_driver_call` で検査する。
 fn check_into_out(
     out: &DeviceBuffer<f32>,
@@ -3350,6 +3352,8 @@ fn check_into_out(
             rhs: expected_shape.to_vec(),
         }));
     }
+    out.downcast_handle::<CudaBufferHandle>()
+        .ok_or(BackendError::DeviceMismatch)?;
     Ok(())
 }
 
@@ -7187,6 +7191,9 @@ impl BackendOps for CudaBackendOps {
                 rhs: vec![m, n],
             }));
         }
+        // イシュー #4463: 型の誤りを空形状の `Unsupported` で隠さない（`check_into_out` と同じ契約）。
+        out.downcast_handle::<CudaBufferHandle>()
+            .ok_or(BackendError::DeviceMismatch)?;
         if m == 0 || n == 0 {
             return Err(BackendError::Unsupported(
             "linear_forward_device_into_tracked: empty output is handled by the allocating path"
@@ -12483,6 +12490,129 @@ mod tests {
         }
     }
 
+    /// イシュー #4463: `*_into_tracked` の共通前検査 `check_into_out`（と linear の個別検査）は、
+    /// 空形状でも別型ハンドルの `out` を `DeviceMismatch` で拒否する（`Unsupported` で隠さない。
+    /// A03）。陽性対照は正規の空ハンドルの `out` で、従来どおり `Unsupported`。入力は正規の空
+    /// バッファで driver に触れる前に確定するため CUDA 非搭載 CI でも実行できる（活性化の #4371 と同型）。
+    #[test]
+    fn into_tracked_rejects_foreign_handle_out_even_for_empty_shape() {
+        let ordinal = unique_test_ordinal();
+        let cuda = CudaBackendOps::new(ordinal);
+        let token = DispatchFailureCell::default();
+        let foreign = |shape: &[usize]| {
+            DeviceBuffer::<f32>::new(Device::Cuda(ordinal), shape.to_vec(), Box::new(EmptyHandle))
+        };
+        let rm = fandhe_ai_tensor_core::DeviceMatrixLayout::RowMajor;
+        let is_mismatch = |r: Result<(), BackendError>, what: &str| {
+            assert!(
+                matches!(r, Err(BackendError::DeviceMismatch)),
+                "{what}: {r:?}"
+            );
+        };
+        let is_unsupported = |r: Result<(), BackendError>, what: &str| {
+            assert!(
+                matches!(r, Err(BackendError::Unsupported(_))),
+                "{what} control: {r:?}"
+            );
+        };
+
+        // MSE forward（out は shape []）。
+        let p = empty_cuda_buffer(ordinal, &[0, 5]);
+        let t = empty_cuda_buffer(ordinal, &[0, 5]);
+        is_mismatch(
+            cuda.mse_loss_device_into_tracked(
+                &p,
+                &t,
+                MseReduction::Mean,
+                &mut foreign(&[]),
+                &token,
+            ),
+            "mse fwd",
+        );
+        is_unsupported(
+            cuda.mse_loss_device_into_tracked(
+                &p,
+                &t,
+                MseReduction::Mean,
+                &mut empty_cuda_buffer(ordinal, &[]),
+                &token,
+            ),
+            "mse fwd",
+        );
+        // MSE backward。
+        is_mismatch(
+            cuda.mse_loss_backward_device_into_tracked(&p, &t, 1.0, &mut foreign(&[0, 5]), &token),
+            "mse bwd",
+        );
+        is_unsupported(
+            cuda.mse_loss_backward_device_into_tracked(
+                &p,
+                &t,
+                1.0,
+                &mut empty_cuda_buffer(ordinal, &[0, 5]),
+                &token,
+            ),
+            "mse bwd",
+        );
+        // ReLU マスク。
+        let g = empty_cuda_buffer(ordinal, &[0, 3]);
+        let gv = DeviceBufferView::new(&g, 0, &[0, 3]).unwrap();
+        is_mismatch(
+            cuda.relu_backward_mask_device_into_tracked(gv, rm, gv, &mut foreign(&[0, 3]), &token),
+            "relu mask",
+        );
+        is_unsupported(
+            cuda.relu_backward_mask_device_into_tracked(
+                gv,
+                rm,
+                gv,
+                &mut empty_cuda_buffer(ordinal, &[0, 3]),
+                &token,
+            ),
+            "relu mask",
+        );
+        // dinput（w [4, 3]・g [0, 3] Transposed → out [4, 0]）。
+        let w = empty_cuda_buffer(ordinal, &[4, 3]);
+        let wv = DeviceBufferView::new(&w, 0, &[4, 3]).unwrap();
+        let dg = DeviceBufferView::new(&g, 0, &[0, 3]).unwrap();
+        let tr = fandhe_ai_tensor_core::DeviceMatrixLayout::Transposed;
+        is_mismatch(
+            cuda.gemm_resident_lhs_device_into_tracked(wv, dg, tr, &mut foreign(&[4, 0]), &token),
+            "dinput",
+        );
+        is_unsupported(
+            cuda.gemm_resident_lhs_device_into_tracked(
+                wv,
+                dg,
+                tr,
+                &mut empty_cuda_buffer(ordinal, &[4, 0]),
+                &token,
+            ),
+            "dinput",
+        );
+        // linear（a [0, 4]・w [4, 3] → out [0, 3]）。
+        let a = empty_cuda_buffer(ordinal, &[0, 4]);
+        let r = cuda.linear_forward_device_into_tracked(
+            &a,
+            wv,
+            None,
+            Activation::None,
+            &mut foreign(&[0, 3]),
+            &token,
+        );
+        is_mismatch(r, "linear");
+        let r = cuda.linear_forward_device_into_tracked(
+            &a,
+            wv,
+            None,
+            Activation::None,
+            &mut empty_cuda_buffer(ordinal, &[0, 3]),
+            &token,
+        );
+        is_unsupported(r, "linear");
+        assert!(!token.is_set());
+    }
+
     /// [`CudaBackendOps::gemm_resident_rhs`] の回帰テスト（Cursor Bugbot
     /// Low 指摘・`ops.rs:468` 相当の一般化）: `n == 0`（空入力）の早期
     /// return 分岐は、修正前は `device_handle()`／driver 呼び出しの手前で
@@ -14135,7 +14265,8 @@ mod tests {
             assert!(is_scale_err(
                 cuda.cross_entropy_loss_backward_device_tracked(&l, &t, scale, &token)
             ));
-            let mut out = mk(vec![2, 3]);
+            // out の型検査（#4463）は scale 検査より前になったため、正規の空 CUDA ハンドルを渡す。
+            let mut out = empty_cuda_buffer(ordinal, &[2, 3]);
             assert!(is_scale_err(
                 cuda.cross_entropy_loss_backward_device_into_tracked(
                     &l, &t, scale, &mut out, &token
