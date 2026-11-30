@@ -145,6 +145,7 @@ pub use train_chain::{
 };
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -621,6 +622,18 @@ pub struct DeviceParamStore {
     /// ものだけを次 step の `_into_tracked` の出力先として再利用する。`predict_device_chain` の
     /// `chain_scratch` とは別フィールド（鮮度契約を混ぜない）。
     train_chain_bufs: Option<train_chain::TrainChainBufs>,
+    /// 直前まで使っていた「別の鍵」の組を 1 つだけ保持する代替スロット（イシュー #4457）。
+    /// 端数バッチの A→B→A→B を確保 0・解放 0 で回すためのもの。鍵の変更で外れた組は hold ではなく
+    /// ここ（追い出されたら `train_chain_retired`）へ行く。鍵を恒久的に変えた後も追い出されるまで
+    /// 1 組ぶん残る。
+    train_chain_bufs_alt: Option<train_chain::TrainChainBufs>,
+    /// 代替スロットから追い出された組の置き場。GPU 処理の完了がまだ観測できていない間だけ保持し、
+    /// 同期の観測（`device_sync_epoch` の進行）後の次の `&mut self` 入口で解放する。上限は
+    /// `train_chain::TRAIN_CHAIN_RETIRED_MAX_SETS` 組（有界）。
+    train_chain_retired: VecDeque<train_chain::RetiredChainBufs>,
+    /// store が「積んだ GPU 仕事の完了を観測した」回数（`read_train_step_loss`・`wait_device` の
+    /// 成功時に加算）。`&self` から更新するため `AtomicU64`（`poisoned` と同じ理由）。
+    device_sync_epoch: AtomicU64,
     /// 学習チェーンの部品ごとの `_into_tracked` 対応状況（能力ラッチ）。
     train_chain_caps: train_chain::TrainChainCaps,
 }
@@ -1481,6 +1494,9 @@ impl DeviceParamStore {
             train_chain_host_loss: None,
             train_chain_hold: Vec::new(),
             train_chain_bufs: None,
+            train_chain_bufs_alt: None,
+            train_chain_retired: VecDeque::new(),
+            device_sync_epoch: AtomicU64::new(0),
             train_chain_caps: train_chain::TrainChainCaps::default(),
         })
     }

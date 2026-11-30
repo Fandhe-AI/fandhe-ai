@@ -159,7 +159,7 @@
 //!
 //! # 確保について（イシュー #3252）
 //! 勾配連結バッファ・loss スカラー・層出力・dPred・層ごとの d_input と mask 後勾配・LayerNorm の dx は store が
-//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各ノードの出力幅, 各ノードの種別)`。変わったら作り直す。
+//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各ノードの出力幅, 各ノードの種別)`。変わったら作り直す。古い組は drop せず代替スロット 1 組と退避組〈上限 2〉へ回し、同期の観測後に解放する。#4457。
 //! 種別列は Linear だけのチェーンでは全て 0 で、従来の鍵と同値）。
 //! 層ごとの活性化列（ReLU／Sigmoid／Tanh）は鍵に含めない（#4371）。列だけが変わった step は、形状が
 //! 合う共通バッファを引き継ぎ、前活性値は層ごとのスロットで再利用する（使わない層のスロットは解放せず
@@ -647,7 +647,7 @@ pub(super) struct TrainChainCaps {
 type ChainKey = (usize, Vec<usize>, Vec<u8>);
 
 /// step を跨いで保持する学習チェーンの出力バッファ群。`key`（`m` と各層の出力幅）が変わったら
-/// 破棄して作り直す。成功した step の分だけを戻す（失敗した step のバッファは残さない）。
+/// 作り直す（古い組は破棄せず代替スロット 1 組＋退避組へ回す。#4457）。成功した step の分だけを戻す（失敗した step のバッファは残さない）。
 /// 活性化列だけが変わった step では破棄しない（形状が合う `outs`・`t`・`gm`・`dpred` は引き継ぎ、
 /// 前活性値 `pre` は層ごとのスロットで引き継ぐ。#4371 PR #4454 Codex P1）。
 #[derive(Debug)]
@@ -671,6 +671,18 @@ pub(super) struct TrainChainBufs {
     gm: Vec<DeviceBuffer<f32>>,
     /// LayerNorm ノードの dx（`[m, hidden]`・行優先）。LayerNorm ノードを後ろから数えた生成順（#4387）。
     ln_dx: Vec<DeviceBuffer<f32>>,
+}
+
+/// 退避組の上限（#4457）。同期なしに続く鍵の種類数がこれを超えたときだけ最古の組をその場で解放する。
+pub(super) const TRAIN_CHAIN_RETIRED_MAX_SETS: usize = 2;
+
+/// 代替スロットから追い出され、GPU 処理の完了がまだ観測できていない組（#4457）。
+/// `sync_epoch` は退避時点の `device_sync_epoch`。これより epoch が進めば解放してよい。
+#[derive(Debug)]
+pub(super) struct RetiredChainBufs {
+    sync_epoch: u64,
+    /// 保持して drop を遅らせることだけが役割（読まない）。
+    _bufs: Vec<DeviceBuffer<f32>>,
 }
 
 impl TrainChainBufs {
@@ -1347,6 +1359,10 @@ impl DeviceParamStore {
             && dense_io
                 .as_ref()
                 .is_some_and(|io| !io.seq && io.loss_shape.is_none());
+        // 同期が観測された退避組は、capture 経路で step が完結する場合（`take_train_chain_bufs_for` に
+        // 到達しない）でもここで解放する（#4457 の契約「同期後の次の step 入口で解放」。完了済みなので
+        // 待たない）。
+        self.release_synced_retired();
         // Adam 系も試さない（capture の plan が SGD 専用。#4368）。
         let captured = match step_config {
             Some(step_config) if loss_kind == ChainLoss::Mse && capturable => self
@@ -1411,9 +1427,9 @@ impl DeviceParamStore {
         let acts: Vec<Activation> = layers.iter().map(ChainLayer::act).collect();
         // 再利用の条件は鍵（バッチ・各層の幅）だけ。活性化列の変更では破棄せず、形状が合う共通
         // バッファと前活性値のスロットを引き継ぐ（PR #4454 Codex P1。CUDA managed 配置では drop が
-        // イベント完了待ちを伴い、encode-only の契約に反するため）。鍵が変わったときの解放は従来どおり
-        // この場で行う（別 issue の対象）。
-        let reuse_bufs = self.train_chain_bufs.take().filter(|b| b.key == key);
+        // イベント完了待ちを伴い、encode-only の契約に反するため）。鍵が変わったときも古い組をその場で
+        // drop せず、代替スロット／退避組へ回す（#4457。`take_train_chain_bufs_for` 参照）。
+        let reuse_bufs = self.take_train_chain_bufs_for(&key);
         // loss バッファは 1 本を再利用する（main の契約。#4363 P5 記録）。再利用する step の開始時に
         // 世代を進めるので、失敗しても直前の `TrainStepLoss` は失効しうる。
         let reuse_loss = self.train_chain_loss.take();
@@ -1595,6 +1611,60 @@ impl DeviceParamStore {
             self.store_id,
             self.train_chain_generation,
         ))
+    }
+
+    /// 鍵 `key` に合う再利用組を取り出す（イシュー #4457。`train_step_device_chain_once` から、
+    /// capture 試行の後・encode の前に呼ばれる）。鍵が合わない古い組をその場で drop せず保持し、
+    /// CUDA managed 配置の drop（イベント完了待ち）が encode 区間に入らないようにする。
+    ///
+    /// 1. 同期が観測された退避組だけを解放する（完了済みなので待たない）。
+    /// 2. 現行の組の鍵が一致すれば返す。一致しなければ代替スロットを見て、一致すれば入れ替える。
+    /// 3. どちらも一致しなければ、現行の組を代替スロットへ移し、旧代替を退避組へ積む（`None` を返し
+    ///    呼び出し側が確保版で作る）。
+    ///
+    /// 唯一の残余ケース: 同期なしに 3 種類以上の鍵が続き、退避組が上限
+    /// `TRAIN_CHAIN_RETIRED_MAX_SETS` を超えると最古の組をその場で drop する（managed 配置では
+    /// 待ちうる）。保持量は最大「この step 1 + 代替 1 + 退避 2」組。
+    /// 前提: 同じ store の仕事は in-order のキューに積まれる（CUDA 単一ストリーム・Metal 直列 queue・
+    /// CPU 同期実行）ため、退避後に成功した同期は退避前に積んだ仕事の完了を意味する。
+    fn take_train_chain_bufs_for(&mut self, key: &ChainKey) -> Option<TrainChainBufs> {
+        self.release_synced_retired();
+        let cur = self.train_chain_bufs.take();
+        match cur {
+            Some(b) if b.key == *key => return Some(b),
+            _ => {}
+        }
+        if self
+            .train_chain_bufs_alt
+            .as_ref()
+            .is_some_and(|b| b.key == *key)
+        {
+            let alt = self.train_chain_bufs_alt.take();
+            self.train_chain_bufs_alt = cur;
+            return alt;
+        }
+        if let Some(cur) = cur
+            && let Some(old) = self.train_chain_bufs_alt.replace(cur)
+        {
+            {
+                let sync_epoch = self.device_sync_epoch.load(Ordering::SeqCst);
+                self.train_chain_retired.push_back(RetiredChainBufs {
+                    sync_epoch,
+                    _bufs: old.into_vec(),
+                });
+                while self.train_chain_retired.len() > TRAIN_CHAIN_RETIRED_MAX_SETS {
+                    // 残余ケース（doc 参照）。最古の組をその場で解放する。
+                    self.train_chain_retired.pop_front();
+                }
+            }
+        }
+        None
+    }
+
+    /// 退避後に同期が観測された組（`sync_epoch < 現在の epoch`）だけを解放する。
+    fn release_synced_retired(&mut self) {
+        let now = self.device_sync_epoch.load(Ordering::SeqCst);
+        self.train_chain_retired.retain(|r| r.sync_epoch >= now);
     }
 
     /// opt-in の一括再生機構（`BackendOps::train_chain_captured`。CUDA では学習 step 全体の
@@ -1829,7 +1899,10 @@ impl DeviceParamStore {
         self.check_not_poisoned()?;
         self.check_device(tape)?;
         match tape.ops().synchronize_device() {
-            Ok(()) => {}
+            Ok(()) => {
+                // 待機の成功＝それまでに積んだ仕事の完了（#4457。退避組の解放可否の根拠）。
+                self.device_sync_epoch.fetch_add(1, Ordering::SeqCst);
+            }
             Err(e @ BackendError::Unsupported(_)) => return Err(e),
             // 別スレッドの capture 中は driver に触れる前に返る一過性エラー。積んだ GPU 仕事の
             // 失敗ではないため poison せず、store を変えずに返す（step 系と同じ再試行可能な契約）。
@@ -1889,7 +1962,11 @@ impl DeviceParamStore {
             )
         })?;
         let host = match mem.download(buf) {
-            Ok(t) => t,
+            Ok(t) => {
+                // download の復帰＝それまでに積んだ仕事の完了（#4457。退避組の解放可否の根拠）。
+                self.device_sync_epoch.fetch_add(1, Ordering::SeqCst);
+                t
+            }
             // capture 競合は GPU 仕事の失敗ではない一過性エラー。poison せず再試行可能にする。
             Err(e @ BackendError::DeviceContextCaptureInProgress { .. }) => return Err(e),
             Err(e) => {
@@ -3686,6 +3763,21 @@ mod tests {
     }
 
     struct H(std::cell::RefCell<Vec<f32>>);
+    thread_local! {
+        /// mock バッファ（`H`）の drop 回数（#4457。スレッドごとに独立。区間の差分で使う）。
+        static H_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    impl Drop for H {
+        fn drop(&mut self) {
+            H_DROPS.with(|c| c.set(c.get() + 1));
+        }
+    }
+    /// `f` の区間で drop された mock バッファの数。
+    fn drops_in<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = H_DROPS.with(|c| c.get());
+        let r = f();
+        (r, H_DROPS.with(|c| c.get()) - before)
+    }
     impl std::fmt::Debug for H {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("H")
@@ -5128,6 +5220,126 @@ mod tests {
         run_with(&tape, &mut store, &x2, &y2, &ACTS, &cfg(0.0)).unwrap();
         assert_eq!(count(&c.forward), fwd_before + 3);
         assert_eq!(count(&c.into_ok), into_before + 1 + INTO_PARTS_PER_STEP);
+    }
+
+    /// m 行の入力・教師でチェーンを 1 step 積み、その区間の drop 数を返す（#4457）。
+    fn step_rows(tape: &Tape, store: &mut DeviceParamStore, m: usize) -> (TrainStepLoss, usize) {
+        let x = store.upload_resident_input(tape, &t(&[m, D_IN])).unwrap();
+        let y = store.upload_resident_input(tape, &t(&[m, D_OUT])).unwrap();
+        // 入力の確保は区間外。区間は `run_with`（スナップショット含む）だけ。
+        let (r, d) = drops_in(|| run_with(tape, store, &x, &y, &ACTS, &cfg(0.0)));
+        (r.unwrap(), d)
+    }
+
+    #[test]
+    fn fractional_batch_alternation_neither_allocates_nor_releases_after_warmup() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        // 対照: 同じ鍵の 2 step 目も 0（計測が空振りしていない確認は下の退避側テストで行う）。
+        let rows = [4usize, 4, 3, 4, 4, 3, 4];
+        let mut fwd_after_warm = None;
+        for (i, m) in rows.iter().enumerate() {
+            let (_l, d) = step_rows(&tape, &mut store, *m);
+            assert_eq!(d, 0, "step {i} (m={m}) で解放が起きた");
+            // 両方の鍵が一巡した後（step 2 まで）は確保版が増えない。
+            if i == 2 {
+                fwd_after_warm = Some(count(&c.forward));
+            }
+        }
+        assert_eq!(count(&c.forward), fwd_after_warm.unwrap());
+        assert!(store.train_chain_retired.is_empty());
+        assert!(store.train_chain_bufs_alt.is_some());
+    }
+
+    #[test]
+    fn third_key_retires_until_a_sync_and_releases_after_it() {
+        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        for m in [4usize, 3, 5] {
+            let (_l, d) = step_rows(&tape, &mut store, m);
+            assert_eq!(d, 0);
+        }
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同期なしの同じ鍵は退避組に触れない。
+        let (loss, d) = step_rows(&tape, &mut store, 5);
+        assert_eq!(d, 0);
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同期（loss の download）後の次の step で退避組が解放される。
+        store.read_train_step_loss(&tape, &loss).unwrap();
+        let (_l, d) = step_rows(&tape, &mut store, 5);
+        assert!(d > 0, "同期後の step で退避組が解放される");
+        assert!(store.train_chain_retired.is_empty());
+        // wait_device でも同じ。
+        for m in [6usize, 7] {
+            step_rows(&tape, &mut store, m);
+        }
+        assert_eq!(store.train_chain_retired.len(), 2);
+        store.wait_device(&tape).unwrap();
+        let (_l, d) = step_rows(&tape, &mut store, 7);
+        assert!(d > 0);
+        assert!(store.train_chain_retired.is_empty());
+    }
+
+    #[test]
+    fn captured_steady_state_releases_retired_sets_after_a_sync() {
+        let (tape, mut store, c) = setup_with(Fault::None, true, false);
+        for m in [4usize, 3, 5] {
+            step_rows(&tape, &mut store, m);
+        }
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同じ鍵（m=5）の定常状態で capture 再生に入る。同期前は退避組を保持する。
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        let sgd = count(&c.sgd);
+        let (loss, _d) = step_rows(&tape, &mut store, 5);
+        assert_eq!(count(&c.sgd), sgd, "capture 経路で完結している");
+        assert_eq!(store.train_chain_retired.len(), 1);
+        // 同期後の capture step 入口で、take_train_chain_bufs_for を通らずに解放される。
+        store.read_train_step_loss(&tape, &loss).unwrap();
+        step_rows(&tape, &mut store, 5);
+        assert_eq!(count(&c.sgd), sgd, "capture 経路で完結している");
+        assert!(store.train_chain_retired.is_empty());
+        // wait_device でも同じ。
+        c.cap_mode.store(CAP_NONE, Ordering::SeqCst);
+        for m in [6usize, 7] {
+            step_rows(&tape, &mut store, m);
+        }
+        assert_eq!(store.train_chain_retired.len(), 2);
+        c.cap_mode.store(CAP_REPLAY, Ordering::SeqCst);
+        step_rows(&tape, &mut store, 7);
+        store.wait_device(&tape).unwrap();
+        step_rows(&tape, &mut store, 7);
+        assert!(store.train_chain_retired.is_empty());
+    }
+
+    #[test]
+    fn retired_sets_are_bounded_without_sync() {
+        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        let mut released_steps = 0;
+        for m in 2..=10usize {
+            let (_l, d) = step_rows(&tape, &mut store, m);
+            assert!(store.train_chain_retired.len() <= TRAIN_CHAIN_RETIRED_MAX_SETS);
+            if d > 0 {
+                released_steps += 1;
+            }
+        }
+        // 上限を超えた step だけが最古の組を解放する（残余ケースの固定）。
+        assert!(released_steps > 0);
+        assert_eq!(
+            store.train_chain_retired.len(),
+            TRAIN_CHAIN_RETIRED_MAX_SETS
+        );
+    }
+
+    #[test]
+    fn alt_slot_survives_repeated_key_changes() {
+        let (tape, mut store, _c) = setup_with(Fault::None, true, false);
+        step_rows(&tape, &mut store, 4);
+        step_rows(&tape, &mut store, 3);
+        assert!(store.train_chain_bufs_alt.is_some());
+        // 失敗 step の mock は新ストアでしか作れないため、代替スロットが失敗に影響されない点は
+        // 成功経路の入れ替え後も alt が 1 組だけ残ることで確認する。
+        step_rows(&tape, &mut store, 4);
+        assert!(store.train_chain_bufs_alt.is_some());
+        assert!(store.train_chain_bufs.is_some());
+        assert!(store.train_chain_retired.is_empty());
     }
 
     #[test]

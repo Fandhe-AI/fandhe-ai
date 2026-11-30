@@ -1198,3 +1198,13 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **変わる形**: `nn::r#optim::*` は検出から非検出へ変わる（`nn::{optim}` の修正と同種。`nn::optim` は別モジュール）。
 - **据え置き**: 所有者承認済みの対象外（グループ内の `self`・別名経由・マクロ展開・`#[path]`・`pub mod` 内部）は広げていない。共有の `parse_use_tree_entries` も変えていない（専用の展開器を新設）。
 - **テスト**: `workspace_keeps_resident_train_chain_entry_internal` と `..._optimizer_entry_internal` に正・負・下限の例を追加した。
+
+### #4457 の実装結果（常駐チェーンの鍵変更時の解放。規範ではない）
+
+- **変更の動機**: 上の「鍵の変更による解放は従来どおりその場で行う（別 issue）」の別 issue。端数バッチ（例: 11 行・バッチ 4 → 4,4,3 の繰り返し）では epoch ごとに鍵 `(m, 層幅, 種別)` が変わり、古い組をその場で drop すると CUDA managed 配置では `UnifiedSlice::drop` のイベント完了待ちが encode 区間に入りうる。この記述は旧挙動を指す履歴であり、本節で置き換える。
+- **設計**: `DeviceParamStore` に代替スロット 1 組（`train_chain_bufs_alt`）・退避組（`train_chain_retired`。上限 `TRAIN_CHAIN_RETIRED_MAX_SETS = 2`）・同期の観測回数（`device_sync_epoch`）を足した。鍵が合わない現行の組は代替スロットへ移し、合えば入れ替える（A→B→A→B は確保 0・解放 0）。代替から追い出された組は退避組へ積み、`read_train_step_loss`／`wait_device` の成功後（epoch が進んだ後）の次の step の入口で解放する。同じ store の仕事は in-order のキューに積まれる前提で、退避後に成功した同期は退避前の仕事の完了を意味する。
+- **保持量**: 同時に最大 4 組（この step 1 + 代替 1 + 退避 2）。鍵を恒久的に変えた後も代替スロットは 1 組残る。
+- **残余ケース**: 同期なしに 3 種類以上の鍵が続いて退避組が上限を超えると、最古の組をその場で解放する（managed 配置では待ちうる）。Conv2d 列・`_into` 未対応の部品・MHA 列の hold 経由の解放も従来どおり（別 issue 候補）。
+- **不変**: 数値（再利用バッファは書き込み前に全要素を上書きする既存契約）・tolerance・公開 API・失敗 step のバッファはキャッシュへ戻さず hold へ退避する契約・capture の適用条件。
+- **テスト**: `train_chain` の mock テスト `fractional_batch_alternation_neither_allocates_nor_releases_after_warmup`・`third_key_retires_until_a_sync_and_releases_after_it`・`retired_sets_are_bounded_without_sync`・`alt_slot_survives_repeated_key_changes`（drop 数を区間で数える）。CPU の bit 一致回帰（`fit_on`・`train_step_chain`）は無変更で pass。
+- **未実測**: CUDA 実機（GB10 を含む）での managed 配置の計測は未実施。受け入れ条件 (a) は mock で「チェーン区間の解放 0」を示した。実機の診断カウンタ（バッファ解放の計数）は別 issue 候補。
