@@ -150,6 +150,29 @@ fn metal_tanh_and_unsupported_layer_are_reported_together() {
     assert!(msg.contains("Tanh"), "{msg}");
     assert!(msg.contains("層 3（Silu）"), "{msg}");
     assert_eq!(count_of(&msg), 2, "{msg}");
+    // 計画が作れない経路でも、活性化の層番号は直前の Linear の番号（計画が作れる経路と同じ基準）。
+    assert!(msg.contains("層 0（Linear 直後の活性化 Tanh）"), "{msg}");
+}
+
+/// 計画が作れる場合も、デバイス能力の拒否は全層分を集める（最初の 1 件で打ち切らない）。
+/// 層番号は活性化が付く Linear の番号で、計画が作れない経路と同じ表示になる。
+#[test]
+fn plan_path_collects_every_device_cap_rejection() {
+    let m = compile(
+        Sequential::new()
+            .add_linear(D, D, 1)
+            .unwrap()
+            .add_tanh()
+            .add_linear(D, D, 2)
+            .unwrap()
+            .add_tanh(),
+        sgd(),
+        Loss::Mse,
+    );
+    let msg = report(check(&m, metal_fit_caps(), &FitConfig::new(1, 4), &[]));
+    assert_eq!(count_of(&msg), 2, "{msg}");
+    assert!(msg.contains("層 0（Linear 直後の活性化 Tanh）"), "{msg}");
+    assert!(msg.contains("層 2（Linear 直後の活性化 Tanh）"), "{msg}");
 }
 
 #[test]

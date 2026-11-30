@@ -110,7 +110,3 @@ fn format_report(ctx: &str, items: &[String], structure_unchecked: bool) -> Stri
     }
     out
 }
-
-#[cfg(test)]
-#[path = "fit_on_report_tests_4639.rs"]
-mod tests;

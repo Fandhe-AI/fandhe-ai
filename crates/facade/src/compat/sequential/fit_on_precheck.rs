@@ -26,7 +26,6 @@
 //! 計画からチェーンの `ChainStep` を組むのは #4376 の担当。
 
 use super::fit_on_nodes::{self, FitOnNode};
-#[cfg(test)]
 use super::fit_on_report::FitOnFindings;
 use super::*;
 use crate::compat::Loss;
@@ -587,7 +586,12 @@ impl LayerPlanFailure {
         let Some(caps) = caps else {
             return;
         };
+        // 活性化の層番号は直前の Linear の番号（成功経路 `check_device_activations_collect` と同じ基準）。
+        let mut last_linear: Option<usize> = None;
         for (i, c) in kept {
+            if matches!(c, Class::Linear) {
+                last_linear = Some(*i);
+            }
             let flag = match c {
                 Class::LayerNorm => Some(("LayerNorm", caps.layer_norm)),
                 Class::Embedding => Some(("Embedding", caps.embedding)),
@@ -600,7 +604,7 @@ impl LayerPlanFailure {
                 self.push(node_cap_msg(ctx, *i, kind));
             }
             if let Class::Act(a) = c
-                && let Some(m) = act_cap_msg(caps, ctx, *i, *a)
+                && let Some(m) = act_cap_msg(caps, ctx, last_linear.unwrap_or(*i), *a)
             {
                 self.push(m);
             }
@@ -876,13 +880,30 @@ impl FitOnLayerPlan {
         self.check_device_layers_with_caps(device_fit_caps(device), ctx)
     }
 
-    /// [`Self::check_device_layers`] の本体。能力表を引数に取り、Linux CI から Metal の表で
-    /// 検査できるようにする（#4521）。
+    /// [`Self::check_device_layers_collect`] の最初の 1 件だけを返す版（単体テスト向け。
+    /// Linux CI から Metal の表で検査できるよう能力表を引数に取る。#4521）。
+    #[cfg(test)]
     pub(in crate::compat) fn check_device_layers_with_caps(
         &self,
         caps: DeviceFitCaps,
         ctx: &str,
     ) -> Result<(), BackendError> {
+        let mut out = Vec::new();
+        self.check_device_layers_collect(caps, ctx, &mut out);
+        match out.into_iter().next() {
+            Some(m) => Err(unsupported(m)),
+            None => Ok(()),
+        }
+    }
+
+    /// デバイス能力が受けない層を全部 `out` へ集める（最初の 1 件で打ち切らない。#4639。
+    /// 成功経路 `fit_on_static_check` が統合レポートへ流す）。
+    pub(in crate::compat) fn check_device_layers_collect(
+        &self,
+        caps: DeviceFitCaps,
+        ctx: &str,
+        out: &mut Vec<String>,
+    ) {
         // ノード経路（LayerNorm・Embedding・MHA。#4495）は `DeviceFitCaps` の層フラグで判定する。
         if let Some(nodes) = &self.nodes {
             for n in nodes {
@@ -890,11 +911,11 @@ impl FitOnLayerPlan {
                     (n, caps.layer_norm_max_hidden)
                     && *hidden > max
                 {
-                    return Err(unsupported(format!(
+                    out.push(format!(
                         "{ctx}: 層 {}（LayerNorm）の hidden = {hidden} はこのデバイスの常駐チェーン部品が\
                          受けない上限 {max} を超えるため GPU の学習ループでは未対応",
                         n.layer_index()
-                    )));
+                    ));
                 }
                 let ok = match n {
                     FitOnNode::Embedding { .. } => caps.embedding,
@@ -906,16 +927,16 @@ impl FitOnLayerPlan {
                     FitOnNode::Linear { .. } | FitOnNode::Flatten { .. } => true,
                 };
                 if !ok {
-                    return Err(unsupported(node_cap_msg(ctx, n.layer_index(), n.kind())));
+                    out.push(node_cap_msg(ctx, n.layer_index(), n.kind()));
                 }
             }
-            return Ok(());
+            return;
         }
         let FitOnRoute::Conv(nodes) = &self.route else {
-            return Ok(());
+            return;
         };
         if caps.cnn_layers {
-            return Ok(());
+            return;
         }
         let (idx, kind) = nodes
             .iter()
@@ -926,7 +947,7 @@ impl FitOnLayerPlan {
                 FitOnConvNode::Linear { .. } => None,
             })
             .unwrap_or((0, "Conv2d"));
-        Err(unsupported(cnn_cap_msg(ctx, idx, kind)))
+        out.push(cnn_cap_msg(ctx, idx, kind));
     }
 
     /// 計画中の Sigmoid・Tanh・Gelu が、対象デバイスの常駐チェーンのフックで処理できるか。
@@ -941,18 +962,35 @@ impl FitOnLayerPlan {
         self.check_device_activations_with_caps(device_fit_caps(device), ctx)
     }
 
-    /// [`Self::check_device_activations`] の能力表を引数で受ける版（Linux CI から Metal の表を
-    /// 検査するため。`check_device_layers_with_caps` と同じ型。#4606）。ノード経路・Dense 経路の
-    /// 両方に同じ規則を掛ける: Sigmoid・Gelu は `resident_activations`、Tanh はさらに `resident_tanh` が要る。
+    /// [`Self::check_device_activations_collect`] の最初の 1 件だけを返す版（単体テスト向け。
+    /// Linux CI から Metal の表を検査するため能力表を引数で受ける。#4606）。
+    #[cfg(test)]
     pub(in crate::compat) fn check_device_activations_with_caps(
         &self,
         caps: DeviceFitCaps,
         ctx: &str,
     ) -> Result<(), BackendError> {
-        let check = |layer_index: usize, act: Activation| -> Result<(), BackendError> {
-            match act_cap_msg(caps, ctx, layer_index, act) {
-                Some(m) => Err(unsupported(m)),
-                None => Ok(()),
+        let mut out = Vec::new();
+        self.check_device_activations_collect(caps, ctx, &mut out);
+        match out.into_iter().next() {
+            Some(m) => Err(unsupported(m)),
+            None => Ok(()),
+        }
+    }
+
+    /// 計画中の活性化のうちデバイスが受けないものを全部 `out` へ集める（#4639）。ノード経路・Dense
+    /// 経路の両方に同じ規則を掛ける: Sigmoid・Gelu は `resident_activations`、Tanh はさらに
+    /// `resident_tanh` が要る。層番号は「活性化が付く Linear」の番号で、失敗経路の
+    /// [`LayerPlanFailure::scan_kept`] も同じ基準にそろえる（同じ活性化の表示が経路で変わらない）。
+    pub(in crate::compat) fn check_device_activations_collect(
+        &self,
+        caps: DeviceFitCaps,
+        ctx: &str,
+        out: &mut Vec<String>,
+    ) {
+        let mut check = |layer_index: usize, act: Activation| {
+            if let Some(m) = act_cap_msg(caps, ctx, layer_index, act) {
+                out.push(m);
             }
         };
         // ノード経路（#4495）の Linear 直後の活性化も同じ能力フラグで判定する。
@@ -964,15 +1002,14 @@ impl FitOnLayerPlan {
                     ..
                 } = *n
                 {
-                    check(layer_index, activation)?;
+                    check(layer_index, activation);
                 }
             }
-            return Ok(());
+            return;
         }
         for s in &self.steps {
-            check(s.layer_index, s.activation)?;
+            check(s.layer_index, s.activation);
         }
-        Ok(())
     }
 }
 
@@ -997,26 +1034,27 @@ impl FitOnLayerPlan {
         loss: Loss,
         ctx: &str,
         what: &str,
-    ) -> Result<(), BackendError> {
+        fs: &mut FitOnFindings,
+    ) {
         let Some(nodes) = &self.nodes else {
-            return Ok(());
+            return;
         };
         let Ok(out_shape) = self.host_forward_shape_check(x_shape) else {
-            return Ok(());
+            return;
         };
         let rank = x_shape.len();
         match nodes.first() {
             Some(FitOnNode::Embedding { layer_index, .. }) if rank > 2 => {
-                return Err(unsupported(format!(
+                fs.push(format!(
                     "{ctx}: {what}の ids が rank {rank}（層 {layer_index} の Embedding）。常駐チェーンは\
                      ids が rank 1 `[B]` か rank 2 `[B, L]` のときだけ対応（GPU の学習ループでは未対応）"
-                )));
+                ));
             }
             Some(FitOnNode::LayerNorm { layer_index, .. }) if !matches!(rank, 2 | 3) => {
-                return Err(unsupported(format!(
+                fs.push(format!(
                     "{ctx}: {what}の x が rank {rank}（層 {layer_index} の LayerNorm 先頭）。常駐チェーンは\
                      rank 2 `[N, D]` か rank 3 `[B, L, D]` のときだけ対応（GPU の学習ループでは未対応）"
-                )));
+                ));
             }
             _ => {}
         }
@@ -1024,14 +1062,13 @@ impl FitOnLayerPlan {
         // `InvalidArgument` で拒否する（トークン単位 CE の意味論は #4537）。store 生成前に同じ理由で拒否する。
         let mha_ce = loss == Loss::CrossEntropy && fit_on_nodes::has_mha_chain_node(nodes);
         if mha_ce || (loss == Loss::CrossEntropy && out_shape.len() != 2) {
-            return Err(unsupported(format!(
+            fs.push(format!(
                 "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
                  shape は rank {}。MHA 列・系列出力のトークン単位 CE は意味論が未定で GPU の学習\
                  ループでは未対応）",
                 out_shape.len()
-            )));
+            ));
         }
-        Ok(())
     }
 }
 

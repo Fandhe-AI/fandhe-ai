@@ -164,6 +164,10 @@ pub(super) mod fit_on_precheck;
 // イシュー #4639: E1 が見つけた「未対応」を 1 つの `Unsupported` にまとめる収集器と報告文。
 pub(super) mod fit_on_report;
 
+// イシュー #4639: 収集器・報告文の単体テスト。
+#[cfg(test)]
+mod fit_on_report_tests_4639;
+
 // イシュー #4495: `fit_on` のノード経路（LayerNorm・Embedding・MHA）の計画型・静的検証・葉の写像。
 pub(super) mod fit_on_nodes;
 

@@ -1,7 +1,8 @@
 //! イシュー #4639: [`FitOnFindings`] の収集・整形の単体テスト（副作用のない純関数）。
 //! 層・optimizer・損失を含む複数箇所の報告は `training/fit_on_report_tests_4639.rs` が検査する。
 
-use super::*;
+use super::fit_on_report::*;
+use fandhe_ai_tensor_core::BackendError;
 
 const CTX: &str = "Sequential::fit_on";
 

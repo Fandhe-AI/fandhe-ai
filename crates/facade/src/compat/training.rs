@@ -3774,10 +3774,14 @@ impl Sequential {
             }
         };
         if let Some(plan) = &plan {
-            fs.absorb(plan.check_device_activations_with_caps(caps, &ctx))?;
+            let mut cap_msgs = Vec::new();
+            plan.check_device_activations_collect(caps, &ctx, &mut cap_msgs);
             // ノード経路（LayerNorm・Embedding・MHA。#4495）と CNN 層（Conv2d・MaxPool2d・Flatten。#4494）は、
             // デバイスの層フラグ（CPU・CUDA・Metal が開いた層だけ true。#4510・#4521）を常駐チェーンの静的検証より先に判定する。
-            fs.absorb(plan.check_device_layers_with_caps(caps, &ctx))?;
+            plan.check_device_layers_collect(caps, &ctx, &mut cap_msgs);
+            for m in cap_msgs {
+                fs.push(m);
+            }
             // 常駐チェーン（`plan_train_chain`）と同じ静的検証（活性化の位置規則・最終出力幅 0）。CNN 経路の
             // 構造検査は `fit_on_layer_plan` 内で済ませてある（Linear 領域に活性化のない中間 Linear が合法なため
             // dense の述語は使わない）。ノード経路は `validate_nodes` が済ませてある（`check_chain_static` が
@@ -3864,14 +3868,9 @@ impl Sequential {
         // `host_forward_shape_check` が同じ variant で返す。#4495 計画 §4.3）。
         match &plan {
             Some(plan) => {
-                fs.absorb(plan.check_nodes_input(
-                    shapes.train_x,
-                    compiled.loss,
-                    &ctx,
-                    "学習データ",
-                ))?;
+                plan.check_nodes_input(shapes.train_x, compiled.loss, &ctx, "学習データ", &mut fs);
                 if let Some(vx) = shapes.validation_x {
-                    fs.absorb(plan.check_nodes_input(vx, compiled.loss, &ctx, "検証データ"))?;
+                    plan.check_nodes_input(vx, compiled.loss, &ctx, "検証データ", &mut fs);
                 }
             }
             None => {
