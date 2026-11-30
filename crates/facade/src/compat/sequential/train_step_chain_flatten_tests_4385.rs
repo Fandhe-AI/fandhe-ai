@@ -746,7 +746,8 @@ fn run_on_gpu(device: Device, input_shape: &[usize], layers: Vec<L>) {
 
 /// CUDA 実機（Conv2d forward #4502・backward #4503・MaxPool2d #4504 が揃った構成）: 同一デバイスの Tape 参照と
 /// `Cmp::BitExact` で比べる。**GB10 での実行結果はまだない**（#4509）。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

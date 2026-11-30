@@ -220,7 +220,8 @@ fn as_gelu_is_true_only_for_the_erf_variant() {
     ));
 }
 
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

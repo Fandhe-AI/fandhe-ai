@@ -2073,7 +2073,8 @@ fn device_adam_ce_suite(device: Device) {
 }
 
 /// CUDA 実機。既定設定（`set_cuda_gemm_precision`・`FANDHE_AI_CUDA_GRAPH_TRAIN` は使わない）。
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
     use crate::compat::sequential::train_step_chain_tests_3251::cuda::lock;

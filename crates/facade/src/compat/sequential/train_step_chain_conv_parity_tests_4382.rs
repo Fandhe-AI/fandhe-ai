@@ -469,7 +469,8 @@ fn check_distinguishes_signed_zero_but_not_nan_payload() {
 
 // ---- GPU（`#[ignore]`・実機）。Metal・CUDA とも forward・学習を同一デバイスの Tape と比べる ----
 
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 

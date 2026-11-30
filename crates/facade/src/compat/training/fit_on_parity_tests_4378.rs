@@ -2350,6 +2350,8 @@ fn quantity_class_separates_float_discrete_and_premise() {
 // ---------------------------------------------------------------- 実機テスト（#[ignore]）
 
 // 実機テストは `#[ignore]`。理由は ignore 文字列として cargo の出力に出る。
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(not(target_os = "macos"))]
 mod cuda {
     use super::*;
 

@@ -45,7 +45,7 @@ pub(super) enum Cmp {
     /// 全要素 bit 一致（NaN のみクラス一致）。CPU。
     BitExact,
     /// bit 一致、または不一致要素がすべて統一複合判定に合格。GPU 実機。
-    /// CUDA 実機テスト（`cfg(unix)`）だけが構築する。非 unix では未構築で dead_code になるため cfg で外す。
+    /// CUDA 実機テスト（`cfg(all(unix, not(target_os = "macos")))`）と Metal 実機テスト（`cfg(target_os = "macos")`）の両方が構築する（#4387 の metal モジュール）。非 unix では未構築で dead_code になるため `cfg(unix)` で外す。
     #[cfg(unix)]
     BitOrComposite,
     /// 落とさずに集計だけする（Metal 実機。#4576・所有者決定 2026-11-28）。bit 不一致・最大誤差・REQ-2 外れを
@@ -569,7 +569,8 @@ fn public_entry_still_rejects_sigmoid_and_tanh() {
     }
 }
 
-#[cfg(unix)]
+// CUDA 実機テストは macOS ではコンパイルしない（Mac で `--ignored` を回すと libcuda の dlopen に失敗するため。#4607）。Metal 側の `cfg(target_os = "macos")` と対。
+#[cfg(all(unix, not(target_os = "macos")))]
 mod cuda {
     use super::*;
 
