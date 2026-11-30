@@ -84,6 +84,6 @@ fn cuda_fit_on_validation_split_matches_the_cpu_fit() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn metal_fit_on_validation_split_matches_the_cpu_fit() {
-    // Metal は Sigmoid・Tanh・GELU を E1 で拒否するため ReLU だけの MLP。
+    // Metal は Tanh を E1 で拒否する（所有者決定 #4602）ため ReLU だけの MLP。
     assert_matches_cpu(Device::Metal, false);
 }

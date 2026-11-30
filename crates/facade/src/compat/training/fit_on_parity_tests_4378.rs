@@ -686,7 +686,7 @@ fn relu_cases() -> Vec<Cfg> {
     ]
 }
 
-/// 表 A の e（Sigmoid・Tanh・GELU。E1 が Metal を拒否するため CPU・CUDA だけ）。
+/// 表 A の e（Sigmoid・Tanh・GELU。Tanh を含むため CPU・CUDA だけ。Metal の Sigmoid・GELU は [`metal_act_cases`]）。
 fn act_cases() -> Vec<Cfg> {
     vec![
         Cfg {
@@ -706,6 +706,77 @@ fn act_cases() -> Vec<Cfg> {
             ..cfg_base("e3_ce_adam_gelu")
         },
     ]
+}
+
+/// 表 A の Metal 向け活性化構成（#4606。Sigmoid・GELU だけ。Tanh は所有者決定 #4602 で E1 が拒否する）。
+/// すべて SGD（momentum = 0）・validation つき・checkpoint つきで、CE × Adam（`e3`）は含めない
+/// （[`Judge::LossGrad`] は更新後の重みを合否に使わず、受け入れ条件〈学習後の重みの比較〉と合わないため）。
+/// 既存の M1〜M5（`relu_cases`）と事前登録の RULE は変えず、別の名前の構成として足す。
+fn metal_act_cases() -> Vec<Cfg> {
+    vec![
+        Cfg {
+            act: Act::Sigmoid,
+            ..cfg_base("e2_mse_sgd_sigmoid")
+        },
+        Cfg {
+            act: Act::Gelu,
+            shuffle: true,
+            ..cfg_base("m1_mse_sgd_gelu_shuffle")
+        },
+        Cfg {
+            ce: true,
+            act: Act::Sigmoid,
+            metrics: true,
+            step_lr: true,
+            ..cfg_base("m2_ce_sgd_sigmoid_metrics_steplr")
+        },
+        Cfg {
+            ce: true,
+            act: Act::Gelu,
+            metrics: true,
+            restore: true,
+            ..cfg_base("m3_ce_sgd_gelu_restore")
+        },
+    ]
+}
+
+/// [`metal_act_cases`] の判定（純関数。機材キーから決める）。浮動小数点値は bit 一致を既定とし、CE の構成に
+/// 限って `CE_REQ2_MEASURED_KEYS` に登録された機材だけ REQ-2 統一複合判定にする。`LossGrad` は返さない
+/// （表は SGD だけ）。どの登録表へも新規登録しない（RULE-mlp-4393 §6）。
+fn judge_for_metal_act_key(key: &str, cfg: &Cfg) -> Judge {
+    assert!(
+        !is_ce_adam(cfg),
+        "{}: metal_act_cases は SGD だけ（LossGrad にしない）",
+        cfg.label
+    );
+    if cfg.ce && super::fit_on_cnn_tests_4494::ce_req2_allowed_for_key(key) {
+        Judge::Req2
+    } else {
+        Judge::Bits
+    }
+}
+
+/// [`judge_for_metal_act_key`] のデバイス版。CPU は常に bit 一致。
+fn judge_for_metal_act(device: Device, cfg: &Cfg) -> Judge {
+    if device == Device::Cpu {
+        return Judge::Bits;
+    }
+    judge_for_metal_act_key(&device_key(device), cfg)
+}
+
+/// [`metal_act_cases`] を構成ごとに同一デバイスの Tape 参照と比べる。構成ごとに呼び出して判定を固定し、
+/// 1 構成の FAIL がほかの構成の測定を隠さないようにする（ロックは呼び出しごとに取り直す）。
+fn run_metal_act_parity(device: Device, label: &str) {
+    let cfg = metal_act_cases()
+        .into_iter()
+        .find(|c| c.label == label)
+        .expect("構成名");
+    run_tape_parity_with(
+        device,
+        std::slice::from_ref(&cfg),
+        3,
+        Some(judge_for_metal_act(device, &cfg)),
+    );
 }
 
 fn flat(t: &Tensor<f32>) -> Vec<f32> {
@@ -2347,6 +2418,37 @@ fn quantity_class_separates_float_discrete_and_premise() {
     assert_eq!(quantity_class("val_accuracy_finite", "require"), "pre");
 }
 
+/// #4606: Sigmoid・GELU の構成を CPU の `fit_on` と同一デバイスの Tape 参照で全量 bit 一致させる
+/// （Metal の構成表を CI で回す）。
+#[test]
+fn cpu_metal_act_cases_match_same_device_tape_reference_bit_exact() {
+    for cfg in metal_act_cases() {
+        run_metal_act_parity(Device::Cpu, cfg.label);
+    }
+}
+
+/// #4606: Metal の活性化構成の判定。REQ-2 は CE かつ登録機材だけで、`LossGrad` にはならない。
+#[test]
+fn judge_for_metal_act_key_limits_req2_to_ce_on_registered_keys() {
+    for cfg in metal_act_cases() {
+        for key in [
+            "metal:Apple M4",
+            "metal:Apple M4 Max",
+            "metal:unknown",
+            "cpu",
+        ] {
+            let j = judge_for_metal_act_key(key, &cfg);
+            assert_ne!(j, Judge::LossGrad, "{} {key}", cfg.label);
+            let want = if cfg.ce && key == "metal:Apple M4" {
+                Judge::Req2
+            } else {
+                Judge::Bits
+            };
+            assert_eq!(j, want, "{} {key}", cfg.label);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 実機テスト（#[ignore]）
 
 // 実機テストは `#[ignore]`。理由は ignore 文字列として cargo の出力に出る。
@@ -2389,10 +2491,49 @@ mod cuda {
 }
 
 // `Device::Metal` は macOS 限定の variant（`tensor-core::device`）のため Linux では Metal のテストを持たない。
-// E1 が Metal の Sigmoid・Tanh・GELU を拒否するため ReLU の構成だけ。
+// M1〜M5 は ReLU の構成だけ（事前登録の RULE を動かさない）。#4606 の Sigmoid・GELU は `act_` で始まる別の関数が見る
+// （Tanh は所有者決定 #4602 で E1 が拒否する）。
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
+
+    /// #4606: Sigmoid・GELU の Metal の `fit_on`（Dense 経路）を同一デバイスの Tape 参照と比べる。構成ごとに
+    /// 関数を分け、1 構成の FAIL がほかの構成の測定を隠さないようにする。
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::act_ -- --ignored --nocapture --test-threads=1"]
+    fn act_fit_on_matches_same_device_tape_reference_sigmoid_mse() {
+        assert_default_gpu_settings();
+        run_metal_act_parity(Device::Metal, "e2_mse_sgd_sigmoid");
+    }
+
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::act_ -- --ignored --nocapture --test-threads=1"]
+    fn act_fit_on_matches_same_device_tape_reference_gelu_mse() {
+        assert_default_gpu_settings();
+        run_metal_act_parity(Device::Metal, "m1_mse_sgd_gelu_shuffle");
+    }
+
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::act_ -- --ignored --nocapture --test-threads=1"]
+    fn act_fit_on_matches_same_device_tape_reference_sigmoid_ce() {
+        assert_default_gpu_settings();
+        run_metal_act_parity(Device::Metal, "m2_ce_sgd_sigmoid_metrics_steplr");
+    }
+
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::act_ -- --ignored --nocapture --test-threads=1"]
+    fn act_fit_on_matches_same_device_tape_reference_gelu_ce() {
+        assert_default_gpu_settings();
+        run_metal_act_parity(Device::Metal, "m3_ce_sgd_gelu_restore");
+    }
+
+    /// 補助: Sigmoid・GELU の構成の CPU `fit` との REQ-2 比較（M2 と同じ扱い）。
+    #[test]
+    #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378::metal::act_ -- --ignored --nocapture --test-threads=1"]
+    fn act_fit_on_matches_cpu_fit_short_run() {
+        assert_default_gpu_settings();
+        run_cpu_fit_parity(Device::Metal, &metal_act_cases(), 3, false);
+    }
 
     #[test]
     #[ignore = "Metal 実機依存（Device が必要）。CI では実行しない。実行: cargo test -p fandhe-ai --release --lib fit_on_parity_tests_4378 -- --ignored --nocapture --test-threads=1"]

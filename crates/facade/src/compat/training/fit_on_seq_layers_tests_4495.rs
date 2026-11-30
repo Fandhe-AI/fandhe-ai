@@ -85,6 +85,58 @@ fn model_c() -> Sequential {
         .unwrap()
 }
 
+/// A の ReLU を Sigmoid へ差し替えた形（#4606。CE）。
+fn model_a_sigmoid() -> Sequential {
+    Sequential::new()
+        .add_embedding(VOCAB, 6, None, 101)
+        .unwrap()
+        .add_linear(6, 8, 102)
+        .unwrap()
+        .add_sigmoid()
+        .add_layer_norm(8, 1e-5)
+        .unwrap()
+        .add_linear(8, 3, 103)
+        .unwrap()
+}
+
+/// A の ReLU を GELU へ差し替えた形（#4606。CE）。
+fn model_a_gelu() -> Sequential {
+    Sequential::new()
+        .add_embedding(VOCAB, 6, None, 101)
+        .unwrap()
+        .add_linear(6, 8, 102)
+        .unwrap()
+        .add_gelu()
+        .add_layer_norm(8, 1e-5)
+        .unwrap()
+        .add_linear(8, 3, 103)
+        .unwrap()
+}
+
+/// C の Tanh を Sigmoid へ差し替えた形（#4606。MSE）。
+fn model_c_sigmoid() -> Sequential {
+    Sequential::new()
+        .add_layer_norm(5, 1e-5)
+        .unwrap()
+        .add_linear(5, 6, 121)
+        .unwrap()
+        .add_sigmoid()
+        .add_linear(6, 2, 122)
+        .unwrap()
+}
+
+/// C の Tanh を GELU へ差し替えた形（#4606。MSE）。
+fn model_c_gelu() -> Sequential {
+    Sequential::new()
+        .add_layer_norm(5, 1e-5)
+        .unwrap()
+        .add_linear(5, 6, 121)
+        .unwrap()
+        .add_gelu()
+        .add_linear(6, 2, 122)
+        .unwrap()
+}
+
 /// D: MHA → MHA（MSE）。
 fn model_d() -> Sequential {
     Sequential::new()
@@ -845,6 +897,8 @@ pub(super) enum RefLayer {
     Emb(Option<usize>),
     Lin,
     Relu,
+    Sigmoid,
+    Gelu,
     Ln(f32),
     Mha(usize),
     Flatten,
@@ -899,6 +953,9 @@ fn ref_forward_spec<'t>(
                     .expect("bias")
             }
             (RefLayer::Relu, Some(h)) => h.relu(),
+            // Var の演算だけを呼ぶ（チェーンの部品 `activation_forward_device_tracked` は使わない。#4606）。
+            (RefLayer::Sigmoid, Some(h)) => h.sigmoid(),
+            (RefLayer::Gelu, Some(h)) => h.gelu().expect("gelu"),
             (RefLayer::Ln(eps), Some(h)) => {
                 slot += 2;
                 h.layer_norm(Some(&v[slot - 2]), Some(&v[slot - 1]), eps)
@@ -1090,6 +1147,155 @@ pub(super) fn compare_tape_retry<T: FitTarget>(
     panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
 }
 
+/// 量ごとの bit 不一致件数・総数・最大絶対差・REQ-2 外れ件数の集計（#4606 の `FIT_ON_SEQ_4606` 行。全量を
+/// 集計してから最後に assert する。1 つの外れで残りの測定が隠れないようにするため）。
+#[derive(Default)]
+struct Tally {
+    total: usize,
+    bit_mismatch: usize,
+    req2_fail: usize,
+    max_abs: f64,
+}
+
+impl Tally {
+    fn add(&mut self, a: f32, b: f32) {
+        self.total += 1;
+        if !same_bits_or_both_nan(a, b) {
+            self.bit_mismatch += 1;
+            self.max_abs = self.max_abs.max((f64::from(a) - f64::from(b)).abs());
+            if !composite_close_f32(a, b) {
+                self.req2_fail += 1;
+            }
+        }
+    }
+
+    fn add_all(&mut self, a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len(), "要素数が一致しない");
+        for (u, w) in a.iter().zip(b) {
+            self.add(*u, *w);
+        }
+    }
+
+    /// `req2` が偽なら bit 不一致が 0、真なら REQ-2 外れが 0 のときだけ合格。
+    fn ok(&self, req2: bool) -> bool {
+        if req2 {
+            self.req2_fail == 0
+        } else {
+            self.bit_mismatch == 0
+        }
+    }
+}
+
+/// 学習バッチ列・`history.loss`・`step_losses`・検証 loss・検証 logits・最終パラメータ・`predict`（CE は予測クラスも）を
+/// `fit_on`（`dev()`）と同一デバイスの Tape 参照で比べる（#4606。`compare_tape_retry` は loss とパラメータだけを
+/// 見るため、既存の判定を変えずに別の入口として足す）。浮動小数点値は bit 一致（NaN はクラス一致）で、`req2` が真の
+/// ときだけ REQ-2 統一複合判定（`composite_close_f32`。tolerance・判定式は不変）。バッチ列・件数・予測クラスは
+/// 完全一致（予測クラスは参照側の首位が分離している入力だけ。§10 (iii)）。bit 一致を外れたら構成・量・件数を
+/// `FIT_ON_SEQ_4606` 行へ出して失敗にし、RULE-mlp-4393 §6 に従って所有者へ戻す（登録・緩和はしない）。
+#[allow(clippy::too_many_arguments)]
+fn compare_tape_full_retry<T: FitTarget>(
+    label: &str,
+    build: fn() -> Sequential,
+    spec: &[RefLayer],
+    loss: Loss,
+    x: &Tensor<f32>,
+    y: &Tensor<T>,
+    val: (&Tensor<f32>, &Tensor<T>),
+    xp: &Tensor<f32>,
+    cfg: FitConfig,
+    req2: bool,
+    ce: bool,
+) {
+    let _g = rng_lock();
+    for _ in 0..8 {
+        let d = run(true, build, loss, x, y, Some(val), cfg, &mut [], &[]).expect("fit_on");
+        let r = tape_reference(build, spec, loss, x, y, Some(val), cfg);
+        if d.batches != r.batches {
+            continue;
+        }
+        assert!(!r.batches.is_empty(), "{label}: 学習バッチが 0 件");
+        let mut rec: Vec<(&str, Tally)> = Vec::new();
+        let mut t = Tally::default();
+        assert_eq!(d.history.loss.len(), r.loss.len(), "{label}: loss 件数");
+        t.add_all(&d.history.loss, &r.loss);
+        rec.push(("loss", t));
+        let mut t = Tally::default();
+        assert_eq!(d.step_losses.len(), r.step_loss.len(), "{label}: step 件数");
+        t.add_all(&d.step_losses, &r.step_loss);
+        rec.push(("step_loss", t));
+        let mut t = Tally::default();
+        assert_eq!(
+            d.history.val_loss.len(),
+            r.val_loss.len(),
+            "{label}: val 件数"
+        );
+        t.add_all(&d.history.val_loss, &r.val_loss);
+        rec.push(("val_loss", t));
+        let mut t = Tally::default();
+        assert_eq!(d.val.len(), r.val_logits.len(), "{label}: 検証バッチ件数");
+        for (a, b) in d.val.iter().zip(&r.val_logits) {
+            assert_eq!(a.logits.shape(), b.shape(), "{label}: val logits 形状");
+            t.add_all(&flat(&a.logits), &flat(b));
+        }
+        rec.push(("val_logits", t));
+        let mut t = Tally::default();
+        assert_eq!(d.params.len(), r.params.len(), "{label}: パラメータ本数");
+        for (i, (a, b)) in d.params.iter().zip(&r.params).enumerate() {
+            assert_eq!(a.shape(), b.shape(), "{label}: param {i} の形状");
+            t.add_all(&flat(a), &flat(b));
+        }
+        rec.push(("final_params", t));
+        // predict: fit_on 後のモデルと、参照の最終重みを載せた同じ構造のモデル。
+        let mut refm = build();
+        refm.apply_parameters(r.params.clone()).expect("apply");
+        let pa = d.model.predict(xp).expect("predict");
+        let pb = refm.predict(xp).expect("predict ref");
+        assert_eq!(pa.shape(), pb.shape(), "{label}: predict 形状");
+        let mut t = Tally::default();
+        t.add_all(&flat(&pa), &flat(&pb));
+        rec.push(("predict", t));
+        let mut classes_ok = true;
+        if ce && super::fit_on_parity_tests_4378::classes_decidable(&pa, &pb) {
+            let c = *pa.shape().last().expect("shape");
+            let arg = |v: &[f32]| -> Vec<usize> {
+                v.chunks(c)
+                    .map(|row| {
+                        (0..c)
+                            .max_by(|i, j| row[*i].total_cmp(&row[*j]))
+                            .expect("row")
+                    })
+                    .collect()
+            };
+            classes_ok = arg(&flat(&pa)) == arg(&flat(&pb));
+        }
+        let mut all_ok = classes_ok;
+        for (name, t) in &rec {
+            println!(
+                "FIT_ON_SEQ_4606 case={label} quantity={name} elems={} bit_mismatch={} max_abs_diff={:e} req2_fail={} verdict={}",
+                t.total,
+                t.bit_mismatch,
+                t.max_abs,
+                t.req2_fail,
+                if t.bit_mismatch == 0 {
+                    "bit-exact"
+                } else if req2 && t.req2_fail == 0 {
+                    "bit-or-composite"
+                } else {
+                    "FAIL"
+                }
+            );
+            all_ok &= t.ok(req2);
+        }
+        println!("FIT_ON_SEQ_4606 case={label} quantity=predict_classes exact={classes_ok}");
+        assert!(
+            all_ok,
+            "{label}: Tape 参照との一致を外れた（RULE-mlp-4393 §6: 所有者へ戻す。上の FIT_ON_SEQ_4606 行を参照）"
+        );
+        return;
+    }
+    panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
+}
+
 fn only_ln_4() -> Sequential {
     Sequential::new().add_layer_norm(4, 1e-5).unwrap()
 }
@@ -1273,6 +1479,74 @@ fn d_fit_on_matches_the_same_device_tape_reference() {
     d_matches_tape_reference();
 }
 
+/// #4606: Sigmoid・GELU の Linear 直後の活性化を含むノード経路（LayerNorm 先頭の MSE。Embedding 先頭の CE）を
+/// 同一デバイスの Tape 参照と比べる。MSE は常に bit 一致。CE は `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2。
+/// Metal は `mod metal` が `dev()` を差し替えて同じ本体を呼ぶ。
+pub(super) fn act_node_mse_matches_tape_reference() {
+    use RefLayer::*;
+    let (x, y) = (fdata(&[11, 5], 0.4), fdata(&[11, 2], 0.5));
+    let (xv, yv) = (fdata(&[6, 5], 0.9), fdata(&[6, 2], 0.3));
+    let xp = fdata(&[6, 5], 1.7);
+    for (label, build, act) in [
+        (
+            "C-sigmoid-tape",
+            model_c_sigmoid as fn() -> Sequential,
+            Sigmoid,
+        ),
+        ("C-gelu-tape", model_c_gelu as fn() -> Sequential, Gelu),
+    ] {
+        compare_tape_full_retry(
+            label,
+            build,
+            &[Ln(1e-5), Lin, act, Lin],
+            Loss::Mse,
+            &x,
+            &y,
+            (&xv, &yv),
+            &xp,
+            FitConfig::new(3, 4),
+            false,
+            false,
+        );
+    }
+}
+
+pub(super) fn act_node_ce_matches_tape_reference() {
+    use RefLayer::*;
+    let (x, y) = (ids(&[11], 0), labels(11, 3));
+    let (xv, yv) = (ids(&[6], 3), labels(6, 3));
+    let xp = ids(&[6], 7);
+    for (label, build, act) in [
+        (
+            "A-sigmoid-tape",
+            model_a_sigmoid as fn() -> Sequential,
+            Sigmoid,
+        ),
+        ("A-gelu-tape", model_a_gelu as fn() -> Sequential, Gelu),
+    ] {
+        compare_tape_full_retry(
+            label,
+            build,
+            &[Emb(None), Lin, act, Ln(1e-5), Lin],
+            Loss::CrossEntropy,
+            &x,
+            &y,
+            (&xv, &yv),
+            &xp,
+            FitConfig::new(3, 4),
+            // CE は CPU では bit 一致のまま。実測済みの GPU 機材キーだけ REQ-2。未登録機材は bit 一致。
+            ce_req2_allowed(dev()),
+            true,
+        );
+    }
+}
+
+#[test]
+fn act_node_fit_on_matches_the_same_device_tape_reference() {
+    act_node_mse_matches_tape_reference();
+    act_node_ce_matches_tape_reference();
+}
+
 // ---------------------------------------------------------------- Metal 実機（#4521）
 
 /// Metal 実機の結合テスト（`#[ignore]`。CI では実行しない）。CPU 版と同じ本体を `dev()` だけ Metal に
@@ -1321,8 +1595,8 @@ pub(super) mod metal {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_first_layer_norm_linear_mse_matches_host_fit() {
-        // `model_c` は Linear の後に Tanh を置く。Metal の `fit_on` は `resident_activations` を閉じたままで
-        // E1 が Tanh を訓練前に拒否するため、Metal では LayerNorm だけの rank 3 構成だけを見る。
+        // `model_c` は Linear の後に Tanh を置く。Metal の Tanh は所有者決定（#4602）で E1 が訓練前に拒否するため、
+        // Metal では LayerNorm だけの rank 3 構成だけを見る（Sigmoid・GELU は #4606 の `metal_node_activation_*`）。
         on_metal(c_rank3_first_layer_norm_sequence_mse_matches_host_fit);
     }
 
@@ -1335,7 +1609,7 @@ pub(super) mod metal {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_seq_layers_match_the_same_device_tape_reference() {
-        // `model_c`（Tanh を含む）は E1 が拒否するため、LayerNorm だけの rank 3 構成で見る。
+        // `model_c`（Tanh を含む）は Metal の E1 が拒否する（所有者決定 #4602）ため、LayerNorm だけの rank 3 構成で見る。
         on_metal(a_matches_tape_reference);
         on_metal(b_matches_tape_reference);
         on_metal(c_rank3_matches_tape_reference);
@@ -1348,5 +1622,19 @@ pub(super) mod metal {
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_early_stopping_decision_matches_host_for_embedding_model() {
         on_metal(early_stopping_decision_matches_host_for_embedding_model);
+    }
+
+    /// #4606: Sigmoid・GELU のノード経路（LayerNorm 先頭の MSE）を同一デバイスの Tape 参照と比べる。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_node_activation_mse_matches_the_same_device_tape_reference() {
+        on_metal(act_node_mse_matches_tape_reference);
+    }
+
+    /// #4606: Sigmoid・GELU のノード経路（Embedding 先頭の CE）。CE は登録機材だけ REQ-2。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_node_activation_ce_matches_the_same_device_tape_reference() {
+        on_metal(act_node_ce_matches_tape_reference);
     }
 }

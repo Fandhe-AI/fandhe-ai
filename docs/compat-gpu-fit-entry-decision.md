@@ -1119,7 +1119,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 
 - **開けたもの**: Metal の `DeviceFitCaps` で `cnn_layers`・`layer_norm`・`embedding`・`multihead_attention` を true にした（表は cfg を外した `metal_fit_caps()` に集約し、Linux CI でも固定する）。#4520 の Mac mini（Apple M4）実測で M1〜M7 が同一デバイスの Tape と bit 一致したことが根拠。
 - **新設ゲート**: (1) `node_chain_adam`（CNN・ノード経路の Adam・AdamW の更新段。CPU だけ true。層フラグから導出しない。E1 の optimizer 検査が store 生成前に `Unsupported`）。Adam 系の Metal 解除は A2 の承認後。(2) `layer_norm_max_hidden`（Metal は `hidden <= 2^24`。`backend-metal` の `LN_DEVICE_MAX_HIDDEN_EXACT_F32` の写し。E1 が層の添字つきで拒否）。
-- **Metal で拒否のまま**: `TransformerEncoder`（`residual_add_device_tracked` が Metal に無い）・`Mean`（`mean_seq_*` が無い）・Sigmoid／Tanh／GELU（`resident_activations`。監査記録 §19.4 は「#4520／#4521 で true」と書くが、本 issue の受け入れ条件と結合テストの範囲外のため false のまま。開けるかは所有者の判断）・MHA 列の CE と Adam・Flatten を含む MHA モデルの検証データ・Adam × 段階 2・3。
+- **Metal で拒否のまま**: `TransformerEncoder`（`residual_add_device_tracked` が Metal に無い）・`Mean`（`mean_seq_*` が無い）・Sigmoid／Tanh／GELU（`resident_activations`。→ #4606 で Sigmoid・GELU を開いた。Tanh は拒否のまま。監査記録 §19.4 は「#4520／#4521 で true」と書くが、本 issue の受け入れ条件と結合テストの範囲外のため false のまま。開けるかは所有者の判断）・MHA 列の CE と Adam・Flatten を含む MHA モデルの検証データ・Adam × 段階 2・3。
 - **E5 扱い（E1 で判定しない）**: MHA の fwd／bwd で Tape 側の GEMM が split-K へ振り向けられる形状は、書き込み前の `Unsupported` になる（`MetalGemm::auto_route_is_split_k` は `pub(crate)`。E1 で拒否するには新しい `pub` かフックが要るため所有者判断）。`fit_on` は `Err` のときホストのモデル・optimizer を呼び出し前の状態へ戻す。
 - **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375` の `metal_caps_*`・`adam_family_is_gated_*`、拒否固定テストの Metal 分の反転）。Metal 実機の `#[ignore]` テストは `fit_on_cnn_tests_4494::metal`（CNN 7 件。同一デバイスの Tape 参照と bit 一致）・`fit_on_seq_layers_tests_4495::metal`・`fit_on_mha_mix_tests_4536::metal`（ホストの CPU `fit` と REQ-2 判定。MHA 列の拒否の bit 不変確認を含む）。
 - **未了（Mac 実測）**: 上記の Metal 実機テストは Linux でコンパイルと clippy（`aarch64-apple-darwin`）を通しただけで未実行。bit 不一致が出た構成は実測を記録してから所有者の決定で REQ-2 判定へ切り替える（測定済みリストは空のまま。判定は緩めていない）。非 MHA 系列モデルの同一デバイス Tape 参照との bit 比較（`compare_tape_retry`・Metal ラッパー）は比較コードを実装済みで、実機での確認は未了（Mac 実測待ち。検証データを使う構成の比較は含まない）。
@@ -1180,3 +1180,12 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   - `seq_d_mha_mha_mse_val`: h2d=31・d2h=16・waits=16・allocs=74（上限 46・31・16。waits は上限ちょうど）
   - CNN と MHA は、診断カウンタを経ない転送を数えていない（上の「観測できない範囲」）。そのため実際の回数はこれより多い可能性がある。
 - **所有者判断として残るもの**: RULE へ C6 行を付属として事前登録するか。実装時のホスト（RTX 3060）は NVRTC を積んでおらず、コンパイルしか確かめていない。
+
+### #4606 の実装結果（Metal の fit_on で Sigmoid・GELU の resident_activations を開く。規範ではない）
+
+- **開けたもの**: `metal_fit_caps()` の `resident_activations` を true にした（Dense 経路・ノード経路・検証データの eval チェーン）。人の作業 #4602 の所有者決定（案 (a)）に従う。
+- **拒否のまま**: Metal の Tanh（専用フラグ `resident_tanh = false`。`resident_activations` から導出しない）・TEL・Mean・Adam × 段階 2・3。ROCm・未登録デバイスは 2 つのフラグとも false。拒否は store 生成前の `Unsupported`（層の添字と活性化名つき）。
+- **テスト**: `fit_on_precheck_tests_4375`（Metal の表が Dense・ノード経路・混在計画で Sigmoid・GELU を受け Tanh を拒否することを Linux CI で固定）、`fit_on_parity_tests_4378` の `metal_act_cases`（SGD の 4 構成。CPU は bit 一致を CI で、Metal は `act_*` を実機で）、`fit_on_seq_layers_tests_4495` の `compare_tape_full_retry`（loss・step loss・val loss・検証 logits・最終パラメータ・`predict`・予測クラスを同一デバイスの Tape 参照と比べる）。CE×Adam×GELU は判定が `LossGrad` で受け入れ条件と合わないため Metal の新テストに含めない。
+- **判定方式**: 浮動小数点値は bit 一致。CE の構成に限り `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2。離散結果は完全一致。
+- **不変**: tolerance・判定式・登録表 3 つ・RULE 2 本・backend・autodiff・シェーダー・依存・公開 API。`unsafe` 純増 0。
+- **Mac 実測**: 未実測（Apple M4 での実行待ち。結果は監査記録 §25 と本節へ追記する）。bit 一致を外れた構成は RULE-mlp-4393 §6 に従って所有者へ戻す。

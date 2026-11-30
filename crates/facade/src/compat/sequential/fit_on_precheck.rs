@@ -464,9 +464,14 @@ pub(in crate::compat) struct DeviceFitCaps {
     pub(in crate::compat) memory_ops: bool,
     /// 常駐チェーンの Sigmoid・Tanh・Gelu 用フック（`activation_forward_device_tracked` と
     /// backward）を実装するか。ROCm は既定の `Unsupported` のまま（#4376 の暫定エラーに
-    /// 落とさず E1 で拒否する）。Metal は部品を実装済み（#4522）だが、本 issue（#4521）の範囲外のため
-    /// `false` のままにする（開けるかは所有者判断。決定記録 §17）。
+    /// 落とさず E1 で拒否する）。Metal は部品を #4522 で実装済みで、#4606 で Sigmoid・Gelu について
+    /// 開けた（`fit_on` の層の結合テストを足したうえで。決定記録 §17）。Tanh は `resident_tanh` で別に
+    /// 判定する。
     pub(in crate::compat) resident_activations: bool,
+    /// 常駐チェーンの Tanh を受けるか（`resident_activations` が真のデバイスだけで意味を持つ）。
+    /// 所有者決定（#4602）で Metal の Tanh は開けない。`resident_activations` を開いても Tanh を
+    /// 黙って開かないための専用フラグで、他のフラグから導出しない。
+    pub(in crate::compat) resident_tanh: bool,
     /// 常駐チェーンの LayerNorm ノード（forward・backward 部品）を実装するか（イシュー #4495。
     /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA は #4510、Metal は #4521 で解除済み）。
     pub(in crate::compat) layer_norm: bool,
@@ -513,13 +518,14 @@ pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize = 1 << 24;
 /// 検査できるよう cfg を外した関数に切り出す（非テストの Linux ビルドでは dead_code を避けて除外）。
 /// 段階 2・3 の層（Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・MHA）は #4520 の Mac 実測で
 /// 同一デバイスの Tape と bit 一致したため開く。`transformer_encoder`・`mean` は Metal に部品
-/// （`residual_add_device_tracked`・`mean_seq_*`）がなく、`resident_activations` は本 issue の範囲外のため
-/// false のまま。
+/// （`residual_add_device_tracked`・`mean_seq_*`）がなく false のまま。活性化は #4606 で Sigmoid・Gelu
+/// だけ開け（`resident_activations`）、Tanh は所有者決定（#4602）で拒否のまま（`resident_tanh = false`）。
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::compat) fn metal_fit_caps() -> DeviceFitCaps {
     DeviceFitCaps {
         memory_ops: true,
-        resident_activations: false,
+        resident_activations: true,
+        resident_tanh: false,
         layer_norm: true,
         embedding: true,
         multihead_attention: true,
@@ -536,6 +542,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
         Device::Cpu => DeviceFitCaps {
             memory_ops: true,
             resident_activations: true,
+            resident_tanh: true,
             layer_norm: true,
             embedding: true,
             multihead_attention: true,
@@ -552,6 +559,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
         Device::Cuda(_) => DeviceFitCaps {
             memory_ops: true,
             resident_activations: true,
+            resident_tanh: true,
             layer_norm: true,
             embedding: true,
             multihead_attention: true,
@@ -569,6 +577,7 @@ pub(in crate::compat) fn device_fit_caps(device: Device) -> DeviceFitCaps {
         _ => DeviceFitCaps {
             memory_ops: false,
             resident_activations: false,
+            resident_tanh: false,
             layer_norm: false,
             embedding: false,
             multihead_attention: false,
@@ -744,40 +753,55 @@ impl FitOnLayerPlan {
         device: Device,
         ctx: &str,
     ) -> Result<(), BackendError> {
-        // ノード経路（#4495）の Linear 直後の活性化も同じ能力フラグで判定する。
-        if let Some(nodes) = &self.nodes {
-            if device_fit_caps(device).resident_activations {
+        self.check_device_activations_with_caps(device_fit_caps(device), ctx)
+    }
+
+    /// [`Self::check_device_activations`] の能力表を引数で受ける版（Linux CI から Metal の表を
+    /// 検査するため。`check_device_layers_with_caps` と同じ型。#4606）。ノード経路・Dense 経路の
+    /// 両方に同じ規則を掛ける: Sigmoid・Gelu は `resident_activations`、Tanh はさらに `resident_tanh` が要る。
+    pub(in crate::compat) fn check_device_activations_with_caps(
+        &self,
+        caps: DeviceFitCaps,
+        ctx: &str,
+    ) -> Result<(), BackendError> {
+        let check = |layer_index: usize, act: Activation| -> Result<(), BackendError> {
+            let needs_hook = matches!(
+                act,
+                Activation::Sigmoid | Activation::Tanh | Activation::Gelu
+            );
+            if !needs_hook
+                || caps.resident_activations && (act != Activation::Tanh || caps.resident_tanh)
+            {
                 return Ok(());
             }
+            if caps.resident_activations {
+                // 活性化フック自体は開いているが Tanh だけ閉じているデバイス（Metal。所有者決定 #4602）。
+                return Err(unsupported(format!(
+                    "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスでは Tanh を開いていない\
+                     ため GPU の学習ループでは未対応（所有者決定 #4602。暗黙の CPU フォールバックはしない）"
+                )));
+            }
+            Err(unsupported(format!(
+                "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスのバックエンドが\
+                 常駐チェーンの活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）"
+            )))
+        };
+        // ノード経路（#4495）の Linear 直後の活性化も同じ能力フラグで判定する。
+        if let Some(nodes) = &self.nodes {
             for n in nodes {
                 if let FitOnNode::Linear {
                     layer_index,
-                    activation: act @ (Activation::Sigmoid | Activation::Tanh | Activation::Gelu),
+                    activation,
                     ..
                 } = *n
                 {
-                    return Err(unsupported(format!(
-                        "{ctx}: 層 {layer_index}（Linear 直後の活性化 {act:?}）はこのデバイスのバックエンドが\
-                         常駐チェーンの活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）"
-                    )));
+                    check(layer_index, activation)?;
                 }
             }
             return Ok(());
         }
-        if device_fit_caps(device).resident_activations {
-            return Ok(());
-        }
         for s in &self.steps {
-            if matches!(
-                s.activation,
-                Activation::Sigmoid | Activation::Tanh | Activation::Gelu
-            ) {
-                return Err(unsupported(format!(
-                    "{ctx}: 層 {}（Linear 直後の活性化 {:?}）はこのデバイスのバックエンドが常駐チェーンの\
-                     活性化フックを実装しないため GPU の学習ループでは未対応（決定記録 §4 E1・§6）",
-                    s.layer_index, s.activation
-                )));
-            }
+            check(s.layer_index, s.activation)?;
         }
         Ok(())
     }

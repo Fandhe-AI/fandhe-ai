@@ -57,7 +57,7 @@ let history = model.fit_on(device, &x, &y, FitConfig::new(3, 4))?;
 | デバイス | 対応する活性化 |
 |---|---|
 | CPU・CUDA | `ReLU`・`Sigmoid`・`Tanh`・`GELU` のすべて |
-| Metal | `ReLU` のみ。`Sigmoid`・`Tanh`・`GELU` は `Unsupported` |
+| Metal | `ReLU`・`Sigmoid`・`GELU`。`Tanh` は `Unsupported` |
 | ROCm（`Device::Rocm`） | 未対応（`Unsupported`） |
 
 ### CNN の対応範囲（CPU・CUDA・Metal）
@@ -96,7 +96,7 @@ ROCm は `Unsupported` です。
 
 - 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
   `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU・CUDA・Metal だけ**、上の構成に限って対応しています。
-  ROCm では `Unsupported` です。Metal の `Sigmoid`・`Tanh`・`GELU` は引き続き `Unsupported` です
+  ROCm では `Unsupported` です。Metal の `Tanh` は引き続き `Unsupported` です
   `add_transformer_encoder` と `Mean` は CPU だけ、下の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、

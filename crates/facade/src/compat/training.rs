@@ -3512,13 +3512,14 @@ impl Sequential {
     /// `save_best_only = false` のときに取得する。取得に失敗したら `Err` で、最良値を確定せず
     /// ファイルも書かない）。`Ema`・`Swa` は `Unsupported`。
     /// 検証データ・metrics の評価（GPU 上のチェーン）は Linear と ReLU に加え、Sigmoid・Tanh・GELU にも
-    /// 対応する。ただし Sigmoid・Tanh・GELU は CPU・CUDA でだけ使える（Metal・ROCm は層検査が拒否する）
+    /// 対応する。ただし Sigmoid・GELU は CPU・CUDA・Metal、Tanh は CPU・CUDA でだけ使える（Metal の Tanh と ROCm は層検査が拒否する。
+    /// Metal の Tanh は所有者決定 #4602）
     /// （新しい公開入口は足さない。`evaluate`・`predict` の GPU 版は `fit_on` 系の内部経路）。
     ///
     /// **段階 3（#4495。`Device::Cpu`・#4510 から `Device::Cuda`・#4521 から `Device::Metal`）**: `LayerNorm`・
     /// `Embedding`・`MultiheadAttention`（`batch_first = true`）を含むモデルも学習・検証できる（CUDA・Metal は
     /// SGD〈momentum = 0〉だけで、Adam・AdamW、`TransformerEncoder`、`Mean` は `Unsupported` のまま。
-    /// Metal は Sigmoid・Tanh・GELU も `Unsupported`、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
+    /// Metal は Tanh が `Unsupported`（Sigmoid・GELU は #4606 で対応）、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
     /// 受理する構成は、Embedding は先頭にだけ置き（x は ids の f32 整数値で rank 1 か 2）、LayerNorm・Linear が
     /// 続く列（Linear の直後に活性化 1 つ。LayerNorm の直後には置けない）か、MultiheadAttention だけの列
     /// （x・y は rank 3）。MHA と Linear・LayerNorm・Embedding の混在、系列出力（rank 3）や MHA 列と
