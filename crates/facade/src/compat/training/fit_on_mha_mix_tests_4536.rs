@@ -323,7 +323,19 @@ fn compare_tape_with_val_and_callbacks(
         for (e, (a, b)) in d.history.loss.iter().zip(&r.loss).enumerate() {
             check(&format!("epoch {e} loss"), *a, *b);
         }
-        assert!(d.step_losses.len() <= r.step_loss.len(), "{label}");
+        // 参照は全 epoch 分を回すため、1 epoch あたりの件数 × 実行 epoch 数が期待件数（完全一致）。
+        let ref_epochs = r.loss.len();
+        assert_eq!(r.batches.len() % ref_epochs, 0, "{label}: 参照バッチ件数");
+        assert_eq!(
+            steps,
+            r.batches.len() / ref_epochs * n,
+            "{label}: 学習バッチ件数"
+        );
+        assert_eq!(
+            d.step_losses.len(),
+            r.step_loss.len() / ref_epochs * n,
+            "{label}: step_loss 件数"
+        );
         for (a, b) in d.step_losses.iter().zip(&r.step_loss) {
             check("step_loss", *a, *b);
         }
@@ -333,16 +345,18 @@ fn compare_tape_with_val_and_callbacks(
             for (a, b) in d.history.val_loss.iter().zip(&r.val_loss) {
                 check("val_loss", *a, *b);
             }
-            assert!(d.val.len() <= r.val_logits.len(), "{label}: 検証バッチ件数");
+            assert_eq!(r.val_logits.len() % ref_epochs, 0, "{label}: 参照検証件数");
+            assert_eq!(
+                d.val.len(),
+                r.val_logits.len() / ref_epochs * n,
+                "{label}: 検証バッチ件数"
+            );
+            assert!(!d.val.is_empty(), "{label}: 検証バッチが空");
             for (a, b) in d.val.iter().zip(&r.val_logits) {
-                for (u, w) in a
-                    .logits
-                    .contiguous()
-                    .as_slice()
-                    .expect("slice")
-                    .iter()
-                    .zip(b.contiguous().as_slice().expect("slice"))
-                {
+                let (la, lb) = (a.logits.contiguous(), b.contiguous());
+                let (sa, sb) = (la.as_slice().expect("slice"), lb.as_slice().expect("slice"));
+                assert_eq!(sa.len(), sb.len(), "{label}: 検証 logits 要素数");
+                for (u, w) in sa.iter().zip(sb) {
                     check("val logits", *u, *w);
                 }
             }
