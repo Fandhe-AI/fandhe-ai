@@ -15,7 +15,7 @@ use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_onnx_interop::onnx::autograd::{
     AutogradError, AutogradValue, BindOptions, BoundGraph,
 };
-use fandhe_ai_onnx_interop::onnx::graph::{Graph, build_graph};
+use fandhe_ai_onnx_interop::onnx::graph::{Graph, RawTensor, build_graph};
 use fandhe_ai_onnx_interop::onnx::interp::{self, Value};
 use fandhe_ai_onnx_interop::onnx::proto::{AttributeProto, ModelProto, NodeProto, attribute_type};
 use fandhe_ai_tensor_core::Tensor;
@@ -569,6 +569,162 @@ fn unknown_feed_is_rejected() {
     );
     let err = bound.run(feeds).unwrap_err();
     assert!(matches!(err, AutogradError::UnknownFeed { .. }));
+}
+
+// ====== 必須入力の判定（`Graph::required_inputs` との一致。イシュー #4447） ======
+
+/// `inputs` と `Add(x, w) -> y` を持つグラフ。`w` は `with_init` のとき initializer
+/// （feed で上書き可能な任意入力）になる。重複・空名の数え方の検証にも使う。
+fn shadowed_input_graph(inputs: Vec<&str>, with_init: bool) -> Graph {
+    let mut initializers = HashMap::new();
+    if with_init {
+        initializers.insert(
+            "w".to_string(),
+            RawTensor::F32 {
+                data: vec![10.0, 20.0],
+                shape: vec![2],
+            },
+        );
+    }
+    Graph {
+        nodes: vec![node("Add", vec!["x", "w"], vec!["y"])],
+        initializers,
+        inputs: inputs.into_iter().map(String::from).collect(),
+        outputs: vec!["y".to_string()],
+    }
+}
+
+fn var_out(out: &HashMap<String, AutogradValue<'_>>, name: &str) -> Vec<f32> {
+    match &out[name] {
+        AutogradValue::Var(v) => v.value().contiguous().as_slice().unwrap().to_vec(),
+        AutogradValue::Const(_) => panic!("Var を期待した"),
+    }
+}
+
+#[test]
+fn run_does_not_require_feed_for_input_shadowed_by_initializer() {
+    let graph = shadowed_input_graph(vec!["x", "w"], true);
+    let x = f32(vec![1.0, 2.0], &[2]);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let mut feeds = HashMap::new();
+    feeds.insert("x".to_string(), AutogradValue::Var(tape.var(&x)));
+    let out = bound.run(feeds).unwrap();
+    let actual = var_out(&out, "y");
+    assert_eq!(actual, vec![11.0, 22.0]);
+
+    let mut ifeeds = HashMap::new();
+    ifeeds.insert("x".to_string(), Value::F32(x));
+    let expected = as_f32_vec(&interp::run(&graph, ifeeds).unwrap()["y"]);
+    for (e, a) in expected.iter().zip(actual.iter()) {
+        assert_eq!(e.to_bits(), a.to_bits());
+    }
+}
+
+#[test]
+fn run_feed_overrides_initializer_with_same_name() {
+    let graph = shadowed_input_graph(vec!["x", "w"], true);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let mut feeds = HashMap::new();
+    feeds.insert(
+        "x".to_string(),
+        AutogradValue::Var(tape.var(&f32(vec![1.0, 2.0], &[2]))),
+    );
+    feeds.insert(
+        "w".to_string(),
+        AutogradValue::Var(tape.var(&f32(vec![100.0, 200.0], &[2]))),
+    );
+    let out = bound.run(feeds).unwrap();
+    assert_eq!(var_out(&out, "y"), vec![101.0, 202.0]);
+}
+
+#[test]
+fn run_reports_missing_feed_for_non_initializer_input_by_name() {
+    let graph = shadowed_input_graph(vec!["x", "w"], true);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let err = bound.run(HashMap::new()).unwrap_err();
+    assert!(matches!(err, AutogradError::MissingFeed { ref input } if input == "x"));
+}
+
+#[test]
+fn run_checks_missing_feed_before_unknown_feed() {
+    let graph = shadowed_input_graph(vec!["x", "w"], true);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let mut feeds = HashMap::new();
+    feeds.insert(
+        "bogus".to_string(),
+        AutogradValue::Var(tape.var(&f32(vec![1.0], &[1]))),
+    );
+    let err = bound.run(feeds).unwrap_err();
+    assert!(matches!(err, AutogradError::MissingFeed { ref input } if input == "x"));
+}
+
+#[test]
+fn forward_counts_only_non_initializer_inputs() {
+    let x = f32(vec![1.0, 2.0], &[2]);
+    let graph = shadowed_input_graph(vec!["x", "w"], true);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let actual = bound.forward(&tape.var(&x)).unwrap().to_tensor();
+    let mut ifeeds = HashMap::new();
+    ifeeds.insert("x".to_string(), Value::F32(x));
+    let expected = as_f32_vec(&interp::run(&graph, ifeeds).unwrap()["y"]);
+    let actual = actual.contiguous().as_slice().unwrap().to_vec();
+    for (e, a) in expected.iter().zip(actual.iter()) {
+        assert_eq!(e.to_bits(), a.to_bits());
+    }
+
+    // initializer なしなら `w` も必須入力で、入力 2 個として拒否される。
+    let graph = shadowed_input_graph(vec!["x", "w"], false);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let err = bound
+        .forward(&tape.var(&f32(vec![1.0, 2.0], &[2])))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AutogradError::NotSingleInputOutput {
+            inputs: 2,
+            outputs: 1
+        }
+    ));
+}
+
+#[test]
+fn forward_counts_duplicate_and_empty_input_names_as_declared() {
+    let relu = |inputs: Vec<&str>, with_init: bool| {
+        let mut g = shadowed_input_graph(inputs, with_init);
+        g.nodes = vec![node("Relu", vec!["x"], vec!["y"])];
+        g
+    };
+    let xv = f32(vec![1.0, -2.0], &[2]);
+
+    // 重複は正規化せず 2 個として数える。空名も同様。
+    for inputs in [vec!["x", "x"], vec!["", "x"]] {
+        let graph = relu(inputs, false);
+        assert_eq!(graph.required_inputs().count(), 2);
+        let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+        let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+        let err = bound.forward(&tape.var(&xv)).unwrap_err();
+        assert!(matches!(
+            err,
+            AutogradError::NotSingleInputOutput {
+                inputs: 2,
+                outputs: 1
+            }
+        ));
+    }
+
+    // initializer と同名の入力は重複していても数えない。
+    let graph = relu(vec!["w", "x", "w"], true);
+    assert_eq!(graph.required_inputs().count(), 1);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
+    let out = bound.forward(&tape.var(&xv)).unwrap().to_tensor();
+    assert_eq!(out.contiguous().as_slice().unwrap(), &[1.0, 0.0]);
 }
 
 /// `BindOptions::with_trainable` に typo（存在しない initializer 名）を渡すと
