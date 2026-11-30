@@ -32,6 +32,7 @@ cat <<'EOT'
   check-cross-cpu-tests       scripts/check-cross.sh cpu-tests          backend-cpu の cfg(test) 限定コード型検査
   check-cross-rocm-tests      scripts/check-cross.sh rocm-tests         backend-rocm の cfg 分岐を macOS ターゲットで型検査
   check-cross-windows-interop scripts/check-cross.sh windows-interop    Windows ターゲット clippy
+  check-cross-facade-tests    scripts/check-cross.sh facade-tests       facade の lib・テストを macOS ターゲットで型検査
   doc-warnings                scripts/doc-warnings.sh                   rustdoc 警告ゲート
   deny                        scripts/deny.sh                           cargo-deny 依存監査
   deps-forbidden              scripts/ci-checks.sh deps-forbidden       依存禁止リストの混入検査

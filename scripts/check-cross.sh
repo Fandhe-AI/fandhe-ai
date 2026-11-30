@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # クロスターゲットの型検査・lint（make check-cross-*）。cargo check / clippy はリンクを
 # 行わないため、対象 OS の SDK が無い Linux 上でも成立する。
-# usage: check-cross.sh <metal-tests|cpu-tests|rocm-tests|windows-interop>
+# usage: check-cross.sh <metal-tests|cpu-tests|rocm-tests|windows-interop|facade-tests>
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib.sh
@@ -42,8 +42,19 @@ case "${1:-}" in
     cargo clippy -p fandhe-ai-onnx-interop --lib --tests --locked --target x86_64-pc-windows-msvc -- -D warnings
     cargo clippy -p fandhe-ai --lib --tests --locked --target x86_64-pc-windows-msvc -- -D warnings
     ;;
+  facade-tests)
+    # イシュー #4620（決定記録 D4・docs/compat-model-io-support-query-decision.md §6）:
+    # 保存・復元の公開判定（compat::model_save_supported／model_load_supported）の
+    # const assert と cfg なし一致テスト（tests/compat_model_io_support.rs）を macOS
+    # ターゲットでも型検査する（ci.yml の build ジョブと同一コマンド）。
+    # aarch64-unknown-linux-gnu は ureq → native-tls の vendored OpenSSL が C のクロス
+    # ビルド（aarch64-linux-gnu-gcc）を要し、クロス gcc 非搭載の環境では build script が
+    # 失敗するため本サブコマンドの対象外（2026-11-30 の所有者判断で現状維持・GB10 実機に委ねる。同 doc §6 に記録）。
+    ensure_rust_target aarch64-apple-darwin
+    cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin
+    ;;
   *)
-    echo "usage: $(basename "$0") <metal-tests|cpu-tests|windows-interop>" >&2
+    echo "usage: $(basename "$0") <metal-tests|cpu-tests|rocm-tests|windows-interop|facade-tests>" >&2
     exit 2
     ;;
 esac
