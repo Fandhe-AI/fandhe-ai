@@ -160,15 +160,13 @@ fn sigmoid_lookalike_layers_are_rejected_as_unsupported() {
         let layers: Vec<Box<dyn Module>> = vec![layer];
         let err =
             export_nn::export_parts_from_layers(&layers).expect_err("似た名前の層は未対応のはず");
-        assert!(
-            matches!(
-                err,
-                ExportError::UnsupportedLayer {
-                    index: 0,
-                    layer_kind: "unknown",
-                }
-            ),
-            "{name}: 予期しないエラー: {err:?}"
+        assert_eq!(
+            err,
+            ExportError::UnsupportedLayer {
+                index: 0,
+                layer_kind: name,
+            },
+            "{name}: 予期しないエラー"
         );
     }
 }
@@ -287,7 +285,7 @@ fn gelu_tanh_is_rejected_as_unsupported() {
             err,
             ExportError::UnsupportedLayer {
                 index: 0,
-                layer_kind: "unknown",
+                layer_kind: "GeluTanh",
             }
         ),
         "予期しないエラー: {err:?}"
@@ -305,7 +303,7 @@ fn log_softmax_is_rejected_as_unsupported() {
             err,
             ExportError::UnsupportedLayer {
                 index: 0,
-                layer_kind: "unknown",
+                layer_kind: "LogSoftmax",
             }
         ),
         "予期しないエラー: {err:?}"

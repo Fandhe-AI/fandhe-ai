@@ -199,8 +199,8 @@ op マッピング表自体（§2）は変更しない。
   fail-closed に拒否する（`layer_kind` は既存 8 フック〈`as_conv2d` は
   対応層化したため報告対象から除く・`as_conv1d`／`as_rms_norm`／
   `as_batch_norm1d`／`as_batch_norm2d`／`as_embedding`／
-  `as_multihead_attention`〉で判別できる範囲のみ具体名を報告し、
-  それ以外は `"unknown"`）。
+  `as_multihead_attention`〉で判別できるものは具体名を報告し、
+  それ以外は `Module::type_name` の短縮名〈`MaxPool2d`・`Tanh` 等。#4638〉）。
 - **`autodiff` API バージョン制約について**: `crates/onnx-interop/
   Cargo.toml` の `fandhe-ai-autodiff = { version = "=0.9.0", .. }`
   （通常依存。§15.7 承認事項 1 を適用済み）は単一クレート

@@ -699,8 +699,8 @@ pub enum OnnxError {
     /// [`OnnxModel::from_sequential`] が対応しない層（`Linear`／`ReLU`
     /// 以外）を含む場合の拒否（`ExportError::UnsupportedLayer`。イシュー
     /// #2037・承認事項 4）。`layer_kind` は `Module` trait の既存
-    /// ダウンキャストフックで判別できる範囲のみ具体名を報告し、それ
-    /// 以外は `"unknown"`（`export_nn` モジュール doc 参照）。
+    /// ダウンキャストフックで判別できるものは具体名、それ
+    /// 以外は `Module::type_name` の短縮名（`MaxPool2d` 等。#4638。`export_nn` モジュール doc 参照）。
     UnsupportedLayer { index: usize, layer_kind: String },
     /// 上記以外のモデル構築時エラー（トポロジ矛盾・形状不正・名前重複
     /// 等。`GraphError` の `Display` 文字列を保持する）、または上記以外

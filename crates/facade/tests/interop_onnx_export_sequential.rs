@@ -239,7 +239,7 @@ fn empty_sequential_is_rejected_with_invalid_model() {
     );
 }
 
-/// e-2. `Tanh` を含む `Sequential` は `layer_kind == "unknown"` の
+/// e-2. `Tanh` を含む `Sequential` は `layer_kind` が層名 の
 ///      `OnnxError::UnsupportedLayer`（該当層の index 付き）で拒否
 ///      される。ONNX opset 17 に対応する演算はあるが、
 ///      `Module::as_gelu`／`as_softmax` と同型のフックを
@@ -256,8 +256,8 @@ fn sequential_with_tanh_is_rejected_with_unsupported_layer() {
         OnnxError::UnsupportedLayer { index, layer_kind } => {
             assert_eq!(index, 1, "Tanh は index=1（Linear の次）のはず");
             assert_eq!(
-                layer_kind, "unknown",
-                "Tanh は判別フック非対応のため unknown のはず"
+                layer_kind, "Tanh",
+                "Tanh は判別フック非対応のため型名の短縮名になるはず"
             );
         }
         other => panic!("UnsupportedLayer を期待したが {other:?}"),
@@ -325,7 +325,7 @@ fn relu_then_sigmoid_is_bit_identical() {
 }
 
 /// `Hardsigmoid`／`LogSigmoid` は ONNX `Sigmoid` と別物のため、`as_sigmoid` が
-/// 漏れていないことを確認する（`Tanh` と同型に `unknown` で拒否）。
+/// 漏れていないことを確認する（`Tanh` と同型に 層名で拒否）。
 #[test]
 fn sequential_with_hardsigmoid_is_rejected_with_unsupported_layer() {
     let model = Sequential::new()
@@ -335,7 +335,7 @@ fn sequential_with_hardsigmoid_is_rejected_with_unsupported_layer() {
     match OnnxModel::from_sequential(&model).unwrap_err() {
         OnnxError::UnsupportedLayer { index, layer_kind } => {
             assert_eq!(index, 1);
-            assert_eq!(layer_kind, "unknown");
+            assert_eq!(layer_kind, "Hardsigmoid");
         }
         other => panic!("UnsupportedLayer を期待したが {other:?}"),
     }
@@ -350,7 +350,7 @@ fn sequential_with_log_sigmoid_is_rejected_with_unsupported_layer() {
     match OnnxModel::from_sequential(&model).unwrap_err() {
         OnnxError::UnsupportedLayer { index, layer_kind } => {
             assert_eq!(index, 1);
-            assert_eq!(layer_kind, "unknown");
+            assert_eq!(layer_kind, "LogSigmoid");
         }
         other => panic!("UnsupportedLayer を期待したが {other:?}"),
     }
@@ -464,7 +464,7 @@ fn run_with_wrong_feed_name_returns_missing_feed() {
 }
 
 /// e-7. `Softmax`／`Flatten`（イシュー #2065）を含む `Sequential` も
-///      `layer_kind == "unknown"` の `OnnxError::UnsupportedLayer` で
+///      `layer_kind` が層名 の `OnnxError::UnsupportedLayer` で
 ///      拒否される（`onnx-interop::onnx::export_nn::layer_kind_name` の
 ///      catch-all 分岐。`Sigmoid`／`Tanh` と同型・onnx-interop 側の
 ///      コード変更なしの回帰ガード。`docs/onnx-export-op-mapping.md`
@@ -483,8 +483,8 @@ fn sequential_with_softmax_and_flatten_is_rejected_with_unsupported_layer() {
         OnnxError::UnsupportedLayer { index, layer_kind } => {
             assert_eq!(index, 2, "Flatten は index=2（Linear,ReLU の次）のはず");
             assert_eq!(
-                layer_kind, "unknown",
-                "Flatten は判別フック非対応のため unknown のはず"
+                layer_kind, "Flatten",
+                "Flatten は判別フック非対応のため型名の短縮名になるはず"
             );
         }
         other => panic!("UnsupportedLayer を期待したが {other:?}"),
@@ -520,7 +520,7 @@ fn sequential_with_softshrink_is_rejected_with_unsupported_layer() {
     );
 }
 
-/// BatchNorm3d も ONNX export 非対応（イシュー #3820・#3750 §11。`layer_kind_name` は変えない）。
+/// BatchNorm3d も ONNX export 非対応（イシュー #3820・#3750 §11）。
 /// `UnsupportedLayer` で fail-closed。
 #[test]
 fn sequential_with_batch_norm3d_is_rejected_with_unsupported_layer() {
@@ -534,7 +534,7 @@ fn sequential_with_batch_norm3d_is_rejected_with_unsupported_layer() {
     );
 }
 
-/// 3D 適応プーリングも ONNX export 非対応（イシュー #3824・#3750 §11。`layer_kind_name` は変えない）。
+/// 3D 適応プーリングも ONNX export 非対応（イシュー #3824・#3750 §11）。
 #[test]
 fn sequential_with_adaptive_avg_pool3d_is_rejected_with_unsupported_layer() {
     let model = Sequential::new()
@@ -560,7 +560,7 @@ fn sequential_with_adaptive_max_pool3d_is_rejected_with_unsupported_layer() {
     );
 }
 
-/// FractionalMaxPool も ONNX export 非対応（イシュー #3827・#3750 §11。`layer_kind_name` は変えない）。
+/// FractionalMaxPool も ONNX export 非対応（イシュー #3827・#3750 §11）。
 #[test]
 fn sequential_with_fractional_max_pool_is_rejected_with_unsupported_layer() {
     let m2 = Sequential::new()
@@ -575,5 +575,75 @@ fn sequential_with_fractional_max_pool_is_rejected_with_unsupported_layer() {
             matches!(err, OnnxError::UnsupportedLayer { index: 0, .. }),
             "UnsupportedLayer(index=0) を期待したが {err:?}"
         );
+    }
+}
+
+/// e-9. 判別フックを持たない未対応層は `layer_kind` に層名（`Module::type_name`
+///      の短縮名）が入り、`"unknown"` にならない（イシュー #4638。ハンズオン検証の
+///      改善点 6）。判別フックを持つ層の既存名（`Conv1d`・`BatchNorm1d` 等）も不変。
+///      単独の `Sequential`（先頭層）に 1 層ずつ入れて `index == 0` で拒否される。
+#[test]
+fn unsupported_layers_report_their_type_name_issue_4638() {
+    type Build = fn() -> Sequential;
+    let cases: Vec<(&str, Build)> = vec![
+        ("Tanh", || Sequential::new().add_tanh()),
+        ("Silu", || Sequential::new().add_silu()),
+        ("Hardswish", || Sequential::new().add_hardswish()),
+        ("LeakyRelu", || Sequential::new().add_leaky_relu(0.1)),
+        ("Elu", || Sequential::new().add_elu(1.0)),
+        ("LogSoftmax", || Sequential::new().add_log_softmax(1)),
+        ("GeluTanh", || Sequential::new().add_gelu_tanh()),
+        ("Mish", || Sequential::new().add_mish()),
+        ("Relu6", || Sequential::new().add_relu6()),
+        ("Selu", || Sequential::new().add_selu()),
+        ("Softsign", || Sequential::new().add_softsign()),
+        ("Hardsigmoid", || Sequential::new().add_hardsigmoid()),
+        ("LogSigmoid", || Sequential::new().add_log_sigmoid()),
+        ("Tanhshrink", || Sequential::new().add_tanhshrink()),
+        ("Flatten", || Sequential::new().add_flatten(1, 1)),
+        ("Dropout", || Sequential::new().add_dropout(0.5).unwrap()),
+        ("Dropout2d", || {
+            Sequential::new().add_dropout2d(0.5).unwrap()
+        }),
+        ("AlphaDropout", || {
+            Sequential::new().add_alpha_dropout(0.5).unwrap()
+        }),
+        ("MaxPool2d", || {
+            Sequential::new()
+                .add_max_pool2d([2, 2], None, [0, 0], [1, 1])
+                .unwrap()
+        }),
+        ("MaxPool1d", || {
+            Sequential::new().add_max_pool1d(2, None, 0, 1).unwrap()
+        }),
+        ("AvgPool2d", || {
+            Sequential::new()
+                .add_avg_pool2d([2, 2], None, [0, 0], true)
+                .unwrap()
+        }),
+        ("Conv1d", || {
+            Sequential::new()
+                .add_conv1d(1, 1, 1, 1, 0, 1, 1, 0x4638_0001)
+                .unwrap()
+        }),
+        ("BatchNorm1d", || {
+            Sequential::new().add_batch_norm1d(2, 1e-5, 0.1).unwrap()
+        }),
+        ("Embedding", || {
+            Sequential::new()
+                .add_embedding(4, 2, None, 0x4638_0002)
+                .unwrap()
+        }),
+    ];
+    for (expected, build) in cases {
+        let model = build();
+        match OnnxModel::from_sequential(&model).unwrap_err() {
+            OnnxError::UnsupportedLayer { index, layer_kind } => {
+                assert_eq!(index, 0, "{expected}: index");
+                assert_eq!(layer_kind, expected, "{expected}: layer_kind");
+                assert_ne!(layer_kind, "unknown");
+            }
+            other => panic!("{expected}: UnsupportedLayer を期待したが {other:?}"),
+        }
     }
 }

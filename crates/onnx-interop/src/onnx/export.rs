@@ -135,7 +135,7 @@ pub enum ExportError {
     /// (2) 対応済みの層でも、先行層から確定した入力ランクと矛盾する（`Transpose` の
     /// ランク未確定を含む。イシュー #4404）。
     /// `layer_kind` は `layer_kind_name` が既存ダウンキャストフックで判別できる場合に
-    /// 具体名を返し、判別できなければ `"unknown"`（調べるフックの種類は実装に従い、ここでは固定しない）。
+    /// 具体名を返し、判別できなければ `Module::type_name` の短縮名（#4638。調べるフックの種類は実装に従い、ここでは固定しない）。
     UnsupportedLayer {
         index: usize,
         layer_kind: &'static str,

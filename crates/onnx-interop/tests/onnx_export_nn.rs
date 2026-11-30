@@ -320,7 +320,7 @@ fn unsupported_layer_is_rejected_with_index_and_unknown_kind() {
         err,
         ExportError::UnsupportedLayer {
             index: 1,
-            layer_kind: "unknown",
+            layer_kind: "Tanh",
         }
     );
 }
@@ -350,7 +350,7 @@ fn unsupported_layer_after_supported_prefix_does_not_return_partial_graph() {
         err,
         ExportError::UnsupportedLayer {
             index: 2,
-            layer_kind: "unknown",
+            layer_kind: "Tanh",
         }
     );
 }
