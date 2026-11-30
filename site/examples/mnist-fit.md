@@ -29,9 +29,11 @@ cargo run -p fandhe-ai --example mnist_mlp --release -- --save-dir '/path/to/new
 
 ## 対応環境
 
-終了コード 0 になるのは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）で、
-学習・保存・読み込み・出力一致の確認がすべて成功した場合に限ります。それ以外の環境では
-学習前に非 0 終了します。
+終了コード 0 になるのは、公開判定 `compat::model_save_supported()` と
+`compat::model_load_supported()` がともに `true` の環境で、
+学習・保存・読み込み・出力一致の確認がすべて成功した場合に限ります。example は起動直後に
+この判定を確かめ、`false` ならデータの読み込み・学習・保存先の作成の前に非 0 終了します。
+対応範囲の正は公開関数の rustdoc です（現時点は Linux x86_64／aarch64 と macOS）。
 
 ## 実データ（MNIST）で試す
 
@@ -64,7 +66,8 @@ IDX ディレクトリは利用者が管理する信頼できるローカルの�
 
 ```rust
 use fandhe_ai::compat::{
-    FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential, load_model, save_model,
+    FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential, load_model,
+    model_load_supported, model_save_supported, save_model,
 };
 use fandhe_ai::optim::AdamConfig;
 use fandhe_ai::{AutodiffError, Generator, Tensor};
@@ -893,18 +896,13 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// `save_model` → `load_model` の往復に対応する環境か。`load_model` の対応条件
-/// （`fs_guard::open_leaf_no_follow` の cfg。Linux x86_64／aarch64・macOS）と同じ条件を `cfg!` で写す。
-/// 実際の `load_model` の挙動との一致は回帰テスト（`probe_load_model_supported`）が検証する。
-/// `cfg!` なので非対応ターゲットでも両分岐がコンパイルされる。facade に対応可否を返す公開関数が
-/// ないため example 側で持つ。`run` が [`check_round_trip_supported`] へ渡す。
-const ROUND_TRIP_SUPPORTED: bool = cfg!(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos"
-));
+/// `save_model` → `load_model` の往復に対応する環境か。facade の公開判定
+/// （`compat::model_save_supported`／`model_load_supported`）を組み合わせるだけで、cfg の写しを持たない。
+/// 判定と実際の save／load の挙動の一致は `tests/compat_model_io_support.rs` が検査する。
+/// `run` が [`check_round_trip_supported`] へ渡す。
+fn round_trip_supported() -> bool {
+    model_save_supported() && model_load_supported()
+}
 
 /// 往復に対応しない環境では Err を返す。`run_with` の最初に呼び、データ読み込み・学習・
 /// 保存先の作成より前に終了させる（学習の後に失敗して空ディレクトリや片側だけのファイルを残さない）。
@@ -912,7 +910,7 @@ fn check_round_trip_supported(supported: bool) -> Result<(), DynError> {
     if supported {
         Ok(())
     } else {
-        Err("この環境は save_model／load_model の往復に対応していない（対応: Linux x86_64／aarch64 と macOS）。\
+        Err("この環境は save_model／load_model の往復に対応していない（compat::model_save_supported／model_load_supported が false）。\
              データの読み込み・学習・保存先の作成をせずに終了する"
             .into())
     }
@@ -953,7 +951,7 @@ fn run_from_args(
 }
 
 fn run() -> Result<(), DynError> {
-    let o = run_from_args(std::env::args_os().skip(1), ROUND_TRIP_SUPPORTED)?;
+    let o = run_from_args(std::env::args_os().skip(1), round_trip_supported())?;
     println!(
         "完了: {}（train={}, test={}）test accuracy = {:.4}, 往復の bit 不一致 {}",
         o.kind, o.n_train, o.n_test, o.report.test_acc, o.diff.bit_mismatches
@@ -962,7 +960,7 @@ fn run() -> Result<(), DynError> {
 }
 
 /// 引数解析後の本体。[`run_from_args`] から呼ばれる。`round_trip_supported` はテストで非対応環境を
-/// 再現するために注入する（本番は [`ROUND_TRIP_SUPPORTED`]）。
+/// 再現するために注入する（本番は [`round_trip_supported`]）。
 fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynError> {
     check_round_trip_supported(round_trip_supported)?;
     check_save_dir_absent(&args.save_dir)?;

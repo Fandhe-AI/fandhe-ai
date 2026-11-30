@@ -11,7 +11,8 @@
 //! - 実 MNIST: `cargo run -p fandhe-ai --example mnist_mlp --release -- '/path/to/mnist-idx'`  （パスは実際のディレクトリに置換する）
 //! - 保存先の指定: `-- --save-dir '/path/to/new-model-dir'`（IDX ディレクトリと併用できる）
 //!
-//! 終了コード 0 になるのは `load_model` の対応環境（Linux x86_64／aarch64 と macOS）で、
+//! 終了コード 0 になるのは公開判定（`compat::model_save_supported()` と
+//! `compat::model_load_supported()` がともに `true`）の環境で、
 //! 学習・保存・読み込み・出力一致の確認がすべて成功した場合に限る。それ以外の環境では
 //! 起動直後（データ読み込み・学習・保存先の作成の前）に非 0 終了する。
 //!
@@ -55,7 +56,8 @@
 //!   `main` の先頭で固定シードを設定し、再現性を保つ。
 
 use fandhe_ai::compat::{
-    FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential, load_model, save_model,
+    FitConfig, Loss, Metrics, MetricsResult, Optimizer, Sequential, load_model,
+    model_load_supported, model_save_supported, save_model,
 };
 use fandhe_ai::optim::AdamConfig;
 use fandhe_ai::{AutodiffError, Generator, Tensor};
@@ -884,18 +886,13 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// `save_model` → `load_model` の往復に対応する環境か。`load_model` の対応条件
-/// （`fs_guard::open_leaf_no_follow` の cfg。Linux x86_64／aarch64・macOS）と同じ条件を `cfg!` で写す。
-/// 実際の `load_model` の挙動との一致は回帰テスト（`probe_load_model_supported`）が検証する。
-/// `cfg!` なので非対応ターゲットでも両分岐がコンパイルされる。facade に対応可否を返す公開関数が
-/// ないため example 側で持つ。`run` が [`check_round_trip_supported`] へ渡す。
-const ROUND_TRIP_SUPPORTED: bool = cfg!(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos"
-));
+/// `save_model` → `load_model` の往復に対応する環境か。facade の公開判定
+/// （`compat::model_save_supported`／`model_load_supported`）を組み合わせるだけで、cfg の写しを持たない。
+/// 判定と実際の save／load の挙動の一致は `tests/compat_model_io_support.rs` が検査する。
+/// `run` が [`check_round_trip_supported`] へ渡す。
+fn round_trip_supported() -> bool {
+    model_save_supported() && model_load_supported()
+}
 
 /// 往復に対応しない環境では Err を返す。`run_with` の最初に呼び、データ読み込み・学習・
 /// 保存先の作成より前に終了させる（学習の後に失敗して空ディレクトリや片側だけのファイルを残さない）。
@@ -903,7 +900,7 @@ fn check_round_trip_supported(supported: bool) -> Result<(), DynError> {
     if supported {
         Ok(())
     } else {
-        Err("この環境は save_model／load_model の往復に対応していない（対応: Linux x86_64／aarch64 と macOS）。\
+        Err("この環境は save_model／load_model の往復に対応していない（compat::model_save_supported／model_load_supported が false）。\
              データの読み込み・学習・保存先の作成をせずに終了する"
             .into())
     }
@@ -944,7 +941,7 @@ fn run_from_args(
 }
 
 fn run() -> Result<(), DynError> {
-    let o = run_from_args(std::env::args_os().skip(1), ROUND_TRIP_SUPPORTED)?;
+    let o = run_from_args(std::env::args_os().skip(1), round_trip_supported())?;
     println!(
         "完了: {}（train={}, test={}）test accuracy = {:.4}, 往復の bit 不一致 {}",
         o.kind, o.n_train, o.n_test, o.report.test_acc, o.diff.bit_mismatches
@@ -953,7 +950,7 @@ fn run() -> Result<(), DynError> {
 }
 
 /// 引数解析後の本体。[`run_from_args`] から呼ばれる。`round_trip_supported` はテストで非対応環境を
-/// 再現するために注入する（本番は [`ROUND_TRIP_SUPPORTED`]）。
+/// 再現するために注入する（本番は [`round_trip_supported`]）。
 fn run_with(args: &Args, round_trip_supported: bool) -> Result<RunOutcome, DynError> {
     check_round_trip_supported(round_trip_supported)?;
     check_save_dir_absent(&args.save_dir)?;
@@ -1029,8 +1026,8 @@ mod tests {
         check_result(&report).unwrap();
         // fit 後のモデルで保存・復元の往復を検証する（学習の重複を避ける）。保存先はテストが
         // 作った一時ディレクトリ配下の未作成の子パスで、ガードの drop で片付く。
-        // `ROUND_TRIP_SUPPORTED` の環境でだけ実行する。
-        if ROUND_TRIP_SUPPORTED {
+        // 公開判定が対応する環境でだけ実行する。
+        if round_trip_supported() {
             let tmp = TempDirGuard::new("mnist-save-roundtrip");
             let dir = tmp.path().join("model");
             let diff = save_and_verify(&model, &test.x, &report.test_logits, &dir).unwrap();
@@ -1631,48 +1628,13 @@ mod tests {
         .into_iter()
     }
 
-    /// `ROUND_TRIP_SUPPORTED` と比較するための、`save_model` → `load_model` の実際の対応状況を返す。
-    /// 非対応は `ModelIoError::Io` の `ErrorKind::Unsupported`（save・load のどちら側でも）に限り
-    /// `false` とし、それ以外のエラー（破損・権限等）は内容を表示してテストを失敗させる。
-    fn probe_load_model_supported() -> bool {
-        use fandhe_ai::compat::ModelIoError;
-        let is_unsupported = |e: &ModelIoError| matches!(e, ModelIoError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported);
-        let tmp = TempDirGuard::new("mnist-probe");
-        let dir = tmp.path().join("m");
-        let model = build_model().unwrap();
-        create_save_dir(&dir).unwrap();
-        if let Err(e) = save_model(&model, &dir) {
-            assert!(
-                is_unsupported(&e),
-                "save_model が Unsupported 以外で失敗: {e:?}"
-            );
-            return false;
-        }
-        match load_model(&dir) {
-            Ok(_) => true,
-            Err(e) => {
-                assert!(
-                    is_unsupported(&e),
-                    "load_model が Unsupported 以外で失敗: {e:?}"
-                );
-                false
-            }
-        }
-    }
-
     /// ディレクトリ引数 → 学習・評価データの選択 → 学習 → 結果判定 → 保存・復元までを `run` と
     /// 同じ `run_from_args` で通す。合成データへ戻る回帰は件数（`IDX_N_*` ≠ `N_*`）と表示名で検出する。
-    /// 実行可否は実際の `load_model` の挙動（プローブ）で決め、`ROUND_TRIP_SUPPORTED` との一致を
-    /// 全環境で検証する。
+    /// 実行可否は公開判定で決める（判定と実挙動の一致は `tests/compat_model_io_support.rs` が検査する）。
     #[test]
     fn idx_dir_argument_reaches_training_and_result_check() {
         let _guard = TRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let actually_supported = probe_load_model_supported();
-        assert_eq!(
-            ROUND_TRIP_SUPPORTED, actually_supported,
-            "ROUND_TRIP_SUPPORTED が load_model の実際の対応状況と一致しない"
-        );
-        if !actually_supported {
+        if !round_trip_supported() {
             return;
         }
         assert_ne!(IDX_N_TRAIN, N_TRAIN);
@@ -1684,7 +1646,7 @@ mod tests {
         std::fs::create_dir(&idx).unwrap();
         write_idx_dir(&idx, false);
         let save = tmp.path().join("model");
-        let o = run_from_args(argv_for(&idx, &save), ROUND_TRIP_SUPPORTED).unwrap();
+        let o = run_from_args(argv_for(&idx, &save), round_trip_supported()).unwrap();
         assert_eq!(o.kind, "MNIST（IDX）");
         assert_eq!((o.n_train, o.n_test), (IDX_N_TRAIN, IDX_N_TEST));
         assert_eq!(o.report.test_logits.shape(), [IDX_N_TEST, NUM_CLASSES]);
@@ -1696,7 +1658,7 @@ mod tests {
         std::fs::create_dir(&bad_idx).unwrap();
         write_idx_dir(&bad_idx, true);
         let bad_save = tmp.path().join("bad-model");
-        let e = run_from_args(argv_for(&bad_idx, &bad_save), ROUND_TRIP_SUPPORTED)
+        let e = run_from_args(argv_for(&bad_idx, &bad_save), round_trip_supported())
             .err()
             .expect("ずらしたラベルは結果判定で失敗すること");
         assert!(e.to_string().contains("下限"), "{e}");
