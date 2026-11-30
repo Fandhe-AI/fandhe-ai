@@ -13,6 +13,10 @@
 //! 切り替えは、実機で測ったうえで所有者が判断する。決定 #4361 の 2・3）。精度は既定の FP32 strict
 //! （TF32 系の opt-in は対象外）。**実機（GB10・RTX 3060）での結果は #4509 で記録する**。
 //!
+//! 末尾の #4592 のテスト（`*_cout_*`）は、bias なし dW で `Cout_g` が大きいとき GEMM の grid.y 上限
+//! （`65_535 * 64`）を超える形状の実挙動を確かめる（観測記録は
+//! `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §27）。
+//!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test conv2d_backward_device_real_device -- --ignored --nocapture --test-threads=1
 //! ```
@@ -489,4 +493,192 @@ fn conv2d_backward_device_handles_zero_batch_on_real_device() {
         .conv2d_backward_input_device_tracked(w_view, g_view, &[0, 1, 3, 3], &params, &token)
         .expect("zero batch dX");
     assert_eq!(dx.shape(), [0, 1, 3, 3]);
+}
+
+// ---------------------------------------------------------------------------
+// #4592: bias なし dW で GEMM の grid.y 上限（`Cout_g` が大きい形状）を実機で確かめる。
+// ---------------------------------------------------------------------------
+
+/// dW の GEMM（`m = Cout_g`）の grid.y 上限。tiled GEMM（Classic・Pipeline 64×64）の BM は 64 で、
+/// grid.y = `m.div_ceil(64)` が CUDA の 65_535 を超えると起動できない。`src/im2col.rs` の GPU を使わない
+/// テスト `dw_gemm_grid_y_limit_constants_4592` がこの定数の根拠（BM・上限）を固定している。定数が
+/// 変わったらそのテストが落ちるので、ここの形状を見直す。
+const GEMM_GRID_Y_LIMIT_M: usize = 65_535 * 64;
+/// 転置（tile 32）の grid.y 上限。bias ありの dW はこの値を超えると起動前に拒否される（#4573）。
+const TRANSPOSE_ROWS_LIMIT: usize = 65_535 * 32;
+
+const BIG_SENTINEL: f32 = 7.5;
+
+/// `run_big_cout_dw` の結果。
+struct BigRun {
+    result: Result<(), BackendError>,
+    after: Vec<f32>,
+    init: Vec<f32>,
+    dw_off: usize,
+    g: Vec<f32>,
+    x: Vec<f32>,
+}
+
+/// `1 x 1` カーネル・`N = 1`・`groups = 1` の dW（任意で db）を、番兵で挟んだ連結バッファへ書かせる。
+/// `input = [1, cin, h, w]`（`P = h * w`・`K_g = cin`）。
+fn run_big_cout_dw(ops: &CudaBackendOps, input: [usize; 4], cout: usize, bias: bool) -> BigRun {
+    let mem = ops.memory_ops().expect("MemoryOps");
+    let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
+    let (h, w) = (input[2], input[3]);
+    let x_numel: usize = input.iter().product();
+    // 0 を含まない値（[0.5, 1.5)）。
+    let x: Vec<f32> = xorshift_fill(0x4592, x_numel)
+        .iter()
+        .map(|v| v + 1.0)
+        .collect();
+    let g_shape = [1, cout, h, w];
+    let g: Vec<f32> = xorshift_fill(0x5921, cout * h * w)
+        .iter()
+        .map(|v| v + 1.0)
+        .collect();
+    let x_buf = mem
+        .upload(&Tensor::new(x.clone(), &input).unwrap())
+        .unwrap();
+    let g_buf = mem
+        .upload(&Tensor::new(g.clone(), &g_shape).unwrap())
+        .unwrap();
+    let x_view = DeviceBufferView::new(&x_buf, 0, &input).unwrap();
+    let g_view = DeviceBufferView::new(&g_buf, 0, &g_shape).unwrap();
+    let w_numel = cout * input[1];
+    // [前置き 3][dW][後置き 2]（bias ありは続けて [db][後置き 2]）
+    let dw_off = 3;
+    let db_off = dw_off + w_numel + 2;
+    let grad_len = if bias {
+        db_off + cout + 2
+    } else {
+        dw_off + w_numel + 2
+    };
+    let init = vec![BIG_SENTINEL; grad_len];
+    let mut grad_buf = mem
+        .upload(&Tensor::new(init.clone(), &[grad_len]).unwrap())
+        .unwrap();
+    let token = DispatchFailureCell::default();
+    let result = ops.conv2d_backward_weight_device_tracked(
+        x_view,
+        g_view,
+        &params,
+        &mut grad_buf,
+        (dw_off, bias.then_some(db_off)),
+        &token,
+    );
+    let after = mem.download(&grad_buf).unwrap().contiguous();
+    BigRun {
+        result,
+        after: after.as_slice().unwrap().to_vec(),
+        init,
+        dw_off,
+        g,
+        x,
+    }
+}
+
+/// dW の期待値（`N = 1`・`1 x 1`）。`dW[c][k] = Σ_p g[c][p] * x[k][p]` を p 昇順の `mul_add` で積む
+/// （カーネルの FMA 契約。`P = 1` は単一丸めと同じ）。
+fn expect_dw_1x1(g: &[f32], x: &[f32], cout: usize, cin: usize, p: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; cout * cin];
+    for c in 0..cout {
+        for k in 0..cin {
+            let mut acc = 0.0f32;
+            for pp in 0..p {
+                acc = g[c * p + pp].mul_add(x[k * p + pp], acc);
+            }
+            out[c * cin + k] = acc;
+        }
+    }
+    out
+}
+
+fn assert_ok_big(input: [usize; 4], cout: usize, what: &str) {
+    let device = CudaDevice::new(0).expect("CUDA device 0 must be available");
+    let ops = CudaBackendOps::new(device.ordinal());
+    let run = run_big_cout_dw(&ops, input, cout, false);
+    println!("#4592 observed {what}: cout={cout} -> {:?}", run.result);
+    run.result
+        .unwrap_or_else(|e| panic!("{what}: cout={cout} は通るはず: {e:?}"));
+    let want = expect_dw_1x1(&run.g, &run.x, cout, input[1], input[2] * input[3]);
+    let n = want.len();
+    assert_bits_or_nan(
+        &run.after[run.dw_off..run.dw_off + n],
+        &want,
+        &format!("{what}: dW"),
+    );
+    for (i, v) in run.after.iter().enumerate() {
+        if i < run.dw_off || i >= run.dw_off + n {
+            assert_eq!(
+                v.to_bits(),
+                run.init[i].to_bits(),
+                "{what}: grad[{i}] 番兵が変わった"
+            );
+        }
+    }
+}
+
+/// `Err` になり grad 全体が変わらず、続く小さいケースが通る（context が poison されていない）ことを確かめる。
+fn assert_rejected_big(input: [usize; 4], cout: usize, bias: bool, what: &str) {
+    let device = CudaDevice::new(0).expect("CUDA device 0 must be available");
+    let ops = CudaBackendOps::new(device.ordinal());
+    let run = run_big_cout_dw(&ops, input, cout, bias);
+    // 観測値の記録用。variant の固定は契約ではない（起動前検査を足すかは所有者判断。#4592）。
+    println!(
+        "#4592 observed {what}: cout={cout} bias={bias} -> {:?}",
+        run.result
+    );
+    assert!(run.result.is_err(), "{what}: cout={cout} は Err のはず");
+    assert_bits_or_nan(&run.after, &run.init, &format!("{what}: grad 全体が不変"));
+    let c = cases().into_iter().find(|c| c.name == "no bias").unwrap();
+    run_case(&ops, &c);
+}
+
+/// #4592 A（Classic）: 転置の上限を超えても bias なしなら通る。§25.8 の「200 万超」は転置（tile 32）の上限。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_over_transpose_limit_classic_on_real_device() {
+    assert_ok_big([1, 1, 1, 1], TRANSPOSE_ROWS_LIMIT + 1, "A classic");
+}
+
+/// #4592 A（Pipeline 64×64）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_over_transpose_limit_pipeline_on_real_device() {
+    assert_ok_big([1, 4, 2, 2], TRANSPOSE_ROWS_LIMIT + 1, "A pipeline");
+}
+
+/// #4592 B（Classic）: GEMM の grid.y 上限ちょうど。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_at_gemm_grid_y_limit_classic_on_real_device() {
+    assert_ok_big([1, 1, 1, 1], GEMM_GRID_Y_LIMIT_M, "B classic");
+}
+
+/// #4592 B（Pipeline 64×64）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_at_gemm_grid_y_limit_pipeline_on_real_device() {
+    assert_ok_big([1, 4, 2, 2], GEMM_GRID_Y_LIMIT_M, "B pipeline");
+}
+
+/// #4592 C（Classic）: GEMM の grid.y 上限 +1。`Err`・grad 不変・poison なし（観測値は stdout に出す）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_over_gemm_grid_y_limit_classic_on_real_device() {
+    assert_rejected_big([1, 1, 1, 1], GEMM_GRID_Y_LIMIT_M + 1, false, "C classic");
+}
+
+/// #4592 C（Pipeline 64×64）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_no_bias_cout_over_gemm_grid_y_limit_pipeline_on_real_device() {
+    assert_rejected_big([1, 4, 2, 2], GEMM_GRID_Y_LIMIT_M + 1, false, "C pipeline");
+}
+
+/// #4592 D（対照）: bias ありは転置の上限 +1 で起動前に拒否される（#4573）。
+#[test]
+#[ignore = "CUDA 実機（DGX Spark GB10 等）必須・大きい形状（数百 MB）"]
+fn conv2d_backward_weight_with_bias_rejects_cout_over_transpose_limit_on_real_device() {
+    assert_rejected_big([1, 1, 1, 1], TRANSPOSE_ROWS_LIMIT + 1, true, "D bias");
 }

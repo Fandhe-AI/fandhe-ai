@@ -1774,4 +1774,39 @@ mod tests {
         let e = validate_im2col_launch(&[1, 1, 3], &[1, 1, 4, 4], &p22()).unwrap_err();
         assert!(matches!(e, CudaError::InvalidIm2colShape { .. }));
     }
+
+    /// #4592: dW の GEMM（`m = Cout_g`）が grid.y 上限を超える `Cout_g` の閾値を固定する（GPU を使わない）。
+    /// tiled GEMM（Classic・Pipeline 64×64）の BM は 64 で、grid.y = `m.div_ceil(64)` が 65_535 を
+    /// 超えるのは `Cout_g >= 65_535 * 64 + 1`。Pipeline 128×64 は `n, k >= 1024` のときだけ選ばれ、
+    /// `m * k <= i32::MAX` により m が上限に届かないので到達不能。§25.8 の「200 万超」は転置（tile 32）の
+    /// 上限 `65_535 * 32` で、GEMM の上限ではない。`tests/conv2d_backward_device_real_device.rs` の
+    /// #4592 のテストの定数（`GEMM_GRID_Y_LIMIT_M`・`TRANSPOSE_ROWS_LIMIT`）はこの値に対応する。
+    /// 定数が変わってここが落ちたら、実機テストの形状を見直す。
+    #[test]
+    fn dw_gemm_grid_y_limit_constants_4592() {
+        use crate::gemm::{TILED_PIPELINE_128X64_MIN_K, TILED_PIPELINE_128X64_MIN_N};
+        use crate::kernels::TILED_F32_BM;
+        use crate::kernels_tiled_pipeline::TP_BM;
+        use crate::kernels_tiled_pipeline_128x64::TP128_BM;
+        use crate::transpose::MAX_GRID_DIM_Y;
+        assert_eq!(MAX_GRID_DIM_Y, 65_535);
+        assert_eq!(TILED_F32_BM, 64);
+        assert_eq!(TP_BM, 64);
+        let limit_m = (MAX_GRID_DIM_Y * TILED_F32_BM) as usize;
+        assert_eq!(limit_m, 4_194_240);
+        assert_eq!(
+            limit_m.div_ceil(TILED_F32_BM as usize) as u32,
+            MAX_GRID_DIM_Y
+        );
+        assert!((limit_m + 1).div_ceil(TILED_F32_BM as usize) as u32 > MAX_GRID_DIM_Y);
+        // 転置の上限（bias あり dW の起動前検査）。
+        assert_eq!((MAX_GRID_DIM_Y * 32) as usize, 2_097_120);
+        // 128×64 は m*k <= i32::MAX から上限に届かない。
+        let min_k = TILED_PIPELINE_128X64_MIN_K.expect("128x64 は k 下限を持つ") as usize;
+        assert!(TILED_PIPELINE_128X64_MIN_N.is_some());
+        assert!(
+            (i32::MAX as usize) / min_k < (MAX_GRID_DIM_Y * TP128_BM) as usize,
+            "128x64 の grid.y が上限に届く構成が生じた。#4592 の実機テストに 128x64 を足す"
+        );
+    }
 }
