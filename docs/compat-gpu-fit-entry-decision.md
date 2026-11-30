@@ -1155,7 +1155,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **CE の REQ-2 切り替えの対象機材（Codex P1 への対応）**: 4494・4495・4510 の CE を REQ-2 判定へ切り替えるのは実測済み機材 `cuda:NVIDIA GeForce RTX 3060:sm_86`・`cuda:NVIDIA GB10:sm_121`・`metal:Apple M4` に限る（表 `CE_REQ2_MEASURED_KEYS`・`device_key()` で引く）。未登録機材（M4 Max・unknown 等）は bit 一致のまま。純関数テスト `ce_req2_switch_is_limited_to_registered_device_keys` が CPU の CI で固定する。tolerance・判定式は不変。
 - **#4521 の Metal CE を REQ-2 にした根拠**: M4 の実測記録は `docs/backend-metal-resident-stage23-unsafe-audit.md` §24 にある（上の「既存テストとの食い違い」の指摘は、本節の実測と登録で解消した）。
 - **security-auditor の事後監査（#4596）**: unsafe の増減は 0。本番コード・依存・workflow の変更なし。判定は P0 0・P1 0・P2 2。tolerance 定数・判定式は不変。RULE は実機値を含まない事前登録。CPU fit との比較は短い学習だけ REQ-2、長い学習は観測だけ。P2 の内訳: Metal CE の実測記録の参照（§24 で解消）／CUDA の転送記録が未実装（RULE §5・§8。残件）。
-- **残件（#4523 へ持ち越した P2 の残り）**: `fit_on_mha_mix_tests_4536.rs` に validation の Tape 参照比較がまだ無い。CUDA の転送記録も未実装。
+- **残件（#4523 へ持ち越した P2 の残り）**: どちらも対応した。`fit_on_mha_mix_tests_4536.rs` の validation の Tape 参照比較は #4600、CUDA の転送記録は #4601 で足した（下の 2 節）。
 
 ### #4600 の実装結果（MHA 混在構成の validation・predict・callback 重みの Tape 参照比較。規範ではない）
 
@@ -1166,3 +1166,17 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
 - **CE の構成はない**: MHA 列の CrossEntropy は E1 が拒否する（#4537）。構成はすべて MSE で、判定は bit 一致だけ（`req2` は CE かつ `CE_REQ2_MEASURED_KEYS` 登録機材のときだけ真になる 4495 と同じ式を使うため、本構成では常に偽）。
 - **不変**: tolerance・判定式・`CE_REQ2_MEASURED_KEYS`・`REQ2_MEASURED_4523`・RULE。unsafe・依存・本番コード・workflow の追加なし。
 - **Metal 実機の実測（2026-11-30、HEAD 0d122be6b。Mac mini・Apple M4・macOS 27.0.1・rustc 1.100.0）**: `fit_on_mha_mix_tests_4536` は 4 件すべて pass（`--release --ignored --test-threads=1`。他の重い計算プロセスはなかった）。Tape 参照比較は、4 構成 × 2 回、validation・callback つきの 5 ケースともすべて bit 一致だった。離散結果（3 epoch・`stopped_epoch=Some(2)`・バッチ列）も完全一致した。REQ-2 の経路は一度も使っていない。回帰では `fit_on_cnn_tests_4494::metal`（7 件）と `fit_on_seq_layers_tests_4495`（6 件）がすべて pass した。bit 一致を外れたのは CE の構成だけで、その件数は 2026-11-29 の登録時と同じだった（登録済みの `metal:Apple M4` の REQ-2 で pass）。RULE §6 の登録が要る新しい bit 不一致は出ていない。
+
+### #4601 の実装結果（CNN・Transformer の CUDA fit_on の転送・待ち回数の記録テスト。規範ではない）
+
+- **方式**: facade の `fit_on` から診断カウンタへ届かないため、#4393 の MLP 記録（C5）と同じく `fit_on_loop.rs` の呼び出し列を backend-cuda の中で 1 スレッドに再現して数える（`crates/backend-cuda/src/fit_on_transfer_diag_tests_4601.rs`。#4393 の共通ヘルパーを `pub(super)` で再利用）。facade から直接数えた値ではない。出力は既存の `FIT_ON_TRANSFER`（`device=cuda-repro`）の形式。
+- **ケース**: Metal M6 と同じラベルの `cnn_ce_val_acc`・`seq_a_ce_val`（要素数の合計 116・153 を前提として固定）と、MHA の `seq_d_mha_mha_mse_val`。upload の順序は経路どおり（CNN は y→x、ノード経路は x→y）。
+- **観測できない範囲**: 診断カウンタを経ない `clone_htod`・`synchronize`（`pooling.rs` の解放リングの同期、`mha.rs` のスケール定数の初回 H2D 等）は数えられず、過少計数の可能性がある。`within` を合否として解釈しない。
+- **記録専用**: 合否は健全性（確保・H2D・待ちが数えられる・loss が有限）だけ。新しい baseline にしない。§12 の上限を超えた場合は事実として記録し所有者へ戻す。
+- **変えていないもの**: tolerance・§12 の上限と式・RULE（RULE-cnn-transformer-4523・RULE-mlp-4393）・依存・公開 API・本番コード。unsafe 0。
+- **GB10 の実測（2026-11-30、HEAD 2e59ef3cd。NVIDIA GB10・driver 580.173.02・CUDA／NVRTC 13.0.88）**: `fit_on_transfer_diag_tests_4601` と回帰の `fit_on_transfer_diag_tests_4393` は、どちらも pass（`--ignored --test-threads=1`。他の GPU ジョブなし）。NVRTC を積んだ環境で回したのは初めて。3 ケースとも健全性検査を通った。total 行は次のとおりで、§12 の上限を超えた区間は無い（区間ごとも上限内）。`within` は合否に使っていない。
+  - `cnn_ce_val_acc`: h2d=31・d2h=22・waits=16・allocs=129（上限 36・27・22）
+  - `seq_a_ce_val`: h2d=31・d2h=16・waits=16・allocs=86（上限 37・22・16。waits は上限ちょうど）
+  - `seq_d_mha_mha_mse_val`: h2d=31・d2h=16・waits=16・allocs=74（上限 46・31・16。waits は上限ちょうど）
+  - CNN と MHA は、診断カウンタを経ない転送を数えていない（上の「観測できない範囲」）。そのため実際の回数はこれより多い可能性がある。
+- **所有者判断として残るもの**: RULE へ C6 行を付属として事前登録するか。実装時のホスト（RTX 3060）は NVRTC を積んでおらず、コンパイルしか確かめていない。

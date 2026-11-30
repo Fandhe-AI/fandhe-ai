@@ -395,6 +395,9 @@ mod download_many_sync_diag_tests_4376;
 // イシュー #4393: `fit_on` 1 回ぶんの転送・待ち回数を、呼び出し列の再現で記録する実機診断（兄弟配置の理由は同上）。
 #[cfg(test)]
 mod fit_on_transfer_diag_tests_4393;
+// イシュー #4601: CNN・Transformer 構成の fit_on の転送・待ち回数の記録（#4393 と同じ再現方式。記録専用）。
+#[cfg(test)]
+mod fit_on_transfer_diag_tests_4601;
 // イシュー #4579: 常駐 MHA backward 部品の転送・待ちが step 内で 0 であることの実機診断（兄弟配置の理由は同上）。
 #[cfg(test)]
 mod mha_backward_transfer_diag_tests_4579;
