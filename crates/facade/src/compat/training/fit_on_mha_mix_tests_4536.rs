@@ -11,16 +11,27 @@
 //!   `Unsupported`（eval チェーンは MHA と Flatten の混在を受けない）、MHA 列の CE・Adam も `Unsupported`で、
 //!   いずれもパラメータは bit 不変。
 //!
+//! # 同一デバイスの Tape 参照（#4600）
+//! `tape_reference_with_validation_and_callbacks_cases` が、validation つき（Flatten なしの Embedding→MHA→LayerNorm
+//! だけ。Flatten を含むモデルは E1 が検証データを拒否する）の `val_loss`・検証 logits と、全 4 構成の `predict`・
+//! callback（`EarlyStopping(restore_best_weights)`・`ModelCheckpoint`）の保存・復元重みを同一デバイスの Tape 参照と
+//! 比べる。MHA 列の CE は E1 が拒否するため構成は MSE だけで、判定は bit 一致（`req2` は CE かつ登録機材のときだけ
+//! 真になる式を 4495 と共有するが、本構成では常に偽）。
+//!
 //! # 範囲外
 //! 同一デバイスの Tape 参照との bit 一致は `backend-cpu/tests/mha_mixed_train_chain_parity.rs`（チェーン直呼び）が
 //! 担う。本ファイルは公開の `fit_on` だけを呼び、`api_surface` が固定する内部入口名を一切書かない。
 
-use super::fit_on_loop_tests_4376::{compiled, labels, sgd};
+use super::fit_on_cnn_tests_4494::{ce_req2_allowed, state_dicts_same};
+use super::fit_on_loop_tests_4376::{TmpDir, compiled, labels, rng_lock, sgd};
 use super::fit_on_seq_layers_tests_4495::{
-    RefLayer, compare_retry, compare_tape_retry, fdata, ids, norm, params_bits_of,
+    RefLayer, compare_retry, compare_tape_retry, dev, fdata, ids, norm, params_bits_of, run,
+    same_bits_or_both_nan, tape_reference,
 };
 use super::*;
+use crate::compat::callbacks::{EarlyStopping, ModelCheckpoint, Monitor};
 use crate::optim::AdamConfig;
+use fandhe_ai_tensor_core::tolerance::composite_close_f32;
 
 const VOCAB: usize = 9;
 
@@ -221,6 +232,275 @@ fn mha_mix_fit_on_matches_the_same_device_tape_reference() {
     tape_reference_cases();
 }
 
+// ---------------------------------------------------------------- validation・predict・callback 重み（#4600）
+
+/// 構成ごとの callback 組。`monitor_val` が真なら `ModelCheckpoint` は既定の `ValLoss`、偽なら `Loss` を監視する。
+fn fresh_callbacks(path: &std::path::Path, monitor_val: bool) -> Vec<Callback> {
+    let ckpt = ModelCheckpoint::new().to_file(path);
+    let ckpt = if monitor_val {
+        ckpt
+    } else {
+        ckpt.monitor(Monitor::Loss)
+    };
+    vec![
+        // 値の大きな min_delta で最初の epoch だけが改善になる（最良 epoch 0・patience 2 で epoch 2 に停止）。
+        Callback::EarlyStopping(
+            EarlyStopping::new(2)
+                .monitor(Monitor::Loss)
+                .min_delta(1.0e6)
+                .expect("min_delta")
+                .restore_best_weights(true),
+        ),
+        Callback::ModelCheckpoint(ckpt),
+    ]
+}
+
+/// 先頭から最小（厳密に小さいときだけ更新）の epoch index。`ModelCheckpoint`（Min）の最良 epoch と同じ規則。
+fn first_min_index(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |(bi, bv), (i, x)| {
+            if *x < bv { (i, *x) } else { (bi, bv) }
+        })
+        .0
+}
+
+fn all_bits_equal(a: &Tensor<f32>, b: &Tensor<f32>) -> bool {
+    let (a, b) = (a.contiguous(), b.contiguous());
+    let (a, b) = (a.as_slice().expect("slice"), b.as_slice().expect("slice"));
+    a.len() == b.len() && a.iter().zip(b).all(|(u, w)| same_bits_or_both_nan(*u, *w))
+}
+
+fn params_all_equal(a: &[Tensor<f32>], b: &[Tensor<f32>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(u, w)| all_bits_equal(u, w))
+}
+
+/// `fit_on`（`dev()`）と同一デバイスの Tape 参照を、validation・callback つきで bit 一致比較する（#4600）。
+/// `x_probe` は `predict` 用の別データ。他テストの RNG 消費でバッチ列がそろわないときだけ撮り直す（最大 8 回）。
+#[allow(clippy::too_many_arguments)]
+fn compare_tape_with_val_and_callbacks(
+    label: &str,
+    build: fn() -> Sequential,
+    spec: &[RefLayer],
+    x: &Tensor<f32>,
+    y: &Tensor<f32>,
+    val: Option<(&Tensor<f32>, &Tensor<f32>)>,
+    cfg: FitConfig,
+    x_probe: &Tensor<f32>,
+) {
+    let loss = Loss::Mse;
+    // MHA 列の CE は E1 が拒否するため loss は MSE 固定で、req2 は常に偽（bit 一致のみ）。
+    let req2 = loss == Loss::CrossEntropy && ce_req2_allowed(dev());
+    let eq = |a: f32, b: f32| same_bits_or_both_nan(a, b) || (req2 && composite_close_f32(a, b));
+    let _g = rng_lock();
+    for _ in 0..8 {
+        let tmp = TmpDir::new();
+        let path = tmp.path("ckpt.safetensors");
+        let mut cbs = fresh_callbacks(&path, val.is_some());
+        let d = run(true, build, loss, x, y, val, cfg, &mut cbs, &[]).expect("fit_on");
+        let r = tape_reference(build, spec, loss, x, y, val, cfg);
+        let n = d.history.loss.len();
+        // 離散: 停止 epoch 2 で 3 epoch。バッチ列は参照の先頭部分と一致しなければ撮り直す。
+        let steps = d.batches.len();
+        if n == 0 || steps > r.batches.len() || d.batches[..] != r.batches[..steps] {
+            continue;
+        }
+        assert_eq!(n, 3, "{label}: 実行 epoch 数");
+        assert_eq!(d.history.stopped_epoch, Some(2), "{label}: {:?}", d.history);
+        // min_delta の余裕（参照・device のどちらでも epoch 0 以外は改善にならない前提）。
+        for v in d.history.loss.iter().chain(&r.loss[..n]) {
+            assert!(v.is_finite() && v.abs() < 1.0e3, "{label}: loss {v}");
+        }
+        let (mut total, mut mismatch, mut max_abs) = (0usize, 0usize, 0f64);
+        let mut check = |what: &str, a: f32, b: f32| {
+            total += 1;
+            if !same_bits_or_both_nan(a, b) {
+                mismatch += 1;
+                max_abs = max_abs.max((f64::from(a) - f64::from(b)).abs());
+            }
+            assert!(eq(a, b), "{label}: {what} {a} / {b}");
+        };
+        for (e, (a, b)) in d.history.loss.iter().zip(&r.loss).enumerate() {
+            check(&format!("epoch {e} loss"), *a, *b);
+        }
+        assert!(d.step_losses.len() <= r.step_loss.len(), "{label}");
+        for (a, b) in d.step_losses.iter().zip(&r.step_loss) {
+            check("step_loss", *a, *b);
+        }
+        // 検証: val_loss・検証バッチ件数・検証 logits。
+        if val.is_some() {
+            assert_eq!(d.history.val_loss.len(), n, "{label}: val_loss 件数");
+            for (a, b) in d.history.val_loss.iter().zip(&r.val_loss) {
+                check("val_loss", *a, *b);
+            }
+            assert!(d.val.len() <= r.val_logits.len(), "{label}: 検証バッチ件数");
+            for (a, b) in d.val.iter().zip(&r.val_logits) {
+                for (u, w) in a
+                    .logits
+                    .contiguous()
+                    .as_slice()
+                    .expect("slice")
+                    .iter()
+                    .zip(b.contiguous().as_slice().expect("slice"))
+                {
+                    check("val logits", *u, *w);
+                }
+            }
+        } else {
+            assert!(d.history.val_loss.is_empty() && d.val.is_empty(), "{label}");
+        }
+        // restore_best_weights: 最良 epoch 0 の重みへ戻る（実際に効いた証拠として epoch 2 とは異なる）。
+        assert!(
+            !params_all_equal(&r.epoch_params[0], &r.epoch_params[2]),
+            "{label}: epoch 0 と 2 の重みが同じで復元が検証にならない"
+        );
+        let initial: Vec<Tensor<f32>> = build()
+            .trainable_parameters()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert!(
+            !params_all_equal(&r.epoch_params[0], &initial),
+            "{label}: 学習で params が変わっていない"
+        );
+        assert!(
+            params_all_equal(&d.params, &r.epoch_params[0]),
+            "{label}: restore_best_weights の重みが参照の epoch 0 と一致しない"
+        );
+        // ModelCheckpoint: 監視列（検証ありは val_loss、なしは loss）の最良 epoch が参照と device で同じ。
+        let (mon_d, mon_r) = if val.is_some() {
+            (&d.history.val_loss[..], &r.val_loss[..n])
+        } else {
+            (&d.history.loss[..], &r.loss[..n])
+        };
+        let best = first_min_index(mon_r);
+        assert_eq!(
+            first_min_index(mon_d),
+            best,
+            "{label}: ModelCheckpoint の最良 epoch"
+        );
+        let mut refm = build();
+        refm.apply_parameters(r.epoch_params[best].clone()).unwrap();
+        let saved =
+            crate::interop::safetensors::load_safetensors_f32(&path).expect("保存物の読み戻し");
+        assert!(
+            state_dicts_same(&saved, &refm.state_dict()),
+            "{label}: 保存ファイルの重みが参照の最良 epoch と一致しない"
+        );
+        let Callback::ModelCheckpoint(mc) = &cbs[1] else {
+            unreachable!("callbacks[1] は ModelCheckpoint")
+        };
+        assert!(
+            state_dicts_same(
+                mc.best_state_dict().expect("in-memory 保存物"),
+                &refm.state_dict()
+            ),
+            "{label}: in-memory の保存重みが参照の最良 epoch と一致しない"
+        );
+        // predict: fit_on 後の実モデルと、参照の epoch 0 重みを載せたモデル。
+        let mut refm0 = build();
+        refm0.apply_parameters(r.epoch_params[0].clone()).unwrap();
+        let (pd, pr) = (
+            d.model.predict(x_probe).unwrap(),
+            refm0.predict(x_probe).unwrap(),
+        );
+        assert!(
+            pd.numel() > 0
+                && pd
+                    .contiguous()
+                    .as_slice()
+                    .expect("slice")
+                    .iter()
+                    .all(|v| v.is_finite()),
+            "{label}: predict が空または非有限"
+        );
+        assert!(
+            all_bits_equal(&pd, &pr),
+            "{label}: predict が参照と bit 一致しない"
+        );
+        total += pd.numel();
+        // 感度: 検証データの salt を替えた参照は val_loss が変わる。
+        if let Some((xv, yv)) = val {
+            let xv2 = ids(xv.shape(), 7);
+            let r2 = tape_reference(build, spec, loss, x, y, Some((&xv2, yv)), cfg);
+            assert!(
+                r.val_loss
+                    .iter()
+                    .zip(&r2.val_loss)
+                    .any(|(a, b)| !same_bits_or_both_nan(*a, *b)),
+                "{label}: 検証データを替えても val_loss が変わらない"
+            );
+        }
+        println!(
+            "FIT_ON_MHA_MIX_4600 tape {label}: elems={total} bit_mismatch={mismatch} max_abs_diff={max_abs:e} verdict={}",
+            if req2 {
+                "bit-or-composite"
+            } else {
+                "bit-exact"
+            }
+        );
+        return;
+    }
+    panic!("{label}: 8 回撮り直しても学習バッチ列がそろわなかった");
+}
+
+/// validation・predict・callback 重みの同一デバイス Tape 参照比較（#4600。CPU でも回し、Metal は `metal` が同じ本体を呼ぶ）。
+pub(super) fn tape_reference_with_validation_and_callbacks_cases() {
+    use RefLayer::*;
+    // Emb→MHA→LN は Flatten なしなので検証データを渡せる。
+    let (x, y) = (ids(&[11, 3], 2), fdata(&[11, 3, 4], 0.2));
+    let (xv, yv) = (ids(&[6, 3], 3), fdata(&[6, 3, 4], 0.3));
+    for shuffle in [false, true] {
+        compare_tape_with_val_and_callbacks(
+            "4600-emb-mha-ln-val",
+            emb_mha_layer_norm,
+            &[Emb(None), Mha(2), Ln(1e-5)],
+            &x,
+            &y,
+            Some((&xv, &yv)),
+            FitConfig::new(5, 4).shuffle(shuffle),
+            &ids(&[5, 3], 6),
+        );
+    }
+    // Flatten を含む構成は検証データなし（E1 が拒否）。predict と callback の重みを比べる。
+    let cfg = FitConfig::new(5, 4);
+    compare_tape_with_val_and_callbacks(
+        "4600-emb-mha-flat-lin",
+        emb_mha_flatten_linear,
+        &[Emb(Some(0)), Mha(2), Flatten, Lin],
+        &ids(&[11, 3], 0),
+        &fdata(&[11, 4], 0.2),
+        None,
+        cfg,
+        &ids(&[5, 3], 6),
+    );
+    compare_tape_with_val_and_callbacks(
+        "4600-emb-mha-flat-mlp",
+        emb_mha_flatten_mlp,
+        &[Emb(None), Mha(2), Flatten, Lin, Relu, Lin],
+        &ids(&[10, 3], 1),
+        &fdata(&[10, 2], 0.3),
+        None,
+        cfg,
+        &ids(&[5, 3], 6),
+    );
+    compare_tape_with_val_and_callbacks(
+        "4600-ln-mha-flat-mlp",
+        layer_norm_mha_flatten_mlp,
+        &[Ln(1e-5), Mha(2), Flatten, Lin, Relu, Lin],
+        &fdata(&[11, 3, 4], 0.1),
+        &fdata(&[11, 2], 0.2),
+        None,
+        cfg,
+        &fdata(&[5, 3, 4], 0.5),
+    );
+}
+
+#[test]
+fn mha_mix_fit_on_with_validation_and_callbacks_matches_the_same_device_tape_reference() {
+    tape_reference_with_validation_and_callbacks_cases();
+}
+
 // ---------------------------------------------------------------- (b) 拒否
 
 /// 解放していないデバイス（ROCm。CUDA は #4510 で解放済みのため対象外）は公開入口でも拒否する（`resolve_ops` が先に落ちても通す。
@@ -343,6 +623,13 @@ mod metal {
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_mha_mix_models_match_tape_reference() {
         on_metal(tape_reference_cases);
+    }
+
+    /// validation・predict・callback の保存・復元重みの同一デバイス Tape 参照比較（#4600。合否は上と独立）。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn metal_mha_mix_validation_and_callbacks_match_tape_reference() {
+        on_metal(tape_reference_with_validation_and_callbacks_cases);
     }
 
     #[test]

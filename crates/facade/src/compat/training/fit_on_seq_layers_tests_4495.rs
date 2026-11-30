@@ -111,6 +111,8 @@ pub(super) struct Out {
     pub(super) val: Vec<ValBatchRecord>,
     pub(super) params: Vec<Tensor<f32>>,
     pub(super) step_losses: Vec<f32>,
+    /// 学習後のモデル（`restore_best_weights` 適用後。predict を `fit_on` 後の実モデルで取る #4600）。
+    pub(super) model: Sequential,
 }
 
 /// 同じシードで host の `fit` か `fit_on(SEQ_TEST_DEVICE。既定 CPU)` を 1 回走らせる。
@@ -161,6 +163,7 @@ pub(super) fn run<T: FitTarget>(
         val: vals,
         params,
         step_losses,
+        model,
     })
 }
 
@@ -1021,7 +1024,7 @@ pub(super) fn tape_reference<T: FitTarget>(
 }
 
 /// bit 一致（NaN はクラス一致）で 2 つの f32 列を比べる。
-fn same_bits_or_both_nan(a: f32, b: f32) -> bool {
+pub(super) fn same_bits_or_both_nan(a: f32, b: f32) -> bool {
     a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
 }
 
