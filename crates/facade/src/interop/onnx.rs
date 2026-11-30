@@ -335,10 +335,9 @@ impl OnnxModel {
     /// 1 段委譲のみ（薄いラッパー原則）。対応層は `Linear`／`ReLU`／
     /// `Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d`／`Permute`／
     /// `Transpose` の 9 種（`Transpose` は入力ランクが先行層から確定する場合のみ。確定しなければ
-    /// `UnsupportedLayer`。イシュー #4404）。以下は 7 種時点までの経緯（イシュー #2076・親 #2034 で `Linear`／`ReLU` の 2 種から拡大。
-    /// `Sigmoid` はイシュー #3844 で追加し、数値契約 (α)
+    /// `UnsupportedLayer`。イシュー #4404）。`Sigmoid` はイシュー #3844 で追加し、数値契約 (α)
     /// 〈`docs/facade-onnx-export-exposure-decision.md` §19〉に従い bit
-    /// 一致は主張しない）。`Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、
+    /// 一致は主張しない（イシュー #2076・親 #2034 で `Linear`／`ReLU` の 2 種から拡大した経緯がある）。`Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、
     /// ReLU 入力に NaN・厳密な `±0.0` が現れない限り `predict` と bit 完全一致する
     /// （軸入れ替え単体はビットを保つが、`Permute → ReLU` では ReLU に渡る NaN が
     /// CPU では 0・ONNX では伝播する。`export_nn` モジュール doc「bit 一致契約の前提」参照）。
