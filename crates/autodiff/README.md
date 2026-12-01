@@ -13,7 +13,7 @@ crates.io にも公開されています（依存解決のため）。
 
 ```toml
 [dependencies]
-fandhe-ai = "0.15.0"
+fandhe-ai = "0.16.0"
 ```
 
 開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
