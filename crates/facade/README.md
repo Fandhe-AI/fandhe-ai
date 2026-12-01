@@ -14,7 +14,7 @@ compat 公開面（`compat::array`／`compat::Sequential`）・optimizer 公開�
 
 ```toml
 [dependencies]
-fandhe-ai = "0.15.0"
+fandhe-ai = "0.16.0"
 ```
 
 開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
@@ -33,9 +33,9 @@ fandhe-ai = { path = "<clone 先>/crates/facade" }
 > cargo は git 依存の submodule も再帰取得し、非公開の `docs/spec` を取得できない環境では
 > `failed to update submodule docs/spec` で依存解決に失敗します。
 >
-> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.15.0）のままです。cargo の出力が
-> `fandhe-ai v0.15.0` でも crates.io の 0.15.0 とは中身が異なり、main には `fit_on` など
-> 公開版にない API が含まれます。
+> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.16.0）のままです。cargo の出力が
+> `fandhe-ai v0.16.0` でも crates.io の 0.16.0 とは中身が異なり、main には
+> 公開版にない API が含まれることがあります。
 >
 > 外部プロジェクトの `Cargo.lock` は cargo が新しく解決するため、推移的依存（`cc`・`syn`・
 > `serde_json` など）の多くはリポジトリの `Cargo.lock` と同じ版になりません。CI が検証した版で
@@ -94,7 +94,7 @@ CUDA・Metal は実行時にデバイスの存在を検証し、利用できな�
 （`compat::Sequential::state_dict`／`load_state_dict` と組み合わせて
 使います）へ到達できます。bf16／f16／i64 等が混在するファイルは
 `load_safetensors_typed`／`load_safetensors_typed_from_bytes` と
-`SafetensorsTensor::to_f32`（明示 opt-in）で読めます。書出しは `save_safetensors_typed`／`save_safetensors_typed_to_bytes` です。`&str`・`String` のパスは `load_safetensors_f32_from_path`／`load_safetensors_typed_from_path`／`save_safetensors_f32_to_path`／`save_safetensors_typed_to_path` で渡せます（既存の `&Path` 版は不変。これらは開発版（main）で利用でき、crates.io では 0.16.0 から提供予定です。`fandhe-ai = "0.15.0"` では import できません）。NumPy 互換の `.npy`／`.npz` 読み書き
+`SafetensorsTensor::to_f32`（明示 opt-in）で読めます。書出しは `save_safetensors_typed`／`save_safetensors_typed_to_bytes` です。`&str`・`String` のパスは `load_safetensors_f32_from_path`／`load_safetensors_typed_from_path`／`save_safetensors_f32_to_path`／`save_safetensors_typed_to_path` で渡せます（既存の `&Path` 版は不変。0.16.0 で追加）。NumPy 互換の `.npy`／`.npz` 読み書き
 （`Tensor<f32>` 限定のパス版 `load_npy`／`save_npy`／`load_npz`／`save_npz` と
 `NpyError`）は `fandhe_ai::interop::npy` から利用できます（書き出しは
 原子的ではなく、読み込みは symlink を辿ります。詳細はモジュール doc）。

@@ -27,7 +27,7 @@ to_bytes, to_path, from_sequential}`・`OnnxExportOptions`）として
 イシュー #3846 で追加しました。`&str`・`String` を渡せる `impl AsRef<Path>` 版の入口
 （`load_safetensors_f32_from_path`／`load_safetensors_typed_from_path`／
 `save_safetensors_f32_to_path`／`save_safetensors_typed_to_path`）はイシュー #4351 の追加です
-（既存の `&Path` 版は不変。開発版（main）で利用でき、crates.io では 0.16.0 から提供予定のため、下記の `fandhe-ai = "0.15.0"` では import できません）。
+（既存の `&Path` 版は不変。0.16.0 で追加）。
 
 本クレートは ONNX（protobuf）・safetensors という外部フォーマットの
 パーサーを含みます。信頼できない入力のパースは長さ・形状検証を先行させる
@@ -37,7 +37,7 @@ to_bytes, to_path, from_sequential}`・`OnnxExportOptions`）として
 
 ```toml
 [dependencies]
-fandhe-ai = "0.15.0"
+fandhe-ai = "0.16.0"
 ```
 
 開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
