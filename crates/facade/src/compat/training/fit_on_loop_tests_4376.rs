@@ -586,6 +586,7 @@ fn host_state(o: &OptimizerState) -> HashMap<String, Tensor<f32>> {
     }
 }
 
+/// `DEVICE_LOCK` と両方取るときは DEVICE を先に取る（4378 の定義を参照。#4649）。
 pub(super) fn rng_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::compat::global_rng_test_lock()
         .lock()

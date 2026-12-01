@@ -241,11 +241,11 @@ impl Drop for DeviceGuard {
 
 /// `device` で `f` を回す。GPU は機材の不在を事前に検出したときだけ判定不能として戻る（成功にしない）。
 fn on_device(device: Device, f: impl FnOnce()) {
-    // ロック順は 4378 の各テストと同じ rng → DEVICE に固定する（逆順だと並列実行で ABBA デッドロックし、
-    // no-cuda 検証ジョブが 45 分で打ち切られた）。RNG ロックは std の Mutex で再入できないため、
+    // ロック順は 4378 の `DEVICE_LOCK` の定義どおり DEVICE → rng に固定する（#4649。逆順が混在すると
+    // 並列実行で ABBA デッドロックする）。RNG ロックは std の Mutex で再入できないため、
     // 内側（`cnn_case` 等）では取らず、ここで 1 回だけ取る。
-    let _r = rng_lock();
     let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _r = rng_lock();
     if device != Device::Cpu {
         assert_default_gpu_settings();
         if let Some(reason) = device_unavailable(device) {
