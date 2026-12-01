@@ -338,6 +338,28 @@ fn fit_on_cpu_trains_transformer_encoder_without_mean() {
     assert_eq!(before, bits(&m));
 }
 
+/// CUDA 機材の不在だけを理由文で返す（`fit_on_parity_tests_4378.rs::device_unavailable` と同じ 3 条件）。
+/// 不在とみなすのは (1) `DriverUnavailable`（libcuda を読み込めない）、(2) `CUDA_ERROR_NO_DEVICE`、
+/// (3) デバイス 0 件の 3 つだけ。それ以外の列挙・初期化エラーは機材があるのに壊れた回帰なので panic で失敗にする
+/// （`available_devices()` は初期化障害も空列挙へ畳むためスキップ判定に使わない。#4650 レビュー指摘）。
+fn cuda_absent_reason() -> Option<String> {
+    match fandhe_ai_backend_cuda::CudaDevice::device_count() {
+        Err(e @ fandhe_ai_backend_cuda::CudaError::DriverUnavailable { .. }) => {
+            Some(format!("CUDA ドライバを読み込めない: {e}"))
+        }
+        Err(fandhe_ai_backend_cuda::CudaError::Driver(e))
+            if format!("{e:?}").contains("CUDA_ERROR_NO_DEVICE") =>
+        {
+            Some(format!(
+                "CUDA デバイスが無い（CUDA_ERROR_NO_DEVICE）: {e:?}"
+            ))
+        }
+        Err(e) => panic!("CUDA の初期化・列挙に失敗（機材の不在ではないためスキップしない）: {e}"),
+        Ok(0) => Some("CUDA デバイス 0 件".to_string()),
+        Ok(_) => None,
+    }
+}
+
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
 fn cuda_fit_on_rejects_transformer_encoder_models() {
@@ -345,8 +367,8 @@ fn cuda_fit_on_rejects_transformer_encoder_models() {
     let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // CUDA がない環境では fit_on がモデル判定（E1）より前に CudaUnavailable を返す（本体の正しい挙動）。
     // その場合は Unsupported の判定に届かず本件の証明にならないため、失敗ではなくスキップにする（#4650）。
-    if !fandhe_ai::available_devices().contains(&Device::Cuda(0)) {
-        eprintln!("CUDA デバイス（Device::Cuda(0)）未検出のためスキップ（実機依存テスト）");
+    if let Some(reason) = cuda_absent_reason() {
+        eprintln!("CUDA 機材なしのためスキップ（実機依存テスト）: {reason}");
         return;
     }
     assert_all_models_rejected(Device::Cuda(0));
