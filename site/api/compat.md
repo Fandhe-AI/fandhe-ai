@@ -80,6 +80,21 @@ Keras `Sequential` 慣習でレイヤーを積み上げるビルダーです。`
 |---|---|
 | `Sequential::compile(optimizer, loss) -> Result<(), AutodiffError>` | optimizer と loss を設定する。`fit` の前に 1 回呼ぶ |
 | `Sequential::fit(&x, &y, config: FitConfig) -> Result<History, AutodiffError>` | `compile` 済みの設定でエポック学習を実行し、学習履歴 `History` を返す（`y` の要素型は `FitTarget` を満たすもの） |
+| `Sequential::fit_with_callbacks(&x, &y, config: FitConfig, validation: Option<(&Tensor<f32>, &Tensor<T>)>, callbacks: &mut [Callback]) -> Result<History, AutodiffError>` | `fit` に検証データと callbacks（`fandhe_ai::compat::Callback`）を足した版。`validation = None`・`callbacks = &mut []` のときは `fit` と同じ結果になる |
+| `Sequential::evaluate(&x, &y, batch_size: usize) -> Result<f32, AutodiffError>` | `x`／`y` の平均損失を評価する（Keras の `model.evaluate` 相当。学習はしない）。ホストの CPU で動き、GPU 版はない |
+
+`T` は `FitTarget` を満たす `y` の要素型です。
+
+### GPU での学習・推論（`fit_on`／`init_device_param_store`／`predict_resident`）
+
+上の `fit` 系・`predict`・`evaluate` は CPU で動きます。GPU で学習する入口が `fit_on` 系、学習後に GPU で推論する経路が `init_device_param_store` → `predict_resident` です。使い方・対応範囲・未対応の構成は [GPU 学習](/guides/gpu-training/) の「対応範囲」節と「学習後の推論（GPU）」節を参照してください。`fit_on` 系は main ブランチの API で、crates.io の v0.15.0 には含まれません（同ガイド冒頭の注意書き）。
+
+| メソッド | 役割 |
+|---|---|
+| `Sequential::fit_on(device: Device, &x, &y, config: FitConfig) -> Result<History, AutodiffError>` | `fit` に `device` を足した形。デバイスに常駐させた store で学習し、終了時にホスト側のモデルへ重みを書き戻す。`Device::Cpu` も受け付けるが、CPU の `fit` へは委譲しない |
+| `Sequential::fit_on_with_callbacks(device: Device, &x, &y, config: FitConfig, validation: Option<(&Tensor<f32>, &Tensor<T>)>, callbacks: &mut [Callback], metrics: &[Metrics]) -> Result<History, AutodiffError>` | `fit_on` に検証データ・callbacks・metrics を足した入口（`fit_with_metrics` の GPU 版） |
+| `Sequential::init_device_param_store(&tape) -> Result<DeviceParamStore, BackendError>` | `tape` のデバイスへ `Linear` 層の weight／bias を 1 回アップロードし、`DeviceParamStore` を作る（重みのコピー〈H2D〉を伴う）。重みを更新したら作り直す。`Conv2d` などを含むモデルでは `Unsupported` になる |
+| `Sequential::predict_resident(&store, &input) -> Result<Tensor<f32>, AutodiffError>` | デバイスに常駐させた重みで推論する。公開の GPU 推論経路として使えるのは、`Linear` と活性化だけで組んだ MLP に限る |
 
 ### `fandhe_ai::Tape` newtype について
 
