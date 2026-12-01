@@ -125,11 +125,8 @@ fn handson_on_cpu_reports_only_what_cpu_still_rejects() {
     // CPU は TransformerEncoder・Mean の部品を持つので層のデバイス拒否は出ない。
     assert!(msg.contains("層 0（Transpose）"), "{msg}");
     assert!(msg.contains("層 1（Conv1d）"), "{msg}");
-    assert!(
-        !msg.contains("層 2（TransformerEncoder）はこのデバイス"),
-        "{msg}"
-    );
-    assert!(!msg.contains("層 3（Mean）はこのデバイス"), "{msg}");
+    assert!(!msg.contains("層 2（TransformerEncoder）"), "{msg}");
+    assert!(!msg.contains("層 3（Mean）"), "{msg}");
     // MHA 系の Adam・CE は CPU でも未対応。
     assert!(msg.contains("Adam"), "{msg}");
     assert!(msg.contains("CrossEntropy"), "{msg}");

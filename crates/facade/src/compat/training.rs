@@ -83,7 +83,7 @@ use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 use super::sequential::Sequential;
 use super::sequential::fit_on_precheck::{
     AdamBlockingKinds, DeviceFitCaps, FitOnInputShapes, FitOnLayerPlan, FitOnRoute,
-    adam_optimizer_finding, check_memory_ops, device_fit_caps,
+    adam_optimizer_finding, check_memory_ops, device_fit_caps, mha_ce_msg,
 };
 use super::sequential::fit_on_report::FitOnFindings;
 use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
@@ -635,6 +635,8 @@ mod fit_on_validation_split_tests_4420;
 // イシュー #4639: E1 の静的な未対応をまとめて報告する（複数箇所・対応表の案内）。
 #[cfg(test)]
 mod fit_on_adam_reason_tests_4659;
+#[cfg(test)]
+mod fit_on_reason_wording_tests_4660;
 #[cfg(test)]
 mod fit_on_report_tests_4639;
 
@@ -3868,9 +3870,10 @@ impl Sequential {
             None => {
                 // 出力 rank が要る判定は計画があるときだけ。MHA 列の CE は rank によらず拒否なので先に出せる。
                 if compiled.loss == Loss::CrossEntropy && fail_has_mha {
-                    fs.push(format!(
-                        "{ctx}: CrossEntropy は MultiheadAttention・TransformerEncoder を含むモデルでは GPU の学習\
-                         ループでは未対応（トークン単位 CE の意味論が未定）"
+                    fs.push(mha_ce_msg(
+                        &ctx,
+                        fail_kinds.mha,
+                        fail_kinds.transformer_encoder,
                     ));
                 }
             }

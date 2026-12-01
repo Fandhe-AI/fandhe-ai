@@ -564,21 +564,60 @@ pub(in crate::compat) fn adam_optimizer_finding(
     }
 }
 
+/// 層の種類ごとの GPU 学習ループの対応デバイス（ガイド `site/guides/gpu-training.md`「対応範囲」と同じ一覧）。
+/// 知らない種類は `None`（どこで使えるかは書かない）。能力表との対応は `fit_on_reason_wording_tests_4660` が固定する。
+pub(in crate::compat) fn layer_device_support(kind: &str) -> Option<&'static str> {
+    match kind {
+        "TransformerEncoder" | "Mean" => Some("CPU だけ"),
+        "LayerNorm" | "Embedding" | "MultiheadAttention" | "Conv2d" | "MaxPool2d" | "Flatten" => {
+            Some("CPU・CUDA・Metal")
+        }
+        _ => None,
+    }
+}
+
+/// 層の種類ごとの「どこで使えるか」の文（種類名は含まない。`node_cap_msg`・`cnn_cap_msg` が共有）。
+fn layer_support_clause(kind: &str) -> String {
+    match layer_device_support(kind) {
+        Some("CPU だけ") => "は CPU だけ対応し、GPU（CUDA・Metal・ROCm）の学習ループでは未対応\
+             （CPU の `fit`、または `fit_on(Device::Cpu)` では使える。ガイドの「対応範囲」節）"
+            .to_string(),
+        Some(devices) => format!(
+            "はこのデバイスの GPU の学習ループでは未対応（{devices} で対応。ガイドの「対応範囲」節）"
+        ),
+        None => "はこのデバイスの GPU の学習ループでは未対応".to_string(),
+    }
+}
+
 /// ノード層（LayerNorm・Embedding・MHA・TransformerEncoder・Mean）をデバイスが受けないときの理由文。
 /// 成功経路の `check_device_layers_with_caps` と、失敗経路の部分走査（[`LayerPlanFailure::scan_kept`]）が共有する。
 fn node_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
     format!(
-        "{ctx}: 層 {layer_index}（{kind}）はこのデバイスのバックエンドが常駐チェーンの部品を\
-         実装しない（または開いていない）ため GPU の学習ループでは未対応"
+        "{ctx}: 層 {layer_index}（{kind}）{}",
+        layer_support_clause(kind)
     )
 }
 
 /// CNN 層（Conv2d・MaxPool2d・Flatten）をデバイスが受けないときの理由文（`node_cap_msg` と同じ共有）。
 fn cnn_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
     format!(
-        "{ctx}: 層 {layer_index}（{kind}）はこのデバイスのバックエンドが常駐チェーンの Conv2d・MaxPool2d 部品を\
-         実装しない（または開いていない）ため GPU の学習ループでは未対応（暗黙の CPU フォールバックは\
-         しない）"
+        "{ctx}: 層 {layer_index}（{kind}）{}（暗黙の CPU フォールバックはしない）",
+        layer_support_clause(kind)
+    )
+}
+
+/// MHA（MultiheadAttention・TransformerEncoder）を含むモデルの CrossEntropy を拒否する理由文。
+/// 計画あり（`check_nodes_input`）・計画なし（`training.rs` の失敗経路）が共有する。理由を先頭に置き、
+/// 出力 rank の条件とは混ぜない。どちらの種類も含まれない呼び出しは内部契約外だが、両方を並べて fail-closed にする。
+pub(in crate::compat) fn mha_ce_msg(ctx: &str, has_mha: bool, has_tel: bool) -> String {
+    let kinds = match (has_mha, has_tel) {
+        (true, false) => "MultiheadAttention",
+        (false, true) => "TransformerEncoder",
+        _ => "MultiheadAttention・TransformerEncoder",
+    };
+    format!(
+        "{ctx}: CrossEntropy は {kinds} を含むモデルでは GPU の学習ループでは未対応（出力が rank 2 \
+         `[N, C]` でも同じ。トークン単位の CE の意味論が未定のため。Mse を使う）"
     )
 }
 
@@ -1200,14 +1239,18 @@ impl FitOnLayerPlan {
         }
         // Flatten→Linear で終わる MHA 列は出力が rank 2 になるが、MHA を含む列の CE は常駐チェーンが
         // `InvalidArgument` で拒否する（トークン単位 CE の意味論は #4537）。store 生成前に同じ理由で拒否する。
-        let mha_ce = loss == Loss::CrossEntropy && fit_on_nodes::has_mha_chain_node(nodes);
-        if mha_ce || (loss == Loss::CrossEntropy && out_shape.len() != 2) {
-            fs.push(format!(
-                "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力 \
-                 shape は rank {}。MHA 列・系列出力のトークン単位 CE は意味論が未定で GPU の学習\
-                 ループでは未対応）",
-                out_shape.len()
-            ));
+        // 理由は MHA が先・rank は else（どちらの場合も 1 件だけ。#4660）。
+        if loss == Loss::CrossEntropy {
+            let kinds = AdamBlockingKinds::from_plan(self);
+            if fit_on_nodes::has_mha_chain_node(nodes) {
+                fs.push(mha_ce_msg(ctx, kinds.mha, kinds.transformer_encoder));
+            } else if out_shape.len() != 2 {
+                fs.push(format!(
+                    "{ctx}: CrossEntropy は出力が rank 2 `[N, C]` のモデルだけ対応する（このモデルの出力は \
+                     rank {}。系列出力のトークン単位の CE は GPU の学習ループでは未対応）",
+                    out_shape.len()
+                ));
+            }
         }
     }
 }
