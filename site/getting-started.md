@@ -39,6 +39,13 @@ fandhe-ai = { path = "<clone 先>/crates/facade" }
 > main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.15.0）のままです。cargo の出力が
 > `fandhe-ai v0.15.0` でも crates.io の 0.15.0 とは中身が異なり、main には `fit_on` など
 > 公開版にない API が含まれます。
+>
+> 外部プロジェクトの `Cargo.lock` は cargo が新しく解決するため、推移的依存（`cc`・`syn`・
+> `serde_json` など）の多くはリポジトリの `Cargo.lock` と同じ版になりません。CI が検証した版で
+> 試す場合は、初回の `cargo build` の前に、リポジトリの `Cargo.lock` を自分のプロジェクトの
+> ルートへコピーしてください（既存の `Cargo.lock` は上書きされます。cargo が不足分を追記し、
+> 使わない項目を取り除きます）。個別に合わせるなら `cargo update -p <crate> --precise <版>` を
+> 使います。コピーした直後の `--locked` 付きのビルドは、プロジェクト自身の項目がないため失敗します。
 
 ## 最小コード例
 
