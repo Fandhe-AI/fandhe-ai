@@ -15,6 +15,7 @@
 //! - CI で実行: `Device::Cpu` での受理（M1・M2・M2'）・拒否（CE・Adam・検証データ）
 //! - `#[ignore]`: CUDA・Metal 実機での拒否（実機は未実測）。ROCm は `memory_ops()` が `None` で
 //!   モデル判定の前に別の理由で止まり本件の証明にならないため置かない。
+//!   CUDA 版は `fandhe_ai::available_devices()` に `Device::Cuda(0)` が無ければスキップする（#4650）。
 //!
 //! 実機: `cargo test -p fandhe-ai --test compat_sequential_fit_on_transformer_encoder -- --ignored --test-threads=1`
 
@@ -342,6 +343,12 @@ fn fit_on_cpu_trains_transformer_encoder_without_mean() {
 fn cuda_fit_on_rejects_transformer_encoder_models() {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // CUDA がない環境では fit_on がモデル判定（E1）より前に CudaUnavailable を返す（本体の正しい挙動）。
+    // その場合は Unsupported の判定に届かず本件の証明にならないため、失敗ではなくスキップにする（#4650）。
+    if !fandhe_ai::available_devices().contains(&Device::Cuda(0)) {
+        eprintln!("CUDA デバイス（Device::Cuda(0)）未検出のためスキップ（実機依存テスト）");
+        return;
+    }
     assert_all_models_rejected(Device::Cuda(0));
 }
 
