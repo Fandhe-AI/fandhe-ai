@@ -463,6 +463,107 @@ fn ln_hidden_cap_msg(ctx: &str, layer_index: usize, hidden: usize, max: usize) -
     )
 }
 
+/// Adam・AdamW の拒否理由に並べる層の種類（#4659）。計画あり・計画なしの両経路が同じ構造体から
+/// 同じ文面を組み、「結線計画」の要約や空の名前を利用者向けの文へ出さない。
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::compat) struct AdamBlockingKinds {
+    pub(in crate::compat) conv2d: bool,
+    pub(in crate::compat) max_pool2d: bool,
+    pub(in crate::compat) layer_norm: bool,
+    pub(in crate::compat) embedding: bool,
+    pub(in crate::compat) mha: bool,
+    pub(in crate::compat) transformer_encoder: bool,
+}
+
+impl AdamBlockingKinds {
+    /// 計画（CNN 経路・ノード経路）に含まれる層の種類。
+    fn from_plan(plan: &FitOnLayerPlan) -> Self {
+        let mut k = Self::default();
+        if let FitOnRoute::Conv(ns) = &plan.route {
+            for n in ns {
+                match n {
+                    FitOnConvNode::Conv2d { .. } => k.conv2d = true,
+                    FitOnConvNode::MaxPool2d { .. } => k.max_pool2d = true,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ns) = &plan.nodes {
+            for n in ns {
+                match n {
+                    FitOnNode::LayerNorm { .. } => k.layer_norm = true,
+                    FitOnNode::Embedding { .. } => k.embedding = true,
+                    FitOnNode::Mha { .. } => k.mha = true,
+                    FitOnNode::TransformerEncoder { .. } => k.transformer_encoder = true,
+                    _ => {}
+                }
+            }
+        }
+        k
+    }
+
+    /// 理由文に並べる種類。`device_gate` が true（CUDA・Metal・ROCm のように Adam の更新段を持たない
+    /// デバイス）なら含まれる種類を全部、false（CPU。MHA・TransformerEncoder だけが原因）なら
+    /// その 2 種だけを並べる（CPU では CNN・LayerNorm・Embedding の Adam は通るため）。
+    fn listed(&self, device_gate: bool) -> String {
+        let mut out: Vec<String> = Vec::new();
+        if device_gate && (self.conv2d || self.max_pool2d) {
+            let mut inner = Vec::new();
+            if self.conv2d {
+                inner.push("Conv2d");
+            }
+            if self.max_pool2d {
+                inner.push("MaxPool2d");
+            }
+            out.push(format!("CNN（{}）", inner.join("・")));
+        }
+        if device_gate && self.layer_norm {
+            out.push("LayerNorm".to_string());
+        }
+        if device_gate && self.embedding {
+            out.push("Embedding".to_string());
+        }
+        if self.mha {
+            out.push("MultiheadAttention".to_string());
+        }
+        if self.transformer_encoder {
+            out.push("TransformerEncoder".to_string());
+        }
+        if out.is_empty() {
+            // 内部契約上は起きない。理由行は必ず出し、判定を落とさない（fail-closed）。
+            return "CNN（Conv2d・MaxPool2d）・LayerNorm・Embedding・MultiheadAttention・TransformerEncoder のいずれか"
+                .to_string();
+        }
+        out.join("・")
+    }
+}
+
+/// Adam・AdamW を GPU の学習ループで使えない理由の 1 行（#4659）。計画あり・なしの両経路が共有する。
+fn adam_optimizer_msg(ctx: &str, kinds: &str) -> String {
+    format!(
+        "{ctx}: Adam・AdamW は、{kinds} を含むモデルでは GPU の学習ループで未対応\
+         （SGD〈momentum = 0〉だけ対応。CPU の `fit` では使える）"
+    )
+}
+
+/// Adam・AdamW の拒否判定（既存述語の OR。#4659 で文を 1 件にまとめただけで拒否集合は不変）。
+/// `has_mha` は caps によらず拒否（MHA・TransformerEncoder の更新段が SGD 専用）、`non_dense` は
+/// `node_chain_adam` が false のデバイスだけ拒否する。
+pub(in crate::compat) fn adam_optimizer_finding(
+    has_mha: bool,
+    non_dense: bool,
+    kinds: AdamBlockingKinds,
+    caps: DeviceFitCaps,
+    ctx: &str,
+) -> Option<String> {
+    let device_gate = non_dense && !caps.node_chain_adam;
+    if has_mha || device_gate {
+        Some(adam_optimizer_msg(ctx, &kinds.listed(device_gate)))
+    } else {
+        None
+    }
+}
+
 /// ノード層（LayerNorm・Embedding・MHA・TransformerEncoder・Mean）をデバイスが受けないときの理由文。
 /// 成功経路の `check_device_layers_with_caps` と、失敗経路の部分走査（[`LayerPlanFailure::scan_kept`]）が共有する。
 fn node_cap_msg(ctx: &str, layer_index: usize, kind: &str) -> String {
@@ -537,6 +638,8 @@ pub(in crate::compat) struct LayerPlanFailure {
     pub(in crate::compat) has_mha_chain: bool,
     /// 分類済みの層がノード経路・CNN 経路か（Adam の `node_chain_adam` 判定に使う）。
     pub(in crate::compat) non_dense: bool,
+    /// 分類済みの層の種類（Adam の理由文に並べる。#4659）。
+    pub(in crate::compat) kinds: AdamBlockingKinds,
 }
 
 impl LayerPlanFailure {
@@ -547,6 +650,7 @@ impl LayerPlanFailure {
             structure_unchecked: false,
             has_mha_chain: false,
             non_dense: false,
+            kinds: AdamBlockingKinds::default(),
         };
         for e in errs {
             match e {
@@ -589,6 +693,15 @@ impl LayerPlanFailure {
             .iter()
             .any(|(_, c)| matches!(c, Class::Mha | Class::TransformerEncoder));
         self.non_dense = has_node || has_cnn;
+        let any = |f: fn(&Class) -> bool| kept.iter().any(|(_, c)| f(c));
+        self.kinds = AdamBlockingKinds {
+            conv2d: any(|c| matches!(c, Class::Conv2d(_))),
+            max_pool2d: any(|c| matches!(c, Class::MaxPool2d(_))),
+            layer_norm: any(|c| matches!(c, Class::LayerNorm)),
+            embedding: any(|c| matches!(c, Class::Embedding)),
+            mha: any(|c| matches!(c, Class::Mha)),
+            transformer_encoder: any(|c| matches!(c, Class::TransformerEncoder)),
+        };
         if !has_node && let Some((i, _)) = kept.iter().find(|(_, c)| matches!(c, Class::Mean(..))) {
             self.push(mean_reject_msg(ctx, *i, &specs[*i]));
         }
@@ -857,7 +970,8 @@ impl FitOnLayerPlan {
         })
     }
 
-    /// CNN 経路・ノード経路の計画に、対象デバイスで Adam 系を使えるか（#4510。store 生成前）。
+    /// 計画に対象デバイスで Adam 系を使えるか（#4510。store 生成前）。MHA・TransformerEncoder を含む計画の
+    /// 拒否（#4639）も同じ 1 件の理由文で返す（#4659）。
     /// `DeviceFitCaps::node_chain_adam` が false のデバイス（CUDA ほか）では SGD（momentum = 0）だけを受ける。
     /// Dense 経路は段階 1 の CUDA Adam（#4369）を退行させないため常に `Ok`。
     #[cfg(test)]
@@ -878,15 +992,24 @@ impl FitOnLayerPlan {
         is_adam_family: bool,
         ctx: &str,
     ) -> Result<(), BackendError> {
-        let non_dense = self.nodes.is_some() || matches!(self.route, FitOnRoute::Conv(_));
-        if !is_adam_family || !non_dense || caps.node_chain_adam {
+        if !is_adam_family {
             return Ok(());
         }
-        Err(unsupported(format!(
-            "{ctx}: 結線計画 {} の Adam・AdamW はこのデバイスの GPU の学習ループでは未対応\
-             （CNN・LayerNorm・Embedding の Adam 更新段は CPU だけ実測済み。SGD〈momentum = 0〉だけ対応）",
-            self.summary()
-        )))
+        let has_mha = self
+            .nodes
+            .as_ref()
+            .is_some_and(|ns| fit_on_nodes::has_mha_chain_node(ns));
+        let non_dense = self.nodes.is_some() || matches!(self.route, FitOnRoute::Conv(_));
+        match adam_optimizer_finding(
+            has_mha,
+            non_dense,
+            AdamBlockingKinds::from_plan(self),
+            caps,
+            ctx,
+        ) {
+            Some(m) => Err(unsupported(m)),
+            None => Ok(()),
+        }
     }
 
     /// CNN 経路（Conv2d・MaxPool2d・Flatten を含む計画）が、対象デバイスの常駐チェーンで処理できるか

@@ -81,9 +81,9 @@ use super::callbacks::Callback;
 use super::metrics::{ConfusionAccumulator, Metrics, MetricsResult};
 
 use super::sequential::Sequential;
-use super::sequential::fit_on_nodes;
 use super::sequential::fit_on_precheck::{
-    DeviceFitCaps, FitOnInputShapes, FitOnLayerPlan, FitOnRoute, check_memory_ops, device_fit_caps,
+    AdamBlockingKinds, DeviceFitCaps, FitOnInputShapes, FitOnLayerPlan, FitOnRoute,
+    adam_optimizer_finding, check_memory_ops, device_fit_caps,
 };
 use super::sequential::fit_on_report::FitOnFindings;
 use fandhe_ai_autodiff::optim::resident_train_chain::chain_sgd_uses_velocity;
@@ -633,6 +633,8 @@ mod fit_on_tests_4375;
 mod fit_on_validation_split_tests_4420;
 
 // イシュー #4639: E1 の静的な未対応をまとめて報告する（複数箇所・対応表の案内）。
+#[cfg(test)]
+mod fit_on_adam_reason_tests_4659;
 #[cfg(test)]
 mod fit_on_report_tests_4639;
 
@@ -3754,6 +3756,7 @@ impl Sequential {
         // 3) モデル（層の許可リスト）。計画が作れなくても、分類済みの層だけで分かる拒否は集める。
         let mut fail_has_mha = false;
         let mut fail_non_dense = false;
+        let mut fail_kinds = AdamBlockingKinds::default();
         let plan = match self.fit_on_layer_plan_collect(&ctx, Some(caps)) {
             Ok(plan) => Some(plan),
             Err(f) => {
@@ -3770,6 +3773,7 @@ impl Sequential {
                 }
                 fail_has_mha = f.has_mha_chain;
                 fail_non_dense = f.non_dense;
+                fail_kinds = f.kinds;
                 None
             }
         };
@@ -3809,31 +3813,19 @@ impl Sequential {
         // 5) optimizer。
         match &compiled.optimizer {
             OptimizerState::Adam(_) | OptimizerState::AdamW(_) => {
-                // ノード列のチェーンは #4490 で Adam・AdamW に対応した（CNN・LayerNorm・Embedding）。
-                // MultiheadAttention を含む計画だけは `mha_train` の更新段が SGD 専用のため、チェーンが
-                // store 生成後に拒否する構成を通さず、ここで store 生成前に拒否する。
-                let has_mha = match &plan {
-                    Some(p) => p
-                        .nodes
-                        .as_ref()
-                        .is_some_and(|ns| fit_on_nodes::has_mha_chain_node(ns)),
-                    None => fail_has_mha,
-                };
-                if has_mha {
-                    fs.push(format!(
-                        "{ctx}: MultiheadAttention を含むモデルの GPU の学習ループは SGD（momentum = 0）\
-                         だけ対応（Adam・AdamW の MHA 更新段は未対応）"
-                    ));
-                }
-                // CNN・ノード経路の Adam はデバイスの専用フラグで判定する（CUDA・Metal は A2 の承認まで SGD だけ。#4510・#4521）。
+                // 拒否条件は従来どおり（MHA・TransformerEncoder は caps によらず、CNN・LayerNorm・Embedding は
+                // `node_chain_adam` が false のデバイスだけ）。利用者向けの文は 1 件にまとめる（#4659）。
                 match &plan {
                     Some(p) => fs.absorb(p.check_device_optimizer_with_caps(caps, true, &ctx))?,
                     None => {
-                        if fail_non_dense && !caps.node_chain_adam {
-                            fs.push(format!(
-                                "{ctx}: CNN・LayerNorm・Embedding・MultiheadAttention・TransformerEncoder を含むモデルの \
-                                 Adam・AdamW はこのデバイスの GPU の学習ループでは未対応（SGD〈momentum = 0〉だけ対応）"
-                            ));
+                        if let Some(m) = adam_optimizer_finding(
+                            fail_has_mha,
+                            fail_non_dense,
+                            fail_kinds,
+                            caps,
+                            &ctx,
+                        ) {
+                            fs.push(m);
                         }
                     }
                 }
