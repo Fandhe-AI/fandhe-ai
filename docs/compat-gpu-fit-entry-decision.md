@@ -1268,3 +1268,14 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   分類済みの層だけで決まるデバイス能力・Adam・CrossEntropy の拒否は計画なしでも出す。
 - 拒否する構成の集合・エラーの型・公開シグネチャは変えない。列挙は 20 件まで、残りは「ほか N 件」。
 
+
+## #4659 の実装結果（Adam・AdamW の拒否理由を 1 件にまとめる。規範ではない）
+
+- Adam・AdamW の拒否は、MHA・TransformerEncoder を含む場合も、CNN・LayerNorm・Embedding を CUDA・Metal・ROCm へ渡す場合も、
+  計画あり・計画なしのどちらでも、利用者向けの 1 行（「Adam・AdamW は、<層の種類> を含むモデルでは GPU の学習ループで未対応」）にする。
+  ヘッダの件数も 1 件分になる。層の種類は実モデルから出す（`fit_on_precheck.rs` の `AdamBlockingKinds`）。
+  CPU で MHA・TransformerEncoder が原因のときは、CPU で通る CNN・LayerNorm・Embedding を並べない。
+- 拒否する構成の集合は変えない（旧式 `adam && (mha || (non_dense && !node_chain_adam))` のまま）。
+  テスト（`fit_on_adam_reason_tests_4659.rs`）に期待表を直書きして固定する。
+- 利用者向けの optimizer の文で `FitOnLayerPlan::summary()` を使わない（空の名前の原因）。`summary()` は Dense 経路の
+  `check_chain_static` の理由文に残り、その「結線計画」は本件の対象外とする。

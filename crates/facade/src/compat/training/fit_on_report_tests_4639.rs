@@ -101,7 +101,9 @@ fn handson_on_cuda_reports_every_static_unsupported_at_once() {
     ] {
         assert!(msg.contains(want), "{want} が出ない: {msg}");
     }
-    assert!(count_of(&msg) >= 6, "{msg}");
+    // optimizer の行はモデルの中身によらず 1 件（#4659）。
+    assert_eq!(msg.matches("Adam・AdamW は").count(), 1, "{msg}");
+    assert_eq!(count_of(&msg), 6, "{msg}");
     assert!(msg.contains("gpu-training.md"), "{msg}");
     assert!(msg.contains("追加の未対応が出ることがある"), "{msg}");
     assert!(!msg.contains("決定記録"), "{msg}");
