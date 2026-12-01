@@ -168,6 +168,29 @@ pub(super) mod fit_on_report;
 #[cfg(test)]
 mod fit_on_report_tests_4639;
 
+// イシュー #4661: 常駐経路の拒否メッセージの単体テスト。
+#[cfg(test)]
+mod resident_unsupported_message_tests_4661;
+
+/// 常駐経路の入口が「拒否リストの層を含む」ときに返す共通メッセージ（イシュー #4661）。
+/// `init_device_param_store`・`forward_resident`・`predict_resident`・`train_step_resident` 系の
+/// 6 入口が同じ文面を使う。issue 番号ではなく利用者向けガイドの節（#4639 の `fit_on` と同方式）と、
+/// 学習後の推論は CPU の `predict` で動くことを案内する。判定・型（`Unsupported`）は呼び出し側が持つ。
+/// 文面は静的な文字列と固定の `ctx` だけで組み、利用者入力を埋め込まない。
+pub(super) fn resident_unsupported_layer_error(ctx: &str) -> BackendError {
+    use fit_on_report::{SUPPORT_TABLE_PATH, SUPPORT_TABLE_URL};
+    BackendError::Unsupported(format!(
+        "{ctx}: Conv・Norm・Embedding・Attention・Pooling・PReLU・再パラメータ化した Linear などの層を含む \
+         Sequential はデバイス常駐経路（GPU 推論・常駐学習）に非対応です。学習後の推論は CPU の `predict` で動きます\
+         （案内: {SUPPORT_TABLE_PATH}「{RESIDENT_INFERENCE_SECTION}」の「{RESIDENT_NO_GPU_PATH_SUBSECTION}」 / {SUPPORT_TABLE_URL}）"
+    ))
+}
+
+/// 案内先の節名（`site/guides/gpu-training.md`。実在はテストで固定）。
+pub(super) const RESIDENT_INFERENCE_SECTION: &str = "学習後の推論（GPU）";
+/// 同節内の小見出し。
+pub(super) const RESIDENT_NO_GPU_PATH_SUBSECTION: &str = "CNN など、公開の GPU 推論経路がない構成";
+
 // イシュー #4495: `fit_on` のノード経路（LayerNorm・Embedding・MHA）の計画型・静的検証・葉の写像。
 pub(super) mod fit_on_nodes;
 
@@ -4594,10 +4617,8 @@ impl Sequential {
         // security.md` A04「安全でない設計」: 黙示フォールバックを
         // 作らない）。
         if self.contains_resident_unsupported_layer() {
-            return Err(BackendError::Unsupported(
-                "Sequential::init_device_param_store: Conv／Norm／Embedding／Attention／Pooling／PReLU 層を \
-                 含む Sequential はデバイス常駐経路非対応（イシュー #1770・#1760・#1957・#2529）"
-                    .to_string(),
+            return Err(resident_unsupported_layer_error(
+                "Sequential::init_device_param_store",
             ));
         }
         self.reject_untracked_parametric_layer_resident("Sequential::init_device_param_store")?;
@@ -4666,11 +4687,8 @@ impl Sequential {
         // 検査順は §19.3: モデル構成（層）→ group の検証 → capability → 構築。
         // 前二者は本関数、後二者は内部入口が確保・upload の前に行う（store を作らない）。
         if self.contains_resident_unsupported_layer() {
-            return Err(BackendError::Unsupported(
-                "Sequential::init_device_param_store_with_param_groups: Conv／Norm／Embedding／\
-                 Attention／Pooling／PReLU 層を含む Sequential はデバイス常駐経路非対応\
-                 （イシュー #1770・#1760・#1957・#2529・#3838）"
-                    .to_string(),
+            return Err(resident_unsupported_layer_error(
+                "Sequential::init_device_param_store_with_param_groups",
             ));
         }
         self.reject_untracked_parametric_layer_resident(
@@ -4725,10 +4743,8 @@ impl Sequential {
         // 参照）。二重防御（呼び出し元が独自に構築した `store` を
         // 渡す誤用も想定した fail-closed）。
         if self.contains_resident_unsupported_layer() {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(
-                "Sequential::forward_resident: Conv／Norm／Embedding／Attention／Pooling／PReLU 層を \
-                 含む Sequential はデバイス常駐経路非対応（イシュー #1770・#1760・#1957・#2529）"
-                    .to_string(),
+            return Err(AutodiffError::Backend(resident_unsupported_layer_error(
+                "Sequential::forward_resident",
             )));
         }
         self.reject_untracked_parametric_layer_resident("Sequential::forward_resident")
@@ -4784,10 +4800,8 @@ impl Sequential {
         // イシュー #1770・#1760・#1957: `Self::forward_resident` と同じ
         // ガード。
         if self.contains_resident_unsupported_layer() {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(
-                "Sequential::predict_resident: Conv／Norm／Embedding／Attention／Pooling／PReLU 層を \
-                 含む Sequential はデバイス常駐経路非対応（イシュー #1770・#1760・#1957・#2529）"
-                    .to_string(),
+            return Err(AutodiffError::Backend(resident_unsupported_layer_error(
+                "Sequential::predict_resident",
             )));
         }
         self.reject_untracked_parametric_layer_resident("Sequential::predict_resident")
@@ -4831,10 +4845,8 @@ impl Sequential {
         // イシュー #4161: 推論スコープ（`predict_recorded` と同じ理由。既定は aarch64 Linux だけ ON・#4165）。
         let _infer_scope = fandhe_ai_backend_cpu::enter_inference_scope();
         if self.contains_resident_unsupported_layer() {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(
-                "Sequential::predict_resident_input: Conv／Norm／Embedding／Attention／Pooling／PReLU 層を \
-                 含む Sequential はデバイス常駐経路非対応（イシュー #1770・#1760・#1957・#2529）"
-                    .to_string(),
+            return Err(AutodiffError::Backend(resident_unsupported_layer_error(
+                "Sequential::predict_resident_input",
             )));
         }
         self.reject_untracked_parametric_layer_resident("Sequential::predict_resident_input")
@@ -4926,10 +4938,9 @@ impl Sequential {
         const CTX: &str = "Sequential::train_step_resident";
         // 第 1 段（範囲外。フォールバックしない）: モデル構成。
         if self.contains_resident_unsupported_layer() {
-            return Err(AutodiffError::Backend(BackendError::Unsupported(format!(
-                "{CTX}: Conv／Norm／Embedding／Attention／Pooling／PReLU 層を含む Sequential は\
-                 デバイス常駐経路非対応（イシュー #1770・#1760・#1957・#2529）"
-            ))));
+            return Err(AutodiffError::Backend(resident_unsupported_layer_error(
+                CTX,
+            )));
         }
         self.reject_untracked_parametric_layer_resident(CTX)
             .map_err(AutodiffError::Backend)?;
