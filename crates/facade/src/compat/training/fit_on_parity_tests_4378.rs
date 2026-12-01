@@ -84,6 +84,11 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 /// 実機（GPU）を使うテストの直列化。グローバル RNG は `rng_lock()` が別に直列化する。
+///
+/// 両方を取るときの順番は **`DEVICE_LOCK` → `rng_lock()`** の 1 つに固定する（#4649。逆順が混在すると
+/// 並列実行で ABBA デッドロックする）。`on_metal` 系のラッパーは DEVICE を持ったまま、自分で rng を取る
+/// 共有本体を呼ぶため、std の `Mutex` が再入できない以上 rng を外側にはできない。rng を持ったまま
+/// DEVICE を取らないこと、同一スレッドで同じロックを二重に取らない（ラッパーと本体の両方で取らない）こと。
 pub(super) static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
 const SEED: u64 = 20261126;
@@ -1641,8 +1646,8 @@ fn run_tape_parity(device: Device, cases: &[Cfg], epochs: usize) {
 /// [`run_tape_parity`] の本体。`force` が `Some` なら [`judge_for`] の代わりにその判定を使う（CPU の CI で
 /// `Judge::LossGrad` の経路〈勾配の読み戻しを含む〉を通すためのテスト専用。実機は `None`）。
 fn run_tape_parity_with(device: Device, cases: &[Cfg], epochs: usize, force: Option<Judge>) {
-    let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = rng_lock();
     let fx = fixture();
     let dname = log_device(device);
     if let Some(reason) = device_unavailable(device) {
@@ -1890,8 +1895,8 @@ fn run_tape_parity_with(device: Device, cases: &[Cfg], epochs: usize, force: Opt
 
 /// CPU の `fit` との比較（REQ-2）。`epochs` が短い学習なら合否に使い、長い学習は観測だけ（§13 判断 4）。
 fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only: bool) {
-    let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = rng_lock();
     let fx = fixture();
     let dname = log_device(device);
     if let Some(reason) = device_unavailable(device) {
@@ -2079,8 +2084,8 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
 /// - CPU の `fit` との比較: `val_loss`・Accuracy を REQ-2 で比べる。Accuracy の一致は、観測あり実行の logits で
 ///   前提（§10 (iii)）が成り立つ epoch だけ要求する（観測なし実行は logits を持たないため）。
 fn run_readback_parity(device: Device, cases: &[Cfg], epochs: usize) {
-    let _g = rng_lock();
     let _d = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = rng_lock();
     let fx = fixture();
     let dname = log_device(device);
     if let Some(reason) = device_unavailable(device) {

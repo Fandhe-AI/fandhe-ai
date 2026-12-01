@@ -179,8 +179,8 @@ fn sums(r: &RunTiming) -> Sums {
 
 /// 3 構成 × バッチを `device` で計る。warm-up 1 回 → 計測 5 回。合否は健全性だけ。
 fn record(device: Device, rows: usize, batches: &[usize]) {
-    let _r = rng_lock();
     let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _r = rng_lock();
     if device != Device::Cpu {
         assert_default_gpu_settings();
         if let Some(reason) = device_unavailable(device) {
@@ -236,8 +236,8 @@ fn record(device: Device, rows: usize, batches: &[usize]) {
 
 #[test]
 fn cpu_timing_hook_records_consistent_counts() {
-    let _r = rng_lock();
     let _l = DEVICE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _r = rng_lock();
     let (rows, batch, epochs) = (11usize, 4usize, 2usize);
     for case in cases(rows) {
         let on = measure_once(Device::Cpu, &case, epochs, batch, true);
