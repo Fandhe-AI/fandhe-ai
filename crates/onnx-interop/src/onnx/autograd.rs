@@ -1,43 +1,19 @@
-//! ONNX import グラフ（[`super::graph::Graph`]）を `Var` 入出力の学習可能な
-//! 計算グラフとして実行するための autograd 接続層（イシュー #2078・REQ-7／
-//! REQ-9）。
+//! ONNX import グラフ（[`super::graph::Graph`]）を `Var` 入出力の学習可能な計算グラフとして
+//! 実行する autograd 接続層（fine-tuning／transfer learning のベースモデル用）。
 //!
-//! `docs/facade-onnx-import-exposure-decision.md` §6.3 (c)・§12.6 (c) が
-//! 「学習可能化（`Tape`／`Var` への変換層）は未実装・別 issue」と記録していた
-//! ギャップを埋める。本モジュールは `fandhe-ai-autodiff`（#2036 で通常依存へ
-//! 昇格済み）を利用し、import した ONNX グラフを fine-tuning／transfer
-//! learning のベースモデルとして扱えるようにする。
+//! 公開範囲: `pub mod` だが facade は再エクスポートしない（`docs/compat-api-scope.md` §0）。
 //!
-//! **内部クレート限定の公開範囲**: `onnx-interop` は crates.io 公開クレート
-//! （公開名 `fandhe-ai-onnx-interop`）のため本モジュールも `pub mod` として
-//! 公開されるが、facade（唯一のサポート対象公開面。`docs/compat-api-scope.md`
-//! §0）は再エクスポートしない——`fandhe_ai_autodiff::Tape::custom`
-//! （#1946・`docs/autodiff-custom-function-decision.md` §12.5 (a)）と同じ
-//! 位置づけ。facade 公開の可否・API 形式はユーザー承認事項（PR 本文参照）。
+//! ## スコープ
 //!
-//! ## スコープ（実装時に確定。計画からの縮小）
-//!
-//! 22 op のうち以下 11 op を **勾配追跡対象（`Var` 経路）** として実装する
-//! （forward は必ず [`crate::ops`] の同一関数を呼ぶため `interp::run` と
-//! bit 完全一致し、backward は解析的勾配を手書きする。REQ-2 の統一複合判定
-//! で検証する）:
-//! `Gemm`・`MatMul`・`Add`・`Mul`・`Div`・`Sqrt`・`Relu`・`Sigmoid`・`Erf`・
-//! `Softmax`・`LayerNormalization`。
-//!
-//! 残り 11 op のうち `Shape`・`Cast`・`Constant` は非勾配（メタデータ／定数）
-//! 経路として実装する（`Cast` のみ `Var` 入力を許し、実体化して非 F32 へ
-//! 変換する——ここでのみ意図的に勾配を切断する。承認事項 4）。
-//!
-//! `Gather`・`Unsqueeze`・`Concat`・`Slice`・`Mod`・`Reshape`・`Squeeze`・
-//! `Transpose`・`Clip`・`Tanh`・`Gelu`・`Where`・`Expand`・`ReduceMean`・
-//! `Pad`・`Resize`（イシュー #2186 で `interp`〈非勾配〉に追加した 8 op を
-//! 含む）と `Conv`・`MaxPool`・`AveragePool`・`BatchNormalization`・
-//! `GlobalAveragePool`・`Flatten`（CNN 系 6 op。イシュー #3842 で明示腕へ
-//! 統一）の計 22 op は本スコープでは未実装で、これらのノードに到達すると
-//! [`AutogradError::UnsupportedInAutograd`] で fail-closed に拒否する
-//! （no-silent-skip 契約。`.claude/rules/coding-rust.md`）。view／shape 系
-//! 演算の勾配対応は後続スコープとして PR 本文に記録する
-//! （`.claude/rules/out-of-scope-tracking.md`）。
+//! - 勾配追跡（`Var` 経路）11 op: `Gemm`・`MatMul`・`Add`・`Mul`・`Div`・`Sqrt`・`Relu`・
+//!   `Sigmoid`・`Erf`・`Softmax`・`LayerNormalization`。forward は [`crate::ops`] の同一関数を
+//!   呼ぶため `interp::run` と bit 一致し、backward は解析的勾配を手書きする（REQ-2 の
+//!   統一複合判定で検証）
+//! - 非勾配（メタデータ／定数）: `Shape`・`Cast`・`Constant`。`Cast` のみ `Var` 入力を許し、
+//!   実体化して非 F32 へ変換する（ここでのみ意図的に勾配を切断する）
+//! - 上記以外の 22 op（view／shape 系・`Clip` 等の追加 8 op・CNN 系 6 op）は
+//!   [`AutogradError::UnsupportedInAutograd`] で fail-closed に拒否する
+//!   （no-silent-skip 契約。`.claude/rules/coding-rust.md`）
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -94,8 +70,7 @@ pub enum AutogradError {
     /// initializer 集合に存在しない（typo・非 F32 initializer 名の指定を含む）。
     /// `bind` はこの検証を fail-closed で行う: 黙って無視すると全パラメータが
     /// `var_no_grad` のまま `bind` が成功し `params()` が空になり、fine-tuning が
-    /// 無言で何も更新しない状態になりうるため（レビュー指摘: PR #2223
-    /// codex-review discussion）。
+    /// 無言で何も更新しない状態になりうるため。
     UnknownTrainable { name: String },
 }
 
@@ -295,7 +270,7 @@ impl<'g, 't> BoundGraph<'g, 't> {
     /// initializer を上書きする（ONNX のデフォルト値セマンティクス。
     /// `interp::run` doc 参照）。必須入力の判定は `interp::run` と共通の単一実装
     /// [`Graph::required_inputs`] を使う（片側だけの変更で検証順序・判定が
-    /// ずれるのを防ぐ。イシュー #4447）。
+    /// ずれるのを防ぐ）。
     pub fn run(
         &self,
         feeds: HashMap<String, AutogradValue<'t>>,
@@ -371,15 +346,13 @@ impl<'g, 't> BoundGraph<'g, 't> {
 
 /// [`super::graph::RawTensor`]（initializer の復号結果）を [`Value`] へ変換
 /// する（`bind` 時に initializer ごと 1 回）。`interp::raw_to_value`
-/// （module-private）と同じ変換だが、エラー variant（`Tensor::new` の shape
-/// 不整合は [`AutogradError::Shape`]）を本モジュールの従来どおりに保つため
+/// （module-private）と同じ変換だが、shape 不整合を [`AutogradError::Shape`] で返すため
 /// 小さく複製する。
 ///
 /// 要素列の複製は `interp` と同じく失敗可能確保（`fallible_alloc::
 /// try_clone_slice`。`interp::clone_elems` 経由）で行い、失敗は `AutogradError::Interp(
-/// InterpError::AllocationFailed)` で返す（external data 由来の巨大な
-/// initializer で abort しない。PR #2348 codex P0 是正。複製される値は
-/// `clone` と同一）。`name` は診断用の initializer 名。
+/// InterpError::AllocationFailed)` で返す（external data 由来の巨大な initializer で
+/// abort しない）。`name` は診断用の initializer 名。
 fn raw_to_value(name: &str, raw: &RawTensor) -> Result<Value, AutogradError> {
     use super::interp::clone_elems;
     let value = match raw {
@@ -961,14 +934,9 @@ impl CustomFunction for SoftmaxFn {
             .ok_or_else(|| op_err_to_autodiff(OpError::NonContiguousInternal("Softmax")))?;
 
         let mut dx = vec![0f32; ys.len()];
-        // `outer`／`trailing` は shape の積であり、`axis` 自体のサイズ（`inner`）が
-        // 0 でも 0 にならない（例: shape=[usize::MAX, 0], axis=1 は
-        // outer=usize::MAX・inner=0）。forward（`ops::softmax`）は
-        // `slice.is_empty()` で早期リターンして巨大 outer 反復のハングを防いで
-        // おり（`ops/softmax.rs` の PR #276 Bugbot 指摘コメント参照）、backward
-        // にも同じガードが必要（レビュー指摘: PR #2223 Cursor Bugbot
-        // discussion_r4072661705）。`ys`/`gs` は forward 出力・upstream と同じ
-        // 要素数のため `ys.is_empty()` で判定できる。
+        // `outer`／`trailing` は shape の積で、`inner` が 0 でも 0 にならない
+        // （例: shape=[usize::MAX, 0], axis=1）。forward（`ops::softmax`）と同じく
+        // 空スライスで早期リターンし、巨大 outer 反復のハングを防ぐ。
         if ys.is_empty() {
             let dx_t = Tensor::new(dx, &shape).map_err(AutodiffError::Shape)?;
             return Ok(vec![Some(dx_t)]);
@@ -976,24 +944,17 @@ impl CustomFunction for SoftmaxFn {
         for o in 0..outer {
             for t in 0..trailing {
                 // `sum_axis(g ⊙ y)` は f64 で蓄積する（長軸縮約の一般方針。
-                // `.claude/rules/coding-rust.md`）。要素積 `g[idx] * y[idx]` は
-                // 規定の丸め契約（要素積は f32 で確定してから f64 へ昇格して
-                // 蓄積する）に従い、まず f32 で積を確定してから f64 へ昇格する
-                // （レビュー指摘: PR #2223 codex-review discussion_r4072652847）。
+                // `.claude/rules/coding-rust.md`）。要素積は f32 で確定してから f64 へ昇格する。
                 let mut dot: f64 = 0.0;
                 for a in 0..inner {
                     let idx = (o * inner + a) * trailing + t;
                     let prod = gs[idx] * ys[idx];
                     dot += prod as f64;
                 }
-                // `dot`（f64）を乗算前に `f32` へ downcast すると、
-                // `y * (g - dot)` が有限の `f32` 入力でも overflow しうる
-                // （`grad::softmax_vjp_along` と同じ懸念。レビュー指摘:
-                // PR #2223 Cursor Bugbot discussion_r4072661711）。
-                // `autodiff::grad::softmax_vjp_along` と同じ f64 契約
-                // （`.claude/rules/coding-rust.md`）に従い、`g` からの
-                // 減算・`y` との最終乗算まで f64 で保持し、最終書き出しで
-                // のみ `f32` へ downcast する。
+                // `dot`（f64）を乗算前に `f32` へ downcast すると、`y * (g - dot)` が有限の
+                // `f32` 入力でも overflow しうる。`g` からの減算・`y` との最終乗算まで f64 で
+                // 保持し（`grad::softmax_vjp_along` と同じ f64 契約。`.claude/rules/coding-rust.md`）、
+                // 最終書き出しでのみ `f32` へ downcast する。
                 for a in 0..inner {
                     let idx = (o * inner + a) * trailing + t;
                     let d = (ys[idx] as f64) * (gs[idx] as f64 - dot);
@@ -1008,27 +969,16 @@ impl CustomFunction for SoftmaxFn {
 
 /// `LayerNormalization(x, scale, bias?)`（trailing `axis..` を正規化集合とする）。
 ///
-/// **正規化統計（平均・分散・逆標準偏差）は forward（[`ops::layer_normalization`]）
-/// と同じ `f64` アキュムレータ契約で再計算する**（`.claude/rules/coding-rust.md`
-/// の正規化統計契約。二乗和は要素を先に `f64` へ昇格してから二乗する）。forward
-/// 自体も本 PR〈#2078〉で同じ f64 統計契約へ統一済み（`ops/layer_norm.rs`。
-/// PR #2223 codex-review 再指摘 discussion_r4072652847 系: backward だけ f32
-/// bit-match を優先すると forward 自体が正規化統計の f64 契約
-/// 〈`.claude/rules/coding-rust.md`〉に違反したままになり
-/// `docs/onnx-autograd-decision.md` §3.1 の設計記録〈f64 契約〉とも不整合が
-/// 残るため、forward・backward 双方を f64 統計へ揃える方を採った）。
-/// 両者とも同じ f64 演算で統計を再計算するため、backward は forward が実際に
-/// 計算した統計と一致した値を微分する（丸め差のある「別の関数」を微分する
-/// リスクを構造的に回避）。
+/// **正規化統計（平均・分散・逆標準偏差）は forward（[`ops::layer_normalization`]）と同じ
+/// `f64` アキュムレータ契約で再計算する**（`.claude/rules/coding-rust.md`。
+/// 二乗和は要素を先に `f64` へ昇格してから二乗する。`docs/onnx-autograd-decision.md` §3.1）。
+/// backward は forward が実際に計算した統計と一致した値を微分し、丸め差のある別の関数を
+/// 微分しない。
 ///
-/// 一方、`dxhat` の行方向縮約（`mean_dxhat`／`mean_dxhat_xhat`）は「勾配の長軸
-/// 縮約」（`.claude/rules/coding-rust.md`）に該当し、要素積を `f32` で確定して
-/// から `f64` へ昇格して蓄積する契約に従う。縮約結果を使う `dx` の最終合成
-/// （`rstd * (dxhat − mean_dxhat − xhat ⊙ mean_dxhat_xhat)`）も
-/// `autodiff::grad::softmax_vjp_along` と同じ f64 契約に従い、`f32` への
-/// downcast は最終書き出しの 1 回のみに限る（早期 downcast は有限の `f32`
-/// 入力でも overflow しうる。レビュー指摘: PR #2223 Cursor Bugbot
-/// discussion_r4072661711）。
+/// `dxhat` の行方向縮約（`mean_dxhat`／`mean_dxhat_xhat`）は要素積を `f32` で確定してから
+/// `f64` へ昇格して蓄積する。`dx` の最終合成も f64 で行い（`autodiff::grad::softmax_vjp_along`
+/// と同じ契約）、`f32` への downcast は最終書き出しの 1 回のみに限る（早期 downcast は
+/// 有限の `f32` 入力でも overflow しうる）。
 struct LayerNormFn {
     axis: i64,
     epsilon: f32,
@@ -1120,13 +1070,9 @@ impl CustomFunction for LayerNormFn {
             for o in 0..outer {
                 let row = &xs[o * inner..(o + 1) * inner];
                 let grow = &gs[o * inner..(o + 1) * inner];
-                // forward（`ops::layer_normalization`）と同じ `f64` 統計契約で
-                // 再計算する（mean = sum / n・分散の二乗差累積は要素を先に
-                // f64 へ昇格してから二乗）。上の struct doc コメント参照。
-                // `sum * (1/n)` ではなく `sum / n` の直接除算を使う（レビュー
-                // 指摘: Cursor Bugbot。丸められた逆数を乗じると mean が
-                // 厳密には `sum / n` と一致しない場合があり、本来 mean が
-                // 一様行で厳密一致するはずの契約が崩れるため）。
+                // forward（`ops::layer_normalization`）と同じ `f64` 統計契約で再計算する
+                // （要素を先に f64 へ昇格してから二乗。上の struct doc 参照）。mean は
+                // `sum * (1/n)` ではなく `sum / n` で求める（一様行で厳密一致させるため）。
                 let mean_f64: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / n_f64;
                 let mut sq_acc = 0f64;
                 for &v in row {
@@ -1148,9 +1094,8 @@ impl CustomFunction for LayerNormFn {
                 };
 
                 // dxhat・mean_dxhat・mean_dxhat_xhat は dx 専用の中間値。
-                // 要素積（dy・scale／dxhat・xhat）はまず f32 で確定してから f64 の
-                // 縮約アキュムレータへ昇格する（勾配の長軸縮約の丸め契約。
-                // レビュー指摘: PR #2223 codex-review discussion_r4072652847）。
+                // 要素積（dy・scale／dxhat・xhat）はまず f32 で確定してから f64 の縮約
+                // アキュムレータへ昇格する（勾配の長軸縮約の丸め契約）。
                 let (mean_dxhat, mean_dxhat_xhat, dxhat) = if need_dx {
                     let dxhat: Vec<f32> = (0..inner).map(|i| grow[i] * scale_s[i]).collect();
                     let mean_dxhat: f64 =
@@ -1165,15 +1110,10 @@ impl CustomFunction for LayerNormFn {
                 } else {
                     (0.0, 0.0, Vec::new())
                 };
-                // 縮約結果（f64）を要素ごとの最終合成の前に `f32` へ downcast
-                // すると、`rstd * (dxhat - mean_dxhat - xhat * mean_dxhat_xhat)`
-                // が有限の `f32` 入力でも overflow しうる（`SoftmaxFn::backward`
-                // と同じ懸念。レビュー指摘: PR #2223 Cursor Bugbot
-                // discussion_r4072661711）。`autodiff::grad::softmax_vjp_along`
-                // と同じ f64 契約（`.claude/rules/coding-rust.md`）に従い、
-                // `dxhat`・`xhat`・`rstd`（bit 完全一致契約の統計値そのものは
-                // 不変。乗算のためだけに f64 へ widen する）との合成まで f64 で
-                // 保持し、最終書き出しで 1 回だけ `f32` へ downcast する。
+                // 縮約結果（f64）を最終合成の前に `f32` へ downcast すると、有限の `f32` 入力でも
+                // overflow しうる（`SoftmaxFn::backward` と同じ懸念）。`dxhat`・`xhat`・`rstd` との
+                // 合成まで f64 で保持し（`grad::softmax_vjp_along` と同じ f64 契約。
+                // `.claude/rules/coding-rust.md`）、最終書き出しで 1 回だけ `f32` へ downcast する。
 
                 for i in 0..inner {
                     let idx = o * inner + i;
@@ -1256,32 +1196,20 @@ fn dispatch_node<'t>(
 ) -> Result<AutogradValue<'t>, AutogradError> {
     match node.op_type.as_str() {
         "Gemm" => {
-            // 入力数検査・旧 opset `broadcast=0` 検査は `interp::compute_gemm`
-            // と同じ検査関数を共用する（codex-review 指摘。イシュー #2186
-            // PR #2313。従来は interp 経路にしか無く、同一 ONNX ノードで
-            // interp が拒否する入力を autograd 経路が受理し得た）。
+            // 入力数検査・旧 opset `broadcast=0` 検査は `interp::compute_gemm` と同じ
+            // 検査関数を共用する（interp が拒否する入力を autograd が受理しないため）。
             super::interp::validate_gemm_arity(node)?;
             let a_name = input_name(node, 0)?;
             let b_name = input_name(node, 1)?;
             let has_c = matches!(node.input.get(2), Some(n) if !n.is_empty());
             // 属性の型検証込み読み取りは `interp::read_gemm_attrs` を共用する
-            // （イシュー #2186「Gemm の固め」節。forward は引き続き
-            // `ops::gemm`〈`GemmFn::forward` 経由〉のみが担う）。
+            // （forward は `ops::gemm`〈`GemmFn::forward` 経由〉のみが担う）。
             let attrs = super::interp::read_gemm_attrs(node)?;
-            // `A`／`B`／`C` を先に `Var` へ揃える（`as_var` は `Const(F32)`
-            // もその場で `var_no_grad` 葉化するため、`Const`／`Var` いずれの
-            // 入力でも同じ形で shape を取れる）。**Cursor Bugbot 是正
-            // （イシュー #2313）**: 旧実装は `A`／`B`／`C` がいずれも
-            // `Const(Value::F32)` の場合のみ shape 検査しており、`C` が
-            // `Var`（Gemm は autograd 対応 op のため通常の学習経路で
-            // 常用される）だと不在扱いになって検査が素通りしていた
-            // （`Const`／`Var` のいずれであっても `interp` が拒否する
-            // `broadcast=0` かつ shape 不一致のノードを autograd 経路が
-            // 黙って受理し得た）。`Var::value()` は既に materialize 済み
-            // ノードの borrow を返す（後続 `tape.custom` が forward で
-            // 改めて materialize するのと同じ経路。二重計算ではなく
-            // キャッシュされた値の再参照）ため、ここで shape を読んでも
-            // フュージョン設計上の新たな eager 化は生じない。
+            // `A`／`B`／`C` を先に `Var` へ揃える（`as_var` は `Const(F32)` もその場で
+            // `var_no_grad` 葉化するため、どちらの入力でも shape を取れる）。`C` が `Var` でも
+            // 検査が素通りしないよう、interp が拒否する `broadcast=0` かつ shape 不一致を
+            // 全入力種別で検査する。`Var::value()` は materialize 済みの値の再参照で、
+            // 新たな eager 化は生じない。
             let a = as_var(tape, env, node, a_name)?;
             let b = as_var(tape, env, node, b_name)?;
             let c = if has_c {
@@ -1478,8 +1406,8 @@ fn dispatch_node<'t>(
                     })?;
                 // `interp::decode_constant_tensor` と同じく失敗可能確保で復号し
                 // move で `Value` 化する（external data 由来の巨大な属性テンソルで
-                // abort しない。PR #2348 codex P0 是正）。検証エラーは従来どおり
-                // `decode_tensor` と同じ `GraphError`（→ `Interp(Graph)`）。
+                // abort しない）。検証エラーは `decode_tensor` と同じ `GraphError`
+                // （→ `Interp(Graph)`）。
                 let label = super::fallible_alloc::attr_tensor_label(node, "value", t);
                 let raw =
                     super::fallible_alloc::try_decode_tensor(t, &label).map_err(|e| match e {
@@ -1517,28 +1445,17 @@ fn dispatch_node<'t>(
             }
         }
         // Gather / Unsqueeze / Concat / Slice / Mod / Reshape / Squeeze / Transpose:
-        // 本スコープ未実装（モジュール冒頭コメント参照）。定数専用の
-        // "存在確認のみ" のショートカットも設けない（no-silent-skip 契約）。
-        // イシュー #2186 で追加した 8 op（`Clip`／`Tanh`／`Gelu`／`Where`／
-        // `Expand`／`ReduceMean`／`Pad`／`Resize`）も同じ理由（`interp_ext`
-        // への委譲は `Tape::new()`〈naive CPU 参照実装〉を新規に生成する形で
-        // 実装しており、呼び出し元の `tape`／`Var` を経由しないため autograd
-        // 経路には接続できない）で本スコープ外とする。イシュー #3842 で
-        // `Conv`／`MaxPool`／`AveragePool`／`BatchNormalization`／
-        // `GlobalAveragePool`／`Flatten` の 6 op も同じ明示 fail-closed 腕へ
-        // 揃えた（interp は import 対応のため `other =>` に落とすと
-        // 「未対応 op_type」と誤診断される。`docs/onnx-autograd-decision.md`
-        // §8.10・§8.12）。`other =>` の一般
-        // `UnsupportedOp` に落とすと「未対応 op_type」と誤診断され interp
-        // 側の対応状況と矛盾するため、明示 fail-closed 腕へ追加する。
+        // 本スコープ未実装（モジュール冒頭コメント参照）。定数専用の「存在確認のみ」の
+        // ショートカットも設けない（no-silent-skip 契約）。`Clip` 等の追加 8 op は `interp_ext` が
+        // 新規 `Tape` を生成するため autograd 経路に接続できない。CNN 系 6 op は `other =>` に
+        // 落とすと interp の対応状況と矛盾する「未対応 op_type」になるため、明示腕で
+        // fail-closed にする（`docs/onnx-autograd-decision.md` §8.10）。
         "Gather" | "Unsqueeze" | "Concat" | "Slice" | "Mod" | "Reshape" | "Squeeze"
         | "Transpose" | "Clip" | "Tanh" | "Gelu" | "Where" | "Expand" | "ReduceMean" | "Pad"
         | "Resize" | "Conv" | "MaxPool" | "AveragePool" | "BatchNormalization"
         | "GlobalAveragePool" | "Flatten" => {
-            // 参照する入力が Const のみであっても、本 PR のスコープでは
-            // 常に fail-closed とする（Const-only 最適化は将来の拡張余地として
-            // 残すが、いま実装すると Var/Const 判定漏れが no-silent-skip
-            // 契約を壊しうるため見送る。#2078 実装計画からの縮小）。
+            // 参照入力が Const のみでも常に fail-closed とする（Const-only 最適化は
+            // Var/Const の判定漏れが no-silent-skip 契約を壊しうるため見送る）。
             let _ = require_const; // 将来の Const-only 経路実装で使用予定
             Err(unsupported(
                 node,

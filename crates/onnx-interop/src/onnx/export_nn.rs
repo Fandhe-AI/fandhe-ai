@@ -1,152 +1,23 @@
-//! `fandhe_ai_autodiff::nn::Module` の層列（`&[Box<dyn Module>]`。通常
-//! `nn::Sequential::layers()` から取得）から [`super::export::build_model_proto`]
-//! が受け取れる [`Graph`] を組み立てる橋渡しモジュール（イシュー #2036・
-//! 親 #2034・設計 `docs/facade-onnx-export-exposure-decision.md` §15）。
+//! `nn::Module` の層列（通常 `nn::Sequential::layers()`）から [`super::export::build_model_proto`]
+//! が受け取れる [`Graph`] を組み立てる橋渡し（設計 `docs/facade-onnx-export-exposure-decision.md` §15）。
+//! 本クレート内部限定で、facade `OnnxModel::from_sequential` が [`graph_from_layers`] を薄く
+//! 委譲して呼ぶ。
 //!
-//! 本モジュール自体は非公開クレート `onnx-interop` の内部限定であり、
-//! facade（`fandhe_ai`）へは再エクスポートしない。facade
-//! `OnnxModel::from_sequential`（イシュー #2037・`crates/facade/src/
-//! interop/onnx.rs`）が [`graph_from_layers`] を薄く委譲して呼ぶ。
-//! 呼び出し元は本クレートの統合テストと上記 facade メソッド。
+//! ## 対応層
 //!
-//! ## 対応層（イシュー #2076・親 #2034 で Softmax・LayerNorm・
-//! GELU（erf 版）・Conv2d へ拡大）
+//! 型の判別手段は `as_linear()`／`as_relu()` 等の閉じたダウンキャストフック集合のみ
+//! （`docs/compat-api-scope.md` §1）。次の 9 種に対応し、それ以外は
+//! [`ExportError::UnsupportedLayer`] で fail-closed に拒否する。
 //!
-//! [`fandhe_ai_autodiff::nn::Module`] は種類の異なる層を統一シグネチャで
-//! 扱う trait object（`Box<dyn Module>`）だが、実際の型を判別する公開手段は
-//! `as_linear()`／`as_relu()` 等の閉じたダウンキャストフック集合のみで
-//! `Any` は使わない（`docs/compat-api-scope.md` §1 の閉集合方針）。本モジュールは
-//! そのうち以下 9 種に対応する:
-//!
-//! | フック | 対応 [`ExportOp`] |
-//! |---|---|
-//! | `as_linear` が `Some` | [`ExportOp::Gemm`] |
-//! | `as_relu` が `true` | [`ExportOp::Relu`] |
-//! | `as_sigmoid` が `true` | [`ExportOp::Sigmoid`] |
-//! | `as_softmax` が `Some` | [`ExportOp::Softmax`]（`axis = Softmax::dim() as i64`） |
-//! | `as_layer_norm` が `Some` | [`ExportOp::LayerNormalization`]（`axis = -1`） |
-//! | `as_gelu` が `true` | `Mul → Erf → Add → Mul → Mul` の 5 演算ノード（下記） |
-//! | `as_conv2d` が `Some` | [`ExportOp::Conv`] |
-//! | `as_permute` が `Some` | [`ExportOp::Transpose`]（`perm = dims`） |
-//! | `as_transpose` が `Some` | [`ExportOp::Transpose`]（恒等順列の 2 軸入れ替え） |
-//!
-//! `Permute`／`Transpose` はイシュー #4404（親 #4402・決定記録
-//! `docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）で加えた。ONNX の `perm` は
-//! 入力ランクが確定して初めて書けるため、層列を先頭から走査して「現在のランク」を追跡する:
-//! `Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さで確定し、`ReLU`／`Sigmoid`／`Softmax`／
-//! `LayerNorm`／`GELU` はランクを保つ。`Transpose` はランクが未確定なら推測せず
-//! [`ExportError::UnsupportedLayer`]、`dim0`／`dim1` がランク以上でも同様。層列が軸入れ替え層を
-//! 1 つでも含む場合は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査し、
-//! 矛盾（例: ランク 3 の `Permute` の後の `Conv2d`、`Conv2d → Linear → Transpose`）を
-//! `UnsupportedLayer` で拒否する（ランクを確定しない層を挟んでも引き継ぐ）。
-//! 軸入れ替え層を含まない層列の `Conv2d → Linear` 等の矛盾は従来どおり拒否しない（main と同じ）。`Softmax` の
-//! `dim` はランクと照合しない（従来どおり）。
-//! ランク依存の `perm: None`（軸反転）は使わない。
-//!
-//! `Sigmoid` はイシュー #3844（設計 #3760・§19）で対応層に加えた。数値契約は
-//! (α)（#3770 で承認済み）: `predict` 側の `eval::sigmoid_scalar` は x<0 で
-//! `exp(x)/(1+exp(x))` に分岐し、interp 側は全域 `1/(1+exp(-x))` のため
-//! bit 一致は主張しない。bit 一致は `Linear`／`ReLU`（および非負入力の
-//! `ReLU→Sigmoid`）に限り、`Sigmoid` を含むモデルは REQ-2 の統一複合判定
-//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で一致を確認する。
-//! `Module::as_sigmoid` は `as_gelu` と同じく既定実装つきのフック追加で、
-//! 単体の `cargo publish --dry-run` は registry 上の autodiff に未収録の間
-//! 失敗しうる既知の非ブロッカー（一括 dry-run は成立する）。
-//!
-//! `LayerNorm::weight() == None`（`without_affine`）は ONNX
-//! `LayerNormalization` の `Scale` 必須制約と両立しないため
-//! [`ExportError::InvalidLayerParameter`] で fail-closed に拒否する
-//! （ones initializer を合成すると「initializer 名 = `state_dict` キー」
-//! 契約を破るため不採用。`docs/onnx-export-op-mapping.md` §7 参照）。
-//! `GELU` は ONNX opset 17 に単体演算が無いため `gelu(x) = 0.5 · x ·
-//! (1 + erf(x / √2))` を `Mul(x, 1/√2) → Erf → Add(1.0) → Mul(x, ·) →
-//! Mul(0.5)` の 5 ノード（+ `Constant` 3 ノード）へ合成する（`GeluTanh`
-//! は対応する ONNX 演算が無いため対象外のまま）。`Softmax::dim()` は
-//! [`ExportOp::Softmax::axis`] を組み立てるため `pub` へ変更した
-//! （`crates/autodiff/src/nn/activation.rs`。facade は `nn::activation::
-//! Softmax` を再エクスポートしないため facade の公開面は拡張しない）。
-//! `LogSoftmax` は対応する ONNX 演算が無いため対象外のまま。
-//!
-//! それ以外の層（Tanh・GeluTanh・LogSoftmax・Dropout・Conv1d・RmsNorm・
-//! BatchNorm・Embedding・MultiheadAttention 等）は
-//! [`ExportError::UnsupportedLayer`] で fail-closed に拒否する。`layer_kind`
-//! フィールドは `Module` trait が公開する既存ダウンキャストフックのうち
-//! 本モジュールが未対応のもの（`as_conv1d`／`as_rms_norm`／
-//! `as_batch_norm1d`／`as_batch_norm2d`／`as_embedding`／
-//! `as_multihead_attention`）で判別できるものはその具体名を報告し、
-//! それ以外は `Module::type_name` の短縮名（`MaxPool2d`・`Tanh` 等。
-//! ベストエフォートの表示用名。#4638）を報告する。
-//!
-//! `Module::as_permute`／`as_transpose` も `as_sigmoid` と同じ既定実装つきのフック追加で、
-//! 単体の `cargo publish --dry-run` は registry 上の autodiff に未収録の間失敗しうる
-//! 既知の非ブロッカー（一括 dry-run は成立する）。
-//!
-//! ## `autodiff` API バージョン制約について
-//!
-//! `crates/onnx-interop/Cargo.toml` は `fandhe-ai-autodiff` を
-//! `version = "=0.9.0"` 併記の通常依存として宣言している
-//! （crates.io 公開クレート間 path 依存の公開要件。
-//! `docs/crates-io-publishing-order.md`）。単一クレート
-//! `cargo publish --dry-run` はこの `version` 制約に従い registry から
-//! `fandhe-ai-autodiff =0.9.0` を取得してビルド検証するため、本 issue
-//! で追加した `Module::as_gelu`／`as_softmax`（crates.io
-//! 未公開の新 API）はその検証を通らない。ただし
-//! `docs/facade-onnx-export-exposure-decision.md` §15.2 項 5・§17.3 が
-//! 整理するとおり単一クレート dry-run の失敗は既知の非ブロッカーで
-//! あり、7 パッケージ一括 dry-run（`docs/crates-io-publishing-order.md`
-//! §8.1）はワークスペース内のローカル解決で成立するため、本 issue の
-//! ブロッカーにはならない。
-//!
-//! ## 名前規約（決定的）
-//!
-//! - graph input: [`GRAPH_INPUT_NAME`]（常に `"input"`）
-//! - graph output: [`GRAPH_OUTPUT_NAME`]（常に `"output"`。最終層の出力）
-//! - 中間テンソル名: `layer{i}_out`（`i` は層の位置。0 始まり）
-//! - ノード名: `layer{i}`
-//! - initializer 名: `{i}.weight`／`{i}.bias`（`i` は層の位置。
-//!   `nn::Sequential::named_parameters()`／`state_dict()` が使う
-//!   `"{index}.{name}"` 接頭辞契約〈`nn::container::ModuleList::named_parameters`〉
-//!   と同一形式——`Linear::named_parameters()` が返す `"weight"`／`"bias"`
-//!   をそのまま層位置で前置する）
-//! - GELU（複数ノードに展開される唯一の層）の中間名: `layer{i}_gelu_{k}`
-//!   （`k` は演算段。0 始まり・最終段は上記 `layer{i}_out` へ合流）・
-//!   ノード名 `layer{i}_{k}`・定数ノード名／出力名 `layer{i}_c_inv_sqrt2`／
-//!   `layer{i}_c_one`／`layer{i}_c_half`。
-//!
-//! ## 検証順序（fail-closed。`security.md` A08）
-//!
-//! [`export_parts_from_layers`] は `ExportNode`／`RawTensor` を 1 つも
-//! 構築する前にすべての層を検証し、1 件でも失敗した時点で即座に `Err`
-//! を返す（部分的に構築されたグラフを返さない）。検証対象:
-//!
-//! 1. 層列が空でないこと（[`ExportError::EmptyModel`]）
-//! 2. 各層が対応 9 種のいずれかに該当し、ランクが矛盾しないこと
-//!    （[`ExportError::UnsupportedLayer`]）
-//! 3. `Linear`／`Conv2d` の `weight`／`bias` の rank・長さ整合、
-//!    `LayerNorm` の `weight`（`Scale`）が `Some` であること
-//!    （[`ExportError::InvalidLayerParameter`]）
-//! 4. shape の各次元・`Softmax::dim()` が `usize -> i64` へ変換可能で
-//!    あること（同上）
-//! 5. 生成するテンソル名すべてが一意であること
-//!    （[`ExportError::DuplicateTensorName`]。現行の命名規約では構造上
-//!    発生し得ないが、設計要件として機械的に検査する）
-//!
-//! ## bit 一致契約の前提（テスト側の注記）
-//!
-//! 本モジュール自体は算術を行わない（既存 `Linear::weight()`／`bias()`
-//! 等の値をそのままコピーするのみ）ため、export 単体は決定的である。
-//! roundtrip（export → `interp::run`）の出力が手動 forward
-//! （`Module::forward_host`）と bit 完全一致することを主張できるのは
-//! `Linear`／`Relu`／`Permute`／`Transpose` 層のみのモデルに限る（`Permute`／`Transpose` 単体は純粋なデータ移動で
-//! ビットを保つが、モデル全体の bit 一致は下記 `Relu` の前提に従う。`Permute → Relu` のように GEMM を含まない構成でも
-//! ReLU 入力の NaN・符号付きゼロの条件は変わらない）（CPU `Relu` は `x.max(0.0)`・
-//! `interp::ops::relu` は `nan_propagating_max` を使い、±0.0 同士の
-//! `max` は符号ビットが実装依存になりうるため、ReLU 入力
-//! （`Linear` の GEMM 出力・`Permute`／`Transpose` を経た値）に NaN・厳密な
-//! `±0.0` が現れない入力を前提とする）。Softmax・LayerNorm・
-//! GELU・Conv2d を含むモデルは結合順序・実装経路が異なる
-//! （`.claude/rules/coding-rust.md` FMA 契約）ため REQ-2 統一複合判定
-//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で検証する。
+//! - `Linear`→[`ExportOp::Gemm`]・`ReLU`→`Relu`・`Sigmoid`→`Sigmoid`・`Conv2d`→`Conv`
+//! - `Softmax`→`Softmax`（`axis = dim()`）・`LayerNorm`→`LayerNormalization`（`axis = -1`）
+//! - `Permute`→`Transpose`（`perm = dims`）・`Transpose`→`Transpose`（恒等順列の 2 軸入れ替え）
+//! - `GELU`: opset 17 に単体演算が無いため `Mul(x, 1/√2) → Erf → Add(1.0) → Mul(x, ·) → Mul(0.5)`
+//!   の 5 ノード（+ `Constant` 3 ノード）へ合成する
+//! - `LayerNorm::weight() == None`（`without_affine`）は `Scale` 必須制約と両立しないため
+//!   [`ExportError::InvalidLayerParameter`] で拒否する（`docs/onnx-export-op-mapping.md` §7）
+//! - `layer_kind` は、ダウンキャストフックで判別できれば具体名、できなければ `Module::type_name`
+//!   の短縮名（表示用）
 
 use std::collections::HashSet;
 
@@ -158,13 +29,11 @@ use super::export_ops::{ConstantAttr, ExportNode, ExportOp};
 use super::graph::{Graph, RawTensor};
 use crate::ops::{ConvAttrs, GemmAttrs, LayerNormAttrs};
 
-/// `gelu(x) = 0.5 · x · (1 + erf(x / √2))` の `1/√2` 定数（モジュール冒頭
-/// 「対応層」節の GELU 合成 1 段目）。
+/// `gelu(x) = 0.5 · x · (1 + erf(x / √2))` の `1/√2` 定数（GELU 合成の 1 段目）。
 const GELU_INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// graph input の固定名（`"input"`）。facade `OnnxModel::from_sequential`
-/// の公開契約（イシュー #2037）が参照する定数（モジュール冒頭
-/// ドキュメント「名前規約」参照）。
+/// graph input の固定名（`"input"`）。facade `OnnxModel::from_sequential` の公開契約が
+/// 参照する定数（[`export_parts_from_layers`] の名前規約参照）。
 pub const GRAPH_INPUT_NAME: &str = "input";
 /// graph output の固定名（`"output"`）。同上。
 pub const GRAPH_OUTPUT_NAME: &str = "output";
@@ -233,10 +102,9 @@ fn usize_slice_to_i64(index: usize, what: &str, values: &[usize]) -> Result<Vec<
         .collect()
 }
 
-/// この層が判別可能な `Module` 実装のうち [`export_parts_from_layers`] が
-/// 未対応のものであれば、報告用の種別名を返す（モジュール冒頭「対応層」
-/// 節参照）。判別フックのない層は `Module::type_name` の短縮名（表示用の
-/// ベストエフォート名。#4638）、短縮名が空のときだけ `"unknown"`。
+/// この層が判別可能な `Module` 実装のうち [`export_parts_from_layers`] が未対応のものであれば、
+/// 報告用の種別名を返す。判別フックのない層は `Module::type_name` の短縮名（表示用の
+/// ベストエフォート名）、短縮名が空のときだけ `"unknown"`。
 fn layer_kind_name(layer: &dyn Module) -> &'static str {
     if layer.as_conv1d().is_some() {
         "Conv1d"
@@ -260,7 +128,7 @@ fn layer_kind_name(layer: &dyn Module) -> &'static str {
 }
 
 /// `std::any::type_name` 由来の完全修飾名から、ジェネリクス部分とモジュール
-/// パスを除いた末尾の型名を取り出す（`layer_kind_name` から呼ばれる。#4638）。
+/// パスを除いた末尾の型名を取り出す（`layer_kind_name` から呼ばれる）。
 /// 出力形式は標準ライブラリが保証しないため表示専用。空になる異常時は `"unknown"`。
 fn short_type_name(full: &'static str) -> &'static str {
     let head = full.split('<').next().unwrap_or(full);
@@ -269,9 +137,14 @@ fn short_type_name(full: &'static str) -> &'static str {
 }
 
 /// 層が要求する入力ランクと現在のランクを照合し、通過後のランク（`expected`）を返す。
+///
+/// ONNX の `perm` は入力ランクが確定して初めて書けるため、層列を先頭から走査してランクを
+/// 追跡する（`Linear`=2・`Conv2d`=4・`Permute`=`dims` の長さ。他の層はランクを保つ）。
 /// `strict`（層列が軸入れ替え層を 1 つでも含む）のときだけ、確定済みランク ≠ `expected` を
-/// [`ExportError::UnsupportedLayer`] で拒否する。含まない層列は従来どおり拒否しない
-/// （`from_sequential`／export の成否を main と同じに保つ。イシュー #4404・決定記録 §10）。
+/// [`ExportError::UnsupportedLayer`] で拒否する。含まない層列はランクを照合しない。
+/// `Transpose` はランク未確定または `dim0`／`dim1` がランク以上なら拒否する。
+/// ランク依存の `perm: None`（軸反転）は使わない（決定記録
+/// `docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）。
 fn require_rank(
     index: usize,
     current: Option<usize>,
@@ -287,21 +160,31 @@ fn require_rank(
     }
 }
 
-/// 層 1 個分の export 計画（検証済み。まだ `ExportNode`／`RawTensor` の
-/// 所有権を持つ最終形ではなく、全層の検証完了後にまとめてコミットする
-/// ための中間状態）。
+/// 層 1 個分の export 計画（検証済み。全層の検証完了後にまとめてコミットする中間状態）。
 struct PlannedLayer {
-    /// 層 1 個分のノード列（GELU のみ複数ノードへ展開される。それ以外の
-    /// 対応層は要素数 1。モジュール冒頭「対応層」節参照）。
+    /// 層 1 個分のノード列（GELU のみ複数ノードへ展開され、それ以外は要素数 1）。
     nodes: Vec<ExportNode>,
     initializers: Vec<(String, RawTensor)>,
 }
 
 /// `nn::Module` の層列から [`NnExportParts`] を組み立てる。
 ///
-/// モジュール冒頭ドキュメントの「検証順序」節に従い、全層の検証が完了
-/// してから初めて戻り値を構築する（1 層でも拒否されれば `Err` を返し、
-/// 部分的な結果は一切返さない）。
+/// 全層の検証が完了してから初めて戻り値を構築する（1 層でも拒否されれば `Err` を返し、
+/// 部分的な結果は返さない。`security.md` A08）。検証順:
+/// 1. 層列が空でない（[`ExportError::EmptyModel`]）
+/// 2. 各層が対応 9 種のいずれかで、ランクが矛盾しない（[`ExportError::UnsupportedLayer`]）
+/// 3. `weight`／`bias` の rank・長さ整合、`LayerNorm` の `weight` が `Some`、shape 次元・
+///    `Softmax::dim()` が `i64` に収まる（[`ExportError::InvalidLayerParameter`]）
+/// 4. 生成するテンソル名がすべて一意（[`ExportError::DuplicateTensorName`]）
+///
+/// 名前規約: graph input／output は [`GRAPH_INPUT_NAME`]／[`GRAPH_OUTPUT_NAME`]、中間テンソル
+/// `layer{i}_out`・ノード `layer{i}`・initializer `{i}.weight`／`{i}.bias`（`state_dict()` と同形式）。
+/// GELU は中間名 `layer{i}_gelu_{k}`・ノード `layer{i}_{k}`・定数 `layer{i}_c_{inv_sqrt2,one,half}`。
+///
+/// 数値: roundtrip の bit 一致を主張できるのは `Linear`／`Relu`／`Permute`／`Transpose` のみの
+/// モデルで、ReLU 入力に NaN・厳密な `±0.0` が現れないことが前提（符号が実装依存）。
+/// `Sigmoid`（`predict` 側は x<0 で分岐し interp は全域 `1/(1+exp(-x))`）・Softmax・LayerNorm・
+/// GELU・Conv2d を含むモデルは REQ-2 統一複合判定（相対 1e-3 未満または絶対 1e-5 未満）で検証する。
 pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportParts, ExportError> {
     if layers.is_empty() {
         return Err(ExportError::EmptyModel);
@@ -320,7 +203,7 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
 
     let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let mut current_output = GRAPH_INPUT_NAME.to_string();
-    // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。モジュール冒頭「対応層」節）。
+    // 入力ランクの追跡（`Permute`／`Transpose` の perm 確定用。`require_rank` 参照）。
     let mut rank: Option<usize> = None;
     // 2 段目の検査の要否。層列が軸入れ替え層を 1 つでも含むときだけ、走査全体で
     // `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する（途中で状態を消さない）。
@@ -339,8 +222,8 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
 
         if let Some(linear) = layer.as_linear() {
             rank = Some(require_rank(index, rank, strict_rank, 2, "Linear")?);
-            // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3048）の `weight()` は
-            // 生の一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
+            // 再パラメータ化済み（weight_norm／spectral_norm）の `weight()` は生の一次テンソルで
+            // 有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if linear.is_parametrized() {
                 return Err(ExportError::InvalidLayerParameter {
                     index,
@@ -519,10 +402,8 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
                 initializers,
             });
         } else if layer.as_gelu() {
-            // `gelu(x) = 0.5 · x · (1 + erf(x / √2))` を 5 演算ノード
-            // （+ `Constant` 3 ノード）へ合成する（モジュール冒頭「対応層」
-            // 節・`docs/onnx-export-op-mapping.md` §7 参照）。ONNX opset 17
-            // に GELU 単体演算が無いための代替。
+            // `gelu(x) = 0.5 · x · (1 + erf(x / √2))` を 5 演算ノード（+ `Constant` 3 ノード）へ
+            // 合成する（opset 17 に GELU 単体演算が無いため。`docs/onnx-export-op-mapping.md` §7）。
             let c_inv_sqrt2 = format!("layer{index}_c_inv_sqrt2");
             let c_one = format!("layer{index}_c_one");
             let c_half = format!("layer{index}_c_half");
@@ -596,8 +477,8 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
             });
         } else if let Some(conv) = layer.as_conv2d() {
             rank = Some(require_rank(index, rank, strict_rank, 4, "Conv2d")?);
-            // 再パラメータ化済み（weight_norm／spectral_norm。イシュー #3049）の `weight()` は生の
-            // 一次テンソルで有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
+            // 再パラメータ化済み（weight_norm／spectral_norm）の `weight()` は生の一次テンソルで
+            // 有効重みではない。黙って誤った重みを出力しないよう fail-closed で拒否する。
             if conv.is_parametrized() {
                 return Err(ExportError::InvalidLayerParameter {
                     index,
@@ -772,12 +653,8 @@ pub fn export_parts_from_layers(layers: &[Box<dyn Module>]) -> Result<NnExportPa
 /// へ渡せる [`Graph`] へ組み立てる（`ExportNode` -> `NodeProto` の変換
 /// 〈`super::export_ops::to_node_proto`〉を含む）。
 ///
-/// 呼び出し元は本クレートの統合テストと facade
-/// `OnnxModel::from_sequential`（イシュー #2037）。`build_model_proto` は
-/// `Graph.nodes`
-/// （`NodeProto` 列）に対して `export_ops::check_exportable` の allowlist
-/// 検査を再度行うため、本関数はその前段で `ExportNode` -> `NodeProto`
-/// の変換のみを担う。
+/// `build_model_proto` は `Graph.nodes` に `export_ops::check_exportable` の allowlist 検査を
+/// 再度行うため、本関数は前段の `ExportNode` -> `NodeProto` の変換のみを担う。
 pub fn graph_from_layers(layers: &[Box<dyn Module>]) -> Result<Graph, ExportError> {
     let parts = export_parts_from_layers(layers)?;
     let mut nodes = Vec::with_capacity(parts.nodes.len());

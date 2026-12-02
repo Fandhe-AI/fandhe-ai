@@ -1,83 +1,49 @@
-//! 内部グラフ表現 `Graph` -> `GraphProto`／`ModelProto` への降下（REQ-7・イシュー #1772）。
+//! 内部グラフ表現 `Graph` -> `GraphProto`／`ModelProto` への降下（`graph::build_graph` の逆方向）。
 //!
-//! `graph::build_graph`（`ModelProto` -> `Graph`）の逆方向を担う。親イシュー #1653
-//! （ONNX export）の最初の分解であり、本モジュールが担うのは
-//! **「既に確定した `NodeProto` のリストを `GraphProto.node` へ詰める」という
-//! 構造的・機械的な組み立てのみ**である。`Graph.nodes: Vec<NodeProto>` は decode
-//! 由来の `NodeProto` をそのまま保持しており、op ごとの属性（`AttributeProto`）は
-//! 既にプロトコル型として確定済みのため、本モジュールは op_type の意味論
-//! （属性の作り方）には一切関与しない。
+//! 担うのは、確定済みの `NodeProto` リストを `GraphProto.node` へ詰める構造的な組み立てのみ。
+//! `Graph.nodes` は decode 由来の `NodeProto` を保持しており、op_type の意味論（属性の
+//! 作り方）には関与しない。
 //!
-//! ## スコープ境界（兄弟イシューとの切り分け）
+//! ## スコープ境界
 //!
-//! - 内部 op（Rust ネイティブの属性表現）-> `NodeProto`（op_type・属性）という
-//!   意味論的な逆マッピングは #1773 のスコープ（`export_ops` モジュール）。
-//!   `build_model_proto` は `export_ops::check_exportable` で
-//!   `graph.nodes`（decode 由来・または #1773 以降に手組みされた `NodeProto`）が
-//!   `interp.rs` の import 対応 36 op のうち export allowlist
-//!   （`export_ops::SUPPORTED_OP_TYPES`。26 op。#2187 で `Conv`〈#2076〉に
-//!   続き `BatchNormalization`／`GlobalAveragePool`／`Flatten`〈#2200〉の
-//!   逆写像を追加し import と対称化。`MaxPool`／`AveragePool`〈イシュー
-//!   #2199。import 専用〉・E2〈イシュー #2186 で `interp` へ追加した
-//!   `Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／`ReduceMean`／`Pad`／
-//!   `Resize`〉は export 側未対応のため引き続き export allowlist 外）・
-//!   既定 opset（`domain` が空文字列）に収まっているかを fail-closed に
-//!   検査してから組み立てる（詳細対応表は
-//!   `docs/onnx-export-op-mapping.md`）。
+//! - 内部 op -> `NodeProto` の意味論的な逆マッピングは `export_ops` の担当。
+//!   `build_model_proto` は `export_ops::check_exportable` で、`graph.nodes` が import 対応
+//!   36 op のうち export allowlist（`export_ops::SUPPORTED_OP_TYPES`・26 op）と既定 opset
+//!   （`domain` が空文字列）に収まっているかを fail-closed に検査してから組み立てる。
+//!   `MaxPool`／`AveragePool`・`Clip` 等の追加 8 op は import 専用で allowlist 外
+//!   （対応表は `docs/onnx-export-op-mapping.md`）。
 
-//! - import -> export -> import の構造一致 roundtrip テスト・未対応 op の
-//!   fail-closed 確認は `tests/onnx_export_roundtrip.rs` で固定済み（#1774）。
-//! - facade 公開は #1775 で publish 承認取得後の段階 0 として整理し、
-//!   #2018 で `fandhe_ai::interop::onnx::{OnnxModel::to_bytes,
-//!   OnnxModel::to_path, OnnxExportOptions}` として実装済み（`docs/facade-
-//!   onnx-export-exposure-decision.md`。案 B・薄いラッパー型）。facade は
-//!   `build_model_proto` → `proto::encode_model` への委譲のみで、本
-//!   モジュール自体は非公開クレート `onnx-interop` 内に留まる（facade は
-//!   `crates/facade/src/interop/onnx.rs` の `pub use` で本モジュールの型
-//!   を再エクスポートしない）。
-//! - `fandhe_ai_autodiff::nn::Module` の層列から `Graph`（本モジュールの
-//!   `build_model_proto` が受け取れる形）を組み立てる橋渡しは、当初
-//!   本モジュールのスコープ外としていたが、#2036 で `super::export_nn`
-//!   （本クレート内部限定。facade 未接続）として実装済み（`docs/facade-
-//!   onnx-export-exposure-decision.md` §15・§16）。
+//! - roundtrip・未対応 op の fail-closed 確認は `tests/onnx_export_roundtrip.rs`。
+//! - facade の `OnnxModel::to_bytes`／`to_path` が `build_model_proto` → `proto::encode_model`
+//!   へ薄く委譲する。本モジュール自体は本クレート内部限定で facade は再エクスポートしない
+//!   （`docs/facade-onnx-export-exposure-decision.md`）。
+//! - `Module` の層列から `Graph` を組み立てる橋渡しは `super::export_nn`（内部限定）。
 //!
 //! ## `value_info` を常に空にする契約
 //!
-//! `Graph` は中間テンソルの型／形状情報を保持していない（`graph::build_graph` は
-//! `GraphProto.value_info` を読まずに `Graph` を構築する）。`ValueInfoProto` 自体も
-//! 本クレートでは `name` のみの部分実装であり `TypeProto` を意図的に持たない
-//! （`proto.rs` 冒頭コメント）。したがって本モジュールが export したモデルは、
-//! 本クレート自身の decode（`graph::build_graph`）に対しては構造的にラウンド
-//! トリップ可能だが、`onnx.checker`（型必須）等の外部 ONNX ツールでの厳密な
-//! 妥当性検証は保証しない。この制約はスコープ外事項としてイシュー側で追跡する
-//! （`.claude/rules/out-of-scope-tracking.md`）。
+//! `Graph` は中間テンソルの型／形状を保持せず、`ValueInfoProto` も `name` のみの部分実装
+//! （`TypeProto` を持たない。`proto.rs` 冒頭参照）。export したモデルは本クレートの decode
+//! には構造的にラウンドトリップ可能だが、`onnx.checker`（型必須）等の外部ツールでの
+//! 厳密な妥当性は保証しない。
 //!
 //! ## tensor データの書き出し形式（契約）
 //!
-//! `encode_tensor` は常に `raw_data`（リトルエンディアンのバイト列）のみへ
-//! 書き出し、`float_data`／`int64_data` は常に空のままにする。理由:
-//! (a) `decode_tensor` は既に `raw_data` を typed data より優先する解決順序を
-//! 採用しており、単一の書き出し経路にすることで decode 側の分岐を経ずに常に
-//! 同じパスで bit-exact に再現できる。
-//! (b) 新規の手書き protobuf encode を増やさず（`derive(Message)` の `encode`
-//! のみを使う方針を維持）、`Vec<u8>` へのバイト直列化という通常の Rust コードに
-//! 留められる。
+//! `encode_tensor` は常に `raw_data`（リトルエンディアン）のみへ書き出し、`float_data`／
+//! `int64_data` は空のままにする。`decode_tensor` が `raw_data` を優先するため単一経路で
+//! bit-exact に再現でき、手書き protobuf encode を増やさず（`derive(Message)` の `encode`
+//! のみ使用）通常のバイト直列化に留められる。
 
 use super::export_ops;
 use super::graph::{self, Graph, RawTensor};
 use super::proto::{GraphProto, ModelProto, OperatorSetIdProto, TensorProto, ValueInfoProto};
 use std::fmt;
 
-// `export_ops`（イシュー #1773。内部 op -> `NodeProto` の意味論的マッピング）の
-// 公開面を本モジュールから再エクスポートする（`onnx::export_ops::X` ではなく
-// `onnx::export::X` として利用可能にする。呼び出し元は #1773 以降のテスト・
-// 将来の codegen・facade 結線〈#1775 が判断済み・publish 承認待ちの段階 0。
-// `docs/facade-onnx-export-exposure-decision.md`〉）。
+// `export_ops` の公開面を本モジュールから再エクスポートし、`onnx::export::X` として
+// 利用可能にする。
 pub use export_ops::{ConstantAttr, ExportNode, ExportOp, SUPPORTED_OP_TYPES, to_node_proto};
 
 /// export 処理で発生しうるエラー。本番経路で `unwrap()` / `expect()` を使わない
-/// 方針（`coding-rust.md`）に従い、不正な `Graph`（#1773 以降で手組みされる
-/// ケースを含む）は必ずこの型で呼び出し元へ伝播する。
+/// 方針（`coding-rust.md`）に従い、不正な `Graph` は必ずこの型で呼び出し元へ伝播する。
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExportError {
@@ -95,15 +61,14 @@ pub enum ExportError {
     /// `op_type` が `export_ops::SUPPORTED_OP_TYPES`（export allowlist の
     /// 26 op。`interp.rs` 対応 36 op のうち `MaxPool`／`AveragePool` 等の
     /// import 専用 op を含まない）に含まれない、または `domain` が既定
-    /// opset（空文字列）以外
-    /// （`export_ops::check_exportable`。イシュー #1773 の層 B）。
+    /// opset（空文字列）以外（`export_ops::check_exportable`）。
     UnsupportedOp {
         node_name: String,
         op_type: String,
         domain: String,
     },
     /// 必須入力の個数が op ごとの arity 範囲外
-    /// （`export_ops::to_node_proto`。イシュー #1773）。
+    /// （`export_ops::to_node_proto`）。
     InputArityMismatch {
         node_name: String,
         op_type: &'static str,
@@ -126,38 +91,32 @@ pub enum ExportError {
         op_type: &'static str,
         index: usize,
     },
-    /// `onnx::export_nn::export_parts_from_layers`（イシュー #2036）が
+    /// `onnx::export_nn::export_parts_from_layers` が
     /// 空の層列（`layers.is_empty()`）を渡された。
     EmptyModel,
-    /// `onnx::export_nn`（#2036）が `fandhe_ai_autodiff::nn::Module` の
-    /// 層列を走査した際に層を拒否した（fail-closed 拒否。§3.1「未対応層は型付き `Err`」）。
-    /// 拒否は 2 通りある: (1) 対応する層種のいずれにも該当しない非対応層、
-    /// (2) 対応済みの層でも、先行層から確定した入力ランクと矛盾する（`Transpose` の
-    /// ランク未確定を含む。イシュー #4404）。
-    /// `layer_kind` は `layer_kind_name` が既存ダウンキャストフックで判別できる場合に
-    /// 具体名を返し、判別できなければ `Module::type_name` の短縮名（#4638。調べるフックの種類は実装に従い、ここでは固定しない）。
+    /// `onnx::export_nn` が `Module` の層列を走査した際に層を拒否した（fail-closed。
+    /// §3.1「未対応層は型付き `Err`」）。拒否は 2 通り: (1) 対応する層種のいずれにも
+    /// 該当しない非対応層、(2) 対応済みの層でも先行層から確定した入力ランクと矛盾する
+    /// （`Transpose` のランク未確定を含む）。`layer_kind` は `layer_kind_name` が
+    /// ダウンキャストフックで判別できれば具体名、できなければ `Module::type_name` の短縮名。
     UnsupportedLayer {
         index: usize,
         layer_kind: &'static str,
     },
-    /// `onnx::export_nn`（#2036）が `Linear::weight`／`bias` の shape を
-    /// 検証した際の不整合（weight が rank 2 でない・bias が rank 1 でない・
-    /// `bias.len() != weight.shape()[1]`・shape 次元が `i64` へ収まらない等）。
+    /// `onnx::export_nn` が `Linear::weight`／`bias` の shape を検証した際の不整合（weight が
+    /// rank 2 でない・bias が rank 1 でない・`bias.len() != weight.shape()[1]`・
+    /// shape 次元が `i64` へ収まらない等）。
     InvalidLayerParameter { index: usize, reason: String },
-    /// `onnx::export_nn`（#2036）が構築するテンソル名（graph input／output・
-    /// 中間テンソル名・initializer 名）が重複した。現行の命名規約
-    /// （`layer{i}`／`layer{i}_out`／`{i}.weight`／`{i}.bias`）では構造上
-    /// 発生し得ないが、設計要件として fail-closed に検査する（§3.1）。
+    /// `onnx::export_nn` が構築するテンソル名（graph input／output・中間テンソル名・
+    /// initializer 名）が重複した。現行の命名規約（`layer{i}`／`layer{i}_out`／
+    /// `{i}.weight`／`{i}.bias`）では構造上発生しないが、fail-closed に検査する（§3.1）。
     DuplicateTensorName { name: String },
-    /// export 用のバイト列（initializer の `raw_data`・`Constant` 属性テンソル
-    /// の複製・モデル全体の encode 結果）の確保に失敗した（PR #2348 codex P0
-    /// 是正。security.md A04）。external data 由来のテンソル（facade
-    /// `OnnxModel::from_path` で読み込んだモデル）は `.onnx` 本体が小さくても
-    /// 宣言長（既定上限 64 GiB）まで巨大化しうるため、無条件確保（失敗時に
-    /// プロセスが abort する）を使わず本 variant で返す。`tensor_name` は
-    /// テンソル名（名前の無い `Constant` 属性テンソルは `"{ノード名}:{属性名}"`〈ノード名が空なら `op_type`〉、
-    /// モデル全体の encode では [`ENCODED_MODEL_LABEL`]）、`bytes` は要求
-    /// バイト数。
+    /// export 用のバイト列（initializer の `raw_data`・`Constant` 属性テンソルの複製・
+    /// モデル全体の encode 結果）の確保に失敗した（security.md A04）。external data 由来の
+    /// テンソルは宣言長（既定上限 64 GiB）まで巨大化しうるため、abort する無条件確保を使わず
+    /// 本 variant で返す。`tensor_name` はテンソル名（名前の無い `Constant` 属性テンソルは
+    /// `"{ノード名}:{属性名}"`〈ノード名が空なら `op_type`〉、モデル全体の encode では
+    /// [`ENCODED_MODEL_LABEL`]）、`bytes` は要求バイト数。
     AllocationFailed { tensor_name: String, bytes: u64 },
 }
 
@@ -174,8 +133,7 @@ fn alloc_failure_to_export(f: super::fallible_alloc::AllocFailure) -> ExportErro
 }
 
 /// `data` を要素ごとにリトルエンディアン `N` バイトへ直列化した `raw_data` を、
-/// 失敗可能確保（容量ちょうど）で作る（[`encode_tensor`] の 4 dtype 共通。
-/// 旧実装の `Vec::with_capacity`／`collect` と同じバイト列）。
+/// 失敗可能確保（容量ちょうど）で作る（[`encode_tensor`] の 4 dtype 共通）。
 fn encode_le<const N: usize, T: Copy>(
     name: &str,
     data: &[T],
@@ -294,10 +252,9 @@ fn element_count(tensor_name: &str, shape: &[i64]) -> Result<usize, ExportError>
 
 /// export 時の付随情報（`Graph` 自体が持たないメタデータ）。
 ///
-/// `Graph` はグラフ名を持たない（`build_graph` が `GraphProto.name` を破棄して
-/// いる）ため、グラフ名はここで指定する。既定値はイシュー #1772 の事前調査で
-/// 実測したフィクスチャ `tests/fixtures/model.onnx`（PyTorch 2.12.1 export）の
-/// 値（`ir_version=8`・`opset_import=[{domain: "", version: 17}]`）と一致させる。
+/// `Graph` はグラフ名を持たない（`build_graph` が `GraphProto.name` を破棄する）ため、
+/// グラフ名はここで指定する。既定値はフィクスチャ `tests/fixtures/model.onnx`（PyTorch 2.12.1
+/// export）の値（`ir_version=8`・`opset_import=[{domain: "", version: 17}]`）と一致させる。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportOptions {
     pub ir_version: i64,
@@ -322,17 +279,15 @@ impl Default for ExportOptions {
 /// `RawTensor` を `TensorProto` へ復号する（`graph::decode_tensor` の逆方向）。
 ///
 /// 検証順序は `decode_tensor` と対称: `shape` の非負性・要素数の `checked_mul`
-/// （`element_count`）を先に行い、実データ長との一致を確認してから初めて
-/// バイト列へ変換する（長さ・形状検証の先行。`security.md` A03）。
+/// （`element_count`）を先に行い、実データ長との一致を確認してからバイト列へ変換する
+/// （長さ・形状検証の先行。`security.md` A03）。
 ///
-/// `raw_data` は失敗可能確保で作り、確保失敗は
-/// [`ExportError::AllocationFailed`] で返す（external data 由来の巨大な
-/// initializer で abort しない。PR #2348 codex P0 是正。バイト列は旧実装と
-/// 同一）。
+/// `raw_data` は失敗可能確保で作り、確保失敗は [`ExportError::AllocationFailed`] で返す
+/// （external data 由来の巨大な initializer で abort しない）。
 ///
-/// 契約: 常に `raw_data` のみへ書き出す（モジュール冒頭コメント参照）。
-/// `data_location` は常に `DEFAULT`（inline）・`external_data` は常に空
-/// のまま書き出す（external data での export はイシュー #2347 のスコープ外。
+/// 契約: 常に `raw_data` のみへ書き出す（モジュール冒頭コメント参照）。`data_location` は
+/// 常に `DEFAULT`（inline）・`external_data` は常に空のまま書き出す（external data での
+/// export はスコープ外。
 /// `docs/onnx-external-data-decision.md` §スコープ外の事項）。
 pub fn encode_tensor(name: &str, tensor: &RawTensor) -> Result<TensorProto, ExportError> {
     match tensor {
@@ -427,29 +382,20 @@ pub fn encode_tensor(name: &str, tensor: &RawTensor) -> Result<TensorProto, Expo
 
 /// `Graph` から `ModelProto` を構築する（`build_graph` の逆方向）。
 ///
-/// 呼び出し元は #1773 以降（内部 op -> `NodeProto` マッピング後の export
-/// パイプライン全体）・将来の codegen。組み立て自体（`graph.nodes` を
-/// `GraphProto.node` へ詰める処理）は機械的な素通しのみで、op_type の意味論
-/// には関与しないが、組み立てに先立ち `export_ops::check_exportable`
-/// （イシュー #1773 の層 B）で `graph.nodes` が export allowlist（`interp.rs`
-/// 対応 36 op のうち 26 op）・既定 opset（`domain` が空文字列）に収まって
-/// いるかを fail-closed に検査する（無言 skip はしない。`security.md` A03）。
-/// `MaxPool`／`AveragePool`（イシュー #2199）は import 専用のため、これらを
-/// 含む `Graph` の export は `UnsupportedOp` で拒否される。
+/// 組み立て（`graph.nodes` を `GraphProto.node` へ詰める処理）は機械的な素通しで、op_type の
+/// 意味論には関与しない。組み立てに先立ち `export_ops::check_exportable` で `graph.nodes` が
+/// export allowlist（`interp.rs` 対応 36 op のうち 26 op）・既定 opset（`domain` が空文字列）
+/// に収まっているかを fail-closed に検査する（無言 skip しない。`security.md` A03）。
+/// `MaxPool`／`AveragePool` 等の import 専用 op を含む `Graph` は `UnsupportedOp` で拒否される。
 pub fn build_model_proto(
     graph: &Graph,
     options: &ExportOptions,
 ) -> Result<ModelProto, ExportError> {
     export_ops::check_exportable(graph)?;
 
-    // `graph.initializers` は `HashMap` のため走査順が保証されない。同じ
-    // `Graph` から呼び出すたびに異なるバイト列が生成されるのを避けるため、
-    // テンソル名でソートしてから `encode_tensor` を適用する（決定的な出力。
-    // reproducibility・テスト容易性のための明示的な設計判断）。
-    // `(name, tensor)` を直接 `Vec` へ集めてソートすることで、名前だけを
-    // 先にソートしてから同じ `HashMap` を再度 `get` で引き直す（`Some` が
-    // 保証されるにもかかわらずエラー分岐を用意する必要が生じる）間接参照を
-    // 避ける（レビュー指摘）。
+    // `graph.initializers` は `HashMap` で走査順が不定のため、テンソル名でソートして
+    // から `encode_tensor` を適用し、出力を決定的にする。`(name, tensor)` を直接集めて
+    // ソートし、名前だけソートして `get` で引き直す間接参照を避ける。
     let mut entries: Vec<(&String, &RawTensor)> = graph.initializers.iter().collect();
     entries.sort_by_key(|(name, _)| *name);
     let mut initializer = Vec::with_capacity(entries.len());
@@ -468,9 +414,8 @@ pub fn build_model_proto(
         .map(|name| ValueInfoProto { name: name.clone() })
         .collect();
 
-    // ノード列の複製は `Constant` 属性テンソル本体だけを失敗可能確保で行う
-    // （external data から inline 化した属性テンソルの `raw_data` は宣言長で
-    // 巨大化しうるため。`Clone::clone` と同値。PR #2348 codex P0 是正）。
+    // ノード列の複製は `Constant` 属性テンソル本体だけを失敗可能確保で行う（external data
+    // から inline 化した属性テンソルの `raw_data` は宣言長で巨大化しうるため。`clone` と同値）。
     let node =
         super::fallible_alloc::try_clone_nodes(&graph.nodes).map_err(alloc_failure_to_export)?;
 
@@ -482,8 +427,7 @@ pub fn build_model_proto(
         output,
         // 契約: 常に空（モジュール冒頭コメント参照）。
         value_info: Vec::new(),
-        // 契約: 常に空（内部 `Graph` は sparse テンソルを保持しない設計のため。
-        // イシュー #2079）。
+        // 契約: 常に空（内部 `Graph` は sparse テンソルを保持しない）。
         sparse_initializer: Vec::new(),
     };
 
@@ -501,15 +445,12 @@ pub fn build_model_proto(
 /// `ModelProto` を protobuf バイト列へ encode する（`proto::encode_model` の
 /// 失敗可能確保版。facade `OnnxModel::to_bytes`／`to_path` が使う）。
 ///
-/// `proto::encode_model`（`Message::encode_to_vec`）は `encoded_len()` 分を
-/// 無条件確保するため、external data 由来の巨大なテンソルを含むモデルでは
-/// 確保失敗でプロセスが abort しうる。本関数は同じ `encoded_len()` 分を
-/// `try_reserve_exact` で確保してから `Message::encode` で書き込む
-/// （`encode_to_vec` と同じ「容量 `encoded_len()` の Vec へ書き込む」手順の
-/// ため出力バイト列は同一。単体テスト `try_encode_model_matches_encode_model`
-/// で固定）。確保失敗は [`ExportError::AllocationFailed`]（`tensor_name` は
-/// [`ENCODED_MODEL_LABEL`]）。容量は確保済みのため `encode` の容量不足
-/// エラーは通常到達しないが、`unwrap` せず同じ variant で返す。
+/// `proto::encode_model`（`Message::encode_to_vec`）は `encoded_len()` 分を無条件確保し、
+/// 巨大なテンソルを含むモデルでは確保失敗で abort しうる。本関数は同じ容量を
+/// `try_reserve_exact` で確保してから `Message::encode` で書き込むため出力は同一
+/// （単体テスト `try_encode_model_matches_encode_model` で固定）。確保失敗は
+/// [`ExportError::AllocationFailed`]（`tensor_name` は [`ENCODED_MODEL_LABEL`]）。
+/// 容量は確保済みで `encode` の容量不足は通常到達しないが、`unwrap` せず同じ variant で返す。
 pub fn try_encode_model(model: &ModelProto) -> Result<Vec<u8>, ExportError> {
     use prost::Message;
     let len = model.encoded_len();
@@ -524,16 +465,14 @@ pub fn try_encode_model(model: &ModelProto) -> Result<Vec<u8>, ExportError> {
     Ok(buf)
 }
 
-/// 失敗可能確保へ置き換えた export 経路（[`encode_tensor`]・
-/// [`try_encode_model`]）が旧実装と同一のバイト列を返すこと、および確保
-/// 失敗注入（`isize::MAX` 超の要求）が型付きエラーになることの単体テスト
-/// （PR #2348 codex P0 是正）。
+/// 失敗可能確保の export 経路（[`encode_tensor`]・[`try_encode_model`]）が無条件確保版の直列化と
+/// 同一のバイト列を返すこと、および確保失敗注入（`isize::MAX` 超の要求）が型付きエラーに
+/// なることの単体テスト。
 #[cfg(test)]
 mod alloc_tests {
     use super::*;
     use crate::onnx::proto::{AttributeProto, NodeProto, encode_model};
 
-    /// 旧実装（`Vec::with_capacity` ＋ `extend_from_slice`／`collect`）と
     /// 同じ直列化を独立に書き、`encode_tensor` の `raw_data` と比較する。
     #[test]
     fn encode_tensor_raw_data_matches_previous_serialization() {
