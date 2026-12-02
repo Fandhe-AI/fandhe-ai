@@ -1,17 +1,11 @@
 //! x86_64 AVX2+FMA マイクロカーネル（MR=6×NR=16、`_mm256_fmadd_ps`）。
 //!
-//! **モジュールは `cfg(target_arch = "x86_64")` のみでコンパイルし、
-//! `target_feature = "avx2"` ではゲートしない**（レビュー指摘: モジュール
-//! 単位で `target_feature` cfg するとデフォルトビルド〈RUSTFLAGS なし〉で
-//! 本体が一切コンパイルされず、`is_x86_feature_detected!` によるテスト
-//! 限定の実行時検証が不可能になるため）。実際に AVX2+FMA 命令を発行する
-//! `kernel_unchecked`（#4278 で `pub(crate)`） は `#[target_feature(enable = ...)]` で個別に
-//! ゲートし、それを安全に呼べるかどうかは呼び出し側の条件（コンパイル時
-//! cfg または実行時 `is_x86_feature_detected!`）に委ねる。
-//!
-//! #185（TASK-1.6g）で本番ディスパッチ経路（[`super::Avx2Kernel`]）が
-//! 追加され、`kernel_unchecked` は `Avx2Kernel::try_new()` 経由の実行時
-//! 検出済み呼び出しでも駆動される（テスト限定の直接呼び出しは維持）。
+//! **モジュールは `cfg(target_arch = "x86_64")` のみでコンパイルし、`target_feature = "avx2"` ではゲートしない**
+//! （ゲートするとデフォルトビルド〈RUSTFLAGS なし〉で本体が一切コンパイルされず、
+//! `is_x86_feature_detected!` によるテスト限定の実行時検証が不可能になるため）。AVX2+FMA 命令を発行する
+//! `kernel_unchecked`（`pub(crate)`）は `#[target_feature(enable = ...)]` で個別にゲートし、安全に呼べるかは
+//! 呼び出し側の条件（コンパイル時 cfg または実行時 `is_x86_feature_detected!`）に委ねる。
+//! 本番ディスパッチ経路は [`super::Avx2Kernel`]（`try_new()` による実行時検出済み呼び出し）。
 //!
 //! FMA 契約（REQ-2）: `_mm256_fmadd_ps` は IEEE-754 fused multiply-add
 //! であり、[`super::scalar::kernel`]・`super::neon` と丸めが同一になる
@@ -30,40 +24,29 @@ pub const NR: usize = 16;
 // `MAX_TILE`（256 要素）固定長で確保するため、コンパイル時に検査する（#185）。
 const _: () = assert!(MR * NR <= 256);
 
-/// AVX2+FMA を用いる実装本体。`#[target_feature(enable = "avx2,fma")]`
-/// が付くため呼び出しは常に `unsafe`（コンパイラ既定の安全弾）であり、
-/// 呼び出し元が「実行 CPU が AVX2+FMA をサポートする」ことを保証する
-/// 責務を負う（本ファイル内の `kernel`〈コンパイル時 cfg 経由〉、または
-/// `tests/gemm_blis_parity.rs` の `is_x86_feature_detected!` ガード付き
-/// 直接呼び出しがその責務を果たす）。
+/// AVX2+FMA を用いる実装本体。`#[target_feature(enable = "avx2,fma")]` が付くため呼び出しは常に `unsafe` で、
+/// 呼び出し元が「実行 CPU が AVX2+FMA をサポートする」ことを保証する責務を負う
+/// （本ファイル内の `kernel`〈コンパイル時 cfg 経由〉、または `tests/gemm_blis_parity.rs` の
+/// `is_x86_feature_detected!` ガード付き直接呼び出しがその責務を果たす）。
 ///
 /// # `ldc` 契約（#557）
 ///
-/// `c` は要素 `c[i*ldc+j]`（`i in 0..MR`・`j in 0..NR`）のみを読み書きする。
-/// 完全タイル呼び出しでは `ldc = n`（C の実列数）で C バッファへ直接、
-/// 端タイル呼び出しでは `ldc = NR` で密パッキングされたスタックバッファへ
-/// アクセスする（[`super::Microkernel::run`] 契約と同一）。
+/// `c` は要素 `c[i*ldc+j]`（`i in 0..MR`・`j in 0..NR`）のみを読み書きする。完全タイル呼び出しでは
+/// `ldc = n`（C の実列数）で C バッファへ直接、端タイル呼び出しでは `ldc = NR` で密パッキングされた
+/// スタックバッファへアクセスする（[`super::Microkernel::run`] 契約と同一）。
 ///
-/// # エラー（#691 レビュー P0 再指摘への対応）
+/// # エラー
 ///
-/// `ap.len() != MR * kc_len`／`bp.len() != kc_len * NR`（その積の
-/// オーバーフローを含む。#691 レビュー P0 再指摘
-/// `PRRT_kwDOTuUCJc6ZrXKs`）・`ldc < NR`／`c.len() < (MR - 1) * ldc + NR`
-/// のいずれも [`super::TileBoundsError`] として `Result::Err` を返す
-/// （panic しない。本関数は外部の `Microkernel` 実装からも到達しうる
-/// 公開入口のため。呼び出し頻度はマイクロカーネル呼び出し 1 回につき
-/// 1 回のみで、内側の SIMD ループには一切挟まない）。
+/// `ap.len() != MR * kc_len`／`bp.len() != kc_len * NR`（その積のオーバーフローを含む）・
+/// `ldc < NR`／`c.len() < (MR - 1) * ldc + NR` はいずれも [`super::TileBoundsError`] として `Result::Err` を返す
+/// （panic しない。本関数は外部の `Microkernel` 実装からも到達しうる公開入口のため。検査はマイクロカーネル
+/// 呼び出し 1 回につき 1 回のみで、内側の SIMD ループには挟まない）。
 ///
 /// # Safety
 ///
-/// 呼び出し元は実行 CPU が AVX2・FMA 命令セットをサポートすることを
-/// 保証しなければならない（コンパイル時 cfg または `is_x86_feature_detected!`
-/// による実行時検出のいずれか）。
-///
-/// # 公開 API 非破壊（#691 レビュー指摘への対応）
-///
-/// [`super::scalar::kernel_with_ldc`] のドキュメント参照。本モジュールも
-/// 同じ理由で従来シグネチャを [`kernel_unchecked`] として残す。
+/// 呼び出し元は実行 CPU が AVX2・FMA 命令セットをサポートすることを保証しなければならない
+/// （コンパイル時 cfg または `is_x86_feature_detected!` による実行時検出のいずれか）。
+/// 互換のためシグネチャ固定版を [`kernel_unchecked`] として残す（[`super::scalar::kernel_with_ldc`] 参照）。
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn kernel_unchecked_with_ldc(
     ap: &[f32],
@@ -80,10 +63,8 @@ pub(crate) unsafe fn kernel_unchecked_with_ldc(
     Ok(())
 }
 
-/// [`kernel_unchecked_with_ldc`]／[`kernel_unchecked`] 共通の演算本体
-/// （境界検査は呼び出し元の責務。#691 レビュー P1 再指摘
-/// `PRRT_kwDOTuUCJc6ZrQZG` 対応: `Result` を `panic!` へ変換する経路を
-/// なくすため、検査ロジックと演算を分離する）。
+/// [`kernel_unchecked_with_ldc`]／[`kernel_unchecked`] 共通の演算本体（境界検査は呼び出し元の責務。
+/// `Result` を `panic!` へ変換する経路をなくすため、検査ロジックと演算を分離している）。
 ///
 /// # Safety
 ///
@@ -125,29 +106,22 @@ unsafe fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usi
     }
 }
 
-/// [`kernel_unchecked_with_ldc`] の従来シグネチャ後方互換ラッパー（unsafe。
-/// `ldc = NR` 固定・密パッキング契約）。[`kernel_unchecked_with_ldc`] の
+/// [`kernel_unchecked_with_ldc`] の後方互換ラッパー（unsafe。`ldc = NR` 固定・密パッキング契約）。
+/// [`kernel_unchecked_with_ldc`] の
 /// `# Safety` 契約をそのまま引き継ぐ。
 ///
 /// # Safety
 ///
-/// [`kernel_unchecked_with_ldc`] と同一（呼び出し元は実行 CPU が
-/// AVX2・FMA をサポートすることを保証しなければならない）。
+/// [`kernel_unchecked_with_ldc`] と同一（呼び出し元は実行 CPU が AVX2・FMA をサポートすることを
+/// 保証しなければならない）。
 ///
-/// ## 戻り値非破壊（#691 レビュー P1 再指摘への対応）
+/// ## 戻り値
 ///
-/// [`super::scalar::kernel`] のドキュメント参照。本関数も同じ理由で
-/// 従来どおり `()` を返す必須シグネチャへ戻す。`check_c_tile_bounds` の
-/// `Result` を `panic!` へ変換する経路は持たない（#691 レビュー P1
-/// 再指摘 `PRRT_kwDOTuUCJc6ZrQZG` 対応: `compute` へ直接委譲する）。
-/// `ap`／`bp` の長さ検査は `super::panel_len_matches` で `checked_mul`
-/// によりオーバーフローも確実に不一致として扱う（#691 レビュー P0
-/// 再指摘 `PRRT_kwDOTuUCJc6ZrXKs`）。`c.len() == MR * NR` の検査は `ldc`
-/// 一般化のリファクタで一時的に失われていたが、`compute` への委譲前に
-/// 明示的に復元した（#691 レビュー再指摘 cursor
-/// `PRRT_kwDOTuUCJc6ZrXO1`: `compute` は生ポインタの AVX2 ロード/ストア
-/// （`_mm256_loadu_ps` 等）であり範囲チェックを経ないため、検査なしでは
-/// 未定義動作に到達しうる）。
+/// [`super::scalar::kernel`] 参照。必須シグネチャのため `()` を返し、`check_c_tile_bounds` の `Result` を
+/// `panic!` へ変換する経路は持たず `compute` へ直接委譲する。`ap`／`bp` の長さは `super::panel_len_matches`
+/// （`checked_mul` でオーバーフローも不一致として扱う）で検査し、`c.len() == MR * NR` の検査も `compute` への
+/// 委譲前に行う（`compute` は生ポインタの AVX2 ロード/ストア〈`_mm256_loadu_ps` 等〉で範囲チェックを経ず、
+/// 検査なしでは未定義動作に到達しうる）。
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn kernel_unchecked(ap: &[f32], bp: &[f32], c: &mut [f32], kc_len: usize) {
     assert!(
@@ -186,20 +160,16 @@ pub fn kernel_with_ldc(
     unsafe { kernel_unchecked_with_ldc(ap, bp, c, ldc, kc_len) }
 }
 
-/// [`kernel_with_ldc`] の従来シグネチャ後方互換ラッパー（`ldc = NR` 固定・
-/// 密パッキング契約）。`gemm_blis` の既定経路（[`super::super::microkernel`]
-/// の cfg 選択）はこの薄いラッパーではなく実行時ディスパッチ経由の
+/// [`kernel_with_ldc`] の後方互換ラッパー（`ldc = NR` 固定・密パッキング契約）。`gemm_blis` の既定経路は
+/// この薄いラッパーではなく、実行時ディスパッチ経由の
 /// [`Microkernel::run_with_ldc`](super::Microkernel::run_with_ldc) を使う
-/// （モジュールドキュメント「公開 API 非破壊」節参照）。
+/// （モジュールドキュメント「健全性契約・公開 API」参照）。
 ///
-/// ## 戻り値非破壊（#691 レビュー P1 再指摘への対応）
+/// ## 戻り値
 ///
-/// [`super::scalar::kernel`] のドキュメント参照。本関数も同じ理由で
-/// 従来どおり `()` を返す必須シグネチャへ戻す。`check_c_tile_bounds` の
-/// `Result` を `panic!` へ変換する経路は持たない（#691 レビュー P1
-/// 再指摘 `PRRT_kwDOTuUCJc6ZrQZG` 対応: [`compute`] へ直接委譲する）。
-/// [`kernel_unchecked`] のドキュメント参照（`ap`／`bp` オーバーフロー対策
-/// と `c` 長検査復元の理由）。
+/// [`super::scalar::kernel`] 参照。`()` を返す必須シグネチャのため、`check_c_tile_bounds` の `Result` を
+/// `panic!` へ変換する経路は持たず [`compute`] へ直接委譲する。`ap`／`bp` 長検査と `c` 長検査の理由は
+/// [`kernel_unchecked`] 参照。
 #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
 pub fn kernel(ap: &[f32], bp: &[f32], c: &mut [f32], kc_len: usize) {
     assert!(

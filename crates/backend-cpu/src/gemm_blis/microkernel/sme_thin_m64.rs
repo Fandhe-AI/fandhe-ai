@@ -1,28 +1,26 @@
 //! aarch64 SME m=64 専用カーネル（ZA0〜ZA3 の 4 タイルで 64×16 の C ブロックを持ち、
 //! K 全長を 1 つの `smstart`〜`smstop` 区間で流す。イシュー #3235）。
 //!
-//! ## 役割と責務境界
+//! ## 役割
 //!
-//! `super::sme`（MR=16×NR=16・ZA0 単一タイル・micro-call ごとに `smstart`/`smstop`）は
-//! m=64 級の形状では固定費と 1 タイルの発行上限で頭打ちになる（#3175 実測）。本モジュールは
-//! `docs/perf/cpu-gemm-sme-thin-m64-decision.md`（#3234 判定 (A)）に従い、64×16 の C を
-//! ZA0〜ZA3 に常駐させて K 全長を 1 区間で処理する**別入口**を提供する。`MAX_TILE`（256 要素）を
-//! 通らないため `super::Microkernel` は実装しない。呼び出し元は `gemm_blis/mod.rs` の
-//! `sme_thin_m64_path`（本番 SME ゲート・`SME_THIN_M64_ENABLED`・適格判定のすべてが真のときだけ到達。
-//! 前二者の合成が `thin_m64_gate_enabled`、#4280）で、
-//! 実行スレッド上で `super::SmeKernel::run_thin_m64_block` を経由して呼ばれる。
+//! `super::sme`（MR=16×NR=16・ZA0 単一タイル・micro-call ごとに `smstart`/`smstop`）は m=64 級の形状では
+//! 固定費と 1 タイルの発行上限で頭打ちになる。本モジュールは `docs/perf/cpu-gemm-sme-thin-m64-decision.md` に従い、
+//! 64×16 の C を ZA0〜ZA3 に常駐させて K 全長を 1 区間で処理する**別入口**を提供する。`MAX_TILE`（256 要素）を
+//! 通らないため `super::Microkernel` は実装しない。呼び出し元は `gemm_blis/mod.rs` の `sme_thin_m64_path`
+//! （本番 SME ゲート・`SME_THIN_M64_ENABLED`・適格判定のすべてが真のときだけ到達。前二者の合成が
+//! `thin_m64_gate_enabled`）で、実行スレッド上で `super::SmeKernel::run_thin_m64_block` を経由して呼ばれる。
 //!
 //! ## bit 完全一致契約（REQ-2・FMA 契約統一）
 //!
-//! `sme.rs` と同じ演算列を継承する: C の現在値を ZA へプリロードし、p 昇順に要素ごと 1 回の
-//! `fmopa`（= 単一丸め FMA）を適用して書き戻す。K 全長を 1 回で流しても要素ごとの演算列は
-//! 変わらず、`scalar_fallback`（`f32::mul_add`・p 昇順）と有限値入力で bit 一致する。
-//! NaN は payload 選択規則が実装間で保証されないため、クラス一致のみを主張する。
+//! `sme.rs` と同じ演算列を継承する: C の現在値を ZA へプリロードし、p 昇順に要素ごと 1 回の `fmopa`
+//! （= 単一丸め FMA）を適用して書き戻す。K 全長を 1 回で流しても要素ごとの演算列は変わらず、
+//! `scalar_fallback`（`f32::mul_add`・p 昇順）と有限値入力で bit 一致する。NaN は payload 選択規則が
+//! 実装間で保証されないため、クラス一致のみを主張する。
 //!
 //! ## 安全性
 //!
-//! 新規 `unsafe asm!` は 1 ブロック（`compute_thin_m64`）。入口 `kernel_unchecked` は asm より前に
-//! 全長とストライド（バイト換算を含む）を `checked_*` で検査し、違反は型付きエラーで返す（REQ-8・panic しない）。
+//! `unsafe asm!` は 1 ブロック（`compute_thin_m64`）。入口 `kernel_unchecked` は asm より前に全長と
+//! ストライド（バイト換算を含む）を `checked_*` で検査し、違反は型付きエラーで返す（REQ-8・panic しない）。
 //! 監査記録は `docs/cpu-gemm-sme-unsafe-audit.md` §13。
 
 use std::arch::asm;

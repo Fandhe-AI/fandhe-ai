@@ -646,40 +646,23 @@ impl SmeKernel {
         }
     }
 
-    /// `run`／`run_with_ldc` が `unsafe` 呼び出し直前に共通で行う
-    /// **実行スレッド自身の** SVL 再確認（構造体 doc 参照）。
-    /// `sme_detect::sme_report()` の SVL 読み取り部分はキャッシュせず
-    /// 毎回 `rdsvl`（メモリアクセスを伴わない読み取り専用の 1 命令）を
-    /// 発行するため、呼び出しのたびに再検証しても計測に有意な影響を
-    /// 与えない（`sme_detect` モジュール doc 参照）。
+    /// `run`／`run_with_ldc` が `unsafe` 呼び出し直前に共通で行う**実行スレッド自身の** SVL 再確認
+    /// （構造体 doc 参照）。`sme_detect::sme_report()` の SVL 読み取りはキャッシュせず毎回 `rdsvl`
+    /// （メモリアクセスを伴わない 1 命令）を発行するため、毎回再検証しても計測に有意な影響はない。
     ///
-    /// ## panic ではなく bool を返す（codex-review P1 再指摘
-    /// `PRRT_kwDOTuUCJc6h0ZMD` への対応）
+    /// ## panic ではなく bool を返す
     ///
-    /// 以前は本メソッドが `assert!` で判定していたため、`SmeKernel` を
-    /// 構築したスレッドと実際に `fmopa` を発行するスレッド（Rayon
-    /// worker 等）の SVL が異なる場合、正常な形状の入力でも panic して
-    /// いた。`run_with_ldc` は `Result` を返す入口である一方 `run` は
-    /// トレイトの必須メソッド（`#691` レビュー再指摘により非破壊のため
-    /// 非 `Result`。[`Microkernel::run`] doc 参照）で `Result` 化でき
-    /// ないため、両者で共通に扱えるよう本メソッド自体は `bool` を返す
-    /// 判定のみに留め、呼び出し元（`run`／`run_with_ldc`）が非対応時に
-    /// [`sme::scalar_fallback_kernel`]／[`sme::scalar_fallback_with_ldc`]
-    /// （`compute` と同一の演算列を安全な Rust で再現し、有限値入力で
-    /// bit 完全一致するフォールバック。`sme` モジュール該当関数 doc
-    /// 参照）へ切り替える。`.claude/rules/security.md`／AGENTS.md
-    /// 「本番経路の panic 禁止」への抵触を解消しつつ、実行スレッドでの
-    /// SVL 再確認自体は維持する。
+    /// 構築スレッドと `fmopa` を発行するスレッド（Rayon worker 等）の SVL が異なる場合に panic しないよう、
+    /// 判定のみを `bool` で返す（`run` は非 `Result` の必須メソッドで `Result` 化できない。
+    /// [`Microkernel::run`] doc 参照）。非対応時は呼び出し元が [`sme::scalar_fallback_kernel`]／
+    /// [`sme::scalar_fallback_with_ldc`]（`compute` と同一の演算列を安全な Rust で再現し、
+    /// 有限値入力で bit 完全一致するフォールバック）へ切り替える（AGENTS.md「本番経路の panic 禁止」）。
     ///
-    /// ## 保留中 lazy ZA save の検査（codex-review P0 指摘
-    /// `PRRT_kwDOTuUCJc6h0ZMD` 対応。[`sme::has_pending_lazy_za_save`]
-    /// doc 参照）
+    /// ## 保留中 lazy ZA save の検査（[`sme::has_pending_lazy_za_save`] doc 参照）
     ///
-    /// SVL 一致に加え、実行スレッド自身の `TPIDR2_EL0` が非ゼロ（呼び出し
-    /// 元が ZA を dormant のまま本関数を呼んだ＝AAPCS64 の保留中 lazy
-    /// save が存在する）でないことも確認する。非ゼロの場合は SME 対応・
-    /// SVL 一致であっても `false` を返し、`compute` を一切呼ばせない
-    /// （`smstart`／`mova` による ZA0 上書きが呼び出し元の保留中 save を
+    /// SVL 一致に加え、実行スレッド自身の `TPIDR2_EL0` が非ゼロ（呼び出し元が ZA を dormant のまま
+    /// 呼んだ＝AAPCS64 の保留中 lazy save が存在する）でないことも確認する。非ゼロなら `false` を返し
+    /// `compute` を呼ばせない（`smstart`／`mova` による ZA0 上書きが呼び出し元の保留中 save を
     /// 破壊するのを防ぐ fail-closed 方針）。
     fn current_thread_capable(&self) -> bool {
         if !crate::sme_detect::sme_report().kernel_enabled {
@@ -721,25 +704,14 @@ impl Microkernel for SmeKernel {
     const NR: usize = sme::NR;
 
     fn run(&self, ap: &[f32], bp: &[f32], c_tile: &mut [f32], kc_len: usize) {
-        // [`ScalarKernel::run`] のドキュメント参照（`Result` を `panic!`
-        // へ変換する経路を持たず、非対応時は
-        // [`sme::scalar_fallback_kernel`] へ委譲する。`current_thread_capable`
-        // doc 参照）。
+        // [`ScalarKernel::run`] のドキュメント参照（`Result` を `panic!` へ変換する経路を持たず、
+        // 非対応時は [`sme::scalar_fallback_kernel`] へ委譲する。`current_thread_capable` doc 参照）。
         //
-        // `sme::kernel_unchecked`／`sme::scalar_fallback_kernel` は
-        // codex-review P1 再指摘（`crates/backend-cpu/src/gemm_blis/
-        // microkernel/sme.rs` doc 参照）により `Result<(), TileBoundsError>`
-        // を返すよう変更済みだが、本メソッドは [`Microkernel::run`]
-        // トレイトの必須メソッド（#691 レビューにより非破壊のため非
-        // `Result`。同 doc 参照）で `Result` 化できない。本メソッドの
-        // 呼び出し元（`super::gemm_blis_region`）は常に
-        // `ap.len() == MR*kc_len`・`bp.len() == kc_len*NR`・
-        // `c_tile.len() == MR*NR` を満たす呼び出ししか行わないため
-        // （[`Microkernel::run`] の呼び出し元契約）、`Err` は実際には
-        // 到達しない。`Err` を `panic!`／`unwrap`／`expect` へ変換する
-        // 経路は持たせず（AGENTS.md「本番経路の panic 禁止」）、
-        // 明示的に破棄する（[`ScalarKernel::run`]／[`NeonKernel::run`]
-        // 等の他 ISA トークンも同じ呼び出し元契約に依拠する）。
+        // `sme::kernel_unchecked`／`sme::scalar_fallback_kernel` は `Result<(), TileBoundsError>` を返すが、
+        // 本メソッドは [`Microkernel::run`] の必須メソッド（非 `Result`）で `Result` 化できない。
+        // 呼び出し元（`super::gemm_blis_region`）は常に `ap.len() == MR*kc_len`・
+        // `bp.len() == kc_len*NR`・`c_tile.len() == MR*NR` を満たすため `Err` は実際には到達せず、
+        // `panic!`／`unwrap`／`expect` へ変換せず明示的に破棄する（AGENTS.md「本番経路の panic 禁止」）。
         if self.current_thread_capable() {
             // SAFETY: `current_thread_capable` が **この呼び出しを実行
             // しているスレッド自身**で SME 対応・SVL=64 バイトを確認済み
@@ -940,15 +912,11 @@ impl Isa {
     #[cfg(target_arch = "x86_64")]
     fn detect_uncached() -> Isa {
         let has_avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        // `avx512_stable` cfg が立っていない rustc では `Avx512Kernel` 自体が
-        // コンパイル対象外となり `dispatch_region`（`super` モジュール）は
-        // AVX-512F 実行 CPU 上でも AVX2/scalar へフォールバックする
-        // （`build.rs` のコメント・本モジュール冒頭のドキュメント参照）。
-        // ここで実行 CPU の avx512f 対応を無条件採用すると、この
-        // introspection API（`Isa::detect`）が実際の dispatch 結果と
-        // 食い違う（Bugbot 指摘: PR #337 review 4886262265・comment
-        // 3738511491）。`avx512_stable` 未設定時は has_avx512f を常に
-        // false とし、実際の dispatch 経路と一致させる。
+        // `avx512_stable` が立っていない rustc では `Avx512Kernel` 自体がコンパイル対象外となり、
+        // `dispatch_region`（`super` モジュール）は AVX-512F 実行 CPU 上でも AVX2/scalar へ
+        // フォールバックする（`build.rs`・本モジュール冒頭参照）。avx512f 対応を無条件採用すると
+        // introspection API（`Isa::detect`）が実際の dispatch 結果と食い違うため、
+        // 未設定時は has_avx512f を常に false とする。
         #[cfg(avx512_stable)]
         let has_avx512f = is_x86_feature_detected!("avx512f");
         #[cfg(not(avx512_stable))]
@@ -966,9 +934,8 @@ impl Isa {
 mod tests {
     use super::*;
 
-    /// `run` のみをオーバーライドする「クレート外部実装」を模したトークン
-    /// （#691 再指摘への回帰テスト）。`Microkernel::run_with_ldc` は
-    /// デフォルト実装のみに頼り、MR=2・NR=2 の単純な mul_add 累積を
+    /// `run` のみをオーバーライドする「クレート外部実装」を模したトークン。
+    /// `Microkernel::run_with_ldc` はデフォルト実装のみに頼り、MR=2・NR=2 の単純な mul_add 累積を
     /// 密パッキング（`ldc == NR`）契約でのみ行う。
     #[derive(Clone, Copy)]
     struct LegacyRunOnlyKernel;
@@ -990,9 +957,8 @@ mod tests {
         }
     }
 
-    /// `run` のみを実装するレガシー実装は、密パッキング契約（`ldc == NR`）
-    /// では追加コピーなしで `run_with_ldc` のデフォルト実装から呼び出せる
-    /// （#691 再指摘: 公開 API 非破壊の核心シナリオ）。
+    /// `run` のみを実装するレガシー実装は、密パッキング契約（`ldc == NR`）では
+    /// 追加コピーなしで `run_with_ldc` のデフォルト実装から呼び出せる（公開 API 非破壊の核心シナリオ）。
     #[test]
     fn run_with_ldc_default_impl_delegates_to_run_when_ldc_equals_nr() {
         let k = LegacyRunOnlyKernel;
@@ -1011,12 +977,9 @@ mod tests {
         );
     }
 
-    /// `c_tile.len() == Self::MR * Self::NR`（ちょうど密なタイル長）を
-    /// 検査する「クレート外部実装」を模したトークン（#691 レビュー P1
-    /// 指摘 `PRRT_kwDOTuUCJc6Zr-hh` への回帰テスト専用）。`run` の従来
-    /// 契約はちょうど `MR * NR` の密な `c_tile` であるため、この検査自体
-    /// は契約に忠実な実装として正当であり、`run_with_ldc` のデフォルト
-    /// 実装側が余剰領域を含む `c` を切り詰めずに渡すと panic する。
+    /// `c_tile.len() == Self::MR * Self::NR`（ちょうど密なタイル長）を検査する「クレート外部実装」を
+    /// 模したトークン。`run` の契約はちょうど `MR * NR` の密な `c_tile` のため、この検査は正当であり、
+    /// `run_with_ldc` のデフォルト実装が余剰領域を含む `c` を切り詰めずに渡すと panic する。
     #[derive(Clone, Copy)]
     struct ExactLenAssertingKernel;
 
@@ -1042,12 +1005,10 @@ mod tests {
         }
     }
 
-    /// 密パッキング（`ldc == NR`）でも `check_c_tile_bounds` は
-    /// `c.len() >= MR * NR` しか要求しないため、`c` がタイル長より長い
-    /// 場合に `run_with_ldc` のデフォルト実装が余剰領域を切り詰めずに
-    /// `run` へ渡すと、長さ完全一致を検査する外部実装で panic しうる
-    /// （#691 レビュー P1 指摘 `PRRT_kwDOTuUCJc6Zr-hh`）。検証済みの先頭
-    /// `MR * NR` 要素だけが渡ることを確認する。
+    /// 密パッキング（`ldc == NR`）でも `check_c_tile_bounds` は `c.len() >= MR * NR` しか要求しない。
+    /// `c` がタイル長より長い場合に `run_with_ldc` のデフォルト実装が余剰領域を切り詰めずに
+    /// `run` へ渡すと、長さ完全一致を検査する外部実装で panic しうるため、
+    /// 検証済みの先頭 `MR * NR` 要素だけが渡ることを確認する。
     #[test]
     fn run_with_ldc_default_impl_slices_tile_exactly_for_dense_packing_with_excess_len() {
         let k = ExactLenAssertingKernel;
@@ -1072,10 +1033,9 @@ mod tests {
         );
     }
 
-    /// `run` のみを実装するレガシー実装でも、`ldc != NR`（#557 の直接 C
-    /// 経路が使うストライド）で呼ばれた場合はギャザー/スキャッタの
-    /// フォールバックにより正しい結果を返す（正しさ優先。性能は
-    /// 組み込みカーネルほど出ないがコンパイル不能にはならない）。
+    /// `run` のみを実装するレガシー実装でも、`ldc != NR`（直接 C 経路が使うストライド）で
+    /// 呼ばれた場合はギャザー/スキャッタのフォールバックにより正しい結果を返す
+    /// （正しさ優先。性能は組み込みカーネルほど出ないがコンパイル不能にはならない）。
     #[test]
     fn run_with_ldc_default_impl_gather_scatter_fallback_matches_dense_result() {
         let k = LegacyRunOnlyKernel;
@@ -1108,12 +1068,9 @@ mod tests {
         assert!(!panel_len_matches(11, 3, 4));
     }
 
-    /// [`panel_len_matches`] は `factor_a * factor_b` がオーバーフローする
-    /// 組み合わせを必ず不一致として扱う（#691 レビュー P0 再指摘
-    /// `PRRT_kwDOTuUCJc6ZrXKs` への回帰テスト）。指摘の具体例（NEON の
-    /// `MR=8`・`kc_len = 1 << (usize::BITS - 2)`）に基づき、素朴な `usize`
-    /// 乗算では `8 * 2^62` が `usize::MAX` を超えラップし `0` になって
-    /// 空の `ap`（`actual=0`）と一致してしまうケースを直接検証する。
+    /// [`panel_len_matches`] は `factor_a * factor_b` がオーバーフローする組み合わせを必ず不一致として扱う。
+    /// 例（NEON の `MR=8`・`kc_len = 1 << (usize::BITS - 2)`）: 素朴な `usize` 乗算では `8 * 2^62` が
+    /// ラップして `0` になり、空の `ap`（`actual=0`）と一致してしまうケースを直接検証する。
     #[test]
     fn panel_len_matches_rejects_overflowing_factors() {
         let huge_kc_len = 1usize << (usize::BITS - 2);
@@ -1121,11 +1078,9 @@ mod tests {
         assert!(!panel_len_matches(usize::MAX, huge_kc_len, huge_kc_len));
     }
 
-    /// [`check_panel_lengths`] は ap/bp 長不一致・オーバーフローいずれも
-    /// panic ではなく `Result::Err(TileBoundsError::PanelLengthMismatch)`
-    /// として返す（#691 レビュー P0 再指摘 `PRRT_kwDOTuUCJc6ZrXKs` への
-    /// 対応: NEON `kernel_with_ldc` 等の公開 `*_with_ldc` 入口はこの関数
-    /// 経由で ap/bp 長を検証する）。
+    /// [`check_panel_lengths`] は ap/bp 長不一致・オーバーフローいずれも panic ではなく
+    /// `Result::Err(TileBoundsError::PanelLengthMismatch)` として返す
+    /// （NEON `kernel_with_ldc` 等の公開 `*_with_ldc` 入口はこの関数経由で ap/bp 長を検証する）。
     #[test]
     fn check_panel_lengths_rejects_ap_and_bp_mismatch() {
         assert_eq!(
@@ -1145,14 +1100,9 @@ mod tests {
         assert_eq!(check_panel_lengths(2, 2, 2, 4, 4), Ok(()));
     }
 
-    /// `mr == 0`（[`Microkernel::MR`] の契約違反）を [`check_c_tile_bounds`]
-    /// が意図の分かる型付きエラーで検出することの回帰テスト（PR #691
-    /// レビュー指摘 `PRRT_kwDOTuUCJc6Zq7vw`）。修正前は `mr - 1` の減算
-    /// オーバーフロー由来の panic（debug ビルド）だったが、
-    /// `mr.checked_sub(1)` により意図した
-    /// `TileBoundsError::NonPositiveMrOrOverflow` へ変わったことを確認
-    /// する（さらに #691 P1 再指摘対応で panic ではなく `Result::Err` に
-    /// なった）。
+    /// `mr == 0`（[`Microkernel::MR`] の契約違反）を [`check_c_tile_bounds`] が、`mr - 1` の減算
+    /// オーバーフロー由来の panic ではなく `mr.checked_sub(1)` による
+    /// `TileBoundsError::NonPositiveMrOrOverflow`（`Result::Err`）として検出する。
     #[test]
     fn check_c_tile_bounds_rejects_mr_zero_with_explicit_message() {
         assert_eq!(
@@ -1161,12 +1111,9 @@ mod tests {
         );
     }
 
-    /// `nr == 0`（[`Microkernel::NR`] の契約違反）を [`check_c_tile_bounds`]
-    /// が明示的に拒否することの回帰テスト（PR #691 レビュー P0 再指摘
-    /// `PRRT_kwDOTuUCJc6ZrQZE`／`PRRT_kwDOTuUCJc6ZrQZG`）。修正前は
-    /// `mr=1, nr=0, ldc=0, c_len=0` が `ldc < nr` 判定（`usize` の恒偽）を
-    /// 素通りし `Ok(())` を返していた（境界検査なしで `Self::run` へ到達
-    /// しうる REQ-8 違反）。
+    /// `nr == 0`（[`Microkernel::NR`] の契約違反）を [`check_c_tile_bounds`] が明示的に拒否する。
+    /// `mr=1, nr=0, ldc=0, c_len=0` は `ldc < nr` 判定（`usize` では恒偽）を素通りして
+    /// `Ok(())` になりうるため、境界検査なしで `Self::run` へ到達する REQ-8 違反を防ぐ回帰テスト。
     #[test]
     fn check_c_tile_bounds_rejects_nr_zero_with_explicit_message() {
         assert_eq!(
@@ -1175,10 +1122,8 @@ mod tests {
         );
     }
 
-    /// [`check_c_tile_bounds`] が検出する境界違反は、[`Microkernel::run_with_ldc`]
-    /// の公開入口（外部の `Microkernel` 実装からも到達可能）まで panic せず
-    /// `Result::Err` として伝播することの回帰テスト（#691 レビュー P1
-    /// 再指摘 `PRRT_kwDOTuUCJc6Zq_7u` への対応）。
+    /// [`check_c_tile_bounds`] が検出する境界違反は、[`Microkernel::run_with_ldc`] の公開入口
+    /// （外部の `Microkernel` 実装からも到達可能）まで panic せず `Result::Err` として伝播する。
     #[test]
     fn run_with_ldc_returns_err_instead_of_panicking_on_ldc_too_small() {
         let k = LegacyRunOnlyKernel;
@@ -1191,8 +1136,7 @@ mod tests {
         assert_eq!(err, TileBoundsError::LdcTooSmall { ldc: 1, nr: 2 });
     }
 
-    /// [`check_c_tile_bounds`] の `c` バッファ不足検出が `Result::Err`
-    /// として返ることの回帰テスト（#691 レビュー P1 再指摘への対応）。
+    /// [`check_c_tile_bounds`] の `c` バッファ不足検出が `Result::Err` として返ることの回帰テスト。
     #[test]
     fn check_c_tile_bounds_rejects_c_buffer_too_small() {
         assert_eq!(
@@ -1319,10 +1263,8 @@ mod tests {
         assert_eq!(Avx2Kernel::try_new().is_some(), expected);
     }
 
-    /// [`SmeKernel::try_new`] は [`crate::sme_detect::sme_report`] の
-    /// `kernel_enabled` 判定と一致する（イシュー #1587。`avx2` 版と
-    /// 同型の回帰テスト。SME 対応・非対応いずれの実行環境でも
-    /// 意味のある表明になる）。
+    /// [`SmeKernel::try_new`] は [`crate::sme_detect::sme_report`] の `kernel_enabled` 判定と一致する
+    /// （SME 対応・非対応いずれの実行環境でも意味のある表明になる）。
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn sme_kernel_try_new_matches_feature_detection() {
@@ -1337,13 +1279,10 @@ mod tests {
         assert_eq!(Avx512Kernel::try_new().is_some(), expected);
     }
 
-    /// `avx512_stable` cfg 未設定の rustc では `Avx512Kernel` 自体が
-    /// コンパイル対象外となり `super::dispatch_region` は実行 CPU の
-    /// avx512f 対応に関わらず AVX2/scalar のみを試す。この条件下で
-    /// `Isa::detect` が `Isa::Avx512` を返すと、実際の dispatch と
-    /// introspection API（`Isa::detect`）が食い違う（PR #337 review
-    /// 4886262265・comment 3738511491 の Bugbot 指摘）。本テストは
-    /// その食い違いへの回帰を検知する。
+    /// `avx512_stable` cfg 未設定の rustc では `Avx512Kernel` 自体がコンパイル対象外となり、
+    /// `super::dispatch_region` は実行 CPU の avx512f 対応に関わらず AVX2/scalar のみを試す。
+    /// この条件下で `Isa::detect` が `Isa::Avx512` を返すと、実際の dispatch と
+    /// introspection API（`Isa::detect`）が食い違うため、その回帰を検知する。
     #[cfg(all(target_arch = "x86_64", not(avx512_stable)))]
     #[test]
     fn isa_detect_never_reports_avx512_when_not_stable() {
