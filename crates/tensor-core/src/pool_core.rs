@@ -1,62 +1,30 @@
-//! サイズクラス別・ハンドル型非依存のデバイスメモリプール本体
-//! （イシュー #1021・#1020。設計は `docs/device-memory-pool-design.md`
-//! §3.1〜3.6）。
+//! サイズクラス別・ハンドル型非依存のデバイスメモリプール本体（設計は `docs/device-memory-pool-design.md` §3.1〜3.6）。
 //!
 //! # 位置付け（既存 [`crate::pool`] との関係）
 //!
-//! [`crate::pool::PooledMemory`]（TASK-#201・REQ-14 14-3）は「バイトサイズ
-//! 完全一致バケット」の opt-in デコレータであり、`MemoryOps` 実装をラップ
-//! する形で既に存在する。本モジュールはそれとは**別モジュール**として
-//! 共存し、サイズクラス丸め（jemalloc 型のオクターブ分割。§3.2）・
-//! `capacity != 論理長` の分離・Metal の GPU 完了待ち返却
-//! （`pending_return_bytes`）という新しい契約を持つ。既存 `PooledMemory`・
-//! `PoolZeroFill` の公開 API は本モジュールの追加によって一切変更しない
-//! （非破壊拡張。設計文書 §3.1「既存 `PooledMemory` との関係」）。
+//! [`crate::pool::PooledMemory`] は「バイトサイズ完全一致バケット」の opt-in デコレータ（`MemoryOps` をラップ）。
+//! 本モジュールは**別モジュール**として共存し、サイズクラス丸め（jemalloc 型のオクターブ分割。§3.2）・
+//! `capacity != 論理長` の分離・Metal の GPU 完了待ち返却（`pending_return_bytes`）という別の契約を持つ。
+//! 既存 `PooledMemory`・`PoolZeroFill` の公開 API は変更しない（§3.1）。
 //!
 //! # `tensor-core` に置く理由・置かないもの
 //!
-//! 本モジュールが公開するのは POD 型（[`SizeClassPoolConfig`]・
-//! [`PoolStats`]）とハンドル型非依存の [`SizeClassPool<H>`] のみである。
-//! `H` に一切 trait 境界を課さない（`Send` のみ。§3.5）ため、`tensor-core`
-//! 自身は `H` が具体的に何であるか（`CudaSliceHandle`・
-//! `crate::pool::PooledBufferHandle`（`pool.rs` 内部の非公開型）とは
-//! 異なる新設の生ハンドル型。
-//! `backend-cuda`／`backend-metal` それぞれの `pub(crate)` モジュール）を
-//! 一切知らない。低水準 trait（`DeviceAllocator` 相当）・`BufferHandle`
-//! を実装するアダプタ型はここには置かない（codex-review PR #1056 の
-//! 2 度の P1 是正を経て確定した設計。§3.1 冒頭「レビュー履歴」参照）。
+//! 公開するのは POD 型（[`SizeClassPoolConfig`]・[`PoolStats`]）とハンドル型非依存の [`SizeClassPool<H>`] のみ。
+//! `H` には trait 境界を課さない（`Send` のみ。§3.5）ため、`tensor-core` 自身は `H` の具体型
+//! （`backend-cuda`／`backend-metal` の `pub(crate)` な生ハンドル型）を知らない。
+//! 低水準 trait（`DeviceAllocator` 相当）と `BufferHandle` を実装するアダプタ型はここには置かない（§3.1 冒頭）。
 //!
-//! # 命名の差異（イシュー #1021 実装確定・PR 本文に記録）
+//! # 命名
 //!
-//! 設計文書は新設定型を `PoolConfig` と例示しているが、[`crate::pool::
-//! PoolConfig`]（`PooledMemory` 用。クレート root へ `pub use` 済み）と
-//! 同名になり既存公開 API と衝突するため、本実装は
-//! [`SizeClassPoolConfig`] を採用する（クレート root へは [`PoolStats`]
-//! のみ再エクスポートし、本設定型は `pool_core::SizeClassPoolConfig` の
-//! パス経由でのみ到達可能とする）。#1020（CUDA 実装）はこの命名へ揃える。
+//! 設計文書は設定型を `PoolConfig` と例示するが、[`crate::pool::PoolConfig`]（`PooledMemory` 用。クレート root へ
+//! `pub use` 済み）と衝突するため [`SizeClassPoolConfig`] を採用する。クレート root へは [`PoolStats`] のみ
+//! 再エクスポートし、設定型は `pool_core::SizeClassPoolConfig` のパス経由でのみ到達できる。
 //!
-//! # #1020／#1021 統合時の経緯（PR #1063 マージコンフリクト解消）
+//! # CUDA／Metal の共通 API
 //!
-//! #1020（CUDA・PR #1061）と #1021（Metal・本 PR）は共通祖先
-//! （#1056・設計文書のみのコミット）から本モジュールを独立に実装した
-//! ため、main への統合時に本ファイルが add/add コンフリクトになった。
-//! CUDA 側の独自実装（`PoolConfig`〈フィールド名 `small_band_max` 等〉・
-//! `size_class_for` が `Result<Option<u64>, _>` を返す・`put` が
-//! `Vec<H>` を返す・`record_allocation(class_bytes, requested_bytes)` が
-//! take 成功・新規確保の両経路を担う・`record_loan_end()` が引数無し）
-//! ではなく、**本ファイル（Metal 側）の API を単一の正とした**（理由:
-//! 巨大帯クラス別上限〈`evict_over_huge_class_limit`〉・オクターブ境界
-//! `(1.75p, 2p]` の切り上げ・再利用貸出時の `capacity_waste_bytes` 計上
-//! 〈`record_reuse`〉という 3 件の codex-review／Cursor Bugbot 是正
-//! （PR #1063）が本ファイル側にのみ存在し、CUDA 側の独自実装には同等の
-//! 修正が反映されていなかったため）。`crates/backend-cuda/src/pool.rs`
-//! は本ファイルの API（`SizeClassPoolConfig`・`take`／`record_reuse`／
-//! `record_allocation`（引数順は `(logical_bytes, class_bytes)`）／
-//! `put` が返す `Vec<(u64, H)>`／`record_loan_end(logical_bytes,
-//! class_bytes)`）へ合わせて書き換えた（CUDA の統計・テスト意図
-//! 〈`alloc_count`／`reuse_count`／`capacity_waste_bytes` の増減契約〉は
-//! 本ファイルの契約と等価であることを確認済み。差分は主に命名・引数
-//! 形状のみ）。
+//! `crates/backend-cuda/src/pool.rs` と Metal 側は本ファイルの API を単一の正として使う:
+//! `SizeClassPoolConfig`・`take`／`record_reuse`／`record_allocation`（引数順は `(logical_bytes, class_bytes)`）・
+//! `put` が返す `Vec<(u64, H)>`・`record_loan_end(logical_bytes, class_bytes)`。
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,10 +34,8 @@ use crate::device::BackendError;
 /// [`SizeClassPool`] のサイズクラス境界・総量上限の設定値（POD。
 /// 設計文書 §3.2 の帯・丸め粒度に対応するフィールドを持つ）。
 ///
-/// `Default` は設計文書が確定した既定値（`max_pool_bytes` 128 MiB・
-/// 小帯上限 1 MiB・大帯粒度 2 MiB・巨大帯下限 64 MiB）を返す。閾値の
-/// 見直しは #1010 の内訳実測後にユーザー承認を経て行う（設計文書 §3.2
-/// 末尾）。
+/// `Default` は設計文書が確定した既定値（`max_pool_bytes` 128 MiB・小帯上限 1 MiB・大帯粒度 2 MiB・
+/// 巨大帯下限 64 MiB）を返す。閾値は実測に基づき見直す（設計文書 §3.2 末尾）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeClassPoolConfig {
     /// アイドル保持（`cached_bytes + pending_return_bytes`）の総量上限。
@@ -88,13 +54,10 @@ pub struct SizeClassPoolConfig {
     /// エントリ／クラス」を確定済み。将来の見直しに備え設定値として
     /// 持たせる）。
     ///
-    /// `SizeClassPool::put` が記帳直後に本フィールドを参照し、
-    /// `class_bytes >= huge_min_bytes`（巨大帯）のエントリ数がこの上限を
-    /// 超える間は最も古い同一クラスのエントリから追い出す
-    /// （codex-review P1 是正。旧稿は総量上限＋グローバル LRU〈§3.4〉
-    /// のみに委ねクラス単位の強制をしていなかったため、既定
-    /// `max_pool_bytes` 128 MiB を上回るまで同一巨大クラスを複数保持
-    /// できてしまっていた）。
+    /// `SizeClassPool::put` が記帳直後に本フィールドを参照し、`class_bytes >= huge_min_bytes`（巨大帯）の
+    /// エントリ数がこの上限を超える間は最も古い同一クラスのエントリから追い出す
+    /// （総量上限＋グローバル LRU〈§3.4〉だけでは、既定 `max_pool_bytes` 128 MiB を上回るまで同一巨大クラスを
+    /// 複数保持してしまうため、クラス単位でも強制する）。
     pub huge_entries_per_class: usize,
 }
 
@@ -196,15 +159,10 @@ pub fn size_class_for(bytes: u64, cfg: &SizeClassPoolConfig) -> Result<u64, Back
             return Ok(class);
         }
     }
-    // `mult == 7`（`base * 1.75`）でも `class >= bytes` を満たさない場合
-    // （`bytes` が `(base * 1.75, base * 2)` の範囲。Cursor Bugbot 指摘。
-    // 旧稿はここを「到達不能」と誤って前提していたが、`octave` の不変
-    // 条件 `bytes < 2^(octave+1) == base * 2` はこの区間を排除しない
-    // ため実際に到達しうる）は、次オクターブの base（`base * 2` ==
-    // `2^(octave+1)`）へ切り上げる。設計文書 §3.2 が「巨大帯下限
-    // 未満はオクターブ内 4 段丸め、それ以上は次段階の丸め」を要求して
-    // おり、`2p` ちょうどまでの切り上げが小帯の契約（内部断片化の理論
-    // 上限 25%）と整合する。
+    // `mult == 7`（`base * 1.75`）でも `class >= bytes` を満たさない場合（`bytes` が `(base * 1.75, base * 2)`）は
+    // 実際に到達しうる（`octave` の不変条件 `bytes < base * 2` はこの区間を排除しない）。次オクターブの base
+    // （`base * 2`）へ切り上げる。設計文書 §3.2 の「巨大帯下限未満はオクターブ内 4 段丸め、それ以上は次段階の丸め」を満たし、
+    // 小帯の契約（内部断片化の理論上限 25%）とも整合する。
     base.checked_mul(2).ok_or_else(|| overflow_err(bytes))
 }
 
@@ -259,11 +217,8 @@ impl<H> Default for PoolCore<H> {
 pub struct SizeClassPool<H> {
     config: SizeClassPoolConfig,
     core: Mutex<PoolCore<H>>,
-    /// Metal 専用の返却待ちバイト数（lock-free。§3.1「統計専用メソッドの
-    /// 検証」・§3.5「ロック順序規則」）。CUDA・CPU では常に `0` のまま
-    /// （`record_pending_return`/[`Self::put_merged`]（旧 `record_
-    /// pending_merge`。codex P2 最終指摘対応で `put_merged` へ統合・
-    /// 本体は削除済み）を呼ばないため）。
+    /// Metal 専用の返却待ちバイト数（lock-free。§3.1「統計専用メソッドの検証」・§3.5「ロック順序規則」）。
+    /// CUDA・CPU では `record_pending_return`／[`Self::put_merged`] を呼ばないため常に `0` のまま。
     pending_return_bytes: AtomicU64,
 }
 
@@ -306,15 +261,10 @@ where
     /// （呼び出し元が新規確保 FFI を呼び `record_allocation` で統計を
     /// 更新する契約。設計文書 §3.1）。
     ///
-    /// **`reuse_count`／`capacity_waste_bytes` の更新はここでは行わない**
-    /// （codex-review・Cursor Bugbot 指摘対応。旧稿は本メソッドが
-    /// `reuse_count` のみを直接加算し、`capacity_waste_bytes`
-    /// への加算〈設計文書 §3.1 契約表「`take` 成功で
-    /// `+(class_bytes − bytes)`」〉が漏れていたため、再利用貸出後に
-    /// `record_loan_end` が減算しても対応する加算が存在せず
-    /// `saturating_sub` で過小表示・`debug_assert!` 失敗を招いていた）。
-    /// 呼び出し元が `Some` を受け取った直後に必ず [`Self::record_reuse`]
-    /// を呼び、両フィールドをまとめて更新する契約とする。
+    /// **`reuse_count`／`capacity_waste_bytes` の更新はここでは行わない**。呼び出し元が `Some` を受け取った直後に
+    /// [`Self::record_reuse`] を呼び、両フィールドをまとめて更新する契約とする
+    /// （`+(class_bytes − bytes)` の加算がないと、`record_loan_end` の減算が過小表示・`debug_assert!` 失敗を招く。
+    /// 設計文書 §3.1 契約表）。
     pub fn take(&self, class_bytes: u64) -> Option<H> {
         let mut core = self.lock();
         let idx = core.free.iter().position(|(c, _)| *c == class_bytes)?;
@@ -338,21 +288,13 @@ where
         );
     }
 
-    /// フリーリストからの再利用貸出が成功したことを記録する統計専用
-    /// メソッド（ハンドルを一切受け取らない。`take` が `Some` を返した
-    /// 直後に具体アロケータが呼ぶ。§3.1 契約表・§8.2「具体メソッドの
-    /// 引数形状の微調整」の範囲での新設）。
+    /// フリーリストからの再利用貸出が成功したことを記録する統計専用メソッド（ハンドルを受け取らない。
+    /// `take` が `Some` を返した直後に具体アロケータが呼ぶ。§3.1 契約表）。
     ///
-    /// `reuse_count` の `+1`（旧稿は `take` 自身が加算していた）と
-    /// `capacity_waste_bytes` の `+(class_bytes − logical_bytes)`
-    /// （codex-review P2・Cursor Bugbot 指摘対応。新規確保
-    /// （`record_allocation`）と同様、再利用貸出でも `capacity_bytes −
-    /// 論理バイト数` の内部断片化ストックを計上しなければ、対応する
-    /// `record_loan_end` の減算と対にならない）を単一のロック区間で
-    /// まとめて行う。`logical_bytes` はこの貸出が終わる際に呼ばれる
-    /// `record_loan_end` へ渡す値と同一でなければならない
-    /// （RAII ラッパーが自身のフィールドに保持し続けることで担保する。
-    /// `record_allocation` と同じ契約）。
+    /// `reuse_count` の `+1` と `capacity_waste_bytes` の `+(class_bytes − logical_bytes)` を単一のロック区間で行う
+    /// （新規確保と同様に内部断片化ストックを計上しないと、対応する `record_loan_end` の減算と対にならない）。
+    /// `logical_bytes` は `record_loan_end` へ渡す値と同一でなければならない
+    /// （RAII ラッパーが自身のフィールドに保持して担保する。`record_allocation` と同じ契約）。
     pub fn record_reuse(&self, logical_bytes: u64, class_bytes: u64) {
         let mut core = self.lock();
         core.reuse_count += 1;
@@ -365,36 +307,18 @@ where
         );
     }
 
-    /// 貸出中のハンドルをフリーリストへ返却する（RAII ラッパーの
-    /// `Drop` から、または `release_cached()` の個別解放失敗時の再挿入
-    /// から呼ばれる。§3.1「不変条件」）。フリーリストへの記帳
-    /// （`cached_bytes += class_bytes`）のみを行い、内部断片化の増減は
-    /// 関知しない（`record_loan_end` が別途担う。§3.1）。
+    /// 貸出中のハンドルをフリーリストへ返却する（RAII ラッパーの `Drop`、または `release_cached()` の
+    /// 個別解放失敗時の再挿入から呼ばれる。§3.1「不変条件」）。フリーリストへの記帳
+    /// （`cached_bytes += class_bytes`）のみを行い、内部断片化の増減は `record_loan_end` が担う。
     ///
-    /// **総量上限・グローバル LRU（設計文書 §3.4。OWASP A04 資源枯渇
-    /// 対策）**: 記帳後、`cached_bytes + pending_return_bytes`
-    /// （`max_pool_bytes`／LRU 判定の対象。§3.4「`max_pool_bytes`／LRU
-    /// 判定の対象」）が `config().max_pool_bytes` を超える間、挿入順が
-    /// 最も古いエントリ（`free` の先頭。`Vec` の push は末尾へ追加する
-    /// ため先頭が最古）から追い出す。呼び出し元はこの戻り値
-    /// （追い出されたエントリ）を `Mutex` 解放後に drop する契約とする
-    /// （ロック保持中に `H` の drop〈FFI 解放を伴いうる〉を行わない。
-    /// §3.5「プール本体は `Mutex<PoolCore>`」の「ロックを保持したまま
-    /// FFI 呼び出しを行わない」方針と同じ理由）。`max_pool_bytes == 0`
-    /// はプール無効（全パススルー）契約のため、この場合は挿入した
-    /// エントリ自身を含め全件が追い出される。
-    ///
-    /// **巨大帯クラス別保持上限（`SizeClassPoolConfig::
-    /// huge_entries_per_class`。設計文書 §3.2「巨大 | 64 MiB 以上 |
-    /// 完全一致のみ・保持上限 1 エントリ／クラス」・codex-review P1
-    /// 指摘対応）**: `class_bytes >= huge_min_bytes`（巨大帯）の場合、
-    /// 記帳直後にフリーリスト中の同一 `class_bytes` のエントリ数を数え、
-    /// `huge_entries_per_class` を超える間は最も古い同一クラスの
-    /// エントリから追い出す（今回挿入した分は必ず最新のため対象外。
-    /// 巨大帯は完全一致クラスのため「同一クラス」は「同一物理サイズ」
-    /// と同義）。追い出したエントリは上記のグローバル LRU 追い出しと
-    /// 同じ戻り値へ合流させ、呼び出し元が `Mutex` 解放後に drop する
-    /// 契約を共有する。
+    /// - 総量上限・グローバル LRU（§3.4。OWASP A04 資源枯渇対策）: 記帳後、`cached_bytes + pending_return_bytes`
+    ///   が `config().max_pool_bytes` を超える間、挿入順が最も古いエントリ（`free` の先頭）から追い出す。
+    ///   `max_pool_bytes == 0` はプール無効（全パススルー）のため、挿入したエントリ自身を含め全件が追い出される。
+    /// - 巨大帯クラス別保持上限（`huge_entries_per_class`。§3.2）: `class_bytes >= huge_min_bytes` の場合、
+    ///   記帳直後に同一 `class_bytes` のエントリ数を数え、上限を超える間は最も古い同一クラスから追い出す
+    ///   （今回挿入した分は対象外）。
+    /// - 戻り値: 追い出されたエントリ。呼び出し元は `Mutex` 解放後に drop する
+    ///   （ロック保持中に FFI 解放を伴いうる `H` の drop を行わない。§3.5）。
     #[must_use = "追い出されたエントリは呼び出し元が Mutex 解放後に drop すること"]
     pub fn put(&self, class_bytes: u64, handle: H) -> Vec<(u64, H)> {
         let mut core = self.lock();
@@ -415,72 +339,20 @@ where
         evicted
     }
 
-    /// **Metal 専用: `pending_pool_returns` からの合流専用 `put`**
-    /// （Cursor Bugbot High・codex P2 指摘対応。設計文書 §3.3「Metal」・
-    /// §3.4「`max_pool_bytes`／LRU 判定の対象」）。
+    /// **Metal 専用: `pending_pool_returns` からの合流専用 `put`**（設計文書 §3.3「Metal」・§3.4）。
     ///
-    /// `record_pending_return(class_bytes)` 済み（= [`Self::
-    /// record_pending_return`] を呼んで `pending_pool_returns` へ push
-    /// 済み）のエントリを合流させる場合に**限り**使う。通常の [`Self::
-    /// put`]（新規貸出の即時返却経路。`pending_return_bytes` への計上を
-    /// 経ていない）には使わない。
+    /// [`Self::record_pending_return`] 済みのエントリを合流させる場合に**限り**使う。通常の [`Self::put`]
+    /// （新規貸出の即時返却経路。`pending_return_bytes` への計上を経ていない）には使わない。
     ///
-    /// # 契約（誤用は `pending_return_bytes` を飽和させる。codex P2
-    /// 再指摘対応）
-    /// 呼び出し元が対応する `record_pending_return` を呼んでいない
-    /// エントリにこのメソッドを使うのは契約違反である。前ラウンドは
-    /// この減算を単純な `AtomicU64::fetch_sub` で行っていたが、対の
-    /// 加算がない場合に `u64` 下限をラップアラウンドし
-    /// `pending_return_bytes` が `u64::MAX` 付近へ恒久的にずれる欠陥が
-    /// あった（codex P2 再指摘）。ラップアラウンドした値は
-    /// `max_pool_bytes`／LRU 判定（`cached_bytes + pending_return_bytes`）
-    /// を常時「上限超過」と誤判定させ、以後のあらゆる `put`／
-    /// `put_merged` が挿入直後に全件を LRU 追い出しし**プールを事実上
-    /// 無効化する**致命的な退行になるため、doc comment・テストで
-    /// 誤用を明記するだけでは不十分と判断し、`fetch_update`
-    /// （`Ordering::Relaxed` の load／`Ordering::Relaxed` の CAS 成功時
-    /// ordering）による**飽和減算**（現在値が `class_bytes` 以上なら
-    /// 減算、未満なら `0` へ飽和）へ変更した。飽和が発生すること自体が
-    /// 契約違反（`record_pending_return` 非経由の誤用）の兆候であり、
-    /// 呼び出し元はこれを想定して正しく対にする責務を負う。一方で
-    /// ハンドルの挿入自体（[`Self::put_locked`]）は飽和の有無に関わらず
-    /// 必ず継続する（統計フィールドの防御であって `put` の成否を
-    /// 左右させない設計判断。誤ってハンドルを `Err` で握り潰し
-    /// リークさせない）。逆に `pending_pool_returns` 経由のエントリを
-    /// 誤って [`Self::put`]（本メソッドではなく通常版）へ渡すと、
-    /// `put_merged` が内包する減算が一切呼ばれず `pending_return_bytes`
-    /// が恒久的に高い値のまま残る（Cursor Bugbot High 指摘の退行は
-    /// こちらの誤用パターン）。
-    ///
-    /// # ロック内原子化（`put` を先に呼んでから旧 `record_pending_merge`
-    /// を呼ぶ旧稿の何が問題だったか）
-    /// 旧稿は `record_pending_merge`（`pending_return_bytes` の減算を
-    /// 単独で行う公開メソッド。codex P2 最終指摘で本番呼び出し元が
-    /// `put_merged` への統合によりゼロになったため削除済み）を持ち、
-    /// `put`（フリーリスト挿入・`cached_bytes` 加算・総量上限
-    /// 判定）を呼んだ**後**にこれを呼んでいた。この順序だと、`put` 内の総量上限
-    /// 判定（`cached_bytes + pending_return_bytes`。[`Self::
-    /// evict_over_capacity`]）が走る時点では、当該エントリの分が
-    /// `cached_bytes`（挿入済み）と `pending_return_bytes`（未減算）の
-    /// **両方**に二重計上されていた（codex P2 指摘）。上限ぎりぎりの
-    /// 状態で合流すると、この二重計上分だけ見かけ上の使用量が水増しされ、
-    /// 挿入したばかりの自分自身が即座に LRU 追い出しされる不具合が
-    /// 生じていた。
-    ///
-    /// 本メソッドは `core` の `Mutex` を取得した**同一ロック区間内**で
-    /// 「`pending_return_bytes` の飽和減算」→「[`Self::put_locked`]
-    /// （挿入・総量上限判定）」の順に実行する。総量上限判定は減算後の
-    /// `pending_return_bytes` を参照するため二重計上が起こらない。
-    /// 減算自体は `AtomicU64::fetch_update`（`pending_return_bytes` は
-    /// `Mutex<PoolCore<H>>` の外側にある独立した atomic フィールド）で
-    /// あり `core` の `Mutex` を必要としないが、本メソッドの呼び出し
-    /// 区間全体を通して `core` のロックを保持し続けることで、
-    /// 同じロックを取得する他スレッドの [`Self::put`]／[`Self::take`]
-    /// （いずれも総量上限判定や `cached_bytes` 更新のために `core`
-    /// ロックを要する）からは、このエントリが「`pending` 計上中」から
-    /// 「`cached` 計上中」へ遷移する過程が不可分な単一の操作として
-    /// 観測される（中間状態〈どちらにも計上されない窓・二重計上〉が
-    /// 外部から見えない）。
+    /// - 契約: `record_pending_return` 未呼び出しのエントリに使うのは違反。`pending_return_bytes` の減算は
+    ///   `fetch_update` の**飽和減算**（`class_bytes` 以上なら減算、未満なら `0`）で、桁折り返しして `u64::MAX` 付近へ
+    ///   ずれ、以後の `max_pool_bytes`／LRU 判定が常時「上限超過」になってプールが無効化されるのを防ぐ。
+    ///   飽和は違反の兆候だが、ハンドルの挿入（[`Self::put_locked`]）は必ず継続する（握り潰してリークさせない）。
+    /// - 逆に `pending_pool_returns` 経由のエントリを通常の [`Self::put`] へ渡すと、減算が呼ばれず
+    ///   `pending_return_bytes` が恒久的に高い値のまま残る。
+    /// - ロック内原子化: `core` の `Mutex` の**同一ロック区間内**で「飽和減算」→「[`Self::put_locked`]」の順に実行する。
+    ///   挿入後に減算すると上限判定の時点で当該エントリが `cached_bytes` と `pending_return_bytes` に二重計上され、
+    ///   上限ぎりぎりで挿入直後の自分自身が LRU 追い出しされる。同一ロックなら他スレッドから遷移が不可分に見える。
     #[must_use = "追い出されたエントリは呼び出し元が Mutex 解放後に drop すること"]
     pub fn put_merged(&self, class_bytes: u64, handle: H) -> Vec<(u64, H)> {
         let mut core = self.lock();
@@ -619,8 +491,7 @@ where
     }
 }
 
-// コンパイル時アサーション: `SizeClassPool<H>: Send + Sync where H: Send`
-// を固定する（設計文書 §3.5・codex-review PR #1056 の合意事項）。
+// コンパイル時アサーション: `SizeClassPool<H>: Send + Sync where H: Send` を固定する（設計文書 §3.5）。
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     fn check<H: Send>() {
@@ -698,10 +569,8 @@ mod tests {
 
     #[test]
     fn size_class_octave_1_75x_boundary_rounds_within_octave() {
-        // Cursor Bugbot 指摘の境界（`1.75p` ちょうど）: オクターブ内
-        // 4 段丸めの最終段（`base * 1.75`）自身に一致する場合はその
-        // クラスへ丸める（次オクターブへの繰り上げは発生しない）。
-        // オクターブ 10（`base = 1024`）で検証する。
+        // 境界（`1.75p` ちょうど）: オクターブ内 4 段丸めの最終段（`base * 1.75`）に一致する場合は
+        // そのクラスへ丸め、次オクターブへは繰り上げない。オクターブ 10（`base = 1024`）で検証する。
         let c = cfg();
         let base = 1024u64;
         assert_eq!(size_class_for(base + base * 3 / 4, &c).unwrap(), 1792);
@@ -709,11 +578,8 @@ mod tests {
 
     #[test]
     fn size_class_between_1_75x_and_2x_rounds_up_to_next_octave() {
-        // Cursor Bugbot High 指摘の回帰テスト: `(1.75p, 2p)` の範囲は
-        // 旧稿では `size_class_for` が「到達不能」と誤って前提していた
-        // 分岐に入り `AllocationSizeOverflow` 相当のエラーになっていた。
-        // 設計文書 §3.2 は `2p` までの切り上げを要求するため、次
-        // オクターブの base（`2p`）へ切り上げる。
+        // `(1.75p, 2p)` の範囲は、設計文書 §3.2 の要求どおり次オクターブの base（`2p`）へ切り上げる
+        // （エラーにしない）。
         let c = cfg();
         assert_eq!(
             size_class_for(1793, &c).unwrap(),
@@ -778,12 +644,9 @@ mod tests {
 
     #[test]
     fn record_reuse_waste_is_reversed_by_record_loan_end() {
-        // codex P2・Cursor Bugbot 指摘対応の回帰テスト: 再利用貸出
-        // （`take` 成功 → `record_reuse`）でも新規確保
-        // （`record_allocation`）と同様に `capacity_waste_bytes` が
-        // 加算され、対応する `record_loan_end` で過不足なく相殺される
-        // ことを検証する（設計文書 §3.1 契約表「`take` 成功で
-        // `+(class_bytes − bytes)`」）。
+        // 再利用貸出（`take` 成功 → `record_reuse`）でも新規確保（`record_allocation`）と同様に
+        // `capacity_waste_bytes` が加算され、対応する `record_loan_end` で過不足なく相殺される
+        // （設計文書 §3.1 契約表「`take` 成功で `+(class_bytes − bytes)`」）。
         let pool: SizeClassPool<u32> = SizeClassPool::new(cfg());
         let _ = pool.put(256, 1);
         let handle = pool.take(256).expect("reuse hit");
@@ -852,14 +715,10 @@ mod tests {
 
     #[test]
     fn pending_return_and_merge_round_trip_to_zero() {
-        // 旧稿は `record_pending_return`／`record_pending_merge`
-        // （減算専用の独立公開メソッド）を直接呼ぶ往復で検証していたが、
-        // `record_pending_merge` は本番呼び出し元が `put_merged` への
-        // 統合によりゼロになったため削除済み（codex P2 最終指摘対応。
-        // 誤用経路そのものの排除が最も fail-closed という判断。
-        // `docs/device-memory-pool-design.md` §8.2 参照）。本テストは
-        // `put_merged`（合流専用。ロック内で減算・挿入を行う）経由で
-        // 同じ往復を検証する。
+        // `put_merged`（合流専用。ロック内で減算・挿入を行う）経由で、
+        // pending の記帳と合流が往復してゼロに戻ることを検証する
+        // （減算専用の独立公開メソッドは誤用経路を排除するため置かない。
+        // `docs/device-memory-pool-design.md` §8.2 参照）。
         let pool: SizeClassPool<u32> = SizeClassPool::new(cfg());
         pool.record_pending_return(256);
         assert_eq!(pool.stats().pending_return_bytes, 256);
@@ -957,7 +816,7 @@ mod tests {
         assert_send_sync::<SizeClassPool<u32>>();
     }
 
-    // --- 巨大帯クラス別保持上限（codex-review P1 是正の回帰テスト） ---
+    // --- 巨大帯クラス別保持上限 ---
 
     #[test]
     fn put_evicts_oldest_same_huge_class_entry_over_per_class_limit() {
@@ -1010,7 +869,7 @@ mod tests {
     #[test]
     fn put_huge_class_limit_does_not_apply_below_huge_min_bytes() {
         // 巨大帯クラス別上限は `class_bytes >= huge_min_bytes` の場合の
-        // み適用する。小帯・大帯は従来どおり総量上限＋グローバル LRU の
+        // み適用する。小帯・大帯は総量上限＋グローバル LRU の
         // みで制御される（設計文書 §3.2）。
         let cfg = SizeClassPoolConfig {
             max_pool_bytes: u64::MAX,
@@ -1051,15 +910,13 @@ mod tests {
         );
     }
 
-    // --- put_merged（Cursor Bugbot High・codex P2 是正の回帰テスト） ---
+    // --- put_merged ---
 
     #[test]
     fn put_merged_subtracts_pending_before_capacity_check_without_self_eviction() {
-        // codex P2 の再現条件: 上限ぎりぎり（上限 300B・pending 256B・
-        // cached 0）で 256B のエントリを合流させる。旧稿（put → 減算の
-        // 順）だと合流直後の判定時点で cached_bytes(256) +
-        // pending_return_bytes(256、未減算) == 512 > 300 となり、
-        // 挿入したばかりの自分自身が即座に LRU 追い出しされていた。
+        // 上限ぎりぎり（上限 300B・pending 256B・cached 0）で 256B のエントリを合流させる。
+        // put → 減算の順だと cached_bytes(256) + pending_return_bytes(256、未減算) == 512 > 300 となり、
+        // 挿入直後の自分自身が LRU で追い出されてしまう。
         let cfg = SizeClassPoolConfig {
             max_pool_bytes: 300,
             ..SizeClassPoolConfig::default()
@@ -1082,15 +939,9 @@ mod tests {
 
     #[test]
     fn put_merged_saturates_pending_to_zero_when_used_without_matching_pending_return() {
-        // 契約違反（`record_pending_return` を経ていないエントリへの
-        // 誤用）の回帰テスト（codex P2 再指摘対応）: 前ラウンドは
-        // `AtomicU64::fetch_sub` によるラップアラウンドで
-        // `pending_return_bytes` が `u64::MAX` 付近へ恒久的にずれ、
-        // 以後のあらゆる容量判定が常時「上限超過」になりプールを
-        // 事実上無効化する致命的な退行があった。`fetch_update` による
-        // 飽和減算（現在値未満なら `0` へ飽和）へ変更したことで、
-        // 誤用時も `pending_return_bytes` は単に `0` のまま
-        // （変化なし）に留まり、ラップアラウンドは発生しない。
+        // 契約違反（`record_pending_return` を経ていないエントリへの誤用）の回帰テスト:
+        // `pending_return_bytes` は飽和減算で `0` のまま変化せず、桁折り返しで
+        // `u64::MAX` 付近へずれて以後の容量判定が常時「上限超過」になることはない。
         let pool: SizeClassPool<u32> = SizeClassPool::new(cfg());
         let evicted = pool.put_merged(256, 1);
         assert!(
@@ -1111,11 +962,8 @@ mod tests {
 
     #[test]
     fn put_merged_saturation_does_not_corrupt_subsequent_capacity_checks() {
-        // codex P2 再指摘が懸念した「以後の容量判定が壊れる」ことが
-        // 起きないことを、誤用直後に正常系の put_merged を続けて呼ぶ形で
-        // 確認する。飽和後も pending_return_bytes は 0 のままであり、
-        // 続く正当な合流（record_pending_return 済み）の容量判定にも
-        // 悪影響を与えない。
+        // 誤用直後に正常系の put_merged を続けても、以後の容量判定が壊れないことを確認する
+        // （飽和後も pending_return_bytes は 0 のまま）。
         let cfg = SizeClassPoolConfig {
             max_pool_bytes: 300,
             ..SizeClassPoolConfig::default()
@@ -1128,9 +976,7 @@ mod tests {
         assert_eq!(pool.stats().pending_return_bytes, 0);
         assert_eq!(pool.stats().cached_bytes, 100);
 
-        // 正しい使い方（record_pending_return 済み）を続けても、直前の
-        // 誤用でラップアラウンドしていれば即座に破綻していたはずの容量
-        // 判定が正常に機能する。
+        // 正しい使い方（record_pending_return 済み）を続けても容量判定が正常に機能する。
         pool.record_pending_return(150);
         let evicted = pool.put_merged(150, 2);
         assert!(

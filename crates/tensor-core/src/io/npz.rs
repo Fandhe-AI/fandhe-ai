@@ -844,9 +844,8 @@ pub fn write_npz_bytes(map: &HashMap<String, Tensor<f32>>) -> Result<Vec<u8>, Np
     // 「zip64 EOCD を参照せよ」というプレースホルダのため、
     // `resolve_eocd_counts`（読み込み側）は `entries_total == u16::MAX`
     // を見た時点で存在しない zip64 EOCD locator を要求し失敗する
-    // （PR #2318 レビュー指摘・P1。往復契約〈write → read〉が壊れるため
-    // `u16::MAX` 件"以上"を一律で拒否する。安全な上限は `u16::MAX - 1`
-    // 件）。
+    // （往復契約〈write → read〉が壊れるため `u16::MAX` 件"以上"を一律で拒否する。
+    // 安全な上限は `u16::MAX - 1` 件）。
     if map.len() >= u16::MAX as usize {
         return Err(NpyError::TooManyEntries);
     }
@@ -856,19 +855,13 @@ pub fn write_npz_bytes(map: &HashMap<String, Tensor<f32>>) -> Result<Vec<u8>, Np
         validate_entry_name(key)?;
     }
 
-    // 事前検証パス（PR #2318 レビュー指摘・P2〈npz.rs:848〉の是正）:
-    // `write_npy_bytes` で実際に各メンバの `f32` データをシリアライズ
-    // する前に、shape だけから求まる予測 npy 長（`npy_encoded_len`。
-    // 実データを一切確保しない純粋関数）を使って、読み込み側
-    // （`read_npz_bytes`）が課す伸長後サイズ上限（メンバ単体・累積）を
-    // 同じ定数で事前検証する。これにより「書き出しは成功するが
-    // `load_npz` は `DecompressedSizeExceeded` で失敗する」往復不能な
-    // 出力を防ぐ。小さいテンソルを複数渡して合計が上限を超える
-    // ケース（レビュー指摘の再現）も、個々のメンバは単体上限を満たす
-    // ため、ここで累積側の検査ではじめて拒否される。検査本体
-    // （`plan_npz_member_sizes`）は shape のみを受け取る純粋関数のため、
-    // 境界値を 1 GiB 相当の `Tensor` を実際に確保せずに単体テストできる
-    // （`tests::` 参照）。
+    // 事前検証パス: `write_npy_bytes` で各メンバの `f32` データをシリアライズする前に、shape だけから求まる
+    // 予測 npy 長（`npy_encoded_len`。実データを確保しない純粋関数）で、読み込み側（`read_npz_bytes`）が課す
+    // 伸長後サイズ上限（メンバ単体・累積）を同じ定数で事前検証する。これにより「書き出しは成功するが
+    // `load_npz` は `DecompressedSizeExceeded` で失敗する」往復不能な出力を防ぐ。小さいテンソルを複数渡して
+    // 合計が上限を超えるケースも、個々のメンバは単体上限を満たすため、累積側の検査ではじめて拒否される。
+    // 検査本体（`plan_npz_member_sizes`）は shape のみを受け取る純粋関数のため、境界値を 1 GiB 相当の
+    // `Tensor` を確保せずに単体テストできる（`tests::` 参照）。
     let entry_names: Vec<String> = keys.iter().map(|k| format!("{k}.npy")).collect();
     let predicted_lens = plan_npz_member_sizes(
         entry_names
@@ -903,8 +896,7 @@ pub fn write_npz_bytes(map: &HashMap<String, Tensor<f32>>) -> Result<Vec<u8>, Np
         // ファイル名が UTF-8 であることを明示する。`validate_entry_name`
         // は非 ASCII キーを許容するため、これを立てないと Python
         // zipfile／`np.load` はファイル名を CP437 としてデコードし、
-        // 非 ASCII メンバ名が往復しない（PR #2318 レビュー指摘。
-        // Bugbot・Medium。APPNOTE.TXT 4.4.4）。
+        // 非 ASCII メンバ名が往復しない（APPNOTE.TXT 4.4.4）。
         let flags: u16 = if entry_name.is_ascii() { 0 } else { 0x0800 };
 
         // local header: version needed(20)・flags・method(0=STORED)・
@@ -990,8 +982,7 @@ fn validate_entry_name(name: &str) -> Result<(), NpyError> {
 /// 含めた実際のファイルサイズを検査するため独立に必要（オーバーヘッドが
 /// 伸長後サイズ上限ぎりぎりの合計を押し上げうる）。`load_npz` が
 /// `read_file_bounded` で課すファイルサイズ上限を書き出し側にも適用する
-/// ことで、自前書き出し→読み込みの往復契約を保つ（PR #2318 レビュー
-/// 指摘・P2〈npz.rs:848〉是正の一環）。
+/// ことで、自前書き出し→読み込みの往復契約を保つ。
 pub fn save_npz<P: AsRef<Path>>(
     map: &HashMap<String, Tensor<f32>>,
     path: P,
@@ -1044,9 +1035,8 @@ mod tests {
 
     #[test]
     fn write_then_read_roundtrip_non_ascii_key() {
-        // Bugbot 指摘（Medium）: 非 ASCII キーは UTF-8 名フラグ（bit 11）
-        // を立てないと Python zipfile／`np.load` が CP437 としてデコード
-        // し往復しない。書き出しバイト列の flags を直接検査したうえで
+        // 非 ASCII キーは UTF-8 名フラグ（bit 11）を立てないと Python zipfile／`np.load` が
+        // CP437 としてデコードし往復しない。書き出しバイト列の flags を直接検査したうえで
         // 読み込みも正しく往復することを確認する。
         let mut m = HashMap::new();
         m.insert("café".to_string(), Tensor::new(vec![1.0], &[1]).unwrap());
@@ -1072,7 +1062,7 @@ mod tests {
 
     #[test]
     fn rejects_central_directory_entry_beyond_declared_range() {
-        // P0（codex-review。npz.rs:58）: `cd_end` の宣言範囲を超えて
+        // `cd_end` の宣言範囲を超えて
         // central directory エントリを解析しないことを確認する。
         // entry_count を実際のエントリ数より過大に偽装し、2 番目の
         // 走査が `cd_end` を超えたところで fail-closed に拒否される
@@ -1101,7 +1091,7 @@ mod tests {
 
     #[test]
     fn rejects_central_directory_undersized_declared_range() {
-        // P0（codex-review。npz.rs:58）: `cd_size` を実際より小さく偽装
+        // `cd_size` を実際より小さく偽装
         // し、固定長ヘッダ（46 バイト）すら `cd_end` に収まらない場合に
         // 拒否されることを確認する。
         let bytes = write_npz_bytes(&sample_map()).unwrap();
@@ -1123,7 +1113,7 @@ mod tests {
 
     #[test]
     fn rejects_local_header_name_mismatch() {
-        // P0（codex-review。npz.rs:318）: local header のファイル名が
+        // local header のファイル名が
         // central directory と異なる場合に拒否されることを確認する。
         // 先頭エントリ（sort 順で "a"）の local header 名（オフセット
         // 30、"a.npy" の 5 バイト）を同じ長さの別名へ書き換える。
@@ -1141,7 +1131,7 @@ mod tests {
 
     #[test]
     fn rejects_local_header_method_mismatch() {
-        // P0（codex-review・PR #2318）: local header の圧縮方式が
+        // local header の圧縮方式が
         // central directory と異なる場合に拒否されることを確認する。
         // 先頭エントリの local header method フィールド（オフセット
         // +8、STORED=0）を DEFLATE（8）へ書き換える。
@@ -1159,7 +1149,7 @@ mod tests {
 
     #[test]
     fn rejects_local_header_flags_mismatch() {
-        // P0（codex-review・PR #2318）: local header の flags が
+        // local header の flags が
         // central directory と異なる場合に拒否されることを確認する。
         // 先頭エントリの local header flags（オフセット +6）へ未使用
         // ビット（bit 5）を立てる。
@@ -1177,7 +1167,7 @@ mod tests {
 
     #[test]
     fn rejects_directory_entry_with_non_empty_data() {
-        // P2（codex-review・PR #2318）: 名前が `/` で終わる「ディレクトリ
+        // 名前が `/` で終わる「ディレクトリ
         // エントリ」は central directory・local header の構造検証を経ずに
         // 無条件で読み飛ばされていた。データを持つ通常エントリの名前
         // 末尾だけをディレクトリ名（`/` 終端）に偽装した ZIP が、内容の
@@ -1217,7 +1207,7 @@ mod tests {
 
     #[test]
     fn rejects_member_declared_size_exceeding_member_cap() {
-        // P0（PR #2318 レビュー指摘）: central directory の宣言
+        // central directory の宣言
         // `uncompressed_size` がメンバ単体上限
         // （`MAX_MEMBER_DECOMPRESSED_BYTES`）を超える場合、
         // `read_member_bytes`／`inflate` を呼び出す前（＝出力バッファを
@@ -1256,7 +1246,7 @@ mod tests {
 
     #[test]
     fn rejects_cumulative_declared_size_exceeding_total_cap() {
-        // P0（PR #2318 レビュー指摘）: 個々のメンバはメンバ単体上限
+        // 個々のメンバはメンバ単体上限
         // （`MAX_MEMBER_DECOMPRESSED_BYTES`）以内でも、アーカイブ全体の
         // 累積宣言サイズが `MAX_TOTAL_DECOMPRESSED_BYTES` を超える場合に
         // 2 番目のメンバで拒否されることを確認する（1 番目単体では
@@ -1294,7 +1284,7 @@ mod tests {
 
     #[test]
     fn rejects_directory_entry_declared_size_exceeding_member_cap() {
-        // P0（PR #2318 レビュー指摘）: ディレクトリエントリ
+        // ディレクトリエントリ
         // （`rejects_directory_entry_with_non_empty_data` と同じ
         // 偽装手法で名前末尾を `/` にしたエントリ）も
         // `read_member_bytes` を経由するため、メンバ単体上限検査を
@@ -1327,7 +1317,7 @@ mod tests {
 
     #[test]
     fn rejects_local_header_crc_mismatch() {
-        // P0（codex-review・PR #2318）: local header の CRC が
+        // local header の CRC が
         // central directory と異なる場合に拒否されることを確認する
         // （central directory 側の CRC は伸長後データと一致したままの
         // ため、local header 側だけを書き換えて不一致を作る）。
@@ -1351,7 +1341,7 @@ mod tests {
 
     #[test]
     fn rejects_local_header_size_mismatch() {
-        // P0（codex-review・PR #2318）: local header の
+        // local header の
         // compressed/uncompressed size が central directory と異なる
         // 場合に拒否されることを確認する（オフセット +18／+22）。
         let bytes = write_npz_bytes(&sample_map()).unwrap();
@@ -1368,9 +1358,8 @@ mod tests {
 
     #[test]
     fn accepts_local_header_zip64_size_placeholder_even_for_small_entry() {
-        // P0 追加検証（`local_size_field_matches` の実装形。PR #2318
-        // レビュー是正時の実測）: 実測（CPython 3.13 `zipfile`・numpy
-        // 2.3.5 `np.savez`）では、実サイズが `u32::MAX` を大きく下回る
+        // `local_size_field_matches` の実装形（実測: CPython 3.13 `zipfile`・numpy
+        // 2.3.5 `np.savez`）: 実サイズが `u32::MAX` を大きく下回る
         // 小さな配列であっても `force_zip64=True` で local header を
         // 書くため local header の compressed/uncompressed size は
         // 常に `0xFFFFFFFF` のプレースホルダになる（central directory
@@ -1440,7 +1429,7 @@ mod tests {
 
     #[test]
     fn rejects_member_name_without_npy_suffix() {
-        // P1（codex-review・PR #2318）: `.npy` サフィックスを持たない
+        // `.npy` サフィックスを持たない
         // メンバ名は npz キーとして受理しない（末尾除去による正規化が
         // `"a"` と `"a.npy"` のような異なるメンバ名を同一キーへ縮退させ
         // 得たため。`npz_member_key` のドキュメントコメント参照）。
@@ -1517,7 +1506,7 @@ mod tests {
     /// 書くと zip64 プレースホルダ値と衝突し、`read_npz_bytes` が存在しない
     /// zip64 EOCD locator を要求して失敗する（往復契約が破れる）。
     /// `write_npz_bytes` はこの件数を `TooManyEntries` で拒否しなければ
-    /// ならない（PR #2318 レビュー指摘・P1）。
+    /// ならない。
     #[test]
     fn rejects_u16_max_entries_on_write() {
         let mut m = HashMap::new();
@@ -1532,9 +1521,8 @@ mod tests {
         );
     }
 
-    /// `u16::MAX - 1` 件（境界の直下）は zip64 プレースホルダと衝突しない
-    /// ため書き出しが成功し、`read_npz_bytes` で往復できることを確認する
-    /// （PR #2318 レビュー指摘・P1 の回帰防止）。
+    /// `u16::MAX - 1` 件（境界の直下）は zip64 プレースホルダと衝突しないため書き出しが成功し、
+    /// `read_npz_bytes` で往復できることを確認する。
     #[test]
     fn round_trips_max_allowed_entries() {
         let n = u16::MAX as usize - 1;
@@ -1688,10 +1676,10 @@ mod tests {
 
     #[test]
     fn rejects_member_data_overlapping_central_directory() {
-        // P0（codex-review・npz.rs:579 未解決指摘）: central directory の
+        // central directory の
         // 宣言 `compressed_size`／`uncompressed_size` を細工し、メンバの
         // データ領域が central directory 自体の開始位置まで食い込む
-        // ケースを拒否することを確認する（当初の指摘の再現テスト）。
+        // ケースを拒否することを確認する。
         // 本検査は 2 パス目（伸長・CRC 検証）より前の構造検証パスで
         // 発火するため、CRC・npy 内容の整合は不要。
         let mut m = HashMap::new();
@@ -1724,7 +1712,7 @@ mod tests {
 
     #[test]
     fn rejects_member_data_overlapping_another_member() {
-        // P0（codex-review・npz.rs:579 未解決指摘）: central directory の
+        // central directory の
         // `local_header_offset` を細工し、あるメンバのデータ領域が別の
         // メンバのデータ領域と重なるケースを拒否することを確認する。
         let mut m = HashMap::new();
@@ -1765,12 +1753,11 @@ mod tests {
 
     #[test]
     fn rejects_central_directory_overlapping_eocd() {
-        // P0（codex-review・npz.rs:579 未解決指摘の関連監査）: central
+        // central
         // directory の宣言範囲（`cd_offset..cd_offset+cd_size`）を、
         // ファイル全体には収まるが通常 EOCD の領域へ食い込む大きさに
-        // 細工した場合に拒否されることを確認する。旧実装は
-        // `cd_end > bytes.len()` のみを検査していたため、この細工は
-        // ファイル範囲内に収まる限り見逃されていた。
+        // 細工した場合に拒否されることを確認する（`cd_end > bytes.len()` のみの検査では、
+        // ファイル範囲内に収まる限り見逃される）。
         let bytes = write_npz_bytes(&sample_map()).unwrap();
         let eocd_sig = EOCD_SIG.to_le_bytes();
         let eocd_pos = bytes
@@ -1794,8 +1781,7 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_eocd_candidates() {
-        // P0（codex-review・npz.rs:579 未解決指摘の関連監査。EOCD 探索の
-        // 曖昧性）: コメント本文に、それ自身も「シグネチャ＋コメント長
+        // EOCD 探索の曖昧性: コメント本文に、それ自身も「シグネチャ＋コメント長
         // 整合」を満たす偽の EOCD 様バイト列を埋め込むと、末尾から最初に
         // 見つかった候補だけを無条件に信頼する実装では偽陽性が起き得る。
         // 真の EOCD の次に読み取り可能な第二の候補が存在する場合は
@@ -1833,8 +1819,7 @@ mod tests {
 
     #[test]
     fn rejects_zip64_entries_mismatch_with_non_sentinel_eocd_field() {
-        // P0（codex-review・npz.rs:579 未解決指摘の関連監査。zip64
-        // sentinel／非 sentinel フィールドの一貫性）: 通常 EOCD の
+        // zip64 sentinel／非 sentinel フィールドの一貫性: 通常 EOCD の
         // `entries_total` が zip64 プレースホルダ（`u16::MAX`）でない
         // 場合、zip64 EOCD レコードから解決したエントリ数と一致しなければ
         // ならないことを確認する。
@@ -1866,7 +1851,7 @@ mod tests {
 
     #[test]
     fn rejects_zip64_eocd_record_overlapping_locator() {
-        // P0（codex-review・npz.rs:579 未解決指摘の関連監査）: zip64 EOCD
+        // zip64 EOCD
         // レコードの「レコードサイズ」フィールドを細工し、レコードの
         // 宣言終端が zip64 EOCD locator の領域まで食い込む場合に拒否
         // されることを確認する。
@@ -1890,11 +1875,9 @@ mod tests {
         );
     }
 
-    // PR #2318 レビュー指摘・P2（npz.rs:848）の是正: `write_npz_bytes` は
-    // 各エントリを `u32` に収めるだけで、`read_npz_bytes` が適用する
-    // メンバ単体・累積の伸長後サイズ上限を検証していなかった。以下は
-    // その是正（`plan_npz_member_sizes`）の境界・再現テスト。いずれも
-    // shape（`&[usize]`）のみを渡す純粋関数を直接呼ぶため、1 GiB 相当の
+    // `write_npz_bytes` は各エントリを `u32` に収めるだけでなく、`read_npz_bytes` が適用する
+    // メンバ単体・累積の伸長後サイズ上限も事前に検証する。以下はその検証（`plan_npz_member_sizes`）の
+    // 境界・再現テスト。shape（`&[usize]`）のみを渡す純粋関数を直接呼ぶため、1 GiB 相当の
     // `Tensor` を実際に確保しない。
 
     #[test]
@@ -1930,7 +1913,7 @@ mod tests {
         // 1 番目のメンバがメンバ単体上限ちょうど（＝累積もちょうど上限）
         // のとき、2 番目にごく小さいメンバを追加するだけで累積上限
         // （`MAX_TOTAL_DECOMPRESSED_BYTES`）を超えて拒否されることを
-        // 確認する（PR #2318 レビュー指摘・P2 の直接の再現）。
+        // 確認する。
         let n_at_cap = npy_shape_at_member_cap();
         let entries = [("a.npy", &[n_at_cap][..]), ("b.npy", &[1usize][..])];
         let err = plan_npz_member_sizes(entries.into_iter());
@@ -1942,8 +1925,7 @@ mod tests {
 
     #[test]
     fn plan_npz_member_sizes_reproduces_multiple_small_tensors_exceeding_total_cap() {
-        // レビュー指摘の直接の再現シナリオ:
-        // 「小さいテンソルを複数渡して合計が上限を超えると `save_npz` は
+        // 再現シナリオ: 「小さいテンソルを複数渡して合計が上限を超えると `save_npz` は
         // 成功するが `load_npz` は `DecompressedSizeExceeded` で失敗する」。
         // 個々の shape（rank-1、約 572 MiB 相当）はメンバ単体上限
         // （1 GiB）を大きく下回るが、2 つ合わせると累積上限（1 GiB）を
@@ -2001,7 +1983,7 @@ mod zip64_multi_disk_tests {
 
     /// zip64 EOCD 経路（locator + zip64 EOCD レコード + 通常 EOCD の
     /// センチネル値）を持つ、単一メンバ "a" の npz を手組みする。
-    /// マルチディスクフィールド（PR #2318 レビュー指摘・P2）の検証を
+    /// マルチディスクフィールドの検証を
     /// 単体でテストするため、4 つのフィールドを引数で差し替えられる
     /// ようにしてある。すべて「単一ディスク」を示す値（0, 1, 0, 0）を
     /// 渡せば正常に読み込める構成になる。`pub(super)` は `tests` モジュール
@@ -2101,7 +2083,6 @@ mod zip64_multi_disk_tests {
     #[test]
     fn rejects_zip64_locator_non_single_disk() {
         // locator の「zip64 EOCD を含むディスク番号」が 0 以外
-        // （PR #2318 レビュー指摘・P2）。
         let zip = build_zip64_npz(1, 1, 0, 0);
         let err = read_npz_bytes(&zip);
         assert!(
@@ -2112,7 +2093,7 @@ mod zip64_multi_disk_tests {
 
     #[test]
     fn rejects_zip64_locator_total_disks_not_one() {
-        // locator の「ディスク総数」が 1 以外（PR #2318 レビュー指摘・P2）。
+        // locator の「ディスク総数」が 1 以外。
         let zip = build_zip64_npz(0, 2, 0, 0);
         let err = read_npz_bytes(&zip);
         assert!(
@@ -2124,7 +2105,6 @@ mod zip64_multi_disk_tests {
     #[test]
     fn rejects_zip64_eocd_this_disk_nonzero() {
         // zip64 EOCD 本体の「このディスクの番号」が 0 以外
-        // （PR #2318 レビュー指摘・P2）。
         let zip = build_zip64_npz(0, 1, 1, 0);
         let err = read_npz_bytes(&zip);
         assert!(
@@ -2136,7 +2116,7 @@ mod zip64_multi_disk_tests {
     #[test]
     fn rejects_zip64_eocd_cd_start_disk_nonzero() {
         // zip64 EOCD 本体の「central directory 開始ディスク番号」が
-        // 0 以外（PR #2318 レビュー指摘・P2）。
+        // 0 以外。
         let zip = build_zip64_npz(0, 1, 0, 1);
         let err = read_npz_bytes(&zip);
         assert!(

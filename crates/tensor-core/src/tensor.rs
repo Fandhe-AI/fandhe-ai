@@ -1,20 +1,16 @@
-//! テンソル型本体（TASK-1.4a）。
+//! テンソル型本体。
 //!
 //! `Tensor<T>` は `autodiff`（`Var`/`Tape` が非追跡の葉ノードとして保持
 //! する）・各バックエンド（`backend-cpu`/`backend-cuda`/`backend-metal`
 //! が演算グラフのノードをカーネルへ変換する際の入出力表現）から共通して
 //! 参照される、本ライブラリの最も基礎的なデータ構造である
-//! （spec 根拠: `docs/spec/05-tasks.md` TASK-1.4、`docs/public-api-design.md`
+//! （spec 根拠: `docs/spec/05-tasks.md`、`docs/public-api-design.md`
 //! §2）。
 //!
-//! PoC-v2-1（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/`）で確定した
-//! 「行優先連続バッファ」のメモリレイアウト方針を維持しつつ、所有構造は
-//! `Vec<T>` 直接所有から `Arc<Storage<T>>` + `offset` + `strides` へ
-//! 変更する。これは PoC-v2-1 確定事項の明示的変更としてユーザー承認済み
-//! （issue #182 コメント 2026-08-05、`docs/public-api-design.md` §2.1）。
-//! `Arc` 共有により `transpose`/`narrow`/`reshape`（contiguous ケース）が
-//! データコピーなしで成立し、`autodiff` のテープが同一データを複数ノード
-//! から参照する際の複製コストも避けられる。
+//! 「行優先連続バッファ」のメモリレイアウト（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/`）を保ち、
+//! 所有構造は `Arc<Storage<T>>` + `offset` + `strides`（`docs/public-api-design.md` §2.1）。
+//! `Arc` 共有により `transpose`/`narrow`/`reshape`（contiguous ケース）がデータコピーなしで成立し、
+//! `autodiff` のテープが同一データを複数ノードから参照する際の複製コストも避けられる。
 
 use std::sync::Arc;
 
@@ -28,33 +24,23 @@ use crate::error::ShapeError;
 /// （複数 `Tensor` が同一データを指しうる）が壊れるため、公開 API は
 /// すべて `Tensor` 経由に限定する。単一所有かつ非共有であることが
 /// 分かっている経路（学習ループの勾配バッファ等）での `Arc::get_mut`
-/// による in-place 更新最適化は、本イシューでは行わず将来へ保留する
+/// による in-place 更新最適化は行わず将来へ保留する
 /// （`docs/public-api-design.md` §2.1 コメント）。
 struct Storage<T: Element> {
     data: Vec<T>,
 }
 
-/// テンソル本体。`storage` を複数の `Tensor` が共有することで
-/// view 系操作（transpose/narrow/reshape の contiguous ケース）を
-/// データコピーなしで表現する。
+/// テンソル本体。`storage` を複数の `Tensor` が共有することで、view 系操作
+/// （transpose/narrow/reshape の contiguous ケース）をデータコピーなしで表現する。
 ///
-/// メモリレイアウト（行優先 + strides）は PoC-v2-1 の確定事項を
-/// 維持する。`strides` は stride 0 ブロードキャスト（`broadcast_to`／
-/// `broadcast_with`。#12・TASK-1.4b）・将来の負 stride 拡張に備え
-/// `isize` とする（`docs/public-api-design.md` §2.1）。
+/// メモリレイアウトは行優先 + strides。`strides` は stride 0 ブロードキャスト（`broadcast_to`／
+/// `broadcast_with`）と将来の負 stride 拡張に備えて `isize`（`docs/public-api-design.md` §2.1）。
 ///
-/// `Clone` は `Arc` のポインタ複製のみで安価（データコピーを伴わない）。
-/// `PartialEq` は意図的に derive しない: `offset`/`strides` が異なる
-/// 同値 view（例: 同一データを異なる `narrow` で参照した 2 つの
-/// `Tensor`）を構造的に不一致と誤判定するため。論理的な値の等価判定が
-/// 必要になった場合は要素比較の別 API として後続イシューで導入する。
-// `Debug` は手書き実装（`tensor_fmt.rs`）へ移行した。派生 `Debug` は
-// 構造体フィールド（`storage`/`offset`/`shape`/`strides`）をそのまま
-// 出力するため値が一切見えず、`Tape: Debug`（`docs/public-api-design.md`
-// §7 の公開契約）越しに多数の `Tensor` を保持する `Var`/`Op` を
-// ダンプする用途では PyTorch の `print(t)` 相当の debuggability が
-// 得られない（イシュー #1754）。手書き実装は構造情報を維持しつつ
-// 打ち切り付きの値プレビューを加える（`tensor_fmt.rs` 参照）。
+/// `Clone` は `Arc` のポインタ複製のみで安価。`PartialEq` は意図的に derive しない:
+/// `offset`/`strides` が異なる同値 view を構造的に不一致と誤判定するため。
+// `Debug` は手書き実装（`tensor_fmt.rs`）。派生 `Debug` は構造体フィールドをそのまま出力して値が見えず、
+// `Tape: Debug`（`docs/public-api-design.md` §7）越しに多数の `Tensor` を持つ `Var`/`Op` のダンプで
+// debuggability が得られないため、構造情報に打ち切り付きの値プレビューを加える。
 #[derive(Clone)]
 pub struct Tensor<T: Element> {
     storage: Arc<Storage<T>>,
@@ -97,7 +83,7 @@ fn row_major_strides(shape: &[usize]) -> Vec<isize> {
 /// 不正入力対策。`.claude/rules/security.md`）ため、`usize` の
 /// オーバーフローを検査付きで検出する。
 ///
-/// `pub(crate)`: 演算時 shape 検査（`ops_shape.rs`、#13・TASK-1.4c）が
+/// `pub(crate)`: 演算時 shape 検査（`ops_shape.rs`）が
 /// matmul/reduction の出力 shape 確定時に同じオーバーフロー検査を要求
 /// するため、クレート内で共有する。
 pub(crate) fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
@@ -113,17 +99,11 @@ pub(crate) fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
 /// panic する境界）に収まるかも検査する。
 ///
 /// `checked_numel` 単体は要素数積が `usize` の範囲に収まるかしか
-/// 見ないため、要素サイズが 1 バイトを超える型（`f32`/`i32` 等）では
-/// `shape = &[usize::MAX]` のように要素数自体は `usize` 積として
-/// オーバーフローしない shape でも通過してしまい、後続の
-/// `Vec::with_capacity(numel)` が `numel * size_of::<T>() >
-/// isize::MAX` で capacity overflow パニックする（本番経路 panic 禁止
-/// 規約 `.claude/rules/coding-rust.md` に反する DoS 経路。イシュー
-/// #1725・PR #1815 codex-review P1 是正）。乱数テンソル生成
-/// （`randn`/`rand`/`randint`。本ファイルではなく `rng.rs`）が
-/// `with_global_rng` でロックを取得する前に本関数で事前検査すること
-/// で、確保不能な shape に対して乱数を一切消費せず型付きエラー
-/// （既存の `ShapeError::ElementCountOverflow`）を返せる。
+/// 見ないため、要素サイズが 1 バイトを超える型（`f32`/`i32` 等）では `shape = &[usize::MAX]` のように
+/// 要素数積がオーバーフローしない shape でも通過し、後続の `Vec::with_capacity(numel)` が
+/// capacity overflow で panic する（`.claude/rules/coding-rust.md` の本番経路 panic 禁止に反する DoS 経路）。
+/// 乱数テンソル生成（`rng.rs` の `randn`/`rand`/`randint`）が `with_global_rng` のロックを取る前に
+/// 本関数で事前検査すれば、確保不能な shape に乱数を消費せず `ShapeError::ElementCountOverflow` を返せる。
 pub(crate) fn checked_numel_for<T>(shape: &[usize]) -> Result<usize, ShapeError> {
     let numel = checked_numel(shape)?;
     let elem_size = std::mem::size_of::<T>();
@@ -179,12 +159,9 @@ impl<T: Element> Tensor<T> {
 
     /// 全要素を `value` で埋めたテンソルを生成する。
     pub fn full(shape: &[usize], value: T) -> Result<Tensor<T>, ShapeError> {
-        // 要素数積が `usize` に収まっても `T` 込みのバイトサイズが `Vec`
-        // の allocation 上限（`isize::MAX` バイト）を超える shape は
+        // 要素数積が `usize` に収まっても `T` 込みのバイトサイズが `isize::MAX` を超える shape は
         // `vec![value; numel]` が capacity overflow で panic するため、
-        // `checked_numel_for::<T>` でバイトサイズまで確保前に検査する
-        // （`ShapeError::ElementCountOverflow` の doc の契約どおり。
-        // PR #1810 codex-review P1 是正）。
+        // `checked_numel_for::<T>` で確保前に検査する。
         let numel = checked_numel_for::<T>(shape)?;
         let data = vec![value; numel];
         let strides = row_major_strides(shape);
@@ -196,39 +173,21 @@ impl<T: Element> Tensor<T> {
         })
     }
 
-    /// 総コンストラクタ（TASK-12.1d・#164）: `shape` から `numel` を導出し、
-    /// 添字 `0..numel` を `fill` で埋めて構築する。`fandhe_ai_autodiff::eval`
-    /// （`crates/autodiff/src/eval.rs`）が「shape とデータ長の一致を型で
-    /// 保証する」ことで `unreachable!()` 経由のフォールバックを排除する
-    /// ための土台として追加した（`docs/fusion-graph-design.md` §2.5
-    /// 「eval.rs 非 panic 化の設計方針」）。
+    /// 総コンストラクタ: `shape` から `numel` を導出し、添字 `0..numel` を `fill` で埋めて構築する。
+    /// `fandhe_ai_autodiff::eval`（`crates/autodiff/src/eval.rs`）が shape とデータ長の一致を型で保証し、
+    /// `unreachable!()` 経由のフォールバックを排除するための土台（`docs/fusion-graph-design.md` §2.5）。
     ///
-    /// **要素数計算は `checked_numel`（本ファイル冒頭）を使い `Result` を
-    /// 返す（PR #403 codex-review P1 是正）**: 本関数は `pub`（技術上
-    /// `#[doc(hidden)]` だが可視性としては公開）のクレート間契約であり、
-    /// 任意の `shape`（例: `[usize::MAX, 2]`）を渡す呼び出しを排除できない。
-    /// 旧実装は `row_major_strides`（`tensor.rs:82`）と同じ
-    /// `saturating_mul` で要素数積を `usize::MAX` へ飽和させたまま
-    /// `(0..numel).collect()` していたため、そのような shape を渡すと
-    /// 実質最大サイズの allocation を試み OOM abort／allocation panic を
-    /// 起こしうる公開 DoS 経路になっていた（本番経路 panic 禁止規約
-    /// `.claude/rules/coding-rust.md` にも反する）。`checked_numel` による
-    /// 事前検査でオーバーフロー shape を `Err(ShapeError::
-    /// ElementCountOverflow)` として弾き、呼び出し元に型付きエラーとして
-    /// 伝播させる。
+    /// 要素数は `checked_numel` で求め `Result` を返す。本関数はクレート間契約として公開されており、
+    /// `[usize::MAX, 2]` のような shape を排除できない。飽和乗算のまま `(0..numel).collect()` すると
+    /// OOM abort／allocation panic を起こす DoS 経路になる（`.claude/rules/coding-rust.md` の本番経路 panic 禁止）。
+    /// オーバーフロー shape は `Err(ShapeError::ElementCountOverflow)` として弾く。
     ///
-    /// `fandhe_ai_autodiff::eval::build_tensor`（`from_shape_fill` の唯一の内部
-    /// 呼び出し元）は shape 検査済みの出力のみを渡す契約のため実運用では
-    /// `Err` に到達しない。それでも `eval.rs` は本番経路で `panic!`／
-    /// `unwrap()`／`expect()`／`unreachable!()` を使わない方針
-    /// （`tests/architecture_boundaries.rs` で機械検査）のため、`Err` 分岐
-    /// は `debug_assert!` で契約違反を検知しつつ [`Tensor::scalar`]（真に
-    /// infallible）を安全側フォールバックとして返す設計にした。
+    /// `fandhe_ai_autodiff::eval::build_tensor`（唯一の内部呼び出し元）は検査済みの shape だけを渡すため実運用では
+    /// `Err` に到達しない。`Err` 分岐は `debug_assert!` で契約違反を検知しつつ [`Tensor::scalar`] を
+    /// 安全側フォールバックとして返す（`eval.rs` は本番経路で `panic!`／`unwrap()` 等を使わない。
+    /// `tests/architecture_boundaries.rs` で機械検査）。
     ///
-    /// `pub` + `#[doc(hidden)]`: 公開 API ドキュメントには現れない
-    /// クレート間内部契約とする（`autodiff` からのみ使う想定。第 4 波で
-    /// `Tensor::try_dense` に適用したものの第 5 波で撤回されたパターンを、
-    /// 可視性制約が実在する本箇所にのみ再適用する。
+    /// `pub` + `#[doc(hidden)]`: 公開 API ドキュメントに現れないクレート間内部契約（`autodiff` からのみ使う。
     /// `docs/fusion-graph-design.md` §3.4 と同型の判断）。
     #[doc(hidden)]
     pub fn from_shape_fill(
@@ -246,15 +205,11 @@ impl<T: Element> Tensor<T> {
         })
     }
 
-    /// rank-0（スカラー）テンソルを構築する真に infallible なコンスト
-    /// ラクタ（PR #403 codex-review P1 是正の一環で新設）。shape `[]` の
-    /// 要素数積は空 iterator の乗法単位元 `1` であり、`checked_numel` は
-    /// 一度も `checked_mul` を呼ばずに `Ok(1)` を返す——すなわち
-    /// [`Tensor::from_shape_fill`] と異なりオーバーフロー分岐が構造的に
-    /// 存在しない。`fandhe_ai_autodiff::eval::build_tensor`・`fandhe_ai_autodiff::tape` の
-    /// 各種安全側フォールバック（契約違反検知後にダミー値を返す経路）が、
-    /// `from_shape_fill` の `Result` を経由せず本番経路 panic 禁止規約を
-    /// 満たすために使う。
+    /// rank-0（スカラー）テンソルを構築する真に infallible なコンストラクタ。
+    /// shape `[]` の要素数積は `1` で、`checked_numel` は `checked_mul` を呼ばず `Ok(1)` を返すため、
+    /// [`Tensor::from_shape_fill`] と違いオーバーフロー分岐が構造的に存在しない。
+    /// `fandhe_ai_autodiff::eval::build_tensor`・`fandhe_ai_autodiff::tape` の安全側フォールバックが、
+    /// 本番経路 panic 禁止規約を満たすために使う。
     pub fn scalar(value: T) -> Tensor<T> {
         Tensor {
             storage: Arc::new(Storage { data: vec![value] }),
@@ -355,7 +310,7 @@ impl<T: Element> Tensor<T> {
         self.storage.data.get(start..end)
     }
 
-    /// ホスト可視の値を借用で読み出す（イシュー #1335）。
+    /// ホスト可視の値を借用で読み出す。
     ///
     /// contiguous な場合は [`Self::as_slice`] の借用をそのまま
     /// `Cow::Borrowed` として返す（コピーなし）。非 contiguous な場合
@@ -367,16 +322,10 @@ impl<T: Element> Tensor<T> {
         if let Some(slice) = self.as_slice() {
             std::borrow::Cow::Borrowed(slice)
         } else {
-            // `contiguous()` は非 contiguous な場合に必ず新規
-            // `Arc::new(Storage { .. })`（参照カウント 1 のユニーク所有）
-            // を実体化するため（`contiguous()` 実装参照）、直後の
-            // `Arc::try_unwrap` は必ず成功し、`Storage::data`（`Vec<T>`）
-            // を追加コピーなしで取り出せる（イシュー #1335 codex-review
-            // P2 指摘: 従来は `as_slice().to_vec()` で `contiguous()` の
-            // 実体化に加えもう 1 回コピーする二重コピーだった）。
-            // `Err` 分岐（他に共有された場合）は `contiguous()` の実装が
-            // 変わらない限り到達しない防御的フォールバックで、
-            // `Storage: Clone` ではないため `data.clone()` を明示する。
+            // `contiguous()` は非 contiguous なら必ず参照カウント 1 の新規 `Arc<Storage>` を作るため、
+            // 直後の `Arc::try_unwrap` は成功し、追加コピーなしで `Vec<T>` を取り出せる。
+            // `Err` 分岐（他と共有された場合）は到達しない防御で、`Storage: Clone` ではないため
+            // `data.clone()` を明示する。
             let Tensor { storage, .. } = self.contiguous();
             std::borrow::Cow::Owned(match Arc::try_unwrap(storage) {
                 Ok(unique) => unique.data,
@@ -386,26 +335,15 @@ impl<T: Element> Tensor<T> {
     }
 
     /// 非 contiguous な view でも、全 strides が非負である限り
-    /// `[offset, offset + span)`（`span = 1 + Σ (shape_i − 1)·stride_i`）を
-    /// storage から借用で返す（イシュー #1040）。
+    /// `[offset, offset + span)`（`span = 1 + Σ (shape_i − 1)·stride_i`）を storage から借用で返す。
     ///
-    /// `as_slice`（contiguous 限定）と異なり、転置 view（`transpose`/
-    /// `transpose2d` 後の負でない stride を持つ view）もカバーする。
-    /// `backend-metal::layout::classify_2d`／`collapse_leading_dims` が
-    /// 分類した view を、ホスト側で `contiguous()`（転置コピー）せずに
-    /// そのまま GPU バッファへアップロードするための受け渡し口として
-    /// 使う（呼び出し元がスライスの要素を `layout` 側の `ld`/`transposed`
-    /// 契約で再解釈する前提。単純な「先頭から numel 個」の意味を持つ
-    /// `as_slice` とは異なり、本メソッドが返すスライスはそれ自体では
-    /// 論理形状を表さない）。
+    /// `as_slice`（contiguous 限定）と異なり転置 view もカバーする。`backend-metal::layout` が分類した view を、
+    /// ホスト側で `contiguous()` せずそのまま GPU バッファへ渡すための口。返るスライスはそれ自体では論理形状を表さず、
+    /// 呼び出し元が `layout` 側の `ld`/`transposed` 契約で再解釈する。
     ///
-    /// - `numel() == 0`: `Some(&[])`（`as_slice` と同じ契約）
-    /// - 負の stride を含む: `None`（`Tensor` の現行公開 API では
-    ///   `transpose`/`narrow`/`broadcast_to` のいずれも負 stride を
-    ///   生成しないため到達しないが、将来の負 stride 拡張に備えた
-    ///   fail-safe）
-    /// - `span` が storage 範囲を超える／`offset + span` がオーバー
-    ///   フローする: `None`
+    /// - `numel() == 0`: `Some(&[])`（`as_slice` と同じ）
+    /// - 負の stride を含む: `None`（現行の公開 API は負 stride を生成しないが、将来の拡張に備えた fail-safe）
+    /// - `span` が storage 範囲を超える／`offset + span` がオーバーフローする: `None`
     pub fn as_view_slice(&self) -> Option<&[T]> {
         if self.numel() == 0 {
             return Some(&[]);
@@ -474,7 +412,7 @@ impl<T: Element> Tensor<T> {
     }
 
     /// `perm` が指す軸順へ並べ替える N 階一般対応の転置（`transpose` の 2 軸限定を
-    /// 補う。イシュー #274）。`transpose` と同じ zero-copy 方式（`storage` を
+    /// 補う）。`transpose` と同じ zero-copy 方式（`storage` を
     /// `Arc::clone` で共有し、`shape`／`strides` の並べ替えのみを行う）。
     ///
     /// `perm[k]` は出力軸 `k` が指す入力軸を表す（`out_shape[k] == self.shape()[perm[k]]`。
@@ -529,7 +467,7 @@ impl<T: Element> Tensor<T> {
         }
         let mut shape = self.shape.clone();
         shape[dim] = len;
-        // stride 0（ブロードキャスト view。#12・TASK-1.4b で導入）でも
+        // stride 0（ブロードキャスト view）でも
         // `start * 0 == 0` のため new_offset は不変であり、非負 offset の
         // 前提はそのまま成立する（本計算式の見直しは不要と確認済み）。
         // strides は依然として非負のみを保持する（transpose は入れ替えの
@@ -678,7 +616,7 @@ impl<T: Element> Tensor<T> {
     }
 
     /// `self` を `shape` へブロードキャストした zero-copy view を返す
-    /// （NumPy `broadcast_to` 相当。#12・TASK-1.4b）。
+    /// （NumPy `broadcast_to` 相当）。
     ///
     /// 拡張された軸（元の軸長 1 が `shape` 側で 1 より大きい値に
     /// 広がる軸）は stride 0 の view になり、`storage` は `Arc` 共有の
@@ -718,10 +656,8 @@ impl<T: Element> Tensor<T> {
     }
 
     /// 二項演算向け: `self` と `other` を共通の shape（NumPy 互換
-    /// ブロードキャスト規則で決定）へ揃えた view の組を返す
-    /// （#12・TASK-1.4b）。`backend-cpu` の elementwise カーネル
-    /// （#22）・`autodiff` の演算入口（#16〜#18）が二項演算前の
-    /// shape 整合に用いる想定。
+    /// ブロードキャスト規則で決定）へ揃えた view の組を返す。`backend-cpu` の elementwise カーネルや
+    /// `autodiff` の演算入口が二項演算前の shape 整合に用いる想定。
     ///
     /// 共通 shape の算出は `broadcast_shape` に委譲し、両者を
     /// `broadcast_to` で view 化する。いずれかが失敗した場合は
@@ -786,12 +722,9 @@ mod tests {
         assert_eq!(t.numel(), 0);
     }
 
-    /// PR #403 codex-review P1 是正の回帰テスト: `from_shape_fill` に
-    /// 要素数積がオーバーフローする shape（`[usize::MAX, 2]`）を渡すと、
-    /// 巨大 allocation を試みる前に `ShapeError::ElementCountOverflow` を
-    /// 返して拒否すること（`checked_numel` 経由の検査。`fill` クロージャ
-    /// は一度も呼ばれないため OOM abort・allocation panic のいずれも
-    /// 起こらない）。
+    /// `from_shape_fill` は要素数積がオーバーフローする shape（`[usize::MAX, 2]`）を、
+    /// 巨大 allocation を試みる前に `ShapeError::ElementCountOverflow` で拒否する
+    /// （`fill` は一度も呼ばれない）。
     #[test]
     fn from_shape_fill_rejects_overflowing_shape() {
         let err = Tensor::<f32>::from_shape_fill(&[usize::MAX, 2], |_| 0.0).unwrap_err();
@@ -873,7 +806,7 @@ mod tests {
             }
         }
         // contiguous() 実体化後も同じ論理値を保つ（onnx-interop の
-        // permute(perm).contiguous() 置換パターンの回帰確認。#274）。
+        // permute(perm).contiguous() 置換パターンの回帰確認）。
         let pc = p.contiguous();
         assert!(pc.is_contiguous());
         for a in 0..2 {
@@ -1026,7 +959,7 @@ mod tests {
     }
 
     /// `host_slice()` は contiguous な場合 `Cow::Borrowed`（コピーなし）
-    /// を返す（イシュー #1335）。
+    /// を返す。
     #[test]
     fn host_slice_contiguous_is_borrowed_and_bit_exact() {
         let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[2, 3]).unwrap();
@@ -1035,11 +968,8 @@ mod tests {
         assert_eq!(&*view, t.as_slice().unwrap());
     }
 
-    /// `host_slice()` は非 contiguous（transpose 後）な場合 1 回だけ
-    /// 実体化した `Cow::Owned` を返し、`contiguous().as_slice()` と
-    /// bit 同一である（イシュー #1335 codex-review P2 是正: `contiguous()`
-    /// が新規確保した `Arc<Storage>` を `Arc::try_unwrap` で取り出す
-    /// ため二重コピーを経由しない）。
+    /// `host_slice()` は非 contiguous（transpose 後）な場合 1 回だけ実体化した `Cow::Owned` を返し、
+    /// `contiguous().as_slice()` と bit 同一である（二重コピーを経由しない）。
     #[test]
     fn host_slice_non_contiguous_is_owned_and_bit_exact() {
         let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[2, 3]).unwrap();
@@ -1055,7 +985,7 @@ mod tests {
         );
     }
 
-    // イシュー #1040: `as_view_slice` は非 contiguous view（transpose 後）
+    // `as_view_slice` は非 contiguous view（transpose 後）
     // でも storage の借用を返す（`backend-metal::layout::classify_2d` が
     // 分類した view をホスト側転置コピーなしで GPU へアップロードする
     // 受け渡し口）。
@@ -1108,10 +1038,8 @@ mod tests {
         assert_eq!(b.as_view_slice(), Some(&[1.0, 2.0, 3.0][..]));
     }
 
-    // Bugbot 指摘（PR #215）: transpose／内側軸を長さ 0 まで narrow した後の
-    // 空テンソル（numel == 0）が is_contiguous で誤って非連続と判定され、
-    // reshape が NonContiguousReshape を返す・as_slice が None を返す不具合の
-    // 回帰テスト。NumPy 方式では空テンソルは常に連続とみなす。
+    // transpose／内側軸を長さ 0 まで narrow した空テンソル（numel == 0）は連続とみなされる
+    // （NumPy 方式）。is_contiguous・reshape・as_slice の回帰テスト。
     #[test]
     fn empty_tensor_after_transpose_is_contiguous() {
         let t = Tensor::<f32>::zeros(&[0, 3]).unwrap();
@@ -1136,14 +1064,9 @@ mod tests {
         assert_eq!(r.shape(), &[0]);
     }
 
-    // Bugbot 指摘（PR #215 追加レビュー、commit 86822d6）: numel() == 0 の
-    // early return により is_contiguous は常に true を返すが、連続する
-    // narrow 呼び出しで offset が storage 長を超えて押し出された場合、
-    // as_slice が offset..offset で storage.data.get を呼ぶと start が
-    // 範囲外になり None を返し得る（is_contiguous == true なら as_slice が
-    // 必ず成功するという契約に反する）。offset を storage 長ぎりぎりまで
-    // 押し出す narrow を 2 段階（dim=1 で末尾まで、続けて dim=0 で 1 要素分）
-    // 適用し、offset > storage.len() の空テンソルを作って回帰させる。
+    // numel() == 0 でも is_contiguous == true なら as_slice は必ず成功する契約の回帰テスト。
+    // narrow を 2 段階（dim=1 で末尾まで、続けて dim=0 で 1 要素分）適用し、
+    // offset > storage.len() の空テンソルを作る。
     #[test]
     fn empty_tensor_with_offset_past_storage_len_as_slice_succeeds() {
         let t = Tensor::<f32>::zeros(&[1, 3]).unwrap();
@@ -1159,7 +1082,7 @@ mod tests {
         assert_eq!(n2.as_slice(), Some(&[][..]));
     }
 
-    // --- broadcast_to / broadcast_with（#12・TASK-1.4b） ---
+    // --- broadcast_to / broadcast_with ---
 
     #[test]
     fn broadcast_to_expands_row_vector_over_matrix() {

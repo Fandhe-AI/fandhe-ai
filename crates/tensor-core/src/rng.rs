@@ -1,46 +1,29 @@
-//! プロセス全体で共有されるグローバル決定的 RNG 契約
-//! （PyTorch `torch.manual_seed` 相当。イシュー #1724。親 #1602）。
+//! プロセス全体で共有されるグローバル決定的 RNG 契約（PyTorch `torch.manual_seed` 相当）。
 //!
 //! # 位置づけ
 //!
-//! `Tensor::zeros`／`ones`／`full`（`tensor.rs`）と同じ「ホスト側だけで
-//! 完結する生成系」レイヤーに属し、`BackendOps` を経由しない。将来の
-//! `randn`／`rand`／`randint`（イシュー #1725）は本モジュールの
-//! [`with_global_rng`] を通じて値を引く（ホスト生成 → デバイスへ
-//! アップロードする方式。#1602 本文の設計方針）。CUDA／Metal のデバイス
-//! 側乱数生成カーネルは対象外。`randn`／`rand`／`randint` は本イシュー
-//! （#1725）で実装済み（下記 §実装記録）。`data::DataLoader`（イシュー
-//! #1615）のシャッフルも本モジュールの [`with_global_rng`] を消費する
-//! （`docs/dataset-dataloader-design.md`）。
+//! `Tensor::zeros`／`ones`／`full`（`tensor.rs`）と同じ「ホスト側だけで完結する生成系」で、`BackendOps` を経由しない。
+//! `randn`／`rand`／`randint` と `data::DataLoader` のシャッフルは [`with_global_rng`] を通じて値を引く
+//! （ホスト生成 → デバイスへアップロード。`docs/dataset-dataloader-design.md`）。デバイス側乱数生成カーネルは対象外。
 //!
-//! # 既存の個別シード API との関係（独立した別機構）
+//! # 個別シード API との関係（独立した別機構）
 //!
-//! `autodiff::nn::Linear::new(.., seed: u64)`・`nn::rnn::RnnCell::new(..,
-//! seed)` 等は、呼び出しごとに新規の一時的な PRNG 状態
-//! （`autodiff::nn::init::Xorshift64Star`。本モジュールの
-//! [`Xorshift64Star`] を再利用する）を構築するローカルなシード方式で
-//! あり、本モジュールが提供するプロセスグローバルな状態
-//! （[`manual_seed`]／[`with_global_rng`]）とは**完全に独立**する。
-//! `manual_seed` を何度呼んでも `Linear::new(.., seed)` 等の出力は
-//! 変わらない（`crates/autodiff/src/nn/init.rs` の
-//! `linear_new_is_unaffected_by_global_manual_seed_state` で機構的に
-//! 固定している）。設計判断の詳細は `docs/rng-global-contract-design.md`。
+//! `autodiff::nn::Linear::new(.., seed)`・`nn::rnn::RnnCell::new(.., seed)` 等は、呼び出しごとに
+//! 新規の一時的な PRNG 状態（[`Xorshift64Star`] を再利用）を作るローカルなシード方式で、
+//! プロセスグローバルな [`manual_seed`]／[`with_global_rng`] とは**完全に独立**する
+//! （`crates/autodiff/src/nn/init.rs` の `linear_new_is_unaffected_by_global_manual_seed_state` で固定）。
+//! 詳細は `docs/rng-global-contract-design.md`。
 //!
 //! # スレッド安全性・再現性の範囲
 //!
-//! グローバル状態は `Mutex` で直列化するため複数スレッドから安全に
-//! 呼び出せるが、他スレッドと同時に [`manual_seed`]／[`with_global_rng`]
-//! を呼ぶと「どのスレッドの呼び出しが先に消費するか」は決まらないため、
-//! 単一スレッド内で完結する呼び出し列でない限り厳密な呼び出し順序の
-//! 再現性は保証しない（PyTorch のグローバル generator も同種の制約を
-//! 持つ。`docs/rng-global-contract-design.md` 参照）。
+//! グローバル状態は `Mutex` で直列化され複数スレッドから安全に呼べるが、他スレッドと同時に
+//! [`manual_seed`]／[`with_global_rng`] を呼ぶと消費順が決まらないため、単一スレッド内で完結する
+//! 呼び出し列でない限り厳密な順序の再現性は保証しない（PyTorch のグローバル generator も同種）。
 //!
 //! # 用途限定（重要）
 //!
-//! xorshift64* は暗号学的に安全な PRNG ではない。重み初期化・回帰
-//! テストの決定性確保・乱数テンソル生成には十分だが、鍵・トークン生成
-//! やその他セキュリティ用途には使用しないこと（OWASP A02 暗号化の
-//! 失敗の観点。`.claude/rules/security.md`）。
+//! xorshift64* は暗号学的に安全な PRNG ではない。重み初期化・回帰テストの決定性確保・乱数テンソル生成には十分だが、
+//! 鍵・トークン生成等のセキュリティ用途には使わないこと（OWASP A02。`.claude/rules/security.md`）。
 
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
@@ -48,13 +31,10 @@ use std::sync::{Mutex, OnceLock};
 use crate::error::ShapeError;
 use crate::tensor::{Tensor, checked_numel_for};
 
-/// xorshift64* 状態。`autodiff::nn::init::Xorshift64Star`（旧実装）・
-/// `bench-harness::rng::Xorshift64Star` と同一アルゴリズム
-/// （移植元: `docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/rng.rs`）。
-/// `bench-harness` 版は「ベンチ計測クレートに `autodiff`／`tensor-core`
-/// 本体コードから依存しない」という層構造上の理由（`autodiff::nn::init`
-/// モジュール冒頭コメント参照）で意図的に独立重複させたままとし、本
-/// モジュールでは統合しない。
+/// xorshift64* 状態。`autodiff::nn::init::Xorshift64Star`・`bench-harness::rng::Xorshift64Star` と同一アルゴリズム
+/// （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/rng.rs`）。
+/// `bench-harness` 版は層構造上の理由（`autodiff::nn::init` モジュール冒頭コメント参照）で
+/// 意図的に独立させており、本モジュールでは統合しない。
 pub struct Xorshift64Star {
     state: u64,
 }
@@ -113,8 +93,8 @@ fn global_state() -> &'static Mutex<Xorshift64Star> {
 }
 
 /// PyTorch `torch.manual_seed` 相当。プロセス全体で共有されるグローバル
-/// 決定的 RNG（[`with_global_rng`] 経由で将来の `randn`／`rand`／
-/// `randint`〈#1725〉が消費する）の状態を `seed` からやり直す。
+/// 決定的 RNG（[`with_global_rng`] 経由で `randn`／`rand`／
+/// `randint` が消費する）の状態を `seed` からやり直す。
 ///
 /// 既存の個別シード API（`nn::Linear::new(.., seed)` 等）とは独立した
 /// 別機構であり、本関数を呼んでもそれらの挙動には一切影響しない
@@ -127,7 +107,7 @@ pub fn manual_seed(seed: u64) {
 }
 
 /// グローバル RNG 状態への排他アクセスを与える内部アクセサ
-/// （`autodiff`／`facade` の乱数テンソル生成 API〈#1725〉が消費する）。
+/// （`autodiff`／`facade` の乱数テンソル生成 API が消費する）。
 ///
 /// `f` の実行中はロックを保持し続けるため、複数値を連続して引く一括
 /// 生成（例: `randn(shape)` が要素数分だけ値を引く操作）全体が他の
@@ -152,9 +132,8 @@ pub fn with_global_rng<R>(f: impl FnOnce(&mut Xorshift64Star) -> R) -> R {
 /// （[`From<ShapeError>`] 実装）、`low >= high` という範囲自体の不正は
 /// `ShapeError` の対象外（shape 不整合限定。`crates/tensor-core/src/error.rs`
 /// の `ShapeError` variant 一覧参照）であるため本型で新設する
-/// （イシュー #1725）。[`bernoulli`]／[`multinomial`]／[`normal`]・
-/// [`Generator`]（イシュー #2156）も同じ型を再利用し、確率・重み・
-/// `mean`／`std` の検証違反用に variant を追加する（下記）。
+/// [`bernoulli`]／[`multinomial`]／[`normal`]・[`Generator`] も同じ型を再利用し、
+/// 確率・重み・`mean`／`std` の検証違反用の variant を持つ（下記）。
 ///
 /// `#[non_exhaustive]`: `ShapeError` と同じ理由（公開 API 非破壊。
 /// `.claude/rules/security.md`）で後続の検査項目追加に備える。
@@ -167,13 +146,12 @@ pub enum RngError {
     InvalidRange { low: i32, high: i32 },
     /// [`bernoulli`]／[`multinomial`] が受け取る確率・重みの論理 index
     /// `index` が非有限、または `bernoulli` では `[0, 1]` の範囲外
-    /// （イシュー #2156）。乱数は一切消費しない（全要素の事前検証を
-    /// ロック取得前に終えてから抽選に入る契約）。
+    /// 乱数は一切消費しない（全要素の事前検証をロック取得前に終えてから抽選に入る契約）。
     InvalidProbability { index: usize },
     /// [`multinomial`]／[`normal`] の引数不正（`reason` は固定文言。
     /// `n == 0`・`n > i32::MAX`・行和が 0 以下・非復元抽出で
     /// `num_samples` が正の重みの個数を超える・`mean`／`std` が非有限・
-    /// `std < 0` 等。イシュー #2156）。乱数は一切消費しない。
+    /// `std < 0` 等）。乱数は一切消費しない。
     InvalidArgument { reason: &'static str },
 }
 
@@ -202,32 +180,23 @@ impl fmt::Display for RngError {
 
 impl std::error::Error for RngError {}
 
-/// 標準正規分布 `N(0, 1)` に従う乱数テンソルを生成する（PyTorch
-/// `torch.randn` 相当。イシュー #1725）。
+/// 標準正規分布 `N(0, 1)` に従う乱数テンソルを生成する（PyTorch `torch.randn` 相当）。
 ///
-/// [`with_global_rng`] を通じてホスト側だけで値を生成する
-/// （`BackendOps` を経由しない。#1602 本文の設計方針。デバイスへの
-/// 反映は `Tape::var` 等の既存アップロード経路が担う——本関数自体は
-/// デバイスに触れない）。乱数は微分不能な葉値であるため `Op`／`VJP`
-/// は追加しない（`torch.randn` にも勾配は無い）。
+/// [`with_global_rng`] を通じてホスト側だけで値を生成する（`BackendOps` を経由しない。デバイスへの反映は
+/// `Tape::var` 等の既存アップロード経路が担う）。乱数は微分不能な葉値のため `Op`／`VJP` は追加しない。
 ///
 /// # アルゴリズム・決定性の範囲
 ///
-/// Box–Muller 変換（`f64` 中間計算）で 2 値ずつ生成し、`numel` が
-/// 奇数の場合は最後の組の 2 値目を生成せずに切り捨てる（1 組につき
-/// `u1`／`u2` の抽選は必ず行うため、グローバル RNG が消費する抽選回数
-/// は `randn(&[5])` と `randn(&[6])` とで同一——`ceil(numel / 2)` 組。
-/// 差が出るのは出力へ書き出す要素数のみで、抽選後の状態は両者で一致
-/// する）。整数演算のみの
-/// [`rand`]／[`randint`] と異なり `ln`／`sin`／`cos`（libm 経由）を使う
-/// ため、本関数が保証する決定性は「同一プロセス・同一プラットフォーム
-/// 内での再現」に限る（クロスプラットフォームでの最下位 bit 一致は
+/// Box–Muller 変換（`f64` 中間計算）で 2 値ずつ生成し、`numel` が奇数なら最後の組の 2 値目を捨てる。
+/// 1 組ごとに `u1`／`u2` を必ず抽選するため、消費する抽選回数は `ceil(numel / 2)` 組で
+/// `randn(&[5])` と `randn(&[6])` とで同一（抽選後の状態も一致する）。
+/// 整数演算のみの [`rand`]／[`randint`] と異なり `ln`／`sin`／`cos`（libm 経由）を使うため、
+/// 決定性は「同一プロセス・同一プラットフォーム内での再現」に限る（クロスプラットフォームの最下位 bit 一致は
 /// 契約しない。`docs/rng-global-contract-design.md`）。
 ///
 /// # 用途限定
 ///
-/// xorshift64* は暗号学的に安全な PRNG ではない（モジュール冒頭
-/// コメント参照。OWASP A02）。
+/// xorshift64* は暗号学的に安全な PRNG ではない（モジュール冒頭コメント参照。OWASP A02）。
 pub fn randn(shape: &[usize]) -> Result<Tensor<f32>, ShapeError> {
     let numel = checked_numel_for::<f32>(shape)?;
     let data = with_global_rng(|rng| {
@@ -254,32 +223,24 @@ pub fn randn(shape: &[usize]) -> Result<Tensor<f32>, ShapeError> {
     Tensor::new(data, shape)
 }
 
-/// `[0, 1)` の一様分布に従う乱数テンソルを生成する（PyTorch
-/// `torch.rand` 相当。イシュー #1725）。設計方針は [`randn`] と同じ
-/// （ホスト生成のみ・`Op`／`VJP` なし）。24bit 精度の整数演算のみで
-/// 構成されるため、プラットフォーム横断で bit 同一の決定性を持つ
-/// （[`randn`] と異なりゴールデン値による回帰が可能。`tests` 参照）。
+/// `[0, 1)` の一様分布に従う乱数テンソルを生成する（PyTorch `torch.rand` 相当）。
+/// 設計方針は [`randn`] と同じ（ホスト生成のみ・`Op`／`VJP` なし）。24bit 精度の整数演算のみのため、
+/// プラットフォーム横断で bit 同一の決定性を持つ（[`randn`] と異なりゴールデン値による回帰が可能）。
 pub fn rand(shape: &[usize]) -> Result<Tensor<f32>, ShapeError> {
     let numel = checked_numel_for::<f32>(shape)?;
     let data = with_global_rng(|rng| (0..numel).map(|_| rng.next_unit_f32()).collect());
     Tensor::new(data, shape)
 }
 
-/// `[low, high)` の一様分布に従う整数乱数テンソルを生成する（PyTorch
-/// `torch.randint` 相当。イシュー #1725）。
+/// `[low, high)` の一様分布に従う整数乱数テンソルを生成する（PyTorch `torch.randint` 相当）。
 ///
-/// dtype は `i32`（本リポの index／targets 型契約——`Var::gather`／
-/// `index_select`／`cross_entropy` 等——に合わせる。PyTorch 既定の
-/// int64 とは異なる意図的な差異。`docs/rng-global-contract-design.md`）。
+/// dtype は `i32`（index／targets 型契約に合わせる。PyTorch 既定の int64 とは異なる意図的な差異。
+/// `docs/rng-global-contract-design.md`）。
 ///
-/// `low >= high`（空・逆転区間）は [`RngError::InvalidRange`] を返す。
-/// 剰余バイアスを避けるため rejection sampling（`zone` 未満の値のみ
-/// 採用）で一様性を保証する。`shape` の要素数積オーバーフロー・
-/// アロケーション不能なバイトサイズ（`i32` 換算で `Vec` の allocation
-/// 上限を超える shape）は乱数を一切消費せず [`RngError::Shape`] を
-/// 返す（クレート内共通の `checked_numel_for` によるロック取得前の
-/// 事前検査。OWASP A03/A04 相当の入力検証。イシュー #1725・PR #1815
-/// codex-review P1 是正）。
+/// `low >= high`（空・逆転区間）は [`RngError::InvalidRange`] を返す。剰余バイアスを避けるため
+/// rejection sampling（`zone` 未満の値のみ採用）で一様性を保証する。`shape` の要素数積オーバーフロー・
+/// アロケーション不能なバイトサイズは、乱数を消費せず [`RngError::Shape`] を返す
+/// （ロック取得前に `checked_numel_for` で事前検査する。OWASP A03/A04 相当の入力検証）。
 pub fn randint(low: i32, high: i32, shape: &[usize]) -> Result<Tensor<i32>, RngError> {
     if low >= high {
         return Err(RngError::InvalidRange { low, high });
@@ -312,7 +273,7 @@ pub fn randint(low: i32, high: i32, shape: &[usize]) -> Result<Tensor<i32>, RngE
 }
 
 /// `probs` の各要素を成功確率としてベルヌーイ分布からサンプルする
-/// （PyTorch `torch.bernoulli` 相当。イシュー #2156・親 #2131）。出力は
+/// （PyTorch `torch.bernoulli` 相当）。出力は
 /// `probs.shape()` と同じ shape で、各要素は厳密に `1.0` か `0.0`。
 ///
 /// 検証（ロック取得・抽選の前に全要素を検査する。`randint` と同じ
@@ -342,9 +303,8 @@ pub fn bernoulli(probs: &Tensor<f32>) -> Result<Tensor<f32>, RngError> {
     Tensor::new(data, shape).map_err(RngError::from)
 }
 
-/// [`bernoulli`]・[`Generator::bernoulli`] が共有する抽選本体（イシュー
-/// #2156）。検証済みの `input`（`[0, 1]` 範囲・有限であることを呼び出し
-/// 元が保証する）を受け取り、要素ごとに `rng` から 1 回抽選する。
+/// [`bernoulli`]・[`Generator::bernoulli`] が共有する抽選本体。検証済みの `input`
+/// （`[0, 1]` 範囲・有限であることを呼び出し元が保証する）を受け取り、要素ごとに `rng` から 1 回抽選する。
 fn bernoulli_core(rng: &mut Xorshift64Star, input: &[f32], numel: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(numel);
     for &p in input {
@@ -354,51 +314,29 @@ fn bernoulli_core(rng: &mut Xorshift64Star, input: &[f32], numel: usize) -> Vec<
     out
 }
 
-/// `weights` の各行から `num_samples` 個のカテゴリ添字をサンプルする
-/// （PyTorch `torch.multinomial` 相当。イシュー #2156・親 #2131）。
+/// `weights` の各行から `num_samples` 個のカテゴリ添字をサンプルする（PyTorch `torch.multinomial` 相当）。
 ///
-/// `weights` は rank 1（`[n]`。出力 `[num_samples]`）または rank 2
-/// （`[m, n]`。出力 `[m, num_samples]`）のみを受け付け、それ以外の rank
-/// は [`RngError::Shape`]（[`ShapeError::RankMismatch`]。`expected: 2`）
-/// を返す。出力 dtype は `i32`（本リポの index／targets 型契約に合わせる
-/// 意図的な差異。PyTorch 既定の int64 とは異なる）。
+/// `weights` は rank 1（`[n]`。出力 `[num_samples]`）または rank 2（`[m, n]`。出力 `[m, num_samples]`）のみ。
+/// それ以外は [`RngError::Shape`]（[`ShapeError::RankMismatch`]）。出力 dtype は `i32`。
 ///
-/// # 検証（全行を検証し終えてから抽選を始める）
+/// # 検証（全行を検証し終えてから抽選を始める。1 行でも通らなければ乱数を消費しない）
 ///
-/// - `n == 0`、または `n > i32::MAX as usize` は
+/// - `n == 0` または `n > i32::MAX as usize`: [`RngError::InvalidArgument`]。
+/// - 負・非有限の重み: [`RngError::InvalidProbability`]（`index` はフラット化した論理 index）。
+/// - 行和（`f64`）が `0.0` 以下、または `replacement == false` で `num_samples` がその行の正の重みの個数を超える:
 ///   [`RngError::InvalidArgument`]。
-/// - 負・非有限の重みは [`RngError::InvalidProbability`]（`index` は
-///   フラット化した論理 index）。
-/// - 行和（`f64` で計算）が `0.0` 以下は [`RngError::InvalidArgument`]。
-/// - `replacement == false` で `num_samples` がその行の正の重みの個数を
-///   超える場合も [`RngError::InvalidArgument`]（PyTorch と同じくエラー
-///   にする）。
+/// - `num_samples == 0` または `m == 0` は空テンソルを返し、乱数を消費しない。
 ///
-/// 検証を 1 行でも通らなければ乱数を一切消費しない。`num_samples == 0`
-/// または `m == 0` は空テンソルを返し同様に消費しない。
+/// # 抽出方式
 ///
-/// # 復元抽出（`replacement = true`）
+/// - 復元（`replacement = true`）: 行ごとに `f64` の累積和を index 順に作り、`u * total`
+///   （`u` は [`Xorshift64Star::next_unit_f64`]）以上となる最初のビンを採る。丸めで総和ちょうどに
+///   達した場合は最後の正の重みの index へ落とす。
+/// - 非復元: 1 サンプルごとに選んだ重みを `0.0` にして総和を取り直す（`O(num_samples * n)`）。
+///   総和が `0.0` 以下になっても panic せず [`RngError::InvalidArgument`] を返す。
+/// - 消費回数は `m * num_samples` 回（行優先順）。libm を通らず、プラットフォーム横断で bit 同一。
 ///
-/// 行ごとに `f64` の累積和を index 順に作り、`u * total`（`u` は
-/// [`Xorshift64Star::next_unit_f64`] の抽選）以上となる最初のビンを
-/// 採用する（丸めで総和ちょうどに達した場合は最後の正の重みの index へ
-/// 落とす防御を入れる）。
-///
-/// # 非復元抽出（`replacement = false`）
-///
-/// 1 サンプルごとに選んだ重みを `0.0` にして総和を取り直す
-/// （`O(num_samples * n)`）。終了性は事前検証で保証するが、それでも
-/// 総和が `0.0` 以下になった場合は panic せず [`RngError::InvalidArgument`]
-/// を返す防御を入れる。
-///
-/// いずれの方式も消費回数は `m * num_samples` 回（行優先順）で、加算・
-/// 乗算・比較のみで構成されるため libm を通らず、プラットフォーム横断で
-/// bit 同一の決定性を持つ。
-///
-/// # 用途限定
-///
-/// xorshift64* は暗号学的に安全な PRNG ではない（モジュール冒頭コメント
-/// 参照。OWASP A02）。
+/// xorshift64* は暗号学的に安全な PRNG ではない（OWASP A02。モジュール冒頭コメント参照）。
 pub fn multinomial(
     weights: &Tensor<f32>,
     num_samples: usize,
@@ -427,22 +365,13 @@ pub fn multinomial(
     Tensor::new(data, &out_shape).map_err(RngError::from)
 }
 
-/// [`multinomial`]・[`Generator::multinomial`] が共有する検証本体
-/// （イシュー #2156）。抽選本体（`multinomial_core_with_replacement`／
-/// `multinomial_core_without_replacement`）は両者ですでに共有していたが
-/// 検証ロジックは共有していなかったため、片方だけ検証条件を変更すると
-/// 挙動が分岐しうる問題があった。本関数へ切り出すことで両者を機構的に
-/// 同一に保つ。`weights` の shape 検証（rank 1 または 2 のみ許容）・
-/// 列数 `n` の範囲検証・作業用バッファ容量検証・行ごとの検証（有限性・
-/// 非負・総和が正・非復元抽出時の正の重みの個数）を行い、1 行でも
-/// 違反すれば乱数を一切消費せず [`RngError`] を返す（呼び出し元の契約）。
-/// 成功時は抽選本体が必要とする `(rows, n, out_shape)` を返す。
+/// [`multinomial`]・[`Generator::multinomial`] が共有する検証本体。検証条件を 1 箇所に集めて両者の挙動の分岐を防ぐ。
+/// `weights` の shape（rank 1 または 2 のみ）・列数 `n` の範囲・作業用バッファ容量・行ごとの検証
+/// （有限性・非負・総和が正・非復元抽出時の正の重みの個数）を行い、1 行でも違反すれば
+/// 乱数を消費せず [`RngError`] を返す。成功時は抽選本体が必要とする `(rows, n, out_shape)` を返す。
 ///
-/// `pub(crate)`（イシュー #2182）: `crate::data::WeightedRandomSampler`
-/// の構築時検証（RNG を消費しない事前検査）がこの検証本体をそのまま
-/// 再利用する（`crate::rng::multinomial` と機構的に同一の検証を保つ
-/// ため。上記 doc の「両者を機構的に同一に保つ」目的をさらに一段
-/// 外側の呼び出し元へも及ぼす）。
+/// `pub(crate)`: `crate::data::WeightedRandomSampler` の構築時検証（RNG を消費しない事前検査）も
+/// この検証本体を再利用し、`multinomial` と機構的に同一の検証を保つ。
 pub(crate) fn validate_multinomial(
     weights: &Tensor<f32>,
     num_samples: usize,
@@ -466,9 +395,8 @@ pub(crate) fn validate_multinomial(
         });
     }
 
-    // 作業用バッファ（行ごとの累積和・非復元抽出時の重みコピー）の
-    // 容量も乱数消費前に検査する（`randint` と同じ防御。
-    // イシュー #1725・PR #1815 codex-review P1 是正と同型の方針）。
+    // 作業用バッファ（行ごとの累積和・非復元抽出時の重みコピー）の容量も乱数消費前に検査する
+    // （`randint` と同じ防御）。
     let _ = checked_numel_for::<f64>(&[n])?;
 
     let input = weights.host_slice();
@@ -502,7 +430,7 @@ pub(crate) fn validate_multinomial(
     Ok((rows, n, out_shape))
 }
 
-/// [`multinomial`] の復元抽出本体（イシュー #2156）。検証済みの
+/// [`multinomial`] の復元抽出本体。検証済みの
 /// `row`（有限・非負・総和が正）から `num_samples` 個を独立に抽選し
 /// `out` へ追記する。累積和は `f64` で作る（プラットフォーム横断 bit
 /// 同一の決定性を保つため libm を経由しない）。
@@ -538,7 +466,7 @@ fn multinomial_core_with_replacement(
     }
 }
 
-/// [`multinomial`] の非復元抽出本体（イシュー #2156）。選んだ添字の重みを
+/// [`multinomial`] の非復元抽出本体。選んだ添字の重みを
 /// `0.0` にして総和を取り直しながら `num_samples` 個を抽選する
 /// （`O(num_samples * n)`）。終了性は呼び出し元の事前検証
 /// （`num_samples <= 正の重みの個数`）で保証するが、防御的に総和が
@@ -585,31 +513,23 @@ fn multinomial_core_without_replacement(
     }
 }
 
-/// 正規分布 `N(mean, std²)` に従う乱数テンソルを生成する（PyTorch
-/// `torch.normal` 相当。イシュー #2156・親 #2131）。引数順は
-/// [`randint`]（`low, high, shape`）に揃えて `mean, std, shape` とする。
+/// 正規分布 `N(mean, std²)` に従う乱数テンソルを生成する（PyTorch `torch.normal` 相当）。
+/// 引数順は [`randint`] に揃えて `mean, std, shape`。
 ///
-/// 検証: `mean` が有限、`std` が有限かつ `>= 0` であること
-/// （[`RngError::InvalidArgument`]）。出力容量は `checked_numel_for`
-/// で乱数消費前に検査する。
+/// 検証: `mean` が有限、`std` が有限かつ `>= 0`（[`RngError::InvalidArgument`]）。
+/// 出力容量は `checked_numel_for` で乱数消費前に検査する。
 ///
-/// アルゴリズムは [`randn`] と同じ Box–Muller（`f64` 中間計算）で、
-/// `z * std + mean` を最後に 1 回だけ `f32` へ downcast する。`std > 0`
-/// の場合、この式は `autodiff::nn::init::fill_normal` と同一のため両者は
-/// 同じ `manual_seed` の後で bit 一致する（`crates/autodiff/tests/
-/// random_parity.rs` で固定）。抽選消費数は `randn` と同じく
-/// `ceil(numel / 2)` 組で、`std == 0` でも同数を消費し値は厳密に `mean`
-/// になる（`z` は常に有限なので `z*0.0 + mean == mean`。`nn::init::normal`
-/// は `std == 0` で乱数を消費しない別契約であり、本関数とは意図的に異なる。
-/// 差分は `docs/rng-distributions-generator-decision.md` に記録する）。
+/// [`randn`] と同じ Box–Muller（`f64` 中間計算）で、`z * std + mean` を最後に 1 回だけ `f32` へ downcast する。
+/// `std > 0` では `autodiff::nn::init::fill_normal` と同一式のため、同じ `manual_seed` の後で bit 一致する
+/// （`crates/autodiff/tests/random_parity.rs`）。抽選消費数は `randn` と同じ `ceil(numel / 2)` 組で、
+/// `std == 0` でも同数を消費し値は厳密に `mean` になる（`nn::init::normal` は `std == 0` で消費しない別契約。
+/// `docs/rng-distributions-generator-decision.md`）。
 ///
-/// 決定性の範囲は [`randn`] と同じく「同一プロセス・同一プラットフォーム
-/// 内での再現」に限る（`ln`／`sin`／`cos` が libm 経由のため）。
+/// 決定性は [`randn`] と同じく「同一プロセス・同一プラットフォーム内での再現」に限る（libm 経由のため）。
 ///
 /// # 用途限定
 ///
-/// xorshift64* は暗号学的に安全な PRNG ではない（モジュール冒頭コメント
-/// 参照。OWASP A02）。
+/// xorshift64* は暗号学的に安全な PRNG ではない（モジュール冒頭コメント参照。OWASP A02）。
 pub fn normal(mean: f32, std: f32, shape: &[usize]) -> Result<Tensor<f32>, RngError> {
     if !mean.is_finite() {
         return Err(RngError::InvalidArgument {
@@ -626,10 +546,8 @@ pub fn normal(mean: f32, std: f32, shape: &[usize]) -> Result<Tensor<f32>, RngEr
     Tensor::new(data, shape).map_err(RngError::from)
 }
 
-/// [`normal`]・[`Generator::normal`] が共有する生成本体（イシュー
-/// #2156）。[`randn`]・`autodiff::nn::init::fill_normal` と同型の
-/// Box–Muller 実装（`f64` 中間計算・奇数 `numel` は最後の組の 2 値目を
-/// 切り捨てるが抽選自体は行う契約）。
+/// [`normal`]・[`Generator::normal`] が共有する生成本体。[`randn`]・`autodiff::nn::init::fill_normal` と
+/// 同型の Box–Muller 実装（`f64` 中間計算・奇数 `numel` は最後の組の 2 値目を切り捨てるが抽選自体は行う契約）。
 fn normal_core(rng: &mut Xorshift64Star, numel: usize, mean: f32, std: f32) -> Vec<f32> {
     let mean_f64 = f64::from(mean);
     let std_f64 = f64::from(std);
@@ -655,8 +573,7 @@ fn normal_core(rng: &mut Xorshift64Star, numel: usize, mean: f32, std: f32) -> V
 }
 
 /// プロセスグローバルな RNG（[`manual_seed`]／[`with_global_rng`]）とは
-/// 完全に独立した状態を持つ乱数源（PyTorch `torch.Generator` 相当。
-/// イシュー #2156・親 #2131）。
+/// 完全に独立した状態を持つ乱数源（PyTorch `torch.Generator` 相当）。
 ///
 /// 用途は「グローバル状態を汚さない再現可能なサンプリング」。
 /// [`Generator::new(seed)`](Self::new) と `manual_seed(seed)` の直後に
@@ -739,7 +656,7 @@ impl Generator {
 
     /// [`multinomial`] の Generator 版。グローバル RNG は消費しない。
     /// 検証本体は自由関数版と `validate_multinomial` を共有する
-    /// （イシュー #2156。ドリフト防止）。
+    /// （ドリフト防止）。
     pub fn multinomial(
         &mut self,
         weights: &Tensor<f32>,
@@ -954,15 +871,10 @@ mod tests {
         assert!(matches!(err, ShapeError::ElementCountOverflow));
     }
 
-    /// `shape = &[usize::MAX]` は要素数積（`usize` 積）としては
-    /// `usize::MAX` そのものでオーバーフローしないが、`f32`（4 バイト）
-    /// 換算では `numel * 4` が `Vec` の allocation 上限（`isize::MAX`
-    /// バイト）を超えるため、`Vec::with_capacity`／`collect` に到達すると
-    /// capacity overflow で panic する。事前の `checked_numel_for` が
-    /// バイトサイズ側も検査し、乱数を一切消費せず型付きエラーで拒否する
-    /// ことを確認する（イシュー #1725・PR #1815 codex-review P1 是正。
-    /// panic しないこと自体が本テストの主眼であり、そのままパニックすれば
-    /// `cargo test` がテストプロセスごと落ちて失敗として検出される）。
+    /// `shape = &[usize::MAX]` は要素数積としてはオーバーフローしないが、`f32` 換算では
+    /// `numel * 4` が `Vec` の allocation 上限（`isize::MAX` バイト）を超え、確保に到達すると
+    /// capacity overflow で panic する。事前の `checked_numel_for` がバイトサイズ側も検査し、
+    /// 乱数を消費せず型付きエラーで拒否することを確認する（panic すればテストプロセスごと落ちて検出される）。
     #[test]
     fn rand_rejects_capacity_overflow_without_consuming_rng() {
         let _guard = global_rng_test_lock()
