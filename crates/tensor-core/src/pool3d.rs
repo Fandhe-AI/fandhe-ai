@@ -1,40 +1,26 @@
 //! 3D プーリング（`max_pool3d`／`avg_pool3d`）のホスト参照カーネルの**単一情報源**
-//! （イシュー #2643・親 #2625「Phase 4」・ルート #2499。実装記録は
-//! `docs/autodiff-pool3d-ops-decision.md`）。
+//! （`docs/autodiff-pool3d-ops-decision.md`）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::pool3d_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）・
-//!   `autodiff::grad`（`Op::AvgPool3d` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::pool3d_max`／`pool3d_avg` がいずれも本モジュールの関数を直接呼ぶ。
-//!   窓の走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製せず、乖離を構造的に
-//!   排除する（`cumulative.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の
-//!   `Unsupported` から autodiff 側がこのホスト実装へフォールバックする。
-//! - 2D 版（[`crate::Pool2dParams`]・`docs/pooling-ops-design.md`）の決定を 3 軸へそのまま
-//!   一般化する。レイアウトは NCDHW 固定・rank 5 のみ。
+//! `autodiff::pool3d_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）・`autodiff::grad` の VJP・`backend-cpu` の
+//! `pool3d_max`／`pool3d_avg` が本モジュールを直接呼ぶ。窓の走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製しない
+//! （`cumulative.rs` と同じ方式）。2D 版（[`crate::Pool2dParams`]・`docs/pooling-ops-design.md`）の決定を 3 軸へ一般化し、
+//! レイアウトは NCDHW 固定・rank 5 のみ。
 //!
 //! # 数値契約
 //!
-//! - **Max**: 窓内を `kd` 外側 → `kh` → `kw` 内側の row-major で走査し、更新条件は
-//!   `v > best || (v.is_nan() && !best.is_nan())`（**タイ先勝ち**・NaN 伝播・最初の NaN の
-//!   索引が残る）。padding 位置は走査対象外。値は入力要素そのもの（bit 一致）。索引は
-//!   `(n, c)` 平面内の flat 添字 `d·H·W + h·W + w`（`i32`）。
-//! - **Avg**: 窓内（padding を除く）を row-major で `f64` へ昇格して逐次加算し、`f64` で
-//!   除算してから 1 回だけ `f32` へ downcast する（正規化統計・長軸縮約の `f64`
-//!   アキュムレータ契約。`.claude/rules/coding-rust.md`）。divisor は
-//!   `count_include_pad = true` なら `kD·kH·kW`、`false` なら有効要素数。
-//!   [`avg_pool3d_vjp_host`] は出力 major 走査で `f64` 配列へ加算し 1 回 downcast する。
-//! - 非有限入力は事前に拒否せず伝播する。`mul_add` は使わない（matmul 系 FMA 契約には
-//!   触れない）。
+//! - **Max**: 窓内を `kd`→`kh`→`kw` の row-major で走査し、更新条件は `v > best || (v.is_nan() && !best.is_nan())`
+//!   （**タイ先勝ち**・NaN 伝播・最初の NaN の索引が残る）。padding 位置は対象外。値は入力と bit 一致、
+//!   索引は `(n, c)` 平面内の flat 添字 `d·H·W + h·W + w`（`i32`）。
+//! - **Avg**: 窓内（padding を除く）を row-major で `f64` へ昇格して逐次加算し、`f64` で除算して 1 回だけ `f32` へ downcast する
+//!   （`.claude/rules/coding-rust.md`）。divisor は `count_include_pad = true` なら `kD·kH·kW`、`false` なら有効要素数。
+//!   [`avg_pool3d_vjp_host`] は出力 major 走査で `f64` 配列へ加算し 1 回 downcast。非有限入力は伝播し、`mul_add` は使わない。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状・パラメータの検査は [`Pool3dParams::new`] と [`pool3d_layout`] に集約し、確保より前に
-//! rank・空間軸 0・負分子・空窓・要素数／バイト数の `checked_*` を検査して型付きエラーで
-//! 拒否する。カーネルは入力スライス長を再検査し、窓座標を `checked_*` で逆算して
-//! `< in_len` を手動検査する。索引は `i32::try_from`（無検査 `as i32` を使わない）で変換する。
-//! `unsafe`／`get_unchecked` は使わない。
+//! [`Pool3dParams::new`] と [`pool3d_layout`] が確保前に rank・空間軸 0・負分子・空窓・要素数／バイト数の `checked_*` を検査して拒否する。
+//! カーネルは入力長を再検査し、窓座標を `checked_*` で逆算して `< in_len` を手動検査する。索引は `i32::try_from`。`unsafe`／`get_unchecked` は使わない。
 
 use crate::device::BackendError;
 use crate::error::ShapeError;

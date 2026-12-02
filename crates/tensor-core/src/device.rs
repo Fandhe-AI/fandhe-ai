@@ -1,39 +1,18 @@
-//! バックエンド抽象層のデバイス列挙・選択の共通入口（TASK-1.9a・#44）。
+//! バックエンド抽象層のデバイス列挙・選択の共通入口。
 //!
-//! `backend-cpu`／`backend-cuda`／`backend-metal` はいずれも `tensor-core` に
-//! 依存する（`crates/backend-cpu/Cargo.toml` 等）。3 バックエンドが「同一
-//! trait でデバイス列挙・選択できる」（#44 受け入れ条件）ためには、共通の
-//! trait 定義をこれら 3 クレートすべてが依存できる本クレートに置き、各
-//! バックエンドクレート側で実装する**依存逆転**構成を取る必要がある
-//! （`tensor-core` → `backend-*` の逆依存は作らない）。
+//! 3 バックエンド（`backend-cpu`／`backend-cuda`／`backend-metal`）が同一 trait で列挙・選択できるよう、
+//! 共通 trait を全クレートが依存する本クレートに置き、各バックエンド側で実装する（依存逆転。
+//! `tensor-core` → `backend-*` の逆依存は作らない）。
 //!
-//! シグネチャは `docs/public-api-design.md` §4.1（`Device`）・§4.4
-//! （`BackendError`）を正本としつつ、以下の点で同文書から拡張している
-//! （同文書「TASK-1.9 実装イシューで本文書との突合を行うこと」に対応。
-//! 突合結果は `docs/public-api-design.md` にも注記する）:
+//! シグネチャは `docs/public-api-design.md` §4.1（`Device`）・§4.4（`BackendError`）を正本とし、次の点で拡張する。
 //!
-//! - [`DeviceProvider`] trait・[`DeviceInfo`]・[`enumerate_all`]／
-//!   [`select_from`] ヘルパーを新規追加した。§4.1 の `Device::available()`
-//!   は `tensor-core` から 3 バックエンドを直接参照できないため本クレート
-//!   では実装せず、`enumerate_all` を同等機能として提供する。集約入口
-//!   （`Device::available()` をどの層で結線するか）は TASK-1.9c／1.9d
-//!   （#46／#47）へ引き継ぐ。
-//! - `BackendError` に §4.4 未記載の `DeviceUnavailable` variant を追加した
-//!   （不在デバイス・範囲外 ordinal の選択失敗を表す）。`BackendError` は
-//!   `#[non_exhaustive]` であり、§4.4 のコメントが「TASK-1.9 実装が進むに
-//!   つれ想定される実行時失敗の variant 追加を非破壊にするため」と明記して
-//!   おり、本追加はこれに整合する。
-//! - 既定デバイス選択ロジック（§4.1「既定選択の方針（未決事項）」・§6-2）は
-//!   実装しない。CUDA 既定有効化の構成決定はユーザー承認必須のため、本
-//!   イシューは列挙と明示選択のみを提供する。
+//! - [`DeviceProvider`]・[`DeviceInfo`]・[`enumerate_all`]／[`select_from`]: §4.1 の `Device::available()` は
+//!   本クレートから各バックエンドを直接参照できず実装しない。`enumerate_all` が同等機能を担う。
+//! - `BackendError::DeviceUnavailable`: 不在デバイス・範囲外 ordinal の選択失敗。`BackendError` は
+//!   `#[non_exhaustive]` なので variant 追加は非破壊。
+//! - 既定デバイス選択（§4.1・§6-2）は実装しない。構成決定はユーザー承認事項のため、列挙と明示選択だけを提供する。
 //!
-//! 0.14.0 で ROCm（`backend-rocm`）が 4 つ目の backend として加わり、
-//! [`Device::Rocm`] と [`select_from`] の `"rocm"` 腕を追加した（#3851、承認
-//! #3771）。facade への結線は #3853 で完了している。
-//!
-//! `DeviceBuffer`／`upload`／`download`（§4.2）は本イシューのスコープ外
-//! （TASK-1.9b・#45）。`BackendOps` カーネルディスパッチは
-//! `crate::backend_ops`（TASK-1.9c・#46）を参照。
+//! `DeviceBuffer`／`upload`／`download` は `crate::buffer`、カーネルディスパッチは `crate::backend_ops` を参照。
 
 use std::fmt;
 
@@ -350,8 +329,7 @@ pub enum BackendError {
         probe_error: String,
     },
     /// 対象 ordinal が別スレッドによる CUDA Graph capture 中であり、
-    /// 一時的に演算入口を拒否した（イシュー #1349・Cursor Bugbot 指摘・
-    /// PR #1390 是正。`backend-cuda::context_cache::begin_driver_call` の
+    /// 一時的に演算入口を拒否した（`backend-cuda::context_cache::begin_driver_call` の
     /// capture 排他制御が発行する）。
     ///
     /// `DeviceContextRetiring` と同様、この状態は capture を開始した

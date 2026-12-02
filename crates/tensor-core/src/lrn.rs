@@ -1,40 +1,28 @@
 //! LocalResponseNorm（`F.local_response_norm`）のホスト参照カーネルの**単一情報源**
-//! （イシュー #2646・親 #2625「Phase 4」・ルート #2499。実装記録は
-//! `docs/autodiff-lrn-weight-reparam-decision.md`）。
+//! （`docs/autodiff-lrn-weight-reparam-decision.md`）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::lrn_ops`（`BackendOps::lrn_forward` が `Unsupported` のときのホストフォール
-//!   バック）・`autodiff::grad`（`Op::LocalResponseNorm` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::lrn_forward` がいずれも本モジュールの関数を直接呼ぶ。窓定義・アキュムレータ
-//!   契約をクレート間で複製せず、乖離を構造的に排除する。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の `Unsupported` から
-//!   autodiff 側が本ホスト実装へフォールバックする。
+//! `autodiff::lrn_ops`（`BackendOps::lrn_forward` が `Unsupported` のときのホストフォールバック）・`autodiff::grad` の VJP・
+//! `backend-cpu` の `lrn_forward` が本モジュールを直接呼ぶ。窓定義・アキュムレータ契約をクレート間で複製しない。
 //!
 //! # 定義（PyTorch の実装に一致）
 //!
-//! 入力 `[N, C, *S]`（rank 3 以上。チャネル軸は dim 1）に対し
-//! `y_c = x_c / d_c^β`、`d_c = k + (α / size) · S_c`、`S_c = Σ_{j ∈ W(c)} x_j²`、
-//! `W(c) = [c − ⌊size/2⌋, c + ⌊(size−1)/2⌋] ∩ [0, C)`。**除数は境界でも常に `size`**（ゼロ
-//! padding を数える）。**偶数 `size` は前後非対称**（前 `size/2`・後 `(size−1)/2`）。
+//! 入力 `[N, C, *S]`（rank 3 以上。チャネル軸は dim 1）に対し `y_c = x_c / d_c^β`、`d_c = k + (α / size) · S_c`、
+//! `S_c = Σ_{j ∈ W(c)} x_j²`、`W(c) = [c − ⌊size/2⌋, c + ⌊(size−1)/2⌋] ∩ [0, C)`。**除数は境界でも常に `size`**（ゼロ padding を数える）。
+//! **偶数 `size` は前後非対称**。
 //!
 //! # 数値契約
 //!
-//! 窓内の二乗和は要素を**先に `f64` へ昇格してから二乗**し index 順に `f64` で蓄積する
-//! （`f32` のまま二乗すると有限入力でも溢れうるため。`.claude/rules/coding-rust.md`）。`d`・
-//! `d^β`（`f64::powf`）・除算まで `f64` のまま、最後に 1 回だけ `f32` へ downcast する。窓和は
-//! スライディング差分にせず窓ごとに直接加算する（非負和の引き算による桁落ちを避ける）。
-//! `mul_add` は使わない（matmul 系 FMA 契約には触れない）。
-//! VJP は `dx_m = g_m·d_m^{−β} − (2αβ/size)·x_m·Σ_{c ∈ W'(m)} g_c·x_c·d_c^{−β−1}`、
-//! `W'(m) = [m − ⌊(size−1)/2⌋, m + ⌊size/2⌋] ∩ [0, C)`（forward 窓の反転。偶数 `size` で
-//! forward と異なる）。要素積 `g_c·x_c` は `f32` で確定してから `f64` へ昇格する
-//! （`grad.rs::rmsnorm_vjp_rows` と同じ契約形）。非有限入力は拒否せず伝播する。
+//! 窓内の二乗和は要素を**先に `f64` へ昇格してから二乗**し、index 順に `f64` で蓄積する（`f32` のまま二乗すると有限入力でも溢れうる。
+//! `.claude/rules/coding-rust.md`）。`d`・`d^β`（`f64::powf`）・除算も `f64` で、最後に 1 回だけ `f32` へ downcast する。窓和は
+//! スライディング差分にせず窓ごとに直接加算する（桁落ち回避）。`mul_add` は使わない。VJP は `dx_m = g_m·d_m^{−β} −
+//! (2αβ/size)·x_m·Σ_{c ∈ W'(m)} g_c·x_c·d_c^{−β−1}`（`W'(m)` は forward 窓の反転）で、`g_c·x_c` は `f32` で確定してから `f64` へ昇格する。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! パラメータは [`LrnParams::new`]、形状は [`lrn_layout`]（rank・要素数／バイト数の
-//! `checked_*`）で確保より前に検査する。カーネルは入力スライス長を再検査し、窓端を
-//! `saturating_sub`／`min` で手動クリップする。`unsafe`／`get_unchecked` は使わない。
+//! [`LrnParams::new`] と [`lrn_layout`]（rank・要素数／バイト数の `checked_*`）が確保前に検査する。カーネルは入力長を再検査し、
+//! 窓端を `saturating_sub`／`min` で手動クリップする。`unsafe`／`get_unchecked` は使わない。
 
 use crate::device::BackendError;
 use crate::error::ShapeError;

@@ -1,10 +1,9 @@
 //! PoC-v2-1（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/`）のテンソル型
-//! 確定事項に対する productize 後 API の突合テスト（TASK-1.4d・#14）。
+//! 確定事項に対する productize 後 API の突合テスト。
 //!
 //! `tensor-core` は PoC-v2-1 の `code/rust/src/tensor.rs`（`Vec<T>` 直接
 //! 所有・`usize` strides）を「`Arc<Storage<T>>` + `offset` + `isize`
-//! strides」構成へ productize したもの（`tensor.rs` 冒頭コメント・issue
-//! #182 コメント 2026-08-05）。本ファイルは PoC の 5 テストベクタ
+//! strides」構成へ productize したもの（`tensor.rs` 冒頭コメント）。本ファイルは PoC の 5 テストベクタ
 //! （row-major strides・実行時 shape 検査・NumPy ブロードキャスト規則・
 //! broadcast add 期待値・非互換 shape 拒否）を公開 API 経由で再現し、
 //! productize 前後の等価性を固定する。

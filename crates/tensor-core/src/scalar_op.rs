@@ -1,100 +1,23 @@
-//! `ScalarUnaryOp`／`ScalarBinaryOp`: 1 対の dispatch メソッド
-//! （[`crate::BackendOps::scalar_unary`]／[`crate::BackendOps::
-//! scalar_binary`]）へスカラー elementwise 演算を集約する enum
-//! （イシュー #1634・親 #1592）。
+//! `ScalarUnaryOp`／`ScalarBinaryOp`: 1 対の dispatch メソッド（[`crate::BackendOps::scalar_unary`]／
+//! [`crate::BackendOps::scalar_binary`]）へスカラー elementwise 演算を集約する enum。
 //!
-//! # 動機
+//! `BackendOps` の elementwise 面は 5 演算固定で、演算追加のたびに trait メソッド・3 バックエンド実装・VJP が
+//! 要る。演算種別を `#[non_exhaustive]` enum で表し、既定 [`crate::device::BackendError::Unsupported`] の
+//! dispatch へ集約して、追加を「variant を足す」だけにする（`docs/scalar-op-dispatch-design.md`）。
 //!
-//! `docs/compat-feature-gap.md` §2.4 が指摘するとおり、`BackendOps` の
-//! elementwise 面は `add`／`mul`／`relu`／`exp`／`tanh` の 5 演算固定で、
-//! 演算を 1 つ足すごとに trait メソッド追加＋3 バックエンド実装＋VJP
-//! 追加が必要になる構造だった。本モジュールは演算種別を
-//! `#[non_exhaustive]` enum で表し、1 対の dispatch メソッド（既定
-//! [`crate::device::BackendError::Unsupported`]）へ集約することで、
-//! 新しい演算の追加を「enum に variant を足す」だけで済む形にする。
+//! - 既存 `BinaryElementwiseOp`／`UnaryElementwiseOp` は [`crate::DeviceBuffer`] 常駐専用で「ホスト版と bit 同一・
+//!   broadcast なし」という狭い契約を持つ。本 enum はホスト `Tensor` 入出力・broadcast・超越関数を含み契約が違うため別 enum。
+//! - forward 数式の単一情報源は [`ScalarUnaryOp::apply`]／[`ScalarBinaryOp::apply`]。CPU 参照実装・`autodiff` の
+//!   ホストフォールバック・単体テストがここへ委譲する。CUDA／Metal は `Unsupported` からホスト参照実装へフォールバックする。
+//! - 区分定数（`Floor`／`Ceil`／`Round`／`Sign`・`IsNan`／`IsInf`／`IsFinite`）は [`ScalarUnaryOp::is_piecewise_constant`] が `true`。
+//!   `autodiff::grad` は `0 * inf = NaN` 汚染を避けてゼロ勾配を直接生成する（`ScalarBinaryOp::is_comparison` と同型）。
+//! - 三角・双曲線（`Atan2` を含む）は `f32` 標準ライブラリの同名関数で、定義域外・極・overflow は IEEE 754 のまま伝播する。
+//! - 判定 3 種は `1.0`／`0.0` の f32 マスクを返す。`NanToNum { nan, posinf, neginf }` は有限入力で恒等・非有限入力で定数のため
+//!   区分定数ではなく、NaN を伝播しない最初の kind。置換値が NaN だと派生 `PartialEq` は自分自身と等しくならない（`Clamp` と同じ）。
+//! - 活性化（`Selu`／`Celu`／`Softsign`／`Hardsigmoid`／`LogSigmoid`）は NaN 伝播・`±inf` は IEEE のまま。定数は
+//!   [`SELU_ALPHA`]／[`SELU_SCALE`]。[`hardsigmoid_grad`] は導関数の判定と傾きの単一情報源で、`autodiff::grad` が要素選択に使う。
 //!
-//! # 既存 `BinaryElementwiseOp`／`UnaryElementwiseOp`（イシュー #1584）
-//! との違い
-//!
-//! 既存の 2 enum は [`crate::BackendOps::binary_elementwise_device`]／
-//! [`crate::BackendOps::unary_elementwise_device`]（[`crate::DeviceBuffer`]
-//! 常駐 dispatch）専用で、「ホスト版（`add`／`mul`／`relu`／`exp`／
-//! `tanh`）と同一カーネルにより bit 同一」「shape 完全一致限定
-//! （broadcast 非対応）」という狭い契約を持つ。本 enum はホスト
-//! `Tensor` 入出力・`add`／`mul` と同じ broadcast 意味論・超越関数
-//! （REQ-2 統一複合判定の対象）を含み契約が異なるため、既存 2 enum への
-//! variant 追加ではなく別の enum として新設する。
-//!
-//! [`crate::DeviceBuffer`] 常駐版の ScalarOp dispatch は本イシューの
-//! スコープ外（`docs/scalar-op-dispatch-design.md` §8 スコープ外事項。
-//! 必要なら `.claude/rules/out-of-scope-tracking.md` に従い別イシュー）。
-//!
-//! # forward 数式の単一情報源
-//!
-//! [`ScalarUnaryOp::apply`]／[`ScalarBinaryOp::apply`] が forward 数式の
-//! 単一情報源（`.claude/rules/code-comment-style.md`「数式の実体を
-//! 二重管理しない」）である。CPU 参照実装（`backend-cpu::
-//! scalar_elementwise`）・`autodiff` のホストフォールバック（`autodiff::
-//! eval::scalar`）・本モジュールの単体テストがいずれもここへ委譲する。
-//!
-//! # スコープ（親 #1592 の分担）
-//!
-//! 本イシュー（#1634）は enum 定義・`BackendOps` dispatch メソッド
-//! （既定 `Unsupported`）・CPU 参照実装・`autodiff` の VJP 接続まで。
-//! CUDA／Metal のカーネル実装は #1635／#1636 の担当で、既定の
-//! `Unsupported` のまま残る。`Var` の公開メソッド（`sub`／`div`／
-//! `pow`／…）は #1593、活性化（GELU／SiLU／…）は #1595 の担当。
-//! 設計判断の全体は `docs/scalar-op-dispatch-design.md` を参照。
-//!
-//! ## イシュー #2145 で追加した 7 variant
-//!
-//! `Floor`／`Ceil`／`Round`／`Sign`／`Reciprocal`／`Rsqrt`／`Erf`
-//! （`PowScalar` は #1634 で既に定義済みのため対象外。入口関数
-//! `pow_scalar` の追加のみ #2145 が担当）。区分定数 4 種
-//! （`Floor`／`Ceil`／`Round`／`Sign`）は [`ScalarUnaryOp::
-//! is_piecewise_constant`] が `true` を返し、`autodiff::grad` 側で
-//! upstream `inf`／`NaN` による `0 * inf = NaN` 汚染を避けるゼロ勾配
-//! 直接生成へ分岐する（`ScalarBinaryOp::is_comparison` と同型。PR
-//! #1823 の教訓）。CUDA／Metal のカーネル実装は本イシューのスコープ
-//! 外で、既定の `Unsupported` のままホスト参照実装へフォールバックする
-//! （`docs/autodiff-scalar-unary-ops-decision.md` 参照）。
-//!
-//! ## イシュー #2634 で追加した 9 variant
-//!
-//! 単項 8 種（`Atan`／`Asin`／`Acos`／`Sinh`／`Cosh`／`Asinh`／`Acosh`／
-//! `Atanh`）と 2 項 1 種（`ScalarBinaryOp::Atan2`）。forward は `f32`
-//! 標準ライブラリの同名関数をそのまま使い、定義域外・極・overflow は
-//! IEEE 754 のまま伝播する（マスクも panic もしない。`Tan`／`Log` と同
-//! 規約）。区分定数ではないので `is_piecewise_constant`／
-//! `is_comparison` は `false`。CUDA／Metal は既定 `Unsupported` から
-//! ホスト参照実装へフォールバックする（`docs/autodiff-trig-ops-decision.md`）。
-//!
-//! ## イシュー #2635 で追加した 4 variant（非有限値の判定・置換）
-//!
-//! `IsNan`／`IsInf`／`IsFinite`（`1.0`／`0.0` の f32 マスクを返す。bool 化は
-//! `autodiff::nonfinite_ops` が既存 cast 経路で行う）と
-//! `NanToNum { nan, posinf, neginf }`（`torch.nan_to_num` 相当。置換値は
-//! 解決済みの `f32`）。判定 3 種は区分定数（`is_piecewise_constant` が
-//! `true`）で、`NanToNum` は有限入力で恒等・非有限入力で定数のため区分
-//! 定数ではない（勾配は有限入力のみ 1。`autodiff::grad` に専用腕）。
-//! **`NanToNum` は NaN を伝播しない最初の kind** で、置換値が NaN の場合
-//! `PartialEq`（派生）は自分自身と等しくならない（`Clamp` と同じ性質）。
-//! CUDA／Metal は既定 `Unsupported` からホスト参照実装へフォールバックする
-//! （`docs/autodiff-nonfinite-ops-decision.md`）。
-//!
-//! ## イシュー #2649 で追加した 5 variant（活性化）
-//!
-//! `Selu`／`Celu { alpha }`／`Softsign`／`Hardsigmoid`／`LogSigmoid`
-//! （PyTorch `F.selu`／`F.celu`／`F.softsign`／`F.hardsigmoid`／
-//! `F.logsigmoid` 相当）。forward は [`ScalarUnaryOp::apply`] が単一情報源
-//! で、`NaN` は伝播し、`±inf`・巨大有限入力は IEEE のまま（panic・マスク
-//! なし）。いずれも区分定数ではない（`is_piecewise_constant` は `false`）。
-//! SELU の定数は [`SELU_ALPHA`]／[`SELU_SCALE`]（PyTorch と同値）。
-//! Hardsigmoid の導関数は [`hardsigmoid_grad`] が判定と傾きの単一情報源で、
-//! `autodiff::grad` が乗算を経由せず要素選択に使う（`0 * inf = NaN` 汚染の
-//! 回避。PR #1823・#2145 と同類型）。CUDA／Metal は既定 `Unsupported` から
-//! ホスト参照実装へフォールバックする
-//! （`docs/autodiff-activation-scalar-ops-decision.md`）。
+//! variant ごとの決定記録は `docs/autodiff-scalar-unary-ops-decision.md` ほか `docs/` の autodiff 決定記録。
 
 /// SELU の `alpha`（PyTorch `torch.nn.SELU` と同値。イシュー #2649）。
 pub const SELU_ALPHA: f64 = 1.673_263_242_354_377_2;
@@ -353,14 +276,10 @@ impl ScalarUnaryOp {
             Self::Gelu => gelu_erf(x),
             Self::GeluTanh => gelu_tanh_approx(x),
             Self::Silu => x * sigmoid_stable(x),
-            // `x * relu6(x + 3.0) / 6.0` は乗算 `x * relu6(...)` を
-            // 先に評価するため、恒等領域（`x >= 3.0` で
-            // `relu6(x+3.0) == 6.0`）の大きな `x`（例: `1e38`）で
-            // `x * 6.0` が `f32` の範囲を overflow して `inf` になる
-            // （本来の値は `x` そのもの）。`relu6(...) / 6.0` を先に
-            // 計算して `[0.0, 1.0]` の範囲へ収めてから `x` に掛ける
-            // 順序へ変更する（非恒等領域でも数学的に同値だが丸め順序は変わりうる。
-            // PR #1686 codex-review 指摘 P2）。
+            // `x * relu6(x + 3.0) / 6.0` は `x * relu6(...)` を先に評価するため、恒等領域（`x >= 3.0`）の
+            // 大きな `x`（例: `1e38`）で `x * 6.0` が overflow して `inf` になる（本来の値は `x`）。
+            // `relu6(...) / 6.0` を先に計算して `[0.0, 1.0]` に収めてから `x` に掛ける
+            // （非恒等領域でも数学的に同値だが丸め順序は変わりうる）。
             Self::Hardswish => x * (relu6(x + 3.0) / 6.0),
             Self::LeakyRelu { negative_slope } => {
                 if x >= 0.0 {
@@ -373,13 +292,9 @@ impl ScalarUnaryOp {
                 if x > 0.0 {
                     x
                 } else {
-                    // `alpha * (x.exp() - 1.0)` は `x` が `0` に近い
-                    // 場合に `x.exp()` が `1.0` へ丸まり桁落ちする
-                    // （`alpha` が大きいと相対誤差が拡大する。例:
-                    // `x=-1e-8, alpha=1e8` で `-1.0` にならず `0.0` に
-                    // なる）。`f32::exp_m1`（`exp(x) - 1` を桁落ちなく
-                    // 計算する標準ライブラリ関数）へ置き換える
-                    // （PR #1686 codex-review 指摘 P2）。
+                    // `alpha * (x.exp() - 1.0)` は `x` が `0` に近いと `x.exp()` が `1.0` へ丸まり桁落ちする
+                    // （`alpha` が大きいと相対誤差が拡大。例: `x=-1e-8, alpha=1e8` で `-1.0` にならず `0.0` になる）。
+                    // 桁落ちしない `f32::exp_m1` を使う。
                     alpha * x.exp_m1()
                 }
             }
@@ -387,15 +302,10 @@ impl ScalarUnaryOp {
                 if x * beta > threshold {
                     x
                 } else {
-                    // `(1.0 + (beta * x).exp()).ln()` は `(beta * x)`
-                    // が大きく負のとき `(beta * x).exp()` が `1.0` の
-                    // ulp（約 `1.19e-7`）近傍まで小さくなり、`1.0 + …`
-                    // の加算で桁落ちする（例: `beta=1e-6,
-                    // threshold=20, x=-15000000` で正しい値
-                    // `0.305902` の代わりに `0.357628` を返していた）。
-                    // `f32::ln_1p`（`ln(1+y)` を `y` が小さくても桁落ち
-                    // なく計算する標準ライブラリ関数）へ置き換える
-                    // （PR #1686 codex-review 指摘 P2）。
+                    // `(1.0 + (beta * x).exp()).ln()` は `(beta * x)` が大きく負のとき `exp` が `1.0` の
+                    // ulp（約 `1.19e-7`）近傍まで小さくなり、`1.0 + …` の加算で桁落ちする
+                    // （例: `beta=1e-6, threshold=20, x=-15000000` で正しい値 `0.305902` が `0.357628` になる）。
+                    // `y` が小さくても桁落ちしない `f32::ln_1p` を使う。
                     (beta * x).exp().ln_1p() / beta
                 }
             }
@@ -482,12 +392,10 @@ impl ScalarUnaryOp {
                     x
                 } else {
                     // `expm1` で `x` が 0 近傍の桁落ちを避ける（`Elu` と同方針）。
-                    // 比・`expm1`・積を `f64` で計算し 1 回だけ `f32` へ
-                    // downcast する。`f32` の `x / alpha` は大きな `alpha`
-                    // （例 `x = -1e-10`・`alpha = 3e38`）で 0 へ
-                    // アンダーフローし出力が `-0.0` になるため、受理する
-                    // `alpha` 全範囲で値を保つ（PR #2794 codex 指摘。
-                    // 勾配係数 `eval::scalar` の Celu も同じ `f64` 方針）。
+                    // 比・`expm1`・積を `f64` で計算し 1 回だけ `f32` へ downcast する。
+                    // `f32` の `x / alpha` は大きな `alpha`（例 `x = -1e-10`・`alpha = 3e38`）で
+                    // 0 へアンダーフローし出力が `-0.0` になるため、受理する `alpha` 全範囲で値を保つ
+                    // （勾配係数 `eval::scalar` の Celu も同じ `f64` 方針）。
                     let a = alpha as f64;
                     (a * (x as f64 / a).exp_m1()) as f32
                 }
@@ -509,12 +417,10 @@ impl ScalarUnaryOp {
 
     /// `x` に依らず勾配が恒等的に `0`（区分定数）な kind か判定する
     /// （`ScalarBinaryOp::is_comparison` と同型。イシュー #2145）。
-    /// 呼び出し元（`autodiff::grad::vjp` の `Op::ScalarUnary` 分岐）が
-    /// 比較演算と同じ理由でこの判定を使う: 区分定数の勾配を
-    /// `vjp_elementwise_mul(upstream, 0 係数)` 経由で計算すると、
-    /// `upstream` が `inf`／`NaN` を含む場合に `0.0 * inf = NaN` へ
-    /// 汚染されうる（PR #1823 codex-review 指摘と同じ類型）ため、乗算を
-    /// 経由せず各入力 shape のゼロテンソルを直接返す経路へ分岐させる。
+    /// `autodiff::grad::vjp` の `Op::ScalarUnary` 分岐が比較演算と同じ理由でこの判定を使う。
+    /// 区分定数の勾配を `vjp_elementwise_mul(upstream, 0 係数)` で計算すると、`upstream` が
+    /// `inf`／`NaN` を含む場合に `0.0 * inf = NaN` で汚染されうるため、乗算を経由せず
+    /// 各入力 shape のゼロテンソルを直接返す。
     pub fn is_piecewise_constant(self) -> bool {
         matches!(
             self,
@@ -607,14 +513,10 @@ impl ScalarBinaryOp {
         }
     }
 
-    /// `Gt`／`Ge`／`Lt`／`Le`／`Eq`／`Ne` の 6 種か判定する。呼び出し元
-    /// （`autodiff::grad::vjp` の `Op::ScalarBinary` 分岐）が比較演算の
-    /// VJP を「係数ゼロを upstream に乗算する」経路ではなく「各入力
-    /// shape のゼロテンソルを直接返す」経路へ分岐させるために使う
-    /// （codex-review 指摘・PR #1823: 比較演算は区分定数で勾配が常に
-    /// 恒等的にゼロのため、乗算経由だと upstream が `inf`／`NaN` の
-    /// とき `0.0 * inf = NaN` で汚染されうる。直接ゼロ生成なら
-    /// upstream の値に関わらず常に有限のゼロを返せる）。
+    /// `Gt`／`Ge`／`Lt`／`Le`／`Eq`／`Ne` の 6 種か判定する。`autodiff::grad::vjp` の
+    /// `Op::ScalarBinary` 分岐が、比較演算の VJP を「係数ゼロを upstream に乗算する」経路ではなく
+    /// 「各入力 shape のゼロテンソルを直接返す」経路へ分岐させるために使う。比較は区分定数で勾配が
+    /// 恒等的にゼロのため、乗算経由だと upstream が `inf`／`NaN` のとき `0.0 * inf = NaN` で汚染されうる。
     pub fn is_comparison(self) -> bool {
         matches!(
             self,
@@ -732,13 +634,10 @@ pub fn gelu_tanh_grad(x: f32) -> f32 {
     const C: f32 = 0.797_884_6; // sqrt(2 / pi)
     let u = C * (x + 0.044_715 * x * x * x);
     let tanh_u = u.tanh();
-    // `sech^2(u) = 1 - tanh(u)^2`。`|x|` が極端に大きい（例: `1e20`）
-    // と `x*x*x`／`x*x` が overflow して `du_dx` が `inf` になる一方、
-    // `u` も同時に飽和し `tanh_u` が厳密に `±1.0` になって
-    // `sech2 == 0.0` になる。この場合ガードなしだと `0.0 * inf` で
-    // `NaN` が生じる（PR #1686 codex-review 指摘 P2）。`sech2 == 0.0`
-    // （飽和済み）のときは第 2 項を解析的な極限値である `0.0` として
-    // 扱い、`du_dx` の evaluation 自体を経由しない。
+    // `sech^2(u) = 1 - tanh(u)^2`。`|x|` が極端に大きい（例: `1e20`）と `x*x*x`／`x*x` が
+    // overflow して `du_dx` が `inf` になる一方、`u` も飽和して `sech2 == 0.0` になる。
+    // ガードなしだと `0.0 * inf` で `NaN` が生じるため、`sech2 == 0.0`（飽和済み）のときは
+    // 第 2 項を解析的な極限値 `0.0` とし、`du_dx` を評価しない。
     let sech2 = 1.0 - tanh_u * tanh_u;
     let second_term = if sech2 == 0.0 {
         0.0
@@ -1085,10 +984,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // PR #1686 codex-review 指摘 P2 の回帰テスト（極端な入力での
-    // NaN／overflow を有限入力から生まないこと。
-    // `docs/scalar-op-dispatch-design.md`「PR #1686 codex-review／Bugbot
-    // 指摘の是正」参照）。
+    // 極端な入力でも NaN／overflow を有限入力から生まないことの回帰テスト
+    // （`docs/scalar-op-dispatch-design.md`）。
     // ---------------------------------------------------------------------
 
     #[test]

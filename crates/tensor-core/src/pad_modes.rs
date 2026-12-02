@@ -1,35 +1,26 @@
-//! `pad` の非定数モード（reflect／replicate／circular）のホスト参照カーネルの
-//! **単一情報源**（イシュー #2642・親 #2625。実装記録は
-//! `docs/autodiff-pad-modes-decision.md`）。
+//! `pad` の非定数モード（reflect／replicate／circular）のホスト参照カーネルの**単一情報源**
+//! （`docs/autodiff-pad-modes-decision.md`）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::pad_ops::pad_with_mode`（`BackendOps::pad_modes_forward` が
-//!   `Unsupported` のときのホストフォールバック）・`autodiff::grad`
-//!   （`Op::PadMode` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::pad_modes_forward` がいずれも本モジュールの関数を直接呼ぶ。
-//!   添字写像・蓄積契約をクレート間で複製せず、乖離を構造的に排除する
-//!   （`cumulative.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の
-//!   `Unsupported` から autodiff 側がこのホスト実装へフォールバックする。
-//! - 定数埋めの既存 `BackendOps::pad`／`ops_shape::pad_out_shape` は変更しない
-//!   （出力 shape の算出は `pad_out_shape` を再利用する）。
+//! - `autodiff::pad_ops::pad_with_mode`（`BackendOps::pad_modes_forward` が `Unsupported` のときの
+//!   ホストフォールバック）・`autodiff::grad` の VJP・`backend-cpu` の `pad_modes_forward` が本モジュールを
+//!   直接呼ぶ。添字写像・蓄積契約をクレート間で複製しない（`cumulative.rs` と同じ方式）。
+//! - 定数埋めの既存 `BackendOps::pad`／`ops_shape::pad_out_shape` は別系統で、出力 shape の算出は
+//!   `pad_out_shape` を再利用する。
 //!
 //! # 数値契約
 //!
-//! 3 モードはすべて「軸ごとの添字写像」で、forward は算術を含まない純粋な
-//! コピー（`out[o] = x[map(o)]`）。値は入力要素そのもので **bit 完全一致**
-//! （`-0.0`・NaN payload・`±inf` も保存）。backward は添字が重複する
-//! scatter-add（`d_x[map(o)] += g[o]`）で、入力要素ごとに `f64` アキュムレータへ
-//! 出力の行優先順で蓄積し、最後に 1 回だけ `f32` へ downcast する
-//! （`.claude/rules/coding-rust.md` の勾配長軸縮約の規定）。蓄積順が固定の
-//! ため結果は run-to-run で bit 一致する。matmul 系 FMA 契約には触れない。
+//! 3 モードはすべて軸ごとの添字写像で、forward は算術を含まない純粋なコピー（`out[o] = x[map(o)]`）。
+//! 値は入力要素そのもので **bit 完全一致**（`-0.0`・NaN payload・`±inf` も保存）。backward は添字が重複する
+//! scatter-add（`d_x[map(o)] += g[o]`）で、入力要素ごとに `f64` アキュムレータへ出力の行優先順で蓄積し、
+//! 最後に 1 回だけ `f32` へ downcast する（`.claude/rules/coding-rust.md` の勾配長軸縮約）。
+//! 蓄積順が固定のため run-to-run で bit 一致する。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! [`pad_modes_layout`] が rank 一致・出力要素数／バイト数のオーバーフロー・
-//! モード別の pad 上限を確保より前に検査し、型付きエラー（[`PadModeError`]）で
-//! 拒否する。カーネルはスライス長を再検査し、入力アクセスは `get` による検査付き
+//! [`pad_modes_layout`] が確保前に rank 一致・出力要素数／バイト数のオーバーフロー・モード別の pad 上限を検査し、
+//! [`PadModeError`] で拒否する。カーネルはスライス長を再検査し、入力アクセスは `get` による検査付き
 //! （`unsafe`／`get_unchecked` は使わない）。
 
 use crate::device::BackendError;

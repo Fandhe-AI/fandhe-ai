@@ -1,57 +1,28 @@
 //! `Tensor<T>` の値表示（`Debug`／`Display`）実装。
 //!
-//! `tensor.rs` の `#[derive(Debug)]` は `shape`/`strides`/`offset`/
-//! `Storage { len }` の構造情報のみを出力し値が見えないため、facade
-//! 利用者（`fandhe_ai::Tensor` は `pub use` の再エクスポート経由で本
-//! モジュールの実装へそのまま到達する。facade 側に新規公開アイテムは
-//! 追加しない）向けに PyTorch の `print(t)` 相当の debuggability を
-//! 補うモジュール（イシュー #1754）。
+//! `tensor.rs` の `#[derive(Debug)]` は構造情報（`shape`/`strides`/`offset`/`Storage { len }`）しか出さず値が
+//! 見えない。facade 利用者（`fandhe_ai::Tensor` は再エクスポート経由で本実装へ到達する）向けに、PyTorch の
+//! `print(t)` 相当の debuggability を補う。
 //!
-//! `Tape: Debug` は既存の公開契約（`docs/public-api-design.md` §7）で
-//! あり、`Tape`/`Var`/`Op` は多数の `Tensor` を保持しうるため、値の
-//! 出力は必ず要素数上限つきで打ち切る。打ち切りは 2 段構えで、総出力
-//! サイズと走査コストの双方を shape に依らず有界にする
-//! （`.claude/rules/security.md` A04 DoS 観点。レビュー指摘で判明した
-//! 元設計の穴と是正内容はコードレビュー #1754 追加修正を参照）:
+//! `Tape: Debug` は公開契約（`docs/public-api-design.md` §7）で、`Tape`/`Var`/`Op` は多数の `Tensor` を保持しうる。
+//! そのため値の出力は必ず打ち切り、総出力サイズと走査コストを shape に依らず有界にする
+//! （`.claude/rules/security.md` A04 DoS 観点）。
 //!
-//! 1. 軸ごとの打ち切り（[`FMT_MAX_ELEMS`]／[`FMT_EDGE_ITEMS`]。可読性
-//!    目的）: `numel() > FMT_MAX_ELEMS` のとき、長さが
-//!    `2 * FMT_EDGE_ITEMS` を超える軸だけを先頭・末尾のみへ省略する。
-//!    **この基準だけでは軸ごとの長さが全て `2 * FMT_EDGE_ITEMS` 以下の
-//!    高階テンソル（例: `shape = [2; 20]`。`numel` は 100 万超だが全軸
-//!    長 2）で 1 軸も打ち切られず、出力が無制限に増大しうる**（元設計
-//!    の穴。当初は「有界」と誤って記載していた）。
-//! 2. 総出力要素数のグローバル上限（本修正で追加。[`render_axis`]／
-//!    [`render_axis_display`] の各呼び出し先頭で共有カウンタを検査し、
-//!    軸ごとの打ち切りが効かない形状でも総リーフ出力数を
-//!    `FMT_MAX_ELEMS` 以下に強制する。カウンタ枯渇後の呼び出しは
-//!    サブツリー全体を再帰せず即座に `"..."` を書いて返るため、走査
-//!    コストも `O(FMT_MAX_ELEMS * rank)` に有界となる）。
+//! 1. 軸ごとの打ち切り（[`FMT_MAX_ELEMS`]／[`FMT_EDGE_ITEMS`]。可読性目的）: `numel() > FMT_MAX_ELEMS` のとき、
+//!    長さが `2 * FMT_EDGE_ITEMS` を超える軸だけを先頭・末尾のみへ省略する。**これだけでは全軸長が
+//!    `2 * FMT_EDGE_ITEMS` 以下の高階テンソル（例: `shape = [2; 20]`）で 1 軸も打ち切られず、出力が無制限に増える。**
+//! 2. 総出力要素数のグローバル上限: [`render_axis`]／[`render_axis_display`] の各呼び出し先頭で共有カウンタを検査し、
+//!    総リーフ出力数を `FMT_MAX_ELEMS` 以下に強制する。枯渇後は再帰せず `"..."` を書いて返るため、走査コストも
+//!    `O(FMT_MAX_ELEMS * rank)` に有界。
 //!
-//! **さらに、空テンソル（`numel() == 0`）は 2 の総量予算だけでは
-//! 塞げない別経路を持つ**: `budget` は末端（leaf）到達時のみ減算する
-//! 設計のため、非末端軸に長さ 0 の軸を含む shape
-//! （例: `shape = [1_000_000_000, 0]`）では末端へ一度も到達せず
-//! `budget` が枯渇しないまま、長さ 0 の軸へ descend する直前の軸の
-//! 要素数だけ空の内側配列 `"[]"` を書き続ける（本例では 10 億回。
-//! `Display` は `is_empty()` を再帰前に判定して打ち切っていたが
-//! `Debug`（[`DataPreview::fmt`]）側に同等のガードが無かったのが
-//! 原因。コードレビュー #1754 追加修正で判明・是正: `DataPreview::fmt`
-//! の先頭で `is_empty()` を判定し、非末端軸への descend 自体を発生
-//! させずに打ち切る）。
+//! 空テンソル（`numel() == 0`）は 2 の予算（末端到達時のみ減算）では塞げない。非末端軸に長さ 0 の軸を含む shape
+//! （例: `[1_000_000_000, 0]`）は末端へ到達せず `budget` が枯渇しないまま、空の内側配列 `"[]"` を書き続けるため、
+//! `Display` と [`DataPreview::fmt`] の先頭で `is_empty()` を判定し、非末端軸への descend 自体を避ける。
+//! rank が極端に大きいテンソル（例: `shape = [1; 100_000]`）は再帰が rank に比例してスタックオーバーフローしうるため、
+//! [`FMT_MAX_RENDER_RANK`] で rank を検査し、超過時は再帰せず代替テキストを返す（`Tensor::new` に rank 上限は無い）。
 //!
-//! 加えて、rank 自体が極端に大きいテンソル（例: `shape = [1; 100_000]`。
-//! `numel == 1` のため上記どちらの打ち切りも発動しないが、再帰の深さが
-//! rank に比例しスタックオーバーフローしうる）に対しては
-//! [`FMT_MAX_RENDER_RANK`] で rank 自体を検査し、超過時は再帰へ入らず
-//! 代替テキストを返す（`Tensor::new`／`shape` に rank 上限はないため
-//! 表示側で独立に守る必要がある。#1681 の checkpoint 反復化と同種の
-//! 「非信頼な深さでの再帰を避ける」設計判断）。
-//!
-//! 値の走査は `Tensor::get(&[usize])` による論理インデックス順（stride
-//! 走査）で行う。これにより `transpose`/`narrow`/`broadcast_to`
-//! （stride 0）等の view も、対応する `contiguous()` と同一の値列で
-//! 表示され、表示のためだけの中間バッファを確保しない。
+//! 値の走査は `Tensor::get(&[usize])` による論理インデックス順で行う。`transpose`/`narrow`/`broadcast_to`
+//! （stride 0）等の view も `contiguous()` と同一の値列で表示され、中間バッファを確保しない。
 
 use crate::element::Element;
 use crate::tensor::Tensor;
@@ -319,14 +290,10 @@ impl<T: Element + std::fmt::Display> std::fmt::Display for Tensor<T> {
         f.write_str("tensor(")?;
         if self.is_empty() {
             // 空テンソル（rank 0 は `numel() == 1` のため到達しない）は
-            // 値から shape を復元できないため、常に `shape=` を付す
-            // （1 次元・多次元とも同じ規則。実装計画 §3.2 参照）。
-            // `shape` 自体は `self.shape()` を無条件に `{:?}` で出力する
-            // と rank に比例して出力サイズが増大する（例: 先頭軸 0・
-            // 残り 100,000 軸長 1 の shape で約 30 万文字。
-            // コードレビュー #1876 P2 指摘）。`Debug` 実装と同じ
-            // `SlicePreview` を経由し、rank に依らず出力サイズを
-            // 有界にする。
+            // 値から shape を復元できないため、常に `shape=` を付す（1 次元・多次元とも同じ規則）。
+            // `self.shape()` を無条件に `{:?}` で出すと rank に比例して出力が増大する
+            // （先頭軸 0・残り 100,000 軸長 1 の shape で約 30 万文字）。`Debug` 実装と同じ
+            // `SlicePreview` を経由し、rank に依らず出力サイズを有界にする。
             f.write_str("[]")?;
             write!(f, ", shape={:?}", SlicePreview(self.shape()))?;
         } else if self.rank() == 0 {
@@ -484,14 +451,10 @@ mod tests {
 
     #[test]
     fn debug_empty_huge_leading_axis_does_not_hang() {
-        // レビュー指摘の再現条件そのもの: shape の先頭軸が巨大
-        // （10 億）でも 2 軸目が 0 長のため `numel() == 0` となり、
-        // 実データ確保は発生しない。`is_empty()` の早期打ち切りが
-        // 無ければ非末端軸（axis=0）の `for i in 0..len` ループが
-        // 末端へ一度も到達せず `budget` を消費しないまま「軸長 0 の
-        // 内側配列 `[]`」を 10 億回書き続ける DoS 経路になっていた
-        // （`.claude/rules/security.md` A04 観点）。本テストは出力が
-        // 定数時間・定数サイズで完了することを固定する回帰テスト。
+        // shape の先頭軸が巨大（10 億）でも 2 軸目が 0 長のため `numel() == 0` で、実データ確保は発生しない。
+        // `is_empty()` の早期打ち切りが無いと、非末端軸（axis=0）のループが末端へ到達せず `budget` を
+        // 消費しないまま「軸長 0 の内側配列 `[]`」を 10 億回書き続ける DoS 経路になる
+        // （`.claude/rules/security.md` A04）。出力が定数時間・定数サイズで完了することを固定する。
         let t: Tensor<f32> = Tensor::new(vec![], &[1_000_000_000, 0]).unwrap();
         let s = format!("{:?}", t);
         assert!(s.contains("data: []"), "{s}");
@@ -524,15 +487,11 @@ mod tests {
 
     #[test]
     fn display_empty_huge_rank_shape_field_is_bounded() {
-        // コードレビュー PR #1876 P2 指摘の再現条件: 空テンソル
-        // （先頭軸 0）で残り軸数が極端に大きい shape（本例では
-        // 100,000 軸・rank 100,001）を `Display`（`tensor(...)`）で
-        // 出力しても、`shape=` 部分は `debug_empty_huge_rank_shape_field_is_bounded`
-        // と同じ `SlicePreview` 経由の打ち切りにより出力サイズが
-        // rank に依らず有界であることを固定する（是正前は
-        // `write!(f, ", shape={:?}", self.shape())` が `Vec<usize>` の
-        // 素の `Debug` を無条件出力しており、本例で約 30 万文字を
-        // 出力しうる `.claude/rules/security.md` A04 観点の穴だった）。
+        // 空テンソル（先頭軸 0）で残り軸数が極端に大きい shape（本例では 100,000 軸・rank 100,001）
+        // を `Display`（`tensor(...)`）で出力しても、`shape=` 部分は
+        // `debug_empty_huge_rank_shape_field_is_bounded` と同じ `SlicePreview` 経由の打ち切りで、
+        // 出力サイズが rank に依らず有界であることを固定する
+        // （素の `{:?}` で shape を出すと本例で約 30 万文字になる。`.claude/rules/security.md` A04）。
         let mut shape = vec![0usize];
         shape.extend(std::iter::repeat_n(1usize, 100_000));
         let t: Tensor<f32> = Tensor::new(vec![], &shape).unwrap();
@@ -608,18 +567,14 @@ mod tests {
 
     #[test]
     fn truncation_bounds_output_when_no_single_axis_exceeds_edge_items() {
-        // レビュー指摘（イシュー #1754）の再現ケース: 軸ごとの打ち切り
-        // （`len > 2 * FMT_EDGE_ITEMS`）は各軸長が 2 の rank 20 テンソル
-        // （numel = 2^20 = 1,048,576）では 1 度も発動しない
-        // （`2 <= 2 * FMT_EDGE_ITEMS`）。修正前はここで出力が
-        // 5MB 超・打ち切りマーカーなしに膨張していた。グローバル予算
-        // （`FMT_MAX_ELEMS`）がこのケースを打ち切ることを確認する。
+        // 軸ごとの打ち切り（`len > 2 * FMT_EDGE_ITEMS`）は、各軸長が 2 の rank 20 テンソル
+        // （numel = 2^20）では 1 度も発動しない（`2 <= 2 * FMT_EDGE_ITEMS`）。
+        // グローバル予算（`FMT_MAX_ELEMS`）がこのケースを打ち切ることを確認する。
         let t = Tensor::new(vec![0.0f32; 1 << 20], &[2; 20]).unwrap();
         let s = format!("{}", t);
         assert!(s.contains("..."), "{s}");
         // 総リーフ出力数は `FMT_MAX_ELEMS`（1000）以下に抑えられるため、
-        // 要素・カンマ・ネストの記号を含めても数万バイト程度で収まる
-        // （5MB という修正前の実測値とは桁が異なることを確認する）。
+        // 要素・カンマ・ネストの記号を含めても数万バイト程度で収まる。
         assert!(s.len() < 50_000, "output too long: {} bytes", s.len());
 
         let dbg = format!("{:?}", t);

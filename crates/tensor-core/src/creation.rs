@@ -1,44 +1,25 @@
-//! 決定的テンソル生成ユーティリティ（PyTorch `torch.arange`／
-//! `torch.linspace`／`torch.eye`／`torch.zeros_like`／`torch.ones_like`
-//! 相当。イシュー #1726。親 #1602）。
+//! 決定的テンソル生成ユーティリティ（PyTorch `torch.arange`／`torch.linspace`／`torch.eye`／
+//! `torch.zeros_like`／`torch.ones_like` 相当）。
 //!
 //! # 位置づけ
 //!
-//! `Tensor::zeros`／`ones`／`full`（`tensor.rs`）と同じ「ホスト側だけで
-//! 完結する生成系」レイヤーに属し、`rng.rs`（[`crate::rng`]）の
-//! `randn`／`rand`／`randint` と並ぶ非乱数版のカウンターパートである。
-//! `BackendOps` を経由せず、`Op`／VJP も追加しない（本モジュールが
-//! 生成する値はいずれも微分不能な葉値であり、`torch.arange` 等に勾配が
-//! 無いのと同じ理由。#1602 本文の設計方針）。生成した [`Tensor`] は
-//! 既存の `Tape::var` アップロード経路でデバイスへ反映する。
-//!
-//! # 受入基準テンプレートの非適用（#1602 ツリー共通の注記）
-//!
-//! `#1602` 系列の他イシュー（例: 正規化・活性化関数の追加）が前提とする
-//! 「`Op` 追加・`BackendOps` メソッド追加・`Var` メソッド追加・VJP 実装・
-//! バックエンド間 parity テスト」という受入基準テンプレートは、本モジュール
-//! （[`crate::rng`] の `randn`／`rand`／`randint` と同じ理由）には適用され
-//! ない。「parity」は「ホスト生成 → CPU `Tape::var` アップロードの bit
-//! 完全一致」＋ CUDA／Metal `#[ignore]` round-trip（`crates/facade/tests/
-//! creation_tensor_generation.rs`）で満たす——バックエンド別カーネルが
-//! 存在しないため REQ-2 複合判定の対象自体が無い（`docs/
-//! rng-global-contract-design.md` §11 に集約して記録する）。
+//! `Tensor::zeros`／`ones`／`full`（`tensor.rs`）と同じホスト側だけで完結する生成系レイヤーで、
+//! [`crate::rng`] の `randn`／`rand`／`randint` の非乱数版にあたる。`BackendOps` を経由せず、
+//! `Op`／VJP も持たない（生成値は微分不能な葉値で、`torch.arange` 等に勾配が無いのと同じ）。
+//! 生成した [`Tensor`] は `Tape::var` のアップロード経路でデバイスへ反映する。
+//! バックエンド別カーネルが無いため REQ-2 複合判定の対象外で、parity は「ホスト生成 → CPU
+//! `Tape::var` アップロードの bit 完全一致」と CUDA／Metal の `#[ignore]` round-trip で満たす
+//! （`docs/rng-global-contract-design.md` §11）。
 //!
 //! # 数値契約
 //!
-//! - [`arange`]：長さを `f64` 中間計算（`ceil((end − start) / step)`）で
-//!   求め、各要素は `(start as f64 + i as f64 * step as f64) as f32`
-//!   （PyTorch CPU の `accscalar_t = double` と同じ方式）。IEEE 基本演算
-//!   ＋ `ceil` のみで構成されるため、プラットフォーム横断で bit 同一
-//!   （`rand` と同じくゴールデン値テストが可能）。
-//! - [`linspace`]：PyTorch の 2 分割方式（前半は `start + i·step`、
-//!   後半は `end − (steps − 1 − i)·step`。`step` は `f64`）を用い、
-//!   先頭が `start`・末尾が `end` と bit 一致することを契約する。
-//! - [`eye`]：`i / n == i % n` を満たす要素のみ `T::one()`、他は
-//!   `T::zero()`。
-//! - [`zeros_like`]／[`ones_like`]：`like` の shape のみを引き継ぎ、
-//!   strides（転置・broadcast view 由来の stride 0 等）は一切保存しない
-//!   新規 contiguous バッファを返す。
+//! - [`arange`]: 長さを `f64` 中間計算（`ceil((end − start) / step)`）で求め、各要素は
+//!   `(start as f64 + i as f64 * step as f64) as f32`（PyTorch CPU の `accscalar_t = double` と同方式）。
+//!   IEEE 基本演算と `ceil` のみなので、プラットフォーム横断で bit 同一。
+//! - [`linspace`]: PyTorch の 2 分割方式（前半は `start + i·step`、後半は `end − (steps − 1 − i)·step`。
+//!   `step` は `f64`）。先頭が `start`・末尾が `end` と bit 一致する。
+//! - [`eye`]: `i / n == i % n` を満たす要素のみ `T::one()`、他は `T::zero()`。
+//! - [`zeros_like`]／[`ones_like`]: `like` の shape のみ引き継ぎ、strides は保存しない新規 contiguous バッファ。
 
 use crate::element::Element;
 use crate::error::ShapeError;
@@ -155,11 +136,9 @@ pub fn linspace(start: f32, end: f32, steps: usize) -> Result<Tensor<f32>, Creat
     let half = numel / 2;
     let data: Vec<f32> = (0..numel)
         .map(|i| {
-            // 端点（i == 0 / i == numel - 1）は算術式を経由せず start／end を
-            // そのまま返す。算術式（例: start + 0 * step）は符号付きゼロを
-            // 保持しない（-0.0 + 0.0 == +0.0）ため、端点が符号付きゼロの
-            // ときドキュメント契約（先頭が start・末尾が end と bit 一致）
-            // を破る（codex-review 指摘・イシュー #1726 PR #1832）。
+            // 端点（i == 0 / i == numel - 1）は算術式を経由せず start／end をそのまま返す。
+            // 算術式（start + 0 * step）は符号付きゼロを保てず（-0.0 + 0.0 == +0.0）、
+            // 先頭が start・末尾が end と bit 一致する契約を破る。
             if i == 0 {
                 start
             } else if i == numel - 1 {
@@ -326,10 +305,8 @@ mod tests {
 
     #[test]
     fn linspace_negative_zero_endpoint_preserves_sign() {
-        // codex-review 指摘（イシュー #1726 PR #1832）: 端点を算術式
-        // （start + 0*step 等）で生成すると符号付きゼロ（-0.0）が
-        // +0.0 になり、ドキュメント契約（先頭/末尾が入力と bit 一致）
-        // に反する。to_bits() で符号込みの bit 一致を検証する。
+        // 端点を算術式（start + 0*step 等）で生成すると符号付きゼロ（-0.0）が +0.0 になり、
+        // ドキュメント契約（先頭/末尾が入力と bit 一致）に反する。to_bits() で符号込みで検証する。
         let t = linspace(-0.0f32, 1.0, 2).unwrap();
         assert_eq!(t.get(&[0]).unwrap().to_bits(), (-0.0f32).to_bits());
         assert_eq!(t.get(&[1]).unwrap().to_bits(), 1.0f32.to_bits());

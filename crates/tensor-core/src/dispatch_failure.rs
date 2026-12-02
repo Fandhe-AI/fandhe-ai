@@ -1,39 +1,19 @@
-//! バックエンド跨ぎで共有する遅延失敗トークン（イシュー #1017・
-//! `docs/backend-metal-command-batching-design.md` §3.7）。
+//! バックエンド跨ぎで共有する遅延失敗トークン（`docs/backend-metal-command-batching-design.md` §3.7）。
 //!
-//! Metal のコマンドバッファ共有バッチ（`backend-metal::context::
-//! MetalContext::encode`／`synchronize`）は複数 dispatch を 1 個の
-//! コマンドバッファへまとめ、GPU 側の実行時エラー（fault・OOM・
-//! discarded work）は `waitUntilCompleted` 後の状態検査でしか判明しない。
-//! エラーが判明する時点（ホスト実体化: `download`／`zero_fill`／`Drop`）
-//! と、その原因となった dispatch を発行した呼び出し元
-//! （`fandhe_ai_autodiff::optim::device_store::DeviceParamStore`）が
-//! 別の呼び出しであるため、dispatch 発行時に本セルを**同一ロック区間で**
-//! 登録しておき、バッチ実行完了検査時にそこへ書き込むことで、呼び出し元
-//! が次回のエントリ検査（`DeviceParamStore::check_not_poisoned`）で
-//! 確実に検出できるようにする（登録漏れが起こる「encode 後に別 API で
-//! 登録する」方式は採用しない。設計文書 §3.7 (2)）。
+//! Metal のコマンドバッファ共有バッチは複数 dispatch を 1 個のコマンドバッファへまとめる。GPU 側の
+//! 実行時エラー（fault・OOM・discarded work）は `waitUntilCompleted` 後の状態検査でしか判明せず、
+//! 判明時点（ホスト実体化: `download`／`zero_fill`／`Drop`）の呼び出しは、原因の dispatch を発行した
+//! 呼び出し元（`DeviceParamStore`）と別になる。そこで dispatch 発行時に本セルを同一ロック区間で
+//! 登録し、バッチ完了検査時に書き込む。呼び出し元は次回のエントリ検査
+//! （`DeviceParamStore::check_not_poisoned`）で確実に検出できる。encode 後に別 API で登録する
+//! 方式は登録漏れが起こるため採らない（設計文書 §3.7 (2)）。
 //!
-//! [`crate::backend_ops::BackendOps::sgd_step_device_tracked`]
-//! （デフォルトメソッド。非破壊拡張）の追加引数として渡す。実際に
-//! 登録・検査するのは Metal 実装（`backend-metal::ops::
-//! MetalBackendOps::sgd_step_device_tracked`）のみで、CPU は同期実行の
-//! ため実行時エラーが即座に判明し本セルを使わない。CUDA はイシュー
-//! #1013（`docs/backend-cuda-async-execution-design.md` §5）でカーネル
-//! 起動直後の都度 `synchronize()` を除去し非同期実行契約へ移行したが、
-//! 本セルは使わず `backend-cuda::context_cache` 独自の ordinal 単位
-//! poison 状態機械（`Phase::Poisoned`・`BackendError::
-//! DeviceContextPoisoned` 等）で遅延エラーを表現する。同状態機械の
-//! 演算入口（`ops.rs`・`memory.rs` の `BackendOps`／`MemoryOps` 実装
-//! 境界）への結線（`begin_driver_call`／`observe_driver_result`／
-//! `observe_cuda_result` の呼び出し）は PR #1064（イシュー #1013 の
-//! codex-review P0 指摘への対応）で完了した。起動後の非同期実行時
-//! エラーは、それを最初に観測した driver 呼び出し（同一 ordinal 上の
-//! 別演算でもよい）の時点で ordinal 単位に poison 化され、以降の
-//! `begin_driver_call` が fail-closed に拒否する（`device_store.rs`・
-//! `backend_ops.rs` の同趣旨の注記を参照）。ただし poison からの
-//! **回復**（`context_cache::invalidate_with` を実 CUDA クロージャで
-//! 呼び出す経路）は #1062 へ引き継いだままである。
+//! [`crate::backend_ops::BackendOps::sgd_step_device_tracked`]（デフォルトメソッド）の追加引数として渡す。
+//! 登録・検査するのは Metal 実装のみで、CPU は同期実行のためエラーが即座に判明し本セルを使わない。
+//! CUDA は本セルを使わず、`backend-cuda::context_cache` の ordinal 単位 poison 状態機械
+//! （`Phase::Poisoned`・`BackendError::DeviceContextPoisoned`）で遅延エラーを表す。最初に観測した
+//! driver 呼び出しの時点で ordinal 単位に poison 化され、以降の `begin_driver_call` が fail-closed に
+//! 拒否する。poison からの回復（`context_cache::invalidate_with`）は未結線。
 
 use std::sync::{Arc, Mutex};
 

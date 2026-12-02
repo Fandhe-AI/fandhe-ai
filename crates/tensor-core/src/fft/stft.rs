@@ -1,42 +1,26 @@
-//! `stft`／`istft`（短時間フーリエ変換とその逆変換）のホスト参照カーネルと
-//! 検査付きパラメータ型の**単一情報源**（イシュー #2633・親 #2630。実装記録は
-//! `docs/autodiff-fft-ops-decision.md` §13）。
+//! `stft`／`istft`（短時間フーリエ変換とその逆変換）のホスト参照カーネルと検査付きパラメータ型の
+//! **単一情報源**（`docs/autodiff-fft-ops-decision.md` §13）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `fft.rs` の子モジュール（`fft::stft`）。フレームごとの変換は親モジュールの
-//!   既存カーネル（[`rfft_host`]／[`rfft_vjp_host`]／[`irfft_host`]／
-//!   [`irfft_vjp_host`]）を `[B·T, n_fft]` レイアウトで呼ぶだけで、マージ済み
-//!   カーネルの演算順序は変えない。本モジュールが持つのは「フレーム切り出し・
-//!   端パディング・窓掛け・重畳加算・窓包絡による除算」の添字計算だけである。
-//! - `autodiff::fft_ops`（`BackendOps::fft_stft`／`fft_istft` が `Unsupported`
-//!   のときのホストフォールバック）・`autodiff::grad`（VJP）・`backend-cpu` の
-//!   `CpuBackendOps::fft_stft`／`fft_istft` がいずれも本モジュールの関数を直接
-//!   呼ぶ（座標・総和順序をクレート間で複製せず乖離を構造的に排除する）。
-//! - 複素数は末尾次元 2 の `f32` 実テンソル `(re, im)`（`torch.view_as_real` と
-//!   同レイアウト）。出力軸順は PyTorch と同じく**周波数軸がフレーム軸より前**
-//!   （`[B, N, T, 2]`）。
+//! - `fft.rs` の子モジュール。フレームごとの変換は親の [`rfft_host`]／[`rfft_vjp_host`]／[`irfft_host`]／[`irfft_vjp_host`] を
+//!   `[B·T, n_fft]` レイアウトで呼ぶだけで、演算順序は変えない。本モジュールが持つのは「フレーム切り出し・端パディング・
+//!   窓掛け・重畳加算・窓包絡による除算」の添字計算だけ。
+//! - `autodiff::fft_ops`（`Unsupported` のときのホストフォールバック）・`autodiff::grad`（VJP）・`backend-cpu` の
+//!   `fft_stft`／`fft_istft` が本モジュールを直接呼ぶ（座標・総和順序をクレート間で複製しない）。
+//! - 複素数は末尾次元 2 の `f32` 実テンソル `(re, im)`。出力軸順は PyTorch と同じく**周波数軸がフレーム軸より前**（`[B, N, T, 2]`）。
 //!
 //! # 数値契約
 //!
-//! - フレームの窓掛けは `f32` 積（PyTorch と同じ丸め位置）→ 親モジュールの
-//!   `f64` 逐次・固定順序の変換。
-//! - `istft` の重畳加算・窓包絡・除算と、`stft` VJP の散布加算（反射パディング・
-//!   重畳の随伴）は **`f64` アキュムレータに index 昇順（`t` 昇順 → `j` 昇順）で
-//!   蓄積し、最後に 1 回だけ `f32` へ downcast** する。`mul_add` は使わない
-//!   （matmul 系 FMA 契約には触れない）。同一入力は run-to-run で bit 決定的。
-//! - 非有限入力は事前に拒否せず伝播する（`rfft` と同じ）。
-//! - 計算量はフレームあたり O(`n_fft`²)（直接 DFT。O(n log n) 化は対象外）。
+//! 窓掛けは `f32` 積（PyTorch と同じ丸め位置）→ 親の `f64` 逐次・固定順序の変換。`istft` の重畳加算・窓包絡・除算と `stft` VJP の
+//! 散布加算は、**`f64` アキュムレータに index 昇順（`t` → `j`）で蓄積し最後に 1 回だけ `f32` へ downcast** する（`mul_add` 不使用・
+//! 同一入力は bit 決定的）。非有限入力は拒否せず伝播する。計算量はフレームあたり O(`n_fft`²)（直接 DFT）。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 引数・形状の検査は [`StftParams::new`]／[`IstftParams::new`]／
-//! [`stft_window`]／[`stft_layout`]／[`istft_layout`] に集約し、確保より前に
-//! `checked_add`／`checked_mul` とバイト数（`f64` 幅で保守的に評価）の検査を行って
-//! 型付きエラー（[`FftError`]）で拒否する。カーネルはスライス長も再検査し、
-//! 添字写像の結果は境界検査付きアクセスで読む（`unsafe`／`get_unchecked` 不使用）。
-//! `istft` の NOLA（窓二乗の重畳和）違反はゼロ除算へ進む前に
-//! [`istft_check_nola`] が拒否する。
+//! [`StftParams::new`]／[`IstftParams::new`]／[`stft_window`]／[`stft_layout`]／[`istft_layout`] が確保前に `checked_add`／`checked_mul` と
+//! バイト数（`f64` 幅で保守的に評価）を検査し、[`FftError`] で拒否する。カーネルはスライス長を再検査し、添字写像の結果は境界検査付きで読む。
+//! `istft` の NOLA（窓二乗の重畳和）違反はゼロ除算の前に [`istft_check_nola`] が拒否する。`unsafe`／`get_unchecked` は使わない。
 
 use super::{
     FftError, FftNorm, irfft_host, irfft_layout, irfft_vjp_host, len_error, rfft_host, rfft_layout,

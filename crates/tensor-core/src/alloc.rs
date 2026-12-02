@@ -60,7 +60,7 @@ thread_local! {
 pub struct HostArenaOverrideGuard {
     prev: Option<bool>,
     /// `!Send` 化。OVERRIDE は thread_local のため、別スレッドで drop されると作成元
-    /// スレッドの上書きが復元されない（PR #2448 codex 指摘）。
+    /// スレッドの上書きが復元されない。
     _not_send: PhantomData<*const ()>,
 }
 
@@ -150,7 +150,7 @@ pub fn recycle_f32(v: Vec<f32>) {
     let _ = ARENA.try_with(|a| {
         let mut a = a.borrow_mut();
         // 保持量は実確保量（capacity）で計上・判定する。len だけだと capacity > len の
-        // Vec で上限を超えて保持しうる（PR #2448 codex 指摘）。
+        // Vec で上限を超えて保持しうる。
         let bytes = v.capacity() * 4;
         if bytes > HOST_ARENA_MAX_BYTES || a.stats.pooled_bytes + bytes > HOST_ARENA_MAX_BYTES {
             a.stats.rejected += 1;
