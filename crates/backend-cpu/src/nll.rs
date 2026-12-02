@@ -35,13 +35,9 @@ pub(crate) struct NllLayout {
 
 impl NllLayout {
     /// サンプル数（`outer * inner`。`targets.numel()` と一致する契約）を
-    /// `checked_mul` で求める（`backend-cuda::nll::NllLayout::
-    /// checked_n_samples` と同型。`outer`／`inner` は呼び出し元
-    /// （`ops.rs`）が実shapeから導出するため通常オーバーフローしないが、
-    /// 公開 `BackendOps` を直接呼ぶ経路〈`Var::nll_loss` の事前検証を
-    /// 経由しない〉に備え、本関数自身も `usize` オーバーフロー時は
-    /// `None`（呼び出し元が型付きエラーへ変換）を返す。PR #1850
-    /// codex-review P1 是正）。
+    /// `checked_mul` で求める（`backend-cuda::nll::NllLayout::checked_n_samples` と同型）。
+    /// 公開 `BackendOps` を直接呼ぶ経路は `Var::nll_loss` の事前検証を経由しないため、
+    /// `usize` オーバーフロー時は `None`（呼び出し元が型付きエラーへ変換）を返す。
     fn checked_n(&self) -> Option<usize> {
         self.outer.checked_mul(self.inner)
     }
@@ -70,9 +66,7 @@ fn overflow_err() -> BackendError {
 /// 範囲外添字による境界外アクセスを防げない。範囲外検出時は寄与を
 /// 無視する安全側フォールバックではなく型付きエラーで拒否する
 /// — `.claude/rules/coding-rust.md` 本番経路 panic 禁止方針。
-/// PR #1850 codex-review P1 是正: 従来の `debug_assert!` は release
-/// ビルドで契約違反を黙って無視し、debug ビルドでは本番経路の
-/// panic を招いていた）。
+/// release で契約違反を黙って無視せず、debug で本番経路の panic を招かない。
 fn validate_targets(targets: &[i32], num_classes: usize) -> Result<(), BackendError> {
     if let Some(&bad) = targets
         .iter()
@@ -96,10 +90,7 @@ fn validate_targets(targets: &[i32], num_classes: usize) -> Result<(), BackendEr
 /// 及ばないため、本関数自身も [`validate_targets`] で契約違反を
 /// 型付きエラーとして拒否する（`.claude/rules/coding-rust.md` 本番
 /// 経路 panic 禁止方針。`backend-cuda`／`backend-metal` の同型検証と
-/// 同じ縦深防御。PR #1850 codex-review P1 是正: 従来の
-/// `debug_assert!` を安全側フォールバックとして残す設計は release
-/// ビルドで契約違反を黙って無視し、debug ビルドでは本番経路の panic
-/// を招いていた）。
+/// 同じ縦深防御）。
 pub(crate) fn nll_sum_f32(
     input: &[f32],
     targets: &[i32],
@@ -187,9 +178,8 @@ pub(crate) fn nll_backward_f32(
             },
         ));
     }
-    // `nll_sum_f32` と同じ理由（PR #1850 codex-review P1 是正）:
-    // 公開 `BackendOps` を直接呼ぶ経路には `Var::nll_loss` の事前検証が
-    // 及ばないため、本関数自身も型付きエラーで範囲外添字を拒否する。
+    // `nll_sum_f32` と同じ理由: 公開 `BackendOps` を直接呼ぶ経路には
+    // `Var::nll_loss` の事前検証が及ばないため、本関数自身も型付きエラーで範囲外添字を拒否する。
     validate_targets(targets, layout.num_classes)?;
     let NllLayout {
         num_classes, inner, ..
@@ -246,11 +236,8 @@ mod tests {
         assert_eq!(nll_sum_f32(&[], &[], layout).unwrap(), 0.0);
     }
 
-    /// PR #1850 codex-review P1 是正の回帰: 範囲外 `target` を
-    /// `debug_assert!` による本番経路 panic ではなく型付きエラー
-    /// （`BackendError::InvalidArgument`）で拒否することを確認する
-    /// （公開 `BackendOps` を直接呼ぶ経路には `Var::nll_loss` の事前
-    /// 検証が及ばないため、この委譲層自身の検証が必須）。
+    /// 範囲外 `target` は `debug_assert!` による panic ではなく型付きエラー
+    /// （`BackendError::InvalidArgument`）で拒否する。
     #[test]
     fn nll_sum_f32_rejects_out_of_range_target() {
         let input = vec![-0.1, -2.0];
@@ -277,12 +264,9 @@ mod tests {
         assert!(matches!(err, BackendError::InvalidArgument(_)), "{err:?}");
     }
 
-    /// PR #1850 codex-review P1 是正の回帰: `input_shape=[usize::MAX,
-    /// 0, 2]` 相当（`outer=usize::MAX`・`num_classes=0`・`inner=2`）の
-    /// `layout.checked_n()`（`outer * inner`）オーバーフローを、debug
-    /// ビルドの乗算 panic ではなく `ShapeError::ElementCountOverflow`
-    /// として返すことを確認する（元の再現条件: `nll_loss_backward` の
-    /// `layout.n()` が `usize::MAX * 2` を計算していた）。
+    /// `outer=usize::MAX`・`num_classes=0`・`inner=2` 相当の `layout.checked_n()`
+    /// （`outer * inner`）オーバーフローを、乗算 panic ではなく
+    /// `ShapeError::ElementCountOverflow` として返す。
     #[test]
     fn nll_backward_f32_rejects_n_overflow() {
         let layout = NllLayout {

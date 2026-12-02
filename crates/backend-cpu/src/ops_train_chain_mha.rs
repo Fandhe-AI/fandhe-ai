@@ -1,36 +1,22 @@
-//! 常駐チェーンの MultiheadAttention の forward（イシュー #4389）と backward（イシュー #4390）の CPU 部品。
-//! 決定記録 `docs/compat-gpu-fit-entry-decision.md` §17。
+//! 常駐チェーンの MultiheadAttention の forward と backward の CPU 部品。
+//! 設計は `docs/compat-gpu-fit-entry-decision.md` §17。
 //!
-//! # 役割と呼び出し文脈
-//! `autodiff` の常駐チェーン forward（`ResidentChainLayer::MultiheadAttention`）が
-//! `BackendOps::multihead_attention_forward_device_tracked` 越しに、学習チェーン
-//! （`ResidentChainNode::MultiheadAttention`）の backward が
-//! `BackendOps::multihead_attention_backward_device_tracked` 越しに呼ぶ。`ops.rs` の
-//! `impl BackendOps for CpuBackendOps` から委譲される。CPU の「デバイス」はホストメモリそのものなので、
-//! デバイスバッファのスライスから `Tensor` を組み、Tape 経路
-//! （`autodiff::nn::attention::MultiheadAttentionVars::forward` の `project`／`split_heads`／
-//! `sdpa_compose`）が CPU で実際に呼ぶ `CpuBackendOps` の関数（`gemm`・`add`・`mul`・
-//! `gemm_batched`・`softmax`）を**同じ順で**呼ぶ。式を写し直さず関数そのものを共有することで、
-//! bit 一致を構造で保つ（FMA 契約・tolerance は不変）。
+//! # 役割
+//! `BackendOps::multihead_attention_{forward,backward}_device_tracked` 越しに呼ばれ、`ops.rs` の
+//! `impl BackendOps for CpuBackendOps` から委譲される。CPU のデバイスバッファはホストメモリなので、
+//! Tape 経路（`autodiff::nn::attention::MultiheadAttentionVars::forward` と `autodiff::grad::vjp`）が
+//! 呼ぶ `CpuBackendOps` の関数（`gemm`・`add`・`mul`・`gemm_batched`・`softmax` 等）を同じ順で呼び、
+//! 式を写し直さず関数を共有して bit 一致を構造で保つ（FMA 契約・tolerance は不変）。
 //!
 //! # 範囲
-//! self-attention（q = k = v = input）・`batch_first = true`・マスクなし・非 causal・
-//! kdim = vdim = E。forward は中間値を返さないので、backward は forward と同じ関数・同じ順で
-//! 中間値（head・softmax の重み・merge 後の値）を再計算してから Tape の VJP を逆順に再生する。
-//!
-//! # backward の bit 一致の構造（#4390）
-//! Tape（`autodiff::grad::vjp`）が各ノードで呼ぶ関数を、同じ引数・同じ順で呼ぶ: 2 次元 matmul は
-//! `gemm_fp32_strict`（`dA = g·Bᵀ`・`dB = Aᵀ·g`）、rank 4 の matmul は `gemm_batched_fp32_strict`
-//! （末尾 2 軸の転置 view。broadcast なしのバッチ軸縮約は恒等）、softmax は `tensor-core` の
-//! `attention_grad_ref::softmax_vjp_rows`（Tape の `softmax_vjp_along` と同じ核）、bias 勾配は
-//! `grad_reduce_ref::bias_grad_rows_f64`（`Op::Add` の bias パターンと同じ核）、scale の `mul` は
-//! `ops.mul`。`dx` は Tape が x の 3 本の reshape ノードを生成の逆順（v → k → q）に累積する順
-//! `((dv + dk) + dq)` で加える。
+//! self-attention（q = k = v = input）・`batch_first = true`・マスクなし・非 causal・kdim = vdim = E。
+//! forward は中間値を返さないので、backward は同じ関数・同じ順で再計算してから VJP を逆順に再生する。
+//! `dx` は Tape が x の 3 本の reshape ノードを逆順（v → k → q）に累積する順 `((dv + dk) + dq)` で加える。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
-//! 形状・head 数・bias の all-or-none・要素数の積（`checked_mul`）はすべて計算より前に検査し、
-//! 不一致は型付きエラーで返す（panic しない・何も書かない）。backward は加えて勾配バッファの offset の
-//! 範囲・重なりも書き込み前に検査し、8 本の勾配は全部計算し終えてからまとめて書く（all-or-nothing）。
+//! 形状・head 数・bias の all-or-none・要素数の積（`checked_mul`）は計算より前に検査し、
+//! 不一致は型付きエラーで返す（panic しない・何も書かない）。backward は勾配バッファの offset の
+//! 範囲・重なりも書き込み前に検査し、8 本の勾配を計算し終えてからまとめて書く（all-or-nothing）。
 //! 新しい `unsafe` はない。
 
 use fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows;
