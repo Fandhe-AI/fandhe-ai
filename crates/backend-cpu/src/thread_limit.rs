@@ -1,76 +1,27 @@
-//! `gemm_blis` 並列 GEMM の既定並列度を「物理大コア数」へ限定する判定
-//! モジュール（イシュー #1363・親 #1362・祖 #1361・ルート #1269）。
+//! `gemm_blis` 並列 GEMM の既定並列度を「物理大コア数」へ限定する判定モジュール。
 //!
-//! ## 背景・目的
-//!
-//! `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §8.2 の
-//! `RAYON_NUM_THREADS` スイープで、Apple M4 Max（P12+E4）・DGX Spark
-//! GB10（X925×10+A725×10）とも「大コア数付近でスループットが落ち込み
-//! 全コアで部分回復する」という非単調性が観測された。`gemm_blis_parallel`
-//! （[`crate::gemm_blis`]）の静的等分割行パネル（`c.par_chunks_mut(panel_rows
-//! * n)`。`panel_rows = m.div_ceil(rayon::current_num_threads())`）が
-//! 異種コア（big.LITTLE 系）構成で little コア律速になる仮説を検証する
-//! 前提として、本モジュールは `RAYON_NUM_THREADS` 未指定時の既定並列度を
-//! 大コア数へ限定するプラットフォーム判定を実装する。**性能上の採否
-//! 判断（勝敗）は本モジュールのスコープ外**であり、実測は #1364
-//! （両実機・framework-compare 前後比較・5 回計測中央値）へ引き継ぐ
-//! （`docs/perf/cpu-gemm-default-thread-limit.md` 参照）。
+//! `RAYON_NUM_THREADS` のスイープで Apple M4 Max（P12+E4）・DGX Spark GB10（X925×10+A725×10）とも
+//! 大コア数付近でスループットが落ち込む非単調性が観測された。`gemm_blis_parallel` の静的等分割行パネル
+//! （`c.par_chunks_mut(panel_rows * n)`）が little コア律速になる仮説の検証用に、`RAYON_NUM_THREADS`
+//! 未指定時の既定並列度を大コア数へ限定する判定を実装する（採否は `docs/perf/cpu-gemm-default-thread-limit.md`）。
 //!
 //! ## 判定方式
 //!
-//! - **macOS**: `hw.perflevel0.logicalcpu`（P コア論理数）を
-//!   `hw.logicalcpu`（全論理コア数）と比較し、前者が後者より小さい場合の
-//!   み P コア数を大コア数とする（両方取得できない・両者が等しい
-//!   〈非対称構成でない〉場合は `None` = 判定不能）。取得手段は
-//!   `std::process::Command`（絶対パス `/usr/sbin/sysctl`・固定引数・
-//!   `env_clear()`）を用いる。`cache_params::sysctl_ffi`（`#[cfg(test)]`
-//!   限定・本番非到達）の `unsafe extern "C" sysctlbyname` FFI を本番
-//!   到達化するのは実質的な unsafe 面の新設に当たり、自動運転（ユーザー
-//!   承認を得られない）では安全側の `Command` 経路を採る
-//!   （`.claude/rules/security.md`「unsafe」節・PR #766「常に不活性な
-//!   sysctl 経路」撤去の教訓）
-//! - **Linux**: `/sys/devices/system/cpu/cpu<N>/cpu_capacity`
-//!   （sched capacity-aware scheduling が公開する非対称コア容量）を
-//!   全 CPU について走査し、値が非一様（big.LITTLE 系）なら最大値と
-//!   一致するコア数を大コア数とする。1 つでも欠損・parse 不能なら
-//!   `None`、全 CPU が一様（同種コア。x86_64 CI 環境等）なら `None`
-//!   （no-op）とする
-//! - **上記 2 プラットフォーム以外**: 常に `None`
+//! - **macOS**: `hw.perflevel0.logicalcpu`（P コア論理数）が `hw.logicalcpu` より小さい場合のみ P コア数を
+//!   大コア数とする（取得不能・等しい場合は `None`）。取得は `/usr/sbin/sysctl` 固定引数・`env_clear()` の
+//!   `std::process::Command`（`sysctlbyname` FFI を本番到達化すると unsafe 面が増えるため。`.claude/rules/security.md`）。
+//! - **Linux**: `/sys/devices/system/cpu/cpu<N>/cpu_capacity` を全 CPU で走査し、非一様なら最大値と一致する
+//!   コア数を大コア数とする。欠損・parse 不能・全 CPU が一様なら `None`。他のプラットフォームは常に `None`。
 //!
-//! いずれのプラットフォームでも判定失敗（sandbox でのプロセス spawn
-//! 不可・sysfs 不在・同種コア構成等）は fail-safe に「現行既定
-//! （`rayon::current_num_threads()`）をそのまま使う」へフォールバックする
-//! （panic 経路なし・`unwrap`／`expect` 不使用。R3・R4 に対応）。
+//! 判定失敗は fail-safe に現行既定（`rayon::current_num_threads()`）へフォールバックする（panic 経路なし）。
 //!
-//! ## 別機構との関係（イシュー #1575）
+//! ## 別機構・環境変数・呼び出し元
 //!
-//! [`crate::small_shape_thread_cap`] は本モジュールとは**独立の別機構**
-//! である。本モジュールはコア種別（大コア数）に基づき「グローバル
-//! プールの既定並列度」自体を絞るのに対し、あちらは M×N×K の仕事量に
-//! 基づき「小形状 GEMM だけを専用の小さいプールで実行する」（コア種別
-//! 判定を経由しない）。両者は独立に有効化・無効化でき、本モジュールの
-//! `BIG_CORE_LIMIT_ENABLED` を変更しても影響しない。
-//!
-//! ## `RAYON_NUM_THREADS` との関係
-//!
-//! `RAYON_NUM_THREADS` が有効な正の整数として設定されている場合
-//! （rayon 自身がグローバルプールのスレッド数として読む既存の環境
-//! 変数。本モジュールは新しい環境変数を追加しない）、その値を
-//! rayon が採用した既定として尊重し、大コア数による上限は適用しない
-//! （明示指定を上書きしない。§3.3 の設計判断）。
-//!
-//! ## 呼び出し元
-//!
-//! [`effective_num_threads`] は [`crate::gemm_blis`] の並列 GEMM 入口
-//! （本番: `gemm_blis_parallel_with_transpose`・`gemm_blis_bias_act_parallel`。
-//! `#[cfg(test)]` の A/B 計測ハーネス: `gemm_blis_parallel_with_blocks`・
-//! `gemm_blis_parallel_row_panel_with_blocks`・`gemm_blis_parallel_2d_with_blocks`
-//! 等）から `rayon::current_num_threads()` の直後に呼ばれ、返り値が
-//! 行パネル数（`panel_rows = m.div_ceil(effective)`）の算出に使われる。
-//! `BIG_CORE_LIMIT_ENABLED` の単一 const ゲートで無効化でき、#1364 の
-//! 実機実測が後退と判断した場合は 1 行差し戻すだけで済む
-//! （`docs/perf/cuda-gemm-auto-f16-mma-switch.md` の
-//! `MMA_PRIORITY_PRODUCTION_ENABLED` 前例と同型のロールバック機構）。
+//! - [`crate::small_shape_thread_cap`] は独立の別機構（仕事量に基づき小形状 GEMM を専用プールで実行）。
+//! - `RAYON_NUM_THREADS` が有効な正整数なら明示指定を尊重し、上限を適用しない（新しい環境変数は追加しない）。
+//! - [`effective_num_threads`] は [`crate::gemm_blis`] の並列 GEMM 入口（`gemm_blis_parallel_with_transpose`・
+//!   `gemm_blis_bias_act_parallel`）から呼ばれ、行パネル数（`m.div_ceil(effective)`）の算出に使われる。
+//!   `BIG_CORE_LIMIT_ENABLED` の const ゲートで無効化できる。
 
 // Linux 判定（[`big_cores_from_sysfs`]）とテスト fixture のみが `Path` を
 // 使う。macOS 単体の非テストビルドでは未使用になるため
@@ -82,33 +33,16 @@ use std::sync::OnceLock;
 
 /// 大コア数限定を有効化する単一ゲート。
 ///
-/// **#1364（両実機 framework-compare 前後比較）の実測により `false` へ
-/// 差し戻し済み**（2026-09-07。同一バイナリ・`RAYON_NUM_THREADS` の
-/// on/off を `run_gemm_gate_cpu.sh`＋`compare_gemm_ab.py --device cpu`
-/// で 5 回計測中央値比較。DGX Spark GB10（Grace CPU）の sysfs
-/// `cpu_capacity` 分布は `lscpu` が報告する「Cortex-X925 ×10（big）＋
-/// Cortex-A725 ×10（little）」の 2 群構成と一致せず、
-/// [`big_cores_from_capacities`] が最大値と一致するコアをちょうど 1 個
-/// （非一様な 5 段階の capacity 値のうち最大 1024 を持つコアが 1 個の
-/// み）検出してしまい、`effective_num_threads` が実質シングルスレッド
-/// （`effective=1`）へ縮退する誤判定を引き起こした。結果、DGX では
-/// reuse 全セルで 1.19〜4.34 倍の重大な性能後退（N=2048 reuse:
-/// 34.7 ms→152.0 ms）を確認した。Apple M4 Max では逆に 0.80〜0.91 倍の
-/// 改善が確認できたが、決定規則（両実機で reuse 全セル非後退が条件）に
-/// より不採用と確定した。実測記録は
-/// `docs/perf/cpu-gemm-default-thread-limit.md` §6・
-/// `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §13 を参照
-/// （`docs/perf/logs/cpu-gemm-thread-limit-1364/`）。
+/// 両実機 framework-compare 前後比較（同一バイナリ・`RAYON_NUM_THREADS` の on/off・5 回計測中央値）で
+/// `false`。DGX Spark GB10 の sysfs `cpu_capacity` 分布が `lscpu` の 2 群構成（X925×10＋A725×10）と
+/// 一致せず、[`big_cores_from_capacities`] が最大 capacity のコアを 1 個だけ検出して
+/// `effective_num_threads` が実質シングルスレッド（`effective=1`）へ縮退し、reuse 全セルで
+/// 1.19〜4.34 倍後退した（M4 Max は 0.80〜0.91 倍の改善だが、両実機で非後退が採用条件）。
+/// 実測記録は `docs/perf/cpu-gemm-default-thread-limit.md` §6。
 ///
-/// **本モジュールとの違い（重要。イシュー #1576）**: 本モジュールは
-/// スレッド**数**を大コア数へ制限するだけで OS レベルの thread
-/// affinity は一切設定しない。GB10 実機実測（上記コメント）はこの
-/// 「数を絞るだけ」の設計自体が非効率（実質シングルスレッド化）を
-/// 招いたことを示している。実際に OS レベルで大コアへ pin する
-/// 別系統の機構は [`crate::gb10_affinity`]（#1576。既定 OFF・本
-/// モジュールとは独立の const ゲート・独立の専用スレッドプール）が
-/// 担う。両モジュールが同時に活性化することはない
-/// （[`crate::gb10_affinity::GB10_AFFINITY_ENABLED`] も既定 `false`）。
+/// 本モジュールはスレッド**数**を絞るだけで OS レベルの affinity は設定しない。大コアへ pin する
+/// 別機構は [`crate::gb10_affinity`]（既定 OFF・独立の const ゲートと専用プール）で、
+/// 両者が同時に活性化することはない（[`crate::gb10_affinity::GB10_AFFINITY_ENABLED`] も既定 `false`）。
 pub(crate) const BIG_CORE_LIMIT_ENABLED: bool = false;
 
 /// 診断・#1364 の env_info 記録用に判定結果を可視化する構造体

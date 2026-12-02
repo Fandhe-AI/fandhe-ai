@@ -1,66 +1,24 @@
-//! 小形状 GEMM の仕事量ベース rayon 並列度上限（イシュー #1575・親ツリー
-//! `docs/perf/lowlayer-diagnosis-2026-09-12.md` §3・§7 A-1a）。
+//! 小形状 GEMM の仕事量ベース rayon 並列度上限（`docs/perf/lowlayer-diagnosis-2026-09-12.md` §3・§7 A-1a）。
 //!
-//! ## 背景・目的
+//! Apple M4 Max の batch 64 学習・推論（小形状 GEMM 主体）は、スレッド数を既定値（16）から
+//! `RAYON_NUM_THREADS=4` に絞ると train 約 1.47 倍・infer 約 1.30 倍速い（並列化の恩恵より
+//! ワーカー起床・idle spin のコストが上回る）。本モジュールは **M×N×K の仕事量**のみに基づき、
+//! 小形状 GEMM を専用の小さい rayon スレッドプールで実行する。
 //!
-//! 低レイヤー診断（#1574）で、Apple M4 Max の batch 64 学習・推論
-//! （小形状 GEMM 主体。例: 学習の 64×256×784・64×10×256 等）は、プロセス
-//! 全体のスレッド数をグローバルプールの既定値（16）から `RAYON_NUM_THREADS=4`
-//! に絞ると train 約 1.47 倍・infer 約 1.30 倍速いことが観測された
-//! （小形状では並列化の恩恵よりワーカー起床・idle spin のコストが上回る
-//! 仮説）。
-//!
-//! 本モジュールは [`crate::thread_limit`]（コア種別 `cpu_capacity` に基づく
-//! 大コア数上限。#1363/#1364 実測により既定 `false`）とは**独立の別機構**
-//! として、**M×N×K の仕事量**のみに基づき、小形状 GEMM を専用の小さい
-//! rayon スレッドプールで実行する。コア種別判定を経由しないため、
-//! GB10（DGX Spark）の `cpu_capacity` 誤検出（#1364）のような後退経路を
-//! 構造的に持たない。
-//!
-//! [`crate::gemm_blis::GEMM_THREADING_THRESHOLD`]／`should_serialize`
-//! （#811/#1027）とも別機構である: あちらは「並列 GEMM を捨てて T=1 で
-//! 直列実行する」の二値判定（`#[cfg(test)]` 限定・本番未結線）であり、
-//! 本モジュールは「グローバルプールより小さい専用プールで**引き続き
-//! 並列**実行する」ことで、job 数を絞るだけでは解消しない
-//! グローバルプールの余剰ワーカー起床コスト（[`crate::thread_limit`] の
-//! `effective_num_threads` が [`crate::gemm_blis::partition::job_grid`] へ
-//! 渡す `num_threads` を絞るだけでは、`jobs.par_iter_mut()` が依然として
-//! グローバルプール〈16 スレッド〉上で走るため、余剰 12 ワーカーの
-//! wake-up／idle spin コストは残る）を狙って解消する。
-//!
-//! ## 自機判定（M4 Max 限定）
-//!
-//! P/E 非対称構成（`hw.perflevel0.logicalcpu` が `hw.logicalcpu` より
-//! 真に小さい。[`crate::thread_limit::detect_big_cores`] と同じ sysctl
-//! 経由の判定だが、本モジュールは判定結果の**値**〈大コア数〉ではなく
-//! 「非対称構成であるか」のみを見る）に加え、`machdep.cpu.brand_string`
-//! が allowlist（現在 `"Apple M4 Max"` のみ）に完全一致する場合にのみ
-//! 有効化する。allowlist の拡張は他の Apple Silicon 実機での個別実測が
-//! 前提であり、本 PR のスコープ外とする（イシュー #1575 実装計画
-//! §9「スコープ外」）。
-//!
-//! macOS 以外・brand 判定不能・非対称構成でない場合は常に無効
-//! （`eligible() == false`）。
-//!
-//! ## `RAYON_NUM_THREADS` との関係
-//!
-//! [`crate::thread_limit`] と同じ契約: `RAYON_NUM_THREADS` が有効な正の
-//! 整数として設定されている場合は明示指定を尊重し、専用プールへは
-//! 切り替えない（rayon の採用値をそのまま使う）。
-//!
-//! ## 呼び出し元
-//!
-//! [`run_capped`] は [`crate::gemm_blis::gemm_blis_parallel_with_transpose`]・
-//! [`crate::gemm_blis::gemm_blis_bias_act_parallel`]（本番公開入口。2D 動的
-//! 分配〈`dispatch_two_d_dynamic`〉呼び出しのみを包む）から呼ばれる。
-//!
-//! ## bit 完全一致契約
-//!
-//! 本機構は**並列度のみ**を変える（専用プールで実行するか・グローバル
-//! プールで実行するかの違い）。GEMM カーネル本体（マイクロカーネル・
-//! packing・FMA 契約・累積順序）は変更しないため、出力は常にグローバル
-//! プール実行と bit 完全一致する（`small_shape_thread_cap::tests::
-//! dedicated_pool_execution_matches_global_pool_bit_exact` で検証）。
+//! - [`crate::thread_limit`]（`cpu_capacity` に基づく大コア数上限）とは独立の別機構で、
+//!   コア種別判定を経由しないため GB10 の `cpu_capacity` 誤検出のような後退経路を持たない。
+//! - [`crate::gemm_blis::GEMM_THREADING_THRESHOLD`]／`should_serialize`（T=1 の直列化判定。
+//!   `#[cfg(test)]` 限定）とも別機構で、専用プールで**引き続き並列**実行する。job 数を絞るだけでは、
+//!   `jobs.par_iter_mut()` がグローバルプール上で走り余剰ワーカーの起床コストが残るため。
+//! - 自機判定: P/E 非対称構成（`hw.perflevel0.logicalcpu` が `hw.logicalcpu` より小さい。
+//!   [`crate::thread_limit::detect_big_cores`] と同じ sysctl 経由）かつ `machdep.cpu.brand_string` が
+//!   allowlist（現在 `"Apple M4 Max"` のみ）に完全一致する場合だけ有効（`eligible()`）。
+//!   macOS 以外・brand 判定不能・非対称でない場合は常に無効。拡張は実機での個別実測が前提。
+//! - `RAYON_NUM_THREADS` が有効な正整数なら明示指定を尊重し、専用プールへ切り替えない。
+//! - 呼び出し元: [`run_capped`] は [`crate::gemm_blis::gemm_blis_parallel_with_transpose`]・
+//!   [`crate::gemm_blis::gemm_blis_bias_act_parallel`] の 2D 動的分配呼び出しだけを包む。
+//! - bit 完全一致契約: 変えるのは並列度のみで、カーネル本体は不変のためグローバルプール実行と
+//!   bit 一致する（`tests::dedicated_pool_execution_matches_global_pool_bit_exact`）。
 
 use std::sync::OnceLock;
 
@@ -263,14 +221,10 @@ pub struct SmallShapeCapReport {
     pub cap_threads: usize,
     /// cap 対象の仕事量上限（`SMALL_SHAPE_CAP_MAX_WORK`）。
     pub max_work: usize,
-    /// 専用プールが**既に**生成済みで有効か（`POOL` の現在の状態を
-    /// 参照するのみ。診断のために新規生成はしない。codex-review・
-    /// Cursor Bugbot 指摘: 機構無効時や非対象環境でも
-    /// `small_shape_cap_report` を呼ぶだけで 6 スレッドの専用プールが
-    /// 生成・永続化されてしまうと、環境情報の採取自体が計測対象の
-    /// スレッド構成を変えてしまう。専用プールは実際に cap が発火した
-    /// 呼び出し（`run_capped`）でのみ生成する設計を維持するため、
-    /// ここでは `POOL.get()` で既存状態のみを読む）。
+    /// 専用プールが**既に**生成済みで有効か（`POOL.get()` で既存状態を読むだけで、診断のために
+    /// 新規生成しない。`small_shape_cap_report` を呼ぶだけで専用プールが生成・永続化されると、
+    /// 環境情報の採取自体が計測対象のスレッド構成を変えてしまうため。専用プールは実際に cap が
+    /// 発火した呼び出し（`run_capped`）でのみ生成する）。
     pub pool_active: bool,
 }
 

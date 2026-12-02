@@ -1,37 +1,27 @@
-//! RNN／LSTM／GRU セル演算の CPU カーネル（イシュー #1647・親 #1619 →
-//! Phase 3 #1573 → ルート #1570）。
+//! RNN／LSTM／GRU セル演算の CPU カーネル。
 //!
-//! `fandhe_ai_tensor_core::BackendOps::{lstm_pointwise,
-//! lstm_hidden_backward, lstm_cell_backward, gru_pointwise,
-//! gru_backward}`（既定 `Unsupported`）の CPU 実装本体。RNN（tanh 版）は
-//! 専用カーネルを持たない（`fandhe_ai_autodiff::var::rnn_cell_forward_value`
-//! が既存の `gemm_bias_act`／`add`／`tanh` の合成で閉じるため。設計
-//! `docs/autodiff-rnn-cell-tape-design.md` 決定 1）。
+//! `fandhe_ai_tensor_core::BackendOps::{lstm_pointwise, lstm_hidden_backward,
+//! lstm_cell_backward, gru_pointwise, gru_backward}`（既定 `Unsupported`）の CPU 実装本体。
+//! RNN（tanh 版）は専用カーネルを持たない（`fandhe_ai_autodiff::var::rnn_cell_forward_value` が
+//! 既存の `gemm_bias_act`／`add`／`tanh` の合成で閉じる。設計 `docs/autodiff-rnn-cell-tape-design.md`）。
+//! `ops.rs::CpuBackendOps` から `contiguous()`→`as_slice()`→本モジュール→`Tensor::new` という
+//! 薄い委譲層を経由して呼ばれる（`mse.rs` と同型）。
 //!
-//! `ops.rs::CpuBackendOps` から `contiguous()`→`as_slice()`→本モジュール
-//! の関数呼び出し→`Tensor::new` という薄い委譲層を経由して呼ばれる
-//! （`mse.rs` と同型の構成方針。モジュール冒頭コメント参照）。
+//! # ゲート配置（PyTorch 準拠）
 //!
-//! # ゲート配置（決定 5。PyTorch 準拠）
-//!
-//! LSTM: `pre`／`gates_ifg`／`d_pre_*` はいずれも列ブロック順
-//! `i,f,g,o`（各ブロック幅 `hidden`）。GRU: `r,z,n`。
+//! LSTM: `pre`／`gates_ifg`／`d_pre_*` は列ブロック順 `i,f,g,o`（各ブロック幅 `hidden`）。GRU: `r,z,n`。
 //!
 //! # 並列化・決定性
 //!
-//! 各演算はバッチ行ごとに独立（要素間の縮約を持たない pointwise 演算）
-//! のため、rayon `par_chunks_mut`（行単位）で並列化する。順序に依存
-//! しない map 演算であり、`elementwise.rs` の `par_iter_mut` と同じ
-//! 決定性契約（スレッド数に依らず bit 決定的）を満たす。
+//! 各演算はバッチ行ごとに独立の pointwise 演算（要素間の縮約なし）で、rayon `par_chunks_mut`
+//! （行単位）で並列化する。`elementwise.rs` の `par_iter_mut` と同じく、スレッド数に依らず bit 決定的。
 //!
 //! # FMA 契約
 //!
 //! 積が和へ流れる箇所（`c = f*c_prev + i*g`・`n = tanh(r*q + pre_i_n)`・
-//! `h_gru = z*h_prev + (1-z)*n`）は `f32::mul_add` を用いる（CPU 参照
-//! 実装の FMA 契約統一。`.claude/rules/coding-rust.md`）。数式の正は
-//! `fandhe_ai_autodiff::eval::{lstm_pointwise, lstm_hidden_backward,
-//! lstm_cell_backward, gru_pointwise, gru_backward}`（ホスト参照実装。
-//! 同じ数式・同じ FMA 契約）。
+//! `h_gru = z*h_prev + (1-z)*n`）は `f32::mul_add` を用いる（`.claude/rules/coding-rust.md`）。
+//! 数式の正は `fandhe_ai_autodiff::eval::{lstm_pointwise, lstm_hidden_backward,
+//! lstm_cell_backward, gru_pointwise, gru_backward}`（同じ数式・同じ FMA 契約）。
 
 use fandhe_ai_tensor_core::{BackendError, ShapeError};
 use rayon::prelude::*;
@@ -63,13 +53,9 @@ fn derive_batch(numel: usize, hidden: usize, gates: usize) -> Result<usize, Back
             },
         ));
     }
-    // 本番経路 panic 禁止（AGENTS.md）: `hidden * gates` は
-    // `checked_mul` で検証する。overflow を放置すると（例:
-    // `hidden = 1usize << 62`・`gates = 4` で `row` が 0 へ wrap
-    // する）`row == 0` のまま以下の `numel % row`／`numel / row`
-    // へ進みゼロ除算 panic を起こす（イシュー #1647 codex-review P1
-    // 指摘）。`row == 0` は `hidden > 0` を検査済みのため overflow
-    // 以外では起こり得ず、overflow 検査で自動的に排除される。
+    // 本番経路 panic 禁止（AGENTS.md）: `hidden * gates` は `checked_mul` で検証する。
+    // overflow（例: `hidden = 1usize << 62`・`gates = 4`）で `row` が 0 へ wrap すると
+    // 以下の `numel % row`／`numel / row` でゼロ除算 panic になる。
     let row = hidden
         .checked_mul(gates)
         .ok_or(BackendError::ShapeMismatch(

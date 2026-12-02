@@ -97,6 +97,9 @@ fn max_nonfinite_aware(values: &[f64]) -> f64 {
     acc
 }
 
+/// REQ-2 統一複合判定。長さ不一致は [`ParityError::LengthMismatch`] を返す。
+///
+/// バックエンド非依存の `&[f32]` インターフェースで、全ペア（CPU-CUDA・CPU-Metal 等）が同一関数を呼べる。
 pub fn compare(a: &[f32], b: &[f32]) -> Result<CompareReport, ParityError> {
     if a.len() != b.len() {
         return Err(ParityError::LengthMismatch {
@@ -110,13 +113,9 @@ pub fn compare(a: &[f32], b: &[f32]) -> Result<CompareReport, ParityError> {
     ))
 }
 
-/// [`compare`] の f64 版（イシュー #1697。`TypedOps<f64>` の各演算 8 種の
-/// 出力を parity 検証するために追加）。`RELATIVE_TOLERANCE`／
-/// `ABSOLUTE_RESCUE_THRESHOLD` は f32 版と完全に共有し、値は変更しない
-/// （`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの
-/// 許容誤差を単独で緩和しない」・ユーザー承認範囲外）。判定ロジック本体
-/// （`compare_pairs`）は f32 版と共通化しており、`x as f64` への昇格を
-/// 経ない分、f64 入力はより高い精度のまま比較される。
+/// [`compare`] の f64 版（`TypedOps<f64>` の parity 検証用）。
+/// `RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` は f32 版と共有し単独で緩和しない
+/// （`.claude/rules/coding-rust.md`）。f64 入力は `x as f64` を経ない分、高い精度のまま比較される。
 pub fn compare_f64(a: &[f64], b: &[f64]) -> Result<CompareReport, ParityError> {
     if a.len() != b.len() {
         return Err(ParityError::LengthMismatch {
@@ -130,14 +129,8 @@ pub fn compare_f64(a: &[f64], b: &[f64]) -> Result<CompareReport, ParityError> {
     ))
 }
 
-/// [`compare`]／[`compare_f64`] 共通の判定コア。長さ一致検査は呼び出し元
-/// （型ごとに異なるスライス型を受け取る）が済ませ、本関数へは
-/// `(actual, expected)` の `f64` ペア列と要素数（`ExactSizeIterator` の
-/// `len()` を使わず引数で受け取るのは、呼び出し元がイテレータ生成前に
-/// 検査済みの値をそのまま渡せば二重計算を避けられるため）を渡す。
-/// 判定ロジック自体（合格条件・非有限 diff のセンチネル退避・分布統計）は
-/// [`compare`] の従来実装から一切変更していない（`x as f64` への昇格が
-/// f32 版では呼び出し元で、f64 版では恒等写像で行われる差異のみ）。
+/// [`compare`]／[`compare_f64`] 共通の判定コア。長さ一致検査は呼び出し元が済ませ、
+/// `(actual, expected)` の `f64` ペア列と要素数を受け取る。
 fn compare_pairs(total: usize, pairs: impl Iterator<Item = (f64, f64)>) -> CompareReport {
     let mut abs_diffs: Vec<f64> = Vec::with_capacity(total);
     let mut rel_errs: Vec<f64> = Vec::with_capacity(total);
@@ -155,21 +148,14 @@ fn compare_pairs(total: usize, pairs: impl Iterator<Item = (f64, f64)>) -> Compa
         // （`fandhe_ai_autodiff::poc_v2_2_parity::composite_close` と同方針）。
         // NaN vs 有限値・Inf vs 有限値等で `rel`/`diff` が NaN になる場合、
         // `<` 比較は IEEE 754 上つねに false になるため合格条件が成立せず
-        // fail 側に倒れる。旧実装（`rel >= tol && diff >= tol` を fail と
-        // する否定形）はこの NaN ケースで両辺 false となり誤って合格判定
-        // してしまっていた（Cursor Bugbot 指摘・PR #239）。
+        // fail 側に倒れる（否定形で fail を判定すると、この NaN ケースが誤って合格になる）。
         let pass = rel < RELATIVE_TOLERANCE || diff < ABSOLUTE_RESCUE_THRESHOLD;
         let fail = !pass;
         if fail {
             fail_count += 1;
-            // fail セルに限定した abs_diff の最大値。`f64::max` は NaN を
-            // 相手側の値で置き換えてしまう（`x.max(NaN) == x`）ため、diff が
-            // 非有限（NaN・Inf）のまま `max_fail_abs_diff.max(diff)` を使うと
-            // 既存の有限値がそのまま残り「fail セルなし」（0.0 のまま）と
-            // 誤認されうる（#186・PR #257 Codex Review 再指摘対応）。
-            // 非有限 diff は `f64::INFINITY` センチネルへ退避し、以後
-            // 有限値でこの位置が上書きされない（INFINITY.max(有限値) は
-            // つねに INFINITY のまま）ことを保証する。
+            // fail セルに限定した abs_diff の最大値。`f64::max` は NaN を相手側の値で置き換える
+            // （`x.max(NaN) == x`）ため、非有限 diff は `f64::INFINITY` センチネルへ退避する
+            // （「fail セルなし」の誤認を防ぎ、以後有限値で上書きされない）。
             if diff.is_finite() {
                 max_fail_abs_diff = max_fail_abs_diff.max(diff);
             } else {
@@ -421,17 +407,14 @@ mod tests {
 
     #[test]
     fn falsification_nan_mismatch_is_detected() {
-        // PR #239 Cursor Bugbot 指摘の回帰テスト: NaN vs 有限値は
-        // `rel`/`diff` が NaN になり `<` 比較がつねに false になるため、
-        // 合格条件不成立で fail 側に倒れなければならない
-        // （旧実装の `>=` 否定形では両辺 false となり誤って合格していた）。
+        // NaN vs 有限値は `rel`/`diff` が NaN になり `<` 比較がつねに false になるため、
+        // 合格条件不成立で fail 側に倒れなければならない。
         let a = [1.0f32, f32::NAN, 3.0];
         let b = [1.0f32, 2.0, 3.0];
         let report = compare(&a, &b).unwrap();
         assert!(!report.passes());
         assert_eq!(report.fail_count, 1);
-        // #186・PR #257 Codex Review 再指摘の回帰: NaN 由来の非有限 diff は
-        // `max_fail_abs_diff` を 0.0（=fail セルなし）のまま隠してはならない。
+        // NaN 由来の非有限 diff は `max_fail_abs_diff` を 0.0（=fail セルなし）のまま隠してはならない。
         assert_eq!(report.max_fail_abs_diff, f64::INFINITY);
     }
 
@@ -450,9 +433,7 @@ mod tests {
 
     #[test]
     fn max_fail_abs_diff_is_infinite_sentinel_not_masked_by_earlier_finite_fail() {
-        // #186・PR #257 Codex Review 再指摘の回帰: 非有限 diff の直前に有限
-        // fail セルが存在しても（`max_fail_abs_diff.max(diff)` に
-        // 迂回させない）、非有限センチネルが正しく残ることを固定する。
+        // 非有限 diff の直前に有限 fail セルが存在しても、非有限センチネルが残ることを固定する。
         // index0: rel=0.01（有限 fail、abs=0.01）
         // index1: NaN vs 有限値（非有限 fail）
         let a = [1.0f32, f32::NAN];
@@ -474,9 +455,8 @@ mod tests {
 
     #[test]
     fn max_fail_abs_diff_ignores_max_abs_diff_from_a_passing_cell() {
-        // #186・PR #257 Codex Review 回帰: `max_abs_diff`（全セル対象）は
-        // fail していないセル由来でありうるため、`max_fail_abs_diff`
-        // （fail セル限定）と一致しないケースを固定する。
+        // `max_abs_diff`（全セル対象）は fail していないセル由来でありうるため、
+        // `max_fail_abs_diff`（fail セル限定）と一致しないケースを固定する。
         // index0: rel=0.01（fail 側。RELATIVE_TOLERANCE=1e-3 超過、
         //         abs=0.01 も ABSOLUTE_RESCUE_THRESHOLD=1e-5 超過）
         // index1: abs=100.0（全セル中最大の abs_diff だが、真値が巨大
@@ -492,16 +472,9 @@ mod tests {
 
     #[test]
     fn max_abs_diff_promotes_to_infinity_when_same_sign_inf_pair_yields_nan_diff() {
-        // #997 Cursor Bugbot 指摘の回帰: 同符号 Inf 対 Inf（`Inf - Inf`）は
-        // NaN diff になる。素朴な `fold(0.0, f64::max)` は NaN を無視して
-        // 相手側の値をそのまま残すため（`0.0f64.max(f64::NAN) == 0.0`）、
-        // 他セルがすべて完全一致（diff=0.0）だと `max_abs_diff`/
-        // `max_rel_err` が 0.0 のまま残ってしまう。呼び出し元
-        // `wmma_tolerance_probe.rs::margin()` は `observed <= 0.0` を
-        // 「誤差ゼロ・余裕は無限大」として `"inf"` と表示するため、f16
-        // オーバーフロー等で本来使用不能なスイープ行が `inf` margin
-        // （最良の結果）と誤表示される。`max_nonfinite_aware` は非有限
-        // 要素を `f64::INFINITY` センチネルへ昇格させ、この誤表示を防ぐ。
+        // 同符号 Inf 対 Inf（`Inf - Inf`）は NaN diff になる。素朴な `fold(0.0, f64::max)` は NaN を
+        // 無視して 0.0 を残し、`wmma_tolerance_probe.rs::margin()` が `inf` margin（最良）と誤表示する。
+        // `max_nonfinite_aware` は非有限要素を `f64::INFINITY` センチネルへ昇格させ、これを防ぐ。
         let a = [f32::INFINITY, 1.0f32];
         let b = [f32::INFINITY, 1.0f32];
         let report = compare(&a, &b).unwrap();
@@ -509,9 +482,7 @@ mod tests {
         // false になるため fail 側に倒れる（compare() 内コメント参照）。
         assert_eq!(report.fail_count, 1);
         assert!(!report.passes());
-        // 全セル対象の集計が NaN 由来で 0.0 に落ちず INFINITY へ
-        // 昇格していることを固定する（マスクされていた旧実装ではここが
-        // 0.0 のままだった）。
+        // 全セル対象の集計が NaN 由来で 0.0 に落ちず INFINITY へ昇格していることを固定する。
         assert_eq!(report.max_abs_diff, f64::INFINITY);
         assert_eq!(report.max_rel_err, f64::INFINITY);
     }

@@ -1,44 +1,25 @@
-//! sort／topk カーネル（`torch.sort`／`torch.topk` 相当。イシュー
-//! #1733）。
+//! sort／topk カーネル（`torch.sort`／`torch.topk` 相当）。
 //!
-//! [`fandhe_ai_tensor_core::BackendOps::sort`]／[`BackendOps::topk`]
-//! （`ops.rs`）の CPU 実装本体。呼び出し元（`ops.rs`）が `dim`／`k` を
-//! [`fandhe_ai_tensor_core::sort_out_shape`]／
-//! [`fandhe_ai_tensor_core::topk_out_shape`] で再検査してから本モジュール
-//! へ委譲する契約のため、本モジュール自身は `dim` が `input` の rank
-//! 範囲内であることを信頼し shape の再検査は行わない（`ops.rs` 側の
-//! 二重検査が fail-closed 境界。`.claude/rules/security.md` A08。
-//! `gather_scatter.rs` と同じ責務分担）。
+//! [`fandhe_ai_tensor_core::BackendOps::sort`]／[`BackendOps::topk`]（`ops.rs`）の CPU 実装本体。
+//! 呼び出し元（`ops.rs`）が `dim`／`k` を [`fandhe_ai_tensor_core::sort_out_shape`]／
+//! [`fandhe_ai_tensor_core::topk_out_shape`] で再検査してから委譲するため、本モジュールは
+//! `dim` が rank 範囲内であることを信頼する（`ops.rs` 側の二重検査が fail-closed 境界。
+//! `.claude/rules/security.md` A08。`gather_scatter.rs` と同じ責務分担）。
 //!
-//! **順序契約**（[`fandhe_ai_tensor_core::BackendOps::sort`] doc の
-//! 1〜4 を正とする。後続 GPU 実装〈イシュー #1741〉が満たすべき
-//! bit／parity 契約でもある）:
-//! 1. **安定性**: 同値（ties）は `descending` の値に関わらず元の
-//!    `dim` 軸上の添字の昇順で並ぶ（[`sort_cmp`] が明示的なタイ
-//!    ブレークで実装し、「昇順ソート結果を丸ごと reverse する」実装
-//!    が同値の添字順を反転させてしまう罠を避ける）。
-//! 2. **NaN**: NaN は任意の非 NaN より大きい・NaN 同士は同値
-//!    （1 の安定性契約に従う）。
-//! 3. **±0**: `partial_cmp` は `Equal` を返すため 1 により同値扱い
-//!    （添字順）。
-//! 4. **決定性**: 単一スレッド逐次実装で run-to-run bit 同一の出力を
-//!    返す（並列化は将来の性能最適化 issue のスコープ・
-//!    `.claude/rules/out-of-scope-tracking.md` 対象。並列化する場合も
-//!    上記 1〜3 の観測結果を不変に保つこと）。
+//! **順序契約**（[`fandhe_ai_tensor_core::BackendOps::sort`] doc の 1〜4 を正とする。GPU 実装も満たす
+//! bit／parity 契約）:
+//! 1. **安定性**: 同値（ties）は `descending` に関わらず元の `dim` 軸上の添字の昇順
+//!    （[`sort_cmp`] が明示的なタイブレークで実装。昇順結果の reverse は同値の添字順を反転させる）。
+//! 2. **NaN**: NaN は任意の非 NaN より大きく、NaN 同士は同値。
+//! 3. **±0**: `partial_cmp` が `Equal` を返すため 1 により同値扱い（添字順）。
+//! 4. **決定性**: 単一スレッド逐次実装で run-to-run bit 同一。並列化しても 1〜3 を不変に保つこと。
 //!
-//! `values` は算術演算を含まない `input` の要素の並べ替え（`gather`
-//! と数学的に同一）であるため、本モジュールは `fandhe_ai_autodiff::
-//! eval::sort`／`eval::topk`（ホスト参照実装）と**意図的に複製**する
-//! （`autodiff` は具体バックエンドクレートへ依存できないため。
-//! `crates/tensor-core/tests/architecture_boundaries.rs` が機械検査
-//! する層境界。実装計画「意図的複製」節参照）。
+//! `values` は算術を含まない並べ替え（`gather` と数学的に同一）のため、`fandhe_ai_autodiff::eval::sort`／
+//! `eval::topk`（ホスト参照実装）と**意図的に複製**する（`autodiff` は具体バックエンドクレートへ
+//! 依存できない。`crates/tensor-core/tests/architecture_boundaries.rs` が層境界を機械検査）。
 //!
-//! `Tensor::get`（境界チェック付き安全アクセス。REQ-8「境界検査を
-//! 省略しない」）のみを用い、`unsafe`／`unwrap`／`expect` は本番経路で
-//! 使わない（`.claude/rules/coding-rust.md`）。非 contiguous な
-//! `input`（strided view）も `Tensor::get` で正しく読める
-//! （`gather_scatter.rs` と同じ「境界チェック付きアクセスで strided
-//! 入力を安全に読む」方針を踏襲する）。
+//! `Tensor::get`（境界チェック付き。REQ-8）のみを用い、本番経路で `unsafe`／`unwrap`／`expect` は
+//! 使わない（`.claude/rules/coding-rust.md`）。strided な `input` も `Tensor::get` で安全に読める。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

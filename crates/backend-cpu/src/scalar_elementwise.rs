@@ -1,33 +1,21 @@
-//! `ScalarUnaryOp`／`ScalarBinaryOp`（`tensor-core::scalar_op`。イシュー
-//! #1634）の CPU 参照実装。
+//! `ScalarUnaryOp`／`ScalarBinaryOp`（`tensor-core::scalar_op`）の CPU 参照実装。
 //!
-//! `elementwise.rs`（TASK-1.6b・#22）の 2 層構成（スライスカーネル層／
-//! Tensor 入口層）・並列化方針（[`crate::elementwise::PARALLEL_THRESHOLD`]
-//! 未満は逐次実行）・非 contiguous 入力の読み出し経路
-//! （[`crate::elementwise::ElementwiseReadOperand`]・`Tensor::get` への
-//! 二段フォールバック）をそのまま踏襲するが、演算本体を `fn` ポインタ
-//! ではなく `ScalarUnaryOp`／`ScalarBinaryOp`（`Copy` な enum 値）で
-//! 受け取る汎用ループにする（演算を 1 つ足すごとに専用スライス関数を
-//! 増やさずに済むようにするのが本モジュールの動機。`crate::scalar_op`
-//! モジュール doc「動機」参照）。
+//! `elementwise.rs` の 2 層構成（スライスカーネル層／Tensor 入口層）・並列化方針
+//! （[`crate::elementwise::PARALLEL_THRESHOLD`] 未満は逐次）・非 contiguous 入力の読み出し経路
+//! （[`crate::elementwise::ElementwiseReadOperand`]・`Tensor::get` への二段フォールバック）を
+//! 踏襲し、演算本体を `fn` ポインタではなく `ScalarUnaryOp`／`ScalarBinaryOp`（`Copy` な enum）で
+//! 受け取る汎用ループにする（演算追加ごとに専用スライス関数を増やさないため。
+//! `crate::scalar_op` モジュール doc「動機」参照）。
 //!
-//! # 既存 5 演算（`add`／`mul`／`relu`／`exp`／`tanh`）との bit 同一性
+//! # 既存演算（`add`／`mul`／`exp`／`tanh`）との bit 同一性
 //!
-//! elementwise 演算は縮約を含まない要素ごとの map 演算であり、演算順序
-//! （逐次／`rayon` 並列のどちらで要素を処理するか）が結果に影響しない
-//! （`elementwise.rs` モジュール doc「並列化」と同じ理由）。`ScalarUnaryOp::
-//! Add`/`Mul`/`Exp`/`Tanh`〈のうち `Add`/`Mul` は `ScalarBinaryOp`〉の
-//! `apply` は既存 `add_slice`/`mul_slice`/`exp_slice`/`tanh_slice` と同一の
-//! 1 回の IEEE 754 演算（`+`/`*`/`f32::exp`/`f32::tanh`）を行うため、本
-//! モジュールの汎用ループは既存カーネルと **bit 同一** になる
-//! （`tests/scalar_op_parity.rs` で機械確認）。
+//! 縮約を持たない map 演算で、逐次／`rayon` 並列のどちらでも結果は変わらない。`apply` は既存の
+//! `add_slice`/`mul_slice`/`exp_slice`/`tanh_slice` と同一の 1 回の IEEE 754 演算を行うため、
+//! 汎用ループは既存カーネルと **bit 同一**（`tests/scalar_op_parity.rs` で確認）。
 //!
-//! **`ScalarUnaryOp::Relu` のみ例外**: `tensor-core::scalar_op` モジュール
-//! doc が明記するとおり、本 variant は既存 `BackendOps::relu`
-//! （`elementwise::relu`。`f32::max` で `NaN` を伝播しない）とは異なり
-//! `NaN` を明示的に伝播する。非 `NaN` 入力では両者とも `x.max(0.0)` と
-//! 同値のため bit 同一だが、`NaN` 入力では結果が異なる（意図的な差異。
-//! `docs/scalar-op-dispatch-design.md` §3.6 参照）。
+//! **`ScalarUnaryOp::Relu` のみ例外**: 既存 `BackendOps::relu`（`f32::max` で `NaN` を伝播しない）と
+//! 異なり `NaN` を明示的に伝播する。非 `NaN` 入力では `x.max(0.0)` と同値で bit 同一
+//! （意図的な差異。`docs/scalar-op-dispatch-design.md` §3.6 参照）。
 
 use fandhe_ai_tensor_core::{
     Element, ScalarBinaryOp, ScalarUnaryOp, ShapeError, Tensor, elementwise_out_shape,
@@ -167,15 +155,10 @@ pub fn scalar_binary(
 
 #[cfg(test)]
 mod tests {
-    //! `PARALLEL_THRESHOLD`（逐次／`rayon` 並列の切り替え境界）をまたぐ
-    //! 入力サイズで bit 同一になることの検証（PR #1686 codex-review
-    //! 指摘 P1）。従来は `tests/scalar_op_parity.rs`（統合テスト）が
-    //! `PARALLEL_THRESHOLD` の値をリテラルで複製していたが、本モジュール
-    //! 内の単体テストへ移し `super::PARALLEL_THRESHOLD`
-    //! （`crate::elementwise::PARALLEL_THRESHOLD` の re-export。`pub(crate)`
-    //! でクレート内から直接参照できる）を使うことで複製をなくす。
-    //! 判定式・許容誤差の独自定義は行わない（`tests/scalar_op_parity.rs`
-    //! モジュール doc と同じ bit 同一判定）。
+    //! `PARALLEL_THRESHOLD`（逐次／`rayon` 並列の切り替え境界）をまたぐ入力サイズで bit 同一に
+    //! なることの検証。しきい値は `super::PARALLEL_THRESHOLD`
+    //! （`crate::elementwise::PARALLEL_THRESHOLD` の re-export）を使い、値を複製しない。
+    //! 判定式・許容誤差の独自定義は行わない（`tests/scalar_op_parity.rs` と同じ bit 同一判定）。
 
     use bench_harness::rng::Xorshift64Star;
     use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarUnaryOp, Tensor};
