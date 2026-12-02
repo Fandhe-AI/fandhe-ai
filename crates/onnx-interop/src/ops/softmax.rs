@@ -46,8 +46,8 @@ pub fn softmax(x: &Tensor<f32>, axis: i64) -> Result<Tensor<f32>, OpError> {
     // ループ本体は何も書き込まない。しかし `checked_numel`（tensor-core）は
     // `[usize::MAX, 0]` のような「積が 0 になる巨大次元との組合せ」形状を正規に許容する
     // ため、素朴に `outer`/`inner` をループ境界に使うと空の `slice` に対して
-    // `usize::MAX` 回反復するハングを引き起こしうる（PR #276 Bugbot 指摘。`MatMul` の
-    // 形状検証方針と揃え、空データはループに入る前に早期リターンする。OWASP A03。
+    // `usize::MAX` 回反復するハングを引き起こしうる（`MatMul` の形状検証方針と揃え、
+    // 空データはループに入る前に早期リターンする。OWASP A03。
     // `.claude/rules/security.md`）。
     if slice.is_empty() {
         return Tensor::new(out, shape).map_err(OpError::from);
@@ -160,7 +160,7 @@ mod tests {
         // `checked_numel`（tensor-core）は積が 0 になる形状（[usize::MAX, 0] 等）を
         // 正規に許容するため、`axis` 自体のサイズが 0 で兄弟次元（`outer`）が
         // `usize::MAX` のような巨大値の場合、素朴な実装だと空データにもかかわらず
-        // `outer` を `usize::MAX` 回反復してハングしうる（PR #276 Bugbot 指摘）。
+        // `outer` を `usize::MAX` 回反復してハングしうる。
         // 空形状は早期リターンし、即座に空結果が返ることを確認する。
         let x = Tensor::<f32>::new(Vec::new(), &[usize::MAX, 0]).unwrap();
         let y = softmax(&x, 1).unwrap();

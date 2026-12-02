@@ -1,38 +1,23 @@
-//! ONNX `MaxPool`／`AveragePool`（opset-13 系。イシュー #2199・親 #2185）
-//! オペ。ONNX import が Conv→Pool 型の CNN（Model Zoo の mnist／
-//! squeezenet／resnet 等）を扱えるようにするための追加で、`ops::conv`
-//! （イシュー #2076・`conv.rs`）の 1D 対応（`crates/onnx-interop/src/
-//! ops/conv.rs`）と対になる。
+//! ONNX `MaxPool`／`AveragePool`（opset-13 系）オペ。`conv.rs` の 1D 対応と対になり、
+//! Conv→Pool 型の CNN（Model Zoo の mnist／squeezenet／resnet 等）の import を可能にする。
 //!
-//! `X: [N, C, L]`（1D）または `[N, C, H, W]`（2D）を受け取り、同じ rank の
-//! 出力を返す。`Indices` 出力（ONNX 仕様上 `MaxPool` の任意 2 番目の出力）
-//! は非対応（呼び出し元 [`crate::onnx::interp`] の
-//! `require_single_output` が単一出力を強制するため、複数出力を宣言した
-//! ノードは fail-closed に拒否される）。`storage_order` 属性は検証のみ
-//! 行い、単一出力しか返さないため実際の走査順へは影響しない。
+//! `X: [N, C, L]`（1D）または `[N, C, H, W]`（2D）を受け取り、同じ rank の出力を返す。
+//! `MaxPool` の任意 2 番目の出力 `Indices` は非対応（[`crate::onnx::interp`] の
+//! `require_single_output` が複数出力ノードを fail-closed に拒否する）。`storage_order` は
+//! 検証のみで走査順へは影響しない。
 //!
-//! 本クレートは `fandhe_ai_tensor_core::Pool2dParams`（PyTorch 由来の
-//! `padding <= kernel/2` 上限・`ceil_mode` 非対応）を使わない。ONNX
-//! 仕様は非対称 `pads`・`ceil_mode` を許容し、`Pool2dParams` の制約が
-//! 表現できないため、本モジュールは検証・出力長計算・直接ループを
-//! 独自に実装する。
+//! `fandhe_ai_tensor_core::Pool2dParams`（PyTorch 由来の `padding <= kernel/2` 上限・
+//! `ceil_mode` 非対応）は ONNX の非対称 `pads`・`ceil_mode` を表現できないため使わず、
+//! 検証・出力長計算・直接ループを独自に実装する。
 //!
-//! 数値契約（ceil_mode=0・対称 pads・avg の dilation=1〈本モジュールが
-//! 常に要求する〉の範囲では [`fandhe_ai_backend_cpu`] の
-//! `max_pool2d`／`avg_pool2d`（`pooling.rs`）・
-//! `fandhe_ai_autodiff::nn::{MaxPool1d,MaxPool2d,AvgPool1d,AvgPool2d}`
+//! 数値契約: ceil_mode=0・対称 pads・avg の dilation=1 の範囲では [`fandhe_ai_backend_cpu`] の
+//! `max_pool2d`／`avg_pool2d` と `fandhe_ai_autodiff::nn::{MaxPool1d,MaxPool2d,AvgPool1d,AvgPool2d}`
 //! と bit 完全一致する走査順・タイ規則・NaN 規則・f64 縮約規約を踏襲する
-//! （`.claude/rules/coding-rust.md` の勾配の長軸縮約 f64 縮約と同型の
-//! 契約。ONNX `AveragePool` の `count_include_pad=1` かつ `ceil_mode=1`
-//! ではみ出す窓が生じる場合の divisor は PyTorch／ONNX Runtime 準拠の
-//! 「padded 座標でのクリップ」規則を採る。ONNX 仕様の文言はこの点で
-//! 曖昧なため、本 doc をその判断の記録とする）。
-//!
-//! 境界検査（REQ-8。`.claude/rules/coding-rust.md`）: 入力 index は
-//! [`window_input_pos`]（`oh*sh + kh*dh - ph` を `checked_mul`／
-//! `checked_add`／`checked_sub` の連鎖で計算し、パディング領域相当の
-//! 「表現不能」な座標は範囲外として扱う。`conv.rs` の同型パターンを
-//! 踏襲する）経由でのみ参照し、`unsafe` な無検査アクセスは行わない。
+//! （`.claude/rules/coding-rust.md`）。`AveragePool` の `count_include_pad=1` かつ
+//! `ceil_mode=1` ではみ出す窓の divisor は、仕様が曖昧なため PyTorch／ONNX Runtime 準拠の
+//! 「padded 座標でのクリップ」規則を採る。
+//! 境界検査（REQ-8）: 入力 index は [`window_input_pos`]（`checked_*` の連鎖）経由でのみ
+//! 参照し、`unsafe` な無検査アクセスは行わない。
 
 use fandhe_ai_tensor_core::Tensor;
 
@@ -53,7 +38,7 @@ pub struct PoolAttrs {
     pub strides: Vec<i64>,
     /// `pads`（ONNX 軸順 `[x1_begin, ..., xN_begin, x1_end, ..., xN_end]`）。
     /// 空なら全軸 0。`conv.rs::ConvAttrs::pads` と異なり非対称パディング
-    /// （`xi_begin != xi_end`）も受理する（ONNX 仕様上合法。§3.1）。
+    /// （`xi_begin != xi_end`）も受理する（ONNX 仕様上合法）。
     pub pads: Vec<i64>,
     /// `dilations`。空なら全軸 1。`AveragePool` は全要素 1 のみ受理する
     /// （PyTorch に dilated average pooling が無く、divisor の意味論を
@@ -109,38 +94,25 @@ struct PoolAxisParams {
 
 /// 1 軸分の出力長を ONNX Pool 系仕様の式で計算する。
 ///
-/// `eff = dilation·(kernel-1)+1`（実効カーネル幅）・`padded = in_len + pb
-/// + pe`。`padded >= eff`（少なくとも 1 個の完全な窓が padded 範囲に収まる）
-/// なら `floor` 時は `(padded-eff)/stride + 1`、`ceil` 時は
-/// `ceil((padded-eff)/stride) + 1` を求めたうえで、`(out-1)·stride >=
-///   in_len + pb` なら `out -= 1`（最後の窓が入力内または左パディング内で
-///   始まらない場合は除外する。PyTorch・新しい ONNX 仕様の規則。§3.1）。
-///
-/// **`padded < eff`（完全な窓が 1 個も収まらない）場合**、ONNX／PyTorch の
-/// 出力長公式は符号付きの分子 `padded - eff`（本実装では `deficit = eff -
-/// padded > 0` として扱う）を使う: `floor` モードは常に無効（`floor(-deficit
-/// /stride) + 1 <= 0`）だが、**`ceil` モードは `deficit < stride` の場合に
-/// 限り出力長 1 の部分窓を許容する**（`ceil(-deficit/stride) + 1 = 1 -
-/// floor(deficit/stride)` であり、`deficit < stride` なら
-/// `floor(deficit/stride) == 0` で出力長 1、`deficit >= stride` なら
-/// `floor(deficit/stride) >= 1` で出力長 0 以下になり無効）。PyTorch
-/// `pooling_output_shape_pad_lr`（`floor((in+pl+pr-d·(k-1)-1+(ceil?s-1:0))
-/// /s)+1` の符号付き整数除算）と同値の式変形であり、`floor((n+s-1)/s) ==
-/// ceil(n/s)`（任意の整数 `n`）から導かれる。再現例: `in_len=2・kernel=3・
-/// stride=2・pads=0・ceil_mode=1` では `eff=3・padded=2・deficit=1<stride=2`
-/// のため出力長 1（PR #2314 codex-review 指摘: 修正前は `padded < eff` を
-/// ceil_mode の値に関わらず無条件でエラーにしており、この部分窓を誤って
-/// 拒否していた）。この経路は `eff`／`padded` から `usize` の
-/// `checked_sub` で `deficit` を求めるのみで、符号付き型・`as` キャストは
-/// 一切使わない（`.claude/rules/security.md` A03・モジュール doc の
-/// `checked_*` 方針を踏襲）。
+/// `eff = dilation·(kernel-1)+1`（実効カーネル幅）・`padded = in_len + pb + pe`。
+/// `padded >= eff` なら `floor` 時は `(padded-eff)/stride + 1`、`ceil` 時は
+/// `ceil((padded-eff)/stride) + 1` を求め、`(out-1)·stride >= in_len + pb` なら `out -= 1`
+/// （最後の窓が入力内または左パディング内で始まらない場合は除外する。PyTorch・新しい
+/// ONNX 仕様の規則）。
+/// `padded < eff`（完全な窓が 1 個も収まらない）場合は `deficit = eff - padded > 0` とする。
+/// `floor` モードは常に無効だが、**`ceil` モードは `deficit < stride` なら出力長 1 の部分窓を
+/// 許容する**（`ceil(-deficit/stride) + 1 = 1 - floor(deficit/stride)`。`deficit >= stride`
+/// なら出力長 0 以下で無効）。PyTorch `pooling_output_shape_pad_lr` と同値の式変形で、
+/// 例: `in_len=2・kernel=3・stride=2・pads=0・ceil_mode=1` は `deficit=1<stride=2` のため
+/// 出力長 1。この経路は `usize` の `checked_sub` のみを使い、符号付き型・`as` キャストは
+/// 使わない（`.claude/rules/security.md` A03）。
 ///
 /// いずれの経路でも `in_len == 0`・オーバーフロー・（調整後の）出力長 0 は
 /// [`OpError::InvalidPoolAttribute`] で拒否する。
 ///
-/// 引数は [`PoolAxisParams`]（軸ごとの `kernel`／`stride`／`dilation`／
+/// 引数は軸ごとに [`PoolAxisParams`] で受け取る（`kernel`／`stride`／`dilation`／
 /// `pad_begin`／`pad_end` をまとめた小構造体。clippy::too_many_arguments
-/// 回避のため `conv.rs` と同様の設計を踏襲する）で受け取る。
+/// 回避）。
 fn pool_out_axis_len(
     op: &'static str,
     in_len: usize,
@@ -214,29 +186,18 @@ fn pool_out_axis_len(
     Ok(out)
 }
 
-/// 1 出力位置 `out_idx` について、有効タップ（パディング領域外の入力
-/// 位置）を持つ窓添字 `ki` の連続範囲 `(ki_min, ki_max)`（両端含む）を
-/// 算術的に求める。有効タップが 1 つも無ければ `None`。
+/// 1 出力位置 `out_idx` について、有効タップ（パディング領域外の入力位置）を持つ窓添字 `ki` の
+/// 連続範囲 `(ki_min, ki_max)`（両端含む）を算術的に求める。有効タップが無ければ `None`。
 ///
-/// `window_input_pos` は `ih = out_idx*s + ki*d - pb` を計算するが、
-/// `0 <= ih < in_len` を満たす `ki` の集合は `d > 0` である限り
-/// （`ki*d` が非減少なので）常に連続範囲になる。この事実を使い、
-/// **`kernel_shape`（`k`）に依存しない `O(1)` の範囲計算**へ数式変形する
-/// （`checked_*` 演算の連鎖のみで `as` キャストは行わない。REQ-8・
-/// OWASP A03。`window_input_pos` と同型の安全側フォールバック方針）。
+/// `window_input_pos` は `ih = out_idx*s + ki*d - pb` を計算し、`0 <= ih < in_len` を満たす
+/// `ki` は `d > 0` である限り常に連続範囲になる。これを使い、**`kernel_shape` に依存しない
+/// `O(1)` の範囲計算**へ数式変形する（`checked_*` 演算の連鎖のみで `as` キャストは行わない。
+/// REQ-8・OWASP A03。`window_input_pos` と同型の安全側フォールバック）。
 ///
-/// これにより 1 出力位置あたりの反復回数は `kernel_shape`／`pads` の値に
-/// 関わらず `min(kernel_shape, in_len/dilation + 1)` 相当に収まり、外部
-/// 属性由来の巨大な `kernel_shape`・`pads`（例: `kernel_shape=
-/// 1_000_000_000`・`pad_begin=999_999_999`）を与えても [`axis_windows_nonempty`]
-/// 自体や呼び出し元の直接ループ（[`max_pool`]／[`average_pool`]）が
-/// `kernel_shape` に比例した反復を行わない（イシュー #2199 codex-review
-/// 指摘: 事前検証だけで約 10 億回反復する DoS 相当の停止を修正）。
-///
-/// 返す範囲は `ki_min <= ki_max` の昇順であり、呼び出し元がこの範囲を
-/// そのまま `ki_min..=ki_max` として昇順走査すれば、従来の `0..k`
-/// 走査と同じ「`kh`／`kw` 外側・内側の row-major」順序・タイ規則・NaN
-/// 規則を保つ（モジュール doc の bit 完全一致契約は不変）。
+/// 外部属性由来の巨大な `kernel_shape`・`pads` を与えても、[`axis_windows_nonempty`] や
+/// 直接ループ（[`max_pool`]／[`average_pool`]）の反復は `kernel_shape` に比例しない
+/// （DoS 対策）。返す範囲を `ki_min..=ki_max` として昇順走査すれば、`0..k` 走査と同じ
+/// row-major 順序・タイ規則・NaN 規則を保つ（モジュール doc の bit 完全一致契約は不変）。
 fn valid_tap_range(
     out_idx: usize,
     stride: usize,
@@ -268,26 +229,17 @@ fn valid_tap_range(
     Some((ki_min, ki_max))
 }
 
-/// 軸 `out_len` の全出力位置が少なくとも 1 つの有効タップ（パディング
-/// 領域外の入力位置）を持つことを検証する（空窓の `max` を未定義に
-/// せず、`count_include_pad=0` の `AveragePool` の 0 除算を未然に防ぐ。
-/// §3.1）。`count_include_pad=1` の `AveragePool` はこの検査の対象外
-/// （呼び出し元 [`average_pool`] 参照。空窓でも divisor は padded 座標
-/// 基準で計算され 0 除算にならない。Bugbot 指摘 #2199 対応: 全タップが
-/// padding の窓を ONNX 上正当な `0` 平均として受理する）。
+/// 軸 `out_len` の全出力位置が少なくとも 1 つの有効タップ（パディング領域外の入力位置）を
+/// 持つことを検証する（空窓の `max` を未定義にせず、`count_include_pad=0` の
+/// `AveragePool` の 0 除算を未然に防ぐ）。`count_include_pad=1` の `AveragePool` は対象外
+/// （[`average_pool`] 参照。空窓でも divisor は padded 座標基準で 0 除算にならず、全タップが
+/// padding の窓は ONNX 上正当な `0` 平均）。
 ///
-/// [`valid_tap_range`] の `O(1)` 判定を使うため、本関数 1 回あたりの
-/// 反復回数は `kernel_shape` の大きさに影響されず `out_len` のみに
-/// 依存する。ただし `out_len` 自体は `pads`／`kernel_shape` 属性から
-/// 導出され、`Conv` の `kernel_shape`（重みテンソルの実データサイズで
-/// 自然に上限される。`conv.rs` 参照）と異なり `MaxPool`／`AveragePool`
-/// には対応する重みテンソルが無く攻撃者が任意の大きさを指定できるため、
-/// 呼び出し元（[`max_pool`]／[`average_pool`]）は本関数を呼ぶ前に
-/// [`ensure_pool_out_bound`] で総出力要素数を上限検査する（イシュー
-/// #2199 codex-review 指摘: 本関数を `kernel_shape` 非依存の `O(1)`
-/// 判定にしても `out_len` 自体が `pads` 経由で約 10 億に達し得るため
-/// 事前検証・後続の直接計算ループの双方が長時間停止する。`out_len` の
-/// 積を検査前に上限で拒否することで両方を同時に閉じる）。
+/// [`valid_tap_range`] の `O(1)` 判定のため、反復回数は `kernel_shape` ではなく `out_len`
+/// のみに依存する。`out_len` は `pads`／`kernel_shape` 属性から導出され、`MaxPool`／
+/// `AveragePool` には実データサイズによる上限が無く任意の大きさを指定できる。そのため
+/// 呼び出し元（[`max_pool`]／[`average_pool`]）は本関数の前に [`ensure_pool_out_bound`] で
+/// 総出力要素数を上限検査する。
 fn axis_windows_nonempty(
     out_len: usize,
     k: usize,
@@ -299,48 +251,22 @@ fn axis_windows_nonempty(
     (0..out_len).all(|out_idx| valid_tap_range(out_idx, s, k, d, pb, in_len).is_some())
 }
 
-/// `MaxPool`／`AveragePool` が実際に確保する出力バッファの総要素数
-/// （`n * c * h_out * w_out`）を [`super::MAX_UNTRUSTED_OUTPUT_ELEMENTS`]
-/// で上限検査し、超える属性の組み合わせを [`OpError::InvalidPoolAttribute`]
-/// で拒否する（DoS 対策の安全弁。イシュー #2199 codex-review 指摘）。
+/// `MaxPool`／`AveragePool` が確保する出力バッファの総要素数（`n * c * h_out * w_out`）を
+/// [`super::MAX_UNTRUSTED_OUTPUT_ELEMENTS`] で上限検査し、超える属性の組み合わせを
+/// [`OpError::InvalidPoolAttribute`] で拒否する（DoS 対策の安全弁）。
 ///
-/// `Conv` の `kernel_shape` は重みテンソルの実データサイズで自然に上限
-/// されるが（`conv.rs` の `Conv2dParams::new` doc「padding は上限なし」
-/// 参照）、`MaxPool`／`AveragePool` の `kernel_shape`／`pads` はテンソルを
-/// 伴わない整数属性のため攻撃者が任意の大きさを与えられる（例:
-/// `kernel_shape=[1_000_000_000]`・`pads=[999_999_999, 999_999_999]`・
-/// `strides=[1]`・`in_len=1` → `out_len` ≈ 1_000_000_000）。この場合
-/// [`axis_windows_nonempty`] の `O(out_len)` 走査だけでなく、後続の
-/// 直接計算ループ・出力バッファ確保（`vec![0f32; out_len]`）も同じ
-/// `out_len` に比例するため、`axis_windows_nonempty` 単体を `O(1)` に
-/// しても DoS は閉じない。よって出力規模そのものを計算の入口で
-/// 制限する。
+/// `kernel_shape`／`pads` は重みテンソルを伴わない整数属性のため任意の大きさを与えられる
+/// （例: `kernel_shape=[1_000_000_000]`・`pads=[999_999_999; 2]`・`strides=[1]`・`in_len=1`
+/// → `out_len` ≈ 10 億）。[`axis_windows_nonempty`] の `O(out_len)` 走査、直接計算ループ、
+/// 出力バッファ確保が同じ `out_len` に比例するため、出力規模そのものを計算の入口で制限する。
 ///
-/// **`h_out * w_out`（空間軸のみ）ではなく `n * c * h_out * w_out`
-/// （実際に確保する全軸の積）を検査する**（PR #2314 レビュー指摘 P0:
-/// 導入当初の実装は空間軸のみを検査しており、`[1, 64, 1, 1]` のような
-/// 小さい入力に対しても `n * c`（本例では 64 倍）を掛けた実際の確保
-/// サイズは無検査のままだったため、`count_include_pad=1` の
-/// `AveragePool` と大きな `pads` の組み合わせで空間出力要素数が上限
-/// ぎりぎり（`h_out * w_out <= 2^26`）に収まりながら、`n * c` 倍した
-/// 実際の確保サイズ（約 16 GiB）が上限を大きく超えるケースを見逃して
-/// いた）。
-///
-/// **加えて `h_out`／`w_out` を個別にも同じ上限で検査する**（PR #2314
-/// レビュー指摘 P0 その 2: `n * c * h_out * w_out` という積のみの検査は
-/// `n == 0` または `c == 0` の場合に積そのものが 0 になり、`h_out`／
-/// `w_out` がどれだけ巨大でも通過してしまう。例えば `X=[0, 1, 1]`・
-/// `kernel_shape=[1_000_000_001]`・`pads=[1_000_000_000,
-/// 1_000_000_000]`・`stride=1` では出力バッファの確保自体は不要
-/// （`n=0`）だが、直後に呼ばれる [`axis_windows_nonempty`]
-/// （`MaxPool` は常に・`AveragePool` は `count_include_pad=0` の場合に
-/// `n`／`c` の値に関わらず必ず呼ばれる。呼び出し元 [`max_pool`]／
-/// [`average_pool`] 参照）が `out_len`〈本例で約 10 億〉に比例する
-/// 反復を行い長時間停止する。総積の検査だけでは `n`／`c` という
-/// ゼロ因子で無効化されるため、`axis_windows_nonempty` の反復回数を
-/// 実際に支配する `h_out`／`w_out` 単体を独立に上限検査することで
-/// このゼロ次元バイパスを閉じる（新規の閾値は発明せず、既存の
-/// [`MAX_UNTRUSTED_OUTPUT_ELEMENTS`] をそのまま流用する）。
+/// - 全軸の積: `h_out * w_out` だけでは `[1, 64, 1, 1]` のような小さい入力でも `n * c` 倍
+///   （例: 約 16 GiB）の確保を見逃すため、`n * c * h_out * w_out` を検査する。
+/// - 軸長単体: 積のみだと `n == 0` または `c == 0` で 0 になり、`h_out`／`w_out` が巨大でも
+///   通過する。`X=[0, 1, 1]`・`kernel_shape=[1_000_000_001]` では確保は不要でも、直後の
+///   [`axis_windows_nonempty`]（`n`／`c` に関わらず呼ばれる。[`max_pool`]／[`average_pool`]
+///   参照）が `out_len` に比例して長時間停止する。そのため `h_out`／`w_out` も個別に同じ
+///   上限で検査し、ゼロ次元バイパスを閉じる（閾値は [`MAX_UNTRUSTED_OUTPUT_ELEMENTS`] を流用）。
 fn ensure_pool_out_bound(
     op: &'static str,
     n: usize,
@@ -406,10 +332,9 @@ fn parse_axis_list(
         .collect()
 }
 
-/// `pads` 属性（ONNX 軸順 `[x1_begin, ..., xN_begin, x1_end, ..., xN_end]`）
-/// を軸数 `spatial_rank` 分読む。空なら全軸 0。長さは `2 * spatial_rank`
-/// でなければならない。`conv.rs::parse_pads` と異なり非対称（`begin !=
-/// end`）を許容する（§3.1）。`(begins, ends)` を返す。
+/// `pads` 属性（ONNX 軸順 `[x1_begin, ..., xN_begin, x1_end, ..., xN_end]`）を軸数
+/// `spatial_rank` 分読む。空なら全軸 0。長さは `2 * spatial_rank` でなければならない。
+/// `conv.rs::parse_pads` と異なり非対称（`begin != end`）を許容する。`(begins, ends)` を返す。
 fn parse_pool_pads(
     op: &'static str,
     values: &[i64],
@@ -563,13 +488,12 @@ fn validate_and_lift(
     Ok((x4, kh, kw, sh, sw, dh, dw, ph_b, ph_e, pw_b, pw_e, is_1d))
 }
 
-/// `MaxPool(X)` を計算する（イシュー #2199）。検証順序: `auto_pad` →
-/// `X` の rank（3 または 4）→ `kernel_shape`（必須）／`strides`／
-/// `dilations`／`pads` の属性検査 → `ceil_mode`／`storage_order` の
-/// `{0,1}` 検査 → 出力長計算（`pool_out_axis_len`）→ 空間出力規模の
-/// 上限検査（`ensure_pool_out_bound`。DoS 対策）→ 空窓検査
-/// （`axis_windows_nonempty`）→ 直接ループでの計算。1 つでも失敗すれば
-/// 以降の計算を行わない（`.claude/rules/security.md` A08）。
+/// `MaxPool(X)` を計算する。検証順序: `auto_pad` → `X` の rank（3 または 4）→
+/// `kernel_shape`（必須）／`strides`／`dilations`／`pads` の属性検査 →
+/// `ceil_mode`／`storage_order` の `{0,1}` 検査 → 出力長計算（`pool_out_axis_len`）→
+/// 空間出力規模の上限検査（`ensure_pool_out_bound`。DoS 対策）→ 空窓検査
+/// （`axis_windows_nonempty`）→ 直接ループでの計算。1 つでも失敗すれば以降の計算を行わない
+/// （`.claude/rules/security.md` A08）。
 ///
 /// 数値契約: `kh` 外側・`kw` 内側の row-major で走査し、`v > best ||
 /// (v.is_nan() && !best.is_nan())` の場合のみ更新する（先勝ち決定的・
@@ -645,10 +569,8 @@ pub fn max_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, OpErr
                     if let Some((h_lo, h_hi)) = h_range
                         && let Some((w_lo, w_hi)) = valid_tap_range(ow, sw, kw, dw, pw_b, w_in)
                     {
-                        // 反復回数は `h_hi-h_lo+1`／`w_hi-w_lo+1`（高々
-                        // `in_len/dilation + 1`）に収まり、`kernel_shape`
-                        // の値そのもの（外部 ONNX 属性）には依存しない
-                        // （DoS 対策。イシュー #2199 codex-review 指摘）。
+                        // 反復回数は `h_hi-h_lo+1`／`w_hi-w_lo+1`（高々 `in_len/dilation + 1`）で
+                        // 決まり、外部 ONNX 属性の `kernel_shape` には依存しない（DoS 対策）。
                         for khi in h_lo..=h_hi {
                             let Some(ih) =
                                 window_input_pos(oh, sh, khi, dh, ph_b).filter(|&v| v < h_in)
@@ -704,29 +626,20 @@ pub fn max_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, OpErr
     Tensor::new(out, &out_shape).map_err(OpError::from)
 }
 
-/// `AveragePool(X)` を計算する（イシュー #2199）。検証は [`max_pool`]
-/// とほぼ同順序だが、`dilations` はすべて 1 のみ受理し（§3.1）、空窓
-/// 検査（`axis_windows_nonempty`）は `count_include_pad=0` の場合のみ
-/// 行う。`count_include_pad=1` では全タップが padding の窓（空窓）も
-/// ONNX 上正当（divisor は padded 座標基準で計算され `acc=0` のまま
-/// `0` を返す）であり、空窓を一律拒否すると当該窓を含む import 全体を
-/// 誤って拒否してしまうため（Bugbot 指摘 #2199 対応。`count_include_pad=1`
-/// のとき divisor が 0 にならないことは `pool_out_axis_len` の出力長
-/// 調整規則（最後の窓が padded 範囲内で始まる）から保証される）。
+/// `AveragePool(X)` を計算する。検証は [`max_pool`] とほぼ同順序だが、`dilations` は
+/// すべて 1 のみ受理し、空窓検査（`axis_windows_nonempty`）は `count_include_pad=0` の
+/// 場合のみ行う。`count_include_pad=1` では全タップが padding の窓も ONNX 上正当
+/// （divisor は padded 座標基準で `0` 除算にならず、`acc=0` のまま `0` を返す）なため、
+/// 一律拒否すると import 全体を誤って拒否する。
 ///
-/// 数値契約: 有効タップを `kh` 外側・`kw` 内側の row-major で `f64` へ
-/// 逐次加算し `(acc / divisor as f64) as f32` で 1 回だけ downcast する
-/// （`fandhe_ai_backend_cpu::pooling::avg_pool2d`・
-/// `.claude/rules/coding-rust.md` の f64 縮約規約と同型）。divisor は
-/// `count_include_pad=0` なら有効タップ数、`count_include_pad=1` なら
-/// 軸ごとの `min(out_idx*stride + kernel, in_len+pad_begin+pad_end) -
-/// out_idx*stride` の積（ceil モードのはみ出し分を含めない。§3.1）。
-/// 有効タップの走査は `valid_tap_range` が返す `O(1)` 範囲に限るため、
-/// `max_pool` と同様に `kernel_shape` の値そのものには反復回数が依存
-/// しない。加えて `h_out * w_out`（空間出力規模）自体も
-/// `ensure_pool_out_bound` で上限検査する（`max_pool` と同型の DoS
-/// 対策。イシュー #2199 codex-review 指摘。`ensure_pool_out_bound`
-/// doc 参照）。
+/// 数値契約: 有効タップを `kh` 外側・`kw` 内側の row-major で `f64` へ逐次加算し
+/// `(acc / divisor as f64) as f32` で 1 回だけ downcast する
+/// （`fandhe_ai_backend_cpu::pooling::avg_pool2d`・`.claude/rules/coding-rust.md` の
+/// f64 縮約規約と同型）。divisor は `count_include_pad=0` なら有効タップ数、`=1` なら
+/// 軸ごとの `min(out_idx*stride + kernel, in_len+pad_begin+pad_end) - out_idx*stride` の積
+/// （ceil モードのはみ出し分を含めない）。走査は `valid_tap_range` の `O(1)` 範囲に限り
+/// `kernel_shape` の値に依存しない。`h_out * w_out` も `ensure_pool_out_bound` で
+/// 上限検査する（`max_pool` と同型の DoS 対策）。
 pub fn average_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, OpError> {
     const OP: &str = "AveragePool";
     let (x4, kh, kw, sh, sw, dh, dw, ph_b, ph_e, pw_b, pw_e, is_1d) =
@@ -765,10 +678,9 @@ pub fn average_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, O
     // 分岐より前に総出力要素数を上限検査する（DoS 対策。
     // `ensure_pool_out_bound` doc 参照）。
     ensure_pool_out_bound(OP, n, c, h_out, w_out)?;
-    // `count_include_pad=1` では divisor が padded 座標基準で計算され
-    // 空窓でも 0 除算にならないため、空窓検査は `count_include_pad=0`
-    // （divisor=valid_count のため空窓が 0 除算に直結する）の場合のみ
-    // 行う（Bugbot 指摘 #2199 対応。関数 doc 参照）。
+    // `count_include_pad=1` では divisor が padded 座標基準で空窓でも 0 除算にならないため、
+    // 空窓検査は `count_include_pad=0`（divisor=valid_count のため空窓が 0 除算に直結する）
+    // の場合のみ行う（関数 doc 参照）。
     if !count_include_pad {
         if !axis_windows_nonempty(h_out, kh, sh, dh, ph_b, h_in) {
             return Err(OpError::InvalidPoolAttribute {
@@ -811,8 +723,7 @@ pub fn average_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, O
         for ci in 0..c {
             for oh in 0..h_out {
                 // `count_include_pad=1` の H 軸 divisor 寄与
-                // （padded 座標でのクリップ。ceil モードのはみ出しのみ
-                // 除外する。§3.1）。
+                // （padded 座標でのクリップ。ceil モードのはみ出しのみ除外する）。
                 let h_start = oh.checked_mul(sh).ok_or(OpError::InvalidPoolAttribute {
                     reason: format!("{OP}: H 軸の窓開始位置計算がオーバーフローした"),
                 })?;
@@ -841,9 +752,8 @@ pub fn average_pool(x: &Tensor<f32>, attrs: &PoolAttrs) -> Result<Tensor<f32>, O
 
                     let mut acc: f64 = 0.0;
                     let mut valid_count: usize = 0;
-                    // 反復回数は `kernel_shape` の値そのものに依存せず
-                    // `h_range`／`w_range` の幅（高々 `in_len/dilation+1`）
-                    // に収まる（DoS 対策。イシュー #2199 codex-review 指摘）。
+                    // 反復回数は `kernel_shape` の値ではなく `h_range`／`w_range` の幅
+                    // （高々 `in_len/dilation+1`）で決まる（DoS 対策）。
                     if let Some((h_lo, h_hi)) = h_range
                         && let Some((w_lo, w_hi)) = valid_tap_range(ow, sw, kw, dw, pw_b, w_in)
                     {
@@ -1019,7 +929,7 @@ mod tests {
 
     #[test]
     fn max_pool_ceil_mode_accepts_partial_window_when_kernel_exceeds_padded() {
-        // PR #2314 codex-review 指摘の再現ケース: L=2, k=3, s=2, pad=0。
+        // 再現ケース: L=2, k=3, s=2, pad=0。
         // eff=(3-1)*1+1=3 > padded=2（`padded < eff`）だが、ceil モードでは
         // deficit=eff-padded=1 < stride=2 のため出力長 1 の部分窓を許容
         // する（`pool_out_axis_len` doc の符号付き公式導出を参照）。
@@ -1063,9 +973,9 @@ mod tests {
 
     #[test]
     fn max_pool_floor_mode_rejects_kernel_exceeding_padded() {
-        // 同じ属性（L=2, k=3, s=2, pad=0）で `ceil_mode=0`（既定）の場合は
-        // 従来どおり無効（floor モードは完全な窓が 1 個も収まらない
-        // `padded < eff` を常に拒否する。`pool_out_axis_len` doc 参照）。
+        // 同じ属性（L=2, k=3, s=2, pad=0）でも `ceil_mode=0`（既定）では無効
+        // （floor モードは完全な窓が 1 個も収まらない `padded < eff` を常に拒否する。
+        // `pool_out_axis_len` doc 参照）。
         // PyTorch 参照: 同形状で `ceil_mode=False` は
         // `RuntimeError: Given input size: (1x1x2). Calculated output
         // size: (1x1x0). Output size is too small` を送出する。
@@ -1278,11 +1188,9 @@ mod tests {
 
     #[test]
     fn empty_window_rejected() {
-        // W 軸: kernel=1・pad_begin=1 のため out_idx=0 の窓が padding のみ
-        // となり空になる（padded_w=1+1+0=2 -> out_w=2、out_idx=0 は
-        // window_input_pos(0,1,0,1,1)= 0-1 でアンダーフロー -> 無効）。
-        // Bugbot 指摘 #2199: 以前の同名テストは実際には空窓を生成せず
-        // `is_ok()` を assert しており契約を検証していなかった。
+        // W 軸: kernel=1・pad_begin=1 のため out_idx=0 の窓が padding のみとなり空になる
+        // （padded_w=1+1+0=2 -> out_w=2、out_idx=0 は window_input_pos(0,1,0,1,1)=0-1 で
+        // アンダーフロー -> 無効）。
         let x = Tensor::<f32>::zeros(&[1, 1, 1, 1]).unwrap();
         let attrs = PoolAttrs {
             kernel_shape: vec![1, 1],
@@ -1311,9 +1219,8 @@ mod tests {
 
     #[test]
     fn average_pool_empty_window_count_include_pad_true_accepted() {
-        // Bugbot 指摘 #2199: `count_include_pad=1` では全タップが padding
-        // の窓も ONNX 上正当（divisor は padded 座標基準・acc=0 のため
-        // 結果は 0）であり、一律拒否は誤り。
+        // `count_include_pad=1` では全タップが padding の窓も ONNX 上正当（divisor は
+        // padded 座標基準・acc=0 のため結果は 0）であり、一律拒否は誤り。
         let x = Tensor::<f32>::new(vec![5.0], &[1, 1, 1, 1]).unwrap();
         let attrs = PoolAttrs {
             kernel_shape: vec![1, 1],
@@ -1331,10 +1238,9 @@ mod tests {
 
     #[test]
     fn max_pool_huge_kernel_shape_with_single_valid_tap_completes_fast() {
-        // イシュー #2199 codex-review 指摘の再現ケース: kernel_shape が
-        // 約 10 億でも、事前検査（`axis_windows_nonempty`）・直接ループの
-        // 双方が `kernel_shape` に比例した反復を行わない（`O(1)`
-        // `valid_tap_range` 経由）ため、テストが実用時間で完了する。
+        // kernel_shape が約 10 億でも、事前検査（`axis_windows_nonempty`）と直接ループの
+        // 双方が `kernel_shape` に比例した反復を行わない（`O(1)` の `valid_tap_range`
+        // 経由）ため、実用時間で完了する。
         // W: k=1_000_000_000, pad_begin=999_999_999, in_len=1
         // -> padded_w = 1_000_000_000 = eff_w のため出力長 1、
         //    有効タップは ki=999_999_999 のみ。
@@ -1351,15 +1257,11 @@ mod tests {
 
     #[test]
     fn max_pool_huge_pads_producing_huge_out_len_rejected_fast() {
-        // イシュー #2199 codex-review 指摘（P0）の再現ケース: 前段の
-        // `max_pool_huge_kernel_shape_with_single_valid_tap_completes_fast`
-        // は `out_len == 1` になる組み合わせのため DoS を再現しない。
-        // 本テストは指摘そのものの属性（in_len=1・kernel_shape=
-        // 1_000_000_000・pad_begin=pad_end=999_999_999・stride=1）を使い、
-        // `out_len` が約 10 億に達する組み合わせを再現する。
-        // `ensure_pool_out_bound` が `axis_windows_nonempty`／直接計算
-        // ループへ進む前に拒否するため、`#[test]` の既定タイムアウト内で
-        // 完了する（修正前は約 10 億回の走査で長時間停止した）。
+        // 前段のテストは `out_len == 1` で DoS を再現しない。本テストは
+        // in_len=1・kernel_shape=1_000_000_000・pad_begin=pad_end=999_999_999・stride=1 で
+        // `out_len` が約 10 億に達する組み合わせを使い、`ensure_pool_out_bound` が
+        // `axis_windows_nonempty`／直接計算ループへ進む前に拒否して、既定タイムアウト内に
+        // 完了することを確認する。
         let x = Tensor::<f32>::zeros(&[1, 1, 1, 1]).unwrap();
         let attrs = PoolAttrs {
             kernel_shape: vec![1, 1_000_000_000],
@@ -1388,9 +1290,8 @@ mod tests {
 
     #[test]
     fn ensure_pool_out_bound_accepts_at_cap_and_rejects_over_cap() {
-        // `ensure_pool_out_bound` の境界値検査（実際の pool 計算経路
-        // からは独立にユニットテストする）。`n * c` を 1 に固定した場合は
-        // 従来の「空間軸のみ」の検査と一致する。
+        // `ensure_pool_out_bound` の境界値検査（pool 計算経路から独立）。
+        // `n * c` を 1 に固定すると「空間軸のみ」の検査と一致する。
         assert!(ensure_pool_out_bound("Test", 1, 1, 1, MAX_UNTRUSTED_OUTPUT_ELEMENTS).is_ok());
         assert!(ensure_pool_out_bound("Test", 1, 1, 1, MAX_UNTRUSTED_OUTPUT_ELEMENTS + 1).is_err());
         // オーバーフローも上限超過として拒否する。
@@ -1399,17 +1300,10 @@ mod tests {
 
     #[test]
     fn max_pool_small_spatial_but_large_channel_count_rejected() {
-        // PR #2314 レビュー指摘（P0）の再現ケース: `h_out * w_out`
-        // （空間軸のみの積）は上限を大きく下回るが、`n * c` を掛けた
-        // 実際の確保サイズ（`ensure_pool_out_bound` の検査対象）は上限を
-        // 超える。`kernel_shape`／`pads` を対称に選び、全出力窓が入力の
-        // 唯一の実データ（座標 0）を含むようにする（`valid_tap_range` が
-        // 全 `out_idx` で non-empty を返す構成。空窓検査
-        //〈`axis_windows_nonempty`〉で先に拒否されないことを保証する
-        // ための選択）ことで、修正前の実装では
-        // `axis_windows_nonempty`（`O(out_len)`。ここでは高々 100 万強で
-        // 高速に完了する）を通過したうえで `vec![0f32; n*c*h_out*w_out]`
-        // （本ケースでは約 2.7 億バイト = 約 256 MiB）を確保しようとした。
+        // `h_out * w_out`（空間軸のみの積）は上限を大きく下回るが、`n * c` を掛けた実際の
+        // 確保サイズ（`ensure_pool_out_bound` の検査対象）は上限を超える。全出力窓が入力の
+        // 唯一の実データを含むよう `kernel_shape`／`pads` を対称に選び、空窓検査
+        // （`axis_windows_nonempty`）に先に拒否されない構成にしている（確保サイズは約 256 MiB）。
         const P: usize = 1 << 20; // 1_048_576
         const K: usize = P + 1;
         let x = Tensor::<f32>::zeros(&[1, 64, 1, 1]).unwrap();
@@ -1424,11 +1318,9 @@ mod tests {
 
     #[test]
     fn average_pool_small_spatial_but_large_channel_count_rejected() {
-        // `max_pool_small_spatial_but_large_channel_count_rejected` と同型
-        // だが、レビュー指摘の実例どおり `count_include_pad=1`
-        // （空窓も正当な `0` 平均として受理する設定）を使う。空窓検査を
-        // 経由しない経路でも `ensure_pool_out_bound` が確保前に拒否する
-        // ことを確認する。
+        // `max_pool_small_spatial_but_large_channel_count_rejected` と同型で
+        // `count_include_pad=1`（空窓も正当な `0` 平均として受理）を使う。空窓検査を
+        // 経由しない経路でも `ensure_pool_out_bound` が確保前に拒否することを確認する。
         const P: usize = 1 << 20; // 1_048_576
         const K: usize = P + 1;
         let x = Tensor::<f32>::zeros(&[1, 64, 1, 1]).unwrap();
@@ -1444,10 +1336,8 @@ mod tests {
 
     #[test]
     fn ensure_pool_out_bound_rejects_huge_axis_even_when_n_or_c_is_zero() {
-        // PR #2314 レビュー指摘（P0 その 2）の再現条件をユニットテストで
-        // 直接検証する: `n * c * h_out * w_out` という積のみの検査では
-        // `n == 0`（または `c == 0`）のとき積そのものが 0 になり、
-        // `h_out`／`w_out` がどれだけ巨大でも通過してしまう。
+        // `n * c * h_out * w_out` の積のみの検査では `n == 0`（または `c == 0`）のとき積が 0 に
+        // なり、軸長が巨大でも通過してしまう。軸長単体の検査を直接検証する。
         assert!(ensure_pool_out_bound("Test", 0, 1, 1, MAX_UNTRUSTED_OUTPUT_ELEMENTS + 1).is_err());
         assert!(ensure_pool_out_bound("Test", 1, 0, MAX_UNTRUSTED_OUTPUT_ELEMENTS + 1, 1).is_err());
         // n・c がともに 0 でも同様に軸長単体で拒否される。
@@ -1459,14 +1349,9 @@ mod tests {
 
     #[test]
     fn max_pool_zero_batch_with_huge_pads_rejected_fast() {
-        // PR #2314 レビュー指摘（P0 その 2）の再現ケースそのもの:
-        // `X=[0, 1, 1]`（N=0）・`kernel_shape=[1_000_000_001]`・
-        // `pads=[1_000_000_000, 1_000_000_000]`・`stride=1`。出力バッファの
-        // 確保は不要（N=0）だが、修正前は直後の `axis_windows_nonempty`
-        // が `w_out`（約 10 億）に比例する反復を行い長時間停止した。
-        // `ensure_pool_out_bound` が軸長単体を検査することで、確保が
-        // 不要なケースでも `#[test]` の既定タイムアウト内に fail-closed に
-        // 拒否されることを確認する。
+        // `X=[0, 1, 1]`（N=0）・`kernel_shape=[1_000_000_001]`・`pads=[1_000_000_000; 2]`・
+        // `stride=1`。確保は不要だが、`axis_windows_nonempty` が `w_out`（約 10 億）に比例する
+        // 反復を行わないよう、`ensure_pool_out_bound` が軸長単体を検査して fail-closed に拒否する。
         let x = Tensor::<f32>::zeros(&[0, 1, 1]).unwrap();
         let attrs = PoolAttrs {
             kernel_shape: vec![1_000_000_001],

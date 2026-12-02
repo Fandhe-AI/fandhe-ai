@@ -1,17 +1,11 @@
-//! ONNX `BatchNormalization`（推論モードのみ。イシュー #2200・親 #2185）オペ。
+//! ONNX `BatchNormalization`（推論モードのみ）オペ。
 //!
-//! ONNX `BatchNormalization-9`〜`-15` 系の必須 5 入力
-//! `(X, scale, B, input_mean, input_var)` を推論モード（固定統計。学習
-//! モードのバッチ統計再計算・running stats 更新は対象外）で計算する。
-//! `training_mode` 属性（opset 14 以降）は `0` のみ受理し、それ以外は
-//! [`OpError::InvalidBatchNormAttribute`] で拒否する（学習モードは
-//! スコープ外。イシュー #2200 計画「対象外」節）。
+//! 必須 5 入力 `(X, scale, B, input_mean, input_var)` を固定統計で計算する（学習モードの
+//! バッチ統計再計算・running stats 更新は対象外）。`training_mode` 属性（opset 14 以降）は
+//! `0` のみ受理し、それ以外は [`OpError::InvalidBatchNormAttribute`] で拒否する。
 //!
-//! 数値契約（backend-cpu `run_batch_norm_infer_f32`・autodiff
-//! `BatchNormCore` の eval forward と同じ逐語式。`.claude/rules/
-//! coding-rust.md` の勾配長軸縮約とは別の「単純な eval 変換」であり、
-//! `f64` アキュムレータでの縮約は伴わない——チャネルごとの `mean`／`var`
-//! はすでに確定値として受け取るため）:
+//! 数値契約（backend-cpu `run_batch_norm_infer_f32`・autodiff `BatchNormCore` の eval forward
+//! と同じ逐語式。チャネル統計は確定値として受け取るため `f64` 縮約は伴わない）:
 //! ```text
 //! mean_c = mean[ch] as f64
 //! rstd   = 1.0f64 / (var[ch] as f64 + eps as f64).sqrt()
@@ -46,42 +40,24 @@ impl Default for BatchNormAttrs {
     }
 }
 
-/// `BatchNormalization(X, scale, B, input_mean, input_var)` を推論モードで
-/// 計算する。
+/// `BatchNormalization(X, scale, B, input_mean, input_var)` を推論モードで計算する。
 ///
-/// 検証順序（1 つでも失敗すれば以降の計算を行わない。`.claude/rules/
-/// security.md` A08 の部分実行禁止と同じ規律）:
+/// 検証順序（1 つでも失敗すれば以降の計算を行わない。`.claude/rules/security.md` A08 の
+/// 部分実行禁止と同じ規律）:
 /// 1. `epsilon` が非有限なら [`OpError::InvalidEpsilon`]
-/// 2. `epsilon < 0` なら [`OpError::InvalidBatchNormAttribute`]（`run_batch_
-///    norm_infer_f32` の `validate_batch_norm_launch` と同じ条件で backend-cpu
-///    と挙動を揃える。`LayerNormalization` は負値を許容するが、本オペは
-///    ONNX `BatchNormalization` が学習・推論いずれも分散に非負を要求する
-///    仕様〈PyTorch も `eps` を分散安定化定数として非負前提で扱う〉に従う）
+/// 2. `epsilon < 0` なら [`OpError::InvalidBatchNormAttribute`]（backend-cpu の
+///    `validate_batch_norm_launch` と同じ条件。`LayerNormalization` と異なり分散安定化定数は
+///    非負前提）
 /// 3. `x.rank() < 2` なら [`OpError::RankMismatch`]
-/// 4. `scale`／`B`／`input_mean`／`input_var` の rank が 1 以外なら
-///    [`OpError::RankMismatch`]、要素数が `C`（`x.shape()[1]`）と一致しな
-///    ければ [`OpError::LengthMismatch`]（ブロードキャストは行わない）
-/// 5. `input_var[ch] as f64 + epsilon as f64` が正かつ有限（`sum.is_finite()
-///    == false || sum <= 0.0` を拒否条件とする）でなければ
-///    [`OpError::InvalidBatchNormAttribute`]。ONNX `BatchNormalization`
-///    は `sqrt(var + epsilon)` を計算式とするため、判定は `var` 単体で
-///    はなく `var + epsilon` に対して行う（`var` 単体の非負性で判定する
-///    と、PyTorch エクスポートモデルでよく見られる「running variance が
-///    浮動小数点誤差でわずかに負だが `epsilon` を加算すれば非負になる」
-///    有効なケースまで fail-closed に拒否してしまう。Cursor Bugbot
-///    指摘・イシュー #2200 PR #2312 レビュー）。`sum <= 0.0`（`sum == 0.0`
-///    を含む）を拒否条件に含めるのは、`sqrt(0) == 0` により `rstd = 1.0 /
-///    0.0 == inf` となり、`x == mean` の要素で `0.0 * inf == NaN` が出力へ
-///    静かに伝播するため（codex-review 指摘・PR #2312。`sum < 0.0` のみの
-///    判定では `sum == 0.0` を受理してしまい防げない）。`sum.is_finite()`
-///    を条件に含めるのは、`var` が `+inf` の場合に `sum` も `+inf` となり
-///    `sqrt` は素通りするが `rstd = 0.0` は数値的に無意味なため（`NaN`
-///    判定〈`is_nan()`〉だけでは `+inf` を検出できない）。`input_var` は
-///    ONNX モデル（外部入力）由来の値であり、検証せず `sqrt` へ渡すと
-///    `rstd` が `inf`／`NaN` に汚染され出力全体へ静かに伝播する
-///    （OWASP A03。`.claude/rules/security.md`。`x` 自体の `NaN`
-///    伝播〈`nan_propagates` テスト〉とは異なり、こちらは属性値の事前
-///    検証で fail-closed に拒否する）
+/// 4. `scale`／`B`／`input_mean`／`input_var` の rank が 1 以外なら [`OpError::RankMismatch`]、
+///    要素数が `C`（`x.shape()[1]`）と不一致なら [`OpError::LengthMismatch`]（ブロードキャスト
+///    しない）
+/// 5. `input_var[ch] + epsilon` が正かつ有限でなければ [`OpError::InvalidBatchNormAttribute`]。
+///    計算式が `sqrt(var + epsilon)` のため `var` 単体ではなく和で判定する（`var` 単体だと、
+///    誤差でわずかに負だが `epsilon` で非負になる有効なモデルまで拒否する）。`== 0.0` は
+///    `rstd = inf` で `x == mean` の要素が `NaN` になり、`+inf` は `rstd = 0.0` で無意味な
+///    ため拒否する。`input_var` は外部入力由来のため、属性値として事前に fail-closed で検証する
+///    （OWASP A03。`.claude/rules/security.md`）
 pub fn batch_normalization(
     x: &Tensor<f32>,
     scale: &Tensor<f32>,
@@ -136,12 +112,9 @@ pub fn batch_normalization(
 
     let n = x.shape()[0];
 
-    // `n == 0 || c == 0` は `spatial`（shape[2..] の要素数積）の
-    // `checked_mul` 計算より先に判定する。先に判定しないと、N または C が
-    // 0 で残りの空間次元が非常に大きい ONNX モデル（例: 空バッチ）で
-    // `checked_mul` が `None` を返し、本来返すべき空テンソルの代わりに
-    // `ElementCountOverflow` を誤って返してしまう（Cursor Bugbot 指摘・
-    // イシュー #2200 PR #2312 レビュー）。
+    // `n == 0 || c == 0` は `spatial` の `checked_mul` より先に判定する。先に計算すると、
+    // 空バッチで残りの空間次元が巨大なモデルが空テンソルの代わりに
+    // `ElementCountOverflow` を返してしまう。
     if n == 0 || c == 0 {
         return Tensor::new(Vec::new(), x.shape()).map_err(OpError::from);
     }
@@ -186,25 +159,12 @@ pub fn batch_normalization(
         "BatchNormalization(input_var)",
     ))?;
 
-    // `input_var` は ONNX モデル（外部入力）由来の分散値。ONNX
-    // `BatchNormalization` の計算式は `sqrt(var + epsilon)` であり、
-    // `var` 単体ではなく `var + epsilon` の正かつ有限性を検証する
-    // （`var` 単体で判定すると、PyTorch エクスポートモデルでよく見られる
-    // 「running variance が浮動小数点誤差でわずかに負だが epsilon を
-    // 加算すれば非負になる」有効なケースまで fail-closed に拒否して
-    // しまう。Cursor Bugbot 指摘・イシュー #2200 PR #2312 レビュー）。
-    // 「非負」（`sum >= 0.0`）ではなく「正」（`sum > 0.0`）を要求するのは、
-    // `sum == 0.0` を許すと `sqrt(0) == 0` から `rstd = 1.0 / 0.0 == inf`
-    // となり、`x == mean` の要素で `0.0 * inf == NaN` が出力へ静かに
-    // 伝播するため（codex-review 指摘・PR #2312）。加えて `sum` の有限性
-    // も要求するのは、`var` が `+inf` の場合に `sum` も `+inf` となり
-    // `sqrt` は素通りするが `rstd = 0.0` は数値的に無意味なため（`NaN`
-    // 判定だけでは `+inf` を検出できない）。検証せず `sqrt` へ渡すと
-    // `rstd` が `inf`／`NaN` に汚染され出力全体が静かに汚染される
-    // （OWASP A03。`.claude/rules/security.md`）ため、計算ループへ入る前に
-    // 全チャネルを検証する。`epsilon` は関数冒頭で既に有限・非負を検証
-    // 済みのため、ここでの拒否要因は `var` 側の値（負・ゼロ相殺・`NaN`・
-    // `inf`）のみである。
+    // `input_var` は外部入力由来。計算式が `sqrt(var + epsilon)` のため、`var` 単体ではなく
+    // `var + epsilon` が正かつ有限であることを検証する（`var` 単体だと、浮動小数点誤差で
+    // わずかに負だが epsilon で非負になる有効なモデルまで拒否する）。`== 0.0` を許すと
+    // `rstd = inf` で `x == mean` の要素が `NaN` になり、`+inf` は `rstd = 0.0` で無意味な
+    // ため、`sqrt` へ渡す前に全チャネルを検証して出力全体の汚染を防ぐ（OWASP A03）。
+    // `epsilon` は冒頭で検証済みのため、拒否要因は `var` 側の値のみ。
     let eps_f64 = attrs.epsilon as f64;
     for (ch, &v) in var_slice.iter().enumerate() {
         let sum = v as f64 + eps_f64;
@@ -421,10 +381,8 @@ mod tests {
 
     #[test]
     fn negative_variance_rejected() {
-        // `input_var` に負値を含む ONNX モデルは `sqrt` へそのまま渡すと
-        // `NaN` が静かに伝播するため、計算前に fail-closed で拒否する
-        // （codex-review 指摘・PR #2312。`crates/onnx-interop/src/ops/
-        // batch_norm.rs` の検証順序 5.）。
+        // `input_var` に負値を含むモデルは `sqrt` へ渡すと `NaN` が静かに伝播するため、
+        // 計算前に fail-closed で拒否する（検証順序 5.）。
         let xt = Tensor::<f32>::zeros(&[1, 2, 2, 2]).unwrap();
         let scale = Tensor::<f32>::new(vec![1.0, 1.0], &[2]).unwrap();
         let bias = Tensor::<f32>::new(vec![0.0, 0.0], &[2]).unwrap();
@@ -437,10 +395,8 @@ mod tests {
 
     #[test]
     fn variance_rescued_by_epsilon_accepted() {
-        // `var` 単体はわずかに負だが `var + epsilon` は非負になる、PyTorch
-        // エクスポートモデルで一般的な有効ケースを受理することを確認する
-        // （Cursor Bugbot 指摘・イシュー #2200 PR #2312 レビュー。`var`
-        // 単体の非負性で判定すると誤って拒否してしまう回帰の防止）。
+        // `var` 単体はわずかに負でも `var + epsilon` は非負になる、PyTorch
+        // エクスポートモデルで一般的な有効ケースを受理することを確認する。
         let xt = Tensor::<f32>::zeros(&[1, 2, 2, 2]).unwrap();
         let scale = Tensor::<f32>::new(vec![1.0, 1.0], &[2]).unwrap();
         let bias = Tensor::<f32>::new(vec![0.0, 0.0], &[2]).unwrap();
@@ -484,10 +440,9 @@ mod tests {
 
     #[test]
     fn zero_sum_variance_plus_epsilon_rejected() {
-        // `var + epsilon == 0.0` は `sqrt(0) == 0` から `rstd = 1/0 == inf`
-        // となり `x == mean` の要素で `0 * inf == NaN` を生む（codex-review
-        // 指摘・PR #2312）。`sum < 0.0` のみの判定では通ってしまうため、
-        // `sum <= 0.0` へ強化したことを確認する。
+        // `var + epsilon == 0.0` は `sqrt(0) == 0` から `rstd = 1/0 == inf` となり
+        // `x == mean` の要素で `0 * inf == NaN` を生む。`sum < 0.0` のみの判定では
+        // 通ってしまうため、`sum <= 0.0` で拒否することを確認する。
         let xt = Tensor::<f32>::zeros(&[1, 2, 2, 2]).unwrap();
         let scale = Tensor::<f32>::new(vec![1.0, 1.0], &[2]).unwrap();
         let bias = Tensor::<f32>::new(vec![0.0, 0.0], &[2]).unwrap();
@@ -515,10 +470,9 @@ mod tests {
 
     #[test]
     fn zero_batch_with_large_spatial_dims_returns_empty_without_overflow() {
-        // N=0 かつ空間次元の積が usize をオーバーフローする形状でも、
-        // spatial の積計算より前に N==0 を判定して空テンソルを返す
-        // ことを確認する（Cursor Bugbot 指摘・イシュー #2200 PR #2312。
-        // 先に spatial を計算すると誤って `ElementCountOverflow` になる）。
+        // N=0 かつ空間次元の積が usize をオーバーフローする形状でも、spatial の
+        // 積計算より前に N==0 を判定して空テンソルを返す（先に計算すると
+        // 誤って `ElementCountOverflow` になる）。
         let xt = Tensor::<f32>::new(Vec::new(), &[0, 2, usize::MAX / 2, 4]).unwrap();
         let scale = Tensor::<f32>::new(vec![1.0, 1.0], &[2]).unwrap();
         let bias = Tensor::<f32>::new(vec![0.0, 0.0], &[2]).unwrap();

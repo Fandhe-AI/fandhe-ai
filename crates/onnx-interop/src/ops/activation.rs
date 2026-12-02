@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn relu_propagates_nan() {
         // `f32::max` は NaN を暗黙に 0.0 へ潰すため NaN 非伝播バグの回帰確認
-        // （fandhe_ai_autodiff::eval::relu・ONNX Runtime との整合。#272 レビュー指摘）。
+        // （fandhe_ai_autodiff::eval::relu・ONNX Runtime との整合）。
         let x = Tensor::<f32>::new(vec![f32::NAN, -1.0, 2.0], &[3]).unwrap();
         let y = relu(&x).unwrap();
         assert!(y.get(&[0]).unwrap().is_nan());
@@ -156,7 +156,7 @@ mod tests {
         // `inf` へオーバーフローし `1/(1+inf) = 0.0` となる。逆に `-88` は
         // `exp(88) ≈ 1.65e38` がまだ有限（非正規化数）に収まるため厳密には潰れない。
         // 本テストはこれら「収束するケース／しないケース」を実測値に基づき固定化し、
-        // 弱い範囲チェックのみで実質何も検証しない状態（#297 Bugbot 指摘）を防ぐ。
+        // 弱い範囲チェックのみで実質何も検証しない状態を防ぐ。
         let x = Tensor::<f32>::new(vec![88.0, -88.0, 1000.0, -1000.0], &[4]).unwrap();
         let y = sigmoid(&x).unwrap();
         for i in 0..4 {

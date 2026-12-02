@@ -1,54 +1,21 @@
-//! `tensor-core::Tensor<f32>` から safetensors ワイヤフォーマットへの書き出し
-//! （TASK-7.1c・#197・REQ-7）。[`st_load`](crate::st_load) と対になる保存経路。
+//! `tensor-core::Tensor<f32>` から safetensors ワイヤフォーマットへの書き出し。
+//! [`st_load`](crate::st_load) と対になる保存経路（save→load の bit 一致が前提）。
 //!
-//! 親イシュー #196（学習最小構成：重み保存・チェックポイント）の受け入れ条件
-//! 「save→load ラウンドトリップで bit 一致」の基盤となる。ラウンドトリップ・
-//! チェックポイントのテストスイート整備本体は兄弟イシュー #198 の担当であり、
-//! `tests/st_roundtrip.rs`（特殊浮動小数点値・save→load→save 安定性・
-//! 各 rank の bit 一致拡充）・`tests/st_checkpoint.rs`（学習途中状態の
-//! チェックポイント save→load・再開等価性検証）に実装済みである。本モジュール
-//! は書き出し実装とその単体・統合テスト（`tests/st_save.rs`）までを扱う
-//! （`.claude/rules/out-of-scope-tracking.md`）。
-//!
-//! ## REQ-7 が明示する契約（`st_load` と対称）
-//!
-//! 1. **暗黙アダプタを設けない**: キー・形状・値を渡されたまま書き出す。転置・
-//!    キーリネームは一切行わない。PyTorch 慣習キー（`<module>.weight` は
-//!    `[out_features, in_features]` 等）に合わせるかどうかは呼び出し側の責務
-//!    （[`st_load`](crate::st_load) モジュール冒頭ドキュメント参照）。
-//! 2. **`*_f32` の dtype は F32 のみ**: `save_safetensors_f32*` は `Tensor<f32>`
-//!    にのみ型付けされるため型レベルで保証される。f32 以外（F16／BF16／F64／I32／
-//!    I64／BOOL）を書き出すときは [`save_safetensors_typed`]／
-//!    [`save_safetensors_typed_to_bytes`]（イシュー #3846・設計記録 §13）を使う。
-//!    typed 版も決定的出力・一時ファイル＋`rename` の契約は `*_f32` と同じ。
-//!
-//! ## 決定的出力
-//!
-//! `HashMap` の反復順は非決定的なため、キーを**昇順ソート**してから
-//! `safetensors::tensor::serialize` へ渡す。同一の入力マップは常に同一の
-//! バイト列を生成する（#198 の bit 一致検証・sha256 改竄検知の前提となる。
-//! `.claude/rules/security.md` A08）。
-//!
-//! ## エンディアン
-//!
-//! safetensors 仕様上データは常にリトルエンディアンである。`unsafe` は
-//! 使わず `f32::to_le_bytes` で変換する（`st_load` の `from_le_bytes` と対称）。
+//! - 暗黙アダプタなし: キー・形状・値を渡されたまま書き出し、転置・キーリネームはしない
+//!   （PyTorch 慣習キーへの合わせは呼び出し側の責務）。
+//! - `*_f32` は F32 のみ。他 dtype（F16／BF16／F64／I32／I64／BOOL）は
+//!   [`save_safetensors_typed`]／[`save_safetensors_typed_to_bytes`] を使う。
+//! - 決定的出力: キーを昇順ソートして `safetensors::tensor::serialize` へ渡し、同一入力は
+//!   同一バイト列になる（sha256 改竄検知の前提。`.claude/rules/security.md` A08）。
+//! - エンディアン: 常にリトルエンディアン（`f32::to_le_bytes`。`unsafe` なし）。
 //!
 //! ## ファイル書き込みの整合性（OWASP A08）
 //!
-//! [`save_safetensors_f32`] は同一ディレクトリの一時ファイルへ書き込んでから
-//! `rename` する。書き込み処理そのものが失敗・パニックした場合でも、
-//! 正規パス（呼び出し元が期待するファイル名）には元のファイルか存在しない
-//! かのいずれかのみが観測され、部分書き込みの壊れたバイト列が露出しない
-//! （チェックポイント用途での整合性確保。`.claude/rules/security.md`）。
-//! なお本実装は一時ファイルに対する `fsync`（`File::sync_all`）を行わない
-//! ため、`rename` 成功後の電源断・OS クラッシュに対する耐性は保証しない
-//! （プロセスクラッシュ・パニックからの保護のみが対象）。
+//! [`save_safetensors_f32`] は同一ディレクトリの一時ファイルへ書いてから `rename` する。
+//! 失敗・パニックしても正規パスには元のファイルか不在だけが見える。一時ファイルを `fsync`
+//! しないため、`rename` 後の電源断・OS クラッシュへの耐性は保証しない。
 //!
-//! ## PyTorch 側での手動検証手順
-//!
-//! CI（self-hosted・Python/PyTorch 非搭載）では実行できないため、生成物の
-//! 実機検証は手動で行う。
+//! PyTorch 側の手動検証手順（CI は Python/PyTorch 非搭載のため手動）:
 //!
 //! ```text
 //! from safetensors.torch import load_file
@@ -172,26 +139,20 @@ pub fn save_safetensors_f32_to_bytes(
 /// `path` へ safetensors ファイルとして書き出す
 /// （[`save_safetensors_f32_to_bytes`] + 一時ファイル書き込み + `rename` の薄い合成）。
 ///
-/// `metadata` は常に `None`（チェックポイントのメタ情報が必要になった場合は
-/// [`save_safetensors_f32_to_bytes`] を直接使う）。
-///
-/// 一時ファイルは `path` と同一ディレクトリに書き込んでから `rename` する
-/// （モジュール冒頭ドキュメント「ファイル書き込みの整合性」参照。同一
-/// ファイルシステム内の `rename` は POSIX 上 atomic なため、途中クラッシュ
-/// でも正規パスには完全なファイルか元のファイルのいずれかのみが存在する）。
+/// `metadata` は常に `None`（必要なら [`save_safetensors_f32_to_bytes`] を直接使う）。
+/// 一時ファイルは `path` と同一ディレクトリに書いてから `rename` する（モジュール冒頭
+/// 「ファイル書き込みの整合性」参照。同一ファイルシステム内の `rename` は POSIX 上
+/// atomic なため、途中クラッシュでも正規パスには完全なファイルか元のファイルだけが残る）。
 ///
 /// # スレッド安全性の契約
 ///
-/// 一時ファイル名はプロセス ID とスレッド ID から構成する。同一プロセス内の
-/// 複数スレッドが**同一 `path`** へ同時に本関数を呼んだ場合でもスレッド ID
-/// により一時ファイル名が衝突しない。ただし本関数はチェックポイント書き込み
-/// （通常シングルライタ想定）を意図しており、同一 `path` への並行書き込み
-/// 自体（`rename` の到達順序・最終的にどちらの内容が残るか）はサポート対象
-/// 外である。異なる `path` 宛ての並行書き込みは `file_name` がパスに含まれる
-/// ため元より衝突しない。
+/// 一時ファイル名はプロセス ID とスレッド ID から構成するため、同一プロセス内の
+/// 複数スレッドが同一 `path` へ同時に呼んでも一時ファイル名は衝突しない。ただし
+/// 同一 `path` への並行書き込み（最終的にどちらの内容が残るか）はサポート対象外
+/// （チェックポイントはシングルライタ想定）。
 ///
 /// `&str`・`String` を渡したい場合は [`save_safetensors_f32_to_path`] を使う
-/// （本関数は `&Path` 固定のまま凍結。`docs/facade-handson-usability-decision.md` §3）。
+/// （`docs/facade-handson-usability-decision.md` §3）。
 pub fn save_safetensors_f32(
     path: &Path,
     tensors: &HashMap<String, Tensor<f32>>,
@@ -202,7 +163,7 @@ pub fn save_safetensors_f32(
 
 /// 同一ディレクトリの一時ファイルへ書いてから `rename` する（OWASP A08）。
 /// `save_safetensors_f32` と `save_safetensors_typed` が共有する唯一の実装
-/// （整合性に関わる処理を複製して片方だけ直す事故を避ける。イシュー #3846）。
+/// （整合性に関わる処理を複製して片方だけ直す事故を避ける）。
 fn write_via_temp_and_rename(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -241,7 +202,7 @@ fn le_bytes<T: Copy, const N: usize>(src: &[T], f: impl Fn(T) -> [u8; N]) -> Vec
 }
 
 /// dtype 混在の `name -> SafetensorsTensor` を safetensors バイト列へ変換する
-/// （`load_safetensors_typed_from_bytes` と対になる書出側。イシュー #3846）。
+/// （`load_safetensors_typed_from_bytes` と対になる書出側）。
 ///
 /// 値は bit 単位で保たれ、暗黙の型変換は行わない。キー昇順の決定的出力。
 /// 非 contiguous は論理 row-major で 1 回だけ実体化する。確保量の事前検査は
@@ -300,7 +261,7 @@ pub fn save_safetensors_typed(
     write_via_temp_and_rename(path, &bytes)
 }
 
-/// [`save_safetensors_f32`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+/// [`save_safetensors_f32`] の `impl AsRef<Path>` 版の入口。
 ///
 /// `&str`・`String`・`PathBuf`・`&Path` を受け、`path.as_ref()` で
 /// [`save_safetensors_f32`] へ委譲するだけの 1 段の薄いラッパー（一時ファイル＋`rename` の
@@ -336,7 +297,7 @@ pub fn save_safetensors_f32_to_path(
     save_safetensors_f32(path.as_ref(), tensors)
 }
 
-/// [`save_safetensors_typed`] の `impl AsRef<Path>` 版の入口（イシュー #4351）。
+/// [`save_safetensors_typed`] の `impl AsRef<Path>` 版の入口。
 ///
 /// 役割・契約は [`save_safetensors_f32_to_path`] と同じで、委譲先が
 /// [`save_safetensors_typed`] になる。

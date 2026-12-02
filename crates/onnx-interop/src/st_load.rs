@@ -1,33 +1,23 @@
-//! safetensors ワイヤフォーマットのパースと自作 `Tensor<f32>` へのマッピング
-//! （TASK-7.1a・#73・REQ-7）。
+//! safetensors ワイヤフォーマットのパースと自作 `Tensor<f32>` へのマッピング。
 //!
-//! `onnx-interop` クレート（本クレート）は ONNX / safetensors 相互運用層
-//! （`crate` ルート `lib.rs` 参照）を担い、本モジュールはその safetensors
-//! 経路を提供する。`safetensors` クレートはワイヤフォーマットの読み書き
-//! のみに用い、`tensor-core::Tensor<f32>` へのマッピングは自作する
-//! （`.claude/rules/deps-policy.md`）。呼び出し元は PyTorch で保存した
-//! 重みファイル（`.safetensors`）を本モジュール経由でロードし、
-//! `tensor-core::Tensor::transpose_2d()` 等の後続 API へ渡す想定である。
+//! `safetensors` クレートはワイヤフォーマットの読み書きのみに用い、`Tensor<f32>` への
+//! マッピングは自作する（`.claude/rules/deps-policy.md`）。PyTorch で保存した重みを
+//! ロードし、`Tensor::transpose_2d()` 等の後続 API へ渡す想定。
 //!
 //! ## REQ-7 が明示する 2 つの契約（`docs/spec/04-requirements.md`）
 //!
-//! 1. **暗黙アダプタを設けない**: PyTorch `nn.Linear.weight` は
-//!    `[out_features, in_features]` で保存される。matmul の右辺
-//!    （`[in_features, out_features]`）へ変換する転置は本モジュールでは
-//!    一切行わない。呼び出し側が `Tensor::transpose_2d()` を明示的に
-//!    呼ぶ（PoC-v2-6 `mlp.rs` の `Mlp::from_safetensors` と同型の設計）。
-//! 2. **無言 skip 禁止**: 期待するキー集合に対する充足検査
-//!    （[`require_keys`]）は不足キーを**全件**収集して返す。呼び出し元が
-//!    最初の 1 件だけを見て見落とすことを避ける。
+//! 1. **暗黙アダプタを設けない**: `nn.Linear.weight` は `[out_features, in_features]` で
+//!    保存される。matmul 用の転置は本モジュールでは行わず、呼び出し側が
+//!    `Tensor::transpose_2d()` を明示的に呼ぶ。
+//! 2. **無言 skip 禁止**: 期待キー集合の充足検査（[`require_keys`]）は不足キーを
+//!    **全件**収集して返す。
 //!
 //! ## 検証順序（OWASP A03。`.claude/rules/security.md`）
 //!
-//! 各テンソルについて、データ変換（バイト列 → `f32`）より**前**に
-//! (1) `SafeTensors::deserialize` によるヘッダ・レイアウト整合検査 →
-//! (2) dtype 検査（F32 以外は即エラー） → (3) データ長が shape の要素数積
-//! と一致するかの検査 → (4) `Tensor::new` の shape 検査（要素数積の
-//! オーバーフローは `tensor-core::ShapeError::ElementCountOverflow` に
-//! 委譲） の順で行う。
+//! データ変換（バイト列 → `f32`）より**前**に、(1) `SafeTensors::deserialize` による
+//! ヘッダ・レイアウト整合検査 → (2) dtype 検査（F32 以外は即エラー） →
+//! (3) データ長と shape 要素数積の一致検査 → (4) `Tensor::new` の shape 検査
+//! （要素数積のオーバーフローは `ShapeError::ElementCountOverflow`）の順で行う。
 
 use std::collections::HashMap;
 use std::fmt;

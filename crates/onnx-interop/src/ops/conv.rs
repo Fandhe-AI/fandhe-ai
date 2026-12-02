@@ -1,75 +1,38 @@
-//! ONNX `Conv`（1 次元・2 次元畳み込み。opset-13 系）オペ（イシュー
-//! #2076・親 #2034。1D 対応はイシュー #2199・親 #2185）。
+//! ONNX `Conv`（1 次元・2 次元畳み込み。opset-13 系）オペ。
 //!
-//! `onnx::export_nn`（`crates/onnx-interop/src/onnx/export_nn.rs`）が
-//! `fandhe_ai_autodiff::nn::Conv2d` を [`super::super::onnx::export_ops::
-//! ExportOp::Conv`] へ写像する際の逆写像（interp 側）として、22 op の
-//! allowlist（`export_ops::SUPPORTED_OP_TYPES`）と interp のディスパッチ表
-//! （`onnx::interp::run`）が対称になるよう新設した 23 番目の op（`docs/
-//! onnx-export-op-mapping.md` §2・§7）。イシュー #2199 で `MaxPool`／
-//! `AveragePool`（`pool.rs`）を追加した際、export allowlist との対称性は
-//! 崩れた（両オペは import 専用。export は未対応）。
+//! `onnx::export_nn` が `fandhe_ai_autodiff::nn::Conv2d` を `ExportOp::Conv` へ写像する
+//! 際の逆写像（interp 側）。import 専用の `MaxPool`／`AveragePool`（`pool.rs`）は export
+//! allowlist と非対称（`docs/onnx-export-op-mapping.md` §2・§7）。
 //!
-//! `X: [N, Cin, H, W]`（2D）または `[N, Cin, L]`（1D。イシュー #2199）・
-//! `W: [Cout, Cin/group, kH, kW]`（2D）／`[Cout, Cin/group, k]`（1D。
-//! PyTorch `nn.Conv2d.weight`／`nn.Conv1d.weight` と同じレイアウト。
-//! `fandhe_ai_autodiff::nn::Conv2d` と同一。`crates/autodiff/src/nn/
-//! conv.rs`）・`B`（省略可）: `[Cout]`。
+//! `X: [N, Cin, H, W]`（2D）／`[N, Cin, L]`（1D）・`W: [Cout, Cin/group, kH, kW]`／
+//! `[Cout, Cin/group, k]`（PyTorch `nn.Conv2d.weight`／`nn.Conv1d.weight` と同レイアウト）・
+//! `B`（省略可）: `[Cout]`。1D は `conv_1d`（private）が 1D 長の属性（`kernel_shape`／
+//! `strides`／`dilations` 長 1・`pads` 長 2 の対称のみ）を検証して 2D 経路（`conv_2d`）へ
+//! 持ち上げる。**2D 経路の検証順序・`reason` 文字列はバイト単位で不変**
+//! （`model_zoo_parity.rs`・`interop_onnx_model_zoo.rs` が `auto_pad` 等の文言を完全一致で照合）。
 //!
-//! 1D 入力は `conv_1d`（本モジュール内 private 関数のため intra-doc
-//! link ではなくコードスパンで参照する）が属性を 1D 長（`kernel_shape`／`strides`／
-//! `dilations` 長 1・`pads` 長 2〈対称のみ〉）で検証してから
-//! `[N,Cin,1,L]`／`[Cout,Cin/g,1,k]` へ持ち上げ、2D 経路（`conv_2d`）を
-//! 再利用する（実装計画 §3。**2D 経路の検証順序・`reason` 文字列は
-//! バイト単位で不変**——`model_zoo_parity.rs`・`interop_onnx_model_
-//! zoo.rs` が `auto_pad` 等のエラー文言を完全一致で照合しているため。
-//! 1D 固有の検証〈`kernel_shape`／`pads` 長・対称性〉は 2D 経路へ委譲
-//! する前に本モジュールが行う）。
+//! 形状検査は [`fandhe_ai_tensor_core::Conv2dParams::new`] と
+//! [`fandhe_ai_tensor_core::conv2d_out_shape`] へ委譲する（二重実装しない）。
 //!
-//! 形状検査は本クレート独自に二重実装せず、2 段の既存関数へ委譲する:
-//! [`fandhe_ai_tensor_core::Conv2dParams::new`]（`kernel_size`／`stride`／
-//! `dilation`／`groups` の 0・`2·padding` オーバーフロー拒否）と
-//! [`fandhe_ai_tensor_core::conv2d_out_shape`]（`Cin % groups`・
-//! `weight[1] * groups == Cin`・`Cout % groups`・`Cout >= groups`・出力
-//! 要素数オーバーフロー拒否。PyTorch `check_shape_forward` 相当）。
-//!
-//! 数値契約: 本関数は素朴な直接ループ（`K_g` 軸を `(c_in_g, kh, kw)` の
-//! row-major で走査。`fandhe_ai_autodiff::nn::Conv2d` の CPU forward
-//! （`im2col` → `gemm_batched` → `add`。`autodiff/src/grad.rs`）と同じ
-//! 走査順を採るが、結合順序（im2col+GEMM 合成 vs 直接ループ）が異なるため
-//! bit 完全一致は主張しない（REQ-2 統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」で検証する。`.claude/rules/coding-rust.md`）。累積は
-//! FMA 契約統一方針に従い `f32::mul_add` を用いる。
-//!
-//! 境界検査（REQ-8。`.claude/rules/coding-rust.md`）: パディングにより入力
-//! 範囲外を参照しうる `ih`／`iw` は明示的な範囲検査（`0 <= ih < H`）で
-//! ゼロパディングとして扱い、`unsafe` な無検査アクセスは行わない。
+//! 数値契約: 直接ループ（`K_g` 軸は `(c_in_g, kh, kw)` の row-major）を `f32::mul_add` で
+//! 累積する。autodiff の im2col+GEMM と結合順序が異なるため bit 完全一致は主張せず、
+//! REQ-2 統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満。`.claude/rules/coding-rust.md`）
+//! で検証する。境界検査（REQ-8）: 範囲外参照は範囲検査でゼロパディング扱いとし、`unsafe` な無検査アクセスは行わない。
 
 use fandhe_ai_tensor_core::{Conv2dParams, ShapeError, Tensor, conv2d_out_shape};
 
 use super::error::OpError;
 use super::{MAX_UNTRUSTED_OUTPUT_ELEMENTS, output_elements_within_bound};
 
-/// `Conv` が実際に確保する出力バッファの総要素数（`n * cout * hout * wout`）を
-/// [`MAX_UNTRUSTED_OUTPUT_ELEMENTS`] で上限検査する（DoS 対策。PR #2314
-/// レビュー指摘 P0 で `pool.rs::ensure_pool_out_bound` として `MaxPool`／
-/// `AveragePool` へ導入した検査を `Conv` へも横展開する。同じ定数を再利用し、
-/// 新規の閾値は発明しない）。
+/// `Conv` が確保する出力バッファの総要素数（`n * cout * hout * wout`）を
+/// [`MAX_UNTRUSTED_OUTPUT_ELEMENTS`] で上限検査する（DoS 対策。`pool.rs::ensure_pool_out_bound`
+/// と同じ定数を使う）。
 ///
-/// [`Conv2dParams::new`]（`crates/tensor-core/src/backend_ops.rs`）は
-/// 「`padding` は上限なし（`Pool2dParams` と異なり `padding <= kernel/2` を
-/// 要求しない）」ため、`kernel_shape` が重みテンソルの実データサイズで
-/// 小さく自然に上限されていても、`pads`（テンソルを伴わない整数属性）だけで
-/// `hout`／`wout` を任意に増幅できる（例: `kernel_shape=[1,1]`・
-/// 大きな `pads` の組み合わせで `[1,64,1,1]` 入力から巨大な `hout*wout` を
-/// 要求できる。`pool.rs::ensure_pool_out_bound` doc 参照）。
-/// [`checked_conv_out_buffer_len`] は `usize` オーバーフローのみを拒否し、
-/// オーバーフローしない範囲の巨大な出力サイズは通過させてしまうため、
-/// 本関数を [`conv2d_out_shape`] で `hout`／`wout` を得た直後・
-/// [`checked_conv_out_buffer_len`]／直接計算ループへ進む前に呼ぶ
-/// （`Conv2dParams::new`／`conv2d_out_shape` の既存の検査順序・`reason`
-/// 文字列〈`model_zoo_parity.rs` 等がバイト単位で照合する〉には影響しない
-/// 位置に追加する）。
+/// [`Conv2dParams::new`] は `padding` に上限を課さないため、`kernel_shape` が小さくても
+/// テンソルを伴わない整数属性 `pads` だけで `hout`／`wout` を任意に増幅できる。
+/// [`checked_conv_out_buffer_len`] は `usize` オーバーフローしか拒否しないため、
+/// [`conv2d_out_shape`] で `hout`／`wout` を得た直後・確保や計算ループへ進む前に呼ぶ
+/// （`Conv2dParams::new`／`conv2d_out_shape` の検査順序・`reason` 文字列には影響しない位置）。
 fn ensure_conv_out_bound(n: usize, cout: usize, hout: usize, wout: usize) -> Result<(), OpError> {
     if output_elements_within_bound(&[n, cout, hout, wout]) {
         Ok(())
@@ -86,15 +49,10 @@ fn ensure_conv_out_bound(n: usize, cout: usize, hout: usize, wout: usize) -> Res
 
 /// 出力バッファ長 `n * cout * hout * wout` を `checked_mul` の連鎖で検査する。
 ///
-/// [`conv2d_out_shape`] は `checked_numel_for`（`n`・`cout`・`hout`・`wout` の
-/// 順の `try_fold` による `checked_mul` 連鎖）で同じ積を既に検査済みだが、
-/// `conv` 本体（本ファイル）はその結果を信頼して素の `*` で再計算しており、
-/// 呼び出し元の変更で検査済みの積と実際に確保するバッファ長の計算式が
-/// 将来ズレた場合に debug build の overflow panic／release build の
-/// wraparound（巨大 shape に対して小さいバッファを確保してしまう境界外
-/// 書き込みの引き金）へ再び倒れうる。`matmul.rs::checked_matmul_element_
-/// counts`（PR #276 Bugbot 指摘）と同じ「アロケーション直前でも再検査する」
-/// 方針に従い、確保の直前でも独立に検査する（codex-review P0 指摘。PR #2220）。
+/// [`conv2d_out_shape`] は同じ積を検査済みだが、`conv` 本体はその結果を信頼して素の `*` で
+/// 再計算しており、計算式が将来ズレると debug の overflow panic／release の wraparound
+/// （小さいバッファを確保する境界外書き込みの引き金）へ倒れうる。そのため
+/// `matmul.rs::checked_matmul_element_counts` と同じく、確保の直前でも独立に検査する。
 fn checked_conv_out_buffer_len(
     n: usize,
     cout: usize,
@@ -134,20 +92,11 @@ pub struct ConvAttrs {
     pub dilations: Vec<i64>,
     /// `group`。
     pub group: i64,
-    /// `auto_pad`。空文字列または `"NOTSET"` のみ受理する。空文字列は本
-    /// プレーン構造体（decode 層に依存しない Rust API）が持つ「未指定」
-    /// sentinel であり、`Default::default()` の既定値でもある（decode 層
-    /// を経由しない直接呼び出し用の受理条件）。ONNX ワイヤ側では意味が
-    /// 異なる: `crates/onnx-interop/src/onnx/interp.rs::attr_string` は
-    /// `auto_pad` 属性が**存在して**値が空バイト列という状態（ONNX 仕様上
-    /// 有効な列挙値ではない）を「属性が省略された」場合と無言で同一視せず
-    /// fail-closed に拒否し、`export_ops.rs::to_node_proto` も値が空なら
-    /// 属性自体を書き出さない（P0 修正・codex-review 指摘。イシュー
-    /// #2076・PR #2220）。`attr_string` の属性欠落時 fallback は
-    /// （空文字列ではなく）既定値 `"NOTSET"` を返すため、ONNX decode 層
-    /// を経由する限り本フィールドが空文字列になることはなく、空文字列は
-    /// decode 層を経由しない直接構築（`ConvAttrs::default()` 等）でのみ
-    /// 生じる。
+    /// `auto_pad`。空文字列または `"NOTSET"` のみ受理する。空文字列は decode 層に依存しない
+    /// Rust API の「未指定」sentinel（`Default::default()` の既定値）で、直接構築用の
+    /// 受理条件。ONNX ワイヤ側では `interp.rs::attr_string` が「属性が存在して値が空」を
+    /// 省略と同一視せず拒否し、`export_ops.rs::to_node_proto` も空なら属性を書き出さない。
+    /// 属性欠落時の fallback は `"NOTSET"` のため、decode 層経由で空文字列になることはない。
     pub auto_pad: String,
 }
 
@@ -224,14 +173,10 @@ fn parse_pads(values: &[i64]) -> Result<[usize; 2], OpError> {
     Ok([v[0], v[1]])
 }
 
-/// `Conv(X, W, [B])` を計算する（イシュー #2199 実装計画 §3 の 1D
-/// 対応入口）。`X` の rank で 1D（`conv_1d`。本モジュール内 private
-/// 関数のため intra-doc link ではなくコードスパンで参照する。
-/// `rank == 3`）／2D（`conv_2d`。それ以外）へディスパッチする。rank
-/// 5 以上・rank 0〜2
-/// は 2D 経路（既存の `RankMismatch { op: "Conv(X)", expected: 4, .. }`）
-/// へそのまま流し、無言 fallback をしない（`W` の rank 検査は各経路が
-/// 個別に行う）。
+/// `Conv(X, W, [B])` を計算する。`X` の rank で 1D（`conv_1d`。private のため
+/// コードスパンで参照。`rank == 3`）／2D（`conv_2d`。それ以外）へディスパッチする。
+/// rank 5 以上・rank 0〜2 は 2D 経路（`RankMismatch { op: "Conv(X)", expected: 4, .. }`）へ
+/// そのまま流し、無言 fallback をしない（`W` の rank 検査は各経路が個別に行う）。
 pub fn conv(
     x: &Tensor<f32>,
     w: &Tensor<f32>,
@@ -530,29 +475,16 @@ fn conv_2d(
                     let mut acc = 0f32;
                     for cg in 0..cin_g {
                         let cin = g * cin_g + cg;
-                        // 境界検査（REQ-8）: パディング由来の範囲外参照は
-                        // ゼロパディングとして扱い、`ih`／`iw` を明示的に
-                        // `[0, h)`／`[0, w_in)` へ範囲検査してからのみ
-                        // `x_slice` を読む（無検査アクセスをしない）。
+                        // 境界検査（REQ-8）: パディング由来の範囲外参照はゼロパディングとし、
+                        // `ih`／`iw` を `[0, h)`／`[0, w_in)` へ範囲検査してからのみ読む。
                         //
-                        // `strides`／`dilations`／`pads` は非信頼な ONNX
-                        // 属性から `usize::MAX` 近傍まで受理されうる
-                        // （`Conv2dParams::new` は非ゼロ・`2·padding` の
-                        // オーバーフローのみ拒否し、stride／dilation の
-                        // 上限は課さない）。このため `oh * sh + khi * dh`
-                        // を無検査の `usize` 乗算・加算で計算してから
-                        // `i64` へ `as` キャストすると、結果が `i64::MAX`
-                        // を超える場合にキャストが負値へ折り返し、続く
-                        // `- ph as i64` が debug build で panic、release
-                        // build で誤った範囲判定になる（`.claude/rules/
-                        // security.md` A03「外部入力の検証」）。
-                        // `checked_mul`／`checked_add`／`checked_sub` の
-                        // 連鎖で `usize` のまま検査し、表現不能（乗算・
-                        // 加算オーバーフロー、または `ph`／`pw` 減算で
-                        // 負になる＝パディング領域）な座標は範囲外として
-                        // fail-closed に `continue`（ゼロパディング相当）
-                        // する。符号付き整数への変換・`as` キャストは
-                        // 一切行わない。
+                        // `strides`／`dilations`／`pads` は非信頼な ONNX 属性で `usize::MAX`
+                        // 近傍まで受理されうる（`Conv2dParams::new` は stride／dilation の上限を
+                        // 課さない）。`oh * sh + khi * dh` を無検査で `i64` へ `as` キャストすると
+                        // 負値へ折り返し、続く `- ph` が panic か誤判定になる（A03）。そのため
+                        // `checked_mul`／`checked_add`／`checked_sub` を `usize` のまま連鎖させ、
+                        // 表現不能（オーバーフロー・`ph`／`pw` 減算で負）な座標は範囲外として
+                        // `continue` する。符号付き整数への `as` キャストは行わない。
                         for khi in 0..kh {
                             let ih = match oh
                                 .checked_mul(sh)
@@ -642,14 +574,10 @@ mod tests {
 
     #[test]
     fn small_spatial_but_large_cout_and_pads_rejected() {
-        // PR #2314 レビュー指摘（P0）の横展開: `Conv` の `pads` は
-        // `Conv2dParams::new` が上限を課さない属性のため（`padding は上限
-        // なし」doc 参照）、`kernel_shape` が重みテンソルの実データサイズ
-        // （本ケースでは 1x1・64 要素と小さい）で自然に上限されていても、
-        // `pads` だけで `hout`／`wout` を増幅できる。`hout * wout`
-        // （空間軸のみの積）は上限を大きく下回るが、`n * cout` を掛けた
-        // 実際の確保サイズ（`ensure_conv_out_bound` の検査対象）は上限を
-        // 超える組み合わせを選ぶ。
+        // `Conv` の `pads` は `Conv2dParams::new` が上限を課さない属性のため、
+        // `kernel_shape` が小さくても `pads` だけで `hout`／`wout` を増幅できる。
+        // `hout * wout` は上限を下回るが、`n * cout` を掛けた実際の確保サイズ
+        // （`ensure_conv_out_bound` の検査対象）は上限を超える組み合わせを選ぶ。
         //
         // kernel=1x1・pad=512 対称 -> hout=wout=1+2*512=1025
         // （1025^2=1,050,625 は上限 2^26=67,108,864 を大きく下回るが、
@@ -725,9 +653,8 @@ mod tests {
 
     #[test]
     fn rank_mismatch_rejected() {
-        // イシュー #2199 で `X` rank 3 は 1D 経路（`conv_1d`）へディスパッチ
-        // されるようになったため、期待エラーは `Conv(W)`（1D は `W` rank 3
-        // を要求する）へ変わる（実装計画 §4 に明記された想定更新）。
+        // `X` rank 3 は 1D 経路（`conv_1d`）へ進むため、期待エラーは `Conv(W)`
+        // （1D は `W` rank 3 を要求する）になる。
         let x = Tensor::<f32>::zeros(&[1, 1, 2]).unwrap();
         let w = Tensor::<f32>::zeros(&[1, 1, 1, 1]).unwrap();
         let err = conv(&x, &w, None, &ConvAttrs::default()).unwrap_err();
@@ -929,31 +856,14 @@ mod tests {
         assert!(matches!(err, OpError::LengthMismatch { op: "Conv", .. }));
     }
 
-    // 回帰テスト（codex-review P0 指摘。PR #2220）: 非信頼な ONNX 属性
-    // `pads`／`strides` から巨大な値を受理しても、`Conv2dParams::new`／
-    // `conv2d_out_shape`（`conv_out_len`）の事前検査を通過してしまう
-    // 境界値では、座標計算（旧実装の `oh * sh + khi * dh - ph`）が
-    // debug build で panic しうることを固定値で検証する。
-    //
-    // 数値の選定根拠（`x: [1,1,3,3]`・`w: [1,1,2,2]`・
-    // `pads = [2^62; 4]`・`strides = [i64::MAX; 2]`・`dilations = [1,1]`）:
-    // - `p = 2^62` は `2 * padding = 2^63` が `usize`（64bit）の
-    //   `checked_mul` を通過する（`Conv2dParams::new` は拒否しない）。
-    // - `conv_out_len(in_len=3, k=2, s=i64::MAX, p=2^62, d=1)`:
-    //   `numerator = (3 + 2*2^62) - (1*1) - 1 = 2^63 + 1`、
-    //   `hout = numerator / (2^63 - 1) + 1 = 1 + 1 = 2`（`wout` も同じ）。
-    //   出力要素数 `1*1*2*2=4` は `checked_numel_for` を通過する。
-    // - 旧実装で `oh=1, khi=1` に到達すると
-    //   `oh*sh + khi*dh = (2^63-1) + 1 = 2^63` を `as i64` すると
-    //   ビット再解釈で `i64::MIN` になり、続く `- ph as i64`
-    //   （`ph = 2^62`）が `i64::MIN - 2^62` で i64 の下限を突き抜けて
-    //   debug build で subtract-overflow panic する。
-    // - 本 PR の `checked_mul`／`checked_add`／`checked_sub` 連鎖は
-    //   `unpadded = 2^63`・`unpadded.checked_sub(ph) = 2^62` を返し、
-    //   `2^62 >= h(=3)` のため範囲外として `continue`（ゼロパディング
-    //   扱い）する。したがって修正後は panic せず、全入力位置が
-    //   パディング領域内になるため出力は全ゼロの `Ok` を返す
-    //   （`W`／`B` はゼロ初期化のため `acc` も 0 のまま）。
+    // 回帰テスト: 非信頼な `pads`／`strides` の巨大値が `Conv2dParams::new`／
+    // `conv2d_out_shape` の事前検査を通っても、座標計算が panic しないことを確認する
+    // （`x: [1,1,3,3]`・`w: [1,1,2,2]`・`pads = [2^62; 4]`・`strides = [i64::MAX; 2]`）。
+    // - `2 * 2^62` は `usize` で `checked_mul` を通り、`hout = wout = 2` になる。
+    // - `oh=1, khi=1` の `oh*sh + khi*dh = 2^63` を `as i64` すると `i64::MIN` へ折り返し、
+    //   続く `- ph` が debug build で panic する。`checked_*` 連鎖は `2^63 - 2^62 = 2^62 >= h`
+    //   で範囲外として `continue` する。
+    // - 全入力位置がパディング領域内になるため出力は全ゼロの `Ok`。
     #[test]
     fn huge_pads_and_strides_no_longer_panic_and_yield_zero_output() {
         let x = Tensor::<f32>::zeros(&[1, 1, 3, 3]).unwrap();
@@ -977,12 +887,9 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review P0 指摘。PR #2220 review id 5280248934）:
-    // `n * cout * hout * wout`（バッファ長）の左結合の中間積（`n * cout`）が
-    // オーバーフローする一方、後段の次元（`hout`／`wout`）が 0 のため最終積は
-    // 0 になる境界値で、`checked_conv_out_buffer_len` が `checked_mul` 連鎖の
-    // 途中（`n * cout` の時点）でオーバーフローを検出し `OpError::Shape(
-    // ElementCountOverflow)` を返すことを確認する（最終積 0 を理由に見逃さない）。
+    // 左結合の中間積 `n * cout` がオーバーフローするが後段の `hout` が 0 で最終積は 0 になる
+    // 境界値でも、`checked_conv_out_buffer_len` が途中でオーバーフローを検出し
+    // `OpError::Shape(ElementCountOverflow)` を返すことを確認する。
     #[test]
     fn conv_out_buffer_len_overflow_detected_even_when_trailing_dim_is_zero() {
         let n = usize::MAX;
