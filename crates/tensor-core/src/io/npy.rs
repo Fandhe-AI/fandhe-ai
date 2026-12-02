@@ -1,4 +1,4 @@
-//! NumPy `.npy` 形式（単一配列）の読み書き（イシュー #2189）。
+//! NumPy `.npy` 形式（単一配列）の読み書き。
 //!
 //! `io`（親モジュール）の doc を参照。本ファイルは npy のヘッダ
 //! （magic・バージョン・`descr`／`fortran_order`／`shape` 辞書）の
@@ -158,9 +158,8 @@ pub fn read_npy_bytes(bytes: &[u8]) -> Result<Tensor<f32>, NpyError> {
 
 /// `path` の npy ファイルを読み込む。
 ///
-/// ファイル全体を検証前に無条件で確保しないよう、`super::
-/// read_file_bounded`（サイズ上限検査つき・TOCTOU 対策済み）を経由する
-/// （`.claude/rules/security.md` A03/A04/A05。PR #2318 レビュー指摘）。
+/// ファイル全体を検証前に無条件で確保しないよう、`super::read_file_bounded`（サイズ上限検査つき・TOCTOU 対策済み）を
+/// 経由する（`.claude/rules/security.md` A03/A04/A05）。
 pub fn load_npy<P: AsRef<Path>>(path: P) -> Result<Tensor<f32>, NpyError> {
     let bytes = super::read_file_bounded(path.as_ref())?;
     read_npy_bytes(&bytes)
@@ -170,13 +169,10 @@ pub fn load_npy<P: AsRef<Path>>(path: P) -> Result<Tensor<f32>, NpyError> {
 /// を計算する。NumPy の `_wrap_header`（`numpy/lib/format.py`）と同一の
 /// 計算式にする必要がある。
 ///
-/// パディング量は「64 引く（X を 64 で割った余り）」で、X（magic +
-/// version + len フィールド + 辞書 + 改行の合計）が既に 64 の倍数の
-/// ときも 0 ではなく 64（1 ブロック丸ごと）を返す仕様である（少なくと
-/// も 1 バイトの空白と改行を保証するための意図的な非対称）。単純な
-/// 「64 の倍数へ切り上げ」実装（`div_ceil` ベース）はこの境界で 0
-/// パディングを返し `np.save` と食い違っていた（PR #2318 レビュー
-/// 指摘。Bugbot）。
+/// パディング量は「64 引く（X を 64 で割った余り）」で、X（magic + version + len フィールド + 辞書 + 改行の合計）が
+/// 既に 64 の倍数のときも 0 ではなく 64（1 ブロック丸ごと）を返す（少なくとも 1 バイトの空白と改行を保証するための
+/// 意図的な非対称）。単純な「64 の倍数へ切り上げ」（`div_ceil` ベース）は、この境界で 0 パディングを返して
+/// `np.save` と食い違う。
 ///
 /// `dict_len` は shape の桁数に依存し、巨大な shape でこの境界に達し
 /// うる（実際にそのサイズの `Tensor` を構築せずに済むよう、この関数を
@@ -211,14 +207,11 @@ fn npy_header_layout(shape: &[usize]) -> (u8, u8, usize, usize, String) {
     }
 }
 
-/// `write_npy_bytes` が `shape` に対して実際に生成する総バイト長を、
-/// `Tensor` のデータを一切確保・シリアライズせずに shape だけから
-/// 見積もる純粋関数。読み込み側（`read_npy_bytes`）が課す上限
-/// （`MAX_RANK`・`MAX_HEADER_SIZE`・shape 要素数積・バイト長の `usize`
-/// 範囲検査）を、書き込み側でも同じ定数・同じ計算式で事前検証するために
-/// 使う（`write_npy_bytes` 自身に加え、`npz::write_npz_bytes` の
-/// 事前検証パスからも呼ばれる。PR #2318 レビュー指摘・P2〈npz.rs:848。
-/// npz の合計伸長後サイズ上限を書き出し側が検証していなかった〉の是正）。
+/// `write_npy_bytes` が `shape` に対して実際に生成する総バイト長を、`Tensor` のデータを確保・シリアライズせずに
+/// shape だけから見積もる純粋関数。読み込み側（`read_npy_bytes`）が課す上限
+/// （`MAX_RANK`・`MAX_HEADER_SIZE`・shape 要素数積・バイト長の `usize` 範囲検査）を、書き込み側でも
+/// 同じ定数・同じ計算式で事前検証するために使う（`write_npy_bytes` と `npz::write_npz_bytes` の
+/// 事前検証パスから呼ばれる。npz の合計伸長後サイズ上限を書き出し側でも検証するため）。
 ///
 /// これが実データを触らない純粋関数であることにより、境界値
 /// （ちょうど上限／上限+1）を 1 GiB 相当の `Tensor` を実際に確保せずに
@@ -300,13 +293,9 @@ pub fn write_npy_bytes(t: &Tensor<f32>) -> Result<Vec<u8>, NpyError> {
 /// `t` を `path` へ npy 形式で書き出す。バイト列をメモリ上で組み立てて
 /// から `std::fs::write` する（原子的な書き込みではない）。
 ///
-/// `write_npy_bytes` の出力全体が `super::MAX_FILE_READ_BYTES` を超える
-/// 場合は `fs::write` の前に `FileTooLarge` で拒否し、部分ファイルを
-/// 残さない。`load_npy` が `read_file_bounded` で課すファイルサイズ上限を
-/// 書き出し側にも適用することで、自前書き出し→読み込みの往復契約を保つ
-/// （PR #2318 レビュー指摘・P2〈npz.rs:848〉是正の一環。npy 単体は
-/// `write_npy_bytes` 自体には総サイズ上限がないため、ここで初めて
-/// `load_npy` の入口と同じ定数を適用する）。
+/// `write_npy_bytes` の出力全体が `super::MAX_FILE_READ_BYTES` を超える場合は `fs::write` の前に
+/// `FileTooLarge` で拒否し、部分ファイルを残さない。`load_npy` が `read_file_bounded` で課すサイズ上限を
+/// 書き出し側にも適用して、自前書き出し→読み込みの往復契約を保つ（`write_npy_bytes` 自体には総サイズ上限がない）。
 pub fn save_npy<P: AsRef<Path>>(t: &Tensor<f32>, path: P) -> Result<(), NpyError> {
     let bytes = write_npy_bytes(t)?;
     let len = bytes.len() as u64;
@@ -540,8 +529,7 @@ fn parse_shape_tuple(
                 // `(3)` は単一整数（タプルではない）。numpy が書き出す
                 // shape は常に `(3,)` 形式のため、末尾カンマなしの
                 // rank 1（要素 1 個のまま `,` を経ずに `)` へ到達した
-                // 場合）は誤受理せず拒否する（PR #2318 レビュー指摘・
-                // P2。npy.rs:454）。
+                // 場合）は誤受理せず拒否する。
                 if dims.len() == 1 {
                     return Err(NpyError::InvalidHeader(
                         "shape が rank 1 の場合は `(N,)` のように末尾カンマが必要",
@@ -630,10 +618,9 @@ mod tests {
 
     #[test]
     fn rejects_rank1_shape_without_trailing_comma() {
-        // P2（codex-review。npy.rs:454）: Python では `(3)` は単一整数
-        // リテラルでありタプルではない（`(3,)` が rank1 タプル）。numpy
-        // が書き出す shape は常に `(3,)` 形式のため、末尾カンマなしの
-        // `(3)` を rank1 shape として誤受理しないことを確認する。
+        // Python では `(3)` は単一整数リテラルでありタプルではない（`(3,)` が rank1 タプル）。
+        // numpy が書き出す shape は常に `(3,)` 形式のため、末尾カンマなしの `(3)` を rank1 shape として
+        // 誤受理しないことを確認する。
         let err = parse_header(&header_str_from(
             "{'descr': '<f4', 'fortran_order': False, 'shape': (3), }",
         ));
@@ -683,14 +670,11 @@ mod tests {
 
     #[test]
     fn header_len_for_matches_numpy_wrap_header_boundary() {
-        // PR #2318 レビュー指摘（Bugbot）: パディング前のヘッダ長
-        // （unpadded_total）がちょうど 64 の倍数になる場合、`div_ceil`
-        // ベースの旧実装は pad_len=0 を返し `np.save`（`_wrap_header`）
-        // と食い違っていた。境界を作る dict 長（実際に構築するには
-        // 61 桁の shape 数字が要るため、`header_len_for` を直接呼んで
-        // 検証する）で pad_len が 0 ではなく 64 になることを確認する。
-        // dict_len=53 のとき unpadded_total = 6+2+2+53+1 = 64（ちょうど
-        // 境界）。
+        // パディング前のヘッダ長（unpadded_total）がちょうど 64 の倍数になる場合、`np.save`（`_wrap_header`）は
+        // pad_len=64 を返す（`div_ceil` ベースだと 0 になり食い違う）。境界を作る dict 長
+        // （実際に構築するには 61 桁の shape 数字が要るため、`header_len_for` を直接呼んで検証する）で
+        // pad_len が 0 ではなく 64 になることを確認する。dict_len=53 のとき
+        // unpadded_total = 6+2+2+53+1 = 64（ちょうど境界）。
         let dict_len = 53;
         let len_field_size = 2;
         assert_eq!((6 + 2 + len_field_size + dict_len + 1) % 64, 0);
@@ -701,7 +685,7 @@ mod tests {
             "unpadded_total が 64 の倍数のとき pad_len は 64 でなければならない（0 は np.save と不一致）"
         );
 
-        // 非境界の通常ケース（従来どおり 1..64 の範囲で正しく求まる）。
+        // 非境界の通常ケース（1..64 の範囲で正しく求まる）。
         for dict_len in 0..300usize {
             let header_len = header_len_for(dict_len, len_field_size);
             let total = 6 + 2 + len_field_size + header_len;
@@ -824,10 +808,9 @@ mod tests {
         assert_eq!(t.host_slice().to_vec(), vec![1.5, -2.5]);
     }
 
-    // PR #2318 レビュー指摘・P2（npz.rs:848）の是正で追加した
     // `npy_encoded_len`／rank 上限の writer 側検証に対するテスト群。
-    // 「reader が課す制約を writer も同じ定数で検証する」往復契約を
-    // 固定する（`.claude/rules/coding-rust.md` テスト・ベンチ節）。
+    // 「reader が課す制約を writer も同じ定数で検証する」往復契約を固定する
+    // （`.claude/rules/coding-rust.md` テスト・ベンチ節）。
 
     #[test]
     fn npy_encoded_len_matches_write_npy_bytes_actual_len() {
@@ -853,7 +836,7 @@ mod tests {
         // reader（`parse_shape_tuple` の `MAX_RANK` 検査）が rank ≤ 64
         // までしか受理しないため、writer も同じ定数で rank 65 以上を
         // 事前に拒否しなければ「書き出せるが読み込めない」往復不能な
-        // 出力になる（本 PR の是正対象。要素数は 1 のまま rank だけを
+        // 出力になる（要素数は 1 のまま rank だけを
         // 動かすため、実データの確保量は無視できるほど小さい）。
         let at_max = vec![1usize; MAX_RANK];
         let t_ok = Tensor::new(vec![0.0f32; 1], &at_max).unwrap();
@@ -876,7 +859,7 @@ mod tests {
         // 純粋関数であり、rank-1 の 1 要素スライスに対する呼び出しは
         // 巨大な実データを一切割り当てない。
         //
-        // 9 桁の要素数（今回の対象領域）では、同じ桁数を持つ n に対する
+        // 9 桁の要素数では、同じ桁数を持つ n に対する
         // header 長は不変（shape 文字列長が桁数だけに依存するため）。
         // これを利用して、まず適当な 9 桁の n でヘッダ込みの固定長
         // （prefix_len）を求め、その固定長から目標総バイト長ちょうどに

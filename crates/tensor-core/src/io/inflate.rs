@@ -53,9 +53,8 @@ const MAX_COMPRESSION_RATIO: u64 = 1032;
 /// （`entry.uncompressed_size`）を `io::npz::MAX_MEMBER_DECOMPRESSED_
 /// BYTES` と既に突き合わせているが、本関数はそれに依存せず単独でも
 /// 安全であるよう同じ絶対上限をここでも検査する（多層防御。将来 npz
-/// 以外の呼び出し元が追加され、呼び出し前チェックを書き忘れても
-/// 伸長爆弾を防げるようにする。`.claude/rules/security.md`
-/// A04/A05。PR #2318 レビュー指摘・P0）。値は `io::MAX_FILE_READ_BYTES`
+/// 以外の呼び出し元が追加され、呼び出し前チェックを書き忘れても伸長爆弾を防げるようにする。
+/// `.claude/rules/security.md` A04/A05）。値は `io::MAX_FILE_READ_BYTES`
 /// と同じ桁（新規閾値を持ち込まない）。
 const MAX_INFLATE_OUTPUT_BYTES: u64 = super::MAX_FILE_READ_BYTES;
 
@@ -122,10 +121,8 @@ impl<'a> BitReader<'a> {
     }
 
     /// 現在位置までに消費したバイト数（ビット位置をバイト境界へ切り上げ）。
-    /// `inflate` が `BFINAL` ブロック読み終わり後にストリーム終端検査
-    /// （PR #2318 レビュー指摘・P2）で使う。最終バイトの未使用上位ビット
-    /// （パディング）は RFC 1951 上ゼロが保証されないため、値そのものは
-    /// 検査せず消費バイト数の一致のみを見る。
+    /// `inflate` が `BFINAL` ブロック読み終わり後のストリーム終端検査で使う。最終バイトの未使用上位ビット
+    /// （パディング）は RFC 1951 上ゼロが保証されないため、値そのものは検査せず消費バイト数の一致のみを見る。
     fn consumed_bytes(&self) -> usize {
         self.byte_pos + usize::from(self.bit_pos != 0)
     }
@@ -390,13 +387,10 @@ fn decode_block(
 ///    （[`MAX_COMPRESSION_RATIO`]）を超えないかの検査。圧縮入力自体が
 ///    小さければ、1. の絶対上限を下回っていても不合理な伸長率は拒否する
 ///
-/// ストリーム終端検査（PR #2318 レビュー指摘・P2）: `BFINAL` ブロックを
-/// 読み終えた時点でビット位置をバイト境界へ切り上げた消費バイト数が
-/// `data.len()`（ZIP の `compressed_size`＝raw DEFLATE ストリーム長。
-/// `io::npz::read_member_bytes` が central directory の宣言値ちょうどに
-/// 切り出して渡す）と一致することを要求する。出力長のみを照合すると、
-/// 宣言された圧縮領域の末尾に付け足された任意の余剰バイト（CRC は伸長後
-/// データのみが対象のため検出できない）を黙って受理してしまう。
+/// ストリーム終端検査: `BFINAL` ブロックを読み終えた時点でビット位置をバイト境界へ切り上げた消費バイト数が
+/// `data.len()`（ZIP の `compressed_size`＝raw DEFLATE ストリーム長。`io::npz::read_member_bytes` が
+/// central directory の宣言値ちょうどに切り出して渡す）と一致することを要求する。出力長のみを照合すると、
+/// 圧縮領域の末尾に付け足された余剰バイト（CRC は伸長後データのみが対象のため検出できない）を黙って受理してしまう。
 pub(crate) fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, NpyError> {
     if expected_len as u64 > MAX_INFLATE_OUTPUT_BYTES {
         return Err(NpyError::InvalidDeflate(
@@ -457,7 +451,7 @@ pub(crate) fn inflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>, NpyEr
     if out.len() != expected_len {
         return Err(NpyError::InvalidDeflate("伸長後サイズが宣言値と一致しない"));
     }
-    // ストリーム終端検査（P2）: `BFINAL` を読み終えた消費バイト数が
+    // ストリーム終端検査: `BFINAL` を読み終えた消費バイト数が
     // 入力全体と一致することを要求する。パディングビット自体の値は
     // RFC 1951 上ゼロが保証されないため検査しない（`consumed_bytes` の
     // doc comment参照）。宣言済み圧縮領域の末尾に余剰バイトを付加した
@@ -491,9 +485,8 @@ mod tests {
         assert_eq!(out, payload);
     }
 
-    /// P2（PR #2318 レビュー指摘）: `BFINAL` ブロックを読み終えた後に
-    /// 入力へ余剰バイトを付け足しても、出力長の一致だけでは検出できない
-    /// （CRC は伸長後データのみが対象のため）。ストリーム終端検査
+    /// `BFINAL` ブロックを読み終えた後に入力へ余剰バイトを付け足しても、出力長の一致だけでは
+    /// 検出できない（CRC は伸長後データのみが対象のため）。ストリーム終端検査
     /// （消費バイト数と入力長の一致）で拒否されることを確認する。
     #[test]
     fn rejects_trailing_bytes_after_bfinal() {

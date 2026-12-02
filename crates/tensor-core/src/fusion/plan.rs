@@ -1,49 +1,27 @@
-//! 融合カーネル生成向け公開 DTO（`FusionPlan`。TASK-12.1c・#163）。
+//! 融合カーネル生成向け公開 DTO（`FusionPlan`）。
 //!
-//! `docs/fusion-graph-design.md` §3.4「遅延グラフと `BackendOps`・
-//! `Tensor` 契約の接続」が確定した契約をそのまま実装する。`FusionOp`／
-//! `FusionNode`／`FusionGraph`（`graph.rs`。§2）は `pub(crate)` のまま
-//! 変更しない設計判断（§2.5）のため、`backend-cpu`／`backend-cuda`／
-//! `backend-metal`（`pub trait BackendOps` を実装する外部クレート）が
-//! 融合グラフの内容を読み取る唯一の経路が本モジュールの公開 DTO
-//! （[`FusionPlan`]・[`FusedOpKind`]・[`FusedNodeIndex`]）である。
+//! `docs/fusion-graph-design.md` §3.4 が確定した契約を実装する。`FusionOp`／`FusionNode`／`FusionGraph`
+//! （`graph.rs`。§2）は `pub(crate)` のままで（§2.5）、`backend-cpu`／`backend-cuda`／`backend-metal`
+//! （`pub trait BackendOps` を実装する外部クレート）が融合グラフの内容を読み取る唯一の経路が、
+//! 本モジュールの公開 DTO（[`FusionPlan`]・[`FusedOpKind`]・[`FusedNodeIndex`]）である。
 //!
 //! # 構築経路（設計書 §3.4 の 2 系統）
 //!
-//! - [`FusionPlan::from_segment`]（`pub(crate)`）: `tensor-core` 内で
-//!   `FusionGraph` と `detect::FusionSegment`（#162 の連鎖検出結果）から
-//!   構築する経路。設計書は `from_graph(graph, root) -> FusionPlan`
-//!   というスケッチを示すが、本実装は #162 で確定した `FusionSegment`
-//!   （検出済みセグメント。境界ノード・葉が既に分離済み）を受け取る
-//!   形へ変更する（検出の二重実行を避け、`Result` で型付きエラーを
-//!   返せるようにするため。`docs/fusion-graph-design.md` §3.4 へ本 PR で
-//!   追記する）。
-//! - [`FusionPlan::from_ops`]（`pub` + `#[doc(hidden)]`）: `autodiff`
-//!   クレート専用のクレート間構築経路（設計書 §3.4「`autodiff` クレート
-//!   専用の構築経路」）。`tensor-core` 内部の `pub(crate)` 型を一切
-//!   経由せず、既に `pub` な DTO のみから構築する。**実装計画 #163 の
-//!   前倒し判断**: 設計書は「実装は #164 のスコープ」とするが、CPU
-//!   融合カーネル（`backend-cpu::fused_elementwise`）の受け入れ検証
-//!   （融合 vs 非融合の数値一致）に `backend-cpu` の統合テストから
-//!   `FusionPlan` を構築するクレート間経路が必須であるため、#163 で
-//!   前倒し実装する（シグネチャ・検証仕様は設計書 §3.4 で確定済みであり
-//!   前倒しに設計変更を伴わない）。
+//! - [`FusionPlan::from_segment`]（`pub(crate)`）: `tensor-core` 内で `FusionGraph` と `detect::FusionSegment`
+//!   （検出済みセグメント。境界ノード・葉が分離済み）から構築する。設計書のスケッチ `from_graph(graph, root)` と違い
+//!   検出済みセグメントを受け取るのは、検出の二重実行を避け、`Result` で型付きエラーを返すため。
+//! - [`FusionPlan::from_ops`]（`pub` + `#[doc(hidden)]`）: `autodiff` 専用のクレート間構築経路。
+//!   `tensor-core` 内部の `pub(crate)` 型を経由せず、`pub` な DTO のみから構築する
+//!   （`backend-cpu` の統合テストが融合 vs 非融合の数値一致検証のために `FusionPlan` を構築するのにも使う）。
 //!
-//! # 出力ノードの契約（本モジュールが確定する暗黙の設計判断）
+//! # 出力ノードの契約
 //!
-//! 設計書は「どのノードが出力か」を明示するアクセサを定義していない
-//! （[`FusionPlan::ops`] のみで演算列を公開する）。本実装は
-//! **「発生順（トポロジカル順）で最後の [`FusedOpKind`] エントリが
-//! このプランの出力ノードである」という契約を確定する**——融合対象
-//! セグメントは常に単一の出力（`root`。設計書 §3.2「`root` を出力と
-//! する部分グラフ」）を持ち、トポロジカル順で `root` より後ろに現れる
-//! セグメント内ノードは存在しえない（`detect_fusion` は `root` 以下の
-//! ID のみを走査する）ため、この契約は `from_segment` の構築から自然に
-//! 導かれる。`from_ops`（`autodiff` 側の構築経路）もこの契約に従う
-//! ことを呼び出し規約として要求し、`from_ops` の防御的検証で
-//! 「末尾エントリが `Input` ではないこと」を検査することで運用上の
-//! 逸脱を検出する（`backend-cpu::fused_elementwise::run_fused_elementwise`
-//! がこの契約を読んで出力レジスタを決定する）。
+//! 設計書は出力ノードを示すアクセサを定義していない（[`FusionPlan::ops`] のみ）。本実装は
+//! **「発生順（トポロジカル順）で最後の [`FusedOpKind`] エントリがこのプランの出力ノードである」**と定める。
+//! 融合セグメントは常に単一の出力（`root`。設計書 §3.2）を持ち、`detect_fusion` は `root` 以下の ID のみを走査するため、
+//! `from_segment` の構築から自然に導かれる。`from_ops` も呼び出し規約としてこれを要求し、
+//! 「末尾エントリが `Input` ではないこと」を検査して逸脱を検出する
+//! （`backend-cpu::fused_elementwise::run_fused_elementwise` がこの契約を読んで出力レジスタを決定する）。
 
 use super::detect::FusionSegment;
 use super::graph::{FusionGraph, FusionGraphError, FusionOp};
@@ -59,36 +37,22 @@ use std::fmt;
 /// 用意する（設計書 §3.4）。
 pub type FusedNodeIndex = usize;
 
-/// [`FusionPlan::ops`] が列挙する 1 ノード分の演算内容。内部
-/// `pub(crate)` の `FusionOp`（`graph.rs`・§2.1）と 1:1 対応する。
-/// `Gemm` のみが常に融合境界ノードのため設計書 §3.2 (b) のとおり
-/// `FusionPlan` 内に現れない（実体化境界のため、融合対象区間そのものに
-/// は含まれない）。`Sum`／`Max`（reduction）はイシュー #586 の境界
-/// 再定義により、セグメント軸が一致する限り `FusionPlan` 内に現れうる
-/// （`graph.rs`・`detect.rs` の doc 参照。CPU カーネル実装自体は本イシュー
-/// のスコープ外＝ G-3 以降であり、`backend-cpu::fused_elementwise` は
-/// これらを含む plan を pre-scan で `BackendError::Unsupported` として
-/// fail-closed に拒否する）。フィールドは [`FusedNodeIndex`]（plain
-/// `usize`）のみで構成し、`pub(crate)` 型を一切参照しない（設計書 §3.4
-/// 「privacy 制約」）。
+/// [`FusionPlan::ops`] が列挙する 1 ノード分の演算内容。内部 `pub(crate)` の `FusionOp`（`graph.rs`・§2.1）と
+/// 1:1 対応する。`Gemm` は常に融合境界ノードのため設計書 §3.2 (b) のとおり `FusionPlan` 内に現れない。
+/// `Sum`／`Max`（reduction）は、セグメント軸が一致する限り現れうる（`graph.rs`・`detect.rs` の doc 参照。
+/// `backend-cpu::fused_elementwise` は、CPU カーネル未実装のこれらを含む plan を pre-scan で
+/// `BackendError::Unsupported` として fail-closed に拒否する）。フィールドは [`FusedNodeIndex`]（plain `usize`）のみで
+/// 構成し、`pub(crate)` 型を参照しない（設計書 §3.4「privacy 制約」）。
 ///
-/// # 後方互換性（codex-review PR #648 P1 是正）
+/// # 後方互換性
 ///
-/// `tensor-core` は `publish = false`（workspace `Cargo.toml`）かつ
-/// `docs/compat-api-scope.md` §0 が定める**内部クレート**であり、`facade`
-/// のみが「サポートされる公開 API 面」である（`fandhe_ai::compat` に
-/// `FusedOpKind` は再エクスポートされない）。よって本 enum が Rust の
-/// 可視性として `pub`（`backend-cpu`／`autodiff` からのクレート間参照に
-/// 必要なため）であることと、外部利用者向けにサポートされる公開面で
-/// あることは区別する（`docs/compat-api-scope.md` §0 で `fandhe_ai_autodiff::
-/// Tape::new_with_ops` 等に対し既に確立済みの区別と同じ整理）。
-/// それでも本 workspace 内の `backend-cpu`／`autodiff` の各クレートは
-/// `FusedOpKind` を跨クレートで exhaustive match するため、`#[non_exhaustive]`
-/// を付けて「variant 追加は非破壊」という前方互換性を型で保証する
-/// （バリアント単位の `#[non_exhaustive]` ではなく enum 全体へ付与:
-/// バリアント単位だと `FusedOpKind::Add { .. }` 等のクレート外構築
-/// 〈`autodiff/src/tape.rs`〉自体が壊れるため）。呼び出し側の match は
-/// 必ず `_` 分岐を持つ（`backend-cpu::fused_elementwise::eval_one` 等）。
+/// `tensor-core` は `publish = false` かつ `docs/compat-api-scope.md` §0 が定める**内部クレート**で、
+/// サポートされる公開 API 面は `facade` のみ（`fandhe_ai::compat` に `FusedOpKind` は再エクスポートされない）。
+/// 本 enum が `pub` なのは `backend-cpu`／`autodiff` からのクレート間参照に必要なためで、
+/// 外部利用者向けのサポート面とは区別する。workspace 内のクレートは `FusedOpKind` を exhaustive match するため、
+/// `#[non_exhaustive]` を enum 全体へ付けて「variant 追加は非破壊」を型で保証する
+/// （バリアント単位だと `FusedOpKind::Add { .. }` 等のクレート外構築〈`autodiff/src/tape.rs`〉が壊れる）。
+/// 呼び出し側の match は必ず `_` 分岐を持つ（`backend-cpu::fused_elementwise::eval_one` 等）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusedOpKind {
@@ -107,14 +71,12 @@ pub enum FusedOpKind {
         lhs: FusedNodeIndex,
         rhs: FusedNodeIndex,
     },
-    /// 減算（`lhs - rhs`）。softmax の `x - max(x)` を表現するために
-    /// #588 で追加。`graph.rs::FusionOp::Sub` と 1:1 対応。
+    /// 減算（`lhs - rhs`）。softmax の `x - max(x)` を表現する。`graph.rs::FusionOp::Sub` と 1:1 対応。
     Sub {
         lhs: FusedNodeIndex,
         rhs: FusedNodeIndex,
     },
-    /// 除算（`lhs / rhs`）。softmax の `exp(..) / sum(..)` を表現するため
-    /// #588 で追加。`graph.rs::FusionOp::Div` と 1:1 対応。
+    /// 除算（`lhs / rhs`）。softmax の `exp(..) / sum(..)` を表現する。`graph.rs::FusionOp::Div` と 1:1 対応。
     Div {
         lhs: FusedNodeIndex,
         rhs: FusedNodeIndex,
@@ -128,15 +90,13 @@ pub enum FusedOpKind {
     Tanh {
         input: FusedNodeIndex,
     },
-    /// `1/sqrt(x)`。RMSNorm 融合（#586）の構成要素。`graph.rs::
+    /// `1/sqrt(x)`。RMSNorm 融合の構成要素。`graph.rs::
     /// FusionOp::Rsqrt` と 1:1 対応。
     Rsqrt {
         input: FusedNodeIndex,
     },
-    /// reduction（縮約）。`axis: None` は全軸縮約、`axis: Some(a)` は
-    /// 指定軸のみの縮約（`graph.rs::FusionOp::Sum` の `dim` フィールドを
-    /// この公開 DTO の命名規約〈`axis`〉へ写像する。#586 イシュー指定の
-    /// フィールド名）。
+    /// reduction（縮約）。`axis: None` は全軸縮約、`axis: Some(a)` は指定軸のみの縮約
+    /// （`graph.rs::FusionOp::Sum` の `dim` フィールドをこの公開 DTO の命名規約〈`axis`〉へ写像する）。
     Sum {
         input: FusedNodeIndex,
         axis: Option<usize>,
@@ -147,7 +107,7 @@ pub enum FusedOpKind {
         axis: Option<usize>,
     },
     /// 縮約済みテンソル `input` をセグメント軸に沿って元の行 shape へ
-    /// 論理拡張する（#588）。`graph.rs::FusionOp::Broadcast` と 1:1
+    /// 論理拡張する。`graph.rs::FusionOp::Broadcast` と 1:1
     /// 対応し、`dim`→`axis` の写像規約は `Sum`／`Max` と同一。
     Broadcast {
         input: FusedNodeIndex,
@@ -159,10 +119,9 @@ pub enum FusedOpKind {
 /// API はテンソル shape／stride の検証を先行させる」と同型の契約。
 /// OWASP A03 観点。`.claude/rules/security.md`）。
 ///
-/// `from_ops` は `autodiff` 専用の内部契約であり、呼び出し元
-/// （`autodiff` 側の materialize ヘルパー、実装は #164）は検証済みの
-/// `ops` しか渡さない想定のため、実運用では到達しない防御的検証と
-/// 位置付ける（設計書 §3.4「実運用では到達しない防御的検証と位置付ける」）。
+/// `from_ops` は `autodiff` 専用の内部契約であり、呼び出し元（`autodiff` 側の materialize ヘルパー）は
+/// 検証済みの `ops` しか渡さない想定のため、実運用では到達しない防御的検証と位置付ける
+/// （設計書 §3.4「実運用では到達しない防御的検証と位置付ける」）。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FusionPlanError {
@@ -178,89 +137,53 @@ pub enum FusionPlanError {
     },
     /// `ops` 内の `Input` エントリ数が宣言された `leaf_count` と一致しない。
     LeafCountMismatch { declared: usize, actual: usize },
-    /// `ops` 内に同じ `leaf_index` を持つ `Input` エントリが 2 個以上
-    /// 存在する（レビュー指摘 #400: `leaf_count` 個数一致と各
-    /// `leaf_index < leaf_count` の検証だけでは、例えば
-    /// `leaf_count == 2` に対し `leaf_index: 0` を 2 個・`leaf_index: 1`
-    /// を 0 個並べる入力を検出できない。この場合 `leaf_index: 1` が
-    /// 一度も使われないまま融合結果が非融合結果と静かに乖離しうるため、
-    /// 各 `leaf_index` が `0..leaf_count` に一度ずつ出現することを
-    /// 型付きエラーで拒否する）。
+    /// `ops` 内に同じ `leaf_index` を持つ `Input` エントリが 2 個以上存在する。`leaf_count` 個数一致と
+    /// 各 `leaf_index < leaf_count` の検証だけでは、`leaf_count == 2` に対し `leaf_index: 0` を 2 個・
+    /// `leaf_index: 1` を 0 個並べる入力を検出できず、未使用の leaf のまま融合結果が非融合結果と静かに乖離しうるため、
+    /// 各 `leaf_index` が `0..leaf_count` に一度ずつ出現することを型付きエラーで要求する。
     DuplicateLeafIndex { leaf_index: usize },
-    /// `ops` が空、または `Input` エントリのみで構成される（`Input` 以外
-    /// のノードが 1 個も無い＝融合する意味がない。variant 名は公開面の
-    /// ため維持するが、#586 で reduction／`Rsqrt` も対象へ加わったため
-    /// 「非 `Input` ノードが 1 個も無い」の意味へ拡張する。命名は互換性
-    /// のため据え置く）。
+    /// `ops` が空、または `Input` エントリのみで構成される（`Input` 以外のノードが 1 個も無い＝融合する意味がない）。
+    /// variant 名は公開面のため維持するが、reduction／`Rsqrt` も対象に含む「非 `Input` ノードが 1 個も無い」の意味。
     NoElementwiseNode,
     /// `ops` の末尾エントリが `Input` である（本モジュール冒頭「出力
     /// ノードの契約」参照。末尾が出力ノードでなければ
     /// `run_fused_elementwise` がどのレジスタを書き出すべきか判定
     /// できない）。
     LastOpIsInput,
-    /// `output_shape` の要素数積が `usize` でオーバーフローする
-    /// （`tensor-core::tensor::checked_numel` と同じ検査を `from_ops`
-    /// が構築の全経路で行う。`from_segment` 経路は `output_shape` を
-    /// 既存の検証済み `Tensor` の shape からのみ導出するため、この
-    /// 構築時点の全経路検査としては対象外に留めているが、`from_ops` は
-    /// `autodiff` から任意の `Vec<usize>` を直接受け取る公開経路であり、
-    /// `FusionPlan` 単体の型不変条件として shape 妥当性を保証する必要が
-    /// ある。レビュー指摘 #163: 検証を欠くと不正 shape でも構築に成功し、
-    /// 後段〈`backend-cpu::run_fused_elementwise`〉の shape 一致検証に
-    /// 検証責務が漏れ出す）。ただし [`RowFusionMeta::row_len`]
-    /// （`axis: None` の全縮約ケース）は `compute_row_fusion` が経路
-    /// 共通で `checked_numel` 相当の検査を行うため、`from_segment`
-    /// であってもこの派生値の積算オーバーフローは本 variant で
-    /// fail-closed に拒否される（PR #687 Bugbot #2「Unchecked row_len
-    /// product」対応）。
+    /// `output_shape` の要素数積が `usize` でオーバーフローする（`tensor-core::tensor::checked_numel` と同じ検査）。
+    /// `from_ops` は `autodiff` から任意の `Vec<usize>` を直接受け取る公開経路であり、`FusionPlan` 単体の
+    /// 型不変条件として shape の妥当性を保証する必要がある（欠くと後段〈`backend-cpu::run_fused_elementwise`〉の
+    /// shape 一致検証へ責務が漏れる）。[`RowFusionMeta::row_len`]（`axis: None` の全縮約）の派生値の積算
+    /// オーバーフローも `compute_row_fusion` が経路共通で検査し、本 variant で fail-closed に拒否する。
     OutputShapeOverflow,
-    /// `ops` 内の `Sum`／`Max` エントリの `axis` が、セグメント内で最初に
-    /// 現れた reduction が確定した軸と一致しない（#586・`detect.rs` の
-    /// セグメント軸一致判定〈グラフ構築経路〉と同じ不変条件を、`ops`
-    /// を直接受け取る `from_ops` 経路でも防御的に検証する。`from_ops`
-    /// は `autodiff` から任意の `Vec<FusedOpKind>` を受け取る公開経路
-    /// であり、`detect_fusion` の判定を経由しないため、この検証を欠くと
-    /// 軸不一致の reduction が混在した不正な `FusionPlan` が構築できて
-    /// しまう）。`#[non_exhaustive]` のため後方互換に新規追加できる。
+    /// `ops` 内の `Sum`／`Max` エントリの `axis` が、セグメント内で最初に現れた reduction が確定した軸と
+    /// 一致しない。`detect.rs` のセグメント軸一致判定と同じ不変条件を、`ops` を直接受け取る `from_ops` 経路でも
+    /// 防御的に検証する（`from_ops` は `detect_fusion` を経由しないため、欠くと軸不一致の reduction が混在した
+    /// 不正な `FusionPlan` が構築できてしまう）。
     MismatchedReductionAxis {
         at: usize,
         expected: Option<usize>,
         actual: Option<usize>,
     },
-    /// `ops` 内の `Broadcast` エントリの `axis` が、セグメント内で最初に
-    /// 現れた reduction／broadcast が確定した軸と一致しない（#588。
-    /// [`MismatchedReductionAxis`](Self::MismatchedReductionAxis) と対称の
-    /// 検証だが、`detect.rs::detect_fusion` が reduction／broadcast を
-    /// 同じセグメント軸判定の対象として扱う一方（`graph.rs::FusionOp::
-    /// reduction_dim`／`broadcast_dim` の対）、`Sum`／`Max` の軸不一致と
-    /// `Broadcast` の軸不一致を呼び出し元が区別して診断できるよう別
-    /// variant にする。`#[non_exhaustive]` のため後方互換に新規追加
-    /// できる）。
+    /// `ops` 内の `Broadcast` エントリの `axis` が、セグメント内で最初に現れた reduction／broadcast が確定した軸と
+    /// 一致しない。[`MismatchedReductionAxis`](Self::MismatchedReductionAxis) と対称の検証だが、
+    /// 呼び出し元が `Sum`／`Max` の軸不一致と区別して診断できるよう別 variant にする
+    /// （`#[non_exhaustive]` のため後方互換に追加できる）。
     MismatchedBroadcastAxis {
         at: usize,
         expected: Option<usize>,
         actual: Option<usize>,
     },
-    /// [`FusionPlan::row_fusion`]（#588・§3.5）が導出する行融合メタデータ
-    /// の軸が `output_shape` の rank 範囲外（`axis: Some(a)` で
-    /// `a >= output_shape.len()`）。`compute_row_fusion`（本モジュール
-    /// 下部の共通ヘルパー）が返す fail-closed 検証エラー。
+    /// [`FusionPlan::row_fusion`] が導出する行融合メタデータの軸が `output_shape` の rank 範囲外
+    /// （`axis: Some(a)` で `a >= output_shape.len()`）。`compute_row_fusion`（本モジュール下部の共通ヘルパー）が
+    /// 返す fail-closed 検証エラー。
     RowAxisOutOfRange { axis: usize, rank: usize },
-    /// `ops` が `Broadcast` を 1 個以上含むにもかかわらず、最後の
-    /// `Broadcast` より後方（発生順で後）に reduction（`Sum`／`Max`）が
-    /// 存在する——すなわち broadcast で行 shape へ復元した後に再度
-    /// 縮約が起こり、出力 shape が行 shape のまま維持されない
-    /// （#588 実装計画 §3.5）。「末尾ノードが reduction か」だけを見る
-    /// のではなく、最後の `Broadcast` より後方の任意の位置（末尾に
-    /// 限らない。例: `Sum → Broadcast → Sum → Relu` のように再縮約の
-    /// 後に elementwise で終端するプラン）を対象に検査する（PR #687
-    /// Bugbot #1「Incomplete reduced-output guard」対応）。RMSNorm／
-    /// softmax のように「broadcast で行 shape へ戻してから、再縮約を
-    /// 挟まずに終端する」パターンのみを本イシューでは表現可能とする
-    /// 安全側の制約であり、broadcast 後に再縮約するプランは表現不能
-    /// として fail-closed に拒否する（緩和は将来イシュー。#588 実装計画
-    /// §9「スコープ外・申し送り」）。`at` は検出された reduction ノード
-    /// のインデックス（末尾ノードとは限らない）。
+    /// `ops` が `Broadcast` を 1 個以上含むにもかかわらず、最後の `Broadcast` より後方（発生順で後）に
+    /// reduction（`Sum`／`Max`）が存在する——broadcast で行 shape へ復元した後に再度縮約が起こり、
+    /// 出力 shape が行 shape のまま維持されない。末尾ノードに限らず後方の任意の位置を検査する
+    /// （例: `Sum → Broadcast → Sum → Relu`）。RMSNorm／softmax のように「broadcast で行 shape へ戻してから
+    /// 再縮約を挟まずに終端する」パターンのみを表現可能とする安全側の制約で、それ以外は fail-closed に拒否する。
+    /// `at` は検出された reduction ノードのインデックス（末尾ノードとは限らない）。
     ReducedOutputWithBroadcast { at: usize },
 }
 
@@ -329,8 +252,7 @@ impl fmt::Display for FusionPlanError {
 
 impl std::error::Error for FusionPlanError {}
 
-/// [`FusionPlanError`] を [`BackendError`] へ変換する（TASK-12.1d・
-/// #164）。`fandhe_ai_autodiff::tape::build_lazy_plan`
+/// [`FusionPlanError`] を [`BackendError`] へ変換する。`fandhe_ai_autodiff::tape::build_lazy_plan`
 /// （`crates/autodiff/src/tape.rs`）は自身の遅延ノード連鎖から組み立てた
 /// `ops` を [`FusionPlan::from_ops`] へ渡し、戻り値を `Result<_,
 /// BackendError>`（層 1／層 2 の実体化ヘルパーが共通で扱うエラー型。
@@ -376,18 +298,12 @@ impl From<FusionPlanError> for BackendError {
             FusionPlanError::OutputShapeOverflow => {
                 BackendError::ShapeMismatch(ShapeError::ElementCountOverflow)
             }
-            // #586: 軸不一致は「型不変条件違反」というより「この
-            // FusionPlan は融合として成立しない」という意味論のため、
-            // 実測値の丸め対象である ShapeMismatch 系ではなく
-            // `NoElementwiseNode`／`LastOpIsInput` と同じ `Unsupported`
-            // へ寄せる（`err.to_string()` で `at`/`expected`/`actual` を
-            // 保持したメッセージのまま伝播する）。
-            // #588: `MismatchedBroadcastAxis`／`ReducedOutputWithBroadcast`
-            // は `MismatchedReductionAxis` と同じ「融合として成立しない」
-            // 意味論のため `Unsupported` へ寄せる。`RowAxisOutOfRange` は
-            // 行融合メタデータ導出時点の shape 不整合であり
-            // `OutputShapeOverflow` と同種の型不変条件違反のため
-            // `ShapeMismatch` 系へ寄せる。
+            // 軸不一致は「型不変条件違反」というより「この FusionPlan は融合として成立しない」という意味論のため、
+            // `NoElementwiseNode`／`LastOpIsInput` と同じ `Unsupported` へ寄せる
+            // （`err.to_string()` で `at`/`expected`/`actual` を保持したメッセージのまま伝播する）。
+            // `MismatchedBroadcastAxis`／`ReducedOutputWithBroadcast` も同じ意味論のため `Unsupported`。
+            // `RowAxisOutOfRange` は行融合メタデータ導出時点の shape 不整合で、`OutputShapeOverflow` と同種の
+            // 型不変条件違反のため `ShapeMismatch` 系へ寄せる。
             FusionPlanError::MismatchedReductionAxis { .. }
             | FusionPlanError::MismatchedBroadcastAxis { .. }
             | FusionPlanError::ReducedOutputWithBroadcast { .. } => {
@@ -400,31 +316,17 @@ impl From<FusionPlanError> for BackendError {
     }
 }
 
-/// 行方向 reduction＋broadcast 融合プランの行メタデータ（#588・受け入れ
-/// 基準 2）。「行方向 reduction → 派生スカラー（rstd／max／sum）→ 同一行へ
-/// broadcast 適用」という 2 パス構造を持つプラン（[`FusionPlan::row_fusion`]
-/// が `Some` を返すプラン）について、行方向の形状事実（軸・行長）のみを
-/// 提供する。フィールドは private とし、下記アクセサ経由でのみ読み取れる
-/// （`FusionPlan` 本体と同じ「`tensor-core` 外からは構築・分解できない」
-/// 設計方針）。
+/// 行方向 reduction＋broadcast 融合プランの行メタデータ。「行方向 reduction → 派生スカラー（rstd／max／sum）→
+/// 同一行へ broadcast 適用」という 2 パス構造を持つプラン（[`FusionPlan::row_fusion`] が `Some` を返すプラン）の、
+/// 行方向の形状事実（軸・行長）のみを提供する。フィールドは private で、下記アクセサ経由でのみ読み取れる
+/// （`FusionPlan` 本体と同じ「`tensor-core` 外からは構築・分解できない」設計方針）。
 ///
-/// # 1 パス／2 パス判定は各バックエンドの責務（codex-review PR #687 P2 是正）
+/// # 1 パス／2 パス判定は各バックエンドの責務
 ///
-/// 当初は `row_len <= 8192`（TileKernels の実測値を転用した定数
-/// `MAX_SINGLE_PASS_ROW_LEN`）を「1 パス実装で行全体をレジスタ常駐できる
-/// か」のヒントとしてここに持たせていたが、この閾値は CUDA の
-/// レジスタ／smem 予算に基づく実測値であり、`tensor-core` は backend
-/// 非依存層（`docs/fusion-graph-design.md` §3.4）である以上、CPU／Metal
-/// バックエンドにまで同じ閾値を無条件で提示するのは責務境界を越える
-/// （CPU にはレジスタ常駐の概念自体が薄く、Metal の smem／レジスタ予算は
-/// CUDA と異なる）。よって `RowFusionMeta` は `axis`／`row_len` の形状
-/// 事実のみを公開し、1 パス／2 パス（あるいは smem タイル分割）の判定は
-/// `row_len` を読んだ各バックエンド（`backend-cuda` 等）が自前の予算で
-/// 行う設計へ変更した。本 PR 時点でこの判定を行う利用側実装（`run_fused`
-/// のカーネル選択。実装は #164 以降）はまだ存在しないため、旧
-/// `single_pass_hint` フィールド・`MAX_SINGLE_PASS_ROW_LEN` 定数は
-/// 削除のみで足りる（利用側があれば移設が必要だったが、`git grep` で
-/// 確認した限り本 workspace 内に利用側は無かった）。
+/// 1 パス実装で行全体をレジスタ常駐できるかの閾値は CUDA のレジスタ／smem 予算に基づくもので、`tensor-core` は
+/// backend 非依存層（`docs/fusion-graph-design.md` §3.4）のため、CPU／Metal にまで同じ閾値を提示するのは
+/// 責務境界を越える。よって `RowFusionMeta` は `axis`／`row_len` の形状事実のみを公開し、1 パス／2 パス
+/// （あるいは smem タイル分割）の判定は `row_len` を読んだ各バックエンドが自前の予算で行う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowFusionMeta {
     axis: Option<usize>,
@@ -448,10 +350,8 @@ impl RowFusionMeta {
     }
 }
 
-/// [`RowFusionMeta`] の導出（`from_segment`／`from_ops` の共通ヘルパー。
-/// #588 実装計画 §3.5「二重実装しない」）。`ops` が `Broadcast` を 1 個も
-/// 含まなければ `Ok(None)`（#586 までの reduction-only プランは後方互換で
-/// `None` のまま。§3.5）。含む場合は fail-closed 検証（§3.6）を行った上で
+/// [`RowFusionMeta`] の導出（`from_segment`／`from_ops` の共通ヘルパー。二重実装しない）。
+/// `ops` が `Broadcast` を 1 個も含まなければ `Ok(None)`。含む場合は fail-closed 検証（§3.6）を行った上で
 /// `Ok(Some(_))` を返す。
 ///
 /// # エラー
@@ -482,17 +382,10 @@ fn compute_row_fusion(
         _ => None,
     });
 
-    // 最後に現れた `Broadcast` の位置。`ops` が `Broadcast` を 1 個も
-    // 含まない場合は `None` となり、その場で `Ok(None)`（#586 までの
-    // reduction-only プランの後方互換）を返す。従来は「`Broadcast` を
-    // 含むか」の判定（`has_broadcast`）と「最後の位置」の探索を別々の
-    // 走査で行い、後者を `.expect()` で「必ず `Some`」と決め打ちしていた
-    // （レビュー指摘: PR #687 codex-review P1「本番経路で panic しうる」
-    // ・coding-rust.md「本番経路で unwrap()/expect() を使わない」）。
-    // `rposition` の戻り値をそのまま分岐に使うことで、論理的な不変条件
-    // （`Broadcast` を含む ⇒ 最後の位置が存在する）をコンパイラの型で
-    // 表現し、到達しないはずの分岐でも panic ではなく `Ok(None)`
-    // （非融合として扱う fail-closed な既定挙動）へ倒す。
+    // 最後に現れた `Broadcast` の位置。`ops` が `Broadcast` を 1 個も含まない場合は `None` となり、
+    // その場で `Ok(None)`（reduction-only プランは行融合なし）を返す。`rposition` の戻り値をそのまま分岐に使い、
+    // 「`Broadcast` を含む ⇒ 最後の位置が存在する」という不変条件を型で表現する
+    // （coding-rust.md「本番経路で unwrap()/expect() を使わない」）。
     let Some(last_broadcast_at) = ops
         .iter()
         .rposition(|op| matches!(op, FusedOpKind::Broadcast { .. }))
@@ -500,19 +393,12 @@ fn compute_row_fusion(
         return Ok(None);
     };
 
-    // 「末尾ノードが reduction か」だけを見る素朴な判定（旧実装）では、
-    // `Broadcast` で行 shape へ復元した後に再度 `Sum`／`Max` で縮約し、
-    // その縮約済みテンソルに対して elementwise で終端するプラン（例:
-    // `Sum → Broadcast → Sum → Relu`）を素通りさせてしまう。この場合
-    // `ops` 末尾は elementwise だが、実際の `output_shape`（後段の
-    // 再縮約の出力）は行 shape に復元されないままであり、`row_fusion`
-    // が「出力は行 shape に復元済み」という契約を偽って報告することに
-    // なる（レビュー指摘: PR #687 Bugbot #1「Incomplete reduced-output
-    // guard」）。よって「最後の `Broadcast` より後方に `Sum`／`Max` が
-    // 1 個でも存在するか」を fail-closed に検査する（末尾ノードのみを
-    // 見る旧判定を包含する一般化: 末尾が reduction ならそれ自体が
-    // 「最後の Broadcast より後方の reduction」に該当するため同じ結果
-    // になる）。
+    // 「末尾ノードが reduction か」だけを見る判定では、`Broadcast` で行 shape へ復元した後に再度 `Sum`／`Max` で
+    // 縮約し、その縮約済みテンソルに対して elementwise で終端するプラン（例: `Sum → Broadcast → Sum → Relu`）を
+    // 素通りさせてしまう。この場合 `ops` 末尾は elementwise だが `output_shape` は行 shape に復元されず、
+    // `row_fusion` が「出力は行 shape に復元済み」という契約を偽って報告することになる。
+    // よって「最後の `Broadcast` より後方に `Sum`／`Max` が 1 個でも存在するか」を fail-closed に検査する
+    // （末尾が reduction の場合もこれに含まれる）。
     if let Some(offset) = ops[last_broadcast_at + 1..]
         .iter()
         .position(|op| matches!(op, FusedOpKind::Sum { .. } | FusedOpKind::Max { .. }))
@@ -534,22 +420,12 @@ fn compute_row_fusion(
                 .get(a)
                 .ok_or(FusionPlanError::RowAxisOutOfRange { axis: a, rank })?
         }
-        // 全縮約（`axis: None`）: 行長は出力テンソルの要素数積
-        // （`RowFusionMeta::row_len` doc 参照）。`from_ops` は本関数
-        // 呼び出し前に `checked_numel` でオーバーフローを弾いているが、
-        // `from_segment` は `output_shape` を `FusionGraph` ノードの
-        // `meta.shape`（呼び出し側が任意に構築できる `pub(crate)` 値。
-        // `graph.rs::push` は shape 同士の整合〈reduce/broadcast の逆
-        // 関係〉のみを検証し要素数積のオーバーフローまでは検証しない）
-        // からそのまま受け取るため、素朴な乗算では debug で panic・
-        // release で wrap した誤った `row_len` を許しうる（レビュー
-        // 指摘: PR #687 Bugbot #2「Unchecked row_len product」）。
-        // `from_segment`／`from_ops` のどちらの経路かに関わらず
-        // `checked_numel` と同じ検査を経路共通のここで行い、
-        // オーバーフロー時は同種の型不変条件違反である
-        // `OutputShapeOverflow` へ寄せる（`from_ops` にとっては
-        // 到達しない冗長検査だが、`from_segment` にとっては唯一の
-        // 検査点になる）。
+        // 全縮約（`axis: None`）: 行長は出力テンソルの要素数積（`RowFusionMeta::row_len` doc 参照）。
+        // `from_ops` は呼び出し前に `checked_numel` でオーバーフローを弾いているが、`from_segment` は
+        // `output_shape` を `FusionGraph` ノードの `meta.shape`（`graph.rs::push` は要素数積のオーバーフローを
+        // 検証しない）からそのまま受け取るため、素朴な乗算だと debug で panic・release で wrap する。
+        // 経路共通のここで `checked_numel` と同じ検査を行い、オーバーフロー時は `OutputShapeOverflow` へ寄せる
+        // （`from_ops` にとっては冗長だが、`from_segment` にとっては唯一の検査点）。
         None => crate::tensor::checked_numel(output_shape)
             .map_err(|_| FusionPlanError::OutputShapeOverflow)?,
     };
@@ -557,7 +433,7 @@ fn compute_row_fusion(
     Ok(Some(RowFusionMeta { axis, row_len }))
 }
 
-/// `run_fused`（`BackendOps` の非破壊拡張。実装は #164）へ渡す公開の
+/// `run_fused`（`BackendOps` の非破壊拡張）へ渡す公開の
 /// 不透明ハンドル。`BackendOps` は `pub trait`（`backend-cpu`／
 /// `backend-cuda`／`backend-metal` が実装）のため、その既定メソッドの
 /// 引数型は `pub` でなければならない（privacy 制約。設計書 §3.4）。
@@ -581,37 +457,26 @@ pub struct FusionPlan {
     /// 回数。境界ノード（Gemm／Sum／Max。プラン外）からの参照は含まない
     /// （設計書 §3.4 `use_count` アクセサの契約）。
     use_counts: Vec<usize>,
-    /// 行方向 reduction＋broadcast 融合の行メタデータ（#588・§3.5）。
-    /// `ops` が `Broadcast` を 1 個以上含むプランのみ `Some`（#586 までの
-    /// reduction-only プランは `None` のまま後方互換を保つ）。
+    /// 行方向 reduction＋broadcast 融合の行メタデータ。
+    /// `ops` が `Broadcast` を 1 個以上含むプランのみ `Some`（reduction-only プランは `None`）。
     row_fusion: Option<RowFusionMeta>,
 }
 
 impl FusionPlan {
-    /// `graph` のうち `segment` が指す融合対象区間（境界ノードを含まない、
-    /// #162 の連鎖検出が既に確定した elementwise 連鎖）から
-    /// [`FusionPlan`] を構築する（`pub(crate)`。`tensor-core` 内で
-    /// `FusionGraph` が既に存在する場合の構築経路。設計書 §3.4）。
+    /// `graph` のうち `segment` が指す融合対象区間（境界ノードを含まない、連鎖検出が確定した
+    /// elementwise 連鎖）から [`FusionPlan`] を構築する（`pub(crate)`。設計書 §3.4）。
     ///
-    /// `segment.leaves`（昇順・重複なし）を `leaf_index` 0..N-1 へ、
-    /// `segment.nodes`（発生順＝トポロジカル順に昇順ソート済み。
-    /// `detect.rs::FusionSegment` の契約）をその直後の連番へ再番号付け
-    /// する。`segment.root` は常に `segment.nodes` の末尾（最大
-    /// `FusionNodeId`）であるため、構築される `ops` の末尾エントリが
-    /// 自然にプランの出力ノードになる（モジュール冒頭「出力ノードの
-    /// 契約」）。
+    /// `segment.leaves`（昇順・重複なし）を `leaf_index` 0..N-1 へ、`segment.nodes`（昇順ソート済み。
+    /// `detect.rs::FusionSegment` の契約）をその直後の連番へ再番号付けする。`segment.root` は常に
+    /// `segment.nodes` の末尾なので、`ops` の末尾エントリが自然にプランの出力ノードになる
+    /// （モジュール冒頭「出力ノードの契約」）。
     ///
     /// # エラー
     ///
-    /// `graph.node` が返す [`FusionGraphError::NodeIdOutOfRange`]、
-    /// `segment.nodes` が `Input`／`Gemm`（#586 以降も常に境界）を含む
-    /// 場合の [`FusionGraphError::UnexpectedOpKind`]、または Add／Mul／
-    /// Relu／Exp／Tanh／Rsqrt／Sum／Max のオペランドが再番号付け表に
-    /// 存在しない場合の [`FusionGraphError::DanglingOperandReference`]
-    /// を返す（いずれも
-    /// `segment` が `graph` と整合しない場合の防御。通常は #162 の検出
-    /// 結果をそのまま渡す限り到達しない。レビュー指摘 #400: 従来は
-    /// `index_of[&id]` の直接添字アクセスで panic していた）。
+    /// `segment` が `graph` と整合しない場合の防御（検出結果をそのまま渡す限り通常は到達しない）:
+    /// [`FusionGraphError::NodeIdOutOfRange`]、`segment.nodes` が `Input`／`Gemm` を含む場合の
+    /// [`FusionGraphError::UnexpectedOpKind`]、オペランドが再番号付け表に無い場合の
+    /// [`FusionGraphError::DanglingOperandReference`]。
     pub(crate) fn from_segment(
         graph: &FusionGraph,
         segment: &FusionSegment,
@@ -636,15 +501,11 @@ impl FusionPlan {
 
         for node_id in &segment.nodes {
             let node = graph.node(*node_id)?;
-            // `segment.nodes` は #162 の連鎖検出（`is_elementwise()` を
-            // 満たすノード、および #586 でセグメント軸が一致する
-            // reduction〈`Sum`／`Max`〉のみを `included` へ挿入する。
-            // `detect.rs` 参照）が確定した集合であるため、ここに現れる
-            // `op` は常に「常に境界」の `Input`／`Gemm` 以外である。
-            // それでも `graph`（#399 の教訓どおり `pub(crate)` であっても
-            // 未検証入力を panic で処理しない）と `segment` の整合を
-            // ここでも型付きエラーで扱う（呼び出し元のバグにより不整合な
-            // `segment` が渡された場合の防御的検証）。
+            // `segment.nodes` は連鎖検出（`is_elementwise()` を満たすノード、およびセグメント軸が一致する
+            // reduction〈`Sum`／`Max`〉のみを `included` へ挿入する。`detect.rs` 参照）が確定した集合のため、
+            // ここに現れる `op` は常に `Input`／`Gemm` 以外である。それでも `graph`（`pub(crate)` であっても
+            // 未検証入力を panic で処理しない）と `segment` の整合をここでも型付きエラーで扱う
+            // （不整合な `segment` が渡された場合の防御的検証）。
             let kind = match &node.op {
                 FusionOp::Add(a, b) => FusedOpKind::Add {
                     lhs: lookup_index(&index_of, a.0)?,
@@ -654,7 +515,7 @@ impl FusionPlan {
                     lhs: lookup_index(&index_of, a.0)?,
                     rhs: lookup_index(&index_of, b.0)?,
                 },
-                // #588: `Sub`／`Div` は `Add`／`Mul` と同じオペランド解決に
+                // `Sub`／`Div` は `Add`／`Mul` と同じオペランド解決に
                 // 相乗りする。
                 FusionOp::Sub(a, b) => FusedOpKind::Sub {
                     lhs: lookup_index(&index_of, a.0)?,
@@ -676,7 +537,7 @@ impl FusionPlan {
                 FusionOp::Rsqrt(a) => FusedOpKind::Rsqrt {
                     input: lookup_index(&index_of, a.0)?,
                 },
-                // #586: reduction（Sum／Max）はセグメント軸が一致する限り
+                // reduction（Sum／Max）はセグメント軸が一致する限り
                 // `detect_fusion` がセグメントへ組み込むため（`detect.rs`
                 // 参照）、ここに現れうる。`dim`→`axis` の命名写像のみ行う
                 // （検証は `detect_fusion` が構築済みで、ここでは再検証
@@ -690,7 +551,7 @@ impl FusionPlan {
                     input: lookup_index(&index_of, a.0)?,
                     axis: *dim,
                 },
-                // #588: `Broadcast` も reduction と同じくセグメント軸が
+                // `Broadcast` も reduction と同じくセグメント軸が
                 // 一致する限り `detect_fusion` がセグメントへ組み込む
                 // ため、ここに現れうる。`dim`→`axis` の写像規約は
                 // `Sum`／`Max` と同一。
@@ -699,12 +560,9 @@ impl FusionPlan {
                     axis: *dim,
                 },
                 FusionOp::Input | FusionOp::Gemm(..) => {
-                    // 到達しない防御的分岐（上記コメント参照）。専用の
-                    // `FusionGraphError::UnexpectedOpKind` を返す
-                    // （`NodeIdOutOfRange` は「ID が範囲外」という別の
-                    // 不変条件の違反を表すため意味論的に転用しない。
-                    // レビュー指摘 #163）。`Gemm`／`Input` のみが常に
-                    // 境界であり `segment.nodes` に現れえない（#586）。
+                    // 到達しない防御的分岐（上記コメント参照）。専用の `FusionGraphError::UnexpectedOpKind` を返す
+                    // （`NodeIdOutOfRange` は別の不変条件の違反を表すため転用しない）。
+                    // `Gemm`／`Input` は常に境界で `segment.nodes` に現れえない。
                     return Err(FusionGraphError::UnexpectedOpKind { id: node_id.0 });
                 }
             };
@@ -716,7 +574,7 @@ impl FusionPlan {
         let dtype = root_node.meta.dtype;
 
         let use_counts = compute_use_counts(&ops);
-        // #588 §3.5: `compute_row_fusion` のエラーは detect_fusion／push
+        // `compute_row_fusion` のエラーは detect_fusion／push
         // の検証を通過した通常経路では到達しない防御的検証だが、戻り値型
         // を `FusionGraphError` に統一するため `FusionGraphError::Plan`
         // （`graph.rs` の `From<FusionPlanError>` 実装）へ `?` で合流させる。
@@ -732,43 +590,26 @@ impl FusionPlan {
         })
     }
 
-    /// `autodiff` クレート専用の構築経路（設計書 §3.4「`autodiff`
-    /// クレート専用の構築経路」）。`tensor-core` 内部の `pub(crate)` 型
-    /// （`FusionGraph`／`FusionNode`／`FusionOp`）を一切経由せず、既に
-    /// `pub` な DTO（[`FusedOpKind`]／[`DType`]／[`FusedNodeIndex`]）
-    /// だけから直接構築する。`#[doc(hidden)]` を付す理由: この経路は
-    /// `autodiff` という単一の内部利用者のためのクレート間契約であり、
-    /// 利用者向けの融合制御 API ではない（REQ-12「利用者が明示的に融合を
-    /// 制御する API は提供しないこと」への抵触を避けるため）。
+    /// `autodiff` クレート専用の構築経路（設計書 §3.4）。`tensor-core` 内部の `pub(crate)` 型
+    /// （`FusionGraph`／`FusionNode`／`FusionOp`）を経由せず、`pub` な DTO（[`FusedOpKind`]／[`DType`]／
+    /// [`FusedNodeIndex`]）だけから直接構築する。`#[doc(hidden)]` とするのは、`autodiff` という単一の内部利用者向けの
+    /// クレート間契約であり、利用者向けの融合制御 API ではないため（REQ-12「利用者が明示的に融合を制御する API は
+    /// 提供しないこと」）。
     ///
     /// # 検証（設計書 §5・OWASP A03。実運用では到達しない防御的検証）
     ///
-    /// - `ops[i]` が参照する [`FusedNodeIndex`] はすべて `i` より小さい
-    ///   こと（トポロジカル順の不変条件。`graph.rs::FusionGraph::push`
-    ///   と同じ「入力は常に自ノードより小さい」契約）
-    /// - `Input { leaf_index }` の `leaf_index` は `leaf_count` 未満であること
-    /// - `ops` 内の `Input` エントリ数が `leaf_count` と一致すること
-    /// - 各 `leaf_index` が `0..leaf_count` に重複なく一度ずつ出現すること
-    ///   （レビュー指摘 #400: 個数一致・範囲チェックのみでは
-    ///   `leaf_index` の重複〈他の leaf が未使用のまま融合結果が
-    ///   非融合結果と静かに乖離しうる〉を見逃す）
-    /// - `ops` が空でなく、`Input` 以外のノードを最低 1 個含むこと
-    /// - `ops` の末尾エントリが `Input` でないこと（モジュール冒頭
-    ///   「出力ノードの契約」）
-    /// - `Sum`／`Max` エントリの `axis` が、`ops` 内で最初に現れた
-    ///   reduction／broadcast の `axis` と一致すること（#586。
-    ///   `detect_fusion` のセグメント軸一致判定〈`detect.rs`〉と同じ
-    ///   不変条件を `ops` を直接受け取るこの経路でも検証する。不一致は
-    ///   [`FusionPlanError::MismatchedReductionAxis`]）
-    /// - `Broadcast` エントリの `axis` が同じセグメント軸と一致すること
-    ///   （#588。不一致は [`FusionPlanError::MismatchedBroadcastAxis`]）
-    /// - [`compute_row_fusion`] の検証（#588・§3.5）: `Broadcast` を含む
-    ///   場合、セグメント軸が `output_shape` の rank 範囲内であること
-    ///   （[`FusionPlanError::RowAxisOutOfRange`]）、最後の `Broadcast`
-    ///   より後方に reduction が存在しないこと
-    ///   （[`FusionPlanError::ReducedOutputWithBroadcast`]）、`axis: None`
-    ///   の `row_len` 積算がオーバーフローしないこと
-    ///   （[`FusionPlanError::OutputShapeOverflow`]）
+    /// - `ops[i]` が参照する [`FusedNodeIndex`] はすべて `i` より小さい（`graph.rs::FusionGraph::push` と同じ
+    ///   「入力は常に自ノードより小さい」契約）。
+    /// - `Input { leaf_index }` は `leaf_count` 未満で、`Input` 数が `leaf_count` と一致し、各 `leaf_index` が
+    ///   `0..leaf_count` に一度ずつ出現する（重複は他の leaf が未使用のまま結果が非融合結果と乖離しうる）。
+    /// - `ops` が空でなく `Input` 以外を 1 個以上含み、末尾が `Input` でない（モジュール冒頭「出力ノードの契約」）。
+    /// - `Sum`／`Max`／`Broadcast` の `axis` が最初に現れた reduction／broadcast の `axis` と一致する
+    ///   （`detect_fusion` のセグメント軸一致判定と同じ不変条件。不一致は
+    ///   [`FusionPlanError::MismatchedReductionAxis`]／[`FusionPlanError::MismatchedBroadcastAxis`]）。
+    /// - [`compute_row_fusion`] の検証: `Broadcast` を含む場合、軸が `output_shape` の rank 範囲内
+    ///   （[`FusionPlanError::RowAxisOutOfRange`]）、最後の `Broadcast` より後方に reduction が無い
+    ///   （[`FusionPlanError::ReducedOutputWithBroadcast`]）、`axis: None` の `row_len` 積算がオーバーフローしない
+    ///   （[`FusionPlanError::OutputShapeOverflow`]）。
     #[doc(hidden)]
     pub fn from_ops(
         ops: Vec<FusedOpKind>,
@@ -781,18 +622,13 @@ impl FusionPlan {
         }
 
         let mut input_count = 0usize;
-        // 変数名は据え置くが #586 以降「`Input` 以外のノードを 1 個以上
-        // 含むか」（elementwise ∪ reduction ∪ Rsqrt）を表す（上記
-        // `NoElementwiseNode` doc 参照）。
+        // 「`Input` 以外のノードを 1 個以上含むか」（elementwise ∪ reduction ∪ Rsqrt。
+        // `NoElementwiseNode` doc 参照）を表す。
         let mut has_elementwise = false;
-        // `leaf_index` ごとの出現済みフラグ（レビュー指摘 #400:
-        // `leaf_count` 個数一致・範囲チェックだけでは重複した
-        // `leaf_index` を見逃す。`0..leaf_count` へ一度ずつ出現する
-        // ことをここで確定する）。
+        // `leaf_index` ごとの出現済みフラグ（`0..leaf_count` へ一度ずつ出現することを確定する。
+        // 個数一致・範囲チェックだけでは重複した `leaf_index` を見逃す）。
         let mut leaf_seen = vec![false; leaf_count];
-        // セグメント軸（#586・#588 で broadcast にも適用範囲を拡張。
-        // `detect.rs::detect_fusion` の `segment_axis` と同じ役割を
-        // `ops` の直接検証側でも担う）。
+        // セグメント軸（`detect.rs::detect_fusion` の `segment_axis` と同じ役割を `ops` の直接検証側でも担う）。
         let mut segment_axis: Option<Option<usize>> = None;
         for (at, op) in ops.iter().enumerate() {
             match *op {
@@ -835,7 +671,7 @@ impl FusionPlan {
                         });
                     }
                 }
-                // #588: `Broadcast` も reduction と同じセグメント軸一致
+                // `Broadcast` も reduction と同じセグメント軸一致
                 // 判定に参加する（「Input 以外を最低 1 個含む」判定への
                 // 寄与も reduction と同様）。軸不一致は reduction とは
                 // 別 variant（`MismatchedBroadcastAxis`）で診断性を保つ。
@@ -867,11 +703,9 @@ impl FusionPlan {
         if matches!(ops[ops.len() - 1], FusedOpKind::Input { .. }) {
             return Err(FusionPlanError::LastOpIsInput);
         }
-        // `output_shape` の要素数積オーバーフロー検査（`tensor::
-        // checked_numel` と同方針。`FusionPlanError::OutputShapeOverflow`
-        // ドキュメント参照）。`from_ops` は `autodiff` から任意の
-        // `Vec<usize>` を直接受け取るため、`FusionPlan` 構築時点で
-        // shape の妥当性を確定させる（レビュー指摘 #163）。
+        // `output_shape` の要素数積オーバーフロー検査（`tensor::checked_numel` と同方針。
+        // `FusionPlanError::OutputShapeOverflow` 参照）。`from_ops` は `autodiff` から任意の `Vec<usize>` を
+        // 直接受け取るため、構築時点で shape の妥当性を確定させる。
         crate::tensor::checked_numel(&output_shape)
             .map_err(|_| FusionPlanError::OutputShapeOverflow)?;
 
@@ -928,9 +762,8 @@ impl FusionPlan {
         self.use_counts.get(node).copied().unwrap_or(0)
     }
 
-    /// 行方向 reduction＋broadcast 融合の行メタデータ（#588・受け入れ
-    /// 基準 2）。`ops` が `Broadcast` を 1 個以上含むプランのみ `Some`
-    /// を返す（#586 までの reduction-only プランは `None`。後方互換）。
+    /// 行方向 reduction＋broadcast 融合の行メタデータ。`ops` が `Broadcast` を 1 個以上含むプランのみ `Some`
+    /// を返す（reduction-only プランは `None`）。
     /// バックエンド（`run_fused` 実装）はこれ（`axis`／`row_len`）を読んで
     /// 1 パス／2 パスのカーネル実装を自前の予算で選択できる
     /// （`RowFusionMeta` 型 doc「1 パス／2 パス判定は各バックエンドの
@@ -941,14 +774,9 @@ impl FusionPlan {
 }
 
 /// `index_of`（元の `FusionNodeId(usize)` -> プラン内 [`FusedNodeIndex`]
-/// の再番号付け表）から `id` を引く（[`FusionPlan::from_segment`] 専用
-/// ヘルパー）。`segment` と `graph` が整合していれば `segment.nodes` が
-/// 参照するオペランドは必ず `segment.leaves` または手前の
-/// `segment.nodes` に含まれ本関数は成功するが、呼び出し元のバグにより
-/// `segment` が `graph` と不整合な場合（レビュー指摘 #400: 従来の
-/// `index_of[&id]` 直接添字アクセスは未検出のまま panic していた）に
-/// [`FusionGraphError::DanglingOperandReference`] を返す fail-closed な
-/// 経路とする。
+/// の再番号付け表）から `id` を引く（[`FusionPlan::from_segment`] 専用ヘルパー）。
+/// `segment` と `graph` が整合していれば成功する。呼び出し元のバグで不整合な場合は、panic せず
+/// [`FusionGraphError::DanglingOperandReference`] を返す fail-closed な経路とする。
 fn lookup_index(
     index_of: &HashMap<usize, FusedNodeIndex>,
     id: usize,
@@ -1010,9 +838,8 @@ mod tests {
         NodeMeta::new(shape.to_vec(), true, DType::F32)
     }
 
-    /// #162 レビュー申し送りの反例そのもの: 境界ノード（`Sum`）から
-    /// セグメント内部ノードが外部参照される場合でも、プラン内
-    /// `use_count` にはその外部参照が含まれないことを固定する。
+    /// 境界ノード（`Sum`）からセグメント内部ノードが外部参照される場合でも、プラン内 `use_count` には
+    /// その外部参照が含まれないことを固定する。
     #[test]
     fn from_segment_use_count_excludes_external_boundary_reference() {
         let mut g = FusionGraph::new();
@@ -1023,8 +850,7 @@ mod tests {
         let c = g.push(FusionOp::Relu(b), f32_meta(&[4])).unwrap();
         let d = g.push(FusionOp::Exp(c), f32_meta(&[4])).unwrap();
         // 境界ノード（Sum）が a を外部から参照する（segment 外）。
-        // `dim: None`（全軸縮約）の出力 shape 契約は rank 0（`[]`。#586
-        // で構築時検証を追加。`graph.rs::FusionGraph::push` 参照）。
+        // `dim: None`（全軸縮約）の出力 shape 契約は rank 0（`[]`。`graph.rs::FusionGraph::push` の構築時検証）。
         let _sum = g
             .push(
                 FusionOp::Sum {
@@ -1111,12 +937,9 @@ mod tests {
         assert!(matches!(ops[7], FusedOpKind::Relu { .. }));
     }
 
-    /// レビュー指摘 #400（P1）: `segment` が `graph` と不整合な場合
-    /// （呼び出し元のバグにより、あるノードが参照するオペランドが
-    /// `segment.leaves`／`segment.nodes` のいずれにも含まれない）でも
-    /// `from_segment` が panic せず [`FusionGraphError::
-    /// DanglingOperandReference`] を返すことを固定する。従来は
-    /// `index_of[&id]` の直接添字アクセスで panic していた。
+    /// `segment` が `graph` と不整合な場合（あるノードが参照するオペランドが `segment.leaves`／`segment.nodes` の
+    /// いずれにも含まれない）でも、`from_segment` が panic せず
+    /// [`FusionGraphError::DanglingOperandReference`] を返すことを固定する。
     #[test]
     fn from_segment_rejects_dangling_operand_reference() {
         // (a+b)*(c+d) 形の fan-in（`from_segment_fan_in_confluence` と
@@ -1180,9 +1003,8 @@ mod tests {
         );
     }
 
-    /// レビュー指摘 #400（P2）: `leaf_count` 個数一致・範囲チェックのみ
-    /// では `leaf_index` の重複（`leaf_count=2` に対し `leaf_index: 0`
-    /// を 2 個並べ `leaf_index: 1` を欠落させる入力）を検出できない。
+    /// `leaf_count` 個数一致・範囲チェックのみでは `leaf_index` の重複（`leaf_count=2` に対し
+    /// `leaf_index: 0` を 2 個並べ `leaf_index: 1` を欠落させる入力）を検出できない。
     #[test]
     fn from_ops_rejects_duplicate_leaf_index() {
         let err = FusionPlan::from_ops(
@@ -1252,10 +1074,8 @@ mod tests {
 
     #[test]
     fn from_ops_rejects_output_shape_overflow() {
-        // レビュー指摘 #163 の反例: 要素数積が usize::MAX を超える
-        // `output_shape` を渡しても、他の検査（トポロジカル順・
-        // leaf_count 一致・出力ノード契約）はすべて素通りしてしまう
-        // ため、`from_ops` 単体でオーバーフロー検査を行わない限り
+        // 要素数積が usize::MAX を超える `output_shape` は、他の検査（トポロジカル順・leaf_count 一致・
+        // 出力ノード契約）をすべて素通りするため、`from_ops` 単体でオーバーフロー検査を行わないと
         // `FusionPlan` が不正な型不変条件を持ったまま構築できてしまう。
         let err = FusionPlan::from_ops(
             vec![
@@ -1293,7 +1113,7 @@ mod tests {
         assert_eq!(plan.use_count(999), 0);
     }
 
-    /// #586: `detect_fusion` がセグメント軸一致で reduction を組み込んだ
+    /// `detect_fusion` がセグメント軸一致で reduction を組み込んだ
     /// 場合、`from_segment` が `dim`→`axis` の命名写像を保ったまま
     /// `FusedOpKind::Sum`／`Rsqrt` へ変換することを固定する（RMSNorm 様
     /// 連鎖: `Mul(x,x) → Sum{None} → Rsqrt → Mul`）。
@@ -1339,7 +1159,7 @@ mod tests {
         assert_eq!(plan.use_count(2), 1);
     }
 
-    /// #586: `from_ops` は `ops` 内で最初に現れた reduction の `axis` を
+    /// `from_ops` は `ops` 内で最初に現れた reduction の `axis` を
     /// セグメント軸として確定し、以降一致する `Sum`／`Max` を受理する。
     #[test]
     fn from_ops_accepts_matching_reduction_axis() {
@@ -1366,7 +1186,7 @@ mod tests {
         assert_eq!(plan.use_count(1), 1);
     }
 
-    /// 受け入れ基準（#586）の `from_ops` 側固定: `axis` が一致しない
+    /// 受け入れ基準の `from_ops` 側固定: `axis` が一致しない
     /// `Sum`／`Max` を混在させると [`FusionPlanError::
     /// MismatchedReductionAxis`] で拒否される。
     #[test]
@@ -1400,7 +1220,7 @@ mod tests {
         );
     }
 
-    /// #586: `Rsqrt` 単独でも `from_ops` の「非 `Input` ノードを最低 1 個
+    /// `Rsqrt` 単独でも `from_ops` の「非 `Input` ノードを最低 1 個
     /// 含む」判定（`NoElementwiseNode` の拡張された意味論）を満たす。
     #[test]
     fn from_ops_accepts_rsqrt_only_chain() {
@@ -1417,7 +1237,7 @@ mod tests {
         assert_eq!(plan.use_count(0), 1);
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 3」）: `from_segment`
+    /// 受け入れ基準: `from_segment`
     /// で RMSNorm プランを構築すると `row_fusion()` が
     /// `Some`（axis: None・row_len: 8）になる
     /// （`detect.rs::rmsnorm_pattern_with_explicit_broadcast_is_a_single_segment`
@@ -1470,7 +1290,7 @@ mod tests {
         assert_eq!(row_fusion.row_len(), 8);
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 3」）: `from_segment`
+    /// 受け入れ基準: `from_segment`
     /// で softmax プラン（7 ops + 葉 1）を構築すると `row_fusion()` が
     /// `Some`（axis: Some(1)・row_len: 8）になる
     /// （`detect.rs::softmax_pattern_with_seven_nodes_is_a_single_segment`
@@ -1534,7 +1354,7 @@ mod tests {
         assert_eq!(row_fusion.row_len(), 8);
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 3」）: `from_ops`
+    /// 受け入れ基準: `from_ops`
     /// でも RMSNorm パターンを構築でき、`row_fusion()` が
     /// `from_segment` と同じ結果になる（autodiff 経路の対称性）。
     #[test]
@@ -1564,7 +1384,7 @@ mod tests {
         assert_eq!(row_fusion.row_len(), 8);
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 3」）: `from_ops`
+    /// 受け入れ基準: `from_ops`
     /// でも softmax パターンを構築できる（autodiff 経路の対称性）。
     #[test]
     fn from_ops_builds_softmax_plan_with_row_fusion_metadata() {
@@ -1601,7 +1421,7 @@ mod tests {
         assert_eq!(row_fusion.row_len(), 8);
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 2」）: `row_len` は
+    /// 受け入れ基準: `row_len` は
     /// `axis: None`（全縮約）の場合 `output_shape` の要素数積そのものを
     /// そのまま返す（1 パス／2 パス判定用の閾値は `RowFusionMeta` から
     /// 削除済みのため、本テストは `row_len` の値そのものの検証に留める。
@@ -1626,7 +1446,7 @@ mod tests {
         assert_eq!(row_fusion.row_len(), 8193);
     }
 
-    /// 受け入れ基準（#586 との後方互換。#588 実装計画 §3.5）: `Broadcast`
+    /// 受け入れ基準: `Broadcast`
     /// を含まない reduction-only プランは `row_fusion() == None` のまま。
     #[test]
     fn row_fusion_is_none_for_reduction_only_plan() {
@@ -1647,7 +1467,7 @@ mod tests {
         assert!(plan.row_fusion().is_none());
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 4」）: `Broadcast`
+    /// 受け入れ基準: `Broadcast`
     /// の軸がセグメント軸と一致しない場合、`from_ops` は
     /// [`FusionPlanError::MismatchedBroadcastAxis`] で fail-closed に
     /// 拒否する（`from_ops_rejects_mismatched_reduction_axis` と対称）。
@@ -1680,7 +1500,7 @@ mod tests {
         );
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 4」）: `Broadcast`
+    /// 受け入れ基準: `Broadcast`
     /// のセグメント軸が `output_shape` の rank 範囲外の場合、
     /// [`FusionPlanError::RowAxisOutOfRange`] で拒否される。
     #[test]
@@ -1701,11 +1521,9 @@ mod tests {
         assert_eq!(err, FusionPlanError::RowAxisOutOfRange { axis: 5, rank: 1 });
     }
 
-    /// 受け入れ基準（#588・実装計画 §6「受け入れ基準 4」）: `Broadcast`
-    /// を含むにもかかわらず末尾（出力）ノードが reduction（`Sum`／`Max`）
-    /// の場合、[`FusionPlanError::ReducedOutputWithBroadcast`] で
-    /// fail-closed に拒否される（broadcast 後に再縮約して終端するプラン
-    /// は #588 のスコープ外。実装計画 §9）。
+    /// 受け入れ基準: `Broadcast` を含むにもかかわらず末尾（出力）ノードが reduction（`Sum`／`Max`）の場合、
+    /// [`FusionPlanError::ReducedOutputWithBroadcast`] で fail-closed に拒否される
+    /// （broadcast 後に再縮約して終端するプランは表現不能）。
     #[test]
     fn from_ops_rejects_reduced_output_with_broadcast() {
         let err = FusionPlan::from_ops(
@@ -1728,16 +1546,11 @@ mod tests {
         assert_eq!(err, FusionPlanError::ReducedOutputWithBroadcast { at: 2 });
     }
 
-    /// レビュー指摘（PR #687 Bugbot #1「Incomplete reduced-output
-    /// guard」）の反例そのもの: `Broadcast` で行 shape へ復元した後に
-    /// 再度 `Sum` で縮約し、その縮約済みテンソルに対して elementwise
-    /// （`Relu`）で終端するプラン（`ops` 末尾は `Sum` ではなく
-    /// `Relu`）。「末尾ノードのみが reduction か」を見る旧実装では
-    /// この形を素通りさせてしまうが、「最後の `Broadcast` より後方に
-    /// reduction が存在するか」を見る現実装では
-    /// [`FusionPlanError::ReducedOutputWithBroadcast`] で fail-closed に
-    /// 拒否される（`at` は再縮約ノード自身のインデックスであり、
-    /// 末尾ノードのインデックスではない）。
+    /// `Broadcast` で行 shape へ復元した後に再度 `Sum` で縮約し、その縮約済みテンソルに対して
+    /// elementwise（`Relu`）で終端するプラン（`ops` 末尾は `Sum` ではなく `Relu`）は、
+    /// 「最後の `Broadcast` より後方に reduction が存在するか」の検査で
+    /// [`FusionPlanError::ReducedOutputWithBroadcast`] として fail-closed に拒否される
+    /// （`at` は再縮約ノード自身のインデックスで、末尾ノードのものではない）。
     #[test]
     fn from_ops_rejects_reduction_after_broadcast_even_when_last_op_is_elementwise() {
         let err = FusionPlan::from_ops(
@@ -1761,16 +1574,10 @@ mod tests {
         assert_eq!(err, FusionPlanError::ReducedOutputWithBroadcast { at: 2 });
     }
 
-    /// レビュー指摘（PR #687 Bugbot #2「Unchecked row_len product」）の
-    /// 反例: `from_segment` 経路で `axis: None`（全縮約）の `row_len`
-    /// （`output_shape` の要素数積）がオーバーフローする場合、
-    /// `compute_row_fusion` が `checked_numel` 相当の検査で
-    /// [`FusionPlanError::OutputShapeOverflow`] を返す（旧実装は
-    /// `from_ops` のみ構築時に `checked_numel` を呼んでおり、
-    /// `from_segment` は `FusionGraph` ノードの `meta.shape`
-    /// （`graph.rs::push` は shape 同士の整合のみ検証し要素数積の
-    /// オーバーフローは検証しない）をそのまま経由するため素朴な乗算が
-    /// debug で panic・release で wrap しうる隙間があった）。
+    /// `from_segment` 経路で `axis: None`（全縮約）の `row_len`（`output_shape` の要素数積）が
+    /// オーバーフローする場合、`compute_row_fusion` が `checked_numel` 相当の検査で
+    /// [`FusionPlanError::OutputShapeOverflow`] を返す（`graph.rs::push` は shape 同士の整合しか検証せず
+    /// 要素数積のオーバーフローは検証しないため、`from_segment` ではここが唯一の検査点になる）。
     #[test]
     fn from_segment_rejects_row_len_overflow_on_none_axis() {
         let mut g = FusionGraph::new();
@@ -1815,7 +1622,7 @@ mod tests {
         );
     }
 
-    /// #588: `use_count` 集計に `Sub`／`Div`／`Broadcast` が正しく寄与する
+    /// `use_count` 集計に `Sub`／`Div`／`Broadcast` が正しく寄与する
     /// （softmax パターンで `exp`〈プラン内 index 4〉が `Sum` と `Div`
     /// の両方から参照されることを固定する）。
     #[test]
