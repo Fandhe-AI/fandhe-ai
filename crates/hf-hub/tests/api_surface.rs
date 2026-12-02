@@ -568,7 +568,7 @@ fn probe_item_after_test_module_is_detected() {
     let base = "pub struct A;\n#[cfg(test)]\nmod tests {\n fn t() { if true {} }\n}\n";
     let expected = sorted(&["pub struct A"]);
     assert_eq!(public_signatures_of(base), expected);
-    // mod tests の後ろに足された制限なし pub は公開面として数える（旧実装は見逃した）。
+    // mod tests の後ろに足された制限なし pub も公開面として数える。
     let late = format!("{base}pub fn late() {{}}\n");
     assert_ne!(public_signatures_of(&late), expected);
     assert!(public_signatures_of(&late).contains(&"pub fn late()".to_owned()));
