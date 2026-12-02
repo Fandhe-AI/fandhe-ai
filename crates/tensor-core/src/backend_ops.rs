@@ -5067,31 +5067,28 @@ pub trait BackendOps {
         ))
     }
 
-    /// 常駐学習チェーンの Embedding forward（イシュー #4388。`autodiff::DeviceParamStore` のノード列
-    /// 内部入口 `train_step_device_chain_nodes_with_loss` が先頭の Embedding ノードで呼ぶ）。
+    /// 常駐学習チェーンの Embedding forward（`autodiff::DeviceParamStore` のノード列内部入口
+    /// `train_step_device_chain_nodes_with_loss` が先頭の Embedding ノードで呼ぶ）。
     ///
     /// # 契約
-    /// - `ids` は rank 1 の `[m]`。要素は f32 に符号化した行番号（`upload_embedding_ids` が検証済みの
-    ///   値だけを置く）。`weight` は行優先 `[V, D]`。戻り値は `[m, D]`・行優先の新規バッファで、
-    ///   `out[i, :] = weight[ids[i], :]`（行の純粋なコピー。`Var::embedding` の gather と bit 一致）。
-    /// - **境界検査（REQ-8）**: 実装は各 id が有限・整数・`0 <= id < V` であることを書き込み前に確かめ、
-    ///   違反は `InvalidArgument`（範囲外アクセスをしない。カーネルへ移すときも手動の境界チェックを
-    ///   省略しない）。`Err` のとき出力は作らない。
+    /// - `ids` は rank 1 の `[m]`（f32 に符号化した行番号。`upload_embedding_ids` が検証済みの値だけを置く）。
+    ///   `weight` は行優先 `[V, D]`。戻り値は `[m, D]`・行優先の新規バッファで `out[i, :] = weight[ids[i], :]`
+    ///   （行の純粋なコピー。`Var::embedding` の gather と bit 一致）。
+    /// - **境界検査（REQ-8）**: 実装は各 id が有限・整数・`0 <= id < V` であることを書き込み前に確かめ、違反は
+    ///   `InvalidArgument`（範囲外アクセスをしない。カーネルへ移すときも手動の境界チェックを省略しない）。
+    ///   `Err` のとき出力は作らない。
+    /// - 既定実装は [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU・CUDA・Metal が実装し、
+    ///   ROCm は未実装（`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は失敗の共有セル。
     ///
-    /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU（#4388）・CUDA（#4506）・
-    /// Metal（#4517）が実装する（ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §14・§17）。`token` は
-    /// 失敗の共有セル。
-    ///
-    /// # CUDA の契約差（#4506。所有者承認済み。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）
-    /// - 不正な ids（非有限・非整数・負・`>= V`）を書き込み前に `InvalidArgument` で止めず、カーネル内の復号で
+    /// # CUDA の契約差（所有者承認済み。`docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §19）
+    /// - 不正な ids（非有限・非整数・負・`>= V`）は書き込み前に `InvalidArgument` で止めず、カーネル内の復号で
     ///   **該当行の全要素を NaN にして**値で表す（backward は範囲全体を NaN にする。CE の前例と同じ）。
     /// - 書く要素が 0 の形状（`m > 0 && D == 0`）では ids を検査しない。`V == 0 && m > 0` は形状だけで
     ///   `InvalidArgument`。`m * D == 0` の確保版は空の `[m, D]` を返し、`_into` 版は書き込み前に `Unsupported`。
     ///
-    /// # Metal の契約差（#4517。所有者承認済み。`docs/backend-metal-resident-stage23-unsafe-audit.md` §20）
-    /// - フックは `Ok` を返す。不正な ids は書き込み前に止めず、カーネル内の復号で**該当行の全要素を NaN にし**、
-    ///   同期の完了時に `token` へ `InvalidArgument` が遅れて登録される（CE の Metal と同じ。チェーンは poison する）。
+    /// # Metal の契約差（所有者承認済み。`docs/backend-metal-resident-stage23-unsafe-audit.md` §20）
+    /// - フックは `Ok` を返す。不正な ids はカーネル内の復号で**該当行の全要素を NaN にし**、同期の完了時に
+    ///   `token` へ `InvalidArgument` が遅れて登録される（CE の Metal と同じ。チェーンは poison する）。
     ///   backward は不正 id が 1 つでもあれば `grad` の範囲全体を NaN にして同様に通知する。
     /// - `_into` 版は Metal では実装しない（`Unsupported`。チェーンは確保版へ落ちる）。空形状の契約は CUDA と同じ。
     /// - 通常の経路（`upload_embedding_ids`）では、不正 id は H2D の前に CPU と同じ `InvalidArgument` で止まる。
@@ -5199,27 +5196,23 @@ pub trait BackendOps {
         ))
     }
 
-    /// 平均二乗誤差の forward をデバイス入出力で行う（イシュー #3219・設計
-    /// `docs/train-step-resident-parts-design.md` §3）。意味論は
-    /// [`Self::mse_loss`] と同じで、`pred`・`target` はデバイス常駐の
-    /// `DeviceBuffer`、戻り値は shape `[]`（numel 1）のデバイス常駐スカラー。
-    /// `numel == 0` は 0.0。学習 1 step 1 同期のチェーンで loss を最後に 1 回だけ
-    /// 読むための部品。
+    /// 平均二乗誤差の forward をデバイス入出力で行う（設計 `docs/train-step-resident-parts-design.md` §3）。
+    /// 意味論は [`Self::mse_loss`] と同じで、`pred`・`target` はデバイス常駐の `DeviceBuffer`、戻り値は
+    /// shape `[]`（numel 1）のデバイス常駐スカラー。`numel == 0` は 0.0。学習 1 step 1 同期のチェーンで
+    /// loss を最後に 1 回だけ読むための部品。
     ///
     /// # 入力契約
     /// `pred.shape() == target.shape()`（不一致は `ShapeMismatch`）、device 不一致は
     /// `DeviceMismatch`、未知の `MseReduction` は `Unsupported`。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`] を返す fail-safe（ホストへの黙示フォール
-    /// バックは禁止）。Metal が #3219、CUDA が #3222 で実装し、CPU は #3253 で
-    /// 実装済み（`backend-cpu::ops`）。ROCm は既定を継承する。
+    /// [`BackendError::Unsupported`] を返す fail-safe（ホストへの黙示フォールバックは禁止）。
+    /// Metal・CUDA・CPU（`backend-cpu::ops`）は実装済み、ROCm は既定を継承する。
     ///
     /// # 同期契約
-    /// 本メソッド（非 tracked）は復帰時点で GPU 実行の完了・成否を返す。encode のみの
-    /// 入口は [`Self::mse_loss_device_tracked`] だけ（設計 §5）。
-    /// CUDA（#3222）は例外で、ストリーム順序契約に従い非 tracked・tracked とも同期せず
-    /// 起動だけを積む（起動エラーは次の同期点で poison／世代検査から観測される）。
+    /// 非 tracked は復帰時点で GPU 実行の完了・成否を返す。encode のみの入口は
+    /// [`Self::mse_loss_device_tracked`] だけ（設計 §5）。CUDA は例外で、ストリーム順序契約に従い
+    /// 非 tracked・tracked とも同期せず起動だけを積む（起動エラーは次の同期点で poison／世代検査から観測される）。
     fn mse_loss_device(
         &self,
         _pred: &DeviceBuffer<f32>,
@@ -5280,56 +5273,30 @@ pub trait BackendOps {
         self.mse_loss_backward_device(pred, target, scale)
     }
 
-    /// CrossEntropy（mean）forward をデバイス入出力で行う（イシュー #4363。常駐チェーンへ CE を
-    /// 結線するための内部 trait の非破壊拡張で、公開 API ではない。決定記録
-    /// `docs/compat-gpu-fit-entry-decision.md` §9・設計 `docs/train-step-resident-parts-design.md` §3）。
-    /// 入口は `_tracked` だけ（設計 §3。トークンなしの encode-only 入口は作らない）。
+    /// CrossEntropy（mean）forward をデバイス入出力で行う、常駐チェーンへ CE を結線するための内部 trait の
+    /// 非破壊拡張（公開 API ではない。設計 `docs/train-step-resident-parts-design.md` §3）。入口は `_tracked` だけ。
     ///
     /// # 意味論
-    /// - `logits` は shape `[m, C]`（行優先・class 軸 = 1）、`targets` は shape `[m]` で、
-    ///   クラス添字を `f32` に符号化した値（2^24 以下の整数は `f32` で厳密）。
-    /// - `loss = (Σ_s (lse_s − logits[s, t_s])) / m`。`lse` は行最大値シフトで安定化し、和は `f32` の逐次加算
-    ///   （Tape 参照 `eval::cross_entropy_loss` と同じ演算順。bit 一致の比較先）。出力は shape `[]`。
-    /// - mean 固定（reduction 引数は持たない）。
+    /// - `logits` は `[m, C]`（class 軸 = 1）、`targets` は `[m]`（クラス添字を `f32` で符号化。2^24 以下は厳密）。
+    ///   mean 固定。`loss = (Σ_s (lse_s − logits[s, t_s])) / m`（shape `[]`）。`lse` は行最大値シフト、和は
+    ///   `f32` の逐次加算（Tape 参照 `eval::cross_entropy_loss` と同じ演算順。bit 一致の比較先）。
+    /// - 境界検査（REQ-8・OWASP A03）: 実装は添字を復号する前に `targets` が有限・整数・`0 <= t < C` であることを
+    ///   検査する。CPU は書き込み前に `InvalidArgument`。GPU 実装はカーネル内の手動境界チェックを省略しない。
+    /// - 空形状（`m == 0` または `C == 0`）は全入口で対象外。書き込み前に [`BackendError::Unsupported`] を返す。
     ///
-    /// # 境界検査（REQ-8・OWASP A03）
-    /// 実装は添字を復号する前に、`targets` が有限・整数・`0 <= t < C` であることを検査する。CPU は書き込み
-    /// 前に `InvalidArgument` を返す。GPU 実装はカーネル内の手動境界チェックを省略しない（REQ-8）。
+    /// # 失敗の通知（所有者承認済みの契約: <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>）
+    /// - **Metal**: `_tracked` は encode のみで `Ok`。不正ラベルは同期完了時にステータスから当該 `token` だけへ
+    ///   登録する（出力は NaN。`docs/backend-metal-command-batching-design.md` §7.8）。
+    /// - **CUDA**: `token` を使わない（ストリーム順序契約。設計 §5）。通常経路はホスト検証とチェーンの事前検証
+    ///   が GPU 実行前に止める。カーネル内の境界チェックは多層防御で、違反時は範囲外アクセスせず forward は
+    ///   loss を、backward は該当行を NaN にする。**内部フックを直接呼んだ場合の不正ラベルは型付きエラーで通知されない**。
     ///
-    /// # 失敗の通知（契約。緩めた条項は所有者承認 2026-11-24）
-    /// 旧契約「GPU 実装は失敗をトークンへ登録する」を、バックエンドごとに次へ改める。
-    /// - **Metal**: `_tracked` 自体は encode のみで `Ok` を返し、カーネルが検出した不正ラベルは
-    ///   同期完了時にステータスを読んで当該 `token` だけへ登録する（出力は NaN。#4365・
-    ///   `docs/backend-metal-command-batching-design.md` §7.8）。
-    /// - **CUDA**: `token` を使わない（`docs/train-step-resident-parts-design.md` §5 のストリーム順序契約）。
-    ///   通常経路の不正ラベルは、ホスト検証（`upload_class_targets`）とチェーンの事前検証
-    ///   （C = 最終層の幅）が GPU 実行の前に止める。カーネル内の手動境界チェックは多層防御として
-    ///   省略せず、違反時は範囲外アクセスをせず、forward は loss を、backward は該当行の全要素を NaN にする。
-    ///   このため**内部フックを直接呼んだ場合の不正ラベルは型付きエラーで通知されない**。
-    /// - CPU は上記のとおり書き込み前に `InvalidArgument`。
-    ///
-    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4364#issuecomment-7125569017>。
-    ///
-    /// # backward の `scale`（契約。緩めた条項は所有者承認 2026-11-24）
-    /// backward の `scale` は有限であること。**backward を実装するバックエンド**は、非有限（NaN・±inf）に
-    /// 対して出力への書き込み・encode の前に [`BackendError::InvalidArgument`] を返す（旧契約は非有限も
-    /// 受け付けていた）。実装しないバックエンド（既定実装を継承する ROCm など）は `scale` を見ずに既定の
-    /// [`BackendError::Unsupported`] を返す（`_into` 版だけ未実装のバックエンドの `_into` 入口も同じ。
-    /// 呼び出し元は確保版へ移り、そこで検証される）。検証順序は
-    /// 既存の検査（デバイス・形状・空形状の `Unsupported`・出力形状。ホストで target 値を検査する CPU は
-    /// それも含む）のあとで、書き込み・encode の前。CUDA・Metal は target 値をカーネル内で検査するため、
-    /// 不正ラベルと非有限 `scale` が同居する呼び出しでは `scale` の拒否が先になり、カーネルは起動しない
-    /// （Metal の `token` も立たない）。チェーンが渡す `scale` は常に `1/m`（m >= 1）で有限のため通常経路は不変。
-    /// 承認: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>。
-    ///
-    /// # 空形状
-    /// 空形状（`m == 0` または `C == 0`）は確保版・`_into` 版（forward・backward とも）のどの入口でも
-    /// 対象外で、実装は書き込み前に [`BackendError::Unsupported`] を返す（MSE 部品の `_into` 版が空形状を
-    /// 確保版へ委ねるのとは違い、CE 部品は委ねる先がない。Tape 参照が空バッチに返す平均 loss `0.0` の
-    /// 再現は行わない）。チェーン入口も空バッチを `Unsupported` で拒否する。
-    ///
-    /// # デフォルト実装
-    /// 既定は [`BackendError::Unsupported`]（ホストへ黙示フォールバックしない。A08）。
+    /// # backward の `scale`（所有者承認済みの契約: <https://github.com/Fandhe-AI/fandhe-ai/issues/4365#issuecomment-7125569393>）
+    /// 有限であること。backward を実装するバックエンドは、非有限に対し書き込み・encode の前に
+    /// [`BackendError::InvalidArgument`] を返す（検証は既存の形状検査・空形状の `Unsupported` のあと。CUDA・Metal は
+    /// target をカーネル内で検査するため、不正ラベルと同居すると `scale` の拒否が先でカーネルは起動せず Metal の
+    /// `token` も立たない）。実装しないバックエンド（ROCm 等）と既定実装は [`BackendError::Unsupported`]
+    /// （ホストへ黙示フォールバックしない。A08）。チェーンが渡す `scale` は常に有限の `1/m`。
     fn cross_entropy_loss_device_tracked(
         &self,
         _logits: &DeviceBuffer<f32>,
@@ -5399,8 +5366,8 @@ pub trait BackendOps {
         ))
     }
 
-    /// 行ごとの argmax（`logits` は `[m, C]`。出力は `[m]`）をデバイス入出力で行う（イシュー #4376・
-    /// PR #4470 レビュー指摘）。常駐チェーンの検証が分類 metrics の予測クラスを、`[m, C]` の logits 全体を
+    /// 行ごとの argmax（`logits` は `[m, C]`。出力は `[m]`）をデバイス入出力で行う。
+    /// 常駐チェーンの検証が分類 metrics の予測クラスを、`[m, C]` の logits 全体を
     /// ホストへ転送せずに取り出すための部品で、出力の各要素は **クラス添字を `f32` で表した値**
     /// （`0..C`。`C <= `[`ARGMAX_ROWS_MAX_CLASSES`]`（2^24）のときだけ `f32` が整数を損失なく表すため、
     /// 超えるときは書き込み・encode の前に [`BackendError::InvalidArgument`]）。ホストは
@@ -5429,33 +5396,23 @@ pub trait BackendOps {
         ))
     }
 
-    /// dW の GEMM（`out[out_offset..+m*n] = A @ B`、`bias` が `Some` のときは
-    /// `B` の行方向和を `out[bias_offset..+n]` へ）を、デバイス常駐の view を
-    /// 入力・`DeviceBuffer` を出力として行う（イシュー #3220・設計
-    /// `docs/train-step-resident-parts-design.md` §3 行 4）。学習 1 step 1 同期の
-    /// チェーン（#3251）が backward の dW を同期なしで積むための部品で、
-    /// ホスト版 [`Self::gemm_fp32_strict_into_with_bias_reduce_tracked`] の
-    /// 入力側を device view に置き換えたもの。bit 一致の比較先もそのホスト版。
+    /// dW の GEMM（`out[out_offset..+m*n] = A @ B`、`bias` が `Some` のときは `B` の行方向和を
+    /// `out[bias_offset..+n]` へ）を、デバイス常駐の view 入力・`DeviceBuffer` 出力で行う
+    /// （設計 `docs/train-step-resident-parts-design.md` §3 行 4）。学習 1 step 1 同期のチェーンが
+    /// backward の dW を同期なしで積む部品で、ホスト版
+    /// [`Self::gemm_fp32_strict_into_with_bias_reduce_tracked`] の入力側を device view に置き換えたもの
+    /// （bit 一致の比較先もそのホスト版）。
     ///
-    /// # 意味論
-    /// - 戻り値 `bias_filled` と、`Err` のとき weight・bias のどちらも書かれない
-    ///   契約はホスト版と同じ。
-    /// - `a`・`b` の `view.shape()` は**格納形**（rank 2 必須）で、`Transposed` は
-    ///   格納行列の転置を論理オペランドとして読む。
-    /// - `out` は `&mut` なので、`&DeviceBuffer` を借用する `a`・`b` と同一バッファ
-    ///   にはなり得ない（借用規則。追加のエイリアス検査は不要）。
-    ///
-    /// # 既定実装
-    /// [`BackendError::Unsupported`] を返す fail-safe（ホストへの黙示フォール
-    /// バックは禁止）。Metal が #3220、CUDA が #3223 で実装し、CPU は #3253 で
-    /// 実装済み（`backend-cpu::ops`）。ROCm は既定を継承する。
-    ///
-    /// # 同期契約
-    /// 本メソッド（非 tracked）は復帰時点で GPU 実行の完了・成否を返す。encode のみの
-    /// 入口は [`Self::gemm_fp32_strict_into_device_tracked`] だけ（設計 §5）。
-    /// CUDA は例外で、ストリーム順序契約に従い非 tracked・tracked とも同期せず起動
-    /// だけを積む（`_tracked` は `token` を使わない明示 override。起動エラーは次の
-    /// 同期点で poison／世代検査から観測される。#3223）。
+    /// - 意味論: 戻り値 `bias_filled` と、`Err` のとき weight・bias とも書かれない契約はホスト版と同じ。
+    ///   `a`・`b` の `view.shape()` は**格納形**（rank 2 必須）で、`Transposed` は格納行列の転置を
+    ///   論理オペランドとして読む。`out` は `&mut` なので `a`・`b` と同一バッファにはなり得ない
+    ///   （借用規則。エイリアス検査は不要）。
+    /// - 既定実装: [`BackendError::Unsupported`] を返す fail-safe（ホストへの黙示フォールバックは禁止）。
+    ///   Metal・CUDA・CPU は実装済み、ROCm は既定を継承する。
+    /// - 同期: 非 tracked は復帰時点で GPU 実行の完了・成否を返す。encode のみの入口は
+    ///   [`Self::gemm_fp32_strict_into_device_tracked`] だけ（設計 §5）。CUDA は例外で、ストリーム順序契約に
+    ///   従い非 tracked・tracked とも同期せず起動だけを積む（`_tracked` は `token` を使わない。起動エラーは
+    ///   次の同期点で poison／世代検査から観測される）。
     // 引数は a/b それぞれ view+layout・out+offset・bias の 7 個で削れない
     // （既存の `gemm_fp32_strict_into_with_bias_reduce_tracked` と同じ判断）。
     #[allow(clippy::too_many_arguments)]
@@ -5627,29 +5584,23 @@ pub trait BackendOps {
         self.paged_attention_forward(q, k_pool, v_pool, block_tables, seq_lens, args)
     }
 
-    /// 推論 forward チェーン（`Linear`〈＋`ReLU`〉の連なり）全体を、
-    /// バックエンド固有の「一括再生機構」（CUDA では CUDA Graph の
-    /// stream capture → graph launch。イシュー #2115）で 1 回の起動へ
-    /// まとめて計算し、ホスト `Tensor` として返す opt-in 拡張。
-    /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore::
-    /// predict_device_chain` が、層ごとの [`Self::linear_forward_device_tracked`]
-    /// ループの**前**に 1 回だけ呼ぶ。
+    /// 推論 forward チェーン（`Linear`〈＋`ReLU`〉の連なり）全体を、バックエンド固有の一括再生機構
+    /// （CUDA では CUDA Graph の stream capture → graph launch）で 1 回の起動にまとめて計算し、
+    /// ホスト `Tensor` として返す opt-in 拡張。`DeviceParamStore::predict_device_chain` が、層ごとの
+    /// [`Self::linear_forward_device_tracked`] ループの**前**に 1 回だけ呼ぶ。
     ///
     /// # 戻り値の契約（`captured_segment_key` とは意図的に異なる）
     ///
-    /// - `Ok(Some(t))`: 一括再生機構で計算済み。`t` は最終出力
-    ///   （`layers` の最終層の `[m, n_last]`）。呼び出し元は層ループも
+    /// - `Ok(Some(t))`: 一括再生で計算済み。`t` は最終層の出力 `[m, n_last]`。呼び出し元は層ループも
     ///   `upload`／`download` も行わない。
-    /// - `Ok(None)`: このバックエンド・この設定・この入力では本機構を
-    ///   使わない（既定 OFF・未対応の形状・非対応ストリーム等）。
-    ///   呼び出し元は既存の非 capture チェーンを実行する。
+    /// - `Ok(None)`: このバックエンド・設定・入力では使わない（既定 OFF・未対応の形状・非対応ストリーム
+    ///   等）。呼び出し元は既存の非 capture チェーンを実行する。
     /// - `Err(e)`: 実際の driver・起動失敗のみ。呼び出し元はそのまま伝播する。
     ///
-    /// **「不適用」を `Err(Unsupported)` で表現しない**。チェーン側の
-    /// `Unsupported` は呼び出し元（`Sequential::predict_resident`）が
-    /// tape 経路へ全体フォールバックする契約（設計文書決定 7）であり、
-    /// 不適用を `Unsupported` にすると非 capture チェーンを飛び越えて
-    /// 遅い経路へ落ちてしまうため、`Option` で区別する。
+    /// **「不適用」を `Err(Unsupported)` で表現しない**。チェーン側の `Unsupported` は呼び出し元
+    /// （`Sequential::predict_resident`）が tape 経路へ全体フォールバックする契約（設計文書決定 7）で、
+    /// 不適用を `Unsupported` にすると非 capture チェーンを飛び越えて遅い経路へ落ちるため、`Option` で
+    /// 区別する。
     ///
     /// # デフォルト実装
     /// 常に `Ok(None)`（非破壊拡張。CPU・Metal は既定のまま）。
@@ -5666,20 +5617,19 @@ pub trait BackendOps {
     }
 
     /// 学習 1 step 全体（forward・MSE・backward・SGD）を、バックエンド固有の一括再生機構
-    /// （CUDA では CUDA Graph の stream capture → graph launch。イシュー #3260）で実行する
-    /// opt-in 拡張。`DeviceParamStore::train_step_device_chain` が、部品ごとの encode ループの
-    /// **前**に 1 回だけ呼ぶ。決定記録は `docs/backend-cuda-graph-step-capture-design.md` §8。
+    /// （CUDA では CUDA Graph の stream capture → graph launch）で実行する opt-in 拡張。
+    /// `DeviceParamStore::train_step_device_chain` が部品ごとの encode ループの**前**に 1 回だけ呼ぶ
+    /// （決定記録は `docs/backend-cuda-graph-step-capture-design.md` §8）。
     ///
     /// # 戻り値の契約（`linear_chain_forward_captured` と同型）
     /// - `Ok(Some(run))`: 1 step 分（SGD の更新を含む）を実行済み。呼び出し元は部品の encode も
     ///   SGD も行わない。`plan` の `loss` には今回の loss が書かれている。
-    /// - `Ok(None)`: このバックエンド・この設定・この状態では使わない（既定 OFF・未対応・
-    ///   キー不一致の再 capture 抑止中・capture の準備段階の失敗等）。**`plan` のバッファは
-    ///   1 つも書き換えていない**ので、呼び出し元は既存の encode ループを実行する。
-    /// - `Err(DeviceContextCaptureInProgress)`: 別スレッドの capture と衝突した（launch 前。
-    ///   何も書いていない）。呼び出し元は待って再試行できる。
-    /// - その他の `Err`: 実際の driver・起動失敗。書き込み後の可能性があるため呼び出し元は
-    ///   store を poison する。
+    /// - `Ok(None)`: このバックエンド・設定・状態では使わない（既定 OFF・未対応・キー不一致の
+    ///   再 capture 抑止中・capture 準備段階の失敗等）。**`plan` のバッファは 1 つも書き換えていない**
+    ///   ので、呼び出し元は既存の encode ループを実行する。
+    /// - `Err(DeviceContextCaptureInProgress)`: 別スレッドの capture と衝突（launch 前で何も書いていない）。
+    ///   呼び出し元は待って再試行できる。
+    /// - その他の `Err`: 実際の driver・起動失敗。書き込み後の可能性があるため呼び出し元は store を poison する。
     ///
     /// **不適用を `Err(Unsupported)` で表現しない**。チェーン側の `Unsupported` は書き込み前なら
     /// Tape 経路への全体フォールバックを意味するため、不適用は `Option` で区別する。
@@ -5694,7 +5644,7 @@ pub trait BackendOps {
     }
 
     /// 別スレッドが同じデバイスで行っている Graph capture の終了を、上限
-    /// `timeout` 付きで待つ（イシュー #3205。推論チェーンの capture 競合是正）。
+    /// `timeout` 付きで待つ（推論チェーンの capture 競合を避けるため）。
     ///
     /// 呼び出し元は `DeviceParamStore::predict_device_chain` のみで、
     /// `DeviceContextCaptureInProgress` を受けたときに 1 回だけ呼んで
@@ -5743,46 +5693,26 @@ pub trait BackendOps {
         ))
     }
 
-    /// `a op b`（`op` は [`BinaryElementwiseOp`]）を `a`／`b`／戻り値
-    /// いずれも [`DeviceBuffer`] 常駐のまま計算する（イシュー #1584）。
-    /// `linear_forward_device` と同じ動機（`docs/inference-forward-
-    /// fixed-cost-design.md` §2.3 の「ホスト `Tensor` を返す `BackendOps`
-    /// API は戻り値の D2H が構造的な同期点」）で、H2D／D2H・同期を伴わず
-    /// ストリーム／コマンドバッファへ積むだけの経路を提供し、呼び出し元
-    /// が複数の elementwise 演算を連鎖させたうえで最後に 1 回だけ
-    /// `download` できるようにする。
+    /// `a op b`（`op` は [`BinaryElementwiseOp`]）を `a`／`b`／戻り値いずれも [`DeviceBuffer`] 常駐の
+    /// まま計算する。H2D／D2H・同期なしにストリーム／コマンドバッファへ積み、連鎖させて最後に 1 回
+    /// だけ `download` できる（動機は `docs/inference-forward-fixed-cost-design.md` §2.3）。
     ///
-    /// `a`・`b` は shape 完全一致限定（ブロードキャスト非対応。不一致は
-    /// `BackendError::ShapeMismatch` で fail-closed）。数値は対応する
-    /// ホスト版（`BackendOps::add`／`mul`）と同一カーネルにより bit 同一
-    /// となる契約。
+    /// - 前提: `a`・`b` は shape 完全一致（ブロードキャスト非対応。不一致は `BackendError::ShapeMismatch` で fail-closed）。
+    /// - 数値: ホスト版（`BackendOps::add`／`mul`）と同一カーネルで bit 同一。
     ///
-    /// # 同期契約はバックエンドごとに異なる（イシュー #1675 codex-review
-    /// 指摘）
-    ///
-    /// 上記「ストリーム／コマンドバッファへ積むだけで待たない」は
-    /// `backend-cuda`（ストリーム順序実行。`docs/backend-cuda-async-
-    /// execution-design.md`）の同期契約であり、**全バックエンド共通の
-    /// トレイト契約ではない**。`backend-metal` の実装（`elementwise::
-    /// MetalElementwise::dispatch_binary_resident`）は `MetalContext::
-    /// dispatch_sync` 経由のため、呼び出しごとに 1 回 `waitUntilCompleted`
-    /// する（`docs/backend-metal-command-batching-design.md`。呼び出し元
-    /// が複数演算を連鎖させても同期点は 1 回に集約されない）。「同期点を
-    /// 呼び出し元の `download` へ集約する」設計を前提にする呼び出し側は
-    /// バックエンドごとの実装 doc（各 `fn binary_elementwise_device`／
-    /// `unary_elementwise_device` オーバーライド）を確認すること。
+    /// # 同期契約はバックエンドごとに異なる
+    /// 「積むだけで待たない」は `backend-cuda`（ストリーム順序実行。
+    /// `docs/backend-cuda-async-execution-design.md`）の契約で、**全バックエンド共通ではない**。
+    /// `backend-metal`（`elementwise::MetalElementwise::dispatch_binary_resident`）は
+    /// `MetalContext::dispatch_sync` 経由で呼び出しごとに 1 回 `waitUntilCompleted` するため、
+    /// 連鎖させても同期点は 1 回に集約されない。同期点を `download` へ集約する前提の呼び出し側は
+    /// 各実装の doc を確認すること（`docs/backend-metal-command-batching-design.md`）。
     ///
     /// # デフォルト実装
-    ///
-    /// `linear_forward_device` と同じ非破壊拡張パターン（`BackendOps`
-    /// トレイトへのデフォルトメソッド追加。公開 API 非破壊はガードレール
-    /// 条件・`.claude/rules/security.md`）であり、既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とする（デバイス
-    /// 常駐の入出力を扱えないバックエンドが黙示のホストフォールバック
-    /// 〈`a`／`b` を download して `add`／`mul` へ委譲し結果を再 upload
-    /// する等〉を行い、「入出力とも D2H/H2D しない」という受け入れ条件を
-    /// 静かに破ることを防ぐため）。`backend-cpu`・`backend-cuda`・
-    /// `backend-metal` の各実装はこのデフォルトをオーバーライドする。
+    /// `linear_forward_device` と同じ非破壊拡張パターン（公開 API 非破壊はガードレール条件・
+    /// `.claude/rules/security.md`）。既定は [`BackendError::Unsupported`] を返す fail-safe
+    /// （黙示のホストフォールバックが「入出力とも D2H/H2D しない」条件を静かに破るのを防ぐ）。
+    /// `backend-cpu`・`backend-cuda`・`backend-metal` の各実装がオーバーライドする。
     fn binary_elementwise_device(
         &self,
         _op: BinaryElementwiseOp,
@@ -5843,40 +5773,25 @@ pub trait BackendOps {
         ))
     }
 
-    /// REQ-14 の明示解放 API（イシュー #1018 ツリー・#1019 設計・#1020
-    /// CUDA 実装・#1021 Metal 実装）。このバックエンドのデバイスメモリ
-    /// プールがアイドル保持しているバッファを全て解放する。CUDA で
-    /// `has_async_alloc()` が真の環境では、自作プール層の解放に加え
-    /// driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・
-    /// 2 回の対象 stream 同期を内部で行う（`docs/device-memory-pool-
-    /// design.md` §3.6 (2) の 4 フェーズ）。Metal は driver トリムを
-    /// 持たないためフェーズが少ない（同 doc §3.6 (2)「バックエンド別の
-    /// 該当フェーズ」表参照）。
+    /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
+    /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
+    /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
+    /// 内部で行う。Metal は driver トリムを持たないためフェーズが少ない
+    /// （`docs/device-memory-pool-design.md` §3.6 (2) の表）。
     ///
-    /// `crate::pool::PooledMemory::release_all_pooled`（`MemoryOps`
-    /// デコレータ側の解放 API）とは別経路であり、本メソッドはホット
-    /// パス確保（`backend_ops::BackendOps` 経由の GEMM／elementwise／
-    /// softmax カーネル）が使う `SizeClassPool`（`pool_core.rs`）を
-    /// 対象とする。
+    /// `crate::pool::PooledMemory::release_all_pooled`（`MemoryOps` デコレータ側の解放 API）とは
+    /// 別経路で、ホットパス確保（GEMM／elementwise／softmax カーネル）が使う `SizeClassPool`
+    /// （`pool_core.rs`）を対象とする。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は `Ok(())`（プールを持たないバックエンドは解放対象なし。
-    /// fail-open ではなく「対象が存在しないため自明に成功」という
-    /// 意味）。CPU バックエンドは常にこのデフォルトのまま（本イシューの
-    /// 対象外。#1026）。CUDA（`backend-cuda::CudaBackendOps`）／Metal
-    /// は同 doc §3.6 (2) の契約で実カーネルへオーバーライドする
-    /// （`crates/backend-cuda/src/ops.rs`・`crates/backend-metal/src/
-    /// ops.rs`）。
+    /// 既定は `Ok(())`（プールを持たないバックエンドは解放対象なしで自明に成功。fail-open ではない）。
+    /// CPU は常にデフォルトのまま。CUDA（`backend-cuda::CudaBackendOps`）／Metal は同 doc §3.6 (2) の
+    /// 契約でオーバーライドする（`crates/backend-cuda/src/ops.rs`・`crates/backend-metal/src/ops.rs`）。
     ///
     /// # エラー
-    /// `Err` は同 doc §3.6 (2)「バックエンド別の該当フェーズ」表が定める
-    /// フェーズのいずれかの失敗を表す。実際に到達しうる `Err` の種別・
-    /// 個数はバックエンドごとに異なるため（例: Metal はフェーズ (ii) が
-    /// 失敗しない設計のため実質的にフェーズ (i) 失敗の 1 種類のみへ
-    /// 到達しうる。CPU は本メソッドを常にデフォルト実装のまま使うため
-    /// 到達しない）、本 doc comment では数を明記しない（正本は同 doc
-    /// §3.6 (2) の表）。黙殺・panic は禁止する（fail-closed。
-    /// `.claude/rules/coding-rust.md`）。
+    /// `Err` は同 doc §3.6 (2) の表が定めるフェーズのいずれかの失敗を表す。到達しうる種別・個数は
+    /// バックエンドごとに異なるため数は明記しない（正本は同表）。黙殺・panic は禁止する
+    /// （fail-closed。`.claude/rules/coding-rust.md`）。
     fn release_cached_device_memory(&self) -> Result<(), BackendError> {
         Ok(())
     }
@@ -5893,31 +5808,24 @@ pub trait BackendOps {
         None
     }
 
-    /// `C = A @ B` を [`Self::gemm`] と**同一カーネル・同一選択ロジック**
-    /// で計算し（`output` を返す場合は `gemm` と bit 同一）、`C` の論理
-    /// 領域 `m×n` 全要素和（checksum）を `f64` アキュムレータ（Metal は
-    /// Neumaier 補償和で `f64` 相当）・固定順序で決定的に求める（イシュー
-    /// #1339・親イシュー #1338）。
+    /// `C = A @ B` を [`Self::gemm`] と**同一カーネル・同一選択ロジック**で計算し（`output` を
+    /// 返す場合は `gemm` と bit 同一）、`C` の論理領域 `m×n` 全要素和（checksum）を `f64`
+    /// アキュムレータ（Metal は Neumaier 補償和で `f64` 相当）・固定順序で決定的に求める。
     ///
-    /// `readout` が [`ChecksumReadout::ChecksumOnly`] のとき、GPU
-    /// バックエンド（CUDA／Metal）は `C` をホストへ download せず
-    /// checksum（8 バイト）のみ読み戻す契約とする（framework-compare の
-    /// 毎反復計測窓から `host_copy` を排除する目的。`docs/perf/
-    /// device-checksum-readback-ab.md` 参照）。[`ChecksumReadout::
-    /// WithOutput`] のときは続けて `C` も download し
-    /// [`GemmChecksum::output`] へ格納する。
+    /// `readout` が [`ChecksumReadout::ChecksumOnly`] のとき、GPU バックエンド（CUDA／Metal）は
+    /// `C` をホストへ download せず checksum（8 バイト）のみ読み戻す（framework-compare の毎反復
+    /// 計測窓から `host_copy` を排除するため。`docs/perf/device-checksum-readback-ab.md`）。
+    /// [`ChecksumReadout::WithOutput`] のときは続けて `C` も download し [`GemmChecksum::output`]
+    /// へ格納する。
     ///
     /// # デフォルト実装
     ///
-    /// 本メソッドは `gemm_bias_act`・`linear_forward_device` と同じ
-    /// 非破壊拡張パターン（`BackendOps` トレイトへのデフォルトメソッド
-    /// 追加。公開 API 非破壊はガードレール条件・`.claude/rules/
-    /// security.md`）であり、既定は [`BackendError::Unsupported`] を
-    /// 返す fail-safe とする。`fandhe_ai_autodiff::var::Var::
-    /// matmul_checksum` は `Unsupported` を透過し呼び出し元（framework-
-    /// compare のハーネス）が判定する契約とする（判定迂回経路を作らない。
-    /// `.claude/rules/security.md` A08）。`backend-cpu`・`backend-cuda`・
-    /// `backend-metal` の各実装はこのデフォルトをオーバーライドする。
+    /// `gemm_bias_act`・`linear_forward_device` と同じ非破壊拡張パターン（公開 API 非破壊は
+    /// ガードレール条件・`.claude/rules/security.md`）。既定は [`BackendError::Unsupported`] を返す
+    /// fail-safe。`fandhe_ai_autodiff::var::Var::matmul_checksum` は `Unsupported` を透過し、
+    /// 呼び出し元（framework-compare のハーネス）が判定する（判定迂回経路を作らない。
+    /// `.claude/rules/security.md` A08）。`backend-cpu`・`backend-cuda`・`backend-metal` の各実装が
+    /// オーバーライドする。
     fn gemm_checksum(
         &self,
         _a: &Tensor<f32>,
@@ -5929,29 +5837,22 @@ pub trait BackendOps {
         ))
     }
 
-    /// 行方向 RMSNorm（`x · rsqrt(mean(x²) + eps) · w`。`w` が `None` の
-    /// 場合は乗算をスキップ。イシュー #1596）の独立エントリ。既存の
-    /// [`Self::run_fused`] 経由（`match_rmsnorm_plan` の canonical プラン
-    /// 一致限定・`mean` 化なし・`eps` なし・`weight` なし）とは別に、
-    /// `fandhe_ai_autodiff::var::Var::rms_norm` が直接呼べる入口を
-    /// 提供する（`docs/compat-feature-gap.md` §2.7）。
+    /// 行方向 RMSNorm（`x · rsqrt(mean(x²) + eps) · w`。`w` が `None` なら乗算をスキップ）の
+    /// 独立エントリ。[`Self::run_fused`] 経由（`match_rmsnorm_plan` の canonical プラン一致限定）
+    /// とは別に、`fandhe_ai_autodiff::var::Var::rms_norm` が直接呼べる入口
+    /// （`docs/compat-feature-gap.md` §2.7）。
     ///
-    /// **契約**: 正規化軸は常に最終軸（[`crate::ops_shape::
-    /// row_norm_layout`] が `(rows, hidden)` を導出する）。`weight` を
-    /// 渡す場合は shape `[hidden]` を要求する（呼び出し元
-    /// `Var::rms_norm` が事前検査する）。戻り値の shape は入力 `x` と
-    /// 恒等（正規化は形状を変えない）。
+    /// - 前提: 正規化軸は常に最終軸（[`crate::ops_shape::row_norm_layout`] が `(rows, hidden)` を導出）。
+    ///   `weight` を渡す場合は shape `[hidden]`（呼び出し元 `Var::rms_norm` が事前検査）。
+    /// - 戻り値: 入力 `x` と同 shape。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::mse_loss`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、`Var::
-    /// rms_norm` は `Unsupported` のときのみホスト参照実装
-    /// （`eval::rmsnorm_rows`）へフォールバックする（それ以外のエラーは
-    /// 伝播する。判定迂回経路を作らない。`.claude/rules/security.md`
-    /// A08）。CPU／CUDA／Metal はいずれもこのデフォルトを既存の
-    /// RMSNorm 行カーネル（`run_fused` の RMSNorm 一致経路が使うものと
-    /// 同一のカーネル実体）でオーバーライドする。
+    /// [`Self::mse_loss`] と同じ非破壊拡張。既定は [`BackendError::Unsupported`] を返す fail-safe。
+    /// `Var::rms_norm` は `Unsupported` のときのみホスト参照実装（`eval::rmsnorm_rows`）へ
+    /// フォールバックする（それ以外のエラーは伝播する。判定迂回経路を作らない。
+    /// `.claude/rules/security.md` A08）。CPU／CUDA／Metal は既存の RMSNorm 行カーネル
+    /// （`run_fused` の RMSNorm 一致経路と同一の実体）でオーバーライドする。
     fn rmsnorm(
         &self,
         _x: &Tensor<f32>,
@@ -5963,20 +5864,16 @@ pub trait BackendOps {
         ))
     }
 
-    /// 行方向 LayerNorm（`(x − mean(x)) · rsqrt(var(x) + eps) · w + b`。
-    /// `w`／`b` はそれぞれ `None` の場合は対応する演算をスキップ。
-    /// 分散は biased（÷N）。イシュー #1596）の独立エントリ。[`Self::
-    /// rmsnorm`] と同じ最終軸限定契約・非破壊拡張・フォールバック規律
-    /// に従う（`Var::layer_norm` は `Unsupported` のときのみ
-    /// `eval::layer_norm_rows` へフォールバックする）。
+    /// 行方向 LayerNorm（`(x − mean(x)) · rsqrt(var(x) + eps) · w + b`。`w`／`b` が `None` なら
+    /// 対応する演算をスキップ。分散は biased（÷N））の独立エントリ。[`Self::rmsnorm`] と同じ
+    /// 最終軸限定契約・非破壊拡張・フォールバック規律に従う（`Var::layer_norm` は `Unsupported` の
+    /// ときのみ `eval::layer_norm_rows` へフォールバックする）。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::rmsnorm`] と同じ非破壊拡張・fail-safe。CPU／CUDA／Metal
-    /// はいずれも本イシューで新設する専用カーネルでこのデフォルトを
-    /// オーバーライドする（既存の融合 `run_fused` canonical プランには
-    /// LayerNorm 一致経路を追加しない。LayerNorm は本エントリ経由でのみ
-    /// 到達する）。
+    /// [`Self::rmsnorm`] と同じ非破壊拡張・fail-safe。CPU／CUDA／Metal は専用カーネルで
+    /// オーバーライドする（融合 `run_fused` の canonical プランに LayerNorm 一致経路はなく、
+    /// 本エントリ経由でのみ到達する）。
     fn layer_norm(
         &self,
         _x: &Tensor<f32>,
@@ -5989,36 +5886,24 @@ pub trait BackendOps {
         ))
     }
 
-    /// [`Self::rmsnorm`] の逆伝播（イシュー #1950。`fandhe_ai_autodiff::
-    /// grad::vjp` の `Op::RmsNorm` 分岐から呼ばれる）。
+    /// [`Self::rmsnorm`] の逆伝播（`fandhe_ai_autodiff::grad::vjp` の `Op::RmsNorm` 分岐から呼ばれる）。
     ///
-    /// `x`／`dy` は forward（[`Self::rmsnorm`]）と同じ任意 shape（呼び出し元
-    /// が `contiguous()` を適用済みではあるが `[rows, hidden]` へ reshape は
-    /// しない）で渡される。実装は [`Self::rmsnorm`] と同じく
-    /// [`crate::ops_shape::row_norm_layout`] で `x.shape()` から
-    /// `(rows, hidden)` を自ら導出する契約とする（rank 1／rank 3 以上の入力
-    /// も受理する）。`weight` は forward に渡した値と同一のもの（呼び出し元が
-    /// `input`／`weight` ノードを実体化し直して渡す）。
-    ///
-    /// 戻り値は `(dx, dw)`。`dx.shape() == x.shape()` を常に満たす。`dw` は
-    /// `weight.is_some()` のときのみ `Some`（shape `[hidden]`）で、`None`
-    /// のときは常に `None`（forward で乗算していない以上 `weight` への
-    /// 勾配は存在しない）。`rows == 0 || hidden == 0` は `dx` が空・`dw` が
-    /// （`weight` ありなら）ゼロ埋めの `[hidden]` を返す（`Self::rmsnorm`
-    /// の 0 要素契約と対称）。
-    ///
-    /// `dw`（行方向・長軸縮約）の数値方式は `.claude/rules/coding-rust.md`
-    /// 「勾配の長軸縮約の要素積は `f32` で確定してから `f64` へ昇格して
-    /// 蓄積する」契約に従う（各バックエンドの実装がこれを満たす）。
+    /// - 前提: `x`／`dy` は forward と同じ任意 shape（`contiguous()` 適用済みだが `[rows, hidden]` へは
+    ///   reshape しない）。実装は [`crate::ops_shape::row_norm_layout`] で `(rows, hidden)` を導出する
+    ///   （rank 1／rank 3 以上も受理）。`weight` は forward に渡した値と同一。
+    /// - 戻り値: `(dx, dw)`。`dx.shape() == x.shape()`。`dw` は `weight.is_some()` のときのみ
+    ///   `Some`（`[hidden]`）、`None` なら常に `None`（forward で乗算していないため勾配は存在しない）。
+    /// - 0 要素: `rows == 0 || hidden == 0` は `dx` 空・`dw` は（`weight` ありなら）ゼロ埋め `[hidden]`
+    ///   （[`Self::rmsnorm`] の 0 要素契約と対称）。
+    /// - 数値: `dw` の行方向・長軸縮約は `.claude/rules/coding-rust.md`「勾配の長軸縮約の要素積は
+    ///   `f32` で確定してから `f64` へ昇格して蓄積する」契約に従う。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::mse_loss_backward`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、呼び出し元
-    /// （`grad::vjp` の `Op::RmsNorm` 分岐）は `Unsupported` のときのみ
-    /// 既存のホスト参照実装（`grad::rmsnorm_vjp_rows`）へフォールバックする
-    /// （それ以外のエラーは伝播する。判定迂回経路を作らない。
-    /// `.claude/rules/security.md` A08）。
+    /// [`Self::mse_loss_backward`] と同じ非破壊拡張。既定は [`BackendError::Unsupported`] を返す
+    /// fail-safe。呼び出し元（`grad::vjp` の `Op::RmsNorm` 分岐）は `Unsupported` のときのみホスト
+    /// 参照実装（`grad::rmsnorm_vjp_rows`）へフォールバックする（それ以外のエラーは伝播する。
+    /// 判定迂回経路を作らない。`.claude/rules/security.md` A08）。
     fn rmsnorm_backward(
         &self,
         _x: &Tensor<f32>,
@@ -6032,30 +5917,23 @@ pub trait BackendOps {
         ))
     }
 
-    /// [`Self::layer_norm`] の逆伝播（イシュー #1950。`fandhe_ai_autodiff::
-    /// grad::vjp` の `Op::LayerNorm` 分岐から呼ばれる）。[`Self::
-    /// rmsnorm_backward`] と同じ入力契約（`x`／`dy` は forward と同じ任意
-    /// shape のまま渡され、実装が [`crate::ops_shape::row_norm_layout`] で
-    /// `(rows, hidden)` を自ら導出する。`weight` は forward と同一値）。
+    /// [`Self::layer_norm`] の逆伝播（`fandhe_ai_autodiff::grad::vjp` の `Op::LayerNorm` 分岐から
+    /// 呼ばれる）。入力契約は [`Self::rmsnorm_backward`] と同じ（`x`／`dy` は forward と同じ任意 shape
+    /// のまま渡され、実装が [`crate::ops_shape::row_norm_layout`] で `(rows, hidden)` を導出する。
+    /// `weight` は forward と同一値）。
     ///
-    /// `has_bias`（forward で `bias` が `Some` だったか。`weight` の有無とは
-    /// 独立）は `db` を計算するかどうかを決める。`bias` の実データは backward
-    /// では不要（`db = Σ_rows dy` は `bias` の値に依存しない）ため引数に
-    /// 含めない。
-    ///
-    /// 戻り値は `(dx, dw, db)`。`dx.shape() == x.shape()` を常に満たす。
-    /// `dw` は `weight.is_some()` のときのみ `Some`（shape `[hidden]`）、
-    /// `db` は `has_bias` のときのみ `Some`（shape `[hidden]`）。
-    /// `rows == 0 || hidden == 0` は [`Self::rmsnorm_backward`] と同じ
-    /// 0 要素契約（`dx` 空・`dw`／`db` は該当時ゼロ埋め）。
-    ///
-    /// `dw`／`db` の数値方式は [`Self::rmsnorm_backward`] と同じ
-    /// `.claude/rules/coding-rust.md` の長軸縮約契約に従う。
+    /// - `has_bias`: forward で `bias` が `Some` だったか（`weight` の有無とは独立）。`db` を計算するかを
+    ///   決める。`db = Σ_rows dy` は `bias` の値に依存しないため `bias` 自体は引数に含めない。
+    /// - 戻り値: `(dx, dw, db)`。`dx.shape() == x.shape()`。`dw` は `weight.is_some()` のときのみ
+    ///   `Some`（`[hidden]`）、`db` は `has_bias` のときのみ `Some`（`[hidden]`）。
+    /// - 0 要素: `rows == 0 || hidden == 0` は [`Self::rmsnorm_backward`] と同じ契約
+    ///   （`dx` 空・`dw`／`db` は該当時ゼロ埋め）。
+    /// - 数値: `dw`／`db` は `.claude/rules/coding-rust.md` の長軸縮約契約に従う。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::rmsnorm_backward`] と同じ非破壊拡張・fail-safe・
-    /// フォールバック規律（`grad::layer_norm_vjp_rows` へフォールバック）。
+    /// [`Self::rmsnorm_backward`] と同じ非破壊拡張・fail-safe・フォールバック規律
+    /// （`grad::layer_norm_vjp_rows` へフォールバック）。
     fn layer_norm_backward(
         &self,
         _x: &Tensor<f32>,
@@ -6071,35 +5949,25 @@ pub trait BackendOps {
         ))
     }
 
-    /// BatchNorm1d／2d の train モード（バッチ統計。イシュー #1732・
-    /// 親 #1608・`docs/batch-norm-ops-design.md`）。統計計算と正規化を
-    /// 1 カーネルで融合し、内部の `f64` `mean`／`rstd` を `x̂` 書き出し
-    /// まで保持する（[`Self::layer_norm`] と同じ理由で、統計計算と
-    /// 適用を別呼び出しに分けると `mean` を `f32` へ丸めてから `x̂` を
-    /// 計算することになり精度が損なわれるため、2 メソッドに分けず
-    /// 1 メソッドへ集約する）。
+    /// BatchNorm1d／2d の train モード（バッチ統計。`docs/batch-norm-ops-design.md`）。
+    /// 統計計算と正規化を 1 カーネルで融合し、内部の `f64` `mean`／`rstd` を `x̂` 書き出しまで保持する
+    /// （[`Self::layer_norm`] と同じ理由。分けると `mean` を `f32` へ丸めてから `x̂` を計算し精度が落ちる）。
     ///
-    /// **契約**: チャネル軸は常に dim 1（[`crate::ops_shape::
-    /// batch_norm_layout`] が `(n, c, spatial)` を導出。NCHW／NCL
-    /// 固定）。`weight`／`bias` を渡す場合はそれぞれ独立に shape `[c]`
-    /// を要求する（呼び出し元 `Var::batch_norm` が事前検査する）。
-    /// `x` の `n*spatial <= 1`（チャネルごとの縮約要素数が 1 以下。
-    /// unbiased 分散の `M-1` 除算で 0 除算になる）は呼び出し元が
-    /// 事前に拒否する（本メソッドはその検査を前提とする）。
-    ///
-    /// 戻り値 [`BatchNormTrainOutput::output`] の shape は入力 `x` と
-    /// 恒等。[`BatchNormTrainOutput::batch_mean`]／
-    /// [`BatchNormTrainOutput::batch_var`]（biased ÷M）は shape `[c]`
-    /// で、running stats 更新専用（呼び出し元 `nn::BatchNorm1d`／
-    /// `BatchNorm2d` が unbiased 化して合成する）。
+    /// - 前提: チャネル軸は常に dim 1（[`crate::ops_shape::batch_norm_layout`] が `(n, c, spatial)` を
+    ///   導出。NCHW／NCL 固定）。`weight`／`bias` はそれぞれ独立に shape `[c]` を要求する
+    ///   （呼び出し元 `Var::batch_norm` が事前検査）。`n*spatial <= 1`（unbiased 分散の `M-1` が
+    ///   0 除算になる）は呼び出し元が事前に拒否する。
+    /// - 戻り値: [`BatchNormTrainOutput::output`] は入力 `x` と同 shape。
+    ///   [`BatchNormTrainOutput::batch_mean`]／[`BatchNormTrainOutput::batch_var`]（biased ÷M）は
+    ///   shape `[c]` で running stats 更新専用（呼び出し元 `nn::BatchNorm1d`／`BatchNorm2d` が
+    ///   unbiased 化して合成する）。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::layer_norm`] と同じ非破壊拡張・fail-safe。`Var::
-    /// batch_norm`／`batch_norm_with_batch_stats` は `Unsupported` の
-    /// ときのみホスト参照実装（`eval::batch_norm_train_channels`）へ
-    /// フォールバックする（それ以外のエラーは伝播する。判定迂回経路を
-    /// 作らない。`.claude/rules/security.md` A08）。
+    /// [`Self::layer_norm`] と同じ非破壊拡張・fail-safe。`Var::batch_norm`／
+    /// `batch_norm_with_batch_stats` は `Unsupported` のときのみホスト参照実装
+    /// （`eval::batch_norm_train_channels`）へフォールバックする（それ以外のエラーは伝播する。
+    /// 判定迂回経路を作らない。`.claude/rules/security.md` A08）。
     fn batch_norm_train(
         &self,
         _x: &Tensor<f32>,
@@ -6139,31 +6007,23 @@ pub trait BackendOps {
         ))
     }
 
-    /// LSTM セルの pointwise 段（イシュー #1647・設計 `docs/autodiff-
-    /// rnn-cell-tape-design.md` 決定 1・決定 1b・決定 5）。融合 GEMM
-    /// `pre = x·W_ih + b_ih + h_prev·W_hh + b_hh`（`[B,4H]`。列ブロック
-    /// 順 `i,f,g,o`）を受け取り、4 ゲートの活性化・セル状態更新・隠れ
-    /// 状態を 1 呼び出しで計算する。
+    /// LSTM セルの pointwise 段（設計 `docs/autodiff-rnn-cell-tape-design.md` 決定 1・1b・5）。
+    /// 融合 GEMM `pre = x·W_ih + b_ih + h_prev·W_hh + b_hh`（`[B,4H]`。列ブロック順 `i,f,g,o`）を
+    /// 受け取り、4 ゲートの活性化・セル状態更新・隠れ状態を 1 呼び出しで計算する。
     ///
-    /// `pre` は `[B, 4H]`（`H` は `c_prev` の列数から導出）、`c_prev` は
-    /// `[B, H]`。戻り値 `gates` は活性化後の `i,f,g,o`（`[B, 4H]`。
-    /// `Op::LstmCell`／`Op::LstmHidden` の VJP が backward で読む
-    /// payload そのもの）、`c` は新セル状態 `[B, H]`、`h` は新隠れ状態
-    /// `[B, H]`。
+    /// - 前提: `pre` は `[B, 4H]`（`H` は `c_prev` の列数から導出）、`c_prev` は `[B, H]`。
+    /// - 戻り値: `gates` は活性化後の `i,f,g,o`（`[B, 4H]`。`Op::LstmCell`／`Op::LstmHidden` の
+    ///   VJP が backward で読む payload）、`c` は新セル状態 `[B, H]`、`h` は新隠れ状態 `[B, H]`。
+    /// - 式: `c = f·c_prev + i·g`（FMA 契約統一・`.claude/rules/coding-rust.md`）、`h = o·tanh(c)`。
     ///
-    /// `c = f·c_prev + i·g`（FMA 契約統一・`.claude/rules/coding-rust.md`）、
-    /// `h = o·tanh(c)`。
-    ///
-    /// `fandhe_ai_autodiff::var::Var::lstm_cell` から呼ばれ、
-    /// [`BackendError::Unsupported`] のときのみホスト参照実装
-    /// （`fandhe_ai_autodiff::eval::lstm_pointwise`）へフォールバックする
+    /// `fandhe_ai_autodiff::var::Var::lstm_cell` から呼ばれ、[`BackendError::Unsupported`] のときのみ
+    /// ホスト参照実装（`fandhe_ai_autodiff::eval::lstm_pointwise`）へフォールバックする
     /// （A08。判定迂回経路を作らない）。
     ///
     /// # デフォルト実装
     ///
-    /// [`Self::gemm_bias_act`] と同じ非破壊拡張パターン。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe。CPU／CUDA／Metal
-    /// の各実装がこのデフォルトをオーバーライドする。
+    /// [`Self::gemm_bias_act`] と同じ非破壊拡張パターン。既定は [`BackendError::Unsupported`] を返す
+    /// fail-safe。CPU／CUDA／Metal の各実装がオーバーライドする。
     fn lstm_pointwise(
         &self,
         _pre: &Tensor<f32>,
@@ -6587,24 +6447,18 @@ pub trait BackendOps {
         ))
     }
 
-    /// 分散（`Var: [.., dim_len, ..] → reduce_out_shape(dim)`。イシュー
-    /// #1723。`torch.var(dim, correction)`／`tf.math.reduce_variance`
-    /// 相当）。`dim=None` は全要素縮約（スカラー出力）。`correction`
-    /// （`0` = 母分散・`1` = 不偏分散。`torch.var` の `correction`
-    /// 引数と同じ意味）。
+    /// 分散（`torch.var(dim, correction)`／`tf.math.reduce_variance` 相当）。`dim=None` は
+    /// 全要素縮約（スカラー出力）。`correction` は `0` = 母分散・`1` = 不偏分散。
     ///
     /// # 数値契約
-    /// [`Self::sum`]（`.claude/rules/coding-rust.md`「正規化統計・勾配の
-    /// 長軸縮約は `f64` アキュムレータで統一する」契約）と同じく、
-    /// 縮約対象の各要素を `f64` へ昇格してから平均・二乗和を計算し、
-    /// **最後に 1 回だけ** `f32` へ downcast する。
+    /// [`Self::sum`]（`.claude/rules/coding-rust.md`「正規化統計・勾配の長軸縮約は `f64`
+    /// アキュムレータで統一する」）と同じく、各要素を `f64` へ昇格して計算し、最後に 1 回だけ
+    /// `f32` へ downcast する。
     ///
     /// # エラー契約
-    /// 縮約対象の要素数 `n`（`dim=Some(axis)` は `shape[axis]`・
-    /// `dim=None` は全要素数）が `0` の場合、または `n <= correction`
-    /// （自由度が非正になり `NaN`／`inf` を黙って返してしまう。PyTorch
-    /// は `NaN`／`inf` をそのまま返す点と意図的に異なる安全側の判断）
-    /// の場合は [`BackendError::InvalidArgument`] を返す。
+    /// 縮約対象の要素数 `n` が `0`、または `n <= correction`（自由度が非正）の場合は
+    /// [`BackendError::InvalidArgument`] を返す。`NaN`／`inf` を黙って返す PyTorch とは
+    /// 意図的に異なる安全側の判断。
     ///
     /// # デフォルト実装
     /// [`Self::linalg_inv`] と同じ非破壊拡張・フォールバック契約。
@@ -6619,19 +6473,16 @@ pub trait BackendOps {
         ))
     }
 
-    /// ベクトルノルム（`ord` は [`VectorNormOrd`]。イシュー #1723。
-    /// `torch.norm`／`tf.norm` の L1／L2 相当）。`dim=None` は全要素
-    /// 縮約（スカラー出力）。
+    /// ベクトルノルム（`ord` は [`VectorNormOrd`]。`torch.norm`／`tf.norm` の L1／L2 相当）。
+    /// `dim=None` は全要素縮約（スカラー出力）。
     ///
     /// # 数値契約
-    /// [`Self::var`] と同じ `f64` 二段計算契約（要素を `f64` へ昇格して
-    /// から縮約し、最後に 1 回だけ `f32` へ downcast する）。
+    /// [`Self::var`] と同じ `f64` 二段計算契約（`f64` へ昇格して縮約し、最後に 1 回だけ `f32` へ
+    /// downcast する）。
     ///
     /// # エラー契約
-    /// 縮約対象の要素数が `0` の場合は [`BackendError::InvalidArgument`]
-    /// を返す（`L1`／`L2` いずれも空縮約は数学的には単位元 `0.0` を
-    /// 持つが、[`Self::var`] と対称な「空縮約は明示エラー」の方針を
-    /// 揃える。実装計画 §3.3）。
+    /// 縮約対象の要素数が `0` の場合は [`BackendError::InvalidArgument`] を返す（空縮約は数学的には
+    /// 単位元 `0.0` を持つが、[`Self::var`] と対称に「空縮約は明示エラー」とする）。
     ///
     /// # デフォルト実装
     /// [`Self::linalg_inv`] と同じ非破壊拡張・フォールバック契約。
@@ -6646,25 +6497,19 @@ pub trait BackendOps {
         ))
     }
 
-    /// log-sum-exp（`torch.logsumexp(dim)` 相当。イシュー #2147・
-    /// 親 #2131「5-B 演算」）。`dim=None` は全要素縮約（スカラー出力）。
-    /// `sum`／`exp`／`log` の素朴な合成は `max.detach → sub → exp → sum
-    /// → log → add` の経路で全要素が `-inf`（または `+inf` を含む）
-    /// lane で `NaN` を生むため、`autodiff` クレートの `Var::sum` 等の
-    /// 合成ではなく専用のデバイス側カーネル余地を持つメソッドとして独立させる
+    /// log-sum-exp（`torch.logsumexp(dim)` 相当）。`dim=None` は全要素縮約（スカラー出力）。
+    /// `max.detach → sub → exp → sum → log → add` の素朴な合成は、全要素が `-inf`（または `+inf` を
+    /// 含む）lane で `NaN` を生むため、デバイス側カーネル余地を持つ専用メソッドとして独立させる
     /// （`docs/autodiff-reduce-ops-decision.md` §2.4）。
     ///
     /// # 数値契約
-    /// [`Self::var`] と同じ `f64` 二段計算契約: 縮約対象を `f64` の
-    /// `m = max(x)`（非有限なら `m` を `0` に置き換える安定化シフト）で
-    /// シフトしてから `Σ exp(x_i − m)` を `f64` で蓄積し、
-    /// `ln(acc) + m` を計算して最後に 1 回だけ `f32` へ downcast する。
-    /// `NaN` 入力はそのまま伝播する。
+    /// [`Self::var`] と同じ `f64` 二段計算契約: `m = max(x)`（非有限なら `0` に置き換える安定化
+    /// シフト）で `Σ exp(x_i − m)` を `f64` 蓄積し、`ln(acc) + m` を最後に 1 回だけ `f32` へ
+    /// downcast する。`NaN` 入力はそのまま伝播する。
     ///
     /// # エラー契約
-    /// 縮約対象の要素数が `0` の場合は [`BackendError::InvalidArgument`]
-    /// を返す（`-inf` を黙って返さない安全側の判断。[`Self::var`] と
-    /// 同じ方針）。
+    /// 縮約対象の要素数が `0` の場合は [`BackendError::InvalidArgument`] を返す
+    /// （`-inf` を黙って返さない。[`Self::var`] と同じ方針）。
     ///
     /// # デフォルト実装
     /// [`Self::linalg_inv`] と同じ非破壊拡張・フォールバック契約。
@@ -6741,23 +6586,15 @@ pub fn argmax_rows_plan(logits_shape: &[usize]) -> Result<(usize, usize), Backen
     Ok((m, c))
 }
 
-/// `default_gemm_batched`（CUDA／Metal が経由する既定合成実装）と
-/// `crates/backend-cpu::CpuBackendOps::gemm_batched`（専用オーバーライド
-/// 実装）が共有する、バッチ GEMM 出力バッファの要素数を確保前に検証する
-/// ヘルパー（PR #1810 codex-review P1 是正・イシュー #1715）。
+/// `default_gemm_batched`（CUDA／Metal の既定合成実装）と
+/// `crates/backend-cpu::CpuBackendOps::gemm_batched` が共有する、バッチ GEMM 出力バッファの
+/// 要素数を確保前に検証するヘルパー。
 ///
-/// `batch_len * m * n` の素朴な乗算は、結果が `usize` の範囲を超える
-/// 巨大なバッチ次元では debug ビルドで overflow-checks によりパニック
-/// し、release ビルドでは静かにラップして誤ったバッファサイズを生む
-/// （本番経路 panic／未定義挙動禁止規約 `.claude/rules/coding-rust.md`
-/// に反する）。加えて要素数が `usize` の範囲に収まっても `f32` 要素込み
-/// のバイトサイズが `Vec` の allocation 上限（`isize::MAX` バイト）を
-/// 超えると `Vec::with_capacity` が capacity overflow でパニックする
-/// （`crate::tensor::checked_numel_for` と同じ理由だが、同関数は
-/// `pub(crate)` でクレート外〈`backend-cpu` 等〉から呼べないため、本関数
-/// を新設して両者が共有する単一情報源とする）。`ShapeError::
-/// ElementCountOverflow` は両方のケースを表す型付きエラーとして
-/// `checked_numel_for` と同じ規約で再利用する。
+/// 素朴な `batch_len * m * n` は `usize` 超過で debug は panic・release はラップし、収まっても
+/// `f32` 込みのバイトサイズが `isize::MAX` を超えると `Vec::with_capacity` が panic する
+/// （`.claude/rules/coding-rust.md` の本番経路 panic 禁止方針）。`crate::tensor::checked_numel_for`
+/// は `pub(crate)` でクレート外から呼べないため、両実装が共有する単一情報源としてここに置く。
+/// どちらの場合も `ShapeError::ElementCountOverflow` を返す。
 pub fn checked_gemm_batched_output_len(
     batch_len: usize,
     m: usize,
@@ -6853,50 +6690,27 @@ fn default_gemm_batched<T: BackendOps + ?Sized>(
     let n = plan.n();
     let batch_len: usize = plan.batch_shape().iter().product();
 
-    // 出力バッファ（`out_data`）を確保する前に、出力全体の shape
-    // （`plan.out_shape()` == `batch_shape ++ [m, n]`）が
-    // `Vec::<f32>::with_capacity` の allocation 上限（バイトサイズが
-    // `isize::MAX` 以内）に収まるか検査する（PR #1810 codex-review
-    // P1 是正）。`plan` 構築時の `checked_numel`（`ops_shape.rs`）は
-    // 要素数積が `usize` の範囲に収まるかしか見ないため、要素数積は
-    // 収まるがバイトサイズは超える shape（例えば batch 次元が
-    // `isize::MAX as usize / 4 + 1` で m = n = 1）を通過させてしまい、
-    // 後続の `Vec::with_capacity(batch_len * m * n)` が capacity
-    // overflow で panic する（本番経路 panic 禁止方針
-    // `.claude/rules/coding-rust.md` に反する）。
+    // 出力全体の shape（`plan.out_shape()`）のバイトサイズが `isize::MAX` 以内かを確保前に検査する。
+    // `plan` 構築時の `checked_numel` は要素数積しか見ず、後続の `Vec::with_capacity` が capacity
+    // overflow で panic しうる（`.claude/rules/coding-rust.md` の本番経路 panic 禁止方針）。
     checked_numel_for::<f32>(&plan.out_shape()).map_err(BackendError::ShapeMismatch)?;
 
-    // 出力要素数を確保前に検証する（PR #1810 codex-review P1 是正）。
-    // 以前は `Vec::with_capacity(batch_len * m * n)` を素朴な乗算で
-    // 呼んでいたため、`batch_len * m * n` が `usize` の範囲を超える
-    // 巨大なバッチ次元では debug ビルドで overflow-checks によりパニック
-    // し、release ビルドでは静かにラップして誤ったバッファサイズを生む
-    // （本番経路 panic／未定義挙動禁止規約 `.claude/rules/coding-rust.md`
-    // に反する）。加えて要素数が `usize` の範囲に収まっても `f32` 要素
-    // 込みのバイトサイズが `Vec` の allocation 上限（`isize::MAX`
-    // バイト）を超えると `Vec::with_capacity` が capacity overflow で
-    // パニックする（`crate::tensor::checked_numel_for` と同じ理由。
-    // 同関数は `pub(crate)` でクレート外〈`backend-cpu` 等〉から呼べない
-    // ため、[`checked_gemm_batched_output_len`] を新設して両者が共有する
-    // 単一情報源とする）。
+    // 出力要素数を確保前に検証する。素朴な `batch_len * m * n` は `usize` 超過で debug は panic・
+    // release はラップし、収まってもバイトサイズが `isize::MAX` を超えると `Vec::with_capacity` が
+    // panic する。`checked_gemm_batched_output_len` を `backend-cpu` と共有する単一情報源とする
+    // （`checked_numel_for` は `pub(crate)` でクレート外から呼べない）。
     let total =
         checked_gemm_batched_output_len(batch_len, m, n).map_err(BackendError::ShapeMismatch)?;
-    // 出力要素数が 0（`m == 0` または `n == 0`）なら結果は空テンソルで
-    // 確定するため、バッチループへ入らずに返す。空の `k`／`m` 軸を持つ
-    // 入力は実データなしで巨大な `batch_len`（例: `isize::MAX / 4 + 1`）
-    // を構成できるので、no-op GEMM を `batch_len` 回繰り返すと実質
-    // ハングする（PR #1810 Cursor Bugbot Medium 是正）。
-    // 出力要素数の検査と 0 判定はオペランドの正規化（broadcast の
-    // 実体化）より前に置く（PR #1810 codex-review P2 是正）。空の結果
-    // に対して巨大な入力コピー（例: a = [1, 1, 1]・b = [B, 1, 0] で
-    // a を B 要素へ実体化）を行わないため。
+    // 出力要素数が 0（`m == 0` または `n == 0`）なら結果は空テンソルで確定するため、バッチループへ
+    // 入らず返す（空軸のおかげで実データなしに巨大な `batch_len` を構成でき、no-op GEMM の繰り返しが
+    // ハングする）。オペランドの正規化（broadcast の実体化）より前に置くのは、空の結果のために
+    // 巨大な入力コピーをしないため。
     if total == 0 {
         return Tensor::new(Vec::new(), &plan.out_shape()).map_err(BackendError::ShapeMismatch);
     }
 
-    // 各オペランドを `[B, m, k]`／`[B, k, n]` の contiguous 3 次元へ
-    // 正規化する（`docs/compat-api-scope.md` §1.2 実装記録・イシュー
-    // #1715 実装計画 §2.2 の「正規化規則」）。
+    // 各オペランドを `[B, m, k]`／`[B, k, n]` の contiguous 3 次元へ正規化する
+    // （`docs/compat-api-scope.md` §1.2）。
     let a_norm = normalize_batched_operand(a, plan.batch_shape(), m, k)?;
     let b_norm = normalize_batched_operand(b, plan.batch_shape(), k, n)?;
 
@@ -6929,35 +6743,21 @@ fn default_gemm_batched<T: BackendOps + ?Sized>(
     Tensor::new(out_data, &out_shape).map_err(BackendError::ShapeMismatch)
 }
 
-/// `default_gemm_batched` が呼ぶ、オペランドをバッチ次元付き
-/// contiguous 3 次元 `[B, rows, cols]` へ正規化するヘルパー
-/// （イシュー #1715）。`pub` にして `crates/backend-cpu` の
-/// `CpuBackendOps::gemm_batched` オーバーライドからも再利用できるように
-/// する（既定合成実装と同じ正規化規則を 2 重管理しない）。呼び出し元
-/// （同上）はいずれも `batched_matmul_plan`（`ops_shape.rs`）が
-/// 検査済みの rank≥2 shape から `[m, k]`/`[k, n]` を渡すが、本関数は
-/// `pub` 公開面であり呼び出し元の契約に依存せず自前で rank を検証する
-/// （PR #1810 codex-review 指摘。rank<2 のテンソルを渡すと
-/// `operand_rank - 2` が `usize` 減算アンダーフローし、デバッグビルドでは
-/// panic・リリースビルドでは範囲外スライス参照になる。
-/// `.claude/rules/coding-rust.md` の本番経路 panic 禁止方針）。
+/// `default_gemm_batched` が呼ぶ、オペランドをバッチ次元付き contiguous 3 次元
+/// `[B, rows, cols]` へ正規化するヘルパー。
 ///
-/// - `operand` の rank が 2 未満の場合 `BackendError::ShapeMismatch`
-///   （`ShapeError::RankMismatch { expected: 2, actual }`）を返す。
-/// - `out_batch_shape` の要素数積が `usize` の範囲でオーバーフローする
-///   場合も同様に `BackendError::ShapeMismatch`
-///   （`ShapeError::ElementCountOverflow`）を返す（`checked_numel` 経由。
-///   PR #1810 codex-review 指摘。呼び出し元の契約に依存せず自前で検証
-///   する理由は上記 rank 検証と同じ）。
+/// `crates/backend-cpu` の `CpuBackendOps::gemm_batched` からも再利用するため `pub`。
+/// `pub` 公開面のため呼び出し元の契約に依存せず、rank とバッチ要素数を自前で検証する
+/// （`operand_rank - 2` のアンダーフロー panic を防ぐ。`.claude/rules/coding-rust.md` の
+/// 本番経路 panic 禁止方針）。
 ///
-/// `operand` 自身のバッチ shape（先頭 rank−2 軸）が出力バッチ shape
-/// `out_batch_shape` と**異なる**場合（broadcast が必要。中間軸の
-/// broadcast を含む）は `broadcast_to(out_batch_shape ++ [rows, cols])`
-/// で実体化してから `contiguous()` → `reshape` する。中間軸の
-/// broadcast（stride 0）を `reshape` へ直接渡すと
-/// `ShapeError::NonContiguousReshape` になるため、必ずこの順序で行う。
-/// **等しい**場合は `contiguous()`（既に contiguous なら `Arc` 共有で
-/// コピーなし）→ `reshape` のみで足りる。
+/// - エラー: rank < 2 は `ShapeMismatch(RankMismatch { expected: 2, actual })`。
+///   `out_batch_shape` の要素数積が `usize` を超える場合は `ShapeMismatch(ElementCountOverflow)`。
+/// - `operand` のバッチ shape が `out_batch_shape` と**異なる**場合は
+///   `broadcast_to(out_batch_shape ++ [rows, cols])` で実体化してから `contiguous()` → `reshape`。
+///   stride 0 の中間軸を `reshape` へ直接渡すと `ShapeError::NonContiguousReshape` になるため、
+///   この順序を守る。
+/// - **等しい**場合は `contiguous()`（既に contiguous なら `Arc` 共有でコピーなし）→ `reshape` のみ。
 pub fn normalize_batched_operand(
     operand: &Tensor<f32>,
     out_batch_shape: &[usize],
@@ -6973,16 +6773,9 @@ pub fn normalize_batched_operand(
     }
     let operand_batch_shape = &operand.shape()[..operand_rank - 2];
 
-    // 末尾 2 軸（`[rows, cols]`）が要求と一致することを実体化前に検証
-    // する（PR #1810 codex-review P1 是正）。本関数は `pub` 公開面の
-    // ため呼び出し元の `plan` との整合を前提にできない。不一致のまま
-    // 下記の `contiguous()` へ進むと、`full_shape` のバイトサイズ検査
-    // （`out_batch_shape ++ [rows, cols]`）が実際の `operand.shape()`
-    // を見ていないため、例えば 1 要素を `[H, 1, 1]`（H = isize::MAX /
-    // 4 + 1）へ broadcast した view に `rows = cols = 0` を渡すと検査
-    // を通過し、`contiguous()` が H 個の f32 を確保しようとして
-    // capacity overflow で panic する（本番経路 panic 禁止方針
-    // `.claude/rules/coding-rust.md` に反する）。
+    // 末尾 2 軸が `[rows, cols]` と一致することを実体化前に検証する。下の `full_shape` の
+    // バイトサイズ検査は実際の `operand.shape()` を見ないため、不一致のまま `contiguous()` へ
+    // 進むと巨大な確保で capacity overflow の panic になりうる。
     let operand_tail = &operand.shape()[operand_rank - 2..];
     if operand_tail != [rows, cols] {
         return Err(BackendError::ShapeMismatch(ShapeError::MatmulDimMismatch {
@@ -6991,30 +6784,14 @@ pub fn normalize_batched_operand(
         }));
     }
 
-    // `out_batch_shape` の要素数積を `checked_numel`（`tensor.rs` と共有）で
-    // 検査する（PR #1810 codex-review 指摘。本関数は `pub` 公開面のため、
-    // 呼び出し元が渡す `out_batch_shape` の健全性を前提にせず自前で
-    // オーバーフローを検査する。未検証の `iter().product()` のままだと
-    // 例えば `[usize::MAX, 2]` のような値でオーバーフローチェック有効
-    // ビルドで乗算が panic し `.claude/rules/coding-rust.md` の本番経路
-    // panic 禁止方針に反する）。
+    // `out_batch_shape` の要素数積を `checked_numel` で検査する。`pub` 公開面で入力を信頼できず、
+    // 未検証の `iter().product()` は `[usize::MAX, 2]` 等で panic するため。
     let flat_len = checked_numel(out_batch_shape).map_err(BackendError::ShapeMismatch)?;
     let mut flat_shape = Vec::with_capacity(out_batch_shape.len() + 2);
 
-    // 実体化後の完全な形状（`out_batch_shape ++ [rows, cols]`）を
-    // `checked_numel_for::<f32>` で事前検査する（PR #1810 codex-review
-    // P1 是正）。上記の `checked_numel` は要素数積が `usize` の範囲に
-    // 収まるかしか見ないため、要素数積は収まるがバイトサイズ
-    // （`numel * size_of::<f32>()`）が `Vec` の allocation 上限
-    // （`isize::MAX` バイト）を超える shape（例えば
-    // `out_batch_shape = [isize::MAX as usize / 4 + 1]`・
-    // `rows = cols = 1`）を通過させてしまい、下記の `contiguous()`／
-    // `broadcast_to().contiguous()` が内部の `Vec::with_capacity` で
-    // capacity overflow により panic する（本番経路 panic 禁止方針
-    // `.claude/rules/coding-rust.md` に反する）。`operand` 自身は既に
-    // 検証済みの `Tensor` のため equal 分岐（`operand.contiguous()`）
-    // 自体は安全だが、broadcast 分岐との分岐前に一括で検査すること
-    // で分岐間の重複を避ける。
+    // 実体化後の完全な形状を `checked_numel_for::<f32>` で事前検査する。`checked_numel` は要素数積
+    // しか見ず、バイトサイズが `isize::MAX` を超える shape だと下の `contiguous()` 内の
+    // `Vec::with_capacity` が capacity overflow で panic する。equal／broadcast 両分岐の手前で行う。
     let mut full_shape = Vec::with_capacity(out_batch_shape.len() + 2);
     full_shape.extend_from_slice(out_batch_shape);
     full_shape.push(rows);
@@ -9088,14 +8865,9 @@ mod tests {
         ));
     }
 
-    /// [`BackendOps::run_captured_sgd_step_segment`] の既定実装は区間
-    /// 本体（SGD 更新）を一切実行せずに `Unsupported` を返す（呼び出し元
-    /// の契約「`captured_segment_key` が `Some` を返したときのみ呼ぶ」が
-    /// 守られていれば到達しない経路だが、契約違反時も二重実行等の副作用
-    /// を起こさないことを固定する）。`param` が変化しないことで「本体
-    /// 未実行」を確認する（codex-review P0 指摘対応で `body` クロージャ
-    /// を廃したため、旧テストの `call_count` の代わりに副作用の不在を
-    /// 直接観測する）。
+    /// [`BackendOps::run_captured_sgd_step_segment`] の既定実装は区間本体（SGD 更新）を実行せず
+    /// `Unsupported` を返す。`captured_segment_key` が `Some` のときだけ呼ぶ契約の違反時にも
+    /// 二重実行等の副作用を起こさないことを、`param` が変化しないことで確認する。
     #[test]
     fn run_captured_sgd_step_segment_default_is_unsupported_and_has_no_effect() {
         let ops = MockOps(Device::Cpu);
@@ -9586,12 +9358,8 @@ mod tests {
 
     #[test]
     fn normalize_batched_operand_rejects_rank_below_2() {
-        // PR #1810 codex-review 指摘: `pub` 公開面である
-        // `normalize_batched_operand` は呼び出し元の契約（rank≥2 の shape
-        // のみ渡す）に依存せず、rank 0（スカラー）・rank 1 の入力を自前で
-        // 検出して `Err` を返さなければならない（`operand_rank - 2` の
-        // `usize` 減算アンダーフローによる panic・範囲外スライス参照を
-        // 防ぐため）。
+        // `pub` 公開面の `normalize_batched_operand` は呼び出し元の契約に依存せず、rank 0・rank 1 を
+        // 自前で検出して `Err` を返す（`operand_rank - 2` のアンダーフロー panic・範囲外参照の防止）。
         let scalar = Tensor::new(vec![1.0f32], &[]).unwrap();
         let err = normalize_batched_operand(&scalar, &[2], 3, 4).unwrap_err();
         assert!(matches!(
@@ -9615,13 +9383,8 @@ mod tests {
 
     #[test]
     fn normalize_batched_operand_rejects_batch_shape_element_count_overflow() {
-        // PR #1810 codex-review 指摘: `out_batch_shape` の要素数積を
-        // 未検証の `iter().product()` で計算すると、正常な rank≥2 の
-        // `operand` を渡していても `out_batch_shape` に
-        // `[usize::MAX, 2]` のような値が混入した場合、オーバーフロー
-        // チェック有効ビルドでは `broadcast_to`／`reshape` へ到達する
-        // 前に乗算自体が panic する。`checked_numel` 経由の事前検査で
-        // `Err(ShapeError::ElementCountOverflow)` を返すことを確認する。
+        // `out_batch_shape` に `[usize::MAX, 2]` のような値が混入しても、要素数積の乗算が panic せず
+        // `checked_numel` 経由で `Err(ShapeError::ElementCountOverflow)` を返すことを確認する。
         let operand = Tensor::new(vec![1.0f32, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
         let err = normalize_batched_operand(&operand, &[usize::MAX, 2], 2, 2).unwrap_err();
         assert!(matches!(
@@ -9632,15 +9395,9 @@ mod tests {
 
     #[test]
     fn normalize_batched_operand_rejects_byte_size_overflow_without_element_count_overflow() {
-        // PR #1810 codex-review P1 指摘: `out_batch_shape =
-        // [isize::MAX as usize / 4 + 1]`・rows = cols = 1 は、要素数積
-        // （`checked_numel`。`usize` の範囲）自体はオーバーフローしない
-        // が、f32 としてのバイトサイズ（`numel * 4`）は `isize::MAX` を
-        // 超えるため `Vec::<f32>::with_capacity` が capacity overflow
-        // で panic しうる。`checked_numel_for::<f32>` による事前検査で
-        // panic せず `Err(ShapeError::ElementCountOverflow)` を返す
-        // ことを確認する（broadcast 分岐に到達する rank≥2 operand で
-        // 再現）。
+        // `out_batch_shape = [isize::MAX as usize / 4 + 1]`・rows = cols = 1 は要素数積は収まるが
+        // f32 のバイトサイズが `isize::MAX` を超える。`checked_numel_for::<f32>` の事前検査で
+        // panic せず `Err(ShapeError::ElementCountOverflow)` を返すことを確認する。
         let huge = isize::MAX as usize / 4 + 1;
         let operand = Tensor::new(vec![1.0f32], &[1, 1]).unwrap();
         let err = normalize_batched_operand(&operand, &[huge], 1, 1).unwrap_err();
@@ -9652,13 +9409,9 @@ mod tests {
 
     #[test]
     fn normalize_batched_operand_rejects_trailing_dims_mismatch_before_materialization() {
-        // PR #1810 codex-review P1 指摘: 1 要素を `[H, 1, 1]`
-        // （H = isize::MAX / 4 + 1）へ broadcast した view（実データは
-        // 1 要素のまま）に `rows = cols = 0` を渡すと、`full_shape =
-        // [H, 0, 0]` のバイトサイズ検査は通過するが、末尾 2 軸が一致
-        // しないまま `contiguous()` へ進むと H 個の f32 を確保しようと
-        // して panic する。末尾 2 軸の不一致を実体化前に
-        // `MatmulDimMismatch` として拒否することを確認する。
+        // 1 要素を `[H, 1, 1]`（H = isize::MAX / 4 + 1）へ broadcast した view に `rows = cols = 0`
+        // を渡しても、末尾 2 軸の不一致を実体化前に `MatmulDimMismatch` として拒否する
+        // （`contiguous()` が H 個の f32 を確保して panic するのを防ぐ）。
         let huge = isize::MAX as usize / 4 + 1;
         let one = Tensor::new(vec![1.0f32], &[1, 1, 1]).unwrap();
         let view = one.broadcast_to(&[huge, 1, 1]).unwrap();
@@ -9669,11 +9422,9 @@ mod tests {
         ));
     }
 
-    /// [`checked_gemm_batched_output_len`] 単体の境界値検証（PR #1810
-    /// codex-review P1 是正）。`batch_len * m * n` 自体は `usize` の
-    /// 範囲に収まっても、`f32` 要素込みのバイトサイズが `Vec` の
-    /// allocation 上限（`isize::MAX` バイト）を超える場合は
-    /// `ElementCountOverflow` を返す（実際の確保を試みない）。
+    /// [`checked_gemm_batched_output_len`] 単体の境界値検証。`batch_len * m * n` が `usize` に
+    /// 収まってもバイトサイズが `Vec` の allocation 上限（`isize::MAX`）を超えるなら
+    /// `ElementCountOverflow` を返す（実際の確保はしない）。
     #[test]
     fn checked_gemm_batched_output_len_rejects_byte_size_overflow() {
         let huge_batch = isize::MAX as usize / 4 + 1;

@@ -1,53 +1,33 @@
-//! 演算時（matmul・elementwise・reduction 等）の shape 検査（TASK-1.4c・#13）。
+//! 演算時（matmul・elementwise・reduction 等）の shape 検査。
 //!
-//! TASK-1.4a（#11）までの shape 検査は `Tensor` の生成・view 操作
-//! （`new`/`reshape`/`transpose`/`narrow`）に限られていた。本モジュールは
-//! 演算実行時の shape 検査を「shape のみ（`&[usize]`）を入力とする純粋
-//! 関数群」として提供する。`Tensor<T>` のメソッドにしない理由: 呼び出し元は
-//! `autodiff` の `Var`（テープ内 Tensor。#15・TASK-1.5）と backend 入口の
-//! `DeviceBuffer`（shape メタデータのみ保持し `Tensor<T>` 実体を持たない。
-//! `docs/public-api-design.md` §4.2 `BackendOps`）の両方であり、
-//! `Tensor` 実体を経由しない `DeviceBuffer` からも再利用できるようにする
-//! ためである。
+//! 演算実行時の shape 検査を「shape のみ（`&[usize]`）を入力とする純粋関数群」として提供する。
+//! `Tensor<T>` のメソッドにしないのは、呼び出し元が `autodiff` の `Var`（テープ内 Tensor）と backend 入口の
+//! `DeviceBuffer`（shape メタデータのみ保持し `Tensor<T>` 実体を持たない。`docs/public-api-design.md` §4.2
+//! `BackendOps`）の両方であり、`Tensor` 実体を経由しない `DeviceBuffer` からも再利用できるようにするため。
 //!
-//! 各関数は「検査 + 出力 shape の確定」を一体で行う（PoC-v2-1
-//! `tensor.rs` の「まず shape 検査を経て結果 shape を確定し、その後
-//! データを埋める」方針の踏襲。`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/`）。
-//! すべての経路が `Result` を返し、本番経路で `unwrap()`/`expect()` は
-//! 使わない（`.claude/rules/coding-rust.md`）。
+//! 各関数は「検査 + 出力 shape の確定」を一体で行う（まず shape 検査を経て結果 shape を確定し、その後
+//! データを埋める方針。`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/`）。すべての経路が `Result` を返し、
+//! 本番経路で `unwrap()`/`expect()` は使わない（`.claude/rules/coding-rust.md`）。
 //!
-//! ブロードキャスト規則（NumPy 互換）は #12（TASK-1.4b・`broadcast.rs`）の
-//! 成果物に委譲する。着手時点（TASK-1.4c）では #12 が未マージだったため
-//! `elementwise_out_shape` は一時的に厳密一致のみを検査していたが、#12 が
-//! caaf3c0 でマージ済みとなったため本イシュー（#22・TASK-1.6b）で
-//! `broadcast_shape` への委譲へ差し替える。
+//! ブロードキャスト規則（NumPy 互換）は `broadcast.rs` の `broadcast_shape` に委譲する。
 
 use crate::backend_ops::{Conv2dParams, Conv3dParams, Pool2dParams};
 use crate::broadcast::broadcast_shape;
 use crate::error::ShapeError;
 use crate::tensor::{checked_numel, checked_numel_for};
 
-/// matmul の 2 次元厳密版（`docs/public-api-design.md` §3.2）の出力 shape
-/// を検査・計算する。
+/// matmul の 2 次元厳密版（`docs/public-api-design.md` §3.2）の出力 shape を検査・計算する。
 ///
-/// バッチ対応前（イシュー #1715 以前）の `matmul_out_shape` 本体そのもの。
-/// 各バックエンドの GEMM カーネル入口（`backend-cpu`/`backend-cuda`/
-/// `backend-metal` の `gemm`/`gemm_checksum`/`gemm_fp32_strict_into`/
-/// `gemm_bias_act` 等）はバッチ次元を持たない 2 次元スライス
-/// （`BackendOps::gemm_batched` の既定合成実装がバッチをほどいた後の
-/// 各バッチ）のみを受け取るため、rank≠2 を明示的に拒否する本関数へ
-/// 移行済み（イシュー #1715。#1600 ツリー）。`matmul_out_shape`（本モジュール
-/// 下方）はバッチ次元を許容する一般化版であり、2 次元カーネル入口を
-/// 誤って rank≥3 で呼び出し「panic せず誤った結果を返す」経路を防ぐため
-/// 両者を分離している。
+/// 各バックエンドの GEMM カーネル入口（`gemm`/`gemm_checksum`/`gemm_fp32_strict_into`/`gemm_bias_act` 等）は
+/// バッチ次元を持たない 2 次元スライス（`BackendOps::gemm_batched` の既定合成実装がバッチをほどいた後の
+/// 各バッチ）のみを受け取るため、rank≠2 を明示的に拒否する本関数を使う。バッチを許容する一般化版
+/// `matmul_out_shape` と分離しているのは、2 次元カーネル入口を誤って rank≥3 で呼んで「panic せず
+/// 誤った結果を返す」経路を防ぐため。
 ///
-/// - `lhs`/`rhs` の rank が 2 でない場合 `ShapeError::RankMismatch`
-///   （`expected: 2`）を返す。
-/// - 内部次元（`lhs[1]` と `rhs[0]`）が一致しない場合
-///   `ShapeError::MatmulDimMismatch` を返す。
-/// - 出力 shape `[lhs[0], rhs[1]]` の要素数積のオーバーフローは
-///   `checked_numel`（`tensor.rs` と共有）で検査し
-///   `ShapeError::ElementCountOverflow` を返す。
+/// - `lhs`/`rhs` の rank が 2 でない場合 `ShapeError::RankMismatch`（`expected: 2`）。
+/// - 内部次元（`lhs[1]` と `rhs[0]`）が不一致の場合 `ShapeError::MatmulDimMismatch`。
+/// - 出力 shape `[lhs[0], rhs[1]]` の要素数積のオーバーフローは `checked_numel`（`tensor.rs` と共有）で
+///   検査し `ShapeError::ElementCountOverflow`。
 pub fn gemm_out_shape(lhs: &[usize], rhs: &[usize]) -> Result<Vec<usize>, ShapeError> {
     if lhs.len() != 2 {
         return Err(ShapeError::RankMismatch {
@@ -72,51 +52,38 @@ pub fn gemm_out_shape(lhs: &[usize], rhs: &[usize]) -> Result<Vec<usize>, ShapeE
     Ok(out)
 }
 
-/// matmul（rank≥2。バッチ次元は NumPy 互換ブロードキャスト。
-/// `docs/public-api-design.md` §3.2・spec REQ-9 2026-09-12 追記 Tier 1
-/// 「バッチ行列積」・`docs/compat-api-scope.md` §1.2）の出力 shape を
-/// 検査・計算する。
+/// matmul（rank≥2。バッチ次元は NumPy 互換ブロードキャスト。`docs/public-api-design.md` §3.2・
+/// `docs/compat-api-scope.md` §1.2）の出力 shape を検査・計算する。
 ///
-/// `fandhe_ai_autodiff::Var::matmul`（#15。イシュー #1715 でバッチ対応）・
-/// `BackendOps::gemm_batched`（既定合成実装。`backend_ops.rs`）から呼ばれ、
-/// カーネル実行前に呼び出し元が shape 前提を確認する契約点となる。
-/// **カーネル入口（各バックエンドの `gemm`/`gemm_checksum`/`gemm_bias_act`
-/// 等）はこの関数を呼ばない**（rank≥3 を誤って受理してしまうため）。
+/// `fandhe_ai_autodiff::Var::matmul`・`BackendOps::gemm_batched`（既定合成実装。`backend_ops.rs`）から
+/// 呼ばれ、カーネル実行前に呼び出し元が shape 前提を確認する契約点。**カーネル入口（各バックエンドの
+/// `gemm`/`gemm_checksum`/`gemm_bias_act` 等）はこの関数を呼ばない**（rank≥3 を誤って受理してしまうため）。
 /// カーネル入口は 2 次元厳密版 [`gemm_out_shape`] を使う。
 ///
-/// - `lhs`/`rhs` いずれかの rank が 2 未満の場合 `ShapeError::RankMismatch`
-///   （`expected: 2`）を返す（rank 2 同士の挙動・エラーは
-///   [`gemm_out_shape`] と完全に一致する）。
-/// - 内部次元（`lhs` の最終軸と `rhs` の最後から 2 番目の軸）が一致しない
-///   場合 `ShapeError::MatmulDimMismatch` を返す。
-/// - バッチ次元（先頭の rank−2 軸）は [`crate::broadcast::broadcast_shape`]
-///   で NumPy 互換ブロードキャストする（rank が異なる場合は短い方の先頭に
-///   暗黙の軸長 1 を補完。不一致は `ShapeError::BroadcastIncompatible` を
-///   そのまま伝播する）。
-/// - 出力 shape `batch ++ [m, n]` の要素数積のオーバーフローは
-///   `checked_numel` で検査し `ShapeError::ElementCountOverflow` を返す。
+/// - `lhs`/`rhs` いずれかの rank が 2 未満の場合 `ShapeError::RankMismatch`（`expected: 2`）
+///   （rank 2 同士の挙動・エラーは [`gemm_out_shape`] と完全に一致する）。
+/// - 内部次元（`lhs` の最終軸と `rhs` の最後から 2 番目の軸）が不一致の場合 `ShapeError::MatmulDimMismatch`。
+/// - バッチ次元（先頭の rank−2 軸）は [`crate::broadcast::broadcast_shape`] で NumPy 互換ブロードキャスト
+///   する（rank が異なる場合は短い方の先頭に暗黙の軸長 1 を補完。不一致の `ShapeError::BroadcastIncompatible`
+///   はそのまま伝播する）。
+/// - 出力 shape `batch ++ [m, n]` の要素数積のオーバーフローは `checked_numel` で検査し
+///   `ShapeError::ElementCountOverflow`。
 pub fn matmul_out_shape(lhs: &[usize], rhs: &[usize]) -> Result<Vec<usize>, ShapeError> {
     Ok(batched_matmul_plan(lhs, rhs)?.out_shape())
 }
 
 /// [`matmul_out_shape`] が検査済みの形状情報を保持する計画。
 ///
-/// バッチ行列積の実行（`BackendOps::gemm_batched` 既定合成実装・
-/// `CpuBackendOps::gemm_batched`・`matmul_vjp` のバッチ縮約）が共有する。
-/// `lhs_batch_shape`/`rhs_batch_shape` は各オペランド自身のバッチ形状
-/// （ブロードキャスト前）であり、出力バッチ添字から各オペランドの
-/// （ブロードキャスト後）フラット添字への写像に使う。
+/// バッチ行列積の実行（`BackendOps::gemm_batched` 既定合成実装・`CpuBackendOps::gemm_batched`・
+/// `matmul_vjp` のバッチ縮約）が共有する。`lhs_batch_shape`/`rhs_batch_shape` は各オペランド自身の
+/// （ブロードキャスト前の）バッチ形状で、出力バッチ添字から各オペランドの（ブロードキャスト後の）
+/// フラット添字への写像に使う。
 ///
-/// 全フィールドを非公開（`pub(self)` 相当）にし、構築は
-/// [`batched_matmul_plan`]（本モジュール内で不変条件を検査したうえで
-/// 構築する唯一の経路）に限定する。読み取りは下記のアクセサ経由のみ
-/// 許可し、フィールドを個別に差し替え可能な `pub` にしない（PR #1810
-/// codex-review 指摘。全フィールド `pub` だと呼び出し側が
-/// `batch_shape.clear()` 等で `lhs_batch_shape`／`rhs_batch_shape` より
-/// rank の小さい不整合な `batch_shape` を作れてしまい、その後
-/// `operand_batch_index` を呼ぶと `flat_index` 内の `rank -
-/// operand_shape.len()` が `usize` 減算アンダーフローして panic する
-/// （`.claude/rules/coding-rust.md` の本番経路 panic 禁止方針）ため）。
+/// 全フィールドを非公開にし、構築は [`batched_matmul_plan`]（不変条件を検査して構築する唯一の経路）に
+/// 限定する。フィールドが `pub` だと `batch_shape.clear()` 等で `lhs_batch_shape`／`rhs_batch_shape` より
+/// rank の小さい不整合な `batch_shape` を作れ、`operand_batch_index` の `flat_index` 内
+/// `rank - operand_shape.len()` が `usize` 減算アンダーフローで panic する
+/// （`.claude/rules/coding-rust.md` の本番経路 panic 禁止方針）ため、読み取りはアクセサ経由のみとする。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchedMatmulPlan {
     /// 出力のバッチ形状（`broadcast_shape(lhs_batch, rhs_batch)`）。
@@ -329,35 +296,22 @@ pub fn reduce_out_shape(shape: &[usize], dim: Option<usize>) -> Result<Vec<usize
     }
 }
 
-/// `flatten`（`Var::flatten`・`nn::Flatten`。イシュー #2065）の出力
-/// shape を検査・計算する。
+/// `flatten`（`Var::flatten`・`nn::Flatten`）の出力 shape を検査・計算する。
 ///
-/// PyTorch `torch.flatten(input, start_dim, end_dim)` と同じ規約で
-/// `[start_dim, end_dim]`（両端含む）の連続軸を 1 軸へ潰す。
-/// `Var::flatten`（`crates/autodiff/src/var.rs`）のインライン実装
-/// （イシュー #2065 以前）をそのまま切り出したもので、判定基準は
-/// 変更しない——`Var::flatten`（tape 経路）と新設
-/// `nn::Flatten::forward_host`（tape 不要経路。`compat::Sequential::
-/// predict` が使う）の両方から本関数を呼ぶことで、2 経路間の
-/// 判定基準が食い違う「判定迂回経路」を作らない（`Softmax::
-/// forward_host` が [`reduce_out_shape`] を tape 経路と共有する
-/// 既存パターンの踏襲。`.claude/rules/security.md` A08）。
+/// PyTorch `torch.flatten(input, start_dim, end_dim)` と同じ規約で `[start_dim, end_dim]`（両端含む）の
+/// 連続軸を 1 軸へ潰す。`Var::flatten`（tape 経路）と `nn::Flatten::forward_host`（tape 不要経路。
+/// `compat::Sequential::predict` が使う）の両方から本関数を呼ぶことで、2 経路間の判定基準が食い違う
+/// 「判定迂回経路」を作らない（`.claude/rules/security.md` A08）。
 ///
-/// - `shape` が rank 0（スカラー）の場合: `start_dim == 0 &&
-///   end_dim == 0` のみ許容し出力 shape `[1]` を返す（PyTorch の
-///   `torch.flatten` がスカラーを 1 要素ベクトルへ変換する挙動に
-///   揃える）。それ以外は `ShapeError::AxisOutOfRange { axis: end_dim,
-///   rank: 0 }` を返す。
+/// - `shape` が rank 0（スカラー）: `start_dim == 0 && end_dim == 0` のみ許容し出力 shape `[1]`
+///   （`torch.flatten` がスカラーを 1 要素ベクトルへ変換する挙動に揃える）。それ以外は
+///   `ShapeError::AxisOutOfRange { axis: end_dim, rank: 0 }`。
 /// - `end_dim >= rank` の場合 `ShapeError::AxisOutOfRange`。
-/// - `start_dim > end_dim` の場合 `ShapeError::AxisOutOfRange`
-///   （`axis: start_dim`）。
-/// - 潰す軸区間 `shape[start_dim..=end_dim]` の部分積は
-///   `checked_mul` で計算し、オーバーフロー時（ゼロ長軸を含む形状
-///   でも debug panic・release ラップを起こさないための境界検査。
-///   REQ-8 趣旨の境界検査。`.claude/rules/coding-rust.md`）
-///   `ShapeError::ElementCountOverflow` を返す。
-/// - 出力 shape は `shape[..start_dim]` ++ `[flattened]` ++
-///   `shape[end_dim + 1..]`。
+/// - `start_dim > end_dim` の場合 `ShapeError::AxisOutOfRange`（`axis: start_dim`）。
+/// - 潰す軸区間 `shape[start_dim..=end_dim]` の部分積は `checked_mul` で計算し、オーバーフロー時は
+///   `ShapeError::ElementCountOverflow`（ゼロ長軸を含む形状でも debug panic・release ラップを起こさない
+///   境界検査。REQ-8・`.claude/rules/coding-rust.md`）。
+/// - 出力 shape は `shape[..start_dim]` ++ `[flattened]` ++ `shape[end_dim + 1..]`。
 pub fn flatten_out_shape(
     shape: &[usize],
     start_dim: usize,
@@ -529,27 +483,19 @@ pub fn concat_out_shape(shapes: &[&[usize]], dim: usize) -> Result<Vec<usize>, S
     Ok(out)
 }
 
-/// `gather`（`Var::gather`／`index_select`。イシュー #1776）の出力
-/// shape を検査・計算する。`torch.gather` と同じ意味論: 出力 shape は
-/// `index_shape` そのもの（各出力位置ごとに `input` から 1 要素を
-/// 独立に読み出す）。
+/// `gather`（`Var::gather`／`index_select`）の出力 shape を検査・計算する。`torch.gather` と同じ意味論で、
+/// 出力 shape は `index_shape` そのもの（各出力位置ごとに `input` から 1 要素を独立に読み出す）。
 ///
-/// - `dim >= input_shape` の rank の場合 `ShapeError::AxisOutOfRange`
-///   （`input_shape` の rank を基準とする）。
-/// - `index_shape` の rank が `input_shape` と一致しない場合
-///   `ShapeError::RankMismatch`（`expected` は `input_shape` の rank）。
-/// - `dim` 軸以外の各軸で `input_shape[axis] != index_shape[axis]`
-///   の場合 `ShapeError::ShapeMismatch`（`lhs`=`input_shape`・
-///   `rhs`=`index_shape`）。`dim` 軸自体は `index_shape[dim]` が
-///   `input_shape[dim]` と異なってもよい（各出力位置の添字値が
-///   `input` の `dim` 軸範囲内かどうかは値検査〈呼び出し元が
-///   データを走査して行う〉の対象であり、本関数の shape 検査対象
-///   ではない）。
+/// - `dim >= input_shape` の rank の場合 `ShapeError::AxisOutOfRange`（`input_shape` の rank を基準）。
+/// - `index_shape` の rank が `input_shape` と一致しない場合 `ShapeError::RankMismatch`
+///   （`expected` は `input_shape` の rank）。
+/// - `dim` 軸以外の各軸で `input_shape[axis] != index_shape[axis]` の場合 `ShapeError::ShapeMismatch`
+///   （`lhs`=`input_shape`・`rhs`=`index_shape`）。`dim` 軸自体は `index_shape[dim]` が異なってもよい
+///   （添字値が `input` の `dim` 軸範囲内かは値検査〈呼び出し元がデータを走査して行う〉の対象で、
+///   本関数の shape 検査対象ではない）。
 ///
-/// 出力要素数は `index_shape` と同一のため、`concat_out_shape` と
-/// 異なり `checked_numel` によるオーバーフロー検査は不要（`index_shape`
-/// 自体が既に有効なテンソル shape として構築済みであることを呼び出し元
-/// が保証する）。
+/// 出力要素数は `index_shape` と同一のため `concat_out_shape` と異なり `checked_numel` の検査は不要
+/// （`index_shape` が既に有効なテンソル shape として構築済みであることを呼び出し元が保証する）。
 pub fn gather_out_shape(
     input_shape: &[usize],
     index_shape: &[usize],
@@ -633,35 +579,20 @@ pub fn scatter_out_shape(
     Ok(input_shape.to_vec())
 }
 
-/// `pad`（`Var::pad`。`torch.nn.functional.pad(mode='constant')` 相当。
-/// イシュー #1756）の出力 shape を検査・計算する。各軸を
-/// `(before, after)` だけ定数値で拡張する（負パディング・
-/// `reflect`／`replicate` モードは対象外。`docs/compat-feature-gap.md`
-/// 追補参照）。
+/// `pad`（`Var::pad`。`torch.nn.functional.pad(mode='constant')` 相当）の出力 shape を検査・計算する。
+/// 各軸を `(before, after)` だけ定数値で拡張する（負パディング・`reflect`／`replicate` モードは対象外。
+/// `docs/compat-feature-gap.md` 追補参照）。`pads` は先頭次元から順に対応する（PyTorch `F.pad` の
+/// 「末尾次元から逆順の平坦リスト」とは異なる意図的な設計）。
 ///
-/// - `pads.len() != shape` の rank の場合 `ShapeError::RankMismatch`
-///   （`expected`=`shape` の rank・`actual`=`pads.len()`）。rank 0
-///   （`shape` が空・`pads` も空）は恒等（空 `Vec` を返す）。
-/// - 各軸で `shape[axis] + before + after` を `checked_add` で 2 回
-///   検査し、オーバーフローする場合 `ShapeError::ElementCountOverflow`。
-/// - 最後に `checked_numel_for::<f32>`（`crate::tensor`。`randn`/`rand`
-///   等が使う単一情報源と同じ検査）で出力要素数積の `usize`
-///   オーバーフローに加え、`f32` で確保した場合のバイトサイズが
-///   `Vec` の allocation 上限（`isize::MAX` バイト）に収まるかも
-///   検査する。全バックエンド（CPU／CUDA／Metal／`autodiff::eval`）は
-///   `Tensor<f32>` を確保するため出力バッファは常に `f32` 単位であり、
-///   `checked_numel` 単体（`usize` 要素数積のみの検査）では
-///   `shape=[1]`・`pads=[(0, usize::MAX-1)]` のように要素数自体は
-///   オーバーフローしない shape を通過させてしまい、後続の
-///   `Vec::with_capacity(numel)` が `numel * size_of::<f32>() >
-///   isize::MAX` で capacity overflow パニックする（本番経路 panic
-///   禁止規約 `.claude/rules/coding-rust.md` に反する DoS 経路。
-///   `checked_numel_for` の doc と同じ理由。イシュー #1756・
-///   PR #1831 codex-review P1 是正）。
-///
-/// `pads` の各要素は先頭次元から順に対応する（PyTorch `F.pad` の
-/// 「末尾次元から逆順の平坦リスト」とは異なる意図的な設計。
-/// `docs/compat-feature-gap.md` 追補参照）。
+/// - `pads.len() != shape` の rank の場合 `ShapeError::RankMismatch`（`expected`=`shape` の rank・
+///   `actual`=`pads.len()`）。rank 0（`shape` も `pads` も空）は恒等（空 `Vec` を返す）。
+/// - 各軸で `shape[axis] + before + after` を `checked_add` で 2 回検査し、オーバーフローする場合
+///   `ShapeError::ElementCountOverflow`。
+/// - 最後に `checked_numel_for::<f32>`（`crate::tensor`。`randn`/`rand` 等と同じ単一情報源）で、出力要素数積の
+///   `usize` オーバーフローに加え `f32` 確保のバイトサイズが `isize::MAX` に収まるかも検査する。
+///   `checked_numel` 単体では `shape=[1]`・`pads=[(0, usize::MAX-1)]` のように要素数は収まる shape を通し、
+///   後続の `Vec::with_capacity` が capacity overflow で panic する DoS 経路になる
+///   （本番経路 panic 禁止方針 `.claude/rules/coding-rust.md`）。
 pub fn pad_out_shape(shape: &[usize], pads: &[(usize, usize)]) -> Result<Vec<usize>, ShapeError> {
     let rank = shape.len();
     if pads.len() != rank {
@@ -732,27 +663,16 @@ pub fn topk_out_shape(shape: &[usize], dim: usize, k: usize) -> Result<Vec<usize
     Ok(out)
 }
 
-/// LayerNorm／RMSNorm（イシュー #1596。`BackendOps::layer_norm`／
-/// `rmsnorm` の共通入口）が起動前に `(rows, hidden)` を導出するための
-/// shape 検査。CPU／CUDA／Metal の各 `BackendOps` 実装が本関数の結果を
-/// 再導出せず共有する単一情報源とする。`row_softmax_layout`
-/// （イシュー #1594）とは独立した関数とする——softmax は任意軸・非最終軸を
-/// `Ok(None)` で区別する契約だが、LayerNorm／RMSNorm は最終軸限定
-/// （PyTorch `nn.LayerNorm`／`nn.RMSNorm` の `normalized_shape` は
-/// 常に末尾次元群。多次元 `normalized_shape` は本イシューのスコープ外
-/// のため、`hidden` は最終軸 1 個に限定する）であり、非最終軸という
-/// 概念自体を持たないため `Option` を返す必要がない。
+/// LayerNorm／RMSNorm（`BackendOps::layer_norm`／`rmsnorm` の共通入口）が起動前に `(rows, hidden)` を
+/// 導出するための shape 検査。CPU／CUDA／Metal の各 `BackendOps` 実装が結果を再導出せず共有する
+/// 単一情報源とする。`row_softmax_layout` とは独立にしている: softmax は任意軸・非最終軸を `Ok(None)` で
+/// 区別する契約だが、LayerNorm／RMSNorm は最終軸限定（`hidden` は最終軸 1 個。多次元 `normalized_shape` は
+/// 対象外）で非最終軸という概念を持たず、`Option` を返す必要がない。
 ///
-/// - `shape` が rank 0（スカラー）の場合 `ShapeError::RankMismatch`
-///   （`expected: 1`）を返す（最終軸自体が存在しないため）。
-/// - `hidden = shape[rank-1]`（最終軸のサイズ）、`rows` は残りの
-///   先頭次元群の積（`shape[..rank-1]` の要素数積）とする。
-///   `checked_numel`（`Tensor::new` 等が使う単一情報源と同じ検査）で
-///   `usize` 範囲の乗算オーバーフローを検出し
-///   `ShapeError::ElementCountOverflow` を返す。`rows` を
-///   `numel / hidden` の除算ではなく先頭次元群の積として直接計算する
-///   ことで、`hidden == 0` のゼロ除算を経由しない（`row_softmax_layout`
-///   の `checked_div` 吸収より単純）。
+/// - `shape` が rank 0（スカラー）の場合 `ShapeError::RankMismatch`（`expected: 1`。最終軸自体が存在しない）。
+/// - `hidden = shape[rank-1]`、`rows` は先頭次元群の積（`shape[..rank-1]` の要素数積）。`checked_numel`
+///   （`Tensor::new` 等と同じ単一情報源）で乗算オーバーフローを検出し `ShapeError::ElementCountOverflow`。
+///   `numel / hidden` の除算ではなく積として直接計算するので、`hidden == 0` のゼロ除算を経由しない。
 pub fn row_norm_layout(shape: &[usize]) -> Result<(usize, usize), ShapeError> {
     let rank = shape.len();
     if rank == 0 {
@@ -766,35 +686,22 @@ pub fn row_norm_layout(shape: &[usize]) -> Result<(usize, usize), ShapeError> {
     Ok((rows, hidden))
 }
 
-/// BatchNorm1d／2d（`Var::batch_norm`／`batch_norm_infer`。PyTorch
-/// `nn.BatchNorm1d`／`BatchNorm2d` 相当。イシュー #1732・親 #1608）が
-/// 起動前に `(n, c, spatial)` を導出するための shape 検査。チャネル軸は
-/// 常に dim 1（NCHW／NCL 固定。`docs/conv-ops-design.md` と同じレイアウト
-/// 契約）。
+/// BatchNorm1d／2d（`Var::batch_norm`／`batch_norm_infer`。PyTorch `nn.BatchNorm1d`／`BatchNorm2d` 相当）が
+/// 起動前に `(n, c, spatial)` を導出するための shape 検査。チャネル軸は常に dim 1（NCHW／NCL 固定。
+/// `docs/conv-ops-design.md` と同じレイアウト契約）。
 ///
-/// - rank 2（`[N, C]`。`BatchNorm1d` の非空間入力）は `spatial = 1`。
-/// - rank 3（`[N, C, L]`。`BatchNorm1d` の空間入力）は `spatial = L`。
-/// - rank 4（`[N, C, H, W]`。`BatchNorm2d`）は `spatial = H*W`。
-///   `N`／`C`／`H`／`W` の**いずれか**が `0` の場合（`x` 全体が空テンソル
-///   になる場合）は積を計算せず `spatial = 0` を返す。**4 軸すべてが
-///   非ゼロの場合に限り** `checked_numel(&shape[2..])` で `usize`
-///   範囲の乗算オーバーフローを検出し `ShapeError::
-///   ElementCountOverflow` を返す（`H*W` だけでは `N`／`C` 側の `0` を
-///   反映できないため、`N=0, C=1, H=usize::MAX, W=2` のような有効な
-///   空テンソルが `H*W` 単体のオーバーフロー検査で不当に拒否される
-///   のを防ぐ。`interpolate_out_shape` の「非ゼロ次元のみ
-///   `checked_numel`」規約と同型。Cursor Bugbot 指摘・イシュー
-///   #1732・PR #1874 fix ループ）。
-/// - rank 5（`[N, C, D, H, W]`。`BatchNorm3d` 相当。#3819）は
-///   `spatial = D*H*W`。空テンソル・オーバーフローの扱いは rank 4 と同じ。
-/// - rank 0・1・6 以上は `ShapeError::RankMismatch`（`expected` は
-///   最も近い許容 rank。rank 0・1 は `2`、rank 6 以上は `5`）を返す。
+/// - rank 2（`[N, C]`）は `spatial = 1`、rank 3（`[N, C, L]`）は `spatial = L`。
+/// - rank 4（`[N, C, H, W]`。`BatchNorm2d`）は `spatial = H*W`、rank 5（`[N, C, D, H, W]`。`BatchNorm3d` 相当）は
+///   `spatial = D*H*W`。軸の**いずれか**が `0`（`x` 全体が空テンソル）なら積を計算せず `spatial = 0` を返す。
+///   **全軸が非ゼロの場合に限り** `checked_numel(&shape[2..])` で乗算オーバーフローを検出し
+///   `ShapeError::ElementCountOverflow`（`H*W` 単体の検査だと `N=0, C=1, H=usize::MAX, W=2` のような有効な
+///   空テンソルを不当に拒否するため。`interpolate_out_shape` の「非ゼロ次元のみ `checked_numel`」規約と同型）。
+/// - rank 0・1・6 以上は `ShapeError::RankMismatch`（`expected` は最も近い許容 rank。rank 0・1 は `2`、
+///   rank 6 以上は `5`）。
 ///
-/// `BatchNorm1d`／`BatchNorm2d` それぞれの rank 限定（1d はさらに
-/// rank 2/3 のみ・2d は rank 4 のみに絞る）は `nn::BatchNorm1d`／
-/// `BatchNorm2d` 側が検査する（`Var::batch_norm`／`batch_norm_infer`
-/// 自体は rank 2〜5 を一様に受理する）。`M = n * spatial`
-/// （チャネルごとの縮約要素数）の導出は呼び出し側の責務とする
+/// `BatchNorm1d`／`BatchNorm2d` それぞれの rank 限定（1d は rank 2/3 のみ・2d は rank 4 のみ）は
+/// `nn::BatchNorm1d`／`BatchNorm2d` 側が検査する（`Var::batch_norm`／`batch_norm_infer` 自体は rank 2〜5 を
+/// 一様に受理する）。`M = n * spatial`（チャネルごとの縮約要素数）の導出は呼び出し側の責務
 /// （train モードは `M <= 1` を追加で拒否する契約のため）。
 pub fn batch_norm_layout(shape: &[usize]) -> Result<(usize, usize, usize), ShapeError> {
     let rank = shape.len();
@@ -913,11 +820,8 @@ mod batch_norm_layout_tests {
         assert_eq!(batch_norm_layout(&[8, 3, 0, 5]).unwrap(), (8, 3, 0));
     }
 
-    /// `N=0` かつ空間軸（`H`）が巨大な rank-4 の空テンソルは、`H*W`
-    /// 単体では `usize` オーバーフローするが `x` 全体は空であり有効な
-    /// shape である。積を計算せず `spatial=0` を返す（`checked_numel`
-    /// を経由しない）ことを確認する（Cursor Bugbot 指摘・イシュー
-    /// #1732・PR #1874 fix ループ）。
+    /// `N=0` かつ空間軸（`H`）が巨大な rank-4 の空テンソルは、`H*W` 単体では `usize` オーバーフローするが
+    /// `x` 全体は空で有効な shape。積を計算せず `spatial=0` を返す（`checked_numel` を経由しない）ことを確認する。
     #[test]
     fn rank4_empty_leading_axis_with_huge_spatial_does_not_overflow() {
         assert_eq!(
@@ -989,79 +893,26 @@ pub fn row_softmax_layout(
     Ok(Some((rows, cols)))
 }
 
-/// `interpolate`（`Var::interpolate`。`torch.nn.functional.interpolate`
-/// 相当。イシュー #1757）の出力 shape を検査・計算する。空間軸は
-/// **末尾 `size.len()` 軸**（先頭の残り軸——batch／channel 等——は
-/// 素通しで shape のまま残る。`BackendOps::interpolate` doc 参照）。
+/// `interpolate`（`Var::interpolate`。`torch.nn.functional.interpolate` 相当）の出力 shape を検査・計算する。
+/// 空間軸は**末尾 `size.len()` 軸**で、先頭の残り軸（batch／channel 等）は素通しで残る（`BackendOps::interpolate` 参照）。
 ///
-/// - `size.is_empty()` の場合 `ShapeError::RankMismatch { expected: 1,
-///   actual: 0 }`（空間軸は最低 1 軸必要。[`row_norm_layout`] の
-///   rank-0 拒否と同じ「最小必要軸数」の表現方針を踏襲）。
-/// - `size.len() > shape.len()` の場合 `ShapeError::RankMismatch
-///   { expected: shape.len(), actual: size.len() }`（空間軸数が入力の
-///   rank を超えられない）。
-/// - 空間軸のいずれかで `shape[axis] == 0` または `size[i] == 0` の
-///   場合 `ShapeError::ShapeMismatch { lhs: shape.to_vec(), rhs:
-///   size.to_vec() }` を返す（新規 variant を追加せず既存の最も近い
-///   variant を流用する方針。`sort_out_shape`／`topk_out_shape` が
-///   `NarrowOutOfBounds` を流用するのと同じ判断）。添字式
-///   `src = (dst * in) / out`（整数除算）はゼロ除算を避けるため
-///   `out == 0` を、対応する `src` 座標が存在しないことを避けるため
-///   `in == 0` を、それぞれ事前に拒否する。**先頭の残り軸（空間軸
-///   以外）が 0 の空入力は許容する**（この場合出力も先頭軸が 0 の
-///   空 shape になるだけで、空間軸の走査自体が発生しないため）。
-/// - 出力 shape は `shape[..shape.len()-size.len()]`（先頭の残り軸を
-///   そのまま）に `size`（空間軸）を連結した形。要素数積のオーバー
-///   フローに加え、出力実体（`eval::interpolate_nearest`・CPU／CUDA／
-///   Metal 実装いずれも `f32` 出力）を確保した際のバイトサイズが
-///   `Vec` の allocation 上限（`isize::MAX` バイト）を超えないかも
-///   `checked_numel_for::<f32>`（`one_hot_out_shape` と同じ単一情報源）
-///   で検査する。要素数積が `usize` に収まっても、例えば入力
-///   `shape=[1]` を `size=[usize::MAX]` へ interpolate する場合の
-///   ように出力バイトサイズが超過する shape を確保前に拒否し、
-///   `ElementCountOverflow` を返す（本番経路 panic 禁止規約
-///   `.claude/rules/coding-rust.md` に反する capacity overflow
-///   panic の防止。イシュー #1834 codex-review P1 是正）。
-/// - 上記の `checked_numel_for::<f32>(&out)` は出力 shape**全体**の
-///   積（先頭軸のいずれかが `0` なら必ず `0`）しか検査しない。
-///   このため入力 `shape=[0, 3, 4]`・`size=[usize::MAX, 2]` のように
-///   **先頭の残り軸が `0` で空間軸（`size`）側が巨大な多軸**の組合せは
-///   出力 shape 全体の積が `0` に短絡し通過してしまう
-///   （`checked_mul` は `0 * x` を正確に `0` と評価でき overflow しない
-///   ため——PoC-v2-1 起源の `checked_numel` 自体は正しい。「飽和」では
-///   なく数学的に正しいゼロ）。しかし各バックエンド・ホスト参照実装が
-///   出力**全体**の要素数ではなく空間軸のみ・先頭軸を除いた部分の
-///   積（例: 行優先ストライドの再計算・空間平面サイズ）を個別に
-///   計算する経路を将来追加した場合、その部分積は `0` を含まないため
-///   `usize::MAX * 2` のように**真に `usize` 乗算がオーバーフロー**
-///   しうる（本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`
-///   に反する DoS 経路。`concat_out_shape`／`softmax_along` 等で既に
-///   発生した「先頭軸の `0` が部分積の overflow 検査を素通りさせる」
-///   bug と同型。`crates/autodiff/src/eval.rs` の
-///   `concat_empty_out_shape_overflow_tests`・
-///   `softmax_empty_tensor_overflow_tests` 参照）。よって単一情報源
-///   である本関数で**出力 shape のうち `0` でない次元のみを集めた
-///   列**に対しても `checked_numel`（`usize` 乗算オーバーフロー検査
-///   のみ）を追加適用し、あらゆる部分積（`0` を含む部分積は自明に
-///   `0` で安全）が `usize` 乗算として成立することまで検査する。
-///   `0` でない次元はすべて `1` 以上のため、それらの任意の部分列の積
-///   は全体（フィルタ後）の積以下になり、全体（フィルタ後）の積が
-///   `usize` に収まれば任意の部分積も必ず収まる（Cursor Bugbot 指摘。
-///   イシュー #1834）。
-///
-///   **`checked_numel_for::<f32>` ではなく `checked_numel` を使う
-///   理由**: バイトサイズ上限（`isize::MAX` バイト）検査は、その
-///   shape 丸ごとのバッファが実際に確保される場合にのみ意味を持つ。
-///   `out` 全体の要素数が `0`（先頭軸に `0` を含む）の場合は、
-///   `checked_numel_for::<f32>(&out)` が既に判定したとおり実際の
-///   バッファは確保されない（各バックエンド・ホスト参照実装は
-///   `numel == 0` で空 `Vec` を早期 return する契約）。よって単一の
-///   巨大な空間軸（例: `shape=[0, 1]` を `size=[usize::MAX]` へ
-///   interpolate。`crates/autodiff/tests/backward.rs::
-///   interpolate_nearest_backward_empty_leading_axis_with_huge_size_
-///   does_not_panic` が確立済みの契約）まで拒否するのは過剰であり、
-///   `nonzero_dims` 側は「`usize` 乗算として成立するか」のみを検査
-///   し、バイトサイズ上限は課さない。
+/// - `size.is_empty()` は `ShapeError::RankMismatch { expected: 1, actual: 0 }`（[`row_norm_layout`] の
+///   rank-0 拒否と同じ「最小必要軸数」の方針）。`size.len() > shape.len()` は
+///   `RankMismatch { expected: shape.len(), actual: size.len() }`。
+/// - 空間軸のいずれかで `shape[axis] == 0` または `size[i] == 0` は `ShapeError::ShapeMismatch
+///   { lhs: shape.to_vec(), rhs: size.to_vec() }`（新規 variant を足さず既存を流用する方針。`sort_out_shape`／
+///   `topk_out_shape` の `NarrowOutOfBounds` 流用と同じ）。添字式 `src = (dst * in) / out` のゼロ除算
+///   （`out == 0`）と対応する `src` の不在（`in == 0`）を避ける。**先頭の残り軸が 0 の空入力は許容する**。
+/// - 出力 shape は `shape[..shape.len()-size.len()]` ++ `size`。確保前に次の 2 つを検査し、違反は
+///   `ElementCountOverflow`（本番経路 panic 禁止方針 `.claude/rules/coding-rust.md`）。
+///   1. `checked_numel_for::<f32>(&out)`: `f32` 出力のバイトサイズが `isize::MAX` に収まること
+///      （`one_hot_out_shape` と同じ単一情報源。`shape=[1]`・`size=[usize::MAX]` を拒否する）。
+///   2. 出力 shape の `0` でない次元だけを集めた列への `checked_numel`: 1. は全体の積しか見ないため、先頭の
+///      残り軸が `0` で `size` 側が巨大な組（`shape=[0, 3, 4]`・`size=[usize::MAX, 2]` 等）が積 `0` に短絡して
+///      通る。空間軸のみの部分積を個別に計算する実装で `usize` 乗算が真にオーバーフローしうる。
+///      `0` でない次元はすべて 1 以上なので、フィルタ後の積が収まれば任意の部分積も収まる。バイトサイズ上限を
+///      課さないのは、`numel == 0` では実バッファを確保しない契約で、巨大な単一空間軸
+///      （`shape=[0, 1]`・`size=[usize::MAX]`）まで拒否すると過剰だから。
 pub fn interpolate_out_shape(shape: &[usize], size: &[usize]) -> Result<Vec<usize>, ShapeError> {
     let rank = shape.len();
     if size.is_empty() {
@@ -1246,37 +1097,21 @@ mod interpolate_out_shape_for_mode_tests {
     }
 }
 
-/// `one_hot`（`Var::one_hot`。PyTorch `F.one_hot`／TF `tf.one_hot` 相当。
-/// イシュー #1755）の出力 shape を検査・計算する。非微分演算（VJP は
-/// ゼロ扱い。`crates/autodiff/src/grad.rs::vjp` の `Op::OneHot` 分岐）
-/// であり、本関数は `index_shape`（クラス id を保持する整数値
-/// テンソルの shape）へ末尾軸として `num_classes` を付加した shape を
-/// 返す。`gather_out_shape` と異なり `index_shape` と `input_shape` を
-/// 突き合わせる対象が無いため rank 検査は不要。
+/// `one_hot`（`Var::one_hot`。PyTorch `F.one_hot`／TF `tf.one_hot` 相当）の出力 shape を検査・計算する。
+/// 非微分演算（VJP はゼロ扱い。`crates/autodiff/src/grad.rs::vjp` の `Op::OneHot` 分岐）で、`index_shape`
+/// （クラス id を保持する整数値テンソルの shape）へ末尾軸として `num_classes` を付加した shape を返す。
+/// `gather_out_shape` と異なり突き合わせる `input_shape` が無いため rank 検査は不要。
 ///
-/// - `num_classes == 0` の場合、付加される軸のサイズが 0 になり
-///   如何なる添字も範囲外になる（“0 個のクラスに 1 つを立てる”操作が
-///   意味を持たない）ため、新規 `ShapeError` variant を追加せず
-///   `ShapeError::IndexOutOfRange { dim: index_shape.len(), index: 0,
-///   dim_size: 0 }` を返す（`dim` は付加される軸の位置。既存
-///   `IndexOutOfRange` の「範囲外添字」という意味論を「`num_classes`
-///   軸そのものが空」というケースへ拡張する解釈）。
-/// - 出力 shape `index_shape ++ [num_classes]` の要素数積のオーバー
-///   フローは `checked_numel_for::<f32>` で検査し
-///   `ShapeError::ElementCountOverflow` を返す（`matmul_out_shape` 等の
-///   `checked_numel` 単体とは異なり、出力の実体が常に `Tensor<f32>`
-///   （`eval::one_hot`・CPU／CUDA／Metal 実装いずれも `f32` 出力）で
-///   あることを踏まえ、要素数積が `usize` に収まっても確保バイト数が
-///   `Vec` の allocation 上限（`isize::MAX` バイト）を超えるケース
-///   （例: `index_shape = [1]`・`num_classes = usize::MAX` は要素数積
-///   としては overflow しないが `f32` 4 バイト換算で必ず超過する）まで
-///   ここで一括検査する。`one_hot_out_shape` の戻り値は `Var::one_hot`・
-///   CPU（`gather_scatter.rs::one_hot`）・CUDA／Metal 各実装が
-///   「呼び出し元で検査済み」の前提で `Vec::with_capacity`／
-///   `vec![0f32; numel]` へそのまま渡す単一情報源のため、ここで
-///   バイトサイズまで検査しないと下流の確保が capacity overflow で
-///   panic しうる（本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`
-///   に反する DoS 経路。イシュー #1755・codex-review P1 是正）。
+/// - `num_classes == 0` は、付加軸のサイズが 0 で如何なる添字も範囲外になるため、新規 `ShapeError`
+///   variant を足さず `ShapeError::IndexOutOfRange { dim: index_shape.len(), index: 0, dim_size: 0 }`
+///   （`dim` は付加される軸の位置。「`num_classes` 軸そのものが空」へ意味論を拡張する解釈）。
+/// - 出力 shape `index_shape ++ [num_classes]` は `checked_numel_for::<f32>` で検査し、違反は
+///   `ShapeError::ElementCountOverflow`。出力は常に `Tensor<f32>`（`eval::one_hot`・CPU／CUDA／Metal
+///   いずれも `f32`）なので、要素数積が `usize` に収まっても確保バイト数が `isize::MAX` を超える形
+///   （`index_shape = [1]`・`num_classes = usize::MAX` 等）までここで検査する。戻り値は
+///   `Var::one_hot`・CPU（`gather_scatter.rs::one_hot`）・CUDA／Metal が「検査済み」の前提で
+///   `Vec::with_capacity`／`vec![0f32; numel]` へ渡す単一情報源のため、ここで検査しないと下流の確保が
+///   capacity overflow で panic しうる（本番経路 panic 禁止方針 `.claude/rules/coding-rust.md`）。
 pub fn one_hot_out_shape(
     index_shape: &[usize],
     num_classes: usize,
@@ -1294,29 +1129,23 @@ pub fn one_hot_out_shape(
     Ok(out)
 }
 
-/// Conv2d の出力空間長を計算する（PyTorch `ConvUtils.h::
-/// _conv_output_size` と同式。イシュー #1764・設計 `docs/conv-ops-
-/// design.md` §3／§4）:
+/// Conv2d の出力空間長を計算する（PyTorch `ConvUtils.h::_conv_output_size` と同式。設計
+/// `docs/conv-ops-design.md` §3／§4）:
 ///
 /// ```text
 /// conv_out_len(in, k, s, p, d) = floor((in + 2p − d(k−1) − 1) / s) + 1
 /// ```
 ///
-/// [`pool_out_len`]（pooling 用。イシュー #1728 で実装済み）と同式
-/// だが検査規則（padding 上限の有無）が異なるため別関数として定義し
+/// [`pool_out_len`]（pooling 用）と同式だが検査規則（padding 上限の有無）が異なるため、別関数として定義し
 /// 共有しない（設計 doc §4）。
 ///
-/// - `s == 0` または `k == 0` は呼び出し元（[`Conv2dParams::new`]）が
-///   構築時点で拒否する契約だが、本関数は `Conv2dParams` を経由しない
-///   直接呼び出しでも panic しないよう独立に検査し
+/// - `s == 0` または `k == 0` は呼び出し元（[`Conv2dParams::new`]）が構築時点で拒否する契約だが、
+///   `Conv2dParams` を経由しない直接呼び出しでも panic しないよう独立に検査し
 ///   [`ShapeError::ElementCountOverflow`] を返す。
-/// - 分子 `in + 2p − d(k−1) − 1` が負になる（カーネルの実効受容野が
-///   パディング済み入力を超える）場合は `checked_sub` で検出し
-///   [`ShapeError::ShapeMismatch`]（`lhs`＝パディング済み入力長・
-///   `rhs`＝実効受容野長）を返す（負分子拒否ゲート。設計 doc §3）。
-///   非負なら整数除算＝floor。
-/// - `2p`・`in + 2p`・`d(k−1)` の `usize` オーバーフローは
-///   `checked_mul`／`checked_add` で検査し
+/// - 分子 `in + 2p − d(k−1) − 1` が負（カーネルの実効受容野がパディング済み入力を超える）なら
+///   `checked_sub` で検出し [`ShapeError::ShapeMismatch`]（`lhs`＝パディング済み入力長・`rhs`＝実効受容野長。
+///   負分子拒否ゲート。設計 doc §3）を返す。非負なら整数除算＝floor。
+/// - `2p`・`in + 2p`・`d(k−1)` の `usize` オーバーフローは `checked_mul`／`checked_add` で検査し
 ///   [`ShapeError::ElementCountOverflow`] を返す。
 pub fn conv_out_len(
     in_len: usize,
@@ -1722,38 +1551,28 @@ mod conv3d_out_shape_tests {
     }
 }
 
-/// ConvTranspose2d（`Var::conv_transpose2d`。イシュー #2067・設計
-/// `docs/conv-ops-design.md` §15）の出力空間長を計算する（PyTorch
-/// `ConvUtils.h::_conv_input_size` と同式）:
+/// ConvTranspose2d（`Var::conv_transpose2d`。設計 `docs/conv-ops-design.md` §15）の出力空間長を計算する
+/// （PyTorch `ConvUtils.h::_conv_input_size` と同式）:
 ///
 /// ```text
 /// conv_transpose_out_len(in, k, s, p, d, op)
 ///   = (in − 1)·s − 2p + d·(k − 1) + op + 1
 /// ```
 ///
-/// 「転置畳み込みは通常畳み込みの随伴」という関係（設計 doc §15）から、
-/// `in`（転置畳み込みの入力長）を通常畳み込みの `out_len` とみなした
-/// 逆写像になっている。[`conv_out_len`] とは意図的に別関数として定義
-/// する（畳み込み方向が逆＝検査規則が異なるため）。
+/// 「転置畳み込みは通常畳み込みの随伴」（設計 doc §15）から、`in`（転置畳み込みの入力長）を通常畳み込みの
+/// `out_len` とみなした逆写像になっている。畳み込み方向が逆で検査規則が異なるため [`conv_out_len`] とは
+/// 別関数にしている。
 ///
 /// - `s == 0` または `k == 0` は [`ShapeError::ElementCountOverflow`]。
-/// - **`output_padding >= stride`（各軸独立）は
-///   [`ShapeError::ShapeMismatch`] で拒否する**（`lhs = [op]`・
-///   `rhs = [s]`）。PyTorch は `output_padding < max(stride, dilation)`
-///   まで許容するが、本実装は `col2im`（`BackendOps::col2im`。3
-///   バックエンド共通の override 契約）の `P` 軸（`conv_out_len(Hout)
-///   · conv_out_len(Wout)`）と forward の im2col 出力の `P` 軸
-///   （`H·W`）を一致させる必要があり、`op < s` を満たさないと
-///   `conv_out_len(Hout) ≠ H` になり不整合を起こす（`col2im` の `P`
-///   軸契約を `conv_out_len` から切り離す拡張は未実装。意図的な
-///   PyTorch 非互換。設計 doc §15「非互換」節・スコープ外追跡）。
-/// - `(in − 1)`・`(in − 1)·s`・`d·(k − 1)`・`+ op`・`+ 1` の `usize`
-///   オーバーフローは `checked_mul`／`checked_add` で
-///   [`ShapeError::ElementCountOverflow`] を返す。
-/// - `2p` の減算（`checked_sub`）が `None` または結果が `0` 以下
-///   （`Hout` は 1 以上を要求。PyTorch も出力長 0 以下を拒否する）に
-///   なる場合は [`ShapeError::ShapeMismatch`]（`lhs`＝減算前の値・
-///   `rhs`＝`2p`）を返す。
+/// - **`output_padding >= stride`（各軸独立）は [`ShapeError::ShapeMismatch`]（`lhs = [op]`・`rhs = [s]`）で
+///   拒否する**。PyTorch は `output_padding < max(stride, dilation)` まで許容するが、本実装は `col2im`
+///   （`BackendOps::col2im`。3 バックエンド共通の override 契約）の `P` 軸（`conv_out_len(Hout) ·
+///   conv_out_len(Wout)`）と forward の im2col 出力の `P` 軸（`H·W`）を一致させる必要があり、`op < s` でないと
+///   `conv_out_len(Hout) ≠ H` になる（意図的な PyTorch 非互換。設計 doc §15「非互換」節）。
+/// - `(in − 1)`・`(in − 1)·s`・`d·(k − 1)`・`+ op`・`+ 1` の `usize` オーバーフローは `checked_mul`／
+///   `checked_add` で [`ShapeError::ElementCountOverflow`]。
+/// - `2p` の減算（`checked_sub`）が `None` または結果が `0` 以下（`Hout` は 1 以上を要求。PyTorch も出力長
+///   0 以下を拒否する）の場合は [`ShapeError::ShapeMismatch`]（`lhs`＝減算前の値・`rhs`＝`2p`）。
 pub fn conv_transpose_out_len(
     in_len: usize,
     k: usize,
@@ -2443,11 +2262,9 @@ mod tests {
 
     #[test]
     fn elementwise_broadcast_overflow() {
-        // ブロードキャストは出力軸を入力の最大値まで拡張しうるため、
-        // 両入力自体は小さくても出力要素数が usize::MAX を超えうる
-        // （例: [1, big] と [big, 1] → [big, big]）。matmul_overflow と
-        // 同様に checked_numel でオーバーフロー検出されることを確認する
-        // （Cursor Bugbot 指摘対応。#22 PR #220）。
+        // ブロードキャストは出力軸を入力の最大値まで拡張しうるため、両入力が小さくても出力要素数が
+        // usize::MAX を超えうる（例: [1, big] と [big, 1] → [big, big]）。matmul_overflow と同様に
+        // checked_numel でオーバーフロー検出されることを確認する。
         let big = usize::MAX / 2 + 1;
         let err = elementwise_out_shape(&[1, big], &[big, 1]).unwrap_err();
         assert!(matches!(err, ShapeError::ElementCountOverflow));
@@ -2658,12 +2475,9 @@ mod tests {
         assert_eq!(out, Some((0, 4)));
     }
 
-    // codex-review 指摘（PR #1664）の回帰検証: `shape.iter().product()`
-    // の素朴な乗算は overflow を検出せず（release ビルドではラップして
-    // 誤った `numel` を返す）、本番経路 panic 禁止規約
-    // （`.claude/rules/coding-rust.md`）に反していた。`checked_numel`
-    // による検査で `ShapeError::ElementCountOverflow` を返すことを
-    // 確認する。
+    // `shape.iter().product()` の素朴な乗算は overflow を検出せず（release ではラップして誤った `numel` を
+    // 返す）、本番経路 panic 禁止方針（`.claude/rules/coding-rust.md`）に反する。`checked_numel` の検査で
+    // `ShapeError::ElementCountOverflow` を返すことを確認する。
     #[test]
     fn row_softmax_layout_element_count_overflow_is_typed_error() {
         let err = row_softmax_layout(&[usize::MAX, 2], 1).unwrap_err();
@@ -2910,14 +2724,10 @@ mod tests {
 
     #[test]
     fn pad_out_shape_rejects_byte_size_overflow_without_numel_overflow() {
-        // `shape=[1]`・`pads=[(0, usize::MAX-1)]` は `usize` の要素数積
-        // （`checked_numel`）としてはオーバーフローしない
-        // （`1 + (usize::MAX-1) = usize::MAX`）が、`f32`（4 バイト）で
-        // 確保すると `numel * 4` が `isize::MAX` バイトを大幅に超える。
-        // `checked_numel_for::<f32>` によるバイトサイズ検査がなければ
-        // ここを通過し、後続の `Vec::with_capacity` が capacity
-        // overflow で panic する（PR #1831 codex-review P1 是正の
-        // 回帰テスト）。
+        // `shape=[1]`・`pads=[(0, usize::MAX-1)]` は `usize` の要素数積（`checked_numel`）としては
+        // オーバーフローしない（`1 + (usize::MAX-1) = usize::MAX`）が、`f32`（4 バイト）で確保すると
+        // `numel * 4` が `isize::MAX` バイトを大幅に超える。`checked_numel_for::<f32>` のバイトサイズ検査が
+        // なければここを通過し、後続の `Vec::with_capacity` が capacity overflow で panic する。
         let err = pad_out_shape(&[1], &[(0, usize::MAX - 1)]).unwrap_err();
         assert!(matches!(err, ShapeError::ElementCountOverflow));
     }
@@ -3085,27 +2895,19 @@ mod tests {
 
     #[test]
     fn interpolate_out_shape_rejects_byte_size_overflow_without_numel_overflow() {
-        // 入力 shape=[1] を size=[usize::MAX] へ interpolate する場合、
-        // 出力の要素数積 `1 * usize::MAX = usize::MAX` は `usize` の乗算
-        // オーバーフローとしては検出されない（`checked_numel` 単体では
-        // 通過する）が、`f32`（4 バイト）換算のバイトサイズは必ず
-        // `isize::MAX` を超えるため `checked_numel_for::<f32>` が
-        // `ElementCountOverflow` を返す（イシュー #1834 codex-review
-        // P1 是正: `Vec::with_capacity` の capacity overflow panic を
-        // 防ぐ）。
+        // 入力 shape=[1] を size=[usize::MAX] へ interpolate する場合、出力の要素数積 `1 * usize::MAX` は
+        // `checked_numel` 単体では通過するが、`f32`（4 バイト）換算のバイトサイズは必ず `isize::MAX` を超える
+        // ため `checked_numel_for::<f32>` が `ElementCountOverflow` を返す（`Vec::with_capacity` の
+        // capacity overflow panic を防ぐ）。
         let err = interpolate_out_shape(&[1], &[usize::MAX]).unwrap_err();
         assert_eq!(err, ShapeError::ElementCountOverflow);
     }
 
     #[test]
     fn interpolate_out_shape_rejects_empty_leading_axis_with_huge_multi_axis_size() {
-        // Cursor Bugbot 指摘（イシュー #1834・PR #1834 レビュー）の
-        // 回帰テスト。先頭の残り軸（batch）が `0` の空入力に対して
-        // 空間軸（`size`）側を巨大な多軸にした場合、出力 shape
-        // `[0, usize::MAX, 2]` **全体**の要素数積は先頭の `0` に短絡し
-        // `0` になる（`checked_numel_for::<f32>(&out)` 単体は通過する）。
-        // しかし `0` 次元を除いた部分積（`usize::MAX * 2`）は overflow
-        // するため、新設した `nonzero_dims` 検査が
+        // 先頭の残り軸（batch）が `0` の空入力に対し、空間軸（`size`）側が巨大な多軸だと出力 shape
+        // `[0, usize::MAX, 2]` **全体**の積は先頭の `0` に短絡し、`checked_numel_for::<f32>(&out)` 単体は通過する。
+        // `0` 次元を除いた部分積（`usize::MAX * 2`）は overflow するため、`nonzero_dims` 検査が
         // `ElementCountOverflow` を返すことを確認する。
         let err = interpolate_out_shape(&[0, 3, 4], &[usize::MAX, 2]).unwrap_err();
         assert_eq!(err, ShapeError::ElementCountOverflow);
@@ -3167,15 +2969,11 @@ mod tests {
         assert_eq!(err, ShapeError::ElementCountOverflow);
     }
 
-    // codex-review P1 是正（イシュー #1755）の回帰: `index_shape = [1]`・
-    // `num_classes = usize::MAX` は要素数積（`1 * usize::MAX`）としては
-    // `usize` オーバーフローしない（`checked_numel` 単体では通過する）が、
-    // `f32` 4 バイト換算の確保バイト数は `isize::MAX` を大幅に超える。
-    // `checked_numel_for::<f32>` による検査でここが拒否されることを
-    // 確認し、下流（`Var::one_hot`・`eval::one_hot`・CPU
-    // `gather_scatter::one_hot` 等）の `Vec::with_capacity`／
-    // `vec![0f32; numel]` が capacity overflow で panic する経路を
-    // 塞げていることを担保する。
+    // `index_shape = [1]`・`num_classes = usize::MAX` は要素数積としては `usize` オーバーフローしない
+    // （`checked_numel` 単体では通過する）が、`f32` 4 バイト換算の確保バイト数は `isize::MAX` を大幅に超える。
+    // `checked_numel_for::<f32>` の検査で拒否され、下流（`Var::one_hot`・`eval::one_hot`・CPU
+    // `gather_scatter::one_hot` 等）の `Vec::with_capacity`／`vec![0f32; numel]` が capacity overflow で
+    // panic する経路を塞げていることを担保する。
     #[test]
     fn one_hot_out_shape_byte_size_overflow_without_element_count_overflow() {
         let err = one_hot_out_shape(&[1], usize::MAX).unwrap_err();
