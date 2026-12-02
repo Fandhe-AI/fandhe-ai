@@ -1,49 +1,24 @@
-//! `median`／`kthvalue`／`quantile`／`nansum`／`nanmean` のホスト参照カーネルの
-//! **単一情報源**（イシュー #2637・親 #2625。実装記録は
-//! `docs/autodiff-stat-reduce-ops-decision.md`）。
+//! `median`／`kthvalue`／`quantile`／`nansum`／`nanmean` のホスト参照カーネルの**単一情報源**
+//! （`docs/autodiff-stat-reduce-ops-decision.md`）。
 //!
-//! # 役割と呼び出し元
+//! `autodiff::stat_reduce_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）・`autodiff::grad` の VJP・
+//! `backend-cpu` の `stat_*` が本モジュールを直接呼ぶ。順序規則・NaN 規則・アキュムレータ契約をクレート間で複製しない。
+//! `autodiff::create_graph`（二階微分）は [`quantile_select_host`] で `quantile` の選択位置・重みを取り、子テープの定数マスクへ写す。
 //!
-//! - `autodiff::stat_reduce_ops`（`BackendOps` が `Unsupported` のときの
-//!   ホストフォールバック）・`autodiff::grad`（`median(None)`・`quantile`・
-//!   `nansum`・`nanmean` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::stat_*` がいずれも本モジュールの関数を直接呼ぶ。順序規則・
-//!   NaN 規則・アキュムレータ契約をクレート間で複製せず、乖離を構造的に排除する
-//!   （`cumulative.rs`・`fft.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - `autodiff::create_graph`（二階微分。イシュー #3790）は [`quantile_select_host`] で
-//!   `quantile` の選択位置・重みを取り、子テープの定数マスクへ写す。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の
-//!   `Unsupported` から autodiff 側がこのホスト実装へフォールバックする。
+//! # 契約
 //!
-//! # 順序の契約（独自契約）
-//!
-//! lane（縮約軸 1 本）内の順序は `BackendOps::sort` の順序契約と同じ: 昇順・
-//! **安定**（同値は元添字の昇順）・NaN は任意の非 NaN より大きい・`±0` は同値。
-//! 実装は lane ごとの添字バッファの安定ソート（`sort_by`）で、
-//! `select_nth_unstable` は使わない（タイの索引が非決定的になるため）。PyTorch は
-//! `kthvalue`／`median` のタイ時の索引を規定しておらず、本実装は上記の安定順で
-//! 決定的に返す（PyTorch の実測とタイ時の索引が一致することは保証しない）。
-//!
-//! # 数値契約
-//!
-//! - 選択系（`kthvalue`・`median`・`quantile` の `Lower`／`Higher`／`Nearest`）は
-//!   算術を含まず、値は入力要素と bit 一致する。FMA 契約・`f64` 契約は非該当。
-//! - `nansum`／`nanmean` は lane ごとに要素を `f64` へ昇格して添字昇順に逐次加算し、
-//!   最後に 1 回だけ `f32` へ downcast する（長軸縮約の `f64` アキュムレータ契約）。
-//!   `nanmean` は `f64` のまま `和 ÷ 非 NaN 個数` を計算してから 1 回 downcast する。
-//! - `quantile` の rank は PyTorch 2.14.0 の実測に合わせ **`f64` で
-//!   `f64::from(q) * (n - 1)`** を計算する（`f32` の積に丸めると離散モードで選ぶ要素が
-//!   ずれる。決定記録 §3）。補間は `f64` で PyTorch
-//!   の `lerp` と同じ 2 分岐を計算し 1 回 downcast する。`mul_add` は使わず、
-//!   matmul 系 FMA 契約には触れない。
-//! - 非有限入力は事前に拒否せず伝播する（`cumsum`・FFT と同じ）。
+//! - **順序**: lane 内は `BackendOps::sort` と同じ（昇順・**安定**・NaN は任意の非 NaN より大きい・`±0` は同値）。安定ソート（`sort_by`）で
+//!   実装し、タイの索引が非決定的になる `select_nth_unstable` は使わない。PyTorch のタイ時の索引との一致は保証しない。
+//! - **選択系**（`kthvalue`・`median`・`quantile` の `Lower`／`Higher`／`Nearest`）は算術を含まず、値は入力と bit 一致。
+//! - **`nansum`／`nanmean`**: lane ごとに `f64` へ昇格して添字昇順に逐次加算し、最後に 1 回だけ `f32` へ downcast する。
+//! - **`quantile`**: rank は PyTorch 2.14.0 の実測に合わせ `f64` で `f64::from(q) * (n - 1)` を計算する（`f32` の積に丸めると離散モードで
+//!   選ぶ要素がずれる。決定記録 §3）。補間は `f64` で PyTorch の `lerp` と同じ 2 分岐を計算し 1 回 downcast する。
+//! - `mul_add` は使わず、非有限入力は拒否せず伝播する。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状・`dim` の検査は [`stat_layout`] に集約し、確保より前に `dim` 範囲・要素数・
-//! バイト数・作業バッファの `checked_mul` を検査して型付きエラーで拒否する。
-//! カーネルは入力スライス長も再検査し、索引は `i32::try_from`（無検査 `as i32` を
-//! 使わない）で変換する。`unsafe`／`get_unchecked` は使わない。
+//! [`stat_layout`] が確保前に `dim` 範囲・要素数・バイト数・作業バッファの `checked_mul` を検査して拒否する。カーネルは入力長を再検査し、
+//! 索引は `i32::try_from` で変換する。`unsafe`／`get_unchecked` は使わない。
 
 use std::cmp::Ordering;
 

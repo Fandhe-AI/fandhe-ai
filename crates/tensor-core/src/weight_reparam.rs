@@ -1,42 +1,28 @@
 //! 重み再パラメータ化（`weight_norm`・`spectral_norm`）のホスト参照カーネルの**単一情報源**
-//! （イシュー #2646・親 #2625「Phase 4」・ルート #2499。実装記録は
-//! `docs/autodiff-lrn-weight-reparam-decision.md`）。
+//! （`docs/autodiff-lrn-weight-reparam-decision.md`）。
 //!
-//! # 役割と呼び出し元
-//!
-//! - `autodiff::weight_reparam_ops`（`BackendOps::{weight_norm_forward, spectral_norm_forward}` が
-//!   `Unsupported` のときのホストフォールバック・`SpectralNormState` の power iteration）・
-//!   `autodiff::grad`（`Op::WeightNorm`／`Op::SpectralNorm` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps` の override がいずれも本モジュールの関数を直接呼ぶ。軸の扱い・アキュムレータ
-//!   契約をクレート間で複製しない。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外（`BackendOps` 既定の `Unsupported` から
-//!   ホストへフォールバックする）。
+//! `autodiff::weight_reparam_ops`（`BackendOps::{weight_norm_forward, spectral_norm_forward}` が `Unsupported` のときのホストフォールバック・
+//! `SpectralNormState` の power iteration）・`autodiff::grad` の VJP・`backend-cpu` の override が本モジュールを直接呼ぶ。
+//! 軸の扱い・アキュムレータ契約をクレート間で複製しない。
 //!
 //! # weight_norm
 //!
-//! `w = v · (g / ‖v‖)`。`‖v‖` は `dim` 以外の全軸の L2（`dim = None` はテンソル全体。PyTorch の
-//! `dim=-1`）。グループ（`dim` の各添字）ごとに `n = sqrt(Σ (f64)v²)`（昇格してから二乗・index 順）、
-//! `w = v · (g / n)` を `f64` で計算して 1 回 downcast する。式順は PyTorch（`v * (g / norm)`）に揃え、
-//! `‖v‖ = 0` 時の非有限クラスを一致させる（拒否せず伝播）。`g` の shape は [`norm_except_dim_shape`]
-//! と完全一致のみ受理する（`Some(dim)` は keepdim 形・`None` は rank 0）。
-//! VJP は `dot = Σ up·v`（要素積は `f32` で確定してから `f64` へ昇格・index 順）、`dg = dot/n`、
-//! `dv = (g/n)·up − (g·dot/n³)·v`（`f64`・1 回 downcast）。
-//! 軸は permute コピーせず `(outer, axis_len, inner)` 分解でグループ番号を求める。
+//! `w = v · (g / ‖v‖)`。`‖v‖` は `dim` 以外の全軸の L2（`dim = None` はテンソル全体。PyTorch の `dim=-1`）。グループ（`dim` の各添字）ごとに
+//! `n = sqrt(Σ (f64)v²)`（昇格してから二乗・index 順）、`w` を `f64` で計算して 1 回 downcast する。式順は PyTorch（`v * (g / norm)`）に揃え、
+//! `‖v‖ = 0` 時の非有限クラスを一致させる（拒否せず伝播）。`g` の shape は [`norm_except_dim_shape`] と完全一致のみ受理する。
+//! VJP は `dot = Σ up·v`（要素積は `f32` で確定してから `f64` へ昇格）、`dg = dot/n`、`dv = (g/n)·up − (g·dot/n³)·v`。
 //!
 //! # spectral_norm
 //!
-//! `W_mat` は「`dim` を先頭へ出して残りを元の順で平坦化」した `[h, w]`（行 `i` = `dim` 添字、列
-//! `j = outer·inner_len + inner`。permute コピー不要）。power iteration は `u ← normalize(W v)` →
-//! `v ← normalize(Wᵀ u)` の順（**u が先**。PyTorch `_power_method`）で、行列ベクトル積・ノルムは
-//! `f64` 蓄積・各反復の `u`／`v` は `f32` で保持する。`normalize(x) = x / max(‖x‖, eps)`
-//! （`F.normalize`。`+ eps` ではない）。`σ = uᵀ W_mat v` は `f64` 蓄積、`out = W / σ` は `f64` 除算・
-//! 1 回 downcast。`σ = 0` は拒否せず伝播。VJP は `s = Σ up·W`（要素積 `f32` 確定 → `f64` 蓄積）、
-//! `dW_ij = up_ij/σ − (s/σ²)·u_i·v_j`（`u`／`v` は定数。PyTorch も buffer の clone で勾配を流さない）。
+//! `W_mat` は「`dim` を先頭へ出して残りを元の順で平坦化」した `[h, w]`。power iteration は `u ← normalize(W v)` → `v ← normalize(Wᵀ u)` の順
+//! （**u が先**。PyTorch `_power_method`）で、行列ベクトル積・ノルムは `f64` 蓄積、各反復の `u`／`v` は `f32` で保持する。
+//! `normalize(x) = x / max(‖x‖, eps)`（`+ eps` ではない）。`σ = uᵀ W_mat v` は `f64` 蓄積、`out = W / σ` は `f64` 除算・1 回 downcast。`σ = 0` は
+//! 拒否せず伝播。VJP は `s = Σ up·W`、`dW_ij = up_ij/σ − (s/σ²)·u_i·v_j`（`u`／`v` は定数。PyTorch も buffer の clone で勾配を流さない）。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状は各 `*_layout` が確保前に `checked_numel_for` で検査し、スライス長・`u`／`v`／`g` の長さを
-//! レイアウトと照合して型付きエラーで返す。`unsafe`／`get_unchecked` は使わない。
+//! 各 `*_layout` が確保前に `checked_numel_for` で形状を検査し、スライス長・`u`／`v`／`g` の長さをレイアウトと照合して型付きエラーで返す。
+//! `unsafe`／`get_unchecked` は使わない。
 
 use crate::error::ShapeError;
 use crate::tensor::{checked_numel, checked_numel_for};

@@ -1,29 +1,25 @@
 //! デバイス常駐 KV（K-3）の引数型と、3 バックエンド共通の検証関数
-//! （イシュー #3111・親 #3108。設計正本
-//! `docs/device-resident-kv-paged-attention-design.md` §2・§3・§4・§7）。
+//! （設計正本 `docs/device-resident-kv-paged-attention-design.md` §2・§3・§4・§7）。
 //!
 //! # 役割と責務境界
 //!
 //! [`crate::BackendOps::paged_kv_append`]・[`crate::BackendOps::paged_attention_forward`]
-//! （およびその `_tracked` 版）が受ける引数の型（[`PagedKvLayout`]・
-//! [`PagedAttentionArgs`]）と、FFI（CUDA launch・Metal encode）や CPU 参照の
-//! 計算に入る**前**に必ず通す pure 検証関数
-//! （[`validate_paged_kv_append`]・[`validate_paged_attention`]）を置く。
-//! `backend-cpu`・`backend-cuda`・`backend-metal` の 3 実装はすべて同じ関数を
-//! 呼ぶので、検査の抜けがバックエンド間でずれない（OWASP A03・A04）。
-//! ページテーブルそのもの（空きブロック管理・巻き戻し）はホストの
-//! `autodiff::nn::paged_kv::BlockTable` が持ち、本モジュールは関与しない。
+//! （および `_tracked` 版）が受ける引数の型（[`PagedKvLayout`]・[`PagedAttentionArgs`]）と、FFI
+//! （CUDA launch・Metal encode）や CPU 参照の計算に入る**前**に通す pure 検証関数
+//! （[`validate_paged_kv_append`]・[`validate_paged_attention`]）を置く。`backend-cpu`・`backend-cuda`・
+//! `backend-metal` の 3 実装が同じ関数を呼ぶので、検査の抜けがバックエンド間でずれない（OWASP A03・A04）。
+//! ページテーブル（空きブロック管理・巻き戻し）はホストの `autodiff::nn::paged_kv::BlockTable` が持ち、
+//! 本モジュールは関与しない。
 //!
 //! # プールとスロット写像
 //!
 //! K／V プールとも `[num_blocks, block_size, E]` の行優先 `f32`。論理位置の行は
-//! 「トークン行番号 = `block_id · block_size + pos % block_size`」で表し、追記は
-//! この行番号の列（スロット写像 `slot_mapping`）で書き先を指す。
+//! 「トークン行番号 = `block_id · block_size + pos % block_size`」で、追記はこの行番号の列
+//! （`slot_mapping`）で書き先を指す。
 //!
 //! # 安全性
 //!
-//! 本モジュールは `unsafe` を持たない。すべての算術は `checked_*` で行い、超過は
-//! panic でなく [`BackendError::InvalidArgument`] を返す。
+//! `unsafe` を持たない。算術はすべて `checked_*` で、超過は panic でなく [`BackendError::InvalidArgument`] を返す。
 
 use crate::device::BackendError;
 

@@ -1,42 +1,25 @@
 //! `cummax`／`cummin`／`logcumsumexp` のホスト参照カーネルの**単一情報源**
-//! （イシュー #2636・親 #2625。実装記録は
-//! `docs/autodiff-cumulative-ops-decision.md`）。
+//! （`docs/autodiff-cumulative-ops-decision.md`）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::cumulative_ops`（`BackendOps` が `Unsupported` のときの
-//!   ホストフォールバック）・`autodiff::grad`（`logcumsumexp` の VJP）・
-//!   `backend-cpu` の `CpuBackendOps::scan_cummax`／`scan_cummin`／
-//!   `scan_logcumsumexp` がいずれも本モジュールの関数を直接呼ぶ。走査順・
-//!   タイ／NaN 規則・アキュムレータ契約をクレート間で複製せず、乖離を構造的に
-//!   排除する（`fft.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の
-//!   `Unsupported` から autodiff 側がこのホスト実装へフォールバックする。
+//! `autodiff::cumulative_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）・`autodiff::grad`（`logcumsumexp` の VJP）・
+//! `backend-cpu` の `scan_cummax`／`scan_cummin`／`scan_logcumsumexp` が本モジュールを直接呼ぶ。走査順・タイ／NaN 規則・
+//! アキュムレータ契約をクレート間で複製しない（`fft.rs` と同じ方式）。
 //!
 //! # 数値契約
 //!
-//! - `cummax`／`cummin` は算術を含まない比較・選択のみ（値は入力の要素そのもの
-//!   で bit 一致）。lane（`dim` 以外の軸の組）ごとに `dim` 昇順の逐次走査。
-//!   更新規則は PyTorch 2.14.0 の実測（`tests/fixtures/cumulative-pytorch-
-//!   reference/`）に合わせる: 現在値 `cur` が NaN でなければ `x >= cur`
-//!   （`cummin` は `x <= cur`）または `x` が NaN のとき `cur = x`・索引を更新
-//!   する（**タイは後勝ち**）。`cur` が NaN になった後は NaN 入力でのみ索引が
-//!   更新される（NaN は伝播）。
-//! - `logcumsumexp` は lane ごとに `f64` アキュムレータを持ち、
-//!   `acc = log_add_exp(acc, x)` の各時点を `f32` へ 1 回だけ downcast して
-//!   書き出す（downcast 値は読み戻さない。cumsum の `f64` アキュムレータ契約の
-//!   拡張）。`exp`／`ln_1p` は libm 依存のため、クレート間 bit 同一は受入条件に
-//!   しない（REQ-2 統一複合判定で比較）。`mul_add` は使わず、matmul 系 FMA
-//!   契約には触れない。
-//! - 非有限入力は事前に拒否せず伝播する（`cumsum`・FFT と同じ）。
+//! - `cummax`／`cummin` は比較・選択のみ（値は入力と bit 一致）。lane（`dim` 以外の軸の組）ごとに `dim` 昇順に逐次走査する。
+//!   更新規則は PyTorch 2.14.0 の実測（`tests/fixtures/cumulative-pytorch-reference/`）に合わせる: `cur` が NaN でなければ
+//!   `x >= cur`（`cummin` は `x <= cur`）または `x` が NaN のとき `cur = x` と索引を更新（**タイは後勝ち**）。`cur` が NaN 後は NaN 入力でのみ更新。
+//! - `logcumsumexp` は lane ごとに `f64` アキュムレータを持ち、`acc = log_add_exp(acc, x)` の各時点を `f32` へ 1 回だけ downcast して書く
+//!   （downcast 値は読み戻さない）。`exp`／`ln_1p` は libm 依存で、クレート間 bit 同一は求めず REQ-2 統一複合判定で比較する。
+//! - `mul_add` は使わない。非有限入力は拒否せず伝播する（`cumsum`・FFT と同じ）。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状・`dim` の検査は [`cumulative_layout`] に集約し、確保より前に `dim` 範囲
-//! と要素数／バイト数の `checked_mul` を検査して型付きエラー（[`ShapeError`]）で
-//! 拒否する。カーネルは入力スライス長も再検査し、`cummax`／`cummin` の索引は
-//! `i32::try_from`（無検査 `as i32` を使わない）で変換する。`unsafe`／
-//! `get_unchecked` は使わない。
+//! [`cumulative_layout`] が確保前に `dim` 範囲と要素数／バイト数の `checked_mul` を検査し、[`ShapeError`] で拒否する。
+//! カーネルは入力長を再検査し、索引は `i32::try_from` で変換する。`unsafe`／`get_unchecked` は使わない。
 
 use crate::error::ShapeError;
 use crate::ops_shape::reduce_out_shape;
@@ -576,7 +559,7 @@ mod tests {
                 );
             }
         }
-        // 旧実装は誤る（[1,1]）ことを固定し、回帰テストが検出力を持つことを示す。
+        // `logcumsumexp_vjp_legacy` は誤る（[1,1]）ことを固定し、回帰テストが検出力を持つことを示す。
         assert_eq!(
             logcumsumexp_vjp_legacy(&[1e30, 1e30], &[0.0, 1.0], &l2),
             vec![1.0, 1.0]
@@ -625,7 +608,7 @@ mod tests {
 
     #[test]
     fn vjp_matches_legacy_on_ordinary_inputs_and_nonfinite_classes() {
-        // 決定的な LCG。通常入力では旧実装と REQ-2 複合判定内で一致する。
+        // 決定的な LCG。通常入力では `logcumsumexp_vjp_legacy` と REQ-2 複合判定内で一致する。
         let mut s = 0x1234_5678_u64;
         let mut rnd = move || {
             s = s
@@ -657,7 +640,7 @@ mod tests {
             }
         }
         eprintln!("legacy bit diff: {bit_diff}/{total}, max ulp {max_ulp}");
-        // 非有限: NaN／有限のクラスが旧実装と一致する。
+        // 非有限: NaN／有限のクラスが `logcumsumexp_vjp_legacy` と一致する。
         let nan = f32::NAN;
         for x in [
             vec![1.0_f32, nan, 2.0],

@@ -1,45 +1,28 @@
-//! `histc`／`bincount`／`searchsorted`／`bucketize` のホスト参照カーネルの
-//! **単一情報源**（イシュー #2638・親 #2625。実装記録は
-//! `docs/autodiff-binning-ops-decision.md`）。
+//! `histc`／`bincount`／`searchsorted`／`bucketize` のホスト参照カーネルの**単一情報源**
+//! （`docs/autodiff-binning-ops-decision.md`）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::binning_ops`（`BackendOps` が `Unsupported` のときのホスト
-//!   フォールバック）と `backend-cpu` の `CpuBackendOps::binning_*` がいずれも本
-//!   モジュールの関数を直接呼ぶ。範囲決定・ビン添字の算術・探索手順・アキュムレータ
-//!   契約をクレート間で複製せず、乖離を構造的に排除する（`stat_reduce.rs`・
-//!   `cumulative.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - 4 演算はすべて**非微分**（出力は整数のカウント・索引、または勾配を持たない
-//!   ヒストグラム）で、VJP・tape ノードを持たない（決定記録 §5）。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の
-//!   `Unsupported` から autodiff 側がこのホスト実装へフォールバックする。
+//! `autodiff::binning_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）と `backend-cpu` の
+//! `CpuBackendOps::binning_*` が本モジュールを直接呼ぶ。範囲決定・ビン添字の算術・探索手順・アキュムレータ契約を
+//! クレート間で複製しない（`stat_reduce.rs`・`cumulative.rs` と同じ方式）。4 演算はすべて非微分で VJP・tape ノードを持たない。
 //!
 //! # 数値契約
 //!
-//! - `histc` は ATen（`aten/src/ATen/native/cpu/HistogramKernel.cpp`・`histc` の
-//!   `LINEAR_INTERPOLATION`。局所探索なし）と同じ手順を **`f32` のまま同じ演算順**で
-//!   再現する: ① 範囲決定（`min == max` なら入力の最小・最大、なお等しければ ±1。`f64`）→
-//!   ② 左右端を `torch.linspace` の端点と同じ `f32` 算術で確定（`start + step * 0`・
-//!   `end - step * 0`。幅が `f32` で溢れると `step = inf` で両端が NaN になり全要素が
-//!   無視される。PyTorch の実測と一致）→ ③ 要素ごとに
-//!   `trunc((x - left) * bins / (right - left))` でビンを決める → ④ `x == right` は最終ビン。
-//!   `f64` で添字を計算すると境界要素のビンがずれる。`mul_add` は使わず matmul 系 FMA 契約には
-//!   触れない。カウントは `u64` で数え最後に 1 回だけ `f32` へ変換する。
-//! - `bincount`（重みなし）は整数カウント。重みあり版は **`f64` アキュムレータ**へ入力順に
-//!   加算して最後に 1 回 `f32` へ downcast する（長軸縮約の `f64` 契約。PyTorch は `f32`
-//!   逐次加算の見込みで、意図的な差。比較は REQ-2 統一複合判定）。非有限重みは伝播する。
-//! - `searchsorted`／`bucketize` は PyTorch の二分探索手順（`cus_lower_bound`／
-//!   `cus_upper_bound`: 中点 `start + (end - start) / 2`・`!(mid >= v)`／`!(mid > v)` で右へ）を
-//!   そのまま再現する。重複・NaN・未ソート列でも結果が PyTorch と一致し、結果は常に
-//!   `[0, len]` 内に収まる（未ソート列は検査しない）。
+//! - `histc` は ATen の `histc`（`LINEAR_INTERPOLATION`）と同じ手順を **`f32` のまま同じ演算順**で再現する:
+//!   範囲決定（`min == max` なら入力の最小・最大、なお等しければ ±1。`f64`）→ 左右端を `torch.linspace` の端点と同じ
+//!   `f32` 算術で確定 → `trunc((x - left) * bins / (right - left))` でビン決定 → `x == right` は最終ビン。
+//!   `f64` で添字を計算すると境界要素のビンがずれる。幅が `f32` で溢れると両端が NaN になり全要素が無視される（PyTorch 同様）。
+//! - `bincount` の重みあり版は **`f64` アキュムレータ**へ入力順に加算して 1 回だけ `f32` へ downcast する
+//!   （PyTorch は `f32` 逐次加算の見込みで意図的な差。比較は REQ-2 統一複合判定）。非有限重みは伝播する。
+//! - `searchsorted`／`bucketize` は PyTorch の二分探索（`cus_lower_bound`／`cus_upper_bound`）を再現し、重複・NaN・
+//!   未ソート列でも PyTorch と一致して常に `[0, len]` 内に収まる（未ソート列は検査しない）。`mul_add` は使わない。
 //!
 //! # 境界検査（REQ-8・OWASP A03／A04）
 //!
-//! 形状・要素数・バイト数は `checked_mul`／`isize::MAX` で確保前に検査する。出力長が入力値
-//! や引数に依存する箇所（`bincount` の最大値・`minlength`、`histc` の `bins`）は、全要素の
-//! 検証 → `checked_add`／`usize::try_from` → バイト数検査 → `Vec::try_reserve_exact` の順で、
-//! 確保失敗を abort ではなく型付きエラーにする。索引は `i32::try_from`（無検査 `as` を
-//! 使わない）。`unsafe`／`get_unchecked`／本番経路の `unwrap`／`expect` は使わない。
+//! 形状・要素数・バイト数は `checked_mul`／`isize::MAX` で確保前に検査する。出力長が入力値や引数に依存する箇所
+//! （`bincount` の最大値・`minlength`、`histc` の `bins`）は、全要素の検証 → `checked_add`／`usize::try_from` → バイト数検査 →
+//! `Vec::try_reserve_exact` の順で、確保失敗を abort でなく型付きエラーにする。`unsafe`／`get_unchecked`／本番経路の `unwrap` は使わない。
 
 use std::cmp::Ordering;
 

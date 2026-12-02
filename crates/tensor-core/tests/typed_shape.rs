@@ -1,54 +1,25 @@
-//! `fandhe_ai_tensor_core::typed`（TASK-10.1c・#100）の型レベル shape 検証テスト整備。
+//! `fandhe_ai_tensor_core::typed` の型レベル shape 検証テスト。
 //!
-//! `typed.rs` 内 `#[cfg(test)] mod tests`（#99・eca971b）は非公開フィールド
-//! （`inner`）にアクセス可能なモジュール内白箱テストであり、`typed` を
-//! 消費する外部クレートの視点（`pub` 経由でのみ到達可能な API）を検証して
-//! いない。本ファイルはその境界を埋める統合テストとして、以下の観点を
-//! 追加する（`tensor_views.rs` と同様、モジュール内テストと重複しない
-//! 「複数 API の組合せ・外部消費者視点」観点に限定する）。
+//! `typed.rs` 内の `#[cfg(test)] mod tests` は非公開フィールド（`inner`）に触れる白箱テストで、`typed` を消費する
+//! 外部クレートの視点（`pub` 経由でのみ到達できる API）を検証しない。本ファイルは `tensor_views.rs` と同様、
+//! モジュール内テストと重複しない「複数 API の組合せ・外部消費者視点」に限る。
 //!
-//! - 公開 API のみで `FixedVec`/`FixedMat`/`BatchedFeatures` の
-//!   構築・変換・型付き演算合成が完結すること（非公開フィールドに一切
-//!   触れずに到達可能であることの実証）。
-//! - `BatchedFeatures` のモジュールドキュメントが明記する設計判断
-//!   （batch 次元は意図的に型パラメータへ含めない実行時次元。v1 PoC-7・
-//!   REQ-10 受け入れ基準の教訓）を、異なる batch サイズが同一の型付き
-//!   パイプラインを通ることで実証する。
-//! - `add_bias_with` の出力 shape 再検査（型と実体の乖離を防ぐ二重防御。
-//!   REQ-8 のカーネル境界検査規約と同趣旨）。`matmul_with` 側は #99 の
-//!   `matmul_with_rejects_kernel_output_shape_mismatch` で検証済みだが、
-//!   `add_bias_with` 側は未検証だったため対称に追加する。
-//! - `kernel` クロージャが `Err` を返した場合の `?` 伝播経路
-//!   （`matmul_with`/`add_bias_with` とも）。
-//! - `BatchedFeatures::from_tensor` への rank-3 入力（既存テストは
-//!   rank-1 のみを検証していたため、rank 不一致の別パターンを補う）。
-//! - `matmul_with`/`add_bias_with` の出力バッチ次元再検査。`kernel` が
-//!   特徴次元は正しいがバッチ次元だけ誤った出力を返す壊れ方は、特徴
-//!   次元のみを見る `from_tensor` の再検査では検出できなかった
-//!   （実装レビュー #100 指摘。バッチ不一致は `ShapeError::ShapeMismatch`
-//!   で拒否する対称ケースを補う）。
+//! - 公開 API のみで `FixedVec`/`FixedMat`/`BatchedFeatures` の構築・変換・型付き演算合成が完結すること。
+//! - 異なる batch サイズが同一の型付きパイプラインを通ること（`BatchedFeatures` は batch 次元を意図的に
+//!   型パラメータへ含めない実行時次元とする設計判断）。
+//! - `matmul_with`/`add_bias_with` の出力 shape・バッチ次元の再検査（型と実体の乖離を防ぐ二重防御。REQ-8 の
+//!   カーネル境界検査規約と同趣旨）。`kernel` が特徴次元は正しくバッチ次元だけ誤った出力を返す壊れ方は、
+//!   特徴次元のみを見る `from_tensor` の再検査では検出できない。不一致は `ShapeError::ShapeMismatch` で拒否する。
+//! - `kernel` クロージャが `Err` を返した場合の `?` 伝播経路。
+//! - `BatchedFeatures::from_tensor` への rank-3 入力（rank 不一致の別パターン）。
 //!
-//! CI（self-hosted）は `docs/spec`（submodule）を checkout しないため、
-//! 本ファイルは `docs/spec` 配下のいかなるファイルにも依存しない。
+//! CI（self-hosted）は `docs/spec`（submodule）を checkout しないため、`docs/spec` 配下のファイルに依存しない。
 //!
-//! # コンパイルエラー実証手法の検討（受け入れ条件対応）
+//! # コンパイルエラーの実証手法
 //!
-//! 受け入れ条件「コンパイル成功／失敗の両ケース（trybuild 等の手法検討
-//! 含む）のテストを整備する」について、`trybuild` の採用を検討したが
-//! 見送った。理由:
-//!
-//! - `trybuild` は許容依存 8 区分（`.claude/rules/deps-policy.md`）に
-//!   含まれておらず、新規追加はユーザー承認が必須（同ファイル「バージョン
-//!   固定」節）。本タスク単独でのユーザー承認取得は範囲外。
-//! - `typed.rs` の `compile_fail` doctest 3 ケース（#99・eca971b で追加
-//!   済み）で「内側次元不一致」「bias 次元不一致」「転置形の取り違え」の
-//!   3 パターンを追加依存ゼロで実証できており、`trybuild` 固有の利点
-//!   （stderr メッセージの厳密比較・複数ケースの一括実行）は本クレートの
-//!   現行スコープでは必須ではない。
-//!
-//! 結論として `compile_fail` doctest を継続採用する。`trybuild` 導入が
-//! 将来的に必要になった場合（例: エラーメッセージの回帰検知強化）は、
-//! 依存追加としてユーザー承認を得たうえで別タスクで検討する
+//! `trybuild` は許容依存 8 区分（`.claude/rules/deps-policy.md`）に含まれず、追加にはユーザー承認が要るため採らない。
+//! `typed.rs` の `compile_fail` doctest 3 ケース（内側次元不一致・bias 次元不一致・転置形の取り違え）で追加依存ゼロの
+//! まま実証できる。エラーメッセージの回帰検知が要る場合は、依存追加の承認を得て別タスクで検討する
 //! （`.claude/rules/out-of-scope-tracking.md` 準拠）。
 
 use fandhe_ai_tensor_core::typed::{BatchedFeatures, FixedMat, FixedVec};

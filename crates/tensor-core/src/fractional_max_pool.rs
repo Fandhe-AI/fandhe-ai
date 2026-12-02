@@ -1,34 +1,27 @@
-//! FractionalMaxPool2d／3d の窓表とホスト参照カーネルの**単一情報源**（イシュー #3826・親 #3749。
-//! 設計・実装記録は `docs/autodiff-pool3d-ops-decision.md` §20・§24）。
+//! FractionalMaxPool2d／3d の窓表とホスト参照カーネルの**単一情報源**
+//! （`docs/autodiff-pool3d-ops-decision.md` §20・§24）。
 //!
 //! # 役割と呼び出し元
 //!
-//! - `autodiff::fractional_max_pool_ops`（標本の検証・窓表の構築・`BackendOps` が `Unsupported`
-//!   のときのホストフォールバック）と `backend-cpu` の
-//!   `CpuBackendOps::fractional_max_pool{2,3}d_windows` が本モジュールの関数を直接呼ぶ。
+//! - `autodiff::fractional_max_pool_ops`（標本の検証・窓表の構築・`Unsupported` のときのホストフォールバック）と
+//!   `backend-cpu` の `fractional_max_pool{2,3}d_windows` が本モジュールを直接呼ぶ。
 //! - 窓は乱数標本から**ホストで 1 回だけ**整数の start 配列へ確定し、`BackendOps` には整数の
-//!   [`FractionalMaxPoolWindows`] だけを渡す。GPU 側で窓の式を計算し直さないため、同じ標本なら
-//!   バックエンド間で値と索引が bit 一致する（§20.5）。標本の生成そのもの（`rng::rand`）は
-//!   本モジュールの責務外で、parity の軸にならない。
-//! - CUDA／Metal の専用カーネルは対象外（`BackendOps` 既定の `Unsupported` から autodiff 側が
-//!   本ホスト実装へフォールバックする。GPU 実機 parity は #3860／#3861）。
+//!   [`FractionalMaxPoolWindows`] だけを渡す。GPU 側で窓の式を計算し直さないため、同じ標本ならバックエンド間で
+//!   値と索引が bit 一致する（§20.5）。標本の生成（`rng::rand`）は本モジュールの責務外。
 //!
 //! # 数値契約
 //!
-//! - **窓表**: PyTorch ATen の `generate_intervals` と同じ式を **f32 演算**で評価する
-//!   （Q1(a)）。`alpha = (in - k) / (out - 1)`（`out > 1` のときだけ）、
-//!   `seq[i] = (int)((i + sample) · alpha) - (int)(sample · alpha)`（`i < out - 1`）、
-//!   `seq[out - 1] = in - k`。`int` 化は 0 方向への切り捨て。加算と乗算は別々に丸め、
-//!   `mul_add` は使わない（FMA 契約は不変）。
+//! - **窓表**: PyTorch ATen の `generate_intervals` と同じ式を **f32 演算**で評価する。
+//!   `alpha = (in - k) / (out - 1)`（`out > 1` のときだけ）、`seq[i] = (int)((i + sample) · alpha) - (int)(sample · alpha)`
+//!   （`i < out - 1`）、`seq[out - 1] = in - k`。`int` 化は 0 方向への切り捨て。加算と乗算は別々に丸め、`mul_add` は使わない。
 //! - **選択**: 窓内を row-major で走査し、更新条件は `v > best || (v.is_nan() && !best.is_nan())`
-//!   （タイ先勝ち・窓内で最初の NaN の索引が残る。PyTorch は最後の NaN）。値は入力要素と bit 一致。
-//!   索引は `(n, c)` 平面内 flat 添字（`i32`）。
+//!   （タイ先勝ち・窓内で最初の NaN の索引が残る。PyTorch は最後の NaN）。値は入力と bit 一致、索引は
+//!   `(n, c)` 平面内 flat 添字（`i32`）。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! rank・空間軸 0・`kernel`／`output` 0・実行可能性・出力要素数・索引上限・標本の shape と範囲を
-//! 確保より前に検査し、各 start は `start + k <= in` を `checked_add` で再検査する。
-//! 座標は手動で範囲検査し、`unsafe`／`get_unchecked` は使わない。
+//! rank・空間軸 0・`kernel`／`output` 0・実行可能性・出力要素数・索引上限・標本の shape と範囲を確保前に検査し、
+//! 各 start は `start + k <= in` を `checked_add` で再検査する。座標は手動で範囲検査し、`unsafe`／`get_unchecked` は使わない。
 
 use std::fmt;
 

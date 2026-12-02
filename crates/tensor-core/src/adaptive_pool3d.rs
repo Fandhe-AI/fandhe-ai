@@ -1,32 +1,24 @@
 //! 3D Adaptive プーリング（`adaptive_avg_pool3d`／`adaptive_max_pool3d`）のホスト参照カーネルの
-//! **単一情報源**（イシュー #3823・親 #3747。設計・実装記録は
-//! `docs/autodiff-pool3d-ops-decision.md` §18・§21）。
+//! **単一情報源**（`docs/autodiff-pool3d-ops-decision.md` §18・§21）。
 //!
 //! # 役割と呼び出し元
 //!
 //! - `autodiff::adaptive_pool3d_ops`（`BackendOps` が `Unsupported` のときのホストフォールバック）・
-//!   `autodiff::grad`（`Op::AdaptiveAvgPool3d` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::adaptive_pool3d_avg`／`adaptive_pool3d_max` がいずれも本モジュールの関数を
+//!   `autodiff::grad` の VJP・`backend-cpu` の `adaptive_pool3d_avg`／`adaptive_pool3d_max` が本モジュールを
 //!   直接呼ぶ。窓の走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製しない
-//!   （[`crate::pool3d`] と同じ「共有可能な層に一本化する」方式）。
-//! - 窓は軸ごとに [`crate::adaptive_window`]（2D 版と共有する単一情報源）で求める。
-//! - CUDA／Metal の専用カーネルは本イシューの対象外で、`BackendOps` 既定の `Unsupported` から
-//!   autodiff 側が本ホスト実装へフォールバックする（GPU 実機 parity は #3860／#3861）。
+//!   （[`crate::pool3d`] と同じ方式）。窓は軸ごとに [`crate::adaptive_window`]（2D 版と共有）で求める。
 //!
 //! # 数値契約
 //!
-//! - **Max**: 窓内を `kd` 外側 → `kh` → `kw` 内側の row-major で走査し、更新条件は
-//!   `v > best || (v.is_nan() && !best.is_nan())`（タイ先勝ち・窓内で最初の NaN の索引が残る）。
-//!   値は入力要素と bit 一致。索引は `(n, c)` 平面内 flat 添字 `d·H·W + h·W + w`（`i32`）。
-//! - **Avg**: 窓内を row-major で `f64` へ昇格して逐次加算し、`f64` の窓要素数で除算して
-//!   1 回だけ `f32` へ downcast する。[`adaptive_avg_pool3d_vjp_host`] は出力 major 走査で
-//!   `f64` 配列へ加算し 1 回 downcast する。`mul_add` は使わない（FMA 契約は不変）。
+//! - **Max**: `kd`→`kh`→`kw` の row-major で走査し、更新条件は `v > best || (v.is_nan() && !best.is_nan())`
+//!   （タイ先勝ち・窓内で最初の NaN の索引が残る）。値は入力と bit 一致、索引は `(n, c)` 平面内 flat 添字（`i32`）。
+//! - **Avg**: 窓内を row-major で `f64` へ昇格して逐次加算し、窓要素数で除して 1 回だけ `f32` へ downcast。
+//!   [`adaptive_avg_pool3d_vjp_host`] は出力 major 走査で `f64` 配列へ加算し 1 回 downcast。`mul_add` は使わない。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状は [`adaptive_pool3d_layout`] に集約し、確保より前に rank・空間軸 0・`output_size` 0・
-//! 要素数／バイト数を検査する。カーネルは入力スライス長を再検査し、座標を手動で範囲検査する。
-//! 索引は `i32::try_from`。`unsafe`／`get_unchecked` は使わない。
+//! [`adaptive_pool3d_layout`] が確保前に rank・空間軸 0・`output_size` 0・要素数／バイト数を検査し、
+//! カーネルは入力長を再検査して座標を手動で範囲検査する。索引は `i32::try_from`。`unsafe`／`get_unchecked` は使わない。
 
 use crate::error::ShapeError;
 use crate::ops_shape::{adaptive_pool3d_out_shape, adaptive_window};

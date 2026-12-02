@@ -1,51 +1,26 @@
-//! `rfft`／`irfft`／`fft`／`ifft` のホスト参照カーネルと正規化種別
-//! [`FftNorm`] の**単一情報源**（イシュー #2631・#2632・親 #2630。設計は
-//! `docs/autodiff-fft-design.md` 案 B・実装記録は
-//! `docs/autodiff-fft-ops-decision.md`）。
+//! `rfft`／`irfft`／`fft`／`ifft` のホスト参照カーネルと正規化種別 [`FftNorm`] の**単一情報源**
+//! （設計は `docs/autodiff-fft-design.md` 案 B・実装記録は `docs/autodiff-fft-ops-decision.md`）。
 //!
-//! `fft`／`ifft`（c2c）の 4 カーネル（`fft_host`／`ifft_host`／`fft_vjp_host`／
-//! `ifft_vjp_host`）は符号 σ とスケール c だけが異なる 1 本の非公開コアで
-//! 実装し、随伴（共役転置・`n` 倍なし・二重スケールなし）を構造的に満たす。
-//!
-//! `stft`／`istft`（イシュー #2633）は子モジュール `stft` に置き、フレーム
-//! ごとの変換は上記の `rfft`／`irfft` カーネルを `[B·T, n_fft]` レイアウトで
-//! 呼ぶだけにする（窓掛け・端パディング・重畳加算・包絡除算の添字計算と
-//! `f64` アキュムレータ契約は同モジュールのドキュメントが正）。
-//!
-//! # 役割と呼び出し元
-//!
-//! - `autodiff::fft_ops`（`BackendOps` が `Unsupported` のときのホスト
-//!   フォールバック）・`autodiff::grad`（VJP）・`backend-cpu` の
-//!   `CpuBackendOps::fft_rfft`／`fft_irfft` がいずれも本モジュールの関数を
-//!   直接呼ぶ。座標・twiddle・総和順序をクレート間で複製せず乖離を構造的に
-//!   排除する（`interpolate.rs` と同じ「共有可能な層に一本化する」方式）。
-//! - 複素数は末尾次元 2 の `f32` 実テンソル対 `(re, im)`
-//!   （`torch.view_as_real` と同レイアウト）で表す。complex dtype は
-//!   非目標のまま（`docs/tensor-core-sparse-complex-decision.md` §6）。
+//! `autodiff::fft_ops`（`Unsupported` のときのホストフォールバック）・`autodiff::grad`（VJP）・`backend-cpu` の `fft_rfft`／`fft_irfft` が
+//! 本モジュールを直接呼ぶ。座標・twiddle・総和順序をクレート間で複製しない（`interpolate.rs` と同じ方式）。`fft`／`ifft`（c2c）の 4 カーネルは
+//! 符号 σ とスケール c だけが異なる 1 本の非公開コアで実装し、随伴（共役転置・`n` 倍なし・二重スケールなし）を構造的に満たす。
+//! `stft`／`istft` は子モジュール `stft` に置き、フレームごとの変換は `rfft`／`irfft` カーネルを `[B·T, n_fft]` レイアウトで呼ぶ。
+//! 複素数は末尾次元 2 の `f32` 実テンソル対 `(re, im)`（`torch.view_as_real` と同レイアウト）で、complex dtype は非目標
+//! （`docs/tensor-core-sparse-complex-decision.md` §6）。
 //!
 //! # 数値契約（`docs/autodiff-fft-design.md` §4・§6）
 //!
-//! - 内部は `f64` で**逐次・固定順序**に蓄積し、出力時に 1 回だけ `f32` へ
-//!   downcast する。蓄積は素の `acc += a * b`（`mul_add` を使わない。`f64`
-//!   内部精度のため FMA の有無は REQ-2 統一複合判定の範囲内。matmul 系の
-//!   FMA 契約には触れない）。同一入力は run-to-run で bit 決定的。
-//! - twiddle は長さ `n` の `(cos, sin)` 表を 1 変換につき 1 回だけ作り、
-//!   `(k·j) mod n` の添字で引く（添字は増分更新で、乗算オーバーフローを
-//!   構造的に避ける）。整数個の 1/4 turn と 1/2 turn は `sin_cos` を使わず
-//!   厳密値（`0`／`±1`）を格納する。`sin_cos` は `libm` 依存のため、
-//!   クレート間 bit 同一は受入条件にしない。
-//! - DC と（`n` 偶数の）Nyquist の虚部は**蓄積結果ではなくリテラル
-//!   `+0.0`** を書き込む（rfft forward・irfft VJP）。厳密 twiddle に加えた
-//!   実装上の補強で、`-0.0` と非有限入力での `inf·0 = NaN` を避ける。
-//! - 非有限入力は事前に拒否せず伝播する（設計 §6）。
-//! - 計算量は 1 レーンあたり O(n²)（直接 DFT。O(n log n) 化は対象外）。
+//! - 内部は `f64` で**逐次・固定順序**に蓄積し、出力時に 1 回だけ `f32` へ downcast する（素の `acc += a * b`・`mul_add` 不使用）。
+//!   同一入力は run-to-run で bit 決定的。計算量は 1 レーンあたり O(n²)（直接 DFT）。
+//! - twiddle は長さ `n` の `(cos, sin)` 表を 1 変換につき 1 回作り、`(k·j) mod n` の添字（増分更新）で引く。整数個の 1/4 turn と 1/2 turn は
+//!   `sin_cos` を使わず厳密値（`0`／`±1`）を格納する。`sin_cos` は `libm` 依存のため、クレート間 bit 同一は求めない。
+//! - DC と（`n` 偶数の）Nyquist の虚部は蓄積結果ではなくリテラル `+0.0` を書く（`-0.0` と非有限入力での `inf·0 = NaN` を避ける）。
+//!   非有限入力は拒否せず伝播する（設計 §6）。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状・引数の検査は [`rfft_layout`]／[`irfft_layout`] に集約し、確保より
-//! 前に rank・`dim`・`n`・要素数／バイト数の `checked_mul` を検査して型付き
-//! エラー（[`FftError`]）で拒否する。カーネルはスライス長も再検査し、
-//! `unsafe`／`get_unchecked` を使わない。
+//! [`rfft_layout`]／[`irfft_layout`] が確保前に rank・`dim`・`n`・要素数／バイト数の `checked_mul` を検査し、[`FftError`] で拒否する。
+//! カーネルはスライス長も再検査し、`unsafe`／`get_unchecked` を使わない。
 
 use crate::device::BackendError;
 use crate::error::ShapeError;

@@ -1,98 +1,27 @@
-//! サイズクラス別バッファプール（TASK-#201・REQ-14 14-3）。
+//! サイズクラス別バッファプール（REQ-14 14-3）。
 //!
-//! # 背景
+//! v1 では GEMM 4096³ のピークメモリが理論値の約 17 倍（3235MiB）に蓄積した。REQ-14 14-3 は係数上限（2 倍以内）を
+//! 維持できなければプール解放 API を求めるため、総量上限と LRU 破棄を最初から持つ。[`PooledMemory`] は既存
+//! [`crate::buffer::MemoryOps`] 実装を包む **opt-in** デコレータで、既定の確保経路は変えない。
 //!
-//! v1（Burn/CubeCL）では GEMM 4096³ でピークメモリが理論値 192MiB の約 17 倍
-//! （3235MiB）に蓄積した（candle の Metal プール無制限成長と同種の教訓）。
-//! REQ-14 14-3 は「バッファプール等のキャッシュ機構を導入する場合、係数上限
-//! （2 倍以内）を維持できなければプール解放 API を提供」を求める。本モジュール
-//! は総量上限・自動破棄（LRU）を最初から組み込んだプール機構を提供する。
-//!
-//! # 位置付け（opt-in デコレータ）
-//!
-//! [`PooledMemory`] は既存 [`crate::buffer::MemoryOps`] 実装（`CpuMemory`／
-//! `CudaMemory`／`MetalMemory`）を包むデコレータであり、既定の確保経路
-//! （素の `MemoryOps` 実装を直接使う経路）は変更しない（opt-in。既定有効化の
-//! 構成判断は PoC-v2 実測・#202 の係数維持テスト後に行う。安全側判断）。
-//!
-//! # サイズクラス方針（バイトサイズ完全一致）
-//!
-//! 初期実装は「正確なバイトサイズをキーとするバケット」とし、再利用は
-//! バイトサイズ完全一致時のみ行う。冪等 2 乗への切り上げ（capacity > 論理
-//! numel）を許すと、既存 `download` 契約（handle 実長 = numel 前提。
-//! `backend-cpu`／`backend-cuda` の `MemoryOps` 実装）を壊すため、切り上げ
-//! クラス化は将来最適化としてスコープ外の申し送りとする
-//! （`.claude/rules/out-of-scope-tracking.md`）。
-//!
-//! # 総量上限・LRU 破棄
-//!
-//! [`PoolConfig::max_pool_bytes`] を超えるアイドル保持は、挿入順が最も
-//! 古いエントリからグローバル LRU で自動破棄する（`PoolCore` 内部の
-//! `order`〈tick → バケットキー〉が全エントリの挿入順を保持し、破棄対象は
-//! `order` の最小 tick から求める）。`max_pool_bytes == 0` はプール無効
-//! （全パススルー）と定義する。上限より大きい単一バッファはプールに
-//! 入れず即解放する。既定値は 128MiB（[`PoolConfig::default`]）とし、
-//! GEMM 4096³ のワーキングセット 192MiB + アイドル 128MiB = 320MiB が
-//! REQ-14 の係数 2 倍（384MiB）を侵さない安全側の値とする（確定・調整は
-//! PoC-v2 実測に委ねる）。
-//!
-//! # 返却経路（RAII 維持）
-//!
-//! `MemoryOps` に明示 `free()` は無い（`buffer.rs` モジュールコメント
-//! 「解放方針（RAII 一本化）」）ため、`PooledBufferHandle` を導入し、
-//! `Drop` で内部ハンドルをプールへ返却する。プールが既に破棄済み
-//! （`Weak::upgrade` 失敗）・lock poisoning 時はそのまま内部ハンドルを
-//! drop する（素直に解放。panic させない。`memory_stats::AllocationTracker`
-//! の `lock()` と同じ「poisoned でも `unwrap` しない」方針）。
-//!
-//! # 透過ダウンキャスト
-//!
-//! `PooledBufferHandle::as_any` は内部ハンドルの `as_any()` へ転送する。
-//! `downcast_ref::<H>()` は `Any` オブジェクトが指す**具体型**の
-//! `TypeId` で判定するため、`PooledBufferHandle` 越しでも各バックエンドの
-//! `download`／カーネルの `downcast_handle::<CpuBufferHandle>()` 等が
-//! プール経由バッファで無変更で動作する（`buffer.rs` モジュールコメント
-//! 「`Any` を supertrait にしない理由」の設計と両立する）。
-//!
-//! # ゼロ初期化契約の維持
-//!
-//! `alloc_zeroed` の「全要素 0」契約を再利用時にも守るため、[`PoolZeroFill`]
-//! トレイトを各バックエンドに実装させる（CPU: `Vec<f32>` の `fill`、CUDA:
-//! `CudaStream::memset_zeros`、Metal: `StorageModeShared` バッファの
-//! `contents()` 書き込み）。前利用データの残留は情報漏えいリスクでもある
-//! （`.claude/rules/security.md` A02/A04）。
-//!
-//! # プール対象は `alloc_zeroed` のみ（初期実装）
-//!
-//! `upload` はパススルーとする。再利用 upload には `upload_into`
-//! （既存バッファへの htod 転送）が必要で、CUDA の非同期転送同期契約・
-//! 非 contiguous 処理の再実装リスクがあるため、本イシューでは追加しない
-//! （PoC-v2 実測で不足が判明した場合に別イシューで追加。out-of-scope
-//! 記録）。
-//!
-//! # 計測反映（受け入れ条件の充足機構）
-//!
-//! `memory_stats::TrackedAllocation` は各バックエンドの具体ハンドル内に
-//! 埋まっているため、(a) プール保持中も内部ハンドルが生存 →
-//! `allocated_bytes` に計上、(b) LRU 破棄で内部ハンドルが drop →
-//! `on_free` で `allocated_bytes` が減少、が追加実装なしで成立する
-//! （`memory_stats` モジュールの契約に相乗りする設計）。プール固有統計
-//! として [`PooledMemory::pooled_bytes`]（アイドル保持量）を公開する。
-//!
-//! # 空テンソル契約
-//!
-//! `numel == 0` は従来どおり FFI 非経由の空ハンドルとし、プールを介さない
-//! （`buffer.rs` モジュールコメント「空テンソル（numel == 0）の契約」を
-//! `PooledMemory` でも維持する）。
-//!
-//! # 明示解放 API（REQ-14 14-3・#202）
-//!
-//! [`PooledMemory::release_all_pooled`] はプールがアイドル保持している
-//! 全バッファを即座に実解放する公開 API である（`PoolCore::clear_all` を
-//! 呼ぶ）。貸出中（生存中の `DeviceBuffer`）のバッファには影響しない
-//! （`PoolCore` はアイドル分〈`buckets`〉のみを保持するため）。解放後も
-//! `PooledMemory` 自体は引き続き利用可能（`config` は維持され、以後の
-//! `alloc_zeroed` は通常どおりプールへ蓄積を再開する）。
+//! - **サイズクラス**: 再利用はバイトサイズ**完全一致**のみ。2 のべき乗への切り上げは `download` 契約
+//!   （handle 実長 = numel）を壊すため採らない（`.claude/rules/out-of-scope-tracking.md`）。
+//! - **総量上限**: [`PoolConfig::max_pool_bytes`] を超えるアイドル保持は挿入順が最古のものからグローバル LRU で破棄する。
+//!   `0` はプール無効（全パススルー）。上限より大きい単一バッファは格納せず即解放する。既定は 128MiB
+//!   （ワーキングセット 192MiB + アイドル 128MiB = 320MiB が係数 2 倍の 384MiB に収まる）。
+//! - **返却経路**: `MemoryOps` に明示 `free()` は無いため、`PooledBufferHandle` の `Drop` が内部ハンドルをプールへ返す。
+//!   プール破棄済み・lock poisoning ではそのまま drop し、panic させない。
+//! - **透過ダウンキャスト**: `PooledBufferHandle::as_any` は内部ハンドルへ転送するため、各バックエンドの
+//!   `downcast_handle::<CpuBufferHandle>()` 等がプール経由でも無変更で動く。
+//! - **ゼロ初期化**: `alloc_zeroed` の「全要素 0」を再利用時も守るため、各バックエンドが [`PoolZeroFill`] を実装する。
+//!   前利用データの残留は情報漏えいリスクでもある（`.claude/rules/security.md` A02/A04）。
+//! - **プール対象**は `alloc_zeroed` のみ。`upload` はパススルー（再利用に要る `upload_into` は CUDA の非同期転送の
+//!   同期契約・非 contiguous 処理の再実装リスクがある）。
+//! - **計測**: プール保持中は内部ハンドルが生きており `allocated_bytes` に計上され、LRU 破棄で減る。
+//!   アイドル保持量は [`PooledMemory::pooled_bytes`]。
+//! - **空テンソル**（`numel == 0`）は空ハンドルでプールを介さない。
+//! - **明示解放**: [`PooledMemory::release_all_pooled`] はアイドル保持の全バッファを即解放する。貸出中の
+//!   `DeviceBuffer` には影響せず、解放後も `PooledMemory` は使える。
 
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
@@ -553,14 +482,10 @@ impl<M: MemoryOps + PoolZeroFill> MemoryOps for PooledMemory<M> {
         self.inner.upload_into(tensor, dst, dst_offset)
     }
 
-    /// パススルー（`upload`／`upload_into` と同じ理由。イシュー #1335
-    /// codex-review P2 指摘）。委譲しないまま既定実装（`download` 経由
-    /// のコピー）へフォールバックすると、`inner`（`CpuMemory`／
-    /// `MetalMemory` 等）がコピーなしで実装した `with_host_view` の
-    /// 効果がプール越しの呼び出しでは失われるため、`buffer` の
-    /// ハンドルが `PooledBufferHandle`・`inner` の生ハンドルいずれでも
-    /// 透過ダウンキャストで `inner.with_host_view` がそのまま動作する
-    /// 本メソッドを明示的に転送する。
+    /// パススルー（`upload`／`upload_into` と同じ理由）。委譲しないと既定実装（`download` 経由のコピー）へ
+    /// 落ち、`inner` がコピーなしで実装した `with_host_view` の効果がプール越しでは失われる。
+    /// `buffer` のハンドルが `PooledBufferHandle`・`inner` の生ハンドルいずれでも透過ダウンキャストで
+    /// `inner.with_host_view` が動くよう、明示的に転送する。
     fn with_host_view(
         &self,
         buffer: &DeviceBuffer<f32>,
@@ -627,9 +552,8 @@ mod tests {
     struct MockMemory {
         alloc_count: Cell<usize>,
         zero_fill_count: Cell<usize>,
-        /// `with_host_view` 呼び出し回数（イシュー #1335 codex-review P2
-        /// 是正の回帰テスト用。`PooledMemory::with_host_view` が
-        /// `inner.with_host_view` へ実際に転送していることを検証する）。
+        /// `with_host_view` 呼び出し回数（`PooledMemory::with_host_view` が
+        /// `inner.with_host_view` へ転送していることの検証用）。
         with_host_view_count: Cell<usize>,
         tracker: Arc<AllocationTracker>,
     }
@@ -735,14 +659,10 @@ mod tests {
         drop(buf2);
     }
 
-    /// `PooledMemory::new` に渡した `device` が `inner` の実確保先
-    /// （`MockMemory::alloc_zeroed` は常に `Device::Cpu` へ確保する）と
-    /// 一致しない場合、`alloc_zeroed` は `BackendError::DeviceMismatch`
-    /// を返しプールへ格納しないことを検証する（codex-review 指摘・
-    /// `crates/tensor-core/src/pool.rs:390` の再利用時未検証 device
-    /// 修正の回帰テスト）。プールに格納されないため、以後の同サイズ
-    /// 確保も毎回この検証を経て失敗し続け、状態依存で誤ったデバイスを
-    /// 報告することがない。
+    /// `PooledMemory::new` に渡した `device` が `inner` の実確保先（`MockMemory::alloc_zeroed` は
+    /// 常に `Device::Cpu`）と一致しない場合、`alloc_zeroed` は `BackendError::DeviceMismatch` を返し
+    /// プールへ格納しないことを検証する。格納されないため、以後の同サイズ確保も毎回この検証を経て
+    /// 失敗し、状態依存で誤ったデバイスを報告することがない。
     #[test]
     fn device_mismatch_on_fresh_alloc_returns_error_and_is_not_pooled() {
         let mem = PooledMemory::new(MockMemory::new(), Device::Cuda(0), PoolConfig::default());
@@ -1006,13 +926,10 @@ mod tests {
         assert_eq!(mem.release_all_pooled(), 0);
     }
 
-    /// `PooledMemory::with_host_view`（イシュー #1335 codex-review P2
-    /// 是正）が `inner.with_host_view` へ実際に転送されること（プール
-    /// 経由のパススルーを迂回して既定実装〈`download` 経由コピー〉へ
-    /// フォールバックしていないこと）を検証する。`inner` の
-    /// `with_host_view_count` が増加することで転送されたことを確認し、
-    /// 渡された内容が `download()` と bit 同一であることも併せて検証
-    /// する。
+    /// `PooledMemory::with_host_view` が `inner.with_host_view` へ実際に転送されること
+    /// （プール経由のパススルーを迂回して既定実装〈`download` 経由コピー〉へ落ちていないこと）を検証する。
+    /// `inner` の `with_host_view_count` の増加で転送を確認し、渡された内容が `download()` と
+    /// bit 同一であることも検証する。
     #[test]
     fn pooled_memory_with_host_view_forwards_to_inner_and_is_bit_exact() {
         let mem = PooledMemory::new(MockMemory::new(), Device::Cpu, PoolConfig::default());

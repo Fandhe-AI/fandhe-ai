@@ -1,49 +1,25 @@
-//! `scatter_reduce` のホスト参照カーネルの**単一情報源**（イシュー #2641・
-//! 親 #2625。実装記録は `docs/autodiff-indexed-update-ops-decision.md`）。
+//! `scatter_reduce` のホスト参照カーネルの**単一情報源**（`docs/autodiff-indexed-update-ops-decision.md`）。
 //!
-//! # 役割と呼び出し元
-//!
-//! - `autodiff::indexed_update_ops::scatter_reduce`（`BackendOps::
-//!   indexed_scatter_reduce` が `Unsupported` のときのホストフォールバック）・
-//!   `autodiff::grad`（`Op::IndexedScatterReduce` の VJP）・`backend-cpu` の
-//!   `CpuBackendOps::indexed_scatter_reduce` がいずれも本モジュールの関数を直接
-//!   呼ぶ。走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製せず、
-//!   乖離を構造的に排除する（`cumulative.rs` と同じ方式）。
-//! - 既存の [`crate::ScatterReduce`]（`Overwrite`／`Add`）は拡張しない。その全
-//!   消費者（`eval::scatter`・CPU／CUDA／Metal の scatter 実装）は未知 variant を
-//!   release では黙って `Overwrite` として処理するため、`Prod` 等を足すと CUDA／
-//!   Metal 利用者がエラーなしで誤った数値を受け取りうる。本モジュールは別 enum
-//!   [`ScatterReduceMode`] と別 trait メソッドで縮約を表す（決定記録 §2）。
+//! `autodiff::indexed_update_ops::scatter_reduce`（`Unsupported` のときのホストフォールバック）・`autodiff::grad` の VJP・`backend-cpu` の
+//! `indexed_scatter_reduce` が本モジュールを直接呼ぶ。走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製しない。
+//! 既存の [`crate::ScatterReduce`]（`Overwrite`／`Add`）は拡張しない。全消費者は未知 variant を release で黙って `Overwrite` として処理するため、
+//! `Prod` 等を足すと CUDA／Metal 利用者が誤った数値を受け取りうる。別 enum [`ScatterReduceMode`] と別 trait メソッドで表す。
 //!
 //! # 数値契約
 //!
-//! 「触れられた位置」とは 1 個以上の `src` が書き込まれた出力位置。**触れられて
-//! いない位置は入力のビット列をそのまま写す**（アキュムレータを通さない）。
-//! `include_self == false` のとき、触れられた位置は入力値を寄与から外す。
+//! **触れられていない出力位置は入力のビット列をそのまま写す**。`include_self == false` のとき、触れられた位置は入力値を寄与から外す。
 //!
-//! - `Sum`: `(include_self ? input : +0.0) + Σ src` を位置ごとの `f64` に走査順
-//!   （`index`／`src` の行優先）で加算し 1 回だけ `f32` へ downcast。
-//!   `include_self == true` は [`crate::ScatterReduce::Add`] と bit 一致する。
-//! - `Mean`: 上の和を寄与数（`src` の個数＋`include_self` なら 1）で割る（`f64`、
-//!   1 回 downcast）。
-//! - `Prod`: `(include_self ? input : 1.0) × Π src` を `f64` で走査順に乗算し
-//!   1 回 downcast。`mul_add` は使わない（matmul 系 FMA 契約には触れない）。
-//! - `Amax`／`Amin`: 比較と選択のみ（値は寄与のいずれかと bit 一致）。種は
-//!   `include_self` なら入力、そうでなければ最初の `src`。以降は**厳密に大きい
-//!   （小さい）ときのみ更新（タイは先勝ち）**、NaN は伝播する（PyTorch 2.14.0 の
-//!   実測。`tests/fixtures/indexed-update-pytorch-reference/`）。
-//!
-//! VJP は上流勾配を `f64` で割り戻して各要素 1 回だけ `f32` へ downcast する。
-//! `Prod` は `result / 値` を使わず各寄与を除いた積を前置積×後置積で直接求める
-//! （0・inf を含む lane でも他寄与の積がそのまま得られ、inf/inf の NaN を生まない）。`Amax`／`Amin` は結果と等しい寄与の
-//! 個数で上流勾配を均等に分ける。
+//! - `Sum`／`Mean`／`Prod`: 位置ごとの `f64` に走査順（`index`／`src` の行優先）で加算／乗算し 1 回だけ `f32` へ downcast
+//!   （`Mean` は寄与数で割る。`mul_add` は使わない）。`Sum` で `include_self == true` は [`crate::ScatterReduce::Add`] と bit 一致。
+//! - `Amax`／`Amin`: 比較と選択のみ。**厳密に大きい（小さい）ときのみ更新（タイは先勝ち）**、NaN は伝播する
+//!   （PyTorch 2.14.0 の実測。`tests/fixtures/indexed-update-pytorch-reference/`）。
+//! - VJP は上流勾配を `f64` で割り戻して 1 回 downcast する。`Prod` は `result / 値` を使わず各寄与を除いた積を直接求める（0・inf を含む
+//!   lane でも inf/inf の NaN を生まない）。`Amax`／`Amin` は結果と等しい寄与の個数で均等に分ける。
 //!
 //! # 境界検査（REQ-8・OWASP A03）
 //!
-//! 形状検査は [`scatter_reduce_layout`] に集約し、確保より前に `dim` 範囲・
-//! rank・`index`/`src` の shape 一致・要素数とバイト数の `checked_mul` を検査する。
-//! カーネルは入力スライス長と `index` の値域（負値を含む）も再検査し、範囲外は
-//! 型付きエラー（[`ShapeError`]）で拒否する。`unsafe`／`get_unchecked` は使わない。
+//! [`scatter_reduce_layout`] が確保前に `dim` 範囲・rank・`index`/`src` の shape 一致・要素数とバイト数の `checked_mul` を検査する。
+//! カーネルは入力長と `index` の値域（負値を含む）も再検査し、[`ShapeError`] で拒否する。`unsafe`／`get_unchecked` は使わない。
 
 use crate::error::ShapeError;
 use crate::ops_shape::scatter_out_shape;
