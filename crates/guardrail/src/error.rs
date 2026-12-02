@@ -1,24 +1,19 @@
 //! `guardrail` クレート全体で共有する型付きエラー。
 //!
-//! `.claude/rules/coding-rust.md`「エラーは型付きエラーとし、本番経路で
-//! `unwrap()` / `expect()` を使わない」に対応する。`thiserror` は
-//! `.claude/rules/deps-policy.md` の許容依存 8 区分に含まれず、依存追加は
-//! ユーザー承認事項のため（`docs/spec/05-tasks.md` TASK-4.1a 計画 2.1 節）、
-//! `std::fmt::Display` / `std::error::Error` を手書きする。
+//! `.claude/rules/coding-rust.md`「エラーは型付きエラーとし、本番経路で `unwrap()` /
+//! `expect()` を使わない」に対応する。`thiserror` は `.claude/rules/deps-policy.md` の
+//! 許容依存に含まれず、追加はユーザー承認事項のため、`std::fmt::Display` /
+//! `std::error::Error` を手書きする。
 //!
-//! `main.rs` はここで定義するバリアントを `exit_code.rs` の終了コード契約
-//! （`docs/guardrail-self-repair-cli.md` 2.3 節）に写像する。本エラー自体は
-//! 終了コードを持たず、「何が起きたか」のみを表す（写像は 1 箇所に閉じ込め、
-//! fail-closed 契約を保つため。`.claude/rules/security.md` A08）。
+//! `main.rs` はここのバリアントを `exit_code.rs` の終了コード契約
+//! （`docs/guardrail-self-repair-cli.md` 2.3 節）に写像する。本エラー自体は終了コードを
+//! 持たず「何が起きたか」のみを表す（写像を 1 箇所に閉じ込め fail-closed 契約を保つため。
+//! `.claude/rules/security.md` A08）。
 //!
-//! `InconsistentDecisionInput` は [`crate::decision::DecisionInput::new`]
-//! （TASK-4.1c・イシュー #106）が検出する入力矛盾（`GateSignals`/`BenchSignal`
-//! の実行順序契約違反）専用のバリアントであり、CLI 引数パース・設定ファイル
-//! 検証由来のエラー（TASK-4.1a・イシュー #104 管轄）とは別 PR で追加された
-//! （`.claude/rules/delegation-impl.md`: 同一ファイルの並行編集回避のため
-//! 各 PR は必要なバリアントのみを追加する運用）。TASK-4.1b（イシュー #105）が
-//! 移植する閾値体系の値域検証は `config.rs`（#104 が定義する `InvalidInput`）
-//! 経由でエラーを返す契約に合流し、本モジュールへ専用バリアントを追加しない。
+//! `InconsistentDecisionInput` は [`crate::decision::DecisionInput::new`] が検出する入力矛盾
+//! （`GateSignals`/`BenchSignal` の実行順序契約違反）専用で、CLI 引数・設定ファイル検証由来の
+//! エラーとは別。閾値体系の値域検証は `config.rs` の `InvalidInput` 経由で返し、本モジュールへ
+//! 専用バリアントを追加しない。
 
 use std::fmt;
 use std::path::PathBuf;
@@ -60,7 +55,7 @@ pub enum GuardrailError {
 
     /// [`crate::exclusion_match`] のポリシー除外ルール match 判定が呼び出す
     /// `git diff`／`git apply --check` 等の子プロセス起動自体に失敗した
-    /// （実行ファイル不在・権限不足等）。TASK-5.2b・イシュー #123。
+    /// （実行ファイル不在・権限不足等）。
     ///
     /// 起動失敗を「match なし」（＝除外リスト素通り→自動適用方向）へ丸めると
     /// fail-open になるため、必ずエラーとして呼び出し元へ伝播する
@@ -71,8 +66,7 @@ pub enum GuardrailError {
     },
 
     /// [`crate::exclusion_match`] が呼び出した `git diff` 系コマンドが非ゼロ
-    /// 終了した（baseline ref が不正・リポジトリ外実行等）。TASK-5.2b・
-    /// イシュー #123。
+    /// 終了した（baseline ref が不正・リポジトリ外実行等）。
     ///
     /// `DiffSpawn` と同様、fail-closed のため「match なし」へは丸めず
     /// エラーとして伝播する。
@@ -86,8 +80,7 @@ pub enum GuardrailError {
     /// したが、出力が unified diff の想定形状（`diff --git ` ヘッダを含む）を
     /// 満たさなかった（`diff.external` 外部ツール・`.gitattributes` の
     /// textconv 等、`-c diff.external=`／`--no-ext-diff`／`--no-textconv` で
-    /// 列挙しきれない未知の出力変形経路の保険）。TASK-5.2b・イシュー #123
-    /// （Bugbot 指摘 Low の再発防止）。
+    /// 列挙しきれない未知の出力変形経路の保険）。
     ///
     /// 出力が意図しない形式へ変形されると `is_removed_content_line` 等の
     /// パターンマッチが無言で全滅し「マッチなし」を返してしまう
@@ -97,8 +90,7 @@ pub enum GuardrailError {
     DiffUnexpectedFormat { command: String, reason: String },
 
     /// `crate::gates::run_gates` が `cargo build`/`test`/`clippy` を起動する
-    /// 際の子プロセス起動自体の失敗（実行ファイル不在等）。TASK-4.1c・
-    /// イシュー #106。
+    /// 際の子プロセス起動自体の失敗（実行ファイル不在等）。
     ///
     /// build/test/clippy の非ゼロ終了（＝ゲート失敗そのもの）は
     /// `exec::CommandOutput::success` で表現し本バリアントにはしない。

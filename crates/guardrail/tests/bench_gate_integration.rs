@@ -7,8 +7,7 @@
 //!
 //! アサーションは計測値の符号（candidate が baseline より遅い/速い）ではなく、
 //! 構造（件数下限・有限性・中央値の再計算整合・JSON フィールド名）に対して行う。
-//! 符号への依存はセルフホスト runner の負荷変動で flaky になりうるため避ける
-//! （実装計画 #107 5 節・レビュー指摘）。
+//! 符号への依存はセルフホスト runner の負荷変動で flaky になりうるため避ける。
 
 use bench_harness::MeasurementConfig;
 use guardrail::bench_gate::{BenchGateRunner, BenchSignal, HarnessBenchGate, MIN_BENCH_ITERATIONS};

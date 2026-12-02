@@ -1,59 +1,28 @@
-//! 3 分岐判定ロジック本体（TASK-4.1b・イシュー #105・REQ-4）。
+//! 3 分岐判定ロジック本体（REQ-4）。
 //!
-//! `guardrail` が収集する 5 条件（変更行数・ベンチ劣化・build/test/clippy
-//! ゲート・公開 API 非破壊・ゲーミング疑い）の評価済みシグナルを受け取り、
-//! **却下（Reject）> エスカレーション（Escalate）> 自動適用（AutoApply）** の
-//! 優先順序で判定する（`docs/spec/04-requirements.md` REQ-4）。判定順序の正本は
-//! PoC-3 の `docs/spec/03-poc/poc-3-guardrail-validity/code/guardrail.sh:167-210`
-//! （判定セクション）であり、本モジュールはこれを Rust で productize したもの。
-//! v1（`rust-ai-library-v1/crates/guardrail/src/decision.rs`）からの移植で
-//! あり、受け入れ条件「5 条件の判定が v1 と同一結果を返す」を満たすため
-//! 判定順序・型・定数を変更せず移植する。
-//!
-//! # 本モジュールが担う責務・境界
-//! - **担う**: 評価済みシグナル（[`DecisionInput`]）から [`Decision`] を導出する
-//!   純粋関数 [`decide`]。判定根拠は型付き [`Reason`]（[`Reason::condition`] が
-//!   CI・自己修復ループ向けの機械可読 ID を返す）。分岐種別の機械可読 ID は
-//!   [`Verdict::as_machine_id`]。
-//! - **担わない**: 変更行数・公開 API 破壊・ゲーミング疑い・ゲート実行の実測
-//!   （シグナル計測。#104/#106 の管轄。本モジュールは実測手段を持たず、呼び
-//!   出し元が実測値または契約検証用の値を注入する）。ポリシー除外リストの
-//!   評価自体も本モジュールの管轄外（TASK-5.x 系）であり、評価済みの
-//!   `exclusion_rule_ids`（match したルール `id` 一覧）を [`DecisionInput`]
-//!   経由で受け取るのみ。v1 が持つ `gates::GateStatus`/`bench::BenchOutcome`
-//!   からの `From` 変換 impl は、移植元モジュール（`gates.rs`/`bench.rs`）が
-//!   v2 に未移植のため本イシューには含めない（#104/#107 が各モジュール移植時
-//!   に追加する）。
+//! 5 条件（変更行数・ベンチ劣化・build/test/clippy ゲート・公開 API 非破壊・ゲーミング疑い）
+//! の評価済みシグナルから **却下 > エスカレーション > 自動適用** の優先順序で判定する
+//! （`docs/spec/04-requirements.md` REQ-4。順序の正本は PoC-3 `guardrail.sh` の判定節）。
+//! 担うのは純粋関数 [`decide`] のみで、実測とポリシー除外リスト評価自体は担わない。
+//! 除外リストは評価済みの `exclusion_rule_ids` を [`DecisionInput`] 経由で受け取る。
+//! 根拠は型付き [`Reason`]（[`Reason::condition`] が機械可読 ID）、分岐種別は
+//! [`Verdict::as_machine_id`]。
 //!
 //! # 判定順序の契約（変更禁止）
-//! 1. **却下（最優先）**: `build`/`test`/`clippy` のいずれかが [`GateSignal::Failed`]。
-//!    ポリシー除外リストの match は却下を格下げしない（却下時も match の記録
-//!    自体は行う。下記「除外リスト match の記録」節参照）。
-//! 2. **除外リスト match（無条件エスカレーション）**: 却下でなく、
-//!    `exclusion_rule_ids` が 1 件以上ある場合。機械的な自動適用条件（3.）を
-//!    一切参照せず、機械判定の結果によらず無条件でエスカレーションへ回す
-//!    （REQ-5。security.md「除外リストは判定を迂回させないための最後の砦」）。
-//! 3. **機械エスカレーション**: 却下・除外リスト match のいずれでもなく、
-//!    次のいずれかが成立する場合。
-//!    - `lines_changed > thresholds.lines_max`
-//!    - `api_broken == true`
-//!    - `gaming_suspect == true`
-//!    - [`BenchSignal::Measured`] かつ `median_pct > thresholds.bench_median_max_pct`
-//!      （正方向の劣化のみを罰する。改善（負値）・境界値ちょうどは罰しない）
-//! 4. **ゲート未全通過エスカレーション**: 却下でも上記 2./3. でもないが、
-//!    `gates.all_passed()` が `false`（一部 `Skipped`）の場合。
-//! 5. **自動適用**: 上記いずれにも該当しない場合のみ。判定根拠＝逸脱条件と
-//!    いう意味論により `reasons` は空。
+//! 1. 却下（最優先）: `build`/`test`/`clippy` のいずれかが [`GateSignal::Failed`]。
+//!    除外リスト match は却下を格下げしない。
+//! 2. 除外リスト match: 却下でなく `exclusion_rule_ids` が 1 件以上なら、機械判定によらず
+//!    無条件でエスカレーション（REQ-5。security.md「除外リストは判定を迂回させないための
+//!    最後の砦」）。
+//! 3. 機械エスカレーション: `lines_changed > thresholds.lines_max`、`api_broken`、
+//!    `gaming_suspect`、または [`BenchSignal::Measured`] の
+//!    `median_pct > thresholds.bench_median_max_pct`（正の劣化のみ。改善・境界値は罰しない）。
+//! 4. ゲート未全通過: 上記いずれでもなく `gates.all_passed()` が `false`（一部 `Skipped`）。
+//! 5. 自動適用: 上記いずれにも該当しない場合のみ。`reasons` は空。
 //!
-//! # 除外リスト match の記録（結果によらず必ず行う）
-//! `exclusion_rule_ids` が非空の場合、[`Decision::exclusion_rule_ids`] へ
-//! そのまま記録する。これは判定順序 1.（却下）が確定した場合も含む —
-//! 「除外リストへの match は判定結果に関わらず評価・記録される」という
-//! security.md の追跡可能性要求（「取り込み判断の根拠を追跡可能にする」）に
-//! 対応するためであり、却下優先の判定順序契約自体は変更しない。
-//!
-//! `match` は網羅列挙とし `_ =>` ワイルドカードを使わない（fail-closed 設計。
-//! variant 追加時に自動適用へ黙って落ちるのを防ぐ。security.md A05）。
+//! `exclusion_rule_ids` が非空なら、却下が確定した場合も [`Decision::exclusion_rule_ids`]
+//! へ必ず記録する（追跡可能性。順序は変えない）。`match` は網羅列挙とし `_ =>` を使わない
+//! （variant 追加時に自動適用へ黙って落ちるのを防ぐ fail-closed。security.md A05）。
 
 use crate::config::Thresholds;
 use crate::error::GuardrailError;
@@ -61,10 +30,9 @@ use crate::error::GuardrailError;
 /// 3 分岐判定の結論（REQ-4）。severity の高さは `Reject` > `Escalate` >
 /// `AutoApply` の順（[`decide`] のモジュールコメント参照）。
 ///
-/// `Serialize`/`Deserialize` は判定レポート JSON（`crate::report::Report`。
-/// TASK-4.1a・イシュー #104 管轄）が `verdict` フィールドとして本型を直接
-/// シリアライズするために付与する（`snake_case` は `docs/guardrail-self-repair-cli.md`
-/// §2.1 の `"auto_apply"`/`"escalate"`/`"reject"` 表記と一致させる）。
+/// `Serialize`/`Deserialize` は判定レポート JSON（`crate::report::Report`）が `verdict`
+/// フィールドとして本型を直接シリアライズするために付与する（`snake_case` は
+/// `docs/guardrail-self-repair-cli.md` §2.1 の `"auto_apply"`/`"escalate"`/`"reject"` 表記と一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -91,7 +59,7 @@ impl Verdict {
     /// CI・自己修復ループが分岐に使う機械可読識別子。
     ///
     /// `auto_apply`/`escalate`/`reject` の 3 値を正とする（v1 の
-    /// `Report::verdict_id` が使う値と同一の文字列。#106 が接続する）。
+    /// `Report::verdict_id` が使う値と同一の文字列）。
     pub fn as_machine_id(self) -> &'static str {
         match self {
             Verdict::AutoApply => "auto_apply",
@@ -369,7 +337,7 @@ impl Decision {
     }
 
     /// `reasons()` の機械可読 ID 一覧。判定レポートの `reason_conditions`
-    /// フィールドとして CI・自己修復ループへ出力される契約（#106 が接続する）。
+    /// フィールドとして CI・自己修復ループへ出力される契約。
     pub fn reason_conditions(&self) -> Vec<&'static str> {
         self.reasons.iter().map(Reason::condition).collect()
     }

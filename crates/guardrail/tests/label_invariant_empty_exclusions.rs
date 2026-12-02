@@ -1,57 +1,28 @@
-//! TASK-5.3a（イシュー #126）受け入れ条件の機械検証: `tests/fixtures/labeled-changes/`
-//! の 2 層ラベルモデルが持つ不変条件 (1)「空 → 一致」の回帰テスト。
+//! `tests/fixtures/labeled-changes/` の 2 層ラベルモデルの不変条件 (1)「空 → 一致」の回帰テスト。
 //!
-//! README（`crates/guardrail/tests/fixtures/labeled-changes/README.md`
-//! 「2 層ラベルモデル」節）が定義する不変条件は次の 2 本:
+//! README（`crates/guardrail/tests/fixtures/labeled-changes/README.md`「2 層ラベルモデル」節）の
+//! 不変条件のうち、本ファイルは (1) を検証する:
 //! - (1) 空 → 一致: `expected_exclusion_rule_ids` が空なら
-//!   `expected_verdict_after_exclusions == expected_verdict`（本ファイルの
-//!   スコープ）
-//! - (2) 非空 → 安全側単調性: `severity(after) >= max(severity(expected),
-//!   Escalate)`（兄弟イシュー #127 のスコープ。本ファイルでは検証しない）
+//!   `expected_verdict_after_exclusions == expected_verdict`（除外ルールに match しない変更では
+//!   除外リスト適用が判定結果を変えない）
+//! - (2) 非空 → 安全側単調性: `severity(after) >= max(severity(expected), Escalate)`
+//!   （`label_invariant_safe_side_monotonicity.rs` が検証）
 //!
-//! 不変条件 (1) は「除外ルールに一切 match しない変更では、除外リスト適用が
-//! 判定結果を変えてはならない」ことをラベル上で保証する回帰テストであり、
-//! TASK-6.1（判定器自己回帰 CI・#146）がこのテストスイートを前提とする。
+//! `labeled_changes_labels.rs` はラベルの**形式**（スキーマ・enum 値・README 記載値）のみを
+//! 検証するため、本ファイルが不変条件の**意味**を補う。各 id と `policy-exclusion.toml` との
+//! 参照整合性、除外リスト match 実装との結合検証は対象外。
 //!
-//! # スコープ境界（`labeled_changes_labels.rs`・TASK-5.3 系との重複防止）
-//! - `labeled_changes_labels.rs`（TASK-4.2b・#110）は 2 層ラベルの**形式**
-//!   （スキーマ・enum 値・README 記載値とのピン留め）のみを検証し、モジュール
-//!   コメントで不変条件の検証を明示的に対象外としている。本ファイルはその
-//!   欠落を埋める（不変条件 (1) の**意味**検証）。
-//! - 不変条件 (2)（非空 → 安全側単調性）は #127 のスコープ。
-//! - `expected_exclusion_rule_ids` の各 id と `policy-exclusion.toml`
-//!   （TASK-5.1a・#312 で移植済み）との参照整合性テストは TASK-5.3 系の
-//!   残スコープであり、本ファイルでは検証しない（README「本イシューの
-//!   スコープ外」）。
-//! - 除外リスト match 実装（TASK-5.2）との結合検証（本番経路での判定一致）は
-//!   TASK-6.1（#146）のスコープ。
+//! `meta.toml` は `guardrail::toml_lite` が配列（`expected_exclusion_rule_ids`）非対応のため、
+//! ファイル内の std-only ミニパーサで読む（`labeled_changes_labels.rs` と同設計。共有ヘルパーへは
+//! 切り出さず意図的に重複させる）。
 //!
-//! # 依存（追加なし）
-//! `meta.toml` は `guardrail::toml_lite` が配列
-//! （`expected_exclusion_rule_ids`）非対応のため、本ファイル内の std-only
-//! ミニパーサでパースする。`labeled_changes_labels.rs` と同一の設計判断
-//! だが、兄弟イシュー #127 との並行編集を避けるため（`.claude/rules/
-//! delegation-impl.md`「複数 Agent に同一ファイルを並行編集させない」）
-//! 共有ヘルパーへは切り出さず、本ファイル内で完結させる（意図的な重複）。
-//! `Cargo.toml`／`Cargo.lock` は本ファイルの追加によって変更しない。
-//!
-//! # セキュリティ（A03 インジェクション対策。`.claude/rules/security.md`）
-//! `meta.toml` はリポジトリ内データだが外部フォーマットパースとして扱い、
-//! fail-closed で検証する: change_id をディレクトリ名から path join する
-//! **前**に文字クラス検証してパストラバーサルを遮断
-//! （[`is_valid_change_id`]。`labeled_changes_labels.rs` と同一契約）、
-//! 64 KiB サイズ上限（[`MAX_META_BYTES`]）で DoS 的入力を拒否、verdict 値は
-//! 許可リスト完全一致で照合する。サブプロセス起動・シェル文字列展開は
-//! 行わない。
-//!
-//! # 整合性（A08。`.claude/rules/security.md`）
-//! 本テストは 2 層ラベルの改竄検知（見逃し方向の無断改定をテスト差分なしに
-//! 通せなくする）として機能する。fixture のラベル値・ガードレール閾値・
-//! テスト許容誤差は一切変更しない（変更はユーザー承認必須）。パース失敗・
-//! スキーマ逸脱は fail-closed（panic）で扱い、fixture 消失による**空虚な
-//! 通過**は件数ガード（[`empty_exclusion_ids_imply_identical_verdicts`]
-//! 内の 15 件アサーション・[`at_least_one_fixture_has_empty_exclusion_ids`]）
-//! で防ぐ。
+//! # セキュリティ・整合性（A03・A08。`.claude/rules/security.md`）
+//! `meta.toml` は外部フォーマットとして fail-closed で検証する: path join **前**に change_id を
+//! 文字クラス検証（[`is_valid_change_id`]）、64 KiB 上限（[`MAX_META_BYTES`]）、verdict 値は許可
+//! リスト完全一致。サブプロセス起動・シェル展開は行わない。本テストは 2 層ラベルの改竄検知として
+//! 機能し、fixture のラベル値・閾値・許容誤差は変更しない（変更はユーザー承認必須）。fixture 消失
+//! による**空虚な通過**は件数ガード（[`empty_exclusion_ids_imply_identical_verdicts`] の 15 件
+//! アサーション・[`at_least_one_fixture_has_empty_exclusion_ids`]）で防ぐ。
 
 use std::collections::BTreeMap;
 use std::fs;

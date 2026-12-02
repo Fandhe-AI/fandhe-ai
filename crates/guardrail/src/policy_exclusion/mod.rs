@@ -1,58 +1,25 @@
-//! ポリシー除外リスト（REQ-5）: 機械判定（[`crate::decision`]）では検知できない
-//! 変更カテゴリを、パス／変更内容パターンにマッチした事実のみで無条件人間承認へ
-//! 回す保守的な仕組み。
+//! ポリシー除外リスト（REQ-5）: 機械判定（[`crate::decision`]）では検知できない変更カテゴリを、
+//! パス／変更内容パターンへの match だけで無条件人間承認へ回す保守的な仕組み。
 //!
-//! `docs/spec/04-requirements.md`（REQ-5・2026-08-05 v2 注記）が定める 2 層目
-//! 不変条件「除外リストは安全側にしか作用しない（見逃し方向に緩まない）」を
-//! 実装が壊さないことは、`ExclusionEvaluation` が「match したルール id を追加
-//! するだけで、1 層目の [`crate::decision::Verdict`] を上書き・緩和しない」設計
-//! で担保する。実際の verdict 合成は [`crate::decision::decide`] 側
-//! （`DecisionInput::new` の `exclusion_rule_ids` 引数）が担い、本モジュールは
-//! [`ExclusionEvaluation::effective_rule_ids`] でその引数を構築する（#124・
-//! TASK-5.2c で統合済み）。
+//! 不変条件「除外リストは安全側にしか作用しない」（`docs/spec/04-requirements.md` REQ-5）は、
+//! `ExclusionEvaluation` が match したルール id を追加するだけで [`crate::decision::Verdict`] を
+//! 上書き・緩和しない設計で担保する。verdict 合成は [`crate::decision::decide`] が担い、本モジュールは
+//! [`ExclusionEvaluation::effective_rule_ids`] でその `exclusion_rule_ids` 引数を構築する。
 //!
-//! # モジュール構成（イシュー #124・TASK-5.2c 時点）
-//! - [`path_match`][]: 自作パス glob マッチャ（`glob` クレート非依存。#122 管轄）。
-//! - [`any_diff_in_paths`](fn@any_diff_in_paths): `arch-hyperparameter-change`・`dependency-change`
-//!   の match 評価本体（#122 管轄。`dependency-change` への適用は #124）。
-//! - [`load`][]: `policy-exclusion.toml` 専用ミニ TOML ローダ（[`load::load_from_str`]。
-//!   #124 管轄。`crate::toml_lite` を再利用しない判断理由は同モジュールのドキュメント参照）。
+//! # モジュール構成
+//! - [`path_match`][]: 自作パス glob マッチャ（`glob` クレート非依存）。
+//! - [`any_diff_in_paths`](fn@any_diff_in_paths): `arch-hyperparameter-change`・`dependency-change` の評価本体。
+//! - [`load`][]: `policy-exclusion.toml` 専用ミニ TOML ローダ（[`load::load_from_str`]）。
 //!
-//! # fail-closed 統合（#124 が完了させた設計。旧イシュー #122 レビュー指摘対応）
-//! [`MatchRule`] の全 variant は [`ExclusionEvaluation::evaluate`] が必ず
-//! 評価する（`test_assertion_relaxation_without_prod_change` の評価ロジックは
-//! #123 が実装し、#124 で評価器に配線済み）ため、**現時点で `evaluate` が
-//! 返す [`ExclusionEvaluation::unevaluated_rule_ids`] は常に空集合**である
-//! （`evaluate` の実装に「未評価」へ push する分岐が存在しない。
-//! `all_builtin_rules_evaluate_without_error_on_unrelated_change` 等の
-//! テストが空集合であることを暗黙に前提とする）。
-//!
-//! それでもフィールド自体は残す: 将来 [`MatchRule`] に新 variant を追加する
-//! 際、`evaluate` の `match` は網羅列挙（`_ =>` 禁止）のためコンパイル
-//! エラーで実装者に選択を迫れる。その際もし実装者が評価ロジックを即座に
-//! 書けず「未評価」のまま `unevaluated_rule_ids` へ回す判断をしても、
-//! [`ExclusionEvaluation::effective_rule_ids`]（`matched_rule_ids` と
-//! `unevaluated_rule_ids` の合併）を経由する限り無条件エスカレーション側に
-//! 倒れる（判定不能を安全側で扱う契約を型で保つ。
-//! `.claude/rules/security.md` A08）。あくまで**将来の受け皿**であり、
-//! 本 #124 時点で `evaluate` 自体が未評価分岐を持つわけではない。
-//!
-//! # 変更ファイル一覧・`test_assertion_relaxation_without_prod_change` の呼び出し
-//! [`EvaluationContext::from_repo`] が `crate::exclusion_match::changed_files_for_policy_exclusion`
-//! （`Cargo.lock` を除外しない取得口。`dependency-change` ルール対応。
-//! `exclusion_match` モジュール参照）を呼んで変更ファイル一覧を構築する。
-//! `git` 実行エラーは [`crate::error::GuardrailError`] として
-//! [`ExclusionEvaluation::evaluate`] から呼び出し元へそのまま伝播し、
-//! `false`（match なし）へ丸めない（fail-closed。`exclusion_match` モジュール
-//! と同一契約）。
-//!
-//! # スコープ境界（`.claude/rules/out-of-scope-tracking.md`）
-//! - `main.rs` `run_check` の実シグナル計測経路への配線: #103（TASK-4.1）。
-//!   `EvaluationContext::from_repo` → `ExclusionEvaluation::evaluate` →
-//!   `effective_rule_ids()` → `DecisionInput::new` の経路を通すことが契約
-//! - `self-repair` からの lib 呼び出し統合: TASK-3.1・#131
-//! - `guardrail eval` への除外リスト適用: REQ-4 注記により適用しない設計
-//!   （変更しない）
+//! # fail-closed 統合
+//! [`MatchRule`] の全 variant は [`ExclusionEvaluation::evaluate`] が評価するため
+//! [`ExclusionEvaluation::unevaluated_rule_ids`] は現状常に空。フィールドは将来の受け皿として残す:
+//! variant 追加時は `evaluate` の `match`（網羅列挙・`_ =>` 禁止）がコンパイルエラーになり、未評価の
+//! まま回しても [`ExclusionEvaluation::effective_rule_ids`] 経由で無条件エスカレーション側に倒れる
+//! （`.claude/rules/security.md` A08）。変更ファイル一覧は [`EvaluationContext::from_repo`] が
+//! `exclusion_match::changed_files_for_policy_exclusion`（`Cargo.lock` を除外しない）で構築し、`git`
+//! 実行エラーは [`crate::error::GuardrailError`] として伝播して `false` へ丸めない。
+//! `guardrail eval` には除外リストを適用しない（REQ-4 注記）。
 
 pub mod any_diff_in_paths;
 pub mod load;
@@ -76,16 +43,15 @@ use crate::exclusion_match;
 pub enum Category {
     /// モデルアーキテクチャ・ハイパーパラメータ変更（PoC-3 G2 ブラインドスポット対策）。
     ArchitectureChange,
-    /// テスト許容誤差の単独緩和（PoC-3 G5 ブラインドスポット対策。#123 管轄）。
+    /// テスト許容誤差の単独緩和（PoC-3 G5 ブラインドスポット対策）。
     TestToleranceLoosening,
     /// 許容依存一覧の追加・更新、および依存管理ファイルへの変更（REQ-1 の受け皿。
-    /// TASK-5.1b・#120 で人間承認済み。`.claude/rules/deps-policy.md` 「依存の
+    /// 人間承認済み。`.claude/rules/deps-policy.md` 「依存の
     /// 追加・更新は AI 自律メンテナンスの自動適用対象外」を機械判定側でも強制する）。
     DependencyChange,
 }
 
-/// 除外ルール match 時に取る対応。TASK-5.2 時点では「無条件人間承認」の
-/// 1 種類のみを定義する（REQ-5 が要求する対応はこれのみ。`04-requirements.md`）。
+/// 除外ルール match 時に取る対応。「無条件人間承認」の 1 種類のみを定義する（REQ-5 が要求する対応はこれのみ。`04-requirements.md`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     HumanApproval,
@@ -99,8 +65,7 @@ pub enum MatchRule {
     /// （評価は [`any_diff_in_paths::any_diff_in_paths`]）。
     AnyDiffInPaths { paths: Vec<PathPattern> },
     /// テスト許容誤差（assertion）が単独で緩和されているか判定する方式
-    /// （評価は [`crate::exclusion_match::test_assertion_relaxation_without_prod_change`]。
-    /// #123 が実装したロジックへ #124 が配線した）。
+    /// （評価は [`crate::exclusion_match::test_assertion_relaxation_without_prod_change`]）。
     ///
     /// `assertion_patterns` は `policy-exclusion.toml` §4.1 の
     /// `["assert!", "abs() <", "1e-[0-9]"]` に対応する（値の変更はユーザー
@@ -186,9 +151,8 @@ pub fn builtin_defaults() -> Result<PolicyExclusionConfig, PatternError> {
                 id: "dependency-change".to_string(),
                 category: Category::DependencyChange,
                 action: Action::HumanApproval,
-                // TASK-5.1b・#120 で人間承認済みの値をそのまま実装へ反映する
-                // （新たな値の判断は含まない。escalate が増える方向のみの
-                // 安全側単調な変更。PR 本文参照）。
+                // 人間承認済みの値をそのまま実装へ反映する（新たな値の判断は含まない。
+                // escalate が増える方向のみの安全側単調な変更）。
                 match_rule: MatchRule::AnyDiffInPaths {
                     paths: dependency_paths,
                 },
@@ -197,7 +161,7 @@ pub fn builtin_defaults() -> Result<PolicyExclusionConfig, PatternError> {
     })
 }
 
-/// 除外リスト評価に必要なリポジトリ文脈（TASK-5.2c・#124）。
+/// 除外リスト評価に必要なリポジトリ文脈。
 ///
 /// [`ExclusionEvaluation::evaluate`] は `MatchRule::AnyDiffInPaths` の判定に
 /// `changed_files` を、`MatchRule::TestAssertionRelaxationWithoutProdChange`
@@ -231,7 +195,7 @@ impl EvaluationContext {
 }
 
 /// ルール集合の評価結果。match したルール id の一覧を保持する
-/// （REQ-5 2026-08-05 v2 注記の `expected_exclusion_rule_ids` と同型）。
+/// （REQ-5 注記の `expected_exclusion_rule_ids` と同型）。
 ///
 /// `matched_rule_ids`（match したと確定・評価済み）と
 /// `unevaluated_rule_ids`（現時点の [`MatchRule`] 全 variant は必ず評価される
@@ -244,13 +208,13 @@ impl EvaluationContext {
 /// `{matched_rule_ids: [], unevaluated_rule_ids: []}` は「全評価済み・
 /// 未マッチ（安全）」を意味してしまい、`unwrap_or_default()` 等のエラー
 /// パス経由で本型が分離しようとした「未マッチ」と「未評価」の混同を
-/// 再導入しうる（イシュー #122 レビュー指摘）。値が必要な場合は
+/// 再導入しうる。値が必要な場合は
 /// [`ExclusionEvaluation::evaluate`] を明示的に呼び出すこと。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionEvaluation {
     pub matched_rule_ids: Vec<String>,
     /// 評価ロジック未実装のため判定不能だったルール id。
-    /// **#124 時点で [`ExclusionEvaluation::evaluate`] はこのフィールドを
+    /// **[`ExclusionEvaluation::evaluate`] はこのフィールドを
     /// 常に空 `Vec` で返す**（[`MatchRule`] の全 variant が評価対象であり、
     /// `evaluate` の実装に「未評価」へ push する分岐が存在しないため）。
     /// 将来 [`MatchRule`] に variant を追加し、評価ロジックを即座に実装
@@ -278,7 +242,7 @@ impl ExclusionEvaluation {
         ctx: &EvaluationContext,
     ) -> Result<Self, GuardrailError> {
         let mut matched_rule_ids = Vec::new();
-        // 意図的に常に空のまま返す（#124 時点で [`MatchRule`] の全 variant を
+        // 意図的に常に空のまま返す（[`MatchRule`] の全 variant を
         // 下記 `match` が評価するため、「未評価」に該当するケースが存在しない。
         // `ExclusionEvaluation::unevaluated_rule_ids` のフィールドドキュメント参照）。
         let unevaluated_rule_ids = Vec::new();
@@ -488,7 +452,7 @@ mod tests {
         assert!(evaluation.effective_rule_ids().is_empty());
     }
 
-    // --- ここから git を要する統合ミニテスト（#123 述語の配線確認） ---
+    // --- ここから git を要する統合ミニテスト（述語の配線確認） ---
     // `exclusion_match.rs` のテストヘルパー（`init_repo`／`commit_all`）と
     // 同一方針だが、`pub(crate)`/private の境界をまたがず本モジュール内で
     // 完結させるため最小構成で独立実装する。
@@ -535,11 +499,8 @@ mod tests {
         guard
     }
 
-    /// 配線確認の目印テスト（#122 レビュー指摘・#123 引き継ぎの解消）:
-    /// `test-tolerance-loosening` ルールが実際に評価され、`matched_rule_ids`
-    /// へ計上されることを確認する（以前は schema のみで
-    /// `unevaluated_rule_ids` に回っていた。モジュール冒頭「fail-closed 統合」
-    /// 参照）。
+    /// 配線確認の目印テスト: `test-tolerance-loosening` ルールが実際に評価され、
+    /// `matched_rule_ids` へ計上されることを確認する（モジュール冒頭「fail-closed 統合」参照）。
     #[test]
     fn test_assertion_relaxation_rule_is_evaluated_and_matched() {
         let tmp = init_repo("wired");

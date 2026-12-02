@@ -16,7 +16,7 @@
 //! ワークロード計測に `black_box` 経由の軽量ループを使う理由は
 //! `bench-harness/src/protocol.rs` の `run_does_not_optimize_workload_away` と同じ
 //! （空クロージャは `Instant::elapsed` がゼロ・非有限比率になり `median_gate` に拒否
-//! されうるため。PR #305 のレビュー指摘を踏襲）。
+//! されうるため）。
 
 use bench_harness::{MeasurementConfig, run};
 use guardrail::Thresholds;

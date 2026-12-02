@@ -1,24 +1,18 @@
-//! 決定的シード設定ユーティリティ（TASK-4.4b・REQ-4）。
+//! 決定的シード設定ユーティリティ（REQ-4）。
 //!
-//! 学習を伴う回帰テストはモデル初期化前に決定的シードを設定することを
-//! `guardrail`・`self-repair` 双方に組み込む（`docs/spec/05-tasks.md` TASK-4.4）。
-//! シード未固定の学習テストは非決定的に失敗し、`self-repair` の取り込み判断
-//! （3 分岐判定。[`crate::decision`]）に対する偽陽性の原因となる
-//! （PoC-2 発見事項 0・`docs/spec/04-requirements.md:117,290`）。本モジュールは
-//! そのフレーキーテスト対策の共通入口であり、ガードレール判定ロジック自体には
-//! 関与しない（判定閾値・許容誤差の変更ではない。`.claude/rules/security.md`）。
+//! 学習を伴う回帰テストはモデル初期化前に決定的シードを設定する（`guardrail`・
+//! `self-repair` 双方に組み込む。`docs/spec/05-tasks.md` TASK-4.4）。シード未固定の学習
+//! テストは非決定的に失敗し、取り込み判断（3 分岐判定。[`crate::decision`]）の偽陽性の原因に
+//! なる。本モジュールはそのフレーキーテスト対策の共通入口で、判定ロジックには関与しない
+//! （判定閾値・許容誤差の変更ではない。`.claude/rules/security.md`）。
 //!
-//! PRNG 本体は再実装せず `bench-harness::rng::Xorshift64Star` を再利用する
-//! （依存方向は `docs/guardrail-self-repair-cli.md` 1.4 節の既定どおり
-//! `guardrail` → `bench-harness`）。`self-repair` 側は本モジュールを
-//! `pub use guardrail::determinism;` で再輸出し、双方から同一の決定性契約を
-//! 参照できるようにする（`crate::self-repair` 側の再輸出はそちらの
-//! `lib.rs` を参照）。
+//! PRNG 本体は再実装せず `bench-harness::rng::Xorshift64Star` を再利用する（依存方向は
+//! `guardrail` → `bench-harness`。`docs/guardrail-self-repair-cli.md` 1.4 節）。
+//! `self-repair` 側は `pub use guardrail::determinism;` で再輸出し、同一の決定性契約を参照する。
 //!
-//! **用途限定（重要）**: 内部で用いる xorshift64* は暗号学的に安全な PRNG では
-//! ない。学習系回帰テストの決定性確保には十分だが、鍵・トークン生成やその他
-//! セキュリティ用途には使用しないこと（OWASP A02 暗号化の失敗の観点。
-//! `bench_harness::rng` の用途限定コメントと同一方針）。
+//! **用途限定（重要）**: xorshift64* は暗号学的に安全な PRNG ではない。学習系回帰テストの
+//! 決定性確保には足りるが、鍵・トークン生成などセキュリティ用途には使わないこと
+//! （OWASP A02。`bench_harness::rng` の用途限定コメントと同一方針）。
 
 pub use bench_harness::rng::Xorshift64Star;
 
@@ -28,13 +22,11 @@ pub const DEFAULT_SEED: u64 = 42;
 
 /// `(base, label)` から独立したシードを導出する。
 ///
-/// `crates/autodiff/src/nn/init.rs` の `derive_seed`（review 指摘 #91: 単純な
-/// 線形オフセット `seed + 1` 等では隣接呼び出しシード同士が系列相関を持ちうる
-/// ことを実測確認済み）と同じ SplitMix64 finalizer 相当のビットミキシングを
-/// 踏襲する。`label` は複数の学習系回帰テストが同一 `base`（例: [`DEFAULT_SEED`]）
-/// から相互に独立したシードを導出するための識別子で、FNV-1a で 64bit に畳み込んで
-/// からミキシングに合流させる（文字列 → 数値の決定的な変換であり、暗号学的な
-/// ハッシュ強度は要求しない）。
+/// `crates/autodiff/src/nn/init.rs` の `derive_seed` と同じ SplitMix64 finalizer 相当の
+/// ビットミキシングを踏襲する（`seed + 1` 等の線形オフセットでは隣接シードが系列相関を
+/// 持ちうる）。`label` は複数の学習系回帰テストが同一 `base`（例: [`DEFAULT_SEED`]）から
+/// 独立したシードを導出するための識別子で、FNV-1a で 64bit に畳み込んでからミキシングに
+/// 合流させる（文字列 → 数値の決定的な変換であり、暗号学的なハッシュ強度は要求しない）。
 pub fn derive_seed(base: u64, label: &str) -> u64 {
     // FNV-1a（64bit）: label の内容によって salt を決定的に分散させる。
     // オフセットバイアス・素数は FNV-1a の標準定数。
@@ -91,7 +83,7 @@ mod tests {
 
     #[test]
     fn derive_seed_separates_adjacent_base_values_across_labels() {
-        // autodiff/src/nn/init.rs の review #91 再現条件（連番シードの系列相関）を
+        // 連番シードの系列相関（autodiff/src/nn/init.rs と同じ再現条件）を
         // label ベースの導出でも踏襲して確認する。
         for base in 1u64..=8 {
             let a = derive_seed(base, "a");

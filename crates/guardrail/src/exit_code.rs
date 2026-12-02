@@ -1,17 +1,14 @@
 //! `guardrail check` の CI 呼び出し契約: 終了コードの一元定義。
 //!
-//! `docs/guardrail-self-repair-cli.md` 2.3 節「fail-closed 設計（A08）」が
-//! 要求するとおり、[`crate::decision::Verdict`] / eval 合否から終了コードへの
-//! 変換経路は本モジュール（`GuardrailExitCode::from_verdict` /
-//! `EvalExitCode::from_pass`）のみとし、他の経路から `0`（自動適用・評価合格）
-//! を返せないようにする。`main.rs` はこれらの関数を経由してのみプロセス
-//! 終了コードを決定する（自己修復ループが取り込む変更の判定を迂回する経路を
-//! 作らない。`.claude/rules/security.md` A08）。
+//! `docs/guardrail-self-repair-cli.md` 2.3 節「fail-closed 設計（A08）」に従い、
+//! [`crate::decision::Verdict`] / eval 合否から終了コードへの変換経路は本モジュール
+//! （`GuardrailExitCode::from_verdict` / `EvalExitCode::from_pass`）のみとし、他の経路から
+//! `0`（自動適用・評価合格）を返せないようにする。`main.rs` はこれらを経由してのみ終了コードを
+//! 決める（判定を迂回する経路を作らない。`.claude/rules/security.md` A08）。
 //!
-//! `self-repair` から lib として呼び出される際も同じ `Verdict` を経由する
-//! （3.4 節「guardrail 連携方式」。サブプロセス起動ではなく lib 直接呼び出し）。
-//! `Verdict` 自体の定義は判定ロジック本体（[`crate::decision`]。TASK-4.1c・
-//! イシュー #106）が正本であり、本モジュールは終了コードへの写像のみを担う。
+//! `self-repair` から lib として呼ばれる際も同じ `Verdict` を経由する（3.4 節。
+//! サブプロセス起動ではなく lib 直接呼び出し）。`Verdict` の定義は [`crate::decision`] が正本で、
+//! 本モジュールは終了コードへの写像のみを担う。
 //!
 //! | 値 | 意味 |
 //! |---|---|
@@ -19,7 +16,7 @@
 //! | `10` | エスカレーション（`Verdict::Escalate`） |
 //! | `20` | 却下（`Verdict::Reject`） |
 //! | `1`  | 内部エラー（判定不能。シグナル入力・出力書き出しの失敗等） |
-//! | `2`  | usage エラー（clap 相当。#104 管轄） |
+//! | `2`  | usage エラー（clap 相当） |
 
 use std::process::ExitCode;
 
@@ -38,11 +35,6 @@ pub enum GuardrailExitCode {
 impl GuardrailExitCode {
     /// [`Verdict`] から終了コード区分への唯一の変換経路（判定を迂回する経路
     /// なし。`match` は網羅列挙とし `_ =>` を使わない）。
-    ///
-    /// 判定ロジック（#105/#106）を経ずにこの関数を直接呼ぶ経路（`main.rs`
-    /// の `run_check`）が、TASK-4.1a 段階では常に `Verdict::Escalate` を渡す
-    /// ことで「判定不能時に自動適用へ倒れない」契約を骨格段階から満たす
-    /// （計画 2.2 節）。
     pub fn from_verdict(verdict: Verdict) -> Self {
         match verdict {
             Verdict::AutoApply => GuardrailExitCode::AutoApply,
@@ -79,9 +71,8 @@ pub enum EvalExitCode {
 
 impl EvalExitCode {
     /// 見逃し率 0% かつ誤検知率 30% 以下（REQ-4 受け入れ基準）の合否から
-    /// 終了コード区分への唯一の変換経路。評価ロジック本体（[`crate::eval::run`]。
-    /// TASK-4.3a・イシュー #115）が返す [`crate::eval::report::EvalReport::pass`]
-    /// を `main.rs::run_eval` がそのまま渡す。
+    /// 終了コード区分への唯一の変換経路。評価ロジック本体（[`crate::eval::run`]）が返す
+    /// [`crate::eval::report::EvalReport::pass`] を `main.rs::run_eval` がそのまま渡す。
     pub fn from_pass(pass: bool) -> Self {
         if pass {
             EvalExitCode::Pass

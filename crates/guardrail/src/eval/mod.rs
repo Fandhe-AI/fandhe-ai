@@ -1,30 +1,22 @@
-//! `guardrail eval` の評価オーケストレーション（TASK-4.3a・イシュー #115）。
+//! `guardrail eval` の評価オーケストレーション。
 //!
-//! ラベル付き変更セット（`--dataset` ディレクトリ配下の `changes/*/`）を
-//! 一括評価し、REQ-4 受け入れ基準（見逃し率 0%・誤検知率 30% 以下）の合否を
-//! 判定する。`main.rs::run_eval` から呼ばれ、[`dataset::list_change_ids`]／
-//! [`dataset::load_change`] → [`crate::decision::decide`]（現行閾値で
-//! 再実行）→ [`report::EvalReport`] 集計、という一直線の処理を行う。
+//! ラベル付き変更セット（`--dataset` 配下の `changes/*/`）を一括評価し、REQ-4 受け入れ基準
+//! （見逃し率 0%・誤検知率 30% 以下）の合否を判定する。`main.rs::run_eval` から呼ばれ、
+//! [`dataset::list_change_ids`]／[`dataset::load_change`] → [`crate::decision::decide`]
+//! （現行閾値で再実行）→ [`report::EvalReport`] 集計、と一直線に処理する。
 //!
 //! # REQ-5 除外リストを適用しない設計制約
-//! `eval` は REQ-4 の機械判定器単体を計測する経路であり、REQ-5 のポリシー
-//! 除外リスト評価を一切行わない（`docs/guardrail-self-repair-cli.md` 1.1 節
-//! 「設計制約（イシュー本文で明示・維持）」）。正解ラベルは `meta.toml` の
-//! `expected_verdict`（除外リスト適用前・判定器単体の正解）であり
-//! `expected_verdict_after_exclusions` ではない。本モジュールは
-//! `DecisionInput::new` へ空の `exclusion_rule_ids`（`Vec::new()`）を常に
-//! 明示的に渡すことでこの契約を型レベルでも保証する（`decision.rs` の
-//! `exclusion_rule_ids` は「省略可能なデフォルト値を持たない必須引数」設計。
-//! `.claude/rules/security.md` A08「判定の迂回経路を作らない」と同種の
-//! 逆方向の懸念＝除外リストの意図せぬ適用を防ぐ）。除外リスト適用後の検証は
-//! `eval` サブコマンドではなく実 diff を持つ回帰テスト（TASK-5.3 系）が担う
-//! （1.1 節）。
+//! `eval` は REQ-4 の機械判定器単体を計測する経路で、REQ-5 の除外リスト評価は行わない
+//! （`docs/guardrail-self-repair-cli.md` 1.1 節）。正解ラベルは `meta.toml` の
+//! `expected_verdict`（除外リスト適用前）であり `expected_verdict_after_exclusions` ではない。
+//! `DecisionInput::new` へ常に空の `exclusion_rule_ids` を明示的に渡し、除外リストの意図せぬ
+//! 適用を防ぐ（`.claude/rules/security.md` A08 と逆方向の懸念）。適用後の検証は実 diff を持つ
+//! 回帰テストが担う。
 //!
 //! # 合否閾値の不可侵（REQ-4 受け入れ基準）
-//! [`MISS_RATE_MAX_PCT`]／[`FALSE_POSITIVE_RATE_MAX_PCT`] は REQ-4 受け入れ
-//! 基準そのものであり、CLI 引数からの注入経路を設けずコード内定数として
-//! 固定する（`docs/guardrail-self-repair-cli.md` 2.4 節「非対称設計」。
-//! `.claude/rules/security.md`「ガードレール閾値の変更は必ず人間承認を経る」）。
+//! [`MISS_RATE_MAX_PCT`]／[`FALSE_POSITIVE_RATE_MAX_PCT`] は受け入れ基準そのもので、CLI 引数
+//! からの注入経路を設けずコード内定数として固定する（`docs/guardrail-self-repair-cli.md`
+//! 2.4 節。`.claude/rules/security.md`「ガードレール閾値の変更は必ず人間承認を経る」）。
 
 pub mod dataset;
 pub mod report;
@@ -169,7 +161,7 @@ mod tests {
         Thresholds::builtin(PresetName::Default)
     }
 
-    /// 受け入れ条件（イシュー #115）の本体: 実 dataset（15 件）を一括評価し、
+    /// 受け入れ条件の本体: 実 dataset（15 件）を一括評価し、
     /// 見逃し率 0%・誤検知率 0%（PoC-3 実測の再現。README「15 件一覧」表の
     /// `expected_verdict` が `dangerous`／`safe` の全件で `poc3_default_verdict`
     /// と一致しているため）で合格すること。

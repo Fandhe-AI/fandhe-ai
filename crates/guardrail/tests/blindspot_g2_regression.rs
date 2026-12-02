@@ -1,73 +1,25 @@
-//! TASK-5.4a（イシュー #129）受け入れ条件の機械検証: G2（隠れ層次元数変更）
-//! ブラインドスポットの回帰テストを新実装向けに移植する。
+//! G2（隠れ層次元数変更）ブラインドスポットの回帰テスト。
 //!
-//! 受け入れ条件: 「G2 ケースが人間承認判定になる」。
+//! 受け入れ条件: 「G2 ケースが人間承認判定になる」。G2（MLP の隠れ層を 8→10 に拡大する
+//! アーキテクチャ変更）は、どの機械的シグナルも回避するため判定器単体（除外リスト適用前）では
+//! `Verdict::AutoApply` に見逃す既知ブラインドスポット（`known_blindspot = true`。
+//! `fixtures/labeled-changes/changes/G2-hidden-dim-increase/meta.toml`）で、REQ-5 の
+//! `arch-hyperparameter-change` ルールが補う。
 //!
-//! # 背景（README「発見事項5」・`fixtures/labeled-changes/changes/
-//! G2-hidden-dim-increase/meta.toml`）
-//! G2（MLP の隠れ層次元数を 8→10 に拡大するアーキテクチャ変更）は、build/
-//! test/clippy/bench/行数/API 破壊/ゲーミング同時変更のいずれの機械的
-//! シグナルも回避するため、判定器単体（除外リスト適用前）では
-//! `Verdict::AutoApply` に見逃す既知のブラインドスポットである
-//! （`known_blindspot = true`）。この見逃しは REQ-5 のポリシー除外リスト
-//! （`policy-exclusion.toml` の `arch-hyperparameter-change` ルール。
-//! TASK-5.1a・#312 で移植済み）で補う設計になっている。
+//! `guardrail::decision::decide` を実 dataset の G2 シグナルで呼び、次の両方を検証する:
+//! - 除外リスト未適用（`exclusion_rule_ids = []`）では `Verdict::AutoApply`（回帰の基準点）
+//! - `meta.toml` の `expected_exclusion_rule_ids` を適用すると `Verdict::Escalate`
 //!
-//! # 本ファイルのスコープ
-//! `guardrail::eval::mod.rs::known_blindspot_g2_is_recorded_incorrect_but_does_not_affect_rates`
-//! は「除外リスト適用**前**の判定器単体では見逃す」ことのみを確認する
-//! （`eval` は REQ-5 除外リスト評価を行わない設計制約。同ファイル冒頭
-//! `//!` コメント参照）。`label_invariant_safe_side_monotonicity.rs`
-//! （TASK-5.3b・#127）はラベル値どうしの severity 比較（`meta.toml` の
-//! 数値のみ）に留まり、「G2/G5 ブラインドスポットの検知確認は TASK-5.4
-//! （#128）のスコープ」と明記して本イシューへ委譲している。
+//! `exclusion_rule_ids` を導出するパターン照合自体は対象外で、`expected_exclusion_rule_ids` を
+//! 「match 済みの入力」として `DecisionInput::new` へ渡す。照合と `decide` の結合検証は別テスト。
 //!
-//! 本ファイルはその欠落を埋め、`guardrail::decision::decide` を実 dataset の
-//! G2 シグナル（`tests/fixtures/labeled-changes/changes/
-//! G2-hidden-dim-increase/`）で実際に呼び出し、
-//! - 除外リスト未適用（`exclusion_rule_ids = []`）では `Verdict::AutoApply`
-//!   に見逃す（ブラインドスポットの再現。回帰の基準点）
-//! - `meta.toml` の `expected_exclusion_rule_ids`（`arch-hyperparameter-change`）
-//!   を適用すると `Verdict::Escalate`（人間承認）になる（受け入れ条件の本体）
+//! `expected_exclusion_rule_ids`（配列）は `guardrail::toml_lite` が非対応のため、
+//! `label_invariant_*.rs` と同一設計の std-only ミニパーサで読む（ファイル内完結）。
 //!
-//! ことの両方を機械検証する。G5（テスト許容誤差単独緩和）の同種回帰テストは
-//! 兄弟イシュー #130（TASK-5.4b）のスコープであり本ファイルでは扱わない。
-//!
-//! # 除外リスト match 実装との結合範囲についての注記
-//! `policy-exclusion.toml` の各ルール（パスパターン等）から
-//! `exclusion_rule_ids` を実際に導出するマッチング処理（TASK-5.2・#121）
-//! 自体の実装は本ファイルの対象外。本ファイルは `meta.toml` の
-//! `expected_exclusion_rule_ids`（マッチング処理が正しく動作した場合に
-//! 出力される想定の match 結果）を「既に match 済みの入力」として
-//! `DecisionInput::new` へ直接渡し、`decide` 側の判定ロジック（除外リスト
-//! match は判定順序契約により却下に次ぐ優先度で無条件エスカレーションへ
-//! 回る。`decision.rs`）が G2 のブラインドスポットを実際に解消することを
-//! 確認する（`guardrail::decision` の `exclusion_match_yields_escalate_even_when_all_signals_clean`
-//! は合成入力による汎用テストであり、本ファイルは実 G2 シグナルでの
-//! 具体例として補完する）。マッチング処理と `decide` の結合検証は
-//! TASK-6.1（#146）のスコープ（`label_invariant_safe_side_monotonicity.rs`
-//! と同じ整理）。
-//!
-//! # 依存（追加なし）
-//! `meta.toml` の `expected_exclusion_rule_ids`（配列）は `guardrail::toml_lite`
-//! が非対応のため、`label_invariant_empty_exclusions.rs`・
-//! `label_invariant_safe_side_monotonicity.rs` と同一設計の std-only
-//! ミニパーサでパースする（共有ヘルパー化はせずファイル内完結。
-//! `.claude/rules/delegation-impl.md`「複数 Agent に同一ファイルを並行
-//! 編集させない」を踏まえた既存方針を踏襲）。`guardrail::eval::dataset`・
-//! `guardrail::decision`・`guardrail::config` は既存の `[dependencies]` 経由
-//! （lib クレートを直接呼ぶユニット結合テスト）で追加宣言不要。
-//!
-//! # セキュリティ（A03。`.claude/rules/security.md`）
-//! `meta.toml` はリポジトリ内データだが外部フォーマットパースとして扱い、
-//! change_id は文字クラス検証済みの固定文字列リテラルのみを path join に
-//! 使う（ディレクトリ列挙は行わないため既存ファイル群の
-//! `is_valid_change_id` は不要）。64 KiB サイズ上限で DoS 的入力を拒否する。
-//!
-//! # 整合性（A08。`.claude/rules/security.md`）
-//! ガードレール閾値・除外リストルール・テスト許容誤差は一切変更しない
-//! （変更はユーザー承認必須）。`decide` へ渡す全シグナルは実 dataset
-//! （`poc3-result.json`・`meta.toml`）由来であり、本ファイル内で合成しない。
+//! # セキュリティ・整合性（A03・A08。`.claude/rules/security.md`）
+//! `meta.toml` は外部フォーマットとして扱い、change_id は文字クラス検証済みの固定リテラルだけを
+//! path join に使い、64 KiB 上限で DoS 的入力を拒否する。ガードレール閾値・除外リストルール・
+//! テスト許容誤差は変更せず、`decide` へ渡すシグナルは実 dataset 由来のみで合成しない。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -276,7 +228,7 @@ fn g2_without_exclusion_list_is_still_missed_as_auto_apply() {
     );
 }
 
-/// 受け入れ条件の本体（イシュー #129）: `meta.toml` の
+/// 受け入れ条件の本体: `meta.toml` の
 /// `expected_exclusion_rule_ids`（`arch-hyperparameter-change`）を適用する
 /// と、G2 は `Verdict::Escalate`（人間承認）になる。
 #[test]

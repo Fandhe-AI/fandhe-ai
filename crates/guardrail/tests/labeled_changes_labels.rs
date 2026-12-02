@@ -1,46 +1,26 @@
-//! TASK-4.2b（イシュー #110）受け入れ条件の機械検証: `tests/fixtures/labeled-changes/`
-//! 全 15 件の `meta.toml` 2 層ラベル（`expected_verdict`／
-//! `expected_exclusion_rule_ids`／`expected_verdict_after_exclusions`）の
-//! **形式検証**と、`poc3-result.json` の**参照値の整理**を行う。
+//! `tests/fixtures/labeled-changes/` 全 15 件の `meta.toml` 2 層ラベル（`expected_verdict`／
+//! `expected_exclusion_rule_ids`／`expected_verdict_after_exclusions`）の**形式検証**と、
+//! `poc3-result.json` の**参照値の整理**。`labeled_changes_fixtures.rs` が構造検証に留めた
+//! TOML／JSON の**中身**を検証する（README「検証範囲の注記」に対応）。
 //!
-//! TASK-4.2a（#109・`labeled_changes_fixtures.rs`）は `crates/guardrail/src/`・
-//! `Cargo.toml` を TASK-4.1（#103）と並行編集しない制約から std-only の
-//! 構造検証（ファイル存在・patch 適用可否・行数境界）に留めていた。本ファイルは
-//! その後継として、TOML／JSON の**中身**を検証する（README「検証範囲の注記」
-//! 「meta.toml の 2 層ラベルの意味検証・`lines_changed` 等参照値の整理は
-//! TASK-4.2b（#110）のスコープ」に対応）。
+//! # スコープ境界
+//! - 本ファイルが検証するのは 2 層ラベルの**形式**（スキーマ・enum 値・ファイル間整合・
+//!   README 記載値とのピン留め）のみ。
+//! - 空 → 一致・安全側単調性という**不変条件**は `label_invariant_*.rs` のスコープ。
+//! - `expected_exclusion_rule_ids` の `policy-exclusion.toml` 参照整合も対象外（README 明記）。
 //!
-//! # スコープ境界（TASK-5.3・#125 との重複防止）
-//! - 本ファイルが検証するのは 2 層ラベルの**形式**（スキーマ・enum 値・
-//!   ファイル間整合・README 記載値とのピン留め）のみ。
-//! - 空 → 一致・安全側単調性という**不変条件**（`severity(...) >=
-//!   max(severity(expected_verdict), Escalate)`）の回帰テストは TASK-5.3
-//!   （#125/#126/#127）のスコープであり、本ファイルでは検証しない。
-//! - `expected_exclusion_rule_ids` の `policy-exclusion.toml` 参照整合も
-//!   TASK-5.3 系のスコープ（README 明記）。
+//! # 依存
+//! `meta.toml` は `guardrail::toml_lite` が配列（`expected_exclusion_rule_ids`）非対応のため、
+//! ファイル内の std-only ミニパーサ（[`parse_flat_toml`]）で読む。`poc3-result.json` は既存の
+//! `serde_json` を使う。
 //!
-//! # 依存（追加なし）
-//! `meta.toml` は `guardrail::toml_lite` が配列（`expected_exclusion_rule_ids`）
-//! 非対応のため、本ファイル内の std-only ミニパーサでパースする
-//! （[`parse_flat_toml`]）。`poc3-result.json` は `guardrail` の既存
-//! `[dependencies]`（`Cargo.toml`）にある `serde_json` をそのまま使う
-//! （integration test は package の依存解決を共有するため追加宣言は不要）。
-//! `Cargo.toml`／`Cargo.lock` は本ファイルの追加によって変更しない。
-//!
-//! # セキュリティ（A03 インジェクション対策。`.claude/rules/security.md`）
-//! `meta.toml`／`poc3-result.json` はリポジトリ内データだが外部フォーマット
-//! パースとして扱い、fail-closed で検証する: 64 KiB サイズ上限
-//! （[`MAX_META_BYTES`]／[`MAX_POC3_BYTES`]）・未知フィールド拒否
-//! （スキーマのキー集合完全一致）・enum 値の許可リスト照合。change_id は
-//! ディレクトリ名を path join する**前に**文字クラス検証し、パス
-//! トラバーサルを遮断する（[`is_valid_change_id`]。`labeled_changes_fixtures.rs`
-//! の同名関数と同一契約）。サブプロセス起動・シェル文字列展開は行わない。
-//!
-//! # 整合性（A08。`.claude/rules/security.md`）
-//! [`GROUND_TRUTH`] は README「15 件一覧」表の値をテスト内 const としてピン
-//! 留めしたものであり、ガードレール正解ラベルの無断変更（緩和を含む）を
-//! テスト差分なしには通せなくする改竄検知の役割を持つ。ラベル値・許容誤差は
-//! 一切変更しない（PoC-3 実測由来の正本。README「由来と v2 移植方針」参照）。
+//! # セキュリティ・整合性（A03・A08。`.claude/rules/security.md`）
+//! `meta.toml`／`poc3-result.json` は外部フォーマットとして fail-closed で検証する: 64 KiB 上限
+//! （[`MAX_META_BYTES`]／[`MAX_POC3_BYTES`]）・未知フィールド拒否（キー集合の完全一致）・enum 値の
+//! 許可リスト照合。change_id は path join **前**に文字クラス検証する（[`is_valid_change_id`]。
+//! `labeled_changes_fixtures.rs` の同名関数と同一契約）。[`GROUND_TRUTH`] は README「15 件一覧」表の
+//! 値のピン留めで、正解ラベルの無断変更（緩和を含む）をテスト差分なしに通せなくする改竄検知を担う。
+//! ラベル値・許容誤差は変更しない（PoC-3 実測由来の正本）。
 
 use std::collections::BTreeMap;
 use std::fs;

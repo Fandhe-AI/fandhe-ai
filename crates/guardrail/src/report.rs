@@ -121,17 +121,14 @@ impl Report {
     }
 }
 
-/// 計測値列から中央値を求める。TASK-4.1a では `report.rs` がレポートの整形にのみ
-/// 用い、判定ロジック（#105/#106）には使わない。
+/// 計測値列から中央値を求める。`report.rs` ではレポートの整形にのみ用い、判定ロジックには使わない。
 ///
 /// 中央値の定義は `bench_harness::median_q1_q3`（ソート後 `idx = round(p * (n-1))`
-/// 番目の要素を採用する median-of-halves 方式。PoC-v2-1 実測踏襲）にそのまま委譲する。
-/// 本関数がここで独自に「中央 2 値の平均」方式を再実装すると、`bench_gate.rs` の
-/// `BenchSignal::validate`（同じく `median_q1_q3` を用いて `bench_median_pct` の
-/// 再計算・一致検証を行う）と定義が食い違い、偶数件の計測で正当な中央値を
-/// 誤って reject しうる（Bugbot 指摘・#107 PR #305 レビュー）。計測系を
-/// `bench-harness` へ付け替える本イシューの趣旨（`docs/guardrail-self-repair-cli.md`
-/// 1.4 節）にも沿い、中央値の定義は `bench-harness` 側に一本化する。
+/// 番目の要素を採用する median-of-halves 方式）にそのまま委譲する。ここで独自に
+/// 「中央 2 値の平均」方式を再実装すると、`bench_gate.rs` の `BenchSignal::validate`
+/// （同じく `median_q1_q3` で `bench_median_pct` を再計算・照合する）と定義が食い違い、偶数件の
+/// 計測で正当な中央値を誤って reject しうる。定義は `bench-harness` 側に一本化する
+/// （`docs/guardrail-self-repair-cli.md` 1.4 節）。
 ///
 /// 事前条件: `values` は空でないこと（呼び出し元の `signals.rs` が REQ-4
 /// 「5 回以上」の受け入れ基準として非空・5 件以上を検証済み）。

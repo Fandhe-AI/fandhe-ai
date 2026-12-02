@@ -4,8 +4,7 @@
 //! （`.claude/rules/deps-policy.md` 許容依存 8 区分に非該当）を用いていたが、本
 //! クレートは新規依存を自己判断で追加しない方針（`delegation-impl.md`）のため、
 //! 対応構文をリテラル・`?`・`*`（`/` を跨がない）・単独セグメント `**`
-//! （0 個以上のディレクトリ）に限定した最小マッチャを自作する（イシュー #122・
-//! `docs/spec/05-tasks.md` TASK-5.2a 計画 4 節）。
+//! （0 個以上のディレクトリ）に限定した最小マッチャを自作する（`docs/spec/05-tasks.md` TASK-5.2a 計画 4 節）。
 //!
 //! 未対応構文（文字クラス `[...]`・ブレース展開 `{...}` 等）は構築時
 //! （[`PathPattern::compile`]）に型付きエラーで拒否し、match 時に黙って
@@ -21,8 +20,7 @@ use std::fmt;
 /// パターン検証・照合で共通に使う型付きエラー。
 ///
 /// クレート横断のエラー統合（`crate::error::GuardrailError`）には合流させず
-/// `policy_exclusion` モジュール内で完結させる（計画 4 節 5 番・#124 で
-/// `PolicyExclusionError` → `GuardrailError` の変換経路を整備する想定）。
+/// `policy_exclusion` モジュール内で完結させる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternError {
     pub pattern: String,
@@ -138,29 +136,17 @@ impl PathPattern {
 
     /// リポジトリルート相対パス `path` がこのパターンに一致するか判定する。
     ///
-    /// `path` はマッチャ内部では検証しない（呼び出し側 = `any_diff_in_paths`
-    /// が変更ファイル一覧をそのまま渡す設計。パターン側のみ構築時検証で
-    /// fail-closed を担保する）。呼び出し元は `path` がリポジトリルート相対の
-    /// 正規化済み（先頭 `/` なし・`./` プレフィックスなし・`\` を含まない）
-    /// パスであることを保証する契約を負う（git diff の quoted/octal-escaped
-    /// パス等、非正規化パスは黙って不一致になりうる。正規化は変更ファイル
-    /// 一覧の取得元である #103／#124 側の責務。イシュー #122 レビュー指摘）。
+    /// `path` はマッチャ内部では検証しない（パターン側のみ構築時検証で fail-closed を担保する）。
+    /// 呼び出し元は、`path` がルート相対の正規化済み（先頭 `/` なし・`./` なし・`\` を含まない）
+    /// であることを保証する契約を負う。非正規化パス（git diff の quoted/octal-escaped 等）は
+    /// 黙って不一致になりうる。
     ///
-    /// **注意（fail-open 方向のリスク）**: 組み込み既定の 3 パターン
-    /// （[`crate::policy_exclusion::builtin_defaults`]）はいずれも先頭が `**`
-    /// であり、`**` は空セグメントも吸収するため非正規化パス（先頭 `/` 等）
-    /// でも現状は正しく match する（DP 挙動で確認済み）。しかし将来 `**` で
-    /// 始まらないカスタムパターンが TOML ロード等（#124）で導入された場合、
-    /// 非正規化パスに対して沈黙の不一致が起こりうる。これは本モジュール冒頭
-    /// （`mod.rs`）の fail-closed／A08 基準（「発火すべき除外ルールが発火せず
-    /// 自動適用へ倒れる経路を作らない」）に照らすと **fail-open 方向**
-    /// （ルールが発火せず無条件人間承認を経ずに自動適用が通ってしまいうる）
-    /// である。安全側の「不一致」ではない点に注意すること。
-    /// 契約違反をテスト・開発ビルドで早期検知するため、明らかな非正規化パス
-    /// （先頭 `/`・`\` を含む）は `debug_assert!` で検出する（本番経路では
-    /// `.claude/rules/coding-rust.md` の `unwrap()`/`expect()` 禁止方針に
-    /// 揃え、release ビルドではパニックしない。ただし上記の通りこれは
-    /// 安全側ではなく契約違反の早期検知を目的とした assert に過ぎない）。
+    /// **注意（fail-open 方向のリスク）**: 組み込み既定の 3 パターンはいずれも先頭が `**` で、
+    /// 非正規化パスでも現状は match する。しかし `**` で始まらないカスタムパターンを TOML ロード
+    /// 等で導入すると、非正規化パスで沈黙の不一致が起こり、ルールが発火せず無条件人間承認を経ずに
+    /// 自動適用が通りうる（`mod.rs` の fail-closed／A08 基準に反する）。契約違反の早期検知のため、
+    /// 明らかな非正規化パス（先頭 `/`・`\`）は `debug_assert!` で検出する（release ではパニックしない
+    /// ので、安全側の「不一致」ではない点に注意）。
     pub fn matches(&self, path: &str) -> bool {
         debug_assert!(
             !path.starts_with('/') && !path.contains('\\'),
@@ -236,7 +222,7 @@ mod tests {
 
     #[test]
     fn compiles_and_matches_globstar_prefix() {
-        // v1 PR #181 で確立された意味論: `**/` は 0 ディレクトリにも一致する。
+        // v1 で確立された意味論: `**/` は 0 ディレクトリにも一致する。
         let p = PathPattern::compile("**/src/model*.rs").unwrap();
         assert!(p.matches("src/model_v2.rs"));
         assert!(p.matches("crates/tensor-core/src/model_mlp.rs"));
@@ -244,7 +230,7 @@ mod tests {
 
     #[test]
     fn star_does_not_cross_slash_boundary() {
-        // v1 PR #181 指摘の再現テスト: `model*.rs` の `*` は `/` を跨がない。
+        // v1 の指摘の再現テスト: `model*.rs` の `*` は `/` を跨がない。
         let p = PathPattern::compile("**/src/model*.rs").unwrap();
         assert!(!p.matches("src/model/layer.rs"));
     }
@@ -308,7 +294,7 @@ mod tests {
     #[test]
     fn pattern_not_starting_with_double_star_requires_exact_prefix() {
         // 組み込み既定 3 パターンはいずれも `**` 始まりだが、`**` で始まらない
-        // カスタムパターン（#124 で TOML ロードにより理論上導入されうる）は
+        // カスタムパターン（TOML ロードにより理論上導入されうる）は
         // 正規化済みパスに対しては先頭セグメントの完全一致を要求する
         // （`matches` のドキュメンテーションコメント「fail-open 方向のリスク」
         // 参照。将来の回帰検知用）。
