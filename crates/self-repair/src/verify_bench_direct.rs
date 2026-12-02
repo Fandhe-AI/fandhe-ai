@@ -1,48 +1,28 @@
-//! ベンチゲートの候補 diff 直接実測（TASK-3.2a・イシュー #137）。
+//! ベンチゲートの候補 diff 直接実測。
 //!
-//! [`crate::verify_bench::SelfRepairBenchGate`]（既存。判定ロジック・
-//! `bench-harness` 呼び出しは一切変更しない）は baseline／candidate の
-//! ワークロードクロージャを**呼び出し側が用意する**契約であり、それ自体は
-//! 「何を計測するか」を持たない（`bench_gate.rs`「スコープ境界」参照）。
-//! これまでの唯一の消費者（`crate::verify_composite::FeatureAdditionCompositeGate`）
-//! は baseline・candidate 双方に**同一の合成ワークロード**を渡しており、
-//! 候補実装固有の性能劣化を検出できない（#139 reopen コメント・完走判定基準 5）。
-//!
-//! 本モジュールは「候補 diff に対する直接実測」を実現する [`DirectBenchRunner`]
-//! を提供する。設計方針（外部タイミング方式。実装計画 #137 §3.1）:
-//! 1. `baseline_commit` を `git worktree add --detach` で隔離した作業木として
-//!    実体化し、`cargo build --release --bin <bench_bin>` する
-//! 2. 候補 diff 適用済みの `sandbox_root` 作業木をそのまま同じ bin で
-//!    `cargo build --release` する
-//! 3. 両バイナリを 1 回 exec するだけのクロージャを構成し、
-//!    [`SelfRepairBenchGate::run`]（→ `HarnessBenchGate` → `bench_harness::run`。
-//!    warmup 20+・計測 20+・`MIN_BENCH_ITERATIONS` 以上の反復・中央値判定）へ
-//!    そのまま委譲する。**計測・判定ロジックは一切再実装しない**（受け入れ条件
-//!    「ベンチゲートが bench-harness 経由で完走する」を既存経路で満たす）
+//! [`crate::verify_bench::SelfRepairBenchGate`] は baseline／candidate の
+//! ワークロードを呼び出し側が用意する契約で、「何を計測するか」を持たない。
+//! `crate::verify_composite::FeatureAdditionCompositeGate` は双方に同一の合成
+//! ワークロードを渡すため、候補実装固有の性能劣化を検出できない。
+//! [`DirectBenchRunner`] は外部タイミング方式で候補 diff を直接実測する:
+//! 1. `baseline_commit` を `git worktree add --detach` の隔離作業木にして
+//!    `cargo build --release --bin <bench_bin>` する。
+//! 2. 候補 diff 適用済みの `sandbox_root` 作業木も同じ bin で release ビルドする。
+//! 3. 両バイナリを 1 回 exec するクロージャを [`SelfRepairBenchGate::run`]
+//!    （→ `bench_harness::run`）へ委譲する。計測・判定ロジックは再実装しない。
 //!
 //! # ゲーミング防止（A08）
-//! 計測は信頼側（本プロセス）が握り、候補コード（AI 生成 diff）が計測時間を
-//! 自己申告する経路を作らない（sandbox 内バイナリの標準出力はパースしない。
-//! 実装計画 §3.1 対案比較）。加えて、候補 diff がベンチワークロードのソース
-//! （`workload_sources`）自体を改変して「軽くして速く見せる」ゲーミングを
-//! [`DirectBenchRunner::measure`] の最初の実質ステップで fail-closed に拒否する
-//! （`pinned_sources_untouched`。実装計画 §3.2）。
-//!
-//! `pinned_sources_untouched` は `workload_sources` に列挙されたベンチ
-//! ターゲット実体だけでなく、`sandbox_root` 配下の全差分ファイルから
-//! **マニフェスト（`Cargo.toml`／`Cargo.lock`）・ビルドスクリプト（`build.rs`）・
-//! Cargo 設定（`.cargo/config.toml`／`.cargo/config`）に該当するものすべて**を
-//! ピン留め対象へ含める（`[[bin]].path` の付け替え・`[profile.release]`
-//! 改変・`build.rs` 経由の間接的なビルド条件操作でのゲーミング迂回を防ぐ。
-//! Codex レビュー #355 P1 指摘対応）。上記に該当しない未知のビルド系ファイル
-//! 種別を経由した迂回は既存の `gaming_suspect` ヒューリスティック・ポリシー
-//! 除外評価・guardrail 3 分岐判定に委ねる残余リスクとする（out-of-scope-
-//! tracking.md 準拠でスコープ外）。
+//! 計測は信頼側が握り、候補コードが計測時間を自己申告する経路を作らない
+//! （sandbox 内バイナリの標準出力はパースしない）。さらに
+//! [`DirectBenchRunner::measure`] の最初の実質ステップで、`pinned_sources_untouched` が
+//! `workload_sources` に加え `sandbox_root` 配下の全差分のうちマニフェスト
+//! （`Cargo.toml`／`Cargo.lock`）・`build.rs`・Cargo 設定（`.cargo/config*`）の
+//! 改変を fail-closed に拒否する。それ以外のビルド系ファイル経由の迂回は
+//! `gaming_suspect`・ポリシー除外評価・guardrail 判定に委ねる残余リスク。
 //!
 //! # A03（インジェクション）対応
-//! `crate::diff_signals::validate_commit_ref` と同じ 16 進 commit sha 検証を
-//! `baseline_commit` に適用する。すべての外部プロセス起動は固定引数配列
-//! （`CommandRunner::run`）でシェルを経由しない。
+//! `baseline_commit` に `crate::diff_signals::validate_commit_ref` と同じ 16 進 sha
+//! 検証を適用し、外部プロセスは固定引数配列でシェルを経由せず起動する。
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -171,7 +151,7 @@ fn validate_commit_ref(baseline_commit: &str) -> Result<(), DirectBenchError> {
 /// いるか、マニフェスト（`Cargo.toml`／`Cargo.lock`）・ビルドスクリプト
 /// （`build.rs`）・Cargo 設定（`.cargo/config.toml`／`.cargo/config`）の
 /// いずれかに該当するかを判定する（ピン留め対象の全体像。モジュール冒頭
-/// 「ゲーミング防止」参照。Codex レビュー #355 P1 指摘対応）。ディレクトリ
+/// 「ゲーミング防止」参照）。ディレクトリ
 /// 位置を問わず判定する（`crates/*/Cargo.toml` 等のワークスペース内配置も
 /// 拾う）ことで、候補 diff が `[[bin]].path` の付け替えや `[profile.release]`
 /// 改変・`build.rs` 経由の間接的なビルド条件操作でゲーミングを迂回する経路を
@@ -202,8 +182,8 @@ fn is_pinned_path(path: &str, workload_sources: &[String]) -> bool {
 /// 追加）ファイルを出力に含めない**ため、候補 diff が新規 `build.rs`・
 /// `.cargo/config.toml` を追加してピン留め検査を迂回するのを防ぐには、diff の
 /// 前に index へ反映しておく必要がある（`diff_signals.rs` が解決したのと同じ
-/// 問題クラス。Codex レビュー #355 P1 指摘対応。追跡済みファイルへの変更のみ
-/// では新規追加ファイルを見逃す fail-open 経路になる）。
+/// 問題クラス。追跡済みファイルへの変更のみでは新規追加ファイルを見逃す
+/// fail-open 経路になる）。
 fn stage_untracked_files<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -230,7 +210,7 @@ fn stage_untracked_files<R: CommandRunner>(
 /// `spec.workload_sources` のみへ絞った `git diff -- <pathspec>` ではなく
 /// `sandbox_root` 全体の差分を取得したうえで [`is_pinned_path`] によって
 /// 事後フィルタする（候補 diff がどこにマニフェスト・ビルド設定を追加・変更しても
-/// 見逃さないため。Codex レビュー #355 P1 指摘対応）。
+/// 見逃さないため）。
 fn pinned_sources_untouched<R: CommandRunner>(
     runner: &R,
     spec: &DirectBenchSpec,
@@ -250,9 +230,7 @@ fn pinned_sources_untouched<R: CommandRunner>(
     // 参照）。切り詰められたファイル一覧を「改変なし」と誤解析すると
     // ピン留め違反（ゲーミング）を見逃す fail-open 経路になるため、
     // `diff_signals::run_git` と同じ方針で fail-closed に拒否する
-    // （Codex レビュー #137 指摘の同種クラス。本検査は sandbox_root 全体の
-    // 差分を取得するため `workload_sources` のみを対象にしていた旧実装より
-    // 上限に達しやすく、この防御の重要性が増している）。
+    // （本検査は sandbox_root 全体の差分を取得するため上限に達しやすい）。
     if output.truncated() {
         return Err(DirectBenchError::Setup(
             "ピン留め検査（git diff --name-only）の出力が 256 KiB 上限で切り詰められました。\
@@ -501,7 +479,7 @@ mod tests {
         assert_eq!(runner.calls.borrow().len(), 2);
     }
 
-    /// Codex レビュー #355 P1 指摘の回帰テスト: `workload_sources` に明示
+    /// `workload_sources` に明示
     /// 列挙していない `Cargo.toml`（`[[bin]].path` の付け替え・
     /// `[profile.release]` 改変等の温床）が候補 diff で改変された場合も
     /// ピン留め違反として拒否されることを確認する。
@@ -559,7 +537,7 @@ mod tests {
         );
     }
 
-    /// Codex レビュー #355 P1 指摘の回帰テスト: 候補 diff が `Cargo.toml`・
+    /// 候補 diff が `Cargo.toml`・
     /// `build.rs` 等を**新規追加**した場合も `git diff` の前に `git add -A`
     /// で index 反映してから検査するため見逃さないことを確認する（未追跡
     /// ファイルは `git diff <baseline_commit>` 単体では検出できない。

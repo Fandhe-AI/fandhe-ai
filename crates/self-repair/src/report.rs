@@ -77,7 +77,7 @@ impl LoopReport {
 /// `fix_generator.generate` / `verification_gate.verify` / `adoption_judge.judge`
 /// のいずれかが `Err` を返した瞬間、それまでにループが蓄積した試行記録
 /// （`VerificationFailed`・`AdoptionRejectedRetryable` 等）が early return と
-/// ともに失われる（v1 イシュー #40 レビュー指摘）。`.claude/rules/security.md`
+/// ともに失われる。`.claude/rules/security.md`
 /// の「ループ試行ログは改竄検知可能な形式で記録し、取り込み判断の根拠を
 /// 追跡可能にする」という要求は、正常終了時だけでなくエラー終了時にも
 /// 成り立つ必要があるため、エラー自体に加えてそれまでの [`AttemptRecord`]

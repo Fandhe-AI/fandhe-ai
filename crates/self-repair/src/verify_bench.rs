@@ -1,37 +1,21 @@
-//! 検証フェーズのベンチゲート（TASK-3.2a・イシュー #137）。
+//! 検証フェーズのベンチゲート。
 //!
-//! `self-repair` の検証（VerificationGate）4 ゲートのうちベンチゲートの計測系を、
-//! `guardrail::bench_gate`（`bench-harness` 付け替え済み・TASK-4.1d・#107）経由で
-//! 実行する。判定ロジック（5 回以上の計測・変化率の中央値採用。REQ-4）自体は
-//! 一切変更せず、`guardrail::bench_gate::HarnessBenchGate` が内部で呼ぶ
-//! `bench_harness::run`（warmup 20+・計測 20+・中央値採用。TASK-8.1 プロトコル）に
-//! 完全に委ねる（実装計画 #137 §3.2）。
+//! 検証（VerificationGate）4 ゲートのうちベンチゲートの計測系を、
+//! `guardrail::bench_gate` 経由で実行する。判定ロジック（5 回以上の計測・変化率の
+//! 中央値採用。REQ-4）は変更せず、`guardrail::bench_gate::HarnessBenchGate` が呼ぶ
+//! `bench_harness::run`（warmup 20+・計測 20+・中央値採用）に委ねる。
 //!
 //! # 依存方向: guardrail 経由（bench-harness へ直接依存しない）
+//! `self-repair` の `Cargo.toml` は `bench-harness` への依存を持たない。
+//! `bench_harness::MeasurementConfig` は `guardrail` が再輸出していないため型名として
+//! 参照できず、本モジュールは `Default::default()`（spec 下限 20/20）を型推論のみで
+//! 渡す。判定結果型・エラー型（`BenchSignal`・`BenchGateError`）は本モジュールが
+//! `pub use` で再輸出するので、呼び出し側が `guardrail::bench_gate` を import する
+//! 必要はない。
 //!
-//! `self-repair` の `Cargo.toml` は `bench-harness` への依存を持たない
-//! （`crates/self-repair/Cargo.toml` 参照。`lib.rs` の「`bench-harness` へ直接依存を
-//! 重ねず `guardrail` 経由に一本化する」方針と同じ）。`guardrail::bench_gate::
-//! BenchGateRunner::measure` の計測設定（`bench_harness::MeasurementConfig`）は
-//! `self-repair` からは型名として参照できない（`guardrail` が `pub use` で
-//! 再輸出していないため）。一方で判定結果型・エラー内部型（`BenchSignal`・
-//! `BenchGateError`）は本モジュールが `guardrail::bench_gate` から
-//! `pub use` で再輸出しており、呼び出し側がこれらを名指しするために
-//! `guardrail::bench_gate` を直接 import する必要はない。本モジュールは計測設定を公開 API に露出させず、
-//! `Default::default()`（spec 下限 20/20・`bench-harness/src/protocol.rs` 参照）を
-//! 型推論のみで渡すことで、`bench_harness` を直接名指しせずに済ませる（TASK-3.3
-//! で計測対象ワークロード・設定を定義する際の拡張点は、本モジュールを経由せず
-//! `guardrail::bench_gate` 側への設定注入経路を新設する形になる想定であり、
-//! 本イシューのスコープ外）。
-//!
-//! # TASK-3.1（検証フェーズ骨格）未完時の暫定配置
-//!
-//! 本モジュール実装時点（イシュー #137）で TASK-3.1c（#134: 検証フェーズの
-//! `VerificationGate` trait 群）は main 未マージのため、本モジュールは独立した
-//! ベンチゲート実装として配置する。TASK-3.1c マージ後は `SelfRepairBenchGate` を
-//! `VerificationGate` の一実装として結線する想定であり、結線点は
+//! 本ゲートは独立したベンチゲート実装で、`VerificationGate` との結線点は
 //! `SelfRepairBenchGate::run` のシグネチャ（baseline／candidate クロージャを受けて
-//! 判定用の劣化率系列を返す）に閉じている（実装計画 #137 §3.3・§9 リスク）。
+//! 判定用の劣化率系列を返す）に閉じている。
 
 pub use guardrail::bench_gate::{BenchGateError, BenchSignal, MIN_BENCH_ITERATIONS};
 use guardrail::bench_gate::{BenchGateRunner, HarnessBenchGate};

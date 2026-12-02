@@ -1,88 +1,29 @@
-//! `self-repair` バイナリのエントリポイント（TASK-3.4 残作業・イシュー #145・
-//! `run` サブコマンドはイシュー #142 差し戻し分・完走判定基準 1）。
+//! `self-repair` バイナリのエントリポイント（`docs/guardrail-self-repair-cli.md` 3.1・3.2 節）。
 //!
-//! `docs/guardrail-self-repair-cli.md` 3.1 節「self-repair run」・3.2 節
-//! 「self-repair verify-log」の CLI エントリポイント。`run` は検出 → 修正
-//! 試行 → 検証 → 取り込み判断の 1 ループを [`self_repair::SelfRepairLoop`]
-//! へそのまま委譲する薄い統合であり（3.4 節「guardrail を lib として直接
-//! 呼び出す」設計をループ全体にも敷衍する）、`verify-log` は試行ログ
-//! （JSON Lines・SHA-256 ハッシュチェーン。3.3 節）の整合性検証（改竄検知）を、
-//! `cargo test` を経由せず監査担当者が直接実行できる手段として提供する
-//! （`.claude/rules/security.md`「ループ試行ログは改竄検知可能な形式で記録し、
-//! 取り込み判断の根拠を追跡可能にする」への対応）。
-//!
-//! `run` の段階実装（検出・修正生成・検証・取り込み判断）はいずれも
-//! `self_repair` lib の既存実装（`BugFixDetector`／`FeatureAdditionDetector`・
-//! `BugFixFixGenerator`／`FeatureAdditionFixGenerator`・`RepairCompositeGate`・
-//! `GuardrailAdoptionJudge`）をそのまま呼ぶのみで、判定ロジックの二重実装・
-//! 迂回経路は持たない（`.claude/rules/security.md` A08）。`verify_chain` も
-//! 同様に単一実装のみを呼ぶ（[`report_verify_log_error`] 参照）。
-//!
-//! # `--kind perf-regression` は本イシューのスコープ外
-//! `PerfRegressionDetector`/`PerfRegressionFixGenerator` は `BenchMeasurer`／
-//! 戦略リストという異なる構築契約を持ち（`crate::perf_regression`）、
-//! `CommandRunner` ベースの `BugFix`/`FeatureAddition` 系検出器と対称でない。
-//! #142 の対象題材（機能追加）・#141 の対象題材（バグ修正）のいずれも
-//! `perf-regression` を必要としないため CLI への結線を行っていない。
-//! `RepairKind` 型自体は 3 variant を持つが、`--kind` の受理値は
-//! `bug-fix`／`feature-addition` の 2 つのみとし、`perf-regression` は
-//! `cli::parse_repair_kind` が usage エラー（exit 2）として拒否する
-//! （values を受理してから実行時に内部エラーを返す従来実装は「3 種別を
-//! 受理する」契約を満たさないという PR #361 codex-review P1 指摘への対応。
-//! `cli.rs::parse_repair_kind` doc 参照）。下記 `RepairKind::PerfRegression`
-//! 分岐は CLI 経由では到達しない防御的なケースとしてのみ残す。
-//! `out-of-scope-tracking.md` 準拠でユーザーへの追跡起票要否を確認する事項
-//! として記録する（実装計画 §2「スコープ判断」）。
+//! `run` は 1 ループを [`self_repair::SelfRepairLoop`] へ委譲する薄い統合で、判定ロジックの
+//! 二重実装・迂回経路を持たない（`.claude/rules/security.md` A08）。`verify-log` は試行ログの
+//! 改竄検知を直接実行できるようにする。`--kind perf-regression` は `cli::parse_repair_kind`
+//! が usage エラーで拒否し、下記 `RepairKind::PerfRegression` 分岐は到達不能な防御的ケース。
 //!
 //! # 終了コード契約
-//! `docs/guardrail-self-repair-cli.md` 3.5 節の `run` 3 分岐契約
-//! （0/10/20/1）を [`exit_code_for_outcome`] のみが担う（fail-closed。
-//! `.claude/rules/security.md` A08「判定の迂回経路を作らない」）。同節は
-//! `LoopOutcome::Exhausted`／`NoActionNeeded` を明示しないため、本イシュー
-//! 差し戻し分で「完走失敗を正常終了〈0〉と誤認させない」方針のもと `1`
-//! （内部エラー区分）へ写像すると定め、`docs/guardrail-self-repair-cli.md`
-//! 3.5 節へ追記した（実装計画 §3.1）。`verify-log` 固有の契約は
-//! [`report_verify_log_error`] 側のドキュメント参照:
+//! `run` の 0/10/20/1（3.5 節）は [`exit_code_for_outcome`] のみが担う（fail-closed。
+//! `Exhausted`／`NoActionNeeded` は完走失敗を正常終了と誤認させないため `1`）。
 //!
-//! | 値 | 意味（`run`） | 意味（`verify-log`） |
+//! | 値 | `run` | `verify-log` |
 //! |---|---|---|
-//! | `0` | 自動適用（`Verdict::AutoApply`）かつ `--repo` への反映も成功 | チェーン整合（改竄なし） |
-//! | `10` | エスカレーション | （該当なし） |
-//! | `20` | 却下 | （該当なし） |
-//! | `1` | 内部エラー（`LoopFailure`・`Exhausted`・`NoActionNeeded`・段階構築失敗・sandbox 構築失敗・`--log` 書き込み失敗〈`Adopted` でも反映しない。下記「`--log` 一次記録契約」節参照〉／`--output` 書き込み失敗〈`--log` は成功済みのため反映は行う。同節参照〉）／自動適用後の `--repo` への反映失敗（下記参照） | 検証不合格・内部エラー |
-//! | `2` | usage エラー（`--kind perf-regression` を含む。`cli.rs::parse_repair_kind` 参照） | usage エラー |
+//! | `0` | 自動適用かつ `--repo` への反映も成功 | チェーン整合 |
+//! | `10`/`20` | エスカレーション/却下 | （該当なし） |
+//! | `1` | 内部エラー（`LoopFailure`・`Exhausted`・`NoActionNeeded`・構築失敗・`--log`／`--output` 書き込み失敗・反映失敗） | 検証不合格・内部エラー |
+//! | `2` | usage エラー | usage エラー |
 //!
-//! `LoopOutcome` → 終了コードの基本写像（0/10/20/1）は [`exit_code_for_outcome`]
-//! が単独で担うが、`run_run` はその後段で `LoopOutcome::Adopted`（exit 0）の
-//! 場合のみ [`self_repair::sandbox::reflect_adopted_diff`] を呼び、隔離
-//! sandbox（[`self_repair::sandbox::RunSandbox`]）内で検証済みの差分を
-//! `--repo` の作業ツリーへ競合検査つきで反映する（PR #361 codex-review P0
-//! 指摘対応: `--repo` に人間の作業リポジトリを直接渡すと、非採用に終わった
-//! 候補の変更が未コミットの作業ツリーへ残置され `git add -A` が無関係な
-//! 変更まで staged にしてしまう問題があった。`sandbox.rs` モジュール冒頭
-//! ドキュメント参照）。この反映が失敗した場合（`--repo` がダーティで競合
-//! する等）は、ループ自体は `Adopted` で完走していても `--repo` への反映が
-//! できていないためプロセス全体としては完了しておらず、終了コードを `1` へ
-//! 上書きする（`exit_code_for_outcome` が返す `0` を後段で書き換える唯一の
-//! 経路であり、`LoopOutcome` の解釈自体には手を加えない。`--log`／`--output`
-//! はループの真の結果〈Adopted〉を記録済みのまま変更しない）。
+//! `run_run` は `Adopted` の場合のみ [`self_repair::sandbox::reflect_adopted_diff`] で検証済み
+//! 差分を `--repo` へ競合検査つきで反映し、失敗時のみ `0` を `1` へ上書きする。
 //!
-//! # `--log` 一次記録契約（PR #361 codex-review P1・Medium 指摘対応）
-//! `--repo` への反映は「監査ログ（`--log`）が採用結果を一次記録として
-//! 残せている」ことのみを前提とする。`--output`（任意の複製レポート JSON）の
-//! 書き込み成否は反映可否に影響しない（`--output` は 3.1 節で「未指定時は
-//! 標準出力へ要約を出す」任意の副次出力であり、一次記録は常に `--log` が
-//! 担う）。[`execute_loop`] は [`finish_with_report`] が返す `persisted`
-//! フラグ（`--log` 書き込み〈自己検証込み〉が成功したか。`--output` の成否は
-//! 含まない）を見て、`persisted == false` の場合は `LoopOutcome::Adopted`
-//! であっても `run_run` へ `None` を返す（ログを残せていないまま
-//! `reflect_adopted_diff` が実リポジトリへ差分反映してしまう経路を断つ）。
-//! `--log` 書き込み失敗（エラー経路）では `--repo` に一切触れない。
-//! `--output` 書き込み失敗は終了コードを非 0（`1`）にする（`docs/
-//! guardrail-self-repair-cli.md` 3.5 節参照）が、`--log` が成功していれば
-//! 反映は行う（PR #361 codex-review Medium 指摘: `--output` の失敗を `--log`
-//! と同列に扱うと、監査ログには記録済みの正当な採用差分の反映まで過剰に
-//! ブロックしてしまっていた）。
+//! # `--log` 一次記録契約
+//! `--repo` への反映は `--log` が採用結果を一次記録できていることだけを前提とする。
+//! [`finish_with_report`] の `persisted`（`--log` 書き込み〈自己検証込み〉の成否。`--output`
+//! は含まない）が `false` なら、[`execute_loop`] は `Adopted` でも `None` を返して反映を断つ。
+//! `--output` 書き込み失敗は終了コードを `1` にするが、`--log` が成功していれば反映は行う。
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -107,7 +48,7 @@ use self_repair::{
 
 /// 候補実行用の隔離ディレクトリ（`isolation::candidate_home_dirs` が返す
 /// `home`／`tmp` の共通の親。`sandbox_root` の**外側**〈兄弟ディレクトリ〉）
-/// の後始末を保証する RAII guard（イシュー #414 レビュー対応）。
+/// の後始末を保証する RAII guard。
 ///
 /// `candidate_home_dirs` は `sandbox_root`（`git add -A` で diff 計測される
 /// git worktree。`RunSandbox::root()`）の内側に置くと、候補の `build.rs`／
@@ -149,8 +90,7 @@ type BenchMeasurementSink = Rc<RefCell<Option<DirectBenchSignal>>>;
 
 fn main() -> ExitCode {
     // `std::env::args()` ではなく `args_os()` を使う理由は `cli` モジュール
-    // 冒頭ドキュメント参照（非 UTF-8 引数での panic を避けるため。PR #356
-    // codex-review P1 指摘対応）。
+    // 冒頭ドキュメント参照（非 UTF-8 引数での panic を避けるため）。
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     match cli::parse(args) {
@@ -169,9 +109,8 @@ fn run_verify_log(args: VerifyLogArgs) -> ExitCode {
         // ことの証明」ではない（末尾切り詰めで空になったログも同じ結果になる。
         // `verify_chain` モジュール冒頭ドキュメント参照）。ログ全削除による
         // 改竄と正当な空ログを区別できないため、既定では fail-closed に
-        // exit 1 とする（PR #356 codex-review P1 指摘対応: 終了コードのみを
-        // 見る監査自動化がこれまでの無条件 exit 0 を「検証成功」として
-        // 見逃していた）。空ログを正当な運用として扱いたい場合のみ
+        // exit 1 とする（終了コードだけ見る監査自動化が無条件 exit 0 を
+        // 「検証成功」として見逃すため）。空ログを正当な運用として扱いたい場合のみ
         // `--allow-empty-log` を明示指定させ、その場合は `WARN:` 付きで
         // exit 0 のまま外部アンカー突合（docs/self-repair-log-format.md §7）を
         // 促す。
@@ -244,15 +183,13 @@ fn report_usage_error_and_exit(err: &UsageError) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `self-repair run` の実行フロー（3.1 節・実装計画 §3.1）。
+/// `self-repair run` の実行フロー（3.1 節）。
 ///
-/// 0. `--candidates` の候補コード実行に対する明示的な承認
-///    （`--allow-candidate-exec`）は `cli::parse_run` が構築時に必須検証
-///    しており（[`RunArgs::allow_candidate_exec`] doc・PR #361 codex-review
-///    P0 指摘対応）、未指定の場合は本関数へ到達する前に usage エラー
-///    （exit 2）で拒否される。以降のステップはすべてこの承認済み前提の
-///    もとで候補コードを実行する（`docs/guardrail-self-repair-cli.md`
-///    「候補実行の信頼境界」節参照）。
+/// 0. `--candidates` の候補コード実行への明示的な承認（`--allow-candidate-exec`）は
+///    `cli::parse_run` が必須検証しており（[`RunArgs::allow_candidate_exec`] doc）、
+///    未指定なら本関数へ到達する前に usage エラー（exit 2）で拒否される。以降は
+///    すべてこの承認済み前提で候補コードを実行する
+///    （`docs/guardrail-self-repair-cli.md`「候補実行の信頼境界」節参照）。
 /// 1. `--repo` の HEAD を `baseline_commit` として解決する
 /// 2. `--candidates` の JSON を [`CandidateFix`] へ変換する
 /// 3. `--config` を [`guardrail::config::resolve`] で解決する（`guardrail.toml`
@@ -296,8 +233,7 @@ fn run_run(args: RunArgs) -> ExitCode {
 
     // `--repo`（人間の作業リポジトリ）の作業ツリー・index には一切触れず、
     // ループ全体（候補適用・4 ゲート検証・`git add -A` を含む）を隔離
-    // sandbox 内で完結させる（PR #361 codex-review P0 指摘対応。`sandbox.rs`
-    // モジュール冒頭ドキュメント参照）。
+    // sandbox 内で完結させる（`sandbox.rs` モジュール冒頭ドキュメント参照）。
     let mut sandbox = match RunSandbox::create(&args.repo, &baseline_commit) {
         Ok(sandbox) => sandbox,
         Err(message) => {
@@ -307,7 +243,7 @@ fn run_run(args: RunArgs) -> ExitCode {
     };
     let sandbox_root = sandbox.root().to_path_buf();
 
-    // 候補実行の縦深防御（イシュー #414・A08）: 環境変数遮断・書き込み先制限
+    // 候補実行の縦深防御（A08）: 環境変数遮断・書き込み先制限
     // は候補実行経路（`gate_spec.runner`・`BugFixDetector`・
     // `FeatureAdditionDetector`）で既定有効とする。`--isolate-network` 指定時は
     // `unshare` の可用性を probe で事前確認し、失敗時は黙って劣化させず
@@ -324,8 +260,8 @@ fn run_run(args: RunArgs) -> ExitCode {
         return ExitCode::from(1);
     }
     // `candidate_home_dirs` は `sandbox_root`（`git add -A` で diff 計測される
-    // git worktree）の**外側**（兄弟ディレクトリ）を返す契約（イシュー #414
-    // レビュー対応。`isolation.rs::candidate_home_dirs` doc 参照）。そのため
+    // git worktree）の**外側**（兄弟ディレクトリ）を返す契約
+    // （`isolation.rs::candidate_home_dirs` doc 参照）。そのため
     // `sandbox`（`RunSandbox`）の `Drop` では回収されず、本関数側で
     // `IsolationDirsGuard` により後始末する（早期 return を含む全経路で
     // 構築後は必ず `Drop` される。関数末尾の `Adopted` 反映失敗時に
@@ -366,9 +302,8 @@ fn run_run(args: RunArgs) -> ExitCode {
     // 場合ここで読むのは `baseline_commit` 時点の内容（`RunSandbox::create`
     // が `git clone --local` で反映した直後の状態。`--repo` の作業ツリー上の
     // 未コミット編集は反映されない）であり、候補が sandbox 内の同ファイルを
-    // 書き換えても以降の判定には反映されない（PR #361 codex-review P1
-    // 指摘対応。`verify_direct_composite.rs` モジュール冒頭「ポリシー除外
-    // 設定の固定」参照）。
+    // 書き換えても以降の判定には反映されない（`verify_direct_composite.rs`
+    // モジュール冒頭「ポリシー除外設定の固定」参照）。
     let policy_exclusion =
         match self_repair::diff_signals::load_policy_exclusion_config(&policy_exclusion_path) {
             Ok(config) => config,
@@ -450,9 +385,8 @@ fn run_run(args: RunArgs) -> ExitCode {
         }
         // `cli::parse_repair_kind` が `perf-regression` を usage エラー
         // （exit 2）として拒否するため、`args.kind` がこの分岐に到達する
-        // ことは CLI 経由では起こらない（PR #361 codex-review P1 指摘
-        // 対応。モジュール冒頭ドキュメント「`--kind perf-regression` は
-        // 本イシューのスコープ外」参照）。`RepairKind` は 3 variant を持つ
+        // ことは CLI 経由では起こらない（モジュール冒頭ドキュメント参照）。
+        // `RepairKind` は 3 variant を持つ
         // 型のため `match` を網羅させる目的でのみ残す防御的なケースであり、
         // `unreachable!()`/`panic!()`（exit 101。coding-rust.md「本番経路で
         // `unwrap()`/`expect()` を使わない」と同種の禁則）にはせず、内部
@@ -476,7 +410,6 @@ fn run_run(args: RunArgs) -> ExitCode {
     // そのため本条件は実質「exit_code が Adopted の正常系（0）へ写像
     // され得た、かつ監査ログを一次記録として残せた」場合のみ真になり、
     // ログ書き込み失敗時に `--repo` へ反映してしまう経路を閉じる
-    // （PR #361 codex-review P1 指摘対応）。
     if matches!(outcome, Some(LoopOutcome::Adopted)) {
         match reflect_adopted_diff(&args.repo, &sandbox_root, &baseline_commit) {
             Ok(()) => exit_code,
@@ -511,9 +444,9 @@ fn run_run(args: RunArgs) -> ExitCode {
 /// より優先されてしまう。継承された `GIT_DIR` を除去せずに `--repo` の
 /// sandbox で `git rev-parse` を実行すると、実リポジトリの HEAD を誤って
 /// 参照しうる（`tests/feature_addition_loop_completion_task_3_3c.rs::
-/// sandboxed_git_command` の doc に記録された 2026-08-07 実測の事故と同種の
-/// リスク。advisor 指摘: 本番経路〈`main.rs`〉にも同じ隔離を適用する必要が
-/// ある）。sandbox 用テストヘルパーと同じ方式で `GIT_*` を明示的に除去する。
+/// sandboxed_git_command` の doc に記録された事故と同種のリスク）。
+/// 本番経路にも同じ隔離が必要なため、テストヘルパーと同じ方式で `GIT_*` を
+/// 明示的に除去する。
 fn resolve_baseline_commit(repo: &Path) -> Result<String, String> {
     let mut command = ProcessCommand::new("git");
     command.args(["rev-parse", "HEAD"]).current_dir(repo);
@@ -565,9 +498,8 @@ fn report_run_setup_error(err: &SelfRepairError) -> ExitCode {
 /// 2. `SelfRepairLoop::run` は正常終了（`Ok(LoopReport)`）したが
 ///    `finish_with_report` の `--log`／`--output` 書き込みが失敗した場合
 ///    （[`outcome_for_reflection`] が `persisted == false` を検知し
-///    `Adopted` であっても `None` へ落とす。PR #361 codex-review P1
-///    指摘対応。監査ログを一次記録として残せていない状態のまま
-///    `--repo` へ反映してしまう経路を断つ）
+///    `Adopted` であっても `None` へ落とす。監査ログを一次記録として残せて
+///    いない状態のまま `--repo` へ反映してしまう経路を断つ）
 #[allow(clippy::too_many_arguments)]
 fn execute_loop<D, F>(
     kind: RepairKind,
@@ -615,21 +547,20 @@ where
 ///
 /// `persisted == false`（`--log` の書き込み失敗。`--output` の成否は
 /// 含まない。[`finish_with_report`] の戻り値）の場合は `outcome` が
-/// `LoopOutcome::Adopted` であっても `None` へ落とし `run_run` へ伝えない
-/// （PR #361 codex-review P1 指摘対応）。`run_run` は
+/// `LoopOutcome::Adopted` であっても `None` へ落とし `run_run` へ伝えない。`run_run` は
 /// `Some(LoopOutcome::Adopted)` の場合にのみ `reflect_adopted_diff` で
 /// `--repo` の作業ツリーへ差分反映するため、監査ログを一次記録として
 /// 残せていない状態のまま実リポジトリへ反映してしまう経路をここで断つ
 /// （「`--log` は一次記録として常に残す・エラー経路では `--repo` に触れない」
 /// 契約。モジュール冒頭ドキュメント「`--log` 一次記録契約」節参照）。
 /// `--output` の書き込み失敗単独では `persisted` は `false` にならない
-/// （PR #361 codex-review Medium 指摘対応。`finish_with_report` doc 参照）。
+/// （`finish_with_report` doc 参照）。
 fn outcome_for_reflection(outcome: LoopOutcome, persisted: bool) -> Option<LoopOutcome> {
     if persisted { Some(outcome) } else { None }
 }
 
 /// 正常終了（[`LoopReport`]）を `--log`（[`self_repair::LogWriter::append_report`]。
-/// 追記後に [`verify_chain`] で自己検証する。実装計画 §3.1「ログ出力」）・
+/// 追記後に [`verify_chain`] で自己検証する）・
 /// `--output`（任意。JSON 化）へ書き出し、[`exit_code_for_outcome`] で
 /// 終了コードへ変換する。`evidence`／`bench_measurement` は `execute_loop` が
 /// ループ実行前に取得した `Rc<RefCell<..>>`（`RepairCompositeGate::
@@ -642,12 +573,10 @@ fn outcome_for_reflection(outcome: LoopOutcome, persisted: bool) -> Option<LoopO
 /// `execute_loop` が `--repo` への差分反映可否を判定する唯一の材料。
 /// `ExitCode` は不透明型で値の比較ができないため〈`std::process::ExitCode`
 /// は `PartialEq` を実装しない〉、「exit 0 相当か」を `ExitCode` から逆算
-/// せずこの明示フラグで表す。PR #361 codex-review P1 指摘対応）。`--output`
-/// の書き込みが失敗しても `persisted` は `true` のまま終了コードのみ `1` に
-/// する（PR #361 codex-review Medium 指摘対応: `--output` は任意の複製
-/// レポートに過ぎず、その書き込み失敗を理由に `--log` へ記録済みの正当な
-/// 採用差分の反映まで抑止すべきではない。モジュール冒頭「`--log` 一次記録
-/// 契約」節参照）。
+/// せずこの明示フラグで表す）。`--output` の書き込みが失敗しても `persisted` は
+/// `true` のまま終了コードのみ `1` にする（`--output` は任意の複製レポートに
+/// 過ぎず、`--log` へ記録済みの正当な採用差分の反映まで抑止すべきではない。
+/// モジュール冒頭「`--log` 一次記録契約」節参照）。
 fn finish_with_report(
     report: &LoopReport,
     log_path: &Path,
@@ -683,9 +612,8 @@ fn finish_with_report(
                 // `--log`（一次記録）は既に書き込み・自己検証済みのため、
                 // `--output`（任意の複製レポート）の書き込み失敗は反映
                 // （`reflect_adopted_diff`）を抑止する理由にしない
-                // （PR #361 codex-review Medium 指摘対応。モジュール冒頭
-                // 「`--log` 一次記録契約」節・[`finish_with_report`] doc
-                // 参照）。終了コードは非 0（1）のまま保つ。
+                // （モジュール冒頭「`--log` 一次記録契約」節・[`finish_with_report`]
+                // doc 参照）。終了コードは非 0（1）のまま保つ。
                 return (ExitCode::from(1), true);
             }
         }
@@ -719,8 +647,7 @@ fn finish_with_failure(
 }
 
 /// `--log` を開いて [`LoopReport`] を追記し、書き込み直後に [`verify_chain`]
-/// で自己検証する（実装計画 §3.1「ログ出力: … 書き込み後に verify_chain で
-/// 自己検証する」）。
+/// で自己検証する。
 fn append_report_and_verify(report: &LoopReport, log_path: &Path) -> Result<(), LogError> {
     let mut writer = self_repair::LogWriter::open(log_path)?;
     writer.append_report(report)?;
@@ -749,21 +676,18 @@ fn exit_code_for_outcome(outcome: &self_repair::LoopOutcome) -> ExitCode {
         // 3.5 節は 3 分岐＋LoopFailure(1) のみを定義し `NoActionNeeded`
         // （検出段階で修正不要と判定・そもそもループ未開始）を含まない。
         // 「取り込まれなかった」点は却下と共通するが正常完走の主張はできない
-        // ため、内部エラー区分（exit 1）へ写像する（本関数のみが行う写像。
-        // 実装計画 §3.1）。
+        // ため、内部エラー区分（exit 1）へ写像する（本関数のみが行う写像）。
         LoopOutcome::NoActionNeeded => ExitCode::from(1),
         // `Exhausted`（試行上限到達）も 3.5 節が未定義のため、完走判定基準 1
         // 「1 回起動・追加の人間入力なしで exit 0」を満たせなかった場合を
         // 「エラーではない正常終了」と誤認させないよう、同じく exit 1 へ
-        // 写像する（`docs/guardrail-self-repair-cli.md` 3.5 節へ追記済み）。
+        // 写像する（`docs/guardrail-self-repair-cli.md` 3.5 節）。
         LoopOutcome::Exhausted => ExitCode::from(1),
     }
 }
 
-/// `--output` 向けの [`LoopReport`] JSON 化（v1 `tools/self-repair/src/report.rs`
-/// を踏襲。`LoopReport` 自体は `serde::Serialize` を実装しないため
-/// `serde_json::json!` で手組みする。`tests/feature_addition_loop_completion_
-/// task_3_3c.rs::write_loop_report` と同型の変換方針）。
+/// `--output` 向けの [`LoopReport`] JSON 化。`LoopReport` 自体は
+/// `serde::Serialize` を実装しないため `serde_json::json!` で手組みする。
 fn write_report_json(
     report: &LoopReport,
     output_path: &Path,
@@ -856,7 +780,7 @@ fn write_json_with_trailing_newline(doc: &serde_json::Value, path: &Path) -> Res
 
 /// テスト専用の一時ディレクトリガード。bin のテストビルドは非テスト版 lib をリンクし
 /// `self_repair::test_support` に到達できないため、std のみ依存の同ファイルを取り込む
-/// （lib 側と同一実装。イシュー #2381）。
+/// （lib 側と同一実装）。
 #[cfg(test)]
 #[path = "test_temp.rs"]
 mod test_temp;
@@ -875,7 +799,7 @@ mod tests {
         assert_eq!(result, Some(LoopOutcome::Adopted));
     }
 
-    /// PR #361 codex-review P1 指摘の回帰防止: `persisted == false`
+    /// `persisted == false`
     /// （`--log`／`--output` 書き込み失敗）の場合、`outcome` が
     /// `LoopOutcome::Adopted` であっても `None` へ落とすことを確認する。
     /// `run_run` はこの `None` により `reflect_adopted_diff`
@@ -932,7 +856,7 @@ mod tests {
         assert!(!persisted);
     }
 
-    /// PR #361 codex-review Medium 指摘の回帰防止: `--log` の書き込みは
+    /// `--log` の書き込みは
     /// 成功するが `--output` の書き込みが失敗する場合、`persisted == true`
     /// （`--log` を一次記録として残せているため `run_run` は反映
     /// `reflect_adopted_diff` を実行してよい）であることを確認する。

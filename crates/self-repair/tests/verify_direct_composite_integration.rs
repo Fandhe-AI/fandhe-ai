@@ -1,23 +1,17 @@
-//! ベンチゲートの候補 diff 直接実測（TASK-3.2a・イシュー #137）の統合テスト。
+//! ベンチゲートの候補 diff 直接実測の統合テスト。
 //!
-//! [`self_repair::RepairCompositeGate`] を、`fixtures/feature-addition-leaky-relu/
-//! baseline`（`crates/self-repair/tests/feature_addition_loop_completion_task_3_3c.rs`
-//! と同じ保守対象 fixture）を注入した使い捨て sandbox 上で 1 回 `verify` する。
-//!
-//! `feature_addition_loop_completion_task_3_3c.rs` はループ全体
-//! （検出 → 修正試行 → 検証 → 取り込み）の完走実証であるのに対し、本テストは
-//! `RepairCompositeGate::verify` 単体（候補 diff 直接ベンチ実測の受け入れ条件
-//! 「ベンチゲートが bench-harness 経由で完走する」の実証）に焦点を絞る。
-//! sandbox 構築ヘルパー（fixture コピー・path 依存の絶対パス書き換え・
-//! `GIT_*` を除去した git init/commit）は `feature_addition_loop_completion_
-//! task_3_3c.rs` の先例をそのまま踏襲する（実装計画 #137 §9 リスク
-//! 「revalidation_bug_fix.rs の先例に倣う」と同じ再利用方針）。
+//! [`self_repair::RepairCompositeGate`] を、`fixtures/feature-addition-leaky-relu/baseline`
+//! （`feature_addition_loop_completion_task_3_3c.rs` と同じ fixture）を注入した使い捨て
+//! sandbox 上で 1 回 `verify` する。`feature_addition_loop_completion_task_3_3c.rs` が
+//! ループ全体の完走実証であるのに対し、本テストは `RepairCompositeGate::verify` 単体
+//! （「ベンチゲートが bench-harness 経由で完走する」）に絞る。sandbox 構築ヘルパー
+//! （fixture コピー・path 依存の絶対パス書き換え・`GIT_*` を除去した git init/commit）は
+//! 同ファイルの先例に倣う。
 //!
 //! # 実行時間・分離方針
-//! 各テストは release ビルドを baseline／candidate の 2 系統（Case A/C）行う
-//! ため cold cache では相応に時間がかかる。通常 CI ジョブでは実行しない
-//! （`#[ignore]`。`revalidation_bug_fix.rs`・`feature_addition_loop_completion_
-//! task_3_3c.rs` と同じ運用）。実行:
+//! 各テストは release ビルドを baseline／candidate の 2 系統（Case A/C）行うため
+//! cold cache では時間がかかる。通常 CI ジョブでは実行しない（`#[ignore]`。
+//! `revalidation_bug_fix.rs` 等と同じ運用）。実行:
 //! `cargo test -p self-repair --test verify_direct_composite_integration -- --ignored --nocapture`
 
 use std::path::{Path, PathBuf};
@@ -161,9 +155,8 @@ fn gate_spec(
     baseline_commit: &str,
 ) -> RepairCompositeGateSpec<SystemCommandRunner> {
     // `main.rs::run_run` と同じ契約: ポリシー除外設定は候補適用前に一度だけ
-    // ロードし、不変値として `RepairCompositeGateSpec` へ渡す（PR #361
-    // codex-review P1 指摘対応。`self_repair::diff_signals::
-    // load_policy_exclusion_config` doc「呼び出し契約」参照）。
+    // ロードし、不変値として `RepairCompositeGateSpec` へ渡す
+    // （`self_repair::diff_signals::load_policy_exclusion_config` doc「呼び出し契約」参照）。
     let policy_exclusion = self_repair::diff_signals::load_policy_exclusion_config(
         &repo_root().join("policy-exclusion.toml"),
     )
@@ -262,8 +255,8 @@ fn case_a_harmless_candidate_diff_completes_with_measured_bench() {
             // 新規 `pub fn leaky_relu` を追加するのみで既存 `pub fn relu`／
             // `pub fn sigmoid` のシグネチャは変更していないため、
             // `api_signature_touched`（`guardrail::checks::api_stability::
-            // api_broken` と同一意味論。イシュー #142 差し戻し分で修正済み。
-            // `diff_signals.rs` モジュール冒頭ドキュメント参照）は `false` に
+            // api_broken` と同一意味論。`diff_signals.rs` モジュール冒頭
+            // ドキュメント参照）は `false` に
             // なる想定（本テストの主眼は「試行ごとに実測されること」であり、
             // 値そのものは新規追加のみの候補で破壊なしとなることを併せて
             // 確認する）。

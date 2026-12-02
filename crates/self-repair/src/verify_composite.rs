@@ -1,47 +1,25 @@
-//! 機能追加種別のループ完走実証（TASK-3.3c・イシュー #142）専用の検証ゲート合成。
+//! 機能追加種別のループ完走実証向けの検証ゲート合成。
 //!
-//! [`crate::stages::VerificationGate`] は `verify` 1 回の呼び出しにつき単一の
-//! ゲート実装しか受け取らない設計（`stages.rs` 契約）だが、build/test/clippy
-//! 3 ゲート（[`crate::verify_gates::CargoVerificationGate`]）とベンチゲート
-//! （[`crate::verify_bench::SelfRepairBenchGate`]）を 1 回のループ実行内で
-//! 両方通す「4 ゲート合成」は、`crate::outcome::VerifiedEvidence::new` が
-//! `pub(crate)`（本クレート外からは構築不能。`outcome.rs` 参照）であるため、
-//! 本クレート内（`tests/` の統合テストではなく `src/`）に実装する必要がある。
-//! TASK-3.2（#136 系）が「4 ゲート合成」自体を明示的にスコープ外としていた
-//! 結線点（`verify_gates.rs` モジュール冒頭ドキュメント参照）を、本実証
-//! （TASK-3.3c）のために初めて満たす。
+//! build/test/clippy の 3 ゲート（[`crate::verify_gates::CargoVerificationGate`]）と
+//! ベンチゲート（[`crate::verify_bench::SelfRepairBenchGate`]）を 1 回のループ内で両方通す
+//! 「4 ゲート合成」を、[`crate::stages::VerificationGate`]（`verify` 1 回につき単一のゲート）
+//! 上で実現する。`crate::outcome::VerifiedEvidence::new` が `pub(crate)` のため本クレート内に置く。
 //!
-//! `crates/self-repair/Cargo.toml`・`verify_gates.rs`・`report.rs` は変更せず
-//! 新規ファイルとして追加する（並行実装中の #141〈TASK-3.3b〉との編集衝突を
-//! 避けるため。実装計画リスク節）。
-//!
-//! # diff 由来シグナルの扱い（試行ごとではなくゲート単位で固定）
+//! # diff 由来シグナルはゲート単位で固定
 //! `lines_changed`／`api_broken`／`gaming_suspect`／`exclusion_rule_ids` は
-//! [`crate::verify_gates::CargoVerificationGate`] と同じ契約（呼び出し元が
-//! 実測した値を構築時に必須引数として渡す。未計測値を fail-open な既定値で
-//! 埋めない。`.claude/rules/security.md` A08）を引き継ぐ。本モジュール自身は
-//! diff 解析を行わない（実測は呼び出し元＝統合テストハーネスの責務）。
-//!
-//! **重要**: これらの値は [`FeatureAdditionCompositeGate`] インスタンス
-//! 構築時に一度だけ渡され、[`crate::runner::SelfRepairLoop`] が同一インス
-//! タンスを全試行で使い回す（`verify` は `&self` を取り、試行ごとに再構築
-//! されない）ため、**試行ごとに再計測されるのではなくゲート単位で固定**
-//! される。呼び出し元が複数の異なる候補（diff サイズの異なる複数試行）を
-//! 扱う場合、いずれの候補の値を渡すかを呼び出し元が決める必要がある。
-//! `crates/self-repair/tests/feature_addition_loop_completion_task_3_3c.rs`
-//! は「最終的に採用される候補（最後の試行）の diff を渡し、それ以前の
-//! 誤実装候補は検証ゲート（build/test/clippy）不合格で `AdoptionJudge` へ
-//! 到達しないため diff 由来シグナルが判定に使われない」という構成に依存
-//! している（`stages.rs` の呼び出し順序契約: 検証 `Failed` の場合は
-//! `AdoptionJudge::judge` を呼ばない）。誤実装候補が検証を通過しうる構成で
-//! 本ゲートを再利用する場合はこの前提が崩れるため、試行ごとに異なる
-//! ゲートインスタンスを構築するなど別の設計が必要になる。
+//! [`crate::verify_gates::CargoVerificationGate`] と同じ契約（呼び出し元が実測した値を
+//! 構築時に必須引数で渡す。fail-open な既定値で埋めない。A08）で、本モジュールは計測しない。
+//! **重要**: [`crate::runner::SelfRepairLoop`] は同一インスタンスを全試行で使い回す
+//! （`verify` は `&self`）ため、値は試行ごとではなくゲート単位で固定される。統合テスト
+//! （`tests/feature_addition_loop_completion_task_3_3c.rs`）は「採用される最後の候補の diff を
+//! 渡し、それ以前の誤実装候補は検証ゲート不合格で `AdoptionJudge` へ到達しない」構成に依存する
+//! （`stages.rs` の契約: 検証 `Failed` では `judge` を呼ばない）。誤実装候補が検証を通過しうる
+//! 構成では前提が崩れるため、試行ごとにゲートを構築する `verify_direct_composite` を使う。
 //!
 //! # ベンチ実行順序
-//! ベンチは 3 ゲート全通過時のみ計測する（`guardrail::decision` の「ゲート
-//! 全通過時のみベンチを計測する」契約と同じ順序。`verify_gates.rs` が固定で
-//! 発行する `guardrail::BenchSignal::NotRun` を、全通過時に限り実測
-//! `BenchSignal::Measured` へ差し替える）。
+//! ベンチは 3 ゲート全通過時のみ計測する（`guardrail::decision` の契約と同じ順序）。
+//! `verify_gates.rs` が固定で発行する `BenchSignal::NotRun` を、全通過時に限り実測
+//! `BenchSignal::Measured` へ差し替える。
 
 use std::cell::RefCell;
 use std::path::PathBuf;

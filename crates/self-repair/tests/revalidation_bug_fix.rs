@@ -1,55 +1,27 @@
-//! TASK-3.3b（イシュー #141）: バグ修正種別の自己修復ループを
-//! `self-repair run` CLI 経由で 1 回実行し、実測結果を記録する。
+//! バグ修正種別の自己修復ループを `self-repair run` CLI 経由で 1 回実行し、実測結果を記録する。
 //!
-//! REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに
-//! 対する自己修復ループの人間介在なし完走を新実装リポで再実証する」を、
-//! `docs/self-repair-revalidation-plan.md` §4.1 の推奨題材（`Var::relu`
-//! 〈`crates/autodiff/src/var.rs`〉の実装本体を sigmoid 相当の演算グラフへ
-//! すり替える）で 1 ループ実測する。題材選定・完走判定基準は TASK-3.3a
-//! （#140・PR #322）で人間承認済み。
+//! REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに対する
+//! 自己修復ループの人間介在なし完走を新実装リポで再実証する」を、
+//! `docs/self-repair-revalidation-plan.md` §4.1 の題材（`Var::relu`
+//! 〈`crates/autodiff/src/var.rs`〉を sigmoid 相当の演算グラフへすり替える）で実測する。
+//! 完走判定基準 1・2・4・5・6（同 §5）を、`env!("CARGO_BIN_EXE_self-repair")` の
+//! **1 回だけの起動**・別プロセスの `self-repair verify-log`・候補 diff 直接実測・
+//! `signal_source: "measured"` で満たす。構成は
+//! `tests/feature_addition_loop_completion_task_3_3c.rs` と同じ。
 //!
-//! # CLI 経由への移行（#139 (c) 差し戻し対応。#141 は 2 度目の差し戻し）
-//! 旧版（PR #341）は **lib API 直接呼び出しの実証ハーネス**として
-//! [`self_repair::SelfRepairLoop`] を直接構築していたが、#139 reopen コメント
-//! の判断 (c) 差し戻しにより、完走判定基準 1・2・4・5・6
-//! （`docs/self-repair-revalidation-plan.md` §5）を CLI 経由・
-//! `self-repair verify-log` 外部コマンド経由・候補 diff 直接実測・
-//! `signal_source: "measured"` 付きで満たすことが求められた（#139 ユーザー
-//! 判断コメント・2026-08-08）。機能追加種別（#142）は
-//! `tests/feature_addition_loop_completion_task_3_3c.rs`（PR #361）で同様の
-//! 移行を先行完了しており、本ファイルはその構成をバグ修正種別へ写像する。
-//! `env!("CARGO_BIN_EXE_self-repair")` で実バイナリを **1 回だけ起動**し、
-//! 続けて `self-repair verify-log` を別プロセスとして起動する。
+//! # 「準備リポジトリ」（`--repo` への入力）
+//! 実行時間の観点から `crates/autodiff` 1 クレートだけを一時ディレクトリへ再帰コピーし、
+//! ワークスペース継承（`*.workspace = true`）を実体値へ展開して独立 crate 化し、単独の
+//! git リポジトリとして `git init` する（[`prepare_standalone_autodiff_repo`]）。
+//! その HEAD が `baseline_commit`（バグ注入済み状態）で、`self-repair run` は
+//! これを `RunSandbox::create` が `git clone --local` した隔離 sandbox で検証する。
 //!
-//! # 「準備リポジトリ」（`--repo` への入力）の構成
-//! `self-repair run` の `--repo` は `RunSandbox::create`（`sandbox.rs`）が
-//! `git clone --local` する対象であり、以降の build/test/clippy/bench は
-//! すべてそのクローン先（`--repo` そのものではなく内部隔離 sandbox）を
-//! ワークスペースとして実行される（`main.rs::run_run` 参照）。本ハーネスは
-//! 実 workspace 全体ではなく `crates/autodiff` 1 クレートのみを検証対象と
-//! するため（旧版・`verify_gates_integration.rs` と同じスコーピング判断。
-//! 実行時間の観点）、`crates/autodiff` を一意な一時ディレクトリへ再帰コピー
-//! し、ワークスペース継承（`*.workspace = true`）をすべて実体値へ展開して
-//! 独立 crate 化したうえで、単独の git リポジトリとして `git init` する
-//! （[`prepare_standalone_autodiff_repo`]）。この「準備リポジトリ」の HEAD が
-//! `--repo` の `baseline_commit`（バグ注入済み状態）になる。
-//!
-//! # ベンチワークロード（候補 diff 直接実測。基準 2・5）
-//! [`crate::verify_bench_direct::DirectBenchRunner`] が `--bench-bin`／
-//! `--workload-source` で指定した bin（`src/bin/bench_workload.rs`）を
-//! baseline・候補適用後の双方でビルド・実行し、実行時間を直接比較する
-//! （`RepairCompositeGate`。TASK-3.2a・#137）。本ハーネスが用意する
-//! `bench_workload.rs` は `fandhe_ai_autodiff::Var::relu` の forward+backward を反復する
-//! 決定的ワークロードであり、`tests/fixtures/feature-addition-leaky-relu/
-//! baseline/src/bin/bench_workload.rs` と同じ計測プロトコル（xorshift64 決定的
-//! 入力・`black_box`）を踏襲する。旧版（`SelfRepairBenchGate` による合成
-//! ワークロード完走確認のみ）とは異なり、本バージョンは候補 diff（`var.rs` の
-//! 実装差分）そのものの性能劣化率を実測する（基準 5 の充足）。
-//!
-//! # シグナルは実測のみ（捏造しない）
+//! # ベンチワークロード・シグナル
+//! `DirectBenchRunner` が `--bench-bin`／`--workload-source` の bin
+//! （`src/bin/bench_workload.rs`。`Var::relu` の forward+backward を反復する決定的な
+//! ワークロード）を baseline・候補適用後の双方で実行し、実行時間を直接比較する。
 //! `lines_changed`／`api_broken`／`gaming_suspect`／`exclusion_rule_ids`・ベンチは
-//! いずれも CLI バイナリ内部の [`self_repair::RepairCompositeGate`] が試行ごとに
-//! sandbox 内の使い捨て git リポジトリを対象に実測する。未計測値を fail-open な
+//! [`self_repair::RepairCompositeGate`] が試行ごとに実測し、未計測値を fail-open な
 //! 既定値で埋めない（`.claude/rules/security.md` A08）。
 
 use std::path::{Path, PathBuf};
@@ -64,9 +36,9 @@ use common::temp_dir::TempDirGuard;
 use temp_file::TempFileGuard;
 
 // sandbox（準備リポジトリ）・`--candidates` JSON は `tests/common/` の `TempDirGuard`・
-// `TempFileGuard`（一意名＋排他作成・Drop で自身のパスだけ削除。イシュー #2382）で確保する。
+// `TempFileGuard`（一意名＋排他作成・Drop で自身のパスだけ削除）で確保する。
 // 途中の `assert!` が panic しても `/tmp` に `crates/autodiff` のフルコピー等が残置されない
-// ようにする RAII の役割は、旧 `SandboxGuard`／`CandidatesFileGuard`（PR #341 由来）と同じ。
+// ようにする RAII である。
 
 /// バグ注入・修正対象ファイル（`crates/autodiff/src/var.rs`。準備リポジトリ
 /// 相対パスは `src/var.rs`）。
@@ -122,8 +94,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 ///   と同一方針）
 ///
 /// 各置換は `assert_ne!` ガード付きで、実リポジトリ側の `Cargo.toml` 構造が
-/// 変化した場合に fail-fast で検出する（レビュー指摘・実装計画 §7 リスク
-/// 対策）。
+/// 変化した場合に fail-fast で検出する。
 fn detach_autodiff_cargo_toml(sandbox: &Path) {
     let cargo_toml = sandbox.join("Cargo.toml");
     let content = std::fs::read_to_string(&cargo_toml).expect("sandbox Cargo.toml 読み取りに失敗");
@@ -178,8 +149,7 @@ fn detach_autodiff_cargo_toml(sandbox: &Path) {
     // 明示なしには許容しない）。下の `bench_workload_source()` が生成する bin は
     // `use fandhe_ai_backend_cpu::CpuBackendOps;` でこの依存を参照するため、
     // 依存キーが旧名 `backend-cpu` のままだとサンドボックス cargo build が
-    // 「no matching package named `backend-cpu`」で失敗する（PR #891 Cursor
-    // Bugbot 指摘）。
+    // 「no matching package named `backend-cpu`」で失敗する。
     let with_backend_cpu_dep = with_path_deps.replacen(
         &tensor_core_line,
         &format!(
@@ -283,8 +253,7 @@ fn main() {
 
 /// `var.rs` を行単位で読み込み、`relu` メソッド本体の forward 呼び出し行を
 /// 探す（`pub fn relu(&self)` 宣言の直後という行番号ベースの探索。同一
-/// テキストが `sigmoid` メソッド本体にも存在するため素朴な全文検索は使わない
-/// ——旧版〈PR #341〉のヘルパーをそのまま再利用する）。
+/// テキストが `sigmoid` メソッド本体にも存在するため素朴な全文検索は使わない）。
 fn find_relu_forward_line(lines: &[String], forward_call_needle: &str) -> usize {
     let relu_fn_idx = lines
         .iter()
@@ -471,8 +440,8 @@ fn bug_fix_loop_reaches_adopted_with_measured_evidence() {
     // --- 準備リポジトリの構築（バグ注入済み baseline） ---
     // sandbox は `prepare_standalone_autodiff_repo` 呼び出し前に確保し、
     // 直後にガードを取得する。関数内部の `assert!`／`assert_ne!` が panic
-    // しても sandbox が確実に削除されるようにするため（レビュー指摘対応。
-    // `prepare_standalone_autodiff_repo` doc 参照）。
+    // しても sandbox が確実に削除されるようにするため
+    // （`prepare_standalone_autodiff_repo` doc 参照）。
     let sandbox_guard = TempDirGuard::new("revalidation-prep");
     let sandbox = sandbox_guard.path().to_path_buf();
     let (injected_content, original_content) = prepare_standalone_autodiff_repo(&sandbox);

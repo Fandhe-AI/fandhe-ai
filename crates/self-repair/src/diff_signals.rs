@@ -1,64 +1,22 @@
-//! 試行ごとの diff 由来シグナル実測（TASK-3.2a・イシュー #137）。
+//! 試行ごとの diff 由来シグナル実測。
+//! [`crate::verify_direct_composite::RepairCompositeGate`] が試行ごとに呼ぶ
+//! （[`crate::verify_gates::CargoVerificationGate`] は値を受け取るだけで計測しない）。
 //!
-//! [`crate::verify_gates::CargoVerificationGate`] は `lines_changed`／
-//! `api_broken`／`gaming_suspect`／`exclusion_rule_ids` を構築時の必須引数として
-//! 受け取るのみで自ら計測しない（`verify_gates.rs` モジュール冒頭「スコープ境界」
-//! 参照）。この実測ロジックはこれまで `tests/revalidation_bug_fix.rs`
-//! （`diff_numstat`／`api_signature_touched`／`gaming_suspect`／
-//! `evaluate_exclusion_rules`）にのみ存在し、テスト専用の使い捨て実装だった。
+//! - fail-closed（A08）: git 呼び出し・除外ルールのロード/評価の失敗は、0 行・
+//!   破壊なし等の fail-open な既定値で埋めず [`Err`] を返す。
+//! - 変更ファイル一覧: `git diff --name-status -z`（`list_changed_files`）で取る
+//!   （`--numstat` の rename 表記は `git show` のパスに使えない）。`git show` の
+//!   失敗は新規追加と確認できた場合のみ許容する（`show_file_at_baseline` 参照）。
+//! - A03: `baseline_commit` は 7〜40 桁の 16 進と検証してから git へ渡す
+//!   （`validate_commit_ref`。オプション偽装を防ぐ）。パスは `--` で分離し、
+//!   シェルは経由しない。
 //!
-//! 本モジュールはそのロジックを `crates/self-repair/src/` 本体へ昇格し、
-//! [`crate::verify_direct_composite::RepairCompositeGate`] が**試行ごとに**
-//! 呼び出せるようにする（実装計画 #137 §3.3・§4）。これにより
-//! `crate::verify_composite::FeatureAdditionCompositeGate`（構築時にシグナルを
-//! 固定する既存合成ゲート）が持つ「試行ごとの再計測ができない」という設計制約
-//! （`verify_composite.rs` モジュール冒頭ドキュメント参照）を、新設の合成ゲート側
-//! では解消する。
-//!
-//! `revalidation_bug_fix.rs` 自体は編集しない（#141 との並行編集衝突を避ける。
-//! `.claude/rules/delegation-impl.md`）。ロジックの複製元として参照するのみ。
-//!
-//! # fail-closed 契約（A08）
-//! git 呼び出し・ポリシー除外リストのロード/評価がいずれか失敗した場合、
-//! 未計測値を fail-open な既定値（0 行・破壊なし・ゲーミング疑いなし）で
-//! 埋めず [`Err`] を返す（`.claude/rules/security.md` A08「判定の迂回経路を
-//! 作らない」。`verify_gates.rs` の契約と同じ）。
-//!
-//! 変更ファイル一覧は `git diff --name-status -z`（`list_changed_files`）で
-//! 構造化取得する。`git diff --numstat`（`-z` なし）の 3 列目は rename を
-//! `src/{old.rs => new.rs}` という単一フィールドの人間可読表記で返すため、
-//! これをそのまま `git show <baseline>:<file>` のパス引数に使うと必ず失敗し、
-//! その失敗を「baseline に存在しない新規ファイル」へ丸めると rename と同時の
-//! 破壊的変更（既存 `pub fn` 削除等）を見逃す（PR #361 Codex レビュー P1）。
-//! `git show` の失敗は、`list_changed_files` が返すステータスで新規追加
-//! （`ChangedFile::is_newly_added()`）と確認できた場合のみ許容し、それ以外は
-//! [`Err`]（fail-closed）とする（`show_file_at_baseline` ドキュメント参照）。
-//!
-//! # A03（インジェクション）対応
-//! `baseline_commit` は git コマンドライン引数へ渡す前に 7〜40 桁の 16 進文字列
-//! であることを検証する（`validate_commit_ref`）。検証しない場合、先頭に
-//! `-` を含む値（例: `--upload-pack=...`）を git のオプションとして誤解釈させる
-//! 攻撃（コマンドラインオプション偽装）が成立しうる
-//! （`.claude/rules/security.md` A03）。パス引数は `--` 区切りで分離し、
-//! シェル（`sh -c` 等）は一切経由しない（`crate::exec` モジュール冒頭ドキュメント
-//! と同じ設計）。
-//!
-//! # ポリシー除外設定の信頼境界（PR #361 codex-review P1 指摘対応）
-//! [`load_policy_exclusion_config`] は候補適用前に一度だけ呼び出し、返る
-//! [`guardrail::PolicyExclusionConfig`] を試行ループ全体で不変値として使い回す
-//! 契約とする（同関数 doc 参照）。`policy-exclusion.toml` の既定パスは
-//! sandbox 内（候補適用対象そのもの）を指すため、[`measure_diff_signals`]
-//! が呼ばれるたびファイルを再読込する実装だと、候補が自身の diff に本来
-//! match するはずの除外ルールを**削除・縮小**したうえで書き換え、以降の
-//! `verify` にそのルール抜きの状態を読ませて match を回避できてしまう
-//! （攻撃方向は「ルールの追加」ではない: `guardrail::decision::decide` は
-//! `exclusion_rule_ids` が 1 件以上あれば機械判定の結果によらず無条件で
-//! エスカレーションへ回す「安全側にしか作用しない」設計〈`crates/guardrail/
-//! src/decision.rs` モジュール冒頭「判定順序の契約」参照〉であるため、
-//! ルールを増やしても判定は緩まない。緩む方向は「本来 match すべきルールを
-//! 消し match させない」ことだけである。A08「判定の迂回経路を作らない」
-//! 違反。`crate::verify_direct_composite::RepairCompositeGate` が本モジュール
-//! の契約をどう守るかは同モジュールのドキュメント参照）。
+//! # ポリシー除外設定の信頼境界
+//! [`load_policy_exclusion_config`] は候補適用前に一度だけ呼び、返る
+//! [`guardrail::PolicyExclusionConfig`] を試行ループ全体で不変値として使い回す。
+//! 既定パスは候補の書き換え対象（sandbox 内）を指すため、試行ごとに再読込すると
+//! 候補が match すべき除外ルールを削除・縮小して回避できる（A08。ルール追加は
+//! 判定を緩めないので攻撃方向は削除のみ）。
 
 use std::path::Path;
 
@@ -78,11 +36,8 @@ pub struct DiffSignals {
     /// api_broken`（`crates/guardrail/src/checks/api_stability.rs`）と同一。
     /// 当該関数は `guardrail` クレートの非公開実装（`mod checks;`。`lib.rs`
     /// 参照）のため呼び出せず、本モジュールが同じ意味論を独立して複製する
-    /// （イシュー #142 差し戻し分: 旧実装は追加・削除いずれの `pub fn` 行も
-    /// 一律 `api_broken=true` としており、新規公開関数の追加という機能追加
-    /// 種別の候補が原理的に必ずエスカレーションされる誤った意味論だった。
-    /// `checks/api_stability.rs` の `adding_new_pub_fn_is_not_broken` が
-    /// 検出器の既存仕様〈追加は破壊ではない〉を証明する）。
+    /// （`checks/api_stability.rs` の `adding_new_pub_fn_is_not_broken` が
+    /// 「追加は破壊ではない」仕様を証明する）。
     pub api_broken: bool,
     /// 変更ファイル一覧に本番コードとテストコードの双方が同時に含まれるか
     /// （ゲーミング疑いの簡易ヒューリスティック）。
@@ -100,16 +55,10 @@ pub struct DiffSignals {
 /// 現作業木側で同じパスを指す）。`path` は常に現作業木側のパス（`A` の
 /// 場合のみ baseline 側に対応物がない新規パス）。
 ///
-/// # 修正の経緯（PR #361 Codex レビュー P1）
-/// これ以前は `git diff --numstat` の 3 列目をそのままファイルパスとして
-/// 扱っていた。しかし `--numstat`（`-z` なし）は rename を `src/{old.rs =>
-/// new.rs}` という**単一フィールド中の人間可読表記**で返すため、この文字列を
-/// そのまま `git show <baseline>:<file>` のパス引数へ渡すと必ず失敗する。
-/// [`show_file_at_baseline_if_present`] がこの失敗を一律「baseline に存在
-/// しない新規ファイル」（`Ok(None)`）に丸めていたため、rename と同時に
-/// 既存 `pub fn` を削除しても `api_broken=false` になり得た（fail-closed
-/// 違反・A08）。`--name-status -z` は rename／copy を旧パス・新パスの組で
-/// 構造化して返すため、この曖昧さが生じない。
+/// `--numstat`（`-z` なし）は rename を `src/{old.rs => new.rs}` という単一
+/// フィールドの人間可読表記で返し、`git show <baseline>:<file>` のパスに使えない。
+/// この失敗を「新規ファイル」へ丸めると rename と同時の `pub fn` 削除を見逃す
+/// （A08）。`--name-status -z` は旧パス・新パスの組で返すのでこの曖昧さがない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedFile {
     /// `git diff --name-status` のステータス文字列（例: `"A"`／`"M"`／`"D"`／
@@ -189,7 +138,7 @@ fn validate_commit_ref(baseline_commit: &str) -> Result<(), DiffSignalsError> {
 /// lossy 変換済み）を返す。非 0 終了・spawn 失敗はいずれも [`Err`]（fail-closed。
 /// stderr は診断用にメッセージへ含める）。
 ///
-/// # ログ切り詰めの扱い（Codex レビュー #137 指摘）
+/// # ログ切り詰めの扱い
 /// [`crate::exec::CommandOutput::log_tail`] は 256 KiB 超過時に**先頭側**を
 /// 切り詰める（`exec.rs` の `MAX_CAPTURED_LOG_BYTES` 参照）。本関数の戻り値は
 /// `diff_numstat`／`api_signature_touched` が `git diff --numstat`／
@@ -225,24 +174,18 @@ fn run_git<R: CommandRunner>(
 /// `sandbox_root` の作業木で未追跡ファイルを含む全ファイルを index へ反映する
 /// （`git add -A -- .`）。
 ///
-/// `diff_numstat`／`api_signature_touched`（本モジュール）と
-/// `guardrail::EvaluationContext::from_repo`（`evaluate_exclusion_rules` が
-/// 内部で呼ぶ。`git diff <baseline_commit>` を独自に起動する既存契約であり
-/// `CommandRunner` 注入が効かない点はモジュール冒頭ドキュメント参照）はいずれも
-/// `git diff <baseline_commit> --` 系のコマンドで差分を取得するが、この形式は
-/// **未追跡（新規追加）ファイルを出力に含めない**（Codex レビュー #137 指摘）。
-/// 候補が新規 `.rs` ファイルを追加した場合、`lines_changed`／`api_broken`／
-/// `gaming_suspect` の計測対象から外れ、変更規模・公開 API ガードを迂回しうる
-/// （fail-open）。
+/// `diff_numstat`／`api_signature_touched` と `guardrail::EvaluationContext::
+/// from_repo`（`git diff <baseline_commit>` を独自に起動するため `CommandRunner`
+/// 注入が効かない）はいずれも `git diff <baseline_commit> --` 系で差分を取るが、
+/// この形式は**未追跡（新規追加）ファイルを出力に含めない**。候補が新規 `.rs` を
+/// 追加すると `lines_changed`／`api_broken`／`gaming_suspect` の計測対象から外れ、
+/// 変更規模・公開 API ガードを迂回しうる（fail-open）。
 ///
-/// `sandbox_root` は `git worktree add --detach` で作られた候補適用専用の
-/// 隔離作業木（呼び出し元 `RepairCompositeGate::verify` の契約。
-/// `crate::verify_bench_direct` モジュール冒頭ドキュメント参照）であり、実リポの
-/// 作業木・index には影響しない。ここで index へ反映しておけば、以降に走る
-/// 全ての `git diff <baseline_commit>` 系コマンド（本モジュール内・guardrail
-/// 内部呼び出しの双方）が新規ファイルを diff 対象に含めるようになる。
-/// staging 失敗（git 未初期化・権限エラー等）は fail-open で無視せず [`Err`]
-/// を返す。
+/// `sandbox_root` は `git worktree add --detach` で作られた候補適用専用の隔離
+/// 作業木（`RepairCompositeGate::verify` の契約。`crate::verify_bench_direct` 参照）で、
+/// 実リポの作業木・index には影響しない。ここで index へ反映すれば、以降の
+/// 全 `git diff <baseline_commit>` 系コマンドが新規ファイルを含める。
+/// staging 失敗は fail-open で無視せず [`Err`] を返す。
 fn stage_untracked_files<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -270,14 +213,10 @@ fn stage_untracked_files<R: CommandRunner>(
 /// [`Err`] を返す（移植元コメントの fail-closed 方針をそのまま踏襲。本番
 /// 経路のため `panic!` ではなく型付きエラーにする）。
 ///
-/// # rename 表記と行数計測の独立性（PR #361 Codex レビュー P1）
-/// `--numstat`（`-z` なし）は rename を 3 列目に `src/{old.rs => new.rs}`
-/// という人間可読の単一フィールドで返すが、1・2 列目（追加行数・削除行数）
-/// は rename の有無に関わらずタブ区切りの数値のまま変わらない。本関数は
-/// 3 列目（パス）を読み捨て 1・2 列目のみを合算するため、rename 表記の
-/// 曖昧さに影響されない。ファイルパスが必要な処理（`api_broken`・
-/// `gaming_suspect` の実測）は構造化された [`list_changed_files`]
-/// （`git diff --name-status -z`）側に一本化する。
+/// # rename 表記と行数計測の独立性
+/// 1・2 列目（追加行数・削除行数）は rename 表記の影響を受けない数値で、本関数は
+/// 3 列目（パス）を読み捨てて合算する。パスが必要な処理（`api_broken`・
+/// `gaming_suspect`）は構造化された [`list_changed_files`] に一本化する。
 fn diff_numstat<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -315,17 +254,12 @@ fn diff_numstat<R: CommandRunner>(
 /// （先頭 1 文字が `A`／`M`／`D`／`T`／`U`／`X`／`B`／`R`／`C` のいずれかで、
 /// 残りは数字のみ〈rename／copy の類似度。例: `R100`〉）。
 ///
-/// # 存在理由（PR #361 Codex レビュー フォローアップ）
-/// [`run_git`]（延いては [`list_changed_files`]）は stdout と stderr を
-/// 結合したログを返す（`exec.rs::SystemCommandRunner::run` 参照）。
-/// `stage_untracked_files` が直前に走らせる `git add -A` 等は環境によって
-/// stderr へ警告（CRLF 変換警告等）を出しうる。この警告テキストが `-z`
-/// 出力の NUL 区切りストリームへ（NUL 終端なしで）連結されると、警告文の
-/// 断片が「ステータストークン」として読まれ、後続の本来のパストークンを
-/// 巻き込んで誤ってペアリングしうる（レコードのズレ）。本関数でステータス
-/// トークンの形式を検証し、想定外の文字列は「解析失敗」として拒否する
-/// ことで、この巻き込みを fail-open な誤ペアリングではなく fail-closed な
-/// エラーに変える。
+/// # 存在理由
+/// [`run_git`] は stdout と stderr を結合したログを返す（`exec.rs::
+/// SystemCommandRunner::run` 参照）。`git add -A` 等の stderr 警告（CRLF 変換等）が
+/// `-z` 出力へ NUL 終端なしで連結されると、警告の断片がステータストークンとして
+/// 読まれレコードがずれうる。形式を検証して想定外の文字列は「解析失敗」として
+/// 拒否し、fail-open な誤ペアリングを fail-closed なエラーに変える。
 fn is_plausible_status_token(token: &str) -> bool {
     let mut chars = token.chars();
     let Some(first) = chars.next() else {
@@ -340,28 +274,20 @@ fn is_plausible_status_token(token: &str) -> bool {
 /// `baseline_commit` と現在の作業木の diff から変更ファイル一覧を
 /// **構造化**して実測する（`git diff --name-status -z`）。
 ///
-/// `-z` は各レコードを NUL 区切りで返す（パス自体に含まれ得るタブ・改行・
-/// クォートの曖昧さを避けるため）。rename／copy（ステータス先頭が `'R'`／
-/// `'C'`）のみ、旧パス・新パスが別々の NUL 区切りフィールドとして続く
-/// （実測確認済み: `git diff --name-status -z <baseline> --` は類似度が
-/// rename 検出閾値〈既定 50%〉を上回る変更を `R050\0old\0new\0` の形で返す。
-/// 閾値未満の変更は `D\0old\0` と `A\0new\0` の 2 レコードに分かれ、この
-/// 場合も本関数の対応で問題なく扱える——`D` は baseline 側 = 現作業木側
-/// パスとして扱われ、[`api_signature_touched`] が baseline 内容と「削除
-/// 済み＝空文字列」を比較して破壊を検出する）。他のステータス
-/// （`A`／`M`／`D`／`T` 等）は単一パスのみ続く。各ステータストークンは
-/// [`is_plausible_status_token`] で形式検証する（同関数ドキュメント参照。
-/// stdout/stderr 結合ログでの誤ペアリング対策）。
+/// `-z` は各レコードを NUL 区切りで返す（パス中のタブ・改行・クォートの
+/// 曖昧さを避けるため）。rename／copy（ステータス先頭が `'R'`／`'C'`）のみ旧パス・
+/// 新パスが別フィールドで続き、他（`A`／`M`／`D`／`T` 等）は単一パス。
+/// 類似度が rename 検出閾値（既定 50%）未満の変更は `D\0old\0` と `A\0new\0` の
+/// 2 レコードになり、`D` は [`api_signature_touched`] が「削除済み＝空文字列」と
+/// 比較して破壊を検出する。各ステータストークンは [`is_plausible_status_token`]
+/// で形式検証する（stdout/stderr 結合ログでの誤ペアリング対策）。
 ///
 /// # 非 UTF-8 パスの扱い
-/// `run_git`（延いては本関数）は `String::from_utf8_lossy` を経由するため
-/// （`exec.rs::CommandOutput::from_captured`）、非 UTF-8 バイト列を含む
-/// パスは置換文字 U+FFFD へ変換される。この場合、後段の処理は fail-open に
-/// ならない: 現作業木側パスが破損すれば `std::fs::read_to_string` が失敗し
-/// 「削除済み＝空文字列」扱い（[`api_signature_touched`]）で安全側（破壊
-/// あり方向）に倒れ、baseline 側パス（`ChangedFile::baseline_path()`）が
-/// 破損すれば `git show` が失敗し、新規追加以外は [`Err`]（fail-closed。
-/// [`show_file_at_baseline`] 参照）になる。
+/// `run_git` は `String::from_utf8_lossy` を経由するため、非 UTF-8 パスは U+FFFD に
+/// 変換される。後段は fail-open にならない: 現作業木側パスが破損すれば
+/// `std::fs::read_to_string` が失敗し「削除済み＝空文字列」扱い（破壊あり方向）、
+/// baseline 側パスが破損すれば `git show` が失敗し、新規追加以外は [`Err`]
+/// （[`show_file_at_baseline`] 参照）になる。
 fn list_changed_files<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -443,26 +369,12 @@ fn extract_public_signatures(content: &str) -> Vec<String> {
 }
 
 /// `baseline_commit:file` の内容を取得する。呼び出し元（[`api_signature_touched`]）
-/// は `changed_files`（[`list_changed_files`] の構造化ステータス）で
-/// `ChangedFile::is_newly_added()` が真と確認できたファイルについてのみ本関数を
-/// **呼ばない**契約とする。したがって本関数へ渡される `file` は baseline 時点に
-/// 存在するはずであり、`git show` の非 0 終了は「baseline に存在しない」への
-/// fail-open な丸めではなく実測異常として [`Err`]（fail-closed）を返す。
-///
-/// # 修正の経緯（PR #361 Codex レビュー P1）
-/// 旧実装（`show_file_at_baseline_if_present`）は `git show` の非 0 終了を
-/// 一律「baseline に存在しない新規ファイル」（`Ok(None)`）に丸めていた。
-/// [`list_changed_files`] 導入以前は変更ファイル一覧が `--numstat` の
-/// 人間可読パス（rename 時は `src/{old.rs => new.rs}`）由来だったため、
-/// rename されたファイルへの `git show` は常にこの経路で失敗し「新規
-/// ファイル」に丸められていた。rename と同時に既存 `pub fn` を削除した
-/// 変更が `api_broken=false` へすり抜けうる欠陥だった（fail-closed 違反・
-/// A08）。現在は [`list_changed_files`]（`git diff --name-status -z`）が
-/// rename／copy を旧パス・新パスの組として構造化するため、baseline 側の
-/// パス（`ChangedFile::baseline_path()`）を渡せば `git show` は新規追加
-/// 以外で失敗しないはずであり、失敗は実測異常として拒否してよい。
-/// `output.truncated()` の場合も同様に「存在しない」へ丸めず [`Err`]
-/// （fail-closed。[`run_git`] と同じ理由）。
+/// は `ChangedFile::is_newly_added()` が真のファイルについては本関数を**呼ばない**
+/// 契約とする。したがって `file` は baseline に存在するはずで、`git show` の
+/// 非 0 終了は「新規ファイル」へ丸めず実測異常として [`Err`]（fail-closed）を返す。
+/// rename／copy は `ChangedFile::baseline_path()`（旧パス）を渡せば新規追加以外で
+/// 失敗しない（[`list_changed_files`] が旧パス・新パスの組で返す）。
+/// `output.truncated()` の場合も [`Err`]（[`run_git`] と同じ理由）。
 fn show_file_at_baseline<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -498,37 +410,18 @@ fn show_file_at_baseline<R: CommandRunner>(
 /// シグネチャ行（`pub fn`／`pub struct`／`pub enum`）が現在の作業木
 /// （`sandbox_root` 配下の実ファイル）から消失していないかを検査する。
 /// 新規追加ファイル（`ChangedFile::is_newly_added()`）・新規追加シグネチャ
-/// のみの変更は破壊とみなさない（[`DiffSignals::api_broken`] ドキュメント
-/// 参照。移植元: `guardrail::checks::api_stability::api_broken`）。
+/// のみの変更は破壊とみなさない（[`DiffSignals::api_broken`] ドキュメント参照）。
 ///
-/// rename／copy は `ChangedFile::baseline_path()`（旧パス）で baseline
-/// 内容を取得し、`ChangedFile::path`（新パス）で現作業木の内容を読む
-/// （PR #361 Codex レビュー P1 修正。[`show_file_at_baseline`] ドキュメント
-/// 参照）。
-///
-/// # `.rs` → 非 `.rs` rename の扱い（PR #361 codex-review Medium 指摘対応）
-/// 走査対象は「baseline 側パス（`ChangedFile::baseline_path()`）が `.rs`」を
-/// 基準にする（新パスのみを見る `filter(|f| f.path.ends_with(".rs"))` では
-/// なくなった）。baseline 側が `.rs` で新パスが `.rs` でない rename（例:
-/// `src/lib.rs` → `src/lib.txt`）は、新パスがもはやコンパイル対象外である
-/// 以上、baseline に公開シグネチャが 1 つでも存在すれば内容を問わず無条件で
-/// 破壊とみなす（新パスの内容を読んで比較しない。仮に新パスへ同一テキストを
-/// 書き込んだ「内容が同一の rename」であっても、クレートの公開 API 面からは
-/// 消失している）。旧実装（`filter(|f| f.path.ends_with(".rs"))`）は新パスが
-/// `.rs` でないレコードをそもそも走査対象から除外していたため、この rename
-/// で `pub fn` が削除されても `api_broken=false` にすり抜けていた。逆に
-/// baseline 側が `.rs` でない（`.rs` → `.rs` の一部を含む新規追加や、
-/// 非 Rust ファイルからの rename）場合は従来どおりスキップする
-/// （非 Rust ファイルの内容に偶然 `pub fn ` で始まる行があっても誤検知しない）。
-///
-/// copy（`status` 先頭が `'C'`）で baseline 側 `.rs` を非 `.rs` パスへ複製した
-/// 場合も同じ分岐に入り `Ok(true)` になるが、これは複製元 `.rs` 自体は消えず
-/// 公開シグネチャも消失していないため理論上は誤検知（false positive）である。
-/// [`list_changed_files`] は `git diff --name-status -z`（`-C`／
-/// `--find-copies` 未指定）を呼ぶため `'C'` は現状発生しない到達不能ケースだが
-/// （`is_plausible_status_token` が `'C'` を形式上許容しているのは将来
-/// `-C` 系オプションを追加する余地を残すため）、万一発生しても安全側
-/// （破壊あり＝エスカレーション方向）に倒れるだけで A08 違反にはならない。
+/// - rename／copy: `ChangedFile::baseline_path()`（旧パス）で baseline 内容を
+///   取得し、`ChangedFile::path`（新パス）で現作業木の内容を読む。
+/// - 走査対象: baseline 側パスが `.rs` のもの。非 Rust ファイルは `pub fn ` で
+///   始まる行があっても誤検知しないようスキップする。
+/// - `.rs` → 非 `.rs` の rename（例: `src/lib.rs` → `src/lib.txt`）: 新パスは
+///   コンパイル対象外になるため、baseline に公開シグネチャが 1 つでもあれば
+///   内容を問わず破壊とみなす（新パスの内容は読まない）。
+/// - copy（`'C'`）: `list_changed_files` は `-C` 系を指定しないため発生しない
+///   到達不能ケース。万一発生しても破壊あり方向（安全側）に倒れるだけで
+///   A08 違反にはならない。
 fn api_signature_touched<R: CommandRunner>(
     runner: &R,
     sandbox_root: &Path,
@@ -611,28 +504,19 @@ fn gaming_suspect_from_files(changed_files: &[ChangedFile]) -> bool {
 
 /// `policy_exclusion_path` の `policy-exclusion.toml` を読み込み・パースする。
 ///
-/// # 呼び出し契約（PR #361 codex-review P1 指摘対応）
+/// # 呼び出し契約
 /// **呼び出し元は候補適用前に一度だけ本関数を呼び、返る [`guardrail::
 /// PolicyExclusionConfig`] を試行ループ全体で使い回さなければならない**
 /// （[`crate::verify_direct_composite::RepairCompositeGate`] が保持する）。
-/// 以前の実装は `evaluate_exclusion_rules` 内でこのロードを**試行ごとに**
-/// （`RepairCompositeGate::verify` が呼ばれるたび）行っていた。
-/// `policy_exclusion_path` の既定値（`main.rs::run_run`）は
-/// sandbox 内の書き込み可能なパス（`sandbox_root/policy-exclusion.toml`。
-/// `RunSandbox::create` が `git clone --local` で `baseline_commit` 時点の
-/// 内容を反映した直後の状態）であり、`sandbox_root` は候補適用対象
-/// そのものである。候補が `policy-exclusion.toml` を書き換えて、本来
-/// 自身の diff に match して人間承認（エスカレーション）へ回すはずだった
-/// ルールを削除・縮小すれば、次回以降の `verify` 呼び出しがその改変済み
-/// ルールを読み込み、match を回避してガードレール判定
-/// （`GuardrailAdoptionJudge`）を迂回できてしまう（`guardrail::decision::
-/// decide` は `exclusion_rule_ids` が 1 件以上あれば無条件でエスカレー
-/// ションへ回す「安全側にしか作用しない」設計のため、ルールの**追加**は
-/// 判定を緩めない。A08「判定の迂回経路を作らない」違反となるのは削除・
-/// 縮小方向のみ）。本関数を「sandbox 構築直後・候補未適用の状態」で
-/// 一度だけ呼び、結果を不変値として保持することで、候補による自己免除を
-/// 構造的に防ぐ（多重防御のもう一方は `crate::candidate::apply_candidate`
-/// によるガードレール設定ファイル自体の書き換え拒否）。
+/// `policy_exclusion_path` の既定値（`main.rs::run_run`）は sandbox 内の
+/// 書き込み可能なパス（`sandbox_root/policy-exclusion.toml`）で、`sandbox_root`
+/// は候補適用対象そのものである。試行ごとに再読込すると、候補が自身の diff に
+/// match するルールを削除・縮小して match を回避し、ガードレール判定
+/// （`GuardrailAdoptionJudge`）を迂回できてしまう（`decide` は 1 件でも
+/// match すれば無条件でエスカレーションする設計のため、ルールの追加は判定を
+/// 緩めない。A08 違反となるのは削除・縮小方向のみ）。
+/// 多重防御のもう一方は `crate::candidate::apply_candidate` による設定ファイル
+/// 自体の書き換え拒否。
 pub fn load_policy_exclusion_config(
     policy_exclusion_path: &Path,
 ) -> Result<guardrail::PolicyExclusionConfig, DiffSignalsError> {
@@ -693,7 +577,7 @@ pub fn measure_diff_signals<R: CommandRunner>(
     validate_commit_ref(baseline_commit)?;
     // 未追跡（新規追加）ファイルも `git diff <baseline_commit>` の対象に含める
     // ため、以降の全 diff 計測に先立って index へ反映する（`stage_untracked_files`
-    // ドキュメント参照。Codex レビュー #137 指摘）。
+    // ドキュメント参照）。
     stage_untracked_files(runner, sandbox_root)?;
     let lines_changed = diff_numstat(runner, sandbox_root, baseline_commit)?;
     let changed_files = list_changed_files(runner, sandbox_root, baseline_commit)?;
@@ -863,8 +747,7 @@ mod tests {
     /// rename 表記（`src/{old.rs => new.rs}`）を含む `--numstat` 出力でも、
     /// 1・2 列目（追加行数・削除行数）は rename の影響を受けず正しく合算
     /// されることを確認する（[`diff_numstat`] ドキュメント「rename 表記と
-    /// 行数計測の独立性」参照。PR #361 Codex レビュー P1 の修正方針の前提
-    /// 確認）。
+    /// 行数計測の独立性」参照）。
     #[test]
     fn diff_numstat_sums_added_and_deleted_regardless_of_rename_notation_in_path_column() {
         let runner = ScriptedGit::new("1\t1\tsrc/{old.rs => new.rs}\n", "");
@@ -883,9 +766,7 @@ mod tests {
 
     /// 意味論は `guardrail::checks::api_stability::api_broken` と同一（同モジュール
     /// の `removing_pub_fn_is_detected_as_broken`／`adding_new_pub_fn_is_not_broken`
-    /// に対応。イシュー #142 差し戻し分の回帰テスト: 旧実装は追加・削除いずれの
-    /// `pub fn` 行も一律 `true` としており、機能追加種別の候補が新規 `pub fn` を
-    /// 追加しただけで無条件エスカレーションされる誤りがあった）。
+    /// に対応。新規 `pub fn` の追加だけでは破壊とみなさない）。
     #[test]
     fn api_signature_touched_flags_removed_pub_fn_as_broken() {
         let runner = ScriptedGit::new(
@@ -942,7 +823,7 @@ mod tests {
         // 持ちようがないため `git show` を呼ばずスキップする。
         // `ScriptedGit::new_show_fails` は `git show` が呼ばれると非 0 終了を
         // 返すテストダブルであり、[`show_file_at_baseline`] は非 0 終了を
-        // 一律 `Err` にする（PR #361 修正後の契約）。したがって、もし
+        // 一律 `Err` にする。したがって、もし
         // `api_signature_touched` が誤って `git show` を呼び出せば
         // 本テストの `.expect("成功（git show を呼ばずスキップされるはず）")`
         // が `Err` を受け取って panic する。この `.expect()` が通ること自体が
@@ -965,7 +846,7 @@ mod tests {
     fn api_signature_touched_fails_closed_when_git_show_fails_for_non_added_status() {
         // status="M"（変更）にも関わらず `git show` が非 0 終了する異常系は、
         // 「新規ファイル」への fail-open な丸めをせず [`DiffSignalsError`]
-        // として拒否する（PR #361 Codex レビュー P1 修正の中核契約）。
+        // として拒否する。
         let runner = ScriptedGit::new_show_fails("1\t0\tsrc/lib.rs\n");
         let err = api_signature_touched(
             &runner,
@@ -977,8 +858,7 @@ mod tests {
         assert!(err.message().contains("git show"));
     }
 
-    /// PR #361 Codex レビュー P1 の中核回帰テスト（要求 (a)）: rename と同時に
-    /// baseline に存在した `pub fn` を削除した場合、baseline 側のパス
+    /// rename と同時に baseline に存在した `pub fn` を削除した場合、baseline 側のパス
     /// （`old_path`）から `git show` した内容と比較して破壊として検出される。
     #[test]
     fn api_signature_touched_flags_pub_fn_removed_during_rename_as_broken() {
@@ -1001,7 +881,7 @@ mod tests {
         );
     }
 
-    /// PR #361 Codex レビュー P1 の回帰テスト（要求 (b)）: 内容が同一の純粋な
+    /// 内容が同一の純粋な
     /// rename は破壊として誤検出されない。
     #[test]
     fn api_signature_touched_does_not_flag_pure_rename_without_content_change_as_broken() {
@@ -1031,16 +911,11 @@ mod tests {
         );
     }
 
-    /// PR #361 codex-review Medium 指摘（`Rename API check skips non-rs
-    /// paths`）の回帰防止: `.rs` → 非 `.rs` の rename で baseline の `pub fn`
-    /// が失われる場合、新パスの内容に関わらず破壊として検出されることを
-    /// 確認する。`sandbox` を実ディレクトリにして新パス
-    /// （`src/lib.txt`）へ baseline と**同一のテキスト**を書き込む
-    /// （advisor 指摘: `Path::new("/sandbox")` のまま `read_to_string` を
-    /// 失敗させると「新パスを読んでいないこと」の証明にならない。本テストは
-    /// 新パスに `pub fn` を含む同一内容を置いてもなお破壊と判定される
-    /// ことを検証することで、「新パスの内容を読まずに無条件で破壊とみなす」
-    /// 分岐を通っていることを保証する）。
+    /// `.rs` → 非 `.rs` の rename で baseline の `pub fn` が失われる場合、
+    /// 新パスの内容に関わらず破壊として検出されることを確認する。
+    /// `sandbox` を実ディレクトリにして新パス（`src/lib.txt`）へ baseline と
+    /// **同一のテキスト**を置く（読めない状態では「新パスを読まずに破壊と
+    /// みなす」分岐を通ったことの証明にならない）。
     #[test]
     fn api_signature_touched_flags_rename_from_rs_to_non_rs_as_broken_even_with_identical_content()
     {
@@ -1129,8 +1004,7 @@ mod tests {
     fn gaming_suspect_from_files_true_when_root_level_tests_dir_touched() {
         // リポジトリ直下の `tests/foo.rs`（先頭に `/` が付かない相対パス）は
         // `path.contains("/tests/")` では取りこぼし、かつ `.rs` 拡張子ゆえに
-        // `touches_prod` 側で誤って本番コード扱いされていた回帰ケース
-        // （PR #355 codex-review 指摘。P1）。
+        // `touches_prod` 側で誤って本番コード扱いされていた回帰ケース。
         let files = vec![cf("M", None, "src/lib.rs"), cf("M", None, "tests/foo.rs")];
         assert!(gaming_suspect_from_files(&files));
     }
@@ -1203,8 +1077,7 @@ mod tests {
     /// （`stage_untracked_files`）等が出す警告テキストが `-z` 出力へ NUL
     /// 終端なしで連結されると、警告文の断片がステータストークンとして誤って
     /// 読まれレコードがズレうる。[`is_plausible_status_token`] による検証で
-    /// これを fail-closed な `Err` に変えることを確認する（PR #361 Codex
-    /// レビュー フォローアップ）。
+    /// これを fail-closed な `Err` に変えることを確認する。
     #[test]
     fn list_changed_files_fails_closed_on_stderr_warning_mistaken_for_status_token() {
         let stdout = "A\0src/new_api.rs\0warning: LF will be replaced by CRLF\0src/lib.rs\0";
@@ -1250,8 +1123,7 @@ mod tests {
 
     /// `stage_untracked_files` → `diff_numstat`／`api_signature_touched` の
     /// 一連が、実 git リポジトリ上で**未追跡（新規追加）ファイル**を diff
-    /// 計測対象に含めることを確認する（Codex レビュー #137 指摘「未追跡
-    /// ファイルが差分シグナルから完全に除外される」の再発防止）。
+    /// 計測対象に含めることを確認する。
     /// `ScriptedGit` はスクリプト化した固定応答を返すのみで、`git diff
     /// --numstat` が実際に未追跡ファイルを出力しないという実 git の挙動
     /// そのものは検証できないため、`SystemCommandRunner` を使った実 git
@@ -1349,8 +1221,7 @@ mod tests {
         );
     }
 
-    /// PR #361 Codex レビュー P1 の回帰テスト（要求 (a)）: rename と同時に
-    /// baseline に存在した `pub fn` を削除した場合、実 git リポジトリ上で
+    /// rename と同時に baseline に存在した `pub fn` を削除した場合、実 git リポジトリ上で
     /// `measure_diff_signals`（公開エントリポイント全体）を通しても
     /// `api_broken=true` になることを確認する。
     ///
@@ -1429,7 +1300,7 @@ mod tests {
         );
     }
 
-    /// PR #361 codex-review P1 の回帰テスト（本体）: `policy_exclusion` を
+    /// `policy_exclusion` を
     /// 候補適用前（本テストでは sandbox 構築直後）に一度だけロードした値は、
     /// sandbox 内の `policy-exclusion.toml` がその後（例えば候補による
     /// 書き換えで）縮小・削除されても `measure_diff_signals` の判定には反映
@@ -1495,7 +1366,7 @@ mod tests {
         // 模す）。`load_policy_exclusion_config`（→ `guardrail::
         // load_policy_exclusion`）は 3 カテゴリ（architecture_change／
         // test_tolerance_loosening／dependency_change）それぞれ最低 1 件の
-        // ルールを要求する（`ensure_required_category_coverage`。#330）ため、
+        // ルールを要求する（`ensure_required_category_coverage`）ため、
         // 他 2 カテゴリも本テストの diff には match しないパスで満たす。
         let policy_exclusion_path = sandbox.join("policy-exclusion.toml");
         let toml_with_rule = r#"

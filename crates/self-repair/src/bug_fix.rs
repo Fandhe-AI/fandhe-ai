@@ -1,29 +1,19 @@
-//! バグ修正種別（[`RepairKind::BugFix`]）の検出・修正生成ロジック
-//! （TASK-3.1b・イシュー #133・REQ-3。移植元は v1
-//! `Fandhe-AI/rust-ai-library-v1` `tools/self-repair/src/bug_fix.rs`。
-//! `docs/spec/v1-assets-inventory.md` L17「改修して再利用」判定）。
+//! バグ修正種別（[`RepairKind::BugFix`]）の検出・修正生成ロジック（REQ-3）。
+//! `docs/spec/03-poc/poc-2-ai-self-maintenance/README.md` の題材 (a)
+//! 「活性化関数の取り違え（relu → sigmoid）を既知正解値との誤差検証テストで
+//! 検出 → 誤った修正は検証不合格で却下 → 正しい復元は通過 → 取り込み」を、
+//! [`crate::stages`] の trait 実装として写像する。
 //!
-//! PoC-2 検証題材 (a)（`docs/spec/03-poc/poc-2-ai-self-maintenance/README.md`）の
-//! 「活性化関数の取り違え（relu → sigmoid すり替え）を既知正解値との誤差検証
-//! テストで検出 → 修正試行 1（誤った修正・検証不合格で却下）→ 修正試行 2
-//! （正しい復元・検証通過）→ 取り込み」というループを、[`crate::stages`] の
-//! trait 実装として写像する。
+//! - 検出: `BugFixDetector` は [`crate::exec::CommandRunner`] 経由でコマンドを実行する。
+//! - 修正生成: [`crate::candidate::apply_candidate`] へ委譲する
+//!   （[`crate::feature_addition::FeatureAdditionFixGenerator`] と共通の契約。
+//!   候補存在確認 → baseline 復元 → 候補適用の順序を守る）。
 //!
-//! # 新 API 差し替え（TASK-3.1b の実体）
-//! v1 は `guardrail::exec::CommandRunner` に依存していたが、v2 `guardrail` に
-//! 同モジュールは存在しない（`crate::exec` の doc 参照）。本ファイルの
-//! `BugFixDetector` は [`crate::exec::CommandRunner`] へ trait 境界を差し替える。
-//! 修正生成本体は [`crate::candidate::apply_candidate`] へ委譲する
-//! （`BugFixFixGenerator`/[`crate::feature_addition::FeatureAdditionFixGenerator`]
-//! の共通契約。候補存在確認 → baseline 復元 → 候補適用の順序を守る）。
-//!
-//! # 修正生成の決定性（設計判断）
-//! TASK-3.1 の成果物は「ループ実行モジュール」であり、修正案を発想する AI
-//! エージェント本体はループの外側（呼び出し元）にいる。本実装は PoC-2 題材 (a)
-//! の試行列を [`crate::candidate::CandidateFix`] の列として注入できる決定的な
-//! `FixGenerator` であり、ループ機構そのものの完走を検証する。実 AI 生成修正の
-//! 動的取得は TASK-3.3 以降・自己修復ループ運用時のスコープ
-//! （`.claude/rules/out-of-scope-tracking.md` 準拠）。
+//! # 修正生成の決定性
+//! 修正案を発想する AI エージェント本体はループの外側にいる。本実装は
+//! [`crate::candidate::CandidateFix`] の列として注入された試行列を順に適用する
+//! 決定的な `FixGenerator` で、ループ機構そのものの完走を検証する
+//! （実 AI 生成修正の動的取得は自己修復ループ運用側のスコープ）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -323,8 +313,7 @@ mod tests {
         // baseline スナップショット読み込み（`crate::fd_walk::read_via_fd_walk`）
         // は fd 走査で symlink 追跡を拒否するため、書き込み経路
         // （`apply_candidate`）だけでなく `new` 自体が symlink 経由の候補パス
-        // を拒否することを確認する（`crate::fd_walk` モジュール冒頭 doc 参照。
-        // PR #361 codex-review 第 4 波 P0 指摘の read 側回帰防止）。
+        // を拒否することを確認する（`crate::fd_walk` モジュール冒頭 doc 参照）。
         let dir_guard = unique_temp_dir(
             "bug_fix_new_rejects_baseline_snapshot_via_symlink_without_leaking_outside_content",
         );

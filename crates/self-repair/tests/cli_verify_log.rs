@@ -46,7 +46,7 @@ fn write_valid_log(path: &std::path::Path) {
         .expect("LoopReport の追記に失敗しないこと");
 }
 
-/// 受け入れ条件: 正常チェーン → exit 0。加えて Review #145 指摘対応:
+/// 受け入れ条件: 正常チェーン → exit 0。加えて、
 /// stdout の `OK:` メッセージが監査担当者の外部アンカー突合材料
 /// （レコード件数・最終 `seq`・最終 `hash`）を含むこと
 /// （`docs/self-repair-log-format.md` 7 節・`docs/guardrail-self-repair-cli.md`
@@ -81,10 +81,9 @@ fn verify_log_on_valid_chain_exits_zero() {
     );
 }
 
-/// PR #356 codex-review P1 指摘対応: 空（0 バイト）ログは `--allow-empty-log`
-/// 未指定では既定で exit 1（検証不合格）とする。終了コードのみを見る監査
-/// 自動化がログ全削除による改竄を「検証成功」として見逃す経路を塞ぐため
-/// （従来の無条件 exit 0 の回帰防止としてこのテストを固定する）。
+/// 空（0 バイト）ログは `--allow-empty-log` 未指定では既定で exit 1（検証不合格）
+/// とする。終了コードのみを見る監査自動化がログ全削除による改竄を「検証成功」として
+/// 見逃す経路を塞ぐため。
 #[test]
 fn verify_log_on_empty_file_exits_one_without_allow_empty_log_flag() {
     let dir = TempDirGuard::new("cli-verify-log-empty-file-default");
@@ -108,8 +107,7 @@ fn verify_log_on_empty_file_exits_one_without_allow_empty_log_flag() {
     );
 }
 
-/// Review #145 指摘対応（PR #356 で `--allow-empty-log` 明示指定時の挙動へ
-/// 変更）: 空（0 バイト）ログに `--allow-empty-log` を付けた場合のみ exit 0
+/// 空（0 バイト）ログに `--allow-empty-log` を付けた場合のみ exit 0
 /// のまま `OK:` ではなく `WARN:` メッセージへ切り替わり、「整合性を確認した」
 /// と誤読されない文言になっていること。
 #[test]
@@ -287,10 +285,8 @@ fn verify_log_on_missing_file_exits_one() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// PR #356 codex-review P1 指摘対応: ファイルシステム上は有効な非 UTF-8 の
-/// `--log` パス（存在しないファイル）を渡しても panic（exit 101）せず、
-/// 文書化された I/O エラー経路の exit 1 に落ちること
-/// （`std::env::args()` ベースの旧実装は非 UTF-8 引数で panic していた）。
+/// ファイルシステム上は有効な非 UTF-8 の `--log` パス（存在しないファイル）を
+/// 渡しても panic（exit 101）せず、文書化された I/O エラー経路の exit 1 に落ちること。
 #[cfg(unix)]
 #[test]
 fn verify_log_on_non_utf8_log_path_exits_one_without_panicking() {

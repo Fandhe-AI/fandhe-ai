@@ -80,7 +80,7 @@ where
     /// （`attempts`）を保持したまま返す（`Result<LoopReport, SelfRepairError>`
     /// のみでは early return とともに過去の試行履歴が失われ、
     /// `.claude/rules/security.md` の「取り込み判断の根拠を追跡可能にする」
-    /// という要求を満たせないため。v1 イシュー #40 レビュー指摘を踏襲）。
+    /// という要求を満たせないため）。
     pub fn run(&self, kind: RepairKind) -> Result<LoopReport, LoopFailure> {
         let loop_start = Instant::now();
 
@@ -107,7 +107,7 @@ where
         // （`finding.kind()` が示す種別）が静かに乖離しうる。`proposal.attempt`・
         // `evidence.attempt()` に対して既に設けている「単一の真実源からの逸脱を
         // fail-closed で検出する」監査証跡保護（上記コメント参照）と同種の
-        // 問題であるため、ここでも段階実行自体の失敗として扱う（レビュー指摘）。
+        // 問題であるため、ここでも段階実行自体の失敗として扱う。
         if finding.kind() != kind {
             return Err(LoopFailure {
                 error: SelfRepairError::Detection {
@@ -144,7 +144,7 @@ where
             // `SelfRepairError::Judgement { attempt }`（`VerifiedEvidence::attempt()`
             // 経由で Proposal 由来の値を記録）の attempt 番号が食い違い、
             // `.claude/rules/security.md` の「取り込み判断の根拠を追跡可能に
-            // する」を静かに損ないうる（レビュー指摘）。ここで不一致を
+            // する」を静かに損ないうる。ここで不一致を
             // fail-closed で検出し、段階実行自体の失敗として扱う。
             if proposal.attempt != attempt {
                 return Err(LoopFailure {
@@ -411,9 +411,7 @@ mod tests {
     /// 取り込み判断段階のテストダブル。呼び出し順に固定の
     /// [`AdoptionVerdict`] 列を返す（`FixedAdoptionJudge` は毎回同じ verdict
     /// しか返せず、`Reject { retryable: true }` → 再試行 → 別 verdict という
-    /// runner.rs の状態機械の分岐を検証できないため、これを補うテストダブル。
-    /// レビュー指摘: `AdoptionVerdict::Reject { retryable: true }` の再試行
-    /// 分岐が未テストだった）。
+    /// runner.rs の状態機械の分岐を検証できないため、これを補うテストダブル）。
     struct ScriptedAdoptionJudge {
         verdicts: RefCell<std::collections::VecDeque<AdoptionVerdict>>,
     }
@@ -501,8 +499,7 @@ mod tests {
 
     /// 修正生成段階のテストダブル。ループが渡した `attempt` とは無関係に
     /// `wrong_attempt` を `Proposal.attempt` に設定する（attempt 番号の単一の
-    /// 真実源の不一致検出テスト用。レビュー指摘 Medium #1 の
-    /// `Proposal.attempt` 側の回帰防止）。
+    /// 真実源の不一致検出テスト用。`Proposal.attempt` 側）。
     struct FixGeneratorReturnsWrongAttempt {
         wrong_attempt: u32,
     }
@@ -518,8 +515,8 @@ mod tests {
     /// 検証段階のテストダブル。検証は常に合格させるが、
     /// [`VerifiedEvidence::new`] に渡す `attempt` をループが渡した
     /// `proposal.attempt` とは無関係な `wrong_attempt` にすり替える
-    /// （attempt 番号の単一の真実源の不一致検出テスト用。レビュー指摘
-    /// Medium #1 の `evidence.attempt()` 側の回帰防止。`VerifiedEvidence::new`
+    /// （attempt 番号の単一の真実源の不一致検出テスト用。`evidence.attempt()`
+    /// 側。`VerifiedEvidence::new`
     /// が `pub(crate)` のため本クレート内のテストダブルから直接呼べる
     /// ことが、outcome.rs の doc が説明する「クレート境界までしか型で
     /// 強制されない」ことの実地証明でもある）。
@@ -548,8 +545,7 @@ mod tests {
 
     /// 取り込み判断段階のテストダブル。常に [`SelfRepairError::Judgement`] を返す。
     ///
-    /// `attempt` を固定値ではなく `evidence.attempt()` から取る（v1 PR #170 での
-    /// Bugbot 指摘対応を踏襲）。`judge` は `VerifiedEvidence` 以外から試行番号を
+    /// `attempt` を固定値ではなく `evidence.attempt()` から取る。`judge` は `VerifiedEvidence` 以外から試行番号を
     /// 知る手段を持たないという契約（stages.rs の `AdoptionJudge` doc 参照）を
     /// テストダブル側でも検証できるよう、実装として正しい参照方法を示す。
     struct FailingAdoptionJudge;
@@ -684,8 +680,6 @@ mod tests {
         // attempt 1: 検証合格するが取り込み判断が再試行可能な却下を返す
         // → AdoptionRejectedRetryable を記録して次の試行へ、attempt 2:
         // 検証合格・取り込み判断が承認 → Adopted。
-        // レビュー指摘: `Reject { retryable: true }` → continue 分岐が
-        // 12 件のテストのいずれからも経由されていなかった。
         let loop_ = SelfRepairLoop::new(
             FixedDetector(DetectionOutcome::Finding(finding(RepairKind::BugFix))),
             RecordingFixGenerator::new(),
@@ -763,7 +757,6 @@ mod tests {
     #[test]
     fn detection_error_propagates_with_no_prior_attempts() {
         // 検出段階の失敗はループ開始前なので attempts は必ず空
-        // （v1 レビュー指摘: 段階の Err 経路が未検証だった領域）。
         let loop_ = SelfRepairLoop::new(
             FailingDetector,
             RecordingFixGenerator::new(),
@@ -782,8 +775,8 @@ mod tests {
     #[test]
     fn fix_generation_error_preserves_prior_attempt_history() {
         // attempt 1: 検証不合格で却下・再試行、attempt 2: 修正生成自体が失敗。
-        // レビュー指摘の core: attempt 1 の VerificationFailed 記録が
-        // LoopFailure::attempts に残ることを確認する。
+        // attempt 1 の VerificationFailed 記録が LoopFailure::attempts に
+        // 残ることを確認する。
         let loop_ = SelfRepairLoop::new(
             FixedDetector(DetectionOutcome::Finding(finding(RepairKind::BugFix))),
             FixGeneratorFailsOnAttempt { fail_attempt: 2 },
@@ -809,9 +802,9 @@ mod tests {
     #[test]
     fn fix_generator_attempt_mismatch_is_rejected_fail_closed() {
         // attempt 1 から FixGenerator がループの attempt（1）とは異なる
-        // proposal.attempt（99）を返す。レビュー指摘 Medium #1: attempt 番号の
-        // 単一の真実源（ループ側のカウンタ）と Proposal.attempt の不一致を
-        // fail-closed で検出することを確認する回帰テスト。verification_gate
+        // proposal.attempt（99）を返す。attempt 番号の単一の真実源
+        // （ループ側のカウンタ）と Proposal.attempt の不一致を
+        // fail-closed で検出することを確認する。verification_gate
         // へは到達しないため attempts は空のまま。
         let loop_ = SelfRepairLoop::new(
             FixedDetector(DetectionOutcome::Finding(finding(RepairKind::BugFix))),
@@ -834,11 +827,9 @@ mod tests {
     #[test]
     fn detector_kind_mismatch_is_rejected_fail_closed() {
         // 呼び出し引数は BugFix だが、detector が誤って PerfRegression の
-        // Finding を返す。Bugbot 指摘: `run` が `finding.kind()` と引数
-        // `kind` の一致を検査していなかったため、`LoopReport.kind`（引数を
-        // そのまま記録）と後続処理が実際に消費する `finding` の種別が静かに
-        // 乖離しうる回帰。`proposal.attempt`/`evidence.attempt()` と同種の
-        // fail-closed 検出を確認する。
+        // Finding を返す。`run` が `finding.kind()` と引数 `kind` の一致を検査しないと、
+        // `LoopReport.kind` と実際に消費する `finding` の種別が静かに乖離する。
+        // `proposal.attempt`/`evidence.attempt()` と同種の fail-closed 検出を確認する。
         let loop_ = SelfRepairLoop::new(
             FixedDetector(DetectionOutcome::Finding(finding(
                 RepairKind::PerfRegression,
@@ -860,10 +851,8 @@ mod tests {
     #[test]
     fn verification_evidence_attempt_mismatch_is_rejected_fail_closed() {
         // attempt 1 で検証が合格するが、VerifiedEvidence が保持する
-        // attempt（99）がループの attempt（1）と食い違う。レビュー指摘
-        // Medium #1 の `evidence.attempt()` 側（advisor 追加指摘）: この
-        // 不一致も fail-closed で検出し、AdoptionJudge へは到達しないことを
-        // 確認する回帰テスト。
+        // attempt（99）がループの attempt（1）と食い違う。この不一致も
+        // fail-closed で検出し、AdoptionJudge へは到達しないことを確認する。
         let judge = FixedAdoptionJudge::always(AdoptionVerdict::Adopt);
         let loop_ = SelfRepairLoop::new(
             FixedDetector(DetectionOutcome::Finding(finding(RepairKind::BugFix))),
@@ -929,7 +918,7 @@ mod tests {
         let failure = loop_
             .run(RepairKind::BugFix)
             .expect_err("judgement failure should propagate as Err");
-        // v1 PR #170 での Bugbot 指摘の回帰防止: judge が失敗するのは
+        // judge が失敗するのは
         // attempt=2（1 は検証不合格で AdoptionJudge に到達すらしない）。
         // `VerifiedEvidence::attempt()` 経由でなければ 2 を報告できないため、
         // 固定値へ戻す変更をここで検出する。

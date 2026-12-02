@@ -1,54 +1,23 @@
-//! TASK-3.3c（イシュー #142）: 機能追加種別の自己修復ループを
-//! `self-repair run` CLI 経由で 1 回実行し、実測結果を記録する。
+//! 機能追加種別の自己修復ループを `self-repair run` CLI 経由で 1 回実行し、実測結果を記録する。
 //!
-//! REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに
-//! 対する自己修復ループの人間介在なし完走を新実装リポで再実証する」を、PoC-2
-//! 検証題材 (c)（`leaky_relu` 新規実装）で 1 ループ実測する。題材選定・完走
-//! 判定基準は TASK-3.3a（#140・PR #322）で人間承認済み
-//! （`docs/self-repair-revalidation-plan.md` §4.2）。
+//! REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに対する
+//! 自己修復ループの人間介在なし完走を新実装リポで再実証する」を、PoC-2 検証題材 (c)
+//! （`leaky_relu` 新規実装。題材・完走判定基準は `docs/self-repair-revalidation-plan.md`
+//! §4.2・§5 で人間承認済み）で 1 ループ実測する。`env!("CARGO_BIN_EXE_self-repair")` の
+//! 実バイナリを **1 回だけ起動**し、続けて別プロセスで `self-repair verify-log` を起動して
+//! 基準 1・4・5 を CLI 経由・候補 diff 直接実測で満たす。sandbox 準備（fixture コピー・
+//! path 依存絶対化・`GIT_*` 除去 git init）と候補内容は固定。
 //!
-//! # CLI 経由への移行（#139 (c) 差し戻し対応）
-//! 旧版（PR #338）は **lib API 直接呼び出しの実証ハーネス**として
-//! [`self_repair::SelfRepairLoop`] を直接構築していたが、#139 reopen コメント
-//! の判断 (c) 差し戻しにより、完走判定基準 1・4・5
-//! （`docs/self-repair-revalidation-plan.md` §5）を CLI 経由・
-//! `self-repair verify-log` 外部コマンド経由・候補 diff 直接実測で満たすこと
-//! が求められた（実装計画 #142 §3.2）。本ファイルは
-//! `env!("CARGO_BIN_EXE_self-repair")` で実バイナリを **1 回だけ起動**し、
-//! 続けて `self-repair verify-log` を別プロセスとして起動する。sandbox 準備
-//! （fixture コピー・path 依存絶対化・`GIT_*` 除去 git init）・候補生成内容
-//! （`candidate1_wrong_content`／`candidate2_correct_content`。#140 承認済み
-//! 題材）は旧版から変更していない。
-//!
-//! # #142 差し戻し分再調査で判明した誤検出とその修正
-//! CLI 経由へ移行した直後の実測では基準 1（1 回起動・exit 0 到達）が
-//! 未充足だった。原因は `crates/self-repair/src/diff_signals.rs::
-//! api_signature_touched` の実装が、追加・削除いずれの `pub fn` 行も一律
-//! 「API 破壊」とみなす簡略化しすぎたヒューリスティックだったことにある。
-//! これは `guardrail::checks::api_stability::api_broken`（`crates/guardrail/
-//! src/checks/api_stability.rs`）が実装する検出器の既存仕様（新規追加のみの
-//! 変更は破壊とみなさない。同モジュールの `adding_new_pub_fn_is_not_broken`
-//! テストが証明）から乖離した、`self-repair` 側の再実装バグだった
-//! （`guardrail::checks` は非公開のため直接呼べず、`diff_signals.rs` が
-//! 独立して意味論を複製する設計だが、複製時に追加／削除の区別が欠落して
-//! いた）。`diff_signals.rs::api_signature_touched` を baseline のシグネチャ
-//! 消失検査（guardrail 側と同一意味論）へ修正した結果、PoC-2 題材 (c)
-//! （`leaky_relu` の新規追加のみで既存 `pub fn relu`/`pub fn sigmoid` の
-//! シグネチャは変更しない）は基準 1 を充足するようになった（本ファイルの
-//! [`feature_addition_loop_reaches_adopted_with_measured_evidence`] 参照）。
-//! ガードレールの判定ロジック・閾値・「破壊的変更はエスカレーション」という
-//! 原則自体は変更していない（`.claude/rules/security.md`）。
+//! # `pub fn` の追加は API 破壊ではない
+//! `diff_signals.rs::api_signature_touched` は `guardrail::checks::api_stability::api_broken`
+//! と同一意味論（新規追加のみの変更は破壊とみなさない。`guardrail::checks` は非公開のため
+//! 独立して複製している）。題材 (c) は `leaky_relu` の新規追加のみで既存 `pub fn` を変えないため
+//! 基準 1 を充足する（[`feature_addition_loop_reaches_adopted_with_measured_evidence`] 参照）。
 //!
 //! # シグナルは実測のみ（捏造しない）
-//! `lines_changed`／`exclusion_rule_ids`／`gaming_suspect`／ベンチは、CLI
-//! バイナリ内部の [`self_repair::RepairCompositeGate`]（TASK-3.2a・#137）が
-//! 試行ごとに sandbox 内の使い捨て git リポジトリを対象に実測する
-//! （`git diff --numstat`・`git diff --unified=0`・`guardrail::policy_exclusion`・
-//! `DirectBenchRunner` による候補 diff 直接ベンチ実測）。旧版
-//! （`FeatureAdditionCompositeGate`。合成ワークロード・構築時固定シグナル）
-//! とは異なり、ベンチは baseline／候補それぞれの実装差分を直接計測する
-//! （完走判定基準 5）。未計測値を fail-open な既定値で埋めない
-//! （`.claude/rules/security.md` A08）。
+//! `lines_changed`／`exclusion_rule_ids`／`gaming_suspect`／ベンチは [`self_repair::RepairCompositeGate`]
+//! が試行ごとに sandbox 内の使い捨て git リポジトリで実測する。未計測値を fail-open な既定値で
+//! 埋めない（`.claude/rules/security.md` A08）。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -214,7 +183,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 /// sandbox の `Cargo.toml` が持つ `tensor-core`/`autodiff` への相対 path 依存
 /// （`../../../../../tensor-core` 等）を、コピー先では深度が保たれないため
-/// 絶対パスへ書き換える（実装計画 §5 ステップ 1・advisor 指摘）。
+/// 絶対パスへ書き換える。
 fn rewrite_path_deps_to_absolute(sandbox: &Path) {
     let cargo_toml = sandbox.join("Cargo.toml");
     let content = std::fs::read_to_string(&cargo_toml).expect("sandbox Cargo.toml 読み取りに失敗");
@@ -246,14 +215,10 @@ fn rewrite_path_deps_to_absolute(sandbox: &Path) {
 /// `cargo test` → 本テストバイナリ → `Command::new("git")` まで継承され
 /// うる。継承された `GIT_DIR` は `current_dir` より優先されるため、
 /// これを除去しないと sandbox 内のつもりの `git init`／`git commit` が
-/// 実リポジトリの `.git` を対象にしてしまう（2026-08-07 実測: 本関数
-/// 対応前に sandbox の `git commit` が実リポジトリの現在ブランチ HEAD へ
-/// 実際にコミットしてしまう事故が発生した。#149 PR 対応時に発見・修正。
-/// 該当コミットは `git reset --hard` で復旧済み）。sandbox を実リポジトリ
-/// から完全に独立させるため、継承されうる `GIT_*` 環境変数をすべて明示的
-/// に除去してから起動する。`self-repair run` バイナリ本体（`main.rs::
-/// resolve_baseline_commit`）にも同じ隔離を実装済み（advisor 指摘: 本番経路
-/// にも同じリスクがあるため）。
+/// 実リポジトリの `.git` を対象にしてしまい、sandbox の `git commit` が実リポジトリの
+/// HEAD へコミットされうる。sandbox を実リポジトリから独立させるため、継承されうる
+/// `GIT_*` 環境変数をすべて明示的に除去してから起動する。`self-repair run` バイナリ本体
+/// （`main.rs::resolve_baseline_commit`）にも同じ隔離がある。
 fn sandboxed_git_command(sandbox: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.args(args).current_dir(sandbox);
@@ -351,8 +316,7 @@ fn diff_touches_boundary(unified_diff: &str, boundary_line: usize) -> bool {
 }
 
 /// `mod_tests_start_line`／`diff_touches_boundary` の境界判定を、実際の
-/// git 実行なしで検証する（純関数の単体テスト。advisor 指摘: 挙動を green
-/// 化する前後で「調整しただけ」か「正しい境界判定」かを区別できるようにする）。
+/// git 実行なしで検証する（純関数の単体テスト）。
 #[cfg(test)]
 mod boundary_detection_tests {
     use super::{diff_touches_boundary, mod_tests_start_line};
@@ -420,14 +384,9 @@ fn self_repair_bin() -> Command {
 
 /// 完走判定基準 1（`docs/self-repair-revalidation-plan.md` §5「1 回起動・
 /// exit 0」）を含む全基準の充足を CLI 1 回起動で実測する（モジュール冒頭
-/// 「#142 差し戻し分再調査で判明した誤検出とその修正」参照。`diff_signals.rs::
-/// api_signature_touched` の修正後は Adopted・exit 0 に到達する。以前の
-/// `#[ignore]` 理由（基準 1 未充足）は解消したが、`cargo build`/`cargo test
-/// --release`/`cargo clippy` を試行 1・2 の 2 系列分実行するため長時間かかる
-/// （`tests/revalidation_bug_fix.rs`・`tests/verify_direct_composite_integration.rs`
-/// の他ゲート系統合テストと同じ理由で `#[ignore]` を維持する。
-/// `.claude/rules/coding-rust.md` の実機依存テスト分離と同じ運用をコンパイル
-/// 時間の観点で適用）。
+/// 「`pub fn` の追加は API 破壊ではない」参照）。`cargo build`/`cargo test --release`/
+/// `cargo clippy` を試行 1・2 の 2 系列分実行して長時間かかるため、
+/// `tests/revalidation_bug_fix.rs` 等と同じ理由で `#[ignore]` とする。
 #[test]
 #[ignore = "cargo build/test --release/clippy を試行1・2の2系列分実行するため長時間かかる。\
             通常 CI ジョブでは実行しない。実行: cargo test -p self-repair --test \
@@ -468,7 +427,7 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
     let log_path = target_out_dir.join("loop-log.jsonl");
     // `LogWriter::open` は既存ファイルへ追記継続するため、固定ファイル名を
     // 実行のたび削除してから開き「このディレクトリはこの 1 回の実行を記述
-    // する」契約を `loop-report.json` の上書きと揃える（旧版と同じ方針）。
+    // する」契約を `loop-report.json` の上書きと揃える。
     let _ = std::fs::remove_file(&log_path);
     let output_path = target_out_dir.join("loop-report.json");
 
@@ -498,8 +457,7 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
         // 入力。`docs/guardrail-self-repair-cli.md` 3.7 節「候補実行の信頼
         // 境界」参照）を渡す実証ハーネスであり、`--candidates` の候補コードを
         // sandbox 内で `cargo build`/`cargo test`/`cargo clippy` として
-        // ホスト権限で実行することを承認する（PR #361 codex-review P0
-        // 指摘対応）。
+        // ホスト権限で実行することを承認する。
         "--allow-candidate-exec".to_string(),
     ];
     let run_output = self_repair_bin()
@@ -538,8 +496,7 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
         serde_json::from_str(&report_text).expect("loop-report.json のパースに失敗");
 
     // 基準 1（1 回起動・exit 0・Adopted 到達）を含む実測結果を固定する
-    // （モジュール冒頭「#142 差し戻し分再調査で判明した誤検出とその修正」
-    // 参照。`diff_signals.rs::api_signature_touched` 修正後の実測値）。
+    // （モジュール冒頭「`pub fn` の追加は API 破壊ではない」参照）。
     assert!(
         report_json["outcome"]
             .as_str()
@@ -611,14 +568,13 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
         "leaky_relu の新規追加のみで既存シグネチャは消失していないため api_broken=false のはず: {adopted_evidence}"
     );
 
-    // 実行コマンドライン（監査・再現性のための記録。実装計画 §5 ステップ 8）
-    // を付与し、旧版（Escalated 実測）の notes を Adopted 実測結果へ更新する。
+    // 実行コマンドライン（監査・再現性のための記録）を付与し、notes を Adopted
+    // 実測結果へ更新する。
     // `--log`／`--output`／`--policy-exclusion` はリポジトリルート配下の
     // 固定パスのため、記録用にはルート相対へ変換する（`--repo`／`--candidates`
     // は使い捨て sandbox・一時ファイルの絶対パスであり本質的に非決定的な
-    // ため変換しない。この 2 点が実行のたび変わることは旧版から明示済みの
-    // 既知の制約であり、`docs/` 直書きを既定にしない理由でもある。
-    // モジュール冒頭ドキュメント「実行のたび sandbox の一時パスを含む」参照）。
+    // ため変換しない。この 2 点が実行のたび変わることが、`docs/` 直書きを
+    // 既定にしない理由でもある）。
     let root = repo_root();
     let relativize = |absolute: &Path| -> String {
         absolute
@@ -656,7 +612,7 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
     // を明示指定した場合のみ行う（既定を `docs/` 直書きにすると、
     // `cargo test --workspace` を実行するたび〈CI・並行実装中の他イシューの
     // テスト実行を含む〉に sandbox の一時パスを含む `invocation` が変わり、
-    // 意図しない tracked diff が毎回発生してしまうため。旧版と同じ方針）。
+    // 意図しない tracked diff が毎回発生してしまうため）。
     // `self-repair run` を再実行せず、実際に 1 回だけ起動した本実行の証跡を
     // そのまま複製する（「1 回起動」の完走判定基準 1 を docs 反映のためだけに
     // 破らないようにするため）。

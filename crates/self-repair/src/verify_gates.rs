@@ -1,40 +1,25 @@
-//! 検証フェーズ 3 ゲート（build/test/clippy）の実実行（TASK-3.1c・
-//! イシュー #134・REQ-3）。
+//! 検証フェーズ 3 ゲート（build/test/clippy）の実実行（REQ-3）。
 //!
-//! [`crate::stages::VerificationGate`] の実装 [`CargoVerificationGate`] を
-//! 提供する。移植元は v1 `Fandhe-AI/rust-ai-library-v1`
-//! `tools/self-repair/src/cargo_gate.rs`（`docs/spec/v1-assets-inventory.md`
-//! L17「改修して再利用」判定）。
+//! [`crate::stages::VerificationGate`] の実装 [`CargoVerificationGate`] を提供する。
 //!
 //! # スコープ境界
-//! - 検証フェーズ 4 ゲートのうちベンチゲート（[`crate::verify_bench::SelfRepairBenchGate`]）
-//!   は本ゲートに含まない。ベンチゲートの `VerificationGate` への結線
-//!   （4 ゲート合成）は #136 系（TASK-3.2）のスコープ。ベンチ未計測のため
-//!   `verify` が発行する [`VerifiedEvidence`] の `bench` は常に
+//! - ベンチゲート（[`crate::verify_bench::SelfRepairBenchGate`]）は含まない。ベンチ
+//!   未計測のため `verify` が発行する [`VerifiedEvidence`] の `bench` は常に
 //!   `guardrail::BenchSignal::NotRun`（`guardrail::DecisionInput::new` は
-//!   「ゲート全通過 + `NotRun`」を矛盾とはしない。`outcome.rs` 参照）。
-//! - guardrail 3 分岐判定との統合自体は #135（TASK-3.1d）で
-//!   [`crate::judge::GuardrailAdoptionJudge`] として既に main へ統合済みであり、
-//!   [`crate::outcome::VerifiedEvidence`] も guardrail 6 シグナルを保持する
-//!   S2 形（`gates`/`bench`/`lines_changed`/`api_broken`/`gaming_suspect`/
-//!   `exclusion_rule_ids`）に揃っている。ただし本ゲートが実測するのは
-//!   build/test/clippy の合否（`gates`）のみであり、diff 由来の
-//!   `lines_changed`/`api_broken`/`gaming_suspect`/`exclusion_rule_ids` は
-//!   計測しない。未計測値を「0 行・破壊なし・ゲーミング疑いなし」といった
-//!   fail-open な既定値で埋めると `.claude/rules/security.md` A08
-//!   （判定の迂回経路を作らない）に反するため、[`CargoVerificationGate::new`]
-//!   の必須引数として呼び出し元に明示させる（`guardrail::DecisionInput::new`
-//!   の `exclusion_rule_ids` と同じ設計判断）。これら 4 シグナルの実測経路
-//!   （diff 解析・ポリシー除外リスト評価の配線）自体は #133・TASK-3.3
-//!   （再実証）のスコープ。
+//!   「ゲート全通過 + `NotRun`」を矛盾とはしない。`outcome.rs` 参照）。4 ゲート合成は
+//!   `verify_composite`・`verify_direct_composite` が担う。
+//! - 本ゲートが実測するのは build/test/clippy の合否（`gates`）のみで、diff 由来の
+//!   `lines_changed`/`api_broken`/`gaming_suspect`/`exclusion_rule_ids` は計測しない。
+//!   未計測値を fail-open な既定値（0 行・破壊なし等）で埋めると
+//!   `.claude/rules/security.md` A08 に反するため、[`CargoVerificationGate::new`] の
+//!   必須引数として呼び出し元に明示させる。実測は `diff_signals` が担う。
 //!
 //! # fail-closed 契約
-//! 3 ゲートは build → test --release → clippy の順で逐次実行し、いずれかが
-//! 失敗した時点で後続ゲートを実行せず [`crate::stages::VerificationOutcome::Failed`]
-//! を返す。spawn 自体の失敗（[`crate::exec::CommandRunner::run`] が `Err`
-//! を返す場合）は `Failed`/`Passed` のどちらにも丸めず
-//! [`crate::error::SelfRepairError::Verification`] として伝播する
-//! （`.claude/rules/security.md` A08: 判定不能と否定的結果を混同しない）。
+//! build → test --release → clippy の順で逐次実行し、いずれかが失敗した時点で後続を
+//! 実行せず [`crate::stages::VerificationOutcome::Failed`] を返す。spawn 自体の失敗
+//! （[`crate::exec::CommandRunner::run`] が `Err`）は `Failed`/`Passed` のどちらにも
+//! 丸めず [`crate::error::SelfRepairError::Verification`] として伝播する
+//! （A08: 判定不能と否定的結果を混同しない）。
 
 use std::path::PathBuf;
 
