@@ -1,50 +1,20 @@
-//! BLIS/GotoBLAS2 5-loop model（jc→pc→ic→jr→ir）による GEMM（TASK-1.6f・#184）。
+//! BLIS/GotoBLAS2 5-loop model（jc→pc→ic→jr→ir）による GEMM。
 //!
-//! [`crate::gemm`] の `gemm_naive`／`gemm_blocked`／`gemm_parallel`（TASK-1.6a）
-//! は自動ベクトル化頼みのスカラーループで、PoC-v2-1 実測では対 PyTorch CPU 比
-//! 5.3%（M=N=K=2048/4096 最小値）に留まり REQ-8 の CPU 最適化後下限（20%）に
-//! 届かない。本モジュールは `std::arch` intrinsics（NEON／AVX2+FMA／AVX-512F）
-//! による マイクロカーネル・A/B packing（`pack`）・キャッシュ階層ブロッキング
-//! （MC/KC/NC）を実装し、性能向上を狙う。
+//! [`crate::gemm`] の `gemm_naive`／`gemm_blocked`／`gemm_parallel`（自動ベクトル化頼みのスカラーループ）は
+//! 対 PyTorch CPU 比 5.3%（M=N=K=2048/4096 最小値）で REQ-8 の下限（20%）に届かない。本モジュールは
+//! `std::arch` intrinsics（NEON／AVX2+FMA／AVX-512F）のマイクロカーネル・A/B packing（`pack`）・
+//! キャッシュ階層ブロッキング（MC/KC/NC）を実装する。
 //!
-//! ## 実行時 ISA ディスパッチ（#185・TASK-1.6g）
-//!
-//! TASK-1.6f まではマイクロカーネルの ISA 選択がコンパイル時 cfg のみ
-//! だったため、x86_64 の既定ビルド（`RUSTFLAGS` なし）では実行 CPU が
-//! AVX2/AVX-512 を持っていてもスカラーへ落ちていた。本モジュールの
-//! 公開入口（[`gemm_blis`]／[`gemm_blis_parallel`]）は `dispatch_region`
-//! で 1 回だけ ISA トークンの検出・選択を行い、`gemm_blis_region` を
-//! モノモーフィック化されたジェネリック関数として呼ぶ（トークン型による
-//! 健全な dispatch の設計は [`microkernel`] モジュールドキュメント参照）。
-//!
-//! ## 公開 API 非破壊（既存 3 関数は変更しない）
-//!
-//! [`crate::gemm::gemm_naive`]／`gemm_blocked`／`gemm_parallel` は #24
-//! （TASK-1.6d・PoC-v2-1 比 3 段階性能確認）の参照点として変更しない
-//! （公開 API 非破壊はガードレール条件・`.claude/rules/security.md`）。
-//! [`gemm_blis`]／[`gemm_blis_parallel`] のシグネチャも #185 で変更しない
-//! （dispatch はこれら関数の内部実装としてのみ追加）。
-//!
-//! ## bit 完全一致契約（REQ-2）
-//!
-//! [`microkernel`] の各カーネルは C 要素ごとの累積を p 昇順の FMA 連鎖で
-//! 行い、レーン間縮約（split-k 等）を一切行わない設計とすることで、
-//! `gemm_naive` と bit 完全一致が成立する（`tests/gemm_blis_parity.rs`）。
-//! 累積順序を変える最適化（split-k・ゼロ初期化してからの後加算方式）は
-//! 本契約を壊すため、将来追加する場合は数値一致テストの契約変更として
-//! ユーザー承認事項である。実行時 ISA ディスパッチ導入後もどの ISA が
-//! 選ばれても結果は bit 完全一致するため、既存 parity テストはそのまま
-//! 実行時 dispatch 経路の検証を兼ねる。
-//!
-//! ## 境界検査（REQ-8）
-//!
-//! 公開入口は `crate::gemm::validate_dims`（`checked_mul` によるオーバー
-//! フロー検査・スライス長検査）を再利用する。packing・端タイルの C
-//! 書き戻しは安全な slice 操作で行い、intrinsics のロード／ストアは
-//! マイクロカーネル関数入口の `assert!` で長さを検査した直後の最小
-//! `unsafe` ブロックに限定する（`microkernel::neon`／`microkernel::avx2`／
-//! `microkernel::avx512` 参照）。dispatch 導入を理由とした境界検査の
-//! 省略は行わない。
+//! - ISA ディスパッチ: 公開入口（[`gemm_blis`]／[`gemm_blis_parallel`]）は `dispatch_region` で 1 回だけ
+//!   実行時に ISA トークンを検出・選択し、`gemm_blis_region` をモノモーフィック化して呼ぶ
+//!   （トークン型による健全な dispatch は [`microkernel`] 参照）。
+//! - 公開 API 非破壊: [`crate::gemm::gemm_naive`]／`gemm_blocked`／`gemm_parallel` と、[`gemm_blis`]／
+//!   [`gemm_blis_parallel`] のシグネチャは変更しない（`.claude/rules/security.md`）。
+//! - bit 完全一致（REQ-2）: [`microkernel`] の各カーネルは C 要素ごとに p 昇順の FMA 連鎖で累積し、
+//!   レーン間縮約（split-k 等）を行わないため `gemm_naive` と bit 完全一致する（`tests/gemm_blis_parity.rs`）。
+//!   累積順序を変える最適化は契約を壊すためユーザー承認事項。どの ISA が選ばれても結果は同一。
+//! - 境界検査（REQ-8）: 公開入口は `crate::gemm::validate_dims` を再利用し、packing・端タイルの C 書き戻しは
+//!   安全な slice 操作。intrinsics のロード／ストアはカーネル入口の `assert!` 直後の最小 `unsafe` に限る。
 
 // `cache_params`／`partition` は #753 の本番未結線スコープ（下記
 // [`gemm_blis_parallel_2d_with_blocks`] ドキュメント参照）のため、
@@ -104,7 +74,7 @@ use microkernel::Microkernel;
 // `mod tests`（`use super::*;` で全取り込み）内のテストが ISA 分岐を問わず
 // `ScalarKernel` を直接参照するため、cfg 条件に `test` を加える
 // （aarch64 の非テストビルドではスカラーカーネル型を経路上使わないが、
-// テストバイナリのコンパイルには必要。#185 レビュー指摘）。
+// テストバイナリのコンパイルには必要）。
 #[cfg(any(not(target_arch = "aarch64"), test))]
 use microkernel::ScalarKernel;
 use pack::{
@@ -113,56 +83,31 @@ use pack::{
 };
 use rayon::prelude::*;
 
-/// 端タイル専用の C スタックバッファ最大要素数（`MR * NR` の全 ISA 中の
-/// 最大値。AVX-512 の 8×32=256 が最大。ジェネリック const 式は stable
-/// Rust では使えないため固定長で確保し、各カーネルモジュールの
-/// `const _: () = assert!(MR * NR <= 256);` でこの上限を守ることを
-/// コンパイル時に検査する）。
+/// 端タイル専用の C スタックバッファ最大要素数（`MR * NR` の全 ISA 中の最大値。AVX-512 の 8×32=256 が最大）。
+/// ジェネリック const 式は stable Rust では使えないため固定長で確保し、各カーネルモジュールの
+/// `const _: () = assert!(MR * NR <= 256);` がこの上限をコンパイル時に検査する。
 ///
-/// #557 により、完全タイル（`mr_eff == MR && nr_eff == NR`）は C の実
-/// バッファへ [`Microkernel::run_with_ldc`] の `ldc` 契約経由で直接ロード/ストア
-/// するため、本バッファは境界検査（REQ-8）が必要な**端タイル専用**に
-/// 用途が絞られた（参照実装 matrixmultiply の「完全タイルは直接、端
-/// タイルのみマスク付きバッファ」という設計に倣う。以前は全タイルが
-/// 本バッファ経由でタイルあたり 2×MR×NR 要素のコピー往復を余分に
-/// 払っていた）。
+/// 完全タイル（`mr_eff == MR && nr_eff == NR`）は C の実バッファへ [`Microkernel::run_with_ldc`] の `ldc` 契約
+/// 経由で直接ロード/ストアするため、本バッファは境界検査（REQ-8）が必要な**端タイル専用**
+/// （参照実装 matrixmultiply の「完全タイルは直接、端タイルのみマスク付きバッファ」という設計に倣う）。
 const MAX_TILE: usize = 256;
 
 /// キャッシュブロッキングの行方向ブロックサイズ（A のパネル高さ）。
 ///
-/// [`crate::gemm`] の既存定数（PoC-v2-1 実測環境で選定）を起点値として
-/// 踏襲する。マイクロカーネルの MR/NR は ISA ごとに異なる（[`microkernel`]
-/// 参照）ため、本モジュール独自の定数として持つ（`gemm` モジュールの
-/// MC/KC/NC とは独立にチューニング可能にする）。
+/// [`crate::gemm`] の既存定数（PoC-v2-1 実測環境で選定）を起点値として踏襲する。MR/NR が ISA ごとに
+/// 異なる（[`microkernel`] 参照）ため、`gemm` の MC/KC/NC とは独立に調整できる。
 ///
-/// **対象実機・再選定状況（#564・#749・#753 へ引き継ぎ）**: 本 3 定数の
-/// チューニング対象実機は **Apple M4 Max**（firestorm 系。
-/// `docs/perf/gemm-optimization-baseline.md` §3・イシュー #481 で確定）。
-/// BLIS/OpenBLAS の aarch64 向け参照実装値（firestorm: MC=480/KC=4096/
-/// NC=9600 等）近傍を含む実機スイープは 2026-08-19 に M4 Max で実施済みで、
-/// 詳細実測値・採否根拠は `docs/perf/cpu-gemm-blocking-sweep.md` §7 に
-/// 記録する（#749）。MC・KC は単独拡大が全サイズで劣化したため PoC-v2-1
-/// 値のまま維持する。
-///
-/// **NC の n 依存拡大（NC=9600・n>=4096 で約 9.9% 改善）は本 PR 時点で
-/// 未有効化（PR #766・codex-review 再指摘）**: 実測を行った M4 Max
-/// 個体の正確な `hw.model` 識別子が実測セッション終了時点で記録されて
-/// おらず本 PR 時点では復元不能（`docs/perf/cpu-gemm-blocking-sweep.md`
-/// の「実測値の捏造・placeholder 値での完了扱いは行わない」方針に従い、
-/// `Mac16,` prefix 等の広い一致条件へ後退させて有効化することもしない）。
-/// 実機固有値を検証していないターゲット・機種への適用は
-/// `.claude/rules/coding-rust.md` の方針に反するため、識別子が判明する
-/// までは常時 `default_blocks()`（固定 NC=512）を返す（#753〈sysctl
-/// ベース MC/KC/NC 動的算出〉で機種識別を含めて再検討する）。
+/// - 対象実機: Apple M4 Max（`docs/perf/gemm-optimization-baseline.md` §3）。近傍スイープの実測値・採否根拠は
+///   `docs/perf/cpu-gemm-blocking-sweep.md` §7。MC・KC は単独拡大が全サイズで劣化したため PoC-v2-1 値のまま維持する。
+/// - NC の n 依存拡大（NC=9600・n>=4096 で約 9.9% 改善）は未有効化: 実測した個体の `hw.model` 識別子が復元不能で、
+///   機種固有値を検証せずに適用できない（`.claude/rules/coding-rust.md`）。常時 `default_blocks()`
+///   （固定 NC=512）を返す。
 const MC: usize = 128;
 /// 縮約次元（K）のブロックサイズ。B パネル（KC×NC×4B）が L1/L2 に収まる値。
 ///
-/// **KC=128〜512 の細粒度再スイープ（イシュー #1315）**: #749 は KC=4096 への大幅拡大
-/// （単独）のみを M4 Max 単独で検証していたが、#1315 は現行値近傍のグリッド
-/// （KC ∈ {128, 192, 256, 384, 512}）を Apple M4 Max・DGX Spark GB10（Grace CPU）の
-/// 両実機で 5 回独立プロセス中央値スイープした。いずれの実機・KC 値でも N=1024・2048
-/// の両方で現行 KC=256 を上回る候補は確認できず（`docs/perf/cpu-gemm-candle-cpu-retune.md`
-/// §8.1 実測表）、KC=256 を維持する（REJECT・不採用確定）。
+/// KC=128〜512 の近傍グリッド（{128, 192, 256, 384, 512}）を Apple M4 Max・DGX Spark GB10（Grace CPU）の両実機で
+/// 5 回独立プロセス中央値スイープしたが、N=1024・2048 の両方で現行 KC=256 を上回る候補は無く、
+/// KC=256 を維持する（`docs/perf/cpu-gemm-candle-cpu-retune.md` §8.1）。
 const KC: usize = 256;
 /// 列方向ブロックサイズ（B のパネル幅）。本 PR 時点の唯一の適用値
 /// （上記 NC 拡大の未有効化理由を参照）。
@@ -184,55 +129,22 @@ const fn default_blocks() -> BlockSizes {
     }
 }
 
-/// `gemm_blis_parallel`／`gemm_blis_bias_act_parallel` の rayon 行パネル
-/// 並列化を直列（[`dispatch_region`] 直呼び）へフォールバックさせる
-/// 実効ワークロード積の下限（イシュー #811・#1027）。
+/// `gemm_blis_parallel`／`gemm_blis_bias_act_parallel` の rayon 行パネル並列化を直列（[`dispatch_region`] 直呼び）へ
+/// フォールバックさせる実効ワークロード積の下限。
 ///
-/// **本番未結線（`#[cfg(test)]` 限定・codex-review P1 指摘への対応）**:
-/// [`should_serialize`] は本番公開入口（[`gemm_blis_parallel`]／
-/// [`gemm_blis_bias_act_parallel`]）からは参照しない。理由は境界実測が
-/// ローカル QEMU x86_64 に限られ、REQ-8 の正式対象実機 Apple M4 Max
-/// での再スイープが未実施のため（PR #830 codex-review P1 指摘で
-/// 一度 `#[cfg(test)]` 限定化した後、#1027 で本番結線を試みたが同種の
-/// 指摘を再度受けたことを踏まえ、`dispatch_shared_b`〈#750〉・
-/// `gemm_blis_parallel_with_blocks`〈#564〉と同じ「実機ゲート未通過の
-/// うちは攻めた値を本番結線しない」方針〈PR #758 前例〉に統一する）。
-/// `m*n*k` 単純積が細長形状〈例 m=512,n=1,k=512〉を誤って直列側へ倒す
-/// 〈Cursor Bugbot 指摘〉問題自体は下記 `NR_CLAMP` 導入で解消済みだが、
-/// M4 Max 実機での境界再スイープが残る限りは本番結線しない。閾値
-/// 589,824 自体は保守的な値として変更しない
-/// （`docs/perf/cpu-gemm-small-shape-serial-fallback.md` 追補参照）。
-/// `m == 1`（gemv）専用経路 [`gemm_row_vector`] は本判断と独立
-/// （マイクロカーネルが複数行分の packing を前提とする構造に対し
-/// `m == 1` が常に無駄になるというアーキテクチャ非依存の性質のため）。
-///
-/// **`gemm` crate（OSS 比較対象）との設計差**: `gemm` crate は
-/// (jc,pc) ブロック単位の `total_work = m * n_chunk * k_chunk` を
-/// 閾値と比較し、5-loop の途中でも直列へ切り替えうる（ローカル cargo
-/// cache の `gemm-common-0.19.0/src/gemm.rs:109,515-522` で実体確認済み。
-/// `docs/oss-comparison-harness-decision.md`）。自作実装は並列化が
-/// **呼び出しレベル**（rayon `par_chunks_mut` による行パネル分割）に
-/// 1 箇所しかないため、ブロック単位判定をそのまま移植せず、呼び出し
-/// 直後の 1 回判定という等価な意味論で最も単純な形を採る。
-///
-/// **値の根拠**: `gemm` crate の既定閾値と同値の `48 * 48 * 256 =
-/// 589_824` を採用する。自作実装での実測（ローカル QEMU x86_64 12 コア
-/// AVX2+FMA。`docs/perf/cpu-gemm-small-shape-serial-fallback.md`）でも
-/// 正方形状 64³=262,144 では並列が直列より最大 12 倍遅く、128³=
-/// 2,097,152 では並列が直列より約 1.8〜1.9 倍速いという明確な交差が
-/// この閾値の間（262,144 と 2,097,152 の間）に収まっており、
-/// 保守的な採用として妥当と判断した（同 doc §結論）。
-///
-/// **bit 完全一致契約への影響なし**: 直列フォールバックは
-/// [`dispatch_region`] を呼ぶ経路自体を変えるだけで、C 要素ごとの
-/// p 昇順 FMA 連鎖（モジュール doc「bit 完全一致契約」）には触れない
-/// ため `gemm_naive`／並列実行時と bit 完全一致のまま不変
-/// （`tests/gemm_blis_parity.rs` の境界形状ケースで検証）。
-///
-/// **性能ヒューリスティクスであり非該当事項**: 本閾値はガードレール
-/// 閾値・テスト許容誤差のいずれでもない（数値結果は不変のまま）ため、
-/// `.claude/rules/delegation-impl.md` の「実装 Agent にガードレール
-/// 閾値・テスト許容誤差を緩和させない」禁止事項には該当しない。
+/// - 本番未結線（`#[cfg(test)]` 限定）: [`should_serialize`] は本番公開入口から参照しない。境界実測がローカル
+///   QEMU x86_64 に限られ、REQ-8 の正式対象実機 Apple M4 Max での再スイープが未実施のため（`dispatch_shared_b`・
+///   `gemm_blis_parallel_with_blocks` と同じ「実機ゲート未通過なら本番結線しない」方針）。閾値 589,824 は保守的な値
+///   （`docs/perf/cpu-gemm-small-shape-serial-fallback.md`）。`m == 1`（gemv）専用の [`gemm_row_vector`] は本判断と独立
+///   （複数行前提の packing が `m == 1` で常に無駄になるため）。
+/// - 設計: `gemm` crate は (jc,pc) ブロック単位の `total_work` と閾値を比較し 5-loop の途中でも直列へ切り替えうる
+///   （`docs/oss-comparison-harness-decision.md`）。本実装は並列化が呼び出しレベル（rayon `par_chunks_mut` の
+///   行パネル分割）の 1 箇所だけなので、呼び出し直後の 1 回判定という最も単純な形を採る。
+/// - 値の根拠: `gemm` crate の既定閾値と同値の `48 * 48 * 256 = 589_824`。QEMU x86_64 12 コア AVX2+FMA の実測で
+///   64³=262,144 は並列が直列より最大 12 倍遅く、128³=2,097,152 は約 1.8〜1.9 倍速く、交差が閾値の間に収まる。
+/// - bit 完全一致への影響なし: 直列フォールバックは [`dispatch_region`] を呼ぶ経路を変えるだけで、C 要素ごとの
+///   p 昇順 FMA 連鎖には触れない（`tests/gemm_blis_parity.rs` の境界形状ケースで検証）。性能ヒューリスティクスであり、
+///   ガードレール閾値・許容誤差ではない。
 #[cfg(test)]
 pub(crate) const GEMM_THREADING_THRESHOLD: usize = 48 * 48 * 256;
 
@@ -248,68 +160,35 @@ pub(crate) const GEMM_THREADING_THRESHOLD: usize = 48 * 48 * 256;
 /// 実効仕事量」の proxy であり FLOP 数そのものではない）。
 const NR_CLAMP: usize = 8;
 
-/// `gemm_blis_parallel`／`gemm_blis_bias_act_parallel` が rayon 行パネル
-/// 並列化を直列（[`dispatch_region`] 直呼び）へフォールバックさせるか
-/// 判定する（イシュー #811・#1027）。`true` なら直列、`false` なら並列。
+/// `gemm_blis_parallel`／`gemm_blis_bias_act_parallel` が rayon 行パネル並列化を直列（[`dispatch_region`] 直呼び）へ
+/// フォールバックさせるか判定する。`true` なら直列、`false` なら並列。
 ///
-/// **Cursor Bugbot 指摘（PR #830）の解消**: 並列化は呼び出しレベルの
-/// 行パネル分割（rayon `par_chunks_mut`。並列度は実質 `m` に依存）の
-/// ため、単純な `m*n*k` 積は `m` が大きく `n`／`k` が小さい細長形状
-/// （例 m=512,n=1,k=512。`m*n*k=262,144<GEMM_THREADING_THRESHOLD` だが
-/// 行パネル分割は十分機能し並列が有利。`docs/perf/
-/// cpu-gemm-small-shape-serial-fallback.md` 実測 1 の当該行:
-/// parallel/serial 2.233x）を誤って直列側へ倒す。`n` を [`NR_CLAMP`]
-/// で下限クランプしてから積を取ることで、この非対称性を吸収する
-/// （m=512,n=1,k=512 は `512 * 8 * 512 = 2,097,152 >=
-/// GEMM_THREADING_THRESHOLD` となり並列判定に是正される）。
-///
-/// **既存実測との整合**: `docs/perf/cpu-gemm-small-shape-serial-fallback.md`
-/// 実測 1〜3 の全形状（正方 16/32/64/128/256・gevv m=n=256〜2048,k=1/2）は
-/// `n >= NR_CLAMP` のため本クランプの影響を受けず、従来の `m*n*k` 単純積
-/// と同じ判定結果になる（机上突合は `#1027` 実装計画・下記単体テスト
-/// `should_serialize_matches_measured_table` で固定する）。
-///
-/// **オーバーフロー時の安全側フォールバック**: `saturating_mul` を使う
-/// ため、三重積オーバーフロー時は `usize::MAX` へ飽和し常に `false`
-/// （並列側）を返す。
-///
-/// `#[cfg(test)]` 限定（本番未結線。上記 [`GEMM_THREADING_THRESHOLD`]
-/// ドキュメント「本番未結線」参照）。実測表との突合テスト
-/// （`should_serialize_matches_measured_table` 等）からのみ呼ばれる。
+/// - 細長形状: 並列化は行パネル分割で実質 `m` に依存するため、単純な `m*n*k` 積は `m` が大きく `n`／`k` が小さい形状
+///   （例 m=512,n=1,k=512 は parallel/serial 2.233x。`docs/perf/cpu-gemm-small-shape-serial-fallback.md` 実測 1）を
+///   誤って直列へ倒す。`n` を [`NR_CLAMP`] で下限クランプしてから積を取り並列判定へ是正する
+///   （`512 * 8 * 512 = 2,097,152 >= GEMM_THREADING_THRESHOLD`）。
+/// - 実測 1〜3 の全形状（正方 16〜256・gevv m=n=256〜2048,k=1/2）は `n >= NR_CLAMP` のためクランプの影響を受けず、
+///   `m*n*k` 単純積と同じ判定になる（`should_serialize_matches_measured_table` で固定）。
+/// - オーバーフロー: `saturating_mul` により三重積は `usize::MAX` へ飽和し、常に `false`（並列側）。
+/// - `#[cfg(test)]` 限定（本番未結線。[`GEMM_THREADING_THRESHOLD`] 参照）。
 #[cfg(test)]
 pub(crate) fn should_serialize(m: usize, n: usize, k: usize) -> bool {
     m.saturating_mul(n.max(NR_CLAMP)).saturating_mul(k) < GEMM_THREADING_THRESHOLD
 }
 
-/// gemv 相当（`m == 1`。単一行 × B 全体）の内積計算を BLIS packing・
-/// マイクロカーネルタイル経由ではなく直接計算する専用経路（イシュー
-/// #811・§3.2）。
+/// gemv 相当（`m == 1`。単一行 × B 全体）の内積を BLIS packing・マイクロカーネルタイル経由ではなく直接計算する専用経路。
 ///
-/// **採用根拠**: 実測（`docs/perf/cpu-gemm-small-shape-serial-fallback.md`
-/// §gemv_m1）で `m == 1` 形状は [`gemm_blis`]（直列 BLIS 経路）が
-/// `gemm_naive` 比最大 8.3 倍遅い（MR 単位の A パネル packing が
-/// 単一行を MR 行ぶんにゼロパディングする無駄が支配的。NEON では
-/// MR=8・x86_64 AVX2/AVX-512 でも同様に複数行分のタイル前提のため）。
-/// `m == 1` は rayon 行パネル分割でも並列化の恩恵がない（分割対象が
-/// 1 行のみのため `par_chunks_mut` のチャンク数は常に 1 になり、
-/// 並列化オーバーヘッドだけが乗る。実測 `parallel_vs_serial` が
-/// 常におよそ 1.0 前後で推移することからも確認できる）。
-///
-/// **bit 完全一致契約**: [`crate::gemm::gemm_naive`] の `i == 0` 反復と
-/// 完全に同じ p 昇順 `f32::mul_add` 連鎖で計算するため、`gemm_naive`
-/// および BLIS 経路（`tests/gemm_blis_parity.rs` の既存網羅検証により
-/// `gemm_naive` と bit 完全一致することが確認済み）の両方と自明に
-/// bit 完全一致する（新規カーネル・新規累積順序を導入しないため）。
+/// - 採用根拠: `m == 1` では [`gemm_blis`] が `gemm_naive` 比最大 8.3 倍遅い（MR 単位の A パネル packing が単一行を
+///   MR 行分にゼロパディングする無駄が支配的。`docs/perf/cpu-gemm-small-shape-serial-fallback.md` §gemv_m1）。
+///   rayon 行パネル分割も分割対象が 1 行のため並列化オーバーヘッドだけが乗る。
+/// - bit 完全一致: [`crate::gemm::gemm_naive`] の `i == 0` 反復と同じ p 昇順 `f32::mul_add` 連鎖で、新規カーネル・
+///   新規累積順序を導入しないため `gemm_naive`・BLIS 経路と bit 完全一致する（`tests/gemm_blis_parity.rs`）。
 ///
 /// # 契約
 ///
-/// 呼び出し元が `m == 1` を確定した上で呼ぶ。`a` は `k` 要素、
-/// `b` は `k * n` 要素、`c` は `n` 要素であることを呼び出し元
-/// （[`validate_dims`] 通過済みの公開入口）が保証する前提とし、
-/// 本関数自体は追加の長さ検査を行わない（構造的にスライス添字が
-/// 境界外に出ないことは `a.iter().enumerate()` と `b[p*n..p*n+n]` の
-/// 組み合わせで保証される。`p < k` かつ `b.len() == k*n` のため
-/// `p*n+n <= k*n == b.len()`）。
+/// 呼び出し元が `m == 1` を確定して呼ぶ。`a` は `k` 要素、`b` は `k * n` 要素、`c` は `n` 要素で、これらは
+/// 呼び出し元（[`validate_dims`] 通過済みの公開入口）が保証する。本関数は追加の長さ検査を行わない
+/// （`p < k` かつ `b.len() == k*n` のため `p*n+n <= b.len()` で添字は境界外に出ない）。
 fn gemm_row_vector(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
     for (p, &a_p) in a.iter().enumerate() {
         let b_row = &b[p * n..p * n + n];
@@ -321,27 +200,17 @@ fn gemm_row_vector(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
     }
 }
 
-/// [`gemm_row_vector`] の NT パターン版（#1213。`m == 1` かつ B が転置
-/// 格納 `bt`〈論理形状 `[n, k]` の行優先〉の場合の専用経路）。
+/// [`gemm_row_vector`] の NT パターン版（`m == 1` かつ B が転置格納 `bt`〈論理形状 `[n, k]` の行優先〉の場合の専用経路）。
 ///
-/// **bit 完全一致契約**: `gemm_row_vector` は列 `j` ごとに独立な
-/// アキュムレータへ p（K 方向）昇順の `f32::mul_add` 連鎖を適用する
-/// （どの列も他列の計算に影響しないため、ループの外側/内側を p/j
-/// どちらに取っても各列の FMA 連鎖の順序自体は不変）。本関数は
-/// ループ順を j 外側・p 内側へ入れ替えるのみで、列 `j` の連鎖内容
-/// （`c[j] = a[0]*bt[j,0] + a[1]*bt[j,1] + ... `を p 昇順 `mul_add`
-/// で評価する点）は [`gemm_row_vector`] と完全に同一である
-/// （`bt[j,p] == b[p,j]` は同じ数学的要素を指すため、読み出し元の
-/// メモリレイアウトが異なるだけで計算内容は変わらない）。よって
-/// [`gemm_row_vector`] と bit 完全一致する（`gemm_blis/mod.rs` 内の
-/// `gemm_row_vector_nt_matches_gemm_row_vector_bit_exact` で検証）。
+/// bit 完全一致: [`gemm_row_vector`] は列 `j` ごとに独立なアキュムレータへ p 昇順の `f32::mul_add` 連鎖を適用する。
+/// 本関数はループ順を j 外側・p 内側へ入れ替えるだけで、列 `j` の連鎖内容は同一（`bt[j,p] == b[p,j]`。読み出し元の
+/// レイアウトが違うだけ）。よって [`gemm_row_vector`] と bit 完全一致する
+/// （`gemm_row_vector_nt_matches_gemm_row_vector_bit_exact` で検証）。
 ///
 /// # 契約
 ///
-/// 呼び出し元が `m == 1` を確定した上で呼ぶ。`a` は `k` 要素、`bt` は
-/// `n * k` 要素、`c` は `n` 要素であることを呼び出し元（[`validate_dims`]
-/// 通過済みの公開入口）が保証する前提とし、本関数自体は追加の長さ検査を
-/// 行わない（[`gemm_row_vector`] と同じ設計判断）。
+/// 呼び出し元が `m == 1` を確定して呼ぶ。`a` は `k` 要素、`bt` は `n * k` 要素、`c` は `n` 要素で、これらは
+/// 呼び出し元（[`validate_dims`] 通過済みの公開入口）が保証し、本関数は追加の長さ検査を行わない。
 fn gemm_row_vector_nt(a: &[f32], bt: &[f32], c: &mut [f32], k: usize) {
     for (j, c_j) in c.iter_mut().enumerate() {
         let bt_row = &bt[j * k..j * k + k];
@@ -550,66 +419,21 @@ pub(crate) fn gemm_blis_parallel_with_transpose(
     // 再スイープ未実施のため。`should_serialize` は `#[cfg(test)]`
     // 限定で実装・実測突合テストのみ保持する）。
 
-    // 呼び出しあたり 1 回だけ確定し、行パネル・2D 動的分配のどちらの
-    // 経路でも共有するブロックサイズ（既定ブロックサイズは n に依存
-    // しないためループ外で確定させても意味は変わらないが、
-    // `dispatch_region`／`dispatch_two_d_dynamic` 呼び出しごとの再計算を
-    // 避ける従来方針を踏襲する）。
+    // 呼び出しあたり 1 回だけ確定し、行パネル・2D 動的分配のどちらの経路でも共有するブロックサイズ
+    // （既定ブロックサイズは n に依存しない）。
     let blocks = default_blocks();
 
-    // B パネル共有経路（`dispatch_shared_b`。案 B・イシュー #750）は
-    // 本番既定へは**採用しない**（`docs/cpu-gemm-b-packing-sharing.md`・
-    // `docs/cpu-gemm-b-packing-sharing-decision.md` 参照）。受け入れ条件 2
-    // （Apple M4 Max 実機実測での M=N=K=2048/4096 非劣化確認）を満たす
-    // 前提条件が未充足のため、実装・bit 完全一致検証・単体/統合テスト
-    // （`dispatch_shared_b`／`gemm_blis_shared_b_region`／
-    // `gemm_blis_ic_loop`・`#[cfg(test)]` の
-    // [`gemm_blis_parallel_with_blocks`] 経由）は残しつつ、本番公開入口
-    // からの呼び出しは行わない（PR #758〈#740 mma_f16 swizzle〉の
-    // 「実装は入れるが実機ゲート未通過のうちは本番結線しない」判断と
-    // 同型。実機実測とユーザー承認を経た別 PR でのみ既定切替を検討する）。
-    // 従来どおり行パネルごとに [`dispatch_region`] を独立呼び出しする
-    // （B packing はタスクごとに個別実行＝共有化前の挙動）。
-    //
-    // イシュー #1041 の pc 外側候補（`dispatch_shared_b_pc_outer`。B 共有化に
-    // 加え A packing の重複〈jc 反復ごとの再 pack〉も解消する狙い）も、GB10
-    // （#1140）・Apple M4 Max（#1141）双方の実機 5 回中央値実測で現行既定
-    // `RowPanel` を大きく下回り（M4 Max: 1024 で約 33〜35%・2048/4096 で約
-    // 22〜24% 低いスループット。GB10: 1024/2048 のみ実測で約 45〜54% 低い。
-    // GB10 4096 は候補側未計測）、#1144 で本番結線しないと確定した。詳細・
-    // 数値は `docs/perf/cpu-gemm-candle-cpu-retune.md` §8 を参照。
-    //
-    // ic 限定動的配布 `IcDynamic`（[`GemmDriverVariant::IcDynamic`]。
-    // イシュー #1366）は `SharedBPcOuter` の静的行パネル等分割による
-    // 負荷不均衡への対処候補として `#[cfg(test)]` 限定で追加済み。
-    // 結線可否は #1367 の両実機実測後に判断する（本番未結線）。
-    //
-    // `Nt`（`b` 引数が転置格納 `bt`）は行範囲に依存せず全パネルへ同じ
-    // `bt` を渡す（B packing は行パネル分割と無関係）。`Tn`（`a` 引数が
-    // 転置格納 `at`）も同様に全パネルへ同じ `at` を渡し、行オフセットは
-    // `gemm_blis_region` 内部（絶対行位置 `row_start + ic + ir`）で解決
-    // する（`at` は m 方向でなく k 方向が先頭軸のため `a[row_start*k..]`
-    // の単純スライスができない。#1213）。
-    //
-    // 本番結線（イシュー #1313）: [`TWO_D_DYNAMIC_PRODUCTION_ENABLED`]
-    // （単一 const ゲート）が `true` の間は (mc, nc) 2D job 動的分配
-    // （[`dispatch_two_d_dynamic`]）へ切り替える。`false` へ差し戻された
-    // 場合は #1313 以前と同一の静的行パネル分割（`par_chunks_mut`）へ
-    // 戻る（`RowPanel` 参照実装と bit 完全一致・`num_threads`／
-    // `panel_rows` の算出も従来どおり `else` 節内でのみ行う）。
-    // GB10 小形状 GEMM 大コア affinity ルーティング（イシュー #1576）:
-    // `m*n*k` が小さい形状のみ GEMM 専用の大コア pin 済み rayon
-    // ThreadPool 上で以下を実行する（既定 OFF・判定不能・大形状は
-    // `f()` を直接呼ぶだけで下記ロジックは一切変更されない。
-    // `crate::gb10_affinity` モジュール doc「適用範囲」節参照）。
-    // M4 Max 側の仕事量ベース並列度上限（イシュー #1575・
-    // [`crate::small_shape_thread_cap`]）とは自機判定で排他する別機構
-    // （両モジュールの doc 相互参照を参照）。GB10 affinity プールが
-    // 適用される場合、内側の `run_capped` は `rayon::current_num_threads()`
-    // を専用プールのスレッド数として観測するため、両機構は無改変で
-    // 積み重ねて動作する。
-    // 推論スコープ内 jpw1（#4161）は thread-local のため、プールへ入る前の呼び出し元
-    // スレッドで決めてクロージャへ渡す。
+    // 本番既定の分配は (mc, nc) 2D job 動的分配（[`dispatch_two_d_dynamic`]）で、単一 const ゲート
+    // [`TWO_D_DYNAMIC_PRODUCTION_ENABLED`] が `false` なら静的行パネル分割（`par_chunks_mut`。`RowPanel` と bit 完全一致）へ戻る。
+    // B パネル共有（`dispatch_shared_b`。`#[cfg(test)]` の [`gemm_blis_parallel_with_blocks`] 経由）・pc 外側
+    // （`dispatch_shared_b_pc_outer`）・ic 動的配布 `IcDynamic` は実機 A/B で `RowPanel` に劣る／未判定のため本番結線せず、
+    // bit 完全一致検証のみ残す（`docs/cpu-gemm-b-packing-sharing-decision.md`・`docs/perf/cpu-gemm-candle-cpu-retune.md` §8）。
+    // `Nt`／`Tn` の転置格納 `bt`／`at` は全パネルへ同じものを渡し、`Tn` の行オフセットは `gemm_blis_region` 内部
+    // （絶対行位置 `row_start + ic + ir`）で解決する（`at` は m 方向でなく k 方向が先頭軸のため単純スライスできない）。
+    // GB10 小形状 GEMM は大コア pin 済み rayon ThreadPool 上で実行する（既定 OFF・判定不能・大形状は `f()` を直接呼ぶ。
+    // `crate::gb10_affinity`）。M4 Max 側の並列度上限（[`crate::small_shape_thread_cap`]）とは自機判定で排他し、
+    // 内側の `run_capped` は専用プールのスレッド数を観測するため両機構は無改変で積み重なって動く。
+    // 推論スコープ内 jpw1 は thread-local のため、プールへ入る前の呼び出し元スレッドで決めてクロージャへ渡す。
     let jobs_per_worker = small_m::jobs_per_worker_for(m, n, k);
     crate::gb10_affinity::with_gb10_affinity_if_applicable(m, n, k, || {
         if TWO_D_DYNAMIC_PRODUCTION_ENABLED {
@@ -701,37 +525,22 @@ pub fn gemm_blis_parallel_tn(
     gemm_blis_parallel_with_transpose(at, b, c, m, n, k, GemmTranspose::Tn)
 }
 
-/// `gemm_blis_parallel` に GEMM epilogue（bias 加算・activation）を融合した版
-/// （TASK-12.1f・#203）。
+/// `gemm_blis_parallel` に GEMM epilogue（bias 加算・activation）を融合した版。
 ///
-/// 非融合実行（`gemm_blis_parallel` → `add`〈bias〉→ `relu` の 3 パス・
-/// 中間 `Vec<f32>` 2 個割当）に対し、C を行パネル並列で計算した直後（各
-/// パネルがまだキャッシュ熱いうち）に同じ `rayon` タスク内で epilogue を
-/// 適用することで、C の再読み出しパス・中間バッファ割当を削減する
-/// （CUTLASS 系実測で epilogue 融合が平均 1.38〜1.45 倍。動機はイシュー
-/// #203。`docs/perf/cpu-gemm-epilogue-fusion.md` に本環境での実測を記録）。
+/// 非融合実行（`gemm_blis_parallel` → `add`〈bias〉→ `relu` の 3 パス・中間 `Vec<f32>` 2 個割当）に対し、C を行パネル
+/// 並列で計算した直後に同じ `rayon` タスク内で epilogue を適用し、C の再読み出しパスと中間バッファ割当を削減する
+/// （実測: `docs/perf/cpu-gemm-epilogue-fusion.md`）。
 ///
-/// `bias` は `Some(&[f32])` の場合 `n`（`B` の列数）と同じ長さが必須で、
-/// 各行へ加算される（`docs/public-api-design.md` §4.2 のブロードキャスト
-/// 規約と同じ「`[n]` を行方向へ複製」の意味論。`fandhe_ai_tensor_core::BackendOps::
-/// gemm_bias_act` のデフォルト実装〈`add` の broadcast〉と等価）。長さ
-/// 不一致は [`GemmError::BiasLenMismatch`]（カーネル本体アクセス前に
-/// 検証。REQ-8・OWASP A03）。
-///
-/// # bit 完全一致契約
-///
-/// epilogue（bias 加算・activation）は要素ごとに独立な演算で、パネル間の
-/// 演算順序（並列実行のタスク分割）に依存しない。したがって本関数の
-/// 結果は「`gemm_blis_parallel` で C を計算した後、全体へ 1 回だけ
-/// bias 加算・activation を適用した結果」と **bit 完全一致**する
-/// （`tests/gemm_epilogue_parity.rs` で検証）。GEMM 本体の FMA 契約
-/// （`f32::mul_add`）・累積順序は `gemm_blis_parallel` から変更しない。
+/// - `bias`: `Some(&[f32])` なら `n`（`B` の列数）と同じ長さが必須で、各行へ加算される（`[n]` を行方向へ複製。
+///   `docs/public-api-design.md` §4.2 のブロードキャスト規約と同じ）。長さ不一致は [`GemmError::BiasLenMismatch`]
+///   （カーネル本体アクセス前に検証。REQ-8・OWASP A03）。
+/// - bit 完全一致（REQ-2）: epilogue は要素ごとに独立でパネル間の演算順序に依存しない。結果は「`gemm_blis_parallel` で C を
+///   計算した後、全体へ 1 回だけ bias 加算・activation を適用した結果」と bit 完全一致する
+///   （`tests/gemm_epilogue_parity.rs`）。GEMM 本体の FMA 契約・累積順序は `gemm_blis_parallel` と同じ。
 ///
 /// `#[allow(clippy::too_many_arguments)]`: `gemm_blis_parallel`（`a`／`b`／
-/// `c`／`m`／`n`／`k` の 6 引数）に epilogue パラメータ（`bias`／`act`）を
-/// 追加した結果 8 引数になる。GEMM カーネル公開入口の既存慣例
-/// （`crates/backend-cpu/src/gemm.rs` の同 attribute 使用箇所と同方針）に
-/// 従い、構造体化はせず素朴な引数列のまま許容する。
+/// `c`／`m`／`n`／`k` の 6 引数）に `bias`／`act` を加えて 8 引数になる。公開入口の慣例（`gemm.rs` の同 attribute と
+/// 同方針）に従い、構造体化はしない。
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_blis_bias_act_parallel(
     a: &[f32],
@@ -896,20 +705,13 @@ pub(crate) fn gemm_blis_bias_act_parallel_prepacked(
 /// フォールバック適用版（イシュー #811・#1027・[`GEMM_THREADING_THRESHOLD`]
 /// ドキュメント「本番未結線」参照）。
 ///
-/// M4 Max 実機ゲート未通過のうちは本番公開入口（[`gemm_blis_parallel`]）
-/// から [`should_serialize`] を参照しないため、境界形状での
-/// フォールバック挙動（bit 完全一致・非劣化）を検証し続けるための
-/// テスト専用エントリを別途設ける（`dispatch_shared_b`〈#750〉と同じ
-/// 「本番未結線でも検証は維持する」既存パターン。#1027 codex-review
-/// P1 指摘: 削除した本関数を復元し、候補ディスパッチ〈[`should_serialize`]
-/// による分岐〉を実際に通す回帰経路を維持する）。`m == 1` は
-/// [`gemm_blis`]（内部で [`gemm_row_vector`] 専用経路へ迂回する）へも
-/// [`gemm_blis_parallel`]（同じく `gemm_row_vector` へ迂回）へも同じ
-/// 結果を返すため、[`should_serialize`] が `true` なら [`gemm_blis`]
-/// （直列）、`false` なら [`gemm_blis_parallel`]（並列。実機ゲート通過後
-/// の本番結線候補と同一コード経路）へ振り分けるだけで、本番結線時の
-/// inline 判定（`if should_serialize(m, n, k) { ... } else { ... }`）と
-/// 等価になる。
+/// M4 Max 実機ゲート未通過のうちは本番公開入口（[`gemm_blis_parallel`]）から [`should_serialize`] を参照しないため、
+/// 境界形状でのフォールバック挙動（bit 完全一致・非劣化）を検証し続けるテスト専用エントリを別途設ける
+/// （`dispatch_shared_b` と同じ「本番未結線でも検証は維持する」パターン。候補ディスパッチ〈[`should_serialize`] による分岐〉を
+/// 実際に通す回帰経路を維持する）。`m == 1` は [`gemm_blis`]（内部で [`gemm_row_vector`] 専用経路へ迂回する）へも
+/// [`gemm_blis_parallel`]（同じく `gemm_row_vector` へ迂回）へも同じ結果を返すため、[`should_serialize`] が `true` なら
+/// [`gemm_blis`]（直列）、`false` なら [`gemm_blis_parallel`]（並列。実機ゲート通過後の本番結線候補と同一コード経路）へ
+/// 振り分けるだけで、本番結線時の inline 判定（`if should_serialize(m, n, k) { ... } else { ... }`）と等価になる。
 #[cfg(test)]
 fn gemm_blis_parallel_thresholded(
     a: &[f32],
@@ -941,10 +743,8 @@ fn gemm_blis_bias_act_parallel_thresholded(
     bias: Option<&[f32]>,
     act: Activation,
 ) -> Result<(), GemmError> {
-    // 本番側 `gemm_blis_bias_act_parallel` と同じ順序で検証してから
-    // n == 0 の早期 return へ入る（`validate_dims`／bias 長／activation
-    // 検証を経ずに Ok(()) を返すと、不正な n == 0 入力が本来のエラーを
-    // 素通りしてしまう。PR #830 Cursor Bugbot 指摘）。
+    // 本番側 `gemm_blis_bias_act_parallel` と同じ順序で検証してから n == 0 の早期 return へ入る
+    // （`validate_dims`／bias 長／activation 検証を経ずに Ok(()) を返すと、不正な n == 0 入力が本来のエラーを素通りする）。
     validate_dims(a, b, c, m, n, k)?;
     if let Some(bias) = bias
         && bias.len() != n
@@ -958,15 +758,10 @@ fn gemm_blis_bias_act_parallel_thresholded(
         return Err(GemmError::UnsupportedActivation);
     }
 
-    // n == 0 は `gemm_blis_bias_act_parallel` と同じ理由（本関数冒頭の
-    // ドキュメンテーションコメント参照）で shape として合法な no-op。
-    // `should_serialize` は n == 0 のとき `n.max(NR_CLAMP)` が
-    // `NR_CLAMP` へクランプされるため常に `true`（直列側）と判定し
-    // 下記の直列分岐へ入るが、この早期 return が無いと
-    // `apply_epilogue(c, 0, Some(bias), act)` が `chunks_mut(0)` で
-    // パニックする（本番側 `gemm_blis_bias_act_parallel` は分岐前に
-    // n == 0 を早期 return しており契約が一致していなかった。イシュー
-    // #811 レビュー指摘）。
+    // n == 0 は `gemm_blis_bias_act_parallel` と同じ理由（本関数冒頭のドキュメント参照）で shape として合法な no-op。
+    // `should_serialize` は n == 0 で常に `true`（直列側）と判定するが、この早期 return が無いと
+    // `apply_epilogue(c, 0, Some(bias), act)` が `chunks_mut(0)` でパニックする（本番側が分岐前に n == 0 を
+    // 早期 return する契約と一致させる）。
     if n == 0 {
         return Ok(());
     }
@@ -1133,61 +928,27 @@ fn dispatch_region(
     )
 }
 
-/// `gemm_blis`／`gemm_blis_parallel` 共通の 5-loop 本体。`c` はパネル
-/// 先頭が `row_start` 行目に対応するスライス（`crate::gemm::gemm_blocked_region`
-/// と同じ相対オフセット規約）。引数検証は呼び出し元の公開入口で完了済み
-/// の前提。
+/// `gemm_blis`／`gemm_blis_parallel` 共通の 5-loop 本体。`c` はパネル先頭が `row_start` 行目に対応するスライス
+/// （`crate::gemm::gemm_blocked_region` と同じ相対オフセット規約）。引数検証は呼び出し元の公開入口で完了済みの前提。
 ///
-/// ループ順は jc（列ブロック）→ pc（K ブロック）→ ic（行ブロック）→
-/// jr（NR 単位の列パネル）→ ir（MR 単位の行パネル）。B パネルは pc/jc
-/// ブロックごとに 1 回だけ packing して ic ループ全体で再利用し、A パネルは
-/// ic ブロックごとに 1 回だけ packing して jr ループ全体で再利用する
-/// （BLIS/GotoBLAS2 の packing 再利用による bandwidth 削減。PoC-v2-1
-/// README「設計判断」節と同じ狙い）。
-///
-/// `K::MR`／`K::NR`（[`Microkernel`] トレイトの定数）でタイル形状を決め、
-/// `kernel.run_with_ldc(...)` で累積計算を呼ぶ（#185 でジェネリック化。ISA ごとに
-/// 呼び出し元でモノモーフィックに特殊化されるため、この関数自体に
-/// `unsafe` は現れない）。C タイルは [`MAX_TILE`]（全 ISA 中の MR*NR 最大値）
-/// 固定長スタックバッファを確保し、`K::MR * K::NR` ぶんだけスライスして
-/// 使う（ジェネリック const 式は stable Rust で使えないための対処。各
-/// カーネルモジュールの `const _: () = assert!(MR * NR <= MAX_TILE);` が
-/// この前提をコンパイル時に検査する）。
-///
-/// `bufs`（[`PanelBuffers`]）は呼び出し元（[`dispatch_region`]）が
-/// カーネル型確定直後に 1 回確保した A/B panel バッファで、jc×pc×ic の
-/// 全反復を通じて使い回す（#556。以前は各反復で `vec![...]` を都度確保
-/// していた。M=N=K=4096・MC=128/KC=256/NC=512 換算で B は 128 回・A は
-/// 4,096 回のヒープ確保がこの 1 回確保へ削減される。実測は
-/// `docs/perf/cpu-gemm-packing-buffer-reuse.md`）。各反復は `bufs` の
-/// 先頭から必要長ぶんのサブスライスを再借用するのみで、`pack_a`／
-/// `pack_b` が呼び出しのたびに有効レーンを全上書き（端タイルは
-/// `dst.fill(0.0)` してから書く。`pack.rs` 参照）するため前反復の残留値
-/// には依存せず、bit 完全一致契約（REQ-2）・FMA 契約・累積順序は一切
-/// 変更しない。
+/// - ループ順: jc（列ブロック）→ pc（K ブロック）→ ic（行ブロック）→ jr（NR 列パネル）→ ir（MR 行パネル）。B パネルは
+///   pc/jc ブロックごとに 1 回、A パネルは ic ブロックごとに 1 回 packing し、それぞれ ic／jr ループ全体で再利用する。
+/// - カーネル: `K::MR`／`K::NR`（[`Microkernel`] の定数）でタイル形状を決め、`kernel.run_with_ldc(...)` で累積する。
+///   ISA ごとにモノモーフィックに特殊化されるため本関数に `unsafe` は現れない。端タイル用の C バッファは [`MAX_TILE`]
+///   固定長スタックバッファ（ジェネリック const 式が stable で使えないため。各カーネルモジュールの
+///   `const _: () = assert!(MR * NR <= MAX_TILE);` がコンパイル時に検査する）。
+/// - `bufs`（[`PanelBuffers`]）: [`dispatch_region`] がカーネル型確定直後に 1 回確保した A/B panel バッファで、jc×pc×ic の
+///   全反復で使い回す（ヒープ確保の削減。`docs/perf/cpu-gemm-packing-buffer-reuse.md`）。`pack_a`／`pack_b` が有効レーンを
+///   全上書きする（端タイルは `dst.fill(0.0)` してから書く）ため前反復の残留値に依存せず、bit 完全一致契約（REQ-2）・
+///   FMA 契約・累積順序は変わらない。
+/// - `blocks`（[`BlockSizes`]）: K 方向の加算順序・C タイルの構造は値に依らず不変のため、任意の `blocks` で
+///   [`crate::gemm::gemm_naive`] と bit 完全一致する（`gemm_blis_with_kernel_and_blocks` のパリティテストで検証）。
+/// - エラー: `kernel.run_with_ldc(...)` は構築上常に境界検査を満たし `TileBoundsError` を返さないはずだが、panic ではなく
+///   `?`（[`GemmError::MicrokernelTileBounds`] への `From` 変換）で型付きエラーとして伝播する
+///   （`.claude/rules/coding-rust.md`。[`GemmError`] は `#[non_exhaustive]` で呼び出し元の網羅的 match を壊さない）。
 ///
 /// `#[allow(clippy::too_many_arguments)]`: `bufs`／`blocks` 追加により
-/// 9 引数になる。本ファイル内の既存慣例（[`gemm_blis_bias_act_parallel`] の
-/// 同 attribute 使用箇所と同方針）に従い、構造体化はせず素朴な引数列の
-/// まま許容する。
-///
-/// `blocks`（[`BlockSizes`]）は #564 で MC/KC/NC をパラメータ化したもの。
-/// K 方向の加算順序・C タイルのロード／書き戻し構造は `blocks` の値に
-/// 依らず不変のため、任意の `blocks` で [`crate::gemm::gemm_naive`] との
-/// bit 完全一致契約（REQ-2）が成立する（`gemm_blis_with_kernel_and_blocks`
-/// のパリティテストで直接検証）。
-/// ## エラー伝播（#691 レビュー P1 再指摘への対応）
-///
-/// 内部の `kernel.run_with_ldc(...)` 呼び出しは構築上（組み込みカーネルの
-/// `MR`／`NR` はコンパイル時定数で 1 以上、完全タイル・端タイルいずれも
-/// 必要長ちょうどのスライス／バッファを渡す）常に境界検査を満たすため
-/// `TileBoundsError` を返さないはずだが、以前は `unwrap_or_else` +
-/// `unreachable!` で `Result` を panic へ変換していた（AGENTS.md「本番
-/// 経路の panic 禁止」・`.claude/rules/coding-rust.md`「本番経路で
-/// unwrap()/expect() を使わない」への抵触）。本関数は `Result<(), GemmError>`
-/// を返し、`?`（[`GemmError::MicrokernelTileBounds`] への `From` 変換）で
-/// 呼び出し元まで型付きエラーとして伝播させる（[`GemmError`] の `#[non_exhaustive]`
-/// により呼び出し元の網羅的 match は破壊しない）。
+/// 9 引数になる。[`gemm_blis_bias_act_parallel`] と同方針で構造体化しない。
 #[allow(clippy::too_many_arguments)]
 fn gemm_blis_region<K: Microkernel>(
     kernel: K,
@@ -1440,34 +1201,13 @@ fn gemm_blis_ic_loop<K: Microkernel>(
                 let col_base = jc + jr;
 
                 if mr_eff == mr && nr_eff == nr {
-                    // 完全タイル（#557）: C の実バッファへ
-                    // `Microkernel::run_with_ldc` の `ldc` 契約経由で直接
-                    // ロード/ストアし、コピーイン/コピーアウトの往復を
-                    // 省く。`row0` はこのタイル原点（行 ic+ir・列
-                    // col_base）の C 上のオフセットで、サブスライス長
-                    // `(mr-1)*n + nr` は行 mr-1・列 nr-1 までを覆う
-                    // （`ldc = n`）。完全タイルゆえ `col_base + nr <= n`
-                    // が成立し `ldc(=n) >= nr` も自動的に満たされる
-                    // （[`microkernel::Microkernel::run_with_ldc`] の
-                    // `ldc` 契約参照）。スライス取得自体が範囲外なら
-                    // panic する安全操作であり、カーネル入口の `ldc`／
-                    // 長さ検査と合わせ REQ-8 の境界検査を二重に満たす。
-                    // `run_with_ldc` は外部の `Microkernel` 実装からも
-                    // 到達しうる公開入口のため `Result` を返す契約
-                    // （#691 レビュー P1 対応）で、本呼び出しは private
-                    // な本関数内部から組み込みカーネル（`ScalarKernel`／
-                    // `NeonKernel`／`Avx2Kernel`／`Avx512Kernel`。いずれも
-                    // `MR`／`NR` はモジュール定数でコンパイル時に 1
-                    // 以上）へ、完全タイルゆえ自動的に満たされる
-                    // `ldc(=n) >= nr` と、上記スライス長
-                    // `(mr-1)*n+nr`（= 必要長そのもの）で呼ぶため、
-                    // 境界検査は構築上常に成功するはずだが、
-                    // `unreachable!` による panic 変換（#691 レビュー
-                    // P1 再指摘）を避け、`?` で
-                    // `GemmError::MicrokernelTileBounds` として呼び出し
-                    // 元まで型付きエラーで伝播させる（実際に `Err` に
-                    // なることは想定していない fail-safe だが、本番経路
-                    // の panic 禁止規約を優先する）。
+                    // 完全タイル: C の実バッファへ `Microkernel::run_with_ldc` の `ldc` 契約経由で直接ロード/ストアし、
+                    // コピーイン/コピーアウトの往復を省く。`row0` はタイル原点（行 ic+ir・列 col_base）の C 上のオフセットで、
+                    // サブスライス長 `(mr-1)*n + nr` は行 mr-1・列 nr-1 までを覆う（`ldc = n`）。完全タイルゆえ
+                    // `col_base + nr <= n`・`ldc >= nr` が成立し、スライス取得（範囲外なら panic する安全操作）とカーネル
+                    // 入口の検査で REQ-8 の境界検査を二重に満たす。`run_with_ldc` は外部の `Microkernel` 実装からも到達しうるため
+                    // `Result` を返す契約だが、本呼び出しは構築上常に成功する。`unreachable!` による panic 変換を避け、
+                    // `?` で `GemmError::MicrokernelTileBounds` として呼び出し元へ伝播する fail-safe（本番経路の panic 禁止規約を優先）。
                     let row0 = (ic + ir) * n + col_base;
                     let c_direct = &mut c[row0..row0 + (mr - 1) * n + nr];
                     kernel.run_with_ldc(ap_slice, bp_slice, c_direct, n, kc_len)?;
@@ -1510,40 +1250,19 @@ fn gemm_blis_ic_loop<K: Microkernel>(
     Ok(())
 }
 
-/// `#[cfg(test)]` の [`gemm_blis_parallel_with_blocks`] の複数タスク経路
-/// （実タスク数 >= 2）が呼ぶ、B パネルをタスク間で 1 本だけ共有する
-/// 5-loop 本体（イシュー #750・設計 doc
-/// `docs/cpu-gemm-b-packing-sharing-decision.md` 案 B）。本番公開入口
-/// （[`gemm_blis_parallel`]／[`gemm_blis_bias_act_parallel`]）からは
-/// 呼ばれない（下記「本番未結線」節参照）。
+/// `#[cfg(test)]` の [`gemm_blis_parallel_with_blocks`] の複数タスク経路（実タスク数 >= 2）が呼ぶ、B パネルをタスク間で
+/// 1 本だけ共有する 5-loop 本体（`docs/cpu-gemm-b-packing-sharing-decision.md` 案 B）。
 ///
-/// jc/pc ループは直列（[`gemm_blis_region`] と同じ昇順）のまま、各
-/// (jc,pc) ブロックで B を 1 本だけ pack して `&[f32]` として全タスクへ
-/// 共有し、ic（行パネル）だけをタスク間で並列化する（[`gemm_blis_ic_loop`]
-/// を「可変 pack → 不変 `&[f32]` 共有読み」の借用分割で呼ぶ。データ競合は
-/// コンパイル時に排除される。`unsafe` は使わない）。C 各要素の FMA 連鎖
-/// （p 昇順）・`pack_a`／`pack_b` の書き込み内容は [`gemm_blis_region`]
-/// と一切変わらないため、`gemm_naive` との bit 完全一致契約（REQ-2）を
-/// 保つ（「誰がいつ pack したか」だけが変わる）。
+/// jc/pc ループは直列（[`gemm_blis_region`] と同じ昇順）のまま、各 (jc,pc) ブロックで B を 1 本だけ pack して `&[f32]` として
+/// 全タスクへ共有し、ic（行パネル）だけをタスク間で並列化する（[`gemm_blis_ic_loop`] を「可変 pack → 不変 `&[f32]` 共有読み」の
+/// 借用分割で呼ぶ。データ競合はコンパイル時に排除され `unsafe` 不要）。C 各要素の FMA 連鎖（p 昇順）・`pack_a`／`pack_b` の
+/// 書き込み内容は [`gemm_blis_region`] と同一のため bit 完全一致契約（REQ-2）を保つ。B packing も `nr` ブロック単位で
+/// `par_chunks_mut` 並列化する（書き込み先が排他で内容が互いに依存しないため結果は直列版と同一）。A パネル用バッファは
+/// タスクごとに 1 本で、(jc,pc) ループ全体で使い回すためループ外で 1 回だけ確保する。
 ///
-/// B packing 自体も `nr` ブロック単位で `par_chunks_mut` により並列化する
-/// （各チャンクは書き込み先が排他かつ内容が他チャンクに依存しないため
-/// 実行順序に関わらず結果は直列版と同一。#750）。
-///
-/// A パネル用バッファはタスクごとに 1 本ずつ（`Vec` の所有権がタスク
-/// ローカルに閉じるため事前一括確保＋オフセット分割を要さずコンパイル時
-/// にデータ競合が排除される。[`PanelBuffers`] ドキュメントコメントが
-/// 「タスクごとに 1 組所有する」と述べていた従来設計をそのまま踏襲する）
-/// gemm 呼び出しの (jc,pc) ループ全体で使い回すため、ループ外で 1 回だけ
-/// 確保する（#556 の確保削減方針をタスク数ぶんに拡張）。
-///
-/// **本番未結線（#750・codex-review P1 是正）**: 本関数・
-/// [`dispatch_shared_b`] は本番公開入口（[`gemm_blis_parallel`]／
-/// [`gemm_blis_bias_act_parallel`]）からは呼ばれない
-/// （`docs/perf/cpu-gemm-b-packing-sharing.md` 参照。受け入れ条件 2
-/// ＝ Apple M4 Max 実測非劣化確認を満たすまでの採用ゲート）。
-/// `#[cfg(test)]`（`#[cfg(test)]` の [`gemm_blis_parallel_with_blocks`]
-/// 経由）で bit 完全一致検証のみ行う。
+/// 本番未結線: 本関数・[`dispatch_shared_b`] は本番公開入口（[`gemm_blis_parallel`]／[`gemm_blis_bias_act_parallel`]）から
+/// 呼ばれない。受け入れ条件 2（Apple M4 Max 実測での非劣化確認）を満たすまでの採用ゲートで、bit 完全一致検証のみ行う
+/// （`docs/perf/cpu-gemm-b-packing-sharing.md`）。
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_blis_shared_b_region<K: Microkernel>(
@@ -1753,15 +1472,10 @@ pub(crate) fn gemm_blis_with_kernel<K: Microkernel>(
     )
 }
 
-/// [`gemm_blis_with_kernel_and_blocks`]／[`gemm_blis_parallel_with_blocks`]
-/// （実行時に任意の [`BlockSizes`] を受け付けるパラメータ化入口。#564
-/// スイープ基盤）が [`PanelBuffers::new`] へ到達する前に検証する:
-/// `mc`／`kc`／`nc` のいずれかが 0 だと `gemm_blis_region` 内の
-/// `step_by(0)`（`crate::gemm::gemm_blocked_region` の同種バグ〈Cursor
-/// Bugbot #231〉と同じ既知の危険）でパニックするため、`GemmError::
-/// ZeroBlockSize`（`crate::gemm` 側で既に定義済みのエラー variant。
-/// gemm/gemm_blis 間で共有する `GemmError` 型のため新規 variant 追加は
-/// 不要）を再利用して早期拒否する（OWASP A03・`.claude/rules/security.md`）。
+/// [`gemm_blis_with_kernel_and_blocks`]／[`gemm_blis_parallel_with_blocks`]（実行時に任意の [`BlockSizes`] を受け付ける
+/// パラメータ化入口）が [`PanelBuffers::new`] へ到達する前に検証する: `mc`／`kc`／`nc` のいずれかが 0 だと `gemm_blis_region` 内の
+/// `step_by(0)` でパニックする（`crate::gemm::gemm_blocked_region` と同種）ため、`crate::gemm` 側で定義済みの
+/// `GemmError::ZeroBlockSize` を再利用して早期拒否する（OWASP A03・`.claude/rules/security.md`）。
 ///
 /// panel 容量計算（[`panel_capacity`]）の乗算オーバーフローについては、
 /// 本関数の引数として渡る `n`／`k_dim`／`mc_total` が呼び出し元
@@ -1852,17 +1566,13 @@ pub(crate) fn gemm_blis_parallel_with_blocks(
     dispatch_shared_b(a, b, c, n, k, 0..m, blocks)
 }
 
-/// A/B 計測（`GemmDriverVariant::RowPanel`。イシュー #1041）専用: 本番
-/// 公開入口 [`gemm_blis_parallel`] とロジックを完全一致させつつ `blocks`
-/// のみ注入できるようにした入口。
+/// A/B 計測（`GemmDriverVariant::RowPanel`）専用: 本番公開入口 [`gemm_blis_parallel`] とロジックを完全一致させつつ
+/// `blocks` のみ注入できる入口。
 ///
-/// [`gemm_blis_parallel_with_blocks`]（テスト専用の共有 B 経路カバレッジ
-/// 維持関数）は実タスク数 2 以上で常に [`dispatch_shared_b`] へ分岐する
-/// ため、`RowPanel`（本番既定と同一であることが前提の A/B 計測基準線）
-/// がそちらを誤って計測してしまう指摘（PR #1075 codex-review・Cursor
-/// Bugbot。ともに同一箇所を独立検出）を受けて追加した。[`gemm_blis_parallel`]
-/// 本体（タスク数に関わらず常に [`dispatch_region`] を行パネルごとに
-/// 独立呼び出し）と分岐を完全一致させ、`blocks` の注入だけを追加する。
+/// [`gemm_blis_parallel_with_blocks`]（テスト専用の共有 B 経路カバレッジ維持関数）は実タスク数 2 以上で常に
+/// [`dispatch_shared_b`] へ分岐するため、本番既定と同一であることが前提の `RowPanel` 基準線の計測に使えない。
+/// [`gemm_blis_parallel`] 本体（タスク数に関わらず常に [`dispatch_region`] を行パネルごとに独立呼び出し）と
+/// 分岐を完全一致させ、`blocks` の注入だけを追加する。
 #[cfg(test)]
 pub(crate) fn gemm_blis_parallel_row_panel_with_blocks(
     a: &[f32],
@@ -1961,30 +1671,18 @@ fn gemm_blis_parallel_row_panel_with_kernel<K: Microkernel>(
         })
 }
 
-/// #753: MC タイル境界に整列した行範囲分配（[`partition::row_ranges_for_workers`]）
-/// を使う `gemm_blis_parallel` の 2 次元タイルジョブ分配版。
+/// MC タイル境界に整列した行範囲分配（[`partition::row_ranges_for_workers`]）を使う `gemm_blis_parallel` の
+/// 2 次元タイルジョブ分配版。
 ///
-/// 従来の `panel_rows = m.div_ceil(num_threads)` による静的パネル分割
-/// （[`gemm_blis_parallel`]）は、MC タイル**数**が `num_threads` で
-/// 割り切れない形状では端数タイルを特定 worker へ偏らせる（#753 実装
-/// 計画 §3.2）。本関数は行バンド数を [`partition::split_evenly`]
-/// （gemm crate `gemm.rs` の n_jobs 分配方式を参照した均等割り）で
-/// 均等化してから行範囲へ変換することで、その偏りを ±1 タイルへ抑える。
+/// 静的パネル分割（[`gemm_blis_parallel`]。`panel_rows = m.div_ceil(num_threads)`）は、MC タイル**数**が `num_threads` で
+/// 割り切れない形状で端数タイルを特定 worker へ偏らせる。本関数は行バンド数を [`partition::split_evenly`] で均等化して
+/// から行範囲へ変換し、偏りを ±1 タイルへ抑える。各 worker の行範囲は `[0, m)` を隙間なく分割した disjoint な連続区間の
+/// ため、`c.split_at_mut` の連鎖で `unsafe` なしに実現できる（タイル単位で非連続に分配する完全な 2 次元分配は生ポインタの
+/// `unsafe` を要するため採らない。[`partition`] モジュールドキュメント「unsafe を使わない設計判断」・
+/// `docs/perf/cpu-gemm-runtime-cache-detect.md`）。
 ///
-/// 各 worker が受け取る行範囲は依然として `[0, m)` を隙間なく分割した
-/// disjoint な連続区間であるため、`c.split_at_mut` の連鎖のみで
-/// `unsafe` なしに実現できる。タイル単位で非連続に分配する完全な 2 次元
-/// ジョブ分配（gemm crate 本来の方式）は生ポインタによる `unsafe`
-/// ラッパーを要するため、PR #766（「常に不活性な sysctl FFI」が P0/P1
-/// 指摘で撤去された経緯）を踏まえ #753 では採用しない（
-/// [`partition`] モジュールドキュメント「unsafe を使わない設計判断」・
-/// `docs/perf/cpu-gemm-runtime-cache-detect.md` 参照）。
-///
-/// 本番未結線（[`gemm_blis_parallel`]／[`gemm_blis_bias_act_parallel`]
-/// からは呼ばれない。受け入れ条件 2＝実機 5 回中央値での非劣化確認が
-/// 本 PR のスコープ外のため。#750・#758 と同型の判断）。テスト専用
-/// パラメータ化入口として `blocks` を直接受け取る（[`gemm_blis_parallel_with_blocks`]
-/// と同じ設計）。
+/// 本番未結線（[`gemm_blis_parallel`]／[`gemm_blis_bias_act_parallel`] からは呼ばれない。実機 5 回中央値での非劣化確認が
+/// 未実施のため）。テスト専用のパラメータ化入口として `blocks` を直接受け取る（[`gemm_blis_parallel_with_blocks`] と同じ設計）。
 #[cfg(test)]
 pub(crate) fn gemm_blis_parallel_2d_with_blocks(
     a: &[f32],
@@ -2176,53 +1874,22 @@ fn gemm_blis_jr_ir_loop<K: Microkernel>(
     Ok(())
 }
 
-/// pc 外側ループ・A 1 回 pack 版の並列 5-loop 本体（イシュー #1041）。
+/// pc 外側ループ・A 1 回 pack 版の並列 5-loop 本体（A/B 計測用）。
 ///
-/// [`gemm_blis_shared_b_region`]（#750）は jc→pc→ic の順で、B を
-/// (jc,pc) ブロックごとに 1 回だけ pack して全タスクへ共有するが、A は
-/// 各タスクが (jc,pc) の組ごとに packing し直す（jc の反復回数ぶん同じ
-/// 行範囲を重複 pack する）。gemm crate（faer 実体）との直接比較
-/// （`docs/perf/oss-gemm-comparison-baseline.md` §7.2・イシュー #1041
-/// 診断）では N=1024/2048 で 0.84〜0.91 倍と劣位であり、
-/// `docs/cpu-gemm-b-packing-sharing-decision.md` の重複コストモデル
-/// により、A packing 重複（メモリ帯域）が中形状ほど演算量 2N³ に対して
-/// 相対的に重いと診断された（`docs/perf/cpu-gemm-candle-cpu-retune.md`
-/// §2 参照）。
+/// [`gemm_blis_shared_b_region`] は jc→pc→ic の順で B を (jc,pc) ごとに 1 回 pack して全タスクへ共有するが、A は各タスクが
+/// (jc,pc) の組ごとに packing し直す（jc の反復回数ぶん同じ行範囲を重複 pack する）。中形状（N=1024/2048）では A packing
+/// 重複（メモリ帯域）が演算量 2N³ に対して相対的に重いと診断された（`docs/perf/oss-gemm-comparison-baseline.md` §7.2・
+/// `docs/perf/cpu-gemm-candle-cpu-retune.md` §2）。本関数は pc→jc の順に入れ替え、各 pc ブロックで各タスクが担当行範囲を
+/// **1 回だけ** pack してその pc の全 jc ブロックへ使い回す（B は (jc,pc) ごとに 1 回 pack して全タスクへ共有）。
 ///
-/// 本関数は pc→jc の順に入れ替え、各 pc ブロックで各タスクが自分の
-/// 担当行範囲を **1 回だけ** pack してから、その pc に属する全 jc
-/// ブロックへ使い回す（B は [`gemm_blis_shared_b_region`] と同じく
-/// (jc,pc) ごとに 1 回 pack して全タスクへ共有する。A・B とも
-/// 「誰がいつ pack するか」だけが変わる）。
-///
-/// ## bit 完全一致契約（REQ-2）を保つ根拠
-///
-/// `gemm_naive` との bit 完全一致は「C の各要素が pc（縮約次元の
-/// ブロック）昇順に `f32::mul_add` で蓄積される」ことにのみ依存する
-/// （本ファイル冒頭ドキュメント参照）。C の各要素は (m,n) 座標で一意に
-/// 決まる 1 つの (タスク行範囲, jc ブロック) の組にのみ属し、ある pc
-/// 値の中で jc・タスク行範囲の反復順を入れ替えても、その要素が
-/// 「どの pc の時に触れられるか」の集合と大小関係は変化しない（pc は
-/// 本関数でも [`gemm_blis_shared_b_region`] と同じく外側で昇順に回る
-/// ため）。jc・タスク行範囲の入れ替えは互いに素な C 要素集合を担当
-/// するだけで、同一要素の蓄積順序には影響しない。
-///
-/// ## A パネル容量の拡張
-///
-/// [`panel_capacity`] は「ic ループが `blocks.mc` 単位で A パネルを
-/// 使い回す」前提で `mc_len_max = blocks.mc.min(mc_total)` にクランプ
-/// した容量を返すが、本関数はタスクの担当行範囲全体（`task_mc` 行）を
-/// pc ブロックごとに 1 回で pack し、その pc の全 jc 反復で使い回す
-/// ため `blocks.mc` によるクランプを行わず `task_mc` 行ぶんの容量が
-/// 要る（[`task_a_capacity`] 参照）。
-///
-/// **実機ゲート結果: 非採用（#1140／#1141／#1144）**。GB10・Apple M4 Max
-/// 双方の実機 5 回中央値実測で本番既定 `RowPanel` を大きく下回り、採用
-/// ゲート（`docs/perf/cpu-gemm-candle-cpu-retune.md` §1・§8 の受け入れ
-/// 条件）を満たさなかった。本番結線はしない。次候補（B 側 laneq の
-/// ベクトル転置化・prefetch・KC 再スイープ）の A/B 計測資産として
-/// `#[cfg(test)]` のまま維持する（[`GemmDriverVariant`] 経由で
-/// bit 完全一致検証・A/B 一括計測ハーネスから到達する）。
+/// - bit 完全一致（REQ-2）: `gemm_naive` との一致は「C の各要素が pc 昇順に `f32::mul_add` で蓄積される」ことだけに依存する。
+///   C の各要素は 1 つの (タスク行範囲, jc ブロック) の組にのみ属し、pc は外側で昇順に回るため、jc・タスク行範囲の
+///   反復順を入れ替えても同一要素の蓄積順序は変わらない。
+/// - A パネル容量: [`panel_capacity`] は `blocks.mc` でクランプするが、本関数はタスク担当行範囲全体（`task_mc` 行）を pc ごとに
+///   1 回で pack するため `task_mc` 行ぶんの容量が要る（[`task_a_capacity`]）。
+/// - 実機ゲート非採用: GB10・Apple M4 Max 双方の実機 5 回中央値で本番既定 `RowPanel` を大きく下回り採用ゲート
+///   （`docs/perf/cpu-gemm-candle-cpu-retune.md` §1・§8）を満たさないため本番結線せず、A/B 計測資産として `#[cfg(test)]` のまま
+///   維持する（[`GemmDriverVariant`] 経由で bit 完全一致検証・計測ハーネスから到達する）。
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_blis_shared_b_pc_outer_region<K: Microkernel>(
@@ -2414,58 +2081,24 @@ fn dispatch_shared_b_pc_outer(
     gemm_blis_shared_b_pc_outer_region(ScalarKernel, a, b, c, n, k, rows, blocks)
 }
 
-/// pc（K ブロック）最外・ic（行パネル）を `AtomicUsize` カウンタで動的
-/// 配布する並列 5-loop 本体（イシュー #1366）。
+/// pc（K ブロック）最外・ic（行パネル）を `AtomicUsize` カウンタで動的配布する並列 5-loop 本体。
 ///
-/// [`gemm_blis_shared_b_pc_outer_region`]（#1041）は行パネルを
-/// `mc_total.div_ceil(num_workers)` で **静的に** 1 タスク 1 パネルへ
-/// 固定するため、MC タイル数がワーカー数で割り切れない形状や異種コア
-/// 環境では負荷不均衡が生じうる（issue #1366 実装計画 §1）。本関数は
-/// 行パネルの配布方式を静的から `AtomicUsize` の `fetch_add` カウンタに
-/// よる動的配布へ変更するだけでなく、**B の列ブロッキングも変更して
-/// いる**: [`gemm_blis_shared_b_pc_outer_region`] は B を (pc,jc) ごと
-/// に `blocks.nc` 幅で pack し jc ループで列を順に処理するのに対し、
-/// 本関数は jc ループを持たず `blocks.nc` を使わずに pc ごとへ列全幅
-/// `n` を 1 回で pack する（[`ic_dynamic_b_capacity`] 参照）。この違い
-/// により B バッファのメモリ使用量（`nc` 幅 → 列全幅 `n`。形状によって
-/// は増大する）・キャッシュ局所性（列全幅を一度に触れるか `nc` 単位で
-/// 分割して触れるか）・pc ごとの同期点の数（jc ブロック数ぶん → 1 回）
-/// が変わる。行パネルを `AtomicUsize` の `fetch_add` カウンタで動的
-/// 配布し、先に終わった worker が次のパネルを取れるようにする点は
-/// 変更していない。
+/// [`gemm_blis_shared_b_pc_outer_region`] は行パネルを `mc_total.div_ceil(num_workers)` で静的に 1 タスク 1 パネルへ固定する
+/// ため、MC タイル数がワーカー数で割り切れない形状や異種コア環境で負荷不均衡が生じうる。本関数は `fetch_add` カウンタによる
+/// 動的配布で、先に終わった worker が次のパネルを取れるようにする。B の列ブロッキングも異なり、jc ループを持たず
+/// `blocks.nc` を使わず pc ごとに列全幅 `n` を 1 回で pack する（[`ic_dynamic_b_capacity`]）。B バッファの使用量
+/// （`nc` 幅 → 列全幅）・キャッシュ局所性・pc ごとの同期点の数（jc ブロック数 → 1 回）が変わる。
 ///
-/// ## 動的配布の機構（`unsafe` を追加しない設計）
+/// 動的配布の機構（`unsafe` を使わない）: C を [`ic_dynamic_panel_rows`] 行ずつの `panel_rows` パネルへ分割し、各パネルの `&mut [f32]` を
+/// `Mutex<Option<&mut [f32]>>` スロットへ 1 個ずつ格納する。worker は `fetch_add(1, Relaxed)` で担当パネル index を確定し、
+/// 対応スロットを `lock().take()` して `&mut` を取り出す。各 index は高々 1 worker しか claim せずロックは常に無競合で、
+/// `&mut` パネル間の排他性は借用検査で担保されるため `unsafe` は不要。取り出し後は poison の有無に関わらず即座に
+/// `drop(guard)` する。
 ///
-/// C を [`ic_dynamic_panel_rows`] 行ずつの `panel_rows` パネルへ分割し、
-/// 各パネルの `&mut [f32]` を `Mutex<Option<&mut [f32]>>` スロットへ
-/// 1 個ずつ格納する。worker は `AtomicUsize::fetch_add(1, Relaxed)` で
-/// 自分が担当するパネル index を確定してから、対応するスロットを
-/// `lock().take()` して `&mut` を取り出す。index はパネル数を上限に
-/// 単調増加し、かつ各 index は高々 1 worker しか claim しないため、
-/// 同じスロットへ 2 つの worker が同時にロックを取り合うことは構築上
-/// 発生しない（1 パネル 1 回のロックで常に無競合）。`&mut` パネル間の
-/// 排他性はコンパイル時の借用検査（`Mutex<Option<&mut [f32]>>` に格納
-/// した時点で各要素の借用が互いに素であることが保証される）で担保
-/// されており、`unsafe` は不要（issue #1366 のスコープ「`unsafe` を
-/// 新規導入しない」）。取り出し後は poison 有無に関わらず即座に
-/// `drop(guard)` してロックを解放する（他 worker のブロッキングを
-/// 最小化する。各 index は高々 1 回しか claim されないため以後この
-/// スロットへのアクセスは発生しない）。
-///
-/// ## bit 完全一致契約（REQ-2）を保つ根拠
-///
-/// [`gemm_blis_shared_b_pc_outer_region`] ドキュメントと同じ論法が
-/// そのまま成り立つ: pc は本関数でも外側で昇順に回り、C の各要素は
-/// (pc, 行パネル) の組で見て一意な 1 つの行パネルにのみ属する。
-/// 行パネルをどの worker が・どの順序で claim するかは、互いに素な
-/// C 要素集合の処理順序を並び替えるだけで、同一要素の pc 昇順・
-/// カーネル内 p 昇順の蓄積順序には影響しない。
-///
-/// カウンタが `num_panels` を超えて進んだ worker は対応するスロットが
-/// 存在しないため直ちにループを終える（`idx >= num_panels` 判定）。
-/// 構築上 `slots[idx]` が既に `None`（他 worker が同じ idx を claim
-/// 済み）になることはないが、`unreachable!` によるパニック変換を避け
-/// `continue` で次の index へ進む fail-safe を入れている
+/// bit 完全一致契約（REQ-2）は [`gemm_blis_shared_b_pc_outer_region`] と同じ論法が成り立つ: pc は外側で昇順に回り、C の各要素は 1 つの行パネルにのみ属する。
+/// パネルをどの worker がどの順で claim しても互いに素な要素集合の処理順が変わるだけで、同一要素の pc 昇順・カーネル内
+/// p 昇順の蓄積順序は変わらない。`idx >= num_panels` の worker は直ちにループを終える。構築上 `slots[idx]` が `None` に
+/// なることはないが、`unreachable!` の panic 変換を避け `continue` する fail-safe を入れている
 /// （`.claude/rules/coding-rust.md` の panic 禁止方針）。
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -2750,29 +2383,18 @@ fn split_c_into_jobs<'c>(
     jobs
 }
 
-/// [`gemm_blis_two_d_dynamic_region`] 専用: 1 job（(行帯, 列帯) タイル）を
-/// 単一 worker が K 全域を通して処理する本体（イシュー #1311・設計 §2.2・
-/// §4.2 主案 S′）。
+/// [`gemm_blis_two_d_dynamic_region`] 専用: 1 job（(行帯, 列帯) タイル）を単一 worker が K 全域を通して処理する本体
+/// （設計 `docs/cpu-gemm-2d-dynamic-partition-design.md` §2.2・§4.2 主案 S′）。
 ///
-/// **job-local C staging（S′）**: job は自分の `mc_len × nc_len_job` の
-/// C 部分ブロックを job-local な連続バッファ `c_local`（行ストライド
-/// `ldc = nc_len_job`）へ 1 回だけ copy-in し、K 全域（jc→pc→ic→jr→ir）
-/// を**既存・無改変の [`gemm_blis_ic_loop`]** で処理してから 1 回だけ
-/// copy-out する。[`gemm_blis_ic_loop`] は `IcLoopContext.n` を**C の
-/// 行ストライドとしてのみ**使うため（B の幅としては使わない設計。同構造体
-/// ドキュメント参照）、`ctx.n = nc_len_job`・`ctx.jc` は job 内相対位置
-/// として素通しでき、カーネル本体・FMA 契約（REQ-2）を一切変更せずに
-/// job 単位の並列実行を実現できる（設計 §4.2「bit 完全一致（設計 §3
-/// 条件 1〜8）の充足」）。
-///
-/// B は呼び出し元から共有せず job ごとに個別 pack する（設計 §2.2
-/// 「packing: job 内 private」）。ただし `prepacked`（#3200。常駐 W の pack 済み全幅 panel。
-/// [`prepack`] 参照）が `Some` のときは pack を省き、同一内容の区画を切り出して読む。`region_row_offset` は呼び出し元
-/// （[`gemm_blis_two_d_dynamic_region`]）が受け取った `rows: Range<usize>`
-/// の `start`（通常 0）で、`Tn`（転置格納 A）の絶対行位置解決にのみ使う
-/// （`gemm_blis_region` の `row_offset`／`m_total` 引き回しと同型。#1213）。
-///
-/// 本番結線（#1313）により `#[cfg(test)]` を外した。
+/// - job-local C staging（S′）: job は自分の `mc_len × nc_len_job` の C 部分ブロックを連続バッファ `c_local`
+///   （行ストライド `ldc = nc_len_job`）へ 1 回だけ copy-in し、K 全域（jc→pc→ic→jr→ir）を既存・無改変の
+///   [`gemm_blis_ic_loop`] で処理して 1 回だけ copy-out する。[`gemm_blis_ic_loop`] は `IcLoopContext.n` を C の行ストライド
+///   としてのみ使うため `ctx.n = nc_len_job`・`ctx.jc` を job 内相対位置として素通しでき、カーネル本体・FMA 契約（REQ-2）を
+///   変えずに job 単位の並列実行を実現できる（設計 §4.2）。
+/// - B: job ごとに個別 pack する（設計 §2.2「packing: job 内 private」）。`prepacked`（常駐 W の pack 済み全幅 panel。
+///   [`prepack`] 参照）が `Some` のときは pack を省き、同一内容の区画を切り出して読む。
+/// - `region_row_offset`: 呼び出し元（[`gemm_blis_two_d_dynamic_region`]）が受け取った `rows: Range<usize>` の `start`
+///   （通常 0）で、`Tn`（転置格納 A）の絶対行位置解決にのみ使う（`gemm_blis_region` の `row_offset`／`m_total` 引き回しと同型）。
 #[allow(clippy::too_many_arguments)]
 fn run_two_d_job<K: Microkernel>(
     kernel: K,
@@ -3542,21 +3164,14 @@ const TWO_D_JOBS_PER_WORKER: usize = 2;
 /// `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §20 を参照。
 const TWO_D_DYNAMIC_PRODUCTION_ENABLED: bool = true;
 
-/// aarch64 SME（`fmopa`。イシュー #1587）マイクロカーネルを
-/// [`dispatch_two_d_dynamic`] の aarch64 版へ形状条件付きで結線するか
-/// どうかの単一 const ゲート（[`TWO_D_DYNAMIC_PRODUCTION_ENABLED`]・
-/// `thread_limit::BIG_CORE_LIMIT_ENABLED` と同型のロールバック機構）。
+/// aarch64 SME（`fmopa`）マイクロカーネルを [`dispatch_two_d_dynamic`] の aarch64 版へ形状条件付きで結線するかどうかの
+/// 単一 const ゲート（[`TWO_D_DYNAMIC_PRODUCTION_ENABLED`]・`thread_limit::BIG_CORE_LIMIT_ENABLED` と同型のロールバック機構）。
 ///
-/// 既定 `true`（既定 ON）。#4156 の A/B（Mac mini〈Apple M4〉）が ADOPT、
-/// #4157 で SME `unsafe` の独立監査が済み、#4165 で本番へ結線した
-/// （2026-11-13 所有者承認）。GB10 は SME 非搭載のため検出が `false` になり
-/// [`microkernel::SmeKernel::try_new`] が `None`、NEON のまま不変。
-/// 経緯: #3231 で一度 `true` にしたが、#3232 の GB10 A/B が REJECT で `false`
-/// へ戻した（2026-10-24。`docs/perf/logs/sme-default-on-ab-3232/`）。記録は
-/// `docs/perf/cpu-gemm-sme-fmopa-microkernel.md`。
-/// ロールバックは本 const を `false` に戻す 1 行と
-/// `sme_production_enabled_is_true_with_neon_fallback` の反転だけ。`false` では
-/// [`sme_kernel_for_shape`] が常に `None`（NEON）を返し出力 bit は不変。
+/// 既定 `true`。Mac mini〈Apple M4〉の A/B が ADOPT で、SME `unsafe` の独立監査が済み、所有者承認済み
+/// （`docs/perf/cpu-gemm-sme-fmopa-microkernel.md`）。GB10 は SME 非搭載のため検出が `false` になり
+/// [`microkernel::SmeKernel::try_new`] が `None`、NEON のまま不変。ロールバックは本 const を `false` に戻す 1 行と
+/// `sme_production_enabled_is_true_with_neon_fallback` の反転だけ。`false` では [`sme_kernel_for_shape`] が常に
+/// `None`（NEON）を返し出力 bit は不変。
 #[cfg(target_arch = "aarch64")]
 const SME_PRODUCTION_ENABLED: bool = true;
 
@@ -3626,11 +3241,10 @@ const SME_THIN_M64_ENABLED: bool = false;
 
 /// thin 経路の実効ゲート（純関数）。本番 SME ゲートと thin ゲートの**両方**が真のときだけ真。
 ///
-/// 監査 `docs/cpu-gemm-sme-unsafe-audit.md` §13.6 P2 #1・イシュー #4280。従来は
-/// `SME_THIN_M64_ENABLED` だけで判定していたため、「本番 SME をロールバック
-/// （`SME_PRODUCTION_ENABLED = false`）したのに thin だけ ON」という構成を作れた。本関数で
-/// 従属させ、本番 SME のロールバックは従来どおり `SME_PRODUCTION_ENABLED` の 1 行で thin も
-/// 必ず OFF になる。`sme_thin_m64_path` の 2 つの本番呼び出し点へはこの結果だけを渡す
+/// 監査 `docs/cpu-gemm-sme-unsafe-audit.md` §13.6 P2 #1。thin を本番 SME ゲートへ従属させ、
+/// 「本番 SME をロールバック（`SME_PRODUCTION_ENABLED = false`）したのに thin だけ ON」という構成を
+/// 作れないようにする（ロールバックは `SME_PRODUCTION_ENABLED` の 1 行で thin も必ず OFF になる）。
+/// `sme_thin_m64_path` の 2 つの本番呼び出し点へはこの結果だけを渡す
 /// （ドリフト検出は `thin_m64_call_sites_use_composed_gate`）。
 const fn thin_m64_gate(production: bool, thin: bool) -> bool {
     production && thin
@@ -4246,7 +3860,7 @@ mod tests {
     /// cpu-gemm-small-shape-serial-fallback.md` 実測 1〜3）の全形状で
     /// 期待される経路（直列／並列）と一致することを机上突合で固定する
     /// （#1027 実装計画 §2 の突合表）。`n >= NR_CLAMP` の形状はクランプの
-    /// 影響を受けないため `m*n*k` 単純積と同じ判定になり、Bugbot 反例
+    /// 影響を受けないため `m*n*k` 単純積と同じ判定になり、細長
     /// 形状（m=512,n=1,k=512。n=1 < NR_CLAMP）のみクランプにより並列側へ
     /// 是正される。
     #[test]
@@ -4258,7 +3872,7 @@ mod tests {
             ("square_64", 64, 64, 64, true),
             ("square_128", 128, 128, 128, false),
             ("square_256", 256, 256, 256, false),
-            // 細長（gemv 相当）: m=512,n=1,k=512 は Bugbot 反例（単純
+            // 細長（gemv 相当）: m=512,n=1,k=512 は反例（単純
             // m*n*k=262,144 は閾値未満だが並列が 2.233x 優位）。
             // NR_CLAMP により n を 8 とみなすと 512*8*512=2,097,152
             // で閾値を超えるため並列側へ是正される。
@@ -4294,8 +3908,7 @@ mod tests {
     /// する形状）で、テスト専用候補ディスパッチ
     /// [`gemm_blis_parallel_thresholded`]（実機ゲート通過後の本番結線
     /// 候補と同一の分岐ロジック）が実際に直列側（[`gemm_blis`]）を選択
-    /// したうえで `gemm_naive` と bit 完全一致することを確認する（#1027
-    /// codex-review P1 指摘: 削除された分岐検証の回帰経路を復元）。
+    /// したうえで `gemm_naive` と bit 完全一致することを確認する。
     #[test]
     fn gemm_blis_parallel_threshold_boundary_below_matches_naive() {
         // 64*64*64 = 262,144 < GEMM_THREADING_THRESHOLD(589,824)。
@@ -4320,7 +3933,7 @@ mod tests {
     /// する形状）で、テスト専用候補ディスパッチ
     /// [`gemm_blis_parallel_thresholded`] が実際に並列側
     /// （[`gemm_blis_parallel`]）を選択したうえで `gemm_naive` と bit
-    /// 完全一致することを確認する（#1027 codex-review P1 指摘対応）。
+    /// 完全一致することを確認する。
     #[test]
     fn gemm_blis_parallel_threshold_boundary_above_matches_naive() {
         // 128*128*128 = 2,097,152 > GEMM_THREADING_THRESHOLD(589,824)。
@@ -4346,8 +3959,7 @@ mod tests {
     /// 分岐後も bias 加算・activation を含めて `gemm_blis_parallel` →
     /// 個別 bias/act 適用と bit 完全一致することを確認する
     /// （`gemm_blis_bias_act_parallel` 冒頭ドキュメント「bit 完全一致
-    /// 契約」・#1027 codex-review P1 指摘: 分岐後の epilogue 適用検証を
-    /// 復元）。
+    /// 契約」）。
     #[test]
     fn gemm_blis_bias_act_parallel_threshold_boundary_below_matches_unfused() {
         let (m, n, k) = (32, 48, 40); // 32*48*40 = 61,440 < 589,824
@@ -4382,8 +3994,8 @@ mod tests {
     /// `n == 0` は `should_serialize` が常に `true`（直列 `gemm_blis` +
     /// `apply_epilogue` 分岐）になるが、`gemm_blis_bias_act_parallel`
     /// （本番入口）は分岐より前に `n == 0` を早期 return するため
-    /// `apply_epilogue` の `chunks_mut(0)` パニックは発生しない（PR #830
-    /// Cursor Bugbot 指摘の回帰）。`bias` が `Some` の境界形状で no-op に
+    /// `apply_epilogue` の `chunks_mut(0)` パニックは発生しない。
+    /// `bias` が `Some` の境界形状で no-op に
     /// なることを確認する。
     #[test]
     fn gemm_blis_bias_act_parallel_handles_zero_n_as_noop() {
@@ -4399,7 +4011,7 @@ mod tests {
 
     /// `n == 0` の早期 return が検証（`validate_dims`／bias 長／
     /// activation）より前に実行されて不正入力を素通りしないことを確認する
-    /// （PR #830 Cursor Bugbot 指摘）。`a` の長さが `m * k` と不一致な
+    /// `a` の長さが `m * k` と不一致な
     /// n == 0 形状は `GemmError::ALenMismatch` を返すはず。
     #[test]
     fn gemm_blis_bias_act_parallel_validates_before_zero_n_early_return() {
@@ -4421,16 +4033,14 @@ mod tests {
         );
     }
 
-    /// Cursor Bugbot 指摘（PR #830）の tall-skinny 回帰形状（`m` が大きく
+    /// tall-skinny 回帰形状（`m` が大きく
     /// `n`/`k` が小さいため単純 `m*n*k` は閾値未満だが行パネル分割は十分
     /// 機能する）で、テスト専用候補ディスパッチ
     /// [`gemm_blis_parallel_thresholded`] が `NR_CLAMP` 適用後の判定に
     /// 従って実際に並列側（[`gemm_blis_parallel`]）を選択したうえで
     /// `gemm_naive` と bit 完全一致することを確認する（`NR_CLAMP` により
     /// `should_serialize` は `false`（並列側）と判定するはず。
-    /// `should_serialize_matches_measured_table` でも同形状を検証済み。
-    /// #1027 codex-review P1 指摘: 候補ディスパッチを実際に通す回帰経路
-    /// を復元）。
+    /// `should_serialize_matches_measured_table` でも同形状を検証済み）。
     #[test]
     fn gemm_blis_parallel_tall_skinny_matches_naive() {
         // m=512,n=1,k=512: 単純 m*n*k = 262,144 < GEMM_THREADING_THRESHOLD(589,824)
@@ -4613,8 +4223,7 @@ mod tests {
 
     /// [`validate_block_sizes`] が `mc`／`kc`／`nc` の 0 値を早期拒否する
     /// ことを検証する（`step_by(0)` パニック防止。`crate::gemm::
-    /// GemmError::ZeroBlockSize` 同種バグ〈Cursor Bugbot #231〉の
-    /// gemm_blis 版再発防止。#564）。3 フィールドそれぞれを 0 にしたケースを
+    /// GemmError::ZeroBlockSize` の gemm_blis 版）。3 フィールドそれぞれを 0 にしたケースを
     /// 個別に検査する。
     #[test]
     fn gemm_blis_with_kernel_and_blocks_rejects_zero_block_size() {
@@ -4810,30 +4419,15 @@ mod tests {
         );
     }
 
-    /// #753 レビュー指摘: 上記
-    /// `gemm_blis_parallel_detected_blocks_match_naive_bit_exact` は Linux CI
-    /// 上では `cache_params::read_cache_sizes()` が常に `None` を返すため
-    /// `detected_blocks()` が実質 `default_blocks()` へフォールバックし、
-    /// 動的算出（`compute_blocks`）経由の `BlockSizes` を一度も
-    /// `gemm_blis_parallel_with_blocks` へ通していなかった（Linux では
-    /// `sysctl` 自体が存在せず実測は macOS 実機限定のため、CI 上で動的
-    /// 検出を再現するには [`cache_params::compute_blocks`] へ具体値を
-    /// 直接渡す必要がある）。Apple M4 Max P コア相当の代表値
-    /// （L1D=192KiB・L2=16MiB。#481 §3）を渡して得た `BlockSizes`
-    /// （`default_blocks()` とは異なる算出値になる）を GEMM 本体へ通し、
-    /// `gemm_naive` と bit 完全一致することを検証する。
+    /// 上記 `gemm_blis_parallel_detected_blocks_match_naive_bit_exact` は Linux CI 上では `cache_params::read_cache_sizes()` が常に
+    /// `None` を返し `detected_blocks()` が実質 `default_blocks()` へフォールバックするため、動的算出（`compute_blocks`）経由の
+    /// `BlockSizes` を通せない（`sysctl` は macOS 実機限定）。CI 上で動的検出を再現するため、[`cache_params::compute_blocks`] へ
+    /// Apple M4 Max P コア相当の代表値（L1D=192KiB・L2=16MiB。#481 §3）を直接渡して得た `BlockSizes`（`default_blocks()` とは異なる）を
+    /// GEMM 本体へ通し、`gemm_naive` と bit 完全一致することを検証する。
     ///
-    /// #753 レビュー指摘（Bugbot／codex-review）: 本テストは
-    /// `gemm_blis_parallel_with_blocks` を直接呼ぶため、aarch64 実行時は
-    /// `dispatch_region`（aarch64 版）が常に `NeonKernel`（MR=8・NR=12。
-    /// #559）を選ぶ。`compute_blocks` へ渡す `mr`／`nr` を実行時に選ばれる
-    /// カーネルと一致させないと「M4 Max 相当の代表値」の意図から外れる
-    /// ため、`ScalarKernel::MR`／`NR`（4×4）ではなく実際に aarch64 上で
-    /// 走る `NeonKernel` の値を使う（他 arch でも `cargo test` は本テストを
-    /// コンパイル対象に含むため、`NeonKernel` 型自体が存在しない非 aarch64
-    /// では `ScalarKernel` の値へフォールバックする。bit 完全一致の
-    /// 検証意図には mr/nr の実値そのものは影響しない＝非 aarch64 での
-    /// フォールバックは検証結果を歪めない）。
+    /// `compute_blocks` へ渡す `mr`／`nr` は、aarch64 では `dispatch_region` が常に選ぶ `NeonKernel`（MR=8・NR=12）の値を使い、
+    /// `NeonKernel` 型が存在しない非 aarch64 では `ScalarKernel` の値へフォールバックする（bit 完全一致の検証意図に mr/nr の
+    /// 実値は影響しない）。
     #[test]
     fn gemm_blis_parallel_compute_blocks_m4_max_like_values_match_naive_bit_exact() {
         let (m, n, k) = (200, 600, 700);
@@ -4941,14 +4535,10 @@ mod tests {
     /// panel_rows)` が実際のタスク数を正しく導出し、`a_bufs`／
     /// `c.par_chunks_mut` の長さがずれないことの回帰）。
     ///
-    /// 本番公開入口 `gemm_blis_parallel` は B パネル共有経路
-    /// （`dispatch_shared_b`）を採用しない（本ファイル冒頭
-    /// `gemm_blis_parallel` 実装コメント参照。#750・codex-review P1 是正）
-    /// ため、`gemm_blis_shared_b_region` の Q<T 回帰を実際に検証するには
-    /// `#[cfg(test)]` 限定のテスト専用入口 [`gemm_blis_parallel_with_blocks`]
-    /// を経由する必要がある（Cursor Bugbot 指摘・commit f27f233 是正: 本
-    /// テストが `gemm_blis_parallel` を直接呼ぶと共有経路を一切経由せず
-    /// 回帰検証が失効する）。
+    /// 本番公開入口 `gemm_blis_parallel` は B パネル共有経路（`dispatch_shared_b`）を採用しない（`gemm_blis_parallel`
+    /// 実装コメント参照）ため、`gemm_blis_shared_b_region` の Q<T 回帰を検証するには `#[cfg(test)]` 限定のテスト専用入口
+    /// [`gemm_blis_parallel_with_blocks`] を経由する必要がある（本テストが `gemm_blis_parallel` を直接呼ぶと共有経路を
+    /// 一切経由せず回帰検証が失効する）。
     #[test]
     fn gemm_blis_parallel_matches_naive_bit_exact_when_tasks_fewer_than_threads() {
         let (m, n, k) = (10, 130, 40);
@@ -4997,13 +4587,9 @@ mod tests {
             (600, 700, 300),
             (512, 256, 128),
         ];
-        // 検証対象の BlockSizes 候補（レビュー指摘 #564: 既定値のみでは
-        // `gemm_blis_with_kernel_and_blocks`／`gemm_blis_parallel_with_blocks`
-        // が新規に開放した非既定 blocks 経路の upper bound 不変条件を
-        // 検証できない）。既定値・MC/KC/NC 境界を跨ぐ小さめの値・firestorm
-        // 参照値近傍（実機スイープ候補として想定される大きめの値）を含める。
-        // この不変条件が破れた場合の失敗モードは `gemm_blis_region` 内での
-        // スライスインデックスパニックであり、境界を跨ぐ値でこそ検知できる。
+        // 検証対象の BlockSizes 候補（既定値のみでは `gemm_blis_with_kernel_and_blocks`／`gemm_blis_parallel_with_blocks` の
+        // 非既定 blocks 経路の upper bound 不変条件を検証できない）。既定値・MC/KC/NC 境界を跨ぐ小さめの値・firestorm 参照値近傍の
+        // 大きめの値を含める。不変条件が破れると `gemm_blis_region` 内でスライスインデックスパニックになり、境界を跨ぐ値でこそ検知できる。
         let blocks_candidates: [BlockSizes; 3] = [
             default_blocks(),
             BlockSizes {
@@ -5505,23 +5091,10 @@ mod tests {
             samples[samples.len() / 2]
         }
 
-        // #753 レビュー指摘（Bugbot／codex-review）: 本ハーネスは実機
-        // （Apple M4 Max）実行時の性能ゲート判断材料のため、
-        // `dispatch_region`（aarch64 版）が実際に選ぶ `NeonKernel`
-        // （MR=8・NR=12。#559）の値で `detected_blocks()` を評価する
-        // 必要がある。従来 `ScalarKernel` の MR/NR（4×4）を渡していたが、
-        // これは実行される `run_detected`／`run_2d`（いずれも
-        // `gemm_blis_parallel_*_with_blocks` 経由で aarch64 上は常に
-        // `NeonKernel` を実行する）のカーネル形状と乖離しており、
-        // KC = (L1/2)/(4*(mr+nr)) の算出結果が実カーネルに対して最適化
-        // されない値になっていた（本番 3 公開関数の既定 `default_blocks()`
-        // は MR/NR に依存しない固定定数〈本ファイル冒頭ドキュメント参照〉
-        // のため無関係）。他 arch でも `cargo test`（`--ignored` を渡さない
-        // 通常実行時含む）が本関数をコンパイル対象に含むため、
-        // `NeonKernel` 型自体が存在しない非 aarch64 では `ScalarKernel` の
-        // 値へフォールバックする（本ハーネス自体が Apple M4 Max 実機専用
-        // のため非 aarch64 での実行は想定外＝フォールバック値は計測結果に
-        // 影響しない）。
+        // 本ハーネスは実機（Apple M4 Max）の性能ゲート判断材料のため、`dispatch_region`（aarch64 版）が実際に選ぶ
+        // `NeonKernel`（MR=8・NR=12）の値で `detected_blocks()` を評価する（KC = (L1/2)/(4*(mr+nr)) の算出を実行される
+        // カーネル形状に合わせる。本番 3 公開関数の既定 `default_blocks()` は MR/NR に依存しない固定定数のため無関係）。
+        // `NeonKernel` 型が存在しない非 aarch64 では `ScalarKernel` の値へフォールバックする（M4 Max 実機専用のため計測結果に影響しない）。
         #[cfg(target_arch = "aarch64")]
         let (mr, nr) = (microkernel::NeonKernel::MR, microkernel::NeonKernel::NR);
         #[cfg(not(target_arch = "aarch64"))]
@@ -5543,15 +5116,10 @@ mod tests {
                 gemm_blis_parallel(a, b, &mut c, m, n, k).unwrap();
                 start.elapsed().as_secs_f64()
             }
-            // #753 レビュー指摘（codex-review P2）: `gemm_blis_parallel_with_blocks`
-            // は実タスク数が 2 以上のとき常に `dispatch_shared_b`（B パネル
-            // 共有経路。#750・本番未採用）を経由するため、これを A/B 計測に
-            // 使うと「キャッシュ検出由来の MC/KC/NC 変更」に「B packing
-            // 戦略の変更」が混入し、受け入れ条件 2（実機 5 回中央値での
-            // 非劣化確認）の判断材料として解釈できなくなる。本関数は
-            // `gemm_blis_parallel`（本番公開入口）と同じ分配（`panel_rows`
-            // 静的パネル分割）・同じ dispatch（`dispatch_region`。B パネル
-            // 共有なし）を用い、`blocks` だけを差し替えることで、比較対象を
+            // `gemm_blis_parallel_with_blocks` は実タスク数 2 以上で常に `dispatch_shared_b`（B パネル共有経路。本番未採用）を
+            // 経由し、「キャッシュ検出由来の MC/KC/NC 変更」に「B packing 戦略の変更」が混入して受け入れ条件 2（実機 5 回中央値での
+            // 非劣化確認）の判断材料にならない。本関数は `gemm_blis_parallel`（本番公開入口）と同じ分配（`panel_rows` 静的パネル分割）・
+            // 同じ dispatch（`dispatch_region`。B パネル共有なし）を用い `blocks` だけを差し替え、比較対象を
             // 「キャッシュ検出の効果」のみに限定する。
             fn run_detected(
                 a: &[f32],
@@ -5870,8 +5438,7 @@ mod tests {
         ));
     }
 
-    /// イシュー #4165: SME 既定 ON（[`SME_PRODUCTION_ENABLED`] = `true`。#4156 ADOPT・
-    /// 2026-11-13 所有者承認）の契約のドリフト検出。確定しきい値 (256, 256, 64) の固定、
+    /// SME 既定 ON（[`SME_PRODUCTION_ENABLED`] = `true`）の契約のドリフト検出。確定しきい値 (256, 256, 64) の固定、
     /// および適格形状では [`sme_kernel_for_shape`] が SME 搭載ホストでのみ `Some`、
     /// 非搭載ホスト（GB10 等）では `None`（NEON fallback）であること、形状外は常に `None`
     /// であることを表明する。ロールバック時は本テストを反転する。
@@ -6975,49 +6542,20 @@ mod tests {
         );
     }
 
-    /// A/B 一括計測ハーネス（イシュー #1041。実機セッションで実行する
-    /// 想定。値は本 PR の採用根拠にしない。x86_64 ローカルでの smoke
-    /// 実行は sanity 目的のみ）。`#[ignore]` のため通常 CI では実行
-    /// されない。5 回独立実行の中央値は呼び出し側運用（既存ベンチ
-    /// テストと同方針。`docs/perf/cpu-gemm-candle-cpu-retune.md` 参照）。
-    ///
-    /// 候補間の計測順序はサンプル単位でローテーションする（PR #1075
-    /// codex-review 指摘）。固定順で候補ごとに一括計測すると、5 回
-    /// 独立実行してもプロセス内の測定順序自体は毎回同じになるため、
-    /// キャッシュ状態・周波数ブースト・サーマルスロットリングの影響が
-    /// 常に同じ候補（例: 常に 1 番目に測る RowPanel）へ偏る順序バイアスが
-    /// 生じ、実機採用ゲートで候補間の性能差を誤判定しうる。本関数は
-    /// ウォームアップ・本計測いずれもサンプル単位で全候補を round-robin
-    /// 実行し、走査開始位置を反復ごとに 1 つずつずらす（`rotate`）ことで、
-    /// どの候補も「常に先頭」「常に末尾」に固定されないようにする。
-    /// A/B 一括計測ハーネス（[`gemm_blis_variant_ab_1024_2048`]・
-    /// [`gemm_blis_variant_ab_4096`]）共有のヘルパー群。イシュー #1041 で
-    /// `gemm_blis_variant_ab_1024_2048` のローカル関数として導入したものを、
-    /// 4096 計測（イシュー #1141。`docs/perf/cpu-gemm-candle-cpu-retune.md`
-    /// §5 手順 5・#1144 の 4096 非劣化ゲートの分子を供給する）と重複させない
-    /// ためテストモジュール直下（`#[cfg(test)]` 限定）へ引き上げた。挙動は
-    /// 変更しない（値は本番採否の入力であり、本番経路〈`gemm_blis_parallel`・
-    /// `gemm_blis_bias_act_parallel`〉は変更しない）。
+    /// 中央値。A/B 一括計測ハーネス（[`gemm_blis_variant_ab_1024_2048`]・[`gemm_blis_variant_ab_4096`]）共有のヘルパー群の
+    /// 1 つ（`#[cfg(test)]` 限定）で、実機セッションで `#[ignore]` 実行する。5 回独立実行の中央値は呼び出し側運用
+    /// （`docs/perf/cpu-gemm-candle-cpu-retune.md` §5）。値は本番採否の入力であり、本番経路は変更しない。
     fn median(mut xs: Vec<f64>) -> f64 {
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         xs[xs.len() / 2]
     }
 
-    /// `candidates`（`(GemmDriverVariant, BlockSizes)` の組）の全候補を
-    /// 1 プロセス内で計測するが、ウォームアップ・本計測ともサンプル単位で
-    /// round-robin し、走査開始位置を反復ごとにローテーションする。これに
-    /// より「候補 X は常に他候補より先に（＝周波数ブースト前や熱の低い
-    /// 状態で）測られる」といった順序バイアスを均す（PR #1075 codex-review
-    /// 指摘）。戻り値は `candidates` と同じ順序の中央値 GFLOP/s。
-    ///
-    /// イシュー #1315（KC 再スイープ）で [`run_variants_interleaved`]
-    /// （`variant` のみを変え `blocks` は常に [`default_blocks`] 固定）から
-    /// 一般化した。`blocks` も候補ごとに変えられるようにすることで、KC の
-    /// ような `BlockSizes` フィールド単位のスイープを同一ハーネスで計測
-    /// できる（`GemmDriverVariant` に KC 専用 variant を追加しない設計判断は
-    /// 計画 §1.4-2 を参照。KC は driver の分岐ロジックではなく
-    /// `gemm_blis_parallel_variant` へ渡す `blocks` 引数のパラメータに過ぎ
-    /// ないため）。
+    /// `candidates`（`(GemmDriverVariant, BlockSizes)` の組）の全候補を 1 プロセス内で計測する。ウォームアップ・本計測とも
+    /// サンプル単位で round-robin し、走査開始位置を反復ごとにローテーションして、「候補 X は常に先に（周波数ブースト前や
+    /// 熱の低い状態で）測られる」順序バイアスを均す。戻り値は `candidates` と同じ順序の中央値 GFLOP/s。`blocks` も候補ごとに
+    /// 変えられ、KC のような `BlockSizes` フィールド単位のスイープを同一ハーネスで計測できる（`GemmDriverVariant` に
+    /// KC 専用 variant は追加しない。KC は driver の分岐ではなく `gemm_blis_parallel_variant` へ渡す `blocks` 引数の
+    /// パラメータに過ぎないため。計画 §1.4-2）。
     fn run_candidates_interleaved(
         candidates: &[(GemmDriverVariant, BlockSizes)],
         a: &[f32],
@@ -7535,7 +7073,7 @@ mod tests {
     }
 
     /// [`run_candidates_interleaved`] と同じ round-robin＋反復ごとの開始
-    /// 位置ローテーション方式（PR #1075 codex-review 指摘・順序バイアス
+    /// 位置ローテーション方式（順序バイアス
     /// 対策）を [`AbCandidate`] へ適用したもの。戻り値は `candidates` と
     /// 同じ順序の中央値 GFLOP/s。
     fn run_ab_candidates_interleaved(

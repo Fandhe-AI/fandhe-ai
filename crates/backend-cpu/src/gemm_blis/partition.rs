@@ -1,37 +1,21 @@
-//! 2 次元タイルジョブ分配（イシュー #753・§3.2）の純関数群。
+//! 2 次元タイルジョブ分配の純関数群。
 //!
-//! 現行の並列経路（[`super::gemm_blis_parallel`]）は C を行方向へ
-//! `m.div_ceil(num_threads)` 行ずつの静的パネルへ分割する
-//! （`par_chunks_mut(panel_rows * n)`）。この方式は MC タイル境界と
-//! パネル境界が一致しないため、MC タイル数が `num_threads` で割り切れ
-//! ない形状では端数タイルが特定 worker へ偏る（#753 実装計画 §3.2）。
+//! 静的行パネル分割（[`super::gemm_blis_parallel`]。C を `m.div_ceil(num_threads)` 行ずつの
+//! `par_chunks_mut` へ分ける）は MC タイル境界とパネル境界が一致せず、MC タイル数が `num_threads` で
+//! 割り切れない形状で端数タイルが特定 worker へ偏る。本モジュールはその是正用に 2 つを提供する。
 //!
-//! 本モジュールはこの偏りを是正するための 2 段階の純関数を提供する:
+//! 1. [`tile_grid`]: M×N を MC×NC 単位のミニタイルへ区切る 2 次元ジョブ空間（重複なし・被覆完全。
+//!    `mod tests` で検証）。
+//! 2. [`row_ranges_for_workers`]: MC タイル**数**を [`split_evenly`] で worker 数へ均等分配し、行範囲
+//!    （連続区間）へ変換する。
 //!
-//! 1. [`tile_grid`]: M×N を MC×NC 単位のミニタイルへ区切った 2 次元
-//!    ジョブ空間そのもの（イシューが指す「2 次元タイルジョブ分配」の
-//!    対象空間）。重複なし・被覆完全であることを `mod tests` で検証する。
-//! 2. [`row_ranges_for_workers`]: MC タイル**数**を [`split_evenly`]
-//!    （gemm crate `gemm.rs` の n_jobs 分配方式を参照した均等割り）で
-//!    worker 数へ分配してから、行範囲（連続区間）へ変換する。
+//! ## unsafe を使わない設計判断
 //!
-//! ## unsafe を使わない設計判断（PR #766 の教訓の反映）
-//!
-//! [`tile_grid`] が表す (行タイル, 列タイル) の完全な 2 次元ジョブ空間を
-//! worker へ非連続に分配する実装（gemm crate 本来の方式）は、C への
-//! 書き込みが行方向にも列方向にも入り組むため、`&mut [f32]` の借用検査を
-//! 素朴には満たせず生ポインタ経由の `unsafe` ラッパーが必要になる。
-//! PR #766 で「常に不活性な sysctl FFI」が P0/P1 指摘で撤去された経緯を
-//! 踏まえ、`.claude/rules/coding-rust.md`「`unsafe` は FFI 境界等の
-//! 必要最小限に留める」方針との整合を優先し、#753 では **列方向は各
-//! worker が担当行範囲の全列を内部で処理する（既存の
-//! [`super::gemm_blis_ic_loop`]／[`super::gemm_blis_region`] がそのまま
-//! 対応する）行方向のみの安全な分配**を採用する（[`row_ranges_for_workers`]）。
-//! [`tile_grid`] は「偏りなく被覆する 2 次元ジョブ空間」という設計上の
-//! 前提を独立に検証するための純関数として残し、実行時分配（安全な
-//! `split_at_mut` 連鎖。[`super::gemm_blis_parallel_2d_with_blocks`]）とは
-//! 別に単体テストする。設計判断の詳細は
-//! `docs/perf/cpu-gemm-runtime-cache-detect.md` を参照。
+//! [`tile_grid`] の完全な 2 次元ジョブ空間を worker へ非連続に分配すると、`&mut [f32]` の借用検査を
+//! 満たせず生ポインタ経由の `unsafe` が必要になる。`.claude/rules/coding-rust.md`「`unsafe` は必要最小限」
+//! を優先し、列方向は各 worker が担当行範囲の全列を処理する行方向のみの安全な分配
+//! （[`super::gemm_blis_parallel_2d_with_blocks`] の `split_at_mut` 連鎖）を採る。[`tile_grid`] は設計上の
+//! 前提を独立に検証する純関数として残す（詳細: `docs/perf/cpu-gemm-runtime-cache-detect.md`）。
 
 use std::ops::Range;
 
