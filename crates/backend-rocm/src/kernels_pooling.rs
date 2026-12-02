@@ -1,5 +1,4 @@
-//! MaxPool2d／AvgPool2d／AdaptiveAvgPool2d の HIP カーネルソース（`backend-cuda::kernels_pooling` の
-//! 移植。イシュー #3438・分解案 R7）。
+//! MaxPool2d／AvgPool2d／AdaptiveAvgPool2d の HIP カーネルソース（`backend-cuda::kernels_pooling` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_pooling_source`]）。呼び出し元は `pooling.rs`。
 //! 3 本のカーネルを 1 ソース（1 module）にまとめ、前置する `#define` は `BLOCK_DIM` のみ。
@@ -20,8 +19,8 @@
 //!
 //! # REQ-8
 //! `idx < numel` を維持し、添字は `long long` で計算する。`in` は `0 <= h < h_in && 0 <= w < w_in` を確かめて
-//! から読む（padding 位置はスキップ）。adaptive は CUDA が窓の式の性質に頼る窓端を、`h_end`／`w_end` の手動
-//! クランプで明示的に守る（有効な入力では値は変わらない）。
+//! から読む（padding 位置はスキップ）。adaptive は窓端を `h_end`／`w_end` の手動クランプで明示的に守る
+//! （有効な入力では値は変わらない）。
 
 use crate::error::RocmError;
 use crate::kernel_source::KernelSource;

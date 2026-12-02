@@ -1,32 +1,30 @@
-//! `RocmBackendOps` の GEMM 派生 4 メソッドの結線（イシュー #3442・分解案 R11）。
+//! `RocmBackendOps` の GEMM 派生 4 メソッドの結線。
 //!
 //! 対象: `gemm_resident_rhs`・`gemm_resident_lhs`・`gemm_fp32_strict_into`・`linear_forward_device`。
 //! 役割: `ops.rs` の `BackendOps` impl から 1 行で呼ばれ、(1) HIP に触れる前の形状・ハンドル検査
 //! （`DeviceMismatch`／`ShapeMismatch`／`InvalidArgument`。ROCm 非搭載環境でも型付きエラーを検査できる
-//! ように、`DeviceUnavailable` より前に確定する。PR #1781 の教訓・`ops/ew.rs` と同じ）、(2) 退化形状
+//! ように、`DeviceUnavailable` より前に確定する。`ops/ew.rs` と同じ）、(2) 退化形状
 //! （空・`k == 0`）の早期リターン、(3) engine（Hip／テストの HostModel）の分岐、(4) `Tensor`／
 //! `DeviceBuffer` の組み立て、を担う。カーネル起動そのものは `gemm_bias_act.rs` の `RocmGemmBiasAct`。
 //!
-//! # 呼び出し元と CUDA との対応
-//! 呼び出し元は autodiff の `DeviceParamStore`（resident forward／backward・勾配の staging 直書き・
-//! 推論チェーン）。CUDA 版 `backend-cuda::ops` の同名メソッドと同じ検査順序・同じエラー種別にした。
-//! 4 メソッドとも**ホストへ黙ってフォールバックしない**（常駐オペランドを download して委譲すると
-//! trait doc の D2H 排除契約を破る。security.md A08）。`Unsupported` は未知の `Activation` だけ。
-//!
-//! # 継承するメソッド
-//! `gemm_resident_rhs_act` は既定（`gemm_resident_rhs` → `relu`）のまま継承する。`*_tracked` と
-//! `gemm_fp32_strict_into_with_bias_reduce_tracked` も既定のまま: ROCm は呼び出しごとに同期するので
-//! 遅延失敗トークンを要さない（CPU／CUDA と同じ判断。なお CUDA は #3204 で
-//! `gemm_fp32_strict_into_with_bias_reduce_tracked` を専用化したが、ROCm は bias 縮約の専用化を行わない）。`gemm_bias_act` の専用化は行わない
-//! （既定の合成で正しい。融合は性能だけの差で、被覆計画 §9 の R11 記録に申し送る）。
+//! # 契約
+//! - 呼び出し元は autodiff の `DeviceParamStore`（resident forward／backward・勾配の staging 直書き・
+//!   推論チェーン）。検査順序とエラー種別は `backend-cuda::ops` の同名メソッドと同じ。
+//! - 4 メソッドとも**ホストへ黙ってフォールバックしない**（常駐オペランドを download して委譲すると
+//!   trait doc の D2H 排除契約を破る。security.md A08）。`Unsupported` は未知の `Activation` だけ。
+//! - `gemm_resident_rhs_act` は既定（`gemm_resident_rhs` → `relu`）のまま継承する。`*_tracked` と
+//!   `gemm_fp32_strict_into_with_bias_reduce_tracked` も既定のまま: ROCm は呼び出しごとに同期するので
+//!   遅延失敗トークンを要さない。`gemm_bias_act` の専用化は行わない（既定の合成で正しい。融合は
+//!   性能だけの差）。
 //!
 //! # 到達性
-//! `memory_ops()` は R0 の方針で `None` のままなので、crate の外から ROCm の `DeviceBuffer` は作れない
-//! （`ops/ew.rs` の R2 と同じ制約。facade 結線〈#3853〉後も変わらず、常駐経路を外へ開くのは別承認）。判別は `downcast_handle::<RocmBufferHandle>()` の型だけで
-//! 行う。テストは `upload_resident`／`download_resident` で組み立てる。
+//! `memory_ops()` は `None` のままなので、crate の外から ROCm の `DeviceBuffer` は作れない
+//! （`ops/ew.rs` と同じ制約。常駐経路を外へ開くのは別承認）。判別は
+//! `downcast_handle::<RocmBufferHandle>()` の型だけで行う。テストは `upload_resident`／
+//! `download_resident` で組み立てる。
 //!
 //! # 数値契約
-//! 主ループは R0 の GEMM とバイト同一（FMA・k 昇順・単一アキュムレータ）で、bias は 1 回の加算、
+//! 主ループは基本の GEMM とバイト同一（FMA・k 昇順・単一アキュムレータ）で、bias は 1 回の加算、
 //! ReLU は `x > 0 ? x : 0`。よって `gemm` → `add` → `relu` の合成と bit 一致する。長軸縮約はなく
 //! `f64` アキュムレータ契約は対象外。
 

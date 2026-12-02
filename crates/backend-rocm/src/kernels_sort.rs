@@ -1,11 +1,10 @@
-//! sort／topk の HIP カーネルソース（`backend-cuda::kernels_sort` の移植。イシュー #3439・
-//! 分解案 R8）。
+//! sort／topk の HIP カーネルソース（`backend-cuda::kernels_sort` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_sort_source`]）。呼び出し元は `sort.rs`。
 //! 3 本のカーネルを 1 ソース（1 module）にまとめ `#define BLOCK_DIM` のみ前置する。
 //! shape 由来の値（lines・dim_size・inner・padded・out_len 等）はソースへ入れず、カーネル引数で渡す（A03）。
 //!
-//! # アルゴリズム（CUDA 版と同一）
+//! # アルゴリズム
 //! 1. `sort_build_keys_u64`: 各ライン（`dim` 軸に沿った 1 本）を `padded`（2 のべき乗）長の 64bit
 //!    合成キー配列へ展開する。上位 32bit は値キー（NaN は `0xFFFFFFFF`＝最大、±0 は同値、それ以外は
 //!    符号に応じたビット反転で全順序化。降順は `~vk`）、下位 32bit は元添字（安定化）。パディング域は

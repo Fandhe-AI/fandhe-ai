@@ -1,5 +1,5 @@
-//! デバイス常駐 KV（K-3）の HIP ソース（`backend-cuda::kernels_paged_kv` の移植。イシュー #3443・
-//! 分解案 R12。設計 `docs/device-resident-kv-paged-attention-design.md` §3〜§5）。
+//! デバイス常駐 KV の HIP ソース（`backend-cuda::kernels_paged_kv` の移植。設計
+//! `docs/device-resident-kv-paged-attention-design.md` §3〜§5）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_paged_kv_source`]）。呼び出し元は `paged_kv.rs` の
 //! `RocmPagedKv`。2 本のカーネル（append・attention）を 1 ソース（1 module）にまとめ、数値の `#define`
@@ -7,55 +7,36 @@
 //! テーブルは引数／デバイスバッファで渡しソースへ入れない）。
 //!
 //! # `paged_kv_append_f32`
-//!
-//! 1 スレッドが 1 要素（行 `r`・成分 `e`）を担当し grid-stride で回す。行 `r` の書き先はスロット写像
-//! `slot_mapping[r]`（= `block_id · block_size + pos % block_size`）。重複スロットはホスト検証
-//! （`tensor-core::validate_paged_kv_append`）で拒否済みなので書き込みは競合しない。
+//! 1 スレッドが 1 要素（行 `r`・成分 `e`）を担当し grid-stride で回す。書き先はスロット写像
+//! `slot_mapping[r]`。重複スロットはホスト検証（`tensor-core::validate_paged_kv_append`）で拒否済みなので競合しない。
 //!
 //! # `paged_attention_f32` と縮約順序（REQ-2）
-//!
 //! 1 query 行 `(b, h, i)` に 1 block（[`PAGED_ATTENTION_BLOCK_DIM`] スレッド）を割り当てる。
-//!
 //! 1. score: スレッド `t` が `j = t, t + T, …` を受け持ち、`(q · scale)` を `Dh` 方向に `__builtin_fmaf` で
-//!    **逐次**累積する（CPU 参照の `(qv * scale).mul_add(kv, acc)` と同順）。結果は作業バッファへ
-//! 2. max: thread 0 が `j` の論理順に逐次で求める
-//! 3. exp: 並列に `expf(s − max)`。**和は thread 0 が `j` の論理順に逐次**で足す
-//! 4. 加重和: スレッド `d` が出力成分 `d` を受け持ち、`j` を論理順にたどって `o = fmaf(p, v, o)`
-//!    （`p = w / sum`）で累積する
+//!    **逐次**累積する（CPU 参照の `(qv * scale).mul_add(kv, acc)` と同順）
+//! 2. max・和: thread 0 が `j` の論理順に逐次で求める（`expf(s − max)` は並列）
+//! 3. 加重和: スレッド `d` が出力成分 `d` を受け持ち、`j` を論理順に `o = fmaf(p, v, o)`（`p = w / sum`）で累積する
 //!
-//! `j` 軸は単一の連続ループ、`Dh` 軸も逐次の FMA なので、REQ-2 の「結合順序が単一の連続 K ループと異なる
-//! カーネル」には当たらず、統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）をそのまま適用する。
+//! 結合順序は CPU 参照と同じ単一の連続ループなので、統一複合判定（相対 1e-3 未満 または絶対 1e-5 未満）を
+//! そのまま適用する。
 //!
-//! # wave 幅・shuffle について（被覆計画の訂正）
-//!
-//! 被覆計画 §4 #101・#103 の「shfl を使う 1 か所」は現行 CUDA ソースと一致しない。カーネル本体は
-//! `__shfl` を使わず、`j` 軸の並列リダクションも持たない（`__shfl` は CUDA 側テストの禁止リストに現れる
-//! だけ）。wave 幅への依存は block 寸法だけで、attention 128・append 256 はいずれも 64 の倍数のため
-//! wave64（MI300X）・wave32 とも端数 wave を作らない。よって `WarpGeometry` は使わない。
-//!
-//! # FMA・`f64` 契約
-//!
+//! # wave 幅・FMA・`f64` 契約
+//! `__shfl` も `j` 軸の並列リダクションも使わず、wave 幅への依存は block 寸法（attention 128・append 256 は
+//! いずれも 64 の倍数）だけなので `WarpGeometry` は使わない。
 //! ソース先頭に `#pragma clang fp contract(off)` を置き、暗黙の FMA 縮約を止める（CPU 参照は縮約しない）。
-//! 意図した FMA は CPU の `f32::mul_add` と同じ 2 か所（score・加重和）だけで `__builtin_fmaf` で明示する。
-//! 本件は正規化統計でも勾配の長軸縮約でもなく、CUDA・CPU 参照とも f32 の逐次和なので、`f64`
-//! アキュムレータ契約（coding-rust.md）は**該当しない**。
+//! 意図した FMA は CPU の `f32::mul_add` と同じ 2 か所（score・加重和）だけ。f32 の逐次和なので `f64`
+//! アキュムレータ契約（coding-rust.md）は該当しない。
 //!
 //! # REQ-8
-//!
-//! - append: `idx < total`（grid-stride 条件）に加え `r < rows`・`e < embed_dim`・`slot < pool_rows` を手動で
-//!   検査し、範囲外なら書かずに抜ける
-//! - attention: ブロックテーブルの添字（`j / block_size < max_blocks_per_seq`）・ブロック ID
-//!   （`< num_blocks`。番兵 `0xFFFFFFFF` はここで拒否）・`seq_len` の範囲（`L_new <= seq_len`・
-//!   `limit <= s_stride`）を score 段・加重和段の両方で検査し、違反時は出力へ **NaN** を書く（ホストで
-//!   検査済みのため通常は到達しない多層防御。黙ってゼロにはしない）
+//! - append: `idx < total` に加え `r < rows`・`e < embed_dim`・`slot < pool_rows` を手動で検査し、範囲外なら書かずに抜ける
+//! - attention: ブロックテーブルの添字・ブロック ID（`< num_blocks`。番兵 `0xFFFFFFFF` はここで拒否）・`seq_len` の
+//!   範囲を score 段・加重和段の両方で検査し、違反時は出力へ **NaN** を書く（ホストで検査済みのため通常は
+//!   到達しない多層防御。黙ってゼロにはしない）
 //! - インデックス計算は 64bit（`long long`）。ベクトル化ロードは使わない
 //!
-//! # 引数型
-//!
-//! `launch::ArgKind` に符号なし 32bit がないため、CUDA 版の `unsigned int num_blocks` は
-//! `long long num_blocks`（`Arg::I64`）に変えた。`PagedKvLayout::recheck` は `num_blocks < u32::MAX` しか
-//! 保証せず `int` には収まらないため、`int` にはしない。カーネル内の比較は `(long long)id >= num_blocks`
-//! で、番兵 `0xFFFFFFFF` も確実に拒否される。
+//! `launch::ArgKind` に符号なし 32bit がないため `num_blocks` は `long long`（`Arg::I64`）で渡す
+//! （`PagedKvLayout::recheck` は `num_blocks < u32::MAX` しか保証せず `int` に収まらない）。
+//! 比較は `(long long)id >= num_blocks` で、番兵 `0xFFFFFFFF` も確実に拒否される。
 
 use crate::error::RocmError;
 use crate::kernel_source::KernelSource;

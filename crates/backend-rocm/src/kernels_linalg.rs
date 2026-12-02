@@ -1,6 +1,5 @@
 //! 線形代数（部分ピボット LU 分解・前進／後退代入）の HIP カーネルソース生成
-//! （`backend-cuda::kernels_linalg` の移植。イシュー #3444・親 #3150・設計判断記録
-//! `docs/backend-gpu-linalg-decision.md` §4・§10）。
+//! （`backend-cuda::kernels_linalg` の移植。設計判断記録 `docs/backend-gpu-linalg-decision.md` §4・§10）。
 //!
 //! 役割: HIPRTC へ渡すソース文字列の唯一の生成元（LU 系）。静的テンプレートに、`const u32`
 //! の block 次元だけを `#define` として前置する（文字列入力は受けない。A03）。
@@ -9,29 +8,23 @@
 //! 分解系 3 カーネルは `kernels_linalg_factor.rs`（同じ [`LinalgSource`] を使う）。
 //!
 //! # 意味論の正
-//!
 //! `crates/backend-cpu/src/linalg.rs::{lu_decompose, forward_substitute_unit,
 //! backward_substitute}`（`f64` 逐次実装）。ピボットは「列 k の行 k..n で `|a|` 厳密最大・
 //! 同値は最小添字・NaN は選ばれない」、ピボットが厳密 `0.0` なら特異、`factor == 0.0` の行は
 //! 更新を飛ばす（`x - 0*inf` の NaN を避けて CPU と一致させるため）。
 //!
-//! # FMA 契約（CUDA 版との差分）
-//!
-//! CPU の線形代数参照実装は `mul_add` を使わない。CUDA 版は `--fmad` 既定 ON のため
-//! `__dmul_rn` 等の非縮約 intrinsic で書いたが、HIP-Clang の contraction 既定は異なり、
+//! # FMA 契約
+//! CPU の線形代数参照実装は `mul_add` を使わない。`__dmul_rn` 等の非縮約 intrinsic は、
 //! `__d*_rn` が HIPRTC の暗黙ヘッダ内の通常演算子として定義されていると、ソース先頭の pragma は
-//! その内部の演算に効かず縮約の保証が取れない。そこで本ソースは安全側の形（Metal の linalg と
+//! その内部の演算に効かず縮約の保証が取れない。そこで安全側の形（Metal の linalg と
 //! 同じ先例）を採る: 先頭に `#pragma clang fp contract(off)` を置き、演算は素の `*`・`+`・`-`・`/`
-//! と正しく丸める `sqrt`（double）で書く。`fma(`・`__builtin_fma*` は使わない
-//! （matmul 系の FMA 契約〈`__builtin_fmaf`〉は線形代数には適用しない別の軸。
-//! `.claude/rules/coding-rust.md`）。実命令（`v_fma_f64` の不在）の確認は実機・オフライン
-//! コンパイル診断（#3159 段 B）へ申し送る。
+//! と正しく丸める `sqrt`（double）で書く。`fma(`・`__builtin_fma*` は使わない（matmul 系の
+//! `__builtin_fmaf` の FMA 契約は線形代数には適用しない別の軸。`.claude/rules/coding-rust.md`）。
+//! 実命令（`v_fma_f64` の不在）の確認は実機・オフラインコンパイル診断へ申し送る。
 //!
 //! # 構成・REQ-8・wave64
-//!
-//! LU は 1 行列 = 1 thread block（`__syncthreads` 以外の block 間同期を要しない）。代入は
-//! 1 スレッド = 右辺 1 列。全ループ・スレッド添字に手動境界チェックを維持する
-//! （`.claude/rules/coding-rust.md`）。warp 幅依存の命令は使わず（共有メモリの木構造縮約と
+//! LU は 1 行列 = 1 thread block。代入は 1 スレッド = 右辺 1 列。全ループ・スレッド添字に手動境界
+//! チェックを維持する（`.claude/rules/coding-rust.md`）。warp 幅依存の命令は使わず（共有メモリの木構造縮約と
 //! `__syncthreads` のみ）、block 次元は 64 の倍数かつ 2 のべき乗（const assert で固定）のため
 //! wave64（MI300X）でそのまま正しい。
 

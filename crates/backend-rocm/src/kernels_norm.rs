@@ -1,26 +1,22 @@
 //! 正規化 6 メソッド（rmsnorm・layer_norm・両 backward・batch_norm の train/infer）の HIP カーネル
-//! ソース（`backend-cuda` の `kernels_rmsnorm.rs`〈`RMSNORM_F32_TWOPASS`〉・`kernels_layer_norm.rs`・
-//! `kernels_norm_backward.rs`・`kernels_batch_norm.rs` の移植。イシュー #3437・分解案 R6・親 #3150）。
+//! ソース（`backend-cuda` の `kernels_rmsnorm.rs`・`kernels_layer_norm.rs`・`kernels_norm_backward.rs`・
+//! `kernels_batch_norm.rs` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_norm_source`]）。呼び出し元は `norm.rs` の
 //! `RocmNorm::new`。8 本のカーネルを 1 ソース（1 module）にまとめ、`WarpGeometry` の `#define`
 //! （`WARP_SIZE`・`WARP_HALF`・`WARP_SHFL_XOR`）と `BLOCK_DIM` だけを前置する（A03。shape・eps・
 //! has_weight など実行時の値はカーネル引数で渡し、ソースへは入れない）。
 //!
-//! # 構成（CUDA 版との差分。性能最適化は #3159 以降へ送る）
-//! - 行・チャネル単位のカーネルは「1 block = 1 wave（`WARP_SIZE` スレッド）= 1 行（1 チャネル）」の
-//!   1 対 1 マッピング（grid = `rows`／`c`）で、縮約は wave 内 butterfly だけ。縮約 lane は物理幅に
-//!   よらず論理 32 lane（`LOGICAL_LANES`。lane `l` が `i = l, l+32, …` を逐次蓄積し offset 16 → 1 の
-//!   butterfly。wave64 の上位 32 lane は部分和 0 で、最後に下位 lane の結果を受け取る）。CPU／autodiff
-//!   参照と結合順序を揃え、符号付き（相殺）縮約でも REQ-2 の統一複合判定を保つ。共有メモリ・
-//!   `__syncthreads()` は使わない。CUDA の persistent grid・`float4` ベクトル化・SMEM 常駐
-//!   （`RMSNORM_F32_TWOPASS` の最適化）は持ち込まない（正しさを優先。性能は保証しない）。
-//! - wave 幅依存の定数（`i += 32`・`offset = 16`・`0xffffffffu`・`__shfl_xor_sync`・`__syncwarp`）は
-//!   `WARP_SIZE`・`WARP_HALF`・`WARP_SHFL_XOR` に置き換える（CDNA = 64・RDNA = 32。
+//! # 構成
+//! - 行・チャネル単位のカーネルは「1 block = 1 wave（`WARP_SIZE` スレッド）= 1 行（1 チャネル）」
+//!   （grid = `rows`／`c`）で、縮約は wave 内 butterfly だけ。縮約 lane は物理幅によらず論理 32 lane
+//!   （`LOGICAL_LANES`。lane `l` が `i = l, l+32, …` を逐次蓄積し offset 16 → 1 の butterfly。wave64 の
+//!   上位 32 lane は部分和 0）。CPU／autodiff 参照と結合順序を揃え、符号付き（相殺）縮約でも REQ-2 の
+//!   統一複合判定を保つ。共有メモリ・`__syncthreads()` は使わない。
+//! - wave 幅依存の定数は `WARP_SIZE`・`WARP_HALF`・`WARP_SHFL_XOR` で表す（CDNA = 64・RDNA = 32。
 //!   `docs/backend-rocm-ops-coverage-plan.md` §6）。早期 return は `row >= rows`／`ch >= c` だけで
 //!   `blockIdx` に依存するため wave 内で一様であり、shfl の全 lane 参加は崩れない。
 //! - dw／dwdb／infer は 1 次元（1 スレッド = 1 列／1 要素。`launch::KernelHost::run`、block = 256）。
-//!   infer は CUDA の grid-stride をやめ gid 方式（他の添字系カーネルと同形）にした。
 //!
 //! # 数値契約（`.claude/rules/coding-rust.md`・変更しない）
 //! - 先頭の `#pragma clang fp contract(off)` で暗黙の積和縮約を止め、積和は `__builtin_fmaf`（f32）・
@@ -28,18 +24,15 @@
 //! - 正規化統計の二乗和は要素を先に f64 へ昇格してから二乗（`__builtin_fma((double)v,(double)v,acc)`）。
 //!   勾配の長軸縮約（dw・db・`dot`・`sum_dxhat`）は要素積を f32 で確定してから f64 へ昇格して蓄積し、
 //!   最終書き出しで f32 へ戻すのは 1 回だけ。
-//! - affine（`x̂·w+b`）は CPU の 4 分岐（`apply_affine`）と同じ分岐にする: (w,b) は `__builtin_fmaf`、
-//!   w のみは `*`、b のみは `+`、なしはそのまま。CUDA 版は常に `fmaf(xhat, wv, bv)` のため -0 の符号だけ
-//!   CPU と異なる。ROCm は CPU と bit 一致する側（signed zero を含む）へ寄せた。
-//! - rmsnorm の `rstd` は CPU の `rmsnorm_row_scalar`／`eval::row_rms_stats` と同じ
-//!   `(float)(1.0 / sqrt(fma(acc, inv_n, eps)))`。
+//! - affine（`x̂·w+b`）は CPU の 4 分岐（`apply_affine`）と同じ分岐にして、-0 の符号まで CPU と bit 一致
+//!   させる: (w,b) は `__builtin_fmaf`、w のみは `*`、b のみは `+`、なしはそのまま。
+//! - rmsnorm の `rstd` は CPU と同じ `(float)(1.0 / sqrt(fma(acc, inv_n, eps)))`。
 //!
 //! # REQ-8・A03
 //! 手動境界チェック（`row >= rows`・`ch >= c`・`i < hidden`／`i < m`・`col >= hidden`・`idx >= numel`）を
-//! 残す。添字・ループカウンタは `long long`（符号付きオーバーフロー回避）。`rsqrtf`・`INFINITY`・
-//! `#include` は使わない。カーネル内コメントは ASCII のみ（HIPRTC への非 ASCII 入力を避ける）。
-//! `__shfl_xor` の double オーバーロードの HIPRTC 実コンパイルと `__builtin_fma` の f64 命令化は
-//! 実機で未確認（#3159）。
+//! 残す。添字・ループカウンタは `long long`。`rsqrtf`・`INFINITY`・`#include` は使わない。カーネル内
+//! コメントは ASCII のみ（HIPRTC への非 ASCII 入力を避ける）。`__shfl_xor` の double オーバーロードの
+//! HIPRTC 実コンパイルと `__builtin_fma` の f64 命令化は実機で未確認。
 
 use crate::error::RocmError;
 use crate::kernel_source::KernelSource;

@@ -1,32 +1,28 @@
 //! デバイス上パラメータ更新（SGD・Adam/AdamW の in-place 更新）の HIP カーネルソース
-//! （`backend-cuda` の `kernels_sgd.rs`・`kernels_adam.rs` の移植。イシュー #3440・分解案 R9・親 #3150）。
+//! （`backend-cuda` の `kernels_sgd.rs`・`kernels_adam.rs` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_optim_source`]）。呼び出し元は `optim.rs` の
 //! `RocmOptim`。2 本のカーネルを 1 ソース（1 module）にまとめ、`#define BLOCK_DIM` だけを前置する
 //! （A03: 静的テンプレート＋検証済み数値のみ。lr・beta などのハイパーパラメータはソースへ入れず
-//! カーネル引数で渡す）。意味論の正は CPU 参照（`backend-cpu` の
-//! `CpuBackendOps::{sgd,adam}_step_device`）で、演算列と項の並びを逐語に揃える。被覆計画は
-//! `docs/backend-rocm-ops-coverage-plan.md` §4・§9。
+//! カーネル引数で渡す）。意味論の正は CPU 参照
+//! （`backend-cpu` の `CpuBackendOps::{sgd,adam}_step_device`）で、演算列と項の並びを逐語に揃える。
+//! 被覆計画は `docs/backend-rocm-ops-coverage-plan.md` §4・§9。
 //!
-//! # 数値契約（CUDA 版からの書き換え点）
-//! - CUDA 版は NVRTC の `--fmad` 既定 ON を避けるため `__fmul_rn`／`__fadd_rn`／`__fsub_rn`／
-//!   `__fdiv_rn` を使っていた。ROCm の先例（`kernels_elementwise.rs` ほか）に従い、ソース先頭の
+//! # 数値契約
+//! - ROCm の先例（`kernels_elementwise.rs` ほか）に従い、ソース先頭の
 //!   `#pragma clang fp contract(off)` で暗黙の FMA 縮約を止め、素の `* + - /` で書く。
 //!   `__f*_rn` は使わない（HIPRTC で通常演算子として定義されていると pragma が効かないため）。
 //! - FMA を使うのは CPU 参照が `f32::mul_add` を使う箇所だけで、`__builtin_fmaf` で明示する。
 //!   SGD は weight_decay・momentum の EMA・nesterov の 3 か所、Adam は coupled の `g_eff`・`m_new`・
-//!   `v_new` の 3 か所。
-//! - `p - lr * g` は CPU が縮約しないので FMA にしない（CUDA の NVRTC では縮約されうるが、ここでは
-//!   `contract(off)` により CPU と同じ 2 回丸めになる）。
+//!   `v_new` の 3 か所。`p - lr * g` は CPU が縮約しないので FMA にしない（2 回丸め）。
 //! - `sqrtf` と `/` は HIP-Clang の既定（正しく丸められる前提。`kernels_scalar_op.rs` の Div・Sqrt と
 //!   同じ立場）。近似 intrinsic（`rsqrtf`・`__fdividef`・`__fsqrt_rn` 等）は使わない。ホストモデルで
-//!   CPU と bit 一致を検証するが、実機での bit 一致は主張せず #3159 で測る。
-//! - 要素ごとの更新で縮約はなく、`f64` アキュムレータ契約（正規化統計・勾配の長軸縮約）は該当しない。
+//!   CPU と bit 一致を検証するが、実機での bit 一致は主張しない。
+//! - 要素ごとの更新で縮約はなく、`f64` アキュムレータ契約は該当しない。
 //!
 //! # use_momentum の決め方
-//! CUDA の `CudaSgd::run` は `velocity.is_some()` から決めるが、CPU 参照は `config.momentum != 0.0`
-//! で決め、momentum 0 なら velocity が渡されても読まず書かない。trait doc と CPU に合わせ、
-//! 呼び出し元（`optim.rs`）は `config.momentum != 0.0` を `use_momentum` として渡す。
+//! CPU 参照は `config.momentum != 0.0` で決め、momentum 0 なら velocity が渡されても読まず書かない。
+//! 呼び出し元（`optim.rs`）は trait doc と CPU に合わせ、`config.momentum != 0.0` を `use_momentum` として渡す。
 //!
 //! # REQ-8
 //! 全カーネルが `gid >= numel` を検査してから読み書きする。添字は `long long`。ブロックは

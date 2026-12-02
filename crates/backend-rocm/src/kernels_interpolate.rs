@@ -1,5 +1,4 @@
-//! interpolate（nearest・bilinear）の HIP カーネルソース（`backend-cuda::kernels_interpolate` の
-//! 移植。イシュー #3439・分解案 R8）。
+//! interpolate（nearest・bilinear）の HIP カーネルソース（`backend-cuda::kernels_interpolate` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_interpolate_source`]）。呼び出し元は
 //! `interpolate.rs`。2 本のカーネルを 1 ソース（1 module）にまとめ `#define BLOCK_DIM` のみ前置する。
@@ -10,15 +9,15 @@
 //!
 //! # bilinear と FMA 契約
 //! 座標・重み・ブレンドの式は tensor-core の `bilinear_src_coord`／`bilinear_blend`（CPU 参照実装が
-//! 共有する単一情報源）と同一の演算順序で、積和 5 箇所（src 座標 2・ブレンド 3）を CUDA 版の `fmaf` から
-//! **`__builtin_fmaf` の明示 FMA** へ置き換えた（`f32::mul_add` と同じ丸め。HIPRTC の
-//! fp-contract 既定に依存しない。docs/backend-rocm-hiprtc-gemm-decision.md §2 と同方針）。
-//! `l0x * v00` のような積は `fmaf` の第 3 引数で、これ以上の縮約余地はない。
-//! 空間軸は末尾 2 軸ちょうど（H, W）。`rank` 可変の先頭軸は素通しで `base_flat` へ畳み込む。
+//! 共有する単一情報源）と同一の演算順序。積和 5 箇所（src 座標 2・ブレンド 3）は `__builtin_fmaf` で
+//! 明示する（`f32::mul_add` と同じ丸め。HIPRTC の fp-contract 既定に依存しない。
+//! docs/backend-rocm-hiprtc-gemm-decision.md §2 と同方針）。`l0x * v00` のような積は `fmaf` の第 3 引数で、
+//! これ以上の縮約余地はない。空間軸は末尾 2 軸ちょうど（H, W）。`rank` 可変の先頭軸は素通しで
+//! `base_flat` へ畳み込む。
 //!
 //! # REQ-8
 //! `idx >= numel` で早期リターン。src 添字は整数除算・floor の後、`min(i0, in-1)`／
-//! `min(i0+1, in-1)` で再度クランプする。ホスト側が空間軸サイズ 0 を拒否する前提だが、
+//! `min(i0+1, in-1)` で再度クランプする。ホスト側が空間軸サイズ 0 を拒否する前提で、
 //! warp 幅依存の命令は使わない。
 
 use crate::error::RocmError;

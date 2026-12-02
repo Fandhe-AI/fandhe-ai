@@ -1,34 +1,29 @@
 //! 汎用縮約（`sum`／`max`／`min`。全軸・単一軸）の HIP カーネルソース
-//! （`backend-cuda::kernels_reduce` の wave 幅対応移植。イシュー #3434・分解案 R3）。
+//! （`backend-cuda::kernels_reduce` の wave 幅対応移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_reduce_source`]）。呼び出し元は `reduce.rs`。
 //! 9 本のカーネル（{sum, max, min} × {all_partial, all_finalize, axis}）を 1 ソース（1 module）に
-//! まとめ、`WarpGeometry::render_hip_defines(Some(REDUCE_BLOCK_DIM))` の wave 幅マクロ
-//! （`WARP_SIZE`・`WARP_HALF`・`WARP_LANE`・`WARP_ID`・`WARP_SHFL_XOR`・`WARPS_PER_BLOCK`）と
+//! まとめ、`WarpGeometry::render_hip_defines(Some(REDUCE_BLOCK_DIM))` の wave 幅マクロと
 //! 数値の `#define BLOCK_DIM` だけを前置する（`KernelSource::render_with_warp`。外部入力の文字列は
 //! ソースに入れない。A03）。
 //!
-//! # CUDA 版との差分（wave 幅対応。`docs/backend-rocm-ops-coverage-plan.md` §6）
-//! CUDA 版は「8 warp × 32 lane」固定（`warp_sums[8]`・`lane < 8`・`% 32`・`offset = 16`・
-//! `__shfl_xor_sync(0xffffffff, …)`）で、これを wave64（gfx942）へそのまま持ち込むと
-//! `warp_sums` の書き込みは 4 要素・読み出しは 8 要素になり未初期化読みになる
-//! （`warp_model.rs::cuda_fixed_eight_warps_breaks_on_wave64` で固定済み）。本移植は
-//! `WARPS_PER_BLOCK = BLOCK_DIM / wave 幅`（wave64 で 4・wave32 で 8）から
-//! バッファ長と 2 段目の読み出し境界を導く。`__shfl_xor` はマスク引数を取らない非 sync 版
-//! （`WARP_SHFL_XOR`）。`double` オーバーロードの HIPRTC コンパイルは実機未確認（#3159）。
+//! # wave 幅対応（`docs/backend-rocm-ops-coverage-plan.md` §6）
+//! `warp_sums` の長さと 2 段目の読み出し境界は `WARPS_PER_BLOCK = BLOCK_DIM / wave 幅`（wave64 で 4・
+//! wave32 で 8）から導く。8 warp 固定のまま wave64 へ持ち込むと未初期化読みになる
+//! （`warp_model.rs::cuda_fixed_eight_warps_breaks_on_wave64` で固定）。`__shfl_xor` はマスク引数を取らない
+//! 非 sync 版（`WARP_SHFL_XOR`）。`double` オーバーロードの HIPRTC コンパイルは実機未確認。
 //!
-//! CUDA の `*_lastaxis_f32`（1 warp = 1 行の coalesced 版）は移植しない。`inner == 1` も汎用の
-//! `*_axis_f32`（1 スレッド = 1 出力・軸を昇順に逐次）で処理する。block = wave 幅の起動には明示
-//! geometry の新しい起動経路が要り unsafe 監査の対象が増えるため。汎用版は CPU の
-//! `axis_reduce`／`axis_reduce_sum` と同じ逐次順序なので CPU と bit 一致する。
+//! 1 warp = 1 行の coalesced 版（`*_lastaxis_f32`）は持たず、`inner == 1` も汎用の `*_axis_f32`
+//! （1 スレッド = 1 出力・軸を昇順に逐次）で処理する。block = wave 幅の起動には明示 geometry の
+//! 新しい起動経路が要り unsafe 監査の対象が増えるため。汎用版は CPU の `axis_reduce`／
+//! `axis_reduce_sum` と同じ逐次順序なので CPU と bit 一致する。
 //!
 //! # 数値契約
 //! - sum: `double` アキュムレータで累積し、書き出し箇所（`finalize` の `out[0]`・`axis` の
 //!   `out[idx]`）でのみ 1 回 `(float)` へ downcast する（`.claude/rules/coding-rust.md`）。
 //!   全軸の partial バッファは `double`。
 //! - max／min: `float acc` と `fmaxf`／`fminf` の厳密選択（丸めなし・NaN を伝播しない。
-//!   `f32::max`／`f32::min` と同じ）。±inf は `__uint_as_float` の bit パターンで作り
-//!   `INFINITY` マクロに依存しない（CUDA #1893 と同じ理由）。
+//!   `f32::max`／`f32::min` と同じ）。±inf は `__uint_as_float` の bit パターンで作り `INFINITY` に依存しない。
 //! - FMA: 対象カーネルに乗算と加算の連鎖はなく（加算・選択のみ）、`__builtin_fmaf` の適用対象は
 //!   ない。縮約の暗黙融合を避けるためソース先頭で `#pragma clang fp contract(off)` を置く。
 //! - `atomic*` は使わず結合順序は決定的（`blockIdx.x` 昇順・lane の butterfly 固定）。

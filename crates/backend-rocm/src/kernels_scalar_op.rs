@@ -1,23 +1,19 @@
-//! `ScalarUnaryOp`／`ScalarBinaryOp` の HIP カーネルソース（`backend-cuda::kernels_scalar_op` の
-//! 移植。イシュー #3433・分解案 R2）。
+//! `ScalarUnaryOp`／`ScalarBinaryOp` の HIP カーネルソース（`backend-cuda::kernels_scalar_op` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_scalar_source`]）と、kind から
 //! カーネル仕様（[`KernelSpec`]）・起動ペイロードを引く表（[`unary_spec`]・[`binary_spec`]・
 //! [`unary_payload`]）。呼び出し元は `elementwise.rs` の `RocmScalarOp` と `ops.rs`。
 //!
-//! # 構造（CUDA 版との違い）
-//! CUDA 版は kind ごとに式を `format!` でソースへ埋めて 1 kind = 1 コンパイル単位にするが、
-//! A03（静的テンプレートのみ）に合わせ、本移植は **対応する全 kind のカーネルを 1 本の静的ソース
-//! （1 module）に並べる**。式は `concat!` で定数畳み込みされ実行時に組み立てない。カーネル名は
-//! `scalar_unary_<kind_name>`／`scalar_binary_<kind_name>`（`ScalarOpKind::kind_name`）。
-//! `f32` ペイロード（Clamp の min/max、LeakyRelu・Elu の係数、Softplus の beta/threshold）は
-//! ソースへ入れず、`float p0, float p1` のカーネル引数で渡す。
+//! # 構造
+//! A03（静的テンプレートのみ）に合わせ、**対応する全 kind のカーネルを 1 本の静的ソース（1 module）に
+//! 並べる**。式は `concat!` で定数畳み込みされ実行時に組み立てない。カーネル名は
+//! `scalar_unary_<kind_name>`／`scalar_binary_<kind_name>`（`ScalarOpKind::kind_name`）。`f32` ペイロード
+//! （Clamp の min/max、LeakyRelu・Elu の係数、Softplus の beta/threshold）はソースへ入れず、
+//! `float p0, float p1` のカーネル引数で渡す。
 //!
 //! # 対応範囲
-//! CUDA の実装集合と同一。unary は Sqrt・Neg・Abs・Log・Log2・Log10・Sin・Cos・Tan・Clamp・
-//! LeakyRelu・Hardswish・Silu・Elu・Gelu・GeluTanh・Softplus、binary は Sub・Div・Pow・
-//! Gt・Ge・Lt・Le・Eq・Ne。それ以外は `None`（呼び出し側が `Unsupported` を返し、autodiff が
-//! ホスト参照実装へフォールバックする既存契約）。
+//! `unary_spec`／`binary_spec` が返す kind だけを実装する。それ以外は `None`
+//! （呼び出し側が `Unsupported` を返し、autodiff がホスト参照実装へフォールバックする既存契約）。
 //!
 //! # 数値契約
 //! - ソース先頭に `#pragma clang fp contract(off)`（`kernels_elementwise.rs` と同じ理由。特に
@@ -26,8 +22,8 @@
 //! - `Sub`・`Div`・`Sqrt`・`Neg`・`Abs`・比較・`Clamp`・`LeakyRelu` は CPU と bit 一致の想定。
 //!   超越関数（`logf`・`sinf`・`powf`・`expf`・`erff` 等）は GPU の単精度 libm で、bit 一致は
 //!   主張せず REQ-2 複合判定のみで検証する。近似 intrinsic（`__logf` 等）・`double` 版・
-//!   `fminf`／`fmaxf`（NaN の扱いが明示分岐と異なる）は使わない。
-//! - 縮約を持たないため `f64` アキュムレータ契約は該当しない。
+//!   `fminf`／`fmaxf`（NaN の扱いが明示分岐と異なる）は使わない。縮約を持たないため `f64`
+//!   アキュムレータ契約は該当しない。
 //!
 //! # REQ-8
 //! 全カーネルが `gid >= numel` を検査してから読み書きする。添字は `long long`。

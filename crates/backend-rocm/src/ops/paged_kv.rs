@@ -1,5 +1,5 @@
 //! `RocmBackendOps` のデバイス常駐 KV 2 メソッド（`paged_kv_append`・`paged_attention_forward`）の結線
-//! （イシュー #3443・分解案 R12。設計 `docs/device-resident-kv-paged-attention-design.md`）。
+//! （設計 `docs/device-resident-kv-paged-attention-design.md`）。
 //!
 //! 役割: `ops.rs` の `BackendOps` impl から 1 行で呼ばれ、(1) `DeviceBuffer` のハンドルを
 //! `RocmBufferHandle` へ downcast（失敗は `DeviceMismatch`）、(2) tensor-core 共通検証
@@ -13,11 +13,11 @@
 //! security.md A08）。`_tracked` 版は trait 既定の委譲のまま上書きしない。
 //!
 //! # 到達性
-//! `memory_ops()` は R0 の方針（既定継承の `None`）のままなので、crate の外から ROCm の `DeviceBuffer` を
-//! 作れない。判別は `downcast_handle::<RocmBufferHandle>()` だけで行う（`device()` は `Rocm(0)` だが
-//! CPU 由来のバッファの名乗りと区別できない）。facade 結線（#3853）後も `None` のままで、常駐経路を外へ開くのは承認範囲外（別承認）。
+//! `memory_ops()` は既定継承の `None` のままなので、crate の外から ROCm の `DeviceBuffer` を作れない。
+//! 判別は `downcast_handle::<RocmBufferHandle>()` だけで行う（`device()` は `Rocm(0)` だが
+//! CPU 由来のバッファの名乗りと区別できない）。常駐経路を外へ開くのは別承認。
 //!
-//! 結線を子モジュールに置くのは、兄弟 issue の `ops.rs` 変更との衝突面を小さくするため。thread_local の
+//! 結線を子モジュールに置くのは `ops.rs` との衝突面を小さくするため。thread_local の
 //! キャッシュもここで宣言し、親の宣言群には触れない。
 
 use std::cell::RefCell;

@@ -1,51 +1,39 @@
 //! loss 5 種（mse・huber/smooth_l1・bce・nll・kl_div）の HIP カーネルソース（`backend-cuda` の
-//! `kernels_{mse,huber,bce,nll,kl_div}.rs` の移植。イシュー #3436・分解案 R5・親 #3150）。
+//! `kernels_{mse,huber,bce,nll,kl_div}.rs` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_loss_source`]）。呼び出し元は `loss.rs`
 //! （`RocmLoss`）。11 本のカーネル（partial 5・finalize 1・backward 5）を 1 ソース（1 module）に
-//! まとめ、HIPRTC のコンパイルと module のロードを 1 回で済ませる。意味論の正は CPU 参照
-//! （`backend-cpu` の `mse.rs`・`huber.rs`・`bce.rs`・`nll.rs`・`kl_div.rs`）で、要素関数の式と
-//! 演算順序は CPU に揃える。被覆計画は `docs/backend-rocm-ops-coverage-plan.md` §4・§6・§7。
+//! まとめる。意味論の正は CPU 参照（`backend-cpu` の `mse.rs`・`huber.rs`・`bce.rs`・`nll.rs`・
+//! `kl_div.rs`）で、要素関数の式と演算順序は CPU に揃える（`docs/backend-rocm-ops-coverage-plan.md` §4・§6・§7）。
 //!
 //! # forward の 2 段構成
 //! 1. `*_partial_f32`: grid-stride ループで各ブロックが担当区間の要素損失を部分和にし、wave 内
 //!    butterfly → `warp_sums[WARPS_PER_BLOCK]` → wave 0 が再縮約して `partial[blockIdx.x]` へ書く。
 //! 2. `loss_finalize_f32`: 1 ブロックだけ起動し、`partial` を同じ縮約で総和して `factor`
-//!    （`Mean` は `1/n`・`Sum` は `1.0`。ホストが決める）を掛け `out[0]` へ書く。5 種で数式が同じなので
-//!    1 本を共有する（結合順序は CUDA の 5 本と同じ: `blockIdx.x` 昇順 → butterfly）。
+//!    （`Mean` は `1/n`・`Sum` は `1.0`。ホストが決める）を掛け `out[0]` へ書く。5 種で共有する
+//!    （結合順序は `blockIdx.x` 昇順 → butterfly）。
 //!
 //! 起動ブロック数は `loss.rs` が `min(ceil_div(n, LOSS_BLOCK_DIM), LOSS_MAX_BLOCKS)` で決め、
 //! `partial` の確保長と必ず一致させる（カーネル内では検査できない呼び出し元契約）。
-//! 浮動小数点 `atomicAdd` は使わない（決定性。CUDA と同じ）。
+//! 浮動小数点 `atomicAdd` は使わない（決定性）。
 //!
-//! # wave 幅の注入（`docs/backend-rocm-ops-coverage-plan.md` §6）
-//! CUDA 版は 8 warp 固定（`warp_sums[8]`・`lane < 8`）だったが、wave64（CDNA）では
-//! `256 / 64 = 4` wave しかなく、固定長のままだと未初期化の `warp_sums` を読む。本ソースは
-//! `WarpGeometry::render_hip_defines(Some(LOSS_BLOCK_DIM))` が前置する `WARP_SIZE`・`WARP_HALF`・
-//! `WARPS_PER_BLOCK`・`WARP_SHFL_XOR` から配列長と読み出し境界を導く（本体にリテラルを残さない。
-//! テストで固定）。`WARPS_PER_BLOCK <= WARP_SIZE` は `warps_per_block` が検査済みなので、
-//! wave 0 の 1 回の再縮約で足りる。
+//! # wave 幅の注入
+//! wave64（CDNA）では block 256 が 4 wave しかなく、`warp_sums` を 8 要素固定にすると未初期化を読む。
+//! 配列長と読み出し境界は `WarpGeometry::render_hip_defines(Some(LOSS_BLOCK_DIM))` が前置する
+//! `WARP_SIZE`・`WARP_HALF`・`WARPS_PER_BLOCK`・`WARP_SHFL_XOR` から導く（本体にリテラルを残さない）。
 //!
-//! # FMA と浮動小数点の契約
+//! # 数値契約
 //! ソース先頭の `#pragma clang fp contract(off)` で暗黙の積和縮約を止める（CPU 参照は演算を
 //! 別々に丸める）。FMA を使うのは mse の `diff * diff + acc` だけで、`__builtin_fmaf` で明示する
-//! （CPU の `f32::mul_add` と同じ契約）。huber・bce・kl_div・nll は積和ではない合成式なので
-//! FMA を使わない（CPU も `mul_add` を使わない）。
-//!
-//! # f64 アキュムレータ契約の適用判断
-//! `coding-rust.md` の対象は「正規化統計の二乗和」と「勾配の長軸縮約」で、loss の forward は
-//! 損失値の全要素縮約でそのどちらにも当たらない（CPU は固定チャンク内 `f32` 逐次・CUDA は
-//! `f32` butterfly）。backward は要素ごとの演算で縮約を含まない。よって CPU・CUDA と同じ `f32`
-//! 累積にする。契約の解釈は変えない。
+//! （CPU の `f32::mul_add` と同じ）。huber・bce・kl_div・nll は積和ではない合成式なので FMA を使わない。
+//! forward は `f64` アキュムレータ契約（正規化統計の二乗和・勾配の長軸縮約）に当たらないため、
+//! CPU・CUDA と同じ `f32` 累積にする。backward は縮約を含まない。
 //!
 //! # REQ-8（手動境界検査）と A03
-//! partial は `idx < numel`／`idx < n_samples`、finalize は `idx < num_partials`、backward は
-//! `idx < numel`／`idx < n_samples`、nll は `0 <= t < num_classes` を維持する。添字は
-//! `long long`。外部入力（shape・delta・kind・factor・scale）はソースへ入れず、カーネル引数で
-//! 渡す。ソースは `&'static str` の本体と検証済みの `#define` だけから組み立てる。
-//!
-//! 実機（gfx942）での HIPRTC コンパイル・数学関数の解決と精度・wave64 での縮約順序の差の確認は
-//! #3159（段 B）で行う。
+//! `idx < numel`／`idx < n_samples`／`idx < num_partials`、nll は `0 <= t < num_classes` を維持する。
+//! 添字は `long long`。外部入力（shape・delta・kind・factor・scale）はソースへ入れずカーネル引数で渡し、
+//! ソースは `&'static str` の本体と検証済みの `#define` だけから組み立てる。
+//! 実機（gfx942）での HIPRTC コンパイル・数学関数の精度・wave64 での縮約順序の差は未確認。
 
 use crate::error::RocmError;
 use crate::kernel_source::KernelSource;
