@@ -1,40 +1,22 @@
-//! `decode -> build_graph -> build_model_proto -> encode -> decode -> build_graph`
-//! という総合 roundtrip の構造一致・数値一致テスト（イシュー #1774・親 #1653）。
+//! `decode -> build_graph -> build_model_proto -> encode -> decode -> build_graph` の総合 roundtrip の
+//! 構造一致・数値一致テスト。他テストとの切り分け: `tests/onnx_export.rs` は `Graph -> GraphProto`／
+//! `ModelProto` の組み立て自体の単体テスト、`tests/onnx_export_ops.rs` は内部 op（`ExportOp`）単位の
+//! 対称性と `check_exportable` の検査。
 //!
-//! ## 既存テストとの切り分け
+//! 本ファイルが固定する 3 点:
+//! - (a) 実 fixture の import -> export -> import が **フィールド単位＋bit 同一**で構造一致する。
+//! - (b) export したモデルの `interp::run` 結果が import 元と **bit 同一**である。
+//! - (c) 未対応 op・非既定 domain を含むモデルの export が `ExportError::UnsupportedOp` で
+//!   fail-closed になる。
 //!
-//! - `tests/onnx_export.rs`（#1772）は `Graph -> GraphProto`／`ModelProto` への
-//!   **組み立て自体**（`build_model_proto`・`encode_tensor`）の単体テストであり、
-//!   fixture roundtrip（`model_onnx_roundtrips_through_export_structurally`）は
-//!   既存の `Graph` の `PartialEq`（f32 の IEEE `==` に依存し NaN ≠ NaN・
-//!   `-0.0 == 0.0`）に頼った 1 点のみ。
-//! - `tests/onnx_export_ops.rs`（#1773）は内部 op（`ExportOp`）単位の意味論的
-//!   対称性・`check_exportable` の allowlist／domain 検査を手組み `Graph` で
-//!   単体検証する。
-//! - 本ファイルは (a) 実 fixture（decode 由来の `NodeProto`・属性を含む）の
-//!   import -> export -> import が **フィールド単位＋bit 同一**で構造一致する
-//!   こと、(b) export したモデルの `interp::run` 結果が import 元と **bit 同一**
-//!   であること、(c) 未対応 op・非既定 domain を含む**モデル**（decode 経路を
-//!   通ったもの）の export が `ExportError::UnsupportedOp` で fail-closed に
-//!   なること、の 3 点を総合的に固定する（`export.rs` モジュール冒頭コメントの
-//!   「import -> export -> import の構造一致 roundtrip テスト・未対応 op の
-//!   fail-closed 確認は #1774 のスコープ」を実装するファイル）。
+//! ## 判定式
 //!
-//! ## 判定式についての注記（REQ-2／REQ-7 との混同禁止）
+//! 比較はすべて **bit 同一**（`to_bits()` 一致、整数／真偽値は `==`）で、tolerance は導入しない。
+//! REQ-2 の複合判定（`.claude/rules/coding-rust.md`）や `tests/onnx_interp.rs` の REQ-7 判定式とは別軸で、
+//! 確認するのは同一クレート内の往復が値を変えない決定的性質である。
 //!
-//! 本ファイルの比較はすべて **bit 同一**（`to_bits()` 一致、整数／真偽値は
-//! `==`）である。`.claude/rules/coding-rust.md` の REQ-2 バックエンド間数値
-//! 一致複合判定（相対誤差 1e-3 未満 または絶対誤差 1e-5 未満）とも、
-//! `tests/onnx_interp.rs` 等が使う REQ-7 事前固定判定式
-//! （`abs_err / (|ref| + 1e-6) <= 1e-3`）とも別軸の契約であり、tolerance は
-//! 導入も変更もしない。ここで確認するのは「同一クレート内での import/export
-//! の往復が値を一切変えない」という決定的な性質であって、外部参照実装との
-//! 数値近似ではない。
-//!
-//! ## 契約根拠
-//!
-//! `export.rs` モジュール冒頭コメントの契約（`raw_data` のみへ書き出す・
-//! initializer 名ソートで決定的・`value_info` 常に空）に依拠する。
+//! 契約根拠: `export.rs` モジュール冒頭の契約（`raw_data` のみへ書き出す・initializer 名ソートで
+//! 決定的・`value_info` 常に空）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

@@ -1,23 +1,13 @@
-//! `onnx::export_nn` の対応層拡大（イシュー #2076・親 #2034）の parity
-//! テスト。`onnx_export_nn.rs`（Linear／ReLU の bit 完全一致契約）とは
-//! 別ファイルに分離する（本ファイルは Softmax・LayerNorm・
-//! GELU・Conv2d を含む REQ-2 統一複合判定〈相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満〉のテストのみを扱う。`export_nn.rs` モジュール
-//! 冒頭「bit 一致契約の前提」節参照）。`Sigmoid` もイシュー #3844
-//! （数値契約 (α)・#3770 承認済み）で対象に含め、複合判定で突き合わせる
-//! （`sigmoid_layer_parity` 参照）。
+//! `onnx::export_nn` の対応層（Softmax・LayerNorm・GELU・Conv2d・Sigmoid）の parity テスト。
 //!
-//! 各テストは export → encode → decode → import → `interp::run` の
-//! roundtrip 出力を、`nn::Module::forward_host`（tape 不要経路）による
-//! 独立参照計算と `fandhe_ai_backend_cpu::parity::assert_parity` で
-//! 突き合わせる。
+//! `onnx_export_nn.rs`（Linear／ReLU の bit 完全一致契約）とは分離し、本ファイルは REQ-2 統一複合判定
+//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`export_nn.rs` モジュール doc
+//! 「bit 一致契約の前提」節）のテストのみを扱う。
+//!
+//! 各テストは export → encode → decode → import → `interp::run` の出力を、`nn::Module::forward_host`
+//! （tape 不要経路）による独立参照計算と `fandhe_ai_backend_cpu::parity::assert_parity` で突き合わせる。
 
-// 決定的シード PRNG は `bench_harness::rng::Xorshift64Star` ではなく
-// `support::Xorshift64Star`（同一アルゴリズムの複製）を使う。理由は
-// `tests/support/mod.rs` 冒頭ドキュメント参照（`bench-harness` の
-// `backend-cuda` 依存が非 unix ターゲットで `compile_error!` になるため、
-// 本クレートの CPU のみで完結するテストを Windows でも動かせるよう依存を
-// 切り離した。codex-review 指摘 `PRRT_kwDOTuUCJc6mzcKf`・PR #2351）。
+// 決定的シード PRNG は `support::Xorshift64Star` を使う（理由は `tests/support/mod.rs` 冒頭）。
 mod support;
 
 use std::collections::HashMap;

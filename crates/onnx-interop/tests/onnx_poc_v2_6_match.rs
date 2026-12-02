@@ -1,29 +1,19 @@
-//! イシュー #80（TASK-7.2d・REQ-7）: ONNX 経路（MLP）の production オペ forward が
-//! PoC-v2-6 参照値（`onnx_reference.json`）と数値一致することを固定化する。
+//! ONNX 経路（MLP）の production オペ forward が PoC-v2-6 参照値（`onnx_reference.json`）と
+//! 数値一致することを固定化する（REQ-7）。
 //!
-//! `tests/st_poc_v2_6_match.rs`（#75）は safetensors 経路の同種突合を担う。本ファイルは
-//! **ONNX 経路**を担い、`docs/spec/03-poc/poc-v2-6-interop/code/fixtures/model.onnx` の
-//! 重み（fc1/fc2/fc3 の weight/bias）を用いて同じ MLP（`2->8->8->1`、ReLU x2 + Sigmoid）を
-//! `fandhe_ai_onnx_interop::ops::{gemm, relu, sigmoid}` で再現する。
+//! `tests/st_poc_v2_6_match.rs` は safetensors 経路の同種突合を担い、本ファイルは ONNX 経路を担う。
+//! `docs/spec/03-poc/poc-v2-6-interop/code/fixtures/model.onnx` の重みで同じ MLP
+//! （`2->8->8->1`、ReLU x2 + Sigmoid）を `ops::{gemm, relu, sigmoid}` で再現する。
 //!
-//! ONNX proto デコード層（#77 TASK-7.2a）は本イシュー着手時点で main 未マージのため、
-//! `model.onnx` の initializer をテストコードで直接デコードせず、一回きりのオフライン
-//! スクリプトで抽出済みの `onnx_weights.json` を読む（`tests/fixtures/onnx-reference/
-//! README.md` に生成手順・sha256 を記録。テストコード内に独自 protobuf パーサを実装せず
-//! #77 との重複を避ける）。`#77` マージ後に `model.onnx` 直接デコード経路へ切り替える
-//! 判断は `#86`（TASK-7.4 end-to-end 実測）側で行う。
+//! 重みはテスト内で protobuf を直接デコードせず、オフラインで抽出済みの `onnx_weights.json`
+//! を読む（生成手順・sha256 は `tests/fixtures/onnx-reference/README.md`）。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! `tests/st_poc_v2_6_match.rs` と同じ REQ-7 事前固定基準
-//! `abs_err / (|ref| + 1e-6) <= 1e-3`（PoC-v2-6 `st_infer.rs`・v1 PoC-6 と同一）を用いる。
-//! これは `.claude/rules/coding-rust.md` の REQ-2 バックエンド間数値一致 OR 複合判定
-//! （相対誤差 1e-3 未満 または絶対誤差 1e-5 未満）とは**別指標**であり、両者を混同して
-//! どちらかを緩和しない。
-//!
-//! ONNX 経路と safetensors 経路の参照値は別実行のため 1e-6〜1e-9 オーダーで異なる
-//! （`tests/fixtures/onnx-reference/README.md`）。本ファイルは `onnx_reference.json` の
-//! みと突合し、safetensors 経路の `st_reference.json` とクロス比較しない。
+//! REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`（`tests/st_poc_v2_6_match.rs` と同じ）。
+//! `.claude/rules/coding-rust.md` の REQ-2 複合判定とは別指標で、混同して緩和しない。
+//! ONNX 経路と safetensors 経路の参照値は 1e-6〜1e-9 オーダーで異なるため、
+//! `onnx_reference.json` のみと突合し `st_reference.json` とクロス比較しない。
 
 use std::collections::HashMap;
 use std::path::Path;

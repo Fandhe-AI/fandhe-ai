@@ -67,10 +67,8 @@ fn model_onnx_decodes_expected_graph_structure() {
     expect_f32_shape("fc3.bias", &[1]);
 
     // AttributeProto（proto.rs のフィールド番号 name=1/f=2/i=3/type=20）を実
-    // fixture の Gemm ノードで検証する。既存の
-    // `attribute_proto_round_trips_with_tensor_field` は同一構造体での
-    // 自己ラウンドトリップのみでタグ番号の誤りを検出できないため、実
-    // fixture decode 経由での属性値アサーションを固定する（レビュー指摘 #77）。
+    // fixture の Gemm ノードで検証する。`attribute_proto_round_trips_with_tensor_field` は
+    // 同一構造体の自己往復のみでタグ番号の誤りを検出できないため、実 fixture decode 経由で固定する。
     const ATTRIBUTE_TYPE_FLOAT: i32 = 1;
     const ATTRIBUTE_TYPE_INT: i32 = 2;
     let gemm = graph
@@ -125,8 +123,7 @@ fn slice_repro_onnx_decodes_expected_graph_structure() {
     expect_i64("const_gather_idx", &[1], &[0]);
 
     // AttributeProto（フィールド番号 i=3/type=20）を実 fixture の Gather
-    // ノードで検証する（model.onnx の Gemm と合わせて実 fixture 経由の
-    // 属性値アサーションを固定する。レビュー指摘 #77）。
+    // ノードで検証する（model.onnx の Gemm と合わせて実 fixture 経由で属性値を固定する）。
     const ATTRIBUTE_TYPE_INT: i32 = 2;
     let gather = graph
         .nodes
@@ -460,7 +457,7 @@ fn raw_data_takes_precedence_over_typed_float_data() {
     // `raw_data` と `float_data` が両方埋まっている細工モデル。ONNX リファレンス
     // 実装（onnxruntime 等）と同じ解決順序に合わせ、raw_data 側の値
     // （ここでは 9.0）を採用し、typed data 側（1.0）は無視されるべき
-    // （Bugbot 指摘: typed data が raw_data を無言で shadow していた）。
+    // （typed data が raw_data を無言で shadow しないこと）。
     let t = TensorProto {
         dims: vec![1],
         data_type: fandhe_ai_onnx_interop::onnx::proto::data_type::FLOAT,
@@ -507,7 +504,7 @@ fn raw_data_takes_precedence_over_typed_int64_data() {
 #[test]
 fn duplicate_initializer_name_is_rejected_not_silently_overwritten() {
     // 同名の initializer が 2 つ含まれる不正な ONNX モデル。`HashMap::insert`
-    // をそのまま使うと後勝ちで前者が無言上書きされてしまう（Bugbot 指摘）。
+    // をそのまま使うと後勝ちで前者が無言上書きされてしまう。
     // no-silent-skip 契約に従い明示的なエラーで拒否することを確認する。
     let t1 = TensorProto {
         dims: vec![1],
@@ -598,7 +595,7 @@ fn non_topological_node_order_is_rejected() {
 fn unknown_graph_output_is_rejected() {
     // GraphProto.output が、initializer にもグラフ入力にもどのノード出力にも
     // 一致しない名前（"nope"）を宣言している。唯一のノードは "y" を生成する
-    // のみで "nope" は誰からも生成されない（レビュー指摘: 未検証コピーの再現）。
+    // のみで "nope" は誰からも生成されない。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -636,7 +633,7 @@ fn unknown_graph_output_is_rejected() {
 #[test]
 fn duplicate_node_output_name_is_rejected() {
     // 2 つのノードがともに出力 "y" を生成する（ONNX が要求するグラフ内 SSA
-    // 違反）。`DuplicateInitializerName` と同一の欠陥クラス（レビュー指摘）。
+    // 違反）。`DuplicateInitializerName` と同一の欠陥クラス。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -741,7 +738,7 @@ fn node_output_shadowing_initializer_name_is_rejected() {
 fn duplicate_graph_input_name_is_rejected_not_silently_absorbed() {
     // `GraphProto.input` に同名の ValueInfoProto が 2 件存在する（不正な
     // ONNX モデル）。`HashSet::insert` の戻り値を見ずに無言で吸収すると
-    // `Graph.inputs` に重複名が残ってしまう（レビュー指摘 #77）。
+    // `Graph.inputs` に重複名が残ってしまう。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -786,7 +783,7 @@ fn duplicate_graph_output_name_is_rejected_not_silently_absorbed() {
     // `GraphProto.output` に同名の ValueInfoProto が 2 件存在する（不正な
     // ONNX モデル）。入力側（duplicate_graph_input_name_is_rejected_not_
     // silently_absorbed）と対称の検査が無いと `Graph.outputs` に重複名が
-    // 無言で複写され、no-silent-skip 契約と矛盾する（Bugbot 指摘）。
+    // 無言で複写され、no-silent-skip 契約と矛盾する。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -829,8 +826,7 @@ fn duplicate_graph_output_name_is_rejected_not_silently_absorbed() {
 #[test]
 fn graph_input_name_matching_initializer_name_is_accepted() {
     // グラフ入力名が initializer 名と重複するのは pre-IR-4 の合法パターン
-    // （拒否対象は `g.input` 内部の重複のみ。レビュー指摘 #77 で明示された
-    // 区別を回帰させないための固定テスト）。
+    // （拒否対象は `g.input` 内部の重複のみ。この区別を回帰させないための固定テスト）。
     let init = TensorProto {
         name: "x".to_string(),
         data_type: 1, // FLOAT
@@ -906,7 +902,7 @@ fn node_with_multiple_optional_empty_outputs_is_accepted() {
     // ONNX は入力側と同様に出力側も省略可能なものを空文字列で表す規約
     // （例: MaxPool の Indices・LSTM/GRU の Y_h/Y_c）。1 ノードが複数の
     // 空文字列出力を持っていても `DuplicateOutputName` を誤検出しないことを
-    // 確認する（グラフ入力側の対称テスト。レビュー指摘 #77）。
+    // 確認する（グラフ入力側の対称テスト）。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -939,8 +935,7 @@ fn node_with_multiple_optional_empty_outputs_is_accepted() {
 fn two_nodes_with_empty_trailing_output_are_both_accepted() {
     // 2 ノードがそれぞれ末尾出力を空文字列で省略するケース。空文字列出力を
     // 既知集合との衝突検査対象から除外していないと、2 ノード目で
-    // `DuplicateOutputName { tensor_name: "" }` として誤拒否される
-    // （レビュー指摘 #77）。
+    // `DuplicateOutputName { tensor_name: "" }` として誤拒否される。
     let model = ModelProto {
         opset_import: Vec::new(),
         ir_version: 8,
@@ -1013,11 +1008,8 @@ fn dense_initializer_tensor(name: &str) -> TensorProto {
 }
 
 fn sparse_tensor_with_values_name(name: &str) -> SparseTensorProto {
-    // `SparseTensorProto.values` は `name`（tag=8）のみを宣言した軽量型
-    // `SparseTensorValueName` として decode する（メモリ増幅対策。
-    // イシュー #2079 codex-review 是正。`proto.rs` モジュール冒頭コメント
-    // 「メモリ増幅対策」節参照）。`indices`／`dims` は構造体自体を宣言
-    // しなくなったため、ここでの構築対象からも除いた。
+    // `SparseTensorProto.values` は `name`（tag=8）のみを宣言した軽量型 `SparseTensorValueName` として
+    // decode する（メモリ増幅対策。`proto.rs` モジュール冒頭コメント「メモリ増幅対策」節参照）。
     SparseTensorProto {
         values: Some(SparseTensorValueName {
             name: name.to_string(),
@@ -1200,11 +1192,9 @@ fn raw_wire_bytes_with_graph_field_15_are_detected_as_sparse_initializer() {
     }
 }
 
-/// `decode_model` の bounded 事前走査（主対策。イシュー #2079 codex-review
-/// 是正）が、`ModelProto::decode` を呼ぶ**前**に同じワイヤバイト列から
-/// 同じ payload（tensor_name・count）を検出することを確認する
-/// （`raw_wire_bytes_with_graph_field_15_are_detected_as_sparse_initializer`
-/// の構造体側検証と対になる、`decode_model` 側の直接検証）。
+/// `decode_model` の bounded 事前走査（主対策）が、`ModelProto::decode` を呼ぶ**前**に同じ
+/// ワイヤバイト列から同じ payload（tensor_name・count）を検出することを確認する
+/// （`raw_wire_bytes_with_graph_field_15_are_detected_as_sparse_initializer` の構造体側検証と対）。
 #[test]
 fn decode_model_rejects_raw_wire_bytes_with_graph_field_15_before_full_decode() {
     let tensor_name = b"probe_sparse";
@@ -1234,19 +1224,12 @@ fn decode_model_rejects_raw_wire_bytes_with_graph_field_15_before_full_decode() 
     }
 }
 
-/// メモリ増幅対策の回帰固定（イシュー #2079 codex-review 指摘の本題）:
-/// `sparse_initializer` の `values`（`TensorProto`）に巨大な `raw_data`
-/// （tag=9・数 MiB）を持たせても、`decode_model` は bounded 事前走査が
-/// `sparse_initializer`（tag=15）の存在を検出した時点で即座に拒否し、
-/// `raw_data` の中身を一切構造体へ展開しない。修正前の実装（`raw_data`
-/// を含む `TensorProto` 全体を `Vec<SparseTensorProto>` へ decode してから
-/// `build_graph` が非空検査で拒否する経路）でも最終的には拒否されるが、
-/// 拒否の**前**に `raw_data` 相当量のメモリ確保が発生していた（DoS）。
-/// 本テストは拒否そのもの（payload の正しさ）を固定する回帰テストであり、
-/// 「確保が起きないこと」自体は本テストでは直接測定できないが、
-/// `SparseTensorProto`/`SparseTensorValueName` が `raw_data`（tag=9）を
-/// 宣言していないことと合わせて、`prescan_sparse_initializer` が
-/// `ModelProto::decode` より前に短絡することを保証する。
+/// メモリ増幅対策の回帰固定: `sparse_initializer` の `values`（`TensorProto`）に巨大な `raw_data`
+/// （tag=9・数 MiB）を持たせても、`decode_model` は bounded 事前走査が `sparse_initializer`
+/// （tag=15）を検出した時点で拒否し、`raw_data` を構造体へ展開しない。
+/// 「確保が起きないこと」自体は直接測定できないが、`SparseTensorProto`/`SparseTensorValueName` が
+/// `raw_data` を宣言しないことと合わせ、`prescan_sparse_initializer` が `ModelProto::decode` より
+/// 前に短絡することを保証する（拒否の**前**の巨大確保は DoS になる）。
 #[test]
 fn decode_model_rejects_sparse_initializer_with_large_raw_data_payload_without_hanging() {
     const RAW_DATA_LEN: usize = 4 * 1024 * 1024; // 4 MiB
@@ -1332,8 +1315,7 @@ fn decode_model_sums_sparse_initializer_count_across_multiple_graph_occurrences(
 
 /// `prescan_sparse_initializer` の「最初の要素」判定は出現順で最初の
 /// `sparse_initializer` 要素を指し、`graph::build_graph` の
-/// `g.sparse_initializer[0]` と同じ意味でなければならない（Cursor Bugbot
-/// 指摘・#2079 是正）。最初の要素に `values.name` が無い場合、2 番目以降の
+/// `g.sparse_initializer[0]` と同じ意味でなければならない。最初の要素に `values.name` が無い場合、2 番目以降の
 /// 要素まで名前を探しに行かず、空文字列のまま確定することを確認する
 /// （探索を続けると `build_graph` 経由の `tensor_name`〈常に先頭要素・
 /// 無名なら空文字列〉と食い違う）。
@@ -1383,7 +1365,7 @@ fn decode_model_first_sparse_name_is_empty_when_first_element_has_no_name_even_i
 
 /// 同一 `SparseTensorProto` 内で `values`（singular message field。tag=1）
 /// が複数回出現した場合、protobuf の後勝ちマージ規則により最後の出現の
-/// `name` が採用されることを確認する（codex-review P2 是正）。
+/// `name` が採用されることを確認する。
 /// `prescan_sparse_initializer`（`decode_model` 経由）が報告する
 /// `tensor_name` と、`ModelProto::decode`（層 2・構造体側の decode）が
 /// 実際に decode した `SparseTensorProto.values.name` が一致することで、
@@ -1453,7 +1435,7 @@ fn decode_model_sparse_tensor_name_follows_protobuf_last_wins_merge_on_duplicate
 /// （`decode_model` 経由。層 1）と `build_graph`（`ModelProto::decode` を
 /// 直接呼ぶ経路。層 2）の両方が同じ `SPARSE_TENSOR_NAME_DIAG_CAP` で
 /// 切り詰め、`tensor_name` payload が一致することを確認する
-/// （codex-review P2 是正。2026-09-22。「診断契約の統一」の直接証明）。
+/// （「診断契約の統一」の直接証明）。
 #[test]
 fn decode_model_and_build_graph_agree_on_256_byte_diag_name_cap_for_long_name() {
     // 300 バイトの ASCII 名（256 バイト上限を確実に超える）。
@@ -1557,15 +1539,10 @@ fn decode_model_falls_back_to_wire_decode_error_on_malformed_length_delimiter() 
     }
 }
 
-/// codex-review P0 指摘（イシュー #2079・2026-09-22 是正）の回帰固定その 1:
-/// `sparse_initializer`（tag=15）を既に検出して `count` を加算した**後**、
-/// 同じ `GraphProto` 内で事前走査が不正な形式（length-delimited フィールドの
-/// 宣言長がバッファ終端を超える）に遭遇しても、`decode_model` は
-/// 「sparse なし」と同一視して `ModelProto::decode` へフォールバックせず、
-/// 検出済みの `SparseInitializerNotSupported` を確定して返すことを確認する
-/// （修正前は事前走査の `?` 伝播により検出結果が握りつぶされ、`ModelProto::
-/// decode` が同じ不正入力を独立に検証した結果〈本テストの構成では偶然
-/// `Wire` エラーになる〉へ素通ししていた）。
+/// 回帰固定その 1: `sparse_initializer`（tag=15）を検出して `count` を加算した**後**、同じ `GraphProto`
+/// 内で事前走査が不正な形式（length-delimited フィールドの宣言長がバッファ終端を超える）に遭遇しても、
+/// `decode_model` は「sparse なし」と同一視して `ModelProto::decode` へフォールバックせず、
+/// 検出済みの `SparseInitializerNotSupported` を確定して返す。
 #[test]
 fn decode_model_still_rejects_sparse_initializer_when_malformed_field_follows_in_same_graph() {
     let tensor_name = b"probe_scan_error";
@@ -1603,7 +1580,7 @@ fn decode_model_still_rejects_sparse_initializer_when_malformed_field_follows_in
     }
 }
 
-/// codex-review P0 指摘の回帰固定その 2: 不正フィールドが `GraphProto` の
+/// 回帰固定その 2: 不正フィールドが `GraphProto` の
 /// **外**（`ModelProto` 直下・`graph` フィールド出現の後）にある場合も、
 /// 既に検出済みの `sparse_initializer` を見失わないことを確認する。
 #[test]
@@ -1642,16 +1619,10 @@ fn decode_model_still_rejects_sparse_initializer_when_malformed_field_follows_gr
     }
 }
 
-/// codex-review P0 指摘の本題（メモリ増幅の実バイパス経路）の回帰固定:
-/// `SPARSE_TENSOR_NAME_DIAG_CAP`（256 バイト）を大きく超える巨大な
-/// `values.name`（1 MiB）を持つ sparse_initializer の直後に、事前走査が
-/// 判定を確定できない不正フィールドを配置しても、`decode_model` が
-/// `ModelProto::decode`（`SparseTensorValueName.name` を無制限に構造体へ
-/// 展開する構造体側 decode 経路。本モジュール冒頭コメント「メモリ増幅
-/// 対策」節の層 2）へ素通ししないことを固定する。修正前はこの組合せで
-/// 事前走査が「判定不能」を返し、`ModelProto::decode` が巨大な `name` を
-/// 構造体へ完全展開してから初めて拒否していた（拒否の**前**に巨大確保が
-/// 発生する DoS。イシュー #2079 codex-review 指摘）。
+/// 回帰固定（メモリ増幅の実バイパス経路）: `SPARSE_TENSOR_NAME_DIAG_CAP`（256 バイト）を大きく超える
+/// `values.name`（1 MiB）を持つ sparse_initializer の直後に、事前走査が判定を確定できない不正
+/// フィールドを置いても、`decode_model` は `ModelProto::decode`（`name` を無制限に構造体へ展開する
+/// 層 2。本モジュール冒頭コメント「メモリ増幅対策」節）へ素通ししない（拒否の**前**の巨大確保は DoS）。
 #[test]
 fn decode_model_does_not_fall_back_to_full_decode_when_large_name_sparse_initializer_is_followed_by_malformed_field()
  {
@@ -1730,9 +1701,8 @@ fn sparse_initializer_fixture_file_is_rejected() {
 
 #[test]
 fn attribute_proto_round_trips_with_tensor_field() {
-    // AttributeProto.t（TensorProto を含む属性）が手書き derive で正しく
-    // encode/decode できることを確認する（#78/#79 で Constant ノード等の属性
-    // アクセスに使う前提の回帰確認）。
+    // AttributeProto.t（TensorProto を含む属性）が手書き derive で正しく encode/decode できることを
+    // 確認する（Constant ノード等の属性アクセスの前提）。
     let attr = AttributeProto {
         name: "value".to_string(),
         f: 0.0,
@@ -1767,7 +1737,7 @@ fn transformer_onnx_decodes_expected_graph_structure() {
     // 取得していない環境（フィクスチャ未取得のマシン全般）では環境変数が
     // 未設定になる。その場合は fail ではなく早期 return でスキップし、
     // ワークスペース全体の --ignored 実行を hard-fail させない
-    // （tests/fixtures/README.md の取得手順を参照。#77 Bugbot 指摘対応）。
+    // （tests/fixtures/README.md の取得手順を参照）。
     let Ok(path) = std::env::var("ONNX_INTEROP_TRANSFORMER_ONNX") else {
         eprintln!(
             "skip: ONNX_INTEROP_TRANSFORMER_ONNX 未設定のため transformer_onnx_decodes_expected_graph_structure をスキップします（tests/fixtures/README.md 参照）"

@@ -1,39 +1,20 @@
-//! ONNX `Conv`（1D 拡張）・`MaxPool`／`AveragePool`（イシュー #2199・親
-//! #2185）の統合テスト。
+//! ONNX `Conv`（1D 拡張）・`MaxPool`／`AveragePool` の統合テスト。
 //!
-//! `ops::conv`／`ops::max_pool`／`ops::average_pool`（ops 直接呼び出し。
-//! decode 層を経由しない経路）を、`fandhe_ai_autodiff::nn::{Conv1d,
-//! Conv2d, MaxPool1d, MaxPool2d, AvgPool1d, AvgPool2d}::forward_host`
+//! `ops::conv`／`ops::max_pool`／`ops::average_pool`（decode 層を経由しない直接呼び出し）を、
+//! `fandhe_ai_autodiff::nn::{Conv1d, Conv2d, MaxPool1d, MaxPool2d, AvgPool1d, AvgPool2d}::forward_host`
 //! （`CpuBackendOps`。tape 不要経路）と突合する。
 //!
-//! ## 「PyTorch export との bit 同一」の再定義（実装計画 §3.3。受け入れ
-//! 文言からの逸脱を本ファイルに明記する）
+//! ## 「PyTorch export との bit 同一」の再定義
 //!
-//! 手元に `torch` が無いため、`torch.onnx.export` が実際に出力する
-//! ONNX グラフ由来の fixture は使わない。代わりに `ops::*` を直接呼び、
-//! 同じハイパーパラメータで構築した `nn::*` 層の `forward_host` と
-//! 突合する。bit 一致を主張する組合せ:
-//!
-//! 1. MaxPool1d／2d・AvgPool1d／2d（`ceil_mode=0`・対称 `pads <=
-//!    kernel/2`・avg の `dilation=1`）と `nn::{MaxPool1d,MaxPool2d,
-//!    AvgPool1d,AvgPool2d}::forward_host`
-//! 2. Conv1d と、同じ重みを 2D へ持ち上げた Conv2d（`ops::conv` 内部の
-//!    1D 持ち上げと同じ主張。`ops/conv.rs` の unit テストと同型だが、
-//!    ここでは決定的乱数入力で再確認する）
-//!
-//! REQ-2 統一複合判定（`fandhe_ai_backend_cpu::parity::assert_parity`）
-//! に留める組合せ: `Conv` と `nn::Conv1d`／`Conv2d::forward_host`
-//! （直接ループと im2col+GEMM で結合順序が異なるため。#2076 の既存契約）。
-//!
-//! ceil_mode=1・非対称 pads は `nn::*` 側に対応が無いため、手計算した
-//! 期待値との bit 一致で確認する。
+//! `torch` を使わないため、`torch.onnx.export` 由来の fixture は使わず、同じハイパーパラメータで
+//! 構築した `nn::*` 層の `forward_host` と突合する。
+//! - bit 一致を要求: MaxPool1d／2d・AvgPool1d／2d（`ceil_mode=0`・対称 `pads <= kernel/2`・
+//!   avg の `dilation=1`）。Conv1d と、同じ重みを 2D へ持ち上げた Conv2d。
+//! - REQ-2 統一複合判定（`assert_parity`）に留める: `Conv` と `nn::Conv1d`／`Conv2d::forward_host`
+//!   （直接ループと im2col+GEMM で結合順序が異なるため）。
+//! - `ceil_mode=1`・非対称 pads は `nn::*` に対応が無いため、手計算した期待値との bit 一致で確認する。
 
-// 決定的シード PRNG は `bench_harness::rng::Xorshift64Star` ではなく
-// `support::Xorshift64Star`（同一アルゴリズムの複製）を使う。理由は
-// `tests/support/mod.rs` 冒頭ドキュメント参照（`bench-harness` の
-// `backend-cuda` 依存が非 unix ターゲットで `compile_error!` になるため、
-// 本クレートの CPU のみで完結するテストを Windows でも動かせるよう依存を
-// 切り離した。codex-review 指摘 `PRRT_kwDOTuUCJc6mzcKf`・PR #2351）。
+// 決定的シード PRNG は `support::Xorshift64Star` を使う（理由は `tests/support/mod.rs` 冒頭）。
 mod support;
 
 use std::collections::HashMap;
@@ -287,11 +268,9 @@ fn composite_cnn_chain_matches_nn_within_req2() {
     );
 }
 
-// --- decode_model -> build_graph -> interp::run の連結経路（codex-review 指摘。
-//     PR #2314 レビュー。`composite_cnn_chain_matches_nn_within_req2` は
-//     `ops::*` を手動連結するのみで decode 層を経由しないため、Conv の出力を
-//     Pool へ渡す結線が「シリアライズ済みグラフ（protobuf バイト列）→ decode
-//     → build_graph → run」の経路上で機能することを別途固定する ---
+// --- decode_model -> build_graph -> interp::run の連結経路 ---
+// `composite_cnn_chain_matches_nn_within_req2` は `ops::*` を手動連結するだけで decode 層を
+// 通らないため、Conv の出力を Pool へ渡す結線がシリアライズ済みグラフ経由でも機能することを固定する。
 
 /// [`Tensor<f32>`] を dense（contiguous）データのまま ONNX `TensorProto`
 /// initializer へ変換する（`Conv2d::weight`／`bias` の shape・レイアウトは

@@ -1,52 +1,23 @@
-//! 学習途中状態のチェックポイント検証（イシュー #198・親イシュー #196・REQ-7）。
+//! 学習途中状態のチェックポイント検証（REQ-7）。
 //!
-//! 親イシュー #196 の受け入れ条件「save→load ラウンドトリップで bit 一致」を
-//! 学習文脈で検証する。`fandhe_ai_autodiff::nn::Linear`（`Tape` 経由の forward/backward）・
-//! `fandhe_ai_autodiff::optim::Sgd` を使い、学習途中の重みを `fandhe_ai_onnx_interop::st_save` で
-//! 書き出し・`fandhe_ai_onnx_interop::st_load` で読み戻す。
+//! 「save→load の往復で bit 一致」を学習文脈で検証する。`autodiff::nn::Linear`
+//! （`Tape` 経由の forward/backward）と `optim::Sgd` で学習した重みを `st_save` で書き出し、
+//! `st_load` で読み戻す。
 //!
-//! **optimizer 状態はスコープ外**: イシュー #198 本文の明記事項として、
-//! momentum バッファ（`Sgd` の `velocity`）・AdamW の m/v のチェックポイント
-//! 保存・復元は初期スコープ外とする（`.claude/rules/out-of-scope-tracking.md`）。
-//! そのため「再開が中断なし学習と等価」を主張するテスト
-//! （`resume_from_checkpoint_matches_uninterrupted_training`）は
-//! **momentum なしの stateless SGD**（`SgdConfig::new` の既定値 `momentum:
-//! 0.0` → `crates/autodiff/src/optim/sgd.rs::Sgd::velocity` が `None` の
-//! まま＝optimizer が一切の状態を保持しない）で構成する。この構成では
-//! 「10 step 学習して保存 → 新規 `Sgd` インスタンスで再開」と「20 step
-//! 連続学習」が数学的に完全に等価であり、momentum/AdamW の状態込み再開の
-//! 主張はしない（`weights_round_trip_bit_exact_even_under_momentum_training`
-//! が momentum ありの学習でも重み往復自体は bit 一致することを別途確認する
-//! が、そちらも optimizer 状態の保存・再開等価性は主張しない）。
-//!
-//! **キー命名・shape**: PyTorch 慣習キー（`fc1.weight` 等）を使うが、
-//! `st_save`/`st_load` の「暗黙アダプタを設けない」契約（`st_save.rs`
-//! モジュール冒頭ドキュメント参照）により転置は行わない。shape は
-//! 自作コアの `Linear` が保持するそのままの形（`[in_features,
-//! out_features]`）で往復する。PyTorch 実ファイルとの互換往復（転置込み）
-//! の検証は `tests/st_save.rs`（#197）が fixture で担当済みであり、本
-//! ファイルでは扱わない。
-//!
-//! **決定的シード**: 重み初期化（`Linear::new` の `seed` 引数）・データ生成
-//! （`support::Xorshift64Star`。`tests/support/mod.rs`）を固定シードで駆動する
-//! （`coding-rust.md`「学習系回帰テストには決定的シード設定ユーティリティを
-//! 使う」）。`crates/autodiff/tests/nn_train_convergence.rs` と同じ
-//! 「重み初期化用シードとデータ生成用シードを分離する」方針を踏襲する。
-//!
-//! **数値判定の規律**: 本ファイルの全 assert は `to_bits()` の bit 一致
-//! であり、tolerance（許容誤差）は新設・緩和しない
-//! （`coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で
-//! 緩和しない」の精神を学習チェックポイント検証にも適用する）。
-//!
-//! 全テストは CPU のみで完結するため実機（CUDA/Metal）非依存であり
-//! `#[ignore]` 分離は行わない。
+//! - optimizer 状態はスコープ外（momentum バッファ・AdamW の m/v の保存・復元。
+//!   `.claude/rules/out-of-scope-tracking.md`）。そのため「再開が中断なし学習と等価」を主張する
+//!   `resume_from_checkpoint_matches_uninterrupted_training` は momentum なしの stateless SGD
+//!   （`Sgd::velocity` が `None` のまま）で構成する。momentum あり学習でも重み往復自体の bit 一致は
+//!   `weights_round_trip_bit_exact_even_under_momentum_training` が確認するが、再開等価性は主張しない。
+//! - キー・shape: PyTorch 慣習キー（`fc1.weight` 等）を使うが、`st_save`/`st_load` は暗黙アダプタを
+//!   設けない契約のため転置せず、`Linear` が保持する `[in_features, out_features]` のまま往復する。
+//!   PyTorch 実ファイルとの互換往復（転置込み）は `tests/st_save.rs` が担当する。
+//! - 決定的シード: 重み初期化（`Linear::new` の `seed`）とデータ生成（`support::Xorshift64Star`）を
+//!   別の固定シードで駆動する（`coding-rust.md`「学習系回帰テストには決定的シード設定ユーティリティを使う」）。
+//! - 数値判定: 全 assert は `to_bits()` の bit 一致で、tolerance は新設・緩和しない。
+//! - 全テストは CPU のみで完結するため `#[ignore]` 分離は行わない。
 
-// 決定的シード PRNG は `bench_harness::rng::Xorshift64Star` ではなく
-// `support::Xorshift64Star`（同一アルゴリズムの複製）を使う。理由は
-// `tests/support/mod.rs` 冒頭ドキュメント参照（`bench-harness` の
-// `backend-cuda` 依存が非 unix ターゲットで `compile_error!` になるため、
-// 本クレートの CPU のみで完結するテストを Windows でも動かせるよう依存を
-// 切り離した。codex-review 指摘 `PRRT_kwDOTuUCJc6mzcKf`・PR #2351）。
+// 決定的シード PRNG は `support::Xorshift64Star` を使う（理由は `tests/support/mod.rs` 冒頭）。
 mod support;
 
 use std::collections::HashMap;

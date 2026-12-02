@@ -764,14 +764,9 @@ fn conv_omitted_bias_is_accepted() {
 
 #[test]
 fn conv_omitted_auto_pad_writes_no_auto_pad_attribute() {
-    // P0 修正の対称性確認（codex-review 指摘。イシュー #2076・PR #2220）:
-    // `ConvAttrs::default()` の `auto_pad: String::new()`（Rust API の
-    // 「未指定」sentinel）を export すると、`auto_pad` 属性自体が
-    // 書き出されないことを直接検証する（`interp::attr_string` が
-    // 「存在して値が空」の STRING を fail-closed に拒否するため、空文字列を
-    // そのまま書き出すと自己 export の往復が壊れる。`conv_omitted_bias_is_
-    // accepted` は往復成功のみを間接検証するため、本テストで export 出力
-    // そのものを直接アサートする）。
+    // `ConvAttrs::default()` の `auto_pad: String::new()`（Rust API の「未指定」sentinel）を export すると
+    // `auto_pad` 属性自体が書き出されないことを直接検証する（`interp::attr_string` は「存在して値が空」の
+    // STRING を fail-closed に拒否するため、空文字列を書くと自己 export の往復が壊れる）。
     let node = ExportNode {
         name: "conv_no_auto_pad".to_string(),
         op: ExportOp::Conv(ConvAttrs::default()),
@@ -1061,9 +1056,8 @@ fn concat_accepts_arbitrary_input_count_but_rejects_zero() {
 fn concat_rejects_empty_string_at_any_variadic_position() {
     // `Concat` は可変長入力の全要素が必須（ONNX 仕様上どの要素も省略でき
     // ない）。`min_inputs=1` を満たす個数でも、2 番目以降が空文字列なら
-    // `compute_concat` が実行時に失敗するため export 側で拒否する
-    // （回帰: 以前は `i < min_inputs` のみの検査で 2 番目以降の空文字列を
-    // 見逃していた）。
+    // `compute_concat` が実行時に失敗するため export 側で拒否する（`i < min_inputs` だけでなく
+    // 2 番目以降の空文字列も検査する）。
     let node = ExportNode {
         name: "concat_empty_second".to_string(),
         op: ExportOp::Concat { axis: 0 },
@@ -1081,8 +1075,7 @@ fn slice_requires_ends_input_and_rejects_missing_or_empty() {
     // ONNX `Slice`（opset>=13 形）は `ends`（第 3 入力）が必須。
     // `compute_slice` は `input_name(node, 2)`（必須扱い）で読むため、
     // `data, starts` のみ（2 入力）や `ends` が空文字列のノードを export
-    // すると再実行不能なモデルになる（回帰: 以前は `min_inputs=2` で
-    // `ends` 欠落・空文字列ともに通過してしまっていた）。
+    // すると再実行不能なモデルになるため export 側で拒否する（`ends` 欠落・空文字列の両方）。
     let missing_ends = ExportNode {
         name: "slice_missing_ends".to_string(),
         op: ExportOp::Slice,

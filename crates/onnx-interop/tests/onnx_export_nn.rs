@@ -1,29 +1,20 @@
-//! `onnx::export_nn`（`nn::Module` 層列 -> `ExportNode` 列＋initializer＋
-//! `Graph`。イシュー #2036）の統合テスト。公開 API のみを経由する:
+//! `onnx::export_nn`（`nn::Module` 層列 -> `ExportNode` 列＋initializer＋`Graph`）の統合テスト。
+//! 公開 API のみを経由する。
 //!
-//! - roundtrip（層 A）: `export_nn::graph_from_layers -> build_model_proto ->
-//!   encode -> decode -> build_graph -> interp::run` の出力を、
-//!   `nn::Module::forward_host`（tape 不要経路）・`nn::Module::forward`
-//!   （tape 経路）の 2 通りの独立な手動 forward と bit 完全一致で突き合わせる。
+//! - roundtrip: `export_nn::graph_from_layers -> build_model_proto -> encode -> decode ->
+//!   build_graph -> interp::run` の出力を、`forward_host`（tape 不要経路）・`forward`（tape 経路）の
+//!   2 通りの独立な手動 forward と bit 完全一致で突き合わせる。
 //! - 契約テスト: initializer 名の命名規約・属性の常時書き出し・決定性。
 //! - fail-closed テスト: 空層列・未対応層。
 //!
 //! ## bit 一致契約の前提
 //!
-//! `export_nn.rs` モジュール冒頭ドキュメント「bit 一致契約の前提」節の
-//! とおり、GEMM 出力に厳密な `±0.0` が現れない入力を用いる（`Relu` の
-//! `max(0.0, x)` が `±0.0` 同士では実装依存になりうるため）。乱数生成器
-//! （`support::Xorshift64Star`。`tests/support/mod.rs`）の出力は `[-1.0, 1.0)` の
-//! 浮動小数点であり、有限次元の内積がちょうど `±0.0` になる確率は
-//! 実用上ゼロ（本テストで使う全形状・全シードで実際に発生しないことを
-//! 確認済み）。NaN／inf を生む値も使わない。
+//! `export_nn.rs` モジュール doc「bit 一致契約の前提」節のとおり、GEMM 出力に厳密な `±0.0` が
+//! 現れない入力を用いる（`Relu` の `max(0.0, x)` が `±0.0` 同士では実装依存になりうるため）。
+//! 乱数は `support::Xorshift64Star` の `[-1.0, 1.0)` で、使う全形状・全シードで `±0.0` が出ないことを
+//! 確認済み。NaN／inf を生む値も使わない。
 
-// 決定的シード PRNG は `bench_harness::rng::Xorshift64Star` ではなく
-// `support::Xorshift64Star`（同一アルゴリズムの複製）を使う。理由は
-// `tests/support/mod.rs` 冒頭ドキュメント参照（`bench-harness` の
-// `backend-cuda` 依存が非 unix ターゲットで `compile_error!` になるため、
-// 本クレートの CPU のみで完結するテストを Windows でも動かせるよう依存を
-// 切り離した。codex-review 指摘 `PRRT_kwDOTuUCJc6mzcKf`・PR #2351）。
+// 決定的シード PRNG は `support::Xorshift64Star` を使う（理由は `tests/support/mod.rs` 冒頭）。
 mod support;
 
 use std::collections::{HashMap, HashSet};
@@ -234,8 +225,8 @@ fn initializer_names_match_sequential_named_parameters() {
         .collect();
 
     assert_eq!(actual, expected);
-    // 命名契約（モジュール冒頭「名前規約」節）: layer0 は weight のみ
-    // （bias なし）ではなく weight+bias、layer2 は weight のみ。
+    // initializer 名は `{i}.weight`／`{i}.bias`（`export_nn.rs` モジュール doc「名前規約」節）:
+    // layer0 は weight+bias、layer2 は weight のみ。
     assert!(actual.contains("0.weight"));
     assert!(actual.contains("0.bias"));
     assert!(actual.contains("2.weight"));
@@ -440,7 +431,7 @@ fn axis_swap_layers_reject_unknown_or_inconsistent_rank() {
     );
 }
 
-/// 回帰: Softmax の `dim` は入力ランクと照合しない（main と同じ。#4404 のレビュー指摘 P1）。
+/// 回帰: Softmax の `dim` は入力ランクと照合しない（main と同じ）。
 /// 軸入れ替え層の前後・Linear の後に置いた範囲外相当の dim でも export の成否は変わらない。
 #[test]
 fn softmax_dim_is_not_checked_against_rank_like_main() {
@@ -479,7 +470,7 @@ fn rank_mismatch_without_axis_swap_layers_is_not_rejected_like_main() {
 }
 
 /// 軸入れ替え層を含む層列は、走査全体で `Linear`／`Conv2d`／軸入れ替え層のランクがそろうかを検査する
-/// （PR #4465 レビュー P1。途中の層でランクを見失わない）。
+/// （途中の層でランクを見失わない）。
 #[test]
 fn axis_swap_sequences_check_rank_consistency_over_whole_scan() {
     use fandhe_ai_autodiff::nn::activation::Softmax;

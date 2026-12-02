@@ -1,38 +1,11 @@
-//! （#2383 追記）本モジュールは PRNG に加え、一時ディレクトリガード `temp_dir::TempDirGuard` も提供する。
+//! 統合テスト共通の決定的シード PRNG（xorshift64*）と一時ディレクトリガード `temp_dir::TempDirGuard`。
 //!
-//! 統合テスト共通の決定的シード PRNG（xorshift64*。codex-review 指摘
-//! `PRRT_kwDOTuUCJc6mzcKf`・PR #2351・イシュー #2349 是正）。
-//!
-//! `crates/onnx-interop/tests/*.rs` は `onnx-interop` の公開 API のみを
-//! 経由する別クレート扱いのため（`crates/autodiff/tests/common/mod.rs`
-//! と同型の構成理由）、`bench_harness::rng::Xorshift64Star` を直接
-//! 再利用すると `bench-harness` dev-dependency を経由する。`bench-harness`
-//! は `fandhe-ai-backend-cuda`（`crates/backend-cuda/src/nvrtc.rs`。openat・
-//! /proc/self/fd 等 unix 系 API への TOCTOU 対策のため非 unix 向け
-//! フォールバックを持たず `compile_error!` で拒否する設計。#509／PR #677）
-//! へ無条件の通常依存を持つため、`bench-harness` dev-dependency 全体が
-//! 非 unix ターゲットでビルド不能になる。external data の Windows 対応
-//! （イシュー #2349）で `cargo check --tests --target
-//! x86_64-pc-windows-msvc` を通す際、本クレートの CPU のみで完結する
-//! 既存テスト（学習チェックポイント・ONNX export/import parity 等）が
-//! `bench-harness` 経由の間接依存だけを理由に丸ごと Windows から除外
-//! されるのはテスト弱体化（`.claude/rules/coding-rust.md`「テスト・
-//! ベンチ」節の精神）に当たるため、`bench-harness`／`backend-cuda` の
-//! クレート境界を変更せず（それらは `runtime-builder`／`backend-builder`
-//! の管轄でありイシュー #2349 のスコープ外）、本クレートのテスト専用に
-//! 同一アルゴリズムを複製して依存を切り離す。
-//!
-//! アルゴリズム自体は `crates/bench-harness/src/rng.rs`（移植元
-//! `docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/rng.rs`）
-//! と**差分なしで複製**する。決定的シード PRNG は仕様として固定済みの
-//! アルゴリズムであり、コード変更のたびに 2 重管理が必要になる実装詳細
-//! （`.claude/rules/code-comment-style.md`「何を書かないか」）には
-//! 該当しない。
-//!
-//! 各テストファイルは `mod support;` で読み込み、
-//! `support::Xorshift64Star` を使う（本ファイルは全ファイルが同じ関数を
-//! 使うわけではないため `#![allow(dead_code)]` を付ける。`crates/autodiff/
-//! tests/common/mod.rs` と同型）。
+//! - 重複の理由: `bench_harness::rng::Xorshift64Star` を使うと `bench-harness` dev-dependency
+//!   経由で `fandhe-ai-backend-cuda`（非 unix では `compile_error!`）に依存し、
+//!   本クレートの CPU のみのテストが Windows でビルド不能になる。そのためテスト専用に複製する。
+//! - アルゴリズムは `crates/bench-harness/src/rng.rs` と差分なしの複製（仕様として固定済み）。
+//! - 各テストは `mod support;` で読み込む。全ファイルが全関数を使うわけではないため
+//!   `#![allow(dead_code)]` を付ける。
 
 #![allow(dead_code)]
 

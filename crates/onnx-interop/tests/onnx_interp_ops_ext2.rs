@@ -397,14 +397,10 @@ fn expand_rejects_negative_shape_element() {
 
 #[test]
 fn expand_rejects_output_byte_size_overflow_instead_of_panicking() {
-    // codex-review 指摘（PR #2313・イシュー #2186）: `broadcast_shape` は
-    // 要素数積の `usize` オーバーフローのみを検査し、型ごとの確保バイト数
-    // までは見ない。小さい入力（`[1]`）を極端に大きい shape へ拡張すると、
-    // 要素数積自体は `usize` に収まっても `f32`（4 バイト）換算のバイト数が
-    // `Vec` の allocation 上限（`isize::MAX` バイト）を超え、`contiguous()`
-    // 内部の `Vec::with_capacity` が capacity overflow で panic し得た
-    // （本番経路 panic 禁止方針 `.claude/rules/coding-rust.md` に反する）。
-    // `check_expand_output_bytes` 導入後は型付きエラーを返すことを確認する。
+    // `broadcast_shape` は要素数積の `usize` オーバーフローしか検査しない。小さい入力（`[1]`）を極端に
+    // 大きい shape へ拡張すると、`f32` 換算のバイト数が `isize::MAX` を超えて `contiguous()` 内の
+    // `Vec::with_capacity` が panic し得る（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。
+    // `check_expand_output_bytes` が型付きエラーを返すことを確認する。
     let huge = isize::MAX as usize / 4 + 1;
     let n = node("Expand", "n", vec!["data", "shape"], vec!["y"]);
     let g = single_node_graph(n, &["data", "shape"]);
@@ -422,12 +418,9 @@ fn expand_rejects_output_byte_size_overflow_instead_of_panicking() {
 
 #[test]
 fn expand_rejects_output_within_isize_max_but_over_practical_byte_cap() {
-    // レビュー指摘対応（codex P0・イシュー #2313）: `usize` オーバーフロー
-    // も `isize::MAX` allocator 上限も超えない「数 GB 規模」の出力 shape
-    // （小さい入力を極端に大きい shape へ拡張する攻撃的入力）は、従来の
-    // オーバーフロー検査だけでは拒否できず `contiguous()` が実際に
-    // 数 GB を確保してプロセスメモリを枯渇させ得た。実用的な上限
-    // （`MAX_MATERIALIZE_BYTES` = 1 GiB）による拒否を確認する。
+    // `usize` オーバーフローも `isize::MAX` 上限も超えない「数 GB 規模」の出力 shape（攻撃的入力）は
+    // オーバーフロー検査では拒否できず、`contiguous()` がプロセスメモリを枯渇させ得る。
+    // 実用的な上限（`MAX_MATERIALIZE_BYTES` = 1 GiB）による拒否を確認する。
     let over_1gib_elements = (1usize << 30) / 4 + 1; // f32 換算で 1 GiB をわずかに超える要素数
     let n = node("Expand", "n", vec!["data", "shape"], vec!["y"]);
     let g = single_node_graph(n, &["data", "shape"]);
@@ -505,12 +498,9 @@ fn reduce_mean_empty_axes_input_with_noop_is_identity() {
 
 #[test]
 fn reduce_mean_omitted_axes_with_noop_is_identity() {
-    // レビュー指摘対応（イシュー #2186 codex-review・PR #2313）: ONNX
-    // ReduceMean-18 仕様上 `noop_with_empty_axes` は axes が「空」（省略・
-    // 明示的な空リストのいずれも含む）の場合に適用される。axes を
-    // 完全に省略（属性・第 2 入力ともになし）した場合も恒等演算になる
-    // ことを確認する（`reduce_mean_empty_axes_input_with_noop_is_identity`
-    // は空リスト明示のケースのみをカバーしていた）。
+    // ONNX ReduceMean-18 仕様上 `noop_with_empty_axes` は axes が「空」（省略・明示的な空リストの
+    // いずれも含む）の場合に適用される。axes を完全に省略（属性・第 2 入力ともになし）した場合も
+    // 恒等演算になることを確認する（空リスト明示は `reduce_mean_empty_axes_input_with_noop_is_identity`）。
     let n = node_with_attrs(
         "ReduceMean",
         "n",
@@ -527,9 +517,8 @@ fn reduce_mean_omitted_axes_with_noop_is_identity() {
 
 #[test]
 fn reduce_mean_rejects_non_1d_axes_input() {
-    // レビュー指摘対応（codex-review P0。security.md A03）: axes 入力は
-    // ONNX 仕様上 1 次元テンソルでなければならない。shape [2,2]（要素数
-    // 4）が長さ 4 の 1 次元 axes として誤って受理されないことを確認する。
+    // axes 入力は ONNX 仕様上 1 次元テンソルでなければならない（security.md A03）。
+    // shape [2,2]（要素数 4）が長さ 4 の 1 次元 axes として誤って受理されないことを確認する。
     let n = node("ReduceMean", "n", vec!["x", "axes"], vec!["y"]);
     let g = single_node_graph(n, &["x", "axes"]);
     let mut feeds = HashMap::new();
@@ -606,11 +595,9 @@ fn pad_input_form_with_constant_value() {
 
 #[test]
 fn pad_rejects_mixed_value_attr_and_input_form() {
-    // レビュー指摘対応（codex P0・イシュー #2313）: `pads` を第 2 入力
-    // （入力形。Pad-11+）で渡しつつ、旧形式の `value` 属性（Pad-2）も
-    // 同時に指定した混在ノードを拒否する。従来は `value` 属性を一切
-    // 読まず埋め草値を暗黙的に 0.0 として計算しており、指定値（9.0）と
-    // 異なる結果を無言で返していた（security.md A03）。
+    // `pads` を第 2 入力（入力形。Pad-11+）で渡しつつ、旧形式の `value` 属性（Pad-2）も指定した
+    // 混在ノードを拒否する。受理すると `value`（9.0）を無視して埋め草を 0.0 として計算し、
+    // 異なる結果を無言で返してしまう（security.md A03）。
     let n = node_with_attrs(
         "Pad",
         "n",
@@ -648,8 +635,7 @@ fn pad_rejects_negative_pads() {
 fn pad_rejects_duplicate_axes() {
     // axes 入力形で同一軸を重複指定（[0, 0]）すると `result[n]` への
     // 代入が無言で後勝ち上書きされ、片方の pads 指定が消える。
-    // レビュー指摘対応（イシュー #2186）: 重複軸は InvalidAttribute で
-    // fail-closed に拒否する。
+    // 重複軸は InvalidAttribute で fail-closed に拒否する。
     let n = node("Pad", "n", vec!["x", "pads", "", "axes"], vec!["y"]);
     let g = single_node_graph(n, &["x", "pads", "axes"]);
     let mut feeds = HashMap::new();
@@ -664,9 +650,8 @@ fn pad_rejects_duplicate_axes() {
 
 #[test]
 fn pad_rejects_non_1d_pads_input() {
-    // レビュー指摘対応（codex-review P0。security.md A03）: pads 入力は
-    // ONNX 仕様上 1 次元テンソルでなければならない。shape [2,2]（要素数
-    // 4）が長さ 4 の 1 次元 pads として誤って受理されないことを確認する。
+    // pads 入力は ONNX 仕様上 1 次元テンソルでなければならない（security.md A03）。
+    // shape [2,2]（要素数 4）が長さ 4 の 1 次元 pads として誤って受理されないことを確認する。
     let n = node("Pad", "n", vec!["x", "pads"], vec!["y"]);
     let g = single_node_graph(n, &["x", "pads"]);
     let mut feeds = HashMap::new();
@@ -680,8 +665,7 @@ fn pad_rejects_non_1d_pads_input() {
 
 #[test]
 fn pad_rejects_non_1d_axes_input() {
-    // レビュー指摘対応（codex-review P0。security.md A03）: axes 入力も
-    // 同様に 1 次元テンソルでなければならない。
+    // axes 入力も同様に 1 次元テンソルでなければならない（security.md A03）。
     let n = node("Pad", "n", vec!["x", "pads", "", "axes"], vec!["y"]);
     let g = single_node_graph(n, &["x", "pads", "axes"]);
     let mut feeds = HashMap::new();
@@ -716,9 +700,8 @@ fn pad_rejects_unsupported_mode() {
 #[test]
 fn pad_attr_form_rank0_input_with_empty_pads_is_identity() {
     // rank 0（スカラー）入力では合法な `pads` 長が `2*rank == 0` になる
-    // ため、空の INTS 属性を受理できなければならない（`attr_ints_typed`
-    // の一律拒否が正当な Pad-2 スカラーノードまで拒否していた不具合の
-    // 回帰テスト。Cursor Bugbot 指摘・イシュー #2313）。
+    // ため、空の INTS 属性を受理できなければならない（`attr_ints_typed` が
+    // 正当な Pad-2 スカラーノードまで拒否しないことの回帰テスト）。
     let n = node_with_attrs(
         "Pad",
         "n",
@@ -839,12 +822,9 @@ fn resize_nearest_asymmetric_floor_matches_integer_index_formula() {
 
 #[test]
 fn resize_two_input_form_reads_second_input_as_scales() {
-    // レビュー指摘対応（codex-review P1・Cursor Bugbot High。イシュー
-    // #2186 PR #2313）: Resize-10 の 2 入力形式（`X`／`scales`）では
-    // 第 2 入力を `roi` ではなく `scales` として読む必要がある。従来は
-    // 常に第 2 入力を `roi` として検証していたため、正当な Resize-10
-    // 2 入力モデルの `scales`（例: [2.0] のような非空値）が roi 検証
-    // （空である必要がある）で誤って拒否されていた。
+    // Resize-10 の 2 入力形式（`X`／`scales`）では第 2 入力を `roi` ではなく `scales` として読む。
+    // `roi` として検証すると、正当な `scales`（例: [2.0] のような非空値）が roi 検証（空である
+    // 必要がある）で誤って拒否される。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -871,10 +851,8 @@ fn resize_two_input_form_reads_second_input_as_scales() {
 
 #[test]
 fn resize_rejects_non_1d_scales_input() {
-    // レビュー指摘対応（codex-review P0。security.md A03）: scales 入力
-    // は ONNX 仕様上 1 次元テンソルでなければならない。shape [2,2]
-    // （要素数 4）が長さ 4 の 1 次元 scales として誤って受理されない
-    // ことを確認する。
+    // scales 入力は ONNX 仕様上 1 次元テンソルでなければならない（security.md A03）。
+    // shape [2,2]（要素数 4）が長さ 4 の 1 次元 scales として誤って受理されないことを確認する。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -894,8 +872,7 @@ fn resize_rejects_non_1d_scales_input() {
 
 #[test]
 fn resize_rejects_non_1d_sizes_input() {
-    // レビュー指摘対応（codex-review P0。security.md A03）: sizes 入力
-    // も同様に 1 次元テンソルでなければならない。
+    // sizes 入力も同様に 1 次元テンソルでなければならない（security.md A03）。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -915,12 +892,9 @@ fn resize_rejects_non_1d_sizes_input() {
 
 #[test]
 fn resize_rejects_nc_axis_scale_near_but_not_exactly_one() {
-    // レビュー指摘対応（codex-review P1。イシュー #2186 PR #2313）:
-    // N/C 軸は非対応（サイズ変更しない前提）のため倍率は厳密に 1.0 で
-    // なければならない。旧実装は 1e-6 の許容差で判定していたため、
-    // 1 以外の倍率（例: 0.9999995）を受理しつつ実際には N/C サイズを
-    // 変更しない不整合が生じていた。厳密一致（`sv == 1.0`）で拒否
-    // されることを確認する。
+    // N/C 軸は非対応（サイズ変更しない前提）のため倍率は厳密に 1.0 でなければならない。
+    // 許容差で判定すると 1 以外の倍率（例: 0.9999995）を受理しつつ N/C サイズを変更しない
+    // 不整合が生じるため、厳密一致（`sv == 1.0`）で拒否されることを確認する。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -970,11 +944,9 @@ fn resize_sizes_form_accepted() {
 
 #[test]
 fn resize_rejects_output_over_practical_byte_cap() {
-    // レビュー指摘対応（codex P0・イシュー #2313）: `Expand` と同じ
-    // 実用的な上限（`MAX_MATERIALIZE_BYTES` = 1 GiB）を `interpolate`
-    // 実体化前に検査する。`sizes` 入力（非信頼な外部 ONNX データ）に
-    // よる H/W はオーバーフロー検査を通過しても数 GB 規模の確保を
-    // 引き起こし得るため、`sizes` 経由でも拒否できることを確認する。
+    // `Expand` と同じ実用的な上限（`MAX_MATERIALIZE_BYTES` = 1 GiB）を `interpolate` 実体化前に検査する。
+    // `sizes` 入力（非信頼な外部 ONNX データ）による H/W はオーバーフロー検査を通過しても
+    // 数 GB 規模の確保を引き起こし得るため、`sizes` 経由でも拒否できることを確認する。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -1085,8 +1057,7 @@ fn resize_rejects_non_integer_scale() {
 
 #[test]
 fn resize_rejects_scale_overflowing_usize_multiplication() {
-    // レビュー指摘対応（イシュー #2186）: 非信頼な ONNX モデルの scales
-    // 入力が usize::MAX を超える巨大な整数値浮動小数点数（例: 1e30）だと
+    // 非信頼な ONNX モデルの scales 入力が usize::MAX を超える巨大な整数値浮動小数点数（例: 1e30）だと
     // `in_size * scale as usize` が usize 乗算オーバーフローを起こしうる
     // （debug ビルドでは panic、release ではラップして誤った shape）。
     // checked_mul による fail-closed 拒否を確認する。
@@ -1116,8 +1087,7 @@ fn resize_rejects_scale_overflowing_checked_mul_below_usize_max_guard() {
     // 上のテストは「usize::MAX を超える巨大な scale」の早期拒否ガードを
     // 通る。本テストは `2^63`（f32 で厳密に表現可能・`usize::MAX` 未満）
     // という早期ガードをすり抜ける値を使い、`in_size.checked_mul(scale)`
-    // 自体が usize 乗算オーバーフローを検出して None を返す経路
-    // （レビュー指摘の本丸）を直接確認する。
+    // 自体が usize 乗算オーバーフローを検出して None を返す経路を直接確認する。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -1209,12 +1179,9 @@ fn resize_rejects_rank_other_than_four() {
 
 #[test]
 fn resize_axes_reversed_order_reflects_swapped_h_w_scales() {
-    // codex-review P0 指摘（イシュー #2313）: `compute_resize` は `axes`
-    // 属性を読まず `scales`／`sizes` を常に NCHW 順として解釈していた。
-    // `axes=[3, 2]`（W, H の順）で `scales=[3.0, 2.0]`（W 倍率 3・H 倍率 2）
-    // を渡すモデルに対し、軸順を正しく反映して H×3→6・W×2→4 ではなく
-    // H×2→4・W×3→6 になることを固定する（axes を無視すると誤って
-    // 逆の shape [1,1,6,4] を返してしまう）。
+    // `compute_resize` は `axes` 属性に従って `scales`／`sizes` の軸順を解釈する。
+    // `axes=[3, 2]`（W, H の順）で `scales=[3.0, 2.0]`（W 倍率 3・H 倍率 2）なら H×2→4・W×3→6 に
+    // なることを固定する（axes を無視して NCHW 順と見なすと逆の shape [1,1,6,4] になる）。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -1357,8 +1324,7 @@ fn resize_rejects_duplicate_axes() {
 fn resize_empty_axes_attr_with_empty_scales_is_identity() {
     // 空の `axes`（0 個の軸を対象）は `scales` 長 0 と対になる恒等
     // resize として受理されなければならない（`Pad` の rank-0 `pads` と
-    // 同じ「空リストが省略とは異なる合法な入力」ケース。イシュー
-    // #2313）。
+    // 同じ「空リストが省略とは異なる合法な入力」ケース）。
     let n = node_with_attrs(
         "Resize",
         "n",
@@ -1466,8 +1432,7 @@ fn gemm_rejects_arity_outside_two_to_three() {
 #[test]
 fn gemm_rejects_type_disguised_alpha_attribute() {
     // `alpha` を INT 型として送る（型偽装）。無検証読み取りなら黙って
-    // ゼロ値の `f` を採用してしまう（イシュー #2076 の `Conv` P0 と同型の
-    // 攻撃面。イシュー #2186 の Gemm 固め節）。
+    // ゼロ値の `f` を採用してしまう（`Conv` と同型の攻撃面）。
     let n = node_with_attrs(
         "Gemm",
         "n",

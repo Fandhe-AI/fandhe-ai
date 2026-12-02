@@ -1,30 +1,21 @@
-//! イシュー #80（TASK-7.2d）: 動的境界 `Slice` パターンの ops 連結再現・PoC-v2-6 数値突合。
+//! 動的境界 `Slice` パターンの ops 連結再現・PoC-v2-6 数値突合。
 //!
-//! v1 実装リポで踏んだ `burn-onnx` 失敗パターン（`tracel-ai/burn#5295`。バッチ次元を
-//! `Shape → Gather → Unsqueeze → Concat` で実行時に取り出し `Slice` の `ends` を動的に
-//! 構築するグラフが未対応だった）の最小再現を、本クレートの `ops` 関数を直接連結して
-//! なぞる。ONNX proto デコード（#77 TASK-7.2a）・グラフ実行インタープリタ（#78。
-//! 未実装・ブランチなし）のいずれにも依存しない（decode → 属性値解決 → 本モジュール
-//! 呼び出しの結線は #78 以降の担当。`crates/onnx-interop/src/ops/mod.rs` 冒頭コメント
-//! 参照）。本ファイルは「動的境界を要求するグラフ形状を production オペで正しく解ける
-//! こと」のみを固定化する。
+//! `burn-onnx` の失敗パターン（`tracel-ai/burn#5295`。バッチ次元を `Shape → Gather → Unsqueeze →
+//! Concat` で取り出して `Slice` の `ends` を動的に構築するグラフ）の最小再現を、`ops` 関数を
+//! 直接連結してなぞる。decode・インタープリタには依存せず、動的境界を要求するグラフ形状を
+//! production オペで解けることだけを固定する。
 //!
 //! ## パイプライン
 //!
-//! ONNX `Shape` は本クレートでは `Vec<i64>`（`tensor-core::Element` が `i64` 非対応の
-//! ため。`ops::shape_ops` 冒頭コメント参照）を返す素の Rust 関数であり、`Gather`／
-//! `Unsqueeze`／`Concat` は `Tensor<f32>` 上で動作する。実際の ONNX ランタイムは
-//! `Shape` の出力（int64 テンソル）をそのまま後続オペへ渡すが、本クレートの型設計では
-//! 素の `Vec<i64>` を一旦 `Tensor<f32>` へキャストしてから `Gather`／`Unsqueeze`／
-//! `Concat` に通す（値は小さい非負整数のみのため f32 キャストで精度損失は起きない）。
-//! これにより Gather（スカラーインデックスによる rank 縮退）・Unsqueeze（縮退した
-//! スカラーを rank 1 へ戻す）・Concat（定数 4 と連結して `ends=[batch,4]` を構築する）の
-//! 3 オペを実データで通し、最後に `Slice` へ渡す。
+//! `Shape` は `Vec<i64>` を返す素の Rust 関数（`tensor-core::Element` が `i64` 非対応のため。
+//! `ops::shape_ops` 冒頭参照）で、`Gather`／`Unsqueeze`／`Concat` は `Tensor<f32>` 上で動く。
+//! そこで `Vec<i64>` を `Tensor<f32>` へキャスト（値は小さい非負整数で精度損失なし）してから
+//! Gather（rank 縮退）・Unsqueeze（rank 1 へ復元）・Concat（定数 4 と連結して `ends=[batch,4]`）を
+//! 通し、最後に `Slice` へ渡す。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! `tests/onnx_poc_v2_6_match.rs` 冒頭コメントと同じ REQ-7 事前固定基準
-//! `abs_err / (|ref| + 1e-6) <= 1e-3` を用いる。
+//! `tests/onnx_poc_v2_6_match.rs` と同じ REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`。
 
 use std::path::Path;
 
