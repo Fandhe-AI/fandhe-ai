@@ -1,4 +1,4 @@
-//! 起動コスト計測 probe バイナリ（TASK-13.1a・イシュー #170）。
+//! 起動コスト計測 probe バイナリ（TASK-13.1a）。
 //!
 //! `bench_harness::startup::run_phase`（親ハーネス。`crates/bench-harness/src/startup.rs`）が
 //! `std::process::Command` で子プロセスとして spawn し、標準出力へ [`bench_harness::startup::
@@ -116,15 +116,14 @@ fn run_cpu(process_start: Instant, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<(
 /// `CudaDevice::new` を再度実行する契約（ハンドル常駐化は TASK-1.9b／1.9d 以降。
 /// `ops.rs` 冒頭コメント参照）であり、これを経由すると `first_kernel_secs` の区間に
 /// 「NVRTC コンパイル＋カーネル起動＋完了待ち」だけでなく二重目のフル device 初期化が
-/// 混入し計測が歪む（レビュー指摘。#170）。そのため本関数では `CudaBackendOps::gemm` を
+/// 混入し計測が歪む。そのため本関数では `CudaBackendOps::gemm` を
 /// 使わず、`device_handle` で取得済みの `CudaDevice` を [`fandhe_ai_backend_cuda::CudaGemm::new`] に
 /// 明示的に渡して GEMM を実行する（`fandhe_ai_backend_cuda::CudaGemm` は `pub`。`ops.rs` の
 /// `CudaBackendOps::gemm` 実装と同じ手順を、device 再取得なしで踏襲する）。
 ///
 /// 注意: `run_tiled_f32` はホスト側スライスを受け取り内部で `clone_htod`／`clone_dtoh`
 /// を行う契約のため、これらの転送コストは `first_kernel_secs` の計測区間に含まれる
-/// （`ProbeReport::first_kernel_secs` のドキュメント参照。PR #360 codex-review 指摘・
-/// Medium「Host transfer included in kernel timing」）。
+/// （`ProbeReport::first_kernel_secs` のドキュメント参照）。
 fn run_cuda(
     process_start: Instant,
     a: &Tensor<f32>,
@@ -177,10 +176,8 @@ fn run_metal(
     // （`crates/backend-metal/src/context.rs`）。`MetalBackendOps::gemm` 内部でも
     // 都度構築されるため、`first_kernel_secs - device_init_secs` の区間には
     // 「カーネル実行」だけでなく `MetalContext` の再構築コストも含まれうる
-    // （CUDA 経路と同型の既知の制約。#170 レビュー指摘。本 OS では
-    // ビルド確認できないため CUDA 経路と異なりここでは計測経路自体は変更せず、
-    // 区間の意味をコメントで正確化するに留める。真の解消は `MetalContext` の
-    // ハンドル常駐化以降）。
+    // （CUDA 経路と同型の既知の制約。計測経路自体は変更せず、区間の意味を
+    // コメントで正確化するに留める。真の解消は `MetalContext` のハンドル常駐化以降）。
     fandhe_ai_backend_metal::MetalContext::new()
         .map_err(|e| format!("MetalContext::new 失敗: {e:?}"))?;
     let device_init_secs = process_start.elapsed().as_secs_f64();

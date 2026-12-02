@@ -25,13 +25,12 @@ pub enum BenchError {
     /// `MeasurementConfig` が spec 下限（warmup 20 回以上・計測 20 回以上）を満たさない。
     ProtocolViolation(String),
     /// 環境ガード（[`crate::env_guard`]）のバックオフ再試行が上限回数に達しても
-    /// `overall == GuardVerdict::Fail`（[`crate::env_guard::EnvGuardReport::is_blocking`]）
-    /// のまま解消しなかった（イシュー #1265）。`attempts` は実行した試行回数
-    /// （`max_attempts` と一致）、`detail` は最終試行の実測値・上限・flagged
-    /// プロセス名等の人が読める要約（ホスト名・ユーザー名・機体識別子は含まない。
-    /// `docs/real-hardware-verification-env.md` 方針）。呼び出し側
-    /// （`examples/gemm_transpose_route_ab_bench.rs`）はこのエラーで計測を
-    /// 中断し `verdict=undetermined` として記録する。
+    /// `overall == GuardVerdict::Fail`（[`crate::env_guard::EnvGuardReport::is_blocking`]）の
+    /// まま解消しなかった。`attempts` は実行した試行回数（`max_attempts` と一致）、`detail` は
+    /// 最終試行の実測値・上限・flagged プロセス名等の人が読める要約（ホスト名・ユーザー名・
+    /// 機体識別子は含まない。`docs/real-hardware-verification-env.md`）。呼び出し側
+    /// （`examples/gemm_transpose_route_ab_bench.rs`）はこのエラーで計測を中断し
+    /// `verdict=undetermined` として記録する。
     EnvGuardExhausted { attempts: usize, detail: String },
 }
 
@@ -99,14 +98,12 @@ pub fn median_q1_q3(samples: &[f64]) -> Result<Quartiles, BenchError> {
 
 /// サンプル列の相対ばらつき `(max − min) / median` を求める。
 ///
-/// `ab::run_stability`（同クレート `ab` モジュール。イシュー #746）が
-/// 「対照カーネルの複数ラウンド計測がどの程度ばらついたか」を定量化する
-/// ために呼ぶ。ノイズ対策プロトコル（`docs/perf/metal-bench-noise-protocol.md`）
-/// の安定性ゲート（spread ≤5% 程度）の判定材料であり、本関数自体は
-/// 閾値判定を行わない（判定は呼び出し側 example の責務。ガードレール
-/// 閾値・許容誤差の単独緩和はユーザー承認必須という方針
-/// `.claude/rules/security.md` に触れないよう、閾値をこのクレートに
-/// 埋め込まない設計）。
+/// `ab::run_stability`（同クレート `ab` モジュール）が「対照カーネルの複数ラウンド計測が
+/// どの程度ばらついたか」を定量化するために呼ぶ。ノイズ対策プロトコル
+/// （`docs/perf/metal-bench-noise-protocol.md`）の安定性ゲート（spread ≤5% 程度）の判定材料で、
+/// 本関数自体は閾値判定を行わない（判定は呼び出し側の責務。ガードレール閾値・許容誤差の
+/// 単独緩和はユーザー承認必須という `.claude/rules/security.md` の方針により、閾値は
+/// このクレートに埋め込まない）。
 ///
 /// `median` の定義は [`median_q1_q3`] と同一（median-of-halves 方式）。
 ///
@@ -115,12 +112,11 @@ pub fn median_q1_q3(samples: &[f64]) -> Result<Quartiles, BenchError> {
 /// - `samples` が空の場合は `BenchError::EmptySamples`
 /// - NaN が混入している場合は `BenchError::NanSample`
 ///
-/// `median` が 0.0 の場合（全サンプルが 0 秒。理論上は起こりうるが実務では
-/// 到達しない）は `max == min == 0.0` のときのみ spread を `0.0` として返し、
-/// それ以外（0 除算で無限大・NaN になるケース）は `BenchError::NanSample`
-/// として fail-closed に拒否する（本番経路 `unwrap()`/`expect()` 禁止方針
-/// `.claude/rules/coding-rust.md` に基づき、無限大・NaN を判定結果として
-/// 黙って伝播させない）。
+/// `median` が 0.0 の場合（全サンプルが 0 秒。理論上は起こりうるが実務では到達しない）は
+/// `max == min == 0.0` のときのみ spread を `0.0` として返し、それ以外（0 除算で無限大・NaN に
+/// なるケース）は `BenchError::NanSample` として fail-closed に拒否する（本番経路
+/// `unwrap()`/`expect()` 禁止方針 `.claude/rules/coding-rust.md` に基づき、無限大・NaN を
+/// 判定結果として黙って伝播させない）。
 pub fn relative_spread(samples: &[f64]) -> Result<f64, BenchError> {
     let Quartiles { median, .. } = median_q1_q3(samples)?;
 
@@ -153,8 +149,8 @@ pub fn relative_spread(samples: &[f64]) -> Result<f64, BenchError> {
 /// 3 関数はいずれも「分子（レンジ・IQR幅・2×MAD）を `median` で正規化する」
 /// という構造が共通するため、`median == 0.0` 時の扱い（分子も 0 のときのみ
 /// `Ok(0.0)`、それ以外は `NanSample`）と結果 NaN の拒否をここへ集約する。
-/// [`relative_spread`] 本体はこのヘルパーを使わず既存のまま独立に保つ
-/// （REQ-8・イシュー #1483: 既存の判定経路をバイト単位で不変に保つため）。
+/// [`relative_spread`] 本体はこのヘルパーを使わず独立に保つ（既存の判定経路をバイト単位で
+/// 不変に保つため。REQ-8）。
 fn ratio_over_median(numerator: f64, median: f64) -> Result<f64, BenchError> {
     if median == 0.0 {
         return if numerator == 0.0 {
@@ -173,44 +169,33 @@ fn ratio_over_median(numerator: f64, median: f64) -> Result<f64, BenchError> {
 /// サンプル列の「トリム済みレンジ」相対ばらつきを求める（判定に使わない補助統計量。
 /// `docs/perf/metal-bench-noise-protocol.md` §8 案 A）。
 ///
-/// 昇順ソート後、上下各 `trim_per_side` 個を除いた残り `n - 2*trim_per_side` 個の
-/// レンジ（max − min）を、**全系列**（トリム前）の median（[`median_q1_q3`] と同一定義）
-/// で正規化する。分母をトリム前 median に固定するのは
-/// `docs/perf/logs/metal-bench-robust-stats-1266/reapply.py` の参照実装
-/// （`trimmed_range_spread`）と定義を一致させ、既存の実測再適用値
-/// （`docs/perf/metal-bench-noise-protocol.md` §8.3）と突合可能にするため。
+/// 昇順ソート後、上下各 `trim_per_side` 個を除いたレンジ（max − min）を、**全系列**（トリム前）の
+/// median（[`median_q1_q3`] と同一定義）で正規化する。分母をトリム前 median に固定するのは、
+/// 参照実装（`docs/perf/logs/metal-bench-robust-stats-1266/reapply.py`）と定義を一致させ、
+/// 既存の実測再適用値（同文書 §8.3）と突合可能にするため。
 ///
-/// [`ab::auxiliary_spread`](crate::ab) から呼ばれ、[`crate::ab::AuxiliarySpread::trimmed`]
-/// を埋める。**判定に使わない補助レポート値であり、[`crate::ab::STABILITY_SPREAD_GATE`]
-/// と比較して安定性ゲート判定に転用してはならない**（トリムはスパイクを機械的に
-/// 除外するため、`relative_spread` と同じ閾値に対して実質的なゲート緩和になる。
-/// `docs/perf/metal-bench-noise-protocol.md` §8.2）。
+/// [`crate::ab::AuxiliarySpread::trimmed`] を埋める。**判定に使わない補助レポート値であり、
+/// [`crate::ab::STABILITY_SPREAD_GATE`] と比較して安定性ゲート判定に転用してはならない**
+/// （トリムはスパイクを機械的に除外するため、実質的なゲート緩和になる。同文書 §8.2）。
 ///
 /// # Errors
 ///
 /// - `samples` が空の場合は `BenchError::EmptySamples`
 /// - NaN が混入している場合は `BenchError::NanSample`
-/// - `samples.len() < 2 * trim_per_side + 2`（トリム後に 2 要素未満しか残らず
-///   レンジを定義できない。`reapply.py` の `n - 2k < 2` 判定と同一式）の場合、
-///   または `trim_per_side` が大きすぎて `2 * trim_per_side + 2` 自体が
-///   `usize` の範囲で計算できない場合（例: `trim_per_side = usize::MAX`）は
-///   いずれも `BenchError::ProtocolViolation`
-/// - median が 0.0 でトリム後の max/min のいずれかが非 0 の場合、
-///   または結果が NaN になる場合は `BenchError::NanSample`
-///   （[`relative_spread`] と同じ fail-closed 方針）
+/// - `samples.len() < 2 * trim_per_side + 2`（トリム後に 2 要素未満しか残らない）の場合、または
+///   `2 * trim_per_side + 2` が `usize` の範囲で計算できない場合は `BenchError::ProtocolViolation`
+/// - median が 0.0 でトリム後の max/min のいずれかが非 0 の場合、または結果が NaN になる場合は
+///   `BenchError::NanSample`（[`relative_spread`] と同じ fail-closed 方針）
 pub fn trimmed_relative_spread(samples: &[f64], trim_per_side: usize) -> Result<f64, BenchError> {
     // `median_q1_q3` を先に呼び、空・NaN のエラー優先順位を `relative_spread` と揃える。
     let Quartiles { median, .. } = median_q1_q3(samples)?;
 
     let n = samples.len();
-    // codex-review 指摘（PR #1491）: `2 * trim_per_side + 2` を無検査の
-    // usize 演算で計算すると、巨大な `trim_per_side`（例: `usize::MAX`）で
-    // オーバーフローする。overflow-checks 有効時はこの式自体で panic、
-    // 無効時も `required` が 0 へラップして下の `n < required` 検査を
-    // すり抜け、後続の `sorted[trim_per_side..n - trim_per_side]` スライス
-    // 操作で panic する（AGENTS.md「本番経路の panic 禁止」）。
-    // `checked_mul`/`checked_add` で計算不能を検出し、`n` を明らかに超える
-    // トリム幅と同様に `ProtocolViolation` として fail-closed に拒否する。
+    // `2 * trim_per_side + 2` を無検査の usize 演算で計算すると、巨大な `trim_per_side`
+    // （例: `usize::MAX`）でオーバーフローする。overflow-checks 有効時はこの式自体で panic、
+    // 無効時も `required` が 0 へラップして下の `n < required` 検査をすり抜け、後続の
+    // `sorted[trim_per_side..n - trim_per_side]` で panic する（AGENTS.md「本番経路の panic 禁止」）。
+    // `checked_mul`/`checked_add` で計算不能を検出し、`ProtocolViolation` として fail-closed に拒否する。
     match trim_per_side
         .checked_mul(2)
         .and_then(|doubled| doubled.checked_add(2))
@@ -355,7 +340,7 @@ mod tests {
         );
     }
 
-    // --- 補助 spread 統計量（イシュー #1483。判定に使わない） ---
+    // --- 補助 spread 統計量（判定に使わない） ---
 
     #[test]
     fn trimmed_relative_spread_k0_matches_relative_spread() {
@@ -431,9 +416,9 @@ mod tests {
 
     #[test]
     fn trimmed_relative_spread_rejects_overflowing_trim_per_side() {
-        // codex-review 指摘（PR #1491）の回帰テスト: `2 * trim_per_side + 2` が
-        // usize の範囲を超える巨大な trim_per_side（usize::MAX・usize::MAX / 2 付近）は
-        // panic せず ProtocolViolation として fail-closed に拒否されること。
+        // `2 * trim_per_side + 2` が usize の範囲を超える巨大な trim_per_side
+        // （usize::MAX・usize::MAX / 2 付近）は panic せず ProtocolViolation として
+        // fail-closed に拒否されること。
         let samples = vec![1.0, 2.0, 3.0, 4.0];
         assert!(matches!(
             trimmed_relative_spread(&samples, usize::MAX),

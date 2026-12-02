@@ -1,16 +1,14 @@
-//! GEMM ピークメモリ計測ハーネス（TASK-14.2a・イシュー #178）の CI 実行可能な
-//! スモークテスト。
+//! GEMM ピークメモリ計測ハーネス（TASK-14.2a）の CI 実行可能なスモークテスト。
 //!
 //! REQ-14 の代表ワークロード自体（M=N=K=4096）は self-hosted runner 上でも
 //! 数百 MB〜数 GB の確保・GEMM 実行を伴い CI の通常テストとしては重いため、
 //! 本ファイルは小サイズ（256³）で `bench_harness::peak_memory` の公開契約
 //! （内部計測 API 値の決定性・リーク検査・JSON ラウンドトリップ）のみを
 //! 検証する。4096³ 実測本体は `docs/perf/gemm-peak-memory-measurement.md`
-//! （#178 実測記録。手動実行 `make peak-memory-bench` 経由）が担う。本ファイルは
-//! それとは別に、当該実測記録の生データ（`docs/perf/peak-memory/cpu-run{1,2}.json`）を
-//! 実際に読み込み、現行スキーマ（`gemm_alloc_peak_bytes` 込み）を満たしていることを
-//! 自己保証する（`committed_cpu_peak_memory_reports_have_gemm_alloc_peak_bytes_tracked`。
-//! PR #370 codex-review 指摘 P1 再指摘対応）。
+//! （手動実行 `make peak-memory-bench` 経由）が担う。本ファイルはそれとは別に、当該実測記録の
+//! 生データ（`docs/perf/peak-memory/cpu-run{1,2}.json`）を実際に読み込み、現行スキーマ
+//! （`gemm_alloc_peak_bytes` 込み）を満たしていることを自己保証する
+//! （`committed_cpu_peak_memory_reports_have_gemm_alloc_peak_bytes_tracked`）。
 //!
 //! CUDA/Metal の実機依存経路は `#[ignore]` で分離する
 //! （`.claude/rules/coding-rust.md`「実機依存テストは #[ignore] で分離」）。
@@ -88,14 +86,13 @@ fn metal_peak_memory_matches_theoretical_minimum() {
     assert_eq!(report.theoretical_min_bytes, expected_bytes);
 }
 
-/// `docs/perf/peak-memory/cpu-run1.json`・`cpu-run2.json`（#178 実測記録本体。
+/// `docs/perf/peak-memory/cpu-run1.json`・`cpu-run2.json`（実測記録本体。
 /// `docs/perf/gemm-peak-memory-measurement.md` が参照する生データ）を実際に読み込み、
 /// 現行スキーマ（`gemm_alloc_peak_bytes` を含む）の実測結果として自己保証する。
 ///
-/// PR #370 codex-review 指摘 P1 の回帰テスト: 「`gemm_alloc_peak_bytes` フィールド追加後も
-/// 旧スキーマ（当該フィールド欠落）の JSON が `PeakMemoryReport::from_json`（`Option` の
-/// 欠落は serde により `None` として受理される）を素通ししてしまい、`validate` も CPU 側の
-/// `None` を拒否していなかった」ことを直接検証する。ファイル不在・パース失敗・
+/// 回帰テスト: `gemm_alloc_peak_bytes` フィールドが欠落した古いスキーマの JSON が
+/// `PeakMemoryReport::from_json`（`Option` の欠落は serde により `None` として受理される）を
+/// 素通しし、`validate` も CPU 側の `None` を拒否しないことを直接検証する。ファイル不在・パース失敗・
 /// `require_gemm_alloc_tracked` 失敗のいずれも本テストの失敗として扱う（skip しない。
 /// スキップは検査の迂回になるため許容しない）。
 #[test]
@@ -128,8 +125,8 @@ fn committed_cpu_peak_memory_reports_have_gemm_alloc_peak_bytes_tracked() {
     }
 }
 
-/// `docs/perf/peak-memory/metal-run1.json`・`metal-run2.json`（イシュー #385
-/// 実測記録本体。`docs/perf/gemm-peak-memory-measurement.md` の Metal 実機実測結果
+/// `docs/perf/peak-memory/metal-run1.json`・`metal-run2.json`
+/// （実測記録本体。`docs/perf/gemm-peak-memory-measurement.md` の Metal 実機実測結果
 /// 節が参照する生データ）を実際に読み込み、Metal 契約（`gemm_alloc_peak_bytes` が
 /// 常に `None`。`GlobalAlloc` フックは CPU 専用で Metal の `MTLBuffer` 確保は
 /// これを経由しない。`crates/bench-harness/src/peak_memory.rs` モジュールコメント
@@ -177,8 +174,8 @@ fn committed_metal_peak_memory_reports_have_theoretical_minimum_peak_bytes() {
     }
 }
 
-/// `docs/perf/peak-memory/cuda-run1.json`・`cuda-run2.json`（イシュー #392
-/// 実測記録本体。`docs/perf/gemm-peak-memory-measurement.md` の CUDA 実機実測結果
+/// `docs/perf/peak-memory/cuda-run1.json`・`cuda-run2.json`
+/// （実測記録本体。`docs/perf/gemm-peak-memory-measurement.md` の CUDA 実機実測結果
 /// 節が参照する生データ）を実際に読み込み、CUDA 契約（`gemm_alloc_peak_bytes` が
 /// 常に `None`。`cudarc` の driver 確保は Rust の `GlobalAlloc` を経由しない。
 /// `crates/bench-harness/src/peak_memory.rs::run_cuda_trial` 参照）を満たす

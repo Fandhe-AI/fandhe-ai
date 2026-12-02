@@ -1,40 +1,22 @@
-//! バックエンド非依存の interleaved A/B・安定性計測ユーティリティ（イシュー #746）。
+//! バックエンド非依存の interleaved A/B・安定性計測ユーティリティ。
 //!
-//! `crate::protocol::run`（計測コア。TASK-8.1a）はそのまま「1 ラウンド分の
-//! 計測」として使い、本モジュールは複数ラウンドの計測を挟み込む上位プロトコル
-//! を提供する。位置づけ:
+//! `crate::protocol::run`（計測コア）を「1 ラウンド分の計測」として使い、本モジュールは
+//! 複数ラウンドの計測を挟み込む上位プロトコルを提供する。
 //!
-//! - `guardrail`／`self-repair` の検証ゲートが依存する [`crate::run`]・
-//!   [`crate::MeasurementConfig`] のセマンティクスは変更しない
-//!   （`crate::protocol` モジュールドキュメント参照）。本モジュールは
-//!   `protocol::run` を呼ぶ側として新規追加するのみ。
-//! - 動機は Metal 実機（M4 Max）での tgid swizzle（#540）A/B 計測が
-//!   サーマル・GPU クロック（DVFS）挙動の系統誤差で「劣化中央値 5% 以内」の
-//!   判定が成立しなかったこと（#746 イシュー本文）。checkout 切替方式（base/head
-//!   計測が時間的に分離されドリフトがそのまま系統誤差になる）ではなく、
-//!   同一プロセス内で base/head の 2 インスタンスを構築し
-//!   ラウンド交互（順序反転）で interleaved 計測することでドリフトを
-//!   ラウンド間で相殺する（CUDA 側 `CudaMmaGemm::new_with_swizzle`
-//!   〈`crates/backend-cuda/examples/gemm_mma_swizzle_bench.rs`〉と同型の
-//!   「同一プロセス内 2 インスタンス」設計、Metal 側
-//!   `examples/gemm_bench.rs` occupancy 比較の「ラウンド交互・偶数ラウンド」
-//!   先例を踏襲）。
-//!
-//! 判定統計（中央値ベース）・許容誤差・#540 既存の採否判定基準は本モジュールでは
-//! 変更しない（`.claude/rules/security.md`: ガードレール閾値・テスト許容誤差の
-//! 変更はユーザー承認必須）。`relative_spread`（`crate::stats`）による
-//! ばらつきの定量報告を追加するのみで、判定閾値自体は呼び出し側 example
-//! （`crates/backend-metal/examples/gemm_swizzle_ab_bench.rs`）が
-//! `docs/perf/metal-bench-noise-protocol.md` の基準に沿って出力するに留める
-//! （安定性ゲート不成立時は「判定不可」を明示し、判定へ進まない安全側設計）。
+//! - [`crate::run`]・[`crate::MeasurementConfig`] のセマンティクスは変更しない
+//!   （`crate::protocol` モジュールドキュメント参照）。`protocol::run` を呼ぶ側に徹する。
+//! - 同一プロセス内で base/head の 2 インスタンスを構築し、ラウンド交互（順序反転）で
+//!   interleaved 計測することで、サーマル・GPU クロック（DVFS）のドリフトを
+//!   ラウンド間で相殺する（checkout 切替方式ではドリフトが系統誤差になるため）。
+//! - 判定統計（中央値ベース）・許容誤差・採否判定基準は変更しない
+//!   （`.claude/rules/security.md`: ガードレール閾値・テスト許容誤差の変更はユーザー承認必須）。
+//!   `relative_spread`（`crate::stats`）によるばらつきを報告するのみで、判定は
+//!   呼び出し側が `docs/perf/metal-bench-noise-protocol.md` の基準で行う。
+//!   安定性ゲート不成立時は「判定不可」を明示し、判定へ進まない。
 
-// 実行前の環境ガード（load average・GPU プロセス検出・uptime 記録。#1264）と
-// そのバックオフ再試行・env_info 記録（#1265）は `crate::env_guard` が提供する
-// （親 #1263）。本モジュールの判定ロジック（`STABILITY_SPREAD_GATE`・`run_ab`・
-// `run_stability`）自体は変更せず、呼び出し側（
-// `crates/backend-metal/examples/gemm_transpose_route_ab_bench.rs`）が
-// 実行前チェックとして併用できるよう再公開するのみ（`env_guard` モジュール doc
-// 参照）。
+// 実行前の環境ガードとそのバックオフ再試行・env_info 記録は `crate::env_guard` が提供する。
+// 本モジュールの判定ロジックは変更せず、呼び出し側が実行前チェックとして併用できるよう
+// 再公開するのみ（`env_guard` モジュール doc 参照）。
 pub use crate::env_guard::{
     EnvGuardConfig, EnvGuardReport, EnvSample, GpuProcess, GpuProcessCheck, GuardAttempt,
     GuardRetryOutcome, GuardVerdict, LoadAvgCheck, RetryConfig, UptimeRecord, format_env_info_text,
@@ -49,28 +31,21 @@ use std::time::{Duration, Instant};
 ///
 /// `docs/perf/metal-bench-noise-protocol.md`「5. 安定性ゲートと不成立時の中断規定」の
 /// 「spread が概ね 5% を超えるサイズがある計測セッションは A/B 判定へ進まない」基準値。
-/// 呼び出し側（`crates/backend-metal/examples/gemm_swizzle_ab_bench.rs`）が同じ値を
-/// example 内へ直接定義すると、閾値変更時にコードと文書が独立に乖離しうる
-/// （codex-review 指摘対応。イシュー #746 PR #763）。値を変更する場合は本定数と
-/// 上記文書の記述を両方更新すること（ガードレール閾値相当のためユーザー承認必須。
-/// `.claude/rules/security.md`）。
+/// 呼び出し側が同じ値を別に定義するとコードと文書が乖離しうるため、ここへ一本化している。
+/// 値を変更する場合は本定数と上記文書を両方更新すること（ガードレール閾値相当のため
+/// ユーザー承認必須。`.claude/rules/security.md`）。
 ///
-/// [`StabilityResult::aux`]／[`AbResult::aux_a`]／[`AbResult::aux_b`]
-/// （[`AuxiliarySpread`]。イシュー #1483）は本ゲートの判定対象**外**である
-/// （`docs/perf/metal-bench-noise-protocol.md` §8。判定に使わない補助レポート値）。
+/// [`StabilityResult::aux`]／[`AbResult::aux_a`]／[`AbResult::aux_b`]（[`AuxiliarySpread`]）は
+/// 本ゲートの判定対象**外**（`docs/perf/metal-bench-noise-protocol.md` §8。補助レポート値）。
 pub const STABILITY_SPREAD_GATE: f64 = 0.05;
 
-/// [`AuxiliarySpread::trimmed`] が用いる対称トリム幅（案 A・k=1。イシュー #1483）。
+/// [`AuxiliarySpread::trimmed`] が用いる対称トリム幅（案 A・k=1）。
 ///
-/// `docs/perf/metal-bench-noise-protocol.md` §8.4 の総合推奨（案 A・C・D を
-/// 「ゲート置換ではなく判定に使わないレポート項目として併記追加する」）のうち
-/// 案 A の固定パラメータ。`STABILITY_` を接頭辞に含めないのは、この定数が
-/// `STABILITY_SPREAD_GATE` のような判定閾値ではないため誤認させないための
-/// 命名判断（本モジュール冒頭ドキュメント参照）。
+/// `docs/perf/metal-bench-noise-protocol.md` §8.4 の案 A の固定パラメータ。
+/// `STABILITY_` を接頭辞にしないのは、判定閾値ではないことを名前で示すため。
 pub const AUXILIARY_TRIM_PER_SIDE: usize = 1;
 
-/// 判定に使わない補助 spread 統計量（イシュー #1483。
-/// `docs/perf/metal-bench-noise-protocol.md` §8 案 A・C・D）。
+/// 判定に使わない補助 spread 統計量（`docs/perf/metal-bench-noise-protocol.md` §8 案 A・C・D）。
 ///
 /// [`StabilityResult::spread`]／[`AbResult::spread_a`]／[`AbResult::spread_b`]
 /// （いずれも [`crate::relative_spread()`]＝レンジベース）は n=10 ラウンド中
@@ -99,11 +74,11 @@ pub struct AuxiliarySpread {
     pub mad2_over_median: f64,
 }
 
-/// `samples` から [`AuxiliarySpread`] を計算する（イシュー #1483）。
+/// `samples` から [`AuxiliarySpread`] を計算する。
 ///
 /// `run_stability_observed`／`run_ab` から、既存の [`stats::relative_spread`]・
-/// [`stats::median_q1_q3`]・[`validate_ab_medians`] の呼び出し順序を維持した
-/// **後**に呼ぶ（既存のエラー面・発生順序を変えないため）。
+/// [`stats::median_q1_q3`]・[`validate_ab_medians`] の**後**に呼ぶ（既存のエラー面・
+/// 発生順序を変えないため）。
 ///
 /// `trimmed` は `samples.len() >= 2*AUXILIARY_TRIM_PER_SIDE + 2` を事前判定し、
 /// 満たすときのみ [`stats::trimmed_relative_spread`] を呼ぶ。`.ok()` で
@@ -137,16 +112,12 @@ fn auxiliary_spread(samples: &[f64]) -> Result<AuxiliarySpread, BenchError> {
 ///
 /// `rounds` を偶数必須とするのは、ラウンド交互（A→B / B→A の順序反転）が
 /// サーマルドリフトを相殺する前提が「A 先頭ラウンド数 == B 先頭ラウンド数」に
-/// 依存するため（`crates/backend-metal/examples/gemm_bench.rs` の occupancy
-/// 比較・`ROUNDS=6` 偶数固定と同じ order-bias 相殺根拠）。奇数を
-/// `BenchError::ProtocolViolation` で fail-closed に拒否し、非対称な
-/// interleave を黙って許容しない。
+/// 依存するため（order-bias 相殺の根拠）。奇数は `BenchError::ProtocolViolation` で
+/// fail-closed に拒否し、非対称な interleave を黙って許容しない。
 ///
-/// フィールドは非公開とし [`AbConfig::new`] の検証（偶数・2 以上）を経由した
-/// 構築のみを許す（codex-review 指摘対応。イシュー #746 PR #763: 全フィールドが
-/// `pub` だと `AbConfig { rounds: 3, .. }` のような直接構築で検証をバイパスでき、
-/// `run_ab`／`run_stability` 側は入口で再検証しないため、奇数 rounds のまま
-/// order-bias 相殺前提が崩れた計測が fail-closed 契約を経由せず実行されてしまう）。
+/// フィールドは非公開とし [`AbConfig::new`] の検証（偶数・2 以上）を経由した構築のみを
+/// 許す。`pub` だと直接構築で検証をバイパスでき、`run_ab`／`run_stability` は入口で
+/// 再検証しないため、奇数 rounds の計測が実行されてしまう。
 /// 値の参照は [`AbConfig::rounds`]／[`AbConfig::cooldown`]／[`AbConfig::min_warmup`]
 /// の getter を使う。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,7 +201,7 @@ pub struct StabilityResult {
     /// `round_medians_secs` の相対ばらつき（[`crate::relative_spread()`]）。
     /// 判定（[`STABILITY_SPREAD_GATE`]）はこの値に対して行う。
     pub spread: f64,
-    /// `round_medians_secs` の補助 spread 統計量（[`AuxiliarySpread`]。イシュー #1483）。
+    /// `round_medians_secs` の補助 spread 統計量（[`AuxiliarySpread`]）。
     /// **判定には使わない**（[`AuxiliarySpread`] のドキュメント参照）。
     pub aux: AuxiliarySpread,
 }
@@ -262,29 +233,15 @@ pub fn run_stability<F: FnMut()>(
     )
 }
 
-/// [`run_stability`] のラウンド完了オブザーバ付き版（イシュー #1259）。
+/// [`run_stability`] のラウンド完了オブザーバ付き版。
 ///
-/// `run_stability` は各ラウンドの `protocol::run` 結果を `median_secs` へ
-/// 圧縮した直後に捨てるため、呼び出し側は「そのラウンドの計測サンプル
-/// （`Measurement::samples_secs`）が何個・どの範囲だったか」を知る手段が
-/// ない。`gemm_transpose_route_ab_bench.rs`（#1259）は 1 回のワークロード
-/// 呼び出しごとに host 側フェーズ内訳・GPU タイムスタンプを別途
-/// `RefCell<Vec<_>>` へ push しており、そのバッファのうち「どこからどこ
-/// までが測定対象サンプルか」をラウンド境界の外から知る必要がある
-/// （warmup 呼び出し分は測定対象でないため含めてはならない）。
+/// `on_round` は `protocol::run` が返した直後・cooldown 前（計測区間の外）に、
+/// ラウンド番号（`0..ab_config.rounds`。昇順で 1 回ずつ）と `&Measurement` を渡して呼ばれる。
+/// 呼び出し側は、直前に積んだ `measurement.iters` 件がそのラウンドの測定対象サンプル
+/// （warmup 分を含まない）だと確定できる。
 ///
-/// `on_round` は `protocol::run` が返した直後・cooldown 前（計測区間の
-/// 外・[`AbConfig::cooldown`] の待機より前）に、ラウンド番号
-/// （`0..ab_config.rounds`。昇順で 1 回ずつ）と `&Measurement` を渡して
-/// 呼ばれる。呼び出し時点で「直前に積まれた `measurement.iters` 件」が
-/// そのラウンドの測定対象サンプルであると確定できる（`extended_warmup`
-/// の呼び出し分は `protocol::run` 内の回数ベース warmup 分とあわせて
-/// それより前に積まれている）。
-///
-/// `run_stability` は本関数を no-op オブザーバ（`|_, _| {}`）で呼ぶ薄い
-/// ラッパーであり、挙動・戻り値・エラー伝播は本関数の抽出前と完全に
-/// 同一（`context.rs::synchronize`／`synchronize_observed` と同型の
-/// 「本番は no-op オブザーバ」設計）。
+/// `run_stability` は本関数を no-op オブザーバで呼ぶ薄いラッパーで、挙動・戻り値・
+/// エラー伝播は同一。
 ///
 /// # Errors
 ///
@@ -339,20 +296,16 @@ pub struct AbResult {
     /// side B の全ラウンド中央値。
     pub median_b_secs: f64,
     /// `median_b_secs / median_a_secs`。**実行時間（レイテンシ）の比**であり、
-    /// 1.0 未満なら B が A より速い。TFLOPS 等スループット指標の head/base 比は
-    /// 時間の逆数のためこの値の**逆数**（`median_a_secs / median_b_secs`）になる。
-    /// #540 の採否判定基準（`head_over_base` > 1.0 で採用）はスループット比を
-    /// 前提とするため、呼び出し側でそのまま `head_over_base` として使わない
-    /// こと（codex-review・Cursor Bugbot 指摘対応。イシュー #746 PR #763:
-    /// `crates/backend-metal/examples/gemm_swizzle_ab_bench.rs` がこの値を
-    /// そのまま `head_over_base` として出力し判定を逆転させていた）。
+    /// 1.0 未満なら B が A より速い。スループット指標（TFLOPS 等）の head/base 比は
+    /// 時間の逆数のためこの値の**逆数**になる。判定基準がスループット比を前提とする場合は、
+    /// この値をそのまま `head_over_base` として使わないこと（判定が逆転する）。
     pub b_over_a_ratio: f64,
     /// side A のラウンド間ばらつき（[`crate::relative_spread()`]）。
     /// 判定（[`STABILITY_SPREAD_GATE`]）はこの値に対して行う。
     pub spread_a: f64,
     /// side B のラウンド間ばらつき。
     pub spread_b: f64,
-    /// side A の補助 spread 統計量（[`AuxiliarySpread`]。イシュー #1483）。
+    /// side A の補助 spread 統計量（[`AuxiliarySpread`]）。
     /// **判定には使わない**（[`AuxiliarySpread`] のドキュメント参照）。
     pub aux_a: AuxiliarySpread,
     /// side B の補助 spread 統計量。
@@ -361,25 +314,16 @@ pub struct AbResult {
 
 /// [`run_ab`] が `b_over_a_ratio`（`median_b_secs / median_a_secs`）を計算する前に
 /// 両中央値の符号・有限性を検証する（`crate::threshold::judge` が own.median_secs に
-/// 課す検証と同じ理由・同じ fail-closed 方針）。
+/// 課す検証と同じ fail-closed 方針）。
 ///
-/// `stats::relative_spread` は全サンプルが 0 のときのみ median=0.0 を許容して
-/// `Ok(0.0)` を返す設計のため、`protocol::run` の計測精度がタイマー分解能を下回る
-/// 極小ワークロードでは `median_a_secs`／`median_b_secs` が 0.0 になりうる。ここで
-/// 検証せずに比を計算すると NaN（両方 0）や無限大（片方のみ 0）を含む `Ok(AbResult)`
-/// を返してしまい、呼び出し側（`gemm_swizzle_ab_bench.rs`）の `head_over_base`
-/// 計算へ非有限値が silent に伝播する（codex-review 指摘対応。イシュー #746 PR #763）。
+/// `stats::relative_spread` は全サンプルが 0 のときのみ `Ok(0.0)` を返すため、極小
+/// ワークロードでは median が 0.0 になりうる。検証せずに比を計算すると NaN や無限大が
+/// `Ok(AbResult)` に混入し、呼び出し側へ silent に伝播する。
 ///
-/// `median_b_secs` も 0.0 未満に加え **0.0 そのものを拒否**する: 呼び出し側は
-/// `median_b_secs` を `b_over_a_ratio` の分子だけでなく `tflops(size, median_b_secs)`
-/// （時間の逆数）の分母としても使うため、0.0 を非負として素通しすると
-/// `head_median_tflops` が無限大になり `head_over_base` へ非有限値が伝播する。
-/// 「非負なら許容」では本関数のドキュメント上の目的（非有限値の伝播防止）を
-/// 達成できないため、`median_a_secs` と同じ「正の有限値」を要求する
-/// （codex-review 指摘対応。イシュー #746 PR #763 再指摘）。
+/// `median_b_secs` も 0.0 を拒否する: 呼び出し側は `tflops(size, median_b_secs)` の
+/// 分母にも使うため、0.0 を許すと無限大が伝播する。両中央値とも「正の有限値」を要求する。
 ///
-/// 単体テスト（`tests::validate_ab_medians_*`）から直接呼べるよう、[`run_ab`] 本体
-/// （実測タイマー依存で 0 秒を決定的に再現できない）とは切り離した関数にする。
+/// 単体テストから直接呼べるよう、実測タイマー依存の [`run_ab`] 本体とは切り離している。
 ///
 /// # Errors
 ///
@@ -503,14 +447,10 @@ mod tests {
 
     /// タイマー分解能未満の 0 秒計測を回避するための最小限の実作業ワークロード。
     ///
-    /// 無 op クロージャ（`|| {}`）は `protocol::run` の計測ループで測ると、
-    /// macOS ローカル環境の並列テスト実行下（他テストとの CPU 競合）で
-    /// 中央値がタイマー分解能（数十 ns 〜 1µs 程度）以下の 0 になることがあり、
-    /// `run_ab`／`run_stability` の 0 秒拒否（[`validate_ab_medians`]）が
-    /// `ProtocolViolation` を返して間欠的にテストが失敗していた（イシュー #904）。
-    /// `std::hint::black_box` で最適化除去を防ぎつつ固定回数の演算を行うことで、
-    /// 負荷下でも計測時間が確実にタイマー分解能を超えるようにする（`run_ab`／
-    /// `run_stability` の 0 秒拒否契約自体は変更しない）。
+    /// 無 op クロージャ（`|| {}`）は並列テスト実行下で中央値がタイマー分解能以下の 0 に
+    /// なり、`run_ab`／`run_stability` の 0 秒拒否（[`validate_ab_medians`]）で間欠的に
+    /// 失敗する。`black_box` で最適化除去を防ぎつつ固定回数の演算を行い、負荷下でも
+    /// 計測時間がタイマー分解能を超えるようにする。
     fn spin_workload() {
         let mut acc: u64 = 0;
         for i in 0..2_000u64 {
@@ -552,10 +492,9 @@ mod tests {
 
     #[test]
     fn run_stability_observed_calls_hook_once_per_round_in_order() {
-        // イシュー #1259: フックがラウンドごとに 1 回・0 始まり昇順で
-        // 呼ばれ、`Measurement::iters` が `measurement_config.iters` と
-        // 一致すること（呼び出し側がラウンド境界を「直前 iters 件」で
-        // 正しく復元できる前提）を固定する。
+        // フックがラウンドごとに 1 回・0 始まり昇順で呼ばれ、`Measurement::iters` が
+        // `measurement_config.iters` と一致すること（呼び出し側がラウンド境界を
+        // 「直前 iters 件」で復元できる前提）を固定する。
         let ab_config = AbConfig::new(4, Duration::ZERO, Duration::ZERO).unwrap();
         let measurement_config = MeasurementConfig::new(20, 20).unwrap();
         let observed_rounds: RefCell<Vec<usize>> = RefCell::new(Vec::new());
@@ -601,18 +540,13 @@ mod tests {
 
     #[test]
     fn run_ab_a_first_and_b_first_counts_are_equal() {
-        // A 先頭ラウンド数と B 先頭ラウンド数が一致することを、全呼び出し
-        // シーケンスを記録したうえで round・side 単位のバッチへ分解して検証する。
+        // A 先頭ラウンド数と B 先頭ラウンド数が一致することを、全呼び出しシーケンスを
+        // 記録して round・side 単位のバッチへ分解して検証する。
         //
-        // `extended_warmup`（本テストの `min_warmup=ZERO` では `min_calls` 回
-        // ちょうど）+ `protocol::run`（`warmup`+`iters`）で 1 round の 1 side
-        // あたりの呼び出し回数は 20+40=60 回に決定的に固定される（下記
-        // `CALLS_PER_BATCH` 参照）。ラウンド境界をまたぐと同じ side が
-        // 連続することがある（例: round0 が `A,B`・round1 が `B,A` の順序なら
-        // 呼び出しシーケンス全体は `A,B,B,A,...` になり `B,B` が連続する）ため、
-        // 単純な「直前と side が変わった箇所」の検出ではラウンド境界を
-        // 見誤る。呼び出し回数が固定であることを使い、`CALLS_PER_BATCH` 個
-        // ずつのバッチへ機械的に分割することで正しくラウンド境界を復元する。
+        // 1 round の 1 side あたりの呼び出し回数は 20+40=60 回に固定される
+        // （`CALLS_PER_BATCH` 参照）。ラウンド境界をまたぐと同じ side が連続しうる
+        // （`A,B,B,A,...`）ため、side の変化点ではなく `CALLS_PER_BATCH` 個ずつの
+        // バッチに機械的に分割して境界を復元する。
         let call_log: RefCell<Vec<char>> = RefCell::new(Vec::new());
         let ab_config = AbConfig::new(6, Duration::ZERO, Duration::ZERO).unwrap();
         let measurement_config = MeasurementConfig::new(20, 20).unwrap();
@@ -685,16 +619,11 @@ mod tests {
 
     #[test]
     fn b_over_a_ratio_is_a_latency_ratio_not_a_throughput_ratio() {
-        // `AbResult::b_over_a_ratio` が「実行時間（レイテンシ）の比」であり、
-        // スループット（TFLOPS 等）比の head/base とは逆数の関係になることを
-        // 固定する回帰テスト（codex-review・Cursor Bugbot 指摘対応。イシュー
-        // #746 PR #763: `gemm_swizzle_ab_bench.rs` がこの値をそのまま
-        // `head_over_base`〈スループット比〉として出力し #540 の採否判定
-        // 〈> 1.0 で採用〉を逆転させていた）。B（head 相当）を A（base 相当）
-        // より明確に遅くし、`b_over_a_ratio` が 1.0 を大きく超える
-        // （= B が遅い）ことを検証する。これはスループット比では
-        // `head_over_base < 1.0`（悪化）に対応するはずの状況であり、
-        // 両者が同じ向きの値だと誤って扱わないことをロックする。
+        // `AbResult::b_over_a_ratio` が実行時間（レイテンシ）の比であり、スループット比の
+        // head/base とは逆数の関係になることを固定する回帰テスト。B（head 相当）を A より
+        // 明確に遅くし、`b_over_a_ratio` が 1.0 を大きく超える（= B が遅い）ことを検証する。
+        // スループット比では `head_over_base < 1.0`（悪化）に対応する状況であり、
+        // 両者を同じ向きの値と誤って扱わないことをロックする。
         let ab_config = AbConfig::new(2, Duration::ZERO, Duration::ZERO).unwrap();
         let measurement_config = MeasurementConfig::new(20, 20).unwrap();
         let result = run_ab(&ab_config, &measurement_config, spin_workload, || {
@@ -741,8 +670,7 @@ mod tests {
     fn validate_ab_medians_rejects_zero_median_a_secs() {
         // median_a_secs=0（タイマー分解能未満の極小ワークロード等で発生しうる）は
         // b_over_a_ratio の分母がゼロになり NaN/無限大混入の AbResult を Ok で
-        // 返してしまうため、fail-closed に拒否されることを確認する
-        // （codex-review 指摘対応。イシュー #746 PR #763）。
+        // 返してしまうため、fail-closed に拒否されることを確認する。
         let err = validate_ab_medians(0.0, 1.0)
             .expect_err("median_a_secs=0 は拒否されるはず（ゼロ除算防止）");
         assert!(matches!(err, BenchError::ProtocolViolation(_)));
@@ -760,8 +688,7 @@ mod tests {
     fn validate_ab_medians_rejects_zero_median_b_secs() {
         // median_b_secs=0.0 は b_over_a_ratio 上は非負として許容できて見えるが、
         // 呼び出し側の tflops(size, median_b_secs) の分母にもなるため無限大が
-        // 伝播しうる。0.0 も拒否されることを固定する（codex-review 再指摘対応。
-        // イシュー #746 PR #763）。
+        // 伝播しうる。0.0 も拒否されることを固定する。
         let err = validate_ab_medians(1.0, 0.0)
             .expect_err("median_b_secs=0 は拒否されるはず（tflops 計算の分母保護）");
         assert!(matches!(err, BenchError::ProtocolViolation(_)));
@@ -789,7 +716,7 @@ mod tests {
         assert_eq!(call_count.load(Ordering::SeqCst), 20);
     }
 
-    // --- 補助 spread 統計量（イシュー #1483。判定に使わない） ---
+    // --- 補助 spread 統計量（判定に使わない） ---
 
     #[test]
     fn auxiliary_spread_known_distribution_matches_stats_functions() {

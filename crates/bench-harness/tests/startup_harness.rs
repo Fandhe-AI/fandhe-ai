@@ -1,10 +1,10 @@
-//! 起動コスト計測ハーネスの統合テスト（TASK-13.1a・イシュー #170）。
+//! 起動コスト計測ハーネスの統合テスト（TASK-13.1a）。
 //!
 //! CPU バックエンド経路は self-hosted CI で実行可能な通常テストとして検証する
 //! （常に利用可能なため。`.claude/rules/coding-rust.md`）。CUDA 実機（DGX Spark GB10）
 //! 依存の cold/warm E2E は `#[ignore]` で分離し、通常 CI では実行しない
 //! （`.claude/rules/ci.md`「実機依存」節）。実行コマンド:
-//! `cargo test -p bench-harness --release -- --ignored`（実機で TASK-13.1b・#171 が使用）。
+//! `cargo test -p bench-harness --release -- --ignored`（実機計測で使用）。
 //!
 //! probe バイナリのパス解決には `CARGO_BIN_EXE_<name>`（Cargo が同一パッケージの
 //! `[[bin]]` ターゲットに対して自動設定する環境変数）を使う。`startup_bench` CLI

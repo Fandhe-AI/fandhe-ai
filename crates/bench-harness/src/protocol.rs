@@ -1,19 +1,18 @@
 //! バックエンド非依存の計測プロトコル（TASK-8.1a）。
 //!
 //! `backend-cpu` / `backend-cuda` / `backend-metal` いずれのワークロードも
-//! クロージャとして受け取ることで、バックエンド抽象層（TASK-1.9・未完了）の完成を
-//! 待たずに計測コアを実装する（イシュー #27 実装計画の安全側判断）。
+//! クロージャとして受け取ることで、バックエンド抽象層に依存しない計測コアとする。
 //! warmup 20 回以上・計測 20 回以上・中央値採用・Q1/Q3 記録という
 //! `docs/spec/05-tasks.md` TASK-8.1 の受け入れ条件を満たす `run` を提供する。
 //!
 //! ## スコープ境界
 //!
 //! - バックエンド別の同期統一（CUDA `stream.synchronize()` / Metal コマンドバッファ完了待ち）や
-//!   決定的シード（xorshift64*）は TASK-8.1b（イシュー #28）のスコープ。本モジュールは
+//!   決定的シード（xorshift64*）は TASK-8.1b のスコープ。本モジュールは
 //!   「`workload` クロージャの呼び出しが返った時点で計測対象処理が完了している」ことを
 //!   呼び出し側の責務として前提とするのみで、同期処理そのものは持たない
 //!   （呼び出し側が同期フックとして `workload` の中に同期呼び出しを含める設計）。
-//! - 構造化出力（JSON 等）・プロトコル遵守回帰テストは TASK-8.1c（イシュー #29）のスコープであり、
+//! - 構造化出力（JSON 等）・プロトコル遵守回帰テストは TASK-8.1c のスコープであり、
 //!   `report` モジュールが担う。`Measurement` 自体には `serde` derive を付与しない
 //!   （デシリアライズ経路が `MeasurementConfig::new` の下限検証をバイパスしうるため。
 //!   `report::BenchReport` を検証済み DTO として分離する設計は `report` モジュール
@@ -25,7 +24,7 @@ use std::time::Instant;
 
 /// TASK-8.1 が定める計測プロトコルの下限（warmup・計測回数とも 20 回以上）。
 ///
-/// `report` モジュール（TASK-8.1c・イシュー #29）の `BenchReport::validate` が
+/// `report` モジュールの `BenchReport::validate` が
 /// デシリアライズ後のプロトコル遵守検証（fail-closed）に同じ下限を用いるため `pub(crate)` とする。
 pub(crate) const MIN_ITERATIONS: usize = 20;
 
@@ -80,9 +79,8 @@ pub struct Measurement {
     pub median_secs: f64,
     pub q1_secs: f64,
     pub q3_secs: f64,
-    /// 集計前の全計測サンプル（秒）。`report::BenchReport::from_measurement`
-    /// （TASK-8.1c・イシュー #29）が guardrail の `bench_measurements_pct` 算出根拠として
-    /// そのまま構造化出力に含める。
+    /// 集計前の全計測サンプル（秒）。`report::BenchReport::from_measurement` が
+    /// guardrail の `bench_measurements_pct` 算出根拠としてそのまま構造化出力に含める。
     pub samples_secs: Vec<f64>,
     pub warmup: usize,
     pub iters: usize,
@@ -90,25 +88,18 @@ pub struct Measurement {
 
 /// `config` に従って `workload` を warmup 実行 → 計測実行し、`Measurement` を返す。
 ///
-/// `workload` は 1 回の計測対象処理を表すクロージャで、呼び出しが返った時点で
-/// 処理が完了している（同期済みである）ことを前提とする。GPU バックエンドで
-/// 非同期実行を使う場合は、呼び出し側が `workload` 内で同期呼び出しを行う必要がある
-/// （バックエンド別同期の統一自体は TASK-8.1b・イシュー #28 のスコープ）。
+/// `workload` は 1 回の計測対象処理を表すクロージャで、返った時点で処理が完了している
+/// （同期済み）ことを前提とする。GPU の非同期実行では呼び出し側が `workload` 内で同期する。
 ///
-/// `workload` はジェネリック（`F: FnMut()`）であるため単相化・インライン化の対象になり、
-/// 副作用を伴わない呼び出しはコンパイラに最適化除去されうる（`criterion` が計測対象の
-/// 呼び出しに `black_box` を必須とするのと同じ理由）。`run` は `workload()` の呼び出しを
-/// `std::hint::black_box` で包み、呼び出し自体が最適化で消えないようにする。ただし
-/// `black_box` はクロージャ内部の計算過程までは保護しないため、`workload` が引数を
-/// 使わずに定数を返す・メモ化結果を返す等の実装であれば内部計算自体は依然として
-/// 最適化されうる。計測対象の入出力は呼び出し側が `workload` 内で `black_box` する
-/// （あるいは計測対象データへの副作用を伴う）ことが前提となる。
+/// `workload` はジェネリック（`F: FnMut()`）で単相化・インライン化されるため、副作用のない
+/// 呼び出しは最適化除去されうる。`run` は `workload()` の呼び出しを `std::hint::black_box` で
+/// 包む（`criterion` と同じ理由）が、クロージャ内部の計算までは保護しないため、計測対象の
+/// 入出力は呼び出し側が `workload` 内で `black_box` する前提となる。
 ///
 /// # Errors
 ///
 /// - `config` が下限（20/20）未満の場合は `BenchError::ProtocolViolation`
-///   （`MeasurementConfig::new` を経由していれば発生しないが、`Default` 以外の
-///   構築経路を将来追加した場合に備えて `run` 側でも防御的に検証する）
+///   （`MeasurementConfig::new` 経由なら発生しないが、`run` 側でも防御的に検証する）
 /// - 計測サンプルの集計に失敗した場合は `stats::median_q1_q3` のエラーをそのまま返す
 pub fn run<F: FnMut()>(
     config: &MeasurementConfig,
@@ -235,7 +226,7 @@ mod tests {
     fn run_does_not_optimize_workload_away() {
         // `workload` はジェネリックのため単相化・インライン化されうる。副作用を伴わない
         // クロージャの呼び出しがコンパイラに丸ごと除去されると計測値がゼロ近傍に潰れ、
-        // TASK-8.2・TASK-3.2 の合否判定を誤らせる（Review 指摘）。`black_box` による保護が
+        // TASK-8.2・TASK-3.2 の合否判定を誤らせる。`black_box` による保護が
         // 機能していれば、ある程度の計算量を持つワークロードで所要時間が確実に正の値になる。
         let config = MeasurementConfig::new(20, 20).unwrap();
         let measurement = run(&config, || {

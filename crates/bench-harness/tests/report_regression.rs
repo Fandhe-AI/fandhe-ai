@@ -1,9 +1,8 @@
-//! `report::BenchReport` の構造化出力・プロトコル遵守回帰テスト（TASK-8.1c・イシュー #29）。
+//! `report::BenchReport` の構造化出力・プロトコル遵守回帰テスト（TASK-8.1c）。
 //!
 //! 受け入れ条件「出力形式が guardrail／self-repair から参照可能で、テストが green」を、
 //! 公開 API（`bench_harness::BenchReport` 等）のみを import した消費側シミュレーションで
-//! 直接検証する（`crates/guardrail`・`crates/self-repair` 自体は編集しない。イシュー #29
-//! 実装計画の判断。実連携配線は TASK-3.2・TASK-8.2 の後続スコープ）。
+//! 直接検証する（`crates/guardrail`・`crates/self-repair` 自体への実連携配線は範囲外）。
 //! 実機依存の計測は含まないため、全テストが self-hosted CI で実行可能である
 //! （`.claude/rules/coding-rust.md`）。
 
