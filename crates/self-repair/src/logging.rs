@@ -1,9 +1,8 @@
-//! ループ試行の構造化ログ出力機構（TASK-3.4・イシュー #145・REQ-3）。
+//! ループ試行の構造化ログ出力機構（REQ-3）。
 //!
 //! [`crate::report::LoopReport`] / [`crate::report::LoopFailure`]
-//! （`runner::SelfRepairLoop::run` が返す「入力となる seam」。
-//! `report.rs` のモジュールコメント参照）を受け取り、ループ各段階
-//! （検出開始 → 検出結果 → 各試行 → 最終結論／失敗）を JSON Lines
+//! （`runner::SelfRepairLoop::run` が返す入力 seam。`report.rs` 参照）を受け取り、
+//! ループ各段階（検出開始 → 検出結果 → 各試行 → 最終結論／失敗）を JSON Lines
 //! （1 行 1 レコード）として追記専用ファイルへ書き出す。
 //!
 //! `.claude/rules/security.md`「ループ試行ログは改竄検知可能な形式で記録し、
@@ -11,23 +10,11 @@
 //! レコードのハッシュを含む SHA-256 ハッシュチェーンを構成する
 //! （[`verify_chain`] で改変・削除・並べ替えを検知できる）。
 //!
-//! v1（`Fandhe-AI/rust-ai-library-v1` `tools/self-repair/src/logging.rs`。
-//! TASK-3.2-S1・イシュー #47）からの移植（`docs/spec/v1-assets-inventory.md`
-//! L17「改修して再利用」判定）。v1 は `sha2`（`Sha256`）と `thiserror` に
-//! 依存するが、いずれも v2 の許容依存 8 区分
-//! （`.claude/rules/deps-policy.md`）に含まれず依存追加はユーザー承認事項の
-//! ため、`sha2` は [`crate::sha256`]（本クレート内の自作 FIPS 180-4 実装。
-//! `crates/guardrail/src/toml_lite.rs` が `toml` クレートを自作パーサで
-//! 代替したのと同じ方針）へ、`thiserror::Error` 派生は `crates/guardrail/src/error.rs`・
-//! `crate::error::SelfRepairError` と同じ手書き `Display`/`Error` 実装へ
-//! 差し替える。ハッシュ計算式・`DOMAIN_PREFIX`・genesis 値・JSON Lines
-//! フォーマット自体は v1 と同一に保つ（`docs/self-repair-log-format.md` が
-//! 転記元）。
-//!
-//! ログフォーマットの詳細仕様書化・監査手順・外部アンカー運用の文書化は
-//! `docs/self-repair-log-format.md` が担う。CLI バイナリ
-//! （`self-repair run`/`verify-log`。`docs/guardrail-self-repair-cli.md` 3 節）
-//! の実装は本イシューのスコープ外（`.claude/rules/out-of-scope-tracking.md`）。
+//! `sha2`・`thiserror` は許容依存 8 区分（`.claude/rules/deps-policy.md`）外のため、
+//! SHA-256 は [`crate::sha256`]（自作 FIPS 180-4 実装）、エラーは手書きの
+//! `Display`/`Error` 実装を使う。ハッシュ計算式・`DOMAIN_PREFIX`・genesis 値・
+//! JSON Lines フォーマットは `docs/self-repair-log-format.md`（詳細仕様・監査手順・
+//! 外部アンカー運用を含む）に従う。
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write as _};
@@ -218,8 +205,7 @@ fn compute_hash(
 /// [`AttemptOutcome`] をログ用 JSON へ写像する。
 ///
 /// ドメイン型（`report.rs`）へ serde derive を追加せず、ログ用の変換を
-/// ここに閉じる（`report.rs`・`outcome.rs` は本イシューのスコープ外＝編集禁止
-/// 対象ではないが、ログ表現の都合でドメイン型の形を歪めない方針を維持する）。
+/// ここに閉じる（ログ表現の都合でドメイン型の形を歪めない）。
 /// `_ =>` は使わず全 variant を明示する（受け入れ基準「`AttemptOutcome` 全 5
 /// variant の判断根拠がログから復元できる」に対応）。
 fn attempt_outcome_payload(outcome: &AttemptOutcome) -> serde_json::Value {
@@ -461,9 +447,8 @@ fn read_tail_state(path: &Path, file: std::fs::File) -> Result<(u64, String), Lo
 ///
 /// CLI（`self-repair verify-log`）が成功メッセージに含めることで、監査担当者が
 /// 外部アンカー運用（`docs/self-repair-log-format.md` §7）の記録値と突合できる
-/// ようにする（Review #145 指摘対応。`.claude/rules/security.md` A08「ループ
-/// 試行ログは改竄検知可能な形式で記録し、取り込み判断の根拠を追跡可能にする」の
-/// 意図に沿い、無条件の「整合性を確認しました」だけで終わらせない）。
+/// ようにする（`.claude/rules/security.md` A08 の意図に沿い、無条件の
+/// 「整合性を確認しました」だけで終わらせない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyChainSummary {
     /// 検証で走査した有効レコード件数（空行は数えない）。
@@ -629,8 +614,7 @@ mod tests {
     }
 
     /// [`VerifyChainSummary`] がレコード件数・最終 `seq`・最終 `hash` を
-    /// 正しく報告すること（Review #145 指摘対応: CLI 成功メッセージが
-    /// これらの値を突合材料として提示できるようにするための実測根拠）。
+    /// 正しく報告すること（CLI 成功メッセージが突合材料として提示する値）。
     #[test]
     fn verify_chain_summary_reports_record_count_and_last_seq_hash() {
         let (_log_dir, log_path) = unique_log_path("summary_record_count_and_last_seq_hash");
@@ -664,9 +648,8 @@ mod tests {
     /// `record_count == 0`・`last_seq == None`・`last_hash == genesis_hash()`
     /// を返すこと。CLI 側（`main.rs::run_verify_log`）はこの値を見て、既定では
     /// fail-closed に exit 1 とし、`--allow-empty-log` 明示指定時のみ `OK:` では
-    /// なく `WARN:` メッセージ付きで exit 0 に切り替える（PR #356 codex-review
-    /// P1 指摘対応。当初〈Review #145〉は無条件 exit 0 だったが、終了コードのみ
-    /// 見る監査自動化がログ全削除による改竄を見逃す経路だったため変更した）。
+    /// なく `WARN:` メッセージ付きで exit 0 にする（無条件 exit 0 だと、終了コード
+    /// だけ見る監査自動化がログ全削除による改竄を見逃すため）。
     #[test]
     fn verify_chain_on_empty_file_returns_zero_record_summary() {
         let (_log_dir, log_path) = unique_log_path("empty_file_zero_record_summary");
@@ -859,8 +842,7 @@ mod tests {
     /// `deny_unknown_fields` によりデシリアライズ段階で拒否されるべきである
     /// （既知フィールドのみをハッシュ化する [`verify_chain`] が、未知の
     /// プロパティ混入を「検証済み」として見逃さないようにする。
-    /// security.md A03/A08・fail-closed 方針に対応。v1 PR #175 review
-    /// comment 3700045168 の指摘に対する回帰テストを移植）。
+    /// security.md A03/A08・fail-closed 方針に対応）。
     #[test]
     fn verify_chain_rejects_unknown_top_level_field_injection() {
         let (_log_dir, log_path) = unique_log_path("unknown_field_injection");

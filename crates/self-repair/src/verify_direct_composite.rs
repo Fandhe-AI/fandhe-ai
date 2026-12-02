@@ -1,62 +1,28 @@
-//! ベンチゲートの候補 diff 直接実測を組み込んだ真の 4 ゲート合成
-//! （TASK-3.2a・イシュー #137）。
+//! ベンチゲートの候補 diff 直接実測を組み込んだ 4 ゲート合成。
 //!
-//! [`crate::verify_composite::FeatureAdditionCompositeGate`]（既存。TASK-3.3c・
-//! #142）は 2 つの制約を持つ:
-//! 1. diff 由来 4 シグナル（`lines_changed`／`api_broken`／`gaming_suspect`／
-//!    `exclusion_rule_ids`）が**構築時に一度だけ**固定され、試行ごとに再計測
-//!    されない（同モジュール冒頭ドキュメント「diff 由来シグナルの扱い」）
-//! 2. ベンチは baseline／candidate 双方が**同一の合成ワークロード**
-//!    （`leaky_relu_like_workload`）であり、候補実装固有の性能劣化を検出できない
-//!    （#139 reopen コメント・完走判定基準 5）
-//!
-//! 本モジュールの [`RepairCompositeGate`] はこの 2 点を解消する:
-//! - `verify` 呼び出しのたび [`crate::diff_signals::measure_diff_signals`] で
-//!   4 シグナルを実測し直す
-//! - ベンチは [`crate::verify_bench_direct::DirectBenchRunner`] で候補 diff
-//!   （`sandbox_root` の実際の作業木）を baseline commit との比較で直接実測する
-//!
-//! `FeatureAdditionCompositeGate` は既存の統合テスト
-//! （`tests/feature_addition_loop_completion_task_3_3c.rs`）が依存するため
-//! **変更しない**（実装計画 #137 §3.3。移行判断は #141／#142 の再実証完了後）。
-//! 本モジュールは新規追加であり両ゲートは共存する。
+//! [`crate::verify_composite::FeatureAdditionCompositeGate`] は、diff 由来 4 シグナルが
+//! 構築時に固定され、ベンチも同一の合成ワークロードで候補固有の劣化を検出できない。
+//! [`RepairCompositeGate`] は `verify` のたび [`crate::diff_signals::measure_diff_signals`] で
+//! 4 シグナルを実測し直し、ベンチは [`crate::verify_bench_direct::DirectBenchRunner`] で
+//! 候補 diff を直接実測する。`FeatureAdditionCompositeGate` は既存の統合テストが依存する
+//! ため変更せず、両者は共存する。
 //!
 //! # 判定ロジックへの委譲（閾値・下限を再実装しない）
-//! - build/test/clippy の逐次実行・fail-fast 判定は
-//!   [`crate::verify_gates::CargoVerificationGate`] にそのまま委譲する
-//! - ベンチの計測実行系（warmup 20+・計測 20+・[`crate::verify_bench::
-//!   MIN_BENCH_ITERATIONS`] 以上の反復・中央値算出）は
-//!   [`crate::verify_bench::SelfRepairBenchGate`]（→ `guardrail::bench_gate::
-//!   HarnessBenchGate` → `bench_harness::run`）にそのまま委譲する
-//! - 判定用 `guardrail::BenchSignal::Measured` への変換は
-//!   `guardrail::median_gate::bench_signal_from_measurements`（`
-//!   FeatureAdditionCompositeGate` と同一の変換関数）を再利用する
-//! - `guardrail.toml`／`policy-exclusion.toml`／`MeasurementConfig` 下限・
-//!   `MIN_BENCH_ITERATIONS`（5）はいずれも読み取るのみで変更しない
-//!   （`.claude/rules/security.md`「ガードレール閾値・許容誤差の変更は
-//!   ユーザー承認必須」）
+//! build/test/clippy は [`crate::verify_gates::CargoVerificationGate`]、ベンチの計測実行系は
+//! [`crate::verify_bench::SelfRepairBenchGate`] へ委譲し、`BenchSignal::Measured` への変換は
+//! `guardrail::median_gate::bench_signal_from_measurements` を再利用する。`guardrail.toml`・
+//! `policy-exclusion.toml`・`MIN_BENCH_ITERATIONS` は読み取るのみ（`.claude/rules/security.md`）。
 //!
-//! # ポリシー除外設定の固定（PR #361 codex-review P1 指摘対応）
+//! # ポリシー除外設定の固定
 //! [`RepairCompositeGateSpec::policy_exclusion`] は `crate::diff_signals::
 //! load_policy_exclusion_config` を**候補適用前に一度だけ**呼んで得た
-//! [`guardrail::PolicyExclusionConfig`] 値を受け取る（呼び出し元 `main.rs::
-//! run_run` は sandbox 構築直後・候補未適用の状態でロードする）。以前の
-//! 実装はファイルパスのみを保持し `verify` のたびディスクから再読込して
-//! いたため、sandbox 内（候補適用対象そのもの）の `policy-exclusion.toml`
-//! を候補が書き換え、本来自身の diff に match して人間承認（エスカレー
-//! ション）へ回すはずだったルールを削除・縮小すると、次回以降の `verify`
-//! がその改変済みルールを読み込み match を回避してガードレール判定を
-//! 迂回できた（`guardrail::decision::decide` は `exclusion_rule_ids` が
-//! 1 件以上あれば無条件でエスカレーションへ回す「安全側にしか作用しない」
-//! 設計のため、攻撃方向はルールの**追加**ではなく削除・縮小のみ。A08
-//! 違反。`crate::diff_signals` モジュール冒頭「ポリシー除外設定の信頼境界」
-//! 参照）。`RepairCompositeGate` はこの値を不変のまま保持し、
-//! [`measure_diff_signals`]（`crate::diff_signals`）へ試行ごとに渡すのみで
-//! 再読込しない。多重防御のもう一方は `crate::candidate::apply_candidate`
-//! によるガードレール設定ファイル自体の書き換え拒否。
+//! [`guardrail::PolicyExclusionConfig`] を受け取る（`main.rs::run_run` が sandbox 構築直後に
+//! ロードする）。`verify` のたびに読み直すと、候補が sandbox 内の `policy-exclusion.toml` の
+//! ルールを削除・縮小して match を回避しうる（A08。`crate::diff_signals` 冒頭「ポリシー除外
+//! 設定の信頼境界」参照）。本ゲートはこの値を不変のまま保持し、再読込しない。
 //!
-//! # 実行順序（ゲート全通過時のみベンチを計測。既存 2 ゲートと同じ契約）
-//! diff 実測 → build/test/clippy → （通過時のみ）候補 diff 直接ベンチ実測。
+//! # 実行順序
+//! diff 実測 → build/test/clippy → （全通過時のみ）候補 diff 直接ベンチ実測。
 
 use std::cell::RefCell;
 use std::path::PathBuf;

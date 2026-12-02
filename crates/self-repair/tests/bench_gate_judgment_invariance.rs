@@ -1,37 +1,24 @@
-//! TASK-3.2b（イシュー #138）の受け入れ条件「同一入力で付け替え前後の判定が一致する」を
-//! 固定する回帰テスト。
+//! ベンチゲートの計測系付け替え前後で判定が一致することを固定する回帰テスト。
 //!
-//! # 背景: 何の「付け替え前後」を比較するか
+//! 計測系（Criterion/Burn 相当 → `bench-harness`）のみを付け替え、判定ロジック
+//! （中央値算出・閾値判定・fail-closed 拒否）は変更しない契約
+//! （`crates/self-repair/src/verify_bench.rs` 冒頭・`docs/spec/05-tasks.md` TASK-3.2）。
+//! 「付け替え前」は次の 2 層で表現する:
 //!
-//! TASK-3.2a（#137）は `self-repair` の検証フェーズベンチゲートの**計測系**
-//! （Criterion/Burn 相当 → `bench-harness`）のみを付け替え、**判定ロジック**
-//! （中央値算出・閾値判定・fail-closed 拒否）自体は変更しない契約だった
-//! （`crates/self-repair/src/verify_bench.rs` モジュール冒頭ドキュメント・
-//! `docs/spec/05-tasks.md` TASK-3.2）。v1 コード自体は本リポに存在しないため、
-//! 本テストは「付け替え前」を次の 2 層で表現する:
-//!
-//! 1. **中央値定義そのものの参照実装**（[`reference_median`]）: `bench_harness::
-//!    median_q1_q3`（median-of-halves 方式。`crates/bench-harness/src/stats.rs` に
-//!    「この定義自体をテスト期待値に固定する」と明記されている）と独立に、同じ定義
-//!    （ソート後 `idx = round(0.5*(n-1))` 番目）をテスト内に再実装し、新経路
-//!    （[`guardrail::bench_gate::BenchSignal::from_measurements_pct`]）の算出値と
-//!    突合する。中央値定義が線形補間方式等へ将来単独変更された場合に検出できる。
-//! 2. **付け替え前から存在する判定結線との等価性**: `guardrail::median_gate::
-//!    bench_signal_from_measurements`（TASK-4.4a・#112。v1 移植の判定結線
-//!    `guardrail::decision::decide` への唯一の構築経路であり、TASK-3.2a より前から
-//!    main に存在する）と、付け替え後に `self-repair` が実際に使う経路
-//!    （`guardrail::bench_gate::BenchSignal::from_measurements_pct` →
-//!    `guardrail::decision::BenchSignal::Measured` へ手動変換）に**同一の劣化率系列**を
-//!    与え、中央値・`decide()` の `Verdict` が一致することを確認する。
+//! 1. **中央値定義の参照実装**（[`reference_median`]）: `bench_harness::median_q1_q3`
+//!    （median-of-halves 方式）と独立に同じ定義（ソート後 `idx = round(0.5*(n-1))`）を
+//!    再実装し、新経路（[`guardrail::bench_gate::BenchSignal::from_measurements_pct`]）の
+//!    算出値と突合する（中央値定義が単独変更された場合に検出できる）。
+//! 2. **既存の判定結線との等価性**: `guardrail::median_gate::bench_signal_from_measurements`
+//!    （`guardrail::decision::decide` への唯一の構築経路）と、新経路
+//!    （`from_measurements_pct` → `guardrail::decision::BenchSignal::Measured`）に同一の
+//!    劣化率系列を与え、中央値・`decide()` の `Verdict` が一致することを確認する。
 //!
 //! 閾値は組み込み default プリセット（`lines_max=200`・`bench_median_max_pct=5.0`・
-//! `bench_runs_min=5`。TASK-4.3c・#117 確定値）を数値変更なしで使う
-//! （ガードレール閾値の緩和はユーザー承認必須。`.claude/rules/security.md`）。
-//!
-//! `guardrail::decision::BenchSignal`（判定入力の型）と `guardrail::bench_gate::
-//! BenchSignal`（計測結果 DTO。付け替え後の計測系が返す型）は同名だが別の型のため、
-//! 本ファイルでは `DecisionBenchSignal`／`MeasuredBenchSignal` にエイリアスして明示的に
-//! 区別する。
+//! `bench_runs_min=5`）を変更せず使う（緩和はユーザー承認必須。`.claude/rules/security.md`）。
+//! `guardrail::decision::BenchSignal`（判定入力）と `guardrail::bench_gate::BenchSignal`
+//! （計測結果 DTO）は同名の別型のため、`DecisionBenchSignal`／`MeasuredBenchSignal` に
+//! エイリアスして区別する。
 
 use guardrail::config::{self, PresetName};
 use guardrail::decision::{

@@ -1,32 +1,24 @@
-//! 候補実行の縦深防御（イシュー #414・A08 ソフトウェア・データ整合性）。
+//! 候補実行の縦深防御（A08 ソフトウェア・データ整合性）。
 //!
 //! # 背景（信頼境界の残余リスク）
 //! `self-repair run` は `--candidates` の候補コード（`build.rs`・`#[test]`・
 //! proc-macro）を、隔離 sandbox（`git clone --local`。[`crate::sandbox`]）内で
-//! `cargo build`／`cargo test --release`／`cargo clippy` を起動して検証する
-//! （[`crate::exec::SystemCommandRunner`] 経由。[`crate::verify_gates::CargoVerificationGate`]・
-//! `bug_fix.rs`／`feature_addition.rs` の `cargo test --release` 起動元）。
-//! `RunSandbox` の隔離は**ファイルシステム上の作業分離のみ**であり、候補
-//! コードはホストと同一の OS ユーザー権限・環境変数・ネットワーク到達性の
-//! まま任意コード実行できる（`docs/guardrail-self-repair-cli.md` 3.7 節
-//! 「候補実行の信頼境界」・`docs/self-repair-candidate-isolation.md` 参照）。
+//! `cargo build`／`cargo test --release`／`cargo clippy` として実行する
+//! （[`crate::exec::SystemCommandRunner`] 経由）。`RunSandbox` の隔離は
+//! **ファイルシステム上の作業分離のみ**で、候補コードはホストと同一の OS ユーザー
+//! 権限・環境変数・ネットワーク到達性のまま任意コード実行できる
+//! （`docs/guardrail-self-repair-cli.md` 3.7 節「候補実行の信頼境界」・
+//! `docs/self-repair-candidate-isolation.md` 参照）。
 //!
-//! 本モジュールは調査記録（`docs/self-repair-candidate-isolation.md`）が
-//! 採用した縦深防御（依存クレート追加なし。`.claude/rules/deps-policy.md`）を
-//! 実装する:
-//! - 環境変数の**遮断**（`Command::env_clear` + 許可リスト再注入。既定有効。
-//!   `CARGO_HOME`／`RUSTUP_HOME` はホスト実パスへ明示再注入し、未設定環境
-//!   でも rustup の既定パスへフォールバックする）
-//! - `HOME`／`TMPDIR` の**書き込み先制限**（`RunSandbox::root()` の**外側**
-//!   〈兄弟ディレクトリ〉の専用ディレクトリへ付け替え。既定有効。
-//!   [`candidate_home_dirs`] 参照）
-//! - **ネットワーク遮断**（`unshare --user --map-current-user --net` による
-//!   network namespace 分離。`--isolate-network` 指定時のみの opt-in。
-//!   fail-closed: `unshare` が使えない環境では黙って劣化させず拒否する）
+//! 本モジュールは依存クレート追加なし（`.claude/rules/deps-policy.md`）の縦深防御:
+//! - 環境変数の**遮断**: `Command::env_clear` + 許可リスト再注入（既定有効）。
+//! - `HOME`／`TMPDIR` の**書き込み先制限**: `RunSandbox::root()` の外側の専用
+//!   ディレクトリへ付け替える（既定有効。[`candidate_home_dirs`] 参照）。
+//! - **ネットワーク遮断**: `unshare --user --map-current-user --net`（`--isolate-network`
+//!   指定時のみ。`unshare` が使えない環境では黙って劣化させず拒否する）。
 //!
 //! これらはプロセス・OS ユーザー権限自体の分離ではない（seccomp／Landlock／
-//! コンテナ等は依存追加または syscall 直接呼び出しが必要なため本イシューでは
-//! 不採用。`docs/self-repair-candidate-isolation.md` 2 節「将来課題」参照）。
+//! コンテナ等は依存追加が必要なため不採用。同 docs 2 節「将来課題」参照）。
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -35,28 +27,21 @@ use std::process::Command;
 
 /// 候補実行の子プロセスへ継承を許可する環境変数の allowlist。
 ///
-/// deny-list 方式（[`crate::exec::SystemCommandRunner::run`] の
-/// `CARGO_TARGET_DIR`／`GIT_*` 等の個別 `env_remove`）は列挙漏れに弱く、
-/// 祖先プロセス（CI・lefthook フック・開発シェル）が設定した未知の秘密情報
-/// （API キー・トークン）を遮断できない。allowlist 方式は「明示的に許可した
-/// ものだけを通す」fail-closed な構成であり、候補コード（`build.rs`・テスト）
-/// が祖先プロセスの秘密情報を観測する経路を遮断する
+/// deny-list 方式（[`crate::exec::SystemCommandRunner::run`] の個別 `env_remove`）は
+/// 列挙漏れに弱く、祖先プロセスが設定した未知の秘密情報（API キー・トークン）を
+/// 遮断できない。allowlist は「明示的に許可したものだけを通す」fail-closed な構成で、
+/// 候補コード（`build.rs`・テスト）が祖先の秘密情報を観測する経路を遮断する
 /// （`.claude/rules/security.md`「秘密情報の混入防止」の実行時版）。
 ///
 /// `CARGO_HOME`／`RUSTUP_HOME` はレジストリキャッシュ・toolchain 参照のため
-/// ホスト実パスを明示的に再注入する（[`ExecIsolation::apply`] 参照。付け替える
-/// とビルド不能になる。キャッシュ汚染リスクは残余リスクとして
-/// `docs/self-repair-candidate-isolation.md` に記録済み）。両変数が
-/// `env::var_os` で `None`（未設定。rustup の既定値をそのまま使っている
-/// 環境）の場合も、[`resolve_toolchain_home_reinjections`] が rustup の
-/// 既定パス（`$HOME/.cargo`／`$HOME/.rustup`）へフォールバックする。
-/// 再注入自体を省略すると、`HOME` だけが sandbox 配下の空ディレクトリへ
-/// 付け替わり、rustup が `$HOME/.cargo`・`$HOME/.rustup` を空と誤認して
-/// toolchain 一式をネットワーク経由で毎回再ダウンロードする（レビュー
-/// 指摘 #414 実測。`--isolate-network` と併用すると遮断下で取得できず
-/// 検証ゲートが偽陰性で全滅する）。`RUSTUP_TOOLCHAIN`
-/// は含めない（sandbox clone 内の `rust-toolchain.toml` が単一真実源。
-/// `.claude/rules/ci.md` 「前提: リポジトリルートの `rust-toolchain.toml`」）。
+/// ホスト実パスを再注入する（[`ExecIsolation::apply`] 参照。キャッシュ汚染は
+/// 残余リスクとして `docs/self-repair-candidate-isolation.md` に記録）。未設定の
+/// 環境でも [`resolve_toolchain_home_reinjections`] が rustup の既定パス
+/// （`$HOME/.cargo`／`$HOME/.rustup`）へフォールバックする。再注入を省くと
+/// `HOME` だけが sandbox 配下の空ディレクトリになり、rustup が toolchain 一式を
+/// ネットワーク経由で毎回再取得する（`--isolate-network` 併用時は検証ゲートが
+/// 偽陰性で全滅する）。`RUSTUP_TOOLCHAIN` は含めない（sandbox clone 内の
+/// `rust-toolchain.toml` が単一真実源。`.claude/rules/ci.md`）。
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "CARGO_HOME",
@@ -73,15 +58,14 @@ const UNSHARE_PROGRAM: &str = "unshare";
 /// network namespace 分離に使う `unshare` フラグ（`--net` 手前まで）。
 /// [`ExecIsolation::wrap_argv_for_network_isolation`]（実行時の argv 合成）と
 /// [`probe_unshare_net_with_program`]（事前 probe）の両方から参照する単一の
-/// 真実源（レビュー指摘 #414: 2 箇所で文字列リテラルが重複していると、
-/// 一方だけ変更した場合に probe が「実行時に本当に使う argv」と異なる
-/// コマンドを検証してしまい、probe が成功を返しても実行時に失敗しうる）。
+/// 真実源（重複していると片方だけ変更されたとき、probe が成功しても実行時に
+/// 失敗しうる）。
 ///
 /// `--map-current-user`（現在の uid をそのまま namespace 内 uid へ 1 対 1
 /// マップ）を使う。`--map-root-user`（namespace 内で uid 0＝擬似 root へ
 /// マップ）ではなく本フラグを選ぶのは、ネットワーク遮断という目的に対し
 /// namespace 内で不要な root 権限（関連 capability）を候補コードへ与える
-/// のは縦深防御の趣旨に反するため（レビュー指摘 #414 Medium）。いずれの
+/// のは縦深防御の趣旨に反するため。いずれの
 /// マッピングも「現在の euid を単一行で namespace 内の 1 uid へ写す」操作
 /// であり `CAP_SETUID` を要さず、user namespace 作成の可否
 /// （`unprivileged_userns_clone`／container の seccomp policy）とは独立
@@ -91,14 +75,14 @@ const UNSHARE_PROGRAM: &str = "unshare";
 /// （劣化させず拒否するのが本モジュールの既定方針。上位 doc 参照）。
 const UNSHARE_NET_FLAGS: [&str; 3] = ["--user", "--map-current-user", "--net"];
 
-/// ネットワーク隔離の方針。既定は [`NetworkIsolation::Inherit`]（従来どおり
-/// ホストのネットワーク到達性をそのまま候補実行へ渡す）。`--isolate-network`
+/// ネットワーク隔離の方針。既定は [`NetworkIsolation::Inherit`]（ホストの
+/// ネットワーク到達性をそのまま候補実行へ渡す）。`--isolate-network`
 /// 指定時のみ [`NetworkIsolation::UnshareNet`] を選び、`unshare` による
 /// network namespace 分離でラップする（`cli.rs::RunArgs::isolate_network`
 /// 参照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetworkIsolation {
-    /// 従来どおりホストのネットワーク到達性を継承する（既定）。
+    /// ホストのネットワーク到達性を継承する（既定）。
     #[default]
     Inherit,
     /// `unshare --user --map-current-user --net`（`UNSHARE_NET_FLAGS`）で
@@ -165,8 +149,8 @@ impl ExecIsolation {
         // 環境では、上のループでは何も注入されない。そのまま `HOME` だけ
         // 下で sandbox 配下へ付け替えると、rustup が `$HOME/.cargo`・
         // `$HOME/.rustup` を空ディレクトリと誤認し、候補実行のたび
-        // toolchain 一式をネットワーク経由で再ダウンロードする（レビュー
-        // 指摘 #414 実測。`ENV_ALLOWLIST` doc 参照）。ホストの実 `HOME` を
+        // toolchain 一式をネットワーク経由で再ダウンロードする
+        // （`ENV_ALLOWLIST` doc 参照）。ホストの実 `HOME` を
         // 基準に rustup の既定パスへフォールバックする。
         for (key, value) in resolve_toolchain_home_reinjections(
             env::var_os("CARGO_HOME"),
@@ -272,11 +256,9 @@ fn resolve_toolchain_home_reinjections(
 /// [`ExecIsolation::probe_unshare_net`] の本体。probe に使うプログラム名を
 /// 注入できる形にし、存在しないバイナリ名を渡すことで「probe 失敗」を
 /// 決定的に再現するユニットテストを書けるようにする
-/// （`sandbox.rs::create_at` と同じ「注入で決定化」パターン。実装計画 §4
-/// ステップ 5「probe 失敗時に `Err`」参照）。[`UNSHARE_NET_FLAGS`] を
-/// [`ExecIsolation::wrap_argv_for_network_isolation`] と共有し、probe が
-/// 実行時に本当に使う argv と異なるコマンドを検証してしまう desync を防ぐ
-/// （レビュー指摘 #414）。
+/// （`sandbox.rs::create_at` と同じ「注入で決定化」パターン）。
+/// [`UNSHARE_NET_FLAGS`] を [`ExecIsolation::wrap_argv_for_network_isolation`] と
+/// 共有し、probe が実行時の argv と異なるコマンドを検証する desync を防ぐ。
 fn probe_unshare_net_with_program(program: impl AsRef<OsStr>) -> Result<(), String> {
     let mut probe_args: Vec<&str> = UNSHARE_NET_FLAGS.to_vec();
     probe_args.push("true");
@@ -312,7 +294,7 @@ fn probe_unshare_net_with_program(program: impl AsRef<OsStr>) -> Result<(), Stri
 /// `fs::create_dir_all` してから [`ExecIsolation::new`] へ渡す（本関数自体は
 /// ディレクトリを作成しない。副作用を持たない純粋なパス組み立てに留める）。
 ///
-/// # sandbox_root の**外側**（兄弟ディレクトリ）に置く理由（レビュー指摘 #414）
+/// # sandbox_root の**外側**（兄弟ディレクトリ）に置く理由
 /// `sandbox_root`（`RunSandbox::root()`）は
 /// `crate::verify_direct_composite::RepairCompositeGate::verify`
 /// （→ [`crate::diff_signals::measure_diff_signals`]／`verify_bench_direct.rs`）
@@ -417,7 +399,7 @@ mod tests {
 
     #[test]
     fn resolve_toolchain_home_reinjections_falls_back_to_host_home_when_unset() {
-        // CARGO_HOME/RUSTUP_HOME が未設定の環境（レビュー指摘 #414 実測環境）
+        // CARGO_HOME/RUSTUP_HOME が未設定の環境
         // を、プロセス環境変数を書き換えずに `None` 注入で再現する
         // （実プロセス側の書き換えは `verify_gates.rs` 等 cargo を実起動する
         // 他テストと競合しうるため避ける。関数 doc 参照）。
@@ -517,9 +499,8 @@ mod tests {
     fn wrap_argv_flags_match_probe_flags() {
         // `wrap_argv_for_network_isolation`（実行時）と
         // `probe_unshare_net_with_program`（事前 probe）が同一の
-        // `UNSHARE_NET_FLAGS` を参照していることを確認する（レビュー指摘
-        // #414: 2 箇所で文字列リテラルが重複し desync すると、probe 成功が
-        // 実行時成功を保証しなくなる）。
+        // `UNSHARE_NET_FLAGS` を参照していることを確認する（desync すると
+        // probe 成功が実行時成功を保証しなくなる）。
         let isolation = ExecIsolation::new(PathBuf::from("/h"), PathBuf::from("/t"))
             .with_network_isolation(NetworkIsolation::UnshareNet);
         let (_, args) = isolation.wrap_argv_for_network_isolation("cargo", &["build"]);
@@ -560,7 +541,7 @@ mod tests {
 
     #[test]
     fn candidate_home_dirs_are_distinct_and_outside_sandbox_root() {
-        // レビュー指摘 #414: sandbox_root の内側に置くと `git add -A` が
+        // sandbox_root の内側に置くと `git add -A` が
         // 候補の $HOME/$TMPDIR 書き込みを diff シグナルとして拾ってしまう
         // ため、sandbox_root の外側（兄弟ディレクトリ）に置く契約を検証する。
         let sandbox_root = PathBuf::from("/tmp/self-repair-run-sandbox-123-456");

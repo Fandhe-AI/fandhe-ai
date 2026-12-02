@@ -88,9 +88,8 @@ pub trait Detector {
 /// `attempt` は [`FixGenerator::generate`] の呼び出し元（`runner.rs`）が
 /// 渡した試行番号と一致するはずの値であり、[`crate::runner::SelfRepairLoop::run`]
 /// はループ側の試行カウンタを単一の真実源として、返された `Proposal.attempt`
-/// との不一致を検査する（レビュー指摘: attempt 番号に単一の真実源がないと
-/// 監査ログ〈`LoopReport`〉とエラー詳細〈`SelfRepairError::Judgement`〉の
-/// attempt 番号が食い違いうる）。
+/// との不一致を検査する（単一の真実源がないと監査ログ〈`LoopReport`〉と
+/// エラー詳細〈`SelfRepairError::Judgement`〉の attempt 番号が食い違いうる）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
     /// 何回目の試行で生成されたか（1 始まり）。
@@ -152,8 +151,7 @@ pub trait VerificationGate {
 /// `guardrail::DecisionInput::new` へ渡し `guardrail::decide` を呼ぶ。
 ///
 /// 実装が `Err(SelfRepairError::Judgement { attempt, .. })` を返す場合は
-/// 固定値・推測値ではなく `evidence.attempt()` を使うこと（v1 PR #170 での
-/// Bugbot 指摘対応を踏襲）。`VerifiedEvidence` は検証対象となった試行の
+/// 固定値・推測値ではなく `evidence.attempt()` を使うこと。`VerifiedEvidence` は検証対象となった試行の
 /// 番号を保持しており、`judge` はそれ以外から試行番号を知る手段を持たない
 /// （リトライ後のエラー文言・監査ログが誤った attempt を指すのを防ぐ）。
 pub trait AdoptionJudge {

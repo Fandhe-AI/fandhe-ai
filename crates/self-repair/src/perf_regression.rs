@@ -1,42 +1,23 @@
-//! 性能回帰種別（[`RepairKind::PerfRegression`]）の検出・修正生成
-//! （TASK-3.1b・イシュー #133・REQ-3/REQ-4。移植元は v1
-//! `Fandhe-AI/rust-ai-library-v1` `tools/self-repair/src/perf.rs`。
-//! `docs/spec/v1-assets-inventory.md` L17「改修して再利用」判定）。
+//! 性能回帰種別（[`RepairKind::PerfRegression`]）の検出・修正生成（REQ-3/REQ-4）。
 //!
-//! [`crate::stages`] が定義した種別非依存 trait のうち、`Detector` と
-//! `FixGenerator` を性能回帰専用に実装する。`VerificationGate`/`AdoptionJudge`
-//! の実ゲート統合は #134（検証 3 ゲート実実行）・#135（guardrail 3 分岐判定
-//! 統合）のスコープ。
+//! [`crate::stages`] の種別非依存 trait のうち `Detector` と `FixGenerator` を
+//! 性能回帰専用に実装する（`VerificationGate`/`AdoptionJudge` の統合は
+//! `verify_gates`・`judge` が担う）。
 //!
 //! # PoC-2 題材 (b) との対応
-//! `docs/spec/03-poc/poc-2-ai-self-maintenance/README.md:44-54` の
-//! 「不要な再計算の挿入」は build/test/clippy を素通りし bench のみが検出する
-//! （+63〜69% 劣化）。修正試行 1 は部分修正で不合格（+24〜30%）→ 却下・再試行
-//! → 試行 2 で完全修正 → 取り込み、という 2 試行構造を持つ。
-//! [`PerfRegressionFixGenerator::poc2_default`] はこの 2 段階の修正戦略を
-//! そのまま写像した決定的な `Proposal` 列を返す（実 AI による修正生成の接続は
-//! 本イシューのスコープ外。out-of-scope-tracking.md 準拠）。
+//! `docs/spec/03-poc/poc-2-ai-self-maintenance/README.md:44-54` の「不要な再計算の挿入」は
+//! build/test/clippy を素通りし bench のみが検出する（+63〜69% 劣化）。試行 1 は部分修正で
+//! 不合格（+24〜30%）→ 試行 2 で完全修正 → 取り込み、という 2 試行構造を持つ。
+//! [`PerfRegressionFixGenerator::poc2_default`] はこれを写像した決定的な `Proposal` 列を返す。
 //!
-//! # 新 API 差し替え（TASK-3.1b の実体）
-//! v1 はローカル定数（`DEFAULT_BENCH_MAX_PCT`/`DEFAULT_MIN_BENCH_RUNS`）と
-//! 自前の中央値算出（`median_change_pct`）を持っていたが、v2 では
-//! `guardrail::Thresholds::builtin(PresetName::Default)`
-//! （`bench_median_max_pct`/`bench_runs_min`）・
-//! `guardrail::median_gate::bench_signal_from_measurements`
-//! （REQ-4「5 回以上」の下限検証・非有限値拒否・中央値算出を一元化した唯一の
-//! 定義）へ置き換える。閾値・中央値算出ロジックの複製を持たないことで、
-//! `.claude/rules/coding-rust.md`「バックエンド間許容誤差の定義を単独変更
-//! しない」と同種の「定義の二重管理防止」を満たす。
-//!
-//! [`BenchMeasurer`] の契約も `Vec<BenchSample>`（v1）から `Vec<f64>`（%。
-//! `guardrail::median_gate` の `measurements_pct` 語彙）へ揃える。
-//!
-//! # 本モジュールが担わない責務（out-of-scope-tracking.md 準拠）
-//! - `cargo bench` 実測・5 回計測の実行そのもの → 実ベンチ計測系の接続
-//!   （TASK-3.3・#136 系）。本モジュールは計測結果を受け取る [`BenchMeasurer`]
-//!   trait（seam）のみ定義し、実装はテストのみで注入する。
-//! - build/test/clippy/bench 実ゲート・`guardrail` 3 分岐判定との配線
-//!   → #134/#135
+//! # 閾値・中央値算出の一元化
+//! 閾値は `guardrail::Thresholds::builtin(PresetName::Default)`
+//! （`bench_median_max_pct`/`bench_runs_min`）、中央値算出は
+//! `guardrail::median_gate::bench_signal_from_measurements`（REQ-4「5 回以上」の
+//! 下限検証・非有限値拒否を含む唯一の定義）を使い、複製を持たない
+//! （`.claude/rules/coding-rust.md` の「定義の二重管理防止」と同種）。
+//! [`BenchMeasurer`] は `Vec<f64>`（%。`measurements_pct` 語彙）を返す seam で、
+//! `cargo bench` 実測の実行自体は本モジュールが担わない（実装はテストが注入する）。
 
 use crate::error::SelfRepairError;
 use crate::kind::RepairKind;

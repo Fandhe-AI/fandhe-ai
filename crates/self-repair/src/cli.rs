@@ -1,29 +1,18 @@
-//! `self-repair` バイナリの自作コマンドライン引数パーサ（TASK-3.4 残作業・
-//! イシュー #145）。
+//! `self-repair` バイナリの自作コマンドライン引数パーサ。
 //!
 //! `clap` は `.claude/rules/deps-policy.md` の許容依存 8 区分に含まれず、
 //! 依存追加はユーザー承認事項のため、`crates/guardrail/src/cli.rs` と同じ
 //! 方針で `std::env::args` ベースの自作パースを行う。
 //!
-//! 結線済みのサブコマンドは `verify-log`（`docs/guardrail-self-repair-cli.md`
-//! 3.2 節）と `run`（同 3.1 節。イシュー #142 差し戻し分・完走判定基準 1
-//! で実装）の 2 つ。`run` は #131 が担当だったが未実装のまま closed になり、
-//! 他に追跡イシューがないため #142 のスコープとして本モジュールへ拡張した
-//! （実装計画 §2「スコープ判断」参照）。`--kind` で `RepairKind` の 3
-//! variant を受理する種別非依存の実装とし、`self-repair` バイナリを必要と
-//! する他イシュー（#141 のバグ修正種別再実証等）からも再利用できるようにする
-//! （guardrail の `check`/`eval` 二本立てと同じ拡張パターンで
-//! [`Command::VerifyLog`] と併存させる）。
+//! サブコマンドは `verify-log`（`docs/guardrail-self-repair-cli.md` 3.2 節）と `run`（同 3.1 節）。
+//! `run` は種別非依存で、受理する種別は `parse_repair_kind` を参照。
 //!
-//! # 引数の受け渡しは `OsString`（PR #356 codex-review P1 指摘対応）
-//!
-//! `std::env::args()` は非 UTF-8 引数が渡ると panic する（exit 101。fail-closed
-//! 契約の usage エラー exit 2・内部エラー exit 1 のいずれとも異なる非文書化の
-//! 終了コードになってしまう）。ファイルシステム上は有効な非 UTF-8 パスの
-//! ログファイルを `--log` に渡すケースを panic させないため、本モジュールは
-//! `OsString` を受け取り、サブコマンド名・フラグ名のみを `to_str()` で UTF-8
-//! 検証する（不正なら usage エラーへ変換。exit コードへの写像は `main.rs` に
-//! 一本化）。`--log` の値自体は UTF-8 検証せず `PathBuf` へそのまま渡す。
+//! # 引数の受け渡しは `OsString`
+//! `std::env::args()` は非 UTF-8 引数が渡ると panic する（exit 101。usage エラー exit 2・
+//! 内部エラー exit 1 のいずれとも異なる非文書化の終了コードになる）。本モジュールは
+//! `OsString` を受け取り、サブコマンド名・フラグ名のみを `to_str()` で UTF-8 検証する
+//! （不正なら usage エラー。exit コードへの写像は `main.rs` に一本化）。`--log` の値は
+//! UTF-8 検証せず `PathBuf` へそのまま渡す。
 
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
@@ -33,8 +22,7 @@ use crate::kind::RepairKind;
 
 /// CLI 引数の解析・検証に失敗した（未知引数・値欠落・不正なサブコマンド等）。
 /// `docs/guardrail-self-repair-cli.md` 3.2 節には verify-log 固有の終了コード
-/// 定義がないため、guardrail の usage エラー区分（終了コード `2`）に整合する
-/// 契約を実装計画（イシュー #145 差し戻し分・完走判定基準 4）側で新たに定め、
+/// 定義がないため、guardrail の usage エラー区分（終了コード `2`）に整合させ、
 /// `main.rs::report_error_and_exit` がこの型を終了コードへ写像する
 /// （写像は 1 箇所に閉じ込め、fail-closed 契約を保つ。`.claude/rules/security.md` A08）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,9 +42,8 @@ pub struct VerifyLogArgs {
     pub log: PathBuf,
     /// `--allow-empty-log`（任意フラグ・値なし）。レコード 0 件のログを
     /// 明示的に許容する場合のみ指定する。指定なしでは空ログを exit 1
-    /// （検証不合格扱い）にする（PR #356 codex-review P1 指摘対応:
-    /// 空ログを無条件 exit 0 で通すと、ログ全削除による改竄を終了コードのみ
-    /// 見る監査スクリプトが「検証成功」として見逃す経路になっていたため。
+    /// （検証不合格扱い）にする（空ログを exit 0 で通すと、ログ全削除による
+    /// 改竄を終了コードだけ見る監査スクリプトが見逃すため。
     /// `main.rs::run_verify_log` 参照）。
     pub allow_empty_log: bool,
 }
@@ -69,10 +56,8 @@ pub struct VerifyLogArgs {
 ///
 /// 3.1 節の表にない `--candidates`／`--bench-bin`／`--workload-source`／
 /// `--policy-exclusion` は、同節が候補生成手段・ベンチ仕様の受け渡しを
-/// 未定義としているため、本イシュー（#142 差し戻し分）で新たに定めて
-/// `docs/guardrail-self-repair-cli.md` へ追記する（実装計画 §3.1）。
-/// `--allow-candidate-exec`（必須フラグ）は PR #361 codex-review P0
-/// 指摘対応で追加した（[`RunArgs::allow_candidate_exec`] 参照）。
+/// 未定義としているため `docs/guardrail-self-repair-cli.md` に追記してある。
+/// `--allow-candidate-exec` は必須フラグ（[`RunArgs::allow_candidate_exec`] 参照）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
     /// 対象種別（必須）。
@@ -94,8 +79,7 @@ pub struct RunArgs {
     pub output: Option<PathBuf>,
     /// 事前生成された候補修正列（JSON。必須）。`candidate::load_candidates_from_json`
     /// が `CandidateFix` へ変換する。候補生成手段自体（AI 生成・人手作成）は
-    /// 本 CLI のスコープ外とし、事前に確定済みの候補列を受け取るのみとする
-    /// （実装計画 §3.1「追加引数」）。
+    /// 本 CLI のスコープ外とし、事前に確定済みの候補列を受け取るのみとする。
     pub candidates: PathBuf,
     /// ベンチワークロードの `[[bin]]` 名（必須。`RepairCompositeGateSpec::bench_bin`）。
     pub bench_bin: String,
@@ -106,11 +90,10 @@ pub struct RunArgs {
     /// `main.rs::run_run` が候補適用前に一度だけロードし、
     /// `RepairCompositeGateSpec::policy_exclusion`（不変値）へ渡す
     /// （`docs/guardrail-self-repair-cli.md` 3.8 節「除外設定の固定」参照。
-    /// PR #361 codex-review P1 指摘対応: 試行ごとの再読込は候補による判定
-    /// 迂回を許すため廃止した）。
+    /// 試行ごとに再読込すると候補による判定迂回を許すため、一度だけ読む）。
     pub policy_exclusion: Option<PathBuf>,
     /// `--candidates` に含まれる候補コードの実行に対する明示的な承認
-    /// （必須フラグ。既定 false）。PR #361 codex-review P0 指摘対応:
+    /// （必須フラグ。既定 false）。
     /// `--candidates` の候補コードは検証フェーズ（`RepairCompositeGate`。
     /// `verify_gates.rs`／`verify_direct_composite.rs`）で `cargo build`／
     /// `cargo test`／`cargo clippy` としてホスト権限のまま実行される。
@@ -127,7 +110,7 @@ pub struct RunArgs {
     /// 情報としてのみ保持する。
     pub allow_candidate_exec: bool,
     /// 候補実行に対する `unshare` ベースのネットワーク隔離を有効化する
-    /// （任意フラグ・値なし・既定 false。イシュー #414）。
+    /// （任意フラグ・値なし・既定 false）。
     ///
     /// `main.rs::run_run` は本フラグが true の場合のみ
     /// `crate::isolation::ExecIsolation::probe_unshare_net` で可用性を事前
@@ -195,13 +178,10 @@ const RUN_KNOWN_FLAGS: &[&str] = &[
 /// `feature-addition` の 2 つのみとする。`perf-regression` は
 /// `PerfRegressionDetector`/`PerfRegressionFixGenerator` が `BenchMeasurer`・
 /// 戦略リストという他 2 種別（`CommandRunner` ベース）と非対称な構築契約を
-/// 持ち、CLI 側の結線（`main.rs::run_run`）が未実装のため、値として受理して
-/// から実行時に内部エラー（exit 1）を返す従来の実装は「3 種別を受理する」
-/// という契約を満たせていなかった（PR #361 codex-review P1 指摘）。結線が
-/// 完成するまでは usage エラー（exit 2）として値域から明示的に除外し、
-/// `main.rs` 側の実行時未対応分岐は防御的な到達不能ケースとしてのみ残す
-/// （`main.rs` モジュール冒頭ドキュメント「`--kind perf-regression` は
-/// 本イシューのスコープ外」参照）。
+/// 持ち、CLI 側の結線（`main.rs::run_run`）が未実装のため、値域から除外して
+/// usage エラー（exit 2）とする（受理後に内部エラー exit 1 を返すと「3 種別を
+/// 受理する」契約に反する）。`main.rs` 側の実行時未対応分岐は防御的な到達不能
+/// ケースとしてのみ残す（`main.rs` モジュール冒頭ドキュメント参照）。
 fn parse_repair_kind(value: &str) -> Result<RepairKind, UsageError> {
     match value {
         "bug-fix" => Ok(RepairKind::BugFix),
@@ -344,7 +324,7 @@ where
             "missing required argument '--workload-source' (specify at least once)".to_string(),
         ));
     }
-    // PR #361 codex-review P0 指摘対応: `--candidates` は必須のため
+    // `--candidates` は必須のため
     // `self-repair run` の全呼び出しが候補コードを実行しうる。sandbox clone
     // （`sandbox.rs`）はファイルシステム上の作業ツリー分離のみでプロセス・
     // 権限・ネットワークを隔離しないため、明示的な承認（`--allow-candidate-exec`）
@@ -384,7 +364,7 @@ where
 }
 
 /// `verify-log` サブコマンドが受理する既知フラグ一覧（`take_value` が値位置の
-/// フラグ誤消費を検出するために参照する。PR #356 codex-review P1 指摘対応）。
+/// フラグ誤消費を検出するために参照する）。
 const KNOWN_FLAGS: &[&str] = &["--log", "--allow-empty-log"];
 
 fn parse_verify_log<I>(args: I) -> Result<VerifyLogArgs, UsageError>
@@ -426,12 +406,9 @@ where
 ///
 /// 次のトークンが `known_flags`（`verify-log` が受理する既知フラグ）と
 /// UTF-8 完全一致する場合は値として消費せず、値欠落の usage エラーとして扱う
-/// （PR #356 codex-review P1 指摘対応: `--log --allow-empty-log` のように値を
-/// 省略された `--log` が後続の既知フラグをファイル名として誤飲し、
-/// `--allow-empty-log` 指定自体を消失させたまま I/O エラー〈exit 1〉に
-/// フォールスルーしていた。値位置に非 UTF-8 や `--` 始まりでも既知フラグでない
-/// 実ファイル名を許容する必要がある場合は `--log=...` 形式や `--` エスケープを
-/// 別途用意する想定とし、本関数は現行の空白区切り構文のみを対象にする）。
+/// （`--log --allow-empty-log` のように値を省略された `--log` が後続の既知
+/// フラグをファイル名として誤飲し、`--allow-empty-log` 指定を消失させるのを
+/// 防ぐ。本関数は空白区切り構文のみを対象にする）。
 fn take_value<I>(
     it: &mut std::iter::Peekable<I>,
     flag: &str,
@@ -485,7 +462,7 @@ mod tests {
         assert!(err.0.contains("--log"));
     }
 
-    /// PR #356 codex-review P1 指摘対応: `--log` の値位置に既知フラグ
+    /// `--log` の値位置に既知フラグ
     /// `--allow-empty-log` が来た場合、ファイル名として誤消費せず値欠落の
     /// usage エラーにする（`take_value` 参照）。
     #[test]
@@ -512,7 +489,7 @@ mod tests {
         assert!(err.0.contains("bogus"));
     }
 
-    /// PR #356 codex-review P1 指摘対応: 非 UTF-8 の `--log` 値は panic せず
+    /// 非 UTF-8 の `--log` 値は panic せず
     /// `PathBuf` としてそのまま受理される（ファイルシステム上は有効な非 UTF-8
     /// パスの拒否は `verify_chain` の I/O エラー経路〈exit 1〉に委ねる）。
     #[cfg(unix)]
@@ -533,7 +510,7 @@ mod tests {
         assert_eq!(args.log, PathBuf::from(non_utf8_log));
     }
 
-    /// PR #356 codex-review P1 指摘対応: サブコマンド名自体が非 UTF-8 の場合は
+    /// サブコマンド名自体が非 UTF-8 の場合は
     /// panic ではなく usage エラー（exit 2）に写像される。
     #[cfg(unix)]
     #[test]
@@ -589,8 +566,7 @@ mod tests {
         );
     }
 
-    /// イシュー #414: `--isolate-network` を指定した場合に `true` へパースされる
-    /// こと。
+    /// `--isolate-network` を指定した場合に `true` へパースされること。
     #[test]
     fn parses_run_with_isolate_network_flag() {
         let cmd = parse([
@@ -615,8 +591,7 @@ mod tests {
         assert!(args.isolate_network);
     }
 
-    /// PR #361 codex-review P0 指摘対応の回帰防止: `--allow-candidate-exec`
-    /// を指定しない場合、他の必須引数を全て満たしていても usage エラー
+    /// `--allow-candidate-exec` を指定しない場合、他の必須引数を全て満たしていても usage エラー
     /// （exit 2 相当。`main.rs::report_usage_error_and_exit` 参照）として
     /// 拒否されることを確認する（`--candidates` の候補コードが明示的な
     /// 承認なしに実行されない設計。`RunArgs::allow_candidate_exec` doc 参照）。
@@ -728,11 +703,9 @@ mod tests {
         assert!(err.0.contains("--kind"));
     }
 
-    /// PR #361 codex-review P1 指摘の回帰防止: `--kind perf-regression` は
-    /// `RepairKind` 型としては存在するが、`main.rs::run_run` に結線されて
-    /// いない（実行時は常に内部エラーを返していた）ため、値としても usage
-    /// エラー（exit 2）として拒否し、「3 種別を受理する」という誤った契約を
-    /// 公開しないことを確認する（`parse_repair_kind` doc 参照）。
+    /// `--kind perf-regression` は `RepairKind` 型としては存在するが
+    /// `main.rs::run_run` に結線されていないため、値としても usage エラー
+    /// （exit 2）として拒否することを確認する（`parse_repair_kind` doc 参照）。
     #[test]
     fn rejects_run_perf_regression_kind_as_unsupported() {
         let err = parse([
@@ -756,7 +729,7 @@ mod tests {
     /// 上記回帰防止テストと対になる確認: 未知の `--kind` 値（`bogus`）の
     /// エラーメッセージから `perf-regression` が消えている（値域として
     /// 案内しなくなった）ことを固定する。二つの `UsageError` 文字列が
-    /// 将来のリファクタで再び食い違うのを防ぐ（advisor 指摘）。
+    /// 食い違わないようにする。
     #[test]
     fn unknown_kind_value_message_no_longer_advertises_perf_regression() {
         let err = parse([

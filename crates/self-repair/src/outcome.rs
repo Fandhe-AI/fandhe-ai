@@ -70,25 +70,20 @@ pub enum AdoptionVerdict {
 
 /// 検証（[`crate::stages::VerificationGate::verify`]）を通過した証跡。
 ///
-/// コンストラクタを `pub(crate)` に限定している。これが型として保証するのは
-/// 「クレート外からは構築不能」という境界であり、本クレート内での呼び出し元を
-/// `VerificationGate` 実装に強制するものではない（本クレート内の任意の
-/// コードから呼び出せる。運用上は `VerificationGate::verify` 内でのみ構築する
-/// 契約をレビューで担保する）。これにより
-/// [`crate::stages::AdoptionJudge::judge`] は「クレート外から検証迂回で
-/// 構築された証跡」を受け取れず、クレート境界を越えて検証を迂回し取り込み
-/// 判断へ到達する経路をコンパイル時に封じる（`.claude/rules/security.md`
-/// A08: 自己修復ループが取り込む変更はガードレール判定を必ず経由し、判定の
-/// 迂回経路を作らない）。
+/// コンストラクタを `pub(crate)` に限定している。型として保証するのは
+/// 「クレート外からは構築不能」という境界で、本クレート内の呼び出し元を
+/// `VerificationGate` 実装に強制するものではない（運用上は
+/// `VerificationGate::verify` 内でのみ構築する契約をレビューで担保する）。
+/// これにより [`crate::stages::AdoptionJudge::judge`] は、クレート外から検証を
+/// 迂回して構築された証跡を受け取れず、取り込み判断へ到達する経路をコンパイル時に
+/// 封じる（`.claude/rules/security.md` A08: 判定の迂回経路を作らない）。
 ///
 /// `gates`/`bench`/`lines_changed`/`api_broken`/`gaming_suspect`/
 /// `exclusion_rule_ids` の 6 フィールドは guardrail 3 分岐判定の入力
-/// （`guardrail::DecisionInput::new`）と 1 対 1 対応する（v1 `outcome.rs` S2
-/// 版を移植。`crate::judge::GuardrailAdoptionJudge::judge` がそのまま
-/// `DecisionInput::new` の引数として渡す）。`bench: guardrail::BenchSignal`
-/// は `f64`（`Measured { median_pct }`）を内包し `Eq` を実装できないため、
-/// 本型の derive からも `Eq` を外している（`PartialEq` は維持。`stages.rs`
-/// の `VerificationOutcome` も本型を内包するため同様に `Eq` を外す）。
+/// （`guardrail::DecisionInput::new`）と 1 対 1 対応し、
+/// `crate::judge::GuardrailAdoptionJudge::judge` がそのまま渡す。
+/// `bench: guardrail::BenchSignal` は `f64` を内包し `Eq` を実装できないため、
+/// 本型（と `stages.rs` の `VerificationOutcome`）は `Eq` を derive しない。
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedEvidence {
     attempt: u32,

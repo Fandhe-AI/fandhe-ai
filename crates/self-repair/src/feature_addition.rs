@@ -1,32 +1,22 @@
-//! 機能追加種別（[`RepairKind::FeatureAddition`]）の検出・修正生成ロジック
-//! （TASK-3.1b・イシュー #133・REQ-3。移植元は v1
-//! `Fandhe-AI/rust-ai-library-v1` `tools/self-repair/src/feature_addition.rs`。
-//! `docs/spec/v1-assets-inventory.md` L17「改修して再利用」判定）。
+//! 機能追加種別（[`RepairKind::FeatureAddition`]）の検出・修正生成ロジック（REQ-3）。
 //!
 //! PoC-2 検証題材 (c)（`docs/spec/03-poc/poc-2-ai-self-maintenance/README.md:56-66`）の
-//! 「LeakyReLU を追加してほしい、という機能追加チケットに対し、実装試行 1
-//! （誤った実装・検証不合格で却下）→ 実装試行 2（正しい合成実装・検証通過）→
-//! 取り込み」というループを、[`crate::stages`] の trait 実装として写像する。
+//! 「LeakyReLU を追加する機能追加チケットに対し、誤った実装は検証不合格で却下 →
+//! 正しい合成実装は検証通過 → 取り込み」というループを、[`crate::stages`] の
+//! trait 実装として写像する。
 //!
-//! # 新 API 差し替え・[`crate::bug_fix`] との関係
-//! `bug_fix.rs` と同じく、コマンド実行は [`crate::exec::CommandRunner`] へ
-//! 差し替える（`crate::exec` の doc 参照）。`generate` 本体は
-//! [`crate::candidate::apply_candidate`] へ委譲する
-//! （[`crate::bug_fix::BugFixFixGenerator`] との共通契約。構築時検証（スコープ
-//! 限定チェック）は種別ごとに異なるため統合しない）。
+//! # [`crate::bug_fix`] との関係
+//! コマンド実行は [`crate::exec::CommandRunner`] 経由。`generate` 本体は
+//! [`crate::candidate::apply_candidate`] へ委譲する（共通契約。構築時検証は
+//! 種別ごとに異なるため統合しない）。
 //!
-//! # スコープ限定（受け入れ条件「対象範囲が既存組み込み演算の合成に限定」）
-//! [`FeatureAdditionFixGenerator`] の構築時検証で機械的に強制する: (1) workspace
-//! 外パス（絶対パス・`..` 含み）、(2) baseline に存在しないファイルへの
-//! 書き込み（新規ファイル・新規モジュール追加の禁止）、(3) `Cargo.toml` の
-//! 書き換え（依存クレート追加の禁止）、の 3 つを拒否する。
+//! # スコープ限定（対象範囲が既存組み込み演算の合成に限定）
+//! [`FeatureAdditionFixGenerator`] の構築時検証で次を拒否する: workspace 外パス
+//! （絶対パス・`..` 含み）／baseline に存在しないファイルへの書き込み（新規ファイル・
+//! 新規モジュールの禁止）／`Cargo.toml` の書き換え（依存の追加・更新は人間承認必須。
+//! REQ-1/REQ-5、`.claude/rules/deps-policy.md`）。
 //!
-//! v1 では (3) を「既存組み込み演算の合成に限定」という設計制約の一部として
-//! 説明していたが、v2 では REQ-1/REQ-5「依存の追加・更新は人間承認必須」
-//! （`.claude/rules/deps-policy.md`）の機械的強制として位置づけ直す
-//! （実装計画セクション 3）。学習可能パラメータを持つ新規レイヤーの追加は
-//! この合成の範囲を超えるため対象外である（PoC-2 発見事項 5）。この境界の
-//! 正式なドキュメント化は後続タスクのスコープ（out-of-scope-tracking.md 準拠）。
+//! 学習可能パラメータを持つ新規レイヤーの追加は範囲外（PoC-2 発見事項 5）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -393,8 +383,7 @@ mod tests {
         // 実装」と誤認しうるが、実際の読み込みは `crate::fd_walk::read_via_fd_walk`
         // が fd 走査（`O_NOFOLLOW`）で symlink を拒否するため、symlink 経由で
         // workspace 外の実在ファイルを指す候補パスの内容が読み込まれてしまわ
-        // ないことを確認する（`crate::fd_walk` モジュール冒頭 doc 参照。
-        // PR #361 codex-review 第 4 波 P0 指摘の read 側回帰防止）。
+        // ないことを確認する（`crate::fd_walk` モジュール冒頭 doc 参照）。
         let dir_guard = unique_temp_dir(
             "feature_addition_new_rejects_baseline_snapshot_via_symlink_without_leaking_outside_content",
         );

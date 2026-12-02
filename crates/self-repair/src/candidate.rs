@@ -1,26 +1,16 @@
-//! 候補修正（[`CandidateFix`]）の表現と、attempt 順適用の共通ロジック
-//! （TASK-3.1b・イシュー #133、TASK-3.1c・イシュー #134・REQ-3。移植元は v1
-//! `Fandhe-AI/rust-ai-library-v1` `tools/self-repair/src/candidate.rs`。
-//! `docs/spec/v1-assets-inventory.md` L17「改修して再利用」判定）。
+//! 候補修正（[`CandidateFix`]）の表現と、attempt 順適用の共通ロジック（REQ-3）。
 //!
 //! [`crate::bug_fix::BugFixFixGenerator`]・
-//! [`crate::feature_addition::FeatureAdditionFixGenerator`] の双方が「候補存在
-//! 確認 → baseline 復元 → 候補適用」という同一の適用契約（候補枯渇の
-//! hard-error 経路では baseline 復元によるファイル書き換えを発生させない）を
-//! 持つ。両者から [`apply_candidate`] として共通利用する（構築時検証は種別
-//! ごとに異なるため各モジュールに残す。`feature_addition.rs` の
-//! `is_manifest_path` 等）。
+//! [`crate::feature_addition::FeatureAdditionFixGenerator`] の双方が
+//! 「候補存在確認 → baseline 復元 → 候補適用」という同一の適用契約
+//! （候補枯渇の hard-error 経路では baseline 復元によるファイル書き換えを
+//! 発生させない）を持つ。両者から [`apply_candidate`] として共通利用する
+//! （構築時検証は種別ごとに異なるため各モジュールに残す）。
 //!
 //! 種別を持たない汎用の [`crate::stages::FixGenerator`] 実装
-//! [`CandidateFixGenerator`] も本モジュールが提供する（TASK-3.1c・#134）。
-//! v1 の種別別 `FixGenerator`（`bug_fix.rs`・`feature_addition.rs`）は検出器
-//! （種別ごとの `Detector`）と一体だったのに対し、決定的な候補列
-//! （[`CandidateFix`]）さえ構築時に注入できれば種別非依存に組み立てられる
-//! ループ利用者（`verify_gates`・`runner` の新 API 経路）向けに、[`apply_candidate`]
-//! を直接ラップする薄い実装として追加する。既存の種別別 `FixGenerator`
-//! （`bug_fix.rs`・`feature_addition.rs`）を置き換えるものではなく、
-//! いずれも本モジュールの [`apply_candidate`]／[`validate_relative_path`] を
-//! 共通基盤として利用する。
+//! [`CandidateFixGenerator`] も提供する。決定的な候補列（[`CandidateFix`]）を
+//! 構築時に注入できる利用者（`verify_gates`・`runner`）向けの、
+//! [`apply_candidate`] の薄いラッパ。
 //!
 //! # A03（インジェクション）対応
 //! [`validate_relative_path`] は絶対パス・`..` 成分を含むパスを構築時に
@@ -66,27 +56,20 @@ pub fn validate_relative_path(path: &Path) -> Result<(), String> {
 
 /// 候補の書き換え対象がガードレール判定に使う設定ファイル
 /// （`policy-exclusion.toml`／`guardrail.toml`）かどうかを、ファイル名の
-/// 大文字小文字を区別せず判定する（`is_manifest_path`〈`feature_addition.rs`〉
-/// と同じ理由。macOS 既定の APFS は大文字小文字を区別しない）。
+/// 大文字小文字を区別せず判定する（macOS 既定の APFS は区別しない。
+/// `is_manifest_path`〈`feature_addition.rs`〉と同じ理由）。
 ///
-/// [`apply_candidate`] がこれを理由に候補適用を無条件拒否する
-/// （fail-closed。多重防御のもう一方は `crate::diff_signals::
-/// load_policy_exclusion_config` を候補適用前に一度だけ呼び、結果を
-/// 不変値として使い回す設計。`diff_signals.rs` モジュール冒頭「ポリシー
-/// 除外設定の信頼境界」参照）。候補がこれらのファイルを書き換えられると、
-/// 判定に使われる除外ルール・閾値そのものが候補由来の内容へ差し替わり、
-/// ガードレール判定を迂回しうる（PR #361 codex-review P1 指摘。
-/// `.claude/rules/security.md` A08「判定の迂回経路を作らない」・
-/// 「ガードレール閾値・ポリシー除外リストの変更は必ず人間の承認を経る」）。
+/// [`apply_candidate`] がこれを理由に候補適用を無条件拒否する（fail-closed）。
+/// 候補がこれらを書き換えられると、判定に使われる除外ルール・閾値そのものが
+/// 候補由来の内容に差し替わりガードレール判定を迂回しうる
+/// （`.claude/rules/security.md` A08）。多重防御のもう一方は
+/// `crate::diff_signals::load_policy_exclusion_config` を候補適用前に一度だけ
+/// 呼び、結果を不変値として使い回す設計（`diff_signals.rs` モジュール冒頭
+/// 「ポリシー除外設定の信頼境界」参照）。
 ///
-/// # `CurDir`（`.`）コンポーネントを含むパスの扱い（PR #361 codex-review
-/// High 指摘の検証結果）
-/// `policy-exclusion.toml/.` のような末尾 `CurDir` パスで `Path::file_name()`
-/// が `None` を返し本判定をすり抜けるとの指摘があったが、実測では
-/// `std::path::Components` が末尾の `.` を正規化して読み飛ばすため
-/// （`file_name()` は最後の非 `CurDir` コンポーネントを返す）発生しない
-/// （`is_guardrail_config_path_normalizes_trailing_and_embedded_cur_dir`
-/// 参照）。
+/// 末尾や途中の `CurDir`（`.`）は `file_name()` が読み飛ばすため、
+/// `policy-exclusion.toml/.` もすり抜けない
+/// （`is_guardrail_config_path_normalizes_trailing_and_embedded_cur_dir` 参照）。
 fn is_guardrail_config_path(rel: &Path) -> bool {
     const PROTECTED_FILE_NAMES: [&str; 2] = ["policy-exclusion.toml", "guardrail.toml"];
     rel.file_name()
@@ -98,16 +81,10 @@ fn is_guardrail_config_path(rel: &Path) -> bool {
         })
 }
 
-// symlink TOCTOU 対策の実体は crate::fd_walk へ移した（PR #361
-// codex-review 第 4 波 P0 指摘: 旧 reject_symlink_escape（fs::symlink_metadata
-// による逐次「検査」）と fs::write/fs::OpenOptions::open（パス文字列を
-// 再解決する「利用」）が別 syscall だったため、両者の間で途中ディレクトリが
-// symlink へ差し替えられると（TOCTOU）追跡してしまう余地が残っていた。
-// crate::fd_walk::{read_via_fd_walk, write_via_fd_walk, probe} は
-// workspace の dir-fd を起点に openat(O_NOFOLLOW|O_DIRECTORY) で
-// 1 段ずつ辿り、検証済み fd に対して直接読み書きするため、検査と利用が
-// 単一の syscall に統合され TOCTOU window が構造的に存在しない
-// （crate::fd_walk モジュール冒頭 doc 参照）。
+// symlink TOCTOU 対策は crate::fd_walk が担う。workspace の dir-fd を起点に
+// openat(O_NOFOLLOW|O_DIRECTORY) で 1 段ずつ辿り、検証済み fd に対して直接
+// 読み書きするため、検査と利用が単一の syscall に統合され TOCTOU window が
+// 構造的に存在しない（crate::fd_walk モジュール冒頭 doc 参照）。
 
 /// 1 候補修正 = workspace 相対パスと置換後内容の組。
 ///
@@ -121,8 +98,7 @@ pub struct CandidateFix {
     pub files: Vec<(PathBuf, String)>,
 }
 
-/// `self-repair run --candidates <path>` の JSON 外部入力境界（イシュー #142
-/// 差し戻し分・実装計画 §3.1「追加引数」）。
+/// `self-repair run --candidates <path>` の JSON 外部入力境界。
 ///
 /// `--candidates` は事前生成済みの候補列（AI 生成・人手作成いずれも想定。
 /// 生成手段自体は本 CLI のスコープ外）を JSON で受け取る唯一の経路であり、
@@ -150,14 +126,11 @@ struct CandidateFixDto {
     files: Vec<CandidateFileDto>,
 }
 
-/// `--candidates` JSON 外部入力の明示上限（PR #361 codex-review 第 3 波 P1
-/// 指摘: `fs::read_to_string` の全量読み込みにファイルサイズ・候補数・
-/// ファイル数・content 長のいずれも上限がなかった。ガードレール判定閾値では
-/// なくコード内定数〈OWASP A03 対応の入力境界〉であり、値の変更自体は
-/// ユーザー承認を要さないが、既存の再実証入力
-/// （`docs/self-repair-revalidation/*/loop-report.json` 等。最大でも
-/// 数十 KiB・候補数は片手で数えられる程度）を壊さない範囲で余裕を持たせた
-/// 値とする。
+/// `--candidates` JSON 外部入力の明示上限（OWASP A03 の入力境界）。
+///
+/// ガードレール判定閾値ではなくコード内定数で、値の変更自体はユーザー承認を要さない。
+/// 既存の再実証入力（`docs/self-repair-revalidation/*/loop-report.json` 等。
+/// 最大でも数十 KiB）を壊さない範囲で余裕を持たせた値とする。
 ///
 /// `--candidates` JSON ファイル自体のサイズ上限。
 const MAX_CANDIDATES_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -325,7 +298,7 @@ pub fn load_candidates_from_json(path: &Path) -> Result<Vec<CandidateFix>, SelfR
 ///    baseline 復元を一切行わずに `Err` を返す。これを候補確認より後に
 ///    baseline 復元を行う実装にすると、候補枯渇時にも復元処理が実行され
 ///    「本来何もしないはずの hard-error 経路でファイルが書き換わる」
-///    副作用が生じる（v1 PR #172 の指摘）。
+///    副作用が生じる。
 /// 2. baseline 復元（前回試行の書き換えを白紙化）
 /// 3. 候補適用（今回の書き換え）
 pub fn apply_candidate(
@@ -354,27 +327,14 @@ pub fn apply_candidate(
 
     // 2. baseline 復元。
     //
-    // `apply_candidate` は `pub`（crate 外からも呼べる公開エントリポイント）
-    // であり、`CandidateFixGenerator::new` の構築時検証（呼び出し元限定の
-    // 経路）だけに依存すると、この関数を直接呼ぶ経路では
-    // `validate_relative_path` を経由せずファイルシステムへ書き込みうる
-    // （絶対パス・`..` セグメントが `workspace.join(path)` 経由で workspace
-    // 外へ脱出する。A03 対応）。書き込みの直前ではなく、他方の走査より
-    // 前に全パスを検証し尽くすことで、一部のファイルだけが書き換わった
-    // 状態で `Err` を返す事態を避ける。字句検査（`validate_relative_path`）
-    // に加え、`crate::fd_walk::probe` で fd 走査による symlink 検証も upfront
-    // に済ませる（[`crate::fd_walk::probe`] doc 参照。PR #361 codex-review
-    // 第 4 波 P0 指摘対応。実際の書き込み時にも [`crate::fd_walk::write_via_fd_walk`]
-    // が同じ検証を行うため、本ループは「部分適用の防止」のための早期失敗
-    // 判定であり、symlink 拒否そのものの安全性は書き込み時の検証が担保する）。
-    // この「部分適用の防止」保証は `probe` が「中間ディレクトリの `NotFound`
-    // を拒否し、末端ファイルの `NotFound` のみ許容する」契約を守ることに
-    // 依存する（PR #361 codex-review 追加指摘 P1 対応。`crate::fd_walk::probe`
-    // doc 参照）。`probe` があらゆる `NotFound` を一律許容すると、`write_via_fd_walk`
-    // が新規作成できない中間ディレクトリ不在の候補が事前検証を通過してしまい、
-    // 先行する書き込み可能な候補だけが適用された状態で後続の書き込みが失敗
-    // しうる（本コメント冒頭の「一部だけ書き換わった状態で `Err` を返さない」
-    // 契約に違反する）。
+    // `apply_candidate` は `pub` で `CandidateFixGenerator::new` の構築時検証を
+    // 経由せず直接呼ばれうるため、書き込み前に全パスを検証し尽くす（A03）。
+    // 一部のファイルだけ書き換わった状態で `Err` を返さないための早期失敗で、
+    // 字句検査（`validate_relative_path`）と fd 走査による symlink 検証
+    // （[`crate::fd_walk::probe`]）を行う。symlink 拒否そのものの安全性は書き込み時
+    // （[`crate::fd_walk::write_via_fd_walk`]）の検証が担保する。
+    // この保証は `probe` が中間ディレクトリの `NotFound` を拒否し、末端ファイルの
+    // `NotFound` だけを許容する契約に依存する。
 
     for relative_path in baseline.keys() {
         validate_relative_path(relative_path)
@@ -542,15 +502,9 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// PR #361 codex-review High 指摘（`CurDir bypasses config write block`）の
-    /// 検証テスト。指摘は `Path::file_name()` が末尾コンポーネントが `.`
-    /// （`CurDir`）の場合に `None` を返すため
-    /// `policy-exclusion.toml/.` のようなパスが `is_guardrail_config_path` を
-    /// すり抜けると主張していたが、`std::path::Components` は末尾以外の `.`
-    /// と同様に末尾の `.` も正規化して読み飛ばすため（`file_name()` の実装は
-    /// `components().next_back()` が最後の非 `CurDir` コンポーネントを返す）、
-    /// 実測では発生しない（本テストの各 assert が実測確認）。回帰防止として
-    /// 固定する。
+    /// `Path::file_name()` は末尾が `.`（`CurDir`）でも最後の非 `CurDir`
+    /// コンポーネントを返すため、`policy-exclusion.toml/.` のようなパスでも
+    /// `is_guardrail_config_path` をすり抜けないことを固定する。
     #[test]
     fn is_guardrail_config_path_normalizes_trailing_and_embedded_cur_dir() {
         assert!(is_guardrail_config_path(Path::new(
@@ -586,7 +540,7 @@ mod tests {
     fn apply_candidate_rejects_candidate_via_symlink_file_without_touching_target() {
         // `apply_candidate` レベルでも symlink 経由の候補パスを拒否し、
         // symlink の指す先（workspace 外）を書き換えないことを確認する
-        // （PR #361 codex-review P0 指摘の回帰防止）。
+        // （回帰防止）。
         let dir_guard = unique_temp_dir("apply-symlink-file");
         let dir = dir_guard.path().to_path_buf();
         let outside_dir_guard = unique_temp_dir("apply-symlink-file-outside");
@@ -674,7 +628,7 @@ mod tests {
     #[test]
     fn apply_candidate_exhaustion_does_not_touch_filesystem() {
         // 候補枯渇時（attempt が候補数を超える）は baseline 復元すら
-        // 発生しないことを確認する（v1 PR #172 指摘の回帰防止）。
+        // 発生しないことを確認する（回帰防止）。
         let dir_guard = unique_temp_dir("exhaustion");
         let dir = dir_guard.path().to_path_buf();
         write_file(&dir, "target.txt", "untouched");
@@ -702,12 +656,10 @@ mod tests {
 
     #[test]
     fn apply_candidate_rejects_missing_intermediate_directory_without_partial_write() {
-        // PR #361 codex-review 追加指摘 P1 回帰テスト。候補の先頭ファイルは
-        // 既存の書き込み可能パス、後続ファイルは中間ディレクトリが未実在の
-        // パス（`missing/target.rs`）とする。旧実装ではあらゆる `NotFound`
-        // を probe が許容していたため、この事前検証を通過したうえで先頭
-        // ファイルが書き換わってから後続の書き込みで失敗し、「一部だけ
-        // 書き換わった状態で `Err` を返さない」契約に違反していた。
+        // 候補の先頭ファイルは既存の書き込み可能パス、後続ファイルは中間
+        // ディレクトリが未実在のパス（`missing/target.rs`）とする。probe が
+        // あらゆる `NotFound` を許容すると事前検証を通過し、先頭だけが書き換わった
+        // 状態で `Err` を返してしまう（部分適用の防止契約）。
         let dir_guard = unique_temp_dir("missing-intermediate-dir");
         let dir = dir_guard.path().to_path_buf();
         write_file(&dir, "target.txt", "original");
@@ -777,7 +729,7 @@ mod tests {
         // `apply_candidate` は `pub`（crate 外から `CandidateFixGenerator::new`
         // の構築時検証を経由せず直接呼べる）であるため、この関数自身が
         // `validate_relative_path` を経由することを確認する（A03 対応。
-        // Cursor Bugbot review id 4885516474 指摘の回帰防止）。
+        // 直接呼び出しの回帰防止）。
         let dir_guard = unique_temp_dir("apply-unsafe-candidate-path");
         let dir = dir_guard.path().join("workspace");
         fs::create_dir(&dir).expect("create_dir should succeed in test setup");
@@ -792,8 +744,7 @@ mod tests {
         assert!(!dir.parent().unwrap().join("outside.txt").exists());
     }
 
-    /// PR #361 codex-review P1 指摘の回帰防止（要求 (2)）: 候補が
-    /// `policy-exclusion.toml` を書き換えようとした場合、`apply_candidate`
+    /// 候補が `policy-exclusion.toml` を書き換えようとした場合、`apply_candidate`
     /// がファイルシステムへ触れる前に無条件拒否することを確認する
     /// （`is_guardrail_config_path` doc・`diff_signals.rs` モジュール冒頭
     /// 「ポリシー除外設定の信頼境界」参照）。
@@ -934,7 +885,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// PR #361 codex-review 第 3 波 P1 指摘の回帰防止（ファイルサイズ上限）。
+    /// ファイルサイズ上限の確認。
     /// `MAX_CANDIDATES_JSON_BYTES` を超えるファイルは（JSON として妥当か
     /// どうかに関わらず）拒否されることを確認する。
     #[test]

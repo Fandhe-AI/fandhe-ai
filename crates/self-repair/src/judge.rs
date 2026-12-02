@@ -65,7 +65,7 @@ impl AdoptionJudge for GuardrailAdoptionJudge {
             reason: format!("guardrail::decide の実行に失敗しました: {error}"),
         })?;
 
-        // 理由破棄禁止（v1 PR #171 レビュー指摘の踏襲）: `Escalate`/`Reject`
+        // 理由破棄禁止: `Escalate`/`Reject`
         // では `decision.reasons()` を必ず `LoopReport` へ伝わる形へ変換する。
         let reason_text = || {
             decision

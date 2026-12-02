@@ -1,43 +1,24 @@
-//! `self-repair run` の実リポジトリ隔離機構（PR #361 codex-review P0 指摘対応・
-//! イシュー #142）。
+//! `self-repair run` の実リポジトリ隔離機構。
 //!
-//! # 背景（何が壊れていたか）
-//! `main.rs::run_run` は `--repo` の実リポジトリを
-//! [`crate::verify_direct_composite::RepairCompositeGateSpec`] の `workspace`・
-//! `sandbox_root` 双方へ**直接**渡していた。しかし [`crate::verify_direct_composite::
-//! RepairCompositeGate::verify`] は検証のたび `git add -A`（[`crate::diff_signals::
-//! measure_diff_signals`] 経由）を実行し、[`crate::candidate::apply_candidate`]
-//! は候補ファイルを sandbox の作業木へ直接上書きする。この 2 つはいずれも
-//! 「使い捨ての隔離 sandbox」を前提とした設計（`tests/revalidation_bug_fix.rs`・
-//! `tests/feature_addition_loop_completion_task_3_3c.rs` の統合テストが実際に
-//! 使い捨て sandbox を経由している）であり、`--repo` に人間の作業リポジトリを
-//! そのまま渡すと、非採用（`Rejected`/`Escalated`/試行上限到達）に終わった候補の
-//! 変更が未コミットの作業ツリーへ残置され、`git add -A` が無関係な変更まで
-//! staged にしてしまう。
+//! `crate::verify_direct_composite::RepairCompositeGate::verify` は検証のたび
+//! `git add -A`（[`crate::diff_signals::measure_diff_signals`] 経由）を実行し、
+//! [`crate::candidate::apply_candidate`] は候補ファイルを作業木へ直接上書きする。
+//! どちらも使い捨ての隔離 sandbox を前提とし、`--repo` の人間の作業リポジトリに
+//! 適用すると、非採用に終わった候補の変更が未コミットの作業ツリーへ残置され、
+//! `git add -A` が無関係な変更まで staged にしてしまう。
 //!
-//! # 本モジュールの役割
 //! [`RunSandbox::create`] は `--repo` を `baseline_commit` の状態で
-//! `git clone --local`（`tests/revalidation_bug_fix.rs::create_sandbox`・
-//! `tests/feature_addition_loop_completion_task_3_3c.rs::unique_sandbox_dir` と
-//! 同じ隔離パターンを `src/` 側へ昇格したもの）した独立 sandbox として構築する。
-//! ループ全体（候補適用・4 ゲート検証・`git add -A` を含む）はこの sandbox
-//! 内で完結し、`--repo` の作業ツリー・index には一切触れない。
-//!
-//! `git worktree add` ではなく `git clone --local` を選ぶ理由: `git worktree add`
-//! は実リポジトリの `.git/worktrees/<name>` にメタデータを書き込むため、
-//! 「非採用・エラー経路では元リポジトリに一切触れない」という要求を
-//! （sandbox 作成の時点で既に）満たせない。`git clone --local` は完全に独立した
-//! `.git` を作るため、より強い隔離を保証できる。
-//!
+//! `git clone --local` した独立 sandbox を構築する。ループ全体（候補適用・
+//! 4 ゲート検証・`git add -A`）はこの中で完結し、`--repo` の作業ツリー・index には
+//! 触れない。`git worktree add` は実リポジトリの `.git/worktrees/<name>` に書き込み
+//! 「非採用・エラー経路では元リポジトリに触れない」を満たせないため使わない。
 //! sandbox 先パスは事前削除せず排他作成し（既存パスなら `Err`・内容には触れない）、
-//! 作成済みの空ディレクトリへ clone する（イシュー #2388）。後始末は自分が作った
-//! ディレクトリだけを対象にする。
+//! 作成済みの空ディレクトリへ clone する。後始末は自分が作ったディレクトリだけ。
 //!
-//! [`reflect_adopted_diff`] は [`crate::outcome::LoopOutcome::Adopted`] の場合
-//! のみ呼ばれ、sandbox の作業木と `baseline_commit` の差分を `--repo` の作業
-//! ツリーへ `git apply --check` の競合検査を経て反映する（index へは触れない。
-//! `.claude/rules/security.md` A08「判定の迂回経路を作らない」と同種の
-//! fail-closed 方針: 反映先がダーティで競合する場合は一切適用しない）。
+//! [`reflect_adopted_diff`] は [`crate::outcome::LoopOutcome::Adopted`] の場合のみ
+//! 呼ばれ、sandbox の作業木と `baseline_commit` の差分を `git apply --check` の
+//! 競合検査を経て `--repo` の作業ツリーへ反映する（index には触れない。A08 と同種の
+//! fail-closed: 反映先がダーティで競合する場合は一切適用しない）。
 
 use std::env;
 use std::fs;
@@ -207,14 +188,13 @@ fn initialize(
 /// （`tests` モジュール `create_removes_sandbox_directory_when_initialization_fails_after_clone`
 /// 参照）。
 ///
-/// # 契約（イシュー #2388）
+/// # 契約
 /// - 事前削除はしない。`root` を排他作成し、既存パス（ディレクトリ・ファイル・
 ///   シンボリックリンク）なら再試行せず、既存の内容に触れずに `Err` を返す。
 ///   `git clone` は空の既存宛先を受け付けるため、事前削除は不要である。
 /// - `create_dir` 成功直後に cleanup guard（`RunSandbox`）を構築する。
 ///   以降 clone・checkout のどちらが失敗しても、`Drop` が自分の作った
-///   ディレクトリだけを削除する（PR #361 codex-review 第 3 波 P2 指摘の
-///   「clone 済み sandbox の残置」防止を、構築位置を前倒しして維持）。
+///   ディレクトリだけを削除する（clone 済み sandbox を残置しない）。
 ///   作成自体に失敗した経路では何も消さない。
 #[cfg(test)]
 fn create_at(root: PathBuf, repo: &Path, baseline_commit: &str) -> Result<RunSandbox, String> {
@@ -308,36 +288,18 @@ impl Drop for RunSandbox {
     }
 }
 
-/// [`crate::outcome::LoopOutcome::Adopted`] の場合のみ呼ばれる: sandbox の
-/// 作業木と `baseline_commit` の差分を `repo`（`--repo` の実リポジトリ）の
-/// 作業ツリーへ反映する。
+/// [`crate::outcome::LoopOutcome::Adopted`] の場合のみ呼ばれる: sandbox の作業木と
+/// `baseline_commit` の差分を `repo`（`--repo` の実リポジトリ）の作業ツリーへ反映する。
 ///
-/// # 決定的な差分生成
-/// `crate::verify_direct_composite::RepairCompositeGate::verify`（→
-/// [`crate::diff_signals::measure_diff_signals`]）は検証のたび sandbox 内で
-/// `git add -A` を実行するため、ループ終了時点の sandbox の index は「最後の
-/// 試行がどのゲートで止まったか」に応じて staged 状態・未 staged 状態のいずれ
-/// もありうる。`git diff <baseline_commit>`（index を経由しない作業木直接比較）
-/// だけでは新規ファイルの扱いが経路依存になりうるため、反映前に sandbox 内で
-/// 明示的に `git add -A` してから `git diff --cached` を取ることで、経路に
-/// 依らず完全かつ決定的な patch を得る（`--repo` の index には触れない。
-/// `git add -A` は sandbox 内で完結する）。
-///
-/// # 反映は競合検査つき（fail-closed）
-/// `git apply --check`（`--index` を付けない。`repo` の index には触れず作業木
-/// のみを対象にする）で反映可否を先に検査し、失敗時は `repo` の作業ツリーへ
-/// 一切触れずにエラーを返す（呼び出し元 `main.rs` が sandbox のパスを
-/// エラーメッセージに含めて調査可能にする）。検査を通過した場合のみ実際に
-/// 適用する。
-///
-/// # 空 diff は `Err` を返す（fail-closed。PR #361 codex-review 第 4 波 P1 指摘）
-/// `LoopOutcome::Adopted` は「baseline との非空差分が存在する」ことを前提とする
-/// 状態のはずだが、その前提はこの関数の外側（採用判定・検証ゲート）では型で
-/// 保証されていない。過去の実装は空 diff を「反映不要」として `Ok(())` を返して
-/// いたが、これは「反映すべき差分がない」ケースと「反映に成功した」ケースを
-/// 呼び出し元から区別不能にし、`--repo` を一切変更しないまま exit 0（修復成功）
-/// を報告しうる欠陥だった。本実装は空 diff を契約違反として明示的に `Err` を
-/// 返し、`main.rs::run_run` が内部エラー区分（exit 1）へ写像する。
+/// - 差分生成: 検証のたび sandbox 内で `git add -A` が走り、終了時点の index は
+///   staged／未 staged のどちらもありうる。反映前に `git add -A` してから
+///   `git diff --cached` を取り、経路に依らず決定的な patch を得る（`repo` の index には触れない）。
+/// - 競合検査（fail-closed）: `git apply --check`（`--index` なし）で先に検査し、失敗時は
+///   `repo` の作業ツリーへ一切触れずエラーを返す（`main.rs` が sandbox のパスをメッセージに含める）。
+///   通過した場合のみ適用する。
+/// - 空 diff は `Err`（fail-closed）: `Adopted` が非空差分を前提とすることは型で保証されていない。
+///   `Ok(())` にすると「差分なし」と「反映に成功」を区別できず、`--repo` を変更しないまま
+///   exit 0 を報告しうる。`main.rs::run_run` が内部エラー区分（exit 1）へ写像する。
 pub fn reflect_adopted_diff(
     repo: &Path,
     sandbox: &Path,
@@ -356,15 +318,9 @@ pub fn reflect_adopted_diff(
     )?;
     if patch.is_empty() {
         // 空 diff は契約違反として明示的に失敗させる（fail-closed）。
-        //
-        // `LoopOutcome::Adopted` は「採用された変更が存在する」ことを前提とする
-        // 状態のはずだが、その前提はこの関数の外側（採用判定・検証ゲート）では
-        // 型で保証されていない。ここで `Ok(())` を返すと、呼び出し元
-        // `main.rs::run_run` は「反映すべき差分がない」ことと「反映に成功した」
-        // ことを区別できず、`--repo` を一切変更しないまま exit 0（修復成功）を
-        // 報告してしまう（PR #361 codex-review 第 4 波 P1 指摘）。
-        // それを防ぐため、空 diff の Adopted は呼び出し元がエラーとして検知
-        // できるよう明示的に `Err` を返す。
+        // `Ok(())` を返すと、呼び出し元 `main.rs::run_run` が「反映すべき差分が
+        // ない」ことと「反映に成功した」ことを区別できず、`--repo` を変更しない
+        // まま exit 0（修復成功）を報告してしまう。
         return Err(
             "反映対象の差分が空です（Adopted 候補は baseline と非空の差分を持つ前提が破れて\
              います）。--repo は変更していません"
@@ -617,7 +573,7 @@ mod tests {
         assert_ne!(first.root(), second.root());
     }
 
-    /// P2 回帰防止（PR #361 codex-review 第 3 波指摘）: `git clone` 成功後に
+    /// `git clone` 成功後に
     /// `git checkout --detach` が失敗した場合でも、clone 済みの sandbox
     /// ディレクトリが残置されないことを確認する。
     ///
@@ -779,7 +735,7 @@ mod tests {
         let _ = fs::remove_dir_all(sandbox.root());
     }
 
-    /// P1 回帰防止（PR #361 codex-review 第 4 波指摘）: sandbox の作業木が
+    /// sandbox の作業木が
     /// `baseline_commit` と同一（空 diff）の場合、`reflect_adopted_diff` は
     /// `Ok(())` を返さず fail-closed に `Err` を返す。空 diff の `Adopted` を
     /// 「反映不要の成功」として扱うと、`--repo` を一切変更しないまま

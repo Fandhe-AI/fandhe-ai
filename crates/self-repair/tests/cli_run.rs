@@ -1,5 +1,4 @@
-//! `self-repair run` CLI 引数の usage 契約テスト（イシュー #142 差し戻し分・
-//! 実装計画 §3.3）。
+//! `self-repair run` CLI 引数の usage 契約テスト。
 //!
 //! `crates/self-repair/tests/cli_verify_log.rs` と同じパターンで実バイナリを
 //! 起動する（`env!("CARGO_BIN_EXE_self-repair")`）。本ファイルは usage エラー
@@ -129,7 +128,7 @@ fn run_with_unknown_argument_exits_with_usage_error() {
     assert!(stderr.contains("--bogus"), "stderr: {stderr}");
 }
 
-/// PR #356 codex-review P1 指摘対応と同じ観点: 非 UTF-8 引数（`--kind` の値）
+/// 非 UTF-8 引数（`--kind` の値）
 /// が渡っても panic（exit 101）せず、usage エラー（exit 2）へ変換される
 /// （`cli.rs` モジュール冒頭ドキュメント参照）。
 #[cfg(unix)]
@@ -158,8 +157,7 @@ fn run_with_non_utf8_kind_value_does_not_panic() {
     assert_eq!(output.status.code(), Some(2));
 }
 
-/// PR #361 codex-review P0 指摘対応の回帰防止（main.rs:272 相当。
-/// `docs/guardrail-self-repair-cli.md` 3.7 節「候補実行の信頼境界」）:
+/// `docs/guardrail-self-repair-cli.md` 3.7 節「候補実行の信頼境界」:
 /// `--allow-candidate-exec` を指定しない場合、他の必須引数（`--repo` を
 /// 含む）を満たしていても usage エラー（exit 2）で拒否されることを実
 /// バイナリ起動で確認する。`--repo` に実在しないパスを渡しているため、

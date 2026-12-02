@@ -1,77 +1,27 @@
 //! パスコンポーネントを `openat`（`O_NOFOLLOW`）で 1 段ずつ辿り、検証済み
-//! fd に対して直接読み書きするユーティリティ（PR #361 codex-review 第 4 波
-//! P0 指摘: [`crate::candidate`] の途中ディレクトリ symlink 差し替え TOCTOU
-//! の構造的排除）。
+//! fd に対して直接読み書きするユーティリティ（[`crate::candidate`] の途中
+//! ディレクトリ symlink 差し替え TOCTOU の構造的排除）。
 //!
-//! # 旧実装（`reject_symlink_escape` + `fs::write`/`fs::read_to_string`）の限界
-//! 旧実装は「検査」（`fs::symlink_metadata` によるコンポーネント逐次検査）と
-//! 「利用」（パス文字列を再解決する `fs::write`/`fs::OpenOptions::open`）が
-//! 別々の syscall 列に分かれていた。両者の間（TOCTOU window）に途中
-//! ディレクトリが symlink へ差し替えられると、「利用」側がその symlink を
-//! 追跡してしまう余地が残った（末尾コンポーネントは `O_NOFOLLOW` 付き open で
-//! 塞いでいたが、途中ディレクトリは字句検査後の `stat` に依存していた）。
-//!
-//! # 本モジュールの設計
-//! `workspace` を dir-fd として開き、そこを起点に相対パスの各コンポーネントを
+//! # 設計
+//! `workspace` を dir-fd として開き、各コンポーネントを
 //! `openat(dirfd, name, O_NOFOLLOW | O_DIRECTORY, ...)` で 1 段ずつ辿る。
-//! 各コンポーネントの「symlink でないことの検証」と「そのディレクトリを開いて
-//! 次段の起点にすること」が単一の syscall に統合されるため、検査後に別の
-//! syscall で再解決する隙（TOCTOU window）が構造的に存在しない。パス文字列
-//! ベースの API（`fs::write`・`fs::read_to_string`・`Path::join` を経由した
-//! 全体パス解決）は一切使わない。
+//! 「symlink でないことの検証」と「次段の起点として開くこと」が単一の syscall に
+//! 統合されるため、検査後に再解決する隙（TOCTOU window）が存在しない。
+//! パス文字列ベースの API（`fs::write`・`fs::read_to_string` 等）は使わない。
 //!
 //! # プラットフォーム
-//! Linux（`x86_64`/`aarch64` に限定）・macOS のみ対応する。
-//! `openat`/`O_NOFOLLOW`/`O_DIRECTORY` 等のフラグ値は各 OS の `fcntl.h` を
-//! 出典として本ファイル内にローカル複製する（`libc` 依存は禁止。
-//! deps-policy.md 許容依存 8 区分外）。self-repair CLI の実行環境は
-//! self-hosted の Linux（x86_64/aarch64）/macOS runner のみであり、
-//! それ以外のプラットフォーム・アーキテクチャでは値の出典を保証できないため、
-//! 限定的なフォールバック（旧: 一時ファイル + rename 方式）は用意せず
-//! `io::Error` で fail-closed に候補適用そのものを拒否する（ユーザー指示。
-//! 安全側に倒す。下記 `unsupported_platform_error` 参照）。
-//!
-//! Linux 側は `target_os = "linux"` だけでなく `target_arch` も
-//! `x86_64`/`aarch64` に限定する（PR #361 codex-review P0 指摘: `target_os =
-//! "linux"` のみの判定は mips/parisc/sparc/alpha 等、`O_NOFOLLOW`/
-//! `O_DIRECTORY`/`O_CLOEXEC` の値が `asm-generic/fcntl.h` と異なりうる
-//! アーキテクチャも含んでしまい、それらの実行環境では誤った定数値で
-//! `openat` を呼び出し symlink 追跡が意図せず有効化されうる〈fail-open〉。
-//! self-repair CLI の実行対象は self-hosted runner の x86_64/aarch64 のみ。
-//! `x86_64-linux-gnu` の `/usr/include/asm-generic/fcntl.h` を実機で確認し、
-//! `O_DIRECTORY`（0200000）・`O_NOFOLLOW`（0400000）・`O_CLOEXEC`
-//! （02000000）が下記 `raw` モジュールの定数と一致すること、および
-//! `/usr/include/x86_64-linux-gnu/asm/fcntl.h` がアーキ固有の再定義なしに
-//! `asm-generic/fcntl.h` を `#include` するだけであることを確認済み。
-//!
-//! **`aarch64` は asm-generic を継承しない**（PR #361 codex-review P0 指摘:
-//! 2026-08-08 修正前は上記 x86_64（asm-generic）値を aarch64 にも共用しており、
-//! 誤りだった）。Linux カーネルの `arch/arm64/include/uapi/asm/fcntl.h` は
-//! 32-bit ARM 由来の値で `O_DIRECTORY`/`O_NOFOLLOW`/`O_DIRECT`/`O_LARGEFILE`
-//! の 4 つを明示的に再定義してから `asm-generic/fcntl.h` を `#include` する
-//! （出典: 上記ヘッダ。`O_DIRECTORY = 040000`・`O_NOFOLLOW = 0100000`・
-//! `O_DIRECT = 0200000`・`O_LARGEFILE = 0400000`）。修正前の値
-//! （asm-generic の `O_DIRECTORY = 0200000`・`O_NOFOLLOW = 0400000`）は
-//! aarch64 の実際の `O_DIRECTORY`/`O_NOFOLLOW` の値ではなく、むしろ aarch64
-//! 側の `O_DIRECT`/`O_LARGEFILE` の値と一致してしまっていた。すなわち
-//! aarch64 上では `openat` に `O_DIRECT | O_LARGEFILE` が渡り、カーネルは
-//! これを無視できるフラグ（少なくとも `O_NOFOLLOW`/`O_DIRECTORY` としては
-//! 無効）として黙って受理するため、symlink 追跡防御が静かに無効化されていた
-//! （fail-open）。`O_RDONLY`/`O_WRONLY`/`O_CREAT`/`O_TRUNC`/`O_CLOEXEC` は
-//! `arch/arm64` 側の再定義対象に含まれておらず asm-generic の値のまま
-//! （同ヘッダで再定義されているのは上記 4 つのみ）。この非対称性を反映し、
-//! 下記 `raw` モジュールはアーキ間で共通の 5 定数（`O_RDONLY`/`O_WRONLY`/
-//! `O_CREAT`/`O_TRUNC`/`O_CLOEXEC`）を `target_arch` cfg の外側に 1 箇所だけ
-//! 定義し、実際にアーキ間で値が異なる `O_DIRECTORY`/`O_NOFOLLOW` の 2 定数
-//! のみを `target_arch` ごとに個別定義する（同じ定数を x86_64/aarch64 双方に
-//! 重複定義すると、x86_64 CI では aarch64 側の定義ミスがコンパイルされず
-//! 検出できない。advisor 指摘）。
-//!
-//! それ以外のアーキテクチャは値を個別確認していないため対象に含めず、
-//! 下記 `unsupported` サブモジュール側の fail-closed 経路へ送る。
-//! 対応判定・実装・フォールバックの整合を単一箇所で保つため、Linux/macOS
-//! 専用実装は本ファイル内の `supported` サブモジュール 1 つにまとめる
-//! （下記 `cfg` 境界を参照）。
+//! Linux（`x86_64`/`aarch64` に限定）・macOS のみ対応する。フラグ値は各 OS の
+//! `fcntl.h` を出典として本ファイル内に複製する（`libc` は deps-policy.md の
+//! 許容依存外）。値の出典を保証できない環境（mips 等）では、誤った定数で
+//! symlink 追跡が静かに有効化される（fail-open）のを避けるため、`io::Error` で
+//! 候補適用そのものを拒否する（`unsupported_platform_error` 参照）。
+//! - `x86_64`: `asm-generic/fcntl.h` の値（`O_DIRECTORY` 0200000・`O_NOFOLLOW` 0400000）。
+//! - `aarch64`: asm-generic を継承せず `arch/arm64/include/uapi/asm/fcntl.h` が
+//!   `O_DIRECTORY = 040000`・`O_NOFOLLOW = 0100000` を再定義する。x86_64 の値を
+//!   流用すると `O_DIRECT | O_LARGEFILE` が渡り防御が無効化される。
+//! - `raw` モジュールは共通の 5 定数を cfg の外側に 1 箇所だけ置き、値が異なる
+//!   2 定数のみ `target_arch` ごとに定義する（重複定義すると x86_64 CI で
+//!   aarch64 側の定義ミスを検出できない）。
 
 /// Linux（`x86_64`/`aarch64` に限定。モジュール冒頭 doc 参照）・macOS
 /// 専用実装。`openat`/`O_NOFOLLOW` 等の値の出典が保証できるプラットフォーム・
@@ -349,38 +299,23 @@ mod supported {
 
     /// `apply_candidate` の upfront 一括検証専用の「歩くだけ」プローブ。
     ///
-    /// [`crate::candidate::apply_candidate`] は「候補が複数ファイルにまたがる
-    /// 場合、一部だけ書き換わった状態で `Err` を返さない」契約を持つ（doc
-    /// 参照）。これを実現するには実際の書き込みより前に全パスを検証し尽くす
-    /// 必要がある。本関数は [`walk_to_final`] と同じ fd 走査を行うが、開いた
-    /// fd は即座に破棄し内容の読み書きは行わない（検証のみ）。
+    /// [`crate::candidate::apply_candidate`] は「候補が複数ファイルにまたがる場合、
+    /// 一部だけ書き換わった状態で `Err` を返さない」契約を持ち、書き込み前に全パスを
+    /// 検証し尽くす必要がある。本関数は [`walk_to_final`] と同じ fd 走査を行い、
+    /// 開いた fd は即座に破棄する（読み書きしない）。
     ///
     /// # 中間ディレクトリの `NotFound` は拒否・末端ファイルの `NotFound` のみ許容
-    /// （PR #361 codex-review 追加指摘 P1 対応）
-    /// [`write_via_fd_walk`] は `O_CREAT` を末端コンポーネントの `openat`
-    /// 呼び出しにのみ渡す（`openat_final`）ため、末端ファイルが未実在
-    /// （`NotFound`）でも新規作成として書き込みが成立する。しかし中間
-    /// ディレクトリ側の走査（`openat_dir`。本関数では下記ループ）は
-    /// `O_CREAT` を持たず `mkdirat` 相当の新規作成を一切行わないため、中間
-    /// ディレクトリが未実在であれば `write_via_fd_walk` は必ず失敗する。
-    /// 本関数が両者を区別せずどちらも許容してしまうと、`apply_candidate` が
-    /// 「先頭 = 既存の書き込み可能パス、後続 = 中間ディレクトリ不在パス」の
-    /// ような候補列を渡した場合に、事前検証を全通過させたまま先頭ファイルを
-    /// 書き換えた後で後続の書き込みが失敗し、「一部だけ書き換わった状態で
-    /// `Err` を返さない」契約に違反する（symlink 検証と異なりファイル
-    /// システムの実際の書き込み能力に起因する非対称性のため、この区別は
-    /// 中間・末端で別々に判定する必要がある）。
+    /// [`write_via_fd_walk`] は `O_CREAT` を末端の `openat`（`openat_final`）にのみ
+    /// 渡すので、末端が未実在でも新規作成で成立する。中間ディレクトリの走査
+    /// （`openat_dir`）は新規作成せず、未実在なら書き込みが必ず失敗する。両者を
+    /// 区別せず許容すると、先頭ファイルだけ書き換わって後続が失敗する部分適用が
+    /// 起きる。実在する symlink（`ELOOP`）や非ディレクトリ（`ENOTDIR`）等の異常は
+    /// 中間・末端いずれでも拒否する。
     ///
-    /// 旧 `reject_symlink_escape` と同じ許容規則も踏襲する: 実在する
-    /// symlink（`ELOOP`）や非ディレクトリ（`ENOTDIR`）等の異常は中間・末端
-    /// いずれでも拒否する。
-    ///
-    /// 本関数の判定と実際の書き込み（[`write_via_fd_walk`]）呼び出しとの間には
-    /// 検査後の再解決を挟む余地（TOCTOU window）が理論上存在するが、
-    /// [`write_via_fd_walk`] 自身が呼び出し時に改めて `O_NOFOLLOW` 付きで
-    /// fd 走査するため、この window を悪用しても最終的な書き込みは拒否される
-    /// （本関数は「早期失敗によるファイル書き換えの部分適用防止」が目的であり、
-    /// symlink 拒否そのものの安全性は保証しない・保証する必要もない）。
+    /// 本関数の判定と [`write_via_fd_walk`] の間に再解決の余地はあるが、書き込み側が
+    /// 改めて `O_NOFOLLOW` 付きで走査するため最終的な書き込みは拒否される
+    /// （本関数の目的は部分適用の防止で、symlink 拒否そのものの安全性は書き込み時の
+    /// 検証が担保する）。
     pub(crate) fn probe(workspace: &Path, relative_path: &Path) -> io::Result<()> {
         let parts = split_components(relative_path)?;
         let (file_part, dir_parts) = parts.split_last().ok_or_else(|| {
@@ -520,9 +455,8 @@ mod tests {
         // `openat_final` の `O_CREAT` 呼び出しは可変長引数側に `mode = 0o600`
         // を渡す（[`openat`] doc 参照）。ここで実際に owner rw のみが立ち
         // group/other は 0 であることを確認することで、固定 4 引数宣言に
-        // よる ABI 不整合（advisor 指摘: `aarch64-apple-darwin` では可変長
-        // 引数がスタック経由になり、固定引数宣言だと `mode` が読めず不定値に
-        // なりうる）が紛れ込んでいないことをこのテストで検出できるようにする。
+        // よる ABI 不整合（`aarch64-apple-darwin` では可変長引数がスタック経由に
+        // なり、固定引数宣言だと `mode` が読めず不定値になりうる）を検出する。
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -595,8 +529,7 @@ mod tests {
 
     #[test]
     fn probe_rejects_missing_intermediate_directory() {
-        // PR #361 codex-review 追加指摘 P1: 中間ディレクトリの `NotFound` は
-        // `write_via_fd_walk` が新規作成できないため、末端ファイルの
+        // 中間ディレクトリの `NotFound` は `write_via_fd_walk` が新規作成できないため、末端ファイルの
         // `NotFound`（許容）と区別して拒否しなければならない。
         let dir_guard = unique_temp_dir("probe-missing-intermediate-dir");
         let dir = dir_guard.path().to_path_buf();

@@ -1,24 +1,19 @@
-//! コマンド実行抽象（TASK-3.1b・イシュー #133、TASK-3.1c・イシュー #134・REQ-3）。
+//! コマンド実行抽象（REQ-3）。
 //!
 //! [`crate::verify_gates::CargoVerificationGate`] が `cargo build`/`cargo
-//! test`/`cargo clippy` を起動する際の実行系であり、種別ごとの検出段階
+//! test`/`cargo clippy` を起動する実行系であり、種別ごとの検出段階
 //! （[`crate::bug_fix::BugFixDetector`]・[`crate::feature_addition::FeatureAdditionDetector`]）
 //! が `cargo test --release` を起動する際にも同一 seam を再利用する。
-//! 移植元は v1 `Fandhe-AI/rust-ai-library-v1` `crates/guardrail/src/exec.rs`
-//! （`docs/spec/v1-assets-inventory.md` L17「改修して再利用」判定）。
 //!
-//! v1 では `guardrail::exec` だったが、本クレート（`self-repair`）内に
-//! 実装を置く。理由: `guardrail` クレート側は本イシューと並行する他イシュー
-//! （`guardrail check` 実シグナル計測経路・TASK-6.1c・#199 等）の編集対象と
-//! なりうるため、`.claude/rules/delegation-impl.md`「複数 Agent に同一
-//! ファイルを並行編集させない」に従い編集対象を本クレートに閉じる。
-//! guardrail 側との実装共通化は out-of-scope（イシュー #134 の PR 参照）。
+//! `guardrail` クレートは並行する他作業の編集対象になりうるため、
+//! `.claude/rules/delegation-impl.md`「複数 Agent に同一ファイルを並行編集
+//! させない」に従い実装は本クレートに置く（`guardrail` 側との共通化はスコープ外）。
 //!
 //! # A03（インジェクション）対応
 //! [`CommandRunner::run`] はプログラム名と引数を配列で受け取り
 //! `std::process::Command` へそのまま渡す。シェル（`sh -c` 等）を経由しない
 //! ため、引数中の `;`・`|`・`$()` 等がシェルメタ文字として再解釈されることは
-//! ない（`.claude/rules/security.md` A03・`stages.rs` の #134 向け契約）。
+//! ない（`.claude/rules/security.md` A03）。
 
 use std::path::Path;
 use std::process::Command;
@@ -58,7 +53,7 @@ impl CommandOutput {
     }
 
     /// `log_tail()` が `MAX_CAPTURED_LOG_BYTES` 超過により先頭側を切り詰め
-    /// 済みか（イシュー #137 Codex レビュー指摘）。
+    /// 済みか。
     ///
     /// `crate::diff_signals::run_git` はこの値を見て、`git diff --numstat`／
     /// `git diff -U0` 等の構造化出力を切り詰め済みログとして解析しないよう
@@ -166,16 +161,15 @@ impl std::error::Error for ExecError {}
 
 /// `std::process::Command` による実プロセス実行（[`CommandRunner`] 本番実装）。
 ///
-/// `Clone` を実装する（イシュー #137）。`crate::verify_direct_composite::
+/// `Clone` を実装する。`crate::verify_direct_composite::
 /// RepairCompositeGate<R>` は試行ごとに `R: CommandRunner + Clone` を要求する
 /// `crate::verify_gates::CargoVerificationGate<R>` を**新規構築**する（diff 由来
 /// シグナルを試行ごとに実測し直すため。`verify_direct_composite` モジュール冒頭
 /// ドキュメント参照）。`isolation` フィールドを持つが複製に副作用はない
 /// （`ExecIsolation` は設定値のみを保持する）。
 ///
-/// # `new()` と `isolated()` の使い分け（イシュー #414）
-/// [`SystemCommandRunner::new`] は従来どおりの挙動（`run` 内の個別 deny-list・
-/// 網羅遮断なし）を維持し、既存の呼び出し元・テストとの互換を保つ。
+/// # `new()` と `isolated()` の使い分け
+/// [`SystemCommandRunner::new`] は `run` 内の個別 deny-list のみで網羅遮断を行わない。
 /// [`SystemCommandRunner::isolated`] は環境変数 allowlist・`HOME`/`TMPDIR`
 /// 付け替え・（設定されていれば）`unshare` によるネットワーク隔離を適用する
 /// 候補実行専用の構成であり、`main.rs::run_run` が `--candidates` を実行する
@@ -246,27 +240,14 @@ impl CommandRunner for SystemCommandRunner {
             ));
         }
 
-        // 祖先プロセス（lefthook フック・CI・テストハーネス）が
-        // `CARGO_TARGET_DIR` 等のビルド出力先を変える環境変数を設定して
-        // いる場合、子プロセスの `cargo build`/`test`/`clippy` の実行先が
-        // 呼び出し元の意図（`cwd` 配下）とすり替わりうる。検証ゲートが
-        // 検証対象と異なる workspace を build/test する事態を防ぐため、
-        // 明示的に除去してから起動する（v1 `exec.rs` と同一の理由）。
-        // `CARGO_ENCODED_RUSTFLAGS` は `RUSTFLAGS` と同じ rustc フラグを
-        // 伝える等価チャンネルであり、Cargo は両者を等価に扱う
-        // （どちらか一方が設定されていればそちらが優先される）。
-        // `RUSTFLAGS` のみ除去して `CARGO_ENCODED_RUSTFLAGS` を継承したまま
-        // にすると、祖先プロセスがこちらを設定していた場合に検証ビルドの
-        // 挙動が変わりうるため、同様に除去する。
-        // `CARGO_MAKEFLAGS` は cargo が子プロセスへ jobserver（GNU make
-        // 互換のトークンパイプ）を伝搬させる環境変数であり、継承すると
-        // 検証用ビルドが祖先の jobserver からトークンを取得しに行き、
-        // 祖先側の並列度制約や、祖先プロセス終了後のパイプ切断で
-        // ハング／異常終了しうる。`RUSTC_WRAPPER` は sccache 等の
-        // コンパイララッパーを指定する環境変数であり、継承すると
-        // 検証ビルドが祖先と同じラッパー・キャッシュを経由してしまい、
-        // 検証対象と異なるキャッシュ状態の影響を受けうる。いずれも
-        // 検証ゲートの再現性を損なうため、他の変数と同様に除去する。
+        // 祖先プロセス（lefthook フック・CI・テストハーネス）が設定した環境変数で
+        // 検証ビルドがすり替わるのを防ぐため、明示的に除去してから起動する。
+        // - `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR`: ビルド出力先が `cwd` 配下から
+        //   すり替わり、検証対象と異なる workspace を build/test しうる。
+        // - `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`: 等価チャンネルなので両方除去する。
+        // - `CARGO_MAKEFLAGS`: 祖先の jobserver からトークンを取りに行き、並列度制約や
+        //   祖先終了後のパイプ切断でハング／異常終了しうる。
+        // - `RUSTC_WRAPPER`: 祖先と同じラッパー・キャッシュ（sccache 等）を経由してしまう。
         command.env_remove("CARGO_TARGET_DIR");
         command.env_remove("CARGO_BUILD_TARGET_DIR");
         command.env_remove("RUSTFLAGS");
@@ -275,19 +256,11 @@ impl CommandRunner for SystemCommandRunner {
         command.env_remove("RUSTC_WRAPPER");
 
         // 祖先プロセス（lefthook の pre-push フック等）から `GIT_DIR`／
-        // `GIT_WORK_TREE`／`GIT_INDEX_FILE` 等の `GIT_*` 環境変数を継承した
-        // 状態で子プロセスを起動すると、本 runner 経由で呼ばれる git 操作
-        // （`crate::diff_signals`・`crate::verify_bench_direct` が `git diff`／
-        // `git worktree add` 等を `SystemCommandRunner::run("git", ..)` 経由で
-        // 起動する。イシュー #137）が `cwd` 指定を無視して呼び出し元プロセスの
-        // リポジトリ（本 worktree の `.git`）を対象にしてしまう
-        // （`tests/revalidation_bug_fix.rs`・
-        // `tests/feature_addition_loop_completion_task_3_3c.rs` の
-        // `sandboxed_git_command` 系ヘルパーが既に踏んだ事故パターンと同一。
-        // 2026-08-07 実測: 対応前に sandbox の `git commit` が実リポジトリの
-        // 現在ブランチ HEAD へ実際にコミットしてしまう事故が発生している）。
-        // `CARGO_TARGET_DIR` 等と同じ理由で本番経路（`SystemCommandRunner`）
-        // 自体に除去を持たせ、呼び出し元ごとに個別対処させない。
+        // `GIT_WORK_TREE`／`GIT_INDEX_FILE` 等の `GIT_*` を継承すると、
+        // `crate::diff_signals`・`crate::verify_bench_direct` の git 操作が
+        // `cwd` 指定を無視して呼び出し元のリポジトリを対象にしてしまう
+        // （sandbox の `git commit` が実リポジトリの HEAD へコミットした実測がある）。
+        // `CARGO_TARGET_DIR` 等と同じ理由で、本番経路自体に除去を持たせる。
         for (key, _) in std::env::vars_os() {
             if let Some(key_str) = key.to_str()
                 && key_str.starts_with("GIT_")
@@ -353,12 +326,11 @@ mod tests {
     #[test]
     fn log_tail_stays_within_bound_when_invalid_utf8_expands_via_replacement_chars() {
         // 不正な UTF-8 バイト列（`0xFF` は単独では継続バイトと誤認されない
-        // ため、旧実装のバイト境界判定だけでは切り詰め対象に残ってしまう）
-        // を上限超過分含める。`String::from_utf8_lossy` は不正バイト 1 個を
-        // U+FFFD（3 バイト）へ展開するため、バイト列側で先に切り詰めてから
-        // 変換すると変換後の文字列が上限の最大約 3 倍まで膨張しうる
-        // （Cursor Bugbot review #4885590407 が指摘した回帰）。文字列化後に
-        // 切り詰める本実装ではこの膨張が起きないことを確認する。
+        // ため、バイト境界判定だけでは切り詰め対象に残ってしまう）を上限超過分
+        // 含める。`String::from_utf8_lossy` は不正バイト 1 個を U+FFFD（3 バイト）
+        // へ展開するため、バイト列側で先に切り詰めてから変換すると上限の最大約
+        // 3 倍まで膨張しうる。文字列化後に切り詰めるのでこの膨張が起きないことを
+        // 確認する。
         let mut bytes = vec![0xFFu8; MAX_CAPTURED_LOG_BYTES + 1024];
         bytes.extend_from_slice(b"tail-marker");
         let output = CommandOutput::from_captured(true, bytes);
