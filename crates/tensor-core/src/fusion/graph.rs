@@ -30,27 +30,23 @@ pub(crate) enum FusionOp {
     // elementwise binary（backend_ops.rs の `add`/`mul` に対応）
     Add(FusionNodeId, FusionNodeId),
     Mul(FusionNodeId, FusionNodeId),
-    /// 減算（`lhs - rhs`）。softmax の `x - max(x)` を表現するために
-    /// #588 で追加。`Add`／`Mul` と同じオペランド・出力 shape 恒等契約
+    /// 減算（`lhs - rhs`）。softmax の `x - max(x)` を表現する。`Add`／`Mul` と同じオペランド・出力 shape 恒等契約
     /// （`push` の検証枝を共有する）。
     Sub(FusionNodeId, FusionNodeId),
-    /// 除算（`lhs / rhs`）。softmax の `exp(..) / sum(..)` を表現するために
-    /// #588 で追加。`Add`／`Mul` と同じ検証契約に相乗りする。
+    /// 除算（`lhs / rhs`）。softmax の `exp(..) / sum(..)` を表現する。`Add`／`Mul` と同じ検証契約に相乗りする。
     Div(FusionNodeId, FusionNodeId),
     // elementwise unary（`relu`/`exp`/`tanh`/`rsqrt` に対応）
     Relu(FusionNodeId),
     Exp(FusionNodeId),
     Tanh(FusionNodeId),
-    /// `1/sqrt(x)`。RMSNorm 融合（#586）の構成要素として追加。elementwise
-    /// unary と同じ恒等 shape 契約（`push` の出力 shape 検証・
-    /// `is_elementwise()`）を持つ。
+    /// `1/sqrt(x)`。RMSNorm 融合の構成要素。elementwise unary と同じ恒等 shape 契約
+    /// （`push` の出力 shape 検証・`is_elementwise()`）を持つ。
     Rsqrt(FusionNodeId),
     // 常に融合境界ノード（融合しない。到達時に実体化する。設計書 §3 参照）
     Gemm(FusionNodeId, FusionNodeId),
-    /// reduction（縮約）。`dim: None` は全軸縮約、`dim: Some(axis)` は
-    /// 指定軸のみの縮約（`backend-cpu::reduction` の契約と同型）。
-    /// #586 以降、セグメント軸が一致する限り融合セグメントへ組み込める
-    /// （`detect.rs` 参照。組み込まれない場合は従来どおり境界ノード）。
+    /// reduction（縮約）。`dim: None` は全軸縮約、`dim: Some(axis)` は指定軸のみの縮約
+    /// （`backend-cpu::reduction` の契約と同型）。セグメント軸が一致する限り融合セグメントへ組み込める
+    /// （`detect.rs` 参照。組み込まれない場合は境界ノード）。
     Sum {
         input: FusionNodeId,
         dim: Option<usize>,
@@ -60,13 +56,10 @@ pub(crate) enum FusionOp {
         input: FusionNodeId,
         dim: Option<usize>,
     },
-    /// 縮約済みテンソル `input` をセグメント軸に沿って元の行 shape へ
-    /// 論理拡張する（#588。値の複製をレジスタ内で行う契約であり、
-    /// strided view ではない）。`dim: None` は `input` が rank 0（`[]`）
-    /// で任意 shape への全 broadcast、`dim: Some(axis)` は `input` の
-    /// shape に軸 `axis` を再挿入した shape が出力になる契約
-    /// （`FusionOp::Sum`／`Max` の逆演算に相当。`push` の構築時検証は
-    /// `crate::ops_shape::reduce_out_shape` を再利用し二重定義しない）。
+    /// 縮約済みテンソル `input` をセグメント軸に沿って元の行 shape へ論理拡張する
+    /// （値の複製をレジスタ内で行う契約で、strided view ではない）。`dim: None` は `input` が rank 0（`[]`）で
+    /// 任意 shape への全 broadcast、`dim: Some(axis)` は `input` の shape に軸 `axis` を再挿入した shape が出力になる
+    /// （`Sum`／`Max` の逆演算。`push` の構築時検証は `crate::ops_shape::reduce_out_shape` を再利用する）。
     Broadcast {
         input: FusionNodeId,
         dim: Option<usize>,
@@ -96,14 +89,10 @@ impl FusionOp {
         }
     }
 
-    /// elementwise 8 演算（融合対象・恒等 shape 契約を持つ）かどうか
-    /// （設計書 §2.1「融合の直接対象」・#586 で `Rsqrt` を追加・#588 で
-    /// `Sub`／`Div` を追加）。`detect.rs` の連鎖検出が「常に境界」の
-    /// `Gemm`・reduction（[`is_reduction`](Self::is_reduction)）・
-    /// broadcast（[`is_broadcast`](Self::is_broadcast)）・外部入力
-    /// （`Input`）と区別するために使う。**`Broadcast` は恒等 shape 契約を
-    /// 持たない**（出力 shape が入力より rank が高い）ため、ここには
-    /// 含めない（#588 実装計画 §3.1）。
+    /// elementwise 8 演算（融合対象・恒等 shape 契約を持つ）かどうか（設計書 §2.1「融合の直接対象」）。
+    /// `detect.rs` の連鎖検出が `Gemm`・reduction（[`is_reduction`](Self::is_reduction)）・
+    /// broadcast（[`is_broadcast`](Self::is_broadcast)）・外部入力（`Input`）と区別するために使う。
+    /// **`Broadcast` は恒等 shape 契約を持たない**（出力 shape が入力より rank が高い）ため含めない。
     pub(crate) fn is_elementwise(&self) -> bool {
         matches!(
             self,
@@ -118,26 +107,20 @@ impl FusionOp {
         )
     }
 
-    /// reduction（`Sum`／`Max`）かどうか（#586）。`detect.rs` がセグメント
-    /// 軸一致判定の対象ノードを識別するために使う。
+    /// reduction（`Sum`／`Max`）かどうか。`detect.rs` がセグメント軸一致判定の対象ノードを識別するために使う。
     pub(crate) fn is_reduction(&self) -> bool {
         matches!(self, FusionOp::Sum { .. } | FusionOp::Max { .. })
     }
 
-    /// `Broadcast`（縮約済みテンソルの行方向拡張）かどうか（#588）。
-    /// `detect.rs` が reduction と同じセグメント軸一致判定の対象として
-    /// 扱うために使う（`is_reduction` と対）。
+    /// `Broadcast`（縮約済みテンソルの行方向拡張）かどうか。`detect.rs` が reduction と同じセグメント軸一致判定の
+    /// 対象として扱うために使う（`is_reduction` と対）。
     pub(crate) fn is_broadcast(&self) -> bool {
         matches!(self, FusionOp::Broadcast { .. })
     }
 
-    /// 融合セグメントへ組み込みうる演算（elementwise ∪ reduction ∪
-    /// broadcast）かどうか（#586・#588 で拡張。`Gemm`／`Input` のみが
-    /// 常に組み込み対象外）。現状 `detect.rs` は reduction／broadcast の
-    /// 組み込み可否をセグメント軸一致で個別に判定するため本メソッドを
-    /// 直接は使わないが、`is_elementwise`／`is_reduction`／`is_broadcast`
-    /// の対概念として設計書の境界再定義を型で表現する（将来の呼び出し元
-    /// 向けの安定 API）。
+    /// 融合セグメントへ組み込みうる演算（elementwise ∪ reduction ∪ broadcast）かどうか（`Gemm`／`Input` のみが
+    /// 常に対象外）。現状 `detect.rs` は reduction／broadcast の組み込み可否をセグメント軸一致で個別に判定するため
+    /// 直接は使わないが、`is_elementwise`／`is_reduction`／`is_broadcast` の対概念として境界の定義を型で表現する。
     pub(crate) fn is_fusable(&self) -> bool {
         self.is_elementwise() || self.is_reduction() || self.is_broadcast()
     }
@@ -151,10 +134,8 @@ impl FusionOp {
         }
     }
 
-    /// `Broadcast` の拡張軸を返す（`Broadcast` 以外は `None`）。
-    /// [`reduction_dim`](Self::reduction_dim) と対の役割を持つ（#588。
-    /// `detect.rs` のセグメント軸一致判定・`plan.rs` の `dim`→`axis`
-    /// 写像が使う）。
+    /// `Broadcast` の拡張軸を返す（`Broadcast` 以外は `None`）。[`reduction_dim`](Self::reduction_dim) と対で、
+    /// `detect.rs` のセグメント軸一致判定・`plan.rs` の `dim`→`axis` 写像が使う。
     pub(crate) fn broadcast_dim(&self) -> Option<Option<usize>> {
         match self {
             FusionOp::Broadcast { dim, .. } => Some(*dim),
@@ -207,11 +188,9 @@ pub(crate) struct FusionNode {
 /// API は既存の `ShapeError`（`error.rs:19` 付近）経路をそのまま再利用し、
 /// 融合グラフ構築時に独自の検証経路を新設しない」の実体）。
 ///
-/// elementwise binary のオペランド shape 不一致は `tensor-core` 全体で
-/// 共通の [`ShapeError::ShapeMismatch`] をそのまま包んで返す
-/// （`ops_shape.rs`・`typed.rs` と同一のエラー型・パターンマッチ資産を
-/// #163／#165 の融合グラフエラー処理からも使えるようにするため。
-/// レビュー指摘により `FusionGraphError` 独自の同型 variant を廃止）。
+/// elementwise binary のオペランド shape 不一致は、`tensor-core` 全体で共通の [`ShapeError::ShapeMismatch`] を
+/// そのまま包んで返す（`ops_shape.rs`・`typed.rs` と同一のエラー型・パターンマッチ資産を融合グラフの
+/// エラー処理からも使えるようにするため。`FusionGraphError` に同型の独自 variant は持たない）。
 /// 範囲外ノード ID 検査のみは融合グラフ固有の不変条件
 /// 〈入力 ID は常に自ノードより小さい〉であり `ShapeError` に対応する
 /// 概念が存在しないため、`NodeIdOutOfRange` として本型に残す。
@@ -227,31 +206,21 @@ pub(crate) enum FusionGraphError {
     Shape(ShapeError),
     /// [`FusionPlan::from_segment`]（`plan.rs`）が走査するノードの `op`
     /// が elementwise 5 演算（`Add`／`Mul`／`Relu`／`Exp`／`Tanh`）以外
-    /// （`Input`／`Gemm`／`Sum`／`Max`）だった。#162 の連鎖検出
-    /// （`detect.rs::detect_fusion`）は `is_elementwise()` を満たす
-    /// ノードのみを `segment.nodes` へ挿入するため通常経路では到達
-    /// しないが、`segment` と `graph` の不整合（呼び出し元のバグ）を
-    /// 検出する防御的検証として区別する（`NodeIdOutOfRange` は「ID が
-    /// 範囲外」という別の不変条件の違反を表すため意味論的に転用しない。
-    /// レビュー指摘 #163）。
+    /// （`Input`／`Gemm`／`Sum`／`Max`）だった。連鎖検出
+    /// （`detect.rs::detect_fusion`）は `is_elementwise()` を満たすノードのみを `segment.nodes` へ挿入するため
+    /// 通常経路では到達しないが、`segment` と `graph` の不整合（呼び出し元のバグ）を検出する防御的検証として
+    /// 区別する（`NodeIdOutOfRange` は「ID が範囲外」という別の不変条件の違反を表すため転用しない）。
     UnexpectedOpKind { id: usize },
-    /// [`FusionPlan::from_segment`]（`plan.rs`）が Add／Mul／Relu／Exp／
-    /// Tanh のオペランドとして参照する元 `FusionNodeId` が、`segment`
-    /// の再番号付け表（`leaves` ＋ `nodes` から構築した `index_of`）に
-    /// 存在しない（`segment.nodes` の走査順序に対し、参照先の
-    /// `FusionNodeId` が `segment.leaves` にも `segment.nodes` にも
-    /// 含まれない）。`segment` と `graph` の不整合（呼び出し元のバグ）を
-    /// 検出する防御的検証として `UnexpectedOpKind` と同様に区別する
-    /// （レビュー指摘 #400: `index_of[&id]` の直接添字アクセスは
-    /// 不整合な `segment` に対して panic するため、`HashMap::get` と
-    /// 本 variant による fail-closed な処理へ置き換える）。
+    /// [`FusionPlan::from_segment`]（`plan.rs`）が Add／Mul／Relu／Exp／Tanh のオペランドとして参照する
+    /// 元 `FusionNodeId` が、`segment` の再番号付け表（`leaves` ＋ `nodes` から構築した `index_of`）に
+    /// 存在しない（`segment.leaves` にも `segment.nodes` にも含まれない）。`segment` と `graph` の不整合
+    /// （呼び出し元のバグ）を検出する防御的検証として `UnexpectedOpKind` と同様に区別する
+    /// （`index_of[&id]` の直接添字アクセスは不整合な `segment` で panic するため、`HashMap::get` と
+    /// 本 variant による fail-closed な処理にする）。
     DanglingOperandReference { id: usize },
-    /// [`FusionPlan::from_segment`]（`plan.rs`）内の `compute_row_fusion`
-    /// （#588・§3.5）が返す検証エラーを包む。`detect_fusion`・`push` の
-    /// 検証を通過した通常経路（`detect.rs` が確定したセグメント軸・
-    /// `push` が確定した shape 契約）では到達しない防御的検証だが、
-    /// `from_segment` の戻り値型を `FusionGraphError` に統一するために
-    /// ここへ合流させる（#588 実装計画 §3.6）。
+    /// [`FusionPlan::from_segment`]（`plan.rs`）内の `compute_row_fusion` が返す検証エラーを包む。
+    /// `detect_fusion`・`push` の検証を通過した通常経路では到達しない防御的検証だが、
+    /// `from_segment` の戻り値型を `FusionGraphError` に統一するためにここへ合流させる。
     Plan(Box<super::plan::FusionPlanError>),
 }
 
@@ -330,14 +299,11 @@ impl FusionGraph {
 
     /// `id` のノードを参照する（`detect.rs` の後方走査から使う）。
     ///
-    /// `id` は `push` の不変条件（自ノードより小さい入力 ID のみを許可）
-    /// により通常は既存ノードを指すが、本メソッドは `pub(crate)` として
-    /// クレート内の広い範囲から呼ばれうる。#163／#164 の結線コードが
-    /// 未検証の `FusionNodeId` をそのまま渡す将来の呼び出しでも範囲外
-    /// アクセスが panic に発展しないよう、範囲検証を本メソッドに一元化し
-    /// `Result` で返す（#399 codex-review 指摘: `pub(crate)` であることは
-    /// `.claude/rules/coding-rust.md`「本番経路で unwrap/expect を使わない」
-    /// の型付きエラー契約を免除する根拠にはならない）。
+    /// `id` は `push` の不変条件により通常は既存ノードを指すが、本メソッドは `pub(crate)` として
+    /// クレート内の広い範囲から呼ばれうる。未検証の `FusionNodeId` を渡されても範囲外アクセスが
+    /// panic に発展しないよう、範囲検証を本メソッドに一元化して `Result` で返す
+    /// （`pub(crate)` であることは `.claude/rules/coding-rust.md`「本番経路で unwrap/expect を使わない」の
+    /// 型付きエラー契約を免除する根拠にならない）。
     pub(crate) fn node(&self, id: FusionNodeId) -> Result<&FusionNode, FusionGraphError> {
         self.nodes
             .get(id.0)
@@ -399,12 +365,9 @@ impl FusionGraph {
         // elementwise（unary／binary）は出力 shape が入力 shape と恒等
         // でなければならない（設計書 §2.3「elementwise の出力 shape は
         // 入力の shape フィールドだけを読めば求まる」恒等計算という前提）。
-        // 呼び出し側が渡す `meta.shape`（このノード自身の出力 shape）が
-        // この恒等性から外れていないかを構築時に検査する。これを怠ると
-        // `detect.rs`（#163／#164）の連鎖検出が誤った出力 shape を信じて
-        // 走査することになり、呼び出し側のバグを検出できない
-        // （push 前レビュー指摘。モジュール冒頭コメント「構築時に検証を
-        // 先行させる」の対象に含める）。
+        // 呼び出し側が渡す `meta.shape`（このノード自身の出力 shape）がこの恒等性から外れていないかを
+        // 構築時に検査する。怠ると `detect.rs` の連鎖検出が誤った出力 shape を信じて走査することになる
+        // （モジュール冒頭コメント「構築時に検証を先行させる」の対象）。
         match &op {
             FusionOp::Add(a, _)
             | FusionOp::Mul(a, _)
@@ -431,14 +394,10 @@ impl FusionGraph {
                     .into());
                 }
             }
-            // reduction（`Sum`／`Max`）は #586 でセグメント内包対象になった
-            // ため、出力 shape も構築時に fail-closed で検証する
-            // （`backend-cpu::reduction` の shape 契約の正: `dim=None` は
-            // rank 0〈`[]`〉、`dim=Some(axis)` は縮約軸を除去した shape。
-            // 検証ロジック自体は `ops_shape::reduce_out_shape` を再利用し
-            // 二重定義しない）。軸範囲外は `ShapeError::AxisOutOfRange`
-            // （`reduce_out_shape` から `?` で伝播）、縮約後 shape の不一致は
-            // `ShapeError::ShapeMismatch` として拒否する。
+            // reduction（`Sum`／`Max`）の出力 shape も構築時に fail-closed で検証する
+            // （`dim=None` は rank 0〈`[]`〉、`dim=Some(axis)` は縮約軸を除去した shape。検証ロジックは
+            // `ops_shape::reduce_out_shape` を再利用し二重定義しない）。軸範囲外は `ShapeError::AxisOutOfRange`、
+            // 縮約後 shape の不一致は `ShapeError::ShapeMismatch` として拒否する。
             FusionOp::Sum { input, dim } | FusionOp::Max { input, dim } => {
                 let input_shape = &self.nodes[input.0].meta.shape;
                 let expected_shape = crate::ops_shape::reduce_out_shape(input_shape, *dim)?;
@@ -450,16 +409,10 @@ impl FusionGraph {
                     .into());
                 }
             }
-            // `Broadcast`（#588）は reduction の逆演算: 出力 shape
-            // （`meta.shape`。このノード自身の出力）を `dim` で縮約すると
-            // 入力 shape に戻ることを要求する（`reduce_out_shape` を
-            // 逆方向に適用する形で再利用し、専用の逆算ロジックを二重に
-            // 書かない。`dim: None` の場合 `reduce_out_shape` は常に
-            // `Vec::new()` を返すため、この検査は「入力が rank 0（`[]`）
-            // であること」に自然に帰着する——#588 実装計画 §3.1 が定める
-            // 「`dim: None` は入力が rank 0 で任意 shape への全 broadcast」
-            // の契約そのもの）。軸範囲外は `ShapeError::AxisOutOfRange`
-            // （`reduce_out_shape` から `?` で伝播）。
+            // `Broadcast` は reduction の逆演算: 出力 shape（`meta.shape`）を `dim` で縮約すると入力 shape に
+            // 戻ることを要求する（`reduce_out_shape` を逆方向に再利用し、専用の逆算ロジックを二重に書かない）。
+            // `dim: None` では `reduce_out_shape` が常に `Vec::new()` を返すため、この検査は
+            // 「入力が rank 0（`[]`）であること」に帰着する。軸範囲外は `ShapeError::AxisOutOfRange`。
             FusionOp::Broadcast { input, dim } => {
                 let input_shape = &self.nodes[input.0].meta.shape;
                 let reduced_output = crate::ops_shape::reduce_out_shape(&meta.shape, *dim)?;
@@ -529,9 +482,8 @@ mod tests {
 
     #[test]
     fn node_rejects_out_of_range_id() {
-        // #399 codex-review 指摘: `node` 自体が範囲外 ID を型付きエラーで
-        // 拒否することを直接検証する（push の入力検証を経由しない、
-        // `node` 単独呼び出しの防御境界）。
+        // `node` 自体が範囲外 ID を型付きエラーで拒否することを直接検証する
+        // （push の入力検証を経由しない、`node` 単独呼び出しの防御境界）。
         let mut g = FusionGraph::new();
         let _x = g.push(FusionOp::Input, f32_meta(&[4])).unwrap();
         let err = g.node(FusionNodeId(1)).unwrap_err();
@@ -556,10 +508,8 @@ mod tests {
 
     #[test]
     fn push_rejects_unary_output_shape_mismatch() {
-        // Relu は恒等 shape のはず。呼び出し側が誤った meta.shape（[999]）
-        // を渡した場合、入力（[4]）との不一致として拒否されなければ
-        // ならない（push 前レビュー指摘: unary の出力 shape は無検証で
-        // 通過していた）。
+        // Relu は恒等 shape のはず。呼び出し側が誤った meta.shape（[999]）を渡した場合、
+        // 入力（[4]）との不一致として拒否されなければならない。
         let mut g = FusionGraph::new();
         let x = g.push(FusionOp::Input, f32_meta(&[4])).unwrap();
         let err = g.push(FusionOp::Relu(x), f32_meta(&[999])).unwrap_err();
@@ -576,10 +526,9 @@ mod tests {
 
     #[test]
     fn push_rejects_binary_output_shape_mismatch() {
-        // オペランド同士（x・y）は shape 一致するが、meta.shape（このノード
-        // 自身の出力 shape）が [999] と偽った場合は別途拒否されなければ
-        // ならない（push 前レビュー指摘: オペランド一致検査だけでは
-        // meta.shape 自体の恒等性は検証できていなかった）。
+        // オペランド同士（x・y）は shape 一致するが、meta.shape（このノード自身の出力 shape）が
+        // [999] と偽った場合は別途拒否されなければならない（オペランド一致検査だけでは
+        // meta.shape 自体の恒等性は検証できない）。
         let mut g = FusionGraph::new();
         let x = g.push(FusionOp::Input, f32_meta(&[4])).unwrap();
         let y = g.push(FusionOp::Input, f32_meta(&[4])).unwrap();
@@ -605,7 +554,7 @@ mod tests {
         assert_eq!(g.node(gemm).unwrap().op, FusionOp::Gemm(a, b));
     }
 
-    /// #586: `Rsqrt` は他の elementwise unary と同じ恒等 shape 契約を持つ。
+    /// `Rsqrt` は他の elementwise unary と同じ恒等 shape 契約を持つ。
     #[test]
     fn push_rsqrt_accepts_identity_shape() {
         let mut g = FusionGraph::new();
@@ -615,9 +564,8 @@ mod tests {
         assert!(g.node(r).unwrap().op.is_elementwise());
     }
 
-    /// #586: `Rsqrt` も unary elementwise と同様、偽った出力 shape を
-    /// 拒否する（push 前レビュー指摘 push_rejects_unary_output_shape_mismatch
-    /// と同型の反例）。
+    /// `Rsqrt` も unary elementwise と同様、偽った出力 shape を拒否する
+    /// （`push_rejects_unary_output_shape_mismatch` と同型の反例）。
     #[test]
     fn push_rejects_rsqrt_output_shape_mismatch() {
         let mut g = FusionGraph::new();
@@ -633,7 +581,7 @@ mod tests {
         assert_eq!(g.len(), 1);
     }
 
-    /// #586: `Sum { dim: None }`（全軸縮約）は `backend-cpu::reduction::sum`
+    /// `Sum { dim: None }`（全軸縮約）は `backend-cpu::reduction::sum`
     /// の shape 契約どおり rank 0（`[]`）のみを受理する。
     #[test]
     fn push_accepts_sum_full_reduction_scalar_shape() {
@@ -657,7 +605,7 @@ mod tests {
         );
     }
 
-    /// #586: `Sum { dim: Some(axis) }` は縮約軸を除去した shape のみを
+    /// `Sum { dim: Some(axis) }` は縮約軸を除去した shape のみを
     /// 受理する（`ops_shape::reduce_out_shape` と同一の契約）。
     #[test]
     fn push_rejects_sum_output_shape_mismatch() {
@@ -683,7 +631,7 @@ mod tests {
         assert_eq!(g.len(), 1);
     }
 
-    /// #586: 軸範囲外の `Sum`／`Max` は `ShapeError::AxisOutOfRange`
+    /// 軸範囲外の `Sum`／`Max` は `ShapeError::AxisOutOfRange`
     /// （`ops_shape::reduce_out_shape` から `?` で伝播）で拒否される。
     #[test]
     fn push_rejects_max_axis_out_of_range() {
@@ -704,7 +652,7 @@ mod tests {
         );
     }
 
-    /// #586: `is_reduction`／`is_fusable` の境界再定義そのものを固定する。
+    /// `is_reduction`／`is_fusable` の境界再定義そのものを固定する。
     #[test]
     fn is_reduction_and_is_fusable_classify_ops_correctly() {
         let add = FusionOp::Add(FusionNodeId(0), FusionNodeId(0));
@@ -721,7 +669,7 @@ mod tests {
         assert!(!input.is_reduction() && !input.is_fusable());
     }
 
-    /// #588: `Sub`／`Div` は `Add`／`Mul` と同じオペランド shape 一致・
+    /// `Sub`／`Div` は `Add`／`Mul` と同じオペランド shape 一致・
     /// 出力 shape 恒等契約を持つ elementwise binary である。
     #[test]
     fn push_accepts_sub_and_div_with_identity_shape() {
@@ -734,7 +682,7 @@ mod tests {
         assert!(g.node(div).unwrap().op.is_elementwise());
     }
 
-    /// #588: `Sub`／`Div` もオペランド shape 不一致を `Add`／`Mul` と同型に
+    /// `Sub`／`Div` もオペランド shape 不一致を `Add`／`Mul` と同型に
     /// 拒否する（反例は `push_rejects_binary_shape_mismatch` と同構成）。
     #[test]
     fn push_rejects_sub_operand_shape_mismatch() {
@@ -751,7 +699,7 @@ mod tests {
         );
     }
 
-    /// #588: `Div` の出力 shape 恒等違反（`push_rejects_binary_output_shape_mismatch`
+    /// `Div` の出力 shape 恒等違反（`push_rejects_binary_output_shape_mismatch`
     /// と同型の反例）。
     #[test]
     fn push_rejects_div_output_shape_mismatch() {
@@ -768,7 +716,7 @@ mod tests {
         );
     }
 
-    /// #588 §3.1: `Broadcast { dim: Some(axis) }` は `input` の shape に
+    /// `Broadcast { dim: Some(axis) }` は `input` の shape に
     /// 軸を再挿入した shape のみを受理する（`[2] --dim Some(1)--> [2, 8]`）。
     #[test]
     fn push_accepts_broadcast_with_axis_reinsertion_shape() {
@@ -795,7 +743,7 @@ mod tests {
         assert!(g.node(bc).unwrap().op.is_fusable());
     }
 
-    /// #588 §3.1: `Broadcast { dim: None }` は入力が rank 0（`[]`）である
+    /// `Broadcast { dim: None }` は入力が rank 0（`[]`）である
     /// 場合のみ任意 shape への全 broadcast を受理する。
     #[test]
     fn push_accepts_broadcast_full_from_scalar_input() {
@@ -819,7 +767,7 @@ mod tests {
         );
     }
 
-    /// #588 §3.1: `dim: None` なのに入力が rank 0 でない場合は
+    /// `dim: None` なのに入力が rank 0 でない場合は
     /// `reduce_out_shape(meta.shape, None)`（常に `[]`）との不一致として
     /// 拒否される。
     #[test]
@@ -844,7 +792,7 @@ mod tests {
         );
     }
 
-    /// #588 §3.1: `Broadcast` の逆縮約 shape が入力 shape と一致しない
+    /// `Broadcast` の逆縮約 shape が入力 shape と一致しない
     /// 場合は `ShapeMismatch` で拒否される（`push_rejects_sum_output_shape_mismatch`
     /// と対称の反例）。
     #[test]
@@ -872,7 +820,7 @@ mod tests {
         );
     }
 
-    /// #588 §3.1: 軸範囲外の `Broadcast` は `ShapeError::AxisOutOfRange`
+    /// 軸範囲外の `Broadcast` は `ShapeError::AxisOutOfRange`
     /// （`reduce_out_shape` から `?` で伝播）で拒否される。
     #[test]
     fn push_rejects_broadcast_axis_out_of_range() {

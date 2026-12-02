@@ -1,30 +1,17 @@
-//! `InterpolateMode::Bilinear` の座標・重み計算の**単一情報源**
-//! （イシュー #1762）。
+//! `InterpolateMode::Bilinear` の座標・重み計算の**単一情報源**。
 //!
-//! `autodiff::eval::interpolate_bilinear`（forward ホスト参照実装）・
-//! `autodiff::grad::bilinear_src_index_and_weight_map`（backward VJP
-//! index／重み構築）・`backend-cpu::interpolate::interpolate_bilinear`
-//! （CPU ネイティブ実装）・`backend-metal::interpolate_model`（Metal
-//! ホスト逐語モデル）はいずれも `tensor-core` に依存できるため、本
-//! モジュールの関数を直接呼ぶことで「座標式が実装ごとに独立に書かれ
-//! 乖離する」リスクを構造的に排除する（`nearest_src_coord` が
-//! クレートごとに複製されているのとは異なる設計——bilinear は算術を
-//! 含み乖離の実害が大きいため、共有可能な層（`tensor-core`）へ
-//! 一本化する）。CUDA／Metal の GPU カーネル自体は文字列（NVRTC／MSL）
-//! のためこの共有の対象外だが、同じ式を逐語で書き写し文字列証跡
-//! テストで固定する（`kernels_interpolate.rs`／`shaders/
-//! interpolate.metal` 冒頭コメント参照）。
+//! `autodiff::eval::interpolate_bilinear`（forward）・`autodiff::grad::bilinear_src_index_and_weight_map`
+//! （backward）・`backend-cpu::interpolate::interpolate_bilinear`・`backend-metal::interpolate_model` は
+//! 本モジュールの関数を直接呼び、座標式が実装ごとに乖離するのを構造的に排除する
+//! （bilinear は算術を含み乖離の実害が大きいため、`tensor-core` へ一本化する）。
+//! CUDA／Metal の GPU カーネルは文字列（NVRTC／MSL）で共有できないため、同じ式を逐語で書き写し
+//! 文字列証跡テストで固定する（`kernels_interpolate.rs`／`shaders/interpolate.metal` 冒頭参照）。
 //!
 //! # FMA 契約
 //!
-//! ブレンド式の丸めを 3 バックエンド間で可能な限り揃えるため、座標
-//! 計算・ブレンドとも `f32::mul_add`（CUDA `fmaf`／Metal `fma` に
-//! 対応）で明示的に FMA 化する（`.claude/rules/coding-rust.md`・
-//! `crates/backend-cuda/src/kernels_rnn_cell.rs`
-//! `fmaf(z, h, (1-z)*n)` と同型の先例）。ただし NVRTC は `fmad`
-//! 既定契約（`nvrtc.rs`。上書き禁止）のため素の `a*b+c` も自動的に
-//! 契約されうる——受入契約はあくまで REQ-2 統一複合判定であり
-//! `Nearest` のような bit 完全一致は断言しない
+//! 3 バックエンド間でブレンド式の丸めを揃えるため、座標計算・ブレンドとも `f32::mul_add`
+//! （CUDA `fmaf`／Metal `fma`）で明示的に FMA 化する。ただし NVRTC は `fmad` 既定契約のため素の `a*b+c` も
+//! 契約されうる。受入契約は REQ-2 統一複合判定であり、`Nearest` のような bit 完全一致は断言しない
 //! （[`crate::InterpolateMode::Bilinear`] doc 参照）。
 
 /// 出力座標 `dst` に対応する入力側の 2 近傍添字と補間重みを表す
@@ -41,7 +28,7 @@ pub struct BilinearCoord {
 }
 
 /// 1 軸分の `scale`（`bilinear_src_coord` へ渡す係数。PyTorch
-/// `area_pixel_compute_scale` 相当）を計算する（イシュー #1762）。
+/// `area_pixel_compute_scale` 相当）を計算する。
 ///
 /// - `align_corners=false`: `in_size / out_size`（half-pixel 変換で
 ///   使う倍率。`out_size==0` は呼び出し元が事前に拒否する契約——
@@ -75,30 +62,18 @@ pub fn bilinear_scale(in_size: usize, out_size: usize, align_corners: bool) -> f
     }
 }
 
-/// 出力座標 `dst`（`[0, out_size)`）に対応する入力側の 2 近傍添字と
-/// 補間重みを求める（イシュー #1762。[`bilinear_scale`] が求めた
-/// `scale` を使う）。
+/// 出力座標 `dst`（`[0, out_size)`）に対応する入力側の 2 近傍添字と補間重みを求める
+/// （[`bilinear_scale`] が求めた `scale` を使う）。
 ///
-/// - `align_corners=false`: `src = (dst + 0.5) * scale - 0.5`
-///   （half-pixel 変換。`fma(dst + 0.5, scale, -0.5)`。`src < 0` は
-///   `0.0` へクランプ——PyTorch と同じく、入力の外側へ出る半ピクセル
-///   分は端点で飽和させる）。
-/// - `align_corners=true`: `src = dst * scale`（四隅一致。非負・
-///   `in_size-1` 以下に収まる設計のため下限クランプは不要だが、
-///   `in_size==0` 等の縮退ケースに備え `i0`／`i1` 側で防御的に
-///   クランプする）。
+/// - `align_corners=false`: `src = (dst + 0.5) * scale - 0.5`（half-pixel。`fma(dst + 0.5, scale, -0.5)`）。
+///   `src < 0` は PyTorch と同じく `0.0` へクランプし、入力の外へ出る半ピクセル分を端点で飽和させる。
+/// - `align_corners=true`: `src = dst * scale`（四隅一致）。下限クランプは不要だが、`in_size==0` 等に備え
+///   `i0`／`i1` 側で防御的にクランプする。
 ///
-/// `i0 = min(floor(src), in_size-1)`（REQ-8 の縦深防御クランプ。
-/// `in_size==0` は呼び出し元が事前に拒否する契約——`interpolate_
-/// out_shape`（`crates/tensor-core/src/ops_shape.rs`）は入力側の
-/// 空間軸 0 を `shape[axis] == 0` として明示検査済みのため
-/// `Var::interpolate` 経由では本関数へ `in_size==0` は到達しない——
-/// が、本関数はそれでも縦深防御として `in_size==0` でも `0` を返し
-/// `usize` 減算 underflow を起こさない）。
-/// `i1 = min(i0+1, in_size-1)`。`lambda1 = src - i0 as f32`
-/// （クランプ後の `src` との差。`in_size==1` や `dst` が上限に達する
-/// 境界では `i0==i1` になり `lambda1` が非ゼロでも重複コーナーとして
-/// 扱う——重みの和は `(1-lambda1) + lambda1 == 1.0` のまま保たれる）。
+/// `i0 = min(floor(src), in_size-1)`、`i1 = min(i0+1, in_size-1)`、`lambda1 = src - i0 as f32`。
+/// `in_size==0` は呼び出し元が事前に拒否する契約（`interpolate_out_shape`）だが、縦深防御として
+/// `0` を返し `usize` 減算の underflow を避ける。`i0==i1` の境界では重複コーナーとして扱い、
+/// 重みの和は `(1-lambda1) + lambda1 == 1.0` に保たれる。
 pub fn bilinear_src_coord(
     dst: usize,
     in_size: usize,
@@ -144,40 +119,22 @@ pub fn bilinear_blend(v00: f32, v01: f32, v10: f32, v11: f32, l1x: f32, l1y: f32
 }
 
 /// `dst`（`[0, out_size)`）に対応する `nearest-exact` の入力側添字
-/// （イシュー #2152。`torch.nn.functional.interpolate(mode=
-/// 'nearest-exact')` 相当）。[`crate::InterpolateMode::NearestExact`]
-/// が使う唯一の情報源（`autodiff::eval::interpolate_nearest_exact`・
-/// `autodiff::grad::nearest_exact_src_index_map`・
-/// `backend_cpu::interpolate::interpolate_nearest_exact` が共有）。
+/// （`torch.nn.functional.interpolate(mode='nearest-exact')` 相当）。
+/// [`crate::InterpolateMode::NearestExact`] の単一情報源で、
+/// `autodiff::eval`・`autodiff::grad`・`backend_cpu::interpolate` が共有する。
 ///
-/// PyTorch の `nearest-exact` は `min(floor((dst+0.5)*in/out), in-1)`
-/// （`f32` 計算）。本関数は float を使わず `((2*dst+1)*in) / (2*out)`
-/// を整数のまま床除算する等価式とする（`(dst+0.5)*in/out ==
-/// (2*dst+1)*in / (2*out)`）。`Nearest`（既定の `src = (dst*in)/out`）
-/// とは異なる添字式であり、`(2*dst+1)` の half-pixel オフセットの
-/// 有無が主な差（例: `in=out` の恒等写像では両者とも `src=dst` に
-/// 一致するが、非整数比では 1 要素ずれうる）。
+/// PyTorch の `min(floor((dst+0.5)*in/out), in-1)` と等価な整数式 `((2*dst+1)*in) / (2*out)` を
+/// float を使わず床除算で求める。`Nearest`（`(dst*in)/out`）とは `(2*dst+1)` の half-pixel オフセットが
+/// 異なり、非整数比では 1 要素ずれうる。
 ///
-/// `out_size==0`／`in_size==0` は呼び出し元が事前に拒否する契約だが
-/// （`interpolate_out_shape` の空間軸 0 検査）、`Nearest` 同様に
-/// 縦深防御として `0` を返す（ゼロ除算 panic を避ける）。
+/// `out_size==0`／`in_size==0` は呼び出し元が事前に拒否する契約だが、縦深防御として `0` を返す
+/// （ゼロ除算 panic を避ける）。
 ///
-/// # overflow 対策（イシュー #2152 codex-review P1 是正）
+/// # overflow 対策
 ///
-/// `numer = (2*dst+1)*in_size` を素朴に `u128` へ昇格して直接計算
-/// すると、`dst`・`in_size` とも `usize::MAX` 付近では `u128::MAX`
-/// を超えうる（`2*dst+1` は最大 65bit 相当・`in_size` は最大 64bit
-/// 相当で、積は最大 129bit 相当になるため。`nearest_src_coord`
-/// 〈`dst*in_size`。最大 128bit 相当で `u128` に収まる〉より 1 bit
-/// 分だけ広く、同じ `u128` 昇格では防げない）。本関数は
-/// `p = dst*in_size`（二つの `usize` 値の積は高々 128bit で必ず
-/// `u128` に収まる）を `out_size` で割った商 `q`・余り `r`
-/// （`r < out_size`）に分解し、整数除算の恒等式
-/// `floor((D*q+B)/D) = q + floor(B/D)` を用いて
-/// `numer/denom = q + floor((2*r+in_size) / (2*out_size))`
-/// として計算する（`2*r+in_size < 2*out_size+in_size` は
-/// `usize::MAX` 同士の和の高々 2 倍程度で `u128` に余裕を持って
-/// 収まる）。
+/// `(2*dst+1)*in_size` は `usize::MAX` 付近で `u128` を超えうる（最大 129bit）。そこで
+/// `p = dst*in_size`（最大 128bit で `u128` に収まる）を `out_size` で割った商 `q`・余り `r` に分解し、
+/// `q + floor((2*r+in_size) / (2*out_size))` として計算する。
 pub fn nearest_exact_src_coord(dst: usize, in_size: usize, out_size: usize) -> usize {
     if out_size == 0 || in_size == 0 {
         return 0;
@@ -194,7 +151,7 @@ pub fn nearest_exact_src_coord(dst: usize, in_size: usize, out_size: usize) -> u
 }
 
 /// 2 個の入力近傍値と補間重みから linear（1 軸）出力値を合成する
-/// （イシュー #2152。`bilinear_blend` の行方向補間と同じ式順序——
+/// （`bilinear_blend` の行方向補間と同じ式順序——
 /// `l1.mul_add(v1, (1-l1)*v0)`。`torch.nn.functional.interpolate
 /// (mode='linear')` 相当）。`v0`/`v1` は [`bilinear_src_coord`]（1 軸
 /// 分の呼び出し）が返す `i0`/`i1` 側の値、`l1` は同関数の `lambda1`。
@@ -203,7 +160,7 @@ pub fn linear_blend(v0: f32, v1: f32, l1: f32) -> f32 {
 }
 
 /// 8 個の入力近傍値（`z0` 面 4 個・`z1` 面 4 個）と 3 軸分の補間重みから
-/// trilinear 出力値を合成する（イシュー #2152。`torch.nn.functional.
+/// trilinear 出力値を合成する（`torch.nn.functional.
 /// interpolate(mode='trilinear')` 相当）。`z0` 面・`z1` 面をそれぞれ
 /// [`bilinear_blend`]（`(y,x)` の 2 軸補間）で合成してから、
 /// [`linear_blend`] と同じ `fma` 式で `z` 軸方向に結ぶ固定順序
@@ -267,7 +224,7 @@ pub struct BicubicTaps {
 }
 
 /// 出力座標 `dst` に対応する bicubic の 1 軸 4-tap 添字・重みを求める
-/// （イシュー #2152。PyTorch `upsample_get_value_bounded` 相当の境界
+/// （PyTorch `upsample_get_value_bounded` 相当の境界
 /// クランプ + `cubic_interp1d` の係数。実装計画 §3.4）。
 ///
 /// PyTorch `area_pixel_compute_source_index(..., cubic=true)` は
@@ -321,7 +278,7 @@ pub fn bicubic_src_taps(
 
 /// 4x4 近傍値（`v[y][x]`。`y`/`x` は [`bicubic_src_taps`] が返す
 /// `idx` の並び順）と x／y 軸別の重みから bicubic 出力値を合成する
-/// （イシュー #2152。行方向〈x〉の 4-tap 補間を 4 行分行ってから、
+/// （行方向〈x〉の 4-tap 補間を 4 行分行ってから、
 /// 列方向〈y〉の 4-tap 補間を行う固定順序。PyTorch `cubic_interp1d`
 /// の入れ子順と同じ。`fma` 連鎖で構成する——[`bilinear_blend`] と
 /// 同じ FMA 契約の方針）。出力値はクランプしない（PyTorch と同じく
@@ -340,8 +297,7 @@ pub fn bicubic_blend(v: [[f32; 4]; 4], wx: [f32; 4], wy: [f32; 4]) -> f32 {
     )
 }
 
-/// [`interpolate_size_from_scale_factor`] のエラー型（イシュー
-/// #2152）。`tensor-core` は内部クレートのため（`docs/compat-api-
+/// [`interpolate_size_from_scale_factor`] のエラー型。`tensor-core` は内部クレートのため（`docs/compat-api-
 /// scope.md` §0）facade からは再エクスポートされず、facade 公開面の
 /// 拡張にはならない（承認事項なしの判断根拠。実装計画 §3.6）。
 ///
@@ -404,8 +360,7 @@ impl std::fmt::Display for ScaleFactorError {
 
 impl std::error::Error for ScaleFactorError {}
 
-/// `scale_factor` から interpolate の `size` 引数を導出する（イシュー
-/// #2152。PyTorch `torch.nn.functional.interpolate(scale_factor=…)`
+/// `scale_factor` から interpolate の `size` 引数を導出する（PyTorch `torch.nn.functional.interpolate(scale_factor=…)`
 /// 相当。`Var::interpolate` に新しいメソッドは追加せず、本関数の戻り
 /// 値を既存の `size` 引数へそのまま渡す設計——実装計画 §3.6「配置
 /// 判断」）。
@@ -604,14 +559,9 @@ mod tests {
 
     #[test]
     fn nearest_exact_src_coord_max_usize_does_not_overflow() {
-        // codex-review P1 是正の回帰テスト（イシュー #2152 PR #2269）:
-        // `dst=out_size-1`・`in_size=out_size=usize::MAX` は
-        // `(2*dst+1)*in_size` を素朴に `u128` へ昇格すると
-        // `u128::MAX` を超える（`2*dst+1` が 65bit 相当・`in_size` が
-        // 64bit 相当で積が最大 129bit 相当になるため）。overflow
-        // せず、`in=out` の恒等写像として `src=dst` を返すことを
-        // `u128` 真値計算（`p_big = (2*dst+1)*in_size` を `u128` の
-        // まま 2 段に分けて求めた値）と突き合わせて確認する。
+        // `dst=out_size-1`・`in_size=out_size=usize::MAX` は `(2*dst+1)*in_size` を素朴に `u128` へ
+        // 昇格すると `u128::MAX` を超える。overflow せず、恒等写像として `src=dst` を返すことを
+        // `u128` の真値計算と突き合わせて確認する。
         let out_size = usize::MAX;
         let in_size = usize::MAX;
         let dst = out_size - 1;

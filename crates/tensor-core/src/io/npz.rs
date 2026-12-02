@@ -1,52 +1,30 @@
-//! NumPy `.npz` 形式（複数配列を束ねた ZIP コンテナ）の読み書き
-//! （イシュー #2189）。
+//! NumPy `.npz` 形式（複数配列を束ねた ZIP コンテナ）の読み書き。
 //!
-//! `io`（親モジュール）の doc を参照。本ファイルは ZIP コンテナの
-//! 解析（EOCD／zip64／central directory／local header）と生成を担う。
-//! **central directory を正とする**。**実測**（CPython 3.x
-//! `zipfile`・numpy 2.3.5 `np.savez` はいずれも `force_zip64=True` で
-//! local header を書くため、`np.savez` の local header は実サイズの
-//! 大小に関わらず常に size 欄が `0xFFFFFFFF` の zip64 プレースホルダに
-//! なる（central directory 側は zip64 extra を伴わない literal な
-//! 実サイズのまま。scratchpad での実測で確認済み）。このため size
-//! 欄は「シグネチャ確認とヘッダ長読み飛ばし」に加え central directory
-//! との照合にも使うが、プレースホルダの場合は照合をスキップし
-//! central directory 側を無条件に正とする（`read_member` の
-//! `local_size_field_matches` 参照）。method／flags／CRC はプレース
-//! ホルダを持たないため central directory と厳密一致することを
-//! 要求する（PR #2318 レビュー指摘・P0）。書き出しは STORED
-//! （無圧縮）のみに限定する（`np.savez` と同じ。`np.savez_compressed`
-//! 相当の DEFLATE 圧縮書き出しは対象外。`docs/tensor-core-npy-npz-io-
-//! decision.md` 参照）。
+//! `io`（親モジュール）の doc を参照。本ファイルは ZIP コンテナの解析（EOCD／zip64／central directory／
+//! local header）と生成を担う。**central directory を正とする**。numpy の `np.savez` と CPython `zipfile` は
+//! `force_zip64=True` で local header を書くため、local header の size 欄は実サイズによらず常に
+//! `0xFFFFFFFF` の zip64 プレースホルダになる（central directory 側は zip64 extra を伴わない実サイズ）。
+//! size 欄はシグネチャ確認とヘッダ長の読み飛ばしに加えて central directory との照合にも使うが、
+//! プレースホルダなら照合を飛ばして central directory を無条件に正とする（`read_member` の
+//! `local_size_field_matches` 参照）。method／flags／CRC はプレースホルダを持たないため central directory と
+//! 厳密一致を要求する。書き出しは STORED（無圧縮）のみ（`np.savez` と同じ。DEFLATE 圧縮書き出しは対象外。
+//! `docs/tensor-core-npy-npz-io-decision.md` 参照）。
 //!
-//! ## 構造検証の方針（PR #2318 レビュー指摘・P0 監査。ZIP パーサの
-//! 既知の脆弱性チェックリストに基づく全数監査で確定した決定事項）
+//! ## 構造検証の方針（ZIP パーサの既知の脆弱性チェックリストに基づく）
 //!
-//! - **メンバのデータ領域は非重複・central directory 開始位置
-//!   （`cd_offset`）より前**であることを要求する（`read_npz_bytes` の
-//!   1.5 パス目・`member_data_range`）。central directory は zip64 EOCD
-//!   レコード（zip64 使用時）または通常 EOCD（不使用時）より前である
-//!   ことも要求する（`resolve_eocd_counts` の `metadata_start`）。
-//! - **メンバ同士・メンバと central directory の間の未使用バイト
-//!   （padding）は許容する**。読み飛ばすだけで内容の解釈には使わない
-//!   ため安全上無害（CPython `zipfile`／`np.load` も同様に許容する）。
-//! - **EOCD シグネチャ候補が複数ある場合は拒否する**（`find_eocd`）。
-//!   コメント本文に偽の EOCD 様バイト列を埋め込む攻撃を想定した
-//!   fail-closed 判定であり、真の ZIP では発生しない。
-//! - **ファイル先頭・EOCD 直後の余剰バイト（self-extracting stub の
-//!   prepend／コメント欄超過の append）は補正しない**。central
-//!   directory・local header のオフセットはすべてファイル先頭からの
-//!   絶対オフセットとして解釈するため、prepend されたアーカイブは
-//!   オフセット不整合で自然に拒否される（自己解凍形式のような prepend
-//!   を許容する特別な補正ロジックは持たない）。
-//! - **エントリ名は `/`・`\` を含んでいてもよい**（`is_directory` 判定
-//!   は名前が `/`／`\` で終わるかどうかのみで行い、途中に含まれる場合は
-//!   階層的なメンバ名として扱う）。メンバ名はホスト側の `HashMap` キー
-//!   としてのみ使われファイルシステムパスとしては解釈しないため、
-//!   `..`・絶対パス表記を含んでいてもパストラバーサルは成立しない。
-//!   書き出し側（`write_npz_bytes`）は `/`・`\` を含むキーを
-//!   `InvalidEntryName` で拒否するため、自前書き出し→読み込みの往復に
-//!   影響はない。
+//! - **メンバのデータ領域は非重複・central directory 開始位置（`cd_offset`）より前**であることを要求する
+//!   （`read_npz_bytes` の 1.5 パス目・`member_data_range`）。central directory は zip64 EOCD レコード
+//!   （zip64 使用時）または通常 EOCD（不使用時）より前であることも要求する（`resolve_eocd_counts` の `metadata_start`）。
+//! - **メンバ同士・メンバと central directory の間の未使用バイト（padding）は許容する**。読み飛ばすだけで
+//!   内容の解釈には使わず安全上無害（CPython `zipfile`／`np.load` も許容する）。
+//! - **EOCD シグネチャ候補が複数ある場合は拒否する**（`find_eocd`）。コメント本文に偽の EOCD 様バイト列を
+//!   埋め込む攻撃への fail-closed 判定で、真の ZIP では発生しない。
+//! - **ファイル先頭・EOCD 直後の余剰バイトは補正しない**。オフセットはすべてファイル先頭からの絶対オフセットとして
+//!   解釈するため、prepend されたアーカイブはオフセット不整合で拒否される。
+//! - **エントリ名は `/`・`\` を含んでいてもよい**（`is_directory` 判定は名前が `/`／`\` で終わるかどうかのみ。
+//!   途中に含まれる場合は階層的なメンバ名）。メンバ名はホスト側の `HashMap` キーとしてのみ使いファイルシステム
+//!   パスとして解釈しないため、`..`・絶対パス表記を含んでいてもパストラバーサルは成立しない。書き出し側
+//!   （`write_npz_bytes`）は `/`・`\` を含むキーを `InvalidEntryName` で拒否するため、往復に影響はない。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -84,8 +62,7 @@ const MAX_ENTRIES: usize = 65535;
 /// 相対的な理論値に過ぎず、圧縮入力自体がアーカイブサイズ上限
 /// （`super::MAX_FILE_READ_BYTES`）いっぱいまで大きい場合は数百 GiB 級の
 /// 出力を理論上許してしまうため、絶対値での上限が別途必要
-/// （`.claude/rules/security.md` A03/A04/A05。PR #2318 レビュー指摘・
-/// P0）。
+/// （`.claude/rules/security.md` A03/A04/A05）。
 const MAX_MEMBER_DECOMPRESSED_BYTES: u64 = super::MAX_FILE_READ_BYTES;
 
 /// npz アーカイブ全体（全メンバ合計）の伸長後サイズ上限。
@@ -94,11 +71,11 @@ const MAX_MEMBER_DECOMPRESSED_BYTES: u64 = super::MAX_FILE_READ_BYTES;
 /// メンバを束ねて `HashMap` へ蓄積すると、アーカイブ自体は
 /// `MAX_FILE_READ_BYTES` の範囲内でも合計メモリ消費がその何倍にも
 /// なりうる。メンバ単体と同じ `MAX_FILE_READ_BYTES` を桁の基準として
-/// 累積上限にも流用する（PR #2318 レビュー指摘・P0）。**多層防御**:
+/// 累積上限にも流用する。**多層防御**:
 /// 「同一 local header を指す複数 central directory エントリ」による
 /// 圧縮データの重複自体は、`read_npz_bytes` の構造検証パス（メンバの
 /// データ領域が互いに重ならないことの検証。`member_data_range` 参照）が
-/// 別途拒否する（PR #2318 レビュー指摘・P0 監査）ため、本上限が主に
+/// 別途拒否するため、本上限が主に
 /// 防ぐのは「互いに重ならない多数の正当なメンバの宣言サイズ合計が
 /// 大きすぎる」ケースである。
 const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = super::MAX_FILE_READ_BYTES;
@@ -121,9 +98,9 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
     // （`metadata_start`）より前に完全に収まらなければならない。
     // `cd_end > bytes.len()` のみの検査では、central directory が
     // EOCD／zip64 EOCD レコード・locator と重なって解析されるのを
-    // 防げない（A03。PR #2318 レビュー指摘・P0。`resolve_eocd_counts`
+    // 防げない（A03。`resolve_eocd_counts`
     // 参照）。`metadata_start <= bytes.len()` は常に成り立つため、この
-    // 検査は従来の `cd_end > bytes.len()` 検査を包含する。
+    // 検査は `cd_end > bytes.len()` 検査を包含する。
     if cd_end > metadata_start {
         return Err(NpyError::InvalidZip(
             "central directory が EOCD／zip64 EOCD 領域と重なる",
@@ -134,7 +111,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
     // サイズ上限（メンバ単体・累積）を検証する。`read_member_bytes`／
     // `inflate`（＝出力バッファの実確保）は 2 パス目まで一切呼ばない
     // ため、宣言値の時点で上限超過と分かるメンバについて確保が発生する
-    // ことはない（PR #2318 レビュー指摘・P0）。累積サイズは「この
+    // ことはない。累積サイズは「この
     // アーカイブから読み取る全メンバの宣言サイズ合計」であり、1 パス目
     // で全件を先に集計してから 2 パス目の実読み込みへ進むことで、
     // 後続エントリの累積超過を先頭側のメンバの実読み込みより前に検出
@@ -147,7 +124,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
         // central directory の宣言範囲（`cd_end`）内でのみエントリを
         // 解析する。細工した `cd_size`／`entry_count` により宣言範囲外
         // を central directory エントリとして読み取れてしまうのを防ぐ
-        // （A03。PR #2318 レビュー指摘・P0）。固定長ヘッダ分（46 バイ
+        // （A03）。固定長ヘッダ分（46 バイ
         // ト）すら `cd_end` に収まらない位置から解析を始めない。
         if pos.checked_add(46).is_none_or(|end| end > cd_end) {
             return Err(NpyError::InvalidZip(
@@ -162,8 +139,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
         }
         pos = next_pos;
 
-        // メンバ単体・累積の伸長後サイズ上限検査（PR #2318 レビュー
-        // 指摘・P0）。central directory の宣言値だけで判定するため、
+        // メンバ単体・累積の伸長後サイズ上限検査。central directory の宣言値だけで判定するため、
         // 上限超過となるメンバの出力バッファを実際に確保することはない。
         // ディレクトリエントリ（`entry.is_directory`）も 2 パス目で
         // `read_member_bytes` を経由するため同じ検査を適用する。
@@ -203,7 +179,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
     // `local_header_offset`／`compressed_size` により、あるメンバの
     // データ領域が central directory 自体や他メンバのデータ領域と重なる
     // ことを防げない（CRC・npy 内容さえ整合させれば受理されてしまう。
-    // A03。PR #2318 レビュー指摘・P0）。範囲計算は
+    // A03）。範囲計算は
     // [`member_data_range`] に委譲し、本関数は境界・重複判定のみを行う
     // （メンバ同士の隙間〈padding〉自体は許容する。zipfile／np.load も
     // 読み飛ばすだけで安全上無害なため）。
@@ -247,7 +223,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
             // 検証する。名前だけを見て無条件に読み飛ばすと、データを
             // 持つエントリを「ディレクトリ名」（末尾 `/` 等）に偽装した
             // 細工 ZIP が、local header との不一致を一切検査されずに
-            // 受理されてしまう（PR #2318 レビュー指摘・P2）。ディレクトリ
+            // 受理されてしまう。ディレクトリ
             // は本来データを持たないため、検証後の内容が非空であれば
             // 拒否する。
             let decompressed = read_member_bytes(bytes, entry).map_err(|e| NpyError::Entry {
@@ -281,7 +257,7 @@ pub fn read_npz_bytes(bytes: &[u8]) -> Result<HashMap<String, Tensor<f32>>, NpyE
 ///
 /// ファイル全体を検証前に無条件で確保しないよう、`super::
 /// read_file_bounded`（サイズ上限検査つき・TOCTOU 対策済み）を経由する
-/// （`.claude/rules/security.md` A03/A04/A05。PR #2318 レビュー指摘）。
+/// （`.claude/rules/security.md` A03/A04/A05）。
 pub fn load_npz<P: AsRef<Path>>(path: P) -> Result<HashMap<String, Tensor<f32>>, NpyError> {
     let bytes = super::read_file_bounded(path.as_ref())?;
     read_npz_bytes(&bytes)
@@ -311,7 +287,7 @@ struct EocdInfo {
 /// 整合の両方を満たす候補が複数存在する場合は「一意に真の EOCD を
 /// 決定できない」として fail-closed に拒否する（細工したコメント本文に
 /// 偽の EOCD 様バイト列を埋め込む攻撃を想定。`.claude/rules/security.md`
-/// A03。PR #2318 レビュー指摘・P0 監査）。真の ZIP は EOCD がファイル末尾
+/// A03）。真の ZIP は EOCD がファイル末尾
 /// 側に 1 つだけ存在するため、正常系への影響はない。
 fn find_eocd(bytes: &[u8]) -> Result<EocdInfo, NpyError> {
     if bytes.len() < EOCD_FIXED_SIZE {
@@ -355,7 +331,7 @@ fn find_eocd(bytes: &[u8]) -> Result<EocdInfo, NpyError> {
 /// 場合は通常 EOCD の開始位置、zip64 を使う場合は zip64 EOCD レコードの
 /// 開始位置であり、central directory の宣言範囲がこれらの構造領域と
 /// 重ならないことを呼び出し元（`read_npz_bytes`）が検証するために使う
-/// （A03。PR #2318 レビュー指摘・P0 監査）。
+/// （A03）。
 fn resolve_eocd_counts(
     bytes: &[u8],
     eocd: &EocdInfo,
@@ -401,8 +377,7 @@ fn resolve_eocd_counts(
             "zip64 EOCD locator シグネチャが不一致",
         ));
     }
-    // zip64 EOCD locator のマルチディスクフィールド（PR #2318 レビュー
-    // 指摘・P2）: 「zip64 EOCD を含むディスク番号」（offset 4）と
+    // zip64 EOCD locator のマルチディスクフィールド: 「zip64 EOCD を含むディスク番号」（offset 4）と
     // 「ディスク総数」（offset 16）。本 IO は単一ディスク ZIP のみを
     // 対象とする契約（EOCD 側の disk_number／cd_start_disk 検証と同じ
     // 契約）のため、ここが単一ディスクを示さない値なら
@@ -420,7 +395,7 @@ fn resolve_eocd_counts(
     if read_u32_le(bytes, zip64_eocd_offset, "zip64 EOCD シグネチャ")? != ZIP64_EOCD_SIG {
         return Err(NpyError::InvalidZip("zip64 EOCD シグネチャが不一致"));
     }
-    // zip64 EOCD 本体のマルチディスクフィールド（同 P2 指摘）: 「このディスク
+    // zip64 EOCD 本体のマルチディスクフィールド: 「このディスク
     // の番号」（offset 16）・「central directory 開始ディスク番号」
     // （offset 20）・「このディスク上のエントリ数」（offset 24）。単一
     // ディスク契約のもとでは「このディスク上のエントリ数」は「総エントリ数」
@@ -446,8 +421,7 @@ fn resolve_eocd_counts(
     // する。`needs_zip64` は 3 フィールドのいずれか 1 つが sentinel なら
     // 真になるため、sentinel でない残りのフィールドを無条件に無視して
     // zip64 側の値で上書きすると、細工した非 sentinel フィールドが
-    // 実際には使われない不整合を見逃す（A03。PR #2318 レビュー指摘・
-    // P0 監査）。
+    // 実際には使われない不整合を見逃す（A03）。
     if entries_total != u16::MAX && entries_total as u64 != entries {
         return Err(NpyError::InvalidZip(
             "EOCD のエントリ数が zip64 EOCD と不一致",
@@ -471,7 +445,7 @@ fn resolve_eocd_counts(
     // （`locator_offset`）を超えないことを検証する。この検査がないと、
     // 細工した `record_size` により zip64 EOCD レコードが locator・
     // 通常 EOCD の領域まで「正当な構造」として重なって解釈されうる
-    // （A03。PR #2318 レビュー指摘・P0 監査）。固定部分は 56 バイト
+    // （A03）。固定部分は 56 バイト
     // （シグネチャからで数えて）のため `record_size` は 44 以上でなければ
     // ならない。
     let record_size = read_u64_le(bytes, zip64_eocd_offset + 4, "zip64 EOCD レコードサイズ")?;
@@ -619,11 +593,11 @@ fn parse_zip64_extra(extra: &[u8]) -> Result<Vec<u64>, NpyError> {
 /// central directory エントリ名から npz キー（末尾 `.npy` を除いたもの）
 /// を導出する。
 ///
-/// 末尾 `.npy` の有無を無視して正規化する（旧実装）と、`"a"` と
-/// `"a.npy"` のように異なるメンバ名が同一キーへ縮退し得た
+/// 末尾 `.npy` の有無を無視して正規化すると、`"a"` と
+/// `"a.npy"` のように異なるメンバ名が同一キーへ縮退し得る
 /// （`write_npz_bytes` は常にキーへ `.npy` を 1 回付与するため
 /// 自前書き出し→読み込みの往復では起きないが、外部で組み立てた ZIP
-/// を読む経路では起き得る。PR #2318 レビュー指摘・P1）。`.npy`
+/// を読む経路では起き得る）。`.npy`
 /// サフィックスを持たないメンバ名は npz の実体ではない（`np.savez` は
 /// すべてのメンバへ `.npy` を付与する）ため拒否し、キー導出を
 /// `write_npz_bytes` の逆写像として全単射に保つ。
@@ -662,8 +636,7 @@ fn local_size_field_matches(local_field: u32, actual: u64) -> bool {
 /// 検証は行わない（それは [`read_member_bytes`] が担う）。本関数は
 /// `read_npz_bytes` の 1.5 パス目が central directory の宣言範囲・他
 /// メンバとの重なりを判定するためだけに、local header の固定長部分
-/// （シグネチャ・name/extra 長）のみを読む（A03。PR #2318 レビュー
-/// 指摘・P0）。
+/// （シグネチャ・name/extra 長）のみを読む（A03）。
 fn member_data_range(bytes: &[u8], entry: &CentralDirEntry) -> Result<(usize, usize), NpyError> {
     let local_offset = usize::try_from(entry.local_header_offset)
         .map_err(|_| NpyError::InvalidZip("local header offset が usize 範囲を超える"))?;
@@ -697,7 +670,7 @@ fn member_data_range(bytes: &[u8], entry: &CentralDirEntry) -> Result<(usize, us
 /// `Tensor<f32>` として解釈する。構造的検証・伸長・CRC 検証自体は
 /// [`read_member_bytes`] に委譲し、本関数は npy 解釈のみを担う
 /// （ディレクトリエントリも [`read_member_bytes`] 側の検証を共用する
-/// ため。PR #2318 レビュー指摘・P2）。
+/// ため）。
 fn read_member(bytes: &[u8], entry: &CentralDirEntry) -> Result<Tensor<f32>, NpyError> {
     let decompressed = read_member_bytes(bytes, entry)?;
     read_npy_bytes(&decompressed)
@@ -732,7 +705,7 @@ fn read_member_bytes<'a>(
     // 異なる local header が指すデータを central directory 側のキー
     // として誤って受理してしまう（central directory の
     // `local_header_offset` を細工した ZIP で名前差し替え攻撃が成立
-    // する。A03。PR #2318 レビュー指摘・P0）。
+    // する。A03）。
     if local_name_bytes != entry.name.as_bytes() {
         return Err(NpyError::InvalidZip(
             "local header のファイル名が central directory と不一致",
@@ -743,8 +716,7 @@ fn read_member_bytes<'a>(
     // `local_header_offset` の先の local header が「名前は central
     // directory と同じだが method／flags／CRC／サイズだけ異なる」よう
     // 細工されたケースを見逃す（central directory を正として読み進める
-    // 設計を裏から崩す改ざんが成立し得る。A03。PR #2318 レビュー
-    // 指摘・P0）。サイズは zip64 プレースホルダ（`0xFFFFFFFF`。
+    // 設計を裏から崩す改ざんが成立し得る。A03）。サイズは zip64 プレースホルダ（`0xFFFFFFFF`。
     // `np.savez` が zip64 を使う場合の local header の仕様）のみ例外的に
     // 許容する（本ファイル冒頭 doc コメント参照）。
     if local_flags != entry.flags {
@@ -793,8 +765,7 @@ fn read_member_bytes<'a>(
     // npy ヘッダ・shape の検証（`read_npy_bytes`）前に全体を複製しない
     // （`compressed` は既に `slice_at` で `bytes` の実サイズ範囲内である
     // ことを検証済みだが、検証前の無条件複製そのものが不要なメモリ
-    // 確保でありコストとなる。A03/A04/A05。PR #2318 レビュー指摘・
-    // P0）。DEFLATE（method=8）は伸長结果を新規に確保する必要がある
+    // 確保でありコストとなる。A03/A04/A05）。DEFLATE（method=8）は伸長结果を新規に確保する必要がある
     // ため `inflate` 側でのみ確保する。
     let decompressed: std::borrow::Cow<'_, [u8]> = match entry.method {
         0 => {
@@ -823,10 +794,8 @@ fn read_member_bytes<'a>(
 /// 長を求め、読み込み側（`read_npz_bytes`）が課す伸長後サイズ上限
 /// （メンバ単体は `MAX_MEMBER_DECOMPRESSED_BYTES`・累積は
 /// `MAX_TOTAL_DECOMPRESSED_BYTES`）を同じ定数・同じ判定式で事前に適用
-/// する（PR #2318 レビュー指摘・P2〈npz.rs:848。npz の合計伸長後サイズ
-/// 上限を書き出し側が検証しておらず、小さいテンソルを複数渡すと合計が
-/// 上限を超えても `save_npz` は成功し `load_npz` が
-/// `DecompressedSizeExceeded` で失敗していた〉の是正）。
+/// する（書き出し側が検証しないと、小さいテンソルを複数渡して合計が上限を超えても `save_npz` は成功し、
+/// `load_npz` が `DecompressedSizeExceeded` で失敗する）。
 ///
 /// `Tensor` の実データを一切受け取らない純粋関数であるため、境界値
 /// （メンバ単体・累積ともに「ちょうど上限」は成功・「上限+1」は拒否）を

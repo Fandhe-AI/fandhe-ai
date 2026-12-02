@@ -1,31 +1,18 @@
-//! NumPy 互換フォーマット（`.npy`／`.npz`）の読み書き（イシュー #2189・
-//! 親 #2131）。
+//! NumPy 互換フォーマット（`.npy`／`.npz`）の読み書き。
 //!
-//! 本モジュールは `Tensor<f32>` を NumPy の `.npy`（単一配列）・`.npz`
-//! （ZIP コンテナに複数配列をまとめたもの）形式で保存・読み込みする
-//! ためのホスト側専用 IO を提供する。完全自作コア方針（REQ-1・
-//! `.claude/rules/coding-rust.md`）に従い、`tensor-core` の直接依存は
-//! `half` のみであるため、ZIP コンテナの解析（EOCD／zip64／central
-//! directory／local header）・CRC-32・DEFLATE 伸長はすべて本クレート
-//! 内で自作する（依存追加なし）。
+//! `Tensor<f32>` を NumPy の `.npy`（単一配列）・`.npz`（ZIP コンテナに複数配列をまとめたもの）形式で
+//! 保存・読み込みするホスト側専用 IO。完全自作コア方針（REQ-1・`.claude/rules/coding-rust.md`）に従い、
+//! `tensor-core` の直接依存は `half` のみで、ZIP 解析（EOCD／zip64／central directory／local header）・
+//! CRC-32・DEFLATE 伸長はすべて本クレート内で自作する。GPU カーネル・`BackendOps`／`Op` とは無関係な、
+//! ホスト常駐 `Tensor<f32>` に閉じた IO で、`autodiff`・`backend-*` に新たな契約を課さない。
 //!
-//! GPU カーネル・`BackendOps`／`Op`（演算グラフ）とは無関係な、
-//! ホスト常駐 `Tensor<f32>` に閉じた IO であり、`autodiff`・
-//! `backend-*` に新たな契約を課さない。
+//! facade へは `fandhe_ai::interop::npy` で公開済み（承認形は `docs/tensor-core-npy-npz-io-decision.md` §10.4。
+//! パス版 4 関数と `NpyError` の純再エクスポートのみで、バイト列版は公開しない）。`Tensor` への inherent
+//! メソッドは追加しない（facade が `Tensor` を再エクスポートしているため、inherent メソッドはそれだけで
+//! facade の公開面を広げてしまう。`crates/facade/src/lib.rs::NpyIoHoldDoctestGuard` が検出する）。
 //!
-//! **facade へは `fandhe_ai::interop::npy` で公開済み**（イシュー #2590。
-//! 承認形は `docs/tensor-core-npy-npz-io-decision.md` §10.4。パス版 4 関数と
-//! `NpyError` の純再エクスポートのみで、バイト列版は公開しない）。#2156
-//! （RNG 確率分布サンプラー）の前例に倣い、`Tensor` への inherent メソッドは
-//! 引き続き追加しない（facade が `pub use fandhe_ai_tensor_core::{...,
-//! Tensor, ...};` で `Tensor` を再エクスポートしているため、inherent メソッドは
-//! それだけで facade の公開面を広げてしまう。`docs/rng-distributions-
-//! generator-decision.md:28` 参照。`crates/facade/src/lib.rs::
-//! NpyIoHoldDoctestGuard` が検出する）。
-//!
-//! 外部フォーマット（ファイル）を扱うため、形式不正・非対応 dtype・
-//! 改ざん・巨大サイズ宣言はすべて確保の前に検証し fail-closed で
-//! 拒否する（`.claude/rules/security.md` A03/A04/A05/A08）。
+//! 外部フォーマット（ファイル）を扱うため、形式不正・非対応 dtype・改ざん・巨大サイズ宣言はすべて
+//! 確保の前に検証し fail-closed で拒否する（`.claude/rules/security.md` A03/A04/A05/A08）。
 
 pub mod crc32;
 pub mod inflate;
@@ -130,8 +117,7 @@ pub enum NpyError {
     /// 確保することはない（`crates::io::npz::MAX_MEMBER_DECOMPRESSED_
     /// BYTES`／`MAX_TOTAL_DECOMPRESSED_BYTES`。`inflate::inflate` の
     /// 圧縮比検査〈`InvalidDeflate`〉とは別軸の絶対上限。
-    /// `.claude/rules/security.md` A03/A04/A05。PR #2318 レビュー
-    /// 指摘・P0）。
+    /// `.claude/rules/security.md` A03/A04/A05）。
     DecompressedSizeExceeded { len: u64, max: u64 },
 }
 
