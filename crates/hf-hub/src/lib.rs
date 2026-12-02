@@ -1,50 +1,21 @@
 //! Hugging Face Hub 連携の補助クレート（repo_id・revision の検証、revision 解決、ファイル一覧）。
 //!
-//! 第三者の `hf-hub` クレートとは無関係である（本クレートの公開名は `fandhe-ai-hf-hub`）。
+//! 第三者の `hf-hub` クレートとは無関係（公開名は `fandhe-ai-hf-hub`）。設計は `docs/hf-hub-integration-design.md`。
 //!
-//! # 役割と責務境界
-//!
-//! - 本クレートは HF Hub の `repo_id`・revision の検証と、将来の解決・取得処理を担う
-//!   （`docs/hf-hub-integration-design.md` §2.1・§9.2）。
-//! - キャッシュへの書き込み・sha256 pin 検証・safetensors 読込は facade の
-//!   [`fandhe_ai::model`] に任せ、本クレートは独自にファイル I/O をしない。
-//!   ファイル本体の取得は将来 `ModelRegistry::download_with` と呼び出し側の sha256 pin に委ねる。
-//! - 依存方向は hf-hub → facade の一方向のみ。`docs/compat-api-scope.md` §0 の (b) に従い、
-//!   `docs/compat-api-scope.md` §0 の限定例外として、公開面（`tests/api_surface.rs` の
-//!   `EXPECTED_LIB_PUBLIC`）に限りサポート対象とする。facade の公開 API だけに依存し、内部クレートへ
-//!   直接依存しない。facade は本クレートに依存しない。
-//! - crates.io へは 0.14.0 で facade と lockstep 公開する予定（承認 #3771）。private／gated repo は
-//!   非対応（fail-closed。§4.1）。
-//!
-//! # 実装範囲（イシュー #3131・#3394）
-//!
-//! - [`HfHub::resolve_revision`]・[`HfHub::list_files`]（公開。#3394）: branch／tag の commit sha への
-//!   固定とファイル一覧を、本番の転送層 `UreqJsonTransport`（第 11 区分 `ureq`・`cfg(unix)`。#3393）
-//!   経由で行う。接続先は `https://huggingface.co` 固定・リダイレクト非追従・認証トークンなし。
-//!   `docs/hf-hub-integration-design.md` §9.14・§9.15。
-//! - `HfHub::download`（crate 内限定）: commit sha 固定の `model.safetensors` を facade の
-//!   `download_with` で取得する。sha256 pin（[`fandhe_ai::model::Sha256Pin`]）は必須引数で、キャッシュ書き込み・
-//!   pin 検証は facade が担う。`name` = `hf--<namespace>--<repo>`・`version` = commit sha。
-//!
-//! # 残留リスク
-//!
-//! facade の `download_with` はリダイレクトを `https` 限定で追従するがホスト allowlist は持たない
-//! （設計 §4.2 (b-1)／(b-2)・§9.10 A10）。sha256 pin は内容の真正性しか保証せず接続先を制限しない
-//! ため、承認済みの facade allowlist 機構が入るまで取得経路（`HfHub::download`）は公開せず
-//! crate 内限定（`pub(crate)`）とする（fail-closed）。facade 公開面の拡張は別承認。
-//! JSON 取得（revision 解決・一覧）は追従せず拒否するため、この残留リスクの対象外である。
-//!
-//! # dtype
-//!
-//! bf16／f16 のチェックポイントも `download` 自体は成功しうる（facade の公開前検証は dtype 非依存）が、
-//! `ModelRegistry::load` は F32 限定契約のため読込時に fail-closed になる（設計 §3.4・
-//! `docs/facade-safetensors-exposure-decision.md` §11）。非 unix では facade 側が `Unsupported` を返す。
-//!
-//! # 検証規則の暫定性
-//!
-//! [`HfRepoId`]・[`Revision`] の文字集合・長さ上限は外部仕様確認（§9.6）前の暫定値で、
-//! fail-closed に厳しめへ倒している（後から緩めるのは非破壊、厳しくするのは破壊的なため）。
-//! エラーには入力値を含めない（資格情報付き URL 等の誤入力を漏らさないため）。
+//! - 責務: `repo_id`・revision の検証と、revision 解決・ファイル一覧・取得。独自にファイル I/O をしない
+//!   （キャッシュ書き込み・sha256 pin 検証・safetensors 読込は facade の [`fandhe_ai::model`]）。
+//! - 依存: hf-hub → facade の一方向で、facade の公開 API だけを使う。公開面（`tests/api_surface.rs` の
+//!   `EXPECTED_LIB_PUBLIC`）に限りサポート対象（`docs/compat-api-scope.md` §0 の (b)）。
+//! - 公開: [`HfHub::resolve_revision`]・[`HfHub::list_files`]。接続先は `https://huggingface.co` 固定・
+//!   リダイレクト非追従・認証トークンなし（転送層は `UreqJsonTransport`・`cfg(unix)`）。private／gated repo は非対応（fail-closed）。
+//! - 非公開: `HfHub::download`（crate 内限定）は commit sha 固定の `model.safetensors` を facade の `download_with` で取得する。
+//!   sha256 pin（[`fandhe_ai::model::Sha256Pin`]）は必須。`name` = `hf--<namespace>--<repo>`・`version` = commit sha。
+//! - 残留リスク: `download_with` は https 限定でリダイレクトを追従するがホスト allowlist を持たず、sha256 pin は
+//!   接続先を制限しない。allowlist が入るまで `download` は `pub(crate)` に留める（公開面の拡張は別承認）。
+//!   JSON 取得（解決・一覧）は追従せず拒否するため対象外。
+//! - dtype: bf16／f16 も `download` は成功しうるが、`ModelRegistry::load` は F32 限定で読込時に fail-closed。非 unix では `Unsupported`。
+//! - 入力検証: [`HfRepoId`]・[`Revision`] の文字集合・長さ上限は暫定で厳しめ（緩めるのは非破壊、厳しくするのは破壊的）。
+//!   エラーに入力値を含めない（資格情報付き URL 等の誤入力を漏らさないため）。
 
 use std::fmt;
 
