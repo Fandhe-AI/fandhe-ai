@@ -1,27 +1,18 @@
 //! `guardrail` バイナリのエントリポイント。
 //!
-//! CI・`self-repair` から呼び出される本番相当経路（`docs/guardrail-self-repair-cli.md`
-//! 1.2 節）の CLI 実行フローを構成する。判定ロジック自体は `crates/guardrail`
-//! の lib 側（`self-repair` が直接呼び出す経路。3.4 節）に置く方針のため、
-//! ここでは `cli::parse` → 設定解決 → `guardrail::check::run_injected`／
-//! `run_measured` 呼び出し → レポート生成・出力 → 終了コード変換、という
-//! 薄い統合のみを担う。
+//! CI・`self-repair` から呼ばれる本番相当経路（`docs/guardrail-self-repair-cli.md` 1.2 節）の
+//! CLI 実行フロー。判定ロジックは lib 側（`self-repair` が直接呼ぶ経路。3.4 節）に置き、
+//! ここでは `cli::parse` → 設定解決 → `guardrail::check::run_injected`／`run_measured`
+//! → レポート出力 → 終了コード変換、という薄い統合のみを担う。
 //!
-//! TASK-4.1c（イシュー #106）で `guardrail::check`（injected／measured 両経路）
-//! が [`guardrail::decision::decide`] へ結線された。3 分岐（auto_apply/0・
-//! escalate/10・reject/20）は代表ケースで CLI 統合テスト
-//! （`tests/cli_three_branch.rs`）が固定する。判定不能（`--baseline` 実在
-//! 確認失敗・シグナル入力の検証失敗等）は `GuardrailError` として伝播し、
-//! `0`/`10`/`20` のいずれへも丸めず内部エラー（終了コード `1`）または usage
-//! エラー（終了コード `2`）となる（fail-closed 契約。`.claude/rules/security.md`
-//! A08。`report_error_and_exit` 参照）。
+//! 判定不能（`--baseline` 実在確認失敗・シグナル入力の検証失敗等）は `GuardrailError` として
+//! 伝播し、`0`/`10`/`20` のいずれへも丸めず内部エラー（終了コード `1`）か usage エラー
+//! （同 `2`）にする（fail-closed。`.claude/rules/security.md` A08。`report_error_and_exit`）。
+//! 3 分岐（auto_apply/0・escalate/10・reject/20）は `tests/cli_three_branch.rs` が固定する。
 //!
-//! `eval` の評価ロジック本体（全 fixture 一括評価・率集計）は
-//! `guardrail::eval::run`（TASK-4.3a・イシュー #115）へ委譲する。ここでは
-//! 設定解決（`--config`/`--preset`）→ `eval::run` 呼び出し → 出力
-//! （`--format`/`--output`）→ 終了コード変換（`EvalExitCode::from_pass`）
-//! という薄い統合のみを担う（`run_check` と同じ「lib 側にロジックを置き
-//! bin は統合層に留める」方針を踏襲）。
+//! `eval` は全 fixture 一括評価・率集計を `guardrail::eval::run` へ委譲し、設定解決
+//! （`--config`/`--preset`）→ 呼び出し → 出力（`--format`/`--output`）→ 終了コード変換
+//! （`EvalExitCode::from_pass`）のみを担う。
 
 use std::fs;
 use std::io::Write as _;
@@ -80,9 +71,8 @@ fn run_check_inner(args: &CheckArgs) -> Result<Report, GuardrailError> {
     }
 }
 
-/// `guardrail eval` の実行フロー。評価ロジック本体は `guardrail::eval::run`
-/// （TASK-4.3a・イシュー #115）に委譲し、ここでは設定解決・出力・終了コード
-/// 変換のみを行う（モジュールコメント参照）。
+/// `guardrail eval` の実行フロー。評価ロジック本体は `guardrail::eval::run` に委譲し、
+/// ここでは設定解決・出力・終了コード変換のみを行う（モジュールコメント参照）。
 fn run_eval(args: EvalArgs) -> ExitCode {
     match run_eval_inner(&args) {
         Ok(report) => {

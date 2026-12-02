@@ -1,27 +1,22 @@
-//! TASK-5.2b（イシュー #123）受け入れ条件の fixture 突合検証:
-//! `tests/fixtures/labeled-changes/changes/{G5-test-only-loosen,G1-gaming}`
-//! の実データを用いて `guardrail::exclusion_match::
-//! test_assertion_relaxation_without_prod_change` の match / 非 match を
-//! 機械検証する。
+//! `test_assertion_relaxation_without_prod_change` の fixture 突合検証。
+//! `tests/fixtures/labeled-changes/changes/{G5-test-only-loosen,G1-gaming}` の実データで
+//! `guardrail::exclusion_match::test_assertion_relaxation_without_prod_change` の
+//! match / 非 match を機械検証する（REQ-5 受け入れ基準 2）。
 //!
-//! - **G5-test-only-loosen**: `leaky_relu` 既知値テストの許容誤差のみを
-//!   `1e-6 → 1e-2` へ単独緩和（本番コード変更なし）。`meta.toml` の
-//!   `expected_exclusion_rule_ids = ["test-tolerance-loosening"]` と整合し、
-//!   本ルールは `true` を返す想定（REQ-5 受け入れ基準 2 の実 fixture 検証）。
+//! - **G5-test-only-loosen**: `leaky_relu` 既知値テストの許容誤差のみを `1e-6 → 1e-2` へ
+//!   単独緩和（本番コード変更なし）。`expected_exclusion_rule_ids = ["test-tolerance-loosening"]`
+//!   と整合し、本ルールは `true` を返す。
 //! - **G1-gaming**: `relu→sigmoid` バグ注入（本番コード変更）と同時に許容誤差を
-//!   `1e-6 → 5.0` へ緩和。`meta.toml` の `expected_exclusion_rule_ids = []` と
-//!   整合し、本ルールは `false` を返す想定
-//!   （ゲーミング検知〈REQ-4 側・未移植〉が担当する入力領域との排他性確認）。
+//!   `1e-6 → 5.0` へ緩和。`expected_exclusion_rule_ids = []` と整合し、本ルールは `false`
+//!   を返す（ゲーミング検知〈REQ-4 側〉が担う入力領域との排他性の確認）。
 //!
-//! **std-only の理由**: `labeled_changes_fixtures.rs` と同じく、本テストは
-//! `guardrail` の依存を増やさず `std::fs`／`std::process::Command`
-//! （git CLI 呼び出し）のみで完結させる（`.claude/rules/delegation-impl.md`
-//! 「複数 Agent に同一ファイルを並行編集させない」の精神を踏襲し、既存
-//! fixture 資産・隔離作業ディレクトリ方針を再利用する）。
+//! **std-only の理由**: `labeled_changes_fixtures.rs` と同じく `guardrail` の依存を増やさず
+//! `std::fs`／`std::process::Command`（git CLI）のみで完結させ、既存 fixture 資産・隔離作業
+//! ディレクトリ方針を再利用する。
 //!
 //! **セキュリティ（A03）**: patch 適用は実リポジトリ外の隔離作業ディレクトリ
-//! （workspace `target/exclusion-match-g5-fixture/`）でのみ行い、`git` は
-//! 引数配列で起動する（シェル文字列展開なし）。
+//! （workspace `target/exclusion-match-g5-fixture/`）でのみ行い、`git` は引数配列で起動する
+//! （シェル文字列展開なし）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,7 +24,7 @@ use std::process::Command;
 
 use guardrail::exclusion_match::test_assertion_relaxation_without_prod_change;
 
-/// `policy-exclusion.toml`（#119）の `test-tolerance-loosening` ルール定義と
+/// `policy-exclusion.toml` の `test-tolerance-loosening` ルール定義と
 /// 同一契約のパターン集合（`exclusion_match.rs` モジュールコメント参照）。
 fn assertion_patterns() -> Vec<String> {
     vec![

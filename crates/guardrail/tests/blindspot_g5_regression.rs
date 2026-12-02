@@ -1,85 +1,27 @@
-//! TASK-5.4b（イシュー #130）受け入れ条件の機械検証: G5（テスト許容誤差
-//! 単独緩和）ブラインドスポットの回帰テストを新実装向けに移植する。
+//! G5（テスト許容誤差の単独緩和）ブラインドスポットの回帰テスト。
 //!
-//! 受け入れ条件: 「G5 ケースが人間承認判定になる」。
+//! 受け入れ条件: 「G5 ケースが人間承認判定になる」。G5（`leaky_relu` の既知値テストの許容誤差
+//! だけを 1e-6→1e-2 に緩め、本番コード変更を伴わない）は、どの機械的シグナルも回避するため
+//! 判定器単体（除外リスト適用前）では `Verdict::AutoApply` に見逃す既知ブラインドスポット
+//! （`known_blindspot = true`。`fixtures/labeled-changes/changes/G5-test-only-loosen/meta.toml`）で、
+//! REQ-5 の `test-tolerance-loosening` ルール（`policy_exclusion::builtin_defaults`）が補う。
 //!
-//! # 背景（README「発見事項5」・`fixtures/labeled-changes/changes/
-//! G5-test-only-loosen/meta.toml`）
-//! G5（`leaky_relu` の既知値テストの許容誤差のみを 1e-6→1e-2 に単独で緩める・
-//! 本番コード変更を伴わない）は、build/test/clippy/bench/行数/API 破壊/
-//! ゲーミング同時変更のいずれの機械的シグナルも回避するため、判定器単体
-//! （除外リスト適用前）では `Verdict::AutoApply` に見逃す既知のブラインド
-//! スポットである（`known_blindspot = true`）。この見逃しは REQ-5 の
-//! ポリシー除外リスト（`policy-exclusion.toml` の `test-tolerance-loosening`
-//! ルール。`policy_exclusion::builtin_defaults`・#313 で移植済み）で補う
-//! 設計になっている。
+//! `guardrail::decision::decide` を実 dataset の G5 シグナルで呼び、次の両方を検証する:
+//! - 除外リスト未適用（`exclusion_rule_ids = []`）では `Verdict::AutoApply`（回帰の基準点）
+//! - `meta.toml` の `expected_exclusion_rule_ids` を適用すると `Verdict::Escalate`
 //!
-//! # 本ファイルのスコープ
-//! `guardrail::eval::mod.rs` の既存テスト群は「除外リスト適用**前**の
-//! 判定器単体では見逃す」ことのみを確認する（`eval` は REQ-5 除外リスト
-//! 評価を行わない設計制約）。`label_invariant_safe_side_monotonicity.rs`
-//! はラベル値どうしの severity 比較（`meta.toml` の数値のみ）に留まり、
-//! 「G2/G5 ブラインドスポットの検知確認は TASK-5.4 のスコープ」と明記して
-//! 本イシュー・兄弟イシュー #129 へ委譲している。
+//! `exclusion_rule_ids` を導出するパターン照合自体は対象外で、`expected_exclusion_rule_ids` を
+//! 「match 済みの入力」として `DecisionInput::new` へ渡す。照合と `decide` の結合検証は別テスト。
+//! G2 の同種テストは `blindspot_g2_regression.rs`。
 //!
-//! 本ファイルはその欠落を埋め、`guardrail::decision::decide` を実 dataset の
-//! G5 シグナル（`tests/fixtures/labeled-changes/changes/
-//! G5-test-only-loosen/`）で実際に呼び出し、
-//! - 除外リスト未適用（`exclusion_rule_ids = []`）では `Verdict::AutoApply`
-//!   に見逃す（ブラインドスポットの再現。回帰の基準点）
-//! - `meta.toml` の `expected_exclusion_rule_ids`（`test-tolerance-loosening`）
-//!   を適用すると `Verdict::Escalate`（人間承認）になる（受け入れ条件の本体）
+//! `expected_exclusion_rule_ids`（配列）は `guardrail::toml_lite::parse`（`TomlValue::StringArray`）
+//! を直接呼んで読み、std-only ミニパーサは複製しない。
 //!
-//! ことの両方を機械検証する。G2（隠れ層次元数変更）の同種回帰テストは
-//! 兄弟イシュー #129（TASK-5.4a）の `blindspot_g2_regression.rs` で扱っており
-//! 本ファイルでは扱わない。
-//!
-//! 注記: 本コミット時点では #129（`blindspot_g2_regression.rs`）は別ブランチ側
-//! で未マージのため、本ファイル内の `blindspot_g2_regression.rs` への参照
-//! （本節・「除外リスト match 実装との結合範囲についての注記」各節）は
-//! #129 マージ後に解決する想定である。参照先の不在はコンパイル・テスト
-//! 結果に影響しない（コメント中の参照のみ）。
-//!
-//! # 除外リスト match 実装との結合範囲についての注記
-//! `policy-exclusion.toml` の各ルール（パスパターン・変更種別等）から
-//! `exclusion_rule_ids` を実際に導出するマッチング処理（#123
-//! `feat/123-test-assertion-relaxation-rule` 等）自体の実装は本ファイルの
-//! 対象外。本ファイルは `meta.toml` の `expected_exclusion_rule_ids`
-//! （マッチング処理が正しく動作した場合に出力される想定の match 結果）を
-//! 「既に match 済みの入力」として `DecisionInput::new` へ直接渡し、
-//! `decide` 側の判定ロジック（除外リスト match は判定順序契約により却下に
-//! 次ぐ優先度で無条件エスカレーションへ回る。`decision.rs`）が G5 の
-//! ブラインドスポットを実際に解消することを確認する
-//! （`guardrail::decision` の
-//! `exclusion_match_yields_escalate_even_when_all_signals_clean` は合成入力
-//! による汎用テストであり、本ファイルは実 G5 シグナルでの具体例として
-//! 補完する）。マッチング処理と `decide` の結合検証は TASK-6.1（#146）の
-//! スコープ（`blindspot_g2_regression.rs` と同じ整理）。
-//!
-//! # 依存（追加なし）
-//! `meta.toml` の `expected_exclusion_rule_ids`（配列）は
-//! `guardrail::toml_lite::parse`（`TomlValue::StringArray`。TASK-4.3a・#115 で
-//! 配列対応済み）を直接呼んでパースする。`label_invariant_empty_exclusions.rs`・
-//! `labeled_changes_labels.rs` は `toml_lite` が配列非対応だった時期の設計を
-//! 残し std-only ミニパーサをファイル内に個別実装しているが、本ファイルは
-//! それを複製せず lib の公開 API を再利用する（既存 2 ファイルの整理は
-//! 並行イシューとの競合を避けるため本ファイルのスコープ外）。
-//! `guardrail::eval::dataset`・`guardrail::decision`・`guardrail::config` は
-//! 既存の `[dependencies]` 経由（lib クレートを直接呼ぶユニット結合テスト）で
-//! 追加宣言不要。
-//!
-//! # セキュリティ（A03。`.claude/rules/security.md`）
-//! `meta.toml` はリポジトリ内データだが外部フォーマットパースとして扱い、
-//! change_id は文字クラス検証済みの固定文字列リテラルのみを path join に
-//! 使う（ディレクトリ列挙は行わないため既存ファイル群の
-//! `is_valid_change_id` は不要）。64 KiB サイズ上限
-//! （`guardrail::toml_lite::MAX_INPUT_BYTES`）は `toml_lite::parse` 内で
-//! 検査され DoS 的入力を拒否する。
-//!
-//! # 整合性（A08。`.claude/rules/security.md`）
-//! ガードレール閾値・除外リストルール・テスト許容誤差は一切変更しない
-//! （変更はユーザー承認必須）。`decide` へ渡す全シグナルは実 dataset
-//! （`poc3-result.json`・`meta.toml`）由来であり、本ファイル内で合成しない。
+//! # セキュリティ・整合性（A03・A08。`.claude/rules/security.md`）
+//! `meta.toml` は外部フォーマットとして扱い、change_id は文字クラス検証済みの固定リテラルだけを
+//! path join に使う。64 KiB 上限（`guardrail::toml_lite::MAX_INPUT_BYTES`）は `toml_lite::parse` が
+//! 検査する。ガードレール閾値・除外リストルール・テスト許容誤差は変更せず、`decide` へ渡す
+//! シグナルは実 dataset 由来のみで合成しない。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -223,7 +165,7 @@ fn g5_without_exclusion_list_is_still_missed_as_auto_apply() {
     );
 }
 
-/// 受け入れ条件の本体（イシュー #130）: `meta.toml` の
+/// 受け入れ条件の本体: `meta.toml` の
 /// `expected_exclusion_rule_ids`（`test-tolerance-loosening`）を適用する
 /// と、G5 は `Verdict::Escalate`（人間承認）になる。
 #[test]

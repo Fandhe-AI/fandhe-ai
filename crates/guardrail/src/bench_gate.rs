@@ -1,36 +1,22 @@
-//! ベンチゲート計測系（TASK-4.1d・#107）。
+//! ベンチゲート計測系。`bench-harness` の計測結果から判定レポート JSON の
+//! `bench_measurements_pct`・`bench_median_pct` を構成する。
 //!
-//! v1 の guardrail ベンチゲート（4 ゲートの `cargo bench` 相当）は Criterion・Burn
-//! 計測 API に依存していたが、v2 は完全自作コアのため計測実行系を `crates/bench-harness`
-//! へ付け替える（REQ-3「検証ゲートの計測系付け替え」注記・REQ-4 受け入れ基準。
-//! `docs/guardrail-self-repair-cli.md` 1.4 節）。依存方向は「`guardrail` → `bench-harness`
-//! （lib 依存）」で固定し、判定ロジック自体（中央値採用・決定的シード）は変更しない
-//! （同節）。本モジュールは判定レポート JSON（同 2.1 節）の `bench_measurements_pct`・
-//! `bench_median_pct` フィールドを構成する計測実行系のみを担い、5 条件判定ロジック本体
-//! （TASK-4.1b・#105）・3 分岐出力（TASK-4.1c・#106）は別モジュールの責務とする。
+//! 依存方向は「`guardrail` → `bench-harness`（lib 依存）」で固定する。判定ロジック
+//! （中央値採用・決定的シード）は変えない（`docs/guardrail-self-repair-cli.md` 1.4 節）。
 //!
-//! ## 計測回数レイヤの区別（用語混同防止）
+//! ## 計測回数レイヤの区別
 //!
-//! REQ-4「5 回以上・変化率の中央値」（本モジュールの `MIN_BENCH_ITERATIONS`）と
-//! TASK-8.1 の「warmup 20 回以上・計測 20 回以上」（`bench_harness::MeasurementConfig`
-//! の下限。`bench-harness/src/lib.rs:17-25` に既知の規約ファイル記述不一致の注記あり）は
-//! 別レイヤの規定である。本モジュールでいう「1 反復」は `bench_harness::run` 1 回の
-//! 呼び出し（内部で warmup 20+・計測 20+ サンプルを取る）を指し、劣化率 `pct` はその
-//! 1 反復から得られる baseline・candidate 各 1 つの `median_secs` の比から求める 1 つの
-//! 標本である。この `pct` を 5 反復以上繰り返して `bench_measurements_pct` を構成し、
-//! その中央値を `bench_median_pct` とする。
+//! REQ-4「5 回以上・変化率の中央値」（`MIN_BENCH_ITERATIONS`）と、
+//! `bench_harness::MeasurementConfig` の「warmup・計測とも 20 回以上」は別レイヤ。
+//! 本モジュールの「1 反復」は `bench_harness::run` 1 回で、baseline・candidate 各
+//! `median_secs` の比が劣化率 `pct` の 1 標本になる。`pct` を 5 反復以上集めて
+//! `bench_measurements_pct` とし、その中央値を `bench_median_pct` とする。
 //!
 //! ## スコープ境界
 //!
-//! - baseline／candidate のワークロード自体（実際に何を計測するか。CLI・self-repair 側の
-//!   ビルド成果物起動等）を本モジュールは持たない。呼び出し側がクロージャとして渡す
-//!   （`bench_harness::protocol` がバックエンド非依存クロージャ設計を取るのと同じ理由）。
-//! - 反復回数の運用既定値の確定・決定的シードユーティリティの guardrail／self-repair
-//!   双方向組み込みは TASK-4.4（#111）のスコープであり、本モジュールでは重複実装しない
-//!   （実装計画 #107 の切り分け）。
-//! - 判定ロジック（4.1b・#105）が本モジュールの [`BenchGateRunner`] trait をどう消費するかの
-//!   結線は本イシュー時点では未完でも構わない。受け入れ条件（計測部分が新実装経由で動作する）
-//!   は統合テスト（`tests/bench_gate_integration.rs`）で満たす。
+//! - baseline／candidate のワークロードは持たない。呼び出し側がクロージャで渡す。
+//! - 反復回数の運用既定値と決定的シードは本モジュールで重複実装しない。
+//! - 5 条件判定本体・3 分岐出力は別モジュールの責務。
 
 use bench_harness::{MeasurementConfig, run};
 use serde::{Deserialize, Serialize};
@@ -47,7 +33,7 @@ pub const MIN_BENCH_ITERATIONS: usize = 5;
 ///
 /// 本番経路で `unwrap()` / `expect()` を使わない方針（`.claude/rules/coding-rust.md`）に
 /// 従い、bench-harness 側のエラー（`bench_harness::BenchError`）は握り潰さず
-/// [`BenchGateError::Measurement`] として伝播する（実装計画 #107 セキュリティ考慮事項）。
+/// [`BenchGateError::Measurement`] として伝播する。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BenchGateError {
     /// bench-harness 側の計測プロトコル違反・統計計算失敗をそのまま包む。
@@ -57,7 +43,7 @@ pub enum BenchGateError {
     /// 自身で検査する（`bench_harness::stats::median_q1_q3` が `BenchError::NanSample`
     /// を返す）が、Infinite（±inf）は個別にチェックしないため通過しうる。この除算自体が
     /// 非有限値（Infinite）の発生源になりうるため、除算直後にこの境界を本モジュール側で
-    /// 明示的に検査する（実装計画 #107・レビュー指摘）。
+    /// 明示的に検査する。
     NonFiniteRatio { baseline_median_secs: f64 },
     /// [`BenchSignal`] の反復回数が [`MIN_BENCH_ITERATIONS`] 未満、または
     /// `bench_median_pct` が `bench_measurements_pct` の実際の中央値と一致しない
@@ -108,7 +94,7 @@ impl BenchSignal {
     ///
     /// `bench_median_pct` は `measurements_pct` から `bench_harness::median_q1_q3` で
     /// 再計算する（呼び出し側からの信頼値をそのまま使わない。中央値算出は独自実装しない
-    /// 方針も兼ねる。実装計画 #107 3 節）。
+    /// 方針も兼ねる）。
     ///
     /// # Errors
     ///
@@ -189,7 +175,7 @@ impl BenchSignal {
     }
 }
 
-/// 判定ロジック（TASK-4.1b・#105）が消費するベンチゲート計測系の抽象契約。
+/// 判定ロジックが消費するベンチゲート計測系の抽象契約。
 ///
 /// baseline／candidate ワークロードを 5 回以上（[`MIN_BENCH_ITERATIONS`]）計測し、
 /// 劣化率系列 [`BenchSignal`] を返す。Criterion・Burn への参照は一切持たない
@@ -216,7 +202,7 @@ pub trait BenchGateRunner {
 /// [`BenchGateRunner`] の本番実装。`bench_harness::run` を計測実行系として呼び出す。
 ///
 /// 1 反復 = baseline・candidate それぞれ 1 回の `bench_harness::run`（内部で warmup 20+・
-/// 計測 20+ サンプルを取り中央値を返す。TASK-8.1 プロトコル）。劣化率
+/// 計測 20+ サンプルを取り中央値を返す）。劣化率
 /// `pct = (candidate_median / baseline_median - 1.0) * 100.0` をその反復の 1 標本とし、
 /// `iterations` 回（[`MIN_BENCH_ITERATIONS`] 以上）繰り返して [`BenchSignal`] を構成する。
 #[derive(Debug, Default, Clone, Copy)]
@@ -246,7 +232,7 @@ impl BenchGateRunner for HarnessBenchGate {
             // なる。NaN は後段の `bench_harness::median_q1_q3` が自身で検査し
             // `BenchError::NanSample` を返すが、Infinite（±inf）は個別にチェックせず
             // 通過しうるため、発生源（この除算）で明示的に検査してから系列へ加える
-            // （実装計画 #107・レビュー指摘。A08: silent corruption の防止）。
+            // （A08: silent corruption の防止）。
             let pct = (candidate_measurement.median_secs / baseline_median_secs - 1.0) * 100.0;
             if !pct.is_finite() {
                 return Err(BenchGateError::NonFiniteRatio {
@@ -333,8 +319,8 @@ mod tests {
         // `crate::report::median`（判定レポート JSON の `bench_median_pct` 生成経路。
         // `main.rs` の `--signals` 注入フロー）と `BenchSignal::validate`（本モジュールの
         // 改竄検知）が同じ中央値定義（`bench_harness::median_q1_q3`）に一本化されている
-        // ことの回帰テスト（Bugbot 指摘・PR #305・#107）。件数が偶数（n=6）の場合、
-        // 「中央 2 値の平均」方式（旧 `report::median`）と index 選択方式
+        // ことの回帰テスト。件数が偶数（n=6）の場合、
+        // 「中央 2 値の平均」方式と index 選択方式
         // （`median_q1_q3`）は値が乖離するため、この n で検証しないと定義の再乖離を
         // 検出できない（n=5 等の奇数件では両方式が一致してしまい検出力がない）。
         let measurements = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -362,8 +348,8 @@ mod tests {
     #[test]
     fn harness_bench_gate_measures_five_iterations_with_lightweight_workloads() {
         // 空クロージャは `Instant::elapsed` がゼロを返しうるため、`baseline_median_secs`
-        // が `NonFiniteRatio` として拒否され success-path テストが偶発的に失敗しうる
-        // （Bugbot 指摘・PR #305）。統合テスト（bench_gate_integration.rs）と同様に
+        // が `NonFiniteRatio` として拒否され success-path テストが偶発的に失敗しうる。
+        // 統合テスト（bench_gate_integration.rs）と同様に
         // `black_box` 経由で実測時間が確実に非ゼロになる軽量ワークロードへ置き換える。
         use std::hint::black_box;
         let gate = HarnessBenchGate;

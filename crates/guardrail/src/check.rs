@@ -1,42 +1,24 @@
-//! `guardrail check` の計測・判定オーケストレーション本体（TASK-4.1c・
-//! イシュー #106）。
+//! `guardrail check` の計測・判定オーケストレーション本体。
 //!
-//! `main.rs`（バイナリ。統合層のみ）から呼ばれ、injected 経路（`--signals`）・
-//! measured 経路（本番相当計測）の両方を実装する。**いずれの経路も必ず
-//! [`crate::decision::decide`] を経由して [`Report`] を構築する**
-//! （`.claude/rules/security.md` A08「判定の迂回経路を作らない」。判定
-//! ロジックへの到達不能を修正するのが本イシューの目的そのもの — #103 の
-//! クローズ再検証コメント参照）。
+//! injected 経路（`--signals`）・measured 経路（本番相当計測）のどちらも、必ず
+//! [`crate::decision::decide`] を経由して [`Report`] を構築する
+//! （`.claude/rules/security.md` A08「判定の迂回経路を作らない」）。
 //!
-//! # スコープ境界（`.claude/rules/out-of-scope-tracking.md`）
-//! - **bench 実計測**: measured 経路では常に [`BenchSignal::NotRun`] を
-//!   構築する。CLI から起動できる bench ワークロードが v2 に未定義なため
-//!   （`bench_gate.rs` は呼び出し側クロージャ前提で未結線。CI 側の bench
-//!   ゲートは `verification-gate-bench.yml` に分離済み）。`decide()` は
-//!   `NotRun` を「逸脱なし」として扱うため（`decision.rs` テスト
-//!   `all_clean_yields_auto_apply` 参照）、bench 未計測でも auto_apply へ
-//!   到達できる。CLI 結線自体は別イシュー（親 #111 系）で扱う
-//! - **公開 API 破壊検出**: `crate::checks::api_stability` は PoC-3 パリティ
-//!   （`pub fn`/`pub struct`/`pub enum` の行シグネチャ比較）に留め、
-//!   `cargo public-api` 相当の意味論解析は行わない
+//! # スコープ境界
+//! - bench: CLI から起動できるワークロードが未定義なため、measured 経路は常に
+//!   [`BenchSignal::NotRun`] を構築する。`decide()` は `NotRun` を「逸脱なし」と扱う。
+//! - 公開 API 破壊検出: `crate::checks::api_stability` は行シグネチャ比較に留める。
 //!
 //! # 除外リスト評価の実行契約
-//! ポリシー除外リスト評価（[`EvaluationContext::from_repo`] →
-//! [`ExclusionEvaluation::evaluate`]）は measured 経路でゲート成否に**関わらず
-//! 必ず実行**する（REQ-5・security.md「取り込み判断の根拠を追跡可能にする」）。
-//! injected 経路（`--signals`）は diff 前提の評価であり実行できないため
-//! `exclusion_rule_ids` は常に空 `Vec` を渡す（機械判定器単体の契約検証パス
-//! という §1.1 の役割に整合）。
+//! [`EvaluationContext::from_repo`] → [`ExclusionEvaluation::evaluate`] は measured 経路で
+//! ゲート成否に**関わらず必ず実行**する（REQ-5。取り込み判断の根拠を追跡可能にする）。
+//! injected 経路は diff 前提の評価ができないため `exclusion_rule_ids` は常に空。
 //!
 //! # 信頼境界（measured 経路）
-//! [`run_measured`] は `--repo` で指定された対象リポジトリ上で
-//! `cargo build`/`cargo test --release`/`cargo clippy`（`crate::gates`）を
-//! 実際に**実行**する。つまり対象リポジトリのビルドスクリプト・テスト
-//! コード自体を実行する設計であり（v1・CI 側の bench ゲートと同等）、
-//! `guardrail check`（measured 経路）は運用者が検証意図を持つリポジトリ
-//! （CI・`self-repair` が扱う自リポジトリのワークツリー）のみを対象とする
-//! 前提に立つ。任意の未信頼リポジトリを `--repo` に指定して実行する運用は
-//! 想定しない。
+//! [`run_measured`] は `--repo` の対象上で `cargo build`/`cargo test --release`/`cargo clippy`
+//! （`crate::gates`）を**実行**する。対象のビルドスクリプト・テストが走るため、検証意図を
+//! 持つリポジトリ（CI・`self-repair` の自リポジトリ）だけを対象とし、未信頼リポジトリを
+//! `--repo` に指定する運用は想定しない。
 
 use std::path::Path;
 
@@ -104,13 +86,9 @@ pub fn run_injected(
         BenchSignal::Measured { median_pct } => median_pct,
         BenchSignal::NotRun => 0.0,
     };
-    // レポート上の `bench_measurements_pct` は `bench_median_pct` の算出元
-    // 系列である契約（§2.1「bench_median_pct は bench_measurements_pct の
-    // 中央値である」）を保つ。ゲート未全通過で `bench` を `NotRun` に強制
-    // した場合は計測自体が行われていないため、入力された
-    // `signals.bench_measurements_pct`（実行されなかった計測値）をレポート
-    // にそのまま転記せず空にする（Cursor Bugbot 指摘 #337
-    // discussion_r3738322999 対応）。
+    // `bench_measurements_pct` は `bench_median_pct` の算出元系列である契約（§2.1）を
+    // 保つ。ゲート未全通過で `bench` を `NotRun` に強制した場合は計測が行われていないため、
+    // 入力された `signals.bench_measurements_pct` はレポートへ転記せず空にする。
     let bench_measurements_pct = if all_passed {
         signals.bench_measurements_pct.clone()
     } else {
@@ -179,7 +157,7 @@ pub fn run_measured(
 /// [`run_measured`] の本体。`runner` を注入可能にすることで、
 /// `cargo build`/`test`/`clippy` を実起動せずに measured 経路の
 /// オーケストレーション（実行順序・`decide()` への到達・`Report` 合成）を
-/// 単体テストで固定できる（下記 `#[cfg(test)]` 参照。TASK-4.1c・イシュー #106）。
+/// 単体テストで固定できる（下記 `#[cfg(test)]` 参照）。
 ///
 /// 実行順序: `baseline` 実在確認 → 除外リスト評価（ゲート成否に関わらず
 /// 必ず実行。モジュール冒頭「除外リスト評価の実行契約」参照）→ 変更行数・
@@ -248,11 +226,9 @@ mod tests {
         let mut cmd = Command::new("git");
         cmd.args(args).current_dir(cwd);
         // 祖先プロセス（lefthook の pre-push フック等）から継承された
-        // `GIT_DIR`／`GIT_WORK_TREE` 等を除去する。除去しないと `current_dir`
-        // 指定を無視して呼び出し元プロセスのリポジトリ（本 worktree の
-        // `.git`）に対して動作してしまい、フィクスチャ用一時リポジトリの
-        // 隔離が壊れる（`exclusion_match::git_command` と同一方針。#337
-        // レビュー対応時に発覚した並行 push 環境下でのテストフレーク）。
+        // `GIT_DIR`／`GIT_WORK_TREE` 等を除去する。残すと `current_dir` を無視して
+        // 呼び出し元のリポジトリに作用し、フィクスチャ用一時リポジトリの隔離が壊れる
+        // （`exclusion_match::git_command` と同一方針）。
         for (key, _) in std::env::vars() {
             if key.starts_with("GIT_") {
                 cmd.env_remove(key);

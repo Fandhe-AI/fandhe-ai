@@ -1,47 +1,17 @@
-//! 5 回以上計測の中央値を判定入力（[`crate::decision::BenchSignal`]）へ変換する結線
-//! （TASK-4.4a・イシュー #112・REQ-4）。
+//! 5 回以上計測の中央値を判定入力（[`crate::decision::BenchSignal`]）へ変換する結線（REQ-4）。
 //!
-//! REQ-4 受け入れ基準（`docs/spec/04-requirements.md` L116）は「ベンチマーク計測は
-//! 5 回以上実施し、変化率の中央値を採用すること。**単発計測での閾値判定は行わないこと**」
-//! と定める。[`crate::decision`]（TASK-4.1c・#106）の `BenchSignal::Measured` は既に
-//! 計測済みの `median_pct: f64` を受け取る受け口であり、回数下限の強制自体は
-//! 「#105／#107 の計測系〈bench-harness 付け替え〉が担う契約」とドキュメントされている
-//! （`crates/guardrail/src/decision.rs` の `BenchSignal` ドキュメント参照）。本モジュールは
-//! その「回数下限・有限性の検証」を実装し、検証を通過した劣化率系列からのみ
-//! `BenchSignal::Measured` を構築できる唯一の公開経路を提供する。
+//! REQ-4 受け入れ基準（`docs/spec/04-requirements.md`）は「ベンチマーク計測は 5 回以上実施し、
+//! 変化率の中央値を採用すること。**単発計測での閾値判定は行わないこと**」と定める。
+//! [`crate::decision`] の `BenchSignal::Measured` は計測済みの `median_pct: f64` を受け取る
+//! だけなので、本モジュールが回数下限・有限性を検証し、通過した劣化率系列からのみ
+//! `BenchSignal::Measured` を構築できる唯一の公開経路を提供する。`Measured` の構築元を
+//! 本モジュールに限るのは運用上の契約で、型レベルでは強制していない。
 //!
-//! # 依存関係・中央値定義の一元化
+//! # 中央値定義の一元化
 //!
-//! 中央値の算出は本モジュールで独自実装せず、[`bench_harness::median_q1_q3`]
-//! （median-of-halves 方式。PoC-v2-1 実測踏襲）を唯一の定義として呼び出す
-//! （`.claude/rules/coding-rust.md`「バックエンド間許容誤差の定義を単独変更しない」と
-//! 同種の「定義の二重管理防止」。計画書 §3.2）。
-//!
-//! # 未マージ PR との関係（実装時点の既知事項。イシュー #112 計画書 §2）
-//!
-//! 実装時点（イシュー #112）で `crates/guardrail` には以下 3 件の未マージ PR が並行して
-//! 存在し、いずれも main 未マージのため本モジュールはそれらのファイルを編集・依存しない
-//! （`.claude/rules/delegation-impl.md`「複数 Agent に同一ファイルを並行編集させない」の
-//! 趣旨を踏襲し、未マージ PR のファイルとの衝突を避ける）:
-//!
-//! - PR #303（TASK-4.1a・CLI 骨格。`cli.rs`／`signals.rs`／`config.rs` 等）
-//! - PR #305（TASK-4.1d・`bench_gate.rs`）。本モジュールと責務が重なる箇所があるが、
-//!   `bench_gate::BenchGateRunner`／`HarnessBenchGate`（baseline／candidate の反復計測
-//!   実行系・`--signals` JSON 注入向け DTO）は本モジュールが再実装しない範囲であり、
-//!   マージ後は本モジュールとの統合（`bench_gate::BenchSignal` → `median_gate` を経由せず
-//!   直接 `decision::BenchSignal` へ変換する等）を後続イシュー（親 #111 への追記）で
-//!   検討する
-//! - PR #306（TASK-4.1b・5 条件の閾値体系。`decision.rs`／`signals.rs`／`config.rs`）
-//!
-//! 本モジュールは上記いずれのファイルにも依存せず、main に既にマージ済みの
-//! [`crate::decision::BenchSignal`]（公開 enum。フィールドは公開だが `Measured` の構築元を
-//! 本モジュール経由に限定する運用上の契約とする。型レベルでの強制〈`decision::BenchSignal`
-//! 自体のフィールド非公開化〉は `decision.rs` の変更を伴うため #306 マージ後の後続作業とし、
-//! 本イシューでは行わない）と `bench_harness`（TASK-8.1・マージ済み）のみに依存する。
-//!
-//! 上記のフィールド非公開化・PR #305（`bench_gate.rs`）との統合は
-//! `out-of-scope-tracking.md` の規約に従い親イシュー #111 へ追跡コメントを記録済み
-//! （<https://github.com/Fandhe-AI/fandhe-ai/issues/111#issuecomment-5218294865>）。
+//! 中央値は独自実装せず [`bench_harness::median_q1_q3`]（median-of-halves 方式）を唯一の
+//! 定義として呼ぶ（`.claude/rules/coding-rust.md`「バックエンド間許容誤差の定義を単独変更しない」
+//! と同種の「定義の二重管理防止」）。
 
 use crate::decision::BenchSignal;
 use std::fmt;
@@ -50,18 +20,17 @@ use std::fmt;
 ///
 /// `bench_harness::protocol::MIN_ITERATIONS`（1 反復内の warmup／計測サンプル数下限。
 /// 20/20）とは別レイヤの下限である。「1 反復」はここでは「劣化率 1 標本」を指し、
-/// `bench_harness::run` 1 回の呼び出し（内部で warmup 20+・計測 20+ を取り中央値を返す）
-/// から baseline・candidate 各 1 つの `median_secs` の比を取ったものが 1 標本となる
-/// （PR #305 `bench_gate.rs` の設計と同一の用語整理。計画書 §2 のスコープ外事項参照）。
+/// `bench_harness::run` 1 回（内部で warmup 20+・計測 20+）の baseline・candidate 各
+/// `median_secs` の比が 1 標本となる（`bench_gate.rs` と同じ用語整理）。
 /// 下限を回避する公開 API は設けない（`.claude/rules/security.md`: 閾値の単独緩和禁止）。
 pub const MIN_BENCH_ITERATIONS: usize = 5;
 
 /// 本モジュールが検出する検証失敗の型付きエラー。
 ///
 /// 本番経路で `unwrap()`/`expect()` を使わない方針（`.claude/rules/coding-rust.md`）に従う。
-/// いずれの分岐も「判定不能」として扱われ、呼び出し側（CLI 層。将来 #303 マージ後）は
-/// `GuardrailExitCode::InternalError`（終了コード `1`）へ写像する想定であり、
-/// 自動適用（`0`）へフォールバックしない（`docs/guardrail-self-repair-cli.md` §2.3
+/// いずれの分岐も「判定不能」として扱われ、呼び出し側（CLI 層）は
+/// `GuardrailExitCode::InternalError`（終了コード `1`）へ写像し、自動適用（`0`）へ
+/// フォールバックしない（`docs/guardrail-self-repair-cli.md` §2.3
 /// fail-closed 契約。`.claude/rules/security.md` A08）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum MedianGateError {

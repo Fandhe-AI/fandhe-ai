@@ -1,25 +1,10 @@
-//! 3 分岐判定の代表ケース統合テスト（TASK-4.1c・イシュー #106 受け入れ条件
-//! 「3 分岐が代表ケースで正しく出力される」）。
+//! 3 分岐判定の代表ケース統合テスト（受け入れ条件「3 分岐が代表ケースで正しく出力される」）。
 //!
-//! `guardrail check` CLI バイナリ（`--signals` 注入経由の
-//! `CARGO_BIN_EXE_guardrail` テスト。`docs/guardrail-self-repair-cli.md`
-//! §1.2）は #104（TASK-4.1a・CLI 骨格）で追加されたが、`main.rs` は現時点
-//! （TASK-4.1a 骨格段階）では判定ロジックを結線せず `Verdict::Escalate` を
-//! 暫定固定で返す（`main.rs` 冒頭コメント参照）。計画書 §5 が許容する代替経路
-//! （「未整備部分があれば unit テスト側でカバーし差分を PR に明記」）に従い、
-//! 本ファイルは公開ライブラリ API（[`guardrail::decision`]・
-//! [`guardrail::exit_code`]・[`guardrail::report`]）をクレート境界を跨いで
-//! 結合するテストとし、CLI が判定ロジックを結線するタイミング（別イシュー）で
-//! `CARGO_BIN_EXE_guardrail` 経由のテストへ差し替える想定とする。
+//! 公開ライブラリ API（[`guardrail::decision`]・[`guardrail::exit_code`]・[`guardrail::report`]）を
+//! クレート境界を跨いで結合し、「シグナル収集 → `decide()` → レポート出力 → 終了コード」の経路を
+//! 検証する。CLI バイナリ経由の到達確認は `cli_three_branch.rs` が担う。
 //!
-//! 「シグナル収集 → `decide()` → レポート出力 → 終了コード」という TASK-4.1c
-//! が接続する経路（計画書 §3 `main.rs`/`src/lib.rs` 行）を、CLI 未着手下では
-//! ライブラリ API 呼び出し列として検証する。
-//!
-//! 閾値は #104（TASK-4.1a）が移植した [`guardrail::config::Thresholds`]
-//! （`guardrail.toml` パースと共有する検証済み型）を経由して構築する
-//! （`decision` モジュールが受け取る契約 API。#105 はこの型を新設せず
-//! そのまま利用する）。
+//! 閾値は検証済み型 [`guardrail::config::Thresholds`]（`guardrail.toml` パースと共有）で構築する。
 
 use guardrail::config::{PresetName, Thresholds};
 use guardrail::decision::{BenchSignal, DecisionInput, GateSignal, GateSignals, decide};
@@ -261,7 +246,7 @@ fn exclusion_rule_ids_do_not_downgrade_reject() {
 }
 
 /// fail-closed: `DecisionInput::new` が拒否する矛盾入力（内部エラー相当）は
-/// `Verdict` を経由せず `Err` として返り、CLI 層（#104）はこれを終了コード
+/// `Verdict` を経由せず `Err` として返り、CLI 層はこれを終了コード
 /// `1` にマップする契約（本 PR は `GuardrailError` 型までを担保する）。
 #[test]
 fn inconsistent_input_is_rejected_before_reaching_decide() {

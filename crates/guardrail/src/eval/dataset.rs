@@ -1,32 +1,23 @@
-//! ラベル付きデータセット（`tests/fixtures/labeled-changes/changes/`）の
-//! 列挙・パース・判定入力への変換。
+//! ラベル付きデータセット（`tests/fixtures/labeled-changes/changes/`）の列挙・パース・
+//! 判定入力への変換。`guardrail eval`（`crate::eval::run`）から呼ばれる。
 //!
-//! `guardrail eval`（`crate::eval::run`。TASK-4.3a・イシュー #115）から呼ばれる。
-//! `changes/<change_id>/{meta.toml,poc3-result.json}` の 2 ファイルを読み、
-//! `crate::decision::DecisionInput` を構築できる形（[`LabeledChange`]）へ写像する。
-//! 判定ロジック自体（`decide` の呼び出し）は本モジュールの責務外であり
-//! `crate::eval`（`mod.rs`）側が担う（本モジュールは「読み取り・検証・写像」に徹する）。
+//! `changes/<change_id>/{meta.toml,poc3-result.json}` を読み、`DecisionInput` を構築できる
+//! 形（[`LabeledChange`]）へ写像する。`decide` の呼び出しは `crate::eval` 側の責務で、
+//! 本モジュールは読み取り・検証・写像に徹する。
 //!
 //! # スコープ境界
-//! - `meta.toml` は `change_id`・`category`・`expected_verdict`・
-//!   `known_blindspot` の 4 フィールドのみを読む。
-//!   `poc3_default_verdict`・`origin`・`summary`・`expected_exclusion_rule_ids`・
-//!   `expected_verdict_after_exclusions` は v1 参照値・REQ-5 除外リスト系
-//!   フィールドであり `eval`（判定器単体の経路。1.1 節「設計制約」）の判定には
-//!   使わない（存在は許容するが値は無視する。ファイル自体には他所〈`tests/labeled_changes_labels.rs`〉
-//!   がスキーマ完全一致で検証済み）。
-//! - `poc3-result.json` は必須フィールド欠落の検出のみを行う前方互換パース
-//!   （`docs/guardrail-self-repair-cli.md` 2.5 節「`--dataset` は必須フィールド
-//!   欠落の検出のみ」）。`preset`・`lines_max`・`bench_max_pct`・`reasons` 等の
-//!   v1 参照値フィールドは判定に使わない。
+//! - `meta.toml` は `change_id`・`category`・`expected_verdict`・`known_blindspot` の 4
+//!   フィールドだけを読む。他のフィールド（v1 参照値・REQ-5 除外リスト系）は存在を許容するが
+//!   値は無視する（判定器単体の経路。スキーマ完全一致は `tests/labeled_changes_labels.rs`）。
+//! - `poc3-result.json` は必須フィールド欠落の検出のみの前方互換パース
+//!   （`docs/guardrail-self-repair-cli.md` 2.5 節）。v1 参照値フィールドは判定に使わない。
 //!
 //! # セキュリティ（A03。`.claude/rules/security.md`）
 //! `change_id`（`changes/` 配下のディレクトリ名）はパス連結**前**に文字クラス
-//! （`[A-Za-z0-9._-]+`・64 字以内）を検証し、`--dataset` ルート外参照
-//! （パストラバーサル）を遮断する（`is_valid_change_id`。
-//! `tests/labeled_changes_fixtures.rs`／`tests/labeled_changes_labels.rs` の
-//! 同名関数と同一契約）。`meta.toml`／`poc3-result.json` はいずれも読み込み前に
-//! 64 KiB 上限（[`crate::toml_lite::MAX_INPUT_BYTES`]）を検査する。
+//! （`[A-Za-z0-9._-]+`・64 字以内）を検証し、`--dataset` ルート外参照（パストラバーサル）を
+//! 遮断する（`is_valid_change_id`。`tests/labeled_changes_fixtures.rs`／
+//! `tests/labeled_changes_labels.rs` の同名関数と同一契約）。`meta.toml`／`poc3-result.json`
+//! は読み込み前に 64 KiB 上限（[`crate::toml_lite::MAX_INPUT_BYTES`]）を検査する。
 
 use std::collections::BTreeMap;
 use std::fs;

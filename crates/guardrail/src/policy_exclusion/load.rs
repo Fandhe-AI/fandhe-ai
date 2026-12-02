@@ -1,44 +1,25 @@
-//! `policy-exclusion.toml`（REQ-5・TASK-5.1a・#119 が定義するリポジトリ直下の
-//! ルール定義ファイル）専用のミニ TOML ローダ（TASK-5.2c・#124）。
+//! `policy-exclusion.toml`（REQ-5。リポジトリ直下のルール定義ファイル）専用のミニ TOML ローダ。
 //!
-//! # なぜ `crate::toml_lite` を再利用しないか（#124 判断理由。計画 3.1 節）
-//! `policy-exclusion.toml` は `[[exclusion]]`（array-of-tables）で複数ルールを
-//! 列挙し、各要素内に `[exclusion.match]` サブテーブルをネストする。
-//! `toml_lite`（`config.rs`／`eval::dataset` 用）は「テーブル名 → key への
-//! フラットな 1 対 1 マップ」を前提とするため、同名テーブルヘッダが複数回
-//! 現れると後勝ちで上書きされ、`[[exclusion]]` を複数件保持できない
-//! （`toml_lite::parse` は `[exclusion]` のような角括弧の再出現も
-//! 拒否する）。この構造差はテーブル走査ロジックそのものの作り直しを要する
-//! ため、`toml_lite` の関数は再利用せず本ファイルで専用実装する。
-//! 一方で「依存追加をしない」「入力サイズ上限で DoS を防ぐ」「未知フィールド・
-//! 値域外を fail-closed で拒否する」という**方針**は `toml_lite`
-//! （`crate::toml_lite::MAX_INPUT_BYTES`）と共有し、上限定数もそのまま再利用する。
+//! # なぜ `crate::toml_lite` を再利用しないか
+//! `policy-exclusion.toml` は `[[exclusion]]`（array-of-tables）で複数ルールを列挙し、各要素内に
+//! `[exclusion.match]` をネストする。`toml_lite` は「テーブル名 → key のフラットな 1 対 1 マップ」
+//! 前提で、同名ヘッダの再出現は後勝ち上書き・拒否になるため複数件を保持できない。構造差が大きいので
+//! 専用実装とし、「依存追加なし」「入力サイズ上限（`crate::toml_lite::MAX_INPUT_BYTES`）」
+//! 「未知フィールド・値域外の fail-closed 拒否」という方針だけを共有する。
 //!
-//! # 呼び出し元・責務境界
-//! [`load_from_str`] は `policy-exclusion.toml` の内容文字列を受け取り
-//! [`super::PolicyExclusionConfig`] を返す。呼び出し元（`main.rs`・
-//! `self-repair` からの lib 直接呼び出し）がファイル読み込み（I/O）を担い、
-//! 本関数はパース・検証のみに専念する（`config.rs`／`toml_lite::parse` と
-//! 同じ分担）。
-//!
-//! 結果は [`super::builtin_defaults`] と完全一致することを
-//! `tests/policy_exclusion_toml_consistency.rs`（回帰テスト）で保証する
-//! 設計である（`policy-exclusion.toml` ヘッダコメント参照）。乖離は
-//! 判定迂回経路になり得るため、両者は同一 PR で同時変更しユーザー承認を
-//! 得ること（`.claude/rules/security.md`）。
+//! # 責務境界
+//! [`load_from_str`] は内容文字列を受け取り [`super::PolicyExclusionConfig`] を返す。ファイル I/O は
+//! 呼び出し元（`main.rs`・`self-repair`）が担い、本関数はパース・検証のみを行う。
+//! 結果は [`super::builtin_defaults`] と完全一致することを `tests/policy_exclusion_toml_consistency.rs`
+//! が保証する。乖離は判定迂回経路になり得るため、両者は同一 PR で同時変更しユーザー承認を得ること
+//! （`.claude/rules/security.md`）。
 //!
 //! # fail-closed 検証（A03: 外部入力はパース時に検証する）
-//! - `schema_version == 1` 必須（それ以外は将来のスキーマ変更を無条件では
-//!   受理しない安全側の既定）
-//! - 未知テーブル・未知キーを拒否する（`[[exclusion]]`・`[exclusion.match]`
-//!   以外のテーブル、上記 2 テーブルが持たないキーはいずれもエラー）
-//! - `paths`／`assertion_patterns` の空配列・空文字列要素を拒否する
-//!   （「全パスに一致しない」「全行に一致しない」という無意味な除外ルールを
-//!   黙って受理しない）
-//! - `category`／`action`／`match.type` は既知の値のみを受理する（未知の値を
-//!   受理すると `super::Category`／`super::Action`／`super::MatchRule` への
-//!   写像先が定まらず、後続の `match` 網羅性が崩れる）
-//! - 入力サイズ上限（`crate::toml_lite::MAX_INPUT_BYTES` = 64 KiB）超過を拒否する
+//! - `schema_version == 1` 必須（将来のスキーマ変更を無条件では受理しない）。
+//! - 未知テーブル・未知キーを拒否する（`[[exclusion]]`・`[exclusion.match]` 以外はエラー）。
+//! - `paths`／`assertion_patterns` の空配列・空文字列要素を拒否する（無意味な除外ルールを受理しない）。
+//! - `category`／`action`／`match.type` は既知の値のみ受理する（`match` の網羅性を保つ）。
+//! - 入力サイズ上限（64 KiB）超過を拒否する。
 
 use super::path_match::PathPattern;
 use super::{Action, Category, ExclusionRule, MatchRule, PolicyExclusionConfig};
@@ -174,9 +155,8 @@ pub fn load_from_str(input: &str) -> Result<PolicyExclusionConfig, GuardrailErro
 }
 
 /// `architecture_change`・`test_tolerance_loosening`・`dependency_change` の
-/// 3 カテゴリがそれぞれ最低 1 件のルールを持つことを検査する（Bugbot 指摘
-/// #330。無条件エスカレーション対象〈G5・依存変更ルール等〉が設定漏れの
-/// まま自動適用へ進む経路を fail-closed で塞ぐ。`super::builtin_defaults`
+/// 3 カテゴリがそれぞれ最低 1 件のルールを持つことを検査する（無条件エスカレーション対象〈G5・
+/// 依存変更ルール等〉が設定漏れのまま自動適用へ進む経路を fail-closed で塞ぐ。`super::builtin_defaults`
 /// との一致は別途 `tests/policy_exclusion_toml_consistency.rs` が保証する）。
 fn ensure_required_category_coverage(rules: &[ExclusionRule]) -> Result<(), GuardrailError> {
     const REQUIRED: [(Category, &str); 3] = [
@@ -263,7 +243,7 @@ fn assign_exclusion_field(
     Ok(())
 }
 
-/// 同一キーの重複指定を fail-closed で拒否する（Bugbot 指摘 #330・`toml_lite`
+/// 同一キーの重複指定を fail-closed で拒否する（`toml_lite`
 /// と同じ「重複キー拒否」方針を `assign_exclusion_field` にも揃える）。
 /// `already_set` は該当フィールドの `Option` が既に `Some` かどうかを渡す。
 fn reject_duplicate_key(
@@ -561,7 +541,7 @@ assertion_patterns = ["assert!", "abs() <", "1e-[0-9]"]
     fn rejects_missing_required_category_coverage() {
         // `dependency_change` カテゴリのルールが 1 件も存在しない場合、
         // ルール自体は妥当でも `ensure_required_category_coverage` で
-        // fail-closed に拒否される（Bugbot 指摘 #330）。
+        // fail-closed に拒否される。
         let toml = with_other_categories_filled(&minimal_valid_toml(), "architecture_change")
             .replace(
                 "category = \"dependency_change\"",
@@ -573,8 +553,7 @@ assertion_patterns = ["assert!", "abs() <", "1e-[0-9]"]
 
     #[test]
     fn rejects_duplicate_key_in_exclusion_table() {
-        // フィクスチャに `with_other_categories_filled` で必須カテゴリ
-        // 3 種を揃える（Bugbot 指摘 #330・PR #330 レビュー再指摘）。
+        // フィクスチャに `with_other_categories_filled` で必須カテゴリ 3 種を揃える。
         // 揃えないと `reject_duplicate_key` が機能しなくなり duplicate な
         // `id` が後勝ちで静かに上書きされても、後続の
         // `ensure_required_category_coverage` が別の理由（カテゴリ欠落）で
@@ -617,7 +596,7 @@ type = "any_diff_in_paths"
     fn rejects_duplicate_key_in_match_table() {
         // 上記 `rejects_duplicate_key_in_exclusion_table` と同じ理由で
         // 必須カテゴリを埋め草で揃え、`reject_duplicate_key` 由来の
-        // エラーメッセージであることまで検証する（Bugbot 指摘 #330）。
+        // エラーメッセージであることまで検証する。
         let base = r#"
 schema_version = 1
 

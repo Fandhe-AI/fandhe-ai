@@ -1,63 +1,27 @@
-//! ポリシー除外リスト（REQ-5・`policy-exclusion.toml`。TASK-5.1a・#119 が
-//! 定義するルール定義ファイル）のうち `test-tolerance-loosening` ルール
-//! （match 方式 `test_assertion_relaxation_without_prod_change`）の match 述語。
+//! ポリシー除外リスト（REQ-5・`policy-exclusion.toml`）の `test-tolerance-loosening`
+//! ルール（match 方式 `test_assertion_relaxation_without_prod_change`）の match 述語。
 //!
-//! # 背景（PoC-3 発見事項 5・REQ-5 受け入れ基準 2）
-//! REQ-4 のゲーミング検知（`gaming::check`。本モジュールでは未移植）は
-//! 「本番コードとテストの**同時**変更」のみを対象とするため、テスト許容誤差の
-//! **単独**緩和（例: `1e-6 → 1e-2`。本番コード変更なし）は機械判定をすり抜け、
-//! `auto-apply` されてしまう既知ブラインドスポット G5
-//! （`tests/fixtures/labeled-changes/changes/G5-test-only-loosen`）である。
-//! 本モジュールはこのブラインドスポットを補うための match 述語のみを提供する。
+//! REQ-4 のゲーミング検知は本番コードとテストの**同時**変更だけを対象とするため、テスト
+//! 許容誤差の**単独**緩和（例: `1e-6 → 1e-2`）は機械判定をすり抜ける（既知ブラインド
+//! スポット G5。`tests/fixtures/labeled-changes/changes/G5-test-only-loosen`）。本モジュールは
+//! それを補う述語だけを提供する。
 //!
-//! # 呼び出し元・責務境界
+//! # 責務境界
 //! [`test_assertion_relaxation_without_prod_change`] は
-//! [`crate::policy_exclusion::ExclusionEvaluation::evaluate`]（TASK-5.2c・#124
-//! が統合した `MatchRule` 評価器）から呼ばれ、判定結果は `decision::decide`
-//! （既に受け口を持つ `DecisionInput::exclusion_rule_ids`）へ渡って**無条件**
-//! エスカレーションに使われる（`policy_exclusion::ExclusionEvaluation::effective_rule_ids`
-//! 経由）。本モジュール自体は `decide()` を呼ばず、`MatchRule` 列挙・
-//! TOML ロードも持たない（`policy_exclusion` モジュール本体の責務）。
-//!
-//! `changed_files_for_policy_exclusion` も同じ理由で `policy_exclusion`
-//! （`EvaluationContext::from_repo`）専用の変更ファイル一覧取得口として提供する
-//! （`Cargo.lock` を除外しない。下記関数ドキュメント参照）。
-//!
-//! `gaming::check`（REQ-4 側・本番・テスト**同時**変更を対象とする側。
-//! 未移植）とは入力領域が排他的（本モジュールは「本番コード変更**なし**」側
-//! のみを担う）。
-//!
-//! # #124 統合状態（イシュー #122／#123 からの引き継ぎ完了）
-//! `test_assertion_relaxation_without_prod_change` の判定結果は
-//! `ExclusionEvaluation::evaluate`（`policy_exclusion/mod.rs`）の
-//! `matched_rule_ids` へ計上済み。かつては `unevaluated_rule_ids` へ回っていたが
-//! （#122 レビュー時点の暫定対応）、本統合により `MatchRule::TestAssertionRelaxationWithoutProdChange`
-//! は評価対象になった。
+//! [`crate::policy_exclusion::ExclusionEvaluation::evaluate`] から呼ばれ、結果は
+//! `decision::decide` の `exclusion_rule_ids` 経由で**無条件**エスカレーションに使われる。
+//! `decide()` の呼び出しも `MatchRule` 列挙・TOML ロードも持たない。
 //!
 //! # 変更ファイルパスの正規化契約
-//! `changed_files`／`changed_files_for_policy_exclusion` が返すパスは
-//! リポジトリルート相対・先頭 `/` なし・`./` なし・`/` 区切り（git の
-//! `--name-only` 出力形式）である。`git_command` に `-c core.quotePath=false`
-//! を指定し、非 ASCII を含むパスが 8 進数エスケープ表記
-//! （例: `"foo/\346\227\245.rs"`）へ変換されて `PathPattern::matches` の
-//! 単純な文字列比較が無言で不一致になる経路を塞ぐ（Review 指摘 Low・#122。
-//! quotePath は「7bit 非 ASCII をエスケープしない」設定であり、正規化の一部
-//! として明示的に無効化する）。
-//!
-//! 「リポジトリルート相対」は `git_command` が `-C repo_root` で作業木を
-//! 固定し、かつ `diff --name-only <baseline> -- .` の pathspec `.` が
-//! （シェル展開ではなく）`-C` 適用後のカレントディレクトリ＝`repo_root`
-//! を指す前提に立つ。呼び出し元が常に `repo_root`（サブディレクトリでは
-//! ない）を渡す契約を守る限りこの前提は成立する（現状の呼び出し元
-//! （`self-repair`・テスト群）はいずれもリポジトリルートを渡す。将来
-//! `main.rs`（#103）がサブディレクトリから呼ぶ構成へ変える場合は、この
-//! 前提の再検証が必要）。
+//! `changed_files`／`changed_files_for_policy_exclusion`（`Cargo.lock` を除外しない
+//! `policy_exclusion` 専用口）が返すパスは、リポジトリルート相対・先頭 `/` なし・`./` なし・
+//! `/` 区切り。`git_command` が `-c core.quotePath=false` を指定し、非 ASCII パスの 8 進
+//! エスケープ化による無言の不一致を塞ぐ。ルート相対は `-C repo_root` と pathspec `.` に
+//! 依存するため、呼び出し元は常に `repo_root` を渡すこと（サブディレクトリなら再検証が必要）。
 //!
 //! # fail-closed 契約（`.claude/rules/security.md` A08）
-//! `git diff` の起動失敗・非ゼロ終了は必ず [`crate::error::GuardrailError`]
-//! として伝播し、`false`（match なし＝除外リスト素通り→自動適用方向）へ
-//! 丸めない。空 stdout は「疑いなし」であって「エラーなし」と同義ではない
-//! ため区別する。
+//! `git diff` の起動失敗・非ゼロ終了は [`crate::error::GuardrailError`] として伝播し、`false`
+//! （match なし＝自動適用方向）へ丸めない。空 stdout は「疑いなし」で「エラーなし」とは別。
 
 use std::path::Path;
 use std::process::Command;
@@ -67,26 +31,17 @@ use crate::error::GuardrailError;
 /// `repo_root` を作業木として `git` を起動する共通ヘルパー。
 ///
 /// 祖先プロセス（lefthook の pre-push フック等）から継承された `GIT_DIR`／
-/// `GIT_WORK_TREE`／`GIT_INDEX_FILE` 等の `GIT_*` 環境変数を明示的に除去する。
-/// 除去しないと `-C repo_root` の指定を無視して呼び出し元プロセスの
-/// リポジトリ（例: 本 worktree の `.git`）に対して動作してしまい、
-/// 検査対象の取り違えが起こる（`tests/labeled_changes_fixtures.rs::run` と
-/// 同一方針）。
+/// `GIT_WORK_TREE`／`GIT_INDEX_FILE` 等の `GIT_*` 環境変数を除去する。残すと
+/// `-C repo_root` を無視して呼び出し元のリポジトリに作用し、検査対象を取り違える
+/// （`tests/labeled_changes_fixtures.rs::run` と同一方針）。
 ///
-/// 加えて、diff 出力の形式を変化させうる利用者の `~/.gitconfig`／リポジトリ
-/// ローカル設定（`color.ui = always`・`diff.external` 外部ツール等）を
-/// `-c` で明示的に無効化する。`-c` はコマンドライン引数であり設定ファイル
-/// より優先順位が高いため、継承した `GIT_*` 除去だけでは防げないローカル
-/// `.git/config` 経由の汚染も上書きできる。無効化しないと削除行が `^-`
-/// で始まらなくなり `is_removed_content_line` のパターンマッチが無言で
-/// 全滅し、本モジュールが明示的に避けようとしている fail-open
-/// （match なし＝除外リスト素通り→自動適用方向）そのものを招く
-/// （Review 指摘 Low・#123）。
+/// diff 出力の形式を変えうる利用者設定（`color.ui = always`・`diff.external` 等）は
+/// `-c` で明示的に無効化する（`-c` は設定ファイルより優先されるので、ローカル
+/// `.git/config` 経由の汚染も上書きできる）。無効化しないと削除行が `^-` で始まらなくなり
+/// `is_removed_content_line` が無言で全滅して fail-open（match なし＝自動適用方向）になる。
 ///
-/// `core.quotePath=false` も同じ趣旨で無効化する: 既定（true）だと非 ASCII
-/// パスが 8 進数エスケープ表記で出力され、[`changed_files`] 等の呼び出し元が
-/// `PathPattern::matches` で単純な文字列比較を行う際に無言で不一致になる
-/// （パス正規化契約の一部。モジュール冒頭コメント参照。#124）。
+/// `core.quotePath=false` も同趣旨: 既定だと非 ASCII パスが 8 進数エスケープ表記になり、
+/// `PathPattern::matches` の文字列比較が無言で不一致になる（パス正規化契約の一部）。
 fn git_command(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root);
@@ -110,10 +65,9 @@ fn git_command(repo_root: &Path) -> Command {
 /// 「match なし」へ丸めない。モジュール冒頭コメント参照）。
 ///
 /// `pub(crate)`: [`crate::checks::diff_lines`]／[`crate::checks::api_stability`]／
-/// [`crate::gaming`]（TASK-4.1c・イシュー #106）も本関数を経由して `git` を
-/// 起動する（`-c core.quotePath=false` 等の diff 出力汚染対策・`GIT_*`
-/// 環境変数除去を単一実装に保つため。モジュール冒頭「変更ファイルパスの
-/// 正規化契約」参照）。
+/// [`crate::gaming`] も本関数を経由して `git` を起動する（`-c core.quotePath=false` 等の
+/// diff 出力汚染対策・`GIT_*` 環境変数除去を単一実装に保つため。モジュール冒頭
+/// 「変更ファイルパスの正規化契約」参照）。
 pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, GuardrailError> {
     let command_display = format!("git {}", args.join(" "));
     let output = git_command(repo_root)
@@ -141,8 +95,7 @@ pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, Guardra
 /// `--no-textconv` で既知の変形経路は防いでいるが、`.gitattributes` の
 /// 未知の diff ドライバ設定等、列挙しきれない経路が残りうる。想定外の
 /// 形状であれば「削除行なし」と静かに丸めず
-/// [`GuardrailError::DiffUnexpectedFormat`] として伝播する（fail-closed。
-/// Review 指摘 Low・#123）。
+/// [`GuardrailError::DiffUnexpectedFormat`] として伝播する（fail-closed）。
 fn validate_unified_diff_shape(command: &str, stdout: &str) -> Result<(), GuardrailError> {
     if stdout.is_empty() || stdout.lines().any(|line| line.starts_with("diff --git ")) {
         return Ok(());
@@ -165,7 +118,7 @@ fn is_removed_content_line(line: &str) -> bool {
 /// パターン起点のコード実行・ReDoS 経路に晒さないため。A03）。
 /// トークン `"1e-[0-9]"` のみ特別扱いし、`"1e-"` の直後に ASCII 数字が
 /// 続く箇所があれば一致とみなす（`policy-exclusion.toml` のルール定義
-/// （#119）と同一契約）。空文字列パターンは防御的に無視する（load 時検証を
+/// と同一契約）。空文字列パターンは防御的に無視する（load 時検証を
 /// すり抜けた場合でも「全行一致」という fail-open を防ぐため）。
 pub(crate) fn line_matches_any_pattern(line: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
@@ -232,8 +185,7 @@ pub(crate) fn changed_files(
 /// [`crate::policy_exclusion::EvaluationContext::from_repo`] 専用の変更
 /// ファイル一覧取得口。[`changed_files`] と異なり `Cargo.lock` を除外**しない**。
 ///
-/// `dependency-change` ルール（TASK-5.1b・#120 で人間承認済み。
-/// `policy-exclusion.toml` 参照）は `paths` に `Cargo.lock` 自体を含むため、
+/// `dependency-change` ルール（人間承認済み。`policy-exclusion.toml` 参照）は `paths` に `Cargo.lock` 自体を含むため、
 /// ここで除外してしまうと `Cargo.toml` を伴わない `Cargo.lock` 単独差分
 /// （依存の間接更新等）が黙って `any_diff_in_paths` の判定対象から漏れ、
 /// 無条件エスカレーションが発火しない fail-open 経路になる（計画 3.1 節
@@ -274,8 +226,7 @@ pub(crate) fn touches_test_assertion_with_patterns(
 /// `line` が `mod tests` 宣言（`mod tests {` 等）そのものか判定する。
 /// 単純な前方一致だと `mod tests_helpers {`／`mod testsuite {` のような
 /// 別モジュールを誤検知するため、`"mod tests"` の直後が識別子継続文字
-/// （英数字・`_`）でないことを境界条件として要求する（Review 指摘 Low。
-/// #123）。
+/// （英数字・`_`）でないことを境界条件として要求する。
 fn is_mod_tests_declaration(line: &str) -> bool {
     let trimmed = line.trim_start();
     match trimmed.strip_prefix("mod tests") {
@@ -291,11 +242,11 @@ fn is_mod_tests_declaration(line: &str) -> bool {
 /// （1-origin・新ファイル側の座標系）を返す。見つからない場合は `None`
 /// （呼び出し元 [`touches_prod_logic`] は `mod tests` 宣言の別名（例:
 /// 単数形 `mod test`）等の非標準な境界を「未確認」として扱い、
-/// [`ProdTouch::UnknownBoundary`] へ写像する。Review 指摘 Medium・#123）。
+/// [`ProdTouch::UnknownBoundary`] へ写像する）。
 ///
 /// [`hunk_new_start_lines`] と同じ「現作業木＝new 側」の座標系で行番号を
 /// 数える必要がある（両者の座標系が食い違うと `touches_prod_logic` の
-/// 比較が意味を失う。Review 指摘 Medium。#123）。
+/// 比較が意味を失う）。
 fn current_mod_tests_line(repo_root: &Path, file: &str) -> Option<u32> {
     let path = repo_root.join(file);
     let content = std::fs::read_to_string(&path).ok()?;
@@ -316,8 +267,7 @@ fn current_mod_tests_line(repo_root: &Path, file: &str) -> Option<u32> {
 /// （new 側）のファイル内容から行番号を数えるため、比較対象のハンク開始行も
 /// 同じ座標系でなければならない。削除を伴うハンク（`oldCount > newCount`）
 /// では old 側行番号と new 側行番号がずれるため、old 側を使うと
-/// `mod tests` 宣言の直前で本番コードを削除するハンクを見逃す
-/// （実測による再現・Review 指摘 Medium。#123）。unified diff の規約上、
+/// `mod tests` 宣言の直前で本番コードを削除するハンクを見逃す。unified diff の規約上、
 /// `newStart` は「その hunk 直前で最後に残った行」を指す（0 カウントの
 /// 純削除ハンクでも同様）ため、`newStart < mod_tests_line` は
 /// 「`mod tests` の外（＝本番コード領域）で変更が起きた」を安全側に
@@ -367,8 +317,7 @@ fn is_prod_source_path(path: &str) -> bool {
 
 /// [`touches_prod_logic`] の判定結果。3 値にするのは、`mod tests` 境界が
 /// 非標準名等で特定できない「未確認」状態と、境界が確認できたうえで
-/// 本番コード変更が確認できない状態とを区別するため（Bugbot 指摘 Medium・
-/// #123。詳細は [`touches_prod_logic`] のドキュメント参照）。
+/// 本番コード変更が確認できない状態とを区別するため（詳細は [`touches_prod_logic`] のドキュメント参照）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProdTouch {
     /// 変更された本番コード候補ファイルすべてで `mod tests` 境界を確認でき、
@@ -381,35 +330,22 @@ pub(crate) enum ProdTouch {
     UnknownBoundary,
 }
 
-/// `baseline` と現作業木との差分が本番コード（`src/*.rs`。`tests/` 配下
-/// 除く）に触れているか判定する。
+/// `baseline` と現作業木との差分が本番コード（`src/*.rs`。`tests/` 配下除く）に触れているか判定する。
 ///
-/// 判定方法: 変更ファイルのうち本番コード候補ファイルそれぞれについて、
-/// 差分ハンクの **new 側**（現作業木側）開始行が、現作業木の当該ファイル中
-/// `mod tests` 宣言行より前（＝ `mod tests` の外＝本番コード領域）にあるかを
-/// 見る。ハンク開始行・`mod tests` 宣言行の双方を同じ new 側座標系で数える
-/// ことで、削除を伴うハンク（`mod tests` 直前の本番コード削除等）でも
-/// 座標系のずれによる見逃しが起きない（[`hunk_new_start_lines`] のドキュメント
-/// 参照。Review 指摘 Medium・#123 で実測確認済み）。
+/// 変更された本番コード候補ファイルごとに、差分ハンクの **new 側**開始行が現作業木の
+/// `mod tests` 宣言行より前（＝本番コード領域）にあるかを見る。両者を同じ new 側座標系で
+/// 数えるので、削除を伴うハンクでも見逃さない（[`hunk_new_start_lines`] 参照）。
 ///
-/// `mod tests` 宣言が見つからないファイル（別名のテストモジュール・
-/// テストモジュールを持たないファイル・削除されたファイル等）は
-/// [`ProdTouch::UnknownBoundary`] を返す（`Touched` が他ファイルで確定
-/// 済みなら優先する）。呼び出し元 [`test_assertion_relaxation_without_prod_change`]
-/// は `UnknownBoundary` を「本番コード変更なしと確認できなかった」＝
-/// match（エスカレーション）方向に倒す。旧実装は安全側番兵で
-/// `touches_prod_logic` 自体を `true`（Touched 相当）へ丸めていたが、
-/// これは overall predicate `!touches_prod_logic` を `false`（match なし＝
-/// エスカレーションなし）にしてしまい、コメントが意図した「安全側」とは
-/// **逆**の結果（境界不明のファイルが自動適用をすり抜ける）を招いていた
-/// （Bugbot 指摘 Medium・#123。REQ-5 の不変条件「除外リストは安全側にしか
-/// 作用しない」を守るには、未確認は Touched とは区別し、末端の match 判定を
-/// 呼び出し元で明示的にエスカレーション方向へ倒す必要がある）。
+/// `mod tests` 宣言が見つからないファイル（別名・テストモジュール無し・削除済み等）は
+/// [`ProdTouch::UnknownBoundary`] を返す（他ファイルで `Touched` が確定していればそちら
+/// を優先）。呼び出し元 [`test_assertion_relaxation_without_prod_change`] は
+/// `UnknownBoundary` を match（エスカレーション）方向に倒す。`touches_prod_logic` 自体を
+/// `true` へ丸めると `!touches_prod_logic` が `false` になり、境界不明のファイルが
+/// 自動適用をすり抜ける（REQ-5「除外リストは安全側にしか作用しない」に反する）ため。
 ///
-/// 既知の制約（スコープ外・`.claude/rules/out-of-scope-tracking.md`）:
-/// 本判定はファイル中「最初に現れる」`mod tests` 宣言のみを境界として扱う。
-/// 複数の `mod tests` を持つファイル・`mod tests` より後ろに本番コードが
-/// 続く構成には対応しない。
+/// 既知の制約: ファイル中「最初の」`mod tests` 宣言だけを境界とする。複数の `mod tests` や、
+/// `mod tests` の後ろに本番コードが続く構成には対応しない
+/// （`.claude/rules/out-of-scope-tracking.md`）。
 pub(crate) fn touches_prod_logic(
     repo_root: &Path,
     baseline: &str,
@@ -436,7 +372,7 @@ pub(crate) fn touches_prod_logic(
     }
 }
 
-/// `test-tolerance-loosening` ルール（`policy-exclusion.toml`。#119）の
+/// `test-tolerance-loosening` ルール（`policy-exclusion.toml`）の
 /// match 述語本体。REQ-5 受け入れ基準 2「テスト許容誤差の単独緩和で
 /// ルールが match する」を実装する。
 ///
@@ -450,8 +386,7 @@ pub(crate) fn touches_prod_logic(
 ///    場合＝`ProdTouch::NotTouched` だけでなく、`mod tests` 境界が非標準
 ///    名等で特定できない `ProdTouch::UnknownBoundary` の場合も match
 ///    （エスカレーション）方向に倒す。安全性を証明できない場合は
-///    「安全」と誤判定して自動適用をすり抜けさせない。Bugbot 指摘 Medium・
-///    #123。詳細は `touches_prod_logic` のドキュメント参照）
+///    「安全」と誤判定して自動適用をすり抜けさせない。詳細は `touches_prod_logic` のドキュメント参照）
 ///
 /// 短絡評価: 条件 1 が偽の場合は `touches_prod_logic` の git 呼び出しを
 /// 省略する（無用な子プロセス起動を避ける）。
@@ -674,8 +609,7 @@ mod tests {
 
     /// `validate_unified_diff_shape` の直接検証: 空 stdout・正常な unified
     /// diff は許容し、`diff --git ` ヘッダを含まない出力（ANSI カラー化等で
-    /// ヘッダが変形された想定）は `DiffUnexpectedFormat` として拒否する
-    /// （Bugbot 指摘 Low・#123）。
+    /// ヘッダが変形された想定）は `DiffUnexpectedFormat` として拒否する。
     #[test]
     fn validate_unified_diff_shape_accepts_normal_output_and_rejects_malformed_output() {
         assert!(validate_unified_diff_shape("git diff", "").is_ok());
@@ -722,7 +656,7 @@ mod tests {
     }
 
     /// ケース 8: `mod tests` 直前の本番コード削除＋許容誤差緩和（座標系
-    /// 不整合の回帰テスト。Review 指摘 Medium・#123）→ `false`。
+    /// 不整合の回帰テスト）→ `false`。
     ///
     /// old 側の削除行数を k とすると、削除が `mod tests` 直前で終わる場合
     /// old 側ハンク開始行も new 側の `mod tests` 行番号もともに
@@ -767,8 +701,7 @@ mod tests {
     }
 
     /// ケース 9: `mod tests` の単純前方一致では `mod tests_helpers` の
-    /// ような別モジュールを誤検知することの回帰確認（Review 指摘 Low・
-    /// #123）。境界文字を要求する [`is_mod_tests_declaration`] を直接検証する。
+    /// ような別モジュールを誤検知することの回帰確認。境界文字を要求する [`is_mod_tests_declaration`] を直接検証する。
     #[test]
     fn mod_tests_declaration_requires_word_boundary() {
         assert!(is_mod_tests_declaration("mod tests {"));
@@ -781,13 +714,9 @@ mod tests {
 
     /// ケース 10: `mod tests` 境界が非標準名（単数形 `mod test`）で特定
     /// できない場合、テスト単独の許容誤差緩和が `true`（エスカレーション）
-    /// になることの回帰確認（Bugbot 指摘 Medium・#123）。
-    ///
-    /// 旧実装は境界不明を `touches_prod_logic` 自体の `true`（本番コード
-    /// 変更あり相当）へ丸めていたため、overall predicate の
-    /// `!touches_prod_logic` が `false` になり、コメントが主張する
-    /// 「安全側」とは逆に、非標準なテストモジュール名を持つファイルが
-    /// 本ルールによるエスカレーションをすり抜けていた。
+    /// になることの回帰確認。境界不明を `touches_prod_logic` 自体の `true` へ丸めると
+    /// overall predicate が `false` になり、非標準名のファイルがエスカレーションを
+    /// すり抜けるため、境界不明は `ProdTouch::UnknownBoundary` として区別する。
     #[test]
     fn unknown_test_boundary_escalates_instead_of_suppressing_match() {
         let tmp = init_repo("case10");
@@ -829,7 +758,7 @@ mod tests {
 
     /// ケース 11: 出力形式を変化させうる利用者の git 設定（`color.ui`・
     /// `diff.external`）を有効化しても、削除行パターンマッチングが無効化
-    /// されないことの回帰確認（Bugbot 指摘 Low・#123）。
+    /// されないことの回帰確認。
     #[test]
     fn hostile_git_config_does_not_defeat_pattern_matching() {
         let tmp = init_repo("case11");
@@ -896,7 +825,7 @@ mod tests {
     /// 「変更ファイルパスの正規化契約」参照）。無効化されていない場合、
     /// `changed_files_for_policy_exclusion` は `"src/\346\227\245model.rs"`
     /// のような 8 進数エスケープ表記を返し、`PathPattern::matches` の単純な
-    /// 文字列比較が無言で不一致になる（fail-open。#124）。
+    /// 文字列比較が無言で不一致になる（fail-open）。
     #[test]
     fn non_ascii_path_is_not_octal_escaped() {
         let tmp = init_repo("quote-path");

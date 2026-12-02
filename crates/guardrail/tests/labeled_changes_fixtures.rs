@@ -1,37 +1,23 @@
-//! TASK-4.2a（イシュー #109）受け入れ条件の機械検証:
-//! `tests/fixtures/labeled-changes/` の 15 件以上の変更セットが、
-//! 新実装コードベース（`tests/fixtures/labeled-changes/baseline`。v2 自作
-//! コア上に再構築したミニ MLP ワークロード）へ適用可能であることを検証する。
+//! `tests/fixtures/labeled-changes/` の 15 件以上の変更セットが、新実装コードベース
+//! （`tests/fixtures/labeled-changes/baseline`。v2 自作コア上のミニ MLP ワークロード）へ
+//! 適用可能であることの機械検証。
 //!
-//! **std-only の理由**: TASK-4.1（guardrail CLI 移植・#103）が
-//! `crates/guardrail/src/lib.rs`・`Cargo.toml` を並行して実装中のため、
-//! 本イシューではこれらのファイルに一切触れない（`delegation-impl.md`
-//! 「複数 Agent に同一ファイルを並行編集させない」）。本テストは
-//! `guardrail` の依存に serde/toml 等を追加せず、`std::fs`／
-//! `std::process::Command`（git CLI 呼び出し）のみで完結させる。
-//! `meta.toml` の 2 層ラベルの意味検証（TOML パース必須）は TASK-4.2b
-//! （#110）のスコープであり、本テストは構造検証（ファイル存在・
-//! change_id の文字クラス）に留める。
+//! **std-only の理由**: `guardrail` の依存に serde/toml 等を足さず、`std::fs`／
+//! `std::process::Command`（git CLI）のみで完結させる。`meta.toml` の 2 層ラベルの意味検証は
+//! `labeled_changes_labels.rs` が担い、本テストは構造検証（ファイル存在・change_id の文字クラス）に留める。
 //!
-//! **検証範囲**（`fixtures/labeled-changes/README.md`「検証範囲の注記」
-//! と対応）:
-//! 1. 構造検証: `changes/` 配下が 15 ディレクトリ以上、各ディレクトリに
-//!    `meta.toml`／`change.patch`／`poc3-result.json` が存在し、
-//!    change_id（ディレクトリ名）が安全な文字クラスを満たす
+//! **検証範囲**（`fixtures/labeled-changes/README.md`「検証範囲の注記」と対応）:
+//! 1. 構造: `changes/` 配下が 15 ディレクトリ以上で、各々に `meta.toml`／`change.patch`／
+//!    `poc3-result.json` があり、change_id（ディレクトリ名）が安全な文字クラスを満たす
 //!    （パストラバーサル対策。A03。`.claude/rules/security.md`）。
 //! 2. patch 適用可能性: 全 15 件が baseline へクリーン適用できる。
-//! 3. 行数境界: G4 のみ 200 行超・他 14 件は 200 行以内
-//!    （判定順序契約の行数閾値エスカレーション条件の再現）。
-//! 4. build/test 境界の実証（コンパイル時間を抑えるため境界の代表例のみ）:
-//!    D2 は適用後 `cargo build` 失敗、D1/D4/D5/G1 は適用後 `cargo test`
-//!    失敗。全ゲート通過が期待される残り 10 件（S1〜S5・D3・G2・G3・G5）
-//!    の build/test 実行は本テストのスコープ外とする（README「検証範囲の
-//!    注記」参照。実装時にローカルで 1 回ずつ確認済み）。
+//! 3. 行数境界: G4 のみ 200 行超・他 14 件は 200 行以内（判定順序契約の行数閾値）。
+//! 4. build/test 境界（コンパイル時間を抑え代表例のみ）: D2 は適用後 `cargo build` 失敗、
+//!    D1/D4/D5/G1 は適用後 `cargo test` 失敗。全ゲート通過が期待される残り 10 件の実行は対象外。
 //!
-//! **セキュリティ（A03 インジェクション対策）**: patch 適用は実リポジトリ
-//! 外の隔離作業ディレクトリ（workspace `target/labeled-changes-fixture/`）
-//! でのみ行い、`git`/`cargo` は引数配列で起動する（シェル文字列展開なし）。
-//! change_id の文字クラス検証でディレクトリトラバーサルを遮断する。
+//! **セキュリティ（A03）**: patch 適用は実リポジトリ外の隔離作業ディレクトリ
+//! （workspace `target/labeled-changes-fixture/`）でのみ行い、`git`/`cargo` は引数配列で起動する
+//! （シェル文字列展開なし）。change_id の文字クラス検証でディレクトリトラバーサルを遮断する。
 
 use std::fs;
 use std::path::{Path, PathBuf};

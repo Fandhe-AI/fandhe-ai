@@ -114,8 +114,7 @@ fn builtin_rule_category_is_architecture_change() {
 fn builtin_rules_include_test_tolerance_category() {
     // `builtin_defaults()` は `arch-hyperparameter-change` のみでなく
     // `test-tolerance-loosening`（G5 ブラインドスポット対策）・
-    // `dependency-change`（#124 で追加）も必ず含むことをクレート外部 API
-    // 経由で固定する（イシュー #122 レビュー指摘対応の踏襲）。
+    // `dependency-change` も必ず含むことをクレート外部 API 経由で固定する。
     let config = builtin_defaults().unwrap();
     assert!(
         config

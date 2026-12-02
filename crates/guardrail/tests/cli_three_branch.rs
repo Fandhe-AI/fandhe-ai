@@ -1,25 +1,15 @@
-//! `guardrail check` CLI 実行経路からの 3 分岐（auto_apply/0・escalate/10・
-//! reject/20）到達を固定する統合テスト（TASK-4.1c・イシュー #106）。
-//!
-//! #106 は「3 分岐出力が CLI 実行経路から到達不能」（`run_check_inner` が
-//! 常に `Verdict::Escalate` を返す固定実装のまま）という理由で reopen
-//! された（#103 コメント参照）。本ファイルはその受け入れ条件
-//! 「3 分岐が代表ケースで正しく出力される」を固定する。
+//! `guardrail check` CLI 実行経路から 3 分岐（auto_apply/0・escalate/10・reject/20）へ
+//! 到達することを固定する統合テスト（受け入れ条件「3 分岐が代表ケースで正しく出力される」）。
 //!
 //! # injected 経路（`--signals`）: 常時実行
-//! 決定的・高速（`decide()` を直接経由する経路の到達確認が主目的であり、
-//! `git`/`cargo` の実プロセス起動を要さない）。
+//! 決定的・高速（`decide()` を経由する到達確認が主目的で、`git`/`cargo` の実プロセス起動は不要）。
 //!
 //! # measured 経路: `#[ignore]`
-//! 実際に一時 git リポジトリ上で `cargo build`/`test --release`/`clippy` を
-//! 起動するため、1 ケースで数十秒〜要する（self-hosted runner・並列 worktree
-//! 実行下でのコスト。`.claude/rules/coding-rust.md` の `#[ignore]` は本来
-//! 実機依存テスト向けだが、本テストは実機非依存でもコストが高いため同じ
-//! 分離機構を転用する。CI での有効化は `cargo test -- --ignored` 等の
-//! 明示実行を想定し、通常の `cargo test` では実行しない）。auto_apply の
-//! 疎通（measured 経路が `decide()` へ到達すること）のみを 1 ケースで
-//! 確認し、escalate/reject の measured 分岐は `check.rs`／`gates.rs`／
-//! `checks/*.rs` の単体テストが個別に固定する。
+//! 一時 git リポジトリ上で `cargo build`/`test --release`/`clippy` を実起動するため 1 ケースで
+//! 数十秒かかる。実機依存ではないがコストが高いので `#[ignore]` の分離機構を転用し、CI では
+//! `cargo test -- --ignored` で明示実行する。auto_apply の疎通（measured 経路が `decide()` へ
+//! 到達すること）のみを 1 ケースで確認し、escalate/reject の measured 分岐は `check.rs`／
+//! `gates.rs`／`checks/*.rs` の単体テストが固定する。
 
 use std::process::Command;
 
@@ -95,8 +85,7 @@ fn injected_build_failed_signals_yield_reject_exit_20() {
         reason_conditions.iter().any(|c| c == "gate_build_failed"),
         "reason_conditions に gate_build_failed が含まれるはず: {reason_conditions:?}"
     );
-    // §2.1「bench_median_pct は bench_measurements_pct の中央値である」契約
-    // の固定（Cursor Bugbot 指摘 #337 discussion_r3738322999 回帰テスト）。
+    // §2.1「bench_median_pct は bench_measurements_pct の中央値である」契約の固定。
     // `signals-reject.json` は build 失敗にもかかわらず
     // `bench_measurements_pct` を含む fixture であり、ゲート未全通過で
     // bench が `NotRun` になる場合はレポート上の `bench_measurements_pct`
