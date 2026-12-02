@@ -1,72 +1,23 @@
-//! ビルド内蔵 linkcheck（fail-closed。イシュー #872）。
+//! ビルド内蔵 linkcheck（fail-closed）。
 //!
-//! # 役割・呼び出し文脈
+//! `crate::build::build_site` が全ページのレンダリング直後（`out` への書き出しより前）に
+//! `check_links`（`pub(crate)` のためコードスパンで参照）を呼ぶ。戻り値が非空なら `build_site` は
+//! `BuildError::BrokenLinks` で早期 return し、`out` へ 1 バイトも書かない（ディレクトリも作らない）。
+//! 各ページの最終形 `html::Node` から `href`・`src` を `crate::html::find_attr_values` で再帰収集し、分類する。
 //!
-//! `crate::build::build_site` が全ページを `markdown::markdown_to_nodes` →
-//! `layout::docs_page` でレンダリングし終えた直後（`out` への書き出し・
-//! `open_out_root_dir` の呼び出しより前）に `check_links`（`pub(crate)`。
-//! 本モジュールは `pub` だが本関数は非公開のため、private-item への
-//! intra-doc link を避けコードスパンで参照する）を呼ぶ。戻り値が
-//! 非空であれば `build_site` は `BuildError::BrokenLinks` で早期 return し、
-//! `out` へ 1 バイトも書き出さない（ディレクトリの作成すら行わない）。これが
-//! 本イシューの fail-closed 契約の核: リンク切れのある生成物が GitHub Pages
-//! へ公開されるパイプラインへ流れる経路を構造的に塞ぐ。
+//! - スキームあり（`http:`/`https:`/`mailto:` 等）・protocol-relative（`//...`）→ 対象外（外部到達性は検証しない）
+//! - `href` は `split_fragment` で `path?query` と `#fragment` に分け、`strip_query` で `?` 以降を捨ててから解決する
+//!   （query はサイト内解決に無関係。残すと `/guide/?tab=cpu` が既知ターゲット表と一致せず誤検出になる）
+//! - `#fragment` のみ → 現在ページの `id` 集合と突合する。`markdown.rs` は見出し `id` を生成しないため、
+//!   実在 `id` が無い fragment リンクは fail-closed に落ちる。**空 fragment**（`...#`）は
+//!   HTML 仕様上「文書先頭」を指し `id` を要求しないため検証対象から除く
+//! - ルート相対・相対パス → `resolve_segments` で `.`/`..` を解決し（ルートより上への `..` は即 broken）、
+//!   既知ターゲット表と突合する。fragment 付きは解決先ページの `id` 集合とも突合する
+//! - 既知ターゲット表 = 全ページの `layout::asset_href(base_path, &page.path)` と、`build.rs` が渡すアセット 3 種の和集合。
+//!   末尾 `/` の有無は `normalize_target_key` で正規化して同一視する（ルート `/` は除く）
 //!
-//! # 検証対象・分類
-//!
-//! 各ページの最終形 `html::Node`（`layout::docs_page` の戻り値。ヘッダの
-//! セクションメニュー・サイドバー・本文・`<link>`/`<script>` を含む）から
-//! `href`・`src` 属性値を `crate::html::find_attr_values`（`pub(crate)`。
-//! private-item への intra-doc link を避けコードスパンで参照する）で再帰収集し、
-//! 以下のとおり分類する。
-//!
-//! - スキームあり（`http:`/`https:`/`mailto:` 等）・protocol-relative
-//!   （`//...`）→ 対象外（外部リンクのネットワーク到達性検証はスコープ外。
-//!   参照実装 fandhe-backend `crates/docs-site/src/linkcheck.rs` と同判断）
-//! - `href` はまず `split_fragment` で `path?query` 部分と `#fragment` 部分へ
-//!   分け、`path?query` 側はさらに `strip_query` で `?` 以降を切り落として
-//!   から解決する（レビュー指摘・PR #901・github-actions(bot) P2 /
-//!   cursor(bot) Low: query を残したまま解決すると `/guide/?tab=cpu` のような
-//!   UI 状態を表す query 付き既存ページへのリンクが既知ターゲット表〈query を
-//!   含まない `page.path` ベース〉と一致せず誤って壊れたリンク判定される。
-//!   query はサイト内リンク解決に無関係な値として無視する）
-//! - `#fragment` のみ → 解決先ページ（`#fragment` のみなら現在ページ自身。
-//!   `resolve_target` が空パスを現在ページへ解決するため自然に扱える）の
-//!   `id` 属性値集合と突合する。本リポの `markdown.rs` は見出し `id` を
-//!   生成しないため、fragment リンクは実在 `id` が無い限り fail-closed に
-//!   落ちる（これは正しい挙動。実装計画 §2.2）。ただし **空 fragment**
-//!   （`href` が `...#` で終わる形。同レビュー指摘）は HTML 仕様上「文書
-//!   先頭」を意味し対応する `id` の実在を要求しないため、検証対象から除く
-//! - ルート相対（`/...`）・相対パス → `resolve_segments`（非公開関数。
-//!   private-item への intra-doc link を避けコードスパンで参照する。
-//!   `.`/`..` 解決。
-//!   ルートより上への `..` エスケープは即 broken）で解決し、既知ターゲット表
-//!   と突合。fragment 付き（空 fragment を除く）は解決先ページの `id` 集合
-//!   とも突合する
-//! - 既知ターゲット表 = 全ページの `layout::asset_href(base_path, &page.path)`
-//!   とアセット 3 種（呼び出し元 `build.rs` が `asset_hrefs` として渡す
-//!   `assets/site.css`・`script::SCRIPT_REL_PATH`・`search::INDEX_REL_PATH`
-//!   の `asset_href` 適用済み値）の和集合。末尾 `/` の有無は
-//!   `normalize_target_key`（非公開関数。private-item への intra-doc link を
-//!   避けコードスパンで参照する）で正規化して同一視する（ルート `/` は除く）
-//!
-//! ヘッダの `index_path` リンクは全ページに埋め込まれるため、`index_path` の
-//! ページ実在突合（`nav::Section::index_path` ドキュメンテーションコメントが
-//! 本イシューへ委ねた責務）はこの走査で自然に担保される。
-//!
-//! 壊れたリンクは 1 件目で打ち切らず全件収集して返す（是正効率のため。
-//! 実装計画 §2.2）。
-//!
-//! # セキュリティ考慮（`.claude/rules/security.md` A03・多層防御）
-//!
-//! 本モジュールはリンク文字列の読み取り・比較のみを行い、ファイルシステム
-//! アクセス・シェル呼び出しは一切行わない。`resolve_segments`（非公開関数。
-//! private-item への intra-doc link を避けコードスパンで参照する）が `..` に
-//! よるルートエスケープを拒否するのは、`nav::validate_sources` のパス
-//! トラバーサル対策（`page.source` 側）を代替・迂回するものではなく、
-//! 生成済み HTML 側のリンク検証という別レイヤーでの多層防御として位置づける。
-//! `href` の生成・エスケープ自体（`html::render` の一元エスケープ・`Node` の
-//! `pub(crate)` 契約）には一切変更を加えない。
+//! 壊れたリンクは 1 件目で打ち切らず全件収集して返す。ファイルシステム・シェルには触れない
+//! （`resolve_segments` の `..` 拒否は `nav::validate_sources` の `page.source` 側検証とは別レイヤーの多層防御）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -110,15 +61,9 @@ fn is_external_url(href: &str) -> bool {
         let scheme_candidate = &href[..colon_idx];
         // スキームはコロンより前に `/` を含まない（`RFC 3986` §3.1 の
         // `scheme` 生成規則: 先頭は英字必須、2 文字目以降は英数字・`+`・
-        // `-`・`.` を許容）。相対パス中にコロンが現れる非現実的なケース
-        // （`/a:b` 等）を誤って外部リンク扱いしないための条件。
-        //
-        // レビュー指摘（PR #901・github-actions(bot) P2）: 先頭文字にも
-        // 英数字を許すと `123:missing` のような数字始まりの相対パスを
-        // scheme 付き外部 URL と誤認し、検証対象から除外してしまう
-        // （壊れたリンクが linkcheck をすり抜ける）。先頭文字は
-        // `is_ascii_alphabetic()` で検証し、2 文字目以降のみ現行の文字
-        // 集合（英数字・`+`・`-`・`.`）を適用する。
+        // `-`・`.` を許容）。相対パス中にコロンが現れるケース（`/a:b` 等）を
+        // 外部リンク扱いしないための条件。先頭が数字の `123:missing` を外部 URL と
+        // 誤認すると壊れたリンクがすり抜けるため、先頭文字は `is_ascii_alphabetic()` で検証する。
         let mut chars = scheme_candidate.chars();
         let starts_with_alpha = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
         if starts_with_alpha
@@ -133,11 +78,8 @@ fn is_external_url(href: &str) -> bool {
 
 /// `s`（percent-encoding を含みうる文字列）を percent-decode する。
 ///
-/// レビュー指摘（PR #901・github-actions(bot) P2）: fragment を
-/// percent-decode せず `id` 属性値と直接比較すると、`#foo%20bar`
-/// のようなブラウザ上は `foo bar` として解決可能なリンクを誤って
-/// 壊れたリンクと判定してしまう（fail-closed でビルド全体が失敗しうる）。
-/// `href`／`id` 双方とも percent-decode 後の値で突合するのが正しい。
+/// fragment を percent-decode せず `id` と比較すると、ブラウザ上は解決できる `#foo%20bar` を
+/// 誤って壊れたリンクと判定するため、突合は decode 後の値で行う。
 ///
 /// 不正な percent-encoding（`%` の後ろに 2 桁の 16 進数が続かない、または
 /// デコード結果が不正な UTF-8 バイト列になる）は `None` を返し、
@@ -176,12 +118,8 @@ fn split_fragment(href: &str) -> (&str, Option<&str>) {
 /// `path_part`（`split_fragment` 適用済み。fragment を含まない）から query
 /// 文字列（`?` 以降）を取り除く。
 ///
-/// レビュー指摘（PR #901・github-actions(bot) P2 / cursor(bot) Low）:
-/// query を除去せず解決すると `/guide/?tab=cpu` のような UI 状態を表す
-/// query 付きリンクが既知ターゲット表（query を含まない `page.path` ベース）
-/// と一致せず、実在するページへのリンクが誤って壊れたリンクと判定され
-/// fail-closed でビルド全体が失敗しうる。query はサイト内リンク解決に
-/// 無関係な値のため、path のみを既知ターゲット表と突合する。
+/// `?` 以降を捨てる。query はサイト内解決に無関係で、残すと `/guide/?tab=cpu` が
+/// 既知ターゲット表（query を含まない）と一致せず誤って壊れたリンク判定になる。
 fn strip_query(path_part: &str) -> &str {
     match path_part.find('?') {
         Some(idx) => &path_part[..idx],
@@ -320,15 +258,10 @@ pub(crate) fn check_links(
                 continue;
             }
 
-            // レビュー指摘（PR #901・cursor(bot) Low）: 空 fragment（`href` が
-            // `...#` で終わる形。HTML 仕様上「文書先頭」を意味し、ページ側に
-            // 対応する `id` 実在を要求すべきではない）は検証対象から除く。
+            // 空 fragment（`...#`）は HTML 仕様上「文書先頭」を指し `id` を要求しないため除く。
             if let Some(fragment) = fragment_part.filter(|fragment| !fragment.is_empty()) {
-                // レビュー指摘（PR #901・github-actions(bot) P2）: fragment は
-                // percent-encoding されうる（`#foo%20bar` 等）ため、`id`
-                // 属性値（percent-decode 前提の生の値）と比較する前に
-                // percent-decode する。不正な percent-encoding は明示的に
-                // broken と判定する（`percent_decode` doc 参照）。
+                // fragment は percent-encoding されうるため、`id` と比較する前に decode する。
+                // 不正な percent-encoding は broken と判定する。
                 let Some(decoded_fragment) = percent_decode(fragment) else {
                     broken.push(BrokenLink {
                         page_path: page_path.clone(),
@@ -547,10 +480,7 @@ mod tests {
 
     #[test]
     fn query_string_on_an_existing_page_link_is_ignored() {
-        // レビュー指摘（PR #901・github-actions(bot) P2 / cursor(bot) Low）:
-        // `/guide/?tab=cpu` のような query 付きリンクは query を無視して
-        // `/guide/` として解決すべきで、query の有無で誤って壊れたリンク
-        // 判定してはならない。
+        // `/guide/?tab=cpu` は query を無視して `/guide/` として解決する。
         let pages = vec![page(
             "/guide/",
             Node::element("html", vec![], vec![link("/guide/?tab=cpu")]),
@@ -581,9 +511,7 @@ mod tests {
 
     #[test]
     fn empty_fragment_on_an_existing_page_reports_no_broken_links() {
-        // レビュー指摘（PR #901・cursor(bot) Low）: `href="/guide/#"` の
-        // ような空 fragment は HTML 仕様上「文書先頭」を意味し、対応する
-        // `id` の実在を要求すべきではない。
+        // `href="/guide/#"` のような空 fragment は `id` の実在を要求しない。
         let pages = vec![page(
             "/guide/",
             Node::element("html", vec![], vec![link("/guide/#")]),
@@ -602,9 +530,7 @@ mod tests {
 
     #[test]
     fn percent_encoded_fragment_matching_an_id_reports_no_broken_links() {
-        // レビュー指摘（PR #901・github-actions(bot) P2）: `#foo%20bar` は
-        // ブラウザ上 `id="foo bar"` へ解決可能なため、percent-decode 後に
-        // 突合すれば壊れたリンクと誤判定されない。
+        // `#foo%20bar` は `id="foo bar"` へ解決可能なため、decode 後に突合する。
         let pages = vec![page(
             "/guide/",
             Node::element(
@@ -631,10 +557,8 @@ mod tests {
 
     #[test]
     fn scheme_starting_with_a_digit_is_not_treated_as_external_and_is_validated() {
-        // レビュー指摘（PR #901・github-actions(bot) P2）: RFC 3986 は
-        // scheme の先頭を英字必須とするため、`123:missing` のような
-        // 数字始まりは外部 URL 扱いせずサイト内リンクとして検証すべき
-        // （既知ターゲット表に存在しないため壊れたリンクとして検出される）。
+        // RFC 3986 は scheme の先頭を英字必須とするため、`123:missing` は外部 URL 扱いせず
+        // サイト内リンクとして検証し、壊れたリンクとして検出される。
         let pages = vec![page(
             "/guide/",
             Node::element("html", vec![], vec![link("123:missing")]),

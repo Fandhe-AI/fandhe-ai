@@ -1,45 +1,20 @@
-//! ページ骨格（`<html>` 全体）の組み立て: ヘッダ・サイドバー・本文。
+//! ページ骨格（`<html>` 全体）の組み立て: ヘッダ・サイドバー・本文・テーマトグル・検索 UI・FOUC 抑止スクリプト。
 //!
-//! # 呼び出し文脈
+//! `build.rs` が [`nav::parse_nav`](crate::nav::parse_nav) 済みの [`Nav`] と本文ノード列を `docs_page` へ渡し、
+//! 得られた `crate::html::Node` を `html::render` で文字列化して `<!DOCTYPE html>` を前置し書き出す。
+//! 3 カラム TOC は対象外（`markdown.rs` が見出し `id` を生成しない）。
 //!
-//! `build.rs` が [`nav::parse_nav`](crate::nav::parse_nav) 済みの [`Nav`] と
-//! `markdown::markdown_to_nodes` の変換結果（本文ノード列）を `docs_page` へ渡し、
-//! 得られた `crate::html::Node` を `html::render` で文字列化してから
-//! `<!DOCTYPE html>` を前置してファイルへ書き出す（実装計画 §2.4・§2.6）。
+//! # ヘッダーメニュー・サイドバー設計
 //!
-//! # スコープ境界（イシュー #870 → #871 で解消）
-//!
-//! イシュー #870 時点ではヘッダのアクション領域・CSS 側の `data-theme` フック
-//! （`theme.rs`/`assets/site.css`）のみを用意し、3 カラム TOC・全文検索 UI・
-//! テーマトグルボタン・FOUC 抑止スクリプトは実装しなかった（兄弟イシュー
-//! #871 のスコープとして先送りしていた）。本イシュー（#871）でテーマ
-//! トグルボタン・検索 UI・`<head>` への FOUC 抑止スクリプト埋め込みを実装
-//! した（3 カラム TOC は依然スコープ外。ページ内目次は `markdown.rs` が
-//! 見出し `id` を生成しないため対象外。実装計画 §4.3・§7）。
-//!
-//! # ヘッダーメニュー・サイドバー設計（Fandhe-AI/fandhe-backend・fandhe-frontend
-//! の docs-site と同一方針）
-//!
-//! - ヘッダーは各セクションをトリガー（`a.docs-header-trigger`）とし、
-//!   `:hover`/`:focus-within` でセクション配下ページの一覧
-//!   （`ul.docs-header-dropdown`）を表示するホバーメニュー方式にする
-//!   （`header`）。開閉状態を JS で管理せず CSS のみで完結させるのは、
-//!   参照実装と同じく `role`/`aria-expanded`/`aria-haspopup` 等の
-//!   「JS が更新する動的状態」を偽装しないため（静的マークアップに
-//!   支援技術向けの虚偽の動的状態を持たせない。`assets/site.css` の
-//!   `.docs-header-dropdown` セレクタ群コメント参照）
-//! - サイドバー（`sidebar`）はヘッダーとは対照的に「現在ページが属する
-//!   セクションのページのみ」を描画する。ヘッダーのドロップダウンで別
-//!   セクションへ遷移すると、遷移後のページ描画時にサイドバーの内容も
-//!   その新しいセクションへ切り替わる（参照実装と同じ「ヘッダー＝全体
-//!   俯瞰・サイドバー＝現在地の詳細」という役割分担）
-//! - モバイル（`assets/site.css` の `@media (max-width: 48rem)`。既存の
-//!   イシュー #900 対応ブレークポイントと統一し、参照実装の `767px` とは
-//!   別ブレークポイントを増設しない）ではドロップダウンを無効化し、
-//!   トリガー列の横スクロールのみ残す。`:hover` はタッチ環境で信頼できず、
-//!   トリガー自体がセクション索引ページへのリンクとして導線を担うため
-//!   （トリガー到達後はサイドバーが当該セクションの全ページを表示する。
-//!   導線をゼロにしない fail-closed 方針）
+//! - ヘッダーは各セクションをトリガー（`a.docs-header-trigger`）とし、`:hover`/`:focus-within` で
+//!   配下ページ一覧（`ul.docs-header-dropdown`）を出すホバーメニュー（`header`）。開閉を CSS のみで完結させ、
+//!   JS が更新するはずの `role`/`aria-expanded`/`aria-haspopup` を静的マークアップで偽装しない
+//!   （`assets/site.css` の `.docs-header-dropdown` 参照）
+//! - サイドバー（`sidebar`）は現在ページが属するセクションのページだけを描画する
+//!   （ヘッダー＝全体俯瞰・サイドバー＝現在地の詳細）
+//! - モバイル（`assets/site.css` の `@media (max-width: 48rem)`）ではドロップダウンを無効化し、
+//!   トリガー列の横スクロールだけ残す。`:hover` はタッチで信頼できず、トリガーが
+//!   セクション索引ページへのリンクを担うので導線は残る（導線をゼロにしない fail-closed 方針）
 
 use crate::html::Node;
 use crate::nav::{Nav, Section};
@@ -134,15 +109,11 @@ fn search_ui(index_href: &str) -> Node {
 /// 「1 件以上のセクション」「各セクション 1 件以上のページ」）ため、無条件に
 /// `asset_href(base_path, "/")` を使うと、ルートページを宣言していない
 /// nav.toml では実在しないページへのリンクになってしまう
-/// （イシュー #872 の linkcheck 実装時に発見: `docs-site` 自身の単体・統合
-/// テスト用 fixture の大半は `page.path = "/"` を宣言していないため、
-/// linkcheck 導入前は誰にも検出されない潜在的なリンク切れだった）。
+/// （テスト用 fixture の大半は `page.path = "/"` を宣言しない）。
 ///
-/// 実サイト（`site/nav.toml`）は先頭セクションの先頭ページが `path = "/"`
-/// （Home）であるため実質的な変更はないが、`path = "/"` を宣言しない
-/// nav.toml（テスト fixture 含む）でも常に実在するリンクにするため、
-/// 「先頭セクションの先頭ページ」（`nav::parse_nav` が保証する不変条件により
-/// 必ず存在する）を安全なホームリンク先として採用する。
+/// 実サイト（`site/nav.toml`）の先頭ページは `path = "/"`（Home）だが、宣言しない nav.toml でも
+/// 常に実在するリンクにするため、「先頭セクションの先頭ページ」（`nav::parse_nav` が保証する不変条件で必ず存在する）を
+/// ホームリンク先として採用する。
 fn home_href(nav: &Nav) -> String {
     let base_path = nav.site.base_path.as_str();
     nav.sections
@@ -158,7 +129,7 @@ fn home_href(nav: &Nav) -> String {
 ///
 /// [`header`] のトリガーリンクと [`sidebar`] の見出しリンクの双方から呼ぶ
 /// 単一実装点にすることで、同じセクションを指す 2 箇所のリンク先が実装の
-/// 分岐によって食い違う事故を防ぐ（advisor 指摘）。
+/// 分岐によって食い違う事故を防ぐ。
 fn section_landing_href(base_path: &str, section: &Section) -> String {
     match section.index_path.as_deref() {
         Some(index_path) => asset_href(base_path, index_path),
@@ -371,14 +342,10 @@ fn sidebar(nav: &Nav, current_path: &str) -> Node {
 /// `nodes` 内の `<a href="/...">`（ルート相対・`//` プロトコル相対を除く）を
 /// 再帰的に探し、`asset_href` と同じ規則で `base_path` を反映する。
 ///
-/// `markdown::markdown_to_nodes` は `site.base_path` を知らない（Markdown 変換を
-/// サイト設定から独立させる設計。`markdown.rs` モジュールコメント参照）ため、
-/// ヘッダ・サイドバーの nav リンク／CSS の asset リンクと同じ `asset_href` 経由の
-/// プレフィックス付与を、本文（`article` 直下）だけここで別途適用する。適用しない
-/// と GitHub Pages のプロジェクトサイト配下（本番 `site/nav.toml` は
-/// `base_path = "/fandhe-ai"`）で本文内のルート相対リンクだけ `base_path` を
-/// 反映せず素通しになり、nav・asset リンクとの扱いが不整合になる（Cursor Bugbot
-/// 指摘・イシュー #870）。`href` 以外の属性・`a` 以外のタグは対象外。
+/// `markdown::markdown_to_nodes` は `site.base_path` を知らない（Markdown 変換をサイト設定から独立させるため）。
+/// nav・asset リンクと同じ `asset_href` 経由のプレフィックス付与を、本文（`article` 直下）だけここで適用する。
+/// 適用しないと、プロジェクトサイト配下で本文内のルート相対リンクだけ `base_path` が抜ける。
+/// `href` 以外の属性・`a` 以外のタグは対象外。
 fn rewrite_root_relative_hrefs(base_path: &str, nodes: Vec<Node>) -> Vec<Node> {
     nodes
         .into_iter()
@@ -679,12 +646,8 @@ path = "/api/"
         assert!(html.contains("<article><h1>Guides</h1></article>"));
     }
 
-    /// Cursor Bugbot 指摘（PR #899）の回帰テスト: 本文（`markdown::markdown_to_nodes`
-    /// 由来）中のルート相対リンク（`/` 始まり）が `site.base_path` を反映せず
-    /// 素通しで出力されると、nav・asset リンクとの扱いが不整合になり GitHub
-    /// Pages のプロジェクトサイト配下（`base_path = "/fandhe-ai"`）で本文内
-    /// リンクが壊れる。`docs_page` が `article` へ埋め込む前に本文中の `<a>` の
-    /// ルート相対 `href` へも `base_path` を反映することを確認する。
+    /// 本文中の `<a>` のルート相対 `href`（`/` 始まり）にも `site.base_path` が反映されることを確認する。
+    /// 反映されないとプロジェクトサイト配下（`base_path = "/fandhe-ai"`）で本文内リンクが壊れる。
     #[test]
     fn docs_page_rewrites_root_relative_links_in_body_with_base_path() {
         let nav = parse_nav(SAMPLE_NAV).expect("valid nav.toml");

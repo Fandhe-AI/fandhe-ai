@@ -1,44 +1,22 @@
-//! `site/nav.toml`（docs サイトのナビゲーション構成マニフェスト）を検証する
-//! fail-closed TOML サブセットパーサー。
+//! `site/nav.toml`（docs サイトのナビゲーション構成マニフェスト）を検証する fail-closed TOML サブセットパーサー。
 //!
-//! # 呼び出し文脈
-//!
-//! `main.rs`（CLI）から `build::build_site`（`crate::build`）経由で呼ばれ、
-//! [`parse_nav`] → [`validate_sources`] の順に適用される。得られた [`Nav`] は
-//! 兄弟イシュー #870 の Markdown→HTML 変換・layout モジュールが読み取る入力になる
-//! （本イシュー #869 では HTML 生成を行わない。実装計画 §1 参照）。
+//! `main.rs` から `build::build_site` 経由で呼ばれ、[`parse_nav`] → [`validate_sources`] の順に適用される。
+//! 得られた [`Nav`] を Markdown→HTML 変換・layout モジュールが読む。FS 非依存の純粋パーサーとデータモデルのみを担う。
 //!
 //! # 対応する TOML サブセット
 //!
-//! `nav.toml` は以下の構文のみを許可するサブセットとして扱う（それ以外はすべて
-//! [`NavError::Parse`] で明示的に失敗する。fail-closed。未対応構文を黙って無視しない）。
+//! 以下以外はすべて [`NavError::Parse`] で失敗する（未対応構文を黙って無視しない）。
 //!
 //! - `#` から始まる行コメント、および文字列値の終端後に続く `# ...`
 //! - `[site]` テーブル（`title` / `base_path` の 2 キー）
-//! - `[[section]]` array-of-tables（`title` の 1 キー必須 + `index_path` の
-//!   1 キー任意。`index_path` はイシュー #870 で追加した拡張キーで、layout
-//!   モジュールがヘッダのセクションメニューのリンク先として使う。参照実装
-//!   （fandhe-backend `crates/docs-site/src/nav.rs`）の同キーに倣うが、
-//!   `page.path` 重複検査には含めない: 実 `site/nav.toml` は各セクションの
-//!   `index_path` がそのセクション内のいずれかの `page.path` と意図的に
-//!   一致する値を取るため（例: `index_path = "/guides/"` と
-//!   `page.path = "/guides/"` の共存）、含めると誤って `DuplicatePath` を誘発する
-//! - `[[section.page]]` array-of-tables（直前の `[[section]]` に属する。
-//!   `title` / `source` / `path` の 3 キー）
-//! - `key = "value"`（ダブルクォート文字列のみ。エスケープは `\"` `\\` `\n` `\t` の
-//!   4 種類のみ対応）
+//! - `[[section]]` array-of-tables（`title` 必須 + `index_path` 任意）。`index_path` は layout が
+//!   ヘッダのセクションメニューのリンク先に使う。実 `site/nav.toml` では各セクション内のいずれかの
+//!   `page.path` と意図的に一致する（例: `index_path = "/guides/"` と `page.path = "/guides/"`）ため、
+//!   `page.path` 重複検査には含めない（含めると誤って `DuplicatePath` になる）
+//! - `[[section.page]]` array-of-tables（直前の `[[section]]` に属する。`title` / `source` / `path` の 3 キー）
+//! - `key = "value"`（ダブルクォート文字列のみ。エスケープは `\"` `\\` `\n` `\t` の 4 種類）
 //!
-//! 整数・真偽値・inline table・複数行文字列・配列などは非対応であり、
-//! 出現した場合はエラーにする。
-//!
-//! # 参照実装との差分（理由）
-//!
-//! `fandhe-backend/crates/docs-site/src/nav.rs` は `fandhe_frontend_core::Node` を
-//! 使ったサイドバー・ヘッダーナビの HTML 生成まで担うが、本リポジトリは
-//! `fandhe-frontend` 系クレートへ依存できない（deps-policy.md の許容 9 区分外・
-//! ユーザー承認必須のため追加しない）。よって本モジュールはデータモデルと検証のみを
-//! 担う FS 非依存の純粋パーサーとし、HTML 生成は #870 の自作 layout モジュールへ
-//! 委ねる。
+//! 整数・真偽値・inline table・複数行文字列・配列などは非対応でエラーにする。
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -358,11 +336,9 @@ fn validate_index_path(path: &str) -> Result<(), NavError> {
 
 /// `source` の先頭が Windows ドライブレター絶対パス（`C:/...`・`C:\...`）の
 /// 形式かを判定する。`\` は [`validate_source_shape`]側で別途拒否済みだが、
-/// `C:/...` は `/` 始まりではないため単純な `starts_with('/')` 検査を
-/// すり抜ける。Cursor Bugbot 指摘（PR #890）: これを許すと後段の
-/// `repo_root.join(source)` が `Path::join` のセマンティクスにより絶対パス
-/// 側（`source`）で `repo_root` を丸ごと置き換えてしまい、`validate_sources`
-/// の `repo_root` 配下チェックを迂回して任意ファイルを指せる。
+/// `C:/...` は `/` 始まりではないため `starts_with('/')` 検査をすり抜ける。
+/// 許すと `repo_root.join(source)` が `Path::join` の仕様で `repo_root` を丸ごと置き換え、
+/// `validate_sources` の `repo_root` 配下チェックを迂回して任意ファイルを指せる。
 fn looks_like_windows_drive_path(source: &str) -> bool {
     let mut chars = source.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
@@ -577,28 +553,17 @@ pub fn parse_nav(input: &str) -> Result<Nav, NavError> {
 }
 
 /// 各 `page.source` が `repo_root` 配下の実ファイルとして存在することを検証する。
-/// [`parse_nav`] から FS アクセスを分離し、単体テストをファイルシステムに
-/// 依存させないための独立関数（実装計画 §4）。
+/// [`parse_nav`] から FS アクセスを分離し、単体テストを FS に依存させない。
 ///
-/// codex-review P0 指摘（PR #890）: `repo_root.join(&page.source).is_file()`
-/// のみの検証は、パス中の中間コンポーネントがシンボリックリンクで
-/// `repo_root` 外（例: `/etc/passwd`）を指す場合でも、解決結果が通常ファイル
-/// であれば成功してしまう。`validate_source_shape` の構文検査（`..` 禁止等）は
-/// リンク先までは追跡できないため、ここで実ファイルシステム上の解決結果を
-/// `canonicalize` し、`repo_root` の正規化パス配下であることを `starts_with`
-/// で fail-closed に確認する（シンボリックリンク経由の脱出を拒否する回帰
-/// テストは `tests` モジュールの `validate_sources_rejects_symlink_escape` を
-/// 参照）。
+/// 解決結果を `canonicalize` して `repo_root` の正規化パス配下かを `starts_with` で確認する。
+/// 中間コンポーネントの symlink が `repo_root` 外を指すケースは、`validate_source_shape` の構文検査（`..` 禁止等）では追えない。
 ///
 /// # Errors
 ///
-/// - `repo_root` 自体が `canonicalize` できない（存在しない・権限不足等）場合は
-///   [`NavError::MissingSource`]（`repo_root` の表示文字列を含む）を返す。
-/// - いずれかの `page.source` が `repo_root` 配下のファイルとして存在しない
-///   （または `canonicalize` に失敗する）場合、最初に見つかった不在ファイルに
-///   ついて [`NavError::MissingSource`] を返す。
-/// - `page.source` が実在するが、シンボリックリンクの解決の結果
-///   `repo_root` の外を指す場合は [`NavError::UnsafeSource`] を返す。
+/// - `repo_root` が `canonicalize` できない場合は [`NavError::MissingSource`]（`repo_root` の表示文字列を含む）。
+/// - いずれかの `page.source` が配下のファイルとして存在しない（または `canonicalize` に失敗する）場合、
+///   最初に見つかった不在ファイルについて [`NavError::MissingSource`]。
+/// - 実在するが symlink 解決の結果 `repo_root` の外を指す場合は [`NavError::UnsafeSource`]。
 pub fn validate_sources(nav: &Nav, repo_root: &Path) -> Result<(), NavError> {
     let canonical_root = repo_root
         .canonicalize()
@@ -1004,8 +969,7 @@ path = "/p1/"
 
     #[test]
     fn rejects_base_path_with_parent_traversal_segment() {
-        // `page.path` 側の `is_safe_path_segment` ホワイトリストとの非対称
-        // （レビュー指摘）を解消する回帰テスト。
+        // `page.path` 側の `is_safe_path_segment` ホワイトリストと同じ基準で拒否する。
         let input = r#"
 [site]
 title = "Docs"
@@ -1090,8 +1054,7 @@ path = "/../../etc/"
 
     #[test]
     fn rejects_double_slash_page_path_degenerate_case() {
-        // "/" と "//" が別々の妥当な path として共存すると、#870 の実ファイル
-        // 書き出しで衝突・上書きにつながりうる（レビュー指摘）。
+        // "/" と "//" が別々の妥当な path として共存すると、実ファイルの書き出しで衝突・上書きにつながりうる。
         let input = r#"
 [site]
 title = "Docs"
@@ -1302,11 +1265,8 @@ path = "/p1/"
         assert!(validate_sources(&nav, &temp.0).is_ok());
     }
 
-    /// codex-review P0 指摘（PR #890）の回帰テスト: `page.source` が
-    /// シンボリックリンクを経由して `repo_root` 外の実ファイルを指す場合、
-    /// リンク先が通常ファイルであっても [`validate_sources`] が
-    /// `UnsafeSource` で fail-closed に拒否することを確認する
-    /// （symlink を使わない環境〈Windows 等〉では対象外のため unix 限定）。
+    /// `page.source` が symlink 経由で `repo_root` 外の実ファイルを指す場合、[`validate_sources`] が
+    /// `UnsafeSource` で fail-closed に拒否することを確認する（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn validate_sources_rejects_symlink_escape() {
@@ -1337,13 +1297,8 @@ path = "/p1/"
         }
     }
 
-    /// Cursor Bugbot 指摘（PR #890）の回帰テスト: `validate_source_shape` が
-    /// `/` 始まりのみを絶対パス扱いしているため、Windows ドライブレター
-    /// 絶対パス（例: `C:/secret.txt`）を相対パスと誤認して通してしまうと、
-    /// 後段の `repo_root.join(source)` が `Path::join` のセマンティクスにより
-    /// `repo_root` を丸ごと破棄して絶対パス側を採用してしまう
-    /// （`std::path::Path::join` のドキュメント参照）。構文検証時点で
-    /// fail-closed に拒否することを確認する。
+    /// Windows ドライブレター絶対パス（例: `C:/secret.txt`）を `validate_source_shape` が
+    /// 相対パスと誤認せず、構文検証時点で fail-closed に拒否することを確認する。
     #[test]
     fn parse_nav_rejects_windows_drive_path_source() {
         let input = r#"

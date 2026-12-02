@@ -1,46 +1,19 @@
-//! docs サイトが出力する唯一の JS（イシュー #871）。
+//! docs サイトが出力する唯一の JS（テーマ切替・全文検索 UI の初期化）。
 //!
-//! # 役割・呼び出し文脈
+//! - [`INLINE_THEME_BOOTSTRAP`]: `crate::layout::docs_page` が `<head>` 先頭（stylesheet より前）へ同期実行で
+//!   埋め込む FOUC 抑止スニペット。保存済みテーマがあれば CSS 適用前に `<html data-theme>` を確定させる。
+//! - [`SITE_JS`]: `crate::build::build_site` が [`SCRIPT_REL_PATH`] へ書き出す本体。テーマトグルと
+//!   `.docs-search` の配線を担い、配線完了後にのみ `hidden` を解除する（fail-closed）。
 //!
-//! `crate::layout` は本モジュール追加以前は JS を 1 バイトも出力していなかった
-//! （`layout.rs` モジュール冒頭「スコープ境界」コメント参照）。本モジュールは
-//! テーマトグル（ダーク/ライト切替）と全文検索 UI の初期化を担う、
-//! docs-site が出力する唯一の JS 資産。参照実装 `fandhe-backend`
-//! `crates/docs-site/src/script.rs`（イシュー #390/#396 相当）からの移植。
+//! # セキュリティ不変条件
 //!
-//! - [`INLINE_THEME_BOOTSTRAP`]: `crate::layout::docs_page` が `<head>` の
-//!   先頭（stylesheet `<link>` より前）へ同期実行の `<script>` として埋め込む
-//!   FOUC 抑止スニペット。`localStorage` に保存済みのテーマがあれば CSS 適用
-//!   前に `<html data-theme="...">` を確定させる。
-//! - [`SITE_JS`]: `crate::build::build_site` が [`SCRIPT_REL_PATH`]
-//!   （`out` 起点）へ書き出す本体。`.docs-theme-toggle` ボタンのラベル・
-//!   `aria-pressed` 更新、クリック時の切替・保存、`.docs-search` 全文検索
-//!   （索引の遅延 `fetch`・部分一致検索・結果描画）、いずれも配線完了後に
-//!   のみ `hidden` 属性を解除する（fail-closed）。
-//!
-//! # セキュリティ不変条件（`.claude/rules/security.md`・`.claude/rules/coding-rust.md`）
-//!
-//! `crate::html::Node::Text` は `<script>` の中身であっても必ず
-//! `crate::html::render`（内部で `escape_text`）を経由する。`<script>` の
-//! 中身は HTML パーサが実体参照を復号しない raw text であるため、エスケープ
-//! 対象文字（`< > &`）を含む JS ソースを `Node::text` 経由で埋め込むと構文が
-//! 壊れる。[`INLINE_THEME_BOOTSTRAP`]・[`SITE_JS`] は文字列リテラルに
-//! バッククォート（テンプレートリテラル）のみを使い、`&&` の代わりに `||` を
-//! 使うことでこれらの文字を一切含まない。[`is_escape_safe`] がこの性質を
-//! 機械検証し、[`inline_theme_bootstrap`] は検証に落ちた場合 `None` を返す
-//! fail-closed のアクセサとする（`html::Node` に生 HTML 注入用バリアントは
-//! 存在しないため、検証落ち時は `<script>` 自体を出力しない選択のみ取れる。
-//! `html.rs` モジュール冒頭の安全性契約参照）。
-//!
-//! `${`（テンプレートリテラル補間）も [`is_escape_safe`] の対象外文字列として
-//! 禁止する。本モジュールの定数はすべて `&'static str` で外部入力・
-//! `site/nav.toml` 由来の値を一切含まないが、将来の変数補間の混入を
-//! テストで機械的にブロックする構造的な防御である。
-//!
-//! `localStorage` はスクリプトの実行主体（同一オリジンの他スクリプト・
-//! 利用者自身）が改変できる非信頼データのため、[`INLINE_THEME_BOOTSTRAP`]・
-//! [`SITE_JS`] のいずれも読み出した値を `dark`/`light` の allowlist と
-//! 一致した場合のみ `data-theme` へ反映する。
+//! - `crate::html::Node::Text` は `<script>` の中身でも必ず `crate::html::render` でエスケープされる。
+//!   `<script>` は raw text で実体参照を復号しないため、`< > &` を含む JS を `Node::text` 経由で埋めると構文が壊れる。
+//!   [`INLINE_THEME_BOOTSTRAP`]・[`SITE_JS`] は文字列にバッククォートのみを使い、`&&` の代わりに `||` を使ってこれらを含まない。
+//!   [`is_escape_safe`] が機械検証し、[`inline_theme_bootstrap`] は検証に落ちると `None` を返す
+//!   （`html::Node` に生 HTML 注入用バリアントは無く、`<script>` 自体を出さない選択のみ取れる。`html.rs` の安全性契約参照）
+//! - `${`（テンプレートリテラル補間）も [`is_escape_safe`] が禁止し、将来の変数補間の混入をテストで防ぐ
+//! - `localStorage` は改変されうる非信頼データのため、読んだ値は `dark`/`light` の allowlist に一致する場合のみ `data-theme` へ反映する
 
 /// [`SITE_JS`] の出力先（`out` 起点の相対パス）。
 ///
@@ -50,23 +23,12 @@ pub(crate) const SCRIPT_REL_PATH: &str = "assets/site.js";
 
 /// テーマ選択を保存する `localStorage` キー。
 ///
-/// GitHub Pages では本サイトが fandhe 系 docs サイト（`fandhe-ai.github.io`）
-/// と同一オリジンになり得るため、`fandhe-docs-theme`・
-/// `fandhe-backend-docs-theme`（他リポの同種実装が使うキー）と衝突しない
-/// 専用キーにする。[`INLINE_THEME_BOOTSTRAP`] と [`SITE_JS`] の双方が同じ
-/// キーを参照する契約であることを本モジュールの
-/// `script_js_and_inline_bootstrap_share_the_same_storage_key`（`tests`）が
-/// 固定する（キー名の二重管理ドリフト検知）。
-// `#[allow(dead_code)]`: 本番経路（`INLINE_THEME_BOOTSTRAP`・`SITE_JS`）は
-// キー文字列をそれぞれのテンプレートリテラル内に直書きしており、この定数を
-// 実行時には参照しない（JS 定数はコンパイル時に確定した `&'static str`
-// であり、`concat!` 等で定数を文字列リテラルへ埋め込む手段が Rust に無い
-// ため）。本定数は `#[cfg(test)]` の
-// `script_js_and_inline_bootstrap_share_the_same_storage_key` が両定数へ同じ
-// キー名が書かれていることを機械検証するための「単一の真実源」として存在する
-// （キー名の変更を片方だけ書き換える事故＝ドリフトを防ぐ）。通常ビルドでは
-// テストが無効化されるため dead_code 警告が出るが、上記の理由により
-// `#[allow]` する。
+/// 同一オリジンになり得る他の fandhe 系 docs サイトのキーと衝突しない専用キー。
+/// [`INLINE_THEME_BOOTSTRAP`] と [`SITE_JS`] が同じキーを参照することを
+/// `script_js_and_inline_bootstrap_share_the_same_storage_key`（`tests`）が固定する。
+// `#[allow(dead_code)]`: 本番の `INLINE_THEME_BOOTSTRAP`・`SITE_JS` はキー文字列を直書きしており
+// （`concat!` で定数を文字列リテラルへ埋め込めない）、この定数は実行時に参照されない。
+// `#[cfg(test)]` のドリフト検知が両定数のキー名を照合する「単一の真実源」として存在する。
 #[allow(dead_code)]
 pub(crate) const THEME_STORAGE_KEY: &str = "rust-ai-library-docs-theme";
 
@@ -86,63 +48,24 @@ pub(crate) const INLINE_THEME_BOOTSTRAP: &str = "try{var t=localStorage.getItem(
 
 /// [`SCRIPT_REL_PATH`] へ書き出す `assets/site.js` の全量。
 ///
-/// 責務（テーマトグル）:
+/// テーマトグル: `.docs-theme-toggle` が無ければ即 return する。実効テーマは `<html data-theme>`
+/// （`dark`/`light` のみ採用）、無ければ `prefers-color-scheme`。初期化時は `data-theme` を書かず
+/// （未選択なら OS 設定追従）、`click` で反対側へ切替・`localStorage` へ保存する（例外は握りつぶす）。
 ///
-/// 1. `document.readyState === "loading"` なら `DOMContentLoaded` を待ち、
-///    そうでなければ即座に配線を実行する。
-/// 2. `init()` 内で `.docs-theme-toggle` ボタンを取得する（無ければ即
-///    return。docs-site 以外のページ・将来の骨格変更で要素が消えても例外を
-///    投げない防御的実装）。
-/// 3. 実効テーマを解決する: `<html data-theme>` 属性値（`dark`/`light` のみ
-///    採用） → 無ければ `matchMedia("(prefers-color-scheme: dark)")`。
-/// 4. ボタンのラベル・`aria-pressed` を実効テーマに合わせて初期化する
-///    （この時点では `data-theme` を書き込まない。利用者が未選択なら OS 設定
-///    追従のままにする）。
-/// 5. `click` で実効テーマの反対側へ切替 → `localStorage` へ保存（例外は
-///    握りつぶす） → `data-theme` 属性を更新 → ラベル更新。
-/// 6. **すべての配線が完了した後にのみ** `hidden` 属性を解除する（`site.js`
-///    の読み込み失敗時に「押しても何も起きないボタン」を残さないため）。
+/// 全文検索:
+/// - `.docs-search` 系の要素が無ければ即 return。索引 URL は `data-search-index`（空なら return）
+/// - 索引は初回 `focus` / `input` の早い方で 1 度だけ `fetch` する。失敗は `loadFailed` で終端し、
+///   以降の `input` で再取得しない（retry storm 防止）。`isValidSearchIndex` の検証失敗も `loadFailed` へ合流する
+/// - クエリは小文字化した部分一致。スコアはタイトル +3・本文 +1 で 0 点を除外し降順、上位 `SEARCH_MAX_RESULTS`（8 件）を描画する
+/// - 描画は `createElement` + `textContent` + `setAttribute` のみ。href は `isSafeHref`
+///   （`/` 始まり・バックスラッシュ無し・`new URL(href, location.origin)` の `origin` 一致）を通ったものだけ描画する。
+///   WHATWG はバックスラッシュをスラッシュ扱いし `/\evil.example/` が外部オリジンになり得るため、解決結果を検証する
 ///
-/// 責務（全文検索）:
+/// どちらもすべての配線が完了した後にのみ `hidden` を解除する（`site.js` が読めない時にボタンだけ残さない fail-closed）。
 ///
-/// 1. `.docs-search` / `.docs-search-input` / `#docs-search-results` を
-///    取得する（無ければ即 return）。
-/// 2. 索引 URL は `data-search-index` 属性から読む（空なら return）。
-/// 3. 索引は初回 `focus` または初回 `input` のいずれか早い方で 1 度だけ
-///    `fetch` する（`loading` フラグで多重取得を抑止）。取得失敗は `loadFailed`
-///    フラグで終端失敗状態を保持し、以降の `input` イベントでは無条件の
-///    再 `fetch` を行わない（404・ネットワークエラー後のキー入力のたびの
-///    retry storm 防止）。`res.json()` の結果は `isValidSearchIndex` で
-///    `version`・`base_path`・`pages` 配列・各要素の `href`/`title`/`text`
-///    型を検証してから採用する（不正データを無検証で `indexData` へ入れると
-///    `pages.forEach` 等が TypeError で検索 UI を壊すため。検証失敗も
-///    `loadFailed` の終端失敗状態へ fail-closed で合流する）。
-/// 4. クエリは小文字化して部分一致判定する。スコアはタイトル一致 + 3 /
-///    本文一致 + 1 の決定的加算とし、0 点のページは除外した上でスコア降順に
-///    並べ替え、上位 `SEARCH_MAX_RESULTS`（8 件）のみを描画する。
-/// 5. 結果の描画は `document.createElement` + `textContent` +
-///    `setAttribute` のみで行う（`innerHTML` 等は使わない）。href は
-///    `isSafeHref` で検証したもののみ描画する: `/` から始まり、バック
-///    スラッシュを含まず、`new URL(href, location.origin)` で
-///    解決した結果の `origin` が `location.origin` と一致するもの（同一
-///    オリジンの相対パス）のみを同一オリジン制約として受理する多層防御を
-///    行う。バックスラッシュを明示拒否するのは、WHATWG の special URL 仕様が
-///    パース時にバックスラッシュをスラッシュ相当として扱うため、`/` 始まり
-///    チェックだけでは `/\evil.example/` のような値が `//evil.example/`
-///    （外部オリジン）へ正規化され得るため（origin 一致検証はこの正規化ゆれ
-///    を個別に塞ぐのではなく解決結果そのものを検証する最終防御）。
-/// 6. `Escape` キーで入力・結果をクリアする。
-/// 7. **すべての配線が完了した後にのみ** `.docs-search` の `hidden` を
-///    解除する（テーマトグルと同じ fail-closed パターン）。
-///
-/// 文字列リテラルはすべてバッククォート（テンプレートリテラル。補間は使わ
-/// ない）を使い、`&&` の代わりに `||` またはネストした `if` を、比較演算子
-/// `<`/`>` の代わりに `!==`/`===`/`indexOf(...) !== -1`/sort コンパレータを
-/// 使うことでエスケープ対象文字（`< > &`）を含まない（[`is_escape_safe`]
-/// 参照）。`innerHTML` / `insertAdjacentHTML` / `document.write` / `eval` /
-/// `new Function` は使わない（DOM 操作は
-/// `setAttribute`/`removeAttribute`/`textContent`/`createElement`/
-/// `appendChild`/`addEventListener` に限定する）。
+/// 文字列リテラルはバッククォート（補間なし）のみ、`&&` の代わりに `||` を使うなどして
+/// エスケープ対象文字（`< > &`）を含まない（[`is_escape_safe`] 参照）。
+/// `innerHTML` / `insertAdjacentHTML` / `document.write` / `eval` / `new Function` は使わない。
 pub(crate) const SITE_JS: &str = "\
 (function () {
   var STORAGE_KEY = `rust-ai-library-docs-theme`;

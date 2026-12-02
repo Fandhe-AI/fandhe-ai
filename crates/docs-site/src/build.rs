@@ -1,14 +1,7 @@
-//! `nav.toml` の読み込み・検証から HTML ページ・テーマ CSS の書き出しまでの
-//! ビルドパイプライン本体。
+//! `nav.toml` の読み込み・検証から HTML ページ・テーマ CSS の書き出しまでのビルドパイプライン本体。
 //!
-//! # 呼び出し文脈
-//!
-//! `main.rs`（CLI）から [`build_site`] が呼ばれる。本モジュールは
-//! `crate::nav`（[`crate::nav::parse_nav`] / [`crate::nav::validate_sources`]）・
-//! `crate::markdown`（`crate::markdown::markdown_to_nodes`）・
-//! `crate::layout`（`crate::layout::docs_page`）・`crate::theme`
-//! （[`crate::theme::SITE_CSS`]）に依存し、`<root>/site/nav.toml` の読み込みから
-//! `<out>` 配下への実 HTML・CSS 書き出しまでを結線する（実装計画 §2.6・#870）。
+//! `main.rs`（CLI）から [`build_site`] が呼ばれる。`crate::nav`・`crate::markdown`・`crate::layout`・`crate::theme` を結線し、
+//! `<root>/site/nav.toml` の読み込みから `<out>` 配下への実 HTML・CSS 書き出しまでを担う。
 
 use std::fmt;
 use std::fs;
@@ -61,10 +54,7 @@ pub enum BuildError {
     WritePage { path: String, error: std::io::Error },
     /// 静的アセット（`assets/site.css`・`assets/site.js`・
     /// `assets/search-index.json`）の書き出しに失敗した。`path` はどのアセット
-    /// かを診断に残すため保持する（`WritePage` と同じ形にすることで、複数
-    /// アセットへ使い回せるようにした。イシュー #871 で `site.js`・
-    /// `search-index.json` の書き出しにも使うため `SITE_CSS_RELATIVE_PATH`
-    /// 固定のメッセージから汎用化した）。
+    /// かを診断に残すため保持する（`WritePage` と同じ形で、複数アセットに使う）。
     WriteAsset { path: String, error: std::io::Error },
     /// 検索インデックス（`assets/search-index.json`）の直列化後サイズが
     /// `search::MAX_INDEX_BYTES` を超過した（fail-closed。DoS 抑止。
@@ -74,16 +64,12 @@ pub enum BuildError {
     /// lint 回避。`build.rs` は `docs-site` の唯一の公開ビルド API のため
     /// 内部型を漏らさない）。
     IndexTooLarge { bytes: usize, max: usize },
-    /// 出力先パスがシンボリックリンク経由で `out` 配下の外を指す、または
-    /// 既存のシンボリックリンクを上書きしようとした（TOCTOU・意図しない上書き
-    /// 対策。レビュー指摘）。
+    /// 出力先パスが symlink 経由で `out` 配下の外を指す、または既存の symlink を上書きしようとした
+    /// （TOCTOU・意図しない上書き対策）。
     UnsafeOutputPath(String),
-    /// `linkcheck::check_links`（`pub(crate)`。private-item への intra-doc
-    /// link を避けるためコードスパンで参照する）がページ間リンク・`#fragment` アンカー・
-    /// アセット参照の壊れを 1 件以上検出した（イシュー #872）。fail-closed
-    /// 契約: このバリアントを返す時点で `out` へは 1 バイトも書き出されて
-    /// いない（`open_out_root_dir` 呼び出しより前に検証するため。
-    /// `build_site` ドキュメンテーションコメント参照）。
+    /// `linkcheck::check_links`（`pub(crate)` のためコードスパンで参照）がページ間リンク・`#fragment` アンカー・
+    /// アセット参照の壊れを 1 件以上検出した。fail-closed 契約: このバリアントを返す時点で `out` へは
+    /// 1 バイトも書き出されていない（`open_out_root_dir` より前に検証するため。`build_site` の doc 参照）。
     BrokenLinks(Vec<linkcheck::BrokenLink>),
 }
 
@@ -161,10 +147,8 @@ pub struct BuildReport {
 /// `page.path`（`/` 始まり・`/` 終わりが [`nav::parse_nav`] で保証済み）から
 /// `<out>` 配下の出力ファイルパスを組み立てる。
 ///
-/// `page.path` は常に `/` 始まりであり、`Path::join` は絶対パス相当の
-/// コンポーネントを渡すと受け側（`out`）を丸ごと破棄してしまう
-/// （`nav.rs` の `looks_like_windows_drive_path` と同種の `Path::join`
-/// セマンティクスの罠。レビュー指摘）。よって結合前に必ず先頭の `/` を取り除く。
+/// `page.path` は常に `/` 始まりで、`Path::join` は絶対パス相当を渡すと受け側（`out`）を丸ごと破棄する
+/// （`nav.rs` の `looks_like_windows_drive_path` と同種の罠）。よって結合前に先頭の `/` を取り除く。
 fn page_output_path(out: &Path, page_path: &str) -> PathBuf {
     let relative = page_path.trim_start_matches('/');
     if relative.is_empty() {
@@ -174,52 +158,25 @@ fn page_output_path(out: &Path, page_path: &str) -> PathBuf {
     }
 }
 
-/// fd 相対（`openat`/`mkdirat`/`renameat`、いずれも `O_NOFOLLOW`）でのファイル
-/// システム走査。`canonicalize` 後に同じパス文字列を再解決する経路をすべて
-/// 排除し、検証済みディレクトリ fd から一切名前解決をやり直さないことで、
-/// 中間コンポーネント（`repo_root`/`out` から目的のパスまでの途中の
-/// ディレクトリ）のシンボリックリンク差し替え TOCTOU を構造的に閉じる
-/// （codex-review 追加ラウンド指摘・PR #899: `canonicalize` + `starts_with` に
-/// よる事前検証は、その後の `File::open`/`fs::rename` がパス文字列で経路を
-/// 再解決するため、検証と実際のアクセスの間で中間ディレクトリが symlink へ
-/// 差し替えられる race を検知できなかった）。
+/// fd 相対（`openat`/`mkdirat`/`renameat`/`unlinkat`、いずれも `O_NOFOLLOW`）のファイルシステム走査。
+/// `canonicalize` 後にパス文字列を再解決する経路を排除し、検証済み dirfd から名前解決をやり直さないことで、
+/// 中間ディレクトリの symlink 差し替え TOCTOU を構造的に閉じる。
 ///
-/// - `openat(dirfd, name, O_NOFOLLOW, ...)` はカーネル側で `name` がその
-///   ディレクトリ直下でシンボリックリンクなら `ELOOP` で拒否する
-///   （`fd_walk::is_symlink_rejection` が errno を見て判定する。このツール
-///   チェーンでは `std::io::ErrorKind::FilesystemLoop` が `io_error_more`
-///   〈issue #86442〉未安定のため使えない）。「シンボリックリンクでないか
-///   確認 → 開く」を名前の再解決を挟まない 1 回のシステムコールへ不可分化
-///   できる
-/// - `renameat(dirfd, old, dirfd, new)` は同一の検証済み dirfd を指定するため、
-///   置換先の親ディレクトリを名前で再解決しない（`fs::rename` は絶対/相対
-///   パス文字列を毎回解決し直すため、置換先の親が検証後に差し替えられていて
-///   も検知できなかった）
-/// - Windows 等 unix 以外は `openat` 相当の fd 相対 API がなく本ウォークを
-///   実施できないため fail-closed で拒否する（レビュー指摘のとおり、検証不能
-///   なプラットフォームでは許可しない）。`docs-site` は CI（GitHub ホステッド
-///   ubuntu-latest）・開発者ローカル実行（Linux/macOS）が前提のため実害はない
-///   （`.claude/rules/ci.md` 実機依存節）
+/// - `openat(dirfd, name, O_NOFOLLOW, ...)` は `name` が直下の symlink なら `ELOOP` で拒否する
+///   （`fd_walk::is_symlink_rejection` が errno で判定する。`ErrorKind::FilesystemLoop` は未安定のため使えない）。
+///   「symlink でないか確認 → 開く」を名前の再解決を挟まない 1 回のシステムコールにできる
+/// - `renameat(dirfd, old, dirfd, new)` は同一の検証済み dirfd を使い、置換先の親を名前で再解決しない
+/// - 対応 OS 以外（Windows 等）は fd 相対 API が無く検証不能のため fail-closed で拒否する
+///   （CI の ubuntu-latest・開発者の Linux/macOS が前提。`.claude/rules/ci.md` 実機依存節）
 ///
-/// 追加 Cargo 依存は発生しない: `libc`/`nix` 等の crate を追加せず、`std` が
-/// 既にリンクする system libc の安定 C ABI 関数（`openat`・`mkdirat`・
-/// `renameat`）を直接 `extern "C"` 宣言する。`docs-site` の「外部依存ゼロ」
-/// 方針（`Cargo.toml` コメント参照）・deps-policy.md の許容依存 9 区分に対する
-/// 新規追加のいずれにも該当しない。
-// SAFETY（モジュール全体）: 本モジュールは `docs-site` 唯一の FFI 境界であり、
-// `lib.rs` の `#![deny(unsafe_code)]` に対してここだけ `#[allow(unsafe_code)]`
-// する（PR #899 codex-review 追加ラウンド P0 x2: `canonicalize` 等のパス文字列
-// ベースの検証では中間ディレクトリのシンボリックリンク差し替え TOCTOU を
-// 防げないため、`std` にない fd 相対 `openat`/`mkdirat`/`renameat`/`unlinkat`
-// を直接 FFI 宣言する。`lib.rs` の「unsafe の使用範囲」節参照）。
+/// 追加依存は無い: `libc`/`nix` を追加せず、`std` が既にリンクする system libc の
+/// `openat`・`mkdirat`・`renameat`・`unlinkat` を直接 `extern "C"` 宣言する。
+// SAFETY（モジュール全体）: `docs-site` 唯一の FFI 境界であり、`lib.rs` の `#![deny(unsafe_code)]` に対し
+// ここだけ `#[allow(unsafe_code)]` する（`std` に fd 相対 API が無いため。`lib.rs` の「unsafe の使用範囲」参照）。
 //
-// `cfg(any(target_os = "linux", target_os = "macos"))` に限定する（`cfg(unix)`
-// ではない）理由（codex-review P2 指摘・PR #899）: 本モジュール内の `ModeT`・
-// `ELOOP`・`flags` モジュールはいずれも Linux・macOS 個別の定数値をハード
-// コードしており、他の unix 系 OS（FreeBSD 等）では定義が存在せずコンパイル
-// できない。対応 OS を明示し、それ以外の unix・非 unix は下の
-// `cfg(not(any(...)))` フォールバック（`Unsupported` エラーで fail-closed）に
-// 委ねる。
+// `cfg(unix)` ではなく `cfg(any(target_os = "linux", target_os = "macos"))` に限定する理由: `ModeT`・`ELOOP`・
+// `flags` が両 OS 個別の定数値をハードコードしており、FreeBSD 等では定義が無くコンパイルできない。
+// それ以外の OS は下の `cfg(not(any(...)))` フォールバック（`Unsupported` エラーで fail-closed）に委ねる。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod fd_walk {
@@ -254,28 +211,18 @@ mod fd_walk {
     #[cfg(target_os = "macos")]
     type ModeT = u16;
 
-    // edition 2024 は `extern "C"` ブロック自体に `unsafe` 修飾を要求する
-    // （宣言した関数シグネチャの正しさを保証しないため）。
+    // edition 2024 は `extern "C"` ブロックに `unsafe` 修飾を要求する（宣言したシグネチャの正しさを保証しないため）。
     //
     // SAFETY: 以下は POSIX/glibc・macOS libSystem が安定 ABI として提供する
-    // 標準 C 関数（`openat(2)`・`mkdirat(2)`・`renameat(2)`・`unlinkat(2)`）の
-    // 宣言であり、`std` が既にリンクする system libc 以外の依存を要求しない
-    // （追加 Cargo 依存なし。上記コメント参照）。安全性の根拠:
-    // - シグネチャは各関数の POSIX 宣言と一致させている。`openat` のみ
-    //   `mode` を可変長引数（`...`）として宣言し、呼び出し側（`openat_raw`）は
-    //   C の既定引数昇格と同じ `c_uint`（int 幅）で渡す。`mkdirat`/`renameat`/
-    //   `unlinkat` は固定引数のみで可変長引数を持たないため通常の Rust
-    //   extern 宣言で ABI が一致する（可変長引数と固定引数を取り違えた場合の
-    //   実害〈Apple AArch64 での `mode` 破壊〉は上記コメントで実測済み）
-    // - `ModeT`（`mkdirat` の `mode` 型）は OS ごとの実体幅（Linux
-    //   `unsigned int`・macOS `unsigned short`）で個別に宣言しており、本
-    //   モジュールが渡す値（`0o755`・`0o644`）はいずれの幅にも収まる
-    // - 呼び出し側（`openat_raw`・`mkdirat_if_missing`・`rename_beneath`・
-    //   `remove_beneath`）は常に呼び出し元が所有する有効な dirfd と、
-    //   `component_cstring` で NUL 終端検証済みの単一パスコンポーネント
-    //   （`/` を含まない）のみを渡す（各関数呼び出し箇所の SAFETY コメント
-    //   参照）。関数宣言自体はこれらの契約を型で強制できないため、契約の
-    //   遵守は呼び出し側の責務とする
+    // 標準 C 関数（`openat(2)`・`mkdirat(2)`・`renameat(2)`・`unlinkat(2)`）の宣言で、
+    // `std` が既にリンクする system libc 以外に依存しない。
+    // - シグネチャは POSIX 宣言と一致させる。`openat` だけ `mode` を可変長引数（`...`）とし、呼び出し側（`openat_raw`）は
+    //   C の既定引数昇格と同じ `c_uint`（int 幅）で渡す。他は固定引数のみで通常の extern 宣言で ABI が一致する
+    //   （取り違えると Apple AArch64 で `mode` が壊れる）
+    // - `ModeT`（`mkdirat` の `mode` 型）は OS ごとの実体幅で宣言し、渡す値（`0o755`・`0o644`）はどちらにも収まる
+    // - 呼び出し側（`openat_raw`・`mkdirat_if_missing`・`rename_beneath`・`remove_beneath`）は、呼び出し元が所有する
+    //   有効な dirfd と、`component_cstring` で NUL 終端検証済みの単一コンポーネント（`/` を含まない）だけを渡す。
+    //   宣言自体はこの契約を型で強制できないため、遵守は呼び出し側の責務（各呼び出し箇所の SAFETY 参照）
     unsafe extern "C" {
         fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: ModeT) -> c_int;
@@ -301,13 +248,10 @@ mod fd_walk {
     /// シンボリックリンクの場合、`O_DIRECTORY` は「最終コンポーネントは
     /// ディレクトリでなければならない」という制約を課すため、`O_NOFOLLOW` に
     /// よってシンボリックリンクとして解決されない実体を「ディレクトリでは
-    /// ない」とみなし `ENOTDIR` を返す。これは Darwin だけでなく Linux でも
-    /// 同様（実測確認済み: `build_site_rejects_output_path_escaping_via_symlinked_parent`・
-    /// `read_verified_source_rejects_symlinked_intermediate_directory` の
-    /// 回帰テストが GitHub ホステッド `ubuntu-latest`〈PR #899 CI 実行結果〉・
-    /// Apple Silicon 実機の両方で `ENOTDIR` を観測しており、`ELOOP` 一貫という
-    /// 当初の想定〈Linux は `open(2)` の `O_NOFOLLOW` 単体の記述どおり `ELOOP`
-    /// を返すという誤った類推〉は `O_DIRECTORY` 併用時には成立しない）。
+    /// ない」とみなし `ENOTDIR` を返す。これは Darwin だけでなく Linux でも同様
+    /// （`build_site_rejects_output_path_escaping_via_symlinked_parent`・
+    /// `read_verified_source_rejects_symlinked_intermediate_directory` が両 OS で `ENOTDIR` を観測する。
+    /// `O_DIRECTORY` 併用時は `ELOOP` 一貫にならない）。
     /// Linux・Darwin ともに `ENOTDIR` の数値は `20` で一致するため単一定数で
     /// 扱う。よって全 unix プラットフォームで `ENOTDIR` も symlink 拒否として
     /// 扱う（実際に「ディレクトリを期待した位置に通常ファイルがある」設定
@@ -501,14 +445,10 @@ mod fd_walk {
     /// - `Err` かつ `kind() == FilesystemLoop`: 既存の symlink（呼び出し元が
     ///   `UnsafeOutputPath` へ詰め替える）
     ///
-    /// **`O_NONBLOCK` を併用する**（`open_leaf_readonly` を使い回さない
-    /// 理由）: `out` 配下は再ビルドで使い回されるディレクトリのため、
-    /// 既存生成物の名前を先客の FIFO（named pipe）に差し替えられている
-    /// 可能性を排除できない。`O_NONBLOCK` なしの `open(O_RDONLY)` は FIFO に
-    /// 対して書き込み側が現れるまで無期限にブロックしうる（POSIX の規定
-    /// 動作）ため、存在確認だけのこの用途では `O_NONBLOCK` を付けて即時に
-    /// 復帰させる（Cursor Bugbot 指摘・PR #899）。読み取り専用オープンな
-    /// ので通常ファイル・ディレクトリへの挙動には影響しない。
+    /// **`O_NONBLOCK` を併用する**（`open_leaf_readonly` を使い回さない理由）: `out` 配下は再ビルドで使い回されるため、
+    /// 既存生成物の名前が FIFO に差し替えられている可能性がある。`O_NONBLOCK` なしの `open(O_RDONLY)` は FIFO で
+    /// 書き込み側が現れるまで無期限にブロックしうるため、存在確認だけのこの用途では付けて即時に復帰させる。
+    /// 読み取り専用オープンなので通常ファイル・ディレクトリへの挙動には影響しない。
     pub fn probe_non_symlink_entry(dir: &File, name: &OsStr) -> io::Result<bool> {
         match openat_raw(dir.as_raw_fd(), name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0) {
             Ok(_file) => Ok(true),
@@ -531,10 +471,8 @@ mod fd_walk {
         }
     }
 
-    /// 同一の検証済み `dir`（dirfd）内で `old_name` → `new_name` へ不可分に
-    /// rename する。親ディレクトリを名前で再解決しないため、検証後に親が
-    /// 差し替えられていても影響を受けない（`fs::rename` はパス文字列で親を
-    /// 毎回再解決するため対策になっていなかった。レビュー追加ラウンド指摘）。
+    /// 同一の検証済み `dir`（dirfd）内で `old_name` → `new_name` へ不可分に rename する。
+    /// 親ディレクトリを名前で再解決しないため、検証後に親が差し替えられても影響を受けない。
     pub fn rename_beneath(dir: &File, old_name: &OsStr, new_name: &OsStr) -> io::Result<()> {
         let old_c = component_cstring(old_name)?;
         let new_c = component_cstring(new_name)?;
@@ -550,12 +488,9 @@ mod fd_walk {
     }
 }
 
-/// Linux・macOS 以外（他 unix 系〈FreeBSD 等〉・Windows 等）は、上の
-/// `fd_walk`（Linux/macOS 版）が使う `openat` 相当の fd 相対 API を持たない
-/// か、`ModeT`/`ELOOP`/フラグ定数が未定義でその実装を利用できない。
-/// レビュー指摘のとおり検証不能なプラットフォームでは許可せず fail-closed に
-/// 拒否する（`docs-site` は CI・開発者ローカル実行とも Linux/macOS が前提。
-/// `.claude/rules/ci.md` 実機依存節）。
+/// Linux・macOS 以外（他 unix 系・Windows 等）は `openat` 相当の fd 相対 API が無いか、
+/// `ModeT`/`ELOOP`/フラグ定数が未定義で上の `fd_walk` を使えない。検証不能なプラットフォームでは許可せず
+/// fail-closed に拒否する（`docs-site` は CI・開発者ローカルとも Linux/macOS が前提。`.claude/rules/ci.md` 実機依存節）。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod fd_walk {
     use std::ffi::OsStr;
@@ -609,19 +544,13 @@ fn classify_source_io_error(source: &str, error: std::io::Error) -> BuildError {
     }
 }
 
-/// `page.source` を `repo_root_dir`（`repo_root` を検証済みで開いた fd）配下
-/// から fd 相対（[`fd_walk`]）で辿って読み込む。単一の `File` ハンドルから
-/// サイズ確認・内容読み込みの両方を行う。
+/// `page.source` を `repo_root_dir`（`repo_root` を検証済みで開いた fd）配下から fd 相対（[`fd_walk`]）で辿って読み込む。
+/// 単一の `File` ハンドルからサイズ確認・内容読み込みの両方を行う。
 ///
-/// [`nav::validate_sources`] は全ページの一括事前検証（早期にわかりやすい
-/// エラーを返すため）だが、実際に読み込む直前にも [`fd_walk::open_dir_beneath`]
-/// / [`fd_walk::open_file_beneath`] で `repo_root_dir` 起点の fd 相対アクセスへ
-/// 収斂させる。`canonicalize` によるパス文字列ベースの再検証（旧実装）は
-/// `File::open` がパスを再解決するため、検証と実際のアクセスの間で中間
-/// ディレクトリ（`source` 中の途中のディレクトリコンポーネント）がシンボリック
-/// リンクへ差し替えられる race を検知できなかった（codex-review 追加ラウンド
-/// 指摘・PR #899）。fd ウォークは検証済み dirfd からしか名前解決しないため、
-/// この race が構造的に発生しない。
+/// [`nav::validate_sources`] は早期にわかりやすいエラーを返すための一括事前検証で、読み込み直前にも
+/// [`fd_walk::open_dir_beneath`] / [`fd_walk::open_file_beneath`] で `repo_root_dir` 起点の fd 相対アクセスへ収斂させる。
+/// パス文字列の再検証では、検証と `File::open` の間に中間ディレクトリが symlink へ差し替えられる race を検知できない。
+/// fd ウォークは検証済み dirfd からしか名前解決しないため、この race が構造的に起きない。
 ///
 /// 残る対策（[`fd_walk`] のドキュメント参照）:
 /// - 各コンポーネントの `openat(..., O_NOFOLLOW)` がシンボリックリンクを
@@ -689,44 +618,18 @@ fn classify_output_dir_io_error(path_display: &str, error: std::io::Error) -> Bu
     }
 }
 
-/// `out_root_dir`（`out` を検証済みで開いた fd）配下へ、`relative_path`
-/// （`out` からの相対パス。末尾セグメントがファイル名）の親ディレクトリを
-/// [`fd_walk::open_or_create_dir_chain`] で作成しつつ辿り、書き込み先の
-/// ディレクトリ fd を得たうえで一時ファイル＋`renameat` の atomic replace で
-/// 書き出す。
+/// `out_root_dir`（`out` を検証済みで開いた fd）配下の `relative_path`（`out` からの相対パス）へ、
+/// 親ディレクトリを [`fd_walk::open_or_create_dir_chain`] で作成しつつ辿り、一時ファイル＋`renameat` の atomic replace で書き出す。
 ///
-/// **`fs::create_dir_all` を一括で呼んでから事後に `canonicalize` するのでは
-/// 不十分**（レビュー指摘・回帰テストで確認済み）: 中間コンポーネントが `out`
-/// 外を指すシンボリックリンクの場合、一括 `create_dir_all` は検証前にそのリンク
-/// 先へ実際にディレクトリを作成してしまう（副作用が検査より先に発生する）。
-/// さらに `canonicalize` によるパス文字列ベースの事後検証（旧実装）は、検証と
-/// 実際の `open`/`rename` の間に中間ディレクトリを symlink へ差し替えられる
-/// race を検知できなかった（codex-review 追加ラウンド指摘・PR #899）。
-/// [`fd_walk`] は検証済み dirfd からしか名前解決しないため、この race が
-/// 構造的に発生しない。
+/// `fs::create_dir_all` の一括呼び出し＋事後 `canonicalize` では不十分: 中間コンポーネントが `out` 外を指す symlink だと、
+/// 検証前にリンク先へディレクトリが作られ、検証と `open`/`rename` の間の差し替え race も検知できない。
+/// [`fd_walk`] は検証済み dirfd からしか名前解決しないため、この race が起きない。
 ///
-/// 書き込み本体（`codex-review` 指摘・PR #899・CI ブロック要因の P0 だった
-/// `remove_file` → `create_new` の危険な順序の修正）:
-/// - 一時ファイル名は `.{ファイル名}.tmp-{pid}-{カウンタ}-{nanos}` とし、
-///   同一プロセス内の並行呼び出し・過去の残骸との衝突を避ける
-///   （`AlreadyExists` は限られた回数だけ次の候補へ retry し、それでも衝突
-///   する場合は fail-closed にエラーを返す）
-/// - 一時ファイルは検証済みディレクトリ fd に対する
-///   [`fd_walk::create_new_file_beneath`]（`O_CREAT | O_EXCL | O_NOFOLLOW`）で
-///   作成するため、事前に何か（symlink 含む）がそのパスを指していれば
-///   `EEXIST` で失敗し、その追従先へは書き込まない
-/// - 書き込み・`sync_all` 完了後に [`fd_walk::rename_beneath`]（同一 dirfd 内の
-///   `renameat`）で本来の名前へ不可分に置換する。**親ディレクトリを名前で
-///   再解決しない**ため、検証後に親が symlink へ差し替えられていても影響を
-///   受けない（`fs::rename` はパス文字列で親を毎回再解決するため対策に
-///   なっていなかった。レビュー追加ラウンド指摘）
-/// - 置換先の既存エントリが symlink かどうかは
-///   [`fd_walk::probe_non_symlink_entry`] で事前確認し、symlink なら
-///   `UnsafeOutputPath` で拒否する（既存シンボリックリンク経由の意図しない
-///   上書き対策）。既存の通常ファイルはそのまま `rename` で置換してよい
-///   （リビルド時の正常な更新経路）
-/// - 書き込み・`rename` のいずれかが失敗した場合は一時ファイルをベストエフォート
-///   で削除し、元の生成物・エラー内容はそのまま呼び出し元へ返す
+/// - 一時ファイル名は `.{ファイル名}.tmp-{pid}-{カウンタ}-{nanos}`。`AlreadyExists` は限られた回数だけ retry し、超えれば fail-closed でエラーにする
+/// - 一時ファイルは [`fd_walk::create_new_file_beneath`]（`O_CREAT | O_EXCL | O_NOFOLLOW`）で作る。先に symlink 等があれば `EEXIST` で失敗し追従しない
+/// - `sync_all` 後に [`fd_walk::rename_beneath`]（同一 dirfd 内の `renameat`）で置換する。親を名前で再解決しないので検証後の差し替えの影響を受けない
+/// - 置換先が symlink かを [`fd_walk::probe_non_symlink_entry`] で事前確認し、symlink なら `UnsafeOutputPath` で拒否する（既存の通常ファイルは置換してよい）
+/// - 書き込み・`rename` が失敗したら一時ファイルをベストエフォートで削除し、エラーはそのまま返す
 fn write_file_creating_parent(
     out: &Path,
     out_root_dir: &fs::File,
@@ -878,32 +781,17 @@ fn lexically_split_root(path: &Path) -> (PathBuf, Option<PathBuf>) {
 
 /// `out`（`--out` の値そのもの）を安全に作成・オープンする。
 ///
-/// 既存の [`fd_walk`] は `out` **配下**（各ページの出力先ディレクトリ列。
-/// [`write_file_creating_parent`]）の中間コンポーネントのシンボリックリンク
-/// 差し替えは検証済みだったが、旧実装は `out` の親ディレクトリ列を
-/// `fs::create_dir_all`/`fs::File::open`（パス文字列の再解決を伴う）で扱って
-/// おり、(1) 親のいずれかが既存のシンボリックリンクならそのリンク先を
-/// 無条件に信頼済み起点として採用してしまう、(2) `create_dir_all` と
-/// `File::open` の間で親がリンクへ差し替えられる TOCTOU が残る、という 2 経路
-/// で `out` ツリー外への書き込みを許してしまっていた（codex-review 追加
-/// ラウンド指摘・PR #899 P0）。
+/// [`lexically_split_root`] で `out` を「起点（ルート `/` または cwd 由来）」と「起点から見た正規化済み相対パス」に分け、
+/// **起点より下の全コンポーネント**（`out` の親ディレクトリ列を含む）を [`fd_walk::open_or_create_dir_chain`]
+/// （`mkdirat` + `O_DIRECTORY | O_NOFOLLOW`）で単一の検証済み fd から fd 相対に辿る。
+/// パス文字列を再解決する `fs::create_dir_all`/`fs::File::open` だと、親の既存 symlink を信頼済み起点にしたり、
+/// 作成と open の間の差し替え TOCTOU で `out` ツリー外へ書けてしまう。
+/// 途中のコンポーネントが symlink、または作成直後に差し替えられても `ELOOP`/`ENOTDIR` で拒否し
+/// [`BuildError::UnsafeOutputPath`] に詰め替える。
 ///
-/// 本実装は [`lexically_split_root`] で `out` を「起点（ルート `/` または
-/// cwd 由来）」と「起点から見た正規化済み相対パス」へ分解したうえで、
-/// **起点より下の全コンポーネント**（`out` の親ディレクトリ列を含む）を
-/// [`fd_walk::open_or_create_dir_chain`]（`mkdirat` + `O_DIRECTORY |
-/// O_NOFOLLOW` オープン）で単一の検証済み fd から fd 相対に辿る。途中の
-/// どのコンポーネントが既存のシンボリックリンクであっても、また作成直後に
-/// 差し替えられても、`O_NOFOLLOW` オープンが `ELOOP`/`ENOTDIR` で拒否し
-/// [`BuildError::UnsafeOutputPath`] へ詰め替える。
-///
-/// トレードオフ（意図的な許容）: 旧実装が許していた「起点より下の正当な
-/// 中間 symlink」（例: macOS の `/tmp` → `/private/tmp`）はこの実装では
-/// 拒否される（`--out /tmp/...` は `UnsafeOutputPath` になり、シンボリック
-/// リンクを含まない実パス、または起点自体〈cwd〉より上に無い経路を指定する
-/// 必要がある）。`docs-site` は CI・開発者ローカル実行専用ツールで `--out`
-/// の値はビルド実行者が完全に制御できるため、P0（out 配下外への書き込み）を
-/// 閉じることを優先しこの用法制限を許容する。
+/// 制約: 起点より下の正当な中間 symlink（例: macOS の `/tmp` → `/private/tmp`）も拒否する
+/// （`--out /tmp/...` は `UnsafeOutputPath`。symlink を含まない実パスを指定する）。
+/// `--out` はビルド実行者が完全に制御するため、`out` 外への書き込みを閉じることを優先する。
 fn open_out_root_dir(out: &Path) -> Result<fs::File, BuildError> {
     let (base, relative) = lexically_split_root(out);
     let base_dir = fs::File::open(&base).map_err(BuildError::CreateOutDir)?;
@@ -925,27 +813,13 @@ fn open_out_root_dir(out: &Path) -> Result<fs::File, BuildError> {
 /// 変換したうえで `out` 配下へ実ファイルとして書き出すビルドパイプライン。
 ///
 /// 手順:
-/// 1. `<root>/site/nav.toml` を読む（不在・読み込み失敗はエラー）。
-///    [`nav::MAX_INPUT_BYTES`] 超過は、DoS 抑止の実効性を保つため
-///    `fs::metadata` でファイルサイズを見てから `fs::read_to_string` する
-///    （超過ファイル全体をメモリに読み切ってから [`nav::parse_nav`] 内で
-///    拒否する経路だと、この唯一の FS アクセス経路では「読み込み前」の
-///    抑止が効かない。レビュー指摘）
-/// 2. [`nav::parse_nav`] でスキーマ検証 → [`nav::validate_sources`] で
-///    `page.source` の実ファイル存在検証
-/// 3. 各 `page.source` を（読み込み前サイズ検査つきで）読み、
-///    `markdown::markdown_to_nodes` → `layout::docs_page` → `html::render`
-///    の順で HTML 文字列へ変換する。**全ページの変換をメモリ上で終えてから**
-///    書き出しを開始する（I/O エラー発生時に部分生成物を減らす安全側の順序）
-/// 4. `linkcheck::check_links`（`pub(crate)`。private-item への intra-doc
-///    link を避けるためコードスパンで参照する）で全ページの最終形 Node からページ間リンク・
-///    `#fragment` アンカー・アセット参照の実在を突合する（イシュー #872）。
-///    壊れたリンクが 1 件でもあれば、`out` ディレクトリの作成すら行わずに
-///    [`BuildError::BrokenLinks`] で早期 return する（fail-closed。手順 3 の
-///    「安全側の順序」を補完し、リンク切れサイトが `out` へ 1 バイトも
-///    書き出されないことを保証する）
-/// 5. `out` ディレクトリを作成し、各ページを `<out>{page.path}index.html` へ、
-///    テーマ CSS を `<out>/assets/site.css` へ書き出す
+/// 1. `<root>/site/nav.toml` を読む。[`nav::MAX_INPUT_BYTES`] 超過は読み込み前にサイズで拒否する（DoS 抑止）
+/// 2. [`nav::parse_nav`] でスキーマ検証 → [`nav::validate_sources`] で `page.source` の実ファイル存在検証
+/// 3. 各 `page.source` を（読み込み前サイズ検査つきで）読み、`markdown::markdown_to_nodes` → `layout::docs_page` →
+///    `html::render` で HTML 文字列へ変換する。**全ページの変換をメモリ上で終えてから**書き出しを開始する（部分生成物を減らす）
+/// 4. `linkcheck::check_links`（`pub(crate)` のためコードスパンで参照）で全ページのリンク・アンカー・アセット参照を突合する。
+///    壊れたリンクが 1 件でもあれば `out` を作らず [`BuildError::BrokenLinks`] で早期 return する（fail-closed）
+/// 5. `out` を作成し、各ページを `<out>{page.path}index.html`、テーマ CSS を `<out>/assets/site.css` へ書き出す
 /// 6. 書き出し件数を含む [`BuildReport`] を返す
 ///
 /// # Errors
@@ -956,19 +830,10 @@ fn open_out_root_dir(out: &Path) -> Result<fs::File, BuildError> {
 pub fn build_site(root: &Path, out: &Path) -> Result<BuildReport, BuildError> {
     let nav_toml_path = root.join(NAV_TOML_RELATIVE_PATH);
 
-    // DoS 抑止（`nav::MAX_INPUT_BYTES`）をこの唯一の FS アクセス経路で実効化する
-    // ため、ファイル全体を読み切る前にサイズを確認する。`parse_nav` 内の
-    // `input.len()` 検査（`nav.rs` 側）は既にメモリに載った文字列に対する検査で
-    // あり、この読み込み前チェックとは独立に維持する（`parse_nav` 単体テストの
-    // FS 非依存性を壊さないため）。
-    //
-    // `fs::metadata(path)` と `fs::read_to_string(path)` は同じパスを別々に
-    // 再オープンする 2 回の FS アクセスであり、その間にパスがシンボリック
-    // リンクへ差し替えられる・確認後にファイルが増加するという 2 種の TOCTOU が
-    // 残っていた（レビュー指摘・PR #899）。単一の `File` ハンドルへ開き直し、
-    // 同一ハンドルの `metadata()`（早期棄却用）→ `Read::take` による
-    // `MAX_INPUT_BYTES + 1` 上限の bounded read（確認後の増加を無視できない
-    // ようにする）の順に変更する。
+    // DoS 抑止（`nav::MAX_INPUT_BYTES`）のため、全体を読み切る前にサイズを確認する。`parse_nav` 内の
+    // `input.len()` 検査は読み込み後の検査で、`parse_nav` 単体テストを FS 非依存に保つため独立に維持する。
+    // `fs::metadata(path)` と `fs::read_to_string(path)` を別々に開くとパス差し替え・確認後の増加という TOCTOU が残るため、
+    // 単一の `File` ハンドルで `metadata()`（早期棄却）→ `Read::take` による `MAX_INPUT_BYTES + 1` 上限の bounded read を行う。
     let nav_toml_file = fs::File::open(&nav_toml_path).map_err(BuildError::ReadNavToml)?;
     let metadata = nav_toml_file.metadata().map_err(BuildError::ReadNavToml)?;
     if metadata.len() > nav::MAX_INPUT_BYTES as u64 {
@@ -1072,7 +937,7 @@ pub fn build_site(root: &Path, out: &Path) -> Result<BuildReport, BuildError> {
 
     // 手順 4: 出力ディレクトリ作成 → ページ書き出し → テーマ CSS・JS・検索索引
     // 書き出し。`out` ルート自体の symlink 検査は [`open_out_root_dir`] が
-    // 担う（P0 修正・PR #899）。
+    // 担う。
     let out_root_dir = open_out_root_dir(out)?;
 
     let mut written = Vec::with_capacity(
@@ -1083,11 +948,8 @@ pub fn build_site(root: &Path, out: &Path) -> Result<BuildReport, BuildError> {
         written.push(relative_out_path.clone());
     }
 
-    // ページ書き出し（`WritePage`）と同じヘルパー（`write_file_creating_parent`）
-    // を静的アセット 3 種（CSS・JS・検索索引）へ使い回すため、このクロージャで
-    // `WritePage` を `WriteAsset` へ詰め替える（Bugbot 指摘・PR #899 の教訓：
-    // 詰め替えないとアセット I/O 失敗がページ書き込みエラーとして誤報告され、
-    // `BuildError::WriteAsset` が到達不能なデッドコードのままになる）。
+    // ページ書き出しと同じヘルパー（`write_file_creating_parent`）を静的アセット 3 種（CSS・JS・検索索引）にも使うため、
+    // このクロージャで `WritePage` を `WriteAsset` へ詰め替える（詰め替えないとアセット I/O 失敗がページ書き込みエラーとして誤報告される）。
     fn write_asset(
         out: &Path,
         out_root_dir: &fs::File,
@@ -1142,7 +1004,7 @@ mod tests {
             // `open_out_root_dir` は `out` 配下の**全コンポーネント**を
             // fd 相対 `O_NOFOLLOW` で辿り、経路上のどの symlink も
             // fail-closed に拒否する（本ファイル冒頭の `open_out_root_dir`
-            // ドキュメントコメント参照。P0 修正・PR #899）ため、symlink を
+            // ドキュメントコメント参照）ため、symlink を
             // 含む一時ディレクトリパスをそのまま `out` に渡すとテストが
             // 偽陽性で失敗する。実在する `temp_dir()` を**作成前に**
             // `canonicalize` し、その直下へ排他作成する（作成したパスと保持する
@@ -1229,13 +1091,9 @@ mod tests {
         );
     }
 
-    /// レビュー指摘（PR #899）の回帰テスト: `read_verified_source` 自体が、
-    /// 読み込み直前の再検証で `repo_root` 配下外へのシンボリックリンク脱出を
-    /// 拒否することを確認する。`build_site` 経由では [`nav::validate_sources`]
-    /// が先に同じ脱出を検出するため（`nav::tests::validate_sources_rejects_symlink_escape`
-    /// が既にその経路をカバー済み）、`read_verified_source` の再検証ロジック
-    /// 自体は `build_site` からは到達できない。直接呼び出して単体で確認する
-    /// （symlink を使わない環境〈Windows 等〉では対象外のため unix 限定）。
+    /// `read_verified_source` 自体が、読み込み直前の再検証で `repo_root` 外への symlink 脱出を拒否することを確認する。
+    /// `build_site` 経由では [`nav::validate_sources`] が先に同じ脱出を検出し再検証ロジックへ到達しないため、
+    /// 直接呼び出して確認する（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn read_verified_source_rejects_symlink_escaping_repo_root() {
@@ -1255,16 +1113,9 @@ mod tests {
         }
     }
 
-    /// [`fd_walk`] 追加ラウンドの回帰テスト（PR #899 追加レビュー指摘）:
-    /// `page.source` の**中間ディレクトリ**（`repo_root` 直下ではなく、その
-    /// 内側のディレクトリ）がシンボリックリンクで `repo_root` の外を指す場合に
-    /// `read_verified_source` が拒否することを確認する。旧実装
-    /// （`canonicalize` + `starts_with` によるパス文字列ベースの検証）は
-    /// `canonicalize` がシンボリックリンクを解決してしまうため、この中間
-    /// ディレクトリ差し替え自体は素通りしていた（`canonicalize` 結果が
-    /// たまたま `repo_root` 外を指せば旧実装でも拒否できたが、本テストは
-    /// 「`repo_root` 内側の別ディレクトリへの中間シンボリックリンク」という、
-    /// 旧実装が拒否できなかった具体的な回帰ケースを再現する）。
+    /// `page.source` の**中間ディレクトリ**（`repo_root` 直下ではなく内側）が symlink で `repo_root` の外を指す場合に
+    /// `read_verified_source` が拒否することを確認する。パス文字列ベースの `canonicalize` 検証は
+    /// symlink を解決してしまい、`repo_root` 内側の別ディレクトリへの中間 symlink のようなケースを拒否できない。
     #[cfg(unix)]
     #[test]
     fn read_verified_source_rejects_symlinked_intermediate_directory() {
@@ -1524,11 +1375,9 @@ path = "/intro/"
         assert!(err.bytes > 4);
     }
 
-    /// レビュー指摘の回帰テスト（PR #899・codex-review P0・CI ブロック要因）:
-    /// `write_file_creating_parent` は既存生成物を `remove_file` で消してから
-    /// 書き込む代わりに、一時ファイル＋`rename` の atomic replace で置換する。
-    /// 同一 `out` への再ビルドが（1）内容を正しく更新し、（2）一時ファイルの
-    /// 残骸（`.{name}.tmp-*`）を残さないことを確認する。
+    /// `write_file_creating_parent` は既存生成物を `remove_file` で消してから書く代わりに、一時ファイル＋`rename` の
+    /// atomic replace で置換する。同一 `out` への再ビルドが内容を正しく更新し、
+    /// 一時ファイルの残骸（`.{name}.tmp-*`）を残さないことを確認する。
     #[test]
     fn build_site_rebuild_replaces_existing_output_without_tmp_residue() {
         let root = TempDir::new("build-rebuild-root");
@@ -1585,10 +1434,8 @@ path = "/intro/"
 
     #[test]
     fn build_site_writes_root_page_path_directly_under_out_without_escaping() {
-        // レビュー指摘の回帰テスト: `page.path` は必ず `/` 始まりのため、
-        // `Path::join` の絶対パスセマンティクスに任せると `out` を丸ごと破棄して
-        // ファイルシステムルートへ書き出してしまう（`page_output_path` が
-        // 先頭 `/` を除去してから結合することの検証）。
+        // `page.path` は必ず `/` 始まりのため、`Path::join` の絶対パス仕様に任せると `out` を破棄して
+        // ファイルシステムルートへ書いてしまう（`page_output_path` が先頭 `/` を除去してから結合することの検証）。
         let root = TempDir::new("build-root-path");
         fs::create_dir_all(root.0.join("site")).unwrap();
         fs::write(
@@ -1736,8 +1583,7 @@ path = "/intro/"
 
     #[test]
     fn build_site_rejects_oversized_nav_toml_without_reading_it_fully() {
-        // `fs::metadata` によるサイズ確認が `fs::read_to_string` の前段で効いて
-        // いることの回帰テスト（レビュー指摘: DoS 抑止の「読み込み前」実効化）。
+        // サイズ確認が全体の読み込みより前に効いていること（DoS 抑止）の確認。
         let root = TempDir::new("build-oversized-nav");
         fs::create_dir_all(root.0.join("site")).unwrap();
         let mut oversized = String::from("[site]\ntitle = \"");
@@ -1752,10 +1598,8 @@ path = "/intro/"
         ));
     }
 
-    /// レビュー指摘（PR #899）の回帰テスト: 出力先の親ディレクトリコンポーネント
-    /// がシンボリックリンクで `out` 外を指す場合、`write_file_creating_parent` が
-    /// `UnsafeOutputPath` で fail-closed に拒否し、リンク先へ書き込まないことを
-    /// 確認する（symlink を使わない環境〈Windows 等〉では対象外のため unix 限定）。
+    /// 出力先の親ディレクトリコンポーネントが symlink で `out` 外を指す場合、`write_file_creating_parent` が
+    /// `UnsafeOutputPath` で fail-closed に拒否し、リンク先へ書き込まないことを確認する（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn build_site_rejects_output_path_escaping_via_symlinked_parent() {
@@ -1798,20 +1642,15 @@ path = "/guide/intro/"
             !outside.0.join("intro/index.html").exists(),
             "must not write through the symlinked parent into the outside directory"
         );
-        // `create_dir_all(parent)` 自体がリンク先へディレクトリを作ってしまう
-        // （書き込みより前に副作用が発生する）ケースも合わせて拒否できている
-        // ことを確認する: `intro/` サブディレクトリの作成もリンク先で起きては
-        // ならない（レビュー指摘の再発防止。advisor 指摘）。
+        // 検証前に副作用が起きないこと: `intro/` サブディレクトリもリンク先に作られてはならない。
         assert!(
             !outside.0.join("intro").exists(),
             "must not create directories through the symlinked parent into the outside directory"
         );
     }
 
-    /// レビュー指摘（PR #899）の回帰テスト: 出力先ファイル自体が既存の
-    /// シンボリックリンクの場合、`write_file_creating_parent` が
-    /// `UnsafeOutputPath` で拒否し、リンク先を意図せず上書きしないことを確認する
-    /// （unix 限定）。
+    /// 出力先ファイル自体が既存の symlink の場合、`write_file_creating_parent` が `UnsafeOutputPath` で拒否し、
+    /// リンク先を上書きしないことを確認する（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn build_site_rejects_overwriting_existing_symlink_at_output_path() {
@@ -1856,13 +1695,10 @@ path = "/intro/"
         );
     }
 
-    /// 回帰テスト（codex-review 指摘・PR #899 P0）: `--out` で渡されたパス
-    /// **自体**が既存のシンボリックリンクの場合、`open_out_root_dir` が
-    /// `fs::create_dir_all`/`fs::File::open` でリンクを追従せず、
-    /// `UnsafeOutputPath` で fail-closed に拒否することを確認する。既存の
-    /// `build_site_rejects_output_path_escaping_via_symlinked_parent` は
-    /// `out` 配下の中間コンポーネントを対象にしていたが、本テストは `out`
-    /// ルート自体を対象にする点が異なる（unix 限定）。
+    /// `--out` で渡されたパス**自体**が既存の symlink の場合、`open_out_root_dir` がリンクを追従せず
+    /// `UnsafeOutputPath` で fail-closed に拒否することを確認する。
+    /// `build_site_rejects_output_path_escaping_via_symlinked_parent` は `out` 配下の中間コンポーネントが対象で、
+    /// 本テストは `out` ルート自体が対象（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn build_site_rejects_output_root_that_is_itself_a_symlink() {
@@ -1914,17 +1750,9 @@ path = "/intro/"
         );
     }
 
-    /// 回帰テスト（codex-review 追加ラウンド指摘・PR #899 P0 その 2）:
-    /// `--out` **自体**は symlink ではなく未作成の通常コンポーネントだが、
-    /// その**親ディレクトリ**が既存のシンボリックリンクで外部を指している
-    /// ケース。旧実装は `open_out_root_dir` が親を `fs::create_dir_all` +
-    /// `fs::File::open`（パス文字列の再解決）で扱っており、親の symlink を
-    /// 検証済み dirfd として無条件に採用してしまっていた
-    /// （`build_site_rejects_output_root_that_is_itself_a_symlink` は `out`
-    /// 自身が symlink のケースのみを対象にしており、本テストとは異なる）。
-    /// 本テストは `open_out_root_dir` が `out` の**祖先コンポーネント全て**を
-    /// fd 相対 `O_NOFOLLOW` で辿り、途中の symlink を fail-closed に拒否する
-    /// ことを確認する（unix 限定）。
+    /// `--out` 自体は未作成の通常コンポーネントだが、その**親ディレクトリ**が既存の symlink で外部を指すケース。
+    /// `open_out_root_dir` が `out` の祖先コンポーネント全てを fd 相対 `O_NOFOLLOW` で辿り、
+    /// 途中の symlink を fail-closed に拒否することを確認する（unix 限定）。
     #[cfg(unix)]
     #[test]
     fn build_site_rejects_output_path_whose_parent_directory_is_a_symlink() {
