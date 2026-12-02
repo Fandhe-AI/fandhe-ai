@@ -1,37 +1,22 @@
-//! 二値交差エントロピー損失（BCE）の融合カーネル（イシュー #1737・
-//! 親イシュー #1609「損失関数の拡張」）。
+//! 二値交差エントロピー損失（BCE）の融合カーネル（イシュー #1737）。
 //!
-//! [`mse`](crate::mse) と同じ「CPU バックエンド固有のカーネル本体を
-//! 独立モジュールへ切り出し、`ops.rs` の `CpuBackendOps` からは薄く
-//! 委譲するだけ」という既存構成を踏襲し、
-//! `fandhe_ai_tensor_core::BackendOps::bce_loss`／`bce_loss_backward` の
-//! CPU 実装を提供する。`fandhe_ai_autodiff::var::Var::bce_loss`／
-//! `bce_with_logits_loss`／`grad::vjp` の `Op::BceLoss` 分岐から
-//! `ops.rs::CpuBackendOps` 経由で呼ばれる。
+//! [`mse`](crate::mse) と同じく、カーネル本体を独立モジュールへ切り出し、`ops.rs` の
+//! `CpuBackendOps` からは薄く委譲する。`fandhe_ai_tensor_core::BackendOps::bce_loss`／
+//! `bce_loss_backward` の CPU 実装で、`fandhe_ai_autodiff::var::Var::bce_loss`／
+//! `bce_with_logits_loss`／`grad::vjp` の `Op::BceLoss` 分岐から呼ばれる。
 //!
-//! 要素式（forward の損失・backward の `dInput`）の意味論の正は
-//! `fandhe_ai_autodiff::eval::bce_elem_loss`／`bce_elem_grad_input`
-//! （`crates/autodiff/src/eval.rs`）であり、本モジュールは同じ数式を
-//! 意図的に複製する（`autodiff` → `backend-cpu` の逆依存を作れないため。
-//! `mse.rs`・`docs/autodiff-linalg-design.md` の「eval と CPU 実装の
-//! 意図的複製」と同型の整理）。`bce_parity.rs`（integration test）が
-//! 両者の一致を突き合わせる。
+//! 要素式の意味論の正は `fandhe_ai_autodiff::eval::bce_elem_loss`／`bce_elem_grad_input` で、
+//! 本モジュールは同じ数式を意図的に複製する（`autodiff` → `backend-cpu` の逆依存を作れないため。
+//! `mse.rs` と同型）。`bce_parity.rs`（integration test）が両者の一致を突き合わせる。
 //!
 //! # 決定性契約
 //!
-//! forward の要素損失和は [`mse::CHUNK`](crate::mse) 相当の固定チャンク
-//! （[`CHUNK`]）で分割し、チャンク内は逐次 `f32` 加算、チャンク間は
-//! rayon `par_chunks`（`IndexedParallelIterator` の順序保持契約）で
-//! 並列化したのちチャンク番号順に逐次結合する（`mse.rs::mse_sum_sq_f32`
-//! と同型）。`Σ` 演算は `diff*diff` のような単純な積和ではなく
+//! forward の要素損失和は [`mse::CHUNK`](crate::mse) 相当の固定チャンク（[`CHUNK`]）で分割し、
+//! チャンク内は逐次 `f32` 加算、チャンク間は rayon `par_chunks`（順序保持契約）で並列化したのち
+//! チャンク番号順に逐次結合する（`mse.rs::mse_sum_sq_f32` と同型）。
 //! `ln`／`ln_1p`／`exp` を含む合成式のため `f32::mul_add` は使わない
 //! （`.claude/rules/coding-rust.md` の FMA 契約は積和演算〈GEMM〉限定）。
-//!
-//! backward（`dInput`）は要素独立（アキュムレータなし）の map 演算の
-//! ため `par_iter_mut` 並列化で数値へ影響しない（`mse.rs` と同じ理由。
-//! MSE backward が導入した要素数しきい値フォールバック
-//! ［`MSE_BACKWARD_PARALLEL_MIN_ELEMS`］は #1578 で REJECT 確定〈既定
-//! 常に並列〉のため、本モジュールでは同型の機構を新設しない）。
+//! backward（`dInput`）は要素独立の map 演算で、`par_iter_mut` 並列化は数値へ影響しない。
 
 use fandhe_ai_tensor_core::{BackendError, BceKind, ShapeError};
 use rayon::prelude::*;
@@ -58,15 +43,11 @@ fn bce_elem_loss(input: f32, target: f32, kind: BceKind) -> f32 {
                 matches!(kind, BceKind::Logits),
                 "bce::bce_elem_loss: 未知の BceKind variant へフォールバックした（契約違反）"
             );
-            // `max(x,0) - x*t + log1p(exp(-|x|))` は数式として等価だが、
-            // `x` が大きく `t` が 1 に近いとき `x - x*t` が桁落ちし
-            // FMA 契約（丸め方式）が異なる CUDA／Metal と乖離しうる
-            // （codex-review 指摘。#1737 PR #1848）。`(1-t)*x` の形に
-            // 書き換え、減算ではなく乗算のみで打ち消し量を先に求める
-            // ことで桁落ちを避ける（PyTorch `binary_cross_entropy_with_
-            // logits` の内部式と同型）。x>=0: (1-t)*x + log1p(exp(-x))、
-            // x<0: -t*x + log1p(exp(x))（|x| の分岐先を明示することで
-            // `exp` の引数が常に非正となり overflow しない）。
+            // `max(x,0) - x*t + log1p(exp(-|x|))` は数式として等価だが、`x` が大きく `t` が 1 に
+            // 近いとき `x - x*t` が桁落ちし、FMA 契約が異なる CUDA／Metal と乖離しうる。
+            // `(1-t)*x` の形にして乗算のみで打ち消し量を先に求める（PyTorch の
+            // `binary_cross_entropy_with_logits` の内部式と同型）。x>=0: (1-t)*x + log1p(exp(-x))、
+            // x<0: -t*x + log1p(exp(x))（`exp` の引数が常に非正で overflow しない）。
             if input >= 0.0 {
                 (1.0 - target) * input + (-input).exp().ln_1p()
             } else {
@@ -237,11 +218,9 @@ mod tests {
         assert!(matches!(err, BackendError::ShapeMismatch(_)));
     }
 
-    /// codex-review 指摘（#1737 PR #1848）の再現回帰: 旧式
-    /// `max(x,0) - x*t` は `x=1e8`／`t=1-2^-24`（f32 で厳密表現可能）の
-    /// とき `x*t` が最近傍 f32 へ丸められる過程で桁落ちし `8.0` を返す
-    /// （真値は `(1-t)*x ≈ 5.9604645`）。現行式（乗算のみで打ち消し量を
-    /// 求める形）がこの桁落ちを回避することを固定する。
+    /// 桁落ち回避の回帰: 式 `max(x,0) - x*t` は `x=1e8`／`t=1-2^-24`（f32 で厳密表現可能）の
+    /// とき `x*t` の丸めで桁落ちし `8.0` を返す（真値は `(1-t)*x ≈ 5.9604645`）。
+    /// 現行式（乗算のみで打ち消し量を求める形）がこの桁落ちを回避することを固定する。
     #[test]
     fn bce_elem_loss_logits_avoids_cancellation_for_large_input_near_one_target() {
         let input = 1.0e8_f32;

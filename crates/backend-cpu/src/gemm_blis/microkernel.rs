@@ -1,66 +1,28 @@
 //! マイクロカーネル契約と ISA ごとの実装への配線。
 //!
-//! [`super`] の 5-loop ドライバから呼ばれる。契約は共通:
-//! packed A（`ap`、`MR * kc_len` 要素、p-major）・packed B（`bp`、
-//! `kc_len * NR` 要素、p-major）から MR×NR の C タイル（`c_tile`、
-//! row-major・ld=NR）へ `kc_len` ぶんの寄与を p 昇順の `mul_add`（または
-//! 対応する SIMD FMA）で加算する。C タイルの現在値ロード・書き戻しは
-//! 呼び出し元（ドライバ）の責務であり、本モジュール以下の関数は
-//! `c_tile` の中身のみを扱う。
+//! [`super`] の 5-loop ドライバから呼ばれる。契約は共通: packed A（`ap`、`MR * kc_len`、p-major）・packed B
+//! （`bp`、`kc_len * NR`、p-major）から MR×NR の C タイル（`c_tile`、row-major・ld=NR）へ `kc_len` ぶんの寄与を
+//! p 昇順の `mul_add`（SIMD は FMA）で加算する。C の現在値ロード・書き戻しは呼び出し元（ドライバ）の責務。
 //!
-//! ## ISA 選択（#185・TASK-1.6g で実行時ディスパッチへ移行）
+//! ## ISA 選択（実行時ディスパッチ）
 //!
-//! TASK-1.6f（#184）まではコンパイル時 cfg のみで ISA を固定していたが、
-//! それでは x86_64 の既定ビルド（`RUSTFLAGS` 指定なし）で実行 CPU が
-//! AVX2/AVX-512 を持っていてもスカラーへ落ちてしまい REQ-8 の CPU 性能
-//! 下限（対 PyTorch CPU 比 20%）達成を妨げる。本モジュールは faer の
-//! `pulp` 方式（検出済みトークン型による dispatch）を依存追加なしで
-//! 自前実装し、[`Isa::detect`] による実行時 CPU 機能検出でマイクロ
-//! カーネルを選択する:
+//! コンパイル時 cfg のみで ISA を固定すると、x86_64 の既定ビルドで AVX2/AVX-512 を持つ CPU でも
+//! スカラーへ落ち REQ-8 の CPU 性能下限（対 PyTorch CPU 比 20%）を妨げる。faer の `pulp` 方式
+//! （検出済みトークン型による dispatch）を依存追加なしで自前実装し、[`Isa::detect`] の実行時 CPU 機能検出で選ぶ:
+//! aarch64 は NEON が baseline のため無条件で `neon`、x86_64 は `avx512f` → `avx2`＋`fma` → 非対応の順に
+//! 検出して `Avx512Kernel` / `Avx2Kernel` / [`ScalarKernel`] を選び、その他 arch は常に [`ScalarKernel`]。
 //!
-//! - aarch64: NEON は常時有効の baseline ISA のため無条件で `neon` を選ぶ
-//!   （実行時検出は不要。[`Isa::detect`] は常に `Isa::Neon` を返す）
-//! - x86_64: [`Isa::detect`] が `is_x86_feature_detected!("avx512f")` →
-//!   `"avx2"` かつ `"fma"` → 非対応の順に検出し、対応する `Avx512Kernel` /
-//!   `Avx2Kernel` / [`ScalarKernel`] トークンを選ぶ
-//! - その他 arch: 常に [`ScalarKernel`]
+//! ### 健全性契約・公開 API
 //!
-//! ### 健全性契約（トークン型による dispatch）
-//!
-//! `Avx2Kernel`／`Avx512Kernel` は生成経路を検出済みの場合に限定する
-//! （`try_new` が検出成功時のみ `Some` を返す非公開コンストラクタ）。
-//! トークンのインスタンスが存在すること自体が「実行 CPU が当該 ISA を
-//! サポートする」証明となり、[`Microkernel::run`] 内部の
-//! `unsafe { kernel_unchecked(...) }` 呼び出しの SAFETY 根拠になる
-//! （Safety 契約の履行責務をコンストラクタに集約することで、`run` 呼び
-//! 出し側は `unsafe` を意識せず安全に dispatch できる）。
-//!
-//! 環境変数等による dispatch 上書き機構は設けない（外部入力が `unsafe`
-//! カーネル選択を制御できると SIGILL・未定義動作の攻撃面になるため。
-//! OWASP A03・`.claude/rules/security.md`）。
-//!
-//! ### 公開 API 非破壊
-//!
-//! TASK-1.6f で公開していたコンパイル時 cfg 選択の `pub use
-//! {neon,avx2,scalar}::{MR, NR, kernel}` はそのまま残す（既存呼び出し元
-//! 互換のため）。ただし [`super::gemm_blis`]／[`super::gemm_blis_parallel`]
-//! の駆動経路は本モジュールの実行時ディスパッチ（[`Isa::detect`] 経由）
-//! へ切り替わっており、この `pub use` 経路は駆動経路から外れている点に
-//! 注意する。
-//!
-//! `avx2`／`avx512` モジュールは `cfg(target_arch = "x86_64")` のみで
-//! コンパイルし `target_feature` ではゲートしない（レビュー指摘: モジュール
-//! 単位でゲートすると既定ビルドで本体が一切コンパイルされず、テスト
-//! 限定の実行時検出ガード付き直接検証が不可能になるため）。
-//!
-//! ただし `avx512` モジュールのみ、上記に加えて `avx512_stable` cfg
-//! （`backend-cpu` クレートルートの `build.rs` が、AVX-512F intrinsics と
-//! `#[target_feature(enable = "avx512f")]` を実際にコンパイルする probe を
-//! 実行して発行。バージョン番号の決め打ちではなく実測判定である理由は
-//! `build.rs` のコメント参照。PR #337 の CI 実測: self-hosted runner の
-//! rustc 1.88.0 では `_mm512_*` intrinsics が `stdarch_x86_avx512` unstable
-//! ライブラリ機能のため E0658 でビルド不能）でもゲートする。AVX2 はこの
-//! 制約を受けない（AVX2 intrinsics は長らく stable）。
+//! - `Avx2Kernel`／`Avx512Kernel` は `try_new`（検出成功時のみ `Some`）が唯一の生成経路。トークンの存在が
+//!   「実行 CPU が当該 ISA をサポートする」証明となり、[`Microkernel::run`] 内の `unsafe { kernel_unchecked(...) }`
+//!   の SAFETY 根拠になる。環境変数等による dispatch 上書きは設けない（外部入力が `unsafe` カーネル選択を
+//!   制御できると SIGILL・未定義動作の攻撃面になる。OWASP A03・`.claude/rules/security.md`）。
+//! - 公開の `pub use {neon,avx2,scalar}::{MR, NR, kernel}`（コンパイル時 cfg 選択）は既存呼び出し元互換で残すが、
+//!   [`super::gemm_blis`]／[`super::gemm_blis_parallel`] の駆動経路は [`Isa::detect`] 経由で、この経路は使わない。
+//! - `avx2`／`avx512` は `cfg(target_arch = "x86_64")` のみでコンパイルし `target_feature` ではゲートしない
+//!   （ゲートすると既定ビルドで本体がコンパイルされず、実行時検出ガード付きの直接検証ができない）。
+//!   `avx512` のみ `avx512_stable` cfg（`build.rs` が AVX-512F の probe をコンパイルして発行）でもゲートする。
 
 pub mod scalar;
 
@@ -87,24 +49,15 @@ pub mod avx512;
 use std::fmt;
 use std::sync::OnceLock;
 
-/// `check_c_tile_bounds` が検出する `ldc`／`c` 長の契約違反を表す型付き
-/// エラー（#691 レビュー P1 再指摘への対応）。
+/// `check_c_tile_bounds` が検出する `ldc`／`c` 長の契約違反を表す型付きエラー。
 ///
-/// 従来は `assert!`／`panic!` で検出結果を通知していたが、
-/// [`Microkernel::run_with_ldc`] 既定実装・各 ISA の `kernel_with_ldc`／
-/// `kernel_unchecked_with_ldc` 入口は外部の `Microkernel` 実装からも到達
-/// 可能な**公開**入口であり、呼び出し元が誤った `ldc`／`c` を渡した場合に
-/// panic が本番ライブラリ経路から漏れていた（AGENTS.md「本番経路の panic
-/// 禁止」・`.claude/rules/coding-rust.md`「本番経路で unwrap()/expect() を
-/// 使わない」）。本型により検出結果を `Result::Err` として公開入口まで
-/// 伝播させ、呼び出し元がハンドリングできるようにする。検査ロジック
-/// 自体（REQ-8 境界検査規約に基づく呼び出し元契約違反の早期検出）は
-/// 変更しない。
+/// [`Microkernel::run_with_ldc`] 既定実装・各 ISA の `kernel_with_ldc`／`kernel_unchecked_with_ldc` 入口は
+/// 外部の `Microkernel` 実装からも到達可能な**公開**入口のため、契約違反は panic ではなく `Result::Err` として
+/// 公開入口まで伝播させる（AGENTS.md「本番経路の panic 禁止」・`.claude/rules/coding-rust.md`）。
+/// 検査ロジック自体は REQ-8 境界検査規約に基づく呼び出し元契約違反の早期検出。
 ///
-/// `#[non_exhaustive]` を付与する（#691 レビュー P0 再指摘
-/// `PRRT_kwDOTuUCJc6ZrQZE` 対応で [`NonPositiveNr`](Self::NonPositiveNr)
-/// を追加する際、`match` を非網羅的に強制することで既存の外部利用者の
-/// 網羅的 `match` を静かに壊さない。`GemmError`〈`mod.rs`〉と同じ方針）。
+/// `#[non_exhaustive]` を付与するのは、バリアント追加（[`NonPositiveNr`](Self::NonPositiveNr) 等）が
+/// 既存の外部利用者の網羅的 `match` を静かに壊さないため（`GemmError`〈`mod.rs`〉と同じ方針）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TileBoundsError {
@@ -130,28 +83,19 @@ pub enum TileBoundsError {
         /// 呼び出し元が渡した `c` の実際の長さ。
         actual: usize,
     },
-    /// `NR` が 0（[`Microkernel::NR`] の「1 以上」契約違反。#691 レビュー
-    /// P0 再指摘 `PRRT_kwDOTuUCJc6ZrQZG`／`PRRT_kwDOTuUCJc6ZrQZE`）。
+    /// `NR` が 0（[`Microkernel::NR`] の「1 以上」契約違反）。
     ///
-    /// 修正前は `ldc < nr` 判定が `nr == 0` のとき恒偽（`usize` は負に
-    /// ならない）になり、後続の `required = (mr-1)*ldc+nr` も `nr=0` を
-    /// そのまま許容してしまうため、`MR=1, NR=0, ldc=0, c=[]` が検査を
-    /// 素通りして `Self::run` へ到達しうる状態だった（REQ-8 境界検査規約
-    /// 違反）。本バリアントで `NR == 0` を明示的に拒否する。
+    /// `nr == 0` では `ldc < nr` 判定が恒偽（`usize` は負にならない）で、`required = (mr-1)*ldc+nr` も
+    /// そのまま許容するため、`MR=1, NR=0, ldc=0, c=[]` が検査を素通りして `Self::run` へ到達しうる
+    /// （REQ-8 境界検査規約違反）。本バリアントで `NR == 0` を明示的に拒否する。
     NonPositiveNr {
         /// 呼び出し元が渡した `nr`（常に 0）。
         nr: usize,
     },
-    /// `ap`／`bp`（packed A／B パネル）の長さが `MR * kc_len`／`kc_len * NR`
-    /// と一致しない、またはその積が `usize` でオーバーフローする（#691
-    /// レビュー P0 再指摘 `PRRT_kwDOTuUCJc6ZrXKs`）。
-    ///
-    /// `check_panel_lengths` のドキュメント参照。素朴な `usize` 乗算
-    /// （`MR * kc_len` 等）は release ビルド（`overflow-checks` 無効）で
-    /// オーバーフロー時にラップし、意図しない短い `ap`／`bp` を境界検査の
-    /// 素通りさせて後続の `unsafe` SIMD ロードを未定義動作へ導きうる
-    /// （NEON `kernel_with_ldc` で具体的に指摘された経路）ため、
-    /// `checked_mul` で判定しオーバーフロー自体も不一致として扱う。
+    /// `ap`／`bp`（packed A／B パネル）の長さが `MR * kc_len`／`kc_len * NR` と一致しない、
+    /// またはその積が `usize` でオーバーフローする（`check_panel_lengths` 参照）。
+    /// 素朴な乗算は release でラップして短い `ap`／`bp` を境界検査に素通りさせ、後続の `unsafe`
+    /// SIMD ロードを未定義動作へ導きうるため、`checked_mul` で判定しオーバーフロー自体も不一致として扱う。
     PanelLengthMismatch {
         /// 検証対象のパネル種別（`"ap"` または `"bp"`）。
         panel: &'static str,
@@ -185,21 +129,14 @@ impl fmt::Display for TileBoundsError {
 
 impl std::error::Error for TileBoundsError {}
 
-/// `actual == factor_a * factor_b` を `checked_mul` で判定する（#691
-/// レビュー P0 再指摘 `PRRT_kwDOTuUCJc6ZrXKs` への対応）。
+/// `actual == factor_a * factor_b` を `checked_mul` で判定する。
 ///
-/// 各 ISA の `kernel`／`kernel_unchecked`／`kernel_with_ldc`／
-/// `kernel_unchecked_with_ldc` は入口で `ap.len() == MR * kc_len`・
-/// `bp.len() == kc_len * NR` を検証しているが、`kc_len` は呼び出し元
-/// （5-loop ドライバ）が渡す値で理論上任意の `usize` を取りうる。素朴な
-/// `MR * kc_len` の乗算は release ビルド（`overflow-checks` 無効）では
-/// オーバーフロー時に `usize::MAX` からラップし、極端に大きい `kc_len`
-/// と短い `ap`／`bp` の組み合わせでも偶然一致し検査を素通りしうる。その
-/// 状態で `compute` 内の NEON／AVX2／AVX-512 `unsafe` ロード（スライスの
-/// 範囲チェックを経ない生ポインタ読み出し）へ進むと未定義動作になる
-/// （NEON `kernel_with_ldc` で具体的に指摘された経路。同型の未検査乗算は
-/// 全 ISA の入口に共通するため、本関数へ集約し `checked_mul` で
-/// オーバーフローそのものを「不一致」として扱う）。
+/// 各 ISA の `kernel`／`kernel_unchecked`／`kernel_with_ldc`／`kernel_unchecked_with_ldc` は入口で
+/// `ap.len() == MR * kc_len`・`bp.len() == kc_len * NR` を検証するが、`kc_len` は呼び出し元
+/// （5-loop ドライバ）が渡す任意の `usize` でありうる。素朴な乗算は release（`overflow-checks` 無効）で
+/// ラップし、極端に大きい `kc_len` と短い `ap`／`bp` が偶然一致して検査を素通りしうる。
+/// その状態で `compute` 内の `unsafe` SIMD ロード（範囲チェックを経ない生ポインタ読み出し）へ進むと
+/// 未定義動作になるため、全 ISA 共通の本関数へ集約し、オーバーフロー自体を「不一致」として扱う。
 pub(crate) fn panel_len_matches(actual: usize, factor_a: usize, factor_b: usize) -> bool {
     factor_a.checked_mul(factor_b) == Some(actual)
 }
@@ -207,27 +144,16 @@ pub(crate) fn panel_len_matches(actual: usize, factor_a: usize, factor_b: usize)
 /// `ap`／`bp` の長さ契約（[`panel_len_matches`]）を検査し、違反時は
 /// [`TileBoundsError::PanelLengthMismatch`] を返す。
 ///
-/// 各 ISA の `kernel_with_ldc`／`kernel_unchecked_with_ldc`（既に `Result`
-/// を返す公開入口）が [`check_c_tile_bounds`] の直前に呼ぶ。従来これらの
-/// 入口は `assert_eq!` で ap/bp 長不一致を検出していたが、`Result` を
-/// 返せる入口である以上ここも panic ではなく型付きエラーへ揃えるのが
-/// 一貫する（#691 レビュー P0 再指摘への対応）。一方、従来どおり `()` を
-/// 返す必須シグネチャの後方互換ラッパー（`scalar`／`neon`／`avx2`／
-/// `avx512` 各 ISA の `kernel`／`kernel_unchecked`／`kernel_12x8`）は
-/// `Result` を返せないため、[`panel_len_matches`] を直接使う `assert!`
-/// のまま維持する（`assert!` は `debug_assert!` と異なり release
-/// ビルドでも有効であり、オーバーフロー起因の検査素通りは起きない）。
+/// 各 ISA の `kernel_with_ldc`／`kernel_unchecked_with_ldc`（`Result` を返す公開入口）が
+/// [`check_c_tile_bounds`] の直前に呼ぶ。`()` を返す必須シグネチャの後方互換ラッパー
+/// （`scalar`／`neon`／`avx2`／`avx512` 各 ISA の `kernel`／`kernel_unchecked`／`kernel_12x8`）は
+/// `Result` を返せないため、[`panel_len_matches`] を直接使う `assert!` のまま維持する
+/// （`assert!` は release でも有効で、オーバーフロー起因の検査素通りは起きない）。
 ///
-/// **例外（イシュー #1587・codex-review P1 再指摘対応）**: `sme::kernel_unchecked`
-/// のみ、内部で `sme::kernel_unchecked_with_ldc`（既に `Result` を返す
-/// 公開入口）へ `ldc = NR` で委譲する構成へ変更したため、本関数を経由し
-/// `Result<(), TileBoundsError>` を返す（`assert!` を持たない）。これは
-/// [`Microkernel::run`] トレイトメソッド（`()` を返す必須シグネチャ・
-/// `SmeKernel::run` 経由）とは別の `pub unsafe fn`（外部から直接呼び
-/// うる公開入口）であり、`SmeKernel::run` 側は本関数の戻り値を
-/// （呼び出し元契約により実際には到達しない `Err` 分岐として）明示的に
-/// 破棄する（`crates/backend-cpu/src/gemm_blis/microkernel.rs::SmeKernel::run`
-/// 参照）。
+/// **例外**: `sme::kernel_unchecked` は内部で `sme::kernel_unchecked_with_ldc`（`Result` を返す）へ
+/// `ldc = NR` で委譲するため、本関数を経由して `Result<(), TileBoundsError>` を返す（`assert!` を持たない）。
+/// [`Microkernel::run`] とは別の `pub unsafe fn`（外部から直接呼びうる公開入口）で、`SmeKernel::run` 側は
+/// 呼び出し元契約により実際には到達しない `Err` 分岐として戻り値を明示的に破棄する。
 pub(crate) fn check_panel_lengths(
     mr: usize,
     nr: usize,
@@ -250,38 +176,18 @@ pub(crate) fn check_panel_lengths(
     Ok(())
 }
 
-/// `ldc`／`c` 長の契約検査（scalar・neon・avx2・avx512 の各 ISA 実装間で
-/// 重複していたロジックを集約）。
+/// `ldc`／`c` 長の契約検査（scalar・neon・avx2・avx512 の各 ISA 実装間で重複していたロジックを集約）。
 ///
-/// `mr == 0`・`ldc < NR`・`(MR-1)*ldc+NR` のオーバーフロー・`c` の長さ
-/// 不足のいずれかであれば [`TileBoundsError`] を返す（呼び出し元契約違反
-/// 〈呼び出し元バグ〉を早期検出する REQ-8 境界検査規約に基づく検証で
-/// あり、実行時外部入力の検証ではない。各 ISA の `kernel_with_ldc`／
-/// `kernel_unchecked_with_ldc` 入口から呼ばれる）。
+/// `mr == 0`・`ldc < NR`・`(MR-1)*ldc+NR` のオーバーフロー・`c` の長さ不足のいずれかであれば
+/// [`TileBoundsError`] を返す（呼び出し元契約違反を早期検出する REQ-8 境界検査規約に基づく検証で、
+/// 実行時外部入力の検証ではない。各 ISA の `kernel_with_ldc`／`kernel_unchecked_with_ldc` 入口から呼ばれる）。
 ///
-/// ## `mr > 0` の明示検査（#691 レビュー再指摘への対応）
-///
-/// [`Microkernel`] trait は `MR > 0` を型・ドキュメントいずれでも契約と
-/// して課していなかった（本対応で trait 側にも明記。[`Microkernel::MR`]
-/// 参照）。外部実装が `MR = 0` の状態で（`ldc != NR` の）
-/// [`Microkernel::run_with_ldc`] 既定実装から本関数を呼ぶと、`mr - 1` の
-/// 減算が本来の境界検査より先に発生してしまう（debug ビルドでは減算
-/// オーバーフローで panic、release ビルド〈overflow-checks 無効〉では
-/// `usize::MAX` へラップし後続の `checked_mul`/`checked_add` がほぼ全ての
-/// `ldc`/`nr` 組み合わせで `None` または長さ不足の `Err` に倒れるため
-/// 実害は無いが、意図した「MR must be positive」という診断ではなく
-/// 偶発的なオーバーフロー起因の結果になってしまう）。`mr.checked_sub(1)`
-/// を計算チェーンへ含め、`mr == 0` を明示的に検出して意図の分かる
-/// [`TileBoundsError::NonPositiveMrOrOverflow`] を返す。
-///
-/// ## `nr > 0` の明示検査（#691 レビュー P0 再指摘 `PRRT_kwDOTuUCJc6ZrQZE`
-/// ／`PRRT_kwDOTuUCJc6ZrQZG` への対応）
-///
-/// `nr == 0` の場合、`ldc < nr` は `usize` が負値を取れないため恒偽になり
-/// 素通りしてしまう（例: `mr=1, nr=0, ldc=0, c_len=0` は従来 `required=0`
-/// ・`c_len>=required` で `Ok(())` になっていた）。[`Microkernel::NR`] の
-/// 「1 以上」契約違反を後続の算術に委ねず、`nr == 0` をここで明示的に
-/// 検出して [`TileBoundsError::NonPositiveNr`] を返す。
+/// - `mr > 0`: [`Microkernel::MR`] は 1 以上が契約。`mr - 1` の減算が境界検査より先に起きると、
+///   debug では減算オーバーフローで panic、release ではラップして偶発的な結果になるため、
+///   `mr.checked_sub(1)` を計算チェーンに含め、`mr == 0` を [`TileBoundsError::NonPositiveMrOrOverflow`] で返す。
+/// - `nr > 0`: `nr == 0` では `ldc < nr` が `usize` の性質上恒偽になり素通りする
+///   （例: `mr=1, nr=0, ldc=0, c_len=0` が `required=0` で `Ok(())` になる）。
+///   [`Microkernel::NR`] の「1 以上」契約違反をここで [`TileBoundsError::NonPositiveNr`] として返す。
 pub(crate) fn check_c_tile_bounds(
     mr: usize,
     nr: usize,
@@ -417,101 +323,54 @@ pub use scalar::{MR, NR, kernel};
 /// rayon のクロージャへそのまま値渡しできる。
 pub trait Microkernel: Copy + Sync {
     /// マイクロカーネルタイルの行数。**契約: 1 以上でなければならない**
-    /// （#691 レビュー指摘。`MR == 0` は `check_c_tile_bounds` の
-    /// `mr.checked_sub(1)` 経由で明示的に
-    /// [`TileBoundsError::NonPositiveMrOrOverflow`] を返すが、`0` を許容
-    /// する設計ではない。実装がこの契約を破ると
-    /// [`Microkernel::run_with_ldc`] 既定実装・各 ISA の
+    /// （`MR == 0` は `check_c_tile_bounds` の `mr.checked_sub(1)` 経由で
+    /// [`TileBoundsError::NonPositiveMrOrOverflow`] を返すが、`0` を許容する設計ではない。
+    /// 実装がこの契約を破ると [`Microkernel::run_with_ldc`] 既定実装・各 ISA の
     /// `kernel`／`kernel_unchecked` は正しい結果を返さない）。
     const MR: usize;
-    /// マイクロカーネルタイルの列数。**契約: 1 以上でなければならない**
-    /// （[`Self::MR`] 同様。`NR == 0` は `check_c_tile_bounds` が
-    /// `nr == 0` を明示的に検出して
-    /// [`TileBoundsError::NonPositiveNr`] を返す〈#691 レビュー P0 再指摘
-    /// `PRRT_kwDOTuUCJc6ZrQZE`〉。以前は `ldc < nr` 判定が `nr == 0` の
-    /// とき `usize` の性質上恒偽になり後続の算術検査もろとも素通りしていた
-    /// が、現在は本ガードにより「0 を返してはならない」契約が明示検査で
-    /// 担保される）。
+    /// マイクロカーネルタイルの列数。**契約: 1 以上でなければならない**（[`Self::MR`] 同様。
+    /// `NR == 0` は `check_c_tile_bounds` が `nr == 0` を明示的に検出して
+    /// [`TileBoundsError::NonPositiveNr`] を返す。`usize` では `ldc < nr` 判定が `nr == 0` で恒偽になり
+    /// 後続の算術検査も素通りするため、明示検査で担保する）。
     const NR: usize;
 
-    /// `ap`（packed A）・`bp`（packed B）から `c_tile`（MR×NR、row-major・
-    /// ld=NR）へ `kc_len` ぶんの寄与を加算する。安全な呼び出し専用の入口
-    /// であり、内部の `unsafe`（intrinsics 呼び出し）はトークンの生成
-    /// 経路（検出済みの場合のみ構築可能）によって健全性が保証される。
+    /// `ap`（packed A）・`bp`（packed B）から `c_tile`（MR×NR、row-major・ld=NR）へ `kc_len` ぶんの
+    /// 寄与を加算する。安全な呼び出し専用の入口で、内部の `unsafe`（intrinsics 呼び出し）は
+    /// トークンの生成経路（検出済みの場合のみ構築可能）によって健全性が保証される。
     ///
-    /// ## 公開 API 非破壊（#691 レビュー指摘への再対応）
+    /// ## 公開 API 非破壊
     ///
-    /// 当初 #691 対応として本メソッドへデフォルト実装（[`Self::run_with_ldc`]
-    /// への委譲）を与え `run_with_ldc` を必須メソッドとしたが、これは
-    /// 「従来 `run` のみを実装するクレート外部の `Microkernel` 実装」が
-    /// 新設の必須メソッド `run_with_ldc` 未実装により `E0046` でコンパイル
-    /// 不能になる別の破壊的変更を生んでいた（codex-review・Cursor Bugbot
-    /// 双方の再指摘）。そのため本メソッドを**従来どおり必須メソッド
-    /// （デフォルト実装なし）として維持**し、`ldc` 拡張は
-    /// [`Self::run_with_ldc`] 側にのみデフォルト実装を持たせる非対称な形へ
-    /// 修正した。既存の外部実装（`run` のみをオーバーライド）は無変更で
-    /// コンパイル可能になる（`run_with_ldc` のデフォルト実装が `run` へ
-    /// フォールバックする。[`Self::run_with_ldc`] のドキュメント参照）。
-    /// 組み込み実装（[`ScalarKernel`] 等）は `run` の実装を
-    /// `run_with_ldc(..., Self::NR, ...)` への委譲として与えつつ、
-    /// `run_with_ldc` 自体は ISA ごとの直接 C 経路（#557）を実装する。
+    /// 本メソッドは**必須メソッド（デフォルト実装なし）として維持**し、`ldc` 拡張は
+    /// [`Self::run_with_ldc`] 側にのみデフォルト実装を持たせる非対称な形にしている。
+    /// 本メソッドへデフォルト実装を与えて `run_with_ldc` を必須にすると、`run` のみを実装する
+    /// クレート外部の `Microkernel` 実装が `E0046` でコンパイル不能になる破壊的変更になるため。
+    /// 既存の外部実装は無変更でコンパイルでき、`run_with_ldc` のデフォルト実装が `run` へ
+    /// フォールバックする（[`Self::run_with_ldc`] 参照）。組み込み実装（[`ScalarKernel`] 等）は
+    /// `run` を `run_with_ldc(..., Self::NR, ...)` への委譲として与え、`run_with_ldc` 自体は
+    /// ISA ごとの直接 C 経路（#557）を実装する。
     fn run(&self, ap: &[f32], bp: &[f32], c_tile: &mut [f32], kc_len: usize);
 
-    /// `ldc` 契約版（#557: 完全タイルの C 直接ロード/ストア）。`c` は要素
-    /// `c[i * ldc + j]`（`i in 0..MR`・`j in 0..NR`）のみを読み書きする
-    /// 対象とし、それ以外のインデックスへは触れない。この契約により、
-    /// 呼び出し元（`super::gemm_blis_region`）は 2 通りの呼び出し方が
-    /// できる:
+    /// `ldc` 契約版（完全タイルの C 直接ロード/ストア。#557）。`c` は要素 `c[i * ldc + j]`
+    /// （`i in 0..MR`・`j in 0..NR`）のみを読み書きする。呼び出し元（`super::gemm_blis_region`）は、
+    /// 完全タイル（`mr_eff == MR && nr_eff == NR`）では C の実バッファのサブスライスを `ldc = n` で直接渡し、
+    /// 端タイルでは `MAX_TILE` スタックバッファの先頭 `MR*NR` 要素を `ldc = NR` で渡す。
     ///
-    /// - 完全タイル（`mr_eff == MR && nr_eff == NR`）: C の実バッファから
-    ///   タイル原点起点のサブスライスを直接渡し `ldc = n`（C の列数）と
-    ///   する。コピーイン/コピーアウトが不要になる（#557 の主目的）
-    /// - 端タイル: 従来どおり `MAX_TILE` スタックバッファの先頭
-    ///   `MR*NR` 要素を渡し `ldc = NR` とする（現行の密パッキング契約は
-    ///   `ldc = NR` の特殊ケースとして包含される）
+    /// ## デフォルト実装（公開 API 非破壊）
     ///
-    /// ## デフォルト実装（#691 再指摘への対応。公開 API 非破壊）
+    /// 必須にすると [`Self::run`] のみを実装する既存の外部実装を壊すため、デフォルト実装を持たせる:
     ///
-    /// 本メソッドを必須にすると [`Self::run`] のみを実装する既存の外部
-    /// `Microkernel` 実装を破壊するため、デフォルト実装を設けて
-    /// オーバーライド不要にする:
+    /// - `ldc == Self::NR`（密パッキング契約）: 追加コピーなしで [`Self::run`] へ委譲する
+    /// - `ldc != Self::NR`: ヒープ確保した `MR*NR` のスクラッチタイルへ `c` を `ldc` ストライドで
+    ///   ギャザーし、[`Self::run`] を呼んだ後 `c` へスキャッタし直す（正しさ優先のフォールバック）。
+    ///   組み込みカーネル（[`ScalarKernel`]／`NeonKernel`／`Avx2Kernel`／`Avx512Kernel`）は
+    ///   本メソッドを直接オーバーライドしており、本番の駆動経路はこの経路を通らない
     ///
-    /// - `ldc == Self::NR`（密パッキング契約）: 追加コピーなしで
-    ///   [`Self::run`] へそのまま委譲する
-    /// - `ldc != Self::NR`（#557 の直接 C 経路が使われるケース）:
-    ///   [`Self::run`] は `ldc = NR` の密パッキングしか扱えないため、
-    ///   ヒープ確保した `MR*NR` 要素のスクラッチタイルへ `c` の現在値を
-    ///   `ldc` ストライドでギャザーし、[`Self::run`] を密パッキング契約で
-    ///   呼んだ後、結果を `ldc` ストライドで `c` へスキャッタし直す
-    ///   （正しさ優先のフォールバック。#557 が狙うコピー往復削減の効果は
-    ///   本フォールバック経路には及ばないが、組み込みカーネル
-    ///   （[`ScalarKernel`]／`NeonKernel`／`Avx2Kernel`／
-    ///   `Avx512Kernel`）は全て本メソッドを直接オーバーライドしており
-    ///   本番の駆動経路（`super::gemm_blis_region`）はこのフォールバック
-    ///   を通らない）
+    /// ## 型付きエラー
     ///
-    /// ## 型付きエラー化（#691 レビュー P1 再指摘への対応）
-    ///
-    /// `ldc`／`c` 長の契約検査（`check_c_tile_bounds`）は本メソッド・
-    /// 各 ISA の `kernel_with_ldc`／`kernel_unchecked_with_ldc` から到達
-    /// 可能な**公開**入口であり、外部の `Microkernel` 実装が誤った
-    /// `ldc`／`c` を渡した場合に panic が本番経路から漏れていた
-    /// （AGENTS.md「本番経路の panic 禁止」）。契約違反の早期検出という
-    /// 目的（REQ-8 境界検査規約）自体は変えず、検出結果を
-    /// `Result::Err(TileBoundsError)` として返す。[`Self::run`] は
-    /// `ldc == Self::NR`（密パッキング契約）でのみ呼ばれ境界検査を経ない
-    /// ため無変更（既存の必須メソッドのシグネチャは非破壊のまま）。
-    ///
-    /// ## `ap`／`bp` 長検査の追加（#691 レビュー再指摘 cursor
-    /// `PRRT_kwDOTuUCJc6Zr8oU` への対応）
-    ///
-    /// 上記の型付きエラー化は `c`／`ldc` の検査のみを対象としており、
-    /// `ap`／`bp` の長さ検査は含んでいなかった。本メソッドは `Result` を
-    /// 返す公開入口である以上、各 ISA の `kernel_with_ldc`／
-    /// `kernel_unchecked_with_ldc` と同様に `check_panel_lengths`（`ap`／
-    /// `bp` 長不一致・オーバーフローを `TileBoundsError::
-    /// PanelLengthMismatch` として拒否）も `check_c_tile_bounds` と併せて
-    /// 実行する。
+    /// 契約検査（`check_c_tile_bounds`）は外部実装からも到達可能な**公開**入口のため、検出結果は
+    /// panic ではなく `Result::Err(TileBoundsError)` で返す（AGENTS.md「本番経路の panic 禁止」）。
+    /// [`Self::run`] は `ldc == Self::NR` でのみ呼ばれ境界検査を経ない。`ap`／`bp` の長さ・オーバーフローも
+    /// `check_panel_lengths`（`PanelLengthMismatch`）で併せて検査する。
     fn run_with_ldc(
         &self,
         ap: &[f32],
@@ -521,26 +380,17 @@ pub trait Microkernel: Copy + Sync {
         kc_len: usize,
     ) -> Result<(), TileBoundsError> {
         check_panel_lengths(Self::MR, Self::NR, kc_len, ap.len(), bp.len())?;
-        // #691 レビュー P1 再指摘（密パッキング経路が境界検査を迂回する）
-        // への対応: `ldc == Self::NR` の高速経路も含め、[`Self::run`] へ
-        // 委譲する前に必ず [`check_c_tile_bounds`] を通す。以前は
-        // `ldc == Self::NR` の場合に検査より先に `run` へ委譲していたため、
-        // 短い `c`（[`Self::MR`]／[`Self::NR`] の契約を満たさない `c.len()`）
-        // や `Self::MR == 0` を渡す外部 `Microkernel` 実装が
-        // `Result::Err(TileBoundsError)` を得られず、`run` 内部のスライス
-        // 添字アクセスで検証不能な panic を起こしうる状態だった（REQ-8
-        // 境界検査契約・AGENTS.md「本番経路の panic 禁止」）。
+        // `ldc == Self::NR` の高速経路も含め、[`Self::run`] へ委譲する前に必ず
+        // [`check_c_tile_bounds`] を通す（短い `c` や `Self::MR == 0` を渡す外部 `Microkernel` 実装が
+        // `Err(TileBoundsError)` を得られず、`run` 内部の添字アクセスで panic しないように。
+        // REQ-8 境界検査契約・AGENTS.md「本番経路の panic 禁止」）。
         check_c_tile_bounds(Self::MR, Self::NR, ldc, c.len())?;
         if ldc == Self::NR {
-            // #691 レビュー P1 指摘（PRRT_kwDOTuUCJc6Zr-hh）への対応:
-            // `check_c_tile_bounds` は密パッキング（`ldc == Self::NR`）でも
-            // `c.len() >= Self::MR * Self::NR` しか要求しないため、`c` は
-            // 検証済みタイル範囲より長いことがある。`Self::run` の契約は
-            // 「ちょうど `MR * NR` の密な `c_tile`」であり、外部の
-            // `Microkernel` 実装が組み込みカーネル同様に長さの完全一致を
-            // 検査していると、余剰領域を含む `c` をそのまま渡した場合に
-            // panic しうる（本番経路 panic 禁止。AGENTS.md）。検証済みの
-            // 先頭 `MR * NR` 要素だけを切り出して渡す。
+            // `check_c_tile_bounds` は密パッキング（`ldc == Self::NR`）でも `c.len() >= MR * NR` しか
+            // 要求しないため、`c` は検証済みタイル範囲より長いことがある。`Self::run` の契約は
+            // 「ちょうど `MR * NR` の密な `c_tile`」で、外部実装が長さの完全一致を検査していると
+            // 余剰領域を含む `c` を渡した場合に panic しうる（本番経路 panic 禁止。AGENTS.md）。
+            // 検証済みの先頭 `MR * NR` 要素だけを切り出して渡す。
             self.run(ap, bp, &mut c[..Self::MR * Self::NR], kc_len);
             return Ok(());
         }
@@ -566,17 +416,11 @@ impl Microkernel for ScalarKernel {
     const NR: usize = scalar::NR;
 
     fn run(&self, ap: &[f32], bp: &[f32], c_tile: &mut [f32], kc_len: usize) {
-        // `run` は #691 レビュー再指摘（公開 API 非破壊）により従来どおり
-        // 返り値を持たない必須メソッドとして維持しているため、境界検査
-        // 違反を型付きエラーとして呼び出し元へ返せない。[`Self::run_with_ldc`]
-        // （`Result` を返す `check_c_tile_bounds` 検査経由）へは委譲せず、
-        // `ldc = Self::NR` 契約の [`scalar::kernel`] へ直接委譲する（#691
-        // レビュー P1 再指摘 `PRRT_kwDOTuUCJc6ZrQZG` への対応: `Result` を
-        // `panic!` へ変換する経路を持たない。`scalar::kernel` 自体は
-        // #557 以前から通常の Rust スライス添字アクセスで完結しており、
-        // 契約違反時は言語組み込みの範囲外添字 panic のまま — これは
-        // `panic!("{e}")` によって新規に生んだ経路ではなく #557 以前と
-        // 観測可能な挙動が同一）。
+        // `run` は返り値を持たない必須メソッド（公開 API 非破壊のため）で、境界検査違反を型付き
+        // エラーとして返せない。[`Self::run_with_ldc`] へは委譲せず、`ldc = Self::NR` 契約の
+        // [`scalar::kernel`] へ直接委譲する（`Result` を `panic!` へ変換する経路を持たない。
+        // `scalar::kernel` は通常のスライス添字アクセスで完結し、契約違反時は言語組み込みの
+        // 範囲外添字 panic のままで、新規に生んだ panic 経路ではない）。
         scalar::kernel(ap, bp, c_tile, kc_len);
     }
 
@@ -638,31 +482,14 @@ impl Microkernel for Neon12x8Kernel {
         neon::kernel_12x8(ap, bp, c_tile, kc_len);
     }
 
-    /// `run_with_ldc` の override（Cursor Bugbot 指摘・review 4947832636・
-    /// thread PRRT_kwDOTuUCJc6Zq5PH への対応）。
+    /// `run_with_ldc` の override。`super::gemm_blis_region` の完全タイル経路は `ldc = n`（C の実列数）で
+    /// 常に `run_with_ldc` を呼ぶ。デフォルト実装（`ldc != NR` でヒープ確保 `Vec` によるギャザー/スキャッタ）
+    /// に頼ると、[`NeonKernel`]（8×12 側。直接ロード/ストア）との A/B 計測（#559）で
+    /// 12×8 側だけ毎呼び出しヒープ確保が乗り公平性を損なう。
     ///
-    /// このトークンはオーバーライドせず [`Microkernel::run_with_ldc`] の
-    /// デフォルト実装（`ldc != NR` でヒープ確保 `Vec` によるギャザー/
-    /// スキャッタ）に頼っていたが、`super::gemm_blis_region` の完全タイル
-    /// 経路（#557）は `ldc = n`（C の実列数）で常に `run_with_ldc` を呼ぶ
-    /// ため、[`NeonKernel`]（8×12 側）が `run_with_ldc` を直接オーバー
-    /// ライドして直接ロード/ストアで応じるのに対し、`Neon12x8Kernel`
-    /// （12×8 側）のみ full-tile 呼び出しのたびに `MR*NR`（=96 要素）タイル
-    /// を毎回ヒープ確保するという非対称が生じていた。本トークンは
-    /// `super::dispatch_region` の駆動経路には接続せず `gemm_blis::mod` の
-    /// `#[cfg(test)]` A/B 計測テスト（8×12 vs 12×8 のスループット比較。
-    /// #559）専用のため、正当性への影響はなかったが、比較対象の
-    /// `NeonKernel` 側だけコピー往復が省かれヒープ確保も無い一方
-    /// `Neon12x8Kernel` 側は毎呼び出しヒープ確保が乗るため、A/B 比較の
-    /// 公平性が損なわれていた。
-    ///
-    /// [`neon::kernel_12x8`] 自体は `ldc` 一般化（[`neon::kernel_with_ldc`]
-    /// 相当の strided ロード/ストア）を持たないため、ここではスタック
-    /// 固定長バッファ（ヒープ確保なし）へのギャザー/スキャッタで
-    /// デフォルト実装と同じ正当性を保ちつつ `Vec` 確保のみを除去する
-    /// （A/B 計測の対称性回復が目的であり、`NeonKernel` と同水準の
-    /// strided 直接アクセスへ揃えるほどの追加実装コストは、本番駆動
-    /// 経路に接続しないテスト専用トークンには見合わないと判断した）。
+    /// [`neon::kernel_12x8`] 自体は `ldc` 一般化を持たないため、ここではスタック固定長バッファ
+    /// （ヒープ確保なし）へのギャザー/スキャッタでデフォルト実装と同じ正当性を保ちつつ `Vec` 確保のみを除く
+    /// （本番駆動経路に接続しないテスト専用トークンのため、strided 直接アクセスまでは実装しない）。
     fn run_with_ldc(
         &self,
         ap: &[f32],
@@ -671,28 +498,19 @@ impl Microkernel for Neon12x8Kernel {
         ldc: usize,
         kc_len: usize,
     ) -> Result<(), TileBoundsError> {
-        // #691 レビュー P1 再指摘（[`Microkernel::run_with_ldc`] デフォルト
-        // 実装の同種修正参照）: `ldc == Self::NR` の高速経路も含め、`run`
-        // へ委譲する前に必ず境界検査を通す。`ap`／`bp` 長検査
-        // （[`check_panel_lengths`]）は #691 レビュー再指摘 cursor
-        // `PRRT_kwDOTuUCJc6Zr8oU` への対応で追加した（デフォルト実装の
-        // 同種修正参照）。
+        // `ldc == Self::NR` の高速経路も含め、`run` へ委譲する前に必ず境界検査（`ap`／`bp` 長検査
+        // [`check_panel_lengths`] を含む）を通す（[`Microkernel::run_with_ldc`] デフォルト実装と同じ）。
         check_panel_lengths(Self::MR, Self::NR, kc_len, ap.len(), bp.len())?;
         check_c_tile_bounds(Self::MR, Self::NR, ldc, c.len())?;
         if ldc == Self::NR {
-            // #691 レビュー P1 指摘（PRRT_kwDOTuUCJc6Zr-hh）と同種の修正
-            // （[`Microkernel::run_with_ldc`] デフォルト実装コメント参照）:
-            // `check_c_tile_bounds` は `c.len() >= Self::MR * Self::NR` しか
-            // 要求せず、`c` は検証済みタイル範囲より長いことがある。`run`
-            // の契約はちょうど `MR * NR` の密な `c_tile` のため、検証済み
-            // の先頭 `MR * NR` 要素だけを切り出して渡す。
+            // `check_c_tile_bounds` は `c.len() >= Self::MR * Self::NR` しか要求せず、`c` は検証済み
+            // タイル範囲より長いことがある。`run` の契約はちょうど `MR * NR` の密な `c_tile` のため、
+            // 検証済みの先頭 `MR * NR` 要素だけを切り出して渡す（デフォルト実装と同じ）。
             self.run(ap, bp, &mut c[..Self::MR * Self::NR], kc_len);
             return Ok(());
         }
-        // ヒープ確保（`Vec`）を避けるため MR_12X8*NR_12X8（=96）固定長の
-        // スタック配列を使う（`super::MAX_TILE`〈256〉以内。デフォルト
-        // 実装との唯一の差分はここのみで、ギャザー/スキャッタのロジック
-        // 自体は同一）。
+        // ヒープ確保（`Vec`）を避けるため MR_12X8*NR_12X8（=96）固定長のスタック配列を使う
+        // （`super::MAX_TILE`〈256〉以内。デフォルト実装との差分はここのみ）。
         let mut tile = [0.0f32; neon::MR_12X8 * neon::NR_12X8];
         for i in 0..Self::MR {
             tile[i * Self::NR..(i + 1) * Self::NR].copy_from_slice(&c[i * ldc..i * ldc + Self::NR]);
@@ -706,31 +524,20 @@ impl Microkernel for Neon12x8Kernel {
 }
 
 /// aarch64 NEON B 側レーン参照 FMA 変種トークン（イシュー #748）。
-/// [`neon::kernel_b_laneq_with_ldc`] へ委譲する。MR/NR は [`NeonKernel`]
-/// （既定 8×12）と同一だが、`vfmaq_laneq_f32` のレーン参照オペランドを
-/// B 側に割り当てアキュムレータを列優先で保持する点が異なる
-/// （[`neon`] モジュール冒頭 #748 節参照）。[`Neon12x8Kernel`] で判明した
-/// A/B 公平性問題（ヒープ確保の非対称。同トークンのドキュメント参照）を
-/// 避けるため、当初から strided 直接ロード/ストア経路
-/// （[`neon::kernel_b_laneq_with_ldc`]）を `run_with_ldc` で直接呼び、
-/// デフォルト実装（ヒープ確保するギャザー/スキャッタ）に頼らない。
-/// `super::dispatch_region` の既定駆動経路には接続せず、`gemm_blis::mod`
-/// の `#[cfg(test)]` A/B 計測テスト専用（#748 実装計画。実機での bit
-/// 一致・非劣化確認後に既定接続を判断する fail-closed 方針）。
+/// [`neon::kernel_b_laneq_with_ldc`] へ委譲する。MR/NR は [`NeonKernel`]（既定 8×12）と同一だが、
+/// `vfmaq_laneq_f32` のレーン参照オペランドを B 側に割り当て、アキュムレータを列優先で保持する
+/// （[`neon`] モジュール冒頭 #748 節参照）。ヒープ確保するデフォルト実装に頼らず、
+/// strided 直接ロード/ストア経路を `run_with_ldc` で直接呼ぶ。
+/// `super::dispatch_region` の既定駆動経路には接続せず、`gemm_blis::mod` の `#[cfg(test)]` A/B 計測テスト専用
+/// （実機での bit 一致・非劣化確認後に既定接続を判断する fail-closed 方針）。
 ///
-/// ## `#[cfg(test)]` 限定（PR #765 codex-review P1 対応）
+/// ## `#[cfg(test)]` 限定
 ///
-/// 上記のとおり本トークンは `gemm_blis::mod` の `#[cfg(test)]` テストからのみ
-/// 使われ、本番駆動経路（`Isa::detect` 経由の実行時 dispatch）には一切
-/// 接続されない。にもかかわらず型・`impl`（および委譲先の
-/// [`neon::kernel_b_laneq`]）が本番ビルドへコンパイルされていると、
-/// `run` が `assert!`/`assert_eq!` で `panic!` する経路を本番コードが
-/// 抱える形になり「本番経路の panic 禁止」規約
-/// （`.claude/rules/coding-rust.md`・AGENTS.md）の対象として誤認・誤用
-/// されうる。テスト専用の性質をコンパイル単位でも保証するため
-/// `#[cfg(test)]` を追加する。本番で当該変種を使う場合は
-/// [`neon::kernel_b_laneq_with_ldc`]（`Result` を返す境界検査版）を
-/// 直接呼ぶ設計へ変更すること（`assert!` 版へ戻さない）。
+/// 本番駆動経路（`Isa::detect` 経由の実行時 dispatch）に接続されないトークンと委譲先
+/// （[`neon::kernel_b_laneq`]）が本番ビルドへコンパイルされると、`run` が `assert!` で `panic!` する経路を
+/// 本番コードが抱え、「本番経路の panic 禁止」規約（`.claude/rules/coding-rust.md`・AGENTS.md）の
+/// 対象として誤用されうるため `#[cfg(test)]` を付ける。本番で当該変種を使う場合は
+/// [`neon::kernel_b_laneq_with_ldc`]（`Result` を返す境界検査版）を直接呼ぶ（`assert!` 版へ戻さない）。
 #[cfg(all(target_arch = "aarch64", test))]
 #[derive(Clone, Copy)]
 pub struct NeonBLaneqKernel;
@@ -761,22 +568,16 @@ impl Microkernel for NeonBLaneqKernel {
 }
 
 /// aarch64 NEON B 側 laneq ベクトル転置版トークン（イシュー #1317）。
-/// [`NeonBLaneqKernel`]（#748・スカラー gather/scatter 転置）の C タイル
-/// 転置を `neon::transpose_4x4` によるベクトル化転置へ置き換えた候補で、
-/// [`neon::kernel_b_laneq_vec_with_ldc`] へ委譲する。MR/NR・累積契約は
-/// [`NeonBLaneqKernel`] と同一（[`neon`] モジュール冒頭 #1317 節参照）。
-/// [`NeonBLaneqKernel`] と同じ理由（[`Neon12x8Kernel`] のヒープ確保
-/// 非対称問題を避ける）で strided 直接ロード/ストア経路を `run_with_ldc`
-/// で直接呼び、デフォルト実装のヒープ確保ギャザー/スキャッタに頼らない。
-/// `super::dispatch_region` の既定駆動経路には接続せず、`gemm_blis::mod`
-/// の `#[cfg(test)]` A/B 計測テスト専用（採否・実機実測は #1318 へ
-/// 引き継ぐ）。
+/// [`NeonBLaneqKernel`]（スカラー gather/scatter 転置）の C タイル転置を `neon::transpose_4x4` による
+/// ベクトル化転置へ置き換えた候補で、[`neon::kernel_b_laneq_vec_with_ldc`] へ委譲する。
+/// MR/NR・累積契約は [`NeonBLaneqKernel`] と同一（[`neon`] モジュール冒頭 #1317 節参照）。
+/// ヒープ確保のギャザー/スキャッタに頼らず、strided 直接ロード/ストア経路を `run_with_ldc` で直接呼ぶ。
+/// `super::dispatch_region` の既定駆動経路には接続せず、`gemm_blis::mod` の `#[cfg(test)]` A/B 計測テスト専用。
 ///
 /// ## `#[cfg(test)]` 限定
 ///
-/// [`NeonBLaneqKernel`] と同じ理由（本番ビルドの到達可能経路を持たない
-/// トークンに対応する `assert!` 検査版委譲先を本番へコンパイルさせない
-/// ため）で `#[cfg(test)]` を付ける。
+/// [`NeonBLaneqKernel`] と同じ理由（本番ビルドの到達可能経路を持たないトークンに対応する
+/// `assert!` 検査版委譲先を本番へコンパイルさせないため）で `#[cfg(test)]` を付ける。
 #[cfg(all(target_arch = "aarch64", test))]
 #[derive(Clone, Copy)]
 pub struct NeonBLaneqVecKernel;
@@ -802,38 +603,24 @@ impl Microkernel for NeonBLaneqVecKernel {
     }
 }
 
-/// aarch64 SME（Scalable Matrix Extension）`fmopa` トークン（イシュー
-/// #1587）。`SmeKernel::try_new` 経由でのみ構築でき、これが「**構築した
-/// スレッド**の実行 CPU が SME・非拡張 FP32 外積（`SME_F32F32`）に対応し
-/// SVL=512 bit である」ことを保証する（`Avx2Kernel`〈x86_64 限定のため
-/// コードスパン表記〉と同型の「検出済みトークンのみ構築可能」パターン）。
+/// aarch64 SME（Scalable Matrix Extension）`fmopa` トークン（イシュー #1587）。
+/// `SmeKernel::try_new` 経由でのみ構築でき、これが「**構築したスレッド**の実行 CPU が SME・非拡張 FP32 外積
+/// （`SME_F32F32`）に対応し SVL=512 bit である」ことを保証する（`Avx2Kernel` と同型の
+/// 「検出済みトークンのみ構築可能」パターン）。
 ///
-/// ## SVL はスレッドごとに異なりうる（codex-review P0 指摘
-/// `PRRT_kwDOTuUCJc6h0P7Y` 対応）
+/// ## SVL はスレッドごとに異なりうる
 ///
-/// Arm SME の SVL は Linux では `prctl(PR_SME_SET_VL)` でスレッドごとに
-/// 変更可能であり、`Avx2Kernel`／`Avx512Kernel` の CPUID ベース検出
-/// （プロセス内で不変）とは異なりプロセス全体で不変とは限らない。本
-/// トークンは `Copy` のため構築したスレッドとは別のスレッド（Rayon
-/// worker 等）へそのまま渡されうるが、[`Microkernel::run`]／
-/// [`Microkernel::run_with_ldc`] は **実際に `fmopa` を発行するスレッド
-/// 自身で [`crate::sme_detect::sme_report`] を呼び直し、SVL がその
-/// スレッド上でも要求値と一致することを確認してから**
-/// `unsafe { sme::kernel_unchecked… }` を呼ぶ。SVL が一致しない場合、
-/// または実行スレッド自身の `TPIDR2_EL0` が非ゼロ（呼び出し元が ZA を
-/// dormant のまま呼んだ＝AAPCS64 の保留中 lazy save が存在する。
-/// `current_thread_capable`／`sme::has_pending_lazy_za_save`〈非公開関数
-/// のためコードスパン表記〉doc 参照）の場合は、`panic!` ではなく
-/// `sme::scalar_fallback_kernel`／`sme::scalar_fallback_with_ldc`
-/// （いずれも `pub(crate)` のためコードスパン表記。`compute` と同一の
-/// 演算列を安全な Rust で再現し、有限値入力で bit 完全一致する
-/// フォールバック）へ切り替える（`current_thread_capable` doc 参照）。
-/// パック済みバッファは
-/// MR=16×NR=16 固定形状のままフォールバック側でも共有できるため、
-/// MR=8×NR=12 の [`NeonKernel`] 等〈形状が食い違い差し替え不可〉への
-/// 切り替えとは異なりこの委譲が可能。`unsafe { sme::kernel_unchecked… }`
-/// 自体は呼ばない（ZA に一切触れない）という意味で fail-closed を維持
-/// する（`.claude/rules/security.md` の fail-closed 方針）。
+/// Arm SME の SVL は Linux では `prctl(PR_SME_SET_VL)` でスレッドごとに変更可能で、`Avx2Kernel`／
+/// `Avx512Kernel` の CPUID ベース検出（プロセス内で不変）とは異なる。本トークンは `Copy` のため
+/// 構築スレッドとは別のスレッド（Rayon worker 等）へ渡されうる。そのため [`Microkernel::run`]／
+/// [`Microkernel::run_with_ldc`] は **実際に `fmopa` を発行するスレッド自身で**
+/// [`crate::sme_detect::sme_report`] を呼び直し、SVL の一致を確認してから `unsafe { sme::kernel_unchecked… }`
+/// を呼ぶ。SVL 不一致、または実行スレッドの `TPIDR2_EL0` が非零（保留中 lazy save がある。
+/// `current_thread_capable` doc 参照）の場合は `panic!` ではなく `sme::scalar_fallback_kernel`／
+/// `sme::scalar_fallback_with_ldc`（`pub(crate)`。`compute` と同一の演算列を安全な Rust で再現し、
+/// 有限値入力で bit 完全一致する）へ切り替える。パック済みバッファは MR=16×NR=16 固定形状のまま
+/// フォールバック側でも共有でき、ZA に一切触れない意味で fail-closed を維持する
+/// （`.claude/rules/security.md`）。
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub struct SmeKernel {

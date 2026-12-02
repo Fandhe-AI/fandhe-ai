@@ -4,12 +4,11 @@
 //! `predict_resident_input`）が [`enter_inference_scope`] でスコープに入っている間だけ、
 //! `small_m::jobs_per_worker_for` が仕事量の小さい形状の `jobs_per_worker` を 1 へ下げる。
 //! 学習（tape の forward／backward・`train_step_resident`）はスコープの外なので機構が効かない。
-//! 背景は #3177 の単体 A/B（GB10 で jpw1 が一部形状を 0.82〜0.94 に縮める一方、正方 512 は悪化）と、
-//! 全経路適用が train セルの後退で REJECT された #3201。
+//! 背景: 単体 A/B で GB10 の jpw1 は一部形状を 0.82〜0.94 に縮める一方、正方 512 は悪化する。
+//! 全経路への適用は train セルの後退で見送った。
 //!
-//! ゲート `INFER_SCOPE_JPW1_ENABLED` は aarch64 Linux（GB10 で実測。#4161 → #4266 ADOPT・
-//! 記録 PR #4269）でだけ既定 ON、ほかは既定 OFF（実測範囲外へ広げない。所有者判断 2026-11-12・
-//! #4165）。OFF のとき挙動は現行と同一（常に既定の `TWO_D_JOBS_PER_WORKER`）。
+//! ゲート `INFER_SCOPE_JPW1_ENABLED` は aarch64 Linux（GB10 で実測）でだけ既定 ON、ほかは既定 OFF
+//! （実測範囲外へ広げない）。OFF のとき挙動は現行と同一（常に既定の `TWO_D_JOBS_PER_WORKER`）。
 //!
 //! bit 一致の根拠は `small_m.rs` と同じ。jpw は job の大きさだけを決め、各 C 要素の FMA 連鎖は
 //! 変わらない。tolerance と FMA 契約は不変。A の pack 共有（#3199 の G1）は含めない。
@@ -21,8 +20,8 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
-/// 推論スコープ内 jpw1 の既定有効フラグ。aarch64 Linux だけ ON、ほかは OFF（#4165）。
-/// #4266 の A/B after 腕はこの定数を true にした状態で、GB10 上の既定と同じ挙動になる。
+/// 推論スコープ内 jpw1 の既定有効フラグ。aarch64 Linux だけ ON、ほかは OFF。
+/// この定数を true にした状態が、GB10 上の既定と同じ挙動になる。
 pub(super) const INFER_SCOPE_JPW1_ENABLED: bool =
     cfg!(all(target_arch = "aarch64", target_os = "linux"));
 
