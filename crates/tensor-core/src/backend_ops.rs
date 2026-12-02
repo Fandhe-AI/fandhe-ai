@@ -1,50 +1,18 @@
-//! カーネルディスパッチ機構（TASK-1.9c・#46）。
+//! カーネルディスパッチ機構。単一の計算記述（[`BackendOps`] を受け取る関数）から CPU／CUDA／Metal いずれの
+//! バックエンドのカーネルへも呼び分けられるようにする入口。
 //!
-//! 単一の計算記述（[`BackendOps`] を受け取る関数）から CPU／CUDA／Metal
-//! いずれのバックエンドのカーネルへも呼び分けられるようにする入口。
-//! `device`（TASK-1.9a・#44）と同じ依存逆転構成を踏襲する: trait 定義を
-//! 3 バックエンドクレートが依存できる本クレートに置き、各バックエンド
-//! クレート（`backend-cpu`／`backend-cuda`／`backend-metal`）側で実装する
-//! （`tensor-core` → `backend-*` の逆依存は作らない）。
+//! 依存逆転構成: trait 定義を 3 バックエンドクレートが依存できる本クレートに置き、各バックエンドクレート
+//! （`backend-cpu`／`backend-cuda`／`backend-metal`）側で実装する（`tensor-core` → `backend-*` の逆依存は作らない）。
 //!
-//! シグネチャは `docs/public-api-design.md` §4.2 の `BackendOps` trait案を
-//! 正本としつつ、以下の点で拡張・簡略化している（同文書「TASK-1.9 実装
-//! イシューで本文書との突合を行うこと」に対応。突合結果は同文書にも
-//! 注記する）:
+//! シグネチャは `docs/public-api-design.md` §4.2 の `BackendOps` trait 案を正本としつつ、次の点が異なる。
 //!
-//! - **`DeviceBuffer`／`upload`／`download` を含めない**。§4.2 が示す
-//!   デバイス常駐バッファ型・転送 API は TASK-1.9b（#45）の担当であり、
-//!   本イシュー時点で `tensor-core`・3 バックエンドクレートいずれにも
-//!   存在しない（実装開始時に `git fetch origin main` で確認済み）。
-//!   本イシューの受け入れ条件は「同一コードで 3 バックエンドのカーネルが
-//!   呼び分けられる」（機構的な呼び分け）であり、既存カーネル入口
-//!   （CPU `gemm_blis_parallel`・CUDA `CudaGemm::run_tiled_f32`・Metal
-//!   `MetalGemm::dispatch_auto`）がいずれもホスト常駐 `&[f32]` を受け取り
-//!   内部で H2D／D2H 転送を完結させる契約であるため、`DeviceBuffer` なしで
-//!   本受け入れ条件を満たせる。§4.2 の `DeviceBuffer` 版シグネチャへの
-//!   移行（`upload`／`download` の追加）は #45 のマージ後、`BackendOps` の
-//!   非破壊拡張（デフォルトメソッド追加等）として TASK-1.9d（#47）以降で
-//!   検討する
-//! - 各メソッドはホスト常駐 [`Tensor<f32>`](crate::Tensor) を受け取り
-//!   [`Tensor<f32>`](crate::Tensor) を返す（§4.2 の `DeviceBuffer<f32>` を
-//!   `Tensor<f32>` に読み替えた形）。CPU 実装は転送コストが発生しないため
-//!   このままで問題なく、CUDA／Metal 実装は各メソッド内で
-//!   `Tensor::as_slice` → カーネル呼び出し（内部で H2D／D2H）→
-//!   `Tensor::new` で完結させる
-//! - 未実装カーネル（CUDA／Metal の elementwise・reduction。TASK-1.9c 時点
-//!   では両バックエンドとも GEMM カーネルのみ実装済み）は
-//!   [`crate::device::BackendError::Unsupported`]（本イシューで追加した
-//!   非破壊拡張 variant）を返す fail-safe 実装とする。GPU 側
-//!   elementwise・reduction カーネルの実装自体は本イシューのスコープ外
-//!   （out-of-scope-tracking.md 対象。引き継ぎ先はユーザー承認を得て別
-//!   Issue で追跡する）
+//! - 各メソッドはホスト常駐 [`Tensor<f32>`](crate::Tensor) を受け取って返す（§4.2 の `DeviceBuffer<f32>` を読み替えた形）。
+//!   CUDA／Metal 実装は各メソッド内で `Tensor::as_slice` → カーネル呼び出し（内部で H2D／D2H）→ `Tensor::new` で完結させる。
+//!   デバイス常駐版は `BackendOps` へのデフォルトメソッド追加（非破壊拡張）として別途提供する。
+//! - 未実装カーネルは [`crate::device::BackendError::Unsupported`] を返す fail-safe 実装とする。
 //!
-//! ディスパッチ規則（形状・HW 判定による経路選択）は TASK-11.2b（#68）の
-//! 担当でありスコープ外（`docs/dispatch-rules-design.md`。TASK-11.2a・
-//! #67）。既定デバイス選択ロジック（CUDA 既定有効化の構成決定含む）も
-//! ユーザー承認必須のためスコープ外（`device` モジュールと同方針）。
-//! 3 バックエンド横断の統合テストは TASK-1.9d（#47）が本格的に担当し、
-//! 本イシューは受け入れ条件検証に必要な最小限のテストに留める。
+//! ディスパッチ規則（形状・HW 判定による経路選択）は `docs/dispatch-rules-design.md`、既定デバイス選択ロジックは
+//! `device` モジュールと同方針でスコープ外。
 
 use crate::Tensor;
 use crate::buffer::{DeviceBuffer, DeviceBufferView, MemoryOps};
@@ -61,7 +29,7 @@ use crate::typed_ops::TypedOps;
 use half::{bf16, f16};
 
 /// [`BackendOps::sgd_step_device`] の 1 ステップ分のハイパーパラメータ
-/// （イシュー #935・`docs/device-resident-update-design.md` §3.1）。
+/// （`docs/device-resident-update-design.md` §3.1）。
 ///
 /// `fandhe_ai_autodiff::optim::sgd::SgdConfig`（ホスト参照実装。`lr`／
 /// `momentum`／`dampening`／`weight_decay`／`nesterov` の 5 フィールド）と
@@ -98,8 +66,7 @@ pub struct SgdStepConfig {
     pub is_first_step: bool,
 }
 
-/// [`AdamStepConfig`] の weight decay 適用方式（イシュー #1959・
-/// `fandhe_ai_autodiff::nn::optim::{adam, adamw}` の 2 方式に対応）。
+/// [`AdamStepConfig`] の weight decay 適用方式（`fandhe_ai_autodiff::nn::optim::{adam, adamw}` の 2 方式に対応）。
 ///
 /// `#[non_exhaustive]` はガードレール条件（`.claude/rules/security.md`
 /// A08。公開 API 非破壊）を保ちながら将来 variant 追加を可能にするため
@@ -119,7 +86,7 @@ pub enum AdamStepKind {
 }
 
 /// [`BackendOps::adam_step_device`] の 1 ステップ分のハイパーパラメータ
-/// （イシュー #1959・`docs/device-resident-update-design.md`）。
+/// （`docs/device-resident-update-design.md`）。
 ///
 /// `SgdStepConfig` と同じ設計方針: `fandhe_ai_autodiff::optim::
 /// device_store::DeviceParamStore` がホスト側で `beta1_pow_t`／
@@ -155,7 +122,7 @@ pub struct AdamStepConfig {
 }
 
 /// [`BackendOps::rmsprop_step_device`] の 1 ステップ分のハイパー
-/// パラメータ（イシュー #2175・`docs/device-resident-update-design.md`）。
+/// パラメータ（`docs/device-resident-update-design.md`）。
 ///
 /// `fandhe_ai_autodiff::nn::optim::rmsprop::RmsPropConfig` と同じ意味論の
 /// フィールドを持つ（ステップ数に依存するスカラーが存在しないため、
@@ -179,7 +146,7 @@ pub struct RmsPropStepConfig {
 }
 
 /// [`BackendOps::adagrad_step_device`] の 1 ステップ分のハイパー
-/// パラメータ（イシュー #2175）。
+/// パラメータ。
 ///
 /// `clr`（`lr / (1 + (step-1) * lr_decay)`）はホストが `f64` で事前計算
 /// してから `f32` へ 1 回だけ丸めた値を渡す（`fandhe_ai_autodiff::optim::
@@ -225,8 +192,7 @@ pub struct LambMoments<'a> {
     pub v: &'a mut DeviceBuffer<f32>,
 }
 
-/// [`BackendOps::lamb_step_device`] の 1 ステップ分のハイパーパラメータ
-/// （イシュー #2175）。
+/// [`BackendOps::lamb_step_device`] の 1 ステップ分のハイパーパラメータ。
 ///
 /// `step_size`／`bias_correction2_sqrt` はホストが `beta1_pow_t`／
 /// `beta2_pow_t`（`f64` 逐次積）から事前計算した `f32` スカラーとして
@@ -254,7 +220,7 @@ pub struct LambStepConfig {
     pub bias_correction2_sqrt: f32,
 }
 
-/// param groups（イシュー #3837・設計 `docs/autodiff-param-groups-decision.md`
+/// param groups（設計 `docs/autodiff-param-groups-decision.md`
 /// §19）向けの区間テーブル要素群。`DeviceParamStore` の連結バッファを
 /// 「連続する同値ハイパラの区間」に分け、`*_step_device_grouped` へ 1 回の
 /// 起動で渡す。各型は `numel`（区間の要素数）と、対応する `*StepConfig` の
@@ -322,8 +288,8 @@ pub struct LambStepSegment {
     pub weight_decay: f32,
 }
 
-/// 常駐チェーンの MultiheadAttention forward（イシュー #4389。決定記録
-/// `docs/compat-gpu-fit-entry-decision.md` §17）に渡す 4 本の射影と head 数の束。
+/// 常駐チェーンの MultiheadAttention forward（決定記録 `docs/compat-gpu-fit-entry-decision.md` §17）に渡す
+/// 4 本の射影と head 数の束。
 ///
 /// `BackendOps::multihead_attention_forward_device_tracked` の引数を束ねて
 /// `too_many_arguments` を避け、q・k・v・out の取り違えを名前で防ぐ。weight は `[E, E]`
@@ -343,7 +309,7 @@ pub struct MhaForwardDeviceParams<'a> {
     pub num_heads: usize,
 }
 
-/// 常駐チェーンの MultiheadAttention backward（イシュー #4390）が、勾配連結バッファのどこへ 8 本の
+/// 常駐チェーンの MultiheadAttention backward が、勾配連結バッファのどこへ 8 本の
 /// パラメータ勾配を書くかを表す offset の束（要素単位。各区間の長さは weight が `E*E`・bias が `E`）。
 ///
 /// `BackendOps::multihead_attention_backward_device_tracked` の引数を束ねて `too_many_arguments` を避け、
@@ -363,7 +329,7 @@ pub struct MhaBackwardGradOffsets {
 }
 
 /// Conv2d（`BackendOps::im2col`／`col2im`／`conv2d`）のパラメータ記述子
-/// （イシュー #1764・設計 `docs/conv-ops-design.md` §8）。
+/// （設計 `docs/conv-ops-design.md` §8）。
 ///
 /// `#[non_exhaustive]` はガードレール条件（`.claude/rules/security.md`
 /// A08。公開 API 非破壊）を保ちながら将来フィールド追加を可能にする
@@ -465,7 +431,7 @@ impl Conv2dParams {
 }
 
 /// Conv3d（`BackendOps::im2col3d`／`col2im3d`／`conv3d`）のパラメータ
-/// 記述子（イシュー #2158・設計 `docs/conv-ops-design.md` §16）。
+/// 記述子（設計 `docs/conv-ops-design.md` §16）。
 ///
 /// `Conv2dParams` の空間 2 軸〈H, W〉を 3 軸〈D, H, W〉へ一般化した
 /// 兄弟型であり、`Conv2dParams` 自体は crates.io 公開済み型の同一性を
@@ -557,7 +523,7 @@ impl Conv3dParams {
 }
 
 /// Pooling（`BackendOps::max_pool2d`／`avg_pool2d`／
-/// `adaptive_avg_pool2d`）のパラメータ記述子（イシュー #1728・設計
+/// `adaptive_avg_pool2d`）のパラメータ記述子（設計
 /// `docs/pooling-ops-design.md` §3）。
 ///
 /// `Conv2dParams` と異なり `groups` を持たない（pooling はチャンネル
@@ -656,16 +622,11 @@ impl Pool2dParams {
     }
 }
 
-/// GEMM epilogue で適用する activation 種別（TASK-12.1f・#203）。
+/// GEMM epilogue で適用する activation 種別。
 ///
-/// [`BackendOps::gemm_bias_act`] の第 4 引数として渡す。CUTLASS 系実測
-/// （epilogue 融合で平均 1.38〜1.45 倍。イシュー #203）が動機の
-/// Linear+bias+ReLU 相当パターンを表現できれば TASK-12.1f の受け入れ
-/// 条件を満たせるため、まず `Relu` のみを持つ。`#[non_exhaustive]` は
-/// 公開 API 非破壊（ガードレール条件・`.claude/rules/security.md`）を
-/// 保ちながら将来 `Gelu`／`Sigmoid` 等を追加できるようにするため
-/// （呼び出し側の網羅的 match を破壊しない。`GemmError`・`ParityError`
-/// と同方針）。
+/// [`BackendOps::gemm_bias_act`] の第 4 引数。epilogue 融合（CUTLASS 系実測で平均 1.38〜1.45 倍）の対象は
+/// Linear+bias+ReLU 相当（`None`／`Relu`）。`#[non_exhaustive]` は公開 API 非破壊（`.claude/rules/security.md`）を
+/// 保ちながら種別を追加できるようにするため（呼び出し側の網羅的 match を破壊しない。`GemmError`・`ParityError` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
@@ -675,23 +636,22 @@ pub enum Activation {
     Relu,
     /// `1 / (1 + exp(-x))`（符号分岐形）。**epilogue 融合では未対応**
     /// （`gemm_bias_act`・`linear_forward_device*` 等は `Unsupported` で拒否する）。
-    /// 常駐学習チェーン（`autodiff::DeviceParamStore::train_step_device_chain`。
-    /// イシュー #4371）が `BackendOps::activation_forward_device_tracked` /
-    /// `activation_backward_device_tracked` で使う種別選択子としてのみ有効。
+    /// 常駐学習チェーン（`autodiff::DeviceParamStore::train_step_device_chain`）が
+    /// `BackendOps::activation_forward_device_tracked` / `activation_backward_device_tracked` で使う
+    /// 種別選択子としてのみ有効。
     Sigmoid,
-    /// `tanh(x)`。融合未対応・用途は [`Self::Sigmoid`] と同じ（イシュー #4371）。
+    /// `tanh(x)`。融合未対応・用途は [`Self::Sigmoid`] と同じ。
     Tanh,
     /// GELU の誤差関数版（`x * Φ(x)`。PyTorch 既定 `approximate='none'`・
     /// `ScalarUnaryOp::Gelu` と同じ定義）。融合未対応・用途は [`Self::Sigmoid`] と同じ
-    /// （常駐チェーンの種別選択子。イシュー #4372）。tanh 近似版（`GeluTanh`）は
+    /// （常駐チェーンの種別選択子）。tanh 近似版（`GeluTanh`）は
     /// 意図的に表現しない（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9）ため、
     /// チェーンは `gelu_tanh` を構造上受け取れない。backward の `src` は前活性値（他の種別と異なる）。
     Gelu,
 }
 
 /// [`BackendOps::binary_elementwise_device`] が適用する 2 項 elementwise
-/// 演算の種別（イシュー #1584。`BackendOps::add`／`mul` と同一の演算を
-/// [`DeviceBuffer`] 常駐のまま実行するための選択子）。
+/// 演算の種別（`BackendOps::add`／`mul` と同一の演算を [`DeviceBuffer`] 常駐のまま実行するための選択子）。
 ///
 /// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
 /// `.claude/rules/security.md`）を保つため（`Activation`／`MseReduction`
@@ -706,8 +666,7 @@ pub enum BinaryElementwiseOp {
 }
 
 /// [`BackendOps::unary_elementwise_device`] が適用する単項 elementwise
-/// 演算の種別（イシュー #1584。`BackendOps::relu`／`exp`／`tanh` と同一の
-/// 演算を [`DeviceBuffer`] 常駐のまま実行するための選択子）。
+/// 演算の種別（`BackendOps::relu`／`exp`／`tanh` と同一の演算を [`DeviceBuffer`] 常駐のまま実行するための選択子）。
 ///
 /// `#[non_exhaustive]`: `BinaryElementwiseOp` と同方針。
 #[non_exhaustive]
@@ -721,18 +680,12 @@ pub enum UnaryElementwiseOp {
     Tanh,
 }
 
-/// [`BackendOps::mse_loss`]／[`BackendOps::mse_loss_backward`] の縮約種別
-/// （イシュー #1045・親イシュー #1043「カーネル融合・autodiff 実行モデル
-/// の強化」）。
+/// [`BackendOps::mse_loss`]／[`BackendOps::mse_loss_backward`] の縮約種別。
 ///
-/// `fandhe_ai_autodiff::var::Reduction`（`Mean`／`Sum`）と同一の意味論を
-/// 持つが、`tensor-core` → `autodiff` の逆依存は作れない（本ファイル
-/// 冒頭コメント・`SgdStepConfig` と同じ整理）ため独立した型として定義
-/// する。`autodiff` 側で `impl From<Reduction> for MseReduction` を用意し
-/// 変換する（`var.rs` 参照）。
+/// `fandhe_ai_autodiff::var::Reduction`（`Mean`／`Sum`）と同一の意味論だが、`tensor-core` → `autodiff` の逆依存は
+/// 作れないため独立した型として定義する（`autodiff` 側の `impl From<Reduction> for MseReduction` で変換する。`var.rs` 参照）。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`Activation` と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`Activation` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MseReduction {
@@ -742,19 +695,13 @@ pub enum MseReduction {
     Sum,
 }
 
-/// [`BackendOps::kl_div_loss`]／[`BackendOps::kl_div_loss_backward`] の
-/// `target` 種別（イシュー #1738。親イシュー #1609「損失関数の拡張」）。
+/// [`BackendOps::kl_div_loss`]／[`BackendOps::kl_div_loss_backward`] の `target` 種別。
 ///
-/// PyTorch `nn.KLDivLoss` は既定で `target` を確率（`Probabilities`）
-/// として扱うが、`log_target=True` の場合は `target` を対数確率
-/// （`LogProbabilities`）として受け取る（`Var::kl_div_loss_with_log_target`
-/// 経由）。要素式・backward の `dInput`／`dTarget` 式が異なるため、
-/// [`MseReduction`] とは独立にこの種別で分岐する（縮約種別自体は
-/// [`MseReduction`] を共用する。`Mean`／`Sum` の意味論は KLDiv でも同一
-/// のため）。
+/// PyTorch `nn.KLDivLoss` は既定で `target` を確率（`Probabilities`）として扱うが、`log_target=True` の場合は
+/// 対数確率（`LogProbabilities`）として受け取る（`Var::kl_div_loss_with_log_target` 経由）。要素式・backward の式が
+/// 異なるため、[`MseReduction`] とは独立にこの種別で分岐する（縮約種別は [`MseReduction`] を共用する）。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`MseReduction` と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`MseReduction` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KlDivTarget {
@@ -764,20 +711,13 @@ pub enum KlDivTarget {
     LogProbabilities,
 }
 
-/// [`BackendOps::huber_loss`]／[`BackendOps::huber_loss_backward`] が
-/// 計算する要素損失の種別（イシュー #1739）。`d = pred − target` として
-/// `Huber`（PyTorch `nn.HuberLoss(delta)`）は二次分岐に `0.5·d²`・
-/// 線形分岐に `delta·(|d| − 0.5·delta)` を使う。`SmoothL1`（PyTorch
-/// `nn.SmoothL1Loss(beta)`）は同じ折れ点構造だが二次分岐が
-/// `0.5·d²/beta` に `beta` でスケールされる点のみ異なる（`beta = 1.0`
-/// のとき両者は一致する）。1 個の `Op::HuberLoss`／1 組のカーネルで両者を
-/// 表現するための選択子（`delta`／`beta` はどちらも同じ `f32` 引数
-/// スロットで渡す。呼び出し側の意味論は `delta`／`beta` という呼称の
-/// 違いのみ）。
+/// [`BackendOps::huber_loss`]／[`BackendOps::huber_loss_backward`] が計算する要素損失の種別。`d = pred − target` として
+/// `Huber`（PyTorch `nn.HuberLoss(delta)`）は二次分岐に `0.5·d²`・線形分岐に `delta·(|d| − 0.5·delta)` を使う。
+/// `SmoothL1`（PyTorch `nn.SmoothL1Loss(beta)`）は二次分岐が `0.5·d²/beta` に `beta` でスケールされる点のみ異なる
+/// （`beta = 1.0` で一致）。1 個の `Op::HuberLoss`／1 組のカーネルで両者を表現するための選択子
+/// （`delta`／`beta` は同じ `f32` 引数スロットで渡す）。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`Activation`／`MseReduction`
-/// と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`Activation`／`MseReduction` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HuberKind {
@@ -787,24 +727,16 @@ pub enum HuberKind {
     SmoothL1,
 }
 
-/// [`BackendOps::bce_loss`]／[`BackendOps::bce_loss_backward`] の入力種別
-/// （イシュー #1737。親イシュー #1609「損失関数の拡張」）。
+/// [`BackendOps::bce_loss`]／[`BackendOps::bce_loss_backward`] の入力種別。
 ///
-/// `BCELoss`（PyTorch）は `input` を確率（`[0, 1]`）として扱うのに対し、
-/// `BCEWithLogitsLoss` は `input` を未正規化の logits として受け取り
-/// カーネル内で sigmoid を適用する（`log(sigmoid(x))` を素朴に
-/// `ln(1/(1+exp(-x)))` で計算すると `x` が大きい負値のとき桁落ち・
-/// overflow するため、数値安定な合成式（`x>=0`: `(1-y)·x + ln(1+exp(-x))`、
-/// `x<0`: `-y·x + ln(1+exp(x))`。`max(x,0) - x·y + ln(1+exp(-|x|))` と
-/// 数式として等価だが `x - x·y` の桁落ちを避けるため乗算のみで書く）
-/// を使う。`docs/compat-api-scope.md` §1.2 損失行参照）。両者は forward
-/// の要素式・backward の `dInput` 式が異なるため、[`MseReduction`] とは
-/// 独立にこの入力種別で分岐する（縮約種別自体は [`MseReduction`] を
-/// 共用する。`Mean`／`Sum` の意味論は BCE 系でも同一のため）。
+/// `BCELoss`（PyTorch）は `input` を確率（`[0, 1]`）として扱うのに対し、`BCEWithLogitsLoss` は `input` を未正規化の
+/// logits として受け取りカーネル内で sigmoid を適用する。`ln(1/(1+exp(-x)))` の素朴な計算は `x` が大きい負値のとき
+/// 桁落ち・overflow するため、数値安定な合成式（`x>=0`: `(1-y)·x + ln(1+exp(-x))`、`x<0`: `-y·x + ln(1+exp(x))`。
+/// `x - x·y` の桁落ちを避けるため乗算のみで書く）を使う（`docs/compat-api-scope.md` §1.2 損失行）。
+/// forward の要素式・backward の `dInput` 式が異なるため、[`MseReduction`] とは独立にこの種別で分岐する
+/// （縮約種別は [`MseReduction`] を共用する）。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`Activation`／`MseReduction`
-/// と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`Activation`／`MseReduction` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BceKind {
@@ -815,33 +747,20 @@ pub enum BceKind {
     Logits,
 }
 
-/// [`BackendOps::scatter`] が行う縮約種別（イシュー #1776）。
-/// `torch.scatter`（`Overwrite`）と `torch.scatter_add`（`Add`）の
-/// 差異を 1 メソッドへ集約する（`Var::scatter`／`Var::scatter_add` は
-/// それぞれ本 enum の異なる値で共通実装 `scatter_impl` を呼ぶ）。
+/// [`BackendOps::scatter`] が行う縮約種別。`torch.scatter`（`Overwrite`）と `torch.scatter_add`（`Add`）の差異を
+/// 1 メソッドへ集約する（`Var::scatter`／`Var::scatter_add` は本 enum の異なる値で共通実装 `scatter_impl` を呼ぶ）。
 ///
-/// **`Add` の決定的集約順序・精度契約（実装側が必ず守ること）**:
-/// `index`（同 shape の `src`）を row-major（`Tensor::contiguous()` と
-/// 同じ末尾軸最速の C-order）で走査し、同一出力位置への複数回の書き込み
-/// は「この走査順で逐次加算」した結果とする。出力位置ごとに `f64`
-/// アキュムレータを `input[pos] as f64` で初期化し、走査順に
-/// `acc += src[p] as f64` を適用したうえで、走査完了後に**1 回だけ**
-/// `as f32` へ downcast する（`.claude/rules/coding-rust.md`
-/// 「勾配の長軸縮約」節・要素積を伴わない単純な行方向和と同じ精度
-/// 規律の先取り適用。CUDA は `double` アキュムレータ、Metal は
-/// `crates/backend-metal/src/soft_f64.rs`〈イシュー #1659 で導入済みの
-/// binary64 逐次和ソフトウェアエミュレーション〉が同じ契約を満たす
-/// 既存手段として使える）。`Overwrite` はこの走査順で「最後に処理された
-/// 値」が残る単純代入のため `f64` 昇格は不要。
+/// **`Add` の決定的集約順序・精度契約（実装側が必ず守ること）**: `index`（同 shape の `src`）を row-major
+/// （末尾軸最速の C-order）で走査し、同一出力位置への複数回の書き込みは「この走査順で逐次加算」した結果とする。
+/// 出力位置ごとに `f64` アキュムレータを `input[pos] as f64` で初期化し、走査順に `acc += src[p] as f64` を適用して、
+/// 完了後に**1 回だけ** `as f32` へ downcast する（`.claude/rules/coding-rust.md`「勾配の長軸縮約」節と同じ精度規律。
+/// CUDA は `double`、Metal は `crates/backend-metal/src/soft_f64.rs` の binary64 逐次和エミュレーションで満たせる）。
+/// `Overwrite` は走査順で最後に処理された値が残る単純代入のため `f64` 昇格は不要。
 ///
-/// 本 issue（#1776）の CPU 参照実装（`backend-cpu::gather_scatter`）・
-/// ホストフォールバック（`autodiff::eval::scatter`）はいずれも単一
-/// スレッド逐次ループでこの契約を実装する（並列化は将来の性能最適化
-/// issue のスコープ・`.claude/rules/out-of-scope-tracking.md` 対象）。
+/// CPU 参照実装（`backend-cpu::gather_scatter`）・ホストフォールバック（`autodiff::eval::scatter`）はいずれも
+/// 単一スレッド逐次ループでこの契約を実装する。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`Activation`／`MseReduction`
-/// と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`Activation`／`MseReduction` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScatterReduce {
@@ -853,61 +772,38 @@ pub enum ScatterReduce {
     Add,
 }
 
-/// [`BackendOps::interpolate`] が適用するリサンプリング方式（イシュー
-/// #1757）。現時点では `Nearest`（最近傍）のみ持つが、後続 #1762
-/// （bilinear）が同じ足場（`Op::Interpolate`／`BackendOps::interpolate`）
-/// を共有できるよう enum で受ける設計とする。
+/// [`BackendOps::interpolate`] が適用するリサンプリング方式。複数方式で `Op::Interpolate`／`BackendOps::interpolate` を
+/// 共有できるよう enum で受ける。
 ///
-/// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
-/// `.claude/rules/security.md`）を保つため（`ScatterReduce`／
-/// `Activation` と同方針）。
+/// `#[non_exhaustive]`: 公開 API 非破壊（`.claude/rules/security.md`）を保つため（`ScatterReduce`／`Activation` と同方針）。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InterpolateMode {
-    /// 最近傍（`torch.nn.functional.interpolate(mode='nearest')`／
-    /// `tf.image.resize(method='nearest')` 相当）。添字式は
-    /// `src = (dst * in_size) / out_size`（整数除算＝床。PyTorch
-    /// `mode='nearest'` は `floor(dst * (in/out))` を `f32` で計算する
-    /// ため極端な形状で 1 要素ずれうる差異がある——本 variant は
-    /// float を一切使わない整数演算のみで、3 バックエンド間で
-    /// **構造的に bit 完全一致**する。`nearest-exact`〈`floor((dst+0.5)
-    /// *in/out)`〉は対象外・別 variant として扱う）。
+    /// 最近傍（`torch.nn.functional.interpolate(mode='nearest')` 相当）。添字式は `src = (dst * in_size) / out_size`
+    /// （整数除算＝床）。float を使わない整数演算のみで、3 バックエンド間で**構造的に bit 完全一致**する
+    /// （PyTorch は `floor(dst * (in/out))` を `f32` で計算し、極端な形状で 1 要素ずれうる）。
+    /// `nearest-exact`〈`floor((dst+0.5)*in/out)`〉は対象外。
     Nearest,
-    /// バイリニア（`torch.nn.functional.interpolate(mode='bilinear',
-    /// align_corners=…)`／`tf.image.resize(method='bilinear')` 相当。
-    /// イシュー #1762）。空間軸は**ちょうど 2 軸**（`size.len() == 2`。
-    /// 末尾 2 軸 = `(H, W)`）限定——1 次元 `linear`／3 次元
-    /// `trilinear`／`bicubic` は対象外（[`crate::ops_shape::
-    /// interpolate_out_shape_for_mode`] が rank 違反を
-    /// `ShapeError::RankMismatch` で拒否する）。
+    /// バイリニア（`torch.nn.functional.interpolate(mode='bilinear', align_corners=…)` 相当）。空間軸は**ちょうど 2 軸**
+    /// （`size.len() == 2`。末尾 2 軸 = `(H, W)`）限定。1 次元 `linear`／3 次元 `trilinear`／`bicubic` は対象外
+    /// （[`crate::ops_shape::interpolate_out_shape_for_mode`] が rank 違反を `ShapeError::RankMismatch` で拒否する）。
     ///
-    /// 各出力位置は 4 個の入力近傍（`(y0,x0)`／`(y0,x1)`／`(y1,x0)`／
-    /// `(y1,x1)`）を線形重み付けして合成する（`Nearest` と異なり
-    /// 算術を含む）。座標・重みの単一情報源は
-    /// [`crate::interpolate::bilinear_src_coord`]（`autodiff::eval`・
-    /// `backend-cpu`・`backend-metal::interpolate_model` が共有する）。
+    /// 各出力位置は 4 個の入力近傍（`(y0,x0)`／`(y0,x1)`／`(y1,x0)`／`(y1,x1)`）を線形重み付けして合成する
+    /// （`Nearest` と異なり算術を含む）。座標・重みの単一情報源は [`crate::interpolate::bilinear_src_coord`]。
     ///
-    /// `scale = align_corners ? (in-1)/(out-1) : in/out`（`out<=1` の
-    /// `align_corners=true` は `scale=0`。PyTorch
-    /// `area_pixel_compute_scale` 相当）:
-    /// - `align_corners=false`: `src = (dst + 0.5) * scale - 0.5`
-    ///   （`src < 0` は `0` へクランプ）
+    /// `scale = align_corners ? (in-1)/(out-1) : in/out`（`out<=1` の `align_corners=true` は `scale=0`。
+    /// PyTorch `area_pixel_compute_scale` 相当）:
+    /// - `align_corners=false`: `src = (dst + 0.5) * scale - 0.5`（`src < 0` は `0` へクランプ）
     /// - `align_corners=true`: `src = dst * scale`
     ///
-    /// `i0 = min(floor(src), in_size-1)`・`i1 = min(i0+1, in_size-1)`・
-    /// `lambda1 = src - i0`（`src` をクランプした後の差。境界・
-    /// `in_size==1` では `lambda1=0`）。ブレンドは
-    /// `out = lerp(lerp(v00,v01,l1x), lerp(v10,v11,l1x), l1y)` を
+    /// `i0 = min(floor(src), in_size-1)`・`i1 = min(i0+1, in_size-1)`・`lambda1 = src - i0`（クランプ後の差。
+    /// 境界・`in_size==1` では `lambda1=0`）。ブレンドは `out = lerp(lerp(v00,v01,l1x), lerp(v10,v11,l1x), l1y)` を
     /// `fma` で構成する固定式順序（[`crate::interpolate`] doc 参照）。
     ///
-    /// **受入契約は REQ-2 統一複合判定**（相対誤差 1e-3 未満 または
-    /// 絶対誤差 1e-5 未満。`fandhe_ai_backend_cpu::parity::
-    /// assert_parity`）であり `Nearest` のような bit 完全一致は
-    /// 断言しない——NVRTC の `fmad` 既定契約（上書き禁止。
-    /// `.claude/rules/coding-rust.md`）により GPU 側カーネルの丸めが
-    /// Rust ホスト参照実装と一致しない可能性があるため。Rust 実装
-    /// 同士（CPU ネイティブ ⟷ ホスト参照・Metal 逐語モデル ⟷ CPU）は
-    /// 引き続き bit 完全一致を検証する。
+    /// **受入契約は REQ-2 統一複合判定**（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`assert_parity`）で、`Nearest` の
+    /// ような bit 完全一致は断言しない（NVRTC の `fmad` 既定契約〈`.claude/rules/coding-rust.md`〉により GPU 側の丸めが
+    /// ホスト参照実装と一致しない可能性があるため）。Rust 実装同士（CPU ⟷ ホスト参照・Metal 逐語モデル ⟷ CPU）は
+    /// bit 完全一致を検証する。
     Bilinear {
         /// `true` なら入力・出力の四隅を一致させる（PyTorch
         /// `align_corners=True` 相当）。`false`（既定的に使われる値。
@@ -916,7 +812,7 @@ pub enum InterpolateMode {
         align_corners: bool,
     },
     /// 最近傍・半ピクセルオフセット版（`torch.nn.functional.
-    /// interpolate(mode='nearest-exact')` 相当。イシュー #2152）。
+    /// interpolate(mode='nearest-exact')` 相当）。
     /// 添字式は `src = min(floor((dst+0.5)*in/out), in-1)`（float を
     /// 使わない整数専用の等価式。単一情報源は [`crate::interpolate::
     /// nearest_exact_src_coord`]）。`Nearest`（`src = (dst*in)/out`）
@@ -926,7 +822,7 @@ pub enum InterpolateMode {
     NearestExact,
     /// 領域平均（`torch.nn.functional.interpolate(mode='area')`／
     /// `tf.image.resize(method='area')` 相当。adaptive average
-    /// pooling と同型。イシュー #2152）。空間軸は任意（1..=rank）。
+    /// pooling と同型）。空間軸は任意（1..=rank）。
     /// 各出力位置の窓は [`crate::ops_shape::adaptive_window`]（forward
     /// ・backward 共有の単一情報源）が定める `[start, end)` で、窓内
     /// 平均は `f64` アキュムレータで蓄積し最後に 1 回だけ `f32` へ
@@ -935,7 +831,7 @@ pub enum InterpolateMode {
     /// （PyTorch と同じ——窓の定義自体が入出力比から決まるため）。
     Area,
     /// 線形（1 軸。`torch.nn.functional.interpolate(mode='linear')`
-    /// 相当。イシュー #2152）。空間軸は**ちょうど 1 軸**
+    /// 相当）。空間軸は**ちょうど 1 軸**
     /// （[`crate::ops_shape::interpolate_out_shape_for_mode`] が
     /// `size.len() != 1` を `ShapeError::RankMismatch` で拒否する）。
     /// 座標は [`crate::interpolate::bilinear_src_coord`]（1 軸分の
@@ -946,7 +842,7 @@ pub enum InterpolateMode {
         align_corners: bool,
     },
     /// 三線形（3 軸。`torch.nn.functional.interpolate(mode=
-    /// 'trilinear')` 相当。イシュー #2152）。空間軸は**ちょうど 3 軸**
+    /// 'trilinear')` 相当）。空間軸は**ちょうど 3 軸**
     /// （`(D, H, W)`）。8 個の入力近傍を [`crate::interpolate::
     /// trilinear_blend`]（`z0`／`z1` 面をそれぞれ `bilinear_blend` で
     /// 合成し `linear_blend` で z 軸方向に結ぶ固定順序）で合成する。
@@ -955,7 +851,7 @@ pub enum InterpolateMode {
         align_corners: bool,
     },
     /// 双三次（2 軸・16 tap。`torch.nn.functional.interpolate(mode=
-    /// 'bicubic')` 相当。イシュー #2152）。空間軸は**ちょうど 2 軸**
+    /// 'bicubic')` 相当）。空間軸は**ちょうど 2 軸**
     /// （`(H, W)`）。cubic convolution（`A = -0.75`。PyTorch と同一
     /// 係数）の 4-tap を x／y 軸それぞれに適用する（単一情報源は
     /// [`crate::interpolate::bicubic_src_taps`]／[`crate::interpolate::
@@ -971,8 +867,7 @@ pub enum InterpolateMode {
 }
 
 /// [`BackendOps::captured_segment_key`]／[`BackendOps::run_captured_sgd_step_segment`]
-/// が扱う 1 個のデバイスバッファの識別子（イシュー #1349・親 #1348・
-/// ルート #1341 → #1269）。
+/// が扱う 1 個のデバイスバッファの識別子。
 ///
 /// CUDA Graph capture は「同じアドレス・同じ要素数のバッファへ、同じ
 /// カーネル引数で launch する」ことを再利用の前提とする（`docs/
@@ -992,7 +887,7 @@ pub struct SegmentResource {
     pub numel: usize,
 }
 
-/// capture 済み CUDA Graph の再利用可否を判定するキー（イシュー #1349）。
+/// capture 済み CUDA Graph の再利用可否を判定するキー。
 ///
 /// `generation` はバックエンドの poison 状態機械の世代
 /// （`backend-cuda::context_cache::current_generation` 等）と一致させる
@@ -1018,8 +913,8 @@ pub struct SegmentKey {
 }
 
 /// [`BackendOps::run_captured_sgd_step_segment`] が実際に capture したか、
-/// 既存の graph を再生（replay）しただけかを呼び出し元へ伝える（イシュー
-/// #1349。呼び出し元の launch 回数計測・テストでの制御フロー検証に使う）。
+/// 既存の graph を再生（replay）しただけかを呼び出し元へ伝える（呼び出し元の launch 回数計測・
+/// テストでの制御フロー検証に使う）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentRun {
     /// 新規に stream capture → instantiate → 初回 launch した。
@@ -1028,7 +923,7 @@ pub enum SegmentRun {
     Replayed,
 }
 
-/// [`TrainChainCapturePlan`] の 1 層分の記述（イシュー #3260）。`w_offset`・`bias_offset` は
+/// [`TrainChainCapturePlan`] の 1 層分の記述。`w_offset`・`bias_offset` は
 /// 連結パラメータバッファ（`params`）内の要素オフセットで、weight の形状は `[k, n]`、bias は `[n]`。
 /// 活性化は `DeviceParamStore::train_step_device_chain` と同じく、最後の層以外が
 /// [`Activation::Relu`]・最後の層が [`Activation::None`] に限られる（呼び出し元が検証済み）。
@@ -1047,7 +942,7 @@ pub struct TrainChainCaptureLayer {
 }
 
 /// 非 capture の学習チェーン（複数の driver 呼び出しの列）が実行中であることを、バックエンドの
-/// Graph capture 排他機構へ表明する RAII スコープ（イシュー #3596）。
+/// Graph capture 排他機構へ表明する RAII スコープ。
 /// [`BackendOps::begin_device_chain_scope`] が返し、drop で排他区間が終わる。
 ///
 /// 呼び出し元は autodiff の `DeviceParamStore::train_step_device_chain` のみ。CUDA はスコープの
@@ -1098,10 +993,9 @@ impl std::fmt::Debug for DeviceChainScope {
 }
 
 /// [`BackendOps::train_chain_captured`] に渡す、学習 1 step 全体（forward・MSE・backward・SGD）が
-/// 触れる全リソースの束（イシュー #3260。決定記録 `docs/backend-cuda-graph-step-capture-design.md`
-/// §8）。任意クロージャを受け取らず触れるバッファを全て明示する固定形にするのは、
-/// `run_captured_sgd_step_segment` の codex-review P0 指摘（区間本体がリソース一覧に無い
-/// バッファへ触れる抜け道の排除。§4.3）と同じ理由による。
+/// 触れる全リソースの束（決定記録 `docs/backend-cuda-graph-step-capture-design.md` §8）。
+/// 任意クロージャを受け取らず触れるバッファを全て明示する固定形にするのは、`run_captured_sgd_step_segment` と同じ理由
+/// （区間本体がリソース一覧に無いバッファへ触れる抜け道の排除。§4.3）による。
 ///
 /// 配列系フィールドの並びは `DeviceParamStore` の `TrainChainBufs` と同じ: `outs` は層順、
 /// `d_input`（`[k, m]`）と `masked`（`[m, k]`）は層 `n-1, n-2, .., 1` の順（生成順）。
@@ -1136,16 +1030,12 @@ pub struct TrainChainCapturePlan<'a> {
     pub token: &'a DispatchFailureCell,
 }
 
-/// [`BackendOps::gemm_checksum`] の読み戻しモード（イシュー #1339）。
+/// [`BackendOps::gemm_checksum`] の読み戻しモード。
 ///
-/// framework-compare の gemm 計測窓では、GEMM 出力 `C = A@B` を毎反復
-/// ホストへ D2H した上で「縮退検出用の全要素和（checksum）」をホスト側
-/// `f64` 逐次和で求め直しており、`docs/perf/cuda-gemm-reuse-phase-
-/// breakdown.md`・`metal-gemm-reuse-phase-breakdown.md` の実測でこの
-/// `host_copy`＋`checksum` の 2 段がハーネス計測窓の 66〜75% を占める
-/// ことが確定した（イシュー #1338 承認）。本 enum は「毎反復は checksum
-/// のみ 8 バイト読み戻す」（`ChecksumOnly`）か「加えて `C` 自体もホストへ
-/// download する」（`WithOutput`。末尾反復の parity 検証用）かを選ぶ。
+/// framework-compare の gemm 計測窓では、GEMM 出力 `C = A@B` の D2H とホスト側 `f64` 逐次和による checksum の 2 段が
+/// 計測窓の 66〜75% を占める（`docs/perf/cuda-gemm-reuse-phase-breakdown.md`・`metal-gemm-reuse-phase-breakdown.md`）。
+/// 本 enum は「毎反復は checksum のみ 8 バイト読み戻す」（`ChecksumOnly`）か「加えて `C` 自体もホストへ download する」
+/// （`WithOutput`。末尾反復の parity 検証用）かを選ぶ。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumReadout {
@@ -1170,9 +1060,8 @@ pub struct GemmChecksum {
     pub output: Option<Tensor<f32>>,
 }
 
-/// [`BackendOps::linalg_qr`] の戻り値（イシュー #1621。`docs/
-/// autodiff-linalg-design.md`）。`torch.linalg.qr(mode="reduced")` と
-/// 同じ reduced QR（`A: [m,n]` → `q: [m,k]`・`r: [k,n]`、`k = min(m,n)`）。
+/// [`BackendOps::linalg_qr`] の戻り値（設計 `docs/autodiff-linalg-design.md`）。
+/// `torch.linalg.qr(mode="reduced")` と同じ reduced QR（`A: [m,n]` → `q: [m,k]`・`r: [k,n]`、`k = min(m,n)`）。
 /// `r` の対角は非負に正規化する（`fandhe_ai_autodiff::eval::linalg`
 /// と本クレートの実装が同一符号規約を採る契約。設計文書 §3.5「符号・
 /// ゲージ規約」）。フィールドは `pub`（`MseReduction`／`Activation` の
@@ -1186,7 +1075,7 @@ pub struct QrFactors {
     pub r: Tensor<f32>,
 }
 
-/// [`BackendOps::linalg_svd`] の戻り値（イシュー #1621）。
+/// [`BackendOps::linalg_svd`] の戻り値。
 /// `torch.linalg.svd(A, full_matrices=False)` と同じ reduced SVD
 /// （`A: [m,n]` → `u: [m,k]`・`s: [k]`・`vh: [k,n]`、`k = min(m,n)`）。
 /// `s` は降順（同値は安定ソート）に正規化する契約（設計文書 §3.5）。
@@ -1200,9 +1089,8 @@ pub struct SvdFactors {
     pub vh: Tensor<f32>,
 }
 
-/// [`BackendOps::linalg_eigh`] の戻り値（イシュー #2150。`docs/
-/// autodiff-linalg-ops-decision.md`）。`torch.linalg.eigh(UPLO='L')` と
-/// 同じ対称固有値分解（`A: [n,n]` → `eigenvalues: [n]`〈昇順〉・
+/// [`BackendOps::linalg_eigh`] の戻り値（設計 `docs/autodiff-linalg-ops-decision.md`）。
+/// `torch.linalg.eigh(UPLO='L')` と同じ対称固有値分解（`A: [n,n]` → `eigenvalues: [n]`〈昇順〉・
 /// `eigenvectors: [n,n]`〈列が固有ベクトル〉）。各固有ベクトル列は
 /// 最大絶対値成分（同値は最小添字）が正になるよう符号を正規化する
 /// 契約（`fandhe_ai_autodiff::eval::linalg` と本クレートの実装が同一
@@ -1215,7 +1103,7 @@ pub struct EighFactors {
     pub eigenvectors: Tensor<f32>,
 }
 
-/// [`BackendOps::linalg_slogdet`] の戻り値（イシュー #2150）。
+/// [`BackendOps::linalg_slogdet`] の戻り値。
 /// `torch.linalg.slogdet` と同じ `(sign, log|det A|)` の組
 /// （`A: [n,n]` → ともにスカラー `[]`）。
 #[derive(Debug, Clone)]
@@ -1227,8 +1115,7 @@ pub struct SlogdetFactors {
 }
 
 /// [`BackendOps::linalg_matrix_norm`] が計算する行列ノルムの種類
-/// （イシュー #1621。`torch.linalg.matrix_norm` の `ord` 引数のうち
-/// facade が対応する 5 種）。
+/// （`torch.linalg.matrix_norm` の `ord` 引数のうち facade が対応する 5 種）。
 ///
 /// `#[non_exhaustive]`: 公開 API 非破壊（ガードレール条件・
 /// `.claude/rules/security.md`）を保つため（`Activation`／`MseReduction`
@@ -1250,7 +1137,7 @@ pub enum MatrixNormOrd {
 }
 
 /// [`BackendOps::vector_norm`] が計算するベクトルノルムの種類
-/// （イシュー #1723。`torch.norm`／`tf.norm` の L1／L2 相当。
+/// （`torch.norm`／`tf.norm` の L1／L2 相当。
 /// [`MatrixNormOrd`] と対をなすがこちらは軸方向縮約〈`dim:
 /// Option<usize>`〉を持つ点が異なるため別 enum とする）。
 ///
@@ -1266,20 +1153,20 @@ pub enum VectorNormOrd {
     L2,
 }
 
-/// [`BackendOps::gru_backward`] の戻り値型エイリアス（イシュー #1647）。
+/// [`BackendOps::gru_backward`] の戻り値型エイリアス。
 /// `(d_pre_i, d_pre_h, dh_prev_direct)`（順に `[B, 3H]`・`[B, 3H]`・
 /// `[B, H]`）。`clippy::type_complexity` 回避のための命名（doc は
 /// `gru_backward` 側に集約する）。
 pub type GruBackwardOutput = (Tensor<f32>, Tensor<f32>, Tensor<f32>);
 
-/// [`BackendOps::layer_norm_backward`] の戻り値型エイリアス（イシュー
-/// #1950）。`(dx, dw, db)`（`dx` は shape 恒等・`dw`／`db` は
+/// [`BackendOps::layer_norm_backward`] の戻り値型エイリアス。
+/// `(dx, dw, db)`（`dx` は shape 恒等・`dw`／`db` は
 /// `weight`／`has_bias` に応じて `Some`／`None`）。[`GruBackwardOutput`]
 /// と同じ `clippy::type_complexity` 回避のための命名（doc は
 /// `layer_norm_backward` 側に集約する）。
 pub type LayerNormBackwardOutput = (Tensor<f32>, Option<Tensor<f32>>, Option<Tensor<f32>>);
 
-/// [`BackendOps::unique_ext`] の戻り値型（イシュー #2153・親 #2131）。
+/// [`BackendOps::unique_ext`] の戻り値型。
 /// `torch.unique`（`return_inverse`／`return_counts`／`dim` 指定）・
 /// `torch.unique_consecutive` を合わせた拡張版 unique の出力を常に
 /// 3 出力（`values`・`inverse`・`counts`）として返す（呼び出し元が
@@ -1302,10 +1189,10 @@ pub struct UniqueExtOutput {
 }
 
 /// [`BackendOps::relu_backward_mask_device`] が `g` の格納形をどう読むか
-/// （イシュー #3218・設計 `docs/train-step-resident-parts-design.md` §3）。
+/// （設計 `docs/train-step-resident-parts-design.md` §3）。
 /// `RowMajor` は格納形をそのまま、`Transposed` は格納 `[r, c]` を論理
-/// `[c, r]` として転置して読む。行列系のデバイス常駐 API（#3220・#3221・
-/// #3223）が共有する。`#[non_exhaustive]` のため追加は非破壊。
+/// `[c, r]` として転置して読む。行列系のデバイス常駐 API が共有する。
+/// `#[non_exhaustive]` のため追加は非破壊。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMatrixLayout {
@@ -1315,7 +1202,7 @@ pub enum DeviceMatrixLayout {
     Transposed,
 }
 
-/// 常駐チェーンの Embedding backward（[`BackendOps::embedding_backward_device_tracked`]。イシュー #4388）が
+/// 常駐チェーンの Embedding backward（[`BackendOps::embedding_backward_device_tracked`]）が
 /// 書く勾配の置き場。`grad[offset .. offset + num_embeddings * D)` が重み `[V, D]` の勾配範囲で、
 /// `padding_idx` の行は 0 に上書きする（`Var::embedding` の VJP と同じ意味論）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1344,110 +1231,71 @@ pub trait BackendOps {
     /// エラーメッセージで識別するために使う）。
     fn device(&self) -> Device;
 
-    /// このバックエンドの [`MemoryOps`]（確保・アップロード・ダウンロード）
-    /// 実装への参照（イシュー #935・`docs/device-resident-update-design.md`
-    /// §3.1）。
+    /// このバックエンドの [`MemoryOps`]（確保・アップロード・ダウンロード）実装への参照。
+    /// 設計: `docs/device-resident-update-design.md` §3.1。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は `None`（`MemoryOps` を持たない）。`BackendOps` を
-    /// `MemoryOps` の supertrait にする案（`buffer.rs` モジュール冒頭
-    /// コメント旧稿）は crates.io 公開済み trait への破壊的変更となる
-    /// ため不採用と確定した（設計文書 §3.1）。本デフォルトメソッド追加は
-    /// `gemm_bias_act`／`run_fused` と同じ非破壊拡張パターン（`BackendOps`
-    /// を実装する外部クレートは何もしなくても既存実装のままコンパイル
-    /// が通る）。
+    /// 既定は `None`（`MemoryOps` を持たない）。`BackendOps` を `MemoryOps` の supertrait にする案は公開済み trait への
+    /// 破壊的変更となるため不採用（設計 §3.1）。`gemm_bias_act`／`run_fused` と同じ非破壊拡張で、外部クレートの既存実装は
+    /// そのままコンパイルが通る。
     ///
-    /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore::new` が
-    /// `tape.ops().memory_ops()` を呼び、`None` の場合は
-    /// [`BackendError::Unsupported`] としてデバイス常駐パラメータ更新を
-    /// 拒否する（fail-closed。「`memory_ops()` を呼ぶフォールバック合成は
-    /// 設けない」という設計文書 §3.2 改訂の確定事項に従い、`Some` を返す
-    /// バックエンドのみがこの経路をサポートする）。CPU／CUDA／Metal の 3
-    /// バックエンドはいずれも本デフォルトを `Some(self)` へオーバーライド
-    /// する（各バックエンドクレートの `ops.rs` 参照）。
+    /// `DeviceParamStore::new`（`fandhe_ai_autodiff::optim::device_store`）が `tape.ops().memory_ops()` を呼び、`None` なら
+    /// [`BackendError::Unsupported`] としてデバイス常駐パラメータ更新を拒否する（fail-closed。`memory_ops()` を呼ぶ
+    /// フォールバック合成は設けない。設計 §3.2）。CPU／CUDA／Metal は `Some(self)` へオーバーライドする。
     fn memory_ops(&self) -> Option<&dyn MemoryOps> {
         None
     }
 
-    /// `f64` 演算本体（[`TypedOps<f64>`]）への capability accessor
-    /// （イシュー #1687・`docs/backend-dtype-dispatch-design.md`）。
+    /// `f64` 演算本体（[`TypedOps<f64>`]）への capability accessor（設計 `docs/backend-dtype-dispatch-design.md`）。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は `None`（f64 演算未対応。fail-closed）。`memory_ops` と同じ
-    /// 非破壊拡張パターンで、`BackendOps` を実装する外部クレートは何も
-    /// しなくても既存実装のままコンパイルが通る。CPU 実装は #1697 が
-    /// `Some(self)` へオーバーライドする。
+    /// 既定は `None`（f64 演算未対応。fail-closed）。`memory_ops` と同じ非破壊拡張で、外部クレートの既存実装は
+    /// そのままコンパイルが通る。CPU 実装は `Some(self)` へオーバーライドする。
     fn typed_ops_f64(&self) -> Option<&dyn TypedOps<f64>> {
         None
     }
 
-    /// `half::f16` 演算本体（[`TypedOps<f16>`]）への capability accessor。
-    /// 同上のデフォルト（`None`）。CPU 実装は #1698 が担当する。
+    /// `half::f16` 演算本体（[`TypedOps<f16>`]）への capability accessor。同上のデフォルト（`None`）。
     fn typed_ops_f16(&self) -> Option<&dyn TypedOps<f16>> {
         None
     }
 
-    /// `half::bf16` 演算本体（[`TypedOps<bf16>`]）への capability
-    /// accessor。同上のデフォルト（`None`）。CPU 実装は #1699 が担当する。
+    /// `half::bf16` 演算本体（[`TypedOps<bf16>`]）への capability accessor。同上のデフォルト（`None`）。
     fn typed_ops_bf16(&self) -> Option<&dyn TypedOps<bf16>> {
         None
     }
 
-    /// dtype 変換カーネル（[`CastOps`]）への capability accessor
-    /// （イシュー #1750・`docs/tensor-core-cast-design.md`）。
+    /// dtype 変換カーネル（[`CastOps`]）への capability accessor（設計 `docs/tensor-core-cast-design.md`）。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は `None`（cast 未対応。`crate::cast::cast_from_f32`／
-    /// `cast_to_f32`〈ホスト参照実装〉へフォールバックする契約は
-    /// `autodiff` 側のヘルパーが担う）。`typed_ops_f64` 等と同じ
-    /// 非破壊拡張パターンで、`BackendOps` を実装する外部クレートは
-    /// 何もしなくても既存実装のままコンパイルが通る。CPU 実装は
-    /// 本イシューが `Some(self)` へオーバーライドする
-    /// （`backend-cpu::cast::CastOps` 実装参照）。
+    /// 既定は `None`（cast 未対応。`crate::cast::cast_from_f32`／`cast_to_f32`〈ホスト参照実装〉へのフォールバックは
+    /// `autodiff` 側のヘルパーが担う）。`typed_ops_f64` 等と同じ非破壊拡張で、外部クレートの既存実装はそのままコンパイルが通る。
+    /// CPU 実装は `Some(self)` へオーバーライドする（`backend-cpu::cast::CastOps` 参照）。
     fn cast_ops(&self) -> Option<&dyn CastOps> {
         None
     }
 
-    /// SGD の 1 パラメータ分の更新をデバイス上で in-place に実行する
-    /// （イシュー #935・`docs/device-resident-update-design.md` §3.2）。
+    /// SGD の 1 パラメータ分の更新をデバイス上で in-place に実行する。設計: `docs/device-resident-update-design.md` §3.2。
     ///
-    /// `param`／`grad`／`velocity`（momentum 有効時のみ）はいずれも
-    /// このバックエンド自身が確保した [`DeviceBuffer<f32>`]
-    /// （[`MemoryOps::alloc_zeroed`]／[`MemoryOps::upload`] の戻り値）を
-    /// 要求する契約。呼び出し元（`fandhe_ai_autodiff::optim::device_store::
-    /// DeviceParamStore::step`）は毎ステップ `grad` のみをアップロードし
-    /// `param`／`velocity` は前ステップから使い回すことで、param の
-    /// ホスト再アップロードを排除する（本イシューの受け入れ条件）。
+    /// `param`／`grad`／`velocity`（momentum 有効時のみ）はいずれもこのバックエンド自身が確保した [`DeviceBuffer<f32>`]
+    /// （[`MemoryOps::alloc_zeroed`]／[`MemoryOps::upload`] の戻り値）を要求する。呼び出し元（`DeviceParamStore::step`）は
+    /// 毎ステップ `grad` のみをアップロードし、`param`／`velocity` は前ステップから使い回す。
+    /// 呼び出し元は全パラメータを連結した単一バッファ（shape `[total_numel]`）で `step()` ごとに 1 回だけ呼ぶ
+    /// （`sgd_step_device_tracked` 経由。本メソッドは要素単位で shape 非依存）。
     ///
-    /// **呼び出し元は全パラメータを連結した単一バッファで 1 回だけ呼ぶ**
-    /// （イシュー #1023「パラメータ横断の単一連結バッファ化」）。
-    /// `param`／`grad`／`velocity` はいずれもパラメータ数だけ個別に渡す
-    /// のではなく、`DeviceParamStore` が全パラメータを 1 本の shape
-    /// `[total_numel]` バッファへ連結して常駐させ、`step()` ごとに本
-    /// メソッド（`sgd_step_device_tracked` 経由）を 1 回だけ起動する。
-    /// 本メソッド自体は要素単位で shape 非依存に定義されているため、
-    /// この呼び出し規約変更はシグネチャ・カーネル実装（CPU／CUDA／
-    /// Metal のいずれも）に一切変更を要求しない。
-    ///
-    /// 更新式は `fandhe_ai_autodiff::optim::sgd`（`Sgd::step` ホスト参照
-    /// 実装）と同一の項順序（weight_decay → momentum〈`is_first_step` で
-    /// `b ← g` 分岐〉→ nesterov → 減算）を 3 バックエンドで揃える契約
-    /// （設計文書 §5.2）。カーネル境界検査は省略しない（REQ-8・
-    /// `.claude/rules/coding-rust.md`）。
+    /// 更新式は `fandhe_ai_autodiff::optim::sgd`（`Sgd::step` ホスト参照実装）と同一の項順序
+    /// （weight_decay → momentum〈`is_first_step` で `b ← g` 分岐〉→ nesterov → 減算）を 3 バックエンドで揃える契約
+    /// （設計 §5.2）。カーネル境界検査は省略しない（REQ-8・`.claude/rules/coding-rust.md`）。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed
-    /// （`memory_ops()` を呼ぶフォールバック合成は設けない。設計文書
-    /// §3.2 改訂）。CPU／CUDA／Metal はこのデフォルトを実カーネルで
-    /// オーバーライドする。
+    /// 常に [`BackendError::Unsupported`]（fail-closed。`memory_ops()` を呼ぶフォールバック合成は設けない）。
+    /// CPU／CUDA／Metal は実カーネルでオーバーライドする。
     ///
     /// # エラー
-    /// - `param`／`grad`／`velocity` のいずれかがこのバックエンドの
-    ///   ハンドル型へダウンキャストできない・デバイスが一致しない →
-    ///   [`BackendError::DeviceMismatch`]
+    /// - `param`／`grad`／`velocity` のいずれかがこのバックエンドのハンドル型へダウンキャストできない・デバイスが一致しない
+    ///   → [`BackendError::DeviceMismatch`]
     /// - shape が一致しない → [`BackendError::ShapeMismatch`]
-    /// - `config.momentum != 0.0` なのに `velocity` が `None` →
-    ///   [`BackendError::Unsupported`]
+    /// - `config.momentum != 0.0` なのに `velocity` が `None` → [`BackendError::Unsupported`]
     fn sgd_step_device(
         &self,
         _param: &mut DeviceBuffer<f32>,
@@ -1460,52 +1308,26 @@ pub trait BackendOps {
         ))
     }
 
-    /// [`BackendOps::sgd_step_device`] と同型だが、Metal のコマンド
-    /// バッファ共有（イシュー #1017・`docs/backend-metal-command-
-    /// batching-design.md`）向けに共有失敗トークン
-    /// [`DispatchFailureCell`] を追加引数として受け取る非破壊拡張
-    /// （`gemm_bias_act`／`run_fused` と同じ「デフォルトメソッド追加」
-    /// パターン。`BackendOps` の SemVer 非破壊拡張）。
+    /// [`BackendOps::sgd_step_device`] と同型だが、Metal のコマンドバッファ共有向けに共有失敗トークン
+    /// [`DispatchFailureCell`] を追加引数として受け取る非破壊拡張（`gemm_bias_act`／`run_fused` と同じパターン）。
+    /// 設計: `docs/backend-metal-command-batching-design.md`。
     ///
     /// # デフォルト実装
-    /// 既定は `token` を無視して [`BackendOps::sgd_step_device`] へ
-    /// そのまま委譲する。CPU は dispatch ごとに同期実行するため実行時
-    /// エラーが呼び出し元に即座に返り、遅延失敗トークンを必要としない
-    /// （このデフォルトのままでよい）。CUDA はイシュー #1013
-    /// （`docs/backend-cuda-async-execution-design.md` §5）でカーネル
-    /// 起動直後の都度 `synchronize()` を除去し非同期実行契約へ移行した
-    /// が、本 `token`（`DispatchFailureCell`）は使わずオーバーライドも
-    /// しない（このデフォルトのまま）。`backend-cuda::context_cache` は
-    /// ordinal 単位の poison 状態機械（`begin_driver_call`／
-    /// `observe_driver_result`／`observe_cuda_result`／`is_poisoned`。
-    /// 単一ストリームの FIFO 順序保証を前提に sticky エラー観測時点で
-    /// ordinal を poison する設計）を備え、PR #1064（イシュー #1013 の
-    /// codex-review P0 指摘への対応）で `backend-cuda::ops`／
-    /// `backend-cuda::memory` の `BackendOps`／`MemoryOps` 実装境界
-    /// （`with_driver_call` ヘルパー）へ結線済みである
-    /// （`docs/backend-cuda-async-execution-design.md` §12）。
-    /// これにより、`sgd_step_device` 自身のカーネル起動が sticky な
-    /// 実行時エラーを引き起こした場合、その ordinal 上で最初に
-    /// `observe_cuda_result` が観測した時点（同一ステップの起動自体・
-    /// 別の同一ステップ内 driver 呼び出し・または別テンソル演算の
-    /// いずれか）で poison 化され、以降の `sgd_step_device` 呼び出しは
-    /// `begin_driver_call` の拒否により `Err` を返す。`DeviceParamStore::
-    /// step` は `sgd_step_device_tracked` が返す `Err` を常に
-    /// `poisoned.store(true, ..)` へ変換する（`device_store.rs`
-    /// `step` 実装参照）ため、この `Err` は必ず `StorePoisoned` への
-    /// 自己遷移につながる。ただし検出は「次に同一 ordinal 上で
-    /// driver 呼び出しが起きた時点」に限られ、poison からの**回復**
-    /// （`context_cache::invalidate_with` の呼び出し）は #1062 へ
-    /// 引き継いだままである。Metal のみ
-    /// `backend-metal::ops::MetalBackendOps` がオーバーライドし、
-    /// `MetalContext::encode` と**同一ロック区間で** `token` をバッチへ
-    /// 登録する（encode と登録の間に別スレッドの `synchronize` が
-    /// 割り込む競合を防ぐ。設計文書 §3.7 (2)）。
+    /// `token` を無視して [`BackendOps::sgd_step_device`] へ委譲する。CPU は dispatch ごとに同期実行するため
+    /// 実行時エラーが即座に返り、遅延失敗トークンを必要としない。CUDA も非同期実行契約
+    /// （`docs/backend-cuda-async-execution-design.md` §5）で `token` を使わずオーバーライドしない。代わりに
+    /// `backend-cuda::context_cache` の ordinal 単位 poison 状態機械（`begin_driver_call`／`observe_driver_result`／
+    /// `observe_cuda_result`／`is_poisoned`。単一ストリームの FIFO 順序を前提に sticky エラーの観測時点で ordinal を
+    /// poison する）が、`BackendOps`／`MemoryOps` 実装境界（`with_driver_call`。同 §12）に結線されている。
+    /// カーネル起動が sticky エラーを起こすと、その ordinal 上で最初に `observe_cuda_result` が観測した時点で poison 化され、
+    /// 以降の `sgd_step_device` は `begin_driver_call` の拒否で `Err` を返す。検出は次に同一 ordinal で driver 呼び出しが
+    /// 起きた時点に限られ、poison からの回復（`context_cache::invalidate_with`）は別途扱う。
+    /// `DeviceParamStore::step` はこの `Err` を常に `poisoned.store(true, ..)` へ変換して `StorePoisoned` へ自己遷移する。
     ///
-    /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore::step`
-    /// が呼び出し元となり、自身が保持する `failure_token` を渡す
-    /// （4 つの状態機械エントリ全てが `token.is_set()` を検査して
-    /// 自己 poison する。`device_store.rs` モジュール冒頭コメント参照）。
+    /// Metal のみ `backend-metal::ops::MetalBackendOps` がオーバーライドし、`MetalContext::encode` と**同一ロック区間で**
+    /// `token` をバッチへ登録する（encode と登録の間に別スレッドの `synchronize` が割り込む競合を防ぐ。設計 §3.7 (2)）。
+    /// 呼び出し元は `DeviceParamStore::step` で、自身が保持する `failure_token` を渡す
+    /// （4 つの状態機械エントリ全てが `token.is_set()` を検査して自己 poison する。`device_store.rs` モジュール冒頭コメント参照）。
     fn sgd_step_device_tracked(
         &self,
         param: &mut DeviceBuffer<f32>,
@@ -1517,34 +1339,22 @@ pub trait BackendOps {
         self.sgd_step_device(param, grad, velocity, config)
     }
 
-    /// デバイス常駐パラメータへ Adam／AdamW 1 step を in-place 適用する
-    /// （イシュー #1959・`docs/device-resident-update-design.md`）。
+    /// デバイス常駐パラメータへ Adam／AdamW 1 step を in-place 適用する。設計: `docs/device-resident-update-design.md`。
     ///
-    /// `param`／`m`／`v` は同一 shape・同一デバイス。演算列は
-    /// `fandhe_ai_autodiff::nn::optim::{adam::Adam::step, adamw::AdamW::
-    /// step}` を逐語再現する契約（`AdamStepConfig::kind` で分岐）:
-    /// `g_eff`（`Coupled` のみ `weight_decay` を勾配へ coupled 加算）→
-    /// `m ← mul_add(β1, m, (1-β1)·g_eff)` → `v ← mul_add(β2, v,
-    /// (1-β2)·g_eff²)` → `denom = sqrt(v)/bias_correction2_sqrt + eps` →
-    /// `new_p = p_eff - step_size·m/denom`（`p_eff` は `Decoupled` のみ
-    /// `decay_factor` を乗算済み）。`f32::mul_add` を使い CPU 参照実装
-    /// （`Adam`／`AdamW`）と bit 一致させる契約は CPU 実装が担う（`SgdConfig`
-    /// と異なり `beta^t` はホスト側で確定済みの `step_size`／
-    /// `bias_correction2_sqrt` として受け取るためカーネル内では再計算
-    /// しない）。
+    /// `param`／`m`／`v` は同一 shape・同一デバイス。演算列は `fandhe_ai_autodiff::nn::optim::{adam::Adam::step,
+    /// adamw::AdamW::step}` を逐語再現する契約（`AdamStepConfig::kind` で分岐）: `g_eff`（`Coupled` のみ `weight_decay` を
+    /// 勾配へ coupled 加算）→ `m ← mul_add(β1, m, (1-β1)·g_eff)` → `v ← mul_add(β2, v, (1-β2)·g_eff²)` →
+    /// `denom = sqrt(v)/bias_correction2_sqrt + eps` → `new_p = p_eff - step_size·m/denom`（`p_eff` は `Decoupled` のみ
+    /// `decay_factor` を乗算済み）。CPU 参照実装（`Adam`／`AdamW`）と bit 一致させる `f32::mul_add` の使用は CPU 実装が担う。
+    /// `beta^t` はホスト側で確定済みの `step_size`／`bias_correction2_sqrt` として受け取るためカーネル内では再計算しない。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed
-    /// （`sgd_step_device` と同方針。設計文書 §3.2 改訂）。CPU・CUDA・
-    /// Metal はこのデフォルトを実カーネルでオーバーライドする（CUDA は
-    /// イシュー #2069。`crates/backend-cuda/src/adam.rs`／
-    /// `kernels_adam.rs`。Metal はイシュー #2070。`crates/
-    /// backend-metal/src/adam.rs`／`shaders/adam.metal`）。
+    /// 常に [`BackendError::Unsupported`]（fail-closed。`sgd_step_device` と同方針）。CPU・CUDA・Metal は実カーネルで
+    /// オーバーライドする（`crates/backend-cuda/src/adam.rs`・`crates/backend-metal/src/adam.rs`）。
     ///
     /// # エラー
-    /// - `param`／`m`／`v` のいずれかがこのバックエンドのハンドル型へ
-    ///   ダウンキャストできない・デバイスが一致しない →
-    ///   [`BackendError::DeviceMismatch`]
+    /// - `param`／`m`／`v` のいずれかがこのバックエンドのハンドル型へダウンキャストできない・デバイスが一致しない
+    ///   → [`BackendError::DeviceMismatch`]
     /// - shape が一致しない → [`BackendError::ShapeMismatch`]
     fn adam_step_device(
         &self,
@@ -1580,34 +1390,24 @@ pub trait BackendOps {
         self.adam_step_device(param, grad, m, v, config)
     }
 
-    /// デバイス常駐パラメータへ RmsProp 1 step を in-place 適用する
-    /// （イシュー #2175・`docs/device-resident-update-design.md`）。
+    /// デバイス常駐パラメータへ RmsProp 1 step を in-place 適用する。設計: `docs/device-resident-update-design.md`。
     ///
-    /// 演算列は `fandhe_ai_autodiff::nn::optim::rmsprop::RmsProp::
-    /// step_with_slot_hparams` の内側ループを逐語再現する契約: `g_eff`
-    /// （`weight_decay != 0.0` のときのみ coupled 加算）→
-    /// `square_avg ← mul_add(alpha, square_avg, (1-alpha)·g_eff²)` →
-    /// `centered` なら `grad_avg` の lerp を経て `avg = sqrt(square_avg -
-    /// grad_avg²)`、そうでなければ `avg = sqrt(square_avg)` → `avg += eps`
-    /// （sqrt の**後**）→ `momentum > 0.0` なら `momentum_buf ←
-    /// mul_add(momentum, momentum_buf, g_eff/avg)` を経由した更新、
-    /// そうでなければ `p -= (lr·g_eff)/avg`。`f32::mul_add` を使い CPU
-    /// 参照実装（`RmsProp`）と bit 一致させる契約は CPU 実装が担う
-    /// （`AdamStepConfig` と同じ理由）。
+    /// 演算列は `fandhe_ai_autodiff::nn::optim::rmsprop::RmsProp::step_with_slot_hparams` の内側ループを逐語再現する契約:
+    /// `g_eff`（`weight_decay != 0.0` のときのみ coupled 加算）→ `square_avg ← mul_add(alpha, square_avg, (1-alpha)·g_eff²)` →
+    /// `centered` なら `grad_avg` の lerp を経て `avg = sqrt(square_avg - grad_avg²)`、そうでなければ `avg = sqrt(square_avg)` →
+    /// `avg += eps`（sqrt の**後**）→ `momentum > 0.0` なら `momentum_buf ← mul_add(momentum, momentum_buf, g_eff/avg)` を
+    /// 経由した更新、そうでなければ `p -= (lr·g_eff)/avg`。CPU 参照実装（`RmsProp`）と bit 一致させる `f32::mul_add` の
+    /// 使用は CPU 実装が担う（`AdamStepConfig` と同じ理由）。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed
-    /// （`adam_step_device` と同方針）。CPU はこのデフォルトを実カーネル
-    /// でオーバーライドする。CUDA・Metal は後続イシューの対象。
+    /// 常に [`BackendError::Unsupported`]（fail-closed。`adam_step_device` と同方針）。CPU は実カーネルでオーバーライドする。
     ///
     /// # エラー
-    /// - `param`／`grad`／`square_avg`／`grad_avg`／`momentum_buf` の
-    ///   いずれかがこのバックエンドのハンドル型へダウンキャストできない・
-    ///   デバイスが一致しない → [`BackendError::DeviceMismatch`]
+    /// - `param`／`grad`／`square_avg`／`grad_avg`／`momentum_buf` のいずれかがこのバックエンドのハンドル型へ
+    ///   ダウンキャストできない・デバイスが一致しない → [`BackendError::DeviceMismatch`]
     /// - shape が一致しない → [`BackendError::ShapeMismatch`]
-    /// - `config.centered == true` なのに `grad_avg` が `None`、または
-    ///   `config.momentum > 0.0` なのに `momentum_buf` が `None` →
-    ///   [`BackendError::Unsupported`]（どの要素も更新前に返す）
+    /// - `config.centered == true` なのに `grad_avg` が `None`、または `config.momentum > 0.0` なのに `momentum_buf` が `None`
+    ///   → [`BackendError::Unsupported`]（どの要素も更新前に返す）
     fn rmsprop_step_device(
         &self,
         _param: &mut DeviceBuffer<f32>,
@@ -1641,23 +1441,17 @@ pub trait BackendOps {
         self.rmsprop_step_device(param, grad, square_avg, optional, config)
     }
 
-    /// デバイス常駐パラメータへ Adagrad 1 step を in-place 適用する
-    /// （イシュー #2175）。
+    /// デバイス常駐パラメータへ Adagrad 1 step を in-place 適用する。
     ///
-    /// 演算列は `fandhe_ai_autodiff::nn::optim::adagrad::Adagrad::
-    /// step_with_slot_hparams` の内側ループを逐語再現する契約: `g_eff`
-    /// （`weight_decay != 0.0` のときのみ coupled 加算）→
-    /// `state_sum ← mul_add(g_eff, g_eff, state_sum)` → `std =
-    /// sqrt(state_sum) + eps` → `p -= (config.clr·g_eff)/std`。
+    /// 演算列は `fandhe_ai_autodiff::nn::optim::adagrad::Adagrad::step_with_slot_hparams` の内側ループを逐語再現する契約:
+    /// `g_eff`（`weight_decay != 0.0` のときのみ coupled 加算）→ `state_sum ← mul_add(g_eff, g_eff, state_sum)` →
+    /// `std = sqrt(state_sum) + eps` → `p -= (config.clr·g_eff)/std`。
     ///
     /// # デフォルト実装
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed
-    /// （`adam_step_device` と同方針）。CPU はこのデフォルトを実カーネル
-    /// でオーバーライドする。CUDA・Metal は後続イシューの対象。
+    /// 常に [`BackendError::Unsupported`]（fail-closed。`adam_step_device` と同方針）。CPU は実カーネルでオーバーライドする。
     ///
     /// # エラー
-    /// `adam_step_device` と同じ分類（`DeviceMismatch`／
-    /// `ShapeMismatch`）。
+    /// `adam_step_device` と同じ分類（`DeviceMismatch`／`ShapeMismatch`）。
     fn adagrad_step_device(
         &self,
         _param: &mut DeviceBuffer<f32>,
@@ -1688,32 +1482,24 @@ pub trait BackendOps {
         self.adagrad_step_device(param, grad, state_sum, config)
     }
 
-    /// デバイス常駐パラメータへ LAMB 1 step を in-place 適用する
-    /// （イシュー #2175）。
+    /// デバイス常駐パラメータへ LAMB 1 step を in-place 適用する。
     ///
-    /// 演算列は `fandhe_ai_autodiff::nn::optim::lamb::Lamb::
-    /// step_with_slot_hparams` の 3 フェーズ契約（計算 → 全 segment 検証
-    /// → コミット）を再現する。`segment_numels` は連結バッファ内の各
-    /// パラメータ（layer）の要素数を登録順に並べたもので、LAMB の
-    /// trust ratio が layer-wise（segment 単位で独立に縮約する）ため
-    /// 必要になる（`fandhe_ai_autodiff::optim::device_store::
-    /// DeviceParamStore` の `layout` から導出する）。
+    /// 演算列は `fandhe_ai_autodiff::nn::optim::lamb::Lamb::step_with_slot_hparams` の 3 フェーズ契約
+    /// （計算 → 全 segment 検証 → コミット）を再現する。`segment_numels` は連結バッファ内の各パラメータ（layer）の
+    /// 要素数を登録順に並べたもの（LAMB の trust ratio が layer-wise で segment 単位に独立に縮約するため必要。
+    /// `DeviceParamStore` の `layout` から導出する）。
     ///
     /// # デフォルト実装
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed。
-    /// CPU はこのデフォルトを実カーネルでオーバーライドする。CUDA・
-    /// Metal は後続イシューの対象。
+    /// 常に [`BackendError::Unsupported`]（fail-closed）。CPU は実カーネルでオーバーライドする。
     ///
     /// # エラー
-    /// - `param`／`grad`／`m`／`v` のいずれかがこのバックエンドの
-    ///   ハンドル型へダウンキャストできない・デバイスが一致しない →
-    ///   [`BackendError::DeviceMismatch`]
+    /// - `param`／`grad`／`m`／`v` がこのバックエンドのハンドル型へダウンキャストできない・デバイスが一致しない
+    ///   → [`BackendError::DeviceMismatch`]
     /// - shape が一致しない → [`BackendError::ShapeMismatch`]
-    /// - `segment_numels` の合計が `param.numel()` と一致しない、または
-    ///   `usize` でオーバーフローする → [`BackendError::InvalidArgument`]
-    /// - いずれかの要素で `m`／`v`／norm／trust ratio が非有限になった
-    ///   → [`BackendError::InvalidArgument`]（`param`／`m`／`v` は
-    ///   一切変更しない no-op 失敗。`Lamb::step` と同じ fail-closed 契約。
+    /// - `segment_numels` の合計が `param.numel()` と一致しない、または `usize` でオーバーフローする
+    ///   → [`BackendError::InvalidArgument`]
+    /// - いずれかの要素で `m`／`v`／norm／trust ratio が非有限になった → [`BackendError::InvalidArgument`]
+    ///   （`param`／`m`／`v` は一切変更しない no-op 失敗。`Lamb::step` と同じ fail-closed 契約。
     ///   `.claude/rules/security.md` A08）
     fn lamb_step_device(
         &self,
@@ -1747,8 +1533,8 @@ pub trait BackendOps {
         self.lamb_step_device(param, grad, moments, segment_numels, config)
     }
 
-    /// [`BackendOps::sgd_step_device`] の param groups 版（イシュー #3837・
-    /// 設計 §19）。`segments` の各区間へ、`config` の該当フィールドを区間の値で
+    /// [`BackendOps::sgd_step_device`] の param groups 版（設計 §19）。
+    /// `segments` の各区間へ、`config` の該当フィールドを区間の値で
     /// 上書きしたスカラー版と同じ演算を適用する（演算順まで同一）。
     /// `segments` の `numel` 合計が `param.numel()` と一致しない・overflow する
     /// 場合は、どの要素も更新せず [`BackendError::InvalidArgument`] を返す。
@@ -1783,8 +1569,8 @@ pub trait BackendOps {
         self.sgd_step_device_grouped(param, grad, velocity, config, segments)
     }
 
-    /// [`BackendOps::adam_step_device`] の param groups 版（イシュー #3837・
-    /// 設計 §19）。`segments` の各区間へ、`config` の該当フィールドを区間の値で
+    /// [`BackendOps::adam_step_device`] の param groups 版（設計 §19）。
+    /// `segments` の各区間へ、`config` の該当フィールドを区間の値で
     /// 上書きしたスカラー版と同じ演算を適用する（演算順まで同一）。
     /// `segments` の `numel` 合計が `param.numel()` と一致しない・overflow する
     /// 場合は、どの要素も更新せず [`BackendError::InvalidArgument`] を返す。
@@ -1819,8 +1605,8 @@ pub trait BackendOps {
         self.adam_step_device_grouped(param, grad, moments, config, segments)
     }
 
-    /// [`BackendOps::rmsprop_step_device`] の param groups 版（イシュー #3837・
-    /// 設計 §19）。`segments` の各区間へ、`config` の該当フィールドを区間の値で
+    /// [`BackendOps::rmsprop_step_device`] の param groups 版（設計 §19）。
+    /// `segments` の各区間へ、`config` の該当フィールドを区間の値で
     /// 上書きしたスカラー版と同じ演算を適用する（演算順まで同一）。
     /// `segments` の `numel` 合計が `param.numel()` と一致しない・overflow する
     /// 場合は、どの要素も更新せず [`BackendError::InvalidArgument`] を返す。
@@ -1842,8 +1628,8 @@ pub trait BackendOps {
         ))
     }
 
-    /// [`BackendOps::adagrad_step_device`] の param groups 版（イシュー #3837・
-    /// 設計 §19）。`segments` の各区間へ、`config` の該当フィールドを区間の値で
+    /// [`BackendOps::adagrad_step_device`] の param groups 版（設計 §19）。
+    /// `segments` の各区間へ、`config` の該当フィールドを区間の値で
     /// 上書きしたスカラー版と同じ演算を適用する（演算順まで同一）。
     /// `segments` の `numel` 合計が `param.numel()` と一致しない・overflow する
     /// 場合は、どの要素も更新せず [`BackendError::InvalidArgument`] を返す。
@@ -1878,8 +1664,8 @@ pub trait BackendOps {
         self.adagrad_step_device_grouped(param, grad, state_sum, config, segments)
     }
 
-    /// [`BackendOps::lamb_step_device`] の param groups 版（イシュー #3837・
-    /// 設計 §19）。`segments` の各区間へ、`config` の該当フィールドを区間の値で
+    /// [`BackendOps::lamb_step_device`] の param groups 版（設計 §19）。
+    /// `segments` の各区間へ、`config` の該当フィールドを区間の値で
     /// 上書きしたスカラー版と同じ演算を適用する（演算順まで同一）。
     /// `segments` の `numel` 合計が `param.numel()` と一致しない・overflow する
     /// 場合は、どの要素も更新せず [`BackendError::InvalidArgument`] を返す。
@@ -1915,7 +1701,7 @@ pub trait BackendOps {
     }
 
     /// `*_step_device_grouped`（param groups 向け区間テーブル更新）を実カーネルで
-    /// 持つかの capability（イシュー #3837）。`DeviceParamStore` の groups あり
+    /// 持つかの capability。`DeviceParamStore` の groups あり
     /// 構築はこれが `false` なら `Unsupported` で拒否する（ROCm 等）。
     /// 既定 `false`。CPU・CUDA・Metal が `true` を返す。ただし GPU の RmsProp・
     /// Adagrad・LAMB の grouped メソッドは既定の `Unsupported` のまま（実行時に
@@ -1924,29 +1710,18 @@ pub trait BackendOps {
         false
     }
 
-    /// 学習 step の一区間（イシュー #1349 では
-    /// [`Self::sgd_step_device_tracked`] の update 区間のみ）を CUDA Graph
-    /// で capture・再利用できるかを判定し、可能なら [`SegmentKey`] を返す
-    /// （opt-in・既定 OFF。`docs/backend-cuda-graph-step-capture-design.md`
-    /// §4.4）。
+    /// 学習 step の一区間（[`Self::sgd_step_device_tracked`] の update 区間）を CUDA Graph で capture・再利用できるかを
+    /// 判定し、可能なら [`SegmentKey`] を返す（opt-in・既定 OFF。`docs/backend-cuda-graph-step-capture-design.md` §4.4）。
     ///
-    /// `resources` に渡す各 [`DeviceBuffer<f32>`] は当該区間が読み書きする
-    /// 全バッファ（例: `param`／`grad_staging`／`velocity`）を呼び出し元
-    /// が**毎回同じ順序**で並べる契約（[`SegmentKey::resources`] の順序
-    /// 込み比較）。`config_key` は当該区間のカーネル起動パラメータ
-    /// （学習率等）を呼び出し元が `u64` へ畳み込んだ値。
+    /// `resources` には区間が読み書きする全バッファ（`param`／`grad_staging`／`velocity` 等）を呼び出し元が
+    /// **毎回同じ順序**で並べる契約（[`SegmentKey::resources`] の順序込み比較）。`config_key` は区間のカーネル起動
+    /// パラメータ（学習率等）を呼び出し元が `u64` へ畳み込んだ値。
     ///
-    /// 呼び出し元（`fandhe_ai_autodiff::optim::device_store::
-    /// DeviceParamStore::step`）は本メソッドが `Ok(Some(key))` を返した
-    /// ときのみ [`Self::run_captured_sgd_step_segment`] を呼ぶ（`Ok(None)`
-    /// は「このバックエンド・現在の設定では capture 非対応」を意味し、
-    /// 呼び出し元は区間を直接実行する現行経路へフォールバックする）。
+    /// 呼び出し元（`DeviceParamStore::step`）は `Ok(Some(key))` のときのみ [`Self::run_captured_sgd_step_segment`] を呼ぶ。
+    /// `Ok(None)` は「capture 非対応」で、呼び出し元は区間を直接実行する経路へフォールバックする。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は常に `Ok(None)`（graph 機構を持たないバックエンド・opt-in
-    /// OFF の既定状態）。CUDA opt-in ON 時のみ
-    /// `backend-cuda::ops::CudaBackendOps` がオーバーライドする。CPU・
-    /// Metal はこのデフォルトのまま（graph 機構自体を持たない）。
+    /// 常に `Ok(None)`。CUDA opt-in ON 時のみ `backend-cuda::ops::CudaBackendOps` がオーバーライドし、CPU・Metal は既定のまま。
     fn captured_segment_key(
         &self,
         _resources: &[&DeviceBuffer<f32>],
@@ -1955,69 +1730,27 @@ pub trait BackendOps {
         Ok(None)
     }
 
-    /// [`Self::captured_segment_key`] が返した `key` に対応する SGD 更新
-    /// 区間（[`Self::sgd_step_device_tracked`] 相当）を capture（初回）
-    /// または再生（2 回目以降）する（イシュー #1349）。
+    /// [`Self::captured_segment_key`] が返した `key` に対応する SGD 更新区間（[`Self::sgd_step_device_tracked`] 相当）を
+    /// capture（初回）または再生（2 回目以降）する。設計: `docs/backend-cuda-graph-step-capture-design.md` §4.4。
     ///
-    /// **codex-review P0 指摘対応（任意クロージャの public 安全 API 化を
-    /// 撤回）**: 旧稿は「`resources: &mut [&mut DeviceBuffer<f32>]` と
-    /// 任意クロージャ `body: &mut dyn FnMut(&mut [&mut DeviceBuffer<f32>])`
-    /// を受け取り、実装が `resources` のアドレスのみを再検証してから
-    /// `body` を呼ぶ」形だった。この形には、`body` が **Rust クロージャの
-    /// 環境キャプチャ経由で `resources` に含まれない外部の
-    /// `DeviceBuffer<f32>` を直接触れる**（`resources` 引数を無視して
-    /// クロージャがキャプチャした変数へ書き込む）という抜け道があり、
-    /// 実装側の「`resources` のアドレス一致」再検証はその外部バッファを
-    /// 一切カバーしない。CUDA Graph は capture 時点で触れた全アドレスを
-    /// 焼き込むため、そのバッファが後で drop・再利用されると replay が
-    /// 解放済み／別用途のアドレスを参照するメモリ安全性違反になりうる
-    /// （`body` の型が `dyn FnMut` である限り、この抜け道を型システムで
-    /// 塞ぐ手段がない）。本メソッドはこの型を公開 API から排除し、
-    /// 「区間が触れる全リソースをメソッド自身の引数として直接受け取り、
-    /// 区間本体（SGD 更新）もこのメソッドの実装が固定的に行う」——
-    /// 任意クロージャを一切受け取らない操作記述に置き換える。これにより
-    /// capture 中に触れうる `DeviceBuffer<f32>` は `param`／`grad`／
-    /// `velocity` の 3 引数に限定され、実装のアドレス再検証がこの区間が
-    /// 触れる全リソースを漏れなくカバーすることを型で保証する
-    /// （`docs/backend-cuda-graph-step-capture-design.md` §4.4 追記）。
+    /// 任意クロージャを受け取らない: クロージャが環境キャプチャ経由で引数外の `DeviceBuffer<f32>` に触れうると、
+    /// アドレス再検証が外部バッファを覆えず、CUDA Graph が焼き込んだアドレスが drop・再利用された後に replay が
+    /// 解放済み／別用途のメモリを参照する（メモリ安全性違反。型では塞げない）。そこで区間が触れる全リソースを
+    /// `param`／`grad`／`velocity` の引数として直接受け取り、区間本体（SGD 更新）は実装が固定的に行う。
     ///
-    /// `param`／`grad`／`velocity` は [`Self::captured_segment_key`] を
-    /// 得たときと**同一の借用**で渡す契約: `SegmentKey` 自身はバッファの
-    /// 所有権・借用を保持しない値型（`addr`／`numel` のみを畳み込んだ
-    /// 識別子）であるため、呼び出し元が対応するバッファを drop した後に
-    /// 本メソッドを呼ぶと、解放済み（または別バッファへ再利用済み）の
-    /// アドレスを参照する古い graph を安全確認なしに再生してしまいうる
-    /// （メモリ安全性違反）。実装は **replay 直前に** `param`／`grad`／
-    /// `velocity` から導出した現在のアドレス集合が `key.resources`
-    /// （capture 時点で刻印済み）と一致することを再検証し、不一致
-    /// （呼び出し元の借用が `key` 発行時と異なる＝契約違反）なら
-    /// [`BackendError::InvalidArgument`] で replay も新規 capture も
-    /// 行わず拒否する（fail-closed）。
-    ///
-    /// `velocity` は [`Self::captured_segment_key`] の `resources` に
-    /// velocity を含めた呼び出しと対でなければならない（`config.momentum
-    /// != 0.0` かつ velocity 引数が異なる本メソッド・`captured_segment_key`
-    /// を混在させない）。
-    ///
-    /// 初回（キャッシュミス）は stream capture を開始し、実装内部で
-    /// [`Self::sgd_step_device_tracked`] 相当の更新を 1 回実行してから
-    /// capture を終了・instantiate し、得られた graph をキーへ紐づけて
-    /// キャッシュしたのち初回 launch する（[`SegmentRun::Captured`]）。
-    /// 2 回目以降（キャッシュヒット）は更新を再実行せず、キャッシュ済み
-    /// graph をそのまま launch する（[`SegmentRun::Replayed`]）。
-    ///
-    /// 区間本体が `Err` を返した場合、capture 自体は安全に終了させた
-    /// うえでその `Err` を呼び出し元へ返す（capture 失敗の graph は
-    /// キャッシュに残さない）。
+    /// # 契約
+    /// - `param`／`grad`／`velocity` は [`Self::captured_segment_key`] を得たときと**同一の借用**で渡す。`SegmentKey` は
+    ///   所有権・借用を持たない値型（`addr`／`numel` の識別子）のため、対応バッファを drop した後に呼ぶと古い graph を
+    ///   再生しうる。実装は **replay 直前に** 現在のアドレス集合が `key.resources`（capture 時に刻印）と一致することを
+    ///   再検証し、不一致は [`BackendError::InvalidArgument`] で replay も新規 capture もせず拒否する（fail-closed）。
+    /// - `velocity` は [`Self::captured_segment_key`] の `resources` に velocity を含めた呼び出しと対でなければならない。
+    /// - 初回は capture を開始して更新を 1 回実行し、終了・instantiate してキーへ紐づけキャッシュしたのち launch する
+    ///   （[`SegmentRun::Captured`]）。2 回目以降は更新を再実行せずキャッシュ済み graph を launch する（[`SegmentRun::Replayed`]）。
+    ///   区間本体が `Err` なら capture を安全に終了してその `Err` を返す（失敗した graph はキャッシュしない）。
     ///
     /// # デフォルト実装（非破壊拡張）
-    /// 既定は常に [`BackendError::Unsupported`] を返す fail-closed。
-    /// 呼び出し元は [`Self::captured_segment_key`] が `Some` を返した
-    /// ときのみ本メソッドを呼ぶ契約であり、デフォルト実装のまま
-    /// `Some` を返すバックエンドは存在しない（既定 `captured_segment_key`
-    /// が常に `Ok(None)` を返すため、通常この `Err` へは到達しない。
-    /// 到達した場合は呼び出し元・バックエンド実装間の契約違反であり、
-    /// fail-closed に拒否する）。
+    /// 常に [`BackendError::Unsupported`]（fail-closed）。`captured_segment_key` が `Some` を返したときのみ呼ぶ契約で、
+    /// 既定の `Ok(None)` では通常到達しない。到達した場合は契約違反として拒否する。
     #[allow(clippy::too_many_arguments)]
     fn run_captured_sgd_step_segment(
         &self,
@@ -2040,28 +1773,22 @@ pub trait BackendOps {
     /// [`BackendError::ShapeMismatch`]）。
     fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError>;
 
-    /// [`Self::gemm`] と同じ行列積 `C = A @ B` を、**デバイスに upload 済みの
-    /// 入力 [`DeviceBuffer`]** に対して行い、結果もデバイス常駐の
-    /// [`DeviceBuffer`] で返す（イシュー #3250 P4・`docs/
-    /// compat-resident-train-step-decision.md` §4・§10）。
+    /// [`Self::gemm`] と同じ行列積 `C = A @ B` を、**デバイスに upload 済みの入力 [`DeviceBuffer`]** に対して行い、
+    /// 結果もデバイス常駐の [`DeviceBuffer`] で返す。設計: `docs/compat-resident-train-step-decision.md` §4・§10。
     ///
-    /// `fandhe_ai_autodiff::optim::resident_input::matmul_resident`（facade
-    /// `Tape::matmul_resident`）から呼ばれる。入力の H2D を計測窓の外へ出し、
-    /// 窓の中を「演算＋ D2H 1 回」にするための入口。
+    /// `fandhe_ai_autodiff::optim::resident_input::matmul_resident`（facade `Tape::matmul_resident`）から呼ばれる。
+    /// 入力の H2D を計測窓の外へ出し、窓の中を「演算＋ D2H 1 回」にするための入口。
     ///
     /// # 契約
-    /// - `a: [m, k]`・`b: [k, n]`（いずれも upload 済みの contiguous 行優先 2 次元）。
-    ///   shape 不整合は [`BackendError::ShapeMismatch`]、デバイス違いは
-    ///   [`BackendError::DeviceMismatch`]
+    /// - `a: [m, k]`・`b: [k, n]`（いずれも upload 済みの contiguous 行優先 2 次元）。shape 不整合は
+    ///   [`BackendError::ShapeMismatch`]、デバイス違いは [`BackendError::DeviceMismatch`]
     /// - 同じ入力に対し、現在の精度モードの [`Self::gemm`] と **bit 一致**する
     ///   （カーネルの出どころを `gemm` と同じにするバックエンドだけが実装する）
-    /// - 同期: CUDA はストリーム順序で積むだけ（結果の読み出しで同期）。
-    ///   Metal・CPU は復帰時に完了している
-    /// - 失敗トークンの義務は持ち込まない（`_tracked` 版は #3251／#3252 が必要なら足す）
+    /// - 同期: CUDA はストリーム順序で積むだけ（結果の読み出しで同期）。Metal・CPU は復帰時に完了している
+    /// - 失敗トークンの義務は持ち込まない
     ///
     /// # デフォルト実装
-    /// [`BackendError::Unsupported`]（ホストへの黙示フォールバックはしない。
-    /// 呼び出し側もホスト経路へ落とさず `Unsupported` を返して止める）。
+    /// [`BackendError::Unsupported`]（ホストへの黙示フォールバックはしない。呼び出し側もホスト経路へ落とさず止める）。
     fn gemm_device(
         &self,
         _a: &DeviceBuffer<f32>,
@@ -2072,23 +1799,16 @@ pub trait BackendOps {
         ))
     }
 
-    /// `gemm` と同じ行列積だが、**`crate::precision`（`backend-cuda`）の
-    /// TF32 opt-in フラグ（`set_cuda_tf32_gemm_enabled`）の状態に関わらず
-    /// 常に FP32 厳密で計算する**ことを契約するエントリ。
+    /// `gemm` と同じ行列積だが、**`crate::precision`（`backend-cuda`）の TF32 opt-in フラグ
+    /// （`set_cuda_tf32_gemm_enabled`）の状態に関わらず常に FP32 厳密で計算する**ことを契約するエントリ。
     ///
-    /// `docs/cuda-tf32-optin-api-decision.md`・`backend-cuda::precision`
-    /// モジュール冒頭コメントの契約「適用範囲は `CudaBackendOps::gemm`
-    /// （素の公開 GEMM 入口）のみ。学習経路は本イシューのスコープ外の
-    /// まま FP32 で動作する」を、`autodiff::grad`（VJP。イシュー #1211）
-    /// のように **バックエンド非依存 `dyn BackendOps` 経由**で GEMM を
-    /// 呼ぶ学習経路が満たすための入口。`ops.gemm(..)` を直接呼ぶと、
-    /// CUDA では opt-in フラグが有効な間バックプロパゲーションが暗黙に
-    /// TF32 化してしまう（codex-review 指摘。PR #1223）。
+    /// `backend-cuda::precision` モジュール冒頭の契約「適用範囲は `CudaBackendOps::gemm`（素の公開 GEMM 入口）のみ。
+    /// 学習経路は FP32 で動作する」（`docs/cuda-tf32-optin-api-decision.md`）を、`autodiff::grad`（VJP）のように
+    /// バックエンド非依存の `dyn BackendOps` 経由で GEMM を呼ぶ学習経路が満たすための入口。`ops.gemm(..)` を直接呼ぶと、
+    /// CUDA では opt-in フラグが有効な間バックプロパゲーションが暗黙に TF32 化してしまう。
     ///
-    /// 既定実装は `self.gemm(a, b)` に委譲する（TF32 の概念を持たない
-    /// CPU・Metal はこれで契約を満たす）。TF32 opt-in を持つ
-    /// `backend-cuda::CudaBackendOps` のみ、フラグを一切参照しない FP32
-    /// 厳密経路（`run_tiled_f32`）へオーバーライドする。
+    /// 既定実装は `self.gemm(a, b)` に委譲する（TF32 の概念を持たない CPU・Metal はこれで契約を満たす）。
+    /// `backend-cuda::CudaBackendOps` のみ、フラグを参照しない FP32 厳密経路（`run_tiled_f32`）へオーバーライドする。
     fn gemm_fp32_strict(
         &self,
         a: &Tensor<f32>,
@@ -2097,47 +1817,31 @@ pub trait BackendOps {
         self.gemm(a, b)
     }
 
-    /// バッチ行列積（rank≥2。バッチ次元は NumPy 互換ブロードキャスト）を
-    /// 計算する（イシュー #1715。spec REQ-9 2026-09-12 追記 Tier 1
-    /// 「バッチ行列積」・`docs/compat-api-scope.md` §1.2）。
-    ///
-    /// `fandhe_ai_autodiff::Var::matmul`（rank≥3 を含む場合の分岐先）から
-    /// 呼ばれる。shape 検査は [`crate::matmul_out_shape`] に委譲する
-    /// （rank・内部次元・バッチブロードキャストの不整合は
+    /// バッチ行列積（rank≥2。バッチ次元は NumPy 互換ブロードキャスト）を計算する
+    /// （`docs/compat-api-scope.md` §1.2）。`fandhe_ai_autodiff::Var::matmul`（rank≥3 を含む場合の分岐先）から呼ばれる。
+    /// shape 検査は [`crate::matmul_out_shape`] に委譲する（rank・内部次元・バッチブロードキャストの不整合は
     /// [`BackendError::ShapeMismatch`]）。
     ///
     /// # デフォルト実装（既定合成。非破壊拡張）
-    ///
-    /// rank 2 同士は [`Self::gemm`] へ直接委譲する（同一カーネル呼び出しで
-    /// bit 同一を構造的に保証。`crates/backend-cpu` の `gemm_batched_parity`
-    /// テストが検証する）。rank≥3 を含む場合は、各オペランドを
-    /// `[batch..., m, k]`／`[batch..., k, n]` の contiguous 3 次元
-    /// `[B, m, k]`／`[B, k, n]` へ正規化（バッチ shape が出力と異なる
-    /// 〈broadcast が必要〉場合は `broadcast_to` → `contiguous()` →
-    /// `reshape`、等しい場合は `contiguous()` → `reshape`。中間軸の
-    /// broadcast〈stride 0〉を `reshape` へ直接渡すと
-    /// `ShapeError::NonContiguousReshape` になるため、必ず `broadcast_to`
-    /// で実体化してから `reshape` する）したうえで、出力バッチ `i` ごとに
-    /// `narrow(0, i, 1).reshape([m, k])`（`Tensor::as_slice` は `offset`
-    /// 起点で `numel` 分の窓を返す offset-aware 実装のため、narrow 後の
-    /// view をそのまま [`Self::gemm`] へ渡せる）で [`Self::gemm`] を呼び、
-    /// 結果を `[batch..., m, n]` の contiguous 出力へ順に書き込む
-    /// （per-batch 2 次元 `gemm` と同一カーネル・同一累積順序のため
-    /// bit 同一）。専用バッチカーネル（CUDA／Metal）へのオーバーライドは
-    /// 後続イシュー（#1716／#1717）が担う。
+    /// rank 2 同士は [`Self::gemm`] へ直接委譲する（同一カーネル呼び出しで bit 同一を構造的に保証。
+    /// `crates/backend-cpu` の `gemm_batched_parity` テストが検証する）。rank≥3 を含む場合は、各オペランドを
+    /// contiguous 3 次元 `[B, m, k]`／`[B, k, n]` へ正規化する（バッチ shape が出力と異なる場合は
+    /// `broadcast_to` → `contiguous()` → `reshape`、等しい場合は `contiguous()` → `reshape`。中間軸の broadcast
+    /// 〈stride 0〉を `reshape` へ直接渡すと `ShapeError::NonContiguousReshape` になるため、必ず `broadcast_to` で
+    /// 実体化してから `reshape` する）。そのうえで出力バッチ `i` ごとに `narrow(0, i, 1).reshape([m, k])` を
+    /// [`Self::gemm`] へ渡し（`Tensor::as_slice` は offset-aware のため narrow 後の view をそのまま渡せる）、
+    /// 結果を `[batch..., m, n]` の contiguous 出力へ順に書き込む（per-batch の 2 次元 `gemm` と同一カーネル・
+    /// 同一累積順序のため bit 同一）。専用バッチカーネル（CUDA／Metal）でのオーバーライドは別途行う。
     fn gemm_batched(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         default_gemm_batched(self, a, b, BatchedGemmKind::Standard)
     }
 
-    /// [`Self::gemm_batched`] と同じバッチ行列積だが、各バッチの計算に
-    /// [`Self::gemm_fp32_strict`] を使う（CUDA の TF32 opt-in フラグに
-    /// 追従しない厳密 FP32 経路。イシュー #1715）。
+    /// [`Self::gemm_batched`] と同じバッチ行列積だが、各バッチの計算に [`Self::gemm_fp32_strict`] を使う
+    /// （CUDA の TF32 opt-in フラグに追従しない厳密 FP32 経路）。
     ///
     /// # デフォルト実装（既定合成。非破壊拡張）
-    /// [`Self::gemm_batched`] と同一の正規化・バッチループ構成で、各
-    /// バッチの計算のみ [`Self::gemm_fp32_strict`] に差し替える。
-    /// TF32 の概念を持たない CPU・Metal では [`Self::gemm_batched`] と
-    /// 同一結果になる。
+    /// [`Self::gemm_batched`] と同一の正規化・バッチループ構成で、各バッチの計算のみ [`Self::gemm_fp32_strict`] に
+    /// 差し替える。TF32 の概念を持たない CPU・Metal では [`Self::gemm_batched`] と同一結果になる。
     fn gemm_batched_fp32_strict(
         &self,
         a: &Tensor<f32>,
@@ -2146,46 +1850,26 @@ pub trait BackendOps {
         default_gemm_batched(self, a, b, BatchedGemmKind::Fp32Strict)
     }
 
-    /// [`Self::gemm_fp32_strict`] と同じ行列積 `C = A @ B` を計算するが、
-    /// 結果をホストへ戻さず**呼び出し元が渡す既存の [`DeviceBuffer<f32>`]
-    /// の指定オフセットへ直接書き込む**（イシュー #1212・`docs/
-    /// device-resident-update-design.md` 追補）。
+    /// [`Self::gemm_fp32_strict`] と同じ行列積 `C = A @ B` を計算するが、結果をホストへ戻さず**呼び出し元が渡す既存の
+    /// [`DeviceBuffer<f32>`] の指定オフセットへ直接書き込む**。設計: `docs/device-resident-update-design.md` 追補。
     ///
-    /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore` が
-    /// `Op::LinearResident` の d_weight（`crate::grad::vjp` が
-    /// `gemm_fp32_strict` で計算し、GPU バックエンドでは戻り値の
-    /// `Tensor<f32>` 構築自体が D2H を伴っていた）を、自身が保持する
-    /// grad staging バッファへデバイス常駐のまま直接書き込むための入口。
-    /// D2H（本メソッドの戻り値）に続く `DeviceParamStore::step` 側の
-    /// H2D（`MemoryOps::upload`）を 1 パラメータぶん丸ごと排除する。
+    /// `DeviceParamStore`（`fandhe_ai_autodiff::optim::device_store`）が `Op::LinearResident` の d_weight を、
+    /// 自身が保持する grad staging バッファへデバイス常駐のまま直接書き込むための入口。戻り値の D2H と
+    /// `DeviceParamStore::step` 側の H2D を 1 パラメータぶん排除する。
     ///
     /// # 契約
-    ///
-    /// - `out[out_offset .. out_offset + m*n]` を `A @ B` の結果で**上書き**
-    ///   する（累積ではない）。`out_offset + m*n` は呼び出し元・実装側の
-    ///   両方で `checked_mul`/`checked_add` により `out.numel()` 以内で
-    ///   あることを検査し、範囲外は [`BackendError::InvalidArgument`]
-    ///   （REQ-8「シェーダ・カーネル側の手動境界チェックを省略しない」・
-    ///   OWASP A03）。
-    /// - 数値は同 shape の [`Self::gemm_fp32_strict`] と **bit 同一**
-    ///   （同一カーネル選択・CUDA の TF32 opt-in フラグには追従しない）。
-    /// - `out.device()` は `self.device()` と一致すること
-    ///   （[`BackendError::DeviceMismatch`]）。
+    /// - `out[out_offset .. out_offset + m*n]` を `A @ B` の結果で**上書き**する（累積ではない）。
+    ///   `out_offset + m*n` は呼び出し元・実装側の両方で `checked_mul`/`checked_add` により `out.numel()` 以内を検査し、
+    ///   範囲外は [`BackendError::InvalidArgument`]（REQ-8・OWASP A03）。
+    /// - 数値は同 shape の [`Self::gemm_fp32_strict`] と **bit 同一**（同一カーネル選択・CUDA の TF32 opt-in フラグには追従しない）。
+    /// - `out.device()` は `self.device()` と一致すること（[`BackendError::DeviceMismatch`]）。
     /// - `a`／`b` は 2 次元のみ（[`BackendError::ShapeMismatch`]）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::mse_loss`] と同じ非破壊拡張パターン。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、`grad::vjp`
-    /// の `Op::LinearResident` 分岐は `Unsupported` のときのみ既存の
-    /// ホスト経路（`gemm_fp32_strict` を呼び戻り値をそのまま勾配として
-    /// 使う）へフォールバックする（判定迂回を作らない。`.claude/rules/
-    /// security.md` A08）。`backend-cpu::CpuBackendOps`（#1212）と
-    /// `backend-metal::MetalBackendOps`（#1555。NT/TN 限定・encode-only）
-    /// `backend-cuda::CudaBackendOps`（#1559。NT/TN 限定・GPU 側 smem
-    /// 転置カーネル再利用）がオーバーライドする（3 バックエンドすべてが
-    /// オーバーライド済み。詳細は `docs/perf/
-    /// train-resident-grad-device-update.md`）。
+    /// [`Self::mse_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe とし、`grad::vjp` の
+    /// `Op::LinearResident` 分岐は `Unsupported` のときのみ既存のホスト経路（`gemm_fp32_strict` の戻り値を勾配に使う）へ
+    /// フォールバックする（`.claude/rules/security.md` A08）。CPU・Metal（NT/TN 限定・encode-only）・CUDA（NT/TN 限定）が
+    /// オーバーライドする（`docs/perf/train-resident-grad-device-update.md`）。
     fn gemm_fp32_strict_into(
         &self,
         _a: &Tensor<f32>,
@@ -2200,46 +1884,23 @@ pub trait BackendOps {
         ))
     }
 
-    /// [`Self::gemm_fp32_strict_into`] と同型だが、[`Self::
-    /// sgd_step_device_tracked`] と同じく Metal のコマンドバッファ共有
-    /// （イシュー #1017・`docs/backend-metal-command-batching-design.md`）
-    /// 向けに共有失敗トークン [`DispatchFailureCell`] を追加引数として
-    /// 受け取る非破壊拡張（`sgd_step_device`／`sgd_step_device_tracked`
-    /// と同じ「デフォルトメソッド追加」パターン。`BackendOps` の SemVer
-    /// 非破壊拡張）。
+    /// [`Self::gemm_fp32_strict_into`] と同型だが、Metal のコマンドバッファ共有向けに共有失敗トークン
+    /// [`DispatchFailureCell`] を追加引数として受け取る非破壊拡張（`sgd_step_device_tracked` と同じパターン）。
+    /// 設計: `docs/backend-metal-command-batching-design.md`。
     ///
     /// # デフォルト実装
-    /// 既定は `token` を無視して [`Self::gemm_fp32_strict_into`] へ
-    /// そのまま委譲する。CPU は都度同期実行のため実行時エラーが
-    /// 呼び出し元へ即座に返り、遅延失敗トークンを必要としない（この
-    /// デフォルトのままでよい）。CUDA（`backend-cuda::ops::
-    /// CudaBackendOps`。#1559）も同じ理由（`context_cache` の poison／
-    /// 世代検査が各呼び出しごとに同期的に完結し、NT/TN 経路自体が
-    /// 内部で `stream.synchronize()` する）でこのデフォルトのままで
-    /// 良いが、トレイト doc の更新漏れを避けるため機能的に同一の明示
-    /// オーバーライドを置いている（`ops.rs::CudaBackendOps::
-    /// gemm_fp32_strict_into_tracked` のドキュメンテーションコメント
-    /// 参照）。
+    /// `token` を無視して [`Self::gemm_fp32_strict_into`] へ委譲する。CPU は都度同期実行で実行時エラーが即座に返るため
+    /// 遅延失敗トークンを必要としない。CUDA も `context_cache` の poison／世代検査が呼び出しごとに同期的に完結する
+    /// （NT/TN 経路自体が内部で `stream.synchronize()` する）ため既定のままでよいが、機能的に同一の明示オーバーライドを置く。
     ///
-    /// Metal のみ `backend-metal::ops::MetalBackendOps` がオーバーライド
-    /// し、encode-only（待たない）で直接書き込む NT/TN 経路
-    /// （`gemm_fp32_strict_into` doc「NT/TN 経路のみ encode-only にできる
-    /// 理由」参照）で `MetalContext::encode` と**同一ロック区間で**
-    /// `token` をバッチへ登録する（`sgd_step_device_tracked` doc と同じ
-    /// 「encode と登録の間に別スレッドの `synchronize` が割り込む競合を
-    /// 防ぐ」設計。codex-review 指摘・PR #1556: この登録がないと、
-    /// 共有 `MetalContext` を使う別スレッドが先に `synchronize()` して
-    /// GPU エラーを回収した場合、当該バッチは `committed` 列から drain
-    /// 済みになり、呼び出し元（`DeviceParamStore`）自身の後続
-    /// `download`／`upload_into` がエラーを observe できないまま成功
-    /// してしまう——未完成または前回の勾配を正常値として読み出し・更新
-    /// に使ってしまう fail-closed 違反を防ぐ）。
+    /// Metal のみ `backend-metal::ops::MetalBackendOps` がオーバーライドし、encode-only（待たない）の NT/TN 経路で
+    /// `MetalContext::encode` と**同一ロック区間で** `token` をバッチへ登録する。登録しないと、共有 `MetalContext` を使う
+    /// 別スレッドが先に `synchronize()` して GPU エラーを回収した場合、当該バッチは `committed` 列から drain 済みになり、
+    /// 呼び出し元（`DeviceParamStore`）自身の後続 `download`／`upload_into` がエラーを観測できないまま成功して
+    /// 未完成または前回の勾配を正常値として使ってしまう（fail-closed 違反）。
     ///
-    /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore::
-    /// fill_resident_weight_grad` が呼び出し元となり、自身が保持する
-    /// `failure_token` を渡す（`sgd_step_device_tracked` doc「4 つの
-    /// 状態機械エントリ」と同様、`step()` 冒頭の `failure_token.is_set()`
-    /// 検査が自己 poison する）。
+    /// 呼び出し元は `DeviceParamStore::fill_resident_weight_grad` で、自身が保持する `failure_token` を渡す
+    /// （`step()` 冒頭の `failure_token.is_set()` 検査が自己 poison する）。
     fn gemm_fp32_strict_into_tracked(
         &self,
         a: &Tensor<f32>,
@@ -2251,79 +1912,27 @@ pub trait BackendOps {
         self.gemm_fp32_strict_into(a, b, out, out_offset)
     }
 
-    /// [`Self::gemm_fp32_strict_into_tracked`] と同じ `C = A @ B` を
-    /// 計算するが、加えて `b`（`Op::LinearResident` の VJP では
-    /// `d_weight = x_t @ g` の `g` そのもの）の**行方向の和**（bias 勾配。
-    /// `autodiff::grad::reduce_to_shape` の rank-2→rank-1 特殊ケースと
-    /// 同型の縮約〈shape の対応は同一だが蓄積方式は下記「# 引数」参照〉）
-    /// を計算できる場合は `out` の別範囲へ同時に書き込むための非破壊
-    /// 拡張（イシュー #1566・`docs/backend-metal-command-batching-
-    /// design.md` §10）。
-    ///
-    /// `docs/perf/train-resident-grad-device-update.md`（#1212）で
-    /// `d_weight` を resident staging へ直接書き込む経路が確立した後も、
-    /// bias 勾配（`Op::LinearResident.bias`）は依然ホスト側
-    /// `reduce_to_shape`（f32 逐次和）で計算し `MemoryOps::upload_into`
-    /// で書き戻していた。この `upload_into` が防御的に呼ぶ
-    /// `MetalContext::synchronize()` が `command_batching_bench` に残る
-    /// 最後の同期点だった（`docs/backend-metal-command-batching-design.md`
-    /// §10「案 A′」）。本メソッドは、既にアップロード済みの `g`
-    /// （d_weight 計算に使う `b` 引数）を再利用して bias 勾配も同一
-    /// ディスパッチ内で encode-only に計算することで、この同期点を
-    /// 削減する経路を提供する。
+    /// [`Self::gemm_fp32_strict_into_tracked`] と同じ `C = A @ B` を計算し、加えて `b`（`Op::LinearResident` の VJP では
+    /// `d_weight = x_t @ g` の `g`）の**行方向の和**（bias 勾配）も `out` の別範囲へ同時に書き込む。
+    /// アップロード済みの `g` を再利用して同一ディスパッチ内で encode-only に計算し、同期点を削減する。
+    /// 設計: `docs/backend-metal-command-batching-design.md` §10。
     ///
     /// # 引数
-    ///
-    /// `bias` が `Some((bias_offset, n))` の場合、`out[bias_offset ..
-    /// bias_offset + n]` へ `b` の行方向和（`b: [m, n]` の各列 `j` に
-    /// ついて `sum_{i=0}^{m-1} b[i, j]`。走査順は行 `0..m` 昇順）を書き
-    /// 込む。蓄積方式は `.claude/rules/coding-rust.md` の勾配長軸縮約
-    /// `f64` アキュムレータ方針（2026-09-12 ユーザー承認 A）に従い、
-    /// 実装はホスト `f64` アキュムレータ（`acc: f64 = 0.0` から行 `0..m`
-    /// を昇順に加算し最後に 1 回 `as f32`）、または `double` 非対応の
-    /// Metal では同じ演算列を IEEE 754 binary64 加算の 64bit 整数ソフト
-    /// ウェアエミュレーションで再現するカーネル（`fandhe_ai_backend_
-    /// metal::shaders::gemm_bias_grad_reduce_f32`。逐語モデルは
-    /// `fandhe_ai_backend_metal::soft_f64`）を用いる。いずれも
-    /// `fandhe_ai_backend_metal::layout::reduce_bias_grad_rows_host` と
-    /// **bit 完全一致**する（NaN のみ payload がハードウェア依存のため
-    /// クラス一致。`docs/backend-metal-command-batching-design.md`
-    /// §10.14）。
-    /// `bias_offset + n` は [`Self::gemm_fp32_strict_into`]
-    /// の `out_offset + m*n` と同じ検査規約（`checked_add`・範囲外は
-    /// [`BackendError::InvalidArgument`]。REQ-8・OWASP A03）を適用する。
+    /// `bias` が `Some((bias_offset, n))` の場合、`out[bias_offset .. bias_offset + n]` へ `b: [m, n]` の列ごとの行方向和
+    /// （行 `0..m` 昇順）を書く。蓄積は `.claude/rules/coding-rust.md` の `f64` アキュムレータ方針（`0.0` から昇順に加算し
+    /// 最後に 1 回 `as f32`。`double` 非対応の Metal は `soft_f64` のエミュレーション）で、`reduce_bias_grad_rows_host` と
+    /// bit 完全一致する（NaN のみクラス一致。同設計 §10.14）。`bias_offset + n` は `out_offset + m*n` と同じ検査規約
+    /// （`checked_add`・範囲外は [`BackendError::InvalidArgument`]。REQ-8・OWASP A03）。
     ///
     /// # 戻り値
-    ///
-    /// `Ok(bias_filled)`: weight（`out[out_offset..]`）は常に書き込まれる
-    /// （成功時）。`bias_filled` は `bias` が `Some` のときに実際に
-    /// `out[bias_offset..]` へも書き込めたかを示す——`bias` が `None` の
-    /// ときは常に `false`。バックエンドが weight のみ対応し bias 縮約を
-    /// 実装しない場合も `bias` を `Some` のまま `Ok(false)` を返してよい
-    /// （呼び出し元はホスト `reduce_to_shape` へフォールバックする。
-    /// weight/bias の対応可否は独立という契約——`autodiff::tape::
-    /// ResidentResolver::fill_resident_weight_grad` doc 参照）。
-    /// `Err`（`Unsupported` 含む）の場合は weight・bias いずれも `out` へ
-    /// 書き込まれていないことを呼び出し元は仮定してよい（`gemm_fp32_
-    /// strict_into` と同じ全体成功/失敗契約）。
+    /// `Ok(bias_filled)`: weight は成功時に常に書かれる。`bias_filled` は `bias` が `Some` のとき bias も書けたか（`None` なら `false`）。
+    /// weight のみ対応するバックエンドは `Ok(false)` を返してよく、呼び出し元はホスト `reduce_to_shape` へフォールバックする。
+    /// `Err`（`Unsupported` 含む）では weight・bias とも `out` へ書かれない（`gemm_fp32_strict_into` と同じ全体成功/失敗契約）。
     ///
     /// # デフォルト実装
-    ///
-    /// `bias` を無視して [`Self::gemm_fp32_strict_into_tracked`]
-    /// （weight のみ）へ委譲し `Ok(false)` を返す（`CpuBackendOps`
-    /// （#1212）は本メソッドをオーバーライドしない＝挙動変更ゼロ）。
-    /// `backend-cuda::ops::CudaBackendOps`（#3204）は NT/TN で GEMM が読む
-    /// `g` の device バッファから既存の `reduce_sum_axis_f32`（`double`
-    /// 逐次加算・最後に 1 回 `float`）を同一ストリームへ積んでデバイス上で
-    /// 縮約し、それ以外はホスト `f64` 縮約＋`upload_into` で書く（`bias` が
-    /// `Some` なら常に `Ok(true)`）。`backend-metal::ops::
-    /// MetalBackendOps`（#1566）もオーバーライドし、NT/TN
-    /// （encode-only）経路では同一 `ctx.encode` 呼び出し内で bias 縮約
-    /// も追加ディスパッチし、それ以外（NN/TT・分類不能形状）は
-    /// ホスト経路フォールバック（`gemm_fp32_strict` → `upload_into` に
-    /// 続けて bias もホスト計算 → `upload_into`）で `bias` の有無に
-    /// 関わらず常に成功する（`gemm_fp32_strict_into_impl` の
-    /// `resident_grad_capability` 汚染防止契約を維持する）。
+    /// `bias` を無視して [`Self::gemm_fp32_strict_into_tracked`] へ委譲し `Ok(false)` を返す（CPU はオーバーライドしない）。
+    /// CUDA は NT/TN でデバイス上の `reduce_sum_axis_f32`、他はホスト縮約＋`upload_into`（`bias` が `Some` なら常に `Ok(true)`）。
+    /// Metal は NT/TN で同一 `ctx.encode` 内に縮約を追加し、他形状はホスト経路へフォールバックする（`resident_grad_capability` 汚染防止契約を維持）。
     #[allow(clippy::too_many_arguments)]
     fn gemm_fp32_strict_into_with_bias_reduce_tracked(
         &self,
@@ -2346,28 +1955,17 @@ pub trait BackendOps {
     fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError>;
     fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError>;
 
-    /// `op(a)`（`op` は [`ScalarUnaryOp`]）をホスト常駐 `Tensor<f32>`
-    /// 入出力で計算する（イシュー #1634・親 #1592）。
+    /// `op(a)`（`op` は [`ScalarUnaryOp`]）をホスト常駐 `Tensor<f32>` 入出力で計算する。
     ///
-    /// 上記 5 演算固定の elementwise 面を、演算を 1 つ足すごとに trait
-    /// メソッド追加が要らない形へ拡張する機構（`crate::scalar_op` モジュ
-    /// ール doc「動機」参照）。`a` は broadcast 不要（単項）。数値契約
-    /// （`NaN`／`inf` の伝播・`Relu` variant が既存 `Self::relu` と
-    /// 異なる点）は [`ScalarUnaryOp::apply`] のドキュメントを正とする。
+    /// 上記 5 演算固定の elementwise 面を、演算の追加ごとに trait メソッドを足さずに済む形へ拡張する機構
+    /// （`crate::scalar_op` モジュール doc「動機」参照）。`a` は broadcast 不要（単項）。数値契約
+    /// （`NaN`／`inf` の伝播・`Relu` variant が `Self::relu` と異なる点）は [`ScalarUnaryOp::apply`] のドキュメントを正とする。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::linear_forward_device`] 等と同じ非破壊拡張パターン
-    /// （`BackendOps` トレイトへのデフォルトメソッド追加。公開 API
-    /// 非破壊はガードレール条件・`.claude/rules/security.md`）であり、
-    /// 既定は [`BackendError::Unsupported`] を返す fail-safe とする。
-    /// `backend-cpu`（`CpuBackendOps`）はこのデフォルトを汎用 `rayon`
-    /// ループ（`backend-cpu::scalar_elementwise`）でオーバーライド
-    /// する。`backend-cuda`／`backend-metal` は本イシュー時点では未
-    /// 実装で既定のまま（親 #1592 の分担: #1635／#1636 が担当）。
-    /// 呼び出し元（`fandhe_ai_autodiff::grad::scalar_unary_with_
-    /// fallback`）は `Unsupported` を検出した場合ホスト参照実装
-    /// （`ScalarUnaryOp::apply` の逐次適用）へフォールバックする契約。
+    /// [`Self::linear_forward_device`] 等と同じ非破壊拡張（`.claude/rules/security.md`）で、[`BackendError::Unsupported`] を
+    /// 返す fail-safe。`backend-cpu` は汎用 `rayon` ループ（`backend-cpu::scalar_elementwise`）でオーバーライドし、
+    /// `backend-cuda`／`backend-metal` は未実装で既定のまま。呼び出し元（`fandhe_ai_autodiff::grad::scalar_unary_with_fallback`）は
+    /// `Unsupported` を検出したらホスト参照実装（`ScalarUnaryOp::apply` の逐次適用）へフォールバックする。
     fn scalar_unary(
         &self,
         op: ScalarUnaryOp,
@@ -2381,11 +1979,9 @@ pub trait BackendOps {
         ))
     }
 
-    /// `op(a, b)`（`op` は [`ScalarBinaryOp`]）をホスト常駐 `Tensor<f32>`
-    /// 入出力で計算する（イシュー #1634）。[`Self::scalar_unary`] の
-    /// 2 項版で契約・デフォルト実装の設計方針は同一。`a`／`b` は
-    /// `BackendOps::add`／`mul` と同じ NumPy 互換ブロードキャスト
-    /// （broadcast 後の共通 shape で計算する）。
+    /// `op(a, b)`（`op` は [`ScalarBinaryOp`]）をホスト常駐 `Tensor<f32>` 入出力で計算する。[`Self::scalar_unary`] の
+    /// 2 項版で契約・デフォルト実装の設計方針は同一。`a`／`b` は `BackendOps::add`／`mul` と同じ NumPy 互換
+    /// ブロードキャスト（broadcast 後の共通 shape で計算する）。
     fn scalar_binary(
         &self,
         op: ScalarBinaryOp,
@@ -2404,23 +2000,16 @@ pub trait BackendOps {
     fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError>;
     fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError>;
 
-    /// `dim` 軸に沿った縮約最小値（`torch.min(dim)` 相当。イシュー
-    /// #1720）。`dim: None` は全軸縮約（スカラー）。[`Self::max`] と
-    /// 対称の意味論だが、`max` が必須メソッドなのに対し本メソッドは
-    /// **デフォルトメソッド**として非破壊拡張する（`fandhe-ai-tensor-core`
-    /// は crates.io 公開済みのため、既存の全 `BackendOps` 実装者
-    /// 〈テスト用モック等〉を壊さない `sort`／`topk` と同じ拡張方針。
-    /// 詳細は下記「デフォルト実装」節）。
+    /// `dim` 軸に沿った縮約最小値（`torch.min(dim)` 相当）。`dim: None` は全軸縮約（スカラー）。[`Self::max`] と
+    /// 対称の意味論だが、`max` が必須メソッドなのに対し本メソッドは**デフォルトメソッド**として非破壊拡張する
+    /// （`fandhe-ai-tensor-core` は公開済みのため、既存の全 `BackendOps` 実装者を壊さない。`sort`／`topk` と同じ方針）。
     ///
     /// **数値契約**:
-    /// - **NaN 非伝播**: `f32::min`（`fminf` と同じ）を用いる。
-    ///   `+0.0`／`-0.0` は `partial_cmp` が `Equal` とみなすため実装
-    ///   依存の一方が採用される。
-    /// - **空縮約**: 縮約対象の要素数が 0 の場合は単位元を持たないため
-    ///   エラーとする（`Self::max` の CPU 参照実装
-    ///   〈`backend-cpu::reduction::max`〉と同じ `EmptyReduction`
-    ///   方針。実装側は [`crate::ops_shape::reduce_out_shape`] で
-    ///   `dim` を再検査したうえで空縮約を検出すること）。
+    /// - **NaN 非伝播**: `f32::min`（`fminf` と同じ）を用いる。`+0.0`／`-0.0` は `partial_cmp` が `Equal` とみなすため
+    ///   実装依存の一方が採用される。
+    /// - **空縮約**: 縮約対象の要素数が 0 の場合は単位元を持たないためエラーとする（`Self::max` の CPU 参照実装
+    ///   〈`backend-cpu::reduction::max`〉と同じ `EmptyReduction` 方針）。実装側は
+    ///   [`crate::ops_shape::reduce_out_shape`] で `dim` を再検査したうえで空縮約を検出すること。
     fn min(&self, _a: &Tensor<f32>, _dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
         Err(BackendError::Unsupported(
             "min: default fail-safe (no min reduction kernel available for this backend; \
@@ -2429,30 +2018,21 @@ pub trait BackendOps {
         ))
     }
 
-    /// `dim` 軸に沿った最大値の添字（`torch.argmax(dim)` 相当。イシュー
-    /// #1720）。戻り値は `Tensor<i32>`（[`Self::sort`] の `index` と同型）
-    /// で shape は [`crate::ops_shape::reduce_out_shape`]（`min`／`max`
-    /// と同じ縮約 shape）。**非微分演算**（テープにノードを追加しない。
-    /// `Var::argsort` と同じ扱い）。
+    /// `dim` 軸に沿った最大値の添字（`torch.argmax(dim)` 相当）。戻り値は `Tensor<i32>`（[`Self::sort`] の `index` と同型）で、
+    /// shape は [`crate::ops_shape::reduce_out_shape`]（`min`／`max` と同じ縮約 shape）。**非微分演算**
+    /// （テープにノードを追加しない。`Var::argsort` と同じ扱い）。
     ///
     /// **走査契約**（実装側が必ず守ること）:
-    /// 1. **タイ**: 同値（`==`）の場合は `dim` 軸上の**最初の**添字を
-    ///    返す（`v > best` のときのみ更新する昇順走査）。
-    /// 2. **NaN**: [`Self::max`] の NaN 非伝播規約と整合させる——
-    ///    `best` が NaN なら次の非 NaN 値で置換し、`v` が NaN なら
-    ///    無視する（全要素 NaN の場合は添字 0）。
-    /// 3. **決定性**: 逐次走査（縮約軸内は逐次・出力要素側のみ並列可）
-    ///    で run-to-run bit 同一の添字を返す。
+    /// 1. **タイ**: 同値（`==`）の場合は `dim` 軸上の**最初の**添字を返す（`v > best` のときのみ更新する昇順走査）。
+    /// 2. **NaN**: [`Self::max`] の NaN 非伝播規約と整合させる。`best` が NaN なら次の非 NaN 値で置換し、
+    ///    `v` が NaN なら無視する（全要素 NaN の場合は添字 0）。
+    /// 3. **決定性**: 逐次走査（縮約軸内は逐次・出力要素側のみ並列可）で run-to-run bit 同一の添字を返す。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::sort`]／[`Self::topk`] と同じ非破壊拡張・fail-safe。
-    /// 既定は [`BackendError::Unsupported`] を返し、`Var::argmax` は
-    /// `Unsupported` のときのみホスト参照実装（`fandhe_ai_autodiff::
-    /// eval::argmax`）へフォールバックする（それ以外のエラーは伝播
-    /// する。判定迂回経路を作らない。`.claude/rules/security.md` A08）。
-    /// 実装側でも `dim` を [`crate::ops_shape::reduce_out_shape`] で
-    /// 再検査し、範囲外は [`BackendError::ShapeMismatch`] を返すこと
+    /// [`Self::sort`]／[`Self::topk`] と同じ非破壊拡張・fail-safe。[`BackendError::Unsupported`] を返し、`Var::argmax` は
+    /// `Unsupported` のときのみホスト参照実装（`fandhe_ai_autodiff::eval::argmax`）へフォールバックする
+    /// （それ以外のエラーは伝播。`.claude/rules/security.md` A08）。実装側も `dim` を
+    /// [`crate::ops_shape::reduce_out_shape`] で再検査し、範囲外は [`BackendError::ShapeMismatch`] を返すこと
     /// （fail-closed）。空縮約は [`Self::min`] と同じくエラーとする。
     fn argmax(&self, _a: &Tensor<f32>, _dim: Option<usize>) -> Result<Tensor<i32>, BackendError> {
         Err(BackendError::Unsupported(
@@ -2462,12 +2042,9 @@ pub trait BackendOps {
         ))
     }
 
-    /// `dim` 軸に沿った最小値の添字（`torch.argmin(dim)` 相当。イシュー
-    /// #1720）。[`Self::argmax`] の最小値版で、走査契約・空縮約の扱い
-    /// （エラー）・デフォルト実装方針（既定 `Unsupported`・`Var::argmin`
-    /// が `fandhe_ai_autodiff::eval::argmin` へフォールバック）は
-    /// [`Self::argmax`] と対称（NaN 規約は [`Self::min`] と整合させ、
-    /// `v < best` のときのみ更新する）。
+    /// `dim` 軸に沿った最小値の添字（`torch.argmin(dim)` 相当）。[`Self::argmax`] の最小値版で、走査契約・
+    /// 空縮約の扱い（エラー）・デフォルト実装方針（既定 `Unsupported`・`Var::argmin` が `eval::argmin` へフォールバック）は
+    /// [`Self::argmax`] と対称（NaN 規約は [`Self::min`] と整合させ、`v < best` のときのみ更新する）。
     fn argmin(&self, _a: &Tensor<f32>, _dim: Option<usize>) -> Result<Tensor<i32>, BackendError> {
         Err(BackendError::Unsupported(
             "argmin: default fail-safe (no argmin kernel available for this backend; fall \
@@ -2476,28 +2053,18 @@ pub trait BackendOps {
         ))
     }
 
-    /// 平均二乗誤差 `reduction(Σ(pred−target)²)` の forward を 1 個の
-    /// 融合カーネルで計算する（イシュー #1045・親イシュー #1043）。
+    /// 平均二乗誤差 `reduction(Σ(pred−target)²)` の forward を 1 個の融合カーネルで計算する。
     ///
-    /// `pred`／`target` は同一 shape（呼び出し元が [`crate::ops_shape::
-    /// require_same_shape`] で検証済み）。戻り値は shape `[]`（スカラー）。
-    /// `numel == 0` は `Mean`／`Sum` とも `0.0`（`fandhe_ai_autodiff::eval::
-    /// mse_loss` の既存契約と同じ。mean 側はゼロ除算回避、sum 側は空和が
-    /// 数学的に 0 のため元々の定義と一致）。
+    /// `pred`／`target` は同一 shape（呼び出し元が [`crate::ops_shape::require_same_shape`] で検証済み）。
+    /// 戻り値は shape `[]`（スカラー）。`numel == 0` は `Mean`／`Sum` とも `0.0`
+    /// （`fandhe_ai_autodiff::eval::mse_loss` の契約と同じ。mean はゼロ除算回避、sum は空和が 0）。
     ///
     /// # デフォルト実装
-    ///
-    /// 本メソッドは `gemm_bias_act`・`sgd_step_device` と同じ非破壊拡張
-    /// （デフォルトメソッド追加。公開 API 非破壊はガードレール条件・
-    /// `.claude/rules/security.md`）であり、既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とする。
-    /// `fandhe_ai_autodiff::var::Var::mse_loss_with` は `Unsupported` の
-    /// ときのみ従来のホスト参照実装（`eval::mse_loss`）へフォールバック
-    /// し、それ以外のエラーは伝播する（判定迂回経路を作らない。
-    /// `.claude/rules/security.md` A08）。CPU／CUDA／Metal の各実装は
-    /// このデフォルトをカーネル内融合実装でオーバーライドする
-    /// （`backend-cpu::mse`・`backend-cuda::mse`・`backend-metal::mse`
-    /// 参照）。
+    /// `gemm_bias_act`・`sgd_step_device` と同じ非破壊拡張（`.claude/rules/security.md`）。
+    /// [`BackendError::Unsupported`] を返す fail-safe とし、`fandhe_ai_autodiff::var::Var::mse_loss_with` は
+    /// `Unsupported` のときのみホスト参照実装（`eval::mse_loss`）へフォールバックし、それ以外のエラーは伝播する
+    /// （`.claude/rules/security.md` A08）。CPU／CUDA／Metal はカーネル内融合実装でオーバーライドする
+    /// （`backend-cpu::mse`・`backend-cuda::mse`・`backend-metal::mse`）。
     fn mse_loss(
         &self,
         _pred: &Tensor<f32>,
@@ -2509,28 +2076,19 @@ pub trait BackendOps {
         ))
     }
 
-    /// 平均二乗誤差の backward（`dPred = scale·(pred−target)`）を 1 個の
-    /// 融合カーネルで計算する（イシュー #1045）。
+    /// 平均二乗誤差の backward（`dPred = scale·(pred−target)`）を 1 個の融合カーネルで計算する。
     ///
-    /// `scale` は呼び出し元（`fandhe_ai_autodiff::grad::vjp` の
-    /// `Op::MseLoss` 分岐）が上流勾配 `g`（スカラー）と `reduction` から
-    /// 事前計算して渡す（`Mean` は `g·2/n`、`Sum` は `g·2`）。カーネル側は
-    /// 縮約種別を意識せずこの `scale` を適用するだけでよい。
+    /// `scale` は呼び出し元（`fandhe_ai_autodiff::grad::vjp` の `Op::MseLoss` 分岐）が上流勾配 `g`（スカラー）と
+    /// `reduction` から事前計算して渡す（`Mean` は `g·2/n`、`Sum` は `g·2`）。カーネルは縮約種別を意識せず
+    /// `scale` を適用するだけでよい。
     ///
-    /// `dTarget = −dPred` は常に成り立つ（`d/dtarget (pred−target)² =
-    /// −2(pred−target)`）ため、本メソッドは `dPred` の 1 テンソルのみを
-    /// 返す契約とする（`dTarget` を別テンソルとしてカーネルに計算・
-    /// 転送させるのは無駄な allocation・D2H を増やすだけであり、融合
-    /// カーネルで転送量を削減するという本イシューの目的と矛盾する）。
-    /// 呼び出し元がホスト側で `dPred` を符号反転するだけで `dTarget` を
-    /// 得る（`grad.rs` 参照）。
+    /// `dTarget = −dPred` は常に成り立つため、`dPred` の 1 テンソルのみを返す（`dTarget` を別テンソルで
+    /// 計算・転送するのは無駄な allocation・D2H を増やす）。呼び出し元がホスト側で符号反転して `dTarget` を得る
+    /// （`grad.rs` 参照）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::mse_loss`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、`Var::
-    /// mse_loss_with` の呼び出し元（`grad::vjp`）は `Unsupported` の
-    /// ときのみ既存のホスト参照実装（`mse_loss_vjp`）へフォールバックする。
+    /// [`Self::mse_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe とし、`Var::mse_loss_with` の
+    /// 呼び出し元（`grad::vjp`）は `Unsupported` のときのみホスト参照実装（`mse_loss_vjp`）へフォールバックする。
     fn mse_loss_backward(
         &self,
         _pred: &Tensor<f32>,
@@ -2542,29 +2100,18 @@ pub trait BackendOps {
         ))
     }
 
-    /// Huber／SmoothL1 損失（`d = pred − target` として `|d| < delta` で
-    /// `0.5·d²`〈`SmoothL1` は `/delta` でスケール〉・それ以外で
-    /// `delta·(|d| − 0.5·delta)`〈`SmoothL1` は `|d| − 0.5·delta`〉）の
-    /// forward を 1 個の融合カーネルで計算する（イシュー #1739）。
+    /// Huber／SmoothL1 損失（`d = pred − target` として `|d| < delta` で `0.5·d²`〈`SmoothL1` は `/delta` でスケール〉・
+    /// それ以外で `delta·(|d| − 0.5·delta)`〈`SmoothL1` は `|d| − 0.5·delta`〉）の forward を 1 個の融合カーネルで計算する。
     ///
-    /// `pred`／`target` は同一 shape（呼び出し元が [`crate::ops_shape::
-    /// require_same_shape`] で検証済み）。`delta` は呼び出し元
-    /// （`fandhe_ai_autodiff::var::Var::huber_loss`／`smooth_l1_loss`）が
-    /// 有限かつ `> 0` を検証済み。戻り値は shape `[]`（スカラー）。
-    /// `numel == 0` は `Mean`／`Sum` とも `0.0`（[`Self::mse_loss`] と
-    /// 同じ契約）。
+    /// `pred`／`target` は同一 shape（呼び出し元が [`crate::ops_shape::require_same_shape`] で検証済み）。`delta` は
+    /// 呼び出し元（`fandhe_ai_autodiff::var::Var::huber_loss`／`smooth_l1_loss`）が有限かつ `> 0` を検証済み。
+    /// 戻り値は shape `[]`（スカラー）。`numel == 0` は `Mean`／`Sum` とも `0.0`（[`Self::mse_loss`] と同じ）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::mse_loss`] と同じ非破壊拡張（デフォルトメソッド追加）
-    /// であり、既定は [`BackendError::Unsupported`] を返す fail-safe と
-    /// する。`Var::huber_loss_impl` は `Unsupported` のときのみ従来の
-    /// ホスト参照実装（`eval::huber_loss`）へフォールバックし、それ以外
-    /// のエラーは伝播する（判定迂回経路を作らない。
-    /// `.claude/rules/security.md` A08）。CPU／CUDA／Metal の各実装は
-    /// このデフォルトをカーネル内融合実装でオーバーライドする
-    /// （`backend-cpu::huber`・`backend-cuda::huber`・`backend-metal::huber`
-    /// 参照）。
+    /// [`Self::mse_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe とし、`Var::huber_loss_impl` は
+    /// `Unsupported` のときのみホスト参照実装（`eval::huber_loss`）へフォールバックし、それ以外のエラーは伝播する
+    /// （`.claude/rules/security.md` A08）。CPU／CUDA／Metal はカーネル内融合実装でオーバーライドする
+    /// （`backend-cpu::huber`・`backend-cuda::huber`・`backend-metal::huber`）。
     fn huber_loss(
         &self,
         _pred: &Tensor<f32>,
@@ -2579,28 +2126,18 @@ pub trait BackendOps {
         ))
     }
 
-    /// Huber／SmoothL1 損失の backward（`dPred = scale·grad_elem(d)`。
-    /// `grad_elem(d)` は `|d| < delta` で `d`〈`SmoothL1` は `/delta`〉・
-    /// それ以外で `copysign(delta, d)`〈`SmoothL1` は `copysign(1, d)`〉）
-    /// を 1 個の融合カーネルで計算する（イシュー #1739）。
+    /// Huber／SmoothL1 損失の backward（`dPred = scale·grad_elem(d)`。`grad_elem(d)` は `|d| < delta` で `d`
+    /// 〈`SmoothL1` は `/delta`〉・それ以外で `copysign(delta, d)`〈`SmoothL1` は `copysign(1, d)`〉）を
+    /// 1 個の融合カーネルで計算する。
     ///
-    /// `scale` は呼び出し元（`fandhe_ai_autodiff::grad::vjp` の
-    /// `Op::HuberLoss` 分岐）が上流勾配 `g`（スカラー）と `reduction` から
-    /// 事前計算して渡す（`Mean` は `g/n`、`Sum` は `g`。[`Self::
-    /// mse_loss_backward`] と異なり係数 2 は付かない）。
-    ///
-    /// `dTarget = −dPred` は常に成り立つ（損失は `d = pred − target`
-    /// のみに依存する）ため、[`Self::mse_loss_backward`] と同じ理由で
-    /// 本メソッドは `dPred` の 1 テンソルのみを返す契約とする
-    /// （呼び出し元がホスト側で符号反転して `dTarget` を得る）。
+    /// `scale` は呼び出し元（`fandhe_ai_autodiff::grad::vjp` の `Op::HuberLoss` 分岐）が上流勾配 `g`（スカラー）と
+    /// `reduction` から事前計算して渡す（`Mean` は `g/n`、`Sum` は `g`。[`Self::mse_loss_backward`] と異なり係数 2 は付かない）。
+    /// `dTarget = −dPred` は常に成り立つ（損失は `d = pred − target` のみに依存する）ため、
+    /// [`Self::mse_loss_backward`] と同じ理由で `dPred` の 1 テンソルのみを返す（呼び出し元が符号反転して `dTarget` を得る）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::huber_loss`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、`Var::
-    /// huber_loss_impl` の呼び出し元（`grad::vjp`）は `Unsupported` の
-    /// ときのみ既存のホスト参照実装（`huber_loss_vjp`）へフォールバック
-    /// する。
+    /// [`Self::huber_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe とし、`Var::huber_loss_impl` の
+    /// 呼び出し元（`grad::vjp`）は `Unsupported` のときのみホスト参照実装（`huber_loss_vjp`）へフォールバックする。
     fn huber_loss_backward(
         &self,
         _pred: &Tensor<f32>,
@@ -2616,29 +2153,20 @@ pub trait BackendOps {
         ))
     }
 
-    /// 二値交差エントロピー損失（`BCELoss`／`BCEWithLogitsLoss`。
-    /// [`BceKind`] で分岐）の forward を 1 個の融合カーネルで計算する
-    /// （イシュー #1737・親イシュー #1609）。
+    /// 二値交差エントロピー損失（`BCELoss`／`BCEWithLogitsLoss`。[`BceKind`] で分岐）の forward を
+    /// 1 個の融合カーネルで計算する。
     ///
-    /// `input`／`target` は同一 shape（呼び出し元が
-    /// [`crate::ops_shape::require_same_shape`] で検証済み）。戻り値は
-    /// shape `[]`（スカラー）。`numel == 0` は `Mean`／`Sum` とも `0.0`
-    /// （[`Self::mse_loss`] と同じ空縮約契約）。
+    /// `input`／`target` は同一 shape（呼び出し元が [`crate::ops_shape::require_same_shape`] で検証済み）。
+    /// 戻り値は shape `[]`（スカラー）。`numel == 0` は `Mean`／`Sum` とも `0.0`（[`Self::mse_loss`] と同じ）。
     ///
-    /// `input ∈ [0, 1]`（[`BceKind::Probabilities`] のときのみ）の範囲
-    /// 検査は呼び出し元（`fandhe_ai_autodiff::var::Var::bce_loss`）が
-    /// 本メソッド呼び出し前にホスト側で行う契約であり、本メソッド自身は
-    /// 範囲検査を行わない（カーネル内での分岐・エラー伝播コストを避ける
-    /// ため。`.claude/rules/security.md` A03 の観点はホスト側検査で
-    /// 満たす）。
+    /// `input ∈ [0, 1]`（[`BceKind::Probabilities`] のときのみ）の範囲検査は呼び出し元
+    /// （`fandhe_ai_autodiff::var::Var::bce_loss`）が呼び出し前にホスト側で行う契約で、本メソッド自身は行わない
+    /// （カーネル内の分岐・エラー伝播コストを避けるため。`.claude/rules/security.md` A03 の観点はホスト側検査で満たす）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::mse_loss`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とし、
-    /// `Var::bce_loss`／`bce_with_logits_loss` は `Unsupported` の
-    /// ときのみホスト参照実装（`eval::bce_loss`）へフォールバックする
-    /// （それ以外のエラーは伝播する。判定迂回経路を作らない）。
+    /// [`Self::mse_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe とし、
+    /// `Var::bce_loss`／`bce_with_logits_loss` は `Unsupported` のときのみホスト参照実装（`eval::bce_loss`）へ
+    /// フォールバックする（それ以外のエラーは伝播）。
     fn bce_loss(
         &self,
         _input: &Tensor<f32>,
@@ -2651,25 +2179,16 @@ pub trait BackendOps {
         ))
     }
 
-    /// 二値交差エントロピー損失の backward（`dInput`）を 1 個の融合
-    /// カーネルで計算する（イシュー #1737）。
+    /// 二値交差エントロピー損失の backward（`dInput`）を 1 個の融合カーネルで計算する。
     ///
-    /// [`Self::mse_loss_backward`] と異なり `dTarget = -dInput` という
-    /// 単純な符号反転関係が成り立たない（`dInput`／`dTarget` の式が
-    /// 非対称。`docs/compat-api-scope.md` §1.2 参照）ため、本メソッドは
-    /// `dInput` のみを返し、`dTarget` は呼び出し元（`grad::vjp`）が
-    /// ホスト側で要素ごとに計算する（新規 GPU カーネル起動・D2H を
-    /// 増やさないための設計判断。`mse_loss_backward` の dTarget 省略と
-    /// 同じ動機）。
-    ///
-    /// `scale` は呼び出し元が上流勾配 `g`（スカラー）と `reduction` から
-    /// 事前計算して渡す（`Mean` は `g/n`、`Sum` は `g`。二乗誤差の
-    /// `2` 倍係数を持つ `mse_loss_backward` の `scale` とは異なる）。
+    /// [`Self::mse_loss_backward`] と異なり `dTarget = -dInput` の単純な符号反転関係が成り立たない
+    /// （式が非対称。`docs/compat-api-scope.md` §1.2）ため、本メソッドは `dInput` のみを返し、`dTarget` は
+    /// 呼び出し元（`grad::vjp`）がホスト側で要素ごとに計算する（GPU カーネル起動・D2H を増やさないため）。
+    /// `scale` は呼び出し元が上流勾配 `g`（スカラー）と `reduction` から事前計算して渡す
+    /// （`Mean` は `g/n`、`Sum` は `g`。`mse_loss_backward` の係数 2 は付かない）。
     ///
     /// # デフォルト実装
-    ///
-    /// [`Self::bce_loss`] と同じ非破壊拡張。既定は
-    /// [`BackendError::Unsupported`] を返す fail-safe とする。
+    /// [`Self::bce_loss`] と同じ非破壊拡張。[`BackendError::Unsupported`] を返す fail-safe。
     fn bce_loss_backward(
         &self,
         _input: &Tensor<f32>,
