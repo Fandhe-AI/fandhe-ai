@@ -1,50 +1,22 @@
-//! `TypedOps<f64>` の CPU 実装（イシュー #1697・親 #1649）。
+//! `TypedOps<f64>` の CPU 実装。
 //!
-//! `crate::ops::CpuBackendOps` から `BackendOps::typed_ops_f64()`（accessor。
-//! `ops.rs` 参照）経由でのみ到達する f64 演算本体。`docs/backend-dtype-dispatch-design.md`
-//! §4 案 D（型パラメータ trait 1 本への集約）に従い、対象は最小集合 8 演算
-//! （`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`）に固定する
-//! （設計 §4.2・本イシューの承認事項 6）。
+//! `BackendOps::typed_ops_f64()`（`ops.rs` 参照）経由でのみ到達する。対象は
+//! `docs/backend-dtype-dispatch-design.md` §4 案 D の最小集合 8 演算
+//! （`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`）。
 //!
-//! # f32 ホットパスとの関係（自己完結モジュール方針）
-//!
-//! 本モジュールは `crate::elementwise`／`crate::reduction`／`crate::gemm`／
-//! `crate::gemm_blis` の f32 実装本体を一切変更せず、走査構造（2 層構成の
-//! 「スライスカーネル層」「Tensor 入口層」・`ElementwiseReadOperand` 相当の
-//! stride 読み・`sum`/`max` の `CHUNK` 単位分割）を f64 向けに書き写す形で
-//! 自己完結させる。理由:
-//!
-//! 1. `.claude/rules/coding-rust.md` の「f32 経路 bit 同一」契約を
-//!    `git diff --stat`（f32 実装ファイルへの変更が可視性変更〈`pub(crate)`
-//!    化〉のみであること）で構造的に示せる
-//! 2. #1698（f16）／#1699（bf16）が同じ base から並走しうるため、共有
-//!    ファイルの汎用化（`T: Element` ジェネリック化）はコンフリクト源になる
-//! 3. `docs/backend-dtype-dispatch-design.md` §4.1 は共通境界の追加を
-//!    「複数 impl で実際に共通化が必要になった時点」と定めている
-//!
-//! `crate::reduction` の `CHUNK`（決定性契約の固定チャンクサイズ）・
-//! `unravel`（線形 index の多次元展開）・`checked_product`（オーバーフロー
-//! 検査つき次元積）は `pub(crate)` 化して再利用し、チャンク分割・展開
-//! ロジックの二重管理を避ける。`crate::elementwise::increment_index` も
-//! 同様に再利用する。
+//! 自己完結方針: f32 実装（`elementwise`／`reduction`／`gemm`／`gemm_blis`）は変えず、走査構造を f64 向けに
+//! 書き写す。「f32 経路 bit 同一」を f32 側の可視性変更だけで示せ、並走する f16／bf16 実装
+//! とのコンフリクトも避けられるため。`crate::reduction` の `CHUNK`・`unravel`・
+//! `checked_product` と `crate::elementwise::increment_index` は `pub(crate)` で再利用する。
 //!
 //! # 数値契約
 //!
-//! - `gemm`: 累算は `f64::mul_add`（FMA 契約統一の f64 版）。ikj 順・
-//!   出力要素ごとの累積順序は逐次と同一。並列化は C の行（i）単位のみ
-//!   分割し、各出力要素の累積順序をスレッド数非依存にする（BLIS 型
-//!   packing・NT/TN fast path は対象外。f64 に性能目標がないため）
-//! - `sum`（全縮約）: `CHUNK` 単位の `par_chunks` でチャンク内逐次・
-//!   チャンク間固定順序結合（`crate::reduction::sum_slice` と同型の決定性
-//!   契約）。アキュムレータは f64（出力 dtype と同一のため downcast なし）
-//! - `sum`（軸指定）: 出力要素側のみ並列・縮約軸は昇順逐次
-//! - `max`: 単位元 `f64::NEG_INFINITY`・`f64::max`（NaN 非伝播は f32 版と
-//!   同じ既知事項。スコープ外）。空縮約は
+//! - `gemm`: 累算は `f64::mul_add`・ikj 順。並列化は C の行単位のみ（累積順序はスレッド数
+//!   非依存）。BLIS 型 packing・NT/TN fast path は対象外
+//! - `sum`（全縮約）: `CHUNK` 単位の `par_chunks`・チャンク内逐次・チャンク間固定順序結合。
+//!   アキュムレータは f64。軸指定は出力要素側のみ並列で縮約軸は昇順逐次
+//! - `max`: 単位元 `f64::NEG_INFINITY`・NaN 非伝播（f32 版と同じ）。空縮約は
 //!   `BackendError::KernelLaunchFailed`（`sum` の空縮約は `0.0`）
-//! - `relu`/`exp`/`tanh`: `x.max(0.0)`／`f64::exp`／`f64::tanh`
-//!
-//! tolerance 定数（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）は
-//! 変更しない（`crate::parity`。ユーザー承認範囲外）。
 
 use rayon::prelude::*;
 
@@ -115,11 +87,9 @@ fn contiguity_fail_safe(msg: impl std::fmt::Display) -> BackendError {
 fn gemm_row_parallel_f64(a: &[f64], b: &[f64], c: &mut [f64], n: usize, k: usize) {
     // `n == 0`（出力列数 0）の場合、`rayon::par_chunks_mut(0)` は
     // `chunk_size must not be zero` で panic する。`c` はこのとき必ず
-    // 空スライス（`m * 0 == 0`）であり書き込むべき要素も存在しないため、
-    // ここで早期リターンして panic を回避する（`BackendOps::gemm`
-    // 〈f32 版〉が `n == 0` を `Ok([m, 0])` として正しく扱う契約・
-    // `crate::parity::matmul_reference_fma_f64` が `n == 0` を単に
-    // 0 回ループとして扱う契約と揃える。イシュー #1697 レビュー指摘）。
+    // 空スライス（`m * 0 == 0`）で書き込む要素も無いため、早期リターンして panic を
+    // 回避する（f32 版 `BackendOps::gemm` の `Ok([m, 0])` や
+    // `crate::parity::matmul_reference_fma_f64` の扱いと揃える）。
     if n == 0 {
         return;
     }
@@ -583,8 +553,7 @@ mod tests {
     fn gemm_f64_handles_zero_output_columns() {
         // n == 0 (b: [k, 0]) の場合、rayon `par_chunks_mut(0)` の panic
         // （`chunk_size must not be zero`）を回避しつつ `Ok([m, 0])` を
-        // 返すことを確認する（`BackendOps::gemm`〈f32 版〉と揃える契約。
-        // イシュー #1697 レビュー指摘）。
+        // 返すことを確認する（f32 版 `BackendOps::gemm` と揃える契約）。
         let a = Tensor::new(vec![1.0; 6], &[2, 3]).unwrap();
         let b = Tensor::new(vec![], &[3, 0]).unwrap();
         let c = gemm_f64(&a, &b).unwrap();

@@ -1,207 +1,28 @@
-//! 決定性モード（イシュー #2157・親 #2131）の棚卸し結果
-//! （`docs/autodiff-determinism-mode-design.md` §2）を固定する fail-closed
-//! インベントリテスト。
+//! 決定性モードの棚卸し結果（`docs/autodiff-determinism-mode-design.md` §2）を固定する
+//! fail-closed インベントリテスト。
 //!
-//! (a) ソース走査: `crates/backend-cpu/src/**/*.rs` の中で rayon 並列
-//!     イテレータ（`par_iter`／`par_chunks`／`into_par_iter`／
-//!     `rayon::`）を使うファイル集合が allowlist と完全一致すること
-//!     （過不足いずれも検出。新しいファイルが並列化を導入した場合、
-//!     決定性の根拠を棚卸しし本ファイルの allowlist を更新するまで
-//!     CI を落とす）。rayon 並列イテレータ（メソッド呼び出し形・
-//!     メソッド値／パス参照形・UFCS 形いずれも）と `.sum()`／
-//!     `.reduce(`／`reduce_with`／`.product(`／`.fold(` 等の縮約が、
-//!     レキシカルスコープ・ブロック深さ・括弧深さを考慮した文境界の
-//!     上で共起する箇所（分割依存の縮約——結果がスレッド割り当てに
-//!     依存しうる典型パターン）が 0 件であること（走査方式は下記
-//!     §「文境界・レキシカルスコープ・汚染追跡の方式」を参照。
-//!     PR #2274 で 6 ラウンド、その後の敵対的レビューでさらに 11 件の
-//!     検出漏れ・過検出が指摘され、その都度走査方式を是正した）。
-//!     `fetch_add`（等の atomic read-modify-write 蓄積）が本番未結線
-//!     の診断コード 1 箇所（`gemm_blis/mod.rs`。`#[cfg(test)]` ゲート
-//!     済み）以外に存在しないこと。
-//!
-//! (b) end-to-end スレッド数不変性: `Tape::new_with_ops(Box::new(
-//!     CpuBackendOps::new()))` 上で並列経路に入る規模の MLP を実行し、
-//!     1 スレッド・4 スレッドで forward・backward が bit 完全一致する
-//!     こと。決定性モード ON でも同様。
+//! (a) ソース走査: `crates/backend-cpu/src/**/*.rs` で rayon 並列イテレータ（`par_iter`／
+//!     `par_chunks`／`into_par_iter`／`rayon::`）を使うファイル集合が allowlist と完全一致する
+//!     こと（並列化の導入は、決定性の根拠を棚卸しして allowlist を更新するまで CI を落とす）。
+//!     並列イテレータと縮約（`.sum()`／`.reduce(`／`.fold(` 等）が同一文内・汚染識別子経由で
+//!     共起する箇所が 0 件であること。atomic 蓄積（`fetch_add` 等）が本番未結線の診断コード
+//!     以外に存在しないこと。
+//! (b) end-to-end スレッド数不変性: 並列経路に入る規模の MLP を 1 スレッド・4 スレッドで
+//!     実行し、forward・backward が bit 完全一致すること（決定性モード ON でも同様）。
 //!
 //! ## 文境界・レキシカルスコープ・汚染追跡の方式
 //!
-//! 旧実装は `cleaned.split(';')` によるフラットな文分割ヒューリス
-//! ティックで、関数本体最初の `let`・型注釈 `let`・turbofish
-//! `.sum::<T>()`・`.par_bridge(`・balanced ブロック初期化式などを順に
-//! 継ぎ足しで対応してきたが、6 ラウンド連続で同類型の検出漏れが
-//! 指摘された（未閉じ `{` の剥がしが残余の `}` を無視する等）。その後、
-//! 文分割をブロック深さ考慮の再帰下降へ置き換えたが、汚染集合の
-//! 管理を「`fn` という語が文の先頭付近に現れたら丸ごと `clear()`
-//! する」ヒューリスティックで行っていたため、ローカル `fn`・
-//! `fn(i32) -> i32` 型注釈・ローカル `impl` を挟むだけで汚染集合が
-//! 全消去される、UFCS 呼び出しを検出できない、`Vec` への `collect`
-//! で連鎖が切れた初期化式を誤って汚染するといった過検出・検出漏れが
-//! 敵対的レビューで指摘された。さらにその是正後、次の 4 件が追加で
-//! 指摘された: (i) 「並列マーカーと同じか浅い深さの collect なら
-//! 一律に遮断する」という単純な深さ比較は、`(data.par_iter(),
-//! other.collect::<Vec<_>>()).0` のようにタプル要素として無関係に
-//! 同居するだけの collect まで遮断してしまう（codex-review 指摘 P1）。
-//! (ii) `statement_own_view` がネストした `{...}` ブロック本体を単純
-//! 空白化していたため、`{ .. }.sum()` のようにブロック式の直後に
-//! 連鎖する縮約が、同一文判定・UFCS 判定のどちらからも見えなかった
-//! （Cursor Bugbot 指摘）。(iii) (ii) の初回是正はブロック本体を合成
-//! マーカー文字列（`.par_iter(` 等）へ実際に書き換える方式だった
-//! ため、ブロック本体が合成マーカーの最小長（7 バイト）未満だと検出
-//! できない Critical な抜けがあった（`{it}`・`{ acc }` のような短い
-//! 汚染識別子 1 つだけのブロック式。敵対的レビュー指摘）。
-//! `statement_own_view` がテキストへ何も書き込まず「仮想マーカー
-//! 位置」を別チャネル（バイト位置のリスト）として返す方式へ置き換え、
-//! ブロック本体の長さに一切依存しない検出とした。(iv) さらにその後、
-//! 4 件が同時に指摘された: 固定文字列の部分一致（`.par_iter(`・
-//! `.sum(` 等）では空白・改行を挟む呼び出し（`data.par_iter ()
-//! .sum ()`・複数行の連鎖・`sum :: < f32 > ()` のような turbofish の
-//! 空白入り形）を見逃す（codex-review 指摘 P1）・固定文字列
-//! `.into_par_iter(` では `rayon::iter::IntoParallelIterator::
-//! into_par_iter(data)` のような UFCS 形の任意の修飾パスを拾えない
-//! （codex-review 指摘 P1）・(i) で導入した「同一メソッド連鎖」判定が
-//! `{` を連鎖の構成要素として扱っておらず、ブロック式の仮想マーカーの
-//! 直後に `.collect::<Vec<_>>()` が続いても遮断が素通りする過検出
-//! （Cursor Bugbot 指摘）・仮想マーカーの生存判定が並列マーカーには
-//! collect 遮断を適用する一方、汚染識別子にはしていなかったため
-//! `Vec` collect された連鎖でしか使われていない汚染識別子でもブロック
-//! を「生きている」と誤判定する過検出（Cursor Bugbot 指摘）。この
-//! 4 件は同類型（固定文字列一致・字句レベルの近似の限界）としてまとめ
-//! て塞ぎ、マーカー検出のすべて（並列マーカー・縮約マーカー・collect
-//! マーカー・連鎖の連続性判定）を `tokenize` による簡易字句解析
-//! （トークン列の照合）へ置き換えた。現行方式は次の 5 点で構成する:
-//!
-//! 1. **字句前処理**（`strip_comments_and_strings`）: `//`／`/* */`
-//!    （ネスト対応）・`"..."`・raw string（`r"..."`／`r#"..."#`）・
-//!    byte string（`b"..."`／`br#"..."#`）・char/byte literal（`'{'`／
-//!    `';'`／`'\''`／`'\u{7b}'` 等）を空白へ置換する。ライフタイム
-//!    （`'a`／`'static`）は「エスケープ列または 1 文字の直後に閉じ `'`
-//!    が続く」場合のみ char literal とみなす判定により誤って消費しない。
-//! 2. **ブロック深さを考慮した文境界**（`statement_spans`）:
-//!    `()`／`[]`／`{}` の深さを追跡し、深さ 0 での `;` と、深さ 0 に
-//!    戻る `}` のうち直後（空白を挟んで）が式の継続（`.`／`?`／二項
-//!    演算子／`[`／`(`／`else`／`catch`）でないものを文の終端とする。
-//! 3. **トークン照合によるマーカー検出**（`tokenize`・`find_par_marker_tokens`・
-//!    `find_reduce_marker_tokens`・`find_ufcs_reduce_calls`・
-//!    `find_collect_marker_tokens`）: 空白・改行を無視してトークン列
-//!    へ分割し、並列マーカーは「識別子が `par_` 接頭辞または
-//!    `into_par_iter` で、直前のトークンが `.` または `::`」、縮約
-//!    マーカーは「識別子が縮約名の集合（`REDUCE_MARKER_NAMES`）に
-//!    含まれ、直前が `.`（メソッド形）または `::`（UFCS 形）で、直後
-//!    が呼び出し括弧または turbofish 経由の呼び出し括弧」、collect
-//!    マーカーは「`.collect::<Vec<`・`.collect_into_vec(`」で判定する。
-//!    直前・直後のトークンのみを見るため、`T::par_iter`（パス参照
-//!    形）・`rayon::iter::IntoParallelIterator::into_par_iter(data)`
-//!    （UFCS 形。修飾パスの深さ・区切りの数によらない）・
-//!    `ParallelIterator::sum(...)`（UFCS 形の縮約。`has_ufcs_reduction`
-//!    が呼び出し引数リストの内側を別途走査し、並列マーカーまたは汚染
-//!    識別子があれば 1 件とカウントする。同一文内で他規則と二重計上
-//!    しない）を一律に扱える。
-//! 4. **`.collect(` による並列→逐次の連鎖の遮断（同一メソッド連鎖上
-//!    に限る）**: 並列マーカー・汚染識別子と縮約マーカーの間に collect
-//!    マーカーが挟まる場合は接続しないとみなすが、「同じか浅い深さ」
-//!    という単純な比較だけでは遮断範囲が広すぎる（codex-review 指摘
-//!    P1: `(data.par_iter(), other.collect::<Vec<_>>()).0` のように
-//!    無関係なタプル要素として同居するだけの collect まで遮断して
-//!    しまう）。`is_same_method_chain` が「到達点（collect）自身の
-//!    深さを連鎖の合流点とみなし、そこまでトークンの深さが一度も
-//!    下回らず、かつ合流点の深さちょうどにあるトークンがすべて
-//!    メソッド連鎖の構成要素（識別子・`.`／`::`／`:`・turbofish の
-//!    `<`・`>`・`?`・括弧〈`()`／`{}`／`[]` すべて〉）であること」を
-//!    判定し、これを満たす collect のみを遮断とみなす
-//!    （`has_reduce_after`）。括弧に `{`／`}` を含めるのは Cursor
-//!    Bugbot 指摘の是正: 仮想マーカーの起点はブロックの `{` トークン
-//!    そのものであり、これを連鎖の構成要素として認めないと
-//!    `{ data.par_iter() }.collect::<Vec<_>>()` のようなブロック式
-//!    直後の collect による遮断が素通りしてしまう（過検出）。同じ
-//!    判定は文をまたぐ汚染の**発生源**判定（`initializer_taints`）
-//!    にも適用する: `let parts = data.par_iter().map(f)
-//!    .collect::<Vec<f32>>();` のように初期化式が Vec 確定で終わる
-//!    場合は束縛先を汚染しない。`.collect(` の後に再び並列マーカーが
-//!    現れる場合（`x.par_iter().collect::<Vec<_>>().par_iter()`）は
-//!    その後方のマーカー自身が汚染源になる。
-//! 5. **レキシカルスコープを持つ関数単位の汚染追跡**
-//!    （`count_in_scope`。再帰処理）: 文中の任意位置の `let`
-//!    （型注釈・タプルパターンを含む。`parse_let_binding_range`）
-//!    または `let` を伴わない単純代入 `IDENT = <式>;`
-//!    （`parse_plain_assignment_range`）を検出し、初期化式が汚染源
-//!    （4 の規則）を含めば束縛名を汚染する（`classify_taint`。
-//!    クロージャ本体やブロック式初期化子も初期化式のテキストをその
-//!    まま見る規則で自然に捕捉する）。汚染集合はレキシカルスコープ
-//!    単位で管理する: **fn アイテムの本体は空集合から始め**（fn は
-//!    ローカル変数をキャプチャしない）、それ以外のネストしたブロック
-//!    （if／for／loop／match アーム／ブロック式／クロージャ本体／
-//!    impl・mod 内の非 fn アイテム）は現在の汚染集合を引き継ぐ。
-//!    ネストしたブロック内の `let` による汚染はそのブロックに閉じ
-//!    親へ漏らさないが、`let` を伴わない単純代入による汚染だけは
-//!    親スコープへ伝播する（fn アイテムの境界をまたぐ場合は伝播しない）。
-//!
-//! 4 の `.collect(` 遮断規則はその後さらに 1 件の是正を受けた
-//! （codex P1）: `.collect::<Vec<_>>()` は「型で順序保持が明示される」
-//! ことを理由に一律遮断としていたが、rayon の `par_bridge()`
-//! （`ParallelBridge`／`IterBridge`。rayon 1.12.0 `src/iter/
-//! par_bridge.rs`）は `IndexedParallelIterator` を実装せず、複数
-//! スレッドが単一の `Mutex` 越しに逐次イテレータの `.next()` を
-//! 奪い合う実装のため収集順序が実行スケジュール依存になる。
-//! `data.iter().par_bridge().collect::<Vec<_>>().into_iter().sum()`
-//! は `.collect::<Vec<_>>()` を経由してもスレッド数依存の非決定性を
-//! 引き継ぐため、遮断してはならない。起点から collect までの区間
-//! （ネストしたブロック内部を含む）に識別子 `par_bridge`、または
-//! 初期化式に `par_bridge`／既存の順序非保証汚染識別子を含むために
-//! 「順序非保証」としても汚染された識別子（`tainted` とスコープ規則
-//! が同一の別集合 `unordered_tainted`。`order_unstable_positions_from_tokens`・
-//! `collect_blocks` 参照）が 1 つでもあれば、その collect は遮断しない
-//! （`initializer_taints`・同一文判定〈`has_reduce_after` 経由〉・
-//! UFCS 判定〈`has_ufcs_reduction`〉・仮想マーカーの生存判定
-//! 〈`has_live_chain_marker`・`has_live_tainted_ref`〉のすべてで
-//! 共通の判定を使う）。あわせて rayon 1.12.0 の `par_` 接頭辞 API・
-//! `into_par_iter`（本走査のマーカー検出対象）を全数確認したが、
-//! 順序非保証を明示するものは `par_bridge` のみだった。
-//! `rayon::iter::split`（`src/iter/splitter.rs`）はユーザー
-//! クロージャによる決定的な構造分割であり indexed source と同じ
-//! 性質を持つため対象外、`walk_tree`／`walk_tree_prefix`／
-//! `walk_tree_postfix`（`src/iter/walk_tree.rs`）は素の `walk_tree`
-//! のみ順序非保証を明記するがいずれも自由関数であり `par_` 接頭辞
-//! でも `into_par_iter` でもないため、本走査のマーカー検出対象自体に
-//! 含まれず変更不要と判断した。
-//!
-//! 同一文中の共起判定（`has_depth_aware_par_reduce`・
-//! `has_ufcs_reduction`）は、文内にネストした `{...}` ブロック本体を
-//! 塗りつぶしたテキストと「仮想マーカー位置」の一覧（`statement_own_view`
-//! の戻り値）に対して行う（ネスト内は `count_in_scope` の再帰が別の
-//! レキシカルスコープとして検査するため二重計上しない）。ブロック本体
-//! が「生きている（4 の規則で collect に遮断されていない）並列
-//! マーカー」または「生きている（同じく collect 遮断を適用した）
-//! 汚染識別子」を含む場合は、ブロックの開き `{` のバイト位置を仮想
-//! マーカーとして記録し（テキストへは何も書き込まない。長さに依存
-//! しない副チャネル。`statement_own_view` doc 参照）、
-//! `has_depth_aware_par_reduce`・`has_ufcs_reduction`・連鎖の遮断判定
-//! （`is_same_method_chain` 経由）のいずれも実マーカーと仮想マーカーの
-//! 両方を起点として扱う。`let` 初期化式の汚染判定（`classify_taint`）
-//! は塗りつぶし前の初期化式全体を見る（`let it = { let x = 1;
-//! data.par_iter() };` のような場合に `.par_iter(` を見失わないため）。
+//! 共起判定は簡易 lexer のトークン照合で行う（詳細は各関数の doc）。コメント・文字列を
+//! 空白化し、ブロック深さを考慮して文に分割する。`.collect::<Vec<_>>()` は同一メソッド連鎖上
+//! （`is_same_method_chain`）の場合のみ連鎖を遮断する（`par_bridge` 起源の順序非保証は
+//! 遮断しない）。汚染追跡（`count_in_scope`）は束縛名をレキシカルスコープごとに管理する。
 //!
 //! ## 既知の限界
 //!
-//! 関数引数・戻り値経由（並列イテレータを別関数へ渡して内部で縮約
-//! する）の値の流れは追跡しない。この経路の導入自体は
-//! `no_parallel_iterator_valued_function_signature_in_backend_cpu_src`
-//! が、戻り値型に `ParallelIterator`／`IndexedParallelIterator` を含む
-//! 関数定義や、それらを引数型に取る関数定義（`impl ParallelIterator`
-//! 等）が `crates/backend-cpu/src` に 0 件であることを fail-closed に
-//! 検査することで、経路そのものの導入を検知する。
-//!
-//! `is_same_method_chain` は「合流点（collect）の深さちょうどにある
-//! トークン」のみで連鎖の連続性を判定するトークンレベルの近似であり、
-//! 完全な構文解析ではない。`.zip(other.par_X(..))` のように、起点
-//! より深い位置（`.zip(` の引数内）にある並列マーカーが、無関係な
-//! 縮約マーカーと**単一式クロージャ本体**の中でたまたま同じ括弧深さに
-//! なる場合、理論上は誤って共起と判定されうる（本クレートの実際の
-//! コードは複数行の縮約を伴うクロージャに一貫してブロック本体
-//! `{ .. }` を使うため、この深さの偶然の一致は 1 段回避される。
-//! `count_par_reduce_does_not_flag_zip_argument_marker_blocked_by_outer_collect`
-//! の doc コメント参照）。
+//! 関数引数・戻り値経由の値の流れは追跡しない（経路自体の導入は
+//! `no_parallel_iterator_valued_function_signature_in_backend_cpu_src` が検知する）。
+//! `is_same_method_chain` はトークンレベルの近似で、`.zip(` の引数内の並列マーカーが単一式
+//! クロージャ本体の縮約と同じ括弧深さになると誤検出しうる（ブロック本体なら回避される）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -271,7 +92,7 @@ fn backend_cpu_src_dir() -> PathBuf {
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
 /// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（25 件）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
-/// 診断プローブ（#3177。本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
+/// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
 /// target_arch = "aarch64"))]` ゲート済みのテスト専用ファイル（`src/
 /// lib.rs:191`）で、本番ビルドに一切含まれないが「rayon マーカーを
 /// 含むファイル」としては引き続き allowlist に載せる（走査自体は
@@ -309,10 +130,7 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
 /// `par_chunks_mut`／将来の `par_windows`／`par_split` 等）が現れるかを
 /// 判定する（`contains_rayon_marker` 専用。`find_par_marker_tokens`
 /// と異なり `.` 前置・`(` 後続を要求しない**生テキスト**走査であり、
-/// コメント中の `` `par_chunks_mut(...)` `` のような記述も拾う。旧実装
-/// の `content.contains("par_iter") || content.contains("par_chunks")`
-/// の単純部分文字列判定を破壊的に狭めないため、境界条件を緩めた形で
-/// 汎用化した）。
+/// コメント中の `` `par_chunks_mut(...)` `` のような記述も拾う）。
 fn contains_generic_par_marker(text: &str) -> bool {
     text.match_indices("par_").any(|(i, _)| {
         i == 0 || {
@@ -327,8 +145,7 @@ fn contains_generic_par_marker(text: &str) -> bool {
 /// `par_` で始まる識別子全般（`contains_generic_par_marker`）を拾う
 /// ことで、個別列挙では追従が漏れる新規の `par_windows`／`par_split`
 /// 等の rayon 並列イテレータ命名にも fail-closed に対応する
-/// （`docs/autodiff-determinism-mode-design.md` §3.3。codex-review
-/// 指摘・PR #2274）。旧実装が拾っていた `into_par_iter`（`par_` 接頭
+/// （`docs/autodiff-determinism-mode-design.md` §3.3）。`into_par_iter`（`par_` 接頭
 /// 辞パターンに当たらない）・`par_bridge`・`rayon::` は個別に維持し、
 /// allowlist（25 件。§2.1）を後退させない。
 fn contains_rayon_marker(content: &str) -> bool {
@@ -716,38 +533,25 @@ fn statement_spans(text: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// `raw`（1 文）が内包する深さ 0 の `{...}` ブロック本体を空白で
-/// 塗りつぶしたテキストと、「仮想の並列マーカー位置」の一覧を返す
-/// （`(塗りつぶし済みテキスト, 仮想マーカーのバイト位置一覧)`）。
-/// 同一文中の並列マーカー／縮約マーカー共起判定
-/// （`has_depth_aware_par_reduce`・`has_tainted_reduction_usage`・
-/// `has_ufcs_reduction`）はこのテキスト・仮想マーカー一覧に対して
-/// 行い、ネストしたブロックの中身は `count_in_scope` が別途、独立
-/// したレキシカルスコープとして再帰検査するため二重計上しない。
-/// `let` 初期化式の汚染判定（`classify_taint`）はこれとは別に塗り
-/// つぶし前の `raw` をそのまま使う。
+/// `raw`（1 文）が内包する深さ 0 の `{...}` ブロック本体を空白で塗りつぶしたテキストと、
+/// 「仮想の並列マーカー位置」の一覧を返す（`(塗りつぶし済みテキスト, 仮想マーカーの
+/// バイト位置一覧)`）。同一文中の共起判定（`has_depth_aware_par_reduce`・
+/// `has_tainted_reduction_usage`・`has_ufcs_reduction`）はこのテキストと一覧に対して行う。
+/// ネストしたブロックの中身は `count_in_scope` が独立したレキシカルスコープとして再帰検査
+/// するため二重計上しない。`let` 初期化式の汚染判定（`classify_taint`）は塗りつぶし前の
+/// `raw` をそのまま使う。
 ///
-/// ブロック本体が「生きている（`is_same_method_chain` の判定で Vec
-/// collect に遮断されていない）並列マーカー」または「生きている汚染
-/// 識別子」を含む場合、ブロックの開き `{` のバイト位置を仮想マーカー
-/// 位置として記録する（トークン化した際の深さは `{` 自身のトークン
-/// 深さ——すなわちブロック式そのものの、ブロックの外側から見た深さ
-/// ——と一致する）。これにより `{ let x = 1; data.par_iter() }.sum()`・
-/// `if c { a.par_iter() } else { b.par_iter() }.sum()`・
-/// `unsafe { data.par_iter() }.sum::<f32>()`・`match k { _ =>
-/// data.par_iter() }.sum::<f32>()`・`if flag { it } else { acc }.sum()`
-/// （`it`／`acc` が汚染済み）のようにブロック式の直後に連鎖した縮約を、
-/// 同一文中の共起判定・UFCS 判定が検出できる（Cursor Bugbot 指摘: 旧
-/// 実装は塗りつぶし後に完全に空白化していたため、ブロックの外側からも
-/// ブロックを再帰検査する `count_in_scope` の子スコープからも、この
-/// 連鎖が見えなかった）。
+/// ブロック本体が「生きている（`is_same_method_chain` の判定で Vec collect に遮断されて
+/// いない）並列マーカー」または「生きている汚染識別子」を含む場合、ブロックの開き `{` の
+/// バイト位置を仮想マーカー位置として記録する（トークン深さはブロック式をブロックの外側から
+/// 見た深さと一致する）。これにより `{ let x = 1; data.par_iter() }.sum()`・
+/// `unsafe { data.par_iter() }.sum::<f32>()`・`if flag { it } else { acc }.sum()`
+/// （`it`／`acc` が汚染済み）のようにブロック式の直後に連鎖した縮約を検出できる。
 ///
-/// 汚染識別子の「生存」判定（`has_live_tainted_ref`）は並列マーカーと
-/// **同じ** collect 遮断規則を適用する。旧実装は汚染識別子の存在
-/// だけで仮想マーカーを立てており、`{ it.map(f).collect::<Vec<_>>() }
-/// .into_iter().sum();`（`it` は汚染済み）のように、ブロック内で
-/// `it` が Vec collect された連鎖でしか使われていない場合まで「生きて
-/// いる」と誤判定していた（Cursor Bugbot 指摘）。
+/// 汚染識別子の「生存」判定（`has_live_tainted_ref`）も並列マーカーと**同じ** collect
+/// 遮断規則を適用する。`{ it.map(f).collect::<Vec<_>>() }.into_iter().sum();`（`it` は
+/// 汚染済み）のように Vec collect された連鎖でしか使われていない場合は「生きている」と
+/// 判定しない。
 fn statement_own_view(
     raw: &str,
     tainted: &HashSet<String>,
@@ -791,21 +595,15 @@ fn statement_own_view(
 }
 
 // =====================================================================
-// トークン化・並列マーカー・縮約マーカーの検出（敵対的レビュー指摘
-// codex P1 × 2・Cursor Bugbot Medium × 2 の是正）
+// トークン化・並列マーカー・縮約マーカーの検出
 // =====================================================================
 //
-// 旧実装は固定文字列の部分一致（`text.contains(".par_iter(")` 等）で
-// マーカーを検出していたため、次の 2 件を見逃していた:
-//   - 空白・改行を挟むメソッド呼び出し（`data.par_iter ().sum ()`・
-//     複数行に折り返した連鎖・`sum :: < f32 > ()` のような turbofish
-//     の空白入り形）。原因は `.par_iter(`／`.sum(` 等の固定文字列一致
-//     そのものが空白を許容しないこと。
-//   - UFCS 形の任意の修飾パス（`rayon::iter::IntoParallelIterator::
-//     into_par_iter(data)`）。原因は `.into_par_iter(` という固定
-//     文字列が「直前が `.`」の形しか拾えないこと。
-// マーカー検出のすべて（並列マーカー・縮約マーカー・collect マーカー・
-// 連鎖の連続性判定）を、簡易字句解析によるトークン列の照合へ置き換える。
+// マーカー検出（並列マーカー・縮約マーカー・collect マーカー・連鎖の連続性判定）は、
+// 固定文字列の部分一致ではなく簡易字句解析によるトークン列の照合で行う。部分一致は
+// 次を見逃すため。
+//   - 空白・改行を挟むメソッド呼び出し（`data.par_iter ().sum ()`・複数行に折り返した
+//     連鎖・`sum :: < f32 > ()` のような turbofish の空白入り形）
+//   - UFCS 形の任意の修飾パス（`rayon::iter::IntoParallelIterator::into_par_iter(data)`）
 
 /// トークンの種別。識別子・区切り記号（`::` は 1 トークンとして結合
 /// する）・括弧・その他の記号に分類する。
@@ -1001,7 +799,7 @@ fn matching_close_paren(tokens: &[Token], open_idx: usize) -> Option<usize> {
 /// f(&data); it.sum()`〉のため末尾 `(` の有無を問わない）・UFCS 形
 /// （`rayon::iter::IntoParallelIterator::into_par_iter(data)`。直前
 /// トークンのみを見るため、修飾パスの深さ・区切りの数によらず検出
-/// する）を一律に扱う（敵対的レビュー指摘 codex P1）。
+/// する）を一律に扱う。
 fn find_par_marker_tokens(tokens: &[Token]) -> Vec<usize> {
     (1..tokens.len())
         .filter(|&i| {
@@ -1032,7 +830,7 @@ fn find_reduce_marker_tokens(tokens: &[Token]) -> Vec<usize> {
 /// `tokens` 中の UFCS 形の縮約呼び出し（`ParallelIterator::sum(...)`・
 /// `Trait::reduce(...)` 等。直前が `::` の `REDUCE_MARKER_NAMES`）を
 /// 検出し、`(識別子トークン index, 開き ( トークン index, 閉じ )
-/// トークン index)` を列挙する（敵対的レビュー指摘 REQ 2）。
+/// トークン index)` を列挙する。
 fn find_ufcs_reduce_calls(tokens: &[Token]) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::new();
     for i in 1..tokens.len() {
@@ -1089,14 +887,11 @@ fn find_collect_marker_tokens(tokens: &[Token]) -> Vec<usize> {
 /// 〈`()`／`{}`／`[]` すべて〉）。`,`・`;`・`=`・二項演算子・`|` 等
 /// （`TokenKind::Other`）は含まない。
 ///
-/// 括弧に `{`／`}` を含めるのは Cursor Bugbot 指摘の是正: 仮想マーカー
-/// （`statement_own_view` がブロック式の開き `{` に立てるマーカー）の
-/// 起点はブロックの `{` トークンそのものであり、`{ data.par_iter() }
-/// .collect::<Vec<_>>()` のように直後に collect が続く場合、`{`
-/// トークン自身がちょうど collect の合流点の深さに位置する。`{` を
-/// 連鎖の構成要素として認めないと、この `{` の時点で判定が打ち切られ
-/// 同一連鎖とみなされず、ブロック式の直後の collect による遮断が
-/// 素通りしてしまう（過検出）。
+/// 括弧に `{`／`}` を含めるのは、仮想マーカー（`statement_own_view` がブロック式の開き
+/// `{` に立てるマーカー）の起点が `{` トークンそのもので、`{ data.par_iter() }
+/// .collect::<Vec<_>>()` のように直後に collect が続くと `{` が collect の合流点の深さに
+/// 位置するため。`{` を連鎖の構成要素と認めないと、ブロック式直後の collect による
+/// 遮断が素通りしてしまう（過検出）。
 fn is_chain_connector(kind: TokenKind) -> bool {
     matches!(
         kind,
@@ -1116,25 +911,19 @@ fn is_chain_connector(kind: TokenKind) -> bool {
     )
 }
 
-/// `tokens` において、`from_idx` から `to_idx` までが**同一のメソッド
-/// 連鎖上**にあるかを判定する（codex-review 指摘 P1: 無関係な `Vec`
-/// collect による誤遮断の是正。`let it = (data.par_iter(), other
-/// .collect::<Vec<_>>()).0;` のようにタプル要素として同居するだけの
-/// collect は `data.par_iter()` の連鎖を遮断しない）。
+/// `tokens` において、`from_idx` から `to_idx` までが**同一のメソッド連鎖上**にあるかを
+/// 判定する。`let it = (data.par_iter(), other.collect::<Vec<_>>()).0;` のようにタプル
+/// 要素として同居するだけの無関係な collect は、`data.par_iter()` の連鎖を遮断しない。
 ///
-/// `tokens[to_idx]`（`.collect(` 等の到達点）自身の深さ
-/// `target_depth` を「連鎖の合流点の深さ」とみなし、次の 2 条件を
-/// 満たす場合のみ真を返す:
+/// `tokens[to_idx]`（`.collect(` 等の到達点）自身の深さ `target_depth` を「連鎖の合流点の
+/// 深さ」とみなし、次の 2 条件を満たす場合のみ真を返す:
 ///
-/// 1. `from_idx..to_idx` の範囲でトークンの深さが `target_depth` を
-///    一度も下回らない（`from_idx` 自身の深さが `target_depth` より
-///    深い場合——たとえば `data.par_chunks(..).zip(other.par_chunks(..))
-///    .map(..).collect(..)` の `other.par_chunks(` のように `.zip(`
-///    の引数として起点より深い位置にある場合——は、起点からいったん
-///    `.zip(`／`.map(` の呼び出し括弧を閉じて `target_depth` まで
-///    戻ってくる正当な連鎖として許容する）。
-/// 2. `target_depth` ちょうどの深さにあるトークンが、すべて
-///    `is_chain_connector` を満たすこと。
+/// 1. `from_idx..to_idx` の範囲でトークンの深さが `target_depth` を一度も下回らない
+///    （`from_idx` 自身が `target_depth` より深い場合——たとえば
+///    `data.par_chunks(..).zip(other.par_chunks(..)).map(..).collect(..)` の
+///    `other.par_chunks(` のように `.zip(` の引数として起点より深い位置にある場合——は、
+///    起点から呼び出し括弧を閉じて `target_depth` まで戻ってくる正当な連鎖として許容する）。
+/// 2. `target_depth` ちょうどの深さにあるトークンが、すべて `is_chain_connector` を満たすこと。
 fn is_same_method_chain(tokens: &[Token], from_idx: usize, to_idx: usize) -> bool {
     if from_idx >= to_idx {
         return false;
@@ -1151,30 +940,22 @@ fn is_same_method_chain(tokens: &[Token], from_idx: usize, to_idx: usize) -> boo
     true
 }
 
-/// `tokens` の中で「順序非保証」マーカー（識別子 `par_bridge`。rayon
-/// の `ParallelBridge`／`IterBridge` は複数スレッドが単一の `Mutex`
-/// 越しに逐次イテレータの `.next()` を奪い合う実装〈rayon 1.12.0
-/// `src/iter/par_bridge.rs`〉であり `IndexedParallelIterator` を実装
-/// しない。収集順序が実行スケジュール依存になるため `.collect::<Vec<
-/// _>>()` を経由しても縮約順序のスレッド数非依存性は回復しない）、
-/// または `unordered_tainted`（本関数と対になる順序非保証汚染識別子
-/// 集合）に含まれる識別子であるトークンの開始バイト位置一覧を返す。
+/// `tokens` の中で「順序非保証」マーカーであるトークンの開始バイト位置一覧を返す。
+/// 対象は識別子 `par_bridge`、または `unordered_tainted`（本関数と対になる順序非保証
+/// 汚染識別子集合）に含まれる識別子。rayon の `par_bridge` は複数スレッドが単一の
+/// `Mutex` 越しに逐次イテレータの `.next()` を奪い合う実装（rayon 1.12.0
+/// `src/iter/par_bridge.rs`）で `IndexedParallelIterator` を実装せず、収集順序が実行
+/// スケジュール依存になる。このため `.collect::<Vec<_>>()` を経由しても縮約順序の
+/// スレッド数非依存性は回復しない。
 ///
-/// 呼び出し元は `tokens` と**同じ座標系**（`raw` から得た場合は
-/// `raw` 基準、`view` から得た場合は `view` 基準）のバイト位置として
-/// 扱う（`statement_own_view` によるブロック塗りつぶしは同じ長さの
-/// バイト列を保つため、`raw` 基準の位置はそのまま `view` 基準としても
-/// 通用する）。
+/// 呼び出し元は `tokens` と**同じ座標系**（`raw` から得たなら `raw` 基準、`view` から
+/// 得たなら `view` 基準）のバイト位置として扱う（ブロック塗りつぶしは長さを保つので
+/// `raw` 基準の位置は `view` 基準としても通用する）。
 ///
-/// なお同調査で rayon 1.12.0 の `par_` 接頭辞 API・`into_par_iter`
-/// （本走査のマーカー検出対象）を全数確認したが、順序非保証を明示する
-/// ものは `par_bridge` のみだった。`rayon::iter::split`（`src/iter/
-/// splitter.rs`）はユーザークロージャによる決定的な構造分割であり
-/// indexed source と同じ性質を持つため対象外。`walk_tree`／
-/// `walk_tree_prefix`／`walk_tree_postfix`（`src/iter/walk_tree.rs`）
-/// は素の `walk_tree` のみ順序非保証を明記するが、いずれも `par_`
-/// 接頭辞でも `into_par_iter` でもない自由関数のため、本走査のマーカー
-/// 検出対象自体に含まれず変更不要。
+/// rayon 1.12.0 の `par_` 接頭辞 API・`into_par_iter` のうち順序非保証を明示するのは
+/// `par_bridge` のみ。`rayon::iter::split` は決定的な構造分割で対象外。`walk_tree` 系は
+/// 素の `walk_tree` のみ順序非保証だが、`par_` 接頭辞でも `into_par_iter` でもない
+/// 自由関数でマーカー検出対象に含まれないため変更不要。
 fn order_unstable_positions_from_tokens(
     tokens: &[Token],
     unordered_tainted: &HashSet<String>,
@@ -1191,7 +972,7 @@ fn order_unstable_positions_from_tokens(
 
 /// collect による遮断の可否を判定する（`is_same_method_chain` の
 /// 「同一連鎖上」判定に加え、区間内に順序非保証マーカーが 1 つでも
-/// あれば遮断しないと判定する。codex P1 是正）。
+/// あれば遮断しないと判定する）。
 ///
 /// `order_unstable_positions`（`order_unstable_positions_from_tokens`
 /// の戻り値）は `[tokens[from_idx].start, tokens[to_idx].start)` の
@@ -1267,15 +1048,12 @@ fn has_live_chain_marker(
     })
 }
 
-/// `tokens` 中に、`tainted` のいずれかの識別子と同名のトークンで
-/// 「生きている」（同一連鎖上の順序非保証マーカーなしの `Vec` collect
-/// に遮断されていない）出現が 1 つでもあるかを判定する。並列マーカー
-/// と同じ collect 遮断規則（`collect_blocks`）を適用する（Cursor
-/// Bugbot 指摘: 旧実装は汚染識別子の出現有無のみで判定しており、
-/// `{ it.map(f).collect::<Vec<_>>() }.into_iter().sum();`〈`it` は
-/// 汚染済み〉のように Vec collect された連鎖でしか使われていない汚染
-/// 識別子まで「生きている」と誤判定していた）。トークン照合のため
-/// 識別子境界は自然に保たれる。
+/// `tokens` 中に、`tainted` のいずれかの識別子と同名のトークンで「生きている」
+/// （同一連鎖上の順序非保証マーカーなしの `Vec` collect に遮断されていない）出現が
+/// 1 つでもあるかを判定する。並列マーカーと同じ collect 遮断規則（`collect_blocks`）を
+/// 適用するため、`{ it.map(f).collect::<Vec<_>>() }.into_iter().sum();`（`it` は汚染済み）
+/// のように Vec collect された連鎖でしか使われていない汚染識別子は「生きている」と
+/// 判定しない。トークン照合のため識別子境界は自然に保たれる。
 fn has_live_tainted_ref(
     tokens: &[Token],
     tainted: &HashSet<String>,
@@ -1390,17 +1168,14 @@ fn has_tainted_reduction_usage(
     })
 }
 
-/// UFCS 形の縮約呼び出し（`ParallelIterator::sum(data.par_iter()...)`
-/// 等）を検出し、その引数リスト内に生きている（`has_live_chain_marker`。
-/// 同一連鎖上の順序非保証マーカーなしの Vec collect で遮断されていない）
-/// 並列マーカー（実マーカー・`virtual_markers` の仮想マーカーの両方）
-/// または生きている汚染識別子（`has_live_tainted_ref`）があれば真を
-/// 返す（敵対的レビュー指摘 REQ 2。`view`・`virtual_markers` は
-/// `statement_own_view` の戻り値）。引数リストは呼び出しごとに独立して
-/// 再トークン化する（深さ 0 起点の局所的な連鎖判定にするため。元の
-/// `has_depth_aware_par_reduce` と同じ理由）。`order_unstable_positions`
-/// も `local_virtual_markers` と同様に引数リストの範囲へ切り出し・
-/// シフトしてから渡す。
+/// UFCS 形の縮約呼び出し（`ParallelIterator::sum(data.par_iter()...)` 等）を検出し、
+/// その引数リスト内に生きている（`has_live_chain_marker`。同一連鎖上の順序非保証
+/// マーカーなしの Vec collect で遮断されていない）並列マーカー（実マーカー・
+/// `virtual_markers` の仮想マーカーの両方）または生きている汚染識別子
+/// （`has_live_tainted_ref`）があれば真を返す（`view`・`virtual_markers` は
+/// `statement_own_view` の戻り値）。引数リストは呼び出しごとに独立して再トークン化する
+/// （深さ 0 起点の局所的な連鎖判定にするため）。`order_unstable_positions` も
+/// `local_virtual_markers` と同様に引数リストの範囲へ切り出し・シフトしてから渡す。
 fn has_ufcs_reduction(
     view: &str,
     tainted: &HashSet<String>,
@@ -1525,25 +1300,16 @@ fn extract_pattern_idents(pattern: &str) -> Vec<String> {
 
 /// 文中の任意位置の `let` キーワードを探し、`(パターンのバイト範囲,
 /// 初期化式の開始バイト位置)` を返す（型注釈の有無いずれにも対応。
-/// 初期化式が存在しない `let ident: T;` 相当は `None`）。旧実装の
-/// 「ブロック境界文字列を先頭から剥がす」処理は、`count_in_scope`
-/// が既にブロック単位で文を再帰分割しているため不要になった。
+/// 初期化式が存在しない `let ident: T;` 相当は `None`）。
 ///
-/// **`view`（`statement_own_view` で深さ 0 のネストしたブロック本体を
-/// 塗りつぶし済みのテキスト）に対して探索する**ことが重要な契約:
-/// 生の `raw` で探索すると、`fn f() { let it = data.par_iter(); ... }`
-/// のような「関数本体全体が 1 文」になるケースで、関数本体の奥深くに
-/// ある無関係な `let`（実際は再帰分割された別の子文として個別に検査
-/// 済み）まで拾ってしまい、その初期化式が「関数本体の残り全部」に
-/// 広がってしまう（`crates/backend-cpu/src/fused_elementwise.rs`
-/// `run_fused_elementwise` で実測した誤検出。§E 実測）。`view` では
-/// ネストしたブロック本体が空白化されているため、そのブロック内部に
-/// ある `let` は見つからず、この文自身が持つ最上位の `let`（もしあれ
-/// ば）のみが見つかる。戻り値のバイト位置は `raw` と `view` の間で
-/// 1 対 1 対応する（塗りつぶしは文字を空白へ置換するのみで長さを
-/// 変えない）ため、呼び出し側はこの位置で `raw`（塗りつぶし前）を
-/// 直接スライスして初期化式全体（ネストしたブロック内の並列マーカー
-/// を含む）を取得できる。
+/// **`view`（`statement_own_view` で深さ 0 のネストしたブロック本体を塗りつぶし済みの
+/// テキスト）に対して探索する**ことが契約: 生の `raw` で探索すると、関数本体全体が 1 文
+/// になるケースで、奥深くにある無関係な `let`（再帰分割された別の子文として検査済み）
+/// まで拾い、初期化式が「関数本体の残り全部」に広がる（`fused_elementwise.rs`
+/// `run_fused_elementwise` で実測した誤検出）。`view` ではネストしたブロック本体が空白化
+/// されているため、この文自身の最上位の `let` だけが見つかる。戻り値のバイト位置は
+/// `raw` と `view` の間で 1 対 1 対応する（塗りつぶしは長さを変えない）ので、呼び出し側は
+/// この位置で `raw` を直接スライスして初期化式全体を取得できる。
 fn parse_let_binding_range(view: &str) -> Option<(std::ops::Range<usize>, usize)> {
     let mut search_from = 0usize;
     while let Some(rel) = view[search_from..].find("let") {
@@ -1599,32 +1365,21 @@ fn parse_plain_assignment_range(view: &str) -> Option<(std::ops::Range<usize>, u
     Some((leading_ws..after_ident, eq_idx + 1))
 }
 
-/// 初期化式 `init`（塗りつぶし前のテキスト）が汚染源を含むかを判定
-/// する（敵対的レビュー指摘 REQ 3: `let parts = data.par_iter()
-/// .map(f).collect::<Vec<f32>>();` のような Vec への collect で終わる
-/// 初期化式を誤って汚染していた過検出の是正）。並列マーカー（`::par_`
-/// パス参照・UFCS 形を含む）または既存の汚染識別子が、その後ろに
-/// **同一のメソッド連鎖上**（`is_same_method_chain`）の Vec への
-/// collect を伴わずに現れる場合のみ汚染源とみなす（`has_live_chain_marker`・
-/// `has_live_tainted_ref` と同一の判定。`let v = x.par_iter()
-/// .collect::<Vec<_>>().par_iter();` のように collect の後に再び
-/// 並列マーカーが現れる場合は、その後方のマーカー自身が「後続に同一
-/// 連鎖上の collect を伴わない」ため汚染する。無関係な `Vec` collect
-/// （`let it = (data.par_iter(), other.collect::<Vec<_>>()).0;` の
-/// ようにタプル要素として同居するだけの collect）は同一連鎖上にない
-/// ため遮断しない〈codex-review 指摘 P1〉）。
+/// 初期化式 `init`（塗りつぶし前のテキスト）が汚染源を含むかを判定する。
 ///
-/// 戻り値の第 2 要素は、この初期化式が「順序非保証」（`par_bridge`
-/// または既存の `unordered_tainted` 識別子を含む）かどうか。`init` は
-/// 塗りつぶし前のテキストであるため、`order_unstable_positions_from_tokens`
-/// を `tokens` 自身へ適用するだけで自己完結的に求まる（呼び出し元が
-/// 別途 raw テキストを再トークン化する必要がない）。判定は単純な
-/// トークン列上の存在チェックでよい: `par_bridge`／順序非保証汚染
-/// 識別子はそれ自身が `order_unstable_positions` に含まれるため、
-/// 後続にどのような Vec collect があっても `collect_blocks` により
-/// 自己言及的に「決して遮断されない」——つまりこの識別子が存在すれば
-/// 常に `is_tainted` も真になる（両者は独立ではなく `is_order_unstable
-/// ⟹ is_tainted` の関係にある）。
+/// 並列マーカー（`::par_` パス参照・UFCS 形を含む）または既存の汚染識別子が、その後ろに
+/// **同一のメソッド連鎖上**（`is_same_method_chain`）の Vec への collect を伴わずに現れる
+/// 場合のみ汚染源とみなす（`has_live_chain_marker`・`has_live_tainted_ref` と同一の判定）。
+/// `let parts = data.par_iter().map(f).collect::<Vec<f32>>();` のように Vec への collect で
+/// 終わる初期化式は汚染しない。`x.par_iter().collect::<Vec<_>>().par_iter()` のように
+/// collect の後に再び並列マーカーが現れる場合は、後方のマーカー自身が汚染する。
+/// タプル要素として同居するだけの無関係な collect は同一連鎖上にないため遮断しない。
+///
+/// 戻り値の第 2 要素は、この初期化式が「順序非保証」（`par_bridge` または既存の
+/// `unordered_tainted` 識別子を含む）かどうか。`init` は塗りつぶし前のテキストなので、
+/// `order_unstable_positions_from_tokens` を `tokens` 自身へ適用するだけで求まる。
+/// 順序非保証のマーカーは後続の Vec collect に遮断されないため、`is_order_unstable`
+/// ならば常に `is_tainted` も真になる。
 fn initializer_taints(
     init: &str,
     tainted: &HashSet<String>,
@@ -1638,12 +1393,11 @@ fn initializer_taints(
     (is_tainted, is_order_unstable)
 }
 
-/// [`classify_taint`] の結果。`let` による束縛（このレキシカルスコープ
-/// に閉じ、親スコープへは漏らさない）と、`let` を伴わない単純代入
-/// （親スコープへ伝播しうる）を区別する（敵対的レビュー指摘 REQ 1）。
-/// 付随する `bool` はこの束縛が「順序非保証」（`par_bridge` 起源）で
-/// あるかを表し、通常の汚染集合（`tainted`）とスコープ規則が同一の
-/// 別集合（`unordered_tainted`）へ同じ経路で伝播させる（codex P1）。
+/// [`classify_taint`] の結果。`let` による束縛（このレキシカルスコープに閉じ、
+/// 親スコープへは漏らさない）と、`let` を伴わない単純代入（親スコープへ伝播しうる）を
+/// 区別する。付随する `bool` はこの束縛が「順序非保証」（`par_bridge` 起源）であるかを表し、
+/// 通常の汚染集合（`tainted`）とスコープ規則が同一の別集合（`unordered_tainted`）へ
+/// 同じ経路で伝播させる。
 enum TaintKind {
     None,
     Let(Vec<String>, bool),
@@ -1718,20 +1472,12 @@ fn find_ident_occurrences(text: &str, ident: &str) -> Vec<usize> {
 
 /// `raw` の先頭文が関数アイテム（`fn`／`pub fn`／属性・`async`／
 /// `unsafe`／`extern "C"` 修飾付きを含む）であるかを判定する
-/// （`count_in_scope` のレキシカルスコープ境界検出専用。敵対的レビュー
-/// 指摘 REQ 1）。判定条件: 最初の深さ 0 `{` より前のテキストに、
-/// 識別子境界で `fn` の直後に**空白を 1 文字以上挟んで**識別子が
-/// 続く箇所があること。関数ポインタ型注釈（`fn(i32) -> i32`。`fn`
-/// の直後が `(` で空白を挟まない）は対象外とする。旧実装は「`fn` と
-/// いう語が出現するか」のみを見ており、ローカル `fn`・`fn(...)` 型
-/// 注釈・ローカル `impl` を挟むだけで `tainted.clear()` が誤って走り、
-/// 汚染集合が全消去される不具合があった（この不具合自体は
-/// `count_in_scope` がレキシカルスコープで汚染集合を管理する設計へ
-/// 置き換えたことで構造的に解消しているが、`fn(` 型注釈と実際の
-/// 関数アイテムを区別する判定精度自体は、`let x: fn() -> i32 = ||
-/// { data.par_iter() };` のようにクロージャ本体を関数アイテムの本体
-/// と誤認しない（クロージャは外側変数をキャプチャするため独立スコープ
-/// にしてはならない）ために必要）。
+/// （`count_in_scope` のレキシカルスコープ境界検出専用）。判定条件: 最初の深さ 0 `{`
+/// より前のテキストに、識別子境界で `fn` の直後に**空白を 1 文字以上挟んで**識別子が
+/// 続く箇所があること。関数ポインタ型注釈（`fn(i32) -> i32`。`fn` の直後が `(` で
+/// 空白を挟まない）は対象外とする。`let x: fn() -> i32 = || { data.par_iter() };` の
+/// ようにクロージャ本体を関数アイテムの本体と誤認しないため（クロージャは外側変数を
+/// キャプチャするので独立スコープにしてはならない）。
 fn looks_like_fn_item(raw: &str) -> bool {
     let prefix = match find_depth0_braces(raw).first() {
         Some((open_idx, _)) => &raw[..*open_idx],
@@ -1752,38 +1498,23 @@ fn looks_like_fn_item(raw: &str) -> bool {
 // 並列縮約の共起件数（レキシカルスコープごとの再帰処理）
 // =====================================================================
 
-/// `text`（あるレキシカルスコープの内容。ファイル全体・fn 本体・
-/// if／for／match アーム・ブロック式・クロージャ本体など）を document
-/// 順に処理し、`(このスコープ内で検出した並列縮約の共起件数, 呼び出し
-/// 元へ伝播すべき汚染識別子集合)` を返す（敵対的レビュー指摘 REQ 1）。
+/// `text`（あるレキシカルスコープの内容。ファイル全体・fn 本体・if／for／match アーム・
+/// ブロック式・クロージャ本体など）を document 順に処理し、`(このスコープ内で検出した
+/// 並列縮約の共起件数, 呼び出し元へ伝播すべき汚染識別子集合)` を返す。
 ///
-/// 旧実装は文をフラットに集めて順に処理し、`looks_like_fn_item` で
-/// 「関数アイテムらしき文」を検出するたびファイル全体の汚染集合を
-/// まるごと `clear()` していた。このため関数の途中にローカル `fn`・
-/// `fn(i32) -> i32` 型注釈・ローカル `impl` を 1 つ置くだけで、それ
-/// 以降の文をまたぐ検出がすべて無効になる不具合があった。本関数は
-/// 汚染集合の管理を**レキシカルスコープ単位の再帰**へ置き換える:
+/// 汚染集合は**レキシカルスコープ単位の再帰**で管理する。
 ///
-/// - fn アイテムの本体は `tainted_in` を無視し空集合から始める
-///   （fn はローカル変数をキャプチャしない）。
-/// - それ以外のネストしたブロック（if／for／loop／match アーム／
-///   ブロック式／クロージャ本体／impl・mod 内の非 fn アイテム）は
-///   現在の `tainted` を clone して引き継ぐ（双方向: 親の汚染状態を
-///   引き継ぎ、`let` なし代入による新規汚染は親へ書き戻す）。
-/// - ネストしたブロック内の `let` で新たに汚染された名前は、そのブ
-///   ロックのスコープに閉じ、親へは漏らさない。`let` なし代入
-///   `IDENT = …` による汚染だけを親スコープへ伝播する
-///   （`TaintKind::Assignment`）。ただし fn アイテムの境界をまたぐ
-///   場合は、代入による汚染であっても一切伝播しない（fn は独立した
-///   呼び出しスコープであり、呼び出し元のローカル変数と偶然同名で
-///   あっても無関係なため）。
+/// - fn アイテムの本体は `tainted_in` を無視し空集合から始める（fn はローカル変数を
+///   キャプチャしない）。fn の境界は代入による汚染も含めて一切伝播しない。
+/// - それ以外のネストしたブロック（if／for／loop／match アーム／ブロック式／
+///   クロージャ本体／impl・mod 内の非 fn アイテム）は現在の `tainted` を clone して
+///   引き継ぎ、`let` なし代入による新規汚染だけを親へ書き戻す。
+/// - ネストしたブロック内の `let` で汚染された名前は、そのブロックに閉じる。
 ///
-/// `unordered_tainted_in`／戻り値第 3 要素は「順序非保証」汚染識別子
-/// 集合（`par_bridge` 起源。`tainted`／`leaked_here` と全く同じスコープ
-/// 規則で並行管理する別集合。codex P1: `par_bridge()` は順序を保持
-/// しないため、この識別子越しに後段で `.collect::<Vec<_>>()` されても
-/// 縮約順序のスレッド数非依存性は回復しない。詳細は
-/// `order_unstable_positions_from_tokens`）。
+/// `unordered_tainted_in`／戻り値第 3 要素は「順序非保証」汚染識別子集合（`par_bridge`
+/// 起源。`par_bridge()` は順序を保持しないため、後段で `.collect::<Vec<_>>()` されても
+/// 縮約順序のスレッド数非依存性は回復しない。`tainted`／`leaked_here` と同じスコープ
+/// 規則で並行管理する。詳細は `order_unstable_positions_from_tokens`）。
 fn count_in_scope(
     text: &str,
     tainted_in: &HashSet<String>,
@@ -1928,7 +1659,7 @@ fn no_rayon_parallel_reduce_cooccurrence_in_backend_cpu_src() {
 /// （`fetch_update` はクロージャで任意の read-modify-write を表せる
 /// ため、`fetch_nand`／`fetch_xor` は他のビット演算 RMW と同類型のため
 /// 含める。`compare_exchange` は部分一致で `compare_exchange_weak` も
-/// 拾う。codex-review 指摘・PR #2274）。識別子の部分一致で数えるため、
+/// 拾う）。識別子の部分一致で数えるため、
 /// これらを名前に含む独自関数も数える（fail-closed 側の過検出）。
 const ATOMIC_RMW_MARKERS: &[&str] = &[
     "fetch_add",
@@ -1992,8 +1723,8 @@ fn atomic_rmw_occurrences_match_expected_test_only_count() {
     // atomic 蓄積は存在しない。加えて `test_temp_dir.rs`（`#[cfg(test)]`
     // 限定の一時ディレクトリ一意名採番カウンタ `fetch_add`。数値蓄積とは
     // 無関係で本番未結線）も許容される test 専用の出現として固定する。
-    // #3199: `jobgrid_probe.rs`（`mod` 宣言が `#[cfg(test)]` 限定の計数専用プローブ）に
-    // A 共有経路の計数フック 3 行を追加（10→13。計数のみで数値結果へは影響しない）。
+    // `jobgrid_probe.rs`（`mod` 宣言が `#[cfg(test)]` 限定の計数専用プローブ）の
+    // A 共有経路の計数フック 3 行を含む（計数のみで数値結果へは影響しない）。
     assert_eq!(
         total, 15,
         "atomic read-modify-write の出現数が期待（15 件・gemm_blis/jobgrid_probe.rs・\
@@ -2014,7 +1745,7 @@ fn atomic_rmw_occurrences_match_expected_test_only_count() {
 
 /// ロックによる共有蓄積の目印（`LOCK_ACCUMULATION_MARKERS`）の出現元
 /// ファイル集合と行数を固定する。`docs/autodiff-determinism-mode-design.md`
-/// §2.2 実測: 出現は `gemm_blis/jobgrid_probe.rs`（#3177。`mod` 宣言が `#[cfg(test)]` 限定）と
+/// §2.2 実測: 出現は `gemm_blis/jobgrid_probe.rs`（`mod` 宣言が `#[cfg(test)]` 限定）と
 /// `gemm_blis/mod.rs` の `#[cfg(test)]` 限定診断コード
 /// （`gemm_blis_ic_dynamic_region` の行パネル配布スロットと、その
 /// `#[cfg(test)]` 付き `use`）のみで、本番経路にロック越しの蓄積はない。
@@ -2036,7 +1767,7 @@ fn lock_accumulation_markers_match_expected_test_only_locations() {
             per_file.push((rel, count));
         }
     }
-    // #3200: `gemm_blis/prepack.rs`（常駐 W の pack 済み panel キャッシュ）の `Mutex` は
+    // `gemm_blis/prepack.rs`（常駐 W の pack 済み panel キャッシュ）の `Mutex` は
     // 「キー → panel」の引き当て専用で、数値アキュムレータではない（panel の内容は
     // (W の内容, キー) の純関数で、同時構築しても同一内容のため後勝ちで結果は変わらない）。
     // 7 行の内訳は use 1・フィールド 1・`.lock(` 5（`len`・`get_or_build` の 3 行
@@ -2125,8 +1856,7 @@ fn t(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
 /// 構成）、チャンク内逐次 → チャンク間結合という複数チャンク縮約の
 /// 経路とスレッド数不変性を実際に検証できる形状にしている
 /// （batch 64・out 10＝640 要素は CHUNK 未満で単一チャンクに収まり
-/// 複数チャンク縮約を検証できていなかった。codex-review 指摘・
-/// PR #2274）。
+/// 複数チャンク縮約を検証できない）。
 fn run_mlp(seed: u64) -> (u32, Vec<u32>, Vec<u32>) {
     let mut s = seed;
     let mut next = move || {
@@ -2223,10 +1953,7 @@ fn cpu_backend_mlp_forward_backward_is_thread_count_invariant() {
 
 // =====================================================================
 // count_par_reduce_cooccurrences の検出回帰テスト
-// （codex-review 指摘・Cursor Bugbot 指摘・PR #2274:
-// 6 ラウンドにわたる検出漏れの再発防止。旧 `assigned_identifier` 個別
-// テストは新しいプリミティブ〈parse_let_binding_range・
-// extract_taint_targets 等〉向けに書き換えている）
+// （`parse_let_binding_range`・`extract_taint_targets` 等のプリミティブ単位の検出）
 // =====================================================================
 
 #[test]
@@ -2267,17 +1994,15 @@ fn count_par_reduce_does_not_double_count_same_statement_hit() {
 
 #[test]
 fn count_par_reduce_detects_first_statement_in_function_body() {
-    // 関数本体の最初の文（ブロック開始 `{` 直後の `let`）に対する検出
-    // 漏れの再発防止（codex-review 指摘・PR #2274 review r4105558135）。
+    // 関数本体の最初の文（ブロック開始 `{` 直後の `let`）も検出すること。
     let src = "fn f(data: &[f32]) -> f32 {\n    let it = data.par_iter();\n    it.sum()\n}";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
 
 #[test]
 fn count_par_reduce_detects_reduction_after_if_block_then_let() {
-    // 未閉じ `{` の剥がしが残余の `}` を無視するため、先行する if
-    // ブロックの後の文で `let` が検出されない不具合の再発防止
-    // （Cursor Bugbot 指摘・PR #2274）。
+    // 未閉じ `{` の剥がしが残余の `}` を無視しても、先行する if
+    // ブロックの後の文で `let` が検出されること。
     let src = "fn f() { if c { foo(); } let it = data.par_iter(); let s = it.sum(); }";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2290,8 +2015,7 @@ fn count_par_reduce_detects_reduction_after_for_block_then_let() {
 
 #[test]
 fn count_par_reduce_detects_reduction_after_block_expression_initializer() {
-    // 初期化ブロック内の `;` で分割され `let it` を見失う不具合の
-    // 再発防止（codex P1 指摘・PR #2274）。
+    // 初期化ブロック内の `;` で分割され `let it` を見失わないこと。
     let src = "let it = { let x = 1; data.par_iter() }; it.sum()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2319,7 +2043,7 @@ fn contains_rayon_marker_detects_par_bridge() {
 // 収集順序は実行スケジュール依存）。このため `.collect::<Vec<_>>()`
 // を経由しても、後続の縮約はスレッド数依存の非決定性を引き継ぐ。
 // 次の 4 件は、いずれも `.collect::<Vec<_>>()` を挟んでいても遮断
-// せず「1 件」として検出されるべき（codex P1 是正）。
+// せず「1 件」として検出されるべき。
 
 #[test]
 fn count_par_reduce_detects_par_bridge_through_vec_collect_same_statement() {
@@ -2496,19 +2220,14 @@ fn count_par_reduce_does_not_break_chain_on_unordered_collect() {
 
 // =====================================================================
 // レキシカルスコープ管理・UFCS・`::par_` の回帰テスト
-// （敵対的レビュー指摘: `looks_like_fn_item` による `tainted.clear()`
-// が、文の先頭 `{` より前に `fn` が現れるだけの偽陽性〈ローカル
-// fn・`fn(i32) -> i32` 型注釈・ローカル impl〉で汚染集合を全消去して
-// いた不具合の再発防止。`count_in_scope` のレキシカルスコープ方式・
-// UFCS 縮約呼び出し・`::par_` パス参照検出・Vec collect による
-// `extract_taint_targets` 側の連鎖遮断を検証する）
+// （ローカル fn・`fn(i32) -> i32` 型注釈・ローカル impl が汚染集合を全消去しないこと。
+// `count_in_scope` のレキシカルスコープ方式・UFCS 縮約呼び出し・`::par_` パス参照検出・
+// Vec collect による `extract_taint_targets` 側の連鎖遮断を検証する）
 // =====================================================================
 
 #[test]
 fn count_par_reduce_survives_local_fn_item_between_taint_and_usage() {
-    // ローカル fn を挟んでも、それ以前に汚染された識別子の追跡が
-    // 継続すること（旧実装は `looks_like_fn_item` が「fn」という語の
-    // 出現だけで判定していたため、ここで汚染集合が全消去されていた）。
+    // ローカル fn を挟んでも、それ以前に汚染された識別子の追跡が継続すること。
     let src =
         "fn f(data: &[f32]) -> f32 { let it = data.par_iter(); fn helper() -> i32 { 7 } it.sum() }";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
@@ -2534,7 +2253,7 @@ fn count_par_reduce_survives_local_impl_block() {
 #[test]
 fn count_par_reduce_detects_ufcs_sum() {
     // UFCS（fully-qualified）形の縮約呼び出し（`.sum(` ではなく
-    // `::sum(`）も検出する（敵対的レビュー指摘 REQ 2）。
+    // `::sum(`）も検出する。
     let src = "ParallelIterator::sum(data.par_iter().map(|x| x))";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2542,7 +2261,7 @@ fn count_par_reduce_detects_ufcs_sum() {
 #[test]
 fn count_par_reduce_detects_assignment_taint_leaking_out_of_nested_block() {
     // ネストしたブロック内の `let` なし代入による汚染は、外側スコープ
-    // へ伝播する（`let` による束縛は伝播しない点との対比。REQ 1）。
+    // へ伝播する（`let` による束縛は伝播しない点との対比）。
     let src = "let mut it; if c { it = data.par_iter(); } it.sum()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2550,7 +2269,7 @@ fn count_par_reduce_detects_assignment_taint_leaking_out_of_nested_block() {
 #[test]
 fn count_par_reduce_detects_par_iter_as_method_value() {
     // メソッド値／パス参照経由の並列マーカー（`T::par_iter` を変数へ
-    // 束縛して後から呼び出す形。REQ 4）。
+    // 束縛して後から呼び出す形）。
     let src = "let f = T::par_iter; let it = f(&data); it.sum()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2558,8 +2277,7 @@ fn count_par_reduce_detects_par_iter_as_method_value() {
 #[test]
 fn count_par_reduce_ignores_vec_collect_before_let_bound_sum() {
     // Vec への collect で連鎖が切れた後の `let` 経由の縮約は汚染しない
-    // （敵対的レビュー指摘 REQ 3。`extract_taint_targets`／
-    // `classify_taint` 側にも `.collect(` 連鎖遮断を適用する）。
+    // （`extract_taint_targets`／`classify_taint` 側にも `.collect(` 連鎖遮断を適用する）。
     let src = "let parts = data.par_iter().map(f).collect::<Vec<f32>>(); \
                let s = parts.iter().sum::<f32>();";
     assert_eq!(count_par_reduce_cooccurrences(src), 0);
@@ -2578,21 +2296,20 @@ fn count_par_reduce_ignores_taint_across_separate_fn_items() {
 #[test]
 fn count_par_reduce_ignores_let_taint_leaking_out_of_nested_block() {
     // ネストしたブロック内の `let` による汚染は外側スコープへ漏れない
-    // こと（`let なし代入だけが伝播する`〈REQ 1〉との対比）。ブロック
-    // 外で同名 `it` を非汚染の初期化式で再束縛しても検出されない。
+    // （`let` なし代入だけが伝播する点との対比）。ブロック外で同名 `it` を
+    // 非汚染の初期化式で再束縛しても検出されない。
     let src = "{ let it = d.par_iter(); } let it = v; it.iter().sum::<f32>()";
     assert_eq!(count_par_reduce_cooccurrences(src), 0);
 }
 
 // =====================================================================
 // `is_same_method_chain`（メソッド連鎖連続性）の回帰テスト
-// （codex-review 指摘 P1: 無関係な Vec collect による誤遮断の是正）
 // =====================================================================
 
 #[test]
 fn count_par_reduce_detects_tuple_sibling_unrelated_collect() {
     // タプル要素として同居するだけの無関係な collect は、別のタプル
-    // 要素の par_iter の連鎖を遮断しない（codex P1 の逐語回帰例）。
+    // 要素の par_iter の連鎖を遮断しない。
     let src = "let it = (data.par_iter(), other.collect::<Vec<_>>()).0; \
                let sum = it.sum::<f32>();";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
@@ -2600,10 +2317,8 @@ fn count_par_reduce_detects_tuple_sibling_unrelated_collect() {
 
 #[test]
 fn count_par_reduce_ignores_same_chain_collect_inside_tuple_element() {
-    // 同一タプル要素内で par_iter → collect が同一連鎖上にある場合は
-    // 従来どおり遮断する（codex P1 の逐語回帰例。無関係な collect の
-    // 誤遮断是正が「連鎖上の collect」まで遮断しなくする regression
-    // にならないことの確認）。
+    // 同一タプル要素内で par_iter → collect が同一連鎖上にある場合は遮断する
+    // （無関係な collect の誤遮断を避けても、連鎖上の collect は遮断し続ける）。
     let src = "let v = (a.par_iter().map(f).collect::<Vec<_>>(), 0).0; \
                v.iter().sum::<f32>()";
     assert_eq!(count_par_reduce_cooccurrences(src), 0);
@@ -2632,9 +2347,7 @@ fn count_par_reduce_does_not_flag_zip_argument_marker_blocked_by_outer_collect()
 
 // =====================================================================
 // ブロック式に連鎖した縮約の回帰テスト
-// （Cursor Bugbot 指摘: statement_own_view の塗りつぶしがブロック式
-// 直後の連鎖を隠してしまい、同一文判定・UFCS 判定のどちらからも
-// 検出できなかった不具合の再発防止）
+// （`statement_own_view` の塗りつぶしがブロック式直後の連鎖を隠さないこと）
 // =====================================================================
 
 #[test]
@@ -2673,19 +2386,14 @@ fn count_par_reduce_ignores_reduction_chained_after_collected_block_expression()
 
 // =====================================================================
 // 仮想マーカー（長さに依存しないブロック式連鎖検出）の回帰テスト
-// （敵対的レビュー指摘 Critical: 旧実装はテキストへ合成マーカー
-// 文字列を実際に書き込む方式だったため、ブロック本体が合成マーカーの
-// 最小長〈7 バイト〉未満だと検出できなかった。`{it}`・`{ acc }` の
-// ような短い汚染識別子 1 つだけのブロック式が典型例。`statement_own_view`
-// が返す仮想マーカー位置一覧〈テキストに何も書き込まない副チャネル〉
-// へ置き換えたことで、ブロック本体の長さに一切依存しなくなったことを
-// 固定する）
+// （`{it}`・`{ acc }` のような短い汚染識別子 1 つだけのブロック式でも、
+// `statement_own_view` が返す仮想マーカー位置一覧で検出でき、ブロック本体の
+// 長さに依存しない）
 // =====================================================================
 
 #[test]
 fn count_par_reduce_detects_short_tainted_identifier_block_packed() {
-    // 詰めた形 `{it}`／`{acc}`（4〜6 文字の識別子。旧実装の合成マーカー
-    // 最小長 7 バイトに満たず検出漏れしていた）。
+    // 詰めた形 `{it}`／`{acc}`（4〜6 文字の識別子。合成マーカーの最小長に依存しない）。
     let src = "let it = data.par_iter(); let acc = other.par_iter(); \
                let s: f32 = if flag { it } else { acc }.sum();";
     let packed = src.replace("{ it }", "{it}").replace("{ acc }", "{acc}");
@@ -2714,38 +2422,34 @@ fn count_par_reduce_ignores_short_untainted_identifier_block() {
 }
 
 // =====================================================================
-// トークン照合方式の回帰テスト（敵対的レビュー指摘 codex P1 × 2・
-// Cursor Bugbot Medium × 2。固定文字列の部分一致をやめ、簡易 lexer に
-// よるトークン列の照合へ置き換えたことの固定）
+// トークン照合方式の回帰テスト（簡易 lexer によるトークン列の照合）
 // =====================================================================
 
 #[test]
 fn count_par_reduce_detects_spaced_method_calls() {
-    // codex P1: 空白を挟むメソッド呼び出し（`.par_iter(`／`.sum(` の
-    // 固定文字列一致では検出できなかった）。
+    // 空白を挟むメソッド呼び出し（`.par_iter(`／`.sum(` の固定文字列一致では
+    // 検出できない形）。
     let src = "data.par_iter ().sum ()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
 
 #[test]
 fn count_par_reduce_detects_multiline_chain() {
-    // codex P1: 改行を挟むメソッド連鎖。
+    // 改行を挟むメソッド連鎖。
     let src = "data\n    .par_iter()\n    .map(|x| x)\n    .sum::<f32>()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
 
 #[test]
 fn count_par_reduce_detects_spaced_turbofish() {
-    // codex P1: turbofish の空白入り形（`sum :: < f32 > ()`）。
+    // turbofish の空白入り形（`sum :: < f32 > ()`）。
     let src = "data.par_iter().sum :: < f32 > ()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
 
 #[test]
 fn count_par_reduce_detects_ufcs_into_par_iter() {
-    // codex P1: UFCS 形の `into_par_iter`（固定文字列
-    // `.into_par_iter(` では「直前が `.`」の形しか拾えず、任意の修飾
-    // パスを経由する UFCS 呼び出しを見逃していた）。
+    // UFCS 形の `into_par_iter`（任意の修飾パスを経由する呼び出しも拾う）。
     let src = "rayon::iter::IntoParallelIterator::into_par_iter(data).sum::<f32>()";
     assert_eq!(count_par_reduce_cooccurrences(src), 1);
 }
@@ -2758,9 +2462,8 @@ fn count_par_reduce_detects_ufcs_sum_with_spaces() {
 
 #[test]
 fn count_par_reduce_ignores_block_expression_collected_before_let_bound_usage() {
-    // Bugbot Medium（過検出）: 仮想マーカーがブロック式直後の collect
-    // による遮断を通り抜けていた（`is_same_method_chain` が `{` を
-    // 連鎖の構成要素として扱っていなかったため）。
+    // 仮想マーカーはブロック式直後の collect による遮断も受ける
+    // （`is_same_method_chain` は `{` を連鎖の構成要素として扱う）。
     let src = "let v = { data.par_iter() }.collect::<Vec<_>>(); v.iter().sum::<f32>()";
     assert_eq!(count_par_reduce_cooccurrences(src), 0);
 }
@@ -2773,10 +2476,9 @@ fn count_par_reduce_ignores_block_expression_collected_in_same_statement() {
 
 #[test]
 fn count_par_reduce_ignores_tainted_ref_only_used_in_collected_chain() {
-    // Bugbot Medium（過検出）: 仮想マーカーの生存判定が、並列マーカー
-    // には collect 遮断を適用する一方、汚染識別子にはしていなかった。
-    // `it` が Vec collect された連鎖でしか使われていないブロックは
-    // 「生きている」と判定してはならない。
+    // 仮想マーカーの生存判定は、並列マーカーだけでなく汚染識別子にも collect 遮断を
+    // 適用する。`it` が Vec collect された連鎖でしか使われていないブロックは
+    // 「生きている」と判定しない。
     let src = "let it = data.par_iter(); \
                let s: f32 = { it.map(f).collect::<Vec<_>>() }.into_iter().sum();";
     assert_eq!(count_par_reduce_cooccurrences(src), 0);

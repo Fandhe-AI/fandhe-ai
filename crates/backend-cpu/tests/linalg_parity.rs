@@ -295,10 +295,9 @@ fn linalg_matrix_rank_rejects_invalid_rcond() {
     ));
 }
 
-/// PR #2268 codex-review〈P2〉指摘の回帰: `pinv`／`matrix_rank`／
-/// `lstsq` は空行列（`m==0` または `n==0`）の早期 return を `rcond`
-/// 検証より前に置いていたため、`Some(NaN)` や負値が空行列入力では
-/// 素通りしていた（`src/linalg.rs::resolve_rcond` 呼び出し順序の是正）。
+/// `pinv`／`matrix_rank`／`lstsq` は、空行列（`m==0` または `n==0`）でも
+/// 早期 return の前に `rcond` を検証し、`Some(NaN)` や負値を拒否する
+/// （`src/linalg.rs::resolve_rcond` の呼び出し順序）。
 #[test]
 fn linalg_rejects_invalid_rcond_on_empty_matrix() {
     let ops = CpuBackendOps::new();

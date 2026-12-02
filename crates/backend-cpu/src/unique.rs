@@ -1,5 +1,4 @@
-//! unique カーネル（`torch.unique(input, sorted=True)` の values のみ。
-//! イシュー #1734）。
+//! unique カーネル（`torch.unique(input, sorted=True)` の values のみ）。
 //!
 //! [`fandhe_ai_tensor_core::BackendOps::unique`]（`ops.rs`）の CPU
 //! 実装本体。契約（totalOrder ソート・`==` による重複判定・
@@ -22,13 +21,11 @@ use fandhe_ai_tensor_core::{ShapeError, Tensor, UniqueExtOutput};
 
 /// shape の要素数積を `checked_mul` の畳み込みで検査する
 /// （`gather_scatter.rs::checked_numel` と同型の独立実装。
-/// `pub(crate)` でクレートを跨いで共有できないため複製する。
-/// PR #1828 codex-review P1 是正: `transpose` 済みの非 contiguous
-/// view は `x.shape()` の各軸積が `usize` 範囲を超えないことを
-/// `Tensor::new`/`transpose` 単体では保証しないため（`shape.swap`
-/// は要素数積を再検査しない）、`x.numel()`（内部で `.product()`
-/// を使い overflow-checks 有効時に panic しうる）を呼ぶ前に本関数で
-/// 事前検査し、型付きエラーとして返す。
+/// `pub(crate)` でクレートを跨いで共有できないため複製する）。
+/// `transpose` 済みの非 contiguous view は各軸積が `usize` 範囲内であることを
+/// 保証しない（`shape.swap` は要素数積を再検査しない）ため、`x.numel()`
+/// （内部の `.product()` が overflow-checks 有効時に panic しうる）を呼ぶ前に
+/// 本関数で検査し、型付きエラーとして返す。
 fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
     shape
         .iter()
@@ -44,7 +41,7 @@ fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
 pub fn unique(x: &Tensor<f32>) -> Result<Tensor<f32>, ShapeError> {
     // `x.numel()`／`x.host_slice()`（非 contiguous 時は `contiguous()`
     // 経由で `numel()` を再度使う）を呼ぶ前に要素数積のオーバーフロー
-    // を検査する（PR #1828 codex-review P1 是正）。
+    // を検査する。
     checked_numel(x.shape())?;
     if x.numel() == 0 {
         return Tensor::new(Vec::new(), &[0]);
@@ -57,12 +54,10 @@ pub fn unique(x: &Tensor<f32>) -> Result<Tensor<f32>, ShapeError> {
 }
 
 /// [`fandhe_ai_tensor_core::BackendOps::unique_ext`] の CPU 実装本体
-/// （イシュー #2153・親 #2131）。`fandhe_ai_autodiff::eval::
-/// unique_ext`（`autodiff` クレート非公開のため本クレートから直接は
-/// 呼べない）と**意図的に同一アルゴリズムを複製**する（[`unique`] と
-/// 同じ理由による複製方針）。契約（群化キー・±0／NaN の扱い・
-/// 退化ケース）は [`fandhe_ai_tensor_core::BackendOps::unique_ext`]
-/// doc を正とする。
+/// `fandhe_ai_autodiff::eval::unique_ext`（`autodiff` クレート非公開のため
+/// 直接は呼べない）と**意図的に同一アルゴリズムを複製**する（[`unique`] と同じ方針）。
+/// 契約（群化キー・±0／NaN の扱い・退化ケース）は
+/// [`fandhe_ai_tensor_core::BackendOps::unique_ext`] doc を正とする。
 pub fn unique_ext(
     x: &Tensor<f32>,
     dim: Option<usize>,
@@ -71,19 +66,11 @@ pub fn unique_ext(
     let numel = checked_numel(x.shape())?;
     match dim {
         None => {
-            // codex-review P1 是正（PR #2270・イシュー #2153）:
-            // `inverse` は `in_shape`（`= x.shape()`。要素数積 `numel`）
-            // と同じ形状の `Tensor<i32>` として書き戻すため、`numel` が
-            // `i32` の表現範囲を超えないことを確保前に検査する。
-            // `fandhe_ai_autodiff::topk_unique_ops::
-            // ensure_target_len_fits_i32` は本関数を呼ぶ前に同じ検査を
-            // 行うが、`BackendOps::unique_ext`（本関数はその CPU 実装
-            // 本体）を `Var`／autodiff 層を経由せず直接呼び出す経路でも
-            // 過大確保・`as i32` の無検査切り詰めを防ぐため、本関数側
-            // でも独立に検査する（`.claude/rules/security.md` A08
-            // 「判定迂回経路を作らない」。`backend-cpu::sort_topk` が
-            // 同じ理由で使う `ShapeError::IndexRangeOverflow` 契約を
-            // 再利用する）。
+            // `inverse` は `numel` 要素の `Tensor<i32>` なので、`numel` が `i32` 範囲内か
+            // を確保前に検査する。autodiff 層の `ensure_target_len_fits_i32` も同じ検査を
+            // するが、`Var` 層を経由せず直接呼ぶ経路でも過大確保・`as i32` の切り詰めを
+            // 防ぐため本関数でも独立に検査する（`.claude/rules/security.md` A08
+            // 「判定迂回経路を作らない」。`sort_topk` と同じ `IndexRangeOverflow` 契約）。
             i32::try_from(numel).map_err(|_| ShapeError::IndexRangeOverflow { index: numel })?;
             let data: Vec<f32> = x.host_slice().into_owned();
             let (values, inverse, counts) = unique_ext_flat(&data, consecutive);
@@ -103,47 +90,19 @@ pub fn unique_ext(
             }
             let shape = x.shape().to_vec();
             let axis_len = shape[d];
-            // codex-review P1 是正（PR #2270・イシュー #2153）:
-            // `axis_len`（`= shape[d]`）は呼び出し元
-            // `topk_unique_ops::ensure_target_len_fits_i32`
-            // （`fandhe_ai_autodiff::grad::unique_ext_with_fallback`
-            // 経由）が `i32::MAX` 以下であることを事前検査する契約だが、
-            // それは `Var`／autodiff 層を通る経路限定の契約であり、公開
-            // 関数である本関数（`BackendOps::unique_ext` の CPU 実装
-            // 本体）を直接呼び出す経路には及ばない。`[usize::MAX, 0]`
-            // のような shape で `dim=Some(0)` を直接呼ぶと、下記の
-            // `shape.contains(&0)` 分岐が `axis_len == usize::MAX` の
-            // まま `vec![0i32; axis_len]` を確保しようとして capacity
-            // overflow で panic しうる（codex-review 指摘）。
-            // `numel`（上で `checked_numel` により usize オーバーフロー
-            // 検査済み）は `[usize::MAX, 0]` のような shape では 0 に
-            // なり `checked_numel` 単体では防げないため、`axis_len` を
-            // `i32` 表現範囲で独立に検査し、超過時は確保前に型付き
-            // エラーで拒否する（本番経路 panic 禁止・
-            // `.claude/rules/coding-rust.md`）。
+            // `axis_len <= i32::MAX` の検査は autodiff 層の契約だが、直接呼ぶ経路には及ばない。
+            // `[usize::MAX, 0]` は `numel` が 0 で `checked_numel` を通り、下の
+            // `vec![0i32; axis_len]` が capacity overflow で panic しうるため、
+            // `axis_len` を確保前に独立に検査して型付きエラーで拒否する。
             i32::try_from(axis_len)
                 .map_err(|_| ShapeError::IndexRangeOverflow { index: axis_len })?;
-            // 直前の検査により `axis_len <= i32::MAX` が確定したため、
-            // 以下の `vec![0i32; axis_len]`（`shape.contains(&0)` 分岐）
-            // ・`unique_ext_slices`／`unique_ext_group_sorted` が
-            // `axis_len` に比例して確保する行配列・ソート添字配列は
-            // いずれも `i32::MAX` 要素以内に収まる。
+            // 検査済みなので、以降 `axis_len` に比例する確保は `i32::MAX` 要素以内に収まる。
             //
-            // なお shape に 0 長軸が含まれる（numel == 0）場合は
-            // `row_major_strides` へ進む前に打ち切る
-            // （codex-review P0 是正・PR #2270・イシュー #2153）。
-            // `unique_ext_slices` は shape 全体の suffix stride 積
-            // （`row_major_strides`）と `other_shape.iter().product()`
-            // を無条件に計算するため、例えば `[0, usize::MAX, 2]` の
-            // ように総積は 0 でも部分積（`usize::MAX * 2`）が usize を
-            // 溢れる形状で overflow panic／wrap を起こしうる
-            // （Cursor Bugbot 指摘）。さらに `d` 自身が非 0 長軸で他の
-            // 軸が 0 長のケース（例: `[大軸長, 0]`）では、各スライスが
-            // 等しく空であることが自明なので、`axis_len` に比例した
-            // `Vec<Vec<f32>>`（`unique_ext_slices`／
-            // `unique_ext_group_sorted` が確保する行配列・ソート添字
-            // 配列）を構築せず「1 群」へ直接畳み込むことで過大確保を
-            // 避ける（codex 指摘）。
+            // shape に 0 長軸が含まれる場合は `row_major_strides` へ進む前に打ち切る。
+            // `unique_ext_slices` は suffix stride 積を無条件に計算するため、
+            // `[0, usize::MAX, 2]` のように総積は 0 でも部分積が usize を溢れうる。
+            // `d` が非 0 長軸で他軸が 0 長（`[大軸長, 0]`）なら各スライスは等しく空なので、
+            // 行配列を作らず「1 群」へ直接畳み込んで過大確保を避ける。
             if shape.contains(&0) {
                 let m = usize::from(axis_len != 0);
                 let mut out_shape = shape.clone();
@@ -427,7 +386,7 @@ mod tests {
         assert_eq!(out.host_slice().into_owned(), vec![7.0]);
     }
 
-    /// PR #1828 codex-review P1 是正の回帰テスト:
+    /// 回帰テスト:
     /// `Tensor::new(Vec::new(), &[0, 2, usize::MAX])` は要素数積が
     /// `0` のため構築に成功するが、`transpose(0, 2)` で軸順を
     /// `[usize::MAX, 2, 0]` へ入れ替えると `x.numel()` 内部の
@@ -448,8 +407,7 @@ mod tests {
     }
 
     /// [`unique_ext`] の `dim=None` 経路が [`unique`] と bit 一致する
-    /// `values` を返すこと・`inverse`/`counts` の不変条件を確認する
-    /// （イシュー #2153）。
+    /// `values` を返すこと・`inverse`/`counts` の不変条件を確認する。
     #[test]
     fn unique_ext_flat_matches_unique_and_reconstructs() {
         let x = t(vec![3.0, 1.0, 2.0, 1.0, 3.0], &[5]);
@@ -471,7 +429,7 @@ mod tests {
     }
 
     /// `consecutive=true` は元順序のまま隣接要素のみ群化し、代表は
-    /// 各ランの先頭出現であることを確認する（イシュー #2153）。
+    /// 各ランの先頭出現であることを確認する。
     #[test]
     fn unique_ext_consecutive_groups_adjacent_only() {
         let x = t(vec![1.0, 1.0, 2.0, 1.0, 1.0], &[5]);
@@ -483,7 +441,7 @@ mod tests {
 
     /// `dim` 指定時、`[-0.0, 5.0]`／`[+0.0, 5.0]` のような IEEE 等価
     /// スライスが正しく 1 群に畳み込まれることを確認する
-    /// （2 キー方式の回帰テスト。イシュー #2153）。
+    /// （2 キー方式の回帰テスト）。
     #[test]
     fn unique_ext_dim_collapses_ieee_equal_rows_with_signed_zero() {
         let neg_zero = -0.0f32;
@@ -502,7 +460,7 @@ mod tests {
     }
 
     /// `dim` 指定・degenerate ケース（`shape[d]==0`）は `m=0` を返す
-    /// ことを確認する（イシュー #2153）。
+    /// ことを確認する。
     #[test]
     fn unique_ext_dim_zero_length_axis_returns_empty() {
         let x = t(Vec::new(), &[0, 3]);
@@ -512,11 +470,10 @@ mod tests {
         assert_eq!(out.counts.shape(), &[0]);
     }
 
-    /// PR #2270 codex-review P0 是正の回帰テスト: `d` 自身は非 0 長軸
-    /// だが他軸が 0 長（`slice_len == 0`）の場合、全スライスが等しく
-    /// 空であるため「1 群」に畳み込まれ、`axis_len` に比例した行配列
-    /// を構築せず `inverse`／`counts` が必要量だけ生成されることを
-    /// 確認する（`shape = [大軸長, 0]` 型。codex 指摘）。
+    /// 回帰テスト: `d` 自身は非 0 長軸だが他軸が 0 長（`slice_len == 0`）の場合、
+    /// 全スライスが等しく空なので「1 群」に畳み込まれ、`axis_len` に比例した
+    /// 行配列を作らずに `inverse`／`counts` が生成されることを確認する
+    /// （`shape = [大軸長, 0]` 型）。
     #[test]
     fn unique_ext_dim_nonzero_axis_with_other_zero_axis_collapses_to_one_group() {
         let axis_len = 100_000usize;
@@ -528,12 +485,9 @@ mod tests {
         assert_eq!(out.counts.host_slice().into_owned(), vec![axis_len as i32]);
     }
 
-    /// PR #2270 codex-review Medium 是正の回帰テスト: `shape` の先頭が
-    /// 0 長軸で、他軸が `row_major_strides` の suffix 積で usize を
-    /// 溢れさせるほど巨大（`[0, usize::MAX, 2]` 型。総積は 0 だが
-    /// `usize::MAX * 2` の部分積は overflow する）でも panic せず、
-    /// `d` を 0 長軸自身に取れば早期 return で strides 計算自体を
-    /// 回避できることを確認する（Cursor Bugbot 指摘）。
+    /// 回帰テスト: `shape` の先頭が 0 長軸で、他軸が `row_major_strides` の suffix 積で
+    /// usize を溢れさせるほど巨大（`[0, usize::MAX, 2]` 型）でも panic せず、
+    /// `d` を 0 長軸自身に取れば早期 return で strides 計算を回避できることを確認する。
     #[test]
     fn unique_ext_dim_leading_zero_axis_with_overflow_prone_suffix_does_not_panic() {
         let x = t(Vec::new(), &[0, usize::MAX, 2]);
@@ -543,14 +497,10 @@ mod tests {
         assert_eq!(out.counts.shape(), &[0]);
     }
 
-    /// PR #2270 codex-review P1 是正の回帰テスト: `shape = [usize::MAX,
-    /// 0]`・`dim=Some(0)` を `BackendOps::unique_ext` の CPU 実装本体
-    /// （本関数）へ直接（`Var`／autodiff 層の `ensure_target_len_fits_i32`
-    /// 事前検査を経由せず）渡しても、`vec![0i32; axis_len]`（`axis_len
-    /// == usize::MAX`）の過大確保で panic せず、確保前に型付き
-    /// `ShapeError::IndexRangeOverflow` を返すことを確認する
-    /// （`checked_numel` は `[usize::MAX, 0]` の要素数積を 0 として
-    /// 受理するため、この経路は `checked_numel` 単体では防げない）。
+    /// 回帰テスト: `shape = [usize::MAX, 0]`・`dim=Some(0)` を autodiff 層の事前検査を
+    /// 経由せず直接渡しても、`vec![0i32; axis_len]` の過大確保で panic せず、確保前に
+    /// 型付き `ShapeError::IndexRangeOverflow` を返すことを確認する
+    /// （`checked_numel` は要素数積 0 を受理するため単体では防げない）。
     #[test]
     fn unique_ext_dim_axis_len_exceeding_i32_max_returns_typed_error_without_panic() {
         let x = t(Vec::new(), &[usize::MAX, 0]);

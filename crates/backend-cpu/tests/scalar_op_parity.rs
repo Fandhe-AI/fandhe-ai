@@ -239,9 +239,8 @@ fn scalar_binary_all_variants_match_sequential_host_reference() {
 // ---------------------------------------------------------------------
 // 2. PARALLEL_THRESHOLD 境界（ちょうど／±1）テストは
 //    `crates/backend-cpu/src/scalar_elementwise.rs` のクレート内単体
-//    テストへ移設済み（PR #1686 codex-review 指摘 P1。`PARALLEL_
-//    THRESHOLD` は `pub(crate)` のため統合テストからは見えず、値の
-//    複製を避けるため）。
+//    テストが受け持つ（`PARALLEL_THRESHOLD` は `pub(crate)` で統合テストからは見え
+//    ず、値の複製を避けるため）。
 // ---------------------------------------------------------------------
 
 // ---------------------------------------------------------------------

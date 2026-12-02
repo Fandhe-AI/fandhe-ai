@@ -1,34 +1,20 @@
-//! elementwise（`add`／`mul`／`exp`）の rayon 並列化閾値
-//! （[`fandhe_ai_backend_cpu::elementwise`] の `PARALLEL_THRESHOLD =
-//! 1 << 15`。`pub(crate)` のため本ハーネスからは直接参照できず、要素数
-//! 2^12〜2^18 のスイープで実測から交差点を確認する）のスイープ実測
-//! ハーネス（イシュー #1027）。
+//! elementwise（`add`／`mul`／`exp`）の rayon 並列化閾値のスイープ実測ハーネス。
 //!
-//! 既存の `PARALLEL_THRESHOLD` は softmax／rmsnorm／`fused_elementwise`
-//! （`crate::elementwise::PARALLEL_THRESHOLD` を再利用する既存パターン）
-//! にも共有されるため値の変更は影響範囲が広い。本ハーネスは値そのものの
-//! 変更判断ではなく、既存値の妥当性を実測で裏付ける・乖離があれば
-//! 記録するための計測専用ツールとして追加する（`gemm_small_shape_perf.rs`
-//! の出力形式〈`key=value` 列挙〉を踏襲）。
+//! [`fandhe_ai_backend_cpu::elementwise`] の `PARALLEL_THRESHOLD = 1 << 15` は
+//! `pub(crate)` で直接参照できないため、要素数 2^12〜2^18 のスイープで交差点を
+//! 実測する。この閾値は softmax／rmsnorm／`fused_elementwise` とも共有されるので、
+//! 本ハーネスは値の変更判断ではなく、既存値の妥当性を裏付ける計測専用ツール
+//! （出力形式は `gemm_small_shape_perf.rs` と同じ `key=value` 列挙）。
 //!
-//! # 本ハーネスの範囲（公開 API のみ・PR #1066 codex-review P1 対応）
+//! integration test（外部クレート視点）のため、公開 API の自動判定版
+//! （`add_slice`／`mul_slice`／`exp_slice`）のスイープのみを扱う。同一サイズでの
+//! 直列 vs 並列の比較は、`crates/backend-cpu/src/elementwise.rs` の
+//! `#[cfg(test)] mod bench_internal`（`elementwise_serial_vs_parallel_sweep`）が
+//! 受け持つ。両スイープの結果は `docs/perf/cpu-parallel-threshold-sweep.md` で突合する。
 //!
-//! 本ファイルは integration test（外部クレート視点）のため、公開 API の
-//! 自動判定版（`add_slice`／`mul_slice`／`exp_slice`。`PARALLEL_THRESHOLD`
-//! で経路が切り替わる）のスイープのみを扱う。要素数増加の影響と並列化
-//! オーバーヘッドの影響を切り分ける同一サイズ直列 vs 並列比較
-//! （`PARALLEL_THRESHOLD` 判定を経由しない逐次／並列強制版による計測。
-//! codex-review 指摘・イシュー #1027）は、強制版を公開面に出さないため
-//! `crates/backend-cpu/src/elementwise.rs` の `#[cfg(test)] mod
-//! bench_internal` 単体テスト（`elementwise_serial_vs_parallel_sweep`）へ
-//! 移設した。両スイープの結果は `docs/perf/cpu-parallel-threshold-sweep.md`
-//! で突合する。
-//!
-//! **計測環境の注記（重要）**: 本ハーネスの実行環境はローカル QEMU
-//! x86_64 であり、REQ-8 の正式対象実機（Apple M4 Max。`docs/perf/
-//! gemm-optimization-baseline.md` §3）とは異なる。閾値の最終確定には
-//! M4 Max 実機での再スイープを要する（`docs/perf/
-//! cpu-parallel-threshold-sweep.md` に記録する残課題）。
+//! **計測環境**: ローカル QEMU x86_64 であり、正式対象実機（Apple M4 Max。
+//! `docs/perf/gemm-optimization-baseline.md` §3）とは異なる。閾値の最終確定には
+//! M4 Max での再スイープが要る。
 //!
 //! 実行例:
 //! ```text
@@ -59,7 +45,7 @@ fn measure_size(label: &str, n: usize) {
     // 入出力までは保護しない（`bench_harness::protocol::run` ドキュメンテーション
     // コメント参照）。release/LTO で `a`／`b`／出力バッファが定数畳み込み・
     // dead code 除去の対象にならないよう、計測対象の入出力を明示的に
-    // `black_box` で保護する（codex-review 指摘・イシュー #1027）。
+    // `black_box` で保護する。
     let mut out_add = vec![0.0f32; n];
     let add = run(&config, || {
         add_slice(black_box(&a), black_box(&b), black_box(&mut out_add));

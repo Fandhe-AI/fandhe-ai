@@ -1,43 +1,20 @@
-//! TASK-12.2a（#167）: elementwise 連鎖・fan-out・transpose 混在
-//! ワークロードでの融合効果の実測ハーネス。
+//! elementwise 連鎖・fan-out・transpose 混在ワークロードでの融合効果の実測ハーネス。
+//! 前提: `CpuBackendOps::run_fused`（`crates/backend-cpu/src/ops.rs`）が融合カーネル
+//! （`fused_elementwise::run_fused_elementwise`）へ結線されていること。
 //!
-//! ## 前提: `run_fused` 結線
+//! A/B 比較方式:
+//! - **融合条件**: `CpuBackendOps` を `Tape::new_with_ops` へ渡す。
+//!   `fandhe_ai_autodiff::tape` の遅延評価が 4 段以上の elementwise 連鎖を `run_fused`
+//!   へ回す。
+//! - **非融合条件**: `NonFusedCpuOps`（本ファイル定義）。`CpuBackendOps` の per-op
+//!   メソッドへ委譲しつつ `run_fused` はデフォルトの `Unsupported` のままにする。
+//!   `Unsupported` なら tape は per-op フォールバックへ倒れる契約
+//!   （`docs/kernel-fusion.md` §1 (a)）。
 //!
-//! 本ハーネスは `CpuBackendOps::run_fused`（`crates/backend-cpu/src/ops.rs`）
-//! が融合カーネル（`fused_elementwise::run_fused_elementwise`）へ結線
-//! されていることを前提とする。この結線は本イシュー（#167）の実装時に
-//! 追加した（TASK-12.1 系列〈#163・#164〉が「相手のスコープ」と委ね合い
-//! 未結線のまま残っていたギャップ。`crates/backend-cpu/src/ops.rs` の
-//! `run_fused` ドキュメンテーションコメント参照）。結線なしでは融合条件・
-//! 非融合条件が区別不能で本ハーネスの前提が成立しない。
-//!
-//! ## A/B 比較方式（PoC-9 の feature 切替の v2 対応物）
-//!
-//! - **融合条件**: `CpuBackendOps`（`run_fused` オーバーライド込み）を
-//!   `Tape::new_with_ops` へ渡す。`fandhe_ai_autodiff::tape` の遅延評価 2 層
-//!   （`push_lazy`／`materialize_*`）が 4 段以上の elementwise 連鎖を
-//!   `run_fused` へ回す。
-//! - **非融合条件**: `NonFusedCpuOps`（本ファイル定義）——`CpuBackendOps`
-//!   の全 per-op メソッドへ委譲しつつ `run_fused` はオーバーライドせず
-//!   デフォルト `Unsupported` のまま残すラッパー。`crates/autodiff/tests/
-//!   fusion_backend_integration.rs` の `AlwaysUnsupportedFused` と同型
-//!   （同ファイルは `common::NaiveOps` へ委譲するが、本ハーネスは実際の
-//!   `CpuBackendOps` カーネルへ委譲する点のみ異なる）。`run_fused` が
-//!   `Unsupported` を返すと `fandhe_ai_autodiff::tape` は per-op フォールバックへ
-//!   倒れる契約（`docs/kernel-fusion.md` §1 (a)）。
-//!
-//! 両条件とも同一カーネル・同一実行系（`CpuBackendOps` の per-op 実体）
-//! を使い、融合の有無だけが異なる within-harness 比較になる。
-//!
-//! ## 計測プロトコル
-//!
-//! `bench_harness::protocol::run`（warmup 20 回・計測 20 回・中央値/Q1/Q3。
-//! TASK-8.1 準拠）。入力は `bench_harness::rng::Xorshift64Star`（決定的
-//! シード）で `[-1, 1)` へ生成する（`exp` のオーバーフロー回避）。
-//!
-//! `#[ignore]` として通常 CI から除外する（`tests/gemm_epilogue_perf.rs`
-//! と同方針）。受け入れ条件「実測記録が残されている」の実測記録は
-//! `docs/perf/cpu-elementwise-fusion-effect.md`。
+//! 両条件は同一カーネルを使い、融合の有無だけが異なる。計測は
+//! `bench_harness::protocol::run`（warmup 20 回・計測 20 回・中央値/Q1/Q3）。入力は
+//! `Xorshift64Star`（決定的シード）で `[-1, 1)` へ生成する（`exp` のオーバーフロー回避）。
+//! `#[ignore]` で通常 CI から除外する。実測記録は `docs/perf/cpu-elementwise-fusion-effect.md`。
 //!
 //! 実行例（AVX2+FMA を有効化してビルド）:
 //! ```text

@@ -1,36 +1,21 @@
-//! `backend-cpu::gemm` の受け入れ基準対応テスト（TASK-1.6a・#21）。
+//! `backend-cpu::gemm` の受け入れ基準対応テスト。
 //!
-//! 受け入れ条件は「GEMM の数値が参照実装と一致し FMA 契約が守られている
-//! こと」（イシュー #21）。本ファイルは
+//! 受け入れ条件は「GEMM の数値が参照実装と一致し FMA 契約が守られていること」。
 //!
-//! 1. `gemm_naive` を既知値・単位行列で正しさを確認する基準とし、
-//! 2. `gemm_blocked`／`gemm_parallel` が同じ演算順序（p 昇順の
-//!    `mul_add` 累積）のため `gemm_naive` と **bit 完全一致**することを
-//!    確認し（`assert_eq!`。累積順序が変わらない限り丸め差は生じない）、
-//! 3. K を大きく取ったストレス形状でスカラー `mul_add` 参照実装と
-//!    bit 完全一致することで FMA 契約（REQ-2）の退行を検出し、
-//! 4. 境界条件（極小・空行列）・エラー経路を検証する。
+//! 1. `gemm_naive` を既知値・単位行列で正しさを確認する基準とする
+//! 2. `gemm_blocked`／`gemm_parallel` は同じ演算順序（p 昇順の `mul_add` 累積）のため
+//!    `gemm_naive` と **bit 完全一致**する（`assert_eq!`）
+//! 3. K を大きく取ったストレス形状でスカラー `mul_add` 参照実装と bit 完全一致し、
+//!    FMA 契約（REQ-2）の退行を検出する
+//! 4. 境界条件（極小・空行列）・エラー経路を検証する
+//! 5. **ブロック境界 ±1**: MC(128)/KC(256)/NC(512) の境界ちょうど・前後で bit 完全一致
+//! 6. **退化非正方形状**: 行ベクトル・列ベクトル（GEMV 相当）・外積相当（K=1）
+//! 7. **極小 m の並列パネル分割**: `m < num_threads` でパネル数がスレッド数を下回る端数経路
 //!
-//! を CI（self-hosted）で実行する非 `#[ignore]` テストとして提供する。
-//! PoC evidence（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/evidence/
-//! dump_case_512.bin`）に対する数値突合は `#[ignore]` で分離し、submodule
-//! checkout 済みのローカル環境でのみ実行する
-//! （`crates/tensor-core/tests/poc_v2_1_parity.rs` の確立パターンを踏襲。
-//! CI は `docs/spec` submodule を checkout しない）。
-//!
-//! ## #25（TASK-1.6e）で追加した観点
-//!
-//! 上記 1〜4 の既存カバレッジ棚卸しの結果、以下の 3 観点が未補完と判明し
-//! 本ファイルへ追加した（詳細は各セクション「5. 」以降のテスト doc コメント
-//! 参照）。
-//!
-//! 5. **ブロック境界 ±1**: MC(128)/KC(256)/NC(512) の境界ちょうど・前後で
-//!    blocked/parallel が naive と bit 完全一致すること（既存の
-//!    `_multi_block` テストは境界を跨ぐが、境界「ちょうど」は未検証だった）。
-//! 6. **退化非正方形状**: 行ベクトル・列ベクトル（GEMV 相当）・外積相当
-//!    （K=1）の 3 実装 bit 一致。
-//! 7. **極小 m の並列パネル分割**: `m < num_threads` でパネル数が
-//!    スレッド数を下回る端数経路。
+//! CI（self-hosted）で実行する非 `#[ignore]` テスト。PoC evidence
+//! （`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/evidence/dump_case_512.bin`）に対する
+//! 数値突合は `#[ignore]` で分離し、submodule checkout 済みのローカル環境でのみ実行する
+//! （CI は `docs/spec` を checkout しない）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::{
@@ -78,7 +63,7 @@ fn gemm_blocked_matches_naive_bit_exact() {
     // （jc・pc・ic いずれのブロッキングループも 1 反復のみ）。ブロック
     // 境界をまたぐ経路の検証は
     // `gemm_blocked_matches_naive_bit_exact_multi_block` を参照
-    // （issue #21 レビュー指摘: 本ケースは「境界をまたぐ」形状ではない）。
+    // （本ケースは「境界をまたぐ」形状ではない）。
     let (m, n, k) = (37, 41, 53);
     let a = random_matrix(1, m * k);
     let b = random_matrix(2, k * n);
@@ -95,11 +80,9 @@ fn gemm_blocked_matches_naive_bit_exact() {
 /// NC（512）・KC（256）・MC（128）のすべてで複数ブロックを跨ぐ形状
 /// （jc: 512,1088 の 2 反復・pc: 256,512,640 の 3 反復・ic/gemm_parallel の
 /// 並列パネル内 MC ブロッキング: 128 刻みで複数反復）で `gemm_blocked`・
-/// `gemm_parallel` を `gemm_naive` と bit 完全一致比較する（issue #21
-/// レビュー指摘の Medium 項目: 既存テストはすべて jc・pc いずれも 1 反復
-/// のみで、`kernel_block` のオフセット計算〈`(pc+p)*n+jc` 等〉や
-/// `nc_len`/`kc_len` のクランプが複数ブロックにまたがる形状でのみ
-/// 顕在化するバグを検出できていなかった）。
+/// `gemm_parallel` を `gemm_naive` と bit 完全一致比較する（`kernel_block` の
+/// オフセット計算〈`(pc+p)*n+jc` 等〉や `nc_len`/`kc_len` のクランプは、複数ブロックに
+/// またがる形状でのみ顕在化するバグを持ちうるため）。
 #[test]
 fn gemm_blocked_matches_naive_bit_exact_multi_block() {
     let (m, n, k) = (200, 600, 700);
@@ -329,9 +312,8 @@ fn gemm_naive_handles_zero_n() {
 /// N=0 は validate_dims が合法とみなす形状（b・c は空スライス）だが、
 /// `gemm_parallel` は `par_chunks_mut(panel_rows * n)` のチャンクサイズが
 /// 0 になりうる経路を持つため、naive／blocked と挙動が食い違う
-/// リグレッションが生じやすい（`gemm_parallel` は本テスト追加前は
-/// この形状でパニックしていた）。3 実装が同じ no-op として振る舞う
-/// ことを固定する（parity 契約。issue #21 レビュー指摘）。
+/// リグレッションが生じやすい。3 実装が同じ no-op として振る舞うことを固定する
+/// （parity 契約）。
 #[test]
 fn gemm_zero_n_is_noop_across_all_three_kernels() {
     let a = vec![1.0f32, 2.0];
@@ -575,9 +557,8 @@ fn gemm_naive_rejects_dim_product_overflow() {
 
 /// `BlockSizes` の `mc`／`kc`／`nc` が 0 だと `gemm_blocked_region` の
 /// `step_by(0)` パニック（kc/nc=0）や内側 `while` の無限ループ（mc=0）が
-/// 起きうるため、公開入口で明示的に拒否することを確認する（Cursor
-/// Bugbot 指摘 #231・`.claude/rules/coding-rust.md` REQ-8 の境界検査省略
-/// 禁止）。
+/// 起きうるため、公開入口で明示的に拒否することを確認する
+/// （`.claude/rules/coding-rust.md` REQ-8 の境界検査省略禁止）。
 #[test]
 fn gemm_parallel_tuned_rejects_zero_block_sizes() {
     let a = vec![1.0f32, 2.0, 3.0, 4.0];

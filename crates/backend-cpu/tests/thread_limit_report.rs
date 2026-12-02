@@ -1,25 +1,23 @@
-//! イシュー #3178: Mac mini の CPU スレッド方針 A/B（`BIG_CORE_LIMIT_ENABLED` 反転）の
-//! 「機構が実際に発火したか」の事前確認用結合テスト。
+//! Mac mini の CPU スレッド方針 A/B（`BIG_CORE_LIMIT_ENABLED` 反転）で「機構が実際に
+//! 発火したか」を事前確認する結合テスト。
 //!
-//! `backend-cpu` の公開診断 API `thread_limit_report()` を呼び、`current`・
-//! `detected_big_cores`・`env_override`・`effective` を 1 行の `key=value` として stderr へ出力する。
-//! `scripts/bench/framework-compare/run_ab_thread_policy_macmini_cpu.sh`（`AB_GATE=big-core`）が
-//! before／after 各 checkout で本テストを実行し、出力を取り込む（両腕が実質同一動作のまま
+//! 公開診断 API `thread_limit_report()` を呼び、`current`・`detected_big_cores`・
+//! `env_override`・`effective` を 1 行の `key=value` として stderr へ出力する。
+//! `scripts/bench/framework-compare/run_ab_thread_policy_macmini_cpu.sh`（`AB_GATE=big-core`）
+//! が before／after 各 checkout で本テストを実行して出力を取り込む（両腕が同一動作のまま
 //! 「非後退」で通る偽 ADOPT を遮断する fail-closed の前提確認。判定規則の正は
 //! `docs/perf/logs/cpu-thread-policy-macmini-3178/RULE.txt`）。
 //!
 //! 環境変数 `EXPECT_BIG_CORE_LIMIT` で検査を切り替える。
-//! - 未設定: 出力のみ（Mac mini 以外の smoke・手動確認用。assert しない）。
-//! - `0`: before 腕（既定 OFF）。`effective == current`（並列度が絞られていない）を要求する。
+//! - 未設定: 出力のみ（Mac mini 以外の smoke・手動確認用。assert しない）
+//! - `0`: before 腕（既定 OFF）。`effective == current` を要求する
 //! - `1`: after 腕（`BIG_CORE_LIMIT_ENABLED = true`）。Mac mini（P 4 + E 6 = 10 論理 CPU）で
-//!   `effective == 4`（`detected_big_cores == Some(4)`・`current == 10`）を要求する。
-//! - それ以外: panic で拒否する（fail-closed）。
+//!   `effective == 4`（`detected_big_cores == Some(4)`・`current == 10`）を要求する
+//! - それ以外: panic で拒否する（fail-closed）
 //!
-//! 注意: `effective` が絞るのは `job_grid` に渡す並列度だけで、job 自体はグローバルプール
-//! （10 スレッド）上で走る。affinity もプール縮小もしない。
-//!
-//! 実機依存のため `#[ignore]`。after checkout では `--lib` の単体テストが落ちうるため、
-//! 本テストは `--test thread_limit_report` で単独実行すること。
+//! `effective` が絞るのは `job_grid` に渡す並列度だけで、job 自体はグローバルプール上で
+//! 走る（affinity もプール縮小もしない）。実機依存のため `#[ignore]`。単体テストが落ち
+//! うるため `--test thread_limit_report` で単独実行すること。
 
 use fandhe_ai_backend_cpu::thread_limit_report;
 

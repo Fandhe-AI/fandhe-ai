@@ -38,8 +38,8 @@ fn naive_layer_norm(
             let xhat = ((row[i] as f64 - mean) * rstd) as f32;
             // affine（`xhat*w+b`）は本体実装（`run_layer_norm_f32`）と同じく
             // `f32::mul_add` で明示的に融合する（`.claude/rules/coding-rust.md`
-            // の数値契約統一。codex-review 指摘: weight・bias を別々に丸めると
-            // 両方指定時に相殺する入力で差が増幅される）。
+            // の数値契約統一。weight・bias を別々に丸めると、両方指定時に相殺する
+            // 入力で差が増幅される）。
             let wv = w.map_or(1.0f32, |w| w[i]);
             let bv = b.map_or(0.0f32, |b| b[i]);
             out_row[i] = xhat.mul_add(wv, bv);
@@ -133,8 +133,7 @@ fn layer_norm_multiple_inf_in_same_row() {
     let out = run_layer_norm_f32(&x, None, None, 1e-5, 1, 4).unwrap();
     // NaN 伝播の意味論を実際に検証する（`mean` は `inf` になり、
     // `inf` 要素の偏差 `inf - inf = NaN` が分散の縮約に混入して行全体が
-    // `NaN` になる。codex-review 指摘: 従来は `out` を捨てるだけで
-    // NaN 伝播自体を検証していなかった）。
+    // `NaN` になる）。
     assert!(
         out.iter().all(|v| v.is_nan()),
         "expected all-NaN row, got {out:?}"

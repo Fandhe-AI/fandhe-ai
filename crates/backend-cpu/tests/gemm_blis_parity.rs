@@ -151,10 +151,8 @@ fn gemm_blis_parallel_matches_naive_bit_exact_across_thread_pools() {
     }
 }
 
-/// `n >= 4096`（#749 で NC=9600 拡大分岐の対象だった形状域。PR #766・
-/// codex-review 再指摘により当該分岐は本 PR 時点で未有効化〈常に
-/// `default_blocks()`〉。詳細は `src/gemm_blis/mod.rs` の `NC` 定数の
-/// ドキュメンテーションコメント参照）が
+/// `n >= 4096`（NC=9600 拡大分岐の対象だった形状域。当該分岐は未有効化で常に
+/// `default_blocks()`。詳細は `src/gemm_blis/mod.rs` の `NC` 定数の doc 参照）が
 /// `gemm_blis_parallel_matches_naive_bit_exact_across_thread_pools` と
 /// 同じくスレッド数横断で `gemm_naive` と bit 完全一致することを確認する。
 /// ブロックサイズは呼び出しごとに 1 回だけ計算し全 rayon タスクへ同一値を

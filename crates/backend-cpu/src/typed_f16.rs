@@ -1,57 +1,23 @@
-//! `TypedOps<half::f16>` の CPU 実装（イシュー #1698・親 #1649・
-//! `docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
+//! `TypedOps<half::f16>` の CPU 実装（`docs/backend-dtype-dispatch-design.md` §4.2）。
 //!
-//! # 方針: 既存 f32 `BackendOps` カーネルをソフトウェア変換で再利用する
+//! `half` クレートの値変換だけで既存 f32 `BackendOps` カーネルを再利用する（fp16
+//! intrinsics は使わない）。各演算は次の 3 段で、f32 カーネル本体には触れない。
 //!
-//! `half` クレートによる **ソフトウェア変換**（f16 ⇔ f32 の値変換のみ。
-//! aarch64 fp16 intrinsics 等のハードウェア命令は使わない。設計 §5・
-//! 承認事項 5 の既定側）で、各演算を次の 3 段に分解する:
+//! 1. **昇格**: [`Tensor::host_slice`] で読み（non-contiguous な view はここで 1 回だけ
+//!    実体化）、`f16::to_f32` で `Tensor<f32>` を構築する
+//! 2. **演算**: `<CpuBackendOps as BackendOps>::{gemm, add, mul, relu, exp, tanh,
+//!    sum, max}` へ委譲する（BLIS 並列 GEMM・固定順序 reduction を継承）
+//! 3. **丸め**: 出力を `f16::from_f32`（最近接偶数丸め）で `Tensor<f16>` にする
 //!
-//! 1. **昇格**: 入力 `Tensor<f16>` を [`Tensor::host_slice`]（contiguous
-//!    なら借用・非 contiguous な view はここで 1 回だけ実体化）で読み出し、
-//!    `f16::to_f32` で `Vec<f32>` へ変換してから `Tensor<f32>` を構築する
-//! 2. **演算**: 既存 `<CpuBackendOps as BackendOps>::{gemm, add, mul, relu,
-//!    exp, tanh, sum, max}` へそのまま委譲する。BLIS 並列 GEMM・rayon
-//!    elementwise・`CHUNK` 固定順序 reduction・エラー変換をすべて継承する
-//!    ため、本ファイルは f32 カーネル本体（`elementwise.rs`／`gemm.rs`／
-//!    `gemm_blis/`／`reduction.rs`／`parity.rs`）に一切触れない
-//! 3. **丸め**: 出力 `Tensor<f32>` を `f16::from_f32`（IEEE 754 最近接
-//!    偶数丸め）で `Vec<f16>` へ変換し最終 `Tensor<f16>` を構築する
+//! 結果は `f16::from_f32(BackendOps::op(upcast(x)))` と要素ごとに bit 一致する。
 //!
-//! この構成により、`TypedOps<f16>` の各メソッドは構造的に
-//! `f16::from_f32(BackendOps::op(upcast(x)))`（要素ごと bit 一致）という
-//! 不変条件を満たす（`tests` モジュールで確認）。f32 既存経路
-//! （`elementwise.rs`／`gemm.rs`／`gemm_blis/**`／`reduction.rs`／
-//! `parity.rs`）は本ファイル追加によって一切変更されない。
+//! # 数値・意味論
 //!
-//! # 数値・意味論上の明文化事項
+//! - f16 範囲（`|x| <= 65504`）を超える結果は ±inf、小さい結果は非正規化数／0 になる
+//! - `sum` は f64 アキュムレータ → f32 → f16 の二段丸め。`max` は f32 版と同じ NaN 非伝播
+//! - 非 contiguous view は実体化するので、stride 読み・NT/TN 転置 fast path は経由しない
 //!
-//! - 丸めは `half::f16::from_f32`（IEEE 754 最近接偶数丸め）。f16 表現
-//!   範囲（`|x| <= 65504`）を超える f32 結果は ±inf、絶対値が小さい結果は
-//!   非正規化数／0 へ落ちる（PyTorch `half` と同じ IEEE 挙動。`exp`・
-//!   大形状 `gemm`／`sum` で到達しうる）
-//! - `sum`（全縮約・軸縮約）は f32 経路（f64 アキュムレータ→f32 に 1 回
-//!   downcast）の出力を f16 へ丸める。つまり「f16 入力を f32 へ昇格し
-//!   f32 経路を通した結果を f16 へ 1 回丸める」という意味では丸めは 1 回
-//!   だが、f32 経路自体の内部で f64→f32 の丸めが既に 1 回発生している
-//!   （二段丸め。`reduction::sum` の既存契約を変更しないための帰結）
-//! - `max` は f32 版と同じ NaN 非伝播（既知事項・本イシューのスコープ外）
-//! - `add`／`mul` のブロードキャスト規則は f32 版
-//!   （`fandhe_ai_tensor_core::elementwise_out_shape`。NumPy 互換）と同一
-//! - 非 contiguous view（`transpose_2d`／`narrow`／`broadcast_to`）は
-//!   `host_slice()` で実体化してから渡すため、f32 版の stride 読み高速
-//!   経路・`gemm` の NT/TN 転置 fast path は経由しない（性能最適化は本
-//!   イシューのスコープ外。`docs/backend-dtype-dispatch-design.md` §8）
-//! - 一時 `Vec<f32>` の追加確保（入力ごと・出力 1 回）は許容する（性能
-//!   最適化は本イシューの対象外）
-//!
-//! # スコープ外
-//!
-//! bf16（#1699）・CUDA（#1650）・Metal（#1651）・`Var`／`Tape`／VJP・
-//! facade 公開面への昇格・aarch64 fp16 intrinsics による高速化・
-//! `elementwise.rs`／`reduction.rs` の `T: Scalar` 汎用化・変換の rayon
-//! 並列化・NT/TN 転置 fast path の f16 対応は対象外（`docs/backend-
-//! dtype-dispatch-design.md` §7〜§8・親 #1649 の後続イシュー分担）。
+//! スコープ外: bf16・CUDA・Metal・`Var`／`Tape`／VJP・facade 公開面・変換の並列化。
 
 use half::f16;
 

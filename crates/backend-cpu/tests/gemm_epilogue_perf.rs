@@ -1,29 +1,21 @@
-//! `CpuBackendOps::gemm_bias_act`（融合カーネル。TASK-12.1f・#203）と
+//! `CpuBackendOps::gemm_bias_act`（融合カーネル）と、
 //! `fandhe_ai_tensor_core::BackendOps::gemm_bias_act` の**デフォルト実装**（非融合
-//! `gemm` → `add` → `relu` の 3 段合成。利用者が現在得られる経路）の
-//! 性能比較ハーネス。`bench_harness::protocol::run`（warmup 20 回以上・
-//! 計測 20 回以上・中央値／Q1/Q3 記録。TASK-8.1 準拠。
-//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値を採用し」の
-//! 下限を包含する）を用いる。
+//! `gemm` → `add` → `relu` の 3 段合成。利用者が現在得られる経路）の性能比較ハーネス。
+//! `bench_harness::protocol::run`（warmup 20 回以上・計測 20 回以上・中央値／Q1/Q3 記録）
+//! を用いる。
 //!
 //! ## 計測を `BackendOps` トレイト経由に統一する理由
 //!
-//! 当初 `gemm_blis_parallel` を直接呼び逐次 `for` ループで bias 加算・
-//! `relu` を模した baseline を使っていたが、実際の非融合経路
-//! （`fandhe_ai_tensor_core::backend_ops::BackendOps::gemm_bias_act` のデフォルト
-//! 実装が呼ぶ `elementwise::add`／`elementwise::relu`）は
-//! `PARALLEL_THRESHOLD`（`1<<15` 要素。`crates/backend-cpu/src/elementwise.rs`）
-//! 以上で rayon 並列化される。本ハーネスの全形状（最小 512×512=262144 要素）
-//! はこの閾値を超えるため、逐次 baseline は実際に利用者が得る経路より
-//! 大幅に遅く、改善比を過大評価していた（レビュー指摘）。本版は両側とも
-//! `CpuBackendOps`（`ops::CpuBackendOps`）を経由させ、GEMM・bias 加算・
-//! activation いずれも実カーネル（並列 elementwise・`Tensor` 出力割当を
-//! 含む）で計測することで、融合による純粋な削減効果（中間 `Tensor` 2 個
-//! から 1 個への削減・C の再読み出しパス削減）のみを反映させる。
+//! 非融合経路（デフォルト実装が呼ぶ `elementwise::add`／`elementwise::relu`）は
+//! `PARALLEL_THRESHOLD`（`1<<15` 要素。`crates/backend-cpu/src/elementwise.rs`）以上で
+//! rayon 並列化される。本ハーネスの全形状（最小 512×512=262144 要素）はこの閾値を
+//! 超えるため、逐次 `for` で bias 加算・`relu` を模した baseline は利用者が得る経路
+//! より大幅に遅く、改善比を過大評価する。そこで両側とも `CpuBackendOps` を経由させ、
+//! GEMM・bias 加算・activation を実カーネルで計測し、融合による純粋な削減効果
+//! （中間 `Tensor` 2 個から 1 個への削減・C の再読み出しパス削減）だけを反映させる。
 //!
-//! `#[ignore]` として通常 CI から除外する（`tests/gemm_blis_perf.rs` と
-//! 同方針）。受け入れ条件「Linear+bias+ReLU 相当で非融合比の性能向上を
-//! 実測（5 回中央値）」の実測記録は `docs/perf/cpu-gemm-epilogue-fusion.md`。
+//! `#[ignore]` で通常 CI から除外する（`tests/gemm_blis_perf.rs` と同方針）。
+//! 実測記録は `docs/perf/cpu-gemm-epilogue-fusion.md`。
 //!
 //! 実行例（AVX2+FMA を有効化してビルド）:
 //! ```text

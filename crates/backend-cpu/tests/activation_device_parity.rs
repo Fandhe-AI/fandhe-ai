@@ -315,7 +315,7 @@ fn empty_cols_backward_transposed_returns_empty_without_looping() {
 }
 
 /// 空形状でも、別型ハンドルの入力（src・g・v）と出力 `out` は `DeviceMismatch` で拒否する
-/// （空形状の `Unsupported` や空バッファの成功で隠さない。PR #4454 Codex P1・設計 §3）。
+/// （空形状の `Unsupported` や空バッファの成功で隠さない。設計 §3）。
 #[test]
 fn foreign_handle_buffers_are_rejected_even_for_empty_shapes() {
     let ops = CpuBackendOps::new();

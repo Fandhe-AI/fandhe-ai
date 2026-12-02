@@ -155,11 +155,10 @@ fn gemm_bias_act_passes_unified_parity_check() {
     fandhe_ai_backend_cpu::assert_parity("gemm_bias_act vs 非融合合成", &c_fused, &c_ref);
 }
 
-/// `n = 4096`（#749 で NC=9600 拡大分岐の対象だった閾値。PR #766・
-/// codex-review 再指摘により当該分岐は本 PR 時点で未有効化〈常に
-/// `default_blocks()`〉。詳細は `src/gemm_blis/mod.rs` の `NC` 定数の
-/// ドキュメンテーションコメント参照）の本番経路が、`gemm_blis_parallel`
-/// → bias 加算 → Relu の非融合合成参照と bit 完全一致することを確認する
+/// `n = 4096`（NC=9600 拡大分岐の対象だった閾値。当該分岐は未有効化で常に
+/// `default_blocks()`。詳細は `src/gemm_blis/mod.rs` の `NC` 定数の doc 参照）の
+/// 本番経路が、`gemm_blis_parallel` → bias 加算 → Relu の非融合合成参照と
+/// bit 完全一致することを確認する
 /// （GEMM 本体のブロックサイズ変更が epilogue 融合の bit 完全一致契約
 /// 〈本ファイル冒頭ドキュメント〉に影響しないことの回帰）。
 #[test]
@@ -181,7 +180,6 @@ fn gemm_bias_act_large_n_matches_composed_reference_bit_exact() {
     );
 }
 
-/// イシュー #750（B パネル packing のスレッド間共有化・案 B）の回帰:
 /// `gemm_blis_bias_act_parallel` は GEMM 本体を計算した後、epilogue を
 /// `c` 全体へちょうど 1 回だけ適用する設計（`src/gemm_blis/mod.rs` の
 /// 実装コメント参照）。本テストは MC/KC/NC 境界を跨ぐ形状・複数のスレッド
@@ -189,15 +187,12 @@ fn gemm_bias_act_large_n_matches_composed_reference_bit_exact() {
 /// と bit 完全一致することを確認する（epilogue が並列パネル分割数の増減に
 /// 応じて重複適用・未適用にならないことの直接検証）。
 ///
-/// **B パネル共有経路（`dispatch_shared_b`）は本番未結線（codex-review P2
-/// 指摘・commit f27f233 是正）**: `gemm_blis_bias_act_parallel`（本番公開
-/// 入口）はスレッド数に関わらず常に従来の `dispatch_region` 経路を使う
-/// （`docs/perf/cpu-gemm-b-packing-sharing.md` 参照）ため、本テストが
-/// 検証するのは従来経路と epilogue の組み合わせのみである。共有 B 経路
-/// と epilogue の組み合わせは `gemm_blis_shared_b_region`（`#[cfg(test)]`
-/// 限定）が epilogue を持たないため現状カバーされておらず、将来共有経路
-/// を本番採用する別 PR（本ファイル `src/gemm_blis/mod.rs` の採用ゲート
-/// 記述参照）でテスト専用の epilogue 付き共有経路入口を追加検証する。
+/// **B パネル共有経路（`dispatch_shared_b`）は本番未結線**: `gemm_blis_bias_act_parallel`
+/// はスレッド数に関わらず常に `dispatch_region` 経路を使う
+/// （`docs/perf/cpu-gemm-b-packing-sharing.md` 参照）ため、本テストが検証するのは
+/// この経路と epilogue の組み合わせのみ。共有 B 経路と epilogue の組み合わせは
+/// `gemm_blis_shared_b_region`（`#[cfg(test)]` 限定）が epilogue を持たないため未カバーで、
+/// 共有経路を本番採用する際（`src/gemm_blis/mod.rs` の採用ゲート記述参照）に検証する。
 #[test]
 fn gemm_bias_act_matches_composed_reference_bit_exact_across_thread_pools() {
     let (m, n, k) = (257, 600, 700);

@@ -1,37 +1,23 @@
-//! 常駐学習チェーンの `TransformerEncoderLayer` 内部合成（イシュー #4497。決定記録
+//! 常駐学習チェーンの `TransformerEncoderLayer` 内部合成（決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）の受け入れ基準対応テスト。
 //!
 //! # 対象
-//! TEL 1 層を `MultiheadAttention → Residual{start=k} → LayerNorm → Linear(Relu) → Linear(None) →
-//! Residual{start=k+3} → LayerNorm`（dropout = 0・post-norm）の 7 ノードへ展開した列を、常駐チェーン
-//! （`mha_train.rs` の残差ノード）で forward・backward・SGD 更新する。
+//! TEL 1 層を `MultiheadAttention → Residual{start=k} → LayerNorm → Linear(Relu) →
+//! Linear(None) → Residual{start=k+3} → LayerNorm`（dropout = 0・post-norm）の 7 ノードへ
+//! 展開した列を、常駐チェーンで forward・backward・SGD 更新する。
 //!
 //! # 判定
-//! 比較先は同じ CPU の Tape 経路。参照経路はこのテストの中だけで組み、チェーンの部品を一切共有しない独立経路
-//! である（MHA は `MultiheadAttentionVars::forward(cur, cur, cur)`、残差は `Var::add`〈skip が左辺〉、
-//! Linear は `[rows, k]` へ `reshape` → `matmul` → `add` → 活性化、LayerNorm は `Var::layer_norm`。最後は
-//! `mse_loss`〈mean〉→ `DeviceParamStore::backward` → `step`〈SGD〉）。参照経路が TEL の意味論と同じ計算である
-//! ことは、`TransformerEncoderLayer::bind(..).forward` との bit 一致（別テスト）で固定する。
+//! 比較先は同じ CPU の Tape 経路。参照経路はこのテスト内だけで組み、チェーンの部品を
+//! 共有しない。参照経路が TEL と同じ計算であることは
+//! `TransformerEncoderLayer::bind(..).forward` との bit 一致（別テスト）で固定する。
+//! 既定は `to_bits()` の bit 完全一致（NaN はクラス一致）。tolerance 定数は変えない。
+//! - bit 一致: TEL 単独・TEL→Linear・TEL→Flatten→Linear・MHA／TEL 後の Mean 系・momentum／
+//!   nesterov（最初の残差が `start == 0` で合流せず、skip 元の勾配が Tape と同じ順になる）
+//! - REQ-2（`fandhe_ai_backend_cpu::compare` の fail 0）: skip 元より前にパラメータがある列
+//!   （Embedding→TEL・LayerNorm→TEL・TEL×2）。skip 元の勾配の累積順が Tape と異なるため、
+//!   skip 元より前の勾配と 2 step 目以降だけを REQ-2 で比べる。実測値は決定記録 §17。
 //!
-//! 既定は `to_bits()` の bit 完全一致（NaN はクラス一致）。tolerance・`RELATIVE_TOLERANCE`・
-//! `ABSOLUTE_RESCUE_THRESHOLD` は変えない。実測で bit 一致しなかった構成だけ、同一デバイスの Tape 参照との
-//! REQ-2 統一複合判定へ切り替える（下の「bit 一致の構成」「REQ-2 に切り替えた構成」を参照）。
-//!
-//! # 置き場
-//! facade の `src/` にテストを置くと `api_surface` の承認済みファイル一覧を広げることになるため、
-//! `src/` を走査しない本ファイル（backend-cpu の統合テスト）に置く（`mha_mixed_train_chain_parity.rs` と同じ）。
-//! 実機（CUDA・Metal・ROCm）の残差部品は実装しないので、実機依存のテスト（`#[ignore]`）はない。
-//!
-//! # bit 一致の構成・REQ-2 に切り替えた構成
-//! - bit 一致: TEL 単独・TEL→Linear・TEL→Flatten→Linear・momentum／nesterov（TEL が先頭で、最初の残差は
-//!   `start == 0` で合流せず、FFN 側の残差の skip 元〈linear1〉の勾配は Tape と同じ 2 項・同じ順になる）。
-//! - bit 一致（#4499。Mean）: MHA→Mean→Linear・TEL→Mean（末尾）・TEL→Mean→Linear・TEL→Mean→LayerNorm→Linear・
-//!   momentum／nesterov。Embedding→TEL→Mean→Linear（ハンズオン形）は Embedding の勾配が REQ-2（下と同じ理由）。
-//! - REQ-2: MHA を先頭に持つブロックの skip 元より前にパラメータがある列（Embedding→TEL・LayerNorm→TEL・TEL×2）。
-//!   Tape は skip 元の勾配を `((g_R + dv) + dk) + dq` の順に累積し、チェーンは MHA backward 部品の内部の
-//!   `(dv + dk) + dq` へ `g_R` を足す（`g_R + ((dv + dk) + dq)`）ので結合順が違う。skip 元より前のパラメータの
-//!   勾配と 2 step 目以降だけ `fandhe_ai_backend_cpu::compare` の fail 0 で比べ、step 0 の loss と skip 元より後ろの
-//!   勾配・更新後の値は bit で比べ続ける。実測値は決定記録 `docs/compat-gpu-fit-entry-decision.md` §17 の #4497。
+//! 置き場: `src/` を走査しない統合テストに置く（`api_surface` の承認済み一覧を広げない）。
 
 #![allow(deprecated)]
 
