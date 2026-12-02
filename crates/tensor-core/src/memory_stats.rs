@@ -1,56 +1,29 @@
-//! アロケータ計測フック（TASK-14.1a・#174）。
+//! アロケータ計測フック。
 //!
-//! REQ-14（`docs/spec/04-requirements.md`）は、v1 で Rust 側の内部計測手段が
-//! なく外部計測（`nvidia-smi`）に頼らざるを得なかった教訓から、プロセス内の
-//! 確保済みバイト数のピーク値を返す内部計測 API を CPU/CUDA/Metal で**同一
-//! シグネチャ**（バックエンド共通）で提供することを求める。本モジュールは
-//! その共通シグネチャ（[`MemoryStats`]）と、3 バックエンド共通で使う計測実装
-//! （[`AllocationTracker`]・[`TrackedAllocation`]）を提供する。
+//! REQ-14（`docs/spec/04-requirements.md`）は、プロセス内の確保済みバイト数のピーク値を返す内部計測 API を
+//! CPU/CUDA/Metal で**同一シグネチャ**で提供することを求める。本モジュールは共通シグネチャ（[`MemoryStats`]）と、
+//! 3 バックエンド共通の計測実装（[`AllocationTracker`]・[`TrackedAllocation`]）を提供する。
+//! `buffer::MemoryOps` の必須メソッドにすると各実装を壊しかねないため、独立したトレイトにしている
+//! （`device.rs`・`buffer.rs` と同じ依存逆転構成: trait は `tensor-core`、実装は各バックエンド）。
 //!
-//! # イシュー分担
+//! # 計測対象の粒度
 //!
-//! - #174（TASK-14.1a）: 本モジュールの新設 ＋ `backend-cpu`
-//!   （`CpuMemory`）への組み込み。受け入れ条件は「CPU バックエンドで
-//!   ピーク値が取得できる」
-//! - 本イシュー（#175・TASK-14.1b）: CUDA/Metal のメモリ確保経路
-//!   （`backend-cuda::CudaMemory`／`backend-metal::MetalMemory`）への同
-//!   フック組み込み（同一シグネチャ維持）。組み込み完了済み
-//!   （`CudaMemory`／`MetalMemory` はいずれも [`MemoryStats`] を実装する）
-//! - #176（TASK-14.1c）: 既知確保パターンの期待値一致テストの本格整備
+//! 計測するのは `MemoryOps`（`alloc_zeroed`／`upload`）経由のデバイスバッファ確保のみ。`BackendOps` 演算内部が
+//! 一時的に確保する `Vec<f32>`（例: `backend-cpu::ops::CpuBackendOps::gemm` の出力バッファ）は対象外
+//! （`.claude/rules/out-of-scope-tracking.md`）。
 //!
-//! `buffer::MemoryOps` に必須メソッドとして追加すると `CudaMemory`／
-//! `MetalMemory` 実装（#175 完了前は未実装だった）を壊しかねないため、
-//! `MemoryOps` とは独立したトレイトとして新設した（`device.rs`・`buffer.rs`
-//! と同じ依存逆転構成: trait 定義は `tensor-core`、実装は各バックエンド）。
+//! # トラッカーの共有範囲
 //!
-//! # 計測対象の粒度（スコープ外の申し送り）
-//!
-//! 本フックが計測するのは `MemoryOps`（`alloc_zeroed`／`upload`）経由の
-//! デバイスバッファ確保のみである。`BackendOps` 演算内部が一時的に確保する
-//! `Vec<f32>`（例: `backend-cpu::ops::CpuBackendOps::gemm` の出力バッファ）は
-//! 対象外とする。計測要否は TASK-14.2（GEMM 4096³ 係数上限の実測）で判断し、
-//! 必要であれば別イシューで追跡する（`.claude/rules/out-of-scope-tracking.md`）。
-//!
-//! # トラッカーの共有範囲（プロセスグローバルにしない理由）
-//!
-//! [`AllocationTracker`] は `Arc` で `CpuMemory`／`CudaMemory`／
-//! `MetalMemory`（いずれも #175 完了済み）インスタンス間に共有させる設計とし、
-//! `static` グローバルにはしない。理由は 2 点:
-//! (a) 並列実行される単体テスト間で計数が混線しフレーキーテストの原因になる
-//!     （REQ-4 の偽陽性防止方針と整合）
-//! (b) グローバル可変状態を避ける安全側判断
-//!
-//! spec が言う「プロセス内のピーク値」は、計測対象プロセスがバックエンド
-//! 入口（`CpuMemory` 等）を単一インスタンスで共有する運用（TASK-14.2 の
-//! ベンチハーネスがこの形を取る想定）で満たせる。
+//! [`AllocationTracker`] は `Arc` で `CpuMemory`／`CudaMemory`／`MetalMemory` インスタンス間に共有させ、
+//! `static` グローバルにはしない。並列実行される単体テスト間で計数が混線してフレーキーになるのと、
+//! グローバル可変状態を避けるため。「プロセス内のピーク値」は、バックエンド入口を単一インスタンスで共有する運用で満たせる。
 
 use std::sync::{Arc, Mutex};
 
 /// バックエンド共通のアロケータ計測 API（PyTorch の `memory_allocated`／
 /// `max_memory_allocated`／`reset_peak_memory_stats` 相当）。
 ///
-/// CPU/CUDA/Metal で同一シグネチャを実装させることが TASK-14.1 の受け入れ
-/// 基準そのものである。object-safe に設計している（`buffer::MemoryOps`・
+/// CPU/CUDA/Metal で同一シグネチャを実装する。object-safe（`buffer::MemoryOps`・
 /// `device::DeviceProvider` と同じく `&dyn MemoryStats` として扱える）。
 pub trait MemoryStats {
     /// 現在の確保済みバイト数（この瞬間に生存しているアロケーションの合計）。
@@ -68,63 +41,26 @@ pub trait MemoryStats {
     fn reset_peak(&self);
 }
 
-/// [`MemoryStats`] を実装するバックエンド入口型（`CpuMemory` 等）が内部に
-/// 保持する計測本体。`current`／`peak` を単一の [`Mutex`] の下に同居させ、
-/// 確保・解放・リセットのすべての操作をそのロックで直列化する。
-/// [`TrackedAllocation`] 経由で `current`・`peak` が更新される。
+/// [`MemoryStats`] を実装するバックエンド入口型（`CpuMemory` 等）が内部に保持する計測本体。
+/// [`TrackedAllocation`] 経由で `current`／`peak` が更新される。
 ///
-/// # 同期方式（Mutex 一本化。PR #359 codex-review 指摘 P1 の修正）
+/// # 同期方式（Mutex 一本化）
 ///
-/// 旧実装は `current`／`peak` をそれぞれ独立の `AtomicU64` として持ち、
-/// `reset_peak()` は `peak.fetch_update` の CAS ループで `current` を
-/// 都度再読込する方式だった。しかしこれは TOCTOU を解消できていなかった:
-/// CAS は「`peak` の**値**が読み取り時から変化していないか」しか検査
-/// できないため、並行する `on_alloc()`（`fetch_max`）が `peak` を
-/// **同じ値へ**更新した場合（新たな確保後の `current` がちょうど既存の
-/// `peak` と同値になるケース。例: `peak == 200` の状態で `current` が
-/// 100 → 200 に増えて `fetch_max(200)` が実行される場合）、`peak` 自体の
-/// ビット列は変化しないため reset 側の CAS は「変化なし」と誤認して成功
-/// し、その確保より前に読んだ古い `current`（例: 100）で `peak` を
-/// 100 に引き下げてしまう。結果、確保が生存中にもかかわらず
-/// `peak_allocated_bytes() < allocated_bytes()` という契約違反が生じうる
-/// （並行確保の値がたまたま既存ピークと一致する場合に限り顕在化するため
-/// 単体テストでの再現率が低く、コードレビューで検出された）。
+/// `current`・`peak` を 1 つの [`Mutex`] の背後に置き、確保（`current` 加算 → `peak` 更新）・
+/// 解放（`current` 減算）・リセット（`peak = current`）をロック下の単一の原子操作にする。
+/// 独立した `AtomicU64` と CAS では、並行する確保が `peak` を同じ値へ更新した場合に reset 側が変化を
+/// 検出できず、古い `current` で `peak` を引き下げて `peak < current` の契約違反が生じうる。
+/// ホットパス（演算カーネル内部）ではなく統計フック用途のため、`Mutex` のオーバーヘッドは許容する
+/// （モジュールコメント「計測対象の粒度」参照）。
 ///
-/// `current`・`peak` を 1 つの `Mutex` の背後に置き、確保
-/// （`current` 加算 → `peak` 更新の比較）・解放（`current` 減算）・
-/// リセット（`peak = current`）のいずれも「ロック取得 → 両フィールドを
-/// 一括更新 → 解放」という単一の原子操作として行うことで、値の一致に
-/// 依存する検出漏れを構造的に排除する。本トラッカーはホットパス
-/// （GEMM 等の演算カーネル内部）ではなく統計フックの用途に限られるため
-/// （モジュールコメント「計測対象の粒度」参照）、`Mutex` のオーバーヘッドは
-/// 許容する。
+/// # 内部表現を `u128` にする理由
 ///
-/// # 内部表現を `u128` にする理由（PR #359 codex-review 指摘 P1 の再修正）
-///
-/// 直前の修正（`applied delta` 方式）は `u64::MAX` 飽和後に生じた確保の
-/// 未計上分を「実際に加算できた量」として `TrackedAllocation` に持たせ、
-/// Drop 時に過不足なく減算する設計だった。しかしこれは非対称バグ
-/// （生存中の他アロケーションを消してしまう）は解消した一方、飽和で
-/// **切り捨てられた分自体は二度と計上されない**という別の契約違反を
-/// 残していた。例: `current` が飽和した状態で 1 バイトを確保すると
-/// `applied == 0` として記録され、その後に他の巨大アロケーションが
-/// 解放されて `current` に空きが生じても、この 1 バイトは
-/// `allocated_bytes()` に反映されない（このアロケーションは生存中
-/// なのに数え落とされたまま）。
-///
-/// 実務上あり得る確保バイト数の合計が `u128::MAX`（約 3.4 × 10^38）に
-/// 達することはないため、内部カウンタ（`current`・`peak`）を `u128` で
-/// 保持すれば「飽和で切り捨てる」操作自体が実質的に不要になる。加算・
-/// 減算は常に要求バイト数どおり厳密に行われ、[`TrackedAllocation`] は
-/// 要求量をそのまま保持すればよく（`applied delta` の概念が丸ごと不要
-/// になる）、確保・解放の対称性が構造的に保証される。`u64` への飽和
-/// キャストは [`MemoryStats`] トレイト（PyTorch 互換の `u64` シグネチャ。
-/// モジュールコメント参照）を満たすための**表示境界でのみ**行う
-/// （[`AllocationTracker::allocated_bytes`]／[`AllocationTracker::peak_allocated_bytes`]）。
-/// これにより「内部的には生存し続けているのに二度と計上されない」
-/// 状態が原理的に発生しなくなる: 表示上 `u64::MAX` に飽和していても、
-/// 他の確保が解放されて内部合計が `u64` 範囲に戻れば、次回の読み取りで
-/// 正しい値が復元される。
+/// `u64` で飽和させると、飽和中に確保された分が切り捨てられて二度と計上されず、生存中のアロケーションが
+/// `allocated_bytes()` から数え落とされる。実務上の合計は `u128::MAX` に達しないため、`u128` で保持すれば
+/// 加減算は常に要求どおり厳密で、確保・解放の対称性が構造的に保証される。`u64` への飽和キャストは
+/// [`MemoryStats`]（PyTorch 互換の `u64` シグネチャ）を満たす**表示境界でのみ**行うため
+/// （[`AllocationTracker::allocated_bytes`]／[`AllocationTracker::peak_allocated_bytes`]）、
+/// 表示が飽和していても内部合計が `u64` 範囲に戻れば次回の読み取りで正しい値が復元される。
 #[derive(Debug, Default, Clone, Copy)]
 struct MemoryCounters {
     current: u128,
@@ -154,15 +90,9 @@ impl AllocationTracker {
     }
 
     /// `bytes` 分の確保を内部の `u128` カウンタへ厳密に計上する。
-    /// [`TrackedAllocation::new`] からのみ呼ばれる（減算経路〈`on_free`〉
-    /// との対称性を `TrackedAllocation` の RAII に閉じ込めるため、本
-    /// メソッド自体は non-pub のまま維持する）。
-    ///
-    /// 内部カウンタを `u128` にしたことで（[`MemoryCounters`] の doc
-    /// コメント「内部表現を `u128` にする理由」参照）、`bytes` は常に
-    /// 過不足なく `current` へ反映される。「実際に加算できた量」を別途
-    /// 計算して返す必要がなくなったため、旧 `applied delta` 方式（PR #359
-    /// codex-review 指摘 P1 の初回修正）は本修正で不要になった。
+    /// [`TrackedAllocation::new`] からのみ呼ばれる（減算経路 `on_free` との対称性を
+    /// `TrackedAllocation` の RAII に閉じ込めるため non-pub）。
+    /// `u128` で保持するため（[`MemoryCounters`] の doc 参照）、`bytes` は常に過不足なく `current` へ反映される。
     fn on_alloc(&self, bytes: u64) {
         let mut counters = self.lock();
         // `u128` への加算は現実的な確保量の合計では枯渇しないが、
@@ -174,14 +104,10 @@ impl AllocationTracker {
         }
     }
 
-    /// `bytes` 分（[`TrackedAllocation`] が構築時に確保計上したのと同じ
-    /// 要求量）の解放を計上する。[`TrackedAllocation::drop`] からのみ
-    /// 呼ばれる（公開 API にはしない）。内部カウンタが `u128` で厳密な
-    /// ため、`on_alloc`/`on_free` は常に対称であり、飽和時の過剰減算
-    /// （PR #359 codex-review 指摘 P1 の初回修正対象だった非対称バグ）は
-    /// 構造的に発生しない。`saturating_sub` は万一の呼び出し順序不整合に
-    /// 備えた保険（本番経路で panic しない方針）であり、正常経路では
-    /// 減算過多は起きない想定。
+    /// `bytes` 分（[`TrackedAllocation`] が構築時に計上したのと同じ要求量）の解放を計上する。
+    /// [`TrackedAllocation::drop`] からのみ呼ばれる（公開 API にはしない）。内部カウンタが `u128` で厳密なため
+    /// `on_alloc`/`on_free` は常に対称で、過剰減算は構造的に発生しない。`saturating_sub` は
+    /// 呼び出し順序の不整合に備えた保険（本番経路で panic しない方針）。
     fn on_free(&self, bytes: u64) {
         let mut counters = self.lock();
         counters.current = counters.current.saturating_sub(u128::from(bytes));
@@ -377,28 +303,11 @@ mod tests {
         assert!(tracker.peak_allocated_bytes() >= 8);
     }
 
-    /// PR #359 codex-review 指摘 P1 の再発防止テスト。`current`／`peak` を
-    /// 独立の `AtomicU64` として持ち `reset_peak()` を `peak.fetch_update`
-    /// の CAS ループで実装していた旧実装では、並行する `on_alloc()`
-    /// （`fetch_max`）が `peak` を**既存の値と同じ値へ**更新するケース
-    /// （新たな確保後の `current` がちょうど既存の `peak` と一致する場合）
-    /// で CAS が「変化なし」と誤認して成功し、reset 側が読んだ古い
-    /// `current` で `peak` を引き下げてしまう TOCTOU が存在した
-    /// （`AllocationTracker` の doc コメント「同期方式」参照）。値の一致に
-    /// 依存する再現条件のため単体テストでは検出困難だったが、Mutex 一本化
-    /// により構造的に解消済みである。スレッド A が確保を繰り返し生存させ
-    /// 続け、スレッド B が並行して `reset_peak()` を連打し、全スレッド
-    /// join 後（並行中の確保がすべて確定した時点）に `peak >= current` を
-    /// 検査することで、退行がないことを確認する。
-    ///
-    /// PR #359 Bugbot 指摘（Low）の修正: 旧実装は alloc スレッド側で各
-    /// `TrackedAllocation` を確保直後に `drop` していたため、join 後の
-    /// `current` はベースライン（1 バイト）のみに縮退し、`peak >= current`
-    /// が競合の有無によらず自明に成立してしまい、並行ピークの取りこぼしを
-    /// 実質検証できていなかった。ここでは各確保を `Vec` に集めて join まで
-    /// 生存させ、`current` が確保スレッドの活動を反映した非自明な値になる
-    /// ようにすることで、`reset_peak()` 実行中の実確保状態に対して
-    /// アサーションが意味を持つようにする。
+    /// `reset_peak()` が並行する確保を取りこぼさないことのテスト（`AllocationTracker` の doc「同期方式」参照）。
+    /// スレッド A が確保を繰り返し生存させ続け、スレッド B が `reset_peak()` を連打し、
+    /// 全スレッド join 後に `peak >= current` を検査する。各確保は join まで生存させ、
+    /// `current` が確保スレッドの活動を反映した非自明な値になるようにする
+    /// （即 drop すると `peak >= current` が競合の有無によらず自明に成立してしまう）。
     #[test]
     fn reset_peak_does_not_lose_concurrent_allocations() {
         let tracker = Arc::new(AllocationTracker::new());
@@ -409,9 +318,8 @@ mod tests {
         let alloc_thread = {
             let tracker = Arc::clone(&tracker);
             thread::spawn(move || {
-                // join まで生存させる: 即 drop すると current が
-                // ベースラインのみに縮退し reset_peak との競合を
-                // 検証できなくなる（PR #359 Bugbot 指摘）。
+                // join まで生存させる: 即 drop すると current がベースラインのみに縮退し、
+                // reset_peak との競合を検証できなくなる。
                 let mut guards = Vec::with_capacity(2000);
                 for _ in 0..2000 {
                     guards.push(TrackedAllocation::new(Arc::clone(&tracker), 64));
@@ -455,23 +363,10 @@ mod tests {
         drop(baseline);
     }
 
-    /// PR #359 codex-review 指摘 P1（3 回目）の再発防止テスト。直前の
-    /// 修正（`applied delta` 方式）は Drop 時の非対称な過剰減算は解消した
-    /// ものの、`u64::MAX` 飽和中に確保されたアロケーション（`applied == 0`
-    /// として記録される）が、その後に他の確保が解放されて `current` へ
-    /// 空きが生じても**永久に計上されない**という契約違反を残していた
-    /// （`MemoryCounters` の doc コメント「内部表現を `u128` にする理由」
-    /// 参照）。`allocated_bytes()` の契約は「この瞬間に生存している
-    /// アロケーションの合計」であり、`guard`（1 バイト）は `huge` を
-    /// drop した後も生存し続けているため、`base`（500）+ `guard`（1）=
-    /// 501 が返るべきである。
-    ///
-    /// 旧実装（`applied delta` 方式）では `guard` の `applied` が飽和時に
-    /// 0 として記録されるため、`huge` drop 後も `current == 500` のまま
-    /// （`guard` の 1 バイトが数え落とされたまま）となり、本テストの
-    /// `501` アサーションに失敗する。内部カウンタを `u128` にした本修正
-    /// では `guard` の 1 バイトも厳密に計上され続けるため、表示上の飽和が
-    /// 解けた時点で正しく `501` が復元される。
+    /// `u64::MAX` 飽和中に確保されたアロケーションが、他の確保の解放で `current` に空きができた後も
+    /// 計上され続けることのテスト（`MemoryCounters` の doc「内部表現を `u128` にする理由」参照）。
+    /// `allocated_bytes()` は生存中アロケーションの合計を返す契約で、`guard`（1 バイト）は `huge` を
+    /// drop した後も生存するため、`base`（500）+ `guard`（1）= 501 が返るべきである。
     #[test]
     fn saturated_allocation_is_recounted_once_headroom_reopens() {
         let tracker = Arc::new(AllocationTracker::new());

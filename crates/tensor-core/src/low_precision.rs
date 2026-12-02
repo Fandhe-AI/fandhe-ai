@@ -1,72 +1,29 @@
-//! 低精度 Linear forward（`half::f16`／`half::bf16`。イシュー #1960・親
-//! #1626／#1648）。
+//! 低精度 Linear forward（`half::f16`／`half::bf16`）。
 //!
-//! `crate::typed_ops::TypedOps<T>`（capability accessor
-//! `BackendOps::typed_ops_f16`／`typed_ops_bf16`。イシュー #1687）は
-//! `gemm`／`add`／`relu` 等の低レベル演算のみを提供し、`autodiff` から
-//! 直接利用する箇所はこれまで存在しなかった（`docs/backend-dtype-
-//! dispatch-design.md` §8「`Var`／`Tape` の dtype 一般化はスコープ外」）。
-//! 本モジュールは `fandhe_ai_autodiff::nn::linear` から呼ばれる 1 本の
-//! 関数（[`linear_forward_low_precision`]）として、Linear 層限定の
-//! **opt-in** 低精度 forward（f32 master weight・f32 backward・forward
-//! のみ低精度）を提供する。`Var`／`Tape` 自体の dtype は f32 のまま
-//! 不変（`autodiff` 側は forward 値を f32 昇格済みで `Tensor<f32>`
-//! として受け取り、通常の `Op::LinearAct`〈`compute_dtype` フィールド〉
-//! ノードへそのまま記録する）。
+//! `fandhe_ai_autodiff::nn::linear` から呼ばれる [`linear_forward_low_precision`] として、Linear 層限定の
+//! **opt-in** 低精度 forward（f32 master weight・f32 backward・forward のみ低精度）を提供する。
+//! `Var`／`Tape` の dtype は f32 のまま不変で、`autodiff` 側は forward 値を f32 昇格済みで受け取る
+//! （設計: `docs/autodiff-low-precision-linear-design.md`）。
 //!
 //! # 数値方式
 //!
-//! `input`／`weight`／`bias`（いずれも f32）を要素ごとに低精度へ降格
-//! （`half::f16::from_f32`／`half::bf16::from_f32`。IEEE 754 最近接偶数
-//! 丸め）し、`TypedOps<T>::gemm` → （`bias` があれば）`TypedOps<T>::add`
-//! （NumPy 互換 broadcast。3 バックエンドとも f32 版と同一規則）→
-//! （`Activation::Relu` なら）`TypedOps<T>::relu` の順に低精度カーネルへ
-//! 委譲し、結果を 1 回だけ f32 へ昇格して返す。低精度の表現範囲を
-//! 超える中間値は ±inf／非正規化数へ丸められる（IEEE 754 挙動をそのまま
-//! 伝播させる。`crates/backend-cpu/src/typed_f16.rs` と同じ契約）。
+//! `input`／`weight`／`bias`（f32）を要素ごとに低精度へ降格（IEEE 754 最近接偶数丸め）し、
+//! `TypedOps<T>::gemm` → （`bias` があれば）`add` → （`Activation::Relu` なら）`relu` の順に委譲して、
+//! 結果を 1 回だけ f32 へ昇格する。表現範囲を超える中間値は IEEE 754 挙動のまま ±inf／非正規化数へ丸められる。
 //!
 //! # fail-closed 方針
 //!
-//! - `BackendOps::typed_ops_f16`／`typed_ops_bf16` が `None`（低精度
-//!   カーネル未実装のバックエンド）の場合は f32 へ静かにフォール
-//!   バックせず [`BackendError::Unsupported`] を返す（opt-in が精度に
-//!   ついて嘘をつかないため。`.claude/rules/security.md` A04）
-//! - `dtype` が `ScalarDType::F16`／`Bf16` 以外、`act` が
-//!   `Activation::None`／`Relu` 以外（[`crate::backend_ops::Activation`]
-//!   は `#[non_exhaustive]`）は [`BackendError::InvalidArgument`] で
-//!   拒否する
+//! - `BackendOps::typed_ops_f16`／`typed_ops_bf16` が `None` なら f32 へ静かにフォールバックせず
+//!   [`BackendError::Unsupported`] を返す（opt-in が精度について嘘をつかないため。`.claude/rules/security.md` A04）。
+//! - `dtype` が `F16`／`Bf16` 以外、`act` が `None`／`Relu` 以外（[`crate::backend_ops::Activation`] は
+//!   `#[non_exhaustive]`）は [`BackendError::InvalidArgument`] で拒否する。
 //!
-//! # スコープ外
+//! # 横展開
 //!
-//! `Var`／`Tape` の dtype 一般化・backward の低精度化・`DeviceParamStore`
-//! 常駐経路・facade 公開面の拡張は対象外（`docs/
-//! autodiff-low-precision-linear-design.md` 参照）。
-//!
-//! # Conv2d・MatMul（attention）への拡張（イシュー #2071）
-//!
-//! [`matmul_low_precision`]・[`conv2d_forward_low_precision`] は上記
-//! Linear 限定の方式を横展開したもの。数値方式・fail-closed 方針は
-//! Linear 版と同一（低精度へ丸め → `TypedOps<T>` の演算 → f32 へ 1 回
-//! 昇格。accessor 不在は `Unsupported`、対応外 dtype は
-//! `InvalidArgument`）。`matmul_low_precision` はバッチ行列積
-//! （`crate::ops_shape::batched_matmul_plan` で正規化。rank 2 は
-//! `TypedOps::gemm` へ直接委譲・rank≥3 は per-batch ループで合成する
-//! 点も `tensor-core::backend_ops::default_gemm_batched` と同型）。
-//! `conv2d_forward_low_precision` は im2col 済みの `col`
-//! （算術を伴わない bit 完全一致コピーのため f32 のまま呼び出し元
-//! 〈`fandhe_ai_autodiff::var::Var::conv2d_low_precision`〉が計算する）
-//! を受け取り、GEMM＋bias 加算のみを低精度化する。
-//!
-//! # elementwise 5 演算への拡張（イシュー #2628）
-//!
-//! [`add_low_precision`]・[`mul_low_precision`]・[`relu_low_precision`]・
-//! [`exp_low_precision`]・[`tanh_low_precision`] は同じ数値方式（低精度へ
-//! 丸め → `TypedOps<T>` の演算 → f32 へ 1 回昇格）を elementwise へ
-//! 横展開したもの（`docs/autodiff-low-precision-op-extension-decision.md`）。
-//! 検査順は「shape（出力要素数・バイト数含む）→ dtype → accessor →
-//! 降格 → `TypedOps<T>` → 戻り shape 検証 → 昇格」。**ホスト計算や f32 への
-//! フォールバックは持たない**（accessor 不在は `Unsupported`。低精度を
-//! 指定したのに f32 で計算される無言の精度後退を避ける）。
+//! [`matmul_low_precision`]・[`conv2d_forward_low_precision`]（im2col 済みの `col` を受け取り GEMM＋bias 加算のみ低精度化）と
+//! elementwise 5 演算（[`add_low_precision`]・[`mul_low_precision`]・[`relu_low_precision`]・[`exp_low_precision`]・
+//! [`tanh_low_precision`]。`docs/autodiff-low-precision-op-extension-decision.md`）は同じ数値方式・fail-closed 方針を共有する。
+//! 検査順は shape → dtype → accessor → 降格 → `TypedOps<T>` → 戻り shape 検証 → 昇格。ホスト計算や f32 へのフォールバックは持たない。
 
 use half::{bf16, f16};
 
@@ -156,7 +113,7 @@ fn linear_forward_typed<T: LowPrecisionScalar>(
     bias: Option<&Tensor<f32>>,
     act: Activation,
 ) -> Result<Tensor<f32>, BackendError> {
-    // 融合未対応の種別は GEMM より前に拒否する（イシュー #4371。恒等扱いへ落とさない）。
+    // 融合未対応の種別は GEMM より前に拒否する（恒等扱いへ落とさない）。
     if !matches!(act, Activation::None | Activation::Relu) {
         return Err(BackendError::Unsupported(format!(
             "linear_forward_low_precision: unsupported activation {act:?}"
@@ -187,7 +144,7 @@ fn linear_forward_typed<T: LowPrecisionScalar>(
     upcast::<T>(&y)
 }
 
-/// Linear 層限定の opt-in 低精度 forward（イシュー #1960）。
+/// Linear 層限定の opt-in 低精度 forward。
 ///
 /// `input`／`weight`／`bias`（すべて f32 のホスト常駐テンソル）を
 /// `dtype`（[`ScalarDType::F16`]／[`ScalarDType::Bf16`] のみ）で
@@ -212,16 +169,11 @@ pub fn linear_forward_low_precision(
     let out_shape =
         gemm_out_shape(input.shape(), weight.shape()).map_err(BackendError::ShapeMismatch)?;
     if let Some(b) = bias {
-        // `broadcast_shape` の成功のみでは bias が `out_shape` を
-        // 「拡張」する場合（例: out_shape `[1,1]`・bias `[2,1]`）を
-        // 誤って受理してしまう。`fandhe_ai_autodiff::grad::vjp` の
-        // `Op::LinearAct` 分岐は forward の実際の出力 shape（`add` が
-        // bias 方向へ拡張していればそちら）を `matmul_vjp` へそのまま
-        // 渡すため、`weight` との縮約次元が食い違い K 不一致で失敗する。
-        // 呼び出し元（`autodiff::var.rs::linear_act_low_precision`）も
-        // 同型の検査を行うが、本関数は `tensor-core` の公開 API として
-        // 直接呼ばれうるため独立に検査する（判定迂回経路を作らない。
-        // `.claude/rules/security.md` A08。codex-review 指摘・PR #2000）。
+        // `broadcast_shape` の成功のみでは、bias が `out_shape` を「拡張」する場合（out_shape `[1,1]`・
+        // bias `[2,1]`）を誤って受理する。VJP は拡張後の shape を使うため `weight` との縮約次元が食い違う。
+        // 呼び出し元（`autodiff::var.rs::linear_act_low_precision`）も同型の検査を行うが、
+        // 本関数は公開 API として直接呼ばれうるため独立に検査する（判定迂回経路を作らない。
+        // `.claude/rules/security.md` A08）。
         let broadcast_result =
             broadcast_shape(&out_shape, b.shape()).map_err(BackendError::ShapeMismatch)?;
         if broadcast_result != out_shape {
@@ -379,7 +331,7 @@ fn matmul_typed<T: LowPrecisionScalar>(
     Tensor::new(out_data, &plan.out_shape()).map_err(BackendError::ShapeMismatch)
 }
 
-/// バッチ行列積の opt-in 低精度 forward（イシュー #2071）。
+/// バッチ行列積の opt-in 低精度 forward。
 ///
 /// `lhs`／`rhs`（f32 のホスト常駐テンソル。rank≥2・NumPy 互換バッチ
 /// broadcast）を `dtype`（[`ScalarDType::F16`]／[`ScalarDType::Bf16`]
@@ -429,27 +381,20 @@ pub fn matmul_low_precision(
     }
 }
 
-/// Conv2d の opt-in 低精度 forward（イシュー #2071）。
+/// Conv2d の opt-in 低精度 forward。
 ///
-/// `col`（im2col 済み。`[N, G, K_g, P]`。呼び出し元
-/// 〈`fandhe_ai_autodiff::var::Var::conv2d_low_precision`〉が f32 の
-/// まま im2col を計算する——算術を伴わない bit 完全一致コピーのため
-/// 低精度化の対象外）・`weight`（`[Cout, Cin_g, kH, kW]`）・`bias`
-/// （`Some` なら `[Cout]`）を `dtype` で指定した低精度へ丸めて
-/// バッチ GEMM（`matmul_typed`）＋（`bias` があれば）`TypedOps::add`
-/// を計算し、`out_shape` へ reshape してから f32 へ 1 回昇格して返す。
-/// `fandhe_ai_autodiff::var::Var::conv2d_low_precision` の唯一の
-/// 呼び出し元。
+/// `col`（im2col 済み `[N, G, K_g, P]`。算術を伴わないコピーのため呼び出し元の
+/// `fandhe_ai_autodiff::var::Var::conv2d_low_precision` が f32 のまま計算する）・
+/// `weight`（`[Cout, Cin_g, kH, kW]`）・`bias`（`Some` なら `[Cout]`）を `dtype` へ丸めて
+/// バッチ GEMM（`matmul_typed`）＋（`bias` があれば）`TypedOps::add` を計算し、
+/// `out_shape` へ reshape してから f32 へ 1 回昇格して返す。
 ///
 /// # 検査順序
 ///
-/// ①`col`／`weight` の rank・`groups`（`col.shape()[1]`）・
-/// `Cout % groups`・`K_g` 一致・`out_shape` の要素数一致・`bias`
-/// `[Cout]` 一致（いずれも accessor 取得より先）→ ②accessor 取得
-/// （`None` は [`BackendError::Unsupported`]）→ ③降格 → ④
-/// `matmul_typed`（`[N, G, Cout_g, P]`）→ ⑤`out_shape` へ reshape →
-/// ⑥bias 加算（`TypedOps::add`。結果 shape が `out_shape` と一致する
-/// ことを検証）→ ⑦昇格。
+/// ①rank・`groups`・`Cout % groups`・`K_g`・`out_shape` の要素数・`bias` の `[Cout]` 一致
+/// （いずれも accessor 取得より先）→ ②accessor 取得（`None` は [`BackendError::Unsupported`]）→
+/// ③降格 → ④`matmul_typed` → ⑤`out_shape` へ reshape → ⑥bias 加算（結果 shape が `out_shape` と
+/// 一致することを検証）→ ⑦昇格。
 #[allow(clippy::too_many_arguments)] // linear_forward_low_precision と同じ理由（im2col 済み col・weight・bias・out_shape をすべて明示する必要がある）。
 pub fn conv2d_forward_low_precision(
     ops: &dyn BackendOps,
@@ -593,7 +538,7 @@ fn conv2d_forward_typed<T: LowPrecisionScalar>(
     upcast::<T>(&out_t)
 }
 
-// --- elementwise 5 演算（Add／Mul／Relu／Exp／Tanh。イシュー #2628） ---
+// --- elementwise 5 演算（Add／Mul／Relu／Exp／Tanh） ---
 
 /// `TypedOps<T>` の二項演算（`add`／`mul`）を指す関数ポインタ型。
 type BinaryTypedFn<T> =
@@ -725,7 +670,7 @@ fn unary_dispatch(
     }
 }
 
-/// elementwise 加算の opt-in 低精度 forward（イシュー #2628）。
+/// elementwise 加算の opt-in 低精度 forward。
 ///
 /// 入力（f32）を `dtype`（F16／Bf16 のみ）へ降格し `TypedOps<T>::add`
 /// （NumPy 互換 broadcast）を計算して f32 へ 1 回昇格する。
@@ -746,8 +691,7 @@ pub fn add_low_precision(
     binary_dispatch(&spec, ops, dtype, lhs, rhs)
 }
 
-/// elementwise 乗算の opt-in 低精度 forward（[`add_low_precision`] と同契約。
-/// イシュー #2628）。
+/// elementwise 乗算の opt-in 低精度 forward（[`add_low_precision`] と同契約）。
 pub fn mul_low_precision(
     ops: &dyn BackendOps,
     dtype: ScalarDType,
@@ -762,8 +706,7 @@ pub fn mul_low_precision(
     binary_dispatch(&spec, ops, dtype, lhs, rhs)
 }
 
-/// ReLU の opt-in 低精度 forward（[`add_low_precision`] と同契約の単項版。
-/// イシュー #2628）。
+/// ReLU の opt-in 低精度 forward（[`add_low_precision`] と同契約の単項版）。
 pub fn relu_low_precision(
     ops: &dyn BackendOps,
     dtype: ScalarDType,
@@ -778,7 +721,7 @@ pub fn relu_low_precision(
 }
 
 /// `exp` の opt-in 低精度 forward（[`relu_low_precision`] と同契約。
-/// f16 で表現範囲を超える出力は `+inf` へ丸められる。イシュー #2628）。
+/// f16 で表現範囲を超える出力は `+inf` へ丸められる）。
 pub fn exp_low_precision(
     ops: &dyn BackendOps,
     dtype: ScalarDType,
@@ -792,8 +735,7 @@ pub fn exp_low_precision(
     unary_dispatch(&spec, ops, dtype, input)
 }
 
-/// `tanh` の opt-in 低精度 forward（[`relu_low_precision`] と同契約。
-/// イシュー #2628）。
+/// `tanh` の opt-in 低精度 forward（[`relu_low_precision`] と同契約）。
 pub fn tanh_low_precision(
     ops: &dyn BackendOps,
     dtype: ScalarDType,
@@ -910,11 +852,9 @@ mod tests {
         assert!(matches!(err, BackendError::ShapeMismatch(_)));
     }
 
-    /// codex-review 指摘（PR #2000）の回帰テスト: `bias` が `out_shape`
-    /// を「拡張」するブロードキャスト（out_shape `[1,1]`・bias `[2,1]`。
-    /// NumPy 互換規則では両立するが結果 shape は `[2,1]` へ拡張される）
-    /// は、`typed_ops_f16()` を呼ぶ前に fail-closed で拒否される
-    /// （accessor が `None` の `NoTypedOpsBackend` でも到達できることで
+    /// `bias` が `out_shape` を「拡張」するブロードキャスト（out_shape `[1,1]`・bias `[2,1]`）は、
+    /// `typed_ops_f16()` を呼ぶ前に fail-closed で拒否される（accessor が `None` の
+    /// `NoTypedOpsBackend` でも拒否に到達することで、shape 検査段階で完結することを確認する）。
     /// 拒否が shape 検査段階で完結することを確認する）。
     #[test]
     fn expanding_bias_broadcast_is_rejected_before_accessor_lookup() {
@@ -934,7 +874,7 @@ mod tests {
         assert!(matches!(err, BackendError::ShapeMismatch(_)));
     }
 
-    // --- matmul_low_precision（イシュー #2071） ---
+    // --- matmul_low_precision ---
 
     #[test]
     fn matmul_low_precision_f16_accessor_none_returns_unsupported() {
@@ -964,7 +904,7 @@ mod tests {
         assert!(matches!(err, BackendError::ShapeMismatch(_)));
     }
 
-    // --- conv2d_forward_low_precision（イシュー #2071） ---
+    // --- conv2d_forward_low_precision ---
 
     #[test]
     fn conv2d_low_precision_accessor_none_returns_unsupported() {
@@ -1055,7 +995,7 @@ mod tests {
         assert!(matches!(err, BackendError::InvalidArgument(_)));
     }
 
-    // --- elementwise 5 演算（イシュー #2628） ---
+    // --- elementwise 5 演算 ---
 
     #[test]
     fn elementwise_low_precision_accessor_none_returns_unsupported() {

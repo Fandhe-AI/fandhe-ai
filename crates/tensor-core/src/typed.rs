@@ -1,47 +1,22 @@
-//! 固定次元 API（TASK-10.1b・#99）。
+//! 固定次元 API。
 //!
-//! `tensor-core` 基盤層の `Tensor<T>` は rank・shape を実行時値として
-//! 保持し、コンパイル時には検査しない（PoC-v2-1 の確定事項・
-//! `docs/public-api-design.md` §2.5「REQ-10 との関係」）。safetensors/ONNX
-//! からロードする重みの shape は実行時にしか決まらないため、この設計は
-//! 変更しない。本モジュールはその**上に積む後続レイヤー**として、
-//! アーキテクチャ上コンパイル時に shape が固定される層（全結合層の
-//! 重み・bias 等）に限定して const generics による型レベル shape 検証を
-//! 提供する（spec 根拠: `docs/spec/04-requirements.md` REQ-10・
-//! `docs/spec/05-tasks.md` TASK-10.1）。
+//! 基盤層の `Tensor<T>` は rank・shape を実行時値として持つ（`docs/public-api-design.md` §2.5）。
+//! safetensors/ONNX から読む重みの shape は実行時にしか決まらないため、この設計は変えない。
+//! 本モジュールはその上に積む後続レイヤーで、コンパイル時に shape が固定される層（全結合層の重み・bias 等）に
+//! 限って const generics による型レベル shape 検証を提供する（`docs/spec/04-requirements.md` REQ-10）。
 //!
-//! # 設計方針・適用境界
+//! # 適用境界
 //!
-//! v1 PoC-7（`docs/spec/03-poc/poc-7-type-safety/README.md`、基盤非依存の
-//! 教訓として v2 に引き継ぐ）の実測に基づき、以下の境界を採用する:
-//!
-//! - **バッチ次元は型に載せない**: 可変バッチ推論と衝突するため、
-//!   [`BatchedFeatures`] の第 1 軸（batch）は常に実行時次元のままとする
-//!   （REQ-10 受け入れ基準・PoC-7 教訓）。
-//! - **`generic_const_exprs` は使用しない**: nightly 限定機能のため
-//!   stable Rust のみで構成する。`cat`（連結軸）等の算術 shape 検証は
-//!   本モジュールの対象外。
-//! - **デバイスタグの型パラメータ化は実装しない**: REQ-10 が「概念実証
-//!   止まり」と明記しており、本イシュー（TASK-10.1b）では扱わない。
-//!
-//! # イシュー分割
-//!
-//! TASK-10.1 は 3 分割されている: #98（TASK-10.1a 型設計の文書化。着手時点
-//! で未マージのため本モジュールは計画のフォールバック設計で実装した）→
-//! 本モジュール（#99・TASK-10.1b 固定次元 API の実装）→ #100（TASK-10.1c
-//! テスト整備。trybuild 等の手法検討を含む）。#98 が後日マージされた場合は
-//! 本モジュールとの命名・型構成の整合を別途確認する必要がある
-//! （out-of-scope。PR 本文に記録）。
+//! - バッチ次元は型に載せない: 可変バッチ推論と衝突するため、[`BatchedFeatures`] の第 1 軸は常に実行時次元。
+//! - `generic_const_exprs` は使わない（nightly 限定）。`cat` の連結軸等の算術 shape 検証は対象外。
+//! - デバイスタグの型パラメータ化は実装しない（REQ-10 が概念実証止まりと明記）。
 //!
 //! # fail-closed な境界コンストラクタ
 //!
-//! [`FixedVec::from_tensor`]・[`FixedMat::from_tensor`]・
-//! [`BatchedFeatures::from_tensor`] はいずれも実行時 shape/rank を
-//! const パラメータと突合してから受け入れ、不一致は既存の
-//! [`ShapeError::RankMismatch`]/[`ShapeError::ShapeMismatch`] で拒否する
-//! （`.claude/rules/security.md` A03: 外部入力検証を先に行う fail-closed
-//! 方針。safetensors/ONNX ロード経路が固定次元層へ重みを渡す際の検証
-//! 境界になる）。unchecked に構築する経路は設けない。
+//! [`FixedVec::from_tensor`]・[`FixedMat::from_tensor`]・[`BatchedFeatures::from_tensor`] は実行時の
+//! shape/rank を const パラメータと突合してから受け入れ、不一致は [`ShapeError::RankMismatch`]／
+//! [`ShapeError::ShapeMismatch`] で拒否する（`.claude/rules/security.md` A03。ロード経路の検証境界）。
+//! unchecked に構築する経路は設けない。
 
 use crate::error::ShapeError;
 use crate::tensor::Tensor;
@@ -175,22 +150,12 @@ impl<T: crate::element::Element, const F: usize> BatchedFeatures<T, F> {
         self.inner.shape()[0]
     }
 
-    /// 全結合層相当の型付き行列積: 内側次元 `F`（＝ `self` の特徴次元と
-    /// `w` の入力次元）の一致を型で強制する（v1 PoC-7 の 6 誤りパターン
-    /// 中 6 件検出方式を踏襲）。
+    /// 全結合層相当の型付き行列積: 内側次元 `F`（`self` の特徴次元と `w` の入力次元）の一致を型で強制する。
     ///
-    /// `tensor-core` は計算カーネルを持たない（GEMM は `backend-cpu` 等の
-    /// 実装。`docs/public-api-design.md` §4）ため、実際の計算は
-    /// 呼び出し元が渡す `kernel` クロージャに委譲する「基盤 `Tensor<T>`
-    /// を計算する関数を型付きで包む」ジェネリック合成として提供する。
-    /// `kernel` 実行後の出力 shape も `[batch, OUT]` であることを再検査
-    /// してから型付きに包む（型と実体の乖離を防ぐ二重防御。境界検査を
-    /// 省略しない方針は REQ-8 のカーネル境界検査規約と同趣旨）。
-    /// `BatchedFeatures::from_tensor` は特徴次元（rank・`OUT`）のみを
-    /// 検査し batch 次元は任意長として許容するため、ここでは加えて
-    /// `self.batch_size()` との一致を明示検査する（batch は kernel が
-    /// 変えてはならない次元であり、型パラメータに乗らないぶん実行時
-    /// チェックで境界を張る）。
+    /// `tensor-core` は計算カーネルを持たない（`docs/public-api-design.md` §4）ため、実際の計算は
+    /// 呼び出し元が渡す `kernel` クロージャに委譲し、結果を型付きで包む。
+    /// `kernel` 実行後の出力 shape が `[batch, OUT]` であることと、batch が `self.batch_size()` と
+    /// 一致することを再検査する（batch は型に載らないため実行時検査で境界を張る。型と実体の乖離を防ぐ二重防御）。
     ///
     /// # 正常系
     ///
