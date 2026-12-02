@@ -1,38 +1,22 @@
-//! `interp::run_with_ops` から呼ばれる `BackendOps` 経由の device 実行ヘルパ
-//! （非公開。イシュー #2077・親 #2076「ONNX import モデルの GPU 実行」）。
+//! `interp::run_with_ops` から呼ばれる `BackendOps` 経由の device 実行ヘルパ（非公開）。
 //!
-//! `interp` 側の各 `compute_*` は、`ops: Option<&dyn BackendOps>` が
-//! `Some` かつ対象 op（`MatMul`／`Gemm`／`Add`／`Mul`／`Div`／`Sqrt`／
-//! `Relu`／`Sigmoid`／`Softmax`／`LayerNormalization`）の f32 経路である
-//! 場合に限り本モジュールの `device_*` 関数を呼ぶ。各関数は次の 3 分岐を
-//! 返す:
+//! `ops: Option<&dyn BackendOps>` が `Some` で対象 op の f32 経路のときだけ `device_*` を
+//! 呼ぶ。各関数は次の 3 分岐を返す:
 //!
-//! - `Ok(Some(value))`: device 実行に成功した（呼び出し元はホスト実装を
-//!   スキップしこの値を採用する）
-//! - `Ok(None)`: device 側で扱えない（未実装カーネル・非対応 shape・
-//!   要素数 0 等）ため、呼び出し元は**既存のホスト実装（`ops::*`）へ
-//!   そのままフォールバックする**（判定・検証をここで重複させない。
-//!   opt-in OFF 時と同じホスト検証・同じエラー面を保つため）
-//! - `Err(InterpError::Backend { .. })`: `BackendError::Unsupported`／
-//!   `BackendError::ShapeMismatch` 以外の実行時エラー（driver 不在・
-//!   カーネル起動失敗・デバイスメモリ確保失敗等）。ホストへの黙示
-//!   フォールバックはしない（GPU 故障を隠蔽しない。OWASP A08・
-//!   `.claude/rules/security.md`）
+//! - `Ok(Some(value))`: device 実行に成功。呼び出し元はこの値を採用する
+//! - `Ok(None)`: device で扱えない（未実装カーネル・非対応 shape・要素数 0 等）。呼び出し元は
+//!   **ホスト実装（`ops::*`）へフォールバック**する（検証を重複させず opt-in OFF 時と
+//!   同じエラー面を保つ）
+//! - `Err(InterpError::Backend { .. })`: `Unsupported`／`ShapeMismatch` 以外の実行時エラー
+//!   （driver 不在・カーネル起動失敗・メモリ確保失敗等）。GPU 故障を隠さないためホストへ
+//!   黙示フォールバックしない（OWASP A08・`.claude/rules/security.md`）
 //!
-//! `ShapeMismatch` を `Unsupported` と同列にフォールバック対象とする
-//! 設計判断: 各 `device_*` は呼び出し前に必要最小限の形状検査（rank・
-//! 空入力・LayerNorm の単一正規化軸等）を行うが、境界ケースの完全な
-//! 検証はホスト実装（`ops::*`）が既に持つロジックと二重管理しない
-//! ため、device 側カーネルが返す shape 起因のエラーもホストへ委ねる
-//! （ホストが同じ入力に対して発する型付きエラー——`OpError::
-//! GemmDimMismatch`／`MatMulDimMismatch`等——と opt-in ON／OFF で
-//! 一致させるため。`docs/onnx-gpu-execution-decision.md` §3.2 参照）。
+//! `ShapeMismatch` も `Unsupported` と同列にフォールバックする。境界ケースの検証を
+//! ホスト実装と二重管理せず、opt-in ON／OFF でホストの型付きエラーを一致させるため
+//! （`docs/onnx-gpu-execution-decision.md` §3.2）。
 //!
-//! 数値契約: device 実行の結果は同一 shape のホスト実装（`ops::*`。
-//! 逐次 `mul_add` 参照実装）とは一般に bit 一致しない（CUDA／Metal の
-//! カーネルは異なる結合順序で部分和を求めるため。`cpu_row_kernel_naive_
-//! parity.rs` と同型の関係）。REQ-2 統一複合判定（相対誤差 1e-3 未満
-//! または絶対誤差 1e-5 未満）で突合する（`.claude/rules/coding-rust.md`）。
+//! 数値契約: device 結果はホスト実装と一般に bit 一致しない（部分和の結合順序が異なる）。
+//! REQ-2 統一複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）で突合する。
 
 use fandhe_ai_tensor_core::{BackendError, BackendOps, ScalarBinaryOp, ScalarUnaryOp, Tensor};
 
@@ -57,7 +41,7 @@ where
     }
 }
 
-/// `MatMul` の device 経路（イシュー #2077 実装計画 §3.3）。
+/// `MatMul` の device 経路。
 ///
 /// rank 2×2 は [`BackendOps::gemm_fp32_strict`]、rank≥3 を含む場合は
 /// [`BackendOps::gemm_batched_fp32_strict`]（既定実装が NumPy 互換
@@ -90,7 +74,7 @@ pub(super) fn device_matmul(
 /// 無断拡張しない。`docs/cuda-tf32-optin-api-decision.md`）、`alpha`
 /// 乗算・`beta*C` 加算は `ops::gemm`（ホスト実装）と同じ順序
 /// （`alpha * acc` の後に `+= beta * cv`）で自前適用する（GPU 側
-/// epilogue 融合〈`gemm_bias_act`〉は使わない。本イシューのスコープ外）。
+/// epilogue 融合〈`gemm_bias_act`〉は使わない）。
 pub(super) fn device_gemm(
     node: &str,
     ops: &dyn BackendOps,
@@ -212,8 +196,7 @@ pub(super) fn device_sqrt(
 /// `crates/backend-cpu/src/elementwise.rs` 冒頭コメント）は使わない**
 /// ——ONNX `Relu`（`ops::relu`）・[`ScalarUnaryOp::Relu`] はいずれも
 /// `NaN` を伝播する契約であり、数値意味論を変えないため。CUDA／Metal は
-/// 本イシュー時点で `ScalarUnaryOp::Relu` 未実装（`Unsupported` →
-/// ホストへフォールバック）。
+/// CUDA／Metal は `ScalarUnaryOp::Relu` が未実装（`Unsupported` → ホストへフォールバック）。
 pub(super) fn device_relu(
     node: &str,
     ops: &dyn BackendOps,
@@ -226,7 +209,7 @@ pub(super) fn device_relu(
 }
 
 /// `Sigmoid` の device 経路（[`ScalarUnaryOp::Sigmoid`]。CUDA／Metal は
-/// 本イシュー時点で未実装のため `Unsupported` → ホストへフォールバック）。
+/// 現状未実装のため `Unsupported` → ホストへフォールバック）。
 pub(super) fn device_sigmoid(
     node: &str,
     ops: &dyn BackendOps,
@@ -280,18 +263,9 @@ pub(super) fn device_layer_norm(
         return Ok(None);
     }
     if attrs.epsilon < 0.0 {
-        // 負の epsilon は ONNX 仕様上合法でホスト実装（`ops::
-        // layer_normalization`）は許容・透過するが、CPU/CUDA/Metal の
-        // `validate_layer_norm_launch` はいずれも起動前 fail-closed 検証
-        // で負値を `InvalidEps`（→ `BackendError::KernelLaunchFailed`）
-        // として拒否する契約（各バックエンドの `layer_norm.rs`）。
-        // `try_device` は `KernelLaunchFailed` をフォールバック対象
-        // （`Unsupported`／`ShapeMismatch`）に含めないため、ここで拒否
-        // せずに呼び出すと opt-in ON 時のみランが中断し、opt-in OFF
-        // （ホスト実行）では成功するという不整合が生じる
-        // （cursor(Bugbot) 指摘・PR #2222）。ホストが許容する入力は
-        // device 経路の可否に関わらず常に成功させるため、ここで
-        // 明示的にホストへ委ねる。
+        // 負の epsilon は ONNX 仕様上合法でホストは許容するが、各バックエンドは起動前検証で
+        // `InvalidEps`（`KernelLaunchFailed`）として拒否する。これはフォールバック対象外のため、
+        // ここでホストへ委ねないと opt-in ON 時だけランが中断する。
         return Ok(None);
     }
     let rank = x.rank();

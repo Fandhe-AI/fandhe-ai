@@ -1,217 +1,27 @@
-//! ONNX external data（initializer／Constant 属性テンソルが `.onnx` 本体の
-//! 外に置く `.onnx.data` ファイル。onnx.proto3 `TensorProto.data_location`
-//! （tag=14）・`external_data`（tag=13））を fail-closed に解決し、
-//! `raw_data` へ inline 化する（イシュー #2347）。
+//! ONNX external data（`.onnx` 本体の外の `.onnx.data` に置かれた initializer／Constant 属性テンソル。
+//! `TensorProto.data_location`〈tag=14〉・`external_data`〈tag=13〉）を fail-closed に解決し `raw_data` へ
+//! inline 化する。設計判断の正は `docs/onnx-external-data-decision.md`。
 //!
-//! ## 背景・呼び出し文脈
-//!
-//! PyTorch の既定 exporter（`torch.onnx.export(..., dynamo=True)`）は
-//! initializer を external data として出力する（432 バイト程度の小さな
-//! テンソルでも external になる。#2329 実測）。`graph::decode_tensor` は
-//! `data_location`／`external_data` を一切参照しないため（バイト列入口の
-//! 契約は不変。下記「不変条件」節）、external data を持つモデルはそのまま
-//! では `GraphError::RawDataByteLenMismatch`（raw_data・float_data とも
-//! 空）で拒否される。本モジュールは、外部ファイルを解決する基点
-//! ディレクトリ（`base_dir`）を受け取る新しい入口
-//! （[`build_graph_with_external_data`]）を提供し、`ModelProto` を複製した
-//! うえで external なテンソルを `raw_data` へ inline 化してから、
-//! `graph::build_graph` と検証ロジックを共有する所有権ベースの
-//! `graph::build_graph_owned` へ渡す（「全参照を検証 → 範囲を限定して
-//! 読込 → raw_data へ inline 化 → build_graph と同一の検証でグラフ構築」
-//! という設計。external テンソルが 0 件なら `graph::build_graph` へ
-//! そのまま渡す。`docs/onnx-external-data-decision.md` が設計判断の正）。
-//!
-//! ## メモリ確保（PR #2348 codex P0 是正。security.md A04）
-//!
-//! external data 由来の長さから行う確保（区間の読み込みバッファ・
-//! initializer の復号先）はすべて `Vec::try_reserve_exact` による失敗可能
-//! 確保とし、失敗は [`ExternalDataError::AllocationFailed`] で返す
-//! （`max_total_bytes` の既定値 64 GiB は利用可能メモリを超えうるため、
-//! 小さな `.onnx` と疎ファイルでも巨大な単一テンソルを宣言できる。無条件
-//! 確保〈`vec![..; n]`・`collect`〉は失敗時にプロセスを abort させる）。
-//! `max_total_bytes` は読み込む raw バイト列の予算であり、読み込み経路の
-//! ピークは最大でおよそ `max_total_bytes` ＋ 最大テンソル 1 個分
-//! （`docs/onnx-external-data-decision.md` 4.3 節）。確保ヘルパ本体は
-//! 読み込み後の実行経路（`interp::run` の initializer 複製・`Constant`
-//! 属性テンソルの復号）・export 経路と共有する非公開モジュール
-//! `onnx::fallible_alloc` にあり、本モジュールはその失敗を
-//! `ExternalDataError::AllocationFailed` へ写像する（実行経路は
-//! `InterpError::AllocationFailed`、export 経路は
-//! `ExportError::AllocationFailed`。同節 5.）。
-//!
-//! ## 不変条件（A6・回帰テスト対象）
-//!
-//! `graph::decode_tensor` は本モジュールの追加後も
-//! 1 バイトも変更しない。`onnx::proto::decode_model` → `graph::build_graph`
-//! のバイト列入口は `data_location`／`external_data` を一切参照しないため、
-//! external data を持つモデルをバイト列入口へ渡した場合の挙動（従来どおり
-//! `RawDataByteLenMismatch` で拒否）は本モジュール導入前後で変わらない。
-//!
-//! ## 2 パス設計（検証と読み込みの分離。security.md A03／A04）
-//!
-//! 1. **パス 1（`plan`）**: ファイル内容を一切読まず、`data_location`／
-//!    `external_data` のフィールド整合性・キーの重複や未知キー・
-//!    `location` のパス安全性（絶対パス・`..`・symlink・base_dir 外への
-//!    脱出を拒否）・`offset`／`length` の文法と範囲・期待バイト長との一致・
-//!    重複区間・**外部データ合計の上限**（[`ExternalDataOptions::
-//!    max_total_bytes`]。確保の前に検査する）・**distinct な external
-//!    data ファイル数の上限**（[`ExternalDataOptions::
-//!    max_external_files`]。合計バイト数の上限はサイズ 0 のテンソルを
-//!    大量の異なる空ファイルへ分散させる入力に対しては無力なため、
-//!    ファイルを開いた直後・既知ファイル集合へ登録する前に別途検査する。
-//!    #2347 P0 是正・PR #2348 コードレビュー対応・PRRT_kwDOTuUCJc6mlxhy）
-//!    をすべて検証する。1 件でも失敗すれば `Err` を返しファイルは一切
-//!    読まない（A04 資源枯渇対策）。**パス 1 はファイルハンドルを保持
-//!    しない**: 各 location を安全 open → ハンドルに対する `fstat` で
-//!    `FileKey`（dev/ino）と `FileSnapshot`（ファイル長・unix では
-//!    dev/ino・ctime・mtime）だけを記録 → 直ちに close する。
-//! 2. **パス 2（`load`）**: パス 1 が全件成功した場合のみ、正規化済み
-//!    location ごとに 1 ファイルずつ「パス 1 と同じ安全 open（同じ
-//!    `base_dir` fd 起点の `openat2`／逐次 `openat(O_NOFOLLOW)`）→ 開いた
-//!    ハンドルの `FileKey`・`FileSnapshot` をパス 1 の記録と完全一致で
-//!    再照合 → その location を参照する全テンソルの区間だけを
-//!    `read_region` で読む（`.data` ファイル全体は読まない。各区間の直前にも
-//!    同じハンドルへ `fstat` を取り直して同じ照合を行う）→ close」を逐次に
-//!    行う。再照合の不一致は [`ExternalDataError::FileChangedDuringLoad`]
-//!    とする（fail-closed）。ただし最後の照合を通過した直後〜読み込みの
-//!    間に truncate された場合は、照合ではなく `read_region` の読み込み
-//!    不足（`UnexpectedEof`）として [`ExternalDataError::Io`] で拒否される
-//!    （別 variant だが fail-closed。下記「TOCTOU の論拠」節）。
-//!
-//! ## ハンドル非保持の構成（PR #2348 codex P1 是正）
-//!
-//! 旧構成はパス 1 で開いた distinct ファイルのハンドルをすべて保持した
-//! ままパス 2 で再利用していたため、`max_external_files` の既定値
-//! （4096。ユーザー承認済みで下げない）が一般的なプロセスの fd 上限
-//! （例: soft limit 1024）を上回り、小さなファイルを多数参照する
-//! モデルでは `TooManyExternalFiles` に到達する前に `EMFILE` が発生して
-//! 同一プロセスのほかの I/O にも影響し得た。現構成で同時に保持する fd は
-//! `base_dir` のディレクトリ fd と、処理中の external data ファイル 1 つ
-//! （パス 1 の `fstat` 中またはパス 2 の読み込み中）の高々 2 つ
-//! （`openat2` 非対応時の逐次方式では経路途中のディレクトリ fd が一時的
-//! に 1 つ加わる）であり、external data のファイル数に依存しない。
-//!
-//! 「単一パスでファイルごとに検証・読み込み・close を進める」構成は
-//! 採らない: `length` 省略時の読み込み長は `file_len - offset` で確定する
-//! ためファイルを開かずに総量上限（`max_total_bytes`）・ファイル数上限を
-//! 判定できず、単一パスでは上限超過を途中まで読んでから検出する構成に
-//! なるためである。検証パス（ハンドル非保持）と読み込みパスを分け、
-//! 読み込みパスで再 open した直後にハンドル自身の `FileKey`・
-//! `FileSnapshot` を検証パスの記録と照合する。
-//!
-//! **TOCTOU の論拠**: 読み込みは常に「パス 2 で安全 open し、その
-//! ハンドル自身に対する `fstat` で `FileKey`〈dev, ino〉とファイル長・
-//! ctime・mtime（秒＋ナノ秒。unix）がパス 1 の記録と完全一致した
-//! ハンドル」からのみ行い、経路文字列を再解決しない（再 open も
-//! `base_dir` fd 起点・シンボリックリンク拒否の同じ手段）。したがって
-//! (1) `base_dir` 外・シンボリックリンク経由のファイルは読まない、
-//! (2) 読む実体はパス 1 で当該 location について検証した実体と同一
-//! （照合できる範囲。下記の残存リスク参照）で、長さもパス 1 の区間検証の
-//! 前提と同一、(3) 読み込み量はパス 1 で上限検査済みの区間に有界、の 3 点を
-//! 保証する。
-//!
-//! パス間でハンドルを保持しないことで、旧構成（ハンドル保持）には無かった
-//! 差し替えの窓が生じる: パス 1 の close 後に元ファイルを unlink → 同じ
-//! 長さの別ファイルを作成すると、ファイルシステムによっては inode 番号が
-//! 再利用され dev/ino・長さが一致しうる。これは `base_dir` 配下の
-//! ディレクトリ書き込み権（unlink／create）だけで起こせるため、dev/ino・
-//! 長さの照合だけでは防げない（PR #2348 security-auditor P2-1）。そこで
-//! ctime・mtime も照合する: 新しく作られた inode の ctime は作成時刻になり、
-//! 同一 inode の in-place 改変（write・truncate・chmod・link 等）でも ctime
-//! は更新される。ctime はユーザー空間から任意の値へ設定できない
-//! （`utimensat` で mtime を書き戻す操作自体が ctime を更新する）ため、照合を
-//! 通過する差し替えには「ディレクトリ書き込み権 ＋ inode 番号の再利用 ＋
-//! 長さ一致 ＋ ctime 一致」、すなわち**ファイルシステム／カーネルの
-//! タイムスタンプ粒度内（秒単位の粒度を持つファイルシステムでは同一秒内、
-//! ナノ秒表現でもカーネルの粗いクロック刻み〈数 ms〉内）での再作成**が
-//! 必要になる。この粒度内の再作成は残存リスクとして受容する
-//! （`docs/onnx-external-data-decision.md` 5 節）。なお (a) パス 1 内で
-//! 別ファイルが同じ dev/ino を得ても `FileKey` の併合は重複区間検出を
-//! 増やす方向にしか働かず見逃しを生まない。
-//!
-//! 照合と読み込みの間の残存窓（旧構成と同じ）: 各区間の直前の照合を通過
-//! した直後〜読み込みの間に truncate されると、`read_region` が読み込み
-//! 不足を `UnexpectedEof` として返し [`ExternalDataError::Io`]（`FileChangedDuringLoad`
-//! ではない別 variant）で fail-closed に拒否される。同じ窓で同じ長さの
-//! まま in-place 書き換えされた場合は検出できない（旧構成のハンドル保持
-//! でも同一で、`base_dir` 配下のファイルへの書き込み権を前提とする）。
-//!
-//!    **経路解決方式（unix 全般。イシュー #2347 是正版）**: パス 1 の
-//!    ファイル解決は `base_dir` を 1 度だけディレクトリ fd として開き
-//!    （`no_follow_open::open_base_dir`）、以後の全テンソルがその fd を
-//!    起点に `location` を解決する。**Linux** では `openat2(2)`
-//!    （`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`。
-//!    `no_follow_open::open_chain_openat2`）で経路解決全体を 1 回の
-//!    システムコールとしてカーネルへアトミックに封じ込めさせる。
-//!    `openat2` が未対応（`ENOSYS`／`EPERM`。古いカーネル・seccomp 等）の
-//!    場合のみ、成分ごと逐次 `openat(O_NOFOLLOW)` で辿る方式
-//!    （`no_follow_open::open_chain_component_walk`）へフォールバックする。
-//!    **macOS・その他 unix**（`openat2` 非対応）では常に逐次方式を使う。
-//!    いずれの方式も検証済みの fd をそのまま保持し経路文字列を**一切**
-//!    再解決しないため（診断用のシンボリックリンク判別も、既に開いた
-//!    親ディレクトリ fd を起点にした単一コンポーネントの `fstatat`
-//!    〈`AT_SYMLINK_NOFOLLOW`〉のみを使う）、シンボリックリンク差し替えに
-//!    よる TOCTOU 窓は構造的に生じない（P0 是正: PRRT_kwDOTuUCJc6mkUsI・
-//!    PRRT_kwDOTuUCJc6mk30J。`docs/onnx-external-data-decision.md` の
-//!    残タスクを解消）。
-//!
-//!    旧実装は `openat` のフラグ定数（`O_DIRECTORY`／`O_NOFOLLOW` 等）を
-//!    OS ごとに手書きしていたが、Linux では同じ定数でも CPU アーキテク
-//!    チャごとに値が異なり（例: x86 は `O_DIRECTORY=0o200000`・aarch64 は
-//!    `O_DIRECTORY=0o40000`）、手書き値のまま aarch64 Linux（DGX Spark
-//!    GB10）でビルドするとシンボリックリンク拒否が機能しない実装バグを
-//!    生んでいた。`libc`（`.claude/rules/deps-policy.md`「OS FFI」区分。
-//!    2026-09-28 ユーザー承認）の定数・`syscall` を使うことでこの
-//!    プラットフォーム差異を自作せず解消する。
-//!
-//!    **Windows（イシュー #2349）**: std に `openat` 相当（ディレクトリ
-//!    ハンドル起点の相対オープン）が無いため、`base_dir` から解決対象
-//!    ファイルまでの全祖先ディレクトリのハンドルを開いたまま保持する
-//!    （`win_contained_open::BaseDirHandle`。rename・削除・reparse point 化
-//!    に必要な DELETE アクセスを共有モードから外して拒否し、reparse
-//!    point 化に必要な「対象ディレクトリが空であること」〈NTFS〉を
-//!    保持中の子ハンドルが妨げる）ことで、経路文字列を都度再解決する
-//!    `CreateFileW` の限界を補う。各ハンドルは開いた直後に自身の属性
-//!    照会で reparse point（シンボリックリンク・junction 等）を検出して
-//!    拒否する。`FILE_SHARE_DELETE` を含めない共有モード・
-//!    `FILE_FLAG_OPEN_REPARSE_POINT`（最終成分を追跡させない）を使う。
-//!    さらに最終ファイルを開いた直後、そのハンドル自身が実際に指す
-//!    オブジェクトの所在を `GetFinalPathNameByHandleW` で逆引きし
-//!    `base_dir` 配下・想定した深さであることを検証する（属性再検査を
-//!    「元に戻してから」すり抜ける flip-and-revert 型 TOCTOU 対策。
-//!    2026-09-28 codex-review 是正・PR #2351。`win_contained_open` モジュール
-//!    doc「TOCTOU の根拠」節 3.）。実体識別子（dev/ino 相当）は
-//!    `(dwVolumeSerialNumber, nFileIndex)`（`GetFileInformationByHandle`）を
-//!    使う。std の `file_index`／`volume_serial_number`
-//!    （`windows_by_handle`）・`GetFinalPathNameByHandleW` 相当はいずれも
-//!    1.98.1 時点で未安定化のため、kernel32.dll への手書き `extern
-//!    "system"` 宣言（`win_contained_open` 内。`unsafe` を FFI 境界に限定）
-//!    で直接呼ぶ。変更時刻は `change_time`（同じく未安定化）の代わりに
-//!    `FileSnapshot` が `file_attributes`／`creation_time`／
-//!    `last_write_time` を使う（unix の ctime ほど強い変更検知ではない。
-//!    詳細・残存リスクは `docs/onnx-external-data-decision.md` 5 節）。
-//!
-//!    **それ以外（wasm32 等）**: `openat`／`openat2`・Windows 封じ込め
-//!    オープンのいずれの安全な経路解決手段も持たないため、
-//!    `resolve_and_open` は常に
-//!    [`ExternalDataError::UnsupportedPlatformForSecureResolve`] で拒否
-//!    する（fail-closed。`docs/onnx-external-data-decision.md` 5 節）。
-//!
-//! `checksum` キーは黙って無視せず [`ExternalDataError::
-//! ChecksumUnsupported`] で fail-closed に拒否する（依存を追加できないため
-//! SHA-1 検証は実装しない。no-silent-skip 契約。security.md A08）。
-//!
-//! ## facade への公開範囲
-//!
-//! `crate::facade::interop::onnx::OnnxModel::from_path`（本クレート外部）
-//! が [`build_graph_with_external_data`] へ委譲する形で 2026-09-28 に
-//! 公開済み（`docs/facade-onnx-import-exposure-decision.md` §6.3・
-//! `docs/compat-api-scope.md` §5 の承認待ち事項を解消。イシュー #2347）。
-//! [`resolve_external_data`]・[`ExternalDataOptions`] 自体は本モジュール
-//! （`onnx-interop` 内部限定）のままであり、facade 側は薄いラッパーに徹する
-//! （`from_path` は既定オプション〈[`ExternalDataOptions::default`]〉、
-//! `from_path_with_limits` は facade 独自型 `OnnxExternalDataLimits` から
-//! 変換して渡す。イシュー #2360。内部型は非公開のまま）。
+//! - 入口: [`build_graph_with_external_data`]（facade の `OnnxModel::from_path` が委譲する。
+//!   [`resolve_external_data`]・[`ExternalDataOptions`] は内部限定）。`ModelProto` を複製して inline 化し、
+//!   `graph::build_graph` と検証を共有する `build_graph_owned` へ渡す。`graph::decode_tensor` は external を
+//!   参照せず、バイト列入口は external を持つモデルを `RawDataByteLenMismatch` で拒否し続ける（不変条件）。
+//! - メモリ: external 由来の長さの確保はすべて `Vec::try_reserve_exact` の失敗可能確保で、失敗は
+//!   [`ExternalDataError::AllocationFailed`]（既定上限 64 GiB は利用可能メモリを超えうる。abort させない。
+//!   security.md A04）。ヘルパは `onnx::fallible_alloc`。
+//! - パス 1（`plan`）: ファイル内容を読まず、フィールド整合・キーの重複／未知キー・`location` の安全性
+//!   （絶対パス・`..`・symlink・`base_dir` 外を拒否）・`offset`／`length`・期待バイト長・重複区間・合計バイト上限
+//!   （[`ExternalDataOptions::max_total_bytes`]）・distinct なファイル数上限（[`ExternalDataOptions::max_external_files`]。
+//!   サイズ 0 テンソルを空ファイルへ分散させる入力はバイト上限で防げない）を確保の前に検証する。
+//!   ファイルごとに `FileKey`・`FileSnapshot` を記録し、ハンドルは直ちに close する。
+//! - パス 2（`load`）: パス 1 全件成功時のみ、同じ安全 open で再 open したハンドル自身の `FileKey`・`FileSnapshot`
+//!   を記録と完全一致で照合し（各区間の直前にも取り直す）、参照区間だけを `read_region` で読む。不一致は
+//!   [`ExternalDataError::FileChangedDuringLoad`]。同時保持の fd は `base_dir` と処理中 1 ファイルだけ。
+//! - TOCTOU: 経路文字列を再解決せず検証済みハンドルからのみ読む。受容する残存リスクは、同一 ctime 粒度内の差し替え
+//!   （要 `base_dir` の書き込み権）と最後の照合後の truncate（`UnexpectedEof` の [`ExternalDataError::Io`] で拒否）。
+//! - 経路解決: `base_dir` の fd 起点（unix は `no_follow_open`、Windows は `win_contained_open`）。wasm32 等は
+//!   [`ExternalDataError::UnsupportedPlatformForSecureResolve`]。`checksum` キーは黙って無視せず
+//!   [`ExternalDataError::ChecksumUnsupported`] で拒否する（no-silent-skip。A08）。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -222,33 +32,18 @@ use std::path::{Component, Path, PathBuf};
 use super::graph::{GraphError, element_count};
 use super::proto::{ModelProto, TensorProto, cap_sparse_tensor_diag_name, data_location};
 
-/// external data の合計サイズ上限の既定値（64 GiB）。
-///
-/// 2026-09-28 ユーザー承認（イシュー #2347。当初の 4 GiB 暫定値から改定）。
-/// 変更は本定数 1 行の書き換えで済む。`ExternalDataOptions::default()` が
-/// 参照する。
+/// external data の合計サイズ上限の既定値（64 GiB）。`ExternalDataOptions::default()` が参照する。
 pub const DEFAULT_MAX_EXTERNAL_DATA_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
-/// 1 モデルあたりに参照を許す external data ファイル数（実体単位。
-/// `FileKey` で畳み込んだ後の distinct 数）の既定上限。
+/// 1 モデルあたりに参照を許す external data ファイル数（実体単位。`FileKey` で畳み込んだ後の
+/// distinct 数）の既定上限。`ExternalDataOptions::default()` が参照する。
 ///
-/// `max_total_bytes` はバイト数のみを制限するため、要素数 0（サイズ 0）の
-/// テンソルを大量に並べ、それぞれが別々の空ファイルを `location` で参照
-/// するモデルに対しては合計サイズが 0 のまま歯止めが効かず、open／`fstat`
-/// の回数が無制限に増えうる（security.md A04・AGENTS.md「外部フォーマット
-/// のパース検証」。#2347 P0 是正・PR #2348 コードレビュー対応・
-/// PRRT_kwDOTuUCJc6mlxhy）。なお本上限は同時保持 fd 数の上限ではない:
-/// `plan`／`load` は external data ファイルのハンドルを 1 つずつ開いては
-/// 閉じるため、同時保持 fd 数はこの値に依存せず有界（モジュール doc
-/// 「ハンドル非保持の構成」節。PR #2348 codex P1 是正）であり、4096 が
-/// プロセスの fd 上限（例: 1024）を上回っても `EMFILE` は生じない。この上限は
-/// distinct なファイル実体（`FileKey`）の数を制限するため、1 ファイルを
-/// 複数テンソルが参照する通常の分割形式（同一 `.onnx.data` を initializer
-/// 群が共有する構成）は 1 件としてしか数えない。
-///
-/// 2026-09-28 ユーザー承認（イシュー #2347。当初の暫定値 4096 をそのまま
-/// 正式な既定値として確定）。変更は本定数 1 行の書き換えで済む。
-/// `ExternalDataOptions::default()` が参照する。
+/// `max_total_bytes` はバイト数のみを制限するため、サイズ 0 のテンソルが別々の空ファイルを
+/// `location` で参照するモデルには歯止めが効かず、open／`fstat` の回数が無制限に増えうる
+/// （security.md A04）。本上限は distinct な実体（`FileKey`）を数えるため、同一 `.onnx.data` を
+/// 複数テンソルが共有する通常の分割形式は 1 件にしかならない。同時保持 fd 数の上限ではない
+/// （ハンドルは 1 つずつ開いて閉じるため、4096 がプロセスの fd 上限を上回っても `EMFILE` は
+/// 生じない）。
 pub const DEFAULT_MAX_EXTERNAL_FILES: usize = 4096;
 
 /// [`resolve_external_data`] の挙動を制御するオプション。
@@ -297,26 +92,20 @@ pub enum LocationRejectReason {
     Symlink,
     NotRegularFile,
     OutsideBaseDir,
-    /// Windows 版 `resolve_and_open`（`win_contained_open`）が、開いた
-    /// ハンドル自身の属性照会で reparse point（シンボリックリンク・
-    /// junction のいずれも区別せず検出する。`file_type().is_symlink()` は
-    /// AppExecLink・cloud files 等の一部 reparse タグを認識しないため、
-    /// 属性ビット `FILE_ATTRIBUTE_REPARSE_POINT` で判定する）を検出した
-    /// 場合に返す（イシュー #2349）。unix の [`LocationRejectReason::
-    /// Symlink`] に相当する Windows 版。
+    /// Windows 版 `resolve_and_open`（`win_contained_open`）が、開いたハンドル自身の属性照会で
+    /// reparse point（シンボリックリンク・junction を区別せず検出する。`file_type().is_symlink()` は
+    /// AppExecLink・cloud files 等を認識しないため、属性ビット `FILE_ATTRIBUTE_REPARSE_POINT` で判定
+    /// する）を検出した場合に返す。unix の [`LocationRejectReason::Symlink`] に相当する。
     ReparsePoint,
-    /// Windows の代替データストリーム記法（`name:stream`）を拒否する
-    /// （字句検査。イシュー #2349）。unix ではファイル名として正当な
-    /// ため本検査は `cfg(windows)` でのみ配線する（R5: unix の受理範囲は
-    /// 変えない）。
+    /// Windows の代替データストリーム記法（`name:stream`）を拒否する（字句検査。unix ではファイル名
+    /// として正当なため `cfg(windows)` でのみ配線し、unix の受理範囲は変えない）。
     AlternateDataStream,
     /// Windows の予約デバイス名（`CON`／`PRN`／`AUX`／`NUL`／`COM0`〜`COM9`／
     /// `LPT0`〜`LPT9`〈上付き数字を含む〉／`CONIN$`／`CONOUT$`）を拒否する
-    /// （大文字小文字を区別せず、拡張子・末尾の空白/ドットを除いた基底名で
-    /// 判定。イシュー #2349）。
+    /// （大文字小文字を区別せず、拡張子・末尾の空白/ドットを除いた基底名で判定）。
     ReservedDeviceName,
     /// Windows で無効な成分名（末尾のドット・空白、または `<>"|?*` ・
-    /// 制御文字を含む）を拒否する（イシュー #2349）。
+    /// 制御文字を含む）を拒否する。
     InvalidComponentName,
 }
 
@@ -405,8 +194,8 @@ pub enum ExternalDataError {
     /// `raw_os_error` は OS 由来の失敗なら `io::Error::raw_os_error()` の値
     /// （unix は errno、Windows は Win32 エラーコード）を保持する。facade の
     /// `OnnxError::Io` が OS コードで失敗原因（例: 共有違反と権限拒否）を
-    /// 区別できるようにするため（イシュー #2488）。読み込み不足の
-    /// `UnexpectedEof` のように合成した kind は OS コードを持たず `None`。
+    /// 区別できるようにするため。読み込み不足の `UnexpectedEof` のように合成した kind は OS コードを
+    /// 持たず `None`。
     Io {
         tensor_name: String,
         kind: std::io::ErrorKind,
@@ -423,23 +212,15 @@ pub enum ExternalDataError {
     /// initializer 名が重複している（I/O の前に検出する。`graph::
     /// build_graph` の `DuplicateInitializerName` と同一の欠陥クラス）。
     DuplicateInitializerName { tensor_name: String },
-    /// `resolve_and_open` の TOCTOU 非後退実装は `cfg(unix)` 全般
-    /// （`libc` 経由の `openat2`／ディレクトリ fd 起点の `O_NOFOLLOW`
-    /// 追跡拒否オープン。Linux／macOS／その他 unix）に加え、`cfg(windows)`
-    /// （`win_contained_open`。祖先ディレクトリのハンドル連鎖保持＋開いた
-    /// ハンドル自身の reparse point 属性検査。イシュー #2349）でも提供
-    /// 済みであり、拒否対象は**unix でも Windows でもないプラットフォーム**
-    /// （wasm32-unknown-unknown 等。安全な経路解決手段そのものが無い）
-    /// のみである。旧来の `symlink_metadata` 検証 → `canonicalize` →
-    /// `File::open` 再解決経路は検証とオープンの間にシンボリックリンク
-    /// 差し替えの窓が残るため、REQ-1 の完全自作コア方針・security.md の
-    /// A08（自己修復ループが取り込む変更の整合性）と同じ fail-closed
-    /// 原則に従い、対応不能なプラットフォームでは external data の
-    /// 読み込みそのものを拒否する（P0・PRRT_kwDOTuUCJc6mk30J 是正）。
+    /// 安全な経路解決手段を持たないプラットフォーム（wasm32-unknown-unknown 等。unix・Windows 以外）。
+    /// `resolve_and_open` の検証済み経路解決は `cfg(unix)`（`openat2`／ディレクトリ fd 起点の
+    /// `O_NOFOLLOW`）と `cfg(windows)`（`win_contained_open`）だけが提供する。`symlink_metadata` 検証 →
+    /// `canonicalize` → `File::open` の再解決は検証とオープンの間にシンボリックリンク差し替えの窓が
+    /// 残るため使わず、fail-closed 原則（security.md A08）に従って external data の読み込みそのものを
+    /// 拒否する。
     UnsupportedPlatformForSecureResolve { tensor_name: String },
-    /// external data の読み込みバッファ、または external 由来 initializer の
-    /// 復号先（`RawTensor` の要素 Vec）の確保に失敗した（A04 資源枯渇対策。
-    /// PR #2348 codex P0 是正）。`bytes` は確保しようとしたバイト数。
+    /// external data の読み込みバッファ、または external 由来 initializer の復号先（`RawTensor` の
+    /// 要素 Vec）の確保に失敗した（A04 資源枯渇対策）。`bytes` は確保しようとしたバイト数。
     ///
     /// `max_total_bytes`（既定 64 GiB）以内の宣言長であっても、小さな
     /// `.onnx` と疎ファイルから利用可能メモリを超える単一テンソルを宣言
@@ -570,7 +351,7 @@ impl fmt::Display for ExternalDataError {
 
 impl std::error::Error for ExternalDataError {}
 
-/// `io::Error` を [`ExternalDataError::Io`] へ写す唯一の入口（イシュー #2488）。
+/// `io::Error` を [`ExternalDataError::Io`] へ写す唯一の入口。
 /// `kind` と `raw_os_error` を同じ `io::Error` から取って整合を保ち、facade の
 /// `OnnxError::Io` が OS のエラーコードを失わないようにする。`tensor_name` は
 /// [`cap_name`] で切り詰める。
@@ -615,10 +396,8 @@ fn validate_location_string(loc: &str) -> Result<Vec<&std::ffi::OsStr>, Location
     for component in Path::new(loc).components() {
         match component {
             Component::Normal(part) => {
-                // Windows 固有の字句検査（ADS・予約デバイス名・禁止文字・
-                // 末尾のドット/空白。イシュー #2349）。配線は `cfg(windows)`
-                // 限定とし、unix での受理範囲（例: `a:b` は unix では正当な
-                // ファイル名）は変えない（R5）。
+                // Windows 固有の字句検査（ADS・予約デバイス名・禁止文字・末尾のドット/空白）。
+                // `cfg(windows)` 限定で、unix の受理範囲（`a:b` は正当なファイル名）は変えない。
                 #[cfg(windows)]
                 if let Some(reason) = windows_component_reject_reason(part) {
                     return Err(reason);
@@ -635,12 +414,10 @@ fn validate_location_string(loc: &str) -> Result<Vec<&std::ffi::OsStr>, Location
     Ok(parts)
 }
 
-/// Windows 向け成分の字句検査（イシュー #2349）。ADS（代替データ
-/// ストリーム。`name:stream`）・予約デバイス名・禁止文字・末尾のドット/
-/// 空白を拒否する。`cfg(any(windows, test))` を付けているため、Linux でも
-/// `#[cfg(test)]` ビルドには含まれ単体テストできる（本体ビルドでは
-/// Windows 限定）。呼び出し配線は [`validate_location_string`] 内の
-/// `cfg(windows)` のみで、unix の受理範囲は変えない（R5）。
+/// Windows 向け成分の字句検査。ADS（代替データストリーム。`name:stream`）・予約デバイス名・
+/// 禁止文字・末尾のドット/空白を拒否する。`cfg(any(windows, test))` のため Linux の `cfg(test)`
+/// ビルドでも単体テストできる。配線は [`validate_location_string`] 内の `cfg(windows)` のみで、
+/// unix の受理範囲は変えない。
 #[cfg(any(windows, test))]
 fn windows_component_reject_reason(part: &std::ffi::OsStr) -> Option<LocationRejectReason> {
     // `part` は `loc: &str` から作った `Path` の `Component::Normal` の
@@ -693,10 +470,8 @@ fn windows_is_reserved_device_name(s: &str) -> bool {
     false
 }
 
-/// [`windows_component_reject_reason`] の単体テスト（イシュー #2349）。
-/// 対象関数自体は `cfg(any(windows, test))` のため Linux の `cfg(test)`
-/// ビルドでも実体があり、Windows 実機を使わずに Linux CI で検証できる
-/// （計画 §5 ステップ 2）。
+/// [`windows_component_reject_reason`] の単体テスト。対象関数は `cfg(any(windows, test))` のため、
+/// Windows 実機を使わずに Linux CI で検証できる。
 #[cfg(test)]
 mod windows_lexical_tests {
     use std::ffi::OsStr;
@@ -787,24 +562,16 @@ mod windows_lexical_tests {
 
 /// ファイル実体の同一性・無変更性を照合するための `fstat` スナップショット。
 ///
-/// パス 1（`plan`）で開いたハンドル自身の `fstat` から取り、
-/// [`PlannedLocation::snapshot`] として記録する。パス 2（`load`）は再 open
-/// したハンドルの値、および各区間の読み込み直前に同じハンドルへ取り直した
-/// 値を [`ensure_unchanged`] で記録と**全フィールド完全一致**で照合する。
+/// パス 1（`plan`）で開いたハンドル自身の `fstat` から取って [`PlannedLocation::snapshot`] に
+/// 記録し、パス 2（`load`）が再 open 直後と各区間の読み込み直前に取り直した値を
+/// [`ensure_unchanged`] で記録と**全フィールド完全一致**で照合する。
 ///
-/// unix では dev/ino・長さに加えて ctime／mtime（秒＋ナノ秒）を持つ
-/// （PR #2348 security-auditor P2-1 是正）。dev/ino・長さだけでは、パス 1 の
-/// close 後に元ファイルを unlink → 同じ長さの別ファイルを作成 → inode 番号が
-/// 再利用される経路（`base_dir` 配下のディレクトリ書き込み権〈unlink／
-/// create〉だけで起こせる）を検出できない。新しい inode の ctime は作成
-/// 時刻になり、in-place 改変（write・truncate・chmod・link 等）でも ctime が
-/// 更新されるため、ctime を照合に加えることでいずれも検出できる。ctime は
-/// ユーザー空間から任意の値へ設定できない（`utimensat` で mtime を書き戻す
-/// 操作自体が ctime を更新する）ため照合の要は ctime で、mtime は補助で
-/// ある。atime は読み込みだけで更新されうる（relatime 等）ため含めない
-/// （誤検知を避ける）。残存リスク（同一 ctime 粒度内での再作成）は
-/// モジュール doc「TOCTOU の論拠」節・`docs/onnx-external-data-decision.md`
-/// 5 節を参照。
+/// unix は dev/ino・長さに加えて ctime／mtime（秒＋ナノ秒）を持つ。dev/ino・長さだけでは、
+/// close 後の unlink → 同じ長さの別ファイル作成 → inode 番号再利用（`base_dir` 配下の
+/// ディレクトリ書き込み権だけで起こせる）を検出できない。新しい inode の ctime は作成時刻に
+/// なり、in-place 改変でも更新され、ユーザー空間から任意の値へ設定できないため照合の要は
+/// ctime（mtime は補助）。atime は読み込みだけで更新されうるため含めない。残存リスク
+/// （同一 ctime 粒度内での再作成）は `docs/onnx-external-data-decision.md` 5 節を参照。
 ///
 /// unix・Windows 以外（`resolve_and_open` が常に拒否しファイルを開かない
 /// プラットフォーム）では、型の形だけを揃える長さのみを持つ。
@@ -823,13 +590,9 @@ struct FileSnapshot {
     mtime: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
-    /// Windows 版（イシュー #2349）。dev/ino 相当（`file_index`）・ctime
-    /// 相当（`change_time`）は `std::os::windows::fs::MetadataExt` が
-    /// 1.98.1 時点で安定化していないため使えない（計画段階の実測）。その
-    /// ため実体識別は `FileKey`（パスベース。`file_key_for` の
-    /// `cfg(not(unix))` 共通実装）に委ね、本 snapshot は利用者が
-    /// `SetFileTime` 等で書き換え可能な属性・作成時刻・更新時刻のみで
-    /// 変化検知する（unix の ctime ほど強い保証ではない残存リスク。
+    /// Windows 版。dev/ino 相当（`file_index`）・ctime 相当（`change_time`）は std で未安定化の
+    /// ため使えず、実体識別は `FileKey`（パスベース）に委ね、本 snapshot は属性・作成時刻・
+    /// 更新時刻のみで変化を検知する（unix の ctime ほど強い保証ではない残存リスク。
     /// `docs/onnx-external-data-decision.md` 5 節）。
     #[cfg(windows)]
     file_attributes: u32,
@@ -898,49 +661,33 @@ fn ensure_unchanged(
     }
 }
 
-/// [`resolve_and_open`] が開いたファイルと、そのハンドル自身に対する
-/// `fstat` で得たスナップショット。パス 1（`plan`）では `FileKey`・
-/// スナップショットを記録した直後に破棄（close）し、パス 2（`load`）では
-/// 再 open した同型の値をパス 1 の記録と照合してから読み込みに使う（どちらの
-/// パスも本型をコレクションへ溜め込まない。モジュール doc「ハンドル非保持の
-/// 構成」節）。
+/// [`resolve_and_open`] が開いたファイルと、そのハンドル自身に対する `fstat` で得たスナップ
+/// ショット。パス 1（`plan`）では `FileKey`・スナップショットを記録した直後に破棄（close）し、
+/// パス 2（`load`）では再 open した同型の値をパス 1 の記録と照合してから読み込みに使う
+/// （どちらのパスも本型をコレクションへ溜め込まない）。
 struct OpenFile {
     file: File,
     snapshot: FileSnapshot,
 }
 
-/// ディレクトリ fd（`base_dir` を開いたハンドル）を起点に `location` を
-/// シンボリックリンク拒否で解決してファイルを開く実装（P0 対応。
-/// discussion_r4119392011・イシュー #2347 是正版）。
+/// ディレクトリ fd（`base_dir` を開いたハンドル）を起点に `location` をシンボリックリンク拒否で
+/// 解決してファイルを開く実装（unix）。
 ///
-/// 旧実装は手書きの `extern "C"` 宣言と手書きの `openat` フラグ定数を
-/// 使っていたが、Linux では同じ定数でも CPU アーキテクチャごとに値が
-/// 異なり（例: x86 は `O_DIRECTORY=0o200000`・aarch64 は
-/// `O_DIRECTORY=0o40000`）、x86 向けの値のまま aarch64 Linux（DGX Spark
-/// GB10）でビルドするとシンボリックリンク拒否が機能しない実装バグを
-/// 生んでいた。本実装は `libc`（`.claude/rules/deps-policy.md`「OS FFI」
-/// 区分。2026-09-28 ユーザー承認）の定数・関数を使い、この種の値の取り
-/// 違えを自作せず解消する。
+/// 経路は文字列として再解決しない。**Linux** は `openat2(2)`（[`open_chain_openat2`]。
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`）で経路解決全体をカーネルへ
+/// 1 回のシステムコールとして封じ込めさせる。`openat2` が未対応（`ENOSYS`／`EPERM`）の場合と
+/// **macOS・その他 unix** は、成分ごと `openat(dirfd, name, O_NOFOLLOW)` で辿る
+/// [`open_chain_component_walk`] を使う。いずれもシンボリックリンクなら `ELOOP` で失敗し、
+/// 検証済みの fd 連鎖以外を辿らない。エラー分類の診断も、開いた親 fd 起点の単一コンポーネントの
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` だけを使い、`symlink_metadata`／`canonicalize` で経路文字列を
+/// 再解決しない。
 ///
-/// 経路は文字列として再解決しない。**Linux** は `openat2(2)`
-/// （[`open_chain_openat2`]。`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
-/// RESOLVE_NO_MAGICLINKS`）で経路解決全体をカーネルへ 1 回のシステム
-/// コールとしてアトミックに封じ込めさせる。`openat2` が未対応
-/// （`ENOSYS`／`EPERM`）の場合のみ、成分ごと逐次 `openat(dirfd, name,
-/// O_NOFOLLOW)` で辿る [`open_chain_component_walk`] へフォールバックする
-/// （**macOS・その他 unix**〈`openat2` 非対応〉では常にこちらを使う）。
-/// いずれの方式も、対象がシンボリックリンクなら `ELOOP` で即座に失敗する
-/// ため検証済みの fd 連鎖以外を辿る余地が生じない。エラー分類用の診断
-/// （シンボリックリンクか否かの判別）も、既に開いた親ディレクトリ fd を
-/// 起点にした単一コンポーネントの `fstatat(AT_SYMLINK_NOFOLLOW)` のみを
-/// 使い、`symlink_metadata`／`canonicalize` によるパス文字列の再解決は
-/// 一切行わない（P0 是正: PRRT_kwDOTuUCJc6mkUsI・PRRT_kwDOTuUCJc6mk30J。
-/// 旧実装はここで累積パス文字列 `symlink_metadata` を呼んでおり、その
-/// 呼び出し自体が検証後の再解決だった）。
+/// `openat` のフラグ定数（`O_DIRECTORY`／`O_NOFOLLOW` 等）は Linux でも CPU アーキテクチャごとに
+/// 値が異なる（x86 と aarch64 で `O_DIRECTORY` が違う）ため、手書きせず `libc`
+/// （`.claude/rules/deps-policy.md`「OS FFI」区分）の定数・関数を使う。
 ///
-/// `base_dir` のディレクトリ fd は [`open_base_dir`] で 1 度だけ開き、
-/// `plan`（全テンソル分の初回解決）と `load`（location ごとの再 open）が
-/// 通して再利用する（呼び出しごとに開き直さない。advisor 指摘）。
+/// `base_dir` のディレクトリ fd は [`open_base_dir`] で 1 度だけ開き、`plan` と `load` が通して
+/// 再利用する。
 #[cfg(unix)]
 mod no_follow_open {
     use std::ffi::{CString, OsStr};
@@ -1018,15 +765,11 @@ mod no_follow_open {
     fn openat_no_follow(dir: &File, name: &OsStr, want_dir: bool) -> io::Result<File> {
         let c_name = CString::new(name.as_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // `O_NONBLOCK` を無条件で付与する（High・Cursor Bugbot 指摘）:
-        // `base_dir` 配下に FIFO（named pipe）等の特殊ファイルが置かれて
-        // いた場合、`O_NONBLOCK` 抜きの `open`/`openat` は対向の
-        // reader/writer が現れるまで無期限にブロックし得る。`is_file()`
-        // による種別検証は open 成功後にしか行えないため、open 自体が
-        // ハングすると検証に到達できない。通常ファイル・ディレクトリの
-        // open には副作用が無い（POSIX: `O_NONBLOCK` は FIFO・キャラクタ
-        // デバイス・ソケットにのみ意味を持つ）ため、中間ディレクトリ・
-        // 最終ファイルのどちらの open にも無条件で付与してよい。
+        // `O_NONBLOCK` を無条件で付与する: `base_dir` 配下に FIFO 等の特殊ファイルがあると、
+        // `O_NONBLOCK` 抜きの open は対向が現れるまで無期限にブロックし得る。`is_file()` による
+        // 種別検証は open 成功後にしか行えないため、open 自体がハングすると検証に到達できない。
+        // 通常ファイル・ディレクトリには副作用が無い（`O_NONBLOCK` は FIFO・デバイス・ソケットにのみ
+        // 意味を持つ）ため、中間ディレクトリ・最終ファイルのどちらにも付ける。
         let flags = if want_dir {
             libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
         } else {
@@ -1176,70 +919,30 @@ mod no_follow_open {
     }
 }
 
-/// Windows 向け封じ込め open（イシュー #2349）。unix の [`no_follow_open`]
-/// （dirfd 起点の `openat`／`openat2`）と同じ役割を Windows で果たす。
+/// Windows 向け封じ込め open。unix の [`no_follow_open`]（dirfd 起点の `openat`／`openat2`）と同じ
+/// 役割を果たす（設計判断の正は `docs/onnx-external-data-decision.md` 5 節）。
 ///
-/// Windows の std にはディレクトリハンドル起点の相対オープン（`openat`
-/// 相当。`NtCreateFile` の `RootDirectory`）が無く、`File::open` は常に
-/// フルパスの `CreateFileW` になる（`FILE_FLAG_OPEN_REPARSE_POINT` が効く
-/// のは最終成分だけで、途中の junction は辿ってしまう）。そのため本
-/// モジュールは次の 3 つの手段を組み合わせて TOCTOU を閉じる
-/// （`docs/onnx-external-data-decision.md` 5 節が設計判断の正。2026-09-28
-/// codex-review 是正〈PR #2351〉で 3. を追加し、1.〜2. のみでは残っていた
-/// 「途中成分・最終ディレクトリを reparse point 化してから即座に元へ
-/// 戻す」flip-and-revert 型 TOCTOU を閉じた）:
+/// Windows の std にはディレクトリハンドル起点の相対オープンが無く、`File::open` は常にフルパスの
+/// `CreateFileW` になる（`FILE_FLAG_OPEN_REPARSE_POINT` が効くのは最終成分だけで、途中の junction は
+/// 辿る）。そのため次の 3 つを組み合わせて TOCTOU を閉じる。
 ///
-/// 1. **祖先チェーンのハンドル保持**: `base_dir`（ボリュームルートから）
-///    までの各ディレクトリ成分を開いたまま保持する（[`open_base_dir_handle`]
-///    が返す [`super::BaseDirHandle`]）。対象を rename・削除するには
-///    DELETE アクセスで開く必要があり、共有モードから `FILE_SHARE_DELETE`
-///    を外すことで保持中の成分は他プロセスから rename・削除できない。
-///    また NTFS では reparse point 化に対象ディレクトリが空であることを
-///    要求するため、保持中の次成分を含むディレクトリは reparse point 化
-///    できない。
-/// 2. **開いた直後の属性検査**: 各ハンドルを開いた直後に、そのハンドル
-///    自身（パスではない）に対する属性照会で reparse point 属性
-///    （`FILE_ATTRIBUTE_REPARSE_POINT`）を検査する。判定は
-///    `file_type().is_symlink()`（シンボリックリンク・マウントポイントの
-///    タグしか認識せず AppExecLink・cloud files 等を素通りさせる）では
-///    なく属性ビットで行う。
-/// 3. **最終ハンドルの実所在検証**（[`final_real_path`]・
-///    [`verify_final_path_within_base_dir`]）: 1.〜2. は「保持中の成分
-///    自身」の破壊的操作は防ぐが、`open_component` は途中成分・最終成分の
-///    いずれもフルパス文字列で `CreateFileW` するため、保持中（`held`）の
-///    ディレクトリであっても、共有モードが許す書き込みアクセスで
-///    別ハンドルから同一オブジェクトへ reparse タグを立てる（削除・
-///    rename を伴わないため 1. の防御が及ばない）→ 以後のフルパス文字列
-///    解決（`held` のハンドル経由ではなく毎回ファイルシステム名前空間を
-///    再解決する）がその reparse point を中間成分として追跡してしまう →
-///    事後の属性再検査（2.）が走る前に reparse タグを外して元へ戻す、
-///    という flip-and-revert には 1.〜2. だけでは対応できない
-///    （codex-review 指摘 `PRRT_kwDOTuUCJc6my2IX`・`PRRT_kwDOTuUCJc6mzcKZ`・
-///    PR #2351）。最終ファイルを開いた直後に、そのハンドル自身が実際に
-///    指しているオブジェクトの所在を `GetFinalPathNameByHandleW` で
-///    （経路文字列の再解決ではなくハンドル起点の逆引きで）取得し、
-///    `base_dir` から「想定した深さで解決されているか」という深さ数値
-///    だけでなく、**`held` 各エントリ自身の実所在（同じくハンドル起点の
-///    逆引き）と対応づけて**検証する（P0 是正・codex-review 指摘
-///    `PRRT_kwDOTuUCJc6m0J-L`・PR #2351。深さだけの比較は `base_dir`
-///    配下の同じ深さの別ディレクトリへ着地した場合を見逃す）。加えて
-///    ボリューム識別子（`file_identity`）の突き合わせで別ボリュームへの
-///    着地も拒否する。この検証はいずれもハンドルが指すオブジェクトその
-///    ものに基づくため、reparse point を事後に元へ戻しても偽装できない。
+/// 1. **祖先チェーンのハンドル保持**: ボリュームルートから `base_dir` までの各ディレクトリを開いたまま
+///    保持する（[`open_base_dir_handle`] が返す [`super::BaseDirHandle`]）。共有モードから
+///    `FILE_SHARE_DELETE` を外して rename・削除を拒み、NTFS では reparse point 化に空ディレクトリが
+///    必要なため、保持中の子を含むディレクトリは reparse point 化できない。
+/// 2. **開いた直後の属性検査**: 各ハンドル自身への属性照会で `FILE_ATTRIBUTE_REPARSE_POINT` を検査する
+///    （`file_type().is_symlink()` は AppExecLink・cloud files 等を素通りさせるため属性ビットで判定）。
+/// 3. **最終ハンドルの実所在検証**（[`final_real_path`]・[`verify_final_path_within_base_dir`]）:
+///    1.〜2. は保持中の成分の破壊的操作を防ぐが、書き込み共有の別ハンドルから reparse タグを立てて
+///    から属性再検査の前に外す flip-and-revert は防げない。そこで最終ファイルを開いた直後に、ハンドルが
+///    実際に指すオブジェクトの所在を `GetFinalPathNameByHandleW` で逆引きし、深さだけでなく `held`
+///    各エントリ自身の実所在と対応づけて検証する（深さだけでは `base_dir` 配下の同じ深さの別
+///    ディレクトリへの着地を見逃す）。ボリューム識別子（`file_identity`）の突き合わせで別ボリュームへの
+///    着地も拒否する。ハンドルが指す実体に基づくため、reparse point を元に戻しても偽装できない。
 ///
-/// 定数は Win32 SDK ヘッダ（`winnt.h`／`winbase.h`。MS Learn
-/// "CreateFileA/W"・"File Security and Access Rights"・"File Access Rights
-/// Constants"・"GetFileInformationByHandle function"・
-/// "GetFinalPathNameByHandleW function"）の値・シグネチャを手書きする。
-/// Linux の `O_*` フラグと異なり Win32 API の定数は x86_64／aarch64 で
-/// ABI が固定されアーキテクチャ間で値が変わらないため、`libc` 相当の
-/// crate を追加しない（`.claude/rules/deps-policy.md`）。定数・
-/// `OpenOptionsExt` 経由の呼び出しは std のみで `unsafe` を要しないが、
-/// 3. の実体識別（[`file_identity`]）・実所在検証
-/// （[`final_real_path`]）は std が未安定化の API
-/// （`file_index`／`volume_serial_number`〈`windows_by_handle`〉・
-/// `GetFinalPathNameByHandleW` 相当）に依存するため、kernel32.dll への
-/// 手書き `extern "system"` 宣言（`unsafe`。FFI 境界に限定。
+/// Win32 定数は x86_64／aarch64 で ABI が固定なため手書きし、`libc` 相当の crate は足さない
+/// （`.claude/rules/deps-policy.md`）。3. の [`file_identity`]・[`final_real_path`] は std が未安定化の
+/// API に依存するため、kernel32.dll への手書き `extern "system"` 宣言（`unsafe`。FFI 境界に限定。
 /// `.claude/rules/coding-rust.md`）で直接呼ぶ。
 #[cfg(windows)]
 mod win_contained_open {
@@ -1274,7 +977,7 @@ mod win_contained_open {
     // execute 系の `FILE_TRAVERSE`（`FILE_EXECUTE` と同値）を必ず含める
     // （MS Learn "File Access Rights Constants"）。一般的な ACL で
     // `FILE_TRAVERSE` が拒否される場合に `FILE_LIST_DIRECTORY` へ切り替える
-    // べきかは実機での確認事項とする（計画 §3.4。PR 申し送り）。
+    // べきかは実機での確認事項。
     const FILE_TRAVERSE: u32 = 0x0000_0020;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -1282,23 +985,11 @@ mod win_contained_open {
 
     const DIR_ACCESS_MODE: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     const DIR_SHARE_MODE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    // 最終ファイル成分にも `FILE_FLAG_BACKUP_SEMANTICS` を付ける（計画 §3.4
-    // の表は最終成分に `FILE_FLAG_OPEN_REPARSE_POINT` のみを挙げていたが、
-    // 実装時に判明した必須の追加。CVE 相当の実害ではなく起動失敗の是正）:
-    // `location` がディレクトリ・junction（ディレクトリ属性を持つ reparse
-    // point）を指す場合、`CreateFileW` は `FILE_FLAG_BACKUP_SEMANTICS`
-    // 無しでは `ERROR_ACCESS_DENIED` で **open 自体が失敗する**（MS Learn
-    // "CreateFileA/W" の Directories 節。Rust std の `File::open` がディレク
-    // トリに対して os error 5 を返す既知の挙動と同根）。open 自体が失敗
-    // すると、その後に続く「開いたハンドルの属性を見て reparse
-    // point／非ファイルとして分類する」という本モジュールの契約
-    // （`directory_as_location_is_rejected`・
-    // `junction_as_final_directory_component_is_rejected` が要求する
-    // `NotRegularFile`／`ReparsePoint`）を果たせず、単なる `Io` 拒否に
-    // 縮退してしまう。`FILE_FLAG_BACKUP_SEMANTICS` は通常ファイルの open
-    // には副作用が無い（`SeBackupPrivilege` を持たない呼び出し元でも
-    // 通常のアクセスチェックへフォールバックする）ため、最終成分にも
-    // 無条件で付与し、unix 版と同じ「まず open→属性で分類」の順序を保つ。
+    // 最終ファイル成分にも `FILE_FLAG_BACKUP_SEMANTICS` を付ける: `location` がディレクトリ・junction を
+    // 指す場合、これが無いと `CreateFileW` は `ERROR_ACCESS_DENIED` で open 自体が失敗し、「開いた
+    // ハンドルの属性を見て reparse point／非ファイルとして分類する」契約（`NotRegularFile`／
+    // `ReparsePoint`）を果たせず単なる `Io` 拒否に縮退する。通常ファイルの open には副作用が無い
+    // ため無条件に付与し、unix 版と同じ「まず open→属性で分類」の順序を保つ。
     const FINAL_CUSTOM_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
     const DIR_CUSTOM_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
 
@@ -1337,27 +1028,14 @@ mod win_contained_open {
     }
 
     // SAFETY: この `extern "system"` 宣言は kernel32.dll が公開する Win32
-    // API（`GetFileInformationByHandle`／`GetFinalPathNameByHandleW`。
-    // MS Learn "GetFileInformationByHandle function"・
-    // "GetFinalPathNameByHandleW function"）のシグネチャと一致させている
-    // （戻り値・引数の型幅・呼び出し規約 `extern "system"` は winbase.h の
-    // 宣言と 1:1 対応する）。std は `file_index`／`volume_serial_number`
-    // （`windows_by_handle`）・`GetFinalPathNameByHandleW` 相当のいずれも
-    // 1.98.1 時点で安定化していないため（本モジュール冒頭ドキュメント
-    // 参照）、新規クレートを追加せず（`.claude/rules/deps-policy.md`。
-    // kernel32.dll は Windows の全プロセスが常にリンクする基盤 DLL のため
-    // `libc`（unix 側。第 10 区分）のような動的ロードも不要）手書き
-    // `extern` で直接呼ぶ。`unsafe` は本ブロックが宣言する 2 関数の呼び
-    // 出し箇所（[`file_identity`]・[`final_real_path`]）に限定する
-    // （`.claude/rules/coding-rust.md`「`unsafe` は FFI 境界等の必要
-    // 最小限に留め、理由をコメントで明記」）。
+    // API（`GetFileInformationByHandle`／`GetFinalPathNameByHandleW`）のシグネチャ（型幅・呼び出し規約）と
+    // 1:1 で一致させている。std は
+    // `file_index`／`volume_serial_number`・`GetFinalPathNameByHandleW` 相当を未安定化のため、新規
+    // クレートを足さず（`.claude/rules/deps-policy.md`）手書き `extern` で直接呼ぶ。`unsafe` は呼び出し
+    // 箇所（[`file_identity`]・[`final_real_path`]）に限定する（`.claude/rules/coding-rust.md`）。
     //
-    // リンク依存は `#[link(name = "kernel32")]` で宣言的に明示する（イシュー
-    // #2486。`docs/onnx-external-data-decision.md` 10.2 の P2）。無指定でも
-    // std が `kernel32.lib` を暗黙にリンクするため MSVC では解決できていたが、
-    // それは std 内部実装への暗黙の依存だったため解消する。`kind` は既定
-    // （import library 経由）のままとし、`raw-dylib` は MinGW との挙動差が
-    // あるため意図的に採らない。
+    // リンク依存は `#[link(name = "kernel32")]` で宣言的に明示する（std 内部の暗黙リンクに頼らない）。
+    // `kind` は既定（import library 経由）のままとし、`raw-dylib` は MinGW との挙動差があるため採らない。
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandle(
@@ -1375,11 +1053,9 @@ mod win_contained_open {
 
     /// `file` の実体識別子（`(dwVolumeSerialNumber, nFileIndex)`。unix の
     /// `(dev, ino)` 相当）を、ハンドル自身への `GetFileInformationByHandle`
-    /// 照会で得る（経路文字列を再解決しない）。P0 是正
-    /// （codex-review 指摘 `PRRT_kwDOTuUCJc6my2Ie`・PR #2351）: `FileKey` を
-    /// 経路文字列ベースのままにすると、ハードリンク・NTFS 8.3 短縮名等の
-    /// 別名パスで同一ファイルを参照する `location` が異なるキーへ分散し、
-    /// [`super::OverlappingRegion`] 検証（区間重複検査）をすり抜けるため。
+    /// 照会で得る（経路文字列を再解決しない）。`FileKey` を経路文字列ベースにすると、ハードリンク・
+    /// NTFS 8.3 短縮名等の別名パスが異なるキーへ分散し、[`super::OverlappingRegion`] 検証（区間重複
+    /// 検査）をすり抜けるため。
     pub(super) fn file_identity(file: &File) -> io::Result<(u32, u64)> {
         // SAFETY: `handle` はこの呼び出しの生存期間中有効な `File` から
         // 取得した生ハンドル。`info` は `size_of::<ByHandleFileInformation>()`
@@ -1405,9 +1081,7 @@ mod win_contained_open {
     /// 取得する（経路文字列の再解決ではなく、ハンドルが指すオブジェクトを
     /// 起点に OS が逆引きする）。[`resolve_and_open`] が最終ファイルを
     /// 開いた直後に呼び、`base_dir` 配下へ実際に着地したことを検証する
-    /// （P0 是正 ×2。codex-review 指摘 `PRRT_kwDOTuUCJc6my2IX`・
-    /// `PRRT_kwDOTuUCJc6mzcKZ`・PR #2351。モジュール doc「TOCTOU の根拠」
-    /// 節 3. 参照）。
+    /// （モジュール doc 3. 参照）。
     fn final_real_path(file: &File) -> io::Result<PathBuf> {
         let handle = file.as_raw_handle();
         // 初回は MAX_PATH で試し、不足なら API が返す必要長へ拡張して
@@ -1445,34 +1119,18 @@ mod win_contained_open {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
-    /// `handle`（最終ファイル）が実際に `base_dir`（[`super::BaseDirHandle`]。
-    /// ボリュームルートから検証済みの祖先チェーンを保持）配下へ、`held`
-    /// （本 location 専用に開いた途中ディレクトリハンドル。`resolve_and_open`
-    /// が `parts` の走査で積む）を実際に経由して着地したことを検証する。
+    /// `handle`（最終ファイル）が実際に `base_dir`（[`super::BaseDirHandle`]。ボリュームルートから
+    /// 検証済みの祖先チェーンを保持）配下へ、`held`（本 location 専用に開いた途中ディレクトリ
+    /// ハンドル。`resolve_and_open` が `parts` の走査で積む）を実際に経由して着地したことを検証する。
     ///
-    /// **P0 是正（codex-review 指摘 `PRRT_kwDOTuUCJc6m0J-L`・PR #2351）**:
-    /// 旧実装は `real`（[`final_real_path`] が返す実所在）を `base` からの
-    /// 深さ（成分数）だけで判定していた。これは、`base_dir` 配下の
-    /// 「同じ深さの別ディレクトリ」（例: 成分 `A` を一時的に `base_dir`
-    /// 直下の別ディレクトリ `B` への junction に差し替えて最終ファイルを
-    /// 開かせ、祖先再検査（モジュール doc 2.）が走る前に `A` を元へ戻す
-    /// flip-and-revert）を見逃す。`A` は既に `held` へ積まれ保持済みの
-    /// ハンドルであり、その実体（カーネルオブジェクト）は差し替えられない
-    /// ため、`A` 自身に junction タグを立てても `held` に積んだハンドル
-    /// そのものは同じオブジェクトを指し続ける。本関数はこの性質を使い、
-    /// `held[i]` 自身の実所在（`final_real_path(&held[i])`）を
-    /// `real_path`（`handle` の実所在）の対応する深さの祖先成分列と
-    /// 突き合わせる。両者はいずれも `GetFinalPathNameByHandleW` の同一
-    /// フラグでの出力同士の比較のため、大小文字・8.3 短縮名等の表記ゆれ
-    /// （NTFS は既定で大小文字を区別しない）に依らず安全に比較できる
-    /// （`parts`〈呼び出し元が渡す生のパス文字列〉とは比較しない）。
-    /// 加えてボリューム識別子（[`file_identity`] の
-    /// `volume_serial_number`）を `handle` と `base_dir` の祖先チェーン先頭
-    /// （ボリュームルートハンドル）とで突き合わせ、ボリュームマウント
-    /// ポイント経由で別ボリュームへ着地した場合（`GetFinalPathNameByHandleW`
-    /// の `VOLUME_NAME_DOS` 出力がドライブレターの無いボリュームでどう
-    /// 振る舞うかは実機未検証のため、文字列比較だけに依存しない）も拒否
-    /// する。
+    /// `real`（[`final_real_path`] が返す実所在）を `base` からの深さだけで判定すると、`base_dir` 配下の
+    /// 同じ深さの別ディレクトリ（成分 `A` を別ディレクトリ `B` への junction に差し替えて最終ファイルを
+    /// 開かせ、祖先再検査の前に元へ戻す flip-and-revert）を見逃す。`held[i]` のハンドルは差し替えられない
+    /// 実体を指し続けるため、`held[i]` 自身の実所在（`final_real_path(&held[i])`）を `real_path` の対応する
+    /// 深さの祖先成分列と突き合わせる。両者は `GetFinalPathNameByHandleW` の同一フラグ出力同士の比較なので、
+    /// 大小文字・8.3 短縮名等の表記ゆれに依らない（呼び出し元が渡す生の `parts` とは比較しない）。
+    /// 加えて `handle` と祖先チェーン先頭（ボリュームルート）のボリューム識別子を突き合わせ、
+    /// ボリュームマウントポイント経由で別ボリュームへ着地した場合も拒否する（文字列比較だけに依存しない）。
     fn verify_final_path_within_base_dir(
         base_dir: &super::BaseDirHandle,
         held: &[File],
@@ -1558,11 +1216,8 @@ mod win_contained_open {
     pub(super) enum OpenError {
         Reparse,
         NotRegularFile,
-        /// 最終ファイルハンドルの実際の所在（[`final_real_path`]）が
-        /// `base_dir` 配下・`held` の実所在と対応する経路から外れていた
-        /// （TOCTOU 是正。[`verify_final_path_within_base_dir`] の
-        /// ドキュメント参照。codex-review 指摘 `PRRT_kwDOTuUCJc6my2IX`・
-        /// `PRRT_kwDOTuUCJc6mzcKZ`・`PRRT_kwDOTuUCJc6m0J-L`・PR #2351）。
+        /// 最終ファイルハンドルの実際の所在（[`final_real_path`]）が `base_dir` 配下・`held` の実所在と
+        /// 対応する経路から外れていた（[`verify_final_path_within_base_dir`] 参照）。
         EscapedBaseDir,
         Io(io::Error),
     }
@@ -1705,17 +1360,11 @@ mod win_contained_open {
                 }
             }
 
-            // 事後チェック（モジュール doc「TOCTOU の根拠」節 3.）: 上の
-            // 祖先再検査は「元に戻された（flip-and-revert）」reparse point
-            // 化を見逃しうる（codex-review 指摘 `PRRT_kwDOTuUCJc6my2IX`・
-            // `PRRT_kwDOTuUCJc6mzcKZ`・`PRRT_kwDOTuUCJc6m0J-L`・PR #2351）。
-            // 祖先ハンドルの属性ではなく、実際に開かれた `handle` 自身が
-            // 指すオブジェクトの所在を `GetFinalPathNameByHandleW` で
-            // 逆引きし、`held`（本 location 専用に保持中の各祖先ハンドル）
-            // 自身の実所在と対応づけて検証する（`is_within_base_dir` の
-            // 深さのみの比較では、`base_dir` 配下の同じ深さの別
-            // ディレクトリへ着地した場合を見逃すため。
-            // [`verify_final_path_within_base_dir`] のドキュメント参照）。
+            // 事後チェック（モジュール doc 3.）: 上の祖先再検査は flip-and-revert 型の reparse point 化を
+            // 見逃しうる。祖先ハンドルの属性ではなく、開かれた `handle` 自身が指すオブジェクトの所在を
+            // `GetFinalPathNameByHandleW` で逆引きし、`held` 各祖先の実所在と対応づけて検証する
+            // （深さだけの比較では同じ深さの別ディレクトリへの着地を見逃す。
+            // [`verify_final_path_within_base_dir`] 参照）。
             let real_path = final_real_path(&handle)?;
             if !verify_final_path_within_base_dir(base_dir, &held, &handle, &real_path)? {
                 return Err(OpenError::EscapedBaseDir);
@@ -1743,12 +1392,10 @@ mod win_contained_open {
 #[cfg(unix)]
 type BaseDirHandle = File;
 
-/// Windows 版（イシュー #2349）。ボリュームルートから `base_dir` までの
-/// 祖先ディレクトリのハンドル連鎖（`win_contained_open::open_base_dir_handle`
-/// が開く。`plan`・`load` を通して 1 つだけ保持する）。std に `openat`
-/// 相当（ディレクトリハンドル起点の相対オープン）が無いため、unix の
-/// ディレクトリ fd 単体とは異なり祖先全体を保持する構成になる
-/// （`win_contained_open` モジュール doc「TOCTOU の根拠」節）。
+/// Windows 版。ボリュームルートから `base_dir` までの祖先ディレクトリのハンドル連鎖
+/// （`win_contained_open::open_base_dir_handle` が開き、`plan`・`load` を通して 1 つだけ保持する）。
+/// std にディレクトリハンドル起点の相対オープンが無いため、unix の fd 単体と異なり祖先全体を保持する
+/// （`win_contained_open` モジュール doc 参照）。
 #[cfg(windows)]
 struct BaseDirHandle {
     /// `base_dir` の正規化済み verbatim 絶対パス（`Path::canonicalize` が
@@ -1793,15 +1440,11 @@ fn open_base_dir_handle(_base_dir_canonical: &Path) -> Result<BaseDirHandle, Ext
 
 /// `base_dir_file`（[`no_follow_open::open_base_dir`] が開いたディレクトリ
 /// fd）を起点に、既に検証済みの `parts`（[`validate_location_string`] の
-/// 戻り値。`plan` が呼び出し元で 1 度だけ検証し、同一 location への
-/// 2 件目以降の呼び出しをキャッシュで省略できるようにするため、検証を
-/// 呼び出し元へ分離してある）を解決してファイルを開く。経路の途中を
-/// 含めシンボリックリンクを拒否し、`openat2`／`O_NOFOLLOW` による
-/// ディレクトリハンドル連鎖オープンで「検証した経路そのもの」を開くことを
-/// 保証する（A2・P0 対応。discussion_r4119392011・イシュー #2347）。
-/// パス 1（`plan`）の初回解決と、パス 2（`load`）の読み込み用再 open の
-/// 両方から同じ `base_dir_file` を起点に呼ばれる（再 open でも経路文字列を
-/// 再解決せず、同じシンボリックリンク拒否手段を使う）。
+/// 戻り値。`plan` が 1 度だけ検証し、同一 location への 2 件目以降はキャッシュで省略できるよう
+/// 検証を呼び出し元へ分離してある）を解決してファイルを開く。経路の途中を含めシンボリックリンクを
+/// 拒否し、`openat2`／`O_NOFOLLOW` のディレクトリハンドル連鎖オープンで「検証した経路そのもの」を
+/// 開くことを保証する。パス 1（`plan`）の初回解決とパス 2（`load`）の再 open の両方が同じ
+/// `base_dir_file` を起点に呼ぶ（再 open でも経路文字列を再解決しない）。
 #[cfg(unix)]
 fn resolve_and_open(
     tensor_name: &str,
@@ -1853,12 +1496,9 @@ fn resolve_and_open(
     })
 }
 
-/// Windows 版（イシュー #2349）。[`win_contained_open::resolve_and_open`]
-/// （祖先ディレクトリのハンドル連鎖保持＋開いたハンドル自身の reparse
-/// point 属性検査による封じ込めオープン）へ委譲し、結果を
-/// [`ExternalDataError`] へ写像する。パス 1（`plan`）の初回解決と、
-/// パス 2（`load`）の読み込み用再 open の両方から同じ `base_dir_file` を
-/// 起点に呼ばれる契約は unix 版と同じ。
+/// Windows 版。[`win_contained_open::resolve_and_open`]（祖先ディレクトリのハンドル連鎖保持＋開いた
+/// ハンドル自身の reparse point 属性検査による封じ込めオープン）へ委譲し、結果を [`ExternalDataError`]
+/// へ写像する。`plan` の初回解決と `load` の再 open が同じ `base_dir_file` を起点に呼ぶ契約は unix 版と同じ。
 #[cfg(windows)]
 fn resolve_and_open(
     tensor_name: &str,
@@ -1884,11 +1524,9 @@ fn resolve_and_open(
 
 /// [`resolve_and_open`] の unix・Windows 以外向け実装。
 ///
-/// `openat`／`openat2`・Windows 封じ込めオープンのいずれの、ディレクトリ
-/// ハンドル起点でシンボリックリンク／reparse point を拒否しながら経路
-/// 解決する安全な手段も持たないため、`security.md` の A08（整合性の
-/// 迂回経路を作らない）・本 crate の fail-closed 方針（イシュー #2347
-/// タイトルのとおり external data 読み込みは fail-closed 前提）に従い、
+/// `openat`／`openat2`・Windows 封じ込めオープンのいずれの、ディレクトリハンドル起点でシンボリック
+/// リンク／reparse point を拒否しながら経路解決する安全な手段も持たないため、`security.md` の A08
+/// （整合性の迂回経路を作らない）と本 crate の fail-closed 方針に従い、
 /// **この関数は常にファイルを開かず拒否する**。
 ///
 /// `location` の文法検証（`Path::components()` 等の OS 非依存な範囲）は
@@ -1943,7 +1581,7 @@ fn element_size(tensor_name: &str, data_type: i32) -> Result<u64, GraphError> {
 }
 
 /// 要素数 `count` の空 `Vec<T>` を失敗可能確保（`try_reserve_exact`）で
-/// 用意する（PR #2348 codex P0 是正。security.md A04）。
+/// 用意する（security.md A04）。
 ///
 /// external data 由来の長さは `plan` で `max_total_bytes` 以内に抑えられて
 /// いるが、既定上限（64 GiB）は利用可能メモリを超えうるため、`vec![..; n]`・
@@ -1998,10 +1636,9 @@ fn alloc_region_buf(tensor_name: &str, length: u64) -> Result<Vec<u8>, ExternalD
 /// 残りファイル長を基に追加確保しうるため、上限を `length` に縛る `Take`
 /// を必ず挟む。
 ///
-/// 読み込めたバイト数が `length` に満たない（照合通過直後〜読み込みの間に
-/// truncate された等）場合は、旧実装（`read_exact`）と同じ
-/// `ExternalDataError::Io { kind: UnexpectedEof }` で fail-closed に拒否する
-/// （モジュール doc「TOCTOU の論拠」節の契約を維持）。
+/// 読み込めたバイト数が `length` に満たない（照合通過直後〜読み込みの間に truncate された等）場合は
+/// `ExternalDataError::Io { kind: UnexpectedEof }` で fail-closed に拒否する（モジュール doc の TOCTOU
+/// の契約）。
 fn read_region<R: Read>(
     file: &mut R,
     tensor_name: &str,
@@ -2023,9 +1660,8 @@ fn read_region<R: Read>(
     Ok(buf)
 }
 
-/// external data から inline 化した initializer 1 件を、失敗可能確保で
-/// `RawTensor` へ復号する（`build_graph_with_external_data` 専用。PR #2348
-/// codex P0 是正）。
+/// external data から inline 化した initializer 1 件を、失敗可能確保で `RawTensor` へ復号する
+/// （`build_graph_with_external_data` 専用）。
 ///
 /// `graph::decode_tensor`（バイト列入口と共有。A6 により 1 バイトも変更
 /// しない）は `collect` による無条件確保で要素 Vec を作るため、external
@@ -2099,26 +1735,17 @@ fn try_decode_le<const N: usize, T>(
         .map_err(|f| GraphError::ExternalData(alloc_failure_to_external(f)))
 }
 
-/// `file_ids`（`plan` 内。区間の重複検査もこのキーで畳み込んだファイル単位で行う）のファイル識別キー。overlap 検出・
-/// distinct ファイル数の計数が「同一ファイル実体」を正しく畳み込めるよう、
-/// パス文字列ではなくファイルの実体識別子を使う（Cursor Bugbot 指摘・
-/// PR #2348 review thread `PRRT_kwDOTuUCJc6mkYTr`: `base_dir.join(location)` という `location` の
-/// 生文字列連結をキーにすると、`Path` の `Eq`/`Hash` はコンポーネント
-/// 単位のため `foo.data`／`./foo.data` の表記ゆれ自体は畳み込まれるが、
-/// ハードリンクのように**文字列としても正規化後の経路としても異なるが
-/// 実体は同一のファイル**は別キーになり overlap 検出をすり抜ける。
-/// dev/ino をキーにすることでこの実体単位の同一性を保証する）。Windows も
-/// 同じ理由でパスベースキーを廃止した（P0 是正。codex-review 指摘
-/// `PRRT_kwDOTuUCJc6my2Ie`・PR #2351: ハードリンク・NTFS 8.3 短縮名等の
-/// 別名パスで同一ファイルを参照されると、パスベースキーでは別ファイル
-/// 扱いになり `OverlappingRegion` 検証をすり抜けていた）。
+/// `file_ids`（`plan` 内。区間の重複検査もこのキーで畳み込んだファイル単位で行う）のファイル識別キー。
 ///
-/// newtype（`(u64, u64)`／`(u32, u64)`／`PathBuf` の型エイリアスではなく
-/// 専用構造体）にする理由: 型エイリアスのままだと cfg ごとに `Copy` 性が
-/// 変わり（`(u64, u64)`／`(u32, u64)` は `Copy`・`PathBuf` は非 `Copy`）、
-/// 複数箇所で必要な `.clone()` が環境依存で clippy `clone_on_copy`
-/// （`-D warnings` 対象）に触れて `#[allow]` が要った。`Clone` のみ導出する
-/// newtype にすることで、どの cfg でも `.clone()` が常に非自明な複製と
+/// overlap 検出・distinct ファイル数の計数が「同一ファイル実体」を正しく畳み込めるよう、パス文字列
+/// ではなくファイルの実体識別子（unix は dev/ino）を使う。パス文字列キーではハードリンクのように
+/// 文字列としても正規化後の経路としても異なるが実体は同一のファイルが別キーになり、overlap 検出を
+/// すり抜ける。Windows もハードリンク・NTFS 8.3 短縮名等の別名パスに対して同じ理由でパスベースキーを
+/// 使わない。
+///
+/// 型エイリアスではなく newtype にする理由: エイリアスだと cfg ごとに `Copy` 性が変わり
+/// （`(u64, u64)`／`(u32, u64)` は `Copy`・`PathBuf` は非 `Copy`）、`.clone()` が環境依存で clippy
+/// `clone_on_copy`（`-D warnings`）に触れる。`Clone` のみ導出する newtype にすると、どの cfg でも `.clone()` が常に非自明な複製と
 /// なり `#[allow]` そのものが不要になる（レビュー指摘: `#[allow(clippy::
 /// clone_on_copy)]` を型設計で解消する）。
 #[cfg(unix)]
@@ -2261,11 +1888,9 @@ type Plan = (
 );
 
 /// パス 1: 全 external テンソルを検証する（ファイル内容は読まない）。
-/// 検証済みの読み込み計画・distinct location ごとの識別情報
-/// （`FileKey`・ファイル長）・`base_dir` ハンドルを返す。external data
-/// ファイルのハンドルは location ごとに開いて `fstat` した直後に close
-/// し、戻り値にも含めない（同時保持 fd 数をファイル数に依存させない。
-/// PR #2348 codex P1 是正）。
+/// 検証済みの読み込み計画・distinct location ごとの識別情報（`FileKey`・ファイル長）・`base_dir`
+/// ハンドルを返す。external data ファイルのハンドルは location ごとに開いて `fstat` した直後に close
+/// し、戻り値にも含めない（同時保持 fd 数をファイル数に依存させない）。
 fn plan(
     model: &ModelProto,
     base_dir_canonical: &Path,
@@ -2285,40 +1910,26 @@ fn plan(
         }
     }
 
-    // `base_dir` のディレクトリ fd は遅延で 1 度だけ開き、以後の全テンソル
-    // が `resolve_and_open` 経由でこの fd を再利用する（呼び出しごとに
-    // 開き直さない）。external なテンソルが 1 件も無いモデル（`from_path`
-    // 経由の通常モデル import を含む）では一切開かない: `std::fs::read`
-    // は親ディレクトリの実行〈x〉権限のみを要求するのに対し
-    // `open(O_DIRECTORY)` は読み取り〈r〉権限を要求するため、無条件に
-    // 開くと「実行のみ許可のディレクトリに置かれた external data 非使用
-    // モデル」が `from_path` で読めなくなる後退を招く（advisor 指摘）。
-    // 非 unix の `BaseDirHandle` は何も開かないマーカーで、
-    // `resolve_and_open` が常に拒否する。パス 2（`load`）の再 open も同じ
-    // ハンドルを起点にするため、戻り値としてそのまま返す。
+    // `base_dir` のディレクトリ fd は遅延で 1 度だけ開き、以後の全テンソルが `resolve_and_open` 経由で
+    // 再利用する。external なテンソルが 1 件も無いモデルでは一切開かない: `std::fs::read` は親
+    // ディレクトリの実行〈x〉権限のみを要求するが `open(O_DIRECTORY)` は読み取り〈r〉権限を要求する
+    // ため、無条件に開くと「実行のみ許可のディレクトリに置かれた external data 非使用モデル」が
+    // `from_path` で読めなくなる。非 unix の `BaseDirHandle` は何も開かないマーカー。パス 2 の再 open も
+    // 同じハンドルを起点にするため、戻り値としてそのまま返す。
     let mut base_dir_file: Option<BaseDirHandle> = None;
 
-    // 正規化済み location（`Path::components()` の `Normal` 列。
-    // `validate_location_string` の戻り値から再構築した相対パス）から
-    // 既に解決済みの `locations` の添字へのキャッシュ。**同一の location
-    // 文字列**を複数のテンソルが参照する通常の分割形式（1 ファイルを
-    // initializer 群が共有する構成）で、2 件目以降の `resolve_and_open`
-    // （`openat2` 等のシステムコール）を省略し、パス 2 でもその location を
-    // 1 回の再 open でまとめて読めるようにするために使う。安全性は変え
-    // ない: 異なる location 文字列がハードリンク等で同一実体を指す場合は、
-    // このキャッシュではヒットせず必ず個別に開いて `file_key_for`
-    // （dev/ino）で判定する既存の畳み込み・overlap 検出をそのまま経由する
-    // （レビュー対応。#2347）。
+    // 正規化済み location（`Path::components()` の `Normal` 列）から解決済み `locations` の添字への
+    // キャッシュ。**同一の location 文字列**を複数テンソルが参照する通常の分割形式で、2 件目以降の
+    // `resolve_and_open` を省略し、パス 2 でも 1 回の再 open でまとめて読めるようにする。安全性は
+    // 変えない: 異なる location 文字列がハードリンク等で同一実体を指す場合はヒットせず、必ず個別に
+    // 開いて `file_key_for`（dev/ino）の畳み込み・overlap 検出を経由する。
     let mut location_cache: HashMap<PathBuf, usize> = HashMap::new();
     let mut locations: Vec<PlannedLocation> = Vec::new();
 
-    // distinct なファイル実体（`FileKey`）→ 初出順のファイル番号。
-    // `file_ids.len()` が `max_external_files` の判定に使う distinct 数で、
-    // ハンドルは保持しない（旧構成の `files: HashMap<FileKey, OpenFile>` を
-    // 置き換えた。PR #2348 codex P1 是正）。ファイル番号は
-    // `regions_by_file` の添字であり、ループ後の重複区間検査をファイルの
-    // 初出順に行うことで報告するペアを決定的にする（`HashMap` の反復順に
-    // 依存させない）。
+    // distinct なファイル実体（`FileKey`）→ 初出順のファイル番号。`file_ids.len()` が
+    // `max_external_files` の判定に使う distinct 数で、ハンドルは保持しない。ファイル番号は
+    // `regions_by_file` の添字で、重複区間検査を初出順に行うことで報告するペアを決定的にする
+    // （`HashMap` の反復順に依存させない）。
     let mut file_ids: HashMap<FileKey, usize> = HashMap::new();
     let mut regions_by_file: Vec<Vec<Region>> = Vec::new();
     let mut entries: Vec<LoadPlanEntry> = Vec::new();
@@ -2407,11 +2018,9 @@ fn plan(
                 tensor_name: tensor_name.clone(),
             })?;
 
-        // `file_key`／`file_len` の解決。location キャッシュがヒットした
-        // 場合はパス 1 で既に記録した識別情報を再利用し、このテンソルの
-        // ためには一切 open しない。ミスした場合のみ安全 open →
-        // ハンドル自身の `fstat` で `FileKey`・長さを記録 → 直ちに close
-        // する（ハンドルはどこにも格納しない。PR #2348 codex P1 是正）。
+        // `file_key`／`file_len` の解決。location キャッシュがヒットした場合は記録済みの識別情報を
+        // 再利用して open しない。ミスした場合のみ安全 open → ハンドル自身の `fstat` で `FileKey`・
+        // 長さを記録 → 直ちに close する（ハンドルはどこにも格納しない）。
         let (location_idx, file_key, file_len): (usize, FileKey, u64) = {
             // 最初の external テンソルに到達した時点でのみ `base_dir` の
             // ハンドルを開く（上のコメント参照。遅延オープン）。
@@ -2524,13 +2133,10 @@ fn plan(
             ));
         }
 
-        // distinct ファイル数の上限検査（A04）: `max_total_bytes` はバイト
-        // 数のみを制限するため、サイズ 0 のテンソルを大量の異なるファイルへ
-        // 分散させると合計サイズは 0 のままファイルハンドルだけが増え、
-        // プロセスの fd 上限に達しうる（#2347 P0 是正・PR #2348 コード
-        // レビュー対応・PRRT_kwDOTuUCJc6mlxhy）。`file_key` が既知の実体で
-        // なければ、`file_ids` へ登録する前にここで拒否する（ハンドルは
-        // 上で既に close 済みのため、この判定自体は fd を消費しない）。
+        // distinct ファイル数の上限検査（A04）: `max_total_bytes` はバイト数のみを制限するため、サイズ 0
+        // のテンソルを大量の異なるファイルへ分散させると合計サイズは 0 のままハンドルだけが増え、fd 上限に
+        // 達しうる。`file_key` が既知の実体でなければ、`file_ids` へ登録する前にここで拒否する
+        // （ハンドルは上で close 済みのため、この判定自体は fd を消費しない）。
         let file_id = match file_ids.get(&file_key) {
             Some(&id) => id,
             None => {
@@ -2548,18 +2154,12 @@ fn plan(
             }
         };
 
-        // 同一ファイル内の読み込み区間はここでは収集だけ行い、重複判定は
-        // 全テンソルの計画後に [`find_overlap`] でまとめて行う（codex P0
-        // 是正。旧実装はテンソルごとに同一ファイルの既存区間を全走査して
-        // おり、1 ファイルへ重ならない短い区間を多数並べた入力で O(n²) に
-        // なった。`max_external_files` は同一ファイルを 1 件としか数えず、
-        // `max_total_bytes` も短い区間の合計しか制限しないため、上限では
-        // 抑えられない）。`length == 0` のテンソル（1 バイトも読まない）は
-        // 区間としての幅を持たないため対象外とする（`offset` がファイル長
-        // 以内であることは上の `end > file_len` 検査で既に検証済み。
-        // レビュー対応: 0 バイト読み込みが既存区間の内側の offset を指す
-        // だけで誤って `OverlappingRegion` になっていた不具合の是正。
-        // #2347）。
+        // 同一ファイル内の読み込み区間はここでは収集だけ行い、重複判定は全テンソルの計画後に
+        // [`find_overlap`] でまとめて行う（テンソルごとの全走査は、1 ファイルへ重ならない短い区間を
+        // 多数並べた入力で O(n²) になる。`max_external_files` も `max_total_bytes` も抑えられない）。
+        // `length == 0` のテンソルは区間としての幅を持たないため対象外とする（`offset` がファイル長
+        // 以内であることは上の `end > file_len` 検査で検証済み。0 バイト読み込みが既存区間の内側を
+        // 指すだけで `OverlappingRegion` にしないため）。
         if length > 0 {
             regions_by_file
                 .get_mut(file_id)
@@ -2618,8 +2218,8 @@ struct Region {
     entry_idx: usize,
 }
 
-/// 同一ファイルの区間集合から重なり合う 2 区間を 1 組探す（O(n log n)。
-/// codex P0 是正）。見つかれば `(後側の entry_idx, 既存側の entry_idx)` を
+/// 同一ファイルの区間集合から重なり合う 2 区間を 1 組探す（O(n log n)）。見つかれば
+/// `(後側の entry_idx, 既存側の entry_idx)` を
 /// 返す。
 ///
 /// `(offset, entry_idx)` の昇順にソートしてから走査し、それまでに現れた
@@ -2653,8 +2253,7 @@ fn find_overlap(regions: &mut [Region]) -> Option<(usize, usize)> {
 /// 開いたハンドル自身の `FileKey`・[`FileSnapshot`] をパス 1 の記録と
 /// 照合（[`ensure_unchanged`]。各区間の読み込み直前にも再照合）→
 /// その location を参照する全テンソルの区間だけを読む → close」を 1 件
-/// ずつ逐次に行い、同時に開く external data ファイルは常に 1 つに保つ
-/// （PR #2348 codex P1 是正。モジュール doc「ハンドル非保持の構成」節）。
+/// ずつ逐次に行い、同時に開く external data ファイルは常に 1 つに保つ。
 /// 照合の不一致は [`ExternalDataError::FileChangedDuringLoad`]、再 open
 /// 自体の失敗（削除による `NotFound`・シンボリックリンクへの差し替え等）は
 /// パス 1 と同じ variant（`Io`／`InvalidLocation`）、照合通過直後〜
@@ -2750,14 +2349,11 @@ fn load(
                 .file
                 .seek(SeekFrom::Start(entry.offset))
                 .map_err(|e| GraphError::ExternalData(io_error(&entry.tensor_name, &e)))?;
-            // 区間バッファは失敗可能確保で用意する（PR #2348 codex P0 是正。
-            // 旧実装の `vec![0u8; buf_len]` は確保失敗でプロセスが abort
-            // しえた。`max_total_bytes` 以内でも既定 64 GiB は利用可能
-            // メモリを超えうる）。`usize` へ変換できない長さ・`isize::MAX`
-            // 超の長さも確保前に `AllocationFailed` で拒否し、読み込み不足は
-            // 旧実装と同じ `Io { kind: UnexpectedEof }` になる
-            // （[`read_region`]）。確保は上の照合を通過した後に限る
-            // （変化を検知したファイルのためには確保しない）。
+            // 区間バッファは失敗可能確保で用意する（`max_total_bytes` 以内でも既定 64 GiB は利用可能
+            // メモリを超えうる）。`usize` へ変換できない長さ・`isize::MAX` 超の長さも確保前に
+            // `AllocationFailed` で拒否し、読み込み不足は `Io { kind: UnexpectedEof }` になる
+            // （[`read_region`]）。確保は上の照合を通過した後に限る（変化を検知したファイルのためには
+            // 確保しない）。
             let buf = read_region(&mut opened.file, &entry.tensor_name, entry.length)
                 .map_err(GraphError::ExternalData)?;
             let slot = out.get_mut(entry_idx).ok_or(GraphError::ExternalData(
@@ -2875,26 +2471,19 @@ fn resolve_external_data_slots(
     Ok(slots)
 }
 
-/// `ModelProto` を複製し external data を inline 化してから内部グラフを
-/// 構築する新しい import 入口（イシュー #2347）。`base_dir` は external な
-/// `location` の解決基点。
+/// `ModelProto` を複製し external data を inline 化してから内部グラフを構築する import 入口。
+/// `base_dir` は external な `location` の解決基点。
 ///
-/// external テンソルが 1 件も無いモデルは、従来どおりバイト列入口と同じ
-/// `graph::build_graph` へそのまま渡す（`resolve_external_data` は
-/// external テンソルが 0 件なら `raw_data` を一切書き換えない）。
+/// external テンソルが 1 件も無いモデルは、バイト列入口と同じ `graph::build_graph` へそのまま渡す
+/// （`resolve_external_data` は external テンソルが 0 件なら `raw_data` を書き換えない）。
 ///
-/// external テンソルを 1 件以上持つモデルは、複製を所有権ごと
-/// `graph::build_graph_owned` へ渡す（PR #2348 codex P0 是正）。
-/// `build_graph` と同じ検証（sparse 拒否・initializer 名重複・トポロジ・
-/// グラフ出力）を同じ順序で行いつつ、(a) external 由来の initializer は
-/// `try_decode_external_initializer` で失敗可能確保により復号し、raw を
-/// 復号直後に解放する（`graph::decode_tensor` の `collect` による無条件確保
-/// ＝確保失敗時の abort を external 由来の巨大テンソルで踏まない。
-/// `decode_tensor` 自体は A6 により変更しない）、(b) inline の initializer
-/// は従来どおり `decode_tensor` で復号する（入力バイト列長で有界）、
-/// (c) ノード列は clone せず move する（external 由来の Constant 属性
-/// テンソルの `raw_data` を 2 重に持たない）。結果の `Graph` は
-/// `resolve_external_data` → `build_graph` の旧経路と同一（統合テスト
+/// external テンソルを 1 件以上持つモデルは、複製を所有権ごと `graph::build_graph_owned` へ渡す。
+/// `build_graph` と同じ検証（sparse 拒否・initializer 名重複・トポロジ・グラフ出力）を同じ順序で
+/// 行いつつ、(a) external 由来の initializer は `try_decode_external_initializer` で失敗可能確保に
+/// より復号して raw を直後に解放する（`decode_tensor` の無条件確保が巨大テンソルで abort するのを
+/// 避ける。`decode_tensor` 自体は変更しない）、(b) inline の initializer は `decode_tensor` で復号する
+/// （入力バイト列長で有界）、(c) ノード列は move し、Constant 属性テンソルの `raw_data` を 2 重に
+/// 持たない。結果の `Graph` は `resolve_external_data` → `build_graph` と同一（統合テスト
 /// `owned_build_matches_resolve_then_build_graph` で固定）。
 pub fn build_graph_with_external_data(
     model: &ModelProto,
@@ -2926,16 +2515,8 @@ pub fn build_graph_with_external_data(
     })
 }
 
-/// `no_follow_open` の 2 方式（Linux 限定 `openat2` と unix 全般の逐次
-/// `openat(O_NOFOLLOW)` フォールバック）を直接呼び出す単体テスト。
-/// `resolve_and_open` は Linux では既定で `openat2` 側を優先するため、
-/// `openat2` が未対応（`ENOSYS`／`EPERM`）にならない通常の開発・CI 環境
-/// では統合テスト（`tests/onnx_external_data.rs`）だけではフォールバック
-/// 関数（`open_chain_component_walk`）自体が実行されない。ここで両関数を
-/// 直接呼び、フォールバック経路も独立して検証する。
-/// [`find_overlap`]（同一ファイル内の区間重複検査。codex P0 是正で
-/// O(n log n) のソート＋走査へ置き換えた）の単体テスト。ファイル I/O を
-/// 伴わないため全プラットフォームで実行する。
+/// [`find_overlap`]（同一ファイル内の区間重複検査。O(n log n) のソート＋走査）の単体テスト。
+/// ファイル I/O を伴わないため全プラットフォームで実行する。
 #[cfg(test)]
 mod overlap_tests {
     use super::{Region, find_overlap};
@@ -3001,10 +2582,9 @@ mod overlap_tests {
         assert_eq!(find_overlap(&mut x), Some((1, 0)));
     }
 
-    /// 1 ファイルに重ならない長さ 1 の区間を多数（逆順で）並べても重なり
-    /// なしと判定する（旧実装の O(n²) 全走査では 20 万件で約 2×10^10 回の
-    /// 比較になる規模。ソート＋1 回の走査で完了することを、件数を大きく
-    /// 取って通ること自体で確認する。実時間の閾値判定はしない）。
+    /// 1 ファイルに重ならない長さ 1 の区間を多数（逆順で）並べても重なりなしと判定する（O(n²) の
+    /// 全走査なら 20 万件で約 2×10^10 回の比較になる規模。件数を大きく取って通ること自体で確認し、
+    /// 実時間の閾値判定はしない）。
     #[test]
     fn many_non_overlapping_unit_regions_are_accepted() {
         const N: usize = 200_000;
@@ -3016,6 +2596,9 @@ mod overlap_tests {
     }
 }
 
+/// `no_follow_open` の 2 方式（Linux 限定 `openat2` と unix 全般の逐次 `openat(O_NOFOLLOW)`）を直接
+/// 呼び出す単体テスト。通常の環境では `openat2` が優先され、フォールバック関数
+/// （`open_chain_component_walk`）自体が実行されないため、両関数を直接呼んで独立に検証する。
 #[cfg(all(test, unix))]
 mod tests {
     use std::ffi::OsStr;
@@ -3099,11 +2682,10 @@ mod tests {
         }
     }
 
-    // --- パス 1／パス 2 間の差し替え検知（PR #2348 security-auditor P2-1） ---
+    // --- パス 1／パス 2 間の差し替え検知 ---
     //
-    // `plan` と `load` の間に割り込めるのは内部関数を直接呼べる本単体
-    // テストだけのため、ここで検査する（統合テスト `tests/
-    // onnx_external_data.rs` は公開入口しか呼べない）。
+    // `plan` と `load` の間に割り込めるのは内部関数を直接呼べる本単体テストだけのため、ここで検査する
+    // （統合テスト `tests/onnx_external_data.rs` は公開入口しか呼べない）。
 
     use super::{
         ExternalDataError, ExternalDataOptions, FileSnapshot, ensure_unchanged, load, plan,
@@ -3135,11 +2717,10 @@ mod tests {
         }
     }
 
-    /// `ensure_unchanged` は全フィールド一致のときだけ通し、長さ・dev・
-    /// ino・ctime（秒／ナノ秒）・mtime（秒／ナノ秒）のいずれか 1 つでも
-    /// 異なれば `FileChangedDuringLoad` で拒否する。とくに dev/ino・長さが
-    /// 一致し ctime だけが異なるケース（unlink → 同じ長さで再作成 → inode
-    /// 番号再利用）を拒否することが P2-1 是正の要である。
+    /// `ensure_unchanged` は全フィールド一致のときだけ通し、長さ・dev・ino・ctime（秒／ナノ秒）・
+    /// mtime（秒／ナノ秒）のいずれか 1 つでも異なれば `FileChangedDuringLoad` で拒否する。とくに
+    /// dev/ino・長さが一致し ctime だけが異なるケース（unlink → 同じ長さで再作成 → inode 番号再利用）
+    /// の拒否が要である。
     #[test]
     fn ensure_unchanged_rejects_any_single_field_difference() {
         let planned = base_snapshot();
@@ -3311,11 +2892,9 @@ mod tests {
         );
     }
 
-    /// `plan` で検証済みの計画の `length` を `isize::MAX + 1` へ書き換えて
-    /// `load` へ渡すと、区間バッファを確保しようとする前に
-    /// `AllocationFailed` で拒否される（PR #2348 codex P0 是正。旧実装の
-    /// `vec![0u8; n]` は同じ入力で abort しえた）。`plan` の上限検査を
-    /// 通過した後の `load` 単体の確保経路を、実確保せずに検証する。
+    /// `plan` で検証済みの計画の `length` を `isize::MAX + 1` へ書き換えて `load` へ渡すと、区間
+    /// バッファを確保しようとする前に `AllocationFailed` で拒否される（`plan` の上限検査を通過した後の
+    /// `load` 単体の確保経路を、実確保せずに検証する）。
     #[test]
     fn load_rejects_unallocatable_length_as_allocation_failed() {
         let dir = UnitTestDir::new("load-alloc");
@@ -3341,9 +2920,8 @@ mod tests {
 
 /// 失敗可能確保のヘルパ（[`try_alloc_vec`]・[`alloc_region_buf`]・
 /// [`read_region`]）と、external 由来 initializer の失敗可能復号
-/// （[`try_decode_external_initializer`]）の単体テスト（PR #2348 codex P0
-/// 是正）。数十 GiB の実確保は CI で危険なため行わず、`isize::MAX` 超の
-/// 要求（`try_reserve_exact` がアロケータを呼ばずに `CapacityOverflow` で
+/// （[`try_decode_external_initializer`]）の単体テスト。数十 GiB の実確保は CI で危険なため行わず、
+/// `isize::MAX` 超の要求（`try_reserve_exact` がアロケータを呼ばずに `CapacityOverflow` で
 /// 失敗する）で失敗経路を決定的に検証する。ファイル I/O を伴わないため全
 /// プラットフォームで実行する。
 #[cfg(test)]
@@ -3408,8 +2986,7 @@ mod alloc_tests {
         }
     }
 
-    /// 読み込めたバイト数が要求に満たない（truncate 等）場合は、旧実装の
-    /// `read_exact` と同じ `Io { kind: UnexpectedEof }` で拒否する。
+    /// 読み込めたバイト数が要求に満たない（truncate 等）場合は `Io { kind: UnexpectedEof }` で拒否する。
     #[test]
     fn read_region_short_read_is_unexpected_eof() {
         let mut cur = std::io::Cursor::new(vec![1u8, 2, 3]);

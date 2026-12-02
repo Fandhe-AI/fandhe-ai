@@ -1,37 +1,23 @@
-//! テンソル本体（宣言長・dims の積で巨大化しうるバッファ）の失敗可能確保
-//! ヘルパ群（PR #2348 codex P0 是正。security.md A04）。
+//! テンソル本体（宣言長・dims の積で巨大化しうるバッファ）の失敗可能確保ヘルパ群
+//! （security.md A04）。
 //!
-//! ## 役割・呼び出し文脈
+//! external data 由来のテンソルは `.onnx` 本体が小さくても `max_total_bytes`（既定 64 GiB）
+//! まで宣言でき、メモリを超えうる。`vec![..; n]`・`with_capacity`・`collect`・`clone` の
+//! 無条件確保は失敗時にプロセスを abort させるため、テンソル本体を扱う次の経路は
+//! `Vec::try_reserve_exact` ベースのヘルパを経由し、失敗を [`AllocFailure`] として
+//! 各モジュールの型付きエラーへ写像する（`docs/onnx-external-data-decision.md` 4.3 節）:
 //!
-//! external data（`external_data`）由来のテンソルは `.onnx` 本体が小さくても
-//! `max_total_bytes`（既定 64 GiB）まで宣言でき、利用可能メモリを超えうる。
-//! `vec![..; n]`・`Vec::with_capacity(n)`・`collect`・`clone` のような無条件
-//! 確保は失敗時に `handle_alloc_error` でプロセスを abort させるため、テンソル
-//! 本体を扱う次の経路はすべて本モジュールの `Vec::try_reserve_exact` ベースの
-//! ヘルパを経由し、失敗を [`AllocFailure`] として呼び出し元の型付きエラーへ
-//! 写像する（`docs/onnx-external-data-decision.md` 4.3 節の洗い出し表）:
+//! - 読み込み: `external_data::load` の区間バッファ・initializer の復号
+//!   （[`try_alloc_vec`]・[`decode_le_into`]。`ExternalDataError::AllocationFailed`）
+//! - 実行: `interp::run` の initializer 複製（[`try_clone_slice`]）・`Constant` 属性テンソルの
+//!   復号（[`try_decode_tensor`]）。`onnx::autograd` も同様（`InterpError::AllocationFailed`）
+//! - export: `export::build_model_proto` のノード列複製（[`try_clone_nodes`]）・
+//!   initializer のバイト列化（`ExportError::AllocationFailed`）
 //!
-//! - 読み込み経路: `external_data::load` の区間バッファ・external 由来
-//!   initializer の復号（[`try_alloc_vec`]・[`decode_le_into`]。
-//!   `ExternalDataError::AllocationFailed` へ写像）
-//! - 実行経路: `interp::run` が実行ごとに initializer を実行時値へ複製する
-//!   処理（[`try_clone_slice`]）・`Constant` 属性テンソルの復号
-//!   （[`try_decode_tensor`]）。`onnx::autograd` の同じ 2 箇所も同様
-//!   （`InterpError::AllocationFailed` へ写像）
-//! - export 経路: `export::build_model_proto` のノード列複製
-//!   （[`try_clone_nodes`]）・initializer のバイト列化
-//!   （`ExportError::AllocationFailed` へ写像）
-//!
-//! 演算カーネル（`ops::*`・`interp_device`・`interp_ext`）の出力確保は一般の
-//! 推論メモリであり本モジュールの対象外（同表）。
-//!
-//! ## 数値不変
-//!
-//! 本モジュールのヘルパは確保方式だけを変え、書き込む値は無条件確保版と
-//! 同一（`clone` と同じ要素列・`graph::decode_tensor` と同じリトル
-//! エンディアン変換）。[`try_decode_tensor`] と `graph::decode_tensor` の
-//! 出力・エラー variant の一致は単体テストで固定する（`decode_tensor` 自体は
-//! イシュー #2347 A6 により変更しない）。
+//! 演算カーネル（`ops::*`・`interp_device`・`interp_ext`）の出力確保は対象外。
+//! ヘルパは確保方式だけを変え、書き込む値は無条件確保版と同一（`graph::decode_tensor` と
+//! 同じリトルエンディアン変換）。[`try_decode_tensor`] との出力・エラー variant の一致は
+//! 単体テストで固定する。
 
 use super::graph::{self, GraphError, RawTensor};
 use super::proto::{AttributeProto, NodeProto, TensorProto, data_type};
@@ -97,8 +83,7 @@ pub(crate) enum TryDecodeError {
 }
 
 /// `TensorProto` を `RawTensor` へ復号する `graph::decode_tensor` の
-/// 失敗可能確保版（実行経路の `Constant` 属性テンソル用。PR #2348 codex P0
-/// 是正）。`alloc_label` は確保失敗時の診断名（`Constant` 属性テンソルは
+/// 失敗可能確保版（実行経路の `Constant` 属性テンソル用）。`alloc_label` は確保失敗時の診断名（`Constant` 属性テンソルは
 /// `name` が空のことが多いため呼び出し元がノード名等で補う）。
 ///
 /// 対象は要素 Vec が dims の積（＝ external data の宣言長）に比例して
