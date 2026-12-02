@@ -457,12 +457,10 @@ fn symlink_intermediate_component_is_rejected() {
 /// symlink が `base_dir` の**外**（別の一時ディレクトリ）を指していても、
 /// ターゲットへ到達する前に「経路成分がシンボリックリンクである」こと
 /// 自体で拒否されることを確認する（aarch64 Linux の `openat` フラグ定数
-/// 取り違えバグ類型の回帰テスト。イシュー #2347。旧手書き定数実装では
-/// aarch64 で `O_NOFOLLOW`/`O_DIRECTORY` の値が x86 の値のまま化けており
-/// シンボリックリンク拒否自体が機能していなかった——本テストはターゲット
-/// の中身ではなく拒否理由〈`LocationRejectReason::Symlink`〉と、
-/// `base_dir` 外のファイル内容が読み込み結果に混入しないことの両方を
-/// 検査することで、この類型のプラットフォーム定数バグを再発検知する）。
+/// 取り違えバグ類型の回帰テスト。ターゲットの中身ではなく拒否理由
+/// 〈`LocationRejectReason::Symlink`〉と、`base_dir` 外のファイル内容が読み込み結果に
+/// 混入しないことの両方を検査し、プラットフォーム定数バグ〈`O_NOFOLLOW`/`O_DIRECTORY` の値の誤り〉
+/// を検知する）。
 #[cfg(unix)]
 #[test]
 fn symlink_escaping_base_dir_via_absolute_target_is_rejected() {
@@ -759,8 +757,7 @@ fn external_file_count_limit_is_enforced() {
     // サイズ 0 のテンソルを別々の空ファイルへ分散させても
     // `max_total_bytes`（合計バイト数）はすり抜けるため、distinct ファイル
     // 数の上限（`max_external_files`）で拒否されることを確認する
-    // （A04 資源枯渇対策。PR #2348 コードレビュー対応・
-    // PRRT_kwDOTuUCJc6mlxhy）。
+    // （A04 資源枯渇対策）。
     let dir = TempDir::new("file-count-limit");
     dir.write_file("a.data", &[]);
     dir.write_file("b.data", &[]);
@@ -835,14 +832,12 @@ fn external_file_count_limit_allows_shared_file_reuse() {
     assert_eq!(graph.initializers.len(), 2);
 }
 
-// --- fd 予算（PR #2348 codex P1 是正の回帰テスト） ---
+// --- fd 予算 ---
 
 /// fd 予算テストで参照させる distinct な external data ファイル数。子
 /// プロセスの fd soft limit（[`FD_BUDGET_SOFT_LIMIT`]）を大きく上回り、
-/// かつ既定の `max_external_files`（4096）以内の本数にする: 旧構成（パス 1
-/// で開いたハンドルをすべて保持）ならこの本数で確実に `EMFILE`
-/// （`ExternalDataError::Io`）になり、`TooManyExternalFiles` には
-/// 到達しない。
+/// かつ既定の `max_external_files`（4096）以内の本数にする（開いたハンドルをすべて保持する
+/// 実装ならこの本数で `EMFILE`〈`ExternalDataError::Io`〉になる）。
 #[cfg(unix)]
 const FD_BUDGET_FILE_COUNT: usize = 512;
 
@@ -959,9 +954,8 @@ fn many_small_external_files_load_with_bounded_open_handles() {
 }
 
 /// [`many_small_external_files_load_with_bounded_open_handles`] を、fd の
-/// soft limit を [`FD_BUDGET_SOFT_LIMIT`] へ下げた子プロセスで実行する
-/// （PR #2348 codex P1 是正の回帰テスト）。`RLIMIT_NOFILE` はプロセス全体
-/// に効くため、テストプロセス自身ではなく `sh -c 'ulimit -S -n …; exec …'`
+/// soft limit を [`FD_BUDGET_SOFT_LIMIT`] へ下げた子プロセスで実行する。
+/// `RLIMIT_NOFILE` はプロセス全体に効くため、テストプロセス自身ではなく `sh -c 'ulimit -S -n …; exec …'`
 /// 経由で起動した子プロセス（同じテストバイナリ）にだけ課す（`unsafe`・
 /// 追加依存なし）。フィルタ不一致で 0 件実行のまま exit 0 になる空振りを
 /// 防ぐため、子の出力に `1 passed` が含まれることも確認する。
@@ -1048,9 +1042,8 @@ fn overlapping_regions_in_same_file_are_rejected() {
 
 /// `length == 0` のテンソル（1 バイトも読まない）は区間としての幅を
 /// 持たないため、既存の非ゼロ長区間の内側の `offset` を指していても
-/// `OverlappingRegion` として拒否されないことを確認する（レビュー対応:
-/// 0 バイト読み込みが誤って区間重複として扱われていた不具合の回帰
-/// テスト。#2347）。
+/// `OverlappingRegion` として拒否されないことを確認する（0 バイト読み込みを区間重複として
+/// 扱わないことの回帰テスト）。
 #[cfg(any(unix, windows))]
 #[test]
 fn zero_length_region_inside_existing_region_is_not_overlapping() {
@@ -1080,17 +1073,10 @@ fn zero_length_region_inside_existing_region_is_not_overlapping() {
     assert_eq!(graph.initializers.len(), 2);
 }
 
-/// 同一ファイルを指す `location` の表記ゆれ（`f.data`／`./f.data`）が
-/// overlap 検出・ハンドル再利用を欺かないことの契約保証テスト（Cursor
-/// Bugbot 指摘・PR #2348 review thread `PRRT_kwDOTuUCJc6mkYTr`）。
-/// `Path` の `Eq`/`Hash` はコンポーネント単位のため、この表記ゆれ自体は
-/// 旧実装（`base_dir.join(location)` の生文字列連結キー）でも実は畳み
-/// 込まれていた（`Path` の実装詳細に依存した偶然の回避）。より厳密な
-/// 回帰は [`overlapping_regions_via_hard_link_are_rejected`]（ハードリンク
-/// はパス文字列としても `Path::components()` 正規化後も異なるが実体は
-/// 同一のファイルであり、`file_key_for` の実体キー〈unix は dev/ino、
-/// Windows はボリュームシリアル + ファイルインデックス〉でのみ検出できる）
-/// を参照。
+/// 同一ファイルを指す `location` の表記ゆれ（`f.data`／`./f.data`）が overlap 検出・ハンドル再利用を
+/// 欺かないことの契約保証テスト。`Path` の `Eq`/`Hash` はコンポーネント単位のため、この表記ゆれ自体は
+/// 畳み込まれる。ハードリンクのように経路が異なり実体が同一の場合は
+/// [`overlapping_regions_via_hard_link_are_rejected`] を参照。
 #[cfg(any(unix, windows))]
 #[test]
 fn overlapping_regions_via_equivalent_location_spelling_are_rejected() {
@@ -1138,22 +1124,14 @@ fn overlapping_regions_via_equivalent_location_spelling_are_rejected() {
     assert!(matches!(err, ExternalDataError::OverlappingRegion { .. }));
 }
 
-/// 経路としては異なる（正規化後も異なる文字列の）が実体が同一のファイル
-/// （ハードリンク）を 2 つの `location` から参照した場合でも overlap を
-/// 検出することを確認する（Cursor Bugbot 指摘・PR #2348 review thread
-/// `PRRT_kwDOTuUCJc6mkYTr` への厳密な回帰。旧実装
-/// （`base_dir.join(location)` の生文字列連結キー、または `parts` から
-/// 再構築した正規化済み相対パスをキーにする案）はどちらも「経路」だけ
-/// を見るため、`f.data` と `alias.data`（`std::fs::hard_link` で作った
-/// 同一 inode のハードリンク）を異なるファイルとして扱い、この重複を
-/// 見落とす。`file_key_for` の dev/ino ベースキーはファイルの実体
-/// そのもので同一性判定するため、この経路のみ検出できる）。
+/// 経路は異なる（正規化後も異なる文字列）が実体が同一のファイル（ハードリンク）を 2 つの
+/// `location` から参照しても overlap を検出することを確認する。経路だけを見るキーでは
+/// `f.data` と `alias.data`（`std::fs::hard_link`）を別ファイルと扱って見落とすため、
+/// `file_key_for` の実体キー（unix は dev/ino）で同一性を判定する。
 ///
-/// Windows でも `file_key_for` は `(dwVolumeSerialNumber, nFileIndex)` の
-/// 実体キーで同一性を判定し、ハードリンクは同じキーに畳み込まれるため、
-/// 本テストは `unix` / `windows` 共通で成立する（#2485。#2393 の Windows
-/// 実機検証で cfg を一時的に広げて NTFS・ReFS の pass を確認済み。exFAT は
-/// ハードリンク非対応で fixture 作成の段階で失敗する）。
+/// Windows でも `(dwVolumeSerialNumber, nFileIndex)` の実体キーで同じ判定になるため、
+/// 本テストは `unix` / `windows` 共通で成立する（NTFS・ReFS で確認済み。exFAT はハードリンク
+/// 非対応で fixture 作成の段階で失敗する）。
 #[cfg(any(unix, windows))]
 #[test]
 fn overlapping_regions_via_hard_link_are_rejected() {
@@ -1247,9 +1225,8 @@ fn duplicate_identical_region_is_rejected() {
     assert!(matches!(err, ExternalDataError::OverlappingRegion { .. }));
 }
 
-/// 1 ファイルに重ならない長さ 1 の区間を指定するテンソルの本数（codex P0
-/// 回帰テスト用）。旧実装（テンソルごとに同一ファイルの既存区間を全走査）
-/// では約 N²/2 ≒ 12.5 億回の区間比較になる規模。
+/// 1 ファイルに重ならない長さ 1 の区間を指定するテンソルの本数。区間ごとに既存区間を全走査する
+/// 実装では約 N²/2 ≒ 12.5 億回の比較になる規模。
 #[cfg(any(unix, windows))]
 const MANY_REGIONS_COUNT: usize = 50_000;
 
@@ -1276,8 +1253,7 @@ fn many_unit_regions_model(extra: Option<TensorProto>) -> ModelProto {
 }
 
 /// 1 ファイルに重ならない短い区間を多数並べた入力を、区間重複検査が二次
-/// 時間にならず現実的な時間で解決できることを検査する（codex P0 是正。
-/// `max_external_files` は同一ファイルを 1 件としか数えず、
+/// 時間にならず現実的な時間で解決できることを検査する（`max_external_files` は同一ファイルを 1 件としか数えず、
 /// `max_total_bytes` も短い区間の合計しか制限しないため、上限では抑え
 /// られない入力）。実時間の閾値では判定せず、件数を大きく取って既定の
 /// テストタイムアウト内に通ること自体と、全値の正しさで確認する。
@@ -1616,9 +1592,7 @@ fn bytes_entry_point_still_rejects_external_data_model() {
     // 常に `UnsupportedPlatformForSecureResolve` で fail-closed 拒否する。
     // `external_data.rs` モジュール doc「それ以外（wasm32 等）」節）ため、
     // 対照確認部分だけを cfg で分け、それ以外ではその拒否契約を検査する
-    // （Cursor Bugbot 指摘・PR #2348 対応・イシュー #2349 で Windows へ拡張。
-    // 下の `from_bytes` 側の A6 回帰検査は external data 解決を経由しない
-    // ため OS 非依存のまま実行する）。
+    // （下の `from_bytes` 側の A6 回帰検査は external data 解決を経由しないため OS 非依存）。
     let ext_result =
         build_graph_with_external_data(&model, dir.path(), &ExternalDataOptions::default());
     #[cfg(any(unix, windows))]
@@ -1646,8 +1620,7 @@ fn bytes_entry_point_still_rejects_external_data_model() {
 }
 
 /// `base_dir` 内に FIFO（named pipe）が置かれていても `open`/`openat` が
-/// ハングしないことを確認する（High・Cursor Bugbot 指摘
-/// PRRT_kwDOTuUCJc6mk6-d の回帰テスト）。`O_NONBLOCK` 抜きの
+/// ハングしないことを確認する。`O_NONBLOCK` 抜きの
 /// `open`（`O_NOFOLLOW` のみ）は対向の reader/writer が現れるまで
 /// 無期限にブロックし得るため、`build_graph_with_external_data` を
 /// 別スレッドで呼び出し `recv_timeout` で有界に待つ（回帰が再発しても
@@ -1712,9 +1685,8 @@ fn fifo_location_does_not_hang_open() {
 /// 非 unix（Windows 等）契約テスト: external data を含むモデルは、
 /// companion ファイルの実在有無やパス文法の正当性に関わらず、常に
 /// `ExternalDataError::UnsupportedPlatformForSecureResolve` で fail-closed
-/// に拒否されることを固定する（Cursor Bugbot 指摘・PRRT_kwDOTuUCJc6mrW…
-/// 対応。`external_data.rs` モジュール doc「それ以外（wasm32 等）」節
-/// 参照。Windows 対応はイシュー #2349 で実装済みのため対象から外れる）。
+/// に拒否されることを固定する（`external_data.rs` モジュール doc「それ以外（wasm32 等）」節参照。
+/// unix・Windows は対象外）。
 /// base_dir・companion ファイルはいずれも実在させない（unix・Windows 以外の
 /// `resolve_and_open` は `location` の文字列検証のみ行い、ファイルの open を
 /// 一切試みないため実在は不要）。
@@ -1757,14 +1729,13 @@ fn absolute_location_is_rejected_before_platform_check_on_non_unix() {
     );
 }
 
-// --- 確保の失敗可能化・所有権ベースのグラフ構築（PR #2348 codex P0 是正） ---
+// --- 確保の失敗可能化・所有権ベースのグラフ構築 ---
 
 /// external 由来の initializer（FLOAT／INT64／BOOL／FLOAT16）・inline の
 /// initializer（`raw_data` と `float_data` の両形式）・external な Constant
 /// 属性テンソルを併せ持つモデルで、`build_graph_with_external_data`
-/// （所有権ベースの `build_graph_owned` + 失敗可能確保の復号）が、旧経路
-/// （複製 → `resolve_external_data` → バイト列入口と同じ `build_graph`）と
-/// 完全に同じ `Graph` を返すことを固定する（`Graph: PartialEq`）。
+/// （所有権ベースの `build_graph_owned` + 失敗可能確保の復号）が、複製 → `resolve_external_data` →
+/// バイト列入口と同じ `build_graph` の経路と完全に同じ `Graph` を返すことを固定する（`Graph: PartialEq`）。
 #[cfg(any(unix, windows))]
 #[test]
 fn owned_build_matches_resolve_then_build_graph() {
@@ -1975,12 +1946,11 @@ fn sparse_file_huge_tensor_is_rejected_by_lowered_budget_before_allocation() {
     );
 }
 
-/// codex P0 の再現経路そのもの: 小さな `.onnx` 相当のモデルと疎ファイル
+/// 確保失敗の再現経路: 小さな `.onnx` 相当のモデルと疎ファイル
 /// （4 TiB へ `set_len` した実データ 0 バイトのファイル）で 4 TiB の単一
 /// FLOAT テンソルを宣言し、`max_total_bytes` を事実上無制限にして上限検査を
 /// 通過させると、`load` の区間バッファ確保が失敗し、プロセスを終了させずに
-/// `AllocationFailed` を返す（是正前の `vec![0u8; n]` では同じ入力で
-/// テストプロセスごと abort した）。
+/// `AllocationFailed` を返す（`vec![0u8; n]` のような失敗不能な確保ではテストプロセスごと abort する）。
 ///
 /// 確保要求がアロケータに拒否されることを前提にするため、Linux の
 /// `vm.overcommit_memory` が 0（ヒューリスティック。物理メモリ＋スワップを
@@ -2028,7 +1998,7 @@ fn sparse_file_unallocatable_tensor_returns_allocation_failed_instead_of_abort()
     );
 }
 
-// --- 実行経路・export 経路のメモリ確保（PR #2348 codex P0 是正 2 回目） ---
+// --- 実行経路・export 経路のメモリ確保 ---
 
 /// `name` を出力する `Constant` ノード（`value` 属性に `t`）。
 #[cfg(any(unix, windows))]
@@ -2232,7 +2202,7 @@ fn external_constant_attributes_run_bit_identical_to_inline_across_runs() {
     assert_eq!(ext_bytes, encode_model(&inline_proto));
 }
 
-/// codex P0（2 回目）の指摘経路のうち読み込み段: 疎ファイル（4 TiB）で
+/// 読み込み段の確保失敗: 疎ファイル（4 TiB）で
 /// 4 TiB の `Constant` 属性テンソルを宣言すると、属性テンソルの slot も
 /// initializer と同じ `load` の区間バッファ（失敗可能確保）で
 /// `AllocationFailed` になりプロセスは終了しない。**実行時の復号には到達
@@ -2350,8 +2320,7 @@ fn lower_address_space_soft_limit(soft: u64) {
 /// - `export`: `export::build_model_proto` が initializer をバイト列化する
 ///
 /// いずれも `AllocationFailed`（テンソル名・要求バイト数つき）になり、
-/// プロセスは終了しないこと。是正前（無条件の `clone`／`collect`）は
-/// 同じ入力で子プロセスが SIGABRT で落ちる。
+/// プロセスは終了しないこと（無条件の `clone`／`collect` では子プロセスが SIGABRT で落ちる）。
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn runtime_allocation_failure_child() {
@@ -2439,13 +2408,13 @@ fn runtime_allocation_failure_child() {
 
 /// 実行経路（`interp::run` の initializer 複製・`Constant` 属性テンソルの
 /// 復号・`autograd` の bind）と export 経路の失敗可能確保を、実際の確保
-/// 失敗で検証する（PR #2348 codex P0 是正 2 回目の回帰テスト）。
+/// 失敗で検証する。
 ///
 /// 確保失敗はアドレス空間上限（`RLIMIT_AS`）で起こすため
 /// `vm.overcommit_memory` の設定に依存しない。`RLIMIT_AS` はプロセス全体に
 /// 効くため、同じテストバイナリを子プロセスとして起動し
 /// [`runtime_allocation_failure_child`] だけを `--exact` で実行する（テスト
-/// プロセス自身の上限は変えない）。子が異常終了（是正前の abort）した場合・
+/// プロセス自身の上限は変えない）。子が異常終了（abort）した場合・
 /// 対象テストが実行されなかった場合（空振り）はいずれも失敗にする。
 /// `RLIMIT_AS` が確保要求を拒否することを前提にするため Linux 限定（macOS は
 /// `RLIMIT_AS` を強制しない）。

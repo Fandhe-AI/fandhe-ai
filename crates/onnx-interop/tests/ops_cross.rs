@@ -1,25 +1,15 @@
-//! オペ横断回帰テスト（TASK-7.3d・#85）。
+//! オペ横断回帰テスト。
 //!
-//! transformer ブロックの縮小パイプライン（前処理 → 線形層 → 活性化 → 残差 →
-//! `LayerNormalization`）を模して `crates/onnx-interop/src/ops/` の各オペを連結実行し、
-//! 各段の中間 shape・数値を固定値で回帰確認する。ONNX proto デコード・グラフ実行との
-//! 結線（TASK-7.2a・#78/#274）はスコープ外であり、本テストは decode 層を経由しない
-//! 直接呼び出しのみで完結する。
+//! transformer ブロックの縮小パイプライン（前処理 → 線形層 → 活性化 → 残差 → `LayerNormalization`）を
+//! 模して `crates/onnx-interop/src/ops/` の各オペを連結実行し、各段の中間 shape・数値を固定値で
+//! 回帰確認する。decode 層・グラフ実行は経由せず、直接呼び出しのみで完結する。
 //!
-//! ## カバレッジ（重要 — #86 TASK-7.4 実装前に必読）
+//! ## カバレッジ（end-to-end 推論の根拠にしない）
 //!
-//! イシュー #85 計画は「22 オペ横断テスト」を想定していたが、着手時点で以下 2 イシューが
-//! 未マージのため、本テストは **未マージオペを含まず** 15 オペ
-//! （`Gemm`／`Relu`／`Sigmoid`／`Shape`／`Gather`／`Unsqueeze`／`Concat`／`Slice`／
-//! `Add`／`Mul`／`Div`／`Mod`／`Sqrt`／`Constant`／`LayerNormalization`）のみを対象とする:
-//!
-//! - TASK-7.3b・#83（`Cast`／`Reshape`／`Squeeze`／`Transpose`）: PR #275 でマージ済み
-//! - TASK-7.3c・#84（`MatMul`／`Softmax`／`Erf`）: 本 PR（#276）で実装。`main` へのマージ
-//!   時点では未反映（本テストは #85 時点の 15 オペのまま）
-//!
-//! `#86`（TASK-7.4 end-to-end 推論）が本テストを 22 オペ完全カバレッジの根拠として
-//! 前提にしないよう、この節を残す。#83／#84 マージ後の 22 オペ完全カバレッジ化（`Cast`／
-//! `Reshape`／`Squeeze`／`Transpose`／`MatMul`／`Softmax`／`Erf` の追加）は別途対応する。
+//! 対象は 15 オペ（`Gemm`／`Relu`／`Sigmoid`／`Shape`／`Gather`／`Unsqueeze`／`Concat`／`Slice`／
+//! `Add`／`Mul`／`Div`／`Mod`／`Sqrt`／`Constant`／`LayerNormalization`）のみ。`Cast`／`Reshape`／
+//! `Squeeze`／`Transpose`／`MatMul`／`Softmax`／`Erf` は含まないため、22 オペ完全カバレッジの
+//! 根拠にしない。
 
 use fandhe_ai_onnx_interop::ops::{
     ConstantValue, GemmAttrs, LayerNormAttrs, SliceParams, add, concat, constant, div, gather,
@@ -192,7 +182,7 @@ fn stage3_ffn_and_layer_norm() {
 }
 
 // 15 オペすべてが本ファイル内で少なくとも 1 回呼ばれていることの一覧（コメントのみ。
-// コンパイル時に強制はできないため、レビュー・#86 参照用の対応表として残す）:
+// コンパイル時に強制はできないため、レビュー参照用の対応表として残す）:
 //
 // | オペ | 呼び出し箇所 |
 // |------|-------------|

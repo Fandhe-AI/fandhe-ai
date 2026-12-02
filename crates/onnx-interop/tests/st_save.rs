@@ -44,10 +44,9 @@ fn load_fixture_weights() -> HashMap<String, Tensor<f32>> {
     load_safetensors_f32(&fixture_path("model.safetensors")).expect("fixture のロードに失敗した")
 }
 
-/// `weight_shapes.json`（PyTorch 側が生成した独立の ground truth）から
-/// 期待 shape を読み込む。`header_has_expected_dtype_shape_and_data_offsets`
-/// が書き出し対象（`original`）からの自己参照ではなく、独立ソースと突き合わせて
-/// shape 破壊バグを検知できるようにするため（レビュー指摘対応）。
+/// `weight_shapes.json`（PyTorch 側が生成した独立の ground truth）から期待 shape を読み込む。
+/// `header_has_expected_dtype_shape_and_data_offsets` が書き出し対象（`original`）からの
+/// 自己参照ではなく独立ソースと突き合わせ、shape 破壊バグを検知できるようにするため。
 fn load_expected_shapes() -> HashMap<String, Vec<usize>> {
     let json_str = std::fs::read_to_string(fixture_path("weight_shapes.json"))
         .expect("weight_shapes.json の読み込みに失敗した");
@@ -69,7 +68,7 @@ fn load_expected_shapes() -> HashMap<String, Vec<usize>> {
         .collect()
 }
 
-// --- 受け入れ条件（CI 代理検証 1）: PyTorch fixture との bit 一致ラウンドトリップ ---
+// --- 受け入れ条件（CI 代理検証 1）: PyTorch fixture との bit 一致往復 ---
 
 #[test]
 fn round_trips_pytorch_fixture_with_bit_exact_values() {
@@ -108,10 +107,9 @@ fn round_trips_pytorch_fixture_with_bit_exact_values() {
 fn header_has_expected_dtype_shape_and_data_offsets() {
     let original = load_fixture_weights();
     let bytes = save_safetensors_f32_to_bytes(&original, None).expect("書き出しに失敗した");
-    // 期待 shape は書き出し対象（original）自体からではなく、独立の ground truth
-    // （PyTorch fixture 生成スクリプトの出力）から取得する。書き出し経路に shape
-    // 破壊バグがあってもこのテストで検知できるようにするため（レビュー指摘対応。
-    // `round_trips_pytorch_fixture_with_bit_exact_values` は bit 一致を別途検証）。
+    // 期待 shape は書き出し対象（original）自体ではなく、独立の ground truth（PyTorch fixture 生成
+    // スクリプトの出力）から取得し、書き出し経路の shape 破壊バグを検知できるようにする
+    // （bit 一致は `round_trips_pytorch_fixture_with_bit_exact_values` が別途検証）。
     let expected_shapes = load_expected_shapes();
 
     // 先頭 8 バイトは LE u64 のヘッダ長（safetensors 仕様）。

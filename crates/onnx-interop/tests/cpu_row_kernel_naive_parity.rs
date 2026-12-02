@@ -1,32 +1,18 @@
-//! `fandhe_ai_backend_cpu::{softmax, rmsnorm}` と `onnx-interop` 素朴実装の数値一致
-//! 検証（イシュー #607 受入基準 3）。
+//! `fandhe_ai_backend_cpu::{softmax, rmsnorm}` と `onnx-interop` 素朴実装の数値一致検証。
 //!
-//! **素朴実装側のコードは変更しない**（`fandhe_ai_onnx_interop::ops::softmax`／
-//! `fandhe_ai_onnx_interop::ops::layer_normalization` はそのまま）。判定式・許容
-//! 誤差は `fandhe_ai_backend_cpu::parity`（REQ-2 統一複合判定）を唯一の参照とし
-//! 再定義しない（`.claude/rules/coding-rust.md`）。
+//! - 素朴実装（`ops::softmax`・`ops::layer_normalization`）側のコードは変更しない。
+//! - 判定式・許容誤差は `fandhe_ai_backend_cpu::parity`（REQ-2 統一複合判定）を唯一の
+//!   参照とし再定義しない（`.claude/rules/coding-rust.md`）。
 //!
 //! ## softmax
-//! `fandhe_ai_backend_cpu::softmax::run_softmax_f32`（行方向 2 次元入口）と
-//! `fandhe_ai_onnx_interop::ops::softmax`（`axis` 指定の N 次元入口。`axis = -1`）を
-//! 突き合わせる。
+//! `run_softmax_f32`（行方向 2 次元入口）と `ops::softmax`（`axis = -1`）を突き合わせる。
 //!
 //! ## RMSNorm と LayerNorm の等価条件
-//! `fandhe_ai_onnx_interop::ops::layer_normalization` は平均減算（`(X - mean) /
-//! sqrt(var + eps) * scale + bias`）を含むため、一般入力では RMSNorm
-//! （`X * rsqrt(mean(X^2) + eps) * w`）と数学的に一致しない。
-//! **行平均 0 に正規化した入力**を使うと、その行の分散 `var =
-//! mean((X-mean)^2) = mean(X^2)`（`mean == 0` のため）となり、RMSNorm の
-//! `mean(X^2)` と一致する。この条件下でのみ `bias = None`・`scale = w`・
-//! 同一 `eps` として両実装が一致することをテストする（一般入力での一致は
-//! 数学的に成立しないため要求しない）。
+//! `layer_normalization` は平均減算を含むため、一般入力では RMSNorm と数学的に一致しない。
+//! 行平均 0 に正規化した入力なら `var = mean(X^2)` となり、`bias = None`・`scale = w`・
+//! 同一 `eps` の条件でだけ両実装が一致する。この条件でのみ一致を検証する。
 
-// 決定的シード PRNG は `bench_harness::rng::Xorshift64Star` ではなく
-// `support::Xorshift64Star`（同一アルゴリズムの複製）を使う。理由は
-// `tests/support/mod.rs` 冒頭ドキュメント参照（`bench-harness` の
-// `backend-cuda` 依存が非 unix ターゲットで `compile_error!` になるため、
-// 本クレートの CPU のみで完結するテストを Windows でも動かせるよう依存を
-// 切り離した。codex-review 指摘 `PRRT_kwDOTuUCJc6mzcKf`・PR #2351）。
+// 決定的シード PRNG は `support::Xorshift64Star` を使う（理由は `tests/support/mod.rs` 冒頭）。
 mod support;
 
 use fandhe_ai_backend_cpu::parity::assert_parity;

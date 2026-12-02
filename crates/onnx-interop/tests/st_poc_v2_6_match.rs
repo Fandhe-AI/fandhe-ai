@@ -1,29 +1,22 @@
-//! TASK-7.1c（イシュー #75）: `transpose_2d()` 明示設計の検証・PoC-v2-6 数値突合。
+//! `transpose_2d()` 明示設計の検証・PoC-v2-6 数値突合。
 //!
-//! `tests/st_load.rs`（#73）は「`Tensor::get()` 経由の素朴なローカル forward」による
-//! 突合に留まる。本ファイルはそのギャップを埋め、以下 4 点を production オペ
-//! （`fandhe_ai_onnx_interop::ops::{gemm, relu, sigmoid}`）を用いて検証する（実装計画の 4 テスト群）。
+//! `tests/st_load.rs` は `Tensor::get()` 経由の素朴なローカル forward での突合に留まるため、
+//! production オペ（`ops::{gemm, relu, sigmoid}`）で次の 4 点を検証する。
 //!
-//! 1. 暗黙アダプタ不在の検証（キー集合完全一致・shape が `[out,in]` ネイティブのまま・
-//!    転置省略時は `OpError::GemmDimMismatch` になる負のテスト）
-//! 2. `transpose_2d()` の全 loaded weight（fc1/fc2/fc3、正方・単一行を含む縮退形状）横断の
-//!    往復転置・値保存・`contiguous()` 実体化後の値保存
-//! 3. 明示 `transpose_2d()` と ONNX `Gemm(transB=1)` の等価性（ビット一致）
-//! 4. 受け入れ条件本体: production オペ経由の forward が PoC-v2-6 参照値と数値一致する
+//! 1. 暗黙アダプタ不在: キー集合完全一致・shape が `[out,in]` ネイティブのまま・
+//!    転置省略時は `OpError::GemmDimMismatch` になる負のテスト。
+//! 2. `transpose_2d()` の全 loaded weight（fc1/fc2/fc3。正方・単一行の縮退形状を含む）横断の
+//!    往復転置・値保存・`contiguous()` 実体化後の値保存。
+//! 3. 明示 `transpose_2d()` と ONNX `Gemm(transB=1)` の等価性（ビット一致）。
+//! 4. production オペ経由の forward が PoC-v2-6 参照値と数値一致する（受け入れ条件本体）。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! 本ファイルのテスト 4 が用いる判定式は **REQ-7 事前固定基準**
-//! `abs_err / (|ref| + 1e-6) <= 1e-3`（PoC-v2-6 `st_infer.rs`・v1 PoC-6・
-//! `tests/st_load.rs` と同一）である。これは `.claude/rules/coding-rust.md` が定める
-//! **REQ-2 のバックエンド間数値一致 OR 複合判定**（相対誤差 1e-3 未満 または絶対誤差
-//! 1e-5 未満）とは**別指標**であり、本ファイルは REQ-7 側の基準のみを使う（両者を
-//! 混同してどちらかを緩和しない）。
+//! テスト 4 は REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`（`tests/st_load.rs` と同一）を使う。
+//! `.claude/rules/coding-rust.md` の REQ-2 複合判定とは別指標で、混同して緩和しない。
 //!
-//! fixture の出自・sha256 は `tests/fixtures/pytorch-reference/README.md` を参照（#73 と
-//! 共有。本ファイルは fixture を変更しない）。CI（self-hosted）は `docs/spec`
-//! （submodule）を checkout しないため、本ファイルは `docs/spec` 配下のいかなるファイルにも
-//! 依存しない（`tests/st_load.rs` 冒頭コメントと同じ制約）。
+//! fixture の出自・sha256 は `tests/fixtures/pytorch-reference/README.md`（`st_load.rs` と共有。変更しない）。
+//! CI（self-hosted）は `docs/spec`（submodule）を checkout しないため、`docs/spec` 配下に依存しない。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

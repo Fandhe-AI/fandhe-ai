@@ -1,28 +1,22 @@
-//! イシュー #87（TASK-7.4a・REQ-7）: `transformer.onnx`（v1 資産、165 ノード・
-//! オペ 20 種別）の end-to-end 推論実測テスト。
+//! `transformer.onnx`（165 ノード・オペ 20 種別）の end-to-end 推論実測テスト（REQ-7）。
 //!
-//! `tests/onnx_decode.rs` の `transformer_onnx_decodes_expected_graph_structure`
-//! は decode・`build_graph` までを固定化するが、本ファイルはさらに
-//! `onnx::interp::run` によるグラフ実行までを通し、PyTorch 参照出力
-//! （`tests/fixtures/pytorch-transformer/reference.json`）と REQ-7 事前固定
-//! 判定式で数値一致を確認する（`docs/spec/04-requirements.md:161`）。
+//! `tests/onnx_decode.rs` の `transformer_onnx_decodes_expected_graph_structure` は decode・
+//! `build_graph` までを固定する。本ファイルは `onnx::interp::run` によるグラフ実行まで通し、
+//! PyTorch 参照出力（`tests/fixtures/pytorch-transformer/reference.json`）と数値一致を確認する
+//! （`docs/spec/04-requirements.md:161`）。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! `tests/onnx_interp.rs`・`tests/onnx_poc_v2_6_match.rs` と同じ REQ-7 事前固定
-//! 基準 `abs_err / (|ref| + 1e-6) <= 1e-3` を用いる。`.claude/rules/coding-rust.md`
-//! の REQ-2 バックエンド間数値一致 OR 複合判定（相対誤差 1e-3 未満 または絶対誤差
-//! 1e-5 未満）とは別指標であり、両者を混同してどちらかを緩和しない。
+//! `tests/onnx_interp.rs` と同じ REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`。
+//! `.claude/rules/coding-rust.md` の REQ-2 複合判定とは別指標で、混同して緩和しない。
 //!
 //! ## フィクスチャの出自
 //!
-//! - `transformer.onnx`（12MB 超・非コミット）: v1 実装リポ
-//!   `Fandhe-AI/rust-ai-library-v1` commit `a14568897521f7bea6eac93218fe917cf2a25f04`
-//!   の `crates/rust-ai-library/src/interop/onnx_model/transformer.onnx`。
-//!   取得手順は `tests/fixtures/README.md` 参照
-//! - `reference.json`（コミット済み）: 同 commit の
-//!   `crates/rust-ai-library/tests/fixtures/pytorch-transformer/reference.json`。
-//!   出自・sha256 は `tests/fixtures/pytorch-transformer/README.md` 参照
+//! - `transformer.onnx`（12MB 超・非コミット）: `Fandhe-AI/rust-ai-library-v1` commit
+//!   `a14568897521f7bea6eac93218fe917cf2a25f04` の `crates/rust-ai-library/src/interop/onnx_model/transformer.onnx`。
+//!   取得手順は `tests/fixtures/README.md`。
+//! - `reference.json`（コミット済み）: 同 commit の `.../tests/fixtures/pytorch-transformer/reference.json`。
+//!   出自・sha256 は `tests/fixtures/pytorch-transformer/README.md`。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,7 +53,7 @@ fn transformer_onnx_end_to_end_matches_pytorch_reference_within_req7_tolerance()
     // `cargo test -- --ignored`（`make test-ignored` 含む）でも非コミットの
     // transformer.onnx を取得していない環境では環境変数が未設定になるため、
     // fail ではなく早期 return でスキップする
-    // （`tests/onnx_decode.rs` の transformer 系テストと同一運用。#77 Bugbot 指摘対応）。
+    // （`tests/onnx_decode.rs` の transformer 系テストと同一運用）。
     let Ok(path) = std::env::var("ONNX_INTEROP_TRANSFORMER_ONNX") else {
         eprintln!(
             "skip: ONNX_INTEROP_TRANSFORMER_ONNX 未設定のため \

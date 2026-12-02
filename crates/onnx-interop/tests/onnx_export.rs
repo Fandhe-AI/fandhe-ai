@@ -1,16 +1,12 @@
-//! `onnx::export` の単体テスト（イシュー #1772）。
+//! `onnx::export` の単体テスト。
 //!
-//! 本モジュールが検証するのは「内部グラフ表現 `Graph` から `GraphProto`／
-//! `ModelProto` への構造的な組み立てが正しいか」のみである。op_type ごとの
-//! 意味論（内部 op -> `NodeProto` の属性マッピング）は #1773 のスコープであり、
-//! ここでは対象にしない（`onnx::export` モジュール冒頭コメント参照）。
-//! import -> export -> import の構造一致 roundtrip テスト・未対応 op の
-//! fail-closed 確認という総合テストは `tests/onnx_export_roundtrip.rs`
-//! （#1774）が担う。ここでは
-//! (a) 既存 fixture（`model.onnx`）を decode -> build_graph -> export -> 再 decode
-//! -> build_graph した結果が元の `Graph` と一致すること、(b) `encode_tensor`／
-//! `decode_tensor` の dtype 網羅往復、(c) エラーパス、(d) 出力の決定性、を
-//! 単体レベルで確認する。
+//! 検証するのは「内部グラフ表現 `Graph` から `GraphProto`／`ModelProto` への構造的な組み立て」のみ。
+//! op_type ごとの意味論（内部 op -> `NodeProto` の属性マッピング）は対象外（`onnx::export`
+//! モジュール doc 参照）。総合 roundtrip・未対応 op の fail-closed 確認は
+//! `tests/onnx_export_roundtrip.rs` が担う。ここでは単体レベルで次を確認する:
+//! (a) 既存 fixture（`model.onnx`）を decode -> build_graph -> export -> 再 decode -> build_graph した
+//! 結果が元の `Graph` と一致すること、(b) `encode_tensor`／`decode_tensor` の dtype 網羅往復、
+//! (c) エラーパス、(d) 出力の決定性。
 
 use fandhe_ai_onnx_interop::onnx::export::{
     ExportError, ExportOptions, build_model_proto, encode_tensor,
@@ -60,19 +56,16 @@ fn roundtrip_via_build_graph(name: &str, tensor: &RawTensor) -> RawTensor {
         .expect("initializer が復号されているはず")
 }
 
-// --- (a) 既存 fixture のラウンドトリップ ---
+// --- (a) 既存 fixture の往復 ---
 
 #[test]
 fn model_onnx_roundtrips_through_export_structurally() {
     let model = load_model("model.onnx");
 
-    // decode 経路の実フィクスチャ自体（本モジュールの export を一切経由しない
-    // `ModelProto`）に対して opset_import／value_info を直接検証する。以下の
-    // encode -> decode 経路の検証は同一 prost 構造体を encode/decode 双方が
-    // 共有するため、tag 番号（opset_import=8／value_info=13）を取り違えても
-    // 自己整合的に pass してしまい得る（レビュー指摘）。ここで実ファイルの
-    // decode 結果を直接 assert することで、tag 番号自体が正しく解釈されて
-    // いることを本クレートの export に依存せず確認する。
+    // decode 経路の実フィクスチャ（export を一切経由しない `ModelProto`）に対して opset_import／
+    // value_info を直接検証する。以降の encode -> decode 検証は同一 prost 構造体を共有するため、
+    // tag 番号（opset_import=8／value_info=13）を取り違えても自己整合的に pass しうるため、実ファイルの
+    // decode 結果を直接 assert して export に依存せず確認する。
     assert_eq!(
         model.opset_import,
         vec![OperatorSetIdProto {

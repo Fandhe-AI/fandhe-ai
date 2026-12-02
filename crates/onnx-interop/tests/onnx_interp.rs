@@ -1,18 +1,14 @@
-//! イシュー #78（TASK-7.2b・REQ-7）: `decode → build_graph → run`（ノード列を
-//! `ops::*` へディスパッチして実行するグラフ実行インタープリタ）の全経路統合テスト。
+//! `decode → build_graph → run`（ノード列を `ops::*` へディスパッチして実行するグラフ実行
+//! インタープリタ）の全経路統合テスト（REQ-7）。
 //!
-//! `tests/onnx_poc_v2_6_match.rs`（#80）は `ops::*` を直接呼び出す経路（decode 層を
-//! 経由しない）の数値突合を、本ファイルは **ONNX proto デコード
-//! （`onnx::proto::ModelProto::decode`）→ 内部グラフ構築（`onnx::graph::build_graph`）
-//! → グラフ実行（`onnx::interp::run`）** の全経路突合を担う（受け入れ条件: 「ノード列が
-//! オペ実装へディスパッチされ実行できる」の直接的な固定化）。
+//! `tests/onnx_poc_v2_6_match.rs` は `ops::*` を直接呼ぶ経路（decode 層を経由しない）の数値突合を、
+//! 本ファイルは ONNX proto デコード（`ModelProto::decode`）→ 内部グラフ構築（`build_graph`）→
+//! グラフ実行（`interp::run`）の全経路突合を担う。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! `tests/onnx_poc_v2_6_match.rs` と同じ REQ-7 事前固定基準
-//! `abs_err / (|ref| + 1e-6) <= 1e-3` を用いる。`.claude/rules/coding-rust.md` の
-//! REQ-2 バックエンド間数値一致 OR 複合判定（相対誤差 1e-3 未満 または絶対誤差 1e-5
-//! 未満）とは別指標であり、両者を混同してどちらかを緩和しない。
+//! `tests/onnx_poc_v2_6_match.rs` と同じ REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`。
+//! `.claude/rules/coding-rust.md` の REQ-2 複合判定とは別指標で、混同して緩和しない。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -407,12 +403,9 @@ fn run_reads_gemm_attributes_correctly() {
 
 #[test]
 fn run_rejects_graph_output_not_produced() {
-    // `build_graph` は `GraphProto.output` が未生成の名前を参照していないことを
-    // 静的検証する（`GraphError::UnknownGraphOutput`）ため、`run` 単体の
-    // `InterpError::GraphOutputNotProduced` は通常経路では踏まない。
-    // `Graph` の全フィールドが pub であることを利用し、その不変条件を
-    // あえて破った `Graph` を直接構築して `run` の fail-closed 経路を演習する
-    // （レビュー指摘: エラー variant のカバレッジ補強）。
+    // `build_graph` が `GraphError::UnknownGraphOutput` で静的検証するため、`run` 単体の
+    // `InterpError::GraphOutputNotProduced` は通常経路では踏まない。`Graph` の全フィールドが pub
+    // であることを利用し、不変条件を破った `Graph` を直接構築して fail-closed 経路を演習する。
     let graph = Graph {
         nodes: vec![],
         initializers: HashMap::new(),
@@ -425,10 +418,8 @@ fn run_rejects_graph_output_not_produced() {
 
 #[test]
 fn run_unsqueeze_i64_supports_multi_dim_input_rank() {
-    // イシュー #274: `Value::I64` を `Tensor<i64>` 化し `ops::unsqueeze`
-    // （`T: Element` ジェネリック）へ委譲するようになったことで、旧実装が
-    // `I64ShapeUnsupported` で拒否していた「入力 rank 1 超」のケースも成功する
-    // （1 次元限定の不変条件を撤廃）。
+    // `Value::I64` は `Tensor<i64>` として `ops::unsqueeze`（`T: Element` ジェネリック）へ委譲されるため、
+    // 入力 rank 1 超でも成功する（`I64ShapeUnsupported` で拒否しない）。
     let node = NodeProto {
         input: vec!["x".to_string()],
         output: vec!["y".to_string()],

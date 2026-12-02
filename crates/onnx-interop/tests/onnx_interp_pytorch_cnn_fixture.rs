@@ -1,95 +1,22 @@
-//! ONNX `Conv`・`MaxPool`・`AveragePool`・`GlobalAveragePool`・
-//! `BatchNormalization`・`Flatten` import の PyTorch 実生成 fixture 突合
-//! （イシュー #2329・親 #2185 の残作業）。
+//! ONNX `Conv`・`MaxPool`・`AveragePool`・`GlobalAveragePool`・`BatchNormalization`・`Flatten`
+//! import の PyTorch 実生成 fixture 突合。`tests/fixtures/pytorch-onnx-cnn-ops/`
+//! （`torch.onnx.export` 生成の `.onnx`・`reference.json`）を decode → `build_graph` → `run` で
+//! 実行し、PyTorch の実行結果・`state_dict` と突合する。CI はコミット済み fixture のみを読む。
 //!
-//! `tests/onnx_interp_cnn_ops.rs`（イシュー #2200）・`tests/onnx_interp_
-//! conv_pool.rs`（イシュー #2199）は `fandhe_ai_autodiff::nn::*::
-//! forward_host` との**内部突合**（自作 export → 自作 import の自己整合）
-//! に留まっていた（`docs/perf/logs/onnx-conv-pool-import-2199/README.md`
-//! 「torch 実生成 fixture による突合の未実施」節）。本ファイルは
-//! `tests/fixtures/pytorch-onnx-cnn-ops/`（`torch.onnx.export` が実生成した
-//! `.onnx`・`reference.json`）を decode → `build_graph` → `run` の全経路で
-//! 実行し、PyTorch の実行結果・`state_dict` と突合する（外部で生成された
-//! グラフ表現に対する import の到達性の実証。CI はコミット済み fixture の
-//! みを読み、torch には依存しない）。
+//! ## 判定方式（REQ-2・REQ-7 と混同しない）
 //!
-//! ## 判定方式についての注記（REQ-2・REQ-7 との混同禁止。2026-09-28
-//! ユーザー承認で正式方式へ移行）
-//!
-//! 縮約系（`Conv`・`AveragePool`・`GlobalAveragePool`・`BatchNormalization`。
-//! dynamo 分解経路の `ReduceMean` を含む）の結合順序（PyTorch CPU 実行系
-//! vs 本クレートの直接ループ）は異なるため、bit 完全一致は原理的に目標に
-//! できない——PyTorch 参照値との **bit 同一**は縮約系の受け入れ条件から
-//! 外す（元は #2185 の受け入れ条件チェックボックスが要求していたが、
-//! `docs/spec/04-requirements.md` REQ-7 自体は「相対誤差 1e-3 以内」を
-//! 求めるのみで bit 同一は要求していない。すなわち本改定は spec の緩和では
-//! なく、実装リポ側 issue の受け入れ条件を spec の定めに整合させる変更
-//! ——`docs/onnx-pytorch-fixture-reduction-parity-judgment-decision.md`
-//! 参照）。
-//!
-//! 縮約系の判定は次の **併用方式**（[`Expectation::Req7BaselineNonRegression`]）
-//! で行う:
-//! 1. `tests/model_zoo_parity.rs` と同じ **REQ-7 事前固定式**
-//!    `abs_err / (|ref| + 1e-6) <= 1e-3` の `fail_count == 0`
-//!    を必須条件として維持する（tolerance 自体は変更しない）
-//! 2. その上で、ケースごとの実測上限 baseline（[`ReductionBaseline`]・
-//!    `REDUCTION_BASELINES`）に対する fail-closed 非後退判定
-//!    （`total` 完全一致・`fail_count`／`max_abs_diff`／`max_rel_err`／
-//!    `mean_abs_diff` のいずれも記録済み ceiling 以下）を行う。ceiling は
-//!    実測値そのもの（余裕係数なし）であり、baseline の追加・更新は実測値
-//!    のみ・人間承認必須（`crates/backend-cuda/tests/common/
-//!    parity_baseline.rs::ParityBaseline` と同じ fail-closed 設計）
-//!
-//! 純粋な選択・形状操作（`MaxPool`・`Flatten`）は従来どおり
-//! [`Expectation::BitExact`]（フォールバックなしの bit 一致のみ）を維持
-//! する。縮約系 op（[`REDUCTION_OP_TYPES`]）を含む演算列と含まない演算列の
-//! どちらへ各 [`Expectation`] を適用するかは
-//! [`assert_expectation_matches_op_types`] が構造的に検査し、表の書き換え
-//! による無断緩和（縮約系ケースを `BitExact` 側へ、あるいはその逆へ誤って
-//! 動かす類の変更）を機械的に検知する。
-//!
-//! `.claude/rules/coding-rust.md` の REQ-2 バックエンド間数値一致 OR 複合
-//! 判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）とは別指標であり、
-//! 混同してどちらかを緩和しない。ONNX インタープリタはホスト CPU 実行のみ
-//! （`onnx::interp::run`。`interp.rs` のディスパッチ表で対象 6 op はすべて
-//! `(compute_*(..)?, false)` = 常にホスト実行）のため REQ-2 の対象外
-//! （構造的 N/A。`docs/onnx-model-zoo-parity.md` §4 と同じ理由）。
-//!
-//! ## 計算経路の決定性（CPU feature 検出との無関係性）
-//!
-//! 本ファイルが経由する計算（`ops::conv`／`ops::pool`／`ops::batch_norm`／
-//! `ops::global_average_pool`・dynamo 分解経路の `ReduceMean`
-//! 〈`onnx::interp_ext::compute_reduce_mean` → `fandhe_ai_autodiff::Var::
-//! mean` → `default_ops::NaiveOps::sum` → `autodiff::eval::sum` の
-//! `Iterator::sum`〉）はいずれも `rayon`・SIMD intrinsics・
-//! `is_x86_feature_detected!` 等のランタイム分岐を含まない単純な逐次
-//! ループ（`f32::mul_add`／`f64` 蓄積。走査順は入力の row-major 順に固定）
-//! である。`fandhe-ai-onnx-interop` クレート自体も `rayon` に依存しない
-//! （`backend-cpu` の AVX2/AVX-512/NEON 系 SIMD カーネル・ランタイム CPU
-//! feature 検出はこのクレートから到達しない）。したがって本ファイルの
-//! baseline は CI（GitHub ホステッド `ubuntu-latest`・x86_64）・ローカル
-//! （x86_64）を問わず単一の値で成立し、実行環境の CPU feature 差・
-//! スレッド数差による揺れは生じない（経路ごとに baseline を分ける必要は
-//! ない）。
-//!
-//! ## 純粋な選択・形状操作（bit 一致のみを許容）
-//!
-//! `MaxPool`・`Flatten` はフォールバックなしの bit 一致のみを要求する
-//! （選択・形状操作であり縮約を伴わないため）。
-//!
-//! ## exporter による経路の違い
-//!
-//! `torch.onnx.export` は `dynamo=False`（TorchScript exporter。opset 13）と
-//! `dynamo=True`（既定 exporter。opset 20）の双方を fixture 化している。
-//! dynamo exporter は `GlobalAveragePool` を `ReduceMean`（+ `Unsqueeze`／
-//! `Squeeze`）へ、`Flatten` を `Reshape` へ分解する場合があり、その場合は
-//! **別の演算列を経由して同じ計算を行う**（`reference.json` の
-//! `exporters.<exporter>.op_types` が実際の演算列を記録する。
-//! `tests/fixtures/pytorch-onnx-cnn-ops/README.md` の op 列表を参照）。
-//! 本クレートはいずれの分解後 op（`ReduceMean`／`Unsqueeze`／`Squeeze`／
-//! `Reshape`／`Shape`／`Slice`／`Concat`／`Constant`）も実装済みのため、
-//! 実測ではすべてのケース・両 exporter で `run` が成功した
-//! （`ImportError` を期待するケースは無かった。R5 の実測結果）。
+//! - 縮約系（`Conv`・各 Pool・`BatchNormalization`・dynamo 分解の `ReduceMean`）は結合順序が
+//!   PyTorch と異なり bit 同一を求めない。[`Expectation::Req7BaselineNonRegression`]: REQ-7 式
+//!   `abs_err / (|ref| + 1e-6) <= 1e-3` の `fail_count == 0` を必須とし、ケースごとの実測上限
+//!   baseline（[`ReductionBaseline`]）への fail-closed 非後退も判定する（ceiling は余裕係数なし・
+//!   更新は人間承認必須。`docs/onnx-pytorch-fixture-reduction-parity-judgment-decision.md`）。
+//! - `MaxPool`・`Flatten` は [`Expectation::BitExact`]。振り分けは
+//!   [`assert_expectation_matches_op_types`] が検査する。
+//! - ホスト CPU のみのため REQ-2 の対象外（`docs/onnx-model-zoo-parity.md` §4）。計算は逐次ループのみ
+//!   （`rayon`・SIMD・CPU feature 分岐なし）で、baseline は環境に依らず単一。
+//! - `dynamo=False`（opset 13）と `dynamo=True`（opset 20）の双方を fixture 化する。dynamo は
+//!   `GlobalAveragePool`・`Flatten` を別 op 列へ分解することがあり、実際の列は `reference.json` の
+//!   `exporters.<exporter>.op_types` に記録される（分解後 op は実装済み）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -158,11 +85,9 @@ struct ExporterRecord {
     op_types: Option<Vec<String>>,
     #[serde(default)]
     name_map: Option<HashMap<String, String>>,
-    /// `name_map` に対応が見つからなかった initializer 名（`gen_reference.
-    /// py::export_one` が「隠さず unmapped として記録する」方針で書き出す
-    /// フィールド。R2 検査で `graph.initializers` の全件が `name_map` と
-    /// 本フィールドのいずれかに過不足なく属することを検証するために使う
-    /// レビュー指摘対応。イシュー #2329 PR #2343）。
+    /// `name_map` に対応が見つからなかった initializer 名（`gen_reference.py::export_one` が
+    /// unmapped として記録する）。R2 検査で `graph.initializers` の全件が `name_map` と
+    /// 本フィールドのいずれかに過不足なく属することの検証に使う。
     #[serde(default)]
     unmapped_initializers: Option<Vec<String>>,
     #[serde(default)]
@@ -225,32 +150,16 @@ fn raw_f32(t: &RawTensor) -> Option<(&[f32], &[i64])> {
     }
 }
 
-/// R2: `graph.initializers` のうち `name_map`（onnx 初期化子名 -> PyTorch
-/// `state_dict` キー）に載っているものが、対応する `state_dict` テンソルと
-/// bit 完全一致することを検査する。`unmapped_initializers`（Reshape の
-/// shape 定数等、モデルパラメータではない initializer）は対象外
-/// （`gen_reference.py::export_one` の値ベース対応付けの生成時コメント
-/// 参照）。
+/// R2: `graph.initializers` のうち `name_map`（onnx 初期化子名 -> PyTorch `state_dict` キー）に
+/// 載るものが、対応する `state_dict` テンソルと bit 完全一致することを検査する。
+/// `unmapped_initializers`（Reshape の shape 定数等、モデルパラメータではないもの）は対象外。
 ///
-/// **網羅性検査（codex-review 指摘対応。イシュー #2329 PR #2343）**:
-/// `name_map` のみを検査する素朴な実装は、対応表が空・一部欠落していても
-/// 何も検査せず素通りしてしまう（R2 の「重みの bit 一致」を実質検証しない
-/// blind spot）。これを防ぐため、値の突合に先立って次の 2 点を fail-closed
-/// に検証する。
-/// 1. `name_map` の値（`state_dict` キー側）が `case.state_dict` の全キーと
-///    重複なく一対一対応すること（`state_dict` の重みが 1 つも漏れず・
-///    2 重に数えられず検査対象になることの保証）。ただし `*.num_batches_
-///    tracked`（`nn.BatchNorm*d` が eval 時には参照しない整数バッファで、
-///    ONNX グラフへ export されない PyTorch 既知の仕様。実測で
-///    `bn*_eval*` ケース全件が該当）は本検査の対象から除外する
-///    （`gen_reference.py::tensor_record` が dtype を問わず `f32` へ
-///    キャストして記録するため、除外しないと ONNX 側に対応物が存在しない
-///    バッファまで bit 一致検査対象に含めることを要求してしまい誤検知に
-///    なる）
-/// 2. `graph.initializers` の全キーが `name_map`（検査対象）と
-///    `unmapped_initializers`（意図的に対象外と記録済み）のいずれか一方に
-///    過不足なく属すること（初期化子が静かに検査対象からも記録からも
-///    漏れるのを防ぐ）
+/// 網羅性（`name_map` が空・一部欠落でも素通りしないよう、値の突合の前に fail-closed で検証する）:
+/// 1. `name_map` の値が `case.state_dict` の全キーと重複なく一対一対応すること。ただし
+///    `*.num_batches_tracked`（`BatchNorm` が eval 時に参照せず ONNX へ export されない整数バッファ。
+///    `gen_reference.py::tensor_record` が `f32` へキャストして記録するため）は除外する。
+/// 2. `graph.initializers` の全キーが `name_map` か `unmapped_initializers` のいずれか一方に
+///    過不足なく属すること。
 fn assert_r2_initializers_match_state_dict(
     graph: &fandhe_ai_onnx_interop::onnx::graph::Graph,
     case: &CaseRecord,
@@ -432,8 +341,7 @@ const REDUCTION_OP_TYPES: &[&str] = &[
     "ReduceMean",
 ];
 
-/// 出力の判定方式。モジュール doc「判定方式についての注記」参照
-/// （2026-09-28 ユーザー承認で正式方式へ移行）。
+/// 出力の判定方式。モジュール doc「判定方式」参照。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expectation {
     /// 選択・形状操作（`MaxPool`・`Flatten`）。フォールバックなしの bit 一致のみ。
@@ -441,9 +349,8 @@ enum Expectation {
     BitExact,
     /// 縮約系（`Conv`・`AveragePool`・`GlobalAveragePool`・
     /// `BatchNormalization`。dynamo 分解経路の `ReduceMean` を含む）。
-    /// PyTorch 実行系との結合順序差により bit 完全一致は原理的に目標に
-    /// できないため、縮約系の受け入れ条件から bit 同一を外し、次の併用
-    /// 方式で判定する（2026-09-28 ユーザー承認）:
+    /// PyTorch 実行系との結合順序差により bit 完全一致は原理的に目標にできないため、
+    /// 次の併用方式で判定する:
     ///
     /// 1. REQ-7 事前固定式 `abs_err / (|ref| + 1e-6) <= 1e-3` の
     ///    `fail_count == 0`（必須条件。tolerance は変更しない）
@@ -588,12 +495,8 @@ const EXPECTATIONS: &[(&str, &str, Expectation)] = &[
     ("flatten_start2", "dynamo", Expectation::BitExact),
 ];
 
-/// `(case_name, exporter_name)` に対応する [`Expectation`] を `EXPECTATIONS`
-/// から引く単一の真実源（レビュー指摘対応。イシュー #2329）。
-/// `fixture_test!` マクロはこの関数を経由するため、各テスト関数呼び出し側で
-/// `Expectation` を個別に指定する必要がなくなり、表の更新とテストの判定方式が
-/// 構造的にズレなくなる（表を更新してもマクロ呼び出し側の引数を直し忘れて
-/// 検出されない、という取りこぼし経路を排除する）。
+/// `(case_name, exporter_name)` に対応する [`Expectation`] を `EXPECTATIONS` から引く単一の真実源。
+/// `fixture_test!` マクロがこの関数を経由するため、表とテストの判定方式がズレない。
 fn expectation_for(case_name: &str, exporter_name: &str) -> Expectation {
     EXPECTATIONS
         .iter()
@@ -628,10 +531,8 @@ fn expectation_table_matches_reference_cases() {
     );
 }
 
-/// 1 ケース・1 exporter を decode → build_graph → run し、[`DiffStats`]
-/// までを計算する（判定方式に依存しない共通部分）。[`run_case`] から呼ばれる
-/// 単一の真実源（レビュー指摘対応。イシュー #2329 PR #2343。判定ロジックを
-/// 重複実装すると decode／run 経路がズレるリスクがあるため一本化する）。
+/// 1 ケース・1 exporter を decode → build_graph → run し、[`DiffStats`] までを計算する
+/// （判定方式に依存しない共通部分。decode／run 経路を一本化するため [`run_case`] から呼ぶ）。
 fn compute_case_stats(case_name: &str, exporter_name: &str, case: &CaseRecord) -> DiffStats {
     let exporter = case
         .exporters
@@ -659,15 +560,9 @@ fn compute_case_stats(case_name: &str, exporter_name: &str, case: &CaseRecord) -
     let graph = build_graph(&model)
         .unwrap_or_else(|e| panic!("{case_name} [{exporter_name}]: build_graph 失敗: {e}"));
 
-    // `exporter.op_types` は生成側（`gen_reference.py`）が export 直後に記録した
-    // 期待 op 列であり、これまでは `eprintln!` によるログ出力にしか使っていなかった
-    // （レビュー指摘。イシュー #2329 PR #2343。対象 op〈Conv・Pool・BN・Flatten〉の
-    // 実行が別演算列へ回帰しても、参照出力さえ一致すれば fixture テストが検出でき
-    // ない状態だった）。ここで実際に decode した `graph.nodes` の `op_type` 列と
-    // 突合し、fixture が意図した op 列のまま保たれていることを検証する。
-    // `op_types` 欠落を無言で検査省略しない（既出の R2 initializer 対応表が空でも
-    // 通過していた指摘と同型の「無言 skip」を避けるため、現行 39 レコード全件が
-    // 値を持つ前提を `unwrap_or_else` で強制する。欠落は生成側の問題として fail）。
+    // `exporter.op_types`（生成側が export 直後に記録した期待 op 列）を、実際に decode した
+    // `graph.nodes` の `op_type` 列と突合し、fixture が意図した op 列のままであることを検証する。
+    // 欠落を無言で検査省略せず、`unwrap_or_else` で fail させる（欠落は生成側の問題）。
     let expected_op_types = exporter.op_types.as_ref().unwrap_or_else(|| {
         panic!(
             "{case_name} [{exporter_name}]: reference.json に op_types が無い \
@@ -723,15 +618,10 @@ fn compute_case_stats(case_name: &str, exporter_name: &str, case: &CaseRecord) -
     stats
 }
 
-/// [`Expectation`] の割当が [`EXPECTATIONS`] の表書き換えで無断に緩和・
-/// 厳格化されていないかを機械検査する（`op_types` 列に縮約系 op
-/// （[`REDUCTION_OP_TYPES`]）を 1 つでも含む場合は
-/// [`Expectation::Req7BaselineNonRegression`]、含まない場合は
-/// [`Expectation::BitExact`] でなければならない）。表の手動編集で縮約系
-/// ケースを `BitExact` 側へ動かす・あるいは純粋な選択・形状操作ケースを
-/// `Req7BaselineNonRegression` 側へ動かす、という双方向の書き換えミスを
-/// fail-closed に検出する（レビュー指摘の再発防止。「R2 対応表が空でも
-/// 通過する」「op_types が未検査」と同型の構造的な見逃しを防ぐ狙い）。
+/// [`Expectation`] の割当が [`EXPECTATIONS`] の表書き換えで無断に緩和・厳格化されていないかを
+/// 機械検査する。`op_types` に縮約系 op（[`REDUCTION_OP_TYPES`]）を 1 つでも含めば
+/// [`Expectation::Req7BaselineNonRegression`]、含まなければ [`Expectation::BitExact`] でなければならない。
+/// 双方向の書き換えミスを fail-closed に検出する。
 fn assert_expectation_matches_op_types(
     case_name: &str,
     exporter_name: &str,
@@ -758,9 +648,8 @@ fn assert_expectation_matches_op_types(
 }
 
 /// 1 ケース・1 exporter を decode → build_graph → run → 判定まで実行する。
-/// 判定は [`compute_case_stats`] が返す [`DiffStats`] に対して
-/// [`Expectation`] ごとの合否基準を適用する（モジュール doc「判定方式に
-/// ついての注記」参照。2026-09-28 ユーザー承認で正式方式へ移行）。
+/// 判定は [`compute_case_stats`] の [`DiffStats`] に [`Expectation`] ごとの合否基準を適用する
+/// （モジュール doc「判定方式」参照）。
 fn run_case(case_name: &str, exporter_name: &str, case: &CaseRecord, expectation: Expectation) {
     let op_types = case
         .exporters
@@ -799,11 +688,8 @@ fn run_case(case_name: &str, exporter_name: &str, case: &CaseRecord, expectation
     }
 }
 
-/// `(case_name, exporter_name)` の 2 引数のみを取る。判定方式（[`Expectation`]）
-/// は呼び出し側で個別指定せず、[`expectation_for`] 経由で `EXPECTATIONS`
-/// （単一の真実源）から引く（レビュー指摘対応。イシュー #2329。以前は
-/// 呼び出し側にも `Expectation` を渡していたため、表を更新してもここを
-/// 直し忘れると検出されないズレが生じ得た）。
+/// `(case_name, exporter_name)` の 2 引数のみを取る。判定方式（[`Expectation`]）は
+/// [`expectation_for`] 経由で `EXPECTATIONS`（単一の真実源）から引き、呼び出し側で個別指定しない。
 macro_rules! fixture_test {
     ($fn_name:ident, $case_name:literal, $exporter_name:literal) => {
         #[test]
@@ -903,8 +789,8 @@ fixture_test!(flatten_start2_dynamo, "flatten_start2", "dynamo");
 
 /// 縮約系 1 ケース・1 exporter の記録済み実測上限 baseline。
 ///
-/// ceiling は実測値そのもの（余裕係数を掛けない。`docs/onnx-pytorch-fixture-
-/// reduction-parity-judgment-decision.md` 2026-09-28 ユーザー承認）。
+/// ceiling は実測値そのもの（余裕係数を掛けない。
+/// `docs/onnx-pytorch-fixture-reduction-parity-judgment-decision.md` 参照）。
 /// `baseline_fail_count` は REQ-7 事前固定式での fail 要素数であり、
 /// `run_case` が別途 `stats.fail_count == 0` を必須条件として検査済みの
 /// ため本 baseline でも常に `0` を要求する（`reduction_baselines_are_well_
@@ -1325,35 +1211,19 @@ fn reduction_baselines_are_well_formed() {
 }
 
 // ============================================================================
-// external data（外部 `.data` ファイル）fixture 突合（イシュー #2347）
+// external data（外部 `.data` ファイル）fixture 突合
 // ============================================================================
 //
-// `tests/fixtures/pytorch-onnx-external-data/`（PyTorch dynamo exporter の
-// external data を再 inline 化しない生出力。`README.md` 参照）を
-// `onnx::external_data::build_graph_with_external_data` 経由で読み込み、
-// #2329 の `Req7BaselineNonRegression`（`REDUCTION_BASELINES`）と**同じ
-// 仕組み**（ケース集合の完全一致検査・`fail_count == 0` を必須条件とした
-// うえで `total`／`max_abs_diff`／`max_rel_err`／`mean_abs_diff` の実測値
-// そのものを ceiling とする fail-closed 非後退判定）を、本 fixture 専用の
-// `EXTERNAL_DATA_BASELINES` で適用する（2026-09-28 ユーザー承認・レビュー
-// 対応）。`REDUCTION_BASELINES` の既存行を再利用しない
-// （`pytorch-onnx-cnn-ops` fixture と `pytorch-onnx-external-data` fixture
-// は生成のたびに重みの実際の bit 列が変わりうる別個のコミット済み
-// fixture〈[`ExternalManifestEntry`] のコメント参照〉のため、たとえ
-// `case_name` が同じでも重み・参照出力は独立している。テーブルを分離する
-// ことで、どちらの fixture を再生成しても互いの baseline を巻き込まずに
-// 更新できる）。
+// `tests/fixtures/pytorch-onnx-external-data/`（PyTorch dynamo exporter の external data を
+// inline 化しない生出力。`README.md` 参照）を `build_graph_with_external_data` 経由で読み込み、
+// `Req7BaselineNonRegression` と同じ方式（ケース集合の完全一致・`fail_count == 0` 必須・実測値を
+// ceiling とする fail-closed 非後退判定）を専用の `EXTERNAL_DATA_BASELINES` で適用する。
+// `REDUCTION_BASELINES` は再利用しない（両 fixture は別個にコミット済みで、再生成しても
+// 互いの baseline を巻き込まないよう分離する）。
 
-// external data の実解決（`build_graph_with_external_data`）は unix
-// でのみ成功する（`ExternalDataError::UnsupportedPlatformForSecureResolve`
-// の doc 参照）。この import・`compute_external_case_stats`・
-// baseline 非後退判定ヘルパは実解決に成功することを前提とする
-// `external_data_fixture_matches_self_contained_reference` 専用のため
-// `cfg(unix)` で揃える（Cursor Bugbot 指摘対応。他の external data
-// fixture テスト——`external_data_fixture_actually_uses_external_path`・
-// `external_data_fixture_bytes_entry_point_still_rejects`・
-// `external_data_baselines_are_well_formed`——は decode／manifest 参照・
-// 静的テーブル検査のみで実解決を行わないため OS 非依存のまま維持する）。
+// external data の実解決（`build_graph_with_external_data`）に成功することを前提とする
+// `external_data_fixture_matches_self_contained_reference` 専用の import・ヘルパのため cfg で揃える。
+// 他の external data テストは decode／manifest 参照・静的テーブル検査のみなので OS 非依存。
 #[cfg(any(unix, windows))]
 use fandhe_ai_onnx_interop::onnx::external_data::{
     ExternalDataOptions, build_graph_with_external_data,
@@ -1449,7 +1319,7 @@ fn compute_external_case_stats(case_name: &str, entry: &ExternalManifestEntry) -
         expected_tensor.as_slice().expect("as_slice 失敗"),
     );
     // `run_case` と同型の実測値ログ（`EXTERNAL_DATA_BASELINES` の再測定時に
-    // `--nocapture` で拾う。イシュー #2347・§4 レビュー対応）。
+    // `--nocapture` で拾う）。
     eprintln!(
         "{case_name} [external-data]: total={} req7_fail_count={} max_abs_diff={:?} \
          max_rel_err={:?} mean_abs_diff={:?}",
@@ -1473,15 +1343,12 @@ struct ExternalDataBaseline {
     baseline_mean_abs_diff_ceiling: f64,
 }
 
-/// 記録済み baseline 一覧（3 行 = `EXTERNAL_DATA_CASE_NAMES` の 3 ケース）。
+/// 記録済み baseline 一覧（`EXTERNAL_DATA_CASE_NAMES` の 3 ケース）。
 ///
-/// 出典: 本レビュー対応時に `cargo test -p fandhe-ai-onnx-interop --test \
-/// onnx_interp_pytorch_cnn_fixture external_data_fixture_matches_self_
-/// contained_reference -- --nocapture --test-threads=1` で実測した値
-/// （`compute_external_case_stats` の `eprintln!` 出力。2026-09-28）。
-/// fixture はリポジトリにコミット済みの固定バイト列（`.onnx`／`.onnx.data`
-/// ・`manifest.json` とも再生成しない限り不変）のため、`REDUCTION_
-/// BASELINES` と同じく CI・ローカルを問わず単一の値で成立する。
+/// 出典: `cargo test -p fandhe-ai-onnx-interop --test onnx_interp_pytorch_cnn_fixture
+/// external_data_fixture_matches_self_contained_reference -- --nocapture --test-threads=1` の
+/// `eprintln!` 出力の実測値。fixture はコミット済みの固定バイト列のため、CI・ローカルを問わず
+/// 単一の値で成立する。
 static EXTERNAL_DATA_BASELINES: &[ExternalDataBaseline] = &[
     ExternalDataBaseline {
         case_name: "conv2d_basic",
@@ -1630,24 +1497,13 @@ fn external_data_baselines_are_well_formed() {
     }
 }
 
-/// 1. external data 経由で計算した出力が、`manifest.json` に記録した
-///    自己完結参照出力（PyTorch がこのスクリプトの重みに対して計算した
-///    値）と一致すること（縮約系 op `Conv` を含むため REQ-7 事前固定式
-///    `fail_count == 0` を要求したうえで、`EXTERNAL_DATA_BASELINES` による
-///    fail-closed 非後退判定〈`total`／`max_abs_diff`／`max_rel_err`／
-///    `mean_abs_diff` の実測値そのものを ceiling とする〉も適用する
-///    （#2329 の `Req7BaselineNonRegression` と同じ判定方式。2026-09-28
-///    ユーザー承認。モジュール冒頭コメント参照）。
-/// 2. initializer の bit 完全一致（external data 経由での読み込み値 vs
-///    `.onnx.data` ファイルの生バイト列を直接 f32 として解釈した値）。
-///    実装計画 §4.5 の 1・3 をまとめたもの（2 は `.data` ファイルへの直接
-///    突合に置き換え。時間制約により `conv2d_*` 3 ケースへ限定——
-///    `README.md`「実測結果」節参照）。
+/// 1. external data 経由の出力が、`manifest.json` の自己完結参照出力と一致すること（縮約系 op
+///    `Conv` を含むため REQ-7 事前固定式 `fail_count == 0` を必須とし、`EXTERNAL_DATA_BASELINES` による
+///    fail-closed 非後退判定も適用する。方式は `Req7BaselineNonRegression` と同じ）。
+/// 2. initializer の bit 完全一致（external data 経由の読み込み値 vs `.onnx.data` の生バイト列を
+///    f32 として解釈した値。`conv2d_*` 3 ケースに限定。`README.md`「実測結果」節参照）。
 ///
-/// `build_graph_with_external_data` の実解決は unix でのみ成功する
-/// （`ExternalDataError::UnsupportedPlatformForSecureResolve`）ため
-/// `cfg(unix)` 限定（Cursor Bugbot 指摘対応・PRRT_kwDOTuUCJc6mrW…。
-/// 上の import コメント参照）。
+/// 実解決（`build_graph_with_external_data`）に成功する前提のテストのため、import と同じ cfg で揃える。
 #[cfg(any(unix, windows))]
 #[test]
 fn external_data_fixture_matches_self_contained_reference() {
@@ -1709,17 +1565,12 @@ fn external_data_fixture_matches_self_contained_reference() {
     }
 }
 
-/// [`external_data_fixture_matches_self_contained_reference`] の
-/// unix・Windows 以外向け契約テスト（Cursor Bugbot 指摘・
-/// PRRT_kwDOTuUCJc6mrW… 対応。イシュー #2349 で Windows 対応後に対象を
-/// 一般化）。unix・Windows 以外では封じ込めオープン相当の安全な経路解決
-/// 手段を持たないため、`build_graph_with_external_data` はファイルの実在
-/// 有無に関わらず常に `ExternalDataError::UnsupportedPlatformForSecureResolve`
-/// で fail-closed に拒否する（`external_data.rs` モジュール doc「それ以外
-/// （wasm32 等）」節参照）。fixture 自体（`.onnx` 本体）は実在する
-/// コミット済みファイルを使うが、companion `.onnx.data` には一切
-/// アクセスしない（unix・Windows 以外の `resolve_and_open` は `location`
-/// の文字列検証のみ行い、実ファイルの open を試みないため）。
+/// [`external_data_fixture_matches_self_contained_reference`] の unix・Windows 以外向け契約テスト。
+/// これらの環境では封じ込めオープン相当の安全な経路解決手段が無いため、
+/// `build_graph_with_external_data` はファイルの実在に関わらず常に
+/// `ExternalDataError::UnsupportedPlatformForSecureResolve` で fail-closed に拒否する
+/// （`external_data.rs` モジュール doc「それ以外（wasm32 等）」節）。fixture 本体（`.onnx`）は
+/// 実在ファイルを使うが、companion `.onnx.data` は開かない（`location` の文字列検証のみ行うため）。
 #[cfg(not(any(unix, windows)))]
 #[test]
 fn external_data_fixture_rejected_as_unsupported_platform_when_not_unix() {

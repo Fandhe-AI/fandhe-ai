@@ -292,10 +292,8 @@ fn gemm_forward_bit_identical_with_trans_b_and_bias() {
 
 #[test]
 fn gemm_rejects_arity_outside_two_to_three_in_autograd() {
-    // codex-review 指摘（PR #2313・イシュー #2186）: `interp::compute_gemm`
-    // には入力数検査（2〜3 個）があったが autograd 経路（本ファイル）には
-    // 無く、余剰入力（4 個以上）を無検証で受理し得た。`validate_gemm_arity`
-    // 共用化後は同じ `InputArityMismatch` を返すことを確認する。
+    // autograd 経路でも `interp::compute_gemm` と同じ入力数検査（2〜3 個）を行い、余剰入力
+    // （4 個以上）を `validate_gemm_arity` 共用で `InputArityMismatch` として拒否することを確認する。
     let graph = single_node_graph(node("Gemm", vec!["a"], vec!["y"]), vec!["a"], "y");
     let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
     let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
@@ -318,11 +316,8 @@ fn gemm_rejects_arity_outside_two_to_three_in_autograd() {
 
 #[test]
 fn gemm_broadcast_zero_requires_c_shape_exactly_mn_in_autograd() {
-    // codex-review 指摘（PR #2313・イシュー #2186）: 旧 opset `broadcast=0`
-    // の `C` 形状検証は interp 経路にのみ存在し、同一 ONNX ノードで interp
-    // が拒否する `C` ブロードキャストを autograd（`GemmFn`）は受理し得た。
-    // `validate_gemm_broadcast` 共用化後、`Const`（`Var` 非追跡）入力では
-    // interp と同じ `InvalidAttribute` を返すことを確認する。
+    // 旧 opset `broadcast=0` の `C` 形状検証を interp と autograd（`GemmFn`）で `validate_gemm_broadcast`
+    // 共用にし、`Const`（`Var` 非追跡）入力では interp と同じ `InvalidAttribute` を返すことを確認する。
     let graph = single_node_graph(
         node_with_attrs(
             "Gemm",
@@ -358,14 +353,9 @@ fn gemm_broadcast_zero_requires_c_shape_exactly_mn_in_autograd() {
 
 #[test]
 fn gemm_broadcast_zero_requires_c_shape_exactly_mn_when_c_is_var() {
-    // Cursor Bugbot 指摘是正（イシュー #2313）: 旧実装は `A`／`B`／`C` が
-    // いずれも `Const(Value::F32)` の場合のみ shape 検査しており、`C` が
-    // `Var`（勾配追跡対象。Gemm は autograd 対応 op のため通常の学習
-    // 経路で `C`〈bias〉も trainable な `Var` として渡ることが多い）だと
-    // 不在扱いになって検査が素通りしていた。`A`／`B` を `Const`、`C` を
-    // `Var` にした場合でも interp と同じ `InvalidAttribute` を返す
-    // ことを確認する（このテストが旧実装では通らなかった＝検査が
-    // 効いていなかったことの再現）。
+    // `C` が `Var`（勾配追跡対象。学習経路では `C`〈bias〉も trainable な `Var` として渡ることが多い）
+    // でも shape 検査が素通りしないこと。`A`／`B` を `Const`、`C` を `Var` にした場合も interp と同じ
+    // `InvalidAttribute` を返すことを確認する。
     let graph = single_node_graph(
         node_with_attrs(
             "Gemm",
@@ -728,8 +718,7 @@ fn forward_counts_duplicate_and_empty_input_names_as_declared() {
 }
 
 /// `BindOptions::with_trainable` に typo（存在しない initializer 名）を渡すと
-/// `bind` が fail-closed で拒否することを確認する（レビュー指摘: PR #2223
-/// codex-review discussion）。黙って無視すると全パラメータが `var_no_grad` の
+/// `bind` が fail-closed で拒否することを確認する。黙って無視すると全パラメータが `var_no_grad` の
 /// まま `bind` が成功し `params()` が空になり、fine-tuning が無言で何も
 /// 更新しない状態になりうるため、`bind` の時点で検出する必要がある。
 #[test]
@@ -798,10 +787,9 @@ fn unsupported_op_is_rejected_fail_closed() {
 
 #[test]
 fn new_ext_op_from_issue_2186_is_rejected_fail_closed_in_autograd() {
-    // イシュー #2186 で `interp`（非勾配）に追加した 8 op（`Tanh` を代表
-    // 例とする）も、autograd 経路（本ファイル・#2078）では明示 fail-closed
-    // 腕へ追加済みで `UnsupportedInAutograd` を返す（`other =>` の一般
-    // `UnsupportedOp` に落ちない。`autograd.rs::dispatch_node` 参照）。
+    // `interp`（非勾配）の拡張 8 op（`Tanh` を代表例とする）は、autograd 経路では明示 fail-closed
+    // 腕で `UnsupportedInAutograd` を返す（`other =>` の一般 `UnsupportedOp` に落ちない。
+    // `autograd.rs::dispatch_node` 参照）。
     let graph = single_node_graph(node("Tanh", vec!["x"], vec!["y"]), vec!["x"], "y");
     let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
     let bound = BoundGraph::bind(&graph, &tape, &BindOptions::default()).unwrap();
@@ -878,9 +866,8 @@ fn shape_and_cast_const_paths_work_without_severing_needed_gradients() {
 //
 // `model_onnx_backward_gradient_matches_finite_difference` は Gemm/Relu/Sigmoid
 // 経路のみを経由し、broadcast 縮約を伴う Add/Mul/Div・Sqrt/Erf・batched/broadcast
-// MatMul・任意 axis Softmax・LayerNormalization の dx/dscale/dbias を検証しない
-// （レビュー指摘: PR #2223 codex-review discussion_r4072652855。P2・ブロック対象外
-// だが P1 修正〈数値契約不整合〉の再発防止のため追加する）。
+// MatMul・任意 axis Softmax・LayerNormalization の dx/dscale/dbias を検証しないため、
+// それらを本節で検証する。
 
 /// 単一ノードグラフに対する汎用 FD 勾配検証ヘルパー。損失は `sum(output)`
 /// （`Var::sum(None)`）とし、`inputs` の各要素を中心差分（`h`）で摂動して
@@ -982,8 +969,7 @@ fn softmax_backward_empty_axis_with_huge_sibling_dim_does_not_hang() {
     // （`ops/softmax.rs`）と対になる backward 側の回帰テスト。`axis` 自体の
     // サイズ（`inner`）が 0 で兄弟次元（`outer`）が `usize::MAX` の形状は
     // `checked_numel`（tensor-core）が正規に許容するため、backward にも forward
-    // と同じ早期リターンが必要（レビュー指摘: PR #2223 Cursor Bugbot
-    // discussion_r4072661705）。テスト自体が有限時間で完了すること
+    // と同じ早期リターンが必要。テスト自体が有限時間で完了すること
     // （反復ハングしないこと）が本テストの主張。
     let graph = single_node_graph(
         node_with_attrs("Softmax", vec!["x"], vec!["y"], vec![attr_i64("axis", 1)]),
@@ -1146,8 +1132,7 @@ fn softmax_backward_large_upstream_grad_does_not_overflow() {
     // `dot`（f64）を乗算・減算の前に `f32` へ downcast すると、有限の
     // `f32` 入力上流勾配でも `dx` が `Inf` へ overflow しうる
     // （`autodiff::grad::softmax_vjp_along_large_upstream_grad_does_not_
-    // overflow` と同じ懸念・同じ入力値。レビュー指摘: PR #2223 Cursor
-    // Bugbot discussion_r4072661711）。`x = [0, ln(3)]` は
+    // overflow` と同じ懸念・同じ入力値）。`x = [0, ln(3)]` は
     // `Softmax(x) = [0.25, 0.75]` と厳密に一致するため、`y=[0.25,0.75]`・
     // `g=[3e38,-3e38]` で `dot=-1.5e38` となり `g[0]-dot=4.5e38` が
     // `f32::MAX`（約 3.4e38）を超える早期 downcast バグを再現する。

@@ -1,34 +1,21 @@
-//! イシュー #2081（REQ-7）: ONNX Model Zoo（`onnx/models`。第三者公開モデル）
-//! に対する import・実行の到達性検証。
+//! ONNX Model Zoo（`onnx/models`。第三者公開モデル）に対する import・実行の到達性検証（REQ-7）。
 //!
-//! 自前生成 fixture（`model.onnx`・`slice_repro.onnx`・非コミット
-//! `transformer.onnx`）はこれまで decode／`build_graph`／`run` の各段を
-//! 検証してきたが、第三者が公開する実モデルに対する到達性は未立証だった
-//! （REQ-7 の第三者 fixture による裏付け）。本ファイルは
-//! `tests/fixtures/model-zoo/` 配下のモデルを `decode → build_graph → run`
-//! の全経路で検証し、期待値表（[`RunExpectation`]）に対して fail-closed に
-//! 固定する。
+//! `tests/fixtures/model-zoo/` 配下のモデルを `decode → build_graph → run` の全経路で検証し、
+//! 期待値表（[`RunExpectation`]）に対して fail-closed に固定する。
 //!
-//! ## HEAD 時点の位置づけ（green parity ではない）
+//! ## 現状の位置づけ（green parity ではない）
 //!
-//! `Conv` 自体はイシュー #2076 で実装済みだが、`auto_pad`（`NOTSET` 以外。
-//! group conv 等も含む）は未対応のまま（追跡先はイシュー #2199。
-//! `docs/onnx-model-zoo-parity.md` §5）。tier A（`mnist-12`）はこの
-//! `auto_pad` 属性検証（`InterpError::Op(OpError::InvalidConvAttribute)`）で
-//! `run` が止まるため、HEAD 時点でも 1 件も end-to-end 実行できない。
-//! 本ファイルの成果は「ハーネス・被覆台帳・fail-closed な期待値表」であり、
-//! 未対応属性が実装され `run` が先へ進んだ場合は該当エントリの
-//! [`RunExpectation`] を更新する（`docs/onnx-model-zoo-parity.md` §6 の
-//! 期待値反転手順）。
+//! `Conv` の `auto_pad`（`NOTSET` 以外。group conv 等を含む）は未対応で、tier A（`mnist-12`）は
+//! `InterpError::Op(OpError::InvalidConvAttribute)` で `run` が止まり、end-to-end 実行できるモデルは 0 件。
+//! 本ファイルの成果は「ハーネス・被覆台帳・fail-closed な期待値表」であり、未対応属性が
+//! 実装され `run` が先へ進んだら該当エントリの [`RunExpectation`] を更新する
+//! （手順: `docs/onnx-model-zoo-parity.md` §6）。
 //!
-//! ## 判定式についての注記（REQ-2 との混同禁止）
+//! ## 判定式
 //!
-//! `Parity` 判定は `tests/onnx_interp.rs` 等と同じ REQ-7 事前固定基準
-//! `abs_err / (|ref| + 1e-6) <= 1e-3` を用いる。`.claude/rules/coding-rust.md`
-//! の REQ-2 バックエンド間数値一致 OR 複合判定（相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満）とは別指標であり、両者を混同してどちらかを緩和しない。
-//! ONNX インタープリタはホスト CPU 実行のみ（GPU 経路・実測 baseline が無い）
-//! のため REQ-2 の対象外（構造的 N/A。`docs/onnx-model-zoo-parity.md` §4）。
+//! `Parity` 判定は REQ-7 事前固定基準 `abs_err / (|ref| + 1e-6) <= 1e-3`（`tests/onnx_interp.rs` と同じ）。
+//! `.claude/rules/coding-rust.md` の REQ-2 複合判定とは別指標で、混同して緩和しない。
+//! ONNX インタープリタはホスト CPU のみのため REQ-2 の対象外（`docs/onnx-model-zoo-parity.md` §4）。
 
 mod support;
 
@@ -542,7 +529,7 @@ fn resnet50_v1_12_matches_expectation() {
     run_tier_b("resnet50-v1-12");
 }
 
-// --- 上限付きローダーの単体テスト（codex-review P0 指摘対応・PR #2225 sibling） ---
+// --- 上限付きローダーの単体テスト ---
 
 /// `read_file_bounded_with_limit` が上限超過を fail-closed で拒否し、上限
 /// ちょうどは許容することを検証する（`tempfile` は許容依存外のため

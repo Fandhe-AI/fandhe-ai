@@ -1,33 +1,19 @@
-//! `onnx::interp::run_with_ops`（イシュー #2077・親 #2076「ONNX import
-//! モデルの GPU 実行」）の `BackendOps` dispatcher 統合テスト。
+//! `onnx::interp::run_with_ops` の `BackendOps` dispatcher 統合テスト。
 //!
-//! CUDA／Metal 実機を必要とせず（`BackendOps` はテスト double または
-//! `CpuBackendOps` を使う）、次を CI で検証する:
+//! CUDA／Metal 実機は不要（`BackendOps` はテスト double か `CpuBackendOps`）。検証項目:
+//! 1. `run`（`dev_ops = None`）の結果はホスト実装のみで bit 完全に決定的。
+//! 2. `run_with_ops(CpuBackendOps)` は対象 op（`MatMul`／`Gemm`／`Add`／`Mul`／`Div`／
+//!    `Sqrt`／`Softmax`／`LayerNormalization`）を device 側へディスパッチする（[`DispatchReport`]）。
+//! 3. `BackendError::Unsupported` を返す実装（`UnsupportedOps`）ではホストへフォールバックし、
+//!    全ノードが `host_nodes` に記録される。
+//! 4. `Unsupported`／`ShapeMismatch` 以外のエラーを返す実装（`FailingOps`）では
+//!    [`InterpError::Backend`] が伝播する（黙示のホストフォールバックはしない。OWASP A08）。
+//! 5. `Relu` の `NaN` 伝播（[`fandhe_ai_tensor_core::ScalarUnaryOp::Relu`] 契約）が opt-in ON でも維持される。
 //!
-//! 1. `run`（`dev_ops = None`）は本イシュー導入前と bit 完全に不変
-//!    （実装計画契約 (a)）
-//! 2. `run_with_ops(CpuBackendOps)` は対象 op（`MatMul`／`Gemm`／`Add`／
-//!    `Mul`／`Div`／`Sqrt`／`Softmax`／`LayerNormalization`）を device 側
-//!    （ここでは `CpuBackendOps`）へディスパッチする（[`DispatchReport`]
-//!    で確認）
-//! 3. `BackendError::Unsupported` を返す `BackendOps` 実装
-//!    （`UnsupportedOps`）ではホスト実装へフォールバックし、全ノードが
-//!    `host_nodes` に記録される
-//! 4. `BackendError::Unsupported`／`ShapeMismatch` 以外のエラーを返す
-//!    `BackendOps` 実装（`FailingOps`）では [`InterpError::Backend`] が
-//!    伝播する（ホストへの黙示フォールバックはしない。OWASP A08）
-//! 5. `Relu` の `NaN` 伝播（[`fandhe_ai_tensor_core::ScalarUnaryOp::Relu`]
-//!    契約）が opt-in ON でも維持される（`BackendOps::relu` の NaN→0
-//!    契約を誤って使っていないことの回帰）
-//!
-//! 数値契約: 加算・乗算・除算・平方根（reduction を伴わない elementwise
-//! op）は `CpuBackendOps` と `ops::*`（ホスト参照実装）が同一の素朴な
-//! 演算のため bit 完全一致を要求する。GEMM／MatMul／Softmax／
-//! LayerNormalization は reduction の結合順序が異なる（`CpuBackendOps`
-//! は本番 BLIS ブロッキング／rayon 並列カーネル、ホストは逐次
-//! `mul_add` ループ）ため bit 一致を要求せず、`cpu_row_kernel_naive_
-//! parity.rs` と同じ REQ-2 統一複合判定（`fandhe_ai_backend_cpu::parity::
-//! assert_parity`）で突合する（`.claude/rules/coding-rust.md`）。
+//! 数値契約: elementwise（加算・乗算・除算・平方根）は `CpuBackendOps` とホスト参照が同一の
+//! 素朴演算なので bit 完全一致を要求する。GEMM／MatMul／Softmax／LayerNormalization は
+//! reduction の結合順序が異なるため bit 一致を要求せず、`cpu_row_kernel_naive_parity.rs` と同じ
+//! REQ-2 統一複合判定（`assert_parity`。`.claude/rules/coding-rust.md`）で突合する。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -550,13 +536,9 @@ fn run_with_ops_layer_normalization_last_axis_reaches_device() {
 
 #[test]
 fn run_with_ops_layer_normalization_negative_epsilon_stays_on_host() {
-    // 負の epsilon は ONNX 仕様上合法でホスト（`ops::layer_normalization`）
-    // は許容・透過するが、CPU/CUDA/Metal の `validate_layer_norm_launch`
-    // はいずれも起動前 fail-closed 検証で負値を拒否する契約
-    // （各バックエンドの `layer_norm.rs`）。opt-in ON（device 経路）でも
-    // ホストへ委ねてランを中断させない（`interp_device::device_layer_norm`
-    // の必須ガード。cursor(Bugbot) 指摘・PR #2222）。opt-in OFF（`run`）と
-    // 同一結果になることを確認する。
+    // 負の epsilon は ONNX 仕様上合法でホストは許容するが、各バックエンドは起動前に拒否する。
+    // opt-in ON（device 経路）でもホストへ委ねてランを中断させず（`interp_device::device_layer_norm`
+    // の必須ガード）、opt-in OFF（`run`）と同一結果になることを確認する。
     let n = node_with_attrs(
         "LayerNormalization",
         "n_ln_neg_eps",
@@ -784,7 +766,7 @@ fn scalar_unary_binary_enum_variants_are_reachable() {
 
 #[test]
 fn run_with_ops_new_ext_ops_always_stay_on_host_regardless_of_dev_ops() {
-    // イシュー #2186 で追加した 8 op（`interp_ext`）は `Tape::new_with_ops`
+    // 拡張 8 op（`interp_ext`）は `Tape::new_with_ops`
     // が要求する所有 `BackendOps` を借用 `Option<&dyn BackendOps>` から
     // 構築できないため常にホスト実行になる（`interp_ext` 冒頭コメント）。
     // `CpuBackendOps`（device 実行に成功しうる実装）を渡しても
