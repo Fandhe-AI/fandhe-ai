@@ -1,31 +1,18 @@
-//! 内部 op（Rust ネイティブの属性表現）から `NodeProto`（op_type・属性）への
-//! 逆マッピング（イシュー #1773。`onnx::export` の層 A）。
+//! 内部 op（Rust ネイティブの属性表現）から `NodeProto`（op_type・属性）への逆マッピング
+//! （`onnx::export` の層 A）。
 //!
-//! `onnx::interp` の `run` ディスパッチ表が対応する import 対応 36 op
-//! （`Conv` はイシュー #2076・`BatchNormalization`／`GlobalAveragePool`／
-//! `Flatten` はイシュー #2200、`MaxPool`／`AveragePool` はイシュー #2199
-//! （`Conv` に 1D 対応追加を含む）で追加）のうち、`export` allowlist
-//! （既定 domain・26 op）は `MaxPool`／`AveragePool`（import 専用。
-//! interp との対称性はイシュー #2199 で崩れた）・E2〈イシュー #2186・
-//! `Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／`ReduceMean`／`Pad`／`Resize`〉
-//! を含まない（export 側未対応のため allowlist 外）。[`ExportOp`] は
-//! この export allowlist の 26 op を Rust ネイティブの属性表現
-//! （`interp.rs` の `attr_f32`／`attr_i64`／`attr_i64s`／
-//! `attr_i64_required`／`attr_string` が読む値と同じ型）として保持する。属性は
-//! **常に全て書き出す**（既定値であっても省略しない。省略すると「属性欠落＝既定値」
-//! という対称性テストが空虚に pass してしまうため。唯一の例外は [`ExportOp::Transpose`]
-//! の `perm`: 省略時の意味論が入力 rank に依存する（`interp.rs::compute_transpose` ->
-//! `ops::transpose(t, None)` が rank 依存の軸反転を適用する）ため、`None` を静的な
-//! 既定値で埋めずそのまま省略する）。
+//! [`ExportOp`] は export allowlist（既定 domain・26 op）を、`interp.rs` の
+//! `attr_f32`／`attr_i64`／`attr_i64s`／`attr_i64_required`／`attr_string` が読む値と同じ型で
+//! 保持する。import 対応 36 op のうち `MaxPool`／`AveragePool` と `Clip`／`Tanh`／`Gelu`／
+//! `Where`／`Expand`／`ReduceMean`／`Pad`／`Resize` は export 未対応で allowlist 外。
 //!
-//! autodiff の `Op`／`Tape` から本モジュールの `ExportOp` への橋渡し
-//! （`compat::Sequential`／`nn` -> `ExportNode`）は、#2018 の対象外のまま
-//! 後続 issue へ引き継ぐ（本モジュールは現時点ではそれには関与しない）。
-//! `onnx-interop` の crates.io 公開自体は #1963 で承認済みだが、
-//! 本モジュールが facade へ公開するのは import 済みモデルの roundtrip
-//! export ラッパー（`OnnxModel::to_bytes`／`to_path`）のみで、
-//! `ExportOp`／`ExportNode` 等の本モジュール自体の型は facade へ再
-//! エクスポートしない（`export.rs` モジュール冒頭コメント参照）。
+//! 属性は**常に全て書き出す**（既定値でも省略しない。省略すると「属性欠落＝既定値」という
+//! 対称性テストが空虚に pass するため）。例外は [`ExportOp::Transpose`] の `perm`: 省略時の
+//! 意味論が入力 rank に依存する（`ops::transpose(t, None)`）ため、`None` は既定値で埋めず
+//! 省略する。
+//!
+//! facade へ公開するのは roundtrip export ラッパー（`OnnxModel::to_bytes`／`to_path`）のみで、
+//! `ExportOp`／`ExportNode` は再エクスポートしない（`export.rs` モジュール冒頭コメント参照）。
 
 use super::export::{ExportError, encode_tensor};
 use super::graph::{Graph, RawTensor};
@@ -107,36 +94,24 @@ pub enum ExportOp {
     Constant(ConstantAttr),
     /// `LayerNormalization(X, Scale, [B])`。属性 `axis`（INT）／`epsilon`（FLOAT）。
     LayerNormalization(LayerNormAttrs),
-    /// `Conv(X, W, [B])`（イシュー #2076・親 #2034）。属性
-    /// `auto_pad`（STRING）／`dilations`（INTS）／`group`（INT）／
-    /// `kernel_shape`（INTS）／`pads`（INTS）／`strides`（INTS）。
-    /// `ops::ConvAttrs` を interp 側と共用する（`GemmAttrs`／
-    /// `LayerNormAttrs` と同じ設計）。`dilations`／`kernel_shape`／
-    /// `pads`／`strides`／`auto_pad` はいずれも値が空の場合（ONNX 仕様の
-    /// 「未指定」相当。`auto_pad` は `ConvAttrs::default()` の Rust API
-    /// 既定値）属性自体を書き出さない（`interp.rs::attr_ints_typed`／
-    /// `attr_string` が INTS／STRING 型で存在しつつ値が空の属性を
-    /// fail-closed に拒否するため。`Transpose { perm: None }` と同型の
-    /// 「省略で未指定を表す」設計。P0 修正・codex-review 指摘。PR #2220）。
+    /// `Conv(X, W, [B])`。属性 `auto_pad`（STRING）／`dilations`（INTS）／`group`（INT）／
+    /// `kernel_shape`（INTS）／`pads`（INTS）／`strides`（INTS）。`ops::ConvAttrs` を interp 側と
+    /// 共用する。`dilations`／`kernel_shape`／`pads`／`strides`／`auto_pad` は値が空の場合
+    /// （ONNX 仕様の「未指定」相当）属性自体を書き出さない（`interp.rs::attr_ints_typed`／
+    /// `attr_string` が値の空な属性を fail-closed に拒否するため。`Transpose { perm: None }` と
+    /// 同型）。
     /// export したグラフでは `auto_pad` は常に `"NOTSET"`（非空の明示値）
     /// または省略のいずれかであり、空 STRING が書き出されることはない。
     Conv(ConvAttrs),
-    /// `BatchNormalization(X, scale, B, input_mean, input_var)`（イシュー
-    /// #2187・親 #2186〈E1 の逆写像〉。`interp.rs::compute_batch_
-    /// normalization` の逆方向）。入力はちょうど 5（省略不可。`interp` 側
-    /// と同じ fail-closed 契約）。属性は `epsilon`（FLOAT）・`momentum`
-    /// （FLOAT。`ops::BatchNormAttrs` は推論に使わないため保持しない値。
-    /// `interp` は型検証のみ行い捨てるため、この variant がフィールドと
-    /// して持つ）・`training_mode`（INT。常に `0` を書く。`interp` は
-    /// `0` 以外を拒否するため export 側が非 0 を作ることはない）の 3 つ。
-    /// `spatial`（opset 9 で廃止済みの属性）は書かない（`interp` は省略時
-    /// に `1` とみなし、それ以外の値は拒否するため書く意味がない）。
+    /// `BatchNormalization(X, scale, B, input_mean, input_var)`（`interp.rs::
+    /// compute_batch_normalization` の逆方向）。入力はちょうど 5（省略不可）。属性は
+    /// `epsilon`（FLOAT）・`momentum`（FLOAT。推論に使わないが `interp` が型検証するため保持）・
+    /// `training_mode`（INT。常に `0`。`interp` は `0` 以外を拒否する）。廃止済みの
+    /// `spatial` は書かない（`interp` は省略時に `1` とみなす）。
     BatchNormalization { epsilon: f32, momentum: f32 },
-    /// `GlobalAveragePool(X)`（イシュー #2187・親 #2186。`interp.rs::
-    /// compute_global_average_pool` の逆方向）。入力はちょうど 1。属性なし。
+    /// `GlobalAveragePool(X)`（`interp.rs::compute_global_average_pool` の逆方向）。入力はちょうど 1。属性なし。
     GlobalAveragePool,
-    /// `Flatten(input, axis=1)`（イシュー #2187・親 #2186。`interp.rs::
-    /// compute_flatten` の逆方向）。入力はちょうど 1。属性 `axis`（INT）。
+    /// `Flatten(input, axis=1)`（`interp.rs::compute_flatten` の逆方向）。入力はちょうど 1。属性 `axis`（INT）。
     Flatten { axis: i64 },
 }
 
@@ -271,7 +246,7 @@ fn attr_floats(name: &str, values: &[f32]) -> AttributeProto {
     }
 }
 
-/// STRING 属性（`Conv` の `auto_pad`。イシュー #2076）を組み立てる。
+/// STRING 属性（`Conv` の `auto_pad`）を組み立てる。
 /// `AttributeProto.s: Vec<u8>` へ UTF-8 バイト列として書き込む
 /// （`interp.rs::attr_string` の逆方向）。
 fn attr_string(name: &str, value: &str) -> AttributeProto {
@@ -629,27 +604,12 @@ pub fn to_node_proto(node: &ExportNode) -> Result<NodeProto, ExportError> {
                 3,
                 false,
             )?;
-            // `dilations`／`kernel_shape`／`pads`／`strides`（INTS）は ONNX
-            // 仕様上省略可（`ops::ConvAttrs` docs 参照。空 `Vec` は「未指定」
-            // を表す）。`interp.rs::attr_ints_typed` は INTS 型で存在しつつ
-            // `ints` が空の属性を「型偽装による無言 fallback」と区別できず
-            // fail-closed に拒否するため（イシュー #2076 codex-review 指摘。
-            // `attr_ints_typed` 関数 doc 参照）、値が空の場合は属性自体を
-            // 省略して「未指定」を表す（`Transpose { perm }` の `None` 分岐
-            // と同じ方針。`interp.rs::compute_conv` は属性欠落時に
-            // `.unwrap_or(&[])` で同じ空 `Vec` へ fallback するため往復の
-            // 意味論は変わらない）。
-            // `auto_pad`（STRING）も上記 INTS 属性と同じ「値が空なら属性自体を
-            // 省略する」方針を採る（codex-review P0 指摘。イシュー #2076・
-            // PR #2220）。`interp.rs::attr_string` は STRING 型で存在しつつ
-            // `s` が空バイト列の属性を、ONNX 仕様上有効な列挙値
-            // （`"NOTSET"`／`"SAME_UPPER"`／`"SAME_LOWER"`／`"VALID"`）ではない
-            // として fail-closed に拒否するため、`ConvAttrs::default()` の
-            // `auto_pad: String::new()`（欠落相当の Rust API 既定値。
-            // `ops::conv.rs::ConvAttrs` docs 参照）をそのまま空 STRING として
-            // 書き出すと自己 export した往復が失敗する。`compute_conv` は
-            // 属性欠落時に `"NOTSET"` へ fallback するため往復の意味論は
-            // 変わらない。
+            // `dilations`／`kernel_shape`／`pads`／`strides`（INTS）と `auto_pad`（STRING）は
+            // 値が空なら属性自体を省略して「未指定」を表す（`Transpose { perm: None }` と同方針）。
+            // `interp.rs::attr_ints_typed`／`attr_string` は型が合って値が空の属性を fail-closed に
+            // 拒否する（`auto_pad` は ONNX 列挙値のみ有効）ため、空のまま書き出すと自己 export の
+            // 往復が失敗する。`compute_conv` は属性欠落時に空 `Vec`／`"NOTSET"` へ fallback するので
+            // 往復の意味論は変わらない。
             let mut attribute = if attrs.auto_pad.is_empty() {
                 Vec::new()
             } else {

@@ -1,46 +1,18 @@
-//! `interp` のディスパッチ表が委譲する追加 8 op（`Clip`／`Tanh`／`Gelu`／
-//! `Where`／`Expand`／`ReduceMean`／`Pad`／`Resize`。イシュー #2186）。
+//! `interp` のディスパッチ表が委譲する追加 8 op（`Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／
+//! `ReduceMean`／`Pad`／`Resize`）。`interp.rs` と同じ「ONNX という信頼できない外部フォーマットを
+//! 実行する」前提（OWASP A03）に立つが、委譲方式が異なるため別ファイルに分ける。
 //!
-//! `interp.rs`（TASK-7.2b・#78）と同じ「ONNX という信頼できない外部
-//! フォーマットを実行する」前提（OWASP A03）に立つが、実装の委譲方式が
-//! 異なるため別ファイルへ分離した（sibling イシュー #2199／#2200 が
-//! `interp.rs` 本体を同時に編集するための衝突緩和という実務上の理由も
-//! 兼ねる）。
-//!
-//! ## 委譲の形（既存 8 op ディスパッチ表との違い）
-//!
-//! 既存の `compute_*`（`interp.rs`）は `crate::ops::*`（`Tensor<f32>` を
-//! 直接受け取るホスト関数）へ委譲する。本モジュールの `compute_*` は
-//! 代わりに `fandhe_ai_autodiff::Var` の同名演算（`tanh`／`gelu`／
-//! `gelu_tanh`／`clamp`／`where_cond`／`expand`／`mean_dims`／`pad`／
-//! `interpolate`）へ委譲する。理由は `crate::ops` 側に等価な演算が
-//! 存在しないため新規実装が必要になるが、`autodiff::Var` が既に
-//! 数値契約込みで提供している実装（正規化統計・勾配の長軸縮約の
-//! `f64` アキュムレータ規律等。`.claude/rules/coding-rust.md`）を
-//! 二重実装しない判断（実装計画 §2.1）。
-//!
-//! 各 `compute_*` は毎回 `Tape::new()`（`default_ops::naive_ops()`。
-//! naive CPU 参照実装）でテープを新規に作り、入力を
-//! `tape.var_no_grad(&t)` で無勾配 `Var` として載せてから演算を呼び、
-//! `.to_tensor()` で結果を取り出す。`interp::run_impl` が受け取る
-//! `dev_ops: Option<&dyn BackendOps>`（CUDA／Metal 実行 opt-in。
-//! イシュー #2077）はここでは一切参照しない——`Tape::new_with_ops` は
-//! `Box<dyn BackendOps + Send>` の所有値を要求するため、呼び出し元が
-//! 持つ `Option<&dyn BackendOps>`（借用）からは構築できない。このため
-//! 本モジュールの 8 op は **常にホスト（CPU）実行**であり、
-//! `run_impl` のディスパッチ表では常に `used_device = false` を返す
-//! （CUDA／Metal 実行への到達経路は既定の未対応フォールバック——
-//! ホスト計算——で担保する。実装計画「基盤方針」節）。
-//!
-//! ## エラー方針
-//!
-//! `fandhe_ai_autodiff::AutodiffError` は `super::interp::autodiff_err`
-//! で `InterpError`（`AutodiffError::Shape` は既存の
-//! `InterpError::Shape` へ、それ以外は `InterpError::Autodiff` へ）に
-//! 変換する。属性・入力の検証（型・個数・opset 形式の混在検出）は
-//! `interp.rs` と同じ型検証ヘルパ（`attr_*_typed`／`attr_string`／
-//! `find_attr_unique`）を再利用し、無検証の `attr_i64s` 等は使わない
-//! （OWASP A03。`.claude/rules/security.md`）。
+//! - 委譲先: `interp.rs` の `compute_*` は `crate::ops::*` へ委譲するが、本モジュールは
+//!   `fandhe_ai_autodiff::Var` の同名演算（`tanh`／`gelu`／`clamp`／`where_cond`／`expand`／
+//!   `mean_dims`／`pad`／`interpolate` 等）へ委譲する。`crate::ops` に等価な演算が無く、`Var` が
+//!   数値契約込み（`.claude/rules/coding-rust.md`）で提供する実装を二重実装しないため。
+//! - 実行: 各 `compute_*` は毎回 `Tape::new()`（naive CPU 参照実装）を作り、入力を `var_no_grad`
+//!   で載せて演算し `.to_tensor()` で取り出す。`dev_ops`（CUDA／Metal opt-in）は借用の
+//!   `Option<&dyn BackendOps>` から `Tape::new_with_ops` を構築できないため参照せず、8 op は
+//!   **常にホスト（CPU）実行**で `used_device = false` を返す。
+//! - エラー: `AutodiffError` は `interp::autodiff_err` で `InterpError` へ変換する。属性・入力の
+//!   検証は `interp.rs` と同じ型検証ヘルパ（`attr_*_typed`／`attr_string`／`find_attr_unique`）を
+//!   使い、無検証の `attr_i64s` 等は使わない（OWASP A03。`.claude/rules/security.md`）。
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,25 +27,17 @@ use super::interp::{
 use super::proto::{NodeProto, attribute_type};
 use crate::ops::{OpError, normalize_axis};
 
-/// `Expand`／`Resize` が実体化（`contiguous()`／`interpolate()`）する
-/// 出力テンソルに対して許容する最大確保バイト数。`isize::MAX` の
-/// allocator 上限検査（オーバーフロー検査）だけでは「オーバーフローは
-/// しないが数 GB 規模」の確保を防げず、外部 ONNX の shape 入力だけで
-/// プロセスメモリを枯渇させられる（OWASP A03。イシュー #2313
-/// codex-review 指摘）。実運用上の CNN／画像系モデルの中間テンソルが
-/// 十分収まりつつ攻撃的な巨大 shape は拒否する保守的な既定値として
-/// 1 GiB を採用した。ガードレール閾値・テスト許容誤差（人間承認必須。
-/// `.claude/rules/security.md`）とは別軸の実装上の安全弁であり、値の
-/// 変更にユーザー承認は要さない（実装判断）。
+/// `Expand`／`Resize` が実体化する出力テンソルに許容する最大確保バイト数。`isize::MAX` の
+/// allocator 上限検査だけでは「オーバーフローはしないが数 GB 規模」の確保を防げず、外部 ONNX の
+/// shape 入力だけでプロセスメモリを枯渇させられる（OWASP A03）。実用的な CNN／画像系の中間
+/// テンソルが収まりつつ巨大 shape を拒否する保守的な既定値として 1 GiB を採る。ガードレール閾値
+/// （人間承認必須。`.claude/rules/security.md`）とは別軸の実装上の安全弁。
 const MAX_MATERIALIZE_BYTES: usize = 1 << 30; // 1 GiB
 
-/// `numel` 個の要素型 `T`（サイズ `elem_size`）を実体化した場合の
-/// バイト数を検査する。`usize` 乗算オーバーフロー・`Vec` の allocation
-/// 上限（`isize::MAX` バイト。`tensor-core::checked_numel_for` と同じ
-/// 検査だが `pub(crate)` のため本クレートから直接呼べず複製する。
-/// codex-review P0 是正・イシュー #2186）に加え、[`MAX_MATERIALIZE_BYTES`]
-/// による実用的な上限（イシュー #2313）を fail-closed に検査する。
-/// `Expand`（`F32`／`I64`／`Bool`／`F16` の 4 腕）・`Resize`
+/// `numel` 個の要素型 `T`（サイズ `elem_size`）を実体化した場合のバイト数を検査する。
+/// `usize` 乗算オーバーフロー・`Vec` の allocation 上限（`isize::MAX` バイト。
+/// `tensor-core::checked_numel_for` と同じ検査だが `pub(crate)` のため複製する）に加え、
+/// [`MAX_MATERIALIZE_BYTES`] を fail-closed に検査する。`Expand`（4 dtype の腕）・`Resize`
 /// （`interpolate` 前）の両方から呼ぶ。
 fn check_materialize_bytes(
     node: &NodeProto,
@@ -115,30 +79,17 @@ fn check_expand_output_bytes<T>(node: &NodeProto, out_shape: &[usize]) -> Result
     check_materialize_bytes(node, "shape", numel, std::mem::size_of::<T>())
 }
 
-/// 空の INTS 属性が合法な op（`ReduceMean`／`Pad`／`Resize`）専用の
-/// 共有読み取りヘルパ。共通の `attr_ints_typed` は INTS 属性が
-/// 存在しつつ要素が空の場合を一律で拒否する（`Conv` 系属性では
-/// 空リストが「省略」との無言 fallback 抜け道になるため。
-/// `interp.rs::attr_ints_typed` doc 参照）が、以下の op は明示的な
-/// 空リストが「省略」とは異なる有効な入力として扱われる（それぞれ
-/// 呼び出し元で長さ検証を別途行い、不正な長さは拒否する）:
+/// 空の INTS 属性が合法な op（`ReduceMean`／`Pad`／`Resize`）専用の読み取りヘルパ。共通の
+/// `attr_ints_typed` は存在しつつ空の INTS を一律拒否する（`Conv` 系では「省略」との無言
+/// fallback の抜け道になるため）が、次の op は空リストが「省略」と異なる有効な入力になる
+/// （呼び出し元が長さ検証を別途行う）:
 ///
-/// - `ReduceMean-18` の `axes`: `noop_with_empty_axes` に従う恒等／
-///   全軸縮約（codex-review P1・Cursor Bugbot 重複指摘。イシュー
-///   #2313）
-/// - `Pad`（attr 形）の `pads`: rank 0（スカラー）入力では合法な
-///   長さが `2*rank == 0` になる。呼び出し元の `pads.len() != 2 *
-///   rank` 検査（不正な長さは既存どおり拒否）と対になって初めて
-///   安全（`attr_ints_typed` のままだと rank 0 の正当な Pad-2 ノード
-///   まで一律拒否してしまう。入力形〈第 2 入力〉は既に空 1-D
-///   `pads` を受理しており、attr 形との受理範囲の非対称だった。
-///   Cursor Bugbot 指摘。イシュー #2313）
-/// - `Resize`（opset 18+）の `axes`: 空リストは `scales`／`sizes` の
-///   長さ 0 と対になる恒等 resize（`scale_by_axis`／`size_by_axis`
-///   が既定値のまま残るため N/C 軸検査を含め安全）
+/// - `ReduceMean-18` の `axes`: `noop_with_empty_axes` に従う恒等／全軸縮約
+/// - `Pad`（attr 形）の `pads`: rank 0 入力では合法な長さが `2*rank == 0` になる。
+///   `pads.len() != 2 * rank` 検査と対で安全（入力形が空 1-D `pads` を受理するのと揃える）
+/// - `Resize`（opset 18+）の `axes`: 空リストは `scales`／`sizes` の長さ 0 と対になる恒等 resize
 ///
-/// 型検証（`AttributeType == INTS`）は共有しつつ空リストのみ許容
-/// する専用ヘルパとして分離する。
+/// 型検証（`AttributeType == INTS`）は共有しつつ空リストのみ許容する専用ヘルパとして分離する。
 fn attr_ints_typed_allow_empty<'a>(
     node: &'a NodeProto,
     name: &str,
@@ -188,7 +139,7 @@ fn scalar_f32(node: &NodeProto, label: &str, t: &Tensor<f32>) -> Result<f32, Int
     })
 }
 
-/// `Tanh(x) -> y`（ONNX Tanh-13。イシュー #2186）。`Var::tanh` は
+/// `Tanh(x) -> y`（ONNX Tanh-13）。`Var::tanh` は
 /// `Result` を返さない（入力 shape によらず常に成功する要素ごと演算）
 /// ため、本関数もエラーを返す経路は入力数検査のみ。
 pub(super) fn compute_tanh(
@@ -202,7 +153,7 @@ pub(super) fn compute_tanh(
     Ok(Value::F32(out.to_tensor()))
 }
 
-/// `Gelu(x, approximate) -> y`（ONNX Gelu-20。イシュー #2186）。
+/// `Gelu(x, approximate) -> y`（ONNX Gelu-20）。
 /// `approximate` は STRING 属性で `"none"`（既定・erf 版）か `"tanh"`
 /// （tanh 近似版）のいずれかのみを受理する。それ以外の値（空文字列を
 /// 含む）は [`InterpError::InvalidAttribute`] で拒否する（無言で
@@ -230,24 +181,16 @@ pub(super) fn compute_gelu(
     Ok(Value::F32(out.to_tensor()))
 }
 
-/// `Clip(x, min?, max?) -> y`（ONNX Clip-6〈attr 形〉／Clip-11+〈入力
-/// 形〉。イシュー #2186）。opset ごとに形式が異なる（`Graph` は opset を
-/// 保持しないため、`min`／`max` 属性の有無と入力数から構造的に判定する。
-/// 実装計画 §2.3）:
+/// `Clip(x, min?, max?) -> y`（ONNX Clip-6〈attr 形〉／Clip-11+〈入力形〉）。`Graph` は opset を
+/// 保持しないため、`min`／`max` 属性の有無と入力数から構造的に形式を判定する:
 ///
-/// - attr 形: `min`／`max`（FLOAT 属性。いずれも省略可・省略時は
-///   `-inf`／`+inf`）
-/// - 入力形: 第 2・第 3 入力（rank 0 の `f32`。省略可・空文字列も
-///   省略として扱う既定の `input_name` 規約とは異なり `node.input.get`
-///   で直接判定する——`Clip` の `min`／`max` は「渡さない」ことが
-///   `-inf`／`+inf` という意味を持つ ONNX 仕様上の optional input のため）
+/// - attr 形: `min`／`max`（FLOAT 属性。いずれも省略可・省略時は `-inf`／`+inf`）
+/// - 入力形: 第 2・第 3 入力（rank 0 の `f32`。省略可）。「渡さない」ことが `-inf`／`+inf` を
+///   意味する optional input のため、`input_name` 規約ではなく `node.input.get` で直接判定する
 ///
-/// 両形式が同時に検出された場合（属性が存在し、かつ第 2 入力以降が
-/// ある）は [`InterpError::InvalidAttribute`] で fail-closed に拒否する
-/// （opset 判定を無言で片方優先しない）。`min > max` の場合は ONNX
-/// 仕様どおり常に `max` を返し、NaN は伝播する（`Var::clamp` の契約。
-/// `.claude/rules/coding-rust.md` 参照コメント不要——`clamp` 自身の
-/// doc が正）。
+/// 両形式が同時に検出された場合は [`InterpError::InvalidAttribute`] で fail-closed に拒否する
+/// （opset 判定を無言で片方優先しない）。`min > max` なら ONNX 仕様どおり常に `max` を返し、
+/// NaN は伝播する（`Var::clamp` の契約）。
 pub(super) fn compute_clip(
     env: &HashMap<String, Value>,
     node: &NodeProto,
@@ -296,7 +239,7 @@ pub(super) fn compute_clip(
     Ok(Value::F32(out.to_tensor()))
 }
 
-/// `Where(cond, X, Y) -> output`（ONNX Where-16。イシュー #2186）。
+/// `Where(cond, X, Y) -> output`（ONNX Where-16）。
 /// `cond` は bool、`X`／`Y` は `f32`（双方向ブロードキャスト。3 入力
 /// 全体のブロードキャストは `Var::where_cond` 自身が担う）。
 pub(super) fn compute_where(
@@ -314,14 +257,10 @@ pub(super) fn compute_where(
     let cond = get_bool(env, node, input_name(node, 0)?)?;
     let x = get_f32(env, node, input_name(node, 1)?)?;
     let y = get_f32(env, node, input_name(node, 2)?)?;
-    // `Var::where_cond` は `cond`／`x`／`y` を 3 入力ぶん双方向
-    // ブロードキャストして `out_shape` へ実体化する（`ab_shape =
-    // broadcast_shape(x, y)` → `out_shape = broadcast_shape(ab_shape,
-    // cond)`。`crates/autodiff/src/var.rs::Var::where_cond` doc と同じ
-    // 手順を事前に再現し、実体化前に確保バイト数の上限を検査する
-    // （`Expand`／`Resize` と同じ [`check_materialize_bytes`]。小さな
-    // 入力形状〈例 `[N,1]`／`[1,N]`〉からの N^2 要素確保でプロセス
-    // メモリを枯渇させられる。イシュー #2313 codex-review 指摘）。
+    // `Var::where_cond` は 3 入力を双方向ブロードキャストして `out_shape` へ実体化する
+    // （`broadcast_shape(x, y)` → `broadcast_shape(·, cond)`）。同じ手順を事前に再現し、
+    // 実体化前に確保バイト数の上限を検査する（`Expand`／`Resize` と同じ
+    // [`check_materialize_bytes`]。`[N,1]`／`[1,N]` からの N^2 要素確保を防ぐ）。
     let ab_shape = broadcast_shape(x.shape(), y.shape())?;
     let out_shape = broadcast_shape(&ab_shape, cond.shape())?;
     let out_numel = out_shape
@@ -336,16 +275,11 @@ pub(super) fn compute_where(
     Ok(Value::F32(out.to_tensor()))
 }
 
-/// `Expand(data, shape) -> output`（ONNX Expand-13。イシュー #2186）。
-/// `shape`（1 次元 `i64`）と `data` の shape を双方向ブロードキャストで
-/// 合成した出力 shape へ拡張する（`fandhe_ai_tensor_core::broadcast_shape`
-/// が単一情報源。`Var::expand`／`Tensor::broadcast_to` は共に
-/// 「`shape.len() >= 入力 rank`・各軸が一致または入力側が 1」という
-/// 単方向契約のみを持つため、真の双方向ブロードキャスト先 shape を
-/// 事前に確定してから渡す）。`f32` は `Var::expand`（勾配追跡不要の
-/// `var_no_grad` 経由）、`i64`／`bool`／`f16` は算術を伴わない純コピー
-/// のため `Tensor::broadcast_to` + `contiguous()` で直接処理する
-/// （実装計画 §2.1「非 F32 の dtype」節）。
+/// `Expand(data, shape) -> output`（ONNX Expand-13）。`shape`（1 次元 `i64`）と `data` の shape を
+/// 双方向ブロードキャスト（`fandhe_ai_tensor_core::broadcast_shape`）で合成した出力 shape へ
+/// 拡張する。`Var::expand`／`Tensor::broadcast_to` は単方向契約のみのため、双方向の先 shape を
+/// 事前に確定してから渡す。`f32` は `Var::expand`（`var_no_grad` 経由）、`i64`／`bool`／`f16` は
+/// 算術を伴わない純コピーのため `Tensor::broadcast_to` + `contiguous()` で直接処理する。
 pub(super) fn compute_expand(
     env: &HashMap<String, Value>,
     node: &NodeProto,
@@ -412,10 +346,8 @@ pub(super) fn compute_expand(
     }
 }
 
-/// `ReduceMean(data, axes?) -> reduced`（ONNX ReduceMean-13〈`axes`
-/// INTS 属性〉／ReduceMean-18〈`axes` 第 2 入力・`noop_with_empty_axes`〉。
-/// イシュー #2186）。`f32` 専用（`Var::mean`／`mean_dims` が `f32`
-/// 専用のため）。
+/// `ReduceMean(data, axes?) -> reduced`（ONNX ReduceMean-13〈`axes` INTS 属性〉／
+/// ReduceMean-18〈`axes` 第 2 入力・`noop_with_empty_axes`〉）。`f32` 専用。
 ///
 /// `axes` は属性・入力のどちらか一方のみ許容し（両方存在すれば
 /// [`InterpError::InvalidAttribute`]）、省略時は全軸縮約
@@ -454,9 +386,8 @@ pub(super) fn compute_reduce_mean(
 
     let axes: Option<Vec<i64>> = if has_axes_input {
         let (axes_i64, axes_shape) = i64_vec_and_shape(env, node, node.input[1].as_str())?;
-        // ONNX 仕様上 axes 入力は 1 次元テンソル。rank を検証しないと
-        // 例えば shape [2,2] の入力が要素数 4 の 1 次元 axes として
-        // 誤って受理されてしまう（security.md A03。codex-review 指摘）。
+        // axes 入力は 1 次元テンソル。rank を検証しないと shape [2,2] の入力が要素数 4 の
+        // 1 次元 axes として誤って受理される（security.md A03）。
         if axes_shape.len() != 1 {
             return Err(InterpError::InvalidAttribute {
                 node: node.name.clone(),
@@ -491,11 +422,8 @@ pub(super) fn compute_reduce_mean(
     };
 
     match axes {
-        // ONNX ReduceMean-18 仕様: `noop_with_empty_axes` は「axes が空」
-        // （省略〈attr 未設定・第 2 入力なし〉・明示的な空リストのいずれも
-        // 含む）場合に適用される。省略時のみ無条件に全軸縮約していたのは
-        // 仕様との不一致（codex-review 指摘）で、`Some(axes) if
-        // axes.is_empty()` 腕と同じ分岐にする。
+        // ReduceMean-18: `noop_with_empty_axes` は「axes が空」（省略・明示的な空リストの
+        // いずれも）の場合に適用される。`Some(axes) if axes.is_empty()` 腕と同じ分岐にする。
         None if noop_with_empty_axes => Ok(Value::F32(x.clone())),
         None => full_reduce(&v),
         Some(axes) if axes.is_empty() => {
@@ -523,10 +451,9 @@ pub(super) fn compute_reduce_mean(
     }
 }
 
-/// `Pad(data, pads?, constant_value?, axes?) -> output`（ONNX Pad-2
-/// 〈attr 形: `pads`／`value`／`mode`〉／Pad-11+〈入力形: `pads`（必須
-/// 第 2 入力・`i64` `[2r]`）／`constant_value`（第 3 入力・省略可）／
-/// `axes`（第 4 入力・opset 18・省略可）〉。イシュー #2186）。
+/// `Pad(data, pads?, constant_value?, axes?) -> output`（ONNX Pad-2〈attr 形: `pads`／`value`／
+/// `mode`〉／Pad-11+〈入力形: `pads`（必須第 2 入力・`i64` `[2r]`）／`constant_value`（第 3 入力・
+/// 省略可）／`axes`（第 4 入力・opset 18・省略可）〉）。
 /// `mode` は `"constant"`（既定）のみ対応（`reflect`／`edge`／`wrap`
 /// は非対応として拒否）。負の pads（クロップ）も非対応（[`Var::pad`]
 /// の契約）。
@@ -551,11 +478,8 @@ pub(super) fn compute_pad(
             reason: "pads の attr 形と入力形が混在しています".to_string(),
         });
     }
-    // `value`（Pad-2 の attr 形の埋め草値）と入力形（`constant_value` 第 3
-    // 入力）の混在も同様に拒否する。混在時、旧来は `value` attr を一切
-    // 読まず埋め草値を暗黙的に 0.0（または未指定の `constant_value`）とし
-    // て計算しており、指定値と異なる結果を無言で返していた（OWASP A03。
-    // codex-review 指摘）。
+    // `value`（Pad-2 の attr 形の埋め草値）と入力形（`constant_value` 第 3 入力）の混在も拒否する。
+    // 混在を許すと `value` attr が読まれず、指定値と異なる結果を無言で返す（OWASP A03）。
     let has_value_attr = find_attr_unique(node, "value")?.is_some();
     if has_value_attr && has_extra_input {
         return Err(InterpError::InvalidAttribute {
@@ -580,14 +504,11 @@ pub(super) fn compute_pad(
     }
 
     let (pads_i64, value, axes): (Vec<i64>, f32, Option<Vec<i64>>) = if has_pads_attr {
-        // `find_attr_unique` で存在確認済みのため `Some` が必ず返る
-        // （`unwrap_or_default` は到達しない防御）。rank 0（スカラー）
-        // 入力では合法な `pads` 長が `2*rank == 0` になるため、空の
-        // INTS を一律拒否する `attr_ints_typed` ではなく
-        // [`attr_ints_typed_allow_empty`] を使う（入力形は既に空 1-D
-        // `pads` を受理しており非対称だった。Cursor Bugbot 指摘。
-        // イシュー #2313）。不正な長さは後続の `pads_i64.len() != 2 *
-        // rank` 検査で引き続き拒否される。
+        // `find_attr_unique` で存在確認済みのため `Some` が必ず返る（`unwrap_or_default` は
+        // 到達しない防御）。rank 0 入力では合法な `pads` 長が `2*rank == 0` になるため、空の
+        // INTS を一律拒否する `attr_ints_typed` ではなく [`attr_ints_typed_allow_empty`] を使う
+        // （入力形が空 1-D `pads` を受理するのと揃える）。不正な長さは後続の
+        // `pads_i64.len() != 2 * rank` 検査で拒否される。
         let pads = attr_ints_typed_allow_empty(node, "pads")?
             .unwrap_or_default()
             .to_vec();
@@ -595,10 +516,8 @@ pub(super) fn compute_pad(
         (pads, v, None)
     } else {
         let (pads, pads_shape) = i64_vec_and_shape(env, node, input_name(node, 1)?)?;
-        // ONNX 仕様上 pads 入力は 1 次元テンソル（長さ `2*rank` または
-        // `axes` 指定時 `2*axes.len()`）。rank を検証しないと shape
-        // [2,2] の入力が要素数 4 の 1 次元 pads として誤って受理されて
-        // しまう（security.md A03。codex-review 指摘）。
+        // pads 入力は 1 次元テンソル（長さ `2*rank` または `axes` 指定時 `2*axes.len()`）。
+        // rank を検証しないと shape [2,2] の入力が 1 次元 pads として誤って受理される（security.md A03）。
         if pads_shape.len() != 1 {
             return Err(InterpError::InvalidAttribute {
                 node: node.name.clone(),
@@ -648,11 +567,8 @@ pub(super) fn compute_pad(
             });
         }
         let mut result = vec![(0usize, 0usize); rank];
-        // `axes` 入力で同一軸が重複指定される（例: [0, 0]）と、後勝ちで
-        // `result[n]` が無言上書きされ入力の一部意図が消える。本ファイルの
-        // 他の曖昧入力検出（`find_attr_unique` の複数出現・ReduceMean の
-        // attr/input 混在等）と同じ fail-closed 方針に揃え、重複軸は
-        // InvalidAttribute で拒否する（レビュー指摘対応）。
+        // `axes` 入力で同一軸が重複指定される（例: [0, 0]）と後勝ちで `result[n]` が無言上書き
+        // される。他の曖昧入力検出と同じ fail-closed 方針で InvalidAttribute として拒否する。
         let mut seen_axes: HashSet<usize> = HashSet::with_capacity(axes_raw.len());
         for (i, &ax) in axes_raw.iter().enumerate() {
             let n = normalize_axis(ax, rank).ok_or(OpError::AxisOutOfRange {
@@ -707,11 +623,9 @@ pub(super) fn compute_pad(
         result
     };
 
-    // `Var::pad` が実体化する出力テンソルの確保バイト数を事前検査する
-    // （`Expand`／`Resize` と同じ [`check_materialize_bytes`]。`pairs`
-    // は非信頼な外部 ONNX の `pads` 属性・入力に由来するため、少量の
-    // 入力からでも巨大な出力 shape を指定してプロセスメモリを枯渇
-    // させられる。イシュー #2313 codex-review 指摘）。
+    // `Var::pad` が実体化する出力の確保バイト数を事前検査する（`Expand`／`Resize` と同じ
+    // [`check_materialize_bytes`]。`pairs` は非信頼な `pads` 由来で、少量の入力から巨大な出力
+    // shape を指定してメモリを枯渇させられる）。
     let out_numel = x
         .shape()
         .iter()
@@ -732,23 +646,15 @@ pub(super) fn compute_pad(
     Ok(Value::F32(out.to_tensor()))
 }
 
-/// `Resize(X, roi?, scales?, sizes?) -> Y`（ONNX Resize-10〈2 入力:
-/// `X`／`scales`〉・Resize-11+〈3〜4 入力: `X`／`roi`／`scales`／
-/// `sizes`〉。イシュー #2186）。`X` は rank 4（NCHW）限定・N／C 軸の
-/// 倍率は 1 固定。受理する `mode`／`coordinate_transformation_mode`／
-/// `nearest_mode` の組合せは実装計画 §2.3 の表を正とする（それ以外は
-/// [`InterpError::InvalidAttribute`] で fail-closed に拒否し、
-/// `reason` に代替手段〈`sizes` 入力を使う等〉の手掛かりを含める）。
+/// `Resize(X, roi?, scales?, sizes?) -> Y`（ONNX Resize-10〈2 入力: `X`／`scales`〉・
+/// Resize-11+〈3〜4 入力: `X`／`roi`／`scales`／`sizes`〉）。`X` は rank 4（NCHW）限定・N／C 軸の
+/// 倍率は 1 固定。受理する `mode`／`coordinate_transformation_mode`／`nearest_mode` の組合せ以外は
+/// [`InterpError::InvalidAttribute`] で fail-closed に拒否し、`reason` に代替手段の手掛かりを含める。
 ///
-/// `axes`（opset 18+ の INTS 属性。省略時は暗黙に `0..rank`＝NCHW 順）は
-/// `scales`／`sizes` の各要素が対応する軸を明示指定できる。属性を読まず
-/// 常に NCHW 固定順で `scales[2]`／`scales[3]` を H／W とみなすと、
-/// `axes` で軸順を入れ替えたモデル（例: `axes=[3, 2]` で W／H の順に
-/// `scales` を渡す）に対して誤った出力 shape を返してしまうため、
-/// `axes` を正規化（負値解決・範囲・重複検査）したうえで `scales`／
-/// `sizes` の要素を軸ごとに写像してから N／C 軸の倍率固定・H／W 軸の
-/// 出力サイズ導出を行う（fail-closed。`security.md` A03・イシュー #2313
-/// codex-review 指摘）。
+/// `axes`（opset 18+ の INTS 属性。省略時は `0..rank`＝NCHW 順）で `scales`／`sizes` の各要素が
+/// 対応する軸を指定できる。常に NCHW 固定順とみなすと軸順を入れ替えたモデル（例: `axes=[3, 2]`）
+/// で誤った出力 shape になるため、`axes` を正規化（負値解決・範囲・重複検査）してから軸ごとに写像し、
+/// N／C 軸の倍率固定・H／W 軸の出力サイズ導出を行う（fail-closed。`security.md` A03）。
 pub(super) fn compute_resize(
     env: &HashMap<String, Value>,
     node: &NodeProto,
@@ -772,15 +678,10 @@ pub(super) fn compute_resize(
     let in_shape = x.shape().to_vec();
     let rank = in_shape.len();
 
-    // `axes`（opset 18+ INTS 属性）: `scales`／`sizes` の各要素が対応する
-    // 軸を明示指定する。省略時は暗黙に軸 `0..rank`（N,C,H,W の順）と
-    // みなす（既存の固定 NCHW 前提と同じ）。`Pad` の `axes` 入力
-    // （上記）と同じ fail-closed 方針（負値正規化・範囲外・重複拒否）を
-    // 適用する（security.md A03・イシュー #2313 codex-review 指摘）。
-    // 空の `axes`（0 個の軸を対象とする恒等 resize）は `scales`／
-    // `sizes` の長さ 0 と対になる合法な入力のため
-    // [`attr_ints_typed_allow_empty`] で読む（`attr_ints_typed` の
-    // 一律拒否は Pad と同種の非対称を生む。イシュー #2313）。
+    // `axes`（opset 18+ INTS 属性）: `scales`／`sizes` の各要素が対応する軸を明示指定する。
+    // 省略時は暗黙に `0..rank`（N,C,H,W の順）。`Pad` の `axes` と同じ fail-closed 方針
+    // （負値正規化・範囲外・重複拒否。security.md A03）。空の `axes` は `scales`／`sizes` の
+    // 長さ 0 と対になる合法な入力のため [`attr_ints_typed_allow_empty`] で読む。
     let axes: Vec<usize> = match attr_ints_typed_allow_empty(node, "axes")? {
         Some(raw) => {
             let mut seen_axes: HashSet<usize> = HashSet::with_capacity(raw.len());
@@ -805,11 +706,9 @@ pub(super) fn compute_resize(
         None => (0..rank).collect(),
     };
 
-    // Resize-10 は 2 入力形式（`X`／`scales`）で `roi` を持たない。
-    // 常に第 2 入力（index 1）を `roi` として読むと、正当な Resize-10
-    // 2 入力モデルの `scales` が `roi` 検証に通されて誤って拒否される
-    // （Resize-11+ の 3〜4 入力形式〈`X`／`roi`／`scales`／`sizes`〉との
-    // 入力位置の違いを吸収する。codex-review・Cursor Bugbot 指摘）。
+    // Resize-10 は 2 入力形式（`X`／`scales`）で `roi` を持たない。常に第 2 入力を `roi` として
+    // 読むと正当な Resize-10 の `scales` が拒否されるため、Resize-11+（`X`／`roi`／`scales`／
+    // `sizes`）との入力位置の違いを吸収する。
     let is_two_input_form = node.input.len() == 2;
     if !is_two_input_form && let Some(name) = node.input.get(1).filter(|n| !n.is_empty()) {
         let roi = get_f32(env, node, name)?;
@@ -839,9 +738,8 @@ pub(super) fn compute_resize(
     let (out_h, out_w) = match (scales_name, sizes_name) {
         (Some(name), None) => {
             let scales_t = get_f32(env, node, name)?.contiguous();
-            // ONNX 仕様上 scales 入力は 1 次元テンソル。rank を検証しない
-            // と shape [2,2] の入力が要素数 4 の 1 次元 scales として
-            // 誤って受理されてしまう（security.md A03。codex-review 指摘）。
+            // scales 入力は 1 次元テンソル。rank を検証しないと shape [2,2] の入力が要素数 4 の
+            // 1 次元 scales として誤って受理される（security.md A03）。
             if scales_t.rank() != 1 {
                 return Err(InterpError::InvalidAttribute {
                     node: node.name.clone(),
@@ -869,19 +767,15 @@ pub(super) fn compute_resize(
                     ),
                 });
             }
-            // `axes[i]` が対応する軸へ `s[i]` を写像する（`axes` 省略時は
-            // `axes == [0, 1, .., rank-1]` のため従来の NCHW 固定順と同じ
-            // 結果になる）。`axes` に含まれない軸は倍率 1.0（変更なし）。
+            // `axes[i]` が対応する軸へ `s[i]` を写像する（`axes` 省略時は `[0, 1, .., rank-1]` で
+            // NCHW 固定順と同じ結果）。`axes` に含まれない軸は倍率 1.0（変更なし）。
             let mut scale_by_axis = vec![1.0f32; rank];
             for (&ax, &sv) in axes.iter().zip(s.iter()) {
                 scale_by_axis[ax] = sv;
             }
             for (i, &sv) in scale_by_axis.iter().take(2).enumerate() {
-                // N/C 軸は非対応（サイズ変更しない前提）のため、倍率は
-                // 厳密に 1.0 でなければならない。許容差判定（旧
-                // `(sv - 1.0).abs() > 1e-6`）だと 1 以外の倍率
-                // （例: 0.9999995）を受理しつつ実際には N/C サイズを
-                // 変更しない不整合が生じる（codex-review 指摘）。
+                // N/C 軸は非対応（サイズ変更しない前提）のため、倍率は厳密に 1.0 でなければ
+                // ならない。許容差判定だと 0.9999995 等を受理しつつ N/C サイズを変えない不整合が生じる。
                 if sv != 1.0 {
                     return Err(InterpError::InvalidAttribute {
                         node: node.name.clone(),
@@ -898,8 +792,7 @@ pub(super) fn compute_resize(
         }
         (None, Some(name)) => {
             let (sizes, sizes_shape) = i64_vec_and_shape(env, node, name)?;
-            // ONNX 仕様上 sizes 入力は 1 次元テンソル（rank 検証。上記
-            // scales と同じ理由。codex-review 指摘）。
+            // sizes 入力は 1 次元テンソル（rank 検証。上記 scales と同じ理由）。
             if sizes_shape.len() != 1 {
                 return Err(InterpError::InvalidAttribute {
                     node: node.name.clone(),
@@ -1033,11 +926,9 @@ pub(super) fn compute_resize(
         }
     };
 
-    // `interpolate` の実体化前に出力確保バイト数の上限を検査する
-    // （`Expand` と同じ [`check_materialize_bytes`]。`out_h`／`out_w` は
-    // `sizes` 入力〈非信頼な外部 ONNX データ〉由来のため、オーバー
-    // フローしない範囲でも数 GB 規模の確保でプロセスメモリを枯渇
-    // させられる。イシュー #2313 codex-review 指摘）。
+    // `interpolate` の実体化前に出力確保バイト数の上限を検査する（`Expand` と同じ
+    // [`check_materialize_bytes`]。`out_h`／`out_w` は非信頼な `sizes` 入力由来で、
+    // オーバーフローしない範囲でも数 GB の確保でメモリを枯渇させられる）。
     let out_numel = in_shape[0]
         .checked_mul(in_shape[1])
         .and_then(|v| v.checked_mul(out_h))
@@ -1081,12 +972,9 @@ fn resize_scale_to_out_size(
             });
         }
         // `scale` は非信頼な ONNX モデルの `scales` 入力に由来するため、
-        // `usize::MAX` を超える巨大な整数値浮動小数点数（例: 1e30）でも
-        // `as usize` は素通しでキャストしてしまう（Rust の `as` は
-        // 飽和変換だが、直後の `in_size * scale_usize` が usize の乗算
-        // オーバーフローを起こしうる）。`checked_mul` で乗算そのものを
-        // fail-closed に拒否し、debug/release いずれのビルドでも
-        // panic・誤った出力 shape を生まないようにする（レビュー指摘対応）。
+        // 巨大な整数値浮動小数点数（例: 1e30）は `as usize` で飽和するが、直後の
+        // `in_size * scale_usize` が乗算オーバーフローしうる。`checked_mul` で fail-closed に
+        // 拒否し、debug/release いずれでも panic・誤った出力 shape を生まないようにする。
         // `usize::MAX as f32` は丸めで 2^64 になり得るため `>` だと
         // ちょうど 2^64 の scale を素通ししてしまう（`as usize` が
         // `usize::MAX` へ飽和し、後続の `checked_mul` が偶然 in_size==1 等で
@@ -1160,13 +1048,9 @@ mod tests {
         env
     }
 
-    /// `Pad` の `pads`（attr 形）が指す出力 shape が
-    /// [`MAX_MATERIALIZE_BYTES`] を超える場合、`Var::pad` を呼ぶ前に
-    /// 拒否する（codex-review P0 是正の回帰テスト。イシュー #2313）。
-    /// 「オーバーフローはしないが数 GB 規模」の確保を実際に試みる
-    /// アロケーションでは検証しない——小さな入力（`[1]`）から巨大な
-    /// `pads`（片側 4 GiB 要素分）を指定するだけで検出できる契約を
-    /// 検証する。
+    /// `Pad` の `pads`（attr 形）が指す出力 shape が [`MAX_MATERIALIZE_BYTES`] を超える場合、
+    /// `Var::pad` を呼ぶ前に拒否する回帰テスト。実際に巨大確保を試みず、小さな入力（`[1]`）と
+    /// 巨大な `pads`（片側 4 GiB 要素分）だけで検出できる契約を検証する。
     #[test]
     fn pad_rejects_output_exceeding_materialize_limit() {
         let env = env_f32("x", Tensor::<f32>::zeros(&[1]).unwrap());
@@ -1188,10 +1072,8 @@ mod tests {
         }
     }
 
-    /// `Where` が 3 入力の双方向ブロードキャスト後 shape を
-    /// [`Var::where_cond`] へ渡す前に検査し、`N^2` 規模の巨大な
-    /// 出力を要求する `[N,1]`／`[1,N]` の組合せを拒否する
-    /// （codex-review P0 是正の回帰テスト。イシュー #2313）。
+    /// `Where` が 3 入力の双方向ブロードキャスト後 shape を [`Var::where_cond`] へ渡す前に検査し、
+    /// `N^2` 規模の巨大な出力を要求する `[N,1]`／`[1,N]` の組合せを拒否する回帰テスト。
     #[test]
     fn where_rejects_broadcast_output_exceeding_materialize_limit() {
         // f32 換算で MAX_MATERIALIZE_BYTES を超える N を選ぶ
@@ -1212,10 +1094,8 @@ mod tests {
         }
     }
 
-    /// `ReduceMean` の空の `axes` INTS 属性（`noop_with_empty_axes=0`
-    /// 既定）は全軸縮約として扱われる（`attr_ints_typed` の一律拒否に
-    /// 阻まれ到達不能だった分岐の回帰テスト。codex-review P1・Cursor
-    /// Bugbot 重複指摘。イシュー #2313）。
+    /// `ReduceMean` の空の `axes` INTS 属性（`noop_with_empty_axes=0` 既定）は全軸縮約として
+    /// 扱われる（`attr_ints_typed` の一律拒否に阻まれ到達不能だった分岐の回帰テスト）。
     #[test]
     fn reduce_mean_empty_axes_attr_with_noop_zero_reduces_all_axes() {
         let env = env_f32(

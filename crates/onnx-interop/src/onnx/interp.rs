@@ -1,57 +1,20 @@
-//! ONNX グラフ実行インタープリタ（TASK-7.2b・REQ-7・イシュー #78。
-//! TASK-7.3 系 14 オペの結線・`Value::I64` の型安全化はイシュー #274）。
+//! ONNX グラフ実行インタープリタ。
 //!
-//! `onnx::graph::build_graph` が構築した [`Graph`]（トポロジカル順検証済み・SSA
-//! 検証済み）を受け取り、各ノードを `op_type` 名で `ops::*`（TASK-7.2c・#79）へ
-//! ディスパッチして実行する。`graph` モジュールが「グラフは既に妥当である」前提を
-//! 保証しているため、本モジュールは値の解決（feed／initializer／先行ノード出力）と
-//! 演算ディスパッチのみに専念できる（`onnx/graph.rs` 冒頭コメント参照）。
+//! `onnx::graph::build_graph` が構築した [`Graph`]（トポロジカル順・SSA 検証済み）の各ノードを
+//! `op_type` 名で `ops::*` へディスパッチして実行する。グラフの妥当性は `graph` が保証済みの
+//! ため、本モジュールは値の解決（feed／initializer／先行ノード出力）と演算ディスパッチに専念する。
 //!
-//! PoC-v2-6 方式B（`docs/spec/03-poc/poc-v2-6-interop/code/rust/src/onnx/interp.rs`）の
-//! productize。TASK-7.2 の 8 オペ（`Gemm`／`Relu`／`Sigmoid`／`Shape`／`Gather`／
-//! `Unsqueeze`／`Concat`／`Slice`）に加え、TASK-7.3 系 14 オペ（`Add`／`Mul`／`Div`／
-//! `Mod`／`Sqrt`／`Constant`／`Cast`／`Reshape`／`Squeeze`／`Transpose`／`MatMul`／
-//! `Softmax`／`Erf`／`LayerNormalization`）をイシュー #274 で結線した。イシュー
-//! #2076（親 #2034）で `Conv`（2 次元畳み込み）を追加し、イシュー #2200
-//! （親 #2185）で `GlobalAveragePool`／`BatchNormalization`／`Flatten`
-//! （CNN 系モデル対応）を追加し、イシュー #2199（親 #2185）で `MaxPool`／
-//! `AveragePool` を追加・`Conv` に 1D（`[N,C,L]`）対応を追加した
-//! （`crate::ops::conv`）。さらにイシュー #2186（親 #2185）で `Gemm`／`Clip`／
-//! 活性化（`Tanh`／`Gelu`）・演算（`Where`／`Expand`／`ReduceMean`／`Pad`／
-//! `Resize`）8 op（`interp_ext` 経由。常にホスト実行）を追加したことで、
-//! import 対応全 36 オペがグラフ実行から到達可能（未対応 `op_type` は
-//! 引き続き [`InterpError::UnsupportedOp`] で fail-closed に拒否し、
-//! 無言 skip はしない）。`MaxPool`／`AveragePool` は import 専用オペで
-//! export allowlist（`export_ops::SUPPORTED_OP_TYPES`）には含まれない。
-//!
-//! ## 実行時値モデルと dtype の扱いについて
-//!
-//! `fandhe_ai_tensor_core::Element` にイシュー #274 で `i64`／`bool` を追加した（`element.rs`）
-//! ことに伴い、[`Value::I64`]／[`Value::Bool`] は生の `Vec` + shape 表現ではなく
-//! `Tensor<i64>`／`Tensor<bool>` を直接保持する型安全な表現へ置き換えた。
-//! `Gather`／`Unsqueeze`／`Concat`／`Slice`（`ops::*` が `T: Element` でジェネリック化
-//! 済み。`ops/mod.rs`）はいずれの dtype に対しても同じ実装で動作するため、以前の
-//! 「i64 直接経路は 1 次元のみ」という不変条件（`I64ShapeUnsupported`）は撤廃した。
-//! `Value::F16` は `half::f16`（`Cast(to=FLOAT16)`・BOOL/FLOAT16 initializer decode。
-//! `onnx/graph.rs::decode_tensor`）向けに追加した。
-//!
-//! 算術・活性化・正規化系オペのうち `Add`／`Mul`／`Div`／`Mod` は `f32`／`i64` の
-//! 両経路に対応する（`ops::*_i64`。イシュー #87 残作業〈TASK-7.4a〉。
-//! `transformer.onnx` の `Shape -> Gather -> Div` 等 head_dim 算出が `i64` 同士の
-//! 算術を要求するため）。`MatMul`／`Softmax`／`Erf`／`LayerNormalization`・
-//! `Sqrt`（ONNX 仕様上 float 型のみ対応）は `ops::*` 側が `Tensor<f32>` 専用のまま
-//! のため、非 F32 入力は [`InterpError::TypeMismatch`] で拒否する。いずれも
-//! `f32`/`i64` 間の暗黙変換はしない（`Cast` を明示的に経由させる。混在ペアも
-//! 同様に拒否する。`compute_add`／`compute_mul`／`compute_div`／`compute_mod`
-//! 参照）。
-//!
-//! ## エラー方針
-//!
-//! 本モジュールは ONNX という信頼できない外部フォーマット（OWASP A03）を実行する
-//! ため、`unwrap()`/`expect()` を本番経路で使わない（`.claude/rules/coding-rust.md`）。
-//! 値の欠落・型不一致・属性欠落・feed の過不足はすべて型付きエラー
-//! （[`InterpError`]）で拒否し、無言 skip はしない（no-silent-skip 契約。
-//! `onnx/graph.rs` と同じ方針）。
+//! - 対応: import 36 op。`Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／`ReduceMean`／`Pad`／`Resize`
+//!   は `interp_ext` 経由で常にホスト実行。未対応 `op_type` は [`InterpError::UnsupportedOp`] で
+//!   fail-closed に拒否する。`MaxPool`／`AveragePool` は import 専用で export allowlist に含まれない
+//! - 値モデル: [`Value::I64`]／[`Value::Bool`] は `Tensor<i64>`／`Tensor<bool>` を直接保持し、
+//!   `Value::F16` は `Cast(to=FLOAT16)`・FLOAT16 initializer 用。`Add`／`Mul`／`Div`／`Mod` は
+//!   `f32`／`i64` の両経路（`Shape -> Gather -> Div` の head_dim 算出が `i64` 算術を要する）。
+//!   `MatMul`／`Softmax`／`Erf`／`LayerNormalization`／`Sqrt` は `f32` 専用で、非 F32 入力は
+//!   [`InterpError::TypeMismatch`] で拒否する。`f32`/`i64` 間の暗黙変換はしない（`Cast` を経由する）
+//! - エラー: ONNX は信頼できない外部フォーマット（OWASP A03）のため、本番経路で `unwrap()`/
+//!   `expect()` を使わない（`.claude/rules/coding-rust.md`）。値の欠落・型不一致・属性欠落・feed の
+//!   過不足はすべて型付きエラー（[`InterpError`]）で拒否し、無言 skip しない（no-silent-skip 契約）
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -71,7 +34,7 @@ use crate::ops::{
 /// 実行時に env（変数束縛）へ格納される値。ONNX の `TensorProto.data_type` の
 /// うち本クレートが対応する 4 種類（`FLOAT`／`INT64`／`BOOL`／`FLOAT16`）に対応する
 /// （`onnx::proto::data_type`）。いずれも `fandhe_ai_tensor_core::Element` を実装する型を
-/// 直接保持する型安全な表現（本モジュール冒頭コメント参照。イシュー #274）。
+/// 直接保持する型安全な表現（本モジュール冒頭コメント参照）。
 #[derive(Clone, Debug)]
 pub enum Value {
     F32(Tensor<f32>),
@@ -107,18 +70,15 @@ pub enum InterpError {
     /// 属さない（呼び出し元の取り違えを無言で吸収しない）。
     UnknownFeed { name: String },
     /// ノードの宣言出力数が 1 以外（本モジュールが実装する全オペは単一出力。
-    /// `LayerNormalization` の任意出力 `Mean`／`InvStdDev` 宣言もここで拒否する。
-    /// 実装計画 5.3 節・#274 実装計画スコープ外節参照）。
+    /// `LayerNormalization` の任意出力 `Mean`／`InvStdDev` 宣言もここで拒否する）。
     OutputArityMismatch {
         node: String,
         expected: usize,
         actual: usize,
     },
-    /// ノードの宣言入力数が許容範囲 `[min, max]` の外（`Conv` の `X`／`W`
-    /// 必須 2 個 + 任意 `B` 1 個の計 2〜3 個。イシュー #2076 codex-review
-    /// 指摘）。旧実装は先頭 `max` 個だけを読み、余剰入力を無言で無視して
-    /// いたため、`OutputArityMismatch` と対になる fail-closed 検査として
-    /// 新設した（OWASP A03。`.claude/rules/security.md`）。
+    /// ノードの宣言入力数が許容範囲 `[min, max]` の外（`Conv` の `X`／`W` 必須 2 個 + 任意 `B`
+    /// の計 2〜3 個）。余剰入力を無言で無視しない、`OutputArityMismatch` と対になる fail-closed
+    /// 検査（OWASP A03。`.claude/rules/security.md`）。
     InputArityMismatch {
         node: String,
         min: usize,
@@ -140,44 +100,35 @@ pub enum InterpError {
     /// 失敗可能確保版の `decode_constant_tensor` が行い、確保失敗は
     /// [`InterpError::AllocationFailed`] になる）。
     Graph(GraphError),
-    /// STRING 属性（`Conv` の `auto_pad`。イシュー #2076）が UTF-8 として不正
-    /// だった。`AttributeProto.s: Vec<u8>` は任意バイト列を許容するため、
-    /// 文字列属性を読む側（`attr_string`。本モジュール内 private 関数のため
-    /// intra-doc link ではなくコードスパンで参照する）で明示的に検証する
+    /// STRING 属性（`Conv` の `auto_pad`）が UTF-8 として不正だった。`AttributeProto.s` は任意
+    /// バイト列を許容するため、`attr_string`（private 関数）で明示的に検証する
     /// （OWASP A03。`.claude/rules/security.md`）。
     InvalidAttribute {
         node: String,
         attr: String,
         reason: String,
     },
-    /// `run_with_ops`（イシュー #2077）の device 実行経路で発生した、
-    /// `BackendError::Unsupported`／`BackendError::ShapeMismatch` 以外の
-    /// 実行時エラー（driver 不在・カーネル起動失敗・デバイスメモリ確保
-    /// 失敗等）。`interp_device::try_device` が発生源。`Unsupported`／
-    /// `ShapeMismatch` はホスト実装へフォールバックするため本 variant に
-    /// はならない（GPU 故障を隠蔽しない fail-closed 方針。OWASP A08）。
+    /// `run_with_ops` の device 実行経路で発生した、`BackendError::Unsupported`／`ShapeMismatch`
+    /// 以外の実行時エラー（driver 不在・カーネル起動失敗・デバイスメモリ確保失敗等）。
+    /// `interp_device::try_device` が発生源。`Unsupported`／`ShapeMismatch` はホスト実装へ
+    /// フォールバックするため本 variant にならない（GPU 故障を隠蔽しない。OWASP A08）。
     Backend { node: String, message: String },
-    /// `interp_ext`（イシュー #2186。`Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／
-    /// `ReduceMean`／`Pad`／`Resize`）が委譲する `fandhe_ai_autodiff::Var`
-    /// 演算が返したエラー。`AutodiffError::Shape` は既存の
-    /// [`InterpError::Shape`]（`tensor-core::ShapeError` 直接ラップ）へ写す
-    /// ことで shape 系エラーの窓口を一本化し（`autodiff_err` 参照）、それ以外
-    /// の `AutodiffError` variant のみ本 variant として透過する。
+    /// `interp_ext`（`Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／`ReduceMean`／`Pad`／`Resize`）が
+    /// 委譲する `fandhe_ai_autodiff::Var` 演算が返したエラー。`AutodiffError::Shape` は
+    /// [`InterpError::Shape`] へ写して shape 系エラーの窓口を一本化し（`autodiff_err` 参照）、
+    /// それ以外の `AutodiffError` variant のみ本 variant として透過する。
     Autodiff {
         node: String,
         source: fandhe_ai_autodiff::AutodiffError,
     },
-    /// 実行時値の用意に必要なテンソル本体の確保に失敗した（PR #2348 codex
-    /// P0 是正。security.md A04）。対象は (a) [`run`] 系が実行ごとに
-    /// initializer（`RawTensor`）を実行時値（[`Value`]）へ複製する処理、
-    /// (b) `Constant` の `value`（TENSOR）属性の復号。external data 由来の
-    /// テンソルは `.onnx` 本体が小さくても宣言長（既定上限 64 GiB）まで
-    /// 巨大化しうるため、無条件確保（失敗時にプロセスが abort する）を
-    /// 使わず本 variant で返す。演算カーネル（`ops::*`）の出力確保は対象外
-    /// （`docs/onnx-external-data-decision.md` 4.3 節）。`tensor_name` は
-    /// initializer 名、`Constant` では属性テンソルの `name`（空なら
-    /// `"{ノード名}:value"`。ノード名も空なら `op_type`。読み込み段と同じ
-    /// 規則）。`bytes` は要求バイト数。
+    /// 実行時値の用意に必要なテンソル本体の確保に失敗した（security.md A04）。対象は
+    /// (a) [`run`] 系が実行ごとに initializer（`RawTensor`）を [`Value`] へ複製する処理、
+    /// (b) `Constant` の `value`（TENSOR）属性の復号。external data 由来のテンソルは宣言長
+    /// （既定上限 64 GiB）まで巨大化しうるため、abort する無条件確保を使わず本 variant で返す。
+    /// 演算カーネル（`ops::*`）の出力確保は対象外（`docs/onnx-external-data-decision.md` 4.3 節）。
+    /// `tensor_name` は initializer 名、`Constant` では属性テンソルの `name`（空なら
+    /// `"{ノード名}:value"`。ノード名も空なら `op_type`。読み込み段と同じ規則）。`bytes` は
+    /// 要求バイト数。
     AllocationFailed { tensor_name: String, bytes: u64 },
 }
 
@@ -267,11 +218,10 @@ impl From<GraphError> for InterpError {
     }
 }
 
-/// `fandhe_ai_autodiff::AutodiffError` を `InterpError` へ変換する（`interp_ext`
-/// の全 `compute_*` が共用。イシュー #2186）。`AutodiffError::Shape` のみ
-/// 既存の [`InterpError::Shape`] へ写し（`tensor-core::ShapeError` の
-/// 窓口を一本化）、それ以外は [`InterpError::Autodiff`] としてそのまま
-/// 透過する（`From` にしない理由: ノード名を伝える文脈が必要なため）。
+/// `fandhe_ai_autodiff::AutodiffError` を `InterpError` へ変換する（`interp_ext` の全 `compute_*`
+/// が共用）。`AutodiffError::Shape` のみ [`InterpError::Shape`] へ写し（shape 系エラーの窓口を
+/// 一本化）、それ以外は [`InterpError::Autodiff`] として透過する（`From` にしない理由: ノード名を
+/// 伝える文脈が必要なため）。
 pub(super) fn autodiff_err(node: &str, e: fandhe_ai_autodiff::AutodiffError) -> InterpError {
     match e {
         fandhe_ai_autodiff::AutodiffError::Shape(s) => InterpError::Shape(s),
@@ -302,14 +252,11 @@ pub(super) fn clone_elems<T: Clone>(name: &str, data: &[T]) -> Result<Vec<T>, In
 /// `build_graph` が dims の非負性・要素数整合を検証済みのため通常は失敗しないが、
 /// `Tensor::new` の結果を `unwrap()` せず型付きエラーで伝播する（coding-rust.md）。
 ///
-/// `Graph` は initializer を `RawTensor`（`Vec` 所有）で保持し、`Tensor::new`
-/// は `Vec` を所有で受けるため、実行ごとに要素列を 1 回複製する（`Graph` を
-/// 借用のまま複数回 `run` できる契約のため）。external data 由来の
-/// initializer は宣言長で巨大化しうるため、複製は失敗可能確保
-/// （`fallible_alloc::try_clone_slice`）で行い、失敗は
-/// [`InterpError::AllocationFailed`] で返す（PR #2348 codex P0 是正。複製
-/// される値は `clone` と同一で数値結果は不変）。`name` は診断用の
-/// initializer 名。
+/// `Graph` は initializer を `RawTensor`（`Vec` 所有）で保持し、`Tensor::new` は `Vec` を所有で
+/// 受けるため、実行ごとに要素列を 1 回複製する（`Graph` を借用のまま複数回 `run` できる契約）。
+/// external data 由来の initializer は巨大化しうるため、複製は失敗可能確保
+/// （`fallible_alloc::try_clone_slice`）で行い、失敗は [`InterpError::AllocationFailed`] で返す。
+/// 複製される値は `clone` と同一。`name` は診断用の initializer 名。
 fn raw_to_value(name: &str, raw: &RawTensor) -> Result<Value, InterpError> {
     match raw {
         RawTensor::F32 { data, shape } => {
@@ -350,25 +297,19 @@ fn raw_into_value(raw: RawTensor) -> Result<Value, InterpError> {
     })
 }
 
-/// `Constant` の `value`（TENSOR）属性 `t` を実行時値へ復号する（`interp`
-/// と `onnx::autograd` の `Constant` 腕が共有）。
+/// `Constant` の `value`（TENSOR）属性 `t` を実行時値へ復号する（`interp` と `onnx::autograd` の
+/// `Constant` 腕が共有）。
 ///
-/// external data から inline 化した属性テンソルの `raw_data` は宣言長で
-/// 巨大化しうるため、`graph::decode_tensor`（`collect` による無条件確保。
-/// A6 により不変）ではなく失敗可能確保版の `fallible_alloc::
-/// try_decode_tensor` で復号し、得た `Vec` を `Tensor` へ move する（旧実装は
-/// `decode_tensor` の結果を `raw_to_value` でさらに複製しており一時的に
-/// 2 倍を要した。PR #2348 codex P0 是正）。検証エラーは従来どおり
-/// [`InterpError::Graph`]（`decode_tensor` と同じ variant）、確保失敗は
-/// [`InterpError::AllocationFailed`]。変換は `decode_tensor` と同一で数値
-/// 結果は不変。
+/// external data から inline 化した属性テンソルの `raw_data` は宣言長で巨大化しうるため、
+/// `graph::decode_tensor`（無条件確保）ではなく失敗可能確保版の `fallible_alloc::try_decode_tensor`
+/// で復号し、得た `Vec` を `Tensor` へ move する（一時的な 2 倍確保を避ける）。検証エラーは
+/// [`InterpError::Graph`]（`decode_tensor` と同じ variant）、確保失敗は [`InterpError::AllocationFailed`]。
+/// 数値結果は `decode_tensor` と同一。
 ///
-/// 復号済みテンソルを読み込み時に `Graph` へ保持する方式は採らない:
-/// `Graph` は initializer と同じく `RawTensor`（`Vec` 所有）でしか保持
-/// できず実行時の `Tensor` 化で結局 1 回複製が要る（実行時ピークは本方式と
-/// 同じ）うえ、`export::build_model_proto` がノード列の `raw_data` を
-/// そのまま書き出す契約のため raw を解放できず常駐量が 2 倍になるため
-/// （`docs/onnx-external-data-decision.md` 4.3 節）。
+/// 復号済みテンソルを読み込み時に `Graph` へ保持する方式は採らない: `Graph` は `RawTensor`
+/// （`Vec` 所有）でしか保持できず実行時の `Tensor` 化で 1 回複製が要る（ピークは同じ）うえ、
+/// `export::build_model_proto` が `raw_data` をそのまま書き出す契約で raw を解放できず常駐量が
+/// 2 倍になるため（`docs/onnx-external-data-decision.md` 4.3 節）。
 pub(super) fn decode_constant_tensor(
     node: &NodeProto,
     t: &super::proto::TensorProto,
@@ -489,11 +430,10 @@ pub(super) fn attr_i64s<'a>(node: &'a NodeProto, name: &str) -> Option<&'a [i64]
         .map(|a| a.ints.as_slice())
 }
 
-/// `name` に一致する属性をちょうど 1 件だけ取得する（`Conv` 属性の型検証系
-/// 関数が共用する。イシュー #2076 codex-review 指摘）。同名属性が複数宣言され
-/// ている場合、どちらを採用すべきかは ONNX 仕様上一意に決まらないため、無言で
-/// 先頭／末尾いずれかを採用せず [`InterpError::InvalidAttribute`] で fail-closed
-/// に拒否する（OWASP A03。外部フォーマット由来の曖昧な入力を検証せずに通さない）。
+/// `name` に一致する属性をちょうど 1 件だけ取得する（`Conv` 属性の型検証系関数が共用）。
+/// 同名属性が複数宣言されている場合は ONNX 仕様上どれを採用すべきか一意に決まらないため、
+/// 無言で先頭／末尾を採用せず [`InterpError::InvalidAttribute`] で fail-closed に拒否する
+/// （OWASP A03）。
 pub(super) fn find_attr_unique<'a>(
     node: &'a NodeProto,
     name: &str,
@@ -510,18 +450,13 @@ pub(super) fn find_attr_unique<'a>(
     Ok(first)
 }
 
-/// `attr.r#type`（`AttributeProto.AttributeType`。`onnx/proto.rs::attribute_type`）
-/// が `expected` と一致することを検証する（`Conv` 属性の型検証系関数が共用。
-/// イシュー #2076 codex-review 指摘）。
+/// `attr.r#type`（`AttributeProto.AttributeType`。`onnx/proto.rs::attribute_type`）が
+/// `expected` と一致することを検証する（`Conv` 属性の型検証系関数が共用）。
 ///
-/// `AttributeProto` は `f`／`i`／`s`／`ints` 等のフィールドを protobuf の
-/// oneof 相当として持つが、prost 生成コードでは実体は常に全フィールドを
-/// 持つ構造体であり、未設定フィールドは型のゼロ値（`0`／`""`／`Vec::new()`）
-/// になる。このため `r#type` を確認せず特定フィールドだけを読むと、本来
-/// 別の型であるべき属性（例: 本来 INTS であるべき `kernel_shape` を STRING
-/// 型として送り `ints` を空のまま残す）が「省略された」場合と区別できず、
-/// 無言で ONNX 既定値へ fallback してしまう（OWASP A03。外部 ONNX モデルは
-/// 非信頼な入力）。
+/// `AttributeProto` は prost 生成コードで常に全フィールドを持ち、未設定フィールドは型のゼロ値
+/// （`0`／`""`／`Vec::new()`）になる。`r#type` を確認せず特定フィールドだけを読むと、別の型で
+/// 送られた属性（例: INTS であるべき `kernel_shape` を STRING 型で送り `ints` を空のまま残す）が
+/// 「省略」と区別できず、無言で ONNX 既定値へ fallback する（OWASP A03。外部 ONNX は非信頼な入力）。
 pub(super) fn check_attr_type(
     node: &NodeProto,
     attr: &AttributeProto,
@@ -541,19 +476,13 @@ pub(super) fn check_attr_type(
     Ok(())
 }
 
-/// `Conv` の `kernel_shape`／`strides`／`pads`／`dilations`（INTS 型属性）を読む。
-/// 属性が省略されていれば `None` を返し（呼び出し側 `compute_conv` が ONNX
-/// 既定値へ fallback する）、存在する場合は `r#type == INTS` であることを
-/// [`check_attr_type`] で検証してから `ints` を返す。`attr_i64s`（他オペ用の
-/// 無検証版）との違いは、型不一致を「省略」と同一視せず fail-closed に拒否する
-/// 点（イシュー #2076 codex-review 指摘。P0: 型偽装した不正 ONNX モデルの
-/// 属性が無言で別の畳み込み条件〈既定値〉へ変更される問題への対処）。
+/// `Conv` の `kernel_shape`／`strides`／`pads`／`dilations`（INTS 型属性）を読む。属性が
+/// 省略されていれば `None` を返し（`compute_conv` が ONNX 既定値へ fallback する）、存在する場合は
+/// `r#type == INTS` を [`check_attr_type`] で検証してから `ints` を返す。無検証版 `attr_i64s` と
+/// 違い、型偽装した不正 ONNX モデルの属性が無言で別の畳み込み条件（既定値）に変わるのを防ぐ。
 ///
-/// `r#type == INTS` が確認できても `ints` が空の場合は拒否する（本来の
-/// INTS 属性が空リストで存在する ONNX モデルは想定されず、`export_ops.rs`
-/// も非空の値のみ書き出す。空 `ints` を許すと `.unwrap_or(&[])` 経由で
-/// 「省略」時と同じ既定値 fallback に合流してしまい、`r#type` 検証だけでは
-/// 塞げない同型の無言 fallback 抜け道になる）。
+/// `r#type == INTS` でも `ints` が空なら拒否する。空 `ints` を許すと `.unwrap_or(&[])` 経由で
+/// 「省略」時と同じ既定値 fallback に合流し、型検証だけでは塞げない無言 fallback の抜け道になる。
 pub(super) fn attr_ints_typed<'a>(
     node: &'a NodeProto,
     name: &str,
@@ -574,9 +503,8 @@ pub(super) fn attr_ints_typed<'a>(
     }
 }
 
-/// `Conv` の `group`（INT 型属性）を読む。属性が省略されていれば `default`
-/// を返し、存在する場合は `r#type == INT` であることを検証してから `i` を
-/// 返す（`attr_ints_typed` と同型の型検証。イシュー #2076 codex-review 指摘）。
+/// `Conv` の `group`（INT 型属性）を読む。属性が省略されていれば `default` を返し、存在する
+/// 場合は `r#type == INT` を検証してから `i` を返す（`attr_ints_typed` と同型の型検証）。
 pub(super) fn attr_i64_typed(
     node: &NodeProto,
     name: &str,
@@ -591,14 +519,11 @@ pub(super) fn attr_i64_typed(
     }
 }
 
-/// FLOAT 型属性を読む（`attr_i64_typed` と同型の型検証。`attr_f32`／
-/// `attr_i64` の無検証版は使わない）。属性が省略されていれば `default` を
-/// 返し、存在する場合は `r#type == FLOAT` であることを検証してから `f` を
-/// 返す。`Gemm` の `alpha`／`beta`（イシュー #2186。FLOAT 型偽装〈例: INT 型
-/// で送り `f` をゼロ値のまま残す〉から保護する。OWASP A03）と
-/// `BatchNormalization` の `epsilon`／`momentum`（イシュー #2200）の双方から
-/// 使う共通ヘルパーで、`interp_ext`（`Clip` の `min`／`max` 等）からも
-/// `pub(super)` で参照する。
+/// FLOAT 型属性を読む（`attr_i64_typed` と同型の型検証。`attr_f32`／`attr_i64` の無検証版は
+/// 使わない）。属性が省略されていれば `default` を返し、存在する場合は `r#type == FLOAT` を
+/// 検証してから `f` を返す。`Gemm` の `alpha`／`beta`（FLOAT 型偽装から保護する。OWASP A03）・
+/// `BatchNormalization` の `epsilon`／`momentum` の双方から使う共通ヘルパーで、`interp_ext`
+/// （`Clip` の `min`／`max` 等）からも `pub(super)` で参照する。
 pub(super) fn attr_f32_typed(
     node: &NodeProto,
     name: &str,
@@ -613,25 +538,16 @@ pub(super) fn attr_f32_typed(
     }
 }
 
-/// STRING 属性（`AttributeProto.s: Vec<u8>`。`Conv` の `auto_pad`。
-/// イシュー #2076）を読む。属性が無ければ `default` をそのまま返す
-/// （ONNX 仕様の既定値セマンティクス。`attr_f32`／`attr_i64` と同型）。
-/// 存在する場合は `r#type == STRING` であることを検証してから UTF-8 として
-/// 復号する（`check_attr_type` 参照。型が異なる場合に空の `s` を「省略」と
-/// 同一視して既定値へ fallback しない）。バイト列が UTF-8 として不正な場合も
-/// 無言でエラー化せず [`InterpError::InvalidAttribute`] を返す（OWASP A03。
-/// 外部フォーマット由来のバイト列を検証せずに文字列化しない）。同名属性が
-/// 複数宣言されている場合も [`find_attr_unique`] が同様に拒否する。
+/// STRING 属性（`AttributeProto.s: Vec<u8>`。`Conv` の `auto_pad`）を読む。属性が無ければ
+/// `default` を返す（ONNX の既定値セマンティクス）。存在する場合は `r#type == STRING` を検証
+/// （`check_attr_type`）してから UTF-8 として復号する。バイト列が UTF-8 として不正な場合も
+/// [`InterpError::InvalidAttribute`] を返す（OWASP A03）。同名属性が複数宣言されている場合も
+/// [`find_attr_unique`] が拒否する。
 ///
-/// `r#type == STRING` が確認できても `s` が空バイト列の場合は拒否する
-/// （codex-review P0 指摘。イシュー #2076・PR #2220）。`Conv` の `auto_pad`
-/// は ONNX 仕様上 `"NOTSET"`／`"SAME_UPPER"`／`"SAME_LOWER"`／`"VALID"` の
-/// いずれかの非空列挙値であり、空文字列は有効な値ではない。属性が
-/// **存在して**値が空という状態を「属性が省略された」場合と無言で同一視
-/// すると、`attr_ints_typed` の空 `ints` 拒否（本モジュール既存実装）と
-/// 非対称になり、`check_attr_type` の型検証だけでは塞げない同型の無言
-/// fallback 抜け道になる。属性自体が存在しない場合のみ `default`
-/// （`"NOTSET"`）を適用する。
+/// `s` が空バイト列の場合も拒否する。`auto_pad` は ONNX 仕様上 `"NOTSET"`／`"SAME_UPPER"`／
+/// `"SAME_LOWER"`／`"VALID"` の非空列挙値で、「存在して値が空」を「省略」と同一視すると
+/// `attr_ints_typed` の空 `ints` 拒否と非対称な無言 fallback の抜け道になる。属性自体が
+/// 存在しない場合のみ `default`（`"NOTSET"`）を適用する。
 pub(super) fn attr_string(
     node: &NodeProto,
     name: &str,
@@ -657,11 +573,9 @@ pub(super) fn attr_string(
     }
 }
 
-/// `Gemm` の `alpha`／`beta`（FLOAT）・`transA`／`transB`（INT）属性を型検証
-/// 込みで読む（イシュー #2186「Gemm の固め」節）。`interp::compute_gemm`・
-/// `autograd::dispatch_node`（`"Gemm"` 腕）の双方が共用する単一情報源
-/// （forward の数値計算は引き続き `ops::gemm` のみが担う。属性読み取りの
-/// 二重実装〈autograd 旧実装の無検証版〉を解消する）。
+/// `Gemm` の `alpha`／`beta`（FLOAT）・`transA`／`transB`（INT）属性を型検証込みで読む。
+/// `interp::compute_gemm`・`autograd::dispatch_node`（`"Gemm"` 腕）の双方が共用する単一情報源
+/// （forward の数値計算は `ops::gemm` のみが担う）。
 pub(super) fn read_gemm_attrs(node: &NodeProto) -> Result<GemmAttrs, InterpError> {
     Ok(GemmAttrs {
         alpha: attr_f32_typed(node, "alpha", 1.0)?,
@@ -671,11 +585,10 @@ pub(super) fn read_gemm_attrs(node: &NodeProto) -> Result<GemmAttrs, InterpError
     })
 }
 
-/// `attrs` 適用後の `A'`／`B'`（`trans_a`／`trans_b` 反映後の 2 次元 shape）
-/// から出力 `[M, N]` を導出する。`a`／`b` の rank 検証自体は `ops::gemm` が
-/// 行う（`OpError::RankMismatch`）ため、ここでは rank 2 を前提にできない
-/// 呼び出し元向けに `None` を返し、後続の `ops::gemm` 呼び出しへ検証を委ねる
-/// （`compute_gemm` の旧 opset `broadcast=0` 検査専用の補助。イシュー #2186）。
+/// `attrs` 適用後の `A'`／`B'`（`trans_a`／`trans_b` 反映後の 2 次元 shape）から出力 `[M, N]` を
+/// 導出する。`a`／`b` の rank 検証自体は `ops::gemm` が行う（`OpError::RankMismatch`）ため、
+/// rank 2 を前提にできない呼び出し元向けに `None` を返し、検証を後続の `ops::gemm` へ委ねる
+/// （`compute_gemm` の旧 opset `broadcast=0` 検査専用の補助）。
 fn gemm_output_mn(
     a_shape: &[usize],
     b_shape: &[usize],
@@ -698,9 +611,7 @@ fn gemm_output_mn(
 }
 
 /// `Gemm` の入力数検査（2〜3 個。第 3 入力 `C` は任意）。`interp::compute_gemm`・
-/// `autograd::dispatch_node`（`"Gemm"` 腕）の双方が共用する単一情報源
-/// （codex-review 指摘。イシュー #2186 PR #2313。従来 autograd 経路には
-/// この検査が無く、4 個以上の余剰入力を無検証で受理し得た）。
+/// `autograd::dispatch_node`（`"Gemm"` 腕）の双方が共用する単一情報源。
 pub(super) fn validate_gemm_arity(node: &NodeProto) -> Result<(), InterpError> {
     if node.input.len() < 2 || node.input.len() > 3 {
         return Err(InterpError::InputArityMismatch {
@@ -713,25 +624,16 @@ pub(super) fn validate_gemm_arity(node: &NodeProto) -> Result<(), InterpError> {
     Ok(())
 }
 
-/// 旧 opset（Gemm-6 以前）の `broadcast`（INT）属性検査。省略または非 0 は
-/// 現行 opset 相当のユニ方向ブロードキャストをそのまま許容する。`0` は
-/// 「ブロードキャストしない」意味であり、`C` が正確に `[M, N]` の場合の
-/// みを受理する（旧仕様。`ops::gemm` は常にブロードキャストするため、
-/// ここで shape 一致を明示検査してから委譲する）。`interp::compute_gemm`・
-/// `autograd::dispatch_node`（`"Gemm"` 腕）の双方が共用する単一情報源
-/// （codex-review 指摘。イシュー #2186 PR #2313。従来 autograd 経路の
-/// `GemmFn` はこの検査を経ず、interp が拒否する `broadcast=0` かつ `C`
-/// 形状不一致のノードを受理し得た）。
+/// 旧 opset（Gemm-6 以前）の `broadcast`（INT）属性検査。省略または非 0 は現行 opset 相当の
+/// ユニ方向ブロードキャストをそのまま許容する。`0` は「ブロードキャストしない」意味で、`C` が
+/// 正確に `[M, N]` の場合のみ受理する（`ops::gemm` は常にブロードキャストするため、ここで shape
+/// 一致を明示検査してから委譲する）。`interp::compute_gemm`・`autograd::dispatch_node`
+/// （`"Gemm"` 腕）の双方が共用する単一情報源。
 ///
-/// **shape のみを受け取る（`Tensor<f32>` を要求しない）設計**（Cursor
-/// Bugbot 指摘・イシュー #2313）: `autograd::dispatch_node` の `Gemm` 腕は
-/// `A`／`B`／`C` が `Const`（`Value::F32`）だけでなく `Var`（勾配追跡
-/// 対象。通常の学習経路で常用される）でも受理するため、`Tensor<f32>` の
-/// 参照を要求する signature だと `C` が `Var` の場合に検査そのものを
-/// 呼べず、`interp` が拒否する `broadcast=0` かつ shape 不一致のノードを
-/// autograd 経路が黙って受理してしまう。shape の抽出（`Var` は
-/// `Var::value().shape()` 経由）を呼び出し側の責務にすることで、
-/// `Const`／`Var` いずれの入力でも同じ検査を適用できる。
+/// **shape のみを受け取る（`Tensor<f32>` を要求しない）設計**: `autograd` の `Gemm` 腕は
+/// `A`／`B`／`C` が `Const` だけでなく `Var`（勾配追跡対象）でも受理するため、`Tensor<f32>` を
+/// 要求すると `C` が `Var` の場合に検査を呼べず、`broadcast=0` かつ shape 不一致のノードを黙って
+/// 受理してしまう。shape の抽出を呼び出し側の責務にして、`Const`／`Var` どちらにも同じ検査を適用する。
 pub(super) fn validate_gemm_broadcast(
     node: &NodeProto,
     a_shape: &[usize],
@@ -772,10 +674,8 @@ fn compute_gemm(
     let attrs = read_gemm_attrs(node)?;
     validate_gemm_broadcast(node, a.shape(), b.shape(), c.map(Tensor::shape), &attrs)?;
 
-    // opt-in ON（`dev_ops` が `Some`）のときのみ device 経路を試みる。
-    // `Ok(None)`（未対応 shape・`Unsupported`）はホスト実装へそのまま
-    // フォールバックし、opt-in OFF（`dev_ops` が `None`）時の経路・出力は
-    // 一切変更しない（イシュー #2077 実装計画 §3.2）。
+    // opt-in ON（`dev_ops` が `Some`）のときのみ device 経路を試みる。`Ok(None)`（未対応 shape・
+    // `Unsupported`）はホスト実装へフォールバックし、opt-in OFF 時の経路・出力は変えない。
     if let Some(ops) = dev_ops
         && let Some(out) = interp_device::device_gemm(&node.name, ops, a, b, c, &attrs)?
     {
@@ -860,29 +760,17 @@ fn compute_unsqueeze(env: &HashMap<String, Value>, node: &NodeProto) -> Result<V
 
 /// `Value::I64` の `Unsqueeze` 専用の互換シム。
 ///
-/// 真の ONNX `Unsqueeze` 意味論（`ops::unsqueeze`。イシュー #274 で一般の
-/// `Tensor<i64>` に対しても適用可能にした）は、入力 rank 1・`axes=[0]` に対し
-/// 出力 rank 2（`[1] -> [1,1]`）を返す。しかし `tests/fixtures/slice_repro.onnx`
-/// （`Shape -> Gather -> Unsqueeze -> Concat -> Slice` パターン）は `Gather` の
-/// インデックスが真のスカラー（`dims=[]`）ではなく 1 要素配列（`shape=[1]`）と
-/// いう非正規な形でエクスポートされているため、`Gather` 出力も `shape=[1]`
-/// のまま `Unsqueeze` に渡る。この入力に真の `Unsqueeze` 意味論を適用すると
-/// 出力が `[1,1]`（rank 2）になり、後続 `Concat` が同じ経路で作る `shape=[1]`
-/// の定数（`const_4`）と rank が食い違い `RankMismatch` で失敗する
-/// （このモデルが「shape ベクトルを組み立てる」という設計意図を実現できなくなる）。
+/// 真の ONNX `Unsqueeze` 意味論（`ops::unsqueeze`）は、入力 rank 1・`axes=[0]` に対し出力 rank 2
+/// （`[1] -> [1,1]`）を返す。しかし `tests/fixtures/slice_repro.onnx`（`Shape -> Gather ->
+/// Unsqueeze -> Concat -> Slice`）は `Gather` のインデックスが真のスカラーではなく 1 要素配列
+/// （`shape=[1]`）という非正規な形でエクスポートされており、真の意味論を適用すると出力が `[1,1]`
+/// になって後続 `Concat` の `shape=[1]` 定数と rank が食い違い `RankMismatch` になる。
 ///
-/// 旧実装（PR #298）はこの非正規パターンを吸収するため、入力データが 1 要素
-/// （`numel() == 1`）の場合のみ rank を追跡せず `shape: [1]` のフラット表現を
-/// 維持する互換シムを備えていた（`interp.rs` 冒頭コメントが「#274 で本例外の
-/// 要否を再検討する」と明記していた箇所）。#274 で `ops::unsqueeze` を真の
-/// 多次元対応にした後もこの特定パターンとの互換性は必要なため、シム自体は
-/// 維持しつつ「`slice_repro.onnx` が実際に生成する形（入力 rank 1・
-/// axes 1 個・1 要素）」のみに適用範囲を限定する（`numel() == 1` だけを条件に
-/// すると rank ≥ 2 の shape=[1,1] 入力や `axes.len() >= 2` の呼び出しにも誤って
-/// 発火し、真の意味論〈`out_rank = t.rank() + axes.len()`〉より小さい rank を
-/// 無言で返してしまう。no-silent-skip 契約〈`graph.rs` 冒頭コメント〉に反するため
-/// `t.rank() == 1 && axes.len() == 1` も併せて要求する）。この条件を外れる
-/// 入力は `ops::unsqueeze` の真の意味論へフォールスルーする。
+/// そこで入力が `numel() == 1` かつ `t.rank() == 1 && axes.len() == 1`（`slice_repro.onnx` が
+/// 生成する形）の場合のみ、rank を追跡せず `shape: [1]` のフラット表現を維持する。`numel() == 1`
+/// だけを条件にすると rank ≥ 2 や `axes.len() >= 2` にも発火し、真の意味論
+/// （`out_rank = t.rank() + axes.len()`）より小さい rank を無言で返す（no-silent-skip 契約違反）。
+/// この条件を外れる入力は `ops::unsqueeze` の真の意味論へフォールスルーする。
 /// `run_unsqueeze_i64_supports_multi_dim_input_rank`／
 /// `run_unsqueeze_i64_supports_output_rank_exceeding_one`〈`tests/onnx_interp.rs`〉
 /// が対象パターン外の入力で真の意味論が使われることを固定化する。
@@ -1013,10 +901,8 @@ pub(super) fn get_f16<'a>(
     }
 }
 
-// ---- TASK-7.3a: MVP 算術オペ（イシュー #274 結線。`i64` 対応はイシュー #87
-// 残作業〈TASK-7.4a〉。`transformer.onnx` の `Shape -> Gather -> Div` 等
-// head_dim 算出経路が `i64` 同士の算術を要求する。実測確認済み〈イシュー #87
-// reopen コメント〉）----
+// ---- MVP 算術オペ（`i64` 対応: `transformer.onnx` の `Shape -> Gather -> Div` 等
+// head_dim 算出経路が `i64` 同士の算術を要求する）----
 
 /// `(F32, F32)` は既存の `f32` 経路、`(I64, I64)` は `i64` 経路（`ops::*_i64`）
 /// へ分岐する。混在（`F32`/`I64` 相互）は ONNX 仕様上そもそも許容されない
@@ -1163,11 +1049,11 @@ fn compute_constant(node: &NodeProto) -> Result<Value, InterpError> {
     })
 }
 
-// ---- TASK-7.3b: MVP 形状操作オペ（イシュー #274 結線）----
+// ---- MVP 形状操作オペ ----
 
 /// `Cast(x, to)`。`to`（ONNX `TensorProto.DataType`）を
 /// [`ops::check_supported_cast_target`] で範囲検査してから、入力 [`Value`] variant と
-/// `to` の組で `ops::cast_*` へ分岐する（型安全化。イシュー #274）。恒等 Cast
+/// `to` の組で `ops::cast_*` へ分岐する。恒等 Cast
 /// （同一 dtype 間）は変換なしでそのまま透過する。未対応の組（例: `Bool -> INT64`）は
 /// [`InterpError::TypeMismatch`] で fail-closed に拒否する（f32 ブリッジ等の暗黙変換は
 /// 行わない）。
@@ -1239,7 +1125,7 @@ fn compute_transpose(env: &HashMap<String, Value>, node: &NodeProto) -> Result<V
     }
 }
 
-// ---- TASK-7.3c: Attention 系オペ（イシュー #274 結線）----
+// ---- Attention 系オペ ----
 
 fn compute_matmul(
     env: &HashMap<String, Value>,
@@ -1276,7 +1162,7 @@ fn compute_erf(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Value, 
     Ok(Value::F32(ops::erf(x)?))
 }
 
-// ---- TASK-7.3d: LayerNormalization（イシュー #274 結線）----
+// ---- LayerNormalization ----
 
 fn compute_layer_normalization(
     env: &HashMap<String, Value>,
@@ -1305,27 +1191,20 @@ fn compute_layer_normalization(
     ))
 }
 
-/// `Conv(X, W, [B])`（イシュー #2076・親 #2034。`ops::conv` の結線）。
-/// 属性は「常に全て書き出す」export 側規約（`export_ops.rs` モジュール
-/// 冒頭コメント）に従い export したグラフでは常に存在するが、本関数は
-/// interp 単体でも呼べるよう ONNX 仕様の既定値（`strides`／`dilations`
-/// 省略時 `[1,1]`・`pads` 省略時 `[0,0,0,0]`・`group` 省略時 `1`・
-/// `auto_pad` 省略時 `"NOTSET"`）へ fallback する（`attr_ints_typed`／
-/// `attr_i64_typed`／`attr_string` が `None`／属性欠落を透過的に扱う）。
+/// `Conv(X, W, [B])`（`ops::conv` の結線）。属性は export 側規約（常に全て書き出す）により
+/// export したグラフでは常に存在するが、interp 単体でも呼べるよう ONNX 仕様の既定値
+/// （`strides`／`dilations` 省略時 `[1,1]`・`pads` 省略時 `[0,0,0,0]`・`group` 省略時 `1`・
+/// `auto_pad` 省略時 `"NOTSET"`）へ fallback する。
 ///
-/// `kernel_shape`／`strides`／`pads`／`dilations`（INTS）・`group`（INT）・
-/// `auto_pad`（STRING）はいずれも `AttributeProto.r#type` を期待型と照合する
-/// 型検証版のヘルパーで読む（`attr_i64s`／`attr_i64` の無検証版は使わない）。
-/// 型を偽装した不正な ONNX モデル（例: `kernel_shape` を STRING 型として
-/// 送り `ints` を空のまま残す）が、型不一致を「省略」と同一視されて無言で
-/// 既定値へ変更され、別の畳み込み条件で実行されてしまうのを防ぐ
-/// （イシュー #2076 codex-review 指摘。OWASP A03。`.claude/rules/security.md`）。
+/// `kernel_shape`／`strides`／`pads`／`dilations`（INTS）・`group`（INT）・`auto_pad`（STRING）は
+/// `AttributeProto.r#type` を期待型と照合する型検証版ヘルパーで読む（無検証版は使わない）。
+/// 型を偽装した不正モデル（例: `kernel_shape` を STRING 型で送り `ints` を空のまま残す）が「省略」と
+/// 同一視されて既定値に変わり、別の畳み込み条件で実行されるのを防ぐ（OWASP A03。
+/// `.claude/rules/security.md`）。
 ///
-/// 入力数は ONNX Conv-13 仕様どおり 2（`X, W`）または 3（`X, W, B`）のみ
-/// 受理する。旧実装は先頭 2 個と `node.input.get(2)` だけを読み、4 個以上の
-/// 入力を無言で無視していた（codex-review P0 指摘。PR #2220）。3 個目が
-/// 空文字列（ONNX の optional input 省略記法。`input_name` と同じ規約）の
-/// 場合はバイアスなしとして扱う。
+/// 入力数は ONNX Conv-13 どおり 2（`X, W`）または 3（`X, W, B`）のみ受理し、余剰入力を無言で
+/// 無視しない。3 個目が空文字列（optional input の省略記法。`input_name` と同じ規約）の場合は
+/// バイアスなしとして扱う。
 fn compute_conv(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Value, InterpError> {
     if node.input.len() < 2 || node.input.len() > 3 {
         return Err(InterpError::InputArityMismatch {
@@ -1354,7 +1233,7 @@ fn compute_conv(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Value,
     Ok(Value::F32(ops::conv(x, w, b, &attrs)?))
 }
 
-/// `MaxPool(X)`（イシュー #2199・親 #2185。`ops::max_pool` の結線）。
+/// `MaxPool(X)`（`ops::max_pool` の結線）。
 /// 入力数はちょうど 1（`Indices` 出力側の追加入力は無い）。属性は
 /// `Conv` と同じ型検証版ヘルパーで読む。`kernel_shape` は ONNX 仕様上
 /// 必須のため、欠落は [`InterpError::MissingAttribute`] で拒否する
@@ -1389,10 +1268,9 @@ fn compute_max_pool(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Va
     Ok(Value::F32(ops::max_pool(x, &attrs)?))
 }
 
-/// `AveragePool(X)`（イシュー #2199・親 #2185。`ops::average_pool` の
-/// 結線）。[`compute_max_pool`] と同型の検証順序。`count_include_pad`
-/// の ONNX 既定値は **`0`**（PyTorch `nn.AvgPool*` の既定 `true` とは
-/// 異なる。`ops::pool` モジュール doc §3.2 参照）。
+/// `AveragePool(X)`（`ops::average_pool` の結線）。[`compute_max_pool`] と同型の検証順序。
+/// `count_include_pad` の ONNX 既定値は **`0`**（PyTorch `nn.AvgPool*` の既定 `true` とは異なる。
+/// `ops::pool` モジュール doc §3.2 参照）。
 fn compute_average_pool(
     env: &HashMap<String, Value>,
     node: &NodeProto,
@@ -1424,15 +1302,11 @@ fn compute_average_pool(
     Ok(Value::F32(ops::average_pool(x, &attrs)?))
 }
 
-/// `BatchNormalization(X, scale, B, input_mean, input_var)`（イシュー
-/// #2200・親 #2185。`ops::batch_normalization` の結線）。推論モードのみ
-/// 対応する（`ops/batch_norm.rs` モジュール doc 参照。学習モードは
-/// スコープ外）。
+/// `BatchNormalization(X, scale, B, input_mean, input_var)`（`ops::batch_normalization` の
+/// 結線）。推論モードのみ対応する（学習モードはスコープ外。`ops/batch_norm.rs` モジュール doc 参照）。
 ///
-/// 入力数はちょうど 5（`X`／`scale`／`B`／`input_mean`／`input_var`。
-/// ONNX `BatchNormalization` の必須入力はすべて必須で省略不可）。`Conv`
-/// で codex-review P0 を受けた経緯（余剰入力の無言無視）を踏まえ、5 個
-/// 以外は fail-closed に拒否する。
+/// 入力数はちょうど 5（すべて必須で省略不可）。余剰入力を無言で無視しないよう、5 個以外は
+/// fail-closed に拒否する。
 ///
 /// 属性は型検証付きヘルパーで読む: `epsilon`（FLOAT、既定 `1e-5`）・
 /// `momentum`（FLOAT。値は推論に使わないため型検証のみ行い捨てる）・
@@ -1493,8 +1367,8 @@ fn compute_batch_normalization(
     )?))
 }
 
-/// `GlobalAveragePool(X)`（イシュー #2200・親 #2185。`ops::global_average_
-/// pool` の結線）。入力はちょうど 1 個・`F32` のみ。属性はない。
+/// `GlobalAveragePool(X)`（`ops::global_average_pool` の結線）。入力はちょうど 1 個・`F32` のみ。
+/// 属性はない。
 fn compute_global_average_pool(
     env: &HashMap<String, Value>,
     node: &NodeProto,
@@ -1511,12 +1385,10 @@ fn compute_global_average_pool(
     Ok(Value::F32(ops::global_average_pool(x)?))
 }
 
-/// `Flatten(input, axis=1)`（イシュー #2200・親 #2185。`ops::flatten` の
-/// 結線）。入力はちょうど 1 個。`axis` は ONNX 仕様の既定値 `1` へ
-/// fallback する（`attr_i64_typed` が省略を透過的に扱う）。`F32`／`I64`／
-/// `Bool`／`F16` いずれの dtype にも対応する（`ops::flatten` が `T:
-/// Element` でジェネリック化済み。`Reshape`／`Squeeze`／`Transpose` と
-/// 同じディスパッチ方針。`compute_reshape` 参照）。
+/// `Flatten(input, axis=1)`（`ops::flatten` の結線）。入力はちょうど 1 個。`axis` は ONNX 仕様の
+/// 既定値 `1` へ fallback する（`attr_i64_typed` が省略を透過的に扱う）。`F32`／`I64`／`Bool`／
+/// `F16` いずれの dtype にも対応する（`ops::flatten` が `T: Element` でジェネリック化済み。
+/// `Reshape`／`Squeeze`／`Transpose` と同じディスパッチ方針。`compute_reshape` 参照）。
 fn compute_flatten(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Value, InterpError> {
     if node.input.len() != 1 {
         return Err(InterpError::InputArityMismatch {
@@ -1538,7 +1410,7 @@ fn compute_flatten(env: &HashMap<String, Value>, node: &NodeProto) -> Result<Val
 
 /// `node.output` が単一出力であることを検査し、その名前を返す（本モジュールが実装する
 /// 全オペは単一出力。`LayerNormalization` の任意出力 `Mean`／`InvStdDev` 宣言もここで
-/// 一律拒否する。実装計画 5.3 節・#274 実装計画スコープ外節）。
+/// 一律拒否する）。
 fn require_single_output(node: &NodeProto) -> Result<&str, InterpError> {
     if node.output.len() != 1 {
         return Err(InterpError::OutputArityMismatch {
@@ -1550,10 +1422,9 @@ fn require_single_output(node: &NodeProto) -> Result<&str, InterpError> {
     Ok(node.output[0].as_str())
 }
 
-/// `run_with_ops_report` が返す、ノードごとの実行経路の可観測点
-/// （イシュー #2077）。テスト・診断専用の内部クレート限定型であり facade
-/// へは公開しない（`docs/onnx-gpu-execution-decision.md` §3.1 「dispatcher
-/// の配置」承認事項 2 参照）。
+/// `run_with_ops_report` が返す、ノードごとの実行経路の可観測点。
+/// テスト・診断専用の内部クレート限定型であり facade へは公開しない
+/// （`docs/onnx-gpu-execution-decision.md` §3.1「dispatcher の配置」承認事項 2 参照）。
 #[derive(Debug, Clone, Default)]
 pub struct DispatchReport {
     /// device（`BackendOps`）実行に到達したノード名。
@@ -1570,9 +1441,8 @@ pub struct DispatchReport {
 /// `Some` の場合のみノードごとの実行経路を記録する（`run`／`run_with_ops`
 /// は記録コストを払わない）。
 ///
-/// `dev_ops` が `None` の場合、各 `compute_*` は device 分岐へ一切入らず
-/// 既存コードをそのまま実行するため、本関数の出力は `dev_ops` 追加前の
-/// `run` と bit 完全に不変である（イシュー #2077 実装計画 §3.6 契約 (a)）。
+/// `dev_ops` が `None` の場合、各 `compute_*` は device 分岐へ一切入らず既存コードを
+/// そのまま実行するため、本関数の出力は device 非対応時の `run` と bit 完全に不変である。
 fn run_impl(
     graph: &Graph,
     feeds: HashMap<String, Value>,
@@ -1607,16 +1477,10 @@ fn run_impl(
     }
 
     for node in &graph.nodes {
-        // `used_device` は各 `compute_*` が実際に device 経路（`interp_
-        // device::device_*` が `Ok(Some(_))` を返した場合）を採用したかを
-        // 正確に表す（device 結線対象外の op は常に `false` で揃える。
-        // 推測・近似ではなく `compute_*` の戻り値そのものから得る）。
-        // `Conv`（イシュー #2076）・`BatchNormalization`／
-        // `GlobalAveragePool`／`Flatten`（イシュー #2200）・`MaxPool`／
-        // `AveragePool`（イシュー #2199）は device 実行の対象外
-        // （#2077／#2222 の結線範囲は `interp_device` モジュール冒頭
-        // コメント参照）のため常にホスト実装（`ops::*`）で実行し
-        // `false` を報告する。
+        // `used_device` は各 `compute_*` が実際に device 経路（`interp_device::device_*` が
+        // `Ok(Some(_))` を返した場合）を採用したかを、戻り値そのものから正確に表す。device
+        // 結線対象外の op（`Conv`・`BatchNormalization`／`GlobalAveragePool`／`Flatten`・
+        // `MaxPool`／`AveragePool`）は常にホスト実装（`ops::*`）で実行し `false` を報告する。
         let (out_value, used_device) = match node.op_type.as_str() {
             "Gemm" => compute_gemm(&env, node, dev_ops)?,
             "Relu" => compute_relu(&env, node, dev_ops)?,
@@ -1646,10 +1510,8 @@ fn run_impl(
             "BatchNormalization" => (compute_batch_normalization(&env, node)?, false),
             "GlobalAveragePool" => (compute_global_average_pool(&env, node)?, false),
             "Flatten" => (compute_flatten(&env, node)?, false),
-            // イシュー #2186: 常にホスト実行（`interp_ext` 冒頭コメント
-            // 参照。`Tape::new_with_ops` が要求する所有 `BackendOps` を
-            // 借用 `Option<&dyn BackendOps>` から構築できないため device
-            // 経路には接続しない）。
+            // 常にホスト実行（`interp_ext` 冒頭コメント参照。`Tape::new_with_ops` が要求する
+            // 所有 `BackendOps` を借用から構築できないため device 経路には接続しない）。
             "Clip" => (interp_ext::compute_clip(&env, node)?, false),
             "Tanh" => (interp_ext::compute_tanh(&env, node)?, false),
             "Gelu" => (interp_ext::compute_gelu(&env, node)?, false),
@@ -1706,20 +1568,14 @@ pub fn run(
     run_impl(graph, feeds, None, None)
 }
 
-/// [`run`] と同じグラフ実行だが、`ops`（CPU／CUDA／Metal いずれの
-/// `BackendOps` 実装でもよい）経由の device 実行を試みる（イシュー
-/// #2077。`fandhe_ai::set_cuda_onnx_gpu_execution_enabled` 等の facade
-/// opt-in から到達する）。
+/// [`run`] と同じグラフ実行だが、`ops`（CPU／CUDA／Metal いずれの `BackendOps` でもよい）
+/// 経由の device 実行を試みる（facade の opt-in `set_cuda_onnx_gpu_execution_enabled` 等から到達）。
 ///
-/// 対象 op（`interp_device` モジュール冒頭コメント参照）の f32 経路のみ
-/// device を試み、`BackendError::Unsupported`／`ShapeMismatch` はホスト
-/// 実装（`ops::*`）へフォールバックする。それ以外のバックエンドエラーは
-/// [`InterpError::Backend`] として伝播する（黙示フォールバックしない。
-/// OWASP A08）。非 f32 経路・形状操作系（`Shape`／`Gather`／`Unsqueeze`／
-/// `Concat`／`Slice`／`Cast`／`Reshape`／`Squeeze`／`Transpose`／
-/// `Constant`）・`Mod`／`Erf`・`Conv`（イシュー #2076）・
-/// `BatchNormalization`／`GlobalAveragePool`／`Flatten`（イシュー #2200）
-/// は常にホスト実行のまま（`run` と同一実装）。
+/// 対象 op（`interp_device` モジュール冒頭コメント参照）の f32 経路のみ device を試み、
+/// `BackendError::Unsupported`／`ShapeMismatch` はホスト実装（`ops::*`）へフォールバックする。
+/// それ以外のバックエンドエラーは [`InterpError::Backend`] として伝播する（黙示フォールバック
+/// しない。OWASP A08）。非 f32 経路・形状操作系・`Mod`／`Erf`・`Conv` 系は常にホスト実行
+/// （`run` と同一実装）。
 pub fn run_with_ops(
     graph: &Graph,
     feeds: HashMap<String, Value>,
@@ -1949,12 +1805,9 @@ mod tests {
 
     #[test]
     fn compute_gather_i64_accepts_consistent_indices_shape() {
-        // `Value::I64` 経路（`compute_gather` → `ops::gather`）が idx_shape と
-        // 実データ長が一致する妥当な入力で正常に動作することを固定化する
-        // （イシュー #274 で `Value::I64` が `Tensor<i64>` 化された後の回帰）。
-        // 長さ不一致（`OpError::LengthMismatch`）を実際に拒否する検査自体は
-        // `crates/onnx-interop/src/ops/gather.rs` 側のテストが担う（PR #298・
-        // Cursor Bugbot 指摘の回帰ガードはそちらに現存する）。
+        // `Value::I64` 経路（`compute_gather` → `ops::gather`）が idx_shape と実データ長が
+        // 一致する妥当な入力で正常に動作することを固定化する。長さ不一致
+        // （`OpError::LengthMismatch`）の拒否は `ops/gather.rs` 側のテストが担う。
         let n = node("Gather", vec!["data", "idx"], vec!["y"]);
         let g = empty_graph(vec![n], vec!["data", "idx"], vec!["y"]);
         let mut feeds = StdHashMap::new();
@@ -2026,9 +1879,8 @@ mod tests {
 
     #[test]
     fn run_gather_multidim_i64_shape_no_longer_restricted() {
-        // 旧実装は i64 直接経路を 1 次元のみに制限していた（`I64ShapeUnsupported`）。
-        // イシュー #274 で `Tensor<i64>` 化した `ops::gather` ジェネリック実装に
-        // 委譲するようになったため、多次元 i64 data でも成功することを固定化する。
+        // `Tensor<i64>` 化した `ops::gather` ジェネリック実装に委譲するため、多次元 i64 data でも
+        // 成功することを固定化する（`I64ShapeUnsupported` の 1 次元制限は無い）。
         let n = node("Gather", vec!["data", "idx"], vec!["y"]);
         let g = empty_graph(vec![n], vec!["data", "idx"], vec!["y"]);
         let mut feeds = StdHashMap::new();
@@ -2074,11 +1926,9 @@ mod tests {
         }
     }
 
-    // ---- i64 版算術オペの結線（イシュー #87 残作業。transformer.onnx の
-    // head_dim 算出〈Shape -> Gather -> Div〉が要求する `i64` 同士の Add/Mul/Div/Mod。
-    // `ops::arith` 側の数値仕様の単体テストは `ops::arith::tests` を参照し、ここでは
-    // `run` 経由のディスパッチ（`compute_add`/`compute_mul`/`compute_div`/
-    // `compute_mod` の (Value, Value) 分岐）のみを確認する）----
+    // ---- i64 版算術オペの結線（transformer.onnx の head_dim 算出〈Shape -> Gather -> Div〉が
+    // 要求する `i64` 同士の Add/Mul/Div/Mod）。数値仕様の単体テストは `ops::arith::tests`、
+    // ここでは `run` 経由のディスパッチ（`compute_*` の (Value, Value) 分岐）のみを確認する ----
 
     #[test]
     fn run_end_to_end_add_i64() {
@@ -2123,7 +1973,7 @@ mod tests {
     #[test]
     fn run_end_to_end_div_i64() {
         // transformer.onnx の `/layers.0/self_attn/Div`（Gather 由来の head_dim を
-        // 定数で割る整数除算経路）と同型の再現ケース（イシュー #87 実測確認済み）。
+        // 定数で割る整数除算経路）と同型の再現ケース。
         let n = node("Div", vec!["a", "b"], vec!["y"]);
         let g = empty_graph(vec![n], vec!["a", "b"], vec!["y"]);
         let mut feeds = StdHashMap::new();
@@ -2383,8 +2233,7 @@ mod tests {
     #[test]
     fn run_layer_normalization_multi_output_rejected() {
         // `LayerNormalization` の任意出力 `Mean`／`InvStdDev` 宣言は
-        // `require_single_output` により一律 fail-closed で拒否する（#274 実装計画
-        // スコープ外節）。
+        // `require_single_output` により一律 fail-closed で拒否する。
         let attrs = vec![build_attr_i64("axis", -1)];
         let n = node_with_attrs(
             "LayerNormalization",
@@ -2444,7 +2293,7 @@ mod tests {
 
     #[test]
     fn compute_conv_rejects_kernel_shape_with_mismatched_attribute_type() {
-        // P0（イシュー #2076 codex-review 指摘）: `kernel_shape` を INTS では
+        // `kernel_shape` を INTS では
         // なく STRING 型として送る型偽装。`ints` は空のままだが、これを
         // 「省略された」場合と同一視して既定値へ fallback してはならない。
         let n = conv_node_with_attrs(vec![build_attr_string_typed("kernel_shape", "")]);
@@ -2500,7 +2349,7 @@ mod tests {
     fn compute_conv_rejects_auto_pad_with_mismatched_attribute_type() {
         // `auto_pad`（本来 STRING）を INT 型として送る型偽装。`s` は空の
         // ままだが、空文字列 `""` を UTF-8 として妥当に復号できてしまうため
-        // 型検証がなければ無言で通過してしまう（codex-review 指摘の core）。
+        // 型検証がなければ無言で通過してしまう。
         let n = conv_node_with_attrs(vec![build_attr_i64_typed("auto_pad", 0)]);
         let err = compute_conv(&conv_feeds(), &n).unwrap_err();
         assert!(matches!(
@@ -2525,11 +2374,9 @@ mod tests {
 
     #[test]
     fn compute_conv_rejects_present_but_empty_ints_attribute() {
-        // `r#type == INTS` を正しく宣言しつつ `ints` を空のまま残す型偽装。
-        // `check_attr_type` だけでは通過してしまい `.unwrap_or(&[])` 経由で
-        // 「省略された」場合と同じ既定値 fallback に合流するため、空リストは
-        // 型検証と別に明示的に拒否する（advisor 指摘。P0 の「期待フィールド
-        // が空」という不正表現に対応）。
+        // `r#type == INTS` を正しく宣言しつつ `ints` を空のまま残す型偽装。`check_attr_type` だけ
+        // では通過し、`.unwrap_or(&[])` 経由で「省略」時の既定値 fallback に合流するため、空リストは
+        // 型検証と別に明示的に拒否する。
         let n = conv_node_with_attrs(vec![build_attr_ints_typed("strides", vec![])]);
         let err = compute_conv(&conv_feeds(), &n).unwrap_err();
         assert!(matches!(
@@ -2540,10 +2387,8 @@ mod tests {
 
     #[test]
     fn compute_conv_rejects_present_but_empty_auto_pad() {
-        // P0 修正（codex-review 指摘。PR #2220）: `auto_pad` が STRING 型で
-        // 正しく宣言されつつ値が空バイト列という型偽装。空文字列は ONNX
-        // 仕様上有効な列挙値ではないため、属性が省略された場合の `NOTSET`
-        // fallback と無言で同一視してはならない。
+        // `auto_pad` が STRING 型で正しく宣言されつつ値が空バイト列という型偽装。空文字列は ONNX
+        // 仕様上有効な列挙値ではないため、省略時の `NOTSET` fallback と同一視してはならない。
         let n = conv_node_with_attrs(vec![build_attr_string_typed("auto_pad", "")]);
         let err = compute_conv(&conv_feeds(), &n).unwrap_err();
         assert!(matches!(
@@ -2554,8 +2399,7 @@ mod tests {
 
     #[test]
     fn compute_conv_accepts_auto_pad_omitted_as_notset() {
-        // 属性自体が存在しない場合（上記の「存在して空」とは異なる）は
-        // 従来どおり `NOTSET` へ fallback する。
+        // 属性自体が存在しない場合（上記の「存在して空」とは異なる）は `NOTSET` へ fallback する。
         let n = conv_node_with_attrs(vec![]);
         assert!(
             n.attribute
@@ -2580,8 +2424,7 @@ mod tests {
 
     #[test]
     fn compute_conv_rejects_four_inputs() {
-        // P0 修正（codex-review 指摘。PR #2220）: 4 個目以降の入力を無言で
-        // 無視せず fail-closed に拒否する。
+        // 4 個目以降の入力を無言で無視せず fail-closed に拒否する。
         let n = node_with_attrs(
             "Conv",
             vec!["x", "w", "b", "extra"],
@@ -2641,8 +2484,7 @@ mod tests {
 
     #[test]
     fn compute_conv_falls_back_to_defaults_when_attrs_omitted() {
-        // 属性が丸ごと省略されている場合（型検証の対象外）は従来どおり
-        // ONNX 仕様の既定値へ fallback する。
+        // 属性が丸ごと省略されている場合（型検証の対象外）は ONNX 仕様の既定値へ fallback する。
         let n = node("Conv", vec!["x", "w"], vec!["y"]);
         let result = compute_conv(&conv_feeds(), &n).unwrap();
         match result {
@@ -2651,7 +2493,7 @@ mod tests {
         }
     }
 
-    // --- MaxPool／AveragePool（イシュー #2199・親 #2185） ---
+    // --- MaxPool／AveragePool ---
 
     fn pool_feeds() -> StdHashMap<String, Value> {
         let mut feeds = StdHashMap::new();
@@ -2798,7 +2640,7 @@ mod tests {
     #[test]
     fn dispatch_max_pool_and_average_pool_via_run() {
         // dispatch 表（`run_impl`）から `MaxPool`／`AveragePool` へ到達
-        // できることを `run` 経由で確認する（イシュー #2199）。
+        // できることを `run` 経由で確認する。
         let max_node = max_pool_node_with_attrs(vec![]);
         let g = empty_graph(vec![max_node], vec!["x"], vec!["y"]);
         let result = run(&g, pool_feeds()).unwrap();
@@ -2821,10 +2663,10 @@ mod tests {
         }
     }
 
-    // ---- イシュー #2200: BatchNormalization／GlobalAveragePool／Flatten ----
+    // ---- BatchNormalization／GlobalAveragePool／Flatten ----
 
     /// `r#type` を明示的に `FLOAT` へ設定した属性を組み立てる
-    /// （`BatchNormalization` の `epsilon`／`momentum` 用。イシュー #2200）。
+    /// （`BatchNormalization` の `epsilon`／`momentum` 用）。
     fn build_attr_f32_typed(name: &str, f: f32) -> super::super::proto::AttributeProto {
         super::super::proto::AttributeProto {
             name: name.to_string(),
