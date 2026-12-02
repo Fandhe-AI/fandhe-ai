@@ -1,78 +1,20 @@
-//! デバイス常駐バッファとメモリ操作抽象（TASK-1.9b・#45）。
+//! デバイス常駐バッファとメモリ操作抽象。
 //!
-//! TASK-1.9a（#44）で `device::DeviceProvider`（デバイス列挙・選択）を
-//! 追加したのに続き、本モジュールは「確保・アップロード・ダウンロード・
-//! 解放」の共通抽象を提供する。`docs/public-api-design.md` §4.2 が指摘する
-//! 課題（各バックエンドの GEMM 実装内部（`backend-cuda/src/gemm.rs` の
-//! `clone_htod`/`alloc_zeros`/`clone_dtoh`、`backend-metal/src/buffer.rs` の
-//! `MetalBuffer`）にホスト⇔デバイス転送が埋め込まれ、演算ごとにホスト
-//! 往復が発生する構造）を解消する土台として、`backend-cpu`/`backend-cuda`/
-//! `backend-metal` が共通実装する [`MemoryOps`] トレイトと、その戻り値
-//! である [`DeviceBuffer`] を定義する。カーネルディスパッチ本体
-//! （`BackendOps`。§4.2）は TASK-1.9c（#46）のスコープ。当初 `MemoryOps` は
-//! `BackendOps` の supertrait にする想定だったが、`BackendOps` は
-//! crates.io 公開済み trait（`fandhe-ai-tensor-core`）であり supertrait 化は
-//! 既存実装のコンパイルを壊す破壊的変更となるため不採用と確定した
-//! （イシュー #935・`docs/device-resident-update-design.md` §3.1）。代わりに
-//! `BackendOps::memory_ops(&self) -> Option<&dyn MemoryOps>`
-//! （デフォルト実装 `None`）という非破壊拡張（デフォルトメソッド追加）で
-//! 結線する（`backend_ops.rs` 参照）。
+//! 確保・アップロード・ダウンロードの共通トレイト [`MemoryOps`] と、その戻り値 [`DeviceBuffer`] を定義する
+//! （課題と設計は `docs/public-api-design.md` §4.2）。`BackendOps` の supertrait にはせず、
+//! `BackendOps::memory_ops(&self) -> Option<&dyn MemoryOps>`（既定 `None`）で結線する
+//! （公開済み trait への supertrait 追加は既存実装を壊すため。`docs/device-resident-update-design.md` §3.1）。
 //!
-//! # 依存逆転構成
-//!
-//! `device.rs`（#44）と同じ理由（`tensor-core` → `backend-*` の逆依存は
-//! 作れない）により、[`DeviceBuffer`] は実データ（CUDA デバイスポインタ・
-//! Metal `MTLBuffer` 等）への不透明ハンドルを `Box<dyn BufferHandle>` で
-//! 保持する。具体型は各バックエンドクレートが定義し、`downcast_handle`
-//! （`Any` ダウンキャスト）経由でのみ自分自身の具体型を取り出す。
-//!
-//! `BufferHandle: Debug + 'static`（`Any` を直接 supertrait にしない）
-//! とし、`as_any()` を明示メソッドとして要求する設計にしている理由:
-//! `&dyn BufferHandle` から `&dyn Any` への trait-upcasting coercion は
-//! 対応 Rust バージョンに依存する機能であり、ツールチェーンのバージョン
-//! ガンブルを避けるため（`Any` を supertrait にすると
-//! `downcast_ref::<H>()` を呼ぶ前に `&dyn BufferHandle` → `&dyn Any` の
-//! 暗黙変換が必要になり、これは 2024 年時点の安定 Rust では
-//! `#[feature(trait_upcasting)]` なしには保証されない）。`as_any()` を
-//! 経由すれば変換は各バックエンド実装が持つ具体型のメソッド呼び出しで
-//! 完結し、ツールチェーン非依存でダウンキャストできる。
-//!
-//! # 解放方針（RAII 一本化）
-//!
-//! 明示 `free()` API は設けない（二重解放・解放漏れの構造的排除）。
-//! 各バックエンドの具体ハンドル型が `Drop` で実データを解放する
-//! （CUDA: `CudaSlice<f32>` の `Drop` がストリーム上で解放、Metal:
-//! `Retained<MTLBuffer>` の `Drop`、CPU: `Vec<f32>` の `Drop`）。
-//! `DeviceBuffer` 自体は `Box<dyn BufferHandle>` を所有するのみで、
-//! `Drop` を独自実装しない（`Box` の既定 drop 実装が中身の `Drop` を
-//! 正しく呼ぶ）。
-//!
-//! # 空テンソル（numel == 0）の契約
-//!
-//! `numel() == 0` のバッファは FFI を呼ばず「空ハンドル」（デバイス確保
-//! なし）で表現する契約とする。Metal の `MetalBuffer` は zero-length
-//! 確保を `MetalError::ZeroLengthAllocation` として拒否し（`buffer.rs`
-//! 参照）、CUDA も 0 バイトの `cuMemAlloc` を一部環境の driver が拒否
-//! しうる（`backend-cuda/src/gemm.rs` の `k == 0` 早期 return コメント
-//! 参照）。この統一契約により、各バックエンドの `MemoryOps` 実装は
-//! `numel == 0` を確保・転送呼び出し前の早期 return として扱い、
-//! `download` は空 `Tensor` を返す（FFI 経路には一切触れない）。
-//!
-//! # download の同期契約
-//!
-//! `download` は復帰時点でホストデータが確定していることを全バックエンド
-//! 共通の契約とする。CUDA の `cuMemcpyDtoHAsync`（`clone_dtoh` が内部で
-//! 使う。`cudarc-0.19.8/src/driver/safe/core.rs` の `memcpy_dtoh` 実装
-//! 参照）は非同期であるため、`backend-cuda::CudaMemory::download` は
-//! `clone_dtoh` の直後に `stream.synchronize()` を挟む（既存
-//! `backend-cuda/src/gemm.rs` がカーネル起動後の readback で行っている
-//! 同期パターンと同じ手順を `download` にも適用する）。
-//!
-//! # Send/Sync 境界
-//!
-//! v1 では `DeviceBuffer`/`BufferHandle` に `Send`/`Sync` 境界を要求しない
-//! （Metal `Retained<MTLBuffer>` のスレッド安全性を過剰に約束しないため）。
-//! 必要になった時点（TASK-1.9c 以降）で再検討する。
+//! - 依存逆転: `tensor-core` から `backend-*` へ依存できないため、実データは不透明な
+//!   `Box<dyn BufferHandle>` で保持し、具体型は各バックエンドが `downcast_handle` 経由でのみ取り出す。
+//!   `BufferHandle` は `Any` を supertrait にせず `as_any()` を要求する（trait-upcasting に依存しないため）。
+//! - 解放: 明示 `free()` は設けず、各ハンドル型の `Drop` で解放する（二重解放・解放漏れの排除）。
+//!   `DeviceBuffer` 自体は `Drop` を実装しない。
+//! - 空テンソル（`numel == 0`）: FFI を呼ばず空ハンドル（確保なし）で表し、`download` は空 `Tensor` を返す。
+//!   Metal は zero-length 確保を拒否し、CUDA も一部 driver が 0 バイト確保を拒否しうるため。
+//! - `download` は復帰時点でホストデータが確定している。CUDA は非同期の `cuMemcpyDtoHAsync` の直後に
+//!   `stream.synchronize()` を挟む。
+//! - Send/Sync: `DeviceBuffer`/`BufferHandle` には要求しない（Metal `Retained<MTLBuffer>` の安全性を約束しないため）。
 
 use std::any::Any;
 use std::fmt;
@@ -92,28 +34,13 @@ pub trait BufferHandle: fmt::Debug + 'static {
     /// `downcast_handle` から呼ばれる。実装は常に `self` を返すだけでよい。
     fn as_any(&self) -> &dyn Any;
 
-    /// `as_any` の可変版。`pool::PoolZeroFill::zero_fill`（TASK-#201）が
-    /// プールから再利用した直後（まだ他に共有されていない排他所有の
-    /// 段階）のバッファへ書き込むために使う。実装は `as_any` と同じく
-    /// 常に `self` を返すだけでよい（この可変アクセス経路のみで
-    /// ゼロ初期化を行い、FFI 境界以外での新規 `unsafe` 追加を避ける。
-    /// `.claude/rules/coding-rust.md`「`unsafe` は FFI 境界等の必要
-    /// 最小限に留める」方針）。
+    /// `as_any` の可変版。`pool::PoolZeroFill::zero_fill` が、プールから再利用した直後（排他所有）の
+    /// バッファへ書き込むために使う。実装は `self` を返す 1 行でよい。
+    /// ゼロ初期化をこの可変経路だけで行い、FFI 境界以外に新規 `unsafe` を増やさない。
     ///
-    /// # 破壊的変更（TASK-#201・workspace 0.2.0 → 0.3.0）
-    ///
-    /// 本メソッドは workspace 内 3 バックエンド（`backend-cpu`／
-    /// `backend-cuda`／`backend-metal`）向けに追加した必須メソッドだが、
-    /// `BufferHandle` はワークスペース外の実装者にも公開されている
-    /// trait であるため、追加自体は SemVer 上の破壊的変更
-    /// （既存の `as_any` のみの実装はこのままではコンパイル不能になる）。
-    /// 移行を強制せず既存実装のビルドを継続させるため、下記の既定実装
-    /// （`unimplemented!` で panic）を用意した。既定実装のままだと
-    /// プールのゼロ初期化経路（`pool::PoolZeroFill::zero_fill` 経由の
-    /// `PooledMemory`）を通した瞬間に panic するため、プール機構を
-    /// 使うバックエンド実装者は必ず `self` を返す 1 行実装で上書きする
-    /// こと（`crates/backend-cpu/src/memory.rs`／`backend-cuda/src/memory.rs`／
-    /// `backend-metal/src/memory.rs` の実装を参照）。
+    /// 既定実装は `unimplemented!`（panic）。公開 trait への必須メソッド追加で外部実装のビルドが
+    /// 壊れるのを避けるための非破壊拡張で、プール経由（`pool::PooledMemory`）で使うバックエンドは必ず上書きする
+    /// （`crates/backend-cpu/src/memory.rs` 参照）。
     fn as_any_mut(&mut self) -> &mut dyn Any {
         unimplemented!(
             "BufferHandle::as_any_mut に既定実装（panic）以外の実装がありません。\
@@ -123,11 +50,10 @@ pub trait BufferHandle: fmt::Debug + 'static {
         )
     }
 
-    /// プール（`pool::PooledMemory`）が drop 時に内部ハンドルを回収するハンドルなら `true`
-    /// （イシュー #3672・codex P1）。`PooledBufferHandle` は `as_any_mut` を内部ハンドルへ
-    /// 転送するため、`download_owned` が Vec を移すと抜け殻がプールへ戻り、次の同サイズ
-    /// `alloc_zeroed` が空の実体を返してしまう。所有権を奪う最適化はこれが `false` の
-    /// ハンドルに限る。既定は `false`（既存実装への非破壊拡張）。
+    /// プール（`pool::PooledMemory`）が drop 時に内部ハンドルを回収するハンドルなら `true`。
+    /// `PooledBufferHandle` は `as_any_mut` を内部ハンドルへ転送するため、`download_owned` が Vec を移すと
+    /// 抜け殻がプールへ戻り、次の `alloc_zeroed` が空の実体を返す。所有権を奪う最適化は `false` のハンドルに限る。
+    /// 既定は `false`。
     fn is_pool_owned(&self) -> bool {
         false
     }
@@ -147,7 +73,7 @@ pub struct DeviceBuffer<T: Element> {
     shape: Vec<usize>,
     handle: Box<dyn BufferHandle>,
     /// このバッファを確保した時点の、対象デバイス（`device`）の世代
-    /// （イシュー #1013・`docs/backend-cuda-async-execution-design.md`
+    /// （`docs/backend-cuda-async-execution-design.md`
     /// §9 item 7）。CUDA の `context_cache` が ordinal ごとに管理する
     /// 世代カウンタと突き合わせ、`invalidate`（poison からの復旧）で
     /// 再生成された後の新世代に対して旧世代のバッファが誤って使われる
@@ -179,7 +105,7 @@ impl<T: Element> DeviceBuffer<T> {
         }
     }
 
-    /// `generation` を明示指定して構築する（イシュー #1013）。
+    /// `generation` を明示指定して構築する。
     ///
     /// CUDA の `CudaMemory::upload_inner`／`alloc_zeroed_inner` が、構築
     /// 時点の `context_cache::current_generation(ordinal)` を刻印するために
@@ -221,7 +147,7 @@ impl<T: Element> DeviceBuffer<T> {
         self.shape.iter().product()
     }
 
-    /// 要素数を変えずに shape のメタデータだけを付け替える（イシュー #4491）。
+    /// 要素数を変えずに shape のメタデータだけを付け替える。
     ///
     /// 常駐学習チェーン（`autodiff::optim::device_store::train_chain`）が、系列入力 `[B, L, d]` を
     /// 行空間 `[B*L, d]` へ平坦化して通す際、shape 完全一致を要求する部品（MSE の `pred`／`target`）へ
@@ -268,8 +194,7 @@ impl<T: Element> DeviceBuffer<T> {
         self.handle.as_any().downcast_ref::<H>()
     }
 
-    /// `downcast_handle` の可変版（イシュー #935・
-    /// `docs/device-resident-update-design.md` §3.1）。
+    /// `downcast_handle` の可変版（`docs/device-resident-update-design.md` §3.1）。
     ///
     /// `BackendOps::sgd_step_device`（`backend_ops.rs`）の 3 バックエンド
     /// 実装が、呼び出し元から渡された `&mut DeviceBuffer<f32>`（param・
@@ -290,7 +215,7 @@ impl<T: Element> DeviceBuffer<T> {
 
     /// 内部ハンドルの所有権を取り出す（`downcast_handle` は参照しか返さない）。
     ///
-    /// `pool`（TASK-#201）が確保直後の `DeviceBuffer` を `PooledBufferHandle`
+    /// `pool` が確保直後の `DeviceBuffer` を `PooledBufferHandle`
     /// で包み直す（返却時にプールへ戻せるようにする）ために所有権移転が
     /// 必要であり、そのための唯一の入口として `pub(crate)` 限定で追加する。
     /// `tensor-core` の外からハンドルの所有権を直接奪える一般公開 API には
@@ -303,31 +228,21 @@ impl<T: Element> DeviceBuffer<T> {
     }
 }
 
-/// 連結（フラット）デバイスバッファ内の 1 パラメータ分を指す、コピー
-/// なしの軽量ビュー（イシュー #1022／#1023「R3: 要素オフセット付き
-/// 常駐ビュー」設計。`docs/device-resident-update-design.md` 追補
-/// 参照。candle の `Storage` + `Layout`（offset 保持）と同じ発想）。
+/// 連結デバイスバッファ内の 1 パラメータ分を指す、コピーなしの軽量ビュー
+/// （`docs/device-resident-update-design.md` 追補参照）。
 ///
-/// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore` は全
-/// パラメータを 1 本の連結 `DeviceBuffer<f32>`（イシュー #1023）として
-/// 常駐させる。`BackendOps::gemm_resident_rhs`／`gemm_resident_lhs`
-/// （常駐 weight／bias を forward/backward の VJP へ渡す）はパラメータ
-/// 単位の shape を必要とするため、連結バッファのどの要素範囲が
-/// 当該パラメータかを表す本ビュー型を介して受け渡す。実データは一切
-/// コピーしない（`buffer` への参照のみを保持する）。
+/// `DeviceParamStore` は全パラメータを 1 本の連結 `DeviceBuffer<f32>` に常駐させる。
+/// `BackendOps::gemm_resident_rhs`／`gemm_resident_lhs` はパラメータ単位の shape を要するため、
+/// どの要素範囲が当該パラメータかを本ビューで渡す。実データはコピーしない。
 ///
-/// `offset`／`shape` は要素単位（バイト単位ではない）。バイト単位への
-/// 変換はバックエンド実装側の責務（例: Metal の `setBuffer:offset:` は
-/// バイトオフセットを要求するため `offset * size_of::<f32>()` へ変換
-/// する。`backend-metal::ops` 参照）。
+/// `offset`／`shape` は要素単位。バイト単位への変換はバックエンド側の責務
+/// （Metal の `setBuffer:offset:` は `offset * size_of::<f32>()` を要求する）。
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceBufferView<'a> {
     buffer: &'a DeviceBuffer<f32>,
     offset: usize,
     shape: &'a [usize],
-    /// 構築時に `checked_mul` で検証済みの `shape` の積。`numel()` はこれを
-    /// 返し、未検査の積を再計算しない（release ビルドでの折り返しによる
-    /// 境界検査迂回の再発防止。PR #1059 codex-review P0）。
+    /// 構築時に `checked_mul` で検証済みの `shape` の積。`numel()` はこれを返し、未検査の積を再計算しない。
     numel: usize,
 }
 
@@ -342,10 +257,8 @@ impl<'a> DeviceBufferView<'a> {
         offset: usize,
         shape: &'a [usize],
     ) -> Result<Self, BackendError> {
-        // shape の積は `checked_mul` で求める。未検査の `product()` は release
-        // ビルドで折り返し、巨大な論理 shape と小さな実バッファのビューが
-        // 境界検査を通過してしまう（REQ-8 手動境界チェックの欠落。
-        // PR #1059 codex-review P0）。
+        // shape の積は `checked_mul` で求める。未検査の `product()` は release で折り返し、
+        // 巨大な論理 shape のビューが境界検査を通過してしまう。
         let numel = shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -403,17 +316,16 @@ impl<'a> DeviceBufferView<'a> {
 
 /// 各バックエンド（CPU/CUDA/Metal）が実装するメモリ操作の共通入口
 /// （`docs/public-api-design.md` §4.2 の `upload`/`download` を土台に、
-/// `alloc_zeroed` を追加した v1・f32 固定版）。
+/// `alloc_zeroed` を足した f32 固定版）。
 ///
 /// object-safe に設計している（`device::DeviceProvider` と同じく `&dyn
-/// MemoryOps` として扱える）。TASK-1.9c（#46）の `BackendOps` はこれを
+/// MemoryOps` として扱える）。`BackendOps` はこれを
 /// supertrait として拡張し、カーネルディスパッチ（`gemm`/`add`/... ）を
 /// 追加する想定。
 ///
 /// f32 固定である理由: `docs/public-api-design.md` §4.2「`BackendOps` が
 /// f32 専用である理由」と同じ（PoC-v2-5 実測 API が f32 のみ）。GPU 推論
-/// で使う `half::f16` 経路の入口設計は TASK-1.9 実装時の決定事項として
-/// 未決（§6-8）であり、本イシューのスコープ外として記録する
+/// で使う `half::f16` 経路の入口設計は未決（§6-8）であり、スコープ外として記録する
 /// （`.claude/rules/out-of-scope-tracking.md`）。
 pub trait MemoryOps {
     /// `shape` 分のゼロ初期化されたデバイスバッファを確保する。
@@ -441,7 +353,7 @@ pub trait MemoryOps {
     fn download(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError>;
 
     /// 複数の `buffers` を、**可能なら 1 回の同期**でまとめてホストへダウンロードする
-    /// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
+    /// （決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
     /// ホスト待ち ≤ 1」。`fit_on` の終了時にパラメータと Adam の `m`・`v` を取り出すために使う）。
     ///
     /// 戻り値は `buffers` と同じ順序・同じ個数で、各要素は [`Self::download`] と同じ内容。
@@ -459,50 +371,32 @@ pub trait MemoryOps {
         buffers.iter().map(|b| self.download(b)).collect()
     }
 
-    /// `buffer` を所有権ごと受け取ってホストへダウンロードする（イシュー #3672）。
+    /// `buffer` を所有権ごと受け取ってホストへダウンロードする。
     ///
     /// 呼び出し元が以後バッファを使わないとき、コピーを省けるバックエンド（CPU は
     /// ホストの `Vec` をそのまま `Tensor` へ移せる）が上書きする入口。同期契約は
     /// [`Self::download`] と同じで、復帰時点でホストデータが確定している。
-    /// 呼び出し元は autodiff の `matmul_resident`（#3646 §9.7 で `download` の
-    /// コピーが N=4096 の reuse 逆転の主因と帰属。所有者判断は §9.5）。
+    /// 呼び出し元は autodiff の `matmul_resident`（`download` のコピーが reuse 逆転の主因だったため）。
     ///
     /// # デフォルト実装
     ///
     /// `self.download(&buffer)` へ委譲し、その後 `buffer` を drop する。
-    /// 「download → バッファの drop」という従来の順序と同じため、CUDA・Metal 等の
+    /// 「download → バッファの drop」という順序のため、CUDA・Metal 等の
     /// 挙動は変わらない（`upload_into`・`with_host_view` と同じ既定実装つきの
     /// 非破壊拡張。object-safe）。
     fn download_owned(&self, buffer: DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
         self.download(&buffer)
     }
 
-    /// ホスト常駐の `tensor` を、既存の `dst`（呼び出し元が既に確保済みの
-    /// デバイスバッファ）の `dst_offset` 要素目から H2D 転送する（イシュー
-    /// #1212・`docs/device-resident-update-design.md` 追補）。
+    /// ホスト常駐の `tensor` を、確保済みの `dst` の `dst_offset` 要素目から H2D 転送する
+    /// （`docs/device-resident-update-design.md` 追補）。
     ///
-    /// [`Self::upload`] が毎回新規 `DeviceBuffer` を確保するのに対し、
-    /// 本メソッドは `fandhe_ai_autodiff::optim::device_store::
-    /// DeviceParamStore` が保持する grad staging バッファ（全パラメータ
-    /// 連結。イシュー #1023）へ、host 常駐の 1 パラメータぶんの勾配だけを
-    /// 直接書き込むために使う（bias 等、デバイス側で直接計算できない
-    /// 勾配の分だけ upload すればよく、`step()` が全パラメータぶんを
-    /// 都度 1 個の巨大バッファへ再確保・再 upload する必要がなくなる）。
+    /// [`Self::upload`] と違い新規確保しない。連結済みの grad staging バッファへ 1 パラメータ分だけ書き込む用途。
     ///
-    /// 非 contiguous な `tensor` は [`Self::upload`] と同じく内部で
-    /// `tensor.contiguous()` してから転送する。`dst_offset + tensor.numel()`
-    /// は `dst.numel()` 以内であることを検査し（`checked_add` による
-    /// オーバーフロー検査を含む）、範囲外は [`BackendError::InvalidArgument`]
-    /// （REQ-8「カーネル側の手動境界チェックを省略しない」・OWASP A03。
-    /// `dst.device()` が `self` のデバイスと一致しない場合は
-    /// [`BackendError::DeviceMismatch`]）。
-    ///
-    /// # デフォルト実装
-    ///
-    /// 非破壊拡張（`BackendOps::gemm_fp32_strict_into` と同じパターン）。
-    /// 既定は [`BackendError::Unsupported`] を返す fail-safe とし、呼び
-    /// 出し元は `Unsupported` のときのみ既存の `upload`（新規確保）＋
-    /// 個別カーネル起動の経路へフォールバックする。
+    /// - 前提: 非 contiguous な `tensor` は内部で `contiguous()` してから転送する。
+    /// - エラー: `dst_offset + tensor.numel()` が `dst.numel()` を超える（`checked_add` 含む）と
+    ///   [`BackendError::InvalidArgument`]、`dst.device()` が `self` と異なると [`BackendError::DeviceMismatch`]。
+    /// - 既定実装: [`BackendError::Unsupported`] を返す。呼び出し元はこのとき `upload`（新規確保）経路へフォールバックする。
     fn upload_into(
         &self,
         _tensor: &Tensor<f32>,
@@ -517,46 +411,15 @@ pub trait MemoryOps {
     }
 
     /// `buffer` の内容をホスト可視の `&[f32]` として `f` に借用させる
-    /// （イシュー #1335・`docs/public-api-design.md` §4.2）。
+    /// （`docs/public-api-design.md` §4.2）。
     ///
-    /// `Var::host_view`／`Tensor::host_slice`（`autodiff`／`facade`
-    /// レイヤーの borrowed view API。本メソッドは backend レイヤーの
-    /// 対応物）の内部実装で使う想定の非破壊拡張。**復帰時点でデバイス側
-    /// の書き込みが完了していることを全バックエンド共通の契約とする**
-    /// （[`Self::download`] の同期契約と同一。Metal 実装は
-    /// `synchronize()` 後に `contents()` を直接借用しコピーを介さない
-    /// ことで `download` 経由の既定実装よりホストコピーを 1 回省く。
-    /// CPU 実装は既存ホストバッファをそのまま借用する。CUDA は本
-    /// メソッドを上書きしない限り既定実装のまま——pinned host バッファ
-    /// 経由の借用化はイシュー #1336 のスコープ）。
-    ///
-    /// **呼び出し元契約（P0 是正・codex-review 指摘・イシュー #1335）**:
-    /// `f` は `buffer` への借用が生存する区間そのものであるため、`f`
-    /// の内部で同じ `buffer`（またはそのハンドルが指す同一デバイス
-    /// メモリ）へ書き込みを行う操作（GPU dispatch の再発行・`upload`
-    /// 等）を呼び出してはならない。呼ぶと実装（Metal は
-    /// `MetalBuffer::as_host_slice` の `unsafe fn` 契約、CPU は
-    /// `CpuBufferHandle::data` への同時書き込み）の前提が破れ、共有
-    /// 参照の不変条件違反（未定義動作）になりうる。
-    ///
-    /// # なぜクロージャ方式か（`R` を返さず `FnMut(&[f32])` を渡す形）
-    ///
-    /// 借用の寿命をクロージャ実行区間に閉じることで、CUDA pinned
-    /// キャッシュのように内部で `Mutex` 等のガードを取る実装が
-    /// 自己参照 guard 型を新設せずに済む（イシュー #1336 で解消予定の
-    /// 制約を先取りして本トレイトの形を決めている）。また、ジェネリック
-    /// 戻り値 `R` を持つメソッドは object-safe でなく
-    /// `BackendOps::memory_ops(&self) -> Option<&dyn MemoryOps>`
-    /// （モジュール冒頭コメント参照）が返す `&dyn MemoryOps` から呼び
-    /// 出せなくなるため、戻り値なし（結果はクロージャ側で外部変数へ
-    /// 書き出す形で捕捉する）にして object-safety を保つ。
-    ///
-    /// # デフォルト実装
-    ///
-    /// [`Self::download`] を経由するフェイルセーフ実装（`download` は
-    /// 常に contiguous な `Tensor` を返す契約のため `as_slice()` は
-    /// 必ず `Some` になるが、防御的に `unwrap_or(&[])` で空スライスへ
-    /// フォールバックする）。
+    /// - 同期: 復帰時点でデバイス側の書き込みが完了している（[`Self::download`] と同じ契約）。
+    ///   Metal は `synchronize()` 後に `contents()` を直接借用し、CPU は既存ホストバッファを借用する。
+    /// - 呼び出し元契約: `f` は借用の生存区間そのもの。`f` の内部で同じ `buffer` へ書き込む操作
+    ///   （GPU dispatch の再発行・`upload` 等）を呼ばない。呼ぶと共有参照の不変条件が破れ未定義動作になりうる。
+    /// - クロージャ方式: ジェネリック戻り値 `R` を持つメソッドは object-safe でなく
+    ///   `&dyn MemoryOps` から呼べないため、戻り値なしで結果は外部変数へ書き出す。
+    /// - 既定実装: [`Self::download`] 経由のフェイルセーフ（`as_slice()` が `None` なら空スライス）。
     fn with_host_view(
         &self,
         buffer: &DeviceBuffer<f32>,
@@ -674,9 +537,8 @@ mod tests {
 
     #[test]
     fn device_buffer_view_rejects_shape_numel_overflow() {
-        // shape の積が usize を超える場合、未検査の product() は release
-        // ビルドで折り返して境界検査を迂回しうる（PR #1059 codex-review P0）。
-        // checked_mul により InvalidArgument で拒否されることを確認する。
+        // shape の積が usize を超えても、checked_mul により InvalidArgument で拒否される
+        // （未検査の product() は release で折り返し、境界検査を迂回しうる）。
         let handle: Box<dyn BufferHandle> = Box::new(MockHandle {
             drop_count: Rc::new(Cell::new(0)),
             payload: vec![0.0; 4],
@@ -786,7 +648,7 @@ mod tests {
         assert_eq!(counter.get(), 50);
     }
 
-    /// `download_owned` の既定実装が `download` へ委譲し、その後バッファを drop する（#3672）。
+    /// `download_owned` の既定実装が `download` へ委譲し、その後バッファを drop する。
     #[test]
     fn download_owned_default_delegates_to_download_then_drops() {
         struct Mem {

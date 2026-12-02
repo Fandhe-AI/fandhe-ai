@@ -1,31 +1,19 @@
-//! dtype 変換基盤（f32 をハブとした相互変換。イシュー #1750・親 #1613）。
+//! dtype 変換基盤（f32 をハブとした相互変換）。
 //!
-//! `Var`（`autodiff`）は `Tensor<f32>` 専用であり、`Tensor<f64>`／`i32`／
-//! `i64`／`bool` は [`crate::Element`] として生成できるものの相互変換
-//! API が存在しなかった（`docs/compat-feature-gap.md` §2.12
-//! 「`.to(dtype)`: なし」）。本モジュールはこの欠落を埋める型基盤で、
-//! 8 方向（f32→{f64,i32,i64,bool}・{f64,i32,i64,bool}→f32）の cast を
+//! 8 方向（f32→{f64,i32,i64,bool}・{f64,i32,i64,bool}→f32）の cast を次の 3 つで提供する。
 //! (a) [`CastElement`]（sealed trait。要素単位の変換規則の単一情報源）、
-//! (b) [`CastOps`]（`BackendOps` の capability accessor 経由でのみ到達
-//! する dtype 別カーネル dispatch 面）、(c) ホスト参照実装（[`cast_from_f32`]／
-//! [`cast_to_f32`]）として提供する。
+//! (b) [`CastOps`]（`BackendOps` の capability accessor 経由でのみ到達する dtype 別カーネル dispatch 面）、
+//! (c) ホスト参照実装（[`cast_from_f32`]／[`cast_to_f32`]）。
 //!
-//! `backend-cpu` のカーネル実装は本モジュールのホスト参照実装へ委譲
-//! する（`crate::interpolate` と同じ「乖離を構造的に排除する単一情報源」
-//! の設計方針）。`autodiff::Var::cast`／`Tape::var_from`・facade 到達経路は
-//! 本イシューで実装済み（`crates/autodiff/src/var.rs`・`tape.rs`・
-//! `crates/facade/src/lib.rs`）。CUDA／Metal のカーネル実装は兄弟イシュー
-//! #1751 が引き継ぐ。詳細な契約表・設計判断の比較は
-//! `docs/tensor-core-cast-design.md` を参照。
+//! `backend-cpu` のカーネルは本モジュールのホスト参照実装へ委譲する（`crate::interpolate` と同じ
+//! 単一情報源の方針）。契約表・設計判断は `docs/tensor-core-cast-design.md` を参照。
 //!
 //! # 勾配契約（`autodiff` 側で強制。本クレートは非関知）
 //!
-//! 出力が f32 以外の cast は勾配を打ち切る（tape ノードを記録せず
-//! detached な `Tensor<T>` を返す。`Var::argmax`／`Var::unique` と
-//! 同型）。f32→f32（恒等）のみ勾配が伝播する。非 f32 → f32 は新しい
-//! 葉として登録され、変換元テンソルへ勾配は流れない。
+//! 出力が f32 以外の cast は勾配を打ち切る（tape ノードを記録せず detached な `Tensor<T>` を返す）。
+//! f32→f32（恒等）のみ勾配が伝播する。非 f32 → f32 は新しい葉として登録され、変換元へ勾配は流れない。
 //!
-//! # 数値契約（方向別。GPU 実装への注記は `docs/tensor-core-cast-design.md`）
+//! # 数値契約（方向別）
 //!
 //! | 方向 | 規則（Rust `as` 意味論） |
 //! |---|---|
@@ -36,10 +24,8 @@
 //! | f32→bool | `v != 0.0`（NaN→true・−0.0→false） |
 //! | bool→f32 | `true→1.0`・`false→0.0` |
 //!
-//! バックエンド間 parity: 算術を含まない変換のため bit 完全一致契約
-//! （NaN のみ payload がプラットフォーム依存のため「非 NaN は bit
-//! 一致・NaN はクラス一致」）。REQ-2 複合判定・tolerance／baseline は
-//! 不変。
+//! バックエンド間 parity: 算術を含まない変換のため bit 完全一致（NaN のみ payload が
+//! プラットフォーム依存のため、非 NaN は bit 一致・NaN はクラス一致）。
 
 use crate::Tensor;
 use crate::device::BackendError;
@@ -58,7 +44,7 @@ mod private {
     pub trait Sealed {}
 }
 
-/// cast 対象 dtype のタグ（イシュー #1750）。
+/// cast 対象 dtype のタグ。
 ///
 /// [`crate::element::ScalarDType`]（演算対象 dtype 専用・`TypedOps<T>`／
 /// GEMM 経路選択規則用）とは**別 enum**とする。`Scalar`（`ScalarDType`
@@ -85,7 +71,7 @@ pub enum CastDType {
     Bool,
 }
 
-/// cast 対象になりうる dtype の capability 境界（イシュー #1750）。
+/// cast 対象になりうる dtype の capability 境界。
 ///
 /// [`Element`] は unsealed であるため、後から cast 境界を非破壊追加
 /// できない（`Scalar` と同じ制約。`crate::element` モジュール doc
@@ -121,7 +107,7 @@ pub trait CastElement: Element + private::Sealed {
     ) -> Result<Tensor<f32>, BackendError>;
 }
 
-/// dtype 別 cast カーネルの capability 面（イシュー #1750）。
+/// dtype 別 cast カーネルの capability 面。
 ///
 /// [`crate::BackendOps::cast_ops`] 経由でのみ到達する（`TypedOps<T>`
 /// と同じ 2 段構成: `BackendOps` 自体のメソッド数を 1 だけ増やし、
@@ -329,31 +315,15 @@ impl CastElement for bool {
     }
 }
 
-/// [`Tensor<f32>`] → `Tensor<T>` のホスト参照実装（イシュー #1750）。
+/// [`Tensor<f32>`] → `Tensor<T>` のホスト参照実装。
 ///
-/// `backend-cpu::CastOps` 実装・`autodiff` のフォールバック経路が
-/// 共有する単一情報源（`crate::interpolate` と同じ設計方針。本モジュール
-/// doc 参照）。要素数積を `T` のバイトサイズで事前検査してから
-/// [`Tensor::host_slice`]（非 contiguous view も稠密化）で読み出し、
-/// 要素ごとに [`CastElement::from_f32`] を適用する。出力は常に
-/// contiguous（strides は引き継がない）。
+/// `backend-cpu::CastOps` 実装と `autodiff` のフォールバック経路が共有する単一情報源。
+/// 要素ごとに [`CastElement::from_f32`] を適用し、出力は常に contiguous（strides は引き継がない）。
 ///
-/// `T` が f32 より大きい型（`f64`／`i64`）の場合、入力 `x` 自体は
-/// 妥当な shape（f32 として構築済み）でも `T` へキャストした際の
-/// バイト量が `Vec` のアロケーション上限を超えうるため、`T` 基準で
-/// 改めて要素数積を検査する（`unique.rs` の transpose 済み view 対策
-/// と同種の防御。PR #1828 の教訓）。
-///
-/// これに加え、`x` が非 contiguous view（`broadcast_to` 等）の場合は
-/// [`Tensor::host_slice`] が内部で `contiguous()` を呼び、*宛先* `T`
-/// ではなく *元* dtype（`f32`）基準で `Vec::with_capacity(numel)` を
-/// 確保する（`contiguous()` 自体はバイトサイズ検査を行わない）。
-/// `T` が f32 より小さい型（`bool`）の場合、`T` 基準の検査だけでは
-/// この f32 側確保が `isize::MAX` バイトを超える shape を通して
-/// しまう（`Vec` の capacity overflow panic による DoS。本番経路
-/// panic 禁止規約 `.claude/rules/coding-rust.md` に反する）ため、
-/// f32（元 dtype）基準の検査も併せて行う（Cursor Bugbot 指摘・
-/// PR #1860 是正）。
+/// 要素数積を宛先 `T` 基準と元 dtype（f32）基準の両方で事前検査する。非 contiguous view
+/// （`broadcast_to` 等）では [`Tensor::host_slice`] が内部で `contiguous()` を呼び、宛先ではなく元 dtype 基準で
+/// `Vec::with_capacity(numel)` を確保する。片方だけの検査だと `isize::MAX` バイトを超える shape が通り、
+/// capacity overflow の panic（DoS）になる。
 pub fn cast_from_f32<T: CastElement>(x: &Tensor<f32>) -> Result<Tensor<T>, ShapeError> {
     checked_numel_for::<f32>(x.shape())?;
     checked_numel_for::<T>(x.shape())?;
@@ -362,22 +332,12 @@ pub fn cast_from_f32<T: CastElement>(x: &Tensor<f32>) -> Result<Tensor<T>, Shape
     Tensor::new(data, x.shape())
 }
 
-/// `Tensor<T>` → [`Tensor<f32>`] のホスト参照実装（[`cast_from_f32`]
-/// の逆方向。イシュー #1750）。
+/// `Tensor<T>` → [`Tensor<f32>`] のホスト参照実装（[`cast_from_f32`] の逆方向）。
 ///
-/// `T = bool` の場合も `Vec<bool>` → `Vec<f32>` へ通常の `Vec`
-/// アロケーションで変換するため、生バイトの transmute／再解釈は
-/// 行わない（Rust の `bool` 0／1 妥当性不変条件を破らない。
-/// `docs/tensor-core-cast-design.md` の GPU 実装注記〈`u8` 経由
-/// 実体化〉と対になる契約）。
-///
-/// [`cast_from_f32`] と対称に、`x` が非 contiguous view の場合は
-/// [`Tensor::host_slice`] が *元* dtype `T`（宛先の f32 ではない）
-/// 基準で `Vec::with_capacity(numel)` を確保する。`T` が f32 より
-/// 大きい型（`f64`／`i64`）の場合、f32 基準の検査だけではこの
-/// `T` 側確保が `isize::MAX` バイトを超える shape を通してしまう
-/// ため、`T`（元 dtype）基準の検査も併せて行う（Cursor Bugbot
-/// 指摘・PR #1860 是正）。
+/// `T = bool` も通常の `Vec` アロケーションで変換し、生バイトの transmute／再解釈はしない
+/// （`bool` の 0／1 妥当性不変条件を守る）。非 contiguous view では [`Tensor::host_slice`] が
+/// *元* dtype `T` 基準で確保するため、f32 基準に加え `T` 基準の要素数検査も行う
+/// （`T` が f32 より大きいと `isize::MAX` バイトを超えうる）。
 pub fn cast_to_f32<T: CastElement>(x: &Tensor<T>) -> Result<Tensor<f32>, ShapeError> {
     checked_numel_for::<T>(x.shape())?;
     checked_numel_for::<f32>(x.shape())?;
@@ -388,7 +348,7 @@ pub fn cast_to_f32<T: CastElement>(x: &Tensor<T>) -> Result<Tensor<f32>, ShapeEr
 
 impl Tensor<f32> {
     /// `self` を `Tensor<T>` へ変換する（[`cast_from_f32`] への薄い
-    /// 委譲。イシュー #1750）。
+    /// 委譲）。
     ///
     /// `T = f32` も許容するが、その場合は detached なコピーを返す
     /// だけであり（`autodiff::Var::cast::<f32>()` も同様に非微分・
@@ -402,7 +362,7 @@ impl Tensor<f32> {
 
 impl<T: CastElement> Tensor<T> {
     /// `self` を [`Tensor<f32>`] へ変換する（[`cast_to_f32`] への薄い
-    /// 委譲。イシュー #1750）。`T = f32` の場合は恒等コピー。
+    /// 委譲）。`T = f32` の場合は恒等コピー。
     pub fn to_f32(&self) -> Result<Tensor<f32>, ShapeError> {
         cast_to_f32(self)
     }
@@ -606,8 +566,7 @@ mod tests {
         );
     }
 
-    // --- 非 contiguous view の元 dtype 側バイトサイズ検査
-    // （Cursor Bugbot 指摘・PR #1860 是正の回帰確認） ---
+    // --- 非 contiguous view の元 dtype 側バイトサイズ検査 ---
 
     /// `cast_from_f32::<bool>` は宛先 `bool`（1 バイト）基準の検査だけ
     /// では見逃す、非 contiguous な元 `f32`（4 バイト）側の

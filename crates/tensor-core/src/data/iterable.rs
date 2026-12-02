@@ -1,39 +1,27 @@
-//! 長さ不定のストリームを供給する [`IterableDataset`] とそのバッチ化
-//! [`IterableDataLoader`]（PyTorch `torch.utils.data.IterableDataset` と
-//! `DataLoader(iterable_ds, batch_size=k, drop_last=d)` 相当。
-//! イシュー #2662・親 #2660）。
+//! 長さ不定のストリームを供給する [`IterableDataset`] とそのバッチ化 [`IterableDataLoader`]
+//! （PyTorch `torch.utils.data.IterableDataset` と `DataLoader(iterable_ds, batch_size=k, drop_last=d)` 相当）。
 //!
 //! # 位置づけ
 //!
-//! `data.rs` の子モジュールで、map-style の [`super::Dataset`]
-//! （`len()` と `batch(&[usize])`）では表現できない「添字アクセス不可・
-//! 長さ未知」の供給元向けの別系統の trait を足す。`BackendOps`／`Op`／
-//! `Var` を経由しないホスト側ユーティリティで、CUDA／Metal 専用カーネルと
-//! REQ-2 の parity は該当しない。呼び出し元は利用者コード。バッチ化は
-//! 既存の [`default_collate`]（[`StackSamples`] の `Tensor<T>` 実装が委譲）
-//! を再利用する。
-//!
-//! **facade 非公開**: 公開は承認待ち（#2677・公開は #2679）。既存の公開型・
-//! trait へメソッドも blanket impl も足していない。
+//! `data.rs` の子モジュールで、map-style の [`super::Dataset`]（`len()` と `batch(&[usize])`）では
+//! 表現できない「添字アクセス不可・長さ未知」の供給元向けの別系統の trait。`BackendOps`／`Op`／`Var` を
+//! 経由しないホスト側ユーティリティで、CUDA／Metal 専用カーネルと REQ-2 の parity は該当しない。
+//! バッチ化は既存の [`default_collate`]（[`StackSamples`] の `Tensor<T>` 実装が委譲）を再利用する。
+//! **facade 非公開**（既存の公開型・trait へメソッドも blanket impl も足していない）。
 //!
 //! # 契約
 //!
-//! - グローバル RNG を一切消費しない。シャッフル・`Sampler` との併用は
-//!   型の上で存在しない（PyTorch は実行時 `ValueError`）。
-//! - バッファは `batch_size` で事前確保しない（`batch_size` は利用者入力で
-//!   `usize::MAX` もありうるため。capacity overflow・過大確保を避ける）。
-//!   無限ストリームでも保持するのは高々 1 バッチ分である。ストリームが
-//!   停止しない場合の待ちは利用者側の責務。
-//! - ストリーム途中の `Err`・collate の失敗では、溜めていた部分バッチを
-//!   捨てて `Err` を 1 回だけ yield し、以降は `None`（fail-closed）。
+//! - グローバル RNG を消費しない。シャッフル・`Sampler` との併用は型の上で存在しない。
+//! - バッファは `batch_size` で事前確保しない（利用者入力で `usize::MAX` もありうるため。capacity overflow・
+//!   過大確保を避ける）。保持するのは高々 1 バッチ分で、ストリームが停止しない場合の待ちは利用者側の責務。
+//! - ストリーム途中の `Err`・collate の失敗では、溜めていた部分バッチを捨てて `Err` を 1 回だけ yield し、
+//!   以降は `None`（fail-closed）。
 //!
 //! # セキュリティ考慮（OWASP Top 10）
 //!
-//! - **A03／A04**: `batch_size == 0` は構築時に [`DataError::ZeroBatchSize`]。
-//!   積み上げ時の出力要素数は [`default_collate`] 内の `checked_numel_for`
-//!   で確保前に検査される。本番経路で `unwrap`／`expect`／panic を使わない。
-//! - **A08**: タプルサンプルは 1 サンプル内で特徴量とラベルが対になるため
-//!   成分間の順ずれが構造上起きない。
+//! - **A03／A04**: `batch_size == 0` は構築時に [`DataError::ZeroBatchSize`]。積み上げ時の出力要素数は
+//!   [`default_collate`] 内の `checked_numel_for` で確保前に検査される。本番経路で `unwrap`／`expect`／panic を使わない。
+//! - **A08**: タプルサンプルは特徴量とラベルが対になるため成分間の順ずれが構造上起きない。
 //!
 //! # 利用例
 //!

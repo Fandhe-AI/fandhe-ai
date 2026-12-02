@@ -1,25 +1,15 @@
-//! GEMM 経路選択（ディスパッチ規則）の抽象層実装（TASK-11.2b・#68）。
+//! GEMM 経路選択（ディスパッチ規則）の純関数実装。
 //!
-//! REQ-11 v2（`docs/spec/04-requirements.md`）は、CubeCL autotune 相当の
-//! 実行時ベンチマーク探索を廃し、**決定的な自作ディスパッチ規則**で
-//! 行列演算ユニット（NVIDIA Tensor Core／Apple `simdgroup_matrix`）経路の
-//! 選択を行う方針へ書き直し済みである。本モジュールはその規則の純関数
-//! 実装であり、設計は先行イシュー #67（TASK-11.2a）が整備した
-//! `docs/dispatch-rules-design.md`（決定表: 同文書 §5.3）を忠実に実装する。
+//! REQ-11 v2（`docs/spec/04-requirements.md`）に従い、実行時ベンチマーク探索ではなく**決定的な規則**で
+//! 行列演算ユニット（NVIDIA Tensor Core／Apple `simdgroup_matrix`）経路を選ぶ。設計と決定表は
+//! `docs/dispatch-rules-design.md` §5.3。
 //!
-//! [`select_gemm_kernel`] は **利用者向けの明示切替 API ではない**。
-//! REQ-11 受け入れ基準「行列演算ユニットの活用は、ライブラリの明示的な
-//! 設定項目として利用者に提供しないこと」を満たすため、本関数は
-//! `backend-cuda`／`backend-metal` の GEMM 自動経路入口（`gemm_auto.rs`・
-//! `MetalGemm::dispatch_backend_auto` 等）が**内部で**呼ぶ規則エンジンで
-//! あり、環境変数・feature flag・API 引数による上書き機構は設けない
-//! （`crates/backend-cpu/src/gemm_blis/microkernel.rs` の ISA dispatch
-//! 方針と同じ判断。外部入力が `unsafe` の駆動経路に影響しないため
-//! OWASP A03 の観点で安全側）。
+//! [`select_gemm_kernel`] は **利用者向けの明示切替 API ではない**（REQ-11 受け入れ基準）。
+//! `backend-cuda`／`backend-metal` の GEMM 自動経路入口が内部で呼ぶ規則エンジンであり、
+//! 環境変数・feature flag・API 引数による上書き機構は設けない（外部入力が `unsafe` の駆動経路に
+//! 影響しないため OWASP A03 の観点で安全側）。
 //!
-//! 副作用なし・決定的な純関数として実装するため、実機（CUDA ドライバ・
-//! Metal デバイス）なしで [`DeviceCaps`] を直接構築するだけでユニット
-//! テスト可能である（本モジュール末尾の `#[cfg(test)]` 参照）。
+//! 副作用なしのため、実機なしで [`DeviceCaps`] を直接構築してユニットテストできる。
 
 /// GEMM の入力・出力 dtype（`docs/dispatch-rules-design.md` §4「dtype
 /// ゲート」に対応）。
@@ -30,7 +20,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     /// 32bit 浮動小数点。CUDA では既定で Tiled 経路（TF32 既定採用は
-    /// #186 の実測・承認まで保留。§4 参照）。Metal では形状閾値付きで
+    /// 実測・承認まで保留。§4 参照）。Metal では形状閾値付きで
     /// `simdgroup_matrix` 経路の対象になる。
     F32,
     /// 16bit 浮動小数点（`half::f16`）。CUDA WMMA 経路の対象
@@ -83,10 +73,10 @@ pub enum KernelKind {
 ///
 /// v1 PoC-8（CubeCL autotune 前提）の参考値・一般的な NVIDIA アーキ
 /// テクチャ世代対応（WMMA は Volta＝cc 7.0 以降）による**暫定値**であり、
-/// 世代境界の実機再確認は #69（TASK-11.2c）が担当する
+/// 世代境界の実機再確認は別途行う
 /// （`docs/dispatch-rules-design.md` §2 表・確定度「暫定」欄）。
 /// 実測記録・根拠は `docs/perf/dispatch-boundary-measurement.md` 参照
-/// （#69 時点は cc 7.x 実機が存在せず世代境界自体の実測は据え置き。
+/// （cc 7.x 実機が無く世代境界自体の実測は据え置き。
 /// 同文書「採用閾値の根拠表」参照）。
 /// `backend-cuda::gemm_wmma::MIN_COMPUTE_CAPABILITY_MAJOR`（`= 7`）と
 /// 値を一致させる契約（本定数が正本。閾値定数は 1 箇所集約する設計
@@ -95,23 +85,16 @@ pub const CUDA_WMMA_MIN_CC: (i32, i32) = (7, 0);
 
 /// CUDA TF32 経路が要求する compute capability 下限（major, minor）。
 ///
-/// TF32 対応 Tensor Core は Ampere（cc 8.0）以降という一般的な世代対応
-/// による**暫定値**（`docs/dispatch-rules-design.md` §2 表）。TF32 経路
-/// 自体の実装・既定採用可否は #62・#186（TASK-11.1g）の実測・ユーザー
-/// 承認まで保留のため、現時点の [`select_gemm_kernel`] 決定表では本定数
-/// は未使用（`cc` ゲートを満たしても f32 は常に [`KernelKind::Tiled`] を
-/// 返す。§4「f32 CUDA TF32: 既定採用を保留」）。将来 TF32 経路が有効化
-/// される際に使う分岐点として先んじて定義のみ行う（`pub mod dispatch`
-/// 配下の `pub const` は外部から到達可能なため `dead_code` lint は元々
-/// 発火しない。#68 レビュー指摘: 何も抑制していない `#[allow(dead_code)]`
-/// を削除した。coding-rust.md「`#[allow]` の安易な追加で黙らせない」）。
+/// Ampere（cc 8.0）以降という世代対応による**暫定値**（`docs/dispatch-rules-design.md` §2 表）。
+/// TF32 経路の採用は実測と承認まで保留のため、現状の [`select_gemm_kernel`] では未使用
+/// （f32 は常に [`KernelKind::Tiled`]。§4）。将来の分岐点として定義だけ置く。
 pub const CUDA_TF32_MIN_CC: (i32, i32) = (8, 0);
 
 /// Metal `simdgroup_matrix` 経路を選択する形状下限（`min(M, N, K)`）。
 ///
 /// v1 PoC-8 実測（M=N=K=256 で accelerated が unit の約 20.5 倍高速・
 /// 256/512 の 2 点のみ計測）を参考値とした**暫定値**。境界形状（384・640
-/// 等）の実測再検証は #69（TASK-11.2c）が担当する
+/// 等）の実測再検証は別途行う
 /// （`docs/dispatch-rules-design.md` §3.1・§3.2）。CUDA 側には対応する
 /// 形状閾値を設けない非対称設計（§3.2「CUDA との非対称設計の実体」）。
 /// 実測記録・根拠は `docs/perf/dispatch-boundary-measurement.md`
@@ -170,19 +153,13 @@ impl DeviceCaps {
 }
 
 /// 形状・HW ケイパビリティ・dtype から使用カーネル経路を決定する
-/// （`docs/dispatch-rules-design.md` §5.1 のシグネチャをそのまま実装）。
+/// （`docs/dispatch-rules-design.md` §5.1 のシグネチャ・§5.3 の決定表）。
 ///
-/// 副作用なし・決定的（同一入力に対し常に同一出力）。**利用者向け切替
-/// API ではなく、バックエンド実装が内部で呼ぶ規則エンジンである**
-/// （REQ-11 受け入れ基準「明示切替 API を提供しない」。モジュール冒頭
-/// コメント参照）。
+/// 副作用なし・決定的な規則エンジン。**利用者向け切替 API ではなく**、バックエンド実装が内部で呼ぶ
+/// （REQ-11 受け入れ基準。モジュール冒頭コメント参照）。
 ///
-/// 決定表（§5.3。`caps.metal_apple7_supported` が真の場合は CUDA
-/// ケイパビリティを無視し Metal 判定を優先する。両者が同時に true に
-/// なる呼び出しは想定しないが、`DeviceCaps` はバックエンド別に構築される
-/// ため型レベルでは排他性を強制しない設計とした。呼び出し元
-/// （`backend-cuda`／`backend-metal`）はそれぞれ自バックエンド分のみを
-/// 設定した `DeviceCaps` を渡す契約とする）:
+/// `caps.metal_apple7_supported` が真なら CUDA ケイパビリティを無視して Metal 判定を優先する。
+/// 呼び出し元は自バックエンド分だけを設定した `DeviceCaps` を渡す（型では排他性を強制しない）。
 ///
 /// | HW ゲート | dtype | 形状 | 選択経路 |
 /// |---|---|---|---|
@@ -193,27 +170,14 @@ impl DeviceCaps {
 /// | Metal Apple7 以上 | F32 | `min(M,N,K) < 512` | `Tiled` |
 /// | Metal Apple7 未満 | F32 | 任意 | `Tiled`（呼び出し元がさらに `Naive` へフォールバックしうる） |
 ///
-/// 端数形状（fragment 整数倍でない形状）は経路除外の条件にしない
-/// （§3.3。境界検査はカーネル内部の責務であり、ディスパッチ側は形状の
-/// 大小のみを判定する）。フォールバック連鎖の最終段（`Tiled` が使えない
-/// 場合の `Naive`）は本関数の責務外とし、`backend-cuda`／`backend-metal`
-/// の呼び出し元がカーネルコンパイル失敗等の実行時エラーを検知して
-/// フォールバックする（§5.2。fail-safe の実装は各バックエンドクレート
-/// 側、`gemm_auto.rs` 等を参照）。
+/// 端数形状は除外条件にしない（境界検査はカーネルの責務）。`Tiled` が使えない場合の `Naive` への
+/// フォールバックは本関数の責務外で、各バックエンドの呼び出し元が実行時エラーを検知して行う（§5.2）。
 pub fn select_gemm_kernel(caps: &DeviceCaps, shape: GemmShape, dtype: DType) -> KernelKind {
-    // Metal Apple7 以上: 形状閾値付きで MatrixUnit（simdgroup）。
-    // CUDA compute_capability が Some の呼び出しでは metal_apple7_supported
-    // は false（DeviceCaps::cuda コンストラクタ）であるためこの分岐には
-    // 入らない。
-    //
-    // 本分岐は dtype を参照しない。`docs/dispatch-rules-design.md` §5.3
-    // の決定表は Metal 行を f32 専用として定義しており（f16 は「該当経路が
-    // 存在しないため本表には含めない」）、唯一の呼び出し元
-    // `MetalGemm::dispatch_backend_auto`（`backend-metal/src/gemm.rs`）も
-    // dtype を F32 固定で呼ぶため現状は到達しない。#68 レビュー指摘:
-    // 将来 Metal f16 経路が追加された際に決定表に定義のない入力組合せを
-    // 暗黙に受理しないよう、ここで明示的に検査する（fail-fast。設計表に
-    // ない組合せを無言で受理するより早期に気付ける方を選ぶ）。
+    // Metal Apple7 以上: 形状閾値付きで MatrixUnit（simdgroup）。CUDA 呼び出しでは
+    // metal_apple7_supported は false（DeviceCaps::cuda）なのでこの分岐に入らない。
+    // 本分岐は dtype を参照しない。決定表（§5.3）の Metal 行は f32 専用で、唯一の呼び出し元
+    // `MetalGemm::dispatch_backend_auto` も F32 固定で呼ぶ。将来 f16 経路が足されたとき、
+    // 決定表にない組合せを黙って受理しないよう debug_assert で早期に検知する。
     if caps.metal_apple7_supported {
         debug_assert_eq!(
             dtype,
@@ -234,7 +198,7 @@ pub fn select_gemm_kernel(caps: &DeviceCaps, shape: GemmShape, dtype: DType) -> 
             return match dtype {
                 // f16: 形状下限なしで常に MatrixUnit（WMMA）。§3.2。
                 DType::F16 => KernelKind::MatrixUnit,
-                // f32: TF32 経路は #186 待ちのため常に Tiled（§4）。
+                // f32: TF32 経路は実測・承認待ちのため常に Tiled（§4）。
                 DType::F32 => KernelKind::Tiled,
             };
         }

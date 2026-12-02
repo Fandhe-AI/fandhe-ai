@@ -1,16 +1,12 @@
 //! 明示的な添字列を `batch_size`／`drop_last` で束ねる [`BatchSampler`]
-//! （PyTorch `torch.utils.data.BatchSampler` 相当。イシュー #2662・親 #2660）。
+//! （PyTorch `torch.utils.data.BatchSampler` 相当）。
 //!
 //! # 位置づけ
 //!
-//! `data.rs` の子モジュールで、既存の [`Sampler`] trait の具象型を 1 つ足す
-//! だけのホスト側ユーティリティ。`BackendOps`／`Op`／`Var` を経由せず、
-//! CUDA／Metal 専用カーネルと REQ-2 の parity は該当しない。呼び出し元は
-//! 利用者コードと各ローダー（`SamplerDataLoader`／`HookedDataLoader`／
-//! `PrefetchDataLoader`）で、切り出し処理は親モジュールの private な
-//! `IndexBatcher` を再利用する（切り出し式を重複実装しない）。
-//!
-//! **facade 非公開**: 公開は承認待ち（#2677・公開は #2679）。
+//! `data.rs` の子モジュールで、既存の [`Sampler`] trait の具象型を 1 つ足すだけのホスト側ユーティリティ。
+//! `BackendOps`／`Op`／`Var` を経由せず、CUDA／Metal 専用カーネルと REQ-2 の parity は該当しない。
+//! 切り出しは親モジュールの private な `IndexBatcher` を再利用する（切り出し式を重複実装しない）。
+//! **facade 非公開**。
 //!
 //! # 契約
 //!

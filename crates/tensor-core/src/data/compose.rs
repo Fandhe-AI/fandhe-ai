@@ -1,38 +1,26 @@
 //! Dataset の合成ユーティリティ（`Subset`・`ConcatDataset`・`random_split`。
-//! PyTorch `torch.utils.data.{Subset, ConcatDataset, random_split}` 相当。
-//! イシュー #2661・親 #2660）。
+//! PyTorch `torch.utils.data.{Subset, ConcatDataset, random_split}` 相当）。
 //!
 //! # 位置づけ
 //!
-//! `data.rs`（`Dataset`／`DataLoader` 群）の子モジュールで、既存の
-//! [`Dataset`] trait の上に「部分集合・連結・乱数分割」を重ねるだけの
-//! ホスト側ユーティリティである。`BackendOps`／`Op`／`Var` を経由せず、
-//! CUDA／Metal 専用カーネルと REQ-2 の parity は該当しない（親モジュール
-//! doc・`docs/tensor-core-dataset-compose-decision.md` §4）。呼び出し元は
-//! 利用者コードと各ローダー（`DataLoader`／`SamplerDataLoader`／
-//! `PrefetchDataLoader`）で、合成後の型もそのまま [`Dataset`] として渡せる。
-//!
-//! **facade 非公開**: 公開は承認待ち（#2677）。既存の公開型・trait へは
-//! メソッドも blanket impl も足していない（facade から名指しなしで到達
-//! できる公開面拡張になるため。`docs/tensor-core-data-sampler-hooks-decision.md`
-//! §1.1 と同じ判断）。
+//! `data.rs` の子モジュールで、既存の [`Dataset`] trait の上に「部分集合・連結・乱数分割」を重ねるだけの
+//! ホスト側ユーティリティ。`BackendOps`／`Op`／`Var` を経由せず、CUDA／Metal 専用カーネルと REQ-2 の parity は
+//! 該当しない（`docs/tensor-core-dataset-compose-decision.md` §4）。合成後の型もそのまま [`Dataset`] として
+//! 各ローダーへ渡せる。**facade 非公開**（既存の公開型・trait へメソッドも blanket impl も足さない。
+//! `docs/tensor-core-data-sampler-hooks-decision.md` §1.1 と同じ判断）。
 //!
 //! # RNG 契約（`random_split`）
 //!
-//! 順列は親モジュールの `shuffled_indices` を **1 回の**
-//! [`with_global_rng`] クロージャ内で 1 回だけ呼んで得る。したがって
-//! 同一 `manual_seed` の下で、分割した添字列を順に連結したものは
-//! `RandomSampler`／`DataLoader{shuffle=true}` の順列と bit 完全一致する。
-//! 検査（長さ合計・割合・`checked_numel_for`）に失敗した場合と `n == 0`
-//! の場合は RNG を一切消費しない。PyTorch の `randperm` とは数列が一致しない
-//! （RNG 方式の意図的差異。`docs/tensor-core-dataset-compose-decision.md` §3）。
+//! 順列は親モジュールの `shuffled_indices` を **1 回の** [`with_global_rng`] クロージャ内で 1 回だけ呼んで得る。
+//! 同一 `manual_seed` の下で、分割した添字列を順に連結したものは `RandomSampler`／`DataLoader{shuffle=true}` の
+//! 順列と bit 完全一致する。検査（長さ合計・割合・`checked_numel_for`）の失敗と `n == 0` では RNG を消費しない。
+//! PyTorch の `randperm` とは数列が一致しない（RNG 方式の意図的差異。同 decision §3）。
 //!
 //! # セキュリティ考慮（OWASP Top 10）
 //!
 //! - **A02**: 分割順は xorshift64*（非暗号学的）。秘匿用途に使わないこと。
-//! - **A03／A04**: 添字は構築時と `batch` 時の二重で境界検査し
-//!   （[`DataError::IndexOutOfRange`]）、確保前に `checked_numel_for`、
-//!   累積和は `checked_add`／`checked_sub`、割合は有限性・範囲を先に検査する。
+//! - **A03／A04**: 添字は構築時と `batch` 時の二重で境界検査し（[`DataError::IndexOutOfRange`]）、確保前に
+//!   `checked_numel_for`、累積和は `checked_add`／`checked_sub`、割合は有限性・範囲を先に検査する。
 //!   本番経路で `unwrap`／`expect`／panic を使わない。
 //! - **A08**: タプルの長さ不一致は `validate()` 経由で拒否される。
 
