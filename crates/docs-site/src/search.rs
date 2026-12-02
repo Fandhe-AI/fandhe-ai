@@ -1,42 +1,23 @@
-//! 依存ゼロの全文検索インデックス生成（イシュー #871）。
+//! 依存ゼロの全文検索インデックス生成（sans-I/O な純関数のみ。書き出しは `build.rs` が担う）。
+//! `crate::build::build_site` がページごとに本文ノード列から [`extract_plain_text`] でプレーンテキストを抽出して
+//! [`SearchPage`] に蓄積し、全ページ収集後に [`serialize_index`] で決定的な JSON へ直列化する。
+//! [`validate_index_size`] でサイズ上限を検証してから `<out>/`[`INDEX_REL_PATH`] へ書き出す。
 //!
-//! # 役割・呼び出し文脈
+//! `crate::layout::docs_page` が [`INDEX_REL_PATH`] を [`crate::layout::asset_href`] 経由で検索入力欄の
+//! `data-search-index` へ埋め込み、`crate::script::SITE_JS` が実行時に `fetch` して部分一致検索する
+//! （ビルド時生成 + 実行時 fetch により外部依存を増やさない。deps-policy.md）。
 //!
-//! `crate::build::build_site` がページループの中で各ページの本文
-//! （`markdown::markdown_to_nodes` の戻り値。`layout::docs_page` へ渡す前の
-//! `Vec<Node>`）から [`extract_plain_text`] でプレーンテキストを抽出し、
-//! [`SearchPage`] として蓄積する。全ページ収集後に [`serialize_index`] で
-//! 決定的な JSON へ直列化し、[`validate_index_size`] でサイズ上限を検証して
-//! から `<out>/`[`INDEX_REL_PATH`] へ書き出す（書き出し自体は `build.rs` が
-//! 担う。本モジュールは sans-I/O な純関数のみを提供する）。
+//! `markdown.rs` は見出しに `id` を生成せず TOC も無いため、見出しアンカー索引（`SearchSection`）は持たない。
+//! 見出しテキストは本文プレーンテキストに含まれる。スキーマを拡張する場合は [`INDEX_VERSION`] を上げる。
 //!
-//! `crate::layout::docs_page` は [`INDEX_REL_PATH`] を
-//! [`crate::layout::asset_href`] 経由で検索入力欄の `data-search-index`
-//! 属性へ埋め込み、`crate::script::SITE_JS` が実行時に本インデックスを
-//! `fetch` して部分一致検索する（ビルド時生成 + 実行時 fetch という構成を
-//! 取ることで、外部 JS ライブラリ・追加クレート依存を一切増やさない。
-//! deps-policy.md の「外部依存ゼロ」方針を docs ビルドへ準用する）。
+//! # セキュリティ不変条件
 //!
-//! 参照実装 `fandhe-backend` `crates/docs-site/src/search.rs`（イシュー #396
-//! 相当）からの移植だが、本リポジトリの `markdown.rs` は見出しに `id` を
-//! 生成せず TOC も存在しないため、参照実装が持つ `SearchSection`（見出し
-//! アンカー索引）は含めない（実装計画 §4.1）。見出しテキスト自体は本文
-//! プレーンテキスト抽出に含まれるため検索到達性は損なわれない。将来
-//! セクション単位の索引が必要になった場合は [`INDEX_VERSION`] を上げて
-//! スキーマを拡張する。
+//! 索引 JSON は HTML へインライン埋め込みせず独立ファイルで配信するため `<script>` への混入経路は無い。
+//! 多層防御として [`escape_json_string`] は JSON 必須エスケープに加えて、`<` `>` `&` と
+//! `U+2028`/`U+2029`（JS の行分割制御文字として悪用され得る）もエスケープする。
 //!
-//! # セキュリティ不変条件（`.claude/rules/security.md`）
-//!
-//! 索引 JSON は HTML へインライン埋め込みせず独立ファイルとして配信するため
-//! `<script>` コンテキストへの混入経路は無いが、多層防御として
-//! [`escape_json_string`] は JSON 必須エスケープ（`"` `\` 制御文字）に加えて
-//! `<` `>` `&`（HTML 混入時の実害を無くす）と `U+2028`/`U+2029`
-//! （JS 内テンプレートリテラル・行分割制御文字として悪用され得る）も
-//! エスケープする。
-//!
-//! 二段のサイズ上限（[`MAX_PAGE_TEXT_BYTES`]・[`MAX_INDEX_BYTES`]）は
-//! 無自覚な索引肥大化・DoS 化を防ぐ fail-closed 設計（`build.rs` が
-//! [`validate_index_size`] の `Err` をビルド失敗として扱う）。
+//! 二段のサイズ上限（[`MAX_PAGE_TEXT_BYTES`]・[`MAX_INDEX_BYTES`]）は索引肥大化・DoS 化を防ぐ fail-closed 設計
+//! （`build.rs` が [`validate_index_size`] の `Err` をビルド失敗として扱う）。
 
 use crate::html::Node;
 

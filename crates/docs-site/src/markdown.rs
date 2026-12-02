@@ -1,38 +1,23 @@
-//! 自作 Markdown → `crate::html::Node` 変換。外部 Markdown クレートは使わない
-//! （deps-policy.md の許容 9 区分外。イシュー #870 実装計画 §2.2）。
+//! 自作 Markdown → `crate::html::Node` 変換。外部 Markdown クレートは使わない（deps-policy.md の許容区分外）。
 //!
-//! # 呼び出し文脈
+//! `build.rs` が各 `page.source`（`site/*.md`）を `markdown_to_nodes` へ渡して `<article>` の子ノード列を得る。
+//! 文字列化は `html::render` のみが担い、本モジュールは `Node::Text` に生文字列を渡すだけでよい。
 //!
-//! `build.rs` が各 `page.source`（`site/*.md`）の内容を読み込み、
-//! `markdown_to_nodes` へ渡して `<article>` 本文の子ノード列を得る。得られた
-//! `crate::html::Node` 列は `layout::docs_page` がページ骨格へ組み込み、
-//! 最終的な文字列化は `html::render` 系関数のみが担う（本モジュールは
-//! `Node::Text` にエスケープ前の生文字列を渡すだけでよい。`html.rs` モジュール
-//! コメント参照）。
+//! 対応する記法:
+//! - ブロック: ATX 見出し（h1〜h6）・段落・箇条書き/番号リスト（ネスト対応）・フェンスコードブロック・引用・GFM テーブル
+//! - インライン: インラインコード・強調（`*em*`/`**strong**`/`***em+strong***`）・リンク `[text](url)`
 //!
-//! # 対応する記法（実装計画 §2.2）
-//!
-//! - ブロック: ATX 見出し（h1〜h6）・段落・箇条書き/番号リスト（ネスト対応）・
-//!   フェンスコードブロック・引用（blockquote）・GFM テーブル
-//! - インライン: インラインコード・強調（`*em*`/`**strong**`/`***em+strong***`）・
-//!   リンク `[text](url)`
-//!
-//! # 安全性・DoS 対策（レビュー指摘反映済みの参照実装 fandhe-backend の設計を踏襲）
+//! # 安全性・DoS 対策
 //!
 //! - `MAX_DEPTH`（private 定数）: 引用・リスト・インライン再帰のスタックオーバーフロー対策。
 //!   超過時は残り行をエスケープ済み段落テキストへフォールバックする（パニックしない）
-//! - `MAX_INLINE_SCAN_WINDOW`（private 定数）: 閉じマーカー（インラインコード・強調）探索の
-//!   計算量 O(n²) 化を防ぐ走査幅上限。**文字数**（バイト数ではない）で数える。
-//!   本リポジトリの実 `site/` 原稿は日本語が主体で `&input[a..b]` のようなバイト
-//!   スライスは非文字境界でパニックしうるため、インライン走査は必ず `Vec<char>`
-//!   上のインデックスで行い、生文字列への `&str[..]` バイトスライスを行わない
-//! - リンク URL は allow-list（http / https / 相対のみ）。正規化（`\t\n\r` 除去 +
-//!   先頭制御文字トリム）した後にスキームを判定するため `java\tscript:` のような
-//!   偽装を素通りさせない。不合格はリンク化せずテキストのみ出力する（fail-closed）
-//! - Markdown 中の生 HTML タグは構文として解釈しない。通常テキストとして
-//!   `crate::html::Node::Text` に積まれ、`html::render` が機械的にエスケープする
-//! - 未知・非対応の構文は段落フォールバックとし、本モジュールはパニックしない
-//!   全域関数（`unwrap()` 不使用）として実装する
+//! - `MAX_INLINE_SCAN_WINDOW`（private 定数）: 閉じマーカー探索の O(n²) 化を防ぐ走査幅上限。
+//!   **文字数**で数える。原稿は日本語主体でバイトスライスは非文字境界でパニックしうるため、
+//!   インライン走査は `Vec<char>` 上のインデックスで行い、`&str[..]` のバイトスライスを使わない
+//! - リンク URL は allow-list（http / https / 相対のみ）。正規化（`\t\n\r` 除去 + 先頭制御文字トリム）後に
+//!   スキームを判定して `java\tscript:` の偽装を防ぎ、不合格はリンク化せずテキストだけ出力する（fail-closed）
+//! - 生 HTML タグは構文として解釈せず、`Node::Text` として `html::render` がエスケープする
+//! - 未知の構文は段落フォールバックとし、`unwrap()` を使わないパニックしない全域関数とする
 
 use crate::html::Node;
 
@@ -149,10 +134,7 @@ fn parse_blocks(lines: &[&str], depth: usize) -> Vec<Node> {
                 break;
             }
             // GFM テーブル開始行（次行がセパレータ行）でも段落集約を打ち切る。
-            // ここを見落とすと、空行を挟まず段落直後にテーブルが続く原稿
-            // （著者が意図的に書く自然な構成）でテーブル全体がリテラルな
-            // パイプ文字列として段落へ飲み込まれてしまう
-            // （レビュー指摘・イシュー #870。回帰テスト参照）。
+            // 見落とすと、空行なしで段落直後に続くテーブルがパイプ文字列の段落に飲み込まれる。
             if l.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
                 break;
             }
@@ -543,12 +525,9 @@ fn try_link(chars: &[char], i: usize, depth: usize) -> Option<(Node, usize)> {
 
     let inner_nodes = parse_inline(&text, depth + 1);
     if is_allowed_url(&url) {
-        // `href` には正規化後（先頭制御文字・半角スペース除去済み）の URL を格納
-        // する。生の `url` をそのまま使うと ` /guides/` のような先頭スペース付き
-        // root-relative リンク（CommonMark 許容）が `is_allowed_url` の判定は
-        // 通過する一方 `layout::rewrite_root_relative_hrefs` の `starts_with('/')`
-        // 判定を素通りしてしまい、`base_path` 書き換えが適用されず GitHub Pages
-        // のプロジェクトサイトでリンク切れになる（Bugbot 指摘・PR #899）。
+        // `href` には正規化後の URL を格納する。生の `url` だと先頭スペース付きの
+        // root-relative リンクが `layout::rewrite_root_relative_hrefs` の
+        // `starts_with('/')` 判定を通らず、`base_path` が付かずリンク切れになる。
         Some((
             Node::element(
                 "a",
@@ -569,7 +548,7 @@ fn try_link(chars: &[char], i: usize, depth: usize) -> Option<(Node, usize)> {
 /// （U+0020）は `char::is_control` が Cc カテゴリしか見ないため対象外になり、
 /// ` //evil.com` のような先頭スペース付きプロトコル相対 URL が `//` 始まり
 /// 判定を回避して `is_allowed_url` の相対パス許可分岐へ落ちてしまう
-/// （Review 指摘・issue #870: WHATWG URL 仕様のトリム対象と同様に空白も除く）。
+/// （WHATWG URL 仕様のトリム対象と同様に空白も除く）。
 fn normalize_url(raw: &str) -> String {
     let filtered: String = raw
         .chars()
@@ -592,8 +571,7 @@ fn is_allowed_url(raw: &str) -> bool {
     // 用途がなく、WHATWG URL 仕様ではブラウザが special scheme の相対解決で
     // `\` を `/` と等価に扱うため `\\/evil.com` 等が `//evil.com` のプロトコル
     // 相対 URL 偽装として機能しうる。`/` 始まり判定より先に無条件で拒否する
-    // （`nav.rs::validate_source_shape` が `source` の `\` を拒否するのと同方針。
-    // Review 指摘・issue #870）。
+    // （`nav.rs::validate_source_shape` が `source` の `\` を拒否するのと同方針）。
     if normalized.contains('\\') {
         return false;
     }
@@ -604,7 +582,7 @@ fn is_allowed_url(raw: &str) -> bool {
     // `//` 始まりはプロトコル相対 URL（ページの現在スキームを継承した外部リンク）
     // であり、ドキュメンテーションコメントが定める許可対象（http/https・`/` 始まりの
     // 絶対相対パス・スキームなし相対パス）のいずれにも該当しないため、`/` 始まり
-    // 判定より先に明示的に拒否する（Review 指摘: crates/docs-site issue #870）。
+    // 判定より先に明示的に拒否する。
     if normalized.starts_with("//") {
         return false;
     }
@@ -745,10 +723,8 @@ mod tests {
 
     #[test]
     fn renders_table_immediately_after_paragraph_without_blank_line() {
-        // レビュー指摘（イシュー #870）の回帰テスト: 段落集約ループが
-        // GFM テーブル開始行（次行がセパレータ行）で打ち切られない場合、
-        // 空行を挟まず段落直後にテーブルが続く原稿でテーブル全体が
-        // リテラルなパイプ文字列として段落に飲み込まれてしまう。
+        // 段落集約ループが GFM テーブル開始行（次行がセパレータ行）で打ち切られないと、
+        // 空行なしで段落直後に続くテーブル全体がパイプ文字列の段落に飲み込まれる。
         let out = html_of("text\n| A | B |\n|---|---|\n| 1 | 2 |");
         assert_eq!(
             out,
@@ -793,11 +769,9 @@ mod tests {
 
     #[test]
     fn renders_link_with_leading_space_root_relative_url_trimmed() {
-        // 回帰テスト（Bugbot 指摘・PR #899）: CommonMark は `](  /guides/)` の
-        // ような destination 前後の空白を許容する。href に生の値を格納すると
-        // 先頭スペースが残り `layout::rewrite_root_relative_hrefs` の
-        // `starts_with('/')` 判定を素通りして base_path 書き換えが適用されない
-        // ため、正規化済み（先頭スペース除去済み）の値が格納されることを確認する。
+        // CommonMark は `](  /guides/)` のような destination 前後の空白を許容する。
+        // 生の値を href に入れると `layout::rewrite_root_relative_hrefs` の
+        // `starts_with('/')` 判定を通らず base_path が付かないため、正規化済みの値が入ることを確認する。
         assert_eq!(
             html_of("[guides]( /guides/)"),
             "<p><a href=\"/guides/\">guides</a></p>"
@@ -839,7 +813,7 @@ mod tests {
     fn drops_link_for_protocol_relative_url() {
         // `//evil.com/path` はページの現在スキームを継承した外部サイトへの
         // リンクになる（プロトコル相対 URL）。`/` 始まり判定に飲み込まれて
-        // 誤って許可されないことを回帰検査する（Review 指摘: issue #870）。
+        // 誤って許可されないことを回帰検査する。
         assert_eq!(html_of("[x](//evil.com/path)"), "<p><span>x</span></p>");
     }
 
@@ -847,8 +821,7 @@ mod tests {
     fn drops_link_for_backslash_disguised_protocol_relative_url() {
         // WHATWG URL 仕様ではブラウザが special scheme の相対解決で `\` を `/`
         // と等価に扱うため、`\` 混じりの `//evil.com` 変種も外部誘導になりうる
-        // （Review 指摘・issue #870）。`\` を含む URL を無条件拒否することで
-        // バリエーションをまとめて遮断できることを回帰検査する。
+        // `\` を含む URL を無条件拒否することでバリエーションをまとめて遮断できることを回帰検査する。
         for url in ["\\/evil.com/x", "/\\evil.com/x", "\\\\evil.com/x"] {
             assert_eq!(
                 html_of(&format!("[x]({url})")),
@@ -862,14 +835,13 @@ mod tests {
     fn drops_link_for_space_disguised_protocol_relative_url() {
         // 半角スペース（U+0020）は `char::is_control`（Cc カテゴリ）の対象外の
         // ため、先頭スペース付き ` //evil.com` が `normalize_url` のトリムを
-        // すり抜けて `//` 始まり判定を回避していた（Review 指摘・issue #870）。
+        // すり抜けて `//` 始まり判定を回避しうる。
         assert_eq!(html_of("[x]( //evil.com/path)"), "<p><span>x</span></p>");
     }
 
     #[test]
     fn drops_link_for_space_and_backslash_disguised_protocol_relative_url() {
-        // 先頭スペース・`\` 偽装の組み合わせも同時に閉じることを回帰検査する
-        // （Review 指摘・issue #870）。
+        // 先頭スペース・`\` 偽装の組み合わせも同時に閉じることを回帰検査する。
         assert_eq!(html_of("[x]( \\/evil.com/path)"), "<p><span>x</span></p>");
     }
 
