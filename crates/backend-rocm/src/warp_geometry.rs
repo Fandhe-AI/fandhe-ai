@@ -1,9 +1,9 @@
-//! ROCm 用の wave 幅注入部品 `WarpGeometry`（イシュー #3432・分解案 R1）。
+//! ROCm 用の wave 幅注入部品 `WarpGeometry`。
 //!
 //! 役割: wave 幅（CDNA = 64・RDNA = 32）から決まる縮約系カーネルの定数
 //! （`WARP_SIZE`・`WARP_HALF`・`WARPS_PER_BLOCK`）と HIP 用シャッフルマクロを、検証済みの数値と
-//! 固定テンプレートだけで HIPRTC ソースへ注入する。R3 縮約・R4 softmax・R5 loss・R6 正規化・
-//! R12 paged attention の render 関数から呼ばれる予定（本 Issue 時点で本番経路の呼び出し元はない）。
+//! 固定テンプレートだけで HIPRTC ソースへ注入する。縮約・softmax・loss・正規化・paged attention の
+//! render 関数から呼ばれる。
 //!
 //! CUDA 版（`backend-cuda/src/warp_geometry.rs`）との差分（単純移植にしない）:
 //! - 幅は 32 と 64 を受け付ける（CUDA 版は 32 のみ）。
@@ -12,10 +12,10 @@
 //!   保つため非 sync 版を採用する。
 //! - lane mask は 64 bit（[`WarpGeometry::full_lane_mask`]）。32 bit へ切り詰めない。
 //! - `WARPS_PER_BLOCK = block_dim / wave 幅` からバッファ長・読み出し境界を導く
-//!   （CUDA の 8 warp 固定を置換すると wave64 では未初期化読みになる。
+//!   （8 warp 固定にすると wave64 では未初期化読みになる。
 //!   `docs/backend-rocm-ops-coverage-plan.md` §6）。
 //!
-//! 出典（2026-10-18 確認。HIP C++ 言語拡張 Warp cross-lane functions）:
+//! 出典（HIP C++ 言語拡張 Warp cross-lane functions）:
 //! `T __shfl_xor(T var, int laneMask, int width=warpSize)`、
 //! `T __shfl_xor_sync(unsigned long long mask, ...)`（ROCm 7.0 で既定有効・
 //! `HIP_DISABLE_WARP_SYNC_BUILTINS` で無効化）。`__syncwarp` は同ページに記載がなく確認できないため

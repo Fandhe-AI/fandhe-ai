@@ -1,24 +1,22 @@
-//! `softmax`・`log_softmax` の HIP カーネルソース（`backend-cuda::kernels_softmax` の 2 パス経路の
-//! 移植。イシュー #3435・分解案 R4）。
+//! `softmax`・`log_softmax` の HIP カーネルソース（`backend-cuda::kernels_softmax` の 2 パス経路の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの生成元（[`render_softmax_source`]）。呼び出し元は `softmax.rs`
 //! （`RocmSoftmax`）。1 ソース（1 module）に 2 カーネルを置き、wave 幅は [`WarpGeometry`] の
-//! `#define`（`WARP_SIZE`・`WARP_HALF`・`WARP_SHFL_XOR`）で注入する。
+//! `#define`（`WARP_SIZE`・`WARP_HALF`・`WARP_SHFL_XOR`）で注入する（wave64＝gfx942 でそのまま正しい）。
 //!
-//! # CUDA 版との差分
-//! - wave 幅は 32 固定ではなく注入（wave64＝gfx942 でそのまま正しい）。`__shfl_xor_sync` と 32 bit
-//!   マスク、`__syncwarp`（`WARP_SYNC`）は使わない。2 パス経路は SMEM を使わず同期も要らない。
-//! - **onepass（動的 SMEM）経路は移植しない**: `launch.rs` は `sharedMemBytes` を 0 固定で渡し、
+//! # 構成
+//! - `__shfl_xor_sync` と 32 bit マスク、`__syncwarp` は使わない。2 パス経路は SMEM を使わず同期も要らない。
+//! - **onepass（動的 SMEM）経路は持たない**: `launch.rs` は `sharedMemBytes` を 0 固定で渡し、
 //!   動的共有メモリの口がない。2 パス経路は Pass 1 とビット同一の `raw = x[i]` を再読するため
-//!   数値契約・REQ-2 判定は onepass と同じ（性能のみの差。範囲外として PR に記録）。
+//!   数値契約・REQ-2 判定は onepass と同じ（性能のみの差）。
 //! - persistent grid の導出（SM 数）はデバイス属性の照会口がないため行わず、`grid = min(rows,
 //!   SOFTMAX_MAX_GRID)` ＋カーネル内 grid-stride ループ（`row += gridDim.x`）で全行を覆う。
 //!
-//! # 数値契約（CUDA 版を踏襲。詳細は `backend-cuda/src/kernels_softmax.rs` 冒頭）
+//! # 数値契約（詳細は `backend-cuda/src/kernels_softmax.rs` 冒頭）
 //! - 差分 `raw - m`（`m` は生ドメインの走査済み最大値）を取ってから `scale`（= log2 e）を掛け、
 //!   `exp2f` のみを使う（`raw * scale` を先に作ると `±f32::MAX` 付近で overflow して NaN になる）。
 //! - `m_new > m`（厳密不等号）のときだけ補正係数を掛ける。lane 初期値は有限の最小値リテラル
-//!   `SOFTMAX_MASK_E2`（`INFINITY`／`__FLT_MAX__` は未定義マクロの教訓〈#1101〉で使わない）。
+//!   `SOFTMAX_MASK_E2`（`INFINITY`／`__FLT_MAX__` は未定義マクロになり得るため使わない）。
 //!   非空行では最大値要素が `exp2f(0) = 1` を加えるため `l >= 1` で `1.0f / l` は有限。
 //! - `log_softmax` は `(raw - m) - logf(l)`（CPU 参照と同じ Sterbenz 順序）。
 //! - bit 一致は主張せず REQ-2 統一複合判定で検証する（`exp2f`／`logf` の丸めと wave 内結合順が

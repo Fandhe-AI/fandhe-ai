@@ -1,31 +1,28 @@
-//! 融合 elementwise（`run_fused`）の HIP ソース（イシュー #3433・分解案 R2）。
+//! 融合 elementwise（`run_fused`）の HIP ソース。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_fused_source`]）。呼び出し元は
 //! `elementwise.rs` の `RocmFusedElementwise`。
 //!
-//! # 静的インタプリタ方式（CUDA 版との違い）
-//! `backend-cuda::fused_elementwise` はプランごとに CUDA C ソースを `format!` で生成する。本移植は
-//! A03（HIPRTC ソースは静的テンプレート＋検証済み数値のみ）に反するためそれを採らず、**静的カーネル
-//! `fused_ew_f32` を 1 本だけ**用意し、プランは**デバイスバッファ（データ）**として渡す。
-//!
+//! # 静的インタプリタ方式
+//! プランごとにソースを生成すると A03（HIPRTC ソースは静的テンプレート＋検証済み数値のみ）に反するため、
+//! **静的カーネル `fused_ew_f32` を 1 本だけ**用意し、プランは**デバイスバッファ（データ）**として渡す。
 //! - 引数 `(leaves, prog, out, numel, n_ops, leaf_count)`。`leaves` は全 leaf を連結した
 //!   `[leaf_count * numel]`、`prog` は `[kind, a, b]` の `int` 3 つ組を `n_ops` 個並べたもの。
 //! - kind: `0 = Input（a = leaf 添字）`・`1 = Add`・`2 = Mul`・`3 = Relu`・`4 = Exp`・`5 = Tanh`
 //!   （Add/Mul は a・b、単項は a のみを使う）。
 //! - レジスタ `float r[MAX_FUSED_OPS]` に発生順（トポロジカル順）で評価し、`out[gid] = r[n_ops-1]`。
-//!   `MAX_FUSED_OPS` は `2 * MAX_FUSED_SEGMENT_NODES + 1`（演算ノード上限 + 葉の上限）で、検証済みの
-//!   `u32` として `#define` で渡す。
+//!   `MAX_FUSED_OPS` は `2 * MAX_FUSED_SEGMENT_NODES + 1` で、検証済みの `u32` として `#define` で渡す。
 //!
 //! # 数値契約
 //! - ソース先頭に `#pragma clang fp contract(off)`。融合の「mul の後に add」が暗黙に FMA 化すると
 //!   CPU の `run_fused_elementwise`（縮約しない）と丸めがずれるため。FMA は使わない。
-//! - relu は `x > 0 ? x : 0`（`kernels_elementwise.rs` と同じ）。`expf`／`tanhf` は GPU libm で、
-//!   bit 一致は主張せず REQ-2 複合判定のみで検証する。縮約がなく `f64` アキュムレータ契約は該当しない。
-//! - 性能: レジスタ配列を動的添字で引くため scratch に落ちうる。実機性能は保証しない（#3159）。
+//! - relu は `x > 0 ? x : 0`。`expf`／`tanhf` は GPU libm で、bit 一致は主張せず REQ-2 複合判定のみで
+//!   検証する。縮約がなく `f64` アキュムレータ契約は該当しない。
+//! - レジスタ配列を動的添字で引くため scratch に落ちうる。実機性能は保証しない。
 //!
 //! # REQ-8
 //! `gid < numel` に加え、`n_ops` の範囲・オペランド添字（`< i`）・leaf 添字（`< leaf_count`）・
-//! 未知 kind をカーネル内で毎回検査する。違反時は quiet NaN を書く（0 を書く「もっともらしい誤値」を
+//! 未知 kind をカーネル内で毎回検査し、違反時は quiet NaN を書く（0 を書く「もっともらしい誤値」を
 //! 作らない）。leaf の添字計算は `long long`。ホスト側の検証（`elementwise::encode_program`）と二重化。
 
 use crate::error::RocmError;

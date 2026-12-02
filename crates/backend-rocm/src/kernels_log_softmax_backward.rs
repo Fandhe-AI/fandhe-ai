@@ -1,16 +1,14 @@
-//! `log_softmax_backward`（VJP）の HIP カーネルソース（`backend-cuda::kernels_log_softmax_backward`
-//! の移植。イシュー #3435・分解案 R4）。
+//! `log_softmax_backward`（VJP）の HIP カーネルソース（`backend-cuda::kernels_log_softmax_backward` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの生成元（[`render_log_softmax_backward_source`]）。呼び出し元は
 //! `softmax.rs`（`RocmLogSoftmaxBackward`）。意味論は `dx = g - exp(y) * Σ_dim(g)`
 //! （`autodiff::grad::log_softmax_vjp_along` と同式）。
 //!
 //! # 構造（1 block = 1 wave = 1 行。grid = rows）
-//! 被覆計画 §6 は本演算を「shfl のみ」と分類するが、現行 CUDA 版は PR #1994 の指摘で butterfly を
-//! 撤回済みで **shfl を使わない**。lane 0 だけが `i` 昇順に `double` 逐次和を取り（ホスト参照と
+//! **shfl を使わない**。lane 0 だけが `i` 昇順に `double` 逐次和を取り（ホスト参照と
 //! 完全同順。相殺入力 `g = [1e20, -1e20, 1, 0]` でも桁落ちの位置が一致する）、`__shared__ double
 //! row_sum` と `__syncthreads()` で残り lane へ公開する。wave 幅依存は列ループの
-//! `i += WARP_SIZE`（CUDA 版はリテラル 32）だけで、ここだけを注入値に置換した。
+//! `i += WARP_SIZE` だけで、ここを注入値に置換する。
 //!
 //! `if (row >= rows) return;` は block 単位で一様（`row = blockIdx.x`）なので、`__syncthreads()` へ
 //! 一部の lane だけが到達しない事態は起きない。

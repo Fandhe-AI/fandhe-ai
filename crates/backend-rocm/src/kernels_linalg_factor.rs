@@ -1,29 +1,24 @@
 //! 線形代数の分解系 3 演算（Cholesky・reduced Householder QR・対称固有値分解の巡回 Jacobi 法）の
-//! HIP カーネルソース生成（`backend-cuda::kernels_linalg_factor` の移植。イシュー #3444・
-//! 親 #3150・設計判断記録 `docs/backend-gpu-linalg-decision.md` §3〜§6・§10）。
+//! HIP カーネルソース生成（`backend-cuda::kernels_linalg_factor` の移植。設計判断記録
+//! `docs/backend-gpu-linalg-decision.md` §3〜§6・§10）。
 //!
 //! 役割: `linalg.rs::RocmLinalgFactor::new` が [`render_linalg_factor_source`] を呼び、得た
 //! [`LinalgSource`](crate::kernels_linalg::LinalgSource) を HIPRTC へ渡す（3 カーネルを 1 module に
 //! まとめる）。LU 系は `kernels_linalg.rs`。
 //!
 //! # 意味論の正
-//!
 //! `crates/backend-cpu/src/linalg.rs::{cholesky, qr, eigh_jacobi, eigh}`（`f64` 逐次実装）。
 //! **各出力要素の算術順序を CPU の逐次ループと同一に保つ**。縮約（二乗和・内積・収束判定の
 //! `off_sq`）は並列リダクションにせず thread 0 または要素担当スレッドが添字昇順で逐次加算する
-//! （`f64` アキュムレータ契約は全経路 `double` のため追加の読み替え不要。
-//! `.claude/rules/coding-rust.md`）。
+//! （全経路 `double` のため `f64` アキュムレータ契約の読み替えは不要。`.claude/rules/coding-rust.md`）。
 //!
 //! # FMA 契約
-//!
 //! `kernels_linalg.rs` と同じ: 先頭の `#pragma clang fp contract(off)` と素の演算子・`sqrt`
-//! （double）。`fma(`・`__builtin_fma*` は使わない。CUDA 版との意図的な差分は `__d*_rn` を使わない
-//! 点と、cholesky・eigh の `total = n*n` を走るストライドループ変数を `long long` にした点（QR が
-//! 既にそうしている理由と同じ。`idx += BLOCK` が `INT_MAX` を超える符号付きオーバーフロー〈UB〉を避ける。
-//! 数値には影響しない）。
+//! （double）。`fma(`・`__builtin_fma*` は使わない。cholesky・eigh の `total = n*n` を走る
+//! ストライドループ変数は `long long`（`idx += BLOCK` が `INT_MAX` を超える符号付き
+//! オーバーフロー〈UB〉を避ける。数値には影響しない）。
 //!
 //! # 構成と REQ-8・wave64
-//!
 //! 1 行列 = 1 thread block（grid `(1,1,1)`）で block 間同期を要しない。分岐の判定値（失敗・収束・
 //! スキップ・反射の有無）は共有メモリでブロードキャストし、`__syncthreads` の後に全スレッドが
 //! 同じ値を読んで一様に `return`／分岐する（発散した同期を作らない）。全ループ・スレッド添字に

@@ -1,62 +1,40 @@
-//! ROCm（AMD GPU）バックエンドクレート（イシュー #3154・#3155・親 #3150）。条件付き・実験的で、実機での実行確認は未実施（#3159）。
+//! ROCm（AMD GPU）バックエンドクレート。条件付き・実験的で、実機での実行確認は未実施。
 //!
-//! 役割: HIP ランタイムの有無を probe し、HIPRTC でコンパイルした f32 GEMM カーネル
-//! （`backend-cuda` の `TILED_F32` の移植）を実行する。HIP/HIPRTC は `libloading`（第 12 区分）で
-//! 実行時にロードし、`#[link]` を使わないため ROCm 非搭載環境でもビルド・テストが通る
-//! （cudarc の dynamic-loading と同じ cfg ベース方針。REQ-2・coding-rust.md）。
-//! 線形代数 6 演算（`inv`・`solve`・`det`・`cholesky`・`qr`・`eigh`。#3444）は内部 opt-in ゲート（[`linalg`]。既定 OFF）の背後にある `f64` カーネルで、`RocmLinalgLu`・`RocmLinalgFactor` が実行する。
-//! loss 5 種（mse・huber/smooth_l1・bce・nll・kl_div）と backward（#3436・R5）は `RocmLoss` の
-//! 1 ソース 11 カーネルで、wave 幅（32／64）を `WarpGeometry` から注入した 2 段縮約を使う。
-//! 縮約（R3・#3434）として sum/max/min（[`RocmReduce`]。wave 幅は `WarpGeometry` で注入）と
-//! argmax/argmin（[`RocmArgReduce`]。wave 幅非依存）の HIPRTC カーネルを `RocmBackendOps` へ結線した。
-//! `BackendOps` の骨格（必須 9 メソッド。[`RocmBackendOps`]）は R0（#3431）、縮約系カーネル向けの
-//! wave 幅注入部品は `WarpGeometry`（#3432）、facade の
-//! `Device::Rocm(0)` と facade 結線は #3851〜#3853、unsafe 監査記録は #3158、実機 parity は #3159。
+//! 役割: HIP ランタイムの有無を probe し、HIPRTC でコンパイルしたカーネルを実行する。
+//! HIP/HIPRTC は `libloading` で実行時にロードし、`#[link]` を使わないため ROCm 非搭載環境でも
+//! ビルド・テストが通る（cudarc の dynamic-loading と同じ cfg ベース方針。REQ-2・coding-rust.md）。
 //!
-//! 添字系演算（分解案 R8・#3439）として cumsum/cumprod（[`RocmScan`]）・gather/scatter/one_hot
-//! （[`RocmGatherScatter`]）・interpolate の nearest/bilinear（[`RocmInterpolate`]）・sort/topk
-//! （[`RocmSort`]）・unique（[`RocmUnique`]）の HIPRTC カーネルを移植した。いずれもホストのスライスを
-//! 受けて `Vec` を返す実行型で、`BackendOps` への結線は `RocmBackendOps`（#3431・R0）で行う。
+//! 実装済みの演算（HIPRTC カーネル）。`BackendOps` の必須 9 メソッドの骨格は [`RocmBackendOps`] で、
+//! 「結線済み」の項目はそのメソッドから実行される:
+//! - GEMM（結線済み）: f32 タイル GEMM（`backend-cuda` の `TILED_F32` の移植）と、bias／ReLU の epilogue を
+//!   足した融合版（[`RocmGemmBiasAct`]。主ループは前者とバイト同一で、常駐オペランドを download せずに計算する）。
+//! - 縮約・softmax・loss・正規化（結線済み）: sum/max/min（[`RocmReduce`]）・argmax/argmin（[`RocmArgReduce`]。
+//!   wave 幅非依存）・softmax／log_softmax（[`RocmSoftmax`]）・`log_softmax_backward`
+//!   （[`RocmLogSoftmaxBackward`]。2 パス経路のみ）・loss 5 種と backward（`RocmLoss`。1 ソース 11 カーネル）・
+//!   rmsnorm／layer_norm／batch_norm 系（[`RocmNorm`]）。wave 幅（32／64）は `WarpGeometry` から注入する。
+//! - 畳み込み・pooling（結線済み）: `pad`（[`RocmConstantPad`]）・`im2col`／`col2im`（[`RocmIm2col`]）・
+//!   `max_pool2d`／`avg_pool2d`／`adaptive_avg_pool2d`（[`RocmPooling`]）。wave 幅非依存で、
+//!   col2im・avg 系は `double` アキュムレータ。
+//! - 更新・RNN・KV（結線済み）: SGD・Adam/AdamW のデバイス常駐 in-place 更新（非公開の `RocmOptim` が
+//!   同期実行。FMA は CPU の `mul_add` 箇所だけ `__builtin_fmaf`）、LSTM／GRU セル（[`RocmRnnCell`]。縮約を持たず
+//!   wave 幅に依存しない）、デバイス常駐 KV（[`RocmPagedKv`]。縮約は thread 0 の逐次 max／和で wave 幅に
+//!   依存せず、FMA は score・加重和の 2 か所だけ `__builtin_fmaf`）。
+//! - 線形代数 6 演算（未結線）: 内部 opt-in ゲート（[`linalg`]。既定 OFF）の背後にある `f64` カーネルを
+//!   `RocmLinalgLu`・`RocmLinalgFactor` が実行する。
+//! - 添字系（未結線）: cumsum/cumprod（[`RocmScan`]）・gather/scatter/one_hot（[`RocmGatherScatter`]）・
+//!   interpolate の nearest/bilinear（[`RocmInterpolate`]）・sort/topk（[`RocmSort`]）・unique
+//!   （[`RocmUnique`]）。いずれもホストのスライスを受けて `Vec` を返す実行型。
 //!
-//! 正規化（分解案 R6・#3437）として rmsnorm・layer_norm・両 backward・batch_norm の train/infer の
-//! HIPRTC カーネル（[`RocmNorm`]。wave 幅は `WarpGeometry` で注入）を移植し、`RocmBackendOps` の
-//! 6 メソッドへ結線した。実機での HIPRTC コンパイル・wave64 parity は #3159。
-//!
-//! elementwise 一式（分解案 R2・#3433）として `add`・`mul`・`relu`・`exp`・`tanh`・`where_cond`・
-//! `masked_fill`（[`RocmElementwise`]）、`scalar_unary`／`scalar_binary`（[`RocmScalarOp`]）、融合
-//! （[`RocmFusedElementwise`]。静的インタプリタカーネルで A03 を守る）の HIPRTC カーネルを移植し、
+//! elementwise は `add`・`mul`・`relu`・`exp`・`tanh`・`where_cond`・`masked_fill`（[`RocmElementwise`]）、
+//! `scalar_unary`／`scalar_binary`（[`RocmScalarOp`]）、融合
+//! （[`RocmFusedElementwise`]。静的インタプリタカーネルで A03 を守る）の HIPRTC カーネルで、
 //! `RocmBackendOps` へ結線した。いずれも `#pragma clang fp contract(off)` で FMA への暗黙縮約を止める。
-//!
-//! softmax 系（分解案 R4・#3435）として `softmax`・`log_softmax`（[`RocmSoftmax`]）と
-//! `log_softmax_backward`（[`RocmLogSoftmaxBackward`]）の HIPRTC カーネルを移植し、`RocmBackendOps`
-//! へ結線した（wave 幅は `WarpGeometry` 注入。onepass〈動的 SMEM〉経路は移植せず 2 パスのみ）。
-//!
-//! SGD・Adam/AdamW のデバイス常駐 in-place 更新（分解案 R9・#3440）は `RocmBackendOps` の
-//! `sgd_step_device`／`adam_step_device` へ結線した（HIPRTC カーネルは `kernels_optim`。非公開の
-//! `RocmOptim` が同期実行する）。FMA は CPU の `mul_add` 箇所だけ `__builtin_fmaf` で明示する。
-//!
-//! LSTM／GRU セル（分解案 R10・#3441）として pointwise 段と backward 3 本（`lstm_pointwise`・
-//! `lstm_hidden_backward`・`lstm_cell_backward`・`gru_pointwise`・`gru_backward`）の HIPRTC カーネル
-//! （[`RocmRnnCell`]）を移植し、`RocmBackendOps` へ結線した。縮約を持たず wave 幅に依存しない。FMA は
-//! CPU の `mul_add` と同じ 3 か所だけ `__builtin_fmaf` で明示する。実機 parity は #3159。
-//!
-//! 畳み込み・pooling 系（分解案 R7・#3438）として `pad`（[`RocmConstantPad`]）、Conv2d の `im2col`／`col2im`
-//! （[`RocmIm2col`]）、`max_pool2d`／`avg_pool2d`／`adaptive_avg_pool2d`（[`RocmPooling`]）の HIPRTC カーネルを
-//! 移植し、`RocmBackendOps` へ結線した（いずれも wave 幅非依存。col2im・avg 系は `double` アキュムレータ）。
-//!
-//! GEMM 派生（分解案 R11・#3442）として `gemm_resident_rhs`・`gemm_resident_lhs`・`gemm_fp32_strict_into`・
-//! `linear_forward_device` を、R0 の f32 タイル GEMM に bias／ReLU の epilogue とオペランドのオフセット引数を
-//! 足した 1 本の HIPRTC カーネル（[`RocmGemmBiasAct`]）へ結線した。主ループは R0 とバイト同一で、
-//! 常駐オペランドを download せずに計算する。
-//!
-//! デバイス常駐 KV（分解案 R12・#3443）として `paged_kv_append`・`paged_attention_forward` の HIPRTC カーネル
-//! （[`RocmPagedKv`]）を移植し、`RocmBackendOps` へ結線した。縮約順序は CPU 参照と同じ単一の連続ループ（thread 0 の
-//! 逐次 max／和）で wave 幅に依存せず（block 寸法 128・256 は 64 の倍数）、FMA は score・加重和の 2 か所だけ
-//! `__builtin_fmaf` で明示する。実機での HIPRTC コンパイル・wave64 parity は #3159。
 //!
 //! 設計の正本は `docs/backend-rocm-hip-ffi-decision.md`（FFI）と
 //! `docs/backend-rocm-hiprtc-gemm-decision.md`（HIPRTC・GEMM・FMA・wave64）。
-//! facade が通常依存に持ち（#3852）、`RocmDeviceProvider`・`RocmBackendOps` を結線済み（#3853）だが、本クレートの型は再エクスポートしない（`api_surface.rs` の否定ガードで固定）。
+//! unsafe の監査記録は `docs/backend-rocm-unsafe-audit.md`。
+//! facade が通常依存に持ち、`RocmDeviceProvider`・`RocmBackendOps` を結線済みだが、本クレートの型は
+//! 再エクスポートしない（`api_surface.rs` の否定ガードで固定）。
 
 mod arg_reduce;
 #[cfg(test)]

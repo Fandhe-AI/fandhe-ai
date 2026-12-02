@@ -1,70 +1,39 @@
-//! `BackendOps` の ROCm 実装の骨格（イシュー #3431・R0。親 #3150）。
+//! `BackendOps` の ROCm 実装。
 //!
 //! 役割: `tensor-core::BackendOps` のうち既定実装を持たない必須 9 メソッド
 //! （`device`・`gemm`・`add`・`mul`・`relu`・`exp`・`tanh`・`sum`・`max`）を成立させ、
-//! R1〜R13（#3432〜#3444）がメソッドをオーバーライドとして足していける足場にする。
-//! 被覆計画の正本は `docs/backend-rocm-ops-coverage-plan.md` §1・§4・§7・§8。
+//! 他のメソッドはオーバーライドとして足す。被覆計画の正本は
+//! `docs/backend-rocm-ops-coverage-plan.md` §1・§4・§7・§8。
 //!
-//! - `gemm` は [`RocmGemmF32`]（HIPRTC の f32 GEMM。#3155）へ結線する。HIPRTC ソースと
-//!   コンパイルオプションは既存の `GemmSource`・`GfxTarget` 許可リストの経路のままで、
-//!   本モジュールは新しいカーネルソースを足さない（A03）。
-//! - elementwise 一式（R2・#3433）: `add`・`mul`・`relu`・`exp`・`tanh`・`scalar_unary`・
-//!   `scalar_binary`・`where_cond`・`masked_fill`・`run_fused`（elementwise の範囲）・
-//!   `binary_elementwise_device`・`unary_elementwise_device` は HIPRTC カーネル
-//!   （`kernels_elementwise`・`kernels_scalar_op`・`kernels_fused_elementwise`）で実行する。
-//!   結線の本体（ブロードキャスト・形状再検査・`Unsupported` の事前確定）は子モジュール `ew`
-//!   （`ops/ew.rs`）に置き、本ファイルのメソッドは 1 行で委譲する（兄弟 issue との衝突回避）。
-//! - `sum`・`max`・`min`・`argmax`・`argmin`（R3・#3434）は [`RocmReduce`]／[`RocmArgReduce`]
-//!   （HIPRTC。wave 幅は `WarpGeometry` で注入）へ結線する。CUDA 版との対応: sum は `f64`
-//!   アキュムレータ（最後に 1 回 `f32`）、max／min は `fmaxf`／`fminf` の厳密選択、argmax／argmin は
-//!   チャンク分割 2 段。空縮約（`numel == 0`。sum の 0 埋め・max 等の `EmptyReduction` 文言）は
-//!   カーネルを起動せず `CpuBackendOps` へ委譲し、CPU と完全に同じ結果・エラーにする（二重実装を
-//!   避ける）。CUDA の `*_lastaxis_f32`（1 warp = 1 行の coalesced 版）は移植せず、`inner == 1` も
-//!   汎用の軸縮約で処理する（性能面の follow-up）。
+//! - `gemm` は [`RocmGemmF32`] へ結線する。HIPRTC ソースとコンパイルオプションは `GemmSource`・
+//!   `GfxTarget` 許可リストの経路のままで、本モジュールは新しいカーネルソースを足さない（A03）。
+//! - 結線の本体（形状再検査・空入力の早期リターン・HIP に触れる前の `Unsupported` 確定・engine 分岐）は
+//!   子モジュール（`ew`・`optim`・`rnn_cell`・`conv_pool`・`paged_kv`・`gemm_derived`）に置き、本ファイルの
+//!   メソッドは 1 行で委譲する。結線先は elementwise 系が `kernels_elementwise`・`kernels_scalar_op`・
+//!   `kernels_fused_elementwise`、縮約が [`RocmReduce`]／[`RocmArgReduce`]、正規化が [`RocmNorm`]、loss が
+//!   [`RocmLoss`](crate::RocmLoss)、SGD／Adam が [`RocmOptim`](crate::optim::RocmOptim)（in-place・同期実行）、
+//!   LSTM／GRU が [`RocmRnnCell`](crate::RocmRnnCell)、pad・im2col・pooling が `RocmConstantPad`・
+//!   `RocmIm2col`・`RocmPooling`、KV が [`RocmPagedKv`](crate::RocmPagedKv)、GEMM 派生 4 メソッドが
+//!   融合 GEMM カーネル（`RocmGemmBiasAct`）。
+//! - 縮約: sum は `f64` アキュムレータ（最後に 1 回 `f32`）、max／min は `fmaxf`／`fminf` の厳密選択、
+//!   argmax／argmin はチャンク分割 2 段。空縮約（`numel == 0`）はカーネルを起動せず `CpuBackendOps` へ委譲し、
+//!   CPU と完全に同じ結果・エラーにする。`inner == 1` も汎用の軸縮約で処理する。
+//! - ROCm 非搭載では `DeviceUnavailable` を返す。`Unsupported` ではないため autodiff のホスト参照実装へ
+//!   黙ってフォールバックしない（A08）。形状検査・enum の写像・空入力の早期リターンはデバイス取得より
+//!   前に行うので、ROCm 非搭載でも型付きエラーを検査できる。avg の dilation ≠ 1 とサイズ上限超過は
+//!   `Unsupported`（ホスト参照実装へのフォールバック合図）。
 //! - `RocmGemmF32`・`RocmReduce`・`RocmArgReduce` は生ポインタを持つため `!Send`・`!Sync` で、
-//!   `unsafe impl` は足さない。
-//!   Tape（`Box<dyn BackendOps + Send>`）に載せるため、コンパイル済みカーネルは thread_local の
-//!   遅延キャッシュに置き、構造体は `Copy` の値だけを持つ（CUDA の `context_cache` と同じ考え方）。
+//!   `unsafe impl` は足さない。Tape（`Box<dyn BackendOps + Send>`）に載せるため、コンパイル済み
+//!   カーネルは thread_local の遅延キャッシュに置き、構造体は `Copy` の値だけを持つ。
 //!   残るリスク: スレッド終了時に `hipModuleUnload` が走る。プロセス終了時の TLS 破棄順は保証されない。
-//! - 正規化 6 メソッド（`rmsnorm`・`layer_norm`・`rmsnorm_backward`・`layer_norm_backward`・
-//!   `batch_norm_train`・`batch_norm_infer`。R6・#3437）は [`RocmNorm`] へ結線する。形状導出
-//!   （`row_norm_layout`／`batch_norm_layout`）・contiguous 化・`Tensor` 化は本ファイル、カーネル起動と
-//!   起動前検証は `norm.rs` の責務。ROCm 非搭載では `DeviceUnavailable` を返す（`Unsupported` では
-//!   ないため autodiff のホスト参照実装へは黙ってフォールバックしない。A08）。
-//! - R5（#3436）で loss 10 メソッド（`mse_loss`・`huber_loss`・`bce_loss`・`nll_loss`・`kl_div_loss`
-//!   と各 backward）を [`RocmLoss`](crate::RocmLoss) へ結線した。shape 検査・`factor` 決定・enum
-//!   から `i32` への写像（未知 variant は `Unsupported`）・空入力の早期リターンはデバイス取得より
-//!   前に行うので、ROCm 非搭載でも型付きエラーを検査できる。
-//! - R9（#3440）で `sgd_step_device`・`adam_step_device` を [`RocmOptim`](crate::optim::RocmOptim)
-//!   （in-place・同期実行）へ結線した。検証と engine 分岐は子モジュール `optim`（`ops/optim.rs`）。
-//!   `*_tracked` は trait 既定（非 tracked 版へ委譲）のまま。
-//! - R10（#3441）で LSTM／GRU の `lstm_pointwise`・`lstm_hidden_backward`・`lstm_cell_backward`・
-//!   `gru_pointwise`・`gru_backward` を [`RocmRnnCell`](crate::RocmRnnCell) へ結線した。結線の本体
-//!   （rank・形状検査、空入力の CPU 委譲、起動前検証）は子モジュール `rnn_cell`（`ops/rnn_cell.rs`）に
-//!   置き、本ファイルのメソッドは 1 行で委譲する。ROCm 非搭載は `DeviceUnavailable`（`Unsupported` ではない）。
-//! - R7（#3438）で `pad`・`im2col`・`col2im`・`max_pool2d`・`avg_pool2d`・`adaptive_avg_pool2d` を
-//!   HIPRTC カーネル（`RocmConstantPad`・`RocmIm2col`・`RocmPooling`）へ結線した。結線の本体
-//!   （shape 再検査・空出力の早期リターン・HIP に触れる前の `Unsupported` 確定・engine 分岐）は子モジュール
-//!   `conv_pool`（`ops/conv_pool.rs`）に置き、本ファイルのメソッドは 1 行で委譲する。avg の dilation ≠ 1 と
-//!   サイズ上限超過は `Unsupported`（ホスト参照実装へのフォールバック合図）。
-//! - R12（#3443）でデバイス常駐 KV の `paged_kv_append`・`paged_attention_forward` を [`RocmPagedKv`](crate::RocmPagedKv)
-//!   へ結線した。結線の本体（ハンドル downcast・tensor-core 共通検証・空入力・engine 分岐）は子モジュール
-//!   `paged_kv`（`ops/paged_kv.rs`）に置き、本ファイルのメソッドは 1 行で委譲する。被覆計画の「shfl を使う 1 か所」は
-//!   現行 CUDA ソースと一致せず（カーネル本体に shuffle なし）、`WarpGeometry` は使わない。`f64` アキュムレータ契約は
-//!   該当しない（f32 の逐次和）。`_tracked` 版は trait 既定の委譲のまま。ROCm 非搭載は `DeviceUnavailable`。
+//! - `*_tracked` と `gemm_resident_rhs_act` は trait 既定のまま継承する。`gemm_bias_act` の専用化は
+//!   性能だけの差のため行わない。
 //! - 常駐チェーンの CrossEntropy 4 フック（`cross_entropy_loss_device_tracked`・
-//!   `cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`。#4366）は本実装では
-//!   オーバーライドせず、trait 既定の `Unsupported` を継承する。`memory_ops()` が `None` のため
-//!   `DeviceParamStore` を作れず（常駐経路を開くのは別承認）、チェーンの他の部品（MSE・ReLU マスク・
-//!   dW・d_input・`synchronize_device`）も既定のままで、CE カーネルだけ書いても呼ばれないため。
-//!   記録は `docs/compat-gpu-fit-entry-decision.md` §10。ホストへ黙って落ちる退行は
+//!   `cross_entropy_loss_backward_device_tracked` と各 `_into_tracked`）は trait 既定の `Unsupported` を
+//!   継承する。`memory_ops()` が `None` のため `DeviceParamStore` を作れず（常駐経路を開くのは別承認）、
+//!   チェーンの他の部品も既定のままで、CE カーネルだけ書いても呼ばれないため。記録は
+//!   `docs/compat-gpu-fit-entry-decision.md` §10。ホストへ黙って落ちる退行は
 //!   `tests/cross_entropy_device_absent.rs` が検出する。
-//! - R11（#3442）で GEMM 派生 4 メソッド（`gemm_resident_rhs`・`gemm_resident_lhs`・
-//!   `gemm_fp32_strict_into`・`linear_forward_device`）を融合 GEMM カーネル（`RocmGemmBiasAct`）へ結線した。
-//!   結線の本体（ハンドル判別・形状検査・退化形状・engine 分岐）は子モジュール `gemm_derived`
-//!   （`ops/gemm_derived.rs`）に置き、本ファイルのメソッドは 1 行で委譲する。`gemm_resident_rhs_act` と
-//!   `*_tracked` は既定のまま継承する（`gemm_bias_act` の専用化は性能だけの差のため見送り）。
-//! - facade の `resolve_ops`／`available_devices` へは `RocmDeviceProvider` 経由で結線済み（#3853）。
 
 use std::cell::RefCell;
 use std::rc::Rc;

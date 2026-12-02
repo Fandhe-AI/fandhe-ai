@@ -1,4 +1,4 @@
-//! HIP ランタイムの動的ロードと呼び出し（`libloading`。第 12 区分）。
+//! HIP ランタイムの動的ロードと呼び出し（`libloading`）。
 //!
 //! 役割: `libamdhip64` を実行時に開き、必須シンボルを解決して保持する。`lib.rs` の
 //! `is_available`・`gemm.rs`・`module.rs` から呼ばれる。ビルド時リンク（`#[link]`）は使わないため
@@ -16,10 +16,10 @@
 //! 出典: Linux の候補は `libamdhip64.so`（ROCm 公式文書のリンク例 `-lamdhip64`。
 //! <https://rocm.docs.amd.com/projects/HIP/en/latest/faq.html>）のみ。版付き soname と
 //! Windows の DLL 名は一次資料で確認できなかったため採用しない（Windows・macOS は空配列）。
-//! 各関数のシグネチャは HIP 公式 API リファレンス
+//! シグネチャは HIP 公式 API リファレンス
 //! （<https://rocm.docs.amd.com/projects/HIP/en/latest/reference/hip_runtime_api_reference.html>）
 //! の C 宣言に基づく。`hipError_t` は 4 バイト enum として `c_int` で受け、0 を成功とする
-//! （実機での ABI 確認は #3159）。
+//! （実機での ABI 確認は未実施）。
 
 use crate::error::RocmError;
 use std::ffi::{c_char, c_uint, c_void};

@@ -1,5 +1,4 @@
-//! Conv2d の im2col／col2im の HIP カーネルソース（`backend-cuda::kernels_im2col` の移植。
-//! イシュー #3438・分解案 R7）。
+//! Conv2d の im2col／col2im の HIP カーネルソース（`backend-cuda::kernels_im2col` の移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_im2col_source`]）。呼び出し元は `im2col.rs`。
 //! 2 本のカーネルを 1 ソース（1 module）にまとめ、前置する `#define` は `BLOCK_DIM` のみ。
@@ -14,10 +13,9 @@
 //! - `im2col_f32` は「内部ならコピー・padding 位置なら `0.0`」だけの純コピーで算術を含まず、
 //!   CPU 参照（`backend-cpu::im2col`）と bit 一致する。
 //! - `col2im_f32` は重なり窓の加算順を `kh` 外側・`kw` 内側の row-major に固定し、`double` アキュムレータへ
-//!   逐次加算して最後に 1 回だけ `float` へ落とす（coding-rust.md「勾配の長軸縮約は f64」）。HIP は
-//!   `double` をネイティブに扱うので Metal の soft-f64 は要らない。加算のみで乗算がないため FMA 縮約の
+//!   逐次加算して最後に 1 回だけ `float` へ落とす（coding-rust.md「勾配の長軸縮約は f64」）。加算のみで乗算がなく FMA 縮約の
 //!   余地はなく、`__builtin_fmaf` を使う箇所はない。本体先頭の `#pragma clang fp contract(off)` は、
-//!   将来の編集で暗黙 FMA が入るのを止める予防策（R2 と同じ）。
+//!   将来の編集で暗黙 FMA が入るのを止める予防策。
 //! - 座標計算は `long long` で行い、剰余を取る**前**に符号を判定する（C の負数 `%` の符号曖昧性を避ける）。
 //!
 //! # REQ-8

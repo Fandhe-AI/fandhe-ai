@@ -1,13 +1,12 @@
 //! ROCm 線形代数（`inv`・`solve`・`det`・`cholesky`・`qr`・`eigh`）の内部 opt-in ゲート・入力検証・
-//! ホスト後処理・実行器（イシュー #3444・親 #3150・設計判断記録 `docs/backend-gpu-linalg-decision.md`
-//! §3〜§7・§10。`backend-cuda::linalg` の移植）。
+//! ホスト後処理・実行器（`backend-cuda::linalg` の移植。設計判断記録 `docs/backend-gpu-linalg-decision.md`
+//! §3〜§7・§10）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! - ゲート [`gpu_linalg_enabled`]（既定 OFF）は、将来 `BackendOps` へ結線する層（R0 #3431 の
-//!   `RocmBackendOps`。本 Issue 時点では未マージ）が `Unsupported`／実行の分岐に使う。OFF のとき
-//!   `Var` 側がホスト `f64` 参照実装へフォールバックする既存契約を保つ。CUDA 側ゲートとは別の
-//!   `static`。
+//! - ゲート [`gpu_linalg_enabled`]（既定 OFF）は、`BackendOps` へ結線する層（現状 `RocmBackendOps` は
+//!   未結線）が `Unsupported`／実行の分岐に使う想定。OFF のとき `Var` 側がホスト `f64` 参照実装へフォールバックする
+//!   既存契約を保つ。CUDA 側ゲートとは別の `static`。
 //! - [`RocmLinalgLu::new`]・[`RocmLinalgFactor::new`] が `kernels_linalg*.rs` のソースを HIPRTC で
 //!   コンパイル・ロードし、`run_*_f32` が「検証 → `f32`→`f64` 変換 → H2D → 起動 → 同期 → D2H →
 //!   ホスト後処理 → 1 回だけ `as f32`」を行う（設計記録 §4。内部は全経路 `f64`）。
@@ -17,7 +16,7 @@
 //! # 公開範囲
 //!
 //! 本モジュールは crate 内 `pub` で、facade は `backend-rocm` に依存するが本モジュールを再エクスポート
-//! しない（`facade_does_not_reexport_backend_rocm_items` で固定。#3852）。
+//! しない（`facade_does_not_reexport_backend_rocm_items` で固定）。
 //!
 //! # 初期化と fail-closed（A04・A08）
 //!

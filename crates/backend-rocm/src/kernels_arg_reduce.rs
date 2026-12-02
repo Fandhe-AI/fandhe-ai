@@ -1,14 +1,12 @@
-//! `argmax`／`argmin`（全軸・単一軸）の HIP カーネルソース（`backend-cuda::kernels_arg_reduce` の
-//! 逐語移植。イシュー #3434・分解案 R3）。
+//! `argmax`／`argmin`（全軸・単一軸）の HIP カーネルソース（`backend-cuda::kernels_arg_reduce` の逐語移植）。
 //!
 //! 役割: HIPRTC へ渡すソースの唯一の生成元（[`render_arg_reduce_source`]）。呼び出し元は
 //! `arg_reduce.rs`。6 本のカーネル（{argmax, argmin} × {axis, all_partial, all_finalize}）を 1 ソース
 //! （1 module）にまとめ、`#define BLOCK_DIM` だけを前置する。
 //!
 //! # wave 幅非依存
-//! 本カーネル群は shfl・warp 内通信・shared memory を使わず、スレッドごとに独立して逐次走査する。
-//! wave 幅マクロ（`WarpGeometry`）は注入せず、CUDA 版を逐語移植してよい（wave32／wave64 の両方で
-//! そのまま正しい）。
+//! shfl・warp 内通信・shared memory を使わず、スレッドごとに独立して逐次走査する。wave 幅マクロ
+//! （`WarpGeometry`）は注入せず、wave32／wave64 の両方でそのまま正しい。
 //!
 //! # 走査契約（`backend-cpu::reduction::{arg_slice, axis_arg_reduce}` と同一）
 //! 厳密比較のみ（`v > best` / `v < best`）で更新するためタイは最初の添字が勝つ。NaN は無視し
@@ -18,10 +16,9 @@
 //! 1 段目: スレッド `t` が連続チャンク `[t*chunk_len, min((t+1)*chunk_len, numel))` を昇順走査し
 //! `pval[t]`／`pidx[t]`（非 NaN 要素が無ければ `pidx[t] = -1`）を書く。2 段目: 単一スレッドが
 //! `0..num_chunks` を昇順・厳密比較のみで結合する（チャンクが連続・昇順のためタイは必ず最小添字が
-//! 勝つ。結合律により単一走査と同じ結果）。チャンク計画 `arg_all_plan` はホスト側
-//! （`arg_reduce.rs`）で決める。
+//! 勝つ）。チャンク計画 `arg_all_plan` はホスト側（`arg_reduce.rs`）で決める。
 //!
-//! 丸めを伴わない添字選択のため `f64` アキュムレータ契約・FMA の対象外（`double` を使わない）。
+//! 丸めを伴わない添字選択のため `f64` アキュムレータ契約・FMA の対象外。
 //!
 //! # REQ-8
 //! 手動境界チェック（`idx < total`／`t < num_chunks`／`blockIdx.x == 0 && threadIdx.x == 0`）を
