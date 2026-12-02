@@ -81,9 +81,8 @@ pub enum OpError {
     UnsupportedDataType { op: &'static str, to: i64 },
 
     /// `Reshape`／`Squeeze` の shape 指定（`-1` の複数指定・非 1 次元への squeeze 等）が
-    /// ONNX 仕様上不正（TASK-7.3b・#83）。`op` は発生元オペ名（`"Reshape"`／`"Squeeze"`）で、
-    /// `Display` 実装が固定で `Reshape:` を名乗り `Squeeze` 由来のエラーを誤診断させるのを防ぐ
-    /// （PR #275 レビュー指摘）。
+    /// ONNX 仕様上不正。`op` は発生元オペ名（`"Reshape"`／`"Squeeze"`）で、
+    /// `Display` 実装が固定で `Reshape:` を名乗り `Squeeze` 由来のエラーを誤診断させるのを防ぐ。
     InvalidReshapeSpec {
         op: &'static str,
         reason: &'static str,

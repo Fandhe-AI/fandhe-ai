@@ -162,11 +162,9 @@ pub fn squeeze<T: Element>(x: &Tensor<T>, axes: Option<&[i64]>) -> Result<Tensor
 
 /// `Transpose(data, perm=None)`: `perm` が指す軸順へ並べ替える。
 /// `perm` 省略時は軸順を逆転する（ONNX Transpose 仕様の既定動作）。
-/// N 階一般対応は `tensor-core::Tensor::permute`（イシュー #274 で追加。zero-copy な
-/// shape／strides 並べ替え）に委譲し、出力契約（呼び出し元に返す新規テンソルは
-/// contiguous）を保つため `.contiguous()` で実体化する（`tensor-core::Tensor::transpose`
-/// は 2 軸交換のみ対応のため、以前は本モジュール内の手書き `permute_copy` で
-/// N 階対応を補っていたが、`permute` 追加によりそちらへ置換した）。
+/// N 階一般対応は `tensor-core::Tensor::permute`（zero-copy な shape／strides 並べ替え）に
+/// 委譲し、出力契約（返す新規テンソルは contiguous）を保つため `.contiguous()` で実体化する
+/// （`tensor-core::Tensor::transpose` は 2 軸交換のみ対応）。
 pub fn transpose<T: Element>(x: &Tensor<T>, perm: Option<&[i64]>) -> Result<Tensor<T>, OpError> {
     let rank = x.rank();
     let resolved_perm: Vec<usize> = match perm {
@@ -181,10 +179,8 @@ pub fn transpose<T: Element>(x: &Tensor<T>, perm: Option<&[i64]>) -> Result<Tens
 /// ONNX Transpose 仕様の `perm` は `[0, rank)` の値のみを許容し、`Gather`／
 /// `Unsqueeze`／`Concat`／`Slice` の `axis` 属性のような負値ラップアラウンドは
 /// 仕様上定義されていない。そのため他オペと共有する [`normalize_axis`]（負値を
-/// `axis + rank` へ正規化する）は使わず、ここでは非負値のみを受理する
-/// （PR #275 Cursor Bugbot 指摘: 負の perm を正規化すると、不正なモデル
-/// （負インデックスを含む perm）が別の妥当な transpose として黙って実行され、
-/// エラーとして拒否されなくなる）。
+/// `axis + rank` へ正規化する）は使わず、非負値のみを受理する（負の perm を正規化すると、
+/// 不正なモデルが別の妥当な transpose として黙って実行され、拒否されなくなる）。
 fn validate_perm(perm: &[i64], rank: usize) -> Result<Vec<usize>, OpError> {
     if perm.len() != rank {
         return Err(OpError::LengthMismatch {
@@ -339,7 +335,7 @@ mod tests {
     #[test]
     fn squeeze_explicit_empty_axes_drops_all_size_one() {
         // ONNX Squeeze-13: axes 入力が明示的に空でも「軸指定なし」と同様に
-        // size 1 の全次元を削除する（PR #275 レビュー指摘）。
+        // size 1 の全次元を削除する。
         let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[1, 2, 1, 3]).unwrap();
         let y = squeeze(&t, Some(&[])).unwrap();
         assert_eq!(y.shape(), &[2, 3]);
@@ -414,8 +410,7 @@ mod tests {
         ));
     }
 
-    /// PR #275 Cursor Bugbot 指摘: `perm` の負値を `axis + rank` へ正規化して
-    /// 受理してしまうと、不正なモデル（負インデックスを含む perm）が別の妥当な
+    /// `perm` の負値を `axis + rank` へ正規化して受理してしまうと、不正なモデル（負インデックスを含む perm）が別の妥当な
     /// transpose として黙って実行されてしまう。ONNX Transpose 仕様は `perm` に
     /// `[0, rank)` の値のみを要求するため、負値は無条件でエラーとする。
     #[test]

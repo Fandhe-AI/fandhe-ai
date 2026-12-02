@@ -24,7 +24,7 @@ use super::error::OpError;
 /// 0 になり `batch` 込みの検査を素通りするが、`matmul` 本体はバッチループ内の
 /// ストライド計算（`a_mat_stride = m * k` 等）でバッチに依存しない `m*k`・`k*n`・`m*n`
 /// を直接使うため、ここで別途あふれを検査しないとバッチ次元が空かつ行列次元が巨大な
-/// 入力で debug ビルド時にオーバーフロー panic しうる（PR #276 Bugbot 指摘）。
+/// 入力で debug ビルド時にオーバーフロー panic しうる。
 fn checked_matmul_element_counts(
     batch_shape: &[usize],
     m: usize,
@@ -108,7 +108,7 @@ pub fn matmul(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, OpError> 
     // 含みうる）を無条件に `reshape` すると `ShapeError::NonContiguousReshape` を誤って
     // 返しうるため、形状変更が不要な場合は元のテンソルをそのまま使う。1-D 側も
     // `broadcast_to` 由来の非 contiguous view（stride 0）でありうるため、`unsqueeze` と
-    // 同様に `contiguous()` してから `reshape` する（PR #276 レビュー指摘）。
+    // 同様に `contiguous()` してから `reshape` する。
     let a_r = if a_expanded_lhs {
         a.contiguous().reshape(&a_shape).map_err(OpError::from)?
     } else {
@@ -168,8 +168,7 @@ pub fn matmul(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, OpError> 
     // しかし `checked_numel`（tensor-core）は積が 0 になる巨大形状（例: `batch_shape`
     // に `usize::MAX` を含み `m`/`n` が 0）を正規に許容するため、`batch` をそのまま
     // ループ境界に使うと空データにもかかわらず `usize::MAX` 回反復してハングしうる
-    // （softmax と同型のハング。PR #276 Bugbot 指摘を踏まえ、レビューが未指摘だった
-    // この経路も同一方針で早期リターンする。OWASP A03。`.claude/rules/security.md`）。
+    // （softmax と同型のハングのため早期リターンする。OWASP A03。`.claude/rules/security.md`）。
     if out_len == 0 {
         let mut out_shape = batch_shape;
         if !a_expanded_lhs {
@@ -313,7 +312,7 @@ mod tests {
 
     #[test]
     fn matmul_1d_vector_times_matrix_accepts_non_contiguous_broadcast_input() {
-        // PR #276 レビュー指摘: broadcast_to 由来の非 contiguous な rank-1 入力
+        // broadcast_to 由来の非 contiguous な rank-1 入力
         // （stride 0）でも、内部で `contiguous()` してから `reshape` するため
         // `ShapeError::NonContiguousReshape` を誤って返さないことを確認する。
         let scalar = Tensor::<f32>::new(vec![2.0], &[]).unwrap();
@@ -393,7 +392,7 @@ mod tests {
         // batch=0（空バッチ次元）だと batch を含む積（batch*m*k 等）はすべて 0 になり
         // あふれ検査を素通りするが、`matmul` 本体のストライド計算（`a_mat_stride = m*k`
         // 等）は batch に依存しない生の m*k を使うため、これ単体を検査しないと空バッチ
-        // かつ巨大な行列次元で見逃す（PR #276 Bugbot 指摘）。
+        // かつ巨大な行列次元で見逃す。
         let err = checked_matmul_element_counts(&[0], usize::MAX / 2 + 1, 2, 1).unwrap_err();
         assert!(matches!(err, OpError::MatMulElementCountOverflow));
     }
@@ -402,8 +401,7 @@ mod tests {
     fn matmul_end_to_end_rejects_empty_batch_with_huge_matrix_dims() {
         // `checked_matmul_element_counts` の検査だけでなく `matmul` 本体を通し、空
         // バッチ・巨大行列次元の入力が実体化前にオーバーフロー拒否されることを確認する
-        // （debug ビルドの `a_mat_stride = m * k` パニックを未然に防ぐ経路。
-        // PR #276 Bugbot 指摘）。
+        // （debug ビルドの `a_mat_stride = m * k` パニックを未然に防ぐ経路）。
         let a = Tensor::<f32>::new(Vec::new(), &[0, usize::MAX / 2 + 1, 2]).unwrap();
         let b = Tensor::<f32>::new(Vec::new(), &[0, 2, 1]).unwrap();
         let err = matmul(&a, &b).unwrap_err();
@@ -415,8 +413,7 @@ mod tests {
         // `checked_numel`（tensor-core）が積 0 になる巨大形状（`batch_shape` に
         // `usize::MAX` を含み `m`/`n` が 0）を許容するため、`out_len == 0` の
         // ガードなしでは `for bi in 0..batch` が `usize::MAX` 回反復してハングしうる
-        // （softmax と同型のハング。advisor 指摘によりレビュー未指摘経路も同一方針で
-        // 早期リターンする）。
+        // （softmax と同型のハングのため早期リターンする）。
         let a = Tensor::<f32>::new(Vec::new(), &[usize::MAX, 0, 1]).unwrap();
         let b = Tensor::<f32>::new(Vec::new(), &[usize::MAX, 1, 0]).unwrap();
         let y = matmul(&a, &b).unwrap();

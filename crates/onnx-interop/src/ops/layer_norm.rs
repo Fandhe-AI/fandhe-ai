@@ -1,21 +1,15 @@
-//! ONNX `LayerNormalization`（opset-17）オペ（TASK-7.3d・#85）。
+//! ONNX `LayerNormalization`（opset-17）オペ。
 //!
-//! `axis`（ONNX 負軸表記対応）以降の trailing 次元群（`X.shape[axis..]`）を
-//! 正規化集合として、集合ごとに平均・分散（母分散。除数は集合の要素数
-//! `inner_size`。ddof=0）を計算し `Y = (X - mean) / sqrt(var + epsilon) * Scale + B`
-//! を返す。`Scale`／`B`（`B` は省略可）は正規化集合の shape
-//! （`X.shape[axis..]`）へ [`Tensor::broadcast_to`] でブロードキャストする
+//! `axis`（ONNX 負軸表記対応）以降の trailing 次元群（`X.shape[axis..]`）を正規化集合として、
+//! 集合ごとに平均・分散（母分散。除数は集合の要素数 `inner_size`。ddof=0）を計算し
+//! `Y = (X - mean) / sqrt(var + epsilon) * Scale + B` を返す。`Scale`／`B`（`B` は省略可）は
+//! 正規化集合の shape へ [`Tensor::broadcast_to`] でブロードキャストする
 //! （`gemm.rs` の `C` 引数と同じ委譲パターン）。
 //!
-//! ONNX 仕様が定義する任意出力 `Mean`／`InvStdDev`（学習時の逆伝播用）と
-//! `stash_type` 属性（本クレートは `f32` 単一 dtype 実装のため実質無効）は
-//! 本関数のスコープ外（イシュー #85 計画のスコープ外節・#274 へ追記候補）。
-//! ONNX proto デコード・グラフ実行エンジンとの結線は本モジュールの責務外
-//! （`ops/mod.rs` ドキュメンテーションコメント参照。#78/#274 待ち）。
-//!
-//! codegen 経路の `sanitize_ident`・絶対パス埋め込み要件（TASK-7.3 spec）は
-//! codegen 方式採用時のみ該当し、本関数は純粋関数（インタープリタ向け）
-//! であり該当しない。
+//! 任意出力 `Mean`／`InvStdDev` と `stash_type` 属性（`f32` 単一 dtype のため実質無効）は
+//! 対象外。ONNX proto デコード・グラフ実行との結線は本モジュールの責務外
+//! （`ops/mod.rs` 参照）。codegen 経路の `sanitize_ident`・絶対パス埋め込み要件は
+//! 本関数が純粋関数（インタープリタ向け）のため該当しない。
 
 use fandhe_ai_tensor_core::Tensor;
 
@@ -42,24 +36,18 @@ impl Default for LayerNormAttrs {
 /// `LayerNormalization(x, scale, bias?)` を計算する。
 ///
 /// - `axis` は `x` の rank に対して正規化する（範囲外は [`OpError::AxisOutOfRange`]）。
-///   正規化後の軸が範囲内でも正規化集合（`x.shape()[axis..]`）の要素数積が 0
-///   （例: `shape=[2,0], axis=1`）の場合は分散の除数 0 割りを避けるため
-///   [`OpError::EmptyNormalizedSet`] を返す。
-/// - `epsilon` は非有限値（`NaN`／`inf`）を [`OpError::InvalidEpsilon`] で拒否する。
-///   `epsilon` はモデル属性（外部入力）であり、`Div`/`Sqrt` が実行時データに対して
-///   採る IEEE 754 透過方針（`arith.rs`）とは異なり、非有限な属性値は分散計算全体を
-///   静かに `NaN`／`inf` へ汚染するため事前検査で弾く（OWASP A03。`security.md`）。
-///   負値・0 は ONNX 仕様上明示的に禁止されていないため許容し、透過する
-///   （通常入力では `var + epsilon >= 0` が成り立つが、異常な負 `epsilon` で
-///   `sqrt` が `NaN` を返す場合は `Div`/`Sqrt` と同じ IEEE 754 透過方針に従う）。
-/// - `scale`／`bias` は正規化集合の shape（`x.shape()[axis..]`）へ
-///   [`Tensor::broadcast_to`] でブロードキャストする（不可の場合 [`OpError::Shape`]）。
-///   `bias` を省略した場合はバイアス項なし（`+ 0`）として扱う。
-/// - 正規化統計（平均・分散）は `f64` アキュムレータで計算し、統計値の書き出し
-///   でのみ 1 回 `f32` へ downcast する（`.claude/rules/coding-rust.md` の
-///   正規化統計契約。イシュー #2078・PR #2223 codex-review 再指摘を受け、
-///   `crate::onnx::autograd::LayerNormFn::backward` の統計再計算と同一契約へ
-///   統一した。正規化本体の乗加算（`mul_add`）は従来どおり `f32`）。
+///   正規化集合（`x.shape()[axis..]`）の要素数積が 0（例: `shape=[2,0], axis=1`）の場合は
+///   分散の 0 除算を避けるため [`OpError::EmptyNormalizedSet`] を返す。
+/// - `epsilon` の非有限値（`NaN`／`inf`）は [`OpError::InvalidEpsilon`] で拒否する。
+///   属性（外部入力）の非有限値は分散計算全体を静かに汚染するため事前検査で弾く
+///   （OWASP A03。`security.md`）。負値・0 は ONNX 仕様上禁止されていないため許容し、
+///   `sqrt` が `NaN` を返しても `Div`/`Sqrt` と同じ IEEE 754 透過方針（`arith.rs`）に従う。
+/// - `scale`／`bias` は正規化集合の shape へ [`Tensor::broadcast_to`] でブロードキャストする
+///   （不可の場合 [`OpError::Shape`]）。`bias` 省略時はバイアス項なし（`+ 0`）。
+/// - 正規化統計（平均・分散）は `f64` アキュムレータで計算し、統計値の書き出しでのみ 1 回
+///   `f32` へ downcast する（`.claude/rules/coding-rust.md` の正規化統計契約。
+///   `crate::onnx::autograd::LayerNormFn::backward` の統計再計算と同一）。正規化本体の
+///   乗加算（`mul_add`）は `f32`。
 pub fn layer_normalization(
     x: &Tensor<f32>,
     scale: &Tensor<f32>,
@@ -123,18 +111,12 @@ pub fn layer_normalization(
     for o in 0..outer_size {
         let block = &x_slice[o * inner_size..(o + 1) * inner_size];
 
-        // 正規化統計（平均・分散）は `f64` アキュムレータで統一する
-        // （`.claude/rules/coding-rust.md` の正規化統計契約。イシュー #2078・
-        // PR #2223 codex-review 指摘 discussion_r4072652847 系の再指摘を受け、
-        // `crates/onnx-interop/src/onnx/autograd.rs::LayerNormFn::backward`
-        // と同じ f64 統計契約へ本関数〈forward〉も揃える。二乗和は要素を
-        // 先に f64 へ昇格してから二乗する）。統計値の書き出しのみ 1 回
-        // `f32` へ downcast し、正規化本体（`normalized = (x - mean) * inv_std`
-        // の `mul_add` 合成）は従来どおり `f32` のまま行う（matmul 系 FMA 契約
-        // とは独立の軸のため不変）。`sum * (1/n)` ではなく `sum / n` の直接除算を
-        // 使う（レビュー指摘: Cursor Bugbot。丸められた逆数を乗じると mean が
-        // 厳密には `sum / n` と一致しない場合があり、backward 側の再計算
-        // （同じ `n_f64` 直接除算）との統計値一致契約が崩れるため）。
+        // 正規化統計（平均・分散）は `f64` アキュムレータで統一する（`.claude/rules/
+        // coding-rust.md` の正規化統計契約。`onnx/autograd.rs::LayerNormFn::backward` の
+        // 統計再計算と同じ契約）。二乗和は要素を先に f64 へ昇格してから二乗し、統計値の
+        // 書き出しのみ 1 回 `f32` へ downcast する。正規化本体の `mul_add` は `f32`。
+        // `sum * (1/n)` ではなく `sum / n` の直接除算を使うのは、丸められた逆数だと mean が
+        // `sum / n` と一致せず、backward 側の再計算との統計値一致契約が崩れるため。
         let mean_f64: f64 = block.iter().map(|&v| v as f64).sum::<f64>() / n_f64;
 
         let mut sq_acc = 0f64;
@@ -151,9 +133,8 @@ pub fn layer_normalization(
         let out_block = &mut out[o * inner_size..(o + 1) * inner_size];
         for i in 0..inner_size {
             let normalized = (block[i] - mean) * inv_std;
-            // Scale 乗算・Bias 加算も分散計算の二乗差累積（上記）と同じ乗算加算
-            // パターンのため、FMA 契約統一方針（`coding-rust.md`）に従い
-            // `mul_add` で統一する（レビュー指摘 #85: ファイル内の一貫性）。
+            // Scale 乗算・Bias 加算も分散計算と同じ乗算加算パターンのため、FMA 契約統一方針
+            // （`coding-rust.md`）に従い `mul_add` で統一する。
             out_block[i] = match bias_slice {
                 Some(bs) => normalized.mul_add(scale_slice[i], bs[i]),
                 None => normalized * scale_slice[i],
@@ -168,9 +149,9 @@ pub fn layer_normalization(
 mod tests {
     use super::*;
 
-    /// テスト専用のスカラー参照実装。本体実装（`mul_add` 累積・ブロードキャスト経路）
-    /// とは独立した素朴なループで平均・分散・正規化を再計算し、実装バグの見落としを
-    /// 防ぐ（`coding-rust.md` の許容誤差方針・イシュー #85 計画 Step 2）。
+    /// テスト専用のスカラー参照実装。本体（`mul_add` 累積・ブロードキャスト経路）とは独立した
+    /// 素朴なループで平均・分散・正規化を再計算し、実装バグの見落としを防ぐ
+    /// （`coding-rust.md` の許容誤差方針）。
     fn reference_layer_norm(
         x: &[f32],
         normalized_shape: &[usize],
@@ -373,9 +354,8 @@ mod tests {
     #[test]
     fn outer_size_zero_produces_empty_output() {
         // shape=[0,4], axis=1 -> outer_size=0（正規化対象ブロックが 0 件）・
-        // inner_size=4（正規化集合自体は空でないため EmptyNormalizedSet 対象外）。
-        // ループが 1 度も実行されないため 0 除算は発生せず、shape=[0,4] の空
-        // テンソルがそのまま返ることを確認する（レビュー指摘 #85: エッジケース）。
+        // inner_size=4（正規化集合は空でないため EmptyNormalizedSet 対象外）。
+        // ループが実行されず 0 除算も起きないため、空テンソルがそのまま返ることを確認する。
         let x = Tensor::<f32>::zeros(&[0, 4]).unwrap();
         let scale = Tensor::<f32>::new(vec![1.0, 1.0, 1.0, 1.0], &[4]).unwrap();
         let attrs = LayerNormAttrs {
@@ -390,8 +370,7 @@ mod tests {
     fn scale_bias_degenerate_shape_broadcasts_across_outer_normalized_dim() {
         // 正規化集合 shape[axis..] = [3,4] に対し Scale/Bias を縮退形状 [4]
         // （先頭次元 3 を暗黙拡張）で与えるケース。`Tensor::broadcast_to` の
-        // 単方向ブロードキャストで [3,4] へ拡張されることを確認する
-        // （レビュー指摘 #85: 縮退形状ブロードキャストの直接カバレッジ）。
+        // 単方向ブロードキャストで [3,4] へ拡張されることを確認する。
         let data: Vec<f32> = (0..24).map(|v| v as f32).collect();
         let x = Tensor::<f32>::new(data.clone(), &[2, 3, 4]).unwrap();
         // rank 縮退（先頭次元の暗黙拡張）ケース。

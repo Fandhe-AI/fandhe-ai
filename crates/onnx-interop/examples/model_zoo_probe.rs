@@ -1,25 +1,18 @@
-//! ONNX Model Zoo（onnx/models）が公開する第三者モデルに対する import 実証
-//! example（イシュー #2081・REQ-7）。
+//! ONNX Model Zoo（onnx/models）が公開する第三者モデルに対する import 実証 example。
 //!
-//! `crates/onnx-interop/tests/model_zoo_parity.rs`（tier B ignored テスト）が
-//! 検証する同じ経路（`decode → build_graph → run`）を、CLI として単体実行できる
-//! 形で切り出したもの。CI では実行しない（第三者モデルは `#[ignore]`
-//! テストと同じく `ONNX_INTEROP_MODEL_ZOO_DIR` 配下の非コミット fixture を
-//! 前提とするため）。用途は 2 つ:
+//! `crates/onnx-interop/tests/model_zoo_parity.rs`（tier B ignored テスト）と同じ
+//! 経路（`decode → build_graph → run`）を CLI として単体実行する。CI では実行しない
+//! （`ONNX_INTEROP_MODEL_ZOO_DIR` 配下の非コミット fixture が前提）。用途は 2 つ:
 //!
-//! 1. Model Zoo モデルの decode／`build_graph` 到達性・op ヒストグラムを
-//!    人手で確認する調査ツール
-//! 2. `docs/onnx-model-zoo-parity.md` の期待値表（`RunExpectation`）を
-//!    実装 HEAD に合わせて再プローブするための再現手順
+//! 1. Model Zoo モデルの decode／`build_graph` 到達性・op ヒストグラムの調査
+//! 2. `docs/onnx-model-zoo-parity.md` の期待値表（`RunExpectation`）の再プローブ
 //!
-//! 引数にはモデルディレクトリ（`<dir>/<basename>.onnx` と
-//! `<dir>/test_data_set_0/` を含む Model Zoo 配布形式そのまま）を渡す。
-//! 出力: opset・node／initializer 数・入出力名・op ヒストグラム・実行結果
-//! （REQ-7 事前固定式 `abs_err / (|ref| + 1e-6) <= 1e-3` による max 相対誤差、
-//! または `UnsupportedOp` エラー）。
+//! 引数はモデルディレクトリ（`<dir>/<basename>.onnx` と `<dir>/test_data_set_0/`
+//! を含む Model Zoo 配布形式）。出力は opset・node／initializer 数・入出力名・
+//! op ヒストグラム・実行結果（REQ-7 事前固定式 `abs_err / (|ref| + 1e-6) <= 1e-3`
+//! による max 相対誤差、または `UnsupportedOp`）。
 //!
-//! 本番経路（`fandhe_ai_onnx_interop` の公開 API）ではないため `unwrap` は
-//! 使わず `Result` 経由でプロセス終了コードへ反映する。
+//! 本番経路ではないため `unwrap` は使わず `Result` 経由で終了コードへ反映する。
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -47,15 +40,11 @@ const MAX_READ_BYTES: u64 = 1024 * 1024 * 1024;
 /// サイズ上限を検査してからファイル全体を読み込む（A03 対策の共通経路）。
 /// `.onnx`・`input_0.pb`・`output_0.pb` の 3 箇所すべてがこの関数を経由する。
 ///
-/// `std::fs::metadata(path)` でサイズ検査した後に `std::fs::read(path)` で
-/// パスを再度開くと、両呼び出しの間にファイル（または symlink 先）を
-/// 差し替えられて上限検査を迂回される TOCTOU が生じる（codex-review 指摘・
-/// PR #2225）。検査対象と読み込み対象を同一の `File` ハンドルに固定するため、
-/// 一度だけ `open` し、そのハンドルに対して `metadata` 取得と
-/// `MAX_READ_BYTES + 1` バイトまでの読み込みを行う。実読込量が上限を
-/// 超えた場合は fail-closed で拒否する（`len` 事前検査と実読込量検査の
-/// 二重防御。事前の `len` が小さくても読み込み中にファイルが伸長される
-/// 可能性への保険を兼ねる）。
+/// `metadata(path)` の後に `read(path)` でパスを再度開くと、間に差し替えられて
+/// 上限検査を迂回される TOCTOU が生じる。そのため一度だけ `open` した同一
+/// `File` ハンドルで `metadata` 取得と `MAX_READ_BYTES + 1` バイトまでの読み込みを
+/// 行い、実読込量が上限を超えたら fail-closed で拒否する（読み込み中の伸長への
+/// 二重防御）。
 fn read_file_bounded(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     use std::io::Read;
 
@@ -221,13 +210,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| format!("run 結果に output '{output_graph_name}' が無い"))?;
             match value {
                 Value::F32(actual) => {
-                    // shape・非有限値・閾値超過はすべて Err で返す（`assert_req7`
-                    // 〈tests/model_zoo_parity.rs〉と同じ fail-closed 判定を
-                    // 切り出したもの。表示のみで `Ok(())` を返して REQ-7 判定を
-                    // 素通りさせない）。shape は要素数（slice 長）一致だけでは
-                    // 検出できない不一致（例: 期待 [1, 10] に対し実出力 [10]）を
-                    // 見逃さないよう、slice 化する前に Tensor の shape 自体を
-                    // 比較する（P2 指摘・Bugbot Low 指摘対応）。
+                    // shape・非有限値・閾値超過はすべて Err（`assert_req7` と同じ
+                    // fail-closed 判定）。shape は slice 化前に Tensor 自体を比較する。
                     let max_rel_err = check_req7(actual, &expected_tensor)?;
                     println!("run: Ok, max_rel_err={max_rel_err}");
                 }
@@ -238,8 +222,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // UnsupportedOp は本 example の想定内の到達点（tests/model_zoo_parity.rs
         // の `RunExpectation::UnsupportedOp` と同じ調査結果）であり Err にしない。
         Err(InterpError::UnsupportedOp(op)) => println!("run: UnsupportedOp({op:?})"),
-        // それ以外の実行エラーは表示のみで `Ok(())` を返さず Err として伝播する
-        // （非 0 終了コードへ反映。P2 指摘: 実行エラーが成功終了扱いになっていた）。
+        // それ以外の実行エラーは `Ok(())` を返さず Err として伝播する
+        // （非 0 終了コードへ反映）。
         Err(e) => return Err(format!("run: Err({e})").into()),
     }
 
@@ -247,19 +231,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// REQ-7 事前固定式（`abs_err / (|ref| + 1e-6) <= 1e-3`）で全要素を fail-closed
-/// 判定する（`tests/model_zoo_parity.rs::assert_req7` と同型の判定ロジック。
-/// テスト側は `panic!` で失敗を示すが、本 example はプロセス終了コードへ
-/// 反映するため `Result` で返す）。
+/// 判定する（`tests/model_zoo_parity.rs::assert_req7` と同型。テスト側は `panic!`、
+/// 本 example はプロセス終了コードへ反映するため `Result` で返す）。
 ///
-/// shape 不一致（rank・各軸長を含む完全一致）・非有限な `rel_err`（NaN・inf
-/// 入力を含む）・閾値超過はすべて `Err` として扱い、表示のみで `Ok` に丸めない
-/// （REQ-7・P2 指摘対応）。
-///
-/// `actual.shape() == expected.shape()` を slice 化より先に検査する。要素数
-/// （slice 長）のみの比較では、rank や各軸長が異なるが総要素数が一致する
-/// 誤出力（例: 期待 `[1, 10]` に対し実出力 `[10]`、または ONNX Model Zoo の
-/// 参照出力に典型的な `[1, 1000, 1, 1]` のような rank を持つ出力で軸が入れ替わる
-/// 誤出力）を見逃す（codex-review P2・Cursor Bugbot Low 指摘対応）。
+/// shape 不一致・非有限な `rel_err`（NaN・inf）・閾値超過はすべて `Err` とし、
+/// 表示のみで `Ok` に丸めない。shape は slice 化より先に比較する。要素数だけの
+/// 比較では、総要素数が同じで軸が異なる出力（期待 `[1, 10]` に実出力 `[10]` 等）を
+/// 見逃す。
 fn check_req7(actual: &Tensor<f32>, expected: &Tensor<f32>) -> Result<f32, String> {
     if actual.shape() != expected.shape() {
         return Err(format!(
@@ -274,10 +252,8 @@ fn check_req7(actual: &Tensor<f32>, expected: &Tensor<f32>) -> Result<f32, Strin
     let mut max_rel_err = 0.0f32;
     for (&a, &e) in actual.iter().zip(expected.iter()) {
         let rel_err = (a - e).abs() / (e.abs() + 1e-6);
-        // rel_err が非有限（NaN・inf）になる場合、`rel_err > 1e-3` は false 判定
-        // になり見逃されうる。fail-closed のため非有限は無条件で fail 扱いにし、
-        // max_rel_err も INFINITY として表示に反映する（テスト側 assert_req7 と
-        // 同じ扱い）。
+        // 非有限（NaN・inf）は `rel_err > 1e-3` が false になり見逃されるため、
+        // 無条件で fail 扱いにし max_rel_err も INFINITY にする。
         if rel_err.is_finite() {
             if rel_err > max_rel_err {
                 max_rel_err = rel_err;
