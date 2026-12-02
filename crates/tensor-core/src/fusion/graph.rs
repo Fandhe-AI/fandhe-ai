@@ -1,41 +1,28 @@
-//! 融合グラフの中間表現（IR）本体（TASK-12.1a・#161 設計の実装。#162）。
+//! 融合グラフの中間表現（IR）本体。
 //!
 //! `docs/fusion-graph-design.md` §2 の型スケッチをそのまま実装する。
-//! `fandhe_ai_autodiff::tape`（`crates/autodiff/src/tape.rs:35` 付近の
-//! `NodeId`／`Op`／`Tape`）と同型の「発生順 `Vec` 追記の DAG、入力は
-//! 常に自ノードより小さい ID」という構成を踏襲するが、本モジュールは
+//! `fandhe_ai_autodiff::tape`（`crates/autodiff/src/tape.rs:35` 付近の `NodeId`／`Op`／`Tape`）と同型の
+//! 「発生順 `Vec` 追記の DAG、入力は常に自ノードより小さい ID」という構成を踏襲するが、
 //! `autodiff` に依存せず `tensor-core` 内に閉じる（§2.5「配置」の決定）。
 //!
-//! [`FusionGraph::push`] は構築時に検証を先行させる
-//! （OWASP A03 観点。`.claude/rules/security.md`・設計書 §5）:
-//! 入力 `FusionNodeId` が既存ノードの範囲内にあること、elementwise
-//! binary（`Add`／`Mul`）のオペランド shape が一致すること、さらに
-//! elementwise（unary／binary いずれも）の出力 shape（呼び出し側が渡す
-//! `meta.shape`）が入力 shape と恒等であること（設計書 §2.3「elementwise
-//! の出力 shape は入力の shape フィールドだけを読めば求まる」恒等計算の
-//! 前提）を、ノードを追記する前に検査し、違反時は [`FusionGraphError`]
-//! で拒否する。呼び出し側（#163／#164）が誤った出力 shape を渡すバグを
-//! 構築時に検出する検証境界としての役割を担う。
+//! [`FusionGraph::push`] は構築時に検証を先行させる（OWASP A03。`.claude/rules/security.md`・設計書 §5）:
+//! 入力 `FusionNodeId` が既存ノードの範囲内であること、elementwise binary のオペランド shape が一致すること、
+//! elementwise の出力 shape（呼び出し側が渡す `meta.shape`）が入力 shape と恒等であること
+//! （設計書 §2.3）を、ノードを追記する前に検査し、違反時は [`FusionGraphError`] で拒否する。
+//! 呼び出し側が誤った出力 shape を渡すバグを構築時に検出する検証境界の役割を担う。
 
 use crate::dispatch::DType;
 use crate::error::ShapeError;
 
-/// 融合グラフのノード種別（設計書 §2.1・イシュー #586 で境界を再定義・
-/// #588 で `Sub`／`Div`／`Broadcast` を追加）。
+/// 融合グラフのノード種別（設計書 §2.1）。
 ///
-/// `BackendOps`（`crate::backend_ops::BackendOps`）の各メソッドと 1:1
-/// 対応させる: elementwise binary（`add`／`mul`／`sub`／`div`）・unary
-/// （`relu`／`exp`／`tanh`／`rsqrt`）に加え、reduction（`sum`／`max`）も
-/// **セグメント軸（`dim`）が一致する限り融合セグメント内に組み込める**
-/// （#586。RMSNorm／softmax のような `reduce → elementwise` 連鎖を単一
-/// セグメントで扱う土台。`detect.rs` の走査がセグメント軸の確定・一致
-/// 判定を担う）。`Broadcast` は縮約済みテンソルを元の行 shape へ論理拡張
-/// するノードで、reduction の出力を再びセグメント内の elementwise へ
-/// 合流させる（#588。「行方向 reduction → 派生スカラー → 同一行へ
-/// broadcast 適用」という RMSNorm／softmax 型の 2 パス構造を表現する
-/// ために必須）。`gemm` のみが常に融合境界ノード（融合セグメントに
-/// 組み込まず、そこで走査を打ち切る印として扱う。`detect.rs` 参照）で
-/// あり続ける。
+/// `BackendOps`（`crate::backend_ops::BackendOps`）の各メソッドと 1:1 対応させる: elementwise binary
+/// （`add`／`mul`／`sub`／`div`）・unary（`relu`／`exp`／`tanh`／`rsqrt`）に加え、reduction（`sum`／`max`）も
+/// **セグメント軸（`dim`）が一致する限り融合セグメント内に組み込める**（RMSNorm／softmax のような
+/// `reduce → elementwise` 連鎖を単一セグメントで扱う土台。セグメント軸の確定・一致判定は `detect.rs`）。
+/// `Broadcast` は縮約済みテンソルを元の行 shape へ論理拡張するノードで、reduction の出力を再びセグメント内の
+/// elementwise へ合流させる（RMSNorm／softmax 型の 2 パス構造の表現に必須）。`gemm` のみが常に融合境界ノード
+/// （走査を打ち切る印。`detect.rs` 参照）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FusionOp {
     /// リーフノード（グラフへの外部入力テンソル）。
