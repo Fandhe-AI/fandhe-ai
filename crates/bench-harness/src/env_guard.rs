@@ -1,61 +1,28 @@
-//! ベンチ実行前の環境ガード（イシュー #1264・親 #1263。トラッキング #1242・
-//! Phase 親 #1246）と、そのバックオフ再試行・`env_info` 自動記録
-//! （イシュー #1265）。
+//! ベンチ実行前の環境ガードと、そのバックオフ再試行・`env_info` 自動記録。
 //!
-//! ## 背景・目的
+//! 同一マシンで並走する他セッションの負荷は `ab::run_stability`
+//! （[`crate::ab::STABILITY_SPREAD_GATE`]）の安定性ゲートを不成立にするため、実行前の
+//! 環境確認を機械化する。設定型・取得・判定・結果型の API 層に加え、ガード不成立時の
+//! バックオフ再試行（[`RetryConfig`]・[`run_guard_with_retry`]／[`run_guard_with_retry_with`]）
+//! と `env_info` への記録（[`format_env_info_text`]）を提供する。結線は呼び出し側 example の責務。
 //!
-//! #1186／#1187（Metal 転置ルーティング A/B）は、同一マシンで並走する他
-//! セッションの負荷（`uptime` 実測 load average 3.4〜8.6・実行中の再上昇を
-//! `docs/perf/logs/metal-gemm-transpose-route-ab-1187/uptime_during_run4.txt`
-//! で確認）により `ab::run_stability`（[`crate::ab::STABILITY_SPREAD_GATE`]）の
-//! フェーズ 1 安定性ゲートが 4 試行とも不成立・`verdict=undetermined` のまま
-//! 終わった。環境状態の確認は手動記録（`docs/perf/logs/
-//! metal-gemm-transpose-route-ab-1187/env_info.txt`）に依存していた。
-//!
-//! 本モジュールは、その環境確認を機械化する **API 層**（設定型・取得・
-//! 判定・結果型。#1264）に加え、ガード不成立時のバックオフ再試行
-//! （[`RetryConfig`]・[`run_guard_with_retry`]／[`run_guard_with_retry_with`]）と
-//! `env_info` への自動記録（[`format_env_info_text`]）を提供する（#1265）。
-//! `examples/gemm_transpose_route_ab_bench.rs` への結線自体は本モジュールでは
-//! 行わず、呼び出し側 example の責務とする（本モジュールは I/O を伴う
-//! 実行前チェックのビルディングブロックに徹する）。
-//!
-//! ## 設計方針
-//!
-//! - **取得（I/O）と判定（純粋関数）を分離する**（[`EnvSample::collect`] と
-//!   [`EnvGuardConfig::evaluate`]）。`crates/backend-cpu/src/thread_limit.rs`
-//!   （`detect_big_cores` を cfg 分離し、判定ロジック〈`big_cores_from_sysctl`〉
-//!   を純粋関数化する設計）と同型。parse 関数群はプラットフォーム cfg に
-//!   依存しないため、Linux CI 上で macOS 側の固定文字列 fixture を使った
-//!   ユニットテストが書ける。
-//! - **既定閾値を埋め込まない**。[`EnvGuardConfig::new`] は呼び出し側が明示した
-//!   `max_load_avg_1min` を検証するのみで、組み込みの既定値・`Default` 実装は
-//!   持たない（ガード閾値はテスト許容誤差・ガードレール閾値と同様の性質を持つ
-//!   ため `.claude/rules/security.md`「自己修復ループ固有のガードレール」に
-//!   倣いユーザー承認事項として扱う。#1265 向けの提案値は
-//!   `docs/perf/metal-bench-noise-protocol.md` に「提案・未承認」として記す）。
-//! - **取得不能は「未判定」（[`GuardVerdict::Undetermined`]）とし、fail-closed の
-//!   ブロック要因にしない**。イシュー #1264 本文の要件（GPU プロセス検出が
-//!   「取得不能時は未判定として記録し fail-closed にしない」）を、load average・
-//!   GPU 検出の両方へ一貫して適用する。ブロック（[`EnvGuardReport::is_blocking`]
-//!   が `true`）になるのは明確な `Fail` のみ。
-//! - **GPU プロセス検出は「他プロセスの存在」では判定しない**。本機
-//!   （M4 Max）で `ioreg -r -c IOAccelerator -l` を実測したところ、
-//!   `WindowServer`・`runningboardd`・`Safari` 等の常駐プロセスだけで
-//!   `AGXDeviceUserClient` が約 90 件存在し、「自プロセス以外が 1 つでも
-//!   あれば Fail」は常時 Fail になってしまう。そのため、呼び出し側が指定する
-//!   **プロセス名の部分一致 watchlist**（空なら記録のみで `Pass`）と、任意の
-//!   GPU 使用率上限（`Device Utilization %`）で判定する。
-//!
-//! ## セキュリティ（`.claude/rules/security.md` A03 対応）
-//!
-//! 外部コマンドは `run_fixed_command`（非公開ヘルパ）経由でのみ起動する。絶対パス・固定
-//! 引数・`env_clear()`・標準入力 `Stdio::null()` で直接 exec し、シェル
-//! （`sh -c` 等）を経由しない。取得したプロセス名・watchlist 文字列は非信頼
-//! データとして保存・部分一致比較にのみ用い、コマンド引数・パス・フォーマット
-//! 文字列へ再展開しない。`sudo`・`powermetrics` 等の特権コマンドは使わない。
-//! ホスト名・ユーザー名・機体識別子は取得・記録しない
-//! （`docs/real-hardware-verification-env.md` 方針）。
+//! - 取得（I/O）と判定（純粋関数）を分離する（[`EnvSample::collect`] と
+//!   [`EnvGuardConfig::evaluate`]）。parse 関数は cfg に依存せず、Linux CI でも固定文字列で試験できる。
+//! - 既定閾値を埋め込まない: [`EnvGuardConfig::new`] は呼び出し側が明示した
+//!   `max_load_avg_1min` を検証するのみで `Default` 実装を持たない（ガード閾値は
+//!   ガードレール閾値と同性質のため `.claude/rules/security.md` に倣いユーザー承認事項。
+//!   提案値は `docs/perf/metal-bench-noise-protocol.md`）。
+//! - 取得不能は「未判定」（[`GuardVerdict::Undetermined`]）とし、fail-closed のブロック要因に
+//!   しない。ブロック（[`EnvGuardReport::is_blocking`] が `true`）になるのは明確な `Fail` のみ。
+//! - GPU プロセス検出は「他プロセスの存在」では判定しない: 常駐プロセスだけで
+//!   `AGXDeviceUserClient` が約 90 件存在し常時 Fail になるため、呼び出し側が指定する
+//!   プロセス名の部分一致 watchlist（空なら記録のみで `Pass`）と任意の GPU 使用率上限
+//!   （`Device Utilization %`）で判定する。
+//! - セキュリティ（A03）: 外部コマンドは `run_fixed_command` 経由のみ。絶対パス・固定引数・
+//!   `env_clear()`・標準入力 `Stdio::null()` で直接 exec し、シェルを経由しない。取得した
+//!   プロセス名・watchlist は非信頼データとして保存・部分一致比較にのみ用い、コマンド引数・
+//!   パス・フォーマット文字列へ再展開しない。特権コマンド（`sudo`・`powermetrics`）は使わず、
+//!   ホスト名・ユーザー名・機体識別子は記録しない（`docs/real-hardware-verification-env.md`）。
 
 use crate::stats::BenchError;
 use serde::Serialize;
@@ -87,10 +54,9 @@ impl LoadAvg {
     /// 全フィールドが有限かつ非負であるかを検査する。
     ///
     /// [`EnvSample`]・[`LoadAvg`] は公開フィールドを持つため、公開評価 API
-    /// （[`EnvGuardConfig::evaluate`]）の呼び出し側が `parse_proc_loadavg` 等の
-    /// 検証を経ない任意の値（`NaN`・負値等）を直接構築して渡せてしまう。
-    /// `evaluate_load_avg` はこの検査を通過した値のみを判定対象とし、
-    /// 通過しない値は `None`（未判定）と同じ扱いにする（review #1456 指摘対応）。
+    /// （[`EnvGuardConfig::evaluate`]）の呼び出し側が検証を経ない任意の値（`NaN`・負値等）を
+    /// 直接渡せてしまう。`evaluate_load_avg` はこの検査を通過した値のみを判定対象とし、
+    /// 通過しない値は `None`（未判定）と同じ扱いにする。
     fn is_valid(&self) -> bool {
         self.one.is_finite()
             && self.five.is_finite()
@@ -184,13 +150,10 @@ pub struct GpuProcessCheck {
     pub verdict: GuardVerdict,
     /// 未判定・記録のみ等の補足説明。
     pub note: Option<String>,
-    /// GPU プロセス取得自体が成功したか（`sample.gpu` が
-    /// [`GpuSample::Available`] だったか）。`processes` が空でも
-    /// `available=true`（GPU 使用中のプロセスが単に 0 件）と
-    /// `available=false`（取得コマンド自体が失敗・非対応プラットフォーム）を
-    /// 区別する（イシュー #1265・[`format_env_info_text`] の
-    /// `env_guard_gpu status=` 出力向け。#1264 時点の `note` は「未判定・
-    /// 記録のみ」双方の補足に使われ本区別には使えなかったため追加）。
+    /// GPU プロセス取得自体が成功したか（`sample.gpu` が [`GpuSample::Available`] だったか）。
+    /// `processes` が空でも `available=true`（使用中が 0 件）と `available=false`
+    /// （取得コマンド失敗・非対応プラットフォーム）を区別する
+    /// （[`format_env_info_text`] の `env_guard_gpu status=` 出力向け）。
     pub available: bool,
 }
 
@@ -213,9 +176,8 @@ pub struct EnvGuardReport {
 }
 
 impl EnvGuardReport {
-    /// `overall == GuardVerdict::Fail` のときのみ `true`。呼び出し側
-    /// （#1265 のバックオフ再試行）は本メソッドの結果でのみ計測を中断する
-    /// 想定（`Undetermined` では中断しない。モジュール doc「設計方針」参照）。
+    /// `overall == GuardVerdict::Fail` のときのみ `true`。バックオフ再試行は本メソッドの
+    /// 結果でのみ計測を中断する（`Undetermined` では中断しない。モジュール doc 参照）。
     pub fn is_blocking(&self) -> bool {
         self.overall == GuardVerdict::Fail
     }
@@ -311,10 +273,8 @@ impl EnvGuardConfig {
     }
 
     fn evaluate_load_avg(&self, sample: &EnvSample) -> LoadAvgCheck {
-        // 公開評価 API 経由で妥当性検証を経ていない値（NaN・負値等）が
-        // 渡される可能性があるため、判定前に `LoadAvg::is_valid` で検証する
-        // （review #1456 指摘対応。`observed` フィールド自体は記録用に
-        // 生値をそのまま残す）。
+        // 公開評価 API 経由で妥当性検証を経ていない値（NaN・負値等）が渡されうるため、
+        // 判定前に `LoadAvg::is_valid` で検証する（`observed` は記録用に生値のまま残す）。
         let validated = sample.load_avg.filter(LoadAvg::is_valid);
         let verdict = match validated {
             Some(observed) if observed.one > self.max_load_avg_1min => GuardVerdict::Fail,
@@ -352,11 +312,9 @@ impl EnvGuardConfig {
                     .cloned()
                     .collect();
                 // 公開評価 API（`GpuSample::Available` は直接構築可能）経由で
-                // `EnvSample::collect` の 0〜100 変換（100 超は `None`）を経て
-                // いない値（例: `Some(255)`）が渡されうるため、判定前に範囲
-                // 検証する（review #1456 指摘対応。`LoadAvg::is_valid` と同型。
-                // `device_utilization_percent` フィールド自体は記録用に生値
-                // をそのまま残す）。
+                // `EnvSample::collect` の 0〜100 変換を経ていない値（例: `Some(255)`）が
+                // 渡されうるため、判定前に範囲検証する（`device_utilization_percent` は
+                // 記録用に生値のまま残す）。
                 let validated_utilization =
                     device_utilization_percent.filter(|percent| *percent <= 100);
                 let utilization_exceeded = match (
@@ -366,11 +324,9 @@ impl EnvGuardConfig {
                     (Some(observed), Some(max)) => observed > max,
                     _ => false,
                 };
-                // 使用率上限を設定したのに検証済み `Device Utilization %` を
-                // 取得できなかった場合は、判定不能を `Pass` に落とさず
-                // `Undetermined` にする（review #1456 指摘対応。モジュール
-                // doc「設計方針」の「取得不能は未判定」を使用率上限にも
-                // 一貫して適用する。範囲外値〈例 255〉も未取得と同じ扱い）。
+                // 使用率上限を設定したのに検証済み `Device Utilization %` を取得できなかった
+                // 場合は、`Pass` に落とさず `Undetermined` にする（モジュール doc の
+                // 「取得不能は未判定」を一貫適用。範囲外値も未取得と同じ扱い）。
                 let utilization_undetermined = self.max_gpu_device_utilization_percent.is_some()
                     && validated_utilization.is_none();
                 let verdict = if !flagged.is_empty() || utilization_exceeded {
@@ -380,10 +336,8 @@ impl EnvGuardConfig {
                 } else {
                     GuardVerdict::Pass
                 };
-                // note は「未判定」の補足説明専用のため、watchlist 一致等で
-                // 既に `Fail` が確定している場合は付与しない（Cursor Bugbot
-                // 指摘対応。verdict が `Fail` のまま note が「未判定」を主張
-                // する矛盾を防ぐ）。
+                // note は「未判定」の補足専用のため、watchlist 一致等で既に `Fail` が確定して
+                // いる場合は付与しない（verdict と note の矛盾を防ぐ）。
                 let note = if self.gpu_process_watchlist.is_empty()
                     && self.max_gpu_device_utilization_percent.is_none()
                 {
@@ -649,10 +603,9 @@ fn gpu_sample_now() -> GpuSample {
             reason: "ioreg コマンドの実行に失敗した".to_string(),
         };
     };
-    // `-c IOAccelerator` は対象デバイスが見つからない場合でも exit success・
-    // 空 stdout を返しうる（本機実測）。これを検出データなしの `Available`
-    // として扱うと watchlist 設定時に GPU 使用中でも `Pass` になりうるため、
-    // 理由付き `Unavailable` として明示的に未判定にする（review #1456 指摘対応）。
+    // `-c IOAccelerator` は対象デバイスが見つからなくても exit success・空 stdout を
+    // 返しうる。これを検出データなしの `Available` として扱うと、watchlist 設定時に GPU 使用中
+    // でも `Pass` になりうるため、理由付き `Unavailable` として未判定にする。
     if text.trim().is_empty() {
         return GpuSample::Unavailable {
             reason: "ioreg の出力が空だった（IOAccelerator デバイスが見つからない）".to_string(),
@@ -667,9 +620,8 @@ fn gpu_sample_now() -> GpuSample {
     }
 }
 
-/// Linux での GPU プロセス検出は本イシューのスコープ外（`nvidia-smi` 連携は
-/// 後続候補。イシュー #1264 計画「スコープ外」節）。常に理由付きで
-/// `Unavailable` を返す（fail-closed にしない設計と整合）。
+/// Linux での GPU プロセス検出は対象外（`nvidia-smi` 連携は後続候補）。
+/// 常に理由付きで `Unavailable` を返す（fail-closed にしない設計と整合）。
 #[cfg(target_os = "linux")]
 fn gpu_sample_now() -> GpuSample {
     GpuSample::Unavailable {
@@ -686,15 +638,13 @@ fn gpu_sample_now() -> GpuSample {
 }
 
 // ---------------------------------------------------------------------
-// バックオフ再試行・env_info 記録（イシュー #1265。親 #1263）
+// バックオフ再試行・env_info 記録
 // ---------------------------------------------------------------------
 //
-// 上のモジュール doc で「兄弟イシュー #1265 のスコープ」としていた
-// バックオフ再試行 API・env_info 自動記録テキスト生成を実装する。
 // 呼び出し先は `crates/backend-metal/examples/gemm_transpose_route_ab_bench.rs`
 // （フェーズ 1・フェーズ 2 の各開始前）。判定ロジック（[`EnvGuardConfig::evaluate`]）・
-// `ab::STABILITY_SPREAD_GATE`・`ab::run_ab`／`run_stability` 自体は変更しない
-// （このモジュールが計測区間の外側で完結するため）。
+// `ab::STABILITY_SPREAD_GATE`・`ab::run_ab`／`run_stability` は変更しない
+// （本節は計測区間の外側で完結する）。
 
 /// バックオフ再試行の設定。既定値・`Default` 実装は持たない
 /// （[`EnvGuardConfig`] と同様、待機間隔・上限回数はユーザー承認事項として
@@ -760,23 +710,17 @@ impl RetryConfig {
     /// `max_wait` で cap する。`growth_factor >= 1.0` の検証済み構築のため、
     /// `attempt_index` の増加に対し非減少列になる。
     pub fn wait_for_attempt(&self, attempt_index: usize) -> Duration {
-        // Duration に対する冪乗演算は存在しないため秒（f64）で計算してから
-        // Duration へ戻す。`attempt_index` は `usize -> i32` へ直接 `as` すると
-        // `i32::MAX` 超で wrap し非減少列の契約を壊しうる（Review 指摘。#1265）
-        // ため `i32::try_from` の失敗を `i32::MAX` へ飽和させる（`powi` は
-        // それ以上大きい指数でも `growth_factor >= 1.0` の下では発散する
-        // だけで結果は変わらない）。
+        // Duration に対する冪乗演算は存在しないため秒（f64）で計算してから Duration へ戻す。
+        // `attempt_index` を `usize -> i32` へ直接 `as` すると `i32::MAX` 超で wrap し
+        // 非減少列の契約を壊しうるため、`i32::try_from` の失敗を `i32::MAX` へ飽和させる
+        // （`growth_factor >= 1.0` の下では、それ以上大きい指数でも結果は変わらない）。
         let exponent = i32::try_from(attempt_index).unwrap_or(i32::MAX);
         let factor = self.growth_factor.powi(exponent);
         let secs = (self.initial_wait.as_secs_f64() * factor).min(self.max_wait.as_secs_f64());
-        // `Duration::from_secs_f64` は「有限値へ自然に飽和する」わけではなく、
-        // f64 の丸め誤差により `Duration::MAX` をわずかに超える値（例:
-        // `Duration::MAX.as_secs_f64()` の往復）で overflow panic しうる
-        // （Review 指摘・AGENTS.md「本番経路の panic 禁止」。#1265）。
-        // `try_from_secs_f64` で変換不能（負・NaN・無限大・範囲外）を検知し、
-        // その場合は `max_wait` へ fail-closed に飽和させる（`secs` は
-        // 既に `max_wait` 以下へ `.min` 済みのため、変換失敗は実質的に
-        // 丸め誤差による極端な入力時のみ発生する）。
+        // `Duration::from_secs_f64` は f64 の丸め誤差で `Duration::MAX` をわずかに超える値
+        // （例: `Duration::MAX.as_secs_f64()` の往復）で overflow panic しうる
+        // （AGENTS.md「本番経路の panic 禁止」）。`try_from_secs_f64` で変換不能
+        // （負・NaN・無限大・範囲外）を検知し、`max_wait` へ fail-closed に飽和させる。
         Duration::try_from_secs_f64(secs).unwrap_or(self.max_wait)
     }
 
@@ -821,10 +765,9 @@ pub struct GuardRetryOutcome {
     pub final_report: EnvGuardReport,
     /// 全試行を通じて待機した合計時間。
     pub total_wait: Duration,
-    /// 構築時に指定された `RetryConfig::max_attempts()`（上限）。`attempts_used()`
-    /// と別に保持する（Review 指摘。#1265）: 上限に対する余裕（何回目で
-    /// pass したか）が [`format_env_info_text`] の診断ログから読み取れる
-    /// ようにするため、実際の試行回数とは独立に記録する。
+    /// 構築時に指定された `RetryConfig::max_attempts()`（上限）。`attempts_used()` と別に
+    /// 保持するのは、上限に対する余裕（何回目で pass したか）を [`format_env_info_text`] の
+    /// 診断ログから読み取れるようにするため。
     pub configured_max_attempts: usize,
 }
 
@@ -898,23 +841,15 @@ impl GuardRetryOutcome {
 /// `report.load_avg.max_1min` 等から、上限到達時の `BenchError::EnvGuardExhausted`
 /// 用の人が読める要約を組み立てる（ホスト名・ユーザー名を含めない）。
 ///
-/// `report.overall == GuardVerdict::Fail`（`combine_verdicts` により
-/// `load_avg`／`gpu` いずれか一方の `Fail` だけでも成立する）で呼ばれる
-/// 契約のため、load 側が実際には閾値以下（GPU 側のみが `Fail` 要因）の
-/// ケースがありうる。以前は `load_avg(1min)={..} > max={..}` を無条件に
-/// 出力しており、この場合に実際の失敗理由（GPU）と矛盾する要約になって
-/// いた（Review 指摘。#1265）。各項目の `verdict` をそのまま併記すること
-/// で、どちらが実際のブロック要因かを要約からも判別できるようにする。
+/// `report.overall == GuardVerdict::Fail`（`combine_verdicts` により `load_avg`／`gpu`
+/// いずれか一方の `Fail` だけでも成立する）で呼ばれる契約のため、load 側が閾値以下で
+/// GPU 側のみが `Fail` 要因のケースがありうる。各項目の `verdict` を併記して、
+/// どちらが実際のブロック要因かを要約から判別できるようにする。
 fn summarize_exhausted(report: &EnvGuardReport) -> String {
-    // 各項目の内訳キーは `state=`（`verdict=` ではない）を使う: この
-    // 要約は呼び出し元（`abort_on_guard_error`）で `verdict=undetermined
-    // ({detail})` という 1 行に埋め込まれるため、`detail` 内に `verdict=`
-    // を含めると同一行に `verdict=` が複数回出現し、「行頭の `verdict=`
-    // を一意な判定値として grep する」既存の運用契約（本ファイル冒頭
-    // doc・`verdict={verdict} (...)` 等の他出力箇所）を壊す
-    // （Bugbot 指摘。#1265。crates/backend-metal/examples/
-    // gemm_transpose_route_ab_bench.rs 側の `env_guard_result=` 行頭
-    // 化とセットの是正）。
+    // 各項目の内訳キーは `state=`（`verdict=` ではない）を使う: この要約は呼び出し元
+    // （`abort_on_guard_error`）で `verdict=undetermined ({detail})` という 1 行に
+    // 埋め込まれるため、`detail` 内に `verdict=` を含めると同一行に複数回現れ、
+    // 「行頭の `verdict=` を一意な判定値として grep する」運用契約を壊す。
     let load_part = match report.load_avg.observed {
         Some(load) => {
             let cmp = if load.one > report.load_avg.max_1min {
@@ -968,17 +903,14 @@ where
     C: FnMut() -> EnvGuardReport,
     S: FnMut(Duration),
 {
-    // `Vec::with_capacity(retry.max_attempts())` は極端な `max_attempts`
-    // （`usize::MAX` 近傍）で capacity overflow の panic 経路になりうるため
-    // 使わない（Review 指摘。#1265）。試行回数は高々数十のため事前確保の
-    // 利点もない。
+    // `Vec::with_capacity(retry.max_attempts())` は極端な `max_attempts` で capacity
+    // overflow の panic 経路になりうるため使わない（試行回数は高々数十で事前確保の利点もない）。
     let mut attempts: Vec<GuardAttempt> = Vec::new();
     let mut total_wait = Duration::ZERO;
-    // `for .. in 0..max_attempts` + 末尾 `unreachable!` ではなく明示カウンタの
-    // `loop` にし、上限到達（`Err`）を末尾分岐として持つことで panic 経路を
-    // 構文上も持たない（Review 指摘。#1265）。`max_attempts >= 1` は
-    // `RetryConfig::new` が検証済みだが、仮に 0 でも初回試行後に必ず
-    // `Err(EnvGuardExhausted)` で終了する（無限ループにならない）。
+    // `for .. in 0..max_attempts` + 末尾 `unreachable!` ではなく明示カウンタの `loop` にし、
+    // 上限到達（`Err`）を末尾分岐として持つことで panic 経路を構文上も持たない。
+    // `max_attempts >= 1` は `RetryConfig::new` が検証済みだが、仮に 0 でも初回試行後に
+    // 必ず `Err(EnvGuardExhausted)` で終了する（無限ループにならない）。
     let mut attempt_index = 0usize;
 
     loop {
@@ -987,14 +919,11 @@ where
         } else {
             let wait = retry.wait_for_attempt(attempt_index - 1);
             sleep(wait);
-            // `Duration` の `+=` は加算結果が表現範囲を超えると panic する
-            // （`RetryConfig::new` は `max_wait` の妥当性しか検証せず、極端な
-            // `initial_wait`／`max_wait`〈例: `Duration::from_secs(1u64<<63)`〉
-            // では累積が `Duration::MAX` を超えうる。Review 指摘・AGENTS.md
-            // 「本番経路の panic 禁止」。#1265）。`checked_add` で検知し
-            // 表現できない場合は `Duration::MAX` へ fail-closed に飽和させる
-            // （env_info 上は「観測可能な最大値」として記録されるだけで、
-            // 判定ロジック〈`is_blocking`〉には影響しない）。
+            // `Duration` の `+=` は加算結果が表現範囲を超えると panic する（極端な
+            // `initial_wait`／`max_wait` では累積が `Duration::MAX` を超えうる。
+            // AGENTS.md「本番経路の panic 禁止」）。`checked_add` で検知し、表現できない
+            // 場合は `Duration::MAX` へ fail-closed に飽和させる（env_info 上は「観測可能な
+            // 最大値」として記録されるだけで、判定ロジック〈`is_blocking`〉には影響しない）。
             total_wait = total_wait.checked_add(wait).unwrap_or(Duration::MAX);
             Some(wait)
         };
@@ -1303,7 +1232,7 @@ mod tests {
     fn parse_ioreg_device_utilization_out_of_range_is_none() {
         // ioreg の実出力は仕様上 0〜100 のみだが、doc コメントが約束する
         // 「0〜100 に収まらない値は None」を境界値（101・255）で自己検証する
-        // （u8 の型範囲チェックのみに留まる実装への回帰を防ぐ。Review 指摘対応）。
+        // （u8 の型範囲チェックのみに留まる実装への回帰を防ぐ）。
         let text = "  | |   \"Device Utilization %\"=101\n";
         assert!(parse_ioreg_device_utilization(text).is_none());
         let text = "  | |   \"Device Utilization %\"=255\n";
@@ -1515,10 +1444,9 @@ mod tests {
 
     #[test]
     fn evaluate_gpu_utilization_unavailable_with_limit_is_undetermined() {
-        // review #1456 指摘対応: 使用率上限を設定したが `Device Utilization %`
-        // を取得できない（`None`）場合、watchlist 不一致だけを根拠に `Pass`
-        // へ落としてはならない（取得不能は未判定というモジュール設計方針の
-        // 一貫適用）。
+        // 使用率上限を設定したが `Device Utilization %` を取得できない（`None`）場合、
+        // watchlist 不一致だけを根拠に `Pass` へ落としてはならない
+        // （取得不能は未判定というモジュール設計方針の一貫適用）。
         let cfg = EnvGuardConfig::new(4.0)
             .unwrap()
             .with_max_gpu_device_utilization_percent(50)
@@ -1567,9 +1495,8 @@ mod tests {
 
     #[test]
     fn evaluate_gpu_flagged_overrides_utilization_undetermined_note_absent() {
-        // review #1456（Cursor Bugbot）指摘対応: watchlist 一致で verdict が
-        // 既に `Fail` に確定している場合、note が「未判定」を主張する矛盾を
-        // 起こしてはならない。
+        // watchlist 一致で verdict が既に `Fail` に確定している場合、note が「未判定」を
+        // 主張する矛盾を起こしてはならない。
         let cfg = EnvGuardConfig::new(4.0)
             .unwrap()
             .with_gpu_process_watchlist(vec!["python".to_string()])
@@ -1600,10 +1527,9 @@ mod tests {
 
     #[test]
     fn evaluate_gpu_utilization_out_of_range_is_undetermined_not_fail() {
-        // review #1456（codex-review P2）指摘対応: 公開 `GpuSample::Available`
-        // を直接構築すると `collect()` の 0〜100 変換（100 超は `None`）を経
-        // ずに範囲外値（例 255）を渡せてしまう。範囲外値は未取得と同じ
-        // `Undetermined` として扱い、不正な観測値を根拠に `Fail` にしない。
+        // 公開 `GpuSample::Available` を直接構築すると `collect()` の 0〜100 変換を経ずに
+        // 範囲外値（例 255）を渡せてしまう。範囲外値は未取得と同じ `Undetermined` として
+        // 扱い、不正な観測値を根拠に `Fail` にしない。
         let cfg = EnvGuardConfig::new(4.0)
             .unwrap()
             .with_max_gpu_device_utilization_percent(50)
@@ -1628,8 +1554,7 @@ mod tests {
     #[test]
     fn evaluate_gpu_utilization_out_of_range_with_flagged_is_fail_without_undetermined_note() {
         // 範囲外の使用率観測値があっても、watchlist 一致（明確な悪化）は
-        // `Fail` を優先し、note は「未判定」を主張しない（上記 2 指摘の
-        // 複合ケース）。
+        // `Fail` を優先し、note は「未判定」を主張しない（複合ケース）。
         let cfg = EnvGuardConfig::new(4.0)
             .unwrap()
             .with_gpu_process_watchlist(vec!["python".to_string()])
@@ -1656,9 +1581,8 @@ mod tests {
 
     #[test]
     fn evaluate_load_avg_invalid_observed_is_undetermined() {
-        // review #1456 指摘対応: 公開評価 API 経由で妥当性検証を経ていない
-        // 値（NaN・負値）が観測値として渡された場合、`Pass`／`Fail` へ倒さず
-        // `Undetermined` にする。
+        // 公開評価 API 経由で妥当性検証を経ていない値（NaN・負値）が観測値として渡された場合、
+        // `Pass`／`Fail` へ倒さず `Undetermined` にする。
         let cfg = EnvGuardConfig::new(4.0).unwrap();
         let sample = sample_with(
             Some(LoadAvg {
@@ -1814,7 +1738,6 @@ mod tests {
 
     // ===================================================================
     // RetryConfig / run_guard_with_retry_with / format_env_info_text
-    // （イシュー #1265）
     // ===================================================================
 
     fn report_with(load_verdict: GuardVerdict, overall: GuardVerdict) -> EnvGuardReport {
@@ -1909,13 +1832,9 @@ mod tests {
         assert_eq!(w5, Duration::from_secs(10));
     }
 
-    /// Review 指摘（#1265・P1）の再現ケース: `initial_wait=max_wait=
-    /// Duration::MAX`・`growth_factor=1.0` で `wait_for_attempt(0)` を
-    /// 呼ぶと、`Duration::MAX.as_secs_f64()` の丸め誤差により
-    /// `Duration::from_secs_f64` が overflow panic しうる（f64 は
-    /// `Duration::MAX` を正確に表現できず、往復変換で表現範囲を
-    /// わずかに超える値になりうるため）。`try_from_secs_f64` +
-    /// `max_wait` への飽和で panic せず値を返すことを確認する。
+    /// `initial_wait=max_wait=Duration::MAX`・`growth_factor=1.0` で `wait_for_attempt(0)` を
+    /// 呼んでも、f64 の丸め誤差による `Duration::from_secs_f64` の overflow panic が起きず、
+    /// `try_from_secs_f64` + `max_wait` への飽和で値を返すことを確認する。
     #[test]
     fn wait_for_attempt_does_not_panic_at_duration_max() {
         let cfg = RetryConfig::new(Duration::MAX, 1.0, Duration::MAX, 2)
@@ -1927,9 +1846,8 @@ mod tests {
         assert!(w0 <= Duration::MAX);
     }
 
-    /// Review 指摘（#1265・P2）の再現ケース: `attempt_index` が `i32::MAX`
-    /// を超えても（`usize -> i32` の `as` wrap を経由せず）panic せず、
-    /// 非減少列の契約を壊さないことを確認する。
+    /// `attempt_index` が `i32::MAX` を超えても（`usize -> i32` の `as` wrap を経由せず）
+    /// panic せず、非減少列の契約を壊さないことを確認する。
     #[test]
     fn wait_for_attempt_handles_attempt_index_beyond_i32_max() {
         let cfg = RetryConfig::new(Duration::from_secs(2), 2.0, Duration::from_secs(100), 2)
@@ -1943,13 +1861,10 @@ mod tests {
         assert_eq!(w, Duration::from_secs(100));
     }
 
-    /// Review 指摘（#1265・P1）の再現ケース: `initial_wait=max_wait=
-    /// Duration::from_secs(1u64<<63)`・`growth_factor=1.0`・
-    /// `max_attempts=3` で 2 回目の `total_wait += wait` が `u64` の
-    /// 秒フィールドを超えて overflow panic しうる。`checked_add` +
-    /// `Duration::MAX` への飽和で panic しないことを確認する
-    /// （`run_guard_with_retry_with` は常に `Fail` を返す `check` を
-    /// 使い、`Err(EnvGuardExhausted)` の戻り自体を確認する）。
+    /// `initial_wait=max_wait=Duration::from_secs(1u64<<63)`・`growth_factor=1.0`・
+    /// `max_attempts=3` で 2 回目の `total_wait += wait` が overflow panic しうる。
+    /// `checked_add` + `Duration::MAX` への飽和で panic しないことを確認する
+    /// （常に `Fail` を返す `check` で `Err(EnvGuardExhausted)` の戻り自体を確認する）。
     #[test]
     fn run_guard_with_retry_total_wait_does_not_panic_on_overflow() {
         let huge = Duration::from_secs(1u64 << 63);
@@ -2094,8 +2009,8 @@ mod tests {
         assert!(text.contains("env_guard_mode=gated"));
         assert!(text.contains("env_guard_load_avg"));
         assert!(text.contains("env_guard_gpu status=available"));
-        // attempts（実試行回数）と max_attempts（RetryConfig の上限）を区別する
-        // ため意図的に異なる値になる設定を使う（Review 指摘。#1265）。
+        // attempts（実試行回数）と max_attempts（RetryConfig の上限）を区別するため、
+        // 意図的に異なる値になる設定を使う。
         assert!(text.contains("env_guard_overall verdict=pass attempts=1 max_attempts=3"));
         assert!(text.contains("env_guard_attempt idx=1"));
         // GPU プロセス名の全列挙は行わない（flagged のみ記録する設計）。

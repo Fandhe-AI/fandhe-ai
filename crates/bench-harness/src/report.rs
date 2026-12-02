@@ -1,24 +1,19 @@
-//! 計測結果の構造化出力（TASK-8.1c・イシュー #29）。
+//! 計測結果の構造化出力。
 //!
-//! `protocol::run` が返す [`crate::Measurement`] を JSON へシリアライズし、
-//! `guardrail`（判定レポート `bench_measurements_pct` / `bench_median_pct` 算出。
-//! `docs/guardrail-self-repair-cli.md` 2.1 節）・`self-repair`（検証ゲート・TASK-3.2）
-//! から参照可能にする。依存方向は `guardrail` → `bench-harness`（lib 依存。同 1.4 節）であり、
-//! 本モジュールは消費側クレートを直接編集せず、公開 API（[`BenchReport::to_json`] /
-//! [`BenchReport::from_json`]）を提供することで「参照可能」を満たす（イシュー #29 実装計画の
-//! 判断。guardrail/self-repair 側の実連携配線は TASK-3.2・TASK-8.2 の後続スコープ）。
+//! `protocol::run` が返す [`crate::Measurement`] を JSON へシリアライズし、`guardrail`
+//! （判定レポート `bench_measurements_pct` / `bench_median_pct`。
+//! `docs/guardrail-self-repair-cli.md` 2.1 節）・`self-repair`（検証ゲート・TASK-3.2）から
+//! 参照可能にする。依存方向は `guardrail` → `bench-harness`（同 1.4 節）で、公開 API
+//! （[`BenchReport::to_json`] / [`BenchReport::from_json`]）を提供するのみで消費側は編集しない。
 //!
 //! ## 検証済み DTO として `Measurement` と分離する理由
 //!
-//! `MeasurementConfig`（`protocol` モジュール）に直接 `Deserialize` を付けると、
-//! `new()` が担う下限検証（warmup／iters とも 20 回以上。TASK-8.1）をバイパスした
-//! 外部入力からの構築経路が生まれ、fail-closed 方針（`.claude/rules/security.md` A08）に反する。
-//! [`BenchReport`] は独立した DTO とし、[`BenchReport::from_json`] はパース直後に必ず
-//! [`BenchReport::validate`] を通してから返す。検証を経ずに生値へアクセスできる公開経路は設けない。
+//! `MeasurementConfig`（`protocol` モジュール）に直接 `Deserialize` を付けると、`new()` の
+//! 下限検証（warmup／iters とも 20 回以上。TASK-8.1）をバイパスする外部入力経路が生まれ、
+//! fail-closed 方針（`.claude/rules/security.md` A08）に反する。[`BenchReport`] は独立した
+//! DTO とし、[`BenchReport::from_json`] はパース直後に必ず [`BenchReport::validate`] を通す。
 //!
-//! 計測実行メタデータ（タイムスタンプ・ホスト名等）は保持しない。回帰テストの決定性を
-//! 優先するためであり、構造化ログとしての実行メタデータは TASK-3.4（self-repair ログ形式・
-//! イシュー #145）のスコープとする。
+//! 計測実行メタデータ（タイムスタンプ・ホスト名等）は保持しない（回帰テストの決定性を優先）。
 
 use crate::Measurement;
 use crate::protocol::MIN_ITERATIONS;

@@ -1,10 +1,9 @@
-//! 単体テスト用一時ディレクトリ RAII ガード（イシュー #2385・親 #2363）。
+//! 単体テスト用一時ディレクトリ RAII ガード。
 //!
 //! `peak_memory::tests` と `startup::tests` から使われる。
 //! pid・ナノ秒時刻・プロセス内カウンタ・ラベルによる一意名を `create_dir` で排他作成し、
 //! 既存パスを再利用せず作成前の削除もしない。`Drop` は作成に成功したパスだけを
-//! `remove_dir_all` する（std のそれは symlink を辿らない）。参照実装: コミット 6130760f の
-//! `compat_sequential_model_io_manual.rs::TempDirGuard::new`。
+//! `remove_dir_all` する（std のそれは symlink を辿らない）。
 //!
 //! 公開 API は `new`・`path`・`Drop` のみ（Windows の `--tests` clippy で使われない
 //! メソッドが `dead_code` になるのを避ける。`#[allow]` で黙らせない）。

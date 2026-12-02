@@ -1,97 +1,28 @@
-//! GEMM 4096³ ピークメモリ計測ハーネス（TASK-14.2a・イシュー #178）。
+//! GEMM 4096³ ピークメモリ計測ハーネス（REQ-14）。
 //!
-//! REQ-14（`docs/spec/04-requirements.md` 2026-08-05 再設計）は、内部計測 API
-//! の必須提供と、GEMM（M=N=K=4096, f32）を代表ワークロードとした係数上限
-//! （理論最小ワーキングセット A+B+C ≈ 192MiB の 2 倍以内 = 384MiB 以内）を
-//! 求める。内部計測 API は TASK-14.1（#173〜#176。完了済み）で実装済みの
-//! `fandhe_ai_tensor_core::memory_stats::{MemoryStats, AllocationTracker,
-//! TrackedAllocation}` を `CpuMemory`／`CudaMemory`／`MetalMemory` の 3
-//! バックエンドが同一シグネチャで実装する（`allocated_bytes`／
-//! `peak_allocated_bytes`／`reset_peak`。`fandhe_ai_tensor_core::memory_stats` モジュール
-//! コメント参照）。
+//! GEMM（M=N=K=4096, f32）の係数上限（理論最小ワーキングセット A+B+C ≈ 192MiB の 2 倍 = 384MiB
+//! 以内。`docs/spec/04-requirements.md`）を、`CpuMemory`／`CudaMemory`／`MetalMemory` の内部計測 API
+//! （`fandhe_ai_tensor_core::memory_stats::MemoryStats`）で 3 バックエンド実測し記録を生成する。
 //!
-//! 本モジュール（#178・TASK-14.2a）はこの内部計測 API で GEMM 4096³ の
-//! ピークメモリを 3 バックエンドで実測し、**バックエンド別ピーク値の実測
-//! 記録を残す**ことを受け入れ条件とする。係数の確定・再調整は兄弟イシュー
-//! #179（TASK-14.2b）、計測手段の環境差文書化は #180（TASK-14.3）のスコープ
-//! であり、本モジュールはその入力データ（内部 API 値と外部参考値の乖離
-//! データ）を生成するのみに留める。
+//! 計測対象の粒度: [`MemoryStats`] が計上するのは `MemoryOps`（`alloc_zeroed`／`upload`）経由の
+//! 確保のみ。`BackendOps::gemm` 内部の一時確保は `DeviceBuffer` を経由しないため対象外で、
+//! 本ハーネスは代表ワーキングセット（A・B・C）を保持したまま `gemm` を実行して最小限の常駐量を模す。
+//! Linux では参考値として `/proc/self/status` の `VmHWM` を `vm_hwm_bytes` に採取する
+//! （macOS は `libc` 追加が許容依存外のため `None`。`.claude/rules/deps-policy.md`）。
+//! `gemm_alloc_peak_bytes`（[`crate::alloc_tracker`]）は CPU 限定で `GlobalAlloc` フックにより `gemm`
+//! 区間の実ヒープ確保量を実測する（CUDA・Metal は `None`）。
 //!
-//! # 計測対象の粒度（計測境界。`fandhe_ai_tensor_core::memory_stats` モジュール
-//! コメント「計測対象の粒度」参照）
+//! 計測手順（1 trial。既定 [`DEFAULT_PEAK_MEMORY_TRIALS`] 回の中央値を採用）: `reset_peak()` →
+//! A・B を `upload`・C を `alloc_zeroed` → 保持中に `BackendOps::gemm(A, B)` を実行（CPU は
+//! `alloc_tracker::measure()` で包む）→ `peak_allocated_bytes()` を採取 → 3 バッファを drop し
+//! `allocated_bytes()` が 0 に戻ることをリーク検査として記録する（[`PeakMemoryReport::validate`] が
+//! fail-closed で強制。
+//! [`PeakMemoryReport::write_to_file`] は [`PeakMemoryReport::require_gemm_alloc_tracked`] も通す）。
 //!
-//! [`MemoryStats`] が計上するのは `MemoryOps`（`alloc_zeroed`／`upload`）
-//! 経由のデバイスバッファ確保のみである。`BackendOps::gemm` 演算内部の
-//! 一時確保（CPU: `CpuBackendOps::gemm` の出力 `Vec<f32>` と BLIS
-//! パッキングバッファ、CUDA: `CudaGemm::run_tiled_f32` の stream 直接確保、
-//! Metal: `MetalGemm` の直接確保）は計測対象外である。`BackendOps::gemm` は
-//! `&Tensor<f32>` を直接受け取る API であり `DeviceBuffer`（`MemoryOps` の
-//! 確保結果）を経由しないため（各バックエンドの `ops.rs` 参照）、本ハーネスの
-//! 「代表ワーキングセット（A・B・C 各 1 バッファ）を `MemoryOps` で確保し
-//! 保持したまま `gemm` を実行する」という手順は、GEMM 実行に必要な最小限の
-//! デバイス常駐量を模した計測であり、GEMM カーネル内部の一時確保量そのもの
-//! を計測するものではない。この分離自体が本イシューの計測境界である。
-//!
-//! 計測境界の外側にある実確保量を推定する参考値として、Linux では
-//! `/proc/self/status` の `VmHWM`（プロセス全体のピーク常駐セットサイズ）を
-//! `PeakMemoryTrial::vm_hwm_bytes` に採取する。macOS の `getrusage`
-//! （`ru_maxrss`）相当は `libc` クレートの新規追加が必要になり許容依存 8
-//! 区分外のため（`.claude/rules/deps-policy.md`）、本イシューでは実装せず
-//! `None` を返す（スコープ外。#180 への申し送り）。
-//!
-//! `PeakMemoryTrial::gemm_alloc_peak_bytes`（PR #370 codex-review 指摘 P1
-//! 対応。[`crate::alloc_tracker`]）は、上記「計測境界の外側」を CPU
-//! バックエンド限定で埋める: `std::alloc::GlobalAlloc` フックにより
-//! `BackendOps::gemm` 実行区間中の実ヒープ確保量（出力 `Vec<f32>`・BLIS
-//! パッキングバッファを含む）を実測する。`peak_bytes`（`MemoryOps` 経由・
-//! 理論値と一致する決定的な値）とは独立した指標であり、GEMM 実装の内部
-//! パラメータ（ブロッキング係数等）が変わればコード変更なしに値も追従して
-//! 変化する。CUDA（`cudarc` driver 確保）・Metal（`objc2-metal`
-//! `MTLBuffer`）は Rust の `GlobalAlloc` を経由しないため引き続き対象外
-//! （`None`。実 GPU デバイス確保量を測るバックエンド固有の代替手段は
-//! 別イシューのスコープとする。`.claude/rules/out-of-scope-tracking.md`）。
-//!
-//! # 計測手順（1 trial）
-//!
-//! 1. バックエンド入口（`CpuMemory::new()`／`CudaMemory::new(&CudaDevice)`／
-//!    `MetalMemory::new(MetalContext)`）を単一インスタンスで構築し
-//!    `reset_peak()` を呼ぶ
-//! 2. `MemoryOps` 経由で代表ワーキングセットを確保する: `upload(A)`
-//!    （M×K f32）→ `upload(B)`（K×N f32）→ `alloc_zeroed(C)`（M×N f32）
-//! 3. ワーキングセット保持中に `BackendOps::gemm(A, B)` を実行する（所要
-//!    秒数を `gemm_secs` として記録する）。CPU バックエンドはこの区間を
-//!    `alloc_tracker::measure()`（起点記録〜ピーク読み出しを
-//!    `MEASUREMENT_LOCK` で直列化する唯一の公開計測 API。PR #370
-//!    codex-review 指摘 P1 再指摘対応）で包み、`gemm_alloc_peak_bytes`
-//!    を採取する
-//! 4. `peak_allocated_bytes()`（`peak_bytes`）を採取する
-//! 5. `upload`/`alloc_zeroed` で得た 3 バッファを drop し、
-//!    `allocated_bytes()`（`allocated_after_drop_bytes`）が 0 に戻ることを
-//!    リーク検査として記録する（[`PeakMemoryReport::validate`] が
-//!    fail-closed で強制する）。[`PeakMemoryReport::write_to_file`] は
-//!    さらに [`PeakMemoryReport::require_gemm_alloc_tracked`] を通し、
-//!    CPU バックエンドの公式実測記録では `gemm_alloc_peak_bytes` が
-//!    `Some`（かつ出力バッファ分以上）であることを fail-closed に強制する
-//!    （PR #370 codex-review 指摘 P1 再指摘対応: 旧スキーマの実測データが
-//!    現行スキーマの結果として黙って正常扱いされることを防ぐ）
-//!
-//! 試行回数は既定 [`DEFAULT_PEAK_MEMORY_TRIALS`]（5 回）・中央値を採用する
-//! （`.claude/rules/coding-rust.md` ベンチ規約）。行列データは
-//! [`crate::rng::Xorshift64Star`]（決定的シード）で trial ごとに異なる
-//! （しかし再現可能な）系列から生成する。
-//!
-//! # セキュリティ（OWASP Top 10。`.claude/rules/security.md`）
-//!
-//! - CLI 引数は許可リスト方式（[`PeakMemoryBackend::parse`]）で検証する（A03）
-//! - `--size` から確保バイト数を導出する計算はすべて `checked_mul`（`byte_len_for_square`）
-//!   でオーバーフローを拒否する（`backend-cpu::memory::checked_byte_len` と同型の方針。A03）
-//! - `--size`／`--trials` は [`MAX_GEMM_SIZE`]／[`MAX_PEAK_MEMORY_TRIALS`] で
-//!   上限を設け、極端な値による過大なメモリ確保・`Vec::with_capacity` の
-//!   リソース枯渇を fail-closed に拒否する（`startup::MAX_STARTUP_TRIALS` と
-//!   同型の方針。PR #360 codex-review 指摘 P1 の先例を踏襲）
-//! - [`PeakMemoryReport::to_json`]/[`PeakMemoryReport::from_json`] は
-//!   書き出し前・読み込み後に必ず [`PeakMemoryReport::validate`] を通す
-//!   （`startup::StartupReport` と同じ「検証済み DTO」方針。A08）
+//! セキュリティ（`.claude/rules/security.md`）: CLI 引数は許可リスト方式（A03。[`PeakMemoryBackend::parse`]）。
+//! `--size` 由来のバイト数計算は `checked_mul` でオーバーフローを拒否し、`--size`／`--trials` は
+//! [`MAX_GEMM_SIZE`]／[`MAX_PEAK_MEMORY_TRIALS`] で上限を設ける（A03）。`to_json`／`from_json` は
+//! 入出力の前後に必ず [`PeakMemoryReport::validate`] を通す（A08）。
 
 use std::fmt;
 use std::path::Path;
@@ -113,8 +44,7 @@ pub const PEAK_MEMORY_SCHEMA_VERSION: &str = "1";
 /// 既定の試行回数（`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
 pub const DEFAULT_PEAK_MEMORY_TRIALS: usize = 5;
 
-/// 1 計測あたりの試行回数の許容上限（`startup::MAX_STARTUP_TRIALS` と同型の
-/// 過大な `Vec::with_capacity` によるリソース枯渇防止。PR #360 codex-review 指摘 P1）。
+/// 1 計測あたりの試行回数の許容上限（過大な `Vec::with_capacity` によるリソース枯渇防止）。
 pub const MAX_PEAK_MEMORY_TRIALS: usize = 10_000;
 
 /// REQ-14 の代表ワークロード（GEMM M=N=K=4096, f32）の既定正方行列サイズ。
@@ -122,12 +52,9 @@ pub const DEFAULT_GEMM_SIZE: usize = 4096;
 
 /// `--size` に許容する正方行列サイズの上限。
 ///
-/// `DEFAULT_GEMM_SIZE`（4096）の 4 倍（16384）を上限とする。16384² × 4 バイト
-/// （f32）× 3 バッファ（A・B・C）は約 3GiB であり、意図しない極端な値
-/// （`usize::MAX` 等）による OOM・長時間ハングを防ぎつつ、代表ワークロード
-/// 以外のサイズでの探索的計測（#179 の係数調整時の比較実測等）にも十分な
-/// 余地を残す（`.claude/rules/security.md` A03。`startup::MAX_STARTUP_TRIALS`
-/// と同型の防御的上限）。
+/// `DEFAULT_GEMM_SIZE`（4096）の 4 倍（16384）を上限とする。16384² × 4 バイト（f32）× 3 バッファ
+/// （A・B・C）は約 3GiB であり、極端な値（`usize::MAX` 等）による OOM・長時間ハングを防ぎつつ、
+/// 代表ワークロード以外のサイズでの探索的計測にも余地を残す（`.claude/rules/security.md` A03）。
 pub const MAX_GEMM_SIZE: usize = DEFAULT_GEMM_SIZE * 4;
 
 /// 決定的シードの基点（`bench_harness::rng`。`.claude/rules/coding-rust.md`
@@ -253,11 +180,9 @@ fn theoretical_min_bytes(size: usize) -> Result<u64, PeakMemoryError> {
 
 /// ピークメモリ計測の実行設定。
 ///
-/// フィールドは非公開とし、[`PeakMemoryConfig::new`] の値域検証（`size`・
-/// `trials` の上限・オーバーフロー検査）を必ず経由させる（PR #370
-/// codex-review 指摘 P1 対応: 構造体リテラルによる直接構築を許すと
-/// `run_peak_memory` 内の `Vec::with_capacity(trials)`・`size * size`
-/// 計算が未検証値に到達し、リソース枯渇や整数オーバーフローを招く）。
+/// フィールドは非公開とし、[`PeakMemoryConfig::new`] の値域検証（`size`・`trials` の上限・
+/// オーバーフロー検査）を必ず経由させる。構造体リテラルによる直接構築を許すと、
+/// `run_peak_memory` 内の `Vec::with_capacity(trials)`・`size * size` が未検証値に到達する。
 #[derive(Debug, Clone, Copy)]
 pub struct PeakMemoryConfig {
     backend: PeakMemoryBackend,
@@ -339,15 +264,12 @@ pub struct PeakMemoryTrial {
     /// 外部参考値: `/proc/self/status` の `VmHWM`（Linux 限定。モジュール
     /// 冒頭「計測対象の粒度」参照）。取得不能・非対応 OS では `None`。
     pub vm_hwm_bytes: Option<u64>,
-    /// `BackendOps::gemm(A, B)` 実行区間中に実際にヒープ確保された
-    /// バイト数の純増分ピーク（[`crate::alloc_tracker`] 経由。PR #370
-    /// codex-review 指摘 P1 対応）。`peak_bytes` が `MemoryOps` 経由の
-    /// 代表ワーキングセット（A+B+C の理論値と一致する決定的な値）しか
-    /// 計上しないのに対し、本フィールドは GEMM 実装が実際に確保する
-    /// 出力バッファ・パッキングバッファ等を反映する（モジュール冒頭
-    /// 「計測対象の粒度」参照）。CPU バックエンドのみ `Some`
-    /// （`TrackingAllocator` が `System` の代わりにプロセスの
-    /// `#[global_allocator]` として有効化されている場合に限る）。
+    /// `BackendOps::gemm(A, B)` 実行区間中に実際にヒープ確保されたバイト数の純増分ピーク
+    /// （[`crate::alloc_tracker`] 経由）。`peak_bytes` が `MemoryOps` 経由の代表ワーキングセット
+    /// （理論値と一致する決定的な値）しか計上しないのに対し、GEMM 実装が実際に確保する
+    /// 出力バッファ・パッキングバッファ等を反映する（モジュール冒頭「計測対象の粒度」参照）。
+    /// CPU バックエンドのみ `Some`（`TrackingAllocator` が `#[global_allocator]` として
+    /// 有効化されている場合に限る）。
     /// CUDA／Metal はデバイス確保が Rust の `GlobalAlloc` を経由しないため
     /// 常に `None`（`crate::alloc_tracker` モジュール冒頭「適用範囲」参照）。
     pub gemm_alloc_peak_bytes: Option<u64>,
@@ -414,7 +336,7 @@ pub struct PeakMemoryReport {
     pub theoretical_min_bytes: u64,
     pub peak_bytes: QuartileBytes,
     pub gemm_secs: QuartileSecs,
-    /// 全試行の生データ（#179 での係数確定・再調整の入力データ）。
+    /// 全試行の生データ（係数確定・再調整の入力データ）。
     pub samples: Vec<PeakMemoryTrial>,
 }
 
@@ -558,24 +480,18 @@ impl PeakMemoryReport {
         Ok(())
     }
 
-    /// CPU バックエンドの `gemm_alloc_peak_bytes` が実測されていることを fail-closed に
-    /// 検証する（PR #370 codex-review 指摘 P1 再指摘対応）。
+    /// CPU バックエンドの `gemm_alloc_peak_bytes` が実測されていることを fail-closed に検証する。
     ///
-    /// [`Self::validate`] とは別関数に分離する: `gemm_alloc_peak_bytes` は
-    /// `TrackingAllocator` がプロセスの `#[global_allocator]` として実際に有効化されて
-    /// いる場合に限り `Some` になる契約（[`PeakMemoryTrial::gemm_alloc_peak_bytes`] doc
-    /// comment参照）であり、これは `peak_memory_bench` バイナリ（`src/bin/
-    /// peak_memory_bench.rs`）だけが満たす。ライブラリ API を経由する他クレート・
-    /// 統合テスト（`tests/peak_memory_smoke.rs` 等、`TrackingAllocator` を
-    /// `#[global_allocator]` 宣言しないバイナリ）では意図的に `None` になりうるため、
-    /// これを [`Self::validate`]（`from_json`／`to_json` が常に経由する汎用 DTO 検証）で
-    /// 強制すると正当な呼び出し経路まで壊してしまう。本メソッドは「公式の実測記録として
-    /// 永続化する直前」（[`Self::write_to_file`]）にのみ適用する、狭いスコープの
-    /// fail-closed ゲートである。
+    /// [`Self::validate`] とは別関数に分離する: `gemm_alloc_peak_bytes` は `TrackingAllocator` が
+    /// `#[global_allocator]` として有効な場合に限り `Some` になる契約で
+    /// （[`PeakMemoryTrial::gemm_alloc_peak_bytes`]）、`peak_memory_bench` バイナリだけが満たす。他クレート・
+    /// 統合テスト（`tests/peak_memory_smoke.rs` 等）では意図的に `None` になりうるため、
+    /// 汎用 DTO 検証 [`Self::validate`] で強制すると正当な呼び出し経路まで壊す。本メソッドは
+    /// 「公式の実測記録として永続化する直前」（[`Self::write_to_file`]）にのみ適用する。
     ///
     /// CPU は各 sample の `gemm_alloc_peak_bytes` が `Some` かつ出力バッファ分
     /// （`m * n * size_of::<f32>()`）以上であることを要求する（ゼロ・過小な観測値や、
-    /// 本指標の実測実装前に採取した旧スキーマデータの紛れ込みを検出する）。CUDA／Metal は
+    /// 本指標の実測前に採取した古いスキーマのデータを検出する）。CUDA／Metal は
     /// デバイス確保が `GlobalAlloc` を経由しないため常に `None` であることを要求する
     /// （契約からの逸脱＝実装ミスを検出する）。
     pub fn require_gemm_alloc_tracked(&self) -> Result<(), PeakMemoryError> {
@@ -632,12 +548,9 @@ impl PeakMemoryReport {
         Ok(report)
     }
 
-    /// `--out` 指定先へ書き出す（[`Self::to_json`] を経由。呼び出し元 CLI
-    /// （`peak_memory_bench`）から共有するための薄いヘルパー）。書き出し前に
-    /// [`Self::require_gemm_alloc_tracked`] を通し、公式の実測記録として永続化する
-    /// レポートが `gemm_alloc_peak_bytes` 契約を満たしていることを fail-closed に
-    /// 強制する（PR #370 codex-review 指摘 P1 再指摘対応。[`Self::
-    /// require_gemm_alloc_tracked`] doc comment 参照）。
+    /// `--out` 指定先へ書き出す（[`Self::to_json`] を経由。CLI から共有するための薄いヘルパー）。
+    /// 書き出し前に [`Self::require_gemm_alloc_tracked`] を通し、公式の実測記録として
+    /// 永続化するレポートが `gemm_alloc_peak_bytes` 契約を満たすことを fail-closed に強制する。
     pub fn write_to_file(&self, path: &Path) -> Result<(), PeakMemoryError> {
         self.require_gemm_alloc_tracked()?;
         let json = self.to_json()?;
@@ -697,14 +610,10 @@ fn run_cpu_trial(size: usize, trial_index: usize) -> Result<PeakMemoryTrial, Pea
     let buf_c = mem.alloc_zeroed(&[size, size])?;
 
     let ops = fandhe_ai_backend_cpu::CpuBackendOps::new();
-    // `gemm` 実行区間だけを `alloc_tracker` の計測窓に切り出す（`upload`／
-    // `alloc_zeroed` 自体のホスト側確保を GEMM 内部確保と混同しないため。
-    // PR #370 codex-review 指摘 P1 対応）。`measure` が
-    // `MEASUREMENT_LOCK`（`crate::alloc_tracker` モジュール冒頭
-    // 「スレッド安全性」参照）で起点記録〜ピーク読み出しを直列化する
-    // ため、並行する trial 実行同士でグローバル状態（`PEAK_BYTES`／
-    // `BASELINE_BYTES`）を破壊し合わない（PR #370 codex-review 指摘 P1
-    // 再指摘対応）。
+    // `gemm` 実行区間だけを `alloc_tracker` の計測窓に切り出す（`upload`／`alloc_zeroed` 自体の
+    // ホスト側確保を GEMM 内部確保と混同しないため）。`measure` が `MEASUREMENT_LOCK`
+    // （`crate::alloc_tracker` モジュール冒頭「スレッド安全性」参照）で起点記録〜ピーク読み出しを
+    // 直列化するため、並行する trial 同士でグローバル状態を破壊し合わない。
     let start = Instant::now();
     let (gemm_result, gemm_alloc_peak_bytes) = crate::alloc_tracker::measure(|| ops.gemm(&a, &b));
     let gemm_secs = start.elapsed().as_secs_f64();
@@ -762,9 +671,8 @@ fn run_cuda_trial(size: usize, trial_index: usize) -> Result<PeakMemoryTrial, Pe
         allocated_after_drop_bytes,
         gemm_secs,
         vm_hwm_bytes: read_vm_hwm_bytes(),
-        // CUDA driver 確保（`cudarc`）は Rust の `GlobalAlloc` を経由しない
-        // ため `alloc_tracker` では観測できない（`crate::alloc_tracker`
-        // モジュール冒頭「適用範囲」参照。PR #370 codex-review 指摘 P1）。
+        // CUDA driver 確保（`cudarc`）は Rust の `GlobalAlloc` を経由しないため `alloc_tracker` では
+        // 観測できない（`crate::alloc_tracker` モジュール冒頭「適用範囲」参照）。
         gemm_alloc_peak_bytes: None,
     })
 }
@@ -801,10 +709,8 @@ fn run_metal_trial(size: usize, trial_index: usize) -> Result<PeakMemoryTrial, P
         allocated_after_drop_bytes,
         gemm_secs,
         vm_hwm_bytes: read_vm_hwm_bytes(),
-        // Metal（`objc2-metal` の `MTLBuffer`）確保は Rust の `GlobalAlloc`
-        // を経由しないため `alloc_tracker` では観測できない
-        // （`crate::alloc_tracker` モジュール冒頭「適用範囲」参照。
-        // PR #370 codex-review 指摘 P1）。
+        // Metal（`objc2-metal` の `MTLBuffer`）確保は Rust の `GlobalAlloc` を経由しないため
+        // `alloc_tracker` では観測できない（`crate::alloc_tracker` モジュール冒頭「適用範囲」参照）。
         gemm_alloc_peak_bytes: None,
     })
 }
@@ -838,23 +744,12 @@ pub fn run_peak_memory(config: &PeakMemoryConfig) -> Result<PeakMemoryReport, Pe
 
 /// `peak_memory_bench` CLI（`src/bin/peak_memory_bench.rs`）の解析済み引数。
 ///
-/// パース処理・その回帰テストをライブラリ側へ寄せる（イシュー #161 PR #357
-/// codex-review 再指摘 P1 対応）: `peak_memory_bench.rs` は本モジュール冒頭
-/// 「`gemm_alloc_peak_bytes` は `TrackingAllocator` がプロセスの
-/// `#[global_allocator]` として有効化されている場合に限り `Some`」という契約を
-/// 満たすため、`#[cfg(test)]` を付けず常時 `TrackingAllocator` を宣言する
-/// （通常実行でも計測対象のため）。そのため同バイナリの `cargo test --bin`
-/// プロセスは全 `#[test]` がこの `TrackingAllocator` を共有し、libtest の
-/// 既定並列実行下では他テストのスレッド起動・終了に伴う確保・解放が
-/// `gemm_alloc_peak_bytes` を計測する `measure()` 区間へ干渉しうる
-/// （`alloc_tracker` モジュール冒頭「スレッド安全性」参照。テスト関数内
-/// ロックでは `#[test]` 本体の外側で起こる干渉を防げない）。CLI の引数
-/// パース・検証バイパス回帰は `TrackingAllocator` の実測値に依存しないため、
-/// ロジックごと本モジュールへ移し `cargo test --lib`（`TrackingAllocator` を
-/// 宣言しない通常のテストバイナリ）側でテストする。バイナリ本体は
-/// [`parse_peak_memory_cli_args`]／[`emit_peak_memory_report`] を呼ぶだけの
-/// 薄い `main()` になり、`cargo test --bin peak_memory_bench` は `#[test]` を
-/// 一切持たなくなる（干渉源そのものを消す）。
+/// パース処理と回帰テストをライブラリ側へ寄せている。`peak_memory_bench` は
+/// `gemm_alloc_peak_bytes` の契約を満たすため常時 `TrackingAllocator` を宣言し、同バイナリの
+/// `cargo test --bin` は全 `#[test]` がこれを共有して干渉しうる（`alloc_tracker` モジュール冒頭
+/// 「スレッド安全性」参照）。そこでロジックを本モジュールへ移して `cargo test --lib` で試験し、
+/// バイナリ本体は [`parse_peak_memory_cli_args`]／[`emit_peak_memory_report`] を呼ぶだけの
+/// 薄い `main()` にして `#[test]` を持たせない。
 #[derive(Debug)]
 pub struct PeakMemoryCliArgs {
     pub backend: PeakMemoryBackend,
@@ -928,14 +823,11 @@ pub fn parse_peak_memory_cli_args(raw: &[String]) -> Result<PeakMemoryCliArgs, S
 /// `peak_memory_bench` CLI の公式出力（標準出力または `--out` 先ファイル）を
 /// 確定する唯一の経路（`main()` から呼ばれる）。
 ///
-/// 出力先の分岐（`out`）に関わらず、シリアライズより前に必ず
-/// [`PeakMemoryReport::require_gemm_alloc_tracked`] を通す。`--out` 経路は
-/// `write_to_file()` が内部で同メソッドを呼ぶため元々 fail-closed だったが、
-/// 標準出力（`out: None`。`make peak-memory-bench` の既定経路）は `to_json()` の
-/// みで検証をバイパスできてしまい、CPU の `gemm_alloc_peak_bytes` が `None` または
-/// 過小でも「公式記録」として出力されてしまっていた（PR #370 codex-review 再指摘
-/// P1 対応）。検証を `main()` の分岐の外側・本関数の入口に集約することで、将来
-/// 出力経路を追加しても検証バイパスの抜け道にならない構造にする。
+/// 出力先（`out`）に関わらず、シリアライズ前に必ず
+/// [`PeakMemoryReport::require_gemm_alloc_tracked`] を通す。`--out` 経路は `write_to_file()` が
+/// 同メソッドを呼ぶが、標準出力（`out: None`。`make peak-memory-bench` の既定経路）は
+/// `to_json()` のみで検証をバイパスできるため、検証を本関数の入口に集約し、将来の出力経路追加でも
+/// 抜け道にならない構造にする。
 pub fn emit_peak_memory_report(
     report: &PeakMemoryReport,
     out: Option<&Path>,
@@ -1043,14 +935,12 @@ mod tests {
         }
     }
 
-    // `run_peak_memory_cpu_gemm_alloc_peak_bytes_reflects_real_gemm_allocation`・
-    // `require_gemm_alloc_tracked_accepts_cpu_report_with_tracking_active`
-    // （実測 `gemm_alloc_peak_bytes` に依存するテスト）は、本テストバイナリ
-    // （`cargo test --lib`）が `TrackingAllocator` を `#[global_allocator]`
-    // 宣言しなくなったため（イシュー #161 PR #357 codex-review 再指摘 P1
-    // 対応。`crate::alloc_tracker` モジュール冒頭「スレッド安全性」参照）、
-    // `tests/alloc_tracker_serial.rs`（`harness = false` の専用プロセス）へ
-    // 移設した。libtest の並列実行を経由しない唯一の場所であるため。
+    // 実測 `gemm_alloc_peak_bytes` に依存するテスト
+    // （`run_peak_memory_cpu_gemm_alloc_peak_bytes_reflects_real_gemm_allocation`・
+    // `require_gemm_alloc_tracked_accepts_cpu_report_with_tracking_active`）は、本テストバイナリ
+    // （`cargo test --lib`）が `TrackingAllocator` を `#[global_allocator]` 宣言しないため、
+    // `tests/alloc_tracker_serial.rs`（`harness = false` の専用プロセス）に置く
+    // （`crate::alloc_tracker` モジュール冒頭「スレッド安全性」参照）。
 
     #[test]
     fn report_json_roundtrip_preserves_validation() {
@@ -1083,12 +973,10 @@ mod tests {
         ));
     }
 
-    /// [`PeakMemoryReport::require_gemm_alloc_tracked`] の fail-closed 挙動: 旧スキーマ
-    /// （`gemm_alloc_peak_bytes` 実測前）の CPU レポートを模した `None` を fail-closed で
-    /// 拒否することを確認する（本イシューの codex-review P1 指摘そのものの回帰テスト:
-    /// 「旧スキーマの実測データが現行スキーマの結果として黙って正常扱いされる」ことを防ぐ）。
-    /// `gemm_alloc_peak_bytes` を手動で `None` に上書きするため、`TrackingAllocator` が
-    /// `#[global_allocator]` として有効化されているかに依存しない
+    /// [`PeakMemoryReport::require_gemm_alloc_tracked`] の fail-closed 挙動: 実測前の古い
+    /// スキーマの CPU レポートを模した `None` を拒否することを確認する（古いスキーマの実測
+    /// データが現行の結果として黙って正常扱いされることを防ぐ）。`gemm_alloc_peak_bytes` を
+    /// 手動で `None` に上書きするため、`TrackingAllocator` が有効かに依存しない
     /// （`cargo test --lib` で実行可能）。
     #[test]
     fn require_gemm_alloc_tracked_rejects_none_for_cpu() {
@@ -1134,9 +1022,7 @@ mod tests {
     }
 
     // --- 以下、`peak_memory_bench` CLI（`src/bin/peak_memory_bench.rs`）の
-    // 引数パース・出力経路回帰テスト（イシュー #161 PR #357 codex-review
-    // 再指摘 P1 対応で本モジュールへ移設。`parse_peak_memory_cli_args`
-    // doc comment 参照）。
+    // 引数パース・出力経路回帰テスト（`parse_peak_memory_cli_args` doc comment 参照）。
 
     #[test]
     fn parse_peak_memory_cli_args_requires_backend() {
@@ -1187,11 +1073,9 @@ mod tests {
         assert!(parse_peak_memory_cli_args(&raw).is_err());
     }
 
-    /// [`emit_peak_memory_report`] の標準出力経路（`out: None`）が
-    /// `gemm_alloc_peak_bytes` 欠落を fail-closed で拒否することの回帰テスト
-    /// （PR #370 codex-review 再指摘 P1: 「`--out` 省略時は `to_json()` のみが
-    /// 呼ばれ検証をバイパスできていた」欠陥そのものの再現）。手動上書きのため
-    /// `TrackingAllocator` 有効化に依存しない。
+    /// [`emit_peak_memory_report`] の標準出力経路（`out: None`）が `gemm_alloc_peak_bytes` 欠落を
+    /// fail-closed で拒否することの回帰テスト（`--out` 省略時に `to_json()` のみが呼ばれ検証を
+    /// バイパスできていた欠陥の再現）。手動上書きのため `TrackingAllocator` 有効化に依存しない。
     #[test]
     fn emit_peak_memory_report_rejects_missing_gemm_alloc_tracking_via_stdout() {
         let config = PeakMemoryConfig::new(PeakMemoryBackend::Cpu, 32, 1).unwrap();

@@ -1,30 +1,17 @@
 //! `bench_harness::alloc_tracker::TrackingAllocator` の実測値
-//! （`gemm_alloc_peak_bytes`／`measure()` の戻り値）に依存する検証を、
-//! libtest の既定ハーネスを一切経由しない単一プロセス・単一スレッドで
-//! 実行する専用テストターゲット（イシュー #161 PR #357 codex-review 再指摘
-//! P1 対応）。
+//! （`gemm_alloc_peak_bytes`／`measure()` の戻り値）に依存する検証を、libtest の既定ハーネスを
+//! 経由しない単一プロセス・単一スレッドで実行する専用テストターゲット。
 //!
-//! ## なぜ `harness = false` か（`crates/bench-harness/Cargo.toml` の
-//! `[[test]] name = "alloc_tracker_serial"` 参照）
+//! ## なぜ `harness = false` か（`crates/bench-harness/Cargo.toml` の `[[test]]` 参照）
 //!
-//! `TrackingAllocator` はプロセス全体で共有される `CURRENT_BYTES`／
-//! `PEAK_BYTES`（`bench_harness::alloc_tracker`）を持つ。libtest の既定
-//! ハーネスは各 `#[test]` をワーカースレッドへ並列ディスパッチし、
-//! テスト関数の**本体を** `Mutex` 等でロック直列化しても、libtest 自身が
-//! 行うスレッド起動・終了・結果処理はそのロックの外側で並行に走る
-//! （イシュー #161 PR #357 codex-review 再指摘 P1 の指摘そのもの）。
-//! したがって「同一プロセス内に `TrackingAllocator` を共有する他の
-//! `#[test]` が存在する」こと自体が干渉源であり、ロックでは原理的に
-//! 塞げない。本ファイルは `harness = false`（`fn main()` が libtest を
-//! 介さず直接エントリポイントになる）とし、`main()` が各検査関数を
-//! スレッドを一切生成せず順番に呼ぶ。これにより「`TrackingAllocator` を
-//! 唯一の `#[global_allocator]` として持つプロセス中で、計測対象の
-//! コード以外は何も並行実行されない」ことを構造的に保証する。
+//! `TrackingAllocator` はプロセス全体で共有されるカウンタ（`bench_harness::alloc_tracker`）を
+//! 持つ。libtest の既定ハーネスは各 `#[test]` をワーカースレッドへ並列ディスパッチし、
+//! 本体をロックで直列化しても、スレッド起動・終了・結果処理はロックの外側で並行に走るため、
+//! ロックでは干渉を原理的に塞げない。本ファイルは `harness = false` とし、`main()` が
+//! 各検査関数をスレッドを生成せず順番に呼ぶ。
 //!
-//! integration test（`tests/` 配下）としてライブラリ本体（`cargo test
-//! --lib`）とは別プロセス・別バイナリでコンパイル・実行されるため、
-//! `bench_harness::peak_memory::tests`（`cargo test --lib`。`System` が
-//! 既定アロケータ）とは独立して安全に共存する。
+//! integration test として `cargo test --lib` とは別プロセスで実行されるため、
+//! `bench_harness::peak_memory::tests`（`System` が既定アロケータ）と独立に共存できる。
 
 use bench_harness::alloc_tracker::TrackingAllocator;
 use bench_harness::alloc_tracker::measure;
@@ -41,20 +28,14 @@ static GLOBAL_ALLOCATOR: TrackingAllocator = TrackingAllocator;
 
 /// `LEN` バイト確保後のピーク下限判定に許容する雑音マージン。
 ///
-/// 本バイナリは `harness = false` により他コードと並行実行されないため、
-/// `cargo test --lib` の並列実行下で問題になっていた「他テストの確保・
-/// 解放による下振れ」は原理的に発生しない。それでも OS・ランタイムの
-/// 内部確保（スレッドスタック等。本バイナリは単一スレッドだが `println!`
-/// のバッファリング等、細かな確保はありうる）による無視できる程度の
-/// 雑音を見込み、`.claude/rules/coding-rust.md`「バックエンド間数値一致
-/// テストの許容誤差を単独で緩和しない」の精神に倣い、値そのもの
-/// （99.9%）は変更せず据え置く（緩和ではなく維持）。
+/// 本バイナリは `harness = false` で他コードと並行実行されないが、OS・ランタイムの内部確保
+/// （`println!` のバッファリング等）による無視できる程度の雑音を見込む。
+/// 値（99.9%）は `.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を
+/// 単独で緩和しない」に従い、緩めない。
 const NOISE_TOLERANCE_RATIO: f64 = 0.999;
 
-/// 既知サイズのヒープ確保を挟むことで、`measure` が実際のアロケータ
-/// イベントを反映することを確認する（PR #370 codex-review 指摘 P1 の
-/// 回帰テスト。旧 `alloc_tracker::tests::measure_reflects_real_heap_allocation`
-/// を本バイナリへ移設）。
+/// 既知サイズのヒープ確保を挟むことで、`measure` が実際のアロケータイベントを
+/// 反映することを確認する。
 fn check_measure_reflects_real_heap_allocation() {
     const LEN: usize = 64 * 1024 * 1024;
     let (_, peak) = measure(|| {
@@ -74,9 +55,7 @@ fn check_measure_reflects_real_heap_allocation() {
     );
 }
 
-/// `measure` が計測区間を正しく区切ることを確認する（旧
-/// `alloc_tracker::tests::measure_clears_previous_interval` を本バイナリへ
-/// 移設）。
+/// `measure` が計測区間を正しく区切ることを確認する。
 fn check_measure_clears_previous_interval() {
     const LEN: usize = 64 * 1024 * 1024;
     let (_, first_peak) = measure(|| {
@@ -101,12 +80,9 @@ fn check_measure_clears_previous_interval() {
     );
 }
 
-/// `MEASUREMENT_LOCK`（`bench_harness::alloc_tracker`）が並行呼び出しを
-/// 直列化することの回帰テスト（旧
-/// `alloc_tracker::tests::measure_serializes_concurrent_callers` を本
-/// バイナリへ移設）。本検査自体は複数スレッドを spawn するが、本バイナリ
-/// 内に他の検査関数が並行実行されない（`main()` が順番に呼ぶ）ため、
-/// スレッド起動・終了ノイズが他検査の計測区間へ混入する心配はない。
+/// `MEASUREMENT_LOCK`（`bench_harness::alloc_tracker`）が並行呼び出しを直列化することの
+/// 回帰テスト。本検査自体は複数スレッドを spawn するが、他の検査関数は並行実行されない
+/// （`main()` が順番に呼ぶ）ため、スレッド起動・終了ノイズは他検査の計測区間へ混入しない。
 fn check_measure_serializes_concurrent_callers() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -131,26 +107,19 @@ fn check_measure_serializes_concurrent_callers() {
         })
         .collect();
 
-    // 全 handle を先に join し切ってから検査する: 1 件目の join 直後に
-    // expect すると、途中の panic の unwind で残りの JoinHandle が drop
-    // されて detach される（Cursor Bugbot 指摘）。detach された生存スレッドは
-    // 本ファイルが唯一の #[global_allocator] として依存する前提（L100-105
-    // 「スレッド起動・終了ノイズが他検査の計測区間へ混入する心配はない」）を
-    // 破り、TrackingAllocator 経由の確保が後続検査の計測区間へ混入しうる。
+    // 全 handle を先に join し切ってから検査する: 1 件目の join 直後に expect すると、
+    // 途中の panic の unwind で残りの JoinHandle が drop されて detach され、生存スレッドの
+    // 確保が後続検査の計測区間へ混入しうる（本ファイルの前提を破る）。
     let join_results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
     for result in join_results {
         result.expect("直列化が破れていれば closure 内の assert_eq! で panic し検出される");
     }
 }
 
-/// PR #370 codex-review 指摘 P1 の回帰テスト: `gemm_alloc_peak_bytes` が
-/// `BackendOps::gemm` の実ヒープ確保（出力 `Vec<f32>`・BLIS パッキング
-/// バッファ）を実測しており、`MemoryOps` 経由の理論値（`peak_bytes`）から
-/// 独立していることを確認する（旧 `peak_memory::tests::
-/// run_peak_memory_cpu_gemm_alloc_peak_bytes_reflects_real_gemm_allocation`
-/// を本バイナリへ移設。`gemm_alloc_peak_bytes` は `TrackingAllocator` が
-/// `#[global_allocator]` として有効化されている場合のみ `Some` になる契約
-/// のため、`cargo test --lib` では検証できない）。
+/// `gemm_alloc_peak_bytes` が `BackendOps::gemm` の実ヒープ確保（出力 `Vec<f32>`・BLIS
+/// パッキングバッファ）を実測しており、`MemoryOps` 経由の理論値（`peak_bytes`）から
+/// 独立していることを確認する。`gemm_alloc_peak_bytes` は `TrackingAllocator` が有効な
+/// 場合のみ `Some` になる契約のため、`cargo test --lib` では検証できない。
 fn check_gemm_alloc_peak_bytes_reflects_real_gemm_allocation() {
     let size = 256;
     let config = PeakMemoryConfig::new(PeakMemoryBackend::Cpu, size, 2).unwrap();
@@ -171,11 +140,8 @@ fn check_gemm_alloc_peak_bytes_reflects_real_gemm_allocation() {
 }
 
 /// [`bench_harness::peak_memory::PeakMemoryReport::require_gemm_alloc_tracked`]
-/// の正常系: `TrackingAllocator` が有効化されている本バイナリでは
-/// `gemm_alloc_peak_bytes` が `Some` になるため、CPU の公式実測記録と同じ
-/// 形のレポートを素通しできることを確認する（旧
-/// `peak_memory::tests::require_gemm_alloc_tracked_accepts_cpu_report_with_tracking_active`
-/// を本バイナリへ移設）。
+/// の正常系: `TrackingAllocator` が有効な本バイナリでは `gemm_alloc_peak_bytes` が
+/// `Some` になるため、CPU の公式実測記録と同じ形のレポートを素通しできる。
 fn check_require_gemm_alloc_tracked_accepts_cpu_report_with_tracking_active() {
     let config = PeakMemoryConfig::new(PeakMemoryBackend::Cpu, 32, 2).unwrap();
     let report = run_peak_memory(&config).unwrap();
@@ -183,10 +149,8 @@ fn check_require_gemm_alloc_tracked_accepts_cpu_report_with_tracking_active() {
 }
 
 /// [`bench_harness::peak_memory::emit_peak_memory_report`] の正常系:
-/// `TrackingAllocator` が有効化されている本バイナリでは通常の CPU 計測結果が
-/// 標準出力経路（`out: None`）で成功することを確認する（旧
-/// `peak_memory_bench.rs::tests::emit_report_accepts_tracked_cpu_report_via_stdout`
-/// を本バイナリへ移設。イシュー #161 PR #357 CI 失敗の原因テストそのもの）。
+/// `TrackingAllocator` が有効な本バイナリでは通常の CPU 計測結果が
+/// 標準出力経路（`out: None`）で成功する。
 fn check_emit_peak_memory_report_accepts_tracked_cpu_report_via_stdout() {
     let config = PeakMemoryConfig::new(PeakMemoryBackend::Cpu, 32, 2).unwrap();
     let report = run_peak_memory(&config).unwrap();

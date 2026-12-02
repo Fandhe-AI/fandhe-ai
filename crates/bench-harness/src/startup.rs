@@ -1,82 +1,28 @@
-//! プロセス起動コスト計測ハーネス（TASK-13.1a・イシュー #170）。
+//! プロセス起動コスト計測ハーネス（TASK-13.1a）。
 //!
-//! v1（旧 `rust-ai-library-v1`）は CubeCL/Burn の JIT・autotune を前提に
-//! コールド（`target/autotune/` 削除後の初回起動）・ウォームの起動コストを
-//! PyTorch 比で実測していた（PoC-5。ウォーム時 約 1.9〜2.7 倍・コールド時
-//! 約 21〜24 倍。`docs/spec/03-poc/poc-5-performance/README.md`）。v2 自作
-//! カーネル（CUDA は NVRTC 実行時コンパイル・autotune 探索なし）では
-//! 「コールド」に対応する既存の永続キャッシュが存在しないため、本モジュールは
-//! v2 向けにコールド／ウォームを再定義したうえで、再現可能な計測を行う
-//! ハーネスのみを提供する（実測の実施・v1 差分の記録は兄弟イシュー #171・
-//! TASK-13.1b のスコープ。本イシューでは行わない）。
-//!
-//! ## コールド／ウォームの v2 定義
-//!
-//! CUDA の起動コストに影響する永続状態は、NVRTC コンパイル結果を保持する
-//! CUDA ドライバの JIT キャッシュ（既定 `CUDA_CACHE_PATH=~/.nv/ComputeCache`）
-//! である（`crates/backend-cuda/src/nvrtc.rs` はコンパイル結果をディスクへ
-//! 永続化しないため、NVRTC コンパイル自体は毎プロセス発生する。差が出るのは
-//! ドライバ側 JIT キャッシュと OS ページキャッシュ）。
+//! v2 自作カーネル（CUDA は NVRTC 実行時コンパイル）には v1 の autotune 相当の永続キャッシュが
+//! ないため、コールド／ウォームを次のように再定義して再現可能に計測する（実測の実施は範囲外）。
 //!
 //! | 状態 | 定義 | 実現方法 |
 //! |------|------|---------|
 //! | コールド | ドライバ JIT キャッシュなしの初回起動 | 試行ごとに新規の空ディレクトリを作成し子プロセスの `CUDA_CACHE_PATH` に設定する |
 //! | ウォーム | キャッシュ存在下での再起動 | priming 実行を 1 回行った後、同一の `CUDA_CACHE_PATH` を再利用して計測する |
 //!
-//! ユーザーの実キャッシュ（`~/.nv/ComputeCache`）には一切触れない
-//! （hermetic・再現可能・並列実行される他イシューの作業を汚さない）。
-//! 環境変数の設定は [`std::process::Command::env`] で子プロセスのみに適用し、
-//! 本プロセス（ハーネス）・共有環境は変更しない（`.claude/rules/security.md` A08）。
+//! 起動コストに影響する永続状態は CUDA ドライバの JIT キャッシュ（既定 `~/.nv/ComputeCache`）で、
+//! 実キャッシュには触れない（hermetic）。環境変数は [`std::process::Command::env`] で子プロセスのみに
+//! 適用する（`.claude/rules/security.md` A08）。試行回数は `protocol::MIN_ITERATIONS` ではなく既定
+//! [`DEFAULT_STARTUP_TRIALS`]（5 回）の中央値＋Q1/Q3（プロセス spawn が毎回要るため独立した
+//! [`StartupConfig`] を使う）。
 //!
-//! CPU バックエンドは JIT を持たないため、コールド／ウォームの実測値は
-//! 理論上ほぼ同一になるはずであり、その事実自体が v1 との重要な差分データ点
-//! となる（#171 の実測で確認する）。
+//! 計測は 2 系統: 内部（probe 子プロセス `bin/startup_probe` が (1) バックエンド初期化完了・
+//! (2) 初回カーネル完了を自己計測し `ProbeReport` を 1 行 JSON で出す。CUDA の (2) にはホスト⇔
+//! デバイス転送も含まれる）と、外部（親が `Command::spawn` 前後で測る wall time）。
 //!
-//! ## 計測プロトコル（`protocol` モジュールとの回数使い分け）
-//!
-//! `protocol::MIN_ITERATIONS`（20 回以上）はプロセス内カーネル単発計測用の
-//! 下限であり、プロセスそのものを毎回 spawn するプロセスレベル計測に同じ下限を
-//! 課すと 1 フェーズあたり数十プロセスの起動が必要になり過大である。本モジュールは
-//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値を採用し」に従い、
-//! 既定 [`DEFAULT_STARTUP_TRIALS`]（5 回）の中央値＋Q1/Q3 を採用する独立した
-//! [`StartupConfig`] を用いる（`protocol::MeasurementConfig` の下限とは無関係）。
-//!
-//! ## 計測 2 系統
-//!
-//! - **内部計測**: probe 子プロセス（[`crate`] の `bin/startup_probe`）が
-//!   `main()` 冒頭の [`std::time::Instant`] から (1) バックエンド初期化完了・
-//!   (2) 初回カーネル完了（`BackendOps::gemm` 相当の呼び出しが完了待ち込みで
-//!   返った時点）までを自己計測し、`ProbeReport` として標準出力へ 1 行 JSON で
-//!   出力する。CUDA 経路は `CudaGemm::run_tiled_f32` がホスト側スライスを
-//!   受け取り内部で `clone_htod`／`clone_dtoh` を行う契約であるため、(2) の
-//!   区間には「NVRTC コンパイル＋カーネル起動＋完了待ち」に加えホスト⇔デバイス間
-//!   転送コストが含まれる（`sync` モジュールの「ホスト転送を伴わない完了待ち」
-//!   契約とは異なる。転送を除いたカーネル単体計測には `backend-cuda` 側に
-//!   デバイス常駐バッファを扱う新規 API が要る。PR #360 codex-review 指摘・
-//!   Medium「Kernel metric includes host transfers」への対応として、実装を
-//!   変えず本ドキュメントの記述を実測経路に合わせて訂正した）。
-//! - **外部計測**: 本モジュール（親ハーネス）が `Command::spawn` 前後の
-//!   [`std::time::Instant`] で計測する wall time（プロセス生成・動的リンク込み。
-//!   v1 の `time` コマンド計測に対応）。
-//!
-//! ## セキュリティ（OWASP Top 10。`.claude/rules/security.md`）
-//!
-//! - probe への引数は許可リスト方式（[`StartupBackend::parse`]）で検証し、
-//!   `Command` の引数配列で子プロセスを起動する（シェル経由の文字列展開を行わない。A03）。
-//! - probe 標準出力・標準エラー出力は `Command::spawn` 後に上限付きストリーミング読み取り
-//!   （`PROBE_STDOUT_LIMIT_BYTES`／`PROBE_STDERR_LIMIT_BYTES`）を行い、超過を検知した
-//!   時点で子プロセスを kill・reap してから拒否する（`Command::output` による全量バッファ
-//!   後の事後チェックでは、上限チェックが効く前に異常肥大化した出力でメモリ枯渇しうるため
-//!   採用しない。PR #360 codex-review 指摘 P1）。上限内に収まった標準出力のみ `serde_json`
-//!   により型付きパースし、[`StartupReport::validate`] / [`ProbeReport::validate`] の
-//!   スキーマ検証を経ずに生値へアクセスできる経路は設けない（A03・A08）。
-//! - 一時キャッシュディレクトリは一意名で [`std::fs::create_dir`]（既存なら失敗）し、
-//!   予測可能パスの事前作成・シンボリックリンク差し替えによる書き込み先誘導を排除する（A01）。
-//! - probe 1 回の実行は `PROBE_TIMEOUT` を上限とし、`mpsc::Receiver::recv_timeout` で
-//!   監視する。GPU ドライバ・カーネル停止等により probe が生存したまま無出力になっても
-//!   `run_probe_once`（延いては `startup_bench`）が無期限にハングしないよう、上限超過時は
-//!   子プロセスを kill・reap して型付きエラー（[`StartupError::ProbeTimeout`]）を返す
-//!   （PR #360 codex-review 指摘 P1）。
+//! セキュリティ（`.claude/rules/security.md`）: probe 引数は許可リスト検証（A03）・`Command` の
+//! 引数配列で起動（シェル非経由）。標準出力・標準エラーは上限付きで読み、超過は kill・reap して
+//! 拒否（メモリ枯渇防止）。出力は `validate()` を経た型付きパースのみ（A03・A08）。一時ディレクトリは
+//! 一意名の `create_dir`（既存なら失敗。A01）。probe は `PROBE_TIMEOUT` で打ち切り
+//! [`StartupError::ProbeTimeout`] を返す。
 
 use crate::stats::{self, BenchError as StatsError};
 use serde::{Deserialize, Serialize};
@@ -101,43 +47,39 @@ pub const DEFAULT_STARTUP_TRIALS: usize = 5;
 
 /// 1 フェーズあたりの試行回数の許容上限。
 ///
-/// コールド計測は試行ごとにプロセス spawn ＋一時ディレクトリ作成を伴うため
-/// （`run_cold`）、CLI から極端に大きい値（例: `u64::MAX`）を渡されると
-/// `run_cold`／`run_warm` の `Vec::with_capacity(config.trials)` が
-/// 過大なメモリ確保を試み、通常の [`StartupError`] では回収できない abort や
-/// メモリ枯渇を招く（PR #360 codex-review P1 指摘）。実運用の試行回数
-/// （[`DEFAULT_STARTUP_TRIALS`] 5 回・手動デバッグでの数十〜数百回）を
-/// 十分に超える桁で上限を設け、[`StartupConfig::new`] で fail-closed に拒否する。
+/// コールド計測は試行ごとにプロセス spawn ＋一時ディレクトリ作成を伴うため（`run_cold`）、
+/// CLI から極端に大きい値（例: `u64::MAX`）を渡されると `run_cold`／`run_warm` の
+/// `Vec::with_capacity(config.trials)` が過大なメモリ確保を試み、通常の [`StartupError`] では
+/// 回収できない abort やメモリ枯渇を招く。実運用の試行回数（[`DEFAULT_STARTUP_TRIALS`] 5 回・
+/// 手動デバッグでの数十〜数百回）を十分に超える桁で上限を設け、[`StartupConfig::new`] で
+/// fail-closed に拒否する。
 pub const MAX_STARTUP_TRIALS: usize = 10_000;
 
 /// probe 子プロセス標準出力の許容上限（バイト）。
 ///
-/// [`run_probe_once`] は `Command::spawn` 後に [`read_capped`] で標準出力を
-/// この上限＋1 チャンク分までしか読み取らず、超過を検知した時点で子プロセスを
-/// kill・reap してから [`StartupError::ProbeOutputTooLarge`] を返す（全量バッファ後に
-/// 上限チェックする `Command::output` 方式は、異常肥大化した出力に対しチェックが効く前に
-/// メモリ枯渇しうるため採用しない。PR #360 codex-review 指摘 P1）。probe は同一ビルドの
-/// 第一者バイナリのため通常は超過しないが、異常終了・想定外出力（無限ループ等の実装バグや
-/// `probe_path` 差し替え）時の異常データを打ち切る fail-closed な検証として上限を設ける
+/// [`run_probe_once`] は `Command::spawn` 後に [`read_capped`] で標準出力をこの上限＋1 チャンク
+/// 分までしか読み取らず、超過を検知した時点で子プロセスを kill・reap してから
+/// [`StartupError::ProbeOutputTooLarge`] を返す（全量バッファ後に上限チェックする
+/// `Command::output` 方式は、チェックが効く前にメモリ枯渇しうるため採用しない）。probe は同一ビルドの
+/// 第一者バイナリのため通常は超過しないが、異常終了・想定外出力（実装バグや `probe_path`
+/// 差し替え）時の異常データを打ち切る fail-closed な検証として上限を設ける
 /// （`.claude/rules/security.md` A03）。
 const PROBE_STDOUT_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
 
 /// probe 子プロセス標準エラー出力の許容上限（バイト）。[`PROBE_STDOUT_LIMIT_BYTES`] と
-/// 同じ理由・同じ [`read_capped`] 経路で適用する（旧実装は stderr に上限がなく、
-/// 異常終了時の `ProbeExitFailure` 生成経路がメモリ膨張に無防備だった。PR #360 指摘 P1）。
+/// 同じ理由・同じ [`read_capped`] 経路で適用する（stderr に上限がないと、異常終了時の
+/// `ProbeExitFailure` 生成経路がメモリ膨張に無防備になる）。
 const PROBE_STDERR_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
 
 /// probe 子プロセス 1 回の起動あたりに許容する最大経過時間。
 ///
-/// [`run_probe_once`] は stdout／stderr 読み取りスレッドからの通知を [`mpsc::Receiver::recv_timeout`]
-/// で待ち受け、`start`（`Command::spawn` 直後）からの経過がこの上限を超えた時点で
-/// [`StartupError::ProbeTimeout`] を返す。無条件の `rx.recv()`（タイムアウトなし）は、
-/// GPU ドライバ・カーネル側が停止し probe プロセスが生存したまま無出力（stdout／stderr
-/// いずれのパイプも EOF に至らない）になった場合、読み取りスレッドの `read()` 自体が
-/// 戻ってこないため `run_probe_once`（延いては `startup_bench` 全体）を無期限にハングさせる
-/// （PR #360 codex-review 指摘 P1）。上限超過を検知した時点で [`std::process::Child::kill`]・
-/// `wait` により子プロセスを回収し、パイプの書き込み端を閉じることで読み取りスレッドの
-/// `read()` に EOF を届けて終了させる（`ProbeOutputTooLarge` 経路と同じ回収パターン）。
+/// [`run_probe_once`] は stdout／stderr 読み取りスレッドからの通知を
+/// [`mpsc::Receiver::recv_timeout`] で待ち受け、`start`（`Command::spawn` 直後）からの経過が
+/// この上限を超えた時点で [`StartupError::ProbeTimeout`] を返す。タイムアウトなしの `rx.recv()` は、
+/// GPU ドライバ・カーネル停止で probe が生存したまま無出力（いずれのパイプも EOF に至らない）に
+/// なると読み取りスレッドの `read()` が戻らず、`startup_bench` 全体が無期限にハングする。
+/// 上限超過時は [`std::process::Child::kill`]・`wait` で子プロセスを回収し、パイプの書き込み端を
+/// 閉じて読み取りスレッドへ EOF を届ける（`ProbeOutputTooLarge` 経路と同じ回収パターン）。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// コールド／ウォームの試行間で使う一意なディレクトリ名を採番するカウンタ。
@@ -274,19 +216,14 @@ pub struct ProbeReport {
     /// `device_init_secs` 以上になる（デバイス初期化 → NVRTC コンパイル・カーネル起動・
     /// 完了待ちの順で進むため）。
     ///
-    /// CUDA 経路は `device_init_secs` 計測で取得済みの `CudaDevice` を
-    /// `CudaGemm::new` に明示的に渡すため（`startup_probe.rs::run_cuda`）、
-    /// `first_kernel_secs - device_init_secs` の区間に device の二重初期化は
-    /// 含まれない（#170 レビュー指摘への対応）。ただし `CudaGemm::run_tiled_f32`
-    /// はホスト側スライスを受け取り内部で `clone_htod`／`clone_dtoh` を行う契約
-    /// のため、同区間には「NVRTC コンパイル＋カーネル起動＋完了待ち」に加えて
-    /// ホスト⇔デバイス間転送コストも含まれる（PR #360 codex-review 指摘・Medium
-    /// 「Kernel metric includes host transfers」。転送を含まないカーネル単体計測が
-    /// 要る場合は `backend-cuda` にデバイス常駐バッファを扱う API を追加する必要が
-    /// あり、本タスクのスコープ外）。Metal 経路は `MetalBackendOps::gemm` 内部で
-    /// `MetalContext` が都度再構築される現行実装（本 OS でビルド確認不能のため
-    /// 計測経路は未変更）のため、同区間に `MetalContext` 再構築コストも混入しうる
-    /// （`startup_probe.rs::run_metal` のコメント参照）。
+    /// CUDA 経路は `device_init_secs` 計測で取得済みの `CudaDevice` を `CudaGemm::new` に
+    /// 明示的に渡すため（`startup_probe.rs::run_cuda`）、`first_kernel_secs - device_init_secs` の
+    /// 区間に device の二重初期化は含まれない。ただし `CudaGemm::run_tiled_f32` はホスト側
+    /// スライスを受け取り内部で `clone_htod`／`clone_dtoh` を行う契約のため、同区間には
+    /// 「NVRTC コンパイル＋カーネル起動＋完了待ち」に加えてホスト⇔デバイス間転送コストも含まれる
+    /// （転送を除くカーネル単体計測には `backend-cuda` にデバイス常駐バッファを扱う API が要る）。
+    /// Metal 経路は `MetalBackendOps::gemm` 内部で `MetalContext` が都度再構築されるため、同区間に
+    /// `MetalContext` 再構築コストも混入しうる（`startup_probe.rs::run_metal` のコメント参照）。
     pub first_kernel_secs: f64,
 }
 
@@ -373,7 +310,7 @@ pub struct StartupReport {
     pub wall_secs: QuartileSecs,
     pub device_init_secs: QuartileSecs,
     pub first_kernel_secs: QuartileSecs,
-    /// 全試行の生データ（#171 での詳細分析・再現性検証に使う）。
+    /// 全試行の生データ（詳細分析・再現性検証に使う）。
     pub samples: Vec<StartupTrial>,
 }
 
@@ -406,7 +343,7 @@ impl StartupReport {
     /// （`report::BenchReport::validate` と同型の方針。詳細は同モジュール参照）。
     ///
     /// `backend` は許可リスト（[`StartupBackend::parse`]）で検証し、改ざんされた自由文字列を
-    /// 「検証済み DTO」として後続の性能比較に渡さない（#170 レビュー指摘への対応。
+    /// 「検証済み DTO」として後続の性能比較に渡さない（`.claude/rules/security.md` A08）。分位点
     /// `.claude/rules/security.md` A08）。分位点（`wall_secs`／`device_init_secs`／
     /// `first_kernel_secs`）は非負性に加え、`samples` から [`stats::median_q1_q3`] で
     /// 再計算した値と完全一致することを要求する（同関数は決定的な
@@ -601,13 +538,11 @@ enum ProbeStream {
 
 /// 読み取りストリームを `limit` バイトを超えるまでチャンク単位で読み取る。
 ///
-/// [`run_probe_once`] が probe 子プロセスの stdout／stderr パイプに用いる。
-/// `Command::output` のように全量をバッファしてから上限検査する方式だと、
-/// 異常肥大化した出力に対してチェックが効く前にメモリ枯渇しうる（PR #360
-/// codex-review 指摘 P1）。本関数は読み取りループ中に `limit` 超過を検知した
-/// 時点（最大でも 1 チャンク分の超過）で打ち切り、`(読み取り済みバイト列, 超過フラグ)`
-/// を返す。呼び出し側は超過フラグが立った場合、破棄前提のバッファとして扱い、
-/// 子プロセスを kill・reap する。
+/// [`run_probe_once`] が probe 子プロセスの stdout／stderr パイプに用いる。`Command::output` の
+/// ように全量をバッファしてから上限検査する方式は、チェックが効く前にメモリ枯渇しうる。
+/// 本関数は読み取りループ中に `limit` 超過を検知した時点（最大でも 1 チャンク分の超過）で
+/// 打ち切り、`(読み取り済みバイト列, 超過フラグ)` を返す。呼び出し側は超過フラグが立った場合、
+/// バッファを破棄前提として扱い、子プロセスを kill・reap する。
 fn read_capped<R: Read>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::with_capacity(limit.min(64 * 1024));
     let mut chunk = [0u8; 64 * 1024];
@@ -626,35 +561,23 @@ fn read_capped<R: Read>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>
 /// probe を 1 回起動し、外部計測（wall time）と内部計測（[`ProbeReport`]）を得る。
 ///
 /// `cache_dir`: `Some` の場合は子プロセスの `CUDA_CACHE_PATH` にそのディレクトリを設定する
-/// （コールド／ウォームいずれも本関数を経由する。呼び出し側がディレクトリの生成・再利用を
-/// 制御する）。`None` の場合は `CUDA_CACHE_PATH` を明示的に子プロセス環境から除去する
-/// （CPU 計測時や、親プロセスの環境変数を意図せず継承させないための明示化）。
+/// （コールド／ウォームとも本関数を経由し、呼び出し側がディレクトリの生成・再利用を制御する）。
+/// `None` の場合は `CUDA_CACHE_PATH` を子プロセス環境から明示的に除去する（親の環境変数を
+/// 意図せず継承させないため）。
 ///
-/// `CUDA_CACHE_DISABLE` は `cache_dir` の値によらず常に子プロセス環境から除去する。
-/// この変数は driver の JIT キャッシュ機構そのものを無効化するため、親プロセス側の
-/// 環境で `1` が設定されたまま継承させると、`cache_dir` へ独自の `CUDA_CACHE_PATH` を
-/// 与えてもウォームフェーズの priming（1 回目の実行でキャッシュを充填する）が
-/// 効かず、コールド／ウォームの計測結果が無言で同一値に収束してしまう
-/// （PR #360 codex-review 指摘・Medium「Warm phase ignores cache disable」）。
-///
-/// 環境変数の設定は `Command::env`/`env_remove` により**子プロセスのみ**に適用され、
-/// 本ハーネス（親プロセス）・共有環境は変更しない（`.claude/rules/security.md` A08）。
+/// `CUDA_CACHE_DISABLE` は `cache_dir` によらず常に子プロセス環境から除去する。親で `1` が
+/// 設定されたまま継承されると JIT キャッシュ機構が無効化され、ウォームフェーズの priming が
+/// 効かずコールド／ウォームの結果が無言で同一値に収束するため。環境変数の設定は
+/// `Command::env`/`env_remove` により**子プロセスのみ**に適用し、親・共有環境は変更しない
+/// （`.claude/rules/security.md` A08）。
 ///
 /// stdout／stderr は `spawn` 後に別スレッドで [`read_capped`] を用い上限付きに読み取る
-/// （2 ストリームを同一スレッドで順に `read_to_end` すると、子プロセスが埋めた側の
-/// パイプバッファが詰まりデッドロックしうるため並行読み取りが必須）。
-///
-/// 2 スレッドの結果は `mpsc` チャネルで親スレッドへ通知する（`JoinHandle::join` を
-/// stdout → stderr の順に単純に呼ぶ構成は使わない）。stdout 側が上限超過を検知して
-/// 早期終了しても、子プロセスはまだ生きたまま stdout パイプへ書き込み続けようとして
-/// ブロックしうる。子プロセスが stdout 書き込みでブロックしている間は stderr 側の
-/// EOF も届かないため、「stdout join 完了 → stderr join 開始」の順序だと stderr の
-/// join が永久に返らずデッドロックする（PR #360 codex-review 指摘 P1）。
-/// 本実装はどちらのスレッドが先に結果を送っても即座に受信できるよう両者からの
-/// メッセージを同一チャネルで待ち受け、いずれかが上限超過を報告した時点で
-/// （もう一方の完了を待たずに）直ちに子プロセスを kill する。これにより、
-/// もう一方のスレッドが待っていた EOF は子プロセス終了に伴うパイプクローズで
-/// 発生し、ブロックが解消される。
+/// （同一スレッドで順に `read_to_end` すると、子が埋めた側のパイプが詰まりデッドロックしうるため
+/// 並行読み取りが必須）。2 スレッドの結果は `mpsc` チャネルで親へ通知し、`JoinHandle::join` を
+/// stdout → stderr の順に呼ぶ構成は使わない: stdout 側が上限超過で早期終了しても子が
+/// stdout パイプへの書き込みでブロックし続けると stderr の EOF も届かず、stderr の join が
+/// 永久に返らない。どちらが先に結果を送っても即座に受信でき、いずれかが上限超過を報告した時点で
+/// （もう一方を待たず）子を kill してパイプを閉じ、ブロックを解消する。
 fn run_probe_once(
     config: &StartupConfig,
     cache_dir: Option<&Path>,
@@ -664,9 +587,8 @@ fn run_probe_once(
 
 /// `JoinHandle::join` が返す `Err` payload（`Box<dyn Any + Send>`）から panic メッセージを
 /// 復元する。`panic!("...")` は `&'static str`、`panic!("{...}")` / `.expect(...)` 等の
-/// フォーマット付き panic は `String` を payload に持つため、この 2 型を優先して試す
-/// （イシュー #415: 従来は `map_err(|_| ...)` で payload を握りつぶし、panic の原因文字列が
-/// 失われていた）。[`join_probe_reader_threads`] から呼ばれる。
+/// フォーマット付き panic は `String` を payload に持つため、この 2 型を優先して試す。
+/// [`join_probe_reader_threads`] から呼ばれる。
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(s) => *s,
@@ -681,11 +603,8 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// join し、panic 時はメッセージを保全したまま [`StartupError::Io`] へ変換する。
 ///
 /// [`run_probe_once_with_timeout`] のタイムアウトなし経路（読み取りが正常に完了した場合）
-/// から呼ばれる。旧実装は `stdout_handle.join()?` が `Err` を返した時点で早期 return し、
-/// (1) panic payload を `map_err(|_| ...)` で捨てて汎用メッセージへ丸め、(2) stderr 側の
-/// ハンドルが join されないまま detach される、という 2 つの問題があった（イシュー #415。
-/// PR #397 `tests/alloc_tracker_serial.rs` L136-139 の「全ハンドル非短絡 join」パターンと
-/// 同型の修正）。
+/// から呼ばれる。1 本目が `Err` でも 2 本目を必ず join し（短絡すると stderr 側が detach され
+/// panic 情報が失われる）、panic payload を汎用メッセージへ丸めずに保全する。
 ///
 /// なお、タイムアウト経路（[`run_probe_once_with_timeout`] 内 `timed_out` 分岐）は孫プロセスの
 /// fd 継承により `join` がブロックしうるため意図的に join せず detach する。その方針は本関数の
@@ -776,10 +695,8 @@ fn run_probe_once_with_timeout(
     });
 
     // `start`（spawn 直後）からの絶対期限。`rx.recv()`（タイムアウトなし）ではなく
-    // `recv_timeout` を用いることで、GPU ドライバ・カーネル停止等により probe が
-    // 生存したまま無出力になるケース（読み取りスレッドの `read()` 自体が戻らない）
-    // でも [`PROBE_TIMEOUT`] を超えた時点で確実に制御を取り戻す（PR #360 codex-review
-    // 指摘 P1。関数ドキュメント参照）。
+    // `recv_timeout` を用いることで、probe が生存したまま無出力になるケース（読み取りスレッドの
+    // `read()` 自体が戻らない）でも [`PROBE_TIMEOUT`] を超えた時点で確実に制御を取り戻す。
     let deadline = start + timeout;
     let mut stdout_result: Option<std::io::Result<(Vec<u8>, bool)>> = None;
     let mut stderr_result: Option<std::io::Result<(Vec<u8>, bool)>> = None;
@@ -871,8 +788,7 @@ fn run_probe_once_with_timeout(
     // クローズしたまま停止する等）、無条件の `child.wait()` は無期限にブロックしうる。
     // ストリーム監視と同一の絶対期限 `deadline` まで `try_wait` でポーリングし、
     // 超過時は kill・reap して `ProbeTimeout` を返すことで、「実行時間を必ず制限する」
-    // という本関数の契約をプロセス終了待ちにも一貫して適用する
-    // （PR #360 codex-review 指摘 P1。実行ログ run_id 31239140596）。
+    // という本関数の契約をプロセス終了待ちにも一貫して適用する。
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -975,23 +891,14 @@ mod tests {
         }
     }
 
-    /// `fork`（`Command::spawn`）を呼ぶテストを本テストバイナリ内で相互排他
-    /// する（PR #370 CI 実測: run 31241582991・PR #369/#368 の再試行方式
-    /// だけでは解消しなかった `ETXTBSY` 再燃への対応）。競合の本質は
-    /// 「あるスレッドが一時スクリプトを書き込み用に開いている最中に、別の
-    /// スレッドが `fork` すると、その fork 直後の子プロセスへ書き込み用 fd
-    /// が一時的に継承される（`execve` まで `CLOEXEC` が効かない）ため、
-    /// 元スレッドが自分のスクリプトを `execve` しようとした瞬間にカーネルが
-    /// `ETXTBSY` を返す」というプロセス内競合であり（下記
-    /// `run_probe_once_with_retry_on_text_file_busy` のコメント参照）、
-    /// 書き込みを伴わない `fork`（`run_probe_once_rejects_probe_that_emits_
-    /// unbounded_stdout` の `/usr/bin/yes` 実行等）が「fork する側」として
-    /// 競合に巻き込まれる経路も含むため、`fs::write` を伴うテストだけでなく
-    /// 本モジュール内で `fork` に到達する全テストをこの 1 個のロックで
-    /// 直列化する。`Mutex` 汚染（他テストの panic）が本ロックへ伝播し
-    /// 無関係なテストまで巻き込んで失敗させないよう、
-    /// `.lock().unwrap_or_else(|e| e.into_inner())` でポイズニングを
-    /// 無視する。
+    /// `fork`（`Command::spawn`）を呼ぶテストを本テストバイナリ内で相互排他する。競合の本質は
+    /// 「あるスレッドが一時スクリプトを書き込み用に開いている最中に、別スレッドが `fork` すると、
+    /// 子プロセスへ書き込み用 fd が一時的に継承され（`execve` まで `CLOEXEC` が効かない）、
+    /// 元スレッドの `execve` で `ETXTBSY` が返る」プロセス内競合であり（下記
+    /// `run_probe_once_with_retry_on_text_file_busy` 参照）、書き込みを伴わない `fork`
+    /// （`/usr/bin/yes` 実行等）も「fork する側」として巻き込まれる。そのため `fork` に到達する
+    /// 全テストをこの 1 個のロックで直列化する。`Mutex` 汚染（他テストの panic）が無関係な
+    /// テストへ伝播しないよう、`.lock().unwrap_or_else(|e| e.into_inner())` でポイズニングを無視する。
     static FORK_SERIALIZE_LOCK: Mutex<()> = Mutex::new(());
 
     /// [`FORK_SERIALIZE_LOCK`] を確保した状態で `f` を実行する。ロック待ち
@@ -1007,17 +914,12 @@ mod tests {
     /// `run_probe_once_with_timeout` を呼び出し、直後の `Command::spawn` が
     /// `ETXTBSY`（"Text file busy"、os error 26）で失敗した場合のみ短い待機を
     /// 挟んで再試行するテスト専用ヘルパー。原因はプロセス内競合である:
-    /// `cargo test` は本テストを含む複数テストを並列スレッドで実行しており、
-    /// あるスレッドの `Command::spawn`（`fork` 直後・`execve` 直前）が、別の
-    /// スレッドが自分自身の一時スクリプトへ `std::fs::write` で書き込み用に
-    /// 開いている fd を `fork` によって一時的に継承した状態と重なると、
-    /// カーネルは「そのスクリプト実行ファイルが書き込み用に開かれている」と
-    /// 見なし `ETXTBSY` を返す（`fork` で継承された fd は `execve` まで
-    /// `CLOEXEC` が効かないため。Go 標準ライブラリ `os/exec` が同種の競合に
-    /// 対し再試行するのと同じ理由。issue #180 PR #369 CI 実測、
-    /// run 31241160310）。`ProbeTimeout` を検証したい本来のアサーションを、
-    /// このプロセス内競合による一過性の `ETXTBSY` で揺らさないための再試行に
-    /// 限定し、それ以外のエラーは即座に返す。
+    /// `cargo test` は複数テストを並列スレッドで実行しており、あるスレッドの `Command::spawn`
+    /// （`fork` 直後・`execve` 直前）が、別スレッドが自分の一時スクリプトを `std::fs::write` で
+    /// 書き込み用に開いている fd を一時的に継承した状態と重なると、カーネルは「実行ファイルが
+    /// 書き込み用に開かれている」と見なし `ETXTBSY` を返す（Go 標準ライブラリ `os/exec` が
+    /// 同種の競合に再試行するのと同じ理由）。`ProbeTimeout` を検証したい本来のアサーションを
+    /// この一過性の `ETXTBSY` で揺らさないための再試行に限定し、他のエラーは即座に返す。
     fn run_probe_once_with_retry_on_text_file_busy(
         config: &StartupConfig,
         timeout: Duration,
@@ -1046,8 +948,7 @@ mod tests {
         Err(last_err.expect("MAX_ATTEMPTS > 0 のため必ず Some"))
     }
 
-    /// PR #360 codex-review 指摘 P1 の回帰テスト: `read_capped` は上限以下の入力を
-    /// 全量そのまま読み取り、超過フラグを立てない。
+    /// `read_capped` は上限以下の入力を全量そのまま読み取り、超過フラグを立てない。
     #[test]
     fn read_capped_returns_full_data_when_within_limit() {
         let data = vec![b'a'; 100];
@@ -1056,11 +957,10 @@ mod tests {
         assert!(!exceeded);
     }
 
-    /// PR #360 codex-review 指摘 P1 の回帰テスト: 上限を超える入力に対しては、
-    /// 入力全量（無制限）を読み切る前に打ち切り、超過フラグを立てる
-    /// （`run_probe_once` はこのフラグを見て子プロセスを kill・reap する）。
-    /// 読み取り量が「上限 + 1 チャンク（64 KiB）」程度に収まることも検証し、
-    /// 全量バッファする旧実装（`Command::output`）との違いを固定する。
+    /// 上限を超える入力に対しては、入力全量（無制限）を読み切る前に打ち切り、超過フラグを
+    /// 立てる（`run_probe_once` はこのフラグを見て子プロセスを kill・reap する）。
+    /// 読み取り量が「上限 + 1 チャンク（64 KiB）」程度に収まることも検証し、全量バッファする
+    /// 方式（`Command::output`）との違いを固定する。
     #[test]
     fn read_capped_stops_shortly_after_limit_is_exceeded() {
         let limit = 10;
@@ -1078,8 +978,7 @@ mod tests {
     /// probe が上限を超える標準出力を生成した場合、[`run_probe_once`] が
     /// `StartupError::ProbeOutputTooLarge` を返し、子プロセスを kill・reap して
     /// 全量読み切る前に処理を終えることを実機（`/bin/yes` 相当）で検証する。
-    /// `probe_path` 差し替え・実装バグによる無限出力を想定した回帰テスト
-    /// （PR #360 codex-review 指摘 P1）。
+    /// `probe_path` 差し替え・実装バグによる無限出力を想定した回帰テスト。
     #[test]
     fn run_probe_once_rejects_probe_that_emits_unbounded_stdout() {
         with_fork_serialized(|| {
@@ -1101,9 +1000,8 @@ mod tests {
 
     /// probe が生存したまま無出力（stdout／stderr いずれも EOF に至らない）になった場合、
     /// [`run_probe_once`] が無期限にハングせず [`StartupError::ProbeTimeout`] を返し、
-    /// 子プロセスを kill・reap して速やかに制御を返すことを検証する（PR #360 codex-review
-    /// 指摘 P1 の回帰テスト）。GPU ドライバ・カーネル停止による probe ハングを、
-    /// 引数を無視して長時間 `sleep` するシェルスクリプトで模擬する。
+    /// 子プロセスを kill・reap して速やかに制御を返すことを検証する。GPU ドライバ・カーネル
+    /// 停止による probe ハングを、引数を無視して長時間 `sleep` するシェルスクリプトで模擬する。
     #[test]
     fn run_probe_once_returns_probe_timeout_when_process_hangs_without_output() {
         with_fork_serialized(|| {
@@ -1148,11 +1046,9 @@ mod tests {
     /// probe が stdout／stderr の両方を EOF（クローズ）させた後、プロセス自体は
     /// 終了せず生存し続けるケース（GPU/native runtime の異常・probe 実装の退行を想定）
     /// でも [`run_probe_once`] が無期限にハングせず [`StartupError::ProbeTimeout`] を
-    /// 返すことを検証する（PR #360 codex-review 指摘 P1。実行ログ run_id 31239140596。
-    /// ストリーム監視ループを正常に抜けた後の `child.wait()` が期限を見ずに無条件で
-    /// 呼ばれていた退行の回帰テスト）。シェル側で `exec 1>&- 2>&-` により明示的に
-    /// fd をクローズしてから `sleep` することで、パイプの EOF とプロセス終了とを
-    /// 分離して再現する。
+    /// 返すことを検証する（ストリーム監視ループを抜けた後の `child.wait()` が期限を見ずに
+    /// 無条件で呼ばれる退行の回帰テスト）。シェル側で `exec 1>&- 2>&-` により明示的に
+    /// fd をクローズしてから `sleep` することで、パイプの EOF とプロセス終了とを分離して再現する。
     #[test]
     fn run_probe_once_returns_probe_timeout_when_process_hangs_after_closing_streams() {
         with_fork_serialized(|| {
@@ -1225,8 +1121,7 @@ mod tests {
 
     #[test]
     fn startup_config_rejects_trials_above_max() {
-        // PR #360 codex-review P1: 過大な trials（例: u64::MAX 相当）を
-        // Vec::with_capacity に到達させる前に拒否する回帰テスト。
+        // 過大な trials（例: u64::MAX 相当）を Vec::with_capacity に到達させる前に拒否する回帰テスト。
         let err =
             StartupConfig::new(StartupBackend::Cpu, MAX_STARTUP_TRIALS + 1, "probe").unwrap_err();
         assert!(matches!(err, StartupError::InvalidArgument(_)));
@@ -1290,10 +1185,9 @@ mod tests {
 
     #[test]
     fn startup_report_from_json_rejects_corrupted_sample_device_init_secs() {
-        // #170 レビュー指摘の再現ケース: samples[0].device_init_secs が
-        // first_kernel_secs を上回る負値でも、quartile（分位点）側の検証だけでは
-        // すり抜けていた（validate() が per-sample の device_init_secs /
-        // first_kernel_secs を検証していなかったため）。
+        // samples[0].device_init_secs が first_kernel_secs を上回る負値でも、quartile（分位点）側の
+        // 検証だけではすり抜ける（validate() が per-sample の device_init_secs / first_kernel_secs を
+        // 検証しない場合）ことの再現ケース。
         let bad_json = r#"{"schema_version":"1","backend":"cpu","phase":"warm","trials":1,
             "wall_secs":{"median":0.1,"q1":0.1,"q3":0.1},
             "device_init_secs":{"median":0.01,"q1":0.01,"q3":0.01},
@@ -1305,8 +1199,8 @@ mod tests {
 
     #[test]
     fn startup_report_from_json_rejects_unknown_backend() {
-        // #170 Codex レビュー指摘の再現ケース: backend が許可リスト（cpu/cuda/metal）外の
-        // 自由文字列でも、旧実装は許可リスト検証をしていなかったため受理してしまっていた。
+        // backend が許可リスト（cpu/cuda/metal）外の自由文字列なら、許可リスト検証なしでは
+        // 受理されてしまうことの再現ケース。
         let bad_json = format!(
             r#"{{"schema_version":"{STARTUP_SCHEMA_VERSION}","backend":"bogus","phase":"warm","trials":1,
             "wall_secs":{{"median":0.1,"q1":0.1,"q3":0.1}},
@@ -1320,8 +1214,7 @@ mod tests {
 
     #[test]
     fn startup_report_from_json_rejects_negative_quartile() {
-        // #170 Codex レビュー指摘の再現ケース: 分位点が負値でも
-        // 「q1 <= median <= q3」の順序関係だけでは検出できなかった。
+        // 分位点が負値でも「q1 <= median <= q3」の順序関係だけでは検出できないことの再現ケース。
         let bad_json = format!(
             r#"{{"schema_version":"{STARTUP_SCHEMA_VERSION}","backend":"cpu","phase":"warm","trials":1,
             "wall_secs":{{"median":-0.1,"q1":-0.2,"q3":-0.05}},
@@ -1335,8 +1228,8 @@ mod tests {
 
     #[test]
     fn startup_report_from_json_rejects_tampered_aggregate_mismatch() {
-        // #170 Codex レビュー指摘の再現ケース: 正常な samples に対して恣意的な
-        // 集計値（分位点）を併記した JSON は、samples からの再計算比較なしには検出できなかった。
+        // 正常な samples に対して恣意的な集計値（分位点）を併記した JSON は、samples からの
+        // 再計算比較なしには検出できないことの再現ケース。
         let bad_json = format!(
             r#"{{"schema_version":"{STARTUP_SCHEMA_VERSION}","backend":"cpu","phase":"warm","trials":1,
             "wall_secs":{{"median":0.001,"q1":0.001,"q3":0.001}},
@@ -1350,9 +1243,8 @@ mod tests {
 
     #[test]
     fn startup_report_from_json_rejects_wall_secs_below_first_kernel_secs() {
-        // #170 Codex レビュー指摘の再現ケース: 子プロセス全体の外部計測（wall_secs）が
-        // 内部計測（first_kernel_secs）を下回る契約違反は、device_init_secs との
-        // 比較だけでは検出できなかった。
+        // 子プロセス全体の外部計測（wall_secs）が内部計測（first_kernel_secs）を下回る契約違反は、
+        // device_init_secs との比較だけでは検出できないことの再現ケース。
         let bad_json = format!(
             r#"{{"schema_version":"{STARTUP_SCHEMA_VERSION}","backend":"cpu","phase":"warm","trials":1,
             "wall_secs":{{"median":0.02,"q1":0.02,"q3":0.02}},
@@ -1397,7 +1289,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
-    // --- イシュー #415: `join_probe_reader_threads` / `panic_payload_message` の回帰テスト ---
+    // --- `join_probe_reader_threads` / `panic_payload_message` の回帰テスト ---
     //
     // 意図的に panic するスレッドを生成する。`std::panic::set_hook` は差し替えない
     // （グローバル状態でテスト並列実行に波及するため。標準の panic ログ出力は許容する）。

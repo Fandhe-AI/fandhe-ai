@@ -7,14 +7,13 @@
 //! - 実測比率が 10% 未満の場合は 1% 刻みで切り下げる（10% 未満の領域は 5% 刻みが粗すぎるため）
 //! - 境界（10% ちょうど）は 10% 以上側（5% 刻み）を適用する
 //!
-//! v1 は「境界近傍でさらに 1 段安全側へ」という条件付き追加ステップを持ち、これが非単調性
-//! （実測比率 16.9% → 15% だが 17.0% → 15% からさらに 1 段下げて 10% となる逆転。旧 #4）を
-//! 生んでいた。v2 はこの条件付き追加ステップを廃止し、実測比率の大小のみで刻み幅を切り替える
-//! 規則に統一したことで、実測比率に対し非減少（実測値が高いほど下限も高いか同値）であることが
-//! 数学的に保証される（`docs/spec/04-requirements.md:171`）。
+//! 「境界近傍でさらに 1 段安全側へ」という条件付き追加ステップは持たない（実測比率 16.9% → 15%
+//! だが 17.0% → 10% となる逆転を生むため）。実測比率の大小のみで刻み幅を切り替えるので、
+//! 実測比率に対し非減少（実測値が高いほど下限も高いか同値）であることが数学的に保証される
+//! （`docs/spec/04-requirements.md:171`）。
 //!
-//! 本モジュールは丸め規則そのもの（TASK-8.2b・本イシュー #153）のみを担う。段階的下限表
-//! （CPU 5%・CUDA f32 10% 等）の保持と合否判定は利用側の TASK-8.2a（#152）が行う。
+//! 本モジュールは丸め規則そのもの（TASK-8.2b）のみを担う。段階的下限表
+//! （CPU 5%・CUDA f32 10% 等）の保持と合否判定は利用側の TASK-8.2a が行う。
 //! 将来のバックエンド・精度追加時も本規則を流用すること（`docs/spec/04-requirements.md:187`、
 //! 個別のバックエンド・精度ごとに異なる丸め規則を設けない）。
 
@@ -26,7 +25,7 @@ use std::fmt;
 /// （実装が参照実装よりわずかに遅い場合でも高々数倍）。この上限を大きく超える値は
 /// 丸め規則の入力として尤もらしくなく、参照実装側の計測時間がゼロに近い等の
 /// 計測異常（レポート破損・ゼロ除算的な比率爆発）を疑うべき fail-closed 対象とする
-/// （Review 指摘: 負値側のみ fail-closed で上限側が fail-open だった非対称性の解消）。
+/// （負値側の拒否と対称）。
 /// `docs/spec/04-requirements.md` REQ-8 の丸め例（最大 23.2%）に対し十分な余裕を持たせつつ、
 /// `floor_lower_bound(1e12)` のような明らかな異常値を `u32` への飽和キャストで
 /// 「もっともらしい」下限として黙って受理しないための閾値である。
@@ -63,28 +62,25 @@ impl fmt::Display for RoundingError {
 
 impl std::error::Error for RoundingError {}
 
-/// 実測比率（パーセント値。例: 10.3）に REQ-8 の丸め規則を適用し、
-/// 初期リリース段階の性能下限（パーセント整数値）を返す。
+/// 実測比率（パーセント値。例: 10.3）に REQ-8 の丸め規則を適用し、初期リリース段階の性能下限
+/// （パーセント整数値）を返す。
 ///
-/// 入力はパーセント値の f64 とする（`docs/spec/04-requirements.md` REQ-8 の表記と一致させ、
-/// 比率→% 変換に伴う浮動小数点誤差の混入箇所を呼び出し側の 1 箇所に限定する）。
-/// 戻り値は規則上必ず 1% または 5% の整数倍になるため `u32` とし、下流（TASK-8.2a の
-/// 下限表比較・回帰テスト）で浮動小数点の等値比較を避けられるようにする。
+/// 入力はパーセント値の f64（`docs/spec/04-requirements.md` REQ-8 の表記と一致。比率→% 変換の
+/// 浮動小数点誤差を呼び出し側の 1 箇所に限定する）。戻り値は規則上 1% または 5% の整数倍のため
+/// `u32` とし、下流（TASK-8.2a の下限表比較・回帰テスト）で浮動小数点の等値比較を避けられる。
 ///
 /// # 丸めの安全側判断
 ///
-/// 刻み幅で除してから `floor` を取る操作は常に実測比率以下（安全側）に働くため、
-/// 浮動小数点の表現誤差（例: `10.0 / 5.0` が `1.9999999...` 側に丸まる等）があっても
-/// 下限を過大評価することはない。このため境界値へのイプシロン補正は行わない。
+/// 刻み幅で除してから `floor` を取る操作は常に実測比率以下（安全側）に働くため、浮動小数点の
+/// 表現誤差があっても下限を過大評価しない。このため境界値へのイプシロン補正は行わない。
 ///
 /// # Errors
 ///
 /// - `measured_percent` が NaN または無限大の場合は [`RoundingError::NonFinite`]
 /// - `measured_percent` が負の場合は [`RoundingError::Negative`]
 /// - `measured_percent` が妥当性上限（`MAX_PLAUSIBLE_PERCENT`、非公開定数）を超える場合は
-///   [`RoundingError::TooLarge`]
-///   （計測異常により比率が爆発したケースを、`u32` への飽和キャストで「もっともらしい」
-///   下限として黙って通さないための fail-closed 拒否。負値側の拒否と対称にする）
+///   [`RoundingError::TooLarge`]（計測異常で比率が爆発した値を `u32` への飽和キャストで
+///   黙って通さない fail-closed 拒否。負値側の拒否と対称）
 pub fn floor_lower_bound(measured_percent: f64) -> Result<u32, RoundingError> {
     if !measured_percent.is_finite() {
         return Err(RoundingError::NonFinite);
@@ -162,26 +158,26 @@ mod tests {
 
     #[test]
     fn spec_metal_f16_measured_ratio() {
-        // Metal f16 対 PyTorch MPS f16（Apple M4 Max、#383 実測・#386 承認記録）:
+        // Metal f16 対 PyTorch MPS f16（Apple M4 Max の実測）:
         // 判定対象形状の最小比率 18.6%（size=4096）は 10% 以上のため 5% 刻み切り下げ → 15%。
         assert_eq!(floor_lower_bound(18.6), Ok(15));
     }
 
     #[test]
     fn spec_cuda_f32_optimized_measured_ratio() {
-        // CUDA f32 対 PyTorch CUDA（最適化後、DGX Spark GB10、#390 実測・#393 承認記録）:
+        // CUDA f32 対 PyTorch CUDA（最適化後、DGX Spark GB10 の実測）:
         // 判定対象形状の最小比率 25.64%（size=4096）は 10% 以上のため 5% 刻み切り下げ → 25%。
         assert_eq!(floor_lower_bound(25.64), Ok(25));
     }
 
     #[test]
     fn spec_cuda_f16_optimized_measured_ratio() {
-        // CUDA f16 対 PyTorch f16（最適化後、DGX Spark GB10、#390 実測・#393 承認記録）:
+        // CUDA f16 対 PyTorch f16（最適化後、DGX Spark GB10 の実測）:
         // 判定対象形状の最小比率 12.97%（size=2048）は 10% 以上のため 5% 刻み切り下げ → 10%。
         assert_eq!(floor_lower_bound(12.97), Ok(10));
     }
 
-    // --- 旧 #4 非単調性の解消確認 ---
+    // --- 非単調性（条件付き追加ステップによる逆転）が無いことの確認 ---
 
     #[test]
     fn old_issue_4_nonmonotonicity_is_resolved() {
@@ -232,10 +228,9 @@ mod tests {
 
     #[test]
     fn too_large_is_rejected() {
-        // Review 指摘: 参照実装側の計測時間がゼロに近い等の計測異常で比率が爆発した場合、
-        // 上限チェックなしでは `(x/step).floor()*step` が `u32` へ飽和キャストされ
-        // 「もっともらしい」下限を黙って返してしまっていた（floor_lower_bound(1e12) が
-        // RoundingError にならず 4294967295 を返す非対称性）。上限超過を fail-closed で拒否する。
+        // 参照実装側の計測時間がゼロに近い等の計測異常で比率が爆発した場合、上限チェックなしでは
+        // `(x/step).floor()*step` が `u32` へ飽和キャストされ「もっともらしい」下限
+        // （`floor_lower_bound(1e12)` が 4294967295）を黙って返してしまう。上限超過は fail-closed で拒否する。
         assert_eq!(floor_lower_bound(1e12), Err(RoundingError::TooLarge));
         assert_eq!(
             floor_lower_bound(MAX_PLAUSIBLE_PERCENT + 0.1),

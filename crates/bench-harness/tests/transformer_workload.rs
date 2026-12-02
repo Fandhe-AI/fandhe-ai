@@ -1,64 +1,28 @@
-//! TASK-8.3a（イシュー #155。親 #154・TASK-8.3）: Transformer 複合ワークロードの実測。
+//! TASK-8.3a: Transformer 複合ワークロードの実測。
 //!
-//! REQ-8（`docs/spec/04-requirements.md`）は複合ワークロード系（Transformer 推論等、
-//! attention／softmax／LayerNorm を含む複合演算）について「v2 自作カーネルでは未実測の
-//! ため下限を設定しない。自作カーネルでの Transformer ブロック実測後、本要件の丸め規則で
-//! 下限を設定する」を受け入れ基準として残している。本ファイルはその未実測領域を埋める
-//! ための計測ワークロード（小型 Transformer ブロック 1 層の forward）を提供する。
+//! REQ-8（`docs/spec/04-requirements.md`）は複合ワークロード系（attention／softmax／LayerNorm を
+//! 含む）を「v2 自作カーネルでは未実測のため下限を設定しない。実測後、本要件の丸め規則で下限を
+//! 設定する」としており、本ファイルはその計測ワークロード（小型 Transformer ブロック 1 層の
+//! forward）を提供する。形状（PoC-8 定義。GELU・post-norm）と決定的シードは
+//! [`bench_harness::transformer_workload`] を参照する。
 //!
-//! ## ワークロード形状（PoC-8 定義。PoC-5 流用）
-//!
-//! `d_model=512, n_heads=8, d_ff=2048, batch=8, seq_len=128, num_layers=1`・activation=GELU
-//! （`0.5*x*(1+erf(x/sqrt(2)))`）・post-norm（`Add → LayerNormalization` の順序。
-//! `transformer.onnx` フィクスチャの `norm_first=false` と整合）。
-//!
-//! ## 経路選択（性能解釈に影響するため明記する）
-//!
-//! - QKV／出力射影・FFN の 2D GEMM（`[batch*seq, d_model] @ [d_model, d_model]` 等）は
-//!   [`fandhe_ai_backend_cpu::CpuBackendOps::gemm`]（BLIS 型・rayon 並列の最適化済み自作カーネル）を
-//!   経由する。REQ-8 が求める「自作カーネルでの Transformer ブロック実測」の主対象。
-//! - attention 内のバッチ行列積（`Q @ K^T`・`softmax(...) @ V`）は
-//!   [`fandhe_ai_onnx_interop::ops::matmul`]（`numpy.matmul` 準拠のバッチ対応 naive 実装）を使う。
-//!   ヘッド単位 2D GEMM ループへの分解は行っていない（naive 経路であることが計測値に
-//!   含まれる。過小評価方向であり、下限確定〈#158〉の判断材料として
-//!   `docs/perf/transformer-workload-measurement.md` に明記する）。
+//! 経路選択（性能解釈に影響する）:
+//! - QKV／出力射影・FFN の 2D GEMM は [`fandhe_ai_backend_cpu::CpuBackendOps::gemm`]
+//!   （BLIS 型・rayon 並列の最適化済み自作カーネル）を経由する。REQ-8 の主対象。
+//! - attention 内バッチ行列積（`Q @ K^T`・`softmax(...) @ V`）は
+//!   [`fandhe_ai_onnx_interop::ops::matmul`]（naive 実装）を使い、ヘッド単位 2D GEMM へは分解しない
+//!   （過小評価方向。`docs/perf/transformer-workload-measurement.md` に明記）。
 //! - softmax・LayerNormalization・Erf（GELU 合成）・残差 Add は
 //!   [`fandhe_ai_onnx_interop::ops`] の公開関数（naive 実装）をそのまま使う。
 //!
-//! ## スコープ境界
-//!
-//! - 丸め規則の適用・段階的下限表の合否判定は #152／#153（TASK-8.2）
-//! - 下限値の確定・REQ-8 表への反映は #158（TASK-8.3d・人間判断）
-//! - CUDA 最適化後下限の再実測は #157、Metal f16 実測は #156
-//! - ワークロード形状定数・決定的シードは #589（Phase G-4）で
-//!   [`bench_harness::transformer_workload`] へ単一真実源化済み（挙動不変。本ファイルは
-//!   その定数を参照するのみで、計測ロジック・ベンチ名・`#[ignore]` 分離は変更しない）
-//!
-//! ## Phase G 適用前後の CUDA 経路（#602・G-12。追記分）
-//!
-//! 親 #582（Phase G）で CUDA 側にマージ済みの融合カーネル
-//! （`gemm_bias_act` epilogue 融合・#599／online softmax・#594）を、上記
-//! 経路選択の QKV・出力射影・FFN の GEMM＋bias（`linear` → `linear_fused`）と
-//! attention softmax（`fandhe_ai_onnx_interop::ops::softmax` → `run_fused` 経由の
-//! canonical softmax プラン）にのみ適用した「改善後」経路
-//! （[`linear_fused`]／[`multi_head_attention_fused`]／[`feed_forward_fused`]／
-//! [`transformer_block_forward_fused`]／[`full_forward_fused`]）を追加する。
-//! attention 内バッチ行列積（`Q @ K^T`・`softmax(...) @ V`）・LayerNormalization・
-//! GELU・残差 `Add` は「改善前」経路と同一のホスト naive 実装のまま据え置く
-//! （Phase G がこれらに融合カーネルを提供していないため。差分を epilogue 融合＋
-//! online softmax の効果に閉じる設計判断は #602 実装計画 §3 参照）。
-//!
-//! **計測解釈上の重要な非対称性**: linear 側の差分は「GPU `gemm` → 非融合
-//! `add`（ホスト naive）」対「GPU 融合 `gemm_bias_act` epilogue」という
-//! 同一デバイス内の epilogue 融合効果だが、softmax 側の差分は「ホスト
-//! naive softmax（GPU 未使用）」対「`run_fused` 経由の GPU online softmax
-//! カーネル（H2D → 起動 → 同期 → D2H を含む）」であり、**非融合側がそもそも
-//! GPU に一度も触れていない**。したがって softmax 部分の速度差は「online
-//! softmax カーネルの高速性」ではなく「ホスト計算から GPU 計算への変更」を
-//! 反映する。両者を単純合算した「相対改善率」を Phase G（融合カーネル）の
-//! 効果として報告する際は、linear 側（真の融合効果）と softmax 側
-//! （ホスト→GPU 移行効果）を区別して記録する（`docs/perf/
-//! transformer-workload-baseline.md` §7 追記時の注意点）。
+//! Phase G 適用前後の CUDA 経路: 融合カーネル（`gemm_bias_act` epilogue 融合・online softmax）を
+//! QKV・出力射影・FFN の GEMM＋bias（`linear` → `linear_fused`）と attention softmax
+//! （`run_fused` 経由）にのみ適用した「改善後」経路（[`linear_fused`]／
+//! [`multi_head_attention_fused`]／[`feed_forward_fused`]／[`transformer_block_forward_fused`]／
+//! [`full_forward_fused`]）を持つ。他の演算は「改善前」と同一のホスト naive 実装で、差分を融合の
+//! 効果に閉じる。ただし softmax 側の差分は「ホスト naive（GPU 未使用）」対「GPU カーネル
+//! （H2D → 起動 → 同期 → D2H を含む）」で、ホストから GPU への移行効果を含む。相対改善率を
+//! 報告する際は linear 側と softmax 側を区別して記録する（`docs/perf/transformer-workload-baseline.md` §7）。
 
 use std::hint::black_box;
 
@@ -73,37 +37,34 @@ use fandhe_ai_onnx_interop::ops::{
 use fandhe_ai_tensor_core::{Activation, BackendOps, DType, FusedOpKind, FusionPlan, Tensor};
 
 /// ワークロード形状（PoC-8 定義。単一真実源は [`bench_harness::transformer_workload::baseline_spec`]。
-/// 本ファイルはローカル `const` へ束縛して既存コードの参照箇所を変えずに済ませる
-/// （#589 での単一真実源化に伴う挙動不変のリファクタリング）。
+/// 本ファイルはローカル `const` へ束縛して既存コードの参照箇所を変えずに済ませる。
 const D_MODEL: usize = baseline_spec().d_model;
 const N_HEADS: usize = baseline_spec().n_heads;
 const D_FF: usize = baseline_spec().d_ff;
 const BATCH: usize = baseline_spec().batch;
 const SEQ_LEN: usize = baseline_spec().seq_len;
 /// ヘッド次元。単一真実源は [`baseline_spec`] の [`TransformerWorkloadSpec::head_dim`]
-/// （codex-review 指摘・PR #647 P1 修正後の型付き失敗 API）。`baseline_spec()` の値は
-/// 不変条件（`n_heads > 0` かつ `d_model % n_heads == 0`）を満たす確定値のため
-/// `const` 文脈で `panic!` する分岐は到達しない（違反時はコンパイルエラーとして表面化する）。
+/// （型付き失敗 API）。`baseline_spec()` の値は不変条件（`n_heads > 0` かつ
+/// `d_model % n_heads == 0`）を満たす確定値のため、`const` 文脈で `panic!` する分岐は
+/// 到達しない（違反時はコンパイルエラーとして表面化する）。
 const HEAD_DIM: usize = match baseline_spec().head_dim() {
     Some(v) => v,
     None => panic!("baseline_spec() は head_dim の不変条件を満たす確定値のはず"),
 };
 /// LayerNormalization の epsilon。単一真実源は [`baseline_spec`] の
-/// `layer_norm_eps` フィールド（Bugbot 指摘・PR #647: 従来 `1e-5` をハードコードしており、
-/// SSOT を変更しても実ワークロードが追従しないドリフトを許していた）。
+/// `layer_norm_eps` フィールド（SSOT を変更しても実ワークロードが追従するようにする）。
 const LAYER_NORM_EPS: f32 = baseline_spec().layer_norm_eps;
 /// Transformer ブロックの層数。単一真実源は [`baseline_spec`] の `num_layers` フィールド
-/// （codex-review 指摘・PR #647 P2: 従来この値を参照せず常に 1 層固定で実行しており、
-/// SSOT を変更しても実測が追従しないドリフトを許していた）。`generate_layers`／
-/// `full_forward` がこの値だけ層を積み重ねる。
+/// （SSOT を変更しても実測が追従するようにする）。`generate_layers`／`full_forward` が
+/// この値だけ層を積み重ねる。
 const NUM_LAYERS: usize = baseline_spec().num_layers;
 /// Multi-Head Self-Attention サブレイヤーを含むかどうか。単一真実源は [`baseline_spec`] の
-/// `has_attention` フィールド（同上 P2 指摘）。`transformer_block_forward` がこのフラグで
+/// `has_attention` フィールド。`transformer_block_forward` がこのフラグで
 /// attention サブレイヤーの有無を分岐する。
 const HAS_ATTENTION: bool = baseline_spec().has_attention;
 
 /// 決定的シード（REQ-8「決定的シードを用いること」）。入力・重み生成の双方に使う。
-/// 単一真実源は [`bench_harness::transformer_workload::SEED`]（#589）。
+/// 単一真実源は [`bench_harness::transformer_workload::SEED`]。
 const SEED: u64 = bench_harness::transformer_workload::SEED;
 
 /// `[shape]` の要素数を持つテンソルを決定的 RNG から生成する。
@@ -170,8 +131,7 @@ impl TransformerWeights {
 }
 
 /// [`NUM_LAYERS`] 層分の重みを決定的シードから連続生成する（`baseline_spec().num_layers` を
-/// 実際のループ回数へ反映する側。#589・P2 修正: 従来 [`TransformerWeights::generate`] を
-/// 1 回だけ呼ぶ形で暗黙に 1 層固定になっており `num_layers` フィールドが未参照だった）。
+/// 実際のループ回数へ反映する側。`num_layers` フィールドを参照して層数を決める）。
 fn generate_layers(rng: &mut Xorshift64Star) -> Vec<TransformerWeights> {
     (0..NUM_LAYERS)
         .map(|_| TransformerWeights::generate(rng))
@@ -312,8 +272,7 @@ fn feed_forward(ops: &dyn BackendOps, x: &Tensor<f32>, w: &TransformerWeights) -
 ///
 /// [`HAS_ATTENTION`]（単一真実源は [`baseline_spec`] の `has_attention`）が `false` の場合は
 /// MHA サブレイヤー・その残差接続／LayerNorm1 を丸ごとスキップし FFN サブレイヤーのみを
-/// 適用する（#589・P2 修正: 従来はこのフィールドを一切参照せず常に attention ありの
-/// 経路を実行しており、SSOT を変更しても実測が追従しないドリフトを許していた）。
+/// 適用する（SSOT を変更しても実測が追従するようにする）。
 fn transformer_block_forward(
     ops: &dyn BackendOps,
     x: &Tensor<f32>,
@@ -397,10 +356,9 @@ fn transformer_block_forward_bench_cpu() {
     // 追加の `wait_idle()` 呼び出しは不要（`protocol::run` の前提を満たす）。
 
     // ベンチ名の単一真実源は [`bench_harness::transformer_workload::report_name`]
-    // （codex-review 指摘・PR #647: 従来 `"transformer-block-forward-cpu-blis"` を
-    // 直書きしており `BENCH_NAME_PREFIX` 変更が実測経路に反映されなかった。
-    // `report_name("cpu")` は CPU 経路が常に `gemm_blis` 系カーネルへディスパッチ
-    // する契約に基づき `"-blis"` サフィックスを含む値を返す）。
+    // （`BENCH_NAME_PREFIX` の変更が実測経路に反映されるようにする）。`report_name("cpu")` は
+    // CPU 経路が常に `gemm_blis` 系カーネルへディスパッチする契約に基づき `"-blis"` サフィックスを
+    // 含む値を返す。
     let report = BenchReport::from_measurement(report_name("cpu"), "cpu", &measurement)
         .expect("BenchReport 構築に失敗しました");
     let json = report
@@ -419,11 +377,11 @@ fn transformer_block_forward_bench_cpu() {
 }
 
 // ============================================================================
-// Phase G 適用後（融合あり）経路（#602・G-12。モジュール冒頭コメント参照）
+// Phase G 適用後（融合あり）経路（モジュール冒頭コメント参照）
 // ============================================================================
 
 /// [`linear`] の「改善後」版。`x2d @ w + b` を CUDA 融合 epilogue
-/// （`ops.gemm_bias_act`。イシュー #599・`Activation::None`）経由で計算する。
+/// （`ops.gemm_bias_act`・`Activation::None`）経由で計算する。
 /// 本ワークロードの bias（`w_q`/`w_k`/`w_v`/`w_o`/`w1`/`w2` の各 `b_*`）は
 /// 常に `[n]` ちょうどの 1 階形状のため、`gemm_bias_act_route`
 /// （`crates/backend-cuda/src/ops.rs`）は必ず `Fused` 分岐を選び、
@@ -439,7 +397,7 @@ fn linear_fused(
 }
 
 /// attention softmax（最終軸縮約）の「改善後」版。`ops.run_fused` 経由の
-/// canonical softmax 融合プラン（イシュー #594）へルーティングする。
+/// canonical softmax 融合プランへルーティングする。
 ///
 /// `scores` は `[batch, n_heads, seq, seq]`（4 階）を想定する。
 /// `match_softmax_plan`（`crates/backend-cuda/src/softmax.rs`）が受理する
@@ -448,7 +406,7 @@ fn linear_fused(
 /// 融合カーネル適用後に元の 4 階形状へ reshape し直す。プランの op 列は
 /// `crates/backend-cuda/tests/softmax_parity.rs::
 /// softmax_run_fused_matches_cpu_composed_env_adaptive` の構築先例をそのまま
-/// 踏襲し、`axis`（`None`＝全軸縮約）を最終軸縮約の `Some(1)` に変更したもの
+/// 踏襲し、`axis`（`None`＝全軸縮約）のみ最終軸縮約の `Some(1)` にしたもの
 /// （`plan.rs::from_ops_builds_softmax_plan_with_row_fusion_metadata` が
 /// 検証する 2 階・`axis: Some(1)` 形式と同型）。
 ///
@@ -592,8 +550,7 @@ fn feed_forward_fused(
 /// 残差 `Add`・LayerNormalization は「改善前」経路と同一のホスト naive
 /// 実装のまま据え置く（Phase G が LayerNorm 融合カーネルを提供していない
 /// ため。本ワークロードは post-norm の `LayerNormalization` であり、
-/// Phase G の融合 RMSNorm・#592 は mean 化・bias を持たない別演算のため
-/// 適用対象外。#602 実装計画 §2「適用可能な Phase G 機能」参照）。
+/// Phase G の融合 RMSNorm は mean 化・bias を持たない別演算のため適用対象外）。
 fn transformer_block_forward_fused(
     ops: &dyn BackendOps,
     x: &Tensor<f32>,
@@ -633,29 +590,23 @@ fn full_forward_fused(
     y
 }
 
-/// #602（G-12）本体・改善前: Transformer ブロック 1 層 forward の
-/// CUDA 実測（融合カーネル未適用。[`full_forward`] をそのまま
-/// `CudaBackendOps` へ適用する。既存の `linear`／`multi_head_attention`
-/// 等は `ops: &dyn BackendOps` へジェネリック化済みのため CPU 版
+/// 改善前: Transformer ブロック 1 層 forward の CUDA 実測（融合カーネル未適用。[`full_forward`] を
+/// そのまま `CudaBackendOps` へ適用する。`linear`／`multi_head_attention` 等は
+/// `ops: &dyn BackendOps` へジェネリック化済みのため CPU 版
 /// （[`transformer_block_forward_bench_cpu`]）と実装を共有する）。
 ///
 /// `CudaBackendOps::new(0)` はドライバ初期化を行わないため常に成功する
-/// （`crates/backend-cuda/src/ops.rs::CudaBackendOps::new` ドキュメンテーション
-/// コメント参照）。実際の CUDA 呼び出しは各 `ops.gemm`／`add`
-/// （`fandhe_ai_onnx_interop::ops`。ホスト naive）の実行時点で発生し、CUDA 非搭載
-/// 環境では `BackendError::CudaUnavailable` で `panic` する（`#[ignore]`
-/// 分離により通常 CI では実行されないため許容する。実機・計測環境で
-/// 明示実行する契約は本ファイル冒頭コメント「経路選択」節と同じ）。
+/// （`crates/backend-cuda/src/ops.rs::CudaBackendOps::new` 参照）。実際の CUDA 呼び出しは各
+/// `ops.gemm`／`add`（`fandhe_ai_onnx_interop::ops`。ホスト naive）の実行時点で発生し、CUDA 非搭載
+/// 環境では `BackendError::CudaUnavailable` で `panic` する（`#[ignore]` 分離により通常 CI では
+/// 実行されない。実機・計測環境で明示実行する）。
 ///
-/// 同期方式: `CudaBackendOps` の各演算はホスト常駐 `Tensor<f32>` を
-/// 同期的に返す契約（`crates/backend-cuda/src/ops.rs` の各メソッドが
-/// `stream.synchronize()` 相当を内包して D2H 転送済みの `Vec<f32>` を
-/// 返す。`docs/perf/transformer-workload-baseline.md` §3「同期方式」の
-/// CUDA 行と同じ）のため、`workload` クロージャの戻り時点で計測対象処理は
-/// 完了しており追加の同期呼び出しは不要。**per-op（GEMM／bias-add／
-/// softmax／LayerNorm 等 演算ごと）にホスト転送が発生し、その転送コストが
-/// 計測値へそのまま含まれる**点に注意（`CudaBackendOps` はデバイス常駐
-/// バッファを保持しないため。#602 実装計画 §3「同期方式」参照）。
+/// 同期方式: `CudaBackendOps` の各演算はホスト常駐 `Tensor<f32>` を同期的に返す契約
+/// （各メソッドが `stream.synchronize()` 相当を内包して D2H 転送済みの `Vec<f32>` を返す。
+/// `docs/perf/transformer-workload-baseline.md` §3「同期方式」の CUDA 行と同じ）のため、
+/// `workload` クロージャの戻り時点で計測対象処理は完了しており追加の同期は不要。
+/// **per-op（GEMM／bias-add／softmax／LayerNorm 等）にホスト転送が発生し、その転送コストが
+/// 計測値へそのまま含まれる**（`CudaBackendOps` はデバイス常駐バッファを保持しないため）。
 #[test]
 #[ignore = "計測用（実行時間長・CUDA 実機必須）。実機・計測環境で明示実行する"]
 fn transformer_block_forward_bench_cuda_prefusion() {
@@ -685,9 +636,8 @@ fn transformer_block_forward_bench_cuda_prefusion() {
     }
 }
 
-/// #602（G-12）本体・改善後: Phase G 融合カーネル（`gemm_bias_act`
-/// epilogue 融合・online softmax）適用後の CUDA 実測
-/// （[`full_forward_fused`]。他条件は
+/// 改善後: Phase G 融合カーネル（`gemm_bias_act` epilogue 融合・online softmax）適用後の
+/// CUDA 実測（[`full_forward_fused`]。他条件は
 /// [`transformer_block_forward_bench_cuda_prefusion`] と同一）。
 #[test]
 #[ignore = "計測用（実行時間長・CUDA 実機必須）。実機・計測環境で明示実行する"]
@@ -718,13 +668,12 @@ fn transformer_block_forward_bench_cuda_fused() {
     }
 }
 
-/// #602（G-12）受け入れ基準「改善前後の数値一致」: [`full_forward`]（改善前）
-/// と [`full_forward_fused`]（改善後）の出力が REQ-2 複合判定（相対誤差
-/// 1e-3 未満 または 絶対誤差 1e-5 未満。`fandhe_ai_backend_cpu::parity::assert_parity`）
-/// で一致することを検証する。tolerance は既存値のまま変更しない
-/// （`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を
-/// 単独で緩和しない」）。CUDA 非搭載環境では `#[ignore]` 分離のため通常 CI
-/// で実行されない（実機・計測環境で明示実行する）。
+/// 改善前後の数値一致: [`full_forward`]（改善前）と [`full_forward_fused`]（改善後）の出力が
+/// REQ-2 複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
+/// `fandhe_ai_backend_cpu::parity::assert_parity`）で一致することを検証する。tolerance は
+/// 変更しない（`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を
+/// 単独で緩和しない」）。CUDA 非搭載環境では `#[ignore]` 分離のため通常 CI で実行されない
+/// （実機・計測環境で明示実行する）。
 #[test]
 #[ignore = "CUDA 実機必須。実機・計測環境で明示実行する"]
 fn transformer_block_forward_cuda_fused_parity() {
