@@ -1,46 +1,21 @@
-//! LayerNorm 順伝播カーネル（CPU 参照実装。`rayon` 行方向並列。
-//! イシュー #1596）。
+//! LayerNorm 順伝播カーネル（CPU 参照実装。`rayon` 行方向並列）。
 //!
-//! `rmsnorm.rs`（#607）と同じモジュール構成方針を踏襲する:
-//! [`run_layer_norm_f32`] を公開エントリとし、`ops.rs::CpuBackendOps::
-//! layer_norm` から直接呼ばれる。RMSNorm と異なり `run_fused`（canonical
-//! 融合プラン一致経路）への LayerNorm 一致経路は追加しない
-//! （`docs/norm-ops-design.md`「LayerNorm は本エントリ経由でのみ到達
-//! する」）ため、`rmsnorm.rs::run_rmsnorm_f32_raw` のような `_raw`
-//! 二重入口は持たない。
+//! [`run_layer_norm_f32`] が公開エントリで、`ops.rs::CpuBackendOps::layer_norm` から直接呼ばれる。
+//! `rmsnorm.rs` と異なり `run_fused` への一致経路を持たない（`docs/norm-ops-design.md`）ため、
+//! `_raw` 二重入口は無い。スカラー経路のみで、NEON 化は `docs/norm-ops-design.md` に後続課題として記録する。
 //!
 //! # 縮約精度契約（`.claude/rules/coding-rust.md`）
 //!
-//! 平均・分散とも要素を `f64` へ昇格し、**GPU（CUDA
-//! `kernels_layer_norm.rs`／Metal `layer_norm.metal`）の warp／
-//! simdgroup butterfly 縮約と同一の加算順序**（`warp_reduce_f64`。
-//! 32 レーンのストライドアクセス + offset 16→8→4→2→1 の木構造縮約）
-//! で蓄積する（単純な先頭からの逐次和ではない。PR #1671 codex-review
-//! P1 是正・イシュー #1596）。分散は「二パス」（`Σ(x−μ)²/N`。
-//! `E[x²]−μ²` は使わない）で `(x−μ)` を `f64` へ昇格してから
-//! `f64::mul_add` で融合二乗・蓄積する。`rstd` へ代入する 1 回だけ
-//! `f32` へ downcast する。
-//!
-//! **加算順序を GPU 側へ揃える理由**: 相殺を含む入力
-//! （例 `x=[1e30, 1, -1e30, 0]`）では加算順序で結果が変わりうる
-//! （単純な逐次和は `0`、butterfly 縮約は数学的に正しい `1` を
-//! 返す）。GPU 側を逐次和へ合わせるには縮約を直列化する必要があり
-//! 性能面で著しく不利なため、CPU 参照実装
-//! （`autodiff::eval::row_ln_stats` も同型で追従）側を GPU の
-//! 決定的な縮約順序へ合わせた（`warp_reduce_f64` doc comment 参照）。
-//!
-//! # NEON 化について
-//!
-//! 本イシュー時点ではスカラー経路のみを実装する（`rmsnorm.rs` の
-//! NEON `float64x2_t` 二乗和ベクトル化と同型の最適化は後続の性能
-//! 課題として `docs/norm-ops-design.md` に記録し、本 PR のスコープ外
-//! とする）。
-//!
-//! # 境界検査（REQ-8）
-//!
-//! 本ファイルは境界チェックを省略する `unsafe` intrinsics を使わない
-//! （スライス添字アクセスはすべて Rust の境界検査を経る）ため、
-//! REQ-8 の手動境界検査規約は該当しない。
+//! - 平均・分散とも要素を `f64` へ昇格し、GPU（CUDA `kernels_layer_norm.rs`／Metal `layer_norm.metal`）の
+//!   warp／simdgroup butterfly 縮約と**同一の加算順序**（`warp_reduce_f64`。32 レーンのストライドアクセス +
+//!   offset 16→8→4→2→1 の木構造）で蓄積する。逐次和ではない。
+//! - 分散は二パス（`Σ(x−μ)²/N`。`E[x²]−μ²` は使わない）で、`(x−μ)` を `f64` へ昇格して `f64::mul_add` で
+//!   融合二乗・蓄積する。`rstd` へ代入する 1 回だけ `f32` へ downcast する。
+//! - 順序を揃える理由: 相殺を含む入力（例 `x=[1e30, 1, -1e30, 0]`）では逐次和は `0`、butterfly 縮約は
+//!   数学的に正しい `1` を返す。GPU 側を逐次和へ合わせると縮約の直列化で性能が著しく落ちるため、
+//!   CPU 参照実装（`autodiff::eval::row_ln_stats` も同型）を GPU の縮約順序へ合わせる。
+//! - 境界検査（REQ-8）: `unsafe` intrinsics を使わず添字アクセスはすべて Rust の境界検査を経るため、
+//!   手動境界検査規約は該当しない。
 
 use rayon::prelude::*;
 
@@ -59,7 +34,7 @@ pub enum LayerNormError {
     BiasLenMismatch { hidden: usize, b_len: usize },
     /// `eps` が有限でないか負（`backend-cuda::layer_norm::
     /// validate_layer_norm_launch`／`row_kernel::validate_row_kernel_launch`
-    /// と同型の検証。CPU 側は本 PR まで欠落していた〈codex-review 指摘〉）。
+    /// と同型の検証）。
     InvalidEps { eps: f32 },
 }
 
@@ -175,40 +150,20 @@ pub fn run_layer_norm_f32(
     Ok(out)
 }
 
-/// GPU（CUDA `kernels_layer_norm.rs`::`__shfl_xor_sync`／Metal
-/// `layer_norm.metal`::`simd_shuffle_xor`）の warp／simdgroup 縮約と
-/// **同一の演算順序**を CPU 上で再現する（PR #1671 codex-review P1
-/// 指摘・イシュー #1596 是正）。
+/// GPU（CUDA `kernels_layer_norm.rs`::`__shfl_xor_sync`／Metal `layer_norm.metal`::`simd_shuffle_xor`）の
+/// warp／simdgroup 縮約と**同一の演算順序**を CPU 上で再現する。
 ///
-/// # 背景（なぜ縮約順序を揃える必要があるか）
+/// # 背景（なぜ縮約順序を揃えるか）
 ///
-/// GPU 側は 1 CTA/threadgroup = 32 レーンが 1 行を担当し、各レーンが
-/// `idx = lane, lane+32, lane+64, …`（ストライド 32）の要素を**逐次**
-/// 蓄積したのち、offset `16→8→4→2→1` の 5 段 butterfly（xor shuffle）
-/// で 32 レーン分を木構造に縮約する。これは CPU の単純な「先頭から
-/// 末尾まで 1 個ずつ逐次加算」とは**加算順序が異なる**。加算は
-/// 結合則を厳密には満たさないため、相殺を含む入力（例
-/// `x=[1e30, 1, -1e30, 0]`）では両者の結果が乖離しうる（実測:
-/// 逐次和は 0／butterfly 縮約は 1 になり、`mean` が 0 と 0.25 という
-/// REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉
-/// を超える差になる）。
+/// GPU 側は 1 行を 32 レーンが担当し、各レーンが `idx = lane, lane+32, …` の要素を逐次蓄積したのち、
+/// offset `16→8→4→2→1` の 5 段 butterfly（xor shuffle）で木構造に縮約する。加算は結合則を厳密には満たさず、
+/// 相殺を含む入力（例 `x=[1e30, 1, -1e30, 0]`）では逐次和と結果が乖離する（逐次和は 0／butterfly は 1 で、
+/// `mean` が 0 と 0.25 になり REQ-2 統一複合判定を超える）。GPU 側を逐次和へ合わせると縮約全体を
+/// 直列化する必要があるため、CPU 側（`autodiff::eval::row_ln_stats` も同型）を GPU の決定的な順序へ合わせる。
 ///
-/// **本関数は CPU 側を GPU の縮約順序へ合わせる**（逆ではない。
-/// butterfly 縮約は数学的に正しい値〈上記例では 1〉を返す一方、
-/// 単純な逐次和は `1e30` に埋もれて `+1` を取りこぼす／`0` へ丸め
-/// 落ちる側であり、GPU 側を「正しさが劣る」逐次和へ合わせると
-/// GPU 側の縮約全体を直列化する必要が生じ〈1 レーンが `hidden` 回の
-/// soft-f64 演算を担う〉性能面で著しく不利になる。既存の GPU
-/// カーネル実装〈CUDA／Metal〉は変更せず、CPU 参照実装
-/// 〈`autodiff::eval::row_ln_stats` も同型で追従〉側をこの決定的な
-/// 縮約順序へ合わせることで両者を一致させる）。
-///
-/// `contribute(idx, lane_acc)` はレーンの部分和へ要素 `idx` の寄与を
-/// 足し込んだ新しい部分和を返す（平均パスは単純加算、分散パスは
-/// `(x-mean)^2` を `f64::mul_add` で融合加算——GPU 側 CUDA の
-/// `fma(d, d, sq_acc)` と同じ単一丸め）。レーン間の合流
-/// （butterfly 段）は GPU 側と同じ単純加算で行う（CUDA
-/// `sq_acc += __shfl_xor_sync(...)`／Metal `ln_f64_add` と同型）。
+/// `contribute(idx, lane_acc)` はレーンの部分和へ要素 `idx` の寄与を足した新しい部分和を返す（平均パスは
+/// 単純加算、分散パスは `(x-mean)^2` を `f64::mul_add` で融合加算。CUDA の `fma(d, d, sq_acc)` と同じ単一丸め）。
+/// レーン間の合流（butterfly 段）は GPU 側と同じ単純加算で行う。
 fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> f64) -> f64 {
     const LANES: usize = 32;
     let mut lanes = [0.0f64; LANES];
@@ -236,25 +191,15 @@ fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> f64)
 
 /// 1 行分の LayerNorm を計算する（スカラーのみ。冒頭コメント参照）。
 ///
-/// 平均・分散とも GPU の warp/simdgroup butterfly 縮約と同一順序
-/// （`warp_reduce_f64` 参照）で `f64` 蓄積する。**`mean`／`rstd` は
-/// いずれも `f64` のまま `x̂ = (x − mean) · rstd` の偏差計算まで
-/// 保持し**、`x̂` を出力へ書き込む直前の 1 回だけ `f32` へ downcast
-/// する（codex-review 指摘: `mean` を偏差計算前に `f32` へ丸めると
-/// `mean` の丸め誤差がそのまま `x̂` へ伝播し、`x` の値域が `f32` の
-/// 仮数精度限界〈例: 2^24 付近〉に達する入力で顕著な誤差を生む。
-/// `rmsnorm_row_scalar` の `rstd` 単体丸めとは異なり、LayerNorm は
-/// `mean` 減算があるため両方を高精度に保つ必要がある）。`mean`／`var`
-/// は事前丸めした逆数 `1/hidden` との積ではなく `hidden` による直接
-/// 除算で求める（codex-review 指摘: `x=[1e30f32;49]` のような一様行で
-/// `sum * (1/hidden)` は 2 回の丸めが複合し、本来 0 の偏差が巨大な
-/// 非ゼロ値になる。`eval::row_ln_stats` と同じ契約）。
-///
-/// affine（`x̂·w+b`）は CUDA カーネル（`kernels_layer_norm.rs`。
-/// `xhat * wv + bv` が nvcc の既定 FMA contraction で `fmaf` 相当に
-/// 融合される）と揃えるため、`f32::mul_add` で明示的に融合する
-/// （`.claude/rules/coding-rust.md` の FMA 契約統一。codex-review
-/// 指摘）。
+/// 平均・分散とも GPU の butterfly 縮約と同一順序（`warp_reduce_f64` 参照）で `f64` 蓄積する。
+/// - `mean`／`rstd` は `f64` のまま `x̂ = (x − mean) · rstd` の偏差計算まで保持し、`x̂` を出力へ書く直前に
+///   1 回だけ `f32` へ downcast する。`mean` を先に `f32` へ丸めると、`x` が `f32` の仮数精度限界
+///   （例: 2^24 付近）に達する入力で誤差が `x̂` へ伝播する。
+/// - `mean`／`var` は事前丸めした逆数 `1/hidden` との積ではなく `hidden` による直接除算で求める
+///   （`x=[1e30f32;49]` のような一様行で 2 回の丸めが複合し、本来 0 の偏差が巨大な非ゼロ値になるため。
+///   `eval::row_ln_stats` と同じ契約）。
+/// - affine（`x̂·w+b`）は CUDA カーネル（`xhat * wv + bv` が nvcc の FMA contraction で `fmaf` 相当に融合）
+///   と揃えるため `f32::mul_add` で明示的に融合する（`.claude/rules/coding-rust.md` の FMA 契約統一）。
 fn layer_norm_row(
     row: &[f32],
     w: Option<&[f32]>,
@@ -353,9 +298,7 @@ mod tests {
     }
 
     /// CPU の `run_layer_norm_f32` は起動前検証を経由するため、不正な
-    /// `eps` は `NaN` を返さず `Err` になる（codex-review 指摘: CUDA／
-    /// Metal は既に拒否するが CPU は本 PR まで受理し `NaN` 出力を
-    /// 生んでいた）。
+    /// `eps` は `NaN` を返さず `Err` になる（CUDA／Metal と同じく拒否する）。
     #[test]
     fn run_layer_norm_f32_rejects_invalid_eps() {
         let x = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -365,7 +308,7 @@ mod tests {
         assert!(matches!(err, LayerNormError::InvalidEps { .. }));
     }
 
-    /// codex-review 指摘の再現ケース: `mean` を偏差計算前に `f32` へ
+    /// 再現ケース: `mean` を偏差計算前に `f32` へ
     /// 丸めると `x=[16777216, 16777218]`（`2^24` 近傍で `f32` の ULP が
     /// `2` になる領域）で `mean=16777217.0` が `16777216.0` へ丸められ、
     /// 出力が期待値 `[-1, 1]`（`eps` 無視できる規模）から大きく乖離する
@@ -460,7 +403,7 @@ mod tests {
     }
 
     /// 極端な大きさ（`f64` 昇格前に二乗すると overflow しうる規模）でも
-    /// 出力が有限であることを確認する（イシュー #1102 契約の回帰）。
+    /// 出力が有限であることを確認する。
     #[test]
     fn run_layer_norm_f32_extreme_scale_does_not_overflow() {
         let x = vec![2e20f32, -2e20, 2e20, -2e20];
@@ -486,14 +429,11 @@ mod tests {
         assert_eq!(out_par, out_serial);
     }
 
-    /// PR #1671 codex-review P1 指摘（イシュー #1596）の反例そのものを
-    /// 再現する回帰テスト: `x=[1e30, 1, -1e30, 0]`（相殺を含む行）で
+    /// 回帰テスト: `x=[1e30, 1, -1e30, 0]`（相殺を含む行）で
     /// GPU の warp/simdgroup butterfly 縮約は `mean=0.25`（数学的に
     /// 正しい値）を返すが、単純な先頭からの逐次和は `mean=0`（`+1` を
-    /// 取りこぼす）を返す。`warp_reduce_f64` 導入前は本関数が後者
-    /// （`mean=0`）を返しており、`out[3] == 0.0` になっていた。
-    /// 是正後は GPU 側の縮約順序に一致し `out[3] ≈ -sqrt(2)/4` になる
-    /// （指摘コメント記載の実測値 `-0.353553` と一致）。
+    /// 取りこぼす）を返す。本関数は GPU 側の縮約順序に一致し
+    /// `out[3] ≈ -sqrt(2)/4`（`-0.353553`）になる。
     #[test]
     fn run_layer_norm_f32_matches_gpu_butterfly_order_on_cancelling_row() {
         let x = vec![1e30f32, 1.0, -1e30, 0.0];
@@ -512,7 +452,7 @@ mod tests {
         );
     }
 
-    /// PR #1671 codex-review 2 回目の P1 指摘（イシュー #1596）の反例を
+    /// affine 融合の反例を
     /// CPU 参照実装（本関数。`affine` は行末の `xhat.mul_add(wv, bv)`。
     /// ハードウェア FMA）で再現する Linux 実行可能な回帰テスト
     /// （Metal 実機依存版は `crates/backend-metal/tests/

@@ -1,57 +1,25 @@
-//! `docs/cpu-gemm-prefetch-decision.md`（#489・#751 格下げ判断）を覆す
-//! 帯域律速根拠の有無を実測するための診断テスト（イシュー #1319）。
+//! `docs/cpu-gemm-prefetch-decision.md` の「原則不要」格下げ判断を覆す帯域律速根拠の有無を実測する
+//! 診断テスト。`unsafe asm!`（PRFM 発行）は本ファイルにも本番経路にも追加しない（着手にはユーザー承認が必要）。
 //!
-//! # 背景・目的
+//! # 「帯域律速」の 2 系統
 //!
-//! `docs/perf/cpu-gemm-candle-cpu-retune.md` §2 は「1024/2048 で劣位・
-//! 4096 で拮抗」という観測を「A packing 重複コスト（メモリ帯域）が
-//! 演算量 2N³ に対して相対的に重い」仮説と結び付けた（候補 2:
-//! `vld1q_f32_x3` 経路 prefetch）。`docs/cpu-gemm-prefetch-decision.md`
-//! の 2026-08-19 追補は BLIS armv8a・matrixmultiply の一次ソース照合
-//! から packed A/B への k ループ内 PRFM 省略（HW ストリーム
-//! プリフェッチャー任せ）を確認し「原則不要」へ格下げしたが、本リポ
-//! 自身の実機での帯域律速有無は未計測のままだった。本ファイルはこの
-//! 空白を埋め、格下げ判断を覆すか維持するかを決める一次情報を採取する。
-//!
-//! `unsafe asm!`（PRFM 発行）は本ファイルにも本番経路にも一切追加
-//! しない（イシュー #1319 の受入条件。着手にはユーザー承認が必要）。
-//!
-//! # 「帯域律速」の 2 系統（判定を誤らないための分離）
-//!
-//! | 系統 | 意味 | PRFM で解消できるか | 位置づけ |
-//! |---|---|---|---|
-//! | (a) GEMM 全体の DRAM トラフィック vs 実測到達帯域 | retune §2 の
-//!   「A packing 重複コスト」仮説そのもの | できない（PRFM は移動
-//!   バイト数を減らさない） | 文脈（[`row_panel_traffic_bytes`]・
-//!   [`achievable_bandwidth_diag`]）。単独では承認依頼の根拠にしない |
-//! | (b) マイクロカーネル k ループのロードレイテンシ露出 | packed
-//!   パネルが L1 に無いとき HW プリフェッチャーが隠蔽しきれず FMA が
-//!   ストールするか | できる可能性がある（PRFM 本来の用途） | 主判定
-//!   （[`microkernel_residency_diag`]） |
+//! - (a) GEMM 全体の DRAM トラフィック vs 実測到達帯域（[`row_panel_traffic_bytes`]・
+//!   [`achievable_bandwidth_diag`]）: PRFM では解消できない文脈情報で、単独では承認根拠にしない。
+//! - (b) マイクロカーネル k ループのロードレイテンシ露出（[`microkernel_residency_diag`]）: packed
+//!   パネルが L1 に無いとき HW プリフェッチャーが隠蔽しきれず FMA がストールするか。主判定。
 //!
 //! # 事前宣言ゲート（計測前に確定。以後変更しない）
 //!
-//! **G-b（主判定）**: `R_dram = streamed_dram の中央値 GFLOP/s
-//! / l1_resident の中央値 GFLOP/s` を単スレッド・全コア同時の両条件で
-//! 算出する。
+//! - G-b（主判定）: `R_dram = streamed_dram の中央値 GFLOP/s / l1_resident の中央値 GFLOP/s`
+//!   （単スレッド・全コア同時）。根拠あり = M4 Max で `R_dram <= 0.90`（5 run 中 3 run 以上 `<= 0.95`）
+//!   かつ DGX が矛盾しない（`<= 0.95`）、または DGX 単独で同条件。根拠なし（格下げ維持）= 両実機とも
+//!   `R_dram >= 0.95`。それ以外は判定不可（根拠ありへ格上げしない）。
+//! - G-a（文脈）: `Q = required_bw / achievable_bw`。`required_bw` は [`row_panel_traffic_bytes`] の上界 ÷
+//!   RowPanel 実測時間（`gemm_blis_variant_ab_1024_2048` の中央値 GFLOP/s から換算）。`Q >= 0.5` で
+//!   「DRAM 帯域圧迫あり」とするが、asm 承認根拠にはしない。
 //!
-//! - 根拠あり: M4 Max で `R_dram <= 0.90` かつ 5 run 中 3 run 以上で
-//!   `R_dram <= 0.95`、かつ DGX が矛盾しない（`R_dram <= 0.95`）。
-//!   または DGX 単独で `R_dram <= 0.90`（5 run 中 3 run 以上 `<= 0.95`）
-//! - 根拠なし（格下げ維持）: 両実機とも `R_dram >= 0.95`
-//! - それ以外: 判定不可（undetermined。根拠ありへ格上げしない）
-//!
-//! **G-a（文脈）**: `Q = required_bw / achievable_bw`。`required_bw` は
-//! [`row_panel_traffic_bytes`] の総トラフィック上界 ÷ RowPanel 実測時間
-//! （`gemm_blis_variant_ab_1024_2048` の中央値 GFLOP/s から換算）。
-//! `achievable_bw` は [`achievable_bandwidth_diag`] の実測値。
-//! `Q >= 0.5` なら「DRAM 帯域圧迫あり」フラグを立てるが、単独では
-//! asm 承認根拠にしない（G-b が主判定）。
-//!
-//! 集計・ゲート適用は `docs/perf/logs/cpu-gemm-prefetch-bandwidth-1319/
-//! aggregate.py` が行う（本ファイルの `#[test]`／`#[ignore]` は
-//! `println!` で生データを出すのみで assert による大小判定は行わない。
-//! `gemm_reuse_phase_diag_tests.rs` と同じ「gating しない」方針）。
+//! 集計は `docs/perf/logs/cpu-gemm-prefetch-bandwidth-1319/aggregate.py`。本ファイルは `println!` で
+//! 生データを出すのみで assert による大小判定をしない（`gemm_reuse_phase_diag_tests.rs` と同じ方針）。
 //!
 //! # 実行方法
 //!
@@ -60,9 +28,7 @@
 //! cargo test -p fandhe-ai-backend-cpu --release -- --ignored achievable_bandwidth_diag --nocapture
 //! ```
 //!
-//! RowPanel 実測時間（G-a 用）は既存 `gemm_blis::tests::
-//! gemm_blis_variant_ab_1024_2048`（コード変更なし）を別途 5 回起動して
-//! 採取する。
+//! G-a 用の RowPanel 実測時間は既存 `gemm_blis::tests::gemm_blis_variant_ab_1024_2048` を 5 回起動して採取する。
 
 use crate::gemm_blis::microkernel::{Microkernel, NeonKernel};
 
@@ -226,11 +192,9 @@ fn measure_kernel_throughput(
 ///
 /// 全コア条件は [`measure_kernel_throughput_multi_synced`] を使い、
 /// 全スレッドのバッファ準備・warmup 完了後にのみ計測区間を開始する
-/// （codex-review 指摘対応。各タスクが独立に計時を開始し GFLOP/s を
-/// 単純合算すると、`streamed_dram` の約 256 MiB 確保・初期化が他タスク
-/// の計測区間と重なり、`l1_resident` には無いメモリ負荷が混入して
-/// 「全コア同時」のスループットにならない。イシュー #1319 codex-review
-/// 指摘）。
+/// （各タスクが独立に計時して GFLOP/s を単純合算すると、`streamed_dram` の約 256 MiB
+/// 確保・初期化が他タスクの計測区間と重なり、`l1_resident` には無いメモリ負荷が混入して
+/// 「全コア同時」のスループットにならないため）。
 fn measure_kernel_throughput_both_modes(
     kernel: NeonKernel,
     make_panel_pairs: impl Fn(u32) -> Vec<(Vec<f32>, Vec<f32>)> + Sync,
@@ -256,7 +220,7 @@ fn measure_kernel_throughput_both_modes(
 }
 
 /// 全コア同時条件の計測（`measure_kernel_throughput_both_modes` から
-/// 分離。codex-review 指摘対応: 各スレッドの (1) panel 列準備・
+/// 分離。各スレッドの (1) panel 列準備・
 /// (2) warmup を計測対象外の同期フェーズで完了させたうえで、
 /// (3) 計測本体（全スレッド共通の壁時計時間）のみを計時する。
 /// `streamed_dram` の ~256 MiB バッファ確保・初期化は (1) の中で

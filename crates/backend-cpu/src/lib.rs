@@ -1,143 +1,33 @@
 //! CPU バックエンド（参照実装）。
 //!
-//! `tensor-core` の演算グラフノードを CPU カーネルへ変換して実行する。バックエンド切替は
-//! feature フラグなしの cfg ベースを基本とし（PoC-v2-5 実証構成。REQ-2）、本バックエンドは
-//! 無条件で有効化される数値一致の参照点となる。並列化は `backend-cpu` 固有の許容依存である
-//! `rayon` を用いる（PoC-v2-1 で naive/blocked 比 約 6〜8.5 倍改善を実測。
-//! `.claude/rules/deps-policy.md`）。
+//! `tensor-core` の演算グラフノードを CPU カーネルへ変換して実行する。バックエンド切替は feature フラグなしの
+//! cfg ベース（PoC-v2-5。REQ-2）で、本バックエンドは無条件に有効な数値一致の参照点となる。並列化は許容依存の
+//! `rayon`（`.claude/rules/deps-policy.md`。spec 根拠: `docs/spec/05-tasks.md` TASK-1.1・TASK-1.6）。
 //!
-//! `backend-cuda` / `backend-metal` との数値一致は統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」で検証する。丸め方針（FMA 契約）は GPU 側の既定 FMA 契約と揃えるため
-//! `f32::mul_add` を用いる（PoC-v2-5 の K=4096 ストレスケースで実測確認済み。
-//! `.claude/rules/coding-rust.md`）。カーネルの手動境界検査は最適化を理由に省略しない（REQ-8）。
-//!
-//! TASK-1.6a（#21）で GEMM カーネル（[`gemm`] モジュール。naive / blocked / rayon 並列の
-//! 3 段構成）を追加した。TASK-1.6b（#22）で elementwise カーネル（二項演算 `add`・`mul`、
-//! 活性化 `relu`・`exp`・`tanh`）を追加した。TASK-1.6c（#23）で `reduction`（`sum`・`max`・
-//! `mean`・軸指定 reduction）を追加した。TASK-1.6d（#24）で `rayon` 並列の粒度・
-//! ブロックサイズ（[`gemm::BlockSizes`]）を実測チューニングし、PoC-v2-1 比の性能改善比
-//! （naive/blocked 比 約 6〜8.5 倍）が本環境でも再現することを確認した
-//! （計測記録: `docs/perf/cpu-gemm-rayon-tuning.md`）。TASK-1.6f（#184）で [`mod@gemm_blis`]
-//! モジュール（BLIS/GotoBLAS2 5-loop model・`std::arch` intrinsics マイクロカーネル・
-//! A/B packing）を追加した。TASK-1.6g（#185）で `gemm_blis`／`gemm_blis_parallel` の
-//! マイクロカーネル選択をコンパイル時 cfg のみから実行時 CPU 機能検出（NEON／AVX2／
-//! AVX-512。`gemm_blis::microkernel` の `Isa::detect`）による dispatch へ拡張した。
-//! `gemm` モジュールの関数（naive/blocked/parallel/parallel_tuned）は #24 の段階比較の
-//! 参照点として変更しない（公開 API 非破壊。`gemm_blis` は独立した新規追加でシグネチャも
-//! #185 で変更しない）。`BackendOps` トレイトからの結線は TASK-1.9（#43）で行う
-//! （spec 根拠: `docs/spec/05-tasks.md` TASK-1.1・TASK-1.6）。
-//!
-//! TASK-1.9a（#44）で `device` モジュール（[`device::CpuDeviceProvider`]）を追加した。
-//! `fandhe_ai_tensor_core::device::DeviceProvider` の CPU 実装であり、CUDA／Metal 実装
-//! （`backend-cuda::device::CudaDeviceProvider`／`backend-metal::device::MetalDeviceProvider`）
-//! と同一 trait で列挙・選択できることを `tests/device_provider_integration.rs` で検証する。
-//!
-//! TASK-2.2a（#53）で [`parity`] モジュール（REQ-2 統一複合判定ユーティリティ・
-//! FMA 契約参照 matmul）を追加した。#54（CPU-CUDA ペア）・#55（CPU-Metal ペア）は
-//! 本モジュールの `parity::compare`／`parity::assert_parity`／
-//! `parity::matmul_reference_fma` を共通利用し、ペアごとに判定ロジックを
-//! 重複実装しない想定である（`docs/spec/05-tasks.md` TASK-2.2）。
-//!
-//! TASK-1.9b（#45）で [`memory`] モジュール（[`memory::CpuMemory`]）を追加した。
-//! `fandhe_ai_tensor_core::buffer::MemoryOps` の CPU 実装であり、`upload`/`download`/
-//! `alloc_zeroed` は FFI を伴わず `Vec<f32>` の複製のみで完結する
-//! （`backend-cuda::CudaMemory`／`backend-metal::MetalMemory` の数値一致の
-//! 参照点。`.claude/rules/coding-rust.md` の「CPU 参照実装」方針）。
-//! TASK-14.1a（#174）で `fandhe_ai_tensor_core::memory_stats::MemoryStats` を実装し、
-//! 確保済みバイト数のピーク値を取得できるようにした（`CpuMemory` は
-//! `Arc<AllocationTracker>` を共有する非 `Copy` 型に変更。CUDA/Metal への
-//! 同フック組み込みは #175）。
-//!
-//! **破壊的変更（`backend-cpu` 0.2.0。PR #359 codex-review 指摘 P1 を受けて
-//! ここに移行手引きを明記）**: 従来 `CpuMemory` はフィールドを持たない
-//! unit struct（`Copy`）だったため `let mem = CpuMemory;` のような直接構築が
-//! 可能だったが、本変更でトラッカー（`Arc<AllocationTracker>`）を保持する
-//! ようになり `Copy` を外した。ワークスペース内に unit struct 構築や
-//! `Copy` 依存箇所が無いことは確認済みだが、外部呼び出し側は次のとおり
-//! 移行する:
-//! - `CpuMemory` → [`CpuMemory::new()`]（または `CpuMemory::default()`。
-//!   いずれも新規の計測系列を持つトラッカーを生成する）
-//! - `Copy` 依存（暗黙コピーでの使い回し）→ `Clone`（`clone()` は
-//!   同一計測系列〈トラッカー〉の共有を意味し、暗黙コピーとは意味が異なる
-//!   点に注意。ピークを集約したい場合は明示的に `clone()` する）
-//!
-//! TASK-1.9c（#46）で `ops` モジュール（[`ops::CpuBackendOps`]）を追加した。
-//! `fandhe_ai_tensor_core::backend_ops::BackendOps` の CPU 実装であり、既存カーネル
-//! （[`gemm_blis::gemm_blis_parallel`]・`elementwise` の `add`/`mul`/`relu`/
-//! `exp`/`tanh`・[`reduction`] の `sum`/`max`）への薄い委譲に徹する。CUDA／
-//! Metal 実装（`backend-cuda::ops::CudaBackendOps`／
-//! `backend-metal::ops::MetalBackendOps`）と同一 trait でカーネルディスパッチ
-//! できることを `tests/backend_ops_dispatch.rs` で検証する。
-//!
-//! TASK-12.1f（#203）で [`gemm_blis::gemm_blis_bias_act_parallel`]（GEMM epilogue
-//! 〈bias 加算・activation〉のカーネル内融合）を追加し、[`ops::CpuBackendOps`] の
-//! `gemm_bias_act`（`fandhe_ai_tensor_core::BackendOps` のデフォルトメソッド。非融合合成）を
-//! オーバーライドして接続した。非融合実行（`gemm` → `add` → `relu` の 3 パス・中間
-//! `Tensor` 2 個割当）に対する性能改善は `docs/perf/cpu-gemm-epilogue-fusion.md` に
-//! 実測記録している（CUTLASS 系実測の動機は平均 1.38〜1.45 倍。本環境実測は 1.46〜
-//! 2.56 倍）。融合版と非融合合成の bit 完全一致は `tests/gemm_epilogue_parity.rs` で
-//! 検証する。CUDA／Metal は GPU カーネル内 epilogue 融合をスコープ外とし、
-//! `gemm_bias_act` のデフォルト実装（elementwise 未実装のため `Unsupported`）に留める。
-//!
-//! TASK-12.1c（#163）で [`fused_elementwise`] モジュール
-//! （[`fused_elementwise::run_fused_elementwise`]）を追加した。
-//! `fandhe_ai_tensor_core::fusion`（TASK-12.1a〜c・#161〜#163）が検出・生成した
-//! elementwise 連鎖（`fandhe_ai_tensor_core::FusionPlan`）を、per-op カーネル
-//! （`elementwise`）の逐次合成ではなく単一パスのレジスタ内評価で実行
-//! する CPU 参照実装である（PoC-9 `ElemwiseFuse` 方式。詳細は
-//! `fused_elementwise` モジュール冒頭コメント）。`fandhe_ai_tensor_core::BackendOps::
-//! run_fused`（trait への追加・[`ops::CpuBackendOps`] での override 実装）
-//! への結線は #164 のスコープであり、#163 時点では関数ベースのカーネル
-//! API として独立に提供する（[`gemm`]／`elementwise` と同じ「trait
-//! 定義なし・関数ベース」構成）。数値契約は per-op カーネルと完全に
-//! 揃え、融合の有無で許容誤差・演算定義を変えない（`tests/
-//! fused_elementwise_parity.rs` で融合 vs 非融合の数値一致を検証する。
-//! 受け入れ条件）。
+//! - 数値契約: `backend-cuda` / `backend-metal` とは統一複合判定「相対誤差 1e-3 未満 または
+//!   絶対誤差 1e-5 未満」で一致を検証する。丸めは GPU 側の既定 FMA 契約に合わせ `f32::mul_add`
+//!   を用い、手動境界検査は最適化を理由に省かない（REQ-8。`.claude/rules/coding-rust.md`）。
+//! - GEMM: [`gemm`] は naive / blocked / rayon 並列の段階比較の参照点（[`gemm::BlockSizes`]）。
+//!   [`mod@gemm_blis`] は BLIS 5-loop・A/B packing・実行時 CPU 検出（NEON / AVX2 / AVX-512）の
+//!   dispatch。epilogue（bias・activation）融合は [`gemm_blis::gemm_blis_bias_act_parallel`]。
+//! - カーネル: `elementwise`・[`reduction`]・[`fused_elementwise`]（elementwise 連鎖の単一パス
+//!   評価。数値契約は per-op カーネルと同一）・[`rmsnorm`]・[`softmax`]（exp は標準 `f32::exp`）。
+//!   [`parity`] は統一複合判定と FMA 契約参照 matmul で、CUDA / Metal とのペア検証が共用する。
+//! - trait 実装: [`device::CpuDeviceProvider`]（`DeviceProvider`）・[`memory::CpuMemory`]
+//!   （`MemoryOps`・`MemoryStats`）・[`ops::CpuBackendOps`]（`BackendOps`）。
+//! - `CpuMemory` の移行手引き: `Arc<AllocationTracker>` を共有する非 `Copy` 型。unit struct 構築は
+//!   [`CpuMemory::new()`]（または `default()`）へ、`Copy` 依存は `clone()` へ移す（同一計測系列〈ピーク値〉の共有）。
 
-//! イシュー #607 で [`rmsnorm`]・[`softmax`] モジュール（融合 RMSNorm／
-//! softmax 順伝播の NEON + `rayon` 参照実装。`backend-cuda::rmsnorm`
-//! （#592）・`backend-cuda::softmax`（#594）・`backend-metal`（#604）と
-//! 同じ意味論・プラン一致契約）を追加し、`ops::CpuBackendOps::run_fused`
-//! を「RMSNorm 一致 → softmax 一致 → 既存 elementwise 融合」の 3 分岐へ
-//! 拡張した。exp 実装方式は標準 `f32::exp` を採用（[`softmax`] モジュール
-//! 冒頭コメント参照。tolerance 緩和は行わない）。
-//!
-//! イシュー #1363（親 #1362・祖 #1361）で `thread_limit` モジュール
-//! （macOS `hw.perflevel0.logicalcpu`／Linux sysfs `cpu_capacity` による
-//! 大コア数判定・判定不能時フォールバック。診断用の [`ThreadLimitReport`]／
-//! [`thread_limit_report()`] のみ公開）を追加し、`gemm_blis` 並列 GEMM の
-//! 既定並列度を大コア数へ限定する制御を単一 const ゲート
-//! （`thread_limit::BIG_CORE_LIMIT_ENABLED`）付きで結線した。性能上の
-//! 採否判断は #1364（両実機 framework-compare 前後比較）へ引き継ぐ
-//! （`docs/perf/cpu-gemm-default-thread-limit.md`）。
-//!
-//! イシュー #1313 で `gemm_blis` の並列化戦略を静的行パネル分割
-//! （`par_chunks_mut`）から (mc, nc) 2D job 動的分配（`GemmDriverVariant::
-//! TwoDDynamic`。イシュー #1311・#1312）へ、単一 const ゲート
-//! （`gemm_blis::TWO_D_DYNAMIC_PRODUCTION_ENABLED`）付きで結線した。
-//! Apple M4 Max 専有ゲート付き再計測で採用ゲート（対 `RowPanel` 比。DGX
-//! Spark GB10・Apple M4 Max 両実機）を満たしたことを確認し（`docs/perf/
-//! cpu-gemm-2d-dynamic-partition-ab.md`「#1313 追記」節）、framework-compare
-//! gemm cpu の before/after（両実機・全 12 セル非後退）で ADOPT を確定した
-//! （`docs/perf/cpu-gemm-candle-gate-remeasurement.md` §20）。
-//!
-//! イシュー #1697（親 #1649）で `typed_f64` モジュール（`TypedOps<f64>`
-//! の CPU 実装。`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` の
-//! 最小集合 8 演算）を追加し、`ops::CpuBackendOps::typed_ops_f64()`
-//! accessor（`fandhe_ai_tensor_core::BackendOps` の非破壊拡張。既定 `None`）を
-//! `Some(self)` へオーバーライドして結線した。f32 の `elementwise`／
-//! `reduction`／`gemm` 本体は変更せず（`typed_f64` モジュール冒頭コメント
-//! 参照）、f16／bf16 は #1698／#1699 が引き続き担当する
-//! （`docs/backend-dtype-dispatch-design.md` §10）。
-//!
-//! イシュー #1698（親 #1649）で `typed_f16` モジュール
-//! （`impl fandhe_ai_tensor_core::TypedOps<half::f16> for CpuBackendOps`）
-//! を追加し、`BackendOps::typed_ops_f16()` を `Some(self)` へ結線した。
-//! f16 をソフトウェア変換（`half` クレート）で f32 へ昇格し既存 f32
-//! カーネル（`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`）
-//! へ委譲してから f16 へ 1 回丸めるラッパーであり、f32 経路本体
-//! （`elementwise`／`gemm`／`gemm_blis`／`reduction`／`parity`）は変更
-//! しない。bf16（#1699）は別イシューで担当する。
+//! - スレッド数: `thread_limit` が大コア数を判定（判定不能時はフォールバック。診断用に
+//!   [`ThreadLimitReport`]／[`thread_limit_report()`] のみ公開）し、`gemm_blis` 並列 GEMM の
+//!   既定並列度を単一 const ゲート `thread_limit::BIG_CORE_LIMIT_ENABLED` で制限する
+//!   （`docs/perf/cpu-gemm-default-thread-limit.md`）。
+//! - 並列化戦略: `gemm_blis` は (mc, nc) 2D job 動的分配（`GemmDriverVariant::TwoDDynamic`。静的行パネル分割
+//!   `par_chunks_mut` に代わる）を単一 const ゲート `gemm_blis::TWO_D_DYNAMIC_PRODUCTION_ENABLED` で採用する
+//!   （`docs/perf/cpu-gemm-2d-dynamic-partition-ab.md`）。
+//! - 型別 `TypedOps`: `typed_f64` は自己完結の f64 実装、`typed_f16`・`typed_bf16` は f32 へ昇格して
+//!   既存 f32 カーネルへ委譲し 1 回丸める。f32 経路本体は変更しない
+//!   （`docs/backend-dtype-dispatch-design.md`）。
 
 mod batch_norm;
 mod bce;

@@ -1,31 +1,17 @@
-//! Huber／SmoothL1 損失の融合カーネル（イシュー #1739）。
+//! Huber／SmoothL1 損失の融合カーネル。
 //!
-//! `docs/kernel-fusion.md` 限界表が「reduction 融合はバックエンド実行
-//! レベルで未実装」と記録していた対象のうち、Huber／SmoothL1
-//! （forward の elementwise 区分損失 `l(pred−target)` + 全要素
-//! reduction、backward の解析形勾配）を
-//! `fandhe_ai_tensor_core::BackendOps::huber_loss`／`huber_loss_backward`
-//! の CPU 実装として提供する（`mse.rs`〈イシュー #1045〉と同型の融合
-//! パターン）。`fandhe_ai_autodiff::var::Var::huber_loss_impl`／
-//! `grad::vjp` の `Op::HuberLoss` 分岐から `ops.rs::CpuBackendOps` 経由で
-//! 呼ばれる（`ops.rs` の薄い委譲層に徹する既存方針）。
+//! forward（elementwise 区分損失 `l(pred−target)` + 全要素 reduction）と backward（解析形勾配）を
+//! `fandhe_ai_tensor_core::BackendOps::huber_loss`／`huber_loss_backward` の CPU 実装として提供する
+//! （`mse.rs` と同型。`ops.rs::CpuBackendOps` の薄い委譲層経由で autodiff から呼ばれる）。
 //!
 //! # 決定性契約
 //!
-//! [`CHUNK`] 固定チャンク（`mse::CHUNK`／`reduction::CHUNK` と同値）で
-//! 分割し、チャンク内は逐次加算、チャンク間は rayon
-//! `par_chunks`（`IndexedParallelIterator` の順序保持契約により
-//! スレッド数に依らず bit 決定的）で並列化したのちチャンク番号順に
-//! 逐次結合する（`mse::mse_sum_sq_f32` と同じ構成。積和ではない区分
-//! 損失のため `mul_add` によるチャンク内 FMA 契約は適用しない——
-//! `.claude/rules/coding-rust.md` の FMA 契約は積和演算〈GEMM〉限定）。
-//!
-//! backward は要素独立（アキュムレータなし）の map 演算であり、
-//! `mse::mse_loss_backward_f32` と同じ理由で `par_iter_mut` 並列化が
-//! 数値へ影響しない。`mse` の [`crate::mse::MSE_BACKWARD_PARALLEL_MIN_ELEMS`]
-//! と同型の要素数しきい値フォールバック機構は導入しない（イシュー
-//! #1578 は MSE backward 固有の実測に基づく判断であり、本イシューの
-//! スコープでは個別実測を行わない。実装計画 §2.2）。
+//! - forward: [`CHUNK`] 固定チャンクで分割し、チャンク内は逐次加算、チャンク間は rayon `par_chunks`
+//!   （順序保持契約によりスレッド数に依らず bit 決定的）で並列化後にチャンク番号順に逐次結合する
+//!   （`mse::mse_sum_sq_f32` と同じ構成）。積和ではない区分損失のため `mul_add` による FMA 契約は
+//!   適用しない（`.claude/rules/coding-rust.md` の FMA 契約は GEMM 限定）。
+//! - backward: 要素独立の map 演算で、`par_iter_mut` 並列化が数値へ影響しない。要素数しきい値
+//!   フォールバック（[`crate::mse::MSE_BACKWARD_PARALLEL_MIN_ELEMS`] 相当）は個別実測が無く設けない。
 
 use fandhe_ai_tensor_core::{BackendError, HuberKind, ShapeError};
 use rayon::prelude::*;
@@ -88,10 +74,8 @@ fn elem_grad(d: f32, kind: HuberKind, delta: f32) -> f32 {
     // `d` が NaN（`pred`／`target` のいずれかが NaN）のとき、
     // `abs_d < delta` は NaN 比較の規約により常に false となり
     // else 分岐（`copysign` 系）へ落ちて有限な勾配（±1／±delta）を
-    // 返してしまう。forward（`elem_loss`）は同じ分岐構造でも
-    // else 分岐の結果が `NaN - 0.5*delta = NaN` となり自然に NaN を
-    // 返すため、forward と backward で NaN 伝播の有無が食い違う
-    // （イシュー #1739 レビュー指摘）。ここで明示的に NaN を伝播する。
+    // 返してしまう。forward（`elem_loss`）は else 分岐が `NaN - 0.5*delta = NaN` となり
+    // NaN を返すため、forward と食い違わないよう明示的に NaN を伝播する。
     if d.is_nan() {
         return d;
     }

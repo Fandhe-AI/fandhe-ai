@@ -1,33 +1,20 @@
-//! Conv2d の im2col／col2im カーネル（`docs/conv-ops-design.md`。
-//! イシュー #1764）。
+//! Conv2d の im2col／col2im カーネル（設計: `docs/conv-ops-design.md`）。
 //!
-//! [`fandhe_ai_tensor_core::BackendOps::im2col`]／[`BackendOps::col2im`]
-//! （`ops.rs`）の CPU 実装本体。呼び出し元（`ops.rs`）が
-//! `input.shape()`／`params` を [`fandhe_ai_tensor_core::im2col_out_shape`]
-//! で再検査してから本モジュールへ委譲する契約のため、本モジュール自身は
-//! 呼び出し元が渡す `out_shape`（検査・確定済み）をそのまま信頼し shape
-//! の再検査は行わない（`ops.rs` 側の二重検査が fail-closed 境界。
-//! `.claude/rules/security.md` A08。`constant_pad.rs` モジュール doc と
-//! 同型の契約）。
+//! [`fandhe_ai_tensor_core::BackendOps::im2col`]／[`BackendOps::col2im`]（`ops.rs`）の CPU 実装本体。
+//! 呼び出し元（`ops.rs`）が [`fandhe_ai_tensor_core::im2col_out_shape`] で `input.shape()`／`params` を
+//! 再検査してから委譲するため、本モジュールは渡された `out_shape`（検査・確定済み）を信頼し再検査しない
+//! （`ops.rs` 側の二重検査が fail-closed 境界。`.claude/rules/security.md` A08。`constant_pad.rs` と同型）。
+//! `conv2d` 自身は override せず（既定 `Unsupported`）、CPU の forward は
+//! `autodiff::grad::conv2d_with_fallback` の段階的合成（`im2col` → `gemm_batched`〈BLIS〉→ `add`）を使う。
 //!
-//! `conv2d` 自身は override しない（既定 `Unsupported` のまま）。CPU の
-//! forward は `autodiff::grad::conv2d_with_fallback` の段階的合成
-//! （`im2col` → `CpuBackendOps::gemm_batched`〈BLIS〉→ `add`）を使う。
-//!
-//! **数値契約**: [`im2col`] は「`input` 内部位置ならそのままコピー・
-//! padding 位置なら `0.0`」の 2 分岐のみで決まる純粋なコピー演算
-//! （算術を含まない）のため **bit 完全一致**（`constant_pad.rs` と同型）。
-//! [`col2im`] は重なり窓（`stride < dilation·(kernel−1)+1`）の加算順を
-//! `(kh, kw)` row-major に固定し **`f64` アキュムレータへ逐次加算・
-//! 最後に 1 回 `f32` へ downcast**する（`.claude/rules/coding-rust.md`
-//! の勾配の長軸縮約規約。3 バックエンド bit 完全一致契約）。
-//!
-//! 座標計算（`h + p_h − kh·d_h` 等）は `usize` の通常減算では負値へ
-//! アンダーフローしうる（`panic`／ラップアラウンド）ため、
-//! `checked_mul`／`checked_add`／`checked_sub` のみを用いる
-//! （設計 doc §6.2「訂正 2」。REQ-8「境界検査を省略しない」）。
-//! `Tensor::get`（境界チェック付き安全アクセス）のみを用い、`unsafe`／
-//! `unwrap`／`expect` は使わない。
+//! - [`im2col`]: 算術を含まない純粋なコピー演算（内部位置はそのまま・padding 位置は `0.0`）で
+//!   **bit 完全一致**。
+//! - [`col2im`]: 重なり窓の加算順を `(kh, kw)` row-major に固定し、`f64` アキュムレータへ逐次加算して
+//!   最後に 1 回 `f32` へ downcast する（`.claude/rules/coding-rust.md` の勾配の長軸縮約規約。
+//!   3 バックエンド bit 完全一致契約）。
+//! - 座標計算は `usize` の通常減算だと負値でアンダーフローしうるため `checked_mul`／`checked_add`／
+//!   `checked_sub` のみを用いる（設計 doc §6.2・REQ-8）。`Tensor::get` のみを用い、`unsafe`／
+//!   `unwrap`／`expect` は使わない。
 
 use fandhe_ai_tensor_core::{Conv2dParams, Conv3dParams, ShapeError, Tensor, conv_out_len};
 

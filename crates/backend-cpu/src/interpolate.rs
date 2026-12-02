@@ -64,8 +64,7 @@ fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
 /// 縮小する interpolate では `dst=2` の `dst * in_size` が `2^63 * 2`
 /// を超える）。`u128`（最大 2^128 - 1）へ昇格して積・除算を行うこと
 /// で、`dst`・`in_size` とも `usize::MAX` の場合でも `u128` の範囲に
-/// 収まり overflow しない（本番経路 panic 禁止規約。イシュー #1834
-/// codex-review P1 是正）。
+/// 収まり overflow しない（本番経路 panic 禁止規約）。
 fn nearest_src_coord(dst: usize, in_size: usize, out_size: usize) -> usize {
     if out_size == 0 || in_size == 0 {
         return 0;
@@ -524,8 +523,7 @@ mod tests {
         assert_eq!(out.numel(), 0);
     }
 
-    // イシュー #1834 codex-review P1 是正: `dst * in_size` の中間積が
-    // `usize` を overflow しないことの回帰テスト。
+    // `dst * in_size` の中間積が `usize` を overflow しないことの回帰テスト。
 
     #[test]
     fn nearest_src_coord_does_not_overflow_for_huge_in_size() {
@@ -544,8 +542,7 @@ mod tests {
     #[test]
     fn interpolate_nearest_broadcast_view_with_huge_in_size_does_not_overflow() {
         // 入力 `[1]` を `broadcast_to` で `[1usize << 63]` へ拡張した
-        // stride 0 view を `[3]` へ縮小する（レビュー指摘のとおりの
-        // 再現条件）。`Tensor::broadcast_to` 自体はデータを複製しない
+        // stride 0 view を `[3]` へ縮小する。`Tensor::broadcast_to` 自体はデータを複製しない
         // ため、この巨大 in_shape でもテストは軽量に実行できる。
         let base = Tensor::new(vec![7.0f32], &[1]).unwrap();
         let huge_in_shape = 1usize << 63;

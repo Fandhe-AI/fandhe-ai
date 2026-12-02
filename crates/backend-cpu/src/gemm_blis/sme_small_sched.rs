@@ -1,28 +1,20 @@
-//! SME 経路の小形状（N=256 級）専用スケジューリング機構（イシュー #4162。#4165 で本番結線）。
+//! SME 経路の小形状（N=256 級）専用スケジューリング機構（既定 ON）。
 //!
 //! 役割: SME 経路（[`super::sme_kernel_for_shape`] が `Some`）のうち m・n・k がすべて
 //! [`SME_SMALL_SCHED_MAX_DIM`] 以下の形状に限り、(1) 専用 rayon プールのスレッド数
-//! [`SME_SMALL_SCHED_THREADS`] と (2) 2D 動的分配の `jobs_per_worker`
-//! [`SME_SMALL_SCHED_JPW`] を差し替える。#4162 の A/B が ADOPT(t4-jpw1)
-//! （T=4・jpw=1）となり、#4165 で **既定 ON**（2026-11-13 所有者承認）に結線した。
-//! 帯外、またはゲートを OFF（無効値）に戻した場合、[`select`] は渡された `jobs_per_worker` と
-//! `None` を返し、従来と同一の挙動になる。ロールバックは 3 定数を無効値（false・0・0）へ戻し、
-//! 本ファイルのテストを反転する。腕の定義は `docs/perf/logs/sme-n256-sched-ab-4162/arm-*.patch`。
-//! SME 非搭載機（GB10 等）は [`super::sme_kernel_for_shape`] が `None` で本機構へ到達しない。
+//! [`SME_SMALL_SCHED_THREADS`] と (2) 2D 動的分配の `jobs_per_worker` [`SME_SMALL_SCHED_JPW`] を
+//! 差し替える（T=4・jpw=1。腕の定義は `docs/perf/logs/sme-n256-sched-ab-4162/arm-*.patch`）。
+//! 帯外、またはゲートを無効値（false・0・0）にした場合、[`select`] は渡された `jobs_per_worker` と
+//! `None` を返す。SME 非搭載機は [`super::sme_kernel_for_shape`] が `None` で本機構へ到達しない。
 //!
-//! 背景: Mac mini（Apple M4・4P+6E）の gemm 256 は SME ON でも PyTorch 比 0.888 で、
-//! 小形状では T=4 が最大 GFLOPS で T=10 は 0.90 倍に落ちる実測がある
-//! （`docs/perf/cpu-sme-thread-scaling-macmini.md` §2・§3、#3175）。
+//! 背景: 小形状では T=4 が最大 GFLOPS で T=10 は 0.90 倍に落ちる（`docs/perf/cpu-sme-thread-scaling-macmini.md` §2・§3）。
+//! 呼び出し元: aarch64 版 `dispatch_two_d_dynamic` の SME 分岐だけ。`small_shape_thread_cap` とは別機構
+//! （あちらは brand allowlist が `"Apple M4 Max"` 限定で、256³ は仕事量しきい値 `1 << 24` 未満にならない）。
 //!
-//! 呼び出し元: aarch64 版 `dispatch_two_d_dynamic` の SME 分岐だけ。NEON・x86・scalar 経路は
-//! 通らない。`small_shape_thread_cap`（#1575）とは別機構: あちらは brand allowlist が
-//! `"Apple M4 Max"` 限定で Mac mini に効かず、256³ は仕事量しきい値 `1 << 24` 未満にならない。
-//!
-//! bit 一致の根拠: スレッド数と `jobs_per_worker` は job の大きさと並列度を決めるだけで、
-//! 各 C 要素は 1 job の中で同じ FMA 連鎖により計算される（`small_m.rs` 冒頭・2D 設計
-//! `docs/cpu-gemm-2d-dynamic-partition-design.md` §3 条件 6 と同じ）。FMA 契約・tolerance は不変。
-//!
-//! 新しい `unsafe`・`asm!` は持たない。専用プールの生成失敗は既定経路へ戻る（panic しない）。
+//! bit 一致の根拠: スレッド数と `jobs_per_worker` は job の大きさと並列度を決めるだけで、各 C 要素は
+//! 1 job 内の同じ FMA 連鎖で計算される（`small_m.rs` 冒頭・`docs/cpu-gemm-2d-dynamic-partition-design.md`
+//! §3 条件 6）。FMA 契約・tolerance は不変。新しい `unsafe`・`asm!` は持たず、専用プールの生成失敗は
+//! 既定経路へ戻る（panic しない）。
 
 #[cfg(any(target_arch = "aarch64", test))]
 use std::sync::OnceLock;

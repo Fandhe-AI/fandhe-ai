@@ -32,7 +32,7 @@ pub(crate) struct Tile {
 /// 適用する）。区間終端は `start + size` を素朴に評価せず
 /// `saturating_add` してから `total` へ丸める（`size` に `usize::MAX`
 /// 近傍の値が渡された場合でもオーバーフロー panic（debug）・折り返し
-/// （release）せず `total` に飽和させる。codex-review 指摘・PR #773）。
+/// （release）せず `total` に飽和させる）。
 pub(crate) fn bands(total: usize, size: usize) -> Vec<Range<usize>> {
     if total == 0 || size == 0 {
         return Vec::new();
@@ -44,7 +44,7 @@ pub(crate) fn bands(total: usize, size: usize) -> Vec<Range<usize>> {
 }
 
 /// M×N を `mc`×`nc` 単位のミニタイルへ row-major で区切った一覧
-/// （#753 §3.2「ジョブ空間」）。`mod tests` で「重複なし・被覆完全」を
+/// （ジョブ空間）。`mod tests` で「重複なし・被覆完全」を
 /// 検証する（実行時分配ロジックそのものではなく、分配の前提となる
 /// ジョブ空間の定義を独立に固定するための純関数。モジュールドキュメント
 /// 「unsafe を使わない設計判断」参照）。
@@ -67,11 +67,9 @@ pub(crate) fn tile_grid(m: usize, n: usize, mc: usize, nc: usize) -> Vec<Tile> {
 /// 常に高々 1）。`workers == 0` または `total == 0` は空の結果を返す
 /// 全域関数。
 ///
-/// 呼び出し元は [`row_ranges_for_workers`]（#753・
-/// [`super::gemm_blis_parallel_2d_with_blocks`] 経由のテスト専用入口）
-/// のみで、本番経路（[`job_grid`]・#1311/#1313）は使わない。イシュー
-/// #1313 でモジュール全体の `#[cfg(test)]` を外した際、テスト専用
-/// ヘルパーとして個別に `#[cfg(test)]` を付与した
+/// 呼び出し元は [`row_ranges_for_workers`]
+/// （[`super::gemm_blis_parallel_2d_with_blocks`] 経由のテスト専用入口）
+/// のみで、本番経路（[`job_grid`]）は使わないため `#[cfg(test)]` を付す
 /// （`.claude/rules/coding-rust.md` の dead_code 黙らせ回避方針）。
 #[cfg(test)]
 pub(crate) fn split_evenly(total: usize, workers: usize) -> Vec<Range<usize>> {
@@ -95,19 +93,13 @@ pub(crate) fn split_evenly(total: usize, workers: usize) -> Vec<Range<usize>> {
 
 /// `blocks.mc` 単位の行タイル**数**を [`split_evenly`] で `workers` 個へ
 /// 均等分配し、各 worker が担当する C の行範囲（連続・disjoint・`[0, m)`
-/// を隙間なく被覆）を返す（#753）。
+/// を隙間なく被覆）を返す。
 ///
-/// 従来の `m.div_ceil(num_threads)` による静的パネル分割はタイル境界を
-/// 考慮せず行**数**のみを均等化するため、MC タイル数が `num_threads` で
-/// 割り切れない形状ではタイル**数**が特定 worker（境界を跨ぐパネルを
-/// 担当する worker）へ偏りうる。本関数はタイル数を先に均等化してから
-/// 行範囲へ変換することで、この偏りを ±1 タイルへ抑える（モジュール
-/// ドキュメント「unsafe を使わない設計判断」参照。実行側は
-/// [`super::gemm_blis_parallel_2d_with_blocks`] が本関数の結果を
-/// `split_at_mut` 連鎖で安全に disjoint 分割する）。
-///
-/// テスト専用（[`split_evenly`] ドキュメント参照。#1313 でモジュール
-/// 全体の `#[cfg(test)]` を外した際に個別付与）。
+/// 行**数**のみを均等化する `m.div_ceil(num_threads)` 分割と違い、タイル数を先に均等化してから
+/// 行範囲へ変換するため、worker 間の偏りは ±1 タイルに収まる（モジュールドキュメント
+/// 「unsafe を使わない設計判断」参照。実行側は
+/// [`super::gemm_blis_parallel_2d_with_blocks`] が本関数の結果を `split_at_mut` 連鎖で
+/// 安全に disjoint 分割する）。テスト専用（[`split_evenly`] 参照）。
 #[cfg(test)]
 pub(crate) fn row_ranges_for_workers(m: usize, mc: usize, workers: usize) -> Vec<Range<usize>> {
     let row_bands = bands(m, mc);
@@ -124,7 +116,7 @@ pub(crate) fn row_ranges_for_workers(m: usize, mc: usize, workers: usize) -> Vec
         .collect()
 }
 
-/// (mc, nc) 2D job 格子（イシュー #1311・設計 `docs/cpu-gemm-2d-dynamic-partition-design.md`
+/// (mc, nc) 2D job 格子（設計 `docs/cpu-gemm-2d-dynamic-partition-design.md`
 /// §5）。[`super::GemmDriverVariant::TwoDDynamic`] が [`job_grid`] の出力を使って
 /// C を worker 数より多い job へ分割し、rayon work stealing で動的分配する
 /// （`super::gemm_blis_two_d_dynamic_region` 参照）。`tiles` は
@@ -326,27 +318,17 @@ fn job_grid_with_trace(
     ))
 }
 
-/// (mc, nc) 2D job 格子を算出する純関数（イシュー #1311・設計 §5.1〜§5.2）。
+/// (mc, nc) 2D job 格子を算出する純関数（設計 `docs/cpu-gemm-2d-dynamic-partition-design.md` §5.1〜§5.2）。
 ///
-/// `m`／`n`（C の寸法）・`mr`／`nr`（[`super::microkernel::Microkernel`]
-/// の完全タイル寸法）・`blocks`（[`crate::gemm::BlockSizes`]。コスト
-/// モデルの `nc` のみ使用）・`num_threads`（並列度）・`jobs_per_worker`
-/// （目標 job 数 = `jobs_per_worker * num_threads` の係数）から、
-/// worker 数より多い job 数へ分割した [`JobGrid`] を返す。
-///
-/// 判定順序は「`m==0`／`n==0`」→「`num_threads==1`」→「コスト最小化
-/// 探索」の順に固定（設計 §5.1）。返す `tiles` は
-/// `tile_grid(m, n, mc_job, nc_job)` と同一集合（被覆完全・互いに素。
-/// [`tile_grid`] が既に検証済みの性質をそのまま継承する）。
-///
-/// 寸法計算はすべて `checked_mul`／`div_ceil`（0 除算しない `.max(1)`
-/// ガード込み）で行い、乗算オーバーフローは
-/// [`crate::gemm::GemmError::DimProductOverflow`] へ変換する
-/// （OWASP A03・`.claude/rules/security.md`）。
-///
-/// 本番結線（イシュー #1313・[`super::dispatch_two_d_dynamic`] 経由）
-/// により `#[cfg(test)]` を外した（旧 `#[cfg(test)]` は #1311 導入時点の
-/// 本番未結線を反映していた）。
+/// - 入力: `m`／`n`（C の寸法）・`mr`／`nr`（[`super::microkernel::Microkernel`] の完全タイル寸法）・
+///   `blocks`（[`crate::gemm::BlockSizes`]。コストモデルは `nc` のみ使用）・`num_threads`・
+///   `jobs_per_worker`（目標 job 数 = `jobs_per_worker * num_threads`）。
+/// - 戻り値: worker 数より多い job 数へ分割した [`JobGrid`]。`tiles` は `tile_grid(m, n, mc_job, nc_job)` と
+///   同一集合（被覆完全・互いに素）。
+/// - 判定順序: `m==0`／`n==0` → `num_threads==1` → コスト最小化探索（設計 §5.1）。
+/// - エラー: 寸法計算はすべて `checked_mul`／`div_ceil`（`.max(1)` で 0 除算を避ける）で行い、乗算
+///   オーバーフローは [`crate::gemm::GemmError::DimProductOverflow`]（OWASP A03・`.claude/rules/security.md`）。
+///   本番では [`super::dispatch_two_d_dynamic`] 経由で使う。
 pub(crate) fn job_grid(
     m: usize,
     n: usize,
@@ -383,8 +365,7 @@ mod tests {
 
     /// `size` が `usize::MAX` 近傍でも `start + size` の素朴な加算で
     /// オーバーフロー panic（debug）・折り返し（release）しないことを
-    /// 固定する（codex-review 指摘・PR #773。`saturating_add` により
-    /// 終端は `total` へ飽和する）。
+    /// 固定する（`saturating_add` により終端は `total` へ飽和する）。
     #[test]
     fn bands_saturates_end_when_size_is_near_usize_max() {
         let b = bands(23, usize::MAX);
@@ -392,8 +373,8 @@ mod tests {
     }
 
     /// [`tile_grid`] が表す 2 次元ジョブ空間の「重複なし・被覆完全」不変
-    /// 条件を、境界を跨ぐ非整除な形状で全点走査により検証する（#753 §3.2
-    /// のジョブ空間定義そのものの正しさを固定するテスト）。
+    /// 条件を、境界を跨ぐ非整除な形状で全点走査により検証する
+    /// （ジョブ空間定義そのものの正しさを固定するテスト）。
     #[test]
     fn tile_grid_covers_every_point_exactly_once() {
         let (m, n, mc, nc) = (257usize, 193usize, 64usize, 48usize);
@@ -560,8 +541,7 @@ mod tests {
     /// `align_up` 後の**実帯数の積**（`row_bands * col_bands`）で満たされる
     /// ことを、ランダム形状 × スレッド数 × `jobs_per_worker` で検証する
     /// （設計 §5.1「選択規則はこの実帯数の積が bound 以上になる候補のみを
-    /// 対象とする」契約。codex-review #1431／Cursor Bugbot 指摘の反例
-    /// 固定化に対応する不変条件）。
+    /// 対象とする」契約に対応する不変条件）。
     #[test]
     fn job_grid_meets_lower_bound_with_real_band_product() {
         let blocks = crate::gemm::BlockSizes {
@@ -669,8 +649,8 @@ mod tests {
         }
     }
 
-    /// 設計 §5.2「具体例 2」（alignment collapse が実際に発生する反例。
-    /// codex-review #1431／Cursor Bugbot 指摘）を固定入力として再現し、
+    /// 設計 §5.2「具体例 2」（alignment collapse が実際に発生する反例）を
+    /// 固定入力として再現し、
     /// `row_bands * col_bands >= bound` が成立することを検証する。
     #[test]
     fn job_grid_lower_bound_survives_alignment_collapse() {
@@ -696,8 +676,7 @@ mod tests {
     /// 設計 §5.2「フォールバック到達不能」の証明（`cb = ceil(n/nr)` は
     /// collapse しないため必ず受理される）を、ランダム形状・スレッド数・
     /// `jobs_per_worker` の組で実行時検査する（`job_grid_with_trace` の
-    /// `reached_fallback` が常に `false` であることを固定。イシュー
-    /// #1431 の旧版で発生していた誤ったフォールバック転落の再発防止）。
+    /// `reached_fallback` が常に `false` であることを固定）。
     #[test]
     fn job_grid_all_candidates_rejected_is_unreachable() {
         let blocks = crate::gemm::BlockSizes {
@@ -730,11 +709,9 @@ mod tests {
         }
     }
 
-    /// 設計 §5.2「具体例 3」（`jobs_per_worker` を 5→6 に増やすと job 数が
-    /// 18→12 に逆転していた codex-review #1431 指摘の反例）を固定入力
-    /// として再現し、修正後は両方とも `(rb,cb)=(6,2)`・12 job になる
-    /// ことを検証する。加えて `jobs_per_worker ∈ {1,2,4,8}`（#1312 の
-    /// `{2,4}` を含む）でのランダム形状に対する非減少性を経験的に
+    /// 設計 §5.2「具体例 3」（`jobs_per_worker` を 5→6 に増やしても job 数が
+    /// 逆転しない反例）を固定入力として再現し、両方とも `(rb,cb)=(6,2)`・12 job に
+    /// なることを検証する。加えて `jobs_per_worker ∈ {1,2,4,8}` でのランダム形状に対する非減少性を経験的に
     /// 検査する（設計 §5.2「この修正で証明できる単調性の範囲」のとおり
     /// 全域の数学的証明ではなく、このスイープ範囲内での回帰検証）。
     #[test]
@@ -788,7 +765,7 @@ mod tests {
     /// NEON MR=8/NR=12/NC=512 前提）を `job_grid` の実装出力と突合する
     /// （`jobs_per_worker=2`）。食い違う場合は §5.3 表を実装出力へ更新
     /// する契約（設計 §5.3「値が食い違えば本表を更新する」）だが、本
-    /// テストは #1311 実装時点での実装出力を固定する回帰として機能する。
+    /// テストは実装出力を固定する回帰として機能する。
     #[test]
     fn job_grid_reproduces_design_pack_table_rows() {
         let blocks = crate::gemm::BlockSizes {
