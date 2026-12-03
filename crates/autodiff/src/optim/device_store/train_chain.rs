@@ -1,22 +1,21 @@
 //! 学習 1 step 全体（forward・MSE・backward・SGD）を encode-only で 1 区間に積む内部チェーン
-//! （イシュー #3251。公開形の決定は `docs/compat-resident-train-step-decision.md` §4・§11）。
+//! （公開形の決定は `docs/compat-resident-train-step-decision.md` §4・§11）。
 //!
 //! # 役割
 //! 現状の学習 1 step は同期（`waitUntilCompleted`）を 7 回起こす（Metal の実測は
 //! `docs/backend-metal-command-batching-design.md` §7.5.4・§7.7）。本モジュールは
 //! 入力 `x`・目標 `y` を常駐入力として受け、`BackendOps::*_tracked`（encode のみ・待たない）
-//! の 6 部品（#3218〜#3220・#3224 で実装済み）だけで 1 step を積み、同期を
+//! の 6 部品だけで 1 step を積み、同期を
 //! 「loss を読む 1 回」（[`DeviceParamStore::read_train_step_loss`]）へ集約する。
 //!
 //! # バックエンド非依存
-//! チェーンのループは `BackendOps` の trait メソッドだけを呼ぶ。Metal 固有の処理は無い
-//! （#3251 の Metal 固有部分は実機テストと記録だけ）。CUDA（#3252）・CPU（#3253）は部品を
-//! 実装済みで同じループを再利用する（CPU の部品は `backend-cpu::ops_train_chain_parts`）。部品が `Unsupported` のバックエンドでは本メソッドは
-//! `Unsupported` を返し、黙ってホスト経路へ落とさない。
+//! チェーンのループは `BackendOps` の trait メソッドだけを呼ぶ。Metal 固有の処理は無い。
+//! CUDA・CPU は部品を実装済みで同じループを再利用する（CPU の部品は `backend-cpu::ops_train_chain_parts`）。
+//! 部品が `Unsupported` のバックエンドでは本メソッドは `Unsupported` を返し、黙ってホスト経路へ落とさない。
 //!
 //! # 呼び出し元・境界
-//! - 呼ぶ: facade の公開入口 `Sequential::train_step_resident`・`ResidentLoss::read`
-//!   （#3254）。入口は先に [`DeviceParamStore::validate_train_step_device_chain`] で範囲外を
+//! - 呼ぶ: facade の公開入口 `Sequential::train_step_resident`・`ResidentLoss::read`。
+//!   入口は先に [`DeviceParamStore::validate_train_step_device_chain`] で範囲外を
 //!   型付きエラーにし、チェーンが書き込み前に `Unsupported` を返した場合だけ Tape 経路へ全体
 //!   フォールバックする（`download_resident_input`・`record_host_train_step_loss` が内部入口）
 //! - 生の autodiff `Tape` を取るため facade の利用者からは到達できない
@@ -24,15 +23,14 @@
 //!
 //! # 対応範囲（これ以外は encode 前に型付きエラー）
 //! - 全層が `Linear`（`steps` の並び）で、**中間層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu`
-//!   のいずれか、最後の層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu` または `Activation::None`**（末尾活性化はイシュー #4373。
-//!   末尾の `Gelu` は `pre[last]` を `src` に渡す）。活性化のない中間 Linear では勾配が転置格納のまま
+//!   のいずれか、最後の層は `Activation::Relu`・`Sigmoid`・`Tanh`・`Gelu` または `Activation::None`**（末尾の `Gelu` は `pre[last]` を `src` に渡す）。活性化のない中間 Linear では勾配が転置格納のまま
 //!   dW に渡り、Metal の dW デバイス版が `Unsupported` になる（Tape 経路もホスト経路へ落ちて bit
-//!   一致を保証できない）ため。Sigmoid／Tanh／Gelu（イシュー #4371・#4372）は `Linear(None)` の後に
+//!   一致を保証できない）ため。Sigmoid／Tanh／Gelu は `Linear(None)` の後に
 //!   `BackendOps::activation_forward_device_*`（forward）、backward は ReLU マスクと同じ位置で
 //!   `activation_backward_device_*`（`g` は転置格納、`src` は Sigmoid／Tanh では前層の forward 出力、
 //!   Gelu では前層の前活性値 `pre`。`gelu_tanh` は種別選択子を持たず表現できない）を呼ぶ。部品番号は
 //!   種別・方向ごとに分け、前活性値 `pre` は専用バッファで保持する。
-//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh／Gelu。#4373）は、forward は中間層と同じ。backward は
+//!   末尾活性化（最終層が ReLU／Sigmoid／Tanh／Gelu）は、forward は中間層と同じ。backward は
 //!   dPred（`[m, n_last]` 行優先）へ同じ部品を `g_layout = RowMajor`・`src` = 最終層の forward 出力（Gelu は最終層の前活性値 `pre[last]`）で
 //!   1 回掛け、結果を専用スロット `dact` に置いて最終層の dW・d_input の入力にする（最初の dW 書き込みより
 //!   前に走るため、この段の `Unsupported` は書き込み前の `Unsupported`＝フォールバック条件のまま返し poison
@@ -43,16 +41,16 @@
 //!   内部入口は事前検証・実行とも true。本モジュールは生の `Tape` を取るため facade 利用者から直接は到達
 //!   できず、P5 の「同一バックエンドの Tape 経路と bit 一致」契約は facade の境界が守る）。Sigmoid／Tanh／Gelu を含むチェーンと末尾が活性化のチェーンは Graph capture の対象外
 //!   （`try_captured_train_step` を呼ばない。capture 本体は dPred にマスクを掛けない）
-//! - 損失は MSE の mean 固定、または CrossEntropy の mean（イシュー #4363。内部入口
+//! - 損失は MSE の mean 固定、または CrossEntropy の mean（内部入口
 //!   `optim::resident_train_chain` の損失引数からだけ選べる。既存の公開入口は MSE 固定のまま）。CE の y は
 //!   `upload_class_targets`（フリー関数）が検証して置いた
 //!   クラス添字（f32 符号化）のハンドルに限り、事前検証がクラス数 C と最終層の幅の一致を要求する
 //!   （生の f32 入力は `InvalidArgument`）。CE は Graph capture の対象外（capture の部品は MSE 専用の
 //!   ため、別の損失を再生しないよう `try_captured_train_step` を呼ばない）。
 //!   更新は SGD（`step()` と同じ前提条件を通す）、または内部入口 `train_chain_optim` 経由の
-//!   Adam／AdamW（`step_adam_impl` と同じ検証・状態種別ガードを共有。イシュー #4368。Adam 系は
+//!   Adam／AdamW（`step_adam_impl` と同じ検証・状態種別ガードを共有。Adam 系は
 //!   capture を試さず、`Unsupported`・capture 衝突は poison しない）
-//! - **LayerNorm ノード（イシュー #4387）**: 内部入口 `optim::resident_train_chain::
+//! - **LayerNorm ノード**: 内部入口 `optim::resident_train_chain::
 //!   train_step_device_chain_nodes_with_loss`（ノード列 [`ResidentChainNode`]）だけが `Linear` に加えて
 //!   LayerNorm（最終軸・γ／β は独立に省略可）を積める。`ChainStep`（公開メソッドの引数型）は変えず、
 //!   既存入口は Linear だけのノード列へ写して同じ本体を通る（部品を呼ぶ順・確保・capture の可否は不変）。
@@ -65,20 +63,20 @@
 //!     backward は dγ・dβ を勾配連結バッファの offset へ**上書き**し、行優先の dx を返す。最初の勾配書き込み
 //!     より前（末尾 LayerNorm の backward・forward）の `Unsupported` は書き込み前のまま返り poison しない。
 //!     書き込み後の LayerNorm backward の `Unsupported` は入口を問わず `KernelLaunchFailed` へ変換する
-//!   - **対応バックエンドは CPU・CUDA・Metal**（CUDA は #4505 で実装。承認済み移設 CU-3〜CU-5 の起動を使う。
-//!     `fit_on` の CUDA 解放は #4510。Metal は #4516 で実装し、`_into` を持たず確保版へ落ちる。承認済みの
-//!     MT-3・MT-8〜MT-10 を使い、`fit_on` の Metal 解放は #4521 で済み）。ROCm は既定の `Unsupported`（決定記録 §14）。Graph capture は試さない
+//!   - **対応バックエンドは CPU・CUDA・Metal**（CUDA は承認済み移設 CU-3〜CU-5 の起動を使う。
+//!     Metal は `_into` を持たず確保版へ落ち、承認済みの MT-3・MT-8〜MT-10 を使う。`fit_on` の CUDA・Metal
+//!     解放は済み）。ROCm は既定の `Unsupported`（決定記録 §14）。Graph capture は試さない
 //!     （capture 本体は LayerNorm 部品を持たない）。対応外: LayerNorm 直後の活性化・rank 3 入力
-//! - **MultiheadAttention ノード（イシュー #4390・#4536）**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
+//! - **MultiheadAttention ノード**: 同じ内部入口が `ResidentChainNode::MultiheadAttention`
 //!   を受ける。MHA（rank 3 の `[B, L, E]`）に加え、Linear・LayerNorm・Embedding・Flatten(1, 2) との**混在列**
 //!   （系列の領域は行空間 `[B*L, d]` で行優先に通し、Flatten 後は `[B, L*d]`。MSE・SGD。Conv2d・MaxPool2d との
-//!   混在・CE は `Unsupported`／`InvalidArgument`。**Residual との混在は #4497 から受ける**。
+//!   混在・CE は `Unsupported`／`InvalidArgument`。**Residual との混在も受ける**。
 //!   `TransformerEncoderLayer` の内部合成〈MHA → 残差 → LayerNorm → Linear(ReLU) → Linear → 残差 → LayerNorm〉
 //!   を学習できる。残差の規則・失敗の境界は `mha_train.rs` のモジュール doc）。経路は本体と独立の専用モジュール
 //!   （`train_chain/mha_train.rs`）に置き、確保再利用・Graph capture・`PART_*` の能力ラッチは使わない。
-//!   部品は CPU が基準で、CUDA は Residual 以外を実装済み（#4579・#4580）。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
+//!   部品は CPU が基準で、CUDA は Residual 以外を実装済み。失敗の境界は LayerNorm と同じ（最初の勾配書き込みまでの `Unsupported` は書き込み前・
 //!   以降は `KernelLaunchFailed` へ変換して poison）
-//! - **Embedding ノード（イシュー #4388）**: 同じ内部入口で、ノード 0 にだけ [`ResidentChainNode::Embedding`]
+//! - **Embedding ノード**: 同じ内部入口で、ノード 0 にだけ [`ResidentChainNode::Embedding`]
 //!   （重み `[V, D]`・`padding_idx` 任意）を置ける（ノード 1 以降は `Unsupported`）。入力 `x` は
 //!   `upload_embedding_ids` が検証して置いた `[m]` の ids ハンドルだけ（生の f32 入力・CE 目標・別の語彙数で
 //!   検証したハンドルは `InvalidArgument`）。直後に Linear・LayerNorm を置け、Embedding だけの 1 ノード列
@@ -87,17 +85,17 @@
 //!     重み勾配を勾配連結バッファの範囲へ**上書き**する（ids の行優先順の `f64` 蓄積・`padding_idx` 行は 0）。
 //!     dx は作らない。書き込み前（Embedding だけのチェーンの backward・forward）の `Unsupported` は poison せず、
 //!     書き込み後の Embedding backward の `Unsupported` は `KernelLaunchFailed` へ変換する
-//!   - **対応バックエンドは CPU・CUDA（#4506）・Metal（#4517）**（ROCm は未実装で `Unsupported`。Metal の不正 id は
+//!   - **対応バックエンドは CPU・CUDA・Metal**（ROCm は未実装で `Unsupported`。Metal の不正 id は
 //!     書き込み前の拒否ではなく、カーネルが NaN にして同期完了時に `token` で伝わる）。Graph capture は試さない（`capturable` が
 //!     Linear 以外を含む列を除く）。対応外: weight tying
-//! - **系列入力（イシュー #4491）**: ids `[B, L]`（`upload_embedding_ids_seq`）の Embedding 先頭列と、
+//! - **系列入力**: ids `[B, L]`（`upload_embedding_ids_seq`）の Embedding 先頭列と、
 //!   先頭 LayerNorm の rank 3 の x `[B, L, D]` を受ける。行優先で `[B, L, d]` と `[B*L, d]` は同じ
 //!   メモリ配置なので、内部バッファ・backend の部品は変えず行空間 `[B*L, d]` で通し、view を取る部品へ
 //!   平坦化 shape を渡す。MSE の `y` は `[B, L, n_last]` を要求し、shape 完全一致を要求する損失の 2 部品へは
 //!   所有している `pred` を `reshape_in_place` で `y` の shape へ付け替えて渡し、dPred は直後に行空間へ戻す。
 //!   系列入力 × CrossEntropy・先頭 Linear の rank 3 の x は encode 前に `InvalidArgument`。Graph capture は
 //!   試さない。P5 の公開入口は Linear だけの列なので系列分岐に入らない
-//! - **残差ノード（イシュー #4496）**: `ResidentChainNode::Residual { start }`。`out[r] = in(start) + out[r-1]`
+//! - **残差ノード**: `ResidentChainNode::Residual { start }`。`out[r] = in(start) + out[r-1]`
 //!   （`in(start)` は `start == 0` ならチェーン入力 x、それ以外は `out[start-1]`。skip が左辺で Tape の
 //!   `input.add(&block)` と同じ順）。backward は同形状の加算の VJP として上流勾配 `g_R` を 2 経路へそのまま流し、
 //!   skip 元（`start` の反復）でブロック先頭ノードの d_input と `g_R + g_prev` に合流する（Tape の `accumulate`
@@ -105,7 +103,7 @@
 //!   - 範囲: 直後が LayerNorm か列末尾の残差だけ（post-norm の encoder 形）。各 skip 元への合流がちょうど 1 回に
 //!     なるよう、`start` は直前の残差の位置より大きくなければならない（入れ子・重なり・同じ skip 元の共有は
 //!     `Unsupported`）。`start >= 自分の位置`・先頭ノードの残差は `InvalidArgument`、2 経路の幅の不一致は
-//!     `ShapeMismatch`、Conv2d との混在は `Unsupported`（MHA との混在は #4497 から `mha_train.rs` が受ける）。すべて
+//!     `ShapeMismatch`、Conv2d との混在は `Unsupported`（MHA との混在は `mha_train.rs` が受ける）。すべて
 //!     encode 前・`self` 不変。直前の Linear の
 //!     `None` は直後が残差でも許す（`check_node_activation`。勾配が行優先で dW へ入るため）
 //!   - 部品: `residual_add_device_*`（forward は `PART_RES`、合流は `PART_RES_MERGE` で能力のラッチを分ける）。
@@ -115,16 +113,15 @@
 //!   - backward の上流勾配の所在は [`out_grad_loc`] に 1 か所へまとめる（位置規則: 最終ノード→dPred、skip 元→
 //!     合流バッファ、直後が Linear→`t`、LayerNorm→dx、残差→その残差の出力勾配）。残差が受けた `g_R` は添字
 //!     ([`GradLoc`]) で skip 元の反復まで控える
-//! - **Conv2d ノード（イシュー #4381）**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
-//!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d・MaxPool2d の並び（＋Flatten 1 回＋Linear の並び。
-//!   #4385）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE、または CE（#4489。最終出力が
+//! - **Conv2d ノード**: 同じノード列入口で `ResidentChainNode::Conv2d` を受ける。Conv2d の
+//!   検証・encode は子モジュール `conv_train`。範囲は **Conv2d・MaxPool2d の並び（＋Flatten 1 回＋Linear の並び）**（Flatten なしの Linear・LayerNorm との混在は `Unsupported`）・損失は MSE、または CE（最終出力が
 //!   rank 2 の Flatten→Linear で終わる列に限り、rank 4 の最終出力は `InvalidArgument`）・活性化は `None`・`Relu`
 //!   だけ・更新は SGD 固定。部品は `conv2d_forward_device_tracked`・`conv2d_backward_weight_device_tracked`
 //!   （dW と db を勾配連結バッファへ上書き）・`conv2d_backward_input_device_tracked`（CPU・CUDA〈#4503〉・Metal〈#4514〉が実装。CUDA・Metal の実機 bit 比較は未検証。
 //!   ROCm は既定の `Unsupported`）。バッファ再利用（`_into`）と Graph capture は使わず、生成したバッファは
 //!   すべて次の step の確定まで `train_chain_hold` で保持する。失敗の境界は LayerNorm と同じ（最初の dW より前の
 //!   `Unsupported` はそのまま返り poison しない・後の `Unsupported` は `KernelLaunchFailed`）
-//! - **MaxPool2d ノード（イシュー #4384）**: `ResidentChainNode::MaxPool2d` を Conv2d と同じ `conv_train` で受ける。
+//! - **MaxPool2d ノード**: `ResidentChainNode::MaxPool2d` を Conv2d と同じ `conv_train` で受ける。
 //!   範囲は **Conv2d の直後（または MaxPool2d の連続の後）**で、先頭ノードは Conv2d でなければならない（先頭の
 //!   MaxPool2d・MaxPool2d だけの列・Linear・LayerNorm との混在は `Unsupported`）。部品は
 //!   `max_pool2d_forward_device_tracked`（値だけ）・`max_pool2d_backward_device_tracked`（入力と g から dX。索引は
@@ -138,7 +135,7 @@
 //!   poison しない。params・velocity・`step_count`・`sgd_used` は不変
 //! - 書き込み前の `DeviceContextCaptureInProgress`（一時的な capture 衝突）も params 未変更のため
 //!   poison せずそのまま返す（`predict_device_chain` と同じ扱い）
-//! - 内部入口 `train_chain_optim`（optimizer 選択。#4368）だけ: 勾配書き込み後の `Unsupported`
+//! - 内部入口 `train_chain_optim`（optimizer 選択）だけ: 勾配書き込み後の `Unsupported`
 //!   （dW 以降の部品・SGD 段・Adam 段）は書き込み前の `Unsupported`（Tape 経路への全体フォールバック
 //!   条件。決定記録 §6・§17 項目 2）と区別するため `KernelLaunchFailed` へ変換する。既存の SGD・CE 入口は
 //!   変換せず従来どおり返す。Adam 段の `Unsupported` は trait の契約で params・`m`・`v` が未変更の
@@ -157,11 +154,11 @@
 //! 全部品を `_tracked` 版で呼び、store の `failure_token` へ登録する。loss を読んだ後に
 //! トークンを再検査し、セット済みなら poison して `StorePoisoned` を返す。
 //!
-//! # 確保について（イシュー #3252）
+//! # 確保について
 //! 勾配連結バッファ・loss スカラー・層出力・dPred・層ごとの d_input と mask 後勾配・LayerNorm の dx は store が
-//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各ノードの出力幅, 各ノードの種別)`。変わったら作り直す。古い組は drop せず代替スロット 1 組と退避組〈上限 2〉へ回し、同期の観測後に解放する。#4457。
+//! step を跨いで保持する（[`TrainChainBufs`]。鍵は `(m, 各ノードの出力幅, 各ノードの種別)`。変わったら作り直す。古い組は drop せず代替スロット 1 組と退避組〈上限 2〉へ回し、同期の観測後に解放する。
 //! 種別列は Linear だけのチェーンでは全て 0 で、従来の鍵と同値）。
-//! 層ごとの活性化列（ReLU／Sigmoid／Tanh）は鍵に含めない（#4371）。列だけが変わった step は、形状が
+//! 層ごとの活性化列（ReLU／Sigmoid／Tanh）は鍵に含めない。列だけが変わった step は、形状が
 //! 合う共通バッファを引き継ぎ、前活性値は層ごとのスロットで再利用する（使わない層のスロットは解放せず
 //! 残す。CUDA managed 配置の drop はイベント完了待ちを伴うため、encode-only の契約を保つ）。
 //! 部品ごとに `BackendOps::*_into_tracked`（出力先を受け取る版）を先に試し、`Unsupported` を返す
@@ -176,7 +173,7 @@
 //! - 失敗経路のバッファは再利用せず `train_chain_hold` へ退避する
 //! - 古い loss ハンドルは世代検査が拒否する（loss バッファを再利用する step の開始時に世代を進める）
 //!
-//! # 一括再生機構（Graph capture。イシュー #3260。opt-in・既定 OFF）
+//! # 一括再生機構（Graph capture。opt-in・既定 OFF）
 //! 2 step 目以降で、部品ごとの encode の**前**に `BackendOps::train_chain_captured` を 1 回試す
 //! （[`DeviceParamStore::try_captured_train_step`]）。CUDA は opt-in（環境変数
 //! `FANDHE_AI_CUDA_GRAPH_TRAIN`）が ON のとき step 全体を 1 本の graph へ capture・再生し、それ以外の
@@ -188,7 +185,7 @@
 //! - `Err(DeviceContextCaptureInProgress)` は launch 前の一過性の衝突で poison しない。外側の
 //!   [`DeviceParamStore::train_step_device_chain`] が待ち上限つきで step 全体をやり直す
 //! - それ以外の `Err` は書き込み後の可能性があるため store を poison する
-//! - **非 capture チェーンの排他（イシュー #3596）**: capture 試行が `Ok(false)` のあと、チェーン
+//! - **非 capture チェーンの排他**: capture 試行が `Ok(false)` のあと、チェーン
 //!   （encode ＋ SGD）の間 `BackendOps::begin_device_chain_scope` のスコープを関数末尾まで持つ。
 //!   CUDA では別スレッドの capture 開始がチェーンの完走を待ち、capture 開始後の新しいチェーンは
 //!   **書き込み前**（スコープ取得）に `DeviceContextCaptureInProgress` を受けるため、書き込み後に

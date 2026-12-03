@@ -150,29 +150,16 @@ impl<'t> Var<'t> {
         materialize_non_fallible(&nodes, self.tape.ops(), self.id).clone()
     }
 
-    /// ホスト可視の値を借用で読み出す（イシュー #1335・`docs/public-api-
-    /// design.md` §3.1「`VarHostView`」）。
+    /// ホスト可視の値を借用で読み出す（`docs/public-api-design.md` §3.1「`VarHostView`」）。
     ///
-    /// **P1 是正（codex-review 指摘・イシュー #1335）**: 当初実装は
-    /// `Tape` の `RefCell` 借用（`Ref<'_, [f32]>`）をそのまま
-    /// `VarHostView` へ持ち越しており、`host_view()` を保持したまま
-    /// 同じ `Tape` へノード追加演算（`add`/`matmul` 等の `push_lazy`）を
-    /// 呼ぶと `borrow_mut()` が実行時 panic した（本番経路 panic 禁止・
-    /// `.claude/rules/coding-rust.md` 違反）。`value()` の既存制約と
-    /// 同型ではあるが、新規公開 API がその制約をそのまま持ち込む理由には
-    /// ならないため、`RefCell` 借用を関数内に閉じ込める形へ是正した。
+    /// `Tape` の `RefCell` 借用を関数内に閉じ込める。借用（`Ref<'_, [f32]>`）を `VarHostView` に持たせると、
+    /// 保持中に同じ `Tape` へ `push_lazy` 等を呼んだとき `borrow_mut()` が panic する
+    /// （`.claude/rules/coding-rust.md`）。
     ///
-    /// `Tensor<f32>` は内部 `storage: Arc<Storage<T>>` を `Arc` 共有する
-    /// 値型（`tensor.rs` モジュール冒頭コメント「`Clone` は `Arc` の
-    /// ポインタ複製のみで安価」参照）であるため、`materialize_non_fallible`
-    /// が返す `&Tensor<f32>`（`Tape` の `RefCell` 借用が生存中のみ有効）
-    /// を `Tensor::contiguous()`（contiguous な場合は内部で `self.clone()`
-    /// する安価な `Arc` 複製、非 contiguous な場合のみ 1 回実体化）へ
-    /// 通してから所有値として持ち出せば、いずれの分岐でもデータの
-    /// 追加コピーなしに `RefCell` 借用（`nodes`）をこの関数のスコープ内
-    /// で確実に解放できる。返す [`VarHostView`] は `Tape` の借用を一切
-    /// 保持しないため、生存中に同じ `Var`／`Tape` への他の演算を呼んでも
-    /// panic しない。
+    /// `materialize_non_fallible` が返す `&Tensor<f32>` を `Tensor::contiguous()`（contiguous なら安価な
+    /// `Arc` 複製、非 contiguous なら 1 回だけ実体化）へ通して所有値として持ち出し、`nodes` の借用を
+    /// 関数内で解放する。返す [`VarHostView`] は `Tape` の借用を保持しないため、生存中に同じ
+    /// `Var`／`Tape` へ他の演算を呼んでも panic しない。
     pub fn host_view(&self) -> VarHostView {
         let tensor = {
             let nodes = self.tape.nodes.borrow();
@@ -253,32 +240,19 @@ impl<'t> Var<'t> {
         self.tape.nodes.borrow()[self.id.0].requires_grad
     }
 
-    /// 追跡を切り離し、現在の値を `requires_grad == false` の新しい
-    /// 葉ノードとして同じ `Tape` へ登録する（イシュー #1748。PyTorch
-    /// `Tensor.detach()` 相当。設計は `docs/
-    /// autodiff-nograd-leaf-dinput-skip-decision.md` §5「案 B」）。
+    /// 追跡を切り離し、現在の値を `requires_grad == false` の新しい葉ノードとして同じ `Tape` へ登録する
+    /// （PyTorch `Tensor.detach()` 相当。`docs/autodiff-nograd-leaf-dinput-skip-decision.md` §5「案 B」）。
     ///
-    /// **専用 `Op` を追加しない設計**: 「detach された `Var`」を
-    /// 「`requires_grad == false` の通常の葉ノード」として表現する
-    /// （`Tape::var_no_grad` と実体を共有する）。専用 `Op::Detach`
-    /// variant を追加する案は、前方伝播（`Op::for_each_input` の網羅
-    /// match）・`is_checkpoint_eligible`・`grad::vjp` の網羅 match に
-    /// 3 箇所以上の更新を要するのに対し、本 issue が満たすべき契約
-    /// （値を共有しつつ勾配経路を切る）は既存の葉ノード機構で過不足
-    /// なく表現できるため採用しなかった。
+    /// **専用 `Op` を持たない**: `requires_grad == false` の通常の葉ノード（`Tape::var_no_grad` と実体を
+    /// 共有）として表す。`Op::Detach` を足すと前方伝播・`is_checkpoint_eligible`・`grad::vjp` の
+    /// 網羅 match を 3 箇所以上更新する必要があり、既存の葉ノード機構で足りるため採らない。
     ///
-    /// **値の共有**: `Tensor<f32>` は内部 `storage: Arc<Storage<T>>` を
-    /// 共有する値型（immutable）のため、新しい葉ノードへ渡す
-    /// `materialize_fallible` の戻り値の `.clone()` は `Arc` のポインタ
-    /// 複製のみで実データのコピーは発生しない（PyTorch の `detach()` が
-    /// storage を共有するのと同型）。
+    /// **値の共有**: `Tensor<f32>` は `Arc<Storage<T>>` を共有する不変の値型で、`.clone()` は
+    /// ポインタ複製のみ（実データのコピーなし）。
     ///
-    /// **副作用**: 対象がまだ実体化されていない lazy elementwise 連鎖・
-    /// view ノードの場合、本メソッド呼び出し時点でその実体化が走る
-    /// （`materialize_fallible` 経由）。また checkpoint 解放済み
-    /// （イシュー #1624）で再計算に失敗（poison）した値を `detach` する
-    /// と `Err` を返す（stale／不正な値を新しい葉へ複製しない
-    /// fail-closed 方針）。
+    /// **副作用**: 対象が lazy elementwise 連鎖・view ノードなら、この呼び出しで実体化が走る
+    /// （`materialize_fallible`）。checkpoint 解放済みで再計算に失敗（poison）した値は `Err` を返す
+    /// （stale／不正な値を新しい葉へ複製しない fail-closed）。
     pub fn detach(&self) -> Result<Var<'t>, AutodiffError> {
         let value = {
             let nodes = self.tape.nodes.borrow();
@@ -325,36 +299,22 @@ impl<'t> Var<'t> {
         }
     }
 
-    /// この `Var` の値を、別の `Tape`（`target`。同一デバイスでもよい）
-    /// 上へ新しい葉ノードとして転送する（イシュー #1614。facade
-    /// `Tape::transfer` の実体）。
+    /// この `Var` の値を、別の `Tape`（`target`。同一デバイスでもよい）上へ新しい葉ノードとして転送する
+    /// （facade `Tape::transfer` の実体）。
     ///
-    /// **`target` が同一 `Tape` の場合は恒等**（`Var::detach` と異なり
-    /// 追跡は切り離さない——同一テープへの「転送」は no-op として
-    /// 扱う）。この判定は `self.tape.nodes` の借用（`materialize_
-    /// fallible` が要る `Ref`）より**前**に行う必要がある——後回しに
-    /// すると、同一テープの場合に不変借用が生きたまま `target.
-    /// push_leaf`（`borrow_mut`）を呼ぶことになり `RefCell` の二重
-    /// 可変借用で実行時 panic になる（早期 return により到達不能に
-    /// する）。
+    /// **`target` が同一 `Tape` の場合は恒等**（`Var::detach` と異なり追跡も切らない no-op）。この判定は
+    /// `self.tape.nodes` の借用より**前**に行う。後回しにすると不変借用が生きたまま `target.push_leaf`
+    /// （`borrow_mut`）を呼び、`RefCell` の二重借用で panic する。
     ///
-    /// 別テープの場合は `crate::tape::materialize_fallible`
-    /// （`Var::detach` と同じ層 1 の実体化経路。lazy elementwise 連鎖・
-    /// view ノードはここで確定し、checkpoint 解放済みで再計算に失敗
-    /// した poison 値は `Err` で fail-closed に拒否する）で転送元
-    /// デバイス上の値を取り出し、`Tensor<f32>` の `Arc` 共有複製
-    /// （実データコピーなし）を `target.push_leaf` で新しい葉として
-    /// 登録する。
+    /// 別テープの場合は `crate::tape::materialize_fallible`（`Var::detach` と同じ層 1。checkpoint 解放済みで
+    /// 再計算に失敗した poison 値は `Err` で fail-closed に拒否する）で値を取り出し、`Tensor<f32>` の
+    /// `Arc` 共有複製（実データコピーなし）を `target.push_leaf` で新しい葉として登録する。
     ///
-    /// **数値契約**: 転送は算術を含まないホスト値の受け渡しのため、
-    /// 転送元で実体化された値と転送後の葉の値は bit 完全一致する。
-    /// **勾配契約**: 勾配はテープをまたがない（`Var::detach`／`Tape::
-    /// var_no_grad` と同じ「非微分境界」）。転送先では通常の葉として
-    /// `requires_grad()`（転送元の値を引き継ぐ）に従って勾配を受け取る
-    /// ——転送元 `Var` 自身の勾配経路には一切影響しない。**`reset`
-    /// 契約**: 転送先の `Tape` で既に非葉ノードが積まれている場合、
-    /// この葉は以後の [`crate::tape::Tape::reset`] で truncate される
-    /// （既存 `Tape::var` と同じ挙動）。
+    /// - 数値契約: 転送は算術を含まないため、転送元と転送後の葉は bit 完全一致する。
+    /// - 勾配契約: 勾配はテープをまたがない（`Var::detach`／`Tape::var_no_grad` と同じ非微分境界）。
+    ///   転送先では通常の葉として `requires_grad()`（転送元の値を引き継ぐ）に従い、転送元の勾配経路には影響しない。
+    /// - `reset` 契約: 転送先に非葉ノードが既にある場合、この葉は以後の [`crate::tape::Tape::reset`] で
+    ///   truncate される（`Tape::var` と同じ）。
     pub fn to_tape<'u>(&self, target: &'u Tape) -> Result<Var<'u>, AutodiffError> {
         if target.id == self.tape.id {
             // 早期 return: 下の `self.tape.nodes.borrow()` より前に
@@ -381,10 +341,9 @@ impl<'t> Var<'t> {
     }
 
     /// `matmul`（rank≥2。バッチ次元は NumPy 互換ブロードキャスト。
-    /// `docs/public-api-design.md` §3.2・spec REQ-9 2026-09-12 追記
+    /// `docs/public-api-design.md` §3.2・spec REQ-9
     /// Tier 1「バッチ行列積」・`docs/compat-api-scope.md` §1.2。
-    /// イシュー #1715 でバッチ次元対応へ拡張。rank 2 同士は従来どおり
-    /// `ops.gemm` を呼ぶため既存の bit 一致契約〈`tape_matmul_cpu_bit_exact.rs`・
+    /// rank 2 同士は `ops.gemm` を呼ぶため既存の bit 一致契約〈`tape_matmul_cpu_bit_exact.rs`・
     /// repack カウンタテスト〉は不変）。
     ///
     /// **TASK-12.1d（#164）**: 非 elementwise のため常に実体化済みで
@@ -422,7 +381,7 @@ impl<'t> Var<'t> {
     ///
     /// [`create_graph::backward_create_graph`](crate::create_graph)
     /// の子テープ上 MatMul VJP（`da = g.matmul(&bᵀ)`・
-    /// `db = aᵀ.matmul(&g)`）専用（codex-review 指摘。PR #2003）:
+    /// `db = aᵀ.matmul(&g)`）専用:
     /// 1 階 `grad.rs::matmul_vjp` は既に `ops.gemm_fp32_strict` を
     /// 使っており、CUDA TF32 opt-in（`set_cuda_gemm_precision`）が
     /// 有効な間もバックプロパゲーションだけは FP32 厳密のまま保つ
@@ -447,8 +406,7 @@ impl<'t> Var<'t> {
         };
         let value = self.tape.ops().gemm_fp32_strict(&lhs_val, &rhs_val)?;
         let id = self.tape.push_eager(Op::MatMul(self.id, other.id), value);
-        // `TapeNode::fp32_strict` を立てる（codex-review 指摘。
-        // PR #2003）: `push_eager` 自体は通常版・厳密版の呼び出し元を
+        // `TapeNode::fp32_strict` を立てる: `push_eager` 自体は通常版・厳密版の呼び出し元を
         // 区別しないため、戻り値ノードへ限定してここで事後設定する。
         // これにより activation checkpointing（`release_checkpoint_
         // region`）が本ノードの forward 値を解放しなくなり、以後の
@@ -458,28 +416,21 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// `C = self @ other` を計算しつつ、`C` の全要素和（checksum）を
-    /// バックエンド側の `f64` reduction（`BackendOps::gemm_checksum`）で
-    /// 求める（イシュー #1339）。framework-compare の gemm 計測窓が毎
-    /// 反復行っていた「D2H → ホスト `f64` 逐次和」の 2 段を、GPU
-    /// バックエンドでは「checksum（8 バイト）のみ読み戻す」経路へ置き
-    /// 換えるための入口（`docs/perf/device-checksum-readback-ab.md`）。
+    /// `C = self @ other` を計算しつつ、`C` の全要素和（checksum）をバックエンド側の `f64` reduction
+    /// （`BackendOps::gemm_checksum`）で求める（`docs/perf/device-checksum-readback-ab.md`）。
     ///
-    /// **[`Var::matmul`] との相違（tape への非記録）**: 本メソッドは
-    /// `self.tape.push_eager` を呼ばず、戻り値の `GemmChecksum` は
-    /// tape ノードを持たない生の計算結果として返す（backward の対象外。
-    /// ベンチハーネスの計測専用入口という位置づけであり、学習経路
-    /// （`Var::matmul` チェーン）とは独立している）。`readout` が
-    /// [`ChecksumReadout::ChecksumOnly`] のときバックエンド実装は `C`
-    /// をホストへ download しない契約（`BackendOps::gemm_checksum` doc
-    /// 参照）。
+    /// GPU バックエンドでは「D2H → ホスト `f64` 逐次和」の代わりに checksum（8 バイト）だけを読み戻す
+    /// 経路になる。framework-compare の gemm 計測窓向けの入口。
     ///
-    /// 検証手順は `matmul` と同じ「①クロステープ検査 → ②shape 検査 →
-    /// ③入力実体化」までを行い、④のみ `ops().gemm` ではなく
-    /// `ops().gemm_checksum` を呼ぶ。既定実装（CUDA／Metal は本イシュー
-    /// 時点で未オーバーライド）が返す [`BackendError::Unsupported`] は
-    /// そのまま呼び出し元（framework-compare ハーネス）へ伝播する
-    /// （判定迂回経路を作らない。`.claude/rules/security.md` A08）。
+    /// **[`Var::matmul`] との相違**: `self.tape.push_eager` を呼ばず、戻り値の `GemmChecksum` は
+    /// tape ノードを持たない（backward 対象外。学習経路とは独立）。`readout` が
+    /// [`ChecksumReadout::ChecksumOnly`] のときバックエンドは `C` をホストへ download しない
+    /// （`BackendOps::gemm_checksum` doc 参照）。
+    ///
+    /// 検証は `matmul` と同じ「①クロステープ検査 → ②shape 検査 → ③入力実体化」で、④だけ
+    /// `ops().gemm_checksum` を呼ぶ。CUDA／Metal は未オーバーライドで、既定実装が返す
+    /// [`BackendError::Unsupported`] はそのまま伝播する（判定迂回経路を作らない。
+    /// `.claude/rules/security.md` A08）。
     pub fn matmul_checksum(
         &self,
         other: &Var<'t>,
@@ -498,30 +449,20 @@ impl<'t> Var<'t> {
         Ok(self.tape.ops().gemm_checksum(&lhs_val, &rhs_val, readout)?)
     }
 
-    /// `y = act(self.matmul(weight) (+ bias))` を 1 ノード
-    /// （[`Op::LinearAct`]）として記録する（イシュー #1044・`docs/
-    /// kernel-fusion.md` §2.2「学習経路への結線」）。
-    /// `fandhe_ai_autodiff::nn::linear::LinearVars::forward_with_activation`
-    /// が唯一の呼び出し元（`Var::matmul` と同じ「①クロステープ検査 →
-    /// ②shape 検査 → ③forward 値計算 → ④ノード記録」の順で処理する
-    /// 非 elementwise・常時実体化の演算）。
+    /// `y = act(self.matmul(weight) (+ bias))` を 1 ノード（[`Op::LinearAct`]）として記録する
+    /// （`docs/kernel-fusion.md` §2.2「学習経路への結線」）。
     ///
-    /// `bias` の shape 検証は `broadcast_shape`（`out_shape` へブロード
-    /// キャスト可能かの NumPy 互換判定）のみを行い、`[n]`（`weight` の
-    /// 列数）と厳密一致しない bias（`[1, n]` 等）も含めてそのまま
-    /// `BackendOps::gemm_bias_act` へ委譲する。**非融合合成へのフォール
-    /// バックは本メソッド・呼び出し元（`LinearVars::
-    /// forward_with_activation`）のどちらの責務でもなく、
-    /// `BackendOps::gemm_bias_act` 自身の契約**（`tensor-core::
-    /// backend_ops` の doc 参照。CPU／CUDA／Metal の融合カーネル実装は
-    /// bias が `[n]` 厳密一致でない場合 `matmul` → `add`（NumPy 互換
-    /// ブロードキャスト）→ activation の非融合合成へ内部的に
-    /// フォールバックし、デフォルト実装も同じ合成のため、いずれの
-    /// バックエンドでも `[n]` 以外の broadcast 可能な bias が
-    /// `ShapeMismatch` になることはない）。本メソッドが呼び出し前に
-    /// `broadcast_shape` で検証するのは「`gemm_bias_act` に委譲する前に
-    /// ブロードキャスト不能な shape を早期に拒否する」ためであり、
-    /// フォールバック経路の選択自体は行わない。
+    /// `fandhe_ai_autodiff::nn::linear::LinearVars::forward_with_activation` が唯一の呼び出し元。
+    /// `Var::matmul` と同じ「①クロステープ検査 → ②shape 検査 → ③forward 値計算 → ④ノード記録」の
+    /// 順で処理する非 elementwise・常時実体化の演算。
+    ///
+    /// `bias` は `broadcast_shape`（NumPy 互換）で `out_shape` へ broadcast 可能かだけを検査し、
+    /// `[n]` と厳密一致しない bias（`[1, n]` 等）もそのまま `BackendOps::gemm_bias_act` へ委譲する。
+    /// **非融合合成へのフォールバックは本メソッドでも呼び出し元でもなく `gemm_bias_act` 自身の契約**
+    /// （`tensor-core::backend_ops` の doc 参照。融合カーネルは `[n]` 厳密一致でない bias を
+    /// 内部で `matmul` → `add` → activation に落とし、既定実装も同じ合成のため、いずれのバックエンドでも
+    /// `[n]` 以外の broadcast 可能な bias が `ShapeMismatch` になることはない）。ここでの検査は
+    /// broadcast 不能な shape を委譲前に早期拒否するためで、経路選択はしない。
     pub(crate) fn linear_act(
         &self,
         weight: &Var<'t>,
@@ -605,7 +546,7 @@ impl<'t> Var<'t> {
             // 縮約次元が食い違い K 不一致で失敗する。勾配の形状契約を
             // 守るため、bias は `out_shape` へブロードキャスト「される」
             // 側（結果が `out_shape` と一致する）ことを検証し、拡張は
-            // fail-closed に拒否する（codex-review 指摘・PR #2000）。
+            // fail-closed に拒否する。
             let broadcast_result = broadcast_shape(&out_shape, &b.shape())?;
             if broadcast_result != out_shape {
                 return Err(AutodiffError::Shape(ShapeError::BroadcastIncompatible {
@@ -645,34 +586,24 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// bias broadcast を含む要素ごとの加算（`docs/public-api-design.md`
-    /// §3.2）。
+    /// bias broadcast を含む要素ごとの加算（`docs/public-api-design.md` §3.2）。
     ///
-    /// **TASK-12.1d（#164）**: elementwise 5 演算の 1 つ。shape 検証
-    /// （①クロステープ検査・②shape 検査）のみ即時実行し、値計算
-    /// （③）は実体化境界まで遅延させる（`push_lazy`。`Ok` を返すことは
-    /// 「shape が妥当でノードが記録された」ことのみを意味し「加算が
-    /// 計算済み」であることを意味しない。設計書 §3.5.1）。
+    /// elementwise 5 演算の 1 つ。shape 検証（①クロステープ検査・②shape 検査）のみ即時実行し、
+    /// 値計算（③）は実体化境界まで遅延させる（`push_lazy`）。`Ok` は「shape が妥当でノードが
+    /// 記録された」ことだけを意味し、加算が計算済みであることは意味しない（設計書 §3.5.1）。
     ///
-    /// **連鎖長上限（#404・設計書 §3.5.4）**: `push_lazy` を呼ぶ**前**に
-    /// `Tape::pre_materialize_for_binary_merge` で fan-in 事前実体化を
-    /// 行う（2 本の未実体化枝を合流させた結果が単独で上限を超えるなら
-    /// 大きい方の枝を先に実体化する。codex-review PR #406 の P1 是正。
-    /// push 後の自己実体化だけでは fan-in を防げないため必須）。続けて
-    /// `push_lazy` が返す `at_limit` が `true`（新規ノードの
-    /// `lazy_chain_size` が `MAX_FUSED_CHAIN_LEN` に到達）の場合、層 1
-    /// （`materialize_fallible`）でその場実体化する。**いずれの実体化
-    /// も**発生した場合、`Ok` の意味は「shape が妥当でノードが記録され
-    /// **かつバックエンド実行が成功した**」へ拡張される（同じ層 1 契約
-    /// を持つ `matmul`/`sum`/`max` と同型の `Ok` 意味）。実体化失敗は
-    /// （事前実体化・push 後の自己実体化のいずれも）`?` でそのまま伝播
-    /// する。
+    /// **連鎖長上限（設計書 §3.5.4）**: `push_lazy` の**前**に `Tape::pre_materialize_for_binary_merge`
+    /// で fan-in 事前実体化を行う（2 本の未実体化枝の合流が単独で上限を超えるなら大きい方を先に
+    /// 実体化する。push 後の自己実体化だけでは fan-in を防げない）。続けて `push_lazy` の `at_limit` が
+    /// `true`（`lazy_chain_size` が `MAX_FUSED_CHAIN_LEN` に到達）なら層 1（`materialize_fallible`）で
+    /// その場実体化する。いずれかの実体化が起きた場合、`Ok` は「バックエンド実行も成功した」
+    /// ことまで意味する（`matmul`/`sum`/`max` と同型）。実体化失敗は `?` で伝播する。
     pub fn add(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
         let lhs_shape = self.shape();
         let rhs_shape = other.shape();
         let out_shape = broadcast_shape(&lhs_shape, &rhs_shape)?;
-        // fan-in 事前実体化（#404・codex-review PR #406 の P1 是正）:
+        // fan-in 事前実体化:
         // 2 本の未実体化枝を合流させる前に、合流後サイズが上限を超える
         // なら大きい方の枝を先に実体化する（`Tape::
         // pre_materialize_for_binary_merge` のドキュメント参照）。
@@ -689,14 +620,13 @@ impl<'t> Var<'t> {
     /// ブロードキャスト付き要素ごとの乗算。elementwise 5 演算の 1 つ
     /// （`add` と同じ遅延契約・fan-in 事前実体化契約・連鎖長上限での
     /// 自己実体化契約。`Ok` の意味の拡張も `add` と同型。
-    /// TASK-12.1d・#164・#404・codex-review PR #406）。
+    /// TASK-12.1d・#164・#404）。
     pub fn mul(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
         let lhs_shape = self.shape();
         let rhs_shape = other.shape();
         let out_shape = broadcast_shape(&lhs_shape, &rhs_shape)?;
-        // fan-in 事前実体化（`add` と同じ契約。#404・codex-review PR #406
-        // の P1 是正）。
+        // fan-in 事前実体化（`add` と同じ契約）。
         self.tape
             .pre_materialize_for_binary_merge(self.id, other.id)?;
         let (id, at_limit) = self.tape.push_lazy(Op::Mul(self.id, other.id), out_shape);
@@ -1160,7 +1090,7 @@ impl<'t> Var<'t> {
     /// `BackendOps::sum` が `BackendError::Unsupported` を返した場合も
     /// ホスト参照実装へは**フォールバックせず**、`AutodiffError::Backend`
     /// としてそのまま伝播する（[`Self::cumsum`] のフォールバック規律とは
-    /// 対になる契約。案 C・2026-09-17 ユーザー承認済み。
+    /// 対になる契約。
     /// `docs/backend-metal-reduce-sum-design.md` §10。CPU／CUDA／Metal の
     /// 本番 `sum` は実装済みで、`Unsupported` は Metal のカーネル引数上限
     /// 超過等の到達しにくい経路に限られる。ホスト側 `eval::sum` は素の
@@ -1317,7 +1247,7 @@ impl<'t> Var<'t> {
     /// （呼び出し元が渡す `sum`／`max`／`mean` いずれかの単軸縮約）を
     /// 適用してから `keepdim: true` のときだけ `reshape` する）。単軸
     /// 縮約メソッドが 1 種類だけ異なる 3 メソッドの重複を避けるための
-    /// private ヘルパ（イシュー #1719 レビュー指摘）。
+    /// private ヘルパ。
     fn reduce_dims_with<F>(
         &self,
         dims: &[usize],
@@ -2303,9 +2233,8 @@ impl<'t> Var<'t> {
             }
             Err(BackendError::Unsupported(_)) => {
                 // `eval::nll_loss` は `ShapeError::ElementCountOverflow`
-                // を返しうる（PR #1850 codex-review P1 是正: `outer`／
-                // `inner` の部分積 overflow を `checked_mul` で拒否する
-                // ようになった）。判定迂回経路を作らず伝播する
+                // を返しうる（`outer`／`inner` の部分積 overflow は
+                // `checked_mul` で拒否される）。判定迂回経路を作らず伝播する
                 // （`.claude/rules/security.md` A08）。
                 eval::nll_loss(&input_val, targets, class_dim, reduction)
                     .map_err(AutodiffError::Shape)?
@@ -2661,29 +2590,18 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// `permute`／`transpose` 後の非 contiguous view を明示的に行優先
-    /// 連続バッファへ実体化する eager ノード（イシュー #1620）。
-    /// `Var::reshape` は非 contiguous 入力を暗黙コピーせず
-    /// `ShapeError::NonContiguousReshape` で拒否する契約（案 A・
-    /// `docs/public-api-design.md` §3.2）のため、`crate::einsum` が
-    /// permute 後に reshape へ渡す前段の明示コピーとして使う。
-    /// `Var::conv1d`（イシュー #1765）も同じ理由（`conv2d` は
-    /// transpose 済み入力を受理するが `reshape` は非 contiguous を
-    /// 拒否する非対称の解消）で reshape 直前の明示コピーに使う。
+    /// `permute`／`transpose` 後の非 contiguous view を行優先連続バッファへ実体化する eager ノード。
     ///
-    /// 可視性は `pub(crate)` に留める——`Var` は facade から
-    /// 再エクスポートされるため、`docs/compat-api-scope.md` の Tier
-    /// 列挙にない `contiguous` を `pub` にすると同 §5 手続きの対象になる
-    /// 新規公開 API を無断で追加してしまう（承認範囲は `Var::einsum`
-    /// 自体のみ）。消費者は `crate::einsum`・`Var::conv1d`・
-    /// `nn::PixelShuffle`／`nn::PixelUnshuffle`（イシュー #2162。
-    /// permute 後の reshape 前の明示コピー）。
+    /// `Var::reshape` は非 contiguous 入力を暗黙コピーせず `ShapeError::NonContiguousReshape` で拒否する
+    /// 契約（`docs/public-api-design.md` §3.2）のため、reshape 直前の明示コピーとして使う
+    /// （`conv2d` は transpose 済み入力を受理するが `reshape` は拒否する非対称の解消も同じ理由）。
     ///
-    /// 既に contiguous な場合は新規ノードを積まず `self` をそのまま
-    /// 返す（`Tensor::contiguous` 自体は contiguous なら clone のみだが、
-    /// tape ノードの増殖と VJP パススルー 1 段の追加コストを避ける。
-    /// `crate::einsum::apply_permute`／`apply_reshape` の恒等スキップと
-    /// 同じ方針）。
+    /// 可視性は `pub(crate)`。`Var` は facade から再エクスポートされ、`docs/compat-api-scope.md` の
+    /// Tier 列挙にない `contiguous` を `pub` にすると §5 手続きの対象になる公開 API を無断で
+    /// 増やすため（承認範囲は `Var::einsum` 自体のみ）。消費者は `crate::einsum`・`Var::conv1d`・`nn::PixelShuffle`／`nn::PixelUnshuffle`。
+    ///
+    /// 既に contiguous なら新規ノードを積まず `self` をそのまま返す（`Tensor::contiguous` 自体は contiguous なら clone のみだが、ノード増殖と VJP パススルー
+    /// 1 段のコストを避ける。`crate::einsum::apply_permute`／`apply_reshape` の恒等スキップと同じ方針）。
     pub(crate) fn contiguous(&self) -> Result<Var<'t>, AutodiffError> {
         let value = {
             let nodes = self.tape.nodes.borrow();
@@ -2697,66 +2615,43 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// einsum 記法（PyTorch `torch.einsum`／TF `tf.einsum` 相当）による
-    /// 汎用縮約（イシュー #1620）。既存の `matmul`／`sum`／`permute`／
-    /// `reshape`／`mul`（`crate::einsum` モジュール）への分解として
-    /// 実装しており、新規カーネルは追加していない。VJP は分解先の
-    /// 各演算の VJP 合成として自動的に成立する（`einsum` 専用の VJP を
-    /// `grad.rs` に追加していない）。
+    /// einsum 記法（PyTorch `torch.einsum`／TF `tf.einsum` 相当）による汎用縮約。
     ///
-    /// **受理範囲（v1・安全側）**: 添字は ASCII 英字のみ（空白は無視）。
-    /// オペランドは 1〜2 個限定。ellipsis（`...`）・同一オペランド内の
-    /// 添字重複（対角／trace）・出力添字の重複は
-    /// `AutodiffError::InvalidArgument` で拒否する。両オペランドと
-    /// 出力に共通する batch 添字を伴う 2 項縮約（例 `"bij,bjk->bik"`）
-    /// は rank≥3 `matmul`（イシュー #1715。`gemm_batched`）への分解で
-    /// 受理する（イシュー #2517。従来 `Err` だった入力が `Ok` になる
-    /// 非破壊拡張）。既知の制約: create_graph 下（高階微分）では
-    /// rank≥3 `MatMul` のため `AutodiffError::Backward` を返す・
-    /// size-1 broadcast なし・複数 batch 添字の bit 同一は主張しない。
-    /// `->` 省略時は NumPy `einsum` 既定（入力に
-    /// 1 回だけ現れる添字を ASCII 昇順）を出力とみなす。詳細な受理
-    /// 範囲・分解アルゴリズムは `crate::einsum` モジュール doc を参照。
+    /// 既存の `matmul`／`sum`／`permute`／`reshape`／`mul`（`crate::einsum`）への分解で実装し、
+    /// 新規カーネルも `einsum` 専用 VJP もない（VJP は分解先の合成）。
     ///
-    /// **数値契約**: 縮約（`contract` が非空）を伴う場合は
-    /// `Var::matmul` をそのまま呼ぶため、CUDA TF32 opt-in の挙動を
-    /// 含めて `matmul` と同一（`.claude/rules/coding-rust.md` FMA
-    /// 契約統一）。
+    /// **受理範囲（安全側）**: 添字は ASCII 英字のみ（空白は無視）。オペランドは 1〜2 個。
+    /// ellipsis・同一オペランド内の添字重複（対角／trace）・出力添字の重複は
+    /// `AutodiffError::InvalidArgument` で拒否する。両オペランドと出力に共通する batch 添字を伴う
+    /// 2 項縮約（例 `"bij,bjk->bik"`）は rank≥3 `matmul` への分解で受理する。既知の制約:
+    /// create_graph 下では rank≥3 `MatMul` のため `AutodiffError::Backward`・size-1 broadcast なし・
+    /// 複数 batch 添字の bit 同一は主張しない。`->` 省略時は NumPy 既定（1 回だけ現れる添字の
+    /// ASCII 昇順）。詳細は `crate::einsum` モジュール doc を参照。
+    ///
+    /// **数値契約**: 縮約（`contract` が非空）を伴う場合は `Var::matmul` をそのまま呼ぶため、CUDA TF32 opt-in を含め
+    /// `matmul` と同一（`.claude/rules/coding-rust.md` FMA 契約統一）。
     pub fn einsum(spec: &str, operands: &[&Var<'t>]) -> Result<Var<'t>, AutodiffError> {
         crate::einsum::einsum(spec, operands)
     }
 
     /// PyTorch `torch.nn.functional.scaled_dot_product_attention` 相当
-    /// （イシュー #1639。親 #1605「MultiheadAttention」の sub-issue
-    /// (a)。設計・対象外事項は `crate::attention`〈非公開モジュール〉の
-    /// doc 参照）。
+    /// （設計・対象外事項は `crate::attention`〈非公開モジュール〉の doc 参照）。
     ///
-    /// `query: [..., L, E]`・`key: [..., S, E]`・`value: [..., S, Ev]`
-    /// （バッチ次元 `...` は NumPy 互換ブロードキャスト。`Var::matmul`
-    /// と同じ契約）を受け取り `[..., L, Ev]` を返す。
+    /// `query: [..., L, E]`・`key: [..., S, E]`・`value: [..., S, Ev]`（バッチ次元 `...` は
+    /// `Var::matmul` と同じ NumPy 互換ブロードキャスト）を受け取り `[..., L, Ev]` を返す。
+    /// `attn_mask`（`true` = attend。`[..., L, S]` へ broadcast 可能）と `is_causal`
+    /// （top-left aligned の `j <= i`）は同時指定不可（[`AutodiffError::InvalidArgument`]）。
+    /// `scale` は `None` のとき `1/sqrt(E)`（`E == 0` かつ `None` は `InvalidArgument`）。
     ///
-    /// `attn_mask`（`true` = attend。PyTorch bool mask 規約。`[..., L,
-    /// S]` へ broadcast 可能な形状）と `is_causal`（top-left aligned の
-    /// `j <= i` causal mask）は同時指定不可（[`AutodiffError::
-    /// InvalidArgument`]）。`scale` は `None` のとき `1/sqrt(E)`
-    /// （`E == 0` かつ `scale == None` は [`AutodiffError::
-    /// InvalidArgument`]）。
-    ///
-    /// **対象外**: `dropout_p`（SDPA への結線は対象外。`Var::dropout`
-    /// 自体は #1603 で実装済み）・`enable_gqa`・attention
-    /// weights の返却・f16／bf16（#1626）。既存カーネルの合成のみで
-    /// 実装しており、新規 `Op`／`BackendOps` メソッドは追加していない
-    /// （CUDA／Metal 専用の融合 attention カーネルは対象外。
-    /// `docs/kernel-fusion.md`）。
+    /// **対象外**: `dropout_p` の SDPA への結線・`enable_gqa`・attention weights の返却・f16／bf16
+    /// （#1626）。既存カーネルの合成のみで、融合 attention カーネルも対象外（`docs/kernel-fusion.md`）。
     ///
     /// # Errors
     ///
-    /// `query`／`key` が rank < 2、`attn_mask` と `is_causal` の同時
-    /// 指定、`attn_mask` が `[..., L, S]` へ broadcast 不能、いずれかの
-    /// 行が全 key を masked にしてしまう、`scale`（既定値含む）が非
-    /// 有限・0 以下、のいずれかで型付きエラーを返す。`E`／`S` の不一致・
-    /// バッチ broadcast 不能・テープ不一致は内部で呼ぶ `matmul`／
-    /// `transpose` の既存検査へ委譲する。
+    /// `query`／`key` が rank < 2、`attn_mask` と `is_causal` の同時指定、`attn_mask` が broadcast
+    /// 不能、全 key が masked になる行がある、`scale`（既定値含む）が非有限・0 以下、のいずれかで
+    /// 型付きエラーを返す。`E`／`S` の不一致・バッチ broadcast 不能・テープ不一致は内部の
+    /// `matmul`／`transpose` の既存検査へ委譲する。
     pub fn scaled_dot_product_attention(
         query: &Var<'t>,
         key: &Var<'t>,
@@ -3301,41 +3196,25 @@ impl<'t> Var<'t> {
         Ok(val.strides().to_vec())
     }
 
-    /// 各軸を定数値 `value` で拡張する（`torch.nn.functional.pad
-    /// (mode='constant')` 相当。イシュー #1756）。`pads[i] = (before,
-    /// after)` は先頭次元から順に対応する（PyTorch `F.pad` の「末尾
-    /// 次元から逆順の平坦リスト」とは異なる意図的な設計。負パディング
-    /// （クロップ）は非対応——[`Self::narrow`] を使うこと。`reflect`／
-    /// `replicate` モードも対象外。`docs/compat-feature-gap.md`
-    /// 追補参照）。
+    /// 各軸を定数値 `value` で拡張する（`torch.nn.functional.pad(mode='constant')` 相当）。
     ///
-    /// 検査順序: ①[`fandhe_ai_tensor_core::pad_out_shape`]（`pads.len()
-    /// == rank`・各軸の `before`／`after` 加算オーバーフロー・
-    /// 出力要素数積オーバーフローを検査し `out_shape` を確定。違反は
-    /// `AutodiffError::Shape`）→ ①'確保前の実用上限検査（`out_shape`
-    /// の総要素数を `crate::rearrange_ops::checked_index_alloc_len`
-    /// へ渡す。`size_of::<i32>() == size_of::<f32>() == 4` のため
-    /// 添字ベクタ向けの 1 GiB 上限がそのまま `f32` 出力の確保前
-    /// バイト数検査として転用できる——`Var::diag` の 1-D→2-D 経路
-    /// 〈`matrix_ops::diag_1d_to_2d`〉と同じ線引き・イシュー
-    /// #2264。ここで拒否すれば ②以降の実体化・確保に進まないため、
-    /// `eval::pad`／`backend-cpu::constant_pad::pad` の確保
-    /// （後者は `try_reserve_exact` で二重に fail-closed だが、
-    /// ホスト参照実装 `eval::pad` は失敗しない確保のため本検査が
-    /// 早期防波堤——③`pad_with_fallback` 側でも同じ検査を再実行する
-    /// ため、ここでの拒否は「実体化前に早く落とす」最適化であり
-    /// 唯一の防波堤ではない。イシュー #2264 レビュー是正: `Var::pad`
-    /// を経由しない呼び出し元〈`ZeroPad2d::forward_host` 等〉のために
-    /// `pad_with_fallback` 自身が呼び出し元を問わない確保前検査を持つ）
-    /// を実際に起動する前に巨大な pad 幅を `Err` で拒否する）→
-    /// ②`self` を層 1 で実体化（`RefCell` 借用を閉じてから push。
-    /// `Var::gather` と同じ「実体化してからフォールバックへ渡す」
-    /// 方針）→ ③`pad_with_fallback`（`ops.pad` → `Unsupported` の
-    /// ときのみホスト参照実装 `eval::pad` へフォールバック。確保前
-    /// 上限検査もここで再実行する——唯一の確保前チェックポイント）
-    /// → ④戻り shape 検証（`.claude/rules/security.md` A08）→
-    /// ⑤`push_eager`（非融合・常実体化。`value` は子テープの forward 再生
-    /// （`create_graph`。イシュー #3084）専用に `Op::Pad` へ保持する。VJP は使わない）。
+    /// `pads[i] = (before, after)` は先頭次元から順に対応する（PyTorch `F.pad` の末尾次元からの
+    /// 平坦リストとは異なる意図的な設計）。負パディング（クロップ）は非対応で [`Self::narrow`] を使う。
+    /// `reflect`／`replicate` モードも対象外（`docs/compat-feature-gap.md` 追補）。
+    ///
+    /// 検査順序: ①[`fandhe_ai_tensor_core::pad_out_shape`]（`pads.len() == rank`・加算／積の
+    /// overflow を検査し `out_shape` を確定。違反は `AutodiffError::Shape`）→
+    /// ①'確保前の実用上限検査（総要素数を `crate::rearrange_ops::checked_index_alloc_len` へ渡す。
+    /// `i32` と `f32` は同じ 4 バイトなので添字ベクタ向けの 1 GiB 上限を転用でき、`Var::diag` の
+    /// 1-D→2-D 経路と同じ線引き。`eval::pad` の確保は失敗しないため〈`backend-cpu::constant_pad::pad` は
+    /// `try_reserve_exact` で二重に fail-closed〉実体化前に巨大な pad 幅を早く `Err` にする防波堤だが、
+    /// 唯一ではなく、`pad_with_fallback` が呼び出し元〈`ZeroPad2d::forward_host` 等〉を問わず同じ検査を
+    /// 再実行する）→
+    /// ②`self` を層 1 で実体化（`RefCell` 借用を閉じてから push。`Var::gather` と同方針）→
+    /// ③`pad_with_fallback`（`ops.pad`、`Unsupported` のときだけ `eval::pad`）→
+    /// ④戻り shape 検証（`.claude/rules/security.md` A08）→
+    /// ⑤`push_eager`（非融合・常実体化。`value` は子テープの forward 再生〈`create_graph`〉専用に
+    /// `Op::Pad` へ保持し、VJP は使わない）。
     pub fn pad(&self, pads: &[(usize, usize)], value: f32) -> Result<Var<'t>, AutodiffError> {
         let in_shape = self.shape();
         let out_shape = pad_out_shape(&in_shape, pads).map_err(AutodiffError::Shape)?;
@@ -3501,32 +3380,21 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// [`Self::conv2d`] の opt-in 低精度版（イシュー #2071・親 #1626／
-    /// #1648・`docs/autodiff-low-precision-linear-design.md` §8）。
-    /// `fandhe_ai_tensor_core::conv2d_forward_low_precision`
-    /// （`TypedOps<f16>`／`TypedOps<bf16>` 経由）へ GEMM＋bias 加算の
-    /// 計算のみを委譲する opt-in 経路。`nn::conv::
-    /// conv2d_forward_low_precision`（自由関数。`Conv2dVars` へ
-    /// フィールドを追加しない配置。`nn::linear::
-    /// linear_forward_low_precision` と同型）の唯一の呼び出し元。
+    /// [`Self::conv2d`] の opt-in 低精度版（`docs/autodiff-low-precision-linear-design.md` §8）。
     ///
-    /// **im2col は f32 のまま**: `grad::im2col_with_fallback` は
-    /// 算術を伴わない bit 完全一致コピー（`col` の各要素は `input` の
-    /// 値をそのまま並べ替えるのみ）のため低精度化の対象外——低精度化
-    /// するのは `TypedOps<T>` 側の GEMM（`col` × `weight`）と bias
-    /// 加算のみ（[`fandhe_ai_tensor_core::conv2d_forward_low_precision`]
-    /// doc 参照）。
+    /// `fandhe_ai_tensor_core::conv2d_forward_low_precision`（`TypedOps<f16>`／`TypedOps<bf16>` 経由）へ
+    /// GEMM と bias 加算のみを委譲する。`nn::conv::conv2d_forward_low_precision`（自由関数。
+    /// `nn::linear::linear_forward_low_precision` と同型）の唯一の呼び出し元。
     ///
-    /// **`weight`／`bias`（f32 master 値）・backward は [`Self::
-    /// conv2d`] と完全に同一**: `Op::Conv2d` は
-    /// `is_checkpoint_eligible() == false`（常に実体化済み）で
-    /// `TapeNode::low_precision` も立てないが、`compute_dtype`
-    /// （`F16`／`Bf16`）を記録する。`supports_create_graph() == true`
-    /// （イシュー #3080）のため、`create_graph::validate_ancestors` が
-    /// `compute_dtype != F32` の `Op::Conv2d` を `Err(Backward)` で
-    /// 明示拒否する（子テープへ精度情報を持たず静かに f32 再生される
-    /// のを防ぐ fail-closed）。`grad::vjp` の `Op::Conv2d` 分岐は
-    /// `compute_dtype` を読まず常に f32 backward を行う。
+    /// **im2col は f32 のまま**: `grad::im2col_with_fallback` は算術を伴わない bit 完全一致コピーで
+    /// 低精度化の対象外。低精度化するのは GEMM（`col` × `weight`）と bias 加算のみ。
+    ///
+    /// **`weight`／`bias`（f32 master 値）・backward は [`Self::conv2d`] と同一**: `Op::Conv2d` は
+    /// `is_checkpoint_eligible() == false`（常に実体化済み）で `TapeNode::low_precision` も立てないが、
+    /// `compute_dtype`（`F16`／`Bf16`）を記録する。`supports_create_graph() == true` のため
+    /// `create_graph::validate_ancestors` は `compute_dtype != F32` の `Op::Conv2d` を `Err(Backward)` で
+    /// 拒否する（子テープへ精度情報が渡らず静かに f32 再生されるのを防ぐ fail-closed）。
+    /// `grad::vjp` の `Op::Conv2d` 分岐は `compute_dtype` を読まず常に f32 backward を行う。
     #[allow(clippy::too_many_arguments)] // Var::conv2d と同じ理由（PyTorch nn.Conv2d の全引数＋dtype を受理する必要があるため）。
     pub(crate) fn conv2d_low_precision(
         &self,
@@ -3619,35 +3487,23 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// [`Self::matmul`] の opt-in 低精度版（イシュー #2071・親 #1626／
-    /// #1648）。`fandhe_ai_tensor_core::matmul_low_precision`
-    /// （`TypedOps<f16>`／`TypedOps<bf16>` 経由。rank 2 は
-    /// `TypedOps::gemm` 直接委譲・rank≥3 は per-batch ループ）へ
-    /// forward 値計算のみを委譲する opt-in 経路。`crate::attention`
-    /// の低精度 SDPA・`nn::attention` の低精度 MultiheadAttention が
-    /// 経由する。
+    /// [`Self::matmul`] の opt-in 低精度版。
     ///
-    /// **checkpoint／create_graph からの除外（`TapeNode::
-    /// low_precision`）**: `Op::MatMul` は既定で `is_checkpoint_
-    /// eligible() == true`（activation checkpointing が解放し
-    /// `matmul_forward`〈`ops.gemm`。常に f32〉で再計算してよい対象）
-    /// かつ `supports_create_graph() == true`（`create_graph` が子
-    /// テープへ replay できる対象）だが、いずれも「精度情報を持たない
-    /// `Op::MatMul(a, b)` のみから forward を再現する」ため、低精度
-    /// ノードをそのまま通すと静かに f32 精度へフォールバックしてしまう
-    /// （fail-closed 方針違反。`.claude/rules/security.md` A04）。
-    /// `matmul_fp32_strict` が `TapeNode::fp32_strict` で checkpoint
-    /// 除外するのと同型のノード単位フラグ（`TapeNode::low_precision`）
-    /// を立てることで、①解放対象から除外（`release_checkpoint_
-    /// region`）②`create_graph::validate_ancestors` が祖先に含まれた
-    /// 時点で無条件拒否、の 2 経路とも fail-closed に塞ぐ
-    /// （`create_graph.rs` 側の拒否分岐 doc 参照）。
+    /// `fandhe_ai_tensor_core::matmul_low_precision`（`TypedOps<f16>`／`TypedOps<bf16>` 経由。rank 2 は
+    /// `TypedOps::gemm` へ直接委譲・rank≥3 は per-batch ループ）へ forward 値計算のみを委譲する。
+    /// `crate::attention` の低精度 SDPA・`nn::attention` の低精度 MultiheadAttention が経由する。
     ///
-    /// 自由関数 `crate::low_precision_ops::matmul_low_precision`（イシュー
-    /// #2628。elementwise 5 演算と同じ入口の並び）が本メソッドへ 1 行委譲
-    /// する。可視性は `pub`（イシュー #2678 で facade 公開を承認形どおりに実施。
-    /// 委譲の向きは自由関数 → 本メソッドのまま変えない。本体を移すと再帰か大きな
-    /// 移動になるため、決定記録 §6.5 の「自由関数への 1 行委譲」とは逆向き）。
+    /// **checkpoint／create_graph からの除外（`TapeNode::low_precision`）**: `Op::MatMul` は既定で
+    /// `is_checkpoint_eligible() == true`（checkpoint が解放し `matmul_forward`〈`ops.gemm`。常に f32〉で
+    /// 再計算してよい）かつ `supports_create_graph() == true`（`create_graph` が子テープへ replay できる）だが、いずれも精度情報を持たない `Op::MatMul(a, b)`
+    /// から forward を再現するため、低精度ノードを通すと静かに f32 精度へフォールバックする
+    /// （fail-closed 違反。`.claude/rules/security.md` A04）。`matmul_fp32_strict` の `fp32_strict` と
+    /// 同型のノード単位フラグを立て、①解放対象から除外 ②`create_graph::validate_ancestors` が祖先に
+    /// 含んだ時点で無条件拒否、の 2 経路を塞ぐ（`create_graph.rs` の拒否分岐 doc 参照）。
+    ///
+    /// 自由関数 `crate::low_precision_ops::matmul_low_precision` が本メソッドへ 1 行委譲する
+    /// （委譲の向きは自由関数 → 本メソッド。本体を移すと再帰か大きな移動になるため、
+    /// 決定記録 §6.5 の「自由関数への 1 行委譲」とは逆向き）。
     pub fn matmul_low_precision(
         &self,
         other: &Var<'t>,
@@ -3675,38 +3531,25 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// 2 次元転置畳み込み（`torch.nn.functional.conv_transpose2d`／
-    /// `nn.ConvTranspose2d` 相当。NCHW 固定。イシュー #2067・設計
-    /// `docs/conv-ops-design.md` §15）。`self`（`input`）: `[N, Cin,
-    /// H, W]`・`weight`: `[Cin, Cout/groups, kH, kW]`（PyTorch
-    /// `nn.ConvTranspose2d.weight` のレイアウト。[`Self::conv2d`] の
-    /// `[Cout, Cin/groups, kH, kW]` と先頭 2 軸が逆な点に注意）・
-    /// `bias`: `Some` なら `[Cout]`。
+    /// 2 次元転置畳み込み（`torch.nn.functional.conv_transpose2d`／`nn.ConvTranspose2d` 相当。
+    /// NCHW 固定。`docs/conv-ops-design.md` §15）。
     ///
-    /// **意図的な PyTorch 非互換**: `output_padding[i] < stride[i]`
-    /// を要求する（PyTorch は `output_padding < max(stride,
-    /// dilation)` まで許容）。3 バックエンド共通の `BackendOps::
-    /// col2im` override 契約（`P` 軸＝`conv_out_len(Hout)·
-    /// conv_out_len(Wout)`）と、`op >= stride` では
-    /// `conv_out_len(Hout) ≠ H` になり不整合を起こすため
-    /// （[`fandhe_ai_tensor_core::conv_transpose_out_len`] doc 参照。
-    /// 緩和は `col2im` の `P` 軸契約を `conv_out_len` から切り離す
-    /// 拡張が必要でスコープ外）。
+    /// `self`: `[N, Cin, H, W]`・`weight`: `[Cin, Cout/groups, kH, kW]`（PyTorch のレイアウト。
+    /// [`Self::conv2d`] と先頭 2 軸が逆）・`bias`: `Some` なら `[Cout]`。
     ///
-    /// 検査順序: ①`check_same_tape` → ②weight rank 4 検査 →
-    /// ③`weight.shape()[2..4]` から `kernel_size` を導出し
-    /// [`Conv2dParams::new`]（`stride == 0` はここで拒否される。
-    /// `output_padding` 検査より先に置くことで `stride=0` 入力が
-    /// `output_padding` 起因の誤ったエラーで拒否されるのを防ぐ）→
-    /// ④`output_padding[i] < stride[i]`（`AutodiffError::
-    /// InvalidArgument`）→ ⑤[`conv_transpose2d_out_shape`] で
-    /// `out_shape` を確定（rank・チャンネル整合・空間軸 `H`／`W = 0`
-    /// 拒否・`op < s` ゲート込み）→ ⑥bias shape 検査 → ⑦`self`／
-    /// `weight`／`bias` を実体化 → ⑧`conv_transpose2d_with_fallback`
-    /// （`grad` 内非公開。§15「w_mat・x4・col2im」の段階的合成）→
-    /// ⑨戻り shape 検証（`.claude/rules/security.md` A08）→
-    /// ⑩`push_eager`（非融合・常実体化。`col2im`／`im2col` の中間
-    /// 結果は保持せず backward で再計算する。`Op::Conv2d`（非公開）と同型）。
+    /// **意図的な PyTorch 非互換**: `output_padding[i] < stride[i]` を要求する（PyTorch は
+    /// `max(stride, dilation)` 未満まで許容）。3 バックエンド共通の `BackendOps::col2im` の `P` 軸契約
+    /// （`conv_out_len(Hout)·conv_out_len(Wout)`）と、`op >= stride` では `conv_out_len(Hout) ≠ H` になる
+    /// ため（[`fandhe_ai_tensor_core::conv_transpose_out_len`] 参照。緩和は契約の拡張が要りスコープ外）。
+    ///
+    /// 検査順序: ①`check_same_tape` → ②weight rank 4 → ③`weight.shape()[2..4]` から `kernel_size` を
+    /// 導出し [`Conv2dParams::new`]（`stride == 0` を `output_padding` 検査より先に拒否し、誤った
+    /// エラーを防ぐ）→ ④`output_padding[i] < stride[i]`（`InvalidArgument`）→
+    /// ⑤[`conv_transpose2d_out_shape`] で `out_shape` を確定（rank・チャンネル整合・空間軸 `H`／`W = 0`
+    /// 拒否・`op < s` ゲート込み）→ ⑥bias shape 検査 → ⑦`self`／`weight`／`bias` を実体化 →
+    /// ⑧`conv_transpose2d_with_fallback`（`grad` 内非公開。§15「w_mat・x4・col2im」の段階的合成）→ ⑨戻り shape 検証
+    /// （`.claude/rules/security.md` A08）→ ⑩`push_eager`（非融合・常実体化。`col2im`／`im2col` の中間結果は
+    /// 保持せず backward で再計算する。`Op::Conv2d` と同型）。
     #[allow(clippy::too_many_arguments)] // PyTorch `F.conv_transpose2d` の全引数（output_padding 含む）を受理するため（`nn/conv.rs` の allow 方針を踏襲）。
     pub fn conv_transpose2d(
         &self,
@@ -3800,45 +3643,27 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// 1 次元畳み込み（`torch.nn.functional.conv1d` 相当の
-    /// cross-correlation）。[`Self::conv2d`] を `H` 軸固定
-    /// （`kernel=1`・`stride=1`・`padding=0`・`dilation=1`）で呼び出す
-    /// reshape 併合の薄いラッパーであり、新規 `Op`／`BackendOps`
-    /// メソッド・VJP・バックエンドカーネルは追加しない（設計
-    /// `docs/conv-ops-design.md` §2／§8・イシュー #1765）。`self`
-    /// （`input`）: `[N, Cin, L]`・`weight`: `[Cout, Cin/groups, k]`・
+    /// 1 次元畳み込み（`torch.nn.functional.conv1d` 相当の cross-correlation）。
+    ///
+    /// [`Self::conv2d`] を `H` 軸固定（`kernel=1`・`stride=1`・`padding=0`・`dilation=1`）で呼ぶ
+    /// reshape 併合の薄いラッパーで、新規 `Op`／`BackendOps`・VJP・カーネルは持たない
+    /// （`docs/conv-ops-design.md` §2／§8）。`self`: `[N, Cin, L]`・`weight`: `[Cout, Cin/groups, k]`・
     /// `bias`: `Some` なら `[Cout]`。
     ///
-    /// 検査順序（`Var::reshape` は view ノードを tape へ push する
-    /// ため、reshape より前にすべての引数検査を完了させ `Err` 経路で
-    /// 孤児ノードを残さない）: ①`check_same_tape`（weight／bias。
-    /// クロステープの weight を reshape すると相手 tape へ push して
-    /// しまうため最初に行う）→ ②`self`／`weight` の rank 検査
-    /// （rank 3 以外は `ShapeError::RankMismatch`）→ ③
-    /// `Conv2dParams::new`（`H` 軸固定・`W` 軸に `stride`／
-    /// `padding`／`dilation` を渡す。`stride`／`dilation`／`groups`
-    /// の 0・`2 * padding` オーバーフローを拒否）→ ④合成した 4d
-    /// shape に対する [`fandhe_ai_tensor_core::conv2d_out_shape`]
-    /// （チャンネル整合・`L = 0` 拒否・負分子拒否ゲート。純粋な
-    /// shape 計算で tape 非接触）→ ⑤bias shape 検査 → ⑥ここで
-    /// 初めて `input`／`weight` を `[N, Cin, 1, L]`／
-    /// `[Cout, Cin/groups, 1, k]` へ reshape し `conv2d` を呼ぶ
-    /// （`Self::contiguous` 前段で `Var::reshape` の非 contiguous
-    /// 拒否契約と `conv2d`〈transpose 済み入力も受理〉の間の非対称を
-    /// 解消する）→ ⑦出力 `[N, Cout, 1, Lout]` を `[N, Cout, Lout]`
-    /// へ reshape。
+    /// 検査順序（`Var::reshape` は view ノードを push するため、reshape より前に全検査を終え
+    /// `Err` 経路で孤児ノードを残さない）: ①`check_same_tape`（クロステープの weight を reshape
+    /// すると相手 tape へ push するため最初）→ ②rank 検査（rank 3 以外は `ShapeError::RankMismatch`）→
+    /// ③`Conv2dParams::new`（`H` 軸固定・`W` 軸に `stride`／`padding`／`dilation` を渡す。
+    /// `stride`／`dilation`／`groups` の 0・`2 * padding` overflow を拒否）→
+    /// ④合成した 4d shape への [`fandhe_ai_tensor_core::conv2d_out_shape`]（チャンネル整合・`L = 0` 拒否・
+    /// 負分子拒否。tape 非接触）→ ⑤bias shape 検査 → ⑥ここで初めて `[N, Cin, 1, L]`／
+    /// `[Cout, Cin/groups, 1, k]` へ reshape して `conv2d`（`Self::contiguous` 前段で `reshape` の
+    /// 非 contiguous 拒否契約との非対称を解消）→ ⑦出力を `[N, Cout, Lout]` へ reshape。
     ///
-    /// `conv2d` 内部で再検査される項目（rank・チャンネル整合等）は
-    /// fail-closed の二重検査として許容する。`conv2d` 側のバックエンド
-    /// 失敗（`Unsupported` 以外）で view ノードが残る点は他の eager
-    /// 演算と同じ振る舞い。CUDA 専用 im2col／col2im カーネルは
-    /// #1766／#1767 で到達済み・Metal 専用 im2col／col2im カーネルも
-    /// #1768 で到達済み（いずれも新規 `Op`／`BackendOps`／カーネル
-    /// なしの reshape 併合のため、`conv2d` 側の CUDA／Metal override
-    /// へそのまま委譲される。Metal 経路の 1d 形状テスト（model・
-    /// ops・facade bit 一致）は #1769 で追加済み。CUDA／Metal 実機
-    /// 実測は #1771 へ申し送り）。`nn::Conv1d` 層・
-    /// `compat::Sequential::add_conv1d` は対象外（#1770 へ引き継ぐ）。
+    /// `conv2d` 内部の再検査は fail-closed の二重検査として許容する。`conv2d` のバックエンド失敗
+    /// （`Unsupported` 以外）で view ノードが残る点は他の eager 演算と同じ。CUDA／Metal の
+    /// im2col／col2im カーネルは `conv2d` 側の override へそのまま委譲される。
+    /// CUDA／Metal 実機実測は #1771。`nn::Conv1d` 層・`compat::Sequential::add_conv1d` は対象外（#1770）。
     #[allow(clippy::too_many_arguments)]
     pub fn conv1d(
         &self,
@@ -4264,25 +4089,22 @@ impl<'t> Var<'t> {
     }
 
     /// 2D fractional max pooling（`torch.nn.functional.fractional_max_pool2d(...,
-    /// return_indices=True)` 相当。NCHW 固定。イシュー #3826・
-    /// `docs/autodiff-pool3d-ops-decision.md` §20・§24）。
+    /// return_indices=True)` 相当。NCHW 固定。`docs/autodiff-pool3d-ops-decision.md` §20・§24）。
     /// `crate::fractional_max_pool_ops::fractional_max_pool2d` へ 1 行委譲する。
     ///
-    /// `self`: `[N, C, H, W]`、`kernel_size`・`output_size`: `[H, W]` 順で各軸 1 以上。窓は
-    /// `(n, c)` ごとの標本 `[W 用, H 用]`（PyTorch と同じ軸並び）から
-    /// `seq[i] = (int)((i + s)·alpha) - (int)(s·alpha)`（`alpha = (in - k)/(out - 1)`・f32 演算・
-    /// 最後の窓は `in - k` に固定）で決まる。実行可能性は `output + kernel - 1 <= in`（各軸）。
-    ///
-    /// **乱数契約**: 標本はグローバル RNG（`rng::rand`）から、検査をすべて通った後に `N·C·2` 個を
-    /// 一括で引く（`N·C = 0` と検査エラーでは消費しない）。`eval()` でも毎回引く。決定的になるのは
-    /// `manual_seed` の下だけで、PyTorch と同じシードでも同じ窓にはならない。xorshift64* は暗号用途
-    /// ではない。スレッドをまたぐ呼び出し順は保証しない。
-    ///
-    /// 戻り値は `(values, index)`。`index` は `(n, c)` 平面内 flat 添字 `h·W + w` の `Tensor<i32>` で
-    /// `max_unpool2d` へそのまま渡せる。タイは先勝ち、NaN を含む窓は NaN を返し窓内で最初の NaN の
-    /// 索引を残す（PyTorch は最後。索引型も int64 ではなく `i32`）。`output_ratio`・バッチなし入力は
-    /// 受け付けない。rank 不一致・空間軸 0・`kernel_size`／`output_size` の 0・実行不能・
-    /// `H·W > i32::MAX` は `Err`（検査は RNG 消費・tape 操作より前に完了し孤児ノードを残さない）。
+    /// - 入力: `self` は `[N, C, H, W]`、`kernel_size`・`output_size` は `[H, W]` 順で各軸 1 以上。
+    ///   窓は `(n, c)` ごとの標本 `[W 用, H 用]`（PyTorch と同じ軸並び）から
+    ///   `seq[i] = (int)((i + s)·alpha) - (int)(s·alpha)`（`alpha = (in - k)/(out - 1)`・f32 演算・
+    ///   最後の窓は `in - k` に固定）で決まり、実行可能性は各軸 `output + kernel - 1 <= in`。
+    /// - 乱数: 標本はグローバル RNG（`rng::rand`）から、検査を通った後に `N·C·2` 個を一括で引く
+    ///   （検査エラーと `N·C = 0` では消費しない。`eval()` でも毎回引く）。決定的になるのは
+    ///   `manual_seed` の下だけで、PyTorch と同じシードでも同じ窓にはならない。xorshift64* は暗号用途
+    ///   ではなく、スレッドをまたぐ呼び出し順は保証しない。
+    /// - 戻り値: `(values, index)`。`index` は `(n, c)` 平面内 flat 添字 `h·W + w` の `Tensor<i32>`
+    ///   で `max_unpool2d` へそのまま渡せる。タイは先勝ち、NaN を含む窓は NaN を返し最初の NaN の
+    ///   索引を残す（PyTorch は最後。索引型も int64 ではなく `i32`）。
+    /// - エラー: `output_ratio`・バッチなし入力は受け付けない。rank 不一致・空間軸 0・引数の 0・実行不能・
+    ///   `H·W > i32::MAX` は `Err`（検査は RNG 消費・tape 操作より前に完了し孤児ノードを残さない）。
     ///
     /// ```
     /// use fandhe_ai_autodiff::Tape;
@@ -4454,33 +4276,24 @@ impl<'t> Var<'t> {
         self.split(chunk_size, dim)
     }
 
-    /// 条件テンソル `cond` で `a`／`b` を要素選択する（`torch.where`
-    /// 相当。イシュー #1637）。関連関数（`cond` が `Var` ではなく
-    /// `&Tensor<bool>` のため。`Var::cat` と同様の位置づけ）。
-    /// `#[doc(alias = "where")]` は Rust 予約語 `where` の代替名として
-    /// 検索性を確保する目的。
+    /// 条件テンソル `cond` で `a`／`b` を要素選択する（`torch.where` 相当）。
     ///
-    /// 出力 shape は `a`・`b`・`cond` **3 入力**の共通 broadcast 形状
-    /// とする（`cond` 単独が軸を拡張するケース、例えば `a`／`b` が
-    /// `[3]`・`cond` が `[2, 1]` で出力 `[2, 3]` になるケースを含む。
-    /// codex-review 指摘・PR #1684）。
+    /// `cond` が `Var` ではなく `&Tensor<bool>` のため関連関数（`Var::cat` と同じ位置づけ）。
+    /// `#[doc(alias = "where")]` は予約語 `where` の代替名として検索性を確保する。
+    /// 出力 shape は `a`・`b`・`cond` **3 入力**の共通 broadcast 形状（`cond` 単独が軸を拡張する
+    /// ケースを含む）。
     ///
-    /// 手順: ①`a.check_same_tape(b)` → ②`out_shape =
-    /// broadcast_shape(broadcast_shape(a.shape, b.shape), cond.shape)`
-    /// → ③`cond` を `out_shape` へ broadcast（不可なら
-    /// `AutodiffError::Shape`）→ ④bool→f32 変換（`out_shape` ちょうど
-    /// の contiguous テンソルへ 1 回だけ実体化。
-    /// [`fandhe_ai_tensor_core::BackendOps::where_cond`] doc の f32
-    /// マスク契約）→ ⑤`a`／`b` を層 1 で実体化（`RefCell` 借用を
-    /// 閉じてから `push_eager` を呼ぶ規律。`Var::cat` と同型）→
-    /// ⑥`ops.where_cond` → `Unsupported` のときのみホスト参照実装
-    /// （`eval::where_cond`）へフォールバック → ⑦戻り shape 検証
-    /// （`.claude/rules/security.md` A08）→ ⑧`push_eager`。
+    /// 手順: ①`a.check_same_tape(b)` → ②`out_shape = broadcast_shape(broadcast_shape(a.shape, b.shape), cond.shape)` →
+    /// ③`cond` を `out_shape` へ broadcast（不可なら `AutodiffError::Shape`）→
+    /// ④bool→f32 変換（`out_shape` の contiguous へ 1 回だけ実体化。
+    /// [`fandhe_ai_tensor_core::BackendOps::where_cond`] の f32 マスク契約）→
+    /// ⑤`a`／`b` を層 1 で実体化（`RefCell` 借用を閉じてから `push_eager`。`Var::cat` と同型）→
+    /// ⑥`ops.where_cond`、`Unsupported` のときだけ `eval::where_cond` へフォールバック →
+    /// ⑦戻り shape 検証（`.claude/rules/security.md` A08）→ ⑧`push_eager`。
     ///
-    /// backward（`where_vjp`）は `a`／`b` の勾配を `out_shape` から
-    /// 元の `a_shape`／`b_shape`（`cond` を含まない）へ
-    /// `reduce_to_shape` で縮約するため、`cond` 由来の拡張軸は
-    /// `Op::Mul` 等の一般 broadcast VJP と同じ経路で正しく縮約される。
+    /// backward（`where_vjp`）は `a`／`b` の勾配を `out_shape` から元の `a_shape`／`b_shape`（`cond` を含まない）へ
+    /// `reduce_to_shape` で縮約するため、`cond` 由来の拡張軸は `Op::Mul` 等の一般 broadcast VJP と
+    /// 同じ経路で正しく縮約される。
     #[doc(alias = "where")]
     pub fn where_cond(
         cond: &fandhe_ai_tensor_core::Tensor<bool>,
@@ -4585,29 +4398,24 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// dropout（`torch.nn.functional.dropout(input, p, training)`
-    /// 相当。イシュー #1603）。要素ごと独立に確率 `p` で 0 へ落とし、
-    /// 残す要素は `1/(1-p)` 倍する（inverted dropout。学習時と推論時で
-    /// 期待値のスケールを揃える PyTorch と同じ規約）。
+    /// dropout（`torch.nn.functional.dropout(input, p, training)` 相当）。
     ///
-    /// # 早期リターン（`Op` を記録しない・RNG を消費しない）
+    /// 要素ごと独立に確率 `p` で 0 へ落とし、残す要素は `1/(1-p)` 倍する（inverted dropout）。
     ///
-    /// `training == false` または `p == 0.0` のときは `self` をそのまま
-    /// 返す（`at::native::dropout` の `if (p == 0 || !train) return
-    /// input;` と同じ。`crate::tensor_core::rng::with_global_rng` を
-    /// 一切呼ばないため、eval モード下ではグローバル RNG の状態が
-    /// dropout 呼び出しの有無で変化しない）。
+    /// # 早期リターン
     ///
-    /// # マスク生成（イシュー #1602 のグローバル RNG 契約）
+    /// `training == false` または `p == 0.0` のときは `self` をそのまま返す（`at::native::dropout` の
+    /// `if (p == 0 || !train) return input;` と同じ）。`Op` を記録せず、
+    /// `with_global_rng` も呼ばないため、グローバル RNG の状態は変化しない。
     ///
-    /// `crate::grad::dropout_mask` が [`fandhe_ai_tensor_core::rng::
-    /// rand`] を経由してホスト側だけでマスクを生成する（`BackendOps`
-    /// を経由しない。`docs/rng-global-contract-design.md` §3.2）。
+    /// # マスク生成
+    ///
+    /// `crate::grad::dropout_mask` が [`fandhe_ai_tensor_core::rng::rand`] を経由してホスト側だけで
+    /// 生成する（`BackendOps` を経由しない。`docs/rng-global-contract-design.md` §3.2）。
     ///
     /// # エラー
     ///
-    /// `p` が非有限、または `[0, 1]` の範囲外の場合
-    /// [`AutodiffError::InvalidArgument`]。
+    /// `p` が非有限、または `[0, 1]` の範囲外の場合 [`AutodiffError::InvalidArgument`]。
     pub fn dropout(&self, p: f32, training: bool) -> Result<Var<'t>, AutodiffError> {
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return Err(AutodiffError::InvalidArgument(format!(
@@ -4724,27 +4532,19 @@ impl<'t> Var<'t> {
     }
 
     /// 空間軸（末尾 `size.len()` 軸）を `size` へリサンプリングする
-    /// （`torch.nn.functional.interpolate`／`tf.image.resize` 相当。
-    /// イシュー #1757・#1762・#2152）。先頭の残り軸（batch／channel
-    /// 等）は素通し。`mode` の意味論・数値契約は
-    /// [`fandhe_ai_tensor_core::InterpolateMode`] doc を正とする
-    /// （`Nearest`／`NearestExact` は算術を含まない純粋なコピー演算
-    /// のため forward は 3 バックエンド間で構造的に bit 完全一致・
-    /// それ以外〈`Bilinear`／`Linear`／`Trilinear`／`Bicubic`／
-    /// `Area`〉は REQ-2 統一複合判定）。`scale_factor` 引数は持たず、
-    /// `fandhe_ai_tensor_core::interpolate_size_from_scale_factor` が
-    /// 導出した `size` をそのまま渡す設計（イシュー #2152 の配置
-    /// 判断。`docs/autodiff-interpolate-modes-decision.md` §3.6）。
+    /// （`torch.nn.functional.interpolate`／`tf.image.resize` 相当）。
     ///
-    /// 検査順序: ①[`fandhe_ai_tensor_core::interpolate_out_shape_for_mode`]
-    /// （`size` の rank〈`mode` 別の空間軸数要求を含む〉・空間軸の
-    /// 0 サイズ・要素数オーバーフローを検査し `out_shape` を確定。
-    /// 違反は `AutodiffError::Shape`）→ ②`self` を層 1 で実体化 →
-    /// ③`ops.interpolate` → `Unsupported` のときのみホスト参照実装
-    /// （`eval::interpolate_*`。`mode` ごとに分岐）へフォールバック
-    /// （それ以外のエラーは伝播する。判定迂回経路を作らない）→
-    /// ④戻り shape 検証（`.claude/rules/security.md` A08）→
-    /// ⑤`push_eager`。
+    /// 先頭の残り軸（batch／channel 等）は素通し。`mode` の意味論・数値契約は
+    /// [`fandhe_ai_tensor_core::InterpolateMode`] doc を正とする（`Nearest`／`NearestExact` は純粋な
+    /// コピーで 3 バックエンド間で bit 完全一致、それ以外は REQ-2 統一複合判定）。
+    /// `scale_factor` は持たず、`interpolate_size_from_scale_factor` が導出した `size` を渡す
+    /// （`docs/autodiff-interpolate-modes-decision.md` §3.6）。
+    ///
+    /// 検査順序: ①[`fandhe_ai_tensor_core::interpolate_out_shape_for_mode`] で `out_shape` を確定
+    /// （`size` の rank〈`mode` 別の空間軸数要求を含む〉・空間軸の 0 サイズ・要素数 overflow の違反は
+    /// `AutodiffError::Shape`）→ ②`self` を層 1 で実体化 →
+    /// ③`ops.interpolate`、`Unsupported` のときだけ `eval::interpolate_*` へフォールバック
+    /// （それ以外のエラーは伝播）→ ④戻り shape 検証（`.claude/rules/security.md` A08）→ ⑤`push_eager`。
     pub fn interpolate(
         &self,
         size: &[usize],
@@ -4811,8 +4611,7 @@ impl<'t> Var<'t> {
         // （`ShapeError::NonContiguousReshape`）。`index`（strided な
         // 1 次元 view。例: 別の `narrow` の結果）を直接 `reshape` する
         // と `Var::gather` 側（`index.contiguous()` を経由する）とは
-        // 非対称に失敗しうるため、ここでも先に実体化する（Bugbot
-        // 指摘。イシュー #1776）。
+        // 非対称に失敗しうるため、ここでも先に実体化する。
         let index_c = index.contiguous();
         let index_reshaped = index_c
             .reshape(&expand_shape)
@@ -4896,14 +4695,14 @@ impl<'t> Var<'t> {
         crate::loss_ops::margin_ranking_loss(self, x2, y, margin, reduction)
     }
 
-    // ---- 損失 3 本（#2677）＋ 5 本（#2854）の委譲メソッド（承認形。親 #2625／#2852・ルート #2499）----
+    // ---- 損失 3 本＋ 5 本の委譲メソッド（承認形。ルート #2499）----
     //
     // 実体は `crate::elementwise_loss_ops`／`crate::margin_focal_loss_ops` の自由関数。承認は
-    // ルート #2499 の 2026-10-07 コメント（issuecomment-6033824965）で、`Reduction` は
-    // `fandhe_ai::nn::loss::Reduction`（#2602）の 1 経路でのみ名指しする。本体は 1 行委譲に固定し、
+    // ルート #2499 のコメント（issuecomment-6033824965）で、`Reduction` は
+    // `fandhe_ai::nn::loss::Reduction` の 1 経路でのみ名指しする。本体は 1 行委譲に固定し、
     // facade の正ガード（`var_phase4_ops_methods_are_thin_delegations`）が検査の迂回を拒否する。
     // 公開形は `docs/autodiff-elementwise-loss-ops-decision.md` §7・`docs/autodiff-margin-focal-loss-ops-decision.md` §7。
-    // 後半の 5 本（オプション型を取る損失）は #2854 で追加した。承認はルート #2499 の 2026-10-08 コメント
+    // 後半の 5 本（オプション型を取る損失）の承認はルート #2499 のコメント
     // （issuecomment-6052732061）、形は `docs/facade-nn-loss-structs-exposure-decision.md` §11。
     // オプション型は `fandhe_ai::nn::loss` の 1 経路でのみ名指しする。
 
@@ -6385,36 +6184,23 @@ impl<'t> Var<'t> {
         crate::extremum_ops::amin(self, dim)
     }
 
-    /// embedding テーブル（`self`。`[num_embeddings, embedding_dim]`）
-    /// から `index` が指す行を抽出する（`nn::Embedding` の forward
-    /// 本体。`torch.nn.functional.embedding` 相当。イシュー #1604）。
-    /// `index` は非追跡データ（[`Self::gather`] の `index` と同じ
-    /// 「`Op` payload に直接埋め込む」設計。勾配は `index` 側には
-    /// 流れない）で、任意 rank（0 次元＝単一 id も含む）を受理する。
-    /// `padding_idx`（`Some(p)`）を渡すと forward は行 `p` の現在値を
-    /// そのまま返すが、勾配は本メソッドの `Op::Embedding` VJP（
-    /// `grad.rs`）が行 `p` をゼロ上書きするため流れない（PyTorch
-    /// `nn.Embedding(padding_idx=..)` の意味論）。`create_graph` の二階でも
-    /// 行 `p` は定数として扱われ、Hessian の行と列 `p` は 0（PyTorch の
-    /// double backward と同じ。イシュー #3811・決定記録 §71）。
+    /// embedding テーブル（`self`。`[num_embeddings, embedding_dim]`）から `index` が指す行を抽出する
+    /// （`nn::Embedding` の forward 本体。`torch.nn.functional.embedding` 相当）。
     ///
-    /// 検査順序: ①`self.shape().len() == 2`（違反は
-    /// `AutodiffError::Shape(ShapeError::RankMismatch)`）→
-    /// ②`padding_idx < num_embeddings`（違反は
-    /// `AutodiffError::InvalidArgument`）→ ③`index` 全添字が
-    /// `0 <= id < num_embeddings`（違反は `AutodiffError::
-    /// InvalidArgument`。[`Self::gather`] と同じ「バックエンド呼び出し
-    /// 前に検査する」契約。`.claude/rules/security.md` A03）→ ④`index`
-    /// を `[N, D]`（`N = index.numel()`）へ実体化（`contiguous()` →
-    /// `reshape([N, 1])` → `broadcast_to([N, D])` → `contiguous()`。
-    /// いずれも [`Self::index_select`] と同じ zero-copy な view 拡張
-    /// 手順の最終段のみ実体化する）→ ⑤`self`（weight）を層 1
-    /// （`materialize_fallible`）で実体化 → ⑥`gather_with_fallback`
-    /// → ⑦戻り shape 検証 → ⑧`push_eager` →
-    /// ⑨`index.rank() != 1` のときのみ、ノード shape（常に `[N, D]`）を
-    /// `index.shape() ++ [D]` へ [`Self::reshape`] する（1-D ids は
-    /// `[N] ++ [D] == [N, D]` で既に一致するため省略。rank-0 ids は
-    /// `N == 1` から `[1, D]` を `[D]` へ縮める）。
+    /// `index` は非追跡データ（[`Self::gather`] と同じく `Op` payload に埋め込む。勾配は流れない）で、
+    /// 任意 rank（0 次元も可）を受理する。`padding_idx`（`Some(p)`）では forward は行 `p` をそのまま
+    /// 返すが、`Op::Embedding` の VJP（`grad.rs`）が行 `p` をゼロ上書きするため勾配は流れない。
+    /// `create_graph` の二階でも行 `p` は定数で、Hessian の行と列 `p` は 0（PyTorch と同じ）。
+    ///
+    /// 検査順序（違反は `AutodiffError`）: ①`self` が rank 2（`ShapeError::RankMismatch`）→
+    /// ②`padding_idx < num_embeddings`（`InvalidArgument`）→
+    /// ③`index` 全添字が `0 <= id < num_embeddings`（`InvalidArgument`。バックエンド呼び出し前に
+    /// 検査する [`Self::gather`] と同じ契約。`.claude/rules/security.md` A03）→
+    /// ④`index` を `[N, D]`（`N = index.numel()`）へ実体化（`contiguous()` → `reshape([N, 1])` →
+    /// `broadcast_to([N, D])` → `contiguous()`。[`Self::index_select`] と同じ zero-copy な view 拡張で最終段のみ実体化）→
+    /// ⑤`self` を層 1（`materialize_fallible`）で実体化 → ⑥`gather_with_fallback` →
+    /// ⑦戻り shape 検証 → ⑧`push_eager` →
+    /// ⑨`index.rank() != 1` のときだけ `index.shape() ++ [D]` へ [`Self::reshape`]。
     pub fn embedding(
         &self,
         index: &Tensor<i32>,
@@ -6825,31 +6611,18 @@ impl<'t> Var<'t> {
         Ok((Var::from_raw(self.tape, id), index))
     }
 
-    /// クラス id 列を one-hot 行列へ展開する（`torch.nn.functional.
-    /// one_hot`／`tf.one_hot` 相当。**非微分演算**。イシュー #1755）。
-    /// `self` はクラス id を f32 値として保持する追跡 `Var`（専用の
-    /// integer `Var` 型は無いため、整数値を f32 で表現する既存方針を
-    /// 踏襲。`Var::gather` の `index` 引数と異なり、本メソッドは
-    /// `self` 自身がクラス id を保持する——「勾配計算グラフ上の入力」
-    /// であることを明示するため `Op::OneHot` に `input: NodeId` として
-    /// 記録し、VJP でゼロ勾配を流す対象にする）。出力 shape は
-    /// `self.shape() ++ [num_classes]`
-    /// （[`fandhe_ai_tensor_core::one_hot_out_shape`]）。
+    /// クラス id 列を one-hot 行列へ展開する（`torch.nn.functional.one_hot`／`tf.one_hot` 相当。**非微分演算**）。
     ///
-    /// 検査順序: ①`num_classes >= 1`（違反は `AutodiffError::
-    /// InvalidArgument`。`num_classes == 0` 自体は
-    /// `one_hot_out_shape` が `ShapeError::IndexOutOfRange` を返すが、
-    /// 専用のわかりやすいメッセージを先に出す）→ ②
-    /// [`fandhe_ai_tensor_core::one_hot_out_shape`] で出力 shape を
-    /// 確定（違反は `AutodiffError::Shape`）→ ③`self` を層 1 実体化
-    /// → ④全要素が有限・整数値（`fract() == 0.0`）・
-    /// `0 <= v < num_classes` であることを検査（違反は
-    /// `InvalidArgument`。[`Self::gather`] の `index` 範囲検査と同じ
-    /// パターン）→ ⑤検証済み値を `Tensor<i32>`（`self.shape()` と同一
-    /// shape の contiguous）へ変換 → ⑥`one_hot_with_fallback`
-    /// （`Unsupported` のときのみホスト参照実装 `eval::one_hot` へ
-    /// フォールバック）→ ⑦戻り shape 再検証（`.claude/rules/
-    /// security.md` A08）→ ⑧`push_eager`。
+    /// `self` はクラス id を f32 値として保持する追跡 `Var`（整数値を f32 で表す既存方針）。
+    /// `Op::OneHot` に `input: NodeId` として記録し、VJP でゼロ勾配を流す。
+    /// 出力 shape は `self.shape() ++ [num_classes]`（[`fandhe_ai_tensor_core::one_hot_out_shape`]）。
+    ///
+    /// 検査順序（違反は `AutodiffError::InvalidArgument`、shape 違反は `AutodiffError::Shape`）:
+    /// ①`num_classes >= 1`（`num_classes == 0` は `one_hot_out_shape` も `ShapeError::IndexOutOfRange` で
+    /// 拒否するが、専用のメッセージを先に出す）→ ②出力 shape の確定 → ③`self` を層 1 実体化 →
+    /// ④全要素が有限・整数値（`fract() == 0.0`）・`0 <= v < num_classes`（[`Self::gather`] の `index` 検査と同じ）→
+    /// ⑤`Tensor<i32>`（`self.shape()` と同一 shape の contiguous）へ変換 → ⑥`one_hot_with_fallback`（`Unsupported` のときだけ `eval::one_hot`）→
+    /// ⑦戻り shape の再検証（`.claude/rules/security.md` A08）→ ⑧`push_eager`。
     pub fn one_hot(&self, num_classes: usize) -> Result<Var<'t>, AutodiffError> {
         if num_classes == 0 {
             return Err(AutodiffError::InvalidArgument(
@@ -6894,16 +6667,15 @@ impl<'t> Var<'t> {
             // 4_000_000_000`・`v = 3_500_000_000.0` は範囲検査を通過
             // するが `i32` へは収まらない）。`index` テンソルの要素型が
             // `i32`（`gather`／`scatter` と共有する index 表現）である
-            // 契約上、表現不能な値はキャスト前に明示的に拒否する
-            // （codex-review 指摘。イシュー #1755）。
+            // 契約上、表現不能な値はキャスト前に明示的に拒否する。
             //
             // `v > i32::MAX as f32` は誤り: `i32::MAX`（2147483647）は
             // f32（23bit 仮数部）で正確に表現できず最近接偶数丸めで
             // `2147483648.0`（2^31）へ切り上がる。このため `v ==
             // 2147483648.0` は等号非成立で検査を素通りし、続く
             // `v as i32` が `i32::MAX` へ saturating キャストされて
-            // 別クラスを指してしまう（codex-review／Cursor Bugbot 再指摘。
-            // イシュー #1755 PR #1827）。`f64`（52bit 仮数部）は
+            // 別クラスを指してしまう。
+            // `f64`（52bit 仮数部）は
             // `i32::MAX` を含め全 f32 有限値・全 i32 値を正確に表現
             // できるため、比較前に `f64` へ昇格して丸め誤差なく判定する。
             if v as f64 > i32::MAX as f64 {
@@ -7145,8 +6917,8 @@ impl<'t> Var<'t> {
     }
 
     /// `A^{-1}`（`A: [n,n]`）。イシュー #1621・親イシュー #1573
-    /// 「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9
-    /// 2026-09-12 追記・`docs/autodiff-linalg-design.md`。
+    /// 「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9・
+    /// `docs/autodiff-linalg-design.md`。
     ///
     /// 検査順序（`mse_loss_with` と同じ規律）: ①shape 検査（rank-2・
     /// 正方）→ ②入力実体化（層 1）→ ③`self.tape.ops().linalg_inv` を
@@ -7242,10 +7014,7 @@ impl<'t> Var<'t> {
     /// Cholesky 分解（`A: [n,n]`〈対称正定値。下三角のみ読む〉→
     /// `L: [n,n]`〈下三角、`A = L Lᵀ`〉）。イシュー #1621。非正定値は
     /// `AutodiffError::InvalidArgument(_)`（CPU 本番経路・フォールバック
-    /// とも `unify_backend_error` で同一 variant に統一済み。
-    /// codex-review 指摘の是正: 以前は逆方向〈`Backend(InvalidArgument)`〉
-    /// へ統一していたため、本番経路の数値エラーがドキュメント記載の
-    /// variant と一致しなかった）。
+    /// とも `unify_backend_error` で同一 variant）。
     pub fn cholesky(&self) -> Result<Var<'t>, AutodiffError> {
         let shape = self.shape();
         require_square(&shape, "Var::cholesky")?;
@@ -7321,8 +7090,7 @@ impl<'t> Var<'t> {
     /// イシュー #1621。`qr` と同じ多出力設計（`Op::SvdU`／
     /// `Op::SvdS`／`Op::SvdVh`）。反復が収束しない場合は
     /// `AutodiffError::InvalidArgument(_)`（CPU 本番経路・フォールバック
-    /// とも `unify_backend_error` で同一 variant に統一済み。
-    /// codex-review 指摘の是正）。
+    /// とも `unify_backend_error` で同一 variant）。
     pub fn svd(&self) -> Result<SvdVars<'t>, AutodiffError> {
         let shape = self.shape();
         if shape.len() != 2 {
@@ -7413,27 +7181,17 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// 分散（`dim` に沿った縮約。`dim: None` は全軸縮約〈スカラー〉。
-    /// `torch.var(dim, correction)` 相当。`correction`: `1` が不偏分散
-    /// （既定相当）・`0` が母分散（`tf.math.reduce_variance` 相当）。
-    /// イシュー #1723）。
+    /// 分散（`dim` に沿った縮約。`dim: None` は全軸縮約〈スカラー〉。`torch.var(dim, correction)` 相当）。
     ///
-    /// `sum`／`max`（`BackendOps` 必須メソッド）とは異なり
-    /// `BackendOps::var` は既定 `Unsupported`（`matrix_norm` と同じ
-    /// フォールバック契約）——バックエンド未実装のときのみ
-    /// `eval::var_along`（ホスト参照実装）へ切り替える。
+    /// `correction` は `1` が不偏分散、`0` が母分散（`tf.math.reduce_variance` 相当）。
+    /// `BackendOps::var` は既定 `Unsupported` で、未実装のときだけ `eval::var_along`（ホスト参照実装）へ
+    /// 切り替える（`matrix_norm` と同じフォールバック契約）。
     ///
-    /// **数値契約**: `f64` 二段計算（`.claude/rules/coding-rust.md`）。
-    /// **エラー契約**: 縮約対象の要素数 `n`（`dim=Some(axis)` は
-    /// `shape[axis]`・`dim=None` は全要素数）が `0` または
-    /// `n <= correction` の場合は [`AutodiffError::InvalidArgument`]
-    /// （`NaN`／`inf` を黙って返さない安全側の判断。PyTorch の
-    /// `NaN`／`inf` 返却とは意図的に異なる。`docs/spec/` の対象外の
-    /// 独自安全策）。巨大な shape（`broadcast_to` 由来の view 等）で
-    /// 確保上限（`isize::MAX` バイト）を超える場合は、実体化・
-    /// backend 委譲・eval フォールバックのいずれよりも前に
-    /// `AutodiffError::Shape(ShapeError::ElementCountOverflow)` を
-    /// 返す（`var_std_out_shape_checked` doc 参照。イシュー #2288）。
+    /// - 数値契約: `f64` 二段計算（`.claude/rules/coding-rust.md`）。
+    /// - エラー: 縮約対象の要素数 `n` が `0` または `n <= correction` の場合は
+    ///   [`AutodiffError::InvalidArgument`]（`NaN`／`inf` を黙って返さない独自の安全策）。
+    ///   巨大な shape で確保上限（`isize::MAX` バイト）を超える場合は、実体化・委譲・フォールバックより前に
+    ///   `ShapeError::ElementCountOverflow`（`var_std_out_shape_checked` 参照）。
     pub fn var(&self, dim: Option<usize>, correction: usize) -> Result<Var<'t>, AutodiffError> {
         let shape = self.shape();
         let out_shape = var_std_out_shape_checked(&shape, dim, correction, "Var::var")?;
@@ -7462,39 +7220,20 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
-    /// 標準偏差（`dim` に沿った縮約。`torch.std(dim, correction)`
-    /// 相当。イシュー #1723・レビュー是正）。
+    /// 標準偏差（`dim` に沿った縮約。`torch.std(dim, correction)` 相当）。
     ///
-    /// 当初 `Var::var(dim, correction)?.sqrt()`（新規 `Op` を設けない
-    /// 合成）として実装していたが、`Op::Var` の forward 値が分散を
-    /// `f32` へ downcast してから `Op::Sqrt` に渡すため、真の分散が
-    /// `f32` の範囲（有限最大値 約 `3.4e38`）を超える極端な入力（例
-    /// `[-1e20, 1e20]`。分散 `≈1e40`）で `std` 自体は `f32` で表現
-    /// 可能（`≈1.41e20`）にもかかわらず `inf` になっていた
-    /// （codex-review P2 指摘）。本メソッドは専用の `Op::Std`
-    /// （`crate::tape::Op`）ノードを直接構築し、forward・backward
-    /// とも `f64` の分散を経由してから最後に 1 回だけ `sqrt` を計算
-    /// する（`eval::std_along`／`grad::std_vjp` 参照。`Var::var` と
-    /// 異なり `BackendOps` に対応メソッドは設けない——常に
-    /// `eval::std_along`〈ホスト参照実装〉を使う。将来デバイス側
-    /// カーネルが必要になれば非破壊で追加できる）。
+    /// 専用の `Op::Std` ノードを直接構築し、forward・backward とも `f64` の分散を経由して最後に
+    /// 1 回だけ `sqrt` する（`Var::var(..).sqrt()` の合成は分散を `f32` へ downcast するため、
+    /// 真の分散が `f32` の範囲を超える入力で `std` が `inf` になる）。`BackendOps` に対応メソッドは
+    /// なく、常に `eval::std_along`（ホスト参照実装）を使う。
     ///
-    /// **数値規約**: `std` は `f64` の分散から `f64` で `sqrt` した
-    /// 値を 1 回だけ `f32` へ downcast する（`var == 0` の場合
-    /// `std == 0`）。勾配（`Op::Std` の VJP）は `std == 0`（縮約対象
-    /// が全て同値の定数列）の要素でゼロ勾配へ明示的にマスクする
-    /// （`0.0 / 0.0` の `NaN` は伝播しない）。これは PyTorch
-    /// `torch.std` backward（`std_backward`。`FunctionsManual.cpp`）が
-    /// `masked_fill_(result == 0, 0)` で行うマスクと一致する規約
-    /// （`grad::std_vjp` doc 参照）。**`Var::var(..).sqrt()`（新規
-    /// `Op` を追加しない合成）とは異なる**点に注意——その合成では
-    /// `Var::sqrt` の `y == 0` 規約により `0.0 / 0.0 = NaN` を返す。
-    ///
-    /// **エラー契約**: [`Var::var`] と同じ（縮約対象の要素数 `n` が
-    /// `0` または `n <= correction` の場合は
-    /// [`AutodiffError::InvalidArgument`]・巨大な shape で確保上限を
-    /// 超える場合は `AutodiffError::Shape(ShapeError::
-    /// ElementCountOverflow)`。イシュー #2288）。
+    /// - 数値規約: `f64` の分散から `f64` で `sqrt` した値を 1 回だけ `f32` へ downcast する。
+    ///   `var == 0` なら `std == 0`。VJP は `std == 0`（縮約対象が全て同値）の要素でゼロ勾配へマスクし、
+    ///   `0.0 / 0.0` の `NaN` を伝播しない（PyTorch `std_backward` の `masked_fill_(result == 0, 0)` と同じ。
+    ///   `grad::std_vjp` 参照）。`Var::var(..).sqrt()` では
+    ///   `Var::sqrt` の `y == 0` 規約により `NaN` になる点が異なる。
+    /// - エラー: [`Var::var`] と同じ（`n == 0` または `n <= correction` は
+    ///   [`AutodiffError::InvalidArgument`]、確保上限超過は `ShapeError::ElementCountOverflow`）。
     pub fn std(&self, dim: Option<usize>, correction: usize) -> Result<Var<'t>, AutodiffError> {
         let shape = self.shape();
         let out_shape = var_std_out_shape_checked(&shape, dim, correction, "Var::std")?;
@@ -7515,65 +7254,34 @@ impl<'t> Var<'t> {
     }
 
     /// L1 ノルム（`Σ|x_i|`・`dim` に沿った縮約。`torch.norm(p=1)`
-    /// 相当。イシュー #1723）。`Var::norm`（`pub(crate)`）への薄い
+    /// 相当）。`Var::norm`（`pub(crate)`）への薄い
     /// 委譲。
     pub fn norm_l1(&self, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
         self.norm(VectorNormOrd::L1, dim)
     }
 
     /// L2 ノルム（`√Σx_i²`・`dim` に沿った縮約。`torch.norm(p=2)`
-    /// 相当。イシュー #1723）。`Var::norm`（`pub(crate)`）への薄い
+    /// 相当）。`Var::norm`（`pub(crate)`）への薄い
     /// 委譲。
     pub fn norm_l2(&self, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
         self.norm(VectorNormOrd::L2, dim)
     }
 
-    /// [`Var::norm_l1`]／[`Var::norm_l2`] の共通実装（イシュー #1723）。
-    /// `pub(crate)` 限定とする理由: `VectorNormOrd` を引数に取る汎用版
-    /// （`norm(ord, dim)`）は spec `docs/compat-api-scope.md` §5「Tier 1
-    /// 列挙済み機能は再適用不要」の対象が `var`／`std` に限られ `norm`
-    /// は未列挙のため、facade への `VectorNormOrd` 型の新規公開面
-    /// （enum 再エクスポート）を避け、`norm_l1`／`norm_l2` の 2 つの
-    /// `pub fn`（enum を露出しない）のみを公開する（実装計画 §0「facade
-    /// 公開面」参照）。
+    /// [`Var::norm_l1`]／[`Var::norm_l2`] の共通実装。
     ///
-    /// `Var::var` と同じフォールバック契約
-    /// （`BackendOps::vector_norm` → `Unsupported` のときのみ
-    /// `eval::vector_norm_along`）。空縮約（`n == 0`）は
-    /// [`AutodiffError::InvalidArgument`]。
+    /// `pub(crate)` 限定なのは、`VectorNormOrd` の enum を facade の公開面へ露出させず、
+    /// `norm_l1`／`norm_l2` の 2 つだけを公開するため
+    /// （`docs/compat-api-scope.md` §5「Tier 1 列挙済み機能は再適用不要」の対象は `var`／`std` で、`norm` は未列挙）。
     ///
-    /// **空縮約判定を確保前検査より先に行う（codex-review P1 是正・
-    /// イシュー #2287）**: 空縮約（`n == 0`）の判定は、確保前のバイト数
-    /// 上限検査（`checked_bytes_for`）より**前**に行う。`out_shape` は
-    /// `dim` で指定した縮約対象軸を取り除いた形状のため、縮約対象軸の
-    /// 長さが 0（空縮約）であっても、`broadcast_to` 由来の巨大な他軸を
-    /// 持つ `out_shape` になりうる（例: `shape=[1, 0]` を `[1usize <<
-    /// 61, 0]` へ broadcast し `dim=Some(1)` を渡すと、縮約対象軸
-    /// `shape[1] == 0` で空縮約だが `out_shape == [1usize << 61]` は
-    /// 確保前検査で拒否される桁）。`checked_bytes_for(&out_shape)` を
-    /// 空縮約判定より先に呼ぶと、この場合に従来契約の
-    /// `AutodiffError::InvalidArgument` ではなく確保前検査由来の
-    /// `ShapeError::ElementCountOverflow` を返してしまい、空縮約
-    /// エラー契約を破る。空縮約なら確保前検査を経由せずに
-    /// `InvalidArgument` を返し、非空縮約の場合にのみ確保前検査へ進む。
-    ///
-    /// 空縮約判定自体（`dim=None` の全軸走査を含む）は要素の積を計算
-    /// せず「いずれかの軸が 0 か」を線形走査で判定するため、`usize` の
-    /// 乗算オーバーフローを経由しない（0 を含む積は必ず 0 になり
-    /// オーバーフローしないが、判定のためだけに積を計算する意味が
-    /// ないため積算自体を行わない）。
-    ///
-    /// **確保前のバイト数上限検査（`checked_bytes_for`。イシュー
-    /// #2287）**: 小さなストレージを巨大な shape へ `broadcast_to`
-    /// した view を渡すと、`materialize_fallible`（実体化）・
-    /// `BackendOps::vector_norm` 委譲・`eval::vector_norm_along`
-    /// フォールバックのいずれも無検査で `Vec` を確保するため、
-    /// capacity overflow panic になりうる（本番経路 panic 禁止規約
-    /// `.claude/rules/coding-rust.md`・REQ-8）。空縮約判定の直後・
-    /// 非空縮約の場合に限り、入力 shape・`out_shape` の両方を検査する
-    /// ことで、後続のあらゆる分岐（backend 委譲・eval フォールバック・
-    /// VJP）を一律に守る（`reduce_ops::ensure_alloc_fits_f32` と同じ
-    /// 契約。`crate::reduce_ops` モジュール doc 参照）。
+    /// - フォールバック: `Var::var` と同じ（`BackendOps::vector_norm` が `Unsupported` のときだけ
+    ///   `eval::vector_norm_along`）。
+    /// - エラー: 空縮約（`n == 0`）は [`AutodiffError::InvalidArgument`]。
+    /// - 判定順序: 空縮約の判定を確保前のバイト数上限検査（`checked_bytes_for`）より先に行う。
+    ///   `out_shape` は `broadcast_to` 由来で巨大になりうるため、検査を先にすると空縮約でも
+    ///   `ShapeError::ElementCountOverflow` を返してエラー契約を破る。判定は積を取らず線形走査で行う。
+    /// - 確保前検査: 非空縮約の場合に限り入力 shape と `out_shape` を検査し、後続の全分岐を守る
+    ///   （巨大 shape の確保は capacity overflow panic になりうる。`.claude/rules/coding-rust.md`・
+    ///   REQ-8。`reduce_ops::ensure_alloc_fits_f32` と同じ契約）。
     pub(crate) fn norm(
         &self,
         ord: VectorNormOrd,
@@ -7674,8 +7382,7 @@ fn require_positive_dims(d: usize, hidden: usize, op_name: &str) -> Result<(), A
 /// `require_positive_dims` の `hidden == 0` 検査を通過したまま
 /// `hidden` が `usize::MAX` 近傍になりうる。`4 * hidden`／`3 * hidden`
 /// を未検証のまま比較・`narrow` 幅へ使うと overflow により期待幅が
-/// 周回し、不正な形状を誤って受理してしまう（イシュー #1647
-/// codex-review P1 指摘）。
+/// 周回し、不正な形状を誤って受理してしまう。
 fn checked_gate_width(gates: usize, hidden: usize) -> Result<usize, AutodiffError> {
     gates.checked_mul(hidden).ok_or_else(|| {
         AutodiffError::InvalidArgument(format!(
@@ -7791,62 +7498,25 @@ fn require_square(shape: &[usize], op_name: &str) -> Result<usize, AutodiffError
     Ok(shape[0])
 }
 
-/// [`Var::var`]／[`Var::std`] 共通の出力 shape 算出・エラー検査
-/// （イシュー #1723 レビュー是正で重複を統合）。`reduce_out_shape` で
-/// 出力 shape を求めたうえで、縮約対象の要素数 `n`（`dim=Some(axis)`
-/// は `shape[axis]`・`dim=None` は全要素数）が `0` または
-/// `n <= correction` の場合は [`AutodiffError::InvalidArgument`] を
-/// 返す（`NaN`／`inf` を黙って返さない安全側の判断。PyTorch の
-/// `NaN`／`inf` 返却とは意図的に異なる。`docs/spec/` の対象外の
-/// 独自安全策）。`op_name` はエラーメッセージに埋め込む呼び出し元の
-/// 演算名（`"Var::var"`／`"Var::std"`）。
+/// [`Var::var`]／[`Var::std`] 共通の出力 shape 算出・エラー検査。
 ///
-/// **判定順序（空縮約・自由度不足 → 確保前検査。イシュー #2287・
-/// #2288。`Var::norm` の同種是正〈PR #2332〉と同じ理由）**: 空縮約
-/// （`n == 0`）・自由度不足（`n <= correction`）の判定を、確保前の
-/// バイト数上限検査（[`checked_bytes_for`]）より**前**に行う。
-/// `out_shape` は `dim` で指定した縮約対象軸を取り除いた形状のため、
-/// 縮約対象軸の長さが小さくても（あるいは 0 でも）、`broadcast_to`
-/// 由来の巨大な他軸を持つ `out_shape` になりうる（例:
-/// `shape=[1, 1]` を `[1usize << 61, 1]` へ broadcast し
-/// `dim=Some(1)`・`correction=1` を渡すと、縮約対象軸 `shape[1] == 1`
-/// は自由度不足（`n=1 <= correction=1`）だが `out_shape == [1usize <<
-/// 61]` は確保前検査で拒否される桁）。確保前検査を先に呼ぶと、この
-/// 場合に従来契約の `AutodiffError::InvalidArgument`（自由度不足）
-/// ではなく確保前検査由来の `ShapeError::ElementCountOverflow` を
-/// 返してしまい、既存のエラー契約を破る。よって
-/// 空縮約・自由度不足のいずれかに該当する場合は確保前検査を経由せず
-/// `InvalidArgument` を返し、いずれにも該当しない場合にのみ確保前
-/// 検査へ進む。
+/// 縮約対象の要素数 `n`（`dim=Some(axis)` は `shape[axis]`・`dim=None` は全要素数）が
+/// `0` または `n <= correction` の場合は [`AutodiffError::InvalidArgument`] を返す
+/// （`NaN`／`inf` を黙って返さない安全側の判断で、PyTorch とは意図的に異なる）。
+/// `op_name` はエラーメッセージに埋め込む演算名。
 ///
-/// `n`（`dim=None` の全要素数）は `shape.iter().product()`（無検査の
-/// 乗算）ではなく `checked_mul` で計算する——`Tensor` の不変条件
-/// （`broadcast_to`／`new` が `checked_numel` を通す）により現状は
-/// overflow しないが、本関数は shape を直接受け取るため防御的に
-/// checked 化する。overflow した場合は自由度不足になりえない
-/// （`n` が有限の `correction` を必ず超える）桁のため、その場で
-/// `ElementCountOverflow` を返す（いずれにせよ後続の確保前検査でも
-/// 拒否される）。
-///
-/// **確保前のバイト数上限検査（`checked_bytes_for`。イシュー
-/// #2287・#2288）**: 小さなストレージを巨大な shape へ
-/// `broadcast_to` した view を渡すと、`materialize_fallible`
-/// （実体化）・`BackendOps::var` 委譲・`eval::var_along`／
-/// `std_along`（内部で `eval::var_f64_along` の `Vec<f64>` 中間
-/// バッファを確保する）フォールバック・VJP（`grad::var_vjp`／
-/// `std_vjp`）のいずれも無検査で `Vec` を確保するため、capacity
-/// overflow panic になりうる（本番経路 panic 禁止規約
-/// `.claude/rules/coding-rust.md`・REQ-8）。入力 shape は `f32` 換算
-/// （`materialize_fallible`・VJP の入力サイズ `f32` バッファを守る）、
-/// 出力 shape は `f64` 換算（`eval::var_f64_along` の `Vec<f64>` 中間
-/// バッファを守る。`f64` 検査は `f32` 換算の出力検査を包含する）で
-/// それぞれ検査する——`Var::norm`（`f32` のみで足りる。中間バッファが
-/// `f32` のため）との差分は、`var`／`std` が `eval` 側に `f64` の
-/// 中間バッファを持つ点である。`backend-cpu::reduction::var` 自体は
-/// `f64` の中間バッファを `Vec` として確保しない（出力要素ごとの
-/// スタックローカル `f64` アキュムレータのみ）ため、backend-cpu 側の
-/// 確保前検査は `f32` 換算の `checked_alloc_numel_f32` のみで足りる
-/// （`crates/backend-cpu/src/reduction.rs::var` 参照）。
+/// - 判定順序: 空縮約・自由度不足を、確保前のバイト数上限検査（`checked_bytes_for`）より先に判定する。
+///   `out_shape` は `broadcast_to` 由来で巨大になりうるため、検査を先にすると自由度不足でも
+///   `ShapeError::ElementCountOverflow` を返してエラー契約を破る。
+/// - `n`（`dim=None` の全要素数）は無検査の乗算ではなく `checked_mul` で求める（`Tensor` の不変条件により
+///   現状は overflow しないが、shape を直接受け取るため防御的に checked 化）。overflow 時は自由度不足に
+///   なりえない桁のため、その場で `ElementCountOverflow`。
+/// - 確保前検査: 巨大 shape へ `broadcast_to` した view は後続の確保が capacity overflow panic に
+///   なりうる（`.claude/rules/coding-rust.md`・REQ-8）。入力は `f32` 換算、出力は
+///   `eval::var_f64_along` の `Vec<f64>` 中間バッファを守る `f64` 換算で検査する（`f64` 検査は `f32` 換算の
+///   出力検査を包含する）。`Var::norm` は中間バッファが `f32` のため `f32` のみで足りる。
+///   `backend-cpu::reduction::var` は `f64` 中間バッファを `Vec` で確保しない（出力要素ごとのスタックローカル
+///   アキュムレータのみ）ため、backend-cpu 側の確保前検査は `checked_alloc_numel_f32` のみで足りる。
 fn var_std_out_shape_checked(
     shape: &[usize],
     dim: Option<usize>,
@@ -7962,12 +7632,10 @@ fn verify_shape(actual: &[usize], expected: &[usize]) -> Result<(), AutodiffErro
 /// InvalidArgument(_)`（特異行列・非正定値・非収束のいずれか）は
 /// `eval::linalg`（ホスト参照実装。`Unsupported` 時のフォールバック
 /// 経路）が返す `AutodiffError::InvalidArgument(_)` と同一 variant に
-/// 揃える——以前は逆方向（フォールバック側を `Backend(InvalidArgument)`
-/// へ包む）へ統一していたため、`fandhe_ai::tape()`（CPU 本番経路）を
-/// 使う呼び出し元が公開ドキュメントどおり `AutodiffError::
-/// InvalidArgument` を照合しても本番経路の数値エラーを捕捉できない
-/// 不整合があった（codex-review 指摘。再試行はしない・エラー内容は
-/// そのまま伝播するのみ）。`InvalidArgument` 以外の `BackendError`
+/// 揃える。フォールバック側を `Backend(InvalidArgument)` へ包むと、
+/// `fandhe_ai::tape()`（CPU 本番経路）の呼び出し元が公開ドキュメントどおり
+/// `AutodiffError::InvalidArgument` を照合しても本番経路の数値エラーを
+/// 捕捉できない（再試行はしない・エラー内容はそのまま伝播するのみ）。`InvalidArgument` 以外の `BackendError`
 /// （`Unsupported`〈本関数の呼び出し元では既に分岐済み〉・
 /// `ShapeMismatch` 等）は意味を変えず `AutodiffError::Backend(_)` の
 /// まま伝播する。
@@ -8036,7 +7704,7 @@ mod linear_act_tests {
     use super::*;
     use crate::tape::Tape;
 
-    /// codex-review 指摘（PR #1079・discussion_r3889050931）の実測検証:
+    /// 実測検証:
     /// `linear_act` は bias が `[n]`（`weight` の列数）と厳密一致しない
     /// broadcast 可能な shape（ここでは `[1, n]`）でも `ShapeMismatch` を
     /// 返さず、`matmul` → `add`（NumPy 互換ブロードキャスト）→ `relu` の
@@ -8124,7 +7792,7 @@ mod linear_act_tests {
         ));
     }
 
-    /// codex-review 指摘（PR #2000）の回帰テスト: `bias` が
+    /// 回帰テスト: `bias` が
     /// `gemm_out_shape` の結果（`out_shape`）を「拡張」するブロード
     /// キャスト（`input=[1,2]`・`weight=[2,1]`・`bias=[2,1]`。
     /// `out_shape` は `[1,1]` だが `bias` との NumPy 互換ブロードキャスト
@@ -8153,19 +7821,14 @@ mod linear_act_tests {
         assert!(matches!(err, crate::error::AutodiffError::Shape(_)));
     }
 
-    // 低精度 Linear forward（イシュー #1960）の成功経路テスト
-    // （codex-review 指摘・PR #2000 discussion_r3889050931 対応）。
-    // 上記 `..._without_typed_ops_returns_unsupported` は accessor 不在の
-    // fail-closed 経路のみを検証しており、①丸めを伴う forward、②低精度
-    // 出力による ReLU マスク、③f32 master 値を使う backward という
-    // 成功経路の 3 契約（`docs/autodiff-low-precision-linear-design.md`
-    // §1・§2）が未検証だった。以下はそれを埋める「bit 一致オラクル
-    // テスト」（同 doc §1 が言及する検証手段の実体）。
+    // 低精度 Linear forward の成功経路テスト。上記 `..._without_typed_ops_returns_unsupported` は
+    // accessor 不在の fail-closed 経路のみを検証する。以下は成功経路の 3 契約（①丸めを伴う forward、
+    // ②低精度出力による ReLU マスク、③f32 master 値を使う backward。
+    // `docs/autodiff-low-precision-linear-design.md` §1・§2）を検証する「bit 一致オラクルテスト」。
 
     // `half::f16`／`half::bf16` は `fandhe_ai_tensor_core` の再エクスポート
     // 経由で参照する（本クレートの `half` への直接 Cargo 依存は追加しない。
-    // codex-review 指摘対応・PR #2000 discussion 参照。`tensor-core::lib.rs`
-    // の `pub use half::{bf16, f16};` doc comment 参照）。
+    // `tensor-core::lib.rs` の `pub use half::{bf16, f16};` doc comment 参照）。
     use fandhe_ai_tensor_core::{bf16, f16};
 
     /// `TypedOps<half::f16>`／`TypedOps<half::bf16>` の実装契約
@@ -8814,12 +8477,9 @@ mod host_view_tests {
     use super::*;
     use crate::tape::Tape;
 
-    /// P1 是正の回帰テスト（イシュー #1335 codex-review 指摘）: `host_view()`
-    /// が返す `VarHostView` を保持したまま同じ `Tape` へノード追加演算
+    /// 回帰テスト: `host_view()` が返す `VarHostView` を保持したまま同じ `Tape` へノード追加演算
     /// （`add`）を呼んでも `RefCell` の二重可変借用 panic が起きないこと
-    /// を確認する。是正前は `Ref<'a, [f32]>` をそのまま保持していたため
-    /// `x.add(&x)` の `push_lazy` 内 `borrow_mut()` が panic していた
-    /// （指摘の再現手順そのもの）。
+    /// （`Ref<'a, [f32]>` を保持すると `x.add(&x)` の `push_lazy` 内 `borrow_mut()` が panic する）。
     #[test]
     fn host_view_does_not_panic_when_tape_op_follows() {
         let tape = Tape::new();
@@ -8864,11 +8524,10 @@ mod batch_norm_empty_axis_huge_spatial_tests {
     use super::*;
     use crate::tape::Tape;
 
-    /// Cursor Bugbot 指摘（PR #1874・イシュー #1732 fix ループ）の回帰
-    /// テスト: rank-4 `[N=0, C, H=usize::MAX, W=2]` は `H*W` 単体では
+    /// 回帰テスト: rank-4 `[N=0, C, H=usize::MAX, W=2]` は `H*W` 単体では
     /// `usize` オーバーフローするが、`N=0` により `x` 全体は要素数 0 の
-    /// 有効な空テンソルである。`batch_norm_layout`（`ops_shape.rs`）の
-    /// 修正により `ElementCountOverflow` で誤って拒否されず、
+    /// 有効な空テンソルである。`batch_norm_layout`（`ops_shape.rs`）が
+    /// `ElementCountOverflow` で誤って拒否せず、
     /// `batch_norm_infer`（eval モード）は空出力を返すことを確認する。
     #[test]
     fn batch_norm_infer_accepts_empty_leading_axis_with_huge_spatial() {
