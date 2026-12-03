@@ -1,82 +1,47 @@
-//! タイル→SM 割り当てスウィズル（イシュー #499）のホスト側純関数群。
+//! タイル→SM 割り当てスウィズル（#499）のホスト側純関数群。
 //!
-//! GEMM ブロックグリッド（`kernels_mma::MMA_F16` の `blockIdx.y x blockIdx.x`
-//! = `num_m_blocks x num_n_blocks`）を、CUDA が既定で割り当てる線形順序
-//! （`blockIdx.y * gridDim.x + blockIdx.x`。行優先で N 方向を先に辿る）から
-//! 「M 方向を `group_width` 個ずつグルーピングし、各グループ内で N を先に
-//! 全走査してから次の M グループへ移る」順序へ並べ替える。同一グループ内の
-//! `group_width` 個の SM ブロックが同じ B タイル（N 位置固定）を短時間の
-//! うちに読むため、L2 キャッシュ上の B タイル再利用が高まる（DeepGEMM
-//! `get_swizzled_block_idx` 同型。MLX にも shift/mask 式の同種機構が
-//! あるが classic 経路では無効化されたままで未実証。実装計画 1 節「背景・
-//! 目的」参照）。
+//! GEMM ブロックグリッド（`kernels_mma::MMA_F16` の `blockIdx.y x blockIdx.x` = `num_m_blocks x
+//! num_n_blocks`）を、CUDA が既定で割り当てる線形順序（`blockIdx.y * gridDim.x + blockIdx.x`。行優先で
+//! N 方向を先に辿る）から「M 方向を `group_width` 個ずつグルーピングし、各グループ内で N を先に全走査
+//! してから次の M グループへ移る」順序へ並べ替える。同一グループ内の `group_width` 個の SM ブロックが
+//! 同じ B タイル（N 位置固定）を短時間のうちに読むため、L2 上の B タイル再利用が高まる
+//! （DeepGEMM `get_swizzled_block_idx` 同型。MLX にも shift/mask 式の同種機構があるが classic 経路では
+//! 無効化されたままで未実証。実装計画 1 節「背景・目的」参照）。
 //!
-//! 本モジュールはホスト側の**参照実装**であり、`kernels_mma.rs::
-//! mma_f16_source_with_swizzle` が生成する CUDA C++ 側の同一整数式と
-//! 単一真実源の関係にはない（カーネル側は独立した文字列として保持する
-//! ため、二重管理の不一致はテスト（`kernels_mma.rs` のソース検査・
-//! `gemm_mma.rs` の実機 bit 一致テスト）で機械検出する）。実際の GPU
-//! 実行（NVRTC コンパイル・カーネル起動）へは、本モジュールの関数自体は
-//! 到達しない（[`swizzled_block_idx`] は本ファイルの単体テストのみが
-//! 呼ぶ参照実装）。
+//! 本モジュールはホスト側の**参照実装**であり、`kernels_mma.rs::mma_f16_source_with_swizzle` が生成する
+//! CUDA C++ 側の同一整数式とは単一真実源の関係にない（カーネル側は独立した文字列として保持するため、
+//! 不一致は `kernels_mma.rs` のソース検査・`gemm_mma.rs` の実機 bit 一致テストで機械検出する）。
+//! [`swizzled_block_idx`] は本ファイルの単体テストだけが呼ぶ参照実装で、GPU 実行には到達しない。
 //!
-//! [`select_swizzle_group_width`] はイシュー #740 で一時
-//! `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ）へ本番結線
-//! したが、PR #758 レビュー指摘（採用基準未達・事前確認未実施・本
-//! モジュールが依拠する SM 数入力の誤り）により差し戻された。イシュー
-//! #775 で 2026-08-20 GB10 実機再計測（4096: base 34.4089 → swizzle(動的
-//! g8) 54.3055 TFLOPS・×1.578。512/1024/2048 は ×0.979〜0.992）を根拠に、
-//! **サイズ条件付き適用**（[`should_apply_swizzle`]。総タイル数
-//! `num_m_blocks * num_n_blocks >= SWIZZLE_APPLY_TILE_COUNT_THRESHOLD` の
-//! 場合のみ）ロジックを実装したが、結線前必須確認〈レジスタスピル・bit
-//! 一致・parity 非後退・実測〉が GB10 実機到達可能なセッションで未実施
-//! だったため、当初は実機検証専用の opt-in 入口
-//! `gemm_mma.rs::CudaMmaGemm::new_with_size_conditional_swizzle`
-//! （`internal-diagnostics` feature 限定）からのみ `launch_f16` へ到達
-//! するよう限定していた。イシュー #782 で 2026-08-21 の GB10 実機再計測
-//! （A/B 実測・bit 一致の 2 項目を解消。parity 非後退・結線後
-//! `cuda_floor_bench` 実測・レジスタスピル確認は当初「マージ後確認可」の
-//! 未解消事項として残っていたが、PR #784 codex-review 指摘への対応として
-//! 結線済みコード自身に対するマージ前検証（2026-08-21・DGX Spark GB10
-//! 実機）で全項目解消済み。`docs/perf/cuda-gemm-swizzle-ab.md` §6.3 参照）を
-//! 根拠にユーザー承認のもと `gemm_mma.rs::CudaMmaGemm::new`（本番既定
-//! コンストラクタ）へ結線した。したがって [`select_swizzle_group_width`]
-//! は通常ビルド（feature 指定なし）でも `new` から到達可能である。
+//! [`select_swizzle_group_width`] は、サイズ条件付き適用ロジック（[`should_apply_swizzle`]。総タイル数
+//! `num_m_blocks * num_n_blocks >= SWIZZLE_APPLY_TILE_COUNT_THRESHOLD` の場合のみ）とともに
+//! `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ）へ結線済みで、通常ビルド（feature 指定なし）でも
+//! `new` から到達可能である。根拠は GB10 実機の A/B 計測（4096 で ×1.578。512/1024/2048 は ×0.979〜0.992）と、
+//! 結線済みコード自身に対するマージ前検証（A/B 実測・bit 一致・parity 非後退・`cuda_floor_bench` 実測・
+//! レジスタスピル確認）で、`docs/perf/cuda-gemm-swizzle-ab.md` §6.3 に記録されている。
 
 /// グルーピング幅の選択候補（DeepGEMM 同型の 2 候補。実装計画 1 節）。
 ///
-/// 呼び出し元（[`select_swizzle_group_width`]）はイシュー #782 で
-/// `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・feature 非
-/// 依存）から到達可能になった（本ファイル冒頭コメント参照）ため、通常
-/// ビルド（feature 指定なし）でも到達する。
+/// 呼び出し元（[`select_swizzle_group_width`]）は `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・
+/// feature 非依存）から到達可能なため、通常ビルド（feature 指定なし）でも到達する（本ファイル冒頭コメント参照）。
 const GROUP_WIDTH_CANDIDATES: [u32; 2] = [8, 16];
 
 /// グルーピング幅 `g` を仮定した場合の L2 footprint 近似コスト
-/// （`usage = g * block_m + ceil_div(num_sms, g) * block_n`。実装計画 1
-/// 節受け入れ基準 1 項）。
+/// （`usage = g * block_m + ceil_div(num_sms, g) * block_n`）。
 ///
-/// 本モジュールの remap（[`swizzled_block_idx`]）は **M 方向**を
-/// `group_width` 個ずつグルーピングし、各グループ内で N を先に全走査する
-/// 方式（本ファイル冒頭コメント参照）。1 グループに属する連続
-/// `group_width` 個の SM ブロックは同じ N（B タイル。`block_n` 幅）を
-/// 共有し M（A タイル。`block_m` 幅）だけが異なるため、footprint は
-/// 「1 グループ内で異なる `group_width` 個の A タイル」= `g * block_m` と
-/// 「同時に活性な `ceil_div(num_sms, g)` グループそれぞれが専有する 1 個の
-/// B タイル」= `ceil_div(num_sms, g) * block_n` の和になる。DeepGEMM の
-/// `get_swizzled_block_idx` 選択式はグルーピング軸が逆（N 方向グルーピング
-/// のため `g * block_n + ceil_div(num_sms, g) * block_m`）であり、本方式
-/// （M 方向グルーピング）へそのまま流用すると軸が入れ替わってしまう点に
-/// 注意（Bugbot 指摘・PR #667 レビュー是正）。
+/// 本モジュールの remap（[`swizzled_block_idx`]）は **M 方向**を `group_width` 個ずつグルーピングし、
+/// 各グループ内で N を先に全走査する。1 グループの連続 `group_width` 個の SM ブロックは同じ N
+/// （B タイル。`block_n` 幅）を共有し M（A タイル。`block_m` 幅）だけが異なるため、footprint は
+/// 「1 グループ内で異なる `group_width` 個の A タイル」= `g * block_m` と「同時に活性な
+/// `ceil_div(num_sms, g)` グループそれぞれが専有する 1 個の B タイル」= `ceil_div(num_sms, g) * block_n`
+/// の和になる。DeepGEMM の `get_swizzled_block_idx` 選択式はグルーピング軸が逆（N 方向。
+/// `g * block_n + ceil_div(num_sms, g) * block_m`）なので、そのまま流用すると軸が入れ替わる点に注意。
 ///
-/// 全項を `u64` で計算し、`u32` 同士の乗算オーバーフロー（`block_n`・
-/// `num_sms` は実測値だが、桁溢れを事前に排除しておくことで呼び出し側の
-/// 追加検証を不要にする。REQ-8 の「境界検査を省略しない」精神を数値計算
-/// 側にも適用した安全側の実装）。
+/// 全項を `u64` で計算し、`u32` 同士の乗算オーバーフローを事前に排除して呼び出し側の追加検証を不要にする
+/// （REQ-8 の「境界検査を省略しない」精神を数値計算側にも適用した安全側の実装）。
 ///
-/// 呼び出し元（[`select_swizzle_group_width`]）はイシュー #782 で
-/// `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・feature 非
-/// 依存）から到達可能になったため、通常ビルド（feature 指定なし）でも
-/// 到達する。
+/// 呼び出し元（[`select_swizzle_group_width`]）は `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・
+/// feature 非依存）から到達可能なため、通常ビルド（feature 指定なし）でも到達する。
 fn swizzle_group_usage(num_sms: u32, block_m: u32, block_n: u32, group_width: u32) -> u64 {
     let (num_sms, block_m, block_n, group_width) = (
         u64::from(num_sms),
@@ -87,27 +52,16 @@ fn swizzle_group_usage(num_sms: u32, block_m: u32, block_n: u32, group_width: u3
     group_width * block_m + num_sms.div_ceil(group_width.max(1)) * block_n
 }
 
-/// `num_sms`（SM 数）・ブロックタイル寸法（`block_m`/`block_n`）から
-/// グルーピング幅を動的に選ぶ（候補 `{8, 16}` に対し
-/// [`swizzle_group_usage`] を最小化する候補を採用。実装計画 1 節受け入れ
-/// 基準 1 項）。
+/// `num_sms`（SM 数）・ブロックタイル寸法（`block_m`/`block_n`）からグルーピング幅を動的に選ぶ
+/// （候補 `{8, 16}` に対し [`swizzle_group_usage`] を最小化する候補を採用）。
 ///
-/// 同値の場合は小さい方（`8`）を採用する（安全側: グルーピング幅が
-/// 小さいほど 1 グループが専有する SM 数・L2 footprint が小さく、
-/// 効果が過大に振れるリスクが低い）。
+/// 同値の場合は小さい方（`8`）を採用する（グルーピング幅が小さいほど 1 グループが専有する SM 数・
+/// L2 footprint が小さく、効果が過大に振れるリスクが低い安全側）。
 ///
-/// 呼び出し文脈: イシュー #775 でサイズ条件付き適用ロジックを実装した
-/// 当初は `gemm_mma.rs::CudaMmaGemm::new_with_size_conditional_swizzle`
-/// （`internal-diagnostics` feature 限定・実機検証専用 opt-in 入口）が、
-/// swizzle 変種カーネルをコンパイルする際のグルーピング幅決定にこの関数を
-/// 使っていた（`device.multiprocessor_count()` 実測値ベース。本ファイル
-/// 冒頭コメント参照）。イシュー #782 で結線前必須確認が GB10 実機ゲート
-/// （2026-08-21）で解消したことを根拠に、本番既定コンストラクタ
-/// `gemm_mma.rs::CudaMmaGemm::new` へ同ロジックを昇格したため、現在は
-/// `new`（feature 非依存・常時到達可能）が直接この関数を呼ぶ。診断用
-/// ラッパー `lib.rs::diagnostics::mma_swizzle_group_width`
-/// （`internal-diagnostics` feature 経由。`examples/gemm_mma_swizzle_
-/// bench.rs` の A/B 計測用）からも引き続き呼ばれる。
+/// 呼び出し文脈: 本番既定コンストラクタ `gemm_mma.rs::CudaMmaGemm::new`（feature 非依存・常時到達可能）が
+/// `device.multiprocessor_count()` の実測値でこの関数を直接呼ぶ。診断用ラッパー
+/// `lib.rs::diagnostics::mma_swizzle_group_width`（`internal-diagnostics` feature 経由。
+/// `examples/gemm_mma_swizzle_bench.rs` の A/B 計測用）からも呼ばれる。
 pub fn select_swizzle_group_width(num_sms: u32, block_m: u32, block_n: u32) -> u32 {
     let mut best = GROUP_WIDTH_CANDIDATES[0];
     let mut best_usage = swizzle_group_usage(num_sms, block_m, block_n, best);
@@ -121,41 +75,25 @@ pub fn select_swizzle_group_width(num_sms: u32, block_m: u32, block_n: u32) -> u
     best
 }
 
-/// 線形ブロック index（CUDA が割り当てる既定順序
-/// `blockIdx.y * gridDim.x + blockIdx.x`。`num_m_blocks x num_n_blocks`
-/// グリッドを行優先で N 方向を先に辿る順序）を、`group_width` 個の M
-/// ブロックごとにグルーピングした順序へ remap し、`(m_block, n_block)`
-/// を返す（本ファイル冒頭コメント参照）。
+/// 線形ブロック index（CUDA の既定順序 `blockIdx.y * gridDim.x + blockIdx.x`）を、`group_width` 個の M ブロック
+/// ごとにグルーピングした順序へ remap し、`(m_block, n_block)` を返す（本ファイル冒頭コメント参照）。
 ///
 /// # 全単射性・端数処理
 ///
-/// `num_m_blocks` が `group_width` で割り切れない場合、末尾グループは
-/// `num_m_blocks % group_width`（`remainder`）個の M ブロックのみを持つ
-/// グループへ縮小する（実装計画 1 節受け入れ基準 2 項「端数グループは
-/// グループ幅を縮めて処理し、任意グリッド寸法で全単射になる方式。2 の
-/// べき乗制約なし」）。この方式により `group_width` に対する整除性の
-/// 事前条件を課さずに `0..num_m_blocks*num_n_blocks` から
-/// `(0..num_m_blocks) x (0..num_n_blocks)` への全単射が任意の
-/// `num_m_blocks`/`num_n_blocks`/`group_width`（いずれも `>= 1`）で成立
-/// する（網羅テスト `swizzle_remap_is_bijective_over_grid` が機械検査）。
+/// `num_m_blocks` が `group_width` で割り切れない場合、末尾グループは `num_m_blocks % group_width`（`remainder`）
+/// 個の M ブロックだけを持つ縮小グループとして処理する。これで整除性の事前条件なしに、任意の
+/// `num_m_blocks`/`num_n_blocks`/`group_width`（いずれも `>= 1`）で `0..num_m_blocks*num_n_blocks` から
+/// `(0..num_m_blocks) x (0..num_n_blocks)` への全単射が成立する（`swizzle_remap_is_bijective_over_grid` が検査）。
 ///
 /// # panic 契約
 ///
-/// `debug_assert!` のみで境界を検査する（外部入力を直接受けず、下記
-/// 「呼び出し文脈」の呼び出し元がいずれも既に妥当性を保証した値のみを
-/// 渡すため `Result` 化はオーバーヘッドと判断）。
+/// `debug_assert!` のみで境界を検査する（外部入力を直接受けず、呼び出し元が妥当な値だけを渡すため）。
 ///
 /// # 呼び出し文脈（生産経路からは到達しない参照実装）
 ///
-/// 本関数は `kernels_mma.rs::mma_f16_source_with_swizzle` が生成する
-/// CUDA C++ 側の remap 式（本ファイル冒頭コメント「ホスト側の参照実装」
-/// 節参照）と同一設計を Rust で独立に再実装したものであり、GPU 実行
-/// 経路（`gemm_mma.rs::CudaMmaGemm::new_with_swizzle`）から直接呼ばれる
-/// ことはない（呼ばれるのは生成された CUDA 文字列であり、この Rust
-/// 関数そのものではない）。呼び出し元は本ファイル末尾の全単射性検査
-/// テスト（`swizzle_remap_is_bijective_over_grid` 等）のみであり、
-/// カーネル側の同一式との不一致は別経路（`kernels_mma.rs` のソース検査・
-/// `gemm_mma.rs` の実機 bit 一致テスト）で検出する。
+/// `kernels_mma.rs::mma_f16_source_with_swizzle` が生成する CUDA C++ 側の remap 式と同一設計を Rust で独立に
+/// 再実装したもので、GPU 実行経路からは呼ばれない。呼び出し元は本ファイル末尾の全単射性検査テストのみで、
+/// カーネル側の式との不一致は `kernels_mma.rs` のソース検査・`gemm_mma.rs` の実機 bit 一致テストで検出する。
 #[allow(dead_code)]
 // 上記のとおり生産経路からの呼び出しを持たない意図的な設計（remap
 // アルゴリズムの正しさをテストで独立検証するための参照実装）のため、
@@ -201,31 +139,20 @@ pub fn swizzled_block_idx(
 
 /// swizzle 適用の閾値（総ブロックタイル数。`num_m_blocks * num_n_blocks`）。
 ///
-/// イシュー #775 の 2026-08-20 GB10 実機 A/B 計測（`docs/perf/
-/// cuda-gemm-swizzle-ab.md` §6）で、M=N=K=4096（`num_m_blocks=64・
-/// num_n_blocks=32`。`kernels_mma::MMA_BM=64`/`MMA_BN=128` 単位。総タイル数
-/// 2048）が ×1.578（base 34.4089 → swizzle 54.3055 TFLOPS）の改善を安定
-/// 再現した一方、M=N=K=2048（`num_m_blocks=32・num_n_blocks=16`。総タイル数
-/// 512）は ×0.992（中立〜微減）だった。実測で改善を確認した点（総タイル数
-/// 2048）以上のみ適用する保守的な閾値とし、実測点未満（512〜2048 側）へは
-/// 外挿しない（`should_apply_swizzle` 参照）。
+/// GB10 実機 A/B 計測（`docs/perf/cuda-gemm-swizzle-ab.md` §6）で、M=N=K=4096（`num_m_blocks=64・
+/// num_n_blocks=32`。`kernels_mma::MMA_BM=64`/`MMA_BN=128` 単位。総タイル数 2048）は ×1.578
+/// （base 34.4089 → swizzle 54.3055 TFLOPS）の改善を安定再現した一方、M=N=K=2048（総タイル数 512）は
+/// ×0.992（中立〜微減）だった。改善を確認した点（総タイル数 2048）以上のみ適用する保守的な閾値とし、
+/// 実測点未満へは外挿しない（`should_apply_swizzle` 参照）。
 ///
-/// **非正方形形状は本閾値だけでは判定しない（PR #784 codex-review P1 是正）**:
-/// 上記実測点はいずれも正方形形状（M=N=K）であり、本閾値は総ブロックタイル数
-/// `num_m_blocks * num_n_blocks` のみで判定するためアスペクト比を考慮しない。
-/// したがって M=32768, N=512（総タイル数 32768/64 * 512/128 = 512*4=2048。
-/// 閾値ちょうど）のような縦長・横長形状は、4096 正方形の実測点（総タイル数
-/// も 2048）とは全く異なるメモリアクセスパターン・L2 再利用特性を持ちうる。
-/// この非正方形形状への外挿は未検証（`docs/perf/cuda-gemm-swizzle-ab.md`
-/// §6.2「未検証のまま残る事項」）であり、イシュー #775 の承認記録（`docs/
-/// perf/cuda-gemm-swizzle-ab.md` §2「4096 級のみ適用・512〜2048 は劣化 5%
-/// 以内」）が前提とする正方形実測を超えて適用してはならない。そのため
-/// [`should_apply_swizzle`] は本閾値に加えて
-/// [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`]（両軸とも
-/// 実測点 M=N=K=4096 級以上であることを要求する軸別ガード）を課し、
-/// 未検証の非正方形形状（例: M=32768, N=512）を base 経路へフォールバック
-/// させる。今後非正方形形状の A/B 計測を実施し改善を確認できた場合は、
-/// 軸別ガードをアスペクト比考慮の判定式へ改訂することを検討すること。
+/// 本閾値は総タイル数のみで判定しアスペクト比を考慮しないため、単独では非正方形形状を判定できない。
+/// M=32768, N=512（総タイル数 2048。閾値ちょうど）のような縦長・横長形状は 4096 正方形とは異なる
+/// メモリアクセスパターン・L2 再利用特性を持ちうる。この外挿は未検証（`docs/perf/cuda-gemm-swizzle-ab.md`
+/// §6.2「未検証のまま残る事項」）であり、承認記録（#775。同 §2）が前提とする正方形実測を超えて適用しては
+/// ならない。そのため [`should_apply_swizzle`] は本閾値に加えて [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/
+/// [`SWIZZLE_APPLY_MIN_N_BLOCKS`]（両軸とも実測点級以上を要求する軸別ガード）を課し、未検証の非正方形
+/// 形状を base 経路へフォールバックさせる。非正方形形状の A/B 計測で改善を確認できたら、軸別ガードを
+/// アスペクト比考慮の判定式へ改訂することを検討すること。
 pub const SWIZZLE_APPLY_TILE_COUNT_THRESHOLD: u64 = 2048;
 
 /// M 方向ブロック数の適用下限（イシュー #775 実測点 M=N=K=4096 由来。
@@ -245,110 +172,52 @@ pub const SWIZZLE_APPLY_MIN_M_BLOCKS: u32 = 64;
 /// [`SWIZZLE_APPLY_MIN_M_BLOCKS`] と同様。
 pub const SWIZZLE_APPLY_MIN_N_BLOCKS: u32 = 32;
 
-/// K 方向の適用下限（イシュー #775 実測点 M=N=K=4096 由来。K の生値を
-/// そのまま下限とする。PR #784 codex-review 追加指摘の是正）。
+/// K 方向の適用下限（実測点 M=N=K=4096 由来。K の生値をそのまま下限とする）。
 ///
-/// [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] はグリッド
-/// 分割軸（`MMA_BM`/`MMA_BN` 単位のブロック数）であるのに対し、K は
-/// `mma_launch_config` のグリッド構築に現れず（`kernels_mma.rs` のカーネル
-/// 内 `for` ループで `MMA_BK` 単位に消費されるのみ）、ブロック数への換算対象
-/// ではない。そのため他 2 定数と異なり `kernels_mma::MMA_BK` からの再導出は
-/// 行わず、実測承認点 M=N=K=4096 の生の K 値をそのまま定数化する
-/// （`should_apply_swizzle` ドキュメンテーションコメント参照）。
-///
-/// `should_apply_swizzle` へ K ガードを追加しない場合、M=N=4096・K=8 の
-/// ような形状（M/N 軸ガードは満たすが、メモリアクセス量・L2 再利用特性が
-/// 実測承認点 M=N=K=4096 と大きく異なる）にも本番 swizzle が適用されて
-/// しまう（codex-review P1 指摘・PR #784）。
+/// [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] はグリッド分割軸のブロック数であるのに
+/// 対し、K は `mma_launch_config` のグリッド構築に現れず（カーネル内 `for` ループで `MMA_BK` 単位に
+/// 消費されるのみ）、ブロック数に換算できない。そのため `kernels_mma::MMA_BK` からは再導出せず、実測承認点
+/// M=N=K=4096 の K 値をそのまま定数化する（`should_apply_swizzle` 参照）。K ガードが無いと、M=N=4096,
+/// K=8 のようにメモリアクセス量・L2 再利用特性が承認点と大きく異なる形状にも本番 swizzle が適用される。
 pub const SWIZZLE_APPLY_MIN_K: u32 = 4096;
 
-/// M/N の raw 次元（`m`/`n`）に対する正方形（`m == n`）レイ上の下限。
-/// イシュー #775 実測点 M=N=K=4096 由来
-/// （[`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] は
-/// `kernels_mma::MMA_BM`/`MMA_BN` 単位のブロック数下限であるのに対し、
-/// 本定数は raw 次元の下限。PR #784 codex-review P1 是正で追加）。
+/// M/N の raw 次元（`m`/`n`）に対する正方形（`m == n`）レイ上の下限。実測点 M=N=K=4096 由来
+/// （[`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] が `kernels_mma::MMA_BM`/`MMA_BN` 単位の
+/// ブロック数下限であるのに対し、本定数は raw 次元の下限）。
 ///
-/// **背景（PR #784 codex-review P1 指摘）**: 軸別ブロック数ガード
-/// （[`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`]）は
-/// 両軸それぞれの下限のみを課すため、M=8192, N=4096, K=4096 のような
-/// 「両軸とも下限以上だが正方形ではない」形状を通してしまっていた。
-/// 実測承認（`docs/perf/cuda-gemm-swizzle-ab.md` §2/§6.3）は M=N=K=4096 の
-/// **正方形**のみを対象としており、アスペクト比の制約が欠けていた。
-/// [`should_apply_swizzle`] へ `m == n`（要素次元での厳密一致）を新たな
-/// AND 条件として追加し、実測承認済みの「正方形レイ上（M=N かつ
-/// M=N>=4096 かつ K>=4096）」のみへ適用範囲を絞る。
+/// 軸別ブロック数ガードは両軸それぞれの下限しか課さないため、M=8192, N=4096, K=4096 のような
+/// 「両軸とも下限以上だが正方形ではない」形状を通してしまう。実測承認
+/// （`docs/perf/cuda-gemm-swizzle-ab.md` §2/§6.3）は M=N=K=4096 の正方形のみが対象のため、
+/// [`should_apply_swizzle`] は `m == n`（要素次元での厳密一致）を AND 条件に加え、適用範囲を
+/// 「正方形レイ上（M=N かつ M=N>=4096 かつ K>=4096）」に絞る。
 pub const SWIZZLE_APPLY_MIN_SQUARE_DIM: u32 = 4096;
 
-/// グリッド形状（`num_m_blocks x num_n_blocks`。`gemm_mma.rs::
-/// mma_launch_config` が構築する grid_dim.y/x に対応）と raw 次元
-/// （`m`/`n`）から、swizzle remap を適用すべきかを判定する（イシュー #775
-/// のサイズ条件付き適用ロジック。[`SWIZZLE_APPLY_TILE_COUNT_THRESHOLD`]
-/// ドキュメンテーションコメント参照）。
+/// グリッド形状（`num_m_blocks x num_n_blocks`。`gemm_mma.rs::mma_launch_config` の grid_dim.y/x に対応）と
+/// raw 次元（`m`/`n`）から、swizzle remap を適用すべきかを判定する
+/// （[`SWIZZLE_APPLY_TILE_COUNT_THRESHOLD`] 参照）。
 ///
-/// **正方形条件（`m == n`。PR #784 codex-review P1 是正で追加）**: 実測
-/// 承認（`docs/perf/cuda-gemm-swizzle-ab.md` §2/§6.3）は M=N=K=4096 の
-/// 正方形形状のみを対象としているため、raw 次元が厳密に一致する場合
-/// （かつ [`SWIZZLE_APPLY_MIN_SQUARE_DIM`] 以上）のみを適用対象とする
-/// （[`SWIZZLE_APPLY_MIN_SQUARE_DIM`] ドキュメンテーションコメント参照）。
+/// 次の 5 条件すべてを満たす場合のみ `true`、1 つでも未達なら base 経路へフォールバックする。
+/// - 正方形（`m == n`）かつ `m >= SWIZZLE_APPLY_MIN_SQUARE_DIM`: 実測承認
+///   （`docs/perf/cuda-gemm-swizzle-ab.md` §2/§6.3）は M=N=K=4096 の正方形のみが対象のため。
+/// - 総タイル数 `>= SWIZZLE_APPLY_TILE_COUNT_THRESHOLD`。
+/// - M/N 各軸のブロック数が [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] 以上
+///   （総タイル数だけでは M=32768, N=512 のような未検証の非正方形形状にも適用してしまうため）。
+/// - `k`（呼び出し元の実 K 値）が [`SWIZZLE_APPLY_MIN_K`] 以上（M=N=4096, K=8 のような形状を除くため）。
 ///
-/// 総タイル数閾値に加えて、M/N 各軸のブロック数がそれぞれ
-/// [`SWIZZLE_APPLY_MIN_M_BLOCKS`]/[`SWIZZLE_APPLY_MIN_N_BLOCKS`] 以上
-/// （実測点 M=N=K=4096 と同水準以上）であることを要求する（PR #784
-/// codex-review P1 是正: 総タイル数のみの判定では M=32768, N=512 のような
-/// 未検証の非正方形形状にも適用してしまうため）。
+/// 呼び出し元が `mma_launch_config` と同一の `div_ceil` で `num_m_blocks`/`num_n_blocks` を導出する限り
+/// （責務は呼び出し元。`gemm_mma.rs::should_launch_swizzle_kernel` が保証する）、総タイル数・軸別ブロック数
+/// の条件は正方形条件と `m >= SWIZZLE_APPLY_MIN_SQUARE_DIM`（4096）から常に成立し冗長になる
+/// （`div_ceil` の単調性から `num_m_blocks`/`num_n_blocks` は各軸の下限以上になり、両下限の積で総タイル数も
+/// 閾値 2048 以上になる。導出済みブロック数での含意は `should_apply_swizzle_min_square_dim_implies_axis_and_tile_guards`
+/// が検証し、述語としての一般性は `should_apply_swizzle_boundary_at_threshold` が意図的に非対応の組で検査する）。
+/// それでも残すのは、承認記録がこれらを根拠としているため、将来正方形条件だけを緩和する変更が承認済みの下限を
+/// 静かに割り込むのを防ぐ多層防御である（整合は `should_apply_swizzle_axis_and_tile_thresholds_stay_consistent`
+/// が機械検証する）。
 ///
-/// さらに `k`（グリッド分割軸ではなく `mma_launch_config` の grid 構築には
-/// 現れない引数。呼び出し元の実 K 値をそのまま渡す）が
-/// [`SWIZZLE_APPLY_MIN_K`] 以上であることも要求する（PR #784 codex-review
-/// 追加指摘の是正: M/N 軸ガードのみでは M=N=4096, K=8 のような形状——
-/// メモリアクセス量・L2 再利用特性が実測承認点 M=N=K=4096 と大きく異なる
-/// ——にも適用してしまうため）。
-///
-/// 5 条件（正方形・raw 次元下限・総タイル数・軸別ブロック数・K）すべてを
-/// 満たす場合のみ `true` を返し、いずれか一つでも未達なら base 経路へ
-/// フォールバックする。
-///
-/// **呼び出し元が `mma_launch_config` と同一の `div_ceil`（`MMA_BM`/
-/// `MMA_BN` 単位）で `num_m_blocks`/`num_n_blocks` を `m`/`n` から導出する
-/// 限り（`gemm_mma.rs::should_launch_swizzle_kernel` がこれを保証する。
-/// 本関数自体は純粋な述語であり `num_m_blocks`/`num_n_blocks` が `m`/`n`
-/// と整合しない任意の組も受理できてしまうため、この保証は呼び出し元の
-/// 責務である）、`tile_count_ok`・`axis_ok` は `square_ok && dim_ok` が
-/// 成立する下では常に成立し冗長**（`m == n` かつ
-/// `m >= SWIZZLE_APPLY_MIN_SQUARE_DIM`（= 4096）ならば、`div_ceil` の
-/// 単調性から `num_m_blocks = m.div_ceil(MMA_BM) >=
-/// 4096.div_ceil(MMA_BM) == SWIZZLE_APPLY_MIN_M_BLOCKS`・`num_n_blocks`
-/// も同様に `SWIZZLE_APPLY_MIN_N_BLOCKS` 以上になり、したがって
-/// `tile_count_ok`（両下限の積 `2048` 以上）も自動的に成立する）。この
-/// 前提下では実効的な適用条件は「正方形レイ上（M=N かつ M=N>=4096）かつ
-/// K>=4096」まで単純化できる（`should_apply_swizzle_min_square_dim_
-/// implies_axis_and_tile_guards` が導出済みブロック数に対してこの含意を
-/// 機械検証する。一方で `should_apply_swizzle_boundary_at_threshold` は
-/// 本関数の述語としての一般性を検査するため、意図的に非対応の
-/// `m`/`n`・ブロック数の組を渡す）。それでも `tile_count_ok`/`axis_ok` を
-/// 条件として残すのは、イシュー #775
-/// の承認記録が「総タイル数 2048」・「軸別ブロック数」を採用基準の根拠
-/// としているため、正方形条件のみを唯一の真実源にせず両方を明示すること
-/// で、将来正方形条件だけを緩和する変更が承認済みの下限（総タイル数
-/// 2048・軸別ブロック数）を静かに割り込むのを防ぐ多層防御である（下記
-/// `should_apply_swizzle_axis_and_tile_thresholds_stay_consistent` が
-/// `SWIZZLE_APPLY_MIN_M_BLOCKS as u64 * SWIZZLE_APPLY_MIN_N_BLOCKS as u64
-/// >= SWIZZLE_APPLY_TILE_COUNT_THRESHOLD` を機械検証する）。
-///
-/// 呼び出し元: `gemm_mma.rs::CudaMmaGemm::launch_f16`（`mma_f16_swizzle` が
-/// `Some` の場合——本番既定コンストラクタ `new` が SM 数実測に成功した
-/// 場合に発生。イシュー #782 で `new` へ結線済み——に、形状ごとに base／
-/// swizzle 変種いずれのカーネルを起動するか、この関数の戻り値で分岐する）。
-/// **イシュー #856 で `gemm.rs::CudaGemm::should_launch_wmma_tf32_staged_swizzle`
-/// （TF32 opt-staged 経路。`wmma_tf32_staged_swizzle` が `Some` の場合）も
-/// 同じ判定関数を呼ぶようになった**——ブロック数 `num_m_blocks`/
-/// `num_n_blocks` は `WMMA_TF32_STAGED_BLOCK_M`/`_N`（64×64。f16 側の
-/// `MMA_BM`/`_BN`=64×128 とは異なるブロックタイル）から独立に導出される
-/// ため、両呼び出し元は同じ関数を異なるブロックタイル前提で共有する
-/// （2026-08-22 GB10 実機 A/B: 4096 中央値 ×1.5434・512〜2048 劣化 5% 以内。
-/// `docs/perf/cuda-gemm-swizzle-ab.md` §7.6/§7.7.6 参照）。`u64` 積で `u32`
-/// 同士のオーバーフローを避ける（[`swizzle_group_usage`] と同じ安全側方針。
-/// REQ-8 の「境界検査を省略しない」精神を数値計算側にも適用）。
+/// 呼び出し元: `gemm_mma.rs::CudaMmaGemm::launch_f16` と
+/// `gemm.rs::CudaGemm::should_launch_wmma_tf32_staged_swizzle`（TF32 opt-staged 経路。ブロックタイルは
+/// `WMMA_TF32_STAGED_BLOCK_M`/`_N`=64×64 で f16 側の 64×128 と異なり、`num_m_blocks`/`num_n_blocks` を
+/// 独立に導出する。計測は `docs/perf/cuda-gemm-swizzle-ab.md` §7.6/§7.7.6）。`u64` 積でオーバーフローを避ける。
 pub fn should_apply_swizzle(m: u32, n: u32, num_m_blocks: u32, num_n_blocks: u32, k: u32) -> bool {
     let square_ok = m == n;
     let dim_ok = m >= SWIZZLE_APPLY_MIN_SQUARE_DIM;
@@ -370,10 +239,8 @@ mod tests {
     /// 使い、`num_sms` を数種類振って期待候補が固定されることを検査する。
     #[test]
     fn select_swizzle_group_width_matches_hand_computed_usage() {
-        // usage(g) = g*block_m + ceil(num_sms/g)*block_n（本ファイル
-        // `swizzle_group_usage` ドキュメンテーションコメント参照。M 方向
-        // グルーピングのため block_m/block_n の役割は DeepGEMM の
-        // N-grouping 式と入れ替わる。Bugbot 指摘・PR #667 レビュー是正）。
+        // usage(g) = g*block_m + ceil(num_sms/g)*block_n（`swizzle_group_usage` doc 参照。M 方向グルーピング
+        // のため block_m/block_n の役割は DeepGEMM の N-grouping 式と入れ替わる）。
         // block_m=64, block_n=128 のとき:
         //
         // num_sms=1: usage(8) = 8*64 + ceil(1/8)*128 = 512 + 128 = 640
@@ -396,28 +263,13 @@ mod tests {
         assert_eq!(select_swizzle_group_width(100_000, 64, 128), 16);
     }
 
-    /// **注意（PR #758 レビュー是正・イシュー #777 で実測値反映。#781 codex-review
-    /// 指摘で参照先節名を是正）**: この `28` は GB10（sm_121）の実測 SM 数ではない。
-    /// `docs/perf/sm121-device-attributes.md` §「動作検証」の出力例にある
-    /// `MULTIPROCESSOR_COUNT = 28` は、同節が明記するとおり RTX 3060（compute
-    /// capability 8.6・sm_121 ではない）の例示ダンプの値である（「デバイス属性
-    /// 実測表」節の値ではない。同表の `MULTIPROCESSOR_COUNT`〈SM 数〉は 48）。
-    /// GB10（sm_121）自体の実測 SM 数は
-    /// 48（同ドキュメント「デバイス属性実測表」節。2026-08-19 実測・イシュー #739、
-    /// 2026-08-20 のベンチ起動診断〈`gemm_mma_swizzle_bench` の `num_sms=48` 出力〉で
-    /// 再確認・イシュー #777。#781 codex-review 指摘是正: `cuda_floor_bench` は
-    /// `swizzle_group_width()` が `None` であることを診断するのみで
-    /// `multiprocessor_count()`／`num_sms` 出力は行わないため再確認元に含めない）
-    /// であり、以前の版が主張していた
-    /// 「本リポでは未実測」はもはや事実誤り（Cursor Bugbot 指摘・PR #758 当時は
-    /// 未実測だった）。本テストは GB10 実機値のピン留めとしてではなく、
-    /// `select_swizzle_group_width` の入力 `28`（他のテストケースと同様の代表値の
-    /// 一つ）に対する回帰検知として位置づけ、GB10 実測値 48 判明後も入力・
-    /// assert を変更せず維持する（本テストの非変更はイシュー #777 の受け入れ条件）。
-    /// なお実測値 48 に対しても usage(8) = 8*64 + ceil(48/8)*128 = 512+768=1280 <
-    /// usage(16) = 16*64 + ceil(48/16)*128 = 1024+384=1408 で g8 が選択されることは
-    /// 机上計算および実機起動診断（`dynamic_group_width=8` 出力・イシュー #777）で
-    /// 確認済みであり、本テストの結論（g8）と整合する。
+    /// この `28` は GB10（sm_121）の実測 SM 数ではない。`docs/perf/sm121-device-attributes.md`
+    /// §「動作検証」の出力例にある `MULTIPROCESSOR_COUNT = 28` は RTX 3060（compute capability 8.6）の
+    /// 例示ダンプの値で、同「デバイス属性実測表」節の GB10 の SM 数は 48（`gemm_mma_swizzle_bench` の
+    /// `num_sms=48` 出力でも確認済み）。本テストは GB10 実機値のピン留めではなく、
+    /// `select_swizzle_group_width` の入力 `28`（代表値の一つ）に対する回帰検知として、入力・assert を
+    /// 変更せず維持する（#777 の受け入れ条件）。なお実測値 48 でも usage(8) = 8*64 + ceil(48/8)*128 = 1280 <
+    /// usage(16) = 16*64 + ceil(48/16)*128 = 1408 で g8 が選ばれ、本テストの結論と整合する。
     #[test]
     fn select_swizzle_group_width_pins_example_sm_count_28_to_g8() {
         // usage(8)  = 8*64  + ceil(28/8)*128  = 512  + 4*128 = 512+512=1024
@@ -598,12 +450,10 @@ mod tests {
         assert!(!should_apply_swizzle(M, N, 1, 2047, 4096));
     }
 
-    /// 非正方形形状（M 軸のみ実測水準・N 軸は小さい／逆に N 軸のみ実測水準・
-    /// M 軸は小さい）は、総タイル数が閾値 2048 以上でも軸別ガードにより
-    /// 未適用（base フォールバック）になることを検査する（codex-review P1
-    /// 指摘・PR #784: 実測承認範囲〈M=N=K=4096 正方形〉を超える非正方形
-    /// 形状への外挿を防ぐガード）。K はいずれも `SWIZZLE_APPLY_MIN_K`
-    /// 以上を渡し、M/N 軸の判定のみを分離して検査する。
+    /// 非正方形形状（M 軸のみ実測水準・N 軸は小さい／逆に N 軸のみ実測水準・M 軸は小さい）は、総タイル数が
+    /// 閾値 2048 以上でも軸別ガードにより未適用（base フォールバック）になることを検査する（実測承認範囲
+    /// 〈M=N=K=4096 正方形〉を超える外挿を防ぐ）。K はいずれも `SWIZZLE_APPLY_MIN_K` 以上を渡し、M/N 軸の
+    /// 判定のみを分離する。
     #[test]
     fn should_apply_swizzle_rejects_unverified_skewed_shapes_even_when_tile_count_is_sufficient() {
         // 指摘に挙げられた具体例そのもの: M=32768, N=512
@@ -617,11 +467,9 @@ mod tests {
         assert!(!should_apply_swizzle(512, 32768, 4, 512, 4096));
     }
 
-    /// **本 PR（#784 codex-review P1 追加是正）の核心テスト**: M/N 各軸の
-    /// ブロック数ガード・総タイル数ガードを両方満たす（＝旧判定なら適用
-    /// されていた）が、raw 次元が正方形でない（`m != n`）形状は base 経路へ
-    /// フォールバックすることを検査する。指摘に挙げられた具体例
-    /// M=8192, N=4096, K=4096（両軸とも下限以上）とその転置形状を検査する。
+    /// 核心テスト: M/N 各軸のブロック数ガード・総タイル数ガードを両方満たすが、raw 次元が正方形でない
+    /// （`m != n`）形状は base 経路へフォールバックすることを検査する。具体例は M=8192, N=4096, K=4096
+    /// （両軸とも下限以上）とその転置形状。
     #[test]
     fn should_apply_swizzle_rejects_non_square_shapes_even_when_both_axis_guards_pass() {
         // M=8192, N=4096, K=4096: num_m_blocks=8192/64=128 (>=64),
@@ -632,12 +480,9 @@ mod tests {
         assert!(!should_apply_swizzle(4096, 8192, 64, 64, 4096));
     }
 
-    /// 正方形形状で軸別ガードの境界を直接検査する: 実測水準ちょうど
-    /// （M=N=K=4096 相当）は適用、実測水準未満（M=N=K=2048 相当）は不適用
-    /// （既存の総タイル数基準の判定と一致することを確認する回帰）。加えて
-    /// 実測承認点を超える正方形レイ上の形状（M=N=K=8192）も適用対象になる
-    /// ことを検査する（実測水準以上の正方形は引き続き適用対象。PR #784
-    /// codex-review P1 是正の適用範囲「正方形レイ上（M=N かつ M=N>=4096）」）。
+    /// 正方形形状で軸別ガードの境界を直接検査する: 実測水準ちょうど（M=N=K=4096 相当）は適用、実測水準未満
+    /// （M=N=K=2048 相当）は不適用（総タイル数基準の判定と一致）。承認点を超える正方形レイ上の形状
+    /// （M=N=K=8192）も適用対象になることを検査する（適用範囲は「正方形レイ上〈M=N かつ M=N>=4096〉」）。
     #[test]
     fn should_apply_swizzle_axis_guard_matches_measured_square_shapes() {
         // M=N=K=4096 相当: num_m_blocks=64, num_n_blocks=32, k=4096（軸ガードちょうど）。
@@ -649,12 +494,9 @@ mod tests {
         assert!(should_apply_swizzle(8192, 8192, 128, 64, 4096));
     }
 
-    /// K ガードの境界値検査（PR #784 codex-review 追加指摘の是正）:
-    /// M/N 軸は実測承認点ちょうど（`num_m_blocks=64, num_n_blocks=32`。総
-    /// タイル数 2048）を満たすが K が実測承認点未満の形状（例: 指摘に挙がった
-    /// M=N=4096, K=8）は未適用へフォールバックし、K が実測承認点
-    /// （[`SWIZZLE_APPLY_MIN_K`]=4096）ちょうど・以上の場合のみ適用される
-    /// ことを検査する。
+    /// K ガードの境界値検査: M/N 軸は実測承認点ちょうど（`num_m_blocks=64, num_n_blocks=32`。総タイル数
+    /// 2048）を満たすが K が承認点未満の形状（例: M=N=4096, K=8）は未適用へフォールバックし、K が
+    /// [`SWIZZLE_APPLY_MIN_K`]（=4096）ちょうど・以上のときだけ適用されることを検査する。
     #[test]
     fn should_apply_swizzle_rejects_shapes_with_k_below_measured_point() {
         // 指摘に挙げられた具体例そのもの: M=N=4096, K=8。
