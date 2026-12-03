@@ -1,4 +1,4 @@
-//! 関数型 AD ラッパー `vjp`・`hvp`・`vmap`（イシュー #2874／#2875／#2876・親 #2841。契約の正は
+//! 関数型 AD ラッパー `vjp`・`hvp`・`vmap`（契約の正は
 //! `docs/autodiff-functional-transforms-design.md` §3〜§7・§10）。
 //!
 //! **新規 `Op`・`BackendOps` メソッド・VJP・`AutodiffError` variant はゼロ**:
@@ -7,37 +7,32 @@
 //! `torch.autograd.grad(outputs, inputs, grad_outputs=u)` 相当）。`Tape::backward` は
 //! 非スカラー loss に全要素 1 のシードを使い、これが暗黙の総和射影になるため
 //! `sum` ノードは足さない（`jacobian_ops` の `FlatElements::element` と同じ理由）。
-//! 既存の Op ごとの VJP ディスパッチャ（`grad.rs` の `pub(crate) fn vjp`）とは
-//! 別物で、本モジュールは「出力と余接ベクトルの組」を受ける利用者向けの合成。
+//! 既存の Op ごとの VJP ディスパッチャ（`grad.rs` の `pub(crate) fn vjp`）とは別物で、
+//! 本モジュールは「出力と余接ベクトルの組」を受ける利用者向けの合成。
 //!
-//! **公開状況**: facade では `Tape::vjp`／`Tape::hvp`／`Tape::vmap` として公開済み（イシュー #2931・
-//! 設計記録 `docs/autodiff-functional-transforms-design.md` §23〜§24。本モジュールの自由関数への薄い委譲）。
-//! モジュール自体の再エクスポート・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドは引き続き未承認で、
-//! facade の `FunctionalTransformsHoldDoctestGuard` と `tests/api_surface.rs` のガードが機械固定している。
-//! `hvp`（#2875）は `backward_create_graph` で子テープへ 1 階勾配を
-//! 写し、子テープ上で `g ⊙ v` を `child.backward` する合成（既存の手組み HVP と同じ形）。
-//! ループ版 `vmap`（#2876）は `unbind`→クロージャ適用→`contiguous`→`stack` の合成で、
-//! 検査ヘルパー（`jacobian_ops` の `checked_numel`・`check_on_tape`・`copy_grad_row`）を共用する。
-//!
-//! **double-VJP 法の `jvp`／`jacfwd`（イシュー #2940・親 #2939。設計 §8・§19）**:
-//! forward-mode の新規実装は持たず、`u` を追跡ありの葉とした `s = output ⊙ u` の 1 階勾配
-//! `g = ∂s/∂input = Jᵀu`（`u` について線形）を `backward_create_graph` で子テープへ写し、
-//! 第 2 段の VJP `∂(g ⊙ v)/∂u = J·v` を取る。facade の `Tape::jvp`／`Tape::jacfwd` として
-//! 公開済み（イシュー #2956・設計記録 §28）。facade からは薄い 1 行委譲で呼ばれる。
-//! `Tape` 以外の経路（モジュール再エクスポート・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッド）は
-//! 引き続き未承認で、facade の保留ガードが機械固定している。
-//!
-//! 複数入力版 `jvp_multi`（イシュー #3063・設計記録 §30）は同じ前段（`double_vjp_front`）を共用し、
-//! 入力ごとの `g_i` を子テープ上でスカラー和へ畳んで `child.backward` を 1 回だけ呼ぶ。facade の
-//! `Tape::jvp_multi` から 1 行委譲で呼ばれる。
-//!
-//! 微分可能な `jvp_create_graph`（イシュー #3067・設計記録 §31）は同じ前段に加え、2 段目の VJP を
-//! `child.backward_create_graph` で孫テープへ `Var` 演算として記録し、結果 `J·v` を追跡された `Var` で返す。
-//! facade への公開は #3068 で扱う（本モジュールは autodiff 内部と crate ルート再エクスポートまで）。
+//! **公開状況**: facade では `Tape::vjp`／`Tape::hvp`／`Tape::vmap` として公開済み
+//! （設計記録 §23〜§24。本モジュールの自由関数への薄い委譲）。モジュール自体の再エクスポート・
+//! 裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドは未承認で、facade の
+//! `FunctionalTransformsHoldDoctestGuard` と `tests/api_surface.rs` のガードが機械固定している。
+//! - `hvp`: `backward_create_graph` で子テープへ 1 階勾配を写し、子テープ上で `g ⊙ v` を
+//!   `child.backward` する合成（既存の手組み HVP と同じ形）。
+//! - ループ版 `vmap`: `unbind`→クロージャ適用→`contiguous`→`stack` の合成。検査ヘルパー
+//!   （`jacobian_ops` の `checked_numel`・`check_on_tape`・`copy_grad_row`）を共用する。
+//! - double-VJP 法の `jvp`／`jacfwd`（設計 §8・§19）: forward-mode の新規実装は持たず、`u` を追跡ありの
+//!   葉とした `s = output ⊙ u` の 1 階勾配 `g = ∂s/∂input = Jᵀu`（`u` について線形）を
+//!   `backward_create_graph` で子テープへ写し、第 2 段の VJP `∂(g ⊙ v)/∂u = J·v` を取る。facade の
+//!   `Tape::jvp`／`Tape::jacfwd`（設計記録 §28）から薄い 1 行委譲で呼ばれる。`Tape` 以外の経路は
+//!   未承認で、facade の保留ガードが機械固定している。
+//! - 複数入力版 `jvp_multi`（設計記録 §30）は同じ前段（`double_vjp_front`）を共用し、入力ごとの `g_i` を
+//!   子テープ上でスカラー和へ畳んで `child.backward` を 1 回だけ呼ぶ。facade の `Tape::jvp_multi` から委譲。
+//! - 微分可能な `jvp_create_graph`（設計記録 §31）は 2 段目の VJP を `child.backward_create_graph` で
+//!   孫テープへ `Var` 演算として記録し、結果 `J·v` を追跡された `Var` で返す。facade への公開は #3068 で扱う
+//!   （本モジュールは autodiff 内部と crate ルート再エクスポートまで）。
 //!
 //! **共通の契約**: `jvp_multi` 以外は単一入力・f32 の [`Tape`] のみ（`VarF64` は対象外）。`vjp`／`hvp` の結果は
-//! 非微分のホスト値（`vmap` のみ同じテープ上の微分可能な `Var`。`vmap_grad`〈#3071〉は子テープで勾配を取る非微分の `Tensor<f32>`）。resident・fused 経路・checkpoint・`DeviceMismatch` は既存 `mul`／`backward`
-//! の挙動をそのまま伝播する。
+//! 非微分のホスト値（`vmap` のみ同じテープ上の微分可能な `Var`。`vmap_grad` は子テープで勾配を取る非微分の
+//! `Tensor<f32>`）。resident・fused 経路・checkpoint・`DeviceMismatch` は既存 `mul`／`backward` の挙動を
+//! そのまま伝播する。
 
 use crate::create_graph::CreateGraphResult;
 use crate::error::AutodiffError;
@@ -176,7 +171,7 @@ pub fn hvp(
 /// 前提: `f` は副作用のない関数であること。バッチなしで実行した結果との一致は REQ-2 の
 /// 統一複合判定で見る（bit 一致は契約にしない。設計 §11-2）。`vmap(grad)`
 /// （クロージャ内で `backward` を呼ぶ per-sample gradient）は本関数の契約外で、子テープで勾配を取る
-/// 別関数 [`vmap_grad`]（#3071・設計 §32）を使う。
+/// 別関数 [`vmap_grad`]（設計 §32）を使う。
 ///
 /// **入口検査（順序固定）**
 ///
@@ -252,7 +247,7 @@ where
 }
 
 /// 子テープで勾配を取るクロージャ型の `vmap`（`torch.func` の `vmap(grad(f))` 相当のループ版。
-/// イシュー #3071・設計記録 `docs/autodiff-functional-transforms-design.md` §32）。結果は非微分。
+/// 設計記録 `docs/autodiff-functional-transforms-design.md` §32）。結果は非微分。
 ///
 /// `input` を `in_dim` 軸でサンプルへ分け、サンプルごとに呼び出し側が渡した空の子テープ `child` へ
 /// スライスを追跡ありの葉として登録し、クロージャが返した 1 要素の損失を内部で [`Tape::backward`] して
@@ -386,7 +381,7 @@ where
     Ok(())
 }
 
-/// double-VJP 法の前段（`jvp`／`jacfwd` 共通。#2940）。親テープへ追跡ありの葉 `u`（全要素 1）と
+/// double-VJP 法の前段（`jvp`／`jacfwd` 共通）。親テープへ追跡ありの葉 `u`（全要素 1）と
 /// `s = output ⊙ u` を足し、`backward_create_graph` で `g = Jᵀu` を子テープへ写して
 /// `(g, child 上の u)` を返す。`g` は `u` について線形なので `u` の値は結果に影響しない
 /// （全要素 1 で固定）。`J ≡ 0`（`input` へ勾配が届かない・`g` が定数）は `Ok(None)`。
@@ -405,7 +400,7 @@ fn double_vjp_stage<'c>(
     }
 }
 
-/// double-VJP 法の前段の本体（`double_vjp_stage`・`jvp_multi` 共通。#3063）。親テープへ追跡ありの葉 `u` と
+/// double-VJP 法の前段の本体（`double_vjp_stage`・`jvp_multi` 共通）。親テープへ追跡ありの葉 `u` と
 /// `s = output ⊙ u` を足して `backward_create_graph` を 1 回だけ呼び、`(CreateGraphResult, child 上の u)` を返す。
 /// 入力ごとの `g_i = J_iᵀu` の取り出しは呼び出し側が行う。親テープへの操作列は単一入力版と同一。
 fn double_vjp_front<'c>(
@@ -446,7 +441,7 @@ fn write_column(
 }
 
 /// ヤコビアン・ベクトル積 `J·v`（`J = ∂output/∂input`）を double-VJP 法で求める
-/// （イシュー #2940。`jacobian_ops::jacobian` の `J·v` と REQ-2 統一複合判定で一致する）。
+/// （`jacobian_ops::jacobian` の `J·v` と REQ-2 統一複合判定で一致する）。
 /// 戻り値は shape が `output.shape()` の非微分ホスト値。`child` は呼び出し側が
 /// [`Tape::new_with_ops`] 等で構築した空の子テープ（[`Tape::backward_create_graph`] と同じ契約）で、
 /// 呼び出し後は再利用しない。
@@ -504,8 +499,8 @@ pub fn jvp(
     Tensor::new(data, &out_shape).map_err(AutodiffError::Shape)
 }
 
-/// ヤコビアン全体 `J = ∂output/∂input` を double-VJP 法で列ごとに求める（イシュー #2940。
-/// `jacobian_ops::jacobian` と REQ-2 統一複合判定で一致する）。戻り値は shape が
+/// ヤコビアン全体 `J = ∂output/∂input` を double-VJP 法で列ごとに求める
+/// （`jacobian_ops::jacobian` と REQ-2 統一複合判定で一致する）。戻り値は shape が
 /// `output.shape ++ input.shape` の非微分ホスト値。`child` の契約は [`jvp`] と同じ。
 ///
 /// 前段（`g = Jᵀu`）を 1 回だけ作り、子テープ上で `g` の要素 `g_k = ∂(uᵀ output)/∂input_k` ごとに
@@ -557,7 +552,7 @@ pub fn jacfwd(
 }
 
 /// 複数入力のヤコビアン・ベクトル積 `J·v = Σ_i J_i·v_i`（`J_i = ∂output/∂inputs[i]`）を double-VJP 法で求める
-/// （イシュー #3063・親 #3062。設計記録 §30。facade の `Tape::jvp_multi` から 1 行委譲で呼ばれる。
+/// （設計記録 §30。facade の `Tape::jvp_multi` から 1 行委譲で呼ばれる。
 /// `torch.func.jvp` に複数の primals／tangents を渡す形に相当）。戻り値は shape が `output.shape()` の
 /// 非微分ホスト値。`child` の契約は [`jvp`] と同じ（空の子テープ。呼び出し後は再利用しない）。
 ///
@@ -661,7 +656,7 @@ pub fn jvp_multi(
     }
     Tensor::new(data, &out_shape).map_err(AutodiffError::Shape)
 }
-/// [`jvp_create_graph`] の結果（イシュー #3067・設計記録 §31.1）。孫テープ上の追跡された `J·v` と、
+/// [`jvp_create_graph`] の結果（設計記録 §31.1）。孫テープ上の追跡された `J·v` と、
 /// 元テープの `Var` から孫テープ上の写し（親→子→孫の 2 段合成）を引く対応表を持つ。
 /// 公開型に出るライフタイムは孫テープの `'g` だけ（1 段目の子テープは関数内に閉じる）。
 #[derive(Debug)]
@@ -723,7 +718,7 @@ fn zero_jvp_result<'g>(
     })
 }
 
-/// 追跡された `Var` を返す微分可能な `jvp`（イシュー #3067・設計記録 §31.2〜§31.4・§31.6）。
+/// 追跡された `Var` を返す微分可能な `jvp`（設計記録 §31.2〜§31.4・§31.6）。
 /// 前段は [`jvp`] と同じ double-VJP 法で、2 段目の VJP だけ `child.backward_create_graph` で
 /// 孫テープ `grandchild` に記録する。結果 `J·v` は孫テープ上の `Var` で、元の入力への微分は
 /// [`JvpCreateGraphResult::child_var`] の写し（親→子→孫の 2 段合成）を通して得る。

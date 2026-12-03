@@ -1,76 +1,52 @@
-//! LLM 推論向けの自己回帰生成ループ（イシュー #2191。トークナイザは
-//! 対象外——入出力は token id 列〈`Tensor<i32>`〉に限る）。
+//! LLM 推論向けの自己回帰生成ループ（トークナイザは対象外——入出力は token id 列
+//! 〈`Tensor<i32>`〉に限る）。
 //!
-//! **facade 公開済み**: 本モジュールの `generate`／`GenerateConfig`／
-//! `SamplingStrategy`／`AutoregressiveModel` は、イシュー #2575 で facade
-//! （`fandhe_ai::inference`）へ純再エクスポートとして公開された（公開形・承認の
-//! 根拠・既知の制限は `docs/facade-generate-decision.md` §13・§17 を正とする）。
-//! 本クレートは内部クレートであり、サポートされる公開 API 面は facade のみ。
+//! `generate`／`GenerateConfig`／`SamplingStrategy`／`AutoregressiveModel` は facade
+//! （`fandhe_ai::inference`）へ純再エクスポートされる（公開形・承認の根拠・既知の制限は
+//! `docs/facade-generate-decision.md` §13・§17）。サポートされる公開 API 面は facade のみ。
 //!
-//! # KV キャッシュ結線（#2084）
+//! # KV キャッシュ結線
 //!
-//! [`AutoregressiveModel::forward_step`] は `&self`（不変借用）で呼ばれる
-//! ため、`MultiheadAttentionVars::forward_with_cache`（`&mut KvCache` を
-//! 要求）や `StatefulAttention::forward`（`&mut self`）をそのまま trait
-//! メソッドの型に採れない。本モジュールは「モデル自体は不変・KV
-//! キャッシュ配列だけを呼び出し側〈[`generate`]〉が所有し `&mut [KvCache]`
-//! として貸し出す」設計を採ることで、この不一致を解消する
-//! （`docs/kv-cache-design.md` §2 の mask 規則 (a) prefill・(b) decode に
-//! そのまま帰着する——`forward_step` の実装は 1 層ごとに
-//! `forward_with_cache` を呼ぶだけでよい）。
-//!
-//! `forward_step` の戻り値をホスト `Tensor<f32>`（`Tape` を介さない）に
-//! している理由: (1) facade 越しのテストからは `fandhe_ai::Tape` の内側
-//! （`pub(crate)` の実体）へ到達できず、`&mut Tape` を要求する署名では
-//! facade 横断 parity テストが書けない。(2) `docs/kv-cache-design.md`
-//! §3.2 が推奨する「step ごとに `Tape` を再作成または `reset` する」
-//! 運用を trait 実装側の責務として閉じ込められる。`generate` 自体は
-//! `Tape` を一切持たない無状態関数である。
+//! [`AutoregressiveModel::forward_step`] は `&self` で呼ばれ、`&mut KvCache` を要求する
+//! `MultiheadAttentionVars::forward_with_cache` や `StatefulAttention::forward` を
+//! trait メソッドの型に採れない。そこで「モデルは不変・KV キャッシュ配列だけを
+//! [`generate`] が所有し `&mut [KvCache]` として貸し出す」設計とする
+//! （`docs/kv-cache-design.md` §2 の mask 規則 (a) prefill・(b) decode に帰着し、
+//! `forward_step` は 1 層ごとに `forward_with_cache` を呼ぶだけでよい）。戻り値を
+//! ホスト `Tensor<f32>`（`Tape` を介さない）にする理由: facade 越しのテストは
+//! `&mut Tape` を要求する署名では parity テストを書けず、同 §3.2 の「step ごとに
+//! `Tape` を再作成または `reset`」運用を実装側の責務に閉じ込められる。
 //!
 //! # サンプリング
 //!
 //! 3 戦略（[`SamplingStrategy::Greedy`]／[`SamplingStrategy::TopK`]／
-//! [`SamplingStrategy::Temperature`]）はいずれもホスト側 `f64` で行う
-//! （バックエンド非依存で決定的になる。CPU／CUDA／Metal のどの
-//! `forward_step` 実装でも同じ token 列が得られる）。乱数は
-//! [`fandhe_ai_tensor_core::rng::Generator`]（独立インスタンス）のみを
-//! 使い、**グローバル RNG（[`crate::manual_seed`] が触れる状態）は
-//! 一切消費しない**。`Generator` の実体は xorshift64* であり暗号学的に
-//! 安全な PRNG ではない（`rng.rs` と同じ注記。OWASP A02。生成した
-//! token をセキュリティ用途に使わないこと）。
+//! [`SamplingStrategy::Temperature`]）はホスト側 `f64` で行い、バックエンドによらず決定的。
+//! 乱数は [`fandhe_ai_tensor_core::rng::Generator`]（独立インスタンス）のみを使い、
+//! **グローバル RNG（[`crate::manual_seed`] が触れる状態）は消費しない**。`Generator` は
+//! xorshift64* で暗号学的に安全ではない（OWASP A02。生成 token をセキュリティ用途に使わない）。
 //!
 //! # HuggingFace `generate()` との既知の差分
 //!
-//! - EOS による早期停止・`pad_token`・repetition penalty は対象外
-//!   （出力は常に `max_length` 到達まで生成する）
-//! - `top_k > vocab_size` は HF が黙って clamp するのに対し、本実装は
-//!   `AutodiffError::InvalidArgument` で拒否する（fail-closed。
-//!   `.claude/rules/security.md` A03 方針）
-//! - 出力は token id 列限定（`Tensor<i32>`）。トークナイザ結線は対象外
+//! - EOS による早期停止・`pad_token`・repetition penalty は対象外（常に `max_length` まで生成）。
+//! - `top_k > vocab_size` は HF が clamp するのに対し `AutodiffError::InvalidArgument` で
+//!   拒否する（fail-closed。`.claude/rules/security.md` A03）。
 //!
 //! # サブモジュール配置と可視性
 //!
-//! 本モジュールは `generate/mod.rs` のディレクトリ形式で、
-//! `generate::speculative`（speculative decoding。#2886）と今後の
-//! `generate::scheduler`（連続バッチング）が検証・サンプリングの非公開ヘルパー
-//! （`validate_forward_step_output`・`greedy_argmax`・`sample_step` 等）を
-//! 再利用する前提の配置である（`docs/facade-speculative-decoding-batching-design.md`
-//! §3・§4）。
+//! `generate::speculative`（#2886）と今後の `generate::scheduler` が検証・サンプリングの
+//! 非公開ヘルパー（`validate_forward_step_output`・`greedy_argmax`・`sample_step` 等）を
+//! 再利用する配置（`docs/facade-speculative-decoding-batching-design.md` §3・§4）。
 //!
-//! - 子モジュールは親の非公開項目を `super::` で呼べるため、ヘルパーの
-//!   可視性は変えない
-//! - `pub(super)` は使わない。`generate` はクレート直下にあるため
-//!   `pub(super)` は `pub(crate)` と同じ範囲になり、クレート内の他経路から
-//!   検証を迂回した組み立てが可能になる
-//! - `speculative` はサンプリング版（#3101）でも `sampling_weights_f32` を再利用し、
-//!   TopK／Temperature の分布定義を `generate` と共有する
-//! - `speculative` のモデル非依存の純関数（`row_at`・`verify_sampling` 等）は `pub(super)`
-//!   で、兄弟の `stateful`（#3848）が RNG 消費順と受理判定を共有するために再利用する
-//!   （見える範囲は `generate` 配下に限られる）
-//! - `kv_rewind`（KV キャッシュ巻き戻し。#2885）は非公開子モジュールで、項目は
-//!   `pub(super)`（`generate` 配下限定。1 段深いため `pub(crate)` より厳密に狭い）
-//! - `validate*` は非公開を保つ（A03。facade の `api_surface.rs` の
-//!   公開形インベントリが固定。`docs/facade-generate-decision.md` §13.4・§18.5）
+//! - 子モジュールは親の非公開項目を `super::` で呼べるため、ヘルパーの可視性は変えない。
+//! - `pub(super)` は使わない（`generate` はクレート直下で `pub(crate)` と同じ範囲になり、
+//!   クレート内の他経路から検証を迂回した組み立てが可能になる）。
+//! - `speculative` は `sampling_weights_f32` を再利用し、TopK／Temperature の分布定義を共有する。
+//!   モデル非依存の純関数（`row_at`・`verify_sampling` 等）は `pub(super)` で、兄弟の
+//!   `stateful` が RNG 消費順と受理判定を共有するために再利用する（`generate` 配下限定）。
+//! - `kv_rewind`（KV キャッシュ巻き戻し）は非公開子モジュールで、項目は `pub(super)`
+//!   （1 段深いため `pub(crate)` より厳密に狭い）。
+//! - `validate*` は非公開を保つ（A03。facade の `api_surface.rs` の公開形インベントリが固定。
+//!   `docs/facade-generate-decision.md` §13.4・§18.5）。
 
 use fandhe_ai_tensor_core::rng::{Generator, RngError};
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
@@ -80,19 +56,19 @@ use crate::nn::KvCache;
 
 mod kv_rewind;
 
-// 連続バッチングのスケジューラ（第 1 段階。イシュー #2888）。facade `inference` へ
-// 純再エクスポート済み（イシュー #2934。`docs/compat-api-scope.md` §5.1 S3）。
+// 連続バッチングのスケジューラ。facade `inference` へ純再エクスポート済み
+// （`docs/compat-api-scope.md` §5.1 S3）。
 pub mod scheduler;
 
-/// greedy 版 speculative decoding（#2886）。facade `inference` へ純再エクスポート済み
-/// （イシュー #2934。`docs/compat-api-scope.md` §5.1 S1）。
+/// speculative decoding。facade `inference` へ純再エクスポート済み
+/// （`docs/compat-api-scope.md` §5.1 S1）。
 pub mod speculative;
 
 /// 内部状態を持つモデル（RNN・SSM 等）向けの trait と speculative decoding の入口
-/// （#3848。設計記録 `docs/facade-speculative-decoding-batching-design.md` §29・§30）。
+/// （設計記録 `docs/facade-speculative-decoding-batching-design.md` §29・§30）。
 pub mod stateful;
 
-/// 次トークンの選び方（イシュー #2191 受入条件 2）。`#[non_exhaustive]`
+/// 次トークンの選び方。`#[non_exhaustive]`
 /// は他の `AutodiffError` 系列挙型と同じ理由（公開 API 非破壊。
 /// `.claude/rules/security.md`）で、将来 nucleus（top-p）等を追加しても
 /// 非破壊にするため。
@@ -111,7 +87,7 @@ pub enum SamplingStrategy {
     Temperature(f32),
 }
 
-/// [`generate`] の設定（イシュー #2191 受入条件 1）。
+/// [`generate`] の設定。
 ///
 /// `temperature`／`top_k` は `strategy` から一意に導出される値を保持する
 /// 冗長構成を採る（[`GenerateConfig::new`] が導出し、[`GenerateConfig::
@@ -250,7 +226,7 @@ impl GenerateConfig {
     }
 }
 
-/// [`generate`] が呼び出すモデル抽象（イシュー #2191）。`&self`（不変
+/// [`generate`] が呼び出すモデル抽象。`&self`（不変
 /// 借用）で `caches`（呼び出し側が確保・所有する `KvCache` 配列）を
 /// 更新することで、`Module::forward`（`&self`・状態なし）と
 /// `StatefulAttention::forward`（`&mut self`）のどちらの制約にも縛られず
@@ -275,18 +251,16 @@ pub trait AutoregressiveModel {
 }
 
 /// `AutoregressiveModel::forward_step` の戻り値を検査し `vocab_size`
-/// を返す（イシュー #2191 セキュリティ考慮: モデル実装のバグで shape が
-/// ステップ間で変化しても [`generate`] が誤ったオフセットで host メモリを
-/// 読まないようにする fail-closed 検査）。
+/// を返す（セキュリティ: モデル実装のバグで shape がステップ間で変化しても
+/// [`generate`] が誤ったオフセットで host メモリを読まないようにする
+/// fail-closed 検査）。
 ///
-/// 併せて `vocab_size <= i32::MAX` を全戦略共通で検証する（codex-review
-/// 指摘・PR #2324 是正。公開 API の token id は `Tensor<i32>` のため、
-/// [`greedy_argmax`] が返す `usize` 添字を `sample_step` で `as i32` へ
-/// 変換する箇所〈Greedy〉が `V > i32::MAX` で負値へ折り返り、次の
-/// `forward_step` へ不正な token id を渡しうる。TopK／Temperature も
-/// 添字を `i32` の `Tensor` へ書き戻すため同じ契約を共有する。この検査は
-/// prefill・decode 双方の呼び出しを通る本関数に置くことで、全戦略・
-/// 全ステップで漏れなく適用される）。
+/// 併せて `vocab_size <= i32::MAX` を全戦略共通で検証する（公開 API の token id は
+/// `Tensor<i32>` のため、[`greedy_argmax`] が返す `usize` 添字を `sample_step` で
+/// `as i32` へ変換する箇所〈Greedy〉が `V > i32::MAX` で負値へ折り返り、次の
+/// `forward_step` へ不正な token id を渡しうる。TopK／Temperature も添字を `i32` の
+/// `Tensor` へ書き戻すため同じ契約を共有する。prefill・decode 双方が通る本関数に
+/// 置くことで全戦略・全ステップに適用される）。
 fn validate_forward_step_output(
     logits: &Tensor<f32>,
     expected_batch: usize,
@@ -426,7 +400,7 @@ fn sample_step(
 
 /// 1 行の logits（有限は呼び出し元が検証済み）から `multinomial` へ渡す f32 重み
 /// （長さ `row.len()`）を作る。[`sample_step`] と speculative 版
-/// （`speculative::generate_speculative` のサンプリング分岐。#3101）が共有し、
+/// （`speculative::generate_speculative` のサンプリング分岐）が共有し、
 /// 受理確率の `p`・`q` を `generate` と同じ分布定義から導く。
 /// `TopK` は上位 k 外を 0.0、`Temperature` は全語彙。`Greedy` は one-hot
 /// （呼ばれない前提だが panic せず argmax の one-hot を返す）。
@@ -474,7 +448,7 @@ fn build_output(
     Tensor::new(flat, &shape).map_err(AutodiffError::Shape)
 }
 
-/// 自己回帰生成ループ本体（イシュー #2191）。`input_ids`（`[T]` または
+/// 自己回帰生成ループ本体。`input_ids`（`[T]` または
 /// `[B, T]`）を prompt として、`config.max_length` に達するまで
 /// `model.forward_step` を繰り返し呼び、`config.strategy` に従って次
 /// トークンを選ぶ。`input_ids` が rank 1 なら出力も rank 1（`[T]` →
@@ -546,7 +520,7 @@ pub fn generate<M: AutoregressiveModel + ?Sized>(
     // `i32`）が実際に確保するバイト数が `Vec` allocation 上限
     // （`isize::MAX` バイト）を超えると capacity overflow で panic
     // する（本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`
-    // に反する。codex-review 指摘・PR #2324 是正。他クレートの同型
+    // に反する。他クレートの同型
     // 検査は `tensor-core::checked_numel_for`・`backend-cpu::linalg::
     // checked_numel_for` 等を参照）。確保前にバイト数も検証し、
     // 確保不能な場合は型付きエラーとして返す。
@@ -871,8 +845,8 @@ mod tests {
 
     #[test]
     fn validate_vocab_le_i32_max_rejects_i32_max_plus_one() {
-        // codex-review 指摘（PR #2324）: `V > i32::MAX` を fail-closed で
-        // 拒否する（Greedy の `as i32` 変換が負値へ折り返るのを防ぐ）。
+        // `V > i32::MAX` を fail-closed で拒否する
+        // （Greedy の `as i32` 変換が負値へ折り返るのを防ぐ）。
         assert!(validate_vocab_le_i32_max(i32::MAX as usize + 1).is_err());
     }
 }

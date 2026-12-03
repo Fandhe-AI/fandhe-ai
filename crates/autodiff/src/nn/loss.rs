@@ -1,45 +1,27 @@
-//! 損失関数群（親イシュー #189「損失関数（MSE・CrossEntropy）の実装」）。
+//! 損失関数群。
 //!
-//! `nn::activation`（`nn/activation.rs`）と同じ設計方針を踏襲する:
-//! 各構造体は `Var`（`crate::var`）の対応メソッドを呼ぶだけの薄い
-//! ラッパーに徹し（REQ-9「互換 API 層は自作コアの上の薄いラッパーに
-//! 徹する」の精神を `nn` モジュールにも適用。`nn/mod.rs` の境界説明
-//! 参照）、共通 `Module` trait は未定義のため個別に `forward` を公開する
-//! （trait 統一は #94/#95 側で設計する）。
+//! `nn::activation`（`nn/activation.rs`）と同じ設計方針: 各構造体は `Var`（`crate::var`）の
+//! 対応メソッドを呼ぶだけの薄いラッパーに徹し（REQ-9。`nn/mod.rs` の境界説明参照）、
+//! 共通 `Module` trait は未定義のため個別に `forward` を公開する。
 //!
-//! - #190（TASK-9.1c 相当）で `MseLoss`（`Var::mse_loss_with` の
-//!   ラッパー）を追加した。
-//! - #191 で `CrossEntropyLoss`（`Var::cross_entropy_loss` の
-//!   ラッパー）を追加した。log-softmax → NLL を個別オペ合成せず、
-//!   `Var::cross_entropy_loss`（`crate::var`）側で 1 個の融合オペ
-//!   （`tape::Op::CrossEntropyLoss`）として実装する（実装計画 §3.1）。
-//!   **Softmax 単体の公開活性化は本イシューのスコープ外**のまま維持する
-//!   （`nn/activation.rs` の「Softmax は CE と密結合のため対象外」判断を
-//!   踏襲）。
-//! - #1737（親イシュー #1609）で `BceLoss`（`Var::bce_loss` の
-//!   ラッパー。PyTorch `nn.BCELoss` 相当）・`BceWithLogitsLoss`
-//!   （`Var::bce_with_logits_loss` の薄いラッパー。PyTorch
-//!   `nn.BCEWithLogitsLoss` 相当）を追加した。`MseLoss` と同じ
-//!   「`BackendOps` の融合カーネル優先・`Unsupported` のみホスト
-//!   参照実装へフォールバック」パターンの実体は `Var` 側にあり、
-//!   ここでは呼ぶだけ。
-//! - #2167（親イシュー #2131）で距離ベースの損失 3 種
-//!   （`CosineEmbeddingLoss`・`MarginRankingLoss`・`TripletMarginLoss`）
-//!   と `PoissonNllLoss` を追加した。`L1Loss` と同じく `crate::loss_ops`
-//!   の自由関数を呼ぶだけの薄いラッパー（`Var` の委譲メソッドは #2539 で
-//!   facade 公開済み。本構造体自体は #2602 で `fandhe_ai::nn::loss` へ公開済み）。
-//! - #2168（親イシュー #2131）で `CtcLoss`（`crate::loss_ops::ctc_loss`
-//!   の薄いラッパー。PyTorch `nn.CTCLoss` 相当）を追加した。上記と同じ
-//!   「自由関数を呼ぶだけ」パターン。`Var::ctc_loss` は #2540 で facade 公開済み
-//!   （本構造体自体は #2602 で `fandhe_ai::nn::loss` へ公開済み）。
-//! - #2854（親イシュー #2852）で、`Var` の委譲メソッド 5 本（`bce_with_logits_loss_with` ほか）が取る
-//!   オプション型 5 つ（`BceWithLogitsOptions`・`GaussianNllOptions`・`MultiMarginOptions`・
-//!   `MultiLabelSoftMarginOptions`・`SigmoidFocalLossOptions`）を、既存のオプション型 4 つと同じ本モジュール
-//!   経由の 1 経路へ `pub use` した（実体は `elementwise_loss_ops`／`margin_focal_loss_ops`）。
+//! - `MseLoss`: `Var::mse_loss_with` のラッパー。
+//! - `CrossEntropyLoss`: `Var::cross_entropy_loss` のラッパー。log-softmax → NLL を個別オペ合成せず、
+//!   `Var` 側で 1 個の融合オペ（`tape::Op::CrossEntropyLoss`）として実装する（実装計画 §3.1）。
+//!   Softmax 単体の公開活性化は本イシューのスコープ外のまま維持する（`nn/activation.rs` の
+//!   「Softmax は CE と密結合のため対象外」判断を踏襲）。
+//! - `BceLoss`（PyTorch `nn.BCELoss` 相当）・`BceWithLogitsLoss`（`nn.BCEWithLogitsLoss` 相当）:
+//!   `Var::bce_loss`／`Var::bce_with_logits_loss` の薄いラッパー。「`BackendOps` の融合カーネル優先・
+//!   `Unsupported` のみホスト参照実装へフォールバック」の実体は `Var` 側にある。
+//! - `CosineEmbeddingLoss`・`MarginRankingLoss`・`TripletMarginLoss`・`PoissonNllLoss`・`CtcLoss`
+//!   （PyTorch `nn.CTCLoss` 相当）: `L1Loss` と同じく `crate::loss_ops` の自由関数を呼ぶだけの薄い
+//!   ラッパー。`Var` の委譲メソッドと本構造体は facade 公開済み（`fandhe_ai::nn::loss`）。
+//! - `Var` の委譲メソッド 5 本（`bce_with_logits_loss_with` ほか）が取るオプション型 5 つ
+//!   （`BceWithLogitsOptions`・`GaussianNllOptions`・`MultiMarginOptions`・
+//!   `MultiLabelSoftMarginOptions`・`SigmoidFocalLossOptions`）は、既存のオプション型 4 つと同じ
+//!   本モジュール経由の 1 経路へ `pub use` する（実体は `elementwise_loss_ops`／`margin_focal_loss_ops`）。
 //!
-//! `Reduction`（mean/sum 縮約）は MSE・CrossEntropy の両損失で共有する
-//! ため `crate::var::Reduction`（#190 が定義）をそのまま再利用し、
-//! `nn::loss` 側には重複定義を置かない。
+//! `Reduction`（mean/sum 縮約）は MSE・CrossEntropy で共有するため `crate::var::Reduction` を
+//! 再利用し、`nn::loss` 側に重複定義を置かない。
 
 use fandhe_ai_tensor_core::Tensor;
 

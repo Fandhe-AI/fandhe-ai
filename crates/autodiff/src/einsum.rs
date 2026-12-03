@@ -1,64 +1,34 @@
-//! einsum 記法（PyTorch `torch.einsum`／TensorFlow `tf.einsum` 相当）の
-//! 解釈器と、既存の `Var` 演算（[`crate::var::Var::matmul`]／`sum`／
-//! `permute`／`reshape`／`mul`／`contiguous`）への分解ドライバ
-//! （イシュー #1620・`docs/compat-feature-gap.md` §2.6）。
+//! einsum 記法（PyTorch `torch.einsum`／TensorFlow `tf.einsum` 相当）の解釈器と、既存の `Var` 演算
+//! （[`crate::var::Var::matmul`]／`sum`／`permute`／`reshape`／`mul`／`contiguous`）への分解ドライバ
+//! （`docs/compat-feature-gap.md` §2.6）。
 //!
-//! **設計方針（新規カーネルを追加しない）**: 汎用縮約記法を「既存 GEMM
-//! （`Var::matmul`）」「既存縮約（`Var::sum`）」「既存 view（`Var::
-//! permute`／`reshape`）」「既存 broadcast 乗算（`Var::mul`）」への
-//! 分解として実装する。これにより VJP は分解先の各演算の VJP 合成
-//! として自動的に成立し（`einsum` 専用の VJP を `grad.rs` に追加しない）、
-//! バックエンド間数値一致も既存の parity 契約（`Var::matmul` と同一の
-//! FMA 契約・CUDA TF32 opt-in 挙動）に帰着する。`BackendOps` への
-//! メソッド追加も行わない——分解先の演算がすでに 3 バックエンドで
-//! 実装済みのため「該当バックエンドすべてに実装」は分解によって
-//! 自動的に充足される。
+//! **設計方針（新規カーネルを追加しない）**: 汎用縮約を既存 GEMM（`Var::matmul`）・縮約（`Var::sum`）・
+//! view（`Var::permute`／`reshape`）・broadcast 乗算（`Var::mul`）へ分解する。VJP は分解先の VJP 合成で
+//! 自動的に成立し（`einsum` 専用の VJP を `grad.rs` に置かない）、バックエンド間数値一致も `Var::matmul`
+//! の parity 契約（FMA 契約・CUDA TF32 opt-in）に帰着する。`BackendOps` にも足さない。
 //!
-//! **受理範囲（v1・安全側）**:
-//! - 添字は ASCII 英字のみ（空白は無視）。
-//! - ellipsis（`...`）は未対応（`AutodiffError::InvalidArgument`）。
-//! - 同一オペランド内の添字重複（対角／trace。例 `"ii->i"`）は未対応。
-//! - 出力添字の重複は未対応。
-//! - `->` 省略時は NumPy `einsum` 既定と同じ「入力に 1 回だけ現れる
-//!   添字を ASCII 昇順に並べたもの」を出力とみなす。
-//! - オペランドは 1〜2 個限定。3 個以上は本イシューのスコープ外として
-//!   拒否する（N 項の左畳み込みは将来拡張。`out-of-scope-tracking.md`
-//!   に従いユーザー承認後に別途対応する）。
-//! - 2 項の縮約で、両オペランドと出力に共通する「batch 添字」
-//!   （例 `"bij,bjk->bik"`）を伴うものは、rank≥3 `Var::matmul`
-//!   （イシュー #1715。親 #1600）への分解で受理する
-//!   （`[batch..., L, K]×[batch..., K, R]` への正規化 → rank≥3
-//!   `Var::matmul` 1 回 → 出力形状への復元。実装はイシュー #2149、
-//!   公開入口 [`crate::var::Var::einsum`]（facade `fandhe_ai::Var`
-//!   経由）への開放はイシュー #2517。従来 `Err` だった入力が `Ok`
-//!   になるだけで、既に受理していた入力の挙動は不変）。
-//!   [`crate::einsum_batch::einsum_batched`] は公開済み 0.10.0
-//!   互換のための同一挙動の薄い委譲として維持する。
+//! **受理範囲（安全側）**: 添字は ASCII 英字のみ（空白は無視）。ellipsis（`...`）・同一オペランド内の
+//! 添字重複（対角／trace。例 `"ii->i"`）・出力添字の重複は未対応（`AutodiffError::InvalidArgument`）。
+//! `->` 省略時は NumPy 既定と同じ「入力に 1 回だけ現れる添字を ASCII 昇順に並べたもの」。
+//! オペランドは 1〜2 個限定で、3 個以上は拒否する（N 項の左畳み込みは将来拡張。
+//! `out-of-scope-tracking.md` に従いユーザー承認後に別途対応する）。
+//! 2 項で両オペランドと出力に共通する batch 添字（例 `"bij,bjk->bik"`）を伴うものは、
+//! `[batch..., L, K]×[batch..., K, R]` への正規化 → rank≥3 `Var::matmul` 1 回 → 出力形状への復元で
+//! 受理する（公開入口は [`crate::var::Var::einsum`]。[`crate::einsum_batch::einsum_batched`] は公開済み
+//! 0.10.0 互換のための同一挙動の薄い委譲）。
 //!
-//! **数値契約**: GEMM 経路（`contract` が非空・`batch` が空）は
-//! `Var::matmul` をそのまま呼ぶため、CUDA TF32 opt-in の挙動を含めて
-//! `matmul` と同一。batch 経路（`contract`・`batch` とも非空）は
-//! rank≥3 `Var::matmul`（`gemm_batched`）をそのまま呼ぶため、こちらも
-//! FMA 契約・TF32 opt-in 挙動を含めて `matmul` と完全に同一（新しい
-//! 丸め経路を作らない）。追加の丸め経路は作らない
-//! （`.claude/rules/coding-rust.md` FMA 契約統一）。
+//! **数値契約**: GEMM 経路（`contract` 非空・`batch` 空）と batch 経路（`contract`・`batch` とも非空）は
+//! `Var::matmul`（rank≥3 は `gemm_batched`）をそのまま呼ぶため、FMA 契約・TF32 opt-in 挙動を含めて
+//! `matmul` と同一で、新しい丸め経路を作らない（`.claude/rules/coding-rust.md` FMA 契約統一）。
 //!
-//! **batch 経路の既知の制約**: `create_graph::validate_ancestors` は
-//! rank≥3 の `MatMul` を高階微分（`Tape::backward_create_graph`）の
-//! 対象外として拒否する（`crates/autodiff/src/create_graph.rs`）。
-//! そのため batch 添字を伴う einsum は二階微分では使えない（型付き
-//! エラーとして拒否され、panic はしない）。また、einsum の次元検査は
-//! 完全一致のみを要求し size-1 broadcast は行わない（`Var::einsum` の
-//! 既存契約のまま）。
+//! **batch 経路の既知の制約**: `create_graph::validate_ancestors` は rank≥3 の `MatMul` を高階微分
+//! （`Tape::backward_create_graph`）の対象外として拒否するため、batch 添字を伴う einsum は二階微分では
+//! 使えない（型付きエラーで拒否され panic しない）。次元検査は完全一致のみで size-1 broadcast は行わない。
 //!
-//! **検証と Var 操作の分離**: `einsum_binary` は `compute_binary_plan`
-//! （純関数。添字集合のみから分類・拒否判定を行い `Var` を一切
-//! 操作しない）が全検証（presum 計画・batch/contract/left/right 分類・
-//! 内部整合性検査・batch∧contract 非空の拒否）を終えてから、初めて
-//! `apply_presum`（`Var::sum` を実行）を呼ぶ。旧実装は presum の
-//! `Var::sum` を tape へ push した**後**に batch 拒否を行っており、
-//! 拒否時に迷子ノードが残る欠陥があった（分類は添字集合のみで決まり
-//! presum の実行結果には依存しないため、順序を入れ替えられる）。
+//! **検証と Var 操作の分離**: `einsum_binary` は `compute_binary_plan`（純関数。添字集合のみから
+//! 分類・拒否判定を行い `Var` を操作しない）で全検証（presum 計画・batch/contract/left/right 分類・
+//! 内部整合性検査・batch∧contract 非空の拒否）を終えてから `apply_presum`（`Var::sum`）を呼ぶ。
+//! 拒否が presum の `Var::sum` の後だと迷子ノードが tape に残るため、この順序を保つ。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -184,8 +154,7 @@ fn parse(spec: &str) -> Result<EinsumSpec, AutodiffError> {
 
 /// [`crate::var::Var::einsum`] の実装本体（`pub(crate)`。`Var::einsum`
 /// と [`crate::einsum_batch::einsum_batched`]（公開済み 0.10.0 互換の
-/// 薄い委譲）から呼ばれる）。batch 添字を伴う 2 項縮約も受理する
-/// （イシュー #2517。旧 `BatchContraction` モードは撤去済み）。
+/// 薄い委譲）から呼ばれる）。batch 添字を伴う 2 項縮約も受理する。
 /// クロステープ検査 → パース → オペランド数・rank 一致検査 → 次元
 /// サイズ一致検査 → 分解ドライバの順で処理する（tape へノードを push
 /// するのは分解ドライバ内部の検証完了後のみ。モジュール doc「検証と
@@ -279,8 +248,7 @@ fn perm_indices(current: &[char], target: &[char]) -> Result<Vec<usize>, Autodif
 }
 
 /// `v`（添字順 `current`）を `target` の順へ並べ替える（`Var::permute`
-/// 1 回に帰着。イシュー #1679 で追加された `Var::permute` を使う——
-/// 旧実装の `transpose` チェーンから置き換え）。恒等順序（`current ==
+/// 1 回に帰着）。恒等順序（`current ==
 /// target`）の場合は `Var::permute` を呼ばずノードを積まない
 /// （`"ij,jk->ik"` が `MatMul` ノード 1 個だけを記録する契約。
 /// モジュール doc「検証と Var 操作の分離」節の前段に相当する最適化）。
@@ -587,7 +555,7 @@ fn einsum_mul_path<'t>(plan: EinsumMulPlan<'_, 't>) -> Result<Var<'t>, AutodiffE
 }
 
 /// [`einsum_matmul_path`] へ渡す引数群（`EinsumMulPlan` と同じ理由で
-/// 構造体化）。`batch`（イシュー #2149）が空なら従来どおりの 2 次元
+/// 構造体化）。`batch` が空なら 2 次元
 /// `Var::matmul` 経路、非空なら rank≥3 `Var::matmul`
 /// （`gemm_batched`）へ分解する経路を通る（`einsum_matmul_path` 内で
 /// 分岐）。
@@ -606,10 +574,9 @@ struct EinsumMatmulPlan<'a, 't> {
 
 /// `contract` が非空（呼び出し元 `compute_binary_plan` で検査済み）の
 /// 二項 einsum を `Var::matmul`（GEMM）で計算する。`batch` が空なら
-/// 2 次元 `[L,K]×[K,R]` 経路（従来どおり）、非空なら
-/// `[B,L,K]×[B,K,R]` の rank-3 `Var::matmul`（`gemm_batched`。イシュー
-/// #1715）へ分解する経路（イシュー #2149。`compute_binary_plan` が
-/// batch 非空も受理する）。`contract` に
+/// 2 次元 `[L,K]×[K,R]` 経路、非空なら
+/// `[B,L,K]×[B,K,R]` の rank-3 `Var::matmul`（`gemm_batched`）へ分解する経路
+/// （`compute_binary_plan` が batch 非空も受理する）。`contract` に
 /// 複数添字が含まれる場合は、それらをまとめて 1 本の `K` 軸へ
 /// `reshape` してから `matmul` を 1 回呼ぶ（多軸縮約を単一 GEMM
 /// 呼び出しへ帰着させる標準的な手法）。恒等 permute・shape 不変の
@@ -665,7 +632,7 @@ fn einsum_matmul_path<'t>(plan: EinsumMatmulPlan<'_, 't>) -> Result<Var<'t>, Aut
         return apply_permute(out_reshaped, &cur_labels, out_labels);
     }
 
-    // batch 経路（イシュー #2149）: [B, L, K] × [B, K, R] の rank-3
+    // batch 経路: [B, L, K] × [B, K, R] の rank-3
     // `Var::matmul` 1 回へ分解する。
 
     // A: [batch..., left..., contract...] → [B, L, K]。
@@ -792,7 +759,7 @@ mod tests {
 
     /// `Var::contiguous` は既に contiguous な入力に対して新規ノードを
     /// 積まず自身をそのまま返す（`permute` チェーンの有無に関わらない
-    /// passthrough 契約。イシュー #1620）。
+    /// passthrough 契約）。
     #[test]
     fn contiguous_is_passthrough_for_already_contiguous_value() {
         let tape = Tape::new();
@@ -808,7 +775,7 @@ mod tests {
     }
 
     /// `Var::contiguous` は permute で non-contiguous になった値に対し
-    /// `Op::Contiguous` ノードを 1 個だけ積む（イシュー #1620）。
+    /// `Op::Contiguous` ノードを 1 個だけ積む。
     #[test]
     fn contiguous_materializes_non_contiguous_permute_result() {
         let tape = Tape::new();
@@ -829,7 +796,7 @@ mod tests {
     /// `Op::Contiguous` の VJP は恒等パススルー（`grad.rs::
     /// vjp_dispatch_contiguous_returns_single_input` の end-to-end 版）。
     /// `permute` を挟んだ `contiguous()` の backward が期待どおりの
-    /// shape・一様勾配になることを確認する（イシュー #1620）。
+    /// shape・一様勾配になることを確認する。
     #[test]
     fn contiguous_backward_passes_upstream_through_inverse_permute() {
         let tape = Tape::new();
@@ -856,8 +823,7 @@ mod tests {
     /// `crate::einsum::einsum`（`Var::einsum` の実装本体）を直接呼び、
     /// presum の `Var::sum` が実行される**前**に検証が完了する設計
     /// （モジュール doc「検証と Var 操作の分離」）を検証する回帰テスト
-    /// （イシュー #1620。#2517 で拒否例を batch 縮約から次元不一致へ
-    /// 差し替え）。
+    /// （拒否例は次元不一致）。
     #[test]
     fn einsum_rejects_invalid_input_without_pushing_nodes() {
         let tape = Tape::new();
@@ -876,7 +842,7 @@ mod tests {
     /// batch 添字を伴う縮約（`"bij,bjk->bik"`）は tape へ `Op::MatMul`
     /// ノードを 1 個だけ push して受理される（恒等 permute・shape 不変
     /// reshape のスキップにより `Var::matmul` 直接呼び出しと同じノード
-    /// 数になる根拠。イシュー #2149・#2517）。
+    /// 数になる根拠）。
     #[test]
     fn einsum_accepts_batch_contraction_as_single_matmul_node() {
         let tape = Tape::new();
@@ -896,8 +862,7 @@ mod tests {
         assert_eq!(out.value().as_slice(), direct.value().as_slice());
     }
 
-    /// [`compute_binary_plan`] の batch／contract／left／right 分類
-    /// （イシュー #2149・#2517）。
+    /// [`compute_binary_plan`] の batch／contract／left／right 分類。
     #[test]
     fn compute_binary_plan_classifies_batch_contract_left_right() {
         let a_labels = ['b', 'i', 'j'];

@@ -1,25 +1,17 @@
 //! 勾配伝播 API（`Tape::backward`・`Gradients`）。
 //!
-//! TASK-1.5a（#16）が記録したテープ列（`tape::TapeNode`）を発生順とは
-//! 逆順に走査し、TASK-1.5b（#17）の `grad::vjp()` が返す「ノードごとの
-//! 入力側勾配寄与」を入力 `NodeId` へ蓄積する。`vjp()` 自身は寄与を返す
-//! だけで蓄積しない、という #17 で確定した責務境界をここで引き継ぐ
-//! （`grad.rs` モジュールコメント参照）。
+//! テープ列（`tape::TapeNode`）を発生順とは逆順に走査し、`grad::vjp()` が返す「ノードごとの
+//! 入力側勾配寄与」を入力 `NodeId` へ蓄積する。`vjp()` 自身は寄与を返すだけで蓄積しない
+//! という責務境界をここで引き継ぐ（`grad.rs` モジュールコメント参照）。
 //!
-//! API 形状は `docs/public-api-design.md` §3.1 で確定済み。逆走査・
-//! 蓄積アルゴリズムは PoC-v2-2 参照実装
-//! （`docs/spec/03-poc/poc-v2-2-autodiff/code/rust/src/tape.rs` の
-//! `backward()`/`accumulate()`）を f32・`vjp()` ディスパッチ経由の形へ
-//! productize したもの。
+//! API 形状は `docs/public-api-design.md` §3.1。逆走査・蓄積アルゴリズムは PoC-v2-2 参照実装
+//! （`docs/spec/03-poc/poc-v2-2-autodiff/code/rust/src/tape.rs` の `backward()`/`accumulate()`）を
+//! f32・`vjp()` ディスパッチ経由の形へ productize したもの。
 //!
-//! **学習ループでの運用**: `Tape` はステップごとに使い捨てる運用、または
-//! `Tape::reset()`（#1048）で葉プレフィックスまで切り詰めて再利用する
-//! 運用のいずれにも対応する（`tape.rs` モジュールコメント「学習ループ
-//! での運用」・`docs/public-api-design.md` §3.1.1）。`backward()` はテープへ
-//! ノードを追加しないため、`nodes` の不変借用 1 回で走査を完結できる
-//! （`RefCell` の二重可変借用 panic の余地を作らない）。`reset()` を挟んだ
-//! 後の `Gradients` は世代番号（`Gradients::epoch`）により無効化される
-//! （`Gradients::get` 参照）。
+//! **学習ループでの運用**: `Tape` はステップごとに使い捨てる運用、または `Tape::reset()` で
+//! 葉プレフィックスまで切り詰めて再利用する運用のいずれにも対応する（`tape.rs` モジュールコメント
+//! 「学習ループでの運用」・`docs/public-api-design.md` §3.1.1）。`reset()` を挟んだ後の
+//! `Gradients` は世代番号（`Gradients::epoch`）により無効化される（`Gradients::get` 参照）。
 
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
@@ -51,8 +43,7 @@ pub struct Gradients {
     /// （[`ResidentResolver::fill_resident_weight_grad`]）を使った場合、
     /// `resolver.resident_backward_fingerprint()`（`(store_id,
     /// backward_serial, pending 世代)`）をそのまま保持する（resolver を
-    /// 使わない素の `Tape::backward` では `None`）。イシュー #1212 の
-    /// codex-review P0 是正・その追加是正: `DeviceParamStore::step` が
+    /// 使わない素の `Tape::backward` では `None`）。`DeviceParamStore::step` が
     /// この値を「渡された `Gradients` が今回のストア・今回の backward
     /// 呼び出し・**今まさに消費しようとしている pending** の結果で
     /// あること」の検査に使う（`Gradients::get` の `tape_id`／`epoch`
@@ -114,15 +105,14 @@ impl Gradients {
     }
 
     /// この `Gradients` を生んだ backward 呼び出しの resident
-    /// フィンガープリント（`(store_id, backward_serial)`）を返す
-    /// （イシュー #1212 の codex-review P0 是正）。`crate::optim::
+    /// フィンガープリント（`(store_id, backward_serial)`）を返す。`crate::optim::
     /// device_store::DeviceParamStore::step` 限定の内部検査用途
     /// （`pub(crate)`。公開 API 面には出さない）。
     pub(crate) fn resident_fingerprint(&self) -> Option<(u64, u64, Option<u64>)> {
         self.resident_fingerprint
     }
 
-    /// AMP 常駐 step（`crate::optim::device_store::amp`。イシュー #2181）
+    /// AMP 常駐 step（`crate::optim::device_store::amp`）
     /// 専用の合成コンストラクタ。unscale 済みのホスト勾配から、通常の
     /// `Tape::backward`／`DeviceParamStore::backward` が返す形と同じ
     /// `Gradients` を組み立てる（`pub(crate)` — `backward_impl` を経由
@@ -175,14 +165,13 @@ impl Tape {
     }
 
     /// 同一 `Tape` 上で `loss` を逆伝播し、その結果を既存の `into`
-    /// （同一世代の `Gradients`）へ**加算**する（イシュー #1749）。
+    /// （同一世代の `Gradients`）へ**加算**する。
     ///
     /// PyTorch の「同一パラメータに対し `loss.backward()` を複数回
     /// 呼ぶと `.grad` に加算される」契約（勾配蓄積によるマイクロ
     /// バッチ・複数損失の学習）の opt-in 版。素の [`Tape::backward`]
-    /// は呼び出しごとに独立した `Gradients` を返す意味論のまま不変
-    /// ——本メソッドはそれとは別に、利用者が明示的に合成先
-    /// （`into`）を指定したときにのみ蓄積する（`docs/
+    /// は呼び出しごとに独立した `Gradients` を返す。本メソッドは
+    /// 利用者が合成先（`into`）を明示したときにのみ蓄積する（`docs/
     /// autodiff-retain-graph-accumulate-decision.md` §2.2）。
     ///
     /// 処理順序（原子的マージ。途中の `Err` は `into` を無変更のまま
@@ -269,14 +258,10 @@ impl Tape {
         }
 
         // `backward` はノードを追加しないため、`n` は事前に確定して
-        // よい。ただし activation checkpointing（イシュー #1624）の
-        // 再解放（`release_checkpoints_ending_at`）が逆走査の途中で
-        // `self.nodes.borrow_mut()` を要求するため、走査全体を単一の
-        // 不変借用で完結させていた旧実装から**反復ごとに借用を取得
-        // ・その反復内で drop する**方式へ変更した（`RefCell` の二重
-        // 可変借用 panic を避けるための実装規律は変わらないが、
-        // 借用の生存期間を反復単位へ narrow 化する。`docs/
-        // autodiff-checkpoint-design.md` §3.1 点 4・`Tape::
+        // よい。activation checkpointing の再解放（`release_checkpoints_ending_at`）が
+        // 逆走査の途中で `self.nodes.borrow_mut()` を要求するため、借用は**反復ごとに
+        // 取得しその反復内で drop する**（`RefCell` の二重可変借用 panic を避ける。
+        // `docs/autodiff-checkpoint-design.md` §3.1 点 4・`Tape::
         // release_checkpoints_ending_at` doc 参照）。
         let n = self.nodes.borrow().len();
 
@@ -369,8 +354,7 @@ impl Tape {
                     &nodes,
                     self.ops(),
                     resolver,
-                    // イシュー #1212 codex-review P0 追加是正: 差分対象
-                    // テープ自身（`self`）の `id`／`epoch()` を resident 経路
+                    // 差分対象テープ自身（`self`）の `id`／`epoch()` を resident 経路
                     // の由来検証用にスレッドする（`grad::vjp` doc 参照）。
                     self.id,
                     self.epoch(),
@@ -423,7 +407,7 @@ impl Tape {
 /// `accumulate()` 相当）。初回流入は `Some` を差し込むだけ、2 回目以降
 /// は既存値と合算する。
 ///
-/// **イシュー #1583**: fan-out（同一ノードが複数の下流ノードから
+/// fan-out（同一ノードが複数の下流ノードから
 /// 勾配を受け取る）で発生する同 shape 加算を、`grad::ELEMENTWISE_VJP_
 /// VIA_BACKEND_OPS` が `true` の場合は `ops.add`（forward の `Var::add`
 /// と同じ CPU 並列／CUDA／Metal カーネル経由）で計算する
