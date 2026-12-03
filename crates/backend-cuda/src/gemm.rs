@@ -184,8 +184,8 @@ thread_local! {
     /// `TILED_PIPELINE_LAUNCH_COUNT` のうち、実際に 128×64 側
     /// （[`TiledPipelineTile::Bm128Bn64`]。[`tiled_pipeline_tile_kind`]
     /// の形状条件付き選択）へルーティングした回数。
-    /// `TILED_PIPELINE_128X64_PRODUCTION_ENABLED` が `false` の既定状態
-    /// では常に 0 のまま増加しない（第 2 スロットが常に `None` のため）。
+    /// `TILED_PIPELINE_128X64_PRODUCTION_ENABLED` が `false` の場合
+    /// （現在は `true`）は常に 0 のまま増加しない（第 2 スロットが常に `None` のため）。
     pub(crate) static TILED_PIPELINE_128X64_LAUNCH_COUNT: Cell<u64> = const { Cell::new(0) };
 
     /// VJP 専用 NT/TN 転置入口（`run_tiled_f32_nt`／`run_tiled_f32_tn`／
@@ -588,8 +588,8 @@ pub struct CudaGemm {
     /// 128×64×16 pipeline カーネル（`TiledPipelineTile::Bm128Bn64`）の第 2 スロット。`tiled_pipeline`（64×64。
     /// 常にコンパイルされる）に加えて [`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`] が `true` の場合のみ追加で
     /// コンパイルする（64×64 の「置換」ではなく「追加」意味論。GB10 実機の純カーネル時間比較に基づく
-    /// 形状条件付き選択〈[`tiled_pipeline_tile_kind`]〉のため）。既定 `false` では一切コンパイルされず常に `None`
-    /// （JIT コスト・`select_tiled_f32_kernel` の分岐先とも不変）。診断専用の `new_with_tiled_pipeline_128x64`
+    /// 形状条件付き選択〈[`tiled_pipeline_tile_kind`]〉のため）。`false` では一切コンパイルされず常に `None`
+    /// （既定は `true`。JIT コスト・`select_tiled_f32_kernel` の分岐先とも不変）。診断専用の `new_with_tiled_pipeline_128x64`
     /// （`internal-diagnostics`）は本フィールドではなく `tiled_pipeline` を直接差し替える
     /// （bit 一致テスト T7〜T11 の契約を変えないため）。
     tiled_pipeline_128x64: Option<TiledPipelineFunction>,
@@ -1218,8 +1218,7 @@ fn tiled_pipeline_128x64_descriptor() -> Result<CudaKernelDescriptor, CudaError>
 /// 128×64×16 pipeline カーネル（既定 stage 数固定）を単独でロードする
 /// （[`compile_tiled_pipeline`] の 128×64 版）。[`Self::new`](CudaGemm::new)
 /// からは [`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`] が `true` の場合に
-/// のみ呼ばれ（既定 `false` のため通常は呼ばれない＝コンパイルコスト
-/// なし）、それ以外では [`CudaGemm::new_with_tiled_pipeline_128x64`]
+/// のみ呼ばれ（`false` ではコンパイルコストなし）、それ以外では [`CudaGemm::new_with_tiled_pipeline_128x64`]
 /// （`internal-diagnostics` feature 限定の診断入口）からのみ呼ばれる。
 fn compile_tiled_pipeline_128x64(device: &CudaDevice) -> Result<TiledPipelineFunction, CudaError> {
     let descriptor = tiled_pipeline_128x64_descriptor()?;
@@ -1243,12 +1242,12 @@ fn compile_tiled_pipeline_128x64(device: &CudaDevice) -> Result<TiledPipelineFun
 
 /// 128×64×16 pipeline カーネルの本番結線スイッチ。
 ///
-/// `false`（既定）: [`CudaGemm::new`] は 64×64 版（[`compile_tiled_pipeline`]。`tiled_pipeline` スロット）のみを
+/// `false`: [`CudaGemm::new`] は 64×64 版（[`compile_tiled_pipeline`]。`tiled_pipeline` スロット）のみを
 /// コンパイルし、128×64 版（`tiled_pipeline_128x64` 第 2 スロット）は一切コンパイルしない（JIT コスト・
 /// `run_tiled_f32` 系 3 入口の挙動とも不変）。128×64 版へは `internal-diagnostics` feature 限定の診断入口
 /// （[`CudaGemm::new_with_tiled_pipeline_128x64`]・[`CudaGemm::compile_tiled_pipeline_128x64_variant`]）からのみ到達する。
 ///
-/// `true`: 64×64 版に**加えて**128×64 版も第 2 スロットへ追加コンパイルする（「置換」ではなく「追加」）。
+/// `true`（現在値・既定で有効）: 64×64 版に**加えて**128×64 版も第 2 スロットへ追加コンパイルする（「置換」ではなく「追加」）。
 /// `select_tiled_f32_kernel` は形状が [`tiled_pipeline_tile_kind`] の閾値（`TILED_PIPELINE_128X64_MIN_M`／
 /// `_MIN_N`／`_MIN_K`）を満たす場合のみ 128×64 側へ分岐し、それ以外は 64×64 側を使う。
 ///
@@ -1286,7 +1285,7 @@ pub(crate) const TILED_PIPELINE_128X64_MIN_K: Option<u32> = Some(1024);
 /// （イシュー #1344。`tiled_f32_kernel_kind` と同型の設計: 形状条件を
 /// 満たさない、または 128×64 ハンドル自体が未コンパイル
 /// （`has_128x64` が偽。[`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`] が
-/// `false` の既定状態を含む）場合は常に安全側の 64×64 へ fail-closed
+/// `false` の場合を含む）場合は常に安全側の 64×64 へ fail-closed
 /// フォールバックする）。
 ///
 /// 閾値（`TILED_PIPELINE_128X64_MIN_N`/`_MIN_K`）は 2 軸ともを満たす場合
@@ -2509,9 +2508,9 @@ impl CudaGemm {
         };
 
         // `TILED_PIPELINE_128X64_PRODUCTION_ENABLED`
-        // （既定 `false`）が有効化された場合のみ、128×64 版を
+        // （現在値 `true`）が有効な場合のみ、128×64 版を
         // `tiled_pipeline` とは独立の第 2 スロットへ追加でコンパイルする
-        // （既定 `false` では一切コンパイルされない＝JIT コスト・
+        // （`false` では一切コンパイルされない＝JIT コスト・
         // `select_tiled_f32_kernel` の分岐先とも完全不変。GB10 実機での
         // 純カーネル時間比較・形状条件付き結線の可否判断は
         // `docs/perf/cuda-gemm-tiled-pipeline.md`「#1344」節参照）。
