@@ -1,63 +1,22 @@
-//! IEEE 754 binary64（`f64`）逐次加算のソフトウェアエミュレーション
-//! （64bit 整数演算のみ）。`crates/backend-metal/src/shaders/gemm.metal::
-//! gemm_bias_grad_reduce_f32` が bias 勾配の行方向縮約に使う演算列の
-//! **ホスト側の逐語モデル**であり、MSL 側の `bias_f64_*` 関数群と 1 対 1 に
-//! 対応する（イシュー #1566・PR #1659）。
+//! IEEE 754 binary64（`f64`）逐次加算のソフトウェアエミュレーション（64bit 整数演算のみ）。
+//! `shaders/gemm.metal::gemm_bias_grad_reduce_f32` が bias 勾配の行方向縮約に使う演算列の
+//! ホスト側逐語モデルで、MSL 側の `bias_f64_*` と 1 対 1 に対応する。
 //!
-//! # なぜ必要か
-//!
-//! `.claude/rules/coding-rust.md` は「勾配の長軸縮約は `f64` アキュムレータで
-//! 統一する」と定めるが、MSL（Metal Shading Language）は `double` 型非対応
-//! である。PR #1659 の当初実装（f32 のみの Neumaier 補償和 + 2 の冪 scale）は
-//! `[2^48, 2^24, 1, -2^48, -2^24]` のような相殺列でホスト `f64` 逐次和と
-//! 一致せず（codex-review P1 指摘の再現）、判定契約側を緩める（Tier A/B）
-//! 案はレビューで受け入れられなかった。本モジュールは `f64` 加算そのものを
-//! 64bit 整数で忠実に再現することで、ホスト参照実装
-//! （`crate::layout::reduce_bias_grad_rows_host`／`autodiff::eval::
-//! reduce_bias_grad_rows`。`f64` 逐次和 → 最後に 1 回 `f32` へ downcast）と
-//! **bit 完全一致**させる。tolerance・baseline は一切変更しない。
-//!
-//! # 契約
-//!
-//! - [`widen_f32_bits`]・[`add_f64_bits`]・[`narrow_f64_bits`] はそれぞれ
-//!   Rust の `f64::from(f32)`・`f64 + f64`（丸めモードは最近接偶数）・
-//!   `f64 as f32` と、**NaN を除き bit 完全一致**する（本モジュールの
-//!   ユニットテストが `to_bits` で網羅的・ランダムに検証する）
-//! - NaN は正規化された quiet NaN（`0x7FF8_0000_0000_0000`／`0x7FC0_0000`）
-//!   へ畳む。ハードウェアの NaN payload 伝播は実装依存（MSL 側も同様）の
-//!   ため、NaN は「クラス一致」（`is_nan` 同士）で比較する
-//! - 中間値の overflow は `f64` の表現範囲に従う（有限入力の和が `f64`
-//!   範囲を超えることは f32 入力では起きない）。最終 downcast の overflow は
-//!   `f64 as f32` と同じく `±inf` になる
-//!
-//! # MSL 側との対応
-//!
-//! `gemm.metal` の `bias_f64_widen`／`bias_f64_add`／`bias_f64_narrow`／
-//! `bias_clz64` は本モジュールの同名関数の逐語移植であり、`u64`→`ulong`・
-//! `u32`→`uint`・`leading_zeros()`→`clz()`（`clz(0u) == 32` は MSL 仕様で
-//! 定義済み）の置換のみで対応する。シフト量が 64 以上になる経路は両言語で
-//! 未定義動作（Rust は debug panic・MSL は UB）のため、必ず分岐で除外して
-//! から shift する（`add_f64_bits` の桁合わせ・`narrow_f64_bits` の
-//! subnormal 経路）。`gemm.metal` を変更した場合は本ファイルも追従させる。
-//!
-//! # `layer_norm.metal` との対応（イシュー #1596・PR #1671）
-//!
-//! 本モジュールは `layer_norm.metal` の `ln_f64_*` 系関数（`widen`・
-//! `add`・`add_ro`・`sub`・`mul`・`div`・`narrow`・`recip_newton`・
-//! `rsqrt_newton`）のホスト側逐語モデルでもある（`gemm.metal` 用途と
-//! 機能重複するが、MSL は `newLibraryWithSource` でファイル単位に
-//! コンパイルされ翻訳単位を共有できないため、両ファイルは意図的に
-//! 独立実装を持つ。逐語対応の詳細は `layer_norm.metal` 冒頭コメント
-//! 「ホスト側の逐語モデル」を参照）。
-//!
-//! [`add_f64_bits_round_to_odd`] は [`add_f64_bits`] とは異なり
-//! **round-to-odd**（RO）丸めであり、Rust の `f64 +` 演算子に対応する
-//! ものではない（RO 自体は IEEE 754 の標準丸めモードではなく、二重
-//! 丸め回避のための補助的な丸め）。そのため [`fma_f32_bits`]
-//! （`a*b+c` を単一丸め FMA として計算する合成関数。LayerNorm の affine
-//! `x̂·w+b` のホスト側逐語モデル）経由でハードウェア `f32::mul_add` と
-//! bit 完全一致することをユニットテストで検証する（`add_f64_bits_
-//! round_to_odd` 自体の直接の比較対象は存在しない）。
+//! - 目的: MSL は `double` 非対応だが、`.claude/rules/coding-rust.md` は勾配の長軸縮約を `f64`
+//!   アキュムレータで統一すると定める。f32 のみの補償和は相殺列（`[2^48, 2^24, 1, -2^48, -2^24]` 等）で
+//!   ホスト `f64` 逐次和と一致しないため、`f64` 加算を 64bit 整数で再現し、ホスト参照実装
+//!   （`crate::layout::reduce_bias_grad_rows_host`。`f64` 逐次和 → 最後に 1 回 `f32` へ downcast）と
+//!   bit 完全一致させる。tolerance・baseline は変更しない。
+//! - 契約: [`widen_f32_bits`]・[`add_f64_bits`]・[`narrow_f64_bits`] は `f64::from(f32)`・`f64 + f64`
+//!   （最近接偶数）・`f64 as f32` と NaN を除き bit 完全一致する（ユニットテストが検証）。NaN は quiet NaN
+//!   （`0x7FF8_0000_0000_0000`／`0x7FC0_0000`）へ畳み、`is_nan` 同士で比較する。
+//! - MSL 対応: `gemm.metal` の `bias_f64_widen`／`bias_f64_add`／`bias_f64_narrow`／`bias_clz64` は
+//!   本モジュールの同名関数の逐語移植（型名と `leading_zeros()`→`clz()` の置換のみ）。シフト量が 64 以上に
+//!   なる経路は両言語で未定義動作のため、必ず分岐で除外してから shift する。`gemm.metal` を変えたら追従する。
+//! - `layer_norm.metal` の `ln_f64_*`（`widen`・`add`・`add_ro`・`sub`・`mul`・`div`・`narrow`・
+//!   `recip_newton`・`rsqrt_newton`）のホスト側逐語モデルでもある（MSL は翻訳単位を共有できず独立実装）。
+//! - [`add_f64_bits_round_to_odd`] は round-to-odd（二重丸め回避の補助丸め）で、Rust の `f64 +` に対応しない。
+//!   [`fma_f32_bits`]（単一丸め FMA。LayerNorm の affine `x̂·w+b`）経由で `f32::mul_add` との bit 一致を検証する。
 
 /// 64bit 値の leading zero count。MSL の `clz(ulong)` の可用性に依存せず
 /// 32bit `clz` 2 回で構成する（MSL 側 `bias_clz64` と同一構造）。
@@ -224,48 +183,25 @@ pub fn add_f64_bits(a: u64, b: u64) -> u64 {
     sa | (exp_field << 52) | (m & F64_FRAC_MASK)
 }
 
-/// `f64 + f64` を**round-to-odd**（RO）で丸めた bit 表現版（PR #1671
-/// codex-review 指摘・イシュー #1596 是正: LayerNorm affine `x̂·w+b` の
-/// 二重丸め回避）。[`add_f64_bits`] とは丸め規則のみが異なる姉妹関数
-/// （逐語複製。共通化すると分岐が増え可読性が落ちるため意図的に複製する。
-/// `.claude/rules/code-comment-style.md`）。
+/// `f64 + f64` を round-to-odd（RO）で丸めた bit 表現版（LayerNorm affine `x̂·w+b` の二重丸め回避）。
+/// [`add_f64_bits`] とは丸め規則のみが異なる姉妹関数（共通化すると分岐が増えるため逐語複製する）。
 ///
 /// # なぜ round-to-odd で二重丸めを避けられるか
+/// affine は「`xhat`・`weight`（`f32`）の積を `f64` へ厳密表現した後、`bias`（`f32`）を加えて 1 回だけ
+/// `f32` へ丸める」単一丸めの FMA（CPU の `f32::mul_add`・CUDA の `fmaf` 相当）を再現する必要がある。
+/// `add_f64_bits` で `f64` へ丸めてから [`narrow_f64_bits`] で `f32` へ丸めると二重丸めになり、
+/// 単一丸めと食い違う実例がある（`xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・`bias=-1` では
+/// `f32::mul_add` は `f32::MAX`、素朴な二段階丸めは `+inf` を返す）。
 ///
-/// LayerNorm の affine は「`xhat`（`f32`）・`weight`（`f32`）の積 `p = xhat*w`
-/// を `f64` へ厳密表現（`p` は仮数 48bit 以内に収まるため [`mul_f64_bits`]
-/// は無丸めで厳密値を返す）した後、`bias`（`f32`）を加えて 1 回だけ `f32`
-/// へ丸める」という**単一丸めの FMA**（CPU 参照実装 `f32::mul_add`・CUDA
-/// の `fmaf` 相当）を再現する必要がある。素朴に「`add_f64_bits` で `f64`
-/// （53bit）へ丸めてから [`narrow_f64_bits`] で `f32`（24bit）へ丸める」
-/// と**二重丸め**になり、`f32` の正しい単一丸め結果と食い違う実例が
-/// 存在する（`xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・
-/// `bias=-1` で、真の和は `f32::MAX` と `+inf` の閾値からちょうど整数 `1`
-/// だけ下にある 128bit 精度が必要な整数値になり、`f64` への丸めが先に
-/// この差を吸収してしまうため `f32::mul_add` は `f32::MAX` を返す一方
-/// 素朴な二段階丸めは `+inf` を返す。PR #1671 codex-review 実測）。
+/// Boldo–Melquiond（2008）の定理: 中間精度 `p2 >= p1 + 2` なら `RN_p1(RO_p2(x)) == RN_p1(x)`。
+/// 本ケースは `p2=53`（`f64`）・`p1=24`（`f32`）で満たす。RO は「丸めで値が変わるなら最下位 bit を 1 に
+/// する」丸めで、`f32` の丸め判定に効く情報が `f64` の丸めで失われず、続く [`narrow_f64_bits`] が
+/// 厳密値から直接丸めた結果と一致する。
 ///
-/// Boldo–Melquiond（2008）の round-to-odd 二重丸め定理: 中間精度 `p2` が
-/// 目的精度 `p1` に対し `p2 >= p1 + 2` を満たせば、`RN_p1(RO_p2(x)) ==
-/// RN_p1(x)`（すべての実数 `x` に対し）。本ケースは `p2=53`（`f64`）・
-/// `p1=24`（`f32`。隠れ 1 込み）で `53 >= 24+2=26` を満たす。round-to-odd
-/// は「丸め後の値が厳密値と異なるなら、結果の最下位 bit を強制的に 1
-/// （奇数）にする」丸め（通常の最近接偶数丸めとは丸め先の bit パターンが
-/// 異なるだけで、桁合わせ・ガード/sticky bit の抽出手順は
-/// [`add_f64_bits`] と同一）。これにより「`f32` の丸め判定に影響しうる
-/// 情報（厳密値からの正確な距離の符号）」が `f64` の丸めで握り潰されず
-/// 保存され、続く [`narrow_f64_bits`]（通常の最近接偶数丸め）が厳密値
-/// から直接 `f32` へ丸めた場合と同じ結果を返す。
-///
-/// # 丸め手順の差分（[`add_f64_bits`] 比）
-///
-/// 桁合わせ・仮数の加減算・正規化まで完全に同一（本関数はそれらを逐語
-/// 複製する）。最終段のみ、「ガード 3bit `r` から `r>4` は切り上げ・
-/// `r==4` は偶数丸め」ではなく「`r != 0`（丸め落ちする情報が何かあれば）
-/// なら結果の最下位 bit を強制的に 1 にする」へ差し替える。round-to-odd
-/// は算術的な繰り上がり（`m += 1`）を一切行わない（ビット単位の OR の
-/// み）ため、[`add_f64_bits`] が丸め後に持つ「`m` が `2^53` へ繰り上がる
-/// 場合の指数調整」分岐は発生しえず、本関数には存在しない。
+/// # [`add_f64_bits`] との差分
+/// 桁合わせ・仮数の加減算・正規化は同一。最終段のみ「ガード 3bit `r` による切り上げ/偶数丸め」ではなく
+/// 「`r != 0` なら最下位 bit を 1 にする」。算術的な繰り上がり（`m += 1`）を行わないため、`add_f64_bits` の
+/// 「`m` が `2^53` へ繰り上がる場合の指数調整」分岐は本関数に存在しない。
 pub fn add_f64_bits_round_to_odd(a: u64, b: u64) -> u64 {
     let sa = a & F64_SIGN;
     let sb = b & F64_SIGN;
@@ -680,13 +616,10 @@ fn div64_wide(hi: u64, lo: u64, d: u64) -> (u64, u64) {
     (quotient, rem)
 }
 
-/// `f64 / f64`（最近接偶数丸め）の bit 表現版（NaN は quiet NaN へ
-/// 正規化）。[`mul_f64_bits`] と対になる soft-f64 演算——`layer_norm`
-/// の `mean`／`var` を `sum * recip(hidden)`（Newton 近似逆数との積）
-/// ではなく本関数の**正しく丸めた除算**で求めることで、一様行
-/// （例 `x=[1e30f32;49]`）のような「割り切れる」ケースで Newton
-/// 近似特有の 1 ULP 誤差が悪化するのを防ぐ（PR #1671 codex-review・
-/// Cursor Bugbot 指摘。イシュー #1596）。
+/// `f64 / f64`（最近接偶数丸め）の bit 表現版（NaN は quiet NaN へ正規化）。[`mul_f64_bits`] と対になる
+/// soft-f64 演算。`layer_norm` の `mean`／`var` を `sum * recip(hidden)`（Newton 近似逆数との積）ではなく
+/// 本関数の正しく丸めた除算で求めることで、一様行（例 `x=[1e30f32;49]`）のような割り切れるケースで
+/// Newton 近似特有の 1 ULP 誤差が悪化するのを防ぐ。
 ///
 /// アルゴリズム: 仮数 `ma`／`mb` を `[2^52,2^53)` へ正規化し、
 /// `numerator = ma << 55`（`mul64_wide` で厳密に 128bit 構成）を
@@ -949,17 +882,14 @@ pub fn sequential_sum_f32(xs: &[f32]) -> f32 {
     f32::from_bits(sequential_sum_f32_bits(xs.iter().map(|x| x.to_bits())))
 }
 
-/// `a*b+c`（`f32`）を**単一丸めの FMA**（`f32::mul_add`・CUDA `fmaf` 相当）
-/// として計算する `layer_norm.metal` パス 3（affine）のホスト側逐語モデル
-/// （PR #1671 codex-review 指摘・イシュー #1596）。`ln_f64_widen`・
-/// `ln_f64_mul`・`ln_f64_add_ro`・`ln_f64_narrow`（本モジュールの
-/// [`widen_f32_bits`]・[`mul_f64_bits`]・[`add_f64_bits_round_to_odd`]・
-/// [`narrow_f64_bits`]）と 1 対 1 対応する。
+/// `a*b+c`（`f32`）を単一丸めの FMA（`f32::mul_add`・CUDA `fmaf` 相当）として計算する
+/// `layer_norm.metal` パス 3（affine）のホスト側逐語モデル。`ln_f64_widen`・`ln_f64_mul`・
+/// `ln_f64_add_ro`・`ln_f64_narrow`（本モジュールの [`widen_f32_bits`]・[`mul_f64_bits`]・
+/// [`add_f64_bits_round_to_odd`]・[`narrow_f64_bits`]）と 1 対 1 対応する。
 ///
-/// GPU ハードウェアの平坦な `float` 版 `fma()` を使わない理由（subnormal
-/// 入力の flush-to-zero）は `shaders/layer_norm.metal` 冒頭コメント「FMA
-/// 契約」を参照。[`add_f64_bits_round_to_odd`] の doc comment に二重丸め
-/// 回避の数学的根拠（round-to-odd 二重丸め定理）を記載する。
+/// GPU の平坦な `float` 版 `fma()` を使わない理由（subnormal 入力の flush-to-zero）は
+/// `shaders/layer_norm.metal` 冒頭コメント「FMA 契約」、二重丸め回避の数学的根拠は
+/// [`add_f64_bits_round_to_odd`] の doc を参照。
 pub fn fma_f32_bits(a_bits: u32, b_bits: u32, c_bits: u32) -> u32 {
     let product = mul_f64_bits(widen_f32_bits(a_bits), widen_f32_bits(b_bits));
     let sum = add_f64_bits_round_to_odd(product, widen_f32_bits(c_bits));
@@ -1232,7 +1162,7 @@ mod tests {
             }
             acc as f32
         }
-        // codex-review が挙げた相殺・overflow・subnormal の名指しケース。
+        // 相殺・overflow・subnormal の名指しケース。
         let p = |e: i32| 2f32.powi(e);
         let named: Vec<Vec<f32>> = vec![
             vec![p(48), p(24), 1.0, -p(48), -p(24)],
@@ -1451,12 +1381,10 @@ mod tests {
         }
     }
 
-    /// PR #1671 codex-review・Cursor Bugbot 指摘の再現ケース: 一様行
-    /// （`layer_norm` の `mean` 相当。要素が全て同じ値の行で、和を要素数
-    /// で割ると元の値へ厳密に戻るべきケース）で、Newton 近似逆数との
-    /// 積（旧実装）ではなく正しく丸めた除算であることを検証する。
-    /// `sum = n * v`（`f64` 演算で厳密に表現できる値を選ぶ）のとき
-    /// `div_f64_bits(sum, n) == v` が bit 完全一致するはず。
+    /// 一様行（`layer_norm` の `mean` 相当。要素が全て同じ値の行で、和を要素数で割ると元の値へ
+    /// 厳密に戻るべきケース）で、Newton 近似逆数との積ではなく正しく丸めた除算であることを検証する。
+    /// `sum = n * v`（`f64` 演算で厳密に表現できる値を選ぶ）のとき `div_f64_bits(sum, n) == v` が
+    /// bit 完全一致するはず。
     #[test]
     fn div_exact_for_uniform_row_mean_repro() {
         // `v` は `f32` 由来（`layer_norm` の入力 `x` は常に `f32` widen 経由
@@ -1576,13 +1504,10 @@ mod tests {
         }
     }
 
-    /// PR #1671 codex-review 指摘の反例（イシュー #1596）: `xhat=31/16`・
-    /// `weight=f32::from_bits(0x7f042108)`・`bias=-1` で、素朴な「`f64`
-    /// へ丸めてから `f32` へ narrow する」二段階丸めは `+inf` を返すが、
-    /// ハードウェア FMA（`f32::mul_add`）は `f32::MAX`（有限）を返す。
-    /// [`fma_f32_bits`]（round-to-odd 経由の単一丸め）が `f32::mul_add`
-    /// と bit 完全一致することを確認する（本関数が本 PR の是正そのもの
-    /// を検証する回帰テスト）。
+    /// 反例: `xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・`bias=-1` で、素朴な
+    /// 「`f64` へ丸めてから `f32` へ narrow する」二段階丸めは `+inf` を返すが、ハードウェア FMA
+    /// （`f32::mul_add`）は `f32::MAX`（有限）を返す。[`fma_f32_bits`]（round-to-odd 経由の単一丸め）が
+    /// `f32::mul_add` と bit 完全一致することを確認する。
     #[test]
     fn fma_matches_hardware_mul_add_for_codex_review_overflow_boundary_case() {
         let xhat = 31.0f32 / 16.0;

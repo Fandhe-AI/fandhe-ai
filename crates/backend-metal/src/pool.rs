@@ -1,30 +1,19 @@
-//! Metal のサイズクラス別プールアロケータ（イシュー #1021。設計は
-//! `docs/device-memory-pool-design.md` §3.1〜3.6）。
+//! Metal のサイズクラス別プールアロケータ（設計は `docs/device-memory-pool-design.md` §3.1〜3.6）。
 //!
-//! `fandhe_ai_tensor_core::pool_core::SizeClassPool<H>`（ハンドル型非依存の
-//! 汎用プール本体）を、Metal 固有の生ハンドル型（[`RawMetalBuffer`]）で
-//! 具体化する。本モジュールは `tensor-core` のどの公開 trait
-//! （`BackendOps`／`MemoryOps`）にも属さない `pub(crate)` 面であり、
-//! `crate::buffer::MetalBuffer`（`alloc_zeroed_pooled`／
-//! `alloc_uninit_pooled`）からのみ到達する（設計文書 §3.1「各バックエンド
-//! クレート内に閉じる `pub(crate)` 面」）。
+//! `fandhe_ai_tensor_core::pool_core::SizeClassPool<H>`（ハンドル型非依存の汎用プール本体）を、
+//! Metal 固有の生ハンドル型（[`RawMetalBuffer`]）で具体化する。`tensor-core` の公開 trait
+//! （`BackendOps`／`MemoryOps`）に属さない `pub(crate)` 面で、`crate::buffer::MetalBuffer`
+//! （`alloc_zeroed_pooled`／`alloc_uninit_pooled`）からのみ到達する。
 //!
-//! # 命名の差異（イシュー #1021 実装確定・PR 本文に記録）
+//! 生ハンドル型を [`RawMetalBuffer`] と命名するのは、`memory.rs` の `pub(crate) struct MetalBufferHandle`
+//! （`DeviceBuffer` の中身）との衝突を避けるため。
 //!
-//! 設計文書は例示名 `MetalBufferHandle` を使うが、`memory.rs` の既存
-//! `pub(crate) struct MetalBufferHandle`（`BufferHandle` 実装。
-//! `DeviceBuffer` の中身）と衝突するため、本実装は生ハンドル型を
-//! [`RawMetalBuffer`] と命名する（#1020 側にも共有する命名）。
+//! # GPU 完了待ち返却（設計文書 §3.3「Metal」）
 //!
-//! # Metal の GPU 完了待ち返却（設計文書 §3.3「Metal」）
-//!
-//! [`PooledMetalHandle::drop`] は `crate::context::MetalContext::
-//! defer_pool_return` へ委譲する。同メソッドが `BatchSlots` の同一ロック
-//! 区間内で `open`／`committed` バッチの有無を検査し、in-flight であれば
-//! `crate::pool_pending::PendingReturns` へ返却を委譲する（即座に
-//! `SizeClassPool::put` しない）。判定ロジック自体は `pool_pending.rs`
-//! （`objc2` 系 FFI に触れない純粋ロジック。Linux でも単体テストが回る）
-//! に切り出し済みであり、本モジュールは配線のみを担う。
+//! [`PooledMetalHandle::drop`] は `crate::context::MetalContext::defer_pool_return` へ委譲する。
+//! 同メソッドが `BatchSlots` の同一ロック区間内で `open`／`committed` バッチの有無を検査し、in-flight なら
+//! `crate::pool_pending::PendingReturns` へ返却を委譲する（即座に `SizeClassPool::put` しない）。
+//! 判定ロジックは FFI に触れない `pool_pending.rs` の純粋ロジックで、本モジュールは配線のみを担う。
 
 use std::sync::Arc;
 
@@ -41,30 +30,17 @@ use crate::context::MetalContext;
 use crate::error::MetalError;
 use crate::pool_pending::PendingReturn;
 
-/// [`SizeClassPool`] のフリーリストに格納される Metal の生ハンドル型
-/// （設計文書 §3.1「各バックエンドクレート内に閉じる `pub(crate)` 面」の
-/// 「生ハンドル型」）。`tensor-core` のどの公開シグネチャにも現れない。
+/// [`SizeClassPool`] のフリーリストに格納される Metal の生ハンドル型（設計文書 §3.1）。
+/// `tensor-core` のどの公開シグネチャにも現れない。
 ///
-/// `capacity_bytes`（サイズクラス丸め後の実確保量）は
-/// `crate::buffer::MetalBuffer` が保持する論理長 `len` とは別物であり、
-/// [`crate::buffer::MetalBuffer::raw`]／`read_to_vec`／`zero_fill` は
-/// 常に論理長 `len` のみを使う契約を維持する（設計文書 §3.1「capacity と
-/// 論理長の分離」。`buffer.rs` 側は変更しない）。
+/// `capacity_bytes`（サイズクラス丸め後の実確保量）は `crate::buffer::MetalBuffer` が持つ論理長 `len`
+/// とは別物で、[`crate::buffer::MetalBuffer::raw`]／`read_to_vec`／`zero_fill` は常に論理長 `len`
+/// だけを使う（設計文書 §3.1「capacity と論理長の分離」）。
 ///
-/// `_alloc`（[`TrackedAllocation`]）は本ハンドルの**物理確保**（サイズ
-/// クラス丸め後の `capacity_bytes`）の生存期間（フリーリストで保持中も
-/// 含む）を [`MetalAllocator::tracker`]（本フィールドが指す、`memory.rs::
-/// MetalMemory::tracker` とは別の独立した `Arc<AllocationTracker>`）へ
-/// 計測する。`memory.rs::MetalBufferHandle` 側の `_alloc` は
-/// `MetalMemory::tracker` へ論理要求バイト数を計測する（プール経由か
-/// 否かに関わらず常に計上する。codex-review P1 是正・PR #1063。
-/// `memory.rs::alloc_zeroed_inner` コメント参照）。両者は異なる
-/// トラッカーで異なる量（物理容量 vs 論理要求量）を計測しており、
-/// 合算する経路は存在しないため「二重計上」は生じない（旧稿は誤って
-/// 二重計上を懸念し `MetalMemory::tracker` 側へ `0` を計上していたが、
-/// これは REQ-14 の公開契約〈`MemoryStats::allocated_bytes` 等〉が
-/// 参照する唯一の系列である `MetalMemory::tracker` を過小計上させる
-/// バグだった）。
+/// `_alloc`（[`TrackedAllocation`]）は物理確保（`capacity_bytes`。フリーリスト保持中も含む）を
+/// [`MetalAllocator::tracker`] へ計測する。これは `memory.rs::MetalMemory::tracker` とは別の
+/// `Arc<AllocationTracker>` で、後者は論理要求バイト数を常に計上する
+/// （`memory.rs::alloc_zeroed_inner` 参照）。異なる量を別系列で計るため合算経路は無く二重計上は生じない。
 pub(crate) struct RawMetalBuffer {
     buffer: Retained<MtlBuffer>,
     capacity_bytes: u64,
@@ -105,120 +81,32 @@ impl RawMetalBuffer {
     }
 }
 
-// SAFETY（codex-review P0 再指摘対応。`Send` の証明に必要なのは
-// 「値を他スレッドへ移動した後、その型に対して行う操作が（直列化
-// された前提で）安全である」ことであり、以下 1〜6 でこれを示す）:
-//
-// 設計文書 §3.5「`Send`/`Sync` 方針の更新」は「Metal の `MTLBuffer`
-// protocol も objc2-metal 0.3.2 で `Send + Sync` を supertrait に持つ」
-// と記述しているが、実装時に本クレートが依存する objc2-metal 0.3.2 の
-// 生成コード（`MTLBuffer: MTLResource` → `MTLResource: MTLAllocation`
-// のいずれも `Send`/`Sync` を課さない。`MTLDevice: NSObjectProtocol +
-// Send + Sync` とは異なる）を実測したところ、この記述は実態と異なる
-// ことが判明した（イシュー #1021 実装確定・PR 本文と `docs/device-
-// memory-pool-design.md` §9 実装記録に記録する）。
-//
-// 1. **`RawMetalBuffer` が `MtlBuffer`（`Retained<ProtocolObject<dyn
-//    MTLBuffer>>`）に対して移動後に実行する全操作の列挙**（本型が
-//    `raw()`／`zero_fill_logical()`／`Drop`〈`SizeClassPool::put`／
-//    `PendingReturns` への返却経由〉から呼び出す操作はこれで尽きる）:
-//    (i) `contents()`（CPU 可視ポインタの取得。`zero_fill_logical`）、
-//    (ii) `Retained<T>` の drop に伴う ObjC `release`（本型の
-//    `Drop` 実装は持たないが、`buffer` フィールドの drop 時に発生）、
-//    (iii) `raw()` が返す `&MtlBuffer` 経由でのメソッド呼び出し（本型
-//    自体は `&self` のみを渡し、可変共有はしない）。
-// 2. **Apple がスレッド利用に制約を課すのは command buffer／command
-//    encoder のみであり、`MTLBuffer` には特定スレッドへの束縛契約が
-//    課されていない**（実確認済みの一次資料。archived Apple Developer
-//    Documentation, "Metal Programming Guide" > "Command Organization
-//    and Execution Model"、
-//    <https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/Cmd-Submiss/Cmd-Submiss.html>）:
-//    引用 "In general, command queues are thread-safe and allow
-//    multiple active command buffers to be encoded simultaneously."・
-//    "Only one CPU thread can access a command buffer at a time."
-//    （command encoder も同時に 1 つのみ active と明記）。すなわち
-//    Apple が明示するスレッド制約の対象は command buffer／encoder に
-//    限られ、`MTLBuffer` を含むそれ以外のオブジェクトに「生成した
-//    スレッドでのみ使える」といった束縛契約は課されていない。これは
-//    「`MTLBuffer` が thread-safe である」ことを積極的に保証する記述
-//    ではないが、少なくとも「他スレッドへの移動・そこからの利用」を
-//    禁じる契約も存在しないことの根拠になる（本型が課す排他制御は
-//    下記 4 が別途担う）。
-// 3. **Objective-C ランタイムの参照カウント契約**: `Retained<T>` の
-//    clone／drop が発行する ObjC の `retain`／`release` メッセージは、
-//    Objective-C ランタイム自体がアトミックに処理するスレッドセーフな
-//    操作である（参照カウント操作はランタイムの標準契約であり、Metal
-//    固有の追加契約を要しない）。よって上記 (ii)（本型の drop に伴う
-//    `release`）を生成スレッドと異なるスレッドで実行しても安全。
-// 4. **`contents()` で得たポインタ経由の読み書きを含む全アクセスの
-//    排他制御**: 上記 2 は「他スレッドからの利用を禁じる契約がない」
-//    ことを示すのみで「同時並行アクセスが安全」であることまでは
-//    示さないため、同時並行アクセスの防止は Apple の契約にではなく
-//    本プールの排他制御に委ねる: `RawMetalBuffer` へのアクセスは
-//    (a) `SizeClassPool<H>` のフリーリスト内（`Mutex<PoolCore<H>>` が
-//    直列化）、(b) `PooledMetalHandle`（`Drop` まで単一スレッドが
-//    排他所有し他スレッドと共有されない）、(c) `BatchSlots::
-//    pending_pool_returns`（`Batch` と同じ `Mutex<BatchSlots>` が
-//    直列化）のいずれかの経路に限られ、複数スレッドから同時に
-//    （並行して）アクセスされることはない。よって `Sync` は主張せず
-//    `Send` のみを付与する。
-// 5. **objc2-metal が `Send`/`Sync` を付ける型・付けない型の実測に
-//    基づく境界線**: objc2-metal 0.3.2 は `MTLDevice`・
-//    `MTLCommandQueue`・pipeline state 系にはスレッドセーフ性を
-//    静的に保証できるため `Send + Sync` を付ける一方、`contents()`
-//    が生ポインタを露出し型システムでは同時アクセスの安全性を証明
-//    できない `MTLBuffer` には（推測ではなく実測のとおり）付けない
-//    （直列化の責務をユーザー側に残す設計）。本型はその直列化責務を
-//    上記 4（`Mutex` 経由の 3 経路への限定）で果たしている。
-// 6. **本リポジトリ内の既存前例（`crates/backend-metal/src/
-//    context.rs::Batch` の `unsafe impl Send`。イシュー #1017・
-//    レビュー済み・main マージ済み。`docs/backend-metal-command-
-//    batching-design.md` §0）**: 本 `Send` 付与は `Batch` の
-//    `unsafe impl Send` と同一の根拠構造（Apple のスレッディング
-//    契約が「同時アクセス不可」のみを課しスレッド親和性を持たない
-//    こと＋`Mutex` による完全直列化）である。`Batch` は Apple が
-//    同時アクセス不可を**明示する** `MTLCommandBuffer`／
-//    `MTLComputeCommandEncoder` に加え、`in_flight: Vec<Retained<
-//    MtlBuffer>>`（＝ `Retained<MtlBuffer>` そのものの保持列）を
-//    フィールドに持ち、`Batch` が `Send` になることで `in_flight`
-//    中の `Retained<MtlBuffer>` 群もスレッド間を移動しうる。すなわち
-//    「`Retained<MtlBuffer>` のスレッド間移動」自体は本リポジトリで
-//    既に確立済みの契約であり、`RawMetalBuffer`（`Retained<MtlBuffer>`
-//    を 1 個保持するのみ・Apple はそもそも `MTLBuffer` に同時
-//    アクセス不可の明示すら課していない）はこの前例より**弱い
-//    ケース**である。
-//
-// 以上 1〜6 により、`RawMetalBuffer` を他スレッドへ `Send` した後に
-// 行う全操作（`contents()` 取得・`raw()` 経由のメソッド呼び出し・
-// `Drop` での `release`）は安全であり、`unsafe impl Send` の付与は
-// 妥当である（`Sync` は付与しない: `SizeClassPool<H>: Send + Sync
-// where H: Send` の成立に `H: Sync` は不要であり、`RawMetalBuffer`
-// 自体を複数スレッドから同時に `&` 参照する経路は上記 4 のとおり
-// 設計上存在しないため、`Sync` 側の追加の安全性証明は不要）。
+// SAFETY（`Send` の証明に必要なのは、移動後の全操作が直列化された前提で安全なこと）:
+// - 移動後に行う操作は、`contents()`（`zero_fill_logical`）・`raw()` 経由のメソッド呼び出し（`&self` のみ）・
+//   `buffer` の drop に伴う ObjC `release` に尽きる（本型は `Drop` 実装を持たない）。
+// - Apple がスレッド制約を課すのは command buffer／encoder のみで、`MTLBuffer` に生成スレッド束縛の契約は
+//   無い（Metal Programming Guide "Command Organization and Execution Model"）。ただしこれは thread-safe の
+//   保証ではないため、同時アクセスの防止は下記の本プールの排他制御が担う。
+// - `retain`／`release` は ObjC ランタイムがアトミックに処理するため、別スレッドでの `release` も安全。
+// - アクセス経路は (a) `SizeClassPool<H>` のフリーリスト（`Mutex<PoolCore<H>>` が直列化）、
+//   (b) `PooledMetalHandle`（`Drop` まで単一スレッドが排他所有）、(c) `BatchSlots::pending_pool_returns`
+//   （`Mutex<BatchSlots>` が直列化）に限られ、並行アクセスは起きない。よって `Sync` は付けず `Send` のみ付与する。
+// - objc2-metal 0.3.2 は `MTLBuffer` に `Send`/`Sync` を課さない（`contents()` が生ポインタを露出するため。
+//   `MTLDevice` 等とは異なり、直列化の責務は利用側が負う。設計文書 §3.5 の記述と異なる点は
+//   `docs/device-memory-pool-design.md` §9 に記録）。
+// - 同じ根拠構造の前例: `context.rs::Batch` の `unsafe impl Send`（`in_flight` に `Retained<MtlBuffer>` を保持。
+//   `docs/backend-metal-command-batching-design.md` §0）。`RawMetalBuffer` は `Retained<MtlBuffer>` を
+//   1 個持つだけで、それより弱いケース。
 unsafe impl Send for RawMetalBuffer {}
 
-/// 貸出中のハンドルを RAII で管理するラッパー型（設計文書 §3.1「RAII
-/// 貸出ラッパー型」）。`crate::buffer::MetalBuffer::Backing::Pooled` が
-/// 保持し、`raw()`／`len()`／`read_to_vec()`／`zero_fill()` の実体は
-/// `MetalBuffer` 側が論理長 `len` を使って提供する（本型自体は生バッファ
-/// への到達経路のみを提供する）。
+/// 貸出中のハンドルを RAII で管理するラッパー型（設計文書 §3.1「RAII 貸出ラッパー型」）。
+/// `crate::buffer::MetalBuffer::Backing::Pooled` が保持し、`raw()`／`len()`／`read_to_vec()`／
+/// `zero_fill()` の実体は `MetalBuffer` が論理長 `len` を使って提供する（本型は生バッファへの到達経路のみ）。
 ///
-/// 二重返却・use-after-return の構造的防止は `ManuallyDrop<H>` 方式
-/// （codex-review P1 是正。設計文書 §3.1「解放時の所有権遷移」・§8
-/// 実装記録参照）: 旧稿は `Option<H>` で保持し `Drop` が `take()` で
-/// 所有権を奪う方式だったため、`raw()`／`capacity_bytes()` は「`Drop`
-/// 実行中の一瞬を除き常に `Some`」という**実行時には常に成り立つが
-/// 型では表現できない**不変条件に依存し、`None` 分岐を `unreachable!()`
-/// で埋めていた（構造的には決して踏まないはずのパスだが、型システムは
-/// それを保証しない）。本型は `handle: ManuallyDrop<RawMetalBuffer>`
-/// （`Option` を経由しない）へ変更し、`raw()`／`capacity_bytes()` は
-/// `&self.handle` への直接アクセスとなり `unreachable!()` の分岐自体が
-/// 型構造から消滅した。`Drop::drop` は言語仕様上インスタンスごとに
-/// ちょうど 1 回だけ呼ばれ、`ManuallyDrop::take` はその 1 回の `drop`
-/// 内でのみ呼ぶため、二重 take（同じハンドルを 2 度返却してしまう
-/// use-after-take 相当の不変条件違反）は構造的に発生しない
-/// （`crates/backend-cuda/src/pool.rs::PooledCudaHandle` と同型の
-/// パターン）。
+/// 二重返却・use-after-return は `ManuallyDrop<RawMetalBuffer>`（`Option` を経由しない）で構造的に防ぐ
+/// （設計文書 §3.1「解放時の所有権遷移」・§8）。`raw()`／`capacity_bytes()` は `&self.handle` への
+/// 直接アクセスで `unreachable!()` 分岐が無く、`ManuallyDrop::take` は `Drop::drop`（インスタンスごとに
+/// ちょうど 1 回）内でのみ呼ぶ。`crates/backend-cuda/src/pool.rs::PooledCudaHandle` と同型。
 pub(crate) struct PooledMetalHandle {
     handle: std::mem::ManuallyDrop<RawMetalBuffer>,
     class_bytes: u64,
@@ -327,60 +215,28 @@ impl MetalAllocator {
             .map_err(|_| MetalError::AllocationSizeOverflow { len })?;
 
         if let Some(raw) = self.pool.take(class_bytes) {
-            // 再利用貸出の統計記帳（codex P2・Cursor Bugbot 指摘対応。
-            // `pool_core.rs::SizeClassPool::take` の doc comment が定める
-            // 契約: `Some` を受け取った直後に必ず `record_reuse` を呼び、
-            // `reuse_count`／`capacity_waste_bytes`（貸出中ストック量）を
-            // まとめて更新する。新規確保経路の `record_allocation`
-            // 〈下記 `wrap_fresh`〉と対になる。これを怠ると `Drop` 時の
-            // `record_loan_end` の減算に対応する加算が存在せず、
-            // `capacity_waste_bytes` が過小表示・`debug_assert!` 失敗に
-            // なる）。
+            // 再利用貸出の統計記帳。`pool_core.rs::SizeClassPool::take` の契約として、`Some` を
+            // 受け取った直後に必ず `record_reuse` を呼ぶ（新規確保経路の `record_allocation`〈`wrap_fresh`〉と
+            // 対）。怠ると `Drop` 時の `record_loan_end` の減算に対応する加算が無く、
+            // `capacity_waste_bytes` が過小表示され `debug_assert!` が失敗する。
             self.pool.record_reuse(logical_bytes, class_bytes);
             if zero_on_reuse {
-                // 再利用時のゼロ初期化契約（設計文書 §3.3「ゼロ初期化は
-                // ホスト書き込み」・§6「A02」）: 前利用者のバイト残留を
-                // 防ぐため `zero_fill_logical` で明示ゼロクリアする。
+                // 再利用時のゼロ初期化契約（設計文書 §3.3「ゼロ初期化はホスト書き込み」・§6「A02」）:
+                // 前利用者のバイト残留を防ぐため `zero_fill_logical` で明示ゼロクリアする。
                 //
-                // イシュー #1099: 従来はここで `self.context.synchronize()`
-                // を無条件に呼んでいたが、#1021 の pending-return 不変条件
-                // （`context.rs::MetalContext::defer_pool_return` /
-                // `pool_pending.rs::PendingReturns::defer_or_release`）に
-                // より、フリーリスト上のバッファは常に GPU 未参照である
-                // ことが構造的に保証されるため、この同期は不要と判明した:
+                // ここで `self.context.synchronize()` は不要。フリーリスト上のバッファは常に GPU 未参照である:
+                // 1. 返却経路は `PooledMetalHandle::Drop` → `defer_pool_return` のみ。`BatchSlots` の同一ロック
+                //    区間で `open`／`committed` バッチの有無を検査し、in-flight なら `pending_pool_returns` へ退避する。
+                // 2. 退避分の合流（`put_all_merged`）は `MetalContext::synchronize` の `waitUntilCompleted()` 完了後、
+                //    同一ロック保持のまま行う（待機中も `BatchSlots` ロックを保持するため TOCTOU 窓は無い）。
+                // 3. 即時返却が成立するのは open/committed バッチが無い時点だけで、全 GPU work は完了済み。
                 //
-                // 1. バッファの返却経路は `PooledMetalHandle::Drop` →
-                //    `defer_pool_return` のみ。`BatchSlots` の同一ロック
-                //    区間内で `open`／`committed`（in-flight）バッチの
-                //    有無を検査し、in-flight ならフリーリストへ入れず
-                //    `pending_pool_returns` へ退避する。
-                // 2. 退避分の合流（`put_all_merged`）は
-                //    `MetalContext::synchronize` の `waitUntilCompleted()`
-                //    完了後、同一ロック保持のまま行う（`synchronize` は
-                //    待機中も `BatchSlots` ロックを保持し続けるため、
-                //    「committed を take した後・完了前」に別スレッドの
-                //    Drop が即時返却へ抜ける TOCTOU 窓は存在しない）。
-                // 3. 即時返却（`in_flight == false`）が成立するのは
-                //    open/committed バッチが 1 つも無い時点のみで、その
-                //    時点でこのコンテキストの全 GPU work は完了済み。
-                //
-                // よってフリーリスト上のバッファはいかなる open /
-                // committed / 実行中コマンドバッファからも参照されず、
-                // ここで `take()` した再利用バッファへのホスト書き込みに
-                // 同期は不要（`StorageModeShared` の可視性保証は commit
-                // 前の CPU 書き込みが GPU から可視であることのみを要求し、
-                // 本経路はその条件を満たす）。この除去により、直前 step が
-                // 残した未 flush バッチ（例: `sgd_step_device_tracked`）が
-                // 次 step 先頭の確保のたびに毎回 flush される構造的な
-                // バッチング無効化を解消する（設計根拠・実測は
-                // `docs/backend-metal-command-batching-design.md` §8）。
-                //
-                // 同期を取り除いたことで、前バッチの実行時エラーはこの
-                // 確保時点では検出されなくなる（従来の早期表面化が失われる）。
-                // ただしエラー自体は失われず、次のホスト実体化
-                // （各 op の `dispatch_sync`／`download`／`Drop` が呼ぶ
-                // `synchronize()`）で `DispatchFailureCell` 経由で登録済み
-                // 全トークンへ伝播する契約（#1017）がそのまま働く。
+                // よって `take()` した再利用バッファへのホスト書き込みに同期は不要
+                // （`StorageModeShared` が要求するのは commit 前の CPU 書き込みが GPU から可視なことだけ）。
+                // 同期を入れると直前 step の未 flush バッチが確保のたびに flush され、バッチングが無効化される
+                // （`docs/backend-metal-command-batching-design.md` §8）。前バッチの実行時エラーは確保時点では
+                // 検出されず、次のホスト実体化（`dispatch_sync`／`download`／`Drop` の `synchronize()`）で
+                // `DispatchFailureCell` 経由で登録済みトークンへ伝播する。
                 raw.zero_fill_logical(len);
             }
             return Ok(PooledMetalHandle {
@@ -394,13 +250,10 @@ impl MetalAllocator {
 
         match self.alloc_fresh(class_bytes, logical_bytes) {
             Ok(raw) => {
-                // フレッシュ確保時のゼロ初期化契約（codex P1 対応。設計文書
-                // §3.3／§6「A02」）: `newBufferWithLength_options` の内容が
-                // ゼロであることは Metal の API 契約として保証されないため、
-                // 「OS 新規ページはゼロ初期化済み」という暗黙条件に依存せず、
-                // `zero_on_reuse == true`（`alloc_zeroed` 系の呼び出し）なら
-                // fresh 経路でも明示的にゼロクリアする。fresh バッファは
-                // GPU 未使用のため `synchronize()` は不要。
+                // フレッシュ確保時のゼロ初期化契約（設計文書 §3.3／§6「A02」）:
+                // `newBufferWithLength_options` の内容がゼロであることは Metal の API 契約として
+                // 保証されないため、`zero_on_reuse == true`（`alloc_zeroed` 系）なら fresh 経路でも
+                // 明示的にゼロクリアする。fresh バッファは GPU 未使用のため `synchronize()` は不要。
                 if zero_on_reuse {
                     raw.zero_fill_logical(len);
                 }

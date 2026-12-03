@@ -1,26 +1,17 @@
-//! MSL 実行時コンパイル・パイプライン構築（TASK-1.8b・#39）。
+//! MSL 実行時コンパイル・パイプライン構築。
 //!
-//! [`crate::gemm`] のディスパッチ入口が呼ぶ土台層。`shaders/gemm.metal`
-//! を `include_str!` で埋め込み、[`crate::context::MetalContext`] が保持
-//! するデバイス上で `newLibraryWithSource_options_error` によりコンパイル
-//! し、関数名から `MTLComputePipelineState` を構築する。#40（TASK-1.8c）
-//! で [`crate::gemm::MetalGemm::new`] が本モジュールの `compile_gemm_library`・
-//! `make_pipeline` を 3 回呼んで `gemm_tiled`・`gemm_simdgroup` の
-//! パイプラインも併設した（naive 版と同じ関数を再利用）。
+//! [`crate::gemm`] のディスパッチ入口が呼ぶ土台層。`shaders/gemm.metal` を `include_str!` で埋め込み、
+//! [`crate::context::MetalContext`] が保持するデバイス上で `newLibraryWithSource_options_error` により
+//! コンパイルし、関数名から `MTLComputePipelineState` を構築する。[`crate::gemm::MetalGemm::new`] は
+//! `compile_gemm_library`・`make_pipeline` を再利用して各 variant のパイプラインを作る。
 //!
-//! **移植元**: `docs/spec/03-poc/poc-v2-4-metal-gemm/code/rust/src/metal_gemm.rs`
-//! の `MetalGemm::new`（コンパイル・パイプライン構築部分）。PoC は
-//! `Option` 返し（`?` で `None` へ潰す）だったが、本実装は診断文字列を
-//! 保持した [`MetalError`] を返す（coding-rust.md「本番経路で
-//! unwrap/expect を使わない」）。
+//! 移植元: `docs/spec/03-poc/poc-v2-4-metal-gemm/code/rust/src/metal_gemm.rs` の `MetalGemm::new`。
+//! 失敗は診断文字列を保持した [`MetalError`] で返す（coding-rust.md「本番経路で unwrap/expect を使わない」）。
 //!
-//! **コンパイルオプション**（`MTLCompileOptions`）: `docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/metal_backend.rs:70-80`
-//! と同一の `MathMode::Safe` + `MathFloatingPointFunctions::Precise` を
-//! 明示する。既定値（`MathMode` 既定は `Fast`・`MathFloatingPointFunctions`
-//! 既定は `Fast`）に依存すると Metal のバージョン・デバイスによって
-//! 丸め・関数ディスパッチ先が変わりうるため、CPU 参照実装（`f32::mul_add`）
-//! ・CUDA 側の標準精度指定と数値一致条件を確実に揃える（REQ-2・
-//! PoC-v2-5 実測確認済み）。
+//! コンパイルオプション（`MTLCompileOptions`）: `MathMode::Safe` + `MathFloatingPointFunctions::Precise`
+//! を明示する（`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/metal_backend.rs:70-80` と同一）。
+//! 既定（どちらも `Fast`）に依存すると Metal のバージョン・デバイスで丸め・関数ディスパッチ先が変わりうるため、
+//! CPU 参照実装（`f32::mul_add`）・CUDA 側の標準精度指定と数値一致条件を揃える（REQ-2）。
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -76,14 +67,10 @@ pub(crate) struct GemmGateConstants {
     /// staged・direct-load 双方の kk ループが参照する。
     /// `gemm_simdgroup_tiled_f16` は参照しない。
     pub(crate) frag_load_ksteps: u32,
-    /// 協調ロードレイアウト候補（イシュー #1298）の行末パディング要素数
-    /// （`TGP_PAD`。既存 index 6。値は 0・4・8 のいずれか）。従来は
-    /// `cfg.pad()` の固定 2 値（0/4）を直接渡していたが、`crate::tile::
-    /// CoopLoadConfig::pad_elems` が導出した実効値へ差し替える（本フィールド
-    /// を経由することで、共有メモリ確保量計算〈`crate::tile::TileConfig::
-    /// shared_mem_bytes_for_pad`〉と本関数が設定する function constant の
-    /// 値を単一の呼び出し元 [`crate::gemm::MetalGemm::pipeline_for_tile`] が
-    /// 一致させる契約を保つ）。
+    /// 協調ロードレイアウト候補（#1298）の行末パディング要素数（`TGP_PAD`。index 6。値は 0・4・8）。
+    /// `crate::tile::CoopLoadConfig::pad_elems` が導出した実効値を渡す。共有メモリ確保量計算
+    /// （`crate::tile::TileConfig::shared_mem_bytes_for_pad`）と本関数が設定する function constant の
+    /// 値を、単一の呼び出し元 [`crate::gemm::MetalGemm::pipeline_for_tile`] が一致させる契約。
     pub(crate) tgp_pad_elems: u32,
     /// 協調ロードレイアウト候補（イシュー #1298）の「スレッド→float4
     /// グループ」割当ゲート（`COOP_LOAD_LAYOUT`。index 14。値は 0 または
@@ -170,12 +157,10 @@ pub(crate) fn compile_source(
 /// `MTLCompileOptions` を構築する（設定理由は本ファイル冒頭のコメント参照。
 /// PoC-v2-5 実測構成・REQ-2 前提 (b)）。
 ///
-/// [`compile_gemm_library`] から呼ばれるほか、`#[cfg(test)]` の
-/// `compile_options_pins_precise_math_mode`（本ファイル末尾）が返却値の
-/// getter を検査することで、「Precise 明示」の設定漏れ・fast-math への
-/// 退行を GPU デバイス無しでも機械検出できるようにする（TASK-2.2c・#55。
-/// PR #38 Bugbot 指摘: `mathMode=Safe` だけでは transcendental 関数が
-/// fast 経路に落ちる余地が残るため、両フィールドを独立に固定する）。
+/// [`compile_gemm_library`] から呼ばれるほか、`#[cfg(test)]` の `compile_options_pins_precise_math_mode`
+/// （本ファイル末尾）が返却値の getter を検査し、「Precise 明示」の設定漏れ・fast-math への退行を
+/// GPU デバイス無しでも検出する（`mathMode=Safe` だけでは transcendental 関数が fast 経路に落ちる
+/// 余地が残るため、両フィールドを独立に固定する）。
 pub(crate) fn compile_options() -> Retained<objc2_metal::MTLCompileOptions> {
     let options = objc2_metal::MTLCompileOptions::new();
     options.setMathMode(MTLMathMode::Safe);
@@ -204,52 +189,26 @@ pub(crate) fn make_pipeline(
         })
 }
 
-/// `gemm_simdgroup_tiled`（`shaders/gemm.metal`。TASK-1.8f・#188）を
-/// `cfg`（[`TileConfig`]）の MSL function constant（`BM`/`BN`/`BK`/`WM`/
-/// `WN`/`USE_TGP_STAGING`/`TGP_PAD`。index 0〜6。`TGP_PAD` はイシュー #538
-/// で追加した threadgroup memory パディング幅）と `crate::tile::SWIZZLE_ENABLED`
-/// （`SWIZZLE_ENABLED`。index 7。イシュー #540）を畳み込んだ状態でコンパイル・
-/// パイプライン化する。[`crate::gemm::MetalGemm`] の構成キー → パイプライン
-/// 遅延キャッシュから、構成ごとに 1 回だけ呼ばれる想定
-/// （`newFunctionWithName_constantValues_error` は MSL コンパイラを呼ぶ
-/// 比較的重い処理）。
+/// `gemm_simdgroup_tiled`（`shaders/gemm.metal`）を `cfg`（[`TileConfig`]）の MSL function constant
+/// （`BM`/`BN`/`BK`/`WM`/`WN`/`USE_TGP_STAGING`/`TGP_PAD`。index 0〜6）と `SWIZZLE_ENABLED`（index 7）等を
+/// 畳み込んでコンパイル・パイプライン化する。[`crate::gemm::MetalGemm`] の構成キー → パイプライン
+/// 遅延キャッシュから構成ごとに 1 回だけ呼ぶ（`newFunctionWithName_constantValues_error` は重い処理）。
 ///
-/// `library` は [`compile_gemm_library`] が返す `shaders/gemm.metal` 全体の
-/// ライブラリを再利用する（function constant はコンパイル済みライブラリ
-/// から関数を「特殊化」する API であり、ソース側の再コンパイルは不要）。
+/// `library` は [`compile_gemm_library`] が返す `shaders/gemm.metal` 全体のライブラリを再利用する
+/// （function constant はコンパイル済みライブラリから関数を特殊化する API で、再コンパイルは不要）。
 ///
-/// `swizzle_enabled`（index 7 の function constant 値。イシュー #746）は
-/// 呼び出し元 [`crate::gemm::MetalGemm`] インスタンスが保持する固定値
-/// （`MetalGemm::new` は `crate::tile::SWIZZLE_ENABLED`〈既定 `false`〉を
-/// 渡し、`MetalGemm::new_with_swizzle` はベンチ用途で任意値を渡せる。
-/// `crate::gemm::gemm.rs` 冒頭のフィールドコメント参照）をそのまま特殊化に
-/// 使う。以前はここで `crate::tile::SWIZZLE_ENABLED` を直接参照していたが、
-/// 同一プロセス内で base（off）/head（on）の 2 インスタンスを構築し
-/// interleaved に A/B 計測する運用（`docs/perf/metal-gemm-tgid-swizzle-ab.md`）
-/// のため引数化した（CUDA 側 `CudaMmaGemm::new_with_swizzle` と同型の設計。
-/// `crates/backend-cuda/examples/gemm_mma_swizzle_bench.rs` 参照）。
-///
-/// `fine_barrier_enabled`（index 8 の function constant 値。イシュー #809）は
-/// `swizzle_enabled` と同じ設計判断で `crate::gemm::MetalGemm` インスタンスが
-/// 保持する固定値を伝播する（`MetalGemm::new` は `crate::tile::
-/// FINE_BARRIER_ENABLED`〈既定 `false`〉を渡し、`MetalGemm::new_with_fine_barrier`
-/// はベンチ用途で任意値を渡せる）。
-///
-/// `unroll_acc_enabled`（index 11 の function constant 値。イシュー
-/// #1282）は `gemm_simdgroup_tiled` のアキュムレータ系ループへの条件付き
-/// loop unroll ゲート。呼び出し元 `crate::gemm::MetalGemm::pipeline_for_tile`
-/// が候補（フォールバック chain 巡回中の実際の `TileConfig`）ごとに
-/// `crate::tile::unroll_acc_loops_for` で導出した実効値を渡す。`swizzle_enabled`／
-/// `fine_barrier_enabled`／`unroll_acc_enabled` の 3 個は
-/// [`GemmGateConstants`] へ束ねて渡す（`clippy::too_many_arguments`
-/// 回避。同構造体のドキュメンテーションコメント参照）。
-///
-/// `pattern`（index 9/10 の `TRANS_A`/`TRANS_B`。イシュー #1138）は
-/// `gemm_simdgroup_tiled`（NT/TN/TT 転置ロード拡張）のみが参照する。
-/// `gemm_simdgroup_tiled_f16` など未参照の関数へ特殊化する際も
-/// `swizzle_enabled`/`fine_barrier_enabled` と同じ理由で無害な no-op
-/// となるため、[`crate::gemm::MetalGemm::pipeline_for_tile_f16`] は常に
-/// [`TransposePattern::Nn`] を渡す契約（呼び出し側コメント参照）。
+/// - `swizzle_enabled`（index 7）: 呼び出し元 [`crate::gemm::MetalGemm`] インスタンスの固定値。
+///   `MetalGemm::new` は `crate::tile::SWIZZLE_ENABLED`〈既定 `false`〉、`new_with_swizzle` はベンチ用に
+///   任意値を渡す（同一プロセスで base/head の 2 インスタンスを A/B 計測するため。
+///   `docs/perf/metal-gemm-tgid-swizzle-ab.md`）。
+/// - `fine_barrier_enabled`（index 8）: `swizzle_enabled` と同じ判断で `MetalGemm` の固定値を伝播する
+///   （`MetalGemm::new` は `crate::tile::FINE_BARRIER_ENABLED`〈既定 `false`〉、`new_with_fine_barrier` はベンチ用）。
+/// - `unroll_acc_enabled`（index 11）: アキュムレータ系ループの条件付き loop unroll ゲート。
+///   `crate::gemm::MetalGemm::pipeline_for_tile` が候補ごとに `crate::tile::unroll_acc_loops_for` で導出する。
+///   上記 3 個は [`GemmGateConstants`] へ束ねて渡す（`clippy::too_many_arguments` 回避）。
+/// - `pattern`（index 9/10 の `TRANS_A`/`TRANS_B`）: `gemm_simdgroup_tiled` の転置ロード拡張だけが参照する。
+///   未参照の関数へ特殊化しても無害な no-op のため、[`crate::gemm::MetalGemm::pipeline_for_tile_f16`] は
+///   常に [`TransposePattern::Nn`] を渡す。
 pub(crate) fn make_pipeline_with_constants(
     device: &MtlDevice,
     library: &MtlLibrary,
@@ -322,31 +281,22 @@ pub(crate) fn make_pipeline_with_constants(
             MTLDataType::Bool,
             5,
         );
-        // イシュー #1298: 従来は `cfg.pad()` を直接渡していたが、協調ロード
-        // パディング候補（`crate::tile::TgpPad`。0/4/8）を表現するため
-        // `tgp_pad_elems`（呼び出し元 `crate::gemm::MetalGemm::
-        // pipeline_for_tile` が `self.coop_load.pad_elems(cfg)` から渡す
-        // 実効値）へ差し替えた。本番既定（`crate::tile::COOP_LOAD_CONFIG`）
-        // では `cfg.pad()` と常に一致するため挙動は無変更（`crate::tile`
-        // `coop_load_default_pad_elems_matches_tile_config_pad` で固定）。
+        // `tgp_pad_elems` は協調ロードのパディング候補（`crate::tile::TgpPad`。0/4/8）の実効値で、
+        // 呼び出し元 `crate::gemm::MetalGemm::pipeline_for_tile` が `self.coop_load.pad_elems(cfg)` から渡す。
+        // 本番既定（`crate::tile::COOP_LOAD_CONFIG`）では `cfg.pad()` と一致する
+        // （`crate::tile` の `coop_load_default_pad_elems_matches_tile_config_pad` で固定）。
         let pad = tgp_pad_elems;
         constants.setConstantValue_type_atIndex(
             std::ptr::NonNull::from(&pad).cast(),
             MTLDataType::UInt,
             6,
         );
-        // threadgroup ID スウィズル（イシュー #540）のゲート。本番経路
-        // （`MetalGemm::new`）は既定 `false`（`crate::tile::SWIZZLE_ENABLED`）
-        // で、実機未検証の間は `shaders/gemm.metal` 側を恒等変換のまま動作
-        // させる（PR #661 codex-review 指摘: 未検証のまま本番経路へ無条件
-        // 適用しない）。イシュー #746 で本関数の引数へ格上げしたのは、A/B
-        // 計測用の `MetalGemm::new_with_swizzle` インスタンスが `true` を
-        // 渡せるようにするため（上記関数ドキュメンテーションコメント参照）。
-        // `crate::gemm::encode_dispatch_tiled` の grid 計算も同じ
-        // `swizzle_enabled` 値で分岐させ、シェーダ側の tgid 変換と grid
-        // 形状を同期させる契約（`MetalGemm` が両呼び出しへ同一フィールド値
-        // を伝播する）。index 7（`TGP_PAD`〈#538・index 6〉の直後）を
-        // 割り当てる。
+        // threadgroup ID スウィズル（#540）のゲート。本番経路（`MetalGemm::new`）は既定 `false`
+        // （`crate::tile::SWIZZLE_ENABLED`）で、実機未検証の間は `shaders/gemm.metal` 側を恒等変換のまま
+        // 動作させる。引数化しているのは A/B 計測用の `MetalGemm::new_with_swizzle` が `true` を渡せるように
+        // するため。`crate::gemm::encode_dispatch_tiled` の grid 計算も同じ `swizzle_enabled` で分岐させ、
+        // シェーダ側の tgid 変換と grid 形状を同期させる（`MetalGemm` が同一フィールド値を両方へ伝播する）。
+        // index 7（`TGP_PAD`〈index 6〉の直後）。
         constants.setConstantValue_type_atIndex(
             std::ptr::NonNull::from(&swizzle_enabled).cast(),
             MTLDataType::Bool,
@@ -496,30 +446,19 @@ pub(crate) fn make_pipeline_with_constants(
         })
 }
 
-/// `gemm_simdgroup_tiled` のソーステキスト特殊化経路（イシュー #1288。
-/// E2 試作）。[`make_pipeline_with_constants`]（function constant 経路。
-/// 本番既定）に対し、本関数は `crate::spec_source::specialized_gemm_source`
-/// が候補固有の `#define GEMM_SPEC_*` を前置したソースを**候補ごとに
-/// 再コンパイル**する（`newFunctionWithName_constantValues_error` の
-/// function constant 値設定を経由しないため `unsafe` を一切使わない）。
+/// `gemm_simdgroup_tiled` のソーステキスト特殊化経路（E2 試作）。[`make_pipeline_with_constants`]
+/// （function constant 経路。本番既定）と違い、`crate::spec_source::specialized_gemm_source` が候補固有の
+/// `#define GEMM_SPEC_*` を前置したソースを候補ごとに再コンパイルする
+/// （function constant の値設定を経由しないため `unsafe` を一切使わない）。
 ///
-/// `library` を再利用せず毎回 [`compile_source`] を呼ぶ点が
-/// [`make_pipeline_with_constants`] との構造上の違い（function constant は
-/// 既存ライブラリから関数を「特殊化」する API だが、ソーステキスト特殊化は
-/// プリプロセッサマクロの展開結果が候補ごとに異なる別ソースになるため、
-/// ライブラリ自体を候補ごとに構築する必要がある）。呼び出し元
-/// [`crate::gemm::MetalGemm::pipeline_for_tile`] は候補（フォールバック
-/// chain 巡回中の `TileConfig`）ごとに構築したパイプラインを
-/// `tiled_spec_cache`（function constant 経路の `tiled_cache` とは独立の
-/// フィールド）へキャッシュする契約のため、本関数はコンパイル済み
-/// `MtlLibrary` を保持しない（呼び出し元がパイプラインのみキャッシュする
-/// 設計。ライブラリの重複コンパイルは候補が有限個〈`tile::CANDIDATES`〉の
-/// 遅延構築 1 回限りのコストとして許容する。性能実測は行わない
-/// `docs/perf/metal-gemm-n4096-kernel-gap.md` §8）。
+/// `library` は再利用せず毎回 [`compile_source`] を呼ぶ（マクロ展開結果が候補ごとに別ソースになるため）。
+/// 呼び出し元 [`crate::gemm::MetalGemm::pipeline_for_tile`] が候補ごとのパイプラインを `tiled_spec_cache`
+/// （`tiled_cache` とは独立）へキャッシュするので、本関数は `MtlLibrary` を保持しない。ライブラリの
+/// 重複コンパイルは候補が有限個（`tile::CANDIDATES`）の遅延構築 1 回限りのコストとして許容する
+/// （性能実測は行わない。`docs/perf/metal-gemm-n4096-kernel-gap.md` §8）。
 ///
-/// `gates`/`pattern` の意味は [`make_pipeline_with_constants`] の同名
-/// 引数と同一（`crate::spec_source::SpecializationParams::new` が
-/// `pattern` から `trans_a`/`trans_b` を導出する）。
+/// `gates`/`pattern` の意味は [`make_pipeline_with_constants`] の同名引数と同一
+/// （`crate::spec_source::SpecializationParams::new` が `pattern` から `trans_a`/`trans_b` を導出する）。
 pub(crate) fn make_pipeline_source_specialized(
     device: &MtlDevice,
     function_name: &'static str,

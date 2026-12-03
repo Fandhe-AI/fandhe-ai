@@ -1,50 +1,22 @@
-//! `shaders/reduce.metal`（f32 `sum` reduction。全要素・単一軸。
-//! イシュー #1895・親 #1894）のホスト側逐語モデル。
+//! `shaders/reduce.metal`（f32 `sum` reduction。全要素・単一軸）のホスト側逐語モデル。
 //!
-//! `crate::scan_model`・`crate::batch_norm_model` と同じ設計判断:
-//! `crate::soft_f64` の binary64 ソフトウェアエミュレーション
-//! （[`crate::soft_f64::widen_f32_bits`]／[`crate::soft_f64::
-//! add_f64_bits`]／[`crate::soft_f64::narrow_f64_bits`]）を
-//! `reduce.metal::red_f64_*` と同じ演算列で呼び出すことで、GPU 側
-//! カーネルが正しい binary64 逐次演算列を実行することを Mac 実機に
-//! 到達できない環境（本実装環境。Linux・CI）でも機械的に裏付ける
-//! （`objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付け
-//! ない）。
+//! `crate::soft_f64` の binary64 エミュレーション（[`crate::soft_f64::widen_f32_bits`]／
+//! [`crate::soft_f64::add_f64_bits`]／[`crate::soft_f64::narrow_f64_bits`]）を
+//! `reduce.metal::red_f64_*` と同じ演算列で呼び、Mac 実機なし（Linux・CI）でもカーネルの
+//! 演算列を裏付ける（FFI に触れないため `cfg(target_os = "macos")` なし。`crate::scan_model` と同設計）。
 //!
-//! # CPU 参照実装との演算順序の対応（重要）
+//! # CPU 参照実装との演算順序（重要）
+//! `fandhe_ai_backend_cpu::reduction::sum` の 2 構造を逐語再現する（`crates/backend-cpu/src/reduction.rs`）。
 //!
-//! `fandhe_ai_backend_cpu::reduction::sum` は 2 つの異なる構造を持つ
-//! （`crates/backend-cpu/src/reduction.rs` モジュール doc「決定性
-//! 契約」参照）。本モジュールはその両方を逐語再現する:
+//! - 全要素（`dim=None`）: [`REDUCE_SUM_CHUNK`]（4096）単位のチャンク内を `0.0f64` から index 順に
+//!   逐次加算し、チャンク部分和（`f64` のまま）をチャンク番号順に逐次加算して最後に 1 回だけ `f32` へ
+//!   downcast する。平坦逐次和とは `numel > CHUNK` で bit が一致しない（[`sum_all_soft_f64`] のテストが区別する）。
+//! - 単一軸（`dim=Some(axis)`）: 出力要素ごとに縮約軸を昇順に逐次加算し `f32` へ downcast する。
+//!   [`sum_axis_lane_soft_f64`] は [`crate::soft_f64::sequential_sum_f32_bits`] と同値だが
+//!   `reduce.metal::reduce_sum_axis_f32` との 1 対 1 対応を明示する別名。
 //!
-//! - **全要素（`dim=None`）**: `sum_slice_f64` は `data` を
-//!   [`REDUCE_SUM_CHUNK`]（4096）単位のチャンクへ分割し、各チャンク
-//!   内を `0.0f64` から index 順に逐次加算したうえで、チャンク部分和
-//!   （まだ `f32` へ downcast しない `f64` のまま）を**チャンク番号順に
-//!   `0.0f64` から逐次加算**し、最後に 1 回だけ `f32` へ downcast
-//!   する。単純な平坦逐次和（1 スレッドで先頭から末尾まで通しで
-//!   加算する方式）とは `numel > CHUNK` で一般に bit が一致しない
-//!   （[`sum_all_soft_f64`] のチャンク境界感度テストが機械的に
-//!   区別する）。
-//! - **単一軸（`dim=Some(axis)`）**: `axis_reduce_sum` は出力要素
-//!   （`outer × inner` 個）ごとに独立して `0.0f64` から縮約軸を昇順
-//!   に逐次加算し、`f32` へ downcast する（平坦逐次和と同一構造。
-//!   [`sum_axis_lane_soft_f64`] は [`crate::soft_f64::
-//!   sequential_sum_f32_bits`] と同値だが、`reduce.metal::
-//!   reduce_sum_axis_f32` との 1 対 1 対応を明示するために本モジュール
-//!   でも別名で定義する）。
-//!
-//! 空縮約の意味論（`numel==0` → `0.0`・`axis_len==0` → 各出力
-//! `0.0`）・`-0.0` のみの入力（`+0.0` になる）は CPU 側の契約を
-//! そのまま継承する。
-//!
-//! # 結線について
-//!
-//! 本モジュールは `MetalReduce`（`crate::reduce`）の正しさを裏付ける
-//! ホスト側参照実装・`plan_reduce_all`／`plan_reduce_axis`（`ops.rs::
-//! MetalBackendOps::sum` が起動前に呼ぶ事前検証ヘルパー）を提供する。
-//! `MetalBackendOps::sum` への結線（`context_cache::cached_reduce`・
-//! `ops.rs` からの呼び出し）はイシュー #1896 で完了済み。
+//! 空縮約（`numel==0`・`axis_len==0` → `0.0`）と `-0.0` のみの入力（`+0.0`）は CPU 側の契約を継承する。
+//! `ops.rs::MetalBackendOps::sum` が起動前に呼ぶ `plan_reduce_all`／`plan_reduce_axis` もここで提供する。
 
 use crate::soft_f64::{add_f64_bits, narrow_f64_bits, sequential_sum_f32_bits, widen_f32_bits};
 
@@ -122,30 +94,17 @@ pub fn argext_axis_lane(xs: &[f32], kind: ArgExtKind) -> usize {
     best_idx
 }
 
-/// 全要素縮約（`dim=None`）の 2 段構成モデル（`reduce.metal::
-/// reduce_arg_all_chunk_f32`／`reduce_arg_all_finalize_f32` の逐語
-/// モデル）。
+/// 全要素縮約（`dim=None`）の 2 段構成モデル（`reduce.metal::reduce_arg_all_chunk_f32`／
+/// `reduce_arg_all_finalize_f32` の逐語モデル）。
 ///
-/// CPU 参照実装 `fandhe_ai_backend_cpu::reduction::arg_slice` は
-/// **平坦な逐次走査**（`sum` の `sum_slice_f64` と異なりチャンク分割
-/// しない）だが、本関数は GPU 側の並列度確保のため
-/// [`REDUCE_SUM_CHUNK`] 単位のチャンクへ分割し、
-/// (1) 各チャンク内を昇順走査して「チャンク内で最初に現れる極値」の
-/// (キー, グローバル添字) を求め（チャンクが全要素 NaN なら
-/// 「無効」）、
-/// (2) チャンク番号昇順に走査し、無効チャンクはスキップ、`best` が
-/// 未確定または strict に優れる場合のみ置換する（同値なら先行
-/// チャンクを保持）
-/// という 2 段構成で結果を求める。
+/// CPU 参照実装 `arg_slice` は平坦な逐次走査だが、本関数は GPU の並列度確保のため
+/// [`REDUCE_SUM_CHUNK`] 単位に分割する。(1) チャンク内を昇順走査して最初の極値の
+/// (キー, 添字) を求め（全要素 NaN なら無効）、(2) チャンク番号昇順に、無効はスキップし
+/// `best` が未確定か strict に優れる場合のみ置換する（同値は先行チャンクを保持）。
 ///
-/// **等価性の証明**（`docs/backend-metal-reduce-sum-design.md` §11
-/// 参照）: 平坦走査の結果は「値が最良でその中で最小添字を持つ要素」
-/// である。(1) はチャンク内で最小添字（先勝ち）を選ぶ。(2) の strict
-/// 置換は同値のとき先行チャンク（＝より小さい添字）を保持するため、
-/// チャンクをまたいでも「先勝ち」が保たれる。よって 2 段構成の結果は
-/// 平坦走査と常に一致する（両者は演算順序が異なるが比較は丸めを
-/// 伴わない厳密演算のため結合順序に依存しない。下記テスト
-/// `argext_all_chunked_matches_flat_scan` が全域で機械的に検証する）。
+/// 等価性: strict 置換は同値で小さい添字を保つため平坦走査と常に一致する。比較は丸めを伴わず
+/// 結合順序に依存しない（`docs/backend-metal-reduce-sum-design.md` §11。
+/// テスト `argext_all_chunked_matches_flat_scan` が全域で検証する）。
 pub fn argext_all_chunked(x: &[f32], kind: ArgExtKind) -> usize {
     let mut global_best_idx = 0usize;
     let mut global_best_key: Option<u32> = None;
@@ -614,7 +573,7 @@ mod tests {
     /// 取り違えやチャンク数の計算誤りは検出するが、2 段結合という
     /// 構造そのもの（結合順序）は検出しない。結合順序依存の丸め差は
     /// 下の `sum_all_flat_sequential_diverges_from_chunked_at_large_n`
-    /// が別途固定する（codex-review 指摘。イシュー #1895 PR #1925）。
+    /// が別途固定する。
     #[test]
     fn sum_all_chunk_boundary_cancelling_sequence_matches_cpu() {
         // 2^24 は f32 の仮数精度限界（`2^24 + 1` は `2^24` へ丸められる）
@@ -650,7 +609,7 @@ mod tests {
     /// この相違自体を主張とする）、CPU 参照実装の 2 段結合構造との
     /// bit 一致とあわせて、モデルが単純な平坦逐次和ではなくチャンク
     /// 境界での結合順序を正しく再現していることを検証する
-    /// （codex-review 指摘・イシュー #1895 PR #1925）。
+    /// 検証する。
     #[test]
     fn sum_all_flat_sequential_diverges_from_chunked_at_large_n() {
         let mut data = vec![0.0f32; REDUCE_SUM_CHUNK + 2];
