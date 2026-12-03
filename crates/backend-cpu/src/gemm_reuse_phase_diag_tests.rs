@@ -1,99 +1,28 @@
-//! CPU GEMM reuse 計測境界（`scripts/bench/framework-compare` の
-//! `bench-fandhe --task gemm --mode reuse --phases`。イシュー #1182・
-//! CPU 向け追加はイシュー #1290）の `matmul` 区間内訳を実測分解する
-//! 診断テスト。
-//!
-//! # 背景
-//!
-//! `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §8.1・§8.5 は
-//! 「framework-compare reuse 境界とカーネル単体の GFLOP/s 差
-//! （M4 Max 16〜24%・GB10 31〜48%）」を candle 比未達の寄与最大要因と
-//! **推定**したまま、CPU では reuse 1 反復のどこに固定費が乗るかを分解
-//! していなかった。`gemm --mode reuse --phases`（イシュー #1182）は
-//! `matmul`／`to_tensor`／`host_copy`／`checksum`／`iter_total` の
-//! 5 区間まで公開 API 呼び出し境界で分解できるが、`matmul` 区間の内側
-//! （`Var::matmul` → `CpuBackendOps::gemm` → `gemm_blis_parallel`。
-//! `crate::ops::CpuBackendOps::gemm` 参照）は fandhe-ai 0.7.0 の公開
-//! API では観測不能である。本ファイルはその内側を `crates/backend-cpu`
-//! の非公開 API・`fandhe_ai_autodiff::Tape`（dev-dependency）へ直接
-//! アクセスして分解する（CUDA `gemm_reuse_phase_diag_tests.rs`〈#1182〉・
-//! Metal 同名ファイル〈#1189〉と同じ設計・同じ配置理由）。
-//!
-//! # `Var::matmul` 1 反復との対応
-//!
-//! `crates/autodiff/src/var.rs::Var::matmul` の実体は
-//! `materialize_fallible(..).clone()`（A・B 各 1 回。`Tensor` は
-//! `Arc` 共有のため clone は安価）→ `self.tape.ops().gemm(&lhs, &rhs)`
-//! （`CpuBackendOps::gemm`。`crates/backend-cpu/src/ops.rs`）→
-//! `push_eager`（`freeze_leaf_prefix` + ノード push。
-//! `crates/autodiff/src/tape.rs`）。`CpuBackendOps::gemm` 自体は
-//! `vec![0.0f32; m*n]`（C 確保）→ `gemm_into_slice`（本番 NN 経路は
-//! `gemm_blis_parallel`。イシュー #1213 の転置専用入口は本診断の対象外）
-//! → `Tensor::new(out, &out_shape)` の 3 段に分解できる。本ファイルは
-//! この内側を次の区間として計測する:
+//! CPU GEMM reuse 計測境界（`scripts/bench/framework-compare` の `bench-fandhe --task gemm --mode reuse
+//! --phases`）の `matmul` 区間内訳を実測分解する診断テスト。公開 API では観測不能な内側
+//! （`Var::matmul` → `CpuBackendOps::gemm` → `gemm_blis_parallel`）を、非公開 API と
+//! `fandhe_ai_autodiff::Tape`（dev-dependency）への直接アクセスで分解する（CUDA／Metal の同名ファイルと
+//! 同じ設計。背景: `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §8.1・§8.5）。
 //!
 //! | phase | 実体 | 対応する Layer A 区間 |
 //! | --- | --- | --- |
-//! | `alloc_c` | `zeroed_output(n*n)`（本番 `CpuBackendOps::gemm` と同じ確保。イシュー #1299 でしきい値以上の rayon 並列ゼロ書き込み分岐を追加したが、本番既定は `usize::MAX` で無効化のため実質は従来どおり逐次確保。M4 Max スモークで N=2048 の後退を確認したため。#1301 が DGX 実機実測で有効化可否を判断する） | `matmul` 内側 |
+//! | `alloc_c` | `zeroed_output(n*n)`（本番 `CpuBackendOps::gemm` と同じ確保。並列ゼロ書き込み分岐は本番既定 `usize::MAX` で無効） | `matmul` 内側 |
 //! | `kernel` | `gemm_blis_parallel(a, b, &mut c, n, n, n)`（本番 RowPanel・既定スレッド数） | `matmul` 内側 |
 //! | `tensor_wrap` | `Tensor::new(c, &[n, n])` | `matmul` 内側 |
-//! | `ops_gemm` | `CpuBackendOps::gemm` 呼び出し 1 回（alloc_c+kernel+tensor_wrap の本番合成。別試行として計測） | `matmul` − `ops_gemm` ≈ autodiff 残差 |
-//! | `tape_matmul` | `Tape` 上で `a.matmul(&b)`（`tests/fusion_effect_perf.rs` と同じ `Tape::new_with_ops` 経由。reuse＝tape は 1 回だけ構築し葉 Var を使い回す） | Layer A `matmul` の HEAD レプリカ（突合の基準） |
-//! | `to_tensor` | `c_var.to_tensor()` | Layer A `to_tensor` 対応 |
-//! | `host_copy` | `.contiguous().as_slice().to_vec()` | Layer A `host_copy` 対応 |
-//! | `checksum` | f64 全要素和 | Layer A `checksum` 対応 |
+//! | `ops_gemm` | `CpuBackendOps::gemm` 1 回（alloc_c+kernel+tensor_wrap の本番合成。別試行として計測） | `matmul` − `ops_gemm` ≈ autodiff 残差 |
+//! | `tape_matmul` | `Tape` 上で `a.matmul(&b)`（`tests/fusion_effect_perf.rs` と同じ `Tape::new_with_ops` 経由。tape は 1 回だけ構築） | Layer A `matmul` の HEAD レプリカ（突合の基準） |
+//! | `to_tensor`／`host_copy`／`checksum` | `c_var.to_tensor()`／`.contiguous().as_slice().to_vec()`／f64 全要素和 | Layer A の同名区間 |
 //!
-//! CPU には CUDA／Metal の H2D／D2H・ストリーム同期に相当する区間が
-//! 存在しない（ホスト常駐のまま演算する）。
-//!
-//! # 忠実性の注意点（README「CPU での区間定義と Layer B」節にも記す）
-//!
-//! - **keep-alive**: 本番 reuse（`run_gemm_reuse`）は matmul の出力
-//!   `Tensor` をアロケータへ返却せず毎反復新規ページに書く一方、
-//!   readout（ホストコピー `Vec<f32>`）は反復ごとに破棄する。本診断は
-//!   `kernel`／`ops_gemm` 各パスの出力 `Tensor`（`wrapped`／`ops_out`）
-//!   のみを `keep_alive` に保持しアロケータのページ再利用でコストが
-//!   消える乖離を避け、readout コピー（`out`）は本番と同じく保持しない
-//!   （`tape_matmul` パスの出力は tape 自身が内部で保持するため
-//!   `keep_alive` への追加は不要。N=2048 で `wrapped`＋`ops_out` 計
-//!   2 個 × (20 warmup + 20 測定) × 16 MiB ≈ 1.3 GiB＋tape 側 40 個 ×
-//!   16 MiB ≈ 640 MiB。合計約 2 GiB オーダー）。
-//! - **calloc／first-touch の帰属**: `zeroed_output` がしきい値未満の
-//!   `vec![0.0; n*n]` へ倒れる場合、大サイズでは OS の遅延ゼロページ
-//!   （mmap）に倒れうるため、初回書き込みの page-fault コストは
-//!   `alloc_c` ではなく `kernel`（実際に書き込む側）に計上されうる。
-//!   `alloc_c` を「確保コストの上限」と読まない。イシュー #1299 は
-//!   しきい値（`GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS`）以上で `alloc_c`
-//!   区間内に並列ゼロ書き込み（first-touch を複数スレッドへ分散）まで
-//!   前倒しする分岐を追加したが、**M4 Max スモーク実測で N=2048 の
-//!   `alloc_c` が逐次経路比 約 3〜22 倍・`ops_gemm` 合成が中央値約 29%
-//!   後退することを確認したため、本番既定は `usize::MAX`（無効化）**
-//!   （`docs/perf/cpu-matmul-fixed-cost-impl.md`）。macOS の
-//!   `vec![0.0f32; n*n]` は遅延ゼロページをそのまま返しフォールトが
-//!   `kernel` 側へ遅延される一方、並列書き込みは全ページのフォールトを
-//!   `alloc_c` 側へ前倒しするため、この機構では帰属の曖昧さは解消され
-//!   ず単にコストの計上区間が移動しただけだった。Linux（DGX Spark
-//!   GB10）の glibc heap 経路では §3.C の当初仮説（calloc の memset）が
-//!   依然成立しうるため、#1301 が DGX 実機実測で有効化可否を判断した
-//!   （その後 #1481 の独立再計測〈§20.7〉で verdict=REJECT が確定し、
-//!   #1482 で `usize::MAX` を確定既定とした）。
-//! - `RAYON_NUM_THREADS` は既定のまま（`bench-fandhe` の gate プロトコル
-//!   と同一環境）。
-//!
-//! # gating しない方針（CUDA/Metal の診断テストと同じ理由）
-//!
-//! 本ファイルの `#[test]` は各フェーズが例外なく完了し出力が有限・
-//! 要素数一致・checksum 非ゼロであることのみを検証し、フェーズ間の
-//! 大小関係・絶対値への `assert!` は行わない（環境揺らぎによる
-//! flaky 化防止）。数値は `println!` に残し、後続イシュー（#1292）が
-//! `docs/perf/cpu-gemm-candle-gate-remeasurement.md` へ転記する一次
-//! 情報とする。
-//!
-//! `--test-threads=1` 必須ではない（CUDA/Metal と異なり単一デバイス
-//! の排他ハンドルを共有しないため）が、`rayon` グローバルスレッド
-//! プールをプロセス全体で共有するため、他テストと同時実行すると
-//! カーネル計測がスレッド競合でぶれる。実機実測（`#[ignore]`）は
-//! README の実行コマンド（`--test-threads=1` 推奨）に従う。
+//! 忠実性の注意点:
+//! - keep-alive: 本番 reuse は出力 `Tensor` を返却せず毎反復新規ページに書く。本診断は `kernel`／`ops_gemm` の
+//!   出力のみ `keep_alive` に保持してページ再利用でコストが消える乖離を避け、readout コピーは保持しない。
+//! - first-touch の帰属: 大サイズでは遅延ゼロページにより page-fault コストが `alloc_c` でなく `kernel` に
+//!   計上されうるため、`alloc_c` を「確保コストの上限」と読まない。並列ゼロ書き込み
+//!   （`GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS`）は実測で後退したため本番既定は無効（`docs/perf/cpu-matmul-fixed-cost-impl.md`）。
+//! - `RAYON_NUM_THREADS` は既定のまま（`bench-fandhe` の gate プロトコルと同一環境）。
+//! - gating しない: `#[test]` は完了・出力が有限・要素数一致・checksum 非ゼロのみを検証し、フェーズ間の大小への
+//!   `assert!` は行わない（flaky 防止）。`rayon` グローバルプールを共有するため、実機実測（`#[ignore]`）は
+//!   README の `--test-threads=1` 推奨に従う。
 
 use std::time::Instant;
 

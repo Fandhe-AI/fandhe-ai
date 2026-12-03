@@ -1,27 +1,21 @@
-//! 常駐重み W の pack 済み B panel キャッシュ（イシュー #3200・既定 OFF）。
+//! 常駐重み W の pack 済み B panel キャッシュ（既定 OFF。決定記録
+//! `docs/cpu-gemm-small-m-job-merge-prepack-decision.md`）。
 //!
-//! 役割: `TwoDDynamic` 経路は job ごとに B（= 常駐重み W）の列帯を毎回 pack する。推論では W が
-//! 変わらないため、この pack は呼び出しのたびに繰り返される無駄である。本モジュールは W 全幅の
-//! pack 済み panel を W のバッファハンドル（`memory::CpuBufferHandle`）に持たせ、forward の B を
-//! そこから切り出して読めるようにする。ゲート [`RESIDENT_W_PREPACK_ENABLED`] は既定 OFF で、
-//! OFF のとき呼び出し元（`ops.rs`）は [`PrepackSource`] を渡さず、現行の job 内 pack と同一になる。
+//! `TwoDDynamic` 経路は job ごとに B（= 常駐重み W）の列帯を pack するが、推論では W が不変で無駄になる。
+//! 本モジュールは W 全幅の pack 済み panel を W のバッファハンドル（`memory::CpuBufferHandle`）に持たせ、
+//! forward の B をそこから切り出して読めるようにする。ゲート [`RESIDENT_W_PREPACK_ENABLED`] が OFF のとき
+//! 呼び出し元（`ops.rs`）は [`PrepackSource`] を渡さず、job 内 pack と同一になる。
 //!
-//! 呼び出し元: `ops.rs` の `gemm_resident_rhs_impl`（train forward）・`linear_forward_device`
-//! （infer チェーン）が `gemm_blis_bias_act_parallel_prepacked` へ [`PrepackSource`] を渡し、
-//! `gemm_blis_two_d_dynamic_region` が適格性を判定して panel を引き当て・構築する。
-//!
-//! 無効化: キャッシュはハンドルが所有し、ハンドルの `data` は private で書き込み口
-//! `data_mut()` が必ずキャッシュを破棄する。ストア破棄・別 Tape（別ハンドル）・ABA は構造的に
-//! 起きない。
-//!
-//! bit 一致の根拠（決定記録 `docs/cpu-gemm-small-m-job-merge-prepack-decision.md` §7）: pack は
-//! 純粋な配置換えで、全幅 panel の各区画は job 内 `pack_b` の出力と同一のバイト列になる。
-//! 微小カーネルへ渡す `kc_len`・ap／bp の内容・pc 昇順 p 昇順の FMA 連鎖は不変（FMA 契約・
-//! tolerance は変更しない）。
-//!
-//! 決定性: キャッシュの排他制御は引き当て専用で、数値アキュムレータではない。panel の内容は
-//! (W の内容, キー) の純関数のため、構築の競合（後勝ち）は結果に影響しない。構築は逐次で、
-//! 並列ライブラリを使わない（determinism_inventory の allowlist を動かさない）。
+//! - 呼び出し元: `ops.rs` の `gemm_resident_rhs_impl`・`linear_forward_device` が
+//!   `gemm_blis_bias_act_parallel_prepacked` へ [`PrepackSource`] を渡し、`gemm_blis_two_d_dynamic_region` が
+//!   適格性を判定して panel を引き当て・構築する。
+//! - 無効化: キャッシュはハンドルが所有し、`data` は private で書き込み口 `data_mut()` が必ずキャッシュを
+//!   破棄する。ストア破棄・別 Tape（別ハンドル）・ABA は構造的に起きない。
+//! - bit 一致（決定記録 §7）: pack は純粋な配置換えで、全幅 panel の各区画は job 内 `pack_b` と同一バイト列。
+//!   `kc_len`・ap／bp の内容・pc 昇順 p 昇順の FMA 連鎖は不変（FMA 契約・tolerance は変更しない）。
+//! - 決定性: 排他制御は引き当て専用で数値アキュムレータではない。panel は (W の内容, キー) の純関数のため
+//!   構築の競合（後勝ち）は結果に影響しない。構築は逐次で並列ライブラリを使わない（determinism_inventory の
+//!   allowlist を動かさない）。
 
 use std::sync::{Arc, Mutex, PoisonError};
 

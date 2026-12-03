@@ -1,35 +1,19 @@
-//! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の CPU
-//! 参照実装（イシュー #1621・親イシュー #1573「Tier 2: 線形代数」・
-//! `docs/spec/04-requirements.md` REQ-9 2026-09-12 追記）。
+//! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の CPU 参照実装
+//! （`docs/spec/04-requirements.md` REQ-9）。
 //!
-//! `fandhe_ai_autodiff::eval::linalg`（`autodiff` クレート内 `pub(crate)`
-//! のホスト参照実装。`compat`／`NaiveOps` 経路が使う）と**同一の
-//! アルゴリズム・同一の符号／ゲージ規約**で実装するが、依存方向の制約
-//! （`autodiff` → `backend-cpu` の依存は作れる一方、逆の
-//! `backend-cpu`（本クレート）が `autodiff` の非公開実装へ依存すること
-//! はできない。`crates/autodiff/tests/architecture_boundaries.rs` が
-//! 機械検査する不変条件）により、コードは意図的に複製する
-//! （`docs/autodiff-linalg-design.md` §3「eval と CPU の関係」）。
+//! `fandhe_ai_autodiff::eval::linalg`（`autodiff` 内 `pub(crate)` のホスト参照実装）と**同一の
+//! アルゴリズム・符号／ゲージ規約**で、コードは意図的に複製する。`backend-cpu` が `autodiff` の
+//! 非公開実装へ依存できないため（`crates/autodiff/tests/architecture_boundaries.rs` が機械検査。
+//! `docs/autodiff-linalg-design.md` §3）。`ops.rs::CpuBackendOps` の `linalg_*` 実装が委譲する薄い層。
 //!
-//! `ops.rs::CpuBackendOps` の `BackendOps::linalg_*` 実装が本モジュールへ
-//! 委譲する薄いディスパッチ層（`gemm_blis`／`rmsnorm` と同じ構成方針。
-//! モジュール冒頭コメント参照）。
+//! # 数値契約（`docs/autodiff-linalg-design.md` §3.5 が正。`eval::linalg` と同一）
 //!
-//! # 数値契約（`docs/autodiff-linalg-design.md` §3.5 が正。`eval::linalg`
-//! と同一）
-//!
-//! - **内部精度**: 分解・解法は `f64` で逐次固定順序に計算し、出力時に
-//!   1 回だけ `f32` へ downcast する（`.claude/rules/coding-rust.md`）。
-//! - **符号・ゲージ規約**: QR は `R` の対角を非負に正規化する。SVD は
-//!   特異値を降順（同値は安定ソート）に並べ、各 `V` 列は最大絶対値成分
-//!   （同値は最小添字）が正になるよう符号を正規化し、`U = A V / σ` で
-//!   導出する（`σ == 0` の列は Gram–Schmidt で補完する）。Cholesky は
-//!   下三角のみを返す（上三角は 0）。
-//! - **エラー分類**: 特異／非正定値／非収束は [`LinalgError`]。`ops.rs`
-//!   がこれを `BackendError::InvalidArgument` へ変換する（`rmsnorm.rs`
-//!   の `RmsNormError` と同じ「小さな enum」方針）。
-//! - **空行列（`n=0`）**: `det` は空積 `1.0`。`inv`／`cholesky`／`qr`／
-//!   `svd` は対応する空 shape のテンソルを返す。`solve` は `[0,k]`。
+//! - **内部精度**: 分解・解法は `f64` の逐次固定順序で計算し、出力時に 1 回だけ `f32` へ downcast する。
+//! - **符号・ゲージ**: QR は `R` の対角を非負に正規化。SVD は特異値を降順（同値は安定ソート）に並べ、
+//!   各 `V` 列は最大絶対値成分（同値は最小添字）が正になるよう正規化し、`σ == 0` の列は
+//!   Gram–Schmidt で補完する。Cholesky は下三角のみを返す（上三角は 0）。
+//! - **エラー**: 特異／非正定値／非収束は [`LinalgError`]。`ops.rs` が `BackendError::InvalidArgument` へ変換する。
+//! - **空行列（`n=0`）**: `det` は空積 `1.0`。`inv`／`cholesky`／`qr`／`svd` は対応する空 shape、`solve` は `[0,k]`。
 
 use fandhe_ai_tensor_core::{MatrixNormOrd, Tensor};
 
@@ -73,8 +57,8 @@ fn dense_vec(tensor: &Tensor<f32>) -> Vec<f32> {
 /// 一致させる契約（本モジュール内部のみで完結する構築のため、通常この
 /// 契約が破れることはない）が、万一の内部契約違反を `.expect()`／
 /// 黙殺（別 shape の空テンソルへの差し替え）で握りつぶさず
-/// `LinalgError` として呼び出し元へ伝播する（codex-review 指摘。
-/// `.claude/rules/security.md`「本番経路の unwrap／expect 禁止」）。
+/// `LinalgError` として呼び出し元へ伝播する
+/// （`.claude/rules/security.md`「本番経路の unwrap／expect 禁止」）。
 fn build_tensor(data: Vec<f32>, shape: &[usize]) -> Result<Tensor<f32>, LinalgError> {
     Tensor::new(data, shape).map_err(|e| {
         invalid(format!(
@@ -160,12 +144,9 @@ impl Mat {
     /// 小〜中規模〉が対象のため、`BackendOps::gemm` の並列 SIMD 実装を
     /// ここで再利用しない——本モジュールは `tensor-core` の `Tensor<f32>`
     /// 境界の外で完結する `f64` 内部計算という設計上の理由がある）。
-    /// 本番経路（`qr`／`svd` 等）は `U = A V / σ` 型の行列積再導出を
-    /// 廃し自身のノルムで正規化する方式へ切り替えたため（codex-review
-    /// 指摘。rank 落ち行列での桁落ち増幅を回避）、現在はテスト
-    /// （`QR = Q R`／`SVD = U Σ Vᵀ` の再構成検証）専用。`#[cfg(test)]`
-    /// を付けず本番ビルドの dead_code 警告を許容するより、実際の
-    /// 利用範囲を型で明示する。
+    /// 本番経路（`qr`／`svd` 等）は行列積再導出ではなく自身のノルムで正規化するため
+    /// （rank 落ち行列での桁落ち増幅を避ける）、テスト（`QR = Q R`／`SVD = U Σ Vᵀ` の再構成検証）
+    /// 専用。`#[cfg(test)]` で実際の利用範囲を型で明示する。
     #[cfg(test)]
     fn matmul(&self, other: &Mat) -> Mat {
         debug_assert_eq!(self.cols, other.rows);
@@ -196,10 +177,8 @@ fn invalid(msg: impl Into<String>) -> LinalgError {
 /// `usize` オーバーフローに加え、`T` 換算のバイトサイズが `Vec` の
 /// allocation 上限（`isize::MAX` バイト）に収まるかも検査し、確保不能
 /// な値なら `vec![0.0; numel]` 呼び出し前に型付きエラーで拒否する
-/// （本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`。PR #2268
-/// codex-review P1 指摘の是正: `checked_mul` 単体では要素数の overflow
-/// しか検出できず、overflow しない要素数でも確保不能なバイト数の
-/// ケースを見逃す）。
+/// （本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`。`checked_mul` 単体では
+/// 要素数の overflow しか検出できず、確保不能なバイト数を見逃すため）。
 fn checked_numel_for<T>(shape: &[usize], op_name: &str) -> Result<usize, LinalgError> {
     let numel = shape
         .iter()
@@ -340,9 +319,7 @@ fn lu_solve_mat(lu: &LuDecomp, b: &Mat) -> Mat {
 /// バックエンドに依らずホスト参照実装へ集約する設計。`docs/
 /// autodiff-linalg-design.md` §3.6）。`inv_vjp` は forward が返す
 /// `out_value`（`f32` 丸め済み記録値）を再利用せず `a` から改めて
-/// `f64` で計算し直す（codex-review 指摘・2026-09-13 是正。以前の
-/// 本コメントは「VJP が out_value を再利用する」という逆の記述
-/// だった）。
+/// `f64` で計算し直す。
 pub(crate) fn inv(a: &Tensor<f32>) -> Result<Tensor<f32>, LinalgError> {
     let mat = Mat::from_tensor(a);
     let n = mat.rows;
@@ -377,8 +354,7 @@ pub(crate) fn solve(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, Lin
 /// は安全に読み書きできる。非正規化数〈subnormal〉は `2^64` を掛けて
 /// 正規化してから指数を補正する）。[`lu_diag_product`] が使う
 /// （`crates/autodiff/src/eval/linalg.rs::frexp` と同一実装。設計文書
-/// §3「eval と CPU の関係」に沿った意図的複製。codex-review 指摘
-/// PRRT_kwDOTuUCJc6hxiys の是正）。
+/// §3「eval と CPU の関係」に沿った意図的複製）。
 fn frexp(x: f64) -> (f64, i32) {
     if x == 0.0 || !x.is_finite() {
         return (x, 0);
@@ -416,9 +392,8 @@ fn ldexp(m: f64, e: i32) -> f64 {
 /// [`ldexp`] 相当）で計算する。単純な `f64` 逐次積では、正負に極端な
 /// スケールが混在する対角（例 `diag([1e30; 11], [1e-30; 11])`。真の
 /// 行列式は約 `1.0`）で中間積が `f64` の表現範囲を超えて `Inf` になり、
-/// 続く小スケール要素と乗算しても `Inf` のまま戻らない——本来有限な
-/// 行列式が `Inf`／`NaN` になってしまう（codex-review 指摘
-/// PRRT_kwDOTuUCJc6hxiys）。log-abs 方式（`ln` の和を経由する方式）は
+/// 続く小スケール要素と乗算しても `Inf` のまま戻らず、本来有限な
+/// 行列式が `Inf`／`NaN` になる。log-abs 方式（`ln` の和を経由する方式）は
 /// 不要な丸め誤差を追加するため採用せず、各対角要素を `m·2^e`
 /// （`0.5<=|m|<1`）へ分解し、仮数の積を毎回正規化しつつ指数を整数で
 /// 加算する方式を採る。最終合成（`ldexp`）が `f64` の範囲を超える
@@ -516,11 +491,9 @@ pub(crate) fn qr(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), LinalgEr
     // `Q`（= `H_0 H_1 ... H_{k-1}`）は `m×m` の単位行列を明示構築せず、
     // 正規化済み反射ベクトル `v`（列インデックス付き）のみを蓄積し、
     // reduced 形（`[m,k]`）を後段で逆順適用により直接構築する
-    // （O(mk) メモリ。以前は `Mat::identity(m)` により `m×m` の `f64`
-    // 行列を確保しており、`[100000,1]` のような縦長入力でメモリ枯渇を
-    // 招いていた——`m×m` だけで約 80 GB。codex-review 指摘。
-    // `docs/autodiff-linalg-design.md` §3.4「QR」。`crates/autodiff::
-    // eval::linalg::qr` と同一アルゴリズム）。
+    // （O(mk) メモリ。`m×m` の `f64` 行列を確保すると `[100000,1]` の縦長入力で
+    // 約 80 GB になる。`docs/autodiff-linalg-design.md` §3.4「QR」。
+    // `crates/autodiff::eval::linalg::qr` と同一アルゴリズム）。
     let mut r = mat;
     let mut reflectors: Vec<(usize, Vec<f64>)> = Vec::with_capacity(k);
 
@@ -629,9 +602,7 @@ pub(crate) fn qr(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), LinalgEr
 /// ベクトルの符号を「最大絶対値成分（同値は最小添字）が正」に
 /// 正規化する（設計文書 §3.5 の SVD 符号規約。`svd` の Gram–Schmidt
 /// 直交補完で生成する `σ == 0` 側の列にもこの規約を適用するために
-/// 独立関数化した——補完前の符号正規化ループの後に上書きするため、
-/// 適用しないと補完列だけ規約に従わない不変量違反になっていた
-/// （codex-review 指摘）。
+/// 独立関数化した（補完列だけ規約に従わない不変量違反を避ける）。
 fn normalize_max_abs_sign(v: &mut [f64]) {
     let mut max_abs = 0.0;
     let mut max_idx = 0usize;
@@ -651,8 +622,7 @@ fn normalize_max_abs_sign(v: &mut [f64]) {
 /// 片側 Jacobi SVD（[`jacobi_svd_tall`]）の列直交収束判定に使う相対
 /// しきい値。`gamma.abs() <= JACOBI_EPS * sqrt(alpha*beta)` を満たす
 /// 列ペアは既に十分直交とみなし回転をスキップする（絶対下限を持た
-/// ない理由は [`jacobi_svd_tall`] 内のコメント参照。旧ローカル定数
-/// をモジュール定数へ昇格し、収束判定という単一の意味に統一）。
+/// ない理由は [`jacobi_svd_tall`] 内のコメント参照）。
 const JACOBI_EPS: f64 = 1e-14;
 
 /// `m >= n` の片側 Jacobi SVD（列直交化による古典的手法）。
@@ -678,11 +648,9 @@ fn jacobi_svd_tall(a: &Mat) -> Result<(Mat, Vec<f64>, Mat), LinalgError> {
                 // で行う（絶対下限 `.max(EPS)` を持たない）。`alpha` また
                 // は `beta` が 0（零列）のとき `gamma` も必ず 0 になる
                 // （零ベクトルとの内積）ため `0.0 <= 0.0` で安全に収束
-                // 判定できる。絶対下限があると `JACOBI_EPS*JACOBI_EPS = 1e-28` という
-                // 入力スケール非依存の閾値が生じ、列ノルムが
-                // 約 1e-15 スケールの小さい入力で非直交な列を誤って
-                // 収束扱いし、誤った特異値・特異ベクトルを返していた
-                // （codex-review 指摘）。
+                // 判定できる。絶対下限があると入力スケール非依存の閾値
+                // （`JACOBI_EPS*JACOBI_EPS = 1e-28`）が生じ、約 1e-15 スケールの入力で
+                // 非直交な列を誤って収束扱いするため持たない。
                 if gamma.abs() <= JACOBI_EPS * (alpha * beta).sqrt() {
                     continue;
                 }
@@ -769,20 +737,12 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, LinalgError> {
         }
     }
 
-    // 降順ソート（同値は安定ソート＝元の添字順を保つ。`sort_by` は
-    // 安定ソート）。`sigmas` は列ノルム（`v*v` の和の `sqrt`）のため
-    // 理論上 NaN にはならないことが多いが（`k >= 2` では非有限入力が
-    // `jacobi_svd_tall` の収束判定〈`gamma.abs() <= JACOBI_EPS * ...`〉
-    // を常に偽にし 60 スイープ非収束の `Err` で弾かれる）、`k == 1`
-    // （`min(m,n) == 1`）では列ペア走査（`q in (p+1)..n`）自体が
-    // 一度も実行されないため非有限入力を拒否できず NaN が
-    // 素通りしうる（`docs/autodiff-linalg-design.md` の「非有限入力
-    // は演算ごとに異なり一様ではない」記述どおり。codex-review
-    // 指摘）。いずれの場合も `partial_cmp(...).unwrap()`
-    // （unwrap 禁止。`.claude/rules/security.md`「本番経路の panic
-    // 禁止」）を避け `total_cmp`（IEEE 754-2008 totalOrder。NaN も
-    // 全順序に含め panic しない）で防御的に比較する（codex-review
-    // 指摘）。
+    // 降順ソート（同値は安定ソート＝元の添字順を保つ）。`k >= 2` の非有限入力は
+    // `jacobi_svd_tall` が 60 スイープ非収束の `Err` で弾くが、`k == 1`（`min(m,n) == 1`）は
+    // 列ペア走査が実行されず NaN が素通りしうる（`docs/autodiff-linalg-design.md` の
+    // 「非有限入力は演算ごとに異なり一様ではない」記述どおり）。`partial_cmp(...).unwrap()`
+    // （`.claude/rules/security.md`「本番経路の panic 禁止」）を避け、NaN も全順序に含める
+    // `total_cmp` で比較する。
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&i, &j| sigmas[j].total_cmp(&sigmas[i]));
 
@@ -796,19 +756,11 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, LinalgError> {
     }
 
     // 各 `V` 列の符号を「最大絶対値成分（同値は最小添字）が正」に
-    // 正規化し、`U` の対応列も同じ符号反転で追従させる（`U Σ Vᵀ = A`
-    // を保つ）。`σ ≈ 0` の列（rank 落ち）は「`jacobi_svd_tall` の作業
-    // 行列（回転ではなく明示的に回転される側）に対応する列」が数値
-    // 誤差でほぼゼロベクトルになりうる——`m >= n` 分岐では `U`
-    // （`jacobi_svd_tall` の `u`）、`m < n` 分岐では `V`
-    // （`jacobi_svd_tall` の `u` を入れ替えたもの。上の分岐コメント
-    // 参照）がこれに当たり、対する `V`／`U`（`jacobi_svd_tall` の
-    // 回転行列 `v`）は σ に関わらず厳密直交のまま。下記 2 つの
-    // Gram–Schmidt 補完ループ（`U` 側・`V` 側）で両方を独立に
-    // 直交補完し、どちらの分岐でも公開 `SvdFactors` の列直交契約
-    // （設計文書 §3.5）を保証する（`A=[[0,0]]` のような横長・全ゼロ
-    // 特異値ケースで `Vh` の行が非単位ノルムのまま残っていた
-    // codex-review 指摘の修正）。
+    // 正規化し、`U` の対応列も同じ符号反転で追従させる（`U Σ Vᵀ = A` を保つ）。
+    // `σ ≈ 0` の列（rank 落ち）は、`jacobi_svd_tall` の作業行列側の列（`m >= n` 分岐では `U`、
+    // `m < n` 分岐では `V`）が数値誤差でほぼゼロベクトルになりうる。回転行列 `v` 由来の
+    // 側は σ に関わらず厳密直交のまま。下記 2 つの Gram–Schmidt 補完ループ（`U` 側・`V` 側）で
+    // 両方を独立に直交補完し、どちらの分岐でも `SvdFactors` の列直交契約（設計文書 §3.5）を保証する。
     for (j, &sigma) in s_sorted.iter().enumerate() {
         let col = v_sorted.col(j);
         let mut max_abs = 0.0;
@@ -829,19 +781,10 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, LinalgError> {
             }
         }
 
-        // `U` 列を自身の実測ノルムで単位長へ正規化する。以前は
-        // `U = A V / σ` で再導出していたが、`m >= n` 分岐の `U`
-        // （`jacobi_svd_tall` の作業行列列。列ノルム = σ）と
-        // `m < n` 分岐の `U`（`jacobi_svd_tall` の回転行列 `v` 由来。
-        // 既に単位長）とで意味が異なるにも関わらず両分岐へ同一の
-        // 行列積 `A V` を適用していたため、rank 落ち・悪条件の
-        // `A` では桁落ちが増幅され再構成した列が非直交になっていた
-        // （例 `A=[[1,3],[2,6],[5,15]]` のような rank-1 行列。
-        // codex-review 指摘）。列は `jacobi_svd_tall` の回転／作業行列
-        // 演算のみで既に（ほぼ）直交に保たれているため、追加の行列積
-        // を経由せず自身のノルムで割るだけで両分岐とも安定して単位長
-        // 化できる（`m >= n` 分岐は実測ノルムが `σ` に一致し従来と
-        // 同じ結果、`m < n` 分岐は実測ノルムが既に 1 のため実質 no-op）。
+        // `U` 列を自身の実測ノルムで単位長へ正規化する。行列積 `U = A V / σ` で再導出すると、
+        // rank 落ち・悪条件の `A`（例 `[[1,3],[2,6],[5,15]]`）で桁落ちが増幅され列が非直交になる。
+        // 列は `jacobi_svd_tall` の回転／作業行列演算で既に（ほぼ）直交のため、自身のノルムで
+        // 割るだけでよい（`m >= n` 分岐はノルムが `σ` に一致、`m < n` 分岐は既に 1 で実質 no-op）。
         if sigma > 0.0 {
             let col_norm: f64 = u_sorted.col(j).iter().map(|v| v * v).sum::<f64>().sqrt();
             if col_norm > 0.0 {
@@ -891,11 +834,9 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, LinalgError> {
         }
     }
 
-    // `σ ≈ 0` の列に対応する `V` 列も、同じ手続きで直交補完する（上の
-    // コメント参照。`m < n` 分岐では `V` がゼロになりうる側のため
-    // ここが本質的な修正、`m >= n` 分岐では `V` は既に厳密直交のため
-    // no-op に近い——ただし σ=0 の項は `U Σ Vᵀ = A` の再構成に寄与
-    // しないため、この補完で上書きしても結果は変わらない）。
+    // `σ ≈ 0` の列に対応する `V` 列も同じ手続きで直交補完する（上のコメント参照）。
+    // `m < n` 分岐では `V` がゼロになりうる側、`m >= n` 分岐では既に厳密直交で no-op に近い。
+    // σ=0 の項は `U Σ Vᵀ = A` の再構成に寄与しないため、上書きしても結果は変わらない。
     for (j, &sigma) in s_sorted.iter().enumerate() {
         if sigma > 0.0 {
             continue;
@@ -957,12 +898,9 @@ pub(crate) fn matrix_norm_one(a: &Tensor<f32>) -> Result<Tensor<f32>, LinalgErro
     for c in 0..mat.cols {
         let sum: f64 = mat.col(c).iter().map(|v| v.abs()).sum();
         // `sum` が `NaN` のとき `sum > max_sum` は常に偽（IEEE 754 の
-        // 順序付き比較は NaN を含む比較を全て偽にする）ため、NaN を
-        // 含む列が最大値の更新へ一切寄与せず無視されたかのように
-        // `max_sum` が有限値のまま返ってしまう（codex-review 指摘。
-        // 数値異常が正常値 `0` へ変換され隠れる）。列走査とは独立に
-        // NaN の有無を検出し最終結果へ伝播させる（`eval::linalg::
-        // matrix_norm_one` と同一方針）。
+        // 順序付き比較は NaN を含む比較を全て偽にする）ため、NaN を含む列が最大値の更新へ
+        // 寄与せず `max_sum` が有限値のまま返り、数値異常が正常値 `0` へ隠れる。列走査とは
+        // 独立に NaN の有無を検出し最終結果へ伝播させる（`eval::linalg::matrix_norm_one` と同一方針）。
         if sum.is_nan() {
             has_nan = true;
         }
@@ -983,8 +921,7 @@ pub(crate) fn matrix_norm_inf(a: &Tensor<f32>) -> Result<Tensor<f32>, LinalgErro
         for c in 0..mat.cols {
             sum += mat.get(r, c).abs();
         }
-        // `matrix_norm_one` と同じ理由で NaN の有無を独立に検出し
-        // 最終結果へ伝播する（codex-review 指摘）。
+        // `matrix_norm_one` と同じ理由で NaN の有無を独立に検出し最終結果へ伝播する。
         if sum.is_nan() {
             has_nan = true;
         }
@@ -997,7 +934,7 @@ pub(crate) fn matrix_norm_inf(a: &Tensor<f32>) -> Result<Tensor<f32>, LinalgErro
 }
 
 /// `MatrixNormOrd` の 5 種すべてを扱う `var.rs::Var::matrix_norm` の
-/// フォールバック実装（イシュー #1621）。`MatrixNormOrd` は
+/// フォールバック実装。`MatrixNormOrd` は
 /// `#[non_exhaustive]`（`tensor-core`）なので、autodiff クレート側の
 /// `match` は将来 variant に備え `_` 分岐を持つ（`Activation` の
 /// `grad.rs` 分岐と同方針。未知 variant は fail-closed に拒否する）。
@@ -1023,7 +960,7 @@ pub(crate) fn matrix_norm(a: &Tensor<f32>, ord: MatrixNormOrd) -> Result<Tensor<
 }
 
 // =====================================================================
-// eigh・slogdet・pinv・matrix_rank・lstsq（イシュー #2150）。
+// eigh・slogdet・pinv・matrix_rank・lstsq。
 // `fandhe_ai_autodiff::eval::linalg` の同名関数（forward のみ。VJP は
 // `autodiff` クレート側に一元化——本クレートは `BackendOps` の forward
 // 実装のみを持つ）と同一アルゴリズム・同一符号規約の意図的複製
@@ -1110,7 +1047,7 @@ fn eigh_jacobi(a_lower: &Mat) -> Result<(Vec<f64>, Mat), LinalgError> {
 }
 
 /// 対称固有値分解（`A: [n,n]`〈対称。下三角のみ読む〉→
-/// `(eigenvalues: [n]〈昇順〉, eigenvectors: [n,n])`）。イシュー #2150。
+/// `(eigenvalues: [n]〈昇順〉, eigenvectors: [n,n])`）。
 pub(crate) fn eigh(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), LinalgError> {
     let mat = Mat::from_tensor(a);
     let n = mat.rows;
@@ -1139,7 +1076,7 @@ pub(crate) fn eigh(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), Linalg
 }
 
 /// 符号付き log 行列式（`A: [n,n]` → `(sign: [], logabsdet: [])`）。
-/// イシュー #2150。空行列は `(1, 0)`。
+/// 空行列は `(1, 0)`。
 pub(crate) fn slogdet(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), LinalgError> {
     let mat = Mat::from_tensor(a);
     let n = mat.rows;
@@ -1220,14 +1157,12 @@ fn pinv_mat_f64(a: &Tensor<f32>, rcond: f64) -> Result<Mat, LinalgError> {
     Ok(out)
 }
 
-/// Moore–Penrose 擬似逆行列（`A: [m,n]` → `[n,m]`）。イシュー #2150。
+/// Moore–Penrose 擬似逆行列（`A: [m,n]` → `[n,m]`）。
 pub(crate) fn pinv(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<f32>, LinalgError> {
     let shape = a.shape();
     let (m, n) = (shape[0], shape[1]);
-    // `rcond` 検証（PR #2268 codex-review〈P2〉指摘の是正）: 空行列
-    // （`m==0`／`n==0`）の早期 return を `resolve_rcond` より前に置くと、
-    // `Some(NaN)` や負値等の不正な `rcond` が空行列入力では検証を
-    // 素通りしてしまう。他の非空行列と同じく必ず先に検証する
+    // `rcond` 検証: 空行列（`m==0`／`n==0`）の早期 return を `resolve_rcond` より前に置くと、
+    // `Some(NaN)` や負値等の不正な `rcond` が空行列入力では素通りする。必ず先に検証する
     // （`fandhe_ai_autodiff::eval::linalg::pinv` と同一契約）。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
@@ -1236,12 +1171,11 @@ pub(crate) fn pinv(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<f32>, L
     pinv_mat_f64(a, rcond)?.to_tensor()
 }
 
-/// 行列のランク（`A: [m,n]` → スカラー `[]`）。イシュー #2150。
+/// 行列のランク（`A: [m,n]` → スカラー `[]`）。
 pub(crate) fn matrix_rank(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<f32>, LinalgError> {
     let shape = a.shape();
     let (m, n) = (shape[0], shape[1]);
-    // `pinv` と同じ理由（PR #2268 codex-review〈P2〉指摘）で、空行列の
-    // 早期 return より前に `rcond` を検証する。
+    // `pinv` と同じ理由で、空行列の早期 return より前に `rcond` を検証する。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
         return build_tensor(vec![0.0], &[]);
@@ -1252,7 +1186,7 @@ pub(crate) fn matrix_rank(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<
     build_tensor(vec![rank as f32], &[])
 }
 
-/// 最小二乗解（`A: [m,n]`・`B: [m,k]` → `X: [n,k]`）。イシュー #2150。
+/// 最小二乗解（`A: [m,n]`・`B: [m,k]` → `X: [n,k]`）。
 pub(crate) fn lstsq(
     a: &Tensor<f32>,
     b: &Tensor<f32>,
@@ -1269,11 +1203,9 @@ pub(crate) fn lstsq(
     // 確保が検査なしに行われうる。`checked_mul` は要素数積の `usize`
     // オーバーフローしか検出できず、overflow しない要素数でも
     // `vec![0.0; out_numel]` が確保不能（`isize::MAX` バイト超過）な
-    // ケースで panic しうるため、`checked_numel_for` でバイト数上限まで
-    // 検査する（PR #2268 codex-review〈P1〉指摘の是正）。
+    // ケースで panic しうるため、`checked_numel_for` でバイト数上限まで検査する。
     let out_numel = checked_numel_for::<f32>(&[n, k_cols], "linalg::lstsq")?;
-    // `pinv`／`matrix_rank` と同じ理由（PR #2268 codex-review〈P2〉指摘）
-    // で、空行列の早期 return より前に `rcond` を検証する。
+    // `pinv`／`matrix_rank` と同じ理由で、空行列の早期 return より前に `rcond` を検証する。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
         return build_tensor(vec![0.0; out_numel], &[n, k_cols]);
@@ -1397,13 +1329,11 @@ mod tests {
         build_tensor(data, &[n, n]).unwrap()
     }
 
-    /// codex-review 指摘 PRRT_kwDOTuUCJc6hxiys の回帰:
     /// `diag([1e30; 11], [1e-30; 11])` の真の行列式は約 `1.0` だが、
     /// LU 対角積の単純な `f64` 逐次積では 11 個の `1e30` を掛けた時点で
     /// `f64` の表現範囲（約 `1.8e308`）を超えて `Inf` になり、続く
-    /// `1e-30` を掛けても `Inf` のまま戻らなかった。`lu_diag_product`
-    /// （仮数・指数分離方式）へ切替後は中間オーバーフローを避け、
-    /// 有限な値（約 `1.0`）を返すことを検証する。
+    /// `1e-30` を掛けても戻らない。`lu_diag_product`（仮数・指数分離方式）が
+    /// 中間オーバーフローを避け、有限な値（約 `1.0`）を返すことを検証する。
     #[test]
     fn det_extreme_scale_diag_does_not_overflow() {
         let mut values = vec![1e30f32; 11];
@@ -1414,9 +1344,8 @@ mod tests {
         assert!((v - 1.0).abs() < 1e-2, "det should be approx 1.0: {v}");
     }
 
-    /// 上記の対角順序を逆にした回帰（codex-review 指摘: 順序を逆に
-    /// すると単純な逐次積では `0.0` になっていた）。順序に依らず
-    /// 約 `1.0` を返すことを検証する。
+    /// 上記の対角順序を逆にしたケース（単純な逐次積では `0.0` になる）。
+    /// 順序に依らず約 `1.0` を返すことを検証する。
     #[test]
     fn det_extreme_scale_diag_reversed_order_does_not_underflow() {
         let mut values = vec![1e-30f32; 11];
@@ -1459,8 +1388,7 @@ mod tests {
         approx_eq(&reconstructed, &a, 1e-4);
     }
 
-    /// codex-review 指摘の回帰（`crates/autodiff::eval::linalg` と同型。
-    /// 同ドキュメント参照）: `[100000,1]` のような縦長入力で `m×m` の
+    /// `crates/autodiff::eval::linalg` と同型の検証: `[100000,1]` のような縦長入力で `m×m` の
     /// 中間行列（約 80 GB）を確保せず O(mk) メモリで完了することを
     /// 確認する。
     #[test]
@@ -1531,11 +1459,9 @@ mod tests {
 
     /// `σ` が固定閾値 `1e-12` 未満でも非ゼロならゼロ特異値として扱わず、
     /// 独立基底で上書きしないことを確認する（`crates/autodiff::eval::linalg`
-    /// と同型の回帰。codex-review 指摘の修正）。修正前は `A=[[-1e-13]]` で
-    /// `U`/`Vh` の符号・再構成が誤っていた——σ<=1e-12 の非ゼロ特異値が
-    /// 固定絶対閾値でゼロ扱いされ Gram–Schmidt 補完の独立基底へ置き換わり
-    /// `U Σ Vᵀ = A` を満たさなくなる不具合。設計 §3.5「σ==0 の列のみ補完」
-    /// 契約に合わせ、判定を厳密ゼロ比較へ変更した。
+    /// と同型）。`A=[[-1e-13]]` のように σ<=1e-12 の非ゼロ特異値を固定絶対閾値で
+    /// ゼロ扱いすると Gram–Schmidt 補完の独立基底へ置き換わり `U Σ Vᵀ = A` を
+    /// 満たさなくなる。設計 §3.5「σ==0 の列のみ補完」契約どおり厳密ゼロ比較で判定する。
     #[test]
     fn svd_tiny_nonzero_singular_value_reconstructs_input() {
         let a = build_tensor(vec![-1e-13], &[1, 1]).unwrap();
@@ -1576,10 +1502,10 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰（`crates/autodiff::eval::linalg` と同型）:
+    /// `crates/autodiff::eval::linalg` と同型の検証:
     /// `sum > max_sum` は NaN に対して常に偽のため、NaN を含む唯一の
-    /// 列・行が最大値の更新へ一切寄与せず `[[NaN]]` のノルムが正常な
-    /// `0` として返ってしまっていた。
+    /// 列・行が最大値の更新へ寄与せず `[[NaN]]` のノルムが `0` になりうる。
+    /// NaN が伝播することを確認する。
     #[test]
     fn matrix_norm_one_and_inf_propagate_nan() {
         let a = build_tensor(vec![f32::NAN], &[1, 1]).unwrap();
@@ -1587,12 +1513,10 @@ mod tests {
         assert!(dense_vec(&matrix_norm_inf(&a).unwrap())[0].is_nan());
     }
 
-    /// codex-review 指摘の回帰（`crates/autodiff::eval::linalg` と同型）:
-    /// Jacobi の収束判定に絶対下限 `.max(EPS)` があると入力スケール
-    /// 非依存の閾値が生じ、約 1e-15 スケールの入力で非直交な列を誤って
-    /// 収束扱いし、誤った特異値を返していた。相対収束判定へ是正後は
-    /// 正しい特異値（黄金比由来の `[1.618...e-15, 0.618...e-15]`）を
-    /// 返す。
+    /// `crates/autodiff::eval::linalg` と同型の検証:
+    /// Jacobi の収束判定に絶対下限 `.max(EPS)` があると約 1e-15 スケールの入力で
+    /// 非直交な列を収束扱いしてしまう。相対収束判定により正しい特異値
+    /// （黄金比由来の `[1.618...e-15, 0.618...e-15]`）を返す。
     #[test]
     fn svd_tiny_scale_singular_values_are_accurate() {
         let scale = 1e-15f32;
@@ -1615,7 +1539,7 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰（`crates/autodiff::eval::linalg` と同型）:
+    /// `crates/autodiff::eval::linalg` と同型の検証:
     /// 零特異値の `V` 列を Gram–Schmidt で直交補完した後にも「最大絶対
     /// 値成分が正」という符号規約（設計文書 §3.5）が保たれることを
     /// 確認する。
@@ -1651,9 +1575,8 @@ mod tests {
     }
 
     /// 横長・全ゼロ特異値ケース（`A=[[0,0]]`）で `Vh` の行が単位ノルムに
-    /// 直交補完されることを確認する（codex-review 指摘。P1 #5 の修正
-    /// 回帰）。修正前は `V=[[0,0]]` のまま残り `Vh・Vhᵀ ≈ I` を満たさな
-    /// かった。
+    /// 直交補完されることを確認する（`V=[[0,0]]` のままだと `Vh・Vhᵀ ≈ I` を
+    /// 満たさない）。
     #[test]
     fn svd_wide_all_zero_gauge_v_is_orthonormal() {
         let a = build_tensor(vec![0.0, 0.0], &[1, 2]).unwrap();
@@ -1683,8 +1606,8 @@ mod tests {
 
     /// `min(m,n) == 1` では Jacobi の列ペア走査自体が実行されないため
     /// 非有限入力を拒否できない（`docs/autodiff-linalg-design.md` の
-    /// 「非有限入力は演算ごとに異なり一様ではない」記述の裏付け。
-    /// codex-review 指摘。挙動を仕様として固定する回帰テスト——将来
+    /// 「非有限入力は演算ごとに異なり一様ではない」記述の裏付け）。
+    /// 挙動を仕様として固定するテスト——将来
     /// 誤って「常に拒否される」よう変更された場合にこのテストが
     /// 失敗して気づけるようにする）。
     #[test]
@@ -1698,16 +1621,10 @@ mod tests {
     }
 
     /// rank-1（縦長・列が正確に比例）行列で `U` の全列が直交すること
-    /// （単位ノルム・列内積が 0 に近いこと）を確認する（codex-review
-    /// 指摘の回帰）。修正前は `U = A V / σ` を行列積で再導出しており、
-    /// Jacobi の丸め残差により厳密には非ゼロな第二特異値に対しこの
-    /// 再導出が桁落ちを増幅し、第二列のノルムが約 6.78（本来 0 に
-    /// 近い値）になる等 `SvdFactors` の列直交契約（設計文書 §3.5）を
-    /// 満たさなかった。修正後は `U` 列を自身の実測ノルムで単位長へ
-    /// 正規化する（行列積を経由しない）ため、σ が厳密ゼロになるか
-    /// 丸め残差として残るかに関わらず列直交性が成立する——σ2 の値
-    /// 自体は主張しない（片側 Jacobi は収束時に列内積を極小化する
-    /// ため、正規化後の直交性はいずれの場合も成り立つ）。
+    /// （単位ノルム・列内積が 0 に近いこと）を確認する。`U` 列を自身の実測ノルムで
+    /// 単位長へ正規化する（行列積で再導出しない）ため、σ が厳密ゼロになるか丸め残差として
+    /// 残るかに関わらず `SvdFactors` の列直交契約（設計文書 §3.5）が成立する。
+    /// σ2 の値自体は主張しない（片側 Jacobi は収束時に列内積を極小化するため）。
     #[test]
     fn svd_rank_deficient_tall_matrix_u_columns_are_orthonormal() {
         let a = build_tensor(vec![1.0, 3.0, 2.0, 6.0, 5.0, 15.0], &[3, 2]).unwrap();
@@ -1746,8 +1663,7 @@ mod tests {
     /// ため σ2 は数値的に非ゼロになりうる）。この場合でも `U` の列
     /// 直交性は成立し、かつ σ2 自体は非ゼロ（≈ 0 へ強制的に丸めて
     /// いない）ことを確認する——固定・相対いずれのしきい値でも
-    /// 非ゼロな小さい特異値を誤ってゼロ化しない契約（Ypd/SCp 系の
-    /// codex-review 指摘）の回帰。
+    /// 非ゼロな小さい特異値を誤ってゼロ化しない契約。
     #[test]
     fn svd_near_rank_deficient_tall_matrix_does_not_zero_out_nonzero_sigma() {
         let a = build_tensor(vec![1.0, 0.3, 2.0, 0.6, 5.0, 1.5], &[3, 2]).unwrap();
@@ -1786,9 +1702,8 @@ mod tests {
 
     /// `lstsq` の `m==0` 早期リターンは `n * k_cols` の乗算を経て出力
     /// バッファを確保するが、`checked_mul` なしでは巨大な `n`・`k_cols`
-    /// で `usize` overflow（debug panic／release wrap）しうる（PR #2268
-    /// codex-review〈Bugbot〉指摘。`crates/autodiff/src/eval/linalg.rs`
-    /// の呼び出し元経路にも同型の検査を追加済み）。
+    /// で `usize` overflow（debug panic／release wrap）しうる
+    /// （`crates/autodiff/src/eval/linalg.rs` の呼び出し元経路にも同型の検査がある）。
     #[test]
     fn lstsq_rejects_overflowing_output_shape_instead_of_panicking() {
         let a = build_tensor(vec![], &[0, usize::MAX]).unwrap();
@@ -1802,10 +1717,8 @@ mod tests {
 
     /// `n * k_cols` の乗算自体は `usize` を超えないが、`f32` 換算の
     /// バイト数が `Vec` の allocation 上限（`isize::MAX` バイト）を
-    /// 超えるため `vec![0.0; out_numel]` が確保不能な形状（PR #2268
-    /// codex-review〈P1〉指摘: `checked_mul` は要素数オーバーフローしか
-    /// 検出せず、この種の「要素数は溢れないが確保不能」なケースを
-    /// 見逃していた）。`checked_numel_for` がバイト数上限まで検査し、
+    /// 超えるため `vec![0.0; out_numel]` が確保不能な形状（`checked_mul` は
+    /// 要素数オーバーフローしか検出しない）。`checked_numel_for` がバイト数上限まで検査し、
     /// panic ではなく型付きエラーで拒否することを確認する。
     #[test]
     fn lstsq_rejects_output_shape_exceeding_alloc_byte_limit_without_numel_overflow() {
