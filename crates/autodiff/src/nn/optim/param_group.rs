@@ -1,72 +1,32 @@
-//! param groups（層別学習率・weight decay。イシュー #2173・親 #2131）。
+//! param groups（層別学習率・weight decay。`torch.optim.Optimizer.param_groups` 相当）。
 //!
-//! `torch.optim.Optimizer.param_groups` 相当の機能を、既存 optimizer
-//! （[`super::AdamW`]・[`super::Adam`]・[`super::RmsProp`]・
-//! [`super::Adagrad`]・[`super::Lamb`]・`crate::optim::Sgd`・
-//! [`super::Adadelta`]・[`super::Adamax`]・[`super::NAdam`]・
-//! [`super::RAdam`]）へ後付けする（後半 4 種はイシュー #2298・親
-//! #2131 で追加。前半 6 種は #2173）。[`ParamGroup`] はパラメータ集合
-//! （スロット添字列）ごとの `lr`／`weight_decay` の上書き値を表す純
-//! データ型で、[`ParamGroupStep`] は各 optimizer が `step_with_groups`
-//! を実装するための trait である。
+//! [`ParamGroup`] はスロット添字列ごとの `lr`／`weight_decay` の上書き値を表す純データ型、
+//! [`ParamGroupStep`] は各 optimizer（[`super::AdamW`]・[`super::Adam`]・[`super::RmsProp`]・
+//! [`super::Adagrad`]・[`super::Lamb`]・`crate::optim::Sgd`・[`super::Adadelta`]・
+//! [`super::Adamax`]・[`super::NAdam`]・[`super::RAdam`]）が `step_with_groups` を実装する trait。
+//! 両者は `fandhe_ai::optim` から公開され、`compat::Sequential::compile_with_param_groups` が
+//! `fit` 系へ適用する（形は `docs/autodiff-param-groups-decision.md` §9.2・§9.3）。
+//! `SlotHparams`／`resolve_slot_hparams` は `pub(crate)`。
 //!
-//! **facade 公開済み**（イシュー #2553・親 #2551）: [`ParamGroup`]／
-//! [`ParamGroupStep`] は `fandhe_ai::optim` から素の再エクスポートで公開され、
-//! `compat::Sequential::compile_with_param_groups` が `fit` 系の全 optimizer
-//! step へ groups を適用する（形は `docs/autodiff-param-groups-decision.md`
-//! §9.2・§9.3、承認はルート #2499 のコメント）。`SlotHparams`／
-//! `resolve_slot_hparams` は `pub(crate)` のままで、facade からは到達できない。
-//!
-//! # スロット添字方式
-//!
-//! [`ParamGroup::params`] は Tensor 参照ではなく**スロット添字**
-//! （`usize`）の列である。呼び出し元が `step_with_groups` の
-//! `params`／`grads` に渡す列の位置（`Sequential::trainable_parameters`／
-//! `SequentialVars::trainable_grads` と同じ「位置対応契約」。
-//! `crates/facade/src/optim.rs` 冒頭 doc 参照）を指す。
-//!
-//! # 既定スロットの扱い（重要な仕様）
-//!
-//! どのグループにも属さないスロットは、optimizer の現在の config
-//! （`config.lr`／`config.weight_decay`）をそのまま使う。これは黙示の
-//! フォールバックではなく仕様として固定する契約であり、これにより
-//! `groups = &[]` を渡した `step_with_groups` は既存 `step()` と
-//! **bit 完全一致**する（`crates/autodiff/tests/nn_optim_param_groups.rs`
-//! が固定する）。
-//!
-//! `set_lr`（LR scheduler 結線用。各 optimizer の doc 参照）は従来
-//! どおり optimizer の config（既定グループ）の `lr` だけを書き換える。
-//! グループの `lr` は絶対値であり `set_lr` の影響は受けない。
-//!
-//! # 検証規則（fail-closed。状態変更の前に全件を検証する）
-//!
-//! [`resolve_slot_hparams`] が一括して検証する:
-//! - グループの `params` が空 → `InvalidArgument`
-//! - スロット添字が `n_slots` の範囲外 → `InvalidArgument`
-//! - 同一添字が同一グループ内、またはグループ間で重複 →
-//!   `InvalidArgument`（PyTorch の「some parameters appear in more than
-//!   one parameter group」と同じ）
-//! - `lr`／`weight_decay` が非有限、または負値 → `InvalidArgument`
-//!
-//! いずれの検査も、呼び出し元 optimizer の状態（`m`／`v`／velocity 等）
-//! を一切変更する前に完了する（各 `ParamGroupStep` 実装は
-//! `params.len() == grads.len()` の検証 → [`resolve_slot_hparams`] →
-//! 状態変更を伴う `step_with_slot_hparams` 系メソッドの順で呼ぶ）。
-//!
-//! # 追加しないもの（スコープ外。`docs/autodiff-param-groups-decision.md`
-//! §6 参照）
-//!
-//! - Tensor 以外のパラメータ型を含むグループ
-//! - optimizer 内部状態（`m`／`v`／velocity・`step_count`）のグループ
-//!   追従。状態は従来どおり単一のまま
-//! - optimizer 固有のハイパーパラメータ（`beta`／`eps`／`momentum`／
-//!   `nesterov`／`lr_decay`／trust ratio 等）のグループ上書き
-//! - `crate::optim::device_store::DeviceParamStore` 常駐経路の group 対応
-//! - [`super::NAdam`]／[`super::RAdam`] の `decoupled_weight_decay`
-//!   （decoupled／coupled 切り替え）のグループ上書き。この値は
-//!   optimizer の config が定める意味のまま [`ParamGroup`] の
-//!   `weight_decay` に適用され、グループ側では切り替えない（イシュー
-//!   #2298。各 optimizer の `step_with_slot_hparams` doc 参照）
+//! - スロット添字: [`ParamGroup::params`] は `usize` の列で、`step_with_groups` の
+//!   `params`／`grads` の位置を指す（`Sequential::trainable_parameters` と同じ位置対応契約。
+//!   `crates/facade/src/optim.rs` 冒頭 doc 参照）。
+//! - 既定スロット: どのグループにも属さないスロットは config の `lr`／`weight_decay` を使う。
+//!   `groups = &[]` は `step()` と bit 完全一致する（`tests/nn_optim_param_groups.rs` が固定）。
+//! - `set_lr` は config（既定グループ）の `lr` だけを書き換え、グループの `lr` は絶対値。
+//! - 検証（fail-closed。状態変更の前に [`resolve_slot_hparams`] が全件）: `params` が空・
+//!   添字が `n_slots` 範囲外・添字の重複（グループ内・間）・`lr`／`weight_decay` が非有限か
+//!   負値、はいずれも `InvalidArgument`。各 `ParamGroupStep` 実装は `params.len() == grads.len()` の検証 →
+//!   [`resolve_slot_hparams`] → 状態変更を伴う `step_with_slot_hparams` 系メソッドの順で呼ぶ。
+//! - スコープ外（同 decision §6）:
+//!   - Tensor 以外のパラメータ型を含むグループ
+//!   - optimizer 内部状態（`m`／`v`／velocity・`step_count`）のグループ追従。状態は従来どおり単一のまま
+//!   - optimizer 固有のハイパーパラメータ（`beta`／`eps`／`momentum`／`nesterov`／`lr_decay`／
+//!     trust ratio 等）のグループ上書き
+//!   - `crate::optim::device_store::DeviceParamStore` 常駐経路の group 対応
+//!   - [`super::NAdam`]／[`super::RAdam`] の `decoupled_weight_decay`（decoupled／coupled 切り替え）の
+//!     グループ上書き。この値は optimizer の config が定める意味のまま [`ParamGroup`] の `weight_decay` に
+//!     適用され、グループ側では切り替えない（各 optimizer の `step_with_slot_hparams` doc 参照）
 
 use fandhe_ai_tensor_core::Tensor;
 

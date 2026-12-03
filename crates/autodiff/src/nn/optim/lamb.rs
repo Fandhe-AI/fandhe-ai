@@ -1,26 +1,17 @@
-//! LAMB（Layer-wise Adaptive Moments optimizer for Batch training。
-//! You et al., 2019, "Large Batch Optimization for Deep Learning:
-//! Training BERT in 76 minutes", arXiv:1904.00962 Algorithm 2）。
+//! LAMB（You et al., 2019, "Large Batch Optimization for Deep Learning: Training BERT in
+//! 76 minutes", arXiv:1904.00962 Algorithm 2）。
 //!
-//! `torch.optim` 本体に LAMB 相当の実装は**ない**（TF Addons／apex／
-//! `torch_optimizer` 由来。`docs/compat-feature-gap.md` §2.9）。本実装は
-//! Algorithm 2（bias correction 込み）をそのまま再現し、φ（trust ratio
-//! のスケーリング関数）は恒等写像固定とする——`torch_optimizer.Lamb`
-//! の `‖x‖` clamp（上限 10）や apex の `max_grad_norm`／NVLAMB 除外は
-//! **採用しない**（イシュー #1744・親 #1610「対象外」節）。
-//!
-//! **`AdamW`（decoupled）・`Adam`（coupled L2。`super::adam`）とは
-//! weight decay の適用が異なる**: LAMB は paper 定義どおり decay を
-//! 更新方向 `u` へ coupled で織り込む（`u = r + weight_decay * x`）。
-//! `AdamW` の乗算 decoupled 減衰とは構造が異なる点に注意。
+//! `torch.optim` 本体に LAMB 相当は**ない**（`docs/compat-feature-gap.md` §2.9）。
+//! Algorithm 2（bias correction 込み）を再現し、φ（trust ratio のスケーリング関数）は恒等写像固定。
+//! `torch_optimizer.Lamb` の `‖x‖` clamp（上限 10）や apex の `max_grad_norm`／NVLAMB 除外は
+//! **採用しない**。weight decay は `AdamW`（decoupled）・`Adam`（coupled L2）と異なり、
+//! paper 定義どおり更新方向 `u` へ coupled で織り込む（`u = r + weight_decay * x`）。
 //!
 //! # 実装形（Algorithm 2 と数学的に同値）
 //!
-//! パラメータテンソル `x`（1 スロット = 1 layer）ごとに、moment 更新
-//! （`m`／`v`・bias correction）は [`super::AdamW`] と同一の演算列
-//! （`step_size = lr / bias_correction1`・`denom = sqrt(v) /
-//! sqrt(bias_correction2) + eps`）を使う。trust ratio 適用は `lr` を
-//! 先に折り込んだ形で計算する:
+//! 1 スロット = 1 layer のテンソル `x` ごとに、moment 更新（`m`／`v`・bias correction）は
+//! [`super::AdamW`] と同一の演算列（`step_size = lr / bias_correction1`・
+//! `denom = sqrt(v) / sqrt(bias_correction2) + eps`）を使い、`lr` を先に折り込んで trust ratio を適用する:
 //!
 //! ```text
 //! s_i = step_size * m_i / denom_i                    // = lr * r_i（AdamW と同一の s）
@@ -29,85 +20,34 @@
 //! x_new_i = fma(-f, t_i, x_i)
 //! ```
 //!
-//! `f * t_i = lr * trust * u_i` であり paper の更新 `x - lr*trust*u` と
-//! 同値（`f = lr*‖x‖/‖t‖ = lr*‖x‖/(lr*‖u‖) = ‖x‖/‖u‖ = trust`）。
-//! `‖x‖₂ == 0`（fallback `f = 1.0`）かつ `weight_decay == 0` のとき
-//! `x_new_i = x_i - s_i` となり **[`super::AdamW`]（`weight_decay=0`）の
-//! 1 step と bit 完全一致**する（`crates/autodiff/tests/nn_optim_lamb.rs`
-//! の恒等式テストが検証する）。`lr == 0` は `t = 0` → `‖t‖=0` →
-//! fallback `f=1.0` → 更新量 `f*t = 0` となり特別扱い不要。
+//! - `f * t_i = lr * trust * u_i` で paper の更新 `x - lr*trust*u` と同値。
+//! - `‖x‖₂ == 0`（`f = 1.0`）かつ `weight_decay == 0` では [`super::AdamW`]（`weight_decay=0`）の
+//!   1 step と bit 完全一致する（`crates/autodiff/tests/nn_optim_lamb.rs` の恒等式テスト）。
+//!   `lr == 0` は `t = 0` → fallback `f=1.0` → 更新量 0 で特別扱い不要。
+//! - trust ratio は 1 パラメータテンソルごとに独立に計算し、ペア間で norm を合算しない（layer-wise）。
+//! - norm の数値契約: `‖x‖₂`・`‖t‖₂` は f64 アキュムレータの逐次和（index 順に
+//!   `acc += (v as f64) * (v as f64)`）→ f64 の `sqrt` → f64 のまま `f = lr * norm_x / norm_t` を
+//!   計算し、**1 回だけ** `f32` へ downcast する（`.claude/rules/coding-rust.md` の f64 縮約契約。
+//!   tape が必要な `Var::norm_l2` は呼ばない）。
+//! - 非有限の扱い（fail-closed）: `norm_x`／`norm_t`／`f` のいずれかが NaN／Inf なら `step()` は
+//!   `Err(InvalidArgument)`（1 要素の NaN／Inf がテンソル全体の更新を壊すため。
+//!   `.claude/rules/security.md` A08）。`g*g` の f32 溢れで `v` が Inf になると `s`／`t` が 0 に
+//!   潰れて norm 検査を通るため、`m`／`v` の有限性も状態へコミットする前に直接検証する
+//!   （`step()` 内 `if !m.is_finite() || !v.is_finite()` 分岐）。
+//! - `step()` は検証 → 計算（ここで `m`／`v`・非有限 norm を検出）→ コミットの 3 フェーズで、
+//!   失敗時は `step_count`／`beta*_pow_t`／`m`／`v`（初回は `self.states` 自体）を一切変更しない
+//!   （`crates/autodiff/tests/nn_optim_lamb.rs`・本ファイル末尾のユニットテストが固定）。
 //!
-//! trust ratio は 1 パラメータテンソルごとに独立に計算する（複数の
-//! `(param, grad)` ペアを `step()` へ渡しても、norm は各ペアの要素
-//! だけで縮約し、ペア間で合算しない。paper の「layer-wise」の意味）。
+//! `DeviceParamStore::step_lamb` は `BackendOps::lamb_step_device` へ結線済み（CPU 実装のみ・
+//! CUDA／Metal のネイティブカーネルは後続イシュー）。trust ratio は連結バッファ内の
+//! `segment_numels` で表現し、3 フェーズ契約と非有限検出時の no-op 失敗・no-poison 契約を
+//! CPU 参照実装（`crates/backend-cpu/src/ops.rs::lamb_step_device`）が再現する。
+//! bit 完全一致は `crates/backend-cpu/tests/lamb_device_parity.rs` が固定する
+//! （`docs/device-resident-update-design.md`「RmsProp／Adagrad／LAMB の常駐 step 結線」節）。
 //!
-//! # norm の数値契約
-//!
-//! `‖x‖₂`・`‖t‖₂` は f64 アキュムレータの逐次和（index 順に
-//! `acc += (v as f64) * (v as f64)`）→ f64 で `sqrt` → f64 のまま
-//! `f = lr * norm_x / norm_t` を計算し、**1 回だけ** `f32` へ downcast
-//! する（`.claude/rules/coding-rust.md`「勾配の長軸縮約は f64
-//! アキュムレータで統一する」に従う。LAMB はホスト側 optimizer のため
-//! `Var::norm_l2`〈`Op::VectorNorm`。tape が必要〉は呼ばない——コード
-//! 依存ではなく同じ f64 縮約契約に従うという意味での整合）。
-//!
-//! # 非有限 norm の扱い（fail-closed）
-//!
-//! `norm_x`／`norm_t`（および導出される trust ratio `f`）のいずれかが
-//! 非有限（NaN／Inf）になった場合、`step()` は `Err(InvalidArgument)`
-//! を返す。[`super::AdamW`]／[`super::Adam`] が非有限勾配を黙って
-//! パラメータへ伝播させるのとは意図的に異なる——trust ratio は 1
-//! テンソル全体で共有するスカラー係数であり、1 要素の NaN／Inf が
-//! `norm_t`（ひいては `f`）を汚染するとテンソル全体の更新値が破壊
-//! されるため、検証段階で明示的に拒否する（`.claude/rules/security.md`
-//! A08）。
-//!
-//! **`norm_x`／`norm_t`／`f` の検査だけでは不十分な経路がある**
-//! （codex-review 指摘・PR #1856）: 勾配 `g` 自体は有限でも
-//! `g*g`（`v` 更新の一部）が f32 の表現域を超えて `v` が非有限（Inf）
-//! になりうる。この非有限な `v` は `denom = sqrt(v)/... + eps` を
-//! 経て `s`／`t` をゼロへ押しつぶすことがあり、その場合 `norm_t` は
-//! 有限（ゼロ）に収まって上記の norm 検査を通過してしまう
-//! （trust ratio はゼロ除算を通らない `norm_t==0` フォールバック
-//! 経路に入る）。これを放置すると非有限な `v` がそのままコミット
-//! フェーズで `self.states` へ保存され、以後 `grad` が有限値へ戻っても
-//! `v = beta2*Inf + ...` は Inf のまま回復せず当該要素の更新が恒久的に
-//! 停止する。このため `m`／`v` そのものの有限性も、状態へコミットする
-//! 前の計算フェーズで直接検証する（`step()` 内 `if !m.is_finite() ||
-//! !v.is_finite()` 分岐）。
-//!
-//! `step()` は検証（状態変更なし）→ 計算（状態変更なし。ここで
-//! `m`／`v`・非有限 norm を検出する）→ コミット（ここで初めて状態を
-//! 変更する）の 3 フェーズで構成する。どのフェーズで失敗しても
-//! `step_count`／`beta*_pow_t`／`m`／`v`（初回呼び出しの場合は
-//! `self.states` 自体）は一切変更されない
-//! （`crates/autodiff/tests/nn_optim_lamb.rs`・本ファイル末尾の
-//! ユニットテストで固定する）。
-//!
-//! # `DeviceParamStore` 結線済み（イシュー #2175）
-//!
-//! `crate::optim::device_store::DeviceParamStore::step_lamb` が
-//! `BackendOps::lamb_step_device` へ結線済み（CPU 実装のみ・CUDA／
-//! Metal のネイティブカーネルは後続イシューの対象）。layer-wise trust
-//! ratio は連結バッファ内の `segment_numels`（`DeviceParamStore::layout`
-//! から導出する各パラメータの要素数列）で表現し、`Lamb::
-//! step_with_slot_hparams` の 3 フェーズ契約（計算 → 全 segment 検証 →
-//! コミット）を CPU 参照実装（`crates/backend-cpu/src/ops.rs::
-//! lamb_step_device`）が逐語再現する。非有限検出時の no-op 失敗・
-//! no-poison 契約もホスト実装と同一（`DeviceParamStore::step_lamb` doc
-//! 参照）。bit 完全一致は `crates/backend-cpu/tests/lamb_device_parity.rs`
-//! が固定する。詳細は `docs/device-resident-update-design.md`「RmsProp／
-//! Adagrad／LAMB の常駐 step 結線（#2175）」節。
-//!
-//! `super::mod` doc が示す通り、`step()` は `(param, grad)` の参照列を
-//! 受け取り更新後 `Tensor<f32>` の列を返す（`AdamW::step`／`Adam::step`
-//! と同一シグネチャ）。
-//!
-//! `Lamb::step` 自体（値型・純関数）へは新規 `Op`／`Var` メソッド／VJP を
-//! 追加しない（`BackendOps` メソッドは `DeviceParamStore::step_lamb`
-//! 経由の別経路として追加済み。`Lamb::step` は `AdamW`／`Adam` と同様
-//! `Tape`/`Var`/`BackendOps` に依存しない値型・純関数のまま。
-//! `crates/facade/src/optim.rs`「REQ-12 との整合」節）。
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す
+//! （`AdamW::step`／`Adam::step` と同一シグネチャ）。`Lamb::step` は `Tape`／`Var`／`BackendOps` に
+//! 依存しない値型・純関数のまま（`crates/facade/src/optim.rs`「REQ-12 との整合」節）。
 
 use std::collections::HashMap;
 

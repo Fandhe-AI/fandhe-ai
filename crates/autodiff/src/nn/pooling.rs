@@ -1,39 +1,30 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d。PyTorch `nn.MaxPool2d`
-//! 等相当。イシュー #1728・設計 `docs/pooling-ops-design.md` §9）。
+//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d。PyTorch `nn.MaxPool2d` 等相当。
+//! 設計 `docs/pooling-ops-design.md` §9）。
 //!
-//! いずれも**無状態**（`named_parameters` は空・`set_parameter` は
-//! `Module` の既定 `Err`。学習可能パラメータを持たない空間演算）。
-//! コンストラクタ `new(...)` は [`fandhe_ai_tensor_core::
-//! Pool2dParams::new`] 相当の検査を前倒しし `Result` を返す
-//! （`nn::Conv2d::new` と同型。「構築は成功したが forward が常に
-//! 失敗する」層を作らせない）。`ceil_mode` はコンストラクタに含めない
-//! ——v1 は `false` 固定（設計 doc §3・§11 スコープ外）のため。
+//! いずれも**無状態**（`named_parameters` は空・`set_parameter` は `Module` の既定 `Err`）。
+//! コンストラクタ `new(...)` は [`fandhe_ai_tensor_core::Pool2dParams::new`] 相当の検査を
+//! 前倒しし `Result` を返す（`nn::Conv2d::new` と同型。構築は成功したが forward が常に
+//! 失敗する層を作らせない）。`ceil_mode` はコンストラクタに含めず `false` 固定
+//! （設計 doc §3・§11 スコープ外）。
 //!
-//! `Module::forward`／[`fandhe_ai_tensor_core::BackendOps`] 直呼びの
-//! `forward_host` の 2 経路は `Var::max_pool2d`／`avg_pool2d`／
-//! `adaptive_avg_pool2d` と同じ検査順序・同じフォールバック規律
-//! （`grad::*_with_fallback`）を踏み、bit 完全一致を保つ
-//! （`impl Module for MaxPool2d` 等は `nn/module.rs` に置く既存慣習に
-//! 従う）。`MaxPool1d`／`MaxPool2d` の `Module::forward` は
-//! `(values, index)` のうち `values` のみを返す（索引が必要な場合は
-//! [`MaxPool2d::forward`]／[`MaxPool1d::forward`] を直接呼ぶ）。
+//! `Module::forward`／[`fandhe_ai_tensor_core::BackendOps`] 直呼びの `forward_host` の 2 経路は
+//! `Var::max_pool2d`／`avg_pool2d`／`adaptive_avg_pool2d` と同じ検査順序・同じフォールバック規律
+//! （`grad::*_with_fallback`）を踏み、bit 完全一致を保つ（`impl Module` は `nn/module.rs`）。
+//! `MaxPool1d`／`MaxPool2d` の `Module::forward` は `(values, index)` のうち `values` のみを返す
+//! （索引が必要な場合は [`MaxPool2d::forward`]／[`MaxPool1d::forward`] を直接呼ぶ）。
 //!
-//! 3D 版 [`MaxPool3d`]／[`AvgPool3d`]（イシュー #3027・親 #3019）は
-//! [`Var::max_pool3d`]／[`Var::avg_pool3d`] の薄いラッパー（`NCDHW` 入力・
-//! `ceil_mode=false` 固定・新規 `Op`／`BackendOps` なし）。公開形の正は
-//! `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3。
-//!
-//! [`LpPool1d`]／[`LpPool2d`]／[`LpPool3d`]（イシュー #3825）は [`Var::lp_pool1d`] 等の薄いラッパー
-//! （`ceil_mode=false` 固定・無状態・新規 `Op` なし）。
-//!
-//! 3D 適応版 [`AdaptiveAvgPool3d`]／[`AdaptiveMaxPool3d`]（イシュー #3824・設計
-//! `docs/autodiff-pool3d-ops-decision.md` §18）は [`Var::adaptive_avg_pool3d`]／
-//! [`Var::adaptive_max_pool3d`] の薄いラッパー（`NCDHW`）。facade には
-//! `Sequential::add_adaptive_*_pool3d` として公開し、層型は再エクスポートしない。
-//!
-//! [`FractionalMaxPool2d`]／[`FractionalMaxPool3d`]（イシュー #3827・設計 §20）は
-//! [`Var::fractional_max_pool2d`]／[`Var::fractional_max_pool3d`] の薄いラッパー。forward ごとに
-//! グローバル RNG を消費し、決定的になるのは `manual_seed` の下だけ。
+//! - 3D 版 [`MaxPool3d`]／[`AvgPool3d`]: [`Var::max_pool3d`]／[`Var::avg_pool3d`] の薄いラッパー
+//!   （`NCDHW`・`ceil_mode=false` 固定・新規 `Op`／`BackendOps` なし）。公開形の正は
+//!   `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3。
+//! - [`LpPool1d`]／[`LpPool2d`]／[`LpPool3d`]: [`Var::lp_pool1d`] 等の薄いラッパー
+//!   （`ceil_mode=false` 固定・無状態・新規 `Op` なし）。
+//! - 3D 適応版 [`AdaptiveAvgPool3d`]／[`AdaptiveMaxPool3d`]（設計
+//!   `docs/autodiff-pool3d-ops-decision.md` §18）: [`Var::adaptive_avg_pool3d`]／
+//!   [`Var::adaptive_max_pool3d`] の薄いラッパー（`NCDHW`）。facade には
+//!   `Sequential::add_adaptive_*_pool3d` として公開し、層型は再エクスポートしない。
+//! - [`FractionalMaxPool2d`]／[`FractionalMaxPool3d`]（同 §20）: [`Var::fractional_max_pool2d`]／
+//!   [`Var::fractional_max_pool3d`] の薄いラッパー。forward ごとにグローバル RNG を消費し、
+//!   決定的になるのは `manual_seed` の下だけ。
 
 use crate::adaptive_max_pool_ops;
 use crate::error::AutodiffError;

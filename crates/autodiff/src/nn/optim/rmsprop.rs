@@ -1,26 +1,18 @@
 //! RMSprop（Tieleman & Hinton, 2012。`torch.optim.RMSprop` 相当）。
 //!
-//! `torch.optim.RMSprop` の単一テンソル実装（`_single_tensor_rmsprop`。
-//! `square_avg = alpha * square_avg + (1-alpha) * g^2` →
-//! `centered` 時は `grad_avg = lerp(grad_avg, g, 1-alpha)` を併用して
-//! `avg = sqrt(square_avg - grad_avg^2)`、非 `centered` 時は
-//! `avg = sqrt(square_avg)` → `avg += eps`（sqrt の**後**に加算）→
-//! `momentum > 0` 時は `buf = momentum*buf + g/avg; p -= lr*buf`、
-//! それ以外は `p -= lr*g/avg` の演算順）と同一系列を再現する
-//! （イシュー #1743・親 #1610「optimizer（Adam／RMSprop／Adagrad／
-//! LAMB）」。受け入れ条件の読み替えは `nn/optim/mod.rs` 冒頭 doc と
-//! 本モジュール末尾の注記を参照）。
+//! `_single_tensor_rmsprop` と同一の演算順を再現する:
+//! `square_avg = alpha * square_avg + (1-alpha) * g^2` → `centered` 時は
+//! `grad_avg = lerp(grad_avg, g, 1-alpha)` を併用して `avg = sqrt(square_avg - grad_avg^2)`、
+//! 非 `centered` 時は `avg = sqrt(square_avg)` → `avg += eps`（sqrt の**後**に加算）→
+//! `momentum > 0` 時は `buf = momentum*buf + g/avg; p -= lr*buf`、それ以外は `p -= lr*g/avg`。
+//! 受け入れ条件の読み替えは `nn/optim/mod.rs` 冒頭 doc と本モジュール末尾の注記を参照。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り、`step()` は `(param, grad)` の
-//! 参照列を受け取り更新後 `Tensor<f32>` の列を返す。呼び出し元
-//! （学習ループ）は `Linear::from_parameters` 等で層を再構築する
-//! 既存の不変更新パターン（`tests/nn_train_convergence.rs`）にそのまま
-//! 差し込める。
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す。
+//! 学習ループは `Linear::from_parameters` 等で層を再構築する不変更新パターン
+//! （`tests/nn_train_convergence.rs`）にそのまま差し込める。
 //!
-//! `adamw.rs`（[`super::AdamW`]）を鏡写しにした別実装であり、内部
-//! ループの共通化は行わない（既存 fixture テストの統一複合判定では
-//! 共通化による bit ドリフトを検出できないため。イシュー #1743
-//! 実装計画 §3.2）。
+//! `adamw.rs`（[`super::AdamW`]）の鏡写しの別実装で、内部ループは共通化しない
+//! （fixture テストの統一複合判定では共通化による bit ドリフトを検出できないため）。
 
 use std::collections::HashMap;
 
@@ -807,21 +799,12 @@ mod tests {
     }
 }
 
-// イシュー #1743（親 #1610）: RMSprop（本モジュール）・Adagrad
-// （`adagrad.rs`）を追加した。`AdamW`（#194）・`crate::optim::Sgd`
-// （#193）と同じく `Tape`／`Var`／`BackendOps` に一切依存しない
-// 値型・純関数の optimizer であり、新規 `Op`／`BackendOps` メソッド／
-// `Var` メソッド／VJP は追加していない（カーネルなし）。正しさの検証は
-// 実 PyTorch 実行値 fixture との統一複合判定（相対誤差 1e-3 未満
-// または絶対誤差 1e-5 未満）・閉形式（t=1）一致・決定性（bit 完全
-// 一致）で行う（`tests/nn_optim_rmsprop.rs`）。facade への公開は
-// `crates/facade/src/optim.rs` の素の再エクスポート（純再エクスポート
-// 契約は `docs/facade-optimizer-promotion-decision.md` §4 案 A）。
-// `crate::optim::device_store::DeviceParamStore::step_rmsprop` は
-// `BackendOps::rmsprop_step_device` へ結線済み（イシュー #2175。
-// CPU 実装のみ・CUDA／Metal は `Unsupported` のまま）。`DeviceParamStore`
-// 結線済み: `RmsProp::step_with_slot_hparams` の演算列を CPU 参照実装
-// （`crates/backend-cpu/src/ops.rs::rmsprop_step_device`）が逐語再現し、
-// bit 完全一致を `crates/backend-cpu/tests/rmsprop_device_parity.rs` が
-// 固定する。詳細は `docs/device-resident-update-design.md`「RmsProp／
-// Adagrad／LAMB の常駐 step 結線（#2175）」節。
+// `Tape`／`Var`／`BackendOps` に依存しない値型・純関数の optimizer で、新規 `Op`／VJP は
+// 持たない。検証は実 PyTorch 実行値 fixture との統一複合判定（相対誤差 1e-3 未満または
+// 絶対誤差 1e-5 未満）・閉形式（t=1）一致・決定性（bit 完全一致）（`tests/nn_optim_rmsprop.rs`）。
+// facade へは素の再エクスポート（`docs/facade-optimizer-promotion-decision.md` §4 案 A）。
+// `DeviceParamStore::step_rmsprop` は `BackendOps::rmsprop_step_device` へ結線済みで、
+// `RmsProp::step_with_slot_hparams` の演算列を CPU 参照実装
+// （`crates/backend-cpu/src/ops.rs::rmsprop_step_device`）が逐語再現する（CPU 実装のみ・
+// CUDA／Metal は `Unsupported`。bit 完全一致は `crates/backend-cpu/tests/rmsprop_device_parity.rs`
+// が固定。`docs/device-resident-update-design.md`「RmsProp／Adagrad／LAMB の常駐 step 結線」節）。

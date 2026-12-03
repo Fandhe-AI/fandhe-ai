@@ -1,6 +1,5 @@
-//! RNN／LSTM／GRU セル演算・時系列ループの受け入れ条件検証（イシュー
-//! #1647・設計 `docs/autodiff-rnn-cell-tape-design.md` 決定 11「#1647 へ
-//! の引き継ぎ」）。
+//! RNN／LSTM／GRU セル演算・時系列ループの受け入れ条件検証
+//! （設計 `docs/autodiff-rnn-cell-tape-design.md` 決定 11）。
 //!
 //! `tests/backward.rs` と同じ「①専用 Op と合成参照実装の一致 →
 //! ②多入力の数値微分突合 → ③BPTT → ④エラー経路」の構成を踏襲する。
@@ -34,8 +33,7 @@ const TAU: f32 = 1e-4;
 const REL_TOL: f32 = 1e-2;
 const ABS_TOL: f32 = 1e-3;
 
-// codex-review P1 指摘の是正（PRRT_kwDOTuUCJc6hydZW）: 専用 Op（決定 1
-// 候補 B）と合成参照実装（決定 1 候補 A）の forward 比較は数値微分の
+// 専用 Op（決定 1 候補 B）と合成参照実装（決定 1 候補 A）の forward 比較は数値微分の
 // 丸め誤差を許容する必要がないため、`assert_grad_close`（数値微分
 // 突合専用。上記 `H`/`TAU`/`REL_TOL`/`ABS_TOL`）を流用せず、設計 doc
 // 決定 11(a) が要求するバックエンド間数値一致と同じ複合判定（相対誤差
@@ -1020,10 +1018,8 @@ fn rnn_forward_seq_weight_gradient_is_sum_of_t_contributions() {
 /// `Rnn::forward_seq` が返す `RnnSeqOutput::params`（この呼び出しが
 /// 実際に使ったテープ登録済みパラメータ）を使って
 /// `Gradients::get(&out.params.weight_ih)` 等から直接勾配を取得できる
-/// ことを検証する（イシュー #1647 codex-review P1 指摘: `forward_seq`
-/// が内部で `bind` した `Var` を返さないと、呼び出し元はこの計算で
-/// 使われた重み・bias の勾配を取得する手段がなく学習経路として機能
-/// しなかった）。数値は上の
+/// ことを検証する（`forward_seq` が内部で `bind` した `Var` を返さないと、
+/// 呼び出し元は重み・bias の勾配を取得できず学習経路にならない）。数値は上の
 /// `rnn_forward_seq_weight_gradient_is_sum_of_t_contributions` と同じ
 /// フィクスチャ・同じ手組みループ参照実装（`rnn_manual_unrolled_loss`）
 /// で突合する。
@@ -1109,15 +1105,11 @@ fn rnn_forward_seq_exposes_params_for_gradient_retrieval() {
 }
 
 // =====================================================================
-// LSTM／GRU の複数ステップ（T>1）BPTT 勾配検証（イシュー #1647
-// codex-review P2 指摘: 上の RNN テストのみが T>1 の重み勾配を数値
-// 微分と突合しており、LSTM の `c_t` 経由の時系列勾配・GRU の複数
-// ステップ勾配が未検証だった。`rnn_manual_unrolled_loss` と同じ
-// 方針〈重み `Var` をループ外で 1 回だけ bind し T step 間で共有する
-// ことで `forward_seq` 内部の fan-in 蓄積〈`vars = cell.bind(tape)`
-// → ループ内 `vars.forward(...)`〉と同一の `Var::{lstm_cell,
-// gru_cell}` 経路を通す〉で LSTM／GRU へ横展開する。決定 11 (c) の
-// 受入基準〉。
+// LSTM／GRU の複数ステップ（T>1）BPTT 勾配検証。`rnn_manual_unrolled_loss` と
+// 同じく重み `Var` をループ外で 1 回だけ bind し T step 間で共有して、
+// `forward_seq` 内部の fan-in 蓄積（`vars = cell.bind(tape)` → ループ内
+// `vars.forward(...)`）と同一の `Var::{lstm_cell, gru_cell}` 経路を通す
+// （決定 11 (c) の受入基準）。
 // =====================================================================
 
 fn lstm_seq_input(t_len: usize) -> Tensor<f32> {
@@ -1311,8 +1303,8 @@ fn lstm_forward_seq_multi_step_gradient_matches_numeric_diff() {
     );
 }
 
-/// `Lstm::forward_seq` が返す `LstmSeqOutput::params`（イシュー #1647
-/// codex-review P1 指摘。[`rnn_forward_seq_exposes_params_for_gradient_retrieval`]
+/// `Lstm::forward_seq` が返す `LstmSeqOutput::params`
+/// （[`rnn_forward_seq_exposes_params_for_gradient_retrieval`]
 /// の LSTM 版）から `Gradients::get` で直接勾配を取得できることを検証
 /// する。
 #[test]
@@ -1463,8 +1455,8 @@ fn gru_forward_seq_multi_step_gradient_matches_numeric_diff() {
     );
 }
 
-/// `Gru::forward_seq` が返す `RnnSeqOutput::params`（イシュー #1647
-/// codex-review P1 指摘。[`rnn_forward_seq_exposes_params_for_gradient_retrieval`]
+/// `Gru::forward_seq` が返す `RnnSeqOutput::params`
+/// （[`rnn_forward_seq_exposes_params_for_gradient_retrieval`]
 /// の GRU 版）から `Gradients::get` で直接勾配を取得できることを検証
 /// する。
 #[test]
@@ -1743,15 +1735,15 @@ fn lstm_cell_new_rejects_zero_dims() {
     assert!(LstmCell::new(D, 0, true, 1).is_err());
 }
 
-/// イシュー #1647 codex-review P1 指摘の再現テスト: `hidden`（ここでは
+/// `hidden`（ここでは
 /// `weight_hh.shape()[0]`）が `usize::MAX` 近傍かつ対応する軸の要素数が
 /// 0（`weight_hh.shape() = [1usize << 62, 0]` は要素数 0 のまま合法な
 /// 空テンソル）のとき、`gates * hidden`（`4 * (1usize << 62) == 2^64`）
 /// が未検証のまま乗算されると `usize` 上で `0` へ wrap し、
 /// `weight_ih.shape()[1] == 0`（同じく空テンソル）と一致してしまい
 /// 本来 shape mismatch で拒否すべき不正な `LstmCell` を誤って受理して
-/// しまう。`checked_gate_width`（`checked_mul` ベース）へ是正した後は
-/// overflow を検出して `Err` を返すことを確認する。
+/// しまう。`checked_gate_width`（`checked_mul` ベース）が overflow を検出して
+/// `Err` を返すことを確認する。
 #[test]
 fn lstm_cell_from_parameters_rejects_overflowing_gate_width_instead_of_wrapping() {
     let huge_hidden: usize = 1usize << 62;
@@ -1787,18 +1779,16 @@ fn forward_seq_rejects_zero_length_sequence() {
     assert!(matches!(err, AutodiffError::InvalidArgument(_)));
 }
 
-/// PR #1672 codex-review P1 指摘の回帰テスト: `[T,B,D]` の shape が
+/// `[T,B,D]` の shape が
 /// `T=usize::MAX`・`B=0`（要素数 0 のまま合法に構築できる。`Tensor::new`
 /// はデータ長と shape の要素数積が一致することのみ検査するため）だと
 /// `validate_seq_input` の `T>0` 検査は通過してしまう。`outputs` バッファ
 /// を `Vec::with_capacity(t_len)` で確保していると capacity overflow で
 /// panic する（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。
-/// `reserve_outputs`（`try_reserve_exact` 経由）へ切替後は panic せず
-/// 型付きエラーを返すことを、`Rnn`／`Lstm`／`Gru` の
-/// `forward_seq`／`forward_host` 全 6 経路で確認する。返り値はイシュー
-/// #2248 で `InvalidArgument` から非アロケーションな
-/// `Shape(ShapeError::ElementCountOverflow)` へ変更した（確保失敗の
-/// 報告経路自体で新たな `String` 確保〈`format!`〉を行わないため）。
+/// `reserve_outputs`（`try_reserve_exact` 経由）は panic せず型付きエラーを
+/// 返すことを、`Rnn`／`Lstm`／`Gru` の `forward_seq`／`forward_host` 全 6 経路で
+/// 確認する。返り値は非アロケーションな `Shape(ShapeError::ElementCountOverflow)`
+/// （確保失敗の報告経路自体で `String` 確保〈`format!`〉を行わないため）。
 #[test]
 fn forward_seq_and_forward_host_reject_unreservable_sequence_length_instead_of_panicking() {
     // 要素数 0（`b_dim=0`）のまま `t_len=usize::MAX` を許す不正 shape。
@@ -1856,7 +1846,6 @@ fn forward_seq_and_forward_host_reject_unreservable_sequence_length_instead_of_p
     ));
 }
 
-/// codex-review P1 指摘の回帰テスト（PRRT_kwDOTuUCJc6hydZU）:
 /// `checked_mul`（`build_gate_params`／`checked_gate_width`）は `usize`
 /// の乗算オーバーフローのみを検出し、要素数自体が `usize` に収まりつつ
 /// 総バイト数が `isize::MAX` を超える場合までは防げない。
@@ -1864,14 +1853,11 @@ fn forward_seq_and_forward_host_reject_unreservable_sequence_length_instead_of_p
 /// `hidden_size=1` のため `gh=1`・`w_ih_len=1usize<<61` となり、すべて
 /// の `checked_mul` を通過するが、`Vec<f32>` として確保すると
 /// `(1usize << 61) * size_of::<f32>() == 1usize << 63` バイトとなり
-/// `isize::MAX`（`2^63 - 1`）を超える。`try_uniform_init` へ是正する前は
-/// `uniform_init` 内部の `collect()` が capacity overflow で panic して
-/// いた（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。是正後は
-/// panic せず非アロケーションな `AutodiffError::Shape(ShapeError::
-/// ElementCountOverflow)` を返すことを、`RnnCell`／`LstmCell`／
-/// `GruCell` の共通ヘルパー（`build_gate_params`）経由で確認する
-/// （返り値はイシュー #2248 で `InvalidArgument` から変更: 確保失敗の
-/// 報告経路自体で新たな `String` 確保を行わないため）。
+/// `isize::MAX`（`2^63 - 1`）を超える。`try_uniform_init` は panic せず
+/// 非アロケーションな `AutodiffError::Shape(ShapeError::ElementCountOverflow)` を
+/// 返す（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）ことを、`RnnCell`／
+/// `LstmCell`／`GruCell` の共通ヘルパー（`build_gate_params`）経由で確認する
+/// （確保失敗の報告経路自体で `String` 確保を行わないため）。
 #[test]
 fn rnn_lstm_gru_new_reject_unallocatable_init_capacity_instead_of_panicking() {
     let huge_input: usize = 1usize << 61;
@@ -1904,9 +1890,7 @@ fn rnn_lstm_gru_new_reject_unallocatable_init_capacity_instead_of_panicking() {
     ));
 }
 
-/// codex-review P1 指摘の回帰テスト（PRRT_kwDOTuUCJc6hyyyK）:
-/// `validate_seq_input` は従来 `[T,B,D]` の rank と `T>0` のみを検査し、
-/// `D`（入力幅）を検証していなかった。`h0`（`Rnn`／`Gru`）・`h0`／`c0`
+/// `validate_seq_input` が `D`（入力幅）を検証しないと、`h0`（`Rnn`／`Gru`）・`h0`／`c0`
 /// （`Lstm`）省略時、`forward_seq`／`forward_host` は初期状態として
 /// `Tensor::zeros(&[b_dim, hidden])` を確保するが、この確保は `D` の
 /// 検証より前に走る。`Tensor::new` は shape の要素数積とデータ長の一致
@@ -1916,10 +1900,9 @@ fn rnn_lstm_gru_new_reject_unallocatable_init_capacity_instead_of_panicking() {
 /// 拒否すべきところ、それより先に `b_dim * hidden` 要素分の
 /// `vec![0.0; b_dim * hidden]` を確保しようとして capacity overflow で
 /// panic する（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。
-/// `validate_seq_input` に `expected_input_size` 検証を追加し、初期状態
-/// の確保より前に `D` を検査することで、`Rnn`／`Lstm`／`Gru` の
-/// `forward_seq`／`forward_host` 全 6 経路が panic せず
-/// `AutodiffError::Shape` を返すことを確認する。
+/// `validate_seq_input` は `expected_input_size` を初期状態の確保より前に
+/// 検査し、`Rnn`／`Lstm`／`Gru` の `forward_seq`／`forward_host` 全 6 経路が
+/// panic せず `AutodiffError::Shape` を返すことを確認する。
 #[test]
 fn forward_seq_and_forward_host_reject_input_width_mismatch_before_zero_state_alloc() {
     // B だけが極端に大きく D=0 のため要素数 0 のまま合法に構築できる
@@ -1962,7 +1945,7 @@ fn forward_seq_and_forward_host_reject_input_width_mismatch_before_zero_state_al
 }
 
 /// [`forward_seq_and_forward_host_reject_unreservable_sequence_length_instead_of_panicking`]
-/// の `StackedRnn`／`StackedGru`／`StackedLstm` 版（イシュー #2248）。
+/// の `StackedRnn`／`StackedGru`／`StackedLstm` 版。
 /// `reserve_outputs`（`nn::rnn` 共有版。`nn::rnn_stacked` から `cells`
 /// 確保とは独立に呼ばれる）が `forward_host` の `layer_in` バッファ確保
 /// 経路で共有される契約を確認する。`config` は既定
@@ -2003,8 +1986,7 @@ fn stacked_forward_host_rejects_unreservable_sequence_length_instead_of_panickin
 }
 
 /// `nn_conv.rs::conv2d_new_rejects_weight_allocation_exceeding_isize_max`
-/// の `StackedRnn`／`StackedGru`／`StackedLstm` 版（イシュー #2248・
-/// Review 指摘）。
+/// の `StackedRnn`／`StackedGru`／`StackedLstm` 版。
 /// `stacked_forward_host_rejects_unreservable_sequence_length_instead_of_panicking`
 /// が確認する `reserve_outputs` 経由の確保失敗とは異なり、`new` 内の
 /// `cells.try_reserve_exact(total_cells)` 自体が失敗する経路を確認

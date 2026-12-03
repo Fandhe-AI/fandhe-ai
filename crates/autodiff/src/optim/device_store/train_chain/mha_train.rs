@@ -1,62 +1,52 @@
-//! 常駐学習チェーンの MultiheadAttention ノード（イシュー #4390・#4536・#4497・#4499。決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
+//! 常駐学習チェーンの MultiheadAttention ノード（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
-//! `train_chain::train_step_device_chain_nodes_once` が、`ResidentChainNode::MultiheadAttention` を含む
+//! `train_chain::train_step_device_chain_nodes_once` が `ResidentChainNode::MultiheadAttention` を含む
 //! ノード列を受け取ったとき、事前検証（[`DeviceParamStore::plan_mha_train_chain`]）・encode・SGD 更新を
-//! ここへ委ねる。MHA を含まない列（Linear・LayerNorm・Embedding・Conv2d だけ）の経路は一切変えない
-//! （`train_chain.rs` 本体の確保再利用・Graph capture・活性化部品とは独立した専用経路）。部品は
-//! `BackendOps::multihead_attention_{forward,backward}_device_tracked`（#4390）に加え、混在列では dense・conv
-//! チェーンと同じ `linear_forward_device_tracked`・`gemm_fp32_strict_into_device_tracked`・
-//! `gemm_resident_lhs_device_tracked`・`layer_norm_*_device_tracked`・`embedding_*_device_tracked`・
-//! `relu_backward_mask_device_tracked`・`residual_add_device_tracked`。実装状況は CPU が全部品、CUDA は MHA（forward #4507・
-//! backward #4579）・Linear・LayerNorm・Embedding・ReLU マスクを実装済みで `residual_add_device_tracked` だけが既定の
-//! `Unsupported`（Residual を含む列は CUDA では書き込み前に `Unsupported` となり poison せず Tape へ戻る）、Metal は MHA
-//! （#4518・#4519）を含む部品を持つ。ROCm は既定の `Unsupported`。CUDA の MHA 列の実機 parity は #4580
-//! （`backend-cuda/tests/mha_train_chain_real_device.rs`）。CUDA の MHA backward は `B*L` が転置の grid.y 上限を超えると
-//! `Unsupported` を返す。MHA が末尾なら書き込み前、後ろに Linear などがあれば書き込み後なので `KernelLaunchFailed` へ
-//! 変換して poison する（下の失敗の境界のとおり）。
-//! 入出力はデバイスバッファのまま、ホストへ実体化しない。
+//! ここへ委ねる。MHA を含まない列（Linear・LayerNorm・Embedding・Conv2d だけ）の経路は一切変えない（`train_chain.rs` 本体の確保再利用・Graph capture・
+//! 活性化部品とは独立した専用経路）。入出力はデバイスバッファのままホストへ実体化しない。
+//! 部品は `BackendOps::multihead_attention_{forward,backward}_device_tracked` に加え、混在列では dense・conv
+//! チェーンと同じ Linear・LayerNorm・Embedding・ReLU マスク・`residual_add_device_tracked` の各部品。
+//! 実装状況は CPU が全部品、CUDA は `residual_add_device_tracked` だけ既定の `Unsupported`
+//! （Residual を含む列は書き込み前に `Unsupported` となり poison せず Tape へ戻る）、Metal は MHA を含む部品を持ち、
+//! ROCm は既定の `Unsupported`。CUDA の MHA backward は `B*L` が転置の grid.y 上限を超えると `Unsupported`
+//! （MHA が末尾なら書き込み前、後ろに Linear などがあれば書き込み後なので `KernelLaunchFailed` へ変換して poison）。
 //!
-//! # 範囲（本 issue の線引き）
-//! - MHA を 1 つ以上含み、MHA・Linear・LayerNorm・Embedding・Residual・Flatten(1, 2)・Mean(1, false) で組んだ列。損失は MSE
-//!   （mean）・更新は SGD（momentum・nesterov は `step()` と同じ前提条件）。CrossEntropy・Adam 系・Conv2d・
-//!   MaxPool2d は `Unsupported`／`InvalidArgument`。
-//! - **残差ノード（#4497）**: `Residual { start }` は `out[r] = in(start) + out[r-1]`（skip が左辺。Tape の
-//!   `input.add(&block)` と同じ順）。これで `TransformerEncoderLayer` の内部合成（MHA → 残差 → LayerNorm →
-//!   Linear(ReLU) → Linear → 残差 → LayerNorm、dropout = 0）を 7 ノード列として学習できる。計画の規則は dense
-//!   チェーンと同じ（`i == 0`・`start >= i` は `InvalidArgument`、先頭 Embedding で `start == 0`・入れ子や重なり・
-//!   直後が LayerNorm でも列末尾でもない残差は `Unsupported`、2 経路の幅の不一致は `ShapeMismatch`）で、**Flatten
-//!   より後ろの残差は `Unsupported`**（ノードの添字と層の添字を一致させるため）。残差の view は明示 shape
-//!   `[rows, 幅]` で作る（MHA の前後で所有バッファが rank 3 に付け替わっても、残差部品は rank 2 しか受けない）。
-//!   backward は上流勾配の所在を添字（`Up`）で持ち、残差は部品を呼ばず `g_R` を控え、skip 元（`start >= 1`）で
-//!   `g_R + d_input`（Tape の `accumulate` と同じオペランド順）へ合流する。MHA を先頭に持つブロックの skip 元に
-//!   勾配が要る構成は、Tape の累積順 `((g_R + dv) + dk) + dq` とチェーンの `g_R + ((dv + dk) + dq)` で結合順が
-//!   違い bit 一致しない（`backend-cpu/tests/transformer_encoder_train_chain_parity.rs` が REQ-2 で比べる）。
-//! - **Mean ノード（#4499）**: `Mean { dim: 1, keepdim: false }`（`[B, L, D]` → `[B, D]`。ハンズオンの
-//!   Embedding → TransformerEncoder → Mean → Linear の系列プーリング）。系列の領域で 1 回だけ置け（先頭・Flatten との
+//! # 範囲
+//! - MHA を 1 つ以上含み、MHA・Linear・LayerNorm・Embedding・Residual・Flatten(1, 2)・Mean(1, false) で組んだ列。
+//!   損失は MSE（mean）・更新は SGD（momentum・nesterov は `step()` と同じ前提条件）。CrossEntropy・Adam 系・
+//!   Conv2d・MaxPool2d は `Unsupported`／`InvalidArgument`。Linear の活性化は `None`・`Relu` だけ（末尾の `Relu` は
+//!   `allow_final_activation` に従う）。
+//! - 残差: `Residual { start }` は `out[r] = in(start) + out[r-1]`（skip が左辺。Tape の `input.add(&block)` と
+//!   同じ順）。これで `TransformerEncoderLayer` の内部合成（MHA → 残差 → LayerNorm → Linear(ReLU) → Linear →
+//!   残差 → LayerNorm、dropout = 0）を 7 ノード列として学習できる。計画の規則は dense チェーンと同じ（`i == 0`・`start >= i` は `InvalidArgument`、先頭 Embedding で
+//!   `start == 0`・入れ子や重なり・直後が LayerNorm でも列末尾でもない残差は `Unsupported`、2 経路の幅の不一致は
+//!   `ShapeMismatch`）で、**Flatten より後ろの残差は `Unsupported`**（ノードの添字と層の添字を一致させるため）。
+//!   残差の view は明示 shape `[rows, 幅]` で作る（MHA の前後で所有バッファが rank 3 に付け替わっても、残差部品は
+//!   rank 2 しか受けない）。backward は上流勾配の所在を添字（`Up`）で持ち、残差は部品を呼ばず `g_R` を控え、skip 元（`start >= 1`）で `g_R + d_input`（Tape の `accumulate`
+//!   と同じオペランド順）へ合流する。MHA 先頭ブロックの skip 元に勾配が要る構成は、Tape の累積順
+//!   `((g_R + dv) + dk) + dq` とチェーンの `g_R + ((dv + dk) + dq)` で結合順が違い bit 一致しない
+//!   （`backend-cpu/tests/transformer_encoder_train_chain_parity.rs` が REQ-2 で比べる）。
+//! - Mean: `Mean { dim: 1, keepdim: false }`（`[B, L, D]` → `[B, D]`）。系列領域で 1 回だけ置け（先頭・Flatten との
 //!   同居・後ろの MHA／Residual は `Unsupported`）、直後は Linear・LayerNorm か列末尾。以降の行空間は `[B, 幅]`。
-//!   部品は `mean_seq_{forward,backward}_device_tracked`（CPU のみ実装。Tape の `mean_dims` と bit 一致）。
+//!   部品は `mean_seq_{forward,backward}_device_tracked`（CPU のみ。Tape の `mean_dims` と bit 一致）。
 //!   Mean の backward は勾配バッファへ書かない（パラメータなし）。
-//! - 系列の領域は `[B, L, d]` を行優先の行空間 `[B*L, d]` として扱う（MHA の直前だけ `[B, L, E]` へ
-//!   `reshape_in_place` で付け替える。データは動かない）。先頭は Embedding（ids `[B, L]`）・LayerNorm・MHA の
-//!   rank 3 入力。Flatten(1, 2) は系列領域で 1 回だけ置け（直後に Linear か LayerNorm が要る・後ろに MHA は置けない）、
-//!   行空間を `[B, L*d]` へ変える（metadata だけ。次の層の入力 shape として吸収する）。
-//! - 全体を行優先で通す（BackendOps の部品・シグネチャは変えない）。Linear の dW は
+//! - 系列の領域は `[B, L, d]` を行優先の行空間 `[B*L, d]` として扱い、MHA の直前だけ `[B, L, E]` へ
+//!   `reshape_in_place` で付け替える（データは動かない）。先頭は Embedding（ids `[B, L]`）・LayerNorm・MHA の
+//!   rank 3 入力。Flatten(1, 2) は系列領域で 1 回だけ置け（直後に Linear か LayerNorm・後ろに
+//!   MHA は置けない）、行空間を `[B, L*d]` へ変える（metadata だけ）。Linear の dW は
 //!   `gemm_fp32_strict_into_device_tracked(src, Transposed, g, RowMajor)`、dX は
 //!   `gemm_resident_lhs_device_tracked(g, W, Transposed)` の行優先 `[rows, k]`（conv_train と同じ形）で、
-//!   LayerNorm・Embedding・ReLU マスクの backward は `RowMajor` の勾配を受ける。Linear の活性化は
-//!   `None`・`Relu` だけ（末尾の `Relu` は `allow_final_activation` に従う）。
+//!   LayerNorm・Embedding・ReLU マスクの backward は `RowMajor` の勾配を受ける。
 //! - 中間バッファの step 間再利用・`_into` 版・Graph capture は使わない（毎 step 確保。最適化は後続）。
 //!   新しい `PART_*`（能力ラッチ）は足さない。
 //!
 //! # 失敗の境界（A08）
 //! - 検査（テープ一致・bias の all-or-none・形状・パラメータの被覆と重複・損失と optimizer の種別・
 //!   Flatten の位置）はデバイス演算の発行前に済ませ、`self` を変えない。
-//! - 最初の勾配書き込み（実際に `grad` へ書く部品の成功）より前の `Unsupported` はそのまま返し poison
-//!   しない（facade の Tape 経路への全体フォールバック条件）。書き込み後の `Unsupported` は
-//!   `KernelLaunchFailed` へ変換する（書き込み前と区別する。LayerNorm・Conv2d と同じ）。それ以外の失敗は
-//!   poison する。encode 済みの GPU 処理が参照しうる中間バッファは `train_chain_hold` へ退避する。
+//! - 最初の勾配書き込みより前の `Unsupported` はそのまま返し poison しない（facade の Tape 経路への全体
+//!   フォールバック条件）。書き込み後の `Unsupported` は `KernelLaunchFailed` へ変換する。それ以外の失敗は
+//!   poison し、encode 済みの GPU 処理が参照しうる中間バッファは `train_chain_hold` へ退避する。
 
 use std::sync::atomic::Ordering;
 
@@ -104,12 +94,12 @@ enum MixOp {
         dim: usize,
         padding_idx: Option<usize>,
     },
-    /// 残差（#4497）。`out = in(start) + out[i-1]`。`start` はノード列の添字（Flatten より後ろの残差は
+    /// 残差。`out = in(start) + out[i-1]`。`start` はノード列の添字（Flatten より後ろの残差は
     /// 受けないので、層の添字と一致する）。部品の読み書きの shape は層の `in_shape`＝`out_shape`＝`[rows, 幅]`。
     Residual {
         start: usize,
     },
-    /// 系列軸の平均（#4499。`[B, L, D]` → `[B, D]`）。計画上の 1 層として数える（Flatten と違い
+    /// 系列軸の平均（`[B, L, D]` → `[B, D]`）。計画上の 1 層として数える（Flatten と違い
     /// ノードの添字と層の添字は一致する）。以降の行空間は `[B, 幅]`。
     Mean,
 }
@@ -391,7 +381,7 @@ impl DeviceParamStore {
                     }
                 }
                 ResidentChainNode::Residual { start } => {
-                    // 残差（#4497）。規則は dense チェーン（`train_chain.rs`）と同じ順・同じエラー種別。
+                    // 残差。規則は dense チェーン（`train_chain.rs`）と同じ順・同じエラー種別。
                     // 検査はすべてデバイス演算の発行前・`self` 不変。
                     if flatten_seen || mean_seen {
                         return Err(unsupported(
@@ -439,7 +429,7 @@ impl DeviceParamStore {
                     MixOp::Residual { start: *start }
                 }
                 ResidentChainNode::Mean { dim, keepdim } => {
-                    // 系列軸の平均（#4499）。`dim == 1 && !keepdim` だけを受け、先頭には置けず（系列の入力が
+                    // 系列軸の平均。`dim == 1 && !keepdim` だけを受け、先頭には置けず（系列の入力が
                     // 要る）、列内で 1 回だけ・Flatten とは同居させない。後ろに MHA・Residual は置けない
                     // （各腕が `mean_seen` で拒否する）。検査はすべて書き込み前。
                     if i == 0 {
@@ -535,7 +525,7 @@ impl DeviceParamStore {
                 ));
             }
             MixOp::Linear { .. } => {
-                // rank 3 の入力は 2 次元しか受けない Linear へ届かない（#4491 と同じ InvalidArgument）。
+                // rank 3 の入力は 2 次元しか受けない Linear へ届かない（InvalidArgument）。
                 if xs.len() == 3 {
                     return Err(invalid(
                         "a Linear node cannot take a rank-3 input (use [B, L] ids, a LayerNorm or a \
@@ -736,7 +726,7 @@ impl DeviceParamStore {
             ));
         };
         // groups ありはチェーン非対応（最初の確保・書き込みより前に `Unsupported`。facade の Tape 経路へ
-        // 全体フォールバックしてそこで group が効く。#3837）。
+        // 全体フォールバックしてそこで group が効く）。
         if self.has_slot_groups() {
             return Err(unsupported(
                 "param groups are not supported on the chain path",
@@ -751,7 +741,7 @@ impl DeviceParamStore {
         let scale = mse_loss_scale(1.0, plan.y_numel, Reduction::Mean);
         let layers = plan.layers;
         // MHA 層の定数データ（CUDA の `1/sqrt(Dh)`）を、最初の確保・書き込み・起動より前（step の外）で用意する
-        // （#4507。冪等。step 中の転送を作らない。失敗は何も書く前なので store は変わらない）。
+        // （冪等。step 中の転送を作らない。失敗は何も書く前なので store は変わらない）。
         for l in &layers {
             if let MixOp::Mha(p) = &l.op {
                 ops.prepare_multihead_attention_device(&l.in_shape, p.num_heads)?;
@@ -775,7 +765,7 @@ impl DeviceParamStore {
                 }
             }
         }
-        // 非 capture チェーンの実行区間を、同じ ordinal の別スレッド capture と排他する（#3596）。関数を
+        // 非 capture チェーンの実行区間を、同じ ordinal の別スレッド capture と排他する。関数を
         // 抜けるまで保持する（RAII）。取得は書き込み前なので、一過性の衝突・未対応は何も変えずに返す。
         let _chain_scope = match ops.begin_device_chain_scope() {
             Ok(scope) => scope,
@@ -1017,7 +1007,7 @@ impl DeviceParamStore {
                     ops.multihead_attention_forward_device_tracked(src, &params, token)
                 }
                 MixOp::Mean => {
-                    // 系列平均（#4499）。入力は直前の出力を明示 shape `[B, L, D]` の view で読む
+                    // 系列平均。入力は直前の出力を明示 shape `[B, L, D]` の view で読む
                     // （所有バッファの shape は付け替えない）。出力は新規の `[B, D]`。
                     let Some(prev) = i.checked_sub(1) else {
                         return Err(missing("the Mean input buffer", written));
@@ -1027,7 +1017,7 @@ impl DeviceParamStore {
                     ops.mean_seq_forward_device_tracked(src, token)
                 }
                 MixOp::Residual { start } => {
-                    // 残差（#4497）。`out = in(start) + out[i-1]`（skip が左辺。Tape の `input.add(&block)` と
+                    // 残差。`out = in(start) + out[i-1]`（skip が左辺。Tape の `input.add(&block)` と
                     // 同じ順）。両オペランドは明示 shape `[rows, 幅]` の view で読む（MHA の前後で所有
                     // バッファが rank 3 へ付け替わっていても、残差部品は rank 2 しか受けないため）。
                     let (Some(prev), skip) = (
@@ -1256,7 +1246,7 @@ impl DeviceParamStore {
                         written = true;
                     }
                     MixOp::Mean => {
-                        // 系列平均の backward（#4499）。上流勾配は行優先 `[B, D]`（Linear の dX・LayerNorm の
+                        // 系列平均の backward。上流勾配は行優先 `[B, D]`（Linear の dX・LayerNorm の
                         // dx・dPred はいずれも行優先）。dx は `[B, L, D]` で、前の層へは行空間 `[B*L, D]` の
                         // view として渡る。勾配バッファへは書かない（`written` は変えない）。
                         let g_view = DeviceBufferView::new(g_out, 0, &l.out_shape)
@@ -1274,7 +1264,7 @@ impl DeviceParamStore {
             if scratch.dxs.len() > dxs_before {
                 up = Up::Dx(scratch.dxs.len() - 1);
             }
-            // skip 元（`start == i`。`start == 0` は x の勾配を作らないので合流しない）での勾配の合流（#4497）:
+            // skip 元（`start == i`。`start == 0` は x の勾配を作らないので合流しない）での勾配の合流:
             // ノード `i` の d_input（ブロック経路）に、残差が受けた上流勾配 `g_R`（skip 経路）を足す。オペランドの
             // 順は Tape の `accumulate(existing = g_R, contribution = d_input)` と同じ。結果は新しいバッファで、
             // 直前ノードの出力勾配になる。書き込み後の `Unsupported` は書き込み前のフォールバック条件では
@@ -1315,7 +1305,7 @@ impl DeviceParamStore {
 }
 #[cfg(test)]
 mod tests {
-    //! 記録型モックによる CI テスト（イシュー #4390）。数値は検証しない（CPU 部品との bit 一致は
+    //! 記録型モックによる CI テスト。数値は検証しない（CPU 部品との bit 一致は
     //! `backend-cpu/tests/mha_backward_device_parity.rs` が担う）。ここでは事前検証の拒否・呼び出しの構造・
     //! 失敗の境界（書き込み前後・poison・退避）を固定する。
     use super::super::ResidentLeaf;
@@ -1344,7 +1334,7 @@ mod tests {
         EmbBwdUnsupported,
         /// `n` 回目（0 始まり）の残差部品（forward・合流の通し番号）が `Unsupported`。
         ResUnsupported(usize),
-        /// 系列平均 forward（#4499）が `Unsupported`（どの書き込みよりも前）。
+        /// 系列平均 forward が `Unsupported`（どの書き込みよりも前）。
         MeanFwdUnsupported,
         /// 系列平均 backward が `Unsupported`（呼ばれる位置で書き込み前後が決まる）。
         MeanBwdUnsupported,
@@ -1810,7 +1800,7 @@ mod tests {
     }
 
     /// 定数データの準備（`prepare_multihead_attention_device`）は、層ごとに最初の forward より前に呼ばれる
-    /// （step 中の転送を作らない。#4507）。
+    /// （step 中の転送を作らない）。
     #[test]
     fn prepare_runs_for_every_mha_layer_before_the_first_forward() {
         let (tape, mut store, c) = setup(Fault::None, 2);
@@ -1875,7 +1865,7 @@ mod tests {
         }
         let r = go(&mut store, &x, &y, &mixed, ChainLoss::Mse);
         assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
-        // 同じ slot を使う Linear は weight tying として拒否（#4536 で混在自体は受理に変わった）。
+        // 同じ slot を使う Linear は weight tying として拒否（混在自体は受理される）。
         let lin = ResidentChainNode::Linear {
             weight: &leaves[0],
             bias: None,
@@ -1883,7 +1873,7 @@ mod tests {
         };
         let r = go(&mut store, &x, &y, &[all[0], lin], ChainLoss::Mse);
         assert!(matches!(r, Err(BackendError::InvalidArgument(_))), "{r:?}");
-        // MaxPool2d との混在（#4384。MHA を含む列は mha_train が受け、非 MHA ノードとして拒否する）。
+        // MaxPool2d との混在（MHA を含む列は mha_train が受け、非 MHA ノードとして拒否する）。
         let pp = fandhe_ai_tensor_core::Pool2dParams::new([2, 2], None, [0, 0], [1, 1]).unwrap();
         let pool = ResidentChainNode::MaxPool2d { params: &pp };
         let r = go(&mut store, &x, &y, &[all[0], pool], ChainLoss::Mse);
@@ -2007,7 +1997,7 @@ mod tests {
         assert_eq!(count(&c.fwd), 1, "2 回目は部品を呼ばない");
     }
 
-    // ---- イシュー #4536: MHA と Linear・LayerNorm・Embedding・Flatten の混在列 ----
+    // ---- MHA と Linear・LayerNorm・Embedding・Flatten の混在列 ----
 
     const VOC: usize = 5;
     const HID: usize = 6;
@@ -2342,8 +2332,8 @@ mod tests {
     }
 
     /// 幅 0 の Linear（後続の embed_dim 0 の MHA を含む）は encode へ入る前に型付きエラーで拒否され、store を poison しない
-    /// （Bugbot 指摘: 以前は `0.is_multiple_of(num_heads)` が真で事前検査を通り、後段の encode で
-    /// `InvalidArgument` となって永続 poison になっていた）。
+    /// （`0.is_multiple_of(num_heads)` は真なので、事前検査で弾かないと後段の encode の
+    /// `InvalidArgument` で永続 poison になる）。
     #[test]
     fn zero_width_linear_or_mha_is_rejected_before_encode_without_poison() {
         // Embedding[VOC, E] → Linear[E, 0] → MHA（embed_dim 0）。
@@ -2437,7 +2427,7 @@ mod tests {
             assert!(!store.train_chain_grad_fresh);
         }
     }
-    // ---- イシュー #4497: MHA 列の残差ノード（TransformerEncoderLayer の内部合成） ----
+    // ---- MHA 列の残差ノード（TransformerEncoderLayer の内部合成） ----
 
     fn res_at<'a, 't>(start: usize) -> ResidentChainNode<'a, 't> {
         ResidentChainNode::Residual { start }
@@ -2694,7 +2684,7 @@ mod tests {
         assert_eq!(store.step_count, 0);
         assert!(!store.train_chain_grad_fresh);
     }
-    // ---- イシュー #4499: Mean（系列軸の平均）----
+    // ---- Mean（系列軸の平均）----
 
     /// slot 0〜7: MHA、8〜9: Linear `[E, OUT]`・`[OUT]`（Mean の後ろ）。
     fn mean_chain_shapes() -> Vec<Vec<usize>> {

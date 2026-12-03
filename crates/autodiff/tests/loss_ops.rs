@@ -1,30 +1,21 @@
-//! `crate::loss_ops`（L1 損失・label_smoothing/ignore_index/
-//! class_weight 付き CrossEntropy 損失）の受け入れ条件検証（イシュー
-//! #2166・親イシュー #2131「PyTorch／TF 置き換えの API 網羅」）。
+//! `crate::loss_ops` の受け入れ条件検証。
 //!
-//! - L1 損失: forward 解析値・`n == 0`・`NaN` 伝播・backward（`sign(0)
-//!   = 0`・`dTarget = −dPred`・kink を避けた点での数値微分突合）・
-//!   エラー経路（shape 不一致・クロステープ）。
-//! - CrossEntropy（オプション付き）: 既定オプションが既存
-//!   `Var::cross_entropy_loss` と forward／backward とも bit 完全一致
-//!   すること（R3 の機械的検証）・label_smoothing／ignore_index／
-//!   class_weight 単体および組み合わせでの数値微分突合・検査の拒否
-//!   ケース。
-//! - `nn::loss::L1Loss`／`CrossEntropyLoss::forward_with` が自由関数
-//!   直接呼び出しと bit 一致する薄いラッパーであること。
-//!
-//! イシュー #2167（親 #2131）で距離ベースの損失 3 種
-//! （`cosine_embedding_loss`・`margin_ranking_loss`・
-//! `triplet_margin_loss`）と `poisson_nll_loss` の受け入れ条件検証を
-//! 追加した（§9〜§12）。各損失: forward 解析値・`n == 0`・エラー経路
-//! （shape 不一致・クロステープ・`y` の `±1` 制約・オプション値検査）・
-//! kink を避けた点での数値微分突合。
-//!
-//! イシュー #2168（親 #2131）で CTC 損失（`ctc_loss`）の受け入れ条件
-//! 検証を追加した（§13）: 総当たり整列との forward 一致・reduction・
-//! 数値微分突合・フレーム外勾配 0・整列不能（`zero_infinity` 有無）・
-//! `NaN` 伝播・空バッチ・target 形式（パディング／連結）の等価性・
-//! 入力検査の拒否ケース。
+//! - L1 損失: forward 解析値・`n == 0`・`NaN` 伝播・backward（`sign(0) = 0`・
+//!   `dTarget = −dPred`・kink を避けた点での数値微分突合）・エラー経路
+//!   （shape 不一致・クロステープ）。
+//! - CrossEntropy（オプション付き）: 既定オプションが `Var::cross_entropy_loss` と
+//!   forward／backward とも bit 完全一致（R3）・label_smoothing／ignore_index／
+//!   class_weight 単体と組み合わせでの数値微分突合・検査の拒否ケース。
+//! - `nn::loss::L1Loss`／`CrossEntropyLoss::forward_with` が自由関数呼び出しと
+//!   bit 一致する薄いラッパーであること。
+//! - 距離ベースの損失 3 種（`cosine_embedding_loss`・`margin_ranking_loss`・
+//!   `triplet_margin_loss`）と `poisson_nll_loss`（§9〜§12）: forward 解析値・
+//!   `n == 0`・エラー経路（shape 不一致・クロステープ・`y` の `±1` 制約・
+//!   オプション値検査）・kink を避けた点での数値微分突合。
+//! - CTC 損失 `ctc_loss`（§13）: 総当たり整列との forward 一致・reduction・
+//!   数値微分突合・フレーム外勾配 0・整列不能（`zero_infinity` 有無）・
+//!   `NaN` 伝播・空バッチ・target 形式（パディング／連結）の等価性・
+//!   入力検査の拒否ケース。
 //!
 //! 判定基準（backward）: 承認済み複合判定「相対誤差 1e-2 または絶対
 //! 誤差 1e-3」＋`τ=1e-4`（`crates/autodiff/tests/nn_cross_entropy.rs`・
@@ -98,9 +89,8 @@ fn l1_loss_forward_mean_and_sum_match_analytic_value() {
 
 // `pred=[f32::MAX, f32::MAX]`・`target=[0, 0]` は `|diff|` の和が
 // `f32` の範囲を超えて `inf` になるが、平均は `f32::MAX` に収まる
-// 有限値（codex-review 指摘・イシュー #2166 PR #2283。`f64` の和を
-// `f64` のまま `numel` で割ってから 1 回だけ `f32` へ downcast する
-// 契約の回帰テスト）。
+// 有限値（`f64` の和を `f64` のまま `numel` で割ってから 1 回だけ `f32` へ
+// downcast する契約）。
 #[test]
 fn l1_loss_mean_divides_in_f64_before_downcast_to_avoid_overflow() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -579,7 +569,7 @@ fn cross_entropy_target_out_of_range_not_matching_ignore_index_is_err() {
 }
 
 // =====================================================================
-// 9. CosineEmbedding 損失（イシュー #2167）
+// 9. CosineEmbedding 損失
 // =====================================================================
 
 // x1=[1,0]・x2=[0,1] は直交（cos=0）。y=1 → loss=1-0=1。
@@ -608,8 +598,7 @@ fn cosine_embedding_loss_negative_label_below_margin_is_zero() {
 
 // 同方向の極端な大きさのベクトル（`f32::MAX`）は cos ≈ 1 のはずで、
 // `y == 1` の損失（`1 - cos`）は 0 に近い有限値になるべき
-// （codex-review 指摘・PR #2286。`(m1 * m2).sqrt()` の中間積 overflow
-// 経路の回帰）。
+// （`(m1 * m2).sqrt()` の中間積 overflow 経路）。
 #[test]
 fn cosine_embedding_loss_extreme_magnitude_same_direction_stays_finite() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -628,7 +617,7 @@ fn cosine_embedding_loss_extreme_magnitude_same_direction_stays_finite() {
 
 // `NaN` を含む入力（`y == -1` の hinge 分岐）は損失も `NaN` を伝播
 // すべきで、`f64::max(0.0)` の NaN 消失により黙って 0 に潰れては
-// ならない（codex-review 指摘・PR #2286）。
+// ならない。
 #[test]
 fn cosine_embedding_loss_negative_label_nan_input_propagates_nan() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -723,7 +712,7 @@ fn cosine_embedding_loss_grad_matches_numeric_central_difference() {
 }
 
 // =====================================================================
-// 10. MarginRanking 損失（イシュー #2167）
+// 10. MarginRanking 損失
 // =====================================================================
 
 // raw = -y*(x1-x2)+margin = -1*(2-1)+0.5 = -0.5 → hinge 無効 → 0。
@@ -740,8 +729,7 @@ fn margin_ranking_loss_forward_matches_analytic_value() {
 }
 
 // `NaN` を含む入力は `raw` を `NaN` にし、損失も `NaN` を伝播すべきで、
-// `f64::max(0.0)` の NaN 消失により黙って 0 に潰れてはならない
-// （codex-review 指摘・PR #2286）。
+// `f64::max(0.0)` の NaN 消失により黙って 0 に潰れてはならない。
 #[test]
 fn margin_ranking_loss_nan_input_propagates_nan() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -822,7 +810,7 @@ fn margin_ranking_loss_grad_matches_numeric_central_difference() {
 }
 
 // =====================================================================
-// 11. TripletMargin 損失（イシュー #2167）
+// 11. TripletMargin 損失
 // =====================================================================
 
 // a=[0,0]・p=[1,0]（d_ap=1）・n=[0,4]（d_an=4）・margin=1 →
@@ -856,14 +844,11 @@ fn triplet_margin_loss_swap_selects_smaller_negative_distance() {
 
 // `swap` 有効時、`d_an`（anchor-negative 距離）が `inf`・`d_pn`
 // （positive-negative 距離）が有限だと、`d_neg` を係数付き和
-// `an_coeff·d_an + (1−an_coeff)·d_pn` で求める実装は `an_coeff=0.0`
-// でも `0.0 * inf = NaN` になり、有限な `d_pn` を選ぶべき `d_neg` が
-// NaN に汚染される欠陥があった（codex-review 指摘・PR #2286）。
-// `anchor` に `inf` を置くことで、`diff_an = anchor − negative` は
-// `inf` になる一方、`diff_pn = positive − negative`（anchor 非依存）
-// は有限のままという状況を作る。修正後は分岐で `d_neg = d_pn`
-// （有限）を選び、forward は `NaN` ではなく `inf`（`d_ap` も `inf`
-// になるため）を返し、backward も有限勾配を返す。
+// `an_coeff·d_an + (1−an_coeff)·d_pn` で求めると `an_coeff=0.0` でも
+// `0.0 * inf = NaN` になり、有限な `d_pn` を選ぶべき `d_neg` が汚染される。
+// `anchor` に `inf` を置くと `diff_an` は `inf`、`diff_pn`（anchor 非依存）は
+// 有限のまま。分岐で `d_neg = d_pn`（有限）を選び、forward は `NaN` ではなく
+// `inf`（`d_ap` も `inf`）、backward は有限勾配を返す。
 #[test]
 fn triplet_margin_loss_swap_infinite_an_finite_pn_does_not_produce_nan() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -892,9 +877,8 @@ fn triplet_margin_loss_swap_infinite_an_finite_pn_does_not_produce_nan() {
 // 有効な `p`（`p >= 1.0` 制約を満たす `p=1024`）と現実的な差分値
 // （`|diff_i| <= 3`）でも、素直な `Σ|v_i|^p` の計算は `|v_i|^p` 自体が
 // `f64` の範囲を超えて overflow し、`d_ap`/`d_an` が `inf` になって
-// `inf - inf = NaN` の損失・勾配を生む欠陥があった（codex-review 指摘・
-// PR #2286）。overflow-safe なスケール形（`p_norm_f64`）への修正で
-// forward・backward とも有限値を維持することを確認する。
+// `inf - inf = NaN` の損失・勾配を生む。overflow-safe なスケール形
+// （`p_norm_f64`）で forward・backward とも有限値を維持することを確認する。
 #[test]
 fn triplet_margin_loss_large_p_stays_finite_for_forward_and_backward() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -942,8 +926,7 @@ fn triplet_margin_loss_rejects_shape_mismatch() {
 }
 
 // `NaN` を含む入力は距離統計を `NaN` にし、損失も `NaN` を伝播すべきで、
-// `f64::max(0.0)` の NaN 消失により黙って 0 に潰れてはならない
-// （codex-review 指摘・PR #2286）。
+// `f64::max(0.0)` の NaN 消失により黙って 0 に潰れてはならない。
 #[test]
 fn triplet_margin_loss_nan_input_propagates_nan() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -1005,7 +988,7 @@ fn triplet_margin_loss_grad_matches_numeric_central_difference() {
 }
 
 // =====================================================================
-// 12. PoissonNLL 損失（イシュー #2167）
+// 12. PoissonNLL 損失
 // =====================================================================
 
 // log_input=true・x=0・t=1 → loss = exp(0) - 1*0 = 1。
@@ -1246,7 +1229,7 @@ fn nn_poisson_nll_loss_forward_matches_free_function_directly() {
 }
 
 // =====================================================================
-// 13. CTC 損失（イシュー #2168）
+// 13. CTC 損失
 // =====================================================================
 
 /// DP（`loss_ops::ctc_loss`）と独立に、全パス `c^t_max` を列挙して
@@ -1543,8 +1526,7 @@ fn ctc_loss_propagates_nan() {
 
 #[test]
 fn ctc_loss_unreachable_state_plus_infinite_log_prob_does_not_become_nan() {
-    // イシュー #2168 PR #2292 codex-review 指摘の再現ケース。`log_probs`
-    // は値検査しない契約（`+inf` を受け付ける）ため、到達不能状態
+    // `log_probs` は値検査しない契約（`+inf` を受け付ける）ため、到達不能状態
     // （累積対数確率 `-inf`）に `+inf` の emission が乗ると素朴な加算
     // `acc + lp` は `-inf + inf = NaN` になる。target=[1]・blank=0・
     // T=2（拡張ラベル列 `[blank, 1, blank]` は長さ 3 で `t_n=2` では
@@ -1552,8 +1534,7 @@ fn ctc_loss_unreachable_state_plus_infinite_log_prob_does_not_become_nan() {
     // 不可能にする）・frame1 の blank クラスを `+inf` にすると、
     // 状態 2（`ext[2]=blank`）の α 遷移が `acc(-inf) + lp(+inf)` を
     // 踏む。`eval::ctc_add_emission`（`crate::grad::ctc_loss_vjp` の
-    // α・β も共有）による修正後は到達不能状態を `-inf` のまま維持し
-    // `NaN` にならない。
+    // α・β も共有）は到達不能状態を `-inf` のまま維持し `NaN` にならない。
     let t_max = 2;
     let c = 2;
     let lp_data = [

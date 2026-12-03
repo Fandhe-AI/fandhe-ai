@@ -1,5 +1,5 @@
 //! 受け入れ条件「forward 実行時にテープへ演算が記録される」を直接検証
-//! する統合テスト（TASK-1.5a・イシュー #16）。
+//! する統合テスト。
 //!
 //! `Tape::len()` でノード数の増加・発生順記録を、`Var::to_tensor()` で
 //! 各演算の forward 値が naive 計算の期待値と一致することを確認する。
@@ -196,19 +196,11 @@ fn broadcast_add_bias_over_matrix() {
     assert_eq!(out.get(&[1, 2]).unwrap(), 36.0);
 }
 
-/// 7. `Tape::default()`（codex-review 第 19〜21 波・PR #403 の P1 是正で
-///    追加した compat 経路）が `Tape::new_with_ops(default_ops::naive_ops())`
-///    と同じ挙動（forward 演算が記録・実行できる）を持つこと。
-///
-///    **TASK-9.4（#411）での位置づけ**: このテストはもともと
-///    `crates/autodiff/tests/compat_sequential.rs`（`fandhe_ai_autodiff::compat`
-///    経由の統合テスト）にあったが、対象は `compat::Sequential`/
-///    `compat::array` ではなく `Tape::default()` 単体の挙動であるため、
-///    compat 層が `fandhe_ai::compat` へ移設された後も本ファイル（`autodiff`
-///    の公開 API のみを使う `Tape` 系テスト）に残置する。入力生成は
-///    `compat::array`（移設先: `fandhe_ai::compat::array`）ではなく
-///    `fandhe_ai_tensor_core::Tensor::new`（`autodiff` の直接の依存先）を直接使う
-///    よう置き換えた。
+/// 7. `Tape::default()`（compat 経路）が
+///    `Tape::new_with_ops(default_ops::naive_ops())` と同じ挙動（forward 演算が
+///    記録・実行できる）を持つこと。対象は `compat::Sequential` ではなく
+///    `Tape::default()` 単体のため、`autodiff` の公開 API だけを使う本ファイルに置く。
+///    入力生成は `fandhe_ai_tensor_core::Tensor::new` を直接使う。
 #[test]
 fn tape_default_records_and_evaluates_ops() {
     let tape = Tape::default();
@@ -233,7 +225,7 @@ fn dense_vec(t: &Tensor<f32>) -> Vec<f32> {
         .to_vec()
 }
 
-// --- view 系ノード（reshape / transpose。イシュー #1047・親 #1043） ---
+// --- view 系ノード（reshape / transpose） ---
 
 /// 8. `Var::reshape`/`Var::transpose` がテープへノードを 1 個ずつ追記
 ///    し、`to_tensor()` の値が期待どおりであることを検証する（受け入れ
@@ -264,9 +256,8 @@ fn reshape_and_transpose_record_single_node_each() {
 }
 
 /// 9. `reshape`/`transpose` が zero-copy（既存バッファの `Arc` 共有）で
-///    あることを実測する（イシュー #1047 の中核契約「中間バッファを
-///    持たない」の直接検証。`as_view_slice().as_ptr()` の一致でバッファ
-///    共有を確認する）。
+///    あることを実測する（中核契約「中間バッファを持たない」の直接検証。
+///    `as_view_slice().as_ptr()` の一致でバッファ共有を確認する）。
 #[test]
 fn reshape_and_transpose_share_underlying_buffer() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -362,8 +353,7 @@ fn transpose_axis_out_of_range_returns_shape_error() {
     ));
 }
 
-// --- permute / broadcast_to / expand / squeeze / unsqueeze / flatten
-// （イシュー #1597） ---
+// --- permute / broadcast_to / expand / squeeze / unsqueeze / flatten ---
 
 /// 14. `Var::permute`/`Var::broadcast_to`/`Var::squeeze`/
 ///     `Var::unsqueeze`/`Var::flatten` がテープへノードを 1 個ずつ
@@ -395,7 +385,7 @@ fn shape_ops_record_single_node_each() {
 }
 
 /// 15. `Var::permute` が zero-copy（既存バッファの `Arc` 共有）で
-///     あることを実測する（`transpose` 同種の検証。イシュー #1597）。
+///     あることを実測する（`transpose` 同種の検証）。
 #[test]
 fn permute_shares_underlying_buffer() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -563,7 +553,7 @@ fn flatten_invalid_range_returns_shape_error() {
 
 /// 24b. `flatten` が潰す軸区間の部分積オーバーフローを `checked_mul`
 ///      で検査し `ShapeError::ElementCountOverflow` を返すことを検証
-///      する（codex-review P1 是正の回帰: ゼロ長軸を含む形状
+///      する（ゼロ長軸を含む形状
 ///      `[0, usize::MAX, 2]` は総要素数自体は `0` で `Tensor::new` を
 ///      通過するが、`flatten(1, 2)` が潰す区間 `[usize::MAX, 2]` の
 ///      部分積は `checked_mul` なしでは debug panic・release ラップを
@@ -604,7 +594,7 @@ fn flatten_after_permute_is_non_contiguous_error() {
 }
 
 /// 26. `cat`／`stack` が 1 ノードとして記録されることを検証する
-///     （イシュー #1598。`cat` はコピーを伴う `push_eager`・`stack` は
+///     （`cat` はコピーを伴う `push_eager`・`stack` は
 ///     内部で `unsqueeze`〈`reshape` 委譲〉ノードを要素数分 push して
 ///     から `cat` するため、要素数 n の `stack` は n+1 ノード増える）。
 #[test]
@@ -627,8 +617,7 @@ fn cat_and_stack_record_expected_node_counts() {
 
 /// 27. `narrow`（および `split`／`chunk` の実体）がホスト値を持たない
 ///     view ノードとして記録され、入力と storage を共有する（zero-copy）
-///     ことを検証する（`reshape`／`transpose` と同型の契約。イシュー
-///     #1598）。
+///     ことを検証する（`reshape`／`transpose` と同型の契約）。
 #[test]
 fn narrow_records_view_node_and_shares_underlying_buffer() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -689,8 +678,7 @@ fn split_and_chunk_record_narrow_view_nodes() {
 }
 
 /// 29. `Var::cat`／`Var::stack`／`Var::narrow`／`Var::split`／
-///     `Var::split_with_sizes`／`Var::chunk` のエラー経路を網羅する
-///     （イシュー #1598）。
+///     `Var::split_with_sizes`／`Var::chunk` のエラー経路を網羅する。
 #[test]
 fn cat_stack_narrow_split_chunk_error_paths() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -754,7 +742,7 @@ fn cat_stack_narrow_split_chunk_error_paths() {
         AutodiffError::InvalidArgument(_)
     ));
 }
-/// 30. `where_cond`／`masked_fill`（イシュー #1637）が 1 ノードのみ
+/// 30. `where_cond`／`masked_fill` が 1 ノードのみ
 ///     追加する `push_eager`（実体化済み）ノードとして記録される
 ///     ことを検証する（`Op::Concat`／`Op::Softmax` と同型。view ノード
 ///     ではない）。
@@ -787,7 +775,7 @@ fn where_and_masked_fill_record_single_eager_node() {
     assert_eq!(filled.to_tensor().shape(), &[4]);
 }
 
-/// 31. `gather`／`scatter`／`scatter_add`（イシュー #1776）が
+/// 31. `gather`／`scatter`／`scatter_add` が
 ///     それぞれ 1 ノードのみ追加する `push_eager`（実体化済み）
 ///     ノードとして記録されることを検証する（`Op::Where`／
 ///     `Op::MaskedFill` と同型。view ノードではない）。
@@ -825,8 +813,8 @@ fn gather_and_scatter_record_single_eager_node() {
 }
 
 /// `Var::cumsum`／`cumprod` が単一の eager ノード（`Op::Cumsum`／
-/// `Op::Cumprod`）のみを記録することを確認する（イシュー #1731。
-/// `gather_and_scatter_record_single_eager_node` と同型）。
+/// `Op::Cumprod`）のみを記録することを確認する
+/// （`gather_and_scatter_record_single_eager_node` と同型）。
 #[test]
 fn cumsum_and_cumprod_record_single_eager_node() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -847,7 +835,7 @@ fn cumsum_and_cumprod_record_single_eager_node() {
     assert_eq!(cp.to_tensor().shape(), &[2, 3]);
 }
 
-/// 32. `sort`／`topk`（イシュー #1733）が 1 ノードのみ追加する
+/// 32. `sort`／`topk` が 1 ノードのみ追加する
 ///     `push_eager`（実体化済み）ノードとして記録され、`argsort` は
 ///     **ノードを追加しない**（非微分演算。`Op::Sort` を経由しない）
 ///     ことを検証する。
@@ -875,7 +863,7 @@ fn sort_topk_record_single_node_and_argsort_records_none() {
     );
 }
 
-/// 33. `one_hot`（**非微分演算**。イシュー #1755）が 1 ノードのみ
+/// 33. `one_hot`（**非微分演算**）が 1 ノードのみ
 ///     追加する `push_eager`（実体化済み）ノードとして記録される
 ///     ことを検証する（`Op::Gather`／`Sort`／`Topk` と同型）。
 #[test]
@@ -893,7 +881,7 @@ fn one_hot_records_single_eager_node() {
     assert_eq!(out.to_tensor().shape(), &[3, 3]);
 }
 
-/// 32. `unique`（イシュー #1734）が新規ノードを一切 tape に記録
+/// 32. `unique` が新規ノードを一切 tape に記録
 ///     しないこと（非微分・detached な `Tensor<f32>` を返す契約。
 ///     `docs/unique-facade-exposure-decision.md`）を検証する。
 ///     `gather`／`scatter` が「1 ノード追加」であるのに対し
@@ -955,7 +943,7 @@ fn unique_empty_input_returns_shape_zero() {
     assert_eq!(out.shape(), &[0]);
 }
 
-/// `Var::cast`（イシュー #1750）が `unique`／`argmax` と同型の非微分
+/// `Var::cast` が `unique`／`argmax` と同型の非微分
 /// 演算として、新規ノードを一切 tape に記録しないことを検証する
 /// （`docs/tensor-core-cast-design.md`）。
 #[test]
@@ -991,7 +979,7 @@ fn to_f32_is_identity_and_adds_no_node() {
     assert_eq!(y.to_tensor().host_slice().into_owned(), vec![1.0, 2.0]);
 }
 
-/// `Tape::var_from`（イシュー #1750）が [`Tape::var`] と同じく葉 1
+/// `Tape::var_from` が [`Tape::var`] と同じく葉 1
 /// ノードのみを追加することを検証する（`gather`／`scatter` の「1
 /// ノード追加」と同型・非 f32 dtype からの登録という点のみが差分）。
 #[test]
@@ -1012,7 +1000,7 @@ fn var_from_records_a_single_leaf_node() {
     );
 }
 
-/// `interpolate`（イシュー #1757）が 1 ノードのみ追加する
+/// `interpolate` が 1 ノードのみ追加する
 /// `push_eager`（実体化済み）ノードとして記録されることを検証する
 /// （`Op::Gather`／`Op::Pad` と同型。view ノードではない）。
 #[test]
@@ -1032,7 +1020,7 @@ fn interpolate_records_single_eager_node() {
     assert_eq!(out.to_tensor().shape(), &[6]);
 }
 
-/// 35. `pad`（イシュー #1756）が 1 ノードのみ追加する `push_eager`
+/// 35. `pad` が 1 ノードのみ追加する `push_eager`
 ///     （実体化済み）ノードとして記録されることを検証する
 ///     （`Op::Gather`／`Op::Scatter` と同型。view ノードではない）。
 #[test]
@@ -1046,7 +1034,7 @@ fn pad_records_single_eager_node() {
     assert_eq!(padded.to_tensor().shape(), &[3, 3]);
 }
 
-/// 36. MaxPool2d／AvgPool2d／AdaptiveAvgPool2d（イシュー #1728）が
+/// 36. MaxPool2d／AvgPool2d／AdaptiveAvgPool2d が
 ///     1 ノードのみ追加する `push_eager`（実体化済み）ノードとして
 ///     記録されることを検証する（`Op::Gather`／`Pad` と同型。view
 ///     ノードではない）。

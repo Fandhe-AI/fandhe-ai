@@ -1,45 +1,32 @@
-//! `TransformerDecoderLayer` Module（イシュー #2165。親 #2131。#2068
-//! の対）。
+//! `TransformerDecoderLayer` Module（`nn::transformer_encoder_layer` の対）。
 //!
-//! **設計方針（新規 `Op`／`BackendOps` メソッド／VJP／カーネルを追加
-//! しない。`nn::transformer_encoder_layer`（#2068）と同型）**:
-//! self-attention・cross-attention（いずれも
-//! [`crate::nn::MultiheadAttention`]）・LayerNorm（[`crate::nn::LayerNorm`]）・
-//! FFN（`nn::Linear` 2 層 + 活性化）・residual 加算（[`crate::var::Var::add`]）
-//! のすべてを既存の `Var` 演算・既存 `nn` 部品の合成として組み立てる。
-//! VJP は各構成演算の VJP 合成として自動的に成立し、バックエンド間
-//! 数値一致もこれら既存演算の parity 契約にそのまま帰着する。
+//! **設計方針（新規 `Op`／`BackendOps` メソッド／VJP／カーネルを追加しない）**: self-attention・
+//! cross-attention（いずれも [`crate::nn::MultiheadAttention`]）・LayerNorm（[`crate::nn::LayerNorm`]）・
+//! FFN（`nn::Linear` 2 層 + 活性化）・residual 加算（[`crate::var::Var::add`]）のすべてを既存の
+//! `Var` 演算・既存 `nn` 部品の合成として組み立てる。VJP は各構成演算の VJP 合成として自動的に成立し、
+//! バックエンド間数値一致もこれら既存演算の parity 契約にそのまま帰着する。
 //!
-//! **forward 順序（post-norm 固定。PyTorch `nn.TransformerDecoderLayer`
-//! の既定 `norm_first=False` と同じ）**:
-//! `x1 = norm1(tgt + self_attn(tgt, tgt, tgt))` →
-//! `x2 = norm2(x1 + multihead_attn(x1, memory, memory))` →
-//! `y = norm3(x2 + ffn(x2))`。`norm_first=True`（pre-norm）は対象外
-//! （`out-of-scope-tracking.md`）。
+//! **forward 順序（post-norm 固定。PyTorch `nn.TransformerDecoderLayer` の既定 `norm_first=False` と同じ）**:
+//! `x1 = norm1(tgt + self_attn(tgt, tgt, tgt))` → `x2 = norm2(x1 + multihead_attn(x1, memory, memory))` →
+//! `y = norm3(x2 + ffn(x2))`。`norm_first=True`（pre-norm）は対象外（`out-of-scope-tracking.md`）。
 //!
-//! **mask 極性の注意**: `tgt_mask`／`memory_mask` は本クレートの
-//! `MultiheadAttention` と同じ `true` = attend 規約（`nn/attention.rs`
-//! モジュール doc「mask 極性の注意」参照）であり、PyTorch
-//! `nn.TransformerDecoderLayer` の bool mask（`True` = blocked）とは
-//! **極性が逆**である。
+//! **mask 極性の注意**: `tgt_mask`／`memory_mask` は本クレートの `MultiheadAttention` と同じ
+//! `true` = attend 規約（`nn/attention.rs` モジュール doc「mask 極性の注意」参照）で、PyTorch
+//! `nn.TransformerDecoderLayer` の bool mask（`True` = blocked）とは**極性が逆**である。
 //!
-//! **対象外（PR 本文に記載・`out-of-scope-tracking.md`）**: pre-norm・
-//! Dropout 結線・`batch_first=False`・`tgt_key_padding_mask`／
-//! `memory_key_padding_mask`・facade 単体公開以外の拡張（`compat::Sequential::
-//! add_transformer_decoder_layer`。イシュー #2532 で公開済み）・
-//! `forward_host`（tape 不要推論経路。trait 既定のまま `Unsupported`
-//! fail-safe）・AMP 低精度（#2071）・KV キャッシュ（#2083／#2084）。
+//! **対象外（`out-of-scope-tracking.md`）**: pre-norm・Dropout 結線・`batch_first=False`・
+//! `tgt_key_padding_mask`／`memory_key_padding_mask`・facade 単体公開以外の拡張
+//! （`compat::Sequential::add_transformer_decoder_layer` は公開済み）・`forward_host`
+//! （tape 不要推論経路。trait 既定のまま `Unsupported` fail-safe）・AMP 低精度（#2071）・
+//! KV キャッシュ（#2083／#2084）。
 //!
-//! **入出力契約（rank-3・batch_first 固定）**: `tgt: [B, L, E]`・
-//! `memory: [B, S, E]`（`S` は `L` と異なってよい） → 出力 `[B, L, E]`
-//! （[`crate::nn::MultiheadAttention`] の既存契約を継承）。
+//! **入出力契約（rank-3・batch_first 固定）**: `tgt: [B, L, E]`・`memory: [B, S, E]`（`S` は `L` と
+//! 異なってよい） → 出力 `[B, L, E]`（[`crate::nn::MultiheadAttention`] の既存契約を継承）。
 //!
-//! **`Module` trait との関係**: `forward` は `tgt = memory = input`・
-//! mask なし・非 causal を表す（`nn/transformer_encoder_layer.rs` の
-//! 単一入力慣習を踏襲。§「単一入力の `Module::forward` の意味論」参照）。
-//! `supports_forward_host` は `false`。学習可能パラメータの認識には
-//! 専用の [`crate::nn::module::Module::as_transformer_decoder_layer`]
-//! フックを使う。
+//! **`Module` trait との関係**: `forward` は `tgt = memory = input`・mask なし・非 causal を表す
+//! （`nn/transformer_encoder_layer.rs` の単一入力慣習を踏襲。§「単一入力の `Module::forward` の
+//! 意味論」参照）。`supports_forward_host` は `false`。学習可能パラメータの認識には専用の
+//! [`crate::nn::module::Module::as_transformer_decoder_layer`] フックを使う。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 
@@ -58,8 +45,8 @@ use crate::var::Var;
 
 /// `self_attn`／`multihead_attn` の非既定 `MultiheadAttentionConfig`
 /// （`batch_first == false`・`kdim`/`vdim != d_model`）を拒否する
-/// 共通ゲート（イシュー #2163 の fail-closed 化と同じ理由:
-/// `residual = x + attn(..)` は `[B, L, E]` 同士の加算を前提とする）。
+/// 共通ゲート（fail-closed。`residual = x + attn(..)` は `[B, L, E]` 同士の
+/// 加算を前提とするため）。
 /// `who` はエラーメッセージ用のラベル（`"self_attn"`／`"multihead_attn"`）。
 fn reject_non_default_mha_config(
     attn: &MultiheadAttention,
@@ -99,10 +86,8 @@ type NormShapeTriple = [(Option<Vec<usize>>, Option<Vec<usize>>); 3];
 /// （`self_attn`／`multihead_attn` の `embed_dim` 一致検査後に呼ばれる
 /// 共通処理。`validate_layer_parameters`／`validate_layer_vars` から
 /// 使う）。`l1_bias`／`l2_bias` は `bias=false` 構築を許容するため
-/// `None` を受け付ける（codex-review 指摘・PR #2282: 従来
-/// `linear1.bias`／`linear2.bias` の shape が未検査だったため、
-/// `dim_feedforward`／`d_model` と食い違う bias でも構築が成功して
-/// いた）。`(dim_feedforward)` を返す。
+/// `None` を受け付ける。`linear1.bias`／`linear2.bias` の shape が
+/// `dim_feedforward`／`d_model` と食い違えば拒否する。`(dim_feedforward)` を返す。
 fn validate_ffn_and_norms(
     d_model: usize,
     l1_shape: &[usize],
@@ -251,7 +236,7 @@ fn validate_layer_vars<'t>(
     self_attn.q.weight.check_same_tape(&linear2.weight)?;
     // `linear1.bias`／`linear2.bias` は `LinearVars` の全 pub フィールドの
     // ため、`bind` を経由しない別 Tape・別形状の bias を literal 構築で
-    // 差し込めてしまう（codex-review 指摘・PR #2282）。weight と同じ
+    // 差し込めてしまう。weight と同じ
     // 「代表 weight と照合」方式（`MultiheadAttentionVars::new` 参照）で
     // Tape 一致を検査する。
     if let Some(b) = &linear1.bias {
@@ -955,8 +940,7 @@ mod tests {
     /// は `linear1.weight` の rank を検証してから軸へアクセスすべきで
     /// あり、rank-1／rank-0／rank-3 のいずれを渡しても panic せず
     /// `Err` を返す必要がある（`nn/transformer_encoder_layer.rs::
-    /// new_vars_rejects_non_rank2_linear1_weight` と同型の回帰。
-    /// codex-review／Cursor Bugbot 指摘・PR #2211）。
+    /// new_vars_rejects_non_rank2_linear1_weight` と同型の回帰）。
     #[test]
     fn new_vars_rejects_non_rank2_linear1_weight() {
         for bad_shape in [vec![D_MODEL], vec![], vec![D_MODEL, DIM_FF, 1]] {
@@ -1009,10 +993,9 @@ mod tests {
     }
 
     /// `TransformerDecoderLayerVars::new` は `linear1.bias`／
-    /// `linear2.bias` の `Tape` 一致を検証すべきである（codex-review
-    /// 指摘・PR #2282: 従来は weight のみ検査していたため、別 `Tape` の
-    /// bias を差し込んだ `LinearVars`〈全 pub フィールド〉が構築を
-    /// すり抜けていた）。
+    /// `linear2.bias` の `Tape` 一致を検証すべきである（weight のみの検査では、
+    /// 別 `Tape` の bias を差し込んだ `LinearVars`〈全 pub フィールド〉が構築を
+    /// すり抜ける）。
     #[test]
     fn new_vars_rejects_linear1_bias_on_different_tape() {
         let tape = Tape::new();
@@ -1093,9 +1076,8 @@ mod tests {
         }
     }
 
-    /// `linear1.bias`／`linear2.bias` の形状不一致（codex-review 指摘・
-    /// PR #2282。従来は `validate_ffn_and_norms` が bias の shape を
-    /// 検査していなかった）。
+    /// `linear1.bias`／`linear2.bias` の形状不一致
+    /// （`validate_ffn_and_norms` が bias の shape も検査する）。
     #[test]
     fn new_vars_rejects_linear1_bias_shape_mismatch() {
         let tape = Tape::new();
