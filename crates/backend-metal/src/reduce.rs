@@ -1,40 +1,25 @@
-//! f32 `sum` reduction（全要素・単一軸。`torch.sum` 相当。イシュー
-//! #1895・親イシュー #1894）に加え、argmax／argmin（イシュー #1951）・
-//! `min`（イシュー #2155）の起動 API（実行時コンパイル・パイプライン
-//! 保持・実行）。
+//! f32 `sum` reduction（全要素・単一軸。`torch.sum` 相当）に加え、argmax／argmin・`min` の
+//! 起動 API（実行時コンパイル・パイプライン保持・実行）。
 //!
-//! `crate::scan::MetalScan` と同じ構成方針を踏襲する:
-//! [`MetalReduce::new`] が `shaders/reduce.metal`
-//! （`reduce_sum_all_chunk_f32`／`reduce_sum_all_finalize_f32`／
-//! `reduce_sum_axis_f32`）を実行時コンパイルしてパイプラインを保持し、
-//! [`MetalReduce::run_sum_all_f32`]／[`MetalReduce::run_sum_axis_f32`]
-//! へホスト側スライスを渡すだけでバッファ確保・ディスパッチ・readback
-//! を内部で完結できる。
+//! `crate::scan::MetalScan` と同じ構成: [`MetalReduce::new`] が `shaders/reduce.metal`
+//! （`reduce_sum_all_chunk_f32`／`reduce_sum_all_finalize_f32`／`reduce_sum_axis_f32`）を
+//! 実行時コンパイルしてパイプラインを保持し、[`MetalReduce::run_sum_all_f32`]／
+//! [`MetalReduce::run_sum_axis_f32`] へホスト側スライスを渡すだけでバッファ確保・
+//! ディスパッチ・readback を内部で完結できる。
 //!
-//! **数値契約**（`fandhe_ai_backend_cpu::reduction::sum` の 2 段構成
-//! 〈全要素: チャンク内逐次 → チャンク間逐次〉／単一 lane 逐次〈単一
-//! 軸〉を binary64 ソフトウェアエミュレーションで逐語再現し CPU 参照
-//! 実装と bit 完全一致する契約）は `shaders/reduce.metal` 冒頭コメント
-//! および `crate::reduce_model` doc が正。
+//! **数値契約**: `fandhe_ai_backend_cpu::reduction::sum` の 2 段構成（全要素: チャンク内逐次 →
+//! チャンク間逐次）／単一 lane 逐次（単一軸）を binary64 ソフトウェアエミュレーションで逐語再現し、
+//! CPU 参照実装と bit 完全一致する。正は `shaders/reduce.metal` 冒頭コメントと `crate::reduce_model`。
 //!
-//! **結線について**: 本モジュールは `MetalBackendOps::sum`
-//! （`ops.rs`）から `context_cache::cached_reduce` 経由で呼ばれる
-//! （イシュー #1896。`Var::sum`／`Var::mean`／`sum_dims`／`Op::Mean`
-//! 再計算・`TypedOps<f16|bf16>::sum` が到達する）。
+//! **結線**: `MetalBackendOps::sum`（`ops.rs`）から `context_cache::cached_reduce` 経由で呼ばれる
+//! （`Var::sum`／`Var::mean`／`sum_dims`／`Op::Mean` 再計算・`TypedOps<f16|bf16>::sum` が到達する）。
 //!
-//! `ops.rs::MetalBackendOps::sum` 側も起動前に `reduce_model::
-//! plan_reduce_all`／`plan_reduce_axis` を先出しして検査するが、本
-//! モジュール自身の検査（[`MetalReduce::run_sum_all_f32`]・
-//! [`MetalReduce::run_sum_axis_f32`] 内の `plan_reduce_all` 呼び出し・
-//! インライン検査）は「呼び出し元の検査結果を信頼しない」二重検査
-//! として維持する（`crate::scan::MetalScan` と同じ方針）。
-//! [`MetalReduce::run_sum_all_f32`] は `crate::reduce_model::
-//! plan_reduce_all` を呼んで検査する一方、[`MetalReduce::
-//! run_sum_axis_f32`] は既に `outer`／`axis_len`／`inner` へ分解済み
-//! の引数を受け取る都合上 `crate::reduce_model::plan_reduce_axis`
-//! （`shape`／`dim` 起点）は呼ばず、同等の検査（`checked_mul`・
-//! `u32::try_from` による `REDUCE_KERNEL_ARG_LIMIT` 相当の上限確認）
-//! をインラインで行う（`plan_reduce_axis` はテストからのみ参照）。
+//! `ops.rs` 側も起動前に `reduce_model::plan_reduce_all`／`plan_reduce_axis` で検査するが、
+//! 本モジュールは「呼び出し元の検査結果を信頼しない」二重検査として自身でも検査する
+//! （`crate::scan::MetalScan` と同じ）。`run_sum_all_f32` は `plan_reduce_all` を呼び、
+//! `run_sum_axis_f32` は `outer`／`axis_len`／`inner` へ分解済みの引数を受けるため
+//! `checked_mul`・`u32::try_from`（`REDUCE_KERNEL_ARG_LIMIT` 相当）の同等検査をインラインで行う
+//! （`plan_reduce_axis` はテストからのみ参照）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};

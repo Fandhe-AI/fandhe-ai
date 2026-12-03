@@ -1,5 +1,4 @@
-//! `MetalGemm::dispatch_strided_bias_act_prepared`（転置パターン別・stride
-//! 付き GEMM 入口。イシュー #1040）の実機テスト。
+//! `MetalGemm::dispatch_strided_bias_act_prepared`（転置パターン別・stride 付き GEMM 入口）の実機テスト。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!
@@ -14,30 +13,20 @@
 //! ```
 //!
 //! 検証項目:
-//! - NN/NT/TN/TT の 4 転置パターンで CPU 参照実装（`fandhe_ai_backend_cpu::
-//!   parity::matmul_reference_fma`）との統一複合判定（REQ-2）
-//! - NN 構成（`dispatch_bias_act_prepared` 経由）と本テストが直接呼ぶ
-//!   `dispatch_strided_bias_act_prepared`（`GemmStrides::nn` 相当）が
-//!   ビット完全一致すること（後方互換委譲の非後退確認）
-//! - `[B, M, K] @ [K, N]` の先頭次元 collapse（`MetalBackendOps::
-//!   gemm_collapsed_lhs`）が CPU 参照実装（バッチ次元ごとに独立 GEMM）と
-//!   一致すること
+//! - NN/NT/TN/TT の 4 転置パターンで CPU 参照実装（`parity::matmul_reference_fma`）との統一複合判定（REQ-2）
+//! - NN 構成（`dispatch_bias_act_prepared` 経由）と `dispatch_strided_bias_act_prepared`
+//!   （`GemmStrides::nn` 相当）がビット完全一致すること（後方互換委譲の非後退確認）
+//! - `[B, M, K] @ [K, N]` の先頭次元 collapse（`MetalBackendOps::gemm_collapsed_lhs`）が
+//!   CPU 参照実装（バッチ次元ごとに独立 GEMM）と一致すること
+//! - **本番選択ロジック（`tile::select_for_device`）× 全形状 × 転置 4 種**:
+//!   `production_select_matches_cpu_reference_for_all_shapes_and_transpose_patterns`／
+//!   `_for_n4096_cubic_shape`（E7/E8 は `CANDIDATES[9]`／`[10]` の明示指定のみで、本番構成は別途検証する）
 //!
-//! `MetalBackendOps::gemm_resident_lhs`／`gemm_resident_rhs` に転置 view を
-//! 渡した場合の「ホスト側転置コピー 0 回」確認は、`ops::
-//! RESIDENT_HOST_REPACK_COUNT` が `pub(crate)`（クレート境界外の本ファイル
-//! からは参照できない。`gemm::BIAS_ACT_FUSED_LAUNCH_COUNT` と同じ可視性
-//! 方針。`gemm_bias_act_parity.rs` コメント参照）のため、
-//! `crates/backend-metal/src/ops.rs` の `#[cfg(test)]` 内クレート内テスト
-//! （`gemm_resident_lhs_transposed_b_does_not_increment_repack_counter`）に
-//! 委ねる。本ファイルは数値一致のみを検証する。
-//! - **本番選択ロジック（`tile::select_for_device`）× 全形状 × 転置 4 種**
-//!   （イシュー #1304）: E2〜E4（#1289／#1295／#1300）はいずれも組み込み
-//!   不可（REJECT）と確定済みのため `tile::select` 系関数は不変だが、
-//!   本番構成そのものを転置パターン込みで検証するテストが従来存在
-//!   しなかった（E7/E8 は `CANDIDATES[9]`／`[10]` 明示指定のみ）。
-//!   `production_select_matches_cpu_reference_for_all_shapes_and_
-//!   transpose_patterns`／`_for_n4096_cubic_shape` がこの欠落を埋める
+//! `gemm_resident_lhs`／`gemm_resident_rhs` に転置 view を渡した場合の「ホスト側転置コピー 0 回」確認は、
+//! `ops::RESIDENT_HOST_REPACK_COUNT` が `pub(crate)` でクレート境界外の本ファイルから参照できない
+//! （`gemm_bias_act_parity.rs` と同じ方針）ため、`src/ops.rs` の `#[cfg(test)]` 内テスト
+//! （`gemm_resident_lhs_transposed_b_does_not_increment_repack_counter`）に委ねる。
+//! 本ファイルは数値一致のみを検証する。
 
 #![cfg(target_os = "macos")]
 
@@ -412,7 +401,7 @@ fn dispatch_strided_tiled_prepared_rejects_non_eight_divisible_shape_while_class
 /// `st.lda`/`st.ldb`（padded leading dimension）ではなく非パディング値
 /// （`dims.k`/`dims.n`）で読み出す誤りがあれば、パディング領域を読んで
 /// 結果が大きく崩れ `assert_parity` が確実に検出できるようにする
-/// （イシュー #1138 codex-review/Cursor Bugbot 指摘の回帰テスト）。
+/// （回帰テスト）。
 fn pad_dense_row_major(logical: &[f32], rows: usize, cols: usize, ld: usize) -> Vec<f32> {
     assert!(ld >= cols, "ld は cols 以上である契約");
     let mut out = vec![f32::MAX; rows * ld];
@@ -422,7 +411,7 @@ fn pad_dense_row_major(logical: &[f32], rows: usize, cols: usize, ld: usize) -> 
     out
 }
 
-/// イシュー #1138（codex-review P1・Cursor Bugbot 指摘の回帰）:
+/// 回帰テスト:
 /// `gemm_simdgroup_tiled` の非転置ロード分岐（staged・direct-load 両経路）
 /// が `st.lda`/`st.ldb`（`MatrixLayout::ld`。padded leading dimension を
 /// 許容する）を無視し `dims.k`/`dims.n`（非パディング論理次元）で device

@@ -47,7 +47,7 @@ fn f64_layer_norm_reference(
             let xhat = ((row[i] as f64 - mean) * rstd) as f32;
             // affine（`xhat*w+b`）は本体実装（MSL カーネルの `fma()`）と
             // 同じく `f32::mul_add` で明示的に融合する（`.claude/rules/
-            // coding-rust.md` の数値契約統一。codex-review 指摘: weight・
+            // coding-rust.md` の数値契約統一。weight・
             // bias を別々に丸めると両方指定時に相殺する入力で差が増幅される）。
             let wv = w.map_or(1.0f32, |w| w[i]);
             let bv = b.map_or(0.0f32, |b| b[i]);
@@ -175,7 +175,7 @@ fn layer_norm_extreme_eps_does_not_overflow() {
     }
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド）: 平均が偏差計算前
+/// 再現ケース: 平均が偏差計算前
 /// に `f32` 単一値へ丸められると、`2^24` 近傍で ULP が `2` になる領域
 /// （`[16777216, 16777218]`。真の平均 `16777217` が `f32` で表現不能）で
 /// 丸め誤差が出力へ伝播し、期待値 `[-1, 1]`（`eps=1e-5` は無視できる規模）
@@ -198,7 +198,7 @@ fn layer_norm_preserves_mean_precision_near_f32_epsilon_boundary() {
     }
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド）: `meanB - meanA`
+/// 再現ケース: `meanB - meanA`
 /// のような遠い有限値どうしの単純減算は、`[2^38, -2^38]` のような入力で
 /// `f32` の表現範囲（`|x| <= f32::MAX ≈ 3.4e38`）を超え `±inf` へ
 /// overflow しうる。CPU/CUDA（`f64` 演算）は有限値を返す前提のため、
@@ -219,9 +219,8 @@ fn layer_norm_large_opposite_sign_pair_stays_finite() {
     }
     // 期待値: mean=0（両者の厳密和が 0）・var=4e76・rstd ≈ 5e-39 と
     // なり、xhat ≈ dev_i * rstd（dev[0]=+2e38・dev[1]=-2e38）で
-    // out ≈ [+1, -1] に収束する。codex-review 指摘（P1・PR #1671）に
-    // 従い、独自のハードコード許容誤差ではなく `f64_layer_norm_reference`
-    // × `assert_parity`（REQ-2 統一複合判定）で突合する。
+    // out ≈ [+1, -1] に収束する。独自のハードコード許容誤差ではなく
+    // `f64_layer_norm_reference` × `assert_parity`（REQ-2 統一複合判定）で突合する。
     let expected = f64_layer_norm_reference(&x, None, None, 1e-5, 1, 2);
     assert_parity("layer_norm opposite_sign_pair", &out, &expected);
 }
@@ -248,7 +247,7 @@ fn layer_norm_deviation_overflow_case_stays_finite() {
     }
 }
 
-/// 退化ケース（codex-review が示唆）: 行の全要素が同一の巨大値
+/// 退化ケース: 行の全要素が同一の巨大値
 /// （`2e38`）の場合、真の分散は 0 で `rstd` は `eps` のみで決まる。
 /// `1/(scale*sqrt(...))` を単独の中間値として形成すると `eps` 疑似要素
 /// により overflow しうるため、要素ごとに `dev/scale` を計算する設計
@@ -267,14 +266,13 @@ fn layer_norm_constant_large_row_does_not_overflow() {
     for &v in &out {
         assert!(v.is_finite(), "expected finite layer_norm output, got {v}");
     }
-    // codex-review 指摘（P1・PR #1671）: 独自のハードコード許容誤差
-    // ではなく `f64_layer_norm_reference` × `assert_parity`（REQ-2
-    // 統一複合判定）で突合する。
+    // 独自のハードコード許容誤差ではなく `f64_layer_norm_reference` ×
+    // `assert_parity`（REQ-2 統一複合判定）で突合する。
     let expected = f64_layer_norm_reference(&x, None, None, 1e-5, 1, 2);
     assert_parity("layer_norm constant_large_row", &out, &expected);
 }
 
-/// codex-review 指摘の再現ケース（P1・PR #1671）: 通常分岐（subnormal
+/// 再現ケース: 通常分岐（subnormal
 /// domain に入らないケース）で `weight` を `xhat`（正規化値）より先に
 /// 乗じると、CPU/CUDA/ホスト参照実装の `fma(xhat, weight, bias)`
 /// （`xhat*weight` を無限精度で計算してから 1 回だけ丸めて `bias` を
@@ -422,7 +420,7 @@ fn backend_ops_layer_norm_matches_cpu_reference_across_shapes() {
     }
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド 1 件目）: 行の全
+/// 再現ケース: 行の全
 /// 要素が同一値（非 2 冪長・`hidden=3`）の場合、真の偏差は厳密に 0 に
 /// なるべきだが、平均を「ホストが事前丸めした `inv_n`〈`1/hidden`〉を
 /// `sum` へ乗算して doubled-float 化する」実装では `inv_n` 自身の丸め
@@ -442,9 +440,8 @@ fn layer_norm_uniform_row_non_power_of_two_hidden_matches_zero_deviation() {
         let out = layer_norm
             .run_layer_norm_f32(&ctx, &x, None, None, 1e-5, 1, hidden)
             .expect("run_layer_norm_f32 must succeed");
-        // codex-review 指摘（P1・PR #1671）: 独自のハードコード許容誤差
-        // ではなく `f64_layer_norm_reference` × `assert_parity`（REQ-2
-        // 統一複合判定）で突合する。
+        // 独自のハードコード許容誤差ではなく `f64_layer_norm_reference` ×
+        // `assert_parity`（REQ-2 統一複合判定）で突合する。
         let expected = f64_layer_norm_reference(&x, None, None, 1e-5, 1, hidden);
         assert_parity(
             &format!("layer_norm uniform_row hidden={hidden}"),
@@ -453,12 +450,10 @@ fn layer_norm_uniform_row_non_power_of_two_hidden_matches_zero_deviation() {
         );
     }
 
-    // codex-review・Cursor Bugbot 指摘の完全再現ケース（`mean` を
-    // Newton 近似逆数との積〈`sum * recip(hidden)`〉で求めていた旧実装
-    // では `hidden=49` の一様行で `x - mean` に約 -1.407e14 という巨大な
-    // 残差が生じ `weight`／`bias` なしの出力が約 -1 になっていた。
-    // `ln_f64_div`〈正しく丸めた除算〉への置き換え後は `x == mean` と
-    // なり偏差は厳密に 0 になるはず）。
+    // 再現ケース（`mean` を Newton 近似逆数との積〈`sum * recip(hidden)`〉で求めると
+    // `hidden=49` の一様行で `x - mean` に約 -1.407e14 という巨大な残差が生じ、
+    // `weight`／`bias` なしの出力が約 -1 になる。`ln_f64_div`〈正しく丸めた除算〉では
+    // `x == mean` となり偏差は厳密に 0 になるはず）。
     let hidden = 49usize;
     let x = vec![1e30f32; hidden];
     let out = layer_norm
@@ -478,7 +473,7 @@ fn layer_norm_uniform_row_non_power_of_two_hidden_matches_zero_deviation() {
     );
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド 2 件目）: `eps=0`
+/// 再現ケース: `eps=0`
 /// かつ行の全要素が同一値（真の分散も 0）の退化ケースでは、CPU/CUDA・
 /// ホスト参照実装が `rstd = 1/sqrt(0+0) = inf`・`xhat = 0 * inf = NaN`
 /// という NaN 伝播契約を持つ。是正前の Metal 実装は `dev == 0.0` だけで
@@ -504,7 +499,7 @@ fn layer_norm_zero_eps_degenerate_row_propagates_nan() {
     );
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド）: `eps > 0` かつ
+/// 再現ケース: `eps > 0` かつ
 /// 真の分散も 0 の退化ケース（行の全要素が同一値。例 `x=[1,1]`）で
 /// `weight` が非有限（`NaN`／`inf`）の場合、CPU/CUDA・ホスト参照実装は
 /// `xhat=0` を `weight` と `mul_add` するため `0*NaN=NaN`・`0*inf=NaN`
@@ -548,14 +543,13 @@ fn layer_norm_positive_eps_degenerate_row_stays_finite_near_zero() {
     for &v in &out {
         assert!(v.is_finite(), "expected finite output, got {v}");
     }
-    // codex-review 指摘（P1・PR #1671）: 独自のハードコード許容誤差
-    // ではなく `f64_layer_norm_reference` × `assert_parity`（REQ-2
-    // 統一複合判定）で突合する。
+    // 独自のハードコード許容誤差ではなく `f64_layer_norm_reference` ×
+    // `assert_parity`（REQ-2 統一複合判定）で突合する。
     let expected = f64_layer_norm_reference(&x, None, None, 1e-5, 1, 2);
     assert_parity("layer_norm positive_eps_degenerate_row", &out, &expected);
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド 2 件目）: `eps` が
+/// 再現ケース: `eps` が
 /// `x` に比べて極端に大きい行（`x=[1e-20,-1e-20]`・`eps=1e38`）では、
 /// 是正前の `row_scale`（`x` の `maxabs` のみから決定）だと `eps` 疑似
 /// 要素 `sqrt(eps)*sqrt(hidden)/row_scale` 自体が `f32` の表現範囲を
@@ -583,18 +577,15 @@ fn layer_norm_tiny_x_huge_eps_stays_finite_and_nonzero() {
         out[0].abs() > 1e-3,
         "expected non-degenerate-zero output (row_scale must account for eps), got {out:?}"
     );
-    // codex-review 指摘（P1・PR #1671。この極端値ケース専用の
-    // ハードコード許容誤差 `2e-2`〈相対誤差にして約 20%〉は REQ-2
-    // 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉より
-    // 大幅に緩く、統一判定では不合格となる出力も見逃しうる。他の
-    // テスト（本ファイル冒頭の `assert_layer_norm_parity` 等）と同じ
-    // `f64_layer_norm_reference` × `assert_parity` に統一する。
+    // この極端値ケースでも、REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉より
+    // 緩いハードコード許容誤差は不合格の出力を見逃しうるため、他のテスト
+    // （冒頭の `assert_layer_norm_parity` 等）と同じ
+    // `f64_layer_norm_reference` × `assert_parity` で突合する。
     let expected = f64_layer_norm_reference(&x, Some(&w), None, 1e38, 1, 2);
     assert_parity("layer_norm tiny_x_huge_eps", &out, &expected);
 }
 
-/// codex-review 指摘の再現ケース（P1・PR #1671 2 回目のラウンド。
-/// イシュー #1596）: `xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・
+/// 再現ケース: `xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・
 /// `bias=-1` のように、affine（`x̂·w+b`）の積と加数の指数が大きく
 /// 乖離する入力では、素朴な「`f64` へ丸めてから `f32` へ narrow する」
 /// 二段階丸めがハードウェア FMA（`f32::mul_add`）と異なる値（`+inf`
@@ -613,7 +604,7 @@ fn layer_norm_affine_overflow_boundary_matches_hardware_fma_not_double_rounding(
     let layer_norm = MetalLayerNorm::new(&ctx).expect("LayerNorm パイプラインの構築に失敗した");
 
     // 平均 0・分散 256（rstd = 1/16）となるよう構成した 16 要素の行
-    // （codex-review 指摘の再現データそのもの）。`xhat[0] = 31/16` が
+    // （再現データ）。`xhat[0] = 31/16` が
     // 丸め無しで厳密に成立する。
     let x: Vec<f32> = vec![
         31.0, -31.0, 31.0, -31.0, 11.0, -11.0, 2.0, -2.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -660,7 +651,7 @@ fn layer_norm_affine_overflow_boundary_matches_hardware_fma_not_double_rounding(
     assert_parity("layer_norm affine_overflow_boundary", &gpu_out, &expected);
 }
 
-/// codex-review 指摘の再現ケース（P1・#1671 スレッド 1 件目）: `hidden`
+/// 再現ケース: `hidden`
 /// が `2^24`（`(float)hidden` が丸め無しで表現できる上限）を超える
 /// 軸長は、平均計算の `(float)hidden` 直接変換が最近接偶数丸めで真の
 /// 除数とずれるため、起動前検証（`validate_hidden_exact_f32`）で

@@ -1,34 +1,23 @@
-//! 累積和／累積積（`torch.cumsum`／`torch.cumprod` 相当。イシュー
-//! #1740・親イシュー #1731）の起動 API（実行時コンパイル・パイプライン
-//! 保持・実行）。
+//! 累積和／累積積（`torch.cumsum`／`torch.cumprod` 相当）の起動 API（実行時コンパイル・
+//! パイプライン保持・実行）。
 //!
-//! `gather_scatter.rs::MetalGatherScatter` と同じ構成方針を踏襲する:
-//! [`MetalScan::new`] が `shaders/scan.metal`（`cumsum_f32`／
-//! `cumprod_f32`）を実行時コンパイルしてパイプラインを保持し、
-//! [`MetalScan::run_cumsum_f32`]／[`MetalScan::run_cumprod_f32`] へ
-//! ホスト側スライスを渡すだけでバッファ確保・ディスパッチ・readback を
-//! 内部で完結できる。`ops.rs::MetalBackendOps::cumsum`／`cumprod` から
-//! 呼ばれる。
+//! `gather_scatter.rs::MetalGatherScatter` と同じ構成: [`MetalScan::new`] が `shaders/scan.metal`
+//! （`cumsum_f32`／`cumprod_f32`）を実行時コンパイルしてパイプラインを保持し、
+//! [`MetalScan::run_cumsum_f32`]／[`MetalScan::run_cumprod_f32`] へホスト側スライスを渡すだけで
+//! バッファ確保・ディスパッチ・readback を内部で完結できる。`ops.rs::MetalBackendOps::cumsum`／`cumprod`
+//! から呼ばれる。
 //!
-//! **数値契約**（lane ごとの binary64 ソフトウェアエミュレーション
-//! アキュムレータ逐次計算・CPU 参照実装と bit 完全一致）は
-//! `shaders/scan.metal` 冒頭コメントおよび `fandhe_ai_tensor_core::
-//! BackendOps::cumsum`／`cumprod` doc が正。
+//! **数値契約**（lane ごとの binary64 ソフトウェアエミュレーション・アキュムレータ逐次計算で
+//! CPU 参照実装と bit 完全一致）は `shaders/scan.metal` 冒頭コメントと
+//! `fandhe_ai_tensor_core::BackendOps::cumsum`／`cumprod` doc が正。
 //!
-//! 呼び出し元 `ops.rs` が `reduce_out_shape` で `dim` を検査してから
-//! `.contiguous()` で稠密化した `outer`／`axis_len`／`inner` を渡す
-//! 契約のため、本モジュールは `run_gather_f32` を直接呼び出す経路でも
-//! 安全なよう、`lanes`／`numel` の `u32` 収容・スライス実長の整合を
-//! 独立に検証する（`unique.rs::MetalUnique::run_unique_f32` と同じ
-//! 「呼び出し元の検査結果を信頼しない」二重検査方針。`u32` 上限超過を
-//! `Unsupported`（ホストフォールバック）として扱う正規の判定は
-//! 呼び出し元 `ops.rs` が `scan_model::plan_scan` で本モジュールに
-//! 入る前に行うため、ここでの失敗は内部契約違反の扱いとなる
-//! 〈PR #1849 Cursor Bugbot 指摘の是正〉。既存の
-//! [`crate::error::MetalError::InvalidGatherScatterShape`] を再利用する
-//! ——`unique.rs` も同じ variant を shape 検証エラーの汎用表現として
-//! 再利用しており、本モジュール専用の新 variant を追加しない最小差分
-//! 方針。`.claude/rules/security.md` A08）。
+//! 呼び出し元 `ops.rs` は `reduce_out_shape` で `dim` を検査し、`.contiguous()` で稠密化した
+//! `outer`／`axis_len`／`inner` を渡す。本モジュールはそれを信頼せず、`lanes`／`numel` の `u32` 収容と
+//! スライス実長の整合を独立に検証する（`unique.rs::MetalUnique::run_unique_f32` と同じ二重検査方針。
+//! `u32` 上限超過を `Unsupported`（ホストフォールバック）とする正規の判定は `ops.rs` が
+//! `scan_model::plan_scan` で行うため、ここでの失敗は内部契約違反）。エラーは既存の
+//! [`crate::error::MetalError::InvalidGatherScatterShape`] を再利用する（`unique.rs` と同じく
+//! 専用 variant を増やさない。`.claude/rules/security.md` A08）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};

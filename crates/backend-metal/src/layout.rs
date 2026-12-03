@@ -1,4 +1,4 @@
-//! GEMM 入口へ渡す 2 次元ビューの分類・先頭次元 collapse（イシュー #1040）。
+//! GEMM 入口へ渡す 2 次元ビューの分類・先頭次元 collapse。
 //!
 //! `crate::gemm::MetalGemm` の strided 入口（`dispatch_strided_bias_act_prepared`）
 //! が受け取る `MatrixLayout`（転置有無・leading dimension）を、
@@ -7,19 +7,17 @@
 //! `cfg(target_os = "macos")` を付けず Linux（本実装環境・CI）でも
 //! 単体テストが回るようにしてある（`lib.rs` の cfg 境界方針参照）。
 //!
-//! 背景: 学習ループの VJP（`crates/autodiff/src/grad.rs` の
-//! `Op::LinearResident` 分岐）は `transpose2d(upstream)` で作った転置
-//! view を `ops.rs::MetalBackendOps::gemm_resident_lhs` へ渡すが、従来は
-//! `Tensor::contiguous()` でホスト側の転置コピー（repack）を経由していた。
-//! 本モジュールは、行優先／列優先いずれの 2 次元 view も
-//! `classify_2d` で判別し、転置コピーなしに GPU カーネルへ渡せる形
+//! 学習ループの VJP（`crates/autodiff/src/grad.rs` の `Op::LinearResident` 分岐）は
+//! `transpose2d(upstream)` で作った転置 view を `ops.rs::MetalBackendOps::gemm_resident_lhs` へ
+//! 渡す。本モジュールは、行優先／列優先いずれの 2 次元 view も
+//! `classify_2d` で判別し、ホスト側の転置コピー（repack）なしに GPU カーネルへ渡せる形
 //! （`ld`・`transposed` フラグ）へ変換する。`[B, …, M, K]` のような
 //! 先頭次元も `collapse_leading_dims` で `[B*…*M, K]` へ畳み、rank-2 GEMM
 //! 入口をそのまま再利用できるようにする（バッチ matmul の公開 API 化は
 //! 別イシュー。本モジュールは非公開の内部ヘルパに留める）。
 
-/// 転置パターン（NN/NT/TN/TT）。`#1037`（タイル構成のテーブル駆動選択）が
-/// タイル表のキーとして利用できるよう `Copy + Eq + Hash` にしてある。
+/// 転置パターン（NN/NT/TN/TT）。タイル表のキーとして利用できるよう
+/// `Copy + Eq + Hash` にしてある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransposePattern {
     /// A・B ともに行優先 contiguous（既存 `gemm_simdgroup_tiled` 高速経路）。
@@ -73,7 +71,7 @@ pub struct MatrixLayout {
 /// - 列優先（転置 view。`strides == [1, ld]` かつ `ld >= rows`）→
 ///   `transposed = true`
 /// - 上記いずれでもない（stride 0 のブロードキャスト・負 stride・
-///   rank != 2 等）→ `None`（呼び出し元は従来の `contiguous()` へ
+///   rank != 2 等）→ `None`（呼び出し元は `contiguous()` へ
 ///   フォールバックする）
 ///
 /// `rows == 0 || cols == 0`（空次元）は `ld` の下限検査を満たせないため
@@ -186,30 +184,19 @@ pub fn required_span(layout: &MatrixLayout) -> Option<usize> {
         .checked_add(minor)
 }
 
-/// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked`
-/// が weight（GEMM 出力 `[m, n]`）と bias（縮約結果 `[n]`）を同一 `out`
-/// バッファへ書く前に呼ぶ、範囲検証の純関数版（PR #1659 codex-review
-/// P1 是正）。`ops.rs` は `cfg(target_os = "macos")` だが本関数は
-/// `objc2` 系 FFI に触れない純粋な範囲計算のため、`pad`/`tile`/本
-/// モジュールの他関数と同じ設計判断で cfg を付けず Linux（本実装
-/// 環境・CI）でも単体テストが回るようにしてある。
+/// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked` が weight（GEMM 出力 `[m, n]`）と
+/// bias（縮約結果 `[n]`）を同一 `out` バッファへ書く前に呼ぶ、範囲検証の純関数版。
+/// `objc2` 系 FFI に触れない純粋な範囲計算のため、`pad`/`tile` と同じく cfg を付けず Linux でも単体テストが回る。
 ///
-/// 検証項目（いずれも `checked_mul`/`checked_add` でオーバーフロー
-/// 安全）:
-/// 1. `m * n` のオーバーフロー、`out_offset + m*n` のオーバーフロー・
-///    `out_numel` 超過（weight 書き込み範囲）
-/// 2. `bias` が `Some((bias_offset, bn))` の場合、`bn == n`・
-///    `bias_offset + bn` のオーバーフロー・`out_numel` 超過（bias
-///    書き込み範囲）
-/// 3. **weight 範囲 `[out_offset, out_offset+m*n)` と bias 範囲
-///    `[bias_offset, bias_offset+bn)` の重複禁止**（従来欠落していた
-///    検証。例: `a` が単位行列・`out_offset=0`・`bias=Some((0, n))` は
-///    weight・bias 両範囲が `[0, n)` で完全に重なり、bias の書き込みが
-///    weight の一部を無言で上書きする。`m == 0` または `n == 0`
-///    （空次元）は範囲自体が空集合になるため重複判定から除外する）。
+/// 検証項目（いずれも `checked_mul`/`checked_add` でオーバーフロー安全）:
+/// 1. `m * n` のオーバーフロー、`out_offset + m*n` のオーバーフロー・`out_numel` 超過（weight 書き込み範囲）
+/// 2. `bias` が `Some((bias_offset, bn))` の場合、`bn == n`・`bias_offset + bn` のオーバーフロー・
+///    `out_numel` 超過（bias 書き込み範囲）
+/// 3. **weight 範囲 `[out_offset, out_offset+m*n)` と bias 範囲 `[bias_offset, bias_offset+bn)` の重複禁止**
+///    （例: `a` が単位行列・`out_offset=0`・`bias=Some((0, n))` は両範囲が `[0, n)` で重なり、bias の書き込みが
+///    weight を無言で上書きする）。`m == 0` または `n == 0` は範囲が空集合なので重複判定から除外する。
 ///
-/// 呼び出し元は返り値の `Err` をそのまま伝播すればよい（`BackendError::
-/// InvalidArgument`）。
+/// 呼び出し元は返り値の `Err`（`BackendError::InvalidArgument`）をそのまま伝播すればよい。
 pub fn validate_gemm_bias_write_ranges(
     m: usize,
     n: usize,
@@ -265,7 +252,7 @@ pub fn validate_gemm_bias_write_ranges(
     Ok(())
 }
 
-/// 常駐 Conv2d backward（イシュー #4514）が 1 回の `ctx.encode` に積む `gemm_bias_grad_reduce_f32`
+/// 常駐 Conv2d backward が 1 回の `ctx.encode` に積む `gemm_bias_grad_reduce_f32`
 /// 群の範囲検証（純関数。`gemm.rs::encode_bias_grad_reduces_with_offsets` が最初の encode より前に
 /// 呼ぶ。OWASP A03・REQ-8）。
 ///
@@ -342,53 +329,25 @@ pub fn validate_bias_grad_reduce_calls(
     Ok(())
 }
 
-/// bias 勾配（`Op::LinearResident` の VJP における `g` の行方向和）の
-/// ホスト参照実装（イシュー #1566）。GPU カーネル
-/// `shaders/gemm.metal::gemm_bias_grad_reduce_f32` の正しさを検証する
-/// 基準（REQ-2 統一複合判定。下記「数値方式」参照）、および
-/// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_
-/// tracked` の NN/TT・分類不能形状フォールバック経路（GPU ディスパッチ
-/// を経由しない）の両方から使う。
+/// bias 勾配（`Op::LinearResident` の VJP における `g` の行方向和）のホスト参照実装。
 ///
-/// `autodiff::eval::reduce_bias_grad_rows`（`grad::reduce_to_shape` の
-/// rank-2→rank-1 特殊ケース）と**アルゴリズム的に同一**（行 `0..rows`
-/// 昇順・`f64` アキュムレータで蓄積し最後に 1 回だけ `f32` へ
-/// downcast。下記「数値方式」参照）だが、`backend-metal` は
-/// `autodiff` に依存できない（クレート依存方向: `autodiff` →
-/// `backend-metal` の逆方向はない）ため独立実装する。両実装の bit
-/// 完全一致は実機 `#[ignore]` テスト（`docs/backend-metal-command-
-/// batching-design.md` §10 実装記録参照）で確認する。
+/// GPU カーネル `shaders/gemm.metal::gemm_bias_grad_reduce_f32` の検証基準（REQ-2 統一複合判定）で、
+/// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked` の NN/TT・分類不能形状
+/// フォールバック経路からも使う。`autodiff::eval::reduce_bias_grad_rows` と同一アルゴリズムだが、
+/// `backend-metal` は `autodiff` に依存できないため独立実装する
+/// （bit 完全一致は実機 `#[ignore]` テストで確認。`docs/backend-metal-command-batching-design.md` §10）。
 ///
-/// **数値方式（2026-09-12 ユーザー承認 A・PR #1659 codex-review 是正の
-/// 最終形）**: `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64`
-/// アキュムレータで統一する」規約（イシュー #1102・PR #1120）に従う。
-/// GPU カーネル（`gemm_bias_grad_reduce_f32`。Metal は `double` 型
-/// 非対応）は IEEE 754 binary64 の逐次加算を 64bit 整数演算でソフト
-/// ウェアエミュレートし（ホスト側逐語モデル `crate::soft_f64`）、本
-/// 関数と同じ演算列（`0.0` から行 `0..rows` 昇順に加算し最後に 1 回
-/// `f32` へ downcast）を辿るため、結果は **bit 完全一致**する（NaN の
-/// み payload がハードウェア依存のためクラス一致。`docs/backend-metal-
-/// command-batching-design.md` §10.14）。NN/TT フォールバック経路は
-/// ホスト側で本関数のみを使うため、こちらも bit 完全一致。
+/// **数値方式**: `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64` アキュムレータで統一する」に従う。
+/// GPU カーネル（Metal は `double` 非対応）は binary64 の逐次加算を 64bit 整数演算でソフトウェア
+/// エミュレートし（ホスト側逐語モデル `crate::soft_f64`）、本関数と同じ演算列
+/// （`0.0` から行 `0..rows` 昇順に加算し、最後に 1 回 `f32` へ downcast）を辿るため **bit 完全一致**する
+/// （NaN のみ payload がハードウェア依存のためクラス一致。§10.14）。
 ///
-/// `data` は `g` を [`classify_2d`] で分類した [`MatrixLayout`]
-/// （`rows`/`cols`/`ld`/`transposed`）が示す添字式（本モジュール冒頭
-/// doc「添字式」参照）に従って読む。
-///
-/// 呼び出し前に [`required_span`]（`checked_mul`/`checked_add` による
-/// オーバーフロー安全な最小バッファ長算出。`crate::gemm::
-/// validate_strided_dims` と同じ関数を再利用）で `data.len()` が
-/// レイアウトの要求範囲を満たすことを検証し、満たさない場合は
-/// `Err(BackendError::InvalidArgument)` を返す（PR #1659 codex-review
-/// P1 是正: 従来は `debug_assert!` 契約違反検知＋release ゼロ埋め
-/// フォールバックだったが、`pub fn` として任意の `data`/`layout` の
-/// 組み合わせを受理しうる以上、境界外読み取り・添字乗算の
-/// オーバーフローを事前検証で遮断する方が安全。検証を通過した後は
-/// ループ中のあらゆる `idx` が `required_span` 未満に収まることが
-/// `required_span` 自体の算出式から保証されるため、追加のオーバー
-/// フローチェックなしに直接インデックスできる）。`.claude/rules/
-/// coding-rust.md`「本番経路で `unwrap()`/`expect()` を使わない」は
-/// 型付き `Result` エラーで満たす。
+/// `data` は `g` を [`classify_2d`] で分類した [`MatrixLayout`] が示す添字式（本モジュール冒頭「添字式」）で読む。
+/// 呼び出し前に [`required_span`]（`crate::gemm::validate_strided_dims` と同じオーバーフロー安全な
+/// 最小バッファ長算出）で `data.len()` を検証し、不足なら `Err(BackendError::InvalidArgument)` を返す
+/// （`pub fn` は任意の `data`/`layout` を受理しうるため、境界外読み取り・添字乗算のオーバーフローを遮断する。
+/// 通過後の `idx` は `required_span` 未満に収まる。`.claude/rules/coding-rust.md` の `unwrap()` 禁止は型付き `Result` で満たす）。
 pub fn reduce_bias_grad_rows_host(
     data: &[f32],
     layout: &MatrixLayout,
@@ -407,8 +366,7 @@ pub fn reduce_bias_grad_rows_host(
         );
     }
     let (rows, cols, ld, transposed) = (layout.rows, layout.cols, layout.ld, layout.transposed);
-    // `rows == 1` は直接コピーし `0.0f32` へ加算しない（PR #1659
-    // codex-review P2 是正）: `eval::reduce_bias_grad_rows` doc の
+    // `rows == 1` は直接コピーし `0.0f32` へ加算しない: `eval::reduce_bias_grad_rows` doc の
     // 「`m == 1` の特殊扱い」と同じ理由で、`grad::reduce_to_shape` は
     // 既に `1` の軸を縮約しないため `-0.0` 等の符号付きゼロが保持
     // される一方、単純な `+=` 版は `0.0 + (-0.0) == +0.0` により
@@ -436,7 +394,7 @@ pub fn reduce_bias_grad_rows_host(
 }
 
 /// デバイス view の格納形と [`fandhe_ai_tensor_core::DeviceMatrixLayout`] から GEMM 入口の
-/// [`MatrixLayout`] を導出する純関数（イシュー #3220。`ops.rs` の
+/// [`MatrixLayout`] を導出する純関数（`ops.rs` の
 /// `gemm_fp32_strict_into_device_impl`／`gemm_resident_lhs_device_impl` から呼ばれる）。
 ///
 /// 格納形を `[r, c]`（行優先・`ld = c`）とし、`RowMajor` は
@@ -881,8 +839,7 @@ mod tests {
         );
     }
 
-    // イシュー #1566・PR #1659 codex-review P1 是正（2026-09-12 ユーザー
-    // 承認 A）: `reduce_bias_grad_rows_host` は `f64` アキュムレータで
+    // `reduce_bias_grad_rows_host` は `f64` アキュムレータで
     // 列ごとに蓄積するため（`autodiff::eval::reduce_bias_grad_rows` と
     // 同じ数値方式。クレート依存方向のため直接突合はできず、同一
     // アルゴリズムであることを手計算した期待値との一致で独立に確認
@@ -954,7 +911,7 @@ mod tests {
         assert!(got[1].is_nan());
     }
 
-    // PR #1659 codex-review P2 是正の回帰テスト（`reduce_bias_grad_rows_host`
+    // 回帰テスト（`reduce_bias_grad_rows_host`
     // doc「`rows == 1` は直接コピー」）: `rows == 1` の単純な `+=` 版
     // （`0.0f32 + (-0.0f32) == +0.0f32`）だと符号付きゼロが失われる
     // ことを直接検知する。転置 view（`transposed: true`）でも同じ
@@ -993,8 +950,7 @@ mod tests {
         assert!(!got_t[1].is_sign_negative());
     }
 
-    // PR #1659 codex-review P1 是正の回帰テスト: 空 `data` と最小 `MatrixLayout`
-    // （codex-review 指摘の具体例そのもの）を渡すと、契約違反検知が debug
+    // 回帰テスト: 空 `data` と最小 `MatrixLayout` を渡すと、契約違反検知が debug
     // ビルドの panic ではなく型付き `Err(BackendError::InvalidArgument)` に
     // なることを確認する（`required_span` によるオーバーフロー安全な事前
     // 検証。本モジュール冒頭の `reduce_bias_grad_rows_host` doc 参照）。
@@ -1032,12 +988,12 @@ mod tests {
         ));
     }
 
-    // PR #1659 codex-review P1 是正の回帰テスト（`validate_gemm_bias_write_
+    // 回帰テスト（`validate_gemm_bias_write_
     // ranges`）: weight・bias 書き込み範囲の重複検出。
 
     #[test]
     fn validate_gemm_bias_write_ranges_rejects_full_overlap() {
-        // codex-review 指摘の具体例: a=単位行列(2x2)・b=[[1,2],[3,4]]・
+        // 具体例: a=単位行列(2x2)・b=[[1,2],[3,4]]・
         // out_offset=0・bias=Some((0,2))。m=n=2 なので weight は [0,4)・
         // bias は [0,2) で完全に重なる。
         let err = validate_gemm_bias_write_ranges(2, 2, 0, 8, Some((0, 2)))
@@ -1101,7 +1057,7 @@ mod tests {
     }
 
     /// デバイス view の写像が、ホスト版の `classify_2d`（格納の行優先 strides と
-    /// その転置 view の strides）と一致することを固定する（イシュー #3220）。
+    /// その転置 view の strides）と一致することを固定する。
     #[test]
     fn device_view_layout_matches_classify_2d() {
         use fandhe_ai_tensor_core::DeviceMatrixLayout;

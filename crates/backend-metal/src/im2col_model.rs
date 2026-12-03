@@ -1,30 +1,21 @@
-//! Conv2d の im2col／col2im（イシュー #1768・親 #1644・設計
-//! `docs/conv-ops-design.md`）のホスト側逐語モデル。`crate::soft_f64`
-//! の binary64 ソフトウェアエミュレーション（[`crate::soft_f64::
-//! widen_f32_bits`]／[`crate::soft_f64::add_f64_bits`]／
-//! [`crate::soft_f64::narrow_f64_bits`]）を `shaders/im2col.metal::
-//! im2col_f64_*` と同じ演算列で呼び出すことで、GPU 側カーネルが
-//! 正しい binary64 逐次加算列を実行することを Mac 実機に到達できない
-//! 環境（本実装環境。Linux・CI）でも機械的に裏付ける（`scan_model.rs`・
-//! `unique_model.rs` と同じ設計判断: `objc2` 系 FFI に触れないため
-//! `cfg(target_os = "macos")` を付けない）。
+//! Conv2d の im2col／col2im のホスト側逐語モデル（設計 `docs/conv-ops-design.md`）。
 //!
-//! `Im2colDims`（`#[repr(C)]`・19 × `u32`）は `crate::im2col`（macOS
-//! 限定の起動 API）と本モジュールの両方から参照する形状引数一式
-//! （`shaders/im2col.metal::struct Im2colDims` とレイアウトを一致させる。
-//! `gemm.rs::Dims`／`GemmStrides` と同じ「1 回の `setBytes` で構造体
-//! 丸ごと渡す」方式——19 個の個別 `setBytes` を避ける）。
+//! `crate::soft_f64` の binary64 エミュレーション（`widen_f32_bits`／`add_f64_bits`／
+//! `narrow_f64_bits`）を `shaders/im2col.metal::im2col_f64_*` と同じ演算列で呼び、GPU カーネルが
+//! 正しい binary64 逐次加算列を実行することを実機のない環境（Linux・CI）でも裏付ける
+//! （`objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けない。`scan_model.rs`・
+//! `unique_model.rs` と同じ）。
 //!
-//! # なぜこれが Metal 側の正しさの根拠になるか
+//! `Im2colDims`（`#[repr(C)]`・19 × `u32`）は `crate::im2col`（macOS 限定の起動 API）と本モジュールの
+//! 両方が参照する形状引数一式で、`shaders/im2col.metal::struct Im2colDims` とレイアウトを一致させる
+//! （`gemm.rs::Dims` と同じく 1 回の `setBytes` で構造体ごと渡す）。
 //!
-//! [`im2col_model`] は `shaders/im2col.metal::im2col_f32` の逐語移植
-//! （算術を含まない純粋コピー）、[`col2im_soft_f64`] は
-//! `shaders/im2col.metal::col2im_f32` の逐語移植（binary64 ソフトウェア
-//! エミュレーションアキュムレータへの逐次加算）である。本モジュールの
-//! 単体テストはこれらを `fandhe_ai_backend_cpu::CpuBackendOps`
-//! （`backend-cpu::im2col::im2col`／`col2im`。dev-dependency）の
-//! `BackendOps::im2col`／`col2im` と **bit 完全一致**で突き合わせる
-//! （`.claude/rules/coding-rust.md` 数値契約節）。
+//! # Metal 側の正しさの根拠
+//!
+//! [`im2col_model`] は `shaders/im2col.metal::im2col_f32`（算術を含まない純粋コピー）、
+//! [`col2im_soft_f64`] は `col2im_f32`（binary64 アキュムレータへの逐次加算）の逐語移植。
+//! 単体テストは `fandhe_ai_backend_cpu::CpuBackendOps` の `BackendOps::im2col`／`col2im`
+//! （dev-dependency）と **bit 完全一致**で突き合わせる（`.claude/rules/coding-rust.md` 数値契約節）。
 
 use crate::soft_f64::{add_f64_bits, narrow_f64_bits, widen_f32_bits};
 
@@ -121,12 +112,10 @@ fn checked_u32(value: usize, what: &'static str) -> Result<u32, Im2colPrepareErr
 ///
 /// `col_shape` は [`fandhe_ai_tensor_core::im2col_out_shape`] で
 /// `in_shape`／`params` から再計算した期待値と **4 軸すべて**（`N`・
-/// `G`・`K_g`・`P`）を fail-closed 照合する（codex-review P0 是正:
-/// 従来は `P` 軸のみを照合しており、`col_shape[0]`〈N〉が過大な場合の
-/// `im2col_model` による `input` 範囲外読み出し、`col_shape[1]`／
-/// `[2]`〈G／K_g〉が `params`／`cin` と食い違う場合の
-/// `col2im_soft_f64` による `d_col` 範囲外読み出しを検出できな
-/// かった）。`h_out`／`w_out` は照合後の `col_shape` の `P` 軸だけ
+/// `G`・`K_g`・`P`）を fail-closed 照合する（`col_shape[0]`〈N〉が過大だと
+/// `im2col_model` が `input` の範囲外を読み、`col_shape[1]`／`[2]`〈G／K_g〉が
+/// `params`／`cin` と食い違うと `col2im_soft_f64` が `d_col` の範囲外を読むため）。
+/// `h_out`／`w_out` は照合後の `col_shape` の `P` 軸だけ
 /// では個別の値が復元できないため [`fandhe_ai_tensor_core::
 /// conv_out_len`] で独立に再計算する（設計 doc §6.2「訂正 2」・
 /// CUDA 側と同じ理由）。全 19 値の `u32` 収容も検査する。
@@ -137,14 +126,10 @@ pub fn derive_im2col_dims(
     numel: usize,
 ) -> Result<Im2colDims, Im2colPrepareError> {
     // rank 検査を通常の条件分岐で行い、`in_shape[0..3]` への添字
-    // アクセス（直後の行）より必ず先に完了させる（codex-review P1
-    // 是正: 旧実装は `debug_assert_eq!` に依存しており、release
-    // ビルドでは rank 不足の `in_shape`（例 `[1, 1, 1]`）に対しても
-    // panic せずに範囲外添字アクセスへ進んでしまい `InvalidShape`
-    // を返せなかった。`col_shape` は直後で `expected_col_shape.
-    // as_slice()` とスライス比較〈長さ不一致なら即 false〉するのみで
-    // 添字アクセスしないため rank 不一致でも安全だが、`in_shape` と
-    // 対称にここで検査し早期に分かりやすいエラーへ倒す）。
+    // アクセス（直後の行）より必ず先に完了させる（`debug_assert_eq!` では release ビルドで
+    // rank 不足の `in_shape`〈例 `[1, 1, 1]`〉が範囲外添字へ進むため、通常の条件分岐にする）。
+    // `col_shape` は直後のスライス比較のみで添字アクセスしないため安全だが、`in_shape` と
+    // 対称にここで検査し早期に分かりやすいエラーへ倒す。
     if in_shape.len() != 4 {
         return Err(Im2colPrepareError::InvalidShape {
             detail: format!(
@@ -166,9 +151,8 @@ pub fn derive_im2col_dims(
 
     // `in_shape`／`params` から期待される完全な col shape（`[N, G,
     // K_g, P]`）を独立に再計算し、呼び出し元が渡した `col_shape`
-    // 全体（N・G・K_g・P の 4 軸すべて）と照合する（codex-review
-    // P0 是正: 従来は P 軸のみを照合しており、N・G・K_g の不一致を
-    // 検出できなかった。`col_shape[0]`〈N〉が `in_shape[0]` より
+    // 全体（N・G・K_g・P の 4 軸すべて）と照合する（
+    // `col_shape[0]`〈N〉が `in_shape[0]` より
     // 大きいと `im2col_model` が `input` の範囲外を読み出し、
     // `col_shape[1]`〈G〉／`[2]`〈K_g〉が `params.groups()`／
     // `cin_g*kh*kw` と食い違うと `col2im_soft_f64` が `d_col` の
@@ -239,28 +223,19 @@ pub fn derive_im2col_dims(
     })
 }
 
-/// `dims`（[`Im2colDims`]。全フィールド `pub` のため
-/// [`derive_im2col_dims`] を経由せず任意の値で直接構築されうる）が
-/// `derive_im2col_dims` が生成する値と同じ内部整合性を持つことを
-/// 独立に再検証する（[`im2col_model`]／[`col2im_soft_f64`] は `pub`
-/// かつ `#[cfg(test)]` の外にあるため、`crate::gather_scatter_model::
-/// gather_model`〈イシュー #1799〉・`crate::constant_pad_model::
-/// constant_pad_model` と同じ理由でここで検証し、0 除算・範囲外
-/// 添字アクセスで panic しないようにする。codex-review 指摘。
-/// `derive_im2col_dims` と同じ [`fandhe_ai_tensor_core::
-/// im2col_out_shape`]／[`fandhe_ai_tensor_core::conv_out_len`] で
-/// `in_shape`／`col_shape` を再構成し `dims` の各フィールドと突き
-/// 合わせる。戻り値は `(in_numel, col_numel)`（呼び出し側がスライス
-/// 長・`dims.numel` の検証に使う）。
+/// `dims`（[`Im2colDims`]。全フィールド `pub` のため任意の値で直接構築されうる）が
+/// [`derive_im2col_dims`] の生成値と同じ内部整合性を持つことを独立に再検証する。
+/// [`im2col_model`]／[`col2im_soft_f64`] は `pub` で `#[cfg(test)]` の外にあるため、
+/// `crate::gather_scatter_model::gather_model`・`crate::constant_pad_model::constant_pad_model` と
+/// 同じ理由でここで検証し、0 除算・範囲外添字アクセスによる panic を防ぐ。
+/// [`fandhe_ai_tensor_core::im2col_out_shape`]／[`fandhe_ai_tensor_core::conv_out_len`] で
+/// `in_shape`／`col_shape` を再構成して `dims` の各フィールドと突き合わせる。
 ///
-/// `in_numel`／`col_numel` が 0 でない限り、この検証を通過した
-/// `dims` は `im2col_model`／`col2im_soft_f64` 内で使う全ての除数
-/// （`p`／`k_g`／`groups`／`kh`／`kw`／`w_out`／`cin`／`h_in`／
-/// `w_in`／`cin_g`／`sh`／`sw`）が 1 以上であることを数学的に含意
-/// する（`Conv2dParams::new` が `kernel_size`／`stride`／`dilation`／
-/// `groups` の 0 を拒否・`im2col_out_shape` が `H`／`W` の 0 と
-/// `Cin % groups != 0` を拒否・`conv_out_len` が常に `h_out`／
-/// `w_out >= 1` を返す契約による）。
+/// 戻り値は `(in_numel, col_numel)`（呼び出し側がスライス長・`dims.numel` の検証に使う）。
+/// `in_numel`／`col_numel` が 0 でない限り、検証を通過した `dims` は両関数内の全除数
+/// （`p`／`k_g`／`groups`／`kh`／`kw`／`w_out`／`cin`／`h_in`／`w_in`／`cin_g`／`sh`／`sw`）が
+/// 1 以上であることを含意する（`Conv2dParams::new` が 0 を拒否・`im2col_out_shape` が
+/// `H`／`W` の 0 と `Cin % groups != 0` を拒否・`conv_out_len` が常に `>= 1` を返す契約による）。
 fn validate_im2col_dims_consistent(
     dims: &Im2colDims,
 ) -> Result<(usize, usize), Im2colPrepareError> {
@@ -561,14 +536,11 @@ mod tests {
         groups: usize,
     }
 
-    /// #1768 実装計画の形状網羅（CUDA `im2col_col2im_parity.rs::CASES`
-    /// と同じ意図の 6 ケース: 基本・重なり窓・dilation・depthwise・
-    /// 2 groups＋batch>1・padding のみの窓・座標アンダーフロー
-    /// （kernel=1・大 padding）・stride > kernel extent・非対称
-    /// H/W・1d 形状）。1d 形状は #1769 で
-    /// `tests/im2col_col2im_parity.rs::CASES` と同一の 6 件へ拡張
-    /// （Linux CI で回る唯一の 1d 実効検証。既存 1 件はそのまま残し
-    /// 1d dilation 相当として扱う）。
+    /// 形状網羅（CUDA `im2col_col2im_parity.rs::CASES` と同じ意図: 基本・重なり窓・
+    /// dilation・depthwise・2 groups＋batch>1・padding のみの窓・座標アンダーフロー
+    /// （kernel=1・大 padding）・stride > kernel extent・非対称 H/W・1d 形状）。
+    /// 1d 形状は `tests/im2col_col2im_parity.rs::CASES` と同一の 6 件
+    /// （Linux CI で回る唯一の 1d 実効検証）。
     const CASES: &[Case] = &[
         Case {
             label: "basic no pad",
@@ -794,9 +766,8 @@ mod tests {
 
     /// `derive_im2col_dims` は `N` 軸不整合（`col_shape[0]` が
     /// `in_shape[0]` と異なる）も `InvalidShape` として拒否する
-    /// （codex-review P0 是正の回帰テスト。是正前はこの不一致が
-    /// 素通りし、`im2col_model` が `n_batch` を超える `n` で
-    /// `input` の範囲外を読み出しえた）。
+    /// （この不一致が素通りすると `im2col_model` が `n_batch` を超える `n` で
+    /// `input` の範囲外を読み出しうる）。
     #[test]
     fn derive_im2col_dims_rejects_n_axis_mismatch() {
         let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
@@ -808,10 +779,8 @@ mod tests {
 
     /// `derive_im2col_dims` は `G`／`K_g` 軸不整合（`groups` が
     /// `params.groups()` と異なる・`cin_g*kh*kw` と食い違う）も
-    /// `InvalidShape` として拒否する（codex-review P0 是正の回帰
-    /// テスト。是正前は `col_shape` の生値をそのまま `groups`／
-    /// `k_g` として信頼していたため、`col2im_soft_f64` が `d_col`
-    /// の範囲外を読み出しえた）。
+    /// `InvalidShape` として拒否する（`col_shape` の生値を信頼すると
+    /// `col2im_soft_f64` が `d_col` の範囲外を読み出しうる）。
     #[test]
     fn derive_im2col_dims_rejects_groups_axis_mismatch() {
         let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 2).unwrap();
@@ -822,10 +791,8 @@ mod tests {
     }
 
     /// rank 不足の `in_shape`（例 `[1, 1, 1]`）は release ビルドでも
-    /// panic せず `InvalidShape` を返す（codex-review P1 是正の回帰
-    /// テスト。是正前は `debug_assert_eq!` にのみ依存しており、
-    /// `in_shape[0..3]` への添字アクセスへ進んでしまい release
-    /// ビルドでは範囲外添字アクセスで panic しえた）。
+    /// panic せず `InvalidShape` を返す（`debug_assert_eq!` のみに依存すると
+    /// release ビルドで `in_shape[0..3]` の範囲外添字アクセスで panic しうる）。
     #[test]
     fn derive_im2col_dims_rejects_rank_deficient_in_shape() {
         let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
@@ -878,8 +845,7 @@ mod tests {
     /// 1d 形状でも `P` 軸不整合（`h_out*w_out != p`）は 2d と同じ経路で
     /// 拒否される（`derive_im2col_dims_rejects_p_axis_mismatch` の 1d
     /// 版・`backend-cuda::im2col::
-    /// launch_shape_derive_rejects_1d_p_axis_mismatch` と同型。
-    /// イシュー #1769）。
+    /// launch_shape_derive_rejects_1d_p_axis_mismatch` と同型）。
     #[test]
     fn derive_im2col_dims_rejects_1d_p_axis_mismatch() {
         let params = Conv2dParams::new([1, 2], [1, 1], [0, 0], [1, 1], 1).unwrap();
@@ -933,13 +899,10 @@ mod tests {
 
     /// [`im2col_model`]／[`col2im_soft_f64`] は `pub` かつ
     /// `#[cfg(test)]` の外にあるため、`derive_im2col_dims` を経由
-    /// しない手構築の `Im2colDims`（PR #1871 codex-review 指摘の
-    /// 再現ケース: `in_shape`／`col_shape` とも `[1,1,1,1]`・
-    /// `kernel`／`stride`／`dilation` とも `[1,1]`・`padding=[0,0]`・
-    /// `groups=1`・`numel=1` という一見正常な値に、範囲外読み出しを
-    /// 誘発する空スライスを渡すケース）に対しても panic せず
-    /// `Err` を返す（is-panic-free の直接回帰。指摘の「例えば入力・
-    /// col 形状がともに `[1,1,1,1]`」を字義どおり再現）。
+    /// しない手構築の `Im2colDims` に対しても panic せず `Err` を返す
+    /// （再現ケース: `in_shape`／`col_shape` とも `[1,1,1,1]`・`kernel`／`stride`／
+    /// `dilation` とも `[1,1]`・`padding=[0,0]`・`groups=1`・`numel=1` という一見正常な値に、
+    /// 範囲外読み出しを誘発する空スライスを渡す）。
     #[test]
     fn im2col_model_rejects_empty_input_slice_without_panicking() {
         let params = Conv2dParams::new([1, 1], [1, 1], [0, 0], [1, 1], 1).unwrap();
@@ -959,10 +922,8 @@ mod tests {
 
     /// `Im2colDims` の全フィールドが `pub` であることを悪用し、
     /// `p=0`（`groups`／`k_g` は非ゼロのまま）という `derive_im2col_dims`
-    /// を経由しては到達しえない値を直接構築するケース。是正前は
-    /// `im2col_model` 内の `rem % p` で 0 除算 panic しえた
-    /// （codex-review 指摘「`Im2colDims` のフィールドも公開されている
-    /// ため、p=0 等によるゼロ除算も可能」の直接再現）。
+    /// を経由しては到達しえない値を直接構築するケース。検証がなければ
+    /// `im2col_model` 内の `rem % p` で 0 除算 panic しうる。
     #[test]
     fn im2col_model_rejects_hand_built_dims_with_zero_p_without_panicking() {
         let dims = Im2colDims {
