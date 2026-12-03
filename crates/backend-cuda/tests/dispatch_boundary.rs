@@ -1,82 +1,19 @@
-//! CUDA GEMM 経路選択（`fandhe_ai_tensor_core::dispatch::select_gemm_kernel`）の
-//! 境界形状 実測再検証（TASK-11.2c・#69）。
+//! CUDA GEMM 経路選択（`fandhe_ai_tensor_core::dispatch::select_gemm_kernel`）の境界形状の実測記録。
 //!
-//! ## 位置づけ
+//! `docs/dispatch-rules-design.md` §3.2 の「形状下限なし」と「TMA 選好は Tensor Core 経路内部の調整」を
+//! v2 自作カーネルの実測で裏付ける。閾値（`CUDA_WMMA_MIN_CC`・複合判定の許容誤差）と規則は変えない。
+//! 実測が規則を裏付けなければ緩和せず後続レビューへ回す。
 //!
-//! `docs/dispatch-rules-design.md` §3.2「CUDA との非対称設計の実体」は、
-//! CUDA 側に Metal のような `min(M,N,K)` 形状下限を設けない設計を、
-//! v1 参考値（GB10 実測で小形状 256 でも Tensor Core 経路が 1.4〜1.6 倍
-//! 優位）のみを根拠に採用している。本ファイルはこの「形状下限なし」
-//! 判断を **v2 自作カーネル上の実測**で裏付ける。あわせて、v1 の
-//! 「GB10 世代での TMA 選好」を v2 設計ではディスパッチ条件に含めず
-//! Tensor Core 経路内部のチューニング材料として扱う整理（同文書 §3.2
-//! 「TMA の扱い」）を、`mma.sync`/`ldmatrix`/`cp.async` パイプライン
-//! （#187・`CudaMmaGemm`）と基本 WMMA（`CudaWmmaGemm`）の大形状比較で
-//! 裏付ける。
+//! - [`small_shape_matrix_unit_has_no_floor_tflops_record`]: 小形状 128/256/384/512 で WMMA f16（opt）対 tiled f16、
+//!   WMMA TF32（opt）対 tiled f32 を `bench_harness::protocol::run`（warmup 20・計測 20）で計測する。
+//!   f32 と f16 の転送バイト数差が比較を歪めるため、dtype ごとの転送のみ計測を差し引いた「計算のみ」の TFLOPS で比べる。
+//! - [`large_shape_mma_pipeline_vs_wmma_tflops_record`]: 大形状 2048/4096 で `CudaMmaGemm` と WMMA f16（opt）を比較する。
+//!   第 1 層は両者を同じ `KernelKind::MatrixUnit` に写像するため、優劣は経路選択でなくカーネル内部の調整として記録する。
+//!   常駐バッファ計測（`upload_f16`／`alloc_output_f16`／`launch_f16`／`synchronize`）を使い転送差し引きは行わない。
+//!   大容量バッファの per-call 確保＋転送が二峰性を示すため（`docs/perf/cuda-wmma-f16-perf-triage.md`）。
 //!
-//! 本ファイルは以下 2 点を提供する:
-//!
-//! 1. [`small_shape_matrix_unit_has_no_floor_tflops_record`] 関数: 小形状
-//!    128/256/384/512 で WMMA f16（opt）対 tiled f16、WMMA TF32（opt）
-//!    対 tiled f32 を `bench_harness::protocol::run`（warmup 20・計測 20、
-//!    正本 TASK-8.1 準拠）で計測し、`BenchReport::to_json` で構造化出力
-//!    する（「CUDA は形状下限を設けない」規則の実測根拠。小形状でも
-//!    MatrixUnit（WMMA）が Tiled を下回らないかを記録する）。
-//! 2. [`large_shape_mma_pipeline_vs_wmma_tflops_record`] 関数: 大形状
-//!    2048/4096 で `mma.sync`/`ldmatrix`/`cp.async` パイプライン
-//!    （`CudaMmaGemm`。v1 TMA 選好の v2 対応物）と基本 WMMA f16（opt）を
-//!    比較し、両者とも `select_gemm_kernel`（第 1 層）上は同じ
-//!    `KernelKind::MatrixUnit` に写像されることを踏まえ、「mma
-//!    パイプラインの優劣は経路選択条件でなくカーネル内部チューニング」
-//!    の整理を実測で裏付ける記録を残す。第 2 層（`CudaGemmAuto` 内部）の
-//!    判定ロジックは #1156 で整列形状・cc>=8.0 時に `CudaMmaGemm` を
-//!    優先する設計どおり実装済みで、`gemm_auto::MMA_PRIORITY_PRODUCTION_
-//!    ENABLED`（本番既定 `true`）でも #1191 で有効化済み（#1160 の実測・
-//!    #1190 の baseline ceiling 承認を経て本番結線）。この整理と計測
-//!    ロジック自体は変更しない（第 1 層の決定表が両者を区別しない事実に
-//!    基づく整理のため）。
-//!
-//! ## 実機前提
-//!
-//! 両テストとも実機（DGX Spark GB10 等、compute capability 8.0 以降
-//! ——`CudaMmaGemm` の下限がより厳しいため両テスト共通の下限とする）・
-//! NVRTC 搭載が必須の `#[ignore]` 分離テストであり、通常 CI（GitHub ホステッド・
-//! CUDA 実機なし）では実行されない（`.claude/rules/ci.md`「実機
-//! 依存」）。opt カーネルの可用性は `wmma_f16_opt_available`／
-//! `wmma_tf32_opt_available` で事前に断定してから計測する（PR #256
-//! レビュー指摘「opt 経路の可用性を断定せず計測すると基本版への
-//! サイレントフォールバックで green になりうる」への対処。`tests/
-//! tensor_core_real_device.rs` と同じ規約）。
-//!
-//! ## 転送バイト数差の補正（[`small_shape_matrix_unit_has_no_floor_tflops_record`] 限定）
-//!
-//! `tests/tensor_core_real_device.rs` の `transfer_only_measurement` と
-//! 同じ理由（f32 系は 4 byte/要素・f16 系は 2 byte/要素で転送バイト数が
-//! 異なり、合算計測のまま比較すると転送コストの差が TFLOPS 比較を歪める。
-//! PR #258 レビュー指摘「f16 benchmark rewards smaller transfers」）で、
-//! [`small_shape_matrix_unit_has_no_floor_tflops_record`] は dtype ごとの
-//! 転送のみ計測を差し引いた「計算のみ」の TFLOPS で比較する。
-//!
-//! [`large_shape_mma_pipeline_vs_wmma_tflops_record`] は本節の対象外
-//! （イシュー #1123 是正）。同関数はいずれも f16 のみを扱うため転送
-//! バイト数差の問題自体が生じない一方、GB10 実機実測（2026-09-03）で
-//! `run_f16`（転送＋カーネル実行の合算計測）から転送のみ計測を差し引く
-//! 旧プロトコルは、大容量バッファ（4096 で 1 個あたり 32 MB 超）の
-//! per-call アロケーション＋転送が二峰性（0.263 s/0.275 s と大きく
-//! 乖離）を示す既知病態（`docs/perf/cuda-wmma-f16-perf-triage.md`）により
-//! 破綻することが判明した。このため同関数は
-//! `CudaWmmaGemm::upload_f16`／`alloc_output_f16`／`launch_f16`／
-//! `synchronize`（`CudaMmaGemm` も同名 API）による常駐バッファ計測
-//! （H2D/D2H・バッファ確保を計測区間の外に置く「カーネル単体」計測）へ
-//! 切り替え、転送のみ計測の差し引き・「転送のみ ≥ 合算」プロトコル
-//! 整合性検査を行わない。
-//!
-//! ## 閾値・許容誤差の不変更
-//!
-//! 本ファイルは実測を記録するのみで、`CUDA_WMMA_MIN_CC`・複合判定の
-//! 許容誤差はいずれも変更しない。CUDA の「形状下限なし」規則自体も
-//! 本ファイルでは変更しない（実測が規則を裏付けない結果になった場合は
-//! 緩和せず後続レビューへ引き渡す。`.claude/rules/coding-rust.md`）。
+//! 前提: 実機（compute capability 8.0 以降・NVRTC 搭載）必須の `#[ignore]` テストで、通常 CI では走らない。
+//! opt カーネルは `wmma_f16_opt_available`／`wmma_tf32_opt_available` で可用性を断定してから計測する（黙った基本版フォールバックを防ぐ）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda -- --ignored --nocapture
@@ -212,9 +149,8 @@ fn small_shape_matrix_unit_has_no_floor_tflops_record() {
         let tiled_f32_compute = tiled_f32_measurement.median_secs - f32_transfer.median_secs;
         let tf32_compute = tf32_measurement.median_secs - f32_transfer.median_secs;
         // 転送のみ計測が合算計測を下回ること（=計算のみ時間が正）を保証する。
-        // `tests/tensor_core_real_device.rs:235-239` と同じガードで、小形状
-        // （dim=128 等）では計算時間が転送時間と同程度以下になりうるため
-        // 負値・`inf` の TFLOPS が出うる（PR レビュー指摘）。
+        // `tests/tensor_core_real_device.rs` と同じガード。小形状（dim=128 等）では
+        // 計算時間が転送時間と同程度以下になり、負値・`inf` の TFLOPS が出うる。
         assert!(
             tiled_f32_compute > 0.0 && tf32_compute > 0.0,
             "転送のみ計測（f32: {:.6}s）が合算計測（tiled_f32: {:.6}s, wmma_tf32: {:.6}s）を \
