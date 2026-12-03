@@ -1,59 +1,28 @@
-//! Arm SME（Scalable Matrix Extension）の実行時検出（イシュー #1587）。
+//! Arm SME（Scalable Matrix Extension）の実行時検出。
 //!
-//! `crate::gemm_blis::microkernel::SmeKernel::try_new` から呼ばれ、「実行
-//! CPU が SME の非拡張 FP32 外積命令（`fmopa`）を安全に実行できるか」を
-//! 判定する。`std::arch::is_aarch64_feature_detected!("sme")` は本
-//! リポジトリの rustc（stable 1.96 系）では
-//! `stdarch_aarch64_feature_detection` が unstable のため使用できない
-//! （E0658。計画セッションで実測確認済み）ため、OS 側の機能フラグを
-//! 直接読む fail-closed 方式を採る（`crate::gemm_blis::microkernel::Avx2Kernel::try_new`
-//! 等と同じ「検出済みの場合のみ構築可能なトークン」パターンをここでも
-//! 踏襲する。`gemm_blis::microkernel` モジュール冒頭ドキュメント参照。
-//! 本モジュールは全 arch でコンパイルされる一方 `SmeKernel`（aarch64
-//! 限定）・`Avx2Kernel`（x86_64 限定）はどちらも一部 arch にしか存在
-//! しないため、intra-doc link（`[`...`]`）ではなくコードスパンで表記し
-//! `cargo doc --target x86_64-unknown-linux-gnu` 等クロス arch のビルドで
-//! `rustdoc::broken_intra_doc_links`（`-D warnings` により CI で
-//! `error` 化）を起こさないようにする）。
+//! `crate::gemm_blis::microkernel::SmeKernel::try_new` から呼ばれ、「実行 CPU が SME の非拡張 FP32
+//! 外積命令（`fmopa`）を安全に実行できるか」を判定する。`is_aarch64_feature_detected!("sme")` は
+//! stable 1.96 系で unstable（E0658）のため、OS 側の機能フラグを直接読む fail-closed 方式を採る
+//! （`Avx2Kernel::try_new` と同じ「検出済みの場合のみ構築可能なトークン」パターン）。
+//! 全 arch でコンパイルされ `SmeKernel`／`Avx2Kernel` は一部 arch にしか無いため、クロス arch の `cargo doc` で
+//! `rustdoc::broken_intra_doc_links` を起こさないよう intra-doc link ではなくコードスパンで表記する。
 //!
 //! ## fail-closed 方針（OWASP A03・`.claude/rules/security.md`）
 //!
-//! - OS フラグ・`/proc/cpuinfo` の読み取り・parse に失敗した場合はすべて
-//!   「非対応」（`false`）として扱う。環境変数による上書き機構は設けない
-//!   （`gemm_blis::microkernel` モジュール冒頭「環境変数等による dispatch
-//!   上書き機構は設けない」方針と同じ理由）。
-//! - macOS の OS フラグ照会は `crate::thread_limit::read_sysctl`
-//!   （`/usr/sbin/sysctl` 固定引数・`env_clear()`）を再利用する（新しい
-//!   子プロセス起動経路を増やさない）。
-//! - OS フラグが SME 対応を報告した場合に限り、`rdsvl`（SVL 読み取りの
-//!   専用命令。ストリーミングモードへの遷移を伴わずストリーミング SVL を
-//!   汎用レジスタへ読むだけで演算は行わない読み取り専用命令。SME 非実装
-//!   CPU では UNDEFINED）を実行して SVL=64 バイト（512 bit。本番マイクロ
-//!   カーネル `gemm_blis::microkernel::sme` が前提とするベクトル長）を
-//!   確認する。OS フラグ判定を経ずに `rdsvl` を実行すると非対応 CPU で
-//!   SIGILL になりうるため、必ず OS 判定の後にのみ実行する。
+//! - OS フラグ・`/proc/cpuinfo` の読み取り・parse の失敗はすべて「非対応」（`false`）。環境変数による上書きは設けない。
+//! - macOS の OS フラグ照会は `crate::thread_limit::read_sysctl`（`/usr/sbin/sysctl` 固定引数・`env_clear()`）を
+//!   再利用し、新しい子プロセス起動経路を増やさない。
+//! - OS フラグが SME 対応を報告した場合に限り、`rdsvl`（ストリーミング SVL を読むだけの読み取り専用命令。
+//!   SME 非実装 CPU では UNDEFINED）で SVL=64 バイト（本番マイクロカーネル `gemm_blis::microkernel::sme` の前提）を
+//!   確認する。OS 判定を経ずに実行すると非対応 CPU で SIGILL になりうるため、必ず OS 判定の後にのみ実行する。
 //!
-//! ## SVL はスレッドごとに異なりうる（キャッシュ方針。codex-review P0
-//! ## 指摘 `PRRT_kwDOTuUCJc6h0P7Y` 対応）
+//! ## SVL はスレッドごとに異なりうる（キャッシュ方針）
 //!
-//! Arm SME の SVL（Streaming Vector Length）は Linux では `prctl`
-//! （`PR_SME_SET_VL`）でスレッドごとに変更可能な**プロセス全体で不変とは
-//! 限らない**値である。これに対し「OS が SME・`SME_F32F32` 命令に対応
-//! するか」という OS フラグ自体は CPU モデルに紐づく静的性質であり
-//! プロセス内で不変（[`crate::gemm_blis::microkernel::Isa::detect`] が
-//! `is_x86_feature_detected!` の結果を `OnceLock` でキャッシュするのと
-//! 同じ前提が成り立つ）。このため本モジュールは両者を分けてキャッシュする:
-//! OS フラグは [`OnceLock`] でプロセス全体キャッシュし、SVL は
-//! [`sme_report`] を呼ぶたびに `rdsvl` で毎回読み直す（1 命令のみで
-//! ファイル I/O・子プロセス起動を伴わないため、キャッシュしなくても
-//! 無視できるコスト。`gemm_blis::microkernel::SmeKernel::run`／
-//! `run_with_ldc` が **実際に `fmopa` を発行するスレッド上で** 本関数を
-//! 呼び直すことで、SVL が異なる Rayon worker スレッドでも正しい判定が
-//! 得られる契約とする）。以前は `SmeReport` 全体を `OnceLock` で
-//! プロセス全体キャッシュしていたが、これだと「検出を行ったスレッドの
-//! SVL」が別スレッドへ誤って使い回され、SVL が異なるスレッドで固定
-//! 16 要素境界を前提にした `fmopa`／`ldr`／`str` の幅が食い違い範囲外
-//! アクセスになりうる不健全な設計だった（本節で是正）。
+//! SVL は Linux で `prctl`（`PR_SME_SET_VL`）によりスレッドごとに変更でき、プロセス全体で不変とは限らない。
+//! 一方「OS が SME・`SME_F32F32` に対応するか」は CPU モデルに紐づく静的性質。そのため OS フラグは [`OnceLock`] で
+//! プロセス全体キャッシュし、SVL は [`sme_report`] のたびに `rdsvl` で読み直す（1 命令で I/O を伴わない）。
+//! `SmeKernel::run`／`run_with_ldc` は **実際に `fmopa` を発行するスレッド上で** 本関数を呼び直す
+//! （SVL の異なるスレッドへ判定を使い回すと、`fmopa`／`ldr`／`str` の幅が食い違い範囲外アクセスになりうる）。
 
 use std::sync::OnceLock;
 

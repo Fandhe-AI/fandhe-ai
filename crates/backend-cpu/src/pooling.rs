@@ -1,38 +1,24 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool／AdaptiveMaxPool（2d）の CPU
-//! 参照実装（イシュー #1728・#2160・設計 `docs/pooling-ops-
-//! design.md`）。
+//! MaxPool／AvgPool／AdaptiveAvgPool／AdaptiveMaxPool（2d）の CPU 参照実装
+//! （設計 `docs/pooling-ops-design.md`）。
 //!
-//! [`fandhe_ai_tensor_core::BackendOps::max_pool2d`]／`avg_pool2d`／
-//! `adaptive_avg_pool2d`／`adaptive_max_pool2d`（`ops.rs`）の CPU
-//! 実装本体。呼び出し元
-//! （`ops.rs`）が `input.shape()`／`params` を
-//! [`fandhe_ai_tensor_core::pool2d_out_shape`]／
-//! `adaptive_pool2d_out_shape` で再検査してから本モジュールへ委譲する
-//! 契約のため、本モジュール自身は呼び出し元が渡す `out_shape`
-//! （検査・確定済み）をそのまま信頼し shape の再検査は行わない
-//! （`im2col.rs` モジュール doc と同型の契約。二重検査境界は `ops.rs`
-//! 側が担う。`.claude/rules/security.md` A08）。**唯一の例外**は
-//! [`max_pool2d`]／[`adaptive_max_pool2d`] の索引表現可能範囲検査
-//! （[`check_max_index_range`]。`H·W <= i32::MAX`）で、`out_shape`
-//! （`N` に依存し空バッチで積が `0` になりうる）では検出できない
-//! 契約違反のため、`input` の `H`／`W` を直接見て `ops.rs`・本関数の
-//! 双方で独立に検査する（[`adaptive_max_pool2d`] は codex-review・
-//! Cursor Bugbot 指摘・イシュー #2160、[`max_pool2d`] は同型の契約
-//! 是正としてイシュー #2297 で追加）。
+//! [`fandhe_ai_tensor_core::BackendOps::max_pool2d`]／`avg_pool2d`／`adaptive_avg_pool2d`／
+//! `adaptive_max_pool2d`（`ops.rs`）の実装本体。
 //!
-//! 単一スレッド逐次実装（`gather_scatter.rs` の規律を踏襲。並列化は
-//! out-of-scope。設計 doc §10「CPU: 参照実装」）。`Tensor::get`
-//! （stride 対応・境界チェック付き安全アクセス）のみを用い、
+//! - 前提: 呼び出し元（`ops.rs`）が `input.shape()`／`params` を
+//!   [`fandhe_ai_tensor_core::pool2d_out_shape`]／`adaptive_pool2d_out_shape` で再検査してから
+//!   委譲する。本モジュールは検査済みの `out_shape` を信頼する（`.claude/rules/security.md` A08）。
+//! - 例外: [`max_pool2d`]／[`adaptive_max_pool2d`] の索引表現可能範囲検査
+//!   （[`check_max_index_range`]。`H·W <= i32::MAX`）は、`out_shape` が空バッチで `0` になり
+//!   検出できないため、`input` の `H`／`W` を直接見て `ops.rs`・本関数の双方で独立に行う。
+//!
+//! 単一スレッド逐次実装。`Tensor::get`（stride 対応・境界チェック付き）のみを用い、
 //! `unsafe`／`unwrap`／`expect` は使わない。
 //!
 //! **数値契約**（設計 doc §5／§7）:
-//! - [`max_pool2d`] は純粋な選択演算（丸めなし）のため 3 バックエンド
-//!   **bit 完全一致**（値・索引とも）が受入基準。NaN 伝播・先勝ち
-//!   タイ規則は同関数 doc comment を正とする。
-//! - [`avg_pool2d`]／[`adaptive_avg_pool2d`] は窓内を row-major で
-//!   `f64` アキュムレータへ逐次加算し最後に 1 回だけ `f32` へ
-//!   downcast する（`.claude/rules/coding-rust.md` の勾配の長軸縮約
-//!   規約と同型の数値契約）。
+//! - [`max_pool2d`] は純粋な選択演算のため 3 バックエンド **bit 完全一致**（値・索引とも）。
+//!   NaN 伝播・先勝ちタイ規則は同関数 doc を正とする。
+//! - [`avg_pool2d`]／[`adaptive_avg_pool2d`] は窓内を row-major で `f64` へ逐次加算し、
+//!   最後に 1 回だけ `f32` へ downcast する（`.claude/rules/coding-rust.md`）。
 
 use fandhe_ai_tensor_core::{Pool2dParams, ShapeError, Tensor, adaptive_window};
 
@@ -290,19 +276,14 @@ pub fn adaptive_avg_pool2d(
     Tensor::new(out, out_shape)
 }
 
-/// 索引の表現可能範囲検査（`H·W <= i32::MAX`。[`max_pool2d`]／
-/// [`adaptive_max_pool2d`] の索引は `i32` のため。イシュー #2160・
-/// #2297）。`fandhe_ai_autodiff` クレート側の同名検査
-/// （`adaptive_max_pool_ops::check_max_index_range_shape`）と意図的に
-/// 同一ロジックを複製する（本クレートは `autodiff` へ依存しないため
-/// 単一情報源にできない。`.claude/rules/delegation-impl.md` の
-/// クレート境界に従う）。`crate::ops.rs::max_pool2d`／
-/// `adaptive_max_pool2d`（`BackendOps` 実装。`ops.rs` が委譲前に呼ぶ）
-/// と本関数自身（多層防御。呼び出し元検査の迂回や欠落に備える）の
-/// 双方から呼ばれる（`adaptive_max_pool2d` は codex-review・
-/// Cursor Bugbot 指摘、`max_pool2d` はイシュー #2297）。`N`（バッチ）
-/// や `out_numel`（出力が空かどうか）には一切依存させない: 空バッチ
-/// （`N=0`）でも `H·W` が `i32::MAX` を超えていれば拒否する。
+/// 索引の表現可能範囲検査（`H·W <= i32::MAX`。[`max_pool2d`]／[`adaptive_max_pool2d`] の
+/// 索引は `i32` のため）。
+///
+/// `fandhe_ai_autodiff` 側の同名検査（`adaptive_max_pool_ops::check_max_index_range_shape`）と
+/// 意図的に同一ロジックを複製する（本クレートは `autodiff` へ依存しない。
+/// `.claude/rules/delegation-impl.md` のクレート境界）。`ops.rs` の委譲前検査と本関数自身の
+/// 双方から呼ばれる多層防御。`N`・`out_numel` には依存させず、空バッチでも `H·W` が
+/// `i32::MAX` を超えれば拒否する。
 pub(crate) fn check_max_index_range(h: usize, w: usize) -> Result<(), ShapeError> {
     let hw = h.checked_mul(w).ok_or(ShapeError::ElementCountOverflow)?;
     if hw > i32::MAX as usize {
@@ -327,12 +308,9 @@ pub fn adaptive_max_pool2d(
 ) -> Result<(Tensor<f32>, Tensor<i32>), ShapeError> {
     let in_shape = input.shape();
     let (h_in, w_in) = (in_shape[2], in_shape[3]);
-    // 出力が空（`out_numel == 0`。例: 空バッチ `N=0`）かどうかの早期
-    // return より前に索引範囲を検査する（codex-review 指摘・イシュー
-    // #2160）。`N=0` のとき `out_shape` の積は `0` になり `Hout`／
-    // `Wout` の検査（`adaptive_pool2d_out_shape` の `checked_numel_for`）
-    // をすり抜けるため、`N`／`out_numel` に依存しない `input` の
-    // `H·W` を直接検査する。
+    // 出力が空（`out_numel == 0`。例: `N=0`）の早期 return より前に索引範囲を検査する。
+    // `N=0` では `out_shape` の積が `0` で `Hout`／`Wout` の検査をすり抜けるため、
+    // `N`／`out_numel` に依存しない `input` の `H·W` を直接検査する。
     check_max_index_range(h_in, w_in)?;
     let out_numel: usize = out_shape.iter().product();
     if out_numel == 0 {
@@ -653,13 +631,9 @@ mod tests {
 
     #[test]
     fn adaptive_max_pool2d_batch_zero_still_rejects_index_range_overflow() {
-        // 空バッチ（`N=0`）でも `H·W`（本テストでは `W` 単独）が
-        // `i32::MAX` を超えていれば、出力が空だからといって索引範囲
-        // 検査をすり抜けてはならない（codex-review 指摘・イシュー
-        // #2160）。`out_shape` の積は `N=0` のため `0` になり
-        // `adaptive_pool2d_out_shape` の `checked_numel_for` では
-        // 検出できない契約違反を、本関数が `input` の `H`／`W` を
-        // 直接見て拒否することを確認する。
+        // 空バッチ（`N=0`）でも `H·W`（ここでは `W` 単独）が `i32::MAX` を超えれば、出力が空でも
+        // 索引範囲検査をすり抜けない。`out_shape` の積は `0` で `checked_numel_for` が検出できない
+        // 契約違反を、`input` の `H`／`W` を直接見て拒否する。
         let w = i32::MAX as usize + 1;
         let input = Tensor::new(Vec::new(), &[0, 1, 1, w]).unwrap();
         let out_shape =

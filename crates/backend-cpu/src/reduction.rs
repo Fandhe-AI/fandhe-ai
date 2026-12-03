@@ -1,83 +1,27 @@
-//! reduction カーネル（`sum`・`max`・`mean`。TASK-1.6c・#23）。
+//! reduction カーネル（`sum`・`max`・`mean` ほか）。
 //!
-//! `backend-cpu` は `backend-cuda`/`backend-metal` との数値一致検証（REQ-2
-//! 複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」）の**参照点**であり、
-//! PoC-v2-5 実測（`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/README.md:24,147`）
-//! が示すとおり「演算順序を固定した決定的な reduction」であることが後続タスク
-//! （TASK-2.2 数値一致回帰テスト）の前提になる。本モジュールの全 API は
-//! **スレッド数に依存しない固定順序の累積**を必須契約とする（下記「決定性契約」参照）。
-//!
-//! `docs/public-api-design.md` §4.2 の `BackendOps` トレイト（`sum`/`max` の
-//! `dim: Option<usize>` シグネチャ）と対称な自由関数として実装する。トレイト
-//! 実装（`BackendOps` そのもの）・`DeviceBuffer` 対応は TASK-1.9 のスコープであり
-//! 本イシューには含めない。
+//! `backend-cpu` は `backend-cuda`/`backend-metal` との数値一致検証（REQ-2 複合判定）の**参照点**で、
+//! 全 API は**スレッド数に依存しない固定順序の累積**を必須契約とする
+//! （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/README.md`）。
 //!
 //! ## 決定性契約
 //!
-//! - **軸指定（`dim=Some(axis)`）**: 出力を `outer × inner` に分解し、rayon は
-//!   出力要素側のみ並列化する。各出力要素は縮約軸を昇順に逐次累積するため、
-//!   共有アキュムレータへの並列書き込みが発生せず、スレッド数に依らず bit
-//!   決定的になる。
-//! - **全縮約（`dim=None`）**: 固定チャンクサイズ（`CHUNK`）で分割し、
-//!   各チャンク内は逐次累積・チャンク間は rayon で並列処理する。
-//!   `rayon::slice::ParallelSlice::par_chunks` は `IndexedParallelIterator`
-//!   であり、そこからの `.collect::<Vec<_>>()` は実行スレッド数・
-//!   スケジューリング順に依らず**入力順を保持する**契約を rayon が保証する
-//!   （<https://docs.rs/rayon/latest/rayon/iter/trait.IndexedParallelIterator.html>）。
-//!   本モジュールはこの保証を用いてチャンク部分和をチャンク番号順に逐次結合し、
-//!   PoC-v2-5 の「逐次固定順序で bit 一致」前提を踏襲する。
-//!   **例外（`logsumexp`／`vector_norm_p`。イシュー #2147・PR #2263
-//!   codex-review P2 是正）**: この 2 演算の全縮約経路（`logsumexp_slice`・
-//!   `vector_norm_p_slice`。いずれも非公開関数）は `autodiff::eval` の
-//!   ホスト参照実装（`logsumexp_along`／`vector_norm_p_along`）と **bit 完全一致**
-//!   させる契約（`docs/autodiff-reduce-ops-decision.md` §2.4）を持つ。
-//!   eval 側は `dim=None` を「単一 lane・逐次 `f64` fold」として計算する
-//!   ため、CHUNK 単位でチャンク内逐次 → チャンク間結合という 2 段の
-//!   結合順序（本節上記の一般契約）とは異なり、要素数が `CHUNK`
-//!   （4096）を超えると丸め結果が食い違う。そのためこの 2 演算のみ
-//!   `par_chunks` を使わず、eval と同一の単一逐次 `f64` fold をそのまま
-//!   用いる（全軸縮約の rayon 並列性を犠牲にする。軸指定側は他演算と
-//!   同じ lane 間並列化のままで問題は生じない）。
+//! - **軸指定（`dim=Some(axis)`）**: 出力を `outer × inner` に分解し、rayon は出力要素側のみ並列化する。
+//!   各出力要素は縮約軸を昇順に逐次累積するため、スレッド数に依らず bit 決定的。
+//! - **全縮約（`dim=None`）**: 固定チャンク（`CHUNK`）で分割し、チャンク内は逐次・チャンク間は rayon で並列化する。
+//!   `par_chunks` の `.collect()` は入力順を保持する契約のため、部分和をチャンク番号順に逐次結合する。
+//! - **例外（`logsumexp`／`vector_norm_p` の全縮約）**: `autodiff::eval` のホスト参照実装と **bit 完全一致**させる
+//!   契約（`docs/autodiff-reduce-ops-decision.md` §2.4）のため、`par_chunks` を使わず単一逐次 `f64` fold を用いる。
+//! - **`sum`/`mean`**: `f64` で累積し**最後に 1 回だけ** `f32` へ downcast する（`.claude/rules/coding-rust.md`）。
+//!   `max` は丸めを伴わない厳密選択で `f32` のまま。
+//! - **小サイズ直列フォールバック**（既定 OFF）: `REDUCTION_SEQUENTIAL_FALLBACK_ENABLED` が `true` かつ
+//!   `numel < REDUCTION_PARALLEL_MIN_ELEMS` のとき逐次腕へ落ちる（どちらの腕も bit 同一。
+//!   設計は `docs/perf/cpu-reduction-sequential-threshold.md`）。
 //!
-//! ## `sum`/`mean` の `f64` アキュムレータ契約（イシュー #1675）
+//! ## 空縮約・境界検査（REQ-8）
 //!
-//! `sum`（`sum_slice`／`axis_reduce_sum`）は `.claude/rules/
-//! coding-rust.md`「正規化統計・勾配の長軸縮約は `f64` アキュムレータで
-//! 統一する」契約に合わせ、`f64` で累積し**最後に 1 回だけ** `f32` へ
-//! downcast する（`backend-cuda::kernels_reduce` の sum カーネル
-//! （`REDUCE_SUM_ALL_PARTIAL_F32` 等）と同じ精度契約。`mean` は `sum` の
-//! 結果を除算するため同じ契約を継承する）。チャンク分割・出力要素の並列化
-//! 軸・累積順序自体は変更しない（本節冒頭の決定性契約はそのまま維持）。
-//! `max`（`max_slice`／`axis_reduce` 経由）は丸めを伴わない厳密選択の
-//! ため `f32` のまま（対象外）。
-//!
-//! ## 小サイズ直列フォールバック（機構導入済み・既定 OFF・イシュー #2101）
-//!
-//! 全 rayon サイトは 2 つのヘルパー（`chunk_partials`・`map_outputs`）経由で、
-//! ゲート `REDUCTION_SEQUENTIAL_FALLBACK_ENABLED`（既定 `false`）が `true`
-//! かつ入力要素数（`numel`）が `REDUCTION_PARALLEL_MIN_ELEMS` 未満のとき
-//! だけ逐次腕へ落ちる。ゲート `false` の間は変更前と完全に同一（常に rayon）。
-//! 逐次腕もチャンク内 fold → チャンク番号順 fold の 2 段構造・出力要素ごとの
-//! 昇順累積を保つため、どちらの腕も bit 同一（上記「決定性契約」を壊さない）。
-//!
-//! - しきい値の値は未実測の暫定候補。M4 Max・GB10 での実機スイープと A/B の
-//!   判定は #2102（規則は `docs/perf/logs/elemental-reduction-ab-2102/RULE.txt`。
-//!   基盤は整備済み・実測は未実施でゲートは既定 OFF のまま）で決める。`crate::elementwise::PARALLEL_THRESHOLD` は累積を伴わない
-//!   契約向けの値であり流用しない（`docs/perf/cpu-parallel-threshold-sweep.md`）。
-//! - `mse_loss_backward` への適用は #1578 で REJECT 確定（対象外）。
-//! - 設計・事前登録規則は `docs/perf/cpu-reduction-sequential-threshold.md`。
-//! - `logsumexp`／`vector_norm_p` の全縮約側はもともと逐次のため対象外。
-//!
-//! ## 空縮約の意味論
-//!
-//! - `sum` は単位元 `0.0`（NumPy 互換）を返す。
-//! - `max`/`mean` は単位元を持たないため [`ReduceError::EmptyReduction`] を
-//!   返す（NaN を黙って返さない安全側の設計）。
-//!
-//! ## 境界検査（REQ-8）
-//!
-//! 性能下限・最適化の達成を理由に手動境界チェックを省略しない。`Tensor::get`
-//! （境界チェック付き安全アクセス）のみを用い、`get_unchecked` 等は使わない。
+//! `sum` は単位元 `0.0`、`max`/`mean` は [`ReduceError::EmptyReduction`]（NaN を黙って返さない）。
+//! 手動境界チェックは省略せず、`Tensor::get`（境界チェック付き）のみを用いる。
 
 use std::fmt;
 
@@ -92,16 +36,13 @@ use rayon::prelude::*;
 pub(crate) const CHUNK: usize = 4096;
 
 /// 全縮約サイトの rayon fork-join を要素数で逐次へ落とす機構の**ゲート**
-/// （イシュー #2101。低レイヤー診断 `docs/perf/lowlayer-diagnosis-2026-09-12.md`
-/// §4 の小形状 fork-join 固定費対策）。`false`（既定）の間は全サイトが従来
-/// どおり常に rayon 経由で、挙動は変更前と完全に同一。`true` への切替は
-/// #2102 の事前登録判定（`docs/perf/logs/elemental-reduction-ab-2102/RULE.txt`。
-/// Phase 0 の規則は `docs/perf/logs/elemental-reduction-threshold-2101/
-/// RULE.txt`）で ADOPT となった場合のみ。A/B スクリプト
-/// `scripts/bench/framework-compare/run_ab_reduction_threshold_cpu.sh` は本 2 定数の
-/// 宣言を 1 行形式のまま sed で読むため、宣言の書式を変えない（ドリフト検査は
-/// `tests::ab_script_constant_declarations_are_parseable`）。`mse_loss_backward` は #1578 で REJECT
-/// 確定のため対象外。
+/// （`docs/perf/lowlayer-diagnosis-2026-09-12.md` §4 の小形状 fork-join 固定費対策）。
+/// `false`（既定）の間は全サイトが常に rayon 経由。`true` への切替は事前登録判定
+/// （`docs/perf/logs/elemental-reduction-ab-2102/RULE.txt`）で ADOPT となった場合のみ。
+/// A/B スクリプト `scripts/bench/framework-compare/run_ab_reduction_threshold_cpu.sh` は本 2 定数の
+/// 宣言を 1 行形式のまま sed で読むため、宣言の書式を変えない
+/// （ドリフト検査は `tests::ab_script_constant_declarations_are_parseable`）。
+/// `mse_loss_backward` は REJECT 確定のため対象外。
 pub(crate) const REDUCTION_SEQUENTIAL_FALLBACK_ENABLED: bool = false;
 
 /// 逐次へ落とす入力要素数（`numel`）の**未実測の暫定候補**。ゲートが
@@ -284,20 +225,14 @@ fn gather_elements(a: &Tensor<f32>) -> Vec<f32> {
     out
 }
 
-/// `data` を [`CHUNK`] 単位に分割し、決定性契約（モジュール doc 参照）に
-/// 従って `sum` を計算する。逐次フォールバック機構（イシュー #2101）は
-/// 導入済みだが既定 OFF のため、現状は常に rayon 経由（`ThreadPoolBuilder::
-/// num_threads(1)` 下でも `par_chunks` の順序保持契約により逐次実行と
-/// bit 完全一致する）で計算する。
+/// `data` を [`CHUNK`] 単位に分割し、決定性契約（モジュール doc 参照）に従って `sum` を計算する。
+/// 逐次フォールバック機構は既定 OFF のため常に rayon 経由（`ThreadPoolBuilder::num_threads(1)` 下でも
+/// `par_chunks` の順序保持契約により逐次実行と bit 完全一致する）。
 ///
-/// アキュムレータは `f64`（チャンク内・チャンク間結合とも）で、**最後に
-/// 1 回だけ** `f32` へ downcast する（`.claude/rules/coding-rust.md`
-/// 「正規化統計・勾配の長軸縮約は `f64` アキュムレータで統一する」契約。
-/// `backend-cuda::kernels_reduce`（`REDUCE_SUM_ALL_PARTIAL_F32`／
-/// `REDUCE_SUM_ALL_FINALIZE_F32`。イシュー #1584）と同じ精度契約を CPU
-/// 参照実装にも揃える。チャンク分割・結合順序自体は変更しない — 変更は
-/// 各要素の畳み込み精度のみであり、REQ-2 の許容誤差（統一複合判定）を
-/// 緩和するものではない。イシュー #1675 codex-review 指摘）。
+/// アキュムレータは `f64`（チャンク内・チャンク間結合とも）で、**最後に 1 回だけ** `f32` へ downcast する
+/// （`.claude/rules/coding-rust.md`「正規化統計・勾配の長軸縮約は `f64` アキュムレータで統一する」契約。
+/// `backend-cuda::kernels_reduce` の `REDUCE_SUM_ALL_PARTIAL_F32`／`REDUCE_SUM_ALL_FINALIZE_F32` と同じ精度契約）。
+/// チャンク分割・結合順序は不変で、REQ-2 の許容誤差を緩和しない。
 fn sum_slice(data: &[f32]) -> f32 {
     sum_slice_f64(data) as f32
 }
@@ -366,25 +301,15 @@ pub(crate) fn checked_product(dims: &[usize]) -> Result<usize, ReduceError> {
         .ok_or(ReduceError::Shape(ShapeError::ElementCountOverflow))
 }
 
-/// [`checked_product`] に加え、`f32` 換算のバイトサイズが `Vec` の
-/// allocation 上限（`isize::MAX` バイト）に収まるかも検査する
-/// （`backend-cpu::ops::checked_alloc_numel_f32`／`backend-cuda::
-/// ops::checked_bytes_for`／`backend-metal::ops::checked_bytes_for`／
-/// `autodiff::bool_ops::checked_bytes_for` と同型の独立複製。可視性の
-/// 意味論が異なるモジュール・クレートを跨ぐため個別に持つ方針は本
-/// リポジトリの既存パターン〈`backend-cpu::ops.rs` の同名関数
-/// doc〉を踏襲する）。
+/// [`checked_product`] に加え、`f32` 換算のバイトサイズが `Vec` の allocation 上限
+/// （`isize::MAX` バイト）に収まるかも検査する（`backend-cpu::ops::checked_alloc_numel_f32`／
+/// `backend-cuda::ops::checked_bytes_for`／`backend-metal::ops::checked_bytes_for`／
+/// `autodiff::bool_ops::checked_bytes_for` と同型の独立複製。クレート境界を跨ぐため個別に持つ）。
 ///
-/// **動機**: `logsumexp`／`vector_norm_p`／`vector_norm`（イシュー
-/// #2287 で追加）・`var`（イシュー #2288 で追加）は小さなストレージ
-/// を巨大な shape へ broadcast した view を受け取りうる。`outer *
-/// inner`（軸指定側の出力要素数）や `a.numel()`（全縮約・非
-/// contiguous 側の入力要素数）は `usize` の積としては収まっても、
-/// `f32` 換算のバイト数が `isize::MAX` を超えることがあり、その
-/// まま `Vec::with_capacity`／`.collect()` へ進むと型付きエラー
-/// ではなく capacity overflow panic になる（本番経路 panic 禁止
-/// 規約 `.claude/rules/coding-rust.md`。codex-review P1 指摘の是正・
-/// イシュー #2147・PR #2263）。
+/// **動機**: `logsumexp`／`vector_norm_p`／`vector_norm`／`var` は、小さなストレージを巨大な shape へ
+/// broadcast した view を受け取りうる。要素数積が `usize` に収まっても `f32` 換算のバイト数が
+/// `isize::MAX` を超えると、`Vec::with_capacity`／`.collect()` が型付きエラーではなく capacity overflow
+/// panic になる（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。
 pub(crate) fn checked_alloc_numel_f32(shape: &[usize]) -> Result<usize, ReduceError> {
     let numel = checked_product(shape)?;
     let bytes = numel
@@ -448,13 +373,10 @@ where
     map_outputs(total_out.saturating_mul(axis_len), total_out, compute)
 }
 
-/// [`axis_reduce`] の `sum` 専用版。走査構造は完全に同一（並列化軸・
-/// 縮約順序とも）だが、アキュムレータを `f64` にし出力要素ごとに
-/// **最後に 1 回だけ** `f32` へ downcast する（[`sum_slice`] と同じ
-/// `.claude/rules/coding-rust.md` 契約。`mean` の軸指定経路も本関数の
-/// 結果を除算するため同じ精度契約を継承する）。`max`（[`axis_reduce`]
-/// 経由。丸めなしの厳密選択）は本関数の対象外（イシュー #1675
-/// codex-review 指摘）。
+/// [`axis_reduce`] の `sum` 専用版。走査構造（並列化軸・縮約順序）は同一で、アキュムレータを `f64` にし
+/// 出力要素ごとに**最後に 1 回だけ** `f32` へ downcast する（[`sum_slice`] と同じ
+/// `.claude/rules/coding-rust.md` 契約。`mean` の軸指定経路も本関数の結果を除算するため継承する）。
+/// `max`（[`axis_reduce`] 経由。丸めなしの厳密選択）は対象外。
 fn axis_reduce_sum(a: &Tensor<f32>, axis: usize) -> Vec<f32> {
     let shape = a.shape();
     let outer_dims = &shape[..axis];
@@ -651,29 +573,17 @@ fn axis_reduce_vector_norm(a: &Tensor<f32>, axis: usize, kind: NormKind) -> Vec<
     map_outputs(total_out.saturating_mul(axis_len), total_out, compute)
 }
 
-/// 軸指定・全縮約いずれにも対応する `var`（`torch.var(dim, correction)`
-/// 相当。イシュー #1723）。`dim=None` は rank 0（スカラー）テンソルを
-/// 返す。数値契約は [`fandhe_ai_tensor_core::BackendOps::var`] doc を
-/// 正とする。
+/// 軸指定・全縮約いずれにも対応する `var`（`torch.var(dim, correction)` 相当）。`dim=None` は rank 0
+/// （スカラー）テンソルを返す。数値契約は [`fandhe_ai_tensor_core::BackendOps::var`] doc を正とする。
 ///
-/// 縮約対象の要素数 `n`（`dim=Some(axis)` は `shape[axis]`・`dim=None`
-/// は全要素数）が `0` の場合は [`ReduceError::EmptyReduction`]、
-/// `n <= correction` の場合は [`ReduceError::InsufficientDegreesOfFreedom`]
-/// を返す。
+/// 縮約対象の要素数 `n` が `0` なら [`ReduceError::EmptyReduction`]、`n <= correction` なら
+/// [`ReduceError::InsufficientDegreesOfFreedom`] を返す。
 ///
-/// **確保前のバイト数上限検査（`checked_alloc_numel_f32`。イシュー
-/// #2288）**: `vector_norm`（イシュー #2287）と同じ理由・同じ位置で、
-/// 小さなストレージを巨大な shape へ broadcast した view に対する
-/// `gather_elements`（非 contiguous 全縮約）・`axis_reduce_var`
-/// の `.collect()`（軸指定）の確保前に、要素数積の `usize`
-/// オーバーフロー・`Vec` allocation 上限（`isize::MAX` バイト）超過を
-/// 型付きエラーで拒否する（本番経路 panic 禁止規約
-/// `.claude/rules/coding-rust.md`）。本関数の中間バッファ（`var_slice`
-/// ／`axis_reduce_var` の `f64` アキュムレータ）はいずれも出力要素
-/// ごとのスタックローカル変数であり `Vec` として確保しないため、
-/// `f32` 換算の検査のみで足りる（`autodiff::var.rs::
-/// var_std_out_shape_checked` が入口で `f64` 出力検査も行う eval 側
-/// 〈`Vec<f64>` 中間バッファを持つ〉との違い）。
+/// **確保前のバイト数上限検査**（`checked_alloc_numel_f32`）: `vector_norm` と同じ理由・同じ位置で、
+/// 巨大な shape へ broadcast した view に対する `gather_elements`（非 contiguous 全縮約）・
+/// `axis_reduce_var` の `.collect()` の確保前に、要素数積の `usize` オーバーフロー・`Vec` allocation 上限
+/// （`isize::MAX` バイト）超過を型付きエラーで拒否する（`.claude/rules/coding-rust.md`）。
+/// 中間の `f64` アキュムレータは出力要素ごとのスタックローカルで `Vec` 確保がないため、`f32` 換算の検査で足りる。
 pub fn var(
     a: &Tensor<f32>,
     dim: Option<usize>,
@@ -807,30 +717,17 @@ fn nan_propagating_max_f64(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `logsumexp`（`dim=None` の全縮約対象。空でないことは呼び出し元
-/// [`logsumexp`] が事前検査済みの前提）を `f64` で計算する（イシュー
-/// #2147・PR #2263 codex-review P2 是正）。`m = max(x)`（非有限なら
-/// 安定化シフトを `0` に切り替える）→`Σ exp(x_i − m)` を `f64` で蓄積
-/// → `ln(acc) + m` を計算し、最後に 1 回だけ `f32` へ downcast する
-/// （`fandhe_ai_tensor_core::BackendOps::logsumexp` doc「数値契約」
-/// 参照）。
+/// `logsumexp`（`dim=None` の全縮約対象。空でないことは呼び出し元 [`logsumexp`] が事前検査済みの前提）を
+/// `f64` で計算する。`m = max(x)`（非有限なら安定化シフトを `0` に切り替える）→ `Σ exp(x_i − m)` を
+/// `f64` で蓄積 → `ln(acc) + m` を計算し、最後に 1 回だけ `f32` へ downcast する
+/// （`fandhe_ai_tensor_core::BackendOps::logsumexp` doc「数値契約」参照）。
 ///
-/// **`par_chunks` を使わない理由（他の全縮約 slice 関数〈`sum_slice`
-/// 等〉との違い）**: この関数は `eval::logsumexp_along`（`dim=None`
-/// 時の `outer=1, axis_len=n, inner=1` 分解）の**逐次 `f64` 蓄積**
-/// （`0..n` を単一の `fold` で左から右へ加算）と bit 完全一致させる
-/// 契約を持つ（`docs/autodiff-reduce-ops-decision.md` §2.4）。CHUNK
-/// 単位でチャンク内を逐次累積してからチャンク結果をチャンク番号順に
-/// 結合する方式（`sum_slice` 等が使う）は、浮動小数点加算が結合則を
-/// 満たさないため要素数が `CHUNK`（4096）を超えると eval の単一逐次
-/// fold と異なる丸め結果になり bit 一致が崩れる（PR #2263
-/// codex-review 指摘。回帰テストは `crates/facade/tests/
-/// reduce_ops_backend_parity.rs::
-/// cpu_logsumexp_vector_norm_p_forward_bit_matches_naive_reference_across_chunk_boundary`）。
-/// そのためこの全縮約経路は rayon 並列化を諦め、eval と同一の演算列
-/// （逐次 `f64` fold）をそのまま踏襲する。軸指定側
-/// （[`axis_reduce_logsumexp`]）は出力要素（lane）間のみ rayon で
-/// 並列化し、各 lane 内は元々逐次走査のため本問題は生じない。
+/// **`par_chunks` を使わない理由**: `eval::logsumexp_along` の逐次 `f64` 蓄積（`0..n` を単一の
+/// `fold`）と bit 完全一致させる契約（`docs/autodiff-reduce-ops-decision.md` §2.4）のため。
+/// チャンク結合方式（`sum_slice` 等）は結合則が成り立たず、要素数が `CHUNK`（4096）を超えると丸めが
+/// 食い違う（回帰テストは `crates/facade/tests/reduce_ops_backend_parity.rs` の
+/// `cpu_logsumexp_vector_norm_p_forward_bit_matches_naive_reference_across_chunk_boundary`）。
+/// 軸指定側（[`axis_reduce_logsumexp`]）は lane 間のみ rayon 並列で、各 lane 内は逐次のため問題ない。
 fn logsumexp_slice(data: &[f32]) -> f32 {
     let m = data.iter().fold(f64::NEG_INFINITY, |acc, &v| {
         nan_propagating_max_f64(acc, v as f64)
@@ -935,18 +832,13 @@ pub fn logsumexp(a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, Red
     Tensor::new(data, &out_shape).map_err(ReduceError::Shape)
 }
 
-/// p-ノルム（`data`。`dim=None` の全縮約対象。空でないこと・`p` が有限
-/// かつ正であることは呼び出し元 [`vector_norm_p`] が事前検査済みの
-/// 前提）を `f64` で計算する（イシュー #2147・PR #2263 codex-review
-/// P2 是正）。`mx = max|x_i|` を括り出してから
-/// `norm = mx · (Σ (|x_i|/mx)^p)^(1/p)` を計算する overflow-safe な
-/// スケール形（`fandhe_ai_tensor_core::BackendOps::vector_norm_p` doc
-/// 「数値契約」参照）。
+/// p-ノルム（`data`。`dim=None` の全縮約対象。空でないこと・`p` が有限かつ正であることは
+/// 呼び出し元 [`vector_norm_p`] が事前検査済みの前提）を `f64` で計算する。
+/// `mx = max|x_i|` を括り出してから `norm = mx · (Σ (|x_i|/mx)^p)^(1/p)` を計算する
+/// overflow-safe なスケール形（`fandhe_ai_tensor_core::BackendOps::vector_norm_p` doc「数値契約」参照）。
 ///
-/// **`par_chunks` を使わない理由**: [`logsumexp_slice`] と同じ理由
-/// （同関数 doc 参照）で、`eval::vector_norm_p_along`（`dim=None` 時の
-/// 逐次 `f64` fold）と bit 完全一致させる契約を持つため、この全縮約
-/// 経路は rayon 並列化を用いない。
+/// **`par_chunks` を使わない理由**: [`logsumexp_slice`] と同じ（同関数 doc 参照）。
+/// `eval::vector_norm_p_along` の逐次 `f64` fold と bit 完全一致させる契約のため。
 fn vector_norm_p_slice(data: &[f32], p: f64) -> f32 {
     let mx = data.iter().fold(0.0f64, |acc, &v| {
         nan_propagating_max_f64(acc, (v as f64).abs())
@@ -1596,14 +1488,10 @@ mod tests {
         ));
     }
 
-    // --- `logsumexp`／`vector_norm_p` の確保前バイト数上限検査
-    // （codex-review P1 是正・イシュー #2147・PR #2263）: 小さな
-    // ストレージを巨大な shape へ broadcast した view は、要素数積が
-    // `usize` に収まっても `f32` 換算のバイト数が `isize::MAX` を
-    // 超えうる。`checked_alloc_numel_f32` が `Vec::with_capacity`／
-    // `.collect()` 前に型付きエラーで拒否し panic しないことを検証する
-    // （本質は panic しないこと。エラー内容は `ElementCountOverflow`
-    // で共通）。
+    // --- `logsumexp`／`vector_norm_p` の確保前バイト数上限検査: 小さなストレージを巨大な shape へ
+    // broadcast した view は、要素数積が `usize` に収まっても `f32` 換算のバイト数が
+    // `isize::MAX` を超えうる。`checked_alloc_numel_f32` が `Vec::with_capacity`／`.collect()` 前に
+    // 型付きエラーで拒否し panic しないことを検証する（エラー内容は `ElementCountOverflow` で共通）。
 
     #[test]
     fn logsumexp_vector_norm_p_axis_reduce_rejects_huge_broadcast_output_without_panicking() {
@@ -1932,16 +1820,12 @@ mod tests {
         }
     }
 
-    /// `crate::elementwise::PARALLEL_THRESHOLD` 相当のサイズ（reduction 自体
-    /// はこの閾値で分岐しない。上記テスト同様、代表サイズとして流用する
-    /// のみ）で、軸指定 reduction（`axis_reduce`）がシングルスレッド／
+    /// `crate::elementwise::PARALLEL_THRESHOLD` 相当のサイズ（reduction 自体はこの閾値で分岐せず、
+    /// 代表サイズとして流用するのみ）で、軸指定 reduction（`axis_reduce`）がシングルスレッド／
     /// マルチスレッドプール間で bit 完全一致することを確認する。
-    /// shape は `[outer, axis_len]`（`axis=1`）とし、`outer` は各
-    /// `total_in` の約数（`32,767 = 7 × 4,681`・`32,768 = 4 × 8,192`・
-    /// `32,769 = 3 × 10,923`）を取って丸めなしで正確に `total_in` 要素の
-    /// 入力を構成する（当初の `outer = 4` 固定 + `div_ceil` 丸めでは
-    /// 閾値直下 32,767 が 32,768 要素へ丸まり閾値ちょうどと同一 shape に
-    /// なっていた。PR #1066 codex-review P2 対応）。
+    /// shape は `[outer, axis_len]`（`axis=1`）で、`outer` は各 `total_in` の約数
+    /// （`32,767 = 7 × 4,681`・`32,768 = 4 × 8,192`・`32,769 = 3 × 10,923`）を取り、
+    /// 丸めなしで正確に `total_in` 要素の入力を構成する（閾値直下と閾値ちょうどを別 shape にするため）。
     #[test]
     fn parallel_threshold_boundary_deterministic_axis_reduction() {
         let threshold = crate::elementwise::PARALLEL_THRESHOLD;

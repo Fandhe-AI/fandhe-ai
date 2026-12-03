@@ -1,43 +1,26 @@
-//! 融合 softmax 順伝播カーネル（CPU 参照実装。NEON + `rayon` 行方向並列。
-//! イシュー #607）。
+//! 融合 softmax 順伝播カーネル（CPU 参照実装。NEON + `rayon` 行方向並列）。
 //!
-//! `backend-cuda::softmax`（#594）・`backend-metal::softmax`（#604）と同じ
-//! モジュール構成方針を踏襲する: [`run_softmax_f32`] を公開エントリとし、
+//! `backend-cuda::softmax`・`backend-metal::softmax` と同じ構成で、[`run_softmax_f32`] が公開エントリ。
 //! `ops.rs::CpuBackendOps::run_fused` は canonical 融合プラン
-//! （`exp(x - max(x)) / sum(exp(x - max(x)))`）検出時（`match_softmax_plan`
-//! 参照）に本モジュールへルーティングする。
+//! （`exp(x - max(x)) / sum(exp(x - max(x)))`。`match_softmax_plan`）の検出時に本モジュールへ回す。
 //!
-//! # exp 実装方式の採用判断（受入基準 2。tolerance 緩和なし）
+//! # exp 実装方式（tolerance 緩和なし）
 //!
-//! 標準 `f32::exp` を採用する。理由:
-//! 1. `onnx-interop` 素朴実装（`ops/softmax.rs`）・GPU parity テストの CPU
-//!    参照実装がいずれも `f32::exp`／`expf` を使うため、REQ-2 一致が構成上
-//!    保証される。
-//! 2. `exp2` 変換（GPU カーネルが実際に計算する `exp2(x * log2(e))`）との
-//!    A/B 比較はアーキテクチャ非依存の算術（`f32::exp2` と `f32::exp` の
-//!    比較のみで NEON intrinsic を要さない）であり x86_64 でも実行可能
-//!    なため、`tests::exp2_matches_exp_within_parity_tolerance`（本モジュール
-//!    末尾）で実施済み。softmax の実引数域（`v - max <= 0`。極値
-//!    `[-1e30, 0]` を含む）で REQ-2 統一複合判定
-//!    （[`crate::parity::compare`]）を満たすことを確認したうえで、桁数
-//!    増（追加の `log2(e)` 乗算・`exp2` 呼び出し）に見合う性能上の利点が
-//!    softmax 単体では小さいため、実装を分岐させず `f32::exp` に統一する
-//!    判断とした（GPU 側との一致根拠は 3. を参照）。
-//! 3. NEON 多項式近似 exp は、本実装セッション・CI が x86_64 のため
-//!    aarch64 実機での実測 A/B 検証ができない。未検証の近似実装を出荷
-//!    経路として採用すると REQ-2 複合判定に対し安全側でないため不採用。
-//!    実機 A/B による将来採用はフォローアップ（実機検証環境
-//!    `docs/real-hardware-verification-env.md` でのみ実行可能）。
-//! 4. GPU 側 `exp2` カーネルとの一致は既存 CUDA/Metal parity テスト
-//!    （`f32::exp` ベース CPU 参照で green）が実証済みであり、本実装が
-//!    同じ参照点を使うことで一致根拠を引き継ぐ。
+//! 標準 `f32::exp` を採用する。
+//! 1. `onnx-interop` の素朴実装・GPU parity テストの CPU 参照実装がいずれも `f32::exp`／`expf` を
+//!    使うため、REQ-2 一致が構成上保証される。GPU 側 `exp2` カーネルとの一致も、同じ参照点を
+//!    使うことで既存 CUDA/Metal parity テストの根拠を引き継ぐ。
+//! 2. `exp2(x * log2(e))` との A/B（`tests::exp2_matches_exp_within_parity_tolerance`）は、
+//!    実引数域（`v - max <= 0`。極値 `[-1e30, 0]` を含む）で REQ-2 統一複合判定
+//!    （[`crate::parity::compare`]）を満たす。性能上の利点が小さいため実装は分岐させない。
+//! 3. NEON 多項式近似 exp は aarch64 実機での A/B 検証が未実施で、未検証の近似を出荷経路にすると
+//!    REQ-2 に対し安全側でないため不採用（実機検証は `docs/real-hardware-verification-env.md`）。
 //!
 //! # NEON / スカラー二重経路・FMA 契約・境界検査
 //!
-//! [`rmsnorm`](crate::rmsnorm) モジュールと同じ方針（`cfg(target_arch =
-//! "aarch64")` の `std::arch::aarch64` intrinsics + 常時コンパイルの
-//! スカラー参照実装。REQ-8 境界検査は `as_chunks::<4>()` の full チャンクの
-//! みを `unsafe` ロード対象とする）。
+//! [`rmsnorm`](crate::rmsnorm) と同じ方針（aarch64 の `std::arch::aarch64` intrinsics + 常時
+//! コンパイルのスカラー参照実装。REQ-8 境界検査は `as_chunks::<4>()` の full チャンクのみを
+//! `unsafe` ロード対象とする）。
 
 use rayon::prelude::*;
 
@@ -405,11 +388,9 @@ mod tests {
         }
     }
 
-    // codex-review 指摘（PR #1664）の回帰検証: `crates/autodiff/src/
-    // eval.rs::log_softmax_along_precision_tests` と同一のケース。
-    // `max_v + ln(sum_exp)` を先に加算してから `v` から引く実装では
-    // 丸め落ちが発生し `log_softmax([1e8, 1e8])` が `[0.0, 0.0]`
-    // （期待値 `[-ln(2), -ln(2)]`）になっていた。
+    // `crates/autodiff/src/eval.rs::log_softmax_along_precision_tests` と同一のケース:
+    // `max_v + ln(sum_exp)` を先に加算してから `v` から引くと丸め落ちし、
+    // `log_softmax([1e8, 1e8])` が `[0.0, 0.0]`（期待値 `[-ln(2), -ln(2)]`）になる。
     #[test]
     fn run_log_softmax_f32_large_common_offset_does_not_round_away_ln_sum_exp() {
         let out = run_log_softmax_f32(&[1e8, 1e8], 1, 2).unwrap();

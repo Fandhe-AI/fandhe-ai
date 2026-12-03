@@ -1,51 +1,28 @@
-//! 融合 RMSNorm 順伝播カーネル（CPU 参照実装。NEON + `rayon` 行方向並列。
-//! イシュー #607）。
+//! 融合 RMSNorm 順伝播カーネル（CPU 参照実装。NEON + `rayon` 行方向並列）。
 //!
-//! `backend-cuda::rmsnorm`（#592）・`backend-metal::rmsnorm`（#604）と同じ
-//! モジュール構成方針を踏襲する: [`run_rmsnorm_f32`]（標準 RMSNorm。`mean`
-//! 化 + `eps` + 任意 `weight`）を公開エントリとし、`ops.rs::CpuBackendOps::
-//! run_fused` は canonical 融合プラン（`mean` 化・`eps`・`weight` を含まない
-//! `x * rsqrt(sum(x^2))`）専用の内部エントリ `run_rmsnorm_f32_raw` を
-//! `inv_n = 1.0` で直接呼ぶ（`match_rmsnorm_plan` が一致判定するプラン
-//! 形状は CUDA `rmsnorm.rs::match_rmsnorm_plan` と 1:1 対応）。
+//! `backend-cuda::rmsnorm`・`backend-metal::rmsnorm` と同じ構成で、[`run_rmsnorm_f32`]
+//! （標準 RMSNorm。`mean` 化 + `eps` + 任意 `weight`）が公開エントリ。
+//! `ops.rs::CpuBackendOps::run_fused` は canonical 融合プラン（`x * rsqrt(sum(x^2))`）専用の
+//! `run_rmsnorm_f32_raw` を `inv_n = 1.0` で直接呼ぶ（`match_rmsnorm_plan` は CUDA 側と 1:1 対応）。
 //!
 //! # NEON / スカラー二重経路
 //!
-//! aarch64（Metal 実機の Apple Silicon・DGX Spark GB10 Grace CPU いずれでも
-//! 常時利用可能なベースライン ISA）では `std::arch::aarch64` intrinsics を
-//! 使い、他アーキテクチャ（x86_64 開発環境・CI）はスカラー経路を使う
-//! （`gemm_blis/microkernel/neon.rs` 冒頭コメントの既存整理を踏襲。
-//! `target_feature` によるコンパイル時分岐は不要）。スカラー経路は
-//! `pub(crate)` とし、非 aarch64 では常時コンパイル、aarch64 では本ファイル
-//! 内 `#[cfg(test)] mod tests` の NEON との A/B 同値テストからのみ参照する
-//! （`cfg(any(not(aarch64), test))`。dead_code 判定はコンパイル単位ごとの
-//! ため、テスト専用参照のみでは aarch64 の非テストビルドで dead_code に
-//! なる点に注意）。
+//! aarch64 では `std::arch::aarch64` intrinsics、他アーキテクチャはスカラー経路を使う
+//! （コンパイル時の `target_feature` 分岐は不要）。スカラー経路は `pub(crate)` で、
+//! aarch64 では `#[cfg(test)]` の NEON との A/B 同値テストからのみ参照する
+//! （`cfg(any(not(aarch64), test))`。テスト専用参照だけだと非テストビルドで dead_code になる）。
 //!
-//! # FMA 契約（REQ-2）
+//! # FMA 契約（REQ-2）と縮約精度契約
 //!
-//! 正規化（`x * rstd * w`）等の要素演算は `f32::mul_add` 系の FMA を用いて
-//! GPU 側 `fmaf`／`simdgroup_multiply_accumulate` の既定 FMA 契約と揃える。
-//! 二乗和の縮約のみ下記の縮約精度契約（`f64` 昇格後に `f64::mul_add`、
-//! NEON は `vfmaq_f64`）が優先する（`.claude/rules/coding-rust.md`）。
-//!
-//! # 縮約精度契約（正規化統計の f64 アキュムレータ統一。イシュー #1102）
-//!
-//! 二乗和（`rstd` 導出）は要素を先に `f64` へ昇格してから二乗し、`f64`
-//! アキュムレータで蓄積して `rstd` へ代入する 1 回だけ `f32` へ downcast
-//! する（overflow 回避のため二乗前に昇格する。`AGENTS.md`／
-//! `.claude/rules/coding-rust.md` の「正規化統計・勾配の長軸縮約は f64
-//! アキュムレータ（Metal は Kahan 補償和 f32）で統一する」契約。CUDA
-//! 側 forward の `double` アキュムレータ化〈`kernels_rmsnorm.rs` §9.7
-//! 追補〉と揃える全バックエンド統一。ユーザー承認 2026-09-01）。matmul
-//! 系の FMA 契約（`f32::mul_add`）自体は不変であり、本契約は縮約
-//! （正規化統計・勾配の長軸和）に限定して精度を引き上げるものである。
+//! 正規化（`x * rstd * w`）等の要素演算は `f32::mul_add` の FMA で GPU 側の既定 FMA 契約と揃える。
+//! 二乗和（`rstd` 導出）は要素を先に `f64` へ昇格して二乗し、`f64` アキュムレータ
+//! （`f64::mul_add`、NEON は `vfmaq_f64`）で蓄積して最後に 1 回だけ `f32` へ downcast する
+//! （overflow 回避のため二乗前に昇格。`.claude/rules/coding-rust.md` の正規化統計の縮約契約）。
 //!
 //! # 境界検査（REQ-8）
 //!
-//! NEON 経路は `as_chunks::<4>()` で検証済みの full チャンクのみを `unsafe`
-//! ロード対象とし、端数（`hidden % 4 != 0`）はスカラーで処理する
-//! （`get_unchecked` は使わない）。
+//! NEON 経路は `as_chunks::<4>()` で検証済みの full チャンクのみを `unsafe` ロード対象とし、
+//! 端数（`hidden % 4 != 0`）はスカラーで処理する（`get_unchecked` は使わない）。
 
 use rayon::prelude::*;
 
@@ -60,9 +37,8 @@ pub enum RmsNormError {
     InvalidShape { detail: String },
     /// `w` が指定されているが `w.len() != hidden`。
     WeightLenMismatch { hidden: usize, w_len: usize },
-    /// `eps` が有限でないか負（`backend-cuda::rmsnorm::
-    /// validate_rmsnorm_launch`／`row_kernel::validate_row_kernel_launch`
-    /// と同型の検証。CPU 側は本 PR まで欠落していた〈codex-review 指摘〉）。
+    /// `eps` が有限でないか負（`backend-cuda::rmsnorm::validate_rmsnorm_launch`／
+    /// `row_kernel::validate_row_kernel_launch` と同型の検証）。
     InvalidEps { eps: f32 },
 }
 
@@ -406,8 +382,7 @@ mod tests {
         assert!(validate_rmsnorm_launch(3, 8, 24, None, 0.0).is_ok());
     }
 
-    /// CUDA／Metal は不正な `eps` を拒否するが、CPU は本 PR まで受理し
-    /// `NaN` 出力を生んでいた（codex-review 指摘）。
+    /// CUDA／Metal と同様に、不正な `eps` は `NaN` 出力を生まず拒否する。
     #[test]
     fn run_rmsnorm_f32_rejects_invalid_eps() {
         let x = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -440,14 +415,9 @@ mod tests {
         }
     }
 
-    /// NaN 伝播の意味論を CPU 単体で確認する回帰テスト（イシュー #1102。
-    /// codex-review 指摘・PR #1120: Metal 側 scale/ssq 方式が `NaN` 入力
-    /// を黙って捨てていた問題の是正に合わせ、全バックエンド共通の意味論
-    /// 「行内に `NaN` 要素が 1 つでもあれば行全体の出力が `NaN` になる」
-    /// を CPU 参照実装でも回帰検出する。CPU は `f64::mul_add` の逐次和
-    /// のため NaN は自然に伝播する契約であり、本テストはその契約が崩れ
-    /// ないことをロックする）。スカラー・NEON 両経路を通す
-    /// `hidden`（4 の倍数・非倍数の両方）で確認する。
+    /// NaN 伝播の意味論: 行内に `NaN` 要素が 1 つでもあれば行全体の出力が `NaN` になる
+    /// （全バックエンド共通。CPU は `f64::mul_add` の逐次和のため自然に伝播する）。
+    /// スカラー・NEON 両経路を通す `hidden`（4 の倍数・非倍数の両方）で確認する。
     #[test]
     fn run_rmsnorm_f32_propagates_nan_for_row_with_nan_element() {
         for hidden in [4usize, 5] {

@@ -1,35 +1,21 @@
-//! 累積和／累積積カーネル（`torch.cumsum`／`torch.cumprod` 相当。
-//! イシュー #1731）。
+//! 累積和／累積積カーネル（`torch.cumsum`／`torch.cumprod` 相当）。
 //!
-//! [`fandhe_ai_tensor_core::BackendOps::cumsum`]／[`BackendOps::cumprod`]
-//! （`ops.rs`）の CPU 実装本体。`ops.rs::cumsum`／`cumprod` は本モジュール
-//! （`scan::cumsum`／`scan::cumprod`）へ直接委譲するのみで `dim` の
-//! 再検査は行わないため、本モジュール自身が
-//! [`fandhe_ai_tensor_core::reduce_out_shape`] による検査を独立に行う
-//! （fail-closed 境界の二重化は呼び出し元がさらに上流の `Var::cumsum`／
-//! `cumprod` で行う検査との組で成立する。`.claude/rules/security.md` A08。
-//! `gather_scatter.rs` と同じ設計判断: `Var` を経由せず本モジュールを
-//! 直接呼ぶ経路でも範囲外 `dim` による誤動作・panic を防ぐ）。
+//! [`fandhe_ai_tensor_core::BackendOps::cumsum`]／[`BackendOps::cumprod`]（`ops.rs`）の CPU 実装本体。
+//! `ops.rs` は本モジュールへ直接委譲し `dim` の再検査をしないため、本モジュール自身が
+//! [`fandhe_ai_tensor_core::reduce_out_shape`] で独立に検査する（`.claude/rules/security.md` A08。
+//! `gather_scatter.rs` と同じ判断: `Var` を経由しない直接呼びでも範囲外 `dim` による誤動作・panic を防ぐ）。
 //!
-//! **数値契約**（[`fandhe_ai_tensor_core::BackendOps::cumsum`]／
-//! `cumprod` doc と同一。`.claude/rules/coding-rust.md` の f64
-//! アキュムレータ方針を forward の scan へ拡張したもの）: `dim` 以外の
-//! 軸の組（lane）ごとに `f64` アキュムレータを保持し、`dim` の添字
-//! 昇順に逐次計算する。各ステップの出力はその時点のアキュムレータを
-//! `f32` へ downcast したスナップショットであり、次ステップは
-//! downcast 後の `f32` を読み戻さない。`crates/autodiff/src/eval.rs::
-//! cumsum_along`／`cumprod_along`（`BackendOps` が `Unsupported` を
-//! 返したときのホストフォールバック）と**同一アルゴリズム**であり、
-//! 出力は `to_bits` で完全一致する契約とする（`tests/scan_parity.rs`
-//! で検証）。
+//! **数値契約**（`BackendOps::cumsum`／`cumprod` doc と同一。`.claude/rules/coding-rust.md` の
+//! f64 アキュムレータ方針を scan へ拡張）:
+//! - `dim` 以外の軸の組（lane）ごとに `f64` アキュムレータを保持し、`dim` の添字昇順に逐次計算する。
+//! - 各ステップの出力はその時点のアキュムレータを `f32` へ downcast したスナップショットで、
+//!   次ステップは downcast 後の `f32` を読み戻さない。
+//! - `crates/autodiff/src/eval.rs::cumsum_along`／`cumprod_along`（ホストフォールバック）と
+//!   同一アルゴリズムで、出力は `to_bits` で完全一致する（`tests/scan_parity.rs`）。
 //!
-//! `Tensor::contiguous()` で実体化してから `as_slice()`（常に `Some`
-//! を返す契約。`ops.rs::gemm_contiguity_fail_safe` 近傍のコメント
-//! 参照）で読むため、strided（transpose view 等）入力も正しく扱える。
-//! 並列化（rayon）は行わない単一スレッド逐次実装（lane 間は独立の
-//! ため将来並列化しても bit 同一は保たれるが、本 issue のスコープ外。
-//! `.claude/rules/out-of-scope-tracking.md` 対象）。`unsafe`／
-//! `unwrap`／`expect` は使わない（`.claude/rules/coding-rust.md`）。
+//! `Tensor::contiguous()` で実体化してから `as_slice()` で読むため、strided 入力も扱える。
+//! 並列化しない単一スレッド逐次実装（lane 間は独立で将来並列化しても bit 同一は保たれる）。
+//! `unsafe`／`unwrap`／`expect` は使わない（`.claude/rules/coding-rust.md`）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor, reduce_out_shape};
 
