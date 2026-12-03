@@ -2,47 +2,24 @@
 //! **ホスト⇔デバイス転送・待ちの回数**を、診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` で
 //! 有効）で記録する実機診断テスト。MLP 構成の `fit_on_transfer_diag_tests_4393` の兄弟で、数え方・出力形式
 //! （`FIT_ON_TRANSFER` 行）・§12 の上限式は同じ。Metal 側の同種記録は facade の
-//! `fit_on_parity_tests_4523::metal::fit_on_transfer_counts_are_recorded`（M6）で、ケースのラベルを揃える。
+//! `fit_on_parity_tests_4523::metal::fit_on_transfer_counts_are_recorded`（M6）で、構成とラベルを揃える。
 //! 合否基準の正は `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt`（§5・§8）。
 //!
-//! # 再現であること
-//! facade の `fit_on` からは診断カウンタへ届かない（4393 と同じ判断）。そこで
+//! facade の `fit_on` からは診断カウンタへ届かないため（4393 と同じ判断）、
 //! `crates/facade/src/compat/training/fit_on_loop.rs` のデバイス呼び出しの順序を 1 スレッド上で再現して数える。
-//! **facade から直接数えた値ではない**。順序は経路で異なる点を揃える:
-//! - CNN 経路（`fit_on_train_step` の Conv 分岐）: 学習・検証とも **y が先**（`upload_class_targets`）→ x。
-//! - ノード経路（`fit_on_train_step_nodes`・`fit_on_eval_nodes`）: **x が先**（先頭が Embedding なら
-//!   `upload_embedding_ids`）→ y。
+//! **facade から直接数えた値ではない**。順序は経路で異なる。CNN 経路（`fit_on_train_step` の Conv 分岐）は
+//! 学習・検証とも **y が先**（`upload_class_targets`）→ x、ノード経路（`fit_on_train_step_nodes`・
+//! `fit_on_eval_nodes`）は **x が先**（先頭が Embedding なら `upload_embedding_ids`）→ y。
 //!
-//! 開始時は store 構築 → 葉の取得、学習 1 step は upload → `train_step_device_chain_nodes_with_optimizer` →
-//! loss の読み出し、検証 1 バッチは upload → `evaluate_device_chain_layers`（本番どおり `logits: false`）、
-//! epoch 末は callback なしのためスナップショットなし、終了時は一括同期 1 回。
+//! 数えない範囲（コード監査。`mha_backward_transfer_diag_tests_4579` と同じ限界）: カウンタは
+//! `MemoryOps::upload`・`upload_h2d_new`・D2H・`stream_syncs` だけを数える。`mse.rs`・`reduce.rs` 等の
+//! `run_*`（ホスト入力経路。常駐経路では通らない見込み・未検証）の直接 `clone_htod`／`memcpy_dtoh`／
+//! `synchronize`、`pooling.rs` の解放リングの同期、`mha.rs` が初回に行うスケール定数の `clone_htod` は
+//! 数えない。したがって `seq_d` と `cnn` の値は**過少計数の可能性があり**、行の `within` を合否として解釈しない。
 //!
-//! # 構成（Metal M6 と同じ形）
-//! - `cnn_ce_val_acc`: conv(1→2,3×3)+ReLU → conv(2→3,3×3,pad1)+ReLU → max_pool(2) → flatten → linear(12→3)。
-//!   CE・SGD・Accuracy あり（m=2）、学習 10 行・検証 5 行（`[n,1,6,6]`）、バッチ 4（B_t=3・B_v=2）、E=3、P=6。
-//! - `seq_a_ce_val`: Embedding(9→6) → Linear(6→8)+ReLU → LayerNorm(8) → Linear(8→3)。CE・SGD・metrics なし
-//!   （m=1）、学習 11 行・検証 6 行（ids は rank 1）、バッチ 4、P=7。
-//! - `seq_d_mha_mha_mse_val`: MHA(E=4, heads=2) → MHA。MSE・SGD・検証つき（m=1）、入力 `[11,3,4]`・検証
-//!   `[6,3,4]`、P=16。4523 の `seq_d` と同じ形。
-//!
-//! # 観測できない範囲（コード監査。`mha_backward_transfer_diag_tests_4579` と同じ限界）
-//! 診断カウンタが数えるのは `MemoryOps::upload`・`upload_h2d_new`・D2H・`stream_syncs` だけで、次は**数えない**:
-//! - `stream.clone_htod`／`memcpy_dtoh`／`synchronize` の直接呼び出し。`mse.rs`・`reduce.rs`・`im2col.rs`・
-//!   `gather_scatter.rs`・`layer_norm.rs`・`norm_backward.rs`・`pooling.rs` の `run_*`（ホスト入力経路）に
-//!   あるが、常駐（device）経路の本体ではなくこれらは本テストの呼び出し列では通らない見込み（未検証）。
-//! - `pooling.rs` の `begin_call`／`finish_retire`（解放リングの `stream.synchronize()`）。max_pool2d の
-//!   常駐経路が通る場合の同期は数えられない可能性がある。
-//! - `mha.rs` の `prepare_multihead_attention_device` が初回に行うスケール定数の `clone_htod`。
-//!
-//! したがって `seq_d` と `cnn` の値は**過少計数の可能性があり**、行の `within` を合否として解釈しない。
-//!
-//! # 判定
-//! - 健全性だけ: 各呼び出しが `Ok`・loss が有限・初回 step で `mem_allocs > 0`・upload 区間で H2D が数えられる・
-//!   待ちが 1 回以上数えられる（カウンタが常に 0 を返す壊れ方でないことの対照）。
-//! - §12 の上限との比較（`within`）は出力するだけで、合否に使わない。新しい baseline にしない。超過は事実として
-//!   記録し、所有者へ戻す（上限・式・RULE は変えない）。
-//!
-//! 既定の設定でのみ回す。ビルドモードは debug・`--release` のどちらでも回る（記録専用。RULE の行ではない）。
+//! 合否は健全性だけ: 各呼び出しが `Ok`・loss が有限・初回 step で `mem_allocs > 0`・upload 区間で H2D と待ちが
+//! 数えられる。§12 の上限との比較（`within`）は出力のみで、超過は事実として記録し所有者へ戻す（上限・式・RULE は
+//! 変えない）。既定の設定でのみ、debug・`--release` のどちらでも回る（記録専用。RULE の行ではない）。
 //! 実行: `cargo test -p fandhe-ai-backend-cuda [--release] --lib fit_on_transfer_diag_tests_4601 -- --ignored --nocapture --test-threads=1`
 //! （GB10 での実行条件と結果は `docs/compat-gpu-fit-entry-decision.md` §17「#4601 の実装結果」）
 

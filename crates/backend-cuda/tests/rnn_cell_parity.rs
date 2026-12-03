@@ -1,21 +1,14 @@
-//! イシュー #1647: RNN／LSTM／GRU セル演算（pointwise 段・backward 段。
-//! `lstm_pointwise`／`lstm_hidden_backward`／`lstm_cell_backward`／
-//! `gru_pointwise`／`gru_backward` の全 5 種。codex-review P2 指摘を
-//! 受け `lstm_cell_backward`／`gru_backward` も網羅した）の
-//! CPU-CUDA 数値一致検証。
+//! イシュー #1647: RNN／LSTM／GRU セル演算（pointwise 段・backward 段。`lstm_pointwise`／`lstm_hidden_backward`／
+//! `lstm_cell_backward`／`gru_pointwise`／`gru_backward` の全 5 種）の CPU-CUDA 数値一致検証。
 //!
-//! `mse_parity.rs` と同じ構成方針を踏襲する: 環境適応スモーク（属性
-//! なし。通常 CI で実行し、CUDA 非搭載環境では
-//! `fandhe_ai_backend_cuda::CudaError::DriverUnavailable`／
-//! `NvrtcUnavailable` を確認して panic しないことのみ検証）と、実機必須
-//! の形状網羅（`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・
-//! 許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照と
-//! する（`.claude/rules/coding-rust.md`）。
+//! `mse_parity.rs` と同じ構成方針: 環境適応スモーク（通常 CI で実行し、CUDA 非搭載環境では
+//! `fandhe_ai_backend_cuda::CudaError::DriverUnavailable`／`NvrtcUnavailable` を確認して panic しないことのみ
+//! 検証）と、実機必須の形状網羅（`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず
+//! `fandhe_ai_backend_cpu::parity` を唯一の参照とする（`.claude/rules/coding-rust.md`）。
 //!
-//! CPU 参照実装は `fandhe_ai_backend_cpu::CpuBackendOps::{lstm_pointwise,
-//! lstm_hidden_backward, lstm_cell_backward, gru_pointwise, gru_backward}`
-//! （既に融合カーネルであり、`fandhe_ai_autodiff::eval` のホスト参照
-//! 実装と一致検証済み。`crates/backend-cpu/tests/rnn_cell_parity.rs`）。
+//! CPU 参照実装は `fandhe_ai_backend_cpu::CpuBackendOps::{lstm_pointwise, lstm_hidden_backward,
+//! lstm_cell_backward, gru_pointwise, gru_backward}`（融合カーネルで、`fandhe_ai_autodiff::eval` のホスト参照実装と
+//! 一致検証済み。`crates/backend-cpu/tests/rnn_cell_parity.rs`）。
 //!
 //! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
 //!

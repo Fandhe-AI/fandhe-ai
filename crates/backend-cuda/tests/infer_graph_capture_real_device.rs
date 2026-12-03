@@ -1,31 +1,24 @@
-//! イシュー #2115（親 #1580 系・`docs/perf/infer-chain-graphcapture-cuda-ab.md`）:
-//! 推論 forward チェーンの CUDA Graph capture／replay
-//! （`CudaBackendOps::linear_chain_forward_captured`）の実機検証（R1）。
+//! イシュー #2115（親 #1580 系・`docs/perf/infer-chain-graphcapture-cuda-ab.md`）: 推論 forward チェーンの
+//! CUDA Graph capture／replay（`CudaBackendOps::linear_chain_forward_captured`）の実機検証（R1）。
 //!
-//! **実行手順**: opt-in は最初の CUDA デバイス初期化より前に環境変数で
-//! 与える必要がある（created stream は ordinal ごとに sticky。
-//! `crates/backend-cuda/src/device.rs`）。**#4167 以降は推論 Graph が既定 ON の
-//! ため `=1` の指定は不要**（未設定で ON。以下の `=1` は ON の明示）。OFF に
-//! するには `FANDHE_AI_CUDA_GRAPH_INFER=0` を与える。
+//! 実行手順: opt-in は最初の CUDA デバイス初期化より前に環境変数で与える必要がある（created stream は
+//! ordinal ごとに sticky。`crates/backend-cuda/src/device.rs`）。推論 Graph は既定 ON のため `=1` は ON の明示で、
+//! OFF にするには `FANDHE_AI_CUDA_GRAPH_INFER=0` を与える。`internal-diagnostics` feature を付けずにビルドする
+//! こと（同 feature は常に legacy stream に固定するため capture 不能）。
 //!
 //! ```sh
 //! FANDHE_AI_CUDA_GRAPH_INFER=1 cargo test -p fandhe-ai-backend-cuda --release \
 //!   --test infer_graph_capture_real_device -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `internal-diagnostics` feature を付けずにビルドすること（同 feature は常に legacy
-//! stream に固定するため capture 不能）。環境変数が未設定（`infer_graph_enabled() == false`）の場合、各テストは
-//! 理由を標準エラーへ出して**早期 return する**（`make test-ignored-cuda` の
-//! 一括実行で ON 前提テストが誤って落ちないため）。R1 の判定では
-//! 「`INFER_CAPTURE_R1: PASS` 行が全テスト分出ていること」を確認する
-//! （skip は PASS 行を出さない）。
+//! 環境変数が未設定（`infer_graph_enabled() == false`）の場合、各テストは理由を標準エラーへ出して**早期 return
+//! する**（`make test-ignored-cuda` の一括実行で ON 前提テストが誤って落ちないため）。R1 の判定では
+//! 「`INFER_CAPTURE_R1: PASS` 行が全テスト分出ていること」を確認する（skip は PASS 行を出さない）。
 //!
 //! 検証項目（design: `docs/inference-chain-single-sync-design.md` §11）:
-//! 1. 1 回目 `captured`+1・2 回目以降 `replayed`+1、かつ
-//!    `override_infer_graph_for_scope(false)` の非 capture チェーン出力と
-//!    `to_bits` で完全一致する
-//! 2. weight を同一アドレスのまま更新（`upload_into`）した後の replay に
-//!    新しい weight が反映される（アドレス焼き込みの正当性）
+//! 1. 1 回目 `captured`+1・2 回目以降 `replayed`+1、かつ `override_infer_graph_for_scope(false)` の
+//!    非 capture チェーン出力と `to_bits` で完全一致する
+//! 2. weight を同一アドレスのまま更新（`upload_into`）した後の replay に新しい weight が反映される
 //! 3. batch を変えると別 key で再 capture される
 //! 4. ワーカースレッドでキャッシュを埋めて終了しても abort しない
 //! 5. 不適用入力（rank≠2）は `Ok(None)`

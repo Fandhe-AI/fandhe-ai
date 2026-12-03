@@ -1,26 +1,20 @@
 //! イシュー #4393: `Sequential::fit_on` 系（GPU の fit）1 回ぶんの**ホスト⇔デバイス転送・待ちの回数**を、
 //! 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` で有効）で記録する実機診断テスト。
-//! 決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の上限と並べて出力する（記録専用。新しい baseline に
-//! しない。合否に使うのは健全性だけ）。親 #4392・実機計測 #4395（CUDA）が実行して記録する。
+//! 決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の上限と並べて出力する（記録専用。合否に使うのは
+//! 健全性だけ）。親 #4392・実機計測 #4395（CUDA）が実行して記録する。
 //!
-//! # 再現であること
 //! facade の `fit_on` からは診断カウンタへ届かない（`internal-diagnostics` を facade の dev-dependency に
 //! すると `cargo test --workspace` の対象が増える。`train_step_chain_diag_tests_3252` と同じ判断）。そこで
-//! `crates/facade/src/compat/training/fit_on_loop.rs::run_fit_on` のデバイス呼び出しの順序を、1 スレッド上で
-//! 逐語に再現して数える（開始: store 構築 → 葉の取得、学習 1 step: x・y の upload → チェーン → loss の読み出し、
-//! 検証 1 バッチ: x・y の upload → `evaluate_device_chain_loss`、epoch 末: スナップショット、終了: 一括同期）。
-//! **facade から直接数えた値ではない**。facade 固有のホスト処理（層の検査・`build_device_chain_steps`・
-//! `History` の集計・callback）はデバイス呼び出しを持たないため、カウンタの範囲外としてコード監査で補う。
+//! `crates/facade/src/compat/training/fit_on_loop.rs::run_fit_on` のデバイス呼び出しの順序（store 構築 →
+//! 葉の取得 → 学習 1 step → 検証 1 バッチ → epoch 末のスナップショット → 終了時の一括同期）を 1 スレッド上で
+//! 逐語に再現して数える。**facade から直接数えた値ではない**。層の検査・`History` の集計・callback などの
+//! ホスト処理はデバイス呼び出しを持たず、カウンタの範囲外としてコード監査で補う。
 //!
-//! # 構成（#4378 と同じ小さい MLP）
-//! 入力 4・隠れ 6・出力 2（MSE）／3（CE）、学習 11 行・バッチ 4（B_t=3）、検証 6 行（B_v=2）、E=3。
-//! MSE × SGD（スナップショットなし）と、CE × AdamW・metrics あり・全 epoch で 1 回スナップショットを取る構成。
-//!
-//! # 判定
-//! - 健全性だけ: 各呼び出しが `Ok`・loss が有限・初回 step で `mem_allocs > 0`・upload 区間で H2D が数えられる
-//!   （カウンタが常に 0 を返す壊れ方でないことの対照）。
-//! - §12 の上限との比較（`within`）は出力するだけで、合否に使わない。超過は事実として記録し、所有者へ戻す。
-//! - H2D の所要時間は upload 呼び出しを `Instant` で囲んだ合計（§12 の H2D に伴う暗黙の待ちの記録。記録だけ）。
+//! - 構成（#4378 と同じ小さい MLP）: 入力 4・隠れ 6・出力 2（MSE）／3（CE）、学習 11 行・バッチ 4（B_t=3）、
+//!   検証 6 行（B_v=2）、E=3。MSE × SGD（スナップショットなし）と、CE × AdamW・metrics あり・全 epoch で
+//!   1 回スナップショットを取る構成。
+//! - 合否は健全性だけ: 各呼び出しが `Ok`・loss が有限・初回 step で `mem_allocs > 0`・upload 区間で H2D が
+//!   数えられる。§12 の上限との比較（`within`）は出力のみで、超過は事実として記録し所有者へ戻す。
 //!
 //! 既定の設定（`FANDHE_AI_CUDA_GRAPH_TRAIN` 未設定・`CudaGemmPrecision::Fp32Strict`）でのみ回す。
 //!

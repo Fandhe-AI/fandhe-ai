@@ -1,27 +1,22 @@
-//! 常駐チェーンの softmax VJP（MultiheadAttention backward 用）の CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。イシュー #4578・親 #4508。監査記録
-//! `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §21）。
-//!
-//! `elementwise/softmax_vjp.rs`（呼び出し元）が [`render_softmax_vjp_f32`] を `nvrtc::compile_ptx` に
-//! 渡す。将来は `ops.rs` の MHA backward 部品（#4579）が同ファイルの API 経由で使う。
+//! 常駐チェーンの softmax VJP（MultiheadAttention backward 用）の CUDA C カーネルソース（NVRTC 実行時
+//! コンパイル用の静的文字列。イシュー #4578・親 #4508。監査記録
+//! `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §21）。呼び出し元の
+//! `elementwise/softmax_vjp.rs` が [`render_softmax_vjp_f32`] を `nvrtc::compile_ptx` に渡し、`ops.rs` の
+//! MHA backward 部品（#4579）が同ファイルの API 経由で使う予定。
 //!
 //! # 演算順は CPU 核へ逐語で揃える
-//!
 //! 比較先は `fandhe_ai_tensor_core::attention_grad_ref::softmax_vjp_rows`（CPU 部品
-//! `backend-cpu::ops_train_chain_mha` が `[B,H,L,L]`・axis 3 で呼ぶ核）。行ごとに次の順:
-//! `term = g*y` を f32 で確定 → `f64` へ昇格して軸の昇順に逐次加算 → `y * (g - acc)` を `f64` で
-//! 計算し 1 回だけ `f32` へ丸める。1 スレッド 1 行で butterfly 縮約は使わない（結合順序が変わると
-//! bit 一致を失うため）。`atomicAdd` も使わない。
-//!
-//! NVRTC は `fmad` 既定（暗黙の FMA 縮約が有効）のため、CPU 核の「積を丸めてから加える」順を守る
-//! 目的で非縮約 intrinsic（`__fmul_rn`・`__dadd_rn`・`__dsub_rn`・`__dmul_rn`・`__double2float_rn`）を使う
+//! `backend-cpu::ops_train_chain_mha` が `[B,H,L,L]`・axis 3 で呼ぶ核）。行ごとに次の順: `term = g*y` を f32 で
+//! 確定 → `f64` へ昇格して軸の昇順に逐次加算 → `y * (g - acc)` を `f64` で計算し 1 回だけ `f32` へ丸める。
+//! 1 スレッド 1 行で butterfly 縮約は使わず（結合順序が変わると bit 一致を失う）、`atomicAdd` も使わない。
+//! NVRTC は `fmad` 既定（暗黙の FMA 縮約が有効）のため、CPU 核の「積を丸めてから加える」順を守る目的で
+//! 非縮約 intrinsic（`__fmul_rn`・`__dadd_rn`・`__dsub_rn`・`__dmul_rn`・`__double2float_rn`）を使う
 //! （`kernels_linalg.rs`・`kernels_paged_kv.rs` の前例）。`expf` 等の超越関数は現れない。
 //!
 //! # 境界検査（REQ-8）
-//!
-//! 行 `r >= rows` のスレッドは戻り、`j < cols` の手動境界チェックを残し、行起点・添字は
-//! `long long` で計算する。性能を理由に省略しない。`y`・`g` は読み取り専用、`dx` は
-//! 起動側が `&mut` 借用で渡すため入力と別名にならない（`__restrict__` の前提）。
+//! 行 `r >= rows` のスレッドは戻り、`j < cols` の手動境界チェックを残し、行起点・添字は `long long` で
+//! 計算する。`y`・`g` は読み取り専用、`dx` は起動側が `&mut` 借用で渡すため入力と別名にならない
+//! （`__restrict__` の前提）。
 
 /// 1 ブロックあたりのスレッド数（1 スレッド 1 行。`grid = ceil(rows / 256)`）。
 pub const SOFTMAX_VJP_BLOCK_DIM: u32 = 256;

@@ -1,33 +1,21 @@
-//! イシュー #1349（親 #1348・ルート #1341 → #1269）: 学習 step の update
-//! 区間を対象とする CUDA Graph capture opt-in が **OFF** のときの
-//! 非後退契約の実機検証（`docs/backend-cuda-graph-step-capture-design.md`）。
+//! イシュー #1349（親 #1348・ルート #1341 → #1269）: 学習 step の update 区間を対象とする CUDA Graph capture
+//! opt-in が **OFF** のときの非後退契約の実機検証（`docs/backend-cuda-graph-step-capture-design.md`）。
 //!
-//! **本ファイルを `graph_capture_real_device.rs`（opt-in ON 側）から分離
-//! した理由（codex-review P2／Cursor Bugbot Low 指摘対応。PR #1390
-//! 再修正）**: `context_cache::cached_device`（`ordinal` キーのプロセス内
-//! singleflight キャッシュ）はプロセス生存期間中キャッシュされ、opt-in
-//! フラグの値には関知しない。そのため、もし本テストが ON 側テストと
-//! **同一プロセス**（＝同一 `cargo test` バイナリ）で実行されると、先に
-//! 走った方が確保した `CudaDevice`（`StreamKind::Legacy`／`Created` の
-//! いずれか）が後から走る側にもキャッシュ経由でそのまま見えてしまい、
-//! opt-in フラグを変更しても実際に使われる `CudaDevice` の `StreamKind`
-//! が追従しない——テスト実行順序に判定が依存する競合状態になる
-//! （`GraphOptInGuard` のプロセスワイド `Mutex` はテストの**時間的な**
-//! 直列化はできても、この**プロセス内キャッシュの共有**そのものは
-//! 解消できない）。`cargo test` は `tests/` 配下のファイルをそれぞれ
-//! 独立したバイナリ（＝独立プロセス）としてビルド・実行するため、別
-//! ファイルへ分けることでキャッシュ共有を構造的に断つ。
+//! `graph_capture_real_device.rs`（opt-in ON 側）とは別ファイルにしている。`context_cache::cached_device`
+//! （`ordinal` キーのプロセス内 singleflight キャッシュ）はプロセス生存期間中キャッシュされ opt-in フラグを
+//! 見ないため、ON 側と同一プロセス（同一 `cargo test` バイナリ）で走ると、先に確保された `CudaDevice`
+//! （`StreamKind::Legacy`／`Created`）が後続にも見え、判定が実行順序に依存する（`GraphOptInGuard` の `Mutex` は
+//! 時間的な直列化はできてもこのキャッシュ共有は解消できない）。`tests/` 配下のファイルは独立したバイナリ
+//! （＝独立プロセス）になるため、別ファイルでキャッシュ共有を構造的に断つ。
 //!
 //! 実行方法は `graph_capture_real_device.rs` と同じ
 //! （`cargo test -p fandhe-ai-backend-cuda --release --test \
 //! graph_capture_real_device_optin_off -- --ignored --nocapture`。
 //! 本ファイルは単一テストのみを持つため `--test-threads` は問わない）。
 //!
-//! **#4167 以降の前提**: 推論 Graph（`FANDHE_AI_CUDA_GRAPH_INFER`）は既定 ON
-//! のため、本テストは「明示 OFF（#4167 以降は既定 ON）」で legacy stream を
-//! 保つことを検証する。`CudaDevice::new` の前に
-//! `graph::set_infer_graph_enabled(false)` を API 明示で呼ぶ（API 明示は
-//! 環境変数より優先されるため環境変数は触らない）。
+//! 推論 Graph（`FANDHE_AI_CUDA_GRAPH_INFER`）は既定 ON のため、本テストは明示 OFF で legacy stream を保つことを
+//! 検証する。`CudaDevice::new` の前に `graph::set_infer_graph_enabled(false)` を API 明示で呼ぶ
+//! （API 明示は環境変数より優先されるため環境変数は触らない）。
 
 use fandhe_ai_backend_cuda::graph::{set_infer_graph_enabled, step_graph_enabled};
 use fandhe_ai_backend_cuda::{CudaBackendOps, CudaDevice};

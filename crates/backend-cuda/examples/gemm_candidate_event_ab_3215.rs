@@ -1,45 +1,21 @@
-//! FP32 GEMM カーネル候補 C1（TMA 2 段 128x64）の「純カーネル時間」を cudaEvent で
-//! A/B 計測する診断 example（イシュー #3215。GB10 実機専用）。
+//! FP32 GEMM カーネル候補 C1（TMA 2 段 128x64）の「純カーネル時間」を cudaEvent で A/B 計測する
+//! 診断 example（イシュー #3215。GB10 実機専用）。
 //!
-//! # 役割と呼び出し文脈
+//! - `docs/perf/logs/cuda-tma-stage2-ab-gb10-3215/orchestrate_gb10.sh` が 1 プロセス 1 run として
+//!   5 回起動し、`ARM3215`／`BITIDENT3215` 行を同ディレクトリの `aggregate.py` が厳密にパースして
+//!   判定する（規則の正は `RULE.txt`）。境界は cuBLAS の `mm_event`（reps=1）と同じ。
+//! - 腕（N ごと）: `cur`（本番の `select_tiled_f32_kernel` が選ぶカーネル。
+//!   `launch_tiled_f32_pooled(Select)` は `cfg(test)` 限定で届かないため、同じ選択をする
+//!   `select_tiled_f32_kernel(0, m, n, k)` を使う）／`pipe128`（同タイル・同 3 stage の cp.async
+//!   128x64。帰属用の参照腕）／`tma128_none`・`tma128_strided`（候補 C1 の 2 腕。#3214）。
+//! - TMA のテンソルマップは `prepare_tiled_pipeline_tma_maps` で区間外に 1 回だけ encode する。
+//! - 主指標 `kern_event_ms` は event 対で 1 launch を挟む（H2D・出力確保・event 生成は区間外）。
+//!   副指標 `kern_b2b_ms`（記録のみ）は連続 10 launch を 1 回あたりに割る。各腕で warmup 20・
+//!   計測 20 の中央値を取り、計測ごとに腕の実行順を巡回させる。
+//! - 本番ディスパッチ・NVRTC カーネル文字列・tolerance は変更せず、新規 `unsafe` は 0 件。
+//!   bit 一致は `f32::to_bits` の FNV-1a 64bit で示す。
 //!
-//! - `docs/perf/logs/cuda-tma-stage2-ab-gb10-3215/orchestrate_gb10.sh` が N 固定ではなく
-//!   本 example を 1 プロセス 1 run として 5 回起動し、出力の `ARM3215`／`BITIDENT3215`
-//!   行を同ディレクトリの `aggregate.py` が厳密にパースして判定する（規則の正は同
-//!   ディレクトリの `RULE.txt`。計測前に固定済み）。
-//! - 既存の `gemm_tiled_pipeline_bench` は「起動＋同期」の wall 時計で cudaEvent ではない。
-//!   fandhe 側の N>=1024 の event 計時は #3185 の残課題だったため、cuBLAS の `mm_event`
-//!   （reps=1。`opp_kernel_cuda_diag.py`）と同じ境界を取る本 example で埋める。
-//!
-//! # 腕（N ごと。計画 §2.1）
-//!
-//! - `cur`: 本番の `select_tiled_f32_kernel` が実際に選ぶカーネル
-//!   （`CudaGemm::launch_tiled_f32`。N<1024 は 64x64 pipeline、N>=1024 かつ K>=1024 は
-//!   128x64 pipeline）。計画書は `launch_tiled_f32_pooled(Select)` を挙げていたが、同関数は
-//!   `cfg(test)` 限定で example から到達できない。選択ロジックは同一
-//!   （`select_tiled_f32_kernel(0, m, n, k)`）で、出力確保は計測区間外のため差は生じない
-//!   （意図的な逸脱として RULE.txt に記録）。
-//! - `pipe128`: 同タイル・同 3 stage の cp.async 128x64（帰属用の参照腕）。
-//! - `tma128_none`／`tma128_strided`: 候補 C1 の 2 腕（#3214）。
-//!
-//! TMA のテンソルマップは `prepare_tiled_pipeline_tma_maps` で計測区間の外に 1 回だけ
-//! encode し、計測は `launch_tiled_pipeline_tma_f32_prepared` のみを挟む。
-//!
-//! # 区間
-//!
-//! - 主指標 `kern_event_ms`: event 対で 1 launch を挟む（H2D・出力確保・event 生成は区間外）。
-//! - 副指標 `kern_b2b_ms`（記録のみ）: 連続 10 launch を挟み 1 回あたりに割る。
-//! - 各腕で warmup 20・計測 20 を取り中央値を出す。計測ごとに腕の実行順を巡回させる。
-//!
-//! # 不変事項
-//!
-//! 本番ディスパッチ・NVRTC カーネル文字列・REQ-8 の手動境界検査・FMA 契約・tolerance は
-//! 一切変更しない。新規 `unsafe` は 0 件（event は cudarc の safe API）。bit 一致は
-//! `f32::to_bits` の FNV-1a 64bit で示し、checksum では代用しない。
-//!
-//! # 実行方法
-//!
-//! `cargo run --release -p fandhe-ai-backend-cuda --features internal-diagnostics
+//! 実行: `cargo run --release -p fandhe-ai-backend-cuda --features internal-diagnostics
 //! --example gemm_candidate_event_ab_3215`
 
 use bench_harness::rng::Xorshift64Star;

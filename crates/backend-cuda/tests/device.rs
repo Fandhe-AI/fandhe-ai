@@ -43,8 +43,7 @@ fn select_on_absent_ordinal_returns_typed_error_not_panic() {
 }
 
 /// 範囲外 ordinal（不正なリクエスト）と CUDA バックエンド自体が利用不可
-/// （ドライバ不在）を、呼び出し側が variant で区別できることを検証する
-/// （Bugbot #237 指摘 1）。
+/// （ドライバ不在）を、呼び出し側が variant で区別できることを検証する。
 #[test]
 fn select_error_variant_distinguishes_invalid_ordinal_from_driver_unavailable() {
     let provider = CudaDeviceProvider::new();
@@ -59,8 +58,8 @@ fn select_error_variant_distinguishes_invalid_ordinal_from_driver_unavailable() 
             // の場合等）では `device_count() == 0` となり、この分岐を
             // 通りつつも `is_available()`（`enumerate()` が非空である
             // ことを要求。device.rs 参照）は false になりうる。よって
-            // `is_available()` との一致は要求しない（Bugbot #237 追加
-            // 指摘。zero-device host で本テストが誤って失敗しないため）。
+            // `is_available()` との一致は要求しない（zero-device host で
+            // 本テストが誤って失敗しないため）。
         }
         Err(BackendError::CudaUnavailable(_)) => {
             // ドライバ不在（CI self-hosted の想定パス）。
@@ -73,7 +72,7 @@ fn select_error_variant_distinguishes_invalid_ordinal_from_driver_unavailable() 
     }
 }
 
-/// `is_available` と `enumerate` の整合性を検証する（Bugbot #237 指摘 2）。
+/// `is_available` と `enumerate` の整合性を検証する。
 /// `is_available() == true` ならば `enumerate` は必ず非空を返す
 /// （「利用可能」と報告しつつ選択可能なデバイスが 0 件、という矛盾が
 /// 起きないことの確認）。

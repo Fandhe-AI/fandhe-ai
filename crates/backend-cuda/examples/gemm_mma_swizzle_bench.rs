@@ -1,40 +1,23 @@
-//! L2 再利用のためのタイル→SM 割り当てスウィズル（イシュー #499。
-//! イシュー #740 で一時本番既定へ結線したが PR #758 レビュー指摘により
-//! 差し戻し済み。`docs/perf/cuda-gemm-swizzle-ab.md` §2 参照）の
-//! A/B 計測バイナリ。
+//! L2 再利用のためのタイル→SM 割り当てスウィズル（イシュー #499）の A/B 計測バイナリ。
+//! 本番既定には結線しない（`docs/perf/cuda-gemm-swizzle-ab.md` §2 参照）。
 //!
-//! `kernels_mma::mma_f16_source()`（swizzle 無適用の base カーネル）を使う
-//! base（[`CudaMmaGemm::new_without_swizzle`]。`internal-diagnostics`
-//! feature 限定の診断専用入口）と、swizzle remap を適用した head 変種
-//! （[`CudaMmaGemm::new_with_swizzle`]。動的選択幅 + 参考として固定候補
-//! `{8, 16}`）を、`gemm_mma_bench.rs` と同じ計測コア
-//! （`bench-harness::protocol::run`。warmup/計測 20 回以上・中央値/Q1/Q3。
-//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」の上位互換）
-//! で比較する（実装計画 3 節「example」）。
-//!
-//! `internal-diagnostics` feature を要求する（`Cargo.toml`
-//! `required-features`）。動的グルーピング幅選択
-//! （`swizzle::select_swizzle_group_width`）は非公開 `mod swizzle` の
-//! 関数であり、crate 外部（本 example）からは
-//! `fandhe_ai_backend_cuda::diagnostics::mma_swizzle_group_width` 経由でのみ到達
-//! できるため（`lib.rs::diagnostics` モジュール冒頭コメント参照。
-//! `examples/gemm_profile_target.rs` と同じ feature ゲート方針）。
-//!
-//! ## 実行手順
+//! `kernels_mma::mma_f16_source()`（swizzle 無適用）を使う base
+//! （[`CudaMmaGemm::new_without_swizzle`]。`internal-diagnostics` feature 限定の診断専用入口）と、
+//! swizzle remap を適用した head 変種（[`CudaMmaGemm::new_with_swizzle`]。動的選択幅 + 参考として
+//! 固定候補 `{8, 16}`）を、`gemm_mma_bench.rs` と同じ計測コア
+//! （`bench-harness::protocol::run`。warmup/計測 20 回以上・中央値/Q1/Q3）で比較する。
+//! `internal-diagnostics` feature を要求する（`required-features`）。動的グルーピング幅選択
+//! （`swizzle::select_swizzle_group_width`）は非公開 `mod swizzle` の関数で、crate 外からは
+//! `fandhe_ai_backend_cuda::diagnostics::mma_swizzle_group_width` 経由でのみ届くため。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_mma_swizzle_bench --release \
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（mma 経路の下限）環境では、初期化
-//! 失敗を検出した時点でスキップし理由を表示する（`gemm_mma_bench.rs` と
-//! 同じ環境適応分岐）。実測値の記録・採否判断は
-//! `docs/perf/cuda-gemm-swizzle-ab.md` を参照。
-//!
-//! `mma.sync` 経路は `n`/`k` が 8 の倍数の形状のみ対応する
-//! （`kernels_mma.rs` 冒頭コメント「整列制約」）。本ベンチの形状はすべて
-//! この制約を満たす正方形状のみを使う。
+//! CUDA・NVRTC 非搭載・cc<8.0（mma 経路の下限）環境では、初期化失敗時にスキップし理由を表示する。
+//! 実測値の記録・採否判断は `docs/perf/cuda-gemm-swizzle-ab.md`。`mma.sync` 経路は `n`/`k` が 8 の
+//! 倍数のみ対応し、本ベンチは正方形状のみを使う（`kernels_mma.rs` 冒頭「整列制約」）。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

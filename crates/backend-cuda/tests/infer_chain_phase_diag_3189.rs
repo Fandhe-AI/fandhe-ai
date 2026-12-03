@@ -1,40 +1,28 @@
 //! イシュー #3189（`docs/perf/infer-reuse-phase-breakdown.md` §12）: GB10 の CUDA infer reuse
 //! （`Sequential::predict_resident` → `DeviceParamStore::predict_device_chain`）の下位層分解診断。
 //!
-//! 本ファイルは backend-cuda の公開 trait（`BackendOps`／`MemoryOps`）だけで、本番チェーンと同じ
-//! 呼び出し列（`upload` → L1 `linear_forward_device`〈784→256＋bias＋ReLU 融合〉→ L2
-//! `linear_forward_device`〈256→10＋bias〉→ `download`）を区間に分けて計時する。`src/` は変更せず
-//! `unsafe` も書かない（2116 の下位層テスト `train_forward_resident_diag_tests.rs` は非公開 API へ
-//! 届くため `lib.rs` に mod 行を要したが、本ファイルは公開 API だけで足りる）。
+//! backend-cuda の公開 trait（`BackendOps`／`MemoryOps`）だけで、本番チェーンと同じ呼び出し列（`upload` → L1
+//! `linear_forward_device`〈784→256＋bias＋ReLU 融合〉→ L2 `linear_forward_device`〈256→10＋bias〉→ `download`）を
+//! 区間に分けて計時する。`src/` は変更せず `unsafe` も書かない。
 //!
 //! # 区間
+//! - `h2d_upload`: 入力の `MemoryOps::upload`（H2D＋確保）。
+//! - `l1_issue`／`l2_issue`: 各層 `linear_forward_device` の戻りまで（確保＋カーネル起動の発行。完了は待たない）
+//!   ＋直前層バッファの drop（L1 は**入力 `a`**、L2 は**中間 `h`**）。
+//! - `download`: `MemoryOps::download`（先行カーネルの完了待ち＋D2H。同期点）。
+//! - `download_again`: 同じバッファの 2 回目の `download`（カーネル完了済みなので純 D2H）。
+//! - `kernel_wait`: `download − download_again`（導出値。公開 API からは stream を直接同期できないための代替）。
 //!
-//! | 区間 | 中身 |
-//! |---|---|
-//! | `h2d_upload` | 入力の `MemoryOps::upload`（H2D＋確保） |
-//! | `l1_issue` | L1 `linear_forward_device` の戻りまで（確保＋カーネル起動の発行。完了は待たない）＋**入力バッファ `a` の drop** |
-//! | `l2_issue` | L2 `linear_forward_device` の戻りまで（同上）＋**中間バッファ `h` の drop** |
-//! | `download` | `MemoryOps::download`（先行カーネルの完了待ち＋D2H。同期点） |
-//! | `download_again` | 同じバッファの 2 回目の `download`（カーネル完了済みなので純 D2H） |
-//! | `kernel_wait` | `download − download_again`（導出値。公開 API からは stream を直接同期できないための代替） |
+//! drop の位置は本番 `predict_device_chain` の `current = linear_forward_device_tracked(&current, ..)?` に合わせる
+//! （右辺の評価後に旧 `current` を drop するため、その費用は各層の区間に含まれる）。最終出力 `y` はカーネル完了済みで
+//! GPU と重ならないため計時窓の外（`download_again` の後）で drop する。`download_again` は余分な D2H のため、
+//! `prod` 区間（= h2d_upload＋l1_issue＋l2_issue＋download。本番の backend 呼び出し部分に相当）の合計に含めない。
+//! 上位の tape 生成・snapshot は `crates/facade/tests/cuda_infer_reuse_phase_diag_3189.rs` が担当する。
 //!
-//! drop の位置は本番 `predict_device_chain` の `current = linear_forward_device_tracked(&current, ..)?` に
-//! 合わせる。本番は右辺の評価後に代入で旧 `current` を drop するため、`a` は L1 発行後、`h` は L2 発行後に
-//! 解放され、その費用（プール返却等のホスト処理と GPU 実行の重なり）は各層の区間に含まれる。最終出力 `y` は
-//! 本番では download 後（関数末尾）に drop されるが、カーネル完了済みで GPU と重ならないため計時窓の外
-//! （`download_again` の後）で drop する。
-//!
-//! `download_again` は 1 反復あたり 1 回余分に D2H するため、`prod` 区間の合計（fidelity の評価）には
-//! 含めない。`prod` 区間 = h2d_upload＋l1_issue＋l2_issue＋download の合計が、本番の
-//! `predict_device_chain` のうち backend 呼び出し部分に相当する（上位の tape 生成・snapshot は
-//! `crates/facade/tests/cuda_infer_reuse_phase_diag_3189.rs` が担当）。
-//!
-//! 実機計測は `docs/perf/logs/cuda-train-infer-gb10-3189/RULE.txt` 規則 4 に従い
-//! `--ignored --exact --nocapture --test-threads=1` で実行する。`BACKEND_JSON` を 1 行 1 区間で出す
-//! record-only 診断（時間の大小は assert しない）。`checksum` は 5 run で一致することを集計側が
-//! fail-closed で検査する（bit 同一の証拠ではない）。
-//!
-//! 環境変数 `INFER_CHAIN_DIAG_KIND` は未設定または `cuda` のみ受け付ける（CPU 混入の拒否。A03）。
+//! 実機計測は `docs/perf/logs/cuda-train-infer-gb10-3189/RULE.txt` 規則 4 に従い `--ignored --exact --nocapture
+//! --test-threads=1` で実行する。`BACKEND_JSON` を 1 行 1 区間で出す record-only 診断（時間の大小は assert しない）。
+//! `checksum` は 5 run で一致することを集計側が fail-closed で検査する（bit 同一の証拠ではない）。環境変数
+//! `INFER_CHAIN_DIAG_KIND` は未設定または `cuda` のみ受け付ける（CPU 混入の拒否。A03）。
 
 use std::time::Instant;
 

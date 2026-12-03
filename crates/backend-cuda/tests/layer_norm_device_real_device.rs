@@ -580,7 +580,7 @@ fn repeated_calls_with_growing_shapes_stay_bit_exact() {
 }
 
 /// affine なし（weight・dw・db ともなし）では grad を使わないので、空の grad ハンドル（`storage: None`）でも
-/// 成功する（PR #4543 レビュー指摘）。rows == 0 の経路と非空の経路の両方を確かめる。
+/// 成功する。rows == 0 の経路と非空の経路の両方を確かめる。
 #[test]
 #[ignore = "CUDA 実機必須"]
 fn no_affine_backward_accepts_an_empty_grad_buffer() {

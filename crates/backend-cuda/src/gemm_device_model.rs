@@ -1,25 +1,20 @@
-//! `BackendOps::gemm_fp32_strict_into_device`／`gemm_resident_lhs_device`
-//! （イシュー #3223・CUDA 実装）の GPU 非依存な純関数群（形状・rank・layout の
-//! 検証、dW の TN／NT 判定、cp.async 整列のための staging 要否）。
-//! `relu_mask_model` と同じ設計判断で、CUDA ドライバに触れないため Linux の CI
-//! （GPU なし）でも単体テストが回る。
+//! `BackendOps::gemm_fp32_strict_into_device`／`gemm_resident_lhs_device`（イシュー #3223・CUDA 実装）の
+//! GPU 非依存な純関数群（形状・rank・layout の検証、dW の TN／NT 判定、cp.async 整列のための staging 要否）。
+//! `relu_mask_model` と同じ設計判断で、CUDA ドライバに触れないため GPU なしの Linux CI でも単体テストが回る。
 //!
-//! 内部用・安定性保証なし（backend-cuda は facade の公開面に出ないサポート外の
-//! 内部クレート。`docs/compat-api-scope.md` §0）。
+//! 内部用・安定性保証なし（facade の公開面に出ない内部クレート。`docs/compat-api-scope.md` §0）。
 //!
 //! # 責務境界
-//! - 本モジュール: `plan_dw_device`／`plan_dinput_device`（検証と寸法導出）と
-//!   [`needs_staging`]。
-//! - `crate::ops::CudaBackendOps::gemm_fp32_strict_into_device_impl`／
-//!   `gemm_resident_lhs_device_impl`: device 一致・範囲検査・世代検査・起動。
+//! - 本モジュール: `plan_dw_device`／`plan_dinput_device`（検証と寸法導出）と [`needs_staging`]。
+//! - `crate::ops::CudaBackendOps::gemm_fp32_strict_into_device_impl`／`gemm_resident_lhs_device_impl`:
+//!   device 一致・範囲検査・世代検査・起動。
 //! - `crate::gemm::CudaGemm::launch_gemm_dw_device`／`launch_gemm_dinput_device`:
 //!   転置・staging・GEMM・bias 縮約の起動。
 //!
 //! # layout の意味（`DeviceMatrixLayout` と同じ）
-//! `Transposed` は格納 `[r, c]` を論理 `[c, r]` として読む。ホスト版の
-//! `dense_transposed_view`（`Tensor::transpose_2d()` の zero-copy view）と同じ意味で、
-//! 同じ論理形・同じカーネルへ渡すことでホスト版との bit 一致を構造で保つ。
-//! 設計は `docs/train-step-resident-parts-design.md` §3 行 4・5。
+//! `Transposed` は格納 `[r, c]` を論理 `[c, r]` として読む。ホスト版の `dense_transposed_view`
+//! （`Tensor::transpose_2d()` の zero-copy view）と同じ意味で、同じ論理形・同じカーネルへ渡して
+//! ホスト版との bit 一致を構造で保つ。設計は `docs/train-step-resident-parts-design.md` §3 行 4・5。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{DeviceMatrixLayout, ShapeError};

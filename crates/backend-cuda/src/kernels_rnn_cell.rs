@@ -1,34 +1,22 @@
-//! RNN／LSTM／GRU セル演算（イシュー #1647）の CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列）。
-//!
-//! `rnn_cell.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る（`kernels_elementwise.rs` と同じ理由で
-//! ソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む。「CUDA
-//! toolkit 非搭載環境でも `cargo build --workspace` が成立する」契約を
-//! 維持する。`.claude/rules/deps-policy.md`）。
+//! RNN／LSTM／GRU セル演算（イシュー #1647）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列）。
+//! 呼び出し元の `rnn_cell.rs` が本モジュールの定数を `nvrtc::compile_ptx` に渡す（`kernels_elementwise.rs` と
+//! 同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込み、「CUDA toolkit 非搭載環境でも
+//! `cargo build --workspace` が成立する」契約を維持する。`.claude/rules/deps-policy.md`）。
 //!
 //! # 意味論の正
-//!
-//! `backend-cpu::rnn_cell`（`crates/backend-cpu/src/rnn_cell.rs`）が
-//! 意味論の正。`diff*diff` 系の積を和へ蓄積する箇所は単精度 `fmaf`
-//! （CPU 側 `f32::mul_add` と同じ FMA 契約統一方針。`.claude/rules/
-//! coding-rust.md`）を用いる。シグモイドは CPU 側 `sigmoid_scalar`
-//! と同じ 2 分岐の数値安定形（`x >= 0 ? 1/(1+exp(-x)) : e/(1+e)`）を
-//! 使う。GPU 側の丸めが CPU の libm と厳密一致する保証はないため、
-//! backend 間の数値突合は統一複合判定（相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）で検証する。
+//! `backend-cpu::rnn_cell`（`crates/backend-cpu/src/rnn_cell.rs`）。`diff*diff` 系の積を和へ蓄積する箇所は
+//! 単精度 `fmaf`（CPU 側 `f32::mul_add` と同じ FMA 契約統一方針。`.claude/rules/coding-rust.md`）を用いる。
+//! シグモイドは CPU 側 `sigmoid_scalar` と同じ 2 分岐の数値安定形（`x >= 0 ? 1/(1+exp(-x)) : e/(1+e)`）。
+//! GPU の丸めが CPU の libm と厳密一致する保証はないため、backend 間の数値突合は統一複合判定
+//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で検証する。
 //!
 //! # ゲート配置（決定 5。`docs/autodiff-rnn-cell-tape-design.md`）
-//!
-//! LSTM は列ブロック順 `i,f,g,o`、GRU は `r,z,n`。`hidden` パラメータ
-//! （カーネル引数）で各ブロックの列オフセットを求める。
+//! LSTM は列ブロック順 `i,f,g,o`、GRU は `r,z,n`。`hidden`（カーネル引数）で各ブロックの列オフセットを求める。
 //!
 //! # スレッド割当・REQ-8（カーネル境界検査規約）
-//!
-//! いずれも 1 スレッド = 1 `(b, j)`（`j` は `0..hidden`）で
-//! `numel = B * hidden`。全カーネルが `if (idx < numel)` の手動境界
-//! チェックを維持する（`.claude/rules/coding-rust.md` の REQ-8 規約）。
-//! `row = idx / hidden`・`col = idx % hidden` でバッチ・列番号を復元する。
+//! いずれも 1 スレッド = 1 `(b, j)`（`j` は `0..hidden`）で `numel = B * hidden`。全カーネルが
+//! `if (idx < numel)` の手動境界チェックを維持する。`row = idx / hidden`・`col = idx % hidden` で
+//! バッチ・列番号を復元する。
 
 /// 1 スレッドブロックあたりのスレッド数（1 次元）。
 /// `kernels_elementwise::EW_BLOCK_DIM` と同じ値・同じ理由。

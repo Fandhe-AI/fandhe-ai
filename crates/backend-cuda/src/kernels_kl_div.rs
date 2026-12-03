@@ -1,38 +1,21 @@
-//! Kullback-Leibler ダイバージェンス損失（`KLDivLoss`）融合カーネルの
-//! CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。
-//! イシュー #1738・親イシュー #1609「損失関数の拡張」）。
-//! `kernels_bce.rs`（イシュー #1737）を雛形にした同型構成。
-//!
-//! `kl_div.rs`（呼び出し元）は本モジュールの 3 定数を
-//! `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。
+//! Kullback-Leibler ダイバージェンス損失（`KLDivLoss`）融合カーネルの CUDA C カーネルソース（NVRTC
+//! 実行時コンパイル用の静的文字列。イシュー #1738・親 #1609「損失関数の拡張」）。`kernels_bce.rs`
+//! （#1737）と同型構成。呼び出し元の `kl_div.rs` が本モジュールの 3 定数を `nvrtc::compile_ptx` に渡す。
 //!
 //! # forward の 2 段構成（`kl_div_partial_f32` → `kl_div_finalize_f32`）
-//!
-//! `kernels_bce.rs` と同じ 2 段 reduction 方式だが、`Σ bce_elem_loss(..)`
-//! の代わりに `Σ kl_div_elem_loss(input, target, kind)`（`ln`／`expf` を
-//! 含む合成式）を縮約する。`kind`（`int`。`0` =
+//! `kernels_bce.rs` と同じ 2 段 reduction（float atomicAdd を使わない決定性の理由も同じ）で、
+//! `Σ kl_div_elem_loss(input, target, kind)`（`ln`／`expf` を含む合成式）を縮約する。`kind`（`int`。`0` =
 //! [`fandhe_ai_tensor_core::KlDivTarget::Probabilities`]、`1` =
-//! [`fandhe_ai_tensor_core::KlDivTarget::LogProbabilities`]）はカーネル
-//! 引数として渡す（`kernels_bce.rs` の `kind` と同型）。
-//!
-//! # 決定性（float atomicAdd を使わない理由）
-//!
-//! `kernels_bce.rs` と同じ理由・同じ設計。
+//! [`fandhe_ai_tensor_core::KlDivTarget::LogProbabilities`]）はカーネル引数として渡す。
 //!
 //! # REQ-8（カーネル境界検査規約）
-//!
-//! `kl_div_partial_f32`・`kl_div_backward_f32` は `idx < numel`
-//! （grid-stride ループの場合は `for (...; idx < numel; ...)`）の手動
-//! 境界チェックを維持する。`kl_div_finalize_f32` も `idx <
-//! num_partials` を維持する。
+//! `kl_div_partial_f32`・`kl_div_backward_f32` は `idx < numel`（grid-stride ループでは
+//! `for (...; idx < numel; ...)`）、`kl_div_finalize_f32` は `idx < num_partials` の手動境界チェックを維持する。
 //!
 //! # 意味論の正
-//!
-//! `backend-cpu::kl_div`（`crates/backend-cpu/src/kl_div.rs`）・
-//! `fandhe_ai_autodiff::eval::kl_div_elem_loss`／
-//! `kl_div_elem_grad_input` が意味論の正。累積順序は異なるため、
-//! バックエンド間の数値突合は統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」で検証する（`.claude/rules/coding-rust.md`）。
+//! `backend-cpu::kl_div`（`crates/backend-cpu/src/kl_div.rs`）・`fandhe_ai_autodiff::eval::kl_div_elem_loss`／
+//! `kl_div_elem_grad_input`。累積順序は異なるため、バックエンド間の数値突合は統一複合判定「相対誤差 1e-3 未満
+//! または絶対誤差 1e-5 未満」で検証する（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_bce::BCE_BLOCK_DIM`
 /// と同値・同じ理由）。

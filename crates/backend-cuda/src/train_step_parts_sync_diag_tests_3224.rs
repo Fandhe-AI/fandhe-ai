@@ -1,26 +1,22 @@
-//! イシュー #3224: 学習ステップ常駐化の CUDA 3 部品（ReLU マスク・MSE・dW／d_input GEMM）の
-//! デバイス入出力版が、MLP（784→256→10・batch 64）の形状で「同期を出さず・D2H を出さない」
-//! （GEMM は H2D も出さない）ことを、診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。
-//! `cfg(test)` で有効）の前後差分で確かめる実機診断テスト。あわせて backward 部分列を
-//! `_tracked` 版だけで連結した区間全体でも同期・D2H が 0 であることと、各部品の出力が
-//! ホスト版（設計 `docs/train-step-resident-parts-design.md` §4 の比較先）と bit 一致
-//! （NaN はクラス一致。MSE のみ CPU 参照との統一複合判定ではなく、同じバックエンドの
-//! ホスト版との比較）であることを確かめる。
+//! イシュー #3224: 学習ステップ常駐化の CUDA 3 部品（ReLU マスク・MSE・dW／d_input GEMM）のデバイス入出力版が、
+//! MLP（784→256→10・batch 64）の形状で「同期を出さず・D2H を出さない」（GEMM は H2D も出さない）ことを、
+//! 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` で有効）の前後差分で確かめる実機診断テスト。
+//! あわせて backward 部分列を `_tracked` 版だけで連結した区間全体でも同期・D2H が 0 であることと、各部品の出力が
+//! ホスト版（設計 `docs/train-step-resident-parts-design.md` §4 の比較先）と bit 一致（NaN はクラス一致。
+//! MSE のみ CPU 参照との統一複合判定ではなく、同じバックエンドのホスト版との比較）であることを確かめる。
 //!
 //! # 配置理由
-//! カウンタ（`pub(crate)`）へ到達する必要があるため integration test ではなく `lib.rs` の
-//! 兄弟モジュールとして配置する（`gemm_device_input_diag_tests_3223` と同じ判断）。
-//! カウンタはスレッドローカルなので、計測区間の呼び出しはすべて同じスレッドで行う。
+//! カウンタ（`pub(crate)`）へ到達する必要があるため integration test ではなく `lib.rs` の兄弟モジュールとして
+//! 配置する（`gemm_device_input_diag_tests_3223` と同じ判断）。カウンタはスレッドローカルなので、計測区間の
+//! 呼び出しはすべて同じスレッドで行う。
 //!
-//! # 計数の範囲（記録上の注記）
-//! `diag_count_h2d` は `gemm.rs` の H2D だけを数え、ReLU・MSE のホスト版の `clone_htod` は
-//! 数えない。新版は入力が `DeviceBuffer` なので構造上 H2D がなく、確認は `stream_syncs`／
-//! `d2h_calls` の 0 と、ソース上 `clone_htod`・`readback` を呼ばないこと（設計 §3）による。
-//! 対照として `download`（`readback` を通る）が同期と D2H を出すことを確かめ、
-//! カウンタが常に 0 を返す壊れ方をしていないことを担保する。
+//! # 計数の範囲
+//! `diag_count_h2d` は `gemm.rs` の H2D だけを数え、ReLU・MSE のホスト版の `clone_htod` は数えない。新版は入力が
+//! `DeviceBuffer` なので構造上 H2D がなく、確認は `stream_syncs`／`d2h_calls` の 0 と、ソース上 `clone_htod`・
+//! `readback` を呼ばないこと（設計 §3）による。対照として `download`（`readback` を通る）が同期と D2H を出す
+//! ことを確かめ、カウンタが常に 0 を返す壊れ方をしていないことを担保する。
 //!
 //! 正式な実機記録（RULE.txt・5 run）は `docs/perf/logs/train-step-resident-parts-parity-3224/`。
-//!
 //! 実行: `cargo test -p fandhe-ai-backend-cuda --release train_step_parts_sync_diag_tests_3224 -- --ignored --test-threads=1`
 
 use fandhe_ai_tensor_core::{

@@ -5,21 +5,15 @@
 //!
 //! - `docs/perf/logs/diag-0140-mlp-gb10-4147/run_round.sh` が 1 round につき 1 プロセスで起動し、
 //!   標準出力の `MLPEVENT4147` 行を同ディレクトリの `to_values_4147.py` が厳密にパースして
-//!   `G-CUDA-INF` の `fandhe_pure_kernel`（clock=`cuda_event`）にする。規則の正は同ディレクトリの
-//!   `RULE.txt`（計測前に固定）。相手側は `opp_kernel_cuda_mlp_diag_4147.py`（cuBLAS の同形状 event 計測）。
-//! - 境界は `gemm_candidate_event_ab_3215.rs` / `opp_kernel_cuda_diag.py::mm_event`（reps=1）と同じ:
-//!   event 対で 1 launch を挟み、H2D・出力確保・event 生成は区間外。warmup 20・計測 20 の中央値。
+//!   `G-CUDA-INF` の `fandhe_pure_kernel`（clock=`cuda_event`）にする。規則の正は `RULE.txt`。
+//! - 境界は `gemm_candidate_event_ab_3215.rs` と同じ。event 対で 1 launch を挟み、H2D・出力確保・
+//!   event 生成は区間外。warmup 20・計測 20 の中央値。
 //!
 //! # 意図的な逸脱
 //!
-//! 本番の infer チェーンは bias・活性化の epilogue を融合しうるが、純 GEMM の入口だけを測る
-//! （`CudaGemm::launch_tiled_f32`。選択ロジックは本番と同じ `select_tiled_f32_kernel(0, m, n, k)`）。
-//! GEMM のみで ReLU・bias は含めない境界は RULE 項 4 に明記する。
-//!
-//! # 不変事項
-//!
-//! 本番ディスパッチ・NVRTC カーネル文字列・REQ-8 の手動境界検査・FMA 契約・tolerance は一切変更しない。
-//! 新規 `unsafe` は 0 件（event は cudarc の safe API）。
+//! 純 GEMM の入口（`CudaGemm::launch_tiled_f32`。選択は本番と同じ
+//! `select_tiled_f32_kernel(0, m, n, k)`）だけを測り、ReLU・bias は含めない（RULE 項 4）。
+//! 本番ディスパッチ・NVRTC カーネル文字列は変更せず、新規 `unsafe` は 0 件。
 //!
 //! # 実行方法
 //!

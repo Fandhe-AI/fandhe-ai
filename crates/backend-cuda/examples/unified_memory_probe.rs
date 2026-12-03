@@ -1,30 +1,18 @@
 //! イシュー #2123（親 #2121）: GB10 の unified memory 関連デバイス属性を 1 行 1 属性の
 //! `key=value` で出力するプローブ。
 //!
-//! ## 役割
-//!
-//! `docs/gb10-unified-memory-grace-cpu-consideration.md` §3 の prefetch／advise 契約と
-//! pageable 直接アクセスの検討余地を、GB10 実機の属性値で分岐させるための材料を出す。
-//! 推定値で埋めず、実機の出力を `docs/perf/logs/gb10-unified-memory-grace-2123/` へ
-//! 回収する（判定規則は同ディレクトリの `RULE.txt`）。
-//!
-//! ## `device_attributes_dump` と分けた理由
-//!
-//! `device_attributes_dump`（#482）は SMEM／L2 帯域のコストモデル用で、別イシュー（#2122）が
-//! 編集しうる。並列イシュー間の競合を避けるため本プローブは別ファイルとした。
-//!
-//! ## 前提・限界
+//! `docs/gb10-unified-memory-grace-cpu-consideration.md` §3 の prefetch／advise 契約と pageable
+//! 直接アクセスの検討余地を、GB10 実機の属性値で分岐させる材料を出す。推定値で埋めず、実機出力を
+//! `docs/perf/logs/gb10-unified-memory-grace-2123/` へ回収する（判定規則は同ディレクトリの `RULE.txt`）。
+//! `device_attributes_dump`（#482）とは編集競合を避けるため別ファイルにしている。
 //!
 //! - `CudaDevice::context().attribute()`（safe API）のみを使い、新規 `unsafe`・依存はない。
-//! - CUDA ドライバ不在（`DriverUnavailable`）は既定で計測失敗として stderr に出力し終了コード 1 で終える
-//!   （GB10 計測でドライバが使えず属性が 0 件でも成功扱いにしないため）。非 CUDA 環境での
-//!   スモーク実行など明示的にスキップしたい場合に限り `--allow-no-driver` を付けると終了コード 0 で終える。
-//!   それ以外の `CudaDevice::new` 失敗も計測失敗として stderr に出力し終了コード 1 で終える。
-//! - 開発機（非 GB10）での出力は GB10 の値の代替にならない。
-//! - 属性取得に失敗した項目は `key=error` として出力を継続し（`unwrap`/`expect` なし）、1 件でも失敗があれば
-//!   stderr に失敗属性を列挙して終了コード 1 で終える（`error` を含む出力は判定不能であり計測成功として扱わない）。
-//!
-//! ## 実行
+//! - ドライバ不在（`DriverUnavailable`）・その他の `CudaDevice::new` 失敗は計測失敗として stderr に
+//!   出して終了コード 1（属性 0 件を成功扱いにしない）。非 CUDA 環境のスモーク実行に限り
+//!   `--allow-no-driver` でドライバ不在だけ終了コード 0 にできる。
+//! - 属性取得に失敗した項目は `key=error` として継続し（`unwrap`/`expect` なし）、1 件でもあれば
+//!   失敗属性を stderr に列挙して終了コード 1（判定不能な出力を成功として扱わない）。
+//!   開発機（非 GB10）の出力は GB10 の値の代替にならない。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --release --features internal-diagnostics --example unified_memory_probe

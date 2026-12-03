@@ -1,17 +1,13 @@
 //! イシュー #3608: Graph capture 中のチェーン外の通常操作（`ResidentLoss::read` 相当の
-//! `read_train_step_loss`・store 構築・入力 upload・`sync_to_host`・`wait_device`・Tape 演算）が、
-//! 別スレッドの capture を待ってから成功する（待たずに `DeviceContextCaptureInProgress` で
-//! 失敗しない）ことの GB10 実機回帰テスト（G1 型の並行テスト。
-//! `docs/backend-cuda-graph-step-capture-design.md` §8.12.5・所有者確認 2026-10-27）。
+//! `read_train_step_loss`・store 構築・入力 upload・`sync_to_host`・`wait_device`・Tape 演算）が、別スレッドの
+//! capture を待ってから成功する（待たずに `DeviceContextCaptureInProgress` で失敗しない）ことの GB10 実機回帰
+//! テスト（G1 型の並行テスト。`docs/backend-cuda-graph-step-capture-design.md` §8.12.5）。
 //!
-//! 役割: `context_cache::begin_driver_call_waiting`（本番の待ち上限 1000 ms）が、実 driver 上で
-//! capture 区間と通常操作を競合させても通常操作側にエラーを出さないことを確かめる。待ち上限は
-//! lib の `cfg(test)` では 30 ms になるため、`src/` 配下のテストではなく integration test として
-//! 置く（本番値で走らせる）。
-//!
-//! **既存の 3260 ハーネス（`train_step_graph_diag_tests_3260.rs`）の `retry_busy` は使わない**。
-//! あれは本件でなくすエラーそのものを握りつぶすため、ここでは B の各呼び出しを直接 `Result` で
-//! 受け、`DeviceContextCaptureInProgress` が 1 件でも出たら失敗にする。
+//! `context_cache::begin_driver_call_waiting`（本番の待ち上限 1000 ms）が、実 driver 上で capture 区間と
+//! 通常操作を競合させても通常操作側にエラーを出さないことを確かめる。待ち上限は lib の `cfg(test)` では 30 ms
+//! になるため、`src/` 配下ではなく integration test として置く（本番値で走らせる）。
+//! `train_step_graph_diag_tests_3260.rs` の `retry_busy` は本件でなくすエラーそのものを握りつぶすため使わず、
+//! B の各呼び出しを直接 `Result` で受けて `DeviceContextCaptureInProgress` が 1 件でも出たら失敗にする。
 //!
 //! 実行（GB10。`FANDHE_AI_CUDA_GRAPH_TRAIN=1` は起動時に stream 種別を決めるため必須）:
 //! ```text
@@ -20,14 +16,12 @@
 //! ```
 //!
 //! 合格条件:
-//! - B に `DeviceContextCaptureInProgress`（を含むどのエラー）も出ない
+//! - B にどのエラー（`DeviceContextCaptureInProgress` を含む）も出ない
 //! - B の loss 列・最終パラメータ・Tape 演算の結果が、単独実行（A なし）の参照と bit 完全一致
 //! - A・B とも poison されない（`wait_device` が成功する）
-//! - `out_of_chain_capture_wait_count`（B 側の入口が foreign capture の待機分岐へ入った回数）が
-//!   1 以上増えている（A の capture と B の通常操作が実際に重なった確認。B は最低 REPEATS 回に
-//!   加え、A が終わるまで繰り返して重なりを確保する）
-//! - `train_graph_stats` の `captured` が増えている（capture に届いた確認。届かないまま合格
-//!   しないため必須）
+//! - `out_of_chain_capture_wait_count`（B の入口が foreign capture の待機分岐へ入った回数）が 1 以上増える
+//!   （A の capture と B の通常操作が実際に重なった確認。B は最低 REPEATS 回に加え、A が終わるまで繰り返す）
+//! - `train_graph_stats` の `captured` が増える（capture に届かないまま合格しないため必須）
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::optim::resident_input::{ResidentInput, TrainStepLoss};

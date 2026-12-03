@@ -34,8 +34,7 @@ fn expect_shape_mismatch(err: BackendError) -> fandhe_ai_tensor_core::ShapeError
 /// bit 完全一致（`value` が NaN の場合のみクラス一致）の判定ヘルパー。
 /// pad は算術を含まない純粋なコピー演算のため契約は bit 完全一致だが、
 /// `assert_eq!` による f32 スライス比較では `+0.0`/`-0.0`（`==` では
-/// 等価）の相違を検出できない。`to_bits()` 比較へ統一する
-/// （codex-review 指摘。PR #1831 スレッド）。
+/// 等価）の相違を検出できない。`to_bits()` 比較へ統一する。
 fn assert_bits_eq(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: 要素数が一致しない");
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -204,8 +203,7 @@ fn pad_matches_cpu_across_shapes() {
         cpu_special_slice,
     );
 
-    // -0.0 を入力・`value` 双方に含むケース（codex-review 指摘。
-    // `assert_eq!` の数値比較では `+0.0 == -0.0` のため見逃されていた）。
+    // -0.0 を入力・`value` 双方に含むケース（`assert_eq!` の数値比較では `+0.0 == -0.0` のため見逃される）。
     let input_neg_zero = Tensor::new(vec![-0.0f32, 1.0, 0.0, -2.0], &[2, 2]).expect("valid tensor");
     let pads_neg_zero = [(1usize, 0usize), (0usize, 1usize)];
     let cpu_neg_zero = cpu
