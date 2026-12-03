@@ -1,44 +1,22 @@
-//! 平均二乗誤差（MSE）融合カーネルの起動 API（NVRTC コンパイル・保持・
-//! 実行。イシュー #1045・親イシュー #1043）。
+//! 平均二乗誤差（MSE）融合カーネルの起動 API（NVRTC コンパイル・保持・実行）。
 //!
-//! `elementwise.rs::CudaElementwise`・`sgd.rs::CudaSgd` と同じ構成方針を
-//! 踏襲する: [`CudaMse::new`] が `CudaDevice` から 3 カーネル
-//! （`kernels_mse.rs`）を NVRTC コンパイルして保持し、以降は
-//! [`CudaMse::run_mse_loss_f32`]／[`CudaMse::run_mse_backward_f32`] へ
-//! ホスト側スライスを渡すだけで H2D → 起動 → 同期 → D2H を内部で完結
-//! できる。`ops.rs::CudaBackendOps::mse_loss`／`mse_loss_backward` から
-//! `BackendOps` の実装として呼ばれる。
+//! [`CudaMse::new`] が 3 カーネル（`kernels_mse.rs`）を NVRTC コンパイルして保持し、[`CudaMse::run_mse_loss_f32`]／
+//! [`CudaMse::run_mse_backward_f32`] がホスト側スライスで H2D → 起動 → 同期 → D2H を完結させる
+//! （`elementwise.rs::CudaElementwise` と同じ構成）。`ops.rs::CudaBackendOps::mse_loss`／`mse_loss_backward` から呼ばれる。
 //!
-//! **target のデバイス再利用（イシュー #3203）**: 学習 1 step では forward と
-//! backward が同じ `target` をそれぞれ H2D していた。[`CudaMse`] は直前に
-//! 送った `target` のホスト側内容とデバイスバッファを 1 組だけ保持し、
-//! **`f32::to_bits` 単位で完全一致したときだけ**H2D を省いて再利用する
-//! （`==` は `-0.0 == 0.0` で符号ビットを取り違えるため使わない）。
-//! キャッシュは `CudaMse`（= context 単位。`context_cache::cached_mse`）
-//! ごとに持つので、別 ordinal・別 context と共有されない。ミス時は先に
-//! 無効化してから書き込み、成功したときだけ登録する（H2D 失敗で古い鍵と
-//! 半端な内容の組を残さない）。カーネル・起動構成は不変のため出力は
-//! キャッシュの有無でビット同一。入力・ターゲット常駐ハンドル（#3249）や
-//! 1 回同期の学習 step（#3252）とは独立の、公開 API を変えない最適化。
-//!
-//! **デバイス入出力版（イシュー #3222。設計 `docs/train-step-resident-parts-
-//! design.md` §3）**: `launch_mse_loss_device_f32`／
-//! `launch_mse_backward_device_f32` は pred・target・出力を
-//! 呼び出し元（`ops.rs::CudaBackendOps::mse_loss_device`／
-//! `mse_loss_backward_device`）が確保済みのデバイス引数で受け、起動だけを
-//! ストリームへ積む。`readback`・`synchronize` は行わない（#1692 の
-//! ストリーム順序契約。起動エラーは次の同期点の poison／世代検査から観測
-//! される）。ホスト版と同じ起動ヘルパ（`launch_partial_finalize`／
-//! `launch_backward`）を共有するため、カーネル・起動構成・縮約順序が同一で
-//! 出力はホスト版と bit 一致する（`unsafe` ブロックもヘルパの 3 か所のまま
-//! 増えない。ホスト版から移設しただけ）。
-//! forward の `partial` はプールへ返すと「finalize がまだ読んでいる間に返却・
-//! 再利用される」race になる（readback の同期が無いため）ので、`CudaMse` が
-//! 持つ永続ワークスペースを使う。条件: (a) ロックは partial・finalize の両
-//! 起動をまたいで保持する、(b) プールへは渡さない、(c) 再利用はストリーム
-//! 順序で安全（次回の partial 書き込みは前回の finalize 読み出しより後に
-//! 積まれる）、(d) partial カーネルは起動する全ブロックが
-//! `partial[blockIdx.x]` を必ず書くので前回の内容は結果に影響しない。
+//! - **target のデバイス再利用**: forward と backward が同じ `target` を送るため、`CudaMse` は直前の `target` の
+//!   ホスト側内容とデバイスバッファを 1 組だけ保持し、**`f32::to_bits` 単位で完全一致したときだけ** H2D を省く
+//!   （`==` は `-0.0 == 0.0` で符号ビットを取り違える）。キャッシュは context 単位（`context_cache::cached_mse`）で
+//!   別 ordinal と共有しない。ミス時は先に無効化してから書き込み、成功したときだけ登録する（H2D 失敗で半端な組を残さない）。
+//!   出力はキャッシュの有無でビット同一。
+//! - **デバイス入出力版**（設計 `docs/train-step-resident-parts-design.md` §3）: `launch_mse_loss_device_f32`／
+//!   `launch_mse_backward_device_f32` は呼び出し元が確保済みのデバイス引数を受け、起動だけをストリームへ積む。
+//!   `readback`・`synchronize` は行わず（#1692 のストリーム順序契約。起動エラーは次の同期点の poison／世代検査で観測される）、
+//!   ホスト版と同じ起動ヘルパ（`launch_partial_finalize`／`launch_backward`）を共有するため出力はホスト版と bit 一致し、
+//!   `unsafe` ブロックもヘルパの 3 か所のまま増えない。
+//!   forward の `partial` はプールへ返すと finalize の読み出し中に再利用される race になるため、`CudaMse` の永続ワークスペースを使う。
+//!   条件: ロックは partial・finalize の両起動をまたいで保持し、プールへは渡さない。再利用はストリーム順序で安全で、
+//!   partial カーネルは全ブロックが `partial[blockIdx.x]` を必ず書くので前回の内容は結果に影響しない。
 
 use std::sync::{Arc, Mutex};
 
@@ -166,8 +144,7 @@ fn resolve_target<B, E, R>(
 /// コンパイル済みハンドルを保持する。
 pub struct CudaMse {
     stream: Arc<CudaStream>,
-    /// 構築元 `CudaDevice` の ordinal（イシュー #1349・codex-review P0
-    /// 指摘・PR #1390 是正）。`Self::with_driver_call` が
+    /// 構築元 `CudaDevice` の ordinal。`Self::with_driver_call` が
     /// `context_cache::with_driver_call` を呼ぶ際のキーとして使う
     /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
@@ -271,8 +248,7 @@ impl CudaMse {
 
     /// `CudaMse` の driver 呼び出し（H2D 転送・カーネル起動・D2H
     /// readback）を CUDA Graph capture 排他へ参加させる共通ヘルパー
-    /// （`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計。
-    /// codex-review P0 指摘対応・PR #1390 是正）。
+    /// （`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -489,8 +465,7 @@ impl CudaMse {
             return Ok(0.0);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
-        // で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
+        // `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
         // させる（`elementwise.rs::run_binary` と同じ「1 回の呼び出しに
         // まとめて包む」方式）。
         self.with_driver_call(|| {
@@ -550,8 +525,7 @@ impl CudaMse {
             return Ok(Vec::new());
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `run_mse_loss_f32`
-        // と同じ理由で `Self::with_driver_call` へ参加させる。
+        // `run_mse_loss_f32` と同じ理由で `Self::with_driver_call` へ参加させる。
         self.with_driver_call(|| {
             let pred_dev = self.stream.clone_htod(pred)?;
             self.with_target_dev(target, |target_dev| {

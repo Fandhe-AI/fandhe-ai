@@ -1,30 +1,18 @@
-//! 汎用 reduction（`sum`／`max`。全軸・単一軸）の起動 API（NVRTC
-//! コンパイル・保持・実行。イシュー #1584・親イシュー #1571）。
+//! 汎用 reduction（`sum`／`max`。全軸・単一軸）の起動 API（NVRTC コンパイル・保持・実行。#1584）。
 //!
-//! `mse.rs::CudaMse`・`elementwise.rs::CudaElementwise` と同じ構成方針を
-//! 踏襲する: [`CudaReduce::new`] が `CudaDevice` から 8 カーネル
-//! （`kernels_reduce.rs`）を NVRTC コンパイルして保持し、以降は
-//! `run_sum_all_f32`／`run_max_all_f32`／`run_sum_axis_f32`／
-//! `run_max_axis_f32` へホスト側スライスを渡すだけで GPU 実行できる。
-//! `ops.rs::CudaBackendOps::sum`／`max` から `BackendOps` の実装として
-//! 呼ばれる（軸の妥当性検査自体は `ops.rs` が `reduce_out_shape` で行い、
-//! 本モジュールは `(outer, axis_len, inner)` へ分解された後の実行を担う）。
+//! [`CudaReduce::new`] が 8 カーネル（`kernels_reduce.rs`）を NVRTC コンパイルして保持し、`run_sum_all_f32`／
+//! `run_max_all_f32`／`run_sum_axis_f32`／`run_max_axis_f32` がホスト側スライスで GPU 実行する（`mse.rs::CudaMse`
+//! と同じ構成）。`ops.rs::CudaBackendOps::sum`／`max` から呼ばれ、軸の妥当性検査は `ops.rs` が `reduce_out_shape`
+//! で行う。本モジュールは `(outer, axis_len, inner)` へ分解された後の実行を担う。
 //!
 //! 空縮約の意味論（`backend-cpu::reduction` と同一の述語）:
-//! - `sum` 全軸 `numel == 0` → `0.0`。軸指定で `axis_len == 0` →
-//!   出力を全 `0.0` で埋める（カーネル起動を行わない）。
-//! - `max` 全軸 `numel == 0`、または `axis_len == 0 && outer*inner > 0`
-//!   → [`CudaError::EmptyReduction`]（`backend-cpu::reduction::
-//!   ReduceError::EmptyReduction` と同一の意味論・`Display` 文言。
-//!   `ops.rs` が同一の文言 `"empty reduction for op \"max\""` を持つ
-//!   `BackendError::KernelLaunchFailed` へ写像する）。`outer*inner == 0`
-//!   （出力自体が空）は vacuous に成功（空 `Vec`）。
+//! - `sum` 全軸 `numel == 0` は `0.0`。軸指定で `axis_len == 0` は出力を全 `0.0` で埋める（起動しない）。
+//! - `max` 全軸 `numel == 0`、または `axis_len == 0 && outer*inner > 0` は [`CudaError::EmptyReduction`]
+//!   （`ops.rs` が同じ文言 `"empty reduction for op \"max\""` の `BackendError::KernelLaunchFailed` へ写像する）。
+//!   `outer*inner == 0`（出力が空）は vacuous に成功（空 `Vec`）。
 //!
-//! `argmax`／`argmin`（イシュー #1948）は本モジュールではなく
-//! `arg_reduce.rs::CudaArgReduce` が別ハンドルとして実装する（`sum`／
-//! `max`／`min` の初回コンパイルコストに argmax/argmin 6 カーネルを
-//! 相乗りさせないための分離。`validate_i32_bound`／
-//! `validate_axis_layout` は両モジュールで共用するため `pub(crate)`）。
+//! `argmax`／`argmin` は `arg_reduce.rs::CudaArgReduce` が別ハンドルで実装する（`sum`／`max`／`min` の初回
+//! コンパイルコストに 6 カーネルを相乗りさせないため。`validate_i32_bound`／`validate_axis_layout` は共用で `pub(crate)`）。
 
 use std::sync::Arc;
 

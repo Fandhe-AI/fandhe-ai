@@ -1,41 +1,22 @@
-//! イシュー #1155 診断専用テスト: `specialized_mma_parity.rs::
-//! specialized_mma_f16_matches_default_and_reference_across_shapes` の
-//! `(m,n,k)=(256,512,1024)`・`CompiledDims::DYNAMIC_ALL`・seed=4003
-//! （`4000 + idx 3`）で GB10 実機の CPU 参照複合判定が FAIL する原因を、
-//! 「f16 丸め誤差（累算順序差含む）」と「機能欠陥（フラグメント
-//! マッピング・境界・store 誤り等）」のどちらに起因するかで切り分ける。
+//! #1155 診断専用テスト: `specialized_mma_parity.rs::specialized_mma_f16_matches_default_and_reference_across_shapes`
+//! の `(m,n,k)=(256,512,1024)`・`CompiledDims::DYNAMIC_ALL`・seed=4003（`4000 + idx 3`）で GB10 実機の CPU 参照複合判定が
+//! FAIL する原因を、「f16 丸め誤差（累算順序差含む）」と「機能欠陥（フラグメントマッピング・境界・store 誤り等）」の
+//! どちらに起因するかで切り分ける。
 //!
-//! `gemm_mma_tf32_triage.rs`（#1122）と同型の位置づけであり、**本ファイルは
-//! 受け入れ判定には使わない**（`.claude/rules/coding-rust.md`「TF32/f16
-//! Tensor Core 経路の parity テスト判定方式」の対象外）。`#[ignore]`
-//! 実機依存の `--nocapture` 前提のダンプ出力のみを提供し、既存の
-//! tolerance 定数（`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`）・
-//! カーネル・既存テスト（`specialized_mma_parity.rs`）は一切変更しない。
+//! `gemm_mma_tf32_triage.rs`（#1122）と同型で、**受け入れ判定には使わない**（`.claude/rules/coding-rust.md`
+//! 「TF32/f16 Tensor Core 経路の parity テスト判定方式」の対象外）。`#[ignore]` 実機依存の `--nocapture` 前提の
+//! ダンプ出力のみを提供し、既存の tolerance 定数・カーネル・`specialized_mma_parity.rs` は変更しない。
 //!
-//! ## 切り分けロジック
+//! 切り分けは 2 段の証拠で行う（`SpecializedMmaKernelHandle` は `#define` の焼き込みのみで演算命令列・
+//! アキュムレート順序を変えない契約。`kernels_mma.rs` 冒頭）:
 //!
-//! `SpecializedMmaKernelHandle`（`run_specialized_mma_f16`）は
-//! `#define` によるコンパイル時定数の焼き込みのみで演算命令列・
-//! アキュムレート順序を変えない契約（`kernels_mma.rs` 冒頭コメント）
-//! のため、CPU 参照との乖離は Tensor Core 側の f32 アキュムレート順序差
-//! （逐次 k 昇順の CPU 参照とは異なる順序で部分和を蓄積する）と f16 出力
-//! 丸めのいずれか、または機能欠陥に起因する。判別には 2 段の証拠を使う:
-//!
-//! 1. **統計的証拠**（主ダンプ）: fail セルの座標・|厳密値|（f64 逐次
-//!    計算）・CPU 参照自身の厳密値からの乖離・GPU 出力の厳密値からの
-//!    乖離を比較する。GPU 側の乖離が CPU 参照側の乖離と同程度の桁
-//!    （f32 ULP レベル。~1e-5〜1e-6）に収まり、fail セルが |厳密値| が
-//!    小さい打ち消し合いセルに集中し、フラグメント境界
-//!    （`row%16`/`col%8`）・ブロックタイル境界（`row%BM`/`col%BN`）への
-//!    偏りがなければ「順序・丸め由来」を示唆する。
-//! 2. **決定的証拠**（整数厳密入力テスト）: A・B の要素を
-//!    `{-1, 0, +1}`（f16 で厳密表現・積も厳密・|部分和| ≤ K=1024 は
-//!    f16・f32 とも厳密表現可）にすると、累算順序・Tensor Core 内部
-//!    精度に依らず GPU 出力は CPU 参照と **bit 一致しなければならない**。
-//!    1 要素でも不一致があれば機能欠陥（順序・丸めでは説明できない）、
-//!    全一致なら演算経路（インデックス・境界・store）は正しいと言える
-//!    （`gemm_mma_tf32_triage.rs` の TF32 事前丸め手法の f16 版に相当し、
-//!    統計比較より強い判別になる）。
+//! 1. **統計的証拠**（主ダンプ）: fail セルの座標・|厳密値|（f64 逐次計算）・CPU 参照と GPU 出力それぞれの厳密値からの
+//!    乖離を比較する。GPU 側の乖離が CPU 側と同程度の桁（f32 ULP レベル。~1e-5〜1e-6）で、fail セルが |厳密値| の小さい
+//!    打ち消し合いセルに集中し、フラグメント境界（`row%16`/`col%8`）・ブロックタイル境界（`row%BM`/`col%BN`）への偏りがなければ
+//!    「順序・丸め由来」を示唆する。
+//! 2. **決定的証拠**（整数厳密入力テスト）: A・B の要素を `{-1, 0, +1}`（積も部分和 |s| ≤ K=1024 も f16・f32 で厳密）にすると、
+//!    累算順序に依らず GPU 出力は CPU 参照と **bit 一致しなければならない**。1 要素でも不一致があれば機能欠陥、
+//!    全一致なら演算経路（インデックス・境界・store）は正しい。
 
 use fandhe_ai_backend_cpu::{
     ABSOLUTE_RESCUE_THRESHOLD, CompareReport, RELATIVE_TOLERANCE, compare, matmul_reference_fma,

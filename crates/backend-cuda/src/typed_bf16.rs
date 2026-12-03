@@ -1,105 +1,23 @@
-//! `TypedOps<half::bf16>` の CUDA 実装（イシュー #1704・親 #1650・
-//! `docs/backend-dtype-dispatch-design.md` §5「bf16 × CUDA」・§12）。
+//! `TypedOps<half::bf16>` の CUDA 実装（#1704・`docs/backend-dtype-dispatch-design.md` §5・§12）。
 //!
-//! # 調査結果（R1）: cudarc `DeviceRepr` 可用性は「可」
-//!
-//! 設計文書 §5 は「cudarc 0.19.8 に bf16 向け `DeviceRepr` 実装があるか
-//! 未検証」としていたが、本イシューで確定した:
-//!
-//! - `unsafe impl DeviceRepr for half::bf16 {}`
-//!   （`cudarc-0.19.8/src/driver/safe/core.rs:1038`。`#[cfg(feature =
-//!   "f16")]` 配下）
-//! - `unsafe impl ValidAsZeroBits for half::bf16 {}`（同 `core.rs:990`。
-//!   同じ `#[cfg(feature = "f16")]` 配下）
-//! - workspace ルート `Cargo.toml` の `cudarc` 依存は
-//!   `features = ["driver", "nvrtc", "dynamic-loading", "cuda-13000",
-//!   "f16"]` で `f16` feature を既に有効化済み（deps-policy.md CUDA 区分）
-//!
-//! よって `clone_htod`／`clone_dtoh`／`alloc_zeros` 等の `T: DeviceRepr`
-//! （＋ `ValidAsZeroBits`）境界を要求する cudarc API は `half::bf16` を
-//! そのまま渡せる。依存・feature の追加変更は不要（ユーザー承認不要）。
+//! cudarc の `DeviceRepr`／`ValidAsZeroBits` は `half::bf16` に実装済み（`f16` feature は有効化済み）なので依存追加は不要。
 //!
 //! # 方針: ホスト側 bf16⇔f32 変換＋既存 f32 `BackendOps` カーネルへの委譲
 //!
-//! `crates/backend-cpu/src/typed_f16.rs`（#1698）と同型の 3 段構成を
-//! 採る。cudarc 側で bf16 の `DeviceRepr` が可能と判明した今回も、
-//! bf16 のままデバイス常駐で widen/narrow する専用カーネルは追加せず
-//! （性能最適化は本イシューのスコープ外。下記「スコープ外」参照）、
-//! **ホスト側**で bf16 ⇔ f32 変換してから既存 CUDA f32 経路
-//! （`elementwise.rs`／`gemm.rs`／`reduce.rs`。H2D・NVRTC カーネル・D2H
-//! を含む）へそのまま委譲する:
+//! `crates/backend-cpu/src/typed_f16.rs` と同型の 3 段構成: (1) 入力 `Tensor<bf16>` を [`Tensor::host_slice`]
+//! （非 contiguous は 1 回だけ実体化）で読み `bf16::to_f32`（exact）で `Tensor<f32>` へ昇格、(2) 既存
+//! `<CudaBackendOps as BackendOps>::{add, mul, relu, exp, tanh, sum, max}` と `gemm_fp32_strict` へ委譲
+//! （本ファイルは CUDA カーネル本体に触れない）、(3) 出力を `bf16::from_f32`（最近接偶数丸め）で `Tensor<bf16>` へ戻す。
+//! 各メソッドは `bf16::from_f32(BackendOps::op(upcast(x)))` と要素ごと bit 一致する（`tests` で確認）。
 //!
-//! 1. **昇格**: 入力 `Tensor<bf16>` を [`Tensor::host_slice`]（contiguous
-//!    なら借用・非 contiguous な view はここで 1 回だけ実体化）で読み
-//!    出し、`bf16::to_f32`（exact widening。情報損失なし）で `Vec<f32>`
-//!    へ変換してから `Tensor<f32>` を構築する
-//! 2. **演算**: 既存 `<CudaBackendOps as BackendOps>::{add, mul, relu,
-//!    exp, tanh, sum, max}` および `gemm_fp32_strict`（`gemm` ではない。
-//!    下記「`gemm` は `gemm_fp32_strict` へ委譲する」参照）へ委譲する。
-//!    本ファイルは CUDA カーネル本体（`kernels_*.rs`／`elementwise.rs`／
-//!    `gemm*.rs`／`reduce.rs`）に一切触れない
-//! 3. **丸め**: 出力 `Tensor<f32>` を `bf16::from_f32`（IEEE 754 最近接
-//!    偶数丸め）で `Vec<bf16>` へ変換し最終 `Tensor<bf16>` を構築する
-//!
-//! この構成により、`TypedOps<bf16>` の各メソッドは構造的に
-//! `bf16::from_f32(BackendOps::op(upcast(x)))`（要素ごと bit 一致。
-//! `gemm` のみ `gemm_fp32_strict` に対応）という不変条件を満たす
-//! （`tests` モジュールで確認）。f32 既存経路（`elementwise.rs`／
-//! `gemm.rs`／`gemm_mma*.rs`／`reduce.rs`／`memory.rs`／`precision.rs`）
-//! は本ファイル追加によって一切変更されない。
-//!
-//! # `gemm` は `BackendOps::gemm_fp32_strict` へ委譲する（`gemm` ではない）
-//!
-//! CUDA の `BackendOps::gemm`（`ops.rs` の公開経路）は
-//! `crate::precision::gemm_precision()`（TF32／TF32x3 opt-in モード）に
-//! よって暗黙に精度が変わりうる。設計 §6 は「f16／bf16 は入力を f32 へ
-//! 昇格し `f32::mul_add` で累算」という f32 厳密契約を要求するため、
-//! opt-in フラグを一切参照しない [`fandhe_ai_tensor_core::BackendOps::
-//! gemm_fp32_strict`]（CUDA オーバーライドは `ops.rs:1700` 付近）を使う。
-//! `backend-cpu::typed_f16` が `gemm`（無印）を使っているのは CPU に
-//! TF32 の概念がなく `gemm`＝常に f32 厳密経路のためであり、CUDA では
-//! そのまま踏襲しない。
-//!
-//! # accessor `typed_ops_bf16` は無条件に `Some(self)` を返す
-//!
-//! `ops.rs::CudaBackendOps::memory_ops` は `device_handle()` を呼んで
-//! `CudaMemory` を構築する必要があるため driver 不在時に `None` へ
-//! 縮退するが（`ops.rs:1256` 付近の doc コメント参照）、本 accessor は
-//! driver に一切触れずに `TypedOps<bf16>` の実体（`self` 自身）を返す
-//! だけでよい。`ops.rs` 冒頭の poison 検査迂回に関する既存コメントが
-//! 警告するとおり、accessor 内で `device_handle()` を呼ぶ必要はなく
-//! また呼ばない。実行時の CUDA 不在は各演算メソッド内部
-//! （`BackendOps::add` 等・`gemm_fp32_strict`）が
-//! `BackendError::CudaUnavailable` を型付きエラーとして返す形で伝える
-//! （他の CUDA `BackendOps` メソッドと同じ契約）。
-//!
-//! # 数値・意味論上の明文化事項
-//!
-//! - 丸めは `half::bf16::from_f32`（IEEE 754 最近接偶数丸め）。bf16
-//!   表現範囲を超える f32 結果は ±inf、絶対値が小さい結果は非正規化数
-//!   ／0 へ落ちる（f16 版と同じ IEEE 挙動）
-//! - `sum`（全縮約・軸縮約）は f32 経路（f64 アキュムレータ→f32 に 1 回
-//!   downcast）の出力を bf16 へ丸める二段丸め（f64→f32→bf16）。
-//!   `typed_f16.rs` と同じ帰結（`reduction::sum`／CUDA reduce カーネル
-//!   の既存契約を変更しないため）
-//! - `max` は f32 版と同じ NaN 非伝播（既知事項・本イシューのスコープ外）
-//! - `add`／`mul` のブロードキャスト規則は f32 版
-//!   （`fandhe_ai_tensor_core::elementwise_out_shape`。NumPy 互換）と同一
-//! - 非 contiguous view は `host_slice()` で実体化してから渡すため、f32
-//!   版の stride 読み高速経路・`gemm_fp32_strict` の NT/TN 転置 fast
-//!   path は経由しない（性能最適化は本イシューのスコープ外）
-//! - 一時 `Vec<f32>` の追加確保（H2D／D2H は既存 f32 経路が内部で行う）
-//!   は許容する（性能最適化は本イシューの対象外）
-//!
-//! # スコープ外
-//!
-//! bf16 デバイス常駐経路（bf16 のまま H2D し device 側で widen/narrow
-//! する 2 カーネル方式）・bf16 `mma.sync` GEMM カーネル（cc ≥ 8.0。
-//! 設計 §8「#1650 の実装事項」）・CUDA `TypedOps<f64>`／`TypedOps<f16>`
-//! （#1703）・Metal（#1651）・`Var`／
-//! `Tape`／VJP の dtype 一般化・facade 公開面への昇格・GB10 実機での
-//! `#[ignore]` テスト実測（本エージェント実行環境に到達手段がなく未実測。
-//! 設計文書 §12 記入欄・親 #1650 へ申し送り）。
+//! - `gemm` は `gemm_fp32_strict` へ委譲する: `BackendOps::gemm` は `precision::gemm_precision()`（TF32 opt-in）で
+//!   暗黙に精度が変わりうるが、設計 §6 は f32 厳密契約を要求する（CPU 版が `gemm` を使えるのは CPU に TF32 がないため）。
+//! - accessor `typed_ops_bf16` は無条件に `Some(self)` を返す。driver に触れず（`ops.rs` 冒頭の poison 検査迂回の
+//!   注意どおり `device_handle()` を呼ばない）、CUDA 不在は各演算が `BackendError::CudaUnavailable` で返す。
+//! - `sum` は f64→f32→bf16 の二段丸め（`typed_f16.rs` と同じ）。`max` は f32 版と同じ NaN 非伝播。ブロードキャストは
+//!   f32 版（NumPy 互換）と同一。非 contiguous は実体化するため stride 読みの fast path は経由しない。
+//! - スコープ外: bf16 常駐の widen/narrow カーネル・bf16 `mma.sync` GEMM・Var／Tape／VJP の dtype 一般化・
+//!   facade 公開面への昇格・GB10 実機での `#[ignore]` テスト実測（未実測。設計 §12 記入欄・親 #1650）。
 
 use half::bf16;
 
@@ -288,7 +206,7 @@ mod tests {
 
     /// 非 contiguous view（transpose）に対する `upcast_bf16`／
     /// `downcast_f32` が contiguous 等価物と bit 完全一致することを
-    /// 確認する（レビュー指摘対応。`crates/backend-cpu/src/typed_f16.rs
+    /// 確認する（`crates/backend-cpu/src/typed_f16.rs
     /// ::non_contiguous_transpose_view_matches_contiguous_equivalent`
     /// と同型の懸念に対する CUDA 側の検証）。
     ///

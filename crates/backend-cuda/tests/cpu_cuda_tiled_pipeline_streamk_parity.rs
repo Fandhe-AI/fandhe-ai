@@ -1,25 +1,14 @@
-//! 最終 wave 限定 Stream-K（固定順序 fixup。イシュー #1358）版 pipeline
-//! カーネルの決定性・full タイル領域の bit 同一・CPU 参照実装との複合
-//! 判定統計を検証する回帰テスト。
+//! 最終 wave 限定 Stream-K（固定順序 fixup。#1358）版 pipeline カーネルの決定性・full タイル領域の bit 同一・
+//! CPU 参照実装との複合判定統計を検証する回帰テスト。
 //!
-//! `tests/cpu_cuda_tiled_pipeline_persistent_parity.rs` と同じ方針で、
-//! 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`（統一複合判定
-//! 「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の唯一の実体）を使う。
+//! 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`（統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」
+//! の唯一の実体）を使う（`cpu_cuda_tiled_pipeline_persistent_parity.rs` と同じ方針）。
 //!
-//! **AC 本体（イシュー #1358 の受け入れ条件）**:
-//! [`streamk_repeated_launch_is_deterministic`] が、同一入力・同一ハンドル
-//! および別ハンドルへの複数回起動で出力が bit 同一であることを
-//! `assert_eq!` で検証する（`kernels_tiled_pipeline.rs::TP_SK_FIXUP_KERNEL`
-//! ドキュメンテーションコメント「決定性の根拠」参照）。
-//!
-//! **残タイルの数値一致は非 Stream-K 版と bit 同一ではない**（K 連鎖の
-//! 分割による丸め差。設計上の既知差分。合否判定・baseline 追加の要否は
-//! 兄弟イシュー #1359 が担う。本ファイルは統計出力のみ行い
-//! `assert_parity`（厳密ゼロ fail 判定）は残タイルへは適用しない）。
-//!
-//! **実機依存の分離**: 環境適応スモークのみ通常 CI で実行、CUDA/NVRTC
-//! 非搭載環境・cp.async 非対応（sm_80 未満）環境では早期 return で green
-//! （`tests/cpu_cuda_tiled_pipeline_parity.rs` と同じ分岐パターン）。
+//! - AC 本体: [`streamk_repeated_launch_is_deterministic`] が、同一入力・同一ハンドルおよび別ハンドルへの複数回起動で
+//!   出力が bit 同一であることを `assert_eq!` で検証する（`kernels_tiled_pipeline.rs::TP_SK_FIXUP_KERNEL`「決定性の根拠」）。
+//! - 残タイルの数値一致は非 Stream-K 版と bit 同一ではない（K 連鎖の分割による丸め差。設計上の既知差分）。
+//!   合否判定・baseline 追加の要否は兄弟 #1359 が担い、本ファイルは統計出力のみで `assert_parity` は残タイルへ適用しない。
+//! - 実機依存の分離: 環境適応スモークのみ通常 CI で実行し、CUDA/NVRTC 非搭載・cp.async 非対応（sm_80 未満）では早期 return で green。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 

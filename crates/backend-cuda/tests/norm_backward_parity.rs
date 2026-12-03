@@ -1,32 +1,19 @@
-//! イシュー #1950: RMSNorm／LayerNorm backward の CUDA カーネル
-//! （`crate::norm_backward::CudaNormBackward`。recompute-in-backward・
+//! #1950: RMSNorm／LayerNorm backward の CUDA カーネル（`CudaNormBackward`。recompute-in-backward・
 //! forward カーネルとは独立の新設エントリ）の CPU-CUDA 数値一致検証。
 //!
-//! `tests/layer_norm_parity.rs`・`tests/rmsnorm_backward_parity.rs` と同じ
-//! 構成方針を踏襲する: 環境適応スモーク（属性なし。通常 CI で実行し、
-//! CUDA 非搭載環境では `fandhe_ai_backend_cuda::CudaError::
-//! DriverUnavailable`／`NvrtcUnavailable` を確認して panic しないことのみ
-//! 検証）と、実機必須の形状網羅（`#[ignore]`。DGX Spark GB10 等）を
-//! 分離する。判定式・許容誤差は再定義せず
-//! `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定）を
-//! 唯一の参照とする（`.claude/rules/coding-rust.md`）。dx は
-//! 符号付き項の行内総和（`dot`／`sum_dxhat`）こそ [`warp_reduce_f64`]
-//! で GPU の butterfly 縮約と同一順序に揃えてあるが（イシュー #1950・
-//! PR #1995 codex-review P1 是正）、RMSNorm の二乗和（`rstd`
-//! 導出）は符号なし項のみで相殺が生じないため意図して単純逐次和の
-//! ままであり、rstd 自体の丸め誤差が dx へ伝播するため bit 一致は
-//! 主張しない（`kernels_norm_backward.rs` 冒頭コメント参照）。
+//! `tests/layer_norm_parity.rs`・`tests/rmsnorm_backward_parity.rs` と同じ構成: 環境適応スモーク（属性なし。
+//! 通常 CI で実行し、CUDA 非搭載環境で `DriverUnavailable`／`NvrtcUnavailable` を確認して panic しないことのみ検証）と、
+//! 実機必須の形状網羅（`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず
+//! `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定）を唯一の参照とする（`.claude/rules/coding-rust.md`）。
+//! dx は符号付き項の行内総和（`dot`／`sum_dxhat`）を [`warp_reduce_f64`] で GPU の butterfly 縮約と同一順序に揃えるが、
+//! RMSNorm の二乗和（`rstd` 導出）は符号なし項のみで相殺が生じないため単純逐次和のままで、rstd の丸め誤差が
+//! dx へ伝播するため bit 一致は主張しない（`kernels_norm_backward.rs` 冒頭コメント）。
 //!
-//! CPU 参照実装は `fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／
-//! `layer_norm_vjp_rows`（private）を呼べないため、同じアルゴリズムを
-//! 本ファイル内に複製する（doc comment に明記）。
-//!
-//! **本エージェント実行環境には CUDA 実機への到達手段がないため、
-//! `#[ignore]` テストは未実測のまま `docs/perf/logs/cuda-norm-backward-1950/`
-//! へ記入欄を残す**（`docs/norm-ops-design.md` 実機実測状況節）。
-//!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
-//!
+//! CPU 参照実装は `fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／`layer_norm_vjp_rows`（private）を呼べないため、
+//! 同じアルゴリズムを本ファイル内に複製する。
+//! `#[ignore]` テストは実機未実測で、記入欄を `docs/perf/logs/cuda-norm-backward-1950/` に残す
+//! （`docs/norm-ops-design.md` 実機実測状況節）。
+//! 実行コマンド（CUDA 実機。`#[ignore]` テストのみ）:
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test norm_backward_parity -- --ignored --nocapture
 //! ```
@@ -40,7 +27,7 @@ mod common;
 /// 内限定）のテスト専用複製。CUDA
 /// `kernels_norm_backward.rs`（レーンストライド `idx = lane; idx += 32`
 /// で分担してから offset 16→1 の butterfly で合流）と同一の縮約順序
-/// を再現する（イシュー #1950・PR #1995 codex-review P1 是正）。
+/// を再現する。
 fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> f64) -> f64 {
     const LANES: usize = 32;
     let mut lanes = [0.0f64; LANES];
@@ -66,8 +53,7 @@ fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, f64) -> f64)
 /// アルゴリズムのテスト専用複製（doc comment 冒頭参照）。`rstd` は
 /// `row_rms_stats` 相当（`f64` 二乗和 → 1 回 `f32` downcast）で導出する。
 /// `dot_acc`（符号付き項の行内総和）は上記 [`warp_reduce_f64`] で
-/// CUDA カーネルと同一順序に揃える（イシュー #1950・PR #1995
-/// codex-review P1 是正）。
+/// CUDA カーネルと同一順序に揃える。
 fn cpu_rmsnorm_backward_reference(
     x: &[f32],
     w: Option<&[f32]>,
@@ -127,11 +113,9 @@ fn cpu_rmsnorm_backward_reference(
 /// アルゴリズムのテスト専用複製。`mean`／`rstd` は `row_ln_stats` 相当
 /// （[`warp_reduce_f64`] butterfly reduction・`f64` のまま保持）で
 /// 導出する。`sum_dxhat`／`dot_acc`（符号付き項の行内総和）も同じ
-/// [`warp_reduce_f64`] で CUDA カーネルと同一順序に揃える（イシュー
-/// #1950・PR #1995 codex-review P2 是正: 従来はこの doc comment の
-/// 記述に反し `mean`／`sq_acc`／`dot_acc` が単純逐次和のままで、相殺を
-/// 含む入力では実際の `eval::row_ln_stats`／CUDA butterfly 縮約と
-/// 乖離した基準値を返していた）。
+/// [`warp_reduce_f64`] で CUDA カーネルと同一順序に揃える（相殺を含む
+/// 入力で実際の `eval::row_ln_stats`／CUDA butterfly 縮約と乖離しない
+/// ため）。
 #[allow(clippy::too_many_arguments)]
 fn cpu_layer_norm_backward_reference(
     x: &[f32],
@@ -458,9 +442,8 @@ fn norm_backward_zero_element_contract() {
     // より前に `w.len() == hidden` を検査する（`norm_backward.rs`
     // 参照）。`hidden == 0` のこのケースでは `weight` も長さ 0
     // （`Some(&[])`）で渡す必要がある——さもないと意図した 0 要素
-    // 早期 return 経路ではなく `InvalidRmsNormShape` に落ちてしまう
-    // （イシュー #1950・PR #1995 codex-review P2／Cursor Bugbot 重複
-    // 指摘の是正）。不正な weight 長の拒否自体は
+    // 早期 return 経路ではなく `InvalidRmsNormShape` に落ちてしまう。
+    // 不正な weight 長の拒否自体は
     // `validate_norm_backward_launch_rejects_w_len_mismatch`
     // （`norm_backward.rs` 内の Linux 実行可能な単体テスト）が別途
     // 検証済み。
@@ -481,9 +464,8 @@ fn norm_backward_zero_element_contract() {
 
 /// 相殺入力・NaN 混入・run-to-run 決定性（実機必須）。
 ///
-/// PR #1995（codex-review P2 是正）: 従来は有限性・run-to-run 決定性のみを
-/// 検証しており、本 PR で修正した host／CUDA 間の縮約順序不一致（相殺
-/// 入力での誤差）を検出できていなかった。`assert_rmsnorm_backward_parity`／
+/// 有限性・run-to-run 決定性に加え、host／CUDA 間の縮約順序不一致（相殺
+/// 入力での誤差）を検出する。`assert_rmsnorm_backward_parity`／
 /// `assert_layer_norm_backward_parity`（`cpu_*_backward_reference` との
 /// `assert_parity` REQ-2 統一複合判定）と同じ相殺入力
 /// `[1e30, 1.0, -1e30, 0.0]` に対して CPU 参照値との数値一致を確認する
@@ -556,8 +538,7 @@ fn norm_backward_numerical_stability_and_determinism() {
 
 /// 縮約順序不一致を実際に検出できる相殺入力での CPU-CUDA 突合（実機必須）。
 ///
-/// PR #1995（codex-review P2 是正）: 上記
-/// `norm_backward_numerical_stability_and_determinism` が使う相殺入力
+/// 上記 `norm_backward_numerical_stability_and_determinism` が使う相殺入力
 /// `[1e30, 1.0, -1e30, 0.0]` は `rstd` が約 `1e-30` まで縮むため、`dx` の
 /// 差分も極小になり `assert_parity` の絶対誤差救済（1e-5 未満）で縮約順序が
 /// 一致していなくても素通りしてしまう（この入力では回帰を検出できない）。

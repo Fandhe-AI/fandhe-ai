@@ -33,9 +33,8 @@ const EXPECT_TILE: u32 = 32;
 
 /// `gemm_variant::num_blocks`（非公開）と同じ計算をテスト側で複製する
 /// （`grid` が生成するスレッドブロック総数。オーバーフロー安全のため
-/// `u64` 昇算）。イシュー #1035 PR #1073 レビュー指摘: これまでのテストは
-/// `selected_variant` の戻り値を実行結果のラベル付けにしか使っておらず、
-/// DoubleBuffer 候補が実際に選ばれたかどうかを一切検証していなかった
+/// `u64` 昇算）。`selected_variant` の戻り値を実行結果のラベル付けにしか
+/// 使わないと、DoubleBuffer 候補が実際に選ばれたかを検証できない
 /// （NVRTC コンパイル失敗による fail-soft フォールバックで Simple へ静かに
 /// 落ちても成功してしまう）。本関数はそのギャップを埋めるための期待値
 /// 計算に使う。
@@ -57,7 +56,7 @@ enum ExpectedCategory {
     /// アラインメント済み・K 十分・grid が現実的などの GPU の SM 数も
     /// 大きく上回る大形状。DoubleBuffer 自体の必要条件（`blocks >=
     /// num_sms` かつ `num_sms` が既知）は形状だけでは保証されない
-    /// （イシュー #1035 PR #1073 Bugbot 指摘: `num_sms` が `None`〈実機
+    /// （`num_sms` が `None`〈実機
     /// SM 数取得失敗〉のときはヒューリスティックが常に Simple を返す
     /// ため、DoubleBuffer が利用可能でも Simple へ fail-soft する）。
     /// `assert_matches_heuristic` 側で `num_sms` と `blocks` の大小関係も
@@ -223,9 +222,8 @@ fn run_f32_matches_cpu_reference_across_variant_shapes() {
     // 埋められれば DoubleBuffer）・Simple 想定（非整列・小 K）・境界
     // （33/65/1000 等の非整列サイズ・m=n=128,k=8192 の旧 SplitK 想定形状）。
     // category は `assert_matches_heuristic` が実際の選択を検証するために
-    // 使う（イシュー #1035 PR #1073 レビュー指摘対応・#1100 で KDominant の
-    // 期待値を更新: これまでは `selected_variant` の戻り値をログラベルに
-    // しか使わず、DoubleBuffer が実際に選ばれたかを検証していなかった）。
+    // 使う（`selected_variant` の戻り値をログラベルにしか使わないと
+    // DoubleBuffer が実際に選ばれたかを検証できない）。
     let cases: &[(u32, u32, u32, u64, ExpectedCategory)] = &[
         (
             4096,
@@ -289,9 +287,8 @@ fn run_f32_matches_cpu_reference_across_variant_shapes() {
 
     // fail-soft フォールバック（NVRTC コンパイル失敗）自体は許容するが、
     // 「コンパイルには成功しているのに、テスト形状のどれも実際にその
-    // カーネルを選ばなかった」場合は検証漏れなので失敗させる（イシュー
-    // #1035 PR #1073 レビュー指摘のコア: 候補カーネルが実際に選択される
-    // ことを最低 1 回は確認する）。
+    // カーネルを選ばなかった」場合は検証漏れなので失敗させる
+    // （候補カーネルが実際に選択されることを最低 1 回は確認する）。
     if double_buffer_available {
         assert!(
             exercised.double_buffer,
