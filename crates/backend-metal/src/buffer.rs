@@ -55,8 +55,8 @@ enum Backing {
 /// `Debug` を導出しているのは `tests/device_smoke.rs`（`#[ignore]`
 /// 分離だが `cargo test` / `cargo clippy --all-targets` は非実行対象
 /// テストも通常コンパイルするため）の `Result<MetalBuffer, MetalError>`
-/// に対する `unwrap_err()` が `T: Debug` を要求するため（レビュー指摘。
-/// 内部 `Retained<MtlBuffer>` はポインタ相当の識別子として出力される）。
+/// に対する `unwrap_err()` が `T: Debug` を要求するため
+/// （内部 `Retained<MtlBuffer>` はポインタ相当の識別子として出力される）。
 /// `Backing`（`pub(crate)` 非公開の内部 enum）は `Debug` を導出せず、
 /// `MetalBuffer` 自体の手動 `Debug` 実装で `len` のみを出力する（`Pooled`
 /// 分岐が保持する内部プール状態〈`Arc<SizeClassPool<..>>` 等〉を漏らさ
@@ -165,28 +165,19 @@ impl MetalBuffer {
         })
     }
 
-    /// `ctx` が [`crate::context_cache::cached_context`] の返す
-    /// プロセスワイド singleton と同一インスタンスの場合にのみ
-    /// `Some`（そのプールへの `Arc<MetalContext>` ハンドル）を返す。
+    /// `ctx` が [`crate::context_cache::cached_context`] の返すプロセスワイド
+    /// singleton と同一インスタンスの場合にのみ、そのプールへの
+    /// `Arc<MetalContext>` を返す。
     ///
-    /// **正当性の理由（イシュー #1021 実装確定・独自 `MetalContext` との
-    /// 混在事故の防止）**: [`crate::pool::MetalAllocator`] は device 単位の
-    /// プロセスワイド singleton（設計文書 §3.1）であり、内部に保持する
-    /// `Arc<MetalContext>` を使って GPU 完了待ち（`synchronize()`）の
-    /// 境界を判定する。一方 `MetalMemory::new`（`memory.rs` モジュール
-    /// コメント「イシュー #1017」の注意）は `context_cache` を経由しない
-    /// **独自の専有 `MetalContext`** を構築できる（`tests/memory_
-    /// roundtrip.rs`・`bench-harness::peak_memory` が実際にこの経路を
-    /// 使う）。もし独自コンテキストからの確保要求をそのままプロセス
-    /// ワイド singleton のプールへ結びつけてしまうと、独自コンテキスト側
-    /// で発行した GPU dispatch の完了を singleton 側の `synchronize()`
-    /// が関知できず（別々の `Mutex<BatchSlots>`）、返却済みバッファが
-    /// GPU 実行完了前に再貸出しされる可能性が生じる（設計文書 §3.3
-    /// 「Metal」の GPU 完了待ち契約そのものを破る）。本関数はこの事故を
-    /// 構造的に防ぐゲートであり、`ctx` が singleton と異なる場合は
-    /// `None` を返して呼び出し元（[`Self::alloc_zeroed_pooled`]／
-    /// [`Self::alloc_uninit_pooled`]）にプール非経由の専有確保
-    /// （[`Self::new_zeroed`] 相当）へフォールバックさせる。
+    /// [`crate::pool::MetalAllocator`] は device 単位の singleton（設計文書 §3.1）で、
+    /// 保持する `Arc<MetalContext>` の `synchronize()` で GPU 完了待ちの境界を判定する。
+    /// 一方 `MetalMemory::new` は `context_cache` を経由しない専有 `MetalContext` を
+    /// 作れる。その確保要求を singleton のプールへ結ぶと、専有側で発行した dispatch の
+    /// 完了を singleton 側が関知できず（`Mutex<BatchSlots>` が別）、返却済みバッファが
+    /// GPU 完了前に再貸出しされうる（設計文書 §3.3 の GPU 完了待ち契約違反）。
+    /// 本関数はこれを防ぐゲートで、`ctx` が singleton と異なれば `None` を返し、
+    /// 呼び出し元（[`Self::alloc_zeroed_pooled`]／[`Self::alloc_uninit_pooled`]）に
+    /// プール非経由の専有確保（[`Self::new_zeroed`] 相当）へフォールバックさせる。
     fn singleton_context_matching(ctx: &MetalContext) -> Option<std::sync::Arc<MetalContext>> {
         let shared_ctx = crate::context_cache::cached_context().ok()?;
         if std::ptr::eq(ctx, shared_ctx.as_ref()) {
@@ -263,50 +254,28 @@ impl MetalBuffer {
         }
     }
 
-    /// バッファの内容を `&[f32]` としてホストへ**借用**する（コピーなし。
-    /// イシュー #1335）。`read_to_vec` はこの借用を `to_vec()` するだけの
-    /// 薄いラッパーへ変わった（下記）。
+    /// バッファの内容を `&[f32]` としてホストへ**借用**する（コピーなし）。
+    /// `read_to_vec` はこの借用を `to_vec()` するだけの薄いラッパー。
     ///
-    /// **P0 是正（codex-review 指摘・イシュー #1335）**: 当初実装は
-    /// `pub fn`（クレート外からも直接呼べる安全 API）だったため、外部
-    /// 呼び出し元が本メソッドで得た `&[f32]` を保持したまま、同じく
-    /// 公開されている [`crate::gemm::MetalGemm::dispatch_tiled_prepared`]
-    /// 等（`&MetalBuffer` の共有参照のみを要求）へ同一バッファを出力先
-    /// として渡すことができ、共有参照が生きている間に GPU 側書き込みが
-    /// 走りうる（Rust の共有参照の不変条件違反。AGENTS.md「unsafe の
-    /// 統制」違反）という安全性の穴があった。本メソッドを `pub(crate)`
-    /// （クレート外から到達不能）かつ `unsafe fn`（呼び出し自体に
-    /// 下記契約の遵守を要求）へ格下げし、低水準の生借用 API をクレート
-    /// 内部の閉じた境界へ封じ込めることで穴を閉じる（クレート外から
-    /// 借用付きホスト読み出しが必要な場合は、借用の寿命をクロージャ
-    /// 実行区間に閉じる安全な公開面 [`crate::memory::MetalMemory::
-    /// with_host_view`]（`MemoryOps::with_host_view` の Metal 実装）を
-    /// 経由すること。クレート内の呼び出し元は本メソッド呼び出し時点で
-    /// `self` への他の書き込み経路が生じないことを個別に検証済み——
-    /// 呼び出し元は `read_to_vec`（直後に `to_vec()` してスライスを
-    /// 破棄）と `with_host_view`（借用をクロージャ内に閉じ込め、GPU
-    /// dispatch を渡さない契約。同メソッドのドキュメンテーションコメント
-    /// 参照）の 2 箇所に加え、`#[cfg(test)]` 限定の診断専用呼び出し元
-    /// （[`Self::read_into_slice`]。イシュー #1695）が本番ビルドの
-    /// コンパイル対象外で存在する）。
+    /// `pub(crate)` かつ `unsafe fn` に封じる理由: 公開の安全 API にすると、得た `&[f32]` を
+    /// 保持したまま同じバッファを出力先として [`crate::gemm::MetalGemm::dispatch_tiled_prepared`]
+    /// 等（共有参照のみ要求）へ渡せ、共有参照の存続中に GPU 書き込みが走りうる。クレート外から
+    /// 借用付き読み出しが必要なら、借用をクロージャ内に閉じる
+    /// [`crate::memory::MetalMemory::with_host_view`] を使う。クレート内の呼び出し元は
+    /// `read_to_vec`・`with_host_view`・`#[cfg(test)]` 限定の [`Self::read_into_slice`] だけで、
+    /// いずれも他の書き込み経路が無いことを確認済み。
     ///
     /// # Safety 境界（`unsafe` 使用箇所 2/4。イシュー #1335 で
     /// `read_to_vec` から本メソッドへ移設）
     /// 呼び出し元は次の 2 点を保証すること:
-    /// 1. このバッファへの書き込みが完了していることを
-    ///    `context.rs::MetalContext::synchronize` 等で保証済みであること
-    ///    （読み出し時点で GPU 側の未完了書き込みが残っていないこと）。
-    /// 2. 返却スライスの寿命 `&self` の間、`self` が指す同一バッファへ
-    ///    GPU 側の書き込みを新たに積まないこと（`zero_fill` 等の `&self`
-    ///    経由書き込み・`MetalGemm::dispatch_*` 系の GPU dispatch 再発行
-    ///    のいずれも含む）。
+    /// 1. このバッファへの書き込みが完了していること
+    ///    （`context.rs::MetalContext::synchronize` 等で GPU 側の未完了書き込みが無い）。
+    /// 2. 返却スライスの寿命 `&self` の間、同一バッファへ GPU 側の書き込みを積まないこと
+    ///    （`zero_fill` 等の `&self` 経由書き込み・`MetalGemm::dispatch_*` 系の再発行を含む）。
     ///
-    /// `contents()` は `StorageModeShared` バッファの CPU 可視アドレスを
-    /// 返す（確保時に `MTLResourceOptions::StorageModeShared` を指定して
-    /// いるため CPU から直接参照可能）。読み出す要素数は確保時に記録した
-    /// `self.len`（確保時の `checked_byte_len` で検証済みのバイト数に
-    /// 対応する要素数）に限定しており、確保バイト数を超えて読むことは
-    /// ない（この部分は呼び出し元契約とは独立に本メソッド自身が保証する）。
+    /// `contents()` は `StorageModeShared` バッファの CPU 可視アドレスを返す。読む要素数は
+    /// 確保時に検証済みの `self.len` に限り、確保バイト数を超えない（呼び出し元契約と独立に
+    /// 本メソッド自身が保証する）。
     pub(crate) unsafe fn as_host_slice(&self) -> &[f32] {
         let ptr = self.raw().contents();
         // SAFETY: 呼び出し元は上記 2 条件（同期済み・排他書き込みなし）
@@ -373,30 +342,22 @@ impl MetalBuffer {
 
     /// バッファの内容を全要素 0 で上書きする。
     ///
-    /// `fandhe_ai_tensor_core::pool::PooledMemory<MetalMemory>`（TASK-#201・
-    /// REQ-14 14-3）がプールから再利用したバッファへ、`alloc_zeroed` の
-    /// 「全要素 0」契約を再適用するために呼ぶ（`memory.rs::PoolZeroFill`
-    /// 実装から呼ばれる想定。Metal 実機検証は #175 完了後）。
+    /// プールから再利用したバッファへ `alloc_zeroed` の「全要素 0」契約を
+    /// 再適用するために呼ぶ（`memory.rs::PoolZeroFill` 実装から呼ばれる。
+    /// 追跡: TASK-#201。Metal 実機検証は #175 完了後）。
     ///
     /// # Safety 境界（`unsafe` 使用箇所 3/4。`read_to_vec` の書き込み版）
-    /// `contents()` は `StorageModeShared` バッファの CPU 可視アドレスを
-    /// 返す（確保時に `MTLResourceOptions::StorageModeShared` を指定して
-    /// いるため CPU から直接書き込み可能。`new_with_data`/`new_zeroed`
-    /// モジュールコメント参照）。書き込む要素数は確保時に記録した
-    /// `self.len`（確保時の `checked_byte_len` で検証済みのバイト数に
-    /// 対応する要素数）に限定しており、確保バイト数を超えて書くことは
-    /// ない。呼び出し元（`PooledMemory::alloc_zeroed`）はプールから
-    /// 取り出した直後・呼び出し元へ返す前の排他所有段階でのみ本メソッドを
-    /// 呼ぶため、ホスト側からの他のエイリアスは存在しない。GPU 側との
-    /// 同時アクセスについては、本メソッド自体は GPU 実行完了の待機を
-    /// 行わない（`MTLCommandBuffer` の完了同期は呼び出し元が担う。
-    /// イシュー #1017 以降は `memory.rs::PoolZeroFill::zero_fill` が本
-    /// メソッド呼び出し直前に `context.rs::MetalContext::synchronize`
-    /// を挟む契約に変わった）。プールへ返却されるバッファは
-    /// `download`／GEMM 出力読み出しが完了した後に `Drop` されたもので
-    /// あることが呼び出し元（`PooledMemory`）側の運用契約であり、本
-    /// メソッドはその契約が守られている前提で安全である（契約破棄時の
-    /// 挙動は他の `unsafe` 読み書き経路と同様に呼び出し元の責務とする）。
+    /// - `contents()` は `StorageModeShared` バッファの CPU 可視アドレスで、
+    ///   CPU から直接書き込める（`new_with_data`/`new_zeroed` 参照）。
+    /// - 書き込む要素数は確保時に検証済みの `self.len` に限り、確保バイト数を
+    ///   超えない。
+    /// - 呼び出し元（`PooledMemory::alloc_zeroed`）はプールから取り出した
+    ///   直後・返す前の排他所有段階でのみ呼ぶため、ホスト側のエイリアスは無い。
+    /// - GPU 実行完了の待機は行わない。`memory.rs::PoolZeroFill::zero_fill` が
+    ///   本メソッドの直前に `context.rs::MetalContext::synchronize` を挟む。
+    ///   プールへ返却されるバッファは `download`／GEMM 出力読み出し完了後に
+    ///   `Drop` されたものであることが `PooledMemory` 側の運用契約で、
+    ///   契約破棄時の挙動は他の `unsafe` 読み書き経路と同様に呼び出し元の責務。
     pub(crate) fn zero_fill(&self) {
         let ptr = self.raw().contents();
         // SAFETY: 上記コメント参照・`read_to_vec` の SAFETY コメント

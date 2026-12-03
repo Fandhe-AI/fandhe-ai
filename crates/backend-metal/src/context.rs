@@ -72,28 +72,23 @@ struct StatusCheck {
 }
 
 // SAFETY: `MTLCommandBuffer`／`MTLComputeCommandEncoder`（objc2-metal
-// 0.3.2）は `Send`／`Sync` を supertrait に持たない（Apple の Metal
-// スレッディング契約が「同時アクセス不可」のみを課しスレッド親和性を
-// 持たないことに対応し、objc2-metal は直列化を静的に証明できないため
-// 保守的に付けていない）。`Batch` は `MetalContext::batch`
-// （`Mutex<BatchSlots>`）を介してのみ到達可能であり、`encode`／
-// `flush`／`synchronize`／`Drop` の全経路が `Mutex` のロック下でのみ
-// `Batch` の中身へ触れる（`Mutex` によるアクセスの完全直列化）。この
-// 直列化により、`Batch` が実際に複数スレッド間を移動しても Metal 側の
-// 「同時アクセス不可」契約に違反しない。よって `Send` の付与は安全
-// （`MetalContext` 自体は `context_cache.rs::assert_send_sync` が
-// `Send + Sync` を要求しており、`Mutex<BatchSlots>: Sync` の成立には
-// `Batch: Send` が必要）。イシュー #1017 実装計画 §2.1・
-// `docs/backend-metal-command-batching-design.md` §0 参照。
-// イシュー #4365 で追加した `status_checks` の各要素 `StatusCheck` の扱い（aarch64-apple-darwin の
-// コンパイルで `Send` 境界を実測した結果）: `DispatchFailureCell`（`Arc<Mutex<..>>`）と
-// `&'static str` は自動で `Send`。一方 `MetalIndexBuffer`（中身は `Retained<MTLBuffer>`。
-// `dyn MTLBuffer` は `Send`／`Sync` でない）は自動では `Send` にならず、既存の `in_flight`
-// （`Vec<Retained<MtlBuffer>>`）と同じく本 `unsafe impl` に依存する。成立根拠は他の要素と同じ
-// 直列化で、`StatusCheck` の push（`encode_inner`）・読み出し（`synchronize_observed` の
-// `read_to_vec_u32`）・drop（`synchronize_observed` のループ末尾。`MetalContext::drop` も
-// `synchronize` 経由）はすべて `MetalContext::batch` の `Mutex` のロック区間内で行う
-// （`waitUntilCompleted()` 後の読み出しなので GPU 書き込みとも競合しない）。
+// 0.3.2）は `Send`／`Sync` を supertrait に持たない（Metal のスレッディング契約は
+// 「同時アクセス不可」のみで、objc2-metal は直列化を静的に証明できないため保守的に
+// 付けていない）。
+// `Batch` は `MetalContext::batch`（`Mutex<BatchSlots>`）を介してのみ到達でき、
+// `encode`／`flush`／`synchronize`／`Drop` の全経路が `Mutex` のロック下でのみ中身へ
+// 触れる。この完全な直列化により、`Batch` が複数スレッド間を移動しても Metal 側の
+// 「同時アクセス不可」契約に違反しないため、`Send` の付与は安全
+// （`context_cache.rs::assert_send_sync` が `MetalContext: Send + Sync` を要求し、
+// `Mutex<BatchSlots>: Sync` の成立に `Batch: Send` が必要）。
+// 参照: `docs/backend-metal-command-batching-design.md` §0。
+// `status_checks` の `StatusCheck` も同じ根拠: `DispatchFailureCell` と `&'static str`
+// は自動で `Send` だが、`MetalIndexBuffer`（中身は `Retained<MTLBuffer>`。
+// `dyn MTLBuffer` は `Send`／`Sync` でない）は本 `unsafe impl` に依存する（`in_flight`
+// と同じ）。`StatusCheck` の push（`encode_inner`）・読み出し（`synchronize_observed`
+// の `read_to_vec_u32`）・drop（同ループ末尾。`MetalContext::drop` も `synchronize`
+// 経由）はすべて `batch` の `Mutex` のロック区間内で行い、`waitUntilCompleted()`
+// 後の読み出しのため GPU 書き込みとも競合しない。
 unsafe impl Send for Batch {}
 
 /// [`MetalContext::batch`] が保持する開いているバッチ・commit 済みで
@@ -119,32 +114,23 @@ struct BatchSlots {
     pending_pool_returns: pool_pending::PendingReturns<crate::pool::RawMetalBuffer>,
 }
 
-/// [`MetalContext::synchronize_with_gpu_timestamps`]（診断・ベンチ専用。
-/// イシュー #1276。イシュー #1259 で `internal-diagnostics` feature 限定の
-/// `pub` へ公開化）が返す、完了したバッチ 1 個分の GPU タイムスタンプ。
+/// [`MetalContext::synchronize_with_gpu_timestamps`]（診断・ベンチ専用）が返す、
+/// 完了したバッチ 1 個分の GPU タイムスタンプ。
 ///
-/// `MTLCommandBuffer::GPUStartTime`/`GPUEndTime` は「ホスト時計上の
-/// 秒数」（`CFTimeInterval` = `f64`）で、未開始・完了通知未受領時は
-/// `0.0` を返す契約（objc2-metal 0.3.2 生成コードのコメント）。診断側
-/// はこの `0.0` を「値なし」として扱いたいため、生値をそのまま持たず
-/// [`Self::from_raw`] で `None` へ正規化してから保持する（`0.0` を
-/// 「ホスト時計の起点」と誤読して区間計算に使う事故を型で防ぐ）。
+/// `MTLCommandBuffer::GPUStartTime`/`GPUEndTime` は「ホスト時計上の秒数」
+/// （`CFTimeInterval` = `f64`）で、未開始・完了通知未受領時は `0.0` を返す契約
+/// （objc2-metal 0.3.2 生成コードのコメント）。診断側は `0.0` を「値なし」として
+/// 扱いたいため、生値を持たず [`Self::from_raw`] で `None` へ正規化して保持する
+/// （`0.0` を「ホスト時計の起点」と誤読して区間計算に使う事故を型で防ぐ）。
 ///
-/// 可視性ゲート（イシュー #1259。codex-review Medium 指摘対応・PR 是正）:
-/// 当初は無条件 `pub`（crates.io 公開クレートの恒久的な公開 API 面）へ
-/// 格上げしたが、`backend-cuda` の `CudaDevice::context`/`stream`
-/// （`internal-diagnostics` feature ゲート。#1390）と同じ懸念——クレート
-/// 外の利用者が安全な公開 API の組み合わせだけで診断・ベンチ専用の内部
-/// 到達手段を得てしまう——に該当するため、`internal-diagnostics` feature
-/// （既定 OFF）限定の `pub` とし、既定ビルドでは `pub(crate)` に絞る
-/// （`Cargo.toml` の feature コメント参照）。`crates/backend-metal/
-/// examples/gemm_transpose_route_ab_bench.rs` は別コンパイル単位
-/// （example）のため、既定の `pub(crate)`／`#[cfg(test)]` の可視性からは
-/// 到達できず、`required-features = ["internal-diagnostics"]`
-/// （`Cargo.toml`）経由でのみビルドできる。本番 `MetalContext::
-/// synchronize()`（`context.rs` 上記）は本型・本 API を一切経由しない
-/// no-op オブザーバのままであり、可視性ゲートそのものは本番経路の挙動・
-/// FFI 呼び出し回数を変えない（AC-2 は不変）。
+/// 可視性: `internal-diagnostics` feature（既定 OFF）限定の `pub`、既定ビルドでは
+/// `pub(crate)`。クレート外の利用者が安全な公開 API だけで診断・ベンチ専用の内部
+/// 到達手段を得ないようにするため（`backend-cuda` の `CudaDevice::context`/`stream`
+/// と同じ懸念。`Cargo.toml` の feature コメント参照）。
+/// `examples/gemm_transpose_route_ab_bench.rs` は別コンパイル単位のため
+/// `required-features = ["internal-diagnostics"]`（`Cargo.toml`）経由でのみビルドできる。
+/// 本番 `MetalContext::synchronize()` は本型を経由しない no-op オブザーバのままで、
+/// 本番経路の挙動・FFI 呼び出し回数は変わらない（AC-2）。
 #[cfg(feature = "internal-diagnostics")]
 #[derive(Debug, Clone)]
 pub struct BatchGpuTimestamps {
@@ -218,13 +204,10 @@ pub struct MetalContext {
     caps: DeviceCaps,
     occupancy_params: Option<OccupancyParams>,
     /// SoC ブランド文字列（`crate::device::probe_soc_brand_string` の実測値。
-    /// 例: `"Apple M4 Max"`）。`new` 時に 1 回だけ取得しキャッシュする
-    /// （`occupancy_params`・`caps` と同じ判断）。[`Self::
-    /// verified_m4_max_gpu_core_count`] が `occupancy_params` の GPU コア数
-    /// と組み合わせ、イシュー #1039 の M4 Max 実測厳密一致テーブルの適用
-    /// 可否判定に使う（P1・codex-review 指摘・PR #1108 レビュー: GPU コア数
-    /// だけでは機種〈例: M3 Max との 40 コア構成の混同〉を一意に識別
-    /// できないため）。
+    /// 例: `"Apple M4 Max"`）。`new` 時に 1 回だけ取得してキャッシュする。
+    /// [`Self::verified_m4_max_gpu_core_count`] が `occupancy_params` の GPU コア数と
+    /// 組み合わせ、M4 Max 実測厳密一致テーブルの適用可否判定に使う（GPU コア数
+    /// だけでは機種〈例: M3 Max との 40 コア構成の混同〉を識別できないため）。
     soc_brand: Option<String>,
     /// コマンドバッファ共有バッチの状態（イシュー #1017）。
     /// [`MetalContext::encode`]／[`MetalContext::synchronize`]（内部
@@ -340,31 +323,27 @@ impl MetalContext {
         &self.device
     }
 
-    /// `new` 時にキャッシュした occupancy 判定用実機値（イシュー #542）。
+    /// `new` 時にキャッシュした occupancy 判定用実機値。
     /// [`crate::tile::select_with_occupancy`] が受け取る形へ写像済みだが、
-    /// 本番ディスパッチ入口 [`crate::gemm::MetalGemm::dispatch_auto`] は
-    /// 実機実測（M4 Max `select()` 比の非劣化確認）が完了するまで
-    /// `tile::select` を使い続ける契約であり、本値を渡さない
-    /// （[`crate::gemm::MetalGemm::dispatch_auto`] ドキュメンテーション
-    /// コメント参照。codex-review P2・PR #684）。現状は
-    /// `examples/gemm_bench.rs` の比較経路からのみ利用される。GPU コア数が
-    /// 取得不能だった場合は `None`（`select_with_occupancy` 側の
+    /// 本番ディスパッチ入口 [`crate::gemm::MetalGemm::dispatch_auto`] は M4 Max 実機で
+    /// `select()` 比の非劣化確認が完了するまで `tile::select` を使い続けるため、
+    /// 本値を渡さない（現状は `examples/gemm_bench.rs` の比較経路からのみ利用）。
+    /// GPU コア数が取得不能なら `None`（`select_with_occupancy` 側の fail-safe で
+    /// 形状のみの選択へ倒れる）。
     /// fail-safe フォールバックで形状のみの選択へ倒れる）。
     pub fn occupancy_params(&self) -> Option<OccupancyParams> {
         self.occupancy_params
     }
 
-    /// イシュー #1039 の M4 Max 実測厳密一致テーブル（`crate::tile` の
-    /// `exact_match_cfg`）を適用してよいかどうかを、`new` 時にキャッシュ
-    /// した GPU コア数と SoC ブランド文字列の両方から検証する
-    /// （`crate::tile::verify_m4_max` への委譲。P1・codex-review 再指摘・
-    /// PR #1108 レビュー: GPU コア数だけでは機種〈M3 Max との 40 コア構成
-    /// の混同〉を一意に識別できないため）。戻り値は [`crate::tile::
-    /// VerifiedM4MaxGpuCoreCount`]（`verify_m4_max` からのみ構築可能な
-    /// opaque 型）であり、`crate::gemm::MetalGemm::dispatch_auto` 等の
-    /// 本番ディスパッチ入口は、この戻り値をそのまま `tile::
-    /// select_for_device` の `gpu_core_count` 引数へ渡す（未検証の生の
-    /// GPU コア数を渡してブランド照合を迂回することは型上できない）。
+    /// M4 Max 実測厳密一致テーブル（`crate::tile` の `exact_match_cfg`）を適用して
+    /// よいかを、`new` 時にキャッシュした GPU コア数と SoC ブランド文字列の両方から
+    /// 検証する（`crate::tile::verify_m4_max` への委譲。GPU コア数だけでは機種
+    /// 〈M3 Max との 40 コア構成の混同〉を一意に識別できないため）。
+    /// 戻り値は [`crate::tile::VerifiedM4MaxGpuCoreCount`]（`verify_m4_max` からのみ
+    /// 構築可能な opaque 型）で、`crate::gemm::MetalGemm::dispatch_auto` 等の本番
+    /// ディスパッチ入口はこれをそのまま `tile::select_for_device` の
+    /// `gpu_core_count` 引数へ渡す（未検証の GPU コア数でブランド照合を迂回することは
+    /// 型上できない）。
     pub fn verified_m4_max_gpu_core_count(&self) -> Option<tile::VerifiedM4MaxGpuCoreCount> {
         tile::verify_m4_max(
             self.occupancy_params.map(|p| p.gpu_core_count),
@@ -424,28 +403,24 @@ impl MetalContext {
         Ok(slots.open.as_ref().map_or(0, |b| b.tokens.len()))
     }
 
-    /// [`crate::pool::PooledMetalHandle::drop`] から呼ばれる、プール
-    /// バッファ返却の GPU 完了待ち判定（イシュー #1021・設計文書 §3.3
-    /// 「Metal」・§3.5「Metal `pending_pool_returns` の排他制御」）。
+    /// [`crate::pool::PooledMetalHandle::drop`] から呼ばれる、プールバッファ返却の
+    /// GPU 完了待ち判定（設計文書 §3.3「Metal」・§3.5）。
     ///
-    /// `BatchSlots` の同一ロック区間内で「`open`／`committed` バッチの
-    /// 有無を検査する」処理と「`pending_pool_returns` へ追加する（また
-    /// はそのまま即時返却する）」処理を行うことで、検査後・追加前に
-    /// 別スレッドが `synchronize()` を呼んで空の `pending_pool_returns`
-    /// を drain してしまう TOCTOU 競合を構造的に防ぐ（§3.5）。
+    /// `BatchSlots` の同一ロック区間内で「`open`／`committed` バッチの有無の検査」と
+    /// 「`pending_pool_returns` への追加（または即時返却）」を行う。検査後・追加前に
+    /// 別スレッドが `synchronize()` で空の `pending_pool_returns` を drain する
+    /// TOCTOU 競合を構造的に防ぐため（§3.5）。
     ///
-    /// 判定ロジック自体（in-flight なら push＋`record_pending_return`、
-    /// そうでなければ `Some` を返す）は `pool_pending::PendingReturns::
-    /// defer_or_release`（`objc2` 型に触れない純粋ロジック）に委譲する。
-    /// 即時返却経路（戻り値が `Some`）は `Mutex<PoolCore<H>>` を要する
-    /// `SizeClassPool::put` を呼ぶため、**ロックを解放した後**に
-    /// `pool_pending::put_all` へ渡す（§3.5「ロック順序規則」）。
+    /// 判定ロジック（in-flight なら push＋`record_pending_return`、そうでなければ
+    /// `Some` を返す）は `pool_pending::PendingReturns::defer_or_release`
+    /// （`objc2` 型に触れない純粋ロジック）へ委譲する。即時返却経路（`Some`）は
+    /// `Mutex<PoolCore<H>>` を要する `SizeClassPool::put` を呼ぶため、**ロックを
+    /// 解放した後**に `pool_pending::put_all` へ渡す（§3.5「ロック順序規則」）。
     ///
-    /// `lock_batch` が poison を検出した場合（本来到達しない異常系）は、
-    /// 返却対象のハンドルをそのまま drop する（プールへ戻せないだけで
-    /// メモリ安全性には影響しない。`Drop` から `Result` を返せないための
-    /// fail-safe な縮退。`crate::context_cache::on_poison` と同じ
-    /// 「panic させない」方針）。
+    /// `lock_batch` が poison を検出した場合（本来到達しない異常系）は、返却対象の
+    /// ハンドルをそのまま drop する（プールへ戻せないだけでメモリ安全性には影響
+    /// しない。`Drop` から `Result` を返せないための縮退で、
+    /// `crate::context_cache::on_poison` と同じ「panic させない」方針）。
     pub(crate) fn defer_pool_return(
         &self,
         entry: pool_pending::PendingReturn<crate::pool::RawMetalBuffer>,
@@ -463,29 +438,23 @@ impl MetalContext {
         }
     }
 
-    /// ディスパッチ内容の記録（バッファ結線・エンコード）だけを行い、
-    /// **待たない**（イシュー #1017・`docs/backend-metal-command-
-    /// batching-design.md` §3）。同一 [`MetalContext`] に対する連続した
-    /// `encode` 呼び出しは、上限（[`batch_state::MAX_DISPATCHES_PER_BATCH`]）
-    /// に達するまで同一コマンドバッファ・同一コンピュートエンコーダへ
-    /// 積まれる。実際に GPU 完了を待つのは [`Self::synchronize`]（ホスト
-    /// 実体化時: `memory.rs::download_inner`／`zero_fill`・`Drop`）のみ。
+    /// ディスパッチ内容の記録（バッファ結線・エンコード）だけを行い、**待たない**
+    /// （`docs/backend-metal-command-batching-design.md` §3）。
     ///
-    /// `resources` は本 dispatch が参照する `MTLBuffer` 列で、
-    /// `synchronize()` が完了するまで [`Batch::in_flight`] へ retain
-    /// して生存させる（呼び出し元がバッファを関数スコープで drop しても
-    /// GPU 完了前に解放されないようにする。設計文書 §3.4・§2.5）。
-    /// `token`（`Some` の場合）は本 dispatch を含むバッチが実行時エラー
-    /// になった際に [`fandhe_ai_tensor_core::DispatchFailureCell::set`]
-    /// される（`encode` 呼び出しと同一ロック区間で登録するため、登録と
-    /// 別スレッドの `synchronize` の間に競合が生じない。設計文書
-    /// §3.7 (2)）。
+    /// 同一 [`MetalContext`] への連続した `encode` は、上限
+    /// （[`batch_state::MAX_DISPATCHES_PER_BATCH`]）まで同一コマンドバッファ・
+    /// 同一コンピュートエンコーダへ積まれる。GPU 完了を待つのは
+    /// [`Self::synchronize`]（ホスト実体化時）のみ。
     ///
-    /// `commandBuffer()`／`computeCommandEncoder()` は autoreleased な
-    /// オブジェクトを返す。Rust バイナリには Cocoa アプリのような周囲の
-    /// autorelease pool が存在しないため、`autoreleasepool` で明示的に
-    /// 囲まないと繰り返し `encode` のたびに Metal の一時オブジェクトが
-    /// プロセス寿命分蓄積する（旧 `dispatch_sync` と同じ理由）。
+    /// - `resources`: 本 dispatch が参照する `MTLBuffer` 列。`synchronize()` が
+    ///   完了するまで [`Batch::in_flight`] へ retain して生存させる（設計文書 §3.4・§2.5）。
+    /// - `token`（`Some` の場合）: 本 dispatch を含むバッチが実行時エラーになった際に
+    ///   [`fandhe_ai_tensor_core::DispatchFailureCell::set`] される。`encode` と
+    ///   同一ロック区間で登録するので `synchronize` との競合は無い（設計文書 §3.7 (2)）。
+    ///
+    /// `commandBuffer()`／`computeCommandEncoder()` は autoreleased なオブジェクトを
+    /// 返す。Rust バイナリには周囲の autorelease pool が無いため、`autoreleasepool`
+    /// で囲まないと `encode` のたびに一時オブジェクトがプロセス寿命分蓄積する。
     pub(crate) fn encode<F>(
         &self,
         label: &'static str,
@@ -574,7 +543,7 @@ impl MetalContext {
             // ただし `.claude/rules/coding-rust.md`「本番経路で
             // unwrap/expect を使わない」に従い、万一の到達不能パスも
             // panic ではなく型付きエラー（`BatchStateUnavailable`）で
-            // 呼び出し元へ伝える（codex-review P1 指摘対応）。
+            // 呼び出し元へ伝える。
             let batch = slots
                 .open
                 .as_mut()
@@ -642,35 +611,25 @@ impl MetalContext {
         }
     }
 
-    /// 開いている・commit 済みの全バッチを `waitUntilCompleted()` で
-    /// 完了させ、実行時エラーがあれば呼び出し元へ返す
-    /// **ホスト実体化時に呼ぶ唯一の同期点**（`memory.rs::download_inner`／
-    /// `zero_fill`・`Self::dispatch_sync`・`Drop` から呼ばれる。イシュー
-    /// #1017・設計文書 §3.5）。
+    /// 開いている・commit 済みの全バッチを `waitUntilCompleted()` で完了させ、
+    /// 実行時エラーがあれば返す。ホスト実体化時に呼ぶ唯一の同期点
+    /// （`memory.rs::download_inner`／`zero_fill`・`Self::dispatch_sync`・`Drop`
+    /// から呼ばれる。設計文書 §3.5）。
     ///
-    /// 開いているバッチはまず `flush_locked` で commit してから
-    /// 待つ。複数バッチにまたがって失敗した場合、**全バッチの登録済み
-    /// トークンへ伝播**したうえで最初のエラーを返す（`.claude/rules/
-    /// security.md` A08。1 個のエラーで打ち切って残りのバッチの失敗を
-    /// 検出し損なわない）。`self.batch` のロックは待機（`waitUntilCompleted`
-    /// はブロッキング呼び出し）中も保持し続ける: 他スレッドからの
-    /// `encode`／`synchronize` はこの間ブロックされる（正しさを優先し
-    /// 並行性は最適化しない設計判断。設計文書 §3.5「同時実行の扱い」）。
-    ///
-    /// `flush_locked` の `endEncoding()`／`commit()` に加え、本メソッド
-    /// 自身の `waitUntilCompleted()`／`status()`／`error()` も
-    /// autoreleased なオブジェクトを返しうる（`encode` の
-    /// autoreleasepool コメント参照）。`encode` から `should_auto_flush`
-    /// 経由で `flush_locked` のみが呼ばれる経路は `encode` 側の
-    /// `autoreleasepool` で覆われているが、本メソッドを直接呼ぶ経路
-    /// （`memory.rs::download_inner`／`zero_fill`・`Drop`）はそれを
-    /// 経由しないため、ここで独自に `autoreleasepool` を張らないと
-    /// プロセス寿命分蓄積する（Cursor Bugbot 指摘・PR #1057）。
+    /// - 開いているバッチはまず `flush_locked` で commit してから待つ。
+    /// - 複数バッチにまたがって失敗した場合は全バッチの登録済みトークンへ伝播
+    ///   したうえで最初のエラーを返す（`.claude/rules/security.md` A08。
+    ///   1 個のエラーで打ち切って残りの失敗を検出し損なわない）。
+    /// - `self.batch` のロックは `waitUntilCompleted` の間も保持する。
+    ///   他スレッドの `encode`／`synchronize` はこの間ブロックされる
+    ///   （正しさ優先の設計判断。設計文書 §3.5「同時実行の扱い」）。
+    /// - `waitUntilCompleted()`／`status()`／`error()` は autoreleased な
+    ///   オブジェクトを返しうる。`encode` 経由の `flush_locked` は `encode` 側の
+    ///   `autoreleasepool` で覆われるが、本メソッドを直接呼ぶ経路は覆われないため、
+    ///   ここで独自に `autoreleasepool` を張らないとプロセス寿命分蓄積する。
     ///
     /// 本番経路は `Self::synchronize_observed`（private）を no-op オブザーバで
-    /// 呼ぶ薄いラッパー（イシュー #1276）。挙動・エラー伝播・
-    /// `pending_pool_returns` 合流順序は本メソッドが唯一の実体だった
-    /// 時点から不変（AC-2）。
+    /// 呼ぶ薄いラッパー。
     pub fn synchronize(&self) -> Result<(), MetalError> {
         self.synchronize_observed(false, |_cmd_buf, _meta| {})
     }
@@ -783,12 +742,10 @@ impl MetalContext {
             // 関わらず必ず実行する。
             let drained = slots.pending_pool_returns.drain_for_merge();
             drop(slots);
-            // 合流経路は `put_all_merged`（`SizeClassPool::put_merged`）を
-            // 使う（`drain_for_merge` 由来のエントリは既に
-            // `record_pending_return` 済みのため。`put_all`〈即時返却
-            // 専用〉へ渡すと対の減算が呼ばれず `pending_return_bytes` が
-            // 恒久的に高止まりする。Cursor Bugbot High・codex P2 指摘
-            // 対応。PR #1063 追加是正）。
+            // 合流経路は `put_all_merged`（`SizeClassPool::put_merged`）を使う。
+            // `drain_for_merge` 由来のエントリは `record_pending_return` 済みのため、
+            // `put_all`（即時返却専用）へ渡すと対の減算が呼ばれず
+            // `pending_return_bytes` が恒久的に高止まりする。
             pool_pending::put_all_merged(drained);
 
             match first_error {
@@ -798,29 +755,19 @@ impl MetalContext {
         })
     }
 
-    /// 診断・ベンチ専用（イシュー #1276 で `#[cfg(test)] pub(crate)`
-    /// として新設。イシュー #1259 で `internal-diagnostics` feature 限定
-    /// の `pub` へ公開化し example から到達可能にした）: [`Self::
-    /// synchronize_observed`] を GPU タイムスタンプ収集オブザーバで呼び、
-    /// 完了した各バッチの [`BatchGpuTimestamps`] を呼ばれた順に返す。
+    /// 診断・ベンチ専用: [`Self::synchronize_observed`] を GPU タイムスタンプ収集
+    /// オブザーバで呼び、完了した各バッチの [`BatchGpuTimestamps`] を呼ばれた順に返す。
     ///
-    /// `crates/backend-metal/src/gemm_reuse_phase_diag_tests.rs`
-    /// （#1189 の Layer B 分解）が `commit_wait` 区間内の純カーネル
-    /// 専有時間を分離するために使う（同ファイル冒頭コメント「GPU
-    /// タイムスタンプ変種」参照）ほか、`examples/
-    /// gemm_transpose_route_ab_bench.rs`（#1259。`--gpu-timestamps`
-    /// opt-in）がフェーズ 1 安定性計測のラウンド別純カーネル時間・
-    /// host 側時間の分離に使う。本番 `synchronize()` は no-op
-    /// オブザーバのままのため、本メソッドの可視性ゲートは本番経路の FFI
-    /// 呼び出し回数・挙動を一切変えない（AC-2）。
+    /// `gemm_reuse_phase_diag_tests.rs` が `commit_wait` 区間内の純カーネル専有時間を
+    /// 分離するために使い、`examples/gemm_transpose_route_ab_bench.rs`
+    /// （`--gpu-timestamps` opt-in）がラウンド別の純カーネル時間と host 側時間の
+    /// 分離に使う。本番 `synchronize()` は no-op オブザーバのままで、本メソッドの
+    /// 可視性ゲートは本番経路の FFI 呼び出し回数・挙動を変えない（AC-2）。
     ///
-    /// 可視性ゲート（イシュー #1259。codex-review Medium 指摘対応）:
-    /// [`BatchGpuTimestamps`] doc コメント冒頭の説明と同じ理由で
-    /// `internal-diagnostics` feature（既定 OFF）限定の `pub` とし、
-    /// 既定ビルドでは `pub(crate)` に絞る（`backend-cuda` の
-    /// `CudaDevice::context`/`stream` と同型の 2 分岐構成。実体は
-    /// [`Self::synchronize_with_gpu_timestamps_impl`] へ共有し重複を
-    /// 避ける）。
+    /// 可視性: `internal-diagnostics` feature（既定 OFF）限定の `pub`、既定ビルドでは
+    /// `pub(crate)`（理由は [`BatchGpuTimestamps`] の doc 冒頭。`backend-cuda` の
+    /// `CudaDevice::context`/`stream` と同型の 2 分岐で、実体は
+    /// [`Self::synchronize_with_gpu_timestamps_impl`] へ共有する）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn synchronize_with_gpu_timestamps(&self) -> Result<Vec<BatchGpuTimestamps>, MetalError> {
         self.synchronize_with_gpu_timestamps_impl()

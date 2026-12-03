@@ -1,107 +1,50 @@
-//! 動的タイル選択（TASK-1.8f・#188）: `gemm_simdgroup_tiled` カーネル用の
-//! BM/BN/BK/WM/WN パラメータと行列サイズ別の候補選択ロジック。
+//! 動的タイル選択: `gemm_simdgroup_tiled` カーネル用の BM/BN/BK/WM/WN パラメータと
+//! 行列サイズ別の候補選択ロジック。
 //!
-//! `crate::gemm::MetalGemm::dispatch_auto` が [`select`] で `(m, n, k)`
-//! から [`TileConfig`] を決定し、`crate::pipeline::make_pipeline_with_constants`
-//! が本モジュールの `TileConfig::function_constants` 相当の値（MSL
-//! function constant）でパイプラインをビルドする契約（`shaders/gemm.metal`
-//! の `gemm_simdgroup_tiled` と 1:1 対応）。
+//! `crate::gemm::MetalGemm::dispatch_auto` が [`select`] で `(m, n, k)` から [`TileConfig`] を
+//! 決定し、`crate::pipeline::make_pipeline_with_constants` が MSL function constant で
+//! パイプラインをビルドする（`shaders/gemm.metal` の `gemm_simdgroup_tiled` と 1:1 対応）。
+//! MLX steel カーネル（`mlx/backend/metal/kernels/steel/gemm/`）の BM/BN/BK/WM/WN
+//! テンプレートパラメータ化と同種の設計を function constant で再現する。
 //!
-//! MLX steel カーネル（`mlx/backend/metal/kernels/steel/gemm/`）の
-//! BM/BN/BK/WM/WN テンプレートパラメータ化と同種の設計を、MSL の
-//! function constant（実行時コンパイル時定数畳み込み）で再現する
-//! （イシュー #188 計画「設計方針」節参照）。
+//! `objc2` 系 FFI に触れない純粋関数のみのため `cfg(target_os = "macos")` を付けず、
+//! Linux の `cargo test -p fandhe-ai-backend-metal` でも単体テストが回る（`crate::pad` と同じ判断）。
 //!
-//! 本モジュールは `objc2` 系 FFI に一切触れない純粋関数のみで構成する
-//! ため `cfg(target_os = "macos")` を付けず、Linux（CI・本実装環境）の
-//! `cargo test -p fandhe-ai-backend-metal` でも単体テストが回るようにしてある
-//! （`crate::pad` と同じ設計判断。本ファイル冒頭のコメント参照）。
-//!
-//! **選択閾値は暫定値**: 下記 [`select`] のサイズ閾値・候補パラメータは
-//! MLX steel の実装傾向を参考にした暫定初期値であり、Apple Silicon 実機
-//! での `examples/gemm_bench.rs` 実測（`docs/perf/metal-gemm-dynamic-tile.md`
-//! に記録）で確定させる前提（イシュー #188 計画のスコープ）。**厳密一致
-//! する `(m, n, k)` の実測点（[`select_with_occupancy`] 冒頭の厳密一致
-//! テーブル参照）は測定済み最良候補で確定済み**: イシュー #744
-//! （2026-08-19）で `m == n == k` の 512/1024/2048/4096 の 4 点を
-//! `CANDIDATES[3]`（32x32/bk16/staged）一律選択で確定させたが、
-//! #1038〜#1040 の staged 経路変更を経てイシュー #1039（2026-08-31/09-01）
-//! で `CANDIDATES` 全 8 候補を再実測した結果 `CANDIDATES[3]` はもはや
-//! 最良候補ではなく、この 4 点は測定済み最良候補（`CANDIDATES[5]`／
-//! `[6]`／`[1]`／`[2]`）へ個別に更新した。同じ #1039 実測で、`m != n` の
-//! 準正方長方形 `(1536,1024,1024)` についても 2 回計測（run1/run2）いずれも
-//! 最良候補が一致したため測定済み最良候補を厳密一致テーブルへ追加した
-//! （判断根拠・数値は `docs/perf/metal-gemm-tile-table.md`）。`m == n` だが
-//! `k != m`（K 未実測の正方出力。例: (2048,2048,64)）・`(1024,1536,1536)`
-//! は 2 回計測で最良候補の順位が入れ替わった（プロセス間変動）ため、
-//! 「2 回一致した点のみ反映する」方針に従い厳密一致テーブルへは含めない
-//! （`docs/perf/metal-gemm-tile-table.md` §5「順位不安定のため反映しない」
-//! 節）。厳密一致テーブルの各エントリは `select_with_occupancy` 内部で
-//! `shape_cfg` に合流させ、既存の occupancy 縮退判定（`params` が `Some`
-//! の場合）を迂回しない（P1・codex-review 指摘・PR #1108 レビュー対応）。
-//! **上記の厳密一致点以外**（`m == n == k` の未測定サイズ・`m > 4096` の
-//! 正方立方形状・厳密一致点以外の K 未実測正方出力・準正方長方形）は
-//! 引き続き暫定値のまま（実測は厳密に一致する `(m, n, k)` の点のみで
-//! あり、この範囲を超えて性能選択閾値を無制限に拡張するのは根拠不一致に
-//! なるため #744 是正前の挙動を維持する。PR #760 codex-review 指摘対応・
-//! #1039 でも同一方針を踏襲）。
-//! `docs/dispatch-rules-design.md`（accelerated 経路選択は
-//! `min(M,N,K) >= 512`）とはレイヤが異なる点に注意: 本モジュールは
-//! 「accelerated（Metal）経路に入った後」のタイル構成選択であり、
+//! **選択閾値は暫定値**: [`select`] のサイズ閾値・候補パラメータは MLX steel の実装傾向を
+//! 参考にした初期値で、Apple Silicon 実機の `examples/gemm_bench.rs` 実測
+//! （`docs/perf/metal-gemm-dynamic-tile.md`）で確定させる前提。**厳密一致する `(m, n, k)` の
+//! 実測点（[`select_with_occupancy`] 冒頭の厳密一致テーブル）は測定済み最良候補で確定済み**
+//! （判断根拠・数値は `docs/perf/metal-gemm-tile-table.md`）。厳密一致点以外
+//! （`m == n == k` の未測定サイズ・`m > 4096` の正方立方形状・K 未実測の正方出力・準正方
+//! 長方形）は、性能選択閾値を実測範囲外へ拡張する根拠がないため従来どおり暫定値のまま。
+//! `docs/dispatch-rules-design.md`（accelerated 経路選択は `min(M,N,K) >= 512`）とはレイヤが
+//! 異なる: 本モジュールは accelerated（Metal）経路に入った後のタイル構成選択で、
 //! バックエンド抽象層からの経路選択（#67/#68）はスコープ外。
 
-/// `gemm_simdgroup_tiled`（`shaders/gemm.metal`）の 1 threadgroup が担当する
-/// ブロック形状・K 分割幅・simdgroup 分担・共有メモリステージング有無。
+/// `gemm_simdgroup_tiled`（`shaders/gemm.metal`）の 1 threadgroup が担当するブロック形状・
+/// K 分割幅・simdgroup 分担・共有メモリステージング有無。
 ///
 /// - `bm`×`bn`: 1 threadgroup が担当する C のブロック（行×列）
 /// - `bk`: K 方向のループ刻み幅
-/// - `wm`×`wn`: ブロックを分担する simdgroup 数（threadgroup スレッド数は
-///   `wm*wn*32`）。各 simdgroup は `(bm/wm)/8 × (bn/wn)/8` 個の
-///   `simdgroup_float8x8` アキュムレータを保持する
-/// - `staged`: `true` なら A・B タイルを threadgroup 共有メモリへ協調ロード
-///   してから `simdgroup_load` する（`USE_TGP_STAGING` function constant）。
-///   `false` なら device メモリから直接 `simdgroup_load` する（協調ロードの
-///   同期コストを避けるが、行優先ロード時のキャッシュ局所性は劣る。
-///   「必ず速いとは限らない」ため両経路を実装し実機実測で選択する。
-///   計画「設計方針」節参照）
+/// - `wm`×`wn`: ブロックを分担する simdgroup 数（threadgroup スレッド数は `wm*wn*32`）。
+///   各 simdgroup は `(bm/wm)/8 × (bn/wn)/8` 個の `simdgroup_float8x8` アキュムレータを保持する
+/// - `staged`: `true` なら A・B タイルを threadgroup 共有メモリへ協調ロードしてから
+///   `simdgroup_load` する（`USE_TGP_STAGING` function constant）。`false` なら device
+///   メモリから直接 `simdgroup_load` する（協調ロードの同期コストを避けるが、行優先
+///   ロード時のキャッシュ局所性は劣る。必ず速いとは限らないため両経路を実装し実機実測で選ぶ）
 ///
-/// `pad`（イシュー #538・[`TileConfig::pad`] 参照）は staged 経路の共有
-/// メモリタイル（A: BM×BK、B: BK×BN）の行末パディング要素数（`f32` 単位。
-/// 両タイル共通）。`simdgroup_load` の列方向アクセスが行ストライドと
-/// threadgroup メモリのバンク境界（16/32 バンク）と整合してしまうことに
-/// よるバンクコンフリクトを、行ストライドを `BK+pad`（A）/`BN+pad`（B）へ
-/// ずらして回避する（MLX steel `gemm.h` の
-/// `tgp_padding_a`/`tgp_padding_b`〈`16/sizeof(T)` 要素〉・
-/// metal-flash-attention の leadingBlockDimensions 実値指定・TileKernels の
-/// `TILE_X + TILE_K` 確保と同族の技法。CUDA 側 B-7 と同族。#538 計画
-/// 「設計方針」節）。`staged=false`（direct-load 経路）では共有メモリを
-/// 使わないため `pad` は常に 0 になる（[`TileConfig::pad`] が `staged` から
-/// 導出する。次段落参照）。
+/// `pad`（[`TileConfig::pad`] 参照）は staged 経路の共有メモリタイル（A: BM×BK、B: BK×BN）の
+/// 行末パディング要素数（`f32` 単位。両タイル共通）。`simdgroup_load` の列方向アクセスが
+/// threadgroup メモリのバンク境界（16/32 バンク）と整合するバンクコンフリクトを、行ストライドを
+/// `BK+pad`（A）/`BN+pad`（B）へずらして回避する（MLX steel `gemm.h` の
+/// `tgp_padding_a`/`tgp_padding_b` と同族の技法）。`staged=false` では共有メモリを使わないため
+/// `pad` は常に 0。
 ///
-/// **破壊的変更を伴わない導入設計（イシュー #538 codex-review 指摘 P1
-/// 再指摘対応・PR #673）**: 当初 `pad` を 7 番目の `pub` フィールドとして
-/// 追加し `#[non_exhaustive]` を付与する案を試みたが、Rust の言語仕様上
-/// 「既存の全フィールド `pub` な構造体へ新フィールドを追加する」こと自体が
-/// 構造体リテラル構築を破壊し、`#[non_exhaustive]` はこれを緩和できない
-/// （リテラル構築を将来的に禁止するだけで、既存の 6 フィールドリテラルを
-/// 救済しない）ため、`without_padding`/`with_pad` コンストラクタを用意して
-/// もなお「クレート外の既存リテラル構築コードが無改変でコンパイルできる」
-/// という意味での破壊的変更にはならない、という再指摘を受けた
-/// （codex-review 指摘 2026-08-15。対応案「既存型を変更せずフィールドを
-/// 増やさない」を採用）。
-///
-/// 本設計では `pad` を構造体フィールドとして持たず、[`TileConfig::pad`]
-/// メソッドで `staged` から一意に導出する（`CANDIDATES`（本ファイル）・
-/// テスト・`examples/` の全 `staged: true` 構成が `pad=4` を、唯一の
-/// `staged: false` 構成が `pad=0` を使っており、`pad` は `staged` の純関数
-/// として矛盾なく表現できることを確認済み）。これにより:
-/// - `TileConfig` は従来どおり 6 フィールド（`bm`/`bn`/`bk`/`wm`/`wn`/
-///   `staged`）の全 `pub` 構造体のままであり、`#[non_exhaustive]` を
-///   付与する必要がなく、既存の構造体リテラル構築コードは無改変で動作する
-/// - `TileConfigError::PadNotMultipleOfFour`／`PadWithoutStaging`（`pad` が
-///   構築時入力ではなく導出値になったことで到達不能になった検証）は削除
-/// - `without_padding`／`with_pad`（本 PR で新設したコンストラクタ。`main`
-///   に対する破壊的変更にはならない）も併せて削除する
+/// **破壊的変更を伴わない設計**: `pad` は構造体フィールドにせず [`TileConfig::pad`] メソッドが
+/// `staged` から一意に導出する。全フィールド `pub` の構造体への新フィールド追加は構造体
+/// リテラル構築を破壊し、`#[non_exhaustive]` でも既存リテラルは救済できないため。これにより
+/// `TileConfig` は 6 フィールド（`bm`/`bn`/`bk`/`wm`/`wn`/`staged`）のままで、既存の構造体
+/// リテラル構築コードは無改変で動作する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileConfig {
     pub bm: u32,
@@ -114,27 +57,19 @@ pub struct TileConfig {
 
 /// [`TileConfig::validate`] が返す検証エラー。
 ///
-/// `crate::gemm::MetalGemm` のパイプライン遅延キャッシュ構築時に、
-/// 不成立構成を候補から除外し次善構成へフォールバックする判断材料になる
-/// （fail-closed。計画「パイプライン管理」節）。
+/// `crate::gemm::MetalGemm` のパイプライン遅延キャッシュ構築時に、不成立構成を候補から
+/// 除外し次善構成へフォールバックする判断材料になる（fail-closed）。
 ///
-/// 本 enum は `pub enum` かつクレート公開面（`crate::tile` は `pub mod`）
-/// のため、variant の追加・削除はダウンストリームの網羅的 `match` を
-/// 破壊しうる（`#[non_exhaustive]` を後付けする変更自体も同様に破壊的。
-/// イシュー #535・codex-review 指摘・PR #672）。このため本 enum の
-/// variant 集合は既存のまま変更しない: `staged=true` 構成のベクトル化
-/// ロード（float4）整除制約は、新規 variant を増やす代わりに既存の
-/// `BkNotMultipleOfEight`/`BnNotDivisibleByWn8` 検査（8 整除）が
-/// `VEC_WIDTH`（4）整除を数学的に包含することを [`validate`](TileConfig::validate)
-/// の実装コメントとテスト（本ファイル末尾 `validate_ok_implies_vec_width_divisibility`）
-/// で担保する。
-///
-/// 同じ理由（`#[non_exhaustive]` 後付け自体が既存の網羅的 `match` を破壊する）
-/// から、イシュー #538 codex-review 指摘 P1 再指摘対応・PR #673 でも
-/// `PadNotMultipleOfFour`・`PadWithoutStaging` variant 追加案を取り止めた。
-/// `pad`（構造体フィールドではなく [`TileConfig::pad`] が `staged` から導出。
-/// 本ファイル冒頭 [`TileConfig`] ドキュメント参照）は型の設計自体で不変条件を
-/// 保証するため、両 variant は追加せずとも到達不能に帰着する。
+/// 本 enum は `pub enum` かつクレート公開面（`crate::tile` は `pub mod`）のため、variant の
+/// 追加・削除はダウンストリームの網羅的 `match` を破壊しうる（`#[non_exhaustive]` を後付け
+/// する変更も同様）。このため variant 集合は固定する: `staged=true` 構成のベクトル化ロード
+/// （float4）整除制約は新規 variant を増やさず、既存の `BkNotMultipleOfEight`／
+/// `BnNotDivisibleByWn8` 検査（8 整除）が `VEC_WIDTH`（4）整除を数学的に包含することを
+/// [`validate`](TileConfig::validate) の実装コメントとテスト
+/// （`validate_ok_implies_vec_width_divisibility`）で担保する。
+/// `pad` も同様に、構造体フィールドではなく [`TileConfig::pad`] が `staged` から導出する
+/// （本ファイル冒頭 [`TileConfig`] ドキュメント参照）ため、型の設計自体で不変条件を保証し、
+/// `pad` 用の variant は不要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileConfigError {
     /// `bm` が `wm*8` の倍数でない（各 simdgroup の行分担が 8 の倍数に
@@ -160,7 +95,7 @@ pub enum TileConfigError {
     /// が確保するローカル配列 `acc[MAX_ACC][MAX_ACC]`（`MAX_ACC = 8`）の
     /// 行方向上限を超える。カーネル側は `acc_rows`/`acc_cols` の値を検査
     /// せずローカル配列へ書き込むため、ここで弾かないとレジスタ/スタック
-    /// 破壊（範囲外書き込み）に直結する（レビュー指摘。#188 PR review）。
+    /// 破壊（範囲外書き込み）に直結する。
     AccRowsExceedsMax { acc_rows: u32, max_acc: u32 },
     /// 上記の列方向版（`(bn/wn)/8` が `MAX_ACC` を超える）。
     AccColsExceedsMax { acc_cols: u32, max_acc: u32 },
@@ -170,24 +105,18 @@ impl std::fmt::Display for TileConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TileConfigError::BmNotDivisibleByWm8 { bm, wm } => {
-                // イシュー #538 codex-review 指摘（P1・再指摘）: `validate`
-                // は `wm.checked_mul(8)` の失敗も本 variant として返すため、
-                // `wm=u32::MAX` 等の入力では `wm*8` の再計算がここで素の
-                // `u32` 乗算のままオーバーフローし、overflow-checks 有効な
-                // 本番ビルド（release でも `overflow-checks = true` の場合）
-                // で `Display::fmt` 自体が panic していた
-                // （`.claude/rules/coding-rust.md` 「本番経路で unwrap /
-                // expect を使わない」と同じ精神の禁止事項＝本番経路の
-                // panic を避ける）。`checked_mul` で再計算し、表現不能な
-                // 場合は積を出さずそのまま `wm` を表示する。
+                // `validate` は `wm.checked_mul(8)` の失敗も本 variant として返す。`wm=u32::MAX`
+                // 等で `wm*8` を素の `u32` 乗算で再計算すると、overflow-checks 有効な本番
+                // ビルドで `Display::fmt` 自体が panic する（`.claude/rules/coding-rust.md`
+                // 「本番経路で unwrap / expect を使わない」と同じ精神）。`checked_mul` で再計算し、
+                // 表現不能な場合は積を出さずそのまま `wm` を表示する。
                 match wm.checked_mul(8) {
                     Some(wm8) => write!(f, "bm={bm} is not a multiple of wm*8={wm8}"),
                     None => write!(f, "bm={bm} is not a multiple of wm*8 (wm={wm} overflows)"),
                 }
             }
             TileConfigError::BnNotDivisibleByWn8 { bn, wn } => {
-                // 上記 `BmNotDivisibleByWm8` と同じ理由（イシュー #538
-                // codex-review 指摘 P1・再指摘）。
+                // 上記 `BmNotDivisibleByWm8` と同じ理由。
                 match wn.checked_mul(8) {
                     Some(wn8) => write!(f, "bn={bn} is not a multiple of wn*8={wn8}"),
                     None => write!(f, "bn={bn} is not a multiple of wn*8 (wn={wn} overflows)"),
@@ -283,20 +212,16 @@ impl TileConfig {
     /// 固定値であり、[`pad`](Self::pad) 経由でのみ参照する。
     const TGP_PAD_ELEMS: u32 = 4;
 
-    /// staged 経路の共有メモリタイル（A: BM×BK、B: BK×BN）の行末パディング
-    /// 要素数を `staged` から導出する（イシュー #538 codex-review 指摘 P1
-    /// 再指摘対応・PR #673。本ファイル冒頭 [`TileConfig`] ドキュメント
+    /// staged 経路の共有メモリタイル（A: BM×BK、B: BK×BN）の行末パディング要素数を
+    /// `staged` から導出する（本ファイル冒頭 [`TileConfig`] ドキュメント
     /// 「破壊的変更を伴わない導入設計」節参照）。
     ///
-    /// `pad` を構造体フィールドとして持たずここで導出することで、
-    /// `TileConfig` は従来どおり 6 フィールドの全 `pub` 構造体のまま
-    /// 保たれ、既存の構造体リテラル構築コードを一切破壊しない。
-    /// `direct-load`（`staged=false`）経路は共有メモリを使わずパディングも
-    /// 無意味なため常に `0` を返す。`TGP_PAD_ELEMS`（4）は
-    /// [`VEC_WIDTH`](Self::VEC_WIDTH) と同じ 4 であり、`pad` を加算した
-    /// 行ストライド `lda`/`ldb` も常に 4 の倍数のまま維持される
-    /// （`shaders/gemm.metal` の `USE_TGP_STAGING` float4 ロードの
-    /// アラインメント前提。イシュー #535）。
+    /// `pad` を構造体フィールドとして持たずここで導出することで、`TileConfig` は 6 フィールドの
+    /// 全 `pub` 構造体のまま保たれ、既存の構造体リテラル構築コードを破壊しない。
+    /// `direct-load`（`staged=false`）経路は共有メモリを使わずパディングも無意味なため常に
+    /// `0` を返す。`TGP_PAD_ELEMS`（4）は [`VEC_WIDTH`](Self::VEC_WIDTH) と同じ 4 で、
+    /// `pad` を加算した行ストライド `lda`/`ldb` も常に 4 の倍数のまま維持される
+    /// （`shaders/gemm.metal` の `USE_TGP_STAGING` float4 ロードのアラインメント前提）。
     pub const fn pad(&self) -> u32 {
         if self.staged { Self::TGP_PAD_ELEMS } else { 0 }
     }
@@ -305,15 +230,12 @@ impl TileConfig {
     /// スレッド）。`crate::gemm` のディスパッチが
     /// `threadsPerThreadgroup = (wm*wn*32, 1, 1)` を構成する際に使う。
     pub fn thread_count(&self) -> u32 {
-        // イシュー #538 codex-review 指摘: `TileConfig` は全フィールド
-        // `pub` かつ `u32` へ範囲制約がないため、`wm`/`wn` に大きな値を
-        // 与えると `wm*wn*32` が `u32` で乗算オーバーフローし wrap する。
-        // `validate` の `TooManyThreads` 検査（`threads > max_threads_per_tg`）
-        // を wrap 後の小さい値が素通りしてしまう fail-closed 迂回を防ぐため、
-        // `u64` へ拡張した checked 演算で計算し、表現不能な場合は
-        // `u32::MAX`（`max_threads_per_tg` を必ず上回る）へ飽和させる
-        // （`validate` 側の比較で確実に弾かれる。`checked_shared_mem_bytes`
-        // と同じ設計）。
+        // `TileConfig` は全フィールド `pub` かつ `u32` へ範囲制約がないため、`wm`/`wn` に
+        // 大きな値を与えると `wm*wn*32` が `u32` で乗算オーバーフローし wrap する。
+        // `validate` の `TooManyThreads` 検査（`threads > max_threads_per_tg`）を wrap 後の
+        // 小さい値が素通りする fail-closed 迂回を防ぐため、`u64` へ拡張した checked 演算で
+        // 計算し、表現不能な場合は `u32::MAX`（`max_threads_per_tg` を必ず上回る）へ
+        // 飽和させる（`checked_shared_mem_bytes` と同じ設計）。
         (self.wm as u64)
             .checked_mul(self.wn as u64)
             .and_then(|v| v.checked_mul(32))
@@ -321,52 +243,38 @@ impl TileConfig {
             .min(u32::MAX as u64) as u32
     }
 
-    /// A タイル（`bm`×`(bk+pad)`）＋ B タイル（`bk`×`(bn+pad)`）を保持する
-    /// threadgroup 共有メモリのバイト数（`f32` 4 バイト換算）。`staged=false`
-    /// の場合は直接 `simdgroup_load` するため共有メモリを使わず 0 を返す
+    /// A タイル（`bm`×`(bk+pad)`）＋ B タイル（`bk`×`(bn+pad)`）を保持する threadgroup
+    /// 共有メモリのバイト数（`f32` 4 バイト換算）。`staged=false` の場合は直接
+    /// `simdgroup_load` するため共有メモリを使わず 0 を返す
     /// （`shaders/gemm.metal` の `USE_TGP_STAGING` 分岐と対応）。
     ///
-    /// `pad`（イシュー #538。本ファイル冒頭 [`TileConfig`] ドキュメント参照）
-    /// は A・B 両タイルの行末へ同じ要素数だけ加算する。`gemm.metal` 側の
-    /// `lda = BK + TGP_PAD`・`ldb = BN + TGP_PAD` 行ストライドと 1:1 対応
-    /// させることで、確保する共有メモリ量とカーネルが実際にアクセスする
-    /// 範囲を常に一致させる（validate と合わせた fail-closed 契約）。
+    /// `pad`（本ファイル冒頭 [`TileConfig`] ドキュメント参照）は A・B 両タイルの行末へ同じ
+    /// 要素数だけ加算する。`gemm.metal` 側の `lda = BK + TGP_PAD`・`ldb = BN + TGP_PAD`
+    /// 行ストライドと 1:1 対応させ、確保量とカーネルが実際にアクセスする範囲を常に一致
+    /// させる（validate と合わせた fail-closed 契約）。
     ///
-    /// `setThreadgroupMemoryLength` へ渡す実際のバイト長（16 バイト境界
-    /// 整合が必要）は `crate::gemm` のディスパッチ側で `.max(16)` して
-    /// 決定する（本メソッドが返す 0 バイトをそのまま渡さない。bugbot
-    /// 指摘・#253 レビュー）。`staged=true` の場合は `bm`/`bk`/`bn` が
-    /// [`TileConfig::validate`] により常に 8 の倍数へ制約され、`pad`
-    /// （[`TileConfig::pad`]）は `staged` からの導出値として常に 4 の倍数
-    /// （0 または `TGP_PAD_ELEMS=4`）になる（イシュー #538 codex-review 指摘
-    /// P1 再指摘対応・PR #673 で実行時検証ではなく型の設計自体が保証する
-    /// 方式へ変更した。本ファイル冒頭 [`TileConfig`] ドキュメント参照）ため、
-    /// この戻り値は常に 256 以上かつ 16 の倍数になる。
+    /// `setThreadgroupMemoryLength` へ渡す実バイト長（16 バイト境界整合が必要）は
+    /// `crate::gemm` 側で `.max(16)` して決める（本メソッドの 0 バイトをそのまま渡さない）。
+    /// `staged=true` では `bm`/`bk`/`bn` が [`TileConfig::validate`] により 8 の倍数に制約され、
+    /// `pad`（[`TileConfig::pad`]）は `staged` からの導出値として 0 または `TGP_PAD_ELEMS=4`
+    /// のため、戻り値は常に 256 以上かつ 16 の倍数になる。
     pub fn shared_mem_bytes(&self) -> u32 {
         if !self.staged {
             return 0;
         }
-        // イシュー #538 codex-review 指摘（P0）: 以前は `bm * (bk + pad) +
-        // bk * (bn + pad)) * 4` を `u32` のまま計算していたため、`bm`/`bn`/
-        // `bk`（いずれも `pub` フィールドで任意の `u32` を受け取れる）に
-        // 大きな値を渡すと加算・乗算がオーバーフローし wrap する。release
-        // ビルドでは panic せず小さな値へ wrap するため、`validate` の
-        // `ExceedsSharedMemory` 検査（`bytes > max_shared_mem_bytes`）を
-        // 迂回でき、Rust 側の確保長（`crate::gemm` の
-        // `setThreadgroupMemoryLength`）と `shaders/gemm.metal` の
-        // `lda = BK + TGP_PAD`／`ldb = BN + TGP_PAD` が実際にアクセスする
-        // 範囲との契約が崩れ、threadgroup memory の範囲外アクセスに
-        // つながる。`pad`（[`pad`](Self::pad)）自体は `staged` から導出する
-        // 固定値（0 または `TGP_PAD_ELEMS`）のためオーバーフロー源には
-        // ならないが、`bm`/`bn`/`bk` 側は依然として任意値のため以下の
-        // checked 演算は必須のまま維持する。
+        // `bm * (bk + pad) + bk * (bn + pad)) * 4` を `u32` のまま計算すると、`bm`/`bn`/`bk`
+        // （いずれも `pub` フィールドで任意の `u32`）が大きいとき加算・乗算が wrap する。
+        // release ビルドでは panic せず小さな値になり、`validate` の `ExceedsSharedMemory`
+        // 検査（`bytes > max_shared_mem_bytes`）を迂回して、確保長（`crate::gemm` の
+        // `setThreadgroupMemoryLength`）と `shaders/gemm.metal` の `lda = BK + TGP_PAD`／
+        // `ldb = BN + TGP_PAD` がアクセスする範囲との契約が崩れ、threadgroup memory の
+        // 範囲外アクセスにつながる。`pad`（[`pad`](Self::pad)）は `staged` から導出する
+        // 固定値のためオーバーフロー源ではないが、`bm`/`bn`/`bk` は任意値のため checked 演算は
+        // 必須。
         //
-        // `u64` へ拡張し `checked_add`／`checked_mul` で計算する（`bm`/`bn`/
-        // `bk`/`pad` は最大でも `u32::MAX` のため、各要素を `u64` へ広げた
-        // 中間結果同士の乗算・加算は依然として `u64` を超えうるので
-        // `checked_*` が必須。単純な `u64` キャストだけでは不十分）。
-        // 表現不能な場合は `u32::MAX`（`validate` が要求する
-        // `max_shared_mem_bytes` を必ず上回る値）へ飽和させ、
+        // `u64` へ拡張し `checked_add`／`checked_mul` で計算する（`u64` へ広げた中間結果同士の
+        // 乗算・加算も `u64` を超えうる）。表現不能な場合は `u32::MAX`
+        // （`validate` が要求する `max_shared_mem_bytes` を必ず上回る値）へ飽和させ、
         // `ExceedsSharedMemory` で確実に fail-closed に拒否させる。
         let bm = self.bm as u64;
         let bn = self.bn as u64;
@@ -382,48 +290,26 @@ impl TileConfig {
         compute().unwrap_or(u64::MAX).min(u32::MAX as u64) as u32
     }
 
-    /// `shaders/gemm.metal` の `gemm_simdgroup_tiled_f16`（イシュー #796・
-    /// エピローグのタイル粒度統合はイシュー #797）が確保する threadgroup
-    /// 共有メモリのバイト数。`shared_mem_bytes`（f32 版）とレイアウトの
-    /// 考え方は同じだが、2 点異なる:
+    /// `shaders/gemm.metal` の `gemm_simdgroup_tiled_f16` が確保する threadgroup 共有メモリの
+    /// バイト数。`shared_mem_bytes`（f32 版）と考え方は同じだが 2 点異なる:
     ///
-    /// 1. staged 経路の A・B タイル要素は `half`（2 バイト）単位で確保する
-    ///    （f32 版は `f32` 4 バイト単位）。
-    /// 2. `gemm_simdgroup_f16` と同じ理由（`simdgroup_store` が
-    ///    `simdgroup_float8x8` から `device half*` へ直接 store できない。
-    ///    #380 実機 spike で確定済み）により、`staged` の有無を問わず常に
-    ///    エピローグ staging 領域（f32）を追加で確保する。`gemm_simdgroup_tiled_f16`
-    ///    の threadgroup メモリレイアウトはタイル領域（staged のみ）＋
-    ///    エピローグ領域（常時）の順（同カーネル冒頭コメント参照）。
+    /// 1. staged 経路の A・B タイル要素は `half`（2 バイト）単位で確保する。
+    /// 2. `simdgroup_store` が `simdgroup_float8x8` から `device half*` へ直接 store できない
+    ///    ため、`staged` の有無を問わず常にエピローグ staging 領域（f32）を追加で確保する。
+    ///    レイアウトはタイル領域（staged のみ）＋エピローグ領域（常時）の順。
     ///
-    /// **エピローグ領域のサイズ（イシュー #797 でタイル粒度へ拡大）**: 従来
-    /// （#796）は 8x8 acc タイル 1 個分（64 要素）の staging スラブを
-    /// simdgroup ごとに使い回し、acc タイル毎に `simdgroup_store`→
-    /// `simdgroup_barrier`→書き戻し→`simdgroup_barrier` を回していた
-    /// （barrier が 1 simdgroup あたり `2 * acc_rows * acc_cols` 回発生）。
-    /// #797 では各 simdgroup 専用スラブを担当サブタイル全体
-    /// （`sub_bm = bm/wm` × `sub_bn = bn/wn` 要素）へ拡大し、全 acc タイルを
-    /// 一括 store → `simdgroup_barrier` 1 回 → 一括書き戻しへ再構成した
-    /// （barrier 回数を `2 * acc_rows * acc_cols` から 1 回へ削減）。
-    /// 1 simdgroup あたりの必要量は `sub_bm * sub_bn * 4` バイトで、
-    /// `wm * wn` simdgroup 分を合計すると `wm*sub_bm * wn*sub_bn * 4 =
-    /// bm * bn * 4` バイトに簡約される（`sub_bm = bm/wm`・`sub_bn = bn/wn`
-    /// の定義より。`bm`/`bn`/`wm`/`wn` は [`TileConfig::validate`] が
-    /// `bm % (wm*8) == 0`・`bn % (wn*8) == 0` を要求するため `wm | bm`・
-    /// `wn | bn` が常に成立し割り切れる）。
+    /// **エピローグ領域**: 各 simdgroup 専用スラブは担当サブタイル全体（`bm/wm` × `bn/wn` 要素）
+    /// で、全 acc タイルを一括 store → `simdgroup_barrier` 1 回 → 一括書き戻しとする。
+    /// `wm * wn` simdgroup 分の合計は `bm * bn * 4` バイト（[`TileConfig::validate`] が
+    /// `bm % (wm*8) == 0`・`bn % (wn*8) == 0` を要求するため割り切れる）。
     ///
-    /// タイル領域の要素数合計（`bm*(bk+pad) + bk*(bn+pad)`）は `bm`/`bk`/`bn`
-    /// が 8 の倍数・`pad` が 0 または 4（[`TileConfig::validate`] が保証する
-    /// 不変条件）のため常に偶数になり、half 2 バイト単位で確保しても続く
-    /// エピローグ領域の f32 4 バイト境界に整合する（`gemm_simdgroup_tiled_f16`
-    /// が `reinterpret_cast<threadgroup float*>` で安全に参照できる根拠）。
+    /// タイル領域の要素数合計（`bm*(bk+pad) + bk*(bn+pad)`）は `bm`/`bk`/`bn` が 8 の倍数・
+    /// `pad` が 0 または 4（[`TileConfig::validate`] が保証）のため常に偶数で、half 2 バイト
+    /// 単位でも続くエピローグ領域の f32 4 バイト境界に整合する
+    /// （`reinterpret_cast<threadgroup float*>` で安全に参照できる根拠）。
     ///
-    /// `crate::gemm::MetalGemm::pipeline_for_tile_f16`（macOS 限定・非公開の
-    /// private メソッドのため intra-doc link にはしない）が
-    /// [`TileConfig::validate`]（f32 版と共通）に加えてこのメソッドで
-    /// デバイス上限超過を追加検査する（f32 版 `validate` は f32 単位の
-    /// `shared_mem_bytes` しか見ないため、f16 版の実際の確保量を別途
-    /// 検査する必要がある）。
+    /// `crate::gemm::MetalGemm::pipeline_for_tile_f16`（非公開のため intra-doc link にしない）が
+    /// [`TileConfig::validate`] に加えて本メソッドでデバイス上限超過を検査する。
     pub fn shared_mem_bytes_f16(&self) -> u32 {
         // エピローグ領域は `staged` を問わず常に必要（上記ドキュメント
         // コメント 2 点目）。`bm*bn*4`（#797 でタイル粒度へ拡大。上記
@@ -528,31 +414,23 @@ impl TileConfig {
     }
 
     /// [`shared_mem_bytes_for_pad`](Self::shared_mem_bytes_for_pad) の
-    /// タイルクラス考慮版（イシュー #1327 codex-review／Bugbot 指摘対応）。
+    /// タイルクラス考慮版。
     ///
-    /// `shaders/gemm.metal` の `staging_active = (TILE_CLASS == 0) ?
-    /// USE_TGP_STAGING : (TILE_CLASS == 2)`（本ファイル冒頭を含む
-    /// `gemm.metal` の同変数コメント参照）と厳密に同じ式で「実効 staged」
-    /// を決める。`TileClassMode::Split` 下では `TileClass::Edge`（端タイル）
-    /// が **`cfg.staged`（＝`USE_TGP_STAGING`）の値に関わらず常に staged
-    /// ロード経路を強制** し、`TileClass::Interior`（内部タイル）は逆に
-    /// 常に direct-load を強制する。`shared_mem_bytes_for_pad`（`self.staged`
-    /// のみを見る版）をこの経路の共有メモリ上限検査・確保量計算に使うと、
-    /// `cfg.staged == false` かつ `tile_class == Edge` の構成で実際には
-    /// staged 分岐（threadgroup メモリへ書き込む）が走るにもかかわらず
-    /// `0` バイトしか確保されない（`encode_dispatch_tiled` 側は
-    /// `.max(16)` の下限でしか埋まらない）という threadgroup メモリ範囲外
-    /// 書き込みに直結する（codex-review P0・Cursor Bugbot Medium 指摘・
-    /// PR #1388）。`pipeline_for_tile` の事前検証（`ExceedsSharedMemory`
-    /// 相当のオーバーフロー検査）と `encode_dispatch_tiled` の
-    /// `setThreadgroupMemoryLength` 実確保の両方が、**同じ `tile_class` を
-    /// 渡して本メソッドを呼ぶ**契約にすることで、検査対象と実際にカーネルが
-    /// アクセスする範囲を一致させる（fail-closed）。
+    /// `shaders/gemm.metal` の `staging_active = (TILE_CLASS == 0) ? USE_TGP_STAGING :
+    /// (TILE_CLASS == 2)` と厳密に同じ式で「実効 staged」を決める。
+    /// `TileClassMode::Split` 下では `TileClass::Edge`（端タイル）が **`cfg.staged`
+    /// （＝`USE_TGP_STAGING`）に関わらず常に staged ロード経路を強制** し、
+    /// `TileClass::Interior`（内部タイル）は常に direct-load を強制する。
+    /// `shared_mem_bytes_for_pad`（`self.staged` のみを見る版）を使うと、
+    /// `cfg.staged == false` かつ `tile_class == Edge` で staged 分岐が走るのに `0` バイトしか
+    /// 確保されず（`encode_dispatch_tiled` は `.max(16)` の下限でしか埋まらない）、
+    /// threadgroup メモリ範囲外書き込みに直結する。`pipeline_for_tile` の事前検証と
+    /// `encode_dispatch_tiled` の `setThreadgroupMemoryLength` 実確保の両方が**同じ
+    /// `tile_class` を渡して本メソッドを呼ぶ**契約で、検査対象と実際にカーネルがアクセスする
+    /// 範囲を一致させる（fail-closed）。
     ///
-    /// `TileClass::Legacy` を渡した場合の戻り値は
-    /// [`shared_mem_bytes_for_pad`](Self::shared_mem_bytes_for_pad) と完全に
-    /// 一致する（`TileClassMode::Legacy` 経路の非後退。本ファイル末尾
-    /// テスト参照）。
+    /// `TileClass::Legacy` の戻り値は [`shared_mem_bytes_for_pad`](Self::shared_mem_bytes_for_pad)
+    /// と完全に一致する（本ファイル末尾テスト参照）。
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn shared_mem_bytes_for_class(
         &self,
@@ -681,18 +559,16 @@ impl TileConfig {
         // 構成は必ず `bk`/`bn` が 4 の倍数になる（`8 | x ⟹ 4 | x`）。
         // この不変条件は本ファイル末尾のテスト
         // `validate_ok_implies_vec_width_divisibility` で固定する。
-        // enum への variant 追加・`#[non_exhaustive]` 化はいずれも
-        // ダウンストリームの網羅的 `match` を破壊しうるため（codex-review
-        // 指摘・PR #672）、`TileConfigError` の公開面は変更しない
+        // enum への variant 追加・`#[non_exhaustive]` 化はいずれもダウンストリームの
+        // 網羅的 `match` を破壊しうるため、`TileConfigError` の公開面は変更しない
         // （型定義側の doc コメント参照）。
 
-        // イシュー #538 codex-review 指摘: `wm`/`wn` も `pub` フィールドで
-        // 任意の `u32` を受け取れるため、`wm * 8`／`wn * 8` を素の `u32`
-        // 乗算のまま行うと極端に大きい値でオーバーフローし wrap しうる
-        // （wrap 後の小さい除数へ `bm`/`bn` がたまたま整除してしまうと、
-        // 後続の `acc_rows`/`acc_cols`・`thread_count` 計算が想定外の
-        // 構成を「妥当」と誤判定する）。`checked_mul` で拒否し、
-        // オーバーフロー時は本来の不整合と同じ `BmNotDivisibleByWm8`／
+        // `wm`/`wn` も `pub` フィールドで任意の `u32` を受け取れるため、`wm * 8`／`wn * 8` を
+        // 素の `u32` 乗算で行うと極端に大きい値で wrap しうる（wrap 後の小さい除数へ
+        // `bm`/`bn` がたまたま整除すると、後続の `acc_rows`/`acc_cols`・`thread_count` 計算が
+        // 想定外の構成を「妥当」と誤判定する）。`checked_mul` で拒否し、オーバーフロー時は
+        // 本来の不整合と同じ `BmNotDivisibleByWm8`／`BnNotDivisibleByWn8` として
+        // fail-closed に扱う。
         // `BnNotDivisibleByWn8` として fail-closed に扱う。
         let wm8 = self.wm.checked_mul(8);
         if self.wm == 0 || wm8.is_none_or(|wm8| !self.bm.is_multiple_of(wm8)) {
@@ -721,8 +597,7 @@ impl TileConfig {
 
         // `shaders/gemm.metal` の `acc[MAX_ACC][MAX_ACC]` ローカル配列は
         // `acc_rows = (bm/wm)/8`・`acc_cols = (bn/wn)/8` を検査せず添字に
-        // 使うため、ここで弾かないと範囲外書き込み（レジスタ/スタック
-        // 破壊）に直結する（レビュー指摘。#188 PR review）。
+        // 使うため、ここで弾かないと範囲外書き込み（レジスタ/スタック破壊）に直結する。
         let acc_rows = (self.bm / self.wm) / 8;
         if acc_rows > Self::MAX_ACC {
             return Err(TileConfigError::AccRowsExceedsMax {
@@ -776,34 +651,22 @@ impl TileConfig {
         (self.bn / self.wn) / 8
     }
 
-    /// この構成のアキュムレータ系ループを unroll 対象とみなすかどうか
-    /// （イシュー #1282）。`acc_rows * acc_cols >= UNROLL_ACC_MIN_PRODUCT`
-    /// を acc 積として評価する（E1 実験〈`docs/perf/
-    /// metal-gemm-n4096-kernel-gap.md` §7〉の実測境界）。インスタンスの
-    /// opt-in フラグとの AND は `unroll_acc_loops_for`（`pub(crate)`
-    /// のためここからリンクしない）が取る。
+    /// この構成のアキュムレータ系ループを unroll 対象とみなすかどうか。
+    /// `acc_rows * acc_cols >= UNROLL_ACC_MIN_PRODUCT` を acc 積として評価する
+    /// （E1 実験〈`docs/perf/metal-gemm-n4096-kernel-gap.md` §7〉の実測境界）。
+    /// インスタンスの opt-in フラグとの AND は `unroll_acc_loops_for` が取る。
     ///
-    /// `pub`（クレート外公開）である理由（イシュー #1284・codex-review
-    /// P1 指摘）: `examples/gemm_unroll_acc_ab_bench.rs` は本番
-    /// `dispatch_auto` 経路が実際に unroll 版を選ぶかどうかの表示用
-    /// フラグを必要とするが、`examples/` は独立バイナリクレートのため
-    /// `pub(crate)` の `UNROLL_ACC_MIN_PRODUCT`（同様に非リンク表記）を
-    /// 直接参照できない。
-    /// 閾値比較ロジックを本メソッド 1 箇所に閉じ込め、example 側で
-    /// `acc_rows*acc_cols >= 16` 相当を再実装（ハードコード複製）しない
-    /// ようにするため公開する。
+    /// `pub`（クレート外公開）である理由: `examples/gemm_unroll_acc_ab_bench.rs` は
+    /// `dispatch_auto` が unroll 版を選ぶかの表示用フラグを必要とするが、独立バイナリクレート
+    /// のため `pub(crate)` の `UNROLL_ACC_MIN_PRODUCT` を参照できない。閾値比較を本メソッド
+    /// 1 箇所に閉じ、example 側で `acc_rows*acc_cols >= 16` 相当を複製しないために公開する。
     ///
-    /// `TileConfig` の全フィールドは `pub`（本ファイル冒頭 struct 定義）
-    /// のため、外部呼び出し元は [`validate`](Self::validate) を経由せず
-    /// `wm=0`／`wn=0` の未検証な構成を直接構築できる。`acc_rows`／
-    /// `acc_cols` は `wm`／`wn` による整数除算をそのまま行う契約
-    /// （両メソッド doc comment 参照）であり、`0` 除算は本番経路で
-    /// panic する（イシュー #1284・codex-review P1 指摘。AGENTS.md
-    /// 「本番経路の panic 禁止」）。本メソッドが唯一の `pub` 入口
-    /// のため、ここで `wm == 0 || wn == 0` を事前検出して `false`
-    /// （unroll 非対象）を返す形で防御する。`acc_rows`／`acc_cols`
-    /// 自体は `pub(crate)` のままであり、この防御は呼び出し元を
-    /// 本メソッドに限定できるという契約に依存する。
+    /// `TileConfig` の全フィールドは `pub` のため、外部呼び出し元は [`validate`](Self::validate)
+    /// を経由せず `wm=0`／`wn=0` の未検証な構成を構築できる。`acc_rows`／`acc_cols` は整数除算を
+    /// そのまま行う契約で `0` 除算は panic する（AGENTS.md「本番経路の panic 禁止」）ため、
+    /// 唯一の `pub` 入口である本メソッドが `wm == 0 || wn == 0` を事前検出して `false`
+    /// （unroll 非対象）を返す。この防御は、`acc_rows`／`acc_cols` が `pub(crate)` のままで
+    /// 呼び出し元が本メソッドに限られるという契約に依存する。
     #[cfg(any(test, target_os = "macos"))]
     pub fn unroll_acc_loops(&self) -> bool {
         if self.wm == 0 || self.wn == 0 {
@@ -813,42 +676,25 @@ impl TileConfig {
     }
 }
 
-/// [`select`] が候補として巡回する構成（大 → 小の優先順）。MLX steel の
-/// 実装傾向（大形状ほど大きい BM/BN・複数 simdgroup 分担）を参考にした
+/// [`select`] が候補として巡回する構成（大 → 小の優先順）。MLX steel の実装傾向を参考にした
 /// 暫定初期値（本ファイル冒頭コメント参照。実機実測で確定させる）。
 ///
-/// `select` は先頭 4 要素（index 0〜3）に添字で直接依存する（`select` 本体
-/// 参照）ため、既存 4 構成の並び順・個数は変更しない。イシュー #532 で
-/// index 4〜6 に MLX steel classic 経路（`steel_gemm_fused.metal` の
-/// `instantiate_gemm_shapes_helper` が実体化する 6 構成のうち本実装未収録
-/// だった 3 つ）を追加した。`select` の選択組み込み・閾値調整は実機実測で
-/// 確定させる後続スコープ（イシュー #532 計画「スコープ外」節）であり本
-/// 追加では行わない。
+/// `select` は先頭 4 要素（index 0〜3）に添字で直接依存するため、既存 4 構成の並び順・個数は
+/// 変更しない。index 4〜6 は MLX steel classic 経路（`steel_gemm_fused.metal` の
+/// `instantiate_gemm_shapes_helper` が実体化する 6 構成のうち未収録だった 3 つ）。
+/// `select` への選択組み込み・閾値調整は実機実測で確定させる後続スコープで、未実施
+/// （追跡: #532 計画「スコープ外」節）。
 ///
-/// `pub(crate)`（`pub` にしない）: 候補の並び順・個数は `select` が添字で
-/// 依存する内部表現であり、クレート外へ安定 API として公開すると将来の
-/// 候補調整が公開 API 契約に組み込まれてしまう（codex-review 指摘・PR
-/// #651）。本セットを直接巡回するテストは統合テスト（`tests/` 配下・別
-/// コンパイル単位）ではなく本ファイル末尾の `#[cfg(test)] mod tests`
-/// （クレート内部・`pub(crate)` を参照可能）に置く。
+/// `pub(crate)`（`pub` にしない）: 並び順・個数は `select` が添字で依存する内部表現で、公開 API に
+/// すると将来の候補調整が API 契約に組み込まれる。本セットを巡回するテストは本ファイル末尾の
+/// `#[cfg(test)] mod tests` に置く。
 ///
-/// **`CANDIDATES[0]`（64x64 大形状）は #744 是正後、`select` の形状判定では
-/// `m == n == k` かつ `m <= 4096`（実測範囲内の真の正方立方形状）に対しては
-/// 選ばれない**（2026-08-19 M4 Max 実機実測で `m == n == k` 全帯域
-/// 〈512〜4096〉において `CANDIDATES[3]`〈32x32〉に一貫して劣後することを
-/// 確認したため。`select_with_occupancy` 本体コメント・
-/// `docs/perf/metal-tile-select-correction.md` 参照）。**`m == n == k` かつ
-/// `m > 4096`（実測範囲外の正方立方形状）、`m == n` でも `k != m`（K 未
-/// 実測の正方出力。例: (2048,2048,64)）、および `m != n` の準正方大形状
-/// 長方形（`m,n >= 512` かつ縦長・横長いずれにも非該当。例: 1536x1024）は
-/// #744 実測対象外のため、引き続き `CANDIDATES[0]` を返す**（PR #760
-/// codex-review 指摘対応: 実測は `m == n == k` の 512/1024/2048/4096 の 4
-/// 点のみであり、この範囲を超えて性能選択閾値を無制限に拡張するのは根拠
-/// 不一致になるため #744 是正前の挙動を維持する）。それでも配列からは
-/// 削除しない: `select` の添字依存（上記）を壊すうえ、`fallback_chain`・
-/// occupancy 縮退判定（縦長/横長・準正方長方形・K 未実測正方出力・4096
-/// 超の正方立方形状経路の比較対象）・#747（サイズ帯条件分岐）での再利用
-/// 対象として残す。
+/// **`CANDIDATES[0]`（64x64）は、`m == n == k` かつ `m <= 4096` の真の正方立方形状では
+/// `select` に選ばれない**（M4 Max 実測で全帯域〈512〜4096〉において `CANDIDATES[3]`
+/// 〈32x32〉に一貫して劣後。`docs/perf/metal-tile-select-correction.md`）。実測範囲外
+/// （`m > 4096`・`m == n` かつ `k != m`・`m,n >= 512` の準正方大形状長方形）は引き続き
+/// `CANDIDATES[0]` を返す（範囲を超えて閾値を拡張する根拠がないため）。配列から削除
+/// しないのは、`select` の添字依存と、`fallback_chain`・occupancy 縮退の比較対象のため。
 pub(crate) const CANDIDATES: &[TileConfig] = &[
     // 大形状（正方）: 64x64 ブロックを 2x2=4 simdgroup で分担。
     TileConfig {
@@ -966,33 +812,24 @@ pub(crate) const CANDIDATES: &[TileConfig] = &[
         wn: 2,
         staged: true,
     },
-    // E8（イシュー #1325/#1331）: threadgroup タイルを 128x64（`CANDIDATES[0]`
-    // の bm を 2 倍）へ拡張し、simdgroup あたりの acc 数（acc_rows=8・
-    // acc_cols=4。積 32 で `TileConfig::MAX_ACC=8` 内・`UNROLL_ACC_MIN_
-    // PRODUCT=16` 以上）を維持したまま A/B タイルの threadgroup 内再利用率を
-    // 倍にする構成。N=4096 純カーネル時間短縮の理論的動機は E1 実験
-    // （`docs/perf/metal-gemm-n4096-kernel-gap.md` §7）・#1143 の H1
-    // （レジスタ圧仮説。反射値レベルでは非支持）を参照。SMEM は
-    // `shared_mem_bytes_for` により NN 14592 / NT 15360 / TN 12800 /
-    // TT 13568 バイトで、32KiB 上限内（`TileConfig::validate` で機械
-    // 検証。`docs/perf/metal-gemm-n4096-kernel-gap.md` §15）。
+    // E8: threadgroup タイルを 128x64（`CANDIDATES[0]` の bm を 2 倍）へ拡張し、
+    // simdgroup あたりの acc 数（acc_rows=8・acc_cols=4。積 32 で `TileConfig::MAX_ACC=8`
+    // 内・`UNROLL_ACC_MIN_PRODUCT=16` 以上）を維持したまま A/B タイルの threadgroup 内
+    // 再利用率を倍にする構成（動機は `docs/perf/metal-gemm-n4096-kernel-gap.md` §7）。
+    // SMEM は `shared_mem_bytes_for` で NN 14592 / NT 15360 / TN 12800 / TT 13568
+    // バイトと 32KiB 上限内（`TileConfig::validate` で機械検証。同 doc §15）。
     //
-    // **f16 版（`shared_mem_bytes_f16`）は 40064 バイトで 32KiB を超過し
-    // 構造的に使用不可**（エピローグ領域単独で `bm*bn*4 = 128*64*4 =
-    // 32768` バイトに達し、staged タイル領域〈half 単位 7296 バイト〉を
-    // 加えると上限を超える。`pipeline_for_tile_f16` は本候補で
-    // `shared_mem_bytes_f16() > max_shared_mem_bytes` により
-    // `SINGLE_SIMDGROUP_8X8` へフォールバックする。既存 f16 全候補検査
-    // テストは本候補を f16 非適格として個別に扱う。本ファイル末尾
-    // `f16_tiled_candidates`／関連テスト参照）。
+    // **f16 版（`shared_mem_bytes_f16`）は 40064 バイトで 32KiB を超過し使用不可**
+    // （エピローグ領域単独で `bm*bn*4 = 32768` バイト）。`pipeline_for_tile_f16` は
+    // `shared_mem_bytes_f16() > max_shared_mem_bytes` により `SINGLE_SIMDGROUP_8X8` へ
+    // フォールバックし、f16 全候補検査テストは本候補を非適格として個別に扱う
+    // （本ファイル末尾 `f16_tiled_candidates` 参照）。
     //
-    // **index 10（末尾）に追加し、既存 index 0〜9 は不変に保つ**
-    // （`select` の添字依存・`examples/gemm_transpose_tile_sweep.rs` の
-    // 複製配列・`tests/gemm_dynamic_tile_parity.rs`／
+    // **index 10（末尾）に追加し、既存 index 0〜9 は不変に保つ**（`select` の添字依存・
+    // `examples/gemm_transpose_tile_sweep.rs` の複製配列・`tests/gemm_dynamic_tile_parity.rs`／
     // `tests/gemm_strided_parity.rs` が index 0〜9 の並びに依存するため）。
-    // `select`／`select_with_occupancy_for_device` の選択ロジックには
-    // 組み込まない（明示指定でのみ到達可能。純カーネル時間の
-    // before/after 実測・組み込み判断は後続イシュー #1332）。
+    // `select`／`select_with_occupancy_for_device` には組み込まない（明示指定でのみ到達可能。
+    // 純カーネル時間の before/after 実測・組み込み判断は未実施。追跡: #1332）。
     TileConfig {
         bm: 128,
         bn: 64,
@@ -1102,124 +939,76 @@ pub fn fallback_chain(primary: TileConfig) -> Vec<TileConfig> {
     }
 }
 
-/// イシュー #1039 の厳密一致テーブル（`exact_match_cfg`。下記
-/// [`select_with_occupancy_for_device`] 内）が対象とする GPU コア数
-/// （M4 Max 40 コア構成）。[`crate::device::probe_gpu_core_count`]（IOKit
-/// 実測。macOS 限定）または [`OccupancyParams::gpu_core_count`] の実測値と
-/// 比較し、一致した機種にのみ実測テーブルを適用する（P1・codex-review
-/// 指摘・PR #1108 レビュー: `select()` がデバイス情報を受け取らず全 Apple
-/// Silicon 機種へ無条件適用されていた問題への対応。`AGENTS.md`「実機固有値
-/// をロジックへ直書きしない」規約に対し、値そのものはハードコードのままだが
-/// 適用範囲を実測機種へ限定することで、M1〜M5 等の未実測機種は本テーブルを
-/// 経由せず既存の形状クラス判定（縦長・横長・正方立方・大形状フォール
-/// バック）へ従来どおり流れる）。
+/// M4 Max 厳密一致テーブル（`exact_match_cfg`。下記 [`select_with_occupancy_for_device`]
+/// 内）が対象とする GPU コア数（M4 Max 40 コア構成）。
+/// [`crate::device::probe_gpu_core_count`]（IOKit 実測。macOS 限定）または
+/// [`OccupancyParams::gpu_core_count`] の実測値と比較し、一致した機種にのみ実測テーブルを
+/// 適用する。適用範囲を実測機種へ限定することで、M1〜M5 等の未実測機種は既存の形状クラス
+/// 判定へ流れる（`AGENTS.md`「実機固有値をロジックへ直書きしない」規約への対応）。
 ///
-/// **単独では機種を一意に識別できない（P1・codex-review 指摘・PR #1108
-/// レビュー）**: GPU コア数 40 は M4 Max だけでなく M3 Max の 40 コア構成
-/// にも該当しうるため、本定数単独を機種ゲートに使わない。`verify_m4_max`
-/// が [`crate::device::probe_soc_brand_string`]（SoC ブランド文字列の実測。
-/// 例: `"Apple M4 Max"`）と組み合わせて検証する。
-// 本定数は `verify_m4_max`（下記）と `#[cfg(test)] mod tests` からのみ
-// 参照される。`verify_m4_max` を `cfg(any(test, target_os = "macos"))`
-// で分離した（下記コメント参照）ことに伴い、非 macOS・非テストの
-// lib ビルド（Linux CI の `cargo clippy --all-targets` が生成する
-// テスト抜きコンパイル単位）では到達不能になるため同じ cfg を付与する
-// （PR #1108 CI clippy 失敗の是正）。
+/// **単独では機種を一意に識別できない**: GPU コア数 40 は M3 Max の 40 コア構成にも該当
+/// しうるため、本定数単独を機種ゲートに使わない。`verify_m4_max` が
+/// [`crate::device::probe_soc_brand_string`]（SoC ブランド文字列の実測。例:
+/// `"Apple M4 Max"`）と組み合わせて検証する。
+// 本定数は `verify_m4_max` と `#[cfg(test)] mod tests` からのみ参照されるため、
+// `verify_m4_max` と同じ cfg を付与する（非 macOS・非テストの lib ビルドで到達不能になる）。
 #[cfg(any(test, target_os = "macos"))]
 const M4_MAX_GPU_CORE_COUNT: u32 = 40;
 
-/// `verify_m4_max` が [`crate::device::probe_soc_brand_string`] の実測値と
-/// 完全一致比較する SoC ブランド名（P1・codex-review 指摘・PR #1108
-/// レビュー）。
+/// `verify_m4_max` が [`crate::device::probe_soc_brand_string`] の実測値と完全一致比較する
+/// SoC ブランド名。
 // `M4_MAX_GPU_CORE_COUNT` と同じ理由で cfg を付与する。
 #[cfg(any(test, target_os = "macos"))]
 const M4_MAX_SOC_BRAND: &str = "Apple M4 Max";
 
-/// `verify_m4_max` からのみ構築可能な、M4 Max 実機として検証済みである
-/// ことを表す opaque 型（P1・codex-review 再指摘・PR #1108 レビュー）。
+/// `verify_m4_max` からのみ構築可能な、M4 Max 実機として検証済みであることを表す
+/// opaque 型。
 ///
-/// **背景（旧実装の問題）**: 是正前は `select_for_device`／
-/// `select_with_occupancy_for_device` が生の `Option<u32>`（GPU コア数）を
-/// 受け取り、内部で `gpu_core_count == Some(M4_MAX_GPU_CORE_COUNT)`
-/// （コア数一致のみ）を検査していた。呼び出し元が `verify_m4_max` の戻り
-/// 値をそのまま渡す契約は doc comment 上の記述に過ぎず型・実装では強制され
-/// ないため、外部利用者や将来の呼び出し元が実測 GPU コア数（例: M3 Max の
-/// 40 コア構成）を直接 `Some(40)` として渡すと、SoC ブランド照合
-/// （`verify_m4_max`）を経ずに M4 Max 専用の厳密一致テーブルが誤って
-/// 有効化されてしまう。
-///
-/// **是正方針**: フィールドを非公開にし、`verify_m4_max`（GPU コア数と
-/// SoC ブランド文字列の両方が一致する場合にのみ構築）以外の経路では本型の
-/// 値を作れない構造にする。`select_for_device`／
-/// `select_with_occupancy_for_device` の `gpu_core_count` 引数を本型へ
-/// 変更したことで、未検証の `u32` を渡してブランド照合を迂回することが
-/// コンパイル時に不可能になる（`AGENTS.md`「実機固有値のハードコード回避」
-/// 規約・公開 API 契約維持への対応）。
+/// 生の `Option<u32>`（GPU コア数）を受け取って `Some(M4_MAX_GPU_CORE_COUNT)` だけを
+/// 検査する方式では、「`verify_m4_max` の戻り値を渡す」という契約が doc 上の記述に
+/// 過ぎず、呼び出し元が M3 Max の 40 コア構成を直接 `Some(40)` として渡すと SoC ブランド
+/// 照合を経ずに M4 Max 専用の厳密一致テーブルが有効化されてしまう。そこでフィールドを
+/// 非公開にして `verify_m4_max`（GPU コア数と SoC ブランド文字列の両方一致）以外の経路で
+/// 値を作れないようにし、`select_for_device`／`select_with_occupancy_for_device` の
+/// `gpu_core_count` 引数を本型にすることで、ブランド照合の迂回をコンパイル時に不可能にする
+/// （`AGENTS.md`「実機固有値のハードコード回避」規約）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedM4MaxGpuCoreCount(u32);
 
 impl VerifiedM4MaxGpuCoreCount {
-    /// 検証済みの GPU コア数を返す（常に `M4_MAX_GPU_CORE_COUNT` と
-    /// 一致する。デバッグ表示・ログ等、値そのものを必要とする呼び出し元
-    /// 向けのアクセサ。`M4_MAX_GPU_CORE_COUNT` は非公開定数のため、
-    /// intra-doc link ではなくバッククォートのコードスパン表記とする
-    /// （rustdoc `-D rustdoc::private-intra-doc-links` が非公開アイテムへの
-    /// intra-doc link をビルド失敗にするため。PR #1108 レビュー）。
+    /// 検証済みの GPU コア数を返す（常に `M4_MAX_GPU_CORE_COUNT` と一致する。
+    /// デバッグ表示・ログ等、値そのものを必要とする呼び出し元向け）。
+    /// `M4_MAX_GPU_CORE_COUNT` は非公開定数のため、rustdoc
+    /// `-D rustdoc::private-intra-doc-links` に合わせ intra-doc link ではなく
+    /// コードスパンで書く。
     pub fn gpu_core_count(self) -> u32 {
         self.0
     }
 }
 
-/// GPU コア数と SoC ブランド文字列を組み合わせ、イシュー #1039 の厳密一致
-/// テーブル（`exact_match_cfg`）を適用してよい M4 Max 実機かどうかを検証
-/// する（P1・codex-review 指摘・PR #1108 レビュー）。
+/// GPU コア数と SoC ブランド文字列を組み合わせ、M4 Max 厳密一致テーブル（`exact_match_cfg`）を
+/// 適用してよい M4 Max 実機かどうかを検証する。
 ///
-/// **GPU コア数だけでは機種を一意に識別できない**: `gpu_core_count == 40`
-/// は M4 Max だけでなく M3 Max の 40 コア構成にも該当しうる
-/// （`crate::device` モジュールドキュメンテーションコメント「機種識別子
-/// からの対応表推定」節が却下した「`hw.model` からの対応表推定」とは異なり、
-/// 本関数は SoC ブランド文字列という OS が直接返す実測値を追加シグナルと
-/// して使う点に注意）。`gpu_core_count` が `M4_MAX_GPU_CORE_COUNT`
-/// （40）と一致し、かつ `soc_brand` が `M4_MAX_SOC_BRAND`（`"Apple M4
-/// Max"`）と完全一致する場合にのみ [`VerifiedM4MaxGpuCoreCount`] を返す。
-/// いずれかが不一致・取得不能（`None`）の場合は `None` を返し、
-/// [`select_for_device`]／[`select_with_occupancy_for_device`] は厳密一致
-/// テーブルを経由せず既存の形状クラス判定のみへ安全側でフォールバックする。
+/// GPU コア数だけでは機種を一意に識別できない（`gpu_core_count == 40` は M3 Max の 40 コア構成
+/// にも該当しうる）ため、OS が直接返す SoC ブランド文字列を追加シグナルに使う。
+/// `gpu_core_count` が `M4_MAX_GPU_CORE_COUNT`（40）と一致し、かつ `soc_brand` が
+/// `M4_MAX_SOC_BRAND`（`"Apple M4 Max"`）と完全一致する場合にのみ [`VerifiedM4MaxGpuCoreCount`] を
+/// 返す。不一致・取得不能（`None`）なら `None` で、[`select_for_device`]／
+/// [`select_with_occupancy_for_device`] は厳密一致テーブルを経由せず形状クラス判定のみへ
+/// 安全側でフォールバックする。
 ///
-/// **本関数が [`VerifiedM4MaxGpuCoreCount`] の唯一の構築経路**（フィールド
-/// 非公開のため。P1・codex-review 再指摘・PR #1108 レビュー）。
+/// **本関数が [`VerifiedM4MaxGpuCoreCount`] の唯一の構築経路**（フィールド非公開）。
+/// `crate::context::MetalContext::new` がデバイス初期化時に 1 回だけ呼び、結果を
+/// [`select_for_device`] へ渡す（ホットパスに FFI を持ち込まない）。
 ///
-/// `crate::context::MetalContext::new` がデバイス初期化時に 1 回だけ呼び、
-/// 結果を [`select_for_device`] へ渡す想定（ディスパッチ経路のホットパスに
-/// FFI を持ち込まないための設計。`MetalContext::occupancy_params` と同じ
-/// 判断）。
-///
-/// **`pub(crate)` に閉じる理由（P1・codex-review 再指摘・PR #1108
-/// レビュー）**: 本関数は実機プローブを一切行わず、呼び出し元が渡した
-/// `gpu_core_count`／`soc_brand` の文字列比較のみで判定する。以前は
-/// `pub` だったため、外部呼び出し元（または未実測機種を利用する crate
-/// 内呼び出し元）が `verify_m4_max(Some(40), Some("Apple M4 Max"))` の
-/// ように実機プローブ（[`crate::device::probe_gpu_core_count`]・
-/// [`crate::device::probe_soc_brand_string`]）を経由しない任意値を直接
-/// 渡すことで、M4 Max 実機として未検証のまま [`VerifiedM4MaxGpuCoreCount`]
-/// を偽造でき、M3 Max 等の未検証機種でも M4 Max 専用の厳密一致テーブルを
-/// 有効化できてしまっていた（`AGENTS.md`「実機固有値をロジックへ直書き
-/// しない」規約が求める安全側運用に反する）。本関数を `pub(crate)` に
-/// 閉じ、公開経路を実機プローブを内部で行う
-/// [`crate::context::MetalContext::verified_m4_max_gpu_core_count`] のみへ
-/// 限定することで、crate 外部から任意値でトークンを生成する経路を
-/// コンパイル時に排除する。
-// **`cfg(any(test, target_os = "macos"))`（PR #1108 CI clippy 失敗の
-// 是正）**: 本関数の非テスト呼び出し元は `crate::context::MetalContext::
-// verified_m4_max_gpu_core_count`（`cfg(target_os = "macos")` 限定の
-// `context` モジュール）のみであり、それ以外は `#[cfg(test)] mod
-// tests` 内のヘルパー `verified_m4_max_for_test` からの参照に限られる。
-// 非 macOS・非テストの lib ビルド（Linux CI の `cargo clippy
-// --all-targets` が生成するテスト抜きコンパイル単位）では両呼び出し元
-// が存在せず到達不能になるため、`pub(crate)` に閉じた際の意図（P1・
-// codex-review 再指摘・PR #1108 レビュー）を保ったまま cfg で分離する
-// （`#[allow(dead_code)]` による抑制は `coding-rust.md` により禁止のため
-// 使わない）。
+/// **`pub(crate)` に閉じる理由**: 本関数は実機プローブを行わず、渡された値の比較のみで判定する。
+/// `pub` だと外部呼び出し元が `verify_m4_max(Some(40), Some("Apple M4 Max"))` のように
+/// プローブを経由せず任意値でトークンを偽造し、未検証機種でも M4 Max 専用テーブルを有効化
+/// できてしまう（`AGENTS.md`「実機固有値をロジックへ直書きしない」に反する）。公開経路は
+/// 実機プローブを内部で行う [`crate::context::MetalContext::verified_m4_max_gpu_core_count`] のみ。
+// `cfg(any(test, target_os = "macos"))` の理由: 非テスト呼び出し元は macOS 限定の
+// `crate::context::MetalContext::verified_m4_max_gpu_core_count` のみで、非 macOS・非テストの
+// lib ビルドでは到達不能になる（`#[allow(dead_code)]` は `coding-rust.md` により使わない）。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn verify_m4_max(
     gpu_core_count: Option<u32>,
@@ -1310,32 +1099,23 @@ pub fn select_for_verified_device(
 
 /// `(m, n, k)` から [`TileConfig`] を選択する（後方互換入口）。
 ///
-/// **公開 API 互換性（P1・codex-review 指摘・PR #1108 レビュー）**: 本関数
-/// の 3 引数シグネチャは PR #1108 以前から存在する公開 API
-/// （`fandhe-ai-backend-metal` は crates.io 公開クレート）であり、破壊的
-/// 変更を避けるため維持する。イシュー #1039 の M4 Max 実測厳密一致テーブル
-/// はデバイス情報（`gpu_core_count`）を必要とするため、これを受け取る版は
-/// 別名 [`select_for_device`] として追加し、本関数は `gpu_core_count: None`
-/// で委譲する（＝厳密一致テーブルは経由せず既存の形状クラス判定のみ。
-/// PR #1108 以前と完全一致する挙動）。
+/// **公開 API 互換性**: 3 引数シグネチャは公開 API（`fandhe-ai-backend-metal` は
+/// crates.io 公開クレート）として維持する。デバイス情報（`gpu_core_count`）を必要とする
+/// M4 Max 厳密一致テーブル用には [`select_for_device`] を設け、本関数は
+/// `gpu_core_count: None` で委譲する（厳密一致テーブルは経由せず形状クラス判定のみ）。
 pub fn select(m: usize, n: usize, k: usize) -> TileConfig {
     select_for_device(m, n, k, None)
 }
 
-/// `(m, n, k)` と実測 GPU コア数から [`TileConfig`] を選択する
-/// （[`select`] のデバイス情報対応版。P1・codex-review 指摘・PR #1108
-/// レビューで新設）。[`select_with_occupancy_for_device(m, n, k,
-/// gpu_core_count, None)`][select_with_occupancy_for_device] への委譲で
-/// あり、occupancy 判定は行わない（形状のみによる選択）。
+/// `(m, n, k)` と実測 GPU コア数から [`TileConfig`] を選択する（[`select`] のデバイス情報
+/// 対応版）。[`select_with_occupancy_for_device(m, n, k, gpu_core_count, None)`]
+/// [select_with_occupancy_for_device] への委譲で、occupancy 判定は行わない
+/// （形状のみによる選択）。
 ///
-/// `gpu_core_count` はイシュー #1039 の厳密一致テーブル（M4 Max 実測）の
-/// 適用可否判定にのみ使う（`verify_m4_max` 参照。呼び出し元が実機値を
-/// 取得できない・意図的に無効化したい場合は `None` を渡せば従来の形状
-/// クラス判定のみへフォールバックする）。**引数の型が
-/// [`VerifiedM4MaxGpuCoreCount`]（`verify_m4_max` からのみ構築可能な
-/// opaque 型）であるため、未検証の GPU コア数（生の `u32`）を渡して
-/// ブランド照合を迂回することはコンパイル時に不可能**（P1・codex-review
-/// 再指摘・PR #1108 レビュー）。
+/// `gpu_core_count` は M4 Max 厳密一致テーブルの適用可否判定にのみ使う（`verify_m4_max`
+/// 参照。`None` なら形状クラス判定のみ）。型が [`VerifiedM4MaxGpuCoreCount`]
+/// （`verify_m4_max` からのみ構築可能な opaque 型）のため、未検証の GPU コア数（生の `u32`）で
+/// ブランド照合を迂回することはコンパイル時に不可能。
 pub fn select_for_device(
     m: usize,
     n: usize,
@@ -1345,53 +1125,27 @@ pub fn select_for_device(
     select_with_occupancy_for_device(m, n, k, gpu_core_count, None)
 }
 
-/// `(m, n, k)` と実測 GPU コア数から [`TileConfig`] を選択する（occupancy
-/// 判定込み。イシュー #542。[`select_with_occupancy`] のデバイス情報対応版
-/// で、P1・codex-review 指摘・PR #1108 レビューにより本名へ改名した）。
-/// **`crate::gemm::MetalGemm::dispatch_auto` の入口としては不採用確定**
-/// （本番ディスパッチは引き続き [`select_for_device`] を使う。イシュー
-/// #747 で、#744 是正（段 1 が実測範囲内の正方立方形状に対し occupancy
-/// 縮退を経ず直接 `CANDIDATES``[3]` を返すよう是正済み）により本関数の
-/// 縮退経路が実測帯域〈512/1024/2048/4096〉で [`select_for_device`] と
-/// 常に同一結果へ収束することを確認し、「小サイズ帯のみ occupancy 有効化」
-/// という #747 の目的は #744 是正へ吸収されたと判断した。`crate::gemm`
-/// モジュールドキュメンテーションコメント・`docs/perf/
-/// metal-gemm-occupancy-select.md`「#747 判断」節参照）。
-/// `examples/gemm_bench.rs` の旧/新比較セクションから明示的に呼ばれる。
+/// `(m, n, k)` と実測 GPU コア数から [`TileConfig`] を選択する（occupancy 判定込み。
+/// [`select_with_occupancy`] のデバイス情報対応版）。`examples/gemm_bench.rs` の旧/新比較から
+/// 呼ばれる。**`crate::gemm::MetalGemm::dispatch_auto` の入口には採用しない**: 実測帯域
+/// （512/1024/2048/4096）では縮退経路が [`select_for_device`] と常に同一結果へ収束する
+/// （`docs/perf/metal-gemm-occupancy-select.md`）。
 ///
-/// 2 段階判定（MFA 型方法論。本ファイル「occupancy 目標算出」節参照）:
-///
-/// 1. **形状判定**: [`select_for_device`] と同一ロジックで形状優先の構成を
-///    決める（閾値はパディング前の元次元 `m`/`n`/`k` に対して判定する。
-///    `crate::pad::pad8` によるパディングは選択後・パイプライン確保直前に
-///    `crate::gemm` 側で行う。本関数はパディングの有無を問わない純粋関数）。
-/// 2. **occupancy 縮退**: 段 1 の結果が大タイル系（`CANDIDATES``[0..=2]`。
-///    64×64・64×32・32×64）かつ `params` が `Some` のとき、
+/// 1. **形状判定**: [`select_for_device`] と同一ロジックで構成を決める（閾値はパディング前の
+///    元次元に対して判定。`crate::pad::pad8` は選択後に `crate::gemm` 側で行う）。
+/// 2. **occupancy 縮退**: 段 1 が大タイル系（`CANDIDATES[0..=2]`）かつ `params` が `Some` で、
 ///    [`actual_groups`] と [`OccupancyParams::ideal_groups`]（係数
-///    [`IDEAL_GROUPS_MULTIPLIER_F32`]）を比較し、[`is_underoccupied`] なら
-///    `CANDIDATES``[3]`（32×32 中形状）へ縮退する。[`TileConfig::
-///    SINGLE_SIMDGROUP_8X8`]（微小形状フォールバック）へはこの経路で縮退
-///    させない（段 1 の `SMALL` 判定のみが担う責務であり、occupancy 縮退の
-///    対象は「大タイル→中タイル」の 1 段のみ）。
+///    [`IDEAL_GROUPS_MULTIPLIER_F32`]）の比較が [`is_underoccupied`] なら `CANDIDATES[3]`
+///    （32×32）へ縮退する。[`TileConfig::SINGLE_SIMDGROUP_8X8`] へは縮退させない。
 ///
-/// **fail-safe フォールバック**: 以下のいずれかに該当する場合は occupancy
-/// 判定を無効化し、段 1 の結果をそのまま返す（現行 [`select_for_device`]
-/// と完全一致。安全側。#541 doc §5 の残課題に対する確定方針）:
-/// - `params` が `None`（呼び出し元が実機値を取得できなかった、または
-///   意図的に occupancy 判定を無効化したい場合）
-/// - [`actual_groups`] が `None`（`cfg.bm`／`cfg.bn` が 0。`CANDIDATES`
-///   内の構成では実質発生しないが fail-safe として扱う）
-/// - [`OccupancyParams::ideal_groups`] が `None`（コア数 0・係数 0・SMEM
-///   予算超過によりデバイス上でタイルが同時常駐不可能・オーバーフロー）
+/// **fail-safe**: `params` が `None`・[`actual_groups`] が `None`（`bm`／`bn` が 0）・
+/// [`OccupancyParams::ideal_groups`] が `None`（コア数 0・係数 0・SMEM 予算超過・オーバーフロー）の
+/// いずれかなら occupancy 判定を無効化し、段 1 の結果をそのまま返す（panic しない。
+/// `.claude/rules/coding-rust.md`）。
 ///
-/// いずれの分岐も panic しない（`.claude/rules/coding-rust.md`「本番経路で
-/// unwrap/expect を使わない」）。
-///
-/// `gpu_core_count` はイシュー #1039 の厳密一致テーブルの適用可否判定に
-/// のみ使う。**引数の型が [`VerifiedM4MaxGpuCoreCount`]（`verify_m4_max`
-/// からのみ構築可能な opaque 型）であるため、未検証の GPU コア数（生の
-/// `u32`）を渡してブランド照合を迂回することはコンパイル時に不可能**
-/// （P1・codex-review 再指摘・PR #1108 レビュー）。
+/// `gpu_core_count` は M4 Max 厳密一致テーブルの適用可否判定にのみ使う。型が
+/// [`VerifiedM4MaxGpuCoreCount`]（`verify_m4_max` からのみ構築可能）のため、未検証の GPU コア数で
+/// ブランド照合を迂回することはコンパイル時に不可能。
 pub fn select_with_occupancy_for_device(
     m: usize,
     n: usize,
@@ -1422,71 +1176,36 @@ fn select_impl(
     const SMALL: usize = 64;
     const ASPECT_RATIO: usize = 2;
     const LARGE: usize = 512;
-    // `m == n`（真の正方形状）の実測上限。イシュー #744・2026-08-19 M4 Max
-    // 実機実測（5 回中央値）は 512/1024/2048/4096 の 4 点のみで、この帯域を
-    // 超える正方形状（例: 8192）は実測対象外（codex-review 指摘・PR #760
-    // レビュー）。実測範囲外まで無条件に CANDIDATES[3] へ広げると、大規模
-    // GEMM の性能退行を検知できないまま許容してしまうため、実測済み上限で
-    // 打ち切り、それを超える正方形状は #744 是正前の挙動（`m,n >= LARGE`
-    // なら CANDIDATES[0]）へ安全側でフォールバックする。
+    // `m == n`（真の正方形状）の実測上限。M4 Max 実機実測（5 回中央値）は 512/1024/2048/4096
+    // の 4 点のみで、これを超える正方形状（例: 8192）は実測対象外。実測範囲外まで無条件に
+    // CANDIDATES[3] へ広げると大規模 GEMM の性能退行を検知できないため、実測済み上限で
+    // 打ち切り、それを超える正方形状は `m,n >= LARGE` なら CANDIDATES[0] へ安全側で
+    // フォールバックする。
     const SQUARE_MEASURED_MAX: usize = 4096;
 
     if m < SMALL || n < SMALL || k < SMALL {
         return TileConfig::SINGLE_SIMDGROUP_8X8;
     }
 
-    // イシュー #1039・2026-08-31/09-01 M4 Max 実機実測（`CANDIDATES` 全 8
-    // 候補・`examples/gemm_transpose_tile_sweep.rs`）による厳密一致テーブル。
-    // 以下の完全一致する `(m, n, k)` に限り、下の形状クラス判定（縦長・
-    // 横長・正方立方・大形状フォールバック）より優先して測定済み最良候補を
-    // `shape_cfg` として採用する。**occupancy 縮退は迂回しない**（P1・
-    // codex-review 指摘・PR #1108 レビュー）: 早期 `return` にはせず、下の
-    // `shape_cfg` 決定に合流させることで、#744 由来の `m == n && k == m
-    // && m <= SQUARE_MEASURED_MAX => CANDIDATES[3]` 分岐と構造上同じ扱いに
-    // なる（=既存の occupancy 判定を M4 Max 実測値にも一様に適用する）。
-    // `select_for_device()` 経由（`params: None`）では従来どおり縮退せず
-    // `shape_cfg` をそのまま返すため、本番ディスパッチの挙動自体は変わらない。
+    // M4 Max 実機実測（`CANDIDATES` 全 8 候補。`examples/gemm_transpose_tile_sweep.rs`・
+    // `docs/perf/metal-gemm-tile-table.md`）による厳密一致テーブル。完全一致する
+    // `(m, n, k)` に限り、形状クラス判定より優先して測定済み最良候補を `shape_cfg` として
+    // 採用する。**occupancy 縮退は迂回しない**: 早期 `return` にせず `shape_cfg` 決定に
+    // 合流させる（`params: None` の `select_for_device()` では縮退せずそのまま返す）。
     //
-    // **機種ゲート（P1・codex-review 再指摘・PR #1108 レビュー）**: 本テーブル
-    // は M4 Max（40 コア構成）実機実測のみが根拠であり、`select_for_device()`
-    // は元々デバイス情報を受け取らないため無対応のままでは M1〜M5 を含む全
-    // Apple Silicon 機種へ無条件適用されてしまう（`AGENTS.md`「実機固有値を
-    // ロジックへ直書きしない」規約への抵触）。**GPU コア数だけでは機種を
-    // 一意に識別できない**（`gpu_core_count == 40` は M4 Max だけでなく
-    // M3 Max の 40 コア構成にも該当しうる）ため、`gpu_core_count` 引数の
-    // 型自体を [`VerifiedM4MaxGpuCoreCount`]（[`verify_m4_max`] からのみ
-    // 構築可能な opaque 型。フィールド非公開）にすることで、SoC ブランド
-    // 照合（`crate::device::probe_gpu_core_count`〈GPU コア数の IOKit
-    // 実測〉と `crate::device::probe_soc_brand_string`〈SoC ブランド文字列
-    // の実測〉の両方一致）を経ずに本テーブルを有効化することがコンパイル
-    // 時に不可能になっている（`crate::context::MetalContext::new` が 1 回
-    // だけキャッシュした値を `verified_m4_max_gpu_core_count` 経由で渡す）。
-    // 未検証（`None`）な機種は下の形状クラス判定（縦長・横長・正方立方・
-    // 大形状フォールバック）のみへ従来どおり流れる。他機種での候補の優劣は
-    // 未実測のため、共通性を実測するまでテーブルを機種非依存へ拡張しない
+    // **機種ゲート**: M4 Max（40 コア構成）の実測のみが根拠で、他機種へ無条件適用すると
+    // `AGENTS.md`「実機固有値をロジックへ直書きしない」に反する。GPU コア数だけでは M3 Max の
+    // 40 コア構成と区別できないため、`gpu_core_count` 引数の型を [`VerifiedM4MaxGpuCoreCount`]
+    // （[`verify_m4_max`] からのみ構築できる opaque 型。GPU コア数と SoC ブランド文字列の
+    // 両方一致）にし、照合を経ずに本テーブルを有効化することをコンパイル時に不可能にしている。
+    // 未検証（`None`）の機種は形状クラス判定のみへ流れ、テーブルは機種非依存へ拡張しない
     // （`select_exact_match_table_is_gated_by_m4_max_gpu_core_count` 参照）。
     //
-    // #744（2026-08-19）は `m == n == k` の 512/1024/2048/4096 の 4 点で
-    // `CANDIDATES[3]`（32x32）一律選択を確定させたが、#1038〜#1040 の
-    // staged 経路変更（タイル variant 群の整理・転置ロード境界確立等）を
-    // 経て、同じ 4 点で `CANDIDATES` 全候補を再実測した結果
-    // `CANDIDATES[3]` はもはや最良候補ではなくなっていた（例:
-    // size=4096 で `CANDIDATES[3]` 8.24〜8.36 TFLOPS に対し最良候補
-    // `CANDIDATES[2]` 9.76〜9.91 TFLOPS。詳細値・判断根拠は
-    // `docs/perf/metal-gemm-tile-table.md`）。この 4 点は 2 回計測
-    // （run1/run2）いずれも順位が一致している。また `(1536, 1024, 1024)`
-    // （準正方長方形）も 2 回計測いずれも `CANDIDATES[1]` が最良で一致した
-    // ため採用する。**`m == n` だが `k != m`（K 未実測の正方出力）帯域の
-    // `(2048, 2048, 64)`／`(2048, 2048, 512)`、および準正方長方形
-    // `(1024, 1536, 1536)` は 2 回計測で最良候補の順位が入れ替わった
-    // （プロセス間変動。`docs/perf/metal-gemm-tile-table.md` §3・§5）ため
-    // 本テーブルへ含めない**（`docs/perf/metal-bench-noise-protocol.md`
-    // が指摘する既知の系統誤差源。2 回一致した点のみ反映する方針は本ファイル
-    // 冒頭の判断基準どおりであり、単一 run の結果で分岐を追加しない。
-    // 再計測での順位確認は out-of-scope-tracking.md に沿って追跡する）。
-    // **実測は下記の厳密な `(m, n, k)` タプルのみ**であり、近傍値・未測定点
-    // へは拡張しない（実測範囲外への無根拠拡張をしない方針。#744/PR #760
-    // と同一判断軸）。
+    // 含めるのは 2 回計測いずれも最良候補の順位が一致した点のみ。`(2048,2048,64)`／
+    // `(2048,2048,512)`／`(1024,1536,1536)` は順位が入れ替わった（プロセス間変動。
+    // `docs/perf/metal-bench-noise-protocol.md`）ため含めない。単一 run の結果で分岐を
+    // 追加せず、近傍値・未測定点へ拡張しない（再計測は `out-of-scope-tracking.md` に沿って
+    // 追跡する）。
     let exact_match_cfg = if let Some(VerifiedTileTableDevice::M4Base(_)) = device {
         // M4 無印・GPU 10 コア（イシュー #3206。#3181 の Mac mini 実測で
         // 現行 `[3]` より 2% 超かつ 5 run 全て速かった正方立方 4 点のみ。
@@ -1519,44 +1238,26 @@ fn select_impl(
     let tall = m >= n.saturating_mul(ASPECT_RATIO);
     let wide = n >= m.saturating_mul(ASPECT_RATIO);
 
-    // 真の正方**立方**形状（`m == n == k`。縦長・横長いずれにも該当しない
-    // 場合の部分集合）かつ実測範囲内（`m <= SQUARE_MEASURED_MAX`）は
-    // CANDIDATES[3] を返す。イシュー #744・2026-08-19 M4 Max 実機実測（5 回
-    // 中央値）で 512〜4096 の `m == n == k`（立方 GEMM）全帯域において
-    // CANDIDATES[0]（64x64 staged）が CANDIDATES[3]（32x32/bk16/staged）に
-    // 一貫して劣後することを確認した（size=2048: 64x64 staged ≈1.18 TFLOPS
-    // に対し 32x32 staged ≈3.31 TFLOPS、最良候補比で約 2.8 倍の逸失）。旧
-    // 分岐（#188 導入時の `docs/perf/metal-gemm-dynamic-tile.md` #381 計測
-    // ではほぼ同等だった）はその後の staged 経路変更（#533 float4 協調
-    // ロード・#538 TGP パディング・#572 prepared 境界確立）を経て逆転して
-    // おり、本分岐撤去は実測追従の是正（詳細・判断式は
-    // `docs/perf/metal-tile-select-correction.md`）。
-    // 4096 超の正方形状は実測範囲外のため、下の `m,n >= LARGE` 分岐へ落ちて
-    // #744 是正前の挙動（CANDIDATES[0]）を維持する（codex-review 指摘・PR
-    // #760 レビュー。実測なしに性能選択閾値を無制限拡張しない）。
+    // 真の正方**立方**形状（`m == n == k`。縦長・横長いずれにも該当しない場合の部分集合）
+    // かつ実測範囲内（`m <= SQUARE_MEASURED_MAX`）は CANDIDATES[3] を返す。M4 Max 実機実測
+    // （5 回中央値）で 512〜4096 の立方 GEMM 全帯域において CANDIDATES[0]（64x64 staged）が
+    // CANDIDATES[3]（32x32/bk16/staged）に一貫して劣後した（size=2048: 64x64 staged
+    // ≈1.18 TFLOPS に対し 32x32 staged ≈3.31 TFLOPS、約 2.8 倍の差。判断式は
+    // `docs/perf/metal-tile-select-correction.md`）。4096 超の正方形状は実測範囲外のため、
+    // 下の `m,n >= LARGE` 分岐へ落ちて CANDIDATES[0] を維持する
+    // （実測なしに性能選択閾値を無制限拡張しない）。
     //
-    // **`k == m` を要件に含める（P1・codex-review 指摘・PR #760 レビュー）**:
-    // 2026-08-19 実測は `(512,512,512)`〜`(4096,4096,4096)` の立方 GEMM
-    // （`m == n == k`）のみを対象としており、`m == n` だが `k` が大きく
-    // 異なる形状（例: `(2048,2048,64)`）はこの実測に含まれない。`k` を
-    // 条件から外すと立方 GEMM の実測結果を任意の `k` を持つ正方出力へ
-    // 無根拠に拡張してしまうため、`k == m` を要件に加えて実測範囲へ厳密に
-    // 限定する。`k` が測定範囲外（`m == n` だが `k != m`）の場合は下の
-    // `m,n >= LARGE` 分岐（#744 是正前の挙動）へ安全側でフォールバックする。
+    // **`k == m` を要件に含める**: 実測は立方 GEMM のみで、`m == n` だが `k` が大きく
+    // 異なる形状（例: `(2048,2048,64)`）は含まれない。`k` を条件から外すと立方 GEMM の
+    // 結果を任意の `k` の正方出力へ無根拠に拡張するため、`k == m` で実測範囲に限定する。
+    // `k != m` は下の `m,n >= LARGE` 分岐へ安全側でフォールバックする。
     //
-    // **`m != n`（縦長・横長いずれにも該当しないが正方でもない準正方長方形。
-    // 例: 1536x1024〈比 1.5:1〉）は #744 実測対象外**（codex-review 指摘・PR
-    // #760 レビュー。2026-08-19 実測は `m == n == k` の 4 点のみで、この帯域へ
-    // 一律 CANDIDATES[3] を広げる根拠がなかった）。安全側として #744 以前の
-    // 挙動（`m,n >= LARGE` なら CANDIDATES[0]、それ未満は CANDIDATES[3]）を
-    // そのまま維持する。イシュー #747（occupancy 選定式のサイズ帯条件分岐）
-    // は `m == n == k` の実測帯域については #744 是正で目的が吸収されたと
-    // 判断済み（`select_with_occupancy` 本体コメント・`docs/perf/
-    // metal-gemm-occupancy-select.md`「#747 判断」節）。この準正方長方形帯域
-    // の候補比較実測は #747 のスコープには含まれず、実測は Mac 実機セッション
-    // （実機ツリー #408 系）に委ねる（`docs/perf/metal-tile-select-correction.md`
-    // 「実機確認結果（記入欄）」節）。縦長・横長の分岐自体も 2026-08-19 実測が
-    // 正方形状のみを対象としているため変更しない（安全側）。
+    // **`m != n`（縦長・横長いずれでもない準正方長方形。例: 1536x1024〈比 1.5:1〉）は
+    // 実測対象外**: この帯域へ一律 CANDIDATES[3] を広げる根拠がないため、
+    // `m,n >= LARGE` なら CANDIDATES[0]、それ未満は CANDIDATES[3] を維持する。
+    // この帯域の候補比較実測は Mac 実機セッションに委ねる（追跡: 実機ツリー #408 系。
+    // `docs/perf/metal-tile-select-correction.md`「実機確認結果（記入欄）」節）。
+    // 縦長・横長の分岐自体も正方形状のみの実測に基づくため変更しない（安全側）。
     let shape_cfg = exact_match_cfg.unwrap_or_else(|| match (tall, wide) {
         (true, _) => CANDIDATES[1], // 64x32（縦長）
         (_, true) => CANDIDATES[2], // 32x64（横長）
@@ -1565,35 +1266,23 @@ fn select_impl(
         _ => CANDIDATES[3], // 32x32（準正方中形状長方形。#744 是正前と同一挙動）
     });
 
-    // occupancy 縮退の対象は「大タイル系」（CANDIDATES[3]〈中形状・32x32〉
-    // より threadgroup 分担面積 `bm*bn` が大きい構成）を選んだ場合のみ。
-    // CANDIDATES[3] 自体（既に中形状）は縮退不要、SINGLE_SIMDGROUP_8X8 は
-    // 段 1 の SMALL 判定のみが返しうる（上の match の到達条件上ここには
-    // 来ない）。
+    // occupancy 縮退の対象は「大タイル系」（CANDIDATES[3]〈中形状・32x32〉より
+    // threadgroup 分担面積 `bm*bn` が大きい構成）を選んだ場合のみ。CANDIDATES[3] 自体は
+    // 縮退不要で、SINGLE_SIMDGROUP_8X8 は SMALL 判定のみが返しうる（ここには来ない）。
     //
-    // **`CANDIDATES[0..=2]` への固定列挙ではなく `bm*bn` 比較にする（P1・
-    // codex-review 指摘・PR #1108 レビュー）**: 厳密一致テーブル
-    // （`exact_match_cfg`）が返す `CANDIDATES[5]`／`[6]` は `bm=64,bn=32`
-    // と `CANDIDATES[1]`（縦長・大タイル系）と同一の threadgroup 分担面積
-    // を持つため、`actual_groups` の算出式（`m`/`n`/`bm`/`bn` のみに依存）
-    // は `CANDIDATES[1]` と同一であり、`CANDIDATES[1]` が対象なら
-    // `CANDIDATES[5]`／`[6]` も同じ理由で under-occupied になりうる。旧実装
-    // の固定列挙（`CANDIDATES[0..=2]` のみ）はこの 2 候補を構造上常に対象外
-    // にしており、`shape_cfg` 決定への合流（上のコメント参照）で「occupancy
-    // 縮退を迂回しない」としていた意図（`docs/perf/metal-gemm-tile-table.md`
-    // §5）と矛盾していた。`bm*bn` 比較にすることで、厳密一致テーブルの
-    // 追加候補を含め、大タイル系と同じ threadgroup 分担面積を持つ構成には
-    // 常に一様に occupancy 縮退が適用される（`select_with_occupancy_
-    // shrinks_exact_match_candidates_when_underoccupied` 参照）。
+    // **`CANDIDATES[0..=2]` の固定列挙ではなく `bm*bn` 比較にする**: 厳密一致テーブルが返す
+    // `CANDIDATES[5]`／`[6]` は `bm=64,bn=32` で `CANDIDATES[1]`（縦長・大タイル系）と
+    // 同一の分担面積を持ち、`actual_groups`（`m`/`n`/`bm`/`bn` のみに依存）も同一のため、
+    // `CANDIDATES[1]` が対象なら同じ理由で under-occupied になりうる。固定列挙では
+    // この 2 候補が常に対象外になり、「occupancy 縮退を迂回しない」意図
+    // （`docs/perf/metal-gemm-tile-table.md` §5）と矛盾する。`bm*bn` 比較なら大タイル系と
+    // 同じ分担面積の構成に一様に縮退が適用される（`select_with_occupancy_shrinks_exact_
+    // match_candidates_when_underoccupied` 参照）。
     //
-    // `m == n == k`（実測どおりの立方 GEMM）かつ `m <= SQUARE_MEASURED_MAX`
-    // （実測範囲内）は #744 是正後 CANDIDATES[3] を直接返すため縮退対象から
-    // 外れるが、`m != n` の準正方大形状長方形、`m == n` でも `k != m`（K
-    // 未実測）の正方出力、および `SQUARE_MEASURED_MAX` 超の正方立方形状
-    // （上記 `m,n >= LARGE` 分岐）は引き続き CANDIDATES[0] を返しうるため、
-    // 縮退判定（actual/ideal 比較）は縦長・横長に加えてこの経路でも生きた
-    // ままになる（#744 是正前と同一挙動。PR #760 レビュー対応でコメントを
-    // 実装へ整合）。
+    // `m == n == k` かつ `m <= SQUARE_MEASURED_MAX` は CANDIDATES[3] を直接返すため対象外。
+    // `m != n` の準正方大形状長方形・`k != m` の正方出力・`SQUARE_MEASURED_MAX` 超の
+    // 正方立方形状（上記 `m,n >= LARGE` 分岐）は CANDIDATES[0] を返しうるため、縮退判定
+    // （actual/ideal 比較）は縦長・横長に加えてこの経路でも生きたままになる。
     let mid_tile_area = (CANDIDATES[3].bm as u64) * (CANDIDATES[3].bn as u64);
     let shape_cfg_area = (shape_cfg.bm as u64) * (shape_cfg.bn as u64);
     let is_large_tile_candidate = shape_cfg_area > mid_tile_area;

@@ -1,166 +1,29 @@
-//! `ScalarUnaryOp`／`ScalarBinaryOp` の MSL カーネルソース生成
-//! （式テンプレート。イシュー #1707・親 #1636・祖 #1592）。
+//! `ScalarUnaryOp`／`ScalarBinaryOp` の MSL カーネルソース生成（式テンプレート）。
 //!
-//! CUDA 側 `backend-cuda::kernels_scalar_op`（イシュー #1700）の Metal
-//! 対応版。`elementwise.rs::ELEMENTWISE_MSL_SRC`（固定 7 カーネルの
-//! 静的文字列）とは異なり、本モジュールは `ScalarUnaryOp`／
-//! `ScalarBinaryOp`（`tensor-core::scalar_op`）の任意 kind から
-//! `crate::pipeline::compile_source` に渡す MSL ソースを実行時に生成
-//! する。1 kind = 1 独立コンパイル単位（関数名は
-//! `scalar_unary_<kind_name>`／`scalar_binary_<kind_name>`。`kind_name`
-//! は [`ScalarOpKind::kind_name`]（ペイロード値を含まない安定文字列）
-//! を使う。キャッシュキー・カーネル関数名がこの `kind_name` のみに
-//! 依存する契約は CUDA 側と同一（`kernels_scalar_op.rs` モジュール doc
-//! 「#1635 への申し送り」参照）。
+//! CUDA 側 `backend-cuda::kernels_scalar_op` の Metal 対応版。1 kind = 1 独立コンパイル単位で、
+//! 関数名・キャッシュキーは [`ScalarOpKind::kind_name`]（ペイロード値を含まない）だけに依存する。
+//! FFI に触れないため macOS 限定にせず Linux でも単体テストする（dead_code lint は `cfg_attr` で抑制）。
 //!
 //! # forward 数式の正
+//! 単一情報源は `tensor-core::scalar_op` の `apply`。`unary_expr`／`binary_expr` は言語境界
+//! （Rust と MSL）のためその意図的な複製（`docs/scalar-op-dispatch-design.md` §9）。
 //!
-//! `tensor-core::scalar_op::{ScalarUnaryOp, ScalarBinaryOp}::apply`
-//! （`scalar_op.rs` モジュール doc「forward 数式の単一情報源」参照）が
-//! forward 数式の単一情報源であり、本モジュールの `unary_expr`／
-//! `binary_expr` は crate 境界（Rust と MSL という別言語）のため
-//! やむを得ずその MSL 版の意図的複製である
-//! （`docs/scalar-op-dispatch-design.md` §9・CUDA 側
-//! `kernels_scalar_op.rs` と同型の事情）。
+//! 数値契約: コンパイルは [`crate::pipeline::compile_source`]（`MathMode::Safe` +
+//! `Precise`）だけを経由する。算術・選択だけの kind はホスト `f32` と bit 同一の想定
+//! （`NaN` はクラス一致で検証）。`Pow`・超越関数系・`Elu` 等は precise 変種でも
+//! correctly rounded でない（最大 4〜16 ulp。`.claude/skills/apple-silicon/references/msl/
+//! numerical-compliance.md` Table 8.1）ため、REQ-2 複合判定のみで検証する。
 //!
-//! # コンパイルオプションと数値契約
+//! # ペイロード seam
+//! ペイロードを持つ kind（`Clamp`・`LeakyRelu`・`Elu`・`Softplus`）の値は `numel` の後ろへ `setBytes_length_atIndex` で渡し
+//! （[`UnaryPayload`]・[`unary_payload`]）、ソース文字列・キャッシュキー・関数名へ埋め込まない。
+//! 未実装の kind は `None`。呼び出し元が `BackendError::Unsupported` を返し、ホスト参照実装へ
+//! フォールバックする（追跡は `.claude/rules/out-of-scope-tracking.md`）。
 //!
-//! [`crate::pipeline::compile_source`] は必ず `MathMode::Safe` +
-//! `MathFloatingPointFunctions::Precise`（[`crate::pipeline::
-//! compile_options`]）を適用する唯一の関数であり、本モジュールが生成する
-//! ソースもこの関数だけを経由してコンパイルする契約とする（迂回禁止。
-//! `pipeline.rs` モジュール冒頭コメント「2 経路で確実に同一適用」参照）。
-//! この既定下で `+ - * /` は correctly rounded（IEEE 754 準拠）であり、
-//! `Sub`（`-`）・`Div`（`/`）はホスト `f32` 演算と bit 同一になる想定。
-//! `sqrt` は `metal::precise::sqrt` を明示使用する（`fast::` 名前空間・
-//! `rsqrt` 系近似 intrinsic は使わない）ことで correctly rounded を保証し、
-//! `Sqrt` もホスト `f32::sqrt` と bit 同一になる想定（`elementwise.metal`
-//! の `metal::precise::exp`／`metal::precise::tanh` と同じ「コンパイル
-//! オプションだけに委ねず呼び出し側でも明示する」方針）。`Pow` は
-//! `metal::precise::pow` を使うが、MSL 数値準拠仕様上 `pow` は
-//! correctly rounded を保証されない（最大 16 ulp。CUDA 側 `powf` と同じ
-//! 扱い）ため bit 同一を主張せず REQ-2 複合判定のみで検証する。
-//!
-//! `Neg`（`-x`）・`Abs`（`metal::fabs(x)`）は算術・選択のみのため
-//! ホスト `f32` 演算と bit 同一になる想定（`NaN` は payload が処理系
-//! 依存のためクラス一致で検証する）。超越関数系（`Log`／`Log2`／
-//! `Log10`／`Sin`／`Cos`／`Tan`）は `metal::precise::` 名前空間を明示
-//! 使用する（`fast::` 近似 intrinsic は使わない）が、MSL 数値準拠仕様
-//! （`.claude/skills/apple-silicon/references/msl/
-//! numerical-compliance.md` Table 8.1）は precise 変種を最大 4 ulp と
-//! 規定し correctly rounded を保証しないため、`Pow` と同様 bit 同一を
-//! 主張せず REQ-2 複合判定のみで検証する（ホスト libm との ulp 一致は
-//! 保証されない）。
-//!
-//! MSL 仕様は subnormal（非正規化数）の flush-to-zero を許容するため、
-//! `Neg`／`Abs` の bit 同一検証に使う乱数入力は `[-1, 1)`（subnormal
-//! 非到達域）とする。将来 Mac 実機で subnormal 起因の bit 差異が判明
-//! した場合の対処は「subnormal 限定でクラス一致へ切り替える」であり、
-//! tolerance 定数の変更ではない（`.claude/rules/coding-rust.md` の
-//! 許容誤差はユーザー承認必須のポリシー除外対象）。
-//!
-//! # ペイロード seam（#1709 で実装済み）
-//!
-//! CUDA 側 `kernels_scalar_op::UnaryPayload`（`Clamp` の `min`/`max` を
-//! カーネル起動引数として渡す設計）と同型の拡張を [`UnaryPayload`]／
-//! [`unary_payload`] として実装した。ペイロードは `masked_fill`
-//! （`elementwise.rs::run_binary_scalar`・`shaders/elementwise.metal::
-//! ew_masked_fill_f32`）と同様に `numel` の後ろへ `setBytes_length_atIndex`
-//! で渡し（`constant float& p0 [[buffer(3)]]`／`p1 [[buffer(4)]]`）、
-//! ソース文字列・キャッシュキー・関数名には値を埋め込まない（現状
-//! ペイロードを持つ unary kind は [`ScalarUnaryOp::Clamp`] のみ。#1707
-//! が対象とした 4 kind（`Sub`／`Div`／`Pow`／`Sqrt`）はいずれもペイロード
-//! を持たないため、生成ソースは payload なしのまま不変＝bit 同一
-//! 〈非後退契約〉）。
-//!
-//! # スコープ
-//!
-//! [`ScalarBinaryOp::Sub`]／[`ScalarBinaryOp::Div`]／[`ScalarBinaryOp::Pow`]
-//! ・[`ScalarUnaryOp::Sqrt`]（#1707）、[`ScalarUnaryOp::Neg`]／
-//! [`ScalarUnaryOp::Abs`]／[`ScalarUnaryOp::Log`]／[`ScalarUnaryOp::Log2`]／
-//! [`ScalarUnaryOp::Log10`]／[`ScalarUnaryOp::Sin`]／[`ScalarUnaryOp::Cos`]／
-//! [`ScalarUnaryOp::Tan`]（超越関数系 8 kind。#1708）に加え、比較演算
-//! 6 種（[`ScalarBinaryOp::Gt`]／[`Ge`](ScalarBinaryOp::Ge)／
-//! [`Lt`](ScalarBinaryOp::Lt)／[`Le`](ScalarBinaryOp::Le)／
-//! [`Eq`](ScalarBinaryOp::Eq)／[`Ne`](ScalarBinaryOp::Ne)）と
-//! [`ScalarUnaryOp::Clamp`]（#1709）を実装する。比較 6 種・`Clamp` は
-//! 算術を含まない純粋な比較・選択のみのため、ホスト `f32` 演算と bit
-//! 同一になる想定（`NaN` は payload が処理系依存のためクラス一致で
-//! 検証する。CUDA 側 `kernels_scalar_op.rs` モジュール doc「NVRTC 既定
-//! オプションと数値契約」と同型の扱い）。[`ScalarUnaryOp::Gelu`]／
-//! [`GeluTanh`](ScalarUnaryOp::GeluTanh)／
-//! [`Softplus`](ScalarUnaryOp::Softplus)（イシュー #1713）は超越関数
-//! （`scalar_erf_f32`〈自作〉／`metal::precise::tanh`／
-//! `scalar_log1p_f32`〈自作〉／`metal::precise::exp`）のため bit 同一
-//! を主張せず REQ-2 複合判定のみで検証する（`unary_prelude` 参照）。
-//!
-//! [`ScalarUnaryOp::Silu`]／[`ScalarUnaryOp::Hardswish`]／
-//! [`ScalarUnaryOp::LeakyRelu`]／[`ScalarUnaryOp::Elu`]（イシュー
-//! #1714）も実装する。`LeakyRelu`／`Elu` は本モジュールで初めて 1
-//! 引数ペイロード（[`UnaryPayload::One`]）を持つ unary kind（`Clamp` の
-//! [`UnaryPayload::Two`] と同型の拡張）。`Elu` は MSL に `expm1`
-//! 相当が存在しないため、`exp`／`log` から桁落ちなく再構成する
-//! `fai_expm1_f32` ヘルパー関数（下記「`Elu` の `expm1` 非対応」節
-//! 参照）を [`unary_preamble`] で kernel 本体の前に挿入して使う
-//! （PR #1825 codex-review P1 是正: 単純な `exp(x) - 1.0f` は
-//! `x=-1e-8, alpha=1e8` のようなゼロ近傍・大 `alpha` の入力で
-//! `exp(x)` が `1.0` へ丸まり桁落ちし、CPU/CUDA の `expm1` 相当と
-//! REQ-2 統一複合判定を満たさなかった）。
-//!
-//! 残 kind（`Add`／`Mul`／`Maximum`／`Minimum`・活性化系〈`Relu`／
-//! `Exp`／`Tanh`／`Sigmoid`〉・`PowScalar`）はいずれの sub issue にも
-//! 含まれず `None`（未実装のまま。
-//! 呼び出し元 `ops::MetalBackendOps::scalar_unary`／`scalar_binary` が
-//! `BackendError::Unsupported` を返しホスト参照実装
-//! （`ScalarUnaryOp::apply`／`ScalarBinaryOp::apply`）へフォールバック
-//! する既存契約。`fandhe_ai_autodiff::grad::scalar_unary_with_fallback`／
-//! `scalar_binary_with_fallback` 参照）。
-//! `.claude/rules/out-of-scope-tracking.md` の追跡対象。
-//!
-//! # `Elu` の `expm1` 非対応（イシュー #1714・PR #1825 codex-review P1 是正）
-//!
-//! ホスト参照実装（`scalar_op.rs::ScalarUnaryOp::apply` の `Elu` 分岐）
-//! は `f32::exp_m1`（`exp(x) - 1` を `x` が `0` に近くても桁落ちなく
-//! 計算する標準ライブラリ関数）を使うが、MSL には `expm1` 相当の
-//! 組み込み関数が存在しない（`.claude/skills/apple-silicon/references/
-//! msl/` に該当なしを確認済み）。当初は `metal::precise::exp(x) -
-//! 1.0f` で代替していたが、`|x|` が `0` に近く `alpha` が大きい入力
-//! （例: `x=-1e-8, alpha=1e8`）で `exp(x)` が `1.0f` へ丸まって
-//! `expm1(x)` が `0.0` になり（正しくは `x` 自身にほぼ等しい
-//! `-1e-8`）、`alpha` 倍された結果が CPU/CUDA の `expm1` 相当と
-//! REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5
-//! 未満）を満たさなかった（`tensor-core::scalar_op` の
-//! `elu_tiny_negative_x_with_large_alpha_avoids_exp_cancellation` が
-//! 同じ入力で CPU 側の桁落ちを既に回帰検査済み）。
-//!
-//! 本モジュールは Kahan/Goldberg の再構成式（`u = exp(x)` を計算した
-//! うえで `u == 1.0` なら `expm1(x) ≈ x` を返し、それ以外は
-//! `(u - 1) * x / log(u)` で桁落ちなく再構成する）を [`unary_preamble`]
-//! が返す `fai_expm1_f32` ヘルパー関数として `unary_kernel_source` の
-//! kernel 本体前へ挿入し、`Elu` の `expr`（[`unary_expr`]）から呼ぶ。
-//! `x` が十分小さく `exp(x)` が `f32` の最小非正規化数未満へ
-//! underflow して `u == 0.0` になる領域（`x` がおよそ `-104` 未満）は
-//! 上記の式だと `log(0) = -inf` で `(u-1)*x/log(u)` が `0`（正しくは
-//! `expm1(x) ≈ -1`）に潰れるため、`u == 0.0` を追加で分岐し `-1.0f`
-//! を直接返す。近似ではなく `exp`／`log` の 2 回呼び出しへ分解した
-//! 再構成のため、ホストの `f32::exp_m1`（正確な libm 実装）とは
-//! 一般に bit 同一にならず、超越関数系と同じく REQ-2 統一複合判定の
-//! みで検証する（tolerance 定数自体は不変。`.claude/rules/
-//! coding-rust.md`）。
-//!
-//! # cfg 方針
-//!
-//! `objc2` 系 FFI に一切触れない純粋な文字列生成ロジックのみで構成する
-//! ため、`crate::generic_cache`／`crate::row_kernel` と同じ設計判断で
-//! モジュール自体には `cfg(target_os = "macos")` を付けず、Linux（CI・
-//! 本実装環境）でも `cargo test -p fandhe-ai-backend-metal` で生成結果を
-//! 単体テストできるようにしてある。本番からの唯一の呼び出し元
-//! （`context_cache.rs`・`ops.rs`）は `cfg(target_os = "macos")` 限定
-//! （`lib.rs`）のため、非 macOS ビルド（`cargo build`／`cargo clippy` の
-//! 非テストパス）では本モジュールの関数が「クレート内から到達不能」と
-//! 判定され dead_code lint が誤検知する。`pub` へ広げず `cfg_attr` で
-//! 対象を非 macOS ビルドに限定して抑制する（`row_kernel.rs`・
-//! `generic_cache.rs` と同じ対処方針）。
+//! # `Elu` の `expm1` 非対応
+//! MSL に `expm1` が無く、`exp(x) - 1` はゼロ近傍で桁落ちする。`fai_expm1_f32`
+//! （`u = exp(x)`。`u == 1` なら `x`、`u == 0` なら `-1`、他は `(u - 1) * x / log(u)`）を
+//! [`unary_preamble`] が kernel 本体の前へ挿入し [`unary_expr`] から呼ぶ。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarOpKind, ScalarUnaryOp};
@@ -297,8 +160,7 @@ pub(crate) fn unary_expr(op: ScalarUnaryOp) -> Option<&'static str> {
 /// `op` の [`unary_expr`] が参照する device 側ヘルパー関数の宣言（kernel
 /// 本体より前に挿入する。既存 kind との後方互換のため既定は空文字列＝
 /// 挿入なし＝生成ソース不変）。`Elu` のみが `fai_expm1_f32`
-/// （モジュール doc「`Elu` の `expm1` 非対応」参照。PR #1825
-/// codex-review P1 是正）を必要とする。
+/// （モジュール doc「`Elu` の `expm1` 非対応」参照）を必要とする。
 ///
 /// `static inline` を使うのは `elementwise.metal` に既存のヘルパー
 /// 関数（`ew_*` の前段に置かれるものはないが、MSL の関数はデフォルトで
@@ -1058,13 +920,10 @@ mod tests {
         assert!(!elu_src.contains("fast::exp("));
     }
 
-    /// PR #1825 codex-review P1 是正の回帰テスト: `Elu` の生成ソースが
-    /// `metal::precise::exp(x) - 1.0f` という単純差分（ゼロ近傍で
-    /// 桁落ちする式。`x=-1e-8, alpha=1e8` で `0.0` を返し CPU/CUDA の
-    /// `expm1` 相当〈約 `-1`〉と REQ-2 統一複合判定を満たさなかった）
-    /// を含まないこと、代わりに `fai_expm1_f32` ヘルパー（[`unary_
-    /// preamble`]）を kernel 本体より前で宣言し `Elu` の式から呼ぶ
-    /// ことを固定する。
+    /// 回帰テスト: `Elu` の生成ソースが `metal::precise::exp(x) - 1.0f` という
+    /// 単純差分（ゼロ近傍で桁落ちし、`x=-1e-8, alpha=1e8` で `0.0` を返す式）を
+    /// 含まず、代わりに `fai_expm1_f32` ヘルパー（[`unary_preamble`]）を kernel
+    /// 本体より前で宣言して `Elu` の式から呼ぶことを固定する。
     #[test]
     fn elu_source_uses_expm1_helper_not_naive_exp_minus_one() {
         let elu_src = unary_kernel_source(ScalarUnaryOp::Elu { alpha: 1.0 })
@@ -1103,11 +962,10 @@ mod tests {
     }
 
     /// `fai_expm1_f32` の再構成式（`u == 1.0 ? x : (u == 0.0 ? -1.0 :
-    /// (u - 1) * x / log(u))`）をホスト側 `f64` で忠実に再現し、
-    /// codex-review 指摘の入力（`x=-1e-8`）・underflow 域
-    /// （`x=-150.0`）・通常域（`x=-1.0`）で `f32::exp_m1` 相当の
-    /// 正しい `expm1(x)` に近い値を返すことを検証する（Metal 実機
-    /// なしで式そのものの正しさを Linux 上で確認する diagnostic）。
+    /// (u - 1) * x / log(u))`）をホスト側 `f64` で忠実に再現し、ゼロ近傍
+    /// （`x=-1e-8`）・underflow 域（`x=-150.0`）・通常域（`x=-1.0`）で
+    /// `f32::exp_m1` 相当の正しい `expm1(x)` に近い値を返すことを検証する
+    /// （Metal 実機なしで式そのものの正しさを Linux 上で確認する diagnostic）。
     #[test]
     fn expm1_reconstruction_formula_matches_exp_m1_reference() {
         fn expm1_reconstruction(x: f32) -> f32 {
@@ -1121,8 +979,8 @@ mod tests {
             }
         }
 
-        // codex-review 指摘の入力: ゼロ近傍・大 alpha で顕在化した
-        // ケース。単純差分は `0.0` を返すが正しくは `x` にほぼ等しい。
+        // ゼロ近傍・大 alpha の入力。単純差分は `0.0` を返すが、正しくは
+        // `x` にほぼ等しい。
         let x = -1e-8_f32;
         let got = expm1_reconstruction(x);
         let want = x.exp_m1();
