@@ -68,7 +68,7 @@ fn mse_metal_source_uses_threadgroup_barrier() {
 /// （`softmax.metal`／`rmsnorm.metal` の `ulong row_base` と同じ理由。
 /// `numel` は `u32::MAX`（`mse.rs::validate_mse_len`）まで許容するため、
 /// `uint` 添字のままだと `numel` 近傍で unsigned wraparound により
-/// `idx < numel` の境界チェックを迂回しうる。Bugbot 指摘）。
+/// `idx < numel` の境界チェックを迂回しうる）。
 #[test]
 fn mse_metal_partial_grid_stride_loop_index_is_declared_ulong() {
     assert!(

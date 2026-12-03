@@ -1,4 +1,4 @@
-//! イシュー #1756: `BackendOps::pad`（`torch.nn.functional.pad
+//! `BackendOps::pad`（`torch.nn.functional.pad
 //! (mode='constant')` 相当）の CPU-Metal 数値一致検証（CUDA 側と同型の
 //! Metal 対応版）。
 //!
@@ -35,8 +35,7 @@ use fandhe_ai_tensor_core::{BackendOps, ShapeError, Tensor};
 /// bit 完全一致（`value` が NaN の場合のみクラス一致）の判定ヘルパー。
 /// pad は算術を含まない純粋なコピー演算のため契約は bit 完全一致だが、
 /// `assert_eq!` による f32 スライス比較では `+0.0`/`-0.0`（`==` では
-/// 等価）の相違を検出できない。`to_bits()` 比較へ統一する
-/// （codex-review 指摘。PR #1831 スレッド）。
+/// 等価）の相違を検出できないため、`to_bits()` 比較に統一する。
 fn assert_bits_eq(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: 要素数が一致しない");
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -141,8 +140,7 @@ fn pad_matches_cpu_across_shapes() {
         cpu_special_slice,
     );
 
-    // -0.0 を入力・`value` 双方に含むケース（codex-review 指摘。
-    // `assert_eq!` の数値比較では `+0.0 == -0.0` のため見逃されていた）。
+    // -0.0 を入力・`value` 双方に含むケース（`assert_eq!` の数値比較では `+0.0 == -0.0` のため見逃される）。
     let input_neg_zero = Tensor::new(vec![-0.0f32, 1.0, 0.0, -2.0], &[2, 2]).expect("valid tensor");
     let pads_neg_zero = [(1usize, 0usize), (0usize, 1usize)];
     let cpu_neg_zero = cpu
@@ -182,7 +180,7 @@ fn pad_empty_input_matches_cpu() {
 /// （`pads` は空・`shapes` バッファも空になるため、確保前の早期
 /// リターンでカーネル起動自体を回避しないと `MetalIndexBuffer::
 /// new_with_u32` が `MetalError::ZeroLengthAllocation` を返し
-/// `KernelLaunchFailed` になっていた。PR #1831 codex-review P2 是正）。
+/// `KernelLaunchFailed` になる）。
 #[test]
 #[ignore = "Apple Silicon 実機必須"]
 fn pad_rank_zero_matches_cpu() {
@@ -232,7 +230,7 @@ fn pad_backward_matches_cpu_tape() {
     // contiguous になり `as_slice()` は `None` を返す（`Tensor::
     // is_contiguous`）。比較前に `contiguous()` で実体化する
     // （`crates/backend-cpu/tests/constant_pad_parity.rs::dense_vec` と
-    // 同型の対処。codex-review 指摘）。
+    // 同型の対処）。
     let cpu_dx = cpu_dx.contiguous();
     let metal_dx = metal_dx.contiguous();
     assert_bits_eq(

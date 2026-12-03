@@ -1,27 +1,25 @@
-//! イシュー #2676: Metal 線形代数（LU 系・cholesky・QR）のゲート・検証・CPU 比較テスト
-//! （設計記録 `docs/backend-gpu-linalg-decision.md` §5）。
+//! Metal 線形代数（LU 系・cholesky・QR）のゲート・検証・CPU 比較テスト（設計記録 `docs/backend-gpu-linalg-decision.md` §5）。
 //!
-//! 属性なしテスト（macOS の通常 `cargo test` で実行。デバイスに触れない）はゲート書き換えを
-//! `static Mutex` で直列化し RAII で原状復帰する。`#[ignore]` テストは Apple Silicon 実機用:
+//! 属性なしテスト（macOS の通常 `cargo test` で実行。デバイスに触れない）はゲート書き換えを `static Mutex` で
+//! 直列化し RAII で原状復帰する。`#[ignore]` テストは Apple Silicon 実機用:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test linalg_parity -- --ignored --nocapture
 //! ```
 //!
-//! Stage B（#3137）でカーネル起動を結線済み。ゲート ON の非空入力はデバイスに触れる
-//! （`gate_on_non_empty_does_not_return_unsupported` は実機テストとして `#[ignore]` 分離。
-//! デバイス不在は型付きエラーで許容）。属性なしテストはデバイス非接触のゲート・入力検証のみ。
-//! parity テストはゲート ON で `Unsupported` を受けたら「起動が結線されていない」として
-//! fail させる（green と取り違えない）。実機の数値一致実測は #3139。
+//! カーネル起動は結線済みで、ゲート ON の非空入力はデバイスに触れる（`gate_on_non_empty_does_not_return_unsupported`
+//! は実機テストとして `#[ignore]` 分離。デバイス不在は型付きエラーで許容）。属性なしテストはデバイス非接触のゲート・
+//! 入力検証のみ。parity テストはゲート ON で `Unsupported` を受けたら「起動が結線されていない」として fail させる
+//! （green と取り違えない）。実機の数値一致実測は #3139。
 //!
-//! #3139 の判定: 入力集合の正本は `linalg_parity_inputs.rs`（κ₂ ≤ 1e3 は `linalg_parity_inputs_guard.rs` が
-//! 検査）。`assert_parity` を fail 0 件で厳密に適用し、tolerance・baseline 方式は使わない（決定記録 §5）。
-//! 1e±20 倍の QR は絶対誤差の救済（1e-5）で自明 pass しうるため、finite・R 対角が 0 でないこと・
-//! 倍率で正規化した R の parity も追加で assert する（判定は厳しくなる方向のみ）。
+//! 判定: 入力集合の正本は `linalg_parity_inputs.rs`（κ₂ ≤ 1e3 は `linalg_parity_inputs_guard.rs` が検査）。
+//! `assert_parity` を fail 0 件で厳密に適用し、tolerance・baseline 方式は使わない（決定記録 §5）。
+//! 1e±20 倍の QR は絶対誤差の救済（1e-5）で自明 pass しうるため、finite・R 対角が 0 でないこと・倍率で正規化した
+//! R の parity も追加で assert する（判定は厳しくなる方向のみ）。
 //!
-//! `qr_diagnose_all_cases_on_device` は記録専用の診断（#3139。assert せず判定に含めない）。判定テストは
-//! 最初の失敗で止まり後続ケースに到達しないため、全ケースの GPU・CPU・f32 モデルの差と
-//! 判定を外れた要素の添字・値を出力して原因切り分けの材料にする。tolerance・入力集合は不変。
+//! `qr_diagnose_all_cases_on_device` は記録専用の診断（assert せず判定に含めない）。判定テストは最初の失敗で止まり
+//! 後続ケースに到達しないため、全ケースの GPU・CPU・f32 モデルの差と判定を外れた要素の添字・値を出力して
+//! 原因切り分けの材料にする。tolerance・入力集合は不変。
 
 #![cfg(target_os = "macos")]
 

@@ -1,21 +1,16 @@
-//! `FINE_BARRIER_ENABLED`（simdgroup 細粒度同期。イシュー #809・#1278）の
-//! 数値契約: base（`fine_barrier_enabled=false`）/head（`true`）の出力が
-//! ビット単位で一致することを実機で確認する受け入れテスト（AC-1）。
+//! `FINE_BARRIER_ENABLED`（simdgroup 細粒度同期）の数値契約: base（`fine_barrier_enabled=false`）/head（`true`）の
+//! 出力がビット単位で一致することを実機で確認する受け入れテスト（AC-1）。
 //!
-//! `examples/gemm_fine_barrier_ab_bench.rs` のフェーズ 0 は `dispatch_auto`
-//! 経路のみを毎回の A/B 計測前セルフチェックとして自己検証するが、本ファイル
-//! は独立した `#[ignore]` テストとして `dispatch_auto`・`dispatch_tiled_prepared`
-//! の両経路を size 512/1024/2048/4096 で固定する（イシュー #1278 実装計画
-//! §3.1 (2)）。`simdgroup_barrier(mem_flags::mem_none)` の挿入は
-//! `tile_a`/`tile_b`（threadgroup メモリ）確定後の演算オペランド列を一切
-//! 変えないため（`docs/perf/metal-gemm-fine-barrier-ab.md` 参照）、両経路
-//! とも `assert_eq!` の厳密一致（tolerance 不使用）で検証する。
+//! `examples/gemm_fine_barrier_ab_bench.rs` のフェーズ 0 は `dispatch_auto` 経路のみを毎回の A/B 計測前
+//! セルフチェックとして自己検証するが、本ファイルは独立した `#[ignore]` テストとして `dispatch_auto`・
+//! `dispatch_tiled_prepared` の両経路を size 512/1024/2048/4096 で固定する。
+//! `simdgroup_barrier(mem_flags::mem_none)` の挿入は `tile_a`/`tile_b`（threadgroup メモリ）確定後の演算オペランド列を
+//! 一切変えないため（`docs/perf/metal-gemm-fine-barrier-ab.md` 参照）、両経路とも `assert_eq!` の厳密一致
+//! （tolerance 不使用）で検証する。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される（`tests/gemm_dynamic_tile_parity.rs` と同じ方針）。実行するには
-//! macOS 実機で以下を叩く:
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub ホステッド・ubuntu-latest）では
+//! `#![cfg(target_os = "macos")]` によりコンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外される
+//! （`tests/gemm_dynamic_tile_parity.rs` と同じ方針）。実行するには macOS 実機で以下を叩く:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test gemm_fine_barrier_bit_match -- --ignored --nocapture
@@ -32,8 +27,7 @@ const SEED: u64 = 0xC0FFEE;
 
 /// AC-1 のビット単位一致検証を `to_bits()` 経由で行う（`assert_eq!` の
 /// `f32` 数値比較は IEEE 754 の `+0.0 == -0.0` を区別できず、符号ビットの
-/// 差異を見逃しうるため。PR #1372 codex-review P2 指摘
-/// discussion r3943195893）。`NaN` は `to_bits()` がビットパターンを
+/// 差異を見逃しうるため）。`NaN` は `to_bits()` がビットパターンを
 /// そのまま返すため `NaN != NaN` の数値比較特性に引きずられず、
 /// ビットパターンが完全一致する場合のみ一致と判定する。
 fn assert_bit_exact(base: &[f32], head: &[f32], size: usize, dispatch_name: &str) {

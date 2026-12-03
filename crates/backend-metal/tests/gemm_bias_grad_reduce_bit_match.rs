@@ -1,12 +1,11 @@
 //! `gemm.metal::gemm_bias_grad_reduce_f32`（bias 勾配の行方向縮約。
-//! binary64 逐次加算の 64bit 整数エミュレーション。イシュー #1566・
-//! PR #1659）の Metal 実機 bit 一致テスト。
+//! binary64 逐次加算の 64bit 整数エミュレーション）の Metal 実機 bit 一致テスト。
 //!
 //! 検証対象は「GPU カーネルの出力 ＝ ホスト参照実装
 //! `layout::reduce_bias_grad_rows_host`（`f64` 逐次和 → 1 回 `f32` へ
 //! downcast）＝ ホスト側逐語モデル `fandhe_ai_backend_metal::soft_f64::
 //! sequential_sum_f32`」の 3 者 bit 完全一致（NaN はクラス一致）。
-//! codex-review（PR #1659）が挙げた相殺列・中間 overflow・subnormal・
+//! 相殺列・中間 overflow・subnormal・
 //! 非有限値の名指し入力を各列に埋め込み、f32 のみの補償和では一致しなかった
 //! ケースがカーネルでも一致することを直接確認する。
 //!
@@ -24,7 +23,7 @@ use fandhe_ai_backend_metal::layout::{MatrixLayout, reduce_bias_grad_rows_host};
 use fandhe_ai_backend_metal::soft_f64::{f32_bits_match, sequential_sum_f32};
 use fandhe_ai_tensor_core::{BackendOps, DispatchFailureCell, Tensor};
 
-/// codex-review（PR #1659）で挙げられた名指しケース。各列（長さは
+/// 名指しケース（相殺列・中間 overflow・subnormal・非有限値）。各列（長さは
 /// テスト側で `batch` 行へ末尾 0 埋め）。
 fn named_columns() -> Vec<Vec<f32>> {
     let p = |e: i32| 2f32.powi(e);

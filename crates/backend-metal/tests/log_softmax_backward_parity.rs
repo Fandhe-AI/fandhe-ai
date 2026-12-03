@@ -1,25 +1,17 @@
-//! イシュー #1952: `crate::log_softmax_backward::MetalLogSoftmaxBackward`
-//! （`log_softmax` backward）の CPU-Metal 数値一致検証。
+//! `crate::log_softmax_backward::MetalLogSoftmaxBackward`（`log_softmax` backward）の CPU-Metal 数値一致検証。
 //!
-//! `MetalBackendOps::log_softmax_backward` への結線は同イシューで完了
-//! 済み（`ops.rs`）。本ファイルは起動 API 直叩き（`run_f32`）と
-//! `BackendOps` 経由の両方を検証する（`reduce_parity.rs` と同方針）。
+//! 起動 API 直叩き（`run_f32`）と `BackendOps` 経由（`MetalBackendOps::log_softmax_backward`）の両方を検証する
+//! （`reduce_parity.rs` と同方針）。
 //!
-//! **数値契約**: `Σ_dim(g)` の縮約・`exp(y)` との乗算・`g` からの減算
-//! （binary64 ソフトウェアエミュレーション連鎖）は CPU 参照実装
-//! （`fandhe_ai_autodiff::grad::log_softmax_vjp_along` と同一式）に
-//! 対し **REQ-2 統一複合判定**（相対誤差 1e-3 未満 または 絶対誤差
-//! 1e-5 未満）で検証する（`exp(y)` 自体の丸めは Metal `precise::exp`
-//! とホスト `f32::exp` で bit 一致が保証されないため。`shaders/
-//! log_softmax_backward.metal`／`crate::log_softmax_backward_model`
-//! doc 参照）。ただし `y=0`（`exp(0)=1.0` が厳密丸め）・`y=-inf`
-//! （`exp(-inf)=0.0` が厳密丸め）の行では `exp` 自体の丸め差が
-//! 生じないため **bit 完全一致**を主張し検証する。
+//! **数値契約**: `Σ_dim(g)` の縮約・`exp(y)` との乗算・`g` からの減算（binary64 ソフトウェアエミュレーション連鎖）は
+//! CPU 参照実装（`fandhe_ai_autodiff::grad::log_softmax_vjp_along` と同一式）に対し **REQ-2 統一複合判定**
+//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で検証する（`exp(y)` 自体の丸めは Metal `precise::exp` と
+//! ホスト `f32::exp` で bit 一致が保証されないため。`shaders/log_softmax_backward.metal`／
+//! `crate::log_softmax_backward_model` doc 参照）。ただし `y=0`（`exp(0)=1.0` が厳密丸め）・`y=-inf`
+//! （`exp(-inf)=0.0` が厳密丸め）の行では `exp` の丸め差が生じないため **bit 完全一致**を検証する。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`reduce_parity.rs` と同方針。`#![cfg(target_os = "macos")]` に
-//! より Linux CI ではコンパイル対象外・`#[ignore]` により通常の
-//! `cargo test` からも除外される）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`reduce_parity.rs` と同方針。`#![cfg(target_os = "macos")]`
+//! により Linux CI ではコンパイル対象外・`#[ignore]` により通常の `cargo test` からも除外される）。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!

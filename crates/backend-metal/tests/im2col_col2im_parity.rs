@@ -1,21 +1,13 @@
-//! イシュー #1768: `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM
-//! 展開・畳み戻し。設計 `docs/conv-ops-design.md`）の CPU-Metal 数値
-//! 一致検証。`crates/backend-cuda/tests/im2col_col2im_parity.rs`
-//! （イシュー #1766）の Metal 対応版。
+//! `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM 展開・畳み戻し。設計 `docs/conv-ops-design.md`）の
+//! CPU-Metal 数値一致検証。`crates/backend-cuda/tests/im2col_col2im_parity.rs` の Metal 対応版。
 //!
-//! `scan_parity.rs`（#1740）と同じ構成方針: 本ファイル全体を macOS 限定
-//! （`objc2` 系 FFI に触れる `MetalBackendOps` を使うため）とし、
-//! 全テストに Apple Silicon 実機必須の `#[ignore]` を付ける。
+//! `scan_parity.rs` と同じ構成方針: 本ファイル全体を macOS 限定（`objc2` 系 FFI に触れる `MetalBackendOps` を使うため）
+//! とし、全テストに Apple Silicon 実機必須の `#[ignore]` を付ける。
 //!
-//! **契約**: `im2col` は算術を含まない純粋なコピー演算のため
-//! **bit 完全一致**。`col2im` は binary64 ソフトウェアエミュレーション
-//! （`shaders/im2col.metal::im2col_f64_*`）アキュムレータの逐次加算・
-//! 1 回 `f32` downcast で CPU 参照実装（`backend-cpu::im2col::col2im`
-//! の `f64` 逐次和・1 回 downcast）と **bit 完全一致**
-//! （`.claude/rules/coding-rust.md` 数値契約節）。
-//!
-//! 1d 形状 6 件は #1768 で先行追加済み（`CASES` に含む）。#1769 で
-//! 1d 契約を facade 側（手動 reshape bit 一致）まで固定する。
+//! **契約**: `im2col` は算術を含まない純粋なコピー演算のため **bit 完全一致**。`col2im` は binary64
+//! ソフトウェアエミュレーション（`shaders/im2col.metal::im2col_f64_*`）アキュムレータの逐次加算・1 回 `f32` downcast で
+//! CPU 参照実装（`backend-cpu::im2col::col2im` の `f64` 逐次和・1 回 downcast）と **bit 完全一致**
+//! （`.claude/rules/coding-rust.md` 数値契約節）。1d 形状 6 件も `CASES` に含む。
 //!
 //! 実行コマンド（Apple Silicon 実機。`#[ignore]` テストのみ）:
 //!
@@ -53,7 +45,7 @@ fn assert_bits_eq(label: &str, actual: &[f32], expected: &[f32]) {
 /// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用
 /// チェックサムを `<label>.fold_bits=<hex>` 形式で 1 行出力する
 /// （CUDA 版 `im2col_col2im_parity.rs::print_fold_bits` と同型。
-/// PR #1882 レビュー指摘: 実機ランブックの run-to-run 決定性チェック
+/// 実機ランブックの run-to-run 決定性チェック
 /// 〈README「事前登録判定規則」4)〉が `bits=`／`fold_bits=` 行を
 /// `grep` で抽出して 2 回起動を `diff` する設計のため、抽出対象の
 /// 行が 1 件も無いと空の抽出結果同士が自明に一致し起動間の変化を

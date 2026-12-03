@@ -96,7 +96,7 @@ fn nll_metal_source_declares_int_targets_buffer() {
     );
 }
 
-/// PR #1850 codex-review P0 是正 2 の証跡: `t`（`targets[idx]`）の
+/// `t`（`targets[idx]`）の
 /// 手動境界検査（`0 <= t < num_classes`）がシェーダソース自身に
 /// 含まれることを確認する。
 #[test]

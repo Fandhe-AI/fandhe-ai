@@ -35,7 +35,7 @@ fn bits_vec(t: &Tensor<f32>) -> Vec<u32> {
         .collect()
 }
 
-/// テンソル同士の統一複合判定（codex-review・イシュー #1216 指摘対応）。
+/// テンソル同士の統一複合判定。
 /// 独自の `f32` 分母固定 `assert_close` ではなく、REQ-2 の唯一の実体である
 /// [`fandhe_ai_backend_cpu::assert_parity`]（`f64` で差を計算し両値の
 /// 絶対値の最大を分母にする）へ委譲することで、`crates/backend-cuda/

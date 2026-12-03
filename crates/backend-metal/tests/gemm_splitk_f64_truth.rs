@@ -1,48 +1,27 @@
-//! split-K 到達 11 形状（`docs/backend-metal-splitk-decision.md` §3・
-//! `tests/gemm_splitk_parity.rs::TARGET_SHAPES` と同一）を対象に、
-//! split-K 経路・classic 経路・CPU f32 参照実装
-//! （[`fandhe_ai_backend_cpu::parity::matmul_reference_fma`]）それぞれの
-//! 出力を、ホスト側 f64 真値（f32 入力を f64 へ昇格し、i 外側・k 中間・
-//! j 内側の逐次加算で計算した厳密解）と突き合わせた誤差
-//! （`max_abs`・`mean_abs`・`max_rel`）を記録する**診断専用テスト**
-//! （イシュー #1549）。
+//! split-K 到達 11 形状（`docs/backend-metal-splitk-decision.md` §3・`tests/gemm_splitk_parity.rs::TARGET_SHAPES` と同一）で、
+//! split-K 経路・classic 経路・CPU f32 参照実装（[`fandhe_ai_backend_cpu::parity::matmul_reference_fma`]）それぞれの出力を、
+//! ホスト側 f64 真値（f32 入力を f64 へ昇格し、i 外側・k 中間・j 内側の逐次加算で計算した厳密解）と突き合わせた誤差
+//! （`max_abs`・`mean_abs`・`max_rel`）を記録する**診断専用テスト**。
 //!
 //! # 位置づけ（`gemm_splitk_parity.rs` との違い・判定基準を設けない理由）
+//! `gemm_splitk_parity.rs` は split-K 経路と CPU f32 参照実装を `assert_no_split_k_parity_regression`
+//! （実測ベースライン非後退方式。`docs/backend-metal-splitk-parity-judgment-decision.md` §7）で判定する受け入れテスト。
+//! 本テストはそれとは独立に「どちらが `f64` 厳密解に近いか」という**参考情報**を集める。
+//! `assert_no_split_k_parity_regression` の baseline・tolerance 定数（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）・
+//! 既存テストは変更しない。誤差への閾値 assert は置かず、以下のみを assert する:
 //!
-//! `gemm_splitk_parity.rs` は split-K 経路と CPU f32 参照実装（互いに
-//! ホスト f32・逐次 FMA という共通の丸め方針を持つ 2 点）を
-//! `assert_no_split_k_parity_regression`（実測ベースライン非後退方式。
-//! `docs/backend-metal-splitk-parity-judgment-decision.md` §7 承認済み）
-//! で判定する既存の受け入れテストであり、本テストはそれとは独立に
-//! 「どちらが `f64` 厳密解に近いか」という**参考情報**を集めるための
-//! ものである。本テストは **`assert_no_split_k_parity_regression` の
-//! baseline・tolerance 定数（`RELATIVE_TOLERANCE`／
-//! `ABSOLUTE_RESCUE_THRESHOLD`）・既存テストのいずれも変更しない**。
-//! 誤差に対する閾値 assert は置かず、以下のみを assert する:
+//! - split-K 経路が実際に `SplitKRoute::Split`（`GemmRoute::SplitK`）へ到達したこと（フォールバックによる自明合格の排除）
+//! - 出力長が `m * n` と一致すること・各経路の出力に `NaN` が含まれないこと
 //!
-//! - split-K 経路が実際に `SplitKRoute::Split`（`GemmRoute::SplitK`）へ
-//!   到達したこと（フォールバックによる自明合格の排除）
-//! - 出力長が `m * n` と一致すること
-//! - 各経路の出力に `NaN` が含まれないこと
-//!
-//! 誤差の大小に関する「良い／悪い」の判断や、baseline 変更の提案は
-//! 本テストのコードにもドキュメントにも含めない（`docs/perf/
-//! metal-gemm-splitk-f64-truth.md` に事実のみを記録する）。
+//! 誤差の良し悪しの判断や baseline 変更の提案はコードにもドキュメントにも含めない
+//! （`docs/perf/metal-gemm-splitk-f64-truth.md` に事実のみを記録する）。
 //!
 //! # 入力生成の同一性
+//! `TARGET_SHAPES`・入力生成（`Xorshift64Star::new(seed).fill_vec(len)`・シード `a: m*7+k+1`／`b: n*11+k+2`）は
+//! `tests/gemm_splitk_parity.rs` と完全に同一にし、記録済み baseline（`common::splitk_parity_baseline::BASELINES`）と
+//! 同じ入力に基づく誤差として紐付ける。転置パターンは NN のみ（目的が経路間の数値特性の参考比較で、NT/TN/TT の網羅は不要）。
 //!
-//! `TARGET_SHAPES`・入力生成（`Xorshift64Star::new(seed).fill_vec(len)`・
-//! シード `a: m*7+k+1`／`b: n*11+k+2`）は `tests/gemm_splitk_parity.rs`
-//! と完全に同一にし、既存の記録済み baseline（`common::
-//! splitk_parity_baseline::BASELINES`）と同じ入力に基づく誤差として
-//! 紐付けられるようにする。転置パターンは NN（非転置）のみを対象とする
-//! （`gemm_splitk_parity.rs` が検証する NT/TN/TT は本テストのスコープ
-//! 外。理由は目的が「経路間の数値特性の参考比較」であり全パターンを
-//! 網羅する必要がないため）。
-//!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。`#[ignore]`
-//! により通常の `cargo test` からは除外される
-//! （`tests/gemm_splitk_parity.rs` と同じ方針）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。`#[ignore]` により通常の `cargo test` からは除外される。
 //!
 //! 実機実行（Apple Silicon 必須）:
 //! ```sh

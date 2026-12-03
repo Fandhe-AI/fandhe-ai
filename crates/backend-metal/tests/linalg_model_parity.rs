@@ -225,7 +225,7 @@ fn qr_rank_deficient_zero_column_matches_cpu() {
 
 #[test]
 fn model_rejects_bad_dims_without_panic() {
-    // イシュー #2676 codex P1: 公開モデル関数は無検証の添字アクセスで panic しない。
+    // 公開モデル関数は無検証の添字アクセスで panic しない。
     assert!(lu_factor_f32(&[], 1).is_err());
     assert!(cholesky_f32(&[], 1).is_err());
     assert!(qr_f32(&[1.0], 2, 2).is_err());
@@ -243,7 +243,7 @@ fn model_rejects_bad_dims_without_panic() {
 
 #[test]
 fn qr_householder_does_not_overflow_near_f32_max() {
-    // イシュー #2676 codex P2: A=[2e38] で vv[0]-=alpha が overflow し NaN になっていた。
+    // A=[2e38] でも vv[0]-=alpha が overflow して NaN にならない。
     for m in [1usize, 3] {
         let a: Vec<f32> = (0..m).map(|i| if i == 0 { 2e38 } else { 1e38 }).collect();
         let (r, q) = model_qr(&a, m, 1);

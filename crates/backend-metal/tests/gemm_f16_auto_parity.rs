@@ -1,29 +1,19 @@
-//! f16 動的タイル選択の自動入口 `MetalGemm::dispatch_f16_auto_unverified`（イシュー
-//! #798）の数値一致回帰テスト。
+//! f16 動的タイル選択の自動入口 `MetalGemm::dispatch_f16_auto_unverified` の数値一致回帰テスト。
 //!
-//! `tests/cpu_metal_f16_tiled_parity.rs`（明示 `TileConfig` 指定の
-//! `dispatch_f16_tiled_unverified`）と同じ判定基盤
-//! （`fandhe_ai_backend_cpu::parity::assert_parity`。REQ-2 統一複合判定「相対誤差
-//! 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体。許容誤差は変更しない
-//! `.claude/rules/coding-rust.md`）・同じ 3 段階の参照値構築方法（f16 入力を
-//! f32 化 → `matmul_reference_fma` → f16 丸め → f32 化して比較）を使う。
+//! `tests/cpu_metal_f16_tiled_parity.rs`（明示 `TileConfig` 指定の `dispatch_f16_tiled_unverified`）と同じ判定基盤
+//! （`fandhe_ai_backend_cpu::parity::assert_parity`。REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」。
+//! 許容誤差は変更しない `.claude/rules/coding-rust.md`）・同じ 3 段階の参照値構築
+//! （f16 入力を f32 化 → `matmul_reference_fma` → f16 丸め → f32 化して比較）を使う。
 //!
-//! 本ファイルが追加で検証するのは「`dispatch_f16_auto_unverified` が `tile::select`
-//! による動的タイル選択で dispatch した結果が CPU 参照実装と一致すること」
-//! （イシュー #798 受け入れ条件 1・2）であり、`tile::select` の分岐
-//! （縦長・横長・正方立方・準正方大形状長方形・微小形状）を代表する形状を
-//! 選定してケース化する（`crates/backend-metal/src/tile.rs::
-//! select_with_occupancy` 本体コメントの分岐条件と同一）。8 非整列の端数
-//! 形状（`pad8` パディング・アンパディング経路の回帰）と、既存
-//! `dispatch_f16_unverified`（非タイル 8x8。後方互換方針で存置）との直接
-//! 照合ケースも合わせて含む。
+//! 検証するのは、`dispatch_f16_auto_unverified` が `tile::select` による動的タイル選択で dispatch した結果が
+//! CPU 参照実装と一致すること。`tile::select` の分岐（縦長・横長・正方立方・準正方大形状長方形・微小形状）を代表する
+//! 形状をケース化する（`crates/backend-metal/src/tile.rs::select_with_occupancy` の分岐条件と同一）。8 非整列の
+//! 端数形状（`pad8` パディング・アンパディング経路の回帰）と、既存 `dispatch_f16_unverified`（非タイル 8x8。
+//! 後方互換のため存置）との直接照合ケースも含む。
 //!
-//! `gemm_auto_parity.rs`（f32 `dispatch_backend_auto` の対応版）と同じく
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`#![cfg(target_os = "macos")]` ＋ 全ケース `#[ignore]`）。実機アクセス
-//! 不可時は `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture`
-//! の実行を #799 実機セッションへ引き継ぐ（#796 の
-//! `tests/cpu_metal_f16_tiled_parity.rs` 引き継ぎと同一様式）。
+//! `gemm_auto_parity.rs`（f32 `dispatch_backend_auto` の対応版）と同じく macOS 実機（Apple Silicon）でのみ
+//! コンパイル・実行する（`#![cfg(target_os = "macos")]` ＋ 全ケース `#[ignore]`）。実機アクセス不可時は
+//! `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture` の実行を #799 の実機セッションへ引き継ぐ。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture

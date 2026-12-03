@@ -1,21 +1,16 @@
-//! split-K 2 パス GEMM（イシュー #1474。#1516 で `dispatch_auto` へ
-//! 定数ゲート付きで結線済み・既定 ON〈#1515 ADOPT 確定・2026-09-11 ユーザー判断で切替〉）
-//! の AC-1: 同一入力に対する run-to-run の bit 同一を、split 数
-//! 2/4/8/16/32 × `docs/backend-metal-splitk-decision.md` §3 の対象 9 形状
-//! （`(32,32,*)`/`(64,64,*)`/`(128,128,*)`。K=2048/4096/8192）で実機確認
-//! する受け入れテスト。加えて `MetalGemm::new()`（classic 経路）の
-//! 決定性が split-K 実装追加後も非後退のままであることを確認する
-//! （`SPLIT_K_ENABLED=false` の既存経路が定数畳み込みで一切変わらない
-//! 契約。`shaders/gemm.metal` の該当コメント参照）。
+//! split-K 2 パス GEMM（`dispatch_auto` へ定数ゲート付きで結線済み・既定 ON）の AC-1: 同一入力に対する run-to-run の
+//! bit 同一を、split 数 2/4/8/16/32 × `docs/backend-metal-splitk-decision.md` §3 の対象 9 形状
+//! （`(32,32,*)`/`(64,64,*)`/`(128,128,*)`。K=2048/4096/8192）で実機確認する受け入れテスト。加えて
+//! `MetalGemm::new()`（classic 経路）の決定性が split-K 実装追加後も非後退のままであることを確認する
+//! （`SPLIT_K_ENABLED=false` の既存経路が定数畳み込みで一切変わらない契約。`shaders/gemm.metal` の該当コメント参照）。
 //!
-//! いずれのケースも `dispatch_split_k_strided_prepared_with_plan` の
-//! 戻り値が [`fandhe_ai_backend_metal::SplitKRoute::Split`] であることを
-//! assert し、フォールバック（classic 経路）による自明合格を排除する。
+//! いずれのケースも `dispatch_split_k_strided_prepared_with_plan` の戻り値が
+//! [`fandhe_ai_backend_metal::SplitKRoute::Split`] であることを assert し、フォールバック（classic 経路）による
+//! 自明合格を排除する。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される（`tests/gemm_fine_barrier_bit_match.rs` と同じ方針）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub ホステッド・ubuntu-latest）では
+//! `#![cfg(target_os = "macos")]` によりコンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外される
+//! （`tests/gemm_fine_barrier_bit_match.rs` と同じ方針）。
 //!
 //! 実機実行（Apple Silicon 必須）:
 //! ```sh
