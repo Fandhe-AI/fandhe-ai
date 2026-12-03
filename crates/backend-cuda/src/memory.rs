@@ -1,39 +1,23 @@
-//! CUDA バックエンドのメモリ操作（TASK-1.9b・#45）。
+//! CUDA バックエンドのメモリ操作。
 //!
-//! `fandhe_ai_tensor_core::buffer::MemoryOps` の CUDA 実装。既存の GEMM 実装
-//! （`gemm.rs`）に埋め込まれていたホスト⇔デバイス転送（`clone_htod`/
-//! `alloc_zeros`/`clone_dtoh`）を、演算から独立した「確保・転送・解放」
-//! 抽象として切り出す（`docs/public-api-design.md` §4.2）。
+//! `fandhe_ai_tensor_core::buffer::MemoryOps` の CUDA 実装。ホスト⇔デバイス転送を演算から
+//! 独立した「確保・転送・解放」抽象として切り出す（`docs/public-api-design.md` §4.2）。
+//! `CudaMemory` は [`CudaDevice`] の `Arc<CudaStream>` を共有するのみで、`is_culib_present()`
+//! ゲート（`device.rs` 参照）は通過済みの `CudaDevice` を要求することで間接的に共有する。
 //!
-//! `CudaMemory` は [`CudaDevice`] の `Arc<CudaStream>` を共有するのみで、
-//! `CudaDevice::new` が経由する `is_culib_present()` パニック回避ゲート
-//! （`device.rs` モジュールコメント参照）は `CudaMemory::new` 呼び出し
-//! 時点で既に通過済みの `CudaDevice` を要求することで間接的に共有する
-//! （`CudaMemory` 自身は driver API を新たに直接呼ばない）。
+//! 解放は [`CudaSlice`] の `Drop` に一本化する（`CudaSlice<T>` が `Arc<CudaStream>` を co-own し、
+//! `Drop` がストリーム上で `cuMemFreeAsync`/`cuMemFree` を呼ぶ）。明示 `free()` は持たない
+//! （`fandhe_ai_tensor_core::buffer` の「解放方針」と同じ）。[`UnifiedSlice`] も同方針だが
+//! `Drop` は `event.synchronize()` による同期 free。
 //!
-//! 解放は [`CudaSlice`] の `Drop` に一本化する（`cudarc-0.19.8` の
-//! `CudaSlice<T>` は内部で `Arc<CudaStream>` を co-own しており、`Drop`
-//! 実装がストリーム上で `cuMemFreeAsync`/`cuMemFree` を呼ぶ。
-//! `cudarc-0.19.8/src/driver/safe/core.rs` の `impl<T> Drop for
-//! CudaSlice<T>` 参照）。本モジュールは明示 `free()` を持たない
-//! （`fandhe_ai_tensor_core::buffer` モジュールコメント「解放方針」と同じ RAII
-//! 一本化方針）。[`UnifiedSlice`]（下記「配置（managed 拡張）」節）も
-//! 同じ RAII 一本化方針だが、`Drop` の中身が異なる（`event.synchronize()`
-//! による同期 free。`CudaStorage` ドキュメンテーションコメント参照）。
+//! ## 配置（managed 拡張）
 //!
-//! ## 配置（managed 拡張。イシュー #1352）
-//!
-//! `alloc_zeroed`／`upload` が確保する実バッファは、既定では
-//! `cuMemAlloc`（[`CudaSlice`]）だが、`crate::placement::
-//! managed_placement_enabled()` が `true` の opt-in 時は
-//! `cuMemAllocManaged`（[`UnifiedSlice`]）へ切り替わる（DGX Spark GB10
-//! のような物理統合メモリ環境向け。`crate::placement` モジュール冒頭
-//! コメントの契約参照）。`CudaStorage`（crate 内部限定型）がこの 2 配置を
-//! crate 内部で統一的に扱う列挙型で、`CudaArg`／`CudaArgMut` が両配置を
-//! 同一のカーネル起動経路（`PushKernelArg`）へ橋渡しする。既定（フラグ OFF）
-//! では常に `CudaStorage::Device` のみが生成されるため、本イシュー
-//! 導入前との出力 bit 同一性は経路の分岐自体が発生しないことにより
-//! 機構として保証される。
+//! `alloc_zeroed`／`upload` の実バッファは既定では `cuMemAlloc`（[`CudaSlice`]）だが、
+//! `crate::placement::managed_placement_enabled()` が `true` の opt-in 時は `cuMemAllocManaged`
+//! （[`UnifiedSlice`]。DGX Spark GB10 のような物理統合メモリ環境向け。契約は `crate::placement`
+//! 冒頭コメント）へ切り替わる。`CudaStorage`（crate 内部限定型）が 2 配置を統一的に扱い、
+//! `CudaArg`／`CudaArgMut` が同一のカーネル起動経路へ橋渡しする。既定（フラグ OFF）では
+//! `CudaStorage::Device` のみが生成され分岐が発生しないため、出力の bit 同一性は機構として保証される。
 
 use std::any::Any;
 use std::mem::size_of;
@@ -60,57 +44,35 @@ use fandhe_ai_tensor_core::pool::PoolZeroFill;
 
 /// CUDA バッファの具体ハンドル。
 ///
-/// `numel == 0`（空テンソルの契約。`fandhe_ai_tensor_core::buffer` モジュール
-/// コメント参照）では `slice` を `None` とし、`cuMemAlloc` 自体を呼ばない
-/// （一部環境の driver は 0 バイト確保を拒否する。`gemm.rs` の `k == 0`
-/// 早期 return コメントと同じ理由）。`CudaSlice<T>` は `#[derive(Debug)]`
-/// されているため本型も `Debug` を導出できる。
+/// `numel == 0`（空テンソルの契約。`fandhe_ai_tensor_core::buffer` モジュールコメント参照）では
+/// `slice` を `None` とし、`cuMemAlloc` 自体を呼ばない（一部環境の driver は 0 バイト確保を
+/// 拒否する。`gemm.rs` の `k == 0` 早期 return と同じ理由）。
 ///
-/// `_alloc`（[`TrackedAllocation`]）は TASK-14.1b（#175）で追加した。
-/// `slice` より後に宣言しているため、フィールドは宣言順に drop される
-/// Rust の規則により `slice`（`CudaSlice::drop` が `cuMemFreeAsync`／
-/// `cuMemFree` をストリーム上で発行する。モジュール冒頭コメント「解放は
-/// `CudaSlice` の `Drop` に一本化する」参照）の後に `_alloc` が drop
-/// される。`TrackedAllocation::drop` は `slice` の中身を参照せず、確保時に
-/// 記録したバイト数を `AllocationTracker` へ返すだけ（`backend-cpu::
-/// CpuBufferHandle` の `_alloc` と同型のコメント。`memory_stats.rs`
-/// モジュールコメント「トラッカーの共有範囲」参照）であるため、
-/// `cuMemFreeAsync` の実処理が非同期であっても計測上の問題にはならない
-/// （計測は「ハンドル Drop 時点の論理解放」を数える。CPU と同一の
-/// 「確保済みバイト数」セマンティクス）。
-/// `pub(crate)`（イシュー #935・`docs/device-resident-update-design.md`
-/// §3.2 で `ops.rs::CudaBackendOps::sgd_step_device`／`sgd.rs::CudaSgd::run`
-/// が `DeviceBuffer::downcast_handle_mut` 経由で in-place 書き換えを行う
-/// ために `crate::memory::CudaBufferHandle` として参照する必要があり、
-/// 可視性を crate 内に広げた。`backend-cpu::CpuBufferHandle` と同じ判断）。
+/// `_alloc`（[`TrackedAllocation`]）は `slice` より後に宣言しているため、フィールドの drop 順で
+/// `slice`（`CudaSlice::drop` が `cuMemFreeAsync`／`cuMemFree` をストリーム上で発行する）の後に
+/// drop される。`TrackedAllocation::drop` は確保時に記録したバイト数を `AllocationTracker` へ
+/// 返すだけで `slice` を参照しないため、`cuMemFreeAsync` が非同期でも計測上の問題にならない
+/// （計測は「ハンドル Drop 時点の論理解放」を数える。CPU と同じ「確保済みバイト数」セマンティクス）。
+///
+/// `pub(crate)`: `ops.rs::CudaBackendOps::sgd_step_device`／`sgd.rs::CudaSgd::run` が
+/// `DeviceBuffer::downcast_handle_mut` 経由で in-place 書き換えを行うために参照する
+/// （`docs/device-resident-update-design.md` §3.2。`backend-cpu::CpuBufferHandle` と同じ判断）。
 #[derive(Debug)]
 pub(crate) struct CudaBufferHandle {
     pub(crate) storage: Option<CudaStorage>,
     _alloc: TrackedAllocation,
-    /// 確保時点の ordinal 世代（`buffer.rs::DeviceBuffer::generation` と
-    /// 同じ値をハンドル自身にも刻印する。codex-review P0 指摘・PR #1064
-    /// 追補）。`DeviceBuffer::generation` は `PooledMemory`（`tensor-core::
-    /// pool`）がプールから再利用したバッファを新規 `DeviceBuffer::new`
-    /// （既定世代 0）で包み直す際に失われる（`PoolZeroFill::zero_fill`
-    /// は `&mut dyn BufferHandle` のみを受け取り `DeviceBuffer` を経由
-    /// しないため、プール再利用時の世代情報を運ぶ手段が
-    /// `DeviceBuffer::generation` には存在しない）。ハンドル自身に世代を
-    /// 持たせることで、プール経由で再利用されても
-    /// `zero_fill`（本ファイル下部 `PoolZeroFill` 実装）が正しい世代
-    /// 検査を行える。
+    /// 確保時点の ordinal 世代（`buffer.rs::DeviceBuffer::generation` と同じ値）。
+    /// `PooledMemory`（`tensor-core::pool`）がプールから再利用したバッファを新規
+    /// `DeviceBuffer::new`（既定世代 0）で包み直すと `DeviceBuffer::generation` は失われ、
+    /// `PoolZeroFill::zero_fill` は `&mut dyn BufferHandle` のみを受け取るため世代を運べない。
+    /// ハンドル自身に世代を持たせることで、プール再利用時も `zero_fill` が正しい世代検査を行える。
     pub(crate) generation: u64,
-    /// 確保元デバイスの ordinal（イシュー #1349・PR #1390 マージ時是正）。
+    /// 確保元デバイスの ordinal。
     ///
-    /// `Drop` 実装（本モジュール下部）が `context_cache::
-    /// begin_buffer_release` を呼ぶために必要。`storage` が
-    /// `CudaStorage::Device`（[`CudaSlice`]）の場合は `CudaSlice::
-    /// ordinal()` からも取得できるが、`CudaStorage::Managed`
-    /// （[`UnifiedSlice`]。イシュー #1352）は `cudarc` 側に ordinal・
-    /// context への公開アクセサを持たない（`unified_memory.rs` の
-    /// `stream` フィールドは `pub(crate)`）ため、`storage` の variant に
-    /// 依らず共通に扱えるようハンドル自身に ordinal を刻印する
-    /// （`CudaMemory::ordinal` を各構築箇所でそのまま複製するだけの
-    /// 安価な複製。`generation` フィールドと同じ設計判断）。
+    /// `Drop` 実装（本モジュール下部）が `context_cache::begin_buffer_release` を呼ぶために
+    /// 必要。`CudaStorage::Managed`（[`UnifiedSlice`]）は `cudarc` 側に ordinal・context への
+    /// 公開アクセサを持たないため、`storage` の variant に依らず共通に扱えるようハンドル自身に
+    /// ordinal を刻印する（`CudaMemory::ordinal` を各構築箇所で複製するだけの安価な複製）。
     pub(crate) ordinal: usize,
 }
 
@@ -139,35 +101,20 @@ impl BufferHandle for CudaBufferHandle {
     }
 }
 
-/// codex-review P1／P0 再指摘対応（イシュー #1349・PR #1390）: `storage`
-/// フィールドの自然な drop（`cudarc::driver::CudaSlice::drop` が
-/// `cuMemFreeAsync`/`cuMemFree` を、`UnifiedSlice::drop`（イシュー
-/// #1352。`CudaStorage::Managed`）が `event.synchronize()` の後に
-/// `cuMemFree` を、それぞれ自身の `stream` へ直接発行する。本モジュール
-/// 冒頭コメント「解放は `CudaSlice`／`UnifiedSlice` の `Drop` に一本化
-/// する」参照）は `context_cache` の `begin_driver_call`／
-/// `begin_capture_session` 排他機構を一切経由しない。そのため、別
-/// スレッドが `graph::run_captured_sgd_step_segment` で同じ ordinal を
-/// capture 中に本ハンドルが drop されると、その解放操作が capture 中の
-/// 共有ストリームへ意図せず記録されうる（`context_cache::
-/// begin_buffer_release` doc コメント参照）。
+/// `storage` フィールドの自然な drop（`CudaSlice::drop` が `cuMemFreeAsync`/`cuMemFree` を、
+/// `UnifiedSlice::drop`〈`CudaStorage::Managed`〉が `event.synchronize()` の後に `cuMemFree` を、
+/// それぞれ自身の `stream` へ直接発行する）は `context_cache` の `begin_driver_call`／
+/// `begin_capture_session` 排他機構を経由しない。別スレッドが同じ ordinal を
+/// `graph::run_captured_sgd_step_segment` で capture 中にハンドルが drop されると、解放操作が
+/// capture 中の共有ストリームへ記録されうる（`context_cache::begin_buffer_release` の doc 参照）。
 ///
-/// 本 `Drop` はフィールド既定の drop 順序（宣言順。`storage` →
-/// `_alloc`）より**前**に走る（Rust の `Drop::drop` は構造体自身の
-/// コードがフィールドの自動 drop より先に実行される規則）。`storage` が
-/// `Some`（`numel > 0`。`numel == 0` は driver に触れないため対象外。
-/// 構造体 doc コメント参照）の場合のみ、`self.ordinal`（`storage` の
-/// variant に依らずハンドル自身が保持する。フィールド doc コメント
-/// 参照。`CudaStorage::Managed` は `CudaSlice::ordinal()` 相当の公開
-/// アクセサを `cudarc` 側に持たないため、variant 分岐なしで共通に扱う）
-/// で `context_cache::begin_buffer_release` を呼び、返した
-/// [`context_cache::BufferReleaseToken`] を**実際の `storage` の drop
-/// （`cuMemFreeAsync`/`cuMemFree` の発行）が完了するまで**保持する
-/// （P0 再指摘対応: 旧稿は「駐機して戻るだけ」で、戻った直後に別スレッド
-/// が新たな capture を実際に開始できてしまう競合窓があった。
-/// `begin_buffer_release` doc コメント「P0 再修正」参照。トークンを
-/// `storage` の drop より後まで生かすことで、`state.in_flight` 経由の
-/// 排他が実際の解放発行を包み込む）。
+/// 本 `Drop` はフィールドの自動 drop（宣言順 `storage` → `_alloc`）より前に走る。`storage` が
+/// `Some`（`numel > 0`。`numel == 0` は driver に触れないため対象外）の場合のみ、
+/// ハンドル自身が保持する `self.ordinal`（`UnifiedSlice` は `ordinal()` 相当の公開アクセサを
+/// 持たないため variant 分岐なしで共通に扱う）で `context_cache::begin_buffer_release` を呼び、
+/// 返した [`context_cache::BufferReleaseToken`] を**実際の `storage` の drop が完了するまで**
+/// 保持する。トークンを drop より後まで生かすことで、`state.in_flight` 経由の排他が実際の
+/// 解放発行を包み込み、戻った直後に別スレッドが新たな capture を開始する競合窓を塞ぐ。
 impl Drop for CudaBufferHandle {
     fn drop(&mut self) {
         if let Some(storage) = self.storage.take() {
@@ -178,68 +125,34 @@ impl Drop for CudaBufferHandle {
     }
 }
 
-/// `gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs`／
-/// `gemm_mma_tf32x3.rs`／`transpose.rs` のベンチ・診断専用公開 API
-/// （`upload_*`／`alloc_output_*`）が返す生の [`CudaSlice`] を包む薄い
-/// RAII ラッパー（codex-review P0 指摘対応・PR #1390 再々修正）。
+/// `gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs`／`gemm_mma_tf32x3.rs`／`transpose.rs` の
+/// ベンチ・診断専用公開 API（`upload_*`／`alloc_output_*`）が返す生の [`CudaSlice`] を包む薄い RAII ラッパー。
 ///
-/// 型自体は `pub`（`upload_*`／`alloc_output_*` の戻り値の型として
-/// crate 外の呼び出し元〈ベンチ・examples・integration tests〉のシグ
-/// ネチャに現れるため公開が必須）。構築子（`Self::new`）は
-/// `pub(crate)` のまま封じ、crate 外は本クレートが返した値を保持・
-/// 転送・drop することしかできない（未検証の `CudaSlice` を外部から
-/// 差し込んで `ordinal` を偽装する経路を型で排除する。`gemm_mma_tf32x3.
-/// rs::ValidatedTf32x3Inputs` と同じ「フィールド非公開・構築子限定」
-/// 設計判断）。
+/// 型は `pub`（上記 API の戻り値として crate 外のシグネチャに現れるため）。構築子
+/// `Self::new` は `pub(crate)` で封じ、crate 外は返された値の保持・転送・drop しかできない
+/// （未検証の `CudaSlice` を差し込んで `ordinal` を偽装する経路を型で排除する）。
 ///
-/// **背景**: これらの公開 API は `CudaBackendOps`（`ops.rs`）を経由せず
-/// crate 外から直接呼び出せる（`gemm.rs::CudaGemm::upload_f32`
-/// ドキュメンテーションコメント「PyTorch 参照計測」参照）。呼び出し元
-/// （ベンチハーネス・`fresh_overhead_diag_tests.rs` 等の診断テスト）は
-/// 返された `CudaSlice<T>` を複数回の関数呼び出しをまたいで保持し、
-/// 最終的に自身のスコープで drop する。生の `CudaSlice<T>::drop` は
-/// `context_cache::begin_driver_call`／`begin_capture_session` の排他
-/// 機構を一切経由しない（`cudarc` 側の実装であり本クレートが介入
-/// できない。`CudaBufferHandle` ドキュメンテーションコメント「背景」節と
-/// 同型の欠陥）ため、別スレッドが `run_captured_sgd_step_segment` で
-/// 同じ ordinal を実際に driver capture 中に、このラッパーなしで
-/// `CudaSlice` を drop すると、その解放操作が capture 中の共有ストリーム
-/// へ意図せず記録されうる。
+/// **背景**: これらの公開 API は `CudaBackendOps`（`ops.rs`）を経由せず crate 外から直接
+/// 呼べる。生の `CudaSlice<T>::drop` は `context_cache::begin_driver_call`／
+/// `begin_capture_session` の排他機構を経由しないため、別スレッドが同じ ordinal を capture 中に
+/// このラッパーなしで drop すると、解放操作が capture 中の共有ストリームへ記録されうる。
+/// `Drop` は `CudaBufferHandle::drop` と同じ手順（`begin_buffer_release` を呼び、返した
+/// `BufferReleaseToken` を `CudaSlice::drop` の完了まで保持する）を踏む。
 ///
-/// `Drop` 実装は `CudaBufferHandle::drop` と同一の手順（
-/// `context_cache::begin_buffer_release` を呼び、返した
-/// `context_cache::BufferReleaseToken` を実際の `CudaSlice::drop` が
-/// 完了するまで保持する）を踏む。
-///
-/// **公開アクセス面（codex-review P0 再指摘対応・PR #1390 再々々修正）**:
-/// 生の `&CudaSlice<T>`／`&mut CudaSlice<T>` は crate 外へ一切公開しない
-/// （`Deref`／`DerefMut` を実装しない）。理由は 2 つ: (1) 可変参照
-/// （旧 `DerefMut`）を公開すると、`std::mem::swap` 等の安全な操作だけで
-/// 異なる `ordinal`（別 GPU）を持つ 2 つの `GuardedSlice` の間で内部の
-/// `CudaSlice` 実体を交換できてしまう——ラッパー自身の `ordinal`
-/// フィールドは交換されないため、`Drop` 時に実体が実際に存在する GPU と
-/// 異なる GPU の排他トークンで解放が走り、`capture` 中の共有ストリームへ
-/// 誤った解放操作が混入しうる。(2) 不変参照（旧 `Deref`）であっても
-/// `CudaSlice::context()`／`stream()` 等の公開アクセサへ到達でき、
-/// `context_cache::disable_event_tracking()` が前提とする「1 ストリーム
-/// のみ」という不変条件を crate 外から破りうる。
-///
-/// 代わりに、内部の `CudaSlice<T>` へは本クレート内（`pub(crate)`）の
-/// `Self::as_raw`/`Self::as_raw_mut` からのみ到達できる。`gemm.rs`／
-/// `gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs`／
-/// `gemm_mma_tf32x3.rs`／`transpose.rs` の `launch_*`／`download_*` 系
-/// 公開シグネチャ自体を `&GuardedSlice<T>`／`&mut GuardedSlice<T>` を
-/// 受け取る形へ変更し（旧稿の `&CudaSlice<T>`／`&mut CudaSlice<T>` から
-/// 変更）、crate 外からは排他制御を経由する公開 API を通してしか
-/// バッファを渡せない。
+/// **公開アクセス面**: 生の `&CudaSlice<T>`／`&mut CudaSlice<T>` は crate 外へ公開しない
+/// （`Deref`／`DerefMut` を実装しない）。可変参照だと `std::mem::swap` で別 GPU の実体を
+/// 交換でき、`Drop` 時に誤った GPU の排他トークンで解放が走る。不変参照でも
+/// `CudaSlice::context()`／`stream()` へ到達でき、`disable_event_tracking()` が前提とする
+/// 「1 ストリームのみ」を破りうる。内部へは `pub(crate)` の `Self::as_raw`／`Self::as_raw_mut`
+/// からのみ到達する。`gemm.rs` 系・`transpose.rs` の `launch_*`／`download_*` 系の公開シグネチャは
+/// `&GuardedSlice<T>`／`&mut GuardedSlice<T>` を受け取り、crate 外からは排他制御を経由する公開 API を
+/// 通してしかバッファを渡せない。
 #[derive(Debug)]
 pub struct GuardedSlice<T: cudarc::driver::DeviceRepr> {
-    // `ManuallyDrop` で保持する（`Option` は使わない）: `Drop::drop`
-    // 以外の生存区間では常に初期化済みであることを型で保証し、
-    // `Self::as_raw`／`Self::as_raw_mut` が `Option` の取り出し失敗
-    // （`unwrap`/`expect`）で本番経路 panic しうる余地を構造的に排除する
-    // （codex-review P1 指摘対応・PR #1390 再々々修正。coding-rust.md
-    // 「本番経路で unwrap()/expect() を使わない」）。
+    // `ManuallyDrop` で保持する（`Option` は使わない）: `Drop::drop` 以外の生存区間では
+    // 常に初期化済みであることを型で保証し、`Self::as_raw`／`Self::as_raw_mut` が
+    // `Option` の取り出し失敗で本番経路 panic しうる余地を構造的に排除する
+    // （coding-rust.md「本番経路で unwrap()/expect() を使わない」）。
     inner: std::mem::ManuallyDrop<CudaSlice<T>>,
     ordinal: usize,
 }
@@ -658,14 +571,14 @@ pub(crate) fn based_sub_offset(
     base.checked_add(rel).ok_or_else(exceeds)
 }
 
-/// 確保の先頭からの f32 要素 offset を伴う読み取りビュー（#4563・事後監査 P2）。
+/// 確保の先頭からの f32 要素 offset を伴う読み取りビュー。
 ///
 /// cp.async／ベクトル化ロードの整列判定（`tiled_pipeline_offset_aligned`・
-/// `validate_row_kernel_alignment`）は「ビューが確保の先頭から何要素目か」に依存する。従来は呼び出し元が
-/// `(view, offset)` を別々に渡す自己申告だったため、ビューと offset が食い違うと整列判定が実態と
-/// ずれうる。本型はビューを切り出した位置そのものを offset として保持し、**確保そのもの**
-/// （[`Self::whole`]・[`Self::head`]・[`Self::storage`]）または**既存の based ビューからの切り出し**（[`Self::sub`]）からだけ
-/// 作れる。任意の [`CudaArg`] から offset を申告して作るコンストラクタは意図的に置かない。
+/// `validate_row_kernel_alignment`）は「ビューが確保の先頭から何要素目か」に依存する。
+/// `(view, offset)` を呼び出し元が別々に申告するとビューと offset が食い違いうるため、本型は
+/// ビューを切り出した位置そのものを offset として保持し、**確保そのもの**（[`Self::whole`]・
+/// [`Self::head`]・[`Self::storage`]）または**既存の based ビューからの切り出し**（[`Self::sub`]）
+/// からだけ作れる。任意の [`CudaArg`] から offset を申告して作るコンストラクタは意図的に置かない。
 ///
 /// 前提: 確保の先頭は 16 バイト以上に整列している（`cuMemAlloc`／`cuMemAllocAsync`／
 /// `cuMemAllocManaged` は 256 バイト境界。プールのクラスバッファも独立した確保）。したがって
@@ -928,32 +841,21 @@ pub(crate) enum ReadbackDest {
     PrefetchedPretouched,
 }
 
-/// `crates/backend-cuda` の CUDA 実機実測（#1437・GB10）で Layer B
-/// 分離計測（`readout_regression_diag_tests_1436.rs` の 5 腕・単一腕
-/// プロセス分離実行）が事前宣言ゲートを通過したことを確認したうえで
-/// 既定値を `PretouchedFresh` へ切り替える。GB10 実機実測（同一プロセス
-/// 内の腕間汚染を排したプロセス分離実行）: N=1024（legacy 6.06 ms・
-/// borrowed 37.15 ms・pretouched-fresh **2.04 ms**）・N=2048（legacy
-/// 12.15 ms・borrowed 11.32 ms・pretouched-fresh **7.34 ms**）・N=4096
-/// （legacy 48.39 ms・borrowed 29.26 ms・pretouched-fresh 30.37 ms）の
-/// いずれも `PretouchedFresh` が `Fresh`（legacy 相当）を下回るか同水準
-/// であり、後退対象だった N=1024/2048 で大幅改善（受け入れ条件 Gate 1。
-/// 全 N で 0.637〜0.897 倍・PASS）を裏付ける。Gate 2（既存経路の非後退
-/// 目安。≤1.03）は N=1024/2048 でわずかに超過（1.038・1.047）しており
-/// 「後退なし」ではない——`PretouchedFresh` は `host-view-readout`
-/// feature の有効・無効を問わず無条件に既定となるため、`off` 経路にも
-/// 事前フィル費用が一律で乗ることが機構的な説明として整合する。Gate 2
-/// は受け入れ条件自体には含まれず、超過幅が Gate 1 の改善幅より小さい
-/// ことから ADOPT 判断は変更していない。詳細・Layer A（framework-compare
-/// 実践規模）ゲート結果は `docs/perf/cuda-host-view-readout-small-shape-
-/// regression.md` §13 以降（とくに §13.3 の再評価）を参照。
+/// `readback` の既定の宛先確保方式（`PrefetchedPretouched`。opt-out は
+/// env `FANDHE_AI_CUDA_READBACK_DEST=pretouched`）。f32 以外・1 MiB 未満・128 MiB 超・
+/// プール miss は `PretouchedFresh` と同じ処理になる。保持上限は合計 256 MiB・8 エントリ
+/// （凍結定数 `PREFETCH_LIMITS`）で、解放経路は [`release_readback_prefetch`]（REQ-14）。
 ///
-/// イシュー #3227: #3225 の ADOPT 判定（凍結 RULE の逐語適用・GB10・主判定 5 セル ratio 0.41〜0.59・
-/// ガード最大 1.0106・checksum 完全一致。`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §15.2・§15.4）に
-/// 基づき、既定を `PrefetchedPretouched` へ反転した。f32 以外・1 MiB 未満・128 MiB 超・プール miss は
-/// `PretouchedFresh` と同じ処理になる。opt-out は env `FANDHE_AI_CUDA_READBACK_DEST=pretouched`。
-/// 保持上限は合計 256 MiB・8 エントリ（凍結定数 `PREFETCH_LIMITS`）で、解放経路は
-/// [`release_readback_prefetch`]（REQ-14）。
+/// 根拠: GB10 実機のプロセス分離計測（legacy／borrowed／pretouched-fresh）で、N=1024 は 6.06／37.15／
+/// **2.04** ms、N=2048 は 12.15／11.32／**7.34** ms、N=4096 は 48.39／29.26／30.37 ms となり、
+/// `PretouchedFresh` は後退対象だった N=1024/2048 を `Fresh` より大幅に改善した（Gate 1 PASS。
+/// 全 N で 0.637〜0.897 倍）。#3225 の ADOPT 判定（凍結 RULE の逐語適用・主判定 5 セル ratio
+/// 0.41〜0.59・ガード最大 1.0106・checksum 完全一致）で既定を `PrefetchedPretouched` へ反転した。
+/// 一方 Gate 2（既存経路の非後退目安 ≤1.03）は N=1024/2048 でわずかに超過する（1.038・1.047）。`PretouchedFresh` は `host-view-readout`
+/// の有無を問わず既定となり、`off` 経路にも事前フィル費用が乗るためで、Gate 2 は受け入れ条件に
+/// 含まれず超過幅も Gate 1 の改善幅より小さいため ADOPT とした。詳細は
+/// `docs/perf/cuda-host-view-readout-small-shape-regression.md` §13.3 と
+/// `docs/perf/cuda-gemm-reuse-phase-breakdown.md` §15.2・§15.4。
 pub(crate) const READBACK_DEST: ReadbackDest = ReadbackDest::PrefetchedPretouched;
 
 /// [`ReadbackDest::PretouchedFresh`] が要求する「非ゼロ事前タッチ値」を
@@ -1113,39 +1015,27 @@ pub(crate) fn pretouched_host_vec<T: ReadbackSentinel>(numel: usize) -> Vec<T> {
     vec![T::SENTINEL; numel]
 }
 
-/// カーネル起動直後の都度 `synchronize()` を除去した非同期実行契約
-/// （イシュー #1013・`docs/backend-cuda-async-execution-design.md` §3〜
-/// §4）の下で、ホストへ結果を読み戻す全ての readback 経路が共有する
-/// 唯一の同期点。`clone_dtoh`／`memcpy_dtoh` は `cuMemcpyDtoHAsync` を
-/// 発行する非同期コピー（`cudarc-0.19.8` `core.rs::memcpy_dtoh`）のため、
-/// 呼び出し直後にホスト側データが確定していることを保証するには
-/// D2H コピー → `synchronize` の順が必須（逆順ではコピー自体の完了を
-/// 待てない）。起動元のカーネルが `unsafe { stream.launch(..) }` を
-/// 経て投入した非同期作業も、同一ストリーム上の FIFO 順序保証により
-/// 本関数の `synchronize` で合わせて完了が確定する（`CudaDevice` は
-/// ordinal ごとに単一ストリームを共有する。設計文書 §3「実行モデル」）。
-/// `download_inner`（本ファイル）・`gemm.rs`／`gemm_wmma.rs`／
-/// `gemm_mma.rs`／`gemm_mma_tf32.rs` の `download_f32`／`download_f16`・
-/// 各演算のホスト `Tensor` 返却ラッパーはすべて本関数を経由し、
-/// 「同期点は D2H 境界のみ」という契約を単一箇所に集約する。
+/// ホストへ結果を読み戻す全ての readback 経路が共有する唯一の同期点（カーネル起動直後の
+/// 都度 `synchronize()` を除いた非同期実行契約。`docs/backend-cuda-async-execution-design.md`
+/// §3〜§4）。`clone_dtoh`／`memcpy_dtoh` は `cuMemcpyDtoHAsync` を発行する非同期コピーの
+/// ため、D2H コピー → `synchronize` の順が必須（逆順ではコピー自体の完了を待てない）。
+/// 起動元カーネルの非同期作業も、同一ストリームの FIFO 順序により本関数の `synchronize` で
+/// 完了が確定する（`CudaDevice` は ordinal ごとに単一ストリームを共有する。設計文書 §3）。
+/// `download_inner`・`gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs` の
+/// `download_f32`／`download_f16`・各演算のホスト `Tensor` 返却ラッパーはすべて本関数を経由し、「同期点は D2H 境界のみ」という契約を単一箇所に集約する。
 ///
-/// 宛先確保方式は [`READBACK_DEST`]（[`ReadbackDest`]）で切り替わる
-/// （イシュー #1437）。既定は #3227 以降 `PrefetchedPretouched`（#1437 の時点では `PretouchedFresh`）であり、`host-view-readout`
-/// feature の有効・無効に関わらず本関数の全呼び出し（`off`／`on` 両方の
-/// 経路）が同じ既定値を通る（`ReadbackDest` の選択はこの feature flag
-/// に連動しない）。返す `Vec` の内容は `Fresh` と bit 同一だが、宛先を
-/// `SENTINEL` で事前に埋めるぶんの費用が全呼び出しに一律で乗るため、
-/// `off` 経路（`host-view-readout` 無効時）の性能も本イシューの前後で
-/// 完全に不変とは限らない（実測・評価は
-/// `docs/perf/cuda-host-view-readout-small-shape-regression.md` §13.3
-/// を参照）。
+/// 宛先確保方式は [`READBACK_DEST`]（[`ReadbackDest`]）で切り替わる。既定は
+/// `PrefetchedPretouched` で、`host-view-readout` feature の有無に関わらず全呼び出しが
+/// 同じ既定値を通る。返す `Vec` の内容は `Fresh` と bit 同一だが、宛先を `SENTINEL` で
+/// 事前に埋める費用が全呼び出しに一律で乗るため、`off` 経路の性能も不変とは限らない
+/// （実測・評価は `docs/perf/cuda-host-view-readout-small-shape-regression.md` §13.3）。
 pub(crate) fn readback<T, Src>(stream: &Arc<CudaStream>, dev: &Src) -> Result<Vec<T>, CudaError>
 where
     T: ReadbackSentinel,
     Src: DevicePtr<T>,
 {
     // 宛先方式は `readback_policy::current_dest()`（テスト override > env
-    // `FANDHE_AI_CUDA_READBACK_DEST` > `READBACK_DEST`。既定は #3227 で `PrefetchedPretouched`。#2108）。
+    // `FANDHE_AI_CUDA_READBACK_DEST` > `READBACK_DEST`。既定は `PrefetchedPretouched`）。
     readback_with(stream, dev, crate::readback_policy::current_dest())
 }
 
@@ -1180,8 +1070,8 @@ where
         ReadbackDest::PrefetchedPretouched => T::readback_prefetched(stream, dev),
     };
     let out = res?;
-    // D2H 計数は全宛先方式の共通出口で 1 回だけ行う（イシュー #3224。以前は gemm.rs の
-    // 一部経路でのみ数えていたため、先読み既定 ON の readback で `d2h_calls` が 0 のままだった）。
+    // D2H 計数は全宛先方式の共通出口で 1 回だけ行う（一部経路でのみ数えると、先読み既定 ON の
+    // readback で `d2h_calls` が 0 のままになる）。
     crate::gemm::diag_count_readback(numel * std::mem::size_of::<T>());
     Ok(out)
 }
@@ -1373,9 +1263,8 @@ fn checked_numel(shape: &[usize]) -> Result<usize, CudaError> {
 /// `CudaError::Driver` は `clone_htod`/`clone_dtoh`（`upload`/`download`）
 /// と `alloc_zeros`（`alloc_zeroed`）の両方から生じうるが、同じ
 /// `driver::result::DriverError` にラップされ区別できないため、
-/// `alloc_zeroed` 側は本関数を使わず `map_cuda_alloc_error` を使う
-/// （Bugbot 指摘: `alloc_zeros` 失敗が `TransferFailed` に化けていた
-/// バグの修正）。`CudaError` は `#[non_exhaustive]` のため、将来の
+/// `alloc_zeroed` 側は本関数を使わず `map_cuda_alloc_error` を使う。`CudaError` は
+/// `#[non_exhaustive]` のため、将来の
 /// variant 追加に対しても構造上フォールバックできるよう
 /// `KernelLaunchFailed` を wildcard の受け皿とする（`Compile`/
 /// `TensorCoreUnsupported` はこのモジュールの呼び出し経路からは発生
@@ -1412,25 +1301,18 @@ fn map_cuda_alloc_error(err: CudaError) -> BackendError {
 }
 
 impl CudaMemory {
-    /// managed 配置 opt-in（`crate::placement::managed_placement_enabled()`）
-    /// が要求されている場合の driver 呼び出し前 fail-closed 事前検査
-    /// （イシュー #1352。`crate::error::CudaError::ManagedMemoryUnsupported`
-    /// ドキュメンテーションコメント参照）。
+    /// managed 配置 opt-in（`crate::placement::managed_placement_enabled()`）が要求されている
+    /// 場合の driver 呼び出し前 fail-closed 事前検査（`crate::error::CudaError::
+    /// ManagedMemoryUnsupported` の doc 参照）。
     ///
-    /// **呼び出し契約**: 本関数は呼び出し元が既に `placement::
-    /// managed_placement_enabled()` を読んで managed 分岐へ入った後にのみ
-    /// 呼び出すこと（`alloc_zeroed_inner`／`upload_inner` 参照）。ここで
-    /// フラグを再読しない（codex-review 指摘。PR #1395）: フラグはプロセス
-    /// グローバル（`AtomicBool` 等）であり、外側の分岐判定と本関数呼び出し
-    /// の間に別スレッドが OFF へ変更すると、再読した場合は
-    /// `enabled() && !managed_supported` が短絡評価で `false` になり
-    /// `managed_supported == false`（非対応デバイス）でも検査を素通りして
-    /// `alloc_unified` に到達してしまう（MANAGED_MEMORY=1・
-    /// CONCURRENT_MANAGED_ACCESS=0 のデバイスで安全条件を満たさないまま
-    /// 確保する fail-open バグ）。よってここでは呼び出し元が確定させた
-    /// 分岐に従い `self.managed_supported` のみを無条件に検査する
-    /// （flag が OFF の間は本関数自体が呼ばれない設計のため、
-    /// `managed_placement_enabled()` の値に依存しない）。
+    /// **呼び出し契約**: 呼び出し元が既に `placement::managed_placement_enabled()` を読んで
+    /// managed 分岐へ入った後にのみ呼ぶこと（`alloc_zeroed_inner`／`upload_inner` 参照）。
+    /// ここでフラグを再読しない: フラグはプロセスグローバルで、外側の分岐判定と本関数の間に
+    /// 別スレッドが OFF へ変えると、再読した場合は `enabled() && !managed_supported` が短絡で
+    /// `false` になり、非対応デバイスでも検査を素通りして `alloc_unified` に到達する
+    /// （MANAGED_MEMORY=1・CONCURRENT_MANAGED_ACCESS=0 のデバイスで安全条件を満たさずに
+    /// 確保する fail-open）。よって呼び出し元が確定させた分岐に従い `self.managed_supported`
+    /// のみを無条件に検査する。
     fn check_managed_placement_supported(&self) -> Result<(), CudaError> {
         if !self.managed_supported {
             return Err(CudaError::ManagedMemoryUnsupported {
@@ -1447,11 +1329,8 @@ impl CudaMemory {
 
     fn alloc_zeroed_inner(&self, shape: &[usize]) -> Result<DeviceBuffer<f32>, CudaError> {
         let numel = checked_numel(shape)?;
-        // イシュー #1013 設計文書 §9 item 7: 確保時点の ordinal 世代を
-        // 先に確定させ、`DeviceBuffer`（`new_with_generation`）と
-        // `CudaBufferHandle`（`generation` フィールド。codex-review P0
-        // 指摘・PR #1064 追補。`CudaBufferHandle` ドキュメンテーション
-        // コメント参照）の両方へ同じ値を刻印する。
+        // 確保時点の ordinal 世代を先に確定させ、`DeviceBuffer`（`new_with_generation`）と
+        // `CudaBufferHandle`（`generation` フィールド）の両方へ同じ値を刻印する。
         let generation = context_cache::current_generation(self.ordinal);
         // 計測（`TrackedAllocation::new`）は確保成功後に行う。確保が
         // 失敗しうる `?` の前でカウントすると、失敗した確保が一時的に
@@ -1603,7 +1482,7 @@ impl CudaMemory {
     ///
     /// - 宛先を pinned にするのは、pageable な `Vec` への `memcpy_dtoh` はドライバ内でホスト側の
     ///   待ちが発生しうり、「全読み出しを発行してから 1 回だけ待つ」契約を診断カウンタ
-    ///   （明示の `stream.synchronize()` だけを数える）で検証できなくなるため（PR #4470 レビュー指摘）
+    ///   （明示の `stream.synchronize()` だけを数える）で検証できなくなるため
     /// - `Managed` 配置も `DevicePtr` として同じ `memcpy_dtoh` で読む。`UnifiedSlice::as_slice` を
     ///   バッファごとに呼ぶ経路（内部で `event.synchronize()`）を通らず、共通の完了点 1 回に収める
     /// - 発行後は成功・失敗のどの経路でも完了同期を通すまで staging を解放しない。同期自体が失敗した
@@ -1777,24 +1656,16 @@ impl CudaMemory {
         context_cache::observe_cuda_result(self.ordinal, &token, f()).map_err(map)
     }
 
-    /// [`MemoryOps::with_host_view`]（`Device` 配置分岐）が使うホスト
-    /// ステージングキャッシュから既存エントリを取り出す（イシュー #1336・
-    /// codex-review／Cursor Bugbot 指摘対応）。`self.host_staging` の
-    /// Mutex poison は `static_cuda_memory`（`ops.rs`）と同じ fail-closed
-    /// 方針で `BackendError::DeviceUnavailable` へ変換する（本番経路で
-    /// `unwrap`／`expect` を使わない。`.claude/rules/coding-rust.md`）。
-    /// ロック保持区間はキャッシュの `take` 呼び出しのみに限定し
-    /// （`crate::host_staging` モジュールコメント「ロック方針」節）、
-    /// キャッシュ miss 時の新規確保（`HostStaging::alloc`。`Pinned`
-    /// 種別では driver 呼び出し `alloc_pinned` を伴う）は本メソッドでは
-    /// 行わず、呼び出し元（`with_host_view`／`with_host_view_using_kind`）
-    /// が `with_driver_call`（poison／世代検査境界）の内側で行う。
-    /// 従来はこの alloc をロック解放直後・`with_driver_call` の外側で
-    /// 行っていたため、poison 済み・旧世代の ordinal でも `alloc_pinned`
-    /// が素通りで実行され、確保時の sticky エラーも `observe_cuda_result`
-    /// を経ず ordinal が poison されない欠陥があった（返り値を
-    /// `(Option<HostStaging>, HostStagingKind)` へ変更し、alloc の要否
-    /// 判定と実行を境界の内側へ委ねる）。
+    /// [`MemoryOps::with_host_view`]（`Device` 配置分岐）が使うホストステージングキャッシュから
+    /// 既存エントリを取り出す。`self.host_staging` の Mutex poison は `static_cuda_memory`
+    /// （`ops.rs`）と同じ fail-closed 方針で `BackendError::DeviceUnavailable` へ変換する
+    /// （本番経路で `unwrap`／`expect` を使わない。`.claude/rules/coding-rust.md`）。
+    /// ロック保持区間はキャッシュの `take` のみに限定し（`crate::host_staging` モジュール
+    /// コメント「ロック方針」節）、キャッシュ miss 時の新規確保（`HostStaging::alloc`。`Pinned`
+    /// では driver 呼び出し `alloc_pinned` を伴う）は呼び出し元（`with_host_view`／
+    /// `with_host_view_using_kind`）が `with_driver_call`（poison／世代検査境界）の内側で行う。
+    /// 境界の外で alloc すると、poison 済み・旧世代の ordinal でも `alloc_pinned` が素通りし、
+    /// 確保時の sticky エラーが `observe_cuda_result` を経ず ordinal が poison されない。
     fn take_cached_staging(
         &self,
         numel: usize,
@@ -1888,13 +1759,8 @@ impl CudaMemory {
     }
 
     /// **`internal-diagnostics` feature（既定 off）限定の診断専用入口**。
-    /// イシュー #1336 codex-review 指摘の経緯: 当時の本番既定
-    /// `host_staging::HOST_STAGING_KIND` は `Pageable` に固定されて
-    /// おり、`Pinned`（page-locked・WRITECOMBINED）経路は実機テスト・
-    /// `Pageable` との A/B 比較のいずれからも到達できていなかった。
-    /// 現在は本番既定が `Pinned`（イシュー #1478）であるため、本
-    /// メソッドは主に `Pageable`（切替前既定）を明示選択して A/B 比較
-    /// する用途で使う。本メソッドは
+    /// 本番既定は `Pinned`（page-locked・WRITECOMBINED）のため、主に `Pageable` を
+    /// 明示選択して A/B 比較する用途で使う。本メソッドは
     /// [`MemoryOps::with_host_view`]（`Device` 配置分岐）と同じ D2H・
     /// `f` 呼び出し手順を踏みつつ、`self.host_staging`（本番既定種別で
     /// 固定された共有キャッシュ）を経由せず、呼び出しごとに指定
@@ -1924,11 +1790,9 @@ impl CudaMemory {
         let numel = slice.len();
         let generation = buffer.generation();
         let ctx = self.stream.context();
-        // codex-review 指摘対応: `HostStaging::alloc`（`Pinned` では
-        // driver 呼び出し `alloc_pinned` を伴う）・D2H・`as_slice()`
-        // （`Pinned` 側は内部で `event.synchronize()`）・`f` 呼び出しの
-        // 全てを `with_driver_call`（poison／世代検査境界）の内側で行う
-        // （`take_cached_staging` ドキュメンテーションコメント参照。
+        // `HostStaging::alloc`（`Pinned` では driver 呼び出し `alloc_pinned` を伴う）・D2H・
+        // `as_slice()`（`Pinned` 側は内部で `event.synchronize()`）・`f` 呼び出しの全てを
+        // `with_driver_call`（poison／世代検査境界）の内側で行う（`take_cached_staging` 参照。
         // 本メソッドはキャッシュを経由しないため、常に新規確保する）。
         self.with_driver_call(&[generation], map_cuda_error, || {
             let mut staging = HostStaging::alloc(kind, ctx, numel)?;
@@ -1964,14 +1828,9 @@ impl MemoryOps for CudaMemory {
         if buffer.downcast_handle::<CudaBufferHandle>().is_none() {
             return Err(BackendError::DeviceMismatch);
         }
-        // ハンドル型（CudaBufferHandle）が一致しても、複数 GPU 環境では
-        // 別 ordinal 上で確保された `CudaSlice` を受理してしまいうる
-        // （`CudaBufferHandle` 自体は ordinal を保持しないため、型検査
-        // だけでは他デバイス由来のバッファを判別できない）。`self.ordinal`
-        // と `buffer.device()` の ordinal が一致することを、実際の
-        // driver API 呼び出し（`clone_dtoh`）の前に検証する
-        // （Bugbot 指摘: device ordinal 不一致が無視され誤ったストリーム
-        // 上でコピーが実行されうるバグの修正）。
+        // ハンドル型が一致しても、`CudaBufferHandle` は ordinal を保持しないため複数 GPU
+        // 環境では他 ordinal 上の `CudaSlice` を受理しうる。`self.ordinal` と
+        // `buffer.device()` の ordinal の一致を、driver API 呼び出し（`clone_dtoh`）の前に検証する。
         if buffer.device() != Device::Cuda(self.ordinal) {
             return Err(BackendError::DeviceMismatch);
         }
@@ -2094,39 +1953,24 @@ impl MemoryOps for CudaMemory {
         })
     }
 
-    /// [`MemoryOps::with_host_view`] の CUDA 実装（イシュー #1336）。
+    /// [`MemoryOps::with_host_view`] の CUDA 実装。
     ///
-    /// 既定実装（`tensor_core::buffer` モジュールの同トレイト
-    /// ドキュメンテーションコメント「デフォルト実装」節）は毎回
-    /// `download`（`readback` 経由で D2H 宛先を都度新規確保）を経由する
-    /// ため、`docs/perf/cuda-large-buffer-percall-alloc-transfer-
-    /// threshold.md` が実測した 31→32 MiB 段差の対象になりうる。本実装は
-    /// `handle.storage` の配置ごとに以下へ分岐する:
+    /// 既定実装は毎回 `download`（D2H 宛先を都度新規確保）を経由し、
+    /// `docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` が実測した
+    /// 31→32 MiB 段差の対象になりうる。本実装は `handle.storage` の配置で分岐する。
     ///
     /// - `None`（空テンソル）: `f(&[])`（FFI を呼ばない）。
-    /// - `Managed`: `host_view_managed` へ委譲し、`UnifiedSlice::
-    ///   as_slice()` の借用をコピーなしでそのまま渡す（`download` が
-    ///   `to_vec()` するのと異なり、managed 配置本来のゼロコピー特性を
-    ///   保つ）。
-    /// - `Device`: `crate::host_staging`（形状ごとに再利用するホスト
-    ///   ステージングバッファ）から取得・確保・`memcpy_dtoh` で D2H・
-    ///   `synchronize`・`f` 呼び出しまでを `with_driver_call`（poison／
-    ///   世代検査境界）の内側で行う。キャッシュ miss 時の新規確保
-    ///   （`HostStaging::alloc`。`Pinned` 種別では driver 呼び出し
-    ///   `alloc_pinned` を伴う）も同境界の内側で行い（`Self::
-    ///   take_cached_staging` ドキュメンテーションコメント参照。
-    ///   codex-review／Cursor Bugbot 指摘対応）、poison 済み・旧世代の
-    ///   ordinal に対して driver 操作が素通りで実行されることを防ぐ。
-    ///   使用後は成功・失敗いずれの経路でも `Self::return_staging` で
-    ///   キャッシュへ返却する（失敗時に返却したバッファの内容は不定
-    ///   だが、次回の `memcpy_dtoh` が呼び出し前に全域を上書きする
-    ///   ため安全。`crate::host_staging::HostStaging::alloc` の SAFETY
-    ///   コメント参照）。
+    /// - `Managed`: `host_view_managed` へ委譲し、`UnifiedSlice::as_slice()` の借用を
+    ///   コピーなしで渡す（managed 配置本来のゼロコピー特性を保つ）。
+    /// - `Device`: `crate::host_staging` のホストステージングバッファの取得・確保・
+    ///   `memcpy_dtoh`・`synchronize`・`f` 呼び出しを `with_driver_call`（poison／世代検査
+    ///   境界）の内側で行う。キャッシュ miss 時の新規確保も同境界の内側（`Self::
+    ///   take_cached_staging` 参照）。使用後は成功・失敗いずれの経路でも
+    ///   `Self::return_staging` で返却する（失敗時の内容は不定だが、次回の `memcpy_dtoh` が
+    ///   全域を上書きするため安全。`crate::host_staging::HostStaging::alloc` の SAFETY 参照）。
     ///
-    /// 同期契約は `download`（`Self::download_inner`）と同一
-    /// （`with_driver_call` を唯一の driver 呼び出し境界とし、
-    /// `buffer.generation()` を検査対象へ渡す。イシュー #1013 設計文書
-    /// §9 item 7）。
+    /// 同期契約は `download`（`Self::download_inner`）と同一（`with_driver_call` を唯一の
+    /// driver 呼び出し境界とし、`buffer.generation()` を検査対象へ渡す）。
     fn with_host_view(
         &self,
         buffer: &DeviceBuffer<f32>,
@@ -2139,15 +1983,10 @@ impl MemoryOps for CudaMemory {
             return Err(BackendError::DeviceMismatch);
         }
         match &handle.storage {
-            // 空バッファ（`storage == None`）でも FFI を伴わない
-            // クロージャとして `with_driver_call` を経由させる
-            // （codex-review 指摘 P0: 従来は `with_driver_call` を
-            // 素通りしていたため、`Poisoned`／`Retiring` 状態や
-            // invalidate 後の旧世代バッファに対しても無条件でクロー
-            // ジャが実行され、`download` 経由に存在する fail-closed な
-            // poison／世代検査を迂回できてしまっていた）。内部では
-            // driver 呼び出しを一切行わず `f(&[])` を実行するだけだが、
-            // `begin_driver_call` による検査は他分岐と同じく必ず通す。
+            // 空バッファ（`storage == None`）でも FFI を伴わないクロージャとして
+            // `with_driver_call` を経由させる。`Poisoned`／`Retiring` 状態や invalidate 後の
+            // 旧世代バッファにも `download` と同じ fail-closed な poison／世代検査を
+            // 適用するため（driver 呼び出しは行わず `f(&[])` を実行するだけ）。
             None => self.with_driver_call(&[buffer.generation()], map_cuda_error, || {
                 f(&[]);
                 Ok(())
@@ -2163,37 +2002,18 @@ impl MemoryOps for CudaMemory {
                 let (cached, kind) = self.take_cached_staging(numel, generation)?;
                 let mut staging_slot = cached;
                 let ctx = self.stream.context();
-                // codex-review／Cursor Bugbot 指摘対応（イシュー #1336）:
-                // キャッシュ miss 時の新規確保（`HostStaging::alloc`。
-                // `Pinned` では driver 呼び出し `alloc_pinned` を伴う）・
-                // D2H・`as_slice()`（`Pinned` 側は内部で
-                // `event.synchronize()`）・`f` 呼び出しを、poison／世代
-                // 検査境界（`with_driver_call`）の内側へ移した（従来は
-                // alloc が境界の外側〈`take_or_alloc_staging`〉で行われ、
-                // `as_slice()`／`f` 呼び出しも境界の外側で行われていた
-                // ため、poison 済み・旧世代の ordinal でも driver 操作が
-                // 素通りで実行され得た）。`staging_slot`（`Option<
-                // HostStaging>`）は closure に可変参照で捕捉され、
-                // 成功時は必ず `Some` のまま closure を抜けるため、
-                // 成功・失敗いずれの経路でも使用後にキャッシュへ返却
-                // できる（`Managed`／`None` 分岐と同じく `f` を境界の
-                // 内側で呼ぶ設計に統一）。
+                // キャッシュ miss 時の新規確保（`HostStaging::alloc`。`Pinned` では driver 呼び出し
+                // `alloc_pinned` を伴う）・D2H・`as_slice()`（`Pinned` 側は内部で
+                // `event.synchronize()`）・`f` 呼び出しは、poison／世代検査境界
+                // （`with_driver_call`）の内側で行う（境界の外だと poison 済み・旧世代の
+                // ordinal でも driver 操作が素通りする）。`staging_slot` は closure に可変参照で
+                // 捕捉され、成功時は必ず `Some` のまま抜けるため、成功・失敗いずれの経路でも
+                // 使用後にキャッシュへ返却できる。
                 let copy_result = self.with_driver_call(&[generation], map_cuda_error, || {
-                    // codex-review 指摘（イシュー #1336・PR #1408）: 以前は
-                    // `if staging_slot.is_none() { staging_slot = Some(..) }`
-                    // で `Some` を保証したあと `staging_slot.as_mut().expect(..)`
-                    // で取り出していたが、本番経路の `panic` 系 API 使用は
-                    // `.claude/rules/coding-rust.md`「エラーは型付きエラーと
-                    // し、本番経路で `unwrap()` / `expect()` を使わない」で
-                    // 禁止されている。`staging_slot.take()` で所有権ごと取り
-                    // 出し、`None` なら新規 `alloc` した値をそのまま使う形へ
-                    // 変えることで、`Option` を再度覗いて取り出す
-                    // （＝ `.expect()` が必要になる）分岐そのものを無くす。
-                    // クロージャの最後で `staging_slot` へ書き戻すため、
-                    // 成功・失敗いずれの経路でも `?` による早期 return 時点
-                    // までに確保できていれば呼び出し元の返却キャッシュ処理
-                    // （下の `if let Some(staging) = staging_slot`）は従来と
-                    // 同じく機能する。
+                    // `staging_slot.take()` で所有権ごと取り出し、`None` なら新規 `alloc` した値を
+                    // 使う（本番経路で `expect()` を使わない。`.claude/rules/coding-rust.md`）。
+                    // クロージャの最後で `staging_slot` へ書き戻すため、`?` による早期 return
+                    // 時点までに確保できていれば、呼び出し元の返却キャッシュ処理が機能する。
                     let mut staging = match staging_slot.take() {
                         Some(staging) => staging,
                         None => HostStaging::alloc(kind, ctx, numel)?,
@@ -2220,19 +2040,13 @@ impl MemoryOps for CudaMemory {
 
 impl CudaMemory {
     /// **`internal-diagnostics` feature（既定 off）限定の診断専用入口**。
-    /// イシュー #1353（codex-review 指摘）: `download()`（`MemoryOps` 実装。
-    /// 本ファイル上部）は managed 配置でも `host_readback` が
-    /// `UnifiedSlice::as_slice().to_vec()` で通常ホストメモリへコピーして
-    /// から `Tensor` を返すため、`tests/managed_placement_bandwidth_
-    /// real_device.rs` が測っていた「readback」区間はこのコピー後の
-    /// 通常 `Vec<f32>` を読むだけになり、managed ページへの CPU 直接
-    /// アクセス帯域を計測できていなかった。本関数は `UnifiedSlice::
-    /// as_slice()` が返す借用スライスを**コピーせずそのまま**逐次合計
-    /// して読み取り時間（秒）を返すことで、managed ページ自体への CPU
-    /// アクセス帯域を計測可能にする。同期契約は `host_readback` と同一
-    /// （`stream.synchronize()` を先に呼ぶ理由は同関数のドキュメンテー
-    /// ションコメント参照）。`Device`（device-only）配置のバッファは
-    /// ホストから直接アクセス可能なアドレスを持たないため
+    /// `download()`（`MemoryOps` 実装）は managed 配置でも `host_readback` が
+    /// `UnifiedSlice::as_slice().to_vec()` で通常ホストメモリへコピーしてから
+    /// `Tensor` を返すため、managed ページへの CPU 直接アクセス帯域を測れない。
+    /// 本関数は借用スライスを**コピーせずそのまま**逐次合計して読み取り時間（秒）を
+    /// 返し、その帯域を計測可能にする。同期契約は `host_readback` と同一
+    /// （`stream.synchronize()` を先に呼ぶ理由は同関数の doc 参照）。`Device`
+    /// （device-only）配置のバッファはホストから直接アクセスできないため
     /// `BackendError::Unsupported` を返す。
     #[cfg(feature = "internal-diagnostics")]
     pub fn measure_managed_direct_read_seconds(
@@ -2284,26 +2098,17 @@ impl PoolZeroFill for CudaMemory {
         let Some(cuda_handle) = handle.as_any_mut().downcast_mut::<CudaBufferHandle>() else {
             return Err(BackendError::DeviceMismatch);
         };
-        // `CudaBufferHandle::generation`（確保時点に刻印済み。
-        // `CudaBufferHandle` ドキュメンテーションコメント参照）を通常経路
-        // と同じ generation 検査へ渡す（codex-review P0 指摘・PR #1064
-        // 追補・`memory.rs:348` 相当: `PoolZeroFill::zero_fill` は
-        // `MemoryOps::{alloc_zeroed,upload,download}` と異なり
-        // `with_driver_call` の外側で `self.stream.memset_zeros` を直接
-        // 呼んでいたため、(a) poison 済み ordinal でもプール再利用時に
-        // 拒否されない (b) ここで初めて観測しうる sticky
-        // `DriverError` が `observe_cuda_result` に渡らない (c)
-        // `invalidate` 後の旧世代 allocation の世代検査もない、という
-        // fail-closed 状態機械の迂回経路になっていた）。
+        // `CudaBufferHandle::generation`（確保時点に刻印済み）を通常経路と同じ
+        // generation 検査へ渡す。`zero_fill` は `with_driver_call` の外で
+        // `memset_zeros` を呼ぶため、検査を通さないと poison 済み ordinal の拒否・
+        // sticky `DriverError` の観測・旧世代 allocation の検査が迂回される
+        // （fail-closed 状態機械の迂回経路になる）。
         let generation = cuda_handle.generation;
-        // 空ハンドル（`numel == 0`）は `pool.rs::PooledMemory::alloc_zeroed`
-        // が空テンソル契約によりそもそもプールを介さない経路で扱うため
-        // 到達しない想定だが、`CudaBufferHandle::slice` が `None` の場合に
-        // 備えて no-op として安全に振る舞う（`buffer.rs` モジュールコメント
-        // 「空テンソルの契約」と同じ扱い）。空入力の早期 return でも
-        // poison・世代検査は fail-closed に行う（`ops.rs::
-        // gemm_resident_rhs`／`gemm_resident_lhs` の空 shape 早期 return
-        // と同じ方針。codex-review P1 指摘・PR #1064 追補）。
+        // 空ハンドル（`numel == 0`）は `pool.rs::PooledMemory::alloc_zeroed` が空テンソル
+        // 契約によりプールを介さないため到達しない想定だが、`slice` が `None` の場合は
+        // no-op として安全に振る舞う。空入力の早期 return でも poison・世代検査は
+        // fail-closed に行う（`ops.rs::gemm_resident_rhs`／`gemm_resident_lhs` の空 shape
+        // 早期 return と同じ方針）。
         let Some(storage) = cuda_handle.storage.as_mut() else {
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
@@ -2464,10 +2269,9 @@ mod tests {
 
     #[test]
     fn map_cuda_alloc_error_labels_driver_failure_as_allocation_failed() {
-        // `alloc_zeros` の失敗（`CudaError::Driver`）は、転送系の
-        // `map_cuda_error`（`TransferFailed` にマップする）ではなく
-        // `map_cuda_alloc_error` で `DeviceAllocationFailed` にマップ
-        // されるべきことを検証する（Bugbot 指摘の再発防止）。
+        // `alloc_zeros` の失敗（`CudaError::Driver`）は、転送系の `map_cuda_error`
+        // （`TransferFailed`）ではなく `map_cuda_alloc_error` で
+        // `DeviceAllocationFailed` にマップされるべきことを検証する。
         //
         // `cudarc::driver::result::DriverError` を直接構築する公開 API が
         // ないため、`CudaError::InvalidShape` 経由で `map_cuda_alloc_error`
@@ -2544,10 +2348,9 @@ mod tests {
 
     #[test]
     fn download_rejects_mismatched_device_ordinal() {
-        // 別 ordinal 上で確保された `DeviceBuffer`（ハンドル型は
-        // `CudaBufferHandle` で一致するが device ordinal が異なる）を
-        // `download` に渡すと `DeviceMismatch` で拒否されることを検証する
-        // （Bugbot 指摘: device ordinal 不一致が無視されるバグの修正）。
+        // 別 ordinal 上で確保された `DeviceBuffer`（ハンドル型は `CudaBufferHandle` で
+        // 一致するが device ordinal が異なる）を `download` に渡すと
+        // `DeviceMismatch` で拒否されることを検証する。
         //
         // 実 GPU ドライバ呼び出しは行わない（`numel == 0` の空バッファは
         // `slice: None` で `cuMemcpyDtoHAsync` 等を経由しないため、
@@ -2729,30 +2532,15 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // `PoolZeroFill::zero_fill` の poison／世代検査回帰テスト
-    // （codex-review P0 指摘・`memory.rs:348` 相当・PR #1064 追補）。
+    // `PoolZeroFill::zero_fill` の poison／世代検査回帰テスト。
     //
-    // `CudaMemory` は `stream: Arc<CudaStream>` を必須フィールドに持ち、
-    // `CudaMemory::new` は初期化済みの実 `CudaDevice`（実 driver）を
-    // 要求する。本ファイルの他テスト（`download_rejects_mismatched_
-    // device_ordinal` 等）と同じ理由で、`zero_fill` を実際に呼び出す
-    // エンドツーエンドテストは CUDA 搭載環境が必要（`match
-    // CudaDevice::new(0) { Ok(_) => .., Err(_) => 空搭載環境としてスキップ
-    // }` の環境適応パターンでのみ組める）。
-    //
-    // 一方 `zero_fill` の poison／世代検査そのもの（`context_cache::
-    // begin_driver_call(self.ordinal, &[cuda_handle.generation])` の
-    // 早期 return 分岐、および `self.with_driver_call` 経由の
-    // `context_cache::observe_cuda_result` 分類）は `self.stream` に
-    // 一切触れずに完結する（`zero_fill` の実装本体を参照。poison 済み
-    // ordinal では `self.stream.memset_zeros` へ到達する前に
-    // `begin_driver_call` が拒否する）。そのためこれらのテストは
-    // `zero_fill` が実際に呼ぶのと同じ `context_cache` API を同じ引数
-    // 形状（`&[generation]`・`CudaError::from(DriverError)`）で直接
-    // 検証することで、実機なしに wiring の正しさを確認する
-    // （`ops.rs::tests::with_driver_call_poisons_ordinal_when_construction_
-    // closure_returns_sticky_error` と同じ「hardware 非依存プリミティブ
-    // レベル検証」方針）。
+    // `CudaMemory::new` は実 `CudaDevice` を要求するため、`zero_fill` を実際に
+    // 呼ぶテストは CUDA 搭載環境が必要。一方 poison／世代検査
+    // （`context_cache::begin_driver_call(self.ordinal, &[generation])` の早期 return と
+    // `with_driver_call` 経由の `observe_cuda_result` 分類）は `self.stream` に触れず
+    // 完結する。そこで `zero_fill` が呼ぶのと同じ `context_cache` API を同じ引数形状
+    // （`&[generation]`・`CudaError::from(DriverError)`）で直接検証し、実機なしに
+    // wiring を確認する（`ops.rs::tests` の hardware 非依存プリミティブ検証と同じ方針）。
 
     fn unique_zero_fill_test_ordinal() -> usize {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2874,14 +2662,10 @@ mod tests {
         assert!(matches!(err, BackendError::Unsupported(_)));
     }
 
-    /// `check_managed_placement_supported` は呼び出し元が既に opt-in
-    /// フラグを確認して managed 分岐へ入った後の事前検査であり、
-    /// **フラグを再読しない**（codex-review 指摘。PR #1395）。この契約を
-    /// GPU 非依存に検証する: `managed_supported` フィールドのみで
-    /// 判定され、opt-in フラグの現在値（テスト実行順序に依存しうる
-    /// プロセスグローバル）には一切影響されないことを、フラグを
-    /// 変更しないまま確認する（フラグ非依存の関数であるため
-    /// `crate::placement::tests` の直列化ガードは不要）。
+    /// `check_managed_placement_supported` は opt-in フラグを再読せず、
+    /// `managed_supported` フィールドだけで判定する（呼び出し元が既にフラグを
+    /// 確認して managed 分岐へ入った後の事前検査）。フラグを変更しないまま
+    /// 確認するため、`crate::placement::tests` の直列化ガードは不要。
     #[test]
     fn check_managed_placement_supported_depends_only_on_managed_supported_field() {
         // `CudaMemory::new` は実 driver 初期化済みの `CudaDevice` を
