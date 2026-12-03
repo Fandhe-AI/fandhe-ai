@@ -2695,7 +2695,7 @@ impl CudaGemm {
 
     /// `device` 上で、`wmma_tf32_staged` の SMEM パディング幅（`a_pad`/`b_pad`）のみを差し替えた変種を
     /// NVRTC コンパイルし保持するハンドルを構築する（`kernels_wmma_opt::wmma_tf32_f32_staged_source_with_pads`
-    /// 参照。**opt-in・未計測の実験実装**）。[`new_with_tf32_staged_swizzle`](Self::new_with_tf32_staged_swizzle)
+    /// 参照。**opt-in・未計測の実験実装**。追跡は #743）。[`new_with_tf32_staged_swizzle`](Self::new_with_tf32_staged_swizzle)
     /// と同じ設計で、`new` で通常構築した後 `wmma_tf32_staged` スロットのみ差し替え、変種のコンパイル失敗は
     /// base へフォールバックせず `Err` を返す（A/B ベンチが base を計測してしまう A/A 誤認を防ぐ fail-closed）。
     ///
