@@ -1,51 +1,17 @@
-//! 転置タイル variant 自動ルーティング候補（`MetalGemm::
-//! dispatch_strided_tiled_prepared`）の性能 A/B 計測 example（イシュー
-//! #1186）。
+//! 転置タイル variant 自動ルーティング候補（`MetalGemm::dispatch_strided_tiled_prepared`）の性能 A/B 計測 example。
+//! bias/act なし・適格な入力を classic strided 経路から新経路へ自動委譲する結線（別イシュー #1187）の可否判断材料を作る（`docs/perf/metal-gemm-transpose-tiled.md` §5・§6）。
 //!
-//! #1138（PR #1167）で `gemm_simdgroup_tiled` に転置ロード（`TRANS_A`/
-//! `TRANS_B`）を追加し、明示入口 `dispatch_strided_tiled_prepared` の
-//! 正確性（NN 非後退ビット同一・NT/TN/TT parity）は実機で確認済みだが、
-//! bias/act なし・適格な入力を classic strided 経路
-//! （`dispatch_strided_bias_act_prepared`。`gemm_tiled_bias_act`）から
-//! この新経路へ自動委譲する結線は性能 A/B 未計測のため見送られていた
-//! （`docs/perf/metal-gemm-transpose-tiled.md` §5・§6）。本 example は
-//! その A/B を埋め、結線可否（別イシュー #1187）の判断材料を作る。
+//! - A（base）: `MetalGemm::dispatch_strided_bias_act_prepared`（現状の本番経路。bias=None・act=false）。
+//!   B（head）: `MetalGemm::dispatch_strided_tiled_prepared`（`tile::select_for_device` が選ぶ構成を明示指定。`dispatch_auto` と同じ選択ロジック）。
+//! - 対象: `gemm_transpose_tile_sweep.rs::shapes()` と同一の 10 形状 × NT/TN/TT の計 30 セル。NN は対象外（`dispatch_tiled_prepared` とビット同一確認済み）。
+//! - 計測境界: prepared（アップロード済みバッファ・A/B で共有。転送は計測外）。1 セルにつき同一の物理バッファ（`transpose_dense` の転置済みレイアウト）を使い回す。
+//! - プロトコル: `gemm_swizzle_ab_bench.rs` と同一（`bench_harness::ab`。フェーズ 1 の安定性セルフチェック → フェーズ 2 の interleaved A/B。
+//!   `docs/perf/metal-bench-noise-protocol.md` 準拠）。ROUNDS/COOLDOWN/MIN_WARMUP はコード側の定数を正とし、増やす方向にだけ調整しうる。
+//! - 判定: 全形状 × NT/TN/TT で B/A（TFLOPS 比）が 1.0 以上なら `verdict=route_ok`、1 セルでも下回れば `verdict=route_ng`、
+//!   安定性ゲート超過セルが残れば `verdict=undetermined`。閾値はコード側で緩めない（fail-closed）。
+//!   フェーズ 1 で安定性ゲート（`bench_harness::ab::STABILITY_SPREAD_GATE`）を超過したサイズがあれば、フェーズ 2 へ進まず判定不可で終了する。
 //!
-//! - **A（base）**: `MetalGemm::dispatch_strided_bias_act_prepared`
-//!   （現状の本番経路。bias=None・act=false）
-//! - **B（head）**: `MetalGemm::dispatch_strided_tiled_prepared`
-//!   （`tile::select_for_device` が選ぶ構成を明示指定。`dispatch_auto` の
-//!   本番既定経路と同じ構成選択ロジックを使う——#1187 の結線が渡す構成
-//!   そのものを計測する）
-//!
-//! 対象は `gemm_transpose_tile_sweep.rs::shapes()` と同一の 10 形状 ×
-//! NT/TN/TT（3 パターン）の計 30 セル。NN は本 Issue のスコープ外
-//! （`dispatch_strided_tiled_prepared` の NN 経路は既に
-//! `dispatch_tiled_prepared` とビット同一が確認済みで、NN 向け自動
-//! ルーティング判断は本 Issue の対象ではない）。
-//!
-//! 計測境界は prepared（アップロード済みバッファ・A/B で共有。転送
-//! 非計測）。A・B とも 1 セルにつき同一の物理バッファ（`transpose_dense`
-//! で構築した転置済みレイアウト）を使い回す
-//! （`gemm_transpose_tile_sweep.rs::measure_transposed` と同じ計測範囲の
-//! 判断）。
-//!
-//! 計測プロトコルは `gemm_swizzle_ab_bench.rs` と同一
-//! （`bench_harness::ab`。フェーズ 1: 安定性セルフチェック→フェーズ 2:
-//! A/B。ROUNDS/COOLDOWN/MIN_WARMUP は実機の負荷状況に応じて増やす方向のみ
-//! 調整しうる（既定値はコード側の定数を正とする。値を本コメントへ複製
-//! しない——`docs/perf/metal-bench-noise-protocol.md` と独立に乖離するのを
-//! 防ぐため）。interleaved・
-//! `docs/perf/metal-bench-noise-protocol.md` 準拠）。
-//!
-//! 判断基準（Issue #1186 本文）: 「全形状 × NT/TN/TT で B/A（TFLOPS 比）
-//! が 1.0 以上」を満たせば `verdict=route_ok`（結線可）、1 セルでも
-//! 下回れば `verdict=route_ng`（結線不可）、安定性ゲート超過セルが
-//! 残れば `verdict=undetermined`（判定不可）とし、閾値そのものは
-//! コード側で緩めない（fail-closed）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs`
-//! ドキュメンテーションコメント（同ディレクトリ）と同一。
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` の doc と同じ。実行前後に `pmset -g therm` でサーマル状態を記録する。
 //!
 //! ## 実機実行手順（macOS・Apple Silicon）
 //!
@@ -53,108 +19,35 @@
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_route_ab_bench --release --features internal-diagnostics
 //! ```
 //!
-//! 実行前後に `pmset -g therm` でサーマル状態を記録すること
-//! （`docs/perf/metal-gemm-transpose-tiled.md` §5 実行手順参照）。
-//! フェーズ 1 でいずれかのサイズが安定性ゲート
-//! （`bench_harness::ab::STABILITY_SPREAD_GATE`）を超過した場合、
-//! フェーズ 2（A/B 判定）には進まない（「判定不可」を出力して終了する。
-//! 安全側判断: 判定を無効化して中断する方向のみ許す）。
+//! ## `--phase1-only`
 //!
-//! ## phase 1 のみ実行モード（イシュー #1249/#1251）
-//!
-//! フェーズ 1（安定性セルフチェック）は #1186/#1187 の計 8 試行で一度も
-//! 安定性ゲートを満たせず、ログ上は 10 ラウンド中 1 ラウンドだけ落ち込む
-//! 単発スパイク型であることが分かっている（`docs/perf/
-//! metal-gemm-transpose-tiled.md` §5.2・§5.4）。#1249 はこの再現条件を
-//! 排他環境／負荷環境で phase 1 のみを複数回実行して切り分けるため、
-//! フェーズ 2（A/B 判定）へ進まず終了する `--phase1-only` モードを設ける。
+//! フェーズ 1 の単発スパイク（複数ラウンドのうち一度だけ落ち込む。同 doc §5.2・§5.4）の再現条件を切り分けるため、フェーズ 2 へ進まず終了する。
+//! 冒頭に `mode=phase1_only`、末尾に `verdict=not_evaluated (...)` を出力する（`undetermined` とは区別する）。プロセス内リピートは非対応で、
+//! 複数回実行は 1 回ごとに別プロセスで起動する。各サイズの機械可読な `phase1_round_stats` 行は `format_phase1_round_stats_line` の doc 参照。
+//! `min`／`max` は秒基準・0 始まりで TFLOPS とは大小が逆転するため、落ち込んだラウンドは `max_secs` 側で読む。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_route_ab_bench --release --features internal-diagnostics -- --phase1-only
 //! ```
 //!
-//! `--phase1-only` を指定すると、既定の phase 1 → phase 2 の流れは実行せず
-//! 冒頭に `mode=phase1_only` を出力したうえでフェーズ 1 のみを実行し、
-//! `verdict=not_evaluated (...)` を出力して終了する（`undetermined` とは
-//! 区別する。フェーズ 1 が安定性ゲートを満たしたか否かに関わらず、常に
-//! A/B 判定を実行しなかったことを示すため）。既定動作（引数なし）は不変。
+//! ## `--gpu-timestamps`（opt-in。`--phase1-only` と併用可）
 //!
-//! フェーズ 1 の各サイズについて、既存の
-//! `size=… spread=… (…) round_tflops=…` 行（バイト単位で不変）の直後に、
-//! 分布集計を機械的に grep できる 1 行 `phase1_round_stats` を追加出力する
-//! （キー: `size`・`rounds`・`spread`・`gate`・`within_gate`・
-//! `median_secs`・`min_secs`／`min_round_idx`・`max_secs`／`max_round_idx`・
-//! `round_medians_secs`〈カンマ区切り〉・`trimmed_spread_k1`／
-//! `iqr_spread`／`mad_spread`〈イシュー #1484。`bench_harness::ab::
-//! StabilityResult::aux` のトリム済みレンジ・IQR・MAD ベースの補助
-//! spread 統計量。**判定には使わない**レポート専用列。`trimmed` が
-//! `None`〈ラウンド数がトリム後 2 要素未満〉のときは `NA`〉）。`min`／
-//! `max` は**秒基準**・**0 始まり** index である点に注意: TFLOPS 換算では
-//! 大小関係が逆転する（レイテンシ比と TFLOPS 比の取り違えは #540/#746 で
-//! 一度発生した既知の落とし穴。本モジュール内 `b_over_a_tflops` の doc
-//! comment 参照）ため、「落ち込んだラウンド」は常に `max_secs` 側で読む
-//! こと。フェーズ 1 末尾には総括 1 行 `phase1_summary`（ゲート超過サイズ
-//! の一覧）を既定モード・`--phase1-only` の両方で出力する。
-//!
-//! `--phase1-only` はプロセス内リピートに対応しない（`--repeat=N` 等は
-//! 非対応）。#1253/#1255 の「複数回実行」は 1 回ごとに別プロセスで起動し、
-//! run ごとに env_info・uptime を独立に取る運用を想定するため。
-//!
-//! ## GPU タイムスタンプ分離計測モード（イシュー #1259）
-//!
-//! フェーズ 1 の単発スパイクが **GPU 実行時間（純カーネル時間）** に
-//! 乗るのか **host 側時間**（upload・alloc・encode・commit_wait・
-//! readback）に乗るのかを切り分けるため、`--gpu-timestamps`（opt-in・
-//! `--phase1-only` と併用可）を指定すると、フェーズ 1 の対照ワークロード
-//! を `dispatch_auto` から計装版へ**置換**する（追加パスを走らせて
-//! ROUNDS を倍増させない）。計装版は `dispatch_auto`
-//! （`GemmVariant::SimdgroupTiled` 分岐）と同一組成
-//! （upload → alloc → encode → commit_wait → readback）を公開 API
-//! （[`fandhe_ai_backend_metal::MetalGemm::encode_tiled_prepared`]・
-//! [`fandhe_ai_backend_metal::MetalContext::synchronize_with_gpu_
-//! timestamps`]）で再現しつつ、`Instant` によるホスト側フェーズ内訳と
-//! `MTLCommandBuffer::GPUStartTime`/`GPUEndTime`（`kernel_gpu`）を
-//! 呼び出しごとに記録する。対象サイズ（256〜4096）は全て 8 の倍数の
-//! ため `pad_matrix`/`unpad_matrix` は no-op・`c_buf` は `dispatch_auto`
-//! と同じ専有確保（本 example の `MetalContext` はプロセスワイド
-//! singleton ではないため `alloc_uninit_pooled` は元々 `new_zeroed`へ
-//! フォールバックする）で、既定組成との実質差は (i) バッチラベル、
-//! (ii) `encode` の resources 3 本 retain、(iii) タイムスタンプ取得 2 回、
-//! (iv) 入力検証経路（`validate_dims` on slice →
-//! `validate_prepared_inputs_f32`）のみ（いずれも無視できる固定費）。
-//!
-//! 既定（引数なし・`--gpu-timestamps` を指定しない）の壁時計判定・出力
-//! （`phase1_round_stats`／`phase1_summary`／`verdict=` 等）は本モードの
-//! 影響を一切受けない（バイト単位で不変）。フェーズ 2（A/B 判定）は
-//! 非計装のまま（本イシューのスコープ外）。
+//! スパイクが GPU 実行時間か host 側時間（upload・alloc・encode・commit_wait・readback）に乗るのかを切り分ける。フェーズ 1 の対照ワークロードを
+//! 計装版へ置換し（追加パスは走らせない）、`encode_tiled_prepared`・`synchronize_with_gpu_timestamps` で `dispatch_auto` と同一組成を再現して
+//! `Instant` の内訳と `GPUStartTime`/`GPUEndTime`（`kernel_gpu`）を記録する。`phase1_gpu_host_round`・`phase1_gpu_host_stats` 行を追加する
+//! （キーは各 format 関数の doc）。`MTLCommandBuffer` の不変条件（`batches.len()==1`・タイムスタンプ `Some`・`0 ≤ kernel_gpu ≤ commit_wait ≤ wall`）違反は
+//! fail-closed で当該ラウンドを `valid=false`・関連列を `NA` とし、壁時計判定出力は失わせない。フェーズ 2 は非計装のまま。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_route_ab_bench --release --features internal-diagnostics -- --phase1-only --gpu-timestamps
 //! ```
 //!
-//! opt-in 時は冒頭に `phase1_workload=gpu_timestamps` を出力し、各サイズ
-//! について機械可読な `phase1_gpu_host_round`（ラウンド別）・
-//! `phase1_gpu_host_stats`（サイズ別総括）の 2 行を追加出力する
-//! （キーは各出力関数〈`format_gpu_host_round_line`／
-//! `format_gpu_host_size_line`〉のドキュメンテーションコメント参照）。
-//! `wall_minus_gpu`／`commit_wait_minus_gpu` はサンプルごとに差を取って
-//! から中央値を計算する（`median(a) − median(b)` ではない）。
-//! `MTLCommandBuffer` の不変条件（`batches.len()==1`・タイムスタンプ
-//! `Some`・`0 ≤ kernel_gpu ≤ commit_wait ≤ wall`）違反は fail-closed で
-//! 当該ラウンドを `valid=false`・関連する差分／spread を `NA` として
-//! 報告し、既定の壁時計判定出力を失わせない。
+//! ## 実行前環境ガード
 //!
-//! ## 実行前環境ガード（イシュー #1265）
-//!
-//! フェーズ 1（`MetalContext::new()` より前）・フェーズ 2 の各開始前に、
-//! `bench_harness::env_guard`（イシュー #1264）のバックオフ再試行
-//! （`RetryConfig`・`run_guard_with_retry`）を通した実行前チェックを行う。
-//! `--max-load-avg=<f64>` 未指定時は **record_only**（判定なし・記録のみ）、
-//! 指定時は **gated**（`EnvGuardConfig` による判定あり。不成立
-//! 〈`Fail`〉ならバックオフ再試行し、上限到達で `verdict=undetermined` を
-//! 出力して非ゼロ終了する）で動作する。判定結果は `env_info.txt` 準拠の
-//! テキストブロックとして stdout へ常時出力し、`--env-info-out=<path>` を
-//! 指定すると同じテキストを追記する（opt-in）。
+//! フェーズ 1（`MetalContext::new()` の前）・フェーズ 2 の各開始前に `bench_harness::env_guard` のバックオフ再試行を通す。
+//! `--max-load-avg=<f64>` 未指定は record_only（記録のみ）、指定時は gated（不成立なら再試行し、上限到達で `verdict=undetermined` を出力して非ゼロ終了）。
+//! 結果は stdout へ出し、`--env-info-out=<path>` で追記もできる。閾値に既定値はない（`docs/perf/metal-bench-noise-protocol.md`「#1265 向けの提案閾値」）。
+//! 待機定数は `--guard-max-attempts`／`--guard-wait-secs` で上書きでき、ガードは計測区間の外側で完結する。
 //!
 //! ```sh
 //! # 記録のみ（判定なし）で GPU を初期化せず終了する短時間動作確認
@@ -164,38 +57,15 @@
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_route_ab_bench --release --features internal-diagnostics -- --max-load-avg=8.0 --gpu-watch=Chrome
 //! ```
 //!
-//! 閾値（`--max-load-avg`）に既定値はない（ユーザー承認事項。
-//! `docs/perf/metal-bench-noise-protocol.md`「#1265 向けの提案閾値」参照）。
-//! バックオフ再試行の待機定数（`macos_impl::GUARD_INITIAL_WAIT` 等）は
-//! `--guard-max-attempts`／`--guard-wait-secs` で上書きできる。詳細な出力
-//! フォーマット・再試行規定は同ドキュメント「7. ガード不成立時の再試行
-//! 規定」を参照。ガード・待機は計測区間（`run_stability`／`run_ab`）の
-//! 外側で完結し、計測プロトコル定数（`ROUNDS`・`STABILITY_SPREAD_GATE`
-//! 等）には一切影響しない。
+//! ## `--min-warmup-secs=<N>`
 //!
-//! ## MIN_WARMUP 増加試行モード（イシュー #1261）
-//!
-//! フェーズ 1 の単発スパイクが原因候補 (b)（ウォームアップ不足。GPU
-//! クロック〈DVFS〉が計測開始直後にまだ定常状態へ達していない可能性）
-//! に起因するかを切り分けるため、`--min-warmup-secs=<N>`（`--phase1-only`／
-//! `--gpu-timestamps` と順序不問で併用可）を指定すると、既定
-//! `MIN_WARMUP`（3 秒）の代わりに `N` 秒をフェーズ 1・フェーズ 2 双方の
-//! `AbConfig` へ渡す。`N` は **3〜600 の整数秒**（既定値を下回る「減らす
-//! 方向」の指定は拒否——原因候補 (b) の切り分けは増やす方向の試行に
-//! 限定する `docs/perf/metal-gemm-transpose-tiled.md` §5.6 の計画上の
-//! 制約）。片方のフェーズだけへ適用すると A/B 側と対照側で warmup が
-//! 異なる非対称が生じるため、両方へ一貫適用する。
+//! スパイクがウォームアップ不足（GPU クロック〈DVFS〉が定常へ未達）に起因するかを切り分ける。既定 `MIN_WARMUP`（3 秒）の代わりに `N` 秒を
+//! フェーズ 1・2 双方の `AbConfig` へ渡す（片方だけだと warmup が非対称になる）。`N` は 3〜600 の整数秒で、減らす方向は拒否する。
+//! 指定時のみ冒頭に `phase1_min_warmup_override_secs=N` を出力する。未指定時の出力はバイト単位で不変。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_route_ab_bench --release --features internal-diagnostics -- --phase1-only --gpu-timestamps --min-warmup-secs=9
 //! ```
-//!
-//! 指定時のみ冒頭に `phase1_min_warmup_override_secs=N` を出力する（実効値
-//! をログ自身に残すことで、e.g. `docs/perf/logs/
-//! metal-gemm-transpose-route-ab-1242/1261-aggregate.py` がどの run が
-//! どの MIN_WARMUP で計測されたかを再現できるようにする）。未指定時の
-//! 出力（既定 `--phase1-only`／`--gpu-timestamps` の出力を含む）はバイト
-//! 単位で不変。
 
 /// `parse_args_from` の解析結果（イシュー #1251）。
 ///
@@ -258,40 +128,22 @@ fn min_warmup_override_duration(min_warmup_secs: Option<u64>) -> std::time::Dura
     std::time::Duration::from_secs(min_warmup_secs.unwrap_or(DEFAULT_MIN_WARMUP_SECS))
 }
 
-/// `std::env::args()` を**一度だけ**走査して CLI 引数を解析する
-/// （`gemm_counter_workload.rs::parse_args`・
-/// `fixed_overhead_diagnosis.rs::parse_args` と同型の一括走査＋未知引数・
-/// 重複指定の fail-closed 拒否。OWASP A03 観点）。
+/// `std::env::args()` を一度だけ走査して CLI 引数を解析する（`gemm_counter_workload.rs::parse_args`・`fixed_overhead_diagnosis.rs::parse_args` と
+/// 同型の一括走査 + 未知引数・重複指定の fail-closed 拒否。OWASP A03）。
 ///
-/// `std::env::args` を直接読まず引数列 `I` を受け取る純関数にしているのは、
-/// `std::env::args()` を関数内で直接読む実装は単体テストから差し替えられ
-/// ない（`gemm_profile_target.rs` が指摘する同種の問題）ため。呼び出し元
-/// （`macos_impl::main`）が `std::env::args().skip(1)` を渡す薄い呼び出しへ
-/// 分離することで、Linux CI の `#[cfg(test)]` から引数列を注入して検証
-/// できる。
+/// 引数列 `I` を受け取る純関数にして、呼び出し元（`macos_impl::main`）が `std::env::args().skip(1)` を渡す薄い呼び出しにする。
+/// 関数内で `std::env::args()` を直接読むと単体テストから差し替えられない（`gemm_profile_target.rs` が指摘する同種の問題）ため。
 ///
 /// 許可する引数（順序不問で併用可）:
-/// - `--phase1-only`／`--gpu-timestamps`（値なしフラグ）
-/// - `--max-load-avg=<f64>`（有限・正）・`--guard-max-attempts=<usize>`
-///   （1 以上）・`--guard-wait-secs=<f64>`（有限・正）・`--gpu-watch=<name>`
-///   （非空文字列。複数指定可）・`--guard-only`（値なしフラグ）・
-///   `--env-info-out=<path>`（非空文字列）（イシュー #1265。
-///   `RetryConfig`／`EnvGuardConfig` への実結線は `macos_impl::run_env_guard`）
-/// - `--min-warmup-secs=<N>`（単一トークン。`=` 必須・値は 3〜600 の整数秒。
-///   イシュー #1261。既定のウォームアップ下限 [`DEFAULT_MIN_WARMUP_SECS`] の
-///   代わりに使う）
+/// - `--phase1-only`／`--gpu-timestamps`／`--guard-only`（値なしフラグ）
+/// - `--max-load-avg=<f64>`（有限・正）・`--guard-max-attempts=<usize>`（1 以上）・`--guard-wait-secs=<f64>`（有限・正）・
+///   `--gpu-watch=<name>`（非空。複数指定可）・`--env-info-out=<path>`（非空）。`RetryConfig`／`EnvGuardConfig` への実結線は `macos_impl::run_env_guard`
+/// - `--min-warmup-secs=<N>`（`=` 必須・3〜600 の整数秒。既定のウォームアップ下限 [`DEFAULT_MIN_WARMUP_SECS`] の代わりに使う）
 ///
-/// それ以外の引数・重複指定（`--gpu-watch` を除く）は `Err` で fail-closed
-/// に拒否する（呼び出し元は `MetalContext::new` に到達する前にこの結果を
-/// 検査し、不正引数なら GPU を触らずに終了する）。`--gpu-watch` は
-/// `max_load_avg`（`--max-load-avg`）が指定されていない状態での単独指定を
-/// エラーとする（gated モードでのみ意味を持つため）。数値引数は非数値・
-/// 非有限・非正（`guard_max_attempts` は 0）を fail-closed に拒否する。
-/// `--min-warmup-secs 9`（値をスペース区切りの別トークンで渡す形）は
-/// 本関数が認識する形式ではないため未知の引数として拒否される（`=` 必須の
-/// 設計）。プロセス内リピート（`--repeat=N`）・`--help` 等は意図的に非対応
-/// （本 example ヘッダ doc comment 参照）。環境変数は使わない
-/// （#1454 の引数方式に統一）。
+/// それ以外の引数・重複指定（`--gpu-watch` を除く）は `Err` で fail-closed に拒否し、呼び出し元は `MetalContext::new` に到達する前に
+/// この結果を検査して、不正引数なら GPU を触らずに終了する。`--gpu-watch` は `--max-load-avg` なしの単独指定を `Err` とする（gated でのみ意味を持つため）。
+/// 数値引数は非数値・非有限・非正（`guard_max_attempts` は 0）を拒否する。`--min-warmup-secs 9`（別トークン）は `=` 必須のため未知の引数として拒否される。
+/// プロセス内リピート（`--repeat=N`）・`--help` 等は非対応。環境変数は使わない。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
     let mut out = CliArgs::default();
@@ -514,31 +366,20 @@ fn round_extrema(round_medians_secs: &[f64]) -> Option<RoundExtrema> {
     })
 }
 
-/// [`bench_harness::ab::StabilityResult::aux`]（[`bench_harness::ab::
-/// AuxiliarySpread`]。イシュー #1483）を `phase1_round_stats` 行の末尾
-/// キー群（`trimmed_spread_k1=`／`iqr_spread=`／`mad_spread=`）へ整形する
-/// 純関数（イシュー #1484）。
+/// [`bench_harness::ab::StabilityResult::aux`]（`AuxiliarySpread`）を `phase1_round_stats` 行の末尾キー群
+/// （`trimmed_spread_k1=`／`iqr_spread=`／`mad_spread=`）へ整形する純関数。
 ///
-/// キー → フィールド対応（`AuxiliarySpread` doc comment と同じ意味を
-/// 保つ。ここで新たな意味を作らない）:
-/// - `trimmed_spread_k1` ← `aux.trimmed`（`_k1` 接尾辞は
-///   [`bench_harness::ab::AUXILIARY_TRIM_PER_SIDE`] = 1 を表す。定数と
-///   キー名がずれていないことは呼び出し側テストで
-///   `assert_eq!(AUXILIARY_TRIM_PER_SIDE, 1)` により固定する）
+/// キー → フィールド対応（意味は `AuxiliarySpread` の doc と同じで、ここで新たな意味を作らない）:
+/// - `trimmed_spread_k1` ← `aux.trimmed`（`_k1` は [`bench_harness::ab::AUXILIARY_TRIM_PER_SIDE`] = 1 を表す。ずれは呼び出し側テストで固定する）
 /// - `iqr_spread` ← `aux.iqr_over_median`
-/// - `mad_spread` ← `aux.mad2_over_median`（**2·MAD/median** である点は
-///   キー名だけでは分からないため、この doc comment と
+/// - `mad_spread` ← `aux.mad2_over_median`（2·MAD/median である点はキー名から分からないため、この doc と
 ///   `docs/perf/metal-gemm-transpose-tiled.md` のキー一覧に明記する）
 ///
-/// `trimmed` が `None`（ラウンド数がトリム後 2 要素未満）の場合は既存
-/// sentinel `NA`（同 example の `phase1_gpu_host_stats` 行
-/// `kernel_gpu_median_secs=NA` 等と同じ表記。`opt` 関数参照）を使う。新規
-/// sentinel は導入しない。
+/// `trimmed` が `None`（ラウンド数がトリム後 2 要素未満）の場合は既存 sentinel `NA`（`phase1_gpu_host_stats` 行の
+/// `kernel_gpu_median_secs=NA` 等と同じ表記。`opt` 関数参照）を使い、新規 sentinel は導入しない。
 ///
-/// **本関数の戻り値・呼び出し元は補助値を [`bench_harness::ab::
-/// STABILITY_SPREAD_GATE`] 等の閾値と比較する判定へ転用してはならない**
-/// （`AuxiliarySpread` doc comment・`.claude/rules/security.md` のガード
-/// レール閾値単独緩和禁止と同じ理由）。あくまでレポート専用の追記。
+/// 戻り値・呼び出し元は補助値を [`bench_harness::ab::STABILITY_SPREAD_GATE`] 等の閾値と比較する判定へ転用してはならない
+/// （`AuxiliarySpread` の doc・`.claude/rules/security.md` のガードレール閾値単独緩和禁止と同じ理由）。レポート専用。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn format_aux_spread_keys(aux: &bench_harness::ab::AuxiliarySpread) -> String {
     let trimmed_str = match aux.trimmed {
@@ -597,13 +438,10 @@ fn format_phase1_round_stats_line(
     )
 }
 
-/// `env_guard_result=` 行の値を導出する純関数（イシュー #1265。Review 指摘
-/// 対応: 以前は `args.max_load_avg` の有無だけで `pass`／`record_only` を
-/// 決め打ちしていたため、`run_guard_with_retry` が `Undetermined`（load
-/// average 取得不能等）でも `Ok` を返す契約〈`bench_harness::env_guard`
-/// モジュール doc「取得不能は未判定・ブロック要因にしない」〉の下では、直前
-/// の `env_guard_overall verdict=undetermined` と矛盾する `pass` を出力
-/// しえた）。
+/// `env_guard_result=` 行の値を導出する純関数。
+/// `args.max_load_avg` の有無だけで `pass`／`record_only` を決めると、`run_guard_with_retry` が `Undetermined`（load average 取得不能等）でも
+/// `Ok` を返す契約〈`bench_harness::env_guard` モジュール doc「取得不能は未判定・ブロック要因にしない」〉の下で、直前の
+/// `env_guard_overall verdict=undetermined` と矛盾する `pass` を出力しうる。
 ///
 /// - `gated == false`（`--max-load-avg` 未指定）: 判定を行わないため常に
 ///   `record_only`（`GuardRetryOutcome::record_only` の `overall` は
@@ -627,35 +465,17 @@ fn env_guard_result_label(gated: bool, overall: bench_harness::ab::GuardVerdict)
     }
 }
 
-/// `--gpu-timestamps` opt-in 時、フェーズ 1 の計装クロージャが 1 回の
-/// ワークロード呼び出しごとに記録する 1 サンプル（イシュー #1259）。
+/// `--gpu-timestamps` 時、フェーズ 1 の計装クロージャが 1 回のワークロード呼び出しごとに記録する 1 サンプル。
 ///
-/// `closure_wall_secs` は upload〜readback（クロージャ本体の計測区間の
-/// 内側）のみを覆う `Instant` 計測で、クロージャ末尾で暗黙に発生する
-/// `a_buf`/`b_buf`/`c_buf` の解放（drop）時間を**含まない**（診断用の
-/// 参考値に限る）。安定性判定（`bench_harness::protocol::run`）が実際に
-/// 使う壁時計サンプル（`Measurement::samples_secs`。クロージャ呼び出し
-/// 全体を `Instant` で挟むため drop 時間を含む）とは計測区間が異なり、
-/// drop 時のスパイクが `closure_wall_secs` には反映されない
-/// （codex-review 指摘。イシュー #1261）。このため
-/// [`aggregate_gpu_host_round`] の `wall`／`wall_minus_gpu` 系集計は
-/// `closure_wall_secs` ではなく呼び出し元が `Measurement::samples_secs`
-/// から渡す `measured_wall_secs` を単一真実源として使う
-/// （[`aggregate_gpu_host_round`] ドキュメンテーションコメント参照）。
-/// `commit_wait_secs` は `MetalContext::synchronize_with_gpu_timestamps`
-/// 呼び出し自体の `Instant` 計測（commit + `waitUntilCompleted` +
-/// タイムスタンプ取得）、`kernel_gpu_secs` はその中で得られた
-/// `GPUEndTime − GPUStartTime`（`BatchGpuTimestamps::kernel_gpu_secs`）。
-/// `batches_len` はそのバッチに含まれていたディスパッチ数（1 個の GEMM
-/// ディスパッチのみが載っていたことの検証に使う。`gemm_reuse_phase_
-/// diag_tests.rs` の不変条件と同じ理由）。
-///
-/// `resolved_cfg` は [`MetalGemm::encode_tiled_prepared`] の**戻り値**
-/// （`{cfg:?}` 形式）——呼び出し時に渡した要求構成（`tile::
-/// select_for_device` の解決値）そのものではなく、`pipeline_for_tile` が
-/// フォールバック解決を行った後に実際に実行したカーネルの構成を記録する
-/// （codex-review 指摘。フォールバック発生時は要求構成と乖離しうるため、
-/// 診断ラベルは常に実行結果側を出す。イシュー #1261）。
+/// - `closure_wall_secs`: upload〜readback（クロージャ本体の計測区間の内側）だけを覆う `Instant` 計測で、`a_buf`/`b_buf`/`c_buf` の
+///   解放（drop）時間を含まない診断用の参考値。安定性判定（`bench_harness::protocol::run`）が使う壁時計サンプル
+///   （`Measurement::samples_secs`。呼び出し全体を挟むため drop 時間を含む）とは区間が異なる。そのため [`aggregate_gpu_host_round`] の
+///   `wall`／`wall_minus_gpu` 系は `measured_wall_secs` を単一真実源とする。
+/// - `commit_wait_secs`: `MetalContext::synchronize_with_gpu_timestamps` 呼び出し自体（commit + `waitUntilCompleted` + タイムスタンプ取得）の `Instant` 計測。
+/// - `kernel_gpu_secs`: その中で得た `GPUEndTime − GPUStartTime`（`BatchGpuTimestamps::kernel_gpu_secs`）。
+/// - `batches_len`: バッチに含まれるディスパッチ数。1 個の GEMM だけが載っていたことの検証に使う（`gemm_reuse_phase_diag_tests.rs` の不変条件と同じ理由）。
+/// - `resolved_cfg`: [`MetalGemm::encode_tiled_prepared`] の戻り値（`{cfg:?}` 形式）。要求構成ではなく、`pipeline_for_tile` が
+///   フォールバック解決した後に実際に実行したカーネルの構成を記録する（フォールバック時は要求構成と乖離しうるため、診断ラベルは常に実行結果側）。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct GpuHostSample {
@@ -688,8 +508,7 @@ fn measured_tail<T>(samples: &[T], iters: usize) -> Option<&[T]> {
     Some(&samples[samples.len() - iters..])
 }
 
-/// [`aggregate_gpu_host_round`] の戻り値。フェーズ 1 の 1 ラウンド分の
-/// GPU/host 内訳中央値（イシュー #1259）。
+/// [`aggregate_gpu_host_round`] の戻り値。フェーズ 1 の各ラウンドの GPU/host 内訳中央値。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 struct GpuHostRoundStats {
@@ -733,44 +552,21 @@ struct GpuHostRoundStats {
     resolved_cfg: String,
 }
 
-/// `tail`（[`measured_tail`] が返す、あるラウンドの測定対象サンプル列）
-/// から [`GpuHostRoundStats`] を集計する純関数（イシュー #1259）。
+/// `tail`（[`measured_tail`] が返す、あるラウンドの測定対象サンプル列）から [`GpuHostRoundStats`] を集計する純関数。
 ///
-/// `measured_wall_secs` は呼び出し元（`run_stability_gpu_host`）が
-/// `bench_harness::protocol::run` の `Measurement::samples_secs` から
-/// そのまま渡す、安定性判定（`protocol::run`）自身が使う壁時計サンプル
-/// である。`tail`（同じ呼び出し列から生成された [`GpuHostSample`]）と
-/// インデックスが 1:1 で対応する契約——`tail` は同一クロージャの呼び出し
-/// 順に積まれ、`measured_wall_secs` も同じ呼び出し順で記録されるため
-/// （`run_stability_gpu_host` ドキュメンテーションコメント参照）。
-/// `GpuHostSample::closure_wall_secs`（クロージャ内側のみの `Instant`
-/// 計測。バッファ〈`a_buf`/`b_buf`/`c_buf`〉解放時間を含まない）は
-/// `wall`／`wall_minus_gpu` 系集計には**使わない**——解放時のスパイクが
-/// 安定性判定の対象区間（`Measurement::samples_secs`）には乗るのに
-/// `closure_wall_secs` には乗らず、`spread_wall`／`wall_minus_gpu` が
-/// 実際のばらつきを過小評価してしまうため（codex-review 指摘。
-/// イシュー #1261）。
-///
-/// `wall_minus_gpu`／`commit_wait_minus_gpu` はサンプルごとに差を取って
-/// から中央値を計算する契約（[`GpuHostRoundStats`] フィールドドキュメント
-/// 参照）。不変条件違反サンプルは `kernel_gpu`／差分系列の集計対象から
-/// 除外し、1 件でも違反があれば `valid=false` として `kernel_gpu_median_
-/// secs`・両差分中央値を `None` にする（fail-closed。host 側フェーズ
-/// 内訳〈upload/alloc/encode/commit_wait/readback/wall〉自体は GPU
-/// タイムスタンプに依存しないため、`valid=false` でも中央値を計算する）。
-///
-/// `resolved_cfg` は `tail` の各サンプルが持つ [`GpuHostSample::
-/// resolved_cfg`]（`encode_tiled_prepared` の戻り値。実際に実行した
-/// カーネル構成）から求める。同一ラウンド内の全サンプルで一致していれば
-/// その値をそのまま使い、`pipeline_for_tile` のフォールバック挙動が
-/// 呼び出しの途中で変化して一致しない場合は `MIXED(...)`（全値をカンマ
-/// 区切りで列挙）として可視化する（fail-closed。要求構成のラベルへ
-/// 黙って戻さない。codex-review 指摘。イシュー #1261）。
+/// - 壁時計: `measured_wall_secs` は呼び出し元（`run_stability_gpu_host`）が `Measurement::samples_secs` からそのまま渡す、
+///   安定性判定自身が使う壁時計サンプルで、`tail` と同じ呼び出し順でインデックスが 1:1 に対応する契約。
+///   `GpuHostSample::closure_wall_secs`（クロージャ内側のみ。バッファ解放時間を含まない）は `wall`／`wall_minus_gpu` 系集計に使わない
+///   （解放時のスパイクが判定区間には乗るのに `closure_wall_secs` には乗らず、ばらつきを過小評価するため）。
+/// - 差分: `wall_minus_gpu`／`commit_wait_minus_gpu` はサンプルごとに差を取ってから中央値を計算する（[`GpuHostRoundStats`] 参照）。
+///   不変条件違反サンプルは `kernel_gpu`／差分系列の集計から除外し、1 件でも違反があれば `valid=false` として
+///   `kernel_gpu_median_secs`・両差分中央値を `None` にする（fail-closed）。host 側フェーズ内訳は GPU タイムスタンプに依存しないため `valid=false` でも計算する。
+/// - `resolved_cfg`: 各サンプルの `GpuHostSample::resolved_cfg`（`encode_tiled_prepared` の戻り値。実際に実行したカーネル構成）から求める。
+///   ラウンド内で一致していればその値、一致しなければ `MIXED(...)`（全値をカンマ区切りで列挙）として可視化し、要求構成のラベルへ黙って戻さない（fail-closed）。
 ///
 /// # Panics
 ///
-/// `tail.len() != measured_wall_secs.len()` の場合（呼び出し元の契約
-/// 違反。両者は同じ呼び出し列から生成されるため通常発生しない）。
+/// `tail.len() != measured_wall_secs.len()` の場合（呼び出し元の契約違反。両者は同じ呼び出し列から生成されるため通常発生しない）。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn aggregate_gpu_host_round(
     round: usize,
@@ -1189,25 +985,14 @@ mod macos_impl {
     /// `MetalContext::new()` より前、フェーズ 2 前は既にコンテキスト保持
     /// 済みだが追加の GPU 操作は行わずに終了する）。
     ///
-    /// 以前は stdout のみへ出力していたため、`--env-info-out` 指定時でも
-    /// 再試行上限到達（exhausted）で終了した実行がログファイルへ一切
-    /// 残らなかった（[`emit_env_info`] は `Ok` 経路の成功試行でしか呼ばれ
-    /// ないため。Review 指摘。#1265）。`emit_env_info` と同じ
-    /// `OpenOptions::create(true).append(true)` 方式で `label`／`args` を
-    /// 受け取り、stdout と同一テキストをファイルへも追記することで
-    /// 「記録できない実行を記録済みと誤認しない」という既存の fail-closed
-    /// 方針（書き込み失敗時は stderr へ理由を出して exit(1)）を exhausted
-    /// 経路にも一貫適用する。
+    /// stdout と同一テキストをファイルへも追記する（`emit_env_info` と同じ `OpenOptions::create(true).append(true)` 方式で `label`／`args` を受け取る）。
+    /// `emit_env_info` は `Ok` 経路の成功試行でしか呼ばれず、再試行上限到達（exhausted）で終了した実行が `--env-info-out` のログに残らないため。
+    /// 「記録できない実行を記録済みと誤認しない」fail-closed 方針（書き込み失敗時は stderr へ理由を出して exit(1)）を exhausted 経路にも一貫適用する。
     fn abort_on_guard_error(label: &str, err: &BenchError, args: &CliArgs) -> ! {
-        // `env_guard_result=` は行頭キーとして出力する（フェーズ 1/2 成功時
-        // の `env_guard_result={} attempts={}` 行〈1798/1883 行目〉と同じ
-        // 位置づけに揃え、`grep '^env_guard_result='` で成功・失敗いずれの
-        // 経路も一律に拾えるようにする。`env_guard_label` は同じ行の末尾
-        // 側の付加情報として出す（Bugbot 指摘。#1265。合わせて
-        // `crates/bench-harness/src/env_guard.rs::summarize_exhausted` の
-        // 内訳キーを `verdict=` から `state=` へ変更し、後続の `verdict=`
-        // 行との衝突〈同一行に `verdict=` が複数回出現し行頭 grep が
-        // 崩れる〉を解消済み）。
+        // `env_guard_result=` は行頭キーとして出力する（フェーズ 1/2 成功時の `env_guard_result={} attempts={}` 行と同じ位置づけ）。
+        // `grep '^env_guard_result='` で成功・失敗いずれの経路も一律に拾えるようにし、`env_guard_label` は同じ行の末尾側の付加情報とする。
+        // `crates/bench-harness/src/env_guard.rs::summarize_exhausted` の内訳キーは、後続の `verdict=` 行との衝突
+        // （同一行に `verdict=` が複数回出現して行頭 grep が崩れる）を避けるため `state=` を使う。
         let text = match err {
             BenchError::EnvGuardExhausted { attempts, detail } => {
                 format!(
@@ -1325,14 +1110,9 @@ mod macos_impl {
         let mut rng = Xorshift64Star::new(SEED);
         let a = rng.fill_vec(size * size);
         let b = rng.fill_vec(size * size);
-        // `tile::select_for_device` はループの外（ラウンド計測の外）で
-        // 1 回だけ解決する——`dispatch_auto` も呼び出しごとに再解決するが
-        // 決定的（`(m, n, k)` とデバイス情報のみに依存）なため、計測ループ
-        // 内で毎回呼んでも呼ばなくても値は不変。この `cfg` は
-        // `encode_tiled_prepared` への**要求**構成であり、`pipeline_for_tile`
-        // がフォールバックする可能性があるため、診断ラベル
-        // （`GpuHostSample::resolved_cfg`）は呼び出しごとの**戻り値**から
-        // 別途記録する（codex-review 指摘。イシュー #1261）。
+        // `tile::select_for_device` はループの外で 1 回だけ解決する。`dispatch_auto` も呼び出しごとに再解決するが決定的
+        // （`(m, n, k)` とデバイス情報のみに依存）なため値は不変。この `cfg` は `encode_tiled_prepared` への要求構成で、
+        // `pipeline_for_tile` がフォールバックしうるため、診断ラベル（`GpuHostSample::resolved_cfg`）は呼び出しごとの戻り値から別途記録する。
         let cfg = tile::select_for_device(size, size, size, ctx.verified_m4_max_gpu_core_count());
 
         let samples: RefCell<Vec<GpuHostSample>> = RefCell::new(Vec::new());
@@ -1723,10 +1503,8 @@ mod macos_impl {
         let mut ratios: Vec<((usize, usize, usize), &'static str, f64)> = Vec::new();
         let mut skipped: Vec<((usize, usize, usize), &'static str)> = Vec::new();
         let mut gate_exceeded: Vec<GateExceededCell> = Vec::new();
-        // 要求構成と実際にフォールバック解決された構成が不一致だったセル
-        // （`CellResult::resolved_matches_requested=false`）。`ratios` へは
-        // 加算せず undetermined 判定の材料にする（下記 codex-review 指摘
-        // 対応。#1187 が渡す構成そのものを測るというベンチ契約の担保）。
+        // 要求構成と実際にフォールバック解決された構成が不一致だったセル（`CellResult::resolved_matches_requested=false`）。
+        // `ratios` へは加算せず undetermined 判定の材料にする（結線が渡す構成そのものを測るというベンチ契約の担保）。
         let mut resolution_mismatched: Vec<((usize, usize, usize), &'static str)> = Vec::new();
 
         for (m, n, k) in shapes() {
@@ -1764,13 +1542,9 @@ mod macos_impl {
                         if cell.resolved_matches_requested {
                             ratios.push(((m, n, k), label, cell.b_over_a_tflops));
                         } else {
-                            // codex-review 指摘対応（PR #1198）: 要求構成
-                            // （`tile::select_for_device`）と
-                            // `dispatch_strided_tiled_prepared` が実際に
-                            // フォールバック解決した構成が不一致のセルは
-                            // 「#1187 が渡す構成そのものを測る」契約を満た
-                            // さないため `ratios` へ加算せず undetermined
-                            // へ倒す（route_ok/route_ng の判定対象から除外）。
+                            // 要求構成（`tile::select_for_device`）と `dispatch_strided_tiled_prepared` が実際にフォールバック解決した構成が
+                            // 不一致のセルは「結線が渡す構成そのものを測る」契約を満たさないため、`ratios` へ加算せず undetermined へ倒す
+                            // （route_ok/route_ng の判定対象から除外）。
                             resolution_mismatched.push(((m, n, k), label));
                         }
                     }
@@ -1938,12 +1712,8 @@ mod macos_impl {
         }
 
         if !phase1_ok {
-            // codex-review 指摘対応（PR #1198）: フェーズ 1 不成立での早期
-            // return もフェーズ 2 総括（`phase2_route_ab`）と同じ
-            // `verdict=undetermined` 行を出力する。全終了経路で判定形式を
-            // 統一し、ログを機械的に `verdict=` grep するだけで判定を
-            // 一意に読み取れるようにする（フェーズ 2 到達時のみ verdict
-            // 行が出る非対称を解消する）。
+            // フェーズ 1 不成立での早期 return もフェーズ 2 総括（`phase2_route_ab`）と同じ `verdict=undetermined` 行を出力する。
+            // 全終了経路で判定形式を統一し、ログを `verdict=` で grep するだけで判定を一意に読み取れるようにする。
             println!(
                 "verdict=undetermined (フェーズ 1 の安定性セルフチェックで \
                  spread ≤gate 相当を満たさないサイズが残ったため、フェーズ 2\
@@ -2020,9 +1790,7 @@ mod cli_and_round_stats_tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    /// イシュー #1265 Review 指摘対応: `env_guard_result=` は
-    /// `final_report.overall` から導出し、gated かつ `Undetermined` で
-    /// `pass` を出さない。
+    /// `env_guard_result=` は `final_report.overall` から導出し、gated かつ `Undetermined` で `pass` を出さない。
     #[test]
     fn env_guard_result_label_record_only_ignores_verdict() {
         for v in [
@@ -2194,11 +1962,8 @@ mod cli_and_round_stats_tests {
         assert!(err.contains("有限かつ正"));
     }
 
-    /// Review 指摘（#1265・P2）の再現ケース: `is_finite() && > 0.0` は
-    /// 通過するが `Duration` の表現範囲（最大約 1.8e19 秒）を大きく
-    /// 超える値（`1e100`）は、以前は検証をすり抜けて後段
-    /// `run_env_guard` 内 `Duration::from_secs_f64` の panic 経路に
-    /// 到達しえた。CLI 引数検証の時点で明示的に拒否することを確認する。
+    /// `is_finite() && > 0.0` は通過するが `Duration` の表現範囲（最大約 1.8e19 秒）を大きく超える値（`1e100`）が、
+    /// 後段 `run_env_guard` 内 `Duration::from_secs_f64` の panic 経路に到達しないよう、CLI 引数検証の時点で明示的に拒否することを確認する。
     #[test]
     fn parse_args_from_guard_wait_secs_rejects_duration_overflow() {
         let err = parse_args_from(args(&["--guard-wait-secs=1e100"]))
@@ -2447,23 +2212,14 @@ mod cli_and_round_stats_tests {
         assert_eq!(stats.resolved_cfg, "cfg");
     }
 
-    /// バッファ（`a_buf`/`b_buf`/`c_buf`）解放時のスパイクは
-    /// `GpuHostSample::closure_wall_secs`（クロージャ内側のみの計測）には
-    /// 乗らないが、安定性判定が使う `Measurement::samples_secs`
-    /// （`measured_wall_secs`）には乗る——`aggregate_gpu_host_round` が
-    /// 後者を単一真実源とすることを、両者が乖離するサンプルで検証する
-    /// （codex-review 指摘の再発防止。イシュー #1261）。
-    ///
-    /// `measured_wall_secs` の中央値（16.0）が `closure_wall_secs` の
-    /// 中央値（10.0）と異なる組み合わせを選ぶ（PR #1455 codex-review
-    /// 指摘。旧版は `[10.0, 10.0, 16.0]` で両者の中央値が偶然一致し、
-    /// `closure_wall_secs` への取り違えを検知できなかった）。
+    /// バッファ（`a_buf`/`b_buf`/`c_buf`）解放時のスパイクは `GpuHostSample::closure_wall_secs`（クロージャ内側のみ）には乗らないが、
+    /// 安定性判定が使う `Measurement::samples_secs`（`measured_wall_secs`）には乗る。`aggregate_gpu_host_round` が後者を単一真実源とすることを、
+    /// 両者が乖離するサンプルで検証する。`measured_wall_secs` の中央値（16.0）が `closure_wall_secs` の中央値（10.0）と異なる組み合わせを選ぶ
+    /// （両者の中央値が偶然一致すると、`closure_wall_secs` への取り違えを検知できない）。
     #[test]
     fn aggregate_gpu_host_round_uses_measured_wall_not_closure_wall() {
-        // `closure_wall_secs` は 3 ラウンドとも 10.0 で不変（drop 時間を
-        // 含まないため一定に見える）だが、`measured_wall_secs`
-        // （`protocol::run` 側の真の壁時計）は解放時のスパイクで
-        // 10.0/16.0/16.0 と変動する——中央値・差分はこちらを反映すべき。
+        // `closure_wall_secs` はどのラウンドでも 10.0 で不変（drop 時間を含まないため一定に見える）だが、
+        // `measured_wall_secs`（`protocol::run` 側の真の壁時計）は解放時のスパイクで 10.0/16.0/16.0 と変動する。中央値・差分は後者を反映すべき。
         let tail = [
             sample(10.0, 6.0, Some(4.0), 1),
             sample(10.0, 6.0, Some(4.0), 1),
@@ -2491,11 +2247,8 @@ mod cli_and_round_stats_tests {
         let _ = aggregate_gpu_host_round(0, 1, &tail, &measured_wall_secs);
     }
 
-    /// `resolved_cfg` は要求構成（呼び出しループの外で 1 回だけ解決した
-    /// `tile::select_for_device` の値）ではなく、`GpuHostSample::
-    /// resolved_cfg`（`encode_tiled_prepared` の戻り値。実際に実行した
-    /// カーネル構成）から求める——全サンプルが同一の実行構成なら
-    /// そのまま採用する（codex-review 指摘。イシュー #1261）。
+    /// `resolved_cfg` は要求構成（ループの外で 1 回だけ解決した `tile::select_for_device` の値）ではなく、`GpuHostSample::resolved_cfg`
+    /// （`encode_tiled_prepared` の戻り値。実際に実行したカーネル構成）から求める。全サンプルが同一の実行構成ならそのまま採用する。
     #[test]
     fn aggregate_gpu_host_round_resolved_cfg_from_actual_execution() {
         let tail = [
@@ -2603,9 +2356,8 @@ mod cli_and_round_stats_tests {
 
     #[test]
     fn aggregate_gpu_host_size_one_invalid_round_makes_kernel_gpu_spread_na() {
-        // 1 ラウンドでも無効（`valid=false`）なら kernel_gpu 系の spread は
-        // 部分集合で計算せず `None`（fail-closed）。壁時計側の spread は
-        // GPU タイムスタンプに依存しないため常に計算される。
+        // 無効ラウンド（`valid=false`）が 1 つでもあれば kernel_gpu 系の spread は部分集合で計算せず `None`（fail-closed）。
+        // 壁時計側の spread は GPU タイムスタンプに依存しないため常に計算される。
         let rounds = [
             round_stats(Some(4.0), 10.0),
             round_stats(None, 12.0),
