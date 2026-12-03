@@ -5,10 +5,11 @@
 //! コンパイル + `load_module`）を [`ContextKey`]（ordinal + `CudaContext` の同一性）で共有する。
 //! `ops::CudaBackendOps` はこれを経由し、2 回目以降の呼び出しはコンテキスト生成・NVRTC コンパイルを再度支払わない。
 //!
-//! - fail-fast: ミス時の構築失敗（driver 不在・範囲外 ordinal・NVRTC コンパイル失敗等）の `Err` は格納せず、
+//! - fail-fast 契約: ミス時の構築失敗（driver 不在・範囲外 ordinal・NVRTC コンパイル失敗等）の `Err` は格納せず、
 //!   次回呼び出しが再構築を試みる。driver が後から利用可能になった環境でも `tape_for(Device::Cuda(_))` が
-//!   回復する（`device.rs` の panic 回避ゲート方針・REQ-1 と整合）。
-//! - eternal 組（`cached_allocator` 以外）: `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>`（外側は登録専用の短命ロック、
+//!   回復する（`device.rs` の panic 回避ゲート方針・REQ-1 と整合）。`CudaDevice::new` 冒頭の
+//!   `is_culib_present()` プローブは軽量で、失敗経路の再試行コストは許容範囲。
+//! - 所有モデル・生存期間 / eternal 組（`cached_allocator` 以外）: `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>`（外側は登録専用の短命ロック、
 //!   内側はキー単位の single-flight ロック。[`get_or_build`] 参照）を `OnceLock<Mutex<_>>` で保持し evict しない。
 //!   キーは物理デバイス数と実務上ほぼ 1 個の `CudaContext` で有界なため容量制御・LRU は不要
 //!   （無限に増えうる `module_cache.rs::KernelModuleCache` とは前提が異なる）。各 `Arc` は `Arc<CudaStream>`
@@ -20,8 +21,9 @@
 //!   （既定最大 128 MiB。`fandhe_ai_tensor_core::pool_core::SizeClassPoolConfig::default()`）が全ハンドル drop
 //!   後も解放されない。そこで [`get_or_build_weak`] が `Weak` を保持し（[`WeakSingleFlightCache`]）、全ハンドル
 //!   drop 後は次回呼び出し時に刈り取る（構築中のエントリは `try_lock` で残す）。
-//! - `Mutex` poison: [`CudaError::ContextCacheUnavailable`] へ変換し panic させない。キャッシュなしへの縮退運転は
-//!   しない（毎回フレッシュ構築に戻り、2 回目以降が初期化コストを支払わない目的が崩れるため）。
+//! - `Mutex` poison: [`CudaError::ContextCacheUnavailable`] へ変換し panic させない（臨界区間自体は
+//!   `unwrap`/`expect` を持たず通常到達しない。呼び出し元はそのまま `BackendError` へ伝播してよい）。
+//!   キャッシュなしへの縮退運転はしない（毎回フレッシュ構築に戻り、2 回目以降が初期化コストを支払わない目的が崩れるため）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -1282,7 +1284,8 @@ pub(crate) fn in_flight_for_test(ordinal: usize) -> u64 {
 }
 
 /// `graph::run_captured_sgd_step_segment` が stream capture 開始直前に 1 回だけ呼ぶ。同一 ordinal で
-/// 既に capture 中（別スレッド・同一スレッドいずれも）なら再入を拒否する
+/// 既に capture 中（別スレッド・同一スレッドいずれも）なら再入を拒否する（同一スレッドは
+/// [`BackendError::InvalidArgument`]、別スレッドは一過性の [`BackendError::DeviceContextCaptureInProgress`]）
 /// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は同一 ordinal・同一ストリームへの多重 capture を想定しない）。
 /// `Active` 以外の `phase`（`Poisoned`／`Retiring`）でも拒否する（fail-closed。健全でない
 /// コンテキスト上で capture を始めさせない）。
@@ -1454,7 +1457,8 @@ impl Drop for BufferReleaseToken {
 /// **駐機条件は「実際に driver capture が進行中」（[`OrdinalState::capturing_active`]）のみ**:
 /// `state.capture` が `Some`（ドレイン待機中を含む）というだけで駐機すると、[`CallToken`] を保持した
 /// まま一時バッファを drop する別スレッドと capture 側のドレインが相互待機（デッドロック）になる。
-/// **capture 中のスレッド自身**は待たずに登録して返す（自己デッドロック回避。呼び出し元〈`graph.rs`〉の責務）。
+/// **capture 中のスレッド自身**（`state.capture == Some(current thread)`）は待たずに登録して返す
+/// （自己デッドロック回避。この場合の解放は呼び出し元〈`graph.rs`〉の責務）。
 ///
 /// `Drop::drop` から呼ばれるため `Result` を返さない。レジストリ・ロック取得の失敗時は他の `Drop` 実装と
 /// 同じく静かに諦め、`registered: false` のトークンを返す（fail-open。これ以上安全にできることがない）。
@@ -1863,7 +1867,8 @@ pub(crate) fn observe_driver_result<T>(
 /// `CudaError::Driver(e)` のみを [`observe_driver_result`] へ委譲して分類・poison 化する
 /// （それ以外の variant は driver 呼び出し由来ではないため素通しする）。
 ///
-/// `?` チェーンは最初に失敗した 1 回の driver 呼び出しで早期 return するため、演算内部で複数回
+/// `?` チェーンは最初に失敗した 1 回の driver 呼び出しで早期 return するため（本クレート全体の契約。
+/// `.launch()`／`clone_htod`／`clone_dtoh`／`synchronize()` はいずれも `?` で直結）、演算内部で複数回
 /// driver 呼び出しが起きても、伝播する `CudaError` は常に「最初に失敗した 1 回」を表す。
 /// したがって演算入口で 1 個の [`CallToken`]（`begin_driver_call` で 1 回だけ取得）に対して本関数を
 /// 1 回呼ぶだけで、個々の内部呼び出しをすべて `observe_driver_result` でラップした場合と同じ
