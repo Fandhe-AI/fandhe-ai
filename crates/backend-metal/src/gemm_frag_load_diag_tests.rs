@@ -1,76 +1,20 @@
-//! E3 フラグメントロード方式候補（`tile::FragLoadConfig`。イシュー #1293
-//! で実装・bit 一致を自己検証済み）の N=1024/2048/4096 純カーネル時間
-//! （GPU タイムスタンプ。イシュー #1276 の `kernel_gpu` 変種）を M4 Max
-//! で 5 回計測し、有効性（`tile::select` への組み込み可否・採用候補）を
-//! 判定する診断テスト（イシュー #1295）。
+//! E3 フラグメントロード方式候補（`tile::FragLoadConfig`）の N=1024/2048/4096 純カーネル時間
+//! （GPU タイムスタンプの `kernel_gpu` 変種）を M4 Max で 5 回計測し、`tile::select` への
+//! 組み込み可否を判定する診断テスト。手順は `docs/perf/metal-gemm-frag-load-candidates.md` §5。
 //!
-//! `docs/perf/metal-gemm-frag-load-candidates.md` §5「#1295 への引き継ぎ」
-//! の指示に従い、以下 1 点を本ファイルの入口とする:
-//!
-//! - [`frag_load_kernel_gpu_ab_production_sizes`][]: N=1024/2048/4096 で
-//!   5 候補（`tgp-k1`〈= 本番既定 `tile::FRAG_LOAD_CONFIG`〉・`tgp-k2`・
-//!   `device-legacy`・`device-hoisted-k1`・`device-hoisted-k2`）の
-//!   `MetalGemm` インスタンスへ `gemm_reuse_phase_diag_tests::
-//!   measure_one_phase_trial`（`pub(crate)`）を trial ごとに交互
-//!   （trial index による開始オフセット回転）で呼び、`kernel_gpu_secs`
-//!   の中央値・base（`tgp-k1`）比・`device-legacy` 比を出力する。
-//!
-//! # 候補と `TileConfig` の組み立て方
-//!
-//! `tgp-k1`／`tgp-k2` は `staged=true` の本番選択構成（`tile::
-//! select_for_verified_device`）をそのまま使う（`FragLoadConfig.device_hoisted` は
-//! staged 経路では no-op。`docs/perf/metal-gemm-frag-load-candidates.md`
-//! §1 候補表）。`device-legacy`／`device-hoisted-k1`／`device-hoisted-k2`
-//! は `TileConfig { staged: false, ..cfg }`（同ドキュメント §5「`{staged:
-//! false}` twin の作り方」）を使う。twin は `validate` が通らない場合
-//! 対象外とする（`gemm.rs::frag_load_tgp_vs_device_same_shape_bit_match`
-//! と同じ設計）。
-//!
-//! # 配置理由（`gemm_spec_source_diag_tests.rs` と同じ判断）
-//!
-//! `gemm::MetalGemm::new_with_frag_load`（イシュー #1293 で追加した `pub`
-//! 面）・`gemm_reuse_phase_diag_tests::{measure_one_phase_trial,
-//! PhaseSample, WARMUP_TRIALS, MEASURED_TRIALS, gen_square_ab, median_of}`
-//! （いずれも `pub(crate)`）へ到達するため、integration test ではなく
-//! `lib.rs` の兄弟モジュールとして配置する。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! 同一プロセス内に 5 つの `MetalGemm`（いずれも `MetalContext::new()`。
-//! `cached_context()` ではない専用コンテキスト 1 個を共有）を構築するが、
-//! GPU 上での複数テストスレッド競合を避けるため `gemm_spec_source_diag_
-//! tests.rs` と同じ理由で `--test-threads=1` を前提とする。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096・5 候補同時保持で
-//! (20 warmup + 20 測定) × 4096² × 4 bytes × 5 候補 ≈ 13.4 GiB
-//! （統合メモリ上）。N ごとのループスコープで各候補の `keep_alive` を
-//! drop してから次の N へ進むことでピークを 1 N 分に抑える
-//! （`gemm_spec_source_diag_tests.rs` の base/head 2 インスタンス版と
-//! 同じ考え方の 5 候補版）。
-//!
-//! # gating しない方針（`gemm_spec_source_diag_tests.rs` と同じ理由）
-//!
-//! 実行が成功すること（例外なく完了すること）のみを検証条件とし、
-//! `kernel_gpu` の大小関係への `assert!` は行わない（E3 の有効性判断は
-//! ドキュメント側〈`docs/perf/metal-gemm-n4096-kernel-gap.md` §10〉で
-//! 人間が行う。環境揺らぎによる flaky 化防止）。`resolved_cfg ==
-//! requested_cfg`（フォールバック非経由。base は本番選択構成・device 系
-//! は twin）のみを fail-closed に assert する（片側だけフォールバックした
-//! 反復を性能比較として集計すると E3 の有効性判断を誤らせるため。
-//! `gemm_spec_source_diag_tests.rs` の同種 assert と同じ根拠）。
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `gemm.rs`／`tile.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（イシュー #1293 が既に追加済みの `#[cfg(test)] pub`／
-//! `pub(crate)` 面のみを利用する）。`tile::select` の候補表・本番既定
-//! （`MetalGemm::new` の `tile::FRAG_LOAD_CONFIG`）への組み込みは本イシュー
-//! のスコープ外（イシュー #1300 で REJECT・イシュー #1304 で組み込み
-//! 対象なしと確定済み。`docs/perf/metal-gemm-frag-load-candidates.md`
-//! §5・`docs/perf/metal-gemm-n4096-kernel-gap.md` §10.4・§18・本ファイル
-//! 冒頭コメント参照）。
+//! - 入口: [`frag_load_kernel_gpu_ab_production_sizes`][]。5 候補（`tgp-k1`〈= 本番既定
+//!   `tile::FRAG_LOAD_CONFIG`〉・`tgp-k2`・`device-legacy`・`device-hoisted-k1`・
+//!   `device-hoisted-k2`）へ `measure_one_phase_trial` を trial ごとに交互に呼び、
+//!   `kernel_gpu_secs` の中央値と base（`tgp-k1`）比・`device-legacy` 比を出力する。
+//! - 候補の組み立て: `tgp-*` は `staged=true` の本番選択構成をそのまま使う。`device-*` は
+//!   `TileConfig { staged: false, ..cfg }` の twin で、`validate` が通らなければ対象外にする。
+//! - 配置: `pub(crate)` 項目へ到達するため `lib.rs` の兄弟モジュールに置く。
+//!   専用コンテキスト 1 個を共有するので GPU 競合を避けるため `--test-threads=1` で流す。
+//! - メモリ: N=4096・5 候補同時保持で約 13.4 GiB。N ごとに `keep_alive` を drop してピークを 1 N 分に抑える。
+//! - gating: `kernel_gpu` の大小への `assert!` はしない（flaky 化防止）。`resolved_cfg ==
+//!   requested_cfg`（フォールバックした反復を比較に混入させない）だけを fail-closed に assert する。
+//! - プロダクションコードは変えない。`tile::select` と `MetalGemm::new` の既定への組み込み対象は
+//!   なしと確定済み（`docs/perf/metal-gemm-n4096-kernel-gap.md` §10.4）。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

@@ -251,10 +251,10 @@ const FORWARD_HEAD: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
 ///   （Tape の `scalar_unary_gelu` と同じ式・同じ `compile_options()`。pragma は付けない）。
 /// - Tanh: Tape の `ew_tanh_f32` と同じ `metal::precise::tanh`。
 /// - Sigmoid: Tape はホストの `eval::sigmoid_scalar`（符号分岐形・ホスト libm の `expf`）で計算する。
-///   `metal::precise::exp` はホスト libm と最終桁がずれる（#4520 で最大 5.96e-8 を実測）ため、
-///   soft-f64 の `act_sigmoid`（ホストモデル `activation_soft_model::sigmoid_bits`。正しく丸める `exp`）を使う
-///   （イシュー #4576）。macOS の `expf` は正しく丸められない入力を持つため Tape と bit 一致しない入力が
-///   あり、Mac で実測した構成だけ REQ-2 統一複合判定で比べる（所有者決定 2026-11-28。監査記録 §23.10）。
+///   `metal::precise::exp` はホスト libm と最終桁がずれる（最大 5.96e-8 を実測）ため、soft-f64 の `act_sigmoid`
+///   （ホストモデル `activation_soft_model::sigmoid_bits`。正しく丸める `exp`）を使う。macOS の `expf` は
+///   正しく丸められない入力を持つため Tape と bit 一致しない入力があり、Mac で実測した構成だけ REQ-2 統一複合判定で
+///   比べる（所有者決定。監査記録 §23.10）。
 ///
 /// 外部入力は埋め込まず、固定の `&'static str` だけを連結する（A03）。
 pub fn forward_kernel_source(kind: ChainActKind) -> String {

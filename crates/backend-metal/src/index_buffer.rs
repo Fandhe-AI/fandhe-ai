@@ -1,15 +1,9 @@
-//! `i32`／`u32` 要素を保持する Metal バッファ（gather／scatter カーネル
-//! 専用の入力バッファ。イシュー #1778）。
+//! `i32`／`u32` 要素を保持する Metal バッファ（gather／scatter カーネル専用の入力バッファ）。
 //!
-//! [`crate::buffer::MetalBuffer`]（f32 専用）・[`crate::half_buffer::
-//! MetalHalfBuffer`]（f16 専用）と同じ設計判断で、既存 f32 専用型の
-//! シグネチャに一切触れない独立した型として新設する。`gather_scatter.rs`
-//! が `index`（i32）・`shapes`（u32）バッファの確保に使う。当初は
-//! 読み戻し API を持たない入力専用設計だったが、`unique`（イシュー
-//! #1734）のビットニックソート結果（`u32` キー配列）を GPU 側で
-//! `dedup` せずホストへ読み戻す必要があるため、[`Self::
-//! read_to_vec_u32`]（`u32` キー readback 専用。イシュー #1734）のみを
-//! 追加した（gather／scatter の出力自体は引き続き f32 で
+//! [`crate::buffer::MetalBuffer`]（f32 専用）・[`crate::half_buffer::MetalHalfBuffer`]（f16 専用）と同じ設計判断で、
+//! 既存 f32 専用型のシグネチャに触れない独立した型。`gather_scatter.rs` が `index`（i32）・`shapes`（u32）
+//! バッファの確保に使う。readback は `unique` のビットニックソート結果（`u32` キー配列）を GPU 側で `dedup`
+//! せずホストへ読み戻すための `Self::read_to_vec_u32` だけを持つ（gather／scatter の出力は f32 で
 //! `crate::buffer::MetalBuffer` を使う）。
 
 use objc2::rc::Retained;

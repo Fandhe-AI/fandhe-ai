@@ -1,29 +1,16 @@
-//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`。イシュー #1751・
-//! 親 #1613・依存 #1750）の起動 API（実行時コンパイル・パイプライン
-//! 保持・実行）と `CastOps for MetalBackendOps` 実装。
+//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`）の起動 API（実行時コンパイル・パイプライン保持・
+//! 実行）と `CastOps for MetalBackendOps` 実装。
 //!
-//! `unique.rs::MetalUnique`（CUDA 版 `unique.rs::CudaUnique` と対に
-//! なる構成）と同じ方針を踏襲する: [`MetalCast::new`] が
-//! `shaders/cast.metal` を実行時コンパイルしてパイプライン（6 個）を
-//! 保持し、`run_*` へホスト側スライスを渡すだけでバッファ確保・
-//! ディスパッチ・readback を内部で完結できる。`impl CastOps for
-//! MetalBackendOps` は `crates/backend-cuda/src/cast.rs` と同じ配置
-//! 規約（「impl は dtype ファイル・accessor は `ops.rs`」）で本
-//! ファイルへ置く。
+//! `unique.rs::MetalUnique` と同じ方針: [`MetalCast::new`] が `shaders/cast.metal` を実行時コンパイルして
+//! パイプライン（6 個）を保持し、`run_*` へホスト側スライスを渡すだけでバッファ確保・ディスパッチ・
+//! readback を内部で完結できる。`impl CastOps for MetalBackendOps` は `crates/backend-cuda/src/cast.rs`
+//! と同じ配置規約（impl は dtype ファイル・accessor は `ops.rs`）で本ファイルに置く。
 //!
-//! # f64 2 方向は実装しない
-//!
-//! MSL は `double` 非対応のため `cast_f32_to_f64`／`cast_f64_to_f32`
-//! は本ファイルにメソッド自体を実装しない（`CastOps` の既定
-//! `Unsupported` のまま。`shaders/cast.metal` 冒頭コメント参照）。
-//! `Var::cast::<f64>()`／`Tensor<f64>::to_f32()` を Metal バックエンド
-//! で呼ぶと自動的にホスト参照実装へフォールバックする（`tensor-core::
-//! cast` モジュール doc「フォールバック規則」）。
-//!
-//! # 数値契約
-//!
-//! 算術を含まない変換のため **bit 完全一致**（NaN のみクラス一致）。
-//! カーネル記述規則の詳細は `shaders/cast.metal` 冒頭コメントを正とする。
+//! - f64 2 方向は実装しない: MSL は `double` 非対応のため `cast_f32_to_f64`／`cast_f64_to_f32` は
+//!   `CastOps` の既定 `Unsupported` のまま（`shaders/cast.metal` 冒頭参照）。`Var::cast::<f64>()`／
+//!   `Tensor<f64>::to_f32()` は自動的にホスト参照実装へフォールバックする（`tensor-core::cast` doc）。
+//! - 数値契約: 算術を含まない変換のため bit 完全一致（NaN のみクラス一致）。カーネル記述規則は
+//!   `shaders/cast.metal` 冒頭を正とする。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
@@ -47,26 +34,14 @@ const CAST_MSL_SRC: &str = include_str!("shaders/cast.metal");
 /// 同じ値・同じ判断根拠）。
 const CAST_THREADGROUP_WIDTH: usize = 256;
 
-/// `numel` がカーネル引数 `constant uint&` へ収まるかを検証する
-/// （`checked_u32_numel`〈`impl CastOps for MetalBackendOps` の入口
-/// 検査〉の `MetalError` 版）。
+/// `numel` がカーネル引数 `constant uint&` へ収まるかを検証する（`impl CastOps for MetalBackendOps` の入口検査
+/// `checked_u32_numel` の `MetalError` 版）。
 ///
-/// `MetalCast::run_*` は `pub` メソッドであり `impl CastOps for
-/// MetalBackendOps`（`checked_u32_numel` を経由する）を経ずに直接
-/// 呼び出せる。`u32::MAX` 超のスライスを直接渡すと、是正前は
-/// `numel as u32` が下位ビットへ切り詰められ、`MetalCastBuffer::
-/// new_zeroed`／`MetalBuffer::new_zeroed` が確保する出力バッファの
-/// 要素数（切り詰め後の `numel_u`）とカーネルへ渡す境界検査用の値
-/// （同じ切り詰め後の `numel_u`）は一致するため確保自体は成功するが、
-/// 実際にホストから渡された入力の一部だけを変換した結果を
-/// `Ok`（成功）として返してしまう（サイレントな部分変換。codex-review
-/// P2 指摘・イシュー #1751）。各 `run_*` の確保直前でこの検証を行い、
-/// 収まらない場合は確保前に拒否する（呼び出し元は形状理由の
-/// `Unsupported` を経由してホストフォールバックへ委ねる設計のため、
-/// ここでは `MetalError::ShapeMismatch` を返し `map_cast_error` に
-/// 委ねる。`impl CastOps` の `checked_u32_numel` と多重検査になるが、
-/// 公開入口〈`MetalCast::run_*` 自体〉での fail-closed 検査として
-/// 独立して機能させる）。
+/// `MetalCast::run_*` は `pub` で `impl CastOps` を経ずに直接呼べる。`u32::MAX` 超のスライスをそのまま渡すと
+/// `numel as u32` が切り詰められ、確保も境界検査も切り詰め後の値で成功してしまい、入力の一部だけを変換した結果を
+/// `Ok` で返してしまう（サイレントな部分変換）。各 `run_*` の確保直前にこの検証を行い、収まらなければ
+/// 確保前に `MetalError::ShapeMismatch` で拒否する（呼び出し元は `map_cast_error` 経由でホストフォールバックへ
+/// 委ねる）。`checked_u32_numel` との多重検査になるが、公開入口での fail-closed 検査として独立して機能させる。
 fn checked_u32_numel_for_dispatch(numel: usize) -> Result<u32, MetalError> {
     u32::try_from(numel).map_err(|_| MetalError::ShapeMismatch {
         detail: format!("cast: numel={numel} exceeds u32::MAX (Metal kernel argument type)"),
@@ -282,14 +257,10 @@ fn encode_cast_dispatch(
 }
 
 /// `x` を稠密化し `f32`（`ops::checked_shape_numel` に基づく共通前処理。
-/// `crates/backend-cuda/src/cast.rs::checked_contiguous` と同じ設計。
-/// 空テンソルの場合は `Ok(None)` を返す）。
+/// `crates/backend-cuda/src/cast.rs::checked_contiguous` と同じ設計。空テンソルの場合は `Ok(None)` を返す）。
 ///
-/// 加えて `ops::checked_bytes_for::<T>` で要素型 `T` 換算のバイト
-/// サイズが `Vec` の allocation 上限（`isize::MAX` バイト）に収まるか
-/// も `.contiguous()` 呼び出し直前に検査する（codex-review P1 指摘・
-/// Cursor Bugbot 同一箇所指摘・イシュー #1751。`crates/backend-cuda/
-/// src/cast.rs::checked_contiguous` の是正と同じ理由・同じ判断）。
+/// `.contiguous()` 呼び出し直前に `ops::checked_bytes_for::<T>` で要素型 `T` 換算のバイトサイズが
+/// `Vec` の allocation 上限（`isize::MAX` バイト）に収まるかも検査する（CUDA 側と同じ理由）。
 fn checked_contiguous<T: fandhe_ai_tensor_core::Element>(
     x: &Tensor<T>,
 ) -> Result<Option<Tensor<T>>, BackendError> {
@@ -435,11 +406,10 @@ impl CastOps for MetalBackendOps {
 mod tests {
     use super::*;
 
-    /// codex-review P1 指摘・Cursor Bugbot 同一箇所指摘の回帰テスト
-    /// （イシュー #1751）。`crates/backend-cuda/src/cast.rs::tests::
-    /// checked_contiguous_rejects_huge_broadcast_view_input_without_panicking`
-    /// と同型。`checked_contiguous` は GPU driver 呼び出しより前に
-    /// 完結するため GPU 非依存の通常テストとして実行できる。
+    /// `checked_contiguous` が巨大な broadcast view を確保前に拒否する回帰テスト。
+    /// `crates/backend-cuda/src/cast.rs::tests::
+    /// checked_contiguous_rejects_huge_broadcast_view_input_without_panicking` と同型で、GPU driver 呼び出しより
+    /// 前に完結するため GPU 非依存の通常テストとして実行できる。
     #[test]
     fn checked_contiguous_rejects_huge_broadcast_view_input_without_panicking() {
         let base = Tensor::<f32>::new(vec![0.0f32], &[1usize]).unwrap();

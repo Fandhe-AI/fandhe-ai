@@ -1,25 +1,14 @@
-//! `shaders/interpolate.metal::interpolate_nearest_f32` の**ホスト側
-//! 逐語モデル**（イシュー #1757）。
+//! `shaders/interpolate.metal::interpolate_nearest_f32` のホスト側逐語モデル。
 //!
-//! `crate::gather_scatter_model`（`soft_f64`・`layout` も同様）と同じ
-//! 設計判断で `objc2` 系 FFI に一切触れない純粋関数群のため cfg を
-//! 付けず、Linux（本実装環境・CI）でも単体テストが回る。カーネル本体
-//! （`cfg(target_os = "macos")` 限定の `interpolate.rs`）は macOS 実機
-//! なしにテストできないため、カーネルのアルゴリズムをここで Rust
-//! として逐語再現し、CPU 参照実装（`fandhe_ai_backend_cpu::
-//! CpuBackendOps`。テストのみで依存する dev-dependency）との bit 一致
-//! を Linux 上で機械的に固定する。
+//! `crate::gather_scatter_model` と同じ設計判断で `objc2` 系 FFI に触れない純粋関数群のため cfg を付けず、
+//! Linux でも単体テストが回る。カーネル本体（macOS 限定の `interpolate.rs`）は実機なしにテストできないため、
+//! アルゴリズムをここで Rust として逐語再現し、CPU 参照実装（`fandhe_ai_backend_cpu::CpuBackendOps`。
+//! dev-dependency）との bit 一致を Linux 上で固定する。
 //!
-//! [`interpolate_nearest_model`] はカーネルの添字計算（末尾軸から
-//! `%`／`/=` で剥がす方式）と 1 対 1 対応する。`shaders/
-//! interpolate.metal` を変更した場合は本モジュールも追従させること。
-//!
-//! `gather_scatter_model.rs::validate_shapes_fit_u32`（`GS_MAX_RANK`
-//! 固定長スタック配列方式の rank 上限検査）とは異なり、本モジュールは
-//! `crate::gather_scatter_model` の rank 上限を継承しない
-//! （interpolate カーネルは gather／scatter と違い座標配列を保持
-//! しないため rank 上限を設ける理由がない。`shaders/interpolate.metal`
-//! 冒頭コメント参照）。
+//! [`interpolate_nearest_model`] はカーネルの添字計算（末尾軸から `%`／`/=` で剥がす方式）と 1 対 1 に
+//! 対応する。`shaders/interpolate.metal` を変更したら本モジュールも追従させる。
+//! `crate::gather_scatter_model` の rank 上限は継承しない（interpolate カーネルは座標配列を保持しないため
+//! 上限を設ける理由がない。`shaders/interpolate.metal` 冒頭参照）。
 
 use fandhe_ai_tensor_core::ShapeError;
 
@@ -65,30 +54,23 @@ fn nearest_src_coord(dst: usize, in_size: usize, out_size: usize) -> usize {
     src.min(in_size - 1)
 }
 
-/// `MetalInterpolate::run_nearest_f32`（`crate::interpolate`）の起動前
-/// 検査をカーネル本体から切り離した純関数版（`crate::
-/// gather_scatter_model::validate_gather_launch` と同じ理由で Linux
-/// 実行可能。イシュー #1799 教訓の踏襲）。
+/// `MetalInterpolate::run_nearest_f32`（`crate::interpolate`）の起動前検査をカーネル本体から切り離した
+/// 純関数版（`crate::gather_scatter_model::validate_gather_launch` と同じ理由で Linux 実行可能）。
 ///
-/// 検査順序: ①各 shape 要素が `u32` に収まること（`in_shape`／
-/// `out_shape` とも。カーネル引数 `constant uint*` は 32bit のため）→
-/// ②[`fandhe_ai_tensor_core::interpolate_out_shape`]（rank・空間軸
-/// サイズ・出力要素数オーバーフロー検査）→ ③出力要素数が 0 なら
-/// 早期 `Ok(0)` → ④出力要素数が `u32` へ収まること → ⑤`input` の
-/// 実スライス長が `in_shape` の要素数積と一致すること → ⑥`in_shape`
-/// の行優先ストライド（`crate::interpolate::row_major_strides_u32` が
-/// カーネル引数 `constant uint*` へ渡す値と同じ計算）が各軸とも `u32`
-/// へ収まること。
+/// 検査順序:
+/// 1. 各 shape 要素が `u32` に収まること（`in_shape`／`out_shape` とも。カーネル引数 `constant uint*` が 32bit のため）
+/// 2. [`fandhe_ai_tensor_core::interpolate_out_shape`]（rank・空間軸サイズ・出力要素数オーバーフロー）
+/// 3. 出力要素数が 0 なら早期 `Ok(0)`
+/// 4. 出力要素数が `u32` へ収まること
+/// 5. `input` の実スライス長が `in_shape` の要素数積と一致すること
+/// 6. `in_shape` の行優先ストライド（`crate::interpolate::row_major_strides_u32` と同じ計算）が各軸とも
+///    `u32` へ収まること
 ///
-/// ⑥は①（各次元単体の `u32` 収容）だけでは保証されない: 例えば
-/// `in_shape=[2,65536,65536]` は各次元とも `u32::MAX` 未満だが、先頭軸
-/// のストライド（`65536 * 65536 = 4294967296 = 2^32`）は `u32` に収まらず
-/// `as u32` で `0` へ切り詰まる。切り詰まったストライドをカーネルへ
-/// 渡すとバックエンド間数値一致契約（`.claude/rules/coding-rust.md`）
-/// に反する誤読（2 番目以降の batch が先頭 batch を読み直す等）を
-/// 引き起こすため、切り詰め前にここで検出し型付きエラーを返す
-/// （イシュー #1834 codex-review P1 是正）。戻り値は出力要素数
-/// （`numel`。0 の場合はカーネル起動不要を呼び出し元へ伝える）。
+/// 6 は 1 だけでは保証されない。例えば `in_shape=[2,65536,65536]` は各次元が `u32::MAX` 未満だが先頭軸の
+/// ストライド（2^32）は `as u32` で `0` に切り詰まり、2 番目以降の batch が先頭 batch を読み直す
+/// （バックエンド間数値一致契約 `.claude/rules/coding-rust.md` に反する）。切り詰め前に型付きエラーを返す。
+///
+/// 戻り値は出力要素数（`numel`。0 ならカーネル起動不要を呼び出し元へ伝える）。
 pub fn validate_interpolate_launch(
     input: &[f32],
     in_shape: &[usize],
@@ -131,21 +113,13 @@ pub fn validate_interpolate_launch(
     Ok(numel)
 }
 
-/// `shaders/interpolate.metal::interpolate_nearest_f32` のホスト側
-/// 逐語モデル（イシュー #1757）。
+/// `shaders/interpolate.metal::interpolate_nearest_f32` のホスト側逐語モデル。
 ///
-/// 本関数は `pub` かつ `#[cfg(test)]` の外にあるため、
-/// [`crate::gather_scatter_model::gather_model`] と同じ理由で入口に
-/// [`validate_interpolate_launch`] を呼ぶ（本番経路で panic させない
-/// 方針。`.claude/rules/coding-rust.md`）。
+/// 本関数は `pub` かつ `#[cfg(test)]` の外にあるため、[`crate::gather_scatter_model::gather_model`] と同じ理由で
+/// 入口に [`validate_interpolate_launch`] を呼ぶ（本番経路で panic させない。`.claude/rules/coding-rust.md`）。
 ///
-/// 添字の蓄積（`in_flat`）は `u64` で行い、`shaders/interpolate.metal`
-/// の `ulong` 演算契約と一致させる（イシュー #1834 codex-review P0
-/// 是正。以前は `i64` を使っており、この符号付き／符号なしの差自体は
-/// `usize`〈通常 64bit〉が実務上オーバーフローしないホスト環境では
-/// 表面化しないが、カーネル側の整数契約〈`ulong` 採用の理由は
-/// `interpolate.metal` 冒頭コメント参照〉とモデル側の整数契約を
-/// 一致させることを本モジュール doc が要求しているため揃える）。
+/// 添字の蓄積（`in_flat`）は `u64` で行い、`shaders/interpolate.metal` の `ulong` 演算契約と一致させる
+/// （`ulong` 採用の理由は `interpolate.metal` 冒頭参照）。
 pub fn interpolate_nearest_model(
     input: &[f32],
     in_shape: &[usize],
@@ -180,20 +154,10 @@ pub fn interpolate_nearest_model(
     Ok(out)
 }
 
-/// `MetalInterpolate::run_bilinear_f32`（`crate::interpolate`）の
-/// 起動前検査（イシュー #1762。[`validate_interpolate_launch`] の
-/// bilinear 版）。`nearest` 版と異なり [`fandhe_ai_tensor_core::
-/// interpolate_out_shape_for_mode`]（`Bilinear` mode）で
-/// `size.len() == 2` の追加検査を経由する。
-///
-/// 検査順序: ①各 shape 要素が `u32` に収まること → ②`interpolate_
-/// out_shape_for_mode`（rank・空間軸サイズ・出力要素数オーバーフロー・
-/// `size.len()==2` を検査）→ ③出力要素数が 0 なら早期 `Ok(0)` →
-/// ④出力要素数が `u32` へ収まること → ⑤`input` の実スライス長が
-/// `in_shape` の要素数積と一致すること → ⑥`in_shape` の行優先
-/// ストライドが各軸とも `u32` へ収まること（[`validate_interpolate_
-/// launch`] の同種検査と同じ理由。イシュー #1834 codex-review P1
-/// 是正の踏襲）。
+/// `MetalInterpolate::run_bilinear_f32`（`crate::interpolate`）の起動前検査
+/// （[`validate_interpolate_launch`] の bilinear 版）。`nearest` 版と異なり
+/// [`fandhe_ai_tensor_core::interpolate_out_shape_for_mode`]（`Bilinear` mode）で `size.len() == 2` の
+/// 追加検査を経由する。検査順序は [`validate_interpolate_launch`] と同じ（①〜⑥のストライド検査を含む）。
 pub fn validate_interpolate_bilinear_launch(
     input: &[f32],
     in_shape: &[usize],
@@ -555,18 +519,13 @@ mod tests {
         assert!(matches!(err, ShapeError::RankMismatch { .. }));
     }
 
-    // イシュー #1834 codex-review P1 是正の回帰テスト。
+    // ストライドの `u32` 切り詰め検査の回帰テスト。
 
     #[test]
     fn row_major_strides_axis0_overflows_u32_for_review_example_shape() {
-        // レビュー指摘の再現形状: `in_shape=[2,65536,65536]` は各次元
-        // とも `u32::MAX` 未満だが、先頭軸のストライド
-        // `65536 * 65536 = 2^32` は `u32` に収まらず `as u32` で `0`
-        // へ切り詰まる（`validate_interpolate_launch` が是正前に
-        // 見逃していたケース）。総要素数（約 172 億バイト）を実際に
-        // 確保するテストは非現実的なため、ストライド計算自体
-        // （`row_major_strides`。純粋関数・アロケーションなし）を
-        // 直接検証する。
+        // 再現形状: `in_shape=[2,65536,65536]` は各次元とも `u32::MAX` 未満だが、先頭軸のストライド
+        // `65536 * 65536 = 2^32` は `as u32` で `0` へ切り詰まる。総要素数（約 172 億バイト）の確保は
+        // 非現実的なため、ストライド計算自体（`row_major_strides`。純粋関数）を直接検証する。
         let strides = row_major_strides(&[2, 65536, 65536]);
         assert_eq!(strides, vec![65536usize * 65536, 65536, 1]);
         assert!(strides[0] > u32::MAX as usize);

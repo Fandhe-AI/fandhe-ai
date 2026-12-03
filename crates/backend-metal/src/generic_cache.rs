@@ -1,25 +1,15 @@
-//! `Mutex<Option<Arc<T>>>` に対する「ヒットなら clone・ミスなら構築して
-//! 登録する」汎用キャッシュロジック（イシュー #930 codex-review 対応）。
+//! `Mutex<Option<Arc<T>>>` に対する「ヒットなら clone・ミスなら構築して登録する」汎用キャッシュ
+//! ロジック。
 //!
-//! `context_cache.rs`（`cfg(target_os = "macos")` 限定・イシュー #930）の
-//! `cached_context`／`cached_gemm` 等が使うコア判定ロジックをここへ切り出す。
-//! 本モジュールは `objc2` 系 FFI・`MetalError` 等 macOS 固有の具体型に
-//! 一切触れない純粋ロジックのみで構成するため `cfg(target_os = "macos")`
-//! を付けず、`pad.rs`／`tile.rs`／`row_kernel.rs` と同じ設計判断で Linux
-//! （CI・本実装環境）の `cargo test -p fandhe-ai-backend-metal` でも
-//! 単体テストが回るようにしてある。
+//! `context_cache.rs`（`cfg(target_os = "macos")` 限定）の `cached_context`／`cached_gemm` 等が使う
+//! コア判定ロジックを切り出したもの。`objc2` 系 FFI・`MetalError` 等 macOS 固有の具体型に触れない
+//! 純粋ロジックなので `cfg(target_os = "macos")` を付けず、Linux でも単体テストが回る。
+//! `context_cache.rs` 側は Metal 固有の poison エラー変換（`MetalError::ContextCacheUnavailable`）だけを
+//! クロージャで注入し、ロック区間分割・登録判定は本モジュールへ委譲する（ロジックの二重管理を避ける）。
 //!
-//! `context_cache.rs` 側は Metal 固有の poison エラー変換
-//! （`MetalError::ContextCacheUnavailable` への変換）のみをクロージャで
-//! 注入し、それ以外のロック区間分割・登録判定ロジックは本モジュールへ
-//! 完全に委譲する（ロジックの二重管理を避ける）。
-//!
-//! 本番からの唯一の呼び出し元 `context_cache.rs` は `cfg(target_os =
-//! "macos")` 限定（`lib.rs`）のため、非 macOS ビルド（Linux 単体ビルド・
-//! `cargo build`／`cargo clippy` の非テストパス）では本モジュールの関数が
-//! 「クレート内から到達不能」と判定され dead_code lint が誤検知する
-//! （`row_kernel.rs` 冒頭コメントと同じ状況・同じ対処方針）。`pub` へ広げず
-//! `cfg_attr` で対象を非 macOS ビルドに限定して抑制する。
+//! 本番からの唯一の呼び出し元 `context_cache.rs` は macOS 限定のため、非 macOS ビルドでは本モジュールの
+//! 関数が到達不能と判定され dead_code lint が誤検知する（`row_kernel.rs` 冒頭と同じ状況）。`pub` へ
+//! 広げず `cfg_attr` で非 macOS ビルドに限定して抑制する。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -79,29 +69,18 @@ fn lock_cache_map<K, V, E>(
         .map_err(|e| on_poison(format!("context cache mutex poisoned: {e}")))
 }
 
-/// キー付き（`HashMap<K, V>`）版の [`get_or_build`]（イシュー #1707。
-/// `context_cache::cached_scalar_unary_pipeline`／
+/// キー付き（`HashMap<K, V>`）版の [`get_or_build`]（`context_cache::cached_scalar_unary_pipeline`／
 /// `cached_scalar_binary_pipeline` 専用）。
 ///
-/// [`get_or_build`] が単一エントリの `Mutex<Option<Arc<T>>>` を扱うのに
-/// 対し、本関数は複数キー（ここでは `ScalarUnaryOp`／`ScalarBinaryOp` の
-/// `kind_name()`）を持つカーネル/パイプラインキャッシュを扱う。値の
-/// 型 `V` 自体を共有可能にする（`Clone` で安価に複製できる。
-/// `objc2::rc::Retained<T>` は参照カウント clone のため要件を満たす）
-/// 前提とし、[`get_or_build`] のように呼び出し元へ `Arc<T>` へ包んで
-/// 返す必要はない（二重の参照カウントラップを避ける。実装計画
-/// §2「キャッシュ値型」参照）。
+/// 複数キー（`ScalarUnaryOp`／`ScalarBinaryOp` の `kind_name()`）を持つパイプラインキャッシュを扱う。
+/// 値型 `V` は `Clone` で安価に複製できる前提（`objc2::rc::Retained<T>` は参照カウント clone）で、
+/// [`get_or_build`] のように `Arc<T>` へ包んで返さない（二重の参照カウントラップを避ける）。
 ///
-/// ロック区間を 2 段に分ける設計判断（先に読み取り専用でヒット判定、
-/// ミス時のみ `build` をロック外で実行してから再度ロックして登録）は
-/// [`get_or_build`] と同一。2 スレッドが同時に同じキーをミスした場合は
-/// 両方が `build`（MSL コンパイル等を含みうる）を実行しうるが、登録は
-/// `entry().or_insert_with` で先着 1 件のみが採用され、後着側の構築
-/// 結果は呼び出し元へ返した後 drop されるだけであり数値的な誤りには
-/// つながらない（許容する冗長構築。[`get_or_build`] と同じ契約）。
-///
-/// `build` の失敗（`Err`）はキャッシュへ格納せず、そのまま呼び出し元へ
-/// 伝播する（fail-fast 契約。[`get_or_build`] と同一）。
+/// - ロック区間: 先に読み取り専用でヒット判定し、ミス時のみ `build` をロック外で実行してから
+///   再度ロックして登録する（[`get_or_build`] と同一）。
+/// - 同時ミス: 2 スレッドが同じキーをミスすると両方が `build` を実行しうるが、登録は
+///   `entry().or_insert_with` で先着 1 件だけが採用され、後着の結果は drop される（許容する冗長構築）。
+/// - エラー: `build` の失敗（`Err`）はキャッシュへ格納せずそのまま伝播する（fail-fast）。
 pub(crate) fn get_or_build_keyed<K, V, E>(
     cache: &Mutex<HashMap<K, V>>,
     key: K,

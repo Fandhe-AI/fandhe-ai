@@ -1,33 +1,22 @@
-//! 常駐チェーンの Conv2d forward（`BackendOps::conv2d_forward_device_tracked` の Metal 実装。
-//! イシュー #4513・親 #4488）が積む dispatch 列を、GPU に触れずに決める純関数モデル。
-//!
-//! # 役割と呼び出し文脈
-//! `ops.rs::MetalBackendOps::conv2d_forward_device_impl`（macOS 限定）が、最初の encode より前に
-//! [`plan_conv2d_forward_device`] を呼んで全検査（A03・A04）を済ませ、返った [`ConvForwardPlan`] の
-//! [`ConvForwardPlan::call`] を順に `gemm.rs::encode_strided_bias_act_prepared_with_c_offset` へ渡す。
-//! `im2col_model`・`scan_model` と同じ設計判断で `objc2` 系 FFI に触れないため `cfg(target_os)` を付けず、
-//! offset・layout の写像と範囲検査を Linux（CI）で検証できる。
-//!
-//! # 構成（既存カーネルだけを使う。新しいシェーダーは作らない）
+//! 常駐チェーンの Conv2d forward（`BackendOps::conv2d_forward_device_tracked` の Metal 実装）が積む
+//! dispatch 列を、GPU に触れずに決める純関数モデル。新しいシェーダーは作らず既存カーネルだけを使う。
 //! 数値の基準は Tape 経路 `autodiff::grad::conv2d_with_fallback`
 //! （`im2col` → `(n, g)` ごとの `gemm_batched`〈NN〉→ bias の `add` → `relu`）。
+//!
+//! - 呼び出し: `ops.rs::MetalBackendOps::conv2d_forward_device_impl`（macOS 限定）が最初の encode より前に
+//!   [`plan_conv2d_forward_device`] で全検査（A03・A04）を済ませ、[`ConvForwardPlan::call`] を順に
+//!   `gemm.rs::encode_strided_bias_act_prepared_with_c_offset` へ渡す。`objc2` 系 FFI に触れないため
+//!   `cfg(target_os)` を付けず、offset・layout の写像と範囲検査を Linux（CI）で検証できる。
 //! - [`ConvForwardRoute::NoBias`]: Tape と同じ `(n, g)` ごとの NN の GEMM。ReLU は epilogue へ融合する
-//!   （`gemm.metal` 冒頭の数値契約は、非融合の `gemm → add → relu` と bit 一致すると明記している）。
+//!   （`gemm.metal` 冒頭の数値契約が、非融合の `gemm → add → relu` と bit 一致すると明記している）。
 //! - [`ConvForwardRoute::BiasPerChannel`]: 出力チャネル `(n, co)` ごとの `n = 1` の TN GEMM
-//!   （A = colᵀ、B = weight の `co` 行、bias は要素 offset で 1 要素）。epilogue の bias は列方向だが
-//!   Conv の bias は出力チャネル方向なので、チャネルを「列」に置くことで転置カーネルも broadcast 加算
-//!   カーネルも作らずに epilogue の `v += bias[col]` を使える。出力 `[P, 1]` はメモリ上 `[1, P]` と同じで、
-//!   NCHW へ直接書ける。
-//!
-//! # bit 一致の静的な根拠（実機は未検証）
-//! (i) `gemm_tiled_bias_act` は NN・TN とも TILE 順の `acc = fma(tile_a, tile_b, acc)` で積み、`fma` の
-//! 乗数は可換なので各出力要素の積和は同じ k 順・同じ丸め（k 側のゼロ詰めも k だけで決まる）。
-//! (ii) epilogue の `v += bias[col]` は Tape の `ew_add_f32` と同じ単一の f32 加算。(iii) epilogue の relu は
-//! `ew_relu_f32` と同一式。(iv) im2col は Tape と同じカーネル。単体テストは offset・layout の写像だけを
-//! ホスト模型で検証する（GPU の挙動の検証ではない）。
-//!
-//! # 範囲（承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16）
-//! 新規 `unsafe` は持たない。
+//!   （A = colᵀ、B = weight の `co` 行、bias は要素 offset で 1 要素）。epilogue の bias は列方向なので、
+//!   チャネルを「列」に置けば転置も broadcast 加算カーネルも作らずに `v += bias[col]` を使える。
+//!   出力 `[P, 1]` はメモリ上 `[1, P]` と同じで NCHW へ直接書ける。
+//! - bit 一致の根拠（実機は未検証）: `gemm_tiled_bias_act` は NN・TN とも TILE 順の `fma` 累積で各出力要素の
+//!   k 順・丸めが同じ。epilogue の `v += bias[col]`・relu は Tape の `ew_add_f32`・`ew_relu_f32` と同一式。
+//!   im2col は Tape と同じカーネル。単体テストは offset・layout の写像だけをホスト模型で検証する。
+//! - 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16。新規 `unsafe` は持たない。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{

@@ -1,39 +1,24 @@
 //! 常駐チェーンの Conv2d backward（`BackendOps::conv2d_backward_weight_device_tracked`・
-//! `conv2d_backward_input_device_tracked` の Metal 実装。イシュー #4514・親 #4488）が積む dispatch 列を、
-//! GPU に触れずに決める純関数モデル。
+//! `conv2d_backward_input_device_tracked` の Metal 実装）が積む dispatch 列を、GPU に触れずに決める
+//! 純関数モデル。新しいシェーダーは作らず既存カーネルだけを使う。数値の基準は同一デバイスの Tape 経路
+//! （`autodiff::grad` の `Op::Conv2d` VJP）。
 //!
-//! # 役割と呼び出し文脈
-//! `ops.rs::MetalBackendOps::conv2d_backward_{weight,input}_device_impl`（macOS 限定）が、最初の encode より
-//! 前に [`plan_conv2d_backward_weight_device`]・[`plan_conv2d_backward_input_device`] を呼んで全検査
-//! （A03・A04）を済ませ、返ったプランの `*_call(i)`・`*_reduce()` を既存の encode 入口へ渡す。
-//! `conv_forward_model`・`im2col_model` と同じ設計判断で `objc2` 系 FFI に触れないため
-//! `cfg(target_os)` を付けず、offset・layout の写像と範囲検査を Linux（CI）で検証できる。
-//!
-//! # 構成（既存カーネルだけを使う。新しいシェーダーは作らない）
-//! 数値の基準は同一デバイスの Tape 経路（`autodiff::grad` の `Op::Conv2d` VJP）。
-//! - **dW**: im2col(input) → `(n, g)` ごとの NT の GEMM（`g[Cout_g, P] @ col[P, K_g]`、B は col の転置 view）
-//!   を `[N, G, Cout_g, K_g]` のスクラッチへ → N 軸を `gemm_bias_grad_reduce_f32`（`f64` 逐次和）で縮約して
-//!   `grad[dw_offset..]` へ（承認記録 MT-4・MT-16・MT-17）
-//! - **db**: `g` を既存 `im2col_f32` で転置（`[N, 1, Cout, P]` を kernel `[1, P]` の入力とみなすと col
-//!   `[N, 1, P, Cout]` が `permute([0,2,3,1])` と同一配置の純コピーになる）→ `[N·P, Cout]` の行方向和を
-//!   `gemm_bias_grad_reduce_f32` で縮約して `grad[db_offset..]` へ（MT-4・MT-17）
-//! - **dX**: `(n, g)` ごとの TN の GEMM（`w_gᵀ[K_g, Cout_g] @ g[Cout_g, P]`）を `[N, G, K_g, P]` のスクラッチ
-//!   へ → `col2im_f32`（gather 型・soft-f64 逐次和）で dX へ（MT-5・MT-16）
-//!
-//! # bit 一致の静的な根拠（実機は未検証）
-//! (i) `gemm_tiled_bias_act` は NN・NT・TN とも TILE 順の `fma` 累積で、転置はロード元の添字が変わる
-//! だけなので各出力要素の k 順・丸めは Tape の contiguous 化した NN と同じ。(ii) 縮約カーネルは
-//! `acc = +0.0`（`f64`）から行昇順に加算し 1 回だけ `f32` へ丸める。`m == 1` は直接コピーで、Tape の
-//! `reduce_axes_to_target_f64`（N 軸が 1 のとき恒等）・`bias_grad_rows_f64`（m == 1 のコピー）と一致する。
-//! (iii) im2col・col2im は Tape と同じカーネル。単体テストは offset・layout の写像と縮約順だけを
-//! ホスト模型で検証する（GPU の挙動の検証ではない）。
-//!
-//! # 範囲外（書き込み前に `Unsupported`）
-//! `N == 0`・`Cout == 0`・`K_g == 0` の dW・db。常駐経路にホストフォールバックはなく、`Ok` で古い勾配を
-//! 残さないため拒否する（dX は入力が空なら確保だけ返す）。
-//!
-//! # 範囲（承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-5・MT-16・MT-17）
-//! 新規 `unsafe` は持たない。
+//! - 呼び出し: `ops.rs::MetalBackendOps::conv2d_backward_{weight,input}_device_impl`（macOS 限定）が最初の
+//!   encode より前に [`plan_conv2d_backward_weight_device`]・[`plan_conv2d_backward_input_device`] で全検査
+//!   （A03・A04）を済ませ、プランの `*_call(i)`・`*_reduce()` を既存の encode 入口へ渡す。
+//!   `objc2` 系 FFI に触れないため `cfg(target_os)` を付けず、offset・layout の写像と範囲検査を Linux で検証できる。
+//! - dW: im2col(input) → `(n, g)` ごとの NT の GEMM を `[N, G, Cout_g, K_g]` のスクラッチへ → N 軸を
+//!   `gemm_bias_grad_reduce_f32`（`f64` 逐次和）で縮約して `grad[dw_offset..]` へ。
+//! - db: `g` を既存 `im2col_f32` で転置（`[N, 1, Cout, P]` を kernel `[1, P]` の入力とみなす）→
+//!   `[N·P, Cout]` の行方向和を同じ縮約カーネルで `grad[db_offset..]` へ。
+//! - dX: `(n, g)` ごとの TN の GEMM を `[N, G, K_g, P]` のスクラッチへ → `col2im_f32`（gather 型・soft-f64 逐次和）で dX へ。
+//! - bit 一致の根拠（実機は未検証）: GEMM は NN・NT・TN とも TILE 順の `fma` 累積で転置はロード元の添字だけが
+//!   変わる。縮約カーネルは `acc = +0.0`（`f64`）から行昇順に加算し 1 回だけ `f32` へ丸め、`m == 1` は
+//!   直接コピー。im2col・col2im は Tape と同じカーネル。単体テストは offset・layout の写像と縮約順だけを
+//!   ホスト模型で検証する（GPU の挙動の検証ではない）。
+//! - 範囲外: `N == 0`・`Cout == 0`・`K_g == 0` の dW・db は書き込み前に `Unsupported`（常駐経路に
+//!   ホストフォールバックはなく、`Ok` で古い勾配を残さないため）。dX は入力が空なら確保だけ返す。
+//! - 承認記録は `docs/backend-metal-resident-stage23-unsafe-audit.md` §12。新規 `unsafe` は持たない。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{Conv2dParams, ShapeError, conv2d_out_shape, im2col_out_shape};

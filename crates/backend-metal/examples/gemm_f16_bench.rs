@@ -1,54 +1,29 @@
-//! Metal f16 GEMM（`gemm_simdgroup_f16`）実測バイナリ（TASK-8.3b・#156）。
+//! Metal f16 GEMM（`gemm_simdgroup_f16`）実測バイナリ。
 //!
-//! REQ-8 性能下限表「Metal f16 対 PyTorch MPS f16」（`docs/spec/04-requirements.md:183`）
-//! の唯一の未実測行に対応する。計測コアは `bench-harness::protocol::run`
-//! （warmup 20 回以上・計測 20 回以上・中央値/Q1/Q3。TASK-8.1）を使い、
-//! `crates/backend-metal/examples/gemm_bench.rs`（f32 4 段計測）と同じ
-//! 計測コア・シードを再利用する（`.claude/rules/coding-rust.md`「ベンチは
-//! 5 回計測の中央値を採用」を満たす）。
+//! REQ-8 性能下限表「Metal f16 対 PyTorch MPS f16」（`docs/spec/04-requirements.md:183`）に対応する。
+//! 計測コアは `bench-harness::protocol::run`（warmup 20 回以上・計測 20 回以上・中央値/Q1/Q3）で、
+//! `crates/backend-metal/examples/gemm_bench.rs`（f32 4 段計測）と同じ計測コア・シードを再利用する。
 //!
-//! 相対値の分母は `scripts/bench/gemm_bench_torch_mps_f16.py`（同一実機上で
-//! 別プロセスとして計測する PyTorch MPS f16 ベースライン）とし、本バイナリ
-//! 自体は Rust 側 `gemm_simdgroup_f16` の TFLOPS のみを出力する（REQ-8 v2
-//! 「同一ハードウェア上の PyTorch とのみ比較」方針。実測記録は
-//! `docs/perf/metal-f16-vs-mps-f16.md` へ転記する）。
+//! - 相対値の分母は `scripts/bench/gemm_bench_torch_mps_f16.py`（同一実機上で別プロセス計測する PyTorch MPS
+//!   f16 ベースライン）。本バイナリは Rust 側の TFLOPS だけを出力する（REQ-8 v2「同一ハードウェア上の
+//!   PyTorch とのみ比較」。実測記録は `docs/perf/metal-f16-vs-mps-f16.md` へ転記する）。
+//! - 計測区間は PyTorch 側（`torch.matmul` + `torch.mps.synchronize()` のみ）と揃え、パディング・
+//!   バッファ確保／アップロード・readback は計測ループの外で行う。入口は
+//!   `MetalGemm::dispatch_f16_prepared_unverified`。`_unverified` suffix と精度未検証の理由は
+//!   `crates/backend-metal/src/gemm.rs::MetalGemm::dispatch_f16_unverified` の doc を参照。
+//! - `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と同一（self-hosted runner を
+//!   ベンチ実行で占有しない・Linux CI ではビルド検証のみ通す）。
+//! - 出力行: 旧経路 `metal_f16_simdgroup_tflops=`（`gemm_simdgroup_f16`。回帰基線）と、新経路
+//!   `gemm_simdgroup_tiled_f16` を `tile::select(m, n, k)` の `TileConfig` で計測する
+//!   `metal_f16_tiled_tflops=`。`dispatch_f16_tiled_prepared_unverified` はデバイス上限超過等で
+//!   サイレントにフォールバックしうるため、resolved `TileConfig` を `tile=` として併記する。
 //!
-//! 計測区間は PyTorch 側（`gemm_bench_torch_mps_f16.py::measure` の
-//! `torch.matmul` + `torch.mps.synchronize()` のみ。入力は測定ループの外で
-//! デバイスへ転送済み）と揃え、パディング・バッファ確保／アップロード・
-//! readback／アンパディングは計測ループの外（ウォームアップ側）で行う。
-//! `MetalGemm::dispatch_f16_prepared_unverified`（`dispatch_f16_unverified`
-//! からエンコード＋コマンドバッファ完了待ちのみを切り出した入口）を使う
-//! （PR #346 Bugbot 指摘 2: 計測区間の不一致修正）。`_unverified` suffix・
-//! 精度未検証の理由は `crates/backend-metal/src/gemm.rs::
-//! MetalGemm::dispatch_f16_unverified` のドキュメントコメント（PR #346
-//! codex-review P1-2 指摘）を参照。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と
-//! 同一（self-hosted runner をベンチ実行で占有しない・Linux CI でも
-//! ビルド検証のみ通す）。
-//!
-//! ## タイル化後経路の追加計測（イシュー #799）
-//!
-//! #796〜#798 で `gemm_simdgroup_f16`（非タイル・1 threadgroup 1 simdgroup
-//! 8x8）を `gemm_simdgroup_tiled_f16`（タイル化・BM/BN/BK/WM/WN・ベクトル化
-//! ロード込み）へ世代更新した。本ファイルは旧経路（`metal_f16_simdgroup_tflops=`
-//! 行。回帰基線として維持）に加え、新経路を `tile::select(m, n, k)` が選ぶ
-//! `TileConfig` で計測する `metal_f16_tiled_tflops=` 行を並記出力する。
-//! `MetalGemm::dispatch_f16_tiled_prepared_unverified` は `pipeline_for_tile_f16`
-//! がデバイス上限超過等でサイレントにフォールバックしうる（`gemm.rs`
-//! ドキュメントコメント参照）ため、戻り値の resolved `TileConfig` を
-//! `tile=` として併記し、実際に採用された構成を透明化する。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! 実行（macOS・Apple Silicon）。実行前に数値一致（`cpu_metal_f16_parity.rs`・
+//! `cpu_metal_f16_tiled_parity.rs`・`gemm_f16_auto_parity.rs`）を確認することを推奨する。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_f16_bench --release
 //! ```
-//!
-//! 実行前に数値一致（`cpu_metal_f16_parity.rs`・タイル化後経路は
-//! `cpu_metal_f16_tiled_parity.rs`・`gemm_f16_auto_parity.rs`）を確認する
-//! ことを推奨する（イシュー #799 実装計画 §4「実機で計測可能な場合のみ」）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture cpu_metal_f16_parity
@@ -74,34 +49,19 @@ mod macos_impl {
         flops / median_secs / 1e12
     }
 
-    /// `m×n×k` の f16 GEMM（`MetalGemm::dispatch_f16_prepared_unverified`）を計測し、
-    /// 中央値 TFLOPS を返す。`gemm_bench.rs::measure_shape` の f16 版
-    /// （ディスパッチ入口が異なるため独立実装）。
-    ///
-    /// パディング・バッファ確保／アップロードは計測ループの外で 1 回だけ
-    /// 行い、計測対象はディスパッチ（エンコード＋コマンドバッファ完了待ち）
-    /// のみとする。PyTorch 側（`gemm_bench_torch_mps_f16.py::measure`）が
-    /// 入力をループ外でデバイス転送し、ループ内は `matmul` +
-    /// `torch.mps.synchronize()` のみを計測するのと同一の同期境界に揃える
-    /// ため（PR #346 Bugbot 指摘 2）。readback／アンパディングも本ベンチの
-    /// 出力には不要なため計測対象に含めない。
-    /// 中央値・Q1・Q3（秒）を TFLOPS へ変換した 3 つ組。`docs/performance-targets.md`
-    /// §4 が中央値に加え Q1/Q3 の記録を必須とする（REQ-8）ため、`measure` は
-    /// `Measurement` の 3 フィールドすべてを保持したまま呼び出し元へ返す
-    /// （codex-review #700 P1 指摘の f32 側修正に揃え、f16 側にも同様に適用。
-    /// `gemm_f32_prepared_bench.rs::TflopsQuartiles` と同型・独立定義）。時間が
-    /// 短いほど TFLOPS が高いため、秒の昇順（`q1_secs` <= `median_secs` <=
-    /// `q3_secs`）をそのまま TFLOPS へ変換すると大小関係が反転する。本構造体の
-    /// `q1`/`q3` は変換元の秒を入れ替えて算出することでこの反転を打ち消し
-    /// （`q1` は `q3_secs` から、`q3` は `q1_secs` から）、TFLOPS 側でも昇順
-    /// （q1_tflops <= median_tflops <= q3_tflops）を保つ（codex-review #700
-    /// P1 指摘の分位点入れ替え・コメント誤記修正の双方に対応）。
+    /// 中央値・Q1・Q3（秒）を TFLOPS へ変換した 3 つ組。`docs/performance-targets.md` §4 が Q1/Q3 の
+    /// 記録を必須とする（REQ-8）ため `Measurement` の 3 フィールドすべてを保持する（`gemm_f32_prepared_bench.rs::
+    /// TflopsQuartiles` と同型・独立定義）。時間が短いほど TFLOPS が高く大小関係が反転するため、
+    /// `q1` は `q3_secs` から、`q3` は `q1_secs` から算出して TFLOPS 側も昇順（q1 <= median <= q3）を保つ。
     struct TflopsQuartiles {
         median: f64,
         q1: f64,
         q3: f64,
     }
 
+    /// `m×n×k` の f16 GEMM（`MetalGemm::dispatch_f16_prepared_unverified`）を計測し、中央値・Q1・Q3 の
+    /// TFLOPS を返す。計測対象はディスパッチ（エンコード＋完了待ち）だけで、パディング・バッファ確保／
+    /// アップロード・readback は計測ループの外に置く（PyTorch 側と同じ同期境界）。
     fn measure(
         gemm: &MetalGemm,
         ctx: &MetalContext,
@@ -131,8 +91,7 @@ mod macos_impl {
         })
         .expect("MeasurementConfig::default は下限（20/20）を満たすため失敗しない");
 
-        // TFLOPS の Q1/Q3 は時間の Q3/Q1 から算出する（上のドキュメンテーション
-        // コメント参照。Bugbot #231 の gemm_bench.rs / gemm_blis_perf.rs と同一対応）。
+        // TFLOPS の Q1/Q3 は時間の Q3/Q1 から算出する（`TflopsQuartiles` の doc 参照）。
         TflopsQuartiles {
             median: tflops(m, n, k, measurement.median_secs),
             q1: tflops(m, n, k, measurement.q3_secs),
@@ -173,22 +132,12 @@ mod macos_impl {
             .expect("C バッファ確保（計測外の事前準備）に失敗した（実機でのみ実行する前提）");
 
         let cfg = tile::select_for_device(m, n, k, ctx.verified_m4_max_gpu_core_count());
-        // ループの外で一度 `dispatch_f16_tiled_prepared_unverified` を呼び、
-        // resolved 構成の取得と `MetalGemm::tiled_f16_cache`（`gemm.rs`
-        // `pipeline_for_tile_f16`）のウォームアップを行う。フォールバックが
-        // 発生しなければ `cfg` と一致する。
-        //
-        // 計測ループ内でも同じ `dispatch_f16_tiled_prepared_unverified` を
-        // 呼ぶため、`pipeline_for_tile_f16` のキャッシュヒット経路
-        // （`borrow()` + `HashMap::get` + `Retained::clone`）は計測区間に
-        // 残る。旧経路 `dispatch_f16_prepared_unverified` は事前構築済みの
-        // `self.pipeline_simdgroup_f16` を直接使うためこのコストを含まず、
-        // 新旧経路の計測区間には非対称なオーバーヘッド（キャッシュ照会 1 回
-        // 分。フルディスパッチに比べ無視できる大きさと見込むが未検証）が
-        // 残る。レビュー指摘（イシュー #799 PR review）を受けて明記する。
-        // 真に対称な計測境界にするには新経路にも「呼び出し前にパイプライン
-        // 確定済み」入口が必要（将来の改善候補。フォローアップ Issue で
-        // 追跡）。
+        // ループの外で一度 `dispatch_f16_tiled_prepared_unverified` を呼び、resolved 構成の取得と
+        // `MetalGemm::tiled_f16_cache`（`pipeline_for_tile_f16`）のウォームアップを行う。
+        // 計測ループ内の同呼び出しにはキャッシュ照会 1 回分が残り、事前構築済みパイプラインを使う旧経路
+        // `dispatch_f16_prepared_unverified` とは計測区間が非対称になる（フルディスパッチに比べ無視できる
+        // 大きさと見込むが未検証）。対称にするには呼び出し前にパイプライン確定済みの入口が要る
+        // （将来の改善候補・フォローアップ Issue で追跡）。
         let resolved = gemm
             .dispatch_f16_tiled_prepared_unverified(
                 ctx, &a_buf, &b_buf, &c_buf, m_eff, n_eff, k_eff, cfg,

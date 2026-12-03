@@ -1,38 +1,22 @@
-//! m=64 級 GEMM 向け細タイル候補（`tile::M64_THIN_CANDIDATES`・イシュー #3208。ゲート
-//! `M64_THIN_TILE_ENABLED` は既定 OFF）の Mac mini 純カーネル A/B 計測（イシュー #3209。
-//! 診断専用・本番コード不変）。すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、
-//! CI では実行しない。型検査だけは `make check-cross-metal-tests` が担う。
+//! m=64 級 GEMM 向け細タイル候補（`tile::M64_THIN_CANDIDATES`。ゲート `M64_THIN_TILE_ENABLED` は
+//! 既定 OFF）の Mac mini 純カーネル A/B 計測。診断専用で本番コードは変えない。Metal 実機依存の
+//! `#[ignore]` テストで CI では実行しない（型検査は `make check-cross-metal-tests`）。
 //!
-//! # 位置づけ
-//!
-//! - 規則の正（計測前に固定）: `docs/perf/logs/metal-m64-thin-tile-ab-macmini-3209/RULE.txt`
-//! - 結論: `docs/perf/metal-gemm-m64-thin-tile-candidates.md` §7
-//! - 雛形: `gemm_tile_select_macmini_diag_tests.rs`（#3181。到達追跡・hash・CPU 参照 parity・
-//!   巡回計測）。`gemm_reuse_phase_diag_tests` の `pub(crate)` 面（`median_of`・
-//!   `WARMUP_TRIALS`・`MEASURED_TRIALS`）へ到達するため `lib.rs` のクレートルート兄弟として置く。
-//! - 呼び出し元: `docs/perf/logs/metal-m64-thin-tile-ab-macmini-3209/orchestrate_macmini.sh`。
-//!   出力行は同ディレクトリの `aggregate.py` の正規表現と 1 対 1 で対応する
-//!   （変更時は両方を更新する）。
-//!
-//! # 計測の組み立て
-//!
-//! 純カーネル時間は encode だけを記録して `synchronize_with_gpu_timestamps` で取る。
-//! NN は `diag_encode_tiled_nn`、実向き strided（NT／TN）は #3209 で新設した
-//! `diag_encode_strided_tiled`、`prod`（record_only）は本番スカラー経路
-//! `encode_strided_bias_act_prepared`（ラベル `gemm_bias_act_strided`）を使う。
-//! `dispatch_strided_tiled_prepared` は `dispatch_sync` で即 synchronize するため使えない。
-//!
-//! # テスト構成
-//!
-//! - 記録のみ: `m64_thin_reach_trace`（到達追跡）・`m64_thin_candidates_kernel_gpu`（計測）
-//! - 前提ゲート（候補別 bit 一致）: `m64_thin_prereq_bitident_report`（不一致候補は `ok=false` で記録し継続）
-//! - 前提ゲート: `m64_thin_candidates_match_cpu_reference`（REQ-2 `compare` の成否を候補・
-//!   セルごとに記録。候補の不合格は除外して継続し、`cur` の不合格のみ最後に assert。tolerance は不変）
-//!
-//! # 前提
-//!
-//! `--test-threads=1` で実行する（`cached_context()` はプロセスワイド singleton）。
-//! 入力は決定的シードの有限値のみ（NaN・inf を含めない）。`expect` は診断テストだけで使う。
+//! - 規則の正（計測前に固定）: `docs/perf/logs/metal-m64-thin-tile-ab-macmini-3209/RULE.txt`。
+//!   結論は `docs/perf/metal-gemm-m64-thin-tile-candidates.md` §7。
+//! - 雛形: `gemm_tile_select_macmini_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の `pub(crate)` 面へ
+//!   到達するため `lib.rs` のクレートルート兄弟として置く。
+//! - 出力行は同ディレクトリの `aggregate.py` の正規表現と 1 対 1 で対応する（変更時は両方を更新する）。
+//! - 純カーネル時間は encode だけを記録して `synchronize_with_gpu_timestamps` で取る。NN は
+//!   `diag_encode_tiled_nn`、実向き strided（NT／TN）は `diag_encode_strided_tiled`、`prod`
+//!   （record_only）は本番スカラー経路 `encode_strided_bias_act_prepared` を使う。
+//!   `dispatch_strided_tiled_prepared` は即 synchronize するため使えない。
+//! - 記録のみ: `m64_thin_reach_trace`（到達追跡）・`m64_thin_candidates_kernel_gpu`（計測）。
+//! - 前提ゲート: `m64_thin_prereq_bitident_report`（不一致候補は `ok=false` で記録し継続）と
+//!   `m64_thin_candidates_match_cpu_reference`（候補の不合格は除外して継続し、`cur` の不合格のみ
+//!   最後に assert。tolerance は不変）。
+//! - 前提: `--test-threads=1` で実行する（`cached_context()` はプロセスワイド singleton）。
+//!   入力は決定的シードの有限値のみ。`expect` は診断テストだけで使う。
 
 use std::time::Instant;
 
@@ -201,7 +185,7 @@ fn zero_pad(src: &[f32], rows: usize, cols: usize, rows_p: usize, cols_p: usize)
 ///
 /// 引数は `trial` が受け取る **実効次元（pad8 済み）**。生の L2 forward (64,10,256) は
 /// (64,16,256) へゼロ詰めされるため、生の形状ではなく pad8 後の形状で照合する
-/// （照合を生の形状にすると prod 腕の bias が省略される。PR #3527 レビュー指摘）。
+/// （照合を生の形状にすると prod 腕の bias が省略される）。
 fn prod_epilogue(m: usize, n: usize, k: usize) -> (bool, bool) {
     match (m, n, k) {
         (64, 256, 784) => (true, true),

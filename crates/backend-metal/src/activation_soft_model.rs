@@ -1,31 +1,22 @@
-//! 常駐学習チェーンの活性化部品（Sigmoid forward・Sigmoid／Tanh／GELU backward。イシュー #4576・
-//! 親 #4488）を、ホスト（Tape 参照）と bit 一致させるための GPU 非依存ホストモデル。
+//! 常駐学習チェーンの活性化部品（Sigmoid forward・Sigmoid／Tanh／GELU backward）を、ホスト（Tape 参照）と
+//! bit 一致させるための GPU 非依存ホストモデル。
 //!
-//! # 役割と呼び出し文脈
-//! - `shaders/activation_chain_soft_f64.metal`（`act_f64_*`・`act_f64_exp`・f32 演算の再現 helper）と
-//!   `shaders/activation_chain_backward.metal` の**逐語ホストモデル**。MSL は `double` を持たず、
-//!   `metal::precise::exp` もホスト libm の `expf` と最終桁がずれるため、Tape が使うホストの演算列
-//!   （`autodiff::eval::sigmoid_scalar`・`tensor_core::scalar_op::gelu_erf_grad`・`grad.rs` の
-//!   `v*(1-v)`／`1-v*v` と `g * factor`）を、整数演算の soft-f64（[`crate::soft_f64`]）で GPU 上に再現する。
-//! - `activation_device_model.rs`（MSL の連結）・`tests/activation_soft_model_exhaustive.rs`（G1 全数照合）・
-//!   `tests/activation_device_real_device.rs`（G2 GPU 照合）から使う。`objc2` 系に触れないため
+//! - 役割: `shaders/activation_chain_soft_f64.metal`・`shaders/activation_chain_backward.metal` の逐語
+//!   ホストモデル。MSL は `double` を持たず `metal::precise::exp` もホスト libm の `expf` と最終桁がずれるため、
+//!   Tape が使うホストの演算列（`autodiff::eval::sigmoid_scalar`・`tensor_core::scalar_op::gelu_erf_grad`・
+//!   `grad.rs` の `v*(1-v)`／`1-v*v` と `g * factor`）を整数演算の soft-f64（[`crate::soft_f64`]）で
+//!   GPU 上に再現する。
+//! - 使用元: `activation_device_model.rs`（MSL の連結）・`tests/activation_soft_model_exhaustive.rs`
+//!   （G1 全数照合）・`tests/activation_device_real_device.rs`（G2 GPU 照合）。`objc2` 系に触れないため
 //!   `cfg(target_os)` を付けず Linux（CI）で検証できる。
-//!
-//! # f32 演算の再現（二重丸めの安全性）
-//! f32 の `+ - * /` は「f32 → f64（無損失）→ f64 演算（最近接偶数丸め）→ f32 へ 1 回丸め」で再現する。
-//! 仮数 53 bit ≥ 2×24+2 なので、この二重丸めは f32 の直接演算と結果が変わらない（Figueroa の条件。
-//! 積は f64 で厳密）。非正規数も [`crate::soft_f64::narrow_f64_bits`] が正しく扱うため、GPU の
-//! flush-to-zero に依存しない。
-//!
-//! # `exp`
-//! [`exp_f64_bits`] は fdlibm `e_exp.c` の演算列（引数縮約 + 有理近似。誤差 1 ulp 未満）を soft-f64 だけで
-//! 組む。ループ・データ依存分岐の反復を持たない（GPU のハング回避）。**ホスト libm と全入力で bit 一致
-//! するとは主張しない**。一致の有無は Mac 実機の全数照合（G1）で決める（監査記録 §23）。
-//!
-//! # 構成
-//! [`F64Ops`] で f64 演算の実体を差し替える。[`Soft`] は GPU と同じ整数実装、[`Native`] は同じ演算列を
-//! ハードウェアの IEEE 754 binary64 で実行する（全数照合を速く回すため。`Soft` との bit 一致は単体テストが
-//! 固定する）。新規 `unsafe` は持たない。
+//! - f32 演算の再現: `+ - * /` を「f32 → f64（無損失）→ f64 演算 → f32 へ 1 回丸め」で再現する。
+//!   仮数 53 bit ≥ 2×24+2 なのでこの二重丸めは f32 の直接演算と結果が変わらない。非正規数も
+//!   [`crate::soft_f64::narrow_f64_bits`] が扱うため GPU の flush-to-zero に依存しない。
+//! - `exp`: [`exp_f64_bits`] は fdlibm `e_exp.c` の演算列を soft-f64 だけで組む。ループ・データ依存分岐の
+//!   反復を持たない（GPU のハング回避）。ホスト libm と全入力で bit 一致するとは主張せず、一致の有無は
+//!   Mac 実機の全数照合（G1）で決める（監査記録 §23）。
+//! - 構成: [`F64Ops`] で f64 演算の実体を差し替える。[`Soft`] は GPU と同じ整数実装、[`Native`] は同じ演算列を
+//!   IEEE 754 binary64 で実行する（全数照合を速く回すため）。新規 `unsafe` は持たない。
 
 use crate::soft_f64 as sf;
 

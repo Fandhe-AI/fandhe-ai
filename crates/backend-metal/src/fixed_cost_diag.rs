@@ -1,38 +1,23 @@
-//! Metal `tape_build` 固定費の opt-in 削減機構と infer GPU 起動固定費の診断カウンタ
-//! （イシュー #2114。設計・仮説・判定規則は `docs/perf/metal-tape-build-infer-fixedcost.md`）。
+//! Metal `tape_build` 固定費の opt-in 削減機構と、infer GPU 起動固定費の診断カウンタ
+//! （設計・仮説・判定規則は `docs/perf/metal-tape-build-infer-fixedcost.md`）。
 //!
-//! # 役割
+//! - デバイス存在確認キャッシュ（opt-in・既定 OFF）: `facade::resolve_ops` の Metal 分岐は
+//!   呼び出しごとに `MetalDeviceProvider::select`（`probe_all`）を実行し、得た `DeviceInfo` を
+//!   存在確認にしか使わない。これが tape_build の固定費の主因と推定される（**仮説**）。
+//!   ON の間は一度成功した存在確認をプロセス内で再利用し 2 回目以降の probe を省く。
+//! - 診断カウンタ（`Relaxed` の `fetch_add` のみ）: probe の実行・キャッシュヒット回数と
+//!   ホスト⇔デバイス転送の回数・バイト数。
+//! - 呼び出し元は `facade::resolve_ops`（[`verify_device_cached`]）と `memory.rs`（`record_upload`／
+//!   `record_download`）。objc2 に依存しない純 Rust のため `cfg(target_os = "macos")` を付けない。
 //!
-//! - **デバイス存在確認キャッシュ**（opt-in・既定 OFF）: `facade::resolve_ops` の Metal 分岐は
-//!   `tape_for(Device::Metal)`・`Sequential::predict_resident` の呼び出しごとに
-//!   `MetalDeviceProvider::select`（`probe_all` = IOKit の GPU コア数取得 + `MTLCopyAllDevices`
-//!   + `name`／`recommendedMaxWorkingSetSize`）を実行し、得た `DeviceInfo` を捨てて存在確認にしか
-//!   使わない。v0.9.0 の M4 Max 実測で tape_build が 14.9〜15.7 µs（CPU 0.1 µs）を占める主因と
-//!   推定される（**仮説**。フェーズ分解診断で検証する）。ON の間は「一度成功した存在確認」を
-//!   プロセス内で再利用し 2 回目以降の probe を省く
-//! - **診断カウンタ**（`Relaxed` の `fetch_add` のみ）: 存在確認 probe の実行・キャッシュヒット回数と
-//!   ホスト⇔デバイス転送の回数・バイト数。infer の GPU 起動固定費（encode／command buffer／wait は
-//!   既存の `__diagnostic_batch_counters_snapshot`〈#1099〉が担う）を切り分ける材料
-//!
-//! # 呼び出し元と配置理由
-//!
-//! 呼び出し元は `facade::resolve_ops`（[`verify_device_cached`]）と `memory.rs`
-//! （`record_upload`／`record_download`）。objc2 に依存しない純 Rust の atomics／thread_local
-//! だけで書き、`cfg(target_os = "macos")` を付けない（`batch_state`／`*_model.rs` と同じ判断。
-//! Linux CI で状態機械の単体テストが回る）。
-//!
-//! # 契約
-//!
-//! - 既定 OFF（`METAL_DEVICE_VERIFY_CACHE_DEFAULT_ENABLED`）。OFF の間は従来どおり毎回 probe し
-//!   `verified` フラグを読まない・書かない。A/B の after 側ではこの定数だけを反転する
-//!   （`tensor-core::alloc::HOST_ARENA_DEFAULT_ENABLED` と同型の運用）
-//! - **失敗はキャッシュしない**（fail-closed）: デバイス不在は毎回 probe し直して `Err` を返す
-//! - スイッチは thread-local のスコープ付きガード（`!Send`）。環境変数などの隠れた有効化経路は
-//!   作らない。`#[doc(hidden)] pub` は crate 間結線のための内部面で、facade からは再公開しない
-//!   （`docs/compat-api-scope.md` §0）
-//! - 残留リスク: `resolve_ops` を経由する `release_cached_memory`／`memory_pool_stats` も ON の間は
-//!   2 回目以降の probe を省く。Apple Silicon の統合 GPU は消えないが、Intel Mac の eGPU 取り外しには
-//!   追従しない。既定 OFF で、既定 ON 化は別イシューで A/B の後に判断する
+//! 契約:
+//! - 既定 OFF（`METAL_DEVICE_VERIFY_CACHE_DEFAULT_ENABLED`）。OFF の間は毎回 probe し `verified` を
+//!   読み書きしない。A/B の after 側ではこの定数だけを反転する。
+//! - 失敗はキャッシュしない（fail-closed）: デバイス不在は毎回 probe し直して `Err` を返す。
+//! - スイッチは thread-local のスコープ付きガード（`!Send`）。隠れた有効化経路は作らない。`#[doc(hidden)] pub` は
+//!   crate 間結線のための内部面で、facade からは再公開しない（`docs/compat-api-scope.md` §0）。
+//! - 残留リスク: ON の間は `release_cached_memory`／`memory_pool_stats` も 2 回目以降の probe を省くため、
+//!   Intel Mac の eGPU 取り外しには追従しない。既定 ON 化は別イシューで A/B の後に判断する。
 
 use std::cell::Cell;
 use std::marker::PhantomData;
