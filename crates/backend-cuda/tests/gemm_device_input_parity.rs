@@ -4,7 +4,8 @@
 //!
 //! 参照はホスト入力版 `gemm_fp32_strict_into_with_bias_reduce_tracked`（dW）・
 //! `gemm_resident_lhs`（d_input）。両者は同じ GEMM カーネル選択（`select_tiled_f32_kernel`）・
-//! 同じ転置カーネルを使うため、tolerance を使わず bit 一致で判定する（NaN はクラス一致）。
+//! 同じ転置カーネルを使うため、tolerance を使わず bit 一致で判定する（NaN はクラス一致）。tolerance・FMA 契約は変更しない。
+//!
 //! 形状は (B, in, out)。dW は m = in・k = B・n = out、d_input は p = in・q = out・r = B。
 //!
 //! # offset の 3 種（cp.async 整列）

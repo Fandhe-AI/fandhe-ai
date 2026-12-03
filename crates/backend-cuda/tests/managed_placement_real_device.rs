@@ -11,8 +11,9 @@
 //!    （核心契約: 配置は置き場所のみを変え、カーネル本体・起動 config は共有）。
 //! 4. `mem_get_info`（`CudaDevice::context()` 経由）でリークがない。
 //! 5. managed ハンドルへの `download` が、明示 `synchronize()` なしの直後呼び出しでも
-//!    bit 一致する（`memory.rs::host_readback` 内の明示 `stream.synchronize()` が唯一の
-//!    同期点であることの実機確認）。
+//!    bit 一致する（単一ストリーム構成下では `UnifiedSlice` 内部 event に何も記録されないため、
+//!    `memory.rs::host_readback` 内の明示 `stream.synchronize()` が唯一の同期点であることの
+//!    実機確認）。
 //!
 //! 対象外（`docs/backend-cuda-managed-placement-decision.md` 参照）: fresh モードの素の
 //! `CudaBackendOps::gemm`・`gemm_resident_lhs` の NT 転置分岐・性能比較（5 回中央値）は

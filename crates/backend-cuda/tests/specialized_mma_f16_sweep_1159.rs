@@ -6,7 +6,7 @@
 //! `fandhe_ai_backend_cpu::compare` を直接使い、`specialized_mma_parity.rs` と同一の形状表・
 //! シード生成規則（`gen_ab`）・3 プリセットを全網羅する。
 //!
-//! `docs/perf/logs/specialized-mma-f16-sweep-1159/README.md` の GB10 実機 sweep 証跡は、
+//! `docs/perf/logs/specialized-mma-f16-sweep-1159/README.md` の GB10 実機 sweep 証跡（2 回実行で完全一致）は、
 //! 本テストの前身（git 管理外のまま破棄され、ソースは残っていない一時ファイル）から得た。
 //! バイト単位の再現ではないが、`specialized_mma_parity.rs` の形状表・生成規則・複合判定を
 //! 変更せず再利用しているため、同一環境（GB10・同一 tolerance 定数・同一カーネル）で

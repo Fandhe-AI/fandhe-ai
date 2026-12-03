@@ -126,7 +126,6 @@ fn log_softmax_backward_matches_cpu_across_shapes() {
 /// lane 0 の逐次和（`kernels_log_softmax_backward.rs`）はホストと完全同順のため
 /// `cpu_log_softmax_backward_reference`（本ファイル内。`grad::log_softmax_vjp_along` と
 /// 同じ式・同じ結合順序）と一致する。
-/// 同じ結合順序）と一致する。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn log_softmax_backward_cancelling_upstream_grad_matches_cpu() {

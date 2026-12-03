@@ -17,7 +17,8 @@
 //! `out[i] = (mask[i] > 0.0) ? g[i] : +0.0`。乗算ではなく選択で、`g` の NaN／inf／−0.0 は
 //! mask が真ならビットのまま通り、mask が NaN なら `+0.0`。CPU 参照は
 //! `autodiff::grad::elementwise_mul_mask(.., |v| v > 0.0)` と同一。view の起点は
-//! `CudaStorage::view` のスライスで渡すため offset は plan に含めない。
+//! `CudaStorage::view` のスライスで渡すため offset は plan に含めない
+//! （カーネルは先頭からの相対添字だけを見る）。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{DeviceMatrixLayout, ShapeError};

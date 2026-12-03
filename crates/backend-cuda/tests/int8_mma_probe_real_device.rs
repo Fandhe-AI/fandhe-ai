@@ -5,8 +5,9 @@
 //! 記録している。本ファイルは欠けている実行段（S4 起動・S5 同期・S6 bit 一致）と単一命令
 //! ループの TOPS を、`ProbeSpec` を新規に組み立てて共有ハーネス（`sm121_isa_probe_common`）へ
 //! 渡して記録する。#2122 の登録済み成果物（`registry.rs`・`RULE.txt`・`aggregate.py`）は
-//! 凍結のまま触らない。判定規則・パラメータの正は `docs/perf/logs/int8-mma-probe-2608/RULE.txt`。
-//! テスト専用のプローブで、本番経路（`crates/*/src`）へは何も入れない。
+//! 凍結のまま触らない。判定規則・パラメータの正は `docs/perf/logs/int8-mma-probe-2608/RULE.txt`（実測前に固定）。
+//! 量子化カーネルではなくテスト専用のプローブで、本番経路（`crates/*/src`）へは何も入れない。
+//! 正本 spec の除外事項ゲートを迂回しない。
 //!
 //! # 新規 `unsafe` を持たない理由
 //!

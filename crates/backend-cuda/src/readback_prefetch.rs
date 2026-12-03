@@ -5,7 +5,8 @@
 //!   `ReadbackDest::PrefetchedPretouched`（既定。env `FANDHE_AI_CUDA_READBACK_DEST=pretouched`
 //!   で無効化。`crate::readback_policy`）が選ばれたときだけ本モジュールが動く。
 //! - 動機（`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §14）: reuse モードは tape が readout の
-//!   宛先 `Vec` を保持し続け、毎回未タッチの新規ページへ事前タッチと D2H をする。本プールは
+//!   宛先 `Vec` を保持し続け、毎回未タッチの新規ページへ事前タッチと D2H をする（fresh モードは
+//!   宛先が毎回 free されるので glibc がタッチ済みヒープを再利用できる）。本プールは
 //!   次回の同形状 readback 用に事前タッチ済み `Vec<f32>` を背景スレッドで用意し、事前タッチを
 //!   D2H 区間の外へ逃がす。
 //!

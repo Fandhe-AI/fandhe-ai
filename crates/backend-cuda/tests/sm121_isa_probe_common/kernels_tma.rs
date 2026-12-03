@@ -11,18 +11,25 @@
 //! tx-count の規約: `mbarrier.arrive.expect_tx` の総量は、同じ phase で実際に届く転送量
 //! （OOB を含む box 全体・bulk の長さ・multicast では宛先 CTA ごとの受信量）と一致させる。
 //! 少なく期待すると tx-count がアンダーフローし未定義動作になるため、部分 `expect_tx` は
-//! 計測しない。
+//! 計測しない（待つ phase には必ず転送が来る）。
 //!
-//! 待ちの方針: mbarrier の待ち（`tma_wait_or_hang`）は上限回数（`TMA_POLL_LIMIT`）まで数え、
-//! 未完了なら転送先の smem は読まず、到達の事実を global（out[0]）へ残して
-//! `__threadfence_system()` で出したうえで上限なしの待ちに移る。完了しなければ外部 `timeout`
-//! （`orchestrate.sh`）がプロセスごと打ち切り、aggregate.py は `TIMEOUT`（判定不能）とする。
-//! よって完了前に転送先を読む経路も、転送中に CTA が終了する経路（未定義動作）もない。
-//! `cp.async.bulk.wait_group 0`・`barrier.cluster` も上限を持たず外部 timeout に頼る。
+//! 待ちの方針（上限到達時に転送先の smem を読まない）: mbarrier の待ち（`tma_wait_or_hang`）は
+//! 上限回数（`TMA_POLL_LIMIT`。実測チューニング値ではない）まで数え、未完了なら転送先の smem は
+//! 読まず、到達の事実を global（out[0] のマーカー）へ残して `__threadfence_system()` で出した
+//! うえで上限なしの待ちに移る。完了しなければカーネルは終了せず、外部 `timeout`
+//! （`orchestrate.sh`）がプロセスごと打ち切り、aggregate.py は `TIMEOUT`（判定不能）とする
+//! （ホストはカーネルの完了を待てないため、記録上の正は外部 timeout の proc 記録）。
+//! よって完了前に転送先を読む経路も、転送中に CTA が終了する経路（CTA 終了後の smem への書き込み
+//! ＝未定義動作）もない。`cp.async.bulk.wait_group 0`（`tma.store`）と `barrier.cluster`
+//! （`tma.multicast`・`clu.dsmem`）も上限を持たず外部 timeout に頼る。ダンプ・読み戻しは待ちが
+//! 完了した後にだけ行う。
 //!
-//! 順序: smem を番兵（`0xFEEDFACE`）で埋めた後、全スレッドが `fence.proxy.async.shared::cta`、
-//! mbarrier を init したスレッドが `fence.mbarrier_init.release.cluster` を出してから
-//! `barrier.cluster` 同期する。期待値はカーネル側に持たず `model_tma.rs` と突き合わせる。
+//! 順序（CUTLASS の `fence_barrier_init`／`fence_view_async_shared` に相当）: smem を番兵
+//! （`0xFEEDFACE`。書かれなかった語をダンプで判別するため）で埋めた後、全スレッドが
+//! `fence.proxy.async.shared::cta`（generic proxy の書き込みを async proxy へ順序付ける）、
+//! mbarrier を init したスレッドが `fence.mbarrier_init.release.cluster`（init を async proxy・
+//! 他 CTA から見えるようにする。multicast では peer の mbarrier へ complete_tx が届くため必須）
+//! を出してから `barrier.cluster` 同期する。期待値はカーネル側に持たず `model_tma.rs` と突き合わせる。
 
 use super::kernels_mma::pre;
 

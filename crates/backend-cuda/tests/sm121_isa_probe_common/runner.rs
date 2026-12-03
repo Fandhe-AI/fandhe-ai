@@ -11,7 +11,7 @@
 //!   最後の試行のログしか返さず `arch` を `Box::leak` する）。`arch` は `types.rs` の
 //!   `&'static` ホワイトリストのみ（A03）。
 //! - S3 は S1 の PTX をドライバ JIT でロードする（S2 の成果物はロードしない）。S2 は S1 と
-//!   独立の枝で、食い違いは aggregate.py が「判定不能」として扱う。
+//!   独立の枝（S2 の拒否は S3 を止めない）で、食い違いは aggregate.py が「判定不能」として扱う。
 //! - 前段が失敗したら後段は `not_run`、設計上不実施の段（`Policy::stage_is_na`）は
 //!   `not_applicable_by_design` を明示する。どのセルも省略しない。
 //! - 1 (probe, target) = 1 プロセス。毎回最初に対照 `ctl.copy` を同じ target で通す

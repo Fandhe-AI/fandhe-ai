@@ -11,8 +11,9 @@
 //! - backward: forward の出力値 `v` から `factor` を f32 で確定して 1 回だけ掛ける契約で
 //!   （`__fmul_rn`／`__fsub_rn` で FMA 縮約を防ぐ）、CPU 部品と bit 一致そのものを合格条件に
 //!   する（`assert_bits_eq`。不一致は件数を出して失敗）。Gelu も同じ（RTX 3060 で 0/33000
-//!   を実測。GB10 は未実測）。構成ごとの判定の切り替えは
-//!   `docs/train-step-resident-parts-design.md` §4。
+//!   を実測。GB10 は未実測）。判定の切り替えは構成ごとで、機材を問わない（不一致を記録した構成は
+//!   REQ-2、記録していない構成は bit 一致が既定。`docs/train-step-resident-parts-design.md` §4。
+//!   tolerance は変えない）。
 //! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
 //! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致。`None`／`Relu` は書き込み前に `Unsupported`。
 //!

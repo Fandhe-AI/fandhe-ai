@@ -14,12 +14,16 @@
 //! - `read_train_step_loss` の区間: `stream_syncs` と `d2h_calls` がそれぞれちょうど 1
 //! - 対照: 初回 step は確保（`mem_allocs > 0`）が起き、`download` で同期が数えられる
 //!   （カウンタが常に 0 を返す壊れ方をしていないことの担保）
-//! - カウンタ範囲外（cudarc の `CudaSlice::Drop` の同期等）はコード監査で補う（決定記録 §12）
+//! - カウンタの範囲外（cudarc の `CudaSlice::Drop` が `has_async_alloc == false` の環境で行う
+//!   同期等）はコード監査で補う（決定記録 §12）
 //!
 //! # 公開入口と同じ呼び出し列
 //! facade の公開入口（`Sequential::train_step_resident`／`ResidentLoss::read`）は診断カウンタへ
-//! 届かないため、同じ呼び出し列を本モジュールで 1 スレッド上に再現して数える。facade 固有の
-//! 残り（層の検査・`build_device_chain_steps`）はデバイス呼び出しを持たずコード監査で補う。
+//! 届かない（`internal-diagnostics` を facade の dev-dependency にすると `cargo test --workspace`
+//! の対象が増えるため採らない）ので、同じ呼び出し列を本モジュールで 1 スレッド上に再現して数える。
+//! facade 固有の残り（層の検査・`build_device_chain_steps`）はデバイス呼び出しを持たずコード監査で
+//! 補う。窓の `d2h_calls` が 0 であることは、第 2 段フォールバック（D2H を伴う）に入っていない
+//! ことの証拠にもなる。
 //!
 //! 実行: `cargo test -p fandhe-ai-backend-cuda --release train_step_chain_diag_tests_3252 -- --ignored --test-threads=1`
 
