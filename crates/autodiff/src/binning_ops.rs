@@ -1,11 +1,10 @@
-//! `histc`・`bincount`・`searchsorted`・`bucketize` の自由関数（イシュー #2638・親
-//! #2625「Phase 4」・ルート #2499）。
+//! `histc`・`bincount`・`searchsorted`・`bucketize` の自由関数（イシュー #2638）。
 //!
-//! **facade 非公開（保留）**: 公開形（`Var::histc` 等の委譲メソッド）は未承認で、承認依頼は
-//! #2677（公開自体は承認後の #2678・#2679）。本モジュールは内部クレート限定の入口で、
-//! `Var`／`Tape` に inherent メソッドを足さない。保留は `crates/facade/src/lib.rs` の
-//! `BinningOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが
-//! 機械的に固定する（`docs/autodiff-binning-ops-decision.md`）。
+//! **公開状況**: 本モジュールは内部クレート限定の入口で、facade から再エクスポートしない
+//! （`Var`／`Tape` に inherent メソッドを足さない）。公開形は `Var::{histc,searchsorted,bucketize}`
+//! と facade `Tape::{bincount,bincount_weighted}`。モジュール自体を公開しない保留は
+//! `crates/facade/src/lib.rs` の `BinningOpsHoldDoctestGuard` と
+//! `crates/facade/tests/api_surface.rs` の否定ガードが固定する（`docs/compat-api-scope.md` §5.1）。
 //!
 //! **非微分**: 4 演算とも出力は整数のカウント・索引、または勾配を持たないヒストグラムで、
 //! tape へノードを積まない（`push_eager`／`push_lazy` を呼ばない。出力は detached）。PyTorch
@@ -33,10 +32,6 @@
 //!
 //! **対象外**: `searchsorted` の `side`／`sorter`／`out_int32`・`out=`・整数 dtype 入力・
 //! int64 索引・`torch.histogram`／`histogramdd`・重みへの勾配。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{histc,searchsorted,bucketize}` と facade `Tape::{bincount,bincount_weighted}`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
 
 use fandhe_ai_tensor_core::binning::{self, SearchSortedLayout};
 use fandhe_ai_tensor_core::{BackendError, ShapeError, Tensor};

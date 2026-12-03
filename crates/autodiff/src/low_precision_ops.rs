@@ -1,41 +1,30 @@
-//! MatMul と elementwise 5 演算（Add／Mul／Relu／Exp／Tanh）の opt-in 低精度
-//! forward の自由関数（イシュー #2628・親 #2626「`compute_dtype` の Op 拡張」。
-//! ルート #2499 Phase 4）。
+//! MatMul と elementwise 5 演算（Add／Mul／Relu／Exp／Tanh）の opt-in 低精度 forward の自由関数。
 //!
-//! **facade 非公開（対象外）**: 公開形の `Var::{matmul,add,mul,relu,exp,tanh}
-//! _low_precision(.., dtype)` の委譲メソッド 6 本は #2678 で公開済み。本モジュール
-//! 自体は内部クレート限定の入口で、facade の別入口（モジュール再エクスポート・
-//! 裸の自由関数・`Tape` メソッド）は #3766（<https://github.com/Fandhe-AI/fandhe-ai/issues/3766#issuecomment-6554563674>）で対象外に確定した。
-//! 禁止経路は `crates/facade/src/lib.rs` の `VarLowPrecisionOpsHoldDoctestGuard` と
-//! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定する
+//! **公開状況**: 公開形は `Var::{matmul,add,mul,relu,exp,tanh}_low_precision(.., dtype)` の委譲
+//! メソッド 6 本（`docs/compat-api-scope.md` §5.1）。本モジュール自体は内部クレート限定の入口で、
+//! facade の別入口（モジュール再エクスポート・裸の自由関数・`Tape` メソッド）は対象外に確定している
+//! （#3766）。禁止経路は `crates/facade/src/lib.rs` の `VarLowPrecisionOpsHoldDoctestGuard` と
+//! `crates/facade/tests/api_surface.rs` の否定ガードが固定する
 //! （`docs/autodiff-low-precision-op-extension-decision.md` §8・§9）。
 //!
-//! **数値契約**: 入力（f32 master）を `dtype`（`F16`／`Bf16` のみ）へ丸め、
-//! `TypedOps<T>` の演算を行い、結果を 1 回だけ f32 へ昇格して `Tape` へ積む
-//! （`fandhe_ai_tensor_core::low_precision` が正。`Linear`／`Conv2d`／MHA の
-//! 低精度 forward と同方式）。`Var`／`Tape` 自体の dtype は f32 のまま。
+//! **数値契約**: 入力（f32 master）を `dtype`（`F16`／`Bf16` のみ）へ丸め、`TypedOps<T>` の演算を行い、
+//! 結果を 1 回だけ f32 へ昇格して `Tape` へ積む（`fandhe_ai_tensor_core::low_precision` が正。
+//! `Linear`／`Conv2d`／MHA の低精度 forward と同方式）。`Var`／`Tape` 自体の dtype は f32 のまま。
 //!
-//! **backward 契約**: `grad.rs` は変更せず既存の f32 VJP がそのまま働く
-//! （案 C: backward と master 値は f32）。`Exp`／`Tanh` は丸め済みの forward
-//! 記録値を読み（straight-through）、`Mul`／`MatMul` は丸め前の master 入力、
-//! `Add` は shape のみ、`Relu` は master 入力の符号でマスクする。
+//! **backward 契約**: `grad.rs` は変更せず既存の f32 VJP がそのまま働く（backward と master 値は
+//! f32）。`Exp`／`Tanh` は丸め済みの forward 記録値を読み（straight-through）、`Mul`／`MatMul` は
+//! 丸め前の master 入力、`Add` は shape のみ、`Relu` は master 入力の符号でマスクする。
 //!
 //! **fail-closed**: `typed_ops_f16`／`typed_ops_bf16` を持たないバックエンドは
-//! `AutodiffError::Backend(BackendError::Unsupported)`、`F16`／`Bf16` 以外の
-//! dtype は `Backend(InvalidArgument)`。**f32 へのフォールバックも
-//! ホスト計算フォールバックも持たない**（低精度を指定したのに f32 で計算
-//! される無言の精度後退を避ける。CUDA／Metal は既存の `TypedOps` accessor で
-//! 到達する）。失敗時はテープへノードを積まない。
+//! `AutodiffError::Backend(BackendError::Unsupported)`、`F16`／`Bf16` 以外の dtype は
+//! `Backend(InvalidArgument)`。**f32 へのフォールバックもホスト計算フォールバックも持たない**
+//! （低精度を指定したのに f32 で計算される無言の精度後退を避ける。CUDA／Metal は既存の
+//! `TypedOps` accessor で到達する）。失敗時はテープへノードを積まない。
 //!
-//! **他機構との関係**: 結果ノードは `push_eager` で値を持ち（融合連鎖
-//! `FusionPlan`〈f32 固定〉に参加しない）、`TapeNode::low_precision` を立てる。
-//! これにより ① activation checkpoint の解放対象外 ② `create_graph` が
-//! `requires_grad` な祖先に含まれた時点で拒否（子テープでの f32 再生による
-//! 精度後退を塞ぐ。`create_graph::validate_ancestors`）の 2 経路を塞ぐ。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{matmul,add,mul,relu,exp,tanh}_low_precision`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **他機構との関係**: 結果ノードは `push_eager` で値を持ち（融合連鎖 `FusionPlan`〈f32 固定〉に
+//! 参加しない）、`TapeNode::low_precision` を立てる。これにより ① activation checkpoint の解放
+//! 対象外 ② `create_graph` が `requires_grad` な祖先に含まれた時点で拒否（子テープでの f32 再生に
+//! よる精度後退を塞ぐ。`create_graph::validate_ancestors`）の 2 経路を塞ぐ。
 
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, ScalarDType, ShapeError, Tensor, broadcast_shape,

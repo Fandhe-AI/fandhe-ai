@@ -1,13 +1,11 @@
-//! `scatter_reduce`・`index_add`・`index_copy`・`masked_scatter` の自由関数
-//! （イシュー #2641・親 #2625「Phase 4」・ルート #2499）。
+//! `scatter_reduce`・`index_add`・`index_copy`・`masked_scatter` の自由関数。
 //!
-//! **facade 非公開（保留）**: 公開形（`Var::scatter_reduce`／`index_add`／
-//! `index_copy`／`masked_scatter` の委譲メソッドと `ScatterReduceMode` の再
-//! エクスポート）は未承認で、承認依頼は #2677（公開自体は承認後の #2678・#2679）。
-//! 本モジュールは内部クレート限定の入口で、`Var` に inherent メソッドを足さない。
-//! 保留は `crates/facade/src/lib.rs` の `IndexedUpdateOpsHoldDoctestGuard` と
-//! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定する
-//! （`docs/autodiff-indexed-update-ops-decision.md`）。
+//! **公開状況**: 本モジュールは内部クレート限定の入口で、facade から再エクスポートしない
+//! （`Var` に inherent メソッドを足さない）。公開形は `Var::{scatter_reduce,index_add,
+//! index_copy,masked_scatter}` と `ScatterReduceMode`（クレートルート。`docs/compat-api-scope.md`
+//! §5.1）。モジュール自体を公開しない保留は `crates/facade/src/lib.rs` の
+//! `IndexedUpdateOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが
+//! 固定する（`docs/autodiff-indexed-update-ops-decision.md`）。
 //!
 //! **PyTorch 相当と方式**:
 //!
@@ -18,32 +16,24 @@
 //! | [`index_copy`] | `Tensor.index_copy(dim, index, source)` | 既存 `Var::scatter` の合成（新規 `Op` なし） |
 //! | [`masked_scatter`] | `torch.masked_scatter(x, mask, source)` | view 系＋`narrow`＋`Var::scatter` の合成 |
 //!
-//! `dim` は `usize`、索引は既存慣例（`Var::scatter`／`gather`）に合わせ
-//! `Tensor<i32>`（負の添字は拒否）。
+//! `dim` は `usize`、索引は既存慣例（`Var::scatter`／`gather`）に合わせ `Tensor<i32>`（負の添字は拒否）。
 //!
-//! **経路**: [`scatter_reduce`] は ① `scatter_reduce_layout` による形状・確保サイズ
-//! 検査 → ② `index` の値域検査 → ③ 入力・`src` の実体化 →
-//! ④ `BackendOps::indexed_scatter_reduce`（`Unsupported` のときだけ共有ホスト
-//! カーネル `indexed_update::scatter_reduce_host` へフォールバックし、他のエラーは
-//! 伝播。戻り値 shape も検証）→ ⑤ `Op::IndexedScatterReduce` を積む（VJP は
-//! `grad.rs`）。合成 3 演算は既存の `BackendOps::scatter`（CUDA／Metal は既存 GPU
-//! カーネル、`Unsupported` のときは `eval::scatter`）を通り、新しい GPU カーネルは
-//! 追加しない。**すべての検査は tape にノードを積む前に終える**（エラー時に孤児
-//! ノードを残さない）。
+//! **経路**: [`scatter_reduce`] は ① `scatter_reduce_layout` による形状・確保サイズ検査 →
+//! ② `index` の値域検査 → ③ 入力・`src` の実体化 → ④ `BackendOps::indexed_scatter_reduce`
+//! （`Unsupported` のときだけ共有ホストカーネル `indexed_update::scatter_reduce_host` へ
+//! フォールバックし、他のエラーは伝播。戻り値 shape も検証）→ ⑤ `Op::IndexedScatterReduce` を積む
+//! （VJP は `grad.rs`）。合成 3 演算は既存の `BackendOps::scatter`（CUDA／Metal は既存 GPU カーネル、
+//! `Unsupported` のときは `eval::scatter`）を通り、新しい GPU カーネルは追加しない。**すべての検査は
+//! tape にノードを積む前に終える**（エラー時に孤児ノードを残さない）。
 //!
-//! **数値契約・PyTorch 差分**: `scatter_reduce` の契約は
-//! `fandhe_ai_tensor_core::indexed_update`、差分は決定記録 §5 を正とする。
-//! `index_add` は `Add` の `f64` 決定的集約、`index_copy` は行優先で最後の書き手が
-//! 勝つ（PyTorch は未定義。`index_put` と同じ「より強い契約」。勾配も最後の書き手
-//! だけに流れる）。`index_add` の `alpha` は持たない（呼び出し側が `source` を事前に
-//! スケールすれば等価。隠し定数ノードが葉プレフィックスに入る副作用を避ける）。
-//! activation checkpoint・f64 自動微分経路は対象外。高階微分（`create_graph`）は `scatter_reduce` の
-//! Sum・Mean・Amax・Amin（イシュー #3802・決定記録 `autodiff-higher-order-grad-decision.md` §41・§62）と
-//! Prod（イシュー #3977・§74。区分つき scan 補助の上に載る）に対応。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{scatter_reduce,index_add,index_copy,masked_scatter}` と `ScatterReduceMode`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **数値契約・PyTorch 差分**: `scatter_reduce` の契約は `fandhe_ai_tensor_core::indexed_update`、
+//! 差分は決定記録 §5 を正とする。`index_add` は `Add` の `f64` 決定的集約、`index_copy` は行優先で
+//! 最後の書き手が勝つ（PyTorch は未定義。`index_put` と同じ「より強い契約」。勾配も最後の書き手
+//! だけに流れる）。`index_add` の `alpha` は持たない（呼び出し側が `source` を事前にスケールすれば
+//! 等価。隠し定数ノードが葉プレフィックスに入る副作用を避ける）。activation checkpoint・f64
+//! 自動微分経路は対象外。高階微分（`create_graph`）は `scatter_reduce` の Sum・Mean・Amax・Amin
+//! （`autodiff-higher-order-grad-decision.md` §41・§62）と Prod（§74。区分つき scan 補助の上に載る）
+//! に対応。
 
 use fandhe_ai_tensor_core::indexed_update::{self, ScatterReduceLayout};
 use fandhe_ai_tensor_core::{BackendError, ScatterReduceMode, ShapeError, Tensor, broadcast_shape};

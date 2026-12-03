@@ -1,40 +1,36 @@
 //! reuse モード（同じ `Tape` で `matmul` を繰り返す）の結果バッファ蓄積を避ける、
-//! consumer のない eager matmul 結果の自動解放（イシュー #3226・既定 OFF のゲート）。
+//! consumer のない eager matmul 結果の自動解放（既定 OFF のゲート。#3226）。
 //!
 //! # 役割と帰属
 //!
-//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md`（#3187）の確定原因: reuse では各反復の
-//! 結果ノード（`TapeNode::value`）が `Tape` に残り続けるため、毎反復新しい出力バッファが
-//! 要り、出力 1 枚分のページを新規に first-touch する（minflt/iter は fresh 0.00 に対し
-//! reuse 1.37〜1.84）。host arena（#2104）は返却が起きないため hit=0 で効かない。
-//! 本モジュールは「次の `Var::matmul` が出力を確保する**前**に、直前の matmul 結果が
-//! 不要なら値を手放す」ことで、定常状態を 1 枠に収め、glibc の free list（arena OFF）
-//! または arena の free list（arena ON）から再利用させる。
+//! reuse では各反復の結果ノード（`TapeNode::value`）が `Tape` に残り続け、毎反復新しい出力
+//! バッファの first-touch が要る（`docs/perf/cpu-gemm-reuse-fresh-inversion.md`）。host arena は
+//! 返却が起きないため効かない。本モジュールは「次の `Var::matmul` が出力を確保する**前**に、
+//! 直前の matmul 結果が不要なら値を手放す」ことで定常状態を 1 枠に収め、glibc の free list
+//! （arena OFF）または arena の free list（arena ON）から再利用させる。
 //!
 //! # bit 同一の根拠（recompute 契約）
 //!
-//! 解放は `release_checkpoint_region`（activation checkpointing）と同じく
-//! `value.take()` に加えて `recompute = true` を立てる。解放済みノードを後から読むと
-//! `materialize_*` が `recompute_value` で同じ `ops.gemm` を再実行し、forward と bit 同一の
-//! 値を返す（checkpoint の既存契約）。`docs/autodiff-retain-graph-accumulate-decision.md`
-//! §2.1 が退けたのは `recompute == false` のまま解放して release ビルドで黙ってゼロを返す
-//! 形であり、本機構はそれに当たらない（同 doc に追補）。再利用バッファの残値は
-//! `take_zeroed_f32` が全要素ゼロ埋めするため結果へ混ざらない。
+//! 解放は `release_checkpoint_region`（activation checkpointing）と同じく `value.take()` に加えて
+//! `recompute = true` を立てる。解放済みノードを後から読むと `materialize_*` が `recompute_value`
+//! で同じ `ops.gemm` を再実行し、forward と bit 同一の値を返す。`recompute == false` のまま解放して
+//! release ビルドで黙ってゼロを返す形（`docs/autodiff-retain-graph-accumulate-decision.md` §2.1）
+//! には当たらない。再利用バッファの残値は `take_zeroed_f32` が全要素ゼロ埋めするため混ざらない。
 //!
 //! # 呼び出し文脈
 //!
-//! `Var::matmul`（通常版のみ）が `release_before_matmul`（確保前）と `note_matmul`
-//! （push 後）を呼ぶ。`matmul_fp32_strict`・`matmul_low_precision`・その他 op は候補を
-//! 更新しない。`Tape::reset`・`rollback_to` が候補を消す。GPU（CPU 以外の device）は
-//! 対象外。ゲート定数の反転は ADOPT 後の #3227 でのみ行う。
+//! `Var::matmul`（通常版のみ）が `release_before_matmul`（確保前）と `note_matmul`（push 後）を
+//! 呼ぶ。`matmul_fp32_strict`・`matmul_low_precision`・その他 op は候補を更新しない。
+//! `Tape::reset`・`rollback_to` が候補を消す。GPU（CPU 以外の device）は対象外。ゲート定数の
+//! 反転は ADOPT 後の #3227 でのみ行う。
 //!
-//! # 出力サイズゲート（イシュー #4158）
+//! # 出力サイズゲート
 //!
-//! #3226 の GB10 A/B では出力 16 MiB 帯は改善、N=4096（出力 64 MiB）は毎反復の再確保で
-//! 1.106 倍に後退した（`docs/perf/cpu-gemm-reuse-fresh-inversion.md` §8.4）。そこで
-//! 出力が `EAGER_MATMUL_RELEASE_MAX_BYTES` を超える候補は解放しない。16〜64 MiB の間は
-//! 未実測で、32 MiB は事前登録した仮置きの値（計測後に変えない）。親の有効フラグが OFF の
-//! 既定では本ゲートも到達しない。
+//! 出力が大きいと毎反復の再確保で後退する（N=4096・出力 64 MiB で 1.106 倍。
+//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md` §8.4）ため、出力が
+//! `EAGER_MATMUL_RELEASE_MAX_BYTES` を超える候補は解放しない。16〜64 MiB の間は未実測で、
+//! 32 MiB は事前登録した仮置きの値（計測後に変えない）。親の有効フラグが OFF の既定では本ゲートも
+//! 到達しない。
 
 use std::cell::Cell;
 use std::marker::PhantomData;

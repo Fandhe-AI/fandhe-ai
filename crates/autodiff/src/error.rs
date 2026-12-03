@@ -23,13 +23,10 @@ pub enum AutodiffError {
     /// キャスト、`sum`/`max`/`mse_loss` の shape 不一致等）。
     /// `tensor-core::ShapeError` をラップする。
     Shape(ShapeError),
-    /// `Tape::backward`（`backward.rs`・TASK-1.5c・#18）時のグラフ不整合
-    /// 用に予約された variant。当初はクロステープ検査
-    /// （`TapeMismatch`。下記）で表現できる範囲のみを想定し構築箇所を
-    /// 持たなかったが、TASK-12.1d（#164）の遅延評価統合で
+    /// `Tape::backward`（`backward.rs`）時のグラフ不整合用の variant。
     /// `materialize_fallible`（`tape.rs`）の `OnceCell` 不変条件違反
-    /// （`set`/`get` の理論上到達しないはずの `None` 分岐）検出用途に
-    /// 転用する（`docs/fusion-graph-design.md` §3.5.2「`OnceCell::set`
+    /// （`set`/`get` の理論上到達しないはずの `None` 分岐）の検出にも
+    /// 使う（`docs/fusion-graph-design.md` §3.5.2「`OnceCell::set`
     /// の `Err` は通常分岐として扱う」節。`materialize_fallible` は
     /// `&'a Tensor<f32>` を返す関数であり `None` 分岐で捏造した値への
     /// 参照を作れないため、安全側のフォール先を型付きエラーとする）。
@@ -52,9 +49,8 @@ pub enum AutodiffError {
     /// reshape の shape 不整合」（`tensor-core/src/error.rs` 冒頭）専用の
     /// 型であり、`nn` 層のコンストラクタ引数検証はその責務外
     /// （`tensor-core` は `nn` を知らない下位クレート）。そのため
-    /// `autodiff` 側で `ShapeError` をラップしない専用 variant として
-    /// 追加する（review 指摘 #91: 既存 `AxisOutOfRange` への転用は
-    /// 意味不一致だったため撤回）。
+    /// `autodiff` 側で `ShapeError` をラップしない専用 variant とする
+    /// （既存 `AxisOutOfRange` は意味が合わないため転用しない）。
     InvalidArgument(String),
     /// 融合実行・実体化（TASK-12.1d・#164。`materialize_fallible`。
     /// `tape.rs`）で発生した型付きバックエンドエラー。

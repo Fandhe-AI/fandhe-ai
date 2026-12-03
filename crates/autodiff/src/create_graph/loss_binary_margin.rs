@@ -1,14 +1,12 @@
 //! 損失の二値・マージン系 6 variant（`BceLoss`・`BceWithLogitsPosWeightLoss`・`SoftMarginLoss`・
 //! `HingeEmbeddingLoss`・`MarginRankingLoss`・`SigmoidFocalLoss`）の `create_graph` 対応
-//! （イシュー #3799・親 #3719 系・追跡表 #3717 項目 4。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §39、実装記録は §54）。
+//! （設計 `docs/autodiff-higher-order-grad-decision.md` §39、実装記録は §54）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
-//! 呼ばれる。forward の再生（`replay_op`）は公開 `Var` メソッド
-//! （`bce_loss`／`bce_with_logits_loss`／`bce_with_logits_loss_with`／`soft_margin_loss`／
-//! `hinge_embedding_loss`／`margin_ranking_loss`／`sigmoid_focal_loss`）への委譲で足りるため
-//! 親側に置く（forward の検証を迂回しない）。回帰系 3 variant は #3798（`loss_regression`）の
-//! 担当でここには含めない。
+//! 親モジュール [`super`] の `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。forward の
+//! 再生（`replay_op`）は公開 `Var` メソッド（`bce_loss`／`bce_with_logits_loss`／
+//! `bce_with_logits_loss_with`／`soft_margin_loss`／`hinge_embedding_loss`／`margin_ranking_loss`／
+//! `sigmoid_focal_loss`）への委譲で足りるため親側に置く（forward の検証を迂回しない）。回帰系 3
+//! variant は `loss_regression` の担当でここには含めない。
 //!
 //! **方式**（`s_b` は `loss_scale_bcast` と同じく子テープ上の `g` を通すので、損失が根でなくても
 //! 二階が `g` へ流れる）:
@@ -26,17 +24,16 @@
 //!   `dx = s_b⊙α_t⊙[(p−t)⊙q^γ + γ⊙ce⊙q^(γ−1)⊙(1−2t)⊙p⊙(1−p)]` を構造に積む。`γ == 0` は第 2 項を、
 //!   `γ == 1` は `PowScalar` を積まない（payload の定数で分岐）。
 //!
-//! **飽和域の曲率保持**（PR #3944 レビュー対応）: `BceWithLogitsPosWeightLoss` の `dx` と focal の
-//! `ce`・`σ(±x)` は `x` の符号別に桁落ちしない形へ分解する（Sigmoid の VJP は出力値から
-//! `y(1−y)` を作るため、大きい側の `σ` を経由すると f32 で二階が 0 に丸まる）。focal は
-//! `γ⊙ce` 自体も段検査に含める。
+//! **飽和域の曲率保持**: `BceWithLogitsPosWeightLoss` の `dx` と focal の `ce`・`σ(±x)` は `x` の
+//! 符号別に桁落ちしない形へ分解する（Sigmoid の VJP は出力値から `y(1−y)` を作るため、大きい側の
+//! `σ` を経由すると f32 で二階が 0 に丸まる）。focal は `γ⊙ce` 自体も段検査に含める。
 //!
 //! 子テープへ積む Op は `Add`・`Sub`・`Mul`・`Div`・`Neg`・`Exp`・`Log`・`Sigmoid`・`Softplus`・
 //! `PowScalar`・`Where`・`BroadcastTo`・`Contiguous`・定数 `Leaf` で、すべて
 //! `supports_create_graph() == true`（閉包性。§39.11）。
 //!
-//! **総括判定（§39.12 の具体化）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」
-//! （係数は f32 で先に作られるため単独でも）を `f64` の三角不等式で上から押さえ、非有限または
+//! **総括判定（§39.12）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」（係数は
+//! f32 で先に作られるため単独でも）を `f64` の三角不等式で上から押さえ、非有限または
 //! `STAGE_BOUND_GUARD`（2^125）以上の段があれば子テープへ最初に書く前に型付きエラーで拒否する
 //! （親の rollback で `child` は空に戻る）。入力の `±inf`・非有限の `g` も拒否する。NaN のレーンは
 //! 段検査から外して伝播させる（§33.14 論点 3 と同じ規則）。追跡されていない入力も保守的に同じ
@@ -44,7 +41,7 @@
 //! `q^(γ−1)`・`q^(γ−2)` が発散するため拒否する（1 階が極限値 0 を返す差は §54.2 に記録）。
 //!
 //! GPU: Bce は 1 階が融合カーネル経路（経路区分 K）、残る 5 つは 1 階がホスト関数（経路区分 H）。
-//! 実機 parity は未実測（Phase 10 の #3857・#3859）。
+//! 実機 parity は未実測（#3857・#3859）。
 
 use fandhe_ai_tensor_core::{BceKind, Tensor};
 

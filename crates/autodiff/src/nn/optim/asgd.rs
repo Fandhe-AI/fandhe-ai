@@ -1,10 +1,9 @@
 //! ASGD（Averaged SGD, Polyak & Juditsky, 1992。`torch.optim.ASGD` 相当）。
 //!
-//! `torch.optim.ASGD` の単一テンソル実装（`_single_tensor_asgd`）と同一系列
-//! を再現する（イシュー #2655・親 #2654。参照値は
-//! `tests/fixtures/asgd-pytorch-reference/asgd_reference.json`。実 PyTorch
-//! 2.14.0+cpu 実行値。README 参照）。演算順（スロットごとの状態は `ax`〈0
-//! 初期化〉・`eta`〈初期値 `lr`〉・`mu`〈初期値 1〉）:
+//! `torch.optim.ASGD` の単一テンソル実装（`_single_tensor_asgd`）と同一系列を再現する
+//! （参照値は `tests/fixtures/asgd-pytorch-reference/asgd_reference.json`。実 PyTorch 2.14.0+cpu
+//! 実行値。README 参照）。演算順（スロットごとの状態は `ax`〈0 初期化〉・`eta`〈初期値 `lr`〉・
+//! `mu`〈初期値 1〉）:
 //!
 //! ```text
 //! step += 1
@@ -16,21 +15,16 @@
 //! mu  = 1 / max(1, step - t0)                             # 同上
 //! ```
 //!
-//! 更新には「前 step の終わりに計算した `eta`／`mu`」を使い、当 step の終わ
-//! りに次回分を計算する。PyTorch は `eta`／`mu` を `float32` スカラーテンソ
-//! ルで保持するため、係数は `f64` で計算して `f32` へ落としてから保持・使用
-//! する（`mu != 1` の判定も保持した `f32` 値で行う）。
+//! 更新には「前 step の終わりに計算した `eta`／`mu`」を使い、当 step の終わりに次回分を計算する。
+//! PyTorch は `eta`／`mu` を `float32` スカラーテンソルで保持するため、係数は `f64` で計算して
+//! `f32` へ落としてから保持・使用する（`mu != 1` の判定も保持した `f32` 値で行う）。
 //!
-//! ASGD の成果物は平均化パラメータ `ax` であり、PyTorch では
-//! `optimizer.state[p]["ax"]` からしか取れない。値型では
-//! [`Asgd::averaged_params`] で取り出す。
+//! ASGD の成果物は平均化パラメータ `ax` で、値型では [`Asgd::averaged_params`] で取り出す。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)` の参照列を
-//! 受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／`BackendOps` に
-//! 一切依存しない値型・純関数であり、新規 `Op`／`BackendOps` メソッド／VJP
-//! は追加していない（カーネルなし）。`adamax.rs` を鏡写しにした別実装で、
-//! 内部ループは他 optimizer と共通化しない。`ParamGroupStep`／
-//! `OptimizerStateDict` は未実装（決定記録 §10）。
+//! `nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)` の参照列を受け取り更新後
+//! `Tensor<f32>` の列を返す。`Tape`／`Var`／`BackendOps` に一切依存しない値型・純関数で、
+//! 新規 `Op`／`BackendOps` メソッド／VJP はない。内部ループは他 optimizer と共通化しない。
+//! `ParamGroupStep`／`OptimizerStateDict` は未実装（決定記録 §10）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 
