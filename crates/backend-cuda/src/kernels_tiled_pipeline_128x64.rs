@@ -1,37 +1,27 @@
 //! 128×64×16 f32 pipeline カーネル（8×4 レジスタブロック・A フラグメント
-//! XOR スウィズル・cp.async zfill 境界。イシュー #1343・親イシュー
-//! #1342）。
+//! XOR スウィズル・cp.async zfill 境界）。
 //!
-//! # 位置づけ（形状条件付きで本番結線済み。イシュー #1344）
+//! # 位置づけ（形状条件付きで本番結線済み）
 //!
-//! `kernels_tiled_pipeline.rs`（64×64×16・4×4 レジスタブロック。イシュー
-//! #1033）の演算密度を 2 倍にした変種。GB10 実機実測（イシュー #1344。
-//! `docs/perf/cuda-gemm-tiled-pipeline.md`「#1344」節）により、N・K が
-//! いずれも 1024 以上の正方形状で 64×64 版より明確に優位（GPU-only 純
-//! カーネル時間比の 5 回中央値: N=1024 で 1.05 倍・N=2048 で 1.12 倍・
-//! N=4096 で 1.35 倍）と確認されたため、`gemm.rs::CudaGemm::
-//! select_tiled_f32_kernel`（`run_tiled_f32` 系 3 入口が共有する選択
-//! ロジック）が `tiled_pipeline_tile_kind`（N≥1024 かつ K≥1024 で
-//! 128×64 を選ぶ純粋関数）経由で形状条件付きに本モジュールへ分岐する
-//! （`gemm.rs::TILED_PIPELINE_128X64_PRODUCTION_ENABLED = true`）。
-//! N/K が閾値未満の形状（N=512 以下で優位性なし・明確に劣後）は引き続き
-//! 64×64 版のまま。`internal-diagnostics` feature 限定の診断入口
-//! （`CudaGemm::new_with_tiled_pipeline_128x64`／
-//! `CudaGemm::compile_tiled_pipeline_128x64_variant`）は変更前と同じ
-//! 挙動を維持する。
+//! `kernels_tiled_pipeline.rs`（64×64×16・4×4 レジスタブロック）の演算密度を 2 倍にした変種。
+//! GB10 実機実測（`docs/perf/cuda-gemm-tiled-pipeline.md`「#1344」節）により、N・K が
+//! いずれも 1024 以上の正方形状で 64×64 版より明確に優位（GPU-only 純カーネル時間比の
+//! 5 回中央値: N=1024 で 1.05 倍・N=2048 で 1.12 倍・N=4096 で 1.35 倍）と確認されたため、
+//! `gemm.rs::CudaGemm::select_tiled_f32_kernel`（`run_tiled_f32` 系 3 入口が共有する選択
+//! ロジック）が `tiled_pipeline_tile_kind`（N≥1024 かつ K≥1024 で 128×64 を選ぶ純粋関数）経由で
+//! 形状条件付きに本モジュールへ分岐する（`gemm.rs::TILED_PIPELINE_128X64_PRODUCTION_ENABLED = true`）。
+//! N/K が閾値未満の形状（N=512 以下で優位性なし・明確に劣後）は引き続き 64×64 版のまま。
+//! `internal-diagnostics` feature 限定の診断入口（`CudaGemm::new_with_tiled_pipeline_128x64`／
+//! `CudaGemm::compile_tiled_pipeline_128x64_variant`）は挙動を変えない。
 //!
-//! # persistent タイルキュー版の追加（イシュー #1347）
+//! # persistent タイルキュー版（#1347）
 //!
-//! 本モジュールに [`tiled_pipeline_128x64_persistent_f32_source`]（grid=
-//! SM 数・atomic タイル取得の persistent 版。`kernels_tiled_pipeline.rs`
-//! の 64×64 persistent 版〈イシュー #1346〉と同型）を追加する。タイル内
-//! 計算本体（[`TP128_TILE_CORE`]）を非 persistent 版と完全に共有する
-//! ことで出力 bit 同一を機構として保証する（詳細は
-//! [`TP128_KERNEL_PERSISTENT_PREFIX`] ドキュメンテーションコメント
-//! 「bit 同一の根拠」参照）。本番既定経路は不変・
-//! `internal-diagnostics` feature 限定の opt-in API からのみ到達する。
-//! GB10 実機での persistent 版・非 persistent 版・64×64/128×64 の純
-//! カーネル時間比較と本番結線可否判断は本イシュー（#1347）が担う
+//! [`tiled_pipeline_128x64_persistent_f32_source`]（grid=SM 数・atomic タイル取得の persistent 版。
+//! `kernels_tiled_pipeline.rs` の 64×64 persistent 版と同型）を持つ。タイル内計算本体
+//! （[`TP128_TILE_CORE`]）を非 persistent 版と完全に共有することで出力 bit 同一を機構として
+//! 保証する（[`TP128_KERNEL_PERSISTENT_PREFIX`] doc「bit 同一の根拠」参照）。本番既定経路は不変で、
+//! `internal-diagnostics` feature 限定の opt-in API からのみ到達する。GB10 実機での persistent 版・
+//! 非 persistent 版・64×64/128×64 の純カーネル時間比較と本番結線可否判断は #1347 が担う
 //! （`docs/perf/cuda-gemm-tiled-pipeline-persistent.md`）。
 //!
 //! # `kernels_tiled_pipeline.rs` との差分
@@ -42,101 +32,71 @@
 //! | 1 スレッド担当（`THREAD_M×THREAD_N`） | 4×4 | **8×4** |
 //! | ブロック内スレッド数 | 256（16×16） | 256（16×16。不変） |
 //! | 共有メモリのバンク衝突対策 | 行幅パディング（`TP_A_PAD`/`TP_B_PAD`） | **A のみ XOR スウィズル（パディングなし）** |
-//! | ステージ範囲 | 2〜4 | **2〜3**（後述「smem 予算」） |
+//! | ステージ範囲 | 2〜4 | **2〜3**（後述「共有メモリ予算」） |
 //!
-//! `THREAD_M` が 4→8 になったことで、A フラグメント読み（`ty*THREAD_M+i`）
-//! が warp 内で 8 行離れた 2 グループへ分裂する（256 スレッド・16×16
-//! 格子・warp=32 は `ty` 2 値 × `tx` 16 値から成るため）。A の行幅（`BK`=16
-//! 要素=64 バイト）はパディングなしだと 8 行差のバイトオフセット差
-//! （8×64B=512B）が常に 128B（32 バンク×4B）の倍数になり、**パディングでは
-//! 解消できない 2-way バンク衝突**を生む（「なぜパディングでなく XOR か」
-//! 節）。B は行幅 256 バイトで読み・書きとも連続 16 チャンクのため元々
-//! 衝突しない（スウィズル不要）。
+//! `THREAD_M` が 4→8 になったことで、A フラグメント読み（`ty*THREAD_M+i`）が warp 内で 8 行離れた
+//! 2 グループへ分裂する（256 スレッド・16×16 格子・warp=32 は `ty` 2 値 × `tx` 16 値から成るため）。
+//! A の行幅（`BK`=16 要素=64 バイト）はパディングなしだと 8 行差のバイトオフセット差（8×64B=512B）が
+//! 常に 128B（32 バンク×4B）の倍数になり、**パディングでは解消できない 2-way バンク衝突**を生む。
+//! B は行幅 256 バイトで読み・書きとも連続 16 チャンクのため元々衝突しない（スウィズル不要）。
 //!
 //! # なぜパディングでなく XOR か
 //!
-//! A フラグメント読み `as_tile[stage][ty*8+i][kk]`（`i`=0..8）は、warp 内で
-//! `ty` の 2 値（同一 warp 内の 32 レーンは `tx`=0..16 の 2 セット）に対応する
-//! 2 つの行グループ（8 行差）へ分裂する。行幅を `w` 要素とすると、8 行差の
-//! バイトオフセット差は `8*w*4` バイト。`w`=16（パディングなし）のとき
-//! `8*16*4=512` バイトは 128 バイト（32 バンク×4B）の倍数であり、`w` を
-//! どのようにパディングしても `8*w*4 mod 128 == 0` を崩すには `w` を 128B
-//! グリッドからずらす必要があるが、`w` は cp.async 16 バイト（f32 4 要素）
-//! 転送粒度の倍数でなければならず、この制約下でパディングのみでは 8 行差
-//! バンク衝突を解消できない（`w` の候補はすべて 4 の倍数であり、4 の倍数
-//! である限り `8*w*4` は常に 128 の倍数になる）。
+//! A フラグメント読み `as_tile[stage][ty*8+i][kk]`（`i`=0..8）は、warp 内で `ty` の 2 値に対応する
+//! 2 つの行グループ（8 行差）へ分裂する。行幅を `w` 要素とすると、8 行差のバイトオフセット差は
+//! `8*w*4` バイト。`w` は cp.async 16 バイト（f32 4 要素）転送粒度の倍数でなければならず、4 の倍数
+//! である限り `8*w*4` は常に 128 の倍数になるため、パディングのみでは 8 行差バンク衝突を解消できない。
 //!
 //! そこで **16 バイトチャンク（f32 4 要素）単位の XOR スウィズル**
-//! `swz(row, chunk) = chunk ^ ((row >> 3) & 3)`（[`swizzled_chunk_a`]）を
-//! 採用する。`row` と `row+8` は `(row>>3)&3` の値が必ず異なる（+8 は
-//! `row>>3` を +1 するため）ため `swz(row,chunk) != swz(row+8,chunk)` が
-//! 常に成立し、スウィズル後の物理アドレスは異なるバンクに写る（機械検査:
+//! `swz(row, chunk) = chunk ^ ((row >> 3) & 3)`（[`swizzled_chunk_a`]）を採用する。`row` と `row+8` は
+//! `(row>>3)&3` の値が必ず異なるため `swz(row,chunk) != swz(row+8,chunk)` が常に成立し、スウィズル後の
+//! 物理アドレスは異なるバンクに写る（機械検査:
 //! [`tests::a_fragment_swizzle_resolves_8_row_bank_conflict`]）。
 //!
-//! スウィズルは 16 バイトチャンク単位の**行内全単射**（[`swizzled_chunk_a`]
-//! ドキュメンテーションコメント参照）であり、cp.async の「1 命令 = 16
-//! バイト連続転送」という制約を壊さない（チャンク内部の 4 要素順序は
-//! 変えず、チャンクの格納位置のみを並べ替える）。
+//! スウィズルは 16 バイトチャンク単位の**行内全単射**（[`swizzled_chunk_a`] doc 参照）であり、cp.async の
+//! 「1 命令 = 16 バイト連続転送」という制約を壊さない（チャンク内部の 4 要素順序は変えず、チャンクの
+//! 格納位置のみを並べ替える）。
 //!
 //! # bit 同一の論拠（`kernels_tiled_pipeline.rs` との出力比較の前提）
 //!
-//! 各出力要素は `acc=+0.0` から `kk`（K タイル内 0..`TP128_BK`）昇順・`t`
-//! （K タイル番号）昇順の単一 `fmaf()` 連鎖で確定する。これは
-//! `kernels_tiled_pipeline.rs` の 64×64 版・`kernels.rs::TILED_F32`
-//! （classic 版）と同一の K 昇順単一アキュムレータ規約であり、ブロック
-//! タイル `BM`/`THREAD_M` の値そのものは各出力要素の演算順序に影響しない
-//! （縮約対象は常に全 K を `TP_BK`/`TP128_BK` 幅の K タイルで昇順に走査する
-//! 単一の合計であり、どのスレッド・どのブロックが担当するかは K 方向の
-//! 加算順序を変えない）。**A のスウィズルは共有メモリの物理格納位置のみを
-//! 変える純粋なアドレス置換であり、読み出す値そのもの・読み出す順序（`kk`
-//! 昇順）を変えない**ため、演算順序に対しても中立である。したがって
-//! `TP128_BK`（=16。`TP_BK` と同値）を揃えている限り、本カーネルは
-//! `kernels_tiled_pipeline.rs`（64×64 版）・`kernels.rs`（classic 版）の
-//! いずれとも bit 完全一致する（cp.async zfill の末尾 `fmaf(0,0,acc)` は
-//! RN 丸めで `acc` が `-0.0` に到達しない限り `acc` を変えないため bit
-//! 中立。`kernels_tiled_pipeline.rs` 冒頭コメント「bit 同一の論拠」と同じ
-//! 論拠）。実機での bit 一致自己検証は兄弟イシュー #1344 ではなく本イシュー
-//! （#1343）のスコープであり、`tests/cpu_cuda_tiled_pipeline_parity.rs`
-//! の `#[ignore]` テスト（T7/T8）が担う。
+//! 各出力要素は `acc=+0.0` から `kk`（K タイル内 0..`TP128_BK`）昇順・`t`（K タイル番号）昇順の単一
+//! `fmaf()` 連鎖で確定する。これは 64×64 版・`kernels.rs::TILED_F32`（classic 版）と同一の K 昇順
+//! 単一アキュムレータ規約であり、ブロックタイル `BM`/`THREAD_M` の値は各出力要素の演算順序に影響しない。
+//! **A のスウィズルは共有メモリの物理格納位置のみを変える純粋なアドレス置換であり、読み出す値・読み出す
+//! 順序（`kk` 昇順）を変えない**ため、演算順序に対しても中立である。したがって `TP128_BK`（=16。`TP_BK` と
+//! 同値）を揃えている限り、本カーネルは 64×64 版・classic 版のいずれとも bit 完全一致する（cp.async zfill の
+//! 末尾 `fmaf(0,0,acc)` は RN 丸めで `acc` が `-0.0` に到達しない限り `acc` を変えないため bit 中立）。
+//! 実機での bit 一致自己検証は `tests/cpu_cuda_tiled_pipeline_parity.rs` の `#[ignore]` テスト（T7/T8）が担う。
 //!
-//! **複数アキュムレータ・K 分割等の ILP 手法は本カーネルに適用しない**
-//! （bit 同一を壊す。[`tests::tiled_pipeline_128x64_source_uses_single_accumulator`]
-//! が単一 `acc` 宣言のみであることを機械検査する）。
+//! **複数アキュムレータ・K 分割等の ILP 手法は本カーネルに適用しない**（bit 同一を壊す。
+//! [`tests::tiled_pipeline_128x64_source_uses_single_accumulator`] が単一 `acc` 宣言のみであることを機械検査する）。
 //!
-//! # 共有メモリ予算・ステージ範囲（GB10 occupancy 訂正を含む）
+//! # 共有メモリ予算・ステージ範囲
 //!
-//! パディングなしのため 1 ステージあたり `(BM*BK + BK*BN) * 4B` =
-//! `(128*16 + 16*64) * 4` = 12,288 バイト（[`TP128_SMEM_BYTES_PER_STAGE`]）。
-//! 4 段では 49,152 バイトとなり全 compute capability 共通の静的 48KiB
-//! per-block 上限（[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）
-//! ちょうどで余裕がなく、かつ #1137（`kernels_tiled_pipeline.rs`）の A/B
-//! 実測で 4 段は GB10 で劣化することが確認済みのため、**本モジュールの
-//! ステージ範囲は 2〜3（[`TP128_MIN_STAGES`]..=[`TP128_MAX_STAGES`]）に
-//! 限定する**（3 段時点で 36,864 バイト。コンパイル時 assert で 48KiB 上限を
-//! 検査する）。
+//! パディングなしのため 1 ステージあたり `(BM*BK + BK*BN) * 4B` = `(128*16 + 16*64) * 4` = 12,288 バイト
+//! （[`TP128_SMEM_BYTES_PER_STAGE`]）。4 段では 49,152 バイトとなり全 compute capability 共通の静的 48KiB
+//! per-block 上限（[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）ちょうどで余裕がなく、かつ
+//! `kernels_tiled_pipeline.rs` の A/B 実測（#1137）で 4 段は GB10 で劣化することが確認済みのため、
+//! **本モジュールのステージ範囲は 2〜3（[`TP128_MIN_STAGES`]..=[`TP128_MAX_STAGES`]）に限定する**
+//! （3 段時点で 36,864 バイト。コンパイル時 assert で 48KiB 上限を検査する）。
 //!
-//! **GB10 occupancy 訂正（親イシュー #1342 想定「3 block/SM」の不成立）**:
-//! `docs/perf/sm121-device-attributes.md` の GB10 実測
-//! `MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 102,400` バイトに対し、3 段の
-//! 36,864 バイト × 3 block = 110,592 バイト（> 102,400）のため、GB10 では
-//! **smem 制約により同時常駐は 2 block/SM（16 warp/SM）に留まる**（3
-//! block/SM は smem 予算超過のため成立しない）。この訂正は本イシューの
-//! 実装事実として `docs/perf/cuda-gemm-tiled-pipeline.md` に転記し、実測
-//! （ptxas 資源値・実効 occupancy）による確認は #1344 の検証項目とする。
+//! **GB10 occupancy**: `docs/perf/sm121-device-attributes.md` の GB10 実測
+//! `MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 102,400` バイトに対し、3 段の 36,864 バイト × 3 block =
+//! 110,592 バイト（> 102,400）のため、GB10 では **smem 制約により同時常駐は 2 block/SM（16 warp/SM）に
+//! 留まる**（3 block/SM は成立しない）。実測（ptxas 資源値・実効 occupancy）による確認は #1344 の
+//! 検証項目とする（`docs/perf/cuda-gemm-tiled-pipeline.md` 参照）。
 //!
 //! # REQ-8（カーネル境界検査規約。省略しない）
 //!
-//! `kernels_tiled_pipeline.rs` と同一契約: A/B タイルの `cp.async` ロードは
-//! 範囲外チャンクで `src_size = 0` を渡しゼロ充填し（列方向は f32 4 要素
-//! 境界へ切り下げてクランプ。`n % 4 == 0 && k % 4 == 0` の整列制約により
-//! チャンク単位の可否判定が要素単位の可否判定と一致する）、エピローグ
-//! store は要素ごとに `if (r < m && cc < n)` の手動ガードを維持する
-//! （`#pragma unroll` によるレジスタブロッキング展開は演算・分岐命令数を
-//! 削減する最適化であり、境界チェックそのものは無効化しない）。
+//! `kernels_tiled_pipeline.rs` と同一契約: A/B タイルの `cp.async` ロードは範囲外チャンクで
+//! `src_size = 0` を渡しゼロ充填し（列方向は f32 4 要素境界へ切り下げてクランプ。`n % 4 == 0 && k % 4 == 0`
+//! の整列制約によりチャンク単位の可否判定が要素単位の可否判定と一致する）、エピローグ store は要素ごとに
+//! `if (r < m && cc < n)` の手動ガードを維持する（`#pragma unroll` によるレジスタブロッキング展開は
+//! 演算・分岐命令数を削減する最適化であり、境界チェックそのものは無効化しない）。
 
 use std::sync::LazyLock;
 
-// イシュー #2299: `kernels_tiled_pipeline.rs` と同じ理由で import を
+// `kernels_tiled_pipeline.rs` と同じ理由で import を
 // `any(test, feature)` gate する（`CudaError` を返す関数はいずれも
 // unit test または `internal-diagnostics` feature 限定）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
@@ -265,39 +225,22 @@ const _: () = assert!(
      exceeds the 48KiB per-block limit shared by every compute capability"
 );
 
-/// A フラグメントの smem 格納位置スウィズルの**ホスト側参照実装**
-/// （純関数。CUDA 側マクロ `TP128_SWZ_A` と同一設計を Rust で独立再実装
-/// したもの。`transpose.rs::swizzled_smem_col` と同じ「単一真実源の関係に
-/// はなく needle テストが不一致を機械検出する」位置づけ）。
+/// A フラグメントの smem 格納位置スウィズルのホスト側参照実装（純関数。
+/// CUDA 側マクロ `TP128_SWZ_A` と同一設計を Rust で独立に再実装したもの）。
 ///
-/// `row`（A タイル内の行。0..[`TP128_BM`]）に応じて `chunk`（16 バイト
-/// チャンク番号。0..[`TP128_A_CHUNKS_PER_ROW`]=4）を XOR で並べ替える。
-/// `(row >> 3) & 3` は `row` を 8 行区切りでグループ化し、そのグループ
-/// 番号（0..3）を鍵として `chunk` の下位 2 ビットへ XOR する。XOR は
-/// 対合（involution）のため、固定した `row` に対する `chunk ->
-/// swizzled_chunk` の写像は `0..TP128_A_CHUNKS_PER_ROW` 上で全単射になる
-/// （鍵・値とも 2 ビット幅で閉じているため。機械検査:
-/// [`tests::a_swizzle_is_bijective_per_row`]）。
+/// `row`（0..[`TP128_BM`]）の `(row >> 3) & 3` を鍵に `chunk`（16 バイトチャンク番号。
+/// 0..[`TP128_A_CHUNKS_PER_ROW`]=4）の下位 2 ビットへ XOR する。
+/// - 固定した `row` に対し `chunk -> swizzled_chunk` は全単射
+///   （[`tests::a_swizzle_is_bijective_per_row`]）。
+/// - `row` と `row+8` は鍵が必ず異なるため戻り値も異なる。これがパディングでなく
+///   XOR を選んだ 8 行差バンク衝突解消の根拠
+///   （[`tests::a_fragment_swizzle_resolves_8_row_bank_conflict`]）。
 ///
-/// `row` と `row+8` は `(row>>3)&3` の値が必ず異なるため（+8 は
-/// `row>>3` を厳密に +1 する）、この 2 行に対する `swz` の戻り値は常に
-/// 異なる。これが「なぜパディングでなく XOR か」（モジュール冒頭
-/// コメント）で導出した 8 行差バンク衝突解消の根拠であり、
-/// [`tests::a_fragment_swizzle_resolves_8_row_bank_conflict`] が全
-/// `row`×`chunk` 組合せで機械検査する。
+/// GPU 実行経路からは呼ばれず、呼び出し元は `#[cfg(test)]` のテスト
+/// （ホストモデル bit 一致・bank 衝突モデル）だけ。`transpose.rs::swizzled_smem_col` と
+/// 同じ位置づけで、CUDA 側との不一致は needle テストが機械検出する。
 ///
-/// # 呼び出し文脈（生産経路からは到達しない参照実装）
-///
-/// 本関数は [`TILED_PIPELINE_128X64_F32_BODY`] が生成する CUDA C++ 側の
-/// `TP128_SWZ_A` マクロと同一設計を Rust で独立に再実装したものであり、
-/// GPU 実行経路からは直接呼ばれない（`transpose.rs::swizzled_smem_col`
-/// 冒頭コメントと同じ位置づけ）。呼び出し元は本ファイル内の
-/// `#[cfg(test)]` テスト（ホストモデル bit 一致・bank 衝突モデル）のみ。
-///
-/// `#[allow(dead_code)]`: 呼び出し元は本ファイル末尾の `#[cfg(test)]`
-/// テストのみであり、`cargo build`（テスト cfg なし）では未使用と判定
-/// される（`transpose.rs::swizzled_smem_col` の `#[allow(dead_code)]` と
-/// 同じ判断パターン）。
+/// `#[allow(dead_code)]`: テスト cfg なしのビルドでは未使用と判定されるため。
 #[allow(dead_code)]
 pub(crate) fn swizzled_chunk_a(row: u32, chunk: u32) -> u32 {
     (chunk ^ ((row >> 3) & 3)) & (TP128_A_CHUNKS_PER_ROW - 1)
@@ -644,63 +587,42 @@ const TP128_TILE_CORE: &str = r#"    int tid = threadIdx.x;
 /// 非 persistent 版カーネル関数の閉じ括弧（`}`）。
 const TP128_KERNEL_SUFFIX: &str = "}\n";
 
-/// persistent 版（イシュー #1347）カーネルの関数シグネチャ・共有
-/// メモリ宣言・グローバル atomic タイルキューからの `block_row0`/
-/// `block_col0` 取得ループ。
+/// persistent 版カーネルの関数シグネチャ・共有メモリ宣言・グローバル atomic
+/// タイルキューからの `block_row0`/`block_col0` 取得ループ。
 ///
 /// # 位置づけ・非結線
 ///
-/// 本カーネルは grid を SM 数 × 占有可能 block 数（またはホスト指定値）
-/// で固定起動し、各 CTA が完了するたびにグローバル `unsigned int`
-/// カウンタ（`tile_counter`）へ `atomicAdd` して次の未処理出力タイルを
-/// 取得する（K 分割なし・1 タイル = 1 CTA が K 全体を担当）。GB10
-/// （sm_121・SM 48 基）で 128×64 タイルはタイル数が SM 数の倍数から
-/// 外れやすい形状（wave quantization。モジュール冒頭コメント「共有
-/// メモリ予算・ステージ範囲」節の occupancy 訂正〈2 block/SM〉参照）
-/// において、末尾 wave の CTA 数不足による GPU 遊休時間を緩和しうる
-/// 候補として追加する（親イシュー #1345・兄弟イシュー #1346〈64×64
-/// 版〉）。**本番既定経路（[`crate::gemm::CudaGemm::new`]）は不変**で
-/// あり、本カーネルは `internal-diagnostics` feature 限定の opt-in API
+/// 本カーネルは grid を SM 数 × 占有可能 block 数（またはホスト指定値）で固定起動し、各 CTA が完了する
+/// たびにグローバル `unsigned int` カウンタ（`tile_counter`）へ `atomicAdd` して次の未処理出力タイルを
+/// 取得する（K 分割なし・1 タイル = 1 CTA が K 全体を担当）。GB10（sm_121・SM 48 基）で 128×64 タイルは
+/// タイル数が SM 数の倍数から外れやすい形状（wave quantization。モジュール冒頭コメント「共有メモリ予算・
+/// ステージ範囲」節の occupancy〈2 block/SM〉参照）において、末尾 wave の CTA 数不足による GPU 遊休時間を
+/// 緩和しうる候補として追加する（#1345・64×64 版は #1346）。**本番既定経路
+/// （[`crate::gemm::CudaGemm::new`]）は不変**で、本カーネルは `internal-diagnostics` feature 限定の
+/// opt-in API
 /// （[`crate::gemm::CudaGemm::compile_tiled_pipeline_persistent_128x64_variant`]）
-/// からのみコンパイルされる。実機性能比較・本番結線可否判断は本イシュー
-/// （#1347）が担う。
+/// からのみコンパイルされる。実機性能比較・本番結線可否判断は #1347 が担う。
 ///
 /// # bit 同一の根拠
 ///
-/// タイル内の計算（[`TP128_TILE_CORE`]）は非 persistent 版
-/// （[`TP128_NON_PERSISTENT_PREFIX`]）と完全に共有する文字列であり、
-/// smem レイアウト・A スウィズル・cp.async ロード順・K ループの `fmaf`
-/// 蓄積順序・エピローグの guarded store はいずれも同一の命令列になる。
-/// 「出力タイル→CTA」の割り当て方法（`blockIdx` 直接 対 atomic タイル
-/// キュー）のみが異なり、これは各出力タイルの**どの CTA が計算するか**
-/// を変えるだけで**各要素がどう計算されるか**は変えない。タイルキュー
-/// 用の `atomicAdd` は `unsigned int` カウンタ（スケジューリング専用）
-/// にのみ作用し、GEMM の数値蓄積（`float` の `acc[][]`）には一切
-/// 触れない（`.claude/rules/coding-rust.md` の FMA 契約・
-/// `kernels_mse.rs`/`kernels_rmsnorm.rs` が禁止する「float `atomicAdd`
-/// による非決定的な結合順序」とは別種の atomic であり、決定性契約を
-/// 破らない）。よって同一入力に対し persistent 版と非 persistent 版は
-/// 出力 bit 同一になる
-/// （`tests/cpu_cuda_tiled_pipeline_persistent_parity.rs` が実機で
-/// これを検証する。`kernels_tiled_pipeline.rs::TP_KERNEL_PERSISTENT_PREFIX`
-/// 「bit 同一の根拠」節と同一の論拠）。
+/// タイル内の計算（[`TP128_TILE_CORE`]）は非 persistent 版（[`TP128_NON_PERSISTENT_PREFIX`]）と完全に
+/// 共有する文字列であり、smem レイアウト・A スウィズル・cp.async ロード順・K ループの `fmaf` 蓄積順序・
+/// エピローグの guarded store はいずれも同一の命令列になる。「出力タイル→CTA」の割り当て方法
+/// （`blockIdx` 直接 対 atomic タイルキュー）のみが異なり、これは各出力タイルを**どの CTA が計算するか**を
+/// 変えるだけで**各要素がどう計算されるか**は変えない。タイルキュー用の `atomicAdd` は `unsigned int`
+/// カウンタ（スケジューリング専用）にのみ作用し、GEMM の数値蓄積（`float` の `acc[][]`）には一切触れない
+/// （`.claude/rules/coding-rust.md` の FMA 契約・`kernels_mse.rs`/`kernels_rmsnorm.rs` が禁止する
+/// 「float `atomicAdd` による非決定的な結合順序」とは別種の atomic であり、決定性契約を破らない）。
+/// よって同一入力に対し persistent 版と非 persistent 版は出力 bit 同一になる
+/// （`tests/cpu_cuda_tiled_pipeline_persistent_parity.rs` が実機でこれを検証する）。
 ///
 /// # 不変条件
 ///
-/// - `break` はブロック一様: 全スレッドが `__syncthreads()` の後に同じ
-///   `s_tile` を読んでから判定する（一部スレッドだけが抜けるダイバー
-///   ジェンスは起きない）。
-/// - `s_tile` への WAR（次イテレーションの thread-0 書き込みと前イテ
-///   レーションの全スレッド読み出し）は [`TP128_TILE_CORE`] 末尾の
-///   drain `__syncthreads()`（cp.async 完了待ちと共用）が前イテレー
-///   ションの読み出しを完了させてから thread 0 が次の `atomicAdd` を
-///   発行する順序で安全になる。
-/// - `acc[][]` は [`TP128_TILE_CORE`] 内で毎回宣言される自動変数のため
-///   タイルごとに再初期化される。
-/// - cp.async の `wait_group`/`commit_group` 会計は各タイルの
-///   [`TP128_TILE_CORE`] 内で完結する（drain `wait_group 0` により次
-///   タイル開始時点で未完了の cp.async グループが残らない）ため、
-///   タイル境界をまたいでも会計が破綻しない。
+/// - `break` はブロック一様（全スレッドが `__syncthreads()` 後に同じ `s_tile` を読んで判定）。
+/// - `s_tile` の WAR は [`TP128_TILE_CORE`] 末尾の drain `__syncthreads()` が
+///   前回の読み出しを終えてから thread 0 が次の `atomicAdd` を出す順序で安全。
+/// - `acc[][]` は [`TP128_TILE_CORE`] 内の自動変数でタイルごとに再初期化される。
+/// - cp.async の会計は各タイル内で完結する（drain `wait_group 0` で残らない）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP128_KERNEL_PERSISTENT_PREFIX: &str = r#"extern "C" __global__ void gemm_tiled_pipeline_128x64_persistent_f32(
     const float* __restrict__ a,

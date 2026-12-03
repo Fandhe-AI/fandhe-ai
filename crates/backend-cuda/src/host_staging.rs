@@ -1,62 +1,40 @@
-//! `CudaMemory::with_host_view`（[`MemoryOps::with_host_view`] の CUDA
-//! 実装。イシュー #1336）が使うホストステージングバッファのキャッシュ。
+//! `CudaMemory::with_host_view`（[`MemoryOps::with_host_view`] の CUDA 実装。#1336）が使う
+//! ホストステージングバッファのキャッシュ。
 //!
 //! ## 背景
 //!
-//! `MemoryOps::with_host_view` の既定実装（`tensor_core::buffer` モジュール
-//! コメント）は毎回 `download`（`readback` 経由の `clone_dtoh` が**都度新規
-//! `Vec<f32>` を確保**）→ `Tensor::new` → `as_slice()` という経路を辿る。
-//! `docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`
-//! （§4.2・§6）は、D2H の宛先を毎回新規確保する構成（P4）のみが 31→32 MiB
-//! で 24〜33 倍の段差（glibc `M_MMAP_THRESHOLD` 動的上限）を示す一方、
-//! **事前タッチ済み再利用 `Vec`（P5）は線形・段差なし**であることを実測
-//! 済みである。本モジュールは形状（要素数）ごとに再利用するホスト
-//! ステージングバッファへ `memcpy_dtoh` 1 回で D2H し、そのスライスを
-//! `with_host_view` の呼び出し元クロージャへ借用として渡すことで、この
-//! 段差を機構として回避する。
+//! `MemoryOps::with_host_view` の既定実装は毎回 `download`（`readback` 経由の `clone_dtoh` が都度新規
+//! `Vec<f32>` を確保）→ `Tensor::new` → `as_slice()` を辿る。
+//! `docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`（§4.2・§6）は、D2H の宛先を毎回
+//! 新規確保する構成だけが 31→32 MiB で 24〜33 倍の段差（glibc `M_MMAP_THRESHOLD` 動的上限）を示し、
+//! 事前タッチ済み再利用 `Vec` は線形・段差なしであることを実測している。本モジュールは形状（要素数）
+//! ごとに再利用するホストステージングバッファへ `memcpy_dtoh` 1 回で D2H し、そのスライスを呼び出し元
+//! クロージャへ借用として渡すことで、この段差を機構として回避する。
 //!
 //! ## 種別（[`HostStagingKind`]）
 //!
-//! `Pinned`（cudarc `CudaContext::alloc_pinned`。page-locked・
-//! `CU_MEMHOSTALLOC_WRITECOMBINED` 固定・**unsafe 1 箇所**）と
-//! `Pageable`（事前タッチ済み `Vec<f32>`。unsafe なし）の 2 種を実装し、
-//! 実測（`docs/perf/cuda-host-view-staging-readout.md`）で本番種を選ぶ
-//! 設計とした。WRITECOMBINED メモリは GPU 側の DMA 書き込み先としては
-//! 有利だが CPU 側の読み出しが著しく遅いことが知られており（cudarc-0.19.8
-//! `core.rs:1406-1427`）、D2H 自体は速くても「D2H＋ホスト読み出し」の
-//! 合計では `Pinned` が `Pageable` に劣る可能性がある（決め打ちしない）。
-//!
-//! **GB10 実機実測（2026-09-08。`docs/perf/cuda-host-view-staging-readout.md`
-//! §5）は当初、計測対象クロージャの戻り値を `black_box` で保護しない
-//! バイナリで取得した参考値だったが、is-optimized-away 懸念を是正した
-//! うえでの再計測（同 doc §5.3・イシュー #1438）により `Pinned` が全
-//! 計測形状（N=1024/2048/4096）で `Pageable` をさらに上回る（約 6〜21%
-//! 高速）ことが確定した。この確定値とユーザー承認（2026-09-09・
-//! イシュー #1478）に基づき、既定 `HOST_STAGING_KIND` は `Pinned`
-//! へ切り替えている**（同 doc §8。`Pageable` は `new_with_host_
-//! staging_kind` 経由で A/B 比較用に明示選択できる対照腕として残す）。
-//! `cuMemHostAlloc`（`alloc_pinned`）が失敗した場合は `CudaError` として
-//! 呼び出し元へ fail-closed に伝播し、`Pageable` へのサイレント
-//! フォールバックは行わない（意図的な契約。`docs/perf/cuda-host-view-
-//! staging-readout.md` §8 参照）。
+//! `Pinned`（cudarc `CudaContext::alloc_pinned`。page-locked・`CU_MEMHOSTALLOC_WRITECOMBINED` 固定・
+//! **unsafe 1 箇所**）と `Pageable`（事前タッチ済み `Vec<f32>`。unsafe なし）の 2 種を実装する。
+//! WRITECOMBINED メモリは CPU 側の読み出しが著しく遅いことが知られている（cudarc-0.19.8
+//! `core.rs:1406-1427`）ため、決め打ちせず実測（`docs/perf/cuda-host-view-staging-readout.md`）で選んだ。
+//! GB10 実機実測（同 doc §5.3）で `Pinned` が全計測形状（N=1024/2048/4096）で `Pageable` を約 6〜21% 上回る
+//! ことが確定し、ユーザー承認（#1478）に基づき既定 `HOST_STAGING_KIND` は `Pinned` である（同 doc §8。
+//! `Pageable` は `new_with_host_staging_kind` で A/B 比較用の対照腕として明示選択できる）。
+//! `cuMemHostAlloc`（`alloc_pinned`）が失敗した場合は `CudaError` として呼び出し元へ fail-closed に
+//! 伝播し、`Pageable` へのサイレントフォールバックは行わない（同 doc §8 参照）。
 //!
 //! ## 同期契約
 //!
-//! `MemoryOps::with_host_view` の呼び出し元契約（`tensor_core::buffer`
-//! モジュールの同トレイトのドキュメンテーションコメント）と同一:
-//! 「復帰時点でデバイス側の書き込みが完了していること」。実際の
-//! `memcpy_dtoh`／`synchronize` 呼び出しは `memory.rs::CudaMemory::
-//! with_host_view` が `with_driver_call`（poison／世代状態機械）経由で
-//! 行う。本モジュール自身は driver を直接呼ばない（`HostStaging::alloc`
-//! の `Pinned` 確保を除く）。
+//! `MemoryOps::with_host_view` の呼び出し元契約（`tensor_core::buffer`）と同一で、「復帰時点で
+//! デバイス側の書き込みが完了していること」。実際の `memcpy_dtoh`／`synchronize` は
+//! `memory.rs::CudaMemory::with_host_view` が `with_driver_call`（poison／世代状態機械）経由で行い、
+//! 本モジュール自身は driver を直接呼ばない（`HostStaging::alloc` の `Pinned` 確保を除く）。
 //!
 //! ## ロック方針（take/put 方式）
 //!
-//! [`HostStagingCache`] の `Mutex` は `take`／`put` の間（データ構造操作
-//! のみ）だけ保持し、`memcpy_dtoh`・`synchronize`・呼び出し元クロージャ
-//! `f` の実行中は保持しない（`memory.rs::CudaMemory::with_host_view` の
-//! 実装参照）。これにより `f` の内部で別バッファの `with_host_view` を
-//! 再入しても deadlock しない（同一 numel の再入は新規確保で対応する）。
+//! [`HostStagingCache`] の `Mutex` は `take`／`put` の間（データ構造操作のみ）だけ保持し、
+//! `memcpy_dtoh`・`synchronize`・呼び出し元クロージャ `f` の実行中は保持しない。これにより `f` の内部で
+//! 別バッファの `with_host_view` を再入しても deadlock しない（同一 numel の再入は新規確保で対応する）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,15 +46,11 @@ use cudarc::driver::{
 
 use crate::error::CudaError;
 
-/// 本番経路が使うステージング種別。GB10 実機実測（`docs/perf/cuda-host-
-/// view-staging-readout.md` §5.2・§5.3。イシュー #1438 で is-optimized-
-/// away 懸念を是正した確定値）で `Pinned` が全計測形状で `Pageable` を
-/// 上回ることを確認したうえ、unsafe 経路の既定化についてユーザー承認
-/// （2026-09-09・イシュー #1478）を得て `Pinned` へ切り替えた（同 doc
-/// §8）。確保失敗（`cuMemHostAlloc`）は `CudaError` として fail-closed に
-/// 伝播し、`Pageable` への暗黙フォールバックはしない。`default_host_
-/// staging_kind_is_pinned`（本ファイル下部）が将来の意図しない差し戻し
-/// を検知する drift ガード。
+/// 本番経路が使うステージング種別。GB10 実機実測（`docs/perf/cuda-host-view-staging-readout.md`
+/// §5.2・§5.3）で `Pinned` が全計測形状で `Pageable` を上回ることを確認し、unsafe 経路の既定化に
+/// ついてユーザー承認を得て `Pinned` を既定にした（#1478。同 doc §8）。確保失敗（`cuMemHostAlloc`）は
+/// `CudaError` として fail-closed に伝播し、`Pageable` への暗黙フォールバックはしない。
+/// `default_host_staging_kind_is_pinned`（本ファイル下部）が意図しない差し戻しを検知する drift ガード。
 pub(crate) const HOST_STAGING_KIND: HostStagingKind = HostStagingKind::Pinned;
 
 /// [`HostStagingCache`] が保持するホストバッファ合計の確保上限
@@ -86,30 +60,20 @@ pub(crate) const HOST_STAGING_KIND: HostStagingKind = HostStagingKind::Pinned;
 /// できる程度の余裕を持たせた既定値。
 pub(crate) const HOST_STAGING_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
-/// ホストステージングバッファの実装種別。`Pageable`・`Pinned` いずれも
-/// `pub`（`pub(crate)` から変更。codex-review 指摘の経緯: 当時の本番既定
-/// （`HOST_STAGING_KIND`）は `Pageable` に固定されており、`Pinned`
-/// 経路を実機で検証する・両者を A/B 比較する手段が診断入口から
-/// 提供されていなかった）で、`internal-diagnostics` feature（既定
-/// off）限定の `memory::CudaMemory::with_host_view_using_kind`
-/// （`lib.rs` の `pub use host_staging::HostStagingKind` re-export と
-/// 対）から crate 外部（実機 `#[ignore]` テスト・A/B ハーネス）が
-/// 明示的に選べる。現在は本番既定が `Pinned`（#1478）であるため、この
-/// 診断入口は主に `Pageable`（対照腕）を明示選択する用途で使う。
+/// ホストステージングバッファの実装種別。`Pageable`・`Pinned` ともに `pub` で、`internal-diagnostics`
+/// feature（既定 off）限定の `memory::CudaMemory::with_host_view_using_kind`（`lib.rs` の
+/// `pub use host_staging::HostStagingKind` re-export と対）から crate 外部（実機 `#[ignore]` テスト・
+/// A/B ハーネス）が明示的に選べる。本番既定は `Pinned`（#1478）のため、この診断入口は主に
+/// `Pageable`（対照腕）を明示選択する用途で使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostStagingKind {
-    /// cudarc `alloc_pinned`（page-locked・WRITECOMBINED）。unsafe 1 箇所。
-    /// **本番既定**（`HOST_STAGING_KIND`。イシュー #1478・2026-09-09
-    /// ユーザー承認）。
+    /// cudarc `alloc_pinned`（page-locked・WRITECOMBINED）。unsafe 1 箇所。**本番既定**
+    /// （`HOST_STAGING_KIND`。#1478）。
     ///
-    /// GB10 実機実測（`docs/perf/cuda-host-view-staging-readout.md`
-    /// §5.2・§5.3・2026-09-08。イシュー #1438 で is-optimized-away 懸念を
-    /// 是正した確定値）では本 variant が全計測形状（N=1024/2048/4096）で
-    /// `Pageable` を一貫して上回ることを確認済み（約 6〜21% 高速）。
-    /// `memory::CudaMemory::new_with_host_staging_kind`（`internal-
-    /// diagnostics` feature 限定）を介して `Pageable` を明示選択すれば
-    /// 切替前の既定（#1336〜#1438）と同じ経路を A/B 比較用の対照腕として
-    /// 使える。
+    /// GB10 実機実測（`docs/perf/cuda-host-view-staging-readout.md` §5.2・§5.3）では本 variant が全計測形状
+    /// （N=1024/2048/4096）で `Pageable` を一貫して上回る（約 6〜21% 高速）。
+    /// `memory::CudaMemory::new_with_host_staging_kind`（`internal-diagnostics` feature 限定）で
+    /// `Pageable` を明示選択すれば、切替前の既定と同じ経路を A/B 比較用の対照腕として使える。
     Pinned,
     /// 事前タッチ済み pageable `Vec<f32>`（unsafe なし）。切替前の既定
     /// （#1336〜#1438）。`internal-diagnostics` feature 限定の
@@ -182,8 +146,8 @@ impl HostStaging {
         }
     }
 
-    /// `stream.synchronize()` が**成功した後**に、転送済みの内容を `Vec` へ複製する（イシュー #4376・
-    /// PR #4470 レビュー指摘。`CudaMemory::download_many_inner` 専用）。
+    /// `stream.synchronize()` が**成功した後**に、転送済みの内容を `Vec` へ複製する
+    /// （`CudaMemory::download_many_inner` 専用）。
     ///
     /// 実装は [`Self::as_slice`] に委ねる（`unsafe` なし・`stream_synced_slice` を使わない）。呼び出し元契約により
     /// この staging の event は `memcpy_dtoh` 直後の記録が `stream.synchronize()` の成功で**完了済み**なので、
@@ -371,9 +335,7 @@ impl HostStagingCache {
     /// `cached_bytes` が実際の保持量（`entries` の総バイト数）より
     /// 過大計上され、以降の上限判定（本メソッド冒頭の cap 比較）が
     /// 不当に返却を拒否し、`release_all`（`CudaMemory::
-    /// release_host_staging` 経由）の返却値も過大になる
-    /// （codex-review 指摘 P2・Cursor Bugbot Medium 指摘。両者は
-    /// 同一箇所・同一問題）。
+    /// release_host_staging` 経由）の返却値も過大になる。
     pub(crate) fn put(&mut self, numel: usize, generation: u64, buf: HostStaging) {
         self.put_within(numel, generation, buf, self.cap_bytes);
     }
@@ -442,47 +404,34 @@ pub(crate) fn put_back(
 }
 
 // ---------------------------------------------------------------------
-// H2D 用ステージング（イシュー #1585。低レイヤー診断
-// `docs/perf/lowlayer-diagnosis-2026-09-12.md` §7 表の B-3 行で起票された
-// 候補）。
+// H2D 用ステージング（#1585。低レイヤー診断 `docs/perf/lowlayer-diagnosis-2026-09-12.md` §7 表の B-3 行）。
 //
-// 上記の [`HostStagingCache`]・[`put_back`] は
-// `MemoryOps::with_host_view`（D2H 側。イシュー #1336/#1478）専用の
-// キャッシュだった。本節はホスト→デバイス方向（H2D）向けの対称な
-// 機構を、既定 OFF・明示 opt-in で追加する。
+// 上記の [`HostStagingCache`]・[`put_back`] は `MemoryOps::with_host_view`（D2H 側。#1336/#1478）
+// 専用のキャッシュ。本節はホスト→デバイス方向（H2D）向けの対称な機構を、既定 OFF・明示 opt-in で
+// 追加する。
 //
-// 現行の CUDA H2D（`memory.rs::upload_inner`／`upload_into`・`gemm.rs`
-// の各 `run_*` 系・`ops.rs` の転置 NT 分岐）は、すべて pageable ホスト
-// メモリ（`&[f32]`）からの `stream.clone_htod`／`memcpy_htod` を直接
-// 発行している。cudarc-0.19.8 は内部で `cuMemcpyHtoDAsync` を発行する
-// が、pageable ソースでは driver が同期的に一時 pinned バッファへ
-// ステージングするため、呼び出し元が明示的に pinned メモリを用意すれば
-// この暗黙ステージングを避けられる（`docs/backend-cuda-async-execution-
-// design.md` §3 不変条件 I3 の再確認・追補も参照）。
+// CUDA の H2D（`memory.rs::upload_inner`／`upload_into`・`gemm.rs` の各 `run_*` 系・`ops.rs` の転置
+// NT 分岐）は、すべて pageable ホストメモリ（`&[f32]`）からの `stream.clone_htod`／`memcpy_htod` を
+// 直接発行している。pageable ソースでは driver が同期的に一時 pinned バッファへステージングするため、
+// 呼び出し元が pinned メモリを用意すればこの暗黙ステージングを避けられる
+// （`docs/backend-cuda-async-execution-design.md` §3 不変条件 I3 参照）。
 //
-// **既定 OFF・明示 opt-in**（`set_pinned_h2d_enabled`）。フラグ OFF・
-// `data` が空の場合は導入前と経路・出力とも bit 同一（`upload_new`／
-// `upload_into` 冒頭の早期分岐）。ON 時も、pinned バッファへ同期コピー
-// してから `clone_htod`／`memcpy_htod` へ渡すだけであり、DMA 転送
-// 対象の内容自体は変わらないため出力は bit 同一（数値契約は変えない。
-// `.claude/rules/coding-rust.md` の FMA 契約とは独立の軸）。
+// **既定 OFF・明示 opt-in**（`set_pinned_h2d_enabled`）。フラグ OFF・`data` が空の場合は経路・出力とも
+// bit 同一（`upload_new`／`upload_into` 冒頭の早期分岐）。ON 時も pinned バッファへ同期コピーしてから
+// `clone_htod`／`memcpy_htod` へ渡すだけで、DMA 転送対象の内容は変わらないため出力は bit 同一
+// （数値契約は変えない。`.claude/rules/coding-rust.md` の FMA 契約とは独立の軸）。
 //
-// **unsafe は追加しない**: 新規確保は [`HostStaging::alloc`]
-// （`HostStagingKind::Pinned` 分岐。D2H 側と共有する既存の唯一の
-// `unsafe` ブロック）を再利用する。
+// **unsafe は追加しない**: 新規確保は [`HostStaging::alloc`]（`HostStagingKind::Pinned` 分岐。D2H 側と
+// 共有する既存の唯一の `unsafe` ブロック）を再利用する。
 
-/// H2D pinned staging の既定値の単一情報源（イシュー #1585・codex-review
-/// P2 是正。`docs/backend-metal-splitk-decision.md` §5「定数ゲートの
-/// 撤去（#1547）」で確立した `split_k_runtime::SPLIT_K_DEFAULT_ENABLED`
-/// と同型のパターン）。既定 `false`（従来の pageable 直接転送経路）。
+/// H2D pinned staging の既定値の単一情報源（#1585。`docs/backend-metal-splitk-decision.md` §5
+/// 「定数ゲートの撤去（#1547）」で確立した `split_k_runtime::SPLIT_K_DEFAULT_ENABLED` と同型のパターン）。
+/// 既定 `false`（pageable 直接転送経路）。
 ///
-/// `PINNED_H2D_ENABLED` の初期値をこの定数から seed し、drift ガード
-/// テスト（[`tests::default_h2d_enabled_matches_declared_default`]）は
-/// `set_pinned_h2d_enabled` を一切呼ばずにこの定数自体を直接検査する。
-/// 旧実装は `assert!` の直前で `set_pinned_h2d_enabled(false)` を呼んで
-/// いたため、`static` の初期値そのものが誤って `true` へ差し戻されても
-/// テストが偽陽性で pass してしまい検知できない欠陥があった（codex-
-/// review 指摘）。
+/// `PINNED_H2D_ENABLED` の初期値をこの定数から seed し、drift ガードテスト
+/// （[`tests::default_h2d_enabled_matches_declared_default`]）は `set_pinned_h2d_enabled` を呼ばずに
+/// この定数自体を直接検査する（実行時の `false` 上書きで `static` 初期値の `true` への差し戻しが
+/// 見逃されないようにするため）。
 pub(crate) const PINNED_H2D_DEFAULT_ENABLED: bool = false;
 
 /// H2D pinned staging の opt-in フラグ本体。[`PINNED_H2D_DEFAULT_ENABLED`]
@@ -766,19 +715,13 @@ mod h2d_staging_tests {
         }
     }
 
-    /// drift ガード: `PINNED_H2D_DEFAULT_ENABLED`（`PINNED_H2D_ENABLED`
-    /// の唯一の初期値供給源）の宣言値が意図せず `true` へ差し戻されて
-    /// いないかを機械的に検知する（opt-in 契約。イシュー #1585・
-    /// codex-review P2 是正）。
+    /// drift ガード: `PINNED_H2D_DEFAULT_ENABLED`（`PINNED_H2D_ENABLED` の唯一の初期値供給源）の宣言値が
+    /// 意図せず `true` へ差し戻されていないかを機械的に検知する（opt-in 契約。#1585）。
     ///
-    /// `set_pinned_h2d_enabled`／`pinned_h2d_enabled` を一切呼ばず定数
-    /// 自体を直接検査する点が旧実装との違い: 旧実装は `assert!` 直前で
-    /// `set_pinned_h2d_enabled(false)` を呼んでいたため、たとえ
-    /// `static` の初期値（コンパイル時定数）が `true` へ書き換えられて
-    /// いても、実行時に明示的な `false` 上書きでテストが偽陽性 pass
-    /// してしまい drift を検知できなかった。本テストは他テストの実行
-    /// 順序・`FlagGuard` の有無に関わらず常に同じ結果になる（プロセス
-    /// グローバルな `AtomicBool` の実行時状態を一切参照しないため）。
+    /// `set_pinned_h2d_enabled`／`pinned_h2d_enabled` を一切呼ばず定数自体を直接検査する。`assert!` 直前で
+    /// `set_pinned_h2d_enabled(false)` を呼ぶと、`static` の初期値が `true` へ書き換えられても実行時の
+    /// `false` 上書きで偽陽性 pass してしまい drift を検知できない。他テストの実行順序・`FlagGuard` の
+    /// 有無に関わらず常に同じ結果になる（プロセスグローバルな `AtomicBool` の実行時状態を参照しないため）。
     #[test]
     fn default_h2d_enabled_matches_declared_default() {
         // `std::hint::black_box` は clippy `assertions_on_constants`
@@ -918,12 +861,9 @@ mod tests {
         assert_eq!(HostStagingKind::Pinned, HostStagingKind::Pinned.clone());
     }
 
-    /// drift ガード: `HOST_STAGING_KIND` の本番既定が意図せず
-    /// `Pageable` へ差し戻されていないかを機械的に検知する（イシュー
-    /// #1478・2026-09-09 ユーザー承認。`docs/perf/cuda-host-view-
-    /// staging-readout.md` §8 実測記録）。既定を変更する場合は本
-    /// テストの期待値・上記 doc・モジュール冒頭コメントを合わせて
-    /// 更新すること。
+    /// drift ガード: `HOST_STAGING_KIND` の本番既定が意図せず `Pageable` へ差し戻されていないかを
+    /// 機械的に検知する（#1478。`docs/perf/cuda-host-view-staging-readout.md` §8 実測記録）。既定を
+    /// 変更する場合は本テストの期待値・上記 doc・モジュール冒頭コメントを合わせて更新すること。
     #[test]
     fn default_host_staging_kind_is_pinned() {
         assert_eq!(HOST_STAGING_KIND, HostStagingKind::Pinned);
@@ -1007,14 +947,10 @@ mod tests {
 
     #[test]
     fn cache_put_same_numel_twice_does_not_overcount_cached_bytes() {
-        // 回帰テスト（codex-review P2 指摘・Cursor Bugbot Medium 指摘。
-        // 同一箇所・同一問題）: 同一 numel キーへ `take` を挟まず 2 回
-        // `put` すると、`HashMap::insert` が既存エントリを置換する際に
-        // 旧エントリ分のバイト数を差し引かずに新規分だけ加算していた
-        // ため `cached_bytes` が実体（`entries` の総バイト数）より過大
-        // 計上されていた。修正後は置換時に旧分を差し引くため、2 回目の
-        // `put` 後も `cached_bytes` は最新エントリの実バイト数と一致
-        // する。
+        // 回帰テスト: 同一 numel キーへ `take` を挟まず 2 回 `put` すると、`HashMap::insert` が既存
+        // エントリを置換する際に旧エントリ分のバイト数を差し引かずに加算してしまい、`cached_bytes` が
+        // 実体より過大計上される。置換時に旧分を差し引くため、2 回目の `put` 後も `cached_bytes` は
+        // 最新エントリの実バイト数と一致する。
         let mut cache = HostStagingCache::new(HostStagingKind::Pageable);
         cache.put(4, 0, HostStaging::Pageable(vec![0.0; 4]));
         assert_eq!(cache.stats().cached_bytes, 16);
