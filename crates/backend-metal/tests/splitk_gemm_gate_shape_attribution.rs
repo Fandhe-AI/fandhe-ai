@@ -1,34 +1,18 @@
-//! イシュー #1521: Metal GEMM candle 比ゲート（旧 #1037・`docs/perf/
-//! metal-gemm-candle-gate-remeasurement.md`）が対象とする NN 正方形状
-//! （N=1024/2048/4096・`(m,n,k)=(N,N,N)`）が、split-K 本番結線（イシュー
-//! #1516・#1530）後の `crate::tile::select_route_for_device` の観点で
-//! なお classic 経路（[`tile::GemmRoute::Classic`]）へ到達することを
-//! 機械的に固定する「帰属表」テスト。
+//! Metal GEMM candle 比ゲート（`docs/perf/metal-gemm-candle-gate-remeasurement.md`）が対象とする NN 正方形状
+//! （N=1024/2048/4096・`(m,n,k)=(N,N,N)`）が、split-K 本番結線後の `crate::tile::select_route_for_device` の観点で
+//! なお classic 経路（[`tile::GemmRoute::Classic`]）へ到達することを機械的に固定する「帰属表」テスト。
 //!
 //! # 位置づけ
+//! 数値契約ゲート・本番結線ゲートは現在いずれも有効（`true`）で、`split_k_auto_enabled` の既定値による非到達は
+//! 成立しない。一方、本テストの対象形状は `should_split_k` の並列度条件（`tile.rs`
+//! `should_split_k_rejects_large_square_and_wide_shapes` が正方 512〜4096 を回帰確認済み）で `None` になるため、
+//! ゲート値に依存しない理由で classic 経路を通ることを本テストで確定する
+//! （`docs/perf/logs/metal-gemm-candle-gate-head-1521/attribution.md` §「split-K が非到達である根拠」の一次証跡。
+//! `fandhe-ai =0.8.0` 時点の記録は `docs/perf/logs/metal-gemm-candle-gate-0.8.0-1490/attribution.md`）。
 //!
-//! `docs/perf/logs/metal-gemm-candle-gate-0.8.0-1490/attribution.md` は
-//! `fandhe-ai =0.8.0` タグ時点（`SPLIT_K_NUMERIC_CONTRACT_APPROVED=
-//! false`）での非到達根拠を記録した。その後 #1527
-//! （`SPLIT_K_NUMERIC_CONTRACT_APPROVED=true`）・#1530（split-K 本番
-//! 結線）・#1516（2026-09-11・`SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED`
-//! を `true` へ切替）を経た現在の HEAD では、数値契約ゲート・本番結線
-//! ゲートの双方が有効（`true`）になったため、(a)（`split_k_auto_enabled`
-//! の既定値による非到達）はもはや成立しない。しかし (b) 本テストの
-//! 対象形状は `should_split_k` の並列度条件（`tile.rs`
-//! `should_split_k_rejects_large_square_and_wide_shapes` が正方
-//! 512〜4096 を対象に回帰確認済み）で `None` になるため、ゲート値に
-//! 依存しない独立した理由により、v0.7.0/v0.8.0 時点と同じ classic
-//! 経路を通ることを本テストで確定する（`docs/perf/logs/
-//! metal-gemm-candle-gate-head-1521/attribution.md` §「split-K が
-//! 非到達である根拠」の一次証跡）。
-//!
-//! `crate::tile::{should_split_k, select_route_for_device, GemmRoute,
-//! select_for_device}` はいずれも `cfg(target_os = "macos")` を持たない
-//! ため（`tile.rs` モジュール冒頭 doc 参照）、本統合テストは Linux
-//! （CI・本実装環境）でもコンパイル・実行できる。
-//! `crates/backend-metal/tests/splitk_train_shape_attribution.rs`
-//! （イシュー #1517）と同型の構成。
+//! `crate::tile::{should_split_k, select_route_for_device, GemmRoute, select_for_device}` はいずれも
+//! `cfg(target_os = "macos")` を持たないため（`tile.rs` モジュール冒頭 doc 参照）、本統合テストは Linux（CI）でも
+//! コンパイル・実行できる。`crates/backend-metal/tests/splitk_train_shape_attribution.rs` と同型の構成。
 //!
 //! 実行例（帰属表を標準出力へ表示する）:
 //! ```sh

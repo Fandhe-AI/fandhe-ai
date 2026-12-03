@@ -1,5 +1,5 @@
 //! `MetalBackendOps::activation_forward_device_tracked`・`activation_backward_device_tracked`
-//! （Sigmoid・Tanh・GELU 誤差関数版）の実機必須テスト（イシュー #4522。親 #4488。承認記録
+//! （Sigmoid・Tanh・GELU 誤差関数版）の実機必須テスト（承認記録
 //! `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-15）。macOS 実機（Apple Silicon）でのみ
 //! コンパイル・実行する（`#![cfg(target_os = "macos")]` + 全テスト `#[ignore]`）。
 //!
@@ -9,8 +9,8 @@
 //! 完全一致（NaN はクラス一致）で比べる。不一致数と最大絶対差は標準出力へ出す（`--nocapture`）。
 //!
 //! 既定は bit 一致。**Mac で bit 不一致を実測して記録した（機材, 活性化, 形状）だけ** REQ-2 統一複合判定
-//! （`composite_close_f32`。全要素合格が必須。非有限は不合格）へ切り替える（イシュー #4576・所有者決定
-//! 2026-11-28。tolerance・判定式は不変）。対象は Sigmoid の forward と、それに由来する dX だけで、Tanh・GELU・
+//! （`composite_close_f32`。全要素合格が必須。非有限は不合格）へ切り替える（tolerance・判定式は不変）。
+//! 対象は Sigmoid の forward と、それに由来する dX だけで、Tanh・GELU・
 //! `special_values_match_tape_bits`・`offset_views`・`many_calls` は bit 一致のまま。原因は、Tape が macOS の
 //! `expf`（正しく丸められない入力が約 0.05% ある）を使い、常駐チェーンは正しく丸める `exp`
 //! （`activation_soft_model`・`shaders/activation_chain_soft_f64.metal`）を使うこと。
@@ -116,8 +116,8 @@ fn count_bits(a: &[f32], b: &[f32], what: &str) -> Tally {
 
 /// Mac で bit 不一致を実測して記録した（機材キー, 活性化名, 形状）。ここに無い組は bit 一致を要求する
 /// （未実測の機材・構成を緩めない。別機材の実測を流用しない）。キーは `"metal:<MTLDevice.name>"`。
-/// 対象は Sigmoid の forward と、その `y` のずれに由来する dX（同じ構成として扱う。#4576・所有者決定
-/// 2026-11-28）。判定式・tolerance は変えない。実測値は監査記録 §23.10。
+/// 対象は Sigmoid の forward と、その `y` のずれに由来する dX（同じ構成として扱う）。
+/// 判定式・tolerance は変えない。実測値は監査記録 §23.10。
 const REQ2_MEASURED: &[(&str, &str, (usize, usize))] = &[
     // Mac mini（Apple M4）の実測: bit 不一致 42 件（n=17920）・REQ-2 外れ 0。ほかの形状は bit 一致。
     ("metal:Apple M4", "sigmoid", (64, 70)),

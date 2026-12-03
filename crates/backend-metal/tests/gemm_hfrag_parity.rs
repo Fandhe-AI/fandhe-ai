@@ -1,26 +1,18 @@
-//! `gemm_simdgroup_tiled_hfrag`（half フラグメント／f32 累算候補。
-//! イシュー #1369・親 #1368 E9）の全形状 × 転置 4 パターンの parity 確認。
+//! `gemm_simdgroup_tiled_hfrag`（half フラグメント／f32 累算候補）の全形状 × 転置 4 パターンの parity 確認。
 //!
-//! REQ-2 の「Tensor Core 経路の受け入れ判定方式」（`docs/spec/
-//! 04-requirements.md` REQ-2「2026-09-02 追記」・`.claude/rules/
-//! coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」）に
-//! 従い、本ファイルは 2 系統の参照で判定する:
+//! REQ-2 の「Tensor Core 経路の受け入れ判定方式」（`docs/spec/04-requirements.md` REQ-2・
+//! `.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」）に従い、2 系統の参照で判定する:
 //!
-//! 1. **正しさゲート（fail-closed・厳密）**: 入力を `half::f16::from_f32`
-//!    で丸めて f32 へ戻した配列に対する `matmul_reference_fma` と候補出力を
-//!    `assert_parity`（REQ-2 統一複合判定）で照合する。本カーネルは丸め
-//!    済み入力に対して f32 累算するため、この参照とは統一複合判定で一致
-//!    するべきという設計（`shaders/gemm.metal::gemm_simdgroup_tiled_hfrag`
-//!    冒頭コメント「数値契約」参照）。あわせて resolved [`TileConfig`] が
-//!    指定 `cfg` と一致すること（フォールバック非経由）も assert する。
-//! 2. **REQ-2 形状別判定用の実測記録（ゲートしない）**: 丸めなし f32 入力の
-//!    `matmul_reference_fma` と `fandhe_ai_backend_cpu::parity::compare` で
-//!    `CompareReport` を取得し標準出力へ記録する。ベースライン行の追加・
-//!    非後退ゲート化は人間承認必須（coding-rust.md）のため本ファイルでは
-//!    行わない。
+//! 1. **正しさゲート（fail-closed・厳密）**: 入力を `half::f16::from_f32` で丸めて f32 へ戻した配列に対する
+//!    `matmul_reference_fma` と候補出力を `assert_parity`（REQ-2 統一複合判定）で照合する。本カーネルは丸め済み入力に
+//!    対して f32 累算するため、この参照とは統一複合判定で一致するべきという設計
+//!    （`shaders/gemm.metal::gemm_simdgroup_tiled_hfrag` 冒頭コメント「数値契約」参照）。あわせて resolved
+//!    [`TileConfig`] が指定 `cfg` と一致すること（フォールバック非経由）も assert する。
+//! 2. **REQ-2 形状別判定用の実測記録（ゲートしない）**: 丸めなし f32 入力の `matmul_reference_fma` と
+//!    `fandhe_ai_backend_cpu::parity::compare` で `CompareReport` を取得し標準出力へ記録する。ベースライン行の追加・
+//!    非後退ゲート化は人間承認必須（coding-rust.md）のため本ファイルでは行わない。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース
-//! `#[ignore]`（実機依存テストの分離。`.claude/rules/coding-rust.md`）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース `#[ignore]`（実機依存テストの分離）。
 //! 実行するには macOS 実機で以下を叩く:
 //!
 //! ```sh

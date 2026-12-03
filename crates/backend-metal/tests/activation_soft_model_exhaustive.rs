@@ -1,4 +1,4 @@
-//! G1: soft-f64 ホストモデルの全数照合（イシュー #4576・親 #4488。承認記録
+//! G1: soft-f64 ホストモデルの全数照合（承認記録
 //! `docs/backend-metal-resident-stage23-unsafe-audit.md` §23）。GPU を使わない（`#[ignore]`・OS 非依存）。
 //!
 //! # 判定
@@ -7,7 +7,7 @@
 //! （`tensor_core::scalar_op::sigmoid_scalar`・`gelu_erf_grad`）と bit 一致する（NaN はクラス一致）こと。
 //! 不一致の件数と最初の数件の入力を出力する。**GELU の係数は 1 件でも不一致なら落ちる**。例外表の追加などで
 //! 黙って埋めない（不一致は所有者判断。監査記録 §23.8）。Sigmoid forward のホスト `expf` との照合は件数の
-//! 記録だけで合否に使わない（所有者決定 2026-11-28。Tape が使う macOS の `expf` は正しく丸められない入力を
+//! 記録だけで合否に使わない（Tape が使う macOS の `expf` は正しく丸められない入力を
 //! 持つため。Sigmoid は実機テストで REQ-2 判定にする）。Tanh の全数照合は本ファイルにない。
 //!
 //! # 結果の読み方
@@ -73,8 +73,8 @@ fn report(name: &str, bad: u64, firsts: &[u32]) {
 
 /// 新設 `exp` を使うモデル vs ホスト libm の Tape 関数。**合否は GELU の係数（`gelu_erf_grad`）だけ**で決める。
 /// Sigmoid forward は、ホストの `expf`（macOS では正しく丸められない入力が約 0.05% ある）と正しく丸める
-/// `exp` の食い違いが原因で不一致が出うるため、件数の記録だけにして合否に使わない（所有者決定 2026-11-28。
-/// facade・backend の実機テストが Sigmoid を REQ-2 統一複合判定で比べる。監査記録 §23.10）。
+/// `exp` の食い違いが原因で不一致が出うるため、件数の記録だけにして合否に使わない
+/// （facade・backend の実機テストが Sigmoid を REQ-2 統一複合判定で比べる。監査記録 §23.10）。
 #[test]
 #[ignore = "全 2^32 入力の照合（数分〜数十分）。Mac mini で実行する"]
 fn new_exp_model_matches_tape_over_all_f32() {

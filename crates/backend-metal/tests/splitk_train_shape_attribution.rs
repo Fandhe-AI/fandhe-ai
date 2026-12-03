@@ -1,24 +1,16 @@
-//! イシュー #1517: framework-compare `train`（`bench-fandhe`。
-//! `BATCH=64・D_IN=784・D_HIDDEN=256・D_OUT=10`）の各 GEMM 形状が
-//! `tile::should_split_k`（split-K 対象判定の純関数）の観点で
-//! Some/None のどちらになるかを機械的に確定する「帰属表」テスト。
+//! framework-compare `train`（`bench-fandhe`。`BATCH=64・D_IN=784・D_HIDDEN=256・D_OUT=10`）の各 GEMM 形状が
+//! `tile::should_split_k`（split-K 対象判定の純関数）の観点で Some/None のどちらになるかを機械的に確定する
+//! 「帰属表」テスト。
 //!
 //! # 位置づけ
-//!
-//! 本テストは `should_split_k` 単体の Some/None・[`tile::SplitKPlan`]
-//! の値を確定するのみであり、「実際にその形状が `MetalGemm::
-//! dispatch_auto`（split-K 判定を行う唯一の本番入口。イシュー #1516）
-//! へ到達するか」（=入口条件）は別問題として扱う。`docs/perf/
-//! metal-gemm-splitk-framework-compare-1517.md` §2 の帰属表は、本テスト
-//! の出力（形状条件）と、コード読み（`crates/autodiff/src/nn/linear.rs`・
-//! `crates/autodiff/src/grad.rs`・`crates/backend-metal/src/ops.rs`）で
+//! `should_split_k` 単体の Some/None・[`tile::SplitKPlan`] の値を確定するのみで、「実際にその形状が
+//! `MetalGemm::dispatch_auto`（split-K 判定を行う唯一の本番入口）へ到達するか」（入口条件）は別問題として扱う。
+//! `docs/perf/metal-gemm-splitk-framework-compare-1517.md` §2 の帰属表は、本テストの出力（形状条件）と、コード読み
+//! （`crates/autodiff/src/nn/linear.rs`・`crates/autodiff/src/grad.rs`・`crates/backend-metal/src/ops.rs`）で
 //! 裏取りした入口条件を併記する。
 //!
-//! `should_split_k` は `pub mod tile;`（`crates/backend-metal/src/lib.rs`）
-//! ・`pub use tile::{..., should_split_k}`（クレートルート）のいずれも
-//! `cfg(target_os = "macos")` を持たないため、本統合テストは Linux
-//! （CI・本実装環境）でもコンパイル・実行できる（`pad`／`layout` と同じ
-//! 設計判断。`tile.rs` モジュール冒頭 doc 参照）。
+//! `should_split_k` は `pub mod tile;` とクレートルートの `pub use` のいずれも `cfg(target_os = "macos")` を持たない
+//! ため、本統合テストは Linux（CI）でもコンパイル・実行できる（`pad`／`layout` と同じ設計判断）。
 //!
 //! 実行例（帰属表を標準出力へ表示する）:
 //! ```sh
@@ -28,11 +20,8 @@
 use fandhe_ai_backend_metal::SplitKPlan;
 use fandhe_ai_backend_metal::tile;
 
-/// `scripts/bench/framework-compare/bench-fandhe/src/main.rs` の train
-/// タスク定数（`const BATCH: usize = 64;` 等）を複製する。出典は同ファイル
-/// `BATCH`/`D_IN`/`D_HIDDEN`/`D_OUT` 定義（2026-09-10 時点）。本テストは
-/// これらの値が変わった場合に追従が必要である旨を明示するため、値を
-/// 直接埋め込まず定数として名前を付ける（実装計画 §3.3 手順 6 参照）。
+/// `scripts/bench/framework-compare/bench-fandhe/src/main.rs` の train タスク定数（`BATCH`/`D_IN`/`D_HIDDEN`/`D_OUT`）の
+/// 複製。値が変わった場合は追従が必要なため、値を直接埋め込まず名前付き定数にする。
 const BATCH: usize = 64;
 const D_IN: usize = 784;
 const D_HIDDEN: usize = 256;
@@ -46,29 +35,19 @@ struct ShapeRow {
 }
 
 /// forward 2 本（L1・L2）＋ backward 4 本（L1/L2 の d_input／d_weight）。
-/// `docs/perf/metal-gemm-splitk-framework-compare-1517.md` §2 の帰属表
-/// 元データ。
+/// `docs/perf/metal-gemm-splitk-framework-compare-1517.md` §2 の帰属表の元データ。
 ///
-/// - forward L1: `(BATCH, D_IN) x (D_IN, D_HIDDEN)` → `(m,n,k) =
-///   (BATCH, D_HIDDEN, D_IN)`
-/// - forward L2: `(BATCH, D_HIDDEN) x (D_HIDDEN, D_OUT)` → `(m,n,k) =
-///   (BATCH, D_OUT, D_HIDDEN)`
-/// - backward は `matmul_vjp`（`crates/autodiff/src/grad.rs`）の
-///   `da = gemm(g, b^T)`・`db = gemm(a^T, g)` に対応する形状。
-///   L1 の入力 `a`＝`(BATCH, D_IN)`・重み `b`＝`(D_IN, D_HIDDEN)`・
-///   上流勾配 `g`＝`(BATCH, D_HIDDEN)` とすると:
+/// - forward L1: `(BATCH, D_IN) x (D_IN, D_HIDDEN)` → `(m,n,k) = (BATCH, D_HIDDEN, D_IN)`
+/// - forward L2: `(BATCH, D_HIDDEN) x (D_HIDDEN, D_OUT)` → `(m,n,k) = (BATCH, D_OUT, D_HIDDEN)`
+/// - backward は `matmul_vjp`（`crates/autodiff/src/grad.rs`）の `da = gemm(g, b^T)`・`db = gemm(a^T, g)` に対応する。
+///   L1 の入力 `a`＝`(BATCH, D_IN)`・重み `b`＝`(D_IN, D_HIDDEN)`・上流勾配 `g`＝`(BATCH, D_HIDDEN)` とすると:
 ///   - L1 d_input（`da = g @ b^T`）: `(m,n,k) = (BATCH, D_IN, D_HIDDEN)`
 ///   - L1 d_weight（`db = a^T @ g`）: `(m,n,k) = (D_IN, D_HIDDEN, BATCH)`
-///   - L2 d_input（`da = g @ b^T`。`g`＝`(BATCH, D_OUT)`・
-///     `b`＝`(D_HIDDEN, D_OUT)`）: `(m,n,k) = (BATCH, D_HIDDEN, D_OUT)`
-///   - L2 d_weight（`db = a^T @ g`。`a`＝`(BATCH, D_HIDDEN)`）:
-///     `(m,n,k) = (D_HIDDEN, D_OUT, BATCH)`
+///   - L2 d_input（`g`＝`(BATCH, D_OUT)`・`b`＝`(D_HIDDEN, D_OUT)`）: `(m,n,k) = (BATCH, D_HIDDEN, D_OUT)`
+///   - L2 d_weight（`a`＝`(BATCH, D_HIDDEN)`）: `(m,n,k) = (D_HIDDEN, D_OUT, BATCH)`
 ///
-///   注（実装計画 §3.3 手順 5）: L1 d_input は `docs/autodiff-nograd-
-///   leaf-dinput-skip-decision.md`（非学習葉への d_input 伝播スキップ）
-///   の対象になりうる（入力 `x` は学習対象でない葉のため）。本表では
-///   その場合でも形状条件自体の記録として行を残す（計算されない場合が
-///   あることを注記するのみ）。
+///   注: L1 d_input は `docs/autodiff-nograd-leaf-dinput-skip-decision.md`（非学習葉への d_input 伝播スキップ）の
+///   対象になりうる（入力 `x` は学習対象でない葉のため）。計算されない場合でも形状条件の記録として行を残す。
 const SHAPES: &[ShapeRow] = &[
     ShapeRow {
         label: "forward L1 (64,784)x(784,256)",

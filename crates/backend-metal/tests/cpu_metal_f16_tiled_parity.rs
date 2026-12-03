@@ -1,42 +1,26 @@
-//! CPU-Metal ペアの数値一致回帰テスト: f16 タイル化 GEMM
-//! `gemm_simdgroup_tiled_f16`（イシュー #796）。
+//! CPU-Metal ペアの数値一致回帰テスト: f16 タイル化 GEMM `gemm_simdgroup_tiled_f16`。
 //!
-//! `tests/cpu_metal_f16_parity.rs`（非タイル `gemm_simdgroup_f16`）と同じ
-//! 判定基盤（`fandhe_ai_backend_cpu::assert_parity`。REQ-2 統一複合判定「相対誤差
-//! 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体）・同じ 3 段階の参照値
-//! 構築方法（f16 入力を f32 化 → `matmul_reference_fma` → f16 丸め →
-//! f32 化して比較。同ファイル冒頭コメント参照）を使う。本ファイルが追加で
-//! 検証するのは 2 点:
+//! `tests/cpu_metal_f16_parity.rs`（非タイル `gemm_simdgroup_f16`）と同じ判定基盤
+//! （`fandhe_ai_backend_cpu::assert_parity`。REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」）・
+//! 同じ 3 段階の参照値構築（f16 入力を f32 化 → `matmul_reference_fma` → f16 丸め → f32 化して比較）を使う。
+//! 本ファイルが検証するのは 2 点:
 //!
-//! 1. `gemm_simdgroup_tiled_f16` の出力が CPU 参照実装と REQ-2 統一複合
-//!    判定で一致すること（direct-load・staged 双方の代表構成 × 複数形状）。
-//!    `crate::tile::CANDIDATES` は `pub(crate)`（クレート外非公開）のため
+//! 1. `gemm_simdgroup_tiled_f16` の出力が CPU 参照実装と REQ-2 統一複合判定で一致すること
+//!    （direct-load・staged 双方の代表構成 × 複数形状）。`crate::tile::CANDIDATES` は `pub(crate)` のため
 //!    全構成の横断巡回は `crates/backend-metal/src/tile.rs` の
-//!    `#[cfg(test)] mod tests`
-//!    （`all_tile_candidates_match_cpu_reference_f16_tiled_medium_shape`）
-//!    へ集約する（f32 版 `gemm_dynamic_tile_parity.rs` 冒頭コメントと同じ
-//!    判断根拠。本ファイルでは個別に選んだ代表構成のみを検証する）。
-//! 2. イシュー #796 受け入れ条件 1「既存 8x8 カーネル
-//!    〈`gemm_simdgroup_f16`〉と統一複合判定で一致する」: 同一入力に対して
-//!    `dispatch_f16_unverified`（既存）と `dispatch_f16_tiled_unverified`
-//!    （本イシュー新設）の出力を直接照合する。
+//!    `all_tile_candidates_match_cpu_reference_f16_tiled_medium_shape` へ集約し、ここでは代表構成のみ検証する。
+//! 2. 同一入力に対して `dispatch_f16_unverified`（既存 8x8）と `dispatch_f16_tiled_unverified` の出力が
+//!    統一複合判定で一致すること。
 //!
 //! # 累算精度契約
-//!
-//! `gemm_simdgroup_tiled_f16` は `gemm_simdgroup_f16` と同じ精度契約
-//! （A/B は `MM_T`＝`simdgroup_half8x8`、アキュムレータは
-//! `ACC_T`＝`simdgroup_float8x8`。f32 累算）を共有する（`shaders/gemm.metal`
-//! 該当カーネル冒頭コメント参照）ため、参照値構築の丸めタイミングも
-//! `cpu_metal_f16_parity.rs` と同一にする。
+//! `gemm_simdgroup_tiled_f16` は `gemm_simdgroup_f16` と同じ精度契約（A/B は `MM_T` = `simdgroup_half8x8`、
+//! アキュムレータは `ACC_T` = `simdgroup_float8x8`。f32 累算。`shaders/gemm.metal` 該当カーネル冒頭コメント参照）を
+//! 共有するため、参照値構築の丸めタイミングも `cpu_metal_f16_parity.rs` と同一にする。
 //!
 //! # 実行環境
-//!
-//! `cpu_metal_f16_parity.rs` と同じく `#![cfg(target_os = "macos")]` で
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース
-//! `#[ignore]` とし、`cargo test -p fandhe-ai-backend-metal --release -- --ignored
-//! --nocapture` で実行する（実装計画 §6.2）。実機アクセス不可時の扱いは
-//! 実装計画 §6.3（テスト実装・クロスビルド確認済みの状態で実機実測を
-//! 後続へ引き継ぐ）を参照。
+//! `#![cfg(target_os = "macos")]` で macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース `#[ignore]` とし、
+//! `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture` で実行する（実装計画 §6.2）。
+//! 実機アクセス不可時は、テスト実装・クロスビルド確認済みの状態で実機実測を後続へ引き継ぐ（実装計画 §6.3）。
 
 #![cfg(target_os = "macos")]
 

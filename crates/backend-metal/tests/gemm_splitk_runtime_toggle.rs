@@ -1,25 +1,16 @@
-//! split-K 実行時 opt-out トグル（`fandhe_ai_backend_metal::
-//! split_k_runtime`。イシュー #1545）の実機受け入れテスト。
+//! split-K 実行時 opt-out トグル（`fandhe_ai_backend_metal::split_k_runtime`）の実機受け入れテスト。
 //!
 //! # 位置づけ（`gemm_splitk_auto_wiring.rs` との違い）
+//! `gemm_splitk_auto_wiring.rs` は、インスタンス単位フィールド `MetalGemm::split_k_auto_enabled`
+//! （`new_with_split_k_auto` で構築時に固定。`MetalGemm::new()` は既定 `true`）による段のゲートを検証する。
+//! 本ファイルは、その 1 段上——`split_k_runtime::set_split_k_enabled`（プロセスワイドかつ**実行時に**切り替え可能な
+//! ゲート）が、同一の `MetalGemm` インスタンス（`MetalGemm::new()`）に対して呼び出しごとの経路選択を実際に変えることを
+//! 検証する（`docs/backend-metal-splitk-decision.md` §5「実行時トグル」参照）。
 //!
-//! `gemm_splitk_auto_wiring.rs`（イシュー #1516）は、インスタンス単位
-//! フィールド `MetalGemm::split_k_auto_enabled`（`new_with_split_k_auto`
-//! で構築時に固定。`MetalGemm::new()` は既定 `true` 固定。#1547 で
-//! コンパイル時定数ゲートを撤去し本フィールドへ一本化）による段の
-//! ゲートを検証する。本ファイルは、その 1 段上——
-//! `split_k_runtime::set_split_k_enabled`（プロセスワイドかつ**実行時
-//! に**切り替え可能なゲート）が、同一の `MetalGemm` インスタンス
-//! （`MetalGemm::new()`。本番既定コンストラクタ）に対して呼び出しごとの
-//! 経路選択を実際に変えることを検証する（`docs/backend-metal-splitk-
-//! decision.md` §5「実行時トグル」参照）。
-//!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される。`internal-diagnostics` feature 限定の `MetalGemm::
-//! dispatch_auto_with_route` を直接呼ぶため `required-features` を要求
-//! する（`Cargo.toml` 参照）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub ホステッド・ubuntu-latest）では
+//! `#![cfg(target_os = "macos")]` によりコンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外される。
+//! `internal-diagnostics` feature 限定の `MetalGemm::dispatch_auto_with_route` を直接呼ぶため
+//! `required-features` を要求する（`Cargo.toml` 参照）。
 //!
 //! 実機実行（Apple Silicon 必須）:
 //! ```sh

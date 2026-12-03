@@ -1,29 +1,20 @@
-//! `backend-metal` の `TypedOps` dtype 結線に関する文字列証跡検査
-//! （イシュー #1705）。
+//! `backend-metal` の `TypedOps` dtype 結線に関する文字列証跡検査。
 //!
-//! `crates/backend-metal/src/{ops.rs,typed_f16.rs,lib.rs}` はいずれも
-//! `#[cfg(target_os = "macos")]` 限定のため、Linux CI では型検査（`cargo
-//! check --target aarch64-apple-darwin`）はできても `cargo test` 実行は
-//! できない。本ファイルはソースを文字列として読み込むだけで cfg に触れず、
-//! Linux（GitHub ホステッド CI）でも常時実行できる（`tests/
-//! elementwise_gemm_bias_act_source_evidence.rs`・`tests/
-//! shader_source_evidence.rs` と同型の設計判断）。
+//! `crates/backend-metal/src/{ops.rs,typed_f16.rs,lib.rs}` はいずれも `#[cfg(target_os = "macos")]` 限定のため、
+//! Linux CI では型検査（`cargo check --target aarch64-apple-darwin`）はできても `cargo test` 実行はできない。
+//! 本ファイルはソースを文字列として読み込むだけで cfg に触れず、Linux（GitHub ホステッド CI）でも常時実行できる
+//! （`tests/elementwise_gemm_bias_act_source_evidence.rs`・`tests/shader_source_evidence.rs` と同型）。
 //!
-//! 検査するのは次の 2 点の恒久事実（設計 `docs/backend-dtype-dispatch-
-//! design.md` §5・§14）:
+//! 検査するのは次の 2 点の恒久事実（設計 `docs/backend-dtype-dispatch-design.md` §5・§14）:
 //!
-//! 1. **`typed_ops_f64` は恒久 `Unsupported`（accessor 既定 `None`）**:
-//!    `ops.rs` に `fn typed_ops_f64(` のオーバーライドが存在せず、
-//!    クレート内に `impl TypedOps<f64>` が存在しない
-//! 2. **`typed_ops_f16` は `dispatch_f16_auto_unverified` へ内部結線
-//!    済み**: `ops.rs` に `fn typed_ops_f16(` が存在し、`typed_f16.rs`
-//!    が `dispatch_f16_auto_unverified` を呼び出し、暗黙の f32
-//!    フォールバック（`dispatch_auto`／`dispatch_backend_auto` の
-//!    メソッド呼び出し）を経由しない
+//! 1. **`typed_ops_f64` は恒久 `Unsupported`（accessor 既定 `None`）**: `ops.rs` に `fn typed_ops_f64(` の
+//!    オーバーライドが存在せず、クレート内に `impl TypedOps<f64>` が存在しない
+//! 2. **`typed_ops_f16` は `dispatch_f16_auto_unverified` へ内部結線済み**: `ops.rs` に `fn typed_ops_f16(` が存在し、
+//!    `typed_f16.rs` が `dispatch_f16_auto_unverified` を呼び出し、暗黙の f32 フォールバック
+//!    （`dispatch_auto`／`dispatch_backend_auto` のメソッド呼び出し）を経由しない
 //!
-//! doc comment 中の言及（本ファイル自身の説明文や `typed_f16.rs` の
-//! モジュール doc が `dispatch_auto` 等の語を含みうる）で誤検出しない
-//! よう、`//` で始まる行を除去してから検査する。
+//! doc comment 中の言及（`typed_f16.rs` のモジュール doc 等が `dispatch_auto` の語を含みうる）で誤検出しないよう、
+//! `//` で始まる行を除去してから検査する。
 
 use std::fs;
 use std::path::Path;

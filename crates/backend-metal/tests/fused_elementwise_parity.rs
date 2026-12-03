@@ -1,17 +1,12 @@
-//! GPU `run_fused` の elementwise allowlist 融合（区分 B-1・イシュー
-//! #2085）の Metal 実機検証（CUDA 側
-//! `crates/backend-cuda/tests/fused_elementwise_parity.rs` の Metal
-//! 対応版）。
+//! GPU `run_fused` の elementwise allowlist 融合の Metal 実機検証
+//! （CUDA 側 `crates/backend-cuda/tests/fused_elementwise_parity.rs` の Metal 対応版）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`cast_parity.rs` と同方針。`#![cfg(target_os = "macos")]` により
-//! Linux CI ではコンパイル対象外になり、`#[ignore]` により通常の
-//! `cargo test` からも除外される）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`cast_parity.rs` と同方針。`#![cfg(target_os = "macos")]`
+//! により Linux CI ではコンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外される）。
 //!
-//! **数値契約**: ゲート ON 時、融合カーネル出力は同一バックエンドの
-//! per-op 合成（`ops.add`／`mul`／`relu`／`exp`／`tanh` の逐次呼び出し）
-//! と **bit 完全一致**（`fused_elementwise_source.rs` モジュール冒頭
-//! 「数値契約」）。CPU 融合結果とは REQ-2 統一複合判定
+//! **数値契約**: ゲート ON 時、融合カーネル出力は同一バックエンドの per-op 合成
+//! （`ops.add`／`mul`／`relu`／`exp`／`tanh` の逐次呼び出し）と **bit 完全一致**
+//! （`fused_elementwise_source.rs` モジュール冒頭「数値契約」）。CPU 融合結果とは REQ-2 統一複合判定
 //! （`fandhe_ai_backend_cpu::parity::assert_parity`）で突合する。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:

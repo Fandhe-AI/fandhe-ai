@@ -263,9 +263,8 @@ fn large_finite_scale_keeps_denormal_intermediates() {
     }
 }
 
-/// 非有限 `scale`（NaN・±inf）は encode の前に `InvalidArgument` で拒否する（契約: 所有者承認 2026-11-24。
-/// #4365 コメント 7125569393）。CPU 部品と同じ型付きエラーで、token は立たず、バッチへ何も積まない
-/// （wait・encode・dispatch の診断カウンタが不変）。検査順序は既存の検査のあと:
+/// 非有限 `scale`（NaN・±inf）は encode の前に `InvalidArgument` で拒否する。CPU 部品と同じ型付きエラーで、
+/// token は立たず、バッチへ何も積まない（wait・encode・dispatch の診断カウンタが不変）。検査順序は既存の検査のあと:
 /// 空形状は `Unsupported`、rank 不一致は `ShapeMismatch`、device 違いは `DeviceMismatch` が先。
 /// 不正 target と非有限 scale の同居は（target はカーネル内でしか検査できないため）scale の拒否が先に返る。
 /// `_into_tracked` は既定の `Unsupported`（`scale` を見ない。確保版へ移った呼び出し元が検証される）。

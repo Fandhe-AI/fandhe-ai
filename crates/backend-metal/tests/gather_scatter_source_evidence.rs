@@ -23,7 +23,7 @@ const SOFT_F64_SOURCE: &str = include_str!("../src/soft_f64.rs");
 /// コンパイルするため、`#include <metal_stdlib>`／`using namespace
 /// metal;` の宣言が欠けていると `clz`／`as_type` 等の標準ライブラリ
 /// 関数が名前空間解決できず全経路が `LibraryCompilation` エラーになる
-/// （`gemm.metal` と同じ構成が必須。codex-review 指摘。イシュー #1799）。
+/// （`gemm.metal` と同じ構成が必須）。
 #[test]
 fn source_includes_metal_stdlib_and_namespace() {
     assert!(

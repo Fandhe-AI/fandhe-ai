@@ -1,31 +1,17 @@
-//! `unique`（`torch.unique(input, sorted=True)` の values のみ。
-//! イシュー #1734）の起動 API（実行時コンパイル・パイプライン保持・
-//! 実行）。
+//! `unique`（`torch.unique(input, sorted=True)` の values のみ）の起動 API（実行時コンパイル・パイプライン保持・実行）。
 //!
-//! `gather_scatter.rs::MetalGatherScatter` と同じ構成方針を踏襲する:
-//! [`MetalUnique::new`] が `shaders/unique.metal`（`bitonic_step_u32`）
-//! を実行時コンパイルしてパイプラインを保持し、[`MetalUnique::
-//! run_unique_f32`] へホスト側スライスを渡すだけでバッファ確保・
-//! ディスパッチ・readback を内部で完結できる。`ops.rs::
-//! MetalBackendOps::unique` から呼ばれる。
+//! `gather_scatter.rs::MetalGatherScatter` と同じ構成方針: [`MetalUnique::new`] が `shaders/unique.metal`
+//! （`bitonic_step_u32`）を実行時コンパイルしてパイプラインを保持し、[`MetalUnique::run_unique_f32`] へホスト側
+//! スライスを渡すだけでバッファ確保・ディスパッチ・readback を内部で完結できる。`ops.rs::MetalBackendOps::unique`
+//! から呼ばれる。
 //!
 //! # アルゴリズム
-//!
-//! `crates/backend-cuda/src/unique.rs` モジュール doc と同一（`n == 0`／
-//! `n == 1` の早期処理・totalOrder キー変換・パディング・ビットニック
-//! ソート・先頭 `n` 要素の復元・ホスト側 `dedup_by(==)`）。GPU 側の
-//! 違いは、ホストと同一エンコーダ（`ctx.dispatch_sync` が生成する
-//! serial encoder）へ全ステップを連続してエンコードし 1 回の
-//! `dispatch_sync`（＝1 回の同期）で完結させる点（CUDA の同一ストリーム
-//! 上への繰り返し `launch` と同じ「複数ステップを 1 回の同期区間へ
-//! まとめる」設計）。エンコーダは `MetalContext::encode` が生成する
-//! serial encoder（`computeCommandEncoder`）であり、同一エンコーダ内の
-//! 連続 dispatch は投入順に直列実行される契約
-//! （`docs/backend-metal-command-batching-design.md`）。
-//! `memoryBarrierWithScope` の明示挿入は serial encoder では
-//! 「許可されるが無視される」（objc2-metal 生成コードの doc comment
-//! 参照）ため厳密には意味を持たないが、将来 concurrent encoder へ
-//! 変更された場合の安全側の防御として残す。
+//! `crates/backend-cuda/src/unique.rs` モジュール doc と同一（`n == 0`／`n == 1` の早期処理・totalOrder キー変換・
+//! パディング・ビットニックソート・先頭 `n` 要素の復元・ホスト側 `dedup_by(==)`）。GPU 側の違いは、全ステップを
+//! 同一の serial encoder（`MetalContext::encode`／`dispatch_sync` が生成）へ連続してエンコードし、1 回の
+//! `dispatch_sync`（= 1 回の同期）で完結させる点。同一エンコーダ内の連続 dispatch は投入順に直列実行される契約
+//! （`docs/backend-metal-command-batching-design.md`）。`memoryBarrierWithScope` は serial encoder では無視されるが、
+//! 将来 concurrent encoder へ変更された場合の安全側の防御として残す。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBarrierScope, MTLComputeCommandEncoder, MTLDevice, MTLSize};

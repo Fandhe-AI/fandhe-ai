@@ -1,20 +1,13 @@
-//! Metal サイズクラス・プールアロケータ（イシュー #1021）の実機ロード
-//! テスト。
+//! Metal サイズクラス・プールアロケータの実機ロードテスト。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（Linux）
-//! では `#![cfg(target_os = "macos")]` によりコンパイル対象外になり、
-//! `#[ignore]` により通常の `cargo test` からも除外される
-//! （`tests/memory_roundtrip.rs`・`tests/context_cache_bench.rs` と
-//! 同じ構成。`.claude/rules/coding-rust.md`）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（Linux）では `#![cfg(target_os = "macos")]` により
+//! コンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外される
+//! （`tests/memory_roundtrip.rs`・`tests/context_cache_bench.rs` と同じ構成。`.claude/rules/coding-rust.md`）。
 //!
-//! `crate::pool`／`crate::context_cache::cached_allocator` はいずれも
-//! `pub(crate)` のため、本ファイル（外部クレート扱いの統合テスト）から
-//! 直接は到達できない。プールへの唯一の到達経路は公開 `BackendOps`
-//! （[`MetalBackendOps`]）の `memory_ops()`・
-//! `release_cached_device_memory()`・`device_memory_pool_stats()` の
-//! 3 メソッドであり、本ファイルはこれらのみを使って検証する（利用者が
-//! 実際に到達できる経路のみを検証する方が REQ-14 の受け入れ条件
-//! 「利用者から到達できる」の裏付けとしても適切）。
+//! `crate::pool`／`crate::context_cache::cached_allocator` は `pub(crate)` のため、外部クレート扱いの統合テストから
+//! 直接は到達できない。プールへの唯一の到達経路は公開 `BackendOps`（[`MetalBackendOps`]）の `memory_ops()`・
+//! `release_cached_device_memory()`・`device_memory_pool_stats()` の 3 メソッドで、本ファイルはこれらだけを使う
+//! （利用者が実際に到達できる経路のみを検証するのが REQ-14 の受け入れ条件「利用者から到達できる」の裏付けになる）。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!
@@ -28,12 +21,9 @@
 //! cargo test -p fandhe-ai-backend-metal --test pool_real_device -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `--test-threads=1` が必須の理由: `crate::context_cache::
-//! cached_allocator`（本ファイルからは `MetalBackendOps` 経由でのみ触れる）
-//! はプロセスワイド singleton（`context_cache_bench.rs` と同じ理由）
-//! であり、統計スナップショット（`device_memory_pool_stats()`）を
-//! 用いた `cached_bytes` の検証は他テストの並行確保・解放と競合すると
-//! フレーキーになる。
+//! `--test-threads=1` が必須の理由: `crate::context_cache::cached_allocator`（本ファイルからは `MetalBackendOps`
+//! 経由でのみ触れる）はプロセスワイド singleton（`context_cache_bench.rs` と同じ理由）で、統計スナップショット
+//! （`device_memory_pool_stats()`）による `cached_bytes` の検証は他テストの並行確保・解放と競合するとフレーキーになる。
 
 #![cfg(target_os = "macos")]
 
