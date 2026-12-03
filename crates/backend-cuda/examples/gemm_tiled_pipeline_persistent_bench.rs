@@ -1,28 +1,10 @@
-//! persistent タイルキュー版 pipeline カーネル（grid=SM 数・atomic タイル
-//! 取得。イシュー #1346）vs 既定（非 persistent）3 stage pipeline カーネル
-//! の GPU-only 性能比較ベンチ実測バイナリ。64×64（#1346）・128×64
-//! （イシュー #1347）の両タイル構成を `--tile` で選べる。
+//! persistent タイルキュー版 pipeline カーネルと既定（非 persistent）3 stage
+//! pipeline カーネルの GPU-only 性能比較ベンチ（64×64・128×64 を `--tile` で選択）。
+//! 実測手段・採否判断は `docs/perf/cuda-gemm-tiled-pipeline-persistent.md`。
 //!
-//! 本イシュー（#1347）の GB10 実機実測（N=1024/2048/4096 × タイル 2 種・
-//! 5 回計測中央値・採否判断）の実行手段
-//! （`docs/perf/cuda-gemm-tiled-pipeline-persistent.md`「#1347」節）。
-//!
-//! `examples/` に置く理由・計測コア（`bench-harness::run`）は
-//! `gemm_tiled_pipeline_bench.rs` と同一（同モジュールコメント参照）。
-//!
-//! ## 計測区間の統一
-//!
-//! `gemm_tiled_pipeline_bench.rs::measure_tiled_pipeline_gpu_only` と同じ
-//! 「H2D/D2H・出力バッファ確保を計測区間外に置く GPU-only」区間で、既定
-//! （非 persistent）3 stage 版と persistent 版（`blocks_per_sm` 引数で
-//! `--blocks-per-sm auto`〈占有率実測既定〉／整数指定を選べる）を比較する。
-//! persistent 版はタイルキューカウンタのゼロ化（`memset_zeros`）も
-//! カーネル起動と同じストリーム順序で計測区間に含まれる（実際の起動
-//! コストの一部という設計判断。`gemm.rs::CudaGemm::
-//! launch_tiled_pipeline_persistent_f32` ドキュメンテーションコメント
-//! 参照。`docs/perf/cuda-gemm-tiled-pipeline.md`「#1347」節「ゲート C の
-//! 解釈注記」で、この固定費を区間外へ出して数値を救済しない方針を
-//! 明記する）。
+//! 計測コアは `gemm_tiled_pipeline_bench.rs` と同一。区間は H2D/D2H・出力バッファ確保を
+//! 外に置く GPU-only で、persistent 版のタイルキューカウンタのゼロ化（`memset_zeros`）は
+//! 起動コストとして区間に含める（`docs/perf/cuda-gemm-tiled-pipeline.md`「ゲート C の解釈注記」）。
 //!
 //! ## 実行手順
 //!
@@ -31,22 +13,14 @@
 //!   --release --features internal-diagnostics -- --tile both --blocks-per-sm auto
 //! ```
 //!
-//! `--sizes 1024,2048,4096`（既定）・`--stages 3`（既定。128×64 は 2〜3
-//! の範囲外だとそのタイルをスキップして理由を表示する）・
-//! `--blocks-per-sm auto|<n>`（既定 `auto`）・`--tile 64x64|128x64|both`
-//! （既定 `both`）を指定できる。
+//! オプション（括弧内は既定）: `--sizes`（1024,2048,4096）・`--stages`（3。128×64 は
+//! 2〜3 の範囲外だとそのタイルをスキップして理由を表示）・`--blocks-per-sm auto|<n>`
+//! （auto。占有率実測）・`--tile 64x64|128x64|both`（both）。
 //!
-//! `--streamk on|off`（既定 `off`。イシュー #1358）で、64×64 タイルの
-//! 起動時に最終 wave 限定 Stream-K（固定順序 fixup）版
-//! （`CudaGemm::compile_tiled_pipeline_streamk_variant`／
-//! `CudaGemm::launch_tiled_pipeline_streamk_f32`）も同一区間契約
-//! （fixup 起動を含む GPU-only。`docs/perf/
-//! cuda-gemm-tiled-pipeline-streamk.md` §5「実行コマンド」参照）で計測し
-//! `streamk_gpu_only_tflops`・`streamk_over_pipeline3`・配布計画要約
-//! （`remainder_tiles`/`q`/`sk_units`/`max_contributors`/`grid_blocks`）を
-//! 追加出力する。128×64 タイルでは Stream-K 版は未実装のため
-//! `streamk_gpu_only_tflops=n/a` を出す（実装計画 §2「対象外」）。既定
-//! `off` では既存の出力列・挙動を一切変えない。
+//! `--streamk on|off`（既定 `off`）で 64×64 タイルの Stream-K 版
+//! （`CudaGemm::launch_tiled_pipeline_streamk_f32`）も同一区間で計測し、
+//! `streamk_gpu_only_tflops` 等を追加出力する（`docs/perf/cuda-gemm-tiled-pipeline-streamk.md`
+//! §5）。128×64 では未実装のため `n/a`。`off` では出力列を変えない。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

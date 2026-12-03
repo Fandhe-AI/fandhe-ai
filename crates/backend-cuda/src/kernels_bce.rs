@@ -1,42 +1,27 @@
-//! 二値交差エントロピー損失（BCE）融合カーネルの CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。イシュー #1737・親イシュー
-//! #1609「損失関数の拡張」）。`kernels_mse.rs` を雛形にした同型構成。
-//!
-//! `bce.rs`（呼び出し元）は本モジュールの 3 定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。`kernels_mse.rs` と同じ理由でソースを
-//! `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA
-//! ヘッダを一切要求しない。`.claude/rules/deps-policy.md`）。
+//! 二値交差エントロピー損失（BCE）融合カーネルの CUDA C ソース（NVRTC 実行時コンパイル用の
+//! 静的文字列）。`kernels_mse.rs` と同型構成で、`bce.rs` が 3 定数を `nvrtc::compile_ptx` に
+//! 渡す。ソースは `nvcc` 事前コンパイルせず文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
 //!
 //! # forward の 2 段構成（`bce_partial_f32` → `bce_finalize_f32`）
 //!
-//! `kernels_mse.rs` と同じ 2 段 reduction 方式だが、`Σ(pred−target)²`
-//! （単純な積和）の代わりに `Σ bce_elem_loss(input, target, kind)`
-//! （`ln`／`log1pf`／`expf` を含む合成式）を縮約する。`kind`（`int`。
-//! `0` = [`fandhe_ai_tensor_core::BceKind::Probabilities`]、`1` =
-//! [`fandhe_ai_tensor_core::BceKind::Logits`]）はカーネル引数として渡し
-//! （function constant ではなく通常の引数。分岐コストは 2 択のみで
-//! 軽微）、`bce_elem_loss` device 関数が分岐する。
+//! `kernels_mse.rs` と同じ 2 段 reduction で、`Σ bce_elem_loss(input, target, kind)`
+//! （`logf`／`log1pf`／`expf` を含む合成式）を縮約する。`kind`（`int`。`0` =
+//! [`fandhe_ai_tensor_core::BceKind::Probabilities`]、`1` =
+//! [`fandhe_ai_tensor_core::BceKind::Logits`]）は通常のカーネル引数で、`bce_elem_loss`
+//! device 関数が分岐する。
 //!
-//! # 決定性（float atomicAdd を使わない理由）
+//! # 決定性・境界検査
 //!
-//! `kernels_mse.rs` と同じ理由・同じ設計（ブロック間は `blockIdx.x`
-//! 昇順の逐次結合、ブロック内は `__shfl_xor_sync` の固定 offset 列）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `bce_partial_f32`・`bce_backward_f32` は `idx < numel`
-//! （grid-stride ループの場合は `for (...; idx < numel; ...)`）の手動
-//! 境界チェックを維持する。`bce_finalize_f32` も `idx < num_partials`
-//! を維持する。
+//! - float atomicAdd を使わない（ブロック間は `blockIdx.x` 昇順の逐次結合、ブロック内は
+//!   `__shfl_xor_sync` の固定 offset 列。`kernels_mse.rs` と同じ）。
+//! - REQ-8: `bce_partial_f32`・`bce_backward_f32` は `idx < numel`、`bce_finalize_f32` は
+//!   `idx < num_partials` の手動境界チェックを維持する。
 //!
 //! # 意味論の正
 //!
-//! `backend-cpu::bce`（`crates/backend-cpu/src/bce.rs`）・
-//! `fandhe_ai_autodiff::eval::bce_elem_loss`／`bce_elem_grad_input` が
-//! 意味論の正。累積順序（CPU: 固定チャンク／CUDA: grid-stride → warp
-//! butterfly → ブロック間逐次結合）は異なるため、バックエンド間の数値
-//! 突合は統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」で
-//! 検証する（`.claude/rules/coding-rust.md`）。
+//! `backend-cpu::bce`・`fandhe_ai_autodiff::eval::bce_elem_loss`／`bce_elem_grad_input`。
+//! バックエンド間の突合は統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
+//! `.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_mse::MSE_BLOCK_DIM`
 /// と同値・同じ理由）。

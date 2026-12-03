@@ -1,32 +1,21 @@
-//! CUDA GEMM の reuse が fresh の 2 倍以上遅い原因（イシュー #3186）を切り分ける
-//! 診断テスト。`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §14 の Layer B 計装。
+//! CUDA GEMM の reuse が fresh の 2 倍以上遅い原因（#3186）を切り分ける診断テスト。
+//! `docs/perf/cuda-gemm-reuse-phase-breakdown.md` §14 の Layer B 計装。
 //!
-//! # 位置づけ
+//! - 仮説: reuse 窓は結果ノード（readout のホスト `Vec`）を tape に溜め続けて free が
+//!   起きず、毎回未タッチの新規ページへ事前タッチと D2H を行う。fresh 窓は毎反復で
+//!   宛先を解放するため glibc の動的 mmap 閾値が上がり、タッチ済み brk ヒープを再利用できる。
+//! - 計測: 「窓パターン（`drop`／`keep`）」×「宛先方式（`pretouched`／`untouched`／
+//!   `reused`／`pinned`）」を本番順序（起動後に同期せず、確保・事前タッチ・D2H・同期）で
+//!   計測し、ページフォールト数（`/proc/self/stat` の minflt/majflt）を併記する。
+//! - 判定規則は `docs/perf/logs/cuda-gemm-reuse-fresh-gap-3186/RULE.txt` が正。起動は
+//!   `orchestrate.sh`、集計は `aggregate.py`。腕間の大小へ `assert!` しない（gating しない）。
 //!
-//! - 仮説: bench-fandhe の reuse 窓は結果ノード（readout のホスト `Vec`）を tape に
-//!   溜め続けるため free が起きず、毎回まだタッチしていない新規ページへ事前タッチ
-//!   と D2H を行う。fresh 窓は毎反復で宛先を解放するため glibc の動的 mmap 閾値が
-//!   上がり（32 MiB 以下）、タッチ済みの brk ヒープを再利用できる。
-//! - 本ファイルは「窓パターン（`drop`＝反復ごとに宛先解放／`keep`＝宛先を溜める）」×
-//!   「宛先方式（`pretouched`／`untouched`／`reused`／`pinned`）」を本番順序
-//!   （起動後に同期せず、宛先確保・事前タッチ・D2H・同期の順）で計測し、
-//!   ページフォールト数（`/proc/self/stat` の minflt/majflt）を併記する。
-//! - 判定規則は `docs/perf/logs/cuda-gemm-reuse-fresh-gap-3186/RULE.txt`（実測前に
-//!   固定）が正。起動は `orchestrate.sh`、集計は `aggregate.py`。本ファイルは計測値
-//!   の出力のみを担い、腕間の大小へ `assert!` しない（gating しない方針。#2107 と同じ）。
+//! 配置: `context_cache`・`launch_tiled_f32_pooled`・`memory::{readback_with, ReadbackDest,
+//! ReadbackSentinel}` が `pub(crate)` のためクレートルートの兄弟に置く。`#[cfg(test)]` に
+//! 閉じ、新規 `unsafe` なし。ページフォールト計数は libc を使わず `/proc` の std 読み取りのみ。
 //!
-//! # 配置理由と `unsafe` 方針
-//!
-//! `context_cache`・`launch_tiled_f32_pooled`・`memory::{readback_with,
-//! ReadbackDest, ReadbackSentinel}` が `pub(crate)` のためクレートルートの兄弟として
-//! 置く。`#[cfg(test)]` に閉じ、本番経路は変更しない。新規 `unsafe` なし。
-//! ページフォールト計数は libc（deps-policy 第 10 区分の用途外）を使わず `/proc` の
-//! std 読み取りだけで行い、THP 設定などシステムの状態は読むだけで変更しない。
-//!
-//! # 実行時は必ず `--test-threads=1`、腕ごとに新規プロセス
-//!
-//! allocator／glibc ヒープの状態を腕間で持ち越さないため、(N, 腕) 単位の `#[ignore]`
-//! テストを `orchestrate.sh` が 1 件ずつ独立プロセスで起動する。
+//! 実行は `--test-threads=1`、(N, 腕) 単位の `#[ignore]` テストを `orchestrate.sh` が
+//! 1 件ずつ独立プロセスで起動する（allocator／glibc ヒープの状態を持ち越さないため）。
 
 use std::time::Instant;
 

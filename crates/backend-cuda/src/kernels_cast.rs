@@ -1,54 +1,26 @@
-//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`。イシュー #1751・
-//! 親 #1613・依存 #1750）の CUDA C カーネルソース（NVRTC 実行時
-//! コンパイル用の静的文字列）。
+//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`）の CUDA C ソース（NVRTC 実行時
+//! コンパイル用の静的文字列）。`cast.rs`（呼び出し元）が 8 定数を `nvrtc::compile_ptx` に渡す。
+//! ソースは `nvcc` 事前コンパイルせず文字列のまま埋め込む（CUDA toolkit 非搭載環境でも
+//! `cargo build --workspace` が成立する契約。`.claude/rules/deps-policy.md`）。
 //!
-//! `cast.rs`（呼び出し元）は本モジュールの 8 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels_unique.rs`・
-//! `kernels_gather_scatter.rs` と同じ理由でソースを `nvcc` 事前
-//! コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA ヘッダを
-//! 一切要求しない。「CUDA toolkit 非搭載環境でも `cargo build
-//! --workspace` が成立する」契約を維持する。`.claude/rules/
-//! deps-policy.md`）。
+//! cast は算術を含まない変換のため、ホスト参照実装（`cast_from_f32`／`cast_to_f32`）と
+//! bit 完全一致する契約（NaN のみクラス一致。`tensor-core::cast` の数値契約表）を負う。
+//! 全カーネル共通の記述規則:
 //!
-//! cast は算術を含まない変換のため、ホスト参照実装
-//! （`fandhe_ai_tensor_core::cast::{cast_from_f32, cast_to_f32}`）と
-//! **bit 完全一致**する契約（NaN のみクラス一致）を負う
-//! （`tensor-core::cast` モジュール doc の数値契約表参照）。この契約を
-//! 満たすため、以下の記述規則を全カーネル共通で守る:
+//! 1. NaN／非ゼロ判定は bit パターンで行う（`__float_as_uint(v) & 0x7fffffffu`。math
+//!    モードへの暗黙依存を避ける）。`abits > 0x7f800000u` が NaN、`abits != 0u` が非ゼロ
+//!    （−0.0 は false、NaN は true でホスト `v != 0.0` と一致）。
+//! 2. f32→i32／i64 は単一の明示式で書く。上下限はヘッダ非依存のリテラル（`<climits>` は
+//!    include path なしのコンパイルでは使えない）。Rust `as`（ゼロ方向切り捨て・飽和・
+//!    NaN→0）と一致させる。
+//! 3. 整数→f32 は最近接偶数丸め（`__int2float_rn`／`__ll2float_rn` を明示）。
+//! 4. f32↔f64 は単純なキャスト。
 //!
-//! 1. **NaN／非ゼロ判定は bit パターンで行う**
-//!    （`__float_as_uint(v) & 0x7fffffffu`）。`isnan()`／通常の浮動小数点
-//!    比較に依存すると、NVRTC の math モード（`compile_ptx` 既定
-//!    オプション自体は fast-math／ftz を指定しないが、将来の変更に
-//!    対して脆弱）に暗黙依存してしまうため避ける。`abits > 0x7f800000u`
-//!    が NaN、`abits != 0u` が非ゼロ（`v != 0.0` と同じ真偽値。−0.0 は
-//!    `abits == 0` で false、NaN は `abits` が非ゼロのため `abits != 0u`
-//!    だけで「NaN→true」も同時に成立し、ホスト `v != 0.0`〈IEEE 754:
-//!    NaN はどんな値とも `!=` で真〉と一致する）。
-//! 2. **f32→i32／i64 は単一の明示式**（CUDA 組み込みの飽和変換
-//!    intrinsic には依存しない）。上限・下限はヘッダ非依存のリテラル
-//!    定数で書く（`INT_MAX`／`LLONG_MAX` は使わない。NVRTC
-//!    `compile_ptx` は include path なしのコンパイルを先に試みるため
-//!    `<climits>` に依存できない）。Rust `as`（ゼロ方向切り捨て・飽和・
-//!    NaN→0）の意味論と一致させる。
-//! 3. **整数→f32 は最近接偶数丸め**（`__int2float_rn`／`__ll2float_rn`
-//!    intrinsic を明示指定する。暗黙の `(float)` キャストの丸めモードに
-//!    依存しない）。
-//! 4. **f32↔f64 は単純なキャスト**（`(double)v`／`(float)d`）。
+//! `bool` は `unsigned char`（0／1）として転送する（`tensor-core::cast` の「GPU 実装への
+//! 注記」・`cast.rs`）。
 //!
-//! # bool の実体化
-//!
-//! `bool` は `unsigned char`（0／1）としてホスト⇔デバイス間を転送する
-//! （`tensor-core::cast` モジュール doc「GPU 実装への注記」・`cast.rs`
-//! モジュール doc参照。ホスト側で `Vec<bool>` を生バイトから
-//! transmute しない）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! 全カーネルで `idx < numel` を維持する（グリッドがちょうど割り切れ
-//! ない場合の末尾ブロック対策）。添字演算は `long long`（`i32::MAX`
-//! 近傍でのオーバーフロー回避。`kernels_gather_scatter.rs` と同じ
-//! イシュー #1675 の教訓）。
+//! REQ-8（境界検査）: 全カーネルで `idx < numel` を維持し、添字演算は `long long`
+//! （`i32::MAX` 近傍のオーバーフロー回避）。
 
 /// 1 スレッドブロックあたりのスレッド数（8 カーネル共通。
 /// `kernels_gather_scatter::GATHER_SCATTER_BLOCK_DIM` と同じ値・同じ

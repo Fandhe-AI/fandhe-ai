@@ -141,8 +141,7 @@ impl CudaConstantPad {
             // `clone_htod` は空スライスに対して 0 バイト確保を試みて
             // ドライバエラーを返しうる（`Unsupported` ではないため
             // `Var::pad` のホストフォールバックへ切り替わらず失敗が
-            // 表面化する。Cursor Bugbot 指摘）。カーネル起動を伴わず
-            // ホスト側で返す。
+            // 表面化する）。カーネル起動を伴わずホスト側で返す。
             if input.len() != 1 {
                 return Err(CudaError::InvalidConstantPadShape {
                     detail: format!("pad: rank-0 input.len()={} must be 1", input.len()),

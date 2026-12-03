@@ -1,35 +1,23 @@
-//! GPU 融合 elementwise カーネル（`crate::fused_elementwise`）の
-//! ホスト逐語モデル（区分 B-1・イシュー #2085）。
+//! GPU 融合 elementwise カーネル（`crate::fused_elementwise`）のホスト逐語モデル。
 //!
-//! `crate::kernels_fused_elementwise::generate_source` が生成する
-//! CUDA C カーネルと**同じ発生順・同じ演算定義**で
-//! [`fandhe_ai_tensor_core::FusedOpKind`] 列を純 Rust で評価する
-//! オラクル。`Add`／`Mul` は Rust の `+`／`*`（Rust は暗黙の FMA 縮約を
-//! 行わないため CUDA 側の非縮約 intrinsic `__fadd_rn`／`__fmul_rn` と
-//! 同じ丸めになる）、`Relu` は生成カーネルと同じ三項式
-//! `if x > 0.0 { x } else { 0.0 }`（`backend-cpu::fused_elementwise::
-//! eval_one` の `x.max(0.0)` とは **符号付きゼロの扱いが異なりうる**。
-//! `-0.0` 入力時 `x > 0.0` は false のため `0.0`〈正〉を返すが
-//! `(-0.0).max(0.0)` の符号ビットは実装依存。CPU 融合カーネルとの
-//! bit 突合〈実装計画 §5.1 (e)〉ではこの差異を踏まえ `-0.0` 入力を
-//! 除外する）、`Exp`／`Tanh` は `f32::exp`／`f32::tanh`（プロセス内の
-//! libm 呼び出しであり CUDA デバイス側 `expf`／`tanhf` と bit 一致する
-//! 保証はない——本モデルは CUDA デバイス出力とは REQ-2 複合判定でのみ
-//! 突合する契約であり、本モデル自身の bit 完全一致契約は
-//! `crate::fused_elementwise::compile_program`／`launch_program_f32`
-//! （実機経由）の**プロセス内 CPU 参照実装**である
-//! `backend-cpu::fused_elementwise::run_fused_elementwise`
-//! との突合に限る。実装計画 §2.7）。
+//! `crate::kernels_fused_elementwise::generate_source` が生成する CUDA C カーネルと
+//! 同じ発生順・同じ演算定義で [`fandhe_ai_tensor_core::FusedOpKind`] 列を純 Rust で
+//! 評価するオラクル。
+//! - `Add`／`Mul`: Rust の `+`／`*`（暗黙の FMA 縮約をしないため CUDA の `__fadd_rn`／
+//!   `__fmul_rn` と同じ丸め）。
+//! - `Relu`: 生成カーネルと同じ `if x > 0.0 { x } else { 0.0 }`。`backend-cpu` の
+//!   `x.max(0.0)` とは `-0.0` 入力時の符号が異なりうるため、CPU 融合カーネルとの bit
+//!   突合では `-0.0` 入力を除外する。
+//! - `Exp`／`Tanh`: `f32::exp`／`f32::tanh`（プロセス内 libm）。CUDA の `expf`／`tanhf`
+//!   とは bit 一致の保証がなく、デバイス出力とは REQ-2 複合判定でのみ突合する。本モデルの
+//!   bit 完全一致契約は `backend-cpu::fused_elementwise::run_fused_elementwise`
+//!   （CPU 参照実装）との突合に限る。
 //!
 //! # 公開範囲
 //!
-//! `#[cfg(test)]` にしない（`crates/facade` の統合テスト
-//! 〈勾配 bit 完全一致検証。実装計画 §5.1 (d)〉から `Tape::new_with_ops`
-//! のフィクスチャ経由で使うため。`pooling_model.rs` 等の CPU クレート
-//! 内 `#[cfg(test)]` オラクルとは異なる公開方針）。`#[doc(hidden)]`
-//! （`lib.rs`）により `docs.rs` 上の公開 API 一覧には現れない
-//! （`docs/compat-api-scope.md` §0 の「内部クレートの跨クレート限定
-//! 公開」と同じ整理: `fandhe_ai::compat` からは再エクスポートしない）。
+//! `#[cfg(test)]` にしない（`crates/facade` の統合テストが `Tape::new_with_ops` の
+//! フィクスチャ経由で使うため）。`#[doc(hidden)]`（`lib.rs`）で公開 API 一覧には出ず、
+//! `fandhe_ai::compat` からも再エクスポートしない（`docs/compat-api-scope.md` §0）。
 //! デバイス非依存の純 Rust 関数のみで構成する。
 
 use fandhe_ai_tensor_core::FusedOpKind;

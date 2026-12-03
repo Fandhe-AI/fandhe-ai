@@ -1,29 +1,25 @@
-//! デバイス常駐 KV（K-3）の CUDA 起動 API（NVRTC コンパイル・保持・起動。イシュー #3111・
-//! 親 #3108。設計 `docs/device-resident-kv-paged-attention-design.md` §3〜§5）。
+//! デバイス常駐 KV の CUDA 起動 API（NVRTC コンパイル・保持・起動）。
+//! 設計 `docs/device-resident-kv-paged-attention-design.md` §3〜§5。
 //!
-//! # 役割と責務境界
+//! # 役割
 //!
-//! [`CudaPagedKv::new`] が `CudaDevice` から 2 カーネル（`kernels_paged_kv.rs`）を NVRTC
-//! コンパイルして保持し、[`CudaPagedKv::launch_append`]・[`CudaPagedKv::launch_attention`]
-//! がデバイス常駐の入出力（`CudaArg`／`CudaArgMut`）へカーネルを積む（`kl_div.rs`・`bce.rs`
-//! と同型構成。取得は `context_cache::cached_paged_kv`）。`ops.rs::CudaBackendOps` の
-//! `paged_kv_append`／`paged_attention_forward` が唯一の呼び出し元で、**poison・世代検査・
-//! 引数検証（`tensor-core::validate_paged_*`）は呼び出し元が済ませる**。本ファイルは
-//! launch 直前にバッファ長とカーネル引数型（`int`）への収まりを再検証する（多層防御。
-//! OWASP A03）。
+//! [`CudaPagedKv::new`] が 2 カーネル（`kernels_paged_kv.rs`）を NVRTC コンパイルして
+//! 保持し、[`CudaPagedKv::launch_append`]・[`CudaPagedKv::launch_attention`] がデバイス
+//! 常駐の入出力（`CudaArg`／`CudaArgMut`）へカーネルを積む（取得は
+//! `context_cache::cached_paged_kv`）。唯一の呼び出し元は `ops.rs::CudaBackendOps` の
+//! `paged_kv_append`／`paged_attention_forward` で、poison・世代検査・引数検証
+//! （`tensor-core::validate_paged_*`）は呼び出し元が済ませる。本ファイルは launch 直前に
+//! バッファ長とカーネル引数型（`int`）への収まりを再検証する（多層防御。OWASP A03）。
 //!
 //! # ストリーム順序
 //!
 //! 起動は同一ストリームに積むだけで同期しない（同期点は呼び出し元の `download`。
 //! `docs/backend-cuda-async-execution-design.md`）。`slot_mapping`・`block_tables`・
-//! `seq_lens`・作業バッファは `clone_htod`／プール確保のストリーム順序付きデバイス
-//! メモリで、カーネル完了後にストリーム順序で解放される（`CudaSlice` の drop は
-//! `cuMemFreeAsync`）。
+//! `seq_lens`・作業バッファは、カーネル完了後にストリーム順序で解放される。
 //!
 //! # unsafe
 //!
-//! `launch_builder(..).launch(..)` の 2 箇所のみ（FFI 境界）。各ブロックに `// SAFETY:` で
-//! バッファ長・カーネル内の境界検査・生存期間の根拠を書く。監査記録は
+//! `launch_builder(..).launch(..)` の 2 箇所のみ（FFI 境界）。各ブロックの根拠は
 //! `docs/device-resident-kv-unsafe-audit.md`。
 
 use std::sync::Arc;

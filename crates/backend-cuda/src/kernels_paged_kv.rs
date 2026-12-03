@@ -1,46 +1,27 @@
-//! デバイス常駐 KV（K-3）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の
-//! 静的文字列。イシュー #3111・親 #3108。設計 `docs/device-resident-kv-paged-
-//! attention-design.md` §3〜§5）。
-//!
-//! `paged_kv.rs`（呼び出し元）が本モジュールの 2 定数を `nvrtc::compile_ptx` に渡して
-//! `CudaFunction` を得る。ソースは定数文字列だけで、利用者の入力を連結しない
-//! （OWASP A03）。
+//! デバイス常駐 KV の CUDA C ソース（NVRTC 実行時コンパイル用の静的文字列）。
+//! 設計 `docs/device-resident-kv-paged-attention-design.md` §3〜§5。`paged_kv.rs` が 2 定数を
+//! `nvrtc::compile_ptx` に渡す。ソースは定数文字列だけで利用者の入力を連結しない（OWASP A03）。
 //!
 //! # `paged_kv_append_f32`
 //!
-//! 1 スレッドが 1 要素（行 `r`・成分 `e`）を担当し grid-stride で回す。行 `r` の書き先は
-//! スロット写像 `slot_mapping[r]`（= `block_id · block_size + pos % block_size`）。
-//! 重複スロットはホスト検証（`tensor-core::validate_paged_kv_append`）で拒否済みなので
-//! 書き込みは競合しない。
+//! 1 スレッドが 1 要素（行 `r`・成分 `e`）を担当し grid-stride で回す。書き先は
+//! `slot_mapping[r]`（= `block_id · block_size + pos % block_size`）。重複スロットは
+//! ホスト検証（`tensor-core::validate_paged_kv_append`）で拒否済みで競合しない。
 //!
 //! # `paged_attention_f32` と縮約順序（REQ-2）
 //!
 //! 1 query 行 `(b, h, i)` に 1 ブロック（`PAGED_ATTENTION_BLOCK_DIM` スレッド）を割り当てる。
+//! score は `fmaf` で `Dh` 方向に逐次累積（CPU 参照と同順）、max と exp の和は lane 0 が `j` の
+//! 論理順に逐次、加重和も `j` を論理順に逐次たどる。`j` 軸・`Dh` 軸とも単一の連続ループなので
+//! 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）をそのまま適用できる。
+//! split・並列リダクション・warp shuffle による和は入れない（baseline 方式の対象になるため）。
 //!
-//! 1. score: スレッド `t` が `j = t, t + T, …` の score を計算する。各 score は `q · scale`
-//!    を `__fmul_rn` で先に作り、`Dh` 方向に `fmaf` で**逐次**累積する（CPU 参照と同順）。
-//!    結果は作業バッファ `[B · H · L_new, s_stride]` へ書く
-//! 2. max: lane 0 が `j` の論理順に逐次で求める
-//! 3. exp: 並列に `expf(s − max)`。**和は lane 0 が `j` の論理順に逐次**で足す
-//! 4. 加重和: スレッド `d` が出力成分 `d`（`Dh` が `T` を超えるときはストライド）を受け持ち、
-//!    `j` を論理順に逐次たどって `o = fmaf(p, v, o)`（`p = w / sum`）で累積する
+//! # REQ-8（境界検査）
 //!
-//! したがって **`j` 軸（系列方向）は単一の連続ループ**で、`Dh` 軸も逐次の `fmaf` なので、
-//! REQ-2 の「結合順序が単一の連続 K ループと異なるカーネル」には当たらず、統一複合判定
-//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）をそのまま適用する。flash-decoding 型の
-//! split・`j` 軸の並列リダクション・warp shuffle による和は入れない（入れると baseline
-//! 方式の対象になるため、第 1 段階では採らない）。`expf` は参照の `f32::exp` との差を
-//! 統一複合判定の範囲で扱う（`kernels_softmax.rs` の `exp2f` 契約は softmax 専用）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! - append: `idx < total`（grid-stride 条件）に加え、`r < rows`・`e < embed_dim`・
-//!   `slot < pool_rows` を手動で検査し、範囲外なら書かずに抜ける
-//! - attention: ブロックテーブルの添字（`j / block_size < max_blocks_per_seq`）・
-//!   ブロック ID（`< num_blocks`。番兵 `0xFFFFFFFF` はここで拒否）・`seq_len` の範囲
-//!   （`L_new <= seq_len`・`limit <= s_stride`）を検査し、違反を見つけたら出力へ **NaN** を
-//!   書いて抜ける（ホストで検査済みのため通常は到達しない多層防御。黙ってゼロにはしない）
-//! - インデックス計算は 64bit（`long long`）。ベクトル化ロードは使わない
+//! append は `idx < total`・`r < rows`・`e < embed_dim`・`slot < pool_rows` を、attention は
+//! ブロックテーブル添字・ブロック ID（`< num_blocks`。番兵 `0xFFFFFFFF` は拒否）・`seq_len` の
+//! 範囲を検査し、違反なら書かず（attention は出力へ NaN を書いて）抜ける多層防御。
+//! インデックス計算は `long long`。ベクトル化ロードは使わない。
 
 /// attention カーネルの 1 ブロックあたりのスレッド数。
 pub const PAGED_ATTENTION_BLOCK_DIM: u32 = 128;
