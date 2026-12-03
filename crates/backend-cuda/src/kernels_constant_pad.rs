@@ -21,7 +21,7 @@
 //!
 //! # REQ-8（カーネル境界検査規約）
 //! `if (idx < numel)` を維持する（グリッドが割り切れない場合の末尾ブロック対策）。ベクトル化ロード等の最適化は
-//! 適用しない（`.claude/rules/coding-rust.md`）。
+//! 本イシューでは適用しない（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_gather_scatter::
 /// GATHER_SCATTER_BLOCK_DIM` と同じ値・同じ理由）。

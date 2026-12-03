@@ -2,7 +2,8 @@
 //! `gemm_mma.rs` の per-call 確保を `pool.rs::CudaAllocator` 経由へ結線する判定手段）。
 //!
 //! `run_f16`（既定）は raw API（`upload_f16`／`alloc_output_f16`／`launch_f16`／`download_f16`）を
-//! 呼ぶ。`--pooled` 指定時は同じ呼び出し列をプール API（`*_pooled`。`internal-diagnostics`
+//! 呼ぶ。`--pooled` 指定時は同じ呼び出し列をプール API（`upload_f16_pooled`／
+//! `alloc_output_f16_pooled`／`launch_f16_pooled`／`download_f16_pooled`。`internal-diagnostics`
 //! feature 限定）で再現する。同一バイナリ・同一プロセスで両経路を切り替えられるため、`--pooled` の
 //! 有無だけを変えた 2 回の実行を比べれば、バイナリ差分（コードサイズ・静的データレイアウト）を
 //! 交絡因子から排除できる（GB10 の unified memory では glibc アロケータの挙動に影響しうるため。

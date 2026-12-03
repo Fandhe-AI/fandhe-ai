@@ -18,7 +18,7 @@
 //! 検証項目（design: `docs/inference-chain-single-sync-design.md` §11）:
 //! 1. 1 回目 `captured`+1・2 回目以降 `replayed`+1、かつ `override_infer_graph_for_scope(false)` の
 //!    非 capture チェーン出力と `to_bits` で完全一致する
-//! 2. weight を同一アドレスのまま更新（`upload_into`）した後の replay に新しい weight が反映される
+//! 2. weight を同一アドレスのまま更新（`upload_into`）した後の replay に新しい weight が反映される（アドレス焼き込みの正当性）
 //! 3. batch を変えると別 key で再 capture される
 //! 4. ワーカースレッドでキャッシュを埋めて終了しても abort しない
 //! 5. 不適用入力（rank≠2）は `Ok(None)`

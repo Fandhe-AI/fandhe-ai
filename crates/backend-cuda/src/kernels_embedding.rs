@@ -1,25 +1,32 @@
 //! 常駐チェーンの Embedding（forward・backward）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の
 //! 静的文字列。イシュー #4506・親 #4487。承認記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md`
-//! §19・設計 `docs/compat-gpu-fit-entry-decision.md` §14・§17）。呼び出し元の `elementwise/embedding.rs` が
-//! 本モジュールの 2 定数を `nvrtc::compile_ptx` に渡し、`ops.rs::CudaBackendOps` の
-//! `embedding_*_device*_tracked` 3 フックから使われる。
+//! §19・設計 `docs/compat-gpu-fit-entry-decision.md` §14・§17）。
+//!
+//! `elementwise/embedding.rs`（呼び出し元）が本モジュールの 2 定数を `nvrtc::compile_ptx` に渡し、
+//! `ops.rs::CudaBackendOps` の `embedding_*_device*_tracked` 3 フックから使われる。
 //!
 //! # ids の扱い（承認 (ii-a)）
-//! ids は f32 符号化の `[m]` で届き、CE の `ce_decode_target` と同じ形でカーネル内で復号する（有限・整数・
-//! `0 <= id < V`。範囲は整数同士で比べ、`(float)V` とは比べない）。不正な id は事前に `InvalidArgument` で
-//! 止めず**値の NaN で表す**（正規経路は `upload_embedding_ids` のホスト検証が H2D より前に止める）。
+//! ids は f32 符号化の `[m]` で届く。CE の `ce_decode_target` と同じ形でカーネル内で復号する
+//! （有限・整数・`0 <= id < V`。範囲は整数同士で比べ、`(float)V` とは比べない）。不正な id は
+//! 事前に `InvalidArgument` で止めず、**値の NaN で表す**（CE と同じ前例。正規経路は
+//! `upload_embedding_ids` のホスト検証が H2D より前に止める）。
 //! - forward: 不正 id の行 `i` の全要素 `out[i, :]` を NaN にする。
-//! - backward: ids に不正値が 1 つでもあれば grad の範囲 `[V, D]` **全体**を NaN にする（`padding_idx` の行も
-//!   含む）。不正 id を「どの行にも一致しない」扱いにすると勾配が黙って欠ける（A08）ため値で観測させる。
+//! - backward: ids に 1 つでも不正値があれば、grad の範囲 `[V, D]` **全体**を NaN にする
+//!   （`padding_idx` の行も含む）。CUDA には Metal のような status がないため、不正 id を「どの行にも
+//!   一致しない」扱いにすると勾配が黙って欠ける（A08）。失敗を値で観測させる。
 //!
-//! # 演算順（Tape・CPU 部品と bit 一致）と REQ-8
-//! - forward は行の純コピー（NaN payload・`-0.0`・inf も保存）。
+//! # 演算順（Tape・CPU 部品と bit 一致）
+//! - forward は行の純コピー（`out[i, d] = weight[id_i * D + d]`。NaN payload・`-0.0`・inf も保存）。
 //! - backward は `Var::embedding` の VJP と同じ: 1 スレッドが grad の 1 要素 `(v, d)` を担い、`f64`
-//!   アキュムレータ（初期値 0）へ ids の行（j）の昇順に `g[j, d]` を加え、最後に 1 回だけ `f32` へ丸めて
-//!   から `padding_idx` の行を `+0.0` で上書きする。加算と丸めは非縮約 intrinsic（`__dadd_rn`・
-//!   `__double2float_rn`）で明示し、`atomicAdd`・`float4`・`cp.async`・`#include`・`__trap()` は使わない。
-//! - `idx` の上限・`i < m`・`id < V` の手動境界チェックを残す。添字はすべて `long long`。
-//!   計算量は backward が O(V·D·m)。性能ゲートは #4509 の実機計測へ。
+//!   アキュムレータ（初期値 0）へ ids の行（j）の昇順に `g[j, d]` を加え、最後に 1 回だけ `f32` へ
+//!   丸める（Tape の CUDA `scatter_add_f32`・CPU の `embedding_backward_device_core` と同順）。
+//!   続いて `padding_idx` の行を `+0.0` で上書きする。乗算は現れないが、加算と丸めは非縮約 intrinsic
+//!   （`__dadd_rn`・`__double2float_rn`）で明示する。`atomicAdd`・`float4`・`cp.async`・`#include`・
+//!   `__trap()` は使わない（スケジューリング順に依存しない決定的な加算にする）。
+//!
+//! # REQ-8
+//! `idx` の上限・`i < m`・`id < V` の手動境界チェックを残す（性能を理由に省略しない）。添字はすべて
+//! `long long`。計算量は backward が O(V·D·m) で、性能ゲートは本イシューにない（#4509 の実機計測へ）。
 
 /// 1 スレッドブロックあたりのスレッド数（forward・backward とも 1 スレッド 1 出力要素）。
 pub const EMB_BLOCK_DIM: u32 = 256;

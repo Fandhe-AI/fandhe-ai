@@ -7,7 +7,7 @@
 //! - `alloc_{in,h,out}`: `MemoryOps::alloc_zeroed`（cuMemAllocAsync＋memset の発行）を GPU idle で単独計時
 //!   （形状 `[64,784]`／`[64,256]`／`[64,10]`）。
 //! - `drop_{in,h,out}`: 上記バッファの drop（cuMemFreeAsync＋event 記録の発行）の単独計時。
-//! - `l1_issue`／`l2_issue`: 本番チェーンと同じ列での `linear_forward_device` の戻りまで＋直前層バッファの drop。
+//! - `l1_issue`／`l2_issue`: 本番チェーンと同じ列での `linear_forward_device` の戻りまで＋直前層バッファの drop（3189 と同定義）。
 //! - `l1_other`／`l2_other`: **導出値**。`issue − alloc − drop` の中央値差で、driver 呼び出し境界・`cached_gemm`
 //!   lookup・起動発行・世代 `Vec` の合算（公開 API から個別には切れない）。
 //!

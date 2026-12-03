@@ -7,7 +7,8 @@
 //! 呼ばれる。
 //!
 //! # アルゴリズム
-//! 1. `n = x.len()`。`n == 0`／`n == 1` は GPU 起動なしで自明に処理する。
+//! 1. `n = x.len()`。`n == 0`／`n == 1` は GPU 起動なしで自明に処理する
+//!    （バッファ確保・カーネル起動のオーバーヘッドを避ける）。
 //! 2. `f32` 値を [`crate::unique_model::total_order_key`] で `u32` キーへ変換し、`padded`（次の 2 のべき乗）
 //!    長になるよう `u32::MAX`（totalOrder 最大キー）でパディングする。
 //! 3. `padded` が `i32::MAX`（カーネル引数 `int` の範囲）を超える場合は [`CudaError::UniqueSizeLimitExceeded`]

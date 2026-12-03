@@ -2,8 +2,9 @@
 //!
 //! 受け入れ条件「tiled 実装比の性能向上と対 PyTorch 比の実測記録（5 回中央値）」の実測手段。
 //! 計測コアは `bench-harness::protocol::run`（warmup/計測 20 回以上・中央値/Q1/Q3）で、
-//! `crates/backend-metal/examples/gemm_bench.rs` と同じ。20 回下限は「5 回計測中央値」
-//! （`.claude/rules/coding-rust.md`）の上位互換として使う。
+//! `crates/backend-metal/examples/gemm_bench.rs` と同じ計測コアを再利用する。
+//! `MeasurementConfig::default` の warmup/計測 20 回下限は REQ-8 確定実測用の下限プロトコルで、
+//! 「5 回計測中央値」（`.claude/rules/coding-rust.md`）の上位互換としてそのまま使う。
 //!
 //! `examples/` に置くのは、通常の `cargo test`／CI ではビルド検証だけが走り、self-hosted runner を
 //! ベンチ実行で占有しないため（`ci.md`）。
