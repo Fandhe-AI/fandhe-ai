@@ -7,7 +7,9 @@
 //!
 //! ## cluster / cta 両スコープを probe する理由
 //!
-//! CUTLASS は sm_120/sm_121 で `shared::cta`（クラスタ launch 不要）の opcode を使う。
+//! CUTLASS は `CUTE_ARCH_TMA_SM120_ENABLED` が SM121 でも有効で（`include/cute/arch/config.hpp:154-158`・
+//! `include/cutlass/arch/config.h:197-204`。2026-08 時点の調査）、sm_120/sm_121 では `shared::cta`
+//! （クラスタ launch 不要）の opcode を使う。
 //! cluster スコープだけだと、クラスタ launch 固有の要因で失敗して「TMA は使えない」と
 //! 誤記録しうる。[`TMA_PROBE_KERNEL`]（`shared::cluster`）と [`TMA_PROBE_KERNEL_CTA`]
 //! （`shared::cta`）を独立に probe し、variant 別に記録する。
@@ -16,8 +18,17 @@
 //!
 //! 全テスト `#[ignore]`（sm_121 実機必須）。デバイス・NVRTC が無ければ `.expect` で
 //! 失敗させる（silent green 禁止）。GB10 実機で 3 テストの実行成功を確認済み。
+//! `CUtensorMap` typedef・座標系（要素座標・内側次元先行）・OOB fill・swizzle 契約は
+//! `crate::kernels_tiled_pipeline`「TMA」節（Stage 1）の設計前提として踏襲している。
 //! Stage 1 本体の実機実測・意味論プローブ（座標系・部分 OOB box・`B64` swizzle の
-//! smem 配置）は未対応（#1976）。接続情報・実ホスト名は記載しない。
+//! smem 配置）は未対応（#1976）。
+//!
+//! ## 依存・A03 対応
+//!
+//! `cuTensorMapEncodeTiled`（`cudarc::driver::sys`）は既存 API で新規依存ではない
+//! （`.claude/rules/deps-policy.md`）。カーネルソースはコンパイル時定数（`&'static str`）のみで
+//! 外部入力を連結しない（`nvrtc.rs` の A03 契約。`.claude/rules/security.md`）。
+//! 接続情報・実ホスト名は記載しない。
 
 use std::ffi::c_void;
 
@@ -43,20 +54,21 @@ const PROBE_ARCHS: [&str; 3] = ["compute_121", "compute_121a", "compute_121f"];
 /// スコープ版（`shared::cta` 版は [`TMA_PROBE_KERNEL_CTA`]）。
 ///
 /// `cuda.h` は NVRTC に同梱されないため、`CUtensorMap` はホスト側
-/// （`cudarc::driver::sys::CUtensorMap`・`align(128)`・`cuda-13000` feature）と
+/// （`cudarc::driver::sys::CUtensorMap`・`opaque: [u64; 16]`・`align(128)`・`cuda-13000` feature）と
 /// バイトレイアウトが一致する手書き typedef で代替する。
 ///
 /// 手順（1 スレッドが代表して実行し、残りは `__syncthreads()` で合流）:
-/// 1. `mbarrier.init.shared::cta.b64`（期待到着数 1）→ `fence.proxy.async.shared::cta`
+/// 1. `mbarrier.init.shared::cta.b64`（期待到着数 1）→ `fence.proxy.async.shared::cta`（init の可視化）
 /// 2. `mbarrier.arrive.expect_tx.shared::cta.b64`（転送予定バイト数を予約）
 /// 3. `cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes`
 ///    （global の `(0,0)` タイル 1 枚を shared へ転送）
-/// 4. `mbarrier.try_wait.parity.shared::cta.b64` のポーリング → `fence.proxy.async.shared::cta`
+/// 4. `mbarrier.try_wait.parity.shared::cta.b64` のポーリング → `fence.proxy.async.shared::cta`（転送データの可視化）
 /// 5. `__syncthreads()` 後に shared→out を書き戻す（`tid < TILE_ELEMS && tid < out_len` の
 ///    手動境界チェック付き。`.claude/rules/coding-rust.md`「カーネル実装の境界検査」）
 ///
-/// `shared::cluster` はクラスタ起動を要求するため、ホスト側（[`tma_execution_probe`]）は
-/// `cuLaunchKernelEx` でクラスタ次元 `(1,1,1)` を明示指定する。
+/// `shared::cluster` はクラスタ起動（`cuLaunchKernelEx` + `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`）を
+/// 要求するため、ホスト側（[`tma_execution_probe`]）はクラスタ次元 `(1,1,1)` を明示指定する
+/// （クラスタサイズ 1 でも非 Ex 版 `cuLaunchKernel` ではなく `cuLaunchKernelEx` 経由が必要という前提。実機未検証）。
 const TMA_PROBE_KERNEL: &str = r#"
 // `cudarc::driver::sys::CUtensorMap`（`cuda-13000` feature）は
 // `#[repr(align(128))]`（本ファイル冒頭コメント参照）。ここでのズレは

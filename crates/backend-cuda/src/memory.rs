@@ -125,8 +125,8 @@ impl Drop for CudaBufferHandle {
     }
 }
 
-/// `gemm*.rs`／`transpose.rs` のベンチ・診断専用公開 API（`upload_*`／`alloc_output_*`）が
-/// 返す生の [`CudaSlice`] を包む薄い RAII ラッパー。
+/// `gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs`／`gemm_mma_tf32x3.rs`／`transpose.rs` の
+/// ベンチ・診断専用公開 API（`upload_*`／`alloc_output_*`）が返す生の [`CudaSlice`] を包む薄い RAII ラッパー。
 ///
 /// 型は `pub`（上記 API の戻り値として crate 外のシグネチャに現れるため）。構築子
 /// `Self::new` は `pub(crate)` で封じ、crate 外は返された値の保持・転送・drop しかできない
@@ -144,7 +144,9 @@ impl Drop for CudaBufferHandle {
 /// 交換でき、`Drop` 時に誤った GPU の排他トークンで解放が走る。不変参照でも
 /// `CudaSlice::context()`／`stream()` へ到達でき、`disable_event_tracking()` が前提とする
 /// 「1 ストリームのみ」を破りうる。内部へは `pub(crate)` の `Self::as_raw`／`Self::as_raw_mut`
-/// からのみ到達する。
+/// からのみ到達する。`gemm.rs` 系・`transpose.rs` の `launch_*`／`download_*` 系の公開シグネチャは
+/// `&GuardedSlice<T>`／`&mut GuardedSlice<T>` を受け取り、crate 外からは排他制御を経由する公開 API を
+/// 通してしかバッファを渡せない。
 #[derive(Debug)]
 pub struct GuardedSlice<T: cudarc::driver::DeviceRepr> {
     // `ManuallyDrop` で保持する（`Option` は使わない）: `Drop::drop` 以外の生存区間では
@@ -844,9 +846,12 @@ pub(crate) enum ReadbackDest {
 /// プール miss は `PretouchedFresh` と同じ処理になる。保持上限は合計 256 MiB・8 エントリ
 /// （凍結定数 `PREFETCH_LIMITS`）で、解放経路は [`release_readback_prefetch`]（REQ-14）。
 ///
-/// 根拠: GB10 実機のプロセス分離計測で、`PretouchedFresh` は後退対象だった N=1024/2048 を
-/// `Fresh` より大幅に改善した（Gate 1 PASS）。一方 Gate 2（既存経路の非後退目安 ≤1.03）は
-/// N=1024/2048 でわずかに超過する（1.038・1.047）。`PretouchedFresh` は `host-view-readout`
+/// 根拠: GB10 実機のプロセス分離計測（legacy／borrowed／pretouched-fresh）で、N=1024 は 6.06／37.15／
+/// **2.04** ms、N=2048 は 12.15／11.32／**7.34** ms、N=4096 は 48.39／29.26／30.37 ms となり、
+/// `PretouchedFresh` は後退対象だった N=1024/2048 を `Fresh` より大幅に改善した（Gate 1 PASS。
+/// 全 N で 0.637〜0.897 倍）。#3225 の ADOPT 判定（凍結 RULE の逐語適用・主判定 5 セル ratio
+/// 0.41〜0.59・ガード最大 1.0106・checksum 完全一致）で既定を `PrefetchedPretouched` へ反転した。
+/// 一方 Gate 2（既存経路の非後退目安 ≤1.03）は N=1024/2048 でわずかに超過する（1.038・1.047）。`PretouchedFresh` は `host-view-readout`
 /// の有無を問わず既定となり、`off` 経路にも事前フィル費用が乗るためで、Gate 2 は受け入れ条件に
 /// 含まれず超過幅も Gate 1 の改善幅より小さいため ADOPT とした。詳細は
 /// `docs/perf/cuda-host-view-readout-small-shape-regression.md` §13.3 と
@@ -1016,8 +1021,8 @@ pub(crate) fn pretouched_host_vec<T: ReadbackSentinel>(numel: usize) -> Vec<T> {
 /// ため、D2H コピー → `synchronize` の順が必須（逆順ではコピー自体の完了を待てない）。
 /// 起動元カーネルの非同期作業も、同一ストリームの FIFO 順序により本関数の `synchronize` で
 /// 完了が確定する（`CudaDevice` は ordinal ごとに単一ストリームを共有する。設計文書 §3）。
-/// `download_inner`・`gemm.rs` 系の `download_f32`／`download_f16`・各演算のホスト `Tensor`
-/// 返却ラッパーはすべて本関数を経由し、「同期点は D2H 境界のみ」という契約を単一箇所に集約する。
+/// `download_inner`・`gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs`／`gemm_mma_tf32.rs` の
+/// `download_f32`／`download_f16`・各演算のホスト `Tensor` 返却ラッパーはすべて本関数を経由し、「同期点は D2H 境界のみ」という契約を単一箇所に集約する。
 ///
 /// 宛先確保方式は [`READBACK_DEST`]（[`ReadbackDest`]）で切り替わる。既定は
 /// `PrefetchedPretouched` で、`host-view-readout` feature の有無に関わらず全呼び出しが

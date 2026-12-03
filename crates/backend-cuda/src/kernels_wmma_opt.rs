@@ -989,11 +989,11 @@ pub const WMMA_TF32_STAGED_A_PAD: u32 = WMMA_TF32_STAGED_K_TILE + 4;
 /// # SMEM バンクコンフリクト解析（既定値は未変更）
 ///
 /// 実機 ncu 計測（GB10）で TF32 staged 経路の `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`
-/// が M=N=K=4096 で 67.5M 検出された。理論解析（PTX ISA `mma.m16n8k8.tf32` フラグメントの
+/// が M=N=K=2048 で 8.53M、4096 で 67.5M 検出された。理論解析（PTX ISA `mma.m16n8k8.tf32` フラグメントの
 /// lane→(row,col) 対応を `wmma::load_matrix_sync` の row_major 読み出しへ適用したモデル。
 /// [`wmma_tf32_staged_b_fragment_ld_wavefronts`]／[`wmma_tf32_staged_a_fragment_ld_wavefronts`] が
 /// 実装し値を固定する）では、本定数の 68（`BLOCK_N + 4`）は B フラグメントロード 1 命令あたり
-/// 2-way バンクコンフリクト（余剰 wavefront 1）を生み、ncu 実測とほぼ一致する。
+/// 2-way バンクコンフリクト（余剰 wavefront 1）を生み、この余剰が ncu 実測値（4096 で ≈67M 命令 × 余剰 1 ≒ 67.5M）とほぼ一致する。
 /// `B_PAD mod 32 ∈ {8, 24}`（例: 72）なら理論上ゼロ。A 側（[`WMMA_TF32_STAGED_A_PAD`] = 20）は
 /// 既にコンフリクトフリー（位相計算・SMEM/occupancy 影響・XOR swizzle 不採用理由は
 /// `docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md`）。
@@ -1039,7 +1039,7 @@ static WMMA_TF32_F32_STAGED_SOURCE: LazyLock<String> = LazyLock::new(|| {
 /// 呼び出し元: `gemm.rs::CudaGemm::new`（feature 非依存）が SM 数実測時に fail-soft でこの変種を
 /// 追加コンパイルし、staged 分岐が形状ごとに `swizzle::should_apply_swizzle` で base／変種を選ぶ。
 /// `internal-diagnostics` 限定の `new_with_tf32_staged_swizzle`（明示幅の強制適用）からも呼ばれる。
-/// **`wmma_tf32_f32_staged_source()` 自体は変更しない**（`..._does_not_mutate_wmma_tf32_f32_staged_source` が回帰検査する）。
+/// **`wmma_tf32_f32_staged_source()` 自体は変更しない**（`wmma_tf32_f32_staged_source_with_swizzle_does_not_mutate_wmma_tf32_f32_staged_source` が回帰検査する）。
 ///
 /// - エラー: `group_width < 2` は `CudaError::InvalidShape`（`group_width == 1` は恒等写像で効果なし）。
 /// - セキュリティ（OWASP A03）: 任意のソース文字列・書式文字列を受ける公開 API は作らない。受理するのは
@@ -2058,9 +2058,10 @@ impl CompiledWmmaTf32StagedDynKernel {
 /// cp.async 段数管理・commit/wait 配置・issue interleaving の骨格と正しさの論証は f16 版と同一
 /// （[`WMMA_TF32_STAGED_STAGES`] 定数直下コメント参照）。
 ///
-/// **`_Pragma` 不使用の方針**: NVRTC 上での `_Pragma` の挙動を実機なしで確認できないため
-/// （`kernels_mma.rs::MMA_F16_BODY` 冒頭の方針と同じ）、fragment ロード＋TF32 変換マクロ
-/// （`LDWM_A_FRAG`/`LDWM_B_FRAG`）内では `#pragma unroll` を使わない。`#pragma unroll` は
+/// **`_Pragma` 不使用の方針**: `_Pragma` 演算子は本ファイル・`kernels_mma.rs` のいずれにも前例がなく、
+/// NVRTC 上での挙動を実機なしで確認できないため（`kernels_mma.rs::MMA_F16_BODY` 冒頭の方針と同じ）、
+/// fragment ロード＋TF32 変換マクロ（`LDWM_A_FRAG`/`LDWM_B_FRAG`）内では `#pragma unroll` を使わない
+/// （`num_elements` 反復のみの小ループを展開しないだけで、正しさには影響しない）。`#pragma unroll` は
 /// `WMMA_TF32_F32_OPT_BODY` と同じく、マクロ呼び出し側の `fi`/`fj`/`ks` ループにのみ置く。
 const WMMA_TF32_F32_STAGED_BODY: &str = r#"
 // イシュー #500: グローバル→共有メモリの 16 バイト単位（f32 4 要素）
@@ -3084,7 +3085,7 @@ mod tests {
     /// `a_pad = k_tile + 4`／`b_pad = block_n + 4` は `checked_add` にしてある（検証器内の算術を
     /// `checked_*` で統一し、`FRAG_K`/`WARP_TILE` の将来変更で到達可能性の前提が崩れても
     /// fail-closed を保つため）。`k_tile` は `FRAG_K`（8）の倍数なので `u32::MAX` 近傍でも `+4`
-    /// 自体はオーバーフローせず、本ケースの実際の拒否は後続の `smem_bytes` 側 `checked_mul`
+    /// 自体はオーバーフローせず（最大到達可能値は `u32::MAX - 7` で `+4 = u32::MAX - 3` は有効な `u32`）、本ケースの実際の拒否は後続の `smem_bytes` 側 `checked_mul`
     /// チェーンが担う。本テストは「拒否される」という観測可能な契約を固定する。
     #[test]
     fn render_wmma_tf32_opt_rejects_k_tile_pad_overflow() {
