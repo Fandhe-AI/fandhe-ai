@@ -13,8 +13,9 @@
 //! - `ParityPath::WmmaTf32`（基本版）・`WmmaTf32Opt` の検査場所: `tests/*.rs` は公開 API しか呼べず、private field
 //!   へ到達するにはライブラリ単体テストが必要なため、`fandhe_ai_backend_cuda::gemm::tests::
 //!   wmma_tf32_basic_kernel_parity_does_not_regress`・`wmma_tf32_opt_kernel_parity_does_not_regress`
-//!   （`src/gemm.rs`。`cargo test -p fandhe-ai-backend-cuda --lib -- --ignored`）にある。強制実行用の
-//!   `internal-testing` feature を `pub` 化すると REQ-11「明示切替 API を提供しない」方針に抵触するため行わない。
+//!   （`src/gemm.rs`。`cargo test -p fandhe-ai-backend-cuda --lib -- --ignored`）にある。強制実行用に
+//!   `internal-testing` feature 経由で `pub` 化するのは、Cargo feature が依存グラフ全体で統合され downstream が明示指定で到達でき
+//!   `[dev-dependencies]` の自己参照では防げず、REQ-11「明示切替 API を提供しない」方針に抵触するため行わない（feature・メソッドは削除済み）。
 //! - 本ファイルが `WmmaTf32Opt` を測らない理由: `run_wmma_tf32` は staged カーネルが利用可能かつ `n%4==0 && k%4==0`
 //!   なら staged 経路を最優先で選ぶ（`gemm.rs::run_wmma_tf32` の 3 段選択）ため、4 の倍数形状の opt 行を公開 API で
 //!   測ると staged が実測される。代わりに `ParityPath::WmmaTf32Staged`（[`check_wmma_tf32_staged_baseline`]）を

@@ -96,7 +96,7 @@ extern "C" __global__ void interpolate_nearest_f32(
 ///
 /// # REQ-8（カーネル境界検査規約）
 ///
-/// `if (idx < numel)` を維持する。空間軸の src 添字は数学的に範囲内だが、縦深防御として
+/// `if (idx < numel)` を維持する。空間軸の src 添字は整数除算・floor 後、数学的に `[0, in_size)` の範囲内だが、縦深防御として
 /// `min(i0, in_size-1)`／`min(i0+1, in_size-1)` を取る。
 pub const INTERPOLATE_BILINEAR_F32: &str = r#"
 extern "C" __global__ void interpolate_bilinear_f32(

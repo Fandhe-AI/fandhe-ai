@@ -22,7 +22,7 @@
 //! プロセス内で他のテスト（T-R1 を含む）より前に実行してはならない**（全体順序は同設計文書 §12c）。契約は
 //! コメントだけでは強制されないため、各テスト冒頭で opt-in 環境変数を fail-closed に検査する（未設定なら即 return）:
 //! `FANDHE_AI_CUDA_POISON_RECOVERY_REAL_DEVICE=1`（T-R1・T-R2 共通）と、T-R2 のみが追加で要求する
-//! `FANDHE_AI_CUDA_POISON_RECOVERY_ALLOW_UNRECOVERABLE=1`（以降そのプロセスで CUDA を使えなくすることへの同意）。
+//! `FANDHE_AI_CUDA_POISON_RECOVERY_ALLOW_UNRECOVERABLE=1`（本番レジストリの ordinal 0 を恒久 poison させ以降そのプロセスで CUDA を使えなくすることへの同意。この 2 段構えにより、基本 opt-in のみでテスト名フィルタなしに実行しても T-R2 は自動では走らない）。
 
 use std::sync::Arc;
 

@@ -172,7 +172,8 @@ fn cpu_rmsnorm_rstd_reference(x: &[f32], eps: f32, rows: usize, hidden: usize) -
 ///    `RMSNORM_BWD_DW_REDUCE_F32` が `acc += smem[buf][j][tid]` で行うのと同じ結合順序）で縮約する
 ///
 /// ブロック内・ブロック間のいずれも `f64` アキュムレータで行い、`dw`（`f32` の戻り値）へは最終書き出し時に
-/// 1 回だけ downcast する（GB10 実機実測で `f32` 蓄積では縮約順序差が支配的な誤差になったため、GPU 側の
+/// 1 回だけ downcast する（GB10 実機実測で `f32` 蓄積では〈`(rows=4096, hidden=4097, num_blocks=8)` で `fail_count=1/4097`・
+/// `max_abs_diff=3.052e-4`〉縮約順序差が支配的な誤差になったため、GPU 側の
 /// 両カーネルを `double` 化したのに合わせて精度を揃える。GPU 縮約順序の模倣という設計は変えない）。
 ///
 /// 浮動小数点加算は結合則を満たさないため、単段（`num_blocks == 1`。`RMSNORM_BWD_DW_F32` 相当）の

@@ -81,7 +81,7 @@ fn checked_numel(shape: &[usize; 4]) -> Result<usize, CudaError> {
 /// `docs/pooling-ops-design.md` §4 の `pool_out_len` を実装する。分子（`in + 2p − d(k−1) − 1`）が負の
 /// 場合は floor 除算を行わず直ちに拒否する（設計 doc §4「実装契約」。符号付き整数の `/` はゼロ方向
 /// 丸めのため、負の分子を素通しすると誤った出力長を返しうる）。全項を `usize` の `checked_*` 演算で
-/// 連鎖する（`tensor_core::ops_shape::conv_out_len` と同型）。呼び出し元 `validate_and_shape` は
+/// 連鎖する（`tensor_core::ops_shape::conv_out_len` と同型）。呼び出し元 `validate_and_shape` は本関数の呼び出し前に `validate_ge_one` で
 /// `kernel`／`stride`／`dilation` が `>= 1` であることを保証するが、`padding` は上限のみ検査され巨大な
 /// `usize` を受け取りうるため、生の `i64` 演算では `2 * padding` 等がオーバーフローしうる。
 /// オーバーフローは `checked_mul`／`checked_add`／`checked_sub` により `None` に写像され、

@@ -11,17 +11,21 @@
 //!   `raw * scale` を先に計算すると `raw = f32::MAX` 等の有限な極値で `+Inf` へオーバーフローし
 //!   `exp2f(Inf - Inf) = NaN` になり、CPU 参照実装と数値契約が食い違う。`raw - m` は常に `<= 0` で安全。
 //! - **オンライン最大値更新・補正係数スキップ**: 各 lane は走査しながら `m`（走査済み最大値）・`l`（走査済み
-//!   分母）を更新し、`m_new = max(m, raw)` が更新されたときのみ `l *= exp2f((m - m_new) * scale)` を実行する。
+//!   分母）を更新し、`m_new = max(m, raw)` が更新されたときのみ `l *= exp2f((m - m_new) * scale)` を実行し（更新されない場合は `correction = 1` の乗算を省く）、続けて
+//!   `l += exp2f((raw - m_new) * scale)` する。
 //!   warp 内 32 lane の結合（5 段 `__shfl_xor_sync` butterfly。offset 16→1）にも同じスキップを適用する。
 //! - **5 段 butterfly を採る理由**: 参照実装（metal-flash-attention）の 2 段シャッフルは Metal simdgroup の
 //!   Morton 順レーンレイアウト固有で、線形レーンの CUDA warp では全 32 lane を結合しきれない
 //!   （`docs/backend-metal-morton-mapping-decision.md`）。
 //! - **境界マスク定数は有限値（`-INFINITY` 不使用）**: lane の初期値は `m = SOFTMAX_MASK_E2`
 //!   （`-3.402823466e+38f`）・`l = 0`。`__FLT_MAX__` は compute_121 向け NVRTC で未定義になる実測があるため
-//!   使わない（イシュー #1101）。マスクは値域の下限なので有限入力は常に `raw >= m_init` で `l >= 1`・`inv_l` は
+//!   使わない（イシュー #1101）。マスクは値域の下限なので有限入力は常に `raw >= m_init` で、非空の行では `l >= 1`・`inv_l` は
 //!   有限になり、担当要素ゼロの lane 同士の結合もスキップ条件が狭義の `m_new > m` のため NaN を生まない。
 //!   ホスト側 `softmax.rs::SOFTMAX_MASK_E2_F32`（`-f32::MAX`）とビット同一。全要素 `-INFINITY` の行は NaN
 //!   だが数学的に未定義で、CPU 参照実装も NaN を返す。
+//! - ベクトル化・ループ添字: `float4` ロードは `cols % 4 == 0` の場合のみ適用し、手動境界チェック `if (base + 3 < cols)` は
+//!   ベクトル化時も維持する。grid-stride ループの添字（`row`／`base`／`i`）は `long long` で宣言し、`cols`／`rows` が
+//!   `i32::MAX` 近傍でも `int` 添字の signed overflow による境界チェック迂回を防ぐ（`#[cfg(test)]` のソース文字列回帰テストで検査）。
 
 /// 1 スレッドブロックあたりのスレッド数（1 warp = 32 固定）。
 /// `kernels_rmsnorm.rs::RMSNORM_BLOCK_DIM` と同じ理由（`__shfl_xor_sync`／

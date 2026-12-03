@@ -7,7 +7,7 @@
 //!    `bench_harness::protocol::run`（warmup 20・計測 20、正本 TASK-8.1 準拠）で計測し、
 //!    `BenchReport::to_json` で構造化出力する（`docs/perf/cuda-tensor-core-measurement.md` へ転記できる形式）。
 //! 2. [`tensor_core_parity_record`]: TF32・f16 経路の複合判定（`fandhe_ai_backend_cpu::assert_parity`。
-//!    REQ-2 統一複合判定の唯一の実体）通過を記録用に出力する。判定式・閾値はローカル複製しない。
+//!    REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体）通過を記録用に出力する。判定式・閾値はローカル複製しない。
 //!
 //! - 実機前提: 両テストとも実機（DGX Spark GB10 等、cc 7.0 以降）必須の `#[ignore]` 分離テストで、通常 CI では
 //!   実行されない（`.claude/rules/ci.md`「実機依存」）。実機以外での silent green を許さないよう `.expect` で

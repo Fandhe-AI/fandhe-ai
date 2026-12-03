@@ -9,7 +9,7 @@
 //!
 //! - タイル構成: ブロックタイル・ステージ数・warp 構成は `kernels_mma_tf32.rs` の定数をエイリアスし独自の値を
 //!   持たない（#1356 の A/B 比較条件を揃えるため）。smem には生の f32 を置くため静的 SMEM サイズは単発 TF32 と
-//!   同一（[`MMA_TF32X3_SHARED_MEM_BYTES`] をコンパイル時 assert で固定）。hi/lo 2 面の smem 分離案
+//!   同一（[`MMA_TF32X3_SHARED_MEM_BYTES`] を `kernels_mma_tf32::MMA_TF32_SHARED_MEM_BYTES` とのコンパイル時 assert で固定）。hi/lo 2 面の smem 分離案
 //!   （56,832B）は静的 SMEM 上限（[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]・48KiB）超過で不採用。
 //! - 分割式: `float v = __uint_as_float(raw); float hi = wmma::__float_to_tf32(v); float lo =
 //!   wmma::__float_to_tf32(v - hi);`。A は `LDSM_A_FRAG` と同じ `ldmatrix.x4` の b16 流用ロード、B は直接 smem
@@ -17,7 +17,7 @@
 //!   3 回呼び出す（コピペ増殖の回帰検出テスト参照）。
 //! - FMA 契約の例外: 結果は f32 SIMT 参照実装と **bit 一致しない**（`.claude/rules/coding-rust.md` の FMA 契約
 //!   統一節の明示的な例外。承認元 #1338）。数値一致は統一複合判定（相対 1e-3 未満または絶対 1e-5 未満）で扱う。
-//! - 境界検査（REQ-8。省略禁止）・整列制約: `kernels_mma_tf32.rs` 冒頭と同一（cp.async ゼロ充填・16B 境界
+//! - 境界検査（REQ-8。省略禁止）・整列制約: `kernels_mma_tf32.rs` 冒頭と同一（cp.async ゼロ充填・16B／f32 4 要素境界
 //!   クランプ・エピローグ guarded store。ホスト側の整列検証は `gemm_mma_tf32x3.rs` が再利用）。
 //! - 未実装: `mma_tf32_source_with_block_tile` 相当の x3 版（スコープ外。追跡: #1356。
 //!   `.claude/rules/out-of-scope-tracking.md`）。
