@@ -1,73 +1,23 @@
 //! NVRTC で `cp.async.bulk.tensor`（TMA）が sm_121 で生成・実行可能かを
-//! 実機で確認する spike プローブ（#483・親 #479 Phase A・A-3 #480）。
+//! 実機で確認する調査専用プローブ。カーネル実装は追加しない。
 //!
-//! ## 位置づけ
+//! 記録するのは、TMA 命令列がコンパイルできるか（[`tma_nvrtc_compile_probe`]）と、
+//! 実行して転送が成立するか（[`tma_execution_probe`]・[`tma_execution_probe_cta`]）の
+//! 2 点だけ。結果は `docs/cuda-tensor-core-design.md`「TMA sm_121 プローブ」節へ転記する。
 //!
-//! GEMM 性能改善トラッキング（#479／#480）の Phase B（TMA 前提の最適化
-//! タスク群 B-12〜B-14）を起票してよいかを、プロダクションコードに触れる
-//! 前に確定するための調査専用テストである。本ファイルはカーネル実装
-//! （`kernels_mma.rs` 等）を追加するものではなく、TMA 命令列が
-//! **コンパイルできるか**（[`tma_nvrtc_compile_probe`]）・
-//! **実行して転送が成立するか**（[`tma_execution_probe`]・
-//! [`tma_execution_probe_cta`]）の 2 点のみを記録する。結果は
-//! `docs/cuda-tensor-core-design.md` の「TMA（cp.async.bulk.tensor）
-//! sm_121 プローブ」節へ転記し、B-12〜B-14 の起票要否を判断する材料に
-//! する（起票自体は `out-of-scope-tracking.md` に従いユーザー承認のうえ
-//! 別途行う）。
+//! ## cluster / cta 両スコープを probe する理由
 //!
-//! ## CUTLASS 側の根拠・cluster / cta 両スコープを probe する理由
+//! CUTLASS は sm_120/sm_121 で `shared::cta`（クラスタ launch 不要）の opcode を使う。
+//! cluster スコープだけだと、クラスタ launch 固有の要因で失敗して「TMA は使えない」と
+//! 誤記録しうる。[`TMA_PROBE_KERNEL`]（`shared::cluster`）と [`TMA_PROBE_KERNEL_CTA`]
+//! （`shared::cta`）を独立に probe し、variant 別に記録する。
 //!
-//! CUTLASS では `CUTE_ARCH_TMA_SM120_ENABLED` が SM121（`"a"` サフィックス
-//! 無し・`__CUDA_ARCH__ == 1210`）でも有効化される設計になっている
-//! （`include/cute/arch/config.hpp:154-158`・`include/cutlass/arch/config.h:197-204`。
-//! 2026-08 時点の CUTLASS ソース調査）。これは「sm_121（GB10）でも TMA が
-//! 使える可能性がある」という状況証拠であり、本プローブが確認するのは
-//! それを NVRTC 実行時コンパイル経由でも再現できるかという点である
-//! （CUTLASS は nvcc オフラインコンパイルの CuTe C++ DSL を経由するため、
-//! 本リポジトリの NVRTC 実行時コンパイル方式・生 PTX インラインアセンブリ
-//! 方式とは経路が異なる）。
+//! ## 実機前提
 //!
-//! ただし `CUTE_ARCH_TMA_SM120_ENABLED` パスは sm_120/sm_121 では
-//! `shared::cluster`（Hopper 由来のクラスタスコープ TMA。
-//! `cuLaunchKernelEx` + クラスタ次元指定が必須）ではなく
-//! `shared::cta`（クラスタ launch 不要の CTA スコープ TMA）の opcode を
-//! 発行する設計である。クラスタスコープの opcode のみを probe すると、
-//! sm_121 で CTA スコープ TMA 自体は機能しているにもかかわらず
-//! クラスタスコープ固有の要因（クラスタ launch のサポート状況等）だけで
-//! 失敗し、「TMA は sm_121 で使えない」と誤って記録して B-12〜B-14 を
-//! 不当にブロックしうる（イシュー #483 PR #634 cursor[bot] レビュー
-//! 指摘）。そのため本ファイルは [`TMA_PROBE_KERNEL`]（`shared::cluster`）
-//! と [`TMA_PROBE_KERNEL_CTA`]（`shared::cta`）の両方を独立に
-//! コンパイル・実行 probe し、結果を variant 別に記録する。
-//!
-//! ## 実機前提・検証状態
-//!
-//! `tests/tensor_core_real_device.rs`・`kernels_mma.rs` と同じ規約に従う:
-//! 両テストとも `#[ignore]` 分離（DGX Spark GB10 等 sm_121 実機必須）で、
-//! CUDA デバイス・NVRTC が利用できない環境では `.expect` により失敗を
-//! 顕在化させる（silent green を許さない）。**#1574 の GB10 実機実測で
-//! `tma_nvrtc_compile_probe`／`tma_execution_probe`／
-//! `tma_execution_probe_cta` は実行成功を確認済み**であり、本ファイル
-//! 冒頭コメントが以前述べていた「実機コンパイル・実行を一度も通過して
-//! いない」という記述は陳腐化している（`docs/backend-cuda-tma-gemm-load-design.md`
-//! §9 の申し送りを受け、イシュー #1975 で本文を是正した）。本プローブの
-//! `CUtensorMap` typedef・座標系（要素座標・内側次元先行）・OOB fill・
-//! swizzle 契約は、`crate::kernels_tiled_pipeline`「TMA」節（Stage 1・
-//! 64×64 pipeline・shared::cta の opt-in 実装）の設計前提として踏襲
-//! している。Stage 1 本体の実機実測・意味論プローブ（座標系・部分 OOB
-//! box・`B64` swizzle の smem 物理配置観測）は後続イシュー #1976 へ
-//! 引き継ぐ。
-//!
-//! ## 依存・A03 対応
-//!
-//! `cuTensorMapEncodeTiled`（`cudarc::driver::sys`）は cudarc 0.19.8 の
-//! 既存 API であり新規依存の追加ではない（`.claude/rules/deps-policy.md`。
-//! `cuda-13000` feature で既に有効）。カーネルソースはコンパイル時定数
-//! （`&'static str`）のみとし外部入力を連結しない（`nvrtc.rs` の A03
-//! 契約を踏襲。`.claude/rules/security.md`）。
-//!
-//! 接続情報・実ホスト名は本ファイルに一切記載しない
-//! (`.claude/rules/security.md`・`docs/real-hardware-verification-env.md`)。
+//! 全テスト `#[ignore]`（sm_121 実機必須）。デバイス・NVRTC が無ければ `.expect` で
+//! 失敗させる（silent green 禁止）。GB10 実機で 3 テストの実行成功を確認済み。
+//! Stage 1 本体の実機実測・意味論プローブ（座標系・部分 OOB box・`B64` swizzle の
+//! smem 配置）は未対応（#1976）。接続情報・実ホスト名は記載しない。
 
 use std::ffi::c_void;
 
@@ -82,46 +32,31 @@ use fandhe_ai_backend_cuda::CudaDevice;
 
 /// [`tma_nvrtc_compile_probe`]・[`tma_execution_probe`]・
 /// [`tma_execution_probe_cta`] が共通で試す arch の優先順位付きリスト
-/// （#483 受け入れ基準の判定基準「`compute_121` または
-/// `compute_121a`/`compute_121f` でコンパイル・実行成功」に対応）。
+/// （判定基準: `compute_121` または `compute_121a`/`compute_121f` で
+/// コンパイル・実行成功）。
 ///
-/// コンパイルプローブと実行プローブで別々に arch リストを持つと、
-/// 一方だけ更新してもう一方が古いまま残るドリフト（PR #634 codex-review
-/// 指摘: 実行プローブが `compute_121` 固定で代替 arch のみ成功する環境の
-/// 実行可能性を検証できない）が再発しうるため、単一の const へ集約する。
+/// コンパイルプローブと実行プローブで別々に arch リストを持つと、一方だけ更新
+/// されるドリフトが起きうるため、単一の const へ集約する。
 const PROBE_ARCHS: [&str; 3] = ["compute_121", "compute_121a", "compute_121f"];
 
 /// TMA プローブの最小 inline PTX カーネル（NVRTC 向け）。`shared::cluster`
-/// スコープ版（[`TMA_PROBE_KERNEL_CTA`] は `shared::cta` スコープ版。
-/// 本ファイル冒頭コメント「cluster / cta 両スコープを probe する理由」
-/// 参照）。
+/// スコープ版（`shared::cta` 版は [`TMA_PROBE_KERNEL_CTA`]）。
 ///
-/// `cuda_runtime.h`/`cuda.h` は NVRTC に同梱されないため（`nvrtc.rs`・
-/// `kernels_mma.rs` と同じ制約）、`CUtensorMap` はホスト側
-/// （`cudarc::driver::sys::CUtensorMap`。`opaque: [u64; 16]`・
-/// `#[repr(align(128))]`。`cuda-13000` feature 下の実測値。cudarc-0.19.8
-/// `src/driver/sys/mod.rs:7314-7320` で確認済み。`align(64)` 版は
-/// `cuda-12xxx` feature 用の別定義であり本リポジトリでは使わない）と
+/// `cuda.h` は NVRTC に同梱されないため、`CUtensorMap` はホスト側
+/// （`cudarc::driver::sys::CUtensorMap`・`align(128)`・`cuda-13000` feature）と
 /// バイトレイアウトが一致する手書き typedef で代替する。
 ///
-/// 手順（1 スレッドが代表して実行し、残りは `__syncthreads()` で合流する
-/// 一般的な TMA パターン）:
-/// 1. `mbarrier.init.shared::cta.b64`（期待到着数 1）
-/// 2. `fence.proxy.async.shared::cta`（init の可視化）
-/// 3. `mbarrier.arrive.expect_tx.shared::cta.b64`（転送予定バイト数を予約）
-/// 4. `cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes`
-///    （global の `(0,0)` タイル 1 枚を shared へ非同期転送）
-/// 5. `mbarrier.try_wait.parity.shared::cta.b64` のポーリングループ
-/// 6. `fence.proxy.async.shared::cta`（転送データの可視化）
-/// 7. 全スレッドで `__syncthreads()` に合流後、shared→out の書き戻し
-///    （REQ-8: `tid < TILE_ELEMS && tid < out_len` の手動境界チェック付き。
-///    `.claude/rules/coding-rust.md`「カーネル実装の境界検査」）
+/// 手順（1 スレッドが代表して実行し、残りは `__syncthreads()` で合流）:
+/// 1. `mbarrier.init.shared::cta.b64`（期待到着数 1）→ `fence.proxy.async.shared::cta`
+/// 2. `mbarrier.arrive.expect_tx.shared::cta.b64`（転送予定バイト数を予約）
+/// 3. `cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes`
+///    （global の `(0,0)` タイル 1 枚を shared へ転送）
+/// 4. `mbarrier.try_wait.parity.shared::cta.b64` のポーリング → `fence.proxy.async.shared::cta`
+/// 5. `__syncthreads()` 後に shared→out を書き戻す（`tid < TILE_ELEMS && tid < out_len` の
+///    手動境界チェック付き。`.claude/rules/coding-rust.md`「カーネル実装の境界検査」）
 ///
-/// `shared::cluster` 修飾子はクラスタ起動（`cuLaunchKernelEx` +
-/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`）を要求するため、ホスト側
-/// ([`tma_execution_probe`]) はクラスタ次元 `(1,1,1)` を明示指定する
-/// （クラスタサイズ 1 でも `cuLaunchKernel`〈非 Ex 版〉ではなく
-/// `cuLaunchKernelEx` 経由が必要という前提のもとでの選択。実機未検証）。
+/// `shared::cluster` はクラスタ起動を要求するため、ホスト側（[`tma_execution_probe`]）は
+/// `cuLaunchKernelEx` でクラスタ次元 `(1,1,1)` を明示指定する。
 const TMA_PROBE_KERNEL: &str = r#"
 // `cudarc::driver::sys::CUtensorMap`（`cuda-13000` feature）は
 // `#[repr(align(128))]`（本ファイル冒頭コメント参照）。ここでのズレは
@@ -404,22 +339,16 @@ fn probe_compile(
 }
 
 /// [`tma_execution_probe`]・[`tma_execution_probe_cta`] が実行対象の arch を
-/// 選ぶための共通ロジック（PR #634 codex-review 指摘対応）。
+/// 選ぶための共通ロジック。
 ///
-/// [`PROBE_ARCHS`] を優先順位（`compute_121` → `compute_121a` →
-/// `compute_121f`）どおりに試し、最初にコンパイル成功した arch を返す。
-/// `compute_121` が拒否され代替 arch のみが成功する環境でも、その arch で
-/// 実行可能性を検証できるようにする（#483 受け入れ基準の判定基準
-/// 「`compute_121` または `compute_121a`/`compute_121f` でコンパイル・実行
-/// 成功」に対応。本ファイル冒頭コメント「cluster / cta 両スコープを probe
-/// する理由」と同じ動機）。
+/// [`PROBE_ARCHS`] を優先順位（`compute_121` → `compute_121a` → `compute_121f`）
+/// どおりに試し、最初にコンパイル成功した arch を返す。`compute_121` が拒否され
+/// 代替 arch のみ成功する環境でも、その arch で実行可能性を検証できる。
 ///
 /// 全 arch が失敗した場合は [`tma_nvrtc_compile_probe`] と同じ
-/// `variant=… arch=… result=failure detail=…` 形式で各 arch の失敗を記録
-/// してから、全エラーメッセージを連結した理由で `panic` する（実行プローブ
-/// 単独で見ても、どの arch が何のエラーで拒否されたか
-/// `docs/cuda-tensor-core-design.md` の記録表へ転記できるようにするため。
-/// silent green を許さない方針は変えない）。
+/// `variant=… arch=… result=failure detail=…` 形式で各 arch の失敗を記録してから、
+/// 全エラーメッセージを連結した理由で `panic` する（実行プローブ単独でも、どの arch が
+/// 何のエラーで拒否されたかを記録表へ転記でき、silent green を許さない）。
 fn select_compiling_arch(variant: &'static str, kernel_src: &'static str) -> &'static str {
     let mut failures: Vec<String> = Vec::new();
     for arch in PROBE_ARCHS {
@@ -446,7 +375,7 @@ fn select_compiling_arch(variant: &'static str, kernel_src: &'static str) -> &'s
     );
 }
 
-/// コンパイルプローブ本体（#483 受け入れ基準 1・2）。
+/// コンパイルプローブ本体。
 ///
 /// `compute_121`／`compute_121a`／`compute_121f` の 3 arch × cluster/cta
 /// の 2 opcode スコープ（本ファイル冒頭コメント「cluster / cta 両スコープ
@@ -525,7 +454,7 @@ struct TensorMapArg(CUtensorMap);
 // あり、Rust 側では解釈せずそのまま右から左へ受け渡すのみ。
 unsafe impl cudarc::driver::DeviceRepr for TensorMapArg {}
 
-/// TMA 実行プローブ本体（#483 受け入れ基準 1）。
+/// TMA 実行プローブ本体（cluster スコープ版）。
 ///
 /// [`select_compiling_arch`] で [`PROBE_ARCHS`]（`compute_121` →
 /// `compute_121a` → `compute_121f`）を順に試し、最初にコンパイル成功した
@@ -535,8 +464,7 @@ unsafe impl cudarc::driver::DeviceRepr for TensorMapArg {}
 /// ソース領域とのビット等値比較で検証する（純粋コピーのため許容誤差の
 /// 概念を持ち込まない = tolerance 変更なしの共通契約と整合。
 /// `.claude/rules/coding-rust.md`）。`compute_121` 固定だと、`compute_121`
-/// が拒否され代替 arch のみ成功する環境で実行可能性を確認できない
-/// （PR #634 codex-review 指摘対応）。
+/// が拒否され代替 arch のみ成功する環境で実行可能性を確認できない。
 ///
 /// [`PROBE_ARCHS`] 全 arch でコンパイルが失敗した場合は実行を試みず
 /// [`select_compiling_arch`] 内の `panic` で失敗を顕在化させる
@@ -742,28 +670,20 @@ fn tma_execution_probe() {
     unsafe { cudarc::driver::result::module::unload(cu_module) }.ok();
 }
 
-/// TMA 実行プローブ本体（cta スコープ版。#483 受け入れ基準 1・PR #634
-/// cursor[bot] レビュー指摘対応）。
+/// TMA 実行プローブ本体（cta スコープ版）。
 ///
-/// [`tma_execution_probe`]（`shared::cluster` スコープ・[`TMA_PROBE_KERNEL`]）
-/// と対になる `shared::cta` スコープ版で、[`TMA_PROBE_KERNEL_CTA`] を
-/// [`select_compiling_arch`] で [`PROBE_ARCHS`] から選んだ arch でロードし
-/// 同じ 64x64 → 16x16 タイル転送・ビット等値比較を行う（本ファイル冒頭
-/// コメント「cluster / cta 両スコープを probe する理由」参照）。
-/// `compute_121` 固定だと、`compute_121` が拒否され代替 arch のみ成功する
-/// 環境で実行可能性を確認できない（[`tma_execution_probe`] と同じ理由。
-/// PR #634 codex-review 指摘対応）。`shared::cta` はクラスタ起動を要求しない
-/// ため、[`tma_execution_probe`] のように raw `cuLaunchKernelEx` を使う必要
-/// はなく `cudarc::driver::result::launch_kernel`（`cuLaunchKernel` の薄い
-/// ラッパー）で起動する。ただし `cudarc::driver::safe::CudaModule` は
-/// 依然として raw `CUfunction` を公開しないため、モジュールロード自体は
-/// [`tma_execution_probe`] と同じ `cudarc::driver::result::module` 経路を
-/// 使う。
+/// [`tma_execution_probe`]（`shared::cluster`・[`TMA_PROBE_KERNEL`]）と対になる
+/// `shared::cta` 版。[`TMA_PROBE_KERNEL_CTA`] を [`select_compiling_arch`] が
+/// [`PROBE_ARCHS`] から選んだ arch でロードし、同じ 64x64 → 16x16 タイル転送・
+/// ビット等値比較を行う。`compute_121` 固定だと代替 arch のみ成功する環境で
+/// 実行可能性を確認できないため、arch は選択式にする。
+/// `shared::cta` はクラスタ起動が不要なので `cudarc::driver::result::launch_kernel`
+/// で起動する。`CudaModule` は raw `CUfunction` を公開しないため、ロードは
+/// [`tma_execution_probe`] と同じ `cudarc::driver::result::module` 経路を使う。
 ///
-/// [`PROBE_ARCHS`] 全 arch でコンパイルが失敗した場合は実行を試みず
-/// [`select_compiling_arch`] 内の `panic` で失敗を顕在化させる
-/// （[`tma_execution_probe`] と同じ方針。コンパイルプローブが失敗を記録した
-/// 環境で実行プローブだけ silent green になることを避ける）。
+/// [`PROBE_ARCHS`] 全 arch でコンパイルが失敗したら実行せず、[`select_compiling_arch`]
+/// 内の `panic` で失敗させる（コンパイル失敗の環境で実行プローブだけ silent green に
+/// なるのを避ける）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、sm_121）必須。実測記録は docs/cuda-tensor-core-design.md「TMA sm_121 プローブ」節"]
 fn tma_execution_probe_cta() {

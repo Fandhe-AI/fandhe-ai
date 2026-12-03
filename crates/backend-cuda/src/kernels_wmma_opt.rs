@@ -325,10 +325,9 @@ impl RenderedWmmaF16OptKernel {
     }
 }
 
-/// [`RenderedWmmaTf32OptKernel::compile`] が返す、TF32 opt カーネル専用の
-/// コンパイル済み `CudaFunction` と展開元 [`WmmaOptKernelConfig`] を
-/// 不可分に束ねた descriptor（PR #643 codex-review 再々々々々指摘〈P0〉
-/// への対応。`kernels_mma::CompiledMmaKernel` と同じ設計）。
+/// [`RenderedWmmaTf32OptKernel::compile`] が返す、TF32 opt カーネル専用のコンパイル済み
+/// `CudaFunction` と展開元 [`WmmaOptKernelConfig`] を不可分に束ねた descriptor
+/// （`kernels_mma::CompiledMmaKernel` と同じ設計）。
 ///
 /// フィールドは非公開。`func` を取り出す・あるいは検証を経ずに起動できる
 /// 公開経路は一切存在しない。唯一の起動経路 [`Self::launch_tf32`] は、
@@ -345,26 +344,18 @@ pub struct CompiledWmmaTf32OptKernel {
 }
 
 impl CompiledWmmaTf32OptKernel {
-    /// 検証済み shape でのみ起動できる、TF32 WMMA opt カーネルの
-    /// `CudaFunction` へアクセスする唯一の公開経路（`CompiledWmmaTf32OptKernel`
-    /// ドキュメンテーションコメント参照）。手順は
+    /// 検証済み shape でのみ起動できる、TF32 WMMA opt カーネルの `CudaFunction` へアクセスする
+    /// 唯一の公開経路（`CompiledWmmaTf32OptKernel` の doc 参照）。手順は
     /// `kernels_mma::CompiledMmaKernel::launch_f16` と同じ: (1)
-    /// [`WmmaOptKernelConfig::validate_launch_shape`]、(2)
-    /// `gemm.rs::validate_gemm_dims`／`validate_output_len`、(3)
-    /// [`Self::validate_grid_bounds`]、を経てから初めて
-    /// [`WmmaOptKernelConfig::launch_config`] が導出した `LaunchConfig` で
-    /// `self.func` を起動する。バッファ型は `f32`（TF32 は f32 表現上の
-    /// テンソルコア丸めであり、ホスト側バッファは f32 のまま。
-    /// `gemm.rs::CudaGemm::launch_wmma_tf32` と同じ契約）。
-    /// no-op 形状（`m==0 || n==0`）は 0 次元 grid のドライバ拒否を避けるため
-    /// カーネル起動前に早期 return する（`kernels_mma::CompiledMmaKernel::launch_f16`
-    /// と同じ根拠・同じ位置づけ。PR #643 codex-review P2 指摘への対応）。
-    /// この経路では `c_dev` を一切書き換えない（`validate_output_len` が
-    /// `c_dev.len() == m*n == 0` を既に保証しているため要素自体が存在せず、
-    /// 「ゼロ初期化して返す」責務を持たない契約。`kernels_mma::CompiledMmaKernel::launch_f16`
-    /// ドキュメンテーションコメントと同じ理由。`k==0`〈`m`/`n` は非ゼロ〉は
-    /// 本 no-op 判定の対象外で、呼び出し元側 API の `k==0` 早期 return が
-    /// 別途担う責務）。
+    /// [`WmmaOptKernelConfig::validate_launch_shape`]、(2) `gemm.rs::validate_gemm_dims`／
+    /// `validate_output_len`、(3) [`Self::validate_grid_bounds`] を経てから、
+    /// [`WmmaOptKernelConfig::launch_config`] が導出した `LaunchConfig` で `self.func` を起動する。
+    /// バッファ型は `f32`（TF32 は f32 表現上のテンソルコア丸めで、ホスト側バッファは f32 のまま。
+    /// `gemm.rs::CudaGemm::launch_wmma_tf32` と同じ契約）。no-op 形状（`m==0 || n==0`）は
+    /// 0 次元 grid のドライバ拒否を避けるためカーネル起動前に早期 return し、`c_dev` を書き換えない
+    /// （`validate_output_len` が `c_dev.len() == m*n == 0` を保証済みで、「ゼロ初期化して返す」
+    /// 責務を持たない）。`k==0`〈`m`/`n` は非ゼロ〉はこの判定の対象外で、呼び出し元 API の
+    /// `k==0` 早期 return が担う。
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn launch_tf32(
         &self,
@@ -440,23 +431,15 @@ impl CompiledWmmaTf32OptKernel {
         Ok(())
     }
 
-    /// K タイル反復のインデックス算術（カーネル内 `t * WMMA_TF32_OPT_K_TILE
-    /// + lc` の `int` 算術。`t` はタイル番号〈最大 `num_k_tiles - 1`〉、
-    /// `lc` はタイル内オフセット〈最大 `k_tile - 1`〉）がオーバーフロー
-    /// しないことを検証する（codex-review 指摘・PR #643 再レビュー。
-    /// `gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、こちらは
-    /// `kernels_wmma_opt::WMMA_TF32_OPT_K_TILE` 固定ではなく本
-    /// `cfg.k_tile`〈テンプレート展開元のタイル値。イシュー #516 で
-    /// `k_tile` が可変になったため一般化が必須〉で計算する）。
+    /// K タイル反復のインデックス算術（カーネル内 `t * WMMA_TF32_OPT_K_TILE + lc` の `int` 算術。
+    /// `t` はタイル番号〈最大 `num_k_tiles - 1`〉、`lc` はタイル内オフセット〈最大 `k_tile - 1`〉）が
+    /// オーバーフローしないことを検証する（`gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、
+    /// 固定値ではなく本 `cfg.k_tile`〈テンプレート展開元のタイル値〉で計算する）。
     ///
-    /// 実際にカーネルが計算しうる最大インデックスは `ceil(k / k_tile) *
-    /// k_tile - 1`（`k == 0` のときは計算自体が発生しないため 0）であり、
-    /// これが `i32::MAX` を超えると当該算術が i32 の範囲でオーバーフローしうる
-    /// （符号付きオーバーフロー後に境界ガード式 `gk < DIM_K` が誤って
-    /// 成立し REQ-8 の境界チェックを迂回しうるため P0）。
-    /// `validate_wmma_tf32_opt_config` は `k_tile` が 8 の倍数であること
-    /// 等は検査するが、`k` との組合せによる算術オーバーフローは起動時の
-    /// `k` に依存するためここで検査する。
+    /// カーネルが計算しうる最大インデックスは `ceil(k / k_tile) * k_tile - 1`（`k == 0` では計算自体が
+    /// 発生しないため 0）で、これが `i32::MAX` を超えると符号付きオーバーフロー後に境界ガード式
+    /// `gk < DIM_K` が誤って成立し REQ-8 の境界チェックを迂回しうる。`validate_wmma_tf32_opt_config`
+    /// は `k` との組合せを検査しないため、起動時の `k` に依存する本メソッドで検査する。
     fn validate_k_tile_bound(&self, k: u32) -> Result<(), CudaError> {
         validate_wmma_opt_k_tile_bound(k, self.cfg.k_tile)
     }
@@ -542,13 +525,11 @@ impl CompiledWmmaF16OptKernel {
         Ok(())
     }
 
-    /// K タイル反復のインデックス添字が i32 でオーバーフローしないことを
-    /// 検証する（[`CompiledWmmaTf32OptKernel::validate_k_tile_bound`] と
-    /// 同型・同じ理由。codex-review 指摘・PR #643 再レビュー: TF32 経路のみ
-    /// この検査が入っており f16 経路が欠けていたため、起動前に fail-closed
-    /// で拒否する）。カーネル内の該当算術は本ファイルのテンプレート
-    /// `k_base_next = (t + 1) * WMMA_F16_OPT_K_TILE`（`WMMA_F16_OPT_K_TILE`
-    /// は本 `cfg.k_tile` の展開元）と同型。
+    /// K タイル反復のインデックス添字が i32 でオーバーフローしないことを検証する
+    /// （[`CompiledWmmaTf32OptKernel::validate_k_tile_bound`] と同型・同じ理由。起動前に
+    /// fail-closed で拒否する）。カーネル内の該当算術は本ファイルのテンプレート
+    /// `k_base_next = (t + 1) * WMMA_F16_OPT_K_TILE`（`WMMA_F16_OPT_K_TILE` は本 `cfg.k_tile`
+    /// の展開元）と同型。
     fn validate_k_tile_bound(&self, k: u32) -> Result<(), CudaError> {
         validate_wmma_opt_k_tile_bound(k, self.cfg.k_tile)
     }
@@ -592,12 +573,10 @@ fn validate_wmma_tf32_opt_config(cfg: &WmmaOptKernelConfig) -> Result<(), CudaEr
         )));
     }
 
-    // codex-review 指摘・PR #643 再レビュー: `k_tile`/`block_n` は直前まで
-    // 「非ゼロ」「WARP_TILE/FRAG_K の倍数」のみを検査しており上限は無いため、
-    // 極端な非既定構成（例: `u32::MAX` 近傍）では通常加算がオーバーフロー
-    // しうる（debug では panic、release では wrap して以降の smem 判定が
-    // 誤る）。fail-closed 検証契約（本ファイル冒頭）に従い `checked_add`
-    // で明示的に拒否する。
+    // `k_tile`/`block_n` は「非ゼロ」「WARP_TILE/FRAG_K の倍数」のみ検査済みで上限は無く、
+    // 極端な非既定構成（例: `u32::MAX` 近傍）では通常加算がオーバーフローしうる（debug では
+    // panic、release では wrap して以降の smem 判定が誤る）。fail-closed 検証契約
+    // （本ファイル冒頭）に従い `checked_add` で明示的に拒否する。
     let a_pad = cfg
         .k_tile
         .checked_add(4)
@@ -647,28 +626,20 @@ fn validate_wmma_tf32_opt_config(cfg: &WmmaOptKernelConfig) -> Result<(), CudaEr
     Ok(())
 }
 
-/// [`CompiledWmmaTf32OptKernel::launch_tf32`]／[`CompiledWmmaF16OptKernel::launch_f16`]
-/// の起動前検査の一部として呼ばれる、K タイル反復のインデックス算術
-/// （カーネル内 `t * k_tile + lc` の `int` 算術。`t` はタイル番号〈最大
-/// `num_k_tiles - 1`〉、`lc` はタイル内オフセット〈最大 `k_tile - 1`〉）が
-/// i32 の範囲でオーバーフローしない純粋関数（`self` を要求しないため
-/// device 実機なしで単体テスト可能。codex-review 指摘・PR #643 再レビュー）。
-/// TF32 opt（`WMMA_TF32_OPT_K_TILE` 展開元）・f16 opt（`WMMA_F16_OPT_K_TILE`
-/// 展開元）の双方が同一のタイル反復算術（本ファイル冒頭のカーネルソース
-/// テンプレート `k_base_next = (t + 1) * {k_tile}` 参照）を持つため共有する。
+/// [`CompiledWmmaTf32OptKernel::launch_tf32`]／[`CompiledWmmaF16OptKernel::launch_f16`] の
+/// 起動前検査で呼ばれる、K タイル反復のインデックス算術（カーネル内 `t * k_tile + lc` の
+/// `int` 算術。`t` はタイル番号〈最大 `num_k_tiles - 1`〉、`lc` はタイル内オフセット
+/// 〈最大 `k_tile - 1`〉）が i32 の範囲でオーバーフローしない純粋関数（`self` 不要で device 実機
+/// なしに単体テストできる）。TF32 opt・f16 opt が同一のタイル反復算術
+/// （テンプレート `k_base_next = (t + 1) * {k_tile}`）を持つため共有する。
 ///
-/// `gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、こちらは
-/// `kernels_wmma_opt::WMMA_TF32_OPT_K_TILE` 固定ではなく引数 `k_tile`
-/// 〈テンプレート展開元のタイル値。イシュー #516 で `k_tile` が可変に
-/// なったため一般化が必須〉で計算する。実際にカーネルが計算しうる最大
-/// インデックスは `ceil(k / k_tile) * k_tile - 1`（`k == 0` のときは
-/// 計算自体が発生しないため 0）であり、これが `i32::MAX` を超えると
-/// 当該算術が i32 の範囲でオーバーフローしうる（符号付きオーバーフロー
-/// 後に境界ガード式 `gk < DIM_K` が誤って成立し REQ-8 の境界チェックを
-/// 迂回しうるため P0）。`validate_wmma_tf32_opt_config`／
-/// `validate_wmma_f16_opt_config` は `k_tile` が 8 の倍数であること等は
-/// 検査するが、`k` との組合せによる算術オーバーフローは起動時の `k` に
-/// 依存するためここで検査する。
+/// `gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、`k_tile` は固定値ではなく引数
+/// （テンプレート展開元のタイル値）で計算する。カーネルが計算しうる最大インデックスは
+/// `ceil(k / k_tile) * k_tile - 1`（`k == 0` では計算自体が発生しないため 0）で、これが
+/// `i32::MAX` を超えると符号付きオーバーフロー後に境界ガード式 `gk < DIM_K` が誤って成立し、
+/// REQ-8 の境界チェックを迂回しうる。`validate_wmma_tf32_opt_config`／
+/// `validate_wmma_f16_opt_config` は `k` との組合せを検査しないため、起動時の `k` に依存する
+/// 本関数で検査する。
 fn validate_wmma_opt_k_tile_bound(k: u32, k_tile: u32) -> Result<(), CudaError> {
     let tile = k_tile as u64;
     let max_computed_index = if k == 0 {
@@ -1006,8 +977,7 @@ const _: () = assert!(
 /// と同じ根拠）。cp.async の 16 バイト転送粒度は f32 4 要素のため、
 /// パディング幅も 4 要素の倍数である必要がある（下記 const アサーション）。
 /// [`WmmaTf32StagedKernelConfig::default_tf32_staged`] の `a_pad` 既定値の
-/// 唯一の真実源（イシュー #743 でパディングを config フィールド化した後も、
-/// 本番経路が展開する値そのものは本定数のまま変更していない）。
+/// 唯一の真実源（本番経路が展開する値そのもの）。
 #[allow(dead_code)]
 pub const WMMA_TF32_STAGED_A_PAD: u32 = WMMA_TF32_STAGED_K_TILE + 4;
 
@@ -1016,31 +986,21 @@ pub const WMMA_TF32_STAGED_A_PAD: u32 = WMMA_TF32_STAGED_K_TILE + 4;
 /// [`WmmaTf32StagedKernelConfig::default_tf32_staged`] の `b_pad` 既定値の
 /// 唯一の真実源。
 ///
-/// # イシュー #743: SMEM バンクコンフリクト解析（既定値は未変更）
+/// # SMEM バンクコンフリクト解析（既定値は未変更）
 ///
-/// 実機 ncu 計測（2026-08-19・GB10）で TF32 staged 経路の
-/// `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` が
-/// M=N=K=2048 で 8.53M、4096 で 67.5M 検出された。理論解析
-/// （PTX ISA `mma.m16n8k8.tf32` フラグメントの lane→(row,col) 対応を
-/// `wmma::load_matrix_sync` の row_major 読み出しへ適用したモデル。
-/// [`wmma_tf32_staged_b_fragment_ld_wavefronts`]／
-/// [`wmma_tf32_staged_a_fragment_ld_wavefronts`] が同モデルを実装し値を
-/// 固定する）によれば、本定数の 68（`BLOCK_N + 4`）は B フラグメント
-/// ロード 1 命令あたり 2-way バンクコンフリクト（余剰 wavefront 1）を
-/// 生み、この余剰が ncu 実測値（4096 で ≈67M 命令 × 余剰 1 ≒ 67.5M）と
-/// ほぼ一致する。`B_PAD mod 32 ∈ {8, 24}`（例: 72 = `BLOCK_N + 8`）を
-/// 満たすと 32 バンクを完全被覆しコンフリクトが理論上ゼロになる一方、
-/// A 側（本ファイル [`WMMA_TF32_STAGED_A_PAD`] = 20）は既にコンフリクト
-/// フリーである（詳細な位相計算・定量突合・SMEM/occupancy 影響・XOR
-/// swizzle 不採用理由は
-/// `docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md` を参照）。
+/// 実機 ncu 計測（GB10）で TF32 staged 経路の `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`
+/// が M=N=K=4096 で 67.5M 検出された。理論解析（PTX ISA `mma.m16n8k8.tf32` フラグメントの
+/// lane→(row,col) 対応を `wmma::load_matrix_sync` の row_major 読み出しへ適用したモデル。
+/// [`wmma_tf32_staged_b_fragment_ld_wavefronts`]／[`wmma_tf32_staged_a_fragment_ld_wavefronts`] が
+/// 実装し値を固定する）では、本定数の 68（`BLOCK_N + 4`）は B フラグメントロード 1 命令あたり
+/// 2-way バンクコンフリクト（余剰 wavefront 1）を生み、ncu 実測とほぼ一致する。
+/// `B_PAD mod 32 ∈ {8, 24}`（例: 72）なら理論上ゼロ。A 側（[`WMMA_TF32_STAGED_A_PAD`] = 20）は
+/// 既にコンフリクトフリー（位相計算・SMEM/occupancy 影響・XOR swizzle 不採用理由は
+/// `docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md`）。
 ///
-/// 本定数自体は実機 ncu で「ld 有意減少・TFLOPS 非劣化・parity 全 pass・
-/// bit 一致」を確認できるまで **68 のまま変更しない**（実装計画 §1・
-/// #497/#499/#741/#742 と同じ「未計測の間は採用済みとして扱わない」判断。
-/// 変更する場合は本定数 1 行の書き換えで済む設計とするため、パディング幅
-/// 自体は [`WmmaTf32StagedKernelConfig`] の `a_pad`/`b_pad` フィールドへ
-/// config 化してある）。
+/// 実機 ncu で「ld 有意減少・TFLOPS 非劣化・parity 全 pass・bit 一致」を確認できるまで
+/// **68 のまま変更しない**（未計測の間は採用済みとして扱わない）。パディング幅自体は
+/// [`WmmaTf32StagedKernelConfig`] の `a_pad`/`b_pad` で config 化してある。
 #[allow(dead_code)]
 pub const WMMA_TF32_STAGED_B_PAD: u32 = WMMA_TF32_STAGED_BLOCK_N + 4;
 
@@ -1064,67 +1024,26 @@ static WMMA_TF32_F32_STAGED_SOURCE: LazyLock<String> = LazyLock::new(|| {
     render_wmma_tf32_staged_unchecked(&WmmaTf32StagedKernelConfig::default_tf32_staged())
 });
 
-/// TF32 opt-staged カーネル（[`wmma_tf32_f32_staged_source`]）のブロック
-/// 原点（`block_row_base`／`block_col_base`）を、イシュー #499（f16 経路。
-/// `kernels_mma.rs::mma_f16_source_with_swizzle`）と同一設計の
-/// threadblock swizzle remap へ置換した変種ソースを生成する（イシュー
-/// #741）。
+/// TF32 opt-staged カーネル（[`wmma_tf32_f32_staged_source`]）のブロック原点を、f16 経路
+/// （`kernels_mma.rs::mma_f16_source_with_swizzle`）と同一設計の threadblock swizzle remap へ
+/// 置換した変種ソースを生成する。
 ///
-/// # 背景（イシュー #741）
+/// M=N=K=4096 の TF32 opt-staged 経路は L2 hit rate が 96.77%→76.51% へ崩壊する
+/// （`docs/perf/cuda-gemm-bottleneck-diagnosis.md`）。f16 経路の同型対策は 4096 で約 1.60 倍
+/// （`docs/perf/cuda-gemm-swizzle-ab.md`）。remap は `mma_f16_source_with_swizzle` の式を
+/// ブロックタイル幅向けに転用したもので、`swizzle.rs::swizzled_block_idx` と単一の設計を共有する
+/// （ホスト側参照実装との不一致は本ファイル `tests` モジュールが機械検出する）。
+/// グリッド軸は staged の launch config（`grid_dim = (n.div_ceil(block_n), m.div_ceil(block_m), 1)`）
+/// に合わせ `num_m_blocks = gridDim.y`・`num_n_blocks = gridDim.x` とする。
 ///
-/// ncu 実測（2026-08-19・GB10）で M=N=K=4096 時に TF32 opt-staged 経路の
-/// L2 hit rate が 96.77%→76.51% へ崩壊しており（`docs/perf/
-/// cuda-gemm-bottleneck-diagnosis.md`）、f16 経路で同型対策（#499）が
-/// 4096 で約 1.60 倍（`docs/perf/cuda-gemm-swizzle-ab.md` 実測記録）を
-/// 出したことから、TF32 staged 側にも同じ remap を横展開して A/B 計測
-/// する。remap 自体は `mma_f16_source_with_swizzle` の式をブロックタイル
-/// 幅（`WMMA_TF32_STAGED_BLOCK_M`/`_N`）向けに転用したもので、
-/// `swizzle.rs::swizzled_block_idx` と単一の設計を共有する（本関数と
-/// `swizzle.rs` のホスト側参照実装は独立実装のため、不一致は本ファイル
-/// `tests` モジュールが機械検出する。`swizzle.rs` 冒頭コメント参照）。
+/// 呼び出し元: `gemm.rs::CudaGemm::new`（feature 非依存）が SM 数実測時に fail-soft でこの変種を
+/// 追加コンパイルし、staged 分岐が形状ごとに `swizzle::should_apply_swizzle` で base／変種を選ぶ。
+/// `internal-diagnostics` 限定の `new_with_tf32_staged_swizzle`（明示幅の強制適用）からも呼ばれる。
+/// **`wmma_tf32_f32_staged_source()` 自体は変更しない**（`..._does_not_mutate_wmma_tf32_f32_staged_source` が回帰検査する）。
 ///
-/// # 呼び出し元
-///
-/// **イシュー #856（2026-08-22 GB10 実機 A/B・§7.4.1 サイズ条件付き新
-/// 基準で採用）で本番結線済み**: `gemm.rs::CudaGemm::new`（本番既定
-/// コンストラクタ・feature 非依存）が SM 数実測時に fail-soft でこの
-/// 変種を追加コンパイルし、`run_wmma_tf32`／`launch_wmma_tf32` の staged
-/// 分岐が形状ごとに `swizzle::should_apply_swizzle` で base／変種の
-/// いずれを起動するか判定する（`gemm.rs::CudaGemm::
-/// should_launch_wmma_tf32_staged_swizzle` 参照）。加えて
-/// `gemm.rs::CudaGemm::new_with_tf32_staged_swizzle`（`internal-diagnostics`
-/// feature ゲート・明示幅の強制適用診断入口）からも引き続き呼ばれる。
-/// `ops.rs`／`gemm_auto.rs` の経路選択自体（staged→opt→basic の 3 段
-/// フォールバック）は無変更。**`wmma_tf32_f32_staged_source()` 自体は変更しない**
-/// （`wmma_tf32_f32_staged_source_with_swizzle_does_not_mutate_wmma_tf32_f32_staged_source`
-/// が回帰検査する）。
-///
-/// # グリッド軸の対応
-///
-/// staged の launch config（[`WmmaTf32StagedKernelConfig::launch_config`]:
-/// `grid_dim = (n.div_ceil(block_n), m.div_ceil(block_m), 1)`）に合わせ
-/// `num_m_blocks = gridDim.y`・`num_n_blocks = gridDim.x` とする
-/// （f16 側 `mma_f16_source_with_swizzle` と同一の対応）。
-///
-/// # エラー契約
-///
-/// `group_width < 2` は `CudaError::InvalidShape` で拒否する
-/// （`group_width == 1` は恒等写像に等しく L2 再利用効果を持たない。
-/// `mma_f16_source_with_swizzle` と同じ判断）。
-///
-/// # セキュリティ（OWASP A03 インジェクション対策）
-///
-/// 任意のソース文字列・任意の書式文字列を受ける公開 API は作らない。
-/// 受理するのは `u32`（`group_width`）のみで、生成断片への埋め込みは
-/// 固定テンプレート文字列内の数値 `format!` のみに限定する
-/// （`mma_f16_source_with_swizzle` と同一契約）。
-///
-/// イシュー #856 追記: 旧 `#[allow(dead_code)]`（唯一の呼び出し元が
-/// `internal-diagnostics` feature 限定の `new_with_tf32_staged_swizzle`
-/// のみだった時期の対応）は、本番既定コンストラクタ `gemm.rs::
-/// CudaGemm::new`（feature 非依存）が SM 数実測時にこの関数を直接呼ぶ
-/// ようになったため撤去した（`cargo build` feature 指定なしでも呼び出し元
-/// が存在し dead-code lint は発火しない）。
+/// - エラー: `group_width < 2` は `CudaError::InvalidShape`（`group_width == 1` は恒等写像で効果なし）。
+/// - セキュリティ（OWASP A03）: 任意のソース文字列・書式文字列を受ける公開 API は作らない。受理するのは
+///   `u32`（`group_width`）のみで、埋め込みは固定テンプレート内の数値 `format!` のみに限定する。
 pub fn wmma_tf32_f32_staged_source_with_swizzle(
     group_width: u32,
 ) -> Result<String, crate::error::CudaError> {
@@ -1208,44 +1127,26 @@ pub fn wmma_tf32_f32_staged_source_with_swizzle(
     Ok(source.replacen(ANCHOR, &remap, 1))
 }
 
-/// [`WmmaTf32StagedKernelConfig::default_tf32_staged`] の `a_pad`/`b_pad`
-/// のみを差し替えた変種ソースを生成する（イシュー #743。
-/// [`wmma_tf32_f32_staged_source_with_swizzle`] と同じ「`CudaGemm::new` の
-/// `wmma_tf32_staged` スロットを差し替える opt-in 変種」設計）。
+/// [`WmmaTf32StagedKernelConfig::default_tf32_staged`] の `a_pad`/`b_pad` のみを差し替えた
+/// 変種ソースを生成する（[`wmma_tf32_f32_staged_source_with_swizzle`] と同じ
+/// 「`CudaGemm::new` の `wmma_tf32_staged` スロットを差し替える opt-in 変種」設計）。
 ///
-/// # 背景（イシュー #743）
-///
-/// `WMMA_TF32_STAGED_B_PAD`（既定 68 = `BLOCK_N + 4`）直下コメントの理論
-/// 解析どおり、B フラグメントロードは 2-way バンクコンフリクトを持ち、
-/// `b_pad mod 32 ∈ {8, 24}`（例: 72）で理論上ゼロになる。本関数は
-/// `a_pad`/`b_pad` のみを config 経由で差し替えたソースを生成し、
-/// `gemm.rs::CudaGemm::new_with_tf32_staged_pads` から実機 ncu A/B 計測
+/// `WMMA_TF32_STAGED_B_PAD`（既定 68 = `BLOCK_N + 4`）直下コメントの理論解析どおり、B フラグメント
+/// ロードは 2-way バンクコンフリクトを持ち、`b_pad mod 32 ∈ {8, 24}`（例: 72）で理論上ゼロになる。
+/// `gemm.rs::CudaGemm::new_with_tf32_staged_pads` が実機 ncu A/B 計測
 /// （`docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md`）に使う。
 ///
-/// パディングはタイルの行ストライドのみを変え、各要素の値・累積順序は
-/// 変えない（`as_tile`/`bs_tile` は依然として `WMMA_TF32_STAGED_K_TILE`/
-/// `WMMA_TF32_STAGED_BLOCK_N` 個の有効要素を保持し、パディング領域は
-/// 読み書きされない）。よって swizzle 変種と同じ論法で base との
-/// **bit 一致**を主張できる（`gemm.rs::
-/// wmma_tf32_staged_pad_variant_matches_base_bit_exact_output` 参照）。
+/// パディングはタイルの行ストライドのみを変え、各要素の値・累積順序は変えない（パディング領域は
+/// 読み書きされない）ため、swizzle 変種と同じ論法で base との **bit 一致**を主張できる
+/// （`gemm.rs::wmma_tf32_staged_pad_variant_matches_base_bit_exact_output` 参照）。
 ///
-/// # エラー契約
+/// - エラー: `a_pad`/`b_pad` の妥当性（`k_tile`/`block_n` 以上・4 要素倍数・SMEM 予算内）は
+///   [`validate_wmma_tf32_staged_config`] が fail-closed 検査する。
+/// - セキュリティ（OWASP A03）: [`wmma_tf32_f32_staged_source_with_swizzle`] と同じ契約
+///   （受理は `u32` 2 個のみ。埋め込みは固定テンプレート内の数値 `format!` のみ）。
 ///
-/// `a_pad`/`b_pad` の妥当性（`k_tile`/`block_n` 以上・4 要素倍数・SMEM
-/// 予算内）は [`validate_wmma_tf32_staged_config`] が fail-closed 検査する
-/// （`render_wmma_tf32_staged` と同じ経路）。
-///
-/// # セキュリティ（OWASP A03）
-///
-/// [`wmma_tf32_f32_staged_source_with_swizzle`] と同じ契約: 受理するのは
-/// `u32` 2 個のみで、生成断片への埋め込みは固定テンプレート文字列内の
-/// 数値 `format!`（`render_wmma_tf32_staged_header`）のみに限定する。
-///
-/// `#[allow(dead_code)]` について: 本番ビルド（`internal-diagnostics`
-/// feature 既定 off）からの唯一の呼び出し元
-/// `gemm.rs::CudaGemm::new_with_tf32_staged_pads` が同 feature でゲート
-/// されているため、`cargo build`（feature 指定なし）では呼び出し元が
-/// 存在せず dead-code lint が誤検出する（swizzle 版と同じパターン）。
+/// `#[allow(dead_code)]`: 唯一の呼び出し元 `gemm.rs::CudaGemm::new_with_tf32_staged_pads` が
+/// `internal-diagnostics` feature（既定 off）でゲートされ、feature なしのビルドでは dead-code lint が誤検出するため。
 #[allow(dead_code)]
 pub fn wmma_tf32_f32_staged_source_with_pads(
     a_pad: u32,
@@ -1405,8 +1306,7 @@ impl CompiledWmmaTf32StagedKernel {
     /// `gemm_mma.rs::CudaMmaGemm::launch`（`validate_mma_alignment` を
     /// 唯一のゲートとして起動前に必ず経由させる設計）と同じ
     /// 「起動 API 自体が fail-closed である」契約に揃えるため、経路選択
-    /// 側の判定に依存せずここでも検証する（Bugbot 指摘 PR #678 review
-    /// id 4945411529）。満たさない場合、cp.async の 16 バイト転送粒度が
+    /// 側の判定に依存せずここでも検証する。満たさない場合、cp.async の 16 バイト転送粒度が
     /// 要求するグローバル側整列を欠いたままカーネルを起動し、フォールト
     /// または silent corruption を招きうる。
     #[allow(dead_code, clippy::too_many_arguments)]
@@ -1491,34 +1391,25 @@ impl CompiledWmmaTf32StagedKernel {
     }
 }
 
-/// TF32 opt-staged カーネルの A/B フラグメントロード（イシュー #743）が
-/// 1 命令あたり要する SMEM バンク wavefront 数を理論モデルで算出する
-/// 共通ヘルパ。GPU 不要（純粋な整数演算）で `internal-diagnostics`
-/// feature 非依存に呼べるため、`#[cfg(test)]` 内のロック用テスト
-/// （`wmma_tf32_staged_b_pad_72_is_bank_conflict_free_and_68_is_two_way`）
-/// と `diagnostics` モジュール（計測 example・イシュー #743 §計測基盤）の
-/// 双方から参照する単一ソース。
+/// TF32 opt-staged カーネルの A/B フラグメントロードが 1 命令あたり要する SMEM バンク
+/// wavefront 数を理論モデルで算出する共通ヘルパ。GPU 不要の純粋な整数演算で
+/// `internal-diagnostics` feature 非依存に呼べるため、ロック用テスト
+/// （`wmma_tf32_staged_b_pad_72_is_bank_conflict_free_and_68_is_two_way`）と
+/// `diagnostics` モジュール（計測 example）の双方から参照する単一ソース。
 ///
 /// # モデルの前提（PTX ISA `mma.m16n8k8.tf32` フラグメントレイアウト）
 ///
-/// `wmma::load_matrix_sync` の実際の lowering は不透明だが、TF32
-/// `m16n16k8` は PTX `mma.m16n8k8.tf32` 相当の 32 レーン割り当て
-/// （groupID = lane/4, thread-in-group = lane%4）に従うと仮定し、
-/// row_major な `as_tile[..][A_PAD]`/`bs_tile[..][B_PAD]` からの 1 回の
-/// フラグメントロード命令が発行する 32 レーン分のシェアードメモリアクセス
-/// を次のようにモデル化する（32 バンク・4B/バンク・実装計画 §1.1(b)）:
+/// `wmma::load_matrix_sync` の実際の lowering は不透明だが、TF32 `m16n16k8` は PTX
+/// `mma.m16n8k8.tf32` 相当の 32 レーン割り当て（groupID = lane/4, thread-in-group = lane%4）
+/// に従うと仮定し、row_major な `as_tile[..][A_PAD]`/`bs_tile[..][B_PAD]` からの 1 回の
+/// フラグメントロード命令の 32 レーン分アクセスを次のようにモデル化する（32 バンク・4B/バンク）:
 ///
-/// - A（8 行 × 4 列、行ストライドが `a_pad`）: `bank(g, t) = (a_pad*g + t)
-///   mod 32`（g=0..8 が行、t=0..4 が列）
-/// - B（4 行 × 8 列、行ストライドが `b_pad`）: `bank(t, g) = (b_pad*t + g)
-///   mod 32`（t=0..4 が行、g=0..8 が列）
+/// - A（8 行 × 4 列、行ストライドが `a_pad`）: `bank(g, t) = (a_pad*g + t) mod 32`
+/// - B（4 行 × 8 列、行ストライドが `b_pad`）: `bank(t, g) = (b_pad*t + g) mod 32`
 ///
-/// wavefront 数は 32 バンクのうち最も競合したバンクへの多重度（同一
-/// サイクルで処理しきれず追加 wavefront を要する回数）。この
-/// lane→(row,col) 対応は WMMA lowering の実装詳細を保証するものではなく、
-/// あくまで実測 ncu 値との定量突合（本ファイル
-/// [`WMMA_TF32_STAGED_B_PAD`] ドキュメンテーションコメント参照）が
-/// 支持する仮説であるため、実機 ncu 実測が最終的な正である。
+/// wavefront 数は 32 バンクのうち最も競合したバンクへの多重度。この lane→(row,col) 対応は
+/// WMMA lowering の実装詳細を保証するものではなく、実測 ncu 値との定量突合
+/// （[`WMMA_TF32_STAGED_B_PAD`] の doc 参照）が支持する仮説であるため、実機 ncu 実測が最終的な正。
 fn wmma_tf32_staged_fragment_ld_wavefronts(pad: u32, outer_count: u32, inner_count: u32) -> u32 {
     const BANKS: usize = 32;
     let mut bank_hits = [0u32; BANKS];
@@ -1638,22 +1529,12 @@ fn validate_wmma_tf32_staged_config(cfg: &WmmaTf32StagedKernelConfig) -> Result<
             cfg.stages
         )));
     }
-    // `stages` の上限は SMEM 予算だけでは決まらない（codex-review 指摘:
-    // block_m/block_n/k_tile を小さくした構成では SMEM 予算内のまま stages
-    // を際限なく大きく取れてしまう）ため、別枠の上限検査が必要である。
-    //
-    // PR #678 Bugbot 指摘（Medium）: 当初の実装は「`cp.async.wait_group N`
-    // の N は PTX 上 0〜7 の即値レンジに制限される」という誤った ISA 上限
-    // を根拠に `stages <= 9` を要求していたが、この主張は誤りだった
-    // （LLVM NVPTX は `wait_group 8`／`16` 相当の即値も発行・検査しており、
-    // ISA 側に 0〜7 という固定上限は存在しない）。本リポ自身も同じ
-    // `wait_group (STAGES-2)` 段数一般形を使う `derive_pipeline_stages`
-    // （`nvrtc.rs`）で [`MAX_PIPELINE_STAGES`]（16）を段数の有効上限として
-    // 扱っており、7 という値はこの既存の合意と矛盾していた。誤った制約で
-    // SMEM に収まる正当な構成を fail-close 側で弾いてしまっていたため、
-    // 上限を [`MAX_PIPELINE_STAGES`] に統一する（レジスタ圧・命令数増加に
-    // 見合わない段数を弾くという本来の目的は維持しつつ、ISA 上の誤った
-    // 根拠を取り除く）。
+    // `stages` の上限は SMEM 予算だけでは決まらない（block_m/block_n/k_tile を小さくした
+    // 構成では SMEM 予算内のまま stages を際限なく大きく取れてしまう）ため、別枠の上限検査が
+    // 必要。上限は [`MAX_PIPELINE_STAGES`]（16）で、`wait_group (STAGES-2)` の段数一般形を使う
+    // `derive_pipeline_stages`（`nvrtc.rs`）と同じ値。ISA 側に 0〜7 という固定上限は無い
+    // （LLVM NVPTX は `wait_group 8`／`16` 相当の即値も発行する）。レジスタ圧・命令数増加に
+    // 見合わない段数だけを弾く。
     if cfg.stages > MAX_PIPELINE_STAGES {
         return Err(invalid(format!(
             "stages ({}) exceeds MAX_PIPELINE_STAGES ({MAX_PIPELINE_STAGES}); this upper bound \
@@ -2166,32 +2047,21 @@ impl CompiledWmmaTf32StagedDynKernel {
     }
 }
 
-/// [`render_wmma_tf32_staged_unchecked`]／[`wmma_tf32_f32_staged_source`]
-/// が結合するカーネル本体テンプレート。
+/// [`render_wmma_tf32_staged_unchecked`]／[`wmma_tf32_f32_staged_source`] が結合する
+/// カーネル本体テンプレート。
 ///
-/// `kernels_mma.rs::MMA_F16_BODY`（cp.async 3 ステージ・issue
-/// interleaving・ldmatrix 先読みダブルバッファ）の構造を、WMMA C++ API
-/// （`nvcuda::wmma`）の TF32 経路へそのまま移植したもの。差分は
-/// (1) グローバル→共有メモリのロード粒度が f16 8 要素/16B ではなく f32
-/// 4 要素/16B である点、(2) `ldmatrix` の代わりに `wmma::load_matrix_sync`
-/// を使い、ロード直後に `wmma::__float_to_tf32` による明示変換を適用する
-/// 点（既存 `WMMA_TF32_F32_OPT_BODY` と同一の数値契約。2 面バッファの
-/// どちらの呼び出しからもこの変換を経由するため、先読みバッファに変換
-/// 漏れが生じない）のみで、cp.async 段数管理・commit/wait 配置・issue
-/// interleaving の骨格は f16 版と同一の t/stage 添字算術を使う（正しさの
-/// 論証も同一。本ファイル [`WMMA_TF32_STAGED_STAGES`] 定数直下コメント
-/// 参照）。
+/// `kernels_mma.rs::MMA_F16_BODY`（cp.async 3 ステージ・issue interleaving・ldmatrix 先読み
+/// ダブルバッファ）の構造を WMMA C++ API（`nvcuda::wmma`）の TF32 経路へ移植したもの。差分は
+/// (1) グローバル→共有のロード粒度が f32 4 要素/16B である点、(2) `ldmatrix` の代わりに
+/// `wmma::load_matrix_sync` を使い、ロード直後に `wmma::__float_to_tf32` で明示変換する点
+/// （`WMMA_TF32_F32_OPT_BODY` と同じ数値契約。2 面バッファのどちらもこの変換を経由する）のみで、
+/// cp.async 段数管理・commit/wait 配置・issue interleaving の骨格と正しさの論証は f16 版と同一
+/// （[`WMMA_TF32_STAGED_STAGES`] 定数直下コメント参照）。
 ///
-/// **`_Pragma` 不使用の方針**: `kernels_mma.rs::MMA_F16_BODY` 冒頭
-/// ドキュメンテーションコメント「マクロを『1 フラグメント単位』に留め」
-/// と同じ理由（本ファイルは NVRTC 構文検証不能環境で書いており、
-/// `_Pragma` 演算子は本ファイル・`kernels_mma.rs` のいずれにも前例がなく
-/// NVRTC 上での挙動を実機なしで確認できない）で、fragment ロード＋TF32
-/// 変換マクロ（`LDWM_A_FRAG`/`LDWM_B_FRAG`）内では `#pragma unroll` を
-/// 使わない（`num_elements` 反復のみの小ループを展開しないだけで、正しさ
-/// には影響しない）。`#pragma unroll` は既存 `WMMA_TF32_F32_OPT_BODY` と
-/// 同じく、プリプロセッサ済みの実際の文出現位置（マクロ呼び出し側の
-/// `fi`/`fj`/`ks` ループ）にのみ置く。
+/// **`_Pragma` 不使用の方針**: NVRTC 上での `_Pragma` の挙動を実機なしで確認できないため
+/// （`kernels_mma.rs::MMA_F16_BODY` 冒頭の方針と同じ）、fragment ロード＋TF32 変換マクロ
+/// （`LDWM_A_FRAG`/`LDWM_B_FRAG`）内では `#pragma unroll` を使わない。`#pragma unroll` は
+/// `WMMA_TF32_F32_OPT_BODY` と同じく、マクロ呼び出し側の `fi`/`fj`/`ks` ループにのみ置く。
 const WMMA_TF32_F32_STAGED_BODY: &str = r#"
 // イシュー #500: グローバル→共有メモリの 16 バイト単位（f32 4 要素）
 // 非同期コピー。src_size==16 で実データをコピーし、src_size==0 で共有
@@ -2533,13 +2403,10 @@ pub const WMMA_F16_OPT_BLOCK_N: u32 = 64;
 /// と同じ値）。
 ///
 /// Rust 側での実利用は `gemm_wmma.rs::CudaWmmaGemm::new` 内の
-/// `const _: () = assert!(...)` のみで、通常の実行時コードパスからは
-/// 参照されない。rustc 1.88 系の dead-code 解析はネストした無名 `const _`
-/// 内からのみ参照される `pub const` を誤って未使用と判定する（1.92 以降
-/// では解消済み。`cargo +1.88.0 clippy` と `cargo +1.92.0 clippy` の実測
-/// 差分で確認済み。#149 PR CI 指摘対応）。実行時 `debug_assert` への置換
-/// は「CUDA 非搭載の通常 CI では `new` 自体が実行されず検査が効かない」
-/// というレビュー指摘 #62 の踏襲事項に反するため行わない。
+/// `const _: () = assert!(...)` のみで、通常の実行時コードパスからは参照されない。
+/// rustc 1.88 系の dead-code 解析はネストした無名 `const _` 内からのみ参照される `pub const`
+/// を誤って未使用と判定する（1.92 以降では解消済み）。実行時 `debug_assert` への置換は
+/// 「CUDA 非搭載の通常 CI では `new` 自体が実行されず検査が効かない」ため行わない。
 #[allow(dead_code)]
 pub const WMMA_F16_OPT_FRAG: u32 = 16;
 
@@ -2647,10 +2514,8 @@ fn validate_wmma_f16_opt_config(cfg: &WmmaOptKernelConfig) -> Result<(), CudaErr
         )));
     }
 
-    // codex-review 指摘（kernels_wmma_tf32_opt 側の同型指摘・PR #643 再
-    // レビュー）と同じ理由: `k_tile` はここでは `FRAG` 固定だが `block_n`
-    // には上限検査が無いため、fail-closed 契約に従い `checked_add` で
-    // 明示的に拒否する（`validate_wmma_tf32_opt_config` と同方針）。
+    // `k_tile` はここでは `FRAG` 固定だが `block_n` には上限検査が無いため、fail-closed 契約に
+    // 従い `checked_add` で明示的に拒否する（`validate_wmma_tf32_opt_config` と同方針）。
     let a_pad = cfg
         .k_tile
         .checked_add(8)
@@ -2987,15 +2852,13 @@ mod tests {
         }
     }
 
-    /// #851 レビュー指摘対応: 非 staged TF32 経路（`WMMA_TF32_F32_OPT_BODY`）
-    /// の丸め位置を固定する。`wmma_tf32_opt_source_uses_wmma_instructions`
-    /// は変換命令がどこかに 1 回存在することしか検査できず、A/B 片側や
-    /// 一部の fragment load から `wmma::__float_to_tf32` 変換が欠落しても
-    /// 通過してしまう（単純な部分文字列存在検査の限界）。staged 経路の
-    /// `wmma_tf32_staged_source_applies_tf32_conversion_to_every_fragment_load`
-    /// と同じ「出現回数の突合」方式を非 staged 経路にも適用し、
-    /// `load_matrix_sync`（A・B 各 1 箇所 = 計 2）と `__float_to_tf32` 変換
-    /// ループ（同じく計 2）の個数が一致することを固定する。
+    /// 非 staged TF32 経路（`WMMA_TF32_F32_OPT_BODY`）の丸め位置を固定する。
+    /// `wmma_tf32_opt_source_uses_wmma_instructions` は変換命令がどこかに 1 回存在することしか
+    /// 検査できず、A/B 片側や一部の fragment load から `wmma::__float_to_tf32` 変換が欠落しても
+    /// 通過する。staged 経路の
+    /// `wmma_tf32_staged_source_applies_tf32_conversion_to_every_fragment_load` と同じ
+    /// 「出現回数の突合」方式で、`load_matrix_sync`（A・B 各 1 箇所 = 計 2）と
+    /// `__float_to_tf32` 変換ループ（同じく計 2）の個数が一致することを固定する。
     #[test]
     fn wmma_tf32_opt_source_applies_tf32_conversion_to_every_fragment_load() {
         let src = wmma_tf32_f32_opt_source();
@@ -3177,16 +3040,10 @@ mod tests {
                 },
             ),
             (
-                // PR #643 codex-review P2 指摘への対応: 旧ケース
-                // （block_m=256・block_n=256）は warp_grid_m(8)*warp_grid_n(8)
-                // *32=2048 threads となり、smem 予算検査より前のスレッド数
-                // 上限（1024）で拒否されてしまい SMEM の fail-closed 分岐を
-                // 検査できていなかった。block_m=32（最小・warp_tile 1 個分）
-                // × block_n=1024（warp_tile の 32 倍）なら
-                // threads=(32/32)*(1024/32)*32=1024（ちょうど上限内で拒否
-                // されない）で、k_tile は既定値（16）のまま
-                // smem_bytes=8*32*(16+4)+8*16*(1024+4)+4*32*1024=267776
-                // > 49152 のみが拒否理由になる。
+                // block_m=32（最小・warp_tile 1 個分）× block_n=1024（warp_tile の 32 倍）なら
+                // threads=(32/32)*(1024/32)*32=1024（ちょうど上限内で拒否されない）で、k_tile は
+                // 既定値（16）のまま smem_bytes=8*32*(16+4)+8*16*(1024+4)+4*32*1024=267776
+                // > 49152 のみが拒否理由になる（スレッド数上限の分岐に先に当たらないケース）。
                 "smem budget exceeded",
                 WmmaOptKernelConfig {
                     block_m: 32,
@@ -3206,10 +3063,9 @@ mod tests {
             let result = render_wmma_tf32_opt(&cfg);
             match &result {
                 Err(CudaError::InvalidKernelConfig { detail }) => {
-                    // PR #643 codex-review P2 指摘への対応: 拒否されたこと
-                    // だけでなく、"smem budget exceeded" ケースが実際に
-                    // SMEM 予算超過分岐（スレッド数上限分岐ではなく）で
-                    // 拒否されたことを detail 文字列で確認する。
+                    // 拒否されたことだけでなく、"smem budget exceeded" ケースが実際に
+                    // SMEM 予算超過分岐（スレッド数上限分岐ではなく）で拒否されたことを
+                    // detail 文字列で確認する。
                     if label == "smem budget exceeded" {
                         assert!(
                             detail.contains("shared memory"),
@@ -3224,19 +3080,12 @@ mod tests {
         }
     }
 
-    /// フェイルクローズド検証（TF32 opt）: `validate_wmma_tf32_opt_config`
-    /// の `a_pad = k_tile + 4`／`b_pad = block_n + 4` を通常加算のまま残すと
-    /// fail-closed 検証器の中に唯一の非 `checked_*` 算術が残ることになる
-    /// （codex-review 指摘・PR #643 再レビュー）。本検証では `k_tile` は
-    /// `FRAG_K`（8）の倍数という制約上 `u32::MAX` 近傍でも `+4` 自体は
-    /// オーバーフローしない（最大到達可能値は `u32::MAX - 7` で
-    /// `+4 = u32::MAX - 3` は有効な `u32`）ため、本ケースの実際の拒否は
-    /// 後続の `smem_bytes` 側 `checked_mul` チェーンが担う。それでも
-    /// `a_pad`/`b_pad` 自体を `checked_add` 化したのは、他の演算がすべて
-    /// `checked_*` で統一されている本関数の contract 上の一貫性のためで
-    /// あり（`FRAG_K`/`WARP_TILE` を将来変更した場合に到達可能性の前提が
-    /// 崩れても fail-closed のまま保たれる）、本テストは「拒否される」
-    /// という外部から観測可能な契約が維持されていることを固定する。
+    /// フェイルクローズド検証（TF32 opt）: `validate_wmma_tf32_opt_config` の
+    /// `a_pad = k_tile + 4`／`b_pad = block_n + 4` は `checked_add` にしてある（検証器内の算術を
+    /// `checked_*` で統一し、`FRAG_K`/`WARP_TILE` の将来変更で到達可能性の前提が崩れても
+    /// fail-closed を保つため）。`k_tile` は `FRAG_K`（8）の倍数なので `u32::MAX` 近傍でも `+4`
+    /// 自体はオーバーフローせず、本ケースの実際の拒否は後続の `smem_bytes` 側 `checked_mul`
+    /// チェーンが担う。本テストは「拒否される」という観測可能な契約を固定する。
     #[test]
     fn render_wmma_tf32_opt_rejects_k_tile_pad_overflow() {
         let cfg = WmmaOptKernelConfig {
@@ -3266,19 +3115,10 @@ mod tests {
         ));
     }
 
-    /// 非既定 config（block_m/block_n=128（4×4 warp グリッド）・K 次元を
-    /// `Static(4096)` で焼き込み）での f16 opt 特化 render を検査する
-    /// （PR レビュー指摘への対応:
-    /// `render_wmma_tf32_opt_specializes_tile_and_static_dim` は TF32 opt
-    /// 側の `WMMA_TF32_OPT_WARP_GRID_N` 置換・静的 dim `#define` を検査
-    /// していたが、f16 opt 側は拒否系〈`render_wmma_f16_opt_rejects_k_tile_mismatch`〉
-    /// のみで、`WMMA_F16_OPT_WARP_GRID_N` の非既定値焼き込みを検査する
-    /// テストが欠けていた。f16 opt は K サブステップを持たないため
-    /// `k_tile` は `WMMA_F16_OPT_FRAG`（16）固定のみが許容される
-    /// （`validate_wmma_f16_opt_config` 参照）。TF32 opt テストと異なり
-    /// block_m/block_n の非対称化はできない〈WARP_TILE=32 の倍数で
-    /// warp_grid_n を既定の 2 から変える必要がある〉ため block_n のみ
-    /// 128 に変えて `WMMA_F16_OPT_WARP_GRID_N` の置換を検査する）。
+    /// 非既定 config（block_n=128 で `WMMA_F16_OPT_WARP_GRID_N` を既定の 2 から変え、K 次元を
+    /// `Static(4096)` で焼き込み）での f16 opt 特化 render を検査する。f16 opt は K サブステップを
+    /// 持たないため `k_tile` は `WMMA_F16_OPT_FRAG`（16）固定のみ許容される
+    /// （`validate_wmma_f16_opt_config` 参照）。
     #[test]
     fn render_wmma_f16_opt_specializes_tile_and_static_dim() {
         let cfg = WmmaOptKernelConfig {
@@ -3349,13 +3189,10 @@ mod tests {
         );
     }
 
-    /// [`WmmaOptKernelConfig::validate_launch_shape`] が dim_m/dim_n/dim_k
-    /// のいずれか 1 つでも実 shape と食い違えば拒否することを検査する
-    /// （PR #643 codex-review P1 指摘への対応。指摘箇所
-    /// `kernels_wmma_opt.rs:322`（TF32 opt 検証器）・`:725`（f16 opt 検証器）
-    /// 双方を `default_tf32`／`default_f16` それぞれで検査する。
-    /// `kernels_mma::tests::mma_kernel_config_validate_launch_shape_rejects_k_mismatch`
-    /// と同じ設計）。
+    /// [`WmmaOptKernelConfig::validate_launch_shape`] が dim_m/dim_n/dim_k のいずれか 1 つでも
+    /// 実 shape と食い違えば拒否することを、`default_tf32`／`default_f16` それぞれで検査する
+    /// （`kernels_mma::tests::mma_kernel_config_validate_launch_shape_rejects_k_mismatch` と
+    /// 同じ設計）。
     #[test]
     fn wmma_opt_config_validate_launch_shape_rejects_k_mismatch() {
         for base in [
@@ -3377,13 +3214,10 @@ mod tests {
         }
     }
 
-    /// [`WmmaOptKernelConfig::launch_config`] が `block_m`/`block_n` を
-    /// 単位に `div_ceil` でグリッドを構築し、`shared_mem_bytes` が常に 0
-    /// （静的共有メモリのみの契約）であることを、TF32 opt・f16 opt
-    /// 両既定構成で検査する（PR #643 codex-review P0 再指摘への対応:
-    /// `CompiledWmmaOptKernel::launch_f16`／`launch_tf32` が本メソッドの
-    /// 戻り値を内部起動にのみ使う設計の土台。両 dtype で warp タイル辺が
-    /// 共通〈32〉であることの前提を併せて確認する）。
+    /// [`WmmaOptKernelConfig::launch_config`] が `block_m`/`block_n` を単位に `div_ceil` で
+    /// グリッドを構築し、`shared_mem_bytes` が常に 0（静的共有メモリのみの契約）であることを
+    /// TF32 opt・f16 opt 両既定構成で検査する（両 dtype で warp タイル辺が共通〈32〉である
+    /// ことの前提も確認する）。
     #[test]
     fn wmma_opt_config_launch_config_grid_dim_covers_m_and_n_via_div_ceil() {
         for base in [
@@ -3486,11 +3320,9 @@ mod tests {
         assert!(validate_wmma_opt_k_tile_bound(0, WMMA_F16_OPT_K_TILE).is_ok());
     }
 
-    /// codex-review 指摘（PR #643 再レビュー）の再現ケース: 既定
-    /// （16）と異なる非既定 `k_tile`（例: 24。8 の倍数だが既定値ではない）
-    /// と、最終タイルの `t * k_tile + lc` が `i32::MAX` を超える `k` の
-    /// 組合せを `InvalidShape` として fail-closed に拒否することを検証
-    /// する。
+    /// 非既定 `k_tile`（例: 24。8 の倍数だが既定値ではない）と、最終タイルの
+    /// `t * k_tile + lc` が `i32::MAX` を超える `k` の組合せを `InvalidShape` として
+    /// fail-closed に拒否することを検証する。
     #[test]
     fn validate_wmma_opt_k_tile_bound_rejects_i32_overflow_for_non_default_k_tile() {
         let k_tile: u32 = 24; // 8 の倍数だが既定 WMMA_TF32_OPT_K_TILE(16) とは異なる
@@ -3639,14 +3471,9 @@ mod tests {
     /// 部分文字列存在検査では検出できないクラスの回帰のため、出現回数の
     /// 突合という強い形の検査にする）。
     ///
-    /// PR #857 レビュー指摘（P1）対応: swizzle 変種
-    /// （[`wmma_tf32_f32_staged_source_with_swizzle`]）は本番変種で通常版
-    /// とは別のソース生成関数を通るため、通常版のみの検査では swizzle
-    /// 側だけ変換が欠落する回帰を見逃す。本テストは通常版・swizzle 版
-    /// （group_width=8）の双方を走査して同一契約を検査する
-    /// （`wmma_tf32_f32_staged_source_with_swizzle_does_not_mutate_...`
-    /// が示すとおり swizzle 変種は BODY テンプレートを共有するアンカー
-    /// 置換のみのため、同一契約が両方で成立するはず）。
+    /// swizzle 変種（[`wmma_tf32_f32_staged_source_with_swizzle`]）は本番変種で通常版とは別の
+    /// ソース生成関数を通るため、通常版・swizzle 版（group_width=8）の双方を走査して同一契約を
+    /// 検査する（BODY テンプレートを共有するアンカー置換のみのため、同一契約が両方で成立する）。
     #[test]
     fn wmma_tf32_staged_source_applies_tf32_conversion_to_every_fragment_load() {
         let sources = [
@@ -3912,15 +3739,10 @@ mod tests {
     }
 
     /// [`validate_wmma_tf32_staged_config`] のフェイルクローズド検証:
-    /// `stages > MAX_PIPELINE_STAGES`（16）を拒否することを確認する
-    /// （SMEM 予算チェックのみでは block_m/block_n/k_tile を小さくした
-    /// 構成で stages を大きく取れてしまい、この段数上限の検査を素通り
-    /// しうる。ここでは意図的に warp タイル辺の最小構成
-    /// 〈block_m=block_n=WARP_TILE, k_tile=FRAG_K〉を使い、SMEM 予算内の
-    /// まま stages=17 が拒否されることを示す。PR #678 Bugbot 指摘対応:
-    /// 旧テストは誤った ISA 上限〈wait_group 即値 0〜7〉を根拠に
-    /// stages=10 を拒否していたが、正しい上限は
-    /// [`MAX_PIPELINE_STAGES`]（16）である）。
+    /// `stages > MAX_PIPELINE_STAGES`（16）を拒否することを確認する。SMEM 予算チェックだけでは
+    /// block_m/block_n/k_tile を小さくした構成で stages を大きく取れて段数上限の検査を
+    /// 素通りしうるため、warp タイル辺の最小構成〈block_m=block_n=WARP_TILE, k_tile=FRAG_K〉で
+    /// SMEM 予算内のまま stages=17 が拒否されることを示す（上限は [`MAX_PIPELINE_STAGES`]）。
     #[test]
     fn validate_wmma_tf32_staged_config_rejects_stages_exceeding_max_pipeline_stages() {
         let cfg = WmmaTf32StagedKernelConfig {
