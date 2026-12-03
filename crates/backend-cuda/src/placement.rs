@@ -1,47 +1,28 @@
-//! CUDA `DeviceBuffer` の確保配置（managed／device-only）を opt-in で
-//! 選択する公開スイッチ（イシュー #1352。親 #1351「GB10 物理統合メモリ
-//! 向けゼロコピー割当の試作・実測」・兄弟 #1353「実測に基づく既定化
-//! 可否判断」）。
+//! CUDA `DeviceBuffer` の確保配置（managed／device-only）を opt-in で選択する公開スイッチ。
 //!
-//! DGX Spark GB10 のようなホスト・GPU 物理統合メモリ環境では
-//! `cuMemAlloc` + `cuMemcpyHtoD`/`cuMemcpyDtoH` の往復（H2D/D2H）が
-//! 本来不要になりうる。本モジュールはプロセスワイドな `AtomicBool`
-//! フラグ（`crate::precision::TF32_GEMM_ENABLED` と同型の opt-in 方式）
-//! で、`memory.rs` の確保経路（`alloc_zeroed`／`upload`）が
-//! `cuMemAllocManaged`（`cudarc::driver::safe::unified_memory::
-//! CudaContext::alloc_unified`）由来の `UnifiedSlice` を使うか、従来の
-//! `cuMemAlloc`（`CudaSlice`）を使うかを切り替える。
+//! DGX Spark GB10 のようなホスト・GPU 物理統合メモリ環境では H2D/D2H の往復が不要に
+//! なりうる。プロセスワイドな `AtomicBool`（`crate::precision::TF32_GEMM_ENABLED` と同型）
+//! で、`memory.rs` の確保経路（`alloc_zeroed`／`upload`）が `cuMemAllocManaged`
+//! （`CudaContext::alloc_unified` 由来の `UnifiedSlice`）を使うか `cuMemAlloc`（`CudaSlice`）を
+//! 使うかを切り替える。判断記録は `docs/backend-cuda-managed-placement-decision.md`。
 //!
 //! **契約（既定 OFF・プロセスワイド・fail-closed）**:
-//! - 既定値は `false`（従来の `cuMemAlloc` 経路）。フラグ OFF 時の
-//!   `memory.rs`／`ops.rs`／`sgd.rs`／`gemm.rs` の経路・出力は本イシュー
-//!   導入前と bit-exact に不変（`memory.rs::CudaStorage` ドキュメンテー
-//!   ションコメント参照）。
-//! - opt-in（`true`）時、対象デバイスが managed memory 非対応
-//!   （`crate::device::CudaDevice::managed_memory_supported()` が
-//!   `false`）の場合は **fail-closed**: `CudaError::
-//!   ManagedMemoryUnsupported` を返し、`cuMemAlloc` への黙示フォール
-//!   バックはしない（`crate::precision` の TF32 opt-in と同じ方針。
-//!   明示 opt-in の計測条件を静かに崩さない）。
-//! - 出力の数値的な同一性契約: managed 配置はメモリの物理的な置き場所
-//!   （ホスト・デバイス統合メモリ上か、デバイス専用メモリ上か）のみを
-//!   変える。カーネル本体・起動 config は device-only 経路と完全に共有
-//!   するため（`memory.rs::CudaArg`／`CudaArgMut` が両配置を同一
-//!   `PushKernelArg` 経路へ橋渡しする）、出力は配置に依らず bit
-//!   同一となる契約（`docs/backend-cuda-managed-placement-decision.md`
-//!   参照）。
-//! - `PooledMemory<CudaMemory>`（`tensor-core::pool`）等でバッファが
-//!   再利用される場合、配置は確保時点のフラグ値で固定される（プール
-//!   再利用時に配置を付け替える機構は持たない。現状の本番経路は
-//!   `PooledMemory` を CUDA バックエンドで構築しないため実害はない）。
+//! - 既定値は `false`（`cuMemAlloc` 経路）。OFF 時の `memory.rs`／`ops.rs`／`sgd.rs`／
+//!   `gemm.rs` の経路・出力は bit-exact に不変（`memory.rs::CudaStorage` 参照）。
+//! - opt-in 時に対象デバイスが managed memory 非対応
+//!   （`crate::device::CudaDevice::managed_memory_supported()` が `false`）なら
+//!   `CudaError::ManagedMemoryUnsupported` を返し、`cuMemAlloc` へ黙ってフォールバック
+//!   しない（`crate::precision` の TF32 opt-in と同じ。計測条件を静かに崩さない）。
+//! - managed 配置は物理的な置き場所だけを変える。カーネル本体・起動 config は共通
+//!   （`memory.rs::CudaArg`／`CudaArgMut` が両配置を同一 `PushKernelArg` 経路へ橋渡し）で、
+//!   出力は配置に依らず bit 同一。
+//! - `PooledMemory<CudaMemory>`（`tensor-core::pool`）等でバッファが再利用される場合、
+//!   配置は確保時点のフラグ値で固定される（付け替える機構は持たない。本番経路は
+//!   CUDA バックエンドで `PooledMemory` を構築しないため実害はない）。
 //!
-//! プロセスワイドである理由: `crate::precision` と同じく、`facade` の
-//! 公開 API（`fandhe_ai::set_cuda_managed_memory_enabled`）はデバイス
-//! ハンドルを介さないグローバルスイッチとして設計する（`Device` 単位の
-//! インスタンスを都度引き回す設計は呼び出し側の負担が大きい）。
-//! `AtomicBool`（`Ordering::SeqCst`。頻度が低い設定変更のため緩い順序
-//! による最適化は不要）はスレッド間で安全に共有できるため `Mutex` 等は
-//! 要さない。
+//! プロセスワイドである理由: `facade` の公開 API（`fandhe_ai::set_cuda_managed_memory_enabled`）
+//! がデバイスハンドルを介さないグローバルスイッチのため。`AtomicBool`（`Ordering::SeqCst`。
+//! 設定変更は低頻度）でスレッド間共有でき、`Mutex` は要らない。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

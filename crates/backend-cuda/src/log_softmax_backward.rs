@@ -42,8 +42,7 @@ const LOG_SOFTMAX_BACKWARD_BLOCK_DIM: u32 = 32;
 /// vocab バッチ（例: `rows` は小さいが `cols` が大きく `numel` のみ
 /// `i32::MAX` 超）を不要に拒否し、`grad::vjp` の CUDA 経路が
 /// `KernelLaunchFailed` を返してホストフォールバック
-/// （`log_softmax_vjp_along`）へ委譲する前に失敗してしまう
-/// （Cursor Bugbot 指摘・PR #1994）。そのため `numel` の上限検査は
+/// （`log_softmax_vjp_along`）へ委譲する前に失敗してしまう。そのため `numel` の上限検査は
 /// 行わず、カーネル引数として実際に `int` へキャストする
 /// `rows`／`cols` のみを個別に検証する。
 pub(crate) fn validate_log_softmax_backward_launch(
@@ -214,8 +213,7 @@ mod tests {
     fn validate_log_softmax_backward_launch_accepts_numel_over_i32_max_when_dims_fit() {
         // `rows`／`cols` は個別に `i32::MAX` に収まるが `rows*cols`
         // （numel）は `i32::MAX` を超える形状。本カーネルは行内
-        // オフセットを `long long` で計算するため numel 自体の上限は
-        // 不要（Cursor Bugbot 指摘・PR #1994）。
+        // オフセットを `long long` で計算するため numel 自体の上限は不要。
         let rows: usize = 100_000;
         let cols: usize = 100_000;
         let numel = rows * cols;

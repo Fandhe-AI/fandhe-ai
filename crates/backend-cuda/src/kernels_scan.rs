@@ -1,53 +1,26 @@
-//! 累積和／累積積（`torch.cumsum`／`torch.cumprod` 相当）の CUDA C
-//! カーネルソース（NVRTC 実行時コンパイル用の静的文字列。イシュー
-//! #1740・親イシュー #1731）。
+//! 累積和／累積積（`torch.cumsum`／`torch.cumprod` 相当）の CUDA C ソース（NVRTC 実行時
+//! コンパイル用の静的文字列）。`scan.rs` が 2 定数を `nvrtc::compile_ptx` に渡す。
+//! ソースは `nvcc` 事前コンパイルせず文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
 //!
-//! `scan.rs`（呼び出し元）は本モジュールの 2 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels_gather_scatter.rs`
-//! と同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
-//! （ビルド時に nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit
-//! 非搭載環境でも `cargo build --workspace` が成立する」契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! # lane 逐次 scan（ブロック内並列化しない理由）
 //!
-//! # lane 逐次 scan（ブロック内並列化不可の理由）
-//!
-//! [`fandhe_ai_tensor_core::BackendOps::cumsum`]／`cumprod` doc が定める
-//! 数値契約（`dim` 以外の軸の組＝lane ごとに `f64` アキュムレータを
-//! 保持し、`dim` 添字昇順に逐次計算。各ステップの出力はその時点の
-//! アキュムレータを `f32` へ downcast したスナップショットで、次
-//! ステップは downcast 後の `f32` を読み戻さない）は
-//! `backend-cpu::scan` の単一スレッド逐次実装と bit 完全一致すること
-//! を要求する。ブロック内 scan アルゴリズム（Hillis–Steele や
-//! work-efficient scan）は要素を対数段でペアワイズ結合するため、この
-//! 「`dim` 添字昇順の逐次 `f64` 加算・乗算列」と異なる結合順序になり
-//! 出力が bit 一致しなくなる（浮動小数点加算・乗算は結合則を満たさ
-//! ない）。したがって本カーネルは「1 スレッド = 1 lane・`axis_len`
-//! 方向は当該スレッド内で逐次」という構造のみを取り、lane 数が少ない
-//! 形状（1-D 入力等）では並列度が出ない（正しさ優先の既知の制約。
-//! `.claude/rules/out-of-scope-tracking.md` 対象。PR 本文に引き継ぎ
-//! 事項として明記する）。
+//! [`fandhe_ai_tensor_core::BackendOps::cumsum`]／`cumprod` の数値契約は、lane（`dim` 以外の
+//! 軸の組）ごとに `f64` アキュムレータを持ち `dim` 添字昇順に逐次計算し、各ステップの出力は
+//! アキュムレータを `f32` へ downcast したスナップショットとする、というもので、
+//! `backend-cpu::scan` と bit 完全一致する必要がある。Hillis–Steele や work-efficient scan は
+//! 結合順序が変わるため使えない。「1 スレッド = 1 lane・`axis_len` 方向は当該スレッド内で
+//! 逐次」とし、lane 数が少ない形状（1-D 入力等）では並列度が出ない（既知の制約。
+//! `.claude/rules/out-of-scope-tracking.md` 対象）。
 //!
 //! # 数値方式
 //!
-//! `double acc` を `0.0`（cumsum）／`1.0`（cumprod）から開始し、
-//! `axis_len` 回のループで `acc = acc + (double)x[idx]`（cumprod は
-//! `acc = acc * (double)x[idx]`）を計算したうえで各ステップ即座に
-//! `out[idx] = (float)acc` を書く（次ステップは `out[idx]` を読み
-//! 戻さない。`kernels_gather_scatter.rs::SCATTER_ADD_F32` の `double`
-//! アキュムレータと同じ精度規律。`.claude/rules/coding-rust.md`
-//! 「勾配の長軸縮約」節と同じ「要素を `double` へ先に昇格してから
-//! 逐次演算」方針を forward の scan へ適用したもの）。CUDA は native
-//! `double` 演算のため `backend-cpu::scan`（`f64` アキュムレータ）と
-//! 同一の IEEE 754 binary64 逐次演算列であり、両者は bit 完全一致する
-//! （NVRTC 既定オプションのまま——加算のみ／乗算のみの連鎖で FMA 縮約
-//! の余地がない）。
+//! `double acc`（cumsum は 0.0、cumprod は 1.0 から）を `axis_len` 回のループで更新し、各
+//! ステップ即座に `out[idx] = (float)acc` を書く（読み戻さない）。native `double` 演算の
+//! 加算のみ／乗算のみの連鎖で FMA 縮約の余地がなく、`backend-cpu::scan` と bit 完全一致する。
 //!
-//! # REQ-8（カーネル境界検査規約）
+//! # REQ-8（境界検査）
 //!
-//! `gid`（グローバルスレッド id＝lane 番号）が `lanes` 未満かどうかを
-//! 検査してから処理する。添字計算は `long long`（64bit）で行い
-//! `i32::MAX` 近傍でのオーバーフローを回避する
-//! （`kernels_reduce.rs::REDUCE_SUM_LASTAXIS_F32` の教訓と同じ理由）。
+//! `gid`（lane 番号）が `lanes` 未満かを検査してから処理する。添字計算は `long long`。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_gather_scatter::
 /// GATHER_SCATTER_BLOCK_DIM` と同じ値・同じ理由）。

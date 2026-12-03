@@ -1,45 +1,17 @@
-//! TF32 opt-staged 経路への threadblock swizzle 横展開（イシュー #741）の
-//! A/B 計測バイナリ。
+//! TF32 opt-staged 経路の threadblock swizzle の A/B 計測。
 //!
-//! `kernels_wmma_opt::wmma_tf32_f32_staged_source()`（本番カーネル・
-//! 無変更）を使う base（[`CudaGemm::new_without_tf32_staged_swizzle`]。
-//! イシュー #856 で本番結線した後は、常に swizzle 無適用を強制する本
-//! コンストラクタを使わないと base 腕自身が 4096 級正方形で swizzle
-//! 変種を計測してしまう A/A 誤認が生じるため、`CudaGemm::new` からこちら
-//! へ切り替えた）と、swizzle remap を適用した head 変種
-//! （[`CudaGemm::new_with_tf32_staged_swizzle`]。動的選択幅 + 参考として
-//! 固定候補 `{8, 16}`）を、`gemm_mma_swizzle_bench.rs` と同じ計測コア
-//! （`bench-harness::protocol::run`。warmup/計測 20 回以上・中央値/Q1/Q3）
-//! で比較する（実装計画 3 節「ステップ 6」）。
+//! base（[`CudaGemm::new_without_tf32_staged_swizzle`]。常に swizzle 無適用を強制する。
+//! `CudaGemm::new` だと 4096 級正方形で base 腕自身が swizzle 変種になり A/A 誤認する）と、
+//! swizzle remap を適用した head 変種（[`CudaGemm::new_with_tf32_staged_swizzle`]。
+//! 動的選択幅 + 固定候補 `{8, 16}`）を、`gemm_mma_swizzle_bench.rs` と同じ計測コア
+//! （`bench-harness::protocol::run`。warmup/計測 20 回以上・中央値/Q1/Q3）で比較する。
 //!
-//! `internal-diagnostics` feature を要求する（`Cargo.toml`
-//! `required-features`）。動的グルーピング幅選択
-//! （`swizzle::select_swizzle_group_width`）は非公開 `mod swizzle` の
-//! 関数であり、crate 外部（本 example）からは
-//! `fandhe_ai_backend_cuda::diagnostics::wmma_tf32_staged_swizzle_group_width`
-//! 経由でのみ到達できる（`gemm_mma_swizzle_bench.rs` と同じ feature
-//! ゲート方針）。
-//!
-//! ## 計測境界の是正経緯（イシュー #776）
-//!
-//! 当初の実装は `run_wmma_tf32`（H2D×2＋`alloc_zeros`＋launch＋sync＋D2H
-//! を毎 iteration 行う高水準 API）を計測クロージャに直接使っていた。
-//! M=N=K=4096 では毎 iteration 約 192MB のデバイス確保・解放が計測区間に
-//! 混入しており、run 間で最大約 16 倍の乖離が観測された（同一カーネルの
-//! launch-only 計測である `cuda_floor_bench.rs` は 4096 で安定していた）。
-//! **一次仮説（未検証）**: GB10 の unified memory 環境でのアロケータ・
-//! ページマッピングの状態依存揺らぎが計測値を支配していた、というのが
-//! 有力な原因仮説である。原因はカーネル自体ではなく本ベンチの計測境界
-//! 設計にあるとみているが、クロック・温度等の交絡要因は切り分けられて
-//! おらず、実機再計測での比較が揃うまで確定原因としては扱わない。是正
-//! として `upload_f32`/
-//! `alloc_output_f32` を計測ループ外へ出し、`launch_wmma_tf32`
-//! （GPU 実行＋synchronize のみ）を計測対象に限定した
-//! （`cuda_floor_bench.rs::measure_wmma_tf32`・`gemm_mma_swizzle_bench.rs::
-//! measure_mma_f16` と同じ低水準 API 方式へ統一）。この境界変更により
-//! 本ベンチの絶対値は是正前（H2D 込み）の記録と比較不能になる。
-//! 切り分け過程・是正後の全サイズ実測は
-//! `docs/perf/cuda-gemm-swizzle-ab.md` §7.7 を参照。
+//! `internal-diagnostics` feature が必要（動的幅選択は
+//! `diagnostics::wmma_tf32_staged_swizzle_group_width` 経由でのみ到達できる）。
+//! 計測境界: `upload_f32`/`alloc_output_f32` を区間外に置き、`launch_wmma_tf32`
+//! （GPU 実行＋synchronize のみ）を計測する。高水準 `run_wmma_tf32` を毎回呼ぶと 4096 で
+//! 約 192MB の確保・解放が混入し run 間で最大約 16 倍乖離した（原因は unified memory の
+//! 状態依存の揺らぎと推定するが未検証。#776、`docs/perf/cuda-gemm-swizzle-ab.md` §7.7）。
 //!
 //! ## 実行手順
 //!
@@ -48,16 +20,9 @@
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（opt-staged 経路の下限）環境、または
-//! staged カーネルが `CudaGemm::new` 時点でコンパイル・ロードに失敗した
-//! 環境では、[`CudaGemm::wmma_tf32_staged_available`] で可用性を確認して
-//! からスキップし理由を表示する（`gemm_mma_swizzle_bench.rs` と同じ環境
-//! 適応分岐）。実測値の記録・採否判断は
-//! `docs/perf/cuda-gemm-swizzle-ab.md`（#741 節）を参照。
-//!
-//! staged カーネルは cp.async 16 バイト整列条件（`n % 4 == 0 && k % 4 ==
-//! 0`）を満たす形状のみ対応する（`gemm.rs::wmma_tf32_staged_alignment_ok`）。
-//! 本ベンチの形状はすべてこの制約を満たす正方形状のみを使う。
+//! CUDA・NVRTC 非搭載、cc<8.0、staged カーネルのロード失敗の各環境では
+//! [`CudaGemm::wmma_tf32_staged_available`] で確認してスキップする。形状は cp.async
+//! 16 バイト整列（`n % 4 == 0 && k % 4 == 0`）を満たす正方形状のみ。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

@@ -1,47 +1,26 @@
-//! LayerNorm 順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列。
-//! イシュー #1596）。
+//! LayerNorm 順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列）。ソースは `nvcc`
+//! 事前コンパイルせず文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
 //!
-//! `rmsnorm.rs`／`kernels_rmsnorm.rs`（#592）と同じ理由でソースを
-//! `nvcc` 事前コンパイルせず文字列のまま埋め込む（CUDA toolkit
-//! 非搭載環境でも `cargo build --workspace` が成立する契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! # 設計
 //!
-//! # 設計（`kernels_rmsnorm.rs` より簡素化。イシュー #1596 実装計画
-//! §4.4「最も単純で安全なカーネル設計」）
-//!
-//! `kernels_rmsnorm.rs` の persistent block・SMEM 常駐・`float4`
-//! ベクトル化はいずれも採用しない。**1 CTA = 1 warp（32 レーン）が
-//! 1 行を担当し、grid 次元 = `rows`（persistent block ではない単純な
-//! 1 対 1 マッピング）**、device メモリを 2 回読む「二パス」構成
-//! （平均 → 分散 → 書き出しの 3 段走査。`__shared__` メモリを一切
-//! 使わない）とする。理由:
-//!
-//! - LayerNorm は平均・分散という 2 回の縮約を要し、RMSNorm の
-//!   「1 縮約 + SMEM 常駐再利用」ほど単純な 1 パス化ができない
-//! - 本イシューの受け入れ条件は「既存カーネルの接続パターンに倣った
-//!   正しい新設」であり、persistent grid・occupancy 予算に基づく
-//!   ブロック数最適化（`derive_persistent_grid_*`。`rmsnorm.rs`）は
-//!   後続の性能課題として `docs/norm-ops-design.md` に切り出す
-//!
-//! `rows` は `i32::MAX` 以下（`validate_layer_norm_launch` がホスト側で
-//! 検証する。CUDA の grid.x 上限は `2^31-1` のため単純な 1 対 1
-//! マッピングでも起動できる）。
+//! `kernels_rmsnorm.rs` の persistent block・SMEM 常駐・`float4` ベクトル化は採用しない。
+//! 1 CTA = 1 warp（32 レーン）が 1 行を担当し、grid 次元 = `rows` の 1 対 1 マッピングで、
+//! 平均 → 分散 → 書き出しの 3 段に分ける（`__shared__` は使わない）。LayerNorm は 2 回の
+//! 縮約を要し RMSNorm のような 1 パス化ができないため。persistent grid・occupancy 予算に
+//! 基づく最適化は後続の性能課題として `docs/norm-ops-design.md` に切り出している。
+//! `rows` は `i32::MAX` 以下（`validate_layer_norm_launch` がホスト側で検証。CUDA の grid.x
+//! 上限は `2^31-1` のため 1 対 1 マッピングでも起動できる）。
 //!
 //! # 縮約精度契約（`.claude/rules/coding-rust.md`）
 //!
-//! 平均・分散とも `double` アキュムレータで蓄積する（`kernels_rmsnorm.rs`
-//! と同じ `__shfl_xor_sync` の `double` 直接対応を利用した warp
-//! butterfly reduction。CUDA は `double` 型を持つため Metal の
-//! Neumaier/scale-ssq 代替は不要）。二乗和ではなく「二パス分散」
-//! （`Σ(x−μ)²/N`。`E[x²]−μ²` は使わない）を採用する
-//! （`docs/norm-ops-design.md`）。
+//! 平均・分散とも `double` アキュムレータ（`__shfl_xor_sync` の warp butterfly reduction。
+//! `kernels_rmsnorm.rs` と同じ）。分散は二パス（`Σ(x−μ)²/N`。`E[x²]−μ²` は使わない。
+//! `docs/norm-ops-design.md`）。
 //!
 //! # REQ-8 境界検査
 //!
-//! ベクトル化を行わないため境界検査は単純: `i < hidden`（grid-stride
-//! ループの手動ガード）。ループ添字は `long long`（`row_base`）で
-//! `rows * hidden` の乗算オーバーフローを避ける（`kernels_rmsnorm.rs`
-//! と同じ対策。CUDA 側 PR #706 是正と同等）。
+//! `i < hidden`（grid-stride ループの手動ガード）。ループ添字は `long long`（`row_base`）で
+//! `rows * hidden` のオーバーフローを避ける。
 
 /// LayerNorm 順伝播カーネル（単一カーネル。冒頭コメント参照）。
 ///

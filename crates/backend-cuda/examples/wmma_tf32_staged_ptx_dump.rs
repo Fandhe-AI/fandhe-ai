@@ -1,37 +1,15 @@
-//! イシュー #856: TF32 opt-staged（`kernels_wmma_opt.rs::
-//! wmma_tf32_f32_staged_source`）threadblock swizzle 変種の
-//! レジスタ・スピル差分を、`examples/mma_ptx_dump.rs`（f16 `mma.sync`
-//! 経路・#782/#803/#804）と同型の手順で NVRTC コンパイル → PTX ダンプする
-//! 診断バイナリ。
+//! TF32 opt-staged（`kernels_wmma_opt.rs::wmma_tf32_f32_staged_source`）の threadblock
+//! swizzle 変種のレジスタ・スピル差分を、NVRTC コンパイル → PTX ダンプで観測する診断
+//! バイナリ（`examples/mma_ptx_dump.rs` の base/swizzle ダンプ部分を移植した最小構成）。
 //!
-//! ## 背景
+//! NVRTC に `-Xptxas -v` 相当のログ出力経路がなく、カーネルソース取得関数が非公開 `mod`
+//! にあるため、GB10 実機の CUDA 13.0 toolkit で PTX をダンプしてオフライン
+//! `ptxas -arch=sm_121 -v` に掛ける（`docs/perf/cuda-gemm-swizzle-ab.md` §7.4.1 の
+//! レジスタスピル確認の観測経路。詳細は `mma_ptx_dump.rs` 冒頭）。
 //!
-//! `mma_ptx_dump.rs` 冒頭コメント「背景」節と同じ制約（NVRTC に
-//! `-Xptxas -v` 相当のログ出力経路がない・カーネルソース取得関数が非公開
-//! `mod` の中にある・JIT キャッシュがディスクへ成果物を残さない）が TF32
-//! opt-staged 経路にも同様に当てはまる。DGX Spark GB10 実機の CUDA 13.0
-//! toolkit で NVRTC → PTX ダンプ → オフライン `ptxas -arch=sm_121 -v` に
-//! 掛けるのが最小の観測経路である点も同じ。
-//!
-//! `docs/perf/cuda-gemm-swizzle-ab.md` §7.4.1（サイズ条件付き採用基準）は
-//! `gemm.rs::CudaGemm::new`（本番既定コンストラクタ）への結線を「結線前
-//! 必須確認」4 項目（bit 一致・parity 非後退・`cuda_floor_bench` 実測・
-//! レジスタスピル確認）のクリアを条件としており、うちレジスタスピル確認の
-//! 観測経路が本イシュー時点で TF32 staged 側に未整備だったため、本ファイル
-//! で新設する（`mma_ptx_dump.rs` の base/swizzle ダンプ部分のみを TF32
-//! staged 向けに移植した最小構成。f16 側が持つ warp タイル・ブロックタイル
-//! 拡大候補ダンプは対象外——TF32 staged 側はそれらの候補が未整備のため）。
-//!
-//! `internal-diagnostics` feature（既定 off）を要求する。本 example が使う
-//! `fandhe_ai_backend_cuda::diagnostics::{wmma_tf32_f32_staged_source,
-//! wmma_tf32_f32_staged_source_with_swizzle,
-//! wmma_tf32_staged_swizzle_group_width}` は非公開 `mod kernels_wmma_opt`／
-//! `mod swizzle` への薄い診断用ラッパーであり、既定ビルドの公開 API 面
-//! （`facade`）には出さない契約（`mma_ptx_dump.rs` と同じ feature ゲート
-//! 方針）。`mma_ptx_dump.rs`・`mma_tf32_ptx_dump.rs` と同様、feature
-//! 未指定でもビルドが成立する no-op main を明示的に持つため
-//! `required-features` は使わず、ファイル内を丸ごと `#[cfg(feature =
-//! "internal-diagnostics")]`／`#[cfg(not(...))]` で分岐する。
+//! `internal-diagnostics` feature（既定 off）が必要。使う `diagnostics::wmma_tf32_*` は
+//! 非公開 `mod` への薄い診断用ラッパーで、既定ビルドの公開 API 面には出さない。feature
+//! 未指定でもビルドが成立するよう、`#[cfg(not(...))]` 側に no-op main を持つ。
 //!
 //! ## 実行手順
 //!
@@ -40,9 +18,8 @@
 //!     --features internal-diagnostics -- --out-dir /tmp/wmma-tf32-staged-ptx-dump
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載環境では、初期化・コンパイル失敗を検出した
-//! 時点で理由を表示し非 0 終了する（`mma_ptx_dump.rs` と同じ理由で CI
-//! では実行されず、実機セッションでの手動実行が前提）。
+//! CUDA・NVRTC 非搭載環境では、初期化・コンパイル失敗の時点で理由を表示し非 0 終了する
+//! （CI では実行されず、実機セッションでの手動実行が前提）。
 
 #[cfg(feature = "internal-diagnostics")]
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, compile_ptx, diagnostics};
@@ -80,8 +57,7 @@ fn sm_arch_string(device: &CudaDevice) -> String {
 }
 
 /// `mma_ptx_dump.rs::dump_ptx` と同一契約（symlink 経由の任意ファイル
-/// 破壊を防ぐため `OpenOptions::create_new(true)` で新規作成のみを許す。
-/// codex-review P0 是正・PR #784 イシュー #782 の教訓を踏襲）。
+/// 破壊を防ぐため `OpenOptions::create_new(true)` で新規作成のみを許す）。
 #[cfg(feature = "internal-diagnostics")]
 fn dump_ptx(
     src: &str,
@@ -125,8 +101,7 @@ fn dump_ptx(
     Ok(())
 }
 
-/// `mma_ptx_dump.rs::shell_quote` と同一（コマンドインジェクション対策。
-/// codex-review P0 是正・PR #784 イシュー #782 の教訓を踏襲）。
+/// `mma_ptx_dump.rs::shell_quote` と同一（コマンドインジェクション対策）。
 #[cfg(feature = "internal-diagnostics")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -166,9 +141,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    // `mma_ptx_dump.rs` と同じ codex-review P0 是正（PR #784 イシュー
-    // #782）: symlink 経由の `create_dir_all` 迂回を防ぐため実パスへ確定
-    // させてから使う。
+    // symlink 経由の `create_dir_all` 迂回を防ぐため実パスへ確定させてから使う。
     let out_dir = match std::fs::canonicalize(&out_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -210,11 +183,8 @@ fn main() {
     let num_sms = match device.multiprocessor_count() {
         Some(n) if n > 0 => n,
         _ => {
-            // SM 数取得は実デバイス経由のみで行う（既知の固定値へ
-            // フォールバックしない。`docs/perf/sm121-device-attributes.md`
-            // の教訓——他デバイスの実測値を GB10 の値と誤扱いした過去の
-            // 不備〈#758〉の再発防止）。取得失敗はエラー報告して非 0
-            // 終了する。
+            // SM 数は実デバイスからのみ取得する（固定値へフォールバックしない。
+            // `docs/perf/sm121-device-attributes.md`）。取得失敗は非 0 終了する。
             eprintln!(
                 "backend-cuda wmma_tf32_staged_ptx_dump: device.multiprocessor_count() \
                  returned None or 0; cannot derive the dynamic swizzle group width without a \
@@ -263,14 +233,11 @@ fn main() {
 
     // `-o /dev/null` は toolkit バージョンによって ptxas のレジスタ割り当て
     // 完了前に打ち切られる可能性があるため使わず、スクラッチファイルへ
-    // cubin を出力させる（`mma_ptx_dump.rs` advisor 指摘の是正を踏襲。
-    // cubin 自体は破棄してよく `-v` の stderr ログのみが目的）。
+    // cubin を出力させる（cubin 自体は破棄してよく `-v` の stderr ログのみが目的）。
     //
-    // codex-review P0 是正（PR #784 イシュー #782）を踏襲: `base`/`swizzle`
-    // は `--out-dir`（オペレーター入力）由来のパスを含むため、貼り付け
-    // 実行を想定した手順文字列へ未クォートで埋め込むとシェルインジェク
-    // ションが成立しうる（空白・`;`・`$()` を含むパス等）。`shell_quote`
-    // で各パスを単一引用符クォートしたうえで埋め込む。
+    // `base`/`swizzle` は `--out-dir`（オペレーター入力）由来のパスを含むため、
+    // 手順文字列へ未クォートで埋め込むとシェルインジェクションが成立しうる
+    // （空白・`;`・`$()` 等）。`shell_quote` で単一引用符クォートして埋め込む。
     let base_q = shell_quote(&base_path.display().to_string());
     let base_cubin_q = shell_quote(&format!("{}.cubin", base_path.display()));
     let swizzle_q = shell_quote(&swizzle_path.display().to_string());

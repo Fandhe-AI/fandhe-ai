@@ -1,45 +1,30 @@
-//! 常駐チェーンの CrossEntropy（mean）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の
-//! 静的文字列。イシュー #4364・親 #4363。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§10、
-//! 設計 `docs/train-step-resident-parts-design.md` §3）。
+//! 常駐チェーンの CrossEntropy（mean）の CUDA C ソース（NVRTC 実行時コンパイル用の静的文字列）。
+//! 決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§10、設計
+//! `docs/train-step-resident-parts-design.md` §3。`elementwise/cross_entropy.rs` が 2 定数を
+//! `nvrtc::compile_ptx` に渡す。
 //!
-//! `elementwise/cross_entropy.rs`（呼び出し元）が本モジュールの 2 定数を `nvrtc::compile_ptx` に渡し、
-//! `ops.rs::CudaBackendOps` の `cross_entropy_loss*_device*_tracked` 4 フックから使われる。
+//! # 演算順は CPU 参照へ逐語で揃える
+//! bit 一致の可能性を残すため並列縮約・`atomicAdd` は使わず、`backend-cpu::
+//! ops_train_chain_parts` と同順にする: NaN 伝播 max の左畳み込み（初期値 -inf。`fmaxf`
+//! 単独は不可）→ `sum += expf(v - mx)` を列順に逐次 → `lse = mx + logf(sum)` → 行ごとの
+//! `lse - row[t]` を行順に f32 で逐次加算 → `total / (float)m`（逆数乗算にしない）。`float` の積和は現れないため FMA 契約・NVRTC の
+//! `fmad` 既定は変えない。`expf`／`logf` のホスト libm との
+//! bit 一致は実機でしか決まらない（判定は REQ-2 統一複合判定。実測は決定記録 §10）。
 //!
-//! # 演算順は CPU 参照へ逐語で揃える（bit 一致の可能性を構造的に残す）
+//! # カーネル
+//! - forward（`ce_loss_f32`）: 1 ブロック 256 スレッド。256 行ごとのチャンクで各スレッドが
+//!   1 行の loss を共有メモリへ書き、thread 0 が行順に逐次加算する（m×C が大きいと並列度が
+//!   頭打ちになる既知の制約。多ブロック化は別イシュー）。
+//! - backward（`ce_loss_backward_f32`）: 1 スレッド 1 行（`grid = ceil(m/256)`）。`expf` の逐次和 → `/= sum` →
+//!   `dlogits[t] -= 1.0f` → `*= scale`。
 //!
-//! 比較先は同一デバイス（CUDA）の Tape 経路（ホストの `eval::cross_entropy_loss`・`softmax_along`）
-//! と、CPU 部品（`backend-cpu::ops_train_chain_parts`）。MSE カーネルの butterfly・並列縮約は
-//! 結合順序が変わり bit 一致の可能性を失うため使わない。次の順序を CPU と同一にする:
-//! NaN 伝播 max の左畳み込み（初期値 -inf。`fmaxf` 単独は使わない）→ `sum += expf(v - mx)` を列順に
-//! 逐次 → `lse = mx + logf(sum)` → 行ごとの `lse - row[t]` を **行順に f32 で逐次加算** →
-//! `total / (float)m`（逆数乗算にしない）。`float` の積和は現れないため FMA 契約・NVRTC の `fmad`
-//! 既定は変えない。`expf`／`logf` は CUDA の f32 数学関数で、ホスト libm と bit 一致するかは実機でしか
-//! 決まらない（成否は決定記録 §10 に実測として記録する。判定は REQ-2 統一複合判定）。
-//! `atomicAdd` は使わない（スケジューリング順に依存する非決定的加算を避ける）。
-//!
-//! # forward（`ce_loss_f32`）
-//!
-//! 1 ブロック 256 スレッド。256 行ごとのチャンクで、各スレッドが 1 行の loss を共有メモリへ書き、
-//! thread 0 が行順に逐次加算する。永続ワークスペース・2 段起動・プールは不要で、Graph capture との
-//! race も生じない。**既知の制約**: 1 ブロック実行なので m×C が大きいと並列度が頭打ちになる
-//! （性能ゲートは本イシューにない。多ブロック化は別イシュー）。
-//!
-//! # backward（`ce_loss_backward_f32`）
-//!
-//! 1 スレッド 1 行（`grid = ceil(m/256)`）。`e = expf(v-mx)` を書きながら逐次和 → 各要素を `/= sum`
-//! → `dlogits[t] -= 1.0f` → `*= scale`（CPU と同順）。
-//!
-//! # target 検査と失敗の扱い（REQ-8・OWASP A03）
-//!
-//! 復号前に `tf >= 0 && tf < 2^31 && floorf(tf) == tf`（NaN・inf はここで落ちる）を確かめ、`int` へ
-//! 変換した後に **整数で** `t < c` を比べる（`(float)c` との比較は C > 2^24 の丸めで壊れる。CPU の
-//! `class_index_above_f32_exact_range_is_accepted` と同じ理由）。不正値のときは `t` で索引せず、
-//! forward はその行の loss を NaN（全体の loss が NaN）、backward はその行の全要素へ NaN を書く
-//! （未書き込みを残さない）。CUDA はストリーム順序契約で `DispatchFailureCell` を使わないため
-//! （設計 §5）、失敗を値で表す多層防御であり、正規経路は `upload_class_targets` のホスト検証と
-//! チェーンの事前検証が先に止める。`__trap()` は sticky error で同 context の他 store まで壊すため採らない。
-//! 添字と行起点は `long long`。`idx < (long long)m * c`・`s < m`・`j < c` の手動境界チェックを残す
-//! （REQ-8。性能を理由に省略しない）。warp 幅に依存しないので `WarpGeometry` の注入は不要。
+//! # target 検査（REQ-8・OWASP A03）
+//! `tf >= 0 && tf < 2^31 && floorf(tf) == tf` を確かめ `int` へ変換した後に整数で `t < c` を
+//! 比べる（`(float)c` との比較は C > 2^24 で壊れる）。不正値では `t` で索引せず、forward は
+//! その行の loss を NaN、backward はその行の全要素へ NaN を書く（未書き込みを残さない）。CUDA はストリーム順序契約で
+//! `DispatchFailureCell` を使わないため（設計 §5）失敗を値で表す多層防御で、正規経路は
+//! `upload_class_targets` のホスト検証とチェーンの事前検証が先に止める。`__trap()` は sticky
+//! error で他 store まで壊すため採らない。添字は `long long`、手動境界チェックを残す。
 
 /// 1 スレッドブロックあたりのスレッド数（forward のチャンク幅・backward の行数/ブロック）。
 pub const CE_BLOCK_DIM: u32 = 256;

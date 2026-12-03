@@ -1,52 +1,26 @@
-//! `sort`／`topk`（`torch.sort`／`torch.topk` 相当。イシュー #1741）の
-//! CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列）。
+//! `sort`／`topk`（`torch.sort`／`torch.topk` 相当）の CUDA C ソース（NVRTC 実行時
+//! コンパイル用の静的文字列）。`sort.rs` が 3 定数を `nvrtc::compile_ptx` に渡す。
+//! ソースは `nvcc` 事前コンパイルせず文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
 //!
-//! `sort.rs`（呼び出し元）は本モジュールの 3 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels_unique.rs` と
-//! 同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
-//! （ビルド時に nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit
-//! 非搭載環境でも `cargo build --workspace` が成立する」契約を維持
-//! する。`.claude/rules/deps-policy.md`）。
-//!
-//! アルゴリズム・鍵設計・ライン分解は [`crate::sort_model`] モジュール
-//! doc が正であり、本モジュールの 3 カーネルは同モジュールの
-//! `value_key`／`composite_key`／`line_layout` と数学的に同一の処理を
-//! GPU 側で逐語的に再実装したもの（同モジュールの
-//! `#[cfg(test)]` ホストモデルが両者の一致を Linux 実行可能テストで
-//! 検証する）。
+//! アルゴリズム・鍵設計・ライン分解は [`crate::sort_model`] のモジュール doc が正で、3 カーネルは
+//! 同モジュールの `value_key`／`composite_key`／`line_layout` を GPU 側で逐語的に再実装した
+//! もの（`#[cfg(test)]` のホストモデルが一致を検証する）。
 //!
 //! # 3 カーネルの役割
 //!
-//! - [`SORT_BUILD_KEYS_U64`]（`sort_build_keys_u64`）: `input`（行優先
-//!   contiguous）から各ライン `outer*inner` 本ぶんの 64bit 合成キー
-//!   配列（`lines * padded` 長）を構築する。`i < dim_size` の位置は
-//!   実データのキー、`i >= dim_size`（パディング域）は
-//!   `0xFFFFFFFFFFFFFFFF`（全実キーより大きい）を書く。
-//! - [`BITONIC_STEP_U64`]（`bitonic_step_u64`）: 標準的なビットニック
-//!   ソートの 1 比較ステップを、ライン単位（`padded` 長ごと）に独立に
-//!   適用する。整数 compare/swap のみで浮動小数点演算を含まないため
-//!   決定的（`kernels_unique.rs::BITONIC_STEP_U32` と同じ設計）。
-//! - [`SORT_FINALIZE_F32`]（`sort_finalize_f32`）: 各ラインの先頭
-//!   `out_len` 要素（`sort` は `out_len == dim_size`、`topk` は
-//!   `out_len == k`）を読み、キー下位 32bit（元添字）で `input` を
-//!   gather して `values`／`index` へ書く。
+//! - [`SORT_BUILD_KEYS_U64`]: `input` から各ライン `outer*inner` 本分の 64bit 合成キー配列
+//!   （`lines * padded` 長）を構築する。パディング域（`i >= dim_size`）は
+//!   `0xFFFFFFFFFFFFFFFF`（全実キーより大きい）。
+//! - [`BITONIC_STEP_U64`]: ビットニックソートの 1 比較ステップをライン単位に独立に適用する。
+//!   整数 compare/swap のみで決定的。
+//! - [`SORT_FINALIZE_F32`]: 各ラインの先頭 `out_len` 要素（`sort` は `dim_size`、`topk` は `k`）を
+//!   読み、キー下位 32bit（元添字）で `input` を gather して `values`／`index` へ書く。
 //!
-//! # REQ-8（カーネル境界検査規約）
+//! # REQ-8・決定性
 //!
-//! 全カーネルで自スレッドの担当範囲（`gid < total`）・`in_pos`／
-//! `out_pos` が対応するバッファの確保長（`numel_in`／`numel_out`）に
-//! 収まることを検査する。添字演算は `long long`（`kernels_reduce.rs`
-//! の教訓と同じ理由。`i32::MAX` 近傍でのオーバーフロー回避）で行う。
-//! 最適化を理由に境界検査を省略しない。
-//!
-//! # 決定性
-//!
-//! `sort_build_keys_u64`・`bitonic_step_u64` は整数演算のみ（浮動小数点
-//! 比較は `isnan`／`==` の 2 種のみで、いずれも NVRTC の高速数学モード
-//! に非依存）。`sort_finalize_f32` は `input` の要素を無演算で読み出す
-//! だけ（`values` は算術演算を含まない gather）。全体として run-to-run
-//! で bit 同一の出力を返す（`fandhe_ai_tensor_core::BackendOps::sort`
-//! doc の順序契約 4）。
+//! 全カーネルで `gid < total` と `in_pos`／`out_pos` が確保長に収まることを検査し、添字演算は
+//! `long long`（省略しない）。整数演算のみ（浮動小数点比較は `isnan`／`==` だけ）と無演算の
+//! gather なので run-to-run で bit 同一（`BackendOps::sort` doc の順序契約 4）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_unique::
 /// UNIQUE_BLOCK_DIM` と同じ値・同じ理由）。
