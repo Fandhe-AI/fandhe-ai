@@ -477,7 +477,8 @@ pub enum CudaError {
     /// 仮数）丸めで `±inf` へオーバーフローする値が含まれていたことを表す。
     ///
     /// 本経路は `MMA_TF32X3_SPLIT`（`kernels_mma_tf32x3.rs`）でオペランドを `hi = round_tf32(v)`／
-    /// `lo = round_tf32(v - hi)` の 2 語へレジスタ段で分割する。(1)、または (2) の `hi` 自体が `±inf`
+    /// `lo = round_tf32(v - hi)` の 2 語へレジスタ段で分割する。(1) `v` が非有限（`±inf`／`NaN`）の場合、
+    /// または (2) `v` は有限でも仮数の丸め上げが指数へ繰り上がり `hi = round_tf32(v)` 自体が `±inf`
     /// になる場合（`f32::MAX` 等。`gemm_mma_tf32x3.rs::tf32_round_overflows` 参照）、`v - hi` は
     /// `inf - inf = NaN` 等の不定形になり `lo` が汚染され、有限な相手オペランドとの `mma.sync` で
     /// `inf * 0 = NaN` のような偽の `NaN` を生みうる（単一 TF32／FP32 厳密経路が返す `±inf`／有限値と

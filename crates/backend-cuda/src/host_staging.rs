@@ -404,7 +404,7 @@ pub(crate) fn put_back(
 }
 
 // ---------------------------------------------------------------------
-// H2D 用ステージング（#1585。低レイヤー診断 `docs/perf/lowlayer-diagnosis-*.md` §7 表の B-3 行）。
+// H2D 用ステージング（#1585。低レイヤー診断 `docs/perf/lowlayer-diagnosis-2026-09-12.md` §7 表の B-3 行）。
 //
 // 上記の [`HostStagingCache`]・[`put_back`] は `MemoryOps::with_host_view`（D2H 側。#1336/#1478）
 // 専用のキャッシュ。本節はホスト→デバイス方向（H2D）向けの対称な機構を、既定 OFF・明示 opt-in で

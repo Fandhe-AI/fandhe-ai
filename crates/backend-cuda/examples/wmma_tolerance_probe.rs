@@ -94,8 +94,12 @@ use half::f16;
 /// テストと同じ形状に、K スイープ（M=N=256 固定で K=256/512/1024/4096）を足し、桁落ち蓄積と K の
 /// 関係を見る）。
 ///
-/// - 両 ignored parity suite の全形状を含む。TF32 側の `(1, 1, 1)`（K タイル未満の極小形状）と、
-///   f16 側の `(17, 19, 23)`（TF32 側の `(17, 23, 19)` とは n・k が入れ替わった別形状）を共に残す。
+/// - 両 ignored parity suite の全形状を含む。
+///   - `tests/gemm_wmma_tf32.rs::wmma_tf32_matches_reference_across_shapes` の `(1, 1, 1)`
+///     （K タイル未満の極小形状）。
+///   - `tests/cpu_cuda_wmma_parity.rs::wmma_f16_matches_reference_across_shapes` の `(17, 19, 23)`
+///     （m=17, n=19, k=23）。TF32 側の `(17, 23, 19)`（m=17, n=23, k=19）とは n・k が入れ替わった
+///     別形状のため、いずれも残す。
 /// - 意図的な重複: 「256x256x256 (block tile x8)」と「256x256x256 (K sweep base)」は同一の形状・
 ///   シード（`m` 由来）で同一結果になる。前者は block tile 系列の完成、後者は K スイープの起点という
 ///   別の意味を持たせるため両方残す（`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §2 の
