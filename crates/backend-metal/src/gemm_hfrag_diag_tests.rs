@@ -1,92 +1,28 @@
-//! hfrag 候補（half フラグメント／f32 累算。イシュー #1369・親 #1368 E9）
-//! の純カーネル専有時間（GPU タイムスタンプ。`kernel_gpu`。イシュー
-//! #1276）を M4 Max で 5 回中央値比較し、opt-in 候補として前進させる
-//! 価値があるかを判定する診断テスト群（イシュー #1370。兄弟 E7/E8
-//! （`gemm_bk32_diag_tests.rs`／`gemm_bm128_diag_tests.rs`）と同型の
-//! 構成）。
+//! hfrag 候補（half フラグメント／f32 累算。イシュー #1369・親 #1368 E9）の純カーネル専有時間
+//! （GPU タイムスタンプの `kernel_gpu`）を M4 Max で 5 回中央値比較し、opt-in 候補として前進
+//! させる価値があるかを判定する診断テスト群（イシュー #1370。兄弟 E7/E8 と同型）。
 //!
-//! # 系列構成（`docs/perf/metal-gemm-hfrag-candidate.md` §9 参照）
+//! 系列構成（`docs/perf/metal-gemm-hfrag-candidate.md` §9）:
+//! - S（候補スイープ）: hfrag × 全 staged `tile::CANDIDATES[0..=10]` を N=1024/2048/4096 で
+//!   単独計測し、N ごとの hfrag 最良タイルを確定する（hfrag の SMEM 使用量は f32 版の半分のため
+//!   最適タイルが f32 と同じとは限らない）。
+//! - A（同一タイル比較）: `tile::select_for_verified_device` の構成を f32/hfrag 両 arm に使い、
+//!   N=512/1024/2048/4096 でタイル形状を揃えた half MMA 効果を直接比較する。
+//! - B（採否の根拠）: head を S の N 別最良タイル、base を本番選択構成とする。本番結線は
+//!   opt-in 公開 API 設計＋ユーザー承認が前提で、本イシューの「採否」は前進させる価値の判定に限る。
 //!
-//! - **S（候補スイープ）**: hfrag × 全 staged `tile::CANDIDATES[0..=10]`
-//!   を N=1024/2048/4096 で単独計測し、N ごとの hfrag 最良タイルを
-//!   確定する（`select_for_verified_device` の構成は f32 向けにチューニングされて
-//!   おり、hfrag の SMEM 使用量は f32 版のちょうど半分〈`tile::
-//!   TileConfig::shared_mem_bytes_hfrag_for`〉のため、hfrag に最適な
-//!   タイルが f32 と同じとは限らない）。
-//! - **A（同一タイル比較）**: `tile::select_for_verified_device` が選ぶ構成を
-//!   base（f32）/head（hfrag）両 arm に使い、N=512/1024/2048/4096 で
-//!   「タイル形状を揃えた純粋な half MMA 効果」を直接比較する。
-//! - **B（結線判断の根拠）**: head を S 系列で確定した N 別最良タイル、
-//!   base を本番選択構成（`select_for_verified_device`）とし、N=512/1024/2048/
-//!   4096 で採否判断の主根拠とする（`docs/perf/metal-gemm-hfrag-
-//!   candidate.md` §2.4 のとおり、本番結線自体は opt-in 公開 API 設計＋
-//!   ユーザー承認が前提。本イシューの「採否」は「opt-in 候補として前進
-//!   させる価値があるか」の判定に限る）。
+//! 入力の丸め: `gemm_simdgroup_tiled_hfrag` は f32→half 変換するため、丸めなし f32 参照に
+//! 統一複合判定（相対 1e-3 未満または絶対 1e-5 未満）は一般に成立しない。A/B は
+//! `round_to_half_representable` で入力を half 表現可能な f32 へ丸めて両 arm に同一入力として渡す
+//! （差は K 方向加算順序のみ。計測時間には中立）。S は単独計測のため正確性検査を行わない。
 //!
-//! # 入力の丸め（hfrag 側の複合判定を成立させるための前提）
-//!
-//! `gemm_simdgroup_tiled_hfrag` は協調ロード時に f32→half 変換するため、
-//! 丸めなし f32 参照に対しては統一複合判定（相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満）が一般に成立しない（`tests/gemm_hfrag_parity.rs`・
-//! `docs/perf/metal-gemm-hfrag-candidate.md` §2.4/§4 で実測済み）。本
-//! ファイルは A/B 両系列で `round_to_half_representable` により入力を
-//! half 表現可能な f32 へ事前丸めしてから両 arm（f32／hfrag）へ同一
-//! 入力として渡す。half への変換自体は恒等写像（丸め済み値は f32→half
-//! で値が変わらない）で積は f32 で厳密なため、f32 経路との差は K 方向
-//! 加算順序のみとなり複合判定は pass する設計（S 系列は hfrag 単独計測
-//! のため正確性検査を行わない — 単独計測に「比較先」が存在しないため）。
-//! この丸めは計測時間に対しては中立（同一データサイズ・同一メモリ
-//! アクセスパターンのため、値がどう丸められているかは kernel_gpu に
-//! 影響しない）。
-//!
-//! # 配置理由（E7/E8 と同じ判断）
-//!
-//! `gemm::MetalGemm::diag_encode_tiled_hfrag_nn`（`#[cfg(test)]
-//! pub(crate)`。イシュー #1369）・`gemm_reuse_phase_diag_tests::
-//! {DiagKernel, measure_one_phase_trial_with, WARMUP_TRIALS,
-//! MEASURED_TRIALS, gen_square_ab, median_of}`（いずれも `pub(crate)`。
-//! イシュー #1370 で `DiagKernel`／`measure_one_phase_trial_with` を
-//! 新設）・`gemm_bk32_diag_tests::run_ab_pair_kernels`（`pub(crate)`。
-//! イシュー #1370 で base/head 独立カーネル指定へ一般化）・
-//! `tile::{CANDIDATES, select_for_verified_device}` へ到達するため、integration
-//! test ではなく `lib.rs` の兄弟モジュールとして配置する。`objc2` 系 FFI
-//! 型に触れるため `cfg(all(test, target_os = "macos"))` を付ける。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! `measure_one_phase_trial_with` は `ctx.synchronize_with_gpu_
-//! timestamps()` でプロセスワイドの完了バッチ数を検証するため、GPU 上
-//! での複数テストスレッド競合を避ける必要がある（既存診断テスト群と
-//! 同じ理由）。
-//!
-//! # メモリ使用量
-//!
-//! S 系列は N=4096・11 候補を N ごとのループスコープで `keep_alive` を
-//! drop してから次の候補へ進むため、ピークは 1 候補分
-//! （(20 warmup + 20 測定) × 4096² × 4 bytes ≈ 2.7 GiB）に抑える。A/B
-//! 系列は E7/E8 と同じ 2 arm 同時保持（N=4096 で最大 約 5.4 GiB）を
-//! N ごとのループスコープで抑える。本機 64 GiB のため truncate 不要
-//! （既存診断テスト群と同じ設計）。
-//!
-//! # gating しない方針（既存 diag テストと同じ理由）
-//!
-//! S 系列・A/B 系列とも実行が成功すること（例外なく完了すること）のみを
-//! 検証条件とし、`kernel_gpu` の大小関係への `assert!` は行わない
-//! （有効性判断は `docs/perf/metal-gemm-hfrag-candidate.md` §9 で人間が
-//! 行う。環境揺らぎによる flaky 化防止）。ただし以下は fail-closed に
-//! 検証する:
-//!
-//! - `resolved_cfg == cfg`（フォールバック非経由。`measure_one_phase_
-//!   trial_with` 内・`run_ab_pair_kernels` 内の既存 assert がそのまま
-//!   適用される）
-//! - A/B 系列: trial 0 の base（f32）/head（hfrag、丸め済み入力）出力が
-//!   複合判定に pass する（`run_ab_pair_kernels` 内の既存 assert）
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `tile.rs`／`gemm.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（診断テスト追加のみ）。opt-in 候補としての前進可否は
-//! `docs/perf/metal-gemm-hfrag-candidate.md` §9 側で判断する。
+//! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)` 項目へ到達するため（`objc2` 系 FFI 型に触れるので
+//!   `cfg(all(test, target_os = "macos"))`）。
+//! - 実行は必ず `--test-threads=1`（`ctx.synchronize_with_gpu_timestamps()` がプロセスワイドの完了バッチ数を検証するため）。
+//! - メモリ: S は 1 候補分（約 2.7 GiB）、A/B は 2 arm 同時保持（N=4096 で約 5.4 GiB）。N ごとのスコープで `keep_alive` を drop する。
+//! - gating しない: `kernel_gpu` の大小への `assert!` は行わない（有効性判断は上記 §9 で人間が行う）。
+//!   `resolved_cfg == cfg` と A/B の trial 0 出力の複合判定 pass は fail-closed に検証する。
+//! - プロダクションコード（`tile.rs`／`gemm.rs`／`shaders/gemm.metal`）は変更しない。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

@@ -1,92 +1,25 @@
-//! E7 実測（イシュー #1324/#1329 に続く採否判断。イシュー #1330）:
-//! `tile::CANDIDATES[9]`（64×64・`bk=32`・wm2wn2。イシュー #1329・
-//! PR #1391 で追加。K ループ 1 反復あたりの `threadgroup_barrier` 往復を
-//! 半減させる狙い）の純カーネル時間（GPU タイムスタンプ。イシュー #1276
-//! の `kernel_gpu` 変種）を、
+//! E7 実測（イシュー #1330）: `tile::CANDIDATES[9]`（64×64・`bk=32`・wm2wn2。K ループ 1 反復
+//! あたりの `threadgroup_barrier` 往復を半減させる狙い）の純カーネル時間（GPU タイムスタンプの
+//! `kernel_gpu` 変種）を、N=1024/2048/4096（B 系列は 512 も）× 5 プロセス起動・5 回中央値で
+//! 次の 2 系列と比較し、`tile::select` への組み込み可否を判定する診断テスト。
 //!
-//! - **A 系列**: `tile::CANDIDATES[0]`（同じ 64×64 タイル・`bk=16`。
-//!   `[9]` の直接比較対象）
-//! - **B 系列**: `tile::select_for_verified_device` が実際に選ぶ本番選択構成
-//!   （M4 Max では N=512→`[5]`・1024→`[6]`・2048→`[1]`・4096→`[2]`）
+//! - A 系列: `tile::CANDIDATES[0]`（同じ 64×64・`bk=16`。`[9]` の直接比較対象）
+//! - B 系列: `tile::select_for_verified_device` が選ぶ本番構成（M4 Max では N=512→`[5]`・
+//!   1024→`[6]`・2048→`[1]`・4096→`[2]`）
 //!
-//! の 2 系列で N=1024/2048/4096（B 系列は 512 も含む）× 5 プロセス
-//!起動・5 回中央値比較し、`tile::select` への `CANDIDATES[9]` 組み込み
-//! 可否を判定するための診断テスト。
+//! A 系列単独では組み込み可否を判断できない（本番は N=2048/4096 で `[0]` を選ばず、N=4096 で
+//! `[0]` は本番構成 `[2]` より約 7.7 倍遅い）。A はバリア半減仮説への直接回答に限り、B を
+//! 唯一の根拠とする（`docs/perf/metal-gemm-n4096-kernel-gap.md` §14）。
 //!
-//! # A 系列単独では「組み込み可否」を判断できない（計画上の前提）
-//!
-//! 本番 `dispatch_auto`（`tile::select_for_verified_device` の M4 Max 厳密一致
-//! テーブル）は N=2048/4096 で `CANDIDATES[0]` を選ばない（`docs/perf/
-//! metal-gemm-n4096-kernel-gap.md` §12 実測: `[0]` は N=4096 で本番選択
-//! 構成 `[2]` より約 7.7 倍遅い）。したがって `[9]` が `[0]` に勝っても
-//! `select` を触る根拠にはならない。A 系列は #1324 の「バリア半減
-//! 仮説」に対する直接回答（`[9]` vs `[0]` の isolated 比較）に限定し、
-//! B 系列（`[9]` vs 本番選択構成）を組み込み判断の唯一の根拠とする
-//! （`docs/perf/metal-gemm-n4096-kernel-gap.md` §14 参照）。
-//!
-//! # 両 arm とも同一の `MetalGemm::new`（既定 Legacy 構成）インスタンス
-//!
-//! E6（`gemm_tile_class_diag_tests.rs`）は base/head で `TileClassMode`
-//! が異なるため 2 個の `MetalGemm` インスタンスを必要としたが、本テスト
-//! は base/head とも実行モード自体は同一（既定構成）で `TileConfig`
-//! （タイル形状）のみが異なる。`gemm::MetalGemm::diag_encode_tiled_nn`
-//! は `cfg: tile::TileConfig` を呼び出しごとの引数として受け取るため、
-//! 1 個の `MetalGemm::new(&ctx)` インスタンスを base/head 双方で共有
-//! できる（`gemm_reuse_phase_diag_tests::measure_one_phase_trial` の
-//! 呼び出し方をそのまま踏襲。プロダクションコードは無変更）。
-//!
-//! # 配置理由（`gemm_tile_class_diag_tests.rs` と同じ判断）
-//!
-//! `gemm::MetalGemm::diag_encode_tiled_nn`（`#[cfg(test)] pub(crate)`）・
-//! `gemm_reuse_phase_diag_tests::{measure_one_phase_trial, WARMUP_TRIALS,
-//! MEASURED_TRIALS, gen_square_ab, median_of}`（いずれも `pub(crate)`）・
-//! `tile::{CANDIDATES, select_for_verified_device}`（`pub(crate)`／`pub`）へ到達
-//! するため、integration test ではなく `lib.rs` の兄弟モジュールとして
-//! 配置する。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! `measure_one_phase_trial` は `ctx.synchronize_with_gpu_timestamps()`
-//! でプロセスワイドの完了バッチ数を検証するため、GPU 上での複数テスト
-//! スレッド競合を避ける必要がある（`gemm_tile_class_diag_tests.rs` と
-//! 同じ理由）。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブは A 系列 N=4096・2 arm 同時保持で
-//! (20 warmup + 20 測定) × 4096² × 4 bytes × 2 arm ≈ 5.4 GiB（統合
-//! メモリ上。本機 64 GiB のため truncate 不要）。N ごとのループスコープで
-//! 両 arm の `keep_alive` を drop してから次の N へ進むことでピークを
-//! 1 N 分に抑える（`gemm_tile_class_diag_tests.rs` と同じ設計）。
-//!
-//! # gating しない方針（既存 diag テストと同じ理由）
-//!
-//! 実行が成功すること（例外なく完了すること）のみを検証条件とし、
-//! `kernel_gpu` の大小関係への `assert!` は行わない（有効性判断は
-//! `docs/perf/metal-gemm-n4096-kernel-gap.md` §14 で人間が行う。環境
-//! 揺らぎによる flaky 化防止）。ただし以下は fail-closed に検証する:
-//!
-//! - `resolved_cfg == cfg`（フォールバック非経由。片側だけ別構成へ
-//!   フォールバックした反復を性能比較に混入させない。`[9]` が
-//!   `pipeline_for_tile` でフォールバックした場合はここで panic する
-//!   ため、その事実自体が REJECT の根拠になる）
-//! - trial 0 の base/head 出力が
-//!   [`fandhe_ai_backend_cpu::parity::compare`] の複合判定（相対誤差
-//!   1e-3 未満 または 絶対誤差 1e-5 未満）に pass する（**bit 完全一致は
-//!   要求しない**。`[9]` は `bk=32` で K 分割粒度が `[0]`／本番選択構成
-//!   〈いずれも `bk=16` または `bk=32`〈`[5]`〉〉と異なりうるため、
-//!   浮動小数点加算順序が変わり bit 一致は契約外——`coding-rust.md`
-//!   「バックエンド間数値一致は統一複合判定」を単一バックエンド内の
-//!   タイル形状違い比較にも適用する）
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `tile.rs`／`gemm.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（診断テスト追加のみ）。`tile::select`／
-//! `select_with_occupancy_for_device` の候補表への `CANDIDATES[9]` 組み
-//! 込みは本ファイルの実測結果を受けて別途 `docs/perf/
-//! metal-gemm-n4096-kernel-gap.md` §14 側で判断する。ADOPT の場合の
-//! `tile.rs` 変更は別コミット（同一 PR 内の別ステップ）で行う。
+//! - 両 arm は同一の `MetalGemm::new` インスタンスを共有する（`diag_encode_tiled_nn` が `cfg` を引数に取る）。
+//! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)` 項目へ到達するため。
+//! - 実行は必ず `--test-threads=1`（`synchronize_with_gpu_timestamps()` がプロセスワイドの完了バッチ数を検証するため）。
+//! - メモリ: A 系列 N=4096・2 arm 同時保持で約 5.4 GiB。N ごとのスコープで `keep_alive` を drop してピークを抑える。
+//! - gating しない: 完了のみを検証し `kernel_gpu` の大小への `assert!` は行わない（flaky 防止）。ただし
+//!   `resolved_cfg == cfg`（フォールバック混入の排除）と、trial 0 の出力が
+//!   [`fandhe_ai_backend_cpu::parity::compare`] の複合判定に pass することは fail-closed に検証する
+//!   （bit 一致は要求しない: K 分割粒度の違いで加算順序が変わるため）。
+//! - プロダクションコード（`tile.rs`／`gemm.rs`／`shaders/gemm.metal`）は変更しない。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

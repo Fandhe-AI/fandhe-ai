@@ -1,28 +1,19 @@
-//! `shaders/scan.metal`（累積和／累積積。イシュー #1740・親イシュー
-//! #1731）のホスト側逐語モデル。`crate::soft_f64` の binary64
-//! ソフトウェアエミュレーション（[`crate::soft_f64::widen_f32_bits`]／
+//! `shaders/scan.metal`（累積和／累積積。イシュー #1740・親イシュー #1731）のホスト側逐語モデル。
+//! `crate::soft_f64` の binary64 ソフトウェアエミュレーション（[`crate::soft_f64::widen_f32_bits`]／
 //! [`crate::soft_f64::add_f64_bits`]／[`crate::soft_f64::mul_f64_bits`]／
-//! [`crate::soft_f64::narrow_f64_bits`]）を `scan.metal::scan_f64_*`
-//! と同じ演算列で呼び出すことで、GPU 側カーネルが正しい binary64
-//! 逐次演算列を実行することを Mac 実機に到達できない環境
-//! （本実装環境。Linux・CI）でも機械的に裏付ける（`unique_model.rs`・
-//! `gather_scatter_model.rs` と同じ設計判断: `objc2` 系 FFI に触れない
-//! ため `cfg(target_os = "macos")` を付けない）。
+//! [`crate::soft_f64::narrow_f64_bits`]）を `scan.metal::scan_f64_*` と同じ演算列で呼び、Mac 実機の
+//! ない環境（Linux・CI）でも GPU 側の binary64 逐次演算列を機械的に裏付ける
+//! （`unique_model.rs`・`gather_scatter_model.rs` と同じ設計判断: FFI に触れないため
+//! `cfg(target_os = "macos")` を付けない）。
 //!
 //! # なぜこれが Metal 側の正しさの根拠になるか
 //!
-//! [`cumsum_lane_soft_f64`]／[`cumprod_lane_soft_f64`] は
-//! `scan.metal::cumsum_f32`／`cumprod_f32` の 1 lane 分のループ本体
-//! （`widen` → `add`／`mul` の逐次 → 各ステップ `narrow`）を Rust へ
-//! 逐語移植したものである。本モジュールの単体テストはこの逐語モデルを
-//! **native `f64` 逐次参照実装**（`cumsum_lane_native_f64`／
-//! `cumprod_lane_native_f64`。`backend-cpu::scan::cumsum`／`cumprod` と
-//! 同一アルゴリズム）と突き合わせ `to_bits` 完全一致（NaN はクラス
-//! 一致）を確認する。この一致は「`soft_f64` の個々の演算が `f64` と
-//! bit 一致する」ことに加えて「scan.metal のループ構造自体が正しい」
-//! ことも検証する（個々の演算の正しさは `soft_f64.rs` 自身の単体
-//! テストが既に広く確認済みだが、ループの組み方や `widen`／`narrow`
-//! を呼ぶ位置を誤ると本モジュールのテストが失敗する）。
+//! [`cumsum_lane_soft_f64`]／[`cumprod_lane_soft_f64`] は `scan.metal::cumsum_f32`／`cumprod_f32` の
+//! 1 lane 分のループ本体（`widen` → `add`／`mul` の逐次 → 各ステップ `narrow`）の逐語移植で、
+//! 単体テストが native `f64` 逐次参照実装（`cumsum_lane_native_f64`／`cumprod_lane_native_f64`。
+//! `backend-cpu::scan` と同一アルゴリズム）と `to_bits` 完全一致（NaN はクラス一致）を確認する。
+//! これは `soft_f64` の各演算の bit 一致に加えて、`widen`／`narrow` を呼ぶ位置やループの組み方を含む
+//! scan.metal のループ構造自体の正しさも検証する（個々の演算は `soft_f64.rs` 自身のテストが確認する）。
 
 use crate::soft_f64::{add_f64_bits, mul_f64_bits, narrow_f64_bits, widen_f32_bits};
 
@@ -141,8 +132,7 @@ pub enum ScanPrepareError {
     /// map_scan_prepare_error` は本 variant を `BackendError::
     /// Unsupported` へ写像し、`Var::cumsum`／`cumprod` のホスト
     /// フォールバック（`eval::cumsum_along`／`cumprod_along`）へ委ねる
-    /// （CUDA `CudaError::ScanSizeLimitExceeded` → `Unsupported` と同じ
-    /// 設計判断。PR #1849 Cursor Bugbot 指摘の是正）。
+    /// （CUDA `CudaError::ScanSizeLimitExceeded` → `Unsupported` と同じ設計判断）。
     SizeLimitExceeded {
         what: &'static str,
         value: usize,

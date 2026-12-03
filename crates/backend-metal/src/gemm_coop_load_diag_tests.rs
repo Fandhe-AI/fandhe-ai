@@ -1,90 +1,28 @@
-//! E4 協調ロードレイアウト候補（`tile::CoopLoadConfig`。イシュー #1298
-//! で実装・bit 一致を自己検証済み）の N=1024/2048/4096 純カーネル時間
-//! （GPU タイムスタンプ。イシュー #1276 の `kernel_gpu` 変種）を M4 Max
-//! で 5 回計測し、有効性（`tile::select` への組み込み可否・採用候補）を
-//! 判定する診断テスト（イシュー #1300）。
+//! E4 協調ロードレイアウト候補（`tile::CoopLoadConfig`）の N=1024/2048/4096 純カーネル時間
+//! （GPU タイムスタンプの `kernel_gpu` 変種）を M4 Max で 5 回計測し、有効性
+//! （`tile::select` への組み込み可否）を判定する診断テスト（イシュー #1300）。
 //!
-//! `docs/perf/metal-gemm-coop-load-candidates.md` §5「#1300 への
-//! 引き継ぎ」の指示に従い、以下 1 点を本ファイルの入口とする:
+//! - [`coop_load_kernel_gpu_ab_production_sizes`][]: 6 候補（`L0-P4`〈= 本番既定
+//!   `tile::COOP_LOAD_CONFIG`〉・`L0-P0`・`L0-P8`・`L1-P0`・`L1-P4`・`L1-P8`）の `MetalGemm` へ
+//!   `gemm_reuse_phase_diag_tests::measure_one_phase_trial` を trial ごとに開始オフセットを
+//!   回転して呼び、`kernel_gpu_secs` の中央値と base（`L0-P4`）比を出力する。
+//!   詳細は `docs/perf/metal-gemm-coop-load-candidates.md` §5。
 //!
-//! - [`coop_load_kernel_gpu_ab_production_sizes`][]: N=1024/2048/4096 で
-//!   6 候補（`L0-P4`〈= 本番既定 `tile::COOP_LOAD_CONFIG`。
-//!   `layout=RowLinear, pad=Four`〉・`L0-P0`・`L0-P8`・`L1-P0`・`L1-P4`・
-//!   `L1-P8`。`gemm::tests::coop_load_required_heads` と同一の 5 head +
-//!   base）の `MetalGemm` インスタンスへ `gemm_reuse_phase_diag_tests::
-//!   measure_one_phase_trial`（`pub(crate)`）を trial ごとに交互
-//!   （trial index による開始オフセット回転）で呼び、`kernel_gpu_secs`
-//!   の中央値・base（`L0-P4`）比を出力する。
+//! 6 候補は同一の `base_cfg = tile::select_for_verified_device(...)`（`staged=true` の本番選択構成）
+//! を使う。`CoopLoadConfig::pad_elems` は `!cfg.staged` で常に `0` を返し P0/P4/P8 が縮退して
+//! 比較が空振りするため、`base_cfg.staged` を fail-closed に assert する。E4 固有の懸念は
+//! `TGP_PAD=8` が共有メモリ使用量を増やし、`pipeline_for_tile` の事前検証で base と異なる
+//! `resolved_cfg` へ落ちうる点で、候補ごとに `base_cfg.shared_mem_bytes_for_pad(NN, cfg.pad_elems(base_cfg))`
+//! がデバイス上限（`MTLDevice::maxThreadgroupMemoryLength`）以下かを事前フィルタし、超える候補は
+//! 当該 N で計測対象外とする。通過した候補には `resolved_cfg == requested_cfg` の fail-closed
+//! assert を維持する（片側だけフォールバックした反復を比較に混入させないため）。
 //!
-//! # 候補と `TileConfig` の組み立て方（`gemm_frag_load_diag_tests.rs`
-//! との差分）
-//!
-//! E3（`FragLoadConfig`）と異なり、E4 の 6 候補はいずれも同一の
-//! `base_cfg = tile::select_for_verified_device(...)`（`staged=true` の本番選択
-//! 構成。`dispatch_auto` と同一解決）をそのまま使う（`{staged: false}`
-//! twin は不要）。`CoopLoadConfig::pad_elems` が `!cfg.staged` の場合に
-//! 常に `0` を返す契約（`tile.rs::CoopLoadConfig::pad_elems` doc
-//! comment）のため、`staged=false` では P0/P4/P8 が同一カーネルへ縮退し
-//! 比較が空振りするので、`base_cfg.staged` を fail-closed に assert する。
-//!
-//! かわりに E4 固有の懸念は「`TGP_PAD=8` が共有メモリ使用量を増やし、
-//! `pipeline_for_tile` の事前検証（`shared_mem_bytes_for_pad` が
-//! デバイス上限を超える場合の fallback chain 遷移）で base と異なる
-//! `resolved_cfg` に落ちうる」点にある。本ファイルは候補ごとに
-//! `base_cfg.shared_mem_bytes_for_pad(NN, cfg.pad_elems(base_cfg))` が
-//! デバイス上限（`MTLDevice::maxThreadgroupMemoryLength`）以下かを
-//! 事前フィルタし、超える候補は当該 N で計測対象外とする（`gemm_frag_
-//! load_diag_tests.rs` の device twin `validate` 事前フィルタと同型の
-//! 設計だが、E4 は `TileConfig` 自体を差し替えず同一 `base_cfg` の
-//! 共有メモリ見積りだけを候補ごとに変えて判定する点が異なる）。
-//! 事前フィルタを通過した active 候補には、E3 と同じく `resolved_cfg ==
-//! requested_cfg`（= `base_cfg`）の fail-closed assert を維持する
-//! （片側だけフォールバックした反復を性能比較に混入させないため）。
-//!
-//! # 配置理由（`gemm_frag_load_diag_tests.rs` と同じ判断）
-//!
-//! `gemm::MetalGemm::new_with_coop_load`（イシュー #1298 で追加した
-//! `pub` 面）・`gemm_reuse_phase_diag_tests::{measure_one_phase_trial,
-//! WARMUP_TRIALS, MEASURED_TRIALS, gen_square_ab, median_of}`（いずれも
-//! `pub(crate)`）・`tile::CoopLoadConfig::pad_elems`／
-//! `TileConfig::shared_mem_bytes_for_pad`（いずれも `pub(crate)`）へ
-//! 到達するため、integration test ではなく `lib.rs` の兄弟モジュールと
-//! して配置する。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! 同一プロセス内に 6 つの `MetalGemm`（いずれも `MetalContext::new()`。
-//! `cached_context()` ではない専用コンテキスト 1 個を共有）を構築するが、
-//! GPU 上での複数テストスレッド競合を避けるため `gemm_frag_load_diag_
-//! tests.rs` と同じ理由で `--test-threads=1` を前提とする。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096・6 候補同時保持で
-//! (20 warmup + 20 測定) × 4096² × 4 bytes × 6 候補 ≈ 16.1 GiB
-//! （統合メモリ上。本機 64 GiB のため truncate 不要）。N ごとのループ
-//! スコープで各候補の `keep_alive` を drop してから次の N へ進むことで
-//! ピークを 1 N 分に抑える（`gemm_frag_load_diag_tests.rs` と同じ考え方）。
-//!
-//! # gating しない方針（`gemm_frag_load_diag_tests.rs` と同じ理由）
-//!
-//! 実行が成功すること（例外なく完了すること）のみを検証条件とし、
-//! `kernel_gpu` の大小関係への `assert!` は行わない（E4 の有効性判断は
-//! ドキュメント側〈`docs/perf/metal-gemm-n4096-kernel-gap.md` §11〉で
-//! 人間が行う。環境揺らぎによる flaky 化防止）。`resolved_cfg ==
-//! requested_cfg`（フォールバック非経由）のみを fail-closed に assert
-//! する。
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `gemm.rs`／`tile.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（イシュー #1298 が既に追加済みの `#[cfg(test)] pub`／
-//! `pub(crate)` 面のみを利用する）。`tile::select` の候補表・本番既定
-//! （`MetalGemm::new` の `tile::COOP_LOAD_CONFIG`）への組み込みは本
-//! イシューのスコープ外（イシュー #1300 で REJECT・イシュー #1304 で
-//! 組み込み対象なしと確定済み。`docs/perf/metal-gemm-coop-load-
-//! candidates.md` §5・`docs/perf/metal-gemm-n4096-kernel-gap.md`
-//! §11.4・§18・本ファイル冒頭コメント参照）。
+//! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)` 項目へ到達するため。実行は必ず `--test-threads=1`
+//!   （専用 `MetalContext` 1 個を共有し、GPU 上でのテストスレッド競合を避ける）。
+//! - メモリ: N=4096・6 候補同時保持で約 16.1 GiB。N ごとのスコープで `keep_alive` を drop してピークを抑える。
+//! - gating しない: `kernel_gpu` の大小への `assert!` は行わない（有効性判断は
+//!   `docs/perf/metal-gemm-n4096-kernel-gap.md` §11 で人間が行う。flaky 防止）。
+//! - プロダクションコード（`gemm.rs`／`tile.rs`／`shaders/gemm.metal`）は変更しない。本番既定への組み込みは対象外（同 §18）。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

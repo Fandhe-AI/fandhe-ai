@@ -1,36 +1,21 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d）の起動 API（イシュー
-//! #1730・親 #1607・設計 `docs/pooling-ops-design.md`）。
+//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d）の起動 API（イシュー #1730・親 #1607・
+//! 設計 `docs/pooling-ops-design.md`）。
 //!
-//! `batch_norm.rs`・`im2col.rs` と同じ構成方針: [`MetalPooling::new`]
-//! が `shaders/pooling.metal` の 3 カーネルを実行時コンパイルして
-//! パイプラインを保持し、[`MetalPooling::run_max_pool2d_f32`]／
-//! [`MetalPooling::run_avg_pool2d_f32`]／[`MetalPooling::
-//! run_adaptive_avg_pool2d_f32`] へホスト側スライスを渡すだけで
-//! バッファ確保・ディスパッチ・readback を内部で完結できる。1d は
-//! 呼び出し元が `[N, C, 1, L]` へ reshape 併合してから渡す契約
-//! （本モジュールは常に rank 4 の `PoolDims` を扱う）。
+//! `batch_norm.rs`・`im2col.rs` と同じ構成: [`MetalPooling::new`] が `shaders/pooling.metal` の 3 カーネルを
+//! 実行時コンパイルしてパイプラインを保持し、[`MetalPooling::run_max_pool2d_f32`]／
+//! [`MetalPooling::run_avg_pool2d_f32`]／[`MetalPooling::run_adaptive_avg_pool2d_f32`] がバッファ確保・
+//! ディスパッチ・readback を内部で完結する。1d は呼び出し元が `[N, C, 1, L]` へ reshape 併合して渡す契約
+//! （本モジュールは常に rank 4 の `PoolDims` を扱う）。`ops::MetalBackendOps::{max_pool2d, avg_pool2d,
+//! adaptive_avg_pool2d}` は `Pool2dParams` の getter で分解してから本モジュールの `run_*` へ委譲する
+//! （`docs/pooling-ops-design.md` §15「Metal 実装（イシュー #1730）」）。
 //!
-//! **`ops::MetalBackendOps::{max_pool2d, avg_pool2d,
-//! adaptive_avg_pool2d}` への結線（Layer B）はイシュー #1730 実装時点
-//! では未実施だった**（兄弟イシュー #1728〈CPU〉が `Pool2dParams`／
-//! `BackendOps` のシグネチャを確定させるまで、並列実行される本
-//! イシューが `ops.rs` へ推測実装を加えると重複実装・rebase 衝突を
-//! 招くため）。#1728 マージ後の追従イシューで結線を完了した
-//! （`Pool2dParams` の getter で分解してから本モジュールの `run_*`
-//! へ委譲する `im2col.rs` と同じ二重検査方針。`docs/pooling-ops-
-//! design.md` §15「Metal 実装（イシュー #1730）」参照）。
+//! shape 検証（`im2col.rs`・`.claude/rules/security.md` A08 と同じ二重検査）: 本モジュール自身が
+//! [`crate::pooling_model::{derive_pool_dims, derive_adaptive_dims}`] で形状を独立に再検証し
+//! （呼び出し元の検査結果を信頼しない）、ホストスライスの実長検査も独立に行う。
 //!
-//! **shape 検証の責務分担**（`im2col.rs` モジュール doc・
-//! `.claude/rules/security.md` A08 と同じ二重検査方針）: 本モジュール
-//! 自身が [`crate::pooling_model::{derive_pool_dims,
-//! derive_adaptive_dims}`] で形状を独立に再検証する（呼び出し元の
-//! 検査結果を信頼しない）。ホストスライスの実長検査も独立に行う。
-//!
-//! **数値契約**（[`shaders/pooling.metal`](shaders/pooling.metal)
-//! 冒頭コメント参照）: `max_pool2d_f32` は選択演算のみのため CPU
-//! 参照実装と bit 完全一致（値・索引とも）。`avg_pool2d_f32`／
-//! `adaptive_avg_pool2d_f32` は soft-f64 逐次加算・除算により CPU
-//! `f64` 参照実装と bit 完全一致。
+//! 数値契約（[`shaders/pooling.metal`](shaders/pooling.metal) 冒頭参照）: `max_pool2d_f32` は選択演算のみで
+//! CPU 参照実装と bit 完全一致（値・索引とも）。`avg_pool2d_f32`／`adaptive_avg_pool2d_f32` は soft-f64
+//! 逐次加算・除算により CPU `f64` 参照実装と bit 完全一致。
 
 use std::ptr::NonNull;
 

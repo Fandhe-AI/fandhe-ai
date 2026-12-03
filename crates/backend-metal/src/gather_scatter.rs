@@ -1,54 +1,25 @@
 //! gather／scatter／scatter_add／one_hot カーネルの起動 API
-//! （gather／scatter／scatter_add はイシュー #1778、one_hot（**非微分
-//! 演算**）はイシュー #1755）。
+//! （gather／scatter／scatter_add はイシュー #1778、one_hot（非微分演算）はイシュー #1755）。
 //!
-//! [`MetalGatherScatter::new`] が `shaders/gather_scatter.metal`（4
-//! カーネル: `gather_f32`／`scatter_overwrite_f32`／`scatter_add_f32`／
-//! `one_hot_f32`）を実行時コンパイルしてパイプラインを保持し、
-//! [`MetalGatherScatter::run_gather_f32`]／[`MetalGatherScatter::
-//! run_scatter_f32`]／[`MetalGatherScatter::run_one_hot_f32`] へホスト側
-//! スライスを渡すだけでバッファ確保・ディスパッチ・readback を内部で
-//! 完結できる（`crate::elementwise::MetalElementwise` と同じ構成方針）。
-//! `run_one_hot_f32` は他 2 メソッドと異なり座標展開・ストライド
-//! （`shapes` バッファ）を一切使わない（`shaders/gather_scatter.metal`
-//! 冒頭コメント「one_hot」節参照）。
+//! [`MetalGatherScatter::new`] が `shaders/gather_scatter.metal`（4 カーネル）を実行時
+//! コンパイルしてパイプラインを保持し、[`MetalGatherScatter::run_gather_f32`]／
+//! [`MetalGatherScatter::run_scatter_f32`]／[`MetalGatherScatter::run_one_hot_f32`] が
+//! バッファ確保・ディスパッチ・readback を内部で完結する（`crate::elementwise::MetalElementwise`
+//! と同じ構成）。`run_one_hot_f32` は座標展開・ストライド（`shapes` バッファ）を使わない。
 //!
-//! `ops.rs::MetalBackendOps::gather`／`scatter`／`one_hot` から呼ばれる。呼び出し元
-//! （`ops.rs`）は shape 検査（[`fandhe_ai_tensor_core::gather_out_shape`]／
-//! [`fandhe_ai_tensor_core::scatter_out_shape`]）・
+//! `ops.rs::MetalBackendOps` から呼ばれ、呼び出し元が shape 検査・
 //! [`crate::gather_scatter_model::validate_shapes_fit_u32`]・
-//! [`crate::gather_scatter_model::validate_index_range`] を済ませてから
-//! 本モジュールを呼ぶが、[`MetalGatherScatter::run_gather_f32`]／
-//! [`MetalGatherScatter::run_scatter_f32`] は `pub` であり `ops.rs` を
-//! 経由せず直接呼び出せるため、呼び出し元の検査結果を信頼せず本モジュール
-//! 自身でも独立に同じ検査（[`crate::gather_scatter_model::
-//! validate_gather_launch`]／[`crate::gather_scatter_model::
-//! validate_scatter_launch`] に切り出し済み: [`fandhe_ai_tensor_core::
-//! gather_out_shape`]／[`fandhe_ai_tensor_core::scatter_out_shape`] の
-//! 再利用による rank 一致・`dim` が rank 範囲内・非 `dim` 軸の
-//! `in_shape`／`out_shape` と `index_shape` の整合〈gather は完全一致・
-//! scatter は `index_shape[axis] <= out_shape[axis]`〉・shape 各次元の
-//! `u32` 収容・`numel`（形状次元の積）が `u32` カーネル引数へ収まる
-//! こと・`index` の値域・**各スライス〈`input`／`index`／`src`〉の実長
-//! が対応する shape の要素数積と一致すること**）を行う（判定迂回経路を
-//! 作らないための多層防御。`.claude/rules/security.md` A08。`crates/
-//! backend-cpu/src/gather_scatter.rs` と同じ二重検査方針。codex-review
-//! 指摘）。非 `dim` 軸の整合検査を怠ると、rank・`dim` 自体は正しくても
-//! （例: `in_shape=[2,3]`・`index_shape=[5,3]`・`dim=1`）カーネル
-//! （`shaders/gather_scatter.metal`）の `gs_ravel(coords, in_shape,
-//! rank)` が `index_shape` 由来の非 `dim` 軸座標から `in_shape` の
-//! 実バッファ長を超えるオフセットを計算し GPU 側バッファ範囲外読み出し
-//! になりうる（advisor 指摘）。スライス実長の検査を怠ると、`shape`
-//! 引数（要素数積からカーネル引数 `numel` を導出）とスライス自体の
-//! 実長が食い違う入力（`MetalBuffer`／`MetalIndexBuffer` は渡された
-//! スライスの実長でバッファを確保する）で、カーネルが `shapes`／
-//! `numel` から導出した添字でバッファ範囲外を読む GPU 側 OOB になりうる。
-//! `validate_gather_launch`／`validate_scatter_launch` は `objc2` FFI に
-//! 一切触れない純関数のため Linux（本実装環境・CI）でも回帰テストできる
-//! （`crate::gather_scatter_model` の単体テスト。イシュー #1799
-//! レビュー指摘: 従来は macOS 実機限定〈`#[ignore]`〉の
-//! `tests/gather_scatter_parity.rs` でしか検証できておらず、Linux で
-//! 走る CI では実質未検証だった）。
+//! [`crate::gather_scatter_model::validate_index_range`] を済ませる。ただし
+//! `run_gather_f32`／`run_scatter_f32` は `pub` で `ops.rs` を経由せず呼べるため、本モジュール
+//! 自身でも独立に同じ検査（[`crate::gather_scatter_model::validate_gather_launch`]／
+//! [`crate::gather_scatter_model::validate_scatter_launch`]）を行う
+//! （多層防御。`.claude/rules/security.md` A08。`backend-cpu` と同じ二重検査方針）。
+//! - 検査対象: rank 一致・`dim` の範囲・非 `dim` 軸の `in_shape`／`out_shape` と
+//!   `index_shape` の整合・shape 各次元と `numel` の `u32` 収容・`index` の値域・
+//!   各スライスの実長と shape の要素数積の一致。
+//! - 怠ると: 実バッファ長を超える座標を計算し、GPU 側で範囲外読み出しになりうる。
+//!
+//! 検査は FFI に触れない純関数のため Linux CI でも単体テストできる（`crate::gather_scatter_model`）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
@@ -120,14 +91,11 @@ impl MetalGatherScatter {
 
     /// `gather_f32` カーネルを起動する（`torch.gather` 相当）。
     ///
-    /// `ops.rs` を経由しない直接呼び出しでも安全なよう、本関数自身が
-    /// 独立に shape・rank・`dim`・`index` 値域を検査する（モジュール
-    /// 冒頭コメント参照。実体は [`crate::gather_scatter_model::
-    /// validate_gather_launch`] へ切り出し済み——`objc2` FFI に触れない
-    /// 純関数のため Linux（本実装環境・CI）でも回帰テストできる。
-    /// イシュー #1799 レビュー指摘）。`index_shape` の要素数積
-    /// （＝出力要素数）が 0 の場合は空配列を返す（`MetalBuffer` は
-    /// 0 バイト確保を拒否するため、デバイス確保前に早期リターンする）。
+    /// `ops.rs` を経由しない直接呼び出しでも安全なよう、本関数自身が独立に
+    /// shape・rank・`dim`・`index` 値域を検査する（モジュール冒頭参照。実体は
+    /// [`crate::gather_scatter_model::validate_gather_launch`]）。`index_shape` の
+    /// 要素数積（＝出力要素数）が 0 の場合は空配列を返す（`MetalBuffer` は 0 バイト
+    /// 確保を拒否するため、デバイス確保前に早期リターンする）。
     pub fn run_gather_f32(
         &self,
         ctx: &MetalContext,
@@ -178,18 +146,11 @@ impl MetalGatherScatter {
     /// （`torch.scatter`／`torch.scatter_add` 相当。`reduce` で選択）。
     ///
     /// 独立検査の方針は [`Self::run_gather_f32`] と同じ（実体は
-    /// [`crate::gather_scatter_model::validate_scatter_launch`] へ
-    /// 切り出し済み。イシュー #1799 レビュー指摘）。`out_shape`
-    /// （＝`input.shape()`）の要素数積が 0 の場合は空配列を返す。
-    /// `index_shape`（＝`src.shape()`）の要素数積が 0（`out_shape` は
-    /// 非空）の場合は、`scatter_out_shape` が非 `dim` 軸で
-    /// `index_shape[axis] <= out_shape[axis]` のみを課す契約上
-    /// （`shaders/gather_scatter.metal` 冒頭コメント「scatter」節）
-    /// どの出力位置も `index` から触れられずホストモデル
-    /// （[`crate::gather_scatter_model::scatter_model`]）と同じく
-    /// `input` の完全なパススルーになるため、`MetalIndexBuffer`／
-    /// `MetalBuffer` が 0 バイト確保を拒否する前にこの契約上自明な
-    /// 結果を返す（Cursor Bugbot・codex-review P2 指摘）。
+    /// [`crate::gather_scatter_model::validate_scatter_launch`]）。`out_shape`
+    /// （＝`input.shape()`）の要素数積が 0 の場合は空配列を返す。`index_shape`
+    /// （＝`src.shape()`）の要素数積が 0（`out_shape` は非空）の場合は、どの出力位置も
+    /// `index` から触れられず、ホストモデル（[`crate::gather_scatter_model::scatter_model`]）
+    /// と同じく `input` のパススルーになるため、0 バイト確保を拒否される前にその結果を返す。
     #[allow(clippy::too_many_arguments)]
     pub fn run_scatter_f32(
         &self,

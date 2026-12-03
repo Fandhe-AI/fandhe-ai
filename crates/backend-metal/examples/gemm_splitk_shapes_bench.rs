@@ -1,74 +1,28 @@
 //! Metal GEMM の split-K ディスパッチ分岐設計検討（イシュー #810）向け、
 //! K 支配的非正方形状（M・N が小さく K が大きい GEMM）の劣化定量化ベンチ。
 //!
-//! `crate::tile::select`（`crate::gemm::MetalGemm::dispatch_auto` が使う本番
-//! タイル選択）は tall／wide／正方立方／大形状の 4 分岐のみを持ち、K 方向は
-//! `TileConfig::bk`（K ループ刻み）にしか反映されない（`tile.rs:788-793`）。
-//! すなわち 1 threadgroup が K 全域を直列にループする構造であり、M・N が小さく
-//! threadgroup 数（`ceil(M/bm)*ceil(N/bn)`）が GPU コア数に対して不足する形状
-//! では、K がいくら大きくても並列度が上がらない。MLX は同種の形状
-//! （`steel_gemm_splitk_axpby` 選択条件。`docs/backend-metal-splitk-decision.md`
-//! §1 に SHA 固定で記録）で split-K 専用カーネルへ分岐し、K 方向も
-//! threadgroup 分割の対象にする。
-//!
-//! 本イシューは**設計検討（調査・計測・記録）であり、`dispatch_auto`・
-//! シェーダの本番経路変更は行わない**（`docs/backend-metal-splitk-decision.md`
-//! §2 に採用時の設計方針のみを記録する）。`crates/backend-metal/src/`・
-//! `shaders/gemm.metal` は一切変更しない（#487・#549 と同じ「実装変更を伴わ
-//! ない調査・計測・記録タスク」の型）。
+//! `crate::tile::select` は K を `TileConfig::bk` にしか反映せず、threadgroup 数が GPU コア数に
+//! 不足する形状では K が大きくても並列度が上がらない（MLX は split-K 専用カーネルへ分岐。
+//! `docs/backend-metal-splitk-decision.md` §1）。本ベンチは計測・記録のみで本番経路は変えない。
 //!
 //! ## 実行方法
 //!
-//! 解析値（[`analytics`] モジュール: `tile::select` の選択結果・threadgroup
-//! 数・K ループ回数・arithmetic intensity・MLX split-K 選択域への該当有無）は
-//! `objc2` 系 FFI に触れない純粋関数のため macOS 以外でも算出できる:
+//! 解析値（[`analytics`] モジュール）は FFI に触れない純粋関数のため macOS 以外でも算出できる:
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_splitk_shapes_bench --release
 //! ```
 //!
-//! 実測（`tflops`）は macOS 実機限定。**計測境界は `dispatch_tiled_prepared`
-//! （§4 準拠 prepared 入口。`crates/backend-metal/examples/
-//! gemm_f32_prepared_bench.rs`〈#572〉と同型）を使い、A・B バッファの確保・
-//! アップロードは計測ループの外で 1 回だけ行い、計測対象はエンコード＋
-//! コマンドバッファ完了待ちのみに限定する**（readback も対象外）。
-//!
-//! この境界を選ぶ理由: 対象（K 支配的非正方。M・N が小さい）と対照（同程度
-//! FLOPs の正方立方）は総 FLOPs をほぼ揃えていても A・B の転送要素数
-//! （`m*k + k*n = 2*m*k`〈`M==N` のため〉対 `2*s^2`）は対象側が常に多く、
-//! 対象 12 点中で比率（対象/対照）は 2.0〜6.5536 倍の範囲で変動する（最大は
-//! `(32,32,8192)` 対 `(200,200,200)`: `2*32*8192=524288` 要素対
-//! `2*200^2=80000` 要素で 6.5536 倍。最小は `(256,256,2048)` 対
-//! `(512,512,512)` で 2.0 倍）。対象側が常により多くの転送を要する
-//! 方向性のある差のため、`dispatch_auto`（アップロード・readback を含む
-//! end-to-end 壁時計境界）で判定基準
-//! （`docs/perf/metal-gemm-splitk-shapes.md` §5 の `target/control < 0.7`）を
-//! 判定すると、この転送量差だけで閾値を跨ぎうる（実装の並列度不足とは
-//! 無関係な要因が判定へ混入する。codex-review 指摘対応。#810 PR #829）。
-//! `dispatch_tiled_prepared` はクレート内部（`crate::pipeline::
-//! make_pipeline_with_constants` 等）へアクセスせず公開 API のみで
-//! 転送を計測区間外へ切り離せるため、「本イシューは `crates/backend-metal/src/`
-//! を変更しない」制約と両立する。
-//!
-//! **順序バイアス対策**: 対象→対照の固定順で計測すると、サーマル状態・GPU
-//! クロック（DVFS）変動の系統誤差が一方だけに乗りうる（`bench_harness::ab`
-//! モジュールドキュメント・`docs/perf/metal-bench-noise-protocol.md` 参照）。
-//! 本 example は `bench_harness::ab::run_ab`（`crates/backend-metal/examples/
-//! gemm_swizzle_ab_bench.rs` フェーズ 2 と同型）で対象（side A）・対照
-//! （side B）をラウンドごとに順序反転（偶数ラウンドは対象先頭、奇数
-//! ラウンドは対照先頭）した interleaved 計測にし、ドリフトをラウンド間で
-//! 相殺する。
+//! 実測（`tflops`）は macOS 実機限定。計測境界は `dispatch_tiled_prepared`（A・B の確保・
+//! アップロードは計測外）。対象と対照で転送量が 2.0〜6.5536 倍違い、`dispatch_auto` の
+//! end-to-end 計測では転送量差だけで判定基準（`docs/perf/metal-gemm-splitk-shapes.md` §5）を
+//! 跨ぎうるため。順序バイアスは `bench_harness::ab::run_ab` の順序反転（interleaved）で相殺する。
 //!
 //! ## 対象形状・対照形状
 //!
-//! `docs/perf/metal-gemm-splitk-shapes.md`「対象形状群」節参照。要旨:
-//! - **対象（K 支配的非正方）**: `(M,N) ∈ {32, 64, 128, 256}`（`M == N`）
-//!   × `K ∈ {2048, 4096, 8192}` の代表点
-//! - **対照（同程度 FLOPs の正方立方形状）**: [`analytics::matched_cube_side`]
-//!   で `2*M*N*K` に最も近い `2*S^3`（`S` は 8 の倍数）を与える `S` を算出し、
-//!   `(S,S,S)` の正方立方 GEMM と比較する。TFLOPS は各形状自身の実 FLOPs で
-//!   正規化する比率指標のため、`S` の丸めによる FLOPs のわずかな差異は
-//!   比較の妥当性を損なわない（出力に両者の FLOPs 比も併記する）
+//! - 対象（K 支配的非正方）: `(M,N) ∈ {32, 64, 128, 256}`（`M == N`）× `K ∈ {2048, 4096, 8192}`
+//! - 対照: [`analytics::matched_cube_side`] で `2*M*N*K` に最も近い `2*S^3`（`S` は 8 の倍数）
+//!   を与える `S` の正方立方 GEMM。TFLOPS は各形状自身の FLOPs で正規化する比率指標。
 
 /// 並列度〈threadgroup 数〉・K ループ回数・MLX split-K 選択域該当判定の解析値。
 /// `objc2` 系 FFI に触れない純粋関数のため `cfg(target_os = "macos")` を
