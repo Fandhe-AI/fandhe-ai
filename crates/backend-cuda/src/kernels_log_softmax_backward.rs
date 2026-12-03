@@ -14,7 +14,7 @@
 //!   縮約は host と同じ O(cols) だが、行間と後続の elementwise 書き出しは 32 レーン並列のまま。
 //! - 数値: **bit 完全一致は主張しない**（`expf` が `f32::exp` と厳密一致する保証はない）。REQ-2 統一複合判定で
 //!   検証する（`crates/tensor-core/src/backend_ops.rs::BackendOps::log_softmax_backward` doc）。
-//! - REQ-8: `if (row >= rows) return;`（CTA 単位のガード）と `for (i = lane; i < cols; i += 32)` の手動ガード。
+//! - REQ-8: `if (row >= rows) return;`（grid-stride しない 1 対 1 マッピングのため CTA 単位のガードのみ）と `for (i = lane; i < cols; i += 32)` の手動ガード。
 //!   `row_base` は `long long` で `rows * cols` のオーバーフローを避ける。`INFINITY`／`__FLT_MAX__`／`#include` は
 //!   NVRTC で未定義になりうるため使わない（本カーネルは境界マスク定数を要さない）。
 

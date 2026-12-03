@@ -2,11 +2,11 @@
 //! `docs/perf/cuda-tensor-core-tolerance-tf32x3-gb10.md` §9 が要求する単発 TF32・FP32 厳密
 //! （`run_tiled_f32`）との比較を行う。計測境界は `gemm_mma_tf32_block_tile_bench.rs::
 //! measure_production` と同一（H2D／D2H は区間外、`launch_* + synchronize()` のみを計測）。
-//! 計測対象: `f32_simt`（[`CudaGemm::launch_tiled_f32`]。形状条件付きの classic／pipeline 選択は本番と同じ）・
+//! 計測対象: `f32_simt`（[`CudaGemm::launch_tiled_f32`]。`select_tiled_f32_kernel` の形状条件付き classic／pipeline 選択を本番と同じロジックで通す）・
 //! `mma_tf32`（[`CudaMmaTf32Gemm::launch_tf32`]。単発 TF32 mma.sync）・`mma_tf32x3`（[`CudaMmaTf32x3Gemm::launch_tf32x3`]。
 //! 3×TF32 split-single 法）・`wmma_tf32`（参考。[`CudaGemm::launch_wmma_tf32`]）。
 //! TF32 mma.sync／3×TF32 は cp.async 16 バイト整列制約（`n % 4 == 0 && k % 4 == 0`）を持つため、
-//! 対象形状は整列形状のみ（`SHAPES` 参照）。cc 8.0 未満・driver／NVRTC 非搭載では経路ごとに
+//! 対象形状は整列形状のみ（`SHAPES` 参照。`wmma_tolerance_probe.rs::is_mma_aligned` と同じ判定基準）。cc 8.0 未満・driver／NVRTC 非搭載では経路ごとに
 //! 理由を表示して当該経路だけスキップする（`f32_simt` は cc 制約が無く必ず計測する）。
 //!
 //! 実行:

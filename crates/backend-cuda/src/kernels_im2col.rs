@@ -10,7 +10,7 @@
 //!   `col2im_f32` はその随伴で `d_col: [N, G, K_g, P]` を `out: [N, Cin, H, W]` へ畳み戻す。
 //! - [`IM2COL_F32`]: 「`input` 内部位置ならコピー・padding 位置なら `0.0`」の 2 分岐だけの純粋なコピーで、
 //!   CPU 参照実装（`backend-cpu::im2col::im2col`）と **bit 完全一致**（`.claude/rules/coding-rust.md` 数値契約節）。
-//! - [`COL2IM_F32`]: 重なり窓の加算順を `(kh, kw)` row-major に固定して `double` アキュムレータへ逐次加算し、
+//! - [`COL2IM_F32`]: 重なり窓（`stride < dilation·(kernel−1)+1`）の加算順を `(kh, kw)` row-major に固定して `double` アキュムレータへ逐次加算し、
 //!   最後に 1 回 `float` へ downcast する（勾配の長軸縮約規約）。乗算を伴わない和なので FMA 融合の余地が無く、
 //!   CPU 参照実装 `backend-cpu::im2col::col2im` の `f64` 逐次和と **bit 完全一致**。
 //! - 座標計算（`h + p_h − kh·d_h` 等）は `long long` で行い、減算結果が負なら「この窓には寄与しない」。

@@ -3,11 +3,12 @@
 //! `kernels_wmma_opt.rs::WMMA_TF32_STAGED_STAGES`（既定 3）は GB10 実機の occupancy 実測
 //! （ncu 16.6%）を踏まえても採否が未確定のまま固定されている（追跡は #742）。既定ブロックタイル
 //! （block_m=block_n=64・k_tile=16）の static `__shared__` は 48KiB 上限
-//! （[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）で stages<=3 しか焼き込めないため、
+//! （[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）により stages<=3 しか焼き込めないため、
 //! 本 example は**計測専用の動的共有メモリ変種**
 //! （`fandhe_ai_backend_cuda::diagnostics::render_wmma_tf32_staged_dyn`。
-//! `WMMA_TF32_STAGED_DYNAMIC_SMEM=1` の `#if` 分岐）で stages 2..=10 を GB10 実測 optin 予算
-//! （`device.rs::shared_memory_per_block_optin`）の範囲で計測する。
+//! `WMMA_TF32_STAGED_DYNAMIC_SMEM=1` の `#if` 分岐。opt-in 属性 `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` で
+//! 48KiB を超える割り当てを行う）で stages 2..=10 を GB10 実測 optin 予算
+//! （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`。`device.rs::shared_memory_per_block_optin`）の範囲で計測する。
 //!
 //! 本番経路（static・stages=3・`gemm.rs` の 3 段フォールバック選択）は変更しない。動的 SMEM 変種は
 //! `internal-diagnostics`（既定 off）配下でのみコンパイルされ、比較基準行として本番経路
@@ -15,7 +16,8 @@
 //!
 //! CUDA／NVRTC 非搭載・cc<8.0・opt-in 予算未取得では理由を表示して正常終了する。段数ごとの
 //! コンパイル失敗・optin 超過・parity 不一致・計測中の起動失敗は SKIP／FAIL 表示して残りの段数を
-//! 継続する（`measure_dyn_staged`／`measure_production_wmma_tf32` が最初の `CudaError` を `Result` で返す）。
+//! 継続する（動的 SMEM 変種側・static 比較基準側の双方。fail-closed だがスイープ全体は止めない設計で、
+//! `measure_dyn_staged`／`measure_production_wmma_tf32` が計測クロージャ内で最初の `CudaError` を捕捉して `Result` で返す）。
 //! 実測値・採否判断は `docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md`。
 //!
 //! ```sh

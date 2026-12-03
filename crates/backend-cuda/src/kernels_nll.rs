@@ -10,7 +10,7 @@
 //!   固定 offset 列（`kernels_mse.rs` と同じ）。
 //! - backward（`nll_backward_f32`）: 1 サンプル 1 スレッドで `dinput[(o·C+t)·inner+i] = −scale` を書く。
 //!   書き込み添字 `idx = o·C·inner + t·inner + i` は `(o, t, i)` から一意に復元できるため衝突せず `atomicAdd` 不要。
-//!   呼び出し元 `nll.rs::run_nll_backward_f32` が `dinput` をゼロ初期化してから起動する契約で、ターゲット位置以外は `0.0`。
+//!   呼び出し元 `nll.rs::run_nll_backward_f32` が `dinput` を `alloc_zeroed_f32` でゼロ初期化してから起動する契約で、ターゲット位置以外は `0.0`。
 //! - REQ-8: `nll_partial_f32`・`nll_backward_f32` は `idx < n_samples`、`nll_finalize_f32` は `idx < num_partials` の
 //!   手動境界チェックを維持する。`t`（`targets[idx]`）の範囲（`0 <= t < num_classes`）はホスト側
 //!   `nll.rs::validate_nll_buffers` が検証するが、カーネルも添字算出の前に自分で検査する（ホスト検証を迂回する経路が

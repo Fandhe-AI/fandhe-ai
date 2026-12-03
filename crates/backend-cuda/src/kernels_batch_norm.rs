@@ -5,7 +5,7 @@
 //! （`.claude/rules/deps-policy.md`）。LayerNorm と同じ単純方針（SMEM 常駐・`float4` ベクトル化なし）だが、
 //! 縮約軸が `M = n*spatial`（チャネル方向・ストライドアクセス）である点が異なる。
 //!
-//! - `batch_norm_train_f32`: 1 CTA = 1 warp（32 レーン）= 1 チャネル（`grid_dim = c`）。平均 → 二パス分散 →
+//! - `batch_norm_train_f32`: 1 CTA = 1 warp（32 レーン）= 1 チャネル（`grid_dim = c` の 1 対 1 マッピング。persistent block ではない）。平均 → 二パス分散 →
 //!   書き出しの 3 段走査で `__shared__` を使わない。局所添字 `i in 0..M` は `batch = i/spatial`・
 //!   `sp = i%spatial` に分解し `batch*(c*spatial) + ch*spatial + sp` へ写像する。`mean`／`var`（biased ÷M）は lane 0 のみが書く。
 //! - `batch_norm_infer_f32`: 縮約不要（grid-stride の elementwise・`block_dim = 256`）。`ch = (idx/spatial) % c`

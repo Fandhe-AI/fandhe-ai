@@ -3,7 +3,8 @@
 //! - 背景: `mma_ptx_dump.rs` 冒頭の「背景」節と同じ制約（NVRTC に `-Xptxas -v` 相当の出力経路が無い・
 //!   カーネルソース取得関数が非公開 `mod` 内・JIT キャッシュが成果物を残さない）が当てはまり、
 //!   GB10 の CUDA 13.0 で NVRTC → PTX ダンプ → オフライン `ptxas -arch=sm_121 -v` が最小の観測経路。
-//!   本ファイルは f16 側と分け、ブロックタイル候補のみ扱う。
+//!   本ファイルは f16 側と分け、ブロックタイル候補のみ扱う
+//!   （TF32 側は warp タイル単独候補・swizzle 経路が未整備で本番非結線のため。#802 スコープ）。
 //! - 候補（`docs/perf/cuda-gemm-mma-tf32-block-tile.md` §3）: 現行 64x64x16・S3・warp2x4・28,416B（静的）に
 //!   対し、ステージ増・M/N 拡大・両拡大・両拡大+ステージ増・BK 拡大の 5 候補を `__launch_bounds__`
 //!   （なし／導出スレッド数）の 2 通りずつダンプする。`diagnostics::mma_tf32_source_with_block_tile` が
@@ -11,7 +12,7 @@
 //!   非致命的に除外して根拠を標準出力へ記録する。
 //! - 不変・未検証: 本番カーネル定数（`MMA_TF32_BM`/`MMA_TF32_BN`/`MMA_TF32_STAGES` 等）は変えない
 //!   （`docs/cuda-tensor-core-design.md` §15）。動的 SMEM の生成ソースは実機の構文検証が未了で、
-//!   本番側の opt-in 結線も未実装（追跡は #806）。
+//!   本番起動側の opt-in 結線（`CudaFunction::set_attribute`・`shared_mem_bytes`）も未実装（追跡は #806）。
 //! - feature: `internal-diagnostics`（既定 off）を要求する。`diagnostics::{mma_tf32_source,
 //!   mma_tf32_source_with_block_tile, mma_tf32_block_tile}` は公開 API 面に出さない薄いラッパー。
 //!   feature 未指定でも no-op main でビルドが通るよう、ファイル全体を `#[cfg]` で分岐する。
