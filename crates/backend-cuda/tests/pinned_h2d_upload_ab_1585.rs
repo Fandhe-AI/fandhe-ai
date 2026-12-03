@@ -16,7 +16,7 @@
 //! `pinned_h2d_real_device.rs`）、`pinned_staged` 腕では `h2d_staging_stats` で計測区間中の hit も検証する。
 //!
 //! 実機前提: 通常 CI では実行されない `#[ignore]` 分離テストで、`internal-diagnostics` feature 必須。`--release`・
-//! `--test-threads=1` 必須（`set_pinned_h2d_enabled` はプロセスグローバル `AtomicBool`で、`FlagGuard` は別バイナリの同時実行を直列化しない）。
+//! `--test-threads=1` 必須（`set_pinned_h2d_enabled` はプロセスグローバル `AtomicBool` で、`FlagGuard` は別バイナリの同時実行を直列化しない）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --features internal-diagnostics \

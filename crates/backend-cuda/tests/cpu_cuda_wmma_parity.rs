@@ -139,7 +139,7 @@ fn wmma_f16_k4096_stress() {
 /// （green 必須）を維持し、本テストは parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）で
 /// 「既知の不合格分布から悪化していないか」を別観点として監視する。`assert_parity` を置き換えるものではなく
 /// 追加のゲートで、`wmma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う
-/// （`docs/perf/cuda-parity-baseline.md` §10.4）。
+/// （本体テストの failing が本来の状態を正しく表す。`docs/perf/cuda-parity-baseline.md` §10.4）。
 ///
 /// 参照する baseline 行は `common::parity_baseline::ParityPath::WmmaF16`（`CudaWmmaGemm::run_f16` の「実効経路」。
 /// opt カーネルがロード済みなら自動でそちらへルーティングされ、本テストが basic カーネル単独を強制実行するわけではない）。

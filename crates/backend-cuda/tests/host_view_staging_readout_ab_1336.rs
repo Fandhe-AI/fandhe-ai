@@ -4,7 +4,7 @@
 //! 3 系列（同一プロセス内・固定順序）: `before`（`mem.download(&buf)` で毎回新規 `Vec<f32>` を確保 → 全要素読み出し）・
 //! `after_pageable`（`new_with_host_staging_kind(Pageable)` の `with_host_view` で同じ全要素読み出し。対照腕）・
 //! `after_pinned`（`new_with_host_staging_kind(Pinned)`。本番既定と同じ種別で、`memory.rs::CudaMemory::new_with_host_staging_kind`
-//! doc のとおり本番と同じキャッシュ hit 条件で公平に比較できる）。別途 `CudaMemory::new(&device)` の
+//! doc のとおり本番と同じキャッシュ hit 条件で公平に比較できる）。別途、計測には使わず構築した `CudaMemory::new(&device)` の
 //! `host_staging_kind()`（`internal-diagnostics` 限定）を `default_kind,<kind>` として出力し、本番既定が `after_pinned` と
 //! 同じ種別へ解決されることを自己証明する。各系列は `MeasurementConfig::new(20, 20)`（TASK-8.1 下限）＋ cold 1 回目を
 //! 個別記録し（`large_buffer_percall_alloc_transfer_triage.rs::measure_with_cold` と同型）、3 系列の読み出し結果の

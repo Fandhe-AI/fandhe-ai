@@ -153,7 +153,8 @@ fn mma_f16_k4096_stress() {
 /// REQ-2 統一複合判定をわずかに外れる要素が出る）がある。`mma_f16_k4096_stress` 本体は `assert_parity`
 /// （green 必須）を維持し、本テストは parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）で
 /// 「既知の不合格分布から悪化していないか」を別観点として監視する。`assert_parity` を置き換えるものではなく
-/// 追加のゲートで、`mma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う。
+/// 追加のゲートで、`mma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う
+/// （本体テストの failing が本来の状態を正しく表す）。
 ///
 /// 形状・シード（256×256×4096・seed=9999）は `common/parity_baseline.rs`
 /// の `ParityPath::MmaF16` 行（GB10 実機実測で確定済み・

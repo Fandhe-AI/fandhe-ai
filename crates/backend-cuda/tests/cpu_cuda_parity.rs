@@ -9,7 +9,7 @@
 //! 持っていたため（`parity.rs` の `compare` doc 参照）、本ファイルは複製を使わず `assert_parity` に一本化する。
 //!
 //! スコープ:
-//! - 対象カーネルは naive GEMM f32 のみ。elementwise・reduction は対象外、CPU-Metal ペアは #55 のスコープ。
+//! - 対象カーネルは naive GEMM f32 のみ。elementwise・reduction は CUDA 側カーネルが未実装のため対象外、CPU-Metal ペアは #55 のスコープ。
 //! - f16 は複合判定（1e-3/1e-5）が f32 前提で、適用は実質的な許容誤差変更（ユーザー承認必須）にあたるため対象外。
 //!   `gemm_naive.rs`／`gemm_tiled.rs` の f16 テストは「形状一致＋全要素有限」までの検証に留める。例外は WMMA f16 経路
 //!   （`tests/cpu_cuda_wmma_parity.rs`・#61）のみで、#61 の受け入れ条件が複合判定の適用を明示要求している。

@@ -279,8 +279,9 @@ fn with_host_view_matches_download_on_managed_placement() {
     );
 }
 
-/// `with_host_view` の経路は種別ごとに分かれ、`Pinned`（page-locked・WRITECOMBINED。本番既定・#1478）経路は
-/// 通常の実機テスト・A/B 比較から到達できない。本テストは `CudaMemory::with_host_view_using_kind`
+/// 当時の本番既定 [`HostStagingKind::Pageable`] のみが `with_host_view` の通常経路を通り、`Pinned`
+/// （page-locked・WRITECOMBINED）経路は実機テスト・A/B 比較のいずれからも到達できていなかった
+/// （現在は `Pinned` が本番既定・#1478）。本テストは `CudaMemory::with_host_view_using_kind`
 /// （`internal-diagnostics` feature 限定の診断専用入口）で両種別を明示的に選び、`download()` および互いの結果と
 /// bit 完全一致することを確認する（`Pinned` 経路が実際に driver へ到達し、両種別が同じ D2H 内容を返すことの
 /// 直接検証。tolerance は使わない）。
