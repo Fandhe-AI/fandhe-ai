@@ -1,49 +1,23 @@
-//! GPU `run_fused` の elementwise allowlist 融合（区分 B-1・イシュー
-//! #2085・`docs/autodiff-graph-optimization-scope-decision.md` §5）。
+//! GPU `run_fused` の elementwise allowlist 融合（区分 B-1・#2085・
+//! `docs/autodiff-graph-optimization-scope-decision.md` §5）。
 //!
-//! `ops.rs::CudaBackendOps::run_fused` は現状 canonical RMSNorm・softmax
-//! プランのみを専用カーネルへルーティングし、それ以外の elementwise
-//! 連鎖（`Add`／`Mul`／`Relu`／`Exp`／`Tanh` のみで構成される非
-//! canonical プラン）は `Unsupported` として呼び出し元の per-op
-//! フォールバックへ倒す（`ops.rs::run_fused` ドキュメンテーション
-//! コメント参照）。per-op フォールバックは連鎖長 N に対し H2D→起動→D2H
-//! を N 回発生させる。本モジュールは `backend-cpu::fused_elementwise`
-//! と同一の allowlist（`Input`／`Add`／`Mul`／`Relu`／`Exp`／`Tanh`）を
-//! 対象に、実行時 NVRTC ソース生成（`crate::kernels_fused_elementwise`）
-//! による単一パスカーネルへ融合し、この往復を 1 回へ削減する。
+//! `ops.rs::CudaBackendOps::run_fused` は RMSNorm・softmax 以外の elementwise 連鎖を `Unsupported` として
+//! per-op フォールバックへ倒すが、per-op は連鎖長 N に対し H2D→起動→D2H を N 回発生させる。
+//! 本モジュールは `backend-cpu::fused_elementwise` と同一の allowlist を対象に、実行時 NVRTC 生成
+//! （`crate::kernels_fused_elementwise`）の単一パスカーネルへ融合して往復を 1 回へ削減する。
 //!
 //! # opt-in ゲート（既定 OFF）
 //!
-//! [`gpu_elementwise_fusion_enabled`]／[`set_gpu_elementwise_fusion_enabled`]
-//! はプロセスワイドな `AtomicBool`（`crate::precision::set_gemm_precision`
-//! と同型の opt-in スイッチ）。**ゲート OFF 時は `run_fused` の融合分岐が
-//! デバイスアクセス（`device_handle_raw` 等）より前に `Unsupported` を
-//! 返す**（`ops.rs::run_fused` の呼び出し順序契約。CUDA 非搭載環境でも
-//! `CudaUnavailable` にならず `Unsupported` になるため、ゲート OFF の
-//! 挙動は本 PR 導入前と atomic load 1 回を除き bit 同一——実装計画 §6
-//! 「同一バイナリ A/B」の前提）。**本 PR では `facade` へのセッター公開は
-//! 行わない**（実装計画 §9 承認事項 (1)。`backend-cuda` クレート内部限定）。
+//! [`gpu_elementwise_fusion_enabled`]／[`set_gpu_elementwise_fusion_enabled`] はプロセスワイドな
+//! `AtomicBool`。**ゲート OFF 時は `run_fused` の融合分岐がデバイスアクセスより前に `Unsupported`
+//! を返す**（`ops.rs::run_fused` の呼び出し順序契約。CUDA 非搭載環境でも `CudaUnavailable` にならない）。
+//! `facade` へのセッター公開は行わない（`backend-cuda` クレート内部限定）。
 //!
-//! # allowlist（denylist 化しない。CPU 版と同一方針）
-//!
-//! `match_elementwise_plan` は `plan.ops()` の全要素が
-//! `FusedOpKind::{Input, Add, Mul, Relu, Exp, Tanh}` のいずれかであり、
-//! かつ `plan.row_fusion().is_none()`（行融合プランは RMSNorm／softmax
-//! 専用カーネルの対象であり、本モジュールは対象外。`ops.rs::run_fused`
-//! が先に試す 2 分岐と排他的）である場合にのみ `ElementwiseProgram`
-//! を返す。**denylist ではなく allowlist**（`backend-cpu::
-//! fused_elementwise` 冒頭コメント「denylist ではなく allowlist」と
-//! 同一の理由: `FusedOpKind` は `#[non_exhaustive]` のため、将来 variant
-//! が追加されてもこの判定は安全側〈拒否〉へ倒れる）。
-//!
-//! # 数値契約（REQ-2）
-//!
-//! 融合カーネルは同一バックエンドの per-op 経路
-//! （`kernels_elementwise.rs`）・CPU `backend-cpu::fused_elementwise` と
-//! bit 完全一致を目標とする（`kernels_fused_elementwise.rs` モジュール
-//! 冒頭「数値契約」参照。FMA 縮約遮断のため `Add`／`Mul` に非縮約
-//! intrinsic を使う）。CPU 対 GPU の突合は引き続き REQ-2 統一複合判定
-//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）に依る。
+//! `match_elementwise_plan` は全 op が `FusedOpKind::{Input, Add, Mul, Relu, Exp, Tanh}` で、かつ
+//! `plan.row_fusion().is_none()` のときだけ `ElementwiseProgram` を返す。`FusedOpKind` は
+//! `#[non_exhaustive]` のため、denylist ではなく allowlist にして将来の variant を拒否側へ倒す。
+//! 融合カーネルは per-op 経路・CPU 版と bit 完全一致を目標とし、FMA 縮約遮断のため `Add`／`Mul` は
+//! 非縮約 intrinsic を使う（`kernels_fused_elementwise.rs` 冒頭「数値契約」）。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,47 +58,20 @@ pub fn gpu_elementwise_fusion_enabled() -> bool {
     GPU_ELEMENTWISE_FUSION_ENABLED.load(Ordering::SeqCst)
 }
 
-/// `plan` の op 列・葉数・`row_fusion()` を照合し、B-1 allowlist に
-/// 一致する場合のみ [`ElementwiseProgram`] を返す（純関数。デバイス非
-/// 依存で実機なしでも単体テスト可能。`rmsnorm.rs::match_rmsnorm_plan`
-/// と同型の判定様式）。
+/// `plan` の op 列・葉数・`row_fusion()` を照合し、allowlist に一致する場合のみ
+/// [`ElementwiseProgram`] を返す（純関数。デバイス非依存。`rmsnorm.rs::match_rmsnorm_plan` と同型）。
 ///
 /// 検証順序（fail-closed）:
-/// 1. `plan.row_fusion().is_some()` → 拒否（RMSNorm／softmax 専用の
-///    行融合プランは `ops.rs::run_fused` の先行 2 分岐が扱う対象）。
-/// 2. `plan.ops()` の全要素が allowlist に一致すること（1 個でも
-///    `Sum`／`Max`／`Rsqrt`／`Sub`／`Div`／`Broadcast`・将来の未知
-///    variant を含めば拒否）。
-/// 3. `plan.ops()` のうち `Input` 葉を除いた演算・縮約ノード数が
-///    `MAX_FUSED_SEGMENT_NODES` 以下であること。`MAX_FUSED_SEGMENT_NODES`
-///    は `detect.rs::detect_fusion` のセグメント構築が数える `included`
-///    （演算・縮約ノードのみ。葉は `included` に入らず境界の外部参照
-///    として別集計される）と同じ意味論の定数であり、`plan.ops()` は
-///    `Input` 葉も含む線形化列であるため `ops.len()` を直接この定数と
-///    比較するのは誤り（codex-review・Cursor Bugbot 指摘・PR #2232。
-///    演算 6 個・葉 7 個の 13-entry プランのように、`FusionPlan`
-///    構築時の制約は満たすが `ops.len()`〈=13〉が定数〈=12〉を超える
-///    有効なプランを誤って拒否し per-op フォールバックへ落ちる欠陥が
-///    あった）。
-/// 4. `plan.leaf_count() <= MAX_FUSED_SEGMENT_NODES + 1`。演算・縮約
-///    ノード数の上限（3.）だけでは葉数自体の際限ない増大を防げない
-///    （`FusionPlan::from_ops` は宣言した `leaf_count` 個の `Input`
-///    エントリが 1 対 1 で存在すること・`ops` 内から重複参照されない
-///    ことのみを検証し、各 `Input` が後続の演算ノードから実際に
-///    参照されることまでは要求しない。したがって `[Input × 30,
-///    Add{0,1}]` のように大半が未使用の `Input` を持つプランも
-///    `from_ops` を通過しうる）。`N` 個の演算ノードからなる 2 分木
-///    （Add／Mul は 2 入力、Relu／Exp／Tanh は 1 入力）が到達しうる
-///    最大葉数は `N + 1`（全ノードが 2 入力の完全 2 分木の場合。
-///    fan-in で同一中間ノードを複数箇所から参照すれば必要な葉は
-///    減る一方で増えることはない）であるため、`MAX_FUSED_SEGMENT_NODES
-///    + 1` は「構造的に到達しうる最大葉数」を上回らない安全な上限
-///    かつ、通常構築される融合プランを一切拒否しない値である
-///    （codex-review・Cursor Bugbot 指摘の対応レビューで追加。
-///    レジスタ配列サイズ・カーネル引数個数〈葉引数 + `out` + `numel`〉
-///    の際限ない増大を避ける多層防御という本検査全体の目的
-///    〈`.claude/rules/coding-rust.md`「カーネル実装の境界検査」と
-///      同じ考え方をホスト側検証にも適用〉はこの葉数チェックが担う）。
+/// 1. `plan.row_fusion().is_some()` は拒否（RMSNorm／softmax 専用の行融合は `ops.rs::run_fused` の先行 2 分岐が扱う）。
+/// 2. `plan.ops()` に allowlist 外（`Sum`／`Max`／`Rsqrt`／`Sub`／`Div`／`Broadcast`・未知 variant）が 1 個でもあれば拒否。
+/// 3. `Input` 葉を除いた演算・縮約ノード数が `MAX_FUSED_SEGMENT_NODES` 以下であること。
+///    この定数は `detect.rs::detect_fusion` の `included`（葉を数えない）と同じ意味論で、
+///    `plan.ops()` は葉も含む線形化列のため `ops.len()` を直接比較してはならない
+///    （有効なプランを誤って拒否し per-op フォールバックへ落ちる）。
+/// 4. `plan.leaf_count() <= MAX_FUSED_SEGMENT_NODES + 1`。`FusionPlan::from_ops` は未使用の `Input` を
+///    拒否しないため、3. だけでは葉数が際限なく増えうる。`N` 個の演算ノードが到達しうる最大葉数は
+///    `N + 1`（完全 2 分木）なので、通常のプランを拒否せず、レジスタ配列サイズ・カーネル引数個数の
+///    増大を防ぐ多層防御になる（`.claude/rules/coding-rust.md`「カーネル実装の境界検査」と同じ考え方）。
 pub(crate) fn match_elementwise_plan(plan: &FusionPlan) -> Option<ElementwiseProgram> {
     if plan.row_fusion().is_some() {
         return None;
@@ -350,7 +297,7 @@ mod tests {
         assert!(match_elementwise_plan(&plan).is_none());
     }
 
-    /// codex-review・Cursor Bugbot 指摘（PR #2232）の回帰テスト:
+    /// 回帰テスト:
     /// 演算・縮約ノード 6 個（`MAX_FUSED_SEGMENT_NODES` ちょうど半分）
     /// ＋葉 7 個の 13-entry プラン（`ops.len() == 13 >
     /// MAX_FUSED_SEGMENT_NODES(=12)` だが `Input` 除外後の演算ノード数
@@ -387,7 +334,7 @@ mod tests {
         assert_eq!(program.ops.len(), 13);
     }
 
-    /// codex-review・Cursor Bugbot 指摘の対応レビューで追加: 演算・縮約
+    /// 演算・縮約
     /// ノード数の上限だけでは、大半が未使用の `Input` を大量に持つ
     /// プラン（`FusionPlan::from_ops` は宣言した `leaf_count` の
     /// `Input` エントリが 1 対 1 で存在することのみを検証し、各 `Input`

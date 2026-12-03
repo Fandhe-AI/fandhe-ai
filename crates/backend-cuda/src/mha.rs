@@ -1,42 +1,23 @@
-//! 常駐チェーンの MultiheadAttention forward・backward の起動列と scratch（forward はイシュー #4507。親 #4487。
-//! 監査記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20。backward は #4579。親 #4508。同 §21.10）。
+//! 常駐チェーンの MultiheadAttention forward・backward の起動列と scratch（forward #4507・backward #4579。
+//! 監査記録 `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §20・§21.10）。
 //!
-//! # 役割と呼び出し文脈
-//! `ops.rs::CudaBackendOps::multihead_attention_forward_device_tracked`（`BackendOps` の常駐チェーン用
-//! フック。`autodiff` の eval／学習チェーンが呼ぶ）が、検査と buffer の取り出しを済ませたうえで本モジュールの
-//! [`CudaMha::launch_forward`] へ委譲する。起動列は、同じバックエンドの Tape 経路
-//! （`autodiff::nn::attention::MultiheadAttentionVars::forward`）が CUDA で実際に呼ぶ演算に 1 対 1 で合わせる:
+//! `ops.rs::CudaBackendOps::multihead_attention_forward_device_tracked`（常駐チェーン用フック）が、検査と buffer の
+//! 取り出しを済ませて [`CudaMha::launch_forward`] へ委譲する。起動列は同じバックエンドの Tape 経路
+//! （`autodiff::nn::attention::MultiheadAttentionVars::forward`）が CUDA で呼ぶ演算に 1 対 1 で合わせる:
+//! 射影は `launch_tiled_bias_act_f32_resident`（bias は epilogue）、スケールは `launch_binary_resident(Mul)`、
+//! head 分割・結合は `launch_transpose_f32_into` の合成、scores／attn は `launch_tiled_f32_batched_into`、
+//! softmax は `launch_row_kernel_f32_into`。同じカーネル・引数・累積順なので Tape と bit 一致することを構造で保つ。
+//! Classic と Pipeline の選択が bit 同一であることの実機確認は #4509。
 //!
-//! | 段 | Tape（CUDA・Fp32Strict） | 本モジュール |
-//! |---|---|---|
-//! | q・k・v 射影 | `matmul`（`run_tiled_f32`）→ bias の `add` | `launch_tiled_bias_act_f32_resident`（bias は epilogue） |
-//! | スケール `q * (1/sqrt(Dh))` | `Var::mul`（スカラー Leaf） | `launch_binary_resident(Mul)` と定数バッファ |
-//! | head 分割・`k^T` | `reshape`→`permute`→`contiguous`（コピー） | `launch_transpose_f32_into` の合成（丸めのないコピー） |
-//! | scores・attn | `gemm_batched`（`run_tiled_f32_batched`） | `launch_tiled_f32_batched_into`（同じ関数のループ本体） |
-//! | softmax | `run_softmax_f32`（`scale = log2(e)`） | `launch_row_kernel_f32_into`（CU-8。同じカーネル） |
-//! | head 結合 | `permute`→`contiguous`→`reshape` | 転置の合成 |
-//! | out 射影 | 射影と同じ | 射影と同じ |
+//! # backward（[`CudaMha::launch_backward`]）
+//! forward の中間値を [`encode_forward_stages`] で再計算し、Tape の逆伝播（`matmul_vjp`・`softmax_vjp_rows`・
+//! `project_backward`）へ 1 対 1 で合わせて積む。8 本の勾配は全部計算してから `grads` の区間へ D2D コピーする
+//! （all-or-nothing）。対応表・ロック順は監査記録 §21.10。
 //!
-//! 同じカーネル・同じ引数・同じ累積順なので、同一デバイスの Tape と bit 一致することを構造で保つ（FMA 契約・
-//! tolerance は不変）。Classic と Pipeline のカーネル選択が bit 同一であることは段階 1 の Linear・#4541 §16.2 と
-//! 同じ前提で、実機での確認は #4509 が担う。
-//!
-//! # backward（[`CudaMha::launch_backward`]。イシュー #4579）
-//! forward の中間値を [`encode_forward_stages`]（`launch_forward` と同じ関数）で再計算し、Tape の逆伝播
-//! （`matmul_vjp`・`softmax_vjp_rows`・`project_backward`）へ 1 対 1 で合わせて積む。dW・bias 勾配は
-//! `CudaGemm::launch_gemm_dw_device`（ホスト版 TN／NT と同じ手順）、rank 4 の GEMM は末尾 2 軸の転置を
-//! 実体化したバッチ GEMM、softmax の VJP は `CudaSoftmaxVjp`、`dx = ((dv + dk) + dq)`。8 本の勾配は全部計算
-//! してから `grads` の区間へ D2D コピーする（all-or-nothing）。対応表・ワークスペース・ロック順は監査記録 §21.10。
-//!
-//! # scratch と同期（承認条件 5(g)）
-//! 中間値は本モジュールのワークスペース（grow-only。`FencedRetire`）に置く。拡張で外した旧領域は、fence の完了を
-//! 確認できたときだけ解放する。ロックは確保・拡張から全起動を積み終えるまで保持する。**同期しない**:
-//! 同期点は呼び出し元の `download` へ集約する。`1/sqrt(Dh)` の定数バッファだけは step 中に転送しないよう、
-//! step の外で [`CudaMha::prepare_scale`]（`BackendOps::prepare_multihead_attention_device`）が用意する。
-//!
-//! # 境界検査（REQ-8・OWASP A03）
-//! 形状・要素数の積（`checked_mul`）・`i32` の上限・転置の可否・スケール定数の準備済みかを、最初の確保・起動の
-//! より前に検査し、型付きエラーで返す。本モジュールに `unsafe` はない（起動は既存の承認済みヘルパーが担う）。
+//! 中間値はワークスペース（grow-only。`FencedRetire`）に置き、拡張で外した旧領域は fence の完了を確認できたときだけ
+//! 解放する。ロックは確保・拡張から全起動を積み終えるまで保持する。**同期しない**: 同期点は呼び出し元の `download`。
+//! `1/sqrt(Dh)` の定数バッファだけは step 外で [`CudaMha::prepare_scale`] が用意する。形状・要素数の積（`checked_mul`）・
+//! `i32` の上限・転置の可否・スケール定数の準備済みかは、最初の確保・起動より前に検査し型付きエラーで返す（REQ-8・OWASP A03）。本モジュールに `unsafe` はない。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -334,7 +315,7 @@ fn wr_based(s: &mut Option<CudaSlice<f32>>, n: usize) -> Result<BasedArgMut<'_>,
 /// overflow は [`CudaError::UnsupportedLaunchLayout`]（`map_mha_device_error` で `Unsupported` に写り、
 /// 呼び出し元は確保・起動の前に `?` で返す）。これにより常駐 MHA の対象形状は `B*L*E <= 64Mi` 要素に限られる。
 /// 常駐チェーンは `Unsupported` をホストへ戻さないため、超過形状では fit が止まる（Tape は処理する。
-/// 所有者が 2026-11-28 に挙動差として受け入れた）。
+/// 所有者が挙動差として受け入れた）。
 pub(crate) fn check_scale_prep_len(n: usize) -> Result<(), CudaError> {
     let cap = crate::host_staging::HOST_STAGING_CAP_BYTES;
     let bytes = (n as u64).checked_mul(std::mem::size_of::<f32>() as u64);

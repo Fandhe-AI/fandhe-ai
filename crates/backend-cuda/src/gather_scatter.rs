@@ -1,44 +1,22 @@
-//! gather／scatter（`torch.gather`／`torch.scatter`／`torch.scatter_add`
-//! 相当）の起動 API（NVRTC コンパイル・保持・実行。イシュー #1777・
-//! 親イシュー #1638）。
+//! gather／scatter（`torch.gather`／`torch.scatter`／`torch.scatter_add` 相当）の起動 API
+//! （NVRTC コンパイル・保持・実行）。
 //!
-//! `reduce.rs::CudaReduce`・`elementwise.rs::CudaElementwise` と同じ
-//! 構成方針を踏襲する: [`CudaGatherScatter::new`] が `CudaDevice` から
-//! 3 カーネル（`kernels_gather_scatter.rs`）を NVRTC コンパイルして
-//! 保持し、以降は `run_gather_f32`／`run_scatter_f32` へホスト側スライス
-//! を渡すだけで GPU 実行できる。`ops.rs::CudaBackendOps::gather`／
-//! `scatter` から `BackendOps` の実装として呼ばれる。
+//! [`CudaGatherScatter::new`] が `CudaDevice` から 3 カーネル（`kernels_gather_scatter.rs`）を
+//! NVRTC コンパイルして保持し、`run_gather_f32`／`run_scatter_f32` がホスト側スライスで GPU 実行する。
+//! `ops.rs::CudaBackendOps::gather`／`scatter` から `BackendOps` の実装として呼ばれる。
 //!
-//! **shape 検証の責務分担**（`backend-cpu::gather_scatter` モジュール
-//! doc・`.claude/rules/security.md` A08 と同じ二重検査方針）: 呼び出し元
-//! `ops.rs` が [`fandhe_ai_tensor_core::gather_out_shape`]／
-//! [`fandhe_ai_tensor_core::scatter_out_shape`] で `input`／`index`／`src`
-//! の rank・軸整合を再検査してから本モジュールへ委譲する契約のため、
-//! 本モジュール自身は `rank`／`dim` の整合を `debug_assert!` でのみ
-//! 確認する（release ビルドでは無効化される内部契約検証。CPU 側と同じ
-//! 「本モジュールは呼び出し元の shape 正しさを信頼する」方針）。一方で、
-//! `index`／`input`／`src` の **要素数**（`checked_numel` で導出した
-//! 期待長との一致）は release ビルドでも独立に検証する——CPU の
-//! `Tensor::get` は境界チェック付き安全アクセスのため shape 不整合が
-//! あっても panic／OOB を起こさないが、本モジュールは生ポインタで GPU
-//! へ転送するため、期待長と異なるホストスライスを `clone_htod` すると
-//! デバイス側配列が短く、カーネルが `idx < numel` の範囲内で読んでも
-//! 実際には確保長を超える読み出し（未定義動作）になりうる。この長さ
-//! 検証は shape 検証の代替ではなく、GPU 転送前に必須の独立した安全策
-//! である。
+//! **shape 検証の責務分担**（`backend-cpu::gather_scatter`・`.claude/rules/security.md` A08 と同じ二重検査）:
+//! 呼び出し元 `ops.rs` が [`fandhe_ai_tensor_core::gather_out_shape`]／
+//! [`fandhe_ai_tensor_core::scatter_out_shape`] で rank・軸整合を再検査してから委譲する契約のため、
+//! 本モジュールは `rank`／`dim` の整合を `debug_assert!` でのみ確認する。一方 `index`／`input`／`src` の
+//! **要素数**（`checked_numel` の期待長との一致）は release でも独立に検証する。生ポインタで GPU へ
+//! 転送するため、期待長と異なるスライスを `clone_htod` すると確保長を超える読み出し（未定義動作）に
+//! なりうる。この長さ検証は shape 検証の代替ではなく、GPU 転送前に必須の安全策である。
 //!
-//! `index` の値が `[0, dim_size)` 範囲内であることは呼び出し元
-//! （`ops.rs::CudaBackendOps::gather`／`scatter`。ホスト側で index を
-//! 全走査して検証する）が保証する契約とする（`fandhe_ai_autodiff::
-//! var::Var::gather`／`scatter`／`scatter_add` の forward 時点検証と
-//! 合わせた二重検査。`kernels_gather_scatter.rs` のカーネル側にも REQ-8
-//! の縦深防御として範囲外添字のフォールバックがある）。
-//!
-//! **決定的集約順序・精度契約**は
-//! [`fandhe_ai_tensor_core::ScatterReduce`] doc・
-//! `kernels_gather_scatter.rs` モジュール doc を正とする。CPU 参照実装
-//! との bit 同一性の根拠（row-major 走査順の一致）も同モジュール doc に
-//! 記載する。
+//! `index` の値が `[0, dim_size)` 範囲内であることは呼び出し元（`ops.rs`。ホスト側で全走査して検証）が
+//! 保証する契約で、`kernels_gather_scatter.rs` のカーネル側にも縦深防御として範囲外添字のフォールバックがある。
+//! **決定的集約順序・精度契約**は [`fandhe_ai_tensor_core::ScatterReduce`] doc と
+//! `kernels_gather_scatter.rs` モジュール doc を正とする（CPU 参照実装との bit 同一性の根拠も同所）。
 
 use std::sync::Arc;
 
@@ -131,7 +109,7 @@ pub(crate) struct ScatterDeviceShape {
 
 /// scatter の `in_shape`／`index_shape`／`dim` の整合を検査する純関数（host 経路・常駐経路で共有。
 /// `scatter_out_shape` と同じ条件: rank 一致・`dim < rank`・非 `dim` 軸で `index_shape[a] <= in_shape[a]`）。
-/// 以前は `debug_assert` のみだった契約を実検査にする（承認条件 4）。
+/// release でも効く実検査である。
 pub(crate) fn validate_scatter_dims(
     in_shape: &[usize],
     index_shape: &[usize],
@@ -263,8 +241,7 @@ impl CudaGatherScatter {
             // 等値検査から除外する契約上、`in_shape` の非 `dim` 軸に
             // 巨大値を残したまま `dim` 軸だけ縮めた病的 shape
             // （例: `[usize::MAX, 2, 0]`）でも `checked_numel(in_shape)`
-            // が中間積オーバーフローで誤って `Err` を返しうる
-            // 〈PR #1795 Cursor Bugbot 指摘〉。出力が空であれば `input`
+            // が中間積オーバーフローで誤って `Err` を返しうる。出力が空であれば `input`
             // を読む必要が一切ないため、`in_shape` の要素数検査自体を
             // 行わずに空 `Vec` を返す）。
             return Ok(Vec::new());
@@ -455,28 +432,24 @@ impl CudaGatherScatter {
         })
     }
 
-    /// scatter／scatter_add のカーネル起動だけを行う（H2D・D2H・同期なし。イシュー #4504。
-    /// 承認済み移設 CU-7: `run_scatter_f32` の unsafe ブロックを本関数へ移しただけで、
-    /// 到達カーネル・引数列は不変）。host 経路（`run_scatter_f32`）と常駐経路
-    /// （`pooling.rs::CudaPooling::launch_max_pool2d_backward`）が共有する。
+    /// scatter／scatter_add のカーネル起動だけを行う（H2D・D2H・同期なし）。host 経路
+    /// （`run_scatter_f32`）と常駐経路（`pooling.rs::CudaPooling::launch_max_pool2d_backward`）が共有する。
     ///
     /// 呼び出し側は `func`・起動 config を渡せない（`ScatterReduce` から内部で
-    /// `scatter_add_f32`／`scatter_overwrite_f32` を選ぶ。承認条件 3）。起動前に次を等値で再検査する
-    /// （承認条件 4）: rank・`dim`・非 `dim` 軸の `index_shape <= in_shape`・`shape` が
-    /// `(in_shape, index_shape)` から作った値と一致・`input`／`out` の長さ = `numel_out`・
-    /// `index`／`src` の長さ = `numel_index`・`i32` 上限。
+    /// `scatter_add_f32`／`scatter_overwrite_f32` を選ぶ）。起動前に次を等値で再検査する:
+    /// rank・`dim`・非 `dim` 軸の `index_shape <= in_shape`・`shape` が `(in_shape, index_shape)` から
+    /// 作った値と一致・`input`／`out` の長さ = `numel_out`・`index`／`src` の長さ = `numel_index`・`i32` 上限。
     ///
     /// - `in_shape` に 0 を含むなら何も起動せず Ok（出力が空）。
     /// - `numel_index == 0` は呼び出し側で処理する契約で、本関数は型付きエラーで拒否する
     ///   （`input` を `out` へコピーする処理は host 経路が `input.to_vec()` で担う）。
     /// - `input` と `out` は**別バッファ**でなければならない（カーネルの `__restrict__`）。
     ///
-    /// 別バッファの根拠（#4563）: カーネルの `__restrict__` が要る「入力と出力が別の確保」は、実行時の
-    /// ポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode でストリーム待ち・イベント記録を
-    /// 伴い「待ちなし」契約を崩すため）。`&`（入力）と `&mut`（出力）の同時借用（借用規則）と、呼び出し元の
-    /// 確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の `split_at_mut`）が根拠で、
-    /// 破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは別バッファであることを
-    /// 確かめる（呼び出し元の表は監査記録 §23）。
+    /// 別バッファは実行時のポインタ比較ではなく静的に保証する（`device_ptr` は multi-stream mode で
+    /// ストリーム待ち・イベント記録を伴い「待ちなし」契約を崩すため）。根拠は `&`（入力）と `&mut`（出力）の
+    /// 同時借用と、呼び出し元の確保方式（新規確保・ワークスペースの別スロット・`with_view_mut_pair` の
+    /// `split_at_mut`）で、破れる経路は unsafe の `upgrade_device_ptr` だけ。新しい呼び出し元を足すときは
+    /// 別バッファであることを確かめる（呼び出し元の表は監査記録 §23）。
     #[allow(clippy::too_many_arguments)] // scatter の意味論（4 バッファ・shape 2 種・dim・reduce）を 1 関数に集約する設計上の要求
     pub(crate) fn launch_scatter_f32_into(
         &self,

@@ -1,86 +1,23 @@
-//! RMSNorm／LayerNorm backward の CUDA カーネル（NVRTC 実行時コンパイル用
-//! の静的文字列。イシュー #1950）。
+//! RMSNorm／LayerNorm backward の CUDA カーネル（NVRTC 実行時コンパイル用の静的文字列。#1950）。
 //!
-//! `kernels_rmsnorm.rs`／`kernels_layer_norm.rs`（#592・#1596）と同じ理由で
-//! ソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む（CUDA toolkit
-//! 非搭載環境でも `cargo build --workspace` が成立する契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
-//!
-//! # forward を一切変更しない設計（recompute-in-backward）
-//!
-//! `Op::RmsNorm`／`Op::LayerNorm` の forward カーネル（`kernels_rmsnorm.rs`・
-//! `kernels_layer_norm.rs`）・tape 記録は本イシューで一切変更しない
-//! （`rstd`／`mean` の保存を forward へ追加しない）。本ファイルの backward
-//! カーネルは `x`（と `weight`）から行内統計をカーネル内で再計算する
-//! （`fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／`layer_norm_vjp_rows`
-//! と同じ「`input` を実体化し直して統計を再計算する」方針の CUDA 版）。
-//!
-//! # 既存 #596 `RMSNORM_BWD_DX_F32`／`RMSNORM_BWD_DW_F32` との関係
-//!
-//! `rmsnorm.rs::CudaRmsNorm::run_rmsnorm_bwd_f32`（保存済み `rstd` を
-//! 受け取り学習ループの resident 経路から呼ばれる既存 API）は無変更のまま
-//! 残す。本ファイルのカーネルはそれとは独立した新設エントリで、
-//! `BackendOps::rmsnorm_backward`／`layer_norm_backward`
-//! （`fandhe_ai_autodiff::grad::vjp` からの一般的な backward 呼び出し）
-//! 専用に、ホスト参照実装（`grad::rmsnorm_vjp_rows`／
-//! `layer_norm_vjp_rows`）と同じ縮約精度契約（dw／db の長軸縮約は
-//! `.claude/rules/coding-rust.md`「要素積を f32 で確定 → f64 昇格蓄積 → 1
-//! 回だけ f32 downcast」）を満たすよう新規に設計する。
+//! `nvcc` 事前コンパイルしないのは、CUDA toolkit 非搭載環境でも `cargo build --workspace` を成立させるため
+//! （`.claude/rules/deps-policy.md`）。forward・tape 記録は変えず、backward が `x`（と `weight`）から行内統計を
+//! 再計算する。`CudaRmsNorm::run_rmsnorm_bwd_f32`（保存済み `rstd` を受ける既存 API）とは独立で、
+//! `BackendOps::rmsnorm_backward`／`layer_norm_backward` 専用にホスト参照実装（`grad::rmsnorm_vjp_rows` 等）と
+//! 同じ縮約精度契約（dw／db は「要素積を f32 で確定 → f64 昇格蓄積 → 1 回だけ f32 downcast」。`.claude/rules/coding-rust.md`）を満たす。
 //!
 //! # カーネル構成（`norm_backward.rs` から起動される 4 カーネル）
 //!
-//! - `rmsnorm_bwd_dx_new_f32`・`layer_norm_bwd_dx_f32`:
-//!   1 CTA = 1 warp（32 レーン）が 1 行を担当（`grid_dim = rows`。
-//!   `kernels_layer_norm.rs::LAYER_NORM_F32` と同じ単純な 1 対 1
-//!   マッピング・SMEM 不使用）。行内統計（RMSNorm は二乗和・LayerNorm は
-//!   平均＋分散）を `double` アキュムレータ・`__shfl_xor_sync` butterfly
-//!   （offset 16→1）で計算し `dx` を書き出すと同時に、行ごとの統計スカラー
-//!   （RMSNorm は `rstd`・LayerNorm は `mean`／`rstd`）を `double` スクラッチ
-//!   バッファ（`rows` 要素）へ lane 0 が書き出す（dw／db カーネルが同じ
-//!   統計を再計算せず再利用するため）。
+//! - `rmsnorm_bwd_dx_new_f32`・`layer_norm_bwd_dx_f32`: 1 CTA = 1 warp が 1 行を担当（`grid_dim = rows`・SMEM 不使用）。
+//!   行内統計を `double` アキュムレータ・`__shfl_xor_sync` butterfly（offset 16→1）で計算して `dx` を書き、
+//!   行ごとの統計（`rstd`／`mean`）を `double` スクラッチ（`rows` 要素）へ lane 0 が書く（dw／db が再利用する）。
+//!   ホスト参照実装も `eval::warp_reduce_f64`（同じ butterfly）で縮約順序を揃える（相殺を含む符号付き入力で
+//!   縮約順序の違いだけで `dx` が乖離するため）。`dx` の bit 一致は主張せず REQ-2 統一複合判定で突合する。
+//! - `rmsnorm_bwd_dw_new_f32`・`layer_norm_bwd_dwdb_f32`: 列方向 grid-stride（1 スレッド = 1 列）で `rows` を
+//!   `r = 0..rows` の順に走査し `acc = (double)term + acc`（`term` は `f32` 確定済みの積）で蓄積する。
 //!
-//!   行内の縮約順序（butterfly。offset 16→1）は、ホスト参照実装
-//!   （`rmsnorm_vjp_rows` の `dot_acc`・`layer_norm_vjp_rows` の
-//!   `sum_dxhat`／`dot_acc`）側が `eval::warp_reduce_f64`（レーン
-//!   ストライド `idx = lane; idx += 32` で分担してから同じ offset
-//!   16→1 の butterfly で合流する、GPU 側とビット単位で同一の縮約
-//!   関数）を経由するよう揃えてある（イシュー #1950・PR #1995
-//!   codex-review P1 是正）。相殺を含む符号付き入力（例:
-//!   `dy = [1e20, 1, -1e20, 0, ...]`）では縮約順序の違いだけで `dx` が
-//!   O(1) 規模で乖離しうるため、単純逐次和のままでは REQ-2 統一複合
-//!   判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）を外れる
-//!   ケースがあった（縮約自体が異なると判定の余地がないため、`dx` は
-//!   引き続き bit 一致は主張しない。`.claude/rules/coding-rust.md`
-//!   「結合順序が単一の連続 K ループと異なるカーネルの parity 判定方式」
-//!   の一般原則とは別に、縮約順序そのものをホスト側で GPU に揃える
-//!   ことで REQ-2 判定を成立させる対処である）。二乗和（RMSNorm の
-//!   `acc`）は符号なし項のみで相殺が生じないため対象外のまま（`eval::
-//!   row_rms_stats` は単純逐次和を維持）。
-//!
-//! - `rmsnorm_bwd_dw_new_f32`・`layer_norm_bwd_dwdb_f32`:
-//!   列（`hidden`）方向 grid-stride（1 スレッド = 1 列）で `rows` を
-//!   `r = 0..rows` の順に逐次走査し、`double` アキュムレータへ
-//!   `acc = (double)term + acc`（`term` は `f32` で確定済みの積）の順で
-//!   蓄積する。これはホスト参照実装の `for r in 0..rows { dw_acc[i] +=
-//!   term as f64; }` と同じ走査順序（列 `i` を固定して行 `r` を順に処理）
-//!   であり、IEEE 754 の単一加算が可換であることから、行ごとの `term`
-//!   自体が host と数値的に一致する範囲では `dw`／`db` の縮約順序自体は
-//!   host と揃う（`term` の値そのものは dx カーネルの butterfly 経由の
-//!   統計を使うため host と厳密には一致しないが、縮約契約
-//!   〈`.claude/rules/coding-rust.md`〉が要求する「要素積を f32 で確定
-//!   してから f64 へ昇格して蓄積する」という走査順序・精度契約は満たす）。
-//!
-//! # REQ-8 境界検査
-//!
-//! dx カーネルは `if (row >= rows) return;`・`i < hidden` の
-//! grid-stride ループ手動ガード。dw／db カーネルは `if (col >= hidden)
-//! return;`。ループ添字はいずれも `long long`（`row_base`／`idx`）で
-//! `rows * hidden` の乗算オーバーフローを避ける（`kernels_rmsnorm.rs`・
-//! `kernels_layer_norm.rs` と同じ対策）。
-//!
-//! `rsqrtf`／`INFINITY`／`#include` は使わない（イシュー #1105／#1893 の
-//! 教訓。`sqrt`〈`double` 版〉と `fma` は CUDA 組み込みの暗黙宣言のため
-//! `#include` 不要）。
+//! REQ-8: dx は `if (row >= rows) return;` と `i < hidden` のガード、dw／db は `if (col >= hidden) return;`。
+//! ループ添字は `long long` で `rows * hidden` のオーバーフローを避ける。`rsqrtf`／`INFINITY`／`#include` は使わない。
 
 /// RMSNorm backward の dx カーネル（冒頭コメント参照）。
 ///

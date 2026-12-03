@@ -1,99 +1,23 @@
-//! tiled f32（本番既定経路）vs tiled pipeline（cp.async 3 stage・既定）vs
-//! tiled pipeline（4 stage・オンデマンドコンパイル）の 3 経路比較ベンチ
-//! 実測バイナリ（イシュー #1033）。
+//! tiled f32（本番既定）・tiled pipeline（cp.async 3 stage・4 stage）・TMA 各腕の比較ベンチ実測バイナリ。
 //!
-//! 受け入れ条件「N=4096 での改善値の記録（5 回計測中央値）」の実測手段。
-//! 計測コアは `bench-harness::run`（warmup 20 回以上・計測 20 回以上・
-//! 中央値/Q1/Q3。TASK-8.1）を使う（`gemm_mma_bench.rs` と同じ計測コア。
-//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」の上位互換
-//! として使う）。
-//!
-//! `examples/` に置くのは、通常の `cargo test`／CI では実行されず、
-//! ビルド検証（`cargo build --workspace --all-targets`）のみが CI で走る
-//! ようにするため（self-hosted runner をベンチ実行で占有しない。`ci.md`）。
-//!
-//! ## 実行手順
+//! 「N=4096 での改善値（5 回計測中央値）」の実測手段。計測コアは `bench-harness::run`
+//! （warmup・計測各 20 回以上、中央値/Q1/Q3）で、`gemm_mma_bench.rs` と同じ。
+//! `examples/` に置くのは、通常の `cargo test`／CI ではビルド検証のみにするため。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_tiled_pipeline_bench --release
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cp.async 非対応（sm_80 未満）環境では、各
-//! 経路の初期化失敗を検出した時点でその経路をスキップし理由を表示する
-//! （`gemm_mma_bench.rs` の環境適応分岐と同じ判断。本実装セッションの
-//! 実行環境が実際にこの経路を通る）。実測値は
-//! `docs/perf/cuda-gemm-tiled-pipeline.md` の記録テンプレへ転記する。
+//! CUDA・NVRTC 非搭載や sm_80 未満（cp.async 非対応）では経路ごとにスキップし理由を表示する。
+//! 実測値は `docs/perf/cuda-gemm-tiled-pipeline.md` へ転記する。形状は pipeline 経路の整列制約
+//! （`n`/`k` が 4 の倍数。`kernels_tiled_pipeline.rs` 冒頭）を満たす正方形のみ。
 //!
-//! tiled pipeline 経路は `n`/`k` が 4 の倍数の形状のみ対応する
-//! （`kernels_tiled_pipeline.rs` 冒頭コメント「整列制約」）。本ベンチの
-//! 形状はすべてこの制約を満たす正方形状のみを使う。
-//!
-//! ## 計測区間の統一（codex-review P2／Cursor Bugbot 指摘。PR #1071 対応）
-//!
-//! 3 stage（既定）・4 stage（オンデマンドコンパイル）の両方を
-//! `launch_tiled_pipeline_f32`（GPU 実行のみ。H2D/D2H・出力バッファ確保は
-//! 計測区間外）で揃えて計測する。転送込みの `run_tiled_pipeline_f32`
-//! （`tiled_f32` 本番経路と同じ計測区間）と GPU-only 経路
-//! （`launch_tiled_pipeline_f32`）は測る対象が異なり、異なる区間の
-//! TFLOPS を同じ比率へ混ぜると「転送有無の違い」が「stage 数増加による
-//! 改善」として誤計上される（以前の実装の不具合）。そのため本ベンチは
-//! 比較を 2 段に分ける:
-//!
-//! 1. 転送込み同士: `tiled_f32`（本番既定経路） vs `pipeline3`（既定
-//!    3 stage・転送込み）。`pipeline3_over_tiled` はこの区間の比率。
-//! 2. GPU-only 同士: `pipeline3_gpu_only`（既定 3 stage） vs
-//!    `pipeline4_gpu_only`（4 stage）。`pipeline4_over_pipeline3_gpu_only`
-//!    はこの区間の比率で、cp.async ステージ数の増加そのものの効果を表す。
-//!
-//! イシュー #1343: `pipeline128x64_gpu_only`（128×64×16・8×4 レジスタ
-//! ブロック・A フラグメント XOR スウィズル。既定 3 stage）を上記 2. と
-//! 同じ GPU-only 区間へ追加する。`pipeline128x64_over_pipeline3_gpu_only`
-//! が演算密度 2 倍化の効果を表す一次データであり、GB10 実機での結線可否
-//! 判断（兄弟イシュー #1344）の入力になる。本イシュー（#1343）自体は
-//! 実測を行わない（`docs/perf/cuda-gemm-tiled-pipeline.md`「#1343
-//! 128×64×16 候補の追加」節に未実測の旨を明記する）。
-//!
-//! イシュー #1976: TMA（cp.async.bulk.tensor）ロード経路 Stage 1
-//! （`None`／`B64` swizzle。#1975・設計
-//! `docs/backend-cuda-tma-gemm-load-design.md` §6 ゲート C）を
-//! `pipeline3_gpu_only`／`pipeline128x64_gpu_only` と同じ GPU-only 区間
-//! （[`measure_tiled_pipeline_gpu_only`] と同一の計測コア。H2D/D2H・
-//! 出力バッファ確保は計測区間外）へ追加する。**テンソルマップ生成
-//! （`gemm.rs::tma_tiled_pipeline::encode_tensor_map_2d_f32`。a_map／
-//! b_map の 2 回・`device_ptr(stream)` 経由のホスト側 driver 接触を伴う）
-//! は計測区間外**——本イシューで追加した
-//! `CudaGemm::prepare_tiled_pipeline_tma_maps`（事前 encode。計測ループの
-//! 外で 1 回だけ呼ぶ）・`CudaGemm::launch_tiled_pipeline_tma_f32_prepared`
-//! （事前 encode 済みテンソルマップを使ったカーネル起動のみ。計測ループの
-//! 内側で繰り返し呼ぶ）の 2 分割 API（`internal-diagnostics` ゲート）を
-//! [`measure_tiled_pipeline_tma_gpu_only`] が使うことで、他の GPU-only 列
-//! （`pipeline3_gpu_only`／`pipeline128x64_gpu_only`）と同じく「ロード
-//! 命令の実行時間のみ」を計測する（テンソルマップ生成コストが計測対象へ
-//! 混入する非対称性は解消済み）。既存の一括 API
-//! `CudaGemm::launch_tiled_pipeline_tma_f32`（毎回内部で encode する版）
-//! は挙動を変えず、上記 2 API への委譲として残る（呼び出し元が事前
-//! encode を意識しない用途向け）。主判定 `tma_none_over_pipeline3_gpu_only`
-//! （同一 64×64 タイル・同一 stage 数の cp.async 版との比較——タイル
-//! 構成・段数を揃えた「ロード命令の違いのみ」の比較）で、
-//! `tma_none_over_pipeline128x64_gpu_only`（タイル構成が異なるため
-//! 参考値）を併記する。`B64` swizzle 腕は
-//! `cpu_cuda_tiled_pipeline_tma_parity.rs` が「仮説段階」と明記する
-//! 物理配置仮説の実機性能を記録するためのものであり、本イシューでも
-//! `select_tiled_f32_kernel`／`CudaGemm::new` への本番結線は行わない
-//! （`docs/backend-cuda-tma-gemm-load-design.md` §6「スコープ外」）。
-//!
-//! イシュー #3214（TMA Stage 2。候補 C1）: 128×64 タイルへ TMA を適用した
-//! 2 腕（`tma128_none`＝本番 128×64 cp.async と同じ担当行／
-//! `tma128_strided`＝A フラグメント読みを間隔割り当てにしたバンク衝突
-//! 回避腕）の GPU-only 列を追加する。主判定は **同一 128×64 タイル・同一
-//! 3 stage の `pipeline128x64_gpu_only` との比**
-//! （`tma128_*_over_pipeline128x64_gpu_only`。ロード命令とバンク配置の違い
-//! のみを表す）。目標値（#3185 実測の cuBLAS fp32 **純カーネル**時間
-//! N=1024: 0.137 ms・N=2048: 0.974 ms・N=4096: 7.96 ms）は TFLOPS
-//! に直すと約 15.7／17.6／17.3 であり、本ベンチの列はいずれも
-//! 起動＋同期の wall 時計のため **純カーネル同士の比較ではない**
-//! （時計の違いは `docs/perf/opp-kernel-gb10.md`）。ADOPT／REJECT の判定は
-//! #3215 が行い、本イシューは判定しない。
+//! 転送込み同士（`tiled_f32` vs `pipeline3`）と、GPU-only 同士（`launch_tiled_pipeline_f32` 等で
+//! H2D/D2H・出力確保を計測外にした `*_gpu_only` 列）を分けて比べる。区間の違う TFLOPS を 1 つの比率へ
+//! 混ぜると転送有無の差が改善として誤計上される。TMA 腕はテンソルマップ生成を計測ループ外で 1 回だけ行い、
+//! ロード命令の実行時間のみを測る。主判定は同一タイル・同一 stage 数の cp.async 版との比。
+//! `B64` swizzle 腕は仮説段階で本番結線しない（`docs/backend-cuda-tma-gemm-load-design.md` §6）。
+//! 列は起動＋同期の wall 時計で純カーネル時間ではない（`docs/perf/opp-kernel-gb10.md`）。ADOPT／REJECT の判定は #3215。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -536,8 +460,7 @@ fn main() {
             "n/a".to_string()
         };
         // GPU-only 同士（`pipeline3_gpu_only` vs `pipeline4_gpu_only`）の
-        // 比率。stage 数増加そのものの効果を転送有無の差から切り離して表す
-        // （codex-review P2／Cursor Bugbot 指摘の是正対象）。
+        // 比率。stage 数増加そのものの効果を転送有無の差から切り離して表す。
         let pipeline4_over_pipeline3_gpu_only = match (pipeline3_gpu_only, pipeline4_gpu_only) {
             (Some(p3), Some(p4)) if p3 != 0.0 => format!("{:.4}", p4 / p3),
             _ => "n/a".to_string(),

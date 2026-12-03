@@ -1,62 +1,23 @@
-//! CUDA 小形状 GEMM（N=256 が判定対象）の起動固定費を多層分解する診断
-//! テスト（イシュー #2109。親 #2099 Phase 3 負けセル対処の sub）。
+//! CUDA 小形状 GEMM（N=256 が判定対象）の起動固定費を多層分解する診断テスト（#2109）。
 //!
-//! # 背景
+//! GB10 の CUDA gemm N=256（セル G-CUDA-G256）は対 candle 0.83×（reuse 92.2 µs／fresh 89.3 µs、
+//! candle fresh 76.4 µs。`docs/perf/logs/framework-compare-precision-class-remeasure-1988/scoreboard/gen_1988.out`）。
+//! 小形状では launch 回数・同期・確保・解放の固定費が支配的になりうるため内訳を測る（N ∈ {128, 256, 512}）。
+//! `pub(crate)` の `context_cache`・`CudaGemm::launch_tiled_f32_pooled`・診断カウンタへ到達するため、
+//! `lib.rs` の `#[cfg(test)]` 兄弟モジュールとして置く。
 //!
-//! スコアボード 2026-09-19 版（`docs/perf/logs/framework-compare-
-//! precision-class-remeasure-1988/scoreboard/gen_1988.out`）で GB10 の
-//! CUDA gemm N=256（セル G-CUDA-G256）は 2 位・対 candle 0.83× だった
-//! （fandhe-ai reuse 92.2 µs／fresh 89.3 µs、candle fresh 76.4 µs）。
-//! なお Issue 本文の「0.72×」は G-CPU-G256 の値で転記違いの可能性が
-//! ある（`docs/perf/loss-attribution-matrix.md` §8）ため、本診断は
-//! G-CUDA-G256 = 0.83× を対象とする。小形状ではカーネル自体の時間より
-//! launch 回数・同期・確保・解放といった固定費が支配的になりうるが、
-//! その内訳は未計測だった（`docs/analysis/candle-0.11.0-cuda-path.md`
-//! §9-3 の「dispatch 多段」は未検証の仮説）。
+//! 区間の定義（1 反復あたり。出力は `DIAG2109` 接頭辞の 1 行 1 区間）:
+//! - L0 `ops_total`（`BackendOps::gemm_fp32_strict` の wall・本番の入口）／L1 `gemm_total`（`run_tiled_f32` の wall）
+//! - L2: `run_f32_kernel` と同じ順の手動分解（`h2d_a`／`h2d_b`／`alloc_c`／`launch_issue`／`readback`
+//!   〈完了待ち + D2H。同期は `memory::readback` 内の 1 回のみ〉／`teardown`／`driver_scope`／`l2_sum`）
+//! - L2S: kernel_wait と d2h を分ける**非本番**補助系列。追加同期を挟むため `l2_sum` に含めない
+//! - D: device 側 event 計時（別パス）。event 間隔は device idle を含む。`dev_kernel_b2b` は連続キューイングの差から求める推定値
+//! - E: floor（`sync_idle`／`tiny_roundtrip`／`event_create_drop`／`h2d_prealloc`／`h2d_clone`）
 //!
-//! # 配置理由（`gemm_reuse_phase_diag_tests.rs` と同型の判断）
-//!
-//! `context_cache::{cached_device, cached_gemm, cached_allocator}`・
-//! `CudaGemm::launch_tiled_f32_pooled`・診断カウンタ（いずれも
-//! `pub(crate)`）へ到達するため、`lib.rs` の `#[cfg(test)]` 兄弟
-//! モジュールとして置く。既存の `gemm_reuse_phase_diag_tests` は
-//! N=1024〜4096 専用で teardown（drop）区間と device 側時間を測って
-//! いない。本ファイルは N ∈ {128, 256, 512} でそれらを補う。
-//!
-//! # 区間の定義（1 反復あたり。出力は `DIAG2109` 接頭辞の 1 行 1 区間）
-//!
-//! - L0 `ops_total`: `BackendOps::gemm_fp32_strict` の wall（本番の入口）
-//! - L1 `gemm_total`: `CudaGemm::run_tiled_f32` の wall
-//! - L2: `run_f32_kernel` と同じ順の手動分解（`h2d_a`／`h2d_b`／`alloc_c`
-//!   ／`launch_issue`／`readback`〈カーネル完了待ち + D2H。本番同様
-//!   `memory::readback` 内の同期 1 回のみ〉／`teardown`／`driver_scope`／
-//!   `l2_sum`）。追加同期を含まない本番相当経路であり、`l2_sum` はこの経路
-//!   の合計（PR #2454 指摘: 追加の `stream.synchronize()` を除く）
-//! - L2S: kernel_wait と d2h の分離用の**非本番**補助系列（`kernel_wait`
-//!   ／`d2h`）。起動後に追加同期を 1 回挟むため本番の同期回数と異なり、
-//!   `l2_sum` には含めない。H2・H3 の内訳算出専用
-//! - D: device 側 event 計時（別パス。L2 の値を乱さない）。event 間隔は
-//!   device idle（host の投入待ち）を含む点に注意。`dev_kernel_b2b` は
-//!   同一カーネルを連続キューイングした時間差から求める推定値
-//! - E: floor（`sync_idle`／`tiny_roundtrip`／`event_create_drop`／
-//!   `h2d_prealloc`／`h2d_clone`）
-//!
-//! # 断言の方針
-//!
-//! 件数（launch 回数等）は決定的なので厳密に断言し、時間は断言しない
-//! （環境揺らぎによる flaky 化防止）。一方、所要時間を比較する全腕の**出力**
-//! は計測窓の外で `run_tiled_f32` の参照出力と bit 一致を確認し、不一致は
-//! panic とする（PR #2454 指摘。[`verify_bit_identical`]・[`OutputVerifier`]。
-//! 実施結果は `DIAG2109 n=.. verify arm=.. checks=.. mode=bit_exact` 行）。readback の宛先確保
-//! 方式の A/B は #2107 の担当であり、本ファイルは本番 `memory::readback`
-//! を 1 区間として測るだけである。
-//!
-//! # 実行方法
-//!
-//! `cargo test --release -p fandhe-ai-backend-cuda --lib
-//! gemm_small_launch_cost_diag -- --ignored --exact --test-threads=1
-//! --nocapture`（同一 GPU 上のスレッド競合を避けるため
-//! `--test-threads=1` 必須）。実機依存テストはすべて `#[ignore]`。
+//! 件数は決定的なので厳密に断言し、時間は断言しない（flaky 防止）。比較する全腕の出力は計測窓の外で参照出力と
+//! bit 一致を確認し、不一致は panic（[`verify_bit_identical`]・[`OutputVerifier`]）。readback の宛先確保方式の
+//! A/B は #2107 の担当。実行は `cargo test --release -p fandhe-ai-backend-cuda --lib gemm_small_launch_cost_diag
+//! -- --ignored --exact --test-threads=1 --nocapture`（GPU 競合回避のため `--test-threads=1` 必須）。実機依存は `#[ignore]`。
 
 use std::time::Instant;
 

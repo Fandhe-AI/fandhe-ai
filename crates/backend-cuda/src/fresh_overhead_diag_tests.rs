@@ -1,69 +1,22 @@
-//! CUDA GEMM fresh モードの N=2048 固有オーバーヘッド（イシュー #956。
-//! #946〈`context_cache` プロセス内キャッシュ〉反映後の
-//! `scripts/bench/framework-compare/` 実測で、fresh モード GEMM が
-//! N=1024・N=4096 では reuse モードとほぼ一致する一方、N=2048 のみで
-//! 約 166 ms の再現性ある固定コストを残す事象）のフェーズ分解診断。
+//! CUDA GEMM fresh モードの N=2048 固有オーバーヘッド（#956）のフェーズ分解診断。
 //!
-//! # 配置理由（`init_cost_diag_tests.rs` と同型の判断）
+//! fresh は N=1024・N=4096 では reuse とほぼ一致するが、N=2048 のみ約 166 ms の固定コストが残る。
+//! reuse との差は (f1) `tape_for(Device::Cuda(0))` のプローブ・(f2) `tape.var` の `Arc` clone・
+//! (f3) 末尾の Tape drop（結果 C の 16 MiB `Vec<f32>` 解放）のみで、約 166 ms は
+//! 「サイズ依存かつ fresh 限定」の (f3) とその後続影響に帰属すると仮定し、GEMM 1 回を
+//! (a) H2D A・(b) H2D B・(c) C 確保・(d) launch+synchronize・(e) D2H・(f) ホスト出力解放へ分解計測する。
+//! `context_cache`（`pub(crate)`）へ到達するため `lib.rs` の兄弟モジュールとして置く。
 //!
-//! `context_cache::cached_device`／`cached_gemm`（いずれも `pub(crate)`。
-//! `context_cache.rs`）へ到達するため、integration test ではなく
-//! `lib.rs` の兄弟モジュールとして配置する。
+//! # 判別対象の仮説
 //!
-//! # 帰属の明確化（イシュー #956 本文の解釈。実装計画 §2）
+//! - H1: 直前に解放・再確保された D2H 宛先（未タッチページ）への `cuMemcpyDtoHAsync` が遅い
+//! - H2: glibc の動的 mmap しきい値遷移の反復コスト
+//! - H3: 解放自体が driver 側（GPU ページテーブル無効化等）で高コスト
+//! - H4: (f1) の毎回プローブが主因（N=1024 の合計 1.9 ms で除外見込み。(g) として参考値を併記）
 //!
-//! `scripts/bench/framework-compare/bench-fandhe/src/main.rs::run_gemm`
-//! （fresh）と `run_gemm_reuse`（reuse）の 1 イテレーションあたりの差分は
-//! 次の 3 つに限られる:
-//!
-//! - (f1) `fandhe_ai::tape_for(Device::Cuda(0))`（`resolve_ops` →
-//!   `CudaDeviceProvider::select` → `context_cache::cached_device` +
-//!   `ctx.total_mem()` + `ctx.attribute(MULTIPROCESSOR_COUNT)`）
-//! - (f2) `tape.var(&a_data)`／`tape.var(&b_data)`（`Tensor` の
-//!   `Arc<Storage>` clone。深いコピーなし）
-//! - (f3) イテレーション末尾の `Tape` drop。A・B は `Arc` 参照カウント減の
-//!   みだが、**結果テンソル C（N=2048 で 16 MiB の `Vec<f32>`。
-//!   `clone_dtoh` が確保）はここで解放される**。reuse では C ノードが
-//!   tape 上に蓄積され解放されない
-//!
-//! fresh N=1024 の合計が約 1.9 ms（イシュー #956 本文）であるため、
-//! サイズ非依存の (f1)(f2) は高々 1.9 ms に収まる。約 166 ms は
-//! 「サイズ依存かつ fresh 限定」の要因、すなわち (f3) の C 解放と
-//! その後続影響（次イテレーションの D2H 転送先バッファ確保が「直前に
-//! 解放された同サイズ領域」を再利用する点）に帰属するはずである。本
-//! ファイルはこの帰属を実機で検証するため、GEMM 1 回を (a) H2D A・
-//! (b) H2D B・(c) C 確保・(d) launch+synchronize・(e) D2H・(f) ホスト
-//! 出力バッファ解放へ分解計測する。
-//!
-//! # 判別対象の仮説（実装計画 §2.3）
-//!
-//! - H1: D2H 宛先（`Vec::with_capacity` + `set_len` の未タッチページ。
-//!   `cudarc-0.19.8/src/driver/safe/core.rs` の `clone_dtoh`）への
-//!   `cuMemcpyDtoHAsync` が、直前に解放・再確保された領域で著しく遅い
-//! - H2: glibc の動的 mmap しきい値遷移（16 MiB 解放 → brk ヒープ化 →
-//!   trim/再フォールト）の反復コスト
-//! - H3: 解放（munmap／brk 縮小）自体が driver 側（MMU notifier 経由の
-//!   GPU ページテーブル無効化等）で高コスト
-//! - H4: (f1) の毎回プローブが主因（N=1024 の 1.9 ms 上界により事前に
-//!   除外見込みだが、本ファイルは (g) として参考値を併記し確定する）
-//!
-//! D2H 宛先の変種（V0〜V3）で H1 を、`--test-threads=1` 実行下での
-//! `strace`／`MALLOC_MMAP_THRESHOLD_` 等の外部条件変更（本ファイルでは
-//! 制御しない。実行手順は `docs/perf/
-//! cuda-fresh-gemm-n2048-overhead-diagnosis.md` §5 参照）で H2 を、
-//! V1（保持して解放を抑止）との比較で H3 を判別する。
-//!
-//! # 実行時は必ず `--test-threads=1`（`init_cost_diag_tests.rs` と同じ
-//! 理由: 同一 GPU 上での複数テストスレッド競合を避ける）
-//!
-//! # gating しない方針（`init_cost_diag_tests.rs`・`jit_cache_bench_tests.rs`
-//! と同じ理由）
-//!
-//! 本ファイルの `#[test]` は実行が成功すること（H2D／確保／launch／
-//! synchronize／D2H が例外なく完了すること）のみを検証条件とし、
-//! フェーズ間の大小関係・絶対値への `assert!` は行わない（環境揺らぎに
-//! よる flaky 化防止）。数値は `println!` に残し、`docs/perf/
-//! cuda-fresh-gemm-n2048-overhead-diagnosis.md` へ転記する一次情報とする。
+//! D2H 宛先の変種（V0〜V3）で H1、外部条件変更（手順は `docs/perf/cuda-fresh-gemm-n2048-overhead-diagnosis.md` §5）で H2、
+//! V1（保持して解放を抑止）との比較で H3 を判別する。実行は `--test-threads=1` 必須（GPU 競合の回避）。
+//! `#[test]` は実行成功のみを検証し大小・絶対値への `assert!` は行わない（flaky 防止）。数値は `println!` に残し上記 docs へ転記する。
 
 use std::time::Instant;
 
@@ -162,8 +115,7 @@ fn measure_one_phase_trial(
     let t = Instant::now();
     let a_dev: CudaSlice<f32> = stream.clone_htod(a).expect("H2D A upload must succeed");
     let h2d_a_secs = t.elapsed().as_secs_f64();
-    // `launch_tiled_f32`（`gemm.rs`）は codex-review P0 再指摘対応
-    // （PR #1390 再々々修正）で `&GuardedSlice<f32>` 引数へ変更されたため、
+    // `launch_tiled_f32`（`gemm.rs`）は `&GuardedSlice<f32>` 引数を取るため、
     // ここで測定用の生 `CudaSlice` を `GuardedSlice::new` で包む
     // （`memory.rs::GuardedSlice` ドキュメンテーションコメント「公開
     // アクセス面」参照。`device` は `gemm` と同一 `CudaDevice` 由来の
@@ -200,10 +152,9 @@ fn measure_one_phase_trial(
             // `stream.synchronize()` を挟まないと、直後の drop（このすぐ
             // 下）がホストバッファを解放する一方で GPU 側の書き込みが
             // 未完了のままになりうる（転送未完了のうちに解放される安全性
-            // 問題。GB10 実機で顕在化しうる。PR #973 レビュー指摘）。
+            // 問題。GB10 実機で顕在化しうる）。
             // これにより d2h_secs は「転送発行のみ」ではなく「転送完了
-            // まで」を計測する値になる（本診断の (e) D2H フェーズの定義
-            // 〈ファイル冒頭コメント〉に合わせて正確化）。
+            // まで」を計測する値になる（(e) D2H フェーズの定義）。
             stream
                 .synchronize()
                 .expect("stream synchronize after D2H must succeed before host buffer is freed");
@@ -262,7 +213,7 @@ fn measure_one_phase_trial(
             // （Fresh 分岐と同じ理由。上記コメント参照）。直後の drop が
             // ホスト destination（`dst`）を解放する前に転送完了を確定
             // させないと、GB10 実機で転送未完了のうちに解放されうる
-            // （V2 固有の安全性問題として PR #973 レビューで指摘）。
+            // （V2 固有の安全性問題）。
             stream
                 .synchronize()
                 .expect("stream synchronize after D2H must succeed before host buffer is freed");

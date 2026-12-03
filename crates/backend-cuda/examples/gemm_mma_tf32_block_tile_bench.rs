@@ -1,76 +1,23 @@
-//! TF32 生 `mma.sync`(m16n8k8) ブロックタイル・ステージ数候補の実機 A/B
-//! 計測バイナリ（イシュー #841）。
+//! TF32 生 `mma.sync`(m16n8k8) ブロックタイル・ステージ数候補の実機 A/B 計測バイナリ。
 //!
-//! #806（PR #832）は `mma_tf32` のブロックタイル拡大・ステージ数増候補を
-//! 「候補ソース生成（[`diagnostics::mma_tf32_source_with_block_tile`]）＋
-//! PTX ダンプ（`examples/mma_tf32_ptx_dump.rs`）」までの**診断専用パス**
-//! として整備したが、実機到達不能のため「候補を実際に起動して計測する
-//! 経路」は未実装のまま残った（`docs/perf/cuda-gemm-mma-tf32-block-tile.md`
-//! §7 実測表が全欄「未実測」）。本バイナリはその欠落を埋め、
-//! [`diagnostics::render_mma_tf32_block_tile`]（本イシューで追加した A/B
-//! ランナー型。`gemm_mma_block_tile_bench.rs`〈#840・f16 版〉と同型設計）を
-//! 使って候補を NVRTC コンパイル・起動し、比較基準行（現行本番定数の
-//! [`CudaMmaTf32Gemm`]）と同条件で TFLOPS を計測する。
+//! [`diagnostics::render_mma_tf32_block_tile`] で候補を NVRTC 起動し、本番定数の [`CudaMmaTf32Gemm`] を比較基準行に TFLOPS を計測する。
+//! 本番経路（`gemm_mma_tf32.rs`・`MMA_TF32_*` 定数）は変更しない。採否判断・本番結線は #842。
+//! 候補表は `docs/perf/cuda-gemm-mma-tf32-block-tile.md` §4、実測値は §7。全候補 `launch_bounds` なし。除外は実機の opt-in 予算と動的に比較。
 //!
-//! # `CudaMmaTf32Gemm` の既知 correctness bug（重要）
+//! # `CudaMmaTf32Gemm` の既知 correctness bug
 //!
-//! **`CudaMmaTf32Gemm`（生 TF32 `mma.sync` 経路）は #839 で不採用
-//! （凍結）と確定済み**: #838 の DGX Spark GB10 実機実測で数値一致 6 本中
-//! 4 本 FAIL（`docs/perf/cuda-gemm-mma-tf32-ab.md` §2〜§3）となった機能
-//! 欠陥が未修正のまま残っている。本バイナリの数値一致検査（下記）は
-//! その事実を隠さず**候補ごとの結果（pass/FAIL）を正直に記録する**ことを
-//! 目的とし、pass を強制しない。数値一致 FAIL の候補でも launch-only の
-//! スループット計測自体は実施し、CSV へ `parity_cpu`/`parity_vs_base`
-//! 列で有効性区分を機械可読に残す（既知欠陥修正前の値は「参考値（採否
-//! 判断に使用不可）」として扱う。`docs/perf/cuda-phase34-remeasurement.md`
-//! §4 の運用を踏襲）。
+//! 数値一致 FAIL が未修正のまま凍結されている（#839・`docs/perf/cuda-gemm-mma-tf32-ab.md` §2〜§3）。
+//! 数値一致検査は pass を強制せず、FAIL 候補も launch-only 計測を続けて CSV の
+//! `parity_cpu`/`parity_vs_base` 列へ有効性区分を残す（FAIL 値は採否判断に使えない参考値）。
 //!
-//! **本番経路（`gemm_mma_tf32.rs::CudaMmaTf32Gemm`・
-//! `MMA_TF32_BM`/`MMA_TF32_BN`/`MMA_TF32_STAGES` 等の本番定数）は一切
-//! 変更しない**。採否判断・本番結線は後続イシュー #842 のスコープ。
-//!
-//! ## 計測対象候補（`docs/perf/cuda-gemm-mma-tf32-block-tile.md` §4）
-//!
-//! | 識別子 | BM/BN/BK | STAGES | warp タイル | SMEM（机上見積もり） |
-//! |--------|----------|--------|------------|----------------------|
-//! | `mma_tf32_base`（現行・比較基準） | 64/64/16 | 3 | 2x4 | 28,416B（静的） |
-//! | `stage_increase` | 64/64/16 | 4 | 2x4 | 37,888B（静的） |
-//! | `m_expand` | 128/64/16 | 3 | 4x2 | 43,776B（静的） |
-//! | `n_expand` | 64/128/16 | 3 | 2x4 | 40,704B（静的） |
-//! | `both_expand` | 128/128/16 | 3 | 2x4 | 56,064B（opt-in） |
-//! | `both_expand_stage_increase` | 128/128/16 | 4 | 2x4 | 74,752B（opt-in） |
-//! | `bk_expand` | 64/64/32 | 3 | 2x2 | 53,760B（opt-in） |
-//!
-//! 全候補 `launch_bounds` は付与しない（占有率ヒント無しでのレジスタ
-//! 割り当てを比較基準行と揃えるため。実装計画「A/B 行は `launch_bounds`
-//! なし」）。全候補が GB10 opt-in 上限（101,376B。
-//! `docs/perf/sm121-device-attributes.md`）以下だが、除外判定は固定値
-//! ではなく実機取得した opt-in 予算との動的比較で行う（f16 版・
-//! `mma_tf32_ptx_dump.rs` と同じ方針。#831 codex-review P1 是正）。
-//!
-//! ## 実行手順
-//!
+//! 実行手順:
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_mma_tf32_block_tile_bench --release \
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（`mma.sync` の下限）・opt-in 予算
-//! 未取得環境では、理由を表示して正常終了する
-//! （`gemm_mma_block_tile_bench.rs` と同じ環境適応分岐）。候補ごとの
-//! コンパイル失敗・opt-in 予算超過（机上除外）・起動失敗は理由付きで
-//! SKIP／desk-excluded 表示し、残りの候補の計測は継続する（fail-closed
-//! だがスイープ全体は止めない設計）。数値一致 FAIL は測定を止めず、CSV の
-//! `parity_cpu`/`parity_vs_base` 列へ記録した上で計測を続行する（本ファイル
-//! 冒頭コメント「`CudaMmaTf32Gemm` の既知 correctness bug」参照）。
-//!
-//! 「5 回計測の中央値」（`.claude/rules/coding-rust.md`）は**本バイナリを
-//! 5 回プロセス起動**し、候補×形状ごとに 5 run の出力から中央値を取る
-//! ことで満たす契約とする（`gemm_mma_block_tile_bench.rs` と同じ「1
-//! プロセス起動 = 1 run」設計）。
-//!
-//! 実測値・対現行比・数値一致結果は
-//! `docs/perf/cuda-gemm-mma-tf32-block-tile.md` §7 へ記録する。
+//! 非搭載（CUDA・NVRTC・cc<8.0・opt-in 予算未取得）は理由を表示して正常終了。候補ごとの失敗は SKIP 表示で継続。
+//! 「5 回計測の中央値」は本バイナリを 5 回プロセス起動して満たす（1 プロセス = 1 run）。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -509,9 +456,7 @@ fn main() {
     // 出力する。`bm`/`bn`/`bk`/`stages`/warp タイル・`threads`/
     // `smem_bytes`/`dynamic_smem` は候補行と同じ「単一の真実源」
     // （`diagnostics::mma_tf32_block_tile_layout_production` →
-    // `derive_mma_tf32_block_tile_layout`）から導出する
-    // （`gemm_mma_block_tile_bench.rs` codex-review 是正済みの方針を最初
-    // から反映）。
+    // `derive_mma_tf32_block_tile_layout`）から導出する。
     let production_medians: std::collections::HashMap<usize, f64> = {
         let layout = diagnostics::mma_tf32_block_tile_layout_production()
             .expect("production MMA_TF32_BM/BN/BK/STAGES/WARP_TILES must derive a valid layout");
@@ -533,8 +478,7 @@ fn main() {
         );
         // 比較基準行の実測値は `measure_production` を size ごとに 1 回
         // だけ呼び、`production_medians`（ratio 分母）にも同じ結果を
-        // 使い回す（`gemm_mma_block_tile_bench.rs` codex-review 是正済み
-        // の方針: base 行の実測値と各候補の ratio 分母を同一計測にする）。
+        // 使い回す（base 行の実測値と各候補の ratio 分母を同一計測にする）。
         let mut production_medians: std::collections::HashMap<usize, f64> =
             std::collections::HashMap::new();
         for &size in &BENCH_SIZES {
@@ -599,8 +543,7 @@ fn main() {
                 let vs_cpu = matches_reference(actual, &expected_cpu);
                 // base_actual が Err（base 起動失敗）の場合は false ではなく
                 // n/a（None）にする。本番行の SKIP 扱いと整合させ、base
-                // 不使用時に誤って不一致扱いの false が CSV に出るのを防ぐ
-                // （Cursor Bugbot 指摘。PR #846 review thread）。
+                // 不使用時に誤って不一致扱いの false が CSV に出るのを防ぐ。
                 let vs_base = base_actual
                     .as_ref()
                     .ok()
