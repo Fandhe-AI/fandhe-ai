@@ -18,47 +18,31 @@ pub const NR: usize = 4;
 // 全 ISA の MR*NR がこれを超えないことをコンパイル時に検査する（#185）。
 const _: () = assert!(MR * NR <= 256);
 
-/// `ap`（packed A、MR 行×kc_len、p-major）・`bp`（packed B、kc_len×NR、
-/// p-major）から MR×NR の C タイル `c`（row-major、行ストライド `ldc`）へ
-/// `kc_len` ぶんの寄与を加算する。
+/// `ap`（packed A、MR 行×kc_len、p-major）・`bp`（packed B、kc_len×NR、p-major）から MR×NR の
+/// C タイル `c`（row-major、行ストライド `ldc`）へ `kc_len` ぶんの寄与を加算する。
 ///
-/// 呼び出し元（`super::super::mod` の 5-loop ドライバ）は本関数呼び出し
-/// 前に `c` へ実際の C の現在値をロードし、呼び出し後に書き戻す
-/// （複数の `pc` ブロックにまたがる累積を成立させるため）。#557 により
-/// 完全タイルは C の実バッファへ `ldc = n` で直接読み書きし、端タイルは
-/// 従来どおり `MAX_TILE` スタックバッファへ `ldc = NR` でコピー往復する
+/// 呼び出し元（5-loop ドライバ）は本関数呼び出し前に `c` へ C の現在値をロードし、呼び出し後に
+/// 書き戻す（複数の `pc` ブロックにまたがる累積のため）。完全タイルは C の実バッファへ `ldc = n` で
+/// 直接読み書きし、端タイルは `MAX_TILE` スタックバッファへ `ldc = NR` でコピー往復する
 /// （[`super::Microkernel::run`] の `ldc` 契約参照）。
 ///
 /// # 累積順序（bit 完全一致契約）
 ///
-/// 各 `(i, j)` に対し `c[i*ldc+j] = a[p][i].mul_add(b[p][j], c[i*ldc+j])`
-/// を `p` 昇順に適用する。この順序は [`crate::gemm::gemm_naive`] が
-/// 内側ループで行う蓄積順序と同一であり、他の `(i, j)` との縮約
-/// （split-k 等）を一切行わないため、`gemm_naive` と bit 完全一致が
-/// 成立する（`tests/gemm_blis_parity.rs` の `assert_eq!` 契約）。`ldc` の
-/// 導入で変わるのはロード/ストアのアドレッシングのみで演算値・順序は
-/// 不変のため、この契約は `ldc` に依らず成立する。
+/// 各 `(i, j)` に対し `c[i*ldc+j] = a[p][i].mul_add(b[p][j], c[i*ldc+j])` を `p` 昇順に適用する。
+/// [`crate::gemm::gemm_naive`] の蓄積順序と同一で、他の `(i, j)` との縮約（split-k 等）を行わないため、
+/// `gemm_naive` と bit 完全一致する（`tests/gemm_blis_parity.rs` の `assert_eq!` 契約）。`ldc` に依らず成立する。
 ///
-/// # エラー（#691 レビュー P0 再指摘への対応）
+/// # エラー
 ///
-/// `ap.len() != MR * kc_len`／`bp.len() != kc_len * NR`（その積の
-/// オーバーフローを含む）・`ldc < NR`／`c.len() < (MR - 1) * ldc + NR`
-/// （本関数がアクセスする最大オフセット `+1`）のいずれも
-/// [`super::TileBoundsError`] として `Result::Err` を返す（panic しない。
-/// 本関数は `fandhe_ai_backend_cpu::gemm_blis::microkernel` 経由で外部の
-/// `Microkernel` 実装からも到達しうる公開入口のため）。`ap`／`bp` の長さ
-/// 検査は当初 `assert_eq!`（panic）のままだったが、本関数が既に `Result`
-/// を返す入口である以上ここも型付きエラーへ揃えるのが一貫すると判断し
-/// （#691 レビュー P0 再指摘 `PRRT_kwDOTuUCJc6ZrXKs`）、
-/// `super::check_panel_lengths` 経由の検証へ変更した。
+/// `ap.len() != MR * kc_len`／`bp.len() != kc_len * NR`（その積のオーバーフローを含む）・
+/// `ldc < NR`／`c.len() < (MR - 1) * ldc + NR` はいずれも [`super::TileBoundsError`] として
+/// `Result::Err` を返す（panic しない。本関数は `fandhe_ai_backend_cpu::gemm_blis::microkernel` 経由で
+/// 外部の `Microkernel` 実装からも到達しうる公開入口のため。長さ検査は `super::check_panel_lengths`）。
 ///
-/// # 公開 API 非破壊（#691 レビュー指摘への対応）
+/// # 公開 API
 ///
-/// #557 導入時に既存の `kernel(ap, bp, c_tile, kc_len)`（`ldc = NR` 固定）
-/// を本関数へ改名・拡張したが、`fandhe_ai_backend_cpu::gemm_blis::microkernel` は
-/// `pub mod` であり既存呼び出し元を壊すため（AGENTS.md「公開 API の
-/// 破壊的変更は P1」）、従来シグネチャは [`kernel`] として残し、本関数へ
-/// `ldc = NR` で委譲する薄い後方互換ラッパーとする。
+/// `microkernel` は `pub mod` で、`ldc = NR` 固定の `kernel(ap, bp, c_tile, kc_len)` を既存呼び出し元のため
+/// [`kernel`] として残し、本関数へ委譲する薄い後方互換ラッパーとする（AGENTS.md「公開 API の破壊的変更は P1」）。
 pub fn kernel_with_ldc(
     ap: &[f32],
     bp: &[f32],
@@ -72,9 +56,8 @@ pub fn kernel_with_ldc(
     Ok(())
 }
 
-/// [`kernel_with_ldc`]／[`kernel`] 共通の演算本体（境界検査は呼び出し元の
-/// 責務。#691 レビュー P1 再指摘 `PRRT_kwDOTuUCJc6ZrQZG` 対応: `Result` を
-/// `panic!` へ変換する経路をなくすため、検査ロジックと演算を分離する）。
+/// [`kernel_with_ldc`]／[`kernel`] 共通の演算本体（境界検査は呼び出し元の責務。
+/// `Result` を `panic!` へ変換する経路をなくすため、検査ロジックと演算を分離している）。
 fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usize) {
     for p in 0..kc_len {
         let a_p = &ap[p * MR..p * MR + MR];
@@ -88,32 +71,18 @@ fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usize) {
     }
 }
 
-/// [`kernel_with_ldc`] の従来シグネチャ後方互換ラッパー（`ldc = NR` 固定・
-/// 密パッキング契約）。新規呼び出し元は `ldc` を明示できる
-/// [`kernel_with_ldc`] を使うこと。
+/// [`kernel_with_ldc`] の後方互換ラッパー（`ldc = NR` 固定・密パッキング契約）。新規呼び出し元は
+/// `ldc` を明示できる [`kernel_with_ldc`] を使うこと。
 ///
-/// ## 戻り値非破壊（#691 レビュー P1 再指摘への対応）
+/// ## 戻り値
 ///
-/// #557 対応の過程で本関数の戻り値を一時的に
-/// `Result<(), super::TileBoundsError>` へ変更していたが、これは
-/// `fandhe_ai_backend_cpu::gemm_blis::microkernel::scalar` が `pub mod` であるため
-/// 「従来 `()` を返す本関数を関数ポインタ・末尾式で使う既存の外部
-/// 呼び出し元」をコンパイル不能にする破壊的変更だった（codex-review・
-/// GraphQL reviewThreads 双方の指摘。AGENTS.md 公開 API 非破壊規約）。
-/// 本関数は従来どおり `()` を返す必須シグネチャへ戻す。`Result` を返せない
-/// ため、`ap`／`bp`／`c_tile` の長さ契約違反はいずれも `assert!`（release
-/// ビルドでも有効。`debug_assert!` ではない）で検出し panic する（#557
-/// 以前〈`kernel` が唯一の実装だった頃〉と同じ「呼び出し元契約違反は早期
-/// panic で検出する」方針を維持する。REQ-8 手動境界チェック省略禁止）。
-/// `ap`／`bp` の長さ検査は `super::panel_len_matches` で `checked_mul`
-/// によりオーバーフローも確実に不一致として扱う（#691 レビュー P0
-/// 再指摘 `PRRT_kwDOTuUCJc6ZrXKs`）。`c_tile.len() == MR * NR` の検査は
-/// `ldc` 一般化のリファクタで一時的に失われていたが、`compute` への
-/// 委譲前に明示的に復元した（#691 レビュー再指摘 cursor
-/// `PRRT_kwDOTuUCJc6ZrXO1`: 検査なしに `compute` へ委譲すると範囲外
-/// アクセスへの手動境界チェックを省略したことになる）。`ldc` を選べる
-/// 新設 API は [`kernel_with_ldc`]（`Result` を返す）側にのみ存在する
-/// 非対称な形とする。
+/// `fandhe_ai_backend_cpu::gemm_blis::microkernel::scalar` は `pub mod` のため、`()` を返す必須シグネチャを
+/// 維持する（`Result` にすると、本関数を関数ポインタ・末尾式で使う外部呼び出し元をコンパイル不能にする。
+/// AGENTS.md 公開 API 非破壊規約）。`Result` を返せないため、`ap`／`bp`／`c_tile` の長さ契約違反は
+/// `assert!`（release でも有効）で検出して panic する（呼び出し元契約違反は早期 panic で検出する方針。
+/// REQ-8 手動境界チェック省略禁止）。`ap`／`bp` の長さは `super::panel_len_matches`（`checked_mul` で
+/// オーバーフローも不一致として扱う）で検査し、`c_tile.len() == MR * NR` の検査も `compute` への委譲前に行う。
+/// `ldc` を選べる API は [`kernel_with_ldc`]（`Result` を返す）側にのみ存在する。
 pub fn kernel(ap: &[f32], bp: &[f32], c_tile: &mut [f32], kc_len: usize) {
     assert!(
         super::panel_len_matches(ap.len(), MR, kc_len),
@@ -226,8 +195,7 @@ mod tests {
         }
     }
 
-    /// `ldc < NR` は panic ではなく `Result::Err` として返る（#691
-    /// レビュー P1 再指摘への対応。従来は `should_panic` テストだった）。
+    /// `ldc < NR` は panic ではなく `Result::Err` として返る。
     #[test]
     fn kernel_rejects_ldc_smaller_than_nr() {
         let ap = vec![0.0f32; MR * 2];
@@ -243,8 +211,7 @@ mod tests {
         );
     }
 
-    /// `c` バッファ不足は panic ではなく `Result::Err` として返る（#691
-    /// レビュー P1 再指摘への対応。従来は `should_panic` テストだった）。
+    /// `c` バッファ不足は panic ではなく `Result::Err` として返る。
     #[test]
     fn kernel_rejects_c_buffer_too_small_for_ldc() {
         let ap = vec![0.0f32; MR * 2];

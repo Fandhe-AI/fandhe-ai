@@ -1,61 +1,28 @@
-//! aarch64 SME（Scalable Matrix Extension）マイクロカーネル
-//! （MR=16×NR=16、`fmopa` 非拡張 FP32 外積・ZA0 単一タイル。イシュー #1587）。
+//! aarch64 SME（Scalable Matrix Extension）マイクロカーネル（MR=16×NR=16、`fmopa` 非拡張 FP32 外積・
+//! ZA0 単一タイル）。
 //!
-//! **モジュールは `cfg(target_arch = "aarch64")` のみでコンパイルする**
-//! （`super::avx2`〈x86_64 限定のためコードスパン表記〉と同じ理由: モジュール単位で追加条件を課すと、
-//! テスト限定の実行時検出ガード付き直接検証が行えなくなるため）。実際に
-//! SME 命令を発行する `compute`（非公開関数のためコードスパン表記）は
-//! 「呼び出し元が実行 CPU の SME 対応（`super::SmeKernel::try_new`。
-//! `pub(crate)` のためコードスパン表記）経由の実行時検出）を保証する」契約の
-//! `unsafe fn` とし、コンパイル時 `target_feature` によるゲートは行わない
-//! （SME はコンパイラ intrinsics ではなく生アセンブリで発行するため、
-//! `#[target_feature(enable = "sme")]` は不要かつ rustc stable では
-//! 認識されない）。
+//! **モジュールは `cfg(target_arch = "aarch64")` のみでコンパイルする**（`super::avx2` と同じ理由: 追加条件を
+//! 課すと、テスト限定の実行時検出ガード付き直接検証が行えなくなるため）。SME 命令を発行する `compute` は
+//! 呼び出し元が `super::SmeKernel::try_new` 経由の実行時検出で SME 対応を保証する契約の `unsafe fn` とし、
+//! コンパイル時 `target_feature` ゲートは使わない（SME は生アセンブリで発行するため
+//! `#[target_feature(enable = "sme")]` は不要で、rustc stable では認識されない）。
 //!
-//! ## 設計判断: MR=16×NR=16・ZA0 単一タイル
-//!
-//! SVL=512 bit（f32 ベクトルレジスタ 1 本 = 16 要素）環境では ZA0〜ZA3 の
-//! 4 タイルを使う MR=32×NR=32 案（2×2 外積ブロック）も可能だが、本実装は
-//! `super::super::MAX_TILE`（非公開定数のためコードスパン表記。256 要素。
-//! 全 ISA 共通の端タイル用スタック
-//! バッファ長）を変更せず既存 ISA（GB10 の NEON 経路等）へ副作用を
-//! 与えないことを優先し、ZA0 単一タイル（MR*NR=16*16=256=MAX_TILE で
-//! ちょうど収まる）の MR=16×NR=16 を採用する（計画リスク §10「フォール
-//! バック案」）。将来 32×32（4 タイル）を追加する場合は `MAX_TILE` 拡大の
-//! 副作用（GB10 NEON 端タイル計測）を別途実施すること。
+//! **設計判断（MR=16×NR=16・ZA0 単一タイル）**: SVL=512 bit（f32 ベクトルレジスタ 1 本 = 16 要素）では ZA0〜ZA3 による MR=32×NR=32 案も可能だが、
+//! `super::super::MAX_TILE`（256 要素。全 ISA 共通の端タイル用スタックバッファ長）を変えず既存 ISA
+//! （GB10 の NEON 経路等）へ副作用を与えないことを優先し、MR*NR=256=MAX_TILE の ZA0 単一タイルを採用する。
 //!
 //! ## bit 完全一致契約（REQ-2・`.claude/rules/coding-rust.md` FMA 契約統一）
 //!
-//! `fmopa za0.s, p0/m, p0/m, zn.s, zm.s` は Arm ARM（DDI0616）により
-//! 「非拡張 FP32 外積: 各要素 `za[i][j] = fma(zn[i], zm[j], za[i][j])`
-//! （単一丸めの fused multiply-add）」と定義される。`compute`（非公開
-//! 関数のためコードスパン表記）は
-//! ループ前に **C の現在値を ZA0 へプリロード**し、`p` を昇順に走査して
-//! `kc_len` 回 `fmopa` を発行した後に ZA0 を C へストアし直す（zero-init
-//! して最後に加算する方式は丸めが 1 回増え不一致になるため採らない）。
-//! これにより各 `c[i][j]` は「初期値 = 呼び出し時点の `c[i][j]`、p 昇順に
-//! 1 回ずつ `fma(a[p][i], b[p][j], acc)`」という演算列になり、
-//! [`super::neon`] の `vfmaq_laneq_f32(acc, b, a, lane)` = `acc + b*a[lane]`
-//! （単一 FMA・p 昇順・レーン間縮約なし）と**乗算の可換性（IEEE-754-2008
-//! §5.4.1。有限値に限る）を除いて演算列が完全に同一**になる。有限値
-//! 入力での bit 完全一致は `tests/gemm_blis_parity.rs`（本番入口経由）・
-//! 本モジュール下部の単体テスト（scalar 参照・NEON 参照との直接比較）で
-//! 検証する。
+//! `fmopa za0.s, p0/m, p0/m, zn.s, zm.s` は Arm ARM（DDI0616）で各要素 `za[i][j] = fma(zn[i], zm[j], za[i][j])`
+//! （単一丸め）と定義される。`compute` は **C の現在値を ZA0 へプリロード**し、`p` 昇順に `kc_len` 回 `fmopa` を
+//! 発行して C へストアし直す（zero-init して最後に加算すると丸めが 1 回増えて不一致になるため採らない）。
+//! 各 `c[i][j]` は [`super::neon`] の `vfmaq_laneq_f32` と乗算の可換性（IEEE-754-2008 §5.4.1。有限値に限る）を
+//! 除いて同一の演算列になり、有限値入力での一致は `tests/gemm_blis_parity.rs` と本モジュール下部の単体テストで
+//! 検証する。NaN 混入入力は IEEE-754-2008 §6.2 の選択規則が実装間で一致する保証がないため bit 一致を
+//! 主張しない（panic なし・NaN 位置一致のみ確認する）。
 //!
-//! NaN を含む入力については、両オペランドが異なる payload の NaN のとき
-//! IEEE-754-2008 §6.2 の NaN 選択規則が `fma(a,b,c)` と
-//! `mul_add`／`vfmaq_laneq_f32` の実装間で一致する保証がない（`neon`
-//! モジュール `compute_b_laneq` §748 節と同じ理由）ため、NaN 混入入力に
-//! 対する bit 一致は主張しない（panic なし・NaN 位置一致のみを診断的に
-//! 確認する）。
-//!
-//! ## 検出との関係
-//!
-//! 本モジュールの関数はいずれも「実行 CPU が SME・非拡張 FP32 外積
-//! （`SME_F32F32`）に対応し、かつ SVL=64 バイト（512 bit）である」ことを
-//! 呼び出し元契約とする（`super::SmeKernel::try_new`（`pub(crate)`
-//! のためコードスパン表記）。
-//! `crate::sme_detect::sme_report()` が fail-closed に判定する）。
+//! 本モジュールの関数は「実行 CPU が SME・`SME_F32F32` に対応し SVL=64 バイト（512 bit）である」ことを呼び出し元
+//! 契約とする（`crate::sme_detect::sme_report()` が fail-closed に判定する）。
 
 use std::arch::asm;
 
@@ -72,43 +39,30 @@ const _: () = assert!(MR == 16 && NR == 16);
 
 /// AAPCS64／ACLE の private-ZA 関数契約（Arm ACLE
 /// <https://arm-software.github.io/acle/main/acle.html#inline-assembly>
-/// 「TPIDR2 block」節）に基づき、呼び出し元スレッドに**保留中の lazy ZA
-/// save が無い**（`TPIDR2_EL0 == 0`）ことを確認する（codex-review P0
-/// 指摘 `PRRT_kwDOTuUCJc6h0ZMD` 対応）。
+/// 「TPIDR2 block」節）に基づき、呼び出し元スレッドに**保留中の lazy ZA save が無い**（`TPIDR2_EL0 == 0`）
+/// ことを確認する。
 ///
 /// ## 背景（なぜ必要か）
 ///
-/// `TPIDR2_EL0` が非ゼロの場合、それは「呼び出し元（さらに上位の
-/// private-ZA 関数）が ZA を dormant 状態（PSTATE.ZA=1 のまま
-/// ハードウェアへ実体を残し、OS へは未保存）にして本関数を呼んだ」こと
-/// を意味する。この状態を無視して [`compute`] が `smstart`／`fmopa`／
-/// `mova` で ZA0 を上書きすると、呼び出し元が後で参照するはずだった
-/// ZA の内容を silently に破壊する（TPIDR2 ブロックに登録された
-/// `za_save_buffer` へは誰も保存しないまま失われる）。
+/// `TPIDR2_EL0` が非ゼロとは、呼び出し元（上位の private-ZA 関数）が ZA を dormant 状態（PSTATE.ZA=1 のまま
+/// ハードウェアへ実体を残し、OS へは未保存）にして本関数を呼んだことを意味する。この状態で [`compute`] が
+/// `smstart`／`fmopa`／`mova` により ZA0 を上書きすると、呼び出し元が後で参照するはずの ZA の内容を
+/// silently に破壊する（`za_save_buffer` へは誰も保存しないまま失われる）。
 ///
 /// ## 採用方式（fail-closed。ACLE 規定の lazy save 完了処理は未実装）
 ///
-/// ACLE は「ZA を変更する前に TPIDR2 ブロック（`za_save_buffer`
-/// ポインタ・`num_za_save_slices` 等）に従い保留中の save を完了し
-/// `TPIDR2_EL0` をゼロクリアする」ことを private-ZA 関数の責務として
-/// 規定するが、この完了処理（SVL 依存の行単位ストアループ・ブロック
-/// レイアウトの精密な解釈）を検証手段なしに実装すると誤りが実機検証
-/// なしには判別できない。本関数は代わりに `TPIDR2_EL0 != 0` を検出
-/// する**判定のみ**を提供し、呼び出し元（[`super::current_thread_capable`]
-/// 等）はこの判定が真の場合、`compute` を一切呼ばず（＝ZA に一切触れず）
-/// 安全な [`scalar_fallback`] へ切り替える（本モジュール冒頭「bit 完全
-/// 一致契約」節の演算列を維持したまま安全側に倒す設計。
-/// `.claude/rules/security.md` の fail-closed 方針）。この設計は
-/// 「lazy save を壊さない」という AAPCS64 契約そのものは満たすが、
-/// ZA を伴う私的呼び出し規約の完全実装（save 完了）ではない点に注意する。
+/// ACLE は ZA を変更する前に TPIDR2 ブロックに従って保留中の save を完了し `TPIDR2_EL0` をゼロクリアすることを
+/// private-ZA 関数の責務とするが、この完了処理（SVL 依存の行単位ストアループ・ブロックレイアウトの精密な解釈）は
+/// 実機検証なしには誤りを判別できない。本関数は `TPIDR2_EL0 != 0` を検出する**判定のみ**を提供し、呼び出し元
+/// （[`super::current_thread_capable`] 等）は真の場合に `compute` を呼ばず（＝ZA に触れず）安全な
+/// [`scalar_fallback`] へ切り替える（演算列は冒頭「bit 完全一致契約」節のまま。`.claude/rules/security.md` の
+/// fail-closed 方針）。「lazy save を壊さない」AAPCS64 契約は満たすが、save 完了までの完全実装ではない。
 ///
 /// # Safety
 ///
-/// 呼び出し元は実行 CPU が SME 対応（`TPIDR2_EL0` は `FEAT_SME` の一部で
-/// あり、`crate::sme_detect::sme_report().kernel_enabled` が真の場合に
-/// 限り読み取り可能。非対応 CPU でこのシステムレジスタへアクセスすると
-/// UNDEFINED 命令例外〈実態は SIGILL〉になりうる）ことを保証しなければ
-/// ならない。
+/// 呼び出し元は実行 CPU が SME 対応（`TPIDR2_EL0` は `FEAT_SME` の一部で、
+/// `crate::sme_detect::sme_report().kernel_enabled` が真の場合に限り読み取り可能。非対応 CPU でアクセスすると
+/// UNDEFINED 命令例外〈実態は SIGILL〉になりうる）ことを保証しなければならない。
 pub(crate) unsafe fn has_pending_lazy_za_save() -> bool {
     let tpidr2: u64;
     // SAFETY: 呼び出し元契約（本関数 `# Safety` 節）により実行 CPU は
@@ -169,34 +123,22 @@ unsafe fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usi
     // SAFETY: 呼び出し元契約（本関数 `# Safety` 節）により実行 CPU は
     // SME・非拡張 FP32 外積（`SME_F32F32`）に対応し SVL=64 バイト。
     //
-    // レジスタ・状態契約（`docs/perf/cpu-gemm-sme-fmopa-microkernel.md` §3 の
-    // asm 契約節を参照。1 箇所に局所化）:
-    // - `.arch_extension sme` はアセンブラへ SME 命令の使用を許可する
-    //   ディレクティブ（コンパイル時のみに影響）。
-    // - `smstart`/`smstop` を 1 つの asm! ブロック内で対にして閉じ、
-    //   ブロック内で SME 以外の SIMD 命令を混在させない。
-    // - `smstart` は Z0-Z31/P0-P15（および FFR）の内容を不定化するため
-    //   `out("v0") _ ... out("v31") _`・`out("p0") _ ... out("p15") _` を
-    //   全列挙する（FFR は本ルーチンが `ldff1`/`ldnf1` 系の投機ロードを
-    //   使わないため未使用・未依存。値の破棄自体は smstart/smstop の
-    //   ハードウェア契約でありコンパイラへ追加の宣言余地はない）。
-    // - `mova` のスライスインデックスレジスタは w12-w15 限定のため
-    //   `out("w12") _` を明示する。
-    // - `subs`/`cmp`/`b.lt`/`b.ne`/`cbz` でフラグを書き換えるため
-    //   `preserves_flags` は付けない。
-    // - `ld1w`/`st1w`（通常のメモリアクセス）を使うため `nomem`/`pure`
-    //   は付けない。スタックを使わないため `options(nostack)`。
-    // - ポインタ演算（`ldc_bytes`）は asm 外で `usize` 乗算により確定し、
-    //   asm へは検査済みバイトストライドのみ渡す（呼び出し元契約が
-    //   保証する範囲内でのみ加算するため、桁あふれの検査は本関数の
+    // レジスタ・状態契約（`docs/perf/cpu-gemm-sme-fmopa-microkernel.md` §3 の asm 契約節を参照）:
+    // - `.arch_extension sme` はアセンブラへ SME 命令の使用を許可するディレクティブ（コンパイル時のみに影響）。
+    // - `smstart`/`smstop` を 1 つの asm! ブロック内で対にして閉じ、ブロック内で SME 以外の SIMD 命令を混在させない。
+    // - `smstart` は Z0-Z31/P0-P15（および FFR）の内容を不定化するため `out("v0") _ ... out("v31") _`・
+    //   `out("p0") _ ... out("p15") _` を全列挙する（FFR は `ldff1`/`ldnf1` 系の投機ロードを使わないため
+    //   未使用・未依存。値の破棄自体は smstart/smstop のハードウェア契約でコンパイラへ追加の宣言余地はない）。
+    // - `mova` のスライスインデックスレジスタは w12-w15 限定のため `out("w12") _` を明示する。
+    // - `subs`/`cmp`/`b.lt`/`b.ne`/`cbz` でフラグを書き換えるため `preserves_flags` は付けない。
+    // - `ld1w`/`st1w`（通常のメモリアクセス）を使うため `nomem`/`pure` は付けない。スタック未使用のため `options(nostack)`。
+    // - ポインタ演算（`ldc_bytes`）は asm 外で `usize` 乗算により確定し、asm へは検査済みバイトストライドのみ渡す。
+    //   桁あふれの検査は本関数の
     //   `# Safety` 契約〈呼び出し元が渡す `ap`/`bp`/`c` の長さ検査〉に
-    //   委ねる。呼び出し元 `kernel_with_ldc`/`kernel_unchecked_with_ldc`
-    //   はいずれも `super::check_panel_lengths`/`check_c_tile_bounds`
-    //   〈`checked_mul`/`checked_add` 使用〉を先に通す。REQ-8）。
-    // - C プリロード（`cpre`）・ストア（`cpost`）は同一の初期ポインタ値
-    //   （`c_ptr`）から独立に 2 つの汎用レジスタへ展開し、各ループ内で
-    //   `ldc_bytes` ずつ進める（プリロードループがポインタを消費しても
-    //   ストアループ用の元ポインタが失われないようにするため）。
+    //   委ねる（呼び出し元 `kernel_with_ldc`/`kernel_unchecked_with_ldc` は
+    //   `super::check_panel_lengths`/`check_c_tile_bounds`〈`checked_mul`/`checked_add` 使用〉を先に通す。REQ-8）。
+    // - C プリロード（`cpre`）・ストア（`cpost`）は同一の初期ポインタ値（`c_ptr`）から独立に 2 つの汎用レジスタへ
+    //   展開し、各ループ内で `ldc_bytes` ずつ進める（プリロードがポインタを消費してもストア用の元ポインタを失わないため）。
     unsafe {
         asm!(
             ".arch_extension sme",
@@ -212,15 +154,11 @@ unsafe fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usi
             "add w12, w12, #1",
             "cmp w12, #16",
             "b.lt 10b",
-            // k ループ: kc_len == 0 ならスキップ（za0 は C の値のまま）。
-            // `kc` は `usize`（64 bit）のフルレジスタ（`{kc}`＝X レジスタ）で
-            // 扱う。`cbz`/`subs` の 32 bit（`{kc:w}`＝W レジスタ）版は
-            // `kc_len` を暗黙的に下位 32 bit へ切り詰めるため、
-            // `kc_len > u32::MAX` の呼び出し（`BlockSizes::kc` が極端に
-            // 大きい場合。理論上は `usize` の契約上あり得る）で無音に
-            // 誤った反復回数になりうる（advisor レビュー指摘。到達可能な
-            // `kc_len` は `blocks.kc` で事実上有界だが、SAFETY 契約を
-            // レジスタ幅の暗黙の仮定に依存させない）。
+            // k ループ: kc_len == 0 ならスキップ（za0 は C の値のまま）。`kc` は `usize`（64 bit）の
+            // フルレジスタ（`{kc}`＝X レジスタ）で扱う。`cbz`/`subs` の 32 bit（`{kc:w}`＝W レジスタ）版は
+            // `kc_len` を暗黙に下位 32 bit へ切り詰め、`kc_len > u32::MAX` で無音に誤った反復回数になりうる
+            // （到達可能な `kc_len` は `blocks.kc` で事実上有界だが、SAFETY 契約をレジスタ幅の暗黙の仮定に
+            // 依存させない）。
             "cbz {kc}, 12f",
             "11:",
             "ld1w {{z1.s}}, p0/z, [{a}]",
@@ -265,37 +203,26 @@ unsafe fn compute(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usi
     }
 }
 
-/// [`super::TileBoundsError`] 検査つきの `ldc` 契約版（`compute`〈非公開
-/// 関数のためコードスパン表記〉へ委譲）。[`super::neon::kernel_with_ldc`]
-/// と同型の入口だが、SME は実行時検出済みトークン（[`super::SmeKernel`]）
-/// 経由でのみ安全に呼べるため `unsafe fn` とする（`super::avx2::kernel_unchecked_with_ldc`。
-/// x86_64 限定のためコードスパン表記）と同型）。
+/// [`super::TileBoundsError`] 検査つきの `ldc` 契約版（`compute` へ委譲）。[`super::neon::kernel_with_ldc`] と
+/// 同型の入口だが、SME は実行時検出済みトークン（[`super::SmeKernel`]）経由でのみ安全に呼べるため `unsafe fn` とする
+/// （`super::avx2::kernel_unchecked_with_ldc` と同型）。
 ///
-/// ## 保留中 lazy ZA save の自己防御（codex-review P0 再指摘対応）
+/// ## 保留中 lazy ZA save の自己防御
 ///
-/// 本関数は `super::SmeKernel::run_with_ldc`〈`pub(crate)` のため
-/// コードスパン表記〉経由に限らず直接呼び出しうる関数（#4278 で
+/// 本関数は `super::SmeKernel::run_with_ldc` 経由に限らず直接呼びうる関数（可視性は
 /// `pub(crate) unsafe fn` に絞り、crate 外からは呼べない）のため、`# Safety` 契約が SME 対応・SVL のみを要求し
-/// `has_pending_lazy_za_save`〈非公開関数のためコードスパン表記〉の事前
-/// 確認を呼び出し元の努力目標にとどめる設計では、契約を字面どおり満たした
-/// 呼び出しでも保留中の lazy ZA save を破壊しうる（本モジュール「背景」
-/// 節）。そこで本関数自身が `has_pending_lazy_za_save` を検査し、非ゼロ
-/// （保留中）であれば `compute`〈非公開関数のためコードスパン表記〉を
-/// 一切呼ばず（＝ZA に一切触れず）`scalar_fallback`〈非公開関数のため
-/// コードスパン表記〉（`compute` と同一の演算列で bit 完全一致）へ
-/// 切り替える。
+/// `has_pending_lazy_za_save` の事前確認を呼び出し元任せにすると、契約を字面どおり
+/// 満たした呼び出しでも保留中の lazy ZA save を破壊しうる（本モジュール「背景」節）。そこで本関数自身が
+/// `has_pending_lazy_za_save` を検査し、非ゼロ（保留中）であれば `compute` を一切呼ばず（＝ZA に触れず）
+/// `scalar_fallback`（`compute` と同一の演算列で bit 完全一致）へ切り替える。
 ///
 /// # Safety
 ///
-/// 呼び出し元は実行 CPU が SME・非拡張 FP32 外積（`SME_F32F32`）に対応し
-/// SVL=`crate::sme_detect::REQUIRED_SVL_BYTES`（非公開定数のため
-/// コードスパン表記。64 バイト）であることを保証しなければならない
-/// （`super::SmeKernel::try_new`〈`pub(crate)` のためコードスパン表記〉
-/// 経由の実行時検出済み呼び出しがこれを
-/// 満たす）。**`TPIDR2_EL0` が非ゼロ（保留中の lazy ZA save あり）の場合は
-/// 本関数が自動的にフォールバックへ切り替えるため、呼び出し元が事前に
-/// `has_pending_lazy_za_save`〈非公開関数のためコードスパン表記〉を確認
-/// する必要はない**（上記「保留中 lazy ZA save の自己防御」節）。
+/// 呼び出し元は実行 CPU が SME・非拡張 FP32 外積（`SME_F32F32`）に対応し、SVL が
+/// `crate::sme_detect::REQUIRED_SVL_BYTES`（64 バイト）であることを保証しなければならない
+/// （`super::SmeKernel::try_new` 経由の実行時検出済み呼び出しがこれを満たす）。**`TPIDR2_EL0` が非ゼロ
+/// （保留中の lazy ZA save あり）の場合は本関数が自動的にフォールバックへ切り替えるため、呼び出し元が
+/// 事前に `has_pending_lazy_za_save` を確認する必要はない**（上記「保留中 lazy ZA save の自己防御」節）。
 pub(crate) unsafe fn kernel_unchecked_with_ldc(
     ap: &[f32],
     bp: &[f32],
@@ -322,28 +249,19 @@ pub(crate) unsafe fn kernel_unchecked_with_ldc(
     Ok(())
 }
 
-/// 従来シグネチャ後方互換ラッパー（`ldc = NR` 固定・密パッキング契約。
-/// `super::avx2::kernel_unchecked`（x86_64 限定のためコードスパン表記）
-/// と同型）。
+/// `ldc = NR` 固定の後方互換ラッパー（密パッキング契約。`super::avx2::kernel_unchecked` と同型）。
 ///
 /// ## 保留中 lazy ZA save の自己防御
 ///
-/// [`kernel_unchecked_with_ldc`] と同じ理由・同じ方式で
-/// `has_pending_lazy_za_save`〈非公開関数のためコードスパン表記〉を自己
-/// 検査し、保留中であれば `scalar_fallback`〈非公開関数のためコード
-/// スパン表記〉へ切り替える（同関数「保留中 lazy ZA save の自己防御」
-/// 節参照）。
+/// [`kernel_unchecked_with_ldc`] と同じ理由・方式で `has_pending_lazy_za_save` を自己検査し、保留中であれば
+/// `scalar_fallback` へ切り替える（同関数「保留中 lazy ZA save の自己防御」節参照）。
 ///
-/// ## 長さ・境界検査を型付きエラー化（codex-review P1 再指摘対応）
+/// ## 長さ・境界検査
 ///
-/// 以前は本関数自身が `assert!`／`assert_eq!` で `ap`／`bp`／`c` の長さを
-/// 検査していたため、`SmeKernel::run` を経由せずに本関数（当時は `pub unsafe fn`。
-/// #4278 で `pub(crate)` に絞った）を直接呼び出すコードへ panic が漏れ、「本番経路の panic 禁止」
-/// （`.claude/rules/security.md`／AGENTS.md）に抵触していた。境界検査
-/// 自体は維持しつつ（REQ-8 境界検査規約）、[`kernel_unchecked_with_ldc`]
-/// （`super::check_panel_lengths`／`super::check_c_tile_bounds` を経由し
-/// [`super::TileBoundsError`] を返す）へ `ldc = NR` で委譲する形へ変更
-/// した（`assert!` の重複実装を持たない）。
+/// 本関数は `SmeKernel::run` を経由せずに直接呼びうる（`pub(crate)`）ため、`assert!`／`assert_eq!` で panic せず
+/// （「本番経路の panic 禁止」: `.claude/rules/security.md`／AGENTS.md）、境界検査（REQ-8）は
+/// [`kernel_unchecked_with_ldc`]（`super::check_panel_lengths`／`super::check_c_tile_bounds` 経由で
+/// [`super::TileBoundsError`] を返す）へ `ldc = NR` で委譲して行う。
 ///
 /// # Safety
 ///
@@ -360,27 +278,17 @@ pub(crate) unsafe fn kernel_unchecked(
     unsafe { kernel_unchecked_with_ldc(ap, bp, c, NR, kc_len) }
 }
 
-/// `unsafe { compute(...) }`（`fmopa` アセンブリ）を発行できない場合の
-/// 安全な Rust フォールバック（イシュー #1587 codex-review P1 再指摘
-/// `PRRT_kwDOTuUCJc6h0ZMD` への対応）。
+/// `unsafe { compute(...) }`（`fmopa` アセンブリ）を発行できない場合の安全な Rust フォールバック。
 ///
-/// `SmeKernel` は「構築したスレッド」の SME 対応・SVL を保証するのみで、
-/// `Copy` により別スレッド（Rayon worker）へ渡された場合はそのスレッド
-/// 自身の SVL が異なる（Linux では `prctl(PR_SME_SET_VL)` によりスレッド
-/// ごとに変更可能）ことがある（[`super::SmeKernel`] doc 参照）。以前は
-/// 実行スレッド自身の再確認に失敗した場合 `panic!` していたが、これは
-/// `cfg(test)` 外の本番ライブラリコードであり
-/// `.claude/rules/security.md`／AGENTS.md「本番経路の panic 禁止」に
-/// 抵触する。本関数は `compute` の代わりに実行される安全なフォール
-/// バックとして、`compute` と**同一の演算列**（p 昇順・要素ごとに 1 回
-/// の `f32::mul_add` を適用し、レーン間の並べ替え・再結合を行わない）を
-/// 再現する。これにより `fmopa`（Arm ARM DDI0616 の非拡張 FP32 外積:
-/// `za[i][j] = fma(zn[i], zm[j], za[i][j])`）と本関数の結果は有限値
-/// 入力で bit 完全一致する（モジュール冒頭「bit 完全一致契約」節参照。
-/// `compute` が実行される経路と全く同一の呼び出し元契約〈`ap`／`bp`
-/// の長さ・`ldc` 境界〉を要求するため、境界検査は呼び出し元
-/// （[`kernel_unchecked_with_ldc`] 相当）にまかせず本関数自身でも
-/// 行う）。
+/// `SmeKernel` は「構築したスレッド」の SME 対応・SVL を保証するのみで、`Copy` により別スレッド
+/// （Rayon worker）へ渡された場合はそのスレッド自身の SVL が異なる（Linux では `prctl(PR_SME_SET_VL)` により
+/// スレッドごとに変更可能）ことがある（[`super::SmeKernel`] doc 参照）。実行スレッド自身の再確認に失敗しても
+/// `cfg(test)` 外の本番コードで `panic!` しない（`.claude/rules/security.md`／AGENTS.md「本番経路の panic 禁止」）。
+/// 本関数は `compute` の代わりに、`compute` と**同一の演算列**（p 昇順・要素ごとに 1 回の `f32::mul_add`・
+/// レーン間の並べ替え・再結合なし）を再現する。これにより `fmopa`（Arm ARM DDI0616 の非拡張 FP32 外積:
+/// `za[i][j] = fma(zn[i], zm[j], za[i][j])`）と有限値入力で bit 完全一致する（モジュール冒頭「bit 完全一致契約」節）。
+/// `compute` と同一の呼び出し元契約（`ap`／`bp` の長さ・`ldc` 境界）を要求するため、境界検査は呼び出し元任せにせず
+/// 本関数自身でも行う。
 fn scalar_fallback(ap: &[f32], bp: &[f32], c: &mut [f32], ldc: usize, kc_len: usize) {
     for p in 0..kc_len {
         for i in 0..MR {
@@ -410,15 +318,14 @@ pub(crate) fn scalar_fallback_with_ldc(
     Ok(())
 }
 
-/// [`scalar_fallback_with_ldc`] の従来シグネチャ版（`ldc = NR` 固定・
-/// 密パッキング契約。[`kernel_unchecked`] と同型の長さ検査を行う）。
+/// [`scalar_fallback_with_ldc`] の `ldc = NR` 固定版（密パッキング契約。[`kernel_unchecked`] と同型の
+/// 長さ検査を行う）。
 ///
-/// ## 長さ・境界検査を型付きエラー化（codex-review P1 再指摘対応）
+/// ## 長さ・境界検査
 ///
-/// [`kernel_unchecked`] と同じ理由により、`assert!`／`assert_eq!` の
-/// 重複実装をやめ [`scalar_fallback_with_ldc`] へ `ldc = NR` で委譲する
-/// （`unsafe` を含まないため呼び出し規約は変更せず、戻り値のみ
-/// [`super::TileBoundsError`] を返す `Result` へ変更する）。
+/// [`kernel_unchecked`] と同じ理由で `assert!`／`assert_eq!` の重複実装を持たず、
+/// [`scalar_fallback_with_ldc`] へ `ldc = NR` で委譲し、検査エラーは [`super::TileBoundsError`] を返す
+/// `Result` として返す（`unsafe` を含まない）。
 pub(crate) fn scalar_fallback_kernel(
     ap: &[f32],
     bp: &[f32],
@@ -433,21 +340,15 @@ pub(super) mod tests {
     use super::*;
     use crate::gemm_blis::microkernel::{Microkernel, SmeKernel, TileBoundsError};
 
-    /// [`kernel_unchecked`]（`pub(crate) unsafe fn`〈#4278〉。`SmeKernel::run`
-    /// を経由せず crate 内から直接呼びうる）が、長さ不一致（`ap` 長不足）を `panic!` で
-    /// はなく `Result::Err(TileBoundsError::PanelLengthMismatch)` として
-    /// 返すことを確認する（codex-review P1 再指摘対応。本テストの主張は
-    /// [`kernel_unchecked`] doc「長さ・境界検査を型付きエラー化」節）。
+    /// [`kernel_unchecked`]（`pub(crate) unsafe fn`。`SmeKernel::run` を経由せず crate 内から直接呼びうる）が、
+    /// 長さ不一致（`ap` 長不足）を `panic!` ではなく `Result::Err(TileBoundsError::PanelLengthMismatch)` として
+    /// 返すことを確認する（主張は [`kernel_unchecked`] doc「長さ・境界検査を型付きエラー化」節）。
     ///
-    /// 実機（SME 対応 aarch64）非依存で実行できる: `ap`／`bp`／`c` の長さ
-    /// 検査（`super::check_panel_lengths`／`super::check_c_tile_bounds`）
-    /// は [`has_pending_lazy_za_save`]（`TPIDR2_EL0` 読み取り。SME 対応
-    /// CPU を要求）や `compute`（`fmopa` 発行）より前に必ず実行され、
-    /// 不一致時はそれらの SME 命令発行前に early return するため、SME
-    /// 非対応の aarch64 環境（本ファイルは `cfg(target_arch = "aarch64")`
-    /// 限定でコンパイルされるため実行環境は常に aarch64）でも安全に
-    /// 呼び出せる（本モジュール上部「その他の実機依存テスト」で使う
-    /// `#[ignore]` は不要）。
+    /// 実機（SME 対応 aarch64）非依存で実行できる: `ap`／`bp`／`c` の長さ検査
+    /// （`super::check_panel_lengths`／`super::check_c_tile_bounds`）は [`has_pending_lazy_za_save`]
+    /// （`TPIDR2_EL0` 読み取り。SME 対応 CPU を要求）や `compute`（`fmopa` 発行）より前に必ず実行され、
+    /// 不一致時はそれらの SME 命令発行前に early return するため、SME 非対応の aarch64 環境でも安全に
+    /// 呼び出せる（`#[ignore]` は不要）。
     #[test]
     fn kernel_unchecked_returns_err_instead_of_panicking_on_ap_length_mismatch() {
         let kc_len = 3usize;
@@ -493,11 +394,8 @@ pub(super) mod tests {
         );
     }
 
-    /// [`scalar_fallback_kernel`]（`unsafe` を含まない安全な公開
-    /// フォールバック入口）も同じ長さ検査を経由し、`panic!` ではなく
-    /// `Result::Err(TileBoundsError)` を返すことを確認する
-    /// （codex-review P1 再指摘「scalar_fallback_kernel の 418・423・
-    /// 428 行」対応）。
+    /// [`scalar_fallback_kernel`]（`unsafe` を含まない安全な公開フォールバック入口）も同じ長さ検査を経由し、
+    /// `panic!` ではなく `Result::Err(TileBoundsError)` を返すことを確認する。
     #[test]
     fn scalar_fallback_kernel_returns_err_instead_of_panicking_on_length_mismatch() {
         let kc_len = 4usize;
@@ -518,14 +416,11 @@ pub(super) mod tests {
         );
     }
 
-    /// 有限値・非正規化数入力を含むスカラー参照（p 昇順 `f32::mul_add`
-    /// 連鎖）との bit 完全一致を検証する下請け関数。以下の各テストは
-    /// SME 実機（例: Apple M4）依存のため `#[ignore]` で分離する
-    /// （`.claude/rules/coding-rust.md`「実機依存テストは `#[ignore]`
-    /// で分離」。codex-review P1 指摘 `PRRT_kwDOTuUCJc6h0P7c` 対応）。
-    /// `#[ignore]` 実行時点でも `SmeKernel::try_new()` が `None`（実行
-    /// 環境が SME 非対応）を返す場合は実行時スキップする（非対応実機
-    /// での `--ignored` 実行を green に保つための二重の安全策）。
+    /// 有限値・非正規化数入力を含むスカラー参照（p 昇順 `f32::mul_add` 連鎖）との bit 完全一致を検証する
+    /// 下請け関数。以下の各テストは SME 実機（例: Apple M4）依存のため `#[ignore]` で分離する
+    /// （`.claude/rules/coding-rust.md`「実機依存テストは `#[ignore]` で分離」）。`#[ignore]` 実行時点でも
+    /// `SmeKernel::try_new()` が `None`（実行環境が SME 非対応）を返す場合は実行時スキップする
+    /// （非対応実機での `--ignored` 実行を green に保つための二重の安全策）。
     fn scalar_reference(
         ap: &[f32],
         bp: &[f32],
@@ -665,16 +560,12 @@ pub(super) mod tests {
         );
     }
 
-    /// 非正規化数「結果」の FTZ（flush-to-zero）差異を検出する
-    /// （advisor レビュー指摘: 上記
-    /// `sme_kernel_matches_scalar_reference_denormal_values` は入力が
-    /// 非正規化数のケースのみを検証しており、`a=b=c=1e-40` では
-    /// `fma(1e-40,1e-40,1e-40)` の積項が 0 へアンダーフローするため
-    /// 「非正規化数の乗算結果がストリーミングモードでフラッシュされない
-    /// こと」自体は検証できていなかった）。本テストは正規化数どうしの
-    /// 積が非正規化数（`1e-20 * 1e-20 = 1e-40`）になる入力を使い、SME
-    /// 側が FTZ でこの結果を 0 へ潰さず scalar 参照と bit 完全一致する
-    /// ことを確認する（R3(b) が本来意図した FZ 判別）。
+    /// 非正規化数「結果」の FTZ（flush-to-zero）差異を検出する。
+    /// `sme_kernel_matches_scalar_reference_denormal_values` は入力が非正規化数のケースのみを検証し、
+    /// `a=b=c=1e-40` では `fma(1e-40,1e-40,1e-40)` の積項が 0 へアンダーフローするため「非正規化数の乗算結果が
+    /// ストリーミングモードでフラッシュされないこと」自体は検証できない。本テストは正規化数どうしの積が
+    /// 非正規化数（`1e-20 * 1e-20 = 1e-40`）になる入力を使い、SME 側が FTZ でこの結果を 0 へ潰さず
+    /// scalar 参照と bit 完全一致することを確認する（FZ 判別）。
     #[test]
     #[ignore = "実機（SME 対応 aarch64。例: Apple M4）限定の検証専用（イシュー #1587。\
                 cargo test -p fandhe-ai-backend-cpu --lib -- --ignored sme_kernel --nocapture）"]
@@ -745,14 +636,10 @@ pub(super) mod tests {
     /// ACLE はブロック自体を 16 バイト境界へ整列することを要求するため
     /// `#[repr(C, align(16))]` を付ける。
     ///
-    /// codex-review 追加指摘 1（本ファイル冒頭の呼び出し元コメント参照）
-    /// への対応: 従来はダミー定数（有効なメモリを指さない値）を
-    /// `TPIDR2_EL0` へ直接設定していたが、これは AAPCS64 の
-    /// 「`TPIDR2_EL0 != 0` は有効な TPIDR2 ブロックを指す」という不変
-    /// 条件に違反する。フォールバック方式（[`has_pending_lazy_za_save`]
-    /// doc「採用方式」節）自体は `compute` を呼ばないため本実装の下で
-    /// 実際に lazy save トラップが発生することはないが、`unsafe` の
-    /// 不変条件はハードウェア側の契約として独立に満たす必要がある
+    /// ダミー定数（有効なメモリを指さない値）を `TPIDR2_EL0` へ直接設定すると、AAPCS64 の
+    /// 「`TPIDR2_EL0 != 0` は有効な TPIDR2 ブロックを指す」という不変条件に違反する。フォールバック方式
+    /// （[`has_pending_lazy_za_save`] doc「採用方式」節）は `compute` を呼ばないため実際に lazy save トラップは
+    /// 発生しないが、`unsafe` の不変条件はハードウェア側の契約として独立に満たす必要がある
     /// （検証対象コード自身が守ることだけを安全性の根拠にしない）。
     #[repr(C, align(16))]
     struct Tpidr2Block {
@@ -801,110 +688,68 @@ pub(super) mod tests {
         }
     }
 
-    /// [`enter_dormant_za_with_pending_lazy_save`] が確保した TPIDR2
-    /// ブロック・保存バッファの所有権を呼び出し元へ返す RAII ガード。
-    /// `TPIDR2_EL0` に設定したアドレスが指すメモリを、
-    /// [`read_za0_and_clear_pending_lazy_save`] が `TPIDR2_EL0` を
-    /// クリアするまで生存させ続けるために必要（クリア前にこの構造体を
-    /// drop するとダングリングポインタを指したままになる。追加指摘 1
-    /// 対応）。フィールドは値を読み書きしないため `_` 接頭辞を付けるが、
-    /// 生存期間の保持自体が本構造体の責務。
+    /// [`enter_dormant_za_with_pending_lazy_save`] が確保した TPIDR2 ブロック・保存バッファの所有権を
+    /// 呼び出し元へ返す RAII ガード。`TPIDR2_EL0` に設定したアドレスが指すメモリを、
+    /// [`read_za0_and_clear_pending_lazy_save`] が `TPIDR2_EL0` をクリアするまで生存させ続ける
+    /// （クリア前に drop するとダングリングポインタを指す）。フィールドは値を読み書きしないため `_` 接頭辞を
+    /// 付けるが、生存期間の保持自体が本構造体の責務。
     ///
-    /// codex-review 追加指摘（P0）対応: 正常経路（手順 4.
-    /// [`read_za0_and_clear_pending_lazy_save`]）に到達する前に
-    /// 呼び出し側の `assert_eq!`／`expect` が panic すると、以前の実装
-    /// では `TPIDR2_EL0` が解放済みメモリ（`_block`／`_save_buffer`）を
-    /// 指したまま unwind が続いた（`Drop` 未実装のため）。これは
-    /// [`Tpidr2Block`] doc が要求する「クリアされるまでポインタが有効な
-    /// メモリを指し続ける」不変条件、および `unsafe` の統制不変条件に
-    /// 違反する。[`Drop`] を実装し、フィールド（`_block`／
-    /// `_save_buffer`）の解放より **前**に必ず `TPIDR2_EL0` クリア＋
-    /// `smstop` の後始末を完了させる（Rust の drop 順序はガード自身の
-    /// `Drop::drop` 本体を実行してからフィールドを宣言順に drop するため、
-    /// この順序は言語仕様として保証される）。
+    /// 正常経路（手順 4. [`read_za0_and_clear_pending_lazy_save`]）に到達する前に呼び出し側の
+    /// `assert_eq!`／`expect` が panic しても、`TPIDR2_EL0` が解放済みメモリを指したまま unwind が続かないよう
+    /// [`Drop`] を実装する。[`Tpidr2Block`] doc が要求する「クリアされるまでポインタが有効なメモリを指し続ける」
+    /// 不変条件を守るため、フィールド（`_block`／`_save_buffer`）の解放より **前**に `TPIDR2_EL0` クリア＋
+    /// `smstop` の後始末を完了させる（ガード自身の `Drop::drop` 本体の後にフィールドを宣言順に drop するのは
+    /// 言語仕様で、この順序は保証される）。
     ///
-    /// **codex-review P0 再指摘対応（ストリーミングモードを同じ asm
-    /// ブロック内で解除する。詳細は [`Self::read_za0_and_finish_streaming`]
-    /// doc「背景」節）**: 正常経路（[`read_za0_and_clear_pending_lazy_save`]）
-    /// は [`Self::read_za0_and_finish_streaming`] が ZA0 読み出し・
-    /// `TPIDR2_EL0` クリア・`smstop` を**単一の asm ブロック内**で完結
-    /// させる。panic 時の [`Drop::drop`] は [`Self::finish_pending_save`]
-    /// （dormant のまま panic した場合専用。`smstart` を発行しないため
-    /// PSTATE.SM の遷移自体を伴わない、別の独立した asm ブロック）を
-    /// 呼ぶ。両者は asm を共有しないが、`cleaned_up` フラグにより
-    /// 二重後始末（`msr`／`smstop` の重複発行）を防ぐ。
+    /// 後始末は 2 経路ある。正常経路は [`Self::read_za0_and_finish_streaming`] が ZA0 読み出し・`TPIDR2_EL0`
+    /// クリア・`smstop` を**単一の asm ブロック内**で完結させる（詳細は同 doc「背景」節）。panic 時の
+    /// [`Drop::drop`] は [`Self::finish_pending_save`]（dormant のまま panic した場合専用。`smstart` を発行しない
+    /// 別の asm ブロック）を呼ぶ。両者は asm を共有せず、`cleaned_up` フラグで二重後始末（`msr`／`smstop` の
+    /// 重複発行）を防ぐ。
     pub(in crate::gemm_blis::microkernel) struct PendingLazySaveGuard {
         _block: Box<Tpidr2Block>,
         _save_buffer: AlignedSaveBuffer,
-        /// [`Self::read_za0_and_finish_streaming`]（正常経路）または
-        /// [`Self::finish_pending_save`]（panic 時の `Drop` 経路）に
-        /// よる後始末が完了済みかどうか。いずれか一方が既に完了して
-        /// いれば、もう一方（実際には `Drop::drop` 経由の
-        /// `finish_pending_save`）は何もしない（二重の `msr`／`smstop`
-        /// 発行を避けるため）。
+        /// [`Self::read_za0_and_finish_streaming`]（正常経路）または [`Self::finish_pending_save`]
+        /// （panic 時の `Drop` 経路）による後始末が完了済みかどうか。一方が完了していれば、もう一方は何もしない
+        /// （`msr`／`smstop` の二重発行を避けるため）。
         cleaned_up: bool,
     }
 
     impl PendingLazySaveGuard {
-        /// ZA0 の読み出し・保留中 save の解消（`TPIDR2_EL0` クリア）・
-        /// ストリーミングモード終了（`smstop`）を**単一の asm! ブロック
-        /// 内**で完了する（codex-review P0 指摘対応。`crates/backend-cpu/src/gemm_blis/microkernel/sme.rs:1091`
-        /// 「ストリーミングモードを同じ asm ブロック内で解除する」）。
+        /// ZA0 の読み出し・保留中 save の解消（`TPIDR2_EL0` クリア）・ストリーミングモード終了（`smstop`）を
+        /// **単一の asm! ブロック内**で完了する。
         ///
-        /// ## 背景（以前の実装の問題点）
+        /// ## 背景
         ///
-        /// 以前は「`smstart sm` → ZA0 読み出し」（asm ブロック A）の
-        /// 直後に、通常の Rust メソッド呼び出し [`Self::finish_pending_save`]
-        /// （asm ブロック B: `msr TPIDR2_EL0, xzr` → `smstop`）を呼ぶ
-        /// 2 ブロック構成だった。ブロック A を抜けた時点で
-        /// PSTATE.SM=1 のまま Rust へ戻り、ブロック A・B の間に挟まる
-        /// 関数呼び出し・`cleaned_up` の条件分岐はコンパイラ生成コード
-        /// であるにもかかわらず、ストリーミングモード中の実行を前提と
-        /// しない一般の命令列でありうる。Arm ACLE の asm 制約
+        /// 「`smstart sm` → ZA0 読み出し」（asm ブロック A）の直後に通常の Rust メソッド呼び出し
+        /// [`Self::finish_pending_save`]（asm ブロック B）を挟む 2 ブロック構成では、A を抜けた時点で PSTATE.SM=1 の
+        /// まま Rust へ戻り、両ブロックの間の関数呼び出し・`cleaned_up` の条件分岐（コンパイラ生成コード）が
+        /// ストリーミングモード中の実行を前提としない命令列になりうる。Arm ACLE の asm 制約
         /// (<https://arm-software.github.io/acle/main/acle.html#asm-restrictions-related-to-streaming-mode>)
-        /// は「各 asm が呼び出し時点の PSTATE.SM を保存し、モード切替で
-        /// 変更されるレジスタを宣言する」ことを private-ZA 関数の
-        /// インライン asm へ要求しており、2 ブロック構成はこの制約に
-        /// 違反していた。
+        /// は private-ZA 関数のインライン asm に「各 asm が呼び出し時点の PSTATE.SM を保存し、モード切替で
+        /// 変更されるレジスタを宣言する」ことを要求するため、2 ブロック構成はこれに違反する。
         ///
         /// ## 採用方式
         ///
-        /// 本メソッドは `smstart sm`・ZA0 読み出し・
-        /// `msr TPIDR2_EL0, xzr`・`smstop` を単一の asm! ブロックに
-        /// まとめ、**asm を抜けた時点で必ず PSTATE.SM=0（かつ
-        /// PSTATE.ZA=0）に戻す**ことでこの制約を満たす。AAPCS64 が
-        /// 要求する順序（ZA 無効化より前に保留中 save を解消する）も、
-        /// 同一ブロック内で `msr` を `smstop` より先に発行することで
-        /// 満たす。asm を抜けた**後**（もはや SME 状態遷移を伴わない
-        /// 通常の Rust コードとして安全）に `self.cleaned_up = true` を
-        /// 更新し、以降 [`Drop::drop`] 経由で呼ばれる
-        /// [`Self::finish_pending_save`]（dormant 専用の後始末。本
-        /// メソッドとは asm を共有しない）を no-op にする。
+        /// `smstart sm`・ZA0 読み出し・`msr TPIDR2_EL0, xzr`・`smstop` を単一の asm! ブロックにまとめ、
+        /// **asm を抜けた時点で必ず PSTATE.SM=0（かつ PSTATE.ZA=0）に戻す**。AAPCS64 の順序（ZA 無効化より前に
+        /// 保留中 save を解消する）も、同一ブロック内で `msr` を `smstop` より先に発行して満たす。asm を抜けた後に
+        /// `self.cleaned_up = true` を更新し、[`Drop::drop`] 経由の [`Self::finish_pending_save`] を no-op にする。
         ///
         /// # Safety
         ///
-        /// 呼び出し元は実行 CPU が SME 対応であり、本スレッドが
-        /// dormant（PSTATE.SM=0・PSTATE.ZA=1。
-        /// [`enter_dormant_za_with_pending_lazy_save`] が返した直後の
-        /// 状態）にあることを保証しなければならない。
-        /// `out.len() == MR * NR` を満たさない場合の挙動は未定義
-        /// （`st1w` が範囲外を書く）。
+        /// 呼び出し元は実行 CPU が SME 対応で、本スレッドが dormant（PSTATE.SM=0・PSTATE.ZA=1）にあることを
+        /// 保証しなければならない。`out.len() == MR * NR` を満たさない場合の挙動は未定義（`st1w` が範囲外を書く）。
         unsafe fn read_za0_and_finish_streaming(&mut self, out: &mut [f32]) {
             // SAFETY: 呼び出し元契約（本関数 `# Safety` 節）により本
             // スレッドは dormant（PSTATE.SM=0・PSTATE.ZA=1）。
-            // `smstart sm` で SM のみ再度有効化するため、既に有効な
-            // PSTATE.ZA=1 の内容は変化しない（PSTATE.ZA が 0→1 へ遷移
-            // するときにのみゼロ初期化されるという Arm SME の仕様を
-            // 本実装セッションで実機事前確認済み）。
+            // `smstart sm` で SM のみ再度有効化するため、既に有効な PSTATE.ZA=1 の内容は変化しない
+            // （ZA は 0→1 へ遷移するときにのみゼロ初期化されるという Arm SME の仕様を実機で確認済み）。
             //
-            // レジスタ・状態契約（`compute`〈本モジュール上部〉と同型）:
-            // `smstart`/`smstop` を本ブロック内で対にして閉じ、モード
-            // 切替で不定化される Z0-Z31/P0-P15（および FFR）を
-            // `out("v0") _ ... out("ffr") _` で全列挙する。`mova` の
-            // インデックスレジスタは w12 限定のため `out("w12") _` を
-            // 明示する。`cmp`/`b.lt` でフラグを書き換えるため
-            // `preserves_flags` は付けない。`st1w`（メモリアクセス）を
-            // 使うため `nomem`/`pure` は付けない。スタック未使用のため
+            // レジスタ・状態契約（`compute`〈本モジュール上部〉と同型）: `smstart`/`smstop` を本ブロック内で対にして
+            // 閉じ、モード切替で不定化される Z0-Z31/P0-P15（および FFR）を `out("v0") _ ... out("ffr") _` で全列挙する。
+            // `mova` のインデックスレジスタは w12 限定のため `out("w12") _` を明示する。`cmp`/`b.lt` でフラグを
+            // 書き換えるため `preserves_flags` なし、`st1w` を使うため `nomem`/`pure` なし、スタック未使用のため
             // `options(nostack)`。
             unsafe {
                 let out_p = out.as_mut_ptr();
@@ -949,26 +794,16 @@ pub(super) mod tests {
             self.cleaned_up = true;
         }
 
-        /// `TPIDR2_EL0` のクリア（保留中 save の解消）と `smstop`（ZA を
-        /// 含む SME 状態の無効化）を行う後始末。AAPCS64 が要求する順序
-        /// （ZA 無効化より前に保留中 save を解消する）を満たすため
-        /// `msr` を `smstop` より必ず先に発行する。
+        /// `TPIDR2_EL0` のクリア（保留中 save の解消）と `smstop`（ZA を含む SME 状態の無効化）を行う後始末。
+        /// AAPCS64 が要求する順序（ZA 無効化より前に保留中 save を解消する）を満たすため `msr` を `smstop` より
+        /// 必ず先に発行する。
         ///
-        /// [`Drop::drop`]（panic 等により正常経路
-        /// [`Self::read_za0_and_finish_streaming`] に到達しなかった
-        /// 場合の異常経路）**専用**の後始末（codex-review P0 指摘対応で
-        /// 正常経路とは asm を共有しない構成へ変更した。以前は
-        /// [`read_za0_and_clear_pending_lazy_save`] の正常経路も本
-        /// メソッドを呼んでいたが、`smstart sm` 直後の asm ブロックを
-        /// 抜けてから本メソッドの asm へ入るまでの間に、関数呼び出し・
-        /// `cleaned_up` の条件分岐というコンパイラ生成コードが
-        /// PSTATE.SM=1 のまま実行される問題があった〈上記
-        /// [`Self::read_za0_and_finish_streaming`] doc「背景」節〉。
-        /// 正常経路は同メソッドが単一 asm ブロックで完結させるため、
-        /// 本メソッドは「dormant のまま panic した場合」にのみ呼ばれる
-        /// ── その場合 `smstart` を一切発行しないため PSTATE.SM の
-        /// モード切替自体を伴わない）。`cleaned_up` により冪等（正常
-        /// 経路が既に完了させていれば no-op）。
+        /// [`Drop::drop`]（panic 等により正常経路 [`Self::read_za0_and_finish_streaming`] に到達しなかった
+        /// 場合の異常経路）**専用**で、正常経路とは asm を共有しない。共有すると、`smstart sm` 直後の asm ブロックを
+        /// 抜けてから本メソッドの asm へ入るまでの間に、関数呼び出し・`cleaned_up` の条件分岐というコンパイラ
+        /// 生成コードが PSTATE.SM=1 のまま実行されてしまう（[`Self::read_za0_and_finish_streaming`] doc「背景」節）。
+        /// 本メソッドは「dormant のまま panic した場合」にのみ呼ばれ、`smstart` を発行しないため PSTATE.SM の
+        /// モード切替自体を伴わない。`cleaned_up` により冪等（正常経路が既に完了させていれば no-op）。
         ///
         /// # Safety
         ///
@@ -988,19 +823,12 @@ pub(super) mod tests {
                 return;
             }
             // SAFETY: 呼び出し元契約（本関数 `# Safety` 節）により本
-            // スレッドは dormant（PSTATE.SM=0）で `smstart` を発行
-            // しないため PSTATE.SM のモード切替自体は発生しない。
-            // それでも `smstop`（PSTATE.ZA を 1→0 へ遷移）がハード
-            // ウェア契約上 Z/P/FFR の内容を不定化しうる可能性を排除
-            // しきれないため、防御的に `compute`（本モジュール上部）と
-            // 同型のレジスタクロバー宣言
-            // （`out("v0") _ ... out("ffr") _`）を付ける（codex-review
-            // 指摘: asm ブロックのクロバー宣言の網羅性確認）。`msr`
-            // （システムレジスタ書き込み）・`smstop`（PSTATE 遷移）とも
-            // メモリへアクセスしないため `nomem` を付ける。Arm ACLE は
-            // SMSTART／SMSTOP が NZCV フラグを変更しないと規定するため
-            // `preserves_flags` を付ける。スタック未使用のため
-            // `nostack`。
+            // スレッドは dormant（PSTATE.SM=0）で、
+            // `smstart` を発行しないため PSTATE.SM のモード切替自体は発生しない。それでも `smstop`
+            // （PSTATE.ZA を 1→0 へ遷移）がハードウェア契約上 Z/P/FFR の内容を不定化しうる可能性を排除しきれないため、
+            // 防御的に `compute`（本モジュール上部）と同型のレジスタクロバー宣言（`out("v0") _ ... out("ffr") _`）を
+            // 付ける。`msr`・`smstop` ともメモリへアクセスしないため `nomem`。Arm ACLE は SMSTART／SMSTOP が
+            // NZCV フラグを変更しないと規定するため `preserves_flags`。スタック未使用のため `nostack`。
             unsafe {
                 asm!(
                     ".arch_extension sme",
@@ -1045,39 +873,29 @@ pub(super) mod tests {
         }
     }
 
-    /// ZA0 へ既知パターン（`za_pattern.len() == MR * NR`）を書き込み、
-    /// `smstop sm`（PSTATE.SM のみ解除・PSTATE.ZA は 1 のまま =
-    /// **dormant**）してから、実在する TPIDR2 ブロック（[`Tpidr2Block`]）
-    /// を指す非ゼロ値を `TPIDR2_EL0`（符号化名 `S3_3_C13_C0_5`）へ設定
-    /// する（AAPCS64 の「保留中 lazy ZA save」を模す）。ブロックの
-    /// `num_za_save_slices` は本関数が ZA0 へ書き込んだ行数（`MR`）に
-    /// 合わせ、保存バッファは `MR * svl_bytes`（実行時 `rdsvl` 相当。
-    /// `crate::sme_detect::sme_report` 経由で取得）バイトをゼロ初期化
-    /// して確保する。返す [`PendingLazySaveGuard`] は
-    /// [`read_za0_and_clear_pending_lazy_save`] へ渡すまで呼び出し元が
-    /// 保持し、`TPIDR2_EL0` クリアより前に drop してはならない。
+    /// ZA0 へ既知パターン（`za_pattern.len() == MR * NR`）を書き込み、`smstop sm`（PSTATE.SM のみ解除・
+    /// PSTATE.ZA は 1 のまま = **dormant**）してから、実在する TPIDR2 ブロック（[`Tpidr2Block`]）を指す
+    /// 非ゼロ値を `TPIDR2_EL0`（符号化名 `S3_3_C13_C0_5`）へ設定する（AAPCS64 の「保留中 lazy ZA save」を模す）。
+    /// ブロックの `num_za_save_slices` は ZA0 へ書き込んだ行数（`MR`）に合わせ、保存バッファは
+    /// `MR * svl_bytes`（`crate::sme_detect::sme_report` 経由）バイトをゼロ初期化して確保する。返す
+    /// [`PendingLazySaveGuard`] は [`read_za0_and_clear_pending_lazy_save`] へ渡すまで呼び出し元が保持し、
+    /// `TPIDR2_EL0` クリアより前に drop してはならない。
     ///
     /// [`sme_kernel_falls_back_without_corrupting_dormant_za_when_lazy_save_pending`]・
     /// [`sme_kernel_unchecked_with_ldc_falls_back_without_corrupting_dormant_za_when_lazy_save_pending`]・
     /// [`sme_kernel_unchecked_falls_back_without_corrupting_dormant_za_when_lazy_save_pending`]
-    /// で共有する検証手順の手順 1 を切り出した共通ヘルパ（codex-review
-    /// P0 指摘 `PRRT_kwDOTuUCJc6h0ZMD` およびその追加指摘への対応）。
+    /// で共有する検証手順の手順 1 を切り出した共通ヘルパ。
     ///
     /// # Safety
     ///
-    /// 呼び出し元は実行 CPU が SME 対応であることを保証しなければ
-    /// ならない（`SmeKernel::try_new()` を確認済みのスレッドから spawn
-    /// したクロージャ内で呼ぶ想定）。`za_pattern.len() == MR * NR` を
-    /// 満たさない場合の挙動は未定義（`ld1w` が範囲外を読む）。
+    /// 呼び出し元は実行 CPU が SME 対応であることを保証しなければならない（`SmeKernel::try_new()` を確認済みの
+    /// スレッドから spawn したクロージャ内で呼ぶ想定）。`za_pattern.len() == MR * NR` を満たさない場合の挙動は
+    /// 未定義（`ld1w` が範囲外を読む）。
     ///
-    /// `.arch_extension sme` はコンパイル時のみに影響。`smstart`
-    /// （Z/P レジスタ不定化）に対応する `out("v0") _ ... out("p15") _`
-    /// 全列挙・`mova` の index レジスタ `w12` の宣言は `compute`
-    /// （本モジュール上部）と同型の契約。フラグ変更命令（`cmp`/`b.lt`）を
-    /// 使うため `preserves_flags` は付けない。`ld1w`（メモリアクセス）を
-    /// 使うため `nomem`/`pure` は付けない。スタック未使用のため
-    /// `options(nostack)`。本関数はテスト専用の ZA 状態構築であり
-    /// `compute` の呼び出し規約とは独立。
+    /// asm の宣言は `compute`（本モジュール上部）と同型の契約: `smstart`（Z/P レジスタ不定化）に対応する
+    /// `out("v0") _ ... out("p15") _` 全列挙・`mova` の index レジスタ `w12`。`cmp`/`b.lt` を使うため
+    /// `preserves_flags` なし、`ld1w` を使うため `nomem`/`pure` なし、スタック未使用のため `options(nostack)`。
+    /// 本関数はテスト専用の ZA 状態構築で、`compute` の呼び出し規約とは独立。
     pub(in crate::gemm_blis::microkernel) unsafe fn enter_dormant_za_with_pending_lazy_save(
         za_pattern: &[f32],
     ) -> PendingLazySaveGuard {
@@ -1122,7 +940,7 @@ pub(super) mod tests {
                 "smstop sm",
                 // AAPCS64 の「保留中 lazy ZA save」を模す。`{block}` は
                 // 上で確保した実在の TPIDR2 ブロックのアドレス
-                // （ダミー値ではない。追加指摘 1 対応）。
+                // （ダミー値ではない）。
                 "msr S3_3_C13_C0_5, {block}",
                 p = inout(reg) p => _,
                 block = in(reg) block_addr,
@@ -1150,58 +968,23 @@ pub(super) mod tests {
         }
     }
 
-    /// dormant のあいだ（PSTATE.SM=0, PSTATE.ZA=1）に検証対象の呼び出し
-    /// （`kernel.run`／`kernel_unchecked_with_ldc`／`kernel_unchecked`）を
-    /// 済ませたあと、ZA0 を `out.len() == MR * NR` へ読み出し・
-    /// `TPIDR2_EL0` クリア・`smstop` までを
-    /// [`PendingLazySaveGuard::read_za0_and_finish_streaming`]（単一の
-    /// asm! ブロック内で完結する。同メソッド doc「背景」節参照）へ
-    /// 委譲する（[`enter_dormant_za_with_pending_lazy_save`] と対になる
-    /// 検証手順の手順 4〜5 を切り出した共通ヘルパ）。
+    /// dormant のあいだ（PSTATE.SM=0, PSTATE.ZA=1）に検証対象の呼び出し（`kernel.run`／
+    /// `kernel_unchecked_with_ldc`／`kernel_unchecked`）を済ませたあと、ZA0 を `out.len() == MR * NR` へ
+    /// 読み出し・`TPIDR2_EL0` クリア・`smstop` までを [`PendingLazySaveGuard::read_za0_and_finish_streaming`]
+    /// （単一の asm! ブロック内で完結する。同メソッド doc「背景」節参照）へ委譲する
+    /// （[`enter_dormant_za_with_pending_lazy_save`] と対になる検証手順の手順 4〜5 の共通ヘルパ）。
     ///
-    /// codex-review 追加指摘 2 対応: AAPCS64 は「ZA を無効化する前に
-    /// 保留中の save 状態を解消する（`TPIDR2_EL0` をゼロクリアする）」
-    /// 順序を要求する。旧実装は `smstop`（PSTATE.ZA を 0 へ）した後に
-    /// 別の asm ブロックで `TPIDR2_EL0` をクリアしており、その間
-    /// 「ZA は無効なのに保留中 save を示す TPIDR2_EL0 が非ゼロのまま」
-    /// という AAPCS64 上不正な中間状態を作っていた。
-    /// [`PendingLazySaveGuard::read_za0_and_finish_streaming`] は
-    /// 単一 asm ブロック内で `msr` を `smstop` より先に発行することで
-    /// この順序を満たす。
-    ///
-    /// codex-review 追加指摘（P0）対応: 以前は「ZA0 読み出し→
-    /// `TPIDR2_EL0` クリア→`smstop`」を単一の asm ブロックで行っていた
-    /// ため、呼び出し元の `assert_eq!` 等が読み出し結果を検査する前に
-    /// panic しても後始末自体は既に完了していたが、逆に
-    /// [`enter_dormant_za_with_pending_lazy_save`] 呼び出し後・本関数
-    /// 呼び出し前に呼び出し元が panic するケース（3 実機テストとも
-    /// `kernel.run` 直後の `assert_eq!` が本関数呼び出しより前にある）
-    /// では後始末が一切走らなかった。本関数は
-    /// `guard.read_za0_and_finish_streaming(out)` へ ZA0 読み出し・
-    /// 後始末の両方を委譲し（[`Drop`] とは別経路だが `cleaned_up` で
-    /// 冪等）、panic 経路は [`Drop::drop`]（
-    /// [`PendingLazySaveGuard::finish_pending_save`]。本関数の呼び出しに
-    /// 到達しなかった場合の後始末）が担うことで、正常経路・panic 経路
-    /// のどちらでも後始末が保証される。
-    ///
-    /// **codex-review P0 再指摘対応（ストリーミングモードを同じ asm
-    /// ブロック内で解除する）**: 以前の本関数は「ZA0 読み出し（asm
-    /// ブロック）→ Rust の関数呼び出し・`cleaned_up` の条件分岐
-    /// （コンパイラ生成コード）→ 後始末（別の asm ブロック）」という
-    /// 構成で、ZA0 読み出しの asm ブロックを抜けた時点で
-    /// PSTATE.SM=1 のまま Rust コードへ戻っていた。これは Arm ACLE の
-    /// asm 制約（各 asm が呼び出し時点の PSTATE.SM を保存することを
-    /// 要求する）に違反しうる。現在は ZA0 読み出し・`TPIDR2_EL0`
-    /// クリア・`smstop` を単一の asm ブロックにまとめた
-    /// [`PendingLazySaveGuard::read_za0_and_finish_streaming`] へ委譲
-    /// することで、asm を抜けた時点で必ず PSTATE.SM=0 に戻す（詳細は
-    /// 同メソッド doc「背景」「採用方式」節）。
-    ///
-    /// `guard`（[`enter_dormant_za_with_pending_lazy_save`] が返した
-    /// TPIDR2 ブロック・保存バッファの所有権）は `TPIDR2_EL0` を
-    /// クリアした後に drop する（クリア前に参照先メモリを解放しない
-    /// ため。追加指摘 1 対応。`read_za0_and_finish_streaming` 完了後に
-    /// `guard` を関数末尾で自然に drop させることでこれを満たす）。
+    /// - 順序: AAPCS64 は ZA を無効化する前に保留中の save 状態を解消する（`TPIDR2_EL0` をゼロクリアする）順序を
+    ///   要求する。`msr` を `smstop` より先に単一 asm ブロック内で発行することで、「ZA は無効なのに保留中 save を
+    ///   示す `TPIDR2_EL0` が非ゼロ」という不正な中間状態を作らない。
+    /// - ストリーミングモード: ZA0 読み出しの asm ブロックを抜けた時点で PSTATE.SM=1 のまま Rust コードへ戻ると、
+    ///   Arm ACLE の asm 制約（各 asm が呼び出し時点の PSTATE.SM を保存すること）に違反しうる。読み出し・クリア・
+    ///   `smstop` を単一 asm ブロックにまとめ、asm を抜けた時点で必ず PSTATE.SM=0 に戻す。
+    /// - panic 経路: 呼び出し元が本関数の呼び出しより前に panic しても、後始末は [`Drop::drop`]
+    ///   （[`PendingLazySaveGuard::finish_pending_save`]）が担う。正常経路とは `cleaned_up` で冪等に共存し、
+    ///   どちらの経路でも後始末が保証される。
+    /// - `guard` の drop: `TPIDR2_EL0` をクリアした後に drop する（クリア前に参照先メモリを解放しない）。
+    ///   `read_za0_and_finish_streaming` 完了後に関数末尾で自然に drop させることでこれを満たす。
     ///
     /// # Safety
     ///
@@ -1213,42 +996,30 @@ pub(super) mod tests {
         mut guard: PendingLazySaveGuard,
     ) {
         // SAFETY: 呼び出し元契約（本関数 `# Safety` 節）を
-        // `PendingLazySaveGuard::read_za0_and_finish_streaming` へ
-        // 引き継ぐ（dormant〈PSTATE.SM=0・PSTATE.ZA=1〉直後の状態で
-        // あること）。ZA0 読み出し・`TPIDR2_EL0` クリア・`smstop` は
-        // 同メソッド内の単一 asm ブロックで完結する（codex-review P0
-        // 指摘対応。同メソッド doc「背景」節参照）。
+        // `PendingLazySaveGuard::read_za0_and_finish_streaming` へ引き継ぐ（dormant〈PSTATE.SM=0・PSTATE.ZA=1〉直後の
+        // 状態であること）。ZA0 読み出し・`TPIDR2_EL0` クリア・`smstop` は同メソッド内の単一 asm ブロックで完結する
+        // （同メソッド doc「背景」節参照）。
         unsafe { guard.read_za0_and_finish_streaming(out) };
 
-        // `TPIDR2_EL0` は上記で既にクリア済み（`smstop` も完了済みで
-        // PSTATE.SM=0 に戻っている）。ここで `guard` を明示的に drop
-        // し、保存バッファ・ブロックの解放が「クリア後」であることを
-        // コード上明確にする（追加指摘 1 対応。実際には関数末尾で
-        // 自然に drop されるが、契約の可視化のため明示する）。
+        // `TPIDR2_EL0` は上記で既にクリア済み（`smstop` も完了済みで PSTATE.SM=0 に戻っている）。ここで `guard` を
+        // 明示的に drop し、保存バッファ・ブロックの解放が「クリア後」であることをコード上明確にする
+        // （実際には関数末尾で自然に drop されるが、契約の可視化のため明示する）。
         drop(guard);
     }
 
-    /// [`PendingLazySaveGuard`] を [`read_za0_and_clear_pending_lazy_save`]
-    /// へ渡さずに（＝panic 時と同じく手順 4 に到達しない経路で）drop
-    /// した場合でも、`Drop::drop` が `TPIDR2_EL0` クリア・`smstop` の
-    /// 後始末を行うことを検証する（codex-review 追加指摘（P0）対応。
-    /// [`PendingLazySaveGuard`] doc 参照）。
+    /// [`PendingLazySaveGuard`] を [`read_za0_and_clear_pending_lazy_save`] へ渡さずに（＝panic 時と同じく
+    /// 手順 4 に到達しない経路で）drop した場合でも、`Drop::drop` が `TPIDR2_EL0` クリア・`smstop` の後始末を
+    /// 行うことを検証する（[`PendingLazySaveGuard`] doc 参照）。
     ///
-    /// 実際の panic を発生させる代わりに、意図的に本関数呼び出しを
-    /// 省略して即座に `drop(guard)` する（panic-unwind 経路と `drop`
-    /// が呼ばれる点は同一であり、`Drop::drop` の実装自体は panic
-    /// 発生有無を区別しないため、本テストは非破壊なまま
-    /// `Drop::drop` が単独で正しく後始末することを確認できる）。
+    /// 実際の panic を発生させる代わりに、意図的に読み出しを省略して即座に `drop(guard)` する
+    /// （panic-unwind 経路でも `drop` が呼ばれる点は同一で、`Drop::drop` は panic の有無を区別しない）。
     ///
     /// 確認する 2 点:
-    /// 1. `TPIDR2_EL0 == 0`（[`has_pending_lazy_za_save`] が偽を返す。
-    ///    ダングリングポインタを指したまま残らないことの直接証拠）。
-    /// 2. `smstart`（フル: SM・ZA 両方）で PSTATE.ZA=0 から 1 へ正常に
-    ///    遷移できる（`PendingLazySaveGuard::Drop` が `smstop` で
-    ///    PSTATE.SM／PSTATE.ZA を無効化済みであることの間接証拠。
-    ///    無効化されていなければ `SmeKernel::try_new()` 経由の以降の
-    ///    `kernel.run` 呼び出しが同スレッド上で不整合な状態から
-    ///    始まってしまう）。
+    /// 1. `TPIDR2_EL0 == 0`（[`has_pending_lazy_za_save`] が偽を返す。ダングリングポインタを指したまま
+    ///    残らないことの直接証拠）。
+    /// 2. `smstart`（フル: SM・ZA 両方）で PSTATE.ZA=0 から 1 へ正常に遷移できる（`Drop` が `smstop` で
+    ///    PSTATE.SM／PSTATE.ZA を無効化済みであることの間接証拠。無効化されていなければ以降の
+    ///    `kernel.run` が同スレッド上で不整合な状態から始まってしまう）。
     #[test]
     #[ignore = "実機（SME 対応 aarch64。例: Apple M4）限定の検証専用（イシュー #1587。\
                 cargo test -p fandhe-ai-backend-cpu --lib -- --ignored sme_kernel --nocapture）"]
@@ -1306,33 +1077,23 @@ pub(super) mod tests {
             .expect("PendingLazySaveGuard Drop 後始末検証用スレッドが panic した");
     }
 
-    /// 保留中 lazy ZA save（`TPIDR2_EL0 != 0`）がある状態で `kernel.run`
-    /// を呼んだとき、`compute`（`fmopa` 経路。ZA0 を上書きする）を一切
-    /// 実行せず、呼び出し元が dormant のまま残した ZA0 の内容を破壊
-    /// しないことを検証する（codex-review P0 指摘
-    /// `PRRT_kwDOTuUCJc6h0ZMD` 対応。[`has_pending_lazy_za_save`] doc
-    /// 「採用方式」節参照）。
+    /// 保留中 lazy ZA save（`TPIDR2_EL0 != 0`）がある状態で `kernel.run` を呼んだとき、`compute`（`fmopa` 経路。
+    /// ZA0 を上書きする）を一切実行せず、呼び出し元が dormant のまま残した ZA0 の内容を破壊しないことを検証する
+    /// （[`has_pending_lazy_za_save`] doc「採用方式」節参照）。
     ///
     /// ## 検証手順
     ///
-    /// 1. 専用スレッド上で [`enter_dormant_za_with_pending_lazy_save`]
-    ///    により ZA0 に既知パターンを書き込み dormant 状態を作る（実機で
-    ///    「dormant のあいだ〈PSTATE.SM=0〉は通常の Rust コードを安全に
-    ///    実行できる」ことを事前確認済み — PSTATE.ZA=1 は ZA タイル用
-    ///    命令以外へ影響しない）。
-    /// 2. dormant のあいだに `kernel.run(...)` を呼ぶ。
-    ///    `current_thread_capable()` が `TPIDR2_EL0 != 0` を検出し
-    ///    `compute` を呼ばずスカラーフォールバックへ切り替わるはず
-    ///    （本テストの主張）。
-    /// 3. 結果が scalar 参照と bit 完全一致すること（フォールバック
-    ///    自体の正しさ）を確認する。
-    /// 4. [`read_za0_and_clear_pending_lazy_save`] で ZA0 を読み出し、
-    ///    手順 1 で書き込んだパターンと bit 完全一致する（＝`compute`
-    ///    が一度も ZA0 を上書きしていない）ことを確認する。
+    /// 1. 専用スレッド上で [`enter_dormant_za_with_pending_lazy_save`] により ZA0 に既知パターンを書き込み
+    ///    dormant 状態を作る（dormant のあいだ〈PSTATE.SM=0〉は通常の Rust コードを安全に実行できる。
+    ///    PSTATE.ZA=1 は ZA タイル用命令以外へ影響しない）。
+    /// 2. dormant のあいだに `kernel.run(...)` を呼ぶ。`current_thread_capable()` が `TPIDR2_EL0 != 0` を検出し、
+    ///    `compute` を呼ばずスカラーフォールバックへ切り替わるはず（本テストの主張）。
+    /// 3. 結果が scalar 参照と bit 完全一致すること（フォールバック自体の正しさ）を確認する。
+    /// 4. [`read_za0_and_clear_pending_lazy_save`] で ZA0 を読み出し、手順 1 の書き込みパターンと bit 完全一致する
+    ///    （＝`compute` が一度も ZA0 を上書きしていない）ことを確認する。
     ///
-    /// `TPIDR2_EL0`／ストリーミングモード／ZA はスレッドごとの状態
-    /// （モジュール冒頭「SVL はスレッドごとに異なりうる」節と同じ理由）
-    /// のため、本テストは専用スレッドで実行し他のテストへ影響させない。
+    /// `TPIDR2_EL0`／ストリーミングモード／ZA はスレッドごとの状態（モジュール冒頭「SVL はスレッドごとに
+    /// 異なりうる」節と同じ理由）のため、本テストは専用スレッドで実行し他のテストへ影響させない。
     #[test]
     #[ignore = "実機（SME 対応 aarch64。例: Apple M4）限定の検証専用（イシュー #1587。\
                 cargo test -p fandhe-ai-backend-cpu --lib -- --ignored sme_kernel --nocapture）"]
@@ -1393,15 +1154,11 @@ pub(super) mod tests {
     /// [`sme_kernel_falls_back_without_corrupting_dormant_za_when_lazy_save_pending`]
     /// の [`kernel_unchecked_with_ldc`] 直接呼び出し版。
     ///
-    /// codex-review P0 追加指摘（`kernel_unchecked_with_ldc`／
-    /// `kernel_unchecked` は公開 `unsafe fn` のため `SmeKernel::run*`
-    /// を経由せず外部から直接呼びうるが、以前はこれらの入口自身が
-    /// [`has_pending_lazy_za_save`] を検査していなかった）への対応。
-    /// 本テストは同じ dormant ZA + `TPIDR2_EL0` 設定の構成で
-    /// `kernel_unchecked_with_ldc` を直接呼び、結果の bit 一致・ZA0 の
-    /// 非破壊・`TPIDR2_EL0` が非ゼロのまま維持されることを検証する
-    /// （[`kernel_unchecked_with_ldc`] の doc「保留中 lazy ZA save の
-    /// 自己防御」節が主張する契約そのもの）。
+    /// `kernel_unchecked_with_ldc`／`kernel_unchecked` は公開 `unsafe fn` で `SmeKernel::run*` を経由せず
+    /// 外部から直接呼びうるため、入口自身が [`has_pending_lazy_za_save`] を検査する。本テストは同じ dormant ZA +
+    /// `TPIDR2_EL0` 設定の構成で `kernel_unchecked_with_ldc` を直接呼び、結果の bit 一致・ZA0 の非破壊・
+    /// `TPIDR2_EL0` が非ゼロのまま維持されることを検証する（[`kernel_unchecked_with_ldc`] の doc
+    /// 「保留中 lazy ZA save の自己防御」節が主張する契約そのもの）。
     #[test]
     #[ignore = "実機（SME 対応 aarch64。例: Apple M4）限定の検証専用（イシュー #1587。\
                 cargo test -p fandhe-ai-backend-cpu --lib -- --ignored sme_kernel --nocapture）"]
@@ -1471,8 +1228,7 @@ pub(super) mod tests {
     /// の [`kernel_unchecked`] 直接呼び出し版。
     ///
     /// [`sme_kernel_unchecked_with_ldc_falls_back_without_corrupting_dormant_za_when_lazy_save_pending`]
-    /// と同じ codex-review P0 追加指摘への対応（従来シグネチャ後方互換
-    /// ラッパー側の入口も同様に自己防御することを検証する）。
+    /// と同じ契約を、従来シグネチャのラッパー側の入口も自己防御することとして検証する。
     #[test]
     #[ignore = "実機（SME 対応 aarch64。例: Apple M4）限定の検証専用（イシュー #1587。\
                 cargo test -p fandhe-ai-backend-cpu --lib -- --ignored sme_kernel --nocapture）"]
