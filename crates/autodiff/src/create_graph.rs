@@ -1,52 +1,40 @@
-//! 子テープ方式の高階微分（`create_graph`。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §7〜§9）。
+//! 子テープ方式の高階微分（`create_graph`。設計 `docs/autodiff-higher-order-grad-decision.md` §7〜§9）。
 //!
 //! [`Tape::backward_create_graph`] は 1 階 [`Tape::backward`] で 1 階勾配
-//! （[`CreateGraphResult::first_order`]）を得たうえで、呼び出し側が構築した
-//! 空の `Tape`（`child`）へ祖先ノードの forward 値を写し（[`build_mirror`]）
-//! として登録し、VJP の各ステップを `Var` 演算として記録する
-//! （[`build_cgrads`]）。[`CreateGraphResult::grad`] の `Var<'c>` は
-//! `child.backward(..)` でさらに微分でき、これが二階微分の実体。
+//! （[`CreateGraphResult::first_order`]）を得たうえで、呼び出し側が構築した空の `Tape`（`child`）へ
+//! 祖先ノードの forward 値を写し（[`build_mirror`]）、VJP の各ステップを `Var` 演算として記録する
+//! （[`build_cgrads`]）。[`CreateGraphResult::grad`] の `Var<'c>` は `child.backward(..)` でさらに微分でき、
+//! これが二階微分の実体。
 //!
-//! - 1 階 `backward_impl`・`grad.rs` は変更しない。二階側の数値方式は 1 階 VJP と
-//!   独立で bit 同一を主張せず、有限差分突合（`tests/create_graph.rs`）で検証する。
-//! - 例外: broadcast 縮約 `reduce_to` は `grad.rs::reduce_to_shape` の `f32`
-//!   逐次和を再現し、`Op::Add` の bias パターンは [`reduce_bias_grad_var`] が
-//!   `grad.rs::reduce_bias_grad` の `f64` 相当アキュムレータと揃える。
+//! - 1 階 `backward_impl`・`grad.rs` は変更しない。二階側の数値方式は 1 階 VJP と独立で bit 同一を
+//!   主張せず、有限差分突合（`tests/create_graph.rs`）で検証する。
+//! - 例外: broadcast 縮約 `reduce_to` は `grad.rs::reduce_to_shape` の `f32` 逐次和を再現し、`Op::Add` の
+//!   bias パターンは [`reduce_bias_grad_var`] が `grad.rs::reduce_bias_grad` の `f64` 相当アキュムレータと揃える。
 //!
-//! 対象は `Op::supports_create_graph` が判定する追跡対象のほぼ全 Op（設計 doc §8・
-//! 決定記録 §23〜§76。方式は各サブモジュールの doc を参照）。次は
-//! `Err(AutodiffError::Backward)` で拒否し、`child` は無変更に保つ
-//! （[`validate_ancestors`]）。
-//! - 常に拒否: `CtcLoss`（所有者承認により恒久的に対象外・#3767）、rank≥3 の
-//!   `MatMul`、`F32` 以外の `compute_dtype` を持つ `Conv2d`、低精度 forward の
-//!   ノード、`resident`／`fused` 経路（`ResidentLeaf`／`LinearResident`／
-//!   `LinearAct`）、`Custom`・`OneHot`（`Op::supports_create_graph` が恒久的に
-//!   `false`）、checkpoint 済み親テープ。
-//! - 入力条件つき（満たさなければ拒否）: `Det`（決定記録 §46・§70 の範囲）、
-//!   `Qr*`（`m ≥ n` かつフルランク）、`Svd*`・`Eigh*`・`MatrixNorm` の
-//!   `Nuc`／`Spectral`（縮退・σ == 0・空行列は拒否）、`Pinv`・`Lstsq`
-//!   （`rank == min(m,n)`）。ほかにも `Inv`・`Solve`・`SlogdetLogAbsDet` の
-//!   overflow、正規化の非有限要素、±inf 入力、空テンソルの `BatchNorm` など、
-//!   入口検査が入力の範囲で拒否するものがある（網羅は `Op::supports_create_graph`
-//!   の doc と `validate_ancestors` を参照）。
+//! 対象は `Op::supports_create_graph` が判定する追跡対象のほぼ全 Op（設計 doc §8・決定記録 §23〜§76。
+//! 方式は各サブモジュールの doc を参照）。次は `Err(AutodiffError::Backward)` で拒否し、`child` は
+//! 無変更に保つ（[`validate_ancestors`]）。
+//! - 常に拒否: `CtcLoss`（所有者承認により恒久的に対象外・#3767）、rank≥3 の `MatMul`、`F32` 以外の
+//!   `compute_dtype` を持つ `Conv2d`、低精度 forward のノード、`resident`／`fused` 経路
+//!   （`ResidentLeaf`／`LinearResident`／`LinearAct`）、`Custom`・`OneHot`（`Op::supports_create_graph` が
+//!   恒久的に `false`）、checkpoint 済み親テープ。
+//! - 入力条件つき（満たさなければ拒否）: `Det`（決定記録 §46・§70 の範囲）、`Qr*`（`m ≥ n` かつフルランク）、
+//!   `Svd*`・`Eigh*`・`MatrixNorm` の `Nuc`／`Spectral`（縮退・σ == 0・空行列は拒否）、`Pinv`・`Lstsq`
+//!   （`rank == min(m,n)`）、`Inv`・`Solve`・`SlogdetLogAbsDet` の overflow、正規化の非有限要素、±inf 入力、
+//!   空テンソルの `BatchNorm` など（網羅は `Op::supports_create_graph` の doc と `validate_ancestors`）。
 //!
-//! `create_graph` が二階の勾配グラフを構築するかどうかの選択は、
-//! `docs/fusion-graph-design.md` §3.3 の融合境界制御（forward の elementwise
-//! 遅延グラフ）とは別軸であり、REQ-12「利用者向け融合制御 API を提供しない」に
-//! 抵触しない（設計 doc §9「REQ-12 整理」。子テープの `Var` 演算自体は通常どおり
-//! 融合対象になりうる）。
+//! 二階グラフを構築するかの選択は、`docs/fusion-graph-design.md` §3.3 の融合境界制御とは別軸で、
+//! REQ-12「利用者向け融合制御 API を提供しない」に抵触しない（設計 doc §9。子テープの `Var` 演算自体は
+//! 通常どおり融合対象になりうる）。
 //!
-//! facade は `CreateGraphResult` を crate ルートで再エクスポートし、facade `Tape` に
-//! 本メソッドへの薄い委譲 `Tape::backward_create_graph` を 1 件だけ持つ。`TapeRef` 版・
-//! 子テープ構築ヘルパー・HVP 専用 API は公開しない（決定記録 §17.3。
-//! `crates/facade/tests/api_surface.rs` の正ガードが固定）。
+//! facade は `CreateGraphResult` を crate ルートで再エクスポートし、facade `Tape` に薄い委譲
+//! `Tape::backward_create_graph` を 1 件だけ持つ。`TapeRef` 版・子テープ構築ヘルパー・HVP 専用 API は
+//! 公開しない（決定記録 §17.3。`crates/facade/tests/api_surface.rs` の正ガードが固定）。
 //!
-//! `MatMul` の VJP は [`Var::matmul_fp32_strict`] を使い、CUDA TF32 opt-in 時も
-//! 1 階と同じく FP32 厳密にする。その `Op::MatMul` は `TapeNode::fp32_strict` に
-//! より checkpoint の解放対象から外れる（`release_checkpoint_region` 参照）。
-//! `Op::MatMul` は forward 精度の情報を持たず、解放後の再計算が非厳密な
-//! `matmul_forward` を使う事故を防ぐため。CPU バックエンドは両者が同一カーネルで bit 同一。
+//! `MatMul` の VJP は [`Var::matmul_fp32_strict`] を使い、CUDA TF32 opt-in 時も 1 階と同じく FP32 厳密にする。
+//! その `Op::MatMul` は `TapeNode::fp32_strict` により checkpoint の解放対象から外れる
+//! （`release_checkpoint_region` 参照。解放後の再計算が非厳密な `matmul_forward` を使う事故を防ぐ）。
+//! CPU バックエンドは両者が同一カーネルで bit 同一。
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarUnaryOp, Tensor, batch_norm_layout};
 
@@ -234,26 +222,21 @@ impl<'c> CreateGraphResult<'c> {
 }
 
 impl Tape {
-    /// 子テープ方式の `create_graph`（PyTorch
-    /// `torch.autograd.grad(..., create_graph=True)` 相当）。`loss` を起点に
-    /// 逆伝播しつつ、`Op::supports_create_graph` を満たす祖先ノードの VJP を
-    /// `child`（呼び出し側が [`Tape::new_with_ops`] 等で構築した**空**の
-    /// `Tape`）上へ `Var` 演算として記録する。
+    /// 子テープ方式の `create_graph`（PyTorch `torch.autograd.grad(..., create_graph=True)` 相当）。
+    /// `loss` を起点に逆伝播しつつ、`Op::supports_create_graph` を満たす祖先ノードの VJP を
+    /// `child`（呼び出し側が [`Tape::new_with_ops`] 等で構築した**空**の `Tape`）上へ
+    /// `Var` 演算として記録する。
     ///
     /// 入口検査（順序固定）:
     /// 1. `loss` が `self` に属さない → `Err(TapeMismatch)`。
     /// 2. `child` が `self` と同一テープ → `Err(Backward)`。
     /// 3. `child.device() != self.device()` → `Err(DeviceMismatch)`。
-    /// 4. `child` が空でない → `Err(Backward)`（子テープの葉プレフィックス
-    ///    契約〈`Tape::reset` doc〉を保つため再利用を許さない）。
-    /// 5. `self` に checkpoint 区間が登録済み → `Err(Backward)`
-    ///    （`Tape::has_registered_checkpoints` doc 参照）。
-    /// 6. `collect_ancestors` と `validate_ancestors` で resident／fused 経路・
-    ///    未対応 Op・rank≥3 の `MatMul` を事前拒否する（`Err(Backward)`）。
-    ///    素の [`Tape::backward`] より前に行うのは、resident グラフでは素の
-    ///    `backward` が誤誘導的な `InvalidArgument` を返すため。
-    /// 7. 既存 [`Tape::backward`] を呼んで 1 階勾配を得る
-    ///    （`loss.requires_grad() == false` の拒否もここで発生する）。
+    /// 4. `child` が空でない → `Err(Backward)`（葉プレフィックス契約〈`Tape::reset` doc〉のため再利用不可）。
+    /// 5. `self` に checkpoint 区間が登録済み → `Err(Backward)`（`Tape::has_registered_checkpoints` doc 参照）。
+    /// 6. `collect_ancestors` と `validate_ancestors` で resident／fused 経路・未対応 Op・
+    ///    rank≥3 の `MatMul` を事前拒否する（`Err(Backward)`）。素の [`Tape::backward`] より前に
+    ///    行うのは、resident グラフでは素の `backward` が誤誘導的な `InvalidArgument` を返すため。
+    /// 7. 既存 [`Tape::backward`] を呼んで 1 階勾配を得る（`loss.requires_grad() == false` の拒否もここ）。
     ///
     /// 4〜7 のいずれかで失敗しても `child` は空のまま残る
     /// （`build_mirror`／`build_cgrads` の途中失敗は `Tape::rollback_to` で戻す）。
