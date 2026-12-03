@@ -143,30 +143,25 @@ fn strip_cfg_test_items(content: &str) -> String {
     out
 }
 
-/// `content` から行コメント（`//`）とブロックコメント（`/* ... */`。ネスト対応）を
-/// 空白へ置換して取り除いた文字列を返す。コメント除去前に `extract_trait_body`／
-/// `extract_supertrait_bound_tokens` が `content.find("pub trait CustomFunction")` で
-/// 最初の一致を採用すると、実定義より前にブロックコメントで置かれた偽の
-/// `pub trait CustomFunction { ... }` を境界検査の対象として抜き出してしまう。
-/// 文字列リテラル中の `//`／`/*` は非対応（`custom.rs` に該当パターンが無い
-/// ことを前提とする簡易実装方針）。
+/// `content` から行コメント（`//`）とブロックコメント（`/* ... */`。ネスト対応）を空白へ置換して取り除いた
+/// 文字列を返す。コメント除去前に `extract_trait_body`／`extract_supertrait_bound_tokens` が
+/// `content.find("pub trait CustomFunction")` で最初の一致を採用すると、実定義より前にブロックコメントで
+/// 置かれた偽の `pub trait CustomFunction { ... }` を境界検査の対象として抜き出してしまう。
+/// 文字列リテラル中の `//`／`/*` は非対応（`custom.rs` に該当パターンが無いことを前提とする簡易実装方針）。
 ///
-/// **ブロックコメントは前後に半角スペース 1 個を挿入してから除去する**:
-/// 単に読み飛ばすと `use crate::BackendOps/**/as Send;` のような隣接トークンが
-/// `BackendOpsas` へ連結し、後段のトークナイザが 1 個の識別子と誤認して `as`
-/// エイリアス検出・`use`／`type` キーワード判定（`strip_keyword_prefix`）を
-/// すり抜ける。行コメントは常に行末（`\n` の直前）で終わるため、`\n` を保持した
-/// まま読み飛ばせばトークン連結は起きない。
+/// **ブロックコメントは前後に半角スペース 1 個を挿入してから除去する**: 単に読み飛ばすと
+/// `use crate::BackendOps/**/as Send;` のような隣接トークンが `BackendOpsas` へ連結し、後段のトークナイザが
+/// 1 個の識別子と誤認して `as` エイリアス検出・`use`／`type` キーワード判定（`strip_keyword_prefix`）を
+/// すり抜ける。行コメントは常に行末（`\n` の直前）で終わるため、`\n` を保持したまま読み飛ばせば連結しない。
 ///
-/// **本関数を単独で境界検査の前処理として使わない**: 文字列リテラルの中身を
-/// 関知しない単純な文字走査のため、`impl Var { fn s() -> &'static str { "//" } pub
-/// fn custom(&self) {} }` の `"//"` を実コメントの開始と誤認して**行末までを丸ごと**
-/// 読み飛ばし、`} pub fn custom(&self) {}` を失う。文字列内容を別途空白化する
-/// 後処理を挟んでも手遅れである。コメント検出とリテラル境界検出を単一パスで行う
-/// [`normalize_source`] が現行の唯一の本番経路であり、本関数はこのバイパスを
-/// 実演する回帰テスト（`var_impl_block_bodies_detects_declaration_in_other_module_file`
-/// の対照実験・`architecture_boundary_bypass_scenarios_are_detected` の文字列内
-/// `//`／文字列内偽トレイト定義シナリオ）専用のユーティリティとして残す。
+/// **本関数を単独で境界検査の前処理として使わない**: 文字列リテラルの中身を関知しない単純な文字走査のため、
+/// `impl Var { fn s() -> &'static str { "//" } pub fn custom(&self) {} }` の `"//"` を実コメントの開始と誤認して
+/// **行末までを丸ごと**読み飛ばし、`} pub fn custom(&self) {}` を失う。文字列内容を別途空白化する後処理を
+/// 挟んでも手遅れである。コメント検出とリテラル境界検出を単一パスで行う [`normalize_source`] が現行の唯一の
+/// 本番経路であり、本関数はこのバイパスを実演する回帰テスト
+/// （`var_impl_block_bodies_detects_declaration_in_other_module_file` の対照実験・
+/// `architecture_boundary_bypass_scenarios_are_detected` の文字列内 `//`／文字列内偽トレイト定義シナリオ）
+/// 専用のユーティリティとして残す。
 fn strip_comments(content: &str) -> String {
     let chars: Vec<char> = content.chars().collect();
     let len = chars.len();
@@ -207,42 +202,33 @@ fn strip_comments(content: &str) -> String {
     out
 }
 
-/// 単一パスの字句正規化: コメント（行・ブロック。ネスト対応）と、文字列・raw
-/// 文字列・バイト文字列・char・ライフタイムを判別したうえでリテラルの中身のみを
-/// 空白（改行は `\n` のまま保持）へ置換した文字列を返す。
+/// 単一パスの字句正規化: コメント（行・ブロック。ネスト対応）と、文字列・raw 文字列・バイト文字列・char・
+/// ライフタイムを判別したうえでリテラルの中身のみを空白（改行は `\n` のまま保持）へ置換した文字列を返す。
 ///
-/// **本ファイルの全ての境界検査（否定ガード・`extract_trait_body`／
-/// `extract_supertrait_bound_tokens`・canonical import 検査・alias 検査等）は
-/// 本関数の出力のみを走査対象とする。** `strip_comments` → `strip_string_literal_
-/// contents` の 2 パス方式は、1 パス目で文字列リテラル中の `//` を実コメントの
-/// 開始と誤認して行末までを削るため、2 パス目を挟んでも手遅れになる
-/// （`strip_comments` の doc 参照）。また、コメント除去より前に
-/// `content.find("pub trait CustomFunction")` 等の部分文字列一致を行うと、文字列
-/// リテラルに埋め込まれた偽の定義テキストを実定義より先に抜き出す。本関数は
-/// 文字列内容を空白化し、コメント検出とリテラル境界検出を単一の走査で行うことで
-/// 両方のバイパスを構造的に塞ぐ。
+/// **本ファイルの全ての境界検査（否定ガード・`extract_trait_body`／`extract_supertrait_bound_tokens`・
+/// canonical import 検査・alias 検査等）は本関数の出力のみを走査対象とする。** `strip_comments` →
+/// `strip_string_literal_contents` の 2 パス方式は、1 パス目で文字列リテラル中の `//` を実コメントの開始と
+/// 誤認して行末までを削るため、2 パス目を挟んでも手遅れになる（`strip_comments` の doc 参照）。また、
+/// コメント除去より前に `content.find("pub trait CustomFunction")` 等の部分文字列一致を行うと、文字列
+/// リテラルに埋め込まれた偽の定義テキストを実定義より先に抜き出す。本関数は文字列内容を空白化し、
+/// コメント検出とリテラル境界検出を単一の走査で行うことで両方のバイパスを構造的に塞ぐ。
 ///
 /// 対応するリテラル形式:
 /// - 行コメント（`//` から行末まで）・ブロックコメント（`/* ... */`。ネスト対応）
-/// - 通常文字列（`"..."`。エスケープシーケンス対応）。開始・終了のクォート
-///   自体は保持する（`skip_fn_declaration_qualifiers` が `extern "C"` の
-///   クォートをトークンとして検出するのと整合させるため）
-/// - raw 文字列（`r"..."`／`r#"..."#`／`r##"..."##` 等）: `#` の個数に応じて開始・
-///   終了区切りをバランスさせる。エスケープ処理は行わず、中身は単純に空白化する
+/// - 通常文字列（`"..."`。エスケープシーケンス対応）。開始・終了のクォート自体は保持する
+///   （`skip_fn_declaration_qualifiers` が `extern "C"` のクォートをトークンとして検出するのと整合させるため）
+/// - raw 文字列（`r"..."`／`r#"..."#`／`r##"..."##` 等）: `#` の個数に応じて開始・終了区切りをバランスさせる。
+///   エスケープ処理は行わず、中身は単純に空白化する
 /// - バイト文字列（`b"..."`）・raw バイト文字列（`br"..."`／`br#"..."#` 等）
 /// - C 文字列（`c"..."`）・raw C 文字列（`cr"..."`／`cr#"..."#` 等）
-///   （`b`／`r`／`c`／`br`／`cr` は、直前の文字が識別子構成文字でない独立した
-///   リテラル接頭辞として現れる場合のみ対象。`for` の `r`・`abc"..."` の `c` の
-///   ように識別子途中の文字は対象外。接頭辞を認識しないと、`cr#"..."#` が単一の
-///   raw リテラルとして扱われず内部の `"` が偽の通常文字列を開いて後続ソースを
-///   飲み込む）
+///   （`b`／`r`／`c`／`br`／`cr` は、直前の文字が識別子構成文字でない独立したリテラル接頭辞として現れる場合のみ
+///   対象。`for` の `r`・`abc"..."` の `c` のような識別子途中の文字は対象外。接頭辞を認識しないと、
+///   `cr#"..."#` が単一の raw リテラルとして扱われず内部の `"` が偽の通常文字列を開いて後続ソースを飲み込む）
 /// - char（`'a'`／`'\n'`／`'\''`／`'\u{7b}'` 等）・バイト char（`b'a'` 等）
-/// - ライフタイム（`'a`・`'static` 等。閉じクォートを伴わないため char と区別して
-///   そのまま素通しする）
+/// - ライフタイム（`'a`・`'static` 等。閉じクォートを伴わないため char と区別してそのまま素通しする）
 ///
-/// トークン境界と行構造（改行位置）を保つため、コメント除去は前後に半角スペース
-/// 1 個を挿入する（`strip_comments` の方針を踏襲。隣接トークンの意図しない連結を
-/// 防ぐ）。
+/// コメント除去は前後に半角スペース 1 個を挿入し、トークン境界と行構造（改行位置）を保つ
+/// （`strip_comments` の方針を踏襲。隣接トークンの意図しない連結を防ぐ）。
 fn normalize_source(content: &str) -> String {
     fn is_ident_continue(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_'
@@ -614,28 +600,22 @@ fn extract_trait_body(content: &str, trait_name: &str) -> String {
     }
 }
 
-/// `crates/autodiff/src/custom.rs` の `pub trait CustomFunction: <supertrait
-/// 境界> { ... }` の **supertrait 境界リストのみ**（トレイト名〈ジェネリクス
-/// `<...>` があればそれも読み飛ばした後〉直後の `:` から、`where` 節／本体開始 `{`
-/// の手前までの区間を `+` 区切りで分割したトークン列）を抜き出す。ヘッダー全体
-/// に対する単純なトークン存在判定では、`pub trait CustomFunction<Send, Sync, T>
-/// where T: 'static` のように `Send`／`Sync` がジェネリクス仮引数名・`'static` が
-/// where 節側の境界として現れる「偽装」ケースで、supertrait 自体を削除した検査を
-/// 素通りできてしまう。ジェネリクス区間・where 節を構造的に除外し、実際の
-/// supertrait 境界リストの区間だけを供出源とする。
+/// `crates/autodiff/src/custom.rs` の `pub trait CustomFunction: <supertrait 境界> { ... }` の
+/// **supertrait 境界リストのみ**（トレイト名〈ジェネリクス `<...>` があればそれも読み飛ばした後〉直後の `:` から、
+/// `where` 節／本体開始 `{` の手前までの区間を `+` 区切りで分割したトークン列）を抜き出す。ヘッダー全体への
+/// 単純なトークン存在判定では、`pub trait CustomFunction<Send, Sync, T> where T: 'static` のように
+/// `Send`／`Sync` がジェネリクス仮引数名・`'static` が where 節側の境界として現れる「偽装」ケースで、
+/// supertrait 自体を削除した検査を素通りできてしまう。ジェネリクス区間・where 節を構造的に除外し、
+/// 実際の supertrait 境界リストの区間だけを供出源とする。
 ///
-/// - トレイト名の直後に `<...>`（ジェネリクス仮引数リスト）が続く場合は
-///   `<`/`>` の深さ追跡でバランスよく読み飛ばす
-/// - 続く最初の非空白文字が `:` でなければ supertrait 境界が存在しない
-///   （空の `Vec` を返す。呼び出し側で「必須境界が見つからない」として
-///   fail させるため、黙って全文を対象にしない）
-/// - `:` の後は `where`（キーワード）・開始 `{` のうち先に現れる方の
-///   手前までを境界リスト区間とし、`+` で分割してトリムしたトークン列
-///   を返す
+/// - トレイト名の直後に `<...>` が続く場合は `<`/`>` の深さ追跡でバランスよく読み飛ばす
+/// - 続く最初の非空白文字が `:` でなければ supertrait 境界が存在しない（空の `Vec` を返す。呼び出し側で
+///   「必須境界が見つからない」として fail させるため、黙って全文を対象にしない）
+/// - `:` の後は `where`（キーワード）・開始 `{` のうち先に現れる方の手前までを境界リスト区間とし、
+///   `+` で分割してトリムしたトークン列を返す
 ///
-/// **`content` は呼び出し側で `strip_comments` 済みであることを前提とする**
-/// （`extract_trait_body` と同じ理由。コメント除去前の生テキストではブロック
-/// コメント中の偽ヘッダーを最初の一致として抜き出してしまう）。
+/// **`content` は呼び出し側で `strip_comments` 済みであることを前提とする**（`extract_trait_body` と同じ理由。
+/// コメント除去前の生テキストではブロックコメント中の偽ヘッダーを最初の一致として抜き出してしまう）。
 fn extract_supertrait_bound_tokens(content: &str, trait_name: &str) -> Vec<String> {
     let needle = format!("pub trait {trait_name}");
     let Some(start) = content.find(&needle) else {
@@ -885,41 +865,33 @@ fn tokens_declare_pub_fn(tokens: &[String], fn_name: &str) -> bool {
     false
 }
 
-/// `tokens`（コメント除去済み想定のファイル全体トークン列）から、`Var` 型に対する
-/// impl ブロック（`impl<...> Var { ... }` の inherent impl・`impl<...> Trait for
-/// Var { ... }` の trait impl の両方）の本体トークン列をすべて抜き出す。
-/// `Var` への impl はクレート内の任意ファイルに書けるため、単一ファイル全体では
-/// なく impl ブロック単位で走査する。
+/// `tokens`（コメント除去済み想定のファイル全体トークン列）から、`Var` 型に対する impl ブロック
+/// （`impl<...> Var { ... }` の inherent impl・`impl<...> Trait for Var { ... }` の trait impl の両方）の
+/// 本体トークン列をすべて抜き出す。`Var` への impl はクレート内の任意ファイルに書けるため、単一ファイル
+/// 全体ではなく impl ブロック単位で走査する。
 ///
 /// 判定手順:
-/// 1. `impl` トークンを見つけたら、直後の generic parameter リスト
-///    （`impl<T: Trait<U>> ...` 等）を山括弧の深さ追跡で読み飛ばす。
-///    `impl<T: Trait<Var>> Foo` のような無関係な型パラメータ境界に現れる `Var` を、
+/// 1. `impl` トークンを見つけたら、直後の generic parameter リスト（`impl<T: Trait<U>> ...` 等）を山括弧の
+///    深さ追跡で読み飛ばす。`impl<T: Trait<Var>> Foo` のような無関係な型パラメータ境界に現れる `Var` を、
 ///    impl 対象そのものと誤認しないため。
-/// 2. 続くヘッダー（型パス・`for`・`where` 節等）を開始 `{` まで走査し、
-///    独立したトークンとして `Var` が現れるかを記録する（`where` 節中の `Var`
-///    出現は許容する。対象を広げすぎて body が空振りするだけなら実害はなく、
-///    否定ガードの検出漏れを防ぐ fail-closed 方針に沿う）。
-/// 3. 開始 `{` から対応する `}` までを中括弧の深さ追跡で本体として抜き出す
-///    （`extract_trait_body` と同じ方式）。**`tokens` は呼び出し側で
-///    [`normalize_source`] 済みの content をトークン化したものであることを
-///    前提とする**。文字列・char リテラル中の `{`/`}` を素通しした生トークン列
-///    では、リテラル内の中括弧を誤カウントする（理由は [`normalize_source`] の
-///    doc 参照）。
+/// 2. 続くヘッダー（型パス・`for`・`where` 節等）を開始 `{` まで走査し、独立したトークンとして `Var` が
+///    現れるかを記録する（`where` 節中の `Var` 出現は許容する。対象を広げすぎて body が空振りするだけなら
+///    実害はなく、否定ガードの検出漏れを防ぐ fail-closed 方針に沿う）。
+/// 3. 開始 `{` から対応する `}` までを中括弧の深さ追跡で本体として抜き出す（`extract_trait_body` と同じ方式）。
+///    **`tokens` は呼び出し側で [`normalize_source`] 済みの content をトークン化したものであることを前提とする**
+///    （生トークン列では文字列・char リテラル中の `{`/`}` を誤カウントする。理由は [`normalize_source`] の doc）。
 /// 4. ヘッダーに `Var` が含まれていた場合のみ本体トークン列を返す。
 ///
-/// **ヘッダー走査中の深さ追跡**: `<`／`[`／`(` の深さを個別に追跡し、いずれも
-/// 深さ 0 の位置で現れた最初の `{` だけを本体開始とする。`impl<const N: usize> Var
-/// where [(); { N }]: Sized { pub fn custom() {} }` の `[(); { N }]` 内の `{`／`}` は
-/// 深さが 0 でない間なので読み飛ばす。さらに `{`／`}` の深さ（`brace_depth`）も追跡し、
-/// `brace_depth > 0` の間は `<`／`>`／`[`／`]`／`(`／`)` を深さ追跡の対象外とする
-/// （const ジェネリクス既定値式 `{ 3 > 2 }` の比較演算子由来の `>` を山括弧の閉じと
-/// 誤認しないため）。`{` は他のすべての深さが 0 の場合のみ本体開始とみなし、
-/// それ以外は `brace_depth` を 1 増やして読み飛ばす（対応する `}` で減らす）。
+/// **ヘッダー走査中の深さ追跡**: `<`／`[`／`(` の深さを個別に追跡し、いずれも深さ 0 の位置で現れた最初の
+/// `{` だけを本体開始とする（`impl<const N: usize> Var where [(); { N }]: Sized { pub fn custom() {} }` の
+/// `[(); { N }]` 内の `{`／`}` は読み飛ばす）。さらに `{`／`}` の深さ（`brace_depth`）も追跡し、
+/// `brace_depth > 0` の間は `<`／`>`／`[`／`]`／`(`／`)` を深さ追跡の対象外とする（const ジェネリクス既定値式
+/// `{ 3 > 2 }` の `>` を山括弧の閉じと誤認しないため）。`{` は他のすべての深さが 0 の場合のみ本体開始と
+/// みなし、それ以外は `brace_depth` を 1 増やして読み飛ばす（対応する `}` で減らす）。
 /// ジェネリクスの有無に依らず単一のループがヘッダー全体を走査する。
 ///
-/// [`var_impl_block_bodies_with_aliases`] の `extra_var_aliases` を空スライスで
-/// 呼ぶ薄いラッパー（alias 判定が不要な合成入力のテストはこちらを使う）。
+/// [`var_impl_block_bodies_with_aliases`] の `extra_var_aliases` を空スライスで呼ぶ薄いラッパー
+/// （alias 判定が不要な合成入力のテストはこちらを使う）。
 fn var_impl_block_bodies(tokens: &[String]) -> Vec<Vec<String>> {
     var_impl_block_bodies_with_aliases(tokens, &[])
 }
@@ -1150,30 +1122,23 @@ fn strip_leading_attributes(statement: &str) -> &str {
     rest
 }
 
-/// `crates/autodiff/src/custom.rs` の `CustomFunction` trait が
-/// `BackendOps`／`Tape`／`Var`／`Device`／`NodeId`（グラフ構築・デバイス
-/// 結線に関わる型）を一切シグネチャへ含まないことを固定する。
-/// `docs/autodiff-custom-function-decision.md` §12.4「契約」が定める
-/// 「`forward`／`backward` は host `Tensor<f32>` のみを受け渡す（`BackendOps`
-/// 非露出）」「`'static` 境界により `&Tape`・`Var<'t>` を捕捉できない」の構造的
-/// 裏付けを、trait 定義そのものの grep で確認する。実装 `CustomFn` や
-/// モジュール doc コメントは対象外で、`extract_trait_body` で trait 本体のみへ
-/// 絞る。trait 本体自身の `///`（§12.4「契約」の説明文が `Tape`・`Var` 等の語を
-/// 含む）はシグネチャではないため、`//` 行を除去してからシグネチャのみを検査する。
+/// `crates/autodiff/src/custom.rs` の `CustomFunction` trait が `BackendOps`／`Tape`／`Var`／`Device`／
+/// `NodeId`（グラフ構築・デバイス結線に関わる型）を一切シグネチャへ含まないことを固定する。
+/// `docs/autodiff-custom-function-decision.md` §12.4「契約」が定める「`forward`／`backward` は host
+/// `Tensor<f32>` のみを受け渡す（`BackendOps` 非露出）」「`'static` 境界により `&Tape`・`Var<'t>` を捕捉
+/// できない」の構造的裏付けを、trait 定義そのものの grep で確認する。実装 `CustomFn` やモジュール doc
+/// コメントは対象外で、`extract_trait_body` で trait 本体のみへ絞る。trait 本体自身の `///`（§12.4「契約」の
+/// 説明文が `Tape`・`Var` 等の語を含む）はシグネチャではないため、`//` 行を除去してからシグネチャのみを検査する。
 ///
-/// **ヘッダー（supertrait 境界）は専用の `extract_trait_header` で独立判定する**:
-/// ヘッダー＋メソッド本体全体（`extract_trait_body`）に対する `contains` 判定では、
-/// supertrait から `Send`／`Sync`／`'static` を落としても同じ文字列がメソッド
-/// シグネチャ側に残っていれば素通りするため、必須境界の有無判定はヘッダー行のみに
-/// 限定する。
+/// **ヘッダー（supertrait 境界）は専用の `extract_trait_header` で独立判定する**: ヘッダー＋メソッド本体全体
+/// （`extract_trait_body`）への `contains` 判定では、supertrait から `Send`／`Sync`／`'static` を落としても
+/// 同じ文字列がメソッドシグネチャ側に残っていれば素通りするため、必須境界の有無判定はヘッダー行のみに限定する。
 ///
-/// **禁止識別子の denylist に加えて allowlist 判定も行う**: denylist のみでは
-/// `use ... as Ops` のような型エイリアス経由の混入を検出できない。import／alias
-/// 解決は行わず、シグネチャに現れる識別子トークンを現行シグネチャの実際の
-/// トークン集合（`ALLOWED_SIGNATURE_TOKENS`）と突き合わせる fail-closed 方式で
-/// 補完し、未知の識別子を検出する。さらに `use ... as ...` と
-/// `type ... = <禁止型>;` が `custom.rs` に存在しないことも構造的に固定し、
-/// 別名混入の経路自体を塞ぐ。
+/// **禁止識別子の denylist に加えて allowlist 判定も行う**: denylist のみでは `use ... as Ops` のような
+/// 型エイリアス経由の混入を検出できない。import／alias 解決は行わず、シグネチャに現れる識別子トークンを
+/// 現行シグネチャの実際のトークン集合（`ALLOWED_SIGNATURE_TOKENS`）と突き合わせる fail-closed 方式で補完し、
+/// 未知の識別子を検出する。さらに `use ... as ...` と `type ... = <禁止型>;` が `custom.rs` に存在しないことも
+/// 構造的に固定し、別名混入の経路自体を塞ぐ。
 #[test]
 fn custom_function_trait_signatures_are_host_tensor_only() {
     let custom_rs = autodiff_crate_root().join("src/custom.rs");
@@ -1350,27 +1315,20 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
     }
 }
 
-/// `content` のトップレベル `use` 文を走査し、`Tensor` を import する文が
-/// すべて無条件（`cfg`／`cfg_attr` 属性が付いていない）かつ
-/// `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを検査する
-/// （`custom_function_trait_signatures_are_host_tensor_only` と、迂回シナリオ
-/// 回帰テスト `architecture_boundary_bypass_scenarios_are_detected` の
-/// 双方から呼ぶ共通ロジック）。
+/// `content` のトップレベル `use` 文を走査し、`Tensor` を import する文がすべて無条件（`cfg`／`cfg_attr`
+/// 属性が付いていない）かつ `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを検査する
+/// （`custom_function_trait_signatures_are_host_tensor_only` と迂回シナリオ回帰テスト
+/// `architecture_boundary_bypass_scenarios_are_detected` の双方から呼ぶ共通ロジック）。
 ///
-/// - 条件付き Tensor import（`cfg`／`cfg_attr` のいずれかが付いた
-///   `use ... Tensor;`）が 1 つでも見つかった場合は `Err` を返す。パスが
-///   `fandhe_ai_tensor_core::Tensor` と一致していても拒否する。
-///   `#[cfg(test)]` だけを除外する判定では、常に無効な `#[cfg(any())]` 付きの
-///   canonical import を素通しし、`#[cfg_attr(any(), cfg(test))]` のように
-///   引数内にだけ `cfg(test)` を含む別属性でパス検証ごと迂回できるため、
-///   `cfg`／`cfg_attr` のいずれの属性も一切許さない。テスト専用 import が
-///   必要な場合は `#[cfg(test)] mod` 内に置く（`mod` ブロックは
-///   `split_top_level_statements` が 1 ステートメントにまとめ、
-///   `strip_keyword_prefix(_, "use")` が `mod` 始まりの文に一致しないため、
-///   この検査の走査対象に元から入らない）。
+/// - 条件付き Tensor import（`cfg`／`cfg_attr` のいずれかが付いた `use ... Tensor;`）が 1 つでも見つかった
+///   場合は `Err` を返す。パスが完全パスと一致していても拒否する。`#[cfg(test)]` だけを除外する判定では、
+///   常に無効な `#[cfg(any())]` 付きの canonical import を素通しし、`#[cfg_attr(any(), cfg(test))]` のように
+///   引数内にだけ `cfg(test)` を含む別属性でパス検証ごと迂回できるため、`cfg`／`cfg_attr` は一切許さない。
+///   テスト専用 import が必要な場合は `#[cfg(test)] mod` 内に置く（`mod` ブロックは
+///   `split_top_level_statements` が 1 ステートメントにまとめ、`strip_keyword_prefix(_, "use")` が `mod` 始まりの
+///   文に一致しないため、走査対象に元から入らない）。
 /// - 無条件かつ完全パス不一致の import が見つかった場合も `Err` を返す。
-/// - 無条件かつ完全パス一致の import が 1 つ以上見つかれば `Ok(true)`、
-///   1 つも見つからなければ `Ok(false)` を返す。
+/// - 無条件かつ完全パス一致の import が 1 つ以上見つかれば `Ok(true)`、1 つも見つからなければ `Ok(false)`。
 fn find_canonical_tensor_import(content: &str) -> Result<bool, String> {
     let mut canonical_found = false;
     for statement in split_top_level_statements(content) {

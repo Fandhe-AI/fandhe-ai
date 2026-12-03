@@ -1687,17 +1687,15 @@ pub(crate) trait ResidentResolver {
     /// （`backward_serial`・pending 世代）だけでは、微分した葉（`weight` の `Op::ResidentLeaf` ノード）が
     /// `step()` 側の `pending.node_ids` と同一かを検証できない。`DeviceParamStore::snapshot_resident_params` は
     /// `pending` を変更せずに新しい `Op::ResidentLeaf` ノードを（同じテープにも別テープにも）追加できるため、
-    /// 「Tape A に `register_resident_params` → Tape B に `snapshot_resident_params` してその葉で forward →
-    /// backward → `step`」や「同じテープ内で別の snapshot 呼び出しの葉を使う」手順が、ストア単位の
-    /// フィンガープリント（`resident_backward_fingerprint`）だけでは検出できず fail-closed 検査を迂回する。
-    /// 書き込みの由来（微分対象テープの `tape_id`／`epoch`・`weight` の `NodeId`）を呼び出し元（`grad::vjp`）から
-    /// 実装へ渡し、実装側が `slot` ごとに保持して `step()` が現在の `pending` の対応する葉と突き合わせて
-    /// 初めて resident 経由の値を信頼する（`optim::device_store::GradStaging::filled` doc 参照）。
+    /// 別テープの snapshot の葉や同じテープ内の別 snapshot の葉を使う手順が、ストア単位のフィンガープリント
+    /// （`resident_backward_fingerprint`）だけでは検出できず fail-closed 検査を迂回する。書き込みの由来
+    /// （微分対象テープの `tape_id`／`epoch`・`weight` の `NodeId`）を呼び出し元（`grad::vjp`）から実装へ渡し、
+    /// 実装側が `slot` ごとに保持して `step()` が現在の `pending` の対応する葉と突き合わせて初めて resident
+    /// 経由の値を信頼する（`optim::device_store::GradStaging::filled` doc 参照）。
     ///
     /// # デフォルト実装
     ///
-    /// 常に `Ok(false)`（ホスト経路へフォールバック）。現時点で
-    /// `DeviceParamStore` のみがオーバーライドする。
+    /// 常に `Ok(false)`（ホスト経路へフォールバック）。現時点で `DeviceParamStore` のみがオーバーライドする。
     #[allow(clippy::too_many_arguments)]
     ///
     /// **`bias` 引数**: `Some` の場合、weight と同時に bias 勾配（`g` の行方向和）も resident staging へ
@@ -1842,32 +1840,22 @@ impl Op {
             // 壊す（`docs/autodiff-checkpoint-design.md` §3.3）。
             Op::Add(..) | Op::Mul(..) | Op::Relu(..) | Op::Exp(..) | Op::Tanh(..) => false,
             // 非適格（正しさ優先・メモリ削減はベストエフォート）:
-            // `Leaf`／`ResidentLeaf`（ホスト値を持たない or 葉のため
-            // 解放する意味がない）、多出力 payload を持つ演算
-            // （`LstmCell`／`LstmHidden`／`GruCell`／`QrQ`／`QrR`／
-            // `SvdU`／`SvdS`／`SvdVh`。兄弟出力が `Op` payload に直接
-            // 値を保持するため単純な入力再計算では閉じない）、resident
-            // 経路（`ResidentResolver` 前提の `LinearResident`）、その他
-            // 未対応の forward 経路（`LinearAct`／`MseLoss`／`BceLoss`
-            // （`MseLoss` と同型の理由で非適格）／
-            // `NllLoss`／`KlDivLoss`（同じく `MseLoss`
-            // と同型の理由で非適格）／`CrossEntropyLoss`／`L1Loss`／
-            // `CrossEntropyLossWithOptions`（同型の
-            // 理由で非適格）／`CosineEmbeddingLoss`／
-            // `MarginRankingLoss`／`TripletMarginLoss`／
-            // `PoissonNllLoss`（同型の理由で非適格）／
-            // `CosineSimilarity`／`PairwiseDistance`（同型の理由で非適格）／
-            // `CtcLoss`（同型の理由で非適格）／
+            // `Leaf`／`ResidentLeaf`（ホスト値を持たない or 葉のため解放する意味がない）、
+            // 多出力 payload を持つ演算（`LstmCell`／`LstmHidden`／`GruCell`／`QrQ`／`QrR`／
+            // `SvdU`／`SvdS`／`SvdVh`。兄弟出力が `Op` payload に直接値を保持するため単純な入力再計算では
+            // 閉じない）、resident 経路（`ResidentResolver` 前提の `LinearResident`）、その他未対応の
+            // forward 経路（`LinearAct`／`MseLoss`／`BceLoss`（`MseLoss` と同型の理由で非適格）／
+            // `NllLoss`／`KlDivLoss`（同じく `MseLoss` と同型の理由で非適格）／`CrossEntropyLoss`／`L1Loss`／
+            // `CrossEntropyLossWithOptions`（同型の理由で非適格）／`CosineEmbeddingLoss`／
+            // `MarginRankingLoss`／`TripletMarginLoss`／`PoissonNllLoss`（同型の理由で非適格）／
+            // `CosineSimilarity`／`PairwiseDistance`（同型の理由で非適格）／`CtcLoss`（同型の理由で非適格）／
             // `BceWithLogitsPosWeightLoss`／`HingeEmbeddingLoss`／`SoftMarginLoss`／
             // `GaussianNllLoss`（同型の理由で非適格）／
             // `MultiMarginLoss`／`MultiLabelMarginLoss`／`MultiLabelSoftMarginLoss`／
-            // `SigmoidFocalLoss`（同型の理由で非適格）／
-            // `RnnCell`／
-            // `Inv`／`Solve`／`Det`／`Cholesky`／`MatrixNorm`／
-            // `Softmax`／`LogSoftmax`／
-            // `RmsNorm`／`LayerNorm`。merge 時に非網羅 match 是正で追加）は
-            // `docs/autodiff-checkpoint-design.md` §8 のスコープ外事項
-            // として未実装のまま保持する。
+            // `SigmoidFocalLoss`（同型の理由で非適格）／`RnnCell`／
+            // `Inv`／`Solve`／`Det`／`Cholesky`／`MatrixNorm`／`Softmax`／`LogSoftmax`／
+            // `RmsNorm`／`LayerNorm`）は
+            // `docs/autodiff-checkpoint-design.md` §8 のスコープ外事項として未実装のまま保持する。
             Op::Leaf
             | Op::ResidentLeaf { .. }
             | Op::LinearResident { .. }
@@ -2425,30 +2413,26 @@ impl Op {
     ///   （`crates/facade/tests/api_surface.rs::create_graph_supported_op_set_matches_approved_list`）が持つ。
     ///   variant ごとの承認経緯は決定記録 `docs/autodiff-higher-order-grad-decision.md` の各節を参照。
     /// - `MatMul`: rank 2 × rank 2 のみ。rank≥3 は `create_graph.rs::validate_ancestors` が別途 `Err` で
-    ///   事前拒否する（rank≥3 の 1 階 `matmul_vjp` は `reduce_batch_axes_f64`〈`f64` アキュムレータの
-    ///   broadcast 縮約〉を経由するが、子テープ側の `reduce_to`〈`Var::narrow`＋`Var::add` の f32 逐次和〉は
-    ///   これを逐語再現しないため。決定記録 §14）。
+    ///   事前拒否する（1 階 `matmul_vjp` の `reduce_batch_axes_f64`〈`f64` アキュムレータの broadcast 縮約〉を
+    ///   子テープ側の `reduce_to`〈`Var::narrow`＋`Var::add` の f32 逐次和〉が逐語再現しないため。決定記録 §14）。
     /// - payload 判定: `Op::ScalarUnary`／`Op::ScalarBinary` は `op` の具体的な variant まで見て判定する
-    ///   （[`scalar_unary_replayable`]／[`scalar_binary_replayable`]。`create_graph.rs` 定義）。
-    ///   `tensor-core` 側で `#[non_exhaustive]` のため、判定を 1 か所に集約して
-    ///   `validate_ancestors`／`build_mirror`／`replay_op`／`build_cgrads` の判断が食い違わないようにする
-    ///   （`Selu`・`Celu`・`Softsign`・`Hardsigmoid`・`LogSigmoid`・`Atan2` は `false`）。
-    ///   `VectorNorm`・`MatrixNorm`・`Interpolate` も payload（`ord`・mode）で判定する。
+    ///   （[`scalar_unary_replayable`]／[`scalar_binary_replayable`]。`create_graph.rs` 定義。`tensor-core` 側が
+    ///   `#[non_exhaustive]` のため 1 か所に集約し、`validate_ancestors`／`build_mirror`／`replay_op`／
+    ///   `build_cgrads` の判断を一致させる。`Selu`・`Celu`・`Softsign`・`Hardsigmoid`・`LogSigmoid`・`Atan2` は
+    ///   `false`）。`VectorNorm`・`MatrixNorm`・`Interpolate` も payload（`ord`・mode）で判定する。
     /// - `Op` 単位の `false`: `CtcLoss`（承認による恒久）・`ResidentLeaf`・`LinearResident`・`LinearAct`・
     ///   `OneHot`・`Custom`（`match` 末尾の腕）。`CosineSimilarity`・`PairwiseDistance` は恒久ではなく別設計の
     ///   対象（`CG_REJECT_OPS` の区分参照）。
     /// - 入口検査: `Op` が `true` でも `validate_ancestors` が入力の範囲で拒否するもの（`Inv`・`Solve`・
     ///   `SlogdetLogAbsDet` の overflow、`Pinv`・`Lstsq` の打ち切り、QR の横長、SVD・Eigh の縮退、正規化
-    ///   〈`RmsNorm`・`LayerNorm`・`BatchNorm`。`create_graph_norm::validate_norm_s1`〉の非有限要素、
-    ///   ±inf 入力）は、戻り値の `true` とは別軸の拒否範囲である。
+    ///   〈`RmsNorm`・`LayerNorm`・`BatchNorm`。`create_graph_norm::validate_norm_s1`〉の非有限要素、±inf 入力）は
+    ///   戻り値の `true` とは別軸の拒否範囲である。
     ///
     /// **網羅 match（ワイルドカードなし）とする理由**: `is_checkpoint_eligible`／`for_each_input` と同じく、
-    /// 新しい `Op` variant を追加するたびに「子テープで再生可能か」をコンパイルエラーで判断させ、判断漏れの
-    /// まま既定で `false`（安全側だが無言）になる事故を防ぐ（`.claude/rules/out-of-scope-tracking.md` の
-    /// 「スコープ外事項を放置しない」精神を型検査で強制する）。**例外**: `Op::ScalarUnary`／
-    /// `Op::ScalarBinary` の内側（`#[non_exhaustive]` な `tensor-core` 側 enum に対する match）のみ、
-    /// 未知 variant を安全側の `false` へ倒すワイルドカードを置く（`eval::scalar::unary_grad_factor`／
-    /// `binary_partials` と同じ「crate 境界をまたぐ非網羅 match は許容する」方針）。
+    /// 新しい `Op` variant の追加時に「子テープで再生可能か」をコンパイルエラーで判断させ、既定で `false`
+    /// （安全側だが無言）になる判断漏れを防ぐ。**例外**: `Op::ScalarUnary`／`Op::ScalarBinary` の内側
+    /// （`#[non_exhaustive]` な `tensor-core` 側 enum に対する match）のみ、未知 variant を安全側の `false` へ
+    /// 倒すワイルドカードを置く（`eval::scalar::unary_grad_factor`／`binary_partials` と同じ方針）。
     pub(crate) fn supports_create_graph(&self) -> bool {
         match self {
             Op::Leaf
@@ -2692,20 +2676,17 @@ impl Op {
 /// 記録される（`docs/fusion-graph-design.md` §3.5.1）。`matmul`/`sum`/`max`・`Op::Leaf`・
 /// `Sigmoid`/`MseLoss`/`CrossEntropyLoss`（`BackendOps` に対応メソッドがない演算）は返る前に
 /// `OnceCell::from(...)` で即座に埋める。`OnceCell::get_or_init`／`set` は `&self` で呼べるため、
-/// `RefCell<Vec<TapeNode>>` の `borrow()`（共有借用）だけで埋められる。
+/// `RefCell<Vec<TapeNode>>` の共有借用だけで埋められる。
 ///
-/// `lazy_chain_size`（設計書 §3.5.4）: このノードを起点として `build_lazy_plan` が実際に収容する
-/// **未実体化 interior ノード数の上界**。`push_eager`（実体化済みノード）は常に 0。`push_lazy` は入力ノードの
-/// **実効サイズ**（入力が実体化済みなら 0、未実体化なら格納済み `lazy_chain_size`）の**総和** + 1 を格納する
-/// （`Tape::push_lazy` のドキュメント参照）。
+/// `lazy_chain_size`（設計書 §3.5.4）: `build_lazy_plan` が実際に収容する**未実体化 interior ノード数の上界**。
+/// `push_eager`（実体化済みノード）は常に 0。`push_lazy` は入力ノードの**実効サイズ**（実体化済みなら 0、
+/// 未実体化なら格納済み `lazy_chain_size`）の**総和** + 1 を格納する（`Tape::push_lazy` 参照）。
 ///
 /// **最大値ではなく総和を使う理由**: fan-in（複数の未実体化枝を 1 個の `Op::Add`/`Op::Mul` で合流させる形）
-/// では `build_lazy_plan` が両枝の interior を合算して 1 個の `FusionPlan` に収容するため、「両入力の段数の
-/// 最大値 + 1」は実際に集める interior ノード数を過小評価しうる（例: 3 ノードの枝 2 本を `add` で結合すると
-/// 最大値ベースでは 4 だが実際の interior は 7）。総和ベースは diamond 型 DAG（同一祖先を複数経路が共有する
-/// 場合）で重複カウントし過大評価になりうるが、それは「早めに自己実体化する」方向の安全側の誤差
-/// （融合機会をわずかに減らすのみで `MAX_FUSED_CHAIN_LEN` 契約は破らない。
-/// [`Tape::effective_subtree_size`] のドキュメント参照）。
+/// では両枝の interior が 1 個の `FusionPlan` に合算されるため、「最大値 + 1」は過小評価になりうる
+/// （例: 3 ノードの枝 2 本を `add` で結合すると最大値ベースでは 4 だが実際の interior は 7）。総和ベースは
+/// diamond 型 DAG で重複カウントし過大評価になりうるが、それは「早めに自己実体化する」安全側の誤差で
+/// `MAX_FUSED_CHAIN_LEN` 契約は破らない（[`Tape::effective_subtree_size`] 参照）。
 #[derive(Debug)]
 pub(crate) struct TapeNode {
     pub(crate) op: Op,
@@ -2804,23 +2785,21 @@ pub(crate) struct TapeNode {
 /// 方式を採る（`docs/public-api-design.md` §3.1 が許容する選択肢）。
 ///
 /// - `ops` フィールド（必須所有値）: `Tape::new_with_ops(ops)` で構築したどの `Tape` でも常に埋まっている
-///   （`Option` を経由しない。`docs/fusion-graph-design.md` §1）。`Box<dyn BackendOps + Send>`
-///   （`Send` 境界あり）とすることで `Tape` の全フィールド（`id`・`nodes`・`ops`）が `Send` を満たし、
-///   `Tape: Send` の自動導出を保つ（同文書 §3.4）。`Sync` は要求しない（`RefCell`／`OnceCell` により
-///   元々 `!Sync`）。`BackendOps` は `Debug` をスーパートレイトに持たないため、`ops` の中身を表示しない
-///   手書き `impl fmt::Debug` を使う（下記）。
+///   （`Option` を経由しない。`docs/fusion-graph-design.md` §1）。`Box<dyn BackendOps + Send>` とすることで
+///   `Tape` の全フィールド（`id`・`nodes`・`ops`）が `Send` を満たし `Tape: Send` の自動導出を保つ（同 §3.4）。
+///   `Sync` は要求しない（`RefCell`／`OnceCell` により元々 `!Sync`）。`BackendOps` は `Debug` を
+///   スーパートレイトに持たないため、`ops` の中身を表示しない手書き `impl fmt::Debug` を使う（下記）。
 /// - 学習ループでの運用: ステップごとに新しい `Tape::new_with_ops(ops)` を生成・破棄する運用に加え、
 ///   [`Tape::reset`] でノード列を葉プレフィックスまで切り詰めて同一 `Tape` を再利用する運用にも対応する
 ///   （`docs/public-api-design.md` §3.1.1）。`reset` は結果ノードの `Tensor<f32>`（デバイスバッファ）を
-///   drop してプールへ返却するため、reuse GEMM・学習ループでのバッファ蓄積を解消する（#1048）。
+///   drop してプールへ返却するため、reuse GEMM・学習ループでのバッファ蓄積を解消する。
 /// - `retain_graph` 契約: `Tape` は明示的に `reset`／drop するまでグラフ（`TapeNode::value`）を保持し続け、
 ///   PyTorch の `retain_graph=True` が常時成立している。`backward`／`backward_accumulate`（`backward.rs`）は
-///   同一グラフに何度呼んでも成功し、ノードを 1 つも追加しない。`retain_graph=False` 相当の
-///   「backward 後にノード値を明示的に解放するモード」は設けない。`Var::value()`
-///   （`materialize_non_fallible`）は未実体化かつ `recompute == false` のノードを契約違反として扱うため、
-///   内部ノードの値だけを選択的に解放すると、生存中の `Var` からの再読み出しが release ビルドで黙って
-///   `0` を返す穴になる（`docs/autodiff-retain-graph-accumulate-decision.md` §2.1）。明示的な解放手段は
-///   [`Tape::reset`] のみ。
+///   同一グラフに何度呼んでも成功し、ノードを追加しない。「backward 後にノード値を明示的に解放するモード」は
+///   設けない: `Var::value()`（`materialize_non_fallible`）は未実体化かつ `recompute == false` のノードを
+///   契約違反として扱うため、内部ノードの値だけを選択的に解放すると、生存中の `Var` からの再読み出しが
+///   release ビルドで黙って `0` を返す穴になる（`docs/autodiff-retain-graph-accumulate-decision.md` §2.1）。
+///   明示的な解放手段は [`Tape::reset`] のみ。
 pub struct Tape {
     pub(crate) id: TapeId,
     pub(crate) nodes: RefCell<Vec<TapeNode>>,
@@ -3030,27 +3009,22 @@ impl Tape {
     /// `Var::custom` ではなく `Tape::custom` に置く理由: facade は `Var` 型そのものを再エクスポート
     /// 済みで、`Var` に生やすと承認範囲外の公開面を持ち込む。`fandhe_ai_autodiff::Tape` は facade が
     /// 再エクスポートしない（`facade_does_not_reexport_tape_or_backend_ops` で固定）。facade からは
-    /// facade `Tape::custom`（本メソッドへの 1 行委譲。`docs/autodiff-custom-function-decision.md`
-    /// §16.1）経由でのみ到達できる。
+    /// facade `Tape::custom`（本メソッドへの 1 行委譲。同 §16.1）経由でのみ到達できる。
     ///
     /// 検査順序（§12.4「forward 時の評価」）:
     /// 1. `inputs` が空なら `AutodiffError::InvalidArgument`
-    /// 2. 全入力の `tape_id()` が `self.id` と一致すること（不一致は
-    ///    `AutodiffError::TapeMismatch`。shape・NodeId 解決より前）
-    /// 3. 各入力が `Op::ResidentLeaf`（ホスト値を持たないデバイス常駐
-    ///    パラメータ）でないこと——`materialize_fallible` はこの場合
-    ///    型付き `Err` を返すため、ここで先に検出して意図を明示する
+    /// 2. 全入力の `tape_id()` が `self.id` と一致すること（不一致は `AutodiffError::TapeMismatch`。
+    ///    shape・NodeId 解決より前）
+    /// 3. 各入力が `Op::ResidentLeaf`（ホスト値を持たないデバイス常駐パラメータ）でないこと
+    ///    ——`materialize_fallible` はこの場合型付き `Err` を返すため、ここで先に検出して意図を明示する
     ///    （§3 項 6・§12.4「resident／reuse 経路との相互作用」）
     /// 4. `func.output_shape(..)` が返す宣言 shape を取得
-    /// 5. 全入力を層 1（`materialize_fallible`）で実体化し、`Ref` を
-    ///    閉じてから所有値として持ち出す（`RefCell` 借用の外で
-    ///    ユーザー `forward` を呼ぶ規律。`Var::cat` と同型）
+    /// 5. 全入力を層 1（`materialize_fallible`）で実体化し、`Ref` を閉じてから所有値として持ち出す
+    ///    （`RefCell` 借用の外でユーザー `forward` を呼ぶ規律。`Var::cat` と同型）
     /// 6. `func.forward(&refs)` を呼ぶ
     /// 7. 実出力 shape が宣言 shape と一致することを検査
-    ///    （不一致は `AutodiffError::Shape(ShapeMismatch)`。失敗時は
-    ///    ノードを残さない）
-    /// 8. `push_eager(Op::Custom{..}, value)` で登録する（常に融合境界。
-    ///    §12.4「forward 時の評価」）
+    ///    （不一致は `AutodiffError::Shape(ShapeMismatch)`。失敗時はノードを残さない）
+    /// 8. `push_eager(Op::Custom{..}, value)` で登録する（常に融合境界。§12.4「forward 時の評価」）
     pub fn custom<'t>(
         &'t self,
         func: std::sync::Arc<dyn crate::custom::CustomFunction>,
@@ -3281,16 +3255,14 @@ impl Tape {
     }
 
     /// `var` の勾配が確定した時点で呼ばれる観察専用 backward hook を登録する
-    /// （イシュー #2586。PyTorch `Tensor.register_hook` 相当の観察専用版。
+    /// （PyTorch `Tensor.register_hook` の観察専用版。
     /// 設計記録 `docs/autodiff-forward-backward-hooks-design.md` §5.2・§7・§14.2）。
     ///
-    /// hook は `backward`／`backward_accumulate`／`backward_with_resident`／
-    /// `backward_create_graph`（1 階）の逆走査で、`var` のノードの確定勾配を
-    /// 受けて `grad::vjp` の直前に呼ばれる。同一ノードの複数 hook は登録順
-    /// （FIFO）、ノード間は `NodeId` 降順。hook が `Err` を返すとその時点で
-    /// 打ち切られ、同じ `Err` が `backward` の戻り値になる。hook は勾配を
-    /// 書き換えられず、登録の有無で勾配は bit 完全一致する。`'static` 境界により
-    /// `&Tape`／`Var` を捕捉できない（再入防止）。
+    /// hook は `backward`／`backward_accumulate`／`backward_with_resident`／`backward_create_graph`（1 階）の
+    /// 逆走査で、`var` のノードの確定勾配を受けて `grad::vjp` の直前に呼ばれる。同一ノードの複数 hook は
+    /// 登録順（FIFO）、ノード間は `NodeId` 降順。hook が `Err` を返すとその時点で打ち切られ、同じ `Err` が
+    /// `backward` の戻り値になる。hook は勾配を書き換えられず、登録の有無で勾配は bit 完全一致する。
+    /// `'static` 境界により `&Tape`／`Var` を捕捉できない（再入防止）。
     ///
     /// # Errors
     ///
@@ -3511,22 +3483,18 @@ impl Tape {
     /// （forward 直後の解放で空けたメモリを、backward が再計算した後にもう一度空ける。
     /// `docs/autodiff-checkpoint-design.md` §3.1 点 4）。
     ///
-    /// **`id == lo` を境界に使える理由**: `backward_impl` はノード ID
-    /// 降順に単一パスで走査するため、`id == lo` を処理し終えた時点で
-    /// `[lo, output)` 内のどのノードも二度と読まれない（DAG の
-    /// トポロジカル順序上、ID が `lo` 未満のノードが `[lo, output)` 内の
-    /// ノードへ依存することはあり得ない）。
+    /// **`id == lo` を境界に使える理由**: `backward_impl` はノード ID 降順に単一パスで走査するため、
+    /// `id == lo` を処理し終えた時点で `[lo, output)` 内のどのノードも二度と読まれない
+    /// （ID が `lo` 未満のノードが `[lo, output)` 内のノードへ依存することはトポロジカル順序上あり得ない）。
     ///
-    /// `nodes` は呼び出し元（`backward_impl`）が同一反復内で既に
-    /// 不変借用（`Ref`）を drop 済みであることを前提に `borrow_mut()`
-    /// する契約（`backward_impl` のループ構造 doc 参照）。
+    /// `nodes` は呼び出し元（`backward_impl`）が同一反復内で既に不変借用（`Ref`）を drop 済みであることを
+    /// 前提に借用する契約（`backward_impl` のループ構造 doc 参照）。
     ///
     /// **`try_borrow_mut` を使う理由**: 上記契約は `backward_impl` 自身の借用規律には従うが、
     /// `Tape::backward` の呼び出し元が `loss.value()`（`Ref<'_, Tensor<f32>>`）を保持したまま
-    /// `tape.backward(&loss)` を呼ぶケースまでは防げない（`register_checkpoint` が `try_borrow_mut`
-    /// で対処している外部借用と同じ問題）。`borrow_mut()` だとこのケースで実行時 panic するため、
-    /// `.claude/rules/coding-rust.md` の本番経路 panic 禁止方針に従い `try_borrow_mut` で失敗を検出し、
-    /// 型付きエラーとして呼び出し元（`backward_impl`）へ伝播する。
+    /// `tape.backward(&loss)` を呼ぶケースまでは防げない（`register_checkpoint` が対処している外部借用と同じ）。
+    /// `borrow_mut()` だとこのケースで実行時 panic するため、`.claude/rules/coding-rust.md` の本番経路 panic
+    /// 禁止方針に従い `try_borrow_mut` で失敗を検出し、型付きエラーとして呼び出し元へ伝播する。
     pub(crate) fn release_checkpoints_ending_at(&self, id: usize) -> Result<(), AutodiffError> {
         // `lo == id` の区間だけを索引から直接取得する（平均 O(1)。上記 `checkpoints` フィールド doc
         // 「索引化の理由」参照）。
@@ -3865,24 +3833,20 @@ impl Tape {
 /// `leaf_count == 0`）を返す。呼び出し元（[`materialize_fallible`]／[`materialize_non_fallible`]）は
 /// この場合 `run_fused`/フォールバックを試みる前に早期リターンする。
 ///
-/// - 非巡回性: NodeId の単調増加が保証する（`docs/fusion-graph-design.md` §3.5.1「走査順が既に発生順
-///   トポロジカル順であること」）。`id.0` から `0` へ向けた降順の線形スキャンだけで、参照済みノードを
-///   それより手前で必ず処理し終えている。
+/// - 非巡回性: NodeId の単調増加が保証する（同 §3.5.1「走査順が既に発生順トポロジカル順」）。
+///   `id.0` から `0` へ向けた降順の線形スキャンだけで、参照済みノードをそれより手前で必ず処理し終えている。
 /// - 連鎖長上限は push 時点で適用済み: `Tape::push_lazy` が新規ノードの `lazy_chain_size`
-///   （[`Tape::effective_subtree_size`]。未実体化入力の総和 + 1）を計算し、`MAX_FUSED_CHAIN_LEN`
-///   （= 6）に到達した時点で呼び出し元（`Var::add`/`mul`/`relu`/`exp`/`tanh`）がそのノードをその場で
-///   自己実体化する（層 1／層 2。`var.rs` 参照）。
+///   （[`Tape::effective_subtree_size`]。未実体化入力の総和 + 1）を計算し、`MAX_FUSED_CHAIN_LEN`（= 6）に
+///   到達した時点で呼び出し元（`Var::add`/`mul`/`relu`/`exp`/`tanh`）がそのノードをその場で自己実体化する
+///   （層 1／層 2。`var.rs` 参照）。
 /// - 二項演算（`add`/`mul`）は push 前の fan-in 事前実体化も必須（[`Tape::pre_materialize_for_binary_merge`]）:
-///   push 後の自己実体化だけでは、2 本の未実体化枝を 1 回の演算で合流させた結果 `interior` が単独で
-///   `MAX_FUSED_CHAIN_LEN` を超えるケースを防げない（例: `lazy_chain_size` 3 の枝を 2 本 `add` で
-///   結合すると、push 後に自己実体化しても集める interior は既に 7 ノード）。そのため `Var::add`/`mul` は
-///   `push_lazy` の前に「合流後サイズが上限を超えるなら大きい方の枝を先に実体化する」ことで、push 時点で
-///   常に `lazy_chain_size ≤ MAX_FUSED_CHAIN_LEN` に収める。
-/// - 上記 2 段の適用により、本関数が呼ばれた時点で `id` を起点とする未実体化 elementwise 連結成分
-///   （`interior`）の distinct ノード数は常に `lazy_chain_size`（したがって `MAX_FUSED_CHAIN_LEN`）以下で
-///   有界であり（diamond 型 DAG の重複カウントは上限判定を安全側〈早期実体化〉に倒すのみで上界を
-///   破らない）、下記 `node_index` の線形探索（interior 数 n に対し構築コスト O(n²)）も定数上限で
-///   有界化されている。
+///   push 後の自己実体化だけでは、2 本の未実体化枝を合流させた結果 `interior` が単独で
+///   `MAX_FUSED_CHAIN_LEN` を超えるケース（例: `lazy_chain_size` 3 の枝 2 本を `add` で結合すると
+///   interior は既に 7 ノード）を防げない。`Var::add`/`mul` は `push_lazy` の前に、合流後サイズが上限を超えるなら大きい方の枝を先に実体化し、
+///   push 時点で常に `lazy_chain_size ≤ MAX_FUSED_CHAIN_LEN` に収める。
+/// - 上記 2 段により、`id` を起点とする未実体化 elementwise 連結成分（`interior`）の distinct ノード数は
+///   常に `MAX_FUSED_CHAIN_LEN` 以下で有界（diamond 型 DAG の重複カウントは早期実体化の側に倒すだけで
+///   上界を破らない）。下記 `node_index` の線形探索（構築コスト O(n²)）も定数上限で有界。
 fn build_lazy_plan(
     nodes: &[TapeNode],
     backend_ops: &dyn BackendOps,
@@ -4015,29 +3979,24 @@ fn build_lazy_plan(
     Ok((plan, leaves, id))
 }
 
-/// activation checkpointing（イシュー #1624）: 区間 `[lo, output)`
-/// （`output` 自身は含めない）に含まれる [`Op::is_checkpoint_eligible`]
-/// なノードの forward 値を解放し（`OnceCell::take`）、`recompute` フラグ
-/// を立てる。[`Tape::register_checkpoint`]（forward 直後の初回解放）と
-/// [`Tape::release_checkpoints_ending_at`]（backward の再解放）の両方
-/// から呼ばれる共通ロジック。
+/// activation checkpointing: 区間 `[lo, output)`（`output` 自身は含めない）に含まれる
+/// [`Op::is_checkpoint_eligible`] なノードの forward 値を解放し（`OnceCell::take`）、`recompute` フラグを
+/// 立てる。[`Tape::register_checkpoint`]（forward 直後の初回解放）と
+/// [`Tape::release_checkpoints_ending_at`]（backward の再解放）の共通ロジック。
 ///
-/// **呼び出し契約**: 呼び出し時点で他に生存する `Ref`/`RefMut` が
-/// ないこと（呼び出し元がそれぞれ `try_borrow_mut`／`borrow_mut` で
-/// 排他アクセスを確保してから渡す）。
+/// **呼び出し契約**: 呼び出し時点で他に生存する `Ref`/`RefMut` がないこと（呼び出し元がそれぞれ
+/// `try_borrow_mut`／`borrow_mut` で排他アクセスを確保してから渡す）。
 ///
-/// 既に解放済み（`value.get().is_none()` かつ `recompute == true`）の
-/// ノードへ再度呼んでも副作用はない（`OnceCell::take` は空なら
-/// `None` を返すのみ）——`checkpoint_from` の入れ子区間（内側区間が
-/// 先に解放したノードを外側区間が再度走査する場合）を単純に許容する。
+/// 既に解放済み（`value.get().is_none()` かつ `recompute == true`）のノードへ再度呼んでも副作用はない
+/// （`OnceCell::take` は空なら `None` を返すのみ）。`checkpoint_from` の入れ子区間で外側区間が
+/// 内側区間の解放済みノードを再走査する場合を許容する。
 ///
 /// **`TapeNode::fp32_strict` による除外**: `Op::MatMul` は `is_checkpoint_eligible() == true` だが、
 /// `fp32_strict` が立っているノード（`Var::matmul_fp32_strict` で forward 値を計算した `Op::MatMul`）は
-/// 解放対象から除外する。`Op::MatMul` variant 自体は forward 精度の情報を持たないため、解放して
-/// `recompute` フラグを立てると再計算時に必ず非厳密な `matmul_forward`（`recompute_value` の
-/// `Op::MatMul` 分岐。`ops.gemm`）が使われ、CUDA TF32 opt-in が有効な間は厳密精度契約
-/// （`Var::matmul_fp32_strict` doc 参照）が checkpoint 経由で静かに破られる。解放しないことで
-/// 該当ノードの値は常に厳密精度のまま保持され、`recompute_fallible`／`recompute_infallible` が
+/// 解放対象から除外する。`Op::MatMul` 自体は forward 精度の情報を持たないため、解放すると再計算時に必ず
+/// 非厳密な `matmul_forward`（`recompute_value` の `Op::MatMul` 分岐。`ops.gemm`）が使われ、CUDA TF32
+/// opt-in が有効な間は厳密精度契約（`Var::matmul_fp32_strict` doc 参照）が checkpoint 経由で静かに破られる。
+/// 解放しないことで値は常に厳密精度のまま保持され、`recompute_fallible`／`recompute_infallible` が
 /// このノードを再計算する経路へは到達しない。
 fn release_checkpoint_region(nodes: &mut [TapeNode], lo: usize, output: usize) {
     for node in nodes.iter_mut().take(output).skip(lo) {
@@ -4152,23 +4111,19 @@ fn recompute_memo_get(
 /// （burn-autodiff の `retro_forward` 相当を、view 限定から `Op::is_checkpoint_eligible()` な eager
 /// ノード全般へ一般化したもの。`docs/autodiff-checkpoint-design.md` §3.4）。
 ///
-/// - forward と bit 同一である理由: 各分岐は `Var::matmul`／`sigmoid`／`sum`／`max`（`var.rs`）が
-///   forward 時に呼ぶのと同じ `ops`／`eval` メソッド呼び出しをそのまま再現する（同一 CPU BLIS／CUDA／
-///   Metal カーネル・同一 FMA 契約。`.claude/rules/coding-rust.md`）ため、再計算値は初回計算値と bit 同一。
-/// - 反復走査: Rust の呼び出しスタックを使う再帰だと、`memo` は共有祖先の重複計算を防ぐだけで再帰深さを
-///   抑えないため、checkpoint 区間内の深い祖先鎖（例: 小さいテンソルへの `sigmoid` を数万段連鎖）で
-///   スタックサイズを超えてプロセスが abort する（型付きエラーにも変換できない）。ヒープ確保の明示的な
-///   作業スタック（[`RecomputeFrame`]）による反復的な post-order 走査とし、再帰深さは常に定数。
-/// - 走査の終端: `push_view`／checkpoint 解放のいずれも「入力は呼び出し時点で実体化済み、または同じく
-///   この経路で再導出可能」を前提にする（`push_view` の事前実体化契約・`Op::is_checkpoint_eligible()` が
-///   入力ノードを含む区間全体を走査する構造）。両条件が破られる（非適格な Op が未実体化のまま到達する）
-///   のは真の契約違反であり、`Err` として呼び出し元（[`recompute_infallible`]）へ吸収させる。
-/// - poison: `TapeNode::recompute_failed` が立っているノードのキャッシュ済み値は「正しい実体化結果」
-///   として信頼せず `Err` を返す（`poisoned_err` 参照）。
-/// - memo: checkpoint 区間内の DAG が共有祖先を持つ場合（例: `h = h.matmul(&h)` を n 回繰り返す構造）、
-///   `memo` なしでは共有部分木の再計算回数が段数に対して指数的（O(2^n) の GEMM 再計算）になる。`memo` に
-///   一度計算した `NodeId` を記録し、同一 `recompute_value` 呼び出し木の中では各ノードを高々 1 回しか
-///   再計算しない（`Visit` フレームの冒頭で `memo` を検査し、解決済みなら子の push・計算をスキップ）。
+/// - bit 同一: 各分岐は `Var::matmul`／`sigmoid`／`sum`／`max`（`var.rs`）が forward 時に呼ぶのと同じ
+///   `ops`／`eval` メソッド呼び出しを再現する（同一 CPU BLIS／CUDA／Metal カーネル・同一 FMA 契約。`.claude/rules/coding-rust.md`）。
+/// - 反復走査: 再帰だと `memo` は共有祖先の重複計算しか防がず、深い祖先鎖（例: `sigmoid` を数万段連鎖）で
+///   スタックを超えて abort する（型付きエラーにも変換できない）。明示的な作業スタック
+///   （[`RecomputeFrame`]）による post-order 走査とし、再帰深さは常に定数。
+/// - 走査の終端: `push_view` の事前実体化契約と `Op::is_checkpoint_eligible()` の区間走査により、
+///   入力は実体化済みか同じ経路で再導出可能であることを前提にする。破られる（非適格な Op が未実体化のまま到達する）のは
+///   真の契約違反で、`Err` として呼び出し元（[`recompute_infallible`]）へ吸収させる。
+/// - poison: `TapeNode::recompute_failed` が立っているノードのキャッシュ済み値は信頼せず `Err` を返す
+///   （`poisoned_err` 参照）。
+/// - memo: DAG が共有祖先を持つ場合（例: `h = h.matmul(&h)` を n 回）、`memo` なしだと再計算回数が
+///   O(2^n) になる。一度計算した `NodeId` を記録し、同一 `recompute_value` 呼び出し木では各ノードを
+///   高々 1 回しか再計算しない（`Visit` フレームの冒頭で検査し、解決済みなら子の push・計算をスキップ）。
 fn recompute_value(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
@@ -4408,22 +4363,16 @@ fn recompute_fallible(
 /// - `id` 自身をキャッシュしない（`recompute_fallible` との違い）: `materialize_non_fallible` の
 ///   `get_or_init` クロージャから同じ `id` に対して呼ばれるため、ここで `id` 自身の `OnceCell` へ
 ///   触れると reentrant init panic になる（`recompute_fallible` doc 参照）。`lazy_leaf_value` から
-///   異なる（祖先）`id` に対して呼ばれる経路はこの制約と無関係だが、実装を一本化するため同じ
-///   非キャッシュ契約を適用する。
-/// - poison 記録: `recompute_value` からの `Err` は「構造的な view 不変条件違反」（本来あり得ない
-///   契約違反）と「真のバックエンド実行失敗」（shape 不整合・カーネル起動失敗等。checkpoint 解放済み
-///   ノードの再計算では現実に起こりうる）を区別しない一つの経路だが、いずれも `id`
-///   （`materialize_non_fallible` の `get_or_init` が埋めようとしているノード自身）の
-///   `TapeNode::recompute_failed` を `true` にする。層 2 は契約どおり `Tensor<f32>`
-///   （ゼロ埋め）を返しつつ汚染の事実を記録し、以後 [`materialize_fallible`]（層 1）がこのノードを
+///   異なる（祖先）`id` で呼ばれる経路には無関係だが、実装を一本化するため同じ非キャッシュ契約を適用する。
+/// - poison 記録: `recompute_value` からの `Err` は、構造的な view 不変条件違反と、真のバックエンド
+///   実行失敗（shape 不整合・カーネル起動失敗等。checkpoint 解放済みノードの再計算では現実に起こりうる）を
+///   区別せず、いずれも `id` の `TapeNode::recompute_failed` を `true` にする。層 2 は契約どおり
+///   `Tensor<f32>`（ゼロ埋め）を返しつつ汚染を記録し、以後 [`materialize_fallible`]（層 1）がこのノードを
 ///   読む前に `recompute_failed` を検査して、汚染済みなら `Err` として伝播する
 ///   （層 2 だけでは検出できない誤りを `Tape::backward` 経由で確実に検出可能にする）。
-/// - `debug_assert!` を使わない理由: checkpoint 解放済みノードの再計算失敗は現実のバックエンド
-///   実行失敗として普通に起こりうる。`debug_assert!(false)` を残すとテスト・debug ビルドで
-///   この正常系フォールバック（poison 記録 + ゼロ埋め）自体が panic し、poison 契約を exercise
-///   できない。真の契約違反（`push_view`／`is_checkpoint_eligible` の前提が破られる等）は
-///   `recompute_value` 自身が `AutodiffError::Backward` にメッセージを残すため、ここでの
-///   `debug_assert!` は情報の重複になる。
+/// - `debug_assert!` を使わない理由: 再計算失敗は正常系として起こりうるため、残すと debug ビルドで
+///   poison 記録 + ゼロ埋めのフォールバック自体が panic し poison 契約を exercise できない。
+///   真の契約違反は `recompute_value` 自身が `AutodiffError::Backward` にメッセージを残すため重複になる。
 fn recompute_infallible(nodes: &[TapeNode], ops: &dyn BackendOps, id: NodeId) -> Tensor<f32> {
     let mut memo = std::collections::HashMap::new();
     recompute_value(nodes, ops, id, &mut memo).unwrap_or_else(|_| {
@@ -4585,9 +4534,8 @@ fn value_of(
     }
 }
 
-/// 層 1（fallible 境界）: 後続の fallible `Var` 演算（`matmul`/`sum`/
-/// `max`）・`Tape::backward` が forward 記録済みの未実体化ノードを
-/// 読み出す際に**必ず**使用する（`docs/fusion-graph-design.md` §3.5.2）。
+/// 層 1（fallible 境界）: 後続の fallible `Var` 演算（`matmul`/`sum`/`max`）・`Tape::backward` が
+/// forward 記録済みの未実体化ノードを読み出す際に**必ず**使用する（`docs/fusion-graph-design.md` §3.5.2）。
 /// `Var::value`（層 2）は本関数を呼ばない。
 ///
 /// `run_fused` の失敗のうち `BackendError::Unsupported`（能力不足）と `BackendError::ShapeMismatch`
@@ -4599,17 +4547,13 @@ fn value_of(
 /// （`[N,M] + [M]` の bias add 等）も leaf shape を検査せず `FusionPlan` 化し、`run_fused` 実装
 /// （`backend-cpu::run_fused_elementwise` 等）が「全 leaf と出力の shape が同一」という契約を検査して
 /// `ShapeMismatch` を返すことが正当に起こりうる。これは `FusionPlan` 自体の shape 不整合ではなく
-/// （各ノードの shape は `Var::add`/`mul` が構築時に `broadcast_shape` で検証済みで
-/// `FusionPlan::from_ops` も成功する）、「この融合バックエンドが broadcast 済み leaf の融合実行に
-/// 対応していない」ことを意味するため、`Unsupported` と区別せず同じフォールバック経路
-/// （層 2 の `materialize_non_fallible` と同じ「エラー種別を区別しない」方針）に載せる。
+/// 「この融合バックエンドが broadcast 済み leaf の融合実行に対応していない」ことを意味するため、
+/// `Unsupported` と区別せず同じフォールバック経路（層 2 の `materialize_non_fallible` と同じ方針）に載せる。
 ///
-/// 実体化が完了したら実体化を要求した対象ノード自身の `OnceCell` にのみ
-/// `set()` する（連鎖の途中ノードの `OnceCell` は空のまま残す。融合の
-/// 利得〈中間 `Tensor` 実体化の除去〉を保つため）。`OnceCell::set` の
-/// `Err`（fan-out に伴う二重到達）は通常分岐として扱い、`get()` で
-/// 読み直した既存値を正として使う（`panic!`／`unwrap()`／`expect()` は
-/// いずれも使わない）。
+/// 実体化が完了したら実体化を要求した対象ノード自身の `OnceCell` にのみ `set()` する（連鎖の途中ノードは
+/// 空のまま残し、融合の利得〈中間 `Tensor` 実体化の除去〉を保つ）。`OnceCell::set` の `Err`（fan-out に
+/// 伴う二重到達）は通常分岐として扱い、`get()` で読み直した既存値を正とする
+/// （`panic!`／`unwrap()`／`expect()` はいずれも使わない）。
 pub(crate) fn materialize_fallible<'a>(
     nodes: &'a [TapeNode],
     ops: &dyn BackendOps,

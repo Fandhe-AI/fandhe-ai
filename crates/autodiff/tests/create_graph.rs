@@ -1,31 +1,24 @@
-//! 子テープ方式 `create_graph`（`Tape::backward_create_graph`。イシュー
-//! #1942・#1943）の受け入れ条件を直接検証する統合テスト。
+//! 子テープ方式 `create_graph`（`Tape::backward_create_graph`）の受け入れ条件を直接検証する統合テスト。
 //!
-//! - elementwise／sum 系 Op（`Add`／`Mul`／`Relu`／`Exp`／`Tanh`／
-//!   `Sigmoid`／`Sum`／`Mean`／`Reshape`／`BroadcastTo`）・`MatMul`
-//!   （rank 2 × rank 2 限定。#1943）の二階微分が、独立な有限差分
-//!   （1 階解析勾配 `Tape::backward` を中央差分した数値 Hessian）と
-//!   REQ-2 統一複合判定内で一致することを確認する（`common::
-//!   req2_close`）。
-//! - 代表的な合成関数（`x^3`・`tanh`・`sigmoid`・`relu(x)*x`・matmul の
-//!   二次形式・Linear〈`MatMul`→`Add` bias〉）の対角 Hessian を手計算の
-//!   閉形式と突合する。
-//! - 小型 MLP（`Linear`→`tanh`→`Linear`）の HVP（ヘッセ・ベクトル積）を
-//!   `create_graph` を経由しない独立な方向微分の中央差分と突合する。
-//! - `BatchNorm`（train／eval。#3079）の二階微分を有限差分・独立合成・3 段の
-//!   overflow 回帰ベクトルで確認する（running stats が二重更新されないことも含む）。
-//! - `create_graph` を使わない既定経路（`Tape::backward`）が
-//!   `backward_create_graph` 呼び出しの前後で bit 同一のまま不変である
-//!   ことを確認する（受入基準 2）。
-//! - fail-closed 契約（未対応 Op・rank≥3 の `MatMul`・fused `LinearAct`・
-//!   同一テープ・非空子テープ・checkpoint 済み親テープ・非追跡 loss・
-//!   クロステープ・`GradientTrackingDisabled`）を確認する。入口検査 7
-//!   （`validate_ancestors`）が `child` へ一切書き込む前に判定すること
-//!   （拒否時 `child.is_empty()` が保たれること）も併せて固定する。
+//! - elementwise／sum 系 Op（`Add`／`Mul`／`Relu`／`Exp`／`Tanh`／`Sigmoid`／`Sum`／`Mean`／`Reshape`／
+//!   `BroadcastTo`）・`MatMul`（rank 2 × rank 2 限定）の二階微分が、独立な有限差分
+//!   （1 階解析勾配 `Tape::backward` を中央差分した数値 Hessian）と REQ-2 統一複合判定内で一致することを
+//!   確認する（`common::req2_close`）。
+//! - 代表的な合成関数（`x^3`・`tanh`・`sigmoid`・`relu(x)*x`・matmul の二次形式・Linear〈`MatMul`→`Add` bias〉）の
+//!   対角 Hessian を手計算の閉形式と突合する。
+//! - 小型 MLP（`Linear`→`tanh`→`Linear`）の HVP（ヘッセ・ベクトル積）を `create_graph` を経由しない
+//!   独立な方向微分の中央差分と突合する。
+//! - `BatchNorm`（train／eval）の二階微分を有限差分・独立合成・3 段の overflow 回帰ベクトルで確認する
+//!   （running stats が二重更新されないことも含む）。
+//! - `create_graph` を使わない既定経路（`Tape::backward`）が `backward_create_graph` 呼び出しの前後で
+//!   bit 同一のまま不変であることを確認する（受入基準 2）。
+//! - fail-closed 契約（未対応 Op・rank≥3 の `MatMul`・fused `LinearAct`・同一テープ・非空子テープ・
+//!   checkpoint 済み親テープ・非追跡 loss・クロステープ・`GradientTrackingDisabled`）を確認する。入口検査 7
+//!   （`validate_ancestors`）が `child` へ一切書き込む前に判定すること（拒否時 `child.is_empty()` が保たれること）も
+//!   併せて固定する。
 //!
-//! 数値方式の bit 同一は主張しない（`create_graph.rs` モジュール doc
-//! 参照）——正しさは本ファイルの有限差分突合・閉形式突合のみを根拠と
-//! する。
+//! 数値方式の bit 同一は主張しない（`create_graph.rs` モジュール doc 参照）——正しさは本ファイルの
+//! 有限差分突合・閉形式突合のみを根拠とする。
 
 // 本ファイルの Hessian 添字ループは `hessian[j][i]` のような 2 次元
 // 添字書き込み・`analytic[j][i]` の対称性検査など、`i`／`j` 自身を
@@ -343,15 +336,10 @@ fn hessian_broadcast_add_is_zero() {
 }
 
 // --- 6b. Mul の broadcast 縮約が桁落ちを伴う場合に 1 階 VJP
-//         （`grad.rs::reduce_to_shape`。f32 逐次和）と数値的に一致する
-//         ことを確認する回帰テスト（codex-review 指摘・PR #1998）。
-//         `reduce_to`（`create_graph.rs`）が `Var::sum_dims`〈CPU
-//         `sum` の f64 アキュムレータ縮約〉を使っていた当初実装では、
-//         `c = [1e8, 1, -1e8]` のように桁落ちを伴う broadcast 入力で
-//         1 階勾配（f32 逐次和: `(1e8+1)-1e8` は `1e8+1` が丸めで
-//         `1e8` のまま変わらず結果 `0.0`）と 2 階側の縮約（f64 で
-//         先に総和してから 1 回丸め: 結果 `1.0`）が乖離し、REQ-2
-//         統一複合判定を満たさなかった。
+//         （`grad.rs::reduce_to_shape`。f32 逐次和）と数値的に一致することを確認する。
+//         `reduce_to`（`create_graph.rs`）が f32 逐次和を再現しないと、`c = [1e8, 1, -1e8]` のような
+//         桁落ちを伴う broadcast 入力で 1 階勾配（f32 逐次和: `(1e8+1)-1e8` は丸めで `0.0`）と
+//         2 階側の縮約（f64 で先に総和してから 1 回丸め: `1.0`）が乖離し、REQ-2 統一複合判定を満たさない。
 
 fn build_broadcast_mul_cancellation<'t>(
     tape: &'t Tape,
@@ -395,17 +383,12 @@ fn create_graph_reduce_to_matches_first_order_under_cancellation() {
 }
 
 // --- 6c. Op::Add の bias パターン（`upstream: [m, n]` → `[n]`／
-//         `[1, n]` の行方向縮約）が 1 階 VJP（`grad.rs::
-//         reduce_bias_grad`。f64 相当のアキュムレータ。2026-09-12
-//         ユーザー承認・`.claude/rules/coding-rust.md` の勾配長軸縮約
-//         契約）と数値的に一致することを確認する回帰テスト（codex-review
-//         指摘・PR #1998）。`reduce_bias_grad_var` を追加する前は
-//         `Op::Add` の bias パターンにも一様に `reduce_to`（f32 逐次和）
-//         を適用していたため、桁落ちを伴う入力で符号レベルの不一致が
-//         生じた: `x: [3, 1]`・`b: [1]`・`c = [1e8, 1, -1e8]: [3, 1]`
-//         に対する `loss = ((x + b) * c).sum()` で `b` の 1 階勾配は
-//         `1.0` だが旧 `reduce_to`（f32 逐次和。`(1e8+1)-1e8` が丸めで
-//         `0.0` になる）は `0.0` を返していた。
+//         `[1, n]` の行方向縮約）が 1 階 VJP（`grad.rs::reduce_bias_grad`。
+//         f64 相当のアキュムレータ。`.claude/rules/coding-rust.md` の勾配長軸縮約契約）と
+//         数値的に一致することを確認する。`Op::Add` の bias パターンに f32 逐次和の `reduce_to` を
+//         適用すると桁落ちで符号レベルの不一致が生じる: `x: [3, 1]`・`b: [1]`・
+//         `c = [1e8, 1, -1e8]: [3, 1]` に対する `loss = ((x + b) * c).sum()` で `b` の
+//         1 階勾配は `1.0` だが、f32 逐次和（`(1e8+1)-1e8` が丸めで `0.0`）は `0.0` を返す。
 
 #[test]
 fn create_graph_bias_pattern_add_matches_first_order_under_cancellation() {
@@ -443,14 +426,10 @@ fn create_graph_bias_pattern_add_matches_first_order_under_cancellation() {
 
 // --- 6d. `reduce_to`（`Op::BroadcastTo` の VJP 経路）がゼロ長軸
 //         （縮約対象の要素数が 0 の合法な空テンソル）を
-//         `NarrowOutOfBounds` で失敗せずゼロ勾配として処理できることを
-//         確認する回帰テスト（codex-review 指摘・PR #1998。P2）。
-//         `x: [3]` を `broadcast_to(&[0, 3])` した結果を縮約する場合、
-//         旧 `reduce_to` は `axis_len == 0` でも無条件に
-//         `Var::narrow(axis, 0, 1)` を呼んでいたため
-//         `ShapeError::NarrowOutOfBounds` になっていた。1 階 VJP
-//         （`grad.rs::reduce_to_shape`）は縮約ループが 0 回実行される
-//         ためゼロ初期化された結果をそのまま返す。
+//         `NarrowOutOfBounds` で失敗せずゼロ勾配として処理できることを確認する。
+//         `x: [3]` を `broadcast_to(&[0, 3])` した結果を縮約する場合、`axis_len == 0` では
+//         `Var::narrow(axis, 0, 1)` を呼ばない。1 階 VJP（`grad.rs::reduce_to_shape`）は
+//         縮約ループが 0 回実行されるためゼロ初期化された結果をそのまま返す。
 
 #[test]
 fn create_graph_reduce_to_handles_zero_length_axis() {
@@ -1246,8 +1225,7 @@ fn create_graph_rejects_cross_tape_loss() {
     assert!(matches!(err, AutodiffError::TapeMismatch));
 }
 
-// --- checkpoint との相互作用（codex-review 指摘。PR #2003・イシュー
-//     #1943） ---------------------------------------------------------
+// --- checkpoint との相互作用 ---------------------------------------
 
 /// [`common::NaiveOps`] に薄い計装をかける `BackendOps` ラッパー。
 /// `gemm`（非厳密）と `gemm_fp32_strict`（厳密）の呼び出し回数を
@@ -1346,29 +1324,19 @@ impl fandhe_ai_tensor_core::BackendOps for GemmPathCountingOps {
     }
 }
 
-/// **P1 是正の回帰**（codex-review 指摘。PR #2003）: `create_graph` の
-/// 子テープ上で `Op::MatMul` VJP（`build_cgrads` が `Var::
-/// matmul_fp32_strict` で記録する `da`／`db`）から作った `Var` を
-/// `Var::checkpoint_from` で checkpoint 区間の外側入力にしても、
-/// 後続の `Tape::backward` が非厳密な `matmul_forward`（`ops.gemm`）
-/// で再計算しない（＝解放対象から除外される）ことを確認する。
+/// `create_graph` の子テープ上で `Op::MatMul` VJP（`build_cgrads` が `Var::matmul_fp32_strict` で記録する
+/// `da`／`db`）から作った `Var` を `Var::checkpoint_from` で checkpoint 区間の外側入力にしても、後続の
+/// `Tape::backward` が非厳密な `matmul_forward`（`ops.gemm`）で再計算しない（＝解放対象から除外される）
+/// ことを確認する。
 ///
-/// **シナリオ（指摘本文と同型）**: `y = x.matmul(&w)`・
-/// `loss = sum(y*y)` から `create_graph` で子テープ上の `db`
-/// （`gw = cg.grad(&w)`）を得たうえで、`h = gw.mul(&gw)?.sum(None)?`
-/// を構築し `h.checkpoint_from(&[])`（区間 `[0, h)`。`gw` を含む）を
-/// 呼ぶ。この時点で `is_checkpoint_eligible() == true` な `Op::MatMul`
-/// はそのままでは解放対象になるが、`gw` の `TapeNode::fp32_strict` が
-/// 立っているため実際には解放されない（`release_checkpoint_region`
-/// doc 参照）。続けて `child.backward(&h)` を呼ぶと、`Op::Mul` の VJP
-/// （`grad.rs`）が `gw` の値を `materialize_fallible` で読むが、値が
-/// 解放されていなければ再計算（`recompute_value` の `Op::MatMul` 分岐。
-/// 常に非厳密な `matmul_forward`／`ops.gemm` を使う）は一切発生しない
-/// ——子テープの `Op::MatMul` は本テストを通じて `matmul_fp32_strict`
-/// でしか作られないため、`gemm_calls`（非厳密カウンタ）が 0 のまま
-/// なら「非厳密経路が一度も使われなかった」ことの直接証拠になる
-/// （修正前は checkpoint 解放 → `child.backward` の再計算で `gemm_
-/// calls` が 1 以上へ増加し、本テストは失敗していたはずである）。
+/// **シナリオ**: `y = x.matmul(&w)`・`loss = sum(y*y)` から `create_graph` で子テープ上の `db`
+/// （`gw = cg.grad(&w)`）を得たうえで、`h = gw.mul(&gw)?.sum(None)?` を構築し `h.checkpoint_from(&[])`
+/// （区間 `[0, h)`。`gw` を含む）を呼ぶ。`is_checkpoint_eligible() == true` な `Op::MatMul` は本来解放対象だが、
+/// `gw` の `TapeNode::fp32_strict` が立っているため解放されない（`release_checkpoint_region` doc 参照）。
+/// 続く `child.backward(&h)` で `Op::Mul` の VJP が `gw` の値を `materialize_fallible` で読んでも、
+/// 再計算（`recompute_value` の `Op::MatMul` 分岐。常に非厳密な `ops.gemm`）は発生しない。子テープの
+/// `Op::MatMul` は本テストでは `matmul_fp32_strict` でしか作られないため、`gemm_calls`（非厳密カウンタ）が
+/// 0 のままなら非厳密経路が一度も使われなかった直接証拠になる。
 #[test]
 fn create_graph_matmul_fp32_strict_grad_survives_checkpoint_release() {
     use std::sync::Arc;
@@ -1554,36 +1522,23 @@ impl fandhe_ai_tensor_core::BackendOps for WrongNonStrictOps {
     }
 }
 
-/// PR #2003 codex-review 指摘（threadId `PRRT_kwDOTuUCJc6jRs6Z`）の
-/// 再現テスト: `create_graph` を 2 段重ねた三階微分相当の経路
-/// （`tape.backward_create_graph` → `child.backward_create_graph`）で、
-/// 2 段目の [`build_mirror`]（`create_graph.rs`。非公開関数のため直接
-/// 呼べず本テストは公開 API 経由で間接検証する）が 1 段目の
-/// `build_cgrads` が `Var::matmul_fp32_strict` で記録した `gx`
-/// （`Op::MatMul`。`TapeNode::fp32_strict == true`）を再生する際、
-/// 修正前は無条件に非厳密 `Var::matmul`（`ops.gemm`）を使っていた——
-/// `fp32_strict` フラグを `replay_op` へ伝播しないため。
+/// `create_graph` を 2 段重ねた三階微分相当の経路（`tape.backward_create_graph` →
+/// `child.backward_create_graph`）で、2 段目の [`build_mirror`]（`create_graph.rs`。非公開関数のため
+/// 本テストは公開 API 経由で間接検証する）が、1 段目の `build_cgrads` が `Var::matmul_fp32_strict` で
+/// 記録した `gx`（`Op::MatMul`。`TapeNode::fp32_strict == true`）を再生する際に `fp32_strict` を保ち、
+/// 非厳密 `Var::matmul`（`ops.gemm`）へ落ちないことを確認する（`replay_op` へ `fp32_strict` を伝播する）。
 ///
-/// `w` を非追跡葉（`tape.var_no_grad`）にすることで、指摘が挙げた
-/// 「`transpose(w)` が非追跡のため `validate_ancestors` の rank 検査
-/// を通過してしまう」具体シナリオを再現する。`loss = sum(y*z)`
-/// （`z` は `y` と同形状の**別の**追跡葉。`y=x@w` に対して**線形**
-/// なので `dL/dy = z` となり、`gx`〈`x` についての勾配〉の入力
-/// （`g=z` の写し・`wᵀ` の写し）はいずれも `Op::Leaf`／非追跡葉
-/// 由来で `build_mirror` の 段 1〈キャッシュ済み値の読み出しのみ・
-/// 演算呼び出しなし〉で再生される——`loss=sum((x@w)^2)` のような
-/// 二次形式だと `dL/dy` が `y` の写し〈`Op::MatMul`。`fp32_strict ==
-/// false` が正しい非厳密ノード〉に依存してしまい、後述の
-/// [`WrongNonStrictOps`] がその**正当な**非厳密再生まで巻き込んで
-/// 壊してしまうため使えない）の勾配 `gx`（`x` について）を子テープへ
-/// 作り、`h = sum(gx)`（`gx` を「使う」だけで gx 自身の値そのものを
-/// ancestor mirror へ反映させれば十分——`Op::Sum` の VJP は `gx` の
-/// mirror 値を読まないため build_cgrads 側の寄与を持ち込まない）へ
-/// 再度 `backward_create_graph` を適用し、[`WrongNonStrictOps`] 下で
-/// `cg2.child_var(&gx)`（`build_mirror` が再生した gx の写し。VJP を
-/// 経由しない純粋な forward 値）を読み出す。孫テープの `gemm`
-/// （非厳密）は意図的に破損した値を返すため、`build_mirror` が
-/// `fp32_strict` を無視して非厳密経路へ落ちていれば写しの値が
+/// `w` を非追跡葉（`tape.var_no_grad`）にすることで、`transpose(w)` が非追跡のため `validate_ancestors` の
+/// rank 検査を通過してしまうシナリオを作る。`loss = sum(y*z)`（`z` は `y` と同形状の**別の**追跡葉）は
+/// `y=x@w` に対して**線形**で `dL/dy = z` となり、`gx`（`x` についての勾配）の入力はいずれも
+/// `Op::Leaf`／非追跡葉由来で `build_mirror` の段 1〈キャッシュ済み値の読み出しのみ〉で再生される。
+/// `loss=sum((x@w)^2)` のような二次形式だと `dL/dy` が `y` の写し〈`fp32_strict == false` が正しい非厳密
+/// ノード〉に依存し、[`WrongNonStrictOps`] がその**正当な**非厳密再生まで壊すため使えない。
+///
+/// `h = sum(gx)`（`Op::Sum` の VJP は `gx` の mirror 値を読まないため build_cgrads 側の寄与を持ち込まない）
+/// へ再度 `backward_create_graph` を適用し、[`WrongNonStrictOps`] 下で `cg2.child_var(&gx)`
+/// （`build_mirror` が再生した gx の写し。VJP を経由しない純粋な forward 値）を読み出す。孫テープの
+/// `gemm`（非厳密）は意図的に破損した値を返すため、`fp32_strict` を無視していれば写しの値が
 /// `child` 側の本来の `gx` の値と食い違う。
 #[test]
 fn create_graph_nested_build_mirror_replays_matmul_fp32_strict() {
@@ -1731,8 +1686,7 @@ fn hessian_pow_matches_finite_difference() {
 /// `a^b` 自体は `a==0` を含め全域で滑らか（多項式）——有限差分と
 /// 突合可能な形状を保ちつつ、Hessian（child tape の再 backward）が
 /// `where_cond` の不選択枝〈`log(0)=-inf`〉を通っても `NaN` を出さない
-/// ことを検査する（review 指摘 2026-09-22。修正前は `0 * (1/a) =
-/// 0 * inf = NaN` が db 成分へ混入していた）。
+/// ことを検査する（`0 * (1/a) = 0 * inf = NaN` が db 成分へ混入しないこと）。
 fn build_pow_zero_base<'t>(_tape: &'t Tape, x: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
     let a = x.narrow(0, 0, 1)?;
     let b = x.narrow(0, 1, 1)?;
@@ -2437,7 +2391,7 @@ fn conv_transpose2d_bias_grad_overflow_matches_first_order_bitwise() {
 
 /// `in=1, k=1, stride=3, padding=1, dilation=1, output_padding=2`（各軸）:
 /// `(in−1)·s + d(k−1) + 1 − 2p = −1` で base が負になるが forward は有効。
-/// create_graph が拒否せず、1 階と一致すること（Bugbot・codex P2）。
+/// create_graph が拒否せず、1 階と一致すること。
 #[test]
 fn conv_transpose2d_negative_base_output_padding_is_replayable() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -2469,8 +2423,8 @@ fn conv_transpose2d_negative_base_output_padding_is_replayable() {
         .expect("子テープ上の転置畳み込みも再生できる");
 }
 
-/// 1×1 入力・3×3 カーネル・stride 3・padding 2・output_padding 2（Bugbot の例。
-/// `(in−1)s + d(k−1) + 1 < 2p`）。
+/// 1×1 入力・3×3 カーネル・stride 3・padding 2・output_padding 2
+/// （`(in−1)s + d(k−1) + 1 < 2p`）。
 #[test]
 fn conv_transpose2d_small_input_large_padding_is_replayable() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -2793,7 +2747,7 @@ fn overflow_regression(x0: [f32; 2], w: [f32; 2], log: bool, expected_jvp: f64) 
     );
 }
 
-/// 小スケール上流勾配の回帰（codex-review 指摘・PR #3344）。
+/// 小スケール上流勾配の回帰。
 /// `x=[0,0]`・`loss = Σ log_softmax(x)² · 1e-40` では上流勾配の最大絶対値が
 /// 非正規数級になる。除算の微分係数 `1/s` が overflow して有限の
 /// Hessian が `inf`／`NaN` に汚染されないこと。
@@ -2833,7 +2787,7 @@ fn create_graph_log_softmax_large_upstream_does_not_overflow() {
     overflow_regression([0.0, 0.0], w, true, expected);
 }
 
-/// 二階の逆伝播の overflow 回帰（codex-review 指摘・PR #3344）。
+/// 二階の逆伝播の overflow 回帰。
 /// `cg.grad` の各要素を入力で微分する経路（`child.backward`）の Hessian が
 /// 有限で、f64 閉形式と相対 1e-3 以内で一致すること。
 fn large_w_softmax<'t>(tape: &'t Tape, x: &Var<'t>, w: [f32; 2]) -> Result<Var<'t>, AutodiffError> {
@@ -2890,18 +2844,16 @@ fn create_graph_log_softmax_large_upstream_second_order_is_finite() {
     assert_large_scale_hessian(true, [0.0, 0.0], [2e38, 2e38]);
 }
 
-// codex-review 指摘（PR #3344）: 確率偏り（p = [0.9, 0.1]）＋大スケールで
-// `exp` ミラーの VJP 積 `q·寄与`（≈ 5.4e38）が LogSoftmax VJP の手前で
-// overflow していた。真の Hessian は各要素約 ±5.4e37 で有限。
+// 確率偏り（p = [0.9, 0.1]）＋大スケールでも `exp` ミラーの VJP 積 `q·寄与`（≈ 5.4e38）が
+// LogSoftmax VJP の手前で overflow しない。真の Hessian は各要素約 ±5.4e37 で有限。
 #[test]
 fn create_graph_log_softmax_skewed_large_upstream_second_order_is_finite() {
     assert_large_scale_hessian(true, [9.0f32.ln(), 0.0], [3e38, 3e38]);
     assert_large_scale_hessian(true, [0.0, 9.0f32.ln()], [3e38, 3e38]);
 }
 
-// codex-review 指摘（PR #3344）: 上流勾配 `g` が入力依存（`loss = Σ y²·5e37`）
-// の場合に `mean_gs` 側へ `-s·q`（≈ 4.14e38）が逆伝播して Hessian が
-// 汚染されていた。真の Hessian は各要素約 ±1.04e38 で有限。
+// 上流勾配 `g` が入力依存（`loss = Σ y²·5e37`）でも `mean_gs` 側へ逆伝播する `-s·q`（≈ 4.14e38）で
+// Hessian が汚染されない。真の Hessian は各要素約 ±1.04e38 で有限。
 #[test]
 fn create_graph_log_softmax_input_dependent_large_upstream_hessian_is_finite() {
     fn build<'t>(tape: &'t Tape, x: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
@@ -3268,7 +3220,7 @@ fn huber_tiny_delta_then_tanh<'t>(_tape: &'t Tape, x: &Var<'t>) -> Result<Var<'t
     Ok(p.huber_loss(&q, 1e-10, Reduction::Sum)?.tanh())
 }
 
-/// 回帰（codex P1）: 線形領域の非選択二次分岐 `d / beta` が有限入力
+/// 線形領域の非選択二次分岐 `d / beta` が有限入力
 /// （pred=1e30・beta=1e-10）で inf になり、二階微分が NaN になってはならない。
 /// 本来の二階微分は 0（tanh は飽和・線形領域は区分定数勾配）。
 #[test]
@@ -3684,8 +3636,7 @@ fn mask_padding_row(h: &mut [Vec<f64>]) {
 #[test]
 fn hessian_embedding_padding_idx_matches_masked_finite_difference() {
     // 承認形（#3767 論点 4・案 B1）: 数値 Hessian（1 階勾配関数の有限差分）の行と列 p を 0 にした
-    // 参照と一致する。旧実装（Gather 再生）は列 p が非零で、このテスト構成では落ちる。
-    // tolerance は変えない。
+    // 参照と一致する。tolerance は変えない。
     let x0 = spaced(8);
     let mut numeric = finite_diff_hessian(build_embedding_padding, &x0, &[8], 1e-1);
     assert!(
@@ -4643,9 +4594,8 @@ enum BnOutcome {
 }
 
 /// 構造の中間値が f32 を超えうる入力の回帰ベクトル。受理されるものは 3 段が有限かつ一致し、
-/// 総括的な適用判定（決定記録 §28）が拒否するものは `child` が空のまま型付きエラーになる
-/// （PR #3348 のレビューで、前置スケール方式では各経路で overflow が再発したため、判定へ
-/// 置き換えた。拒否側の `[3e38,-3e38]`・巨大な上流勾配・eval の逆符号大値は以前は受理していた）。
+/// 総括的な適用判定（決定記録 §28）が拒否するものは `child` が空のまま型付きエラーになる。
+/// 拒否側は `[3e38,-3e38]`・巨大な上流勾配・eval の逆符号大値。
 #[test]
 fn batch_norm_create_graph_overflow_regression_vectors_are_finite_or_rejected() {
     let e = 1e-5f32;
@@ -4685,7 +4635,7 @@ fn batch_norm_create_graph_overflow_regression_vectors_are_finite_or_rejected() 
     accepted("const", &[2, 1], vec![1e30, 1e30], vec![1.0, 2.0], None);
     // 全ゼロ。
     accepted("zeros", &[2, 1], vec![0.0, 0.0], vec![1.0, 2.0], None);
-    // 巨大な定数入力（Codex P1）: train／eval とも構造の全段が安全域に収まる。
+    // 巨大な定数入力: train／eval とも構造の全段が安全域に収まる。
     accepted(
         "const-3e38-train",
         &[2, 1],
@@ -4829,7 +4779,7 @@ fn batch_norm_create_graph_rejects_empty_input() {
 }
 
 /// ゼロ軸を含む形状の積が overflow する `[usize::MAX, 2, 0]` でも panic せず、
-/// 型付きエラーで拒否される（形状の積ではなく `contains(&0)` で判定。Codex P1）。
+/// 型付きエラーで拒否される（形状の積ではなく `contains(&0)` で判定）。
 #[test]
 fn batch_norm_create_graph_rejects_overflowing_empty_shape() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -4851,7 +4801,7 @@ fn batch_norm_create_graph_rejects_overflowing_empty_shape() {
 }
 
 /// 巨大な定数入力（`x=mean=3e38`・`var=0`・追跡 weight=1・`loss=sum(y)`）で、
-/// `dw` を重み 1 で逆伝播しても二階勾配が有限（Codex P1。逆伝播の倍率が相殺する
+/// `dw` を重み 1 で逆伝播しても二階勾配が有限（逆伝播の倍率が相殺する
 /// 順序で掛かること）。eval の `∂dw/∂x` は `rstd = 1/√eps ≈ 316.23`。
 #[test]
 fn batch_norm_create_graph_huge_constant_input_second_order_is_finite() {
@@ -4919,11 +4869,10 @@ fn bn_zero_input_second_order(g: f32, wrt_w: bool) -> Result<Vec<f32>, AutodiffE
         .unwrap_or_default())
 }
 
-/// Codex P1 回帰（#3348）: train・`x=[0,0]`・上流 `1e38` の `cg.grad(x)`／`cg.grad(w)` の和を
-/// 子テープで逆伝播すると、前置スケール方式では復元倍率（`2^135`）や `rstd_s`・`inv_s2` が
-/// 中心化より先に掛かり二階勾配が `inf`／`NaN` になった。総括的な適用判定では dx 構造の
-/// `Σdxhat` への cotangent（`k·gs`）・dw 構造の `xhat` への cotangent（`|g|`）が `2^125` を
-/// 超えるため型付きエラーで拒否し、`child` は空へ戻る。上流を `1e30` へ下げると受理され、
+/// train・`x=[0,0]`・上流 `1e38` の `cg.grad(x)`／`cg.grad(w)` の和を子テープで逆伝播する。
+/// 総括的な適用判定では dx 構造の `Σdxhat` への cotangent（`k·gs`）・dw 構造の `xhat` への
+/// cotangent（`|g|`）が `2^125` を超えるため型付きエラーで拒否し、`child` は空へ戻る。
+/// 上流を `1e30` へ下げると受理され、
 /// 二階勾配は有限かつ真値 0 と REQ-2 判定で一致する。
 #[test]
 fn batch_norm_create_graph_train_huge_upstream_zero_input_is_rejected_or_zero() {
@@ -4939,9 +4888,8 @@ fn batch_norm_create_graph_train_huge_upstream_zero_input_is_rejected_or_zero() 
     }
 }
 
-/// Codex P1 回帰: 上流勾配 `1e20` を含む混合二階勾配 `∂dw/∂x` が有限（eval は
-/// `g·rstd ≈ 3.16e22`）。固定の前置スケール上限では単位シードしか保護できず、
-/// 上流勾配に `2^(k+p)` が先に掛かり overflow した。eval と train の両経路を検証する。
+/// 上流勾配 `1e20` を含む混合二階勾配 `∂dw/∂x` が有限（eval は `g·rstd ≈ 3.16e22`）。
+/// eval と train の両経路を検証する。
 #[test]
 fn batch_norm_create_graph_huge_constant_input_with_huge_upstream_is_finite() {
     for train in [false, true] {
@@ -4979,10 +4927,9 @@ fn batch_norm_create_graph_huge_constant_input_with_huge_upstream_is_finite() {
         }
     }
 }
-/// Codex P1 回帰（#3348）: eval・`x=mean=0`・追跡 `b=1`・`loss=sum(y²·[1e38,1e38,-1e38])` は
-/// `db` の構造（`g` の行方向和 `2e38+2e38`）が f32 を超える。前置スケール方式ではホスト値で
-/// 補正していたが、総括的な適用判定は db 構造の縮約の上界（`Σ|g| = 6e38`）を `2^125` 以上として
-/// 型付きエラーで拒否し、`child` は空へ戻る。判定を通る入力で孫テープ再生がホスト値
+/// eval・`x=mean=0`・追跡 `b=1`・`loss=sum(y²·[1e38,1e38,-1e38])` は `db` の構造（`g` の行方向和
+/// `2e38+2e38`）が f32 を超える。総括的な適用判定は db 構造の縮約の上界（`Σ|g| = 6e38`）を
+/// `2^125` 以上として型付きエラーで拒否し、`child` は空へ戻る。判定を通る入力で孫テープ再生がホスト値
 /// （1 階と bit 同一の `db`）を保つことは `tests/create_graph_batch_norm.rs` の
 /// `host_db_value_is_kept_in_grandchild_replay` が確かめる。
 #[test]
