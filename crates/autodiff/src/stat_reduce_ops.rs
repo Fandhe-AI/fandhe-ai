@@ -1,44 +1,27 @@
-//! `median`・`kthvalue`・`quantile`・`nanmean`・`nansum` の自由関数（イシュー
-//! #2637・親 #2625「Phase 4」・ルート #2499）。
+//! `median`・`kthvalue`・`quantile`・`nanmean`・`nansum` の自由関数。
 //!
-//! **facade 非公開（保留）**: 公開形（`Var::median` 等の委譲メソッドと引数型
-//! `QuantileInterpolation` の再エクスポート）は未承認で、承認依頼は #2677（公開自体は
-//! 承認後の #2678）。本モジュールは内部クレート限定の入口で、`Var` に inherent
-//! メソッドを足さない。保留は `crates/facade/src/lib.rs` の
-//! `StatReduceOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の
-//! 否定ガードが機械的に固定する（`docs/autodiff-stat-reduce-ops-decision.md`）。
+//! **公開形**: `Var::{median,median_with_indices,kthvalue,quantile,nanmean,nansum}` と
+//! `QuantileInterpolation`（クレートルート）は公開済み（`docs/autodiff-stat-reduce-ops-decision.md`）。
+//! 本モジュール自体は facade から再エクスポートしない。
 //!
-//! **PyTorch 相当**:
-//!
-//! | 関数 | PyTorch 相当 | 出力 |
-//! |---|---|---|
-//! | [`median`]（`dim = None`） | `torch.median(x)` | 0 次元の値 `Var` |
-//! | [`median`]（`dim = Some(d)`） | `torch.median(x, d).values` | 縮約後 shape の値 `Var` |
-//! | [`median_with_indices`] | `torch.median(x, d)` | 値 `Var` と索引 `Tensor<i32>` |
-//! | [`kthvalue`] | `torch.kthvalue(x, k, d)`（`k` は 1 始まり） | 値 `Var` と索引 |
-//! | [`quantile`] | `torch.quantile(x, q, dim, interpolation=…)`（スカラー `q`） | 値 `Var` |
-//! | [`nansum`] | `torch.nansum(x[, dim])` | 値 `Var` |
-//! | [`nanmean`] | `torch.nanmean(x[, dim])` | 値 `Var` |
-//!
-//! `dim` は `usize`（`Var::sum` と同じく負の添字は受けず、`keepdim` もなく軸を落とす）。
-//! 索引は既存慣例（`Var::sort`／`topk`）に合わせ `Tensor<i32>` で、勾配は流れない。
+//! **PyTorch 相当**: [`median`]（`dim = None` は `torch.median(x)`、`Some(d)` は `.values`）・
+//! [`median_with_indices`]（`torch.median(x, d)`。値 `Var` と索引 `Tensor<i32>`）・
+//! [`kthvalue`]（`torch.kthvalue(x, k, d)`。`k` は 1 始まり）・[`quantile`]（スカラー `q`）・
+//! [`nansum`]・[`nanmean`]。`dim` は `usize`（`Var::sum` と同じく負の添字は受けず、`keepdim` もなく
+//! 軸を落とす）。索引は既存慣例（`Var::sort`／`topk`）に合わせ `Tensor<i32>` で、勾配は流れない。
 //!
 //! **経路**: ① `dim`・形状・確保サイズ・索引上限・`k`／`q` の検査
 //! （`fandhe_ai_tensor_core::stat_reduce::stat_layout`。実体化より前）→ ② 入力の実体化 →
-//! ③ `BackendOps::stat_*`（`Unsupported` のときだけ共有ホストカーネル
-//! `stat_reduce::*_host` へフォールバックし、他のエラーは伝播する。戻り値 shape も
-//! 検証する）→ ④ 専用 `Op`（`Op::OrderSelect`／`Op::MedianAll`／`Op::Quantile`／
-//! `Op::Nansum`／`Op::Nanmean`）を積む。VJP は `grad.rs`。
+//! ③ `BackendOps::stat_*`（`Unsupported` のときだけ共有ホストカーネル `stat_reduce::*_host` へ
+//! フォールバックし、他のエラーは伝播する。戻り値 shape も検証する）→ ④ 専用 `Op`
+//! （`Op::OrderSelect`／`Op::MedianAll`／`Op::Quantile`／`Op::Nansum`／`Op::Nanmean`）を積む。
+//! VJP は `grad.rs`。
 //!
 //! **数値契約・順序規則**: 規則の正は `fandhe_ai_tensor_core::stat_reduce`
 //! （安定昇順・NaN 最大・下側中央値・`f64` アキュムレータ・`quantile` の `f64` rank）。
-//! 非有限入力は拒否せず伝播する。高階微分（`create_graph`）は `kthvalue`・`median`・`quantile` が
-//! #3790 で、`nansum`／`nanmean` も #3792 で対応済み。activation
-//! checkpoint・f64 自動微分経路・`nanmedian`／`nanquantile`・1 次元 `q` は対象外。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{median,median_with_indices,kthvalue,quantile,nanmean,nansum}` と `QuantileInterpolation`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! 非有限入力は拒否せず伝播する。高階微分（`create_graph`）は `kthvalue`・`median`・`quantile`
+//! （`create_graph/stat_select.rs`）と `nansum`／`nanmean`（`create_graph/stat_reduce_lse_nan.rs`）が
+//! 対応済み。activation checkpoint・f64 自動微分経路・`nanmedian`／`nanquantile`・1 次元 `q` は対象外。
 
 use fandhe_ai_tensor_core::stat_reduce::{self, QuantileInterpolation, StatLayout};
 use fandhe_ai_tensor_core::{BackendError, ShapeError, Tensor};

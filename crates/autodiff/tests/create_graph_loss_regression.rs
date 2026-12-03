@@ -470,7 +470,7 @@ fn mandatory_vectors_finite_or_rejected_in_three_stages() {
 }
 
 /// スケール適用前の微分係数（`-(1/c)/c`・`t/u/u`・`1/t` 等）が f32 で overflow する入力は、
-/// 上流が小さく（1e-10）て積が有限に収まっても受理せず型付きで拒否する（§39.12。codex P1 の回帰）。
+/// 上流が小さく（1e-10）て積が有限に収まっても受理せず型付きで拒否する（§39.12）。
 #[test]
 fn unscaled_coefficient_overflow_is_rejected() {
     fn scaled<'t>(tape: &'t Tape, l: Var<'t>) -> BuildResult<'t> {
@@ -698,7 +698,7 @@ fn neighbouring_custom_stays_fail_closed() {
 }
 
 /// 構造側は f32 の `Add` で `u = x + eps` を作るため、f64 の `x + eps` だけを検査すると
-/// 有限入力でも `u = inf` になりうる（codex P1 の回帰）。f32 加算の結果を検査して拒否する。
+/// 有限入力でも `u = inf` になりうる。f32 加算の結果を検査して拒否する。
 #[test]
 fn poisson_f32_add_overflow_is_rejected() {
     fn poisson<'t>(tp: &'t Tape, z: &Var<'t>) -> BuildResult<'t> {

@@ -1,4 +1,4 @@
-//! `TapeF64::jvp`／`jacfwd`（イシュー #3787・親 #3719。設計記録
+//! `TapeF64::jvp`／`jacfwd`（設計記録
 //! `docs/autodiff-functional-transforms-design.md` §36／§39）の CPU 統合テスト。
 //!
 //! 同じグラフを f32 の `Tape` と `TapeF64` に組み、`functional_ops::{jvp, jacfwd}` との
@@ -234,8 +234,8 @@ fn zero_paths_return_zeros_without_touching_tapes() -> R<()> {
     Ok(())
 }
 
-/// 空入力の jacfwd は出力側の検査より先に零返却経路へ入り、結果 shape は `out ++ in`（0 要素）になる
-/// （Bugbot 指摘の回帰）。要素数 0 の巨大 shape `[0, usize::MAX, 2]` を出力に使う。
+/// 空入力の jacfwd は出力側の検査より先に零返却経路へ入り、結果 shape は `out ++ in`（0 要素）になる。
+/// 要素数 0 の巨大 shape `[0, usize::MAX, 2]` を出力に使う。
 /// 注: 要素数が非 0 で巨大な出力（バイト数溢れ）はデータなしでは構築できないため、
 /// その分岐は `check_entry` の `jacobian && n == 0` 早期 return の構造で担保する。
 #[test]

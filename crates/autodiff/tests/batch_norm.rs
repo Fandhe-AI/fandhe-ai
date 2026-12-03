@@ -95,25 +95,16 @@ fn batch_norm_1d_rank3_train_normalizes_per_channel() {
     }
 }
 
-/// `nn::Sequential`（`container.rs`。イシュー #1759）経由で
-/// `set_training(false)` が子 `BatchNorm1d` へ伝播し、以後の forward
-/// が running stats（固定統計）経路へ切り替わることを確認する
-/// （`Module::set_training` trait doc の「モードの正はコンテナが保持
-/// するフラグ」契約）。
+/// `nn::Sequential`（`container.rs`）経由で `set_training(false)` が子 `BatchNorm1d` へ
+/// 伝播し、以後の forward が running stats（固定統計）経路へ切り替わることを確認する
+/// （`Module::set_training` trait doc の「モードの正はコンテナが保持するフラグ」契約）。
 ///
-/// 修正前（PR #1874 codex-review P2・イシュー #1732 fix ループ）は
-/// eval モードでの forward を同一入力で 2 回呼び「2 回とも bit 一致」
-/// だけを検証していたが、BatchNorm の train モード出力自体が「その
-/// バッチの統計で正規化する」決定的関数であるため、
-/// `set_training(false)` の伝播が壊れて `seq` が実質 train モードの
-/// ままでも、同一入力 `x2` を 2 回 forward すればそのつど `x2` 自身の
-/// バッチ統計で正規化され結局 2 回とも bit 一致してしまい、この
-/// テストは伝播漏れを検出できない設計だった。本テストは代わりに、
-/// train forward（`momentum=1.0` により running stats が x1 の
-/// バッチ統計そのもの — biased mean／unbiased var — へ完全に
-/// 上書きされる）で得られる**固定統計から独立に算出した期待値**と
-/// eval forward の出力を突き合わせる。伝播が壊れていれば eval
-/// forward は実際には x2 自身のバッチ統計で正規化されるため、
+/// eval での forward を同一入力で 2 回呼んで bit 一致を見るだけでは、`set_training(false)` の
+/// 伝播が壊れて `seq` が実質 train モードのままでも、各回が `x2` 自身のバッチ統計で正規化されて
+/// 2 回とも bit 一致するため、伝播漏れを検出できない。そこで train forward（`momentum=1.0` に
+/// より running stats が x1 のバッチ統計そのもの — biased mean／unbiased var — へ完全に
+/// 上書きされる）で得られる**固定統計から独立に算出した期待値**と eval forward の出力を
+/// 突き合わせる。伝播が壊れていれば eval forward は x2 自身のバッチ統計で正規化されるため、
 /// この期待値（x1 由来の固定統計での正規化）とは一致せず検出できる。
 #[test]
 fn batch_norm_mode_propagates_through_sequential_container() {

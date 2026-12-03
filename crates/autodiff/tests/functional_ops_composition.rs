@@ -1,6 +1,5 @@
-//! `vmap`（#2876）の出力を含む損失への `vjp`（#2874）・`hvp`（#2875）の合成検証
-//! （イシュー #2878・親 #2841。設計 `docs/autodiff-functional-transforms-design.md`
-//! §5・§6・§7・§10 の分解案 5）。
+//! `vmap` の出力を含む損失への `vjp`・`hvp` の合成検証
+//! （設計 `docs/autodiff-functional-transforms-design.md` §5・§6・§7・§10）。
 //!
 //! 役割: `vmap` は呼び出し側テープ上の微分可能な `Var` を返す契約（§5）であり、その出力を
 //! 損失の一部に組み込んで 1 階（`vjp`）・2 階（`hvp` = `backward_create_graph` の子テープ経由）
@@ -18,7 +17,7 @@
 //! 契約にしない（§11-2）。子テープ経路は 1 階 VJP と bit 同一を主張しない。
 //!
 //! 扱わないもの: `vmap(grad)`（§5・§11-6 により除外。テストも否定テストも置かない）・
-//! double-VJP（#2880）・実 CPU／CUDA／Metal（#2877・#2881）・facade 公開。
+//! double-VJP・実 CPU／CUDA／Metal・facade 公開。
 //!
 //! `hvp` は `backward_create_graph` を通るため、x から損失までの経路は
 //! `Op::supports_create_graph()` が真の Op（四則・relu/exp/tanh・sum・reshape・rank 2 matmul・

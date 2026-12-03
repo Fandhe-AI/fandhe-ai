@@ -1,15 +1,15 @@
 //! `Var::bce_loss`／`bce_with_logits_loss`／`grad::vjp` の `Op::BceLoss`
-//! 分岐が、`BackendOps::bce_loss`／`bce_loss_backward`（イシュー #1737・
-//! 親イシュー #1609）の融合カーネルへ透過的に切り替わることの直接検証
-//! （`mse_loss_fusion.rs` と同型のカウンタ付きフィクスチャ方式）。
+//! 分岐が、`BackendOps::bce_loss`／`bce_loss_backward` の融合カーネルへ
+//! 透過的に切り替わることの直接検証（`mse_loss_fusion.rs` と同型のカウンタ
+//! 付きフィクスチャ方式）。
 //!
 //! `autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ依存しない
 //! 設計上の不変条件（`docs/fusion-graph-design.md` §3.4）があるため、
 //! `backend-cpu` を dev-dependency に追加せず、`common::NaiveOps` を
 //! 委譲先として `bce_loss`／`bce_loss_backward` のみをオーバーライドする
-//! フィクスチャで代替する（`mse_loss_fusion.rs` の代替方針）。
+//! フィクスチャで代替する。
 //!
-//! 4 点を固定する（`mse_loss_fusion.rs` と同型）:
+//! 3 点を固定する:
 //! 1. 融合カーネル実装ありの `BackendOps` では forward/backward とも
 //!    実際にそのメソッドが呼ばれ（`Arc<AtomicUsize>` カウンタ）、
 //!    フォールバック経路（`eval::bce_loss`／`bce_loss_vjp`）と数値一致
@@ -486,14 +486,13 @@ fn chunked_reference_reduce(
     }
 }
 
-/// codex-review 指摘（PR #1848。`crates/autodiff/src/eval.rs` L928
-/// 付近）の再発防止回帰テスト: `eval::bce_loss`（`AlwaysUnsupportedBceOps`
+/// 再発防止回帰テスト: `eval::bce_loss`（`AlwaysUnsupportedBceOps`
 /// でフォールバックを強制）が `CHUNKED_REFERENCE_CHUNK`（=
 /// `backend-cpu::bce::CHUNK`／`eval::BCE_HOST_FALLBACK_CHUNK` と同値）の
 /// 固定チャンク縮約と bit 完全一致することを、チャンク境界を跨ぐ
 /// 複数の `n`（`CHUNK-1`・`CHUNK`・`2*CHUNK+1`・大入力 `1<<20`）で検証
-/// する。`1<<20`・`Logits`・全要素 `logits=0`／`target=0` は指摘コメント
-/// が挙げた実測差分（相対差 約 0.00648・絶対差 約 0.00449）の再現条件と
+/// する。`1<<20`・`Logits`・全要素 `logits=0`／`target=0` は
+/// 実測差分（相対差 約 0.00648・絶対差 約 0.00449）の再現条件と
 /// 一致する。
 #[test]
 fn bce_loss_fallback_reduction_matches_chunked_reference_bit_exact() {

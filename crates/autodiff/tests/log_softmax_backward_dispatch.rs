@@ -1,30 +1,24 @@
-//! `Op::LogSoftmax` の VJP（`grad::vjp`）が `BackendOps::
-//! log_softmax_backward`（イシュー #1949・親 #1947「GPU ホスト
-//! フォールバック残存演算の専用カーネル化」）へ透過的に切り替わる
-//! ことの直接検証（`nll_kl_div_loss_fusion.rs` と同型のカウンタ付き
+//! `Op::LogSoftmax` の VJP（`grad::vjp`）が `BackendOps::log_softmax_backward` へ
+//! 透過的に切り替わることの直接検証（`nll_kl_div_loss_fusion.rs` と同型のカウンタ付き
 //! フィクスチャ方式）。
 //!
-//! `autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ依存
-//! しない設計上の不変条件（`docs/fusion-graph-design.md` §3.4）が
-//! あるため、`backend-cpu` を dev-dependency に追加せず、
-//! `common::NaiveOps` を委譲先として `log_softmax_backward` のみを
-//! オーバーライドするフィクスチャで代替する。
+//! `autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ依存しない設計上の
+//! 不変条件（`docs/fusion-graph-design.md` §3.4）があるため、`backend-cpu` を
+//! dev-dependency に追加せず、`common::NaiveOps` を委譲先として
+//! `log_softmax_backward` のみをオーバーライドするフィクスチャで代替する。
 //!
 //! 4 点を固定する:
-//! 1. `Unsupported` を返さないフィクスチャでは backward で実際に
-//!    そのメソッドが呼ばれ（`Arc<AtomicUsize>` カウンタ）、返した値が
-//!    そのまま入力勾配になる（forward 経路は無変更のため forward
-//!    カウンタは持たない）。
-//! 2. 常時 `Unsupported` を返すフィクスチャ（専用カーネル未実装
-//!    バックエンド相当）では既存ホスト VJP（`grad::log_softmax_vjp_along`
-//!    相当。テスト内に f64 逐次和参照式を複製した解析値）へ
-//!    フォールバックし bit 完全一致する（変更前の挙動と同一。
-//!    ホスト VJP 自体は本イシューで変更していないため）。
+//! 1. `Unsupported` を返さないフィクスチャでは backward で実際にそのメソッドが
+//!    呼ばれ（`Arc<AtomicUsize>` カウンタ）、返した値がそのまま入力勾配になる
+//!    （forward 経路は無変更のため forward カウンタは持たない）。
+//! 2. 常時 `Unsupported` を返すフィクスチャ（専用カーネル未実装バックエンド相当）では
+//!    既存ホスト VJP（`grad::log_softmax_vjp_along` 相当。テスト内に f64 逐次和参照式を
+//!    複製した解析値）へフォールバックし bit 完全一致する。
 //! 3. `Unsupported` 以外のエラーはフォールバックせずそのまま伝播する
 //!    （判定迂回経路を作らない。`.claude/rules/security.md` A08）。
 //! 4. 戻り値 shape が `out`（`upstream`）と不一致な場合は
-//!    `AutodiffError::Backend(BackendError::ShapeMismatch)` で拒否
-//!    する（fail-closed。`Op::NllLoss` 分岐と同型の契約）。
+//!    `AutodiffError::Backend(BackendError::ShapeMismatch)` で拒否する
+//!    （fail-closed。`Op::NllLoss` 分岐と同型の契約）。
 
 mod common;
 

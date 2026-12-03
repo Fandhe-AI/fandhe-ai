@@ -1,4 +1,4 @@
-//! `functional_ops::{vjp, hvp, vmap}`（イシュー #2877・親 #2841）の第三者比較テスト。
+//! `functional_ops::{vjp, hvp, vmap}` の第三者比較テスト。
 //! 契約の正は `docs/autodiff-functional-transforms-design.md` §6（数値一致の判定方式）・§18。
 //!
 //! - F0: fixture の健全性（PyTorch 版数・各セクション非空・`INDETERMINATE` の実在）。
@@ -11,8 +11,8 @@
 //!   バッチなしのスライス単位実行）が fixture と独立に成立すること。
 //!
 //! **判定不能の扱い**: 第三者（PyTorch）の出力が統一複合判定を外れた場合は比較データの妥当性上の
-//! 「判定不能」であり fandhe-ai 側の REQ-2 違反ではない（`.claude/rules/coding-rust.md`・spec REQ-2
-//! 2026-09-12 追記）。`INDETERMINATE` へ載せたケースは PyTorch とのゲートから外し、代わりに自前の参照で
+//! 「判定不能」であり fandhe-ai 側の REQ-2 違反ではない（`.claude/rules/coding-rust.md`・spec REQ-2）。
+//! `INDETERMINATE` へ載せたケースは PyTorch とのゲートから外し、代わりに自前の参照で
 //! 同じ統一複合判定を要求する（ゲートを外すのではなく付け替える）。項目は実際に fail を観測し、
 //! `expected_f64` と比べて PyTorch の f32 値自体が真値から外れていることを確認した場合だけ足す。
 //!

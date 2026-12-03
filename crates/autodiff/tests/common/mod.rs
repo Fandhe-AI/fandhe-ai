@@ -29,7 +29,7 @@ fn dense(t: &Tensor<f32>) -> Vec<f32> {
 
 fn build(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
     // `Tensor::from_shape_fill` は `checked_numel` によるオーバーフロー
-    // 検査を経る `Result` を返す（PR #403 codex-review P1 是正）。本
+    // 検査を経る `Result` を返す。本
     // フィクスチャは shape 検査済みの出力のみを渡す契約のため実運用では
     // `Err` に到達しないが、テストコードでも `expect` の理由を明記する
     // （`.claude/rules/code-comment-style.md`）。
@@ -208,15 +208,11 @@ pub fn naive_ops() -> Box<dyn BackendOps + Send> {
 /// `fandhe_ai_backend_cpu::parity::{RELATIVE_TOLERANCE,
 /// ABSOLUTE_RESCUE_THRESHOLD, compare}` と揃える（分母は両値の絶対値の
 /// 最大値を 1e-12 で下支え。`nn_cross_entropy.rs::assert_close` と同じ
-/// 方式）。`autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ
-/// 依存しない設計上の不変条件（`docs/fusion-graph-design.md` §3.4・
-/// `tests/architecture_boundaries.rs::
+/// 方式）。`autodiff` は具体バックエンドクレートへ依存しない設計上の不変条件
+/// （`docs/fusion-graph-design.md` §3.4・`tests/architecture_boundaries.rs::
 /// autodiff_cargo_toml_does_not_depend_on_concrete_backends`）があるため
-/// `parity::compare` を直接 import できず、本モジュールへ集約した
-/// テストローカルな独立実装として保つ（モジュール冒頭コメント参照）。
-/// `mod common;` で読み込む各テストファイルが個別に閾値・分母を
-/// 再定義するのを避け、判定の分散（閾値ハードコードの重複）を本
-/// モジュール 1 箇所へ抑える。
+/// `parity::compare` を直接 import できず、閾値・分母の定義を本モジュール
+/// 1 箇所に集約する（各テストファイルが個別に再定義しない）。
 pub const REQ2_RELATIVE_TOLERANCE: f64 = 1e-3;
 /// [`REQ2_RELATIVE_TOLERANCE`] と同じ理由・出典（`ABSOLUTE_RESCUE_THRESHOLD`
 /// 相当）。
@@ -226,8 +222,7 @@ pub const REQ2_ABSOLUTE_RESCUE_THRESHOLD: f64 = 1e-5;
 /// メッセージを組み立てる）。`actual`/`expected` が非有限（NaN・Inf）の
 /// 場合 `diff`/`rel` が NaN になり `<` 比較は IEEE 754 上つねに false と
 /// なるため、合格条件は成立せず自然に fail 側へ倒れる
-/// （`fandhe_ai_backend_cpu::parity::compare` と同じ設計。同モジュールの
-/// Cursor Bugbot 指摘対応コメント参照）。
+/// （`fandhe_ai_backend_cpu::parity::compare` と同じ設計）。
 pub fn req2_close(actual: f64, expected: f64) -> bool {
     let diff = (actual - expected).abs();
     let scale = actual.abs().max(expected.abs()).max(1e-12);
@@ -235,7 +230,7 @@ pub fn req2_close(actual: f64, expected: f64) -> bool {
     rel < REQ2_RELATIVE_TOLERANCE || diff < REQ2_ABSOLUTE_RESCUE_THRESHOLD
 }
 // ---------------------------------------------------------------------------
-// double-VJP 検証（#2880・#2940）の共通ヘルパー。tensor-core／std のみ使用し、
+// double-VJP 検証の共通ヘルパー。tensor-core／std のみ使用し、
 // `fandhe_ai_autodiff` を参照しない（`src/*_tests.rs` から `#[path]` で取り込まれる
 // 単体側では `crate::` と名前が食い違うため）。
 // ---------------------------------------------------------------------------

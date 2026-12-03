@@ -146,8 +146,7 @@ fn conv_transpose1d_forward_rejects_channel_mismatch_without_leaving_orphan_node
     // （4）が weight の in_channels（2）と食い違う形状。reshape
     // 自体は成立してしまう（numel は self 完結の検査のため）ため、
     // x4/w4 の reshape をチャンネル数検証より先に行うと Err 経路で
-    // view ノードがテープに孤児として残る（イシュー #2159 レビュー
-    // 指摘・codex／Cursor Bugbot 両方。#2276）。
+    // view ノードがテープに孤児として残る。
     let tape = Tape::new_with_ops(common::naive_ops());
     let layer = ConvTranspose1d::new(2, 3, 3, 1, 0, 0, 1, 1, true, 5).unwrap();
     let vars = layer.bind(&tape);

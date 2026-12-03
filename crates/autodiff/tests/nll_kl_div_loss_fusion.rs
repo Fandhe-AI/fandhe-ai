@@ -1,17 +1,14 @@
-//! `Var::nll_loss`／`kl_div_loss`・`grad::vjp` の `Op::NllLoss`／
-//! `Op::KlDivLoss` 分岐が、`BackendOps::nll_loss`／`nll_loss_backward`・
-//! `kl_div_loss`／`kl_div_loss_backward`（イシュー #1738・親イシュー
-//! #1609「損失関数の拡張」）の融合カーネルへ透過的に切り替わることの
-//! 直接検証（`mse_loss_fusion.rs`・`bce_loss_fusion.rs` と同型のカウンタ
-//! 付きフィクスチャ方式）。
+//! `Var::nll_loss`／`kl_div_loss`・`grad::vjp` の `Op::NllLoss`／`Op::KlDivLoss` 分岐が、
+//! `BackendOps::nll_loss`／`nll_loss_backward`・`kl_div_loss`／`kl_div_loss_backward` の
+//! 融合カーネルへ透過的に切り替わることの直接検証（`mse_loss_fusion.rs`・
+//! `bce_loss_fusion.rs` と同型のカウンタ付きフィクスチャ方式）。
 //!
 //! `autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ依存しない
 //! 設計上の不変条件（`docs/fusion-graph-design.md` §3.4）があるため、
 //! `backend-cpu` を dev-dependency に追加せず、`common::NaiveOps` を
-//! 委譲先として対象メソッドのみをオーバーライドするフィクスチャで代替
-//! する。
+//! 委譲先として対象メソッドのみをオーバーライドするフィクスチャで代替する。
 //!
-//! 4 点を固定する（NllLoss・KlDivLoss それぞれについて）:
+//! 3 点を固定する（NllLoss・KlDivLoss それぞれについて）:
 //! 1. 融合カーネル実装ありの `BackendOps` では forward/backward とも
 //!    実際にそのメソッドが呼ばれ（`Arc<AtomicUsize>` カウンタ）、
 //!    フォールバック経路（`eval::nll_loss`／`kl_div_loss`）と数値一致

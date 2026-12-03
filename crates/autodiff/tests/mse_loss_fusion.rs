@@ -1,16 +1,15 @@
 //! `Var::mse_loss_with`／`grad::vjp` の `Op::MseLoss` 分岐が、
-//! `BackendOps::mse_loss`／`mse_loss_backward`（イシュー #1045・親イシュー
-//! #1043）の融合カーネルへ透過的に切り替わることの直接検証
-//! （`fusion_backend_integration.rs` の `CountingFusedOps` と同型の
-//! カウンタ付きフィクスチャ方式）。
+//! `BackendOps::mse_loss`／`mse_loss_backward` の融合カーネルへ透過的に
+//! 切り替わることの直接検証（`fusion_backend_integration.rs` の `CountingFusedOps` と
+//! 同型のカウンタ付きフィクスチャ方式）。
 //!
 //! `autodiff` は具体バックエンドクレート（`backend-cpu` 等）へ依存しない
 //! 設計上の不変条件（`docs/fusion-graph-design.md` §3.4）があるため、
 //! `backend-cpu` を dev-dependency に追加せず、`common::NaiveOps` を
 //! 委譲先として `mse_loss`／`mse_loss_backward` のみをオーバーライドする
-//! フィクスチャで代替する（実装計画 §3 対象ファイル一覧の代替方針）。
+//! フィクスチャで代替する。
 //!
-//! 4 点を固定する:
+//! 3 点を固定する:
 //! 1. 融合カーネル実装ありの `BackendOps` では forward/backward とも
 //!    実際にそのメソッドが呼ばれ（`Arc<AtomicUsize>` カウンタ）、
 //!    フォールバック経路（`eval::mse_loss`／`mse_loss_vjp`）と数値一致

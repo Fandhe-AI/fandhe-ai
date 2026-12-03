@@ -1,34 +1,26 @@
-//! `max_pool3d`・`avg_pool3d` の自由関数（イシュー #2643・親 #2625「Phase 4」・ルート
-//! #2499）。
+//! `max_pool3d`・`avg_pool3d` の自由関数。
 //!
 //! **facade 公開状況**: `Var::max_pool3d`／`Var::avg_pool3d`（本モジュールの自由関数への 1 行委譲）は
-//! #2850 で公開済み（公開形は `docs/autodiff-pool3d-ops-decision.md` §12.1。委譲本体は
-//! `crates/facade/tests/api_surface.rs` の `var_phase4_ops_methods_are_thin_delegations` が固定）。
-//! モジュール自体は再エクスポートしない。autodiff 側の層 struct（`nn::MaxPool3d`／`nn::AvgPool3d`）は #3027 で追加済み。
-//! facade の `Sequential::add_*` は未公開で保留継続であり、`crates/facade/src/lib.rs` の `Pool3dOpsHoldDoctestGuard` と
-//! `api_surface.rs` の否定ガードが機械的に固定する。
+//! 公開済み（`docs/autodiff-pool3d-ops-decision.md` §12.1。委譲本体は `crates/facade/tests/api_surface.rs` の
+//! `var_phase4_ops_methods_are_thin_delegations` が固定）。モジュール自体は再エクスポートしない。
+//! facade の `Sequential::add_*` は未公開で保留継続であり、`crates/facade/src/lib.rs` の
+//! `Pool3dOpsHoldDoctestGuard` と `api_surface.rs` の否定ガードが機械的に固定する。
 //!
-//! **PyTorch 相当**:
+//! **PyTorch 相当**: [`max_pool3d`] は `F.max_pool3d(x, k, s, p, d, ceil_mode=False, return_indices=True)`
+//! （値 `Var` と索引 `Tensor<i32>`）、[`avg_pool3d`] は `F.avg_pool3d(x, k, s, p, ceil_mode=False,
+//! count_include_pad)`。NCDHW 固定・rank 5 のみ。索引は `(n, c)` 平面内 flat 添字 `d·H·W + h·W + w`
+//! （`i32`・勾配は流れない）。`ceil_mode = true`・`divisor_override`・バッチなし入力は未対応。
 //!
-//! | 演算 | PyTorch 相当 | 出力 |
-//! |---|---|---|
-//! | [`max_pool3d`] | `F.max_pool3d(x, k, s, p, d, ceil_mode=False, return_indices=True)` | 値 `Var` と索引 `Tensor<i32>` |
-//! | [`avg_pool3d`] | `F.avg_pool3d(x, k, s, p, ceil_mode=False, count_include_pad)` | 値 `Var` |
-//!
-//! NCDHW 固定・rank 5 のみ。索引は `(n, c)` 平面内 flat 添字 `d·H·W + h·W + w`（`i32`・
-//! 勾配は流れない）。`ceil_mode = true`・`divisor_override`・バッチなし入力は未対応。
-//!
-//! **経路**: ① `ceil_mode`・パラメータ・形状・索引上限（`i32`）の検査（実体化・tape 操作より
-//! 前。エラー時に孤児ノードを残さない）→ ② 入力の実体化 → ③ `BackendOps::pool3d_max`／
-//! `pool3d_avg`（`Unsupported` のときだけ共有ホストカーネル
-//! `fandhe_ai_tensor_core::pool3d::{max,avg}_pool3d_host` へフォールバックし、他のエラーは
-//! 伝播する。戻り値 shape も検証する）→ ④ 専用 `Op`（`Op::MaxPool3d`／`Op::AvgPool3d`）を積む。
-//! VJP は `grad.rs`。
+//! **経路**: ① `ceil_mode`・パラメータ・形状・索引上限（`i32`）の検査（実体化・tape 操作より前。
+//! エラー時に孤児ノードを残さない）→ ② 入力の実体化 → ③ `BackendOps::pool3d_max`／`pool3d_avg`
+//! （`Unsupported` のときだけ共有ホストカーネル `fandhe_ai_tensor_core::pool3d::{max,avg}_pool3d_host` へ
+//! フォールバックし、他のエラーは伝播する。戻り値 shape も検証する）→ ④ 専用 `Op`
+//! （`Op::MaxPool3d`／`Op::AvgPool3d`）を積む。VJP は `grad.rs`。
 //!
 //! **数値契約**: Max は比較・選択のみ（値は入力要素と bit 一致・タイ先勝ち・NaN 伝播）。Avg は
-//! `f64` アキュムレータで 1 回だけ `f32` へ downcast（規則の正は
-//! `fandhe_ai_tensor_core::pool3d`）。非有限入力は拒否せず伝播する。高階微分（`create_graph`）は
-//! #3085 で対応済み（`docs/autodiff-higher-order-grad-decision.md` §29。`create_graph/pool.rs`）。
+//! `f64` アキュムレータで 1 回だけ `f32` へ downcast（規則の正は `fandhe_ai_tensor_core::pool3d`）。
+//! 非有限入力は拒否せず伝播する。高階微分（`create_graph`）は
+//! `docs/autodiff-higher-order-grad-decision.md` §29（`create_graph/pool.rs`）。
 //! activation checkpoint・f64 自動微分経路は対象外。
 
 use fandhe_ai_tensor_core::pool3d::{self, Pool3dLayout, Pool3dParams};

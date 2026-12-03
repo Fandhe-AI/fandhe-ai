@@ -1,6 +1,6 @@
 //! `cosine_similarity`（PyTorch `F.cosine_similarity`）と `pairwise_distance`
-//! （PyTorch `F.pairwise_distance`）の自由関数（イシュー #3821・親 #3813。設計記録
-//! `docs/autodiff-similarity-distance-decision.md`。承認は #3768 の全論点そのまま承認）。
+//! （PyTorch `F.pairwise_distance`）の自由関数（設計記録
+//! `docs/autodiff-similarity-distance-decision.md`）。
 //!
 //! 呼び出し元は `Var::cosine_similarity`／`Var::pairwise_distance`（1 行委譲）。本モジュール自体は
 //! facade から再エクスポートしない。**新規 `Op` 2 種（`Op::CosineSimilarity`・`Op::PairwiseDistance`。
@@ -10,7 +10,7 @@
 //!
 //! **式**
 //! - cosine: `n_i = sqrt(Σ x_i²)`、`c_i = max(n_i, eps)`（NaN は伝播）、`s = Σ (x1/c1)(x2/c2)`。
-//!   `eps` は各ノルムへ個別のクランプで、クランプは勾配に記録しない（straight-through。#3768 Q2 (a)）。
+//!   `eps` は各ノルムへ個別のクランプで、クランプは勾配に記録しない（straight-through。Q2 (a)）。
 //! - pairwise: `d = ‖x1 − x2 + eps‖_p`（差は `f64` で取り `eps` を先に足す。triplet と同じ規約）。
 //!
 //! **PyTorch との既知の差分**: broadcast しない（同一 shape のみ。Q3）。`dim` は `usize`（負は不可）。
@@ -19,7 +19,6 @@
 //!
 //! **数値契約**: 長軸縮約は `f64` アキュムレータ（要素を先に `f64` へ昇格してから二乗・積算）で、最後に
 //! 1 回だけ `f32` へ下げる。host 計算のみなのでバックエンド間は bit 一致で比べる（REQ-2 より強い判定）。
-//! tolerance・baseline は変えない。
 //!
 //! **検査順（REQ-8・A03）**: ① 同一 tape → ② 同 shape → ③ rank >= 1 と軸範囲 → ④ 確保量（入力と縮約後の出力の双方）
 //! （`checked_bytes_for`）→ ⑤ スカラー（`p`・`eps`）→ ⑥ 実体化 → ⑦ host 計算 → ⑧ tape へ push。
