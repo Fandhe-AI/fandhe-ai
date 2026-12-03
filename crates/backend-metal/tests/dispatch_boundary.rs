@@ -2,14 +2,17 @@
 //! 境界形状の実測再検証（TASK-11.2c）。
 //!
 //! 閾値（`crates/tensor-core/src/dispatch.rs`）は v1 PoC-8 の 256/512 の 2 点計測だけを根拠にした暫定値で、
-//! `docs/dispatch-rules-design.md` §3.1・§3.2 が境界形状の実測再検証を本ファイルへ委ねている。
+//! `docs/dispatch-rules-design.md` §3.1・§3.2 が境界形状（384・640 等）の実測再検証を本ファイルへ委ねている。
+//! `tests/gemm_auto_parity.rs` は閾値の上下 2 点＋境界 511/512 で「どちらの経路でも数値が正しい」ことを検証済みで、
+//! 境界付近の TFLOPS 実測は本ファイルが担う。
 //!
-//! 1. [`boundary_shapes_tflops_record`]: `min(M,N,K)` が 256〜1024 の正方形状で `GemmVariant::Tiled` と
-//!    `MetalGemm::dispatch_auto` を `bench_harness::protocol::run`（warmup 20・計測 20）で計測し、
+//! 1. [`boundary_shapes_tflops_record`]: `min(M,N,K)` が 256・384・448・512・576・640・768・1024 となる正方形状で
+//!    `GemmVariant::Tiled` と `MetalGemm::dispatch_auto`（`simdgroup_matrix` 動的タイル選択経路）を `bench_harness::protocol::run`（warmup 20・計測 20）で計測し、
 //!    `BenchReport::to_json` で出力する（`--nocapture` の結果を `docs/perf/dispatch-boundary-measurement.md`
 //!    の記録テーブルへ転記する）。
 //! 2. [`dispatch_backend_auto_matches_reference_at_boundary_shapes`]: 各境界形状で `dispatch_backend_auto` の出力が
-//!    CPU 参照実装と複合判定（`fandhe_ai_backend_cpu::assert_parity`。REQ-2）で一致することを記録する。
+//!    CPU 参照実装と複合判定（`fandhe_ai_backend_cpu::assert_parity`。REQ-2「相対誤差 1e-3 未満 または
+//!    絶対誤差 1e-5 未満」）で一致することを記録する。判定式・閾値はここでローカル複製しない。
 //!    `dispatch_backend_auto` は選んだカーネル種別を返さないため、`select_gemm_kernel` の期待経路との一致は
 //!    検証できない（参考として `println!` するだけ）。分岐ロジック（純関数）は `tensor-core` 側が網羅する。
 //!
@@ -17,8 +20,10 @@
 //!   `.expect` で顕在化させ、実機以外での silent green を許さない。
 //! - 実測を記録するだけで閾値・許容誤差は変更しない（変更判断は `docs/perf/dispatch-boundary-measurement.md` の
 //!   判定基準に従い別 PR。`.claude/rules/coding-rust.md`）。
-//! - 転送時間は補正しない。合算計測のため `auto/tiled` 比が 1.0 側へ寄るバイアスが残る（512 付近のクロスオーバーは
-//!   これを踏まえて解釈する）。
+//! - 転送時間は補正しない。`crates/backend-cuda/tests/dispatch_boundary.rs` は f32/f16 で転送バイト数が異なるため
+//!   補正するが、本ファイルの `tiled`／`simdgroup_auto` 比較は両経路とも f32・同一バイト数で比の歪みは生じない。
+//!   ただし合算計測（転送＋カーネル実行）のため、同じ加算項が分子・分母に乗って `auto/tiled` 比が 1.0 側へ寄る
+//!   バイアスが残る（512 付近のクロスオーバーはこれを踏まえて解釈する）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal -- --ignored --nocapture
@@ -143,7 +148,7 @@ fn dispatch_backend_auto_matches_reference_at_boundary_shapes() {
         // 変更しない）。`MetalGemm::dispatch_backend_auto` は選択した
         // カーネル種別を返さないため、この `expected_kernel` は参考記録
         // 用の独立計算値であり、実機が実際にこの経路を選んだことの検証
-        // ではない（本ファイル冒頭コメント「位置づけ」参照。PR レビュー
+        // ではない（本ファイル冒頭コメント参照。PR レビュー
         // 指摘）。
         let shape = GemmShape::new(dim, dim, dim);
         let expected_kernel = select_gemm_kernel(&ctx.caps(), shape, DType::F32);

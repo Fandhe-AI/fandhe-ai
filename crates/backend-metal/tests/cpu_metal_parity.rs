@@ -9,7 +9,8 @@
 //!   `pipeline.rs` の `#[cfg(test)]` で契約テスト化。本ファイルは実機での複合判定 PASS を固定する）。
 //!
 //! `k4096_stress_poc_v2_5` は K=4096 ストレスケース（512×512×4096）で、PoC-v2-5
-//! （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/`。(a) 未適用で fail_cells=7/262144）の適用後再測定に対応する。
+//! （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/`。(a) 未適用で fail_cells=7/262144、`mul_add` 差し替えで
+//! fail_cells=0）の適用後再測定に対応する（`docs/spec/04-requirements.md` REQ-2 受け入れ基準が TASK-2.2 での確認を要求）。
 //!
 //! - 実行: macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]`・`#[ignore]`。
 //!   `.claude/rules/coding-rust.md`）。K=4096 は release 推奨。手順・テスト一覧の正本は

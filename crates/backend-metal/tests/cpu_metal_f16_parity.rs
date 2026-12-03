@@ -6,14 +6,15 @@
 //!
 //! 1. f16 入力を f32 化し `fandhe_ai_backend_cpu::matmul_reference_fma`（FMA 契約の唯一の参照点）で参照値を計算する。
 //! 2. 参照値を f16 経由で丸める（カーネルの `simdgroup_store` による half エピローグ store と同じ量子化を
-//!    ホスト側で再現し、丸め方式の差ではなく計算経路の差だけを判定対象にする）。
+//!    ホスト側で再現し、丸め方式の差ではなく計算経路の差だけを判定対象にする。CUDA 版の `__float2half` と
+//!    同じ役割）。
 //! 3. GPU 出力（f16）・丸め済み参照値（f16→f32）の双方を f32 化して `assert_parity` へ渡す。
 //!
 //! - 適用範囲: `gemm_simdgroup_f16` 経路（[`fandhe_ai_backend_metal::MetalGemm::dispatch_f16_unverified`]）
 //!   にだけ複合判定を適用する明示的な例外（他の f16 経路一般を対象化するものではない）。
 //! - 累算精度契約: A・B は `simdgroup_half8x8`、アキュムレータは `simdgroup_float8x8`（f32 累算）。
 //!   `simdgroup_store` は float→half 直接変換に非対応のため f32 累算 + スレッド単位 half 変換の 2 段
-//!   エピローグとし、CUDA 側 WMMA f16（f32 累算）と精度契約が整合する。実機（M4 Max）で全 6 件が複合判定 green
+//!   エピローグとし、CUDA 側 WMMA f16（`f32.f16.f16.f32`。f32 累算）と精度契約が整合する。実機（M4 Max）で全 6 件が複合判定 green
 //!   （`docs/backend-metal-real-device-testing.md`）。
 //! - 実行環境: `#![cfg(target_os = "macos")]` で macOS 実機でのみコンパイル・実行する。全ケース `#[ignore]` とし
 //!   `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture` で流す（K=4096 は release 推奨）。

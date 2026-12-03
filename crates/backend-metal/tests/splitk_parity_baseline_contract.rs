@@ -10,7 +10,7 @@
 //!   `crates/backend-cuda/tests/parity_nonregression.rs::baseline_fixture_is_self_consistent` と同方針）。
 //! - (b) `find_baseline` が承認済み 11 形状すべてで `Some`、未登録形状で `None` を返すこと。
 //! - (c) `assert_no_split_k_parity_regression` が CUDA 側と同型の 5 種 falsification（total 不一致・
-//!   fail_count／mean_abs_diff／max_abs_diff／max_rel_err の後退）でそれぞれ panic すること。
+//!   fail_count／mean_abs_diff／max_abs_diff／max_rel_err の後退）でそれぞれ panic すること（「常に pass する」壊れ方の防止）。
 //! - (d) ceiling ちょうど以下の合成 report は pass すること（境界値を後退と誤検出しない）。
 
 mod common;

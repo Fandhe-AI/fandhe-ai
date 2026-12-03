@@ -13,7 +13,8 @@
 //!   `metal_gpu_linalg_enabled` で 1 行委譲により公開する（`pub use` で再公開しない。
 //!   `crates/facade/tests/api_surface.rs` が機械固定。公開形の正は設計記録 §11）。
 //! - カーネル起動: `linalg_kernel.rs` が `encoder_args`（`setBuffer`／`setBytes` の `unsafe` を集約した
-//!   共有ヘルパー。監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md` §3 案 A）経由で行う。
+//!   共有ヘルパー。監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md` §3 案 A）経由で行い、
+//!   `ops.rs` がゲート ON の非空入力で実起動する。
 //!   本モジュールの純関数（`decode_*_status`・[`det_from_lu`]・[`clamp_tg_width`]・
 //!   [`validate_launch_stride_headroom`]）は読み戻し後の `status` 写像と起動前検証の判定を持ち、
 //!   Linux でも単体テストが回る（判定を `ops.rs` に重複させない）。
@@ -51,7 +52,7 @@ static GPU_LINALG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Metal の線形代数 5 演算（`linalg_inv`／`solve`／`det`／`cholesky`／`qr`）を
 /// 有効化する（既定 OFF。プロセスワイド）。`backend-metal` 内 `pub` だが
-/// `facade` は 1 行委譲で公開する（`pub use` では再公開しない。モジュール冒頭「公開範囲」参照）。
+/// `facade` は 1 行委譲で公開する（`pub use` では再公開しない。モジュール冒頭の「公開」参照）。
 pub fn set_gpu_linalg_enabled(enabled: bool) {
     GPU_LINALG_ENABLED.store(enabled, Ordering::SeqCst);
 }

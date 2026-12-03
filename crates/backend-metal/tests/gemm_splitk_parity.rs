@@ -8,7 +8,8 @@
 //!   `crates/backend-metal/tests/common/splitk_parity_baseline.rs::assert_no_split_k_parity_regression`
 //!   （CUDA 側 `ParityBaseline` と同型の 4 指標連言〈`total` 一致・`fail_count`／`mean_abs_diff`／
 //!   `max_abs_diff`／`max_rel_err` の非後退〉）で判定する。対象 11 形状すべてへ一律適用し、CUDA 側のような
-//!   形状二分方式は採らない。tolerance 定数（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）は変更しない。
+//!   「厳密ゼロ fail 成立形状は厳密判定・不成立形状のみ baseline」という形状二分方式は採らない。
+//!   tolerance 定数（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）は変更しない。
 //! - baseline 方式の理由: split-K は K 方向を複数パーティションへ分割して独立に部分和を求め固定順序で結合する
 //!   ため、単一の連続 K ループの classic 経路とは加算の結合順序が異なる。classic 経路は全対象形状で CPU 参照と
 //!   bit 完全一致する一方、split-K は大半の形状で REQ-2 統一複合判定の要素単位 fail が発生する。分割そのものに

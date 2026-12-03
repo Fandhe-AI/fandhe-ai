@@ -17,9 +17,11 @@
 //!     （`#[cfg(test)]` 限定。確保を伴わない memcpy）し、`keep_alive` 用の別 `Vec` へ copy-out する。
 //! - CUDA 版の `PretouchedFreshDest` は Metal に対応する本番機構が無いため移植しない。
 //! - 機構仮説は中立に留める: CUDA 側の glibc `M_MMAP_THRESHOLD` の説明は macOS（libmalloc）へそのまま
-//!   適用できる保証がない。機構確認・アロケータ環境変数実験は実機実測（#1696）へ委ねる。
+//!   適用できる保証がない。本モジュールと診断テストの doc comment は「keep-alive により `read_to_vec` の宛先が
+//!   毎回 first-touch ページになるか、legacy の free-and-reuse で既タッチページが再利用されるか」という中立な
+//!   仮説に留め、機構確認・アロケータ環境変数実験は実機実測（#1696）へ委ねる。
 
-/// 読み出し方式 4 腕（本ファイル冒頭「4 腕の定義」参照）。
+/// 読み出し方式 4 腕（本ファイル冒頭の「4 腕」参照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadoutArm {
     LegacyToVec,

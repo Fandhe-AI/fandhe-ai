@@ -73,8 +73,8 @@ fn gemm_second_call_avoids_reconstruction_cost() {
     let ops = MetalBackendOps::new();
 
     // cold: プロセス内でこの呼び出しが最初の `MetalBackendOps::gemm`
-    // 呼び出しであることが本テストの前提（本ファイル冒頭コメント「cold を
-    // プロセス内で 1 回しか観測できないことについて」参照）。同一テスト
+    // 呼び出しであることが本テストの前提（本ファイル冒頭コメント「cold は 1 回しか
+    // 観測できない」参照）。同一テスト
     // バイナリ内の他テストが先に Metal 経路を触っていると cold 側の値が
     // 汚染されるため、本テストは他の Metal 実機テストと同時実行しない
     // ことを前提とする（`cargo test -- --ignored --test-threads=1` 等）。
