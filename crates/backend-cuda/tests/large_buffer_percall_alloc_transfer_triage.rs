@@ -1,96 +1,35 @@
-//! 大容量バッファ per-call アロケーション＋転送の閾値サイズ・二峰性の
-//! 発生条件を GB10 実機で特定する診断専用テスト（イシュー #1146。
-//! `docs/perf/cuda-wmma-f16-perf-triage.md` §3.3〜§4.2（#1123）で観測した
-//! dim4096（A/B/C いずれも 32 MiB・f16）の「転送のみ」計測が dim2048
-//! （8 MiB）比で約 580 倍に跳ね、`CudaMmaGemm::run_f16` 合算計測も 1 回目
-//! 0.0185 s／2 回目 0.260 s の二峰性を示した外れ値の切り分けを、#1130 から
-//! 引き継ぐ）。
+//! 大容量バッファ per-call アロケーション＋転送の閾値サイズ・二峰性の発生条件を GB10 実機で特定する診断専用テスト（#1146）。
 //!
-//! ## 位置づけ
+//! `docs/perf/cuda-wmma-f16-perf-triage.md` §3.3〜§4.2 で観測した dim4096（A/B/C とも 32 MiB・f16）の「転送のみ」計測が
+//! dim2048（8 MiB）比で約 580 倍に跳ね、`CudaMmaGemm::run_f16` 合算計測も二峰性（0.0185 s／0.260 s）を示した外れ値を、
+//! 転送・アロケーション側を P0〜P6 のフェーズへ分解し、サイズを 5 段階以上スイープして切り分ける:
 //!
-//! `wmma_f16_opt_perf_triage.rs`（#1123）は「カーネル単体 vs 転送込み vs
-//! 転送のみ」の 3 系統でカーネル起因か転送・アロケーション起因かを
-//! 切り分けたが、後者と分かった時点で止まっている。本ファイルは転送・
-//! アロケーション側をさらに **P0〜P6 のフェーズへ分解**し、**サイズを
-//! 5 段階以上スイープ**して閾値サイズを特定する（受け入れ条件 1〜2）。
+//! - P0: 参照（`transfer_only_measurement`〈`wmma_f16_opt_perf_triage.rs` と同一実装〉。clone_htod×2・alloc_zeros・synchronize・clone_dtoh の合算）
+//! - P1: デバイス確保＋解放のみ（H-B: `cuMemAllocAsync` プールのトリム／unified memory ページマッピング仮説）
+//! - P2: `alloc_zeros` のみ（memset を含む。H-B）／P3: H2D のみ（`clone_htod`。H-C: ページャブル転送のステージング仮説）
+//! - P4: D2H のみ・宛先が毎回新規 `Vec`（H-A: 未タッチページ仮説。`docs/perf/cuda-fresh-gemm-n2048-overhead-diagnosis.md` §6.2 の再現確認）
+//! - P5: D2H のみ・宛先が事前タッチ済みの再利用 `Vec`（H-A の対照。同 §6.4）
+//! - P6: ホスト `Vec` 確保＋全ページタッチ＋解放のみ（GPU 非関与。H-A の純ホスト成分・glibc mmap しきい値の寄与）
 //!
-//! - P0: 参照。`transfer_only_measurement`（`wmma_f16_opt_perf_triage.rs`
-//!   と同一実装。clone_htod×2・alloc_zeros・synchronize・clone_dtoh の合算）
-//! - P1: デバイス確保＋解放のみ（コピー・memset なし。H-B: `cuMemAllocAsync`
-//!   プールのトリム／unified memory ページマッピング仮説）
-//! - P2: `alloc_zeros` のみ（memset を含む。H-B）
-//! - P3: H2D のみ（`clone_htod`。H-C: ページャブル転送のステージング仮説）
-//! - P4: D2H のみ・宛先が毎回新規 `Vec`（`clone_dtoh`。H-A: 未タッチページ
-//!   仮説。`docs/perf/cuda-fresh-gemm-n2048-overhead-diagnosis.md` §6.2 の
-//!   「未タッチ `Vec` への D2H が 539 ms」の再現確認）
-//! - P5: D2H のみ・宛先が事前タッチ済みの再利用 `Vec`（H-A の対照。同 §6.4
-//!   の「事前タッチ済み `Vec` への D2H は 1.15 ms」の再現確認）
-//! - P6: ホスト `Vec` 確保＋全ページタッチ＋解放のみ（GPU 非関与。H-A の
-//!   純ホスト成分・glibc mmap しきい値の寄与を切り分ける）
+//! P4 と P5 の差が閾値を持てば H-A、P1／P2 なら H-B、P3 なら H-C と判定する。P0 は他フェーズの和と突き合わせる。
 //!
-//! P4 と P5 の差が閾値を持てば H-A、P1／P2 が閾値を持てば H-B、P3 が
-//! 閾値を持てば H-C、と判定できる。P0 は他フェーズの和と突き合わせ、
-//! 合算計測（#1123 の観測値）が説明できるかを確認する。
+//! - 二峰性: `min`／`median`／`q1`／`q3`／`max` に加え `slow_count`（`min` の [`SLOW_FACTOR`] 倍超の回数。
+//!   [`count_slow_samples`]）を記録し、各サイズを連続 [`RUNS_PER_SIZE`]（3）回計測する。`warmup` なしの cold 1 回目も記録する。
+//! - 走査順: 昇順・降順の 2 パスで順序依存を確認する。降順パスは P0・P4／P5・P6 に絞る（全組合せは数時間規模になるため）。
+//! - driver プール: スイープ前後で `RESERVED_MEM_CURRENT`／`USED_MEM_CURRENT` を読み取る（読み取りのみ。閾値変更の A/B は #1149）。
 //!
-//! ## 二峰性の可視化
+//! 計測・記録専用: `crates/backend-cuda/src/**`・ディスパッチ規則・tolerance は変更しない。対策（release threshold 変更・プール経由化）は
+//! #1149／#1153 のスコープ（`.claude/rules/coding-rust.md`「テスト・ベンチ」節。診断は受け入れ判定に使わない）。
 //!
-//! 中央値のみでは 2 モードの混在を見落とすため、`min`／`median`／`q1`／
-//! `q3`／`max` に加え `slow_count`（サンプルが `min` の [`SLOW_FACTOR`] 倍を
-//! 超えた回数。[`count_slow_samples`] として純関数切り出し・非 ignore
-//! 単体テスト付き）を記録する。各サイズにつき **同一プロセス内で連続 3 回**
-//! （[`RUNS_PER_SIZE`]。受け入れ条件 2）計測し、ラン間の乖離（1 回目 vs
-//! 2 回目以降）を突き合わせる。加えて `warmup` なしの cold 1 回目
-//! （`Instant` 直接計測）を別途記録し、プロセス起動直後の値も残す。
-//!
-//! サイズ走査順は昇順・降順の 2 パスで行い、「直前に確保・解放した
-//! サイズ」への順序依存の有無を確認する（受け入れ条件 3「呼び出し順序
-//! 依存」）。総実行時間短縮のため、フル P0〜P6 は昇順パスのみで確保し、
-//! 降順パスは P0（参照）・P4／P5（H-A 判定に必要な最小集合）・P6 に
-//! 絞る（12 サイズ×2 順×3 ラン×7 フェーズ×40 iters の全組合せは、
-//! dim>=32 MiB 帯の病的モード〈約 260 ms〉を踏むと数時間規模になるため。
-//! 昇順パスの結果と突き合わせれば順序依存の有無は判定できる）。
-//!
-//! ## driver プール状態の事実記録
-//!
-//! `has_async_alloc` が真の環境では、スイープ前後で driver プール
-//! （`cuMemAllocAsync` が内部的に使うプール）の `RESERVED_MEM_CURRENT`／
-//! `USED_MEM_CURRENT` を `cuMemPoolGetAttribute` で読み取る（**読み取り
-//! のみ**。`set_attribute` は呼ばない。閾値変更の A/B は #1149 のスコープ）。
-//! `pool.rs::CudaAllocator::release_cached` の `cuMemPoolTrimTo` 呼び出しと
-//! 同じ事前条件（`ctx.cu_device()` は `CudaContext::new` 済みの有効な
-//! デバイスハンドル）に基づく。
-//!
-//! ## 対策コードを含まない
-//!
-//! 本ファイルは**計測・記録専用**（イシュー #1146 の受け入れ条件）。
-//! `crates/backend-cuda/src/**` のプロダクションコード・ディスパッチ規則・
-//! tolerance は変更しない。対策（release threshold 変更・プール経由化）は
-//! #1149／#1153 のスコープ（`.claude/rules/coding-rust.md`「テスト・ベンチ」
-//! 節・`docs/perf/` 診断ドキュメント群と同じ「診断は受け入れ判定に使わない」
-//! 方針）。
-//!
-//! ## 実機前提
-//!
-//! `wmma_f16_opt_perf_triage.rs` と同様、通常 CI（GitHub ホステッド・CUDA
-//! 実機なし）では実行されない `#[ignore]` 分離テスト。本ファイルは公開
-//! API（`CudaDevice::stream`／`CudaDevice::context`・`cudarc` の公開
-//! `driver::result` 関数群）のみを使うため `internal-diagnostics` feature
-//! は不要（`Cargo.toml` の `[[test]]` 追加なしで `cargo test --workspace`
-//! に自然に含まれる）。
+//! 実機前提: 通常 CI では実行しない `#[ignore]` 分離テスト。公開 API のみを使うため `internal-diagnostics` feature は不要。
+//! `--release` 必須（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §2.1 と同一条件）、
+//! `--test-threads=1` は同一 GPU 上の計測競合を避けるため。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release \
 //!     --test large_buffer_percall_alloc_transfer_triage \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
-//!
-//! `--release` は必須（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`
-//! §2.1 の実測値取得時と同一条件。§4.1 の P6 median 0.077 ms〈8 MiB〉等、
-//! debug ビルドでは到達不能な速さの実測値を含むため、debug ビルドで
-//! 再実行しても本ドキュメントの記録値は再現しない）。
-//!
-//! `--test-threads=1` は同一 GPU 上での計測競合を避けるための前提
-//! （`wmma_f16_opt_perf_triage.rs` 等、既存の実機診断テストと同じ規約）。
 
 use std::mem::size_of;
 use std::time::Instant;
@@ -222,14 +161,9 @@ fn print_summary_row(
     );
 }
 
-/// [`read_mem_pool_usage`] の結果。`has_async_alloc` が偽で driver プール
-/// 自体が存在しない「非対応環境」（`Disabled`）と、対応環境であるにも
-/// かかわらず `get_mem_pool`／`get_attribute` が失敗した「API 呼び出し
-/// 異常」（`Failed`）を区別する（Review 指摘対応: 以前は両者を `None` に
-/// 一括して潰していたため、`print_pool_usage` がプール属性取得エラーを
-/// 「非対応環境」と誤表示していた。診断対象自体の計測前提が崩れている
-/// 可能性があるため、`Failed` は `print_pool_usage` でテスト失敗として
-/// 扱う）。
+/// [`read_mem_pool_usage`] の結果。`has_async_alloc` が偽で driver プール自体が存在しない「非対応環境」
+/// （`Disabled`）と、対応環境なのに `get_mem_pool`／`get_attribute` が失敗した「API 呼び出し異常」（`Failed`）を
+/// 区別する。`Failed` は診断の計測前提が崩れている可能性があるため、`print_pool_usage` でテスト失敗として扱う。
 enum PoolUsage {
     /// `has_async_alloc` が偽（`pool.rs::release_cached` と同じ判断）。
     Disabled,
@@ -350,9 +284,8 @@ fn phase_p0_transfer_only(
             .stream()
             .clone_dtoh(&c_dev)
             .expect("clone_dtoh must succeed on CUDA-equipped test runner");
-        // P4／P5 と同じ理由（Cursor Bugbot 指摘 discussion_r3921118928）で、
-        // `clone_dtoh` 完了前に `_c_host` が閉包末尾で暗黙 drop されるのを
-        // 防ぐため明示的に synchronize する。
+        // P4／P5 と同じ理由で、`clone_dtoh` 完了前に `_c_host` が閉包末尾で暗黙 drop されるのを防ぐため
+        // 明示的に synchronize する。
         device
             .stream()
             .synchronize()
@@ -360,10 +293,8 @@ fn phase_p0_transfer_only(
         drop(a_dev);
         drop(b_dev);
         drop(c_dev);
-        // codex-review 指摘（PR #1169 discussion）: 上記 drop が
-        // `cuMemFreeAsync` を enqueue する場合、ここで同期しないと
-        // 解放処理は計測区間外へ逃げて次イテレーションの最初の同期へ
-        // 混入する。P3（`phase_p3_h2d_only`）と同じ是正パターンを適用し、
+        // 上記 drop が `cuMemFreeAsync` を enqueue する場合、ここで同期しないと解放処理が計測区間外へ逃げて
+        // 次イテレーションの最初の同期へ混入する。P3（`phase_p3_h2d_only`）と同じパターンで、
         // 各サンプル内で解放完了まで確定させる。
         device
             .stream()
@@ -374,13 +305,10 @@ fn phase_p0_transfer_only(
 
 /// P1: デバイス確保＋解放のみ（コピー・memset なし）。
 ///
-/// codex-review 指摘（PR #1169 discussion_r3921097911）: `cuMemAllocAsync`
-/// はストリームへ enqueue するだけで返る非同期 API のため、`synchronize`
-/// なしで計測すると「ホスト側 enqueue 時間」しか測れず、H-B（デバイス側
-/// 確保が原因）を棄却する根拠にならない。確保完了・解放完了それぞれを
-/// 明示的に待ってから計測を終える（`fresh_overhead_diag_tests.rs` の
-/// D2H フェーズと同じ「非同期 API の後には synchronize で完了を確定
-/// させる」方針）。
+/// `cuMemAllocAsync` はストリームへ enqueue するだけで返る非同期 API のため、`synchronize` なしだと
+/// 「ホスト側 enqueue 時間」しか測れず、H-B（デバイス側確保が原因）を棄却する根拠にならない。
+/// 確保完了・解放完了をそれぞれ明示的に待ってから計測を終える（`fresh_overhead_diag_tests.rs` の D2H フェーズと
+/// 同じ「非同期 API の後には synchronize で完了を確定させる」方針）。
 fn phase_p1_alloc_only(
     device: &CudaDevice,
     config: &MeasurementConfig,
@@ -439,15 +367,9 @@ fn phase_p2_alloc_zeros(
 
 /// P3: H2D のみ（`clone_htod`。ホスト側ソースは計測外で確保・書き込み
 /// 済みの `host_src` を使う）。
-/// codex-review 指摘（PR #1169 discussion。P2 の `dev`
-/// drop 後にも見つかった同型の指摘）: `clone_htod` が返す `dev`
-/// を drop すると `cudarc` は `cuMemFreeAsync` を発行するのみで
-/// 完了を待たない。drop 直後に計測を終えると、その解放コストが
-/// 次イテレーションの synchronize（このクロージャの直後の H2D 分の
-/// synchronize）へ持ち越され、P3 単体の計測値に H2D 転送以外の
-/// コストが混入する。`phase_p2_alloc_zeros` の解放計測パターン
-/// （drop 後に synchronize して完了を待つ）に合わせ、drop 後にも
-/// synchronize してから計測を終える。
+/// `clone_htod` が返す `dev` を drop すると `cudarc` は `cuMemFreeAsync` を発行するのみで完了を待たない。
+/// drop 直後に計測を終えると解放コストが次イテレーションの synchronize へ持ち越され、P3 の計測値に H2D 転送以外の
+/// コストが混入する。`phase_p2_alloc_zeros` の解放計測パターンに合わせ、drop 後にも synchronize してから計測を終える。
 fn phase_p3_h2d_only(
     device: &CudaDevice,
     config: &MeasurementConfig,
@@ -473,14 +395,10 @@ fn phase_p3_h2d_only(
 /// P4: D2H のみ・宛先が毎回新規 `Vec`（未タッチページ仮説の再現確認）。
 /// `device_src` は常駐バッファとして計測外で確保する。
 ///
-/// Cursor Bugbot 指摘（PR #1169 discussion_r3921118928）: `clone_dtoh` は
-/// `cuMemcpyDtoHAsync` を発行するだけで返り、plain `Vec<T>` は
-/// `HostSlice::stream_synced_mut_slice` が `SyncOnDrop::Sync(None)` を
-/// 返すため drop 時の暗黙 sync も無い（`cudarc-0.19.8` 実装。
-/// `fresh_overhead_diag_tests.rs` の Fresh 分岐と同じ根拠）。synchronize
-/// なしで直後に drop すると、DMA 転送が進行中のままホスト宛先が解放
-/// される競合になりうる（GB10 実機で顕在化しうる）。転送完了を待って
-/// から drop する。
+/// `clone_dtoh` は `cuMemcpyDtoHAsync` を発行するだけで返り、plain `Vec<T>` は
+/// `HostSlice::stream_synced_mut_slice` が `SyncOnDrop::Sync(None)` を返すため drop 時の暗黙 sync も無い
+/// （`cudarc-0.19.8`。`fresh_overhead_diag_tests.rs` の Fresh 分岐と同じ根拠）。synchronize なしで直後に
+/// drop すると DMA 転送が進行中のままホスト宛先が解放される競合になりうるため、転送完了を待ってから drop する。
 fn phase_p4_d2h_fresh_vec(
     device: &CudaDevice,
     config: &MeasurementConfig,
@@ -517,15 +435,11 @@ fn phase_p5_d2h_reused_vec(
     // （P4 の「毎回新規 Vec」との差分がページタッチ由来であることを
     // 保証するため、確保・タッチ自体は計測ループの外に置く）。
     //
-    // codex-review 指摘（PR #1169）: `vec![f16::ZERO; numel]` の
-    // ゼロ初期化は Rust 上の値保証のみで、glibc の `calloc` 経路が
-    // 既にゼロ化済みの demand-zero page（mmap）をそのまま返した場合、
-    // 各ページへの物理的な書き込み（page fault によるコミット）は
-    // 発生しない。P4（毎回新規 Vec）との対照が成立するには host_buf の
-    // 全ページが実際にタッチ済みである必要があるため、
-    // `fresh_overhead_diag_tests.rs` の `DownloadVariant::PreTouched`
-    // と同じ方式（`black_box` 越しの非ゼロ書き込みで LLVM による
-    // 書き込みループの消去を防ぐ）で明示的に全要素へ書き込む。
+    // `vec![f16::ZERO; numel]` のゼロ初期化は Rust 上の値保証のみで、glibc の `calloc` 経路が demand-zero page
+    // （mmap）をそのまま返すと各ページへの物理書き込み（page fault によるコミット）は発生しない。P4 との対照が
+    // 成立するには host_buf の全ページが実際にタッチ済みである必要があるため、
+    // `fresh_overhead_diag_tests.rs` の `DownloadVariant::PreTouched` と同じ方式（`black_box` 越しの
+    // 非ゼロ書き込みで LLVM による書き込みループの消去を防ぐ）で明示的に全要素へ書き込む。
     let mut host_buf: Vec<f16> = vec![f16::ZERO; numel];
     for x in host_buf.iter_mut() {
         *x = std::hint::black_box(f16::from_f32(1.0));
@@ -545,26 +459,14 @@ fn phase_p5_d2h_reused_vec(
 /// P6: ホスト `Vec` 確保＋全ページタッチ＋解放のみ（GPU 非関与）。
 /// H-A の純ホスト成分（glibc mmap しきい値の寄与）を切り分ける。
 ///
-/// codex-review 指摘（PR #1169）: `vec![f16::ZERO; numel]` を
-/// `black_box` へ渡すだけでは Vec の値自体は最適化で消されなくなるが、
-/// 各要素への書き込みは発生しないため物理ページはタッチされない
-/// （`calloc` 経路が既にゼロ化済みの demand-zero page をそのまま
-/// 返しうる）。P6 は「全ページタッチ」を測る phase であるため、
-/// P5 と同じ方式（`black_box` 越しの非ゼロ書き込み）で明示的に
-/// 全要素へ書き込み、各ページへの物理コミットを強制する。
+/// `vec![f16::ZERO; numel]` を `black_box` へ渡すだけでは各要素への書き込みが発生せず、`calloc` 経路が返す
+/// demand-zero page は物理ページがタッチされない。P6 は「全ページタッチ」を測る phase なので、P5 と同じ方式
+/// （`black_box` 越しの非ゼロ書き込み）で全要素へ書き込み、物理コミットを強制する。
 ///
-/// codex-review 指摘（PR #1169 discussion "P6 page-touch stores can
-/// vanish"）: `bench_harness::run` が `black_box` で不透明化するのは
-/// `workload()` の呼び出し自体のみで、クロージャ内部の書き込みまでは
-/// 保護しない（本ファイル冒頭・`protocol.rs` のドキュメント参照）。
-/// 各要素の書き込み値を `black_box` しても `v` を後続で読まず `drop`
-/// するだけでは、書き込み先である `v` 自体は最適化で不要と判定されうる
-/// （dead store elimination）。以前の実装にあった
-/// `black_box(vec![...])`（アロケーションを不透明化して生かし続ける
-/// もの）が事前タッチ方式への変更で失われていたため、ループ後に
-/// `v`（の参照）を `black_box` へ渡し、コンパイラから見て `v` が
-/// 外部から観測されうる状態にすることで、直前の全書き込みが
-/// `drop` 前に消去されないことを保証する。
+/// `bench_harness::run` が `black_box` で不透明化するのは `workload()` の呼び出し自体だけで、クロージャ内部の
+/// 書き込みまでは保護しない（本ファイル冒頭・`protocol.rs` 参照）。`v` を後続で読まず `drop` するだけでは
+/// dead store elimination で書き込みが消えうるため、ループ後に `v` の参照を `black_box` へ渡し、
+/// 直前の全書き込みが `drop` 前に消去されないことを保証する。
 fn phase_p6_host_vec_touch_only(
     config: &MeasurementConfig,
     numel: usize,
@@ -584,15 +486,10 @@ fn phase_p6_host_vec_touch_only(
 /// `(48 MiB ×1)` vs `(24 MiB ×2)` を H2D（htod×N・synchronize）と D2H
 /// （dtoh×N・synchronize）の両方向で比較する。
 ///
-/// codex-review 指摘（PR #1169 discussion_r3921097920）: 以前の実装は
-/// H2D（`clone_htod`）の繰り返しのみを計測しており、D2H（P0／P4 相当。
-/// `alloc_zeros`／D2H）を含まないため、`docs/perf/
-/// cuda-large-buffer-percall-alloc-transfer-threshold.md` の「閾値は
-/// 単体バッファサイズに働き合計転送サイズには働かない」という結論
-/// （§4.5・§6 の 2）の根拠に D2H 側が欠けていた。P4（`phase_p4_d2h_
-/// fresh_vec`）と同じ「宛先が毎回新規 `Vec`」の未タッチページ方式で、
-/// 新規 D2H 宛先を用いた対照実験を追加し、単体サイズのみ変えて D2H
-/// 総量を固定する。
+/// D2H 側も計測する（P4 と同じ「宛先が毎回新規 `Vec`」の未タッチページ方式）。
+/// `docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` の「閾値は単体バッファサイズに
+/// 働き合計転送サイズには働かない」（§4.5・§6 の 2）という結論に D2H 側の根拠も要るため、
+/// 単体サイズだけを変えて D2H 総量を固定する対照実験とする。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 想定）必須。イシュー #1146 の診断専用テストで受け入れ判定には使わない"]
 fn large_buffer_percall_fixed_total_size_comparison() {
@@ -657,10 +554,8 @@ fn large_buffer_percall_fixed_total_size_comparison() {
                 .synchronize()
                 .expect("synchronize must succeed on CUDA-equipped test runner");
             drop(dev_bufs);
-            // codex-review 指摘（PR #1169 discussion。phase_p3_h2d_only と
-            // 同型）: `dev_bufs` drop は `cuMemFreeAsync` を発行するのみで
-            // 完了を待たない。次ケースの H2D 計測へ解放コストが持ち越され
-            // ないよう、drop 後にも synchronize して解放完了を待つ。
+            // `phase_p3_h2d_only` と同型: `dev_bufs` drop は `cuMemFreeAsync` を発行するのみで完了を待たない。
+            // 次ケースの H2D 計測へ解放コストが持ち越されないよう、drop 後にも synchronize して解放完了を待つ。
             device
                 .stream()
                 .synchronize()
@@ -679,7 +574,7 @@ fn large_buffer_percall_fixed_total_size_comparison() {
             s_h2d.slow_count,
         );
 
-        // --- D2H 側（新規。codex-review 指摘対応） ---
+        // --- D2H 側 ---
         // デバイス側ソースは計測外で確保する（H2D 転送時間を D2H 計測へ
         // 混入させないため。P4 の `device_src` 常駐方式と同じ）。
         let device_srcs: Vec<cudarc::driver::CudaSlice<f16>> = buffers
@@ -704,9 +599,8 @@ fn large_buffer_percall_fixed_total_size_comparison() {
                         .expect("clone_dtoh must succeed on CUDA-equipped test runner"),
                 );
             }
-            // P4／P5 と同じ理由（Cursor Bugbot 指摘 discussion_r3921118928）
-            // で、`clone_dtoh` 完了前に `host_bufs` が drop されるのを防ぐ
-            // ため明示的に synchronize する。
+            // P4／P5 と同じ理由で、`clone_dtoh` 完了前に `host_bufs` が drop されるのを防ぐため
+            // 明示的に synchronize する。
             device
                 .stream()
                 .synchronize()
@@ -727,11 +621,8 @@ fn large_buffer_percall_fixed_total_size_comparison() {
         );
 
         drop(device_srcs);
-        // codex-review 指摘（PR #1169 discussion）: H2D 側と同じ理由で、
-        // `device_srcs` drop（`cuMemFreeAsync` enqueue）の完了を待たずに
-        // 次ケースへ進むと、解放コストが次ケースの H2D 計測（本ループ
-        // 先頭の `clone_htod` 合算）へ持ち越されうる。ケース境界で同期し
-        // 解放完了を確定させる。
+        // H2D 側と同じ理由で、`device_srcs` drop（`cuMemFreeAsync` enqueue）の完了を待たずに次ケースへ
+        // 進むと、解放コストが次ケースの H2D 計測へ持ち越されうる。ケース境界で同期し解放完了を確定させる。
         device
             .stream()
             .synchronize()
@@ -858,11 +749,9 @@ fn large_buffer_percall_alloc_transfer_triage_record() {
                 );
 
                 drop(device_src);
-                // codex-review 指摘（PR #1169 discussion）: 上記 drop も
-                // `cuMemFreeAsync` を enqueue するのみで完了を待たないため、
-                // P0／P3 と同じ「drop 後同期」の契約に揃えて同期する。
-                // 未同期のままだと解放完了コストが計測区間外へ逃げ、次ラン
-                // （降順パスなら次サイズ）の P0 cold 計測へ混入しうる。
+                // 上記 drop も `cuMemFreeAsync` を enqueue するのみで完了を待たないため、P0／P3 と同じ
+                // 「drop 後同期」の契約に揃えて同期する。未同期だと解放完了コストが計測区間外へ逃げ、
+                // 次ラン（降順パスなら次サイズ）の P0 cold 計測へ混入しうる。
                 device
                     .stream()
                     .synchronize()

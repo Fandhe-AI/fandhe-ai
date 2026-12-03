@@ -39,44 +39,21 @@ const TRANSPOSE_TILE_BLOCK_DIM: (u32, u32, u32) = (
 /// タイル一辺との対応制約を受けない）。
 const NAIVE_TRANSPOSE_BLOCK_DIM: (u32, u32, u32) = (16, 16, 1);
 
-/// dtype 依存スウィズルのホスト側**参照実装**（純関数）。
+/// dtype 依存スウィズルのホスト側参照実装（純関数）。
 ///
-/// smem タイル内の列インデックス `col` を、行 `row` に応じて XOR で
-/// 並べ替える（TileLang 由来の一般形「周期 = 8 / dtype バイト数」を
-/// `kernels_transpose::SWIZZLE_PERIOD_F32`/`SWIZZLE_PERIOD_F16` として
-/// 具体化し、周期内の下位ビットのみを反転する CUTLASS/TileLang 系の
-/// 定番スウィズル形）。
-///
-/// `period`（`8 / elem_bytes`）が 2 のべき乗であることを利用し、
-/// `col` の `period` 未満の下位ビットのみを `row` の対応ビットと XOR する
-/// （`mask = period - 1`）。XOR は対合（involution）のため、固定した
-/// `row` に対する `col -> swizzled_col` の写像は `0..TILE` 上で全単射に
-/// なる（`period` が `TILE` を割り切る限り、`period` 個のブロックそれぞれ
-/// が独立に置換されるため。`TRANSPOSE_TILE`（32）は 2/4 いずれでも割り切れる。
+/// smem タイル内の列インデックス `col` を、行 `row` に応じて XOR で並べ替える（周期 = 8 / dtype バイト数を
+/// `kernels_transpose::SWIZZLE_PERIOD_F32`/`SWIZZLE_PERIOD_F16` として具体化した CUTLASS/TileLang 系のスウィズル）。
+/// `period`（2 のべき乗）を使い、`col` の `period` 未満の下位ビットだけを `row` の対応ビットと XOR する
+/// （`mask = period - 1`）。XOR は対合のため、固定した `row` に対する `col -> swizzled_col` は `0..TILE` 上で
+/// 全単射になる（`period` が `TILE` を割り切る限り。`TRANSPOSE_TILE`〈32〉は 2/4 いずれでも割り切れる。
 /// 単体テスト `swizzle_is_bijective_per_row` が全域を機械検査する）。
 ///
-/// # panic 契約
-///
-/// `elem_bytes` が 8 を割り切らない値（1/2/4/8 以外）で呼ばれた場合のみ
-/// `debug_assert!` で検査する。呼び出し元（本ファイル内テスト・
-/// `kernels_transpose.rs` の定数から導出される値のみ）はいずれも 2/4 を
-/// 渡すため、通常経路では到達しない防御的検査（`swizzle.rs::
-/// swizzled_block_idx` と同じ「外部入力を直接受けないため debug_assert
-/// のみで足りる」判断）。
-///
-/// # 呼び出し文脈（生産経路からは到達しない参照実装）
-///
-/// 本関数は `kernels_transpose.rs::transpose_smem_source_f32`/
-/// `transpose_smem_source_f16` が生成する CUDA C++ 側の `SMEM_COL` マクロ
-/// と同一設計を Rust で独立に再実装したものであり、GPU 実行経路からは
-/// 直接呼ばれない（呼ばれるのは生成された CUDA 文字列であり、この Rust
-/// 関数そのものではない。`swizzle.rs` 冒頭コメントと同じ位置づけ）。
-///
-/// `#[allow(dead_code)]`: 呼び出し元は本ファイル末尾の `#[cfg(test)]`
-/// テスト（`swizzle_is_bijective_per_row` 等）のみであり、`cargo build`
-/// （テスト cfg なし）では未使用と判定される。`swizzle.rs::
-/// swizzled_block_idx` の `#[allow(dead_code)]` と同じ判断パターン
-/// （参照実装の正しさをテストで独立検証するための意図的な設計）。
+/// - panic: `elem_bytes` が 1/2/4/8 以外のときだけ `debug_assert!` で検査する（呼び出し元は 2/4 しか渡さず、
+///   `swizzle.rs::swizzled_block_idx` と同じく外部入力を直接受けないため）。
+/// - 位置づけ: `kernels_transpose.rs::transpose_smem_source_f32`/`transpose_smem_source_f16` が生成する
+///   CUDA C++ 側の `SMEM_COL` マクロと同一設計を独立に再実装したもので、GPU 実行経路からは呼ばれない
+///   （`swizzle.rs` 冒頭と同じ位置づけ）。`#[allow(dead_code)]` は、呼び出し元が `#[cfg(test)]` のテスト
+///   （`swizzle_is_bijective_per_row` 等）だけで、テスト cfg なしでは未使用と判定されるため。
 #[allow(dead_code)]
 pub fn swizzled_smem_col(row: u32, col: u32, elem_bytes: u32) -> u32 {
     debug_assert!(elem_bytes.is_power_of_two() && elem_bytes <= 8);
@@ -123,12 +100,9 @@ pub(crate) fn validate_transpose_dims(src_len: usize, m: u32, n: u32) -> Result<
 
 /// 出力バッファ `dst_dev` の長さが `out_m*out_n` と一致することを検証する。
 ///
-/// `gemm.rs::validate_output_len` の転置版。`launch_naive_f32`/
-/// `launch_smem_f32`/`launch_tiled_transposed_f32` は出力バッファを起動側
-/// で確保せず呼び出し元から受け取るため、[`validate_transpose_dims`] が
-/// 検証する「入力長が `m*n` と一致する」だけでは C 側の OOB 書き込みを
-/// 防げない（`gemm.rs::validate_output_len` ドキュメンテーションコメント
-/// 「PR #349 codex-review 指摘 P0」と同じ理由）。
+/// `gemm.rs::validate_output_len` の転置版。`launch_naive_f32`/`launch_smem_f32`/`launch_tiled_transposed_f32` は
+/// 出力バッファを起動側で確保せず受け取るため、[`validate_transpose_dims`] が検証する「入力長が `m*n` と一致する」
+/// だけでは C 側の OOB 書き込みを防げない（`gemm.rs::validate_output_len` と同じ理由）。
 pub(crate) fn validate_transpose_output_len(
     dst_len: usize,
     out_m: u32,
@@ -173,26 +147,19 @@ pub(crate) fn tiled_launch_config(m: u32, n: u32) -> LaunchConfig {
 
 /// CUDA のグリッド次元 y/z の上限（compute capability に依らない固定値。
 /// NVIDIA CUDA Programming Guide の `maxGridSize[1]`/`maxGridSize[2]`）。
-/// [`tiled_launch_config`] の `grid_dim.1`（`m.div_ceil(TRANSPOSE_TILE)`）は
-/// この上限を超えると `cuLaunchKernel` が起動失敗する（イシュー #1214
-/// codex-review 指摘: NT で `n`（`gemm.rs::CudaGemm::run_tiled_f32_nt` の
-/// 転置対象行数）が `65_535 * TRANSPOSE_TILE` を超える形状、TN で `k` が
-/// 同様の形状で発生しうる）。`gemm.rs::CudaGemm::transpose_to_pooled` の
-/// grid.x（`n.div_ceil(TRANSPOSE_TILE)`）は x 次元の上限（2^31-1）が
-/// 十分大きいため対象外。
+/// [`tiled_launch_config`] の `grid_dim.1`（`m.div_ceil(TRANSPOSE_TILE)`）がこれを超えると `cuLaunchKernel` が
+/// 起動失敗する（NT で `n`〈`gemm.rs::CudaGemm::run_tiled_f32_nt` の転置対象行数〉が
+/// `65_535 * TRANSPOSE_TILE` を超える形状、TN で `k` が同様の形状）。`gemm.rs::CudaGemm::transpose_to_pooled` の
+/// grid.x（`n.div_ceil(TRANSPOSE_TILE)`）は x 次元の上限（2^31-1）が十分大きいため対象外。
 pub(crate) const MAX_GRID_DIM_Y: u32 = 65_535;
 
-/// [`tiled_launch_config`] が構築する grid.y（`rows.div_ceil(
-/// TRANSPOSE_TILE)`）が [`MAX_GRID_DIM_Y`] 以内に収まるかを判定する。
+/// [`tiled_launch_config`] が構築する grid.y（`rows.div_ceil(TRANSPOSE_TILE)`）が [`MAX_GRID_DIM_Y`]
+/// 以内に収まるかを判定する。
 ///
-/// `gemm.rs::CudaGemm::run_tiled_f32_nt`／`run_tiled_f32_tn`／
-/// `launch_tiled_f32_resident_nt`（イシュー #1214）の呼び出し元
-/// （`ops.rs::dense_transposed_view` 判定分岐）が、GPU 側 smem 転置
-/// カーネル経由の NT/TN 入口を選ぶ前にこの検査を行い、超過する場合は
-/// 転置入口を使わず `Tensor::contiguous()` 経由の従来経路（NN GEMM の
-/// み。転置を伴わないため grid.y はこの制約を受けない）へフォール
-/// バックする。NN 経路がこの形状を処理できるにも関わらず NT/TN 入口が
-/// 起動失敗する後退を防ぐ（codex-review P2 指摘）。
+/// `gemm.rs::CudaGemm::run_tiled_f32_nt`／`run_tiled_f32_tn`／`launch_tiled_f32_resident_nt` の呼び出し元
+/// （`ops.rs::dense_transposed_view` 判定分岐）が、smem 転置カーネル経由の NT/TN 入口を選ぶ前にこの検査を行い、
+/// 超過する場合は `Tensor::contiguous()` 経由の NN GEMM（転置を伴わず grid.y の制約を受けない）へ
+/// フォールバックする。NN 経路が処理できる形状で NT/TN 入口だけが起動失敗する後退を防ぐ。
 pub(crate) fn transpose_rows_fit_grid_y_limit(rows: u32) -> bool {
     rows.div_ceil(kernels_transpose::TRANSPOSE_TILE) <= MAX_GRID_DIM_Y
 }
@@ -214,9 +181,7 @@ fn naive_launch_config(m: u32, n: u32) -> LaunchConfig {
 /// GEMM epilogue 融合転置（opt-in）のコンパイル済みハンドルを保持する。
 pub struct CudaTranspose {
     stream: Arc<CudaStream>,
-    /// capture 排他（`with_driver_call`）に使うデバイス ordinal
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。`gemm.rs::
-    /// CudaGemm::ordinal` と同じ役割）。
+    /// capture 排他（`with_driver_call`）に使うデバイス ordinal（`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     naive_f32: CudaFunction,
     naive_f16: CudaFunction,
@@ -310,11 +275,9 @@ impl CudaTranspose {
         })
     }
 
-    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・
-    /// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加
-    /// させる（codex-review P0 指摘対応・PR #1390 再々修正。実体は
-    /// `context_cache::with_driver_call` へ委譲。`gemm.rs::CudaGemm::
-    /// with_driver_call` doc コメント参照）。
+    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる（実体は `context_cache::with_driver_call` へ委譲。
+    /// `gemm.rs::CudaGemm::with_driver_call` doc 参照）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -338,10 +301,8 @@ impl CudaTranspose {
     /// `src`（f32）をデバイスへ転送する。ベンチマークが計測区間外で使う
     /// ため公開する（`gemm_mma.rs::CudaMmaGemm::upload_f16` と同じ理由）。
     ///
-    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。理由は
-    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント
-    /// 参照）。
+    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]（理由は
+    /// `gemm.rs::CudaGemm::upload_f32` の doc 参照）。
     pub fn upload_f32(&self, src: &[f32]) -> Result<GuardedSlice<f32>, CudaError> {
         self.with_driver_call(|| {
             let dev = self.stream.clone_htod(src)?;
@@ -363,28 +324,21 @@ impl CudaTranspose {
 
     /// デバイス常駐バッファ（f32）をホストへ回収する。
     ///
-    /// 同期点（#1013）: 常駐 `launch_*_f32` は非同期投入のみで完了を
-    /// 待たないため、本関数が readback ヘルパー経由で完了を確定する
-    /// （`memory.rs::readback` ドキュメンテーションコメント参照）。
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で capture 排他へ参加させる。
+    /// 同期点: 常駐 `launch_*_f32` は非同期投入のみで完了を待たないため、本関数が readback ヘルパー経由で
+    /// 完了を確定する（`memory.rs::readback` doc 参照）。`Self::with_driver_call` で capture 排他へ参加させる。
     pub fn download_f32(&self, dev: &GuardedSlice<f32>) -> Result<Vec<f32>, CudaError> {
         self.with_driver_call(|| crate::memory::readback(&self.stream, dev.as_raw()))
     }
 
-    /// ストリームの完了を明示的に待つ（イシュー #1013。
-    /// `gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で capture 排他へ参加させる。
+    /// ストリームの完了を明示的に待つ（`gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
+    /// `Self::with_driver_call` で capture 排他へ参加させる。
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.with_driver_call(|| Ok(self.stream.synchronize()?))
     }
 
-    /// 素朴転置（f32）を、デバイス常駐済みの `src_dev`/`dst_dev` に対して
-    /// 起動し完了を待つ（H2D/D2H を含まない区間）。safe な公開 API のため
-    /// `gemm_mma.rs::launch_f16` と同じく本関数自身が形状検証を行う
-    /// （呼び出し元の事前検証に依存しない。PR #349 codex-review 指摘 P0
-    /// と同型の判断）。
+    /// 素朴転置（f32）を、デバイス常駐済みの `src_dev`/`dst_dev` に対して起動し完了を待つ
+    /// （H2D/D2H を含まない区間）。safe な公開 API のため、`gemm_mma.rs::launch_f16` と同じく
+    /// 本関数自身が形状検証を行う（呼び出し元の事前検証に依存しない）。
     pub fn launch_naive_f32(
         &self,
         src_dev: &GuardedSlice<f32>,
@@ -453,13 +407,9 @@ impl CudaTranspose {
     ) -> Result<(), CudaError> {
         validate_tiled_transposed_gemm_dims(a_dev.as_raw().len(), b_dev.as_raw().len(), m, n, k)?;
         validate_transpose_output_len(c_t_dev.as_raw().len(), n, m)?;
-        // codex-review P0 指摘対応（PR #1390 再々修正）: 以降が実際に
-        // driver へ触れる区間（memset_zeros・カーネル起動）のため
-        // `Self::with_driver_call` で capture 排他へ参加させる。
-        // `GuardedSlice::as_raw`／`as_raw_mut`（crate 内部限定）は
-        // `memory.rs::GuardedSlice` ドキュメンテーションコメント
-        // 「公開アクセス面」参照（codex-review P0 再指摘対応・PR #1390
-        // 再々々修正）。
+        // 以降が実際に driver へ触れる区間（memset_zeros・カーネル起動）のため、
+        // `Self::with_driver_call` で capture 排他へ参加させる。`GuardedSlice::as_raw`／`as_raw_mut`
+        // （crate 内部限定）は `memory.rs::GuardedSlice` の doc「公開アクセス面」参照。
         self.with_driver_call(|| {
             self.launch_tiled_transposed_f32_body(
                 a_dev.as_raw(),
@@ -488,30 +438,13 @@ impl CudaTranspose {
             return Ok(());
         }
         if k == 0 {
-            // k==0 は `run_tiled_transposed_f32` の早期 return と同じ理由
-            // （K 方向の累積対象が存在しない = C は全 0 という GEMM の数学的
-            // 定義。`gemm.rs::run_tiled_bias_act_f32` の「k == 0」節と同じ
-            // 契約）。ただし本関数は safe な公開 API であり、任意の
-            // `CudaSlice<f32>`（確保・再利用した非ゼロバッファを含む）を
-            // `c_t_dev` として受け取れる。カーネル起動を省略するだけでは
-            // `c_t_dev` の既存内容が残ってしまい「正常終了時は必ず
-            // `(A @ B)^T` の値になる」という数値契約を破る（codex-review
-            // 指摘 P1・PR #690）。カーネル起動を省略する代わりに
-            // `c_t_dev` を明示的にゼロクリアすることで、呼び出し元が
-            // ゼロ初期化済みバッファ（`alloc_output_f32`）を渡したかに
-            // 依らず数学的に正しい結果を保証する。
-            // `memset_zeros` は同一ストリーム上への非同期投入に留まる。
-            // 旧実装はここで `synchronize()` を挟んでいたが、イシュー
-            // #1013 で本関数（常駐 API）の契約を「ストリームへの非同期
-            // 投入のみ。完了保証は呼び出し元の次の同期点（`download_*`／
-            // `MemoryOps::download`／明示 `synchronize`）に委ねる」へ
-            // 統一した（`docs/backend-cuda-async-execution-design.md`
-            // §3〜§4）。単一ストリームの FIFO 順序保証により、後続の
-            // 同期点は本 `memset_zeros` を含む全ての先行投入を合わせて
-            // 待つため、codex-review 指摘（PR #690）が懸念した「stale 値
-            // の観測」「非同期実行エラーの取りこぼし」は生じない（同期点
-            // 自体が readback ヘルパー等へ集約され、契約として保証される
-            // ため）。
+            // k==0 は `run_tiled_transposed_f32` の早期 return と同じ理由（K 方向の累積対象が無く、
+            // C は全 0 という GEMM の数学的定義。`gemm.rs::run_tiled_bias_act_f32` の「k == 0」節と同じ契約）。
+            // 本関数は safe な公開 API で、`c_t_dev` に非ゼロの既存バッファを受け取りうる。起動を省略するだけだと
+            // 「正常終了時は必ず `(A @ B)^T` の値になる」数値契約を破るため、`c_t_dev` を明示的にゼロクリアする。
+            // `memset_zeros` は同一ストリームへの非同期投入のみ。常駐 API の契約は「非同期投入のみで、
+            // 完了保証は呼び出し元の次の同期点に委ねる」で（`docs/backend-cuda-async-execution-design.md`
+            // §3〜§4）、単一ストリームの FIFO 順序により後続の同期点が本 `memset_zeros` も待つ。
             self.stream.memset_zeros(c_t_dev)?;
             return Ok(());
         }
@@ -546,8 +479,7 @@ impl CudaTranspose {
     /// `launch_smem_f32` で共有。呼び出し元が既に形状検証済みのため本関数
     /// 自体は検証しない）。
     ///
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で本体（カーネル起動）を capture 排他へ参加させる。
+    /// `Self::with_driver_call` で本体（カーネル起動）を capture 排他へ参加させる。
     fn launch_f32(
         &self,
         func: &CudaFunction,
@@ -709,9 +641,7 @@ impl CudaTranspose {
         n: u32,
         cfg: LaunchConfig,
     ) -> Result<Vec<f16>, CudaError> {
-        // codex-review P0 指摘対応（PR #1390 再々修正）: `Self::
-        // with_driver_call` で本体（H2D・確保・起動・readback）全体を
-        // capture 排他へ参加させる。
+        // `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を capture 排他へ参加させる。
         self.with_driver_call(|| {
             let src_dev = self.stream.clone_htod(src)?;
             let mut dst_dev = self
@@ -893,11 +823,9 @@ mod tests {
         validate_tiled_transposed_gemm_dims(4, 6, 2, 3, 2).expect("shape matches");
     }
 
-    /// [`transpose_rows_fit_grid_y_limit`] がグリッド次元上限 65,535 を
-    /// 正しく判定することを検査する（イシュー #1214 codex-review 指摘:
-    /// NT で `n=2_097_121`（`k=2` の形状で発生した実例）が `grid.y=65_536`
-    /// となり起動失敗する回帰の再発防止）。境界値（ちょうど上限に収まる
-    /// `rows`／ちょうど 1 超える `rows`）を機械検査する。
+    /// [`transpose_rows_fit_grid_y_limit`] がグリッド次元上限 65,535 を正しく判定することを検査する
+    /// （NT で `n=2_097_121`、`k=2` の形状が `grid.y=65_536` となり起動失敗する回帰の再発防止）。
+    /// 境界値（ちょうど上限に収まる `rows`／ちょうど 1 超える `rows`）を機械検査する。
     #[test]
     fn transpose_rows_fit_grid_y_limit_rejects_reported_regression_shape() {
         // 実際の指摘形状（NT: n=2_097_121）。65_535 * 32 = 2_097_120 が
