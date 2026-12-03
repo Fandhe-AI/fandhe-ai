@@ -1,12 +1,11 @@
-//! `Op::BatchNorm` の `create_graph` 対応（イシュー #3079・決定記録
+//! `Op::BatchNorm` の `create_graph` 対応（決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §28）の総括的な適用判定を正のプローブで確かめる
 //! 統合テスト。
 //!
 //! BatchNorm の二階構造は `LayerNorm` と同じ S1 構造をチャネル行 `[c, n·spatial]` 上に組み、構造を
-//! 積む前に `create_graph_norm::check_structure_stages`（#3078 で導入した構造段の上界判定を
-//! `w`・`b` の軸と eval の固定統計へ拡張したもの）を通す。PR #3348 のレビュー指摘（Codex P1 × 8・
-//! Cursor Bugbot 1 件）はいずれも「有限な入力・upstream で構造の中間値が f32 を超える」類型で、
-//! ここではその全例について「受理なら 1 階・`cg.grad`・二階（seed の各要素の絶対値 ≤ 1）・孫テープ
+//! 積む前に `create_graph_norm::check_structure_stages`（構造段の上界判定を `w`・`b` の軸と eval の
+//! 固定統計へ拡張したもの）を通す。「有限な入力・upstream で構造の中間値が f32 を超える」類型の
+//! 全例について「受理なら 1 階・`cg.grad`・二階（seed の各要素の絶対値 ≤ 1）・孫テープ
 //! 再生が有限かつ一致」「拒否なら `Err(Backward)` で `child` が空」を固定し、train／eval・
 //! weight／bias の有無・微分対象 `x`／`w`／`b`・upstream の大きさを掛け合わせた掃引で同じ契約を
 //! 確かめる（判定を外すと受理側の有限性検査が落ちる）。
@@ -422,7 +421,7 @@ fn rejected_review_examples_at_moderate_scale_are_accepted() {
 }
 
 /// eval の `x=mean=3e38`・`var=0` は `x − mean = 0` で `∂dw/∂x = g·rstd`（`rstd = 1/√eps ≈ 316.23`）が
-/// 有限な正解を持つ（Codex 1・4 の値の突合）。
+/// 有限な正解を持つ（値の突合）。
 #[test]
 fn eval_huge_constant_input_mixed_hessian_value() {
     for (g, expected) in [(1.0f32, 316.227_77f64), (1e20, 3.162_277_7e22)] {
@@ -455,7 +454,7 @@ fn eval_huge_constant_input_mixed_hessian_value() {
     }
 }
 
-/// Codex 7 の論点（孫テープ再生でホスト補正値が失われる）: 判定を通る入力でも、構造側の f32
+/// 孫テープ再生でホスト補正値が失われない: 判定を通る入力でも、構造側の f32
 /// 逐次和とホスト関数の f64 縮約は丸めが異なりうる（`g=[2^24,1,1]` は f32 逐次和が `2^24`、
 /// f64 縮約は `2^24+2`）。`db` の値は子テープでも孫テープ再生でもホスト関数の値（1 階と bit 同一）
 /// を保つ（`Op::BatchNormGradHost` が再生時にホスト関数で再計算する）。

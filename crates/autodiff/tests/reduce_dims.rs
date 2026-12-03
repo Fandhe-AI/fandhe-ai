@@ -216,8 +216,7 @@ fn max_dims_single_axis_is_bit_identical_to_max() {
 
 #[test]
 fn sum_dims_rank_one_is_bit_identical_to_sum_not_full_reduction() {
-    // 回帰テスト（codex-review／Cursor Bugbot 指摘。イシュー #1719
-    // PR #1829）: `merge_for_reduction` が全軸判定（`reduced_axes.len()
+    // 回帰テスト: `merge_for_reduction` が全軸判定（`reduced_axes.len()
     // == rank`）を単一軸判定より先に評価すると、rank=1 の
     // `sum_dims(&[0], false)` が `sum(Some(0))`（単一軸・逐次加算）
     // ではなく `sum(None)`（全軸・CPU 実装は 4096 要素単位の部分和を

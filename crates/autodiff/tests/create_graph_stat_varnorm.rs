@@ -723,7 +723,7 @@ impl CustomFunction for IdentityCustomFn {
     }
 }
 
-/// 回帰（PR #3942 Codex P1）: PNorm の f32 微分係数 overflow（x=[1e-30,1]・p=0.5）は拒否して
+/// 回帰: PNorm の f32 微分係数 overflow（x=[1e-30,1]・p=0.5）は拒否して
 /// child を空に保ち、ゼロ要素を含む x=[0,0.75]・p=300 は死に枝が NaN を作らず二階が有限。
 #[test]
 fn pnorm_coefficient_overflow_rejected_and_dead_branch_finite() {

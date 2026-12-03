@@ -1,17 +1,17 @@
-//! 常駐学習チェーンの Conv2d・MaxPool2d・Flatten・Linear ノード（イシュー #4381・#4384・#4385。決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4381・#4384・#4385 の節）の事前検証と encode。
+//! 常駐学習チェーンの Conv2d・MaxPool2d・Flatten・Linear ノードの事前検証と encode（決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4381・#4384・#4385 の節）。
 //!
 //! # 役割と呼び出し文脈
-//! 親モジュール `train_chain` の `precheck_train_chain_nodes`（事前検証）が Conv2d・MaxPool2d ノードを含む列を見つけると
-//! [`DeviceParamStore::plan_conv_train_chain`] へ委譲し、`train_step_device_chain_nodes_once` が
-//! [`DeviceParamStore::encode_conv_train_chain`] を Linear・LayerNorm 用の `encode_train_chain` の代わりに
-//! 呼ぶ。SGD の更新・`step_count`・世代・poison の判定・バッファ退避は親の尾部を共有する（二重に書かない）。
-//! 部品は `BackendOps::conv2d_forward_device_tracked`（#4380）・`conv2d_backward_weight_device_tracked`・
-//! `conv2d_backward_input_device_tracked`（#4381）・`max_pool2d_forward_device_tracked`・
-//! `max_pool2d_backward_device_tracked`（#4384。勝者の索引は持たず backward が入力から再計算する）。
+//! 親モジュール `train_chain` の `precheck_train_chain_nodes` が Conv2d・MaxPool2d ノードを含む列を
+//! 見つけると [`DeviceParamStore::plan_conv_train_chain`] へ委譲し、`train_step_device_chain_nodes_once`
+//! が [`DeviceParamStore::encode_conv_train_chain`] を `encode_train_chain` の代わりに呼ぶ。SGD の更新・
+//! `step_count`・世代・poison の判定・バッファ退避は親の尾部を共有する（二重に書かない）。部品は
+//! `BackendOps` の `conv2d_forward_device_tracked`・`conv2d_backward_{weight,input}_device_tracked`・
+//! `max_pool2d_{forward,backward}_device_tracked`（勝者の索引は持たず backward が入力から再計算する）。
 //! Flatten 後の Linear は dense チェーンと同じ `linear_forward_device_tracked`・
 //! `gemm_fp32_strict_into_device_tracked` と、行優先の d_input を作る `gemm_resident_lhs_device_tracked`
-//! （#4385。下記）を使う。いずれも CPU が実装し、CUDA は Conv2d forward（#4502）・backward（#4503）と MaxPool2d の 2 部品（#4504）が、Metal は Conv2d forward（#4513）・backward（#4514）と MaxPool2d の 2 部品（#4515）が実装済み（実機 bit 比較は未検証。CUDA は #4509）。ROCm は既定の `Unsupported`。
+//! （下記）を使う。いずれも CPU・CUDA・Metal が実装済み（実機 bit 比較は未検証。CUDA は #4509）。
+//! ROCm は既定の `Unsupported`。
 //!
 //! # 範囲（これ以外は書き込み・デバイス演算の前に型付きエラー）
 //! - 層列は「Conv2d・MaxPool2d の並び」＋「Flatten 1 回＋Linear の並び（任意）」だけ。Flatten なしの
@@ -24,8 +24,8 @@
 //!   `DeviceBuffer::reshape_in_place` で付け替える。データは動かない）。Linear の活性化は `None`・`Relu` だけ
 //! - Flatten 境界の Linear の d_input は `gemm_resident_lhs_device_tracked(g [m,n], W [k,n], Transposed)` が返す
 //!   **行優先 `[m, k]`**（dense チェーンの転置格納 `[k, m]` は使わない。Conv の dW・dX と MaxPool の backward が
-//!   行優先 4 次元しか読めないため）。GPU 実装（U・M 系）もこの 2 点（metadata-only の Flatten・行優先 dX）に従う
-//! - 損失は MSE（mean）、または CrossEntropy（mean。#4489）。CE は最終出力が rank 2（Flatten→Linear で終わる列）
+//!   行優先 4 次元しか読めないため）。GPU 実装もこの 2 点（metadata-only の Flatten・行優先 dX）に従う
+//! - 損失は MSE（mean）、または CrossEntropy（mean）。CE は最終出力が rank 2（Flatten→Linear で終わる列）
 //!   に限り、目標は `upload_class_targets` のハンドルで C は最終 Linear の幅（dense と共有の
 //!   `check_class_target_handle`）。rank 4 の最終出力は演算発行前に `InvalidArgument`
 //! - 活性化は `None`・`Relu` だけ（それ以外は `Unsupported`。末尾の `Relu` は `allow_final_activation` に従う）

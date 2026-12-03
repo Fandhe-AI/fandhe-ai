@@ -857,7 +857,7 @@ fn rnn_gru_cells_neighbouring_unsupported_op_stays_fail_closed() {
     }
 }
 // ---------------------------------------------------------------------
-// 型付き拒否のプローブ（PR #3952 codex 指摘。正のプローブ＝拒否、負のプローブ＝受理）
+// 型付き拒否のプローブ（正のプローブ＝拒否、負のプローブ＝受理）
 // ---------------------------------------------------------------------
 
 /// B=D=1 の 1 要素セルを作り、`loss = c·Σh` に対する `backward_create_graph` の結果を返す。
@@ -953,7 +953,7 @@ fn rnn_gru_large_but_safe_scale_is_accepted() {
 
 #[test]
 fn gru_n_rounding_gap_is_not_amplified_into_gradient() {
-    // PR #3952 の codex P1: n が 1 と 0.99999976 に割れる入力（REQ-2 の許容内）でも、
+    // n が 1 と 0.99999976 に割れる入力（REQ-2 の許容内）でも、
     // `1 − n²` と上流 1e4 の増幅で w_ih の勾配がずれないこと（n の値を forward の FMA 値へ補正する）。
     let tape = Tape::new_with_ops(common::naive_ops());
     let child = Tape::new_with_ops(common::naive_ops());

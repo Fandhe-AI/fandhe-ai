@@ -1,5 +1,4 @@
-//! `max_unpool_ops::max_unpool{1,2,3}d`（イシュー #2644）の `Tape`／`Var` を経由する
-//! end-to-end 統合テスト。
+//! `max_unpool_ops::max_unpool{1,2,3}d` の `Tape`／`Var` を経由する end-to-end 統合テスト。
 //!
 //! - 実 PyTorch 2.14.0 の実行値 fixture
 //!   （`tests/fixtures/conv-transpose3d-max-unpool-pytorch-reference/
@@ -9,11 +8,10 @@
 //! - **重複索引の意味論（意図的な PyTorch 差分。`docs/autodiff-conv-transpose3d-max-unpool-decision.md`
 //!   §5）**: forward は `ScatterReduce::Overwrite`（row-major 走査で最後の書き手が残る）。PyTorch 2.14.0
 //!   の CPU カーネルは重複索引で書き込みを並列に競合させ、複数スレッド実行では勝者が実行ごとに変わる
-//!   （実測。fixture は `torch.set_num_threads(1)` で生成しており、その場合は最後の書き手が残る）。
-//!   重複位置の forward は PyTorch ではなくテスト内の独立オラクル（走査順シミュレーション）と手計算で
-//!   固定する。勾配は本実装が forward の真の随伴（最後の書き手のみ上流を受ける）で、PyTorch は全書き手へ
-//!   配る。勝者位置は PyTorch と一致し、敗者位置だけ 0（差分）。索引が重複しない通常ケースは全位置で
-//!   PyTorch と一致する。
+//!   （fixture は `torch.set_num_threads(1)` で生成しており、その場合は最後の書き手が残る）。重複位置の
+//!   forward はテスト内の独立オラクル（走査順シミュレーション）と手計算で固定する。勾配は本実装が
+//!   forward の真の随伴（最後の書き手のみ上流を受ける）で、PyTorch は全書き手へ配る。勝者位置は
+//!   PyTorch と一致し、敗者位置だけ 0（差分）。索引が重複しない通常ケースは全位置で PyTorch と一致する。
 //! - 独立オラクル: last-writer 走査シミュレーション・手計算・中心差分（forward が入力の線形コピー
 //!   なので厳密）・`max_pool` とのラウンドトリップ。
 //! - `common::naive_ops()` は `scatter`／`gather` を override しないため、必ずホストフォールバック経路を

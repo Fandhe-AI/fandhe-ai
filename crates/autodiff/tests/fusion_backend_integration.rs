@@ -96,9 +96,9 @@ impl BackendOps for CountingFusedOps {
                             .into(),
                     ));
                 }
-                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]`（codex-review
-                // PR #648 P1 是正）のため、別クレートである本テストからの match
-                // は将来の未知 variant に備え `_` 分岐が必須。
+                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]` のため、
+                // 別クレートである本テストからの match は将来の未知 variant に備え
+                // `_` 分岐が必須。
                 _ => {
                     return Err(BackendError::Unsupported(
                         "CountingFusedOps::run_fused: unknown FusedOpKind variant \
@@ -253,7 +253,7 @@ fn backward_through_lazy_chain_succeeds_via_materialize_fallible() {
 }
 
 /// `backend-cpu::run_fused_elementwise` を模した `BackendOps`
-/// フィクスチャ（Cursor Bugbot・PR #403 是正の回帰テスト用）: leaf の
+/// フィクスチャ（下記の回帰テスト用）: leaf の
 /// shape が `FusionPlan::output_shape()` と一致しない（broadcast を
 /// 伴う）場合に `BackendError::ShapeMismatch` を返す。`backend-cpu` は
 /// 実際にこの制約を持つ（`crates/backend-cpu/src/fused_elementwise.rs`
@@ -335,9 +335,9 @@ impl BackendOps for ShapeMismatchOnBroadcastFusedOps {
                             .into(),
                     ));
                 }
-                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]`（codex-review
-                // PR #648 P1 是正）のため、別クレートである本テストからの match
-                // は将来の未知 variant に備え `_` 分岐が必須。
+                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]` のため、
+                // 別クレートである本テストからの match は将来の未知 variant に備え
+                // `_` 分岐が必須。
                 _ => {
                     return Err(BackendError::Unsupported(
                         "CountingFusedOps::run_fused: unknown FusedOpKind variant \
@@ -356,14 +356,13 @@ impl BackendOps for ShapeMismatchOnBroadcastFusedOps {
     }
 }
 
-/// Cursor Bugbot 指摘（PR #403）の回帰テスト: bias broadcast
+/// 回帰テスト: bias broadcast
 /// （`[batch, width] + [width]`）を含む遅延連鎖を、broadcast leaf の
 /// 融合実行を拒否する `BackendOps`（[`ShapeMismatchOnBroadcastFusedOps`]）
 /// 上で `sum`（層 1・`materialize_fallible` 経由）まで実体化しても、
 /// `ShapeMismatch` が硬いエラーとして伝播せず per-op フォールバックで
-/// 成功すること。修正前は `materialize_fallible` が `Unsupported` 以外の
-/// `run_fused` エラーをすべて即時 `Err` 化していたため、この構成で
-/// `AutodiffError::Backend(ShapeMismatch)` を返し失敗していた。
+/// 成功すること。`materialize_fallible` が `Unsupported` 以外の `run_fused` エラーを即時 `Err` 化
+/// すると、この構成で `AutodiffError::Backend(ShapeMismatch)` を返し失敗する。
 #[test]
 fn broadcast_bias_add_chain_falls_back_on_fused_shape_mismatch() {
     let ops = ShapeMismatchOnBroadcastFusedOps {

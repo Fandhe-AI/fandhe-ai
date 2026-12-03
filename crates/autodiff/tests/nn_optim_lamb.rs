@@ -1,27 +1,22 @@
-//! イシュー #1744（親 #1610）: `fandhe_ai_autodiff::nn::optim::Lamb`
-//! （LAMB。You et al., 2019, arXiv:1904.00962 Algorithm 2）の受け入れ
-//! テスト。
+//! `fandhe_ai_autodiff::nn::optim::Lamb`（LAMB。You et al., 2019, arXiv:1904.00962 Algorithm 2）の
+//! 受け入れテスト。
 //!
-//! `torch.optim` 本体に LAMB 相当の実装はなく（`crates/autodiff/src/
-//! nn/optim/lamb.rs` モジュール doc・`docs/compat-feature-gap.md`
-//! §2.9）、実行環境に PyTorch／`torch_optimizer` も無いため、
-//! `nn_optim_adamw.rs` のような PyTorch 参照値 fixture は用意しない。
-//! 代わりに以下で受け入れを担保する:
+//! `torch.optim` 本体に LAMB 相当の実装はなく（`crates/autodiff/src/nn/optim/lamb.rs` モジュール doc・
+//! `docs/compat-feature-gap.md` §2.9）、実行環境に PyTorch／`torch_optimizer` も無いため、
+//! `nn_optim_adamw.rs` のような PyTorch 参照値 fixture は用意しない。代わりに以下で受け入れを
+//! 担保する:
 //!
-//! 1. テストファイル内に独立に書いた f64 参照実装（paper Algorithm 2
-//!    そのままの形。`lamb.rs` 本体の「lr を先に折り込んだ」実装形とは
-//!    異なる演算列）との突合（[`lamb_matches_independent_f64_reference`]）。
+//! 1. テストファイル内に独立に書いた f64 参照実装（paper Algorithm 2 そのままの形。`lamb.rs` 本体の
+//!    「lr を先に折り込んだ」実装形とは異なる演算列）との突合
+//!    （[`lamb_matches_independent_f64_reference`]）。
 //! 2. 解析的恒等式 3 件（[`lamb_wd_gt_zero_zero_grad_is_wd_independent`]・
-//!    [`lamb_wd_zero_matches_scaled_adamw_step`]・
-//!    [`lamb_scale_invariant_update_wd_zero`]）。
-//! 3. 再現性（[`lamb_step_is_deterministic`]）・収束
-//!    （[`mlp_converges_with_lamb`]）。
+//!    [`lamb_wd_zero_matches_scaled_adamw_step`]・[`lamb_scale_invariant_update_wd_zero`]）。
+//! 3. 再現性（[`lamb_step_is_deterministic`]）・収束（[`mlp_converges_with_lamb`]）。
 //!
-//! **数値判定の規律**: 1・2(a)(b) はバックエンド間統一複合判定
-//! 「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」
-//! （`.claude/rules/coding-rust.md`。判定式は `common::req2_close` へ
-//! 委譲。新設 tolerance の緩和ではない）。2(c)（2 の冪スケール不変性）
-//! のみ bit 完全一致（丸めなしに成立する構造的性質のため）。
+//! **数値判定の規律**: 1・2(a)(b) はバックエンド間統一複合判定「相対誤差 1e-3 未満 または
+//! 絶対誤差 1e-5 未満」（`.claude/rules/coding-rust.md`。判定式は `common::req2_close` へ委譲。
+//! 新設 tolerance の緩和ではない）。2(c)（2 の冪スケール不変性）のみ bit 完全一致（丸めなしに
+//! 成立する構造的性質のため）。
 
 // 本ファイルの範囲ループは `Tensor::get(&[i])`／`index_of(&shape, i)` へ
 // フラット添字 `i` そのものを渡す必要があり、`enumerate()` で得られる

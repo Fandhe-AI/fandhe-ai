@@ -1,28 +1,27 @@
-//! 常駐チェーンの Conv2d forward（検証・読み取り専用。イシュー #4380。決定記録
+//! 常駐チェーンの Conv2d forward（検証・読み取り専用。決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
 //! - `ResidentChainLayer` は常駐チェーンの 1 層の記述（`Linear`・`Conv2d`・`MaxPool2d`・`Flatten`・
-//!   `MultiheadAttention`・`LayerNorm`・`Embedding`）。LayerNorm・Embedding を含む列と MHA・Linear の混在列は `dense_seq_eval`
-//!   （イシュー #4492）が担当する。既存の `ChainStep`
-//!   タプル（`(weight, bias, act)`）は Linear 専用のまま変えない。
-//! - `evaluate_device_chain_layers` は、層記述を受け取る検証入口（`optim::resident_train_chain` だけが
-//!   公開し、facade は再エクスポートしない）。Conv2d を含まない層列は既存の
-//!   [`super::evaluate_device_chain_loss`] と同じ本体へ委譲し、挙動（追加の割り当て・呼び出し順・出力）を
-//!   変えない。Conv2d を含む層列は本ファイルの forward を通り、MultiheadAttention を含む層列は
-//!   `mha_eval`（イシュー #4389。MHA だけの層列のみ受理）へ回す。
-//! - Conv2d の部品は `BackendOps::conv2d_forward_device_tracked`（CPU・CUDA〈#4502〉・Metal〈#4513。実機 bit 比較は未検証〉
-//!   が実装。ROCm は既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
+//!   `MultiheadAttention`・`LayerNorm`・`Embedding`）。LayerNorm・Embedding を含む列と MHA・Linear の
+//!   混在列は `dense_seq_eval` が担当する。既存の `ChainStep` タプル（`(weight, bias, act)`）は
+//!   Linear 専用のまま変えない。
+//! - `evaluate_device_chain_layers` は、層記述を受け取る検証入口（`optim::resident_train_chain`
+//!   だけが公開し、facade は再エクスポートしない）。Conv2d を含まない層列は既存の
+//!   [`super::evaluate_device_chain_loss`] と同じ本体へ委譲し、挙動（追加の割り当て・呼び出し順・
+//!   出力）を変えない。Conv2d を含む層列は本ファイルの forward を通り、MultiheadAttention を含む
+//!   層列は `mha_eval`（MHA だけの層列のみ受理）へ回す。
+//! - Conv2d・Pool の部品は `BackendOps::conv2d_forward_device_tracked` 等（CPU・CUDA・Metal が実装。
+//!   Metal の実機 bit 比較は未検証〈#4521〉。ROCm は既定の `Unsupported`）。入出力はデバイス
+//!   バッファのまま、ホストへ実体化しない。
 //!
-//! # 範囲（本 issue の線引き）
-//! - 対応するのは forward と損失（MSE・mean。rank 2 で終わる列は CrossEntropy・予測クラスも。イシュー #4493）。
+//! # 範囲
+//! - 対応するのは forward と損失（MSE・mean。rank 2 で終わる列は CrossEntropy・予測クラスも）。
 //!   層列は学習の `plan_conv_train_chain` と同じ範囲で、「Conv2d 始まりの Conv2d・MaxPool2d の並び」＋
 //!   「Flatten（`(1, 3)`）1 回＋Linear の並び」だけ。Flatten なしの Conv2d→Linear・先頭の MaxPool2d・
-//!   Flatten・Linear は `Unsupported`。最終出力が rank 4 の列の CrossEntropy・予測クラスは `InvalidArgument`。
-//!   学習の入口（`train_step_device_chain*`）は本ファイルを通らない。
+//!   Flatten・Linear は `Unsupported`。最終出力が rank 4 の列の CrossEntropy・予測クラスは
+//!   `InvalidArgument`。学習の入口（`train_step_device_chain*`）は本ファイルを通らない。
 //! - 活性化は `None`・`Relu` のみ（それ以外は計算の前に `Unsupported`）。
-//! - Conv2d forward・Pool の部品は CPU と CUDA が実装済み（CUDA は #4509 の実機で同一デバイス bit 一致。#4510 で `fit_on` を解放）。
-//!   Metal は #4521、ROCm は既定の `Unsupported`。
 //!
 //! # 失敗の境界（A08）
 //! 形状・活性化・損失の検査はすべてデバイス演算の発行前に済ませる。部品の `Unsupported` はそのまま返し、
