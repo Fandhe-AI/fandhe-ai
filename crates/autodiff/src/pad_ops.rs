@@ -1,12 +1,8 @@
-//! `pad` の非定数モード（reflect／replicate／circular）の自由関数
-//! （イシュー #2642・親 #2625「Phase 4」・ルート #2499）。
+//! `pad` の非定数モード（reflect／replicate／circular）の自由関数。
 //!
-//! **facade 非公開（保留）**: 公開形（`Var::pad_with_mode` の委譲メソッドと
-//! `PadMode` の再エクスポート）は未承認で、承認依頼は #2677（公開自体は承認後の
-//! #2678・#2679）。本モジュールは内部クレート限定の入口で、`Var` に inherent
-//! メソッドを足さない。保留は `crates/facade/src/lib.rs` の
-//! `PadModesHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが
-//! 機械的に固定する（`docs/autodiff-pad-modes-decision.md`）。
+//! **公開状況**: `Var::pad_with_mode` と `PadMode`（クレートルート）は承認形どおり公開済み
+//! （`docs/compat-api-scope.md` §5.1・`docs/autodiff-pad-modes-decision.md`）。本モジュール自体は
+//! facade から再エクスポートしない。
 //!
 //! **PyTorch 相当**: [`pad_with_mode`] は `torch.nn.functional.pad(x, pad, mode)` の
 //! `mode = "reflect" | "replicate" | "circular"` に相当する。`pads` は既存 `Var::pad`
@@ -23,12 +19,8 @@
 //!
 //! **数値契約**: forward は算術を含まない純粋なコピーで bit 完全一致（規則の正は
 //! `fandhe_ai_tensor_core::pad_modes`）。backward は添字重複の scatter-add を `f64`
-//! アキュムレータで蓄積し 1 回だけ `f32` へ downcast する。`create_graph` はイシュー #3084（決定記録 §29）で対応済み。
+//! アキュムレータで蓄積し 1 回だけ `f32` へ downcast する。`create_graph` は対応済み（決定記録 §29）。
 //! activation checkpoint・f64 自動微分経路は対象外。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::pad_with_mode` と `PadMode`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
 
 use fandhe_ai_tensor_core::pad_modes::{self, PadMode};
 use fandhe_ai_tensor_core::{BackendError, ShapeError, Tensor, pad_out_shape};

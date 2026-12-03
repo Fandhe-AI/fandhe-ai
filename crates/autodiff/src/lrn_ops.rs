@@ -1,11 +1,10 @@
-//! `local_response_norm` の自由関数（`F.local_response_norm` 相当。入力 `[N, C, *S]`・チャネル軸は
-//! dim 1。イシュー #2646・親 #2625「Phase 4」・ルート #2499）。
+//! `local_response_norm` の自由関数（`F.local_response_norm` 相当。入力 `[N, C, *S]`・チャネル軸は dim 1）。
 //!
-//! **facade 公開状況**: 入口の `Var::local_response_norm`（本関数への 1 行委譲メソッド）は #2851 で facade へ
-//! 公開済み（モジュール自体は再エクスポートしない。公開形は `docs/autodiff-lrn-weight-reparam-decision.md`
-//! §12.1）。autodiff 側の層 struct `nn::LocalResponseNorm` は #3043 で追加済み（`Sequential::add_local_response_norm` は #3044 で公開済み。`add_weight_norm`／`add_spectral_norm` は保留継続）。残る保留は
-//! `crates/facade/src/lib.rs` の `LrnWeightReparamHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の
-//! 否定ガードが機械的に固定し、公開済み側は同ファイルの正ガードが固定する。
+//! **facade 公開状況**: `Var::local_response_norm`（本関数への 1 行委譲メソッド）は facade へ公開済み
+//! （モジュール自体は再エクスポートしない。公開形は `docs/autodiff-lrn-weight-reparam-decision.md` §12.1）。
+//! 層 struct `nn::LocalResponseNorm` と `Sequential::add_local_response_norm` も公開済み。
+//! `add_weight_norm`／`add_spectral_norm` は保留で、`crates/facade/src/lib.rs` の
+//! `LrnWeightReparamHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが固定する。
 //!
 //! **経路**: ① パラメータ（`size >= 1`・`alpha`／`beta`／`k` 有限）・rank・確保サイズの検査（実体化・
 //! tape 操作より前。エラー時に孤児ノードを残さない）→ ② 入力の実体化 → ③ `BackendOps::lrn_forward`
@@ -18,9 +17,8 @@
 //! 共有ホストカーネルとした。
 //!
 //! **数値契約**: 窓内二乗和・`d^β`・除算は `f64`、最後に 1 回だけ `f32` へ downcast（規則の正は
-//! `fandhe_ai_tensor_core::lrn`）。非有限入力は拒否せず伝播する。activation checkpoint・f64 自動微分経路は対象外。
-//! 高階微分（`create_graph`）はイシュー #3794 で対象になった（方式は `create_graph/norm_reparam.rs`、
-//! 決定記録 §36・§57）。
+//! `fandhe_ai_tensor_core::lrn`）。非有限入力は拒否せず伝播する。activation checkpoint・f64 自動微分経路は
+//! 対象外。高階微分（`create_graph`）の方式は `create_graph/norm_reparam.rs`（決定記録 §36・§57）。
 //!
 //! **PyTorch との意図的な差分**: 非有限の `alpha`／`beta`／`k` は拒否する（PyTorch は無検査）。
 //! `size == 0` は拒否する。詳細は決定記録 §5。

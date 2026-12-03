@@ -1,5 +1,5 @@
 //! `hardshrink`・`softshrink`（PyTorch `F.hardshrink`／`F.softshrink`、`nn.Hardshrink`／
-//! `nn.Softshrink` 相当）の自由関数（イシュー #3817・親 #3813。設計記録
+//! `nn.Softshrink` 相当）の自由関数（設計記録
 //! `docs/nn-shrink-bilinear-channel-shuffle-decision.md` §1）。
 //!
 //! **新規 `Op`・`BackendOps`・カーネル・`unsafe`・依存はゼロ**（設計 §1.10 の不変条件）。既存の
@@ -16,8 +16,8 @@
 //!
 //! **数値契約**: 選択と IEEE 減算のみのため、forward／backward とも bit 完全一致を見込む。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: `lambd` は有限かつ `>= 0`（`-0.0` は受理。
-//! #3768 の所有者回答で承認）。保存ファイル経由の値も `Sequential::add_*` を通るため同じ検査を受ける。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: `lambd` は有限かつ `>= 0`（`-0.0` は受理）。
+//! 保存ファイル経由の値も `Sequential::add_*` を通るため同じ検査を受ける。
 //! 検査は tape 操作・mask 構築より前に行い、エラー時に孤児ノードを残さない。
 
 use crate::activation_ops::build_value_mask;

@@ -1,25 +1,22 @@
-//! 選択縮約 4 Op（`Max`・`Min`・`Amax`・`Amin`）の `create_graph` 対応（イシュー #3789・
-//! 親 #3076・設計 `docs/autodiff-higher-order-grad-decision.md` §34）。
+//! 選択縮約 4 Op（`Max`・`Min`・`Amax`・`Amin`）の `create_graph` 対応（設計
+//! `docs/autodiff-higher-order-grad-decision.md` §34）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
-//! 呼ばれる。forward の再生（`replay_op`）は公開 `Var::max`／`min`／`amax`／`amin` への
-//! 1 行委譲で足りるため親側に置く。写しの Op タグを親と同じに保つことが重要で、
-//! `Amax`／`Amin` を `Max` のタグで記録すると孫テープが先勝ち VJP を使ってしまう。
+//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。
+//! forward の再生（`replay_op`）は公開 `Var::max`／`min`／`amax`／`amin` への 1 行委譲で足りるため親側に
+//! 置く。写しの Op タグは親と同じに保つ（`Amax`／`Amin` を `Max` のタグで記録すると孫テープが先勝ち VJP を使う）。
 //!
-//! **方式**（1 階の走査規則は `grad.rs` の `extremum_first_match_mask`／
-//! `extremum_all_match_mask` に集約し、1 階 VJP 関数と同じ規則〈`==` 判定・NaN は全不一致・
-//! outer×axis×inner 走査〉を共有する）:
-//! - `Max`／`Min`（**V2**）: 親テープの記録値から「各 lane で `==` 一致する最初の 1 位置」の
-//!   bool マスク `M` をホストで作り、`where_cond(M, g_b, 0)` を積む。`mul` を使わないのは
-//!   `inf * 0` を作らないため。選ばれた位置は `g` の値そのまま、他は `+0.0` で 1 階と bit 一致する。
-//! - `Amax`／`Amin`（**V3**）: 値は 1 階と同じホスト関数 `extremum_even_split_vjp` を
-//!   `push_v3` で載せ、構造は `where_cond(M_all, g_b / k, 0)`（`M_all` は全一致マスク、`k` は
-//!   lane の一致数。`k == 0` の lane はマスク全 false・`k = 1` で `0/1` となり Div の VJP が
-//!   `NaN` を生まない）。
+//! **方式**（1 階の走査規則は `grad.rs` の `extremum_first_match_mask`／`extremum_all_match_mask` に
+//! 集約し、1 階 VJP 関数と同じ規則〈`==` 判定・NaN は全不一致・outer×axis×inner 走査〉を共有する）:
+//! - `Max`／`Min`（**V2**）: 親テープの記録値から「各 lane で `==` 一致する最初の 1 位置」の bool マスク
+//!   `M` をホストで作り、`where_cond(M, g_b, 0)` を積む。`mul` を使わないのは `inf * 0` を作らないため。
+//!   選ばれた位置は `g` の値そのまま、他は `+0.0` で 1 階と bit 一致する。
+//! - `Amax`／`Amin`（**V3**）: 値は 1 階と同じホスト関数 `extremum_even_split_vjp` を `push_v3` で載せ、
+//!   構造は `where_cond(M_all, g_b / k, 0)`（`M_all` は全一致マスク、`k` は lane の一致数。`k == 0` の
+//!   lane はマスク全 false・`k = 1` で `0/1` となり Div の VJP が `NaN` を生まない）。
 //!
-//! 子テープへ積む Op は `Reshape`・`BroadcastTo`・`Contiguous`・`Where`・`ScalarBinary{Div}`・
-//! 定数 `Leaf` のみで、すべて `supports_create_graph() == true`（閉包性。§34.11）。
-//! 入力・出力・上流の shape 整合は子テープへ書く前に確かめ、崩れていれば型付きエラーで拒否する。
+//! 子テープへ積む Op は `Reshape`・`BroadcastTo`・`Contiguous`・`Where`・`ScalarBinary{Div}`・定数 `Leaf` の
+//! みで、すべて `supports_create_graph() == true`（閉包性。§34.11）。入力・出力・上流の shape 整合は子
+//! テープへ書く前に確かめ、崩れていれば型付きエラーで拒否する。
 
 use fandhe_ai_tensor_core::{Tensor, reduce_out_shape};
 

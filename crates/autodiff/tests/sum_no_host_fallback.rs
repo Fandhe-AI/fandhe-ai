@@ -1,6 +1,5 @@
 //! `Var::sum` がホスト参照実装へフォールバックしない契約を固定する
-//! 統合テスト（`docs/backend-metal-reduce-sum-design.md` §10 案 C。
-//! 2026-09-17 ユーザー承認済み・イシュー #1932）。
+//! 統合テスト（`docs/backend-metal-reduce-sum-design.md` §10 案 C）。
 //!
 //! `BackendOps::sum` が `BackendError::Unsupported` を返す最小実装ダミー
 //! （`cast.rs::OpsWithUnsupportedCast` と同型）上で `Var::sum(None)`／
