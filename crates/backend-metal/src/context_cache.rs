@@ -1,70 +1,19 @@
-//! Metal コンテキスト／カーネルスイートのプロセス内キャッシュ
-//! （イシュー #930。診断 #927・`docs/perf/metal-fixed-overhead-diagnosis.md`
-//! が特定した「演算メソッド呼び出しごとの Metal 資源都度構築」固定
-//! オーバーヘッド〈約 5 ms・N 非依存〉の解消）。
+//! Metal コンテキスト／カーネルスイートのプロセス内キャッシュ。
+//! 演算メソッド呼び出しごとの Metal 資源の都度構築（約 5 ms・N 非依存）を避ける
+//! （`docs/perf/metal-fixed-overhead-diagnosis.md`）。
 //!
-//! CUDA 側 [`crate::context_cache`] 相当のプロセスワイド static キャッシュ
-//! （`crates/backend-cuda/src/context_cache.rs`。イシュー #929）と同型の
-//! 設計を Metal 側に揃える。ただし CUDA 側は `Device::Cuda(ordinal)` が
-//! 複数 GPU を ordinal で区別するのに対し、`Device::Metal` は ordinal を
-//! 持たない単一 variant（`docs/public-api-design.md` §4.1・
-//! `crate::device::MetalDeviceProvider` と同じ位置付け）のため、本モジュールは
-//! `HashMap<usize, Arc<T>>` ではなく型ごとに単一エントリを持つ
-//! `OnceLock<Mutex<Option<Arc<T>>>>` を使う（システムデフォルトの Metal
-//! デバイス 1 台のみを扱う前提。`crate::ops::MetalBackendOps` の
-//! ドキュメンテーションコメント参照）。
-//!
-//! # 何をキャッシュするか
-//!
-//! デバイス層は [`cached_context`] が [`crate::context::MetalContext`]
-//! （`MTLCreateSystemDefaultDevice` + `newCommandQueue` + `supportsFamily` +
-//! IOKit occupancy probe を内包する。`context.rs` 参照）をプロセスワイドに
-//! 共有する。
-//!
-//! カーネルスイート層は [`cached_gemm`]／[`cached_elementwise`]／
-//! [`cached_rmsnorm`]／[`cached_softmax`] が、それぞれ
-//! [`crate::gemm::MetalGemm`]（本番既定構成〈`MetalGemm::new` 相当〉のみを
-//! キャッシュし、A/B ベンチ用 `new_with_swizzle`／`new_with_fine_barrier`
-//! 入口はキャッシュ対象外で従来どおり直接構築する）／
-//! [`crate::elementwise::MetalElementwise`]／[`crate::rmsnorm::MetalRmsNorm`]／
-//! [`crate::softmax::MetalSoftmax`]（いずれも `new` 内で MSL 実行時
-//! コンパイル + 複数パイプライン構築を行う。`ops.rs` 冒頭コメント参照）を
-//! 共有する。
-//!
-//! `ops::MetalBackendOps` は演算メソッド呼び出しごとにこれらを都度構築
-//! していた（イシュー #930 実装計画 §3.4）。本モジュールを経由させる
-//! ことで、同一プロセス内の 2 回目以降の呼び出しはデバイス取得・MSL
-//! コンパイルを再度支払わない。
-//!
-//! # fail-fast 契約（エラーはキャッシュしない）
-//!
-//! ミス時の構築が失敗した場合（Metal デバイス不在・MSL コンパイル失敗等）、
-//! その `Err` はキャッシュへ格納しない。次回呼び出しは再度構築を試みる
-//! （CUDA 側 `context_cache.rs` と同じ fail-fast 契約。`ops.rs::gemm` の
-//! `DeviceUnavailable` 分類契約〈PR #262 レビュー対応〉を不変に保つ）。
-//!
-//! # 生存期間
-//!
-//! 各キャッシュはプロセスの生存期間中 evict されない（デバイス 1 台 ×
-//! スイート数個の有界エントリのみを扱うため、`crate::gemm::MetalGemm::
-//! tiled_cache`〈shape 特化コンパイルキャッシュ〉と異なり容量制御・LRU は
-//! 不要。CUDA 側 `context_cache.rs` と同じ判断）。`MetalGemm`／
-//! `MetalElementwise`／`MetalRmsNorm`／`MetalSoftmax` の `Arc` はいずれも
-//! 内部で `Retained<MtlDevice>`／`Retained<MtlQueue>`（`MetalContext`
-//! 経由）を強参照するため、スイートキャッシュのエントリが 1 つでも生存
-//! する限り対応する `MetalContext` は解放されない。
-//!
-//! # `Mutex` poison
-//!
-//! `gemm.rs::lock_tile_cache` と同じ方針で、`Mutex` の poison を
-//! [`MetalError::ContextCacheUnavailable`] へ変換し panic させない
-//! （本モジュールの臨界区間自体は `unwrap`/`expect` を持たないため通常
-//! 到達しない）。呼び出し元（`ops::MetalBackendOps`）はこのエラーを
-//! そのまま `BackendError` へ伝播してよい（本キャッシュは純粋な最適化
-//! ではあるが、ロック不能は環境異常を示すため型付きエラーとして呼び出し
-//! 元へ伝える。キャッシュなしへの縮退運転は行わない — 縮退させると
-//! 「毎回フレッシュ構築」に戻り受け入れ条件 1〈2 回目以降が構築費を
-//! 支払わない〉自体が崩れるため）。
+//! - 構成: CUDA 側 `crates/backend-cuda/src/context_cache.rs` と同型。`Device::Metal` は ordinal を
+//!   持たない単一 variant のため、型ごとに単一エントリの `OnceLock<Mutex<Option<Arc<T>>>>` を使う
+//!   （システムデフォルトの Metal デバイス 1 台前提。`crate::ops::MetalBackendOps` の doc 参照）。
+//! - 対象: [`cached_context`]（[`crate::context::MetalContext`]）と、カーネルスイートの
+//!   [`cached_gemm`]／[`cached_elementwise`]／[`cached_rmsnorm`]／[`cached_softmax`]。
+//!   `MetalGemm` は本番既定構成のみキャッシュし、A/B ベンチ用の `new_with_swizzle`／
+//!   `new_with_fine_barrier` は対象外。
+//! - fail-fast: 構築失敗（デバイス不在・MSL コンパイル失敗等）の `Err` はキャッシュせず次回再試行する。
+//! - 生存期間: プロセス中 evict しない（エントリは有界のため容量制御・LRU は不要）。スイートの `Arc` が
+//!   `MetalContext` を強参照するため、エントリが 1 つでも生存する限り `MetalContext` は解放されない。
+//! - `Mutex` poison: `gemm.rs::lock_tile_cache` と同方針で [`MetalError::ContextCacheUnavailable`] へ
+//!   変換し panic しない。縮退運転（毎回フレッシュ構築）はキャッシュの目的が崩れるため行わない。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -654,48 +603,22 @@ type FusedPipelineSlot = Arc<Mutex<Option<objc2::rc::Retained<MtlPipeline>>>>;
 /// CUDA 側 `SingleFlightCache` と同型。`cached_fused_elementwise_pipeline` のみが使う。
 type FusedPipelineCache = Mutex<HashMap<String, FusedPipelineSlot>>;
 
-/// `ctx` のデバイス上で、GPU `run_fused` の elementwise allowlist 融合
-/// カーネル（[`crate::fused_elementwise::ElementwiseProgram`] 単位で
-/// 動的生成・コンパイルされる。区分 B-1・イシュー #2085）のコンパイル
-/// 済みパイプラインをプロセス内キャッシュから取得する。
+/// `ctx` のデバイス上で、GPU `run_fused` の elementwise 融合カーネル
+/// （[`crate::fused_elementwise::ElementwiseProgram`] 単位で動的生成）のコンパイル済み
+/// パイプラインをプロセス内キャッシュから取得する。
 ///
-/// `cached_scalar_unary_pipeline`／`cached_scalar_binary_pipeline` と
-/// 異なり `get_or_build_keyed`（`K: Copy` 制約）を使わない——本関数の
-/// キー（[`crate::fused_elementwise_source::cache_key`] が融合
-/// プランの op 列から都度導出する `String`）は `Copy` ではないため。
-/// 代わりに `Mutex<HashMap<String, Arc<Mutex<Option<_>>>>>`（CUDA 側
-/// `context_cache::cached_fused_elementwise_kernel` の `SingleFlightCache`
-/// と同型のキー単位 2 階層ロック）を直接操作し、同じ**キャッシュ上限**
-/// （[`FUSED_ELEMENTWISE_CACHE_CAP`]。上限到達時は新規コンパイルを行わ
-/// ず `Ok(None)`。呼び出し元 `ops::MetalBackendOps::run_fused` の融合
-/// 分岐が `BackendError::Unsupported` へ変換し per-op フォールバックへ
-/// 委ねる。fail-closed。OWASP A04・`.claude/rules/security.md`）を課す。
-/// 関数名は固定リテラル（`FUSED_EW_FUNCTION_NAME`）のため
-/// `cached_scalar_unary_pipeline` と異なり `Box::leak` は不要。
-///
-/// 上限チェックとスロット予約（外側 `HashMap` へのキー登録）は同一の
-/// 外側ロック区間内で原子的に行う（codex-review P2 是正・PR #2232。
-/// 旧実装は「チェック → 解放 → 別ロックで登録」の 2 段構成だったため、
-/// チェックと登録の間に異なるキーへの並行呼び出しが割り込むと、複数の
-/// 呼び出しが同時に「上限未満」を観測してそれぞれ新規エントリを登録
-/// でき、並行呼び出し数に応じて上限を任意に超過しうる欠陥があった。
-/// CUDA 側 `cached_fused_elementwise_kernel` と同じ是正）。コンパイル
-/// （`pipeline::compile_source`／`make_pipeline`）自体はキー単位の内側
-/// ロックを保持したまま行うため、同一キーへの並行呼び出しは 2 回目
-/// 以降が内側ロックの取得で待機し構築を二重実行しない（副次的に、旧
-/// 実装が許容していた同一キーの冗長構築も解消される）。
-///
-/// コンパイル失敗時はスロットの登録自体を取り消す（codex-review P2 是正・
-/// PR #2232。CUDA 側 `context_cache::cached_fused_elementwise_kernel` と
-/// 同じ是正）。以前の実装は空スロットを外側 `HashMap` へ登録した後に
-/// `pipeline::compile_source`／`make_pipeline` を呼んでいたが、いずれかが
-/// 失敗しても登録済みスロットを削除しなかったため、一時的なコンパイル
-/// 失敗が累積すると `guard.len()` が [`FUSED_ELEMENTWISE_CACHE_CAP`] へ
-/// 達し、以後の正常な融合プランまで恒久的に `Ok(None)`（呼び出し元
-/// フォールバック）へ落ちる欠陥があった。本関数は構築に失敗した場合、
-/// 他スレッドが同じキーで構築に成功していない（スロットが `None` の
-/// まま）ことを確認したうえでエントリを削除し、次回呼び出しが枠を
-/// 再利用して再試行できるようにする。
+/// - キー: [`crate::fused_elementwise_source::cache_key`] が導出する `String`。`Copy` でないため
+///   `get_or_build_keyed` は使わず、キー単位 2 階層ロックの `HashMap` を直接操作する
+///   （CUDA 側 `cached_fused_elementwise_kernel` の `SingleFlightCache` と同型）。
+/// - 上限: [`FUSED_ELEMENTWISE_CACHE_CAP`] 到達時は新規コンパイルせず `Ok(None)`。呼び出し元
+///   `ops::MetalBackendOps::run_fused` が `BackendError::Unsupported` へ変換し per-op へ
+///   フォールバックする（fail-closed。OWASP A04・`.claude/rules/security.md`）。
+/// - 上限チェックとスロット予約は同一の外側ロック区間で原子的に行う（別ロックだと並行呼び出しが
+///   上限を超過しうる）。コンパイルはキー単位の内側ロックを保持したまま行い、同一キーの
+///   並行呼び出しは構築を二重実行しない。
+/// - コンパイル失敗時はスロット登録を取り消し、次回呼び出しが枠を再利用して再試行できるようにする
+///   （他スレッドが構築に成功していないことを確認してから削除する）。
+/// - 関数名は固定リテラル（`FUSED_EW_FUNCTION_NAME`）のため `Box::leak` は不要。
 pub(crate) fn cached_fused_elementwise_pipeline(
     ctx: &Arc<MetalContext>,
     key: &str,
@@ -735,32 +658,16 @@ pub(crate) fn cached_fused_elementwise_pipeline(
             Ok(Some(built))
         }
         Err(err) => {
-            // コンパイル失敗（`compile_source`／`make_pipeline` のいずれか）
-            // 時は、枠だけ確保して中身が空のまま残るスロットが
-            // `FUSED_ELEMENTWISE_CACHE_CAP` の枠を恒久的に消費するのを
-            // 防ぐため、外側 `HashMap` からエントリ自体を取り消す
-            // （codex-review 指摘・PR #2232。本関数内のロック順序は常に
-            // 外側 → 内側のため、内側 `slot_guard` を保持したまま外側
-            // ロックを取ると逆順になり他呼び出しの通常経路とデッドロック
-            // しうる。よって一旦内側ロックを解放してから外側ロックを
-            // 取得する。
+            // コンパイル失敗時は、空のまま残るスロットが `FUSED_ELEMENTWISE_CACHE_CAP` の枠を
+            // 恒久的に消費しないよう、外側 `HashMap` からエントリを取り消す。
+            // ロック順序は常に外側 → 内側のため、内側 `slot_guard` を保持したまま外側を取ると
+            // 逆順になりデッドロックしうる。よって一旦内側を解放してから外側を取得する。
             //
-            // 内側ロックの再取得は非ブロッキングの `try_lock` に限定する
-            // （Cursor Bugbot 指摘・PR #2232。CUDA 側
-            // `context_cache::cached_fused_elementwise_kernel` と同じ
-            // 是正）。当初の実装はここで `slot.lock()`（ブロッキング）を
-            // 呼んでいたが、外側 `guard` を保持したまま内側ロックの獲得
-            // を待つ構成のため、同じキーで並行 retry が既にコンパイル中
-            // （内側ロックを保持）だと、そのコンパイルが終わるまで外側
-            // ロック全体が占有され、無関係な別キーの lookup まで停止して
-            // しまう。`try_lock` が失敗する（＝他スレッドが構築中）場合は
-            // 削除を見送る。そのスレッドがのちに失敗すれば、そのスレッド
-            // 自身のクリーンアップが同じ経路で削除を再試行するため安全側
-            // に倒れる。`try_lock` が成功した場合は内側ロックを保持した
-            // まま「まだ未構築のまま」を確認し、確認と削除の間に他
-            // スレッドの成功した書き込みが割り込む TOCTOU を排除する
-            // （内側ロックを保持したまま `guard.remove` まで行うため、
-            // 確認後に他スレッドが割り込んで書き込む余地がない）。
+            // 内側の再取得は非ブロッキングの `try_lock` に限る。ブロッキングだと、同一キーの retry が
+            // コンパイル中（内側保持）の間、外側ロックを抱えたまま待ち、無関係なキーの lookup まで止まる。
+            // `try_lock` 失敗（他スレッドが構築中）なら削除を見送る（そのスレッドが失敗すれば自身で再試行）。
+            // 成功時は内側を保持したまま「未構築」を確認して `guard.remove` まで行い、
+            // 確認と削除の間の他スレッドの書き込み（TOCTOU）を排除する。
             drop(slot_guard);
             if let Ok(mut guard) = cache.lock()
                 && guard
@@ -768,33 +675,16 @@ pub(crate) fn cached_fused_elementwise_pipeline(
                     .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
                 && let Ok(inner_guard) = slot.try_lock()
                 && inner_guard.is_none()
-                // 待機中の同一キー retry を孤立スロットへ追い出さない
-                // （codex-review 指摘・PR #2232。CUDA 側 `context_cache
-                // .rs::cached_fused_elementwise_kernel` の同名コメント
-                // 参照。両クレート同一の是正）。`try_lock` + `is_none()`
-                // だけでは、`slot_guard` 解放から本節の外側ロック再取得
-                // までの短い区間に、既に `slot` の `Arc` clone を持って
-                // `lock_cache(&slot)`（ブロッキング）で待機していた
-                // 別スレッドの retry が先に内側ロックへ滑り込む競合を
-                // 排除できない。その retry は削除後の孤立 `slot` 上で
-                // ビルドし直し、成功しても以後の呼び出しから観測できず
-                // single-flight 契約が崩れる。外側 `cache` ロックを
-                // 保持している間は新規 clone が発生し得ないため、
-                // `Arc::strong_count(&slot) <= 2`（マップの 1 参照＋
-                // このスレッドのローカル `slot` 変数の 1 参照）であれば
-                // 他に待機者がいないと判定できる。それを超える場合は
-                // 削除を見送る（待機 retry 自身が後で構築に失敗すれば、
-                // そのスレッドが同じ経路で削除を再試行する）。
+                // 待機中の同一キー retry を孤立スロットへ追い出さない。
+                // `try_lock` + `is_none()` だけでは、`slot_guard` 解放から外側ロック再取得までの間に
+                // `slot` の `Arc` clone を持ってブロッキング待機中の retry が先に内側ロックへ入り、
+                // 削除後の孤立 `slot` でビルドして single-flight 契約が崩れる。
+                // 外側 `cache` ロック保持中は新規 clone が発生しないため、
+                // `Arc::strong_count(&slot) <= 2`（マップ 1 + ローカル 1）なら待機者なしと判定する。
+                // 超える場合は削除を見送る（待機側が後で失敗すれば同じ経路で削除を再試行する）。
                 //
-                // 残存する安全側の縮退（CUDA 側 `context_cache.rs::
-                // cached_fused_elementwise_kernel` の同名コメント参照）:
-                // 並行する複数の失敗がほぼ同時にこの判定へ到達すると
-                // 互いを「待機 retry あり」と誤認して双方が削除を
-                // 見送りうる。エントリは `None` のまま残り次回同一
-                // キー呼び出しで再利用できる（孤立はしない）が、
-                // 恒久的に失敗し続けるキーでは枠を 1 個分消費し続ける
-                // 狭い窓が生じうる。孤立（single-flight 契約破り）を
-                // 防ぐための許容される trade-off。
+                // 縮退: 複数の失敗が同時にここへ来ると互いを待機者と誤認して双方が削除を見送り、
+                // 失敗し続けるキーが枠を 1 個消費し続けうる。孤立を防ぐための許容 trade-off。
                 && Arc::strong_count(&slot) <= 2
             {
                 guard.remove(key);
@@ -808,16 +698,10 @@ pub(crate) fn cached_fused_elementwise_pipeline(
 mod tests {
     use super::*;
 
-    /// 汎用キャッシュ契約（ヒットの clone・ビルド失敗の非キャッシュ・
-    /// poison 時 fail-closed）のテスト本体は `crate::generic_cache` へ
-    /// 移設済み（Linux CI でも実行される。イシュー #930 codex-review
-    /// 対応: 本モジュールは `cfg(target_os = "macos")` 限定のため、
-    /// ここに置いたままでは Linux CI で全く実行されず GPU 非依存の
-    /// キャッシュ契約が未検証のまま埋もれてしまう）。
-    ///
-    /// 本テストは Metal 固有の配線（poison 変換クロージャ [`on_poison`]
-    /// が実際に [`MetalError::ContextCacheUnavailable`] を返すこと）のみ
-    /// を確認する。
+    /// Metal 固有の配線（poison 変換クロージャ [`on_poison`] が
+    /// [`MetalError::ContextCacheUnavailable`] を返すこと）だけを確認する。
+    /// 汎用キャッシュ契約（ヒットの clone・ビルド失敗の非キャッシュ・poison 時 fail-closed）は
+    /// 本モジュールが macOS 限定で Linux CI で走らないため `crate::generic_cache` 側でテストする。
     #[test]
     fn on_poison_produces_context_cache_unavailable() {
         let err = on_poison("simulated poison".into());

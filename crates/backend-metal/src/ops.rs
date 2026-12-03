@@ -1,38 +1,21 @@
-//! Metal バックエンドの `BackendOps` 実装（TASK-1.9c・#46。イシュー #605 で
-//! elementwise 5 演算・`gemm_bias_act` 実融合化を追加）。
+//! Metal バックエンドの `BackendOps` 実装。
 //!
-//! `fandhe_ai_tensor_core::backend_ops::BackendOps` の Metal 実装。GEMM は
-//! 既定で `gemm::MetalGemm::dispatch_auto`（動的タイル選択済み。
-//! TASK-1.8c・#40）へ委譲する（既存カーネル・許容誤差・境界検査には
-//! 触れない）。`dispatch_auto` は内部に split-K 2 パス経路への本番結線
-//! ゲート（`self.split_k_auto_enabled`〈既定 `true` 固定〉・
-//! `SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル `crate::
-//! split_k_runtime::split_k_enabled()`〈既定 `true`〉。イシュー
-//! #1516・#1545・#1547）を持つが、本モジュール（`gemm` メソッド）は
-//! `dispatch_auto` を呼ぶのみでゲートの状態を意識しない——実行時トグルを
-//! `false` にした場合は結線追加前と bit 同一の classic 経路のまま
-//! （`docs/backend-metal-splitk-decision.md` §5）。片側のみが転置 view
-//! （NT/TN。`autodiff::grad` の VJP が
-//! `transpose2d` した勾配を渡す形状）の場合は `dispatch_auto` の代わりに
-//! `gemm::MetalGemm::dispatch_strided_bias_act_prepared`（classic strided
-//! カーネル）へ結線し、ホスト側の転置再パックコピーを省く（イシュー
-//! #1215。`gemm_resident_lhs`〈#1040〉が確立した経路を `gemm` 本体へ
-//! 拡張したもの。NN・TT・分類不能形状は従来どおり `contiguous()` +
-//! `dispatch_auto` の bit 同一経路のまま——数値契約は
-//! `docs/matmul-vjp-zero-copy-decision.md` §4.4 参照）。elementwise
-//! （`add`／`mul`／`relu`／`exp`／`tanh`）は `elementwise::MetalElementwise`
-//! へ委譲する（イシュー #605。CUDA 側 #599 の Metal 対応版）。汎用
-//! reduction のうち `sum` は `reduce::MetalReduce` へ結線済み（イシュー
-//! #1896）。`min` はイシュー #2155、`max` はイシュー #3475 で結線済み。
+//! `fandhe_ai_tensor_core::backend_ops::BackendOps` の Metal 実装。GEMM は既定で `gemm::MetalGemm::dispatch_auto`
+//! （動的タイル選択済み）へ委譲する（既存カーネル・許容誤差・境界検査には触れない）。`dispatch_auto` は内部に split-K 2 パス経路の
+//! 本番結線ゲート（`self.split_k_auto_enabled`〈既定 `true` 固定〉・`SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル
+//! `crate::split_k_runtime::split_k_enabled()`〈既定 `true`〉）を持つが、`gemm` メソッドは `dispatch_auto` を呼ぶのみでゲートの
+//! 状態を意識しない（トグルを `false` にすると結線前と bit 同一の classic 経路。`docs/backend-metal-splitk-decision.md` §5）。
+//! 片側のみが転置 view（NT/TN。`autodiff::grad` の VJP が `transpose2d` した勾配を渡す形状）の場合は
+//! `gemm::MetalGemm::dispatch_strided_bias_act_prepared`（classic strided カーネル）へ結線し、ホスト側の転置再パックコピーを省く
+//! （NN・TT・分類不能形状は `contiguous()` + `dispatch_auto` の bit 同一経路。数値契約は
+//! `docs/matmul-vjp-zero-copy-decision.md` §4.4）。elementwise（`add`／`mul`／`relu`／`exp`／`tanh`）は
+//! `elementwise::MetalElementwise`、汎用 reduction の `sum`／`min`／`max` は `reduce::MetalReduce` へ委譲する。
 //!
-//! `cfg(target_os = "macos")` 限定（`objc2`／`objc2-foundation`／
-//! `objc2-metal` と同じ cfg 境界。`.claude/rules/deps-policy.md`）。
-//! 非 macOS 環境ではこのファイル自体がコンパイル対象に入らない
-//! （`lib.rs` の cfg 境界と整合。`device.rs` と同方針）。
+//! `cfg(target_os = "macos")` 限定（`objc2`／`objc2-foundation`／`objc2-metal` と同じ cfg 境界。`.claude/rules/deps-policy.md`）。
+//! 非 macOS 環境ではこのファイル自体がコンパイル対象に入らない（`lib.rs` の cfg 境界と整合。`device.rs` と同方針）。
 //!
-//! `f16` の [`fandhe_ai_tensor_core::TypedOps<half::f16>`] 実装は
-//! `crate::typed_f16` に置く（イシュー #1705。`typed_ops_f16` accessor
-//! はこのファイルで結線する）。
+//! `f16` の [`fandhe_ai_tensor_core::TypedOps<half::f16>`] 実装は `crate::typed_f16` に置く
+//! （`typed_ops_f16` accessor はこのファイルで結線する）。
 
 use fandhe_ai_tensor_core::buffer::{DeviceBufferView, MemoryOps};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
@@ -61,29 +44,11 @@ use crate::layout::{self, MatrixLayout};
 use crate::memory::{MetalBufferHandle, MetalMemory, map_metal_error};
 use crate::row_kernel::{self, plan_dtype_is_f32};
 
-/// `sort_model::SortPrepareError` を `BackendError` へ写像する
-/// （`ops.rs::sort`／`topk` から呼ばれる。CUDA 側 `ops.rs::
-/// map_sort_error` と同型の判断: `SizeLimitExceeded`〈合成キー配列長が
-/// バックエンド固有上限を超過〉のみ `Unsupported` としてホスト
-/// フォールバックへ委ねる。`DimSizeTooLarge`〈`dim_size` が
-/// カーネル引数型の範囲〈`i32::MAX`〉を超える〉は `ShapeMismatch
-/// (ShapeError::IndexRangeOverflow)` へ写像する——PR #1844 codex-review
-/// 指摘の是正: 当初は `ElementCountOverflow` へ写像していたが、CPU
-/// 参照実装（`backend-cpu::sort_topk`）が同じ状況（軸内添字の
-/// `i32::try_from` 失敗）で返す variant と食い違っていた。CUDA 側
-/// `ops.rs::map_sort_error`／`CudaError::SortDimSizeTooLarge` も同型に
-/// 是正済み）。
-/// `scan_model::plan_scan`（Metal `cumsum`／`cumprod` の起動前ホスト側
-/// 検証。イシュー #1740・PR #1849 Cursor Bugbot 指摘の是正）のエラーを
-/// `BackendOps::cumsum`／`cumprod` の戻り値へ変換する。唯一の variant
-/// `SizeLimitExceeded`（`lanes`／`axis_len`／`inner` がカーネル `uint`
-/// 引数の範囲〈`u32::MAX`〉を超過）を `BackendError::Unsupported` へ
-/// 写像し、`Var::cumsum`／`cumprod` のホストフォールバック（`eval::
-/// cumsum_along`／`cumprod_along`）へ委ねる（CUDA `ops.rs::
-/// map_scan_error` の `ScanSizeLimitExceeded` → `Unsupported`・Metal
-/// `map_sort_prepare_error` と同型）。要素数積の `usize` オーバー
-/// フローは本関数の対象外で、`run_scan` が `checked_numel` で
-/// `ShapeMismatch` として先に拒否する。
+/// `scan_model::plan_scan`（Metal `cumsum`／`cumprod` の起動前ホスト側検証）のエラーを `BackendOps::cumsum`／`cumprod` の
+/// 戻り値へ変換する。唯一の variant `SizeLimitExceeded`（`lanes`／`axis_len`／`inner` がカーネル `uint` 引数の範囲
+/// 〈`u32::MAX`〉を超過）を `BackendError::Unsupported` へ写像し、`Var::cumsum`／`cumprod` のホストフォールバック
+/// （`eval::cumsum_along`／`cumprod_along`）へ委ねる（CUDA `ops.rs::map_scan_error`・Metal `map_sort_prepare_error` と同型）。
+/// 要素数積の `usize` オーバーフローは本関数の対象外で、`run_scan` が `checked_numel` で `ShapeMismatch` として先に拒否する。
 fn map_scan_prepare_error(err: crate::scan_model::ScanPrepareError) -> BackendError {
     match err {
         crate::scan_model::ScanPrepareError::SizeLimitExceeded { .. } => {
@@ -195,6 +160,11 @@ fn metal_argext(
     Tensor::new(data, &out_shape).map_err(BackendError::ShapeMismatch)
 }
 
+/// `sort_model::SortPrepareError` を `BackendError` へ写像する（`ops.rs::sort`／`topk` から呼ばれる。CUDA 側
+/// `map_sort_error` と同型）: `SizeLimitExceeded`（合成キー配列長がバックエンド固有上限を超過）のみ `Unsupported` として
+/// ホストフォールバックへ委ねる。`DimSizeTooLarge`（`dim_size` がカーネル引数型の範囲〈`i32::MAX`〉を超過）は
+/// `ShapeMismatch(ShapeError::IndexRangeOverflow)` へ写像する（CPU 参照実装 `backend-cpu::sort_topk` が同じ状況で返す
+/// variant に合わせる。CUDA 側 `CudaError::SortDimSizeTooLarge` も同型）。
 fn map_sort_prepare_error(err: crate::sort_model::SortPrepareError) -> BackendError {
     match err {
         crate::sort_model::SortPrepareError::SizeLimitExceeded { .. } => {
@@ -284,13 +254,9 @@ fn upload_operand_for_resident_gemm(
     Ok((dev_buf, layout))
 }
 
-/// RNN／LSTM／GRU セル演算（イシュー #1647）の入口検査: `shape` が
-/// rank-2 であることを検証する（`backend-cpu::ops::require_rank2`・
-/// `backend-cuda::ops::require_rank2_cell` と同型。平坦化後の要素数
-/// 一致だけでは異形状の取り違えを検出できないため、
-/// `lstm_pointwise`／`lstm_hidden_backward`／`lstm_cell_backward`／
-/// `gru_pointwise`／`gru_backward` の各エントリで使う。codex-review
-/// P2 指摘）。
+/// RNN／LSTM／GRU セル演算の入口検査: `shape` が rank-2 であることを検証する（`backend-cpu::ops::require_rank2`・
+/// `backend-cuda::ops::require_rank2_cell` と同型）。平坦化後の要素数一致だけでは異形状の取り違えを検出できないため、
+/// `lstm_pointwise`／`lstm_hidden_backward`／`lstm_cell_backward`／`gru_pointwise`／`gru_backward` の各エントリで使う。
 fn require_rank2_cell(shape: &[usize]) -> Result<(), BackendError> {
     if shape.len() != 2 {
         return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
@@ -301,22 +267,13 @@ fn require_rank2_cell(shape: &[usize]) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を
-/// 呼ぶ）を呼び出す前に、要素型 `T` 換算のバイトサイズが `Vec` の
-/// allocation 上限（`isize::MAX` バイト）に収まるか検査する
-/// （`fandhe_ai_tensor_core::tensor::checked_numel_for::<T>` と
-/// 同型の独立複製。同関数は `pub(crate)` でクレートを跨いで共有
-/// できないため。`interpolate` は巨大な `broadcast_to` view を
-/// 小さい `size` へ縮小できてしまう（forward 契約は出力 shape のみを
-/// 検査する）ため、要素数積が `usize` の範囲に収まっても
-/// `numel * size_of::<T>() > isize::MAX` となるケースがあり、
-/// `.contiguous()` がそこで capacity overflow panic する。本番経路
-/// panic 禁止規約 `.claude/rules/coding-rust.md` に反するため、
-/// `.contiguous()` 呼び出し直前に本関数で確保前検査する
-/// （当初 `interpolate` 限定〈イシュー #1834 Cursor Bugbot 指摘〉の
-/// `checked_f32_bytes` を、`cast`〈イシュー #1751〉の複数要素型
-/// 〈`f32`／`i32`／`i64`／`bool`〉に対応するため型パラメータ `T` へ
-/// 一般化した）。
+/// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を呼ぶ）を呼び出す前に、要素型 `T` 換算のバイトサイズが
+/// `Vec` の allocation 上限（`isize::MAX` バイト）に収まるか検査する（`fandhe_ai_tensor_core::tensor::checked_numel_for::<T>`
+/// と同型の独立複製。同関数は `pub(crate)` でクレートを跨いで共有できないため）。`interpolate` は巨大な `broadcast_to` view を
+/// 小さい `size` へ縮小できてしまう（forward 契約は出力 shape のみを検査する）ため、要素数積が `usize` に収まっても
+/// `numel * size_of::<T>() > isize::MAX` となり、`.contiguous()` が capacity overflow panic しうる。本番経路 panic 禁止規約
+/// `.claude/rules/coding-rust.md` に反するため、`.contiguous()` 直前に本関数で確保前検査する。型パラメータ `T` は
+/// `cast` の複数要素型（`f32`／`i32`／`i64`／`bool`）に対応するため。
 pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<(), ShapeError> {
     let numel = shape
         .iter()
@@ -334,27 +291,16 @@ pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<(), ShapeError> {
     Ok(())
 }
 
-/// `interpolate.rs::MetalInterpolate::run_nearest_f32` のエラーを
-/// `BackendOps::interpolate` の戻り値へ変換する（イシュー #1757・
-/// PR #1834 codex-review／Cursor Bugbot 指摘の是正）。
+/// `interpolate.rs::MetalInterpolate::run_nearest_f32` のエラーを `BackendOps::interpolate` の戻り値へ変換する。
 ///
-/// `run_nearest_f32` は自身の独立検査
-/// （`interpolate_model::validate_interpolate_launch`。モジュール doc
-/// 参照）に失敗すると `MetalError::InvalidInterpolateShape` を返すが、
-/// 是正前はこの分岐も他の起動失敗と区別せず一律
-/// `BackendError::KernelLaunchFailed` へ変換していた。これでは
-/// `gather`／`scatter`／`pad`（`ops.rs` 内の同種カーネル）や
-/// `backend-cuda::ops::map_interpolate_error`（同一イシューの CUDA 側
-/// 実装）と異なり、呼び出し元が「形状不正」を `BackendError::
-/// ShapeMismatch` として識別できず、`Var` 側のホストフォールバック
-/// 判定（`Unsupported`／`ShapeMismatch` 分岐）を素通りしてしまう
-/// （`u32::MAX` 超過等の入力は `size=[u32::MAX as usize + 1]` のように
-/// `interpolate_out_shape` の共通形状検証は通過しうる。指摘の再現形状）。
-/// `InvalidInterpolateShape` のみ `ShapeError::ElementCountOverflow`
-/// 経由の `ShapeMismatch` へ、それ以外（デバイス・パイプライン起動
-/// 失敗等）は従来どおり `KernelLaunchFailed` へ変換する
-/// （`backend-cuda::ops::map_gather_scatter_error`／
-/// `map_interpolate_error` と同型の変換方針）。
+/// `run_nearest_f32` は自身の独立検査（`interpolate_model::validate_interpolate_launch`。モジュール doc 参照）に失敗すると
+/// `MetalError::InvalidInterpolateShape` を返す。これを他の起動失敗と区別せず `KernelLaunchFailed` にすると、
+/// `gather`／`scatter`／`pad` や `backend-cuda::ops::map_interpolate_error` と異なり、呼び出し元が「形状不正」を
+/// `BackendError::ShapeMismatch` として識別できず、`Var` 側のホストフォールバック判定（`Unsupported`／`ShapeMismatch` 分岐）を
+/// 素通りしてしまう（`size=[u32::MAX as usize + 1]` のように `interpolate_out_shape` の共通形状検証は通過しうる）。
+/// `InvalidInterpolateShape` のみ `ShapeError::ElementCountOverflow` 経由の `ShapeMismatch` へ、それ以外
+/// （デバイス・パイプライン起動失敗等）は `KernelLaunchFailed` へ変換する（`backend-cuda::ops::map_gather_scatter_error`／
+/// `map_interpolate_error` と同型）。
 fn map_interpolate_error(err: MetalError) -> BackendError {
     match err {
         MetalError::InvalidInterpolateShape { .. } => {
@@ -464,13 +410,10 @@ fn map_norm_backward_error(err: MetalError) -> BackendError {
 /// checked_gate_width`／`backend-cuda::ops::checked_gate_width` と
 /// 同型）。
 ///
-/// 本番経路 panic 禁止（AGENTS.md）: `4 * hidden`／`3 * hidden` を
-/// 未検証のまま `require_same_shape` の期待値へ埋め込むと、`hidden`
-/// が `usize::MAX` 近傍（要素数 0 の空テンソルは `shape[1]` を自由に
-/// 取れる）のとき乗算が overflow して期待幅が小さい値へ周回し、
-/// 本来 shape mismatch で拒否すべき不正な入力を誤って受理してしまう
-/// （受理後は下層カーネルが `hidden` を使った添字アクセスで範囲外
-/// 参照する）。イシュー #1647 codex-review P1 指摘。
+/// 本番経路 panic 禁止（AGENTS.md）: `4 * hidden`／`3 * hidden` を未検証のまま `require_same_shape` の期待値へ
+/// 埋め込むと、`hidden` が `usize::MAX` 近傍（要素数 0 の空テンソルは `shape[1]` を自由に取れる）のとき乗算が
+/// overflow して期待幅が小さい値へ周回し、本来 shape mismatch で拒否すべき不正な入力を誤って受理してしまう
+/// （受理後は下層カーネルが `hidden` を使った添字アクセスで範囲外参照する）。
 fn checked_gate_width(gates: usize, hidden: usize) -> Result<usize, BackendError> {
     gates.checked_mul(hidden).ok_or(BackendError::ShapeMismatch(
         ShapeError::ElementCountMismatch {
@@ -573,16 +516,10 @@ fn linalg_lu_solve_host(
     })
 }
 
-/// `shape` の要素積を `checked_mul` の連鎖で求め、`usize` オーバー
-/// フロー時は `ShapeError::ElementCountOverflow` を返す
-/// （`checked_bytes_for` 内の複製ロジックを独立関数化したもの。
-/// `nll_loss`／`nll_loss_backward` の `NllLayout` 構築が
-/// `input_shape`〈利用者から渡される任意の shape〉から直接
-/// `.iter().product()` していた箇所を置き換える。PR #1850
-/// codex-review P1 是正）。
-/// イシュー #1751 で `pub(crate)` へ緩和した（`crate::cast` が同じ
-/// 要素数積オーバーフロー検査を再利用するため。可視性の意味論・
-/// 検査内容自体は変更しない）。
+/// `shape` の要素積を `checked_mul` の連鎖で求め、`usize` オーバーフロー時は `ShapeError::ElementCountOverflow` を返す
+/// （`checked_bytes_for` 内のロジックを独立関数化したもの）。`nll_loss`／`nll_loss_backward` の `NllLayout` 構築が
+/// 利用者から渡される任意の `input_shape` から直接 `.iter().product()` しないために使う。
+/// `pub(crate)` なのは `crate::cast` が同じ要素数積オーバーフロー検査を再利用するため。
 pub(crate) fn checked_shape_numel(shape: &[usize]) -> Result<usize, ShapeError> {
     shape
         .iter()
@@ -781,11 +718,9 @@ impl MetalBackendOps {
     /// の既定トレイト実装と同じエラー種別を返すことで判定迂回経路を
     /// 作らない。`.claude/rules/security.md` A08）。
     ///
-    /// 対応 kind 判定を `context_cache::cached_context()`（Metal デバイス
-    /// 取得）より前に行う（CUDA 側と同じ理由。codex-review 指摘・
-    /// PR #1781: 先に判定しないと、Metal 利用不可環境で未対応 kind に
-    /// 対し本来返すべき `Unsupported` ではなく `DeviceUnavailable` を
-    /// 返してしまい、フォールバック契約が後退する）。
+    /// 対応 kind 判定を `context_cache::cached_context()`（Metal デバイス取得）より前に行う（CUDA 側と同じ理由。
+    /// 先に判定しないと、Metal 利用不可環境で未対応 kind に対し本来返すべき `Unsupported` ではなく
+    /// `DeviceUnavailable` を返してしまい、フォールバック契約が後退する）。
     fn scalar_unary_dispatch(
         &self,
         op: ScalarUnaryOp,
@@ -956,11 +891,8 @@ impl MetalBackendOps {
         Ok(out)
     }
 
-    /// [`BackendOps::gemm_fp32_strict_into`]／[`BackendOps::
-    /// gemm_fp32_strict_into_tracked`] 共通の検証・ディスパッチ本体
-    /// （イシュー #1555 追補・codex-review 指摘・PR #1556 でトークン
-    /// 引数を追加する際に二重化を避けるため切り出した。`token` を
-    /// 追加した以外の検証ロジック自体は無変更）。
+    /// [`BackendOps::gemm_fp32_strict_into`]／[`BackendOps::gemm_fp32_strict_into_tracked`] 共通の検証・ディスパッチ本体
+    /// （二重化を避けるため `token` 引数付きで切り出した。検証ロジックは両者で共通）。
     ///
     /// NN/TT・分類不能形状のホスト経路フォールバック（`self.
     /// gemm_fp32_strict(a, b)` → `MemoryOps::upload_into`）は既に
@@ -1021,19 +953,11 @@ impl MetalBackendOps {
             _ => None,
         };
 
-        // NT/TN 以外（NN・TT・分類不能形状。上記 doc「NN/TT・分類不能形状
-        // を encode-only にしない理由」）は `Unsupported` を返さず、
-        // ホスト経路 `gemm_fp32_strict`（trait 契約上 `Self::gemm` と
-        // bit 同一）の戻り値を `MemoryOps::upload_into` で `out` へ
-        // 書き込むフォールバックにする（codex-review 指摘・イシュー
-        // #1555: `DeviceParamStore::fill_resident_weight_grad` は最初の
-        // `Unsupported` でストア全体の `resident_grad_capability` を
-        // `Some(false)` にキャッシュするため、形状単位で `Unsupported`
-        // を返すと同一 backward 内で先に成功済みの resident slot が
-        // `param_grads_to_host` から読めなくなる〈`MissingGradient`〉。
-        // このフォールバックにより本メソッドは NT/TN 以外を含め常に成功し
-        // `resident_grad_capability` が `Some(false)` へ倒れることは
-        // なくなる）。
+        // NT/TN 以外（NN・TT・分類不能形状。`gemm_fp32_strict_into` doc 参照）は `Unsupported` を返さず、ホスト経路
+        // `gemm_fp32_strict`（trait 契約上 `Self::gemm` と bit 同一）の戻り値を `MemoryOps::upload_into` で `out` へ書き込む。
+        // `DeviceParamStore::fill_resident_weight_grad` は最初の `Unsupported` でストア全体の `resident_grad_capability` を
+        // `Some(false)` にキャッシュするため、形状単位で `Unsupported` を返すと同一 backward 内で先に成功済みの resident slot が
+        // `param_grads_to_host` から読めなくなる（`MissingGradient`）。
         let Some((la, lb)) = layout_pair else {
             let result = self.gemm_fp32_strict(a, b)?;
             let ctx = context_cache::cached_context().map_err(map_metal_error)?;
@@ -1136,28 +1060,17 @@ fn ln_handle_of<'a>(v: &DeviceBufferView<'a>) -> Result<&'a MetalBufferHandle, B
         .ok_or(BackendError::DeviceMismatch)
 }
 
-/// `Device::Metal`（単一 variant。ordinal なし）に対応する
-/// `&'static MetalMemory` をプロセス内シングルトンとして取得する
-/// （イシュー #935）。
+/// `Device::Metal`（単一 variant。ordinal なし）に対応する `&'static MetalMemory` をプロセス内シングルトンとして取得する。
 ///
-/// `BackendOps::memory_ops(&self) -> Option<&dyn MemoryOps>` は戻り値を
-/// `&self`（`MetalBackendOps`。unit struct・`Copy`）の寿命へ束縛できる
-/// 型で返す必要がある一方、`AllocationTracker` の計測系列（`docs/
-/// device-resident-update-design.md` §3.3d）を維持するには `MetalMemory`
-/// をプロセス全体で 1 個だけ共有しなければならない。`backend-cuda::ops::
-/// static_cuda_memory` と同型の意図的な `Box::leak`（`context_cache.rs`
-/// モジュール冒頭コメント「所有モデル・生存期間」と同じ「エントリは
-/// プロセスの生存期間中 evict されない」設計に倣う。`Device::Metal` は
-/// 単一デバイスのためキーは不要）。
+/// `BackendOps::memory_ops(&self) -> Option<&dyn MemoryOps>` は戻り値を `&self`（`MetalBackendOps`。unit struct・`Copy`）の
+/// 寿命へ束縛できる型で返す必要がある一方、`AllocationTracker` の計測系列（`docs/device-resident-update-design.md` §3.3d）を
+/// 維持するには `MetalMemory` をプロセス全体で 1 個だけ共有しなければならない。`backend-cuda::ops::static_cuda_memory` と同型の
+/// 意図的な `Box::leak`（`context_cache.rs` モジュール冒頭コメントの「エントリはプロセスの生存期間中 evict されない」設計に倣う）。
 ///
-/// `MetalMemory::from_shared`（イシュー #935 レビュー対応・`memory.rs`
-/// 参照）が `context_cache::cached_context()` の返す `Arc<MetalContext>`
-/// をそのまま受け取れるため、本関数はバッファ確保用の `MetalContext` と
-/// カーネルディスパッチ（`sgd.rs::MetalSgd::run` 等）が使う `MetalContext`
-/// を同一インスタンスに揃える（`docs/device-resident-update-design.md`
-/// §3.3d「`XMemory` が持つ stream/context は必ず既存 `context_cache`
-/// 経由で取得（独自初期化禁止）」）。`MetalMemory::new`（所有権を要求する
-/// 既存の公開シグネチャ）は crates.io 公開済み API のため変更しない。
+/// `MetalMemory::from_shared`（`memory.rs` 参照）が `context_cache::cached_context()` の `Arc<MetalContext>` をそのまま
+/// 受け取れるため、バッファ確保用の `MetalContext` とカーネルディスパッチ（`sgd.rs::MetalSgd::run` 等）が使う
+/// `MetalContext` を同一インスタンスに揃える（同 §3.3d「`XMemory` が持つ stream/context は必ず既存 `context_cache` 経由で
+/// 取得〈独自初期化禁止〉」）。`MetalMemory::new`（所有権を要求する既存の公開シグネチャ）は crates.io 公開済み API のため変更しない。
 fn static_metal_memory() -> Result<&'static MetalMemory, BackendError> {
     use std::sync::{Mutex, OnceLock};
 
@@ -1523,14 +1436,10 @@ impl MetalBackendOps {
             return Tensor::new(Vec::new(), &shape).map_err(BackendError::ShapeMismatch);
         }
         crate::gather_scatter_model::checked_numel(&shape).map_err(BackendError::ShapeMismatch)?;
-        // カーネル `uint` 引数（`lanes`／`axis_len`／`inner`）の上限超過を
-        // `dispatch_sync` に入る前に先出しし、`Unsupported`（ホスト
-        // フォールバック）へ写像する（`map_scan_prepare_error` 参照。
-        // `Self::sort` の `plan_sort` 先出し・CUDA `ScanSizeLimitExceeded`
-        // と同型。PR #1849 Cursor Bugbot 指摘の是正）。`scan.rs::
-        // MetalScan::run_scan` 内の同じ `u32` 検査は「呼び出し元を信頼
-        // しない」二重検査として残し、そこで失敗した場合は内部契約違反
-        // として `KernelLaunchFailed` のまま伝播する。
+        // カーネル `uint` 引数（`lanes`／`axis_len`／`inner`）の上限超過を `dispatch_sync` に入る前に先出しし、
+        // `Unsupported`（ホストフォールバック）へ写像する（`map_scan_prepare_error` 参照。`Self::sort` の `plan_sort` 先出し・
+        // CUDA `ScanSizeLimitExceeded` と同型）。`scan.rs::MetalScan::run_scan` 内の同じ `u32` 検査は「呼び出し元を
+        // 信頼しない」二重検査として残し、そこで失敗した場合は内部契約違反として `KernelLaunchFailed` のまま伝播する。
         let plan = crate::scan_model::plan_scan(&shape, dim).map_err(map_scan_prepare_error)?;
         let (outer, axis_len, inner) = (plan.outer, plan.axis_len, plan.inner);
 
@@ -2149,9 +2058,9 @@ impl MetalBackendOps {
         let plan = crate::cross_entropy_model::plan_cross_entropy(logits.shape(), targets.shape())?;
         let logits_buf = metal_buffer_ref(logits, "cross_entropy_loss_backward_device: logits")?;
         let targets_buf = metal_buffer_ref(targets, "cross_entropy_loss_backward_device: targets")?;
-        // 非有限 `scale` は context 取得・出力確保・encode の前に拒否する（契約: 所有者承認 2026-11-24。
-        // 検証順序は CPU 部品と同じく既存の検査のあと。target 値はカーネル内でしか検査できないため、
-        // 「不正 target かつ非有限 scale」はこの拒否が先に返り encode されず token も立たない）。
+        // 非有限 `scale` は context 取得・出力確保・encode の前に拒否する（所有者承認済みの契約）。検証順序は CPU 部品と同じく
+        // 既存の検査のあと。target 値はカーネル内でしか検査できないため、「不正 target かつ非有限 scale」はこの拒否が先に返り
+        // encode されず token も立たない。
         crate::cross_entropy_model::require_finite_scale(scale)?;
 
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
@@ -2614,12 +2523,9 @@ impl MetalBackendOps {
 
         let gemm = context_cache::cached_gemm(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
-        // `encode_strided_bias_act_prepared`（encode-only・待たない）を
-        // 使う（本メソッド doc「同期契約」参照。codex-review・Cursor
-        // Bugbot 指摘対応: `dispatch_strided_bias_act_prepared`
-        //〈`ctx.dispatch_sync` 経由〉は呼ぶたびに `waitUntilCompleted`
-        // するため、多層チェーンで層ごとの同期点が生じ「同期点を最終
-        // `download` の 1 回へ集約する」契約を満たさなかった）。
+        // `encode_strided_bias_act_prepared`（encode-only・待たない）を使う（本メソッド doc「同期契約」参照）。
+        // `dispatch_strided_bias_act_prepared`〈`ctx.dispatch_sync` 経由〉は呼ぶたびに `waitUntilCompleted` するため、
+        // 多層チェーンで層ごとの同期点が生じ「同期点を最終 `download` の 1 回へ集約する」契約を満たさない。
         gemm.encode_strided_bias_act_prepared_with_c_offset(
             &ctx,
             a_buf,
@@ -2645,28 +2551,25 @@ impl MetalBackendOps {
         Ok(c_dev_buf)
     }
 
-    /// [`BackendOps::conv2d_forward_device_tracked`] の本体（イシュー #4513・親 #4488。承認記録
+    /// [`BackendOps::conv2d_forward_device_tracked`] の本体（承認記録
     /// `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16）。
     ///
     /// # 構成
-    /// 全検査と dispatch 計画は純関数 `conv_forward_model::plan_conv2d_forward_device` が**最初の
-    /// encode より前**に済ませる（A03・A04）。続いて im2col を col のスクラッチへ積み
-    /// （`MetalIm2col::encode_im2col_resident_tracked`）、計画の `call(i)` を既存の
-    /// `encode_strided_bias_act_prepared_with_c_offset` へ順に渡す（bias なしは `(n, g)` ごとの NN、
-    /// bias ありは `(n, co)` ごとの `n = 1` の TN。モジュール `conv_forward_model` の doc 参照）。
-    /// 新しいシェーダーも新規 `unsafe` もない。
+    /// 全検査と dispatch 計画は純関数 `conv_forward_model::plan_conv2d_forward_device` が最初の encode より前に済ませる
+    /// （A03・A04）。続いて im2col を col のスクラッチへ積み（`MetalIm2col::encode_im2col_resident_tracked`）、計画の `call(i)` を
+    /// 既存の `encode_strided_bias_act_prepared_with_c_offset` へ順に渡す（bias なしは `(n, g)` ごとの NN、bias ありは
+    /// `(n, co)` ごとの `n = 1` の TN。`conv_forward_model` の doc 参照）。新しいシェーダーも新規 `unsafe` もない。
     ///
     /// # 同期・生存契約
-    /// 待たない（`download`／`synchronize` しない）。同期点は呼び出し元の最終 `download` へ集約される。
-    /// `token` は im2col と全 GEMM の `ctx.encode` へ渡す（L3。`encode` と同一ロック区間で登録）。
-    /// col のスクラッチは `alloc_uninit_pooled`（im2col が全要素を書く）で、プールへの返却は
-    /// `PooledMetalHandle::drop` → `ctx.defer_pool_return` により GPU 完了まで繰り延べられる（L4。
-    /// `gemm.rs` の `zero_bias` と同じ先例）。出力は呼び出し元へ escape するため
+    /// 待たない（`download`／`synchronize` しない）。同期点は呼び出し元の最終 `download` へ集約される。`token` は im2col と
+    /// 全 GEMM の `ctx.encode` へ渡す（L3。`encode` と同一ロック区間で登録）。col のスクラッチは `alloc_uninit_pooled`
+    /// （im2col が全要素を書く）で、プールへの返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` により GPU 完了まで
+    /// 繰り延べられる（L4。`gemm.rs` の `zero_bias` と同じ先例）。出力は呼び出し元へ escape するため
     /// `static_metal_memory()` で確保する。
     ///
     /// # 数値契約（bit 一致の目標。実機は未検証）
-    /// 同一デバイスの Tape 経路 `conv2d_with_fallback` と bit 一致する。静的な根拠は
-    /// `conv_forward_model` の doc。成り立たない構成が実測で見つかっても判定は緩めない。
+    /// 同一デバイスの Tape 経路 `conv2d_with_fallback` と bit 一致する。静的な根拠は `conv_forward_model` の doc。
+    /// 成り立たない構成が実測で見つかっても判定は緩めない。
     fn conv2d_forward_device_impl(
         &self,
         input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -3132,8 +3035,8 @@ impl MetalBackendOps {
         Ok(dx_dev_buf)
     }
 
-    /// [`BackendOps::multihead_attention_forward_device_tracked`] の本体（イシュー #4518・親 #4488。
-    /// 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-11・MT-16・MT-18、§17）。
+    /// [`BackendOps::multihead_attention_forward_device_tracked`] の本体
+    /// （承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-11・MT-16・MT-18、§17）。
     ///
     /// # 構成
     /// 全検査と dispatch 計画は純関数 `mha_device_model::plan_mha_forward_device` が**最初の確保・encode
@@ -3299,44 +3202,31 @@ impl MetalBackendOps {
         Ok(out_dev_buf)
     }
 
-    /// [`BackendOps::multihead_attention_backward_device_tracked`] の本体（イシュー #4519・親 #4488。
-    /// 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-12・MT-16・MT-17・MT-18、§18）。
+    /// [`BackendOps::multihead_attention_backward_device_tracked`] の本体
+    /// （承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-12・MT-16・MT-17・MT-18、§18）。
     ///
     /// # 構成
     /// 全検査と dispatch 計画は純関数 `plan_mha_forward_device`（形状・head 数・bias・view 範囲・u32／i32 上限）と
-    /// `plan_mha_backward_device`（upstream・勾配 offset の範囲と重なり）が**最初の確保・encode より前**に済ませる
-    /// （A03・A04）。続いて forward の段（射影・scale・QKᵀ・softmax・AV・head 結合）を再計算し（中間値は
-    /// 受け取らない契約）、CPU 部品と同じ順で逆伝播を待たずに積む。
-    /// 1. out 射影: `dWo`＋`dbo`（1 回の encode で grads の 2 つの offset へ）・`d_merged = g·Woᵀ`
-    /// 2. head 結合の逆はコピーしない（`d_merged` の strided view を直読み）
-    /// 3. AV の逆: `d_weights = d_attn·v_hᵀ`・`d_v_h = weightsᵀ·d_attn`（`(b, h)` ごと）
-    /// 4. softmax の逆（新設 `mha_softmax_vjp_f32`。MT-12・soft-f64）
-    /// 5. QKᵀ の逆: `d_qs_h = d_scores·k_h`・`d_k_h = d_scoresᵀ·qs_h`
-    /// 6. scale の逆（forward の `mha_scale_f32` を流用）→ head 分割の逆（`mha_permute_0213_f32` を流用）
-    /// 7. q・k・v 射影の逆: `dW_p`＋`db_p`・`dx_p = g_p·W_pᵀ`
-    /// 8. `dx = (dx_v + dx_k) + dx_q`（新設 `mha_add_f32` を 2 回）
-    ///
+    /// `plan_mha_backward_device`（upstream・勾配 offset の範囲と重なり）が最初の確保・encode より前に済ませる（A03・A04）。
+    /// 続いて forward の段を再計算し（中間値は受け取らない契約）、CPU 部品と同じ順で逆伝播を待たずに積む:
+    /// out 射影の逆（`dWo`＋`dbo`・`d_merged`）→ AV の逆 → softmax の逆（新設 `mha_softmax_vjp_f32`。MT-12・soft-f64）→
+    /// QKᵀ の逆 → scale・head 分割の逆（流用）→ q・k・v 射影の逆 → `dx = (dx_v + dx_k) + dx_q`（新設 `mha_add_f32`）。
     /// 新設は MSL 2 本（`shaders/mha_backward.metal`）だけで、この関数に `unsafe` はない。
     ///
     /// # 失敗の境界（fail-closed。いずれも最初の確保・書き込みより前）
-    /// device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・
-    /// u32／i32 の上限・view 範囲。空形状と、Tape の射影・head GEMM が split-K 経路へ振り向けられる
-    /// 形状（forward と同じ判定）は `Unsupported`。**`Unsupported` として拒否する形状の集合は forward と同じ**
+    /// device・ハンドル型・形状・head 数・bias の all-or-none・offset の範囲と重なり・要素数の積・u32／i32 の上限・view 範囲。
+    /// 空形状と、Tape の射影・head GEMM が split-K 経路へ振り向けられる形状（forward と同じ判定）は `Unsupported`
     /// （学習チェーンは書き込み後の `Unsupported` を poison に変えるため、backward だけが余分に拒否する形を作らない）。
-    /// backward 固有の GEMM は Tape 側も classic の strided カーネル（NT／TN・`gemm_batched`）なので拒否しない。
-    /// 別名（`grads` の裏の MTLBuffer が input・upstream・weight・bias のいずれかと同一）は形状ではなく契約違反として
-    /// `InvalidArgument` で拒否する（多層防御。`mha_device_model::check_grads_not_aliased`。#4564）。確保版へ落ちる合図の
-    /// `Unsupported` は使わない。
-    ///
+    /// 別名（`grads` の裏の MTLBuffer が input・upstream・weight・bias のいずれかと同一）は契約違反として `InvalidArgument` で
+    /// 拒否する（多層防御。`mha_device_model::check_grads_not_aliased`）。
     /// # 同期・生存契約
-    /// 待たない（`download`／`synchronize` しない）。`token` は全 `ctx.encode` へ渡す（L3）。scratch は
-    /// pooled で、全要素を書いてから読む（`alloc_uninit_pooled`）。返却は `PooledMetalHandle::drop` →
-    /// `ctx.defer_pool_return` により GPU 完了まで繰り延べられる（L4）。出力 `dx` は呼び出し元へ escape
-    /// するため `static_metal_memory()` で確保する。
+    /// 待たない（`download`／`synchronize` しない）。`token` は全 `ctx.encode` へ渡す（L3）。scratch は pooled で全要素を書いてから
+    /// 読む（`alloc_uninit_pooled`）。返却は `PooledMetalHandle::drop` → `ctx.defer_pool_return` により GPU 完了まで繰り延べられる
+    /// （L4）。出力 `dx` は呼び出し元へ escape するため `static_metal_memory()` で確保する。
     ///
     /// # 数値契約（bit 一致の目標。実機は未検証）
-    /// 同一デバイスの Tape 経路の逆伝播と bit 一致する（NaN はクラス一致）。静的な根拠は `mha_device_model` の
-    /// doc と監査記録 §18。成り立たない構成が実測で見つかっても判定は緩めない（実測は #4520）。
+    /// 同一デバイスの Tape 経路の逆伝播と bit 一致する（NaN はクラス一致）。静的な根拠は `mha_device_model` の doc と監査記録 §18。
+    /// 成り立たない構成が実測で見つかっても判定は緩めない（実測は #4520）。
     fn multihead_attention_backward_device_impl(
         &self,
         input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -4196,19 +4086,13 @@ impl BackendOps for MetalBackendOps {
         Some(self)
     }
 
-    /// SGD の 1 パラメータ分の更新を in-place で実行する（イシュー #935・
-    /// `docs/device-resident-update-design.md` §3.2・§5.2）。
-    /// `context_cache::cached_sgd`（プロセス内 MSL コンパイル済みパイプ
-    /// ラインキャッシュ）を経由するため、学習ループの 2 回目以降の
-    /// ステップは再コンパイルを支払わない。
+    /// SGD の 1 パラメータ分の更新を in-place で実行する（`docs/device-resident-update-design.md` §3.2・§5.2）。
+    /// `context_cache::cached_sgd`（プロセス内 MSL コンパイル済みパイプラインキャッシュ）を経由するため、
+    /// 学習ループの 2 回目以降のステップは再コンパイルを支払わない。
     ///
-    /// 実体は `sgd_step_device_impl`（`token: None`）。
-    /// [`BackendOps::sgd_step_device_tracked`] のオーバーライド
-    /// （下記）とロジックを共有する（イシュー #1017。二重化しない）が、
-    /// `token: None` を受けた `sgd.rs::MetalSgd::run` が `encode` 直後に
-    /// `ctx.synchronize()` まで行うため、本メソッドは従来どおり
-    /// **同期契約**（復帰時点で GPU 実行の完了・成否を返す）を保つ
-    /// （PR #1057 レビュー指摘。バッチ化された非同期契約は
+    /// 実体は `sgd_step_device_impl`（`token: None`）で、[`BackendOps::sgd_step_device_tracked`] のオーバーライド（下記）と
+    /// ロジックを共有する。`token: None` を受けた `sgd.rs::MetalSgd::run` が `encode` 直後に `ctx.synchronize()` まで
+    /// 行うため、本メソッドは復帰時点で GPU 実行の完了・成否を返す同期契約を保つ（バッチ化された非同期契約は
     /// `sgd_step_device_tracked` 限定）。
     fn sgd_step_device(
         &self,
@@ -4416,14 +4300,10 @@ impl BackendOps for MetalBackendOps {
             .as_slice()
             .ok_or_else(|| BackendError::KernelLaunchFailed("gemm: rhs not contiguous".into()))?;
 
-        // コンテキスト取得（`context_cache::cached_context`）の失敗
-        // （デバイス不在等）は `MetalDeviceProvider::select`（`device.rs`）
-        // と同一分類の `BackendError::DeviceUnavailable` に統一する
-        // （`map_metal_error` 経由。誤って `DeviceAllocationFailed`〈VRAM／
-        // アロケータ起因〉に分類すると、呼び出し側が Metal デバイス不在を
-        // 検知する経路が一方に偏る。Bugbot 指摘対応。PR #262 レビュー
-        // スレッド。イシュー #930 でプロセス内キャッシュ経由へ変更した
-        // 後もこの分類契約は不変）。
+        // コンテキスト取得（`context_cache::cached_context`）の失敗（デバイス不在等）は `MetalDeviceProvider::select`
+        // （`device.rs`）と同一分類の `BackendError::DeviceUnavailable` に統一する（`map_metal_error` 経由。
+        // `DeviceAllocationFailed`〈VRAM／アロケータ起因〉に誤分類すると、呼び出し側が Metal デバイス不在を
+        // 検知する経路が一方に偏る）。
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
         let gemm = context_cache::cached_gemm(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
@@ -4433,90 +4313,31 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// [`BackendOps::gemm_batched`] の Metal オーバーライド（イシュー
-    /// #1717・親 #1600・spec REQ-9 2026-09-12 追記 Tier 1「バッチ行列積」・
-    /// `docs/compat-api-scope.md` §1.2）。
+    /// [`BackendOps::gemm_batched`] の Metal オーバーライド（`docs/compat-api-scope.md` §1.2）。
     ///
-    /// 既定合成実装（`fandhe_ai_tensor_core::backend_ops::
-    /// default_gemm_batched`。バッチをほどいて `batch_len` 回
-    /// `self.gemm` を呼ぶ——各呼び出しが独自に upload・
-    /// `dispatch_auto`〈内部 `ctx.synchronize()`〉・download する）が
-    /// `batch_len` 回の GPU 同期・H2D／D2H を発生させるのに対し、本
-    /// オーバーライドは **(a)** 正規化済みオペランド `a_norm`／`b_norm`
-    /// （`[B, m, k]`／`[B, k, n]` の contiguous 3 次元。
-    /// [`fandhe_ai_tensor_core::normalize_batched_operand`] が
-    /// broadcast・`contiguous()` 化まで済ませる）を **1 回ずつ** upload
-    /// し、**(b)** バッチごとの GEMM を
-    /// `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset`
-    /// （`gemm_fp32_strict_into`〈#1555〉・`linear_forward_device`
-    /// 〈#1216〉・`gemm_resident_lhs`〈#1040〉が確立した encode-only
-    /// パターン。`gemm.rs`／`shaders/gemm.metal` 自体は無変更）で
-    /// **1 つのコマンドバッチへ encode するだけ**（待たない）で積み、
-    /// **(c)** 最後の `download` 1 回だけが GPU 完了を待つ「バッチ
-    /// ループ方式」にする。
+    /// 既定合成実装（`default_gemm_batched`。バッチをほどいて `batch_len` 回 `self.gemm` を呼び、各回が upload・
+    /// `dispatch_auto`〈内部 `ctx.synchronize()`〉・download する）と異なり、(a) 正規化済みオペランド `a_norm`／`b_norm`
+    /// （`[B, m, k]`／`[B, k, n]` の contiguous 3 次元。[`fandhe_ai_tensor_core::normalize_batched_operand`] が
+    /// broadcast・`contiguous()` 化まで済ませる）を 1 回ずつ upload し、(b) バッチごとの GEMM を
+    /// `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset`（`gemm_fp32_strict_into`・`linear_forward_device`・
+    /// `gemm_resident_lhs` と同じ encode-only パターン）で 1 つのコマンドバッチへ待たずに積み、(c) 最後の `download` 1 回だけが
+    /// GPU 完了を待つ。
     ///
-    /// # 経路（`gemm.rs`・shader 無変更）
-    ///
-    /// 各バッチ `i` は NN レイアウト
-    /// （`MatrixLayout { rows: m, cols: k, ld: k, transposed: false }`／
-    /// `{ rows: k, cols: n, ld: n, transposed: false }`）で、オフセットは
-    /// `a: i*m*k`・`b: i*k*n`・`c: i*m*n`（要素単位）。
-    /// `a_norm.numel() == batch_len*m*k` 等は `normalize_batched_operand`
-    /// が返す形状で構造的に保証されるため（`[B, rows, cols]` へ
-    /// `reshape` 済み）、`i < batch_len` のオフセット積は
-    /// `usize` オーバーフローしない。カーネル起動前の範囲検査自体は
-    /// `gemm::validate_strided_dims_impl` が `a_buf.len()`／
-    /// `b_buf.len()` に対するオフセット＋スパン、`c_offset + m*n <=
-    /// c_len` を **バッチごとに** 行う（REQ-8「シェーダ・カーネル側の
-    /// 手動境界チェックを省略しない」・OWASP A03）。
-    ///
-    /// # 数値契約
-    ///
-    /// rank 2 同士（`plan.batch_shape().is_empty()`）は [`Self::gemm`]
-    /// へ直接委譲し bit 同一（既定合成実装・CPU オーバーライドと同じ
-    /// 契約）。rank≥3 は classic strided カーネル
-    /// （`gemm_tiled_bias_act`）を通るため、per-batch
-    /// `MetalBackendOps::gemm`（`dispatch_auto` =
-    /// `gemm_simdgroup_tiled`／split-K）とは **bit 同一を主張しない**
-    /// （`gemm_strided_nt_tn`〈#1215〉・`gemm_collapsed_lhs`〈#1040〉と
-    /// 同じ契約）。受け入れ判定は REQ-2 統一複合判定（相対誤差 1e-3
-    /// 未満 または 絶対誤差 1e-5 未満）。
-    ///
-    /// 本経路は `dispatch_auto`／`crate::tile::select_route_for_device`
-    /// を一切経由しないため、split-K 実行時トグル
-    /// （`crate::split_k_runtime::split_k_enabled()`。既定 `true`。
-    /// イシュー #1544・#1547）の状態に依存せず常に同一結果を返す
-    /// （`tests/gemm_batched_parity.rs` の split-K トグル非干渉テストが
-    /// 固定する）。
-    ///
-    /// # fail-closed（`DispatchFailureCell`）
-    ///
-    /// `sgd_step_device_tracked`／`gemm_fp32_strict_into_tracked` と
-    /// 同様、GPU dispatch の失敗は encode 時点では判明せず
-    /// `download` の同期点まで遅延する。本メソッドはローカルに
-    /// `DispatchFailureCell` を作って各バッチの encode へ渡し、
-    /// `download` 復帰後に `token.is_set()` を確認してから成功を
-    /// 返す——共有 `MetalContext` を使う別スレッドが本メソッドより
-    /// 先に `synchronize()` して失敗バッチを回収してしまっても、
-    /// 本メソッドが誤って成功として返らないようにするための
-    /// fail-closed 契約（`linear_forward_device` doc「同期契約」と
-    /// 同型の懸念への対処）。
-    ///
-    /// # 退化形状（`m`／`n`／`k` が 0）
-    ///
-    /// `dispatch_auto` 経路の `validate_dims` は `m`／`n`／`k` が 0 の
-    /// 形状を `MetalError::ZeroDimension` で拒否する契約だが（`Self::
-    /// gemm_strided_nt_tn` doc 参照）、`encode_strided_bias_act_
-    /// prepared_with_c_offset` が経由する `validate_strided_dims_impl`
-    /// 自体はゼロ次元を拒否しない。本メソッドはゼロサイズの GPU
-    /// dispatch を実際に発行することを避け、他バックエンド（CPU
-    /// `gemm_batched`〈#1715〉・`gemm_collapsed_lhs`〈#1040〉）と挙動を
-    /// 揃えるため、正規化（`normalize_batched_operand`。broadcast の
-    /// 実体化を伴いうる）より前にホスト側で明示的に処理する
-    /// （PR #1810 codex-review P2「空結果に対して broadcast を実体化
-    /// しない」と同じ判断）: 出力要素数が 0（`batch_len == 0`／
-    /// `m == 0`／`n == 0`）は空テンソルを、`k == 0`（`m, n > 0`）は
-    /// GPU 起動なしの全 0 テンソルを返す。
+    /// - 経路: 各バッチ `i` は NN レイアウト（`MatrixLayout { rows: m, cols: k, ld: k, transposed: false }`／
+    ///   `{ rows: k, cols: n, ld: n, transposed: false }`）で、オフセットは `a: i*m*k`・`b: i*k*n`・`c: i*m*n`（要素単位）。
+    ///   形状は `normalize_batched_operand` が構造的に保証するためオフセット積は `usize` オーバーフローしない。
+    ///   起動前の範囲検査は `gemm::validate_strided_dims_impl` がバッチごとに行う（REQ-8・OWASP A03）。
+    /// - 数値契約: rank 2 同士（`plan.batch_shape().is_empty()`）は [`Self::gemm`] へ委譲し bit 同一。rank≥3 は classic strided
+    ///   カーネル（`gemm_tiled_bias_act`）を通るため per-batch `gemm`（`dispatch_auto`）と bit 同一は主張しない
+    ///   （`gemm_strided_nt_tn`・`gemm_collapsed_lhs` と同じ）。受け入れ判定は REQ-2 統一複合判定（相対誤差 1e-3 未満
+    ///   または絶対誤差 1e-5 未満）。`dispatch_auto` を経由しないため split-K 実行時トグルに依存しない
+    ///   （`tests/gemm_batched_parity.rs` が固定）。
+    /// - fail-closed: dispatch の失敗は `download` の同期点まで遅延する。ローカルの `DispatchFailureCell` を各バッチの
+    ///   encode へ渡し、`download` 復帰後に `token.is_set()` を確認してから成功を返す（共有 `MetalContext` を使う別スレッドが
+    ///   先に `synchronize()` して失敗バッチを回収しても成功として返らない。`linear_forward_device` doc「同期契約」と同型）。
+    /// - 退化形状（`m`／`n`／`k` が 0）: `validate_strided_dims_impl` はゼロ次元を拒否しないが、ゼロサイズの GPU dispatch を避け
+    ///   CPU `gemm_batched`・`gemm_collapsed_lhs` と挙動を揃えるため、正規化（broadcast の実体化を伴いうる）より前に処理する:
+    ///   出力要素数 0（`batch_len == 0`／`m == 0`／`n == 0`）は空テンソル、`k == 0`（`m, n > 0`）は GPU 起動なしの全 0 テンソル。
     fn gemm_batched(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         let plan = fandhe_ai_tensor_core::batched_matmul_plan(a.shape(), b.shape())
             .map_err(BackendError::ShapeMismatch)?;
@@ -4674,87 +4495,30 @@ impl BackendOps for MetalBackendOps {
         self.gemm_batched(a, b)
     }
 
-    /// [`BackendOps::gemm_fp32_strict_into`] の Metal 実装（イシュー
-    /// #1555・`docs/device-resident-update-design.md` 追補）。`Self::gemm`
-    /// （イシュー #1215）の NT/TN 判定条件（`layout::classify_2d` が両方
-    /// `Some` かつ `transposed` が互いに異なり、かつ両方
-    /// `as_view_slice().is_some()`）を満たす形状は encode-only の直接
-    /// 書き込み経路（下記）を使い、**それ以外（NN・TT・分類不能形状）は
-    /// `Unsupported` を返さずホスト経路へフォールバックする**
-    /// （codex-review 指摘・PR #1556。理由は下記「`Unsupported` を
-    /// 返さない理由」参照）。
+    /// [`BackendOps::gemm_fp32_strict_into`] の Metal 実装（`docs/device-resident-update-design.md` 追補）。
+    /// `Self::gemm` の NT/TN 判定条件（`layout::classify_2d` が両方 `Some` かつ `transposed` が互いに異なり、かつ両方
+    /// `as_view_slice().is_some()`）を満たす形状は encode-only の直接書き込み経路を使い、それ以外（NN・TT・分類不能形状）は
+    /// `Unsupported` を返さずホスト経路へフォールバックする。
     ///
-    /// - **NT/TN 経路のみ encode-only にできる理由**: `gemm`（NN 経路）は
-    ///   `dispatch_auto`（split-K 実行時トグル込み。`Self::gemm` doc
-    ///   参照）を経由しないと `gemm_fp32_strict`（`gemm` の既定委譲先）と
-    ///   bit 同一にならない——本メソッドが使う
-    ///   `dispatch_strided_bias_act_prepared` 系の classic カーネルは
-    ///   split-K を持たないため NN の encode-only 化はしない。TT・
-    ///   分類不能形状も `contiguous()`（ホスト側転置コピー）を経由する
-    ///   必要があり、encode-only の zero-copy 化ができない。
-    /// - **`Unsupported` を返さない理由**: `resident_grad_capability`
-    ///   （呼び出し元 `DeviceParamStore::fill_resident_weight_grad`。
-    ///   `crates/autodiff/src/optim/device_store.rs`）はストア全体で
-    ///   1 度だけ確定するフラグであり、形状単位の非対応を
-    ///   `Unsupported` として返すと、同じ backward の中で先に別の層が
-    ///   NT/TN 経路で resident slot への書き込みに成功していても
-    ///   `resident_grad_capability` が `Some(false)` に倒れ、以後
-    ///   `param_grads_to_host`／`resident_grads_to_host` がストア全体の
-    ///   resident slot を無視するため、既に充填済みの勾配が
-    ///   `Gradients` 側に無く `MissingGradient` で失敗する（例:
-    ///   `Linear(1, 8) → Linear(8, 4)` の 2 層 MLP。前段の d_weight は
-    ///   `x_t` の strides が `[1, 1]` になり NN 扱いで分類不能、後段は
-    ///   NT/TN で対応）。本メソッドは NN・TT・分類不能形状を「バックエンド
-    ///   非対応」ではなく「encode-only 化できないだけの形状」として扱い、
-    ///   `self.gemm_fp32_strict(a, b)`（trait 契約上 `Self::gemm` と bit
-    ///   同一）の結果を [`MemoryOps::upload_into`] で `out` へ書き込む
-    ///   ことで常に成功させ、`resident_grad_capability` が
-    ///   `Some(false)` へ倒れることを防ぐ（デバイス不一致・範囲外
-    ///   オフセットは従来どおり `DeviceMismatch`／`InvalidArgument`）。
+    /// - NT/TN だけ encode-only にできる理由: NN は `dispatch_auto`（split-K 実行時トグル込み。`Self::gemm` doc 参照）を
+    ///   経由しないと `gemm_fp32_strict` と bit 同一にならず、本メソッドが使う classic カーネルは split-K を持たない。
+    ///   TT・分類不能形状は `contiguous()`（ホスト側転置コピー）が必要で zero-copy 化できない。
+    /// - `Unsupported` を返さない理由: `resident_grad_capability`（呼び出し元 `DeviceParamStore::fill_resident_weight_grad`。
+    ///   `crates/autodiff/src/optim/device_store.rs`）はストア全体で 1 度だけ確定するフラグで、形状単位の非対応を
+    ///   `Unsupported` で返すと `Some(false)` に倒れ、先に NT/TN で充填済みの勾配が `MissingGradient` で失われる。
+    ///   そこで `self.gemm_fp32_strict(a, b)`（`Self::gemm` と bit 同一）の結果を [`MemoryOps::upload_into`] で `out` へ書いて常に成功させる。
     ///
-    /// **同期の回収（NT/TN encode-only 経路）**: `Self::gemm_strided_nt_tn`
-    /// （`gemm` の NT/TN 経路）
-    /// は `dispatch_strided_bias_act_prepared`（内部で `ctx.synchronize()`
-    /// する dispatch 版）→ `download` という 2 段の同期を経る。本メソッドは
-    /// `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset`
-    /// （encode-only 版。`Self::linear_forward_device`〈イシュー #1216〉と
-    /// 同型のバッチ結合パターン）で GPU dispatch をバッチへ積むだけで
-    /// 復帰し、`out` への書き込み完了は呼び出し元
-    /// （`DeviceParamStore::step`／`resident_grads_to_host` 等）が後段の
-    /// `MemoryOps::download`／`upload_into` で行う `synchronize()` まで
-    /// 遅延する。GPU 側の dispatch 失敗（`CommandBufferExecutionFailed`
-    /// 等）もその同期点まで遅延して表面化する（`linear_forward_device`
-    /// doc「同期契約」と同一の契約）。
+    /// **同期の回収（NT/TN）**: `gemm` の NT/TN 経路は dispatch 版の `ctx.synchronize()` → `download` の 2 段同期を経るが、
+    /// 本メソッドは `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset`（`Self::linear_forward_device` と
+    /// 同型のバッチ結合）で積むだけで復帰する。`out` への書き込み完了と GPU 側 dispatch 失敗の表面化は、呼び出し元の
+    /// 後段 `MemoryOps::download`／`upload_into` の `synchronize()` まで遅延する（`linear_forward_device` doc「同期契約」と同一）。
     ///
-    /// **境界検査の順序**: `out.device()` → shape（`gemm_out_shape`）→
-    /// `out_offset + m*n <= out.numel()`（REQ-8・OWASP A03）→ NT/TN 判定、
-    /// の順に検査する。範囲外オフセットは NN 等の非対応形状であっても
-    /// 常に `InvalidArgument`（`Unsupported` へ静かに丸めない。
-    /// fail-closed）。
+    /// **境界検査の順序**: `out.device()` → shape（`gemm_out_shape`）→ `out_offset + m*n <= out.numel()`（REQ-8・OWASP A03）
+    /// → NT/TN 判定。範囲外オフセットは非対応形状でも常に `InvalidArgument`（`Unsupported` へ丸めない。fail-closed）。
     ///
-    /// **`upload_view` 一時バッファの生存**: `a_dev_buf`/`b_dev_buf`
-    /// （`MetalMemory::upload_view`。`Backing::Owned`）は本メソッド復帰時
-    /// に Rust 側スコープを抜けるが、
-    /// `encode_strided_bias_act_prepared_with_c_offset` が `ctx.encode` の
-    /// `resources` へ `raw()` を渡しており、その裏の `MTLBuffer` は
-    /// `Batch::in_flight` の retain（`context.rs` の同種コメント参照）に
-    /// よって GPU 完了まで生存するため、Rust 側の drop（Objective-C
-    /// 参照カウントの減算）と衝突しない。
-    ///
-    /// **`resident_grad_capability`（呼び出し元 `DeviceParamStore::
-    /// fill_resident_weight_grad`）との関係**: 本メソッドは NN・TT・
-    /// 分類不能形状を含め `DeviceMismatch`／`InvalidArgument` 以外では
-    /// 失敗しないため、`resident_grad_capability` は Metal では常に
-    /// `Some(true)`（または致命的なデバイスエラー）へ確定する。CPU も
-    /// 常に成功するため実質的な挙動は揃う（`docs/device-resident-update-
-    /// design.md` §4「ホスト読み出し公開 API」・`crates/autodiff/src/
-    /// optim/device_store.rs` 該当コメント参照）。
-    ///
-    /// 実体は `gemm_fp32_strict_into_impl`（`token: None`）。
-    /// [`BackendOps::gemm_fp32_strict_into_tracked`] のオーバーライド
-    /// （下記）とロジックを共有する（`sgd_step_device`／
-    /// `sgd_step_device_tracked` と同じ二重化回避パターン。イシュー
-    /// #1017・#1555）。
+    /// **`upload_view` 一時バッファ**: `a_dev_buf`/`b_dev_buf` は復帰時にスコープを抜けるが、`ctx.encode` の `resources` へ
+    /// `raw()` を渡しており、`MTLBuffer` は `Batch::in_flight` の retain（`context.rs` 参照）で GPU 完了まで生存する。
+    /// 実体は `gemm_fp32_strict_into_impl`（`token: None`）で、`gemm_fp32_strict_into_tracked`（下記）とロジックを共有する。
     fn gemm_fp32_strict_into(
         &self,
         a: &Tensor<f32>,
@@ -4765,14 +4529,10 @@ impl BackendOps for MetalBackendOps {
         self.gemm_fp32_strict_into_impl(a, b, out, out_offset, None)
     }
 
-    /// [`BackendOps::gemm_fp32_strict_into_tracked`] の Metal オーバー
-    /// ライド（イシュー #1555・codex-review 指摘・PR #1556）。`token` を
-    /// `gemm_fp32_strict_into_impl` → `gemm::MetalGemm::
-    /// encode_strided_bias_act_prepared_with_c_offset` → `context.rs::
-    /// MetalContext::encode` へそのまま渡し、encode と同一ロック区間で
-    /// バッチへ登録させる（`sgd_step_device_tracked` と同一の設計。
-    /// トレイト側 doc「共有 `MetalContext` を使う別スレッドが先に
-    /// `synchronize()` して...」参照）。
+    /// [`BackendOps::gemm_fp32_strict_into_tracked`] の Metal オーバーライド。`token` を `gemm_fp32_strict_into_impl` →
+    /// `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset` → `context.rs::MetalContext::encode` へ
+    /// そのまま渡し、encode と同一ロック区間でバッチへ登録させる（`sgd_step_device_tracked` と同一の設計。
+    /// トレイト側 doc「共有 `MetalContext` を使う別スレッドが先に `synchronize()` して...」参照）。
     fn gemm_fp32_strict_into_tracked(
         &self,
         a: &Tensor<f32>,
