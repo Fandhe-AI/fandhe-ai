@@ -1,103 +1,30 @@
-//! E6 タイルクラス分割（`tile::TileClassMode`。イシュー #1327・PR #1388
-//! で opt-in 機構を追加・bit 一致を自己検証済み）の 2 クラス経路
-//! （`TileClassMode::Split`）と現行経路（`TileClassMode::Legacy`）の
-//! N=1024/2048/4096 純カーネル時間（GPU タイムスタンプ。イシュー #1276
-//! の `kernel_gpu` 変種）を候補 0/4/5/8（`tile::CANDIDATES`）で M4 Max
-//! で 5 回計測し、有効性（本番結線可否）を判定する診断テスト
-//! （イシュー #1328）。
+//! E6 タイルクラス分割（`tile::TileClassMode`）の 2 クラス経路（`Split`）と現行経路（`Legacy`）の
+//! N=1024/2048/4096 純カーネル時間（GPU タイムスタンプの `kernel_gpu` 変種）を、候補 0/4/5/8
+//! （`tile::CANDIDATES`）で M4 Max 上 5 回計測し、本番結線可否を判定する診断テスト。
 //!
-//! # AC（受け入れ基準）形状での構造的縮退（事前に明記する作業仮説）
+//! # AC 形状での構造的縮退
 //!
-//! `tile::CANDIDATES[0]`（64,64,16,2,2）・`[4]`（64,64,16,1,2）・`[5]`
-//! （64,32,32,2,2）・`[8]`（32,64,16,1,2）はいずれも `staged: true` で、
-//! N=1024/2048/4096 は各候補の `bm`/`bn`/`bk` すべての倍数（`bk` が最大
-//! でも 32、N が最小でも 1024 のため必ず割り切れる）。よって
-//! `tile::tile_class_plan` は interior＝grid 全体・端ストリップ 2 本とも
-//! 空を返し、`TileClassMode::Split` は「**Interior クラス（`tile::
-//! TileClassMode` ドキュメンテーションコメント参照。direct-load 強制）を
-//! grid 全体へ適用した 1 dispatch**＋領域ガード」へ縮退する
-//! （`TILE_CLASS_EDGE_DISPATCH_COUNT`／`TILE_CLASS_INTERIOR_DISPATCH_
-//! COUNT` の増分で本テストが可観測にする。実測では edge 増分は常に 0・
-//! interior 増分のみ発生することを確認済み）。これは
-//! `docs/perf/metal-gemm-transpose-tiled.md`（E3）の `device-legacy`
-//! twin（`staged=false`）と実質同一の direct-load 経路であり、E3 では
-//! 全 N で staged 比 1.6〜3.3 倍**遅かった**ため、当初はこの構造的縮退が
-//! 「後退（REJECT）」に直結すると予想していた。しかし実測（本ファイル
-//! 冒頭 doc の想定に反して）は候補 0/4/8 で Split（direct-load 縮退）が
-//! Legacy（staged）より速い場面が多く、候補 5 のみ逆に遅いという結果が
-//! 出た。ただし本番選択構成（下記）での追補計測が示すとおり、
-//! **改善方向は `bk` では説明できない**（本番選択構成 `[1]`/`[2]`
-//! も `bk=16` だが Split で一貫して後退する）。実際の要因は、候補
-//! 0/4/8 の `TileClassMode::Legacy`（staged）ベースライン自体が本番
-//! 選択構成に比べ極端に遅い（同一 N で約 7〜8 倍。おそらく本番選択
-//! ロジックがこれらの大タイル構成を occupancy 縮退で避けている理由と
-//! 同根）ことで、Split（direct-load）がその非効率を部分的に緩和した
-//! に過ぎないと考えられる（機構レベルでの検証は未実施）。いずれにせよ
-//! Split・Legacy どちらも本番選択構成の Legacy には及ばず、候補
-//! 0/4/8 の「改善」は本番結線の根拠にならない（詳細な数値は
-//! `docs/perf/metal-gemm-n4096-kernel-gap.md` §12 を参照）。
-//! **採否の最終判断は同 §12.4 で人間が行う。本ファイル自体は gating しない**
-//! （大小関係への `assert!` は行わず、フォールバック非経由・bit 一致
-//! のみを fail-closed に検証する）。
+//! 候補 0/4/5/8 は `staged: true` で、N=1024/2048/4096 は `bm`/`bn`/`bk` の倍数のため
+//! `tile::tile_class_plan` は interior＝grid 全体・端ストリップ空を返し、`Split` は
+//! 「Interior クラス（direct-load 強制）を grid 全体へ適用した 1 dispatch＋領域ガード」へ縮退する
+//! （`TILE_CLASS_EDGE_DISPATCH_COUNT`／`TILE_CLASS_INTERIOR_DISPATCH_COUNT` の増分で可観測）。
 //!
-//! 「現行経路」は本番 `select_for_device` の選択構成（M4 Max では
-//! N=512→`CANDIDATES[5]`・1024→`[6]`・2048→`[1]`・4096→`[2]`）ではなく、
-//! **同一候補の `TileClassMode::Legacy`（1 dispatch）** を指す（本表の
-//! 対象 N=1024/2048/4096 では候補 0/4/5/8 のいずれも本番選択構成と一致
-//! しないが、N=512 では候補 5 が本番選択構成 `CANDIDATES[5]` そのもの
-//! と一致する点に注意。下記の本番選択構成の直接計測〈追補〉を参照）。
+//! 実測は候補 0/4/8 で Split が速く候補 5 のみ遅かったが、候補 0/4/8 の Legacy 自体が本番選択構成より
+//! 約 7〜8 倍遅く、direct-load がその非効率を緩和しただけと考えられる（機構レベルの検証は未実施）。
+//! Split・Legacy とも本番選択構成には及ばず、本番結線の根拠にならない
+//! （`docs/perf/metal-gemm-n4096-kernel-gap.md` §12。採否の最終判断は §12.4）。
+//! 「現行経路」は本番選択構成ではなく **同一候補の `TileClassMode::Legacy`（1 dispatch）** を指す。
 //!
-//! # 配置理由（`gemm_coop_load_diag_tests.rs` と同じ判断）
+//! # 配置・実行・gating
 //!
-//! `gemm::MetalGemm::new_with_tile_class`（`pub`。イシュー #1327）・
-//! `gemm::MetalGemm::tile_class_mode`（`#[cfg(test)] pub(crate)`）・
-//! `gemm_reuse_phase_diag_tests::{measure_one_phase_trial, WARMUP_TRIALS,
-//! MEASURED_TRIALS, gen_square_ab, median_of}`（いずれも `pub(crate)`）・
-//! `tile::{CANDIDATES, TileClassMode, tile_class_plan}`（`pub(crate)`）へ
-//! 到達するため、integration test ではなく `lib.rs` の兄弟モジュールと
-//! して配置する。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! 同一プロセス内に base（`Legacy`）/head（`Split`）2 つの `MetalGemm`
-//! （`MetalContext::new()` 専用コンテキスト 1 個を共有）を構築するが、
-//! GPU 上での複数テストスレッド競合を避けるため `gemm_coop_load_diag_
-//! tests.rs` と同じ理由で `--test-threads=1` を前提とする。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096・2 arm（base/head）
-//! 同時保持で (20 warmup + 20 測定) × 4096² × 4 bytes × 2 arm ≈ 5.4 GiB
-//! （統合メモリ上。本機 64 GiB のため truncate 不要）。候補ごとのループ
-//! スコープで両 arm の `keep_alive` を drop してから次の候補へ進むことで
-//! ピークを 1 候補分に抑える（4 候補同時保持だと約 21 GiB になるため
-//! 避ける。ファイル冒頭「配置理由」上の設計判断）。
-//!
-//! # gating しない方針（`gemm_coop_load_diag_tests.rs` と同じ理由）
-//!
-//! 実行が成功すること（例外なく完了すること）のみを検証条件とし、
-//! `kernel_gpu` の大小関係への `assert!` は行わない（有効性判断は
-//! ドキュメント側〈`docs/perf/metal-gemm-n4096-kernel-gap.md` §12〉で
-//! 人間が行う。環境揺らぎによる flaky 化防止）。ただし以下は fail-closed
-//! に検証する:
-//!
-//! - `resolved_cfg == cfg`（フォールバック非経由。片側だけ別構成へ
-//!   フォールバックした反復を性能比較に混入させない）
-//! - `TILE_CLASS_SPLIT_FALLBACK_COUNT` の増分が 0（head 側で Edge/Interior
-//!   解決構成が食い違う fail-closed フォールバックが発生していない）
-//! - head 側 trial 0 の出力が base 側 trial 0 の出力と bit 完全一致
-//!   （同一入力 `gen_square_ab(seed ^ n)` を使う安価な正確性検査。PR
-//!   #1388 の T1〜T3 自己検証と独立に、本ハーネス自身の経路でも
-//!   Legacy/Split が同一結果を生むことを確認する）
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `tile.rs`／`shaders/gemm.metal` への変更を一切含まない
-//! （`gemm.rs` は本イシューで `encode_tiled_by_class` を挙動不変の
-//! `plan_tiled_by_class`／`encode_tiled_plan` へリファクタしたのみ）。
-//! `tile::TILE_CLASS_MODE`（本番既定 `Legacy`）・`tile::select` の候補表
-//! への組み込みは本ファイルの実測結果を受けて別途 docs 側で判断する
-//! （`docs/perf/metal-gemm-n4096-kernel-gap.md` §12.4）。
+//! 非公開 API（`MetalGemm::new_with_tile_class`・`tile_class_mode`・`gemm_reuse_phase_diag_tests` の
+//! ヘルパ・`tile::{CANDIDATES, TileClassMode, tile_class_plan}`）へ到達するため `lib.rs` の兄弟モジュール。
+//! 実行は必ず `--test-threads=1`。N=4096・2 arm 同時保持のキープアライブは約 5.4 GiB で、
+//! 候補ごとのループスコープで drop してピークを 1 候補分に抑える。
+//! `kernel_gpu` の大小への `assert!` はせず、次だけ fail-closed に検証する: `resolved_cfg == cfg`
+//! （フォールバック非経由）・`TILE_CLASS_SPLIT_FALLBACK_COUNT` の増分 0・head 側 trial 0 の出力が
+//! base 側と bit 完全一致（同一入力 `gen_square_ab(seed ^ n)`）。本ファイルは `tile.rs`／
+//! `shaders/gemm.metal` を変更しない。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;
@@ -115,7 +42,7 @@ use objc2_metal::MTLDevice;
 /// `gemm_coop_load_diag_tests::SIZES` と同一値）。
 const SIZES: [usize; 3] = [1024, 2048, 4096];
 
-/// イシュー #1328 が対象とする `tile::CANDIDATES` の添字（ファイル冒頭
+/// 対象とする `tile::CANDIDATES` の添字（ファイル冒頭
 /// 「AC 形状での構造的縮退」参照。候補ラベルは `cand<index>`）。
 const CANDIDATE_INDICES: [usize; 4] = [0, 4, 5, 8];
 
@@ -366,29 +293,16 @@ fn tile_class_kernel_gpu_ab_production_sizes() {
     }
 }
 
-/// AC-(a) 追補: 候補 0/4/5/8 の実測結果が候補依存で符号が割れた
-/// （ファイル冒頭「AC 形状での構造的縮退」参照。cand0/4/8 は改善方向・
-/// cand5 は後退方向）ため、**本番 `dispatch_auto` が実際に選択する構成**
-/// （`tile::select_for_device`。M4 Max では N=512→`CANDIDATES[5]`〈=
-/// cand5 そのもの〉・1024→`[6]`・2048→`[1]`・4096→`[2]`。N=1024/2048/
-/// 4096 は候補 0/4/5/8 のいずれとも異なるが、N=512 は cand5 と一致する
-/// 点に注意）で base（Legacy）/head（Split）を直接比較し、`tile::
-/// TILE_CLASS_MODE` を実際に切り替えた場合の効果を検証する（イシュー
-/// #1328 の計画「§3.4 採否・本番結線の判断規則」が要求する「ADOPT 相当
-/// の場合の追加 A/B」に相当。N=1024/2048/4096 は候補 0/4/5/8 の結果だけ
-/// では本番構成への外挿ができないため必須）。
+/// AC-(a) 追補: 候補 0/4/5/8 の実測は候補依存で符号が割れたため（ファイル冒頭参照）、
+/// **本番 `dispatch_auto` が実際に選択する構成**（`tile::select_for_device`。M4 Max では
+/// N=512→`CANDIDATES[5]`・1024→`[6]`・2048→`[1]`・4096→`[2]`）で base（Legacy）/head（Split）を
+/// 直接比較し、`tile::TILE_CLASS_MODE` を切り替えた場合の効果を検証する。
 ///
-/// `gemm_reuse_phase_diag_tests::run_size_with`（`pub(crate)`。イシュー
-/// #1289 で base/head 比較用に汎用化済み）が `select_for_device` で
-/// 構成を解決し `kernel_gpu` を含む全フェーズを `println!` する。
-/// **`tile_class_kernel_gpu_ab_production_sizes`（AC-(a) 本表）とは異なり
-/// base/head を trial 単位で交互にしない**（`run_size_with` は 1 呼び出しで
-/// warmup 20 + 測定 20 を完結させるため、本関数は N ごとに「base を
-/// 40 反復 → head を 40 反復」の順で呼ぶ。calling-order bias を排除
-/// しないため、効果が小さい場合は解釈に注意が必要——ただし §12.2-B の
-/// N=2048/4096 の後退（2.3〜3.1 倍）は非交互測定の誤差では説明できない
-/// 規模であり、この限界の影響は小さいと判断する）。大小関係への
-/// `assert!` は行わない（ファイル冒頭「gating しない方針」と同じ理由）。
+/// `gemm_reuse_phase_diag_tests::run_size_with` が構成を解決し `kernel_gpu` を含む全フェーズを
+/// `println!` する。**`tile_class_kernel_gpu_ab_production_sizes` と違い base/head を trial 単位で
+/// 交互にしない**（N ごとに base を 40 反復 → head を 40 反復）。効果が小さい場合は
+/// 呼び出し順バイアスに注意するが、N=2048/4096 の後退（2.3〜3.1 倍）は誤差では説明できない規模
+/// （`docs/perf/metal-gemm-n4096-kernel-gap.md` §12.2-B）。大小関係への `assert!` は行わない。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_class_production_select_kernel_gpu_ab() {
@@ -403,7 +317,7 @@ fn tile_class_production_select_kernel_gpu_ab() {
     // ドキュメンテーションコメント参照）を網羅する。base/head は N ごとに
     // 逐次実行（上記 doc comment「trial 単位で交互にしない」注記参照）。
     //
-    // codex-review 指摘（PR #1389）: `run_size_with` は要求構成と実際に
+    // `run_size_with` は要求構成と実際に
     // 解決されたタイル構成（`pipeline_for_tile` フォールバック）の一致
     // しか検証しない。`plan_tiled_by_class` が Edge/Interior 解決構成の
     // 食い違いにより `TileClassMode::Split` から `Legacy` 単一 dispatch

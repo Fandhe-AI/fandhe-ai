@@ -1,34 +1,24 @@
-//! `shaders/norm_backward.metal`（RMSNorm／LayerNorm backward）の
-//! **ホスト側逐語モデル**（イシュー #1953・親 #1947）。`cfg` を付けない
-//! （`crate::soft_f64`・`crate::row_kernel` と同じ理由で Linux 実行可能
-//! な単体テスト対象とする）。
+//! `shaders/norm_backward.metal`（RMSNorm／LayerNorm backward）の**ホスト側逐語モデル**。
+//! `cfg` を付けない（`crate::soft_f64`・`crate::row_kernel` と同じく Linux 実行可能な単体テスト対象）。
 //!
 //! # 数値契約（REQ-2。bit 完全一致ではない）
 //!
-//! `docs/norm-ops-design.md`・`shaders/layer_norm.metal` 冒頭コメントが
-//! 確立した契約（forward の `xhat` は CPU 参照実装と bit 一致しない・
-//! REQ-2 統一複合判定〈相対誤差 1e-3 未満 または絶対誤差 1e-5 未満〉の
-//! 範囲で一致させる）と同じ方針を backward にも適用する。イシュー
-//! #1950（CUDA 版・兄弟 PR）の `kernels_norm_backward.rs`／
-//! `tests/norm_backward_parity.rs` が確立した先例（dx／dw／db いずれも
-//! `assert_parity`〈REQ-2〉で検証し bit 完全一致は主張しない）を踏襲する
-//! （実装計画が当初想定した「dw／db は bit 完全一致」contract は、この
-//! 先例確認の結果採用しない。理由: 正しく丸めた `f64` FMA
-//! 〈`a*b+c` 全体を単一丸めで求める一般演算〉が必要になり実装コストが
-//! 大きい一方、既存の縮約契約〈`.claude/rules/coding-rust.md`「要素積を
-//! `f32` で確定してから `f64` へ昇格して蓄積する」〉と REQ-2 判定は
-//! CUDA 側と一貫しており、bit 完全一致を主張する追加の価値がない）。
+//! `docs/norm-ops-design.md`・`shaders/layer_norm.metal` 冒頭コメントの契約（forward の `xhat` は
+//! CPU 参照実装と bit 一致せず、REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉で一致）を
+//! backward にも適用する。CUDA 版 `kernels_norm_backward.rs`／`tests/norm_backward_parity.rs` と同じく
+//! dx／dw／db いずれも `assert_parity`（REQ-2）で検証し、bit 完全一致は主張しない。dw／db の bit 一致には
+//! 正しく丸めた `f64` FMA（`a*b+c` を単一丸め）が要り実装コストが大きい一方、既存の縮約契約
+//! （`.claude/rules/coding-rust.md`「要素積を `f32` で確定してから `f64` へ昇格して蓄積する」）と
+//! REQ-2 判定は CUDA 側と一貫しており、追加の価値がない。
 //!
 //! # 演算列
 //!
-//! [`crate::soft_f64`] の `add_f64_bits`／`sub_f64_bits`／`mul_f64_bits`／
-//! `div_f64_bits`／`widen_f32_bits`／`narrow_f64_bits`／
-//! `rsqrt_newton_f64_bits` のみで構成し、`shaders/norm_backward.metal` の
-//! `nb_f64_*` 系関数と 1 対 1 対応する（本ファイルはその Rust 側複製）。
-//! 行内の縮約順序（レーンストライド 32 分担 → offset 16→1 butterfly）は
-//! `fandhe_ai_autodiff::eval::warp_reduce_f64`・CUDA
-//! `kernels_norm_backward.rs` と同一に揃える（イシュー #1950 の設計を
-//! Metal simdgroup（32 レーン）版として再現）。
+//! [`crate::soft_f64`] の `add_f64_bits`／`sub_f64_bits`／`mul_f64_bits`／`div_f64_bits`／
+//! `widen_f32_bits`／`narrow_f64_bits`／`rsqrt_newton_f64_bits` のみで構成し、
+//! `shaders/norm_backward.metal` の `nb_f64_*` 系関数と 1 対 1 対応する。行内の縮約順序
+//! （レーンストライド 32 分担 → offset 16→1 butterfly）は
+//! `fandhe_ai_autodiff::eval::warp_reduce_f64`・CUDA `kernels_norm_backward.rs` と同一
+//! （Metal simdgroup 32 レーン版として再現）。
 
 use crate::soft_f64::{
     add_f64_bits, div_f64_bits, mul_f64_bits, narrow_f64_bits, rsqrt_newton_f64_bits, sub_f64_bits,
@@ -69,7 +59,7 @@ fn warp_reduce_f64(hidden: usize, mut contribute: impl FnMut(usize, u64) -> u64)
 /// より前に検証しなければ境界外 panic が呼び出し側へ漏れる
 /// （`.claude/rules/coding-rust.md`「本番経路で `unwrap()` / `expect()`
 /// を使わない」・本番経路 panic 禁止方針。`crate::batch_norm_model::
-/// validate_batch_norm_launch`〈PR #1881 codex-review 指摘〉と同じ
+/// validate_batch_norm_launch` と同じ
 /// 対策）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormBackwardPrepareError {
@@ -102,11 +92,9 @@ pub type LayerNormBackwardRowsOutput = (Vec<f32>, Option<Vec<f32>>, Option<Vec<f
 /// `use` して二重定義を避ける）。本モジュールのホストモデルも
 /// `widen_f32_bits((hidden as f32).to_bits())`（[`rms_row_rstd`]・
 /// [`ln_row_mean_rstd`] 等）で `hidden` を `f32` 経由で widen するため、
-/// GPU 側と同じ境界検査が必要（PR #2001 codex-review P2 指摘: ホスト
-/// モデルはこの検査を欠いており、`hidden > 2^24` では `(float)hidden`
-/// の丸めにより GPU 側と異なる誤った `dx` を返しうる。`rows=1,
-/// hidden=16_777_217, x` 全要素 `1.0`, `dy` 全要素 `1e30`, `eps=0` で
-/// CPU 参照実装の `dx=0` に対し約 `-5.96e22` を返す再現例あり）。
+/// GPU 側と同じ境界検査が必要（`hidden > 2^24` では `(float)hidden` の丸めにより
+/// GPU 側と異なる誤った `dx` を返しうる。例: `rows=1, hidden=16_777_217`, `x` 全要素 `1.0`,
+/// `dy` 全要素 `1e30`, `eps=0` で CPU 参照実装の `dx=0` に対し約 `-5.96e22`）。
 pub const NORM_BACKWARD_MAX_HIDDEN_EXACT_F32: usize = 1 << 24;
 
 fn validate_hidden_exact_f32(hidden: usize) -> Result<(), NormBackwardPrepareError> {
@@ -159,31 +147,17 @@ fn validate_norm_backward_launch(
     Ok(())
 }
 
-/// [`layer_norm_backward_rows`] の `has_bias`（`bool`）駆動で確保する
-/// `hidden` サイズの bias 勾配 scratch buffer（`db`／`db_acc`）が
-/// `Vec` の capacity 上限（`isize::MAX` バイト）に収まることを事前
-/// 検査する。
+/// [`layer_norm_backward_rows`] の `has_bias`（`bool`）駆動で確保する `hidden` サイズの bias 勾配
+/// scratch buffer（`db`／`db_acc`）が `Vec` の capacity 上限（`isize::MAX` バイト）に収まることを事前検査する。
 ///
-/// `w: Option<&[f32]>` 駆動の `dw`／`dw_acc` 確保は `validate_norm_
-/// backward_launch` が既に検証済みの実スライス `w`（`w.len() ==
-/// hidden`）が存在する時点で `hidden` の確保可能性が裏付けられている
-/// （スライスはそれ自体 `isize::MAX` バイト以内に収まる Rust の不変
-/// 条件）ため安全だが、`has_bias` は単なる真偽値でそのような裏付けを
-/// 一切持たない。`rows == 0` の早期 return 分岐では `hidden` が検証を
-/// 通過しつつ任意に大きい値を取りうるため、確保前にここで拒否しなければ
-/// `vec![0.0f32; hidden]` が capacity overflow で panic する（PR #2001
-/// codex-review P1 指摘。`.claude/rules/coding-rust.md`「本番経路で
-/// panic させない」方針）。`db_acc`（非ゼロ行パスの `u64` 要素）の方が
-/// `db`（`f32` 要素）より厳しい上界のため、こちらを基準に検査する。
+/// `w` 駆動の `dw`／`dw_acc` は `validate_norm_backward_launch` が検証済みの実スライスの存在で確保可能性が
+/// 裏付けられるが、`has_bias` は真偽値でそれが無い。`rows == 0` の早期 return 分岐では `hidden` が
+/// 任意に大きい値を取りうるため、拒否しなければ `vec![0.0f32; hidden]` が capacity overflow で panic する
+/// （`.claude/rules/coding-rust.md`「本番経路で panic させない」）。上界は `db_acc`（`u64` 要素）を基準にする。
 ///
-/// 呼び出し元 [`layer_norm_backward_rows`] は本関数より先に
-/// `validate_norm_backward_launch`（`hidden` の `f32` 厳密表現上限
-/// `2^24` 検査を含む。PR #2001 codex-review P2 指摘）を通しているため、
-/// `hidden` は実際には `2^24` 以下に絞り込まれた状態で本関数へ渡る
-/// （`2^24 ≪ MAX_ELEMS`）。よって現実の呼び出し経路では本関数が拒否を
-/// 返すことは無い。それでも本関数自体を削除しないのは、将来
-/// `has_bias` 駆動の確保が `validate_norm_backward_launch` を経由しない
-/// 経路へ追加された場合に備える多層防御としての位置づけのため。
+/// 呼び出し元は先に `validate_norm_backward_launch`（`hidden` の `f32` 厳密表現上限 `2^24` 検査を含む）を
+/// 通すため、現実には本関数が拒否することは無い。`validate_norm_backward_launch` を経由しない確保経路が
+/// 追加された場合に備える多層防御として残す。
 fn validate_bias_alloc(hidden: usize) -> Result<(), NormBackwardPrepareError> {
     const MAX_ELEMS: usize = isize::MAX as usize / std::mem::size_of::<u64>();
     if hidden > MAX_ELEMS {
@@ -236,8 +210,8 @@ pub fn rms_row_rstd(row: &[f32], eps: f32) -> f32 {
 /// `rows.checked_mul(hidden) == x.len()` 制約により `x.len()`／
 /// `dy.len()` は必ず 0 になる一方、`hidden` 自体は巨大な値
 /// （例 `usize::MAX`）でも検証を通過しうる。この場合に `dw`／`db` を
-/// 無条件で `hidden` サイズ確保すると capacity overflow で panic する
-/// （PR #2001 codex-review P1 指摘）。`dw`／`db` は `w`／`has_bias` で
+/// 無条件で `hidden` サイズ確保すると capacity overflow で panic する。
+/// `dw`／`db` は `w`／`has_bias` で
 /// 実際に要求された場合のみ確保する。
 pub fn rmsnorm_backward_rows(
     x: &[f32],
@@ -262,8 +236,8 @@ pub fn rmsnorm_backward_rows(
     let hidden_f64 = widen_f32_bits((hidden as f32).to_bits());
     // `mean_dot` は CPU 参照実装（`grad::rmsnorm_vjp_rows`）・CUDA
     // （`kernels_norm_backward.rs::rmsnorm_bwd_dx_new_f32`）と同じく
-    // `dot * (1.0 / hidden)`（逆数を丸めてから乗算）の演算列で計算する
-    // （PR #2001 codex-review P1 是正）。`dot / hidden` は数学的には
+    // `dot * (1.0 / hidden)`（逆数を丸めてから乗算）の演算列で計算する。
+    // `dot / hidden` は数学的には
     // 同値でも丸め誤差が異なり、相殺する `dot` と組み合わさると
     // REQ-2 の統一複合判定を外れうる（例: rows=1, hidden=49, eps=0,
     // weight=None, x=[1.0;49], dy=[1e30;49]）。
@@ -470,8 +444,7 @@ mod tests {
     /// アルゴリズムのテスト専用複製（`crates/backend-metal/tests/
     /// norm_backward_parity.rs::cpu_rmsnorm_backward_reference` と同型。
     /// `dot_acc` は [`cpu_warp_reduce_f64`] による butterfly 縮約で
-    /// 求める——`rmsnorm_vjp_rows` が `eval::warp_reduce_f64` へ是正
-    /// 済み〈PR #1995 codex-review P1〉であるのに合わせる）。
+    /// 求める——`rmsnorm_vjp_rows` が `eval::warp_reduce_f64` を使うのに合わせる）。
     fn cpu_rmsnorm_backward(
         x: &[f32],
         w: Option<&[f32]>,
@@ -586,8 +559,7 @@ mod tests {
     /// coding-rust.md「学習系回帰テストには決定的シード設定ユーティリ
     /// ティを使う」）で `[-amplitude, amplitude)` の値を生成する
     /// （`Xorshift64Star::next_f32` は `[-1.0, 1.0)` を返すため単純な
-    /// 倍率適用でよい。旧実装のビットマスク `0x807F_FFFF` は指数部を
-    /// 全消去し生成値を固定値へ丸めてしまっていた——codex-review 指摘）。
+    /// 倍率適用でよい）。
     fn gen_data(rng: &mut Xorshift64Star, n: usize, amplitude: f32) -> Vec<f32> {
         (0..n).map(|_| rng.next_f32() * amplitude).collect()
     }
@@ -651,8 +623,7 @@ mod tests {
 
     /// [`validate_norm_backward_launch`] が `rows*hidden` と
     /// `x`／`dy`／`w` の長さ不整合を境界外 panic ではなく型付き
-    /// `Result::Err` で拒否することを確認する（P1 codex-review 指摘。
-    /// `crate::batch_norm_model` 同型テストの踏襲）。
+    /// `Result::Err` で拒否することを確認する（`crate::batch_norm_model` 同型テスト）。
     #[test]
     fn rmsnorm_backward_rows_rejects_length_mismatch() {
         assert!(matches!(
@@ -688,12 +659,10 @@ mod tests {
     /// `rows == 0` かつ `hidden` が巨大（`usize::MAX`）な入力は
     /// `validate_norm_backward_launch` の `rows*hidden == x.len()`
     /// 検査自体は通過するが、`NORM_BACKWARD_MAX_HIDDEN_EXACT_F32`
-    /// （`2^24`）の `f32` 厳密表現上限検査（PR #2001 codex-review P2
-    /// 指摘の是正）により、`w`／`has_bias` の有無に関わらず scratch
+    /// （`2^24`）の `f32` 厳密表現上限検査により、`w`／`has_bias` の有無に関わらず scratch
     /// buffer 確保より前に型付き `Err` で拒否される（`usize::MAX`
     /// は上限を大きく超えるため、`validate_bias_alloc` の capacity
-    /// overflow 防止〈PR #2001 codex-review P1 指摘〉より手前で
-    /// 弾かれる。両検査は独立の防御であり後者は他の巨大 `hidden`
+    /// overflow 防止より手前で弾かれる。両検査は独立の防御であり後者は他の巨大 `hidden`
     /// 値〈`f32` 表現上限は超えないが `Vec` capacity は超えるような
     /// 値は本 crate の対象環境では存在しないが、設計上の多層防御
     /// として維持する）。
@@ -716,12 +685,10 @@ mod tests {
     /// `has_bias == true` かつ `hidden` が巨大（`usize::MAX`）で
     /// `w == None`（bias 有無の裏付けとなる実スライスが一切存在
     /// しない）な入力は `validate_norm_backward_launch` を通過するが、
-    /// 是正前は `db`（`rows == 0` 早期 return 分岐）を無条件で
-    /// `hidden` サイズ確保しており capacity overflow で panic して
-    /// いた（PR #2001 codex-review P1 指摘の再現・是正確認。直前の
+    /// `db`（`rows == 0` 早期 return 分岐）を無条件で `hidden` サイズ確保すると
+    /// capacity overflow で panic する（直前の
     /// `layer_norm_backward_rows_zero_rows_huge_hidden_rejects_instead_of_panicking`
-    /// は `has_bias == false` のみを検証しており、この分岐を捕捉
-    /// できていなかった）。是正後は panic ではなく型付き
+    /// は `has_bias == false` のみを検証しておりこの分岐を捕捉できない）。panic ではなく型付き
     /// `NormBackwardPrepareError::InvalidShape` を返す（`hidden ==
     /// usize::MAX` は `f32` 厳密表現上限検査でも独立に拒否されるため、
     /// この分岐の bias 専用検査〈`validate_bias_alloc`〉は本ケースでは
@@ -736,12 +703,11 @@ mod tests {
 
     /// GPU 起動側（`crate::norm_backward::validate_hidden_exact_f32`）
     /// が検査する `f32` 厳密表現上限（`2^24`）をホストモデルが共有
-    /// していない場合の再現例（PR #2001 codex-review P2 指摘）:
+    /// していない場合の再現例:
     /// `rows=1, hidden=2^24+1, x` 全要素 `1.0`, `dy` 全要素 `1e30`,
     /// `eps=0, weight=None` は CPU 参照実装では `dx` が全要素 `0.0`
-    /// になるが、是正前のホストモデルは `hidden` を `(float)hidden`
-    /// 経由で丸めるため誤った非ゼロ値（約 `-5.96e22`）を返していた。
-    /// 是正後は計算前に型付き `Err` で拒否する。境界値
+    /// になるが、`hidden` を `(float)hidden` 経由で丸めると誤った非ゼロ値
+    /// （約 `-5.96e22`）を返す。計算前に型付き `Err` で拒否する。境界値
     /// （`hidden == 2^24` ちょうど）は許容されることも併せて確認する。
     #[test]
     fn layer_norm_backward_rows_rejects_hidden_above_f32_exact_range() {
@@ -769,7 +735,7 @@ mod tests {
 
     /// 上記境界テストの `has_bias == true` 版。`rows == 0` 早期
     /// return 分岐で `db` を `hidden`（境界値 `2^24`）サイズ確保する
-    /// 経路（PR #2001 codex-review P1 指摘の本来のシナリオ）を実際に
+    /// 経路を実際に
     /// 通し、境界値ちょうどでは `validate_bias_alloc` も正常に確保を
     /// 許容することを確認する（`2^24` 要素 `* 4` バイト = 64 MiB）。
     #[test]
@@ -799,11 +765,10 @@ mod tests {
     /// `mean_dot`（RMSNorm backward の `dot * (1.0 / hidden)`）を
     /// `dot / hidden` のまま計算すると、相殺入力で CPU 参照実装
     /// （`dot_acc * inv_n`）と丸め誤差が乖離し REQ-2 の統一複合判定を
-    /// 外れうる（PR #2001 codex-review P1 指摘の再現・是正確認）。
+    /// 外れうる。
     /// `rows=1, hidden=49, eps=0, weight=None, x=[1.0;49],
-    /// dy=[1e30;49]` は指摘コメントが挙げた具体例そのもの
-    /// （是正前は `dx` が全要素 `0.0` になり CPU 参照値 約 `1.407e14`
-    /// と乖離していた）。
+    /// dy=[1e30;49]` が具体例（`dot / hidden` だと `dx` が全要素 `0.0` になり
+    /// CPU 参照値 約 `1.407e14` と乖離する）。
     #[test]
     fn rmsnorm_backward_mean_dot_rounding_order_matches_cpu_reference() {
         let hidden = 49usize;

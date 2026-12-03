@@ -163,11 +163,9 @@ pub(crate) fn measure_one_phase_trial_with(
         .expect("pooled output buffer allocation must succeed");
     let alloc_c_secs = t.elapsed().as_secs_f64();
 
-    // エンコード（記録のみ・commit しない。ファイル冒頭「GPU タイム
-    // スタンプ変種を実装しない判断」参照）。`kernel` により本番 f32
-    // 経路／hfrag 候補のどちらの `#[cfg(test)]` 診断入口を呼ぶかを
-    // 切り替える（イシュー #1370。両入口とも同一の 1 バッチ・1 ラベル
-    // 計測境界契約を持つ）。
+    // エンコード（記録のみ・commit しない）。`kernel` により本番 f32 経路／hfrag 候補の
+    // どちらの `#[cfg(test)]` 診断入口を呼ぶかを切り替える（両入口とも同一の 1 バッチ・
+    // 1 ラベル計測境界契約を持つ）。
     let t = Instant::now();
     let resolved_cfg = match kernel {
         DiagKernel::F32Tiled => gemm
@@ -179,13 +177,9 @@ pub(crate) fn measure_one_phase_trial_with(
     };
     let encode_secs = t.elapsed().as_secs_f64();
 
-    // commit + GPU 完了待ち（壁時計は従来どおり合算値。`kernel_gpu` は
-    // この区間の内訳としてイシュー #1276 で追加。GPU タイムスタンプは
-    // 同一ホスト単調クロックではなく `CFTimeInterval`（別の時刻基準）
-    // のため、`commit_wait_secs` という壁時計と直接比較するのではなく
-    // 「この `Instant` 区間の内側に完全に収まるはず」という区間長の
-    // 大小関係のみを診断テスト側で検証する。ファイル冒頭コメント
-    // 「GPU タイムスタンプ変種」参照）。
+    // commit + GPU 完了待ち（壁時計は合算値。`kernel_gpu` はこの区間の内訳）。GPU
+    // タイムスタンプは `CFTimeInterval`（別の時刻基準）のため壁時計と直接比較せず、
+    // 「この `Instant` 区間の内側に収まるはず」という区間長の大小関係だけを検証する。
     let t = Instant::now();
     let batches = ctx
         .synchronize_with_gpu_timestamps()
@@ -251,7 +245,7 @@ pub(crate) fn measure_one_phase_trial_with(
     );
 
     // `a_buf`／`b_buf`／`c_buf` はこの関数末尾で drop する（`c_buf` は
-    // プールへ返却される。イシュー #1021）。ホスト側 `copied` のみ
+    // プールへ返却される）。ホスト側 `copied` のみ
     // `keep_alive` に保持する（メモリ使用量の見積り根拠。ファイル冒頭
     // コメント参照）。
     keep_alive.push(copied);
@@ -269,10 +263,7 @@ pub(crate) fn measure_one_phase_trial_with(
     }
 }
 
-/// [`measure_one_phase_trial_with`] の本番 f32 経路固定ラッパー（従来の
-/// `measure_one_phase_trial`。E2〜E8 の既存呼び出し元・出力形式・挙動
-/// とも不変。イシュー #1370 で `kernel` 引数を新設した際、既存呼び出し
-/// 元を書き換えずに済むよう本関数として残した）。
+/// [`measure_one_phase_trial_with`] の本番 f32 経路固定ラッパー。
 pub(crate) fn measure_one_phase_trial(
     ctx: &crate::context::MetalContext,
     gemm: &crate::gemm::MetalGemm,
@@ -286,12 +277,9 @@ pub(crate) fn measure_one_phase_trial(
 }
 
 /// 1 サイズ分の全反復（warmup + 測定）を実行し、フェーズ内訳を
-/// `println!` する（`run_size` の本体。イシュー #1289 で `ctx`／`gemm`／
-/// `label` を引数化し、`gemm_spec_source_diag_tests` が本番
-/// `cached_gemm()` 以外の `MetalGemm` インスタンス（`new_with_source_
-/// specialization` で構築した base/head）でも同じフェーズ分解を再利用
-/// できるようにした。`run_size`（本番 `cached_gemm()` 固定）は本関数の
-/// 薄いラッパーのまま出力形式・挙動とも不変）。`label` は出力の先頭に
+/// `println!` する（`run_size` の本体）。`ctx`／`gemm` を引数に取るため、
+/// `gemm_spec_source_diag_tests` が本番 `cached_gemm()` 以外の `MetalGemm`
+/// インスタンス（base/head）でも同じフェーズ分解を再利用できる。`label` は出力の先頭に
 /// 付与し、複数インスタンスの出力を `grep` で区別できるようにする。
 pub(crate) fn run_size_with(
     ctx: &crate::context::MetalContext,
@@ -315,16 +303,15 @@ pub(crate) fn run_size_with(
     let mut alloc_c = Vec::with_capacity(MEASURED_TRIALS);
     let mut encode = Vec::with_capacity(MEASURED_TRIALS);
     let mut commit_wait = Vec::with_capacity(MEASURED_TRIALS);
-    // `commit_wait` の内訳（イシュー #1276）。`sum of medians` へは
+    // `commit_wait` の内訳。`sum of medians` へは
     // 含めない（`commit_wait` 自身が既に合算値のため。二重計上防止）。
     let mut kernel_gpu = Vec::with_capacity(MEASURED_TRIALS);
     let mut readback = Vec::with_capacity(MEASURED_TRIALS);
     let mut host_copy = Vec::with_capacity(MEASURED_TRIALS);
     // 要求構成 `cfg` と実際にディスパッチされた構成（`pipeline_for_tile`
     // フォールバック解決後）が全測定反復で一致するかを記録する
-    // （codex-review 指摘 #1189: フォールバック時に「実行していない
-    // 構成」の性能として誤記録することを防ぐため、両者を区別して出力
-    // する）。
+    // （フォールバック時に「実行していない構成」の性能として誤記録しないよう、
+    // 両者を区別して出力する）。
     let mut resolved_cfgs: Vec<tile::TileConfig> = Vec::with_capacity(MEASURED_TRIALS);
 
     for _ in 0..MEASURED_TRIALS {
@@ -384,7 +371,7 @@ pub(crate) fn run_size_with(
     print_quartiles_ms("encode", median_of(&encode));
     print_quartiles_ms("commit_wait", median_of(&commit_wait));
     // `kernel_gpu`（GPUEndTime−GPUStartTime）は `commit_wait` の内訳
-    // （イシュー #1276）。`commit_wait_minus_kernel_gpu` はその残り
+    // `commit_wait_minus_kernel_gpu` はその残り
     // （commit・スケジューリング・`waitUntilCompleted` 復帰までの
     // オーバーヘッドに相当）。いずれも `sum of medians` には含めない
     // （二重計上防止。ファイル冒頭コメント参照）。
@@ -393,7 +380,7 @@ pub(crate) fn run_size_with(
     // 各反復ごとに `commit_wait − kernel_gpu` の差を取ってから中央値を
     // 求める（`median(commit_wait) − median(kernel_gpu)` は反復ごとの
     // 揺らぎで中央値に対応する反復がずれるため一般には一致せず、GPU 外
-    // オーバーヘッドを過大・過小評価しうる。PR #1371 レビュー指摘）。
+    // オーバーヘッドを過大・過小評価しうる）。
     let commit_wait_minus_kernel_gpu: Vec<f64> = commit_wait
         .iter()
         .zip(kernel_gpu.iter())
@@ -408,8 +395,7 @@ pub(crate) fn run_size_with(
     println!("    sum of medians: {:.4} ms", total * 1e3);
 }
 
-/// [`run_size_with`] の本番既定ラッパー（従来の `run_size`。出力形式・
-/// 挙動とも従来どおり不変）: `cached_context()`／`cached_gemm()`（本番
+/// [`run_size_with`] の本番既定ラッパー: `cached_context()`／`cached_gemm()`（本番
 /// `ops::MetalBackendOps::gemm` と同じプロセス内キャッシュ）を使う。
 fn run_size(n: usize) {
     let ctx = cached_context().expect("Metal device (system default) must be available");
@@ -427,7 +413,7 @@ fn gemm_reuse_phase_diag_production_batch() {
     }
 }
 
-/// AC-3 の自己検証専用（イシュー #1276）: N=1024 のみ・少数反復で
+/// 自己検証専用: N=1024 のみ・少数反復で
 /// `synchronize_with_gpu_timestamps` が返す正しさ不変条件（バッチ数・
 /// ラベル・タイムスタンプの取得可否・`kernel_gpu` の非負性・
 /// `commit_wait` 内包）を単独・短時間で検証する導線。フル 3 サイズ×
@@ -459,7 +445,7 @@ fn gpu_timestamps_within_commit_wait_window() {
     }
 }
 
-/// #3182: N=256/512 の窓内訳（`run_size` と同一の出力形式）。既存
+/// N=256/512 の窓内訳（`run_size` と同一の出力形式）。既存
 /// `gemm_reuse_phase_diag_production_batch` の `SIZES` を変えずに小サイズ
 /// を足すための別テスト。`--test-threads=1` 必須。
 #[test]
@@ -477,12 +463,12 @@ fn route_kind(route: &tile::GemmRoute) -> &'static str {
     }
 }
 
-/// #3182: 診断経路（`diag_encode_tiled_nn`）が本番 `dispatch_auto` の
+/// 診断経路（`diag_encode_tiled_nn`）が本番 `dispatch_auto` の
 /// 経路を代表するかの事前確認。N ごとに `ROUTE`（Mac mini の GPU コア数
 /// で解決した route と構成）と `DIAG_BITEQ`（両経路の出力 bit 一致）を
 /// 出力する。値は assert しない（判定は `aggregate.py`）。
 ///
-/// #4219: `DIAG_BITEQ` は K の縮約順序が同じならタイルが違っても true になり構成差を
+/// `DIAG_BITEQ` は K の縮約順序が同じならタイルが違っても true になり構成差を
 /// 検出できないため、`ROUTE_CFG_CHECK` 行で予測構成（診断経路が使う構成）と実際の構成
 /// （`dispatch_auto_with_route` の route・`diag_classic_plan_resolved` の解決後構成とゲート組）
 /// の一致を出す。M4Base の 1024/2048/4096 は本番が steel（ゲート組 `SteelLargeN`）のため

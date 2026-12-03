@@ -1,26 +1,18 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d。1d は呼び出し元が
-//! `[N,C,1,L]` へ reshape 併合する契約——本モジュールは常に rank 4
-//! を扱う）の起動前形状検証・ホスト側逐語モデル（イシュー #1730・
-//! 親 #1607・設計 `docs/pooling-ops-design.md`）。
+//! MaxPool／AvgPool／AdaptiveAvgPool（1d／2d）の起動前形状検証・ホスト側逐語モデル
+//! （設計 `docs/pooling-ops-design.md`）。1d は呼び出し元が `[N,C,1,L]` へ reshape 併合する契約で、
+//! 本モジュールは常に rank 4 を扱う。
 //!
-//! `im2col_model.rs`／`batch_norm_model.rs` と同じ「`cfg(target_os =
-//! "macos")` を付けない純関数層」の設計判断を踏襲する（`objc2` 系
-//! FFI に触れないため、本実装環境（Linux・CI）でも単体テストが回る）。
-//! [`derive_pool_dims`]／[`derive_adaptive_dims`] は `crate::pooling`
-//! （macOS 限定の起動 API）から呼ばれる純関数で、`pub` な起動 API を
-//! 経由せず直接呼ばれても安全なよう独立に形状を再検証する
-//! （`.claude/rules/security.md` A08・`im2col.rs` と同じ多層防御）。
+//! `im2col_model.rs`／`batch_norm_model.rs` と同じく `cfg(target_os = "macos")` を付けない純関数層
+//! （`objc2` 系 FFI に触れず Linux・CI でも単体テストが回る）。[`derive_pool_dims`]／
+//! [`derive_adaptive_dims`] は `crate::pooling`（macOS 限定の起動 API）から呼ばれ、直接呼ばれても
+//! 安全なよう独立に形状を再検証する（`.claude/rules/security.md` A08・`im2col.rs` と同じ多層防御）。
 //!
-//! # なぜこれが Metal 側の正しさの根拠になるか
+//! # Metal 側の正しさの根拠
 //!
-//! [`max_pool2d_model`]／[`avg_pool2d_soft_f64`]／
-//! [`adaptive_avg_pool2d_soft_f64`] は `shaders/pooling.metal` の 3
-//! カーネルの逐語移植（走査順序・soft-f64 演算列とも本ファイルの
-//! `crate::soft_f64` 呼び出しと 1 対 1 対応する）である。本 PR の
-//! 実行環境（Linux）には Apple Silicon 実機が無く GPU カーネル自体は
-//! 未実測のため、本モジュールの単体テストが「ホスト `f64` 参照実装
-//! との bit 完全一致」を Linux 上で機械的に裏付ける唯一の根拠となる
-//! （`shaders/pooling.metal` 冒頭コメント「数値契約」参照）。
+//! [`max_pool2d_model`]／[`avg_pool2d_soft_f64`]／[`adaptive_avg_pool2d_soft_f64`] は
+//! `shaders/pooling.metal` の 3 カーネルの逐語移植（走査順序・soft-f64 演算列が 1 対 1 対応）。
+//! Apple Silicon 実機のない環境では、単体テストが「ホスト `f64` 参照実装との bit 完全一致」を
+//! 機械的に裏付ける唯一の根拠になる（`shaders/pooling.metal` 冒頭「数値契約」参照）。
 
 use crate::soft_f64::{add_f64_bits, div_f64_bits, narrow_f64_bits, widen_f32_bits};
 
@@ -117,8 +109,7 @@ fn compute_out_len(
     // `usize` への変換のいずれの段でも panic せず型付きエラーへ
     // 落とす（本番経路 panic 禁止。`.claude/rules/coding-rust.md`）。
     // `k`／`d`／`p` は `usize`（最大 `usize::MAX` 〜 1.8e19）のため
-    // `d*(k-1)` は `i128`（最大 〜1.7e38）すら超過しうる
-    // （codex-review 指摘・#1885 line 115）。
+    // `d*(k-1)` は `i128`（最大 〜1.7e38）すら超過しうる。
     let overflow = |detail: String| PoolingPrepareError::SizeLimitExceeded { detail };
     let k_m1 = (k as i128)
         .checked_sub(1)
@@ -162,35 +153,20 @@ fn compute_out_len(
     })
 }
 
-/// 索引の表現可能範囲検査（`H·W <= i32::MAX`。`BackendOps::
-/// max_pool2d` の索引は `Tensor<i32>` のため。イシュー #2297）。
-/// [`derive_pool_dims`] の `plane_in > i32::MAX` 検査は同じ条件を
-/// `PoolingPrepareError::SizeLimitExceeded` へ写像し `ops.rs::
-/// map_pooling_error` 経由で `BackendError::Unsupported`（ホスト
-/// フォールバック向け）へ落とすのに対し、本関数は
-/// `backend-cpu::pooling::check_max_index_range`・`backend-cuda::
-/// pooling::check_max_index_range`・tape 経路（`Var::max_pool2d`）と
-/// 同じ `ShapeError`（`ElementCountOverflow`／`IndexRangeOverflow`）を
-/// そのまま返す。`ops.rs::max_pool2d`（macOS 限定）が
-/// `pool2d_out_shape` の直後・出力が空（`out_shape.contains(&0)`）
-/// かどうかの早期 return より前で呼ぶことで、空バッチ（`N=0`）でも
-/// `H·W` が `i32::MAX` を超える契約違反を見逃さない（`out_shape` の
-/// 積は `N=0` のとき `0` になり `pool2d_out_shape` の
-/// `checked_numel_for` では検出できないため。`docs/pooling-ops-
-/// design.md` §17 参照）。[`derive_pool_dims`] の `plane_in` 検査は
-/// そのまま残し多層防御とする（本ファイルは `cfg(target_os =
-/// "macos")` を付けないため Linux でもこの多層防御をテストできる）。
-/// 本クレートは `backend-cpu`／`backend-cuda` へ依存しないため単一
-/// 情報源にできず、同一ロジックを意図的に複製する
-/// （`.claude/rules/delegation-impl.md` のクレート境界に従う）。
-// 呼び出し元 `ops.rs::max_pool2d` は `cfg(target_os = "macos")` 限定
-// のため、非 macOS（Linux 本実装環境・CI）の通常ビルドでは本関数は
-// テスト経由でのみ使われ dead_code 判定される（`generic_cache.rs`
-// 等の同型ファイルが `#![cfg_attr(not(target_os = "macos"),
-// allow(dead_code))]` をファイル冒頭に置くのと同じ理由。本ファイルは
-// 他の大半の関数が Linux でもテストから直接使われクロスプラット
-// フォームで検証されるため、ファイル全体ではなく本関数単体に限定して
-// 適用する）。
+/// 索引の表現可能範囲検査（`H·W <= i32::MAX`。`BackendOps::max_pool2d` の索引は `Tensor<i32>` のため）。
+///
+/// [`derive_pool_dims`] の `plane_in > i32::MAX` 検査は同じ条件を `PoolingPrepareError::SizeLimitExceeded` へ
+/// 写像し `ops.rs::map_pooling_error` 経由で `BackendError::Unsupported`（ホストフォールバック向け）へ落とすが、
+/// 本関数は `backend-cpu`／`backend-cuda` の `pooling::check_max_index_range`・tape 経路（`Var::max_pool2d`）と
+/// 同じ `ShapeError`（`ElementCountOverflow`／`IndexRangeOverflow`）を返す。`ops.rs::max_pool2d`（macOS 限定）が
+/// `pool2d_out_shape` の直後・出力が空かどうかの早期 return より前で呼ぶことで、空バッチ（`N=0`）でも
+/// `H·W` が `i32::MAX` を超える契約違反を見逃さない（`N=0` では出力要素数の積が 0 になり
+/// `checked_numel_for` で検出できない。`docs/pooling-ops-design.md` §17）。
+/// `plane_in` 検査は残して多層防御とする。本クレートは `backend-cpu`／`backend-cuda` へ依存しないため、
+/// 同一ロジックを意図的に複製する（`.claude/rules/delegation-impl.md` のクレート境界）。
+// 呼び出し元 `ops.rs::max_pool2d` は macOS 限定のため、非 macOS の通常ビルドでは本関数は
+// テスト経由でのみ使われ dead_code 判定される。他の大半の関数は Linux でもテストから使われるので、
+// ファイル全体ではなく本関数単体にだけ抑止を適用する。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn check_max_index_range(
     h: usize,
@@ -436,8 +412,7 @@ pub fn validate_input_len(x_len: usize, dims: &PoolDims) -> Result<(), PoolingPr
 /// `PoolDims`（全フィールド `pub`）をすり抜けさせてしまい、
 /// [`max_pool2d_model`]／[`avg_pool2d_soft_f64`]／
 /// [`adaptive_avg_pool2d_soft_f64`] が `out[out_idx]` へ書き込む際に
-/// 長さ不足の `out` バッファへ out-of-bounds で panic しうる
-/// （codex-review 指摘・#1885 line 331）。
+/// 長さ不足の `out` バッファへ out-of-bounds で panic しうる。
 ///
 /// `dims` が持つ生パラメータ（`in_shape`・kernel／stride／padding／
 /// dilation・`count_include_pad`。adaptive 系は `kh==0 && kw==0` を
@@ -485,8 +460,7 @@ fn validate_pool_dims_consistent(dims: &PoolDims) -> Result<(), PoolingPrepareEr
 /// `valid == 0` から `0/0` の NaN・未初期化の `best` を成功扱いで
 /// 返してしまう（[`validate_pool_dims_consistent`] は `dims` 自身が
 /// 内部整合しているかのみを検査し、adaptive 用寸法であること自体は
-/// 許容してしまうため検出できない。codex-review 指摘・#1885
-/// line 414）。
+/// 許容してしまうため検出できない）。
 fn require_regular_pool_dims(dims: &PoolDims) -> Result<(), PoolingPrepareError> {
     if dims.kh == 0 || dims.kw == 0 {
         return Err(PoolingPrepareError::InvalidShape {
@@ -678,9 +652,8 @@ pub fn avg_pool2d_soft_f64(x: &[f32], dims: &PoolDims) -> Result<Vec<f32>, Pooli
 /// 最大の中間積 `(o+1)*in_len` ≈ `u32::MAX * u32::MAX` ≈ 1.8447e19 は
 /// `u64::MAX` ≈ 1.8447e19 に収まり overflow しない。`i64::MAX` ≈
 /// 9.223e18 では overflow して panic／負値ラップにより負添字での
-/// out-of-bounds 読み出しを起こしていた。`shaders/pooling.metal::
-/// adaptive_avg_pool2d_f32` の `ulong` 版と 1 対 1 対応する
-/// codex-review 是正・#1885）。
+/// out-of-bounds 読み出しを起こす。`shaders/pooling.metal::
+/// adaptive_avg_pool2d_f32` の `ulong` 版と 1 対 1 対応する。
 fn adaptive_window(o: u64, in_len: u64, out_len: u64) -> (u64, u64) {
     let start = (o * in_len) / out_len;
     // `div_ceil` は `((o + 1) * in_len + out_len - 1) / out_len` と
@@ -1026,7 +999,7 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘（#1885 line 115）の回帰: `kernel`／`dilation`
+    /// 回帰: `kernel`／`dilation`
     /// に `usize::MAX` 級の巨大値を渡しても `compute_out_len`
     /// （`derive_pool_dims` 経由）が overflow で panic せず型付き
     /// エラーを返すことを固定する。
@@ -1048,7 +1021,7 @@ mod tests {
             Err(PoolingPrepareError::InvalidShape { .. })
         ));
         // `k`／`d` がともに `usize::MAX` 級だと `d*(k-1)` が `i128`
-        // すら超過する（codex-review 指摘の具体例）ため
+        // すら超過するため
         // `SizeLimitExceeded` を返す。
         assert!(matches!(
             derive_pool_dims(
@@ -1064,7 +1037,7 @@ mod tests {
         ));
     }
 
-    /// codex-review 指摘（#1885 line 331）の回帰: `PoolDims` を手動で
+    /// 回帰: `PoolDims` を手動で
     /// 内部不整合（`numel_out` が実際の `n*c*h_out*w_out` より小さい）
     /// に構築すると、`validate_input_len`（`n*c*plane_in` と入力長の
     /// 一致）はすり抜けるが `validate_pool_dims_consistent` が
@@ -1089,7 +1062,7 @@ mod tests {
         ));
     }
 
-    /// 同上（#1885 line 331）の adaptive 系回帰: `PoolDims` を
+    /// 同上の adaptive 系回帰: `PoolDims` を
     /// adaptive マーカー（`kh==0 && kw==0`）のまま `h_out`／`w_out`
     /// を手動改竄しても `adaptive_avg_pool2d_soft_f64` が panic
     /// せず `InvalidShape` を返すことを固定する。
@@ -1109,13 +1082,11 @@ mod tests {
         ));
     }
 
-    /// codex-review 指摘（#1885。AdaptiveAvgPool の窓座標計算が
-    /// 整数オーバーフロー可能）の回帰: `o`／`in_len`／`out_len` が
+    /// 回帰: `o`／`in_len`／`out_len` が
     /// `u32::MAX` 付近（`PoolDims` の `u32` フィールドが許容する
     /// 上限）でも `adaptive_window` が overflow せず panic しない
-    /// （旧 `i64` 実装では `(o + 1) * in_len` が `i64::MAX` を超えて
-    /// overflow し、負値へラップした `start`／`end` を境界検査なしに
-    /// 返していた）。導出した窓が入力範囲 `[0, in_len)` に収まる
+    /// （`i64` では `(o + 1) * in_len` が overflow して負値へラップする）。
+    /// 導出した窓が入力範囲 `[0, in_len)` に収まる
     /// （`end` は排他的上限であり `in_len` を超えないこと）ことも
     /// 併せて確認する。
     #[test]
@@ -1132,7 +1103,7 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘（#1885 line 414）の回帰: `derive_adaptive_
+    /// 回帰: `derive_adaptive_
     /// dims` が返す adaptive 用 `PoolDims`（`kh==0 && kw==0`）を
     /// `avg_pool2d_soft_f64`／`max_pool2d_model`（通常 Pooling 用）へ
     /// 渡すと `InvalidShape` で拒否され、`validate_pool_dims_
@@ -1171,7 +1142,7 @@ mod tests {
         ));
     }
 
-    // --- `check_max_index_range`（イシュー #2297）: `ops.rs::
+    // --- `check_max_index_range`: `ops.rs::
     // max_pool2d`（macOS 限定）が出力が空かどうかの早期 return より
     // 前に呼ぶ索引域検査本体。本ファイルは `cfg(target_os = "macos")`
     // を付けないため、Linux（本リポジトリの実装・CI 環境）でも

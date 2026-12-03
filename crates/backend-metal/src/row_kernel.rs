@@ -1,31 +1,20 @@
-//! 融合 RMSNorm 順伝播・online softmax カーネル（`rmsnorm.rs`／`softmax.rs`）
-//! が共有する cfg 非依存の純関数層（イシュー #604）。
+//! 融合 RMSNorm 順伝播・online softmax カーネル（`rmsnorm.rs`／`softmax.rs`）が共有する
+//! cfg 非依存の純関数層。
 //!
-//! `objc2` 系 FFI に一切触れないため、[`crate::pad`]・[`crate::tile`] と
-//! 同じ設計判断で `cfg(target_os = "macos")` を付けない（`lib.rs` 参照）。
-//! Linux（CI・本実装環境）でも `cargo test -p fandhe-ai-backend-metal` で単体テスト
-//! が回る。
+//! `objc2` 系 FFI に触れないため、[`crate::pad`]・[`crate::tile`] と同じく `cfg(target_os = "macos")` を
+//! 付けず、Linux でも `cargo test -p fandhe-ai-backend-metal` で単体テストが回る（`lib.rs` 参照）。
 //!
-//! CUDA 側 `backend-cuda::rmsnorm`（イシュー #592・G-6）と同じ責務分割
-//! （経路選択・persistent grid 導出・canonical 融合プラン照合・起動前
-//! fail-closed 検証）を Metal 側の制約に合わせて実装する。**CUDA との
-//! 決定的な設計差**: CUDA は `cuFuncSetAttribute` による opt-in 動的 SMEM
-//! を使うのに対し、`MetalContext::dispatch_sync`（`context.rs`）は
-//! `setThreadgroupMemoryLength` 相当の動的 threadgroup memory 設定 API を
-//! 経由しないため、1 パス経路は MSL 側 `threadgroup float smem[N]`
-//! （コンパイル時固定長。[`ONEPASS_MAX_HIDDEN`]）を使う。よって
-//! [`derive_persistent_grid`] の `smem_bytes_per_group` は「実際に確保する
-//! バイト数」（CUDA `hidden * 4`）ではなく「コンパイル時に宣言済みの固定
-//! バイト数」（[`ONEPASS_SMEM_BYTES_PER_GROUP`]。宣言した configure
-//! threadgroup memory は使用量に関わらず GPU が予約するため）を渡す。
+//! CUDA 側 `backend-cuda::rmsnorm` と同じ責務分割（経路選択・persistent grid 導出・canonical 融合プラン照合・
+//! 起動前 fail-closed 検証）を Metal の制約に合わせて実装する。**CUDA との決定的な差**: CUDA は
+//! `cuFuncSetAttribute` による動的 SMEM を使うが、`MetalContext::dispatch_sync` は動的 threadgroup memory
+//! 設定 API を経由しないため、1 パス経路は MSL 側 `threadgroup float smem[N]`（コンパイル時固定長。
+//! [`ONEPASS_MAX_HIDDEN`]）を使う。よって [`derive_persistent_grid`] の `smem_bytes_per_group` には
+//! 確保バイト数（CUDA `hidden * 4`）ではなく、宣言済みの固定バイト数
+//! （[`ONEPASS_SMEM_BYTES_PER_GROUP`]。宣言した threadgroup memory は使用量に関わらず GPU が予約する）を渡す。
 //!
-//! `lib.rs` で `pub(crate) mod row_kernel;`（`pub` にしない）としている。
-//! 呼び出し元（`ops.rs`／`rmsnorm.rs`／`softmax.rs`）は macOS 限定の
-//! ため、Linux 単体ビルド（`cargo build`／`cargo clippy` の非テスト
-//! パス）では本モジュールの各項目が到達不能になり dead_code lint が
-//! 誤検知する。`pub` へ広げて回避せず、non-macOS ビルドに限定した
-//! 以下の `allow` で個別に抑制する（codex-review P1 指摘・PR #714。
-//! `lib.rs` 側コメント参照）。
+//! `lib.rs` で `pub(crate) mod row_kernel;` とする。呼び出し元は macOS 限定のため、Linux の非テストビルドでは
+//! 各項目が到達不能になり dead_code lint が誤検知する。`pub` に広げず、non-macOS に限定した以下の
+//! `allow` で個別に抑制する（`lib.rs` 側コメント参照）。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use fandhe_ai_tensor_core::{DType, FusedOpKind, FusionPlan, RowFusionMeta};
@@ -349,35 +338,23 @@ pub fn match_softmax_plan(plan: &FusionPlan) -> Option<usize> {
 
 /// [`match_rmsnorm_plan`]／[`match_softmax_plan`] 一致後の共通ガード:
 /// `plan.dtype() == DType::F32`（`crate::ops::MetalBackendOps::run_fused`
-/// から呼ばれる。CUDA 側 codex-review 是正 PR #706 と同じ「起動前に
+/// から呼ばれる。CUDA 側と同じ「起動前に
 /// dtype を明示検証する」契約）。
 pub fn plan_dtype_is_f32(plan: &FusionPlan) -> bool {
     plan.dtype() == DType::F32
 }
 
-/// online softmax の online max 初期値・範囲外レーンの sentinel（x
-/// ドメイン。`log2(e)` 適用前の生値）を `shaders/softmax.metal` の
-/// `SOFTMAX_NEG_FLT_MAX` と同じ値でテスト側にロックする参照値。
-/// 実際の計算は MSL シェーダ側のみが行う（本コメント末尾の注記参照）ため、
-/// 「単一の真実源」はシェーダ側の定義であり、本定数はそれをテストで
-/// 検証するための Rust 側ミラーである（`#[cfg(test)]` 限定の理由）。
+/// online softmax の online max 初期値・範囲外レーンの sentinel（x ドメイン。`log2(e)` 適用前の生値）を
+/// `shaders/softmax.metal` の `SOFTMAX_NEG_FLT_MAX` と同じ値でテスト側にロックする参照値。
+/// 単一の真実源はシェーダ側の定義で、本定数はそれを検証する Rust 側ミラー。
 ///
-/// `f32::MIN`（== `-f32::MAX`。IEEE 754 単精度の最小有限値そのもの）を
-/// 直接使う。マージンを設けない理由（PR #714 codex-review 是正。旧版は
-/// `-(0.875 * f32::MAX)` のマージン付き sentinel を sum 側の暗黙除外にも
-/// 流用していたが、入力が `-f32::MAX` 付近の有限値の場合に sentinel と
-/// 実データが数値的に拮抗し範囲外レーンの寄与が sum に混入する欠陥が
-/// あった）: sum への寄与は `shaders/softmax.metal` 側で `valid` フラグに
-/// より明示的にゲートするため、この sentinel は「どんな有限入力より真に
-/// 小さいか等しい」ことだけを保証すればよく、マージンは不要かつ有害
-/// （マージンを設けると sentinel 自身が有効な入力レンジを狭める）。
+/// `f32::MIN`（== `-f32::MAX`）をマージンなしで使う。sum への寄与はシェーダ側で `valid` フラグにより
+/// 明示的にゲートするため、sentinel は「どんな有限入力より真に小さいか等しい」ことだけ保証すればよい。
+/// マージンを設けると `-f32::MAX` 付近の実データと拮抗して範囲外レーンの寄与が sum に混入し、
+/// 有効な入力レンジも狭める。
 ///
-/// online max・sum の計算自体は MSL シェーダ側（`shaders/softmax.metal`）
-/// のみが行い、Rust 側に対応する CPU 実行経路は存在しないため、本定数の
-/// 実際の消費者は本ファイル末尾 `#[cfg(test)] mod tests`（数値特性の
-/// ロック）のみである。`#[cfg(test)]` を付けないと、この値を読む唯一の
-/// 経路がテストビルドにしか存在しないため、テストを含まない通常の `lib`
-/// ターゲットビルド（dead_code 判定はターゲットごと）で dead_code になる。
+/// online max・sum の計算は MSL 側のみが行い Rust 側に CPU 経路は無いため、消費者は
+/// `#[cfg(test)] mod tests` のみ。`#[cfg(test)]` を付けないと通常の `lib` ターゲットで dead_code になる。
 #[cfg(test)]
 pub const SOFTMAX_NEG_FLT_MAX: f32 = f32::MIN;
 
@@ -715,7 +692,7 @@ mod tests {
 
     // --- SOFTMAX_NEG_FLT_MAX ---
     //
-    // online max sentinel の数値検証（PR #714 codex-review 是正）。
+    // online max sentinel の数値検証。
     // f16 版は本タスクのスコープ外（`BackendOps` が f32 専用のため）。
 
     #[test]
