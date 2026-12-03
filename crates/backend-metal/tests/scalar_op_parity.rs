@@ -15,6 +15,8 @@
 //!   `assert_parity`（REQ-2 複合判定）に加え bit 同一（`NaN` はクラス一致）も併記する。
 //! - `Pow`・超越関数系（`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`・`Gelu`／`GeluTanh`／`Softplus`）:
 //!   `metal::precise::` の ulp 誤差がホスト libm と一致する保証がないため `assert_parity` のみで検証する。
+//!   `Gelu`／`GeluTanh`（自作 `scalar_erf_f32`／`metal::precise::tanh`）・`Softplus`（自作 `scalar_log1p_f32`／
+//!   `metal::precise::exp`）も超越関数のため同じ（イシュー #1713）。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!

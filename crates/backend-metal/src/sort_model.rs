@@ -20,6 +20,7 @@
 //!
 //! `input`（行優先・contiguous 済み）を `dim` 軸で `outer * dim_size * inner` へ分解する（[`line_layout`]）。
 //! ライン `l` の先頭 flat 位置は `(l / inner) * dim_size * inner + (l % inner)`、ライン内ストライドは `inner`。
+//! 出力（`dim` 軸のみ `out_len` に置換した shape）の位置も同じ式の `dim_size` を `out_len` へ置換して決まる。
 //! rank ごとの固定長配列を使わないため rank に上限がない。ビットニックソートは `padded = dim_size.next_power_of_two()`
 //! とし、パディング要素に `u64::MAX` を書く（実キーは `hi <= 0xFFFF_FFFF`・`lo < dim_size <= i32::MAX` のため
 //! 全実キーより大きく、末尾へ集まる）。
@@ -60,7 +61,8 @@ pub fn composite_key(v: f32, idx: u32, descending: bool) -> u64 {
 pub const PADDING_KEY: u64 = u64::MAX;
 
 /// `dim` 軸に沿ったライン分解（モジュール doc「ライン分解」参照）。
-/// `shape` は空要素を含まないこと（呼び出し元が事前に検査する契約）。`dim >= shape.len()`
+/// `shape` は空要素を含まないこと（呼び出し元が事前に検査する契約。`sort.rs::CudaSort::run_sort_f32` は空 shape を
+/// GPU 起動なしで早期処理する）。`dim >= shape.len()`
 /// （軸範囲外）は panic せず `None` を返す（本関数は `pub` で直接到達しうるため、`ops.rs` の
 /// `sort_out_shape`／`topk_out_shape` の軸検査に頼らず自前でも防御する。呼び出し元 [`plan_sort`] は
 /// 既存の `SizeLimitExceeded` へ写像し型付きエラーとして伝播する）。
