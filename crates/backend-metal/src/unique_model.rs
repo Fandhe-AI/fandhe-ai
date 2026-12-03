@@ -84,7 +84,8 @@ pub fn bitonic_sort_host(keys: &mut [u32]) {
 /// （`0`／`1` いずれも `Some(1)`）が有効な `padded` を返すため、早期分岐は不要。
 ///
 /// 戻り値: `padded`（次の 2 のべき乗）。`i32::MAX` を超える場合は `Err(UniquePrepareError::SizeLimitExceeded)`
-/// （呼び出し元 `ops.rs` が `BackendError::Unsupported` へ写像し、ホストフォールバックへ委ねる）。
+/// （呼び出し元 `ops.rs` が `BackendError::Unsupported` へ写像し、ホストフォールバックへ委ねる。
+/// `GS_MAX_RANK` 超過時の `Unsupported` 返却と同じ設計判断）。
 pub fn checked_padded_len(n: usize) -> Result<usize, UniquePrepareError> {
     let padded = n
         .checked_next_power_of_two()

@@ -22,7 +22,6 @@ use fandhe_ai_backend_metal::tile;
 
 /// `scripts/bench/framework-compare/bench-fandhe/src/main.rs` の train タスク定数（`BATCH`/`D_IN`/`D_HIDDEN`/`D_OUT`）の
 /// 複製。値が変わった場合は追従が必要なため、値を直接埋め込まず名前付き定数にする。
-/// 直接埋め込まず定数として名前を付ける（実装計画 §3.3 手順 6 参照）。
 const BATCH: usize = 64;
 const D_IN: usize = 784;
 const D_HIDDEN: usize = 256;
