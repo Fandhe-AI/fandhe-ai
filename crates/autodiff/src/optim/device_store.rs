@@ -1,56 +1,37 @@
-//! デバイス上パラメータ更新の状態機械（イシュー #935・
-//! `docs/device-resident-update-design.md`。以下「設計文書」）。
+//! デバイス上パラメータ更新の状態機械（`docs/device-resident-update-design.md`。
+//! 以下「設計文書」）。
 //!
 //! [`Tape`] はステップごとに生成・破棄される運用（`tape.rs`「学習ループ
 //! での運用」節）だが、[`DeviceParamStore`] は `Tape` とは独立した寿命で
 //! パラメータ（`weight`／`bias` 等）と momentum の velocity バッファを
-//! **デバイス上に常駐**させ続ける。これにより学習ループは「パラメータの
-//! 再アップロード」を学習開始時 1 回に縮退できる（設計文書 §3・§7「#935
-//! への引き渡し事項」）。
+//! **デバイス上に常駐**させ続ける。学習ループは「パラメータの再アップ
+//! ロード」を学習開始時 1 回に縮退できる（設計文書 §3・§7）。
 //!
 //! # 簡略化（設計文書からの意図的な逸脱）
 //!
-//! 設計文書 §3.3a は `TrainableParam { weight, bias }`／
-//! `ResidentLeafVars { trainable_idx, weight, bias }` という層構造を持つ
-//! 型を想定していたが、本実装は
+//! 設計文書 §3.3a の `TrainableParam`／`ResidentLeafVars` という層構造は
+//! 採らず、パラメータを層構造を持たない**フラットな列**として扱う。
 //! `fandhe_ai::compat::Sequential::trainable_parameters()`／
-//! `SequentialVars::trainable_vars()`／`trainable_grads()`（`facade` クレート。
-//! 既に「層順に weight → bias」のフラットな `Vec` として位置対応契約を
-//! 確立済み）にそのまま乗せられるよう、`DeviceParamStore` はパラメータを
-//! 層構造を持たない**フラットな列**として扱う。呼び出し元（`facade`）が
-//! `Sequential::trainable_parameters()` の並びをそのまま渡せば、既存の
-//! 位置対応契約（`Sgd::step`／`AdamW::step` と同じ）を再利用できるため、
-//! 層構造の受け渡しを二重実装しない（REQ-9「薄いラッパーに徹する」）。
+//! `SequentialVars::trainable_vars()`／`trainable_grads()`（`facade`
+//! クレート。「層順に weight → bias」の位置対応契約を確立済み）の並びを
+//! そのまま渡せば `Sgd::step`／`AdamW::step` と同じ位置対応契約を再利用
+//! でき、層構造の受け渡しを二重実装しないため（REQ-9「薄いラッパーに徹する」）。
 //!
-//! # パラメータ横断の単一連結バッファ化（イシュー #1023）
+//! # 単一連結バッファ
 //!
-//! 当初実装は `params: Vec<DeviceBuffer<f32>>`／
-//! `velocities: Vec<Option<DeviceBuffer<f32>>>` として**パラメータごとに
-//! 個別の `DeviceBuffer`** を保持し、`step()` の更新フェーズは
-//! パラメータ数だけ「grad の upload → `sgd_step_device_tracked` 起動」を
-//! 繰り返していた。Metal 実機（M4 Max）実測（`docs/perf/
-//! device-resident-update-bench.md` §3〜§5）で resident update が legacy
-//! 比 132〜152 倍遅いという後退が判明し、原因は「ディスパッチ単位あたり
-//! 固定オーバーヘッド（Metal の command buffer commit +
-//! `waitUntilCompleted`、CUDA の `launch` + `stream.synchronize()`）×
-//! パラメータ数」と診断された（同 doc §4）。
-//!
-//! 本イシューでは、全パラメータを**単一の連結（フラット）
-//! `DeviceBuffer<f32>`**（shape `[total_numel]`）としてデバイス上に常駐
-//! させる方式（`ParamLayout` が各パラメータの元 shape・オフセット・
-//! 要素数を保持し、往復時にのみ分割・復元する）へ再構成した。これにより
-//! `step()` の更新フェーズは grad の upload・カーネル起動とも
+//! 全パラメータを**単一の連結（フラット）`DeviceBuffer<f32>`**（shape
+//! `[total_numel]`）としてデバイス上に常駐させる（`ParamLayout` が各
+//! パラメータの元 shape・オフセット・要素数を保持し、往復時にのみ分割・
+//! 復元する）。`step()` の更新フェーズは grad の upload・カーネル起動とも
 //! **パラメータ数に依らず 1 回**になる（`BackendOps::sgd_step_device`／
-//! `sgd_step_device_tracked` は要素単位で shape 非依存に定義されている
-//! ため、連結しても各要素の入出力は per-param 呼び出しと bit 同一。
-//! `BackendOps`／`MemoryOps` trait 自体・3 バックエンドのカーネル実装は
-//! 無変更）。副次効果として forward 用の D2H download
+//! `sgd_step_device_tracked` は要素単位で shape 非依存のため、各要素の
+//! 入出力は per-param 呼び出しと bit 同一）。forward 用の D2H download
 //! （`register_resident_params`／`snapshot_resident_params`／
-//! `sync_to_host`）も N 回 → 1 回に縮退する。
-//!
-//! Metal 実機・DGX Spark GB10 実機での再計測は本変更を実装したセッション
-//! では未実施（`docs/perf/device-resident-update-bench.md` §6 追補・PR
-//! 本文参照）。
+//! `sync_to_host`）も 1 回になる。理由: 「ディスパッチ単位あたり固定
+//! オーバーヘッド（Metal の command buffer commit + `waitUntilCompleted`、
+//! CUDA の `launch` + `stream.synchronize()`）× パラメータ数」が支配的
+//! だった（`docs/perf/device-resident-update-bench.md` §3〜§5）。Metal
+//! 実機・DGX Spark GB10 実機での再計測は未実施（同 doc §6 追補）。
 //!
 //! # 状態機械
 //!
@@ -71,46 +52,38 @@
 //!   [`BackendError::StorePoisoned`] で拒否する（`.claude/rules/
 //!   security.md` A08。部分的に更新されたデバイス側パラメータをそのまま
 //!   学習継続・推論に使わせない）。回復は新しい `DeviceParamStore` の
-//!   再構築のみ。単一連結バッファ化（#1023）後は「一部だけ更新された
-//!   状態」自体が構造的に発生しなくなった（更新は 1 バッファへの単一
-//!   カーネル起動のため部分適用がない）が、起動自体の失敗（バッファ
+//!   再構築のみ。更新は 1 バッファへの単一カーネル起動のため「一部だけ
+//!   更新された状態」は構造的に発生しないが、起動自体の失敗（バッファ
 //!   全体が不定になりうる）に備えて poison 遷移は維持する。
 //!
-//! # 遅延失敗トークン経由の poison（イシュー #1017）
+//! # 遅延失敗トークン経由の poison
 //!
-//! Metal のコマンドバッファ共有バッチ（`backend-metal::context::
-//! MetalContext::encode`／`synchronize`。`docs/backend-metal-command-
-//! batching-design.md`）では、`step()` 呼び出し中の `sgd_step_device`
-//! 自体は encode（バッファ結線のみ）で即座に成功を返し、実行時エラー
-//! （GPU fault 等）はホスト実体化（`download`／`zero_fill`／`Drop`）まで
-//! 判明しない。このため `step()` 呼び出し時点では検出できない失敗が
-//! ある。`failure_token`（[`fandhe_ai_tensor_core::DispatchFailureCell`]）
-//! を `ops.sgd_step_device_tracked` へ同一ロック区間で渡しておき、
-//! `check_not_poisoned` が 4 つの状態機械エントリいずれかへの
-//! 入口で `failure_token.is_set()` を検査して `poisoned` へ自己遷移する
-//! （`ops` 側からの能動的な通知を待たない。CPU は同期実行のため
-//! `failure_token` を使わず、`step()` 内の即時エラーでこれまでどおり
-//! `poisoned` へ遷移する。CUDA はイシュー #1013（`docs/backend-cuda-
-//! async-execution-design.md` §5）でカーネル起動直後の都度
-//! `synchronize()` を除去し非同期実行契約へ移行しており、`failure_token`
-//! は使わない（Metal 専用の機構のまま）。代わりに
-//! `backend-cuda::context_cache` の ordinal 単位 poison 状態機械
-//! （`begin_driver_call`／`observe_driver_result`／`observe_cuda_result`）
-//! を PR #1064（イシュー #1013 の codex-review P0 指摘への対応）で
-//! `backend-cuda::ops`／`backend-cuda::memory` の演算入口へ結線した
-//! （同設計文書 §12）。sticky エラー（illegal address 等）は、それを
-//! 最初に観測した同一 ordinal 上の driver 呼び出し時点で ordinal を
-//! poison 化し、以降の `sgd_step_device` 呼び出しは `begin_driver_call`
-//! の拒否により `Err` を返す。この `Err` は `step()` の
-//! `if let Err(e) = ops.sgd_step_device_tracked(..) { self.poisoned.store
-//! (true, ..); .. }` を経て必ず `StorePoisoned` への自己遷移につながる
-//! （本ファイル下部 `step` 実装参照）。ただし検出は「エラー発生後、
-//! 同一 ordinal 上で次に driver 呼び出しが起きた時点」に限られる
-//! （sticky エラーの発生自体を即座に検出する仕組みではない。単一
-//! ストリームの FIFO 順序保証を前提に、当該演算自身の次の driver
-//! 呼び出し、または起動直後に同期を要求しない限り、その呼び出し自体で
-//! 検出されることが多い）。poison からの**回復**（`context_cache::
-//! invalidate_with` の呼び出し）は #1062 へ引き継いだままである。
+//! - Metal: コマンドバッファ共有バッチ（`backend-metal::context::
+//!   MetalContext::encode`／`synchronize`。`docs/backend-metal-command-
+//!   batching-design.md`）では、`step()` 中の `sgd_step_device` は encode
+//!   （バッファ結線のみ）で即座に成功を返し、実行時エラー（GPU fault
+//!   等）はホスト実体化（`download`／`zero_fill`／`Drop`）まで判明しない。
+//!   `failure_token`（[`fandhe_ai_tensor_core::DispatchFailureCell`]）を
+//!   `ops.sgd_step_device_tracked` へ同一ロック区間で渡しておき、
+//!   `check_not_poisoned` が 4 つの状態機械エントリいずれかの入口で
+//!   `failure_token.is_set()` を検査して `poisoned` へ自己遷移する。
+//! - CPU: 同期実行のため `failure_token` を使わず、`step()` 内の即時
+//!   エラーで `poisoned` へ遷移する。
+//! - CUDA: `failure_token` は使わない（Metal 専用）。カーネル起動直後の
+//!   都度 `synchronize()` を除去した非同期実行契約
+//!   （`docs/backend-cuda-async-execution-design.md` §5）で、
+//!   `backend-cuda::context_cache` の ordinal 単位 poison 状態機械
+//!   （`begin_driver_call`／`observe_driver_result`／`observe_cuda_result`）
+//!   を `backend-cuda::ops`／`backend-cuda::memory` の演算入口へ結線して
+//!   いる（同設計文書 §12）。sticky エラー（illegal address 等）を最初に
+//!   観測した同一 ordinal 上の driver 呼び出し時点で ordinal を poison 化
+//!   し、以降の `sgd_step_device` は `begin_driver_call` の拒否により
+//!   `Err` を返し、`step()` の `if let Err(e) =
+//!   ops.sgd_step_device_tracked(..)` 分岐を経て必ず `StorePoisoned` へ
+//!   自己遷移する（本ファイル下部 `step` 実装参照）。検出は「エラー発生後、
+//!   同一 ordinal 上で次に driver 呼び出しが起きた時点」に限られる。
+//!   poison からの**回復**（`context_cache::invalidate_with` の呼び出し）は
+//!   #1062 へ引き継いだままである。
 
 // AMP（自動混合精度）の常駐 step 結線（イシュー #2181）。`DeviceParamStore`
 // の `impl` を追加する子モジュール（`mod` 宣言をここへ置くのは他の
@@ -262,8 +235,8 @@ struct PendingForward {
     epoch: u64,
     node_ids: Vec<NodeId>,
     /// この `PendingForward` を発行した `register_resident_params`／
-    /// `register_resident_leaves`（非推奨版）呼び出しの世代番号
-    /// （codex-review 追加是正・イシュー #1212）。`DeviceParamStore::
+    /// `register_resident_leaves`（非推奨版）呼び出しの世代番号。
+    /// `DeviceParamStore::
     /// next_pending_generation` から払い出す単調増加値で、登録の
     /// たびに新しい値になる。`resident_backward_fingerprint` が
     /// backward 実行時点の `pending` からこの値を焼き込み、`step` が
@@ -319,13 +292,12 @@ struct GradStaging {
     /// security.md` A08）を、[`ResidentFill::tape_id`]／[`ResidentFill::
     /// epoch`]／[`ResidentFill::node_id`] が現在の `pending` の対応する
     /// 葉と一致するかで「実際に微分した葉が今まさに `step()` が消費
-    /// しようとしている登録と同一か」（同一性検査。codex-review 指摘・
-    /// イシュー #1212 追加是正）を、それぞれ検証する。
+    /// しようとしている登録と同一か」（同一性検査）を、それぞれ検証する。
     filled: Vec<Option<ResidentFill>>,
     /// `layout` と同じ添字（`slot`。実際には bias slot のみが使う）。
     /// この backward 走査（`backward_serial`）中に、当該 slot の勾配が
     /// **一度でも**通常の `Gradients` 経由（host route）へ回ったことを
-    /// 記録する（codex-review 指摘 P1・イシュー #1566: `(w1,b1)→(w1,b2)
+    /// 記録する（`(w1,b1)→(w1,b2)
     /// →(w2,b2)` のように同一 bias を異なる weight 間で共有すると、
     /// 2 番目の呼び出し〈weight tie・bias 未充填〉は host route を選ぶが
     /// 3 番目の呼び出し〈別 weight の fresh・bias 未充填〉は同じ bias
@@ -339,8 +311,7 @@ struct GradStaging {
     bias_host_routed: Vec<Option<u64>>,
 }
 
-/// [`GradStaging::filled`] の 1 slot 分の記録（イシュー #1212 codex-
-/// review P0 追加是正）。`backward_serial` のみでは「別テープ・別
+/// [`GradStaging::filled`] の 1 slot 分の記録。`backward_serial` のみでは「別テープ・別
 /// snapshot 由来の葉で書き込まれた値を、たまたま同じストア・同じ
 /// pending 世代の下で誤って信頼する」抜け穴（`optim::device_store`
 /// モジュール冒頭・`ResidentResolver::fill_resident_weight_grad` doc
@@ -365,8 +336,7 @@ struct ResidentFill {
 
 /// [`DeviceParamStore::register_resident_params`]／
 /// [`DeviceParamStore::snapshot_resident_params`] が返す、テープ上の
-/// `Op::ResidentLeaf` ノードへの不透明なハンドル（イシュー #1022・
-/// #1023「R3: 要素オフセット付き常駐ビュー」）。
+/// `Op::ResidentLeaf` ノードへの不透明なハンドル。
 ///
 /// **`Var` ではなく専用の不透明型にする理由**: `Var::value()`／
 /// `to_tensor()`（`var.rs`）は非 fallible な API であり、ホスト値を
@@ -376,8 +346,7 @@ struct ResidentFill {
 /// ことで、呼び出し元がこの罠に到達する経路自体を型で塞ぐ
 /// （`tape::Op::ResidentLeaf` doc 参照）。
 ///
-/// `slot` は #1023 の連結バッファ化後も意味を変えず、`DeviceParamStore`
-/// 内の登録順インデックス（`layout` の添字）を指す（連結バッファ内の
+/// `slot` は `DeviceParamStore` 内の登録順インデックス（`layout` の添字）を指す（連結バッファ内の
 /// 生の要素オフセットではない。オフセットへの変換は
 /// `DeviceParamStore::checked_resident_buffer` が `layout[slot]` から
 /// 行う）。
@@ -392,8 +361,7 @@ pub struct ResidentLeaf<'t> {
     store_id: u64,
     slot: usize,
     shape: Vec<usize>,
-    /// このリーフを発行した `Tape` の識別子（イシュー #1022 P1 是正・
-    /// codex-review 指摘）。`'t` はライフタイムのみを拘束し `Tape` の
+    /// このリーフを発行した `Tape` の識別子。`'t` はライフタイムのみを拘束し `Tape` の
     /// 同一性までは保証しないため（同じ `'t` を持つ複数の `Tape` を
     /// 区別できない）、`linear_forward` はここを検査して `tape` 引数と
     /// 異なる `Tape` から発行された葉の混入を fail-closed に拒否する
@@ -410,7 +378,7 @@ impl<'t> ResidentLeaf<'t> {
     }
 }
 
-/// 推論チェーンの層ごとの出力バッファ（イシュー #3205）。
+/// 推論チェーンの層ごとの出力バッファ。
 ///
 /// `DeviceParamStore::predict_device_chain` が呼び出しを跨いで保持し、2 回目以降の呼び出しで
 /// `BackendOps::linear_forward_device_into_tracked` の出力先に再利用する（出力の確保・memset・
@@ -472,31 +440,27 @@ struct ChainScratch {
 #[derive(Debug)]
 pub struct DeviceParamStore {
     device: Device,
-    /// このストアの一意識別子（イシュー #1022）。`Op::ResidentLeaf`／
+    /// このストアの一意識別子。`Op::ResidentLeaf`／
     /// `ResidentLeaf` が保持し、`ResidentResolver::resident_buffer` が
     /// 「別ストアの葉が誤って混入していないか」を検査する鍵になる
     /// （`NEXT_STORE_ID` のドキュメンテーションコメント参照）。
     store_id: u64,
     /// 各パラメータの元 shape・フラットバッファ内オフセット・要素数
-    /// （登録順。#1023）。パラメータ件数は `layout.len()` から得る
+    /// （登録順）。パラメータ件数は `layout.len()` から得る
     /// （`len()`／`is_empty()` はこちらを参照する。`params`／`velocity`
     /// の要素数〈`total_numel`〉とは意味が異なる）。`ResidentLeaf::slot`
-    /// はこの `Vec` の添字（イシュー #1022・#1023「R3」。
-    /// `Self::checked_resident_buffer` が `layout[slot]` の
+    /// はこの `Vec` の添字（`Self::checked_resident_buffer` が `layout[slot]` の
     /// `offset`／`shape` から [`DeviceBufferView`] を構築する）。
     layout: Vec<ParamLayout>,
     /// `layout` の `numel` 合計（`params`／`velocity` の shape）。
     total_numel: usize,
-    /// 全パラメータを連結した単一バッファ（shape `[total_numel]`。
-    /// #1023）。forward（`linear_forward`）は本バッファを download
+    /// 全パラメータを連結した単一バッファ（shape `[total_numel]`）。forward（`linear_forward`）は本バッファを download
     /// せず、`layout` のオフセットから作った [`DeviceBufferView`] 経由で
-    /// 直接参照する（#1022 の D2H 排除と #1023 の単一連結バッファ化を
-    /// 両立させる「R3」設計。`docs/device-resident-update-design.md`
-    /// 追補参照）。
+    /// 直接参照する（D2H 排除と単一連結バッファ化を両立させる設計。
+    /// `docs/device-resident-update-design.md` 追補参照）。
     params: DeviceBuffer<f32>,
     /// momentum の velocity（`params` と同形。momentum 有効時に初回
-    /// `step()` で遅延確保する。#1023 で `Vec<Option<DeviceBuffer<f32>>>`
-    /// から単一連結バッファへ変更）。
+    /// `step()` で遅延確保する）。
     velocity: Option<DeviceBuffer<f32>>,
     /// Adam／AdamW（イシュー #1959）の 1 次モーメント（`m`）。`params`
     /// と同形の連結バッファ。初回 `step_adam`／`step_adamw` で遅延確保
@@ -537,9 +501,8 @@ pub struct DeviceParamStore {
     /// （既定経路。構築後に変わらない）。
     slot_groups: Option<param_groups::SlotGroupTable>,
     step_count: u64,
-    /// `step()`（SGD）が過去に少なくとも 1 回成功したかどうか
-    /// （Cursor Bugbot 指摘対応・PR #2002 レビュー是正。イシュー
-    /// #1959）。`step_count` は `step()`（SGD）と `step_adam`／
+    /// `step()`（SGD）が過去に少なくとも 1 回成功したかどうか。
+    /// `step_count` は `step()`（SGD）と `step_adam`／
     /// `step_adamw` の両方で共有インクリメントされるため、`step_count >
     /// 0` だけでは「SGD が過去に実際に使われたか」を判定できない
     /// （Adam のみを使ったストアでも `step_count` は増える）。この
@@ -584,8 +547,7 @@ pub struct DeviceParamStore {
     /// しない）、`Some(true)`＝対応済み。`Cell` は `&self` からの
     /// 内部可変性。
     resident_grad_capability: Cell<Option<bool>>,
-    /// 次に払い出す pending 世代番号（codex-review 追加是正・イシュー
-    /// #1212）。`register_resident_params`／`register_resident_leaves`
+    /// 次に払い出す pending 世代番号。`register_resident_params`／`register_resident_leaves`
     /// （非推奨版）が呼ばれるたびに現在値を `PendingForward::generation`
     /// へ払い出してからインクリメントする（`&mut self` で呼ばれる
     /// ため `Cell` は不要）。`resident_backward_fingerprint` が
@@ -661,17 +623,15 @@ fn autodiff_err_to_backend(err: AutodiffError) -> BackendError {
 ///
 /// CUDA Graph capture 経路が「ハイパーパラメータ変更を検出して再
 /// capture する」ために使う識別子である。**この畳み込みの衝突は
-/// `SegmentKey` の誤った再利用に直結する**（codex-review P1 指摘。
-/// `generation`／`resources`（バッファアドレス）は同一パラメータ列を
+/// `SegmentKey` の誤った再利用に直結する**
+/// （`generation`／`resources`（バッファアドレス）は同一パラメータ列を
 /// 使い続ける限り不変のため、`config_key` だけが異なる設定を区別する
-/// 唯一の軸になる。したがって「衝突しても実害は再利用が起きない方向に
-/// のみ倒れる」という以前の想定は誤りで、衝突は「古い設定〈例: 変更前の
-/// `lr`〉で capture 済みの graph を新しい設定のまま気づかず再生する」
-/// という契約違反〈設定変更が無視される〉を引き起こしうる）。
+/// 唯一の軸になる。衝突は「古い設定〈例: 変更前の `lr`〉で capture 済みの
+/// graph を新しい設定のまま気づかず再生する」という契約違反〈設定変更が
+/// 無視される〉を引き起こしうる）。
 ///
-/// そのため単語単位の XOR→乗算という弱い混合（旧実装。`nesterov`／
-/// `is_first_step` の 1 ビット値が上位ビットへほとんど拡散せず、実際に
-/// 異なる設定同士が衝突する具体例が確認された）ではなく、
+/// そのため `nesterov`／`is_first_step` の 1 ビット値が上位ビットへ拡散
+/// しない単語単位の XOR→乗算ではなく、
 /// `std::collections::hash_map::DefaultHasher`（SipHash 系。バイト単位で
 /// 逐次混合するため単語単位の弱い混合より衝突耐性が大幅に高い）を使う。
 /// SGD ハイパーパラメータは信頼境界の外側から来る値ではなく（OWASP A03
@@ -692,9 +652,8 @@ fn fold_sgd_step_config_key(config: &SgdStepConfig) -> u64 {
 }
 
 /// `fill_resident_weight_grad` の weight tie／bias tie 双方から呼ばれる
-/// 共有ロジック（イシュー #1566。既存の weight 専用累積コード
-/// 〈`current_data[offset..end] += contribution_data`→再構築→
-/// `upload_into`〉を slot 非依存に切り出したもの）。`GradStaging::filled`
+/// 共有ロジック（`current_data[offset..end] += contribution_data`→再構築→
+/// `upload_into` を slot 非依存にしたもの）。`GradStaging::filled`
 /// は slot ごとに汎用のため、weight・bias のどちらの slot にも同一の
 /// 「現在値を 1 回 download → ホスト側で加算 → 1 回 upload_into」意味論
 /// が成立する（`docs/device-resident-update-design.md` 追補「同一
@@ -754,7 +713,7 @@ fn accumulate_into_resident_slot(
     Ok(())
 }
 
-/// bias slot 1 つ分の resident 書き込み（イシュー #1566）。呼び出し元
+/// bias slot 1 つ分の resident 書き込み。呼び出し元
 /// （`fill_resident_weight_grad` の weight-tie 分岐）が weight 側の
 /// tie 処理と対称に呼ぶ——weight tying が起きるモデル（同一 Linear を
 /// 複数回 forward する RNN 等）では、weight と同じ bias `Var` も
@@ -779,13 +738,12 @@ fn accumulate_into_resident_slot(
 /// 常に `staging.filled[bias.slot]` を今回の由来で更新して `Ok(true)`
 /// を返す（呼び出し元はこれを `outcome.bias_filled` として使う）。
 ///
-/// **呼び出し元契約（codex-review・Cursor Bugbot 指摘是正。PR #1566）**:
-/// 呼び出し元（`fill_resident_weight_grad` の tie 分岐・fresh 分岐の
-/// いずれも）は、`staging.filled[bias.slot]`（現在の `backward_serial`
-/// でフィルタ済み）が既に `Some`（＝ bias が今回の backward で既に
-/// resident 経由に統一されている）場合に限りこの関数を呼ぶ。bias が
-/// まだ resident 未充填（backend が bias 縮約に非対応、または今回が
-/// 真の初回）の場合は呼ばず `bias_filled: false` のまま返し、
+/// **呼び出し元契約**: 呼び出し元（`fill_resident_weight_grad` の tie 分岐・
+/// fresh 分岐のいずれも）は、`staging.filled[bias.slot]`（現在の
+/// `backward_serial` でフィルタ済み）が既に `Some`（＝ bias が今回の
+/// backward で既に resident 経由に統一されている）場合に限りこの関数を
+/// 呼ぶ。bias がまだ resident 未充填（backend が bias 縮約に非対応、または
+/// 今回が真の初回）の場合は呼ばず `bias_filled: false` のまま返し、
 /// `grad::vjp` の通常 `Gradients` 経由累積へ一本化する（さもないと
 /// 既にホスト側 `Gradients` へ積まれた寄与を検査なしに resident
 /// staging で上書きし、その寄与が `step()` から silently 失われる）。
@@ -857,8 +815,7 @@ impl ResidentResolver for DeviceParamStore {
         self.checked_resident_buffer(store_id, slot)
             .map_err(AutodiffError::Backend)
     }
-    /// `grad::vjp`（`Op::LinearResident` の VJP）から呼ばれる（イシュー
-    /// #1212・bias 対応はイシュー #1566）。`ops.
+    /// `grad::vjp`（`Op::LinearResident` の VJP）から呼ばれる。`ops.
     /// gemm_fp32_strict_into_with_bias_reduce_tracked`（`tensor-core`。
     /// 既定は weight のみ `gemm_fp32_strict_into_tracked` へ委譲し
     /// `bias_filled: false`）で d_weight を [`GradStaging`] の
@@ -966,16 +923,13 @@ impl ResidentResolver for DeviceParamStore {
             return Ok(none_outcome);
         };
 
-        // Bugbot 指摘（#1212）是正: `resident_grad_capability` が未確定
-        // （`None`）の間は、`gemm_fp32_strict_into` の対応可否が判明する
-        // 前に total_numel（全パラメータ分）サイズの永続 `grad_staging`
-        // バッファをいきなり確保しない。記述時点（#1212）は CUDA／Metal が
-        // `gemm_fp32_strict_into`（既定 `Unsupported`）に未対応で、確保だけ
-        // 成功してから直後に非対応と判明する組み合わせが現実に起きた。
-        // 現在は #1555・#1559 で両者とも実装済みだが、probe 方式は未対応の
-        // バックエンド（ROCm・Mock）向けに維持している。素朴に総サイズを先に確保すると、二度と
-        // 使われない全パラメータ分のデバイスバッファがストアの生存期間中
-        // 残り続けてしまう（未使用バッファのリーク相当）。
+        // `resident_grad_capability` が未確定（`None`）の間は、
+        // `gemm_fp32_strict_into` の対応可否が判明する前に total_numel
+        // （全パラメータ分）サイズの永続 `grad_staging` バッファを確保
+        // しない。未対応のバックエンド（ROCm・Mock 等。`gemm_fp32_strict_into`
+        // の既定は `Unsupported`）で、確保だけ成功してから直後に非対応と
+        // 判明すると、二度と使われない全パラメータ分のデバイスバッファが
+        // ストアの生存期間中残り続ける（未使用バッファのリーク相当）。
         //
         // 対策として、`mn`（このパラメータ 1 個分）サイズの小さな probe
         // バッファへ `gemm_fp32_strict_into` を試し、成否が判明してから
@@ -984,17 +938,17 @@ impl ResidentResolver for DeviceParamStore {
         // 場合に残るデバイス側の痕跡はない。成功時は 1 回分の GEMM
         // 計算が余分に走る（probe への書き込み＋後段の永続バッファへの
         // 再計算）が、ストア生存期間中に 1 度だけ発生する初期化コストで
-        // あり、対応可否が未確定の状態でストア全体分のメモリを無駄に
-        // 握り続けるより安全側と判断する。probe は weight のみで
-        // capability を確定する（bias 縮約の対応可否は weight とは独立
-        // だが、`bias` を `Some` のまま渡しても `gemm_fp32_strict_into_
-        // with_bias_reduce_tracked` の既定実装は `bias` を無視するだけで
-        // 安全に動くため、probe 段階で bias を試す必要はない）。
+        // あり、対応可否が未確定の状態でストア全体分のメモリを握り続ける
+        // より安全側と判断する。probe は weight のみで capability を確定
+        // する（bias 縮約の対応可否は weight とは独立だが、`bias` を `Some`
+        // のまま渡しても `gemm_fp32_strict_into_with_bias_reduce_tracked`
+        // の既定実装は `bias` を無視するだけで安全に動くため、probe 段階で
+        // bias を試す必要はない）。
         if self.resident_grad_capability.get().is_none() {
             let mn = expected_shape[0] * expected_shape[1];
             let mut probe = mem.alloc_zeroed(&[mn]).map_err(AutodiffError::Backend)?;
             // `_tracked` 版（`gemm_fp32_strict_into` ではなく）を使い
-            // `self.failure_token` を渡す（codex-review 指摘・PR #1556）:
+            // `self.failure_token` を渡す:
             // Metal の NT/TN encode-only 経路（`backend-metal::ops::
             // MetalBackendOps::gemm_fp32_strict_into` doc 参照）は
             // dispatch 登録直後に待たないため、`sgd_step_device_tracked`
@@ -1037,8 +991,8 @@ impl ResidentResolver for DeviceParamStore {
         // 上の分岐で `None` の場合は必ず `Some` を積んだため理論上到達
         // 可能なはずだが、`.expect()`（本番経路 panic）は
         // `.claude/rules/coding-rust.md`「本番経路で `unwrap()`/
-        // `expect()` を使わない」に反するため、型付きエラーへ変換する
-        // （codex-review 指摘 P1・#1212）。`RefCell` の外側から見て
+        // `expect()` を使わない」に反するため、型付きエラーへ変換する。
+        // `RefCell` の外側から見て
         // 不変条件違反であり、呼び出し元が復旧不能な内部矛盾のため
         // `InvalidArgument` で fail-closed に拒否する。
         let staging = staging_ref.as_mut().ok_or_else(|| {
@@ -1052,18 +1006,17 @@ impl ResidentResolver for DeviceParamStore {
         let current_serial = self.backward_serial.get();
         let same_serial_fill = staging.filled[slot].filter(|r| r.backward_serial == current_serial);
         if let Some(prev) = same_serial_fill {
-            // codex-review 指摘 P0 追加是正（#1212）: 累積条件を
-            // `backward_serial` の一致のみに頼ると、`snapshot_resident_
-            // params` が同一 tape 上（あるいは別 tape 上）に発行した
-            // 別の `Op::ResidentLeaf`（同じ store・slot を指すが
-            // `NodeId` は異なる）の寄与を、weight tying による正当な
+            // 累積条件を `backward_serial` の一致のみに頼ると、
+            // `snapshot_resident_params` が同一 tape 上（あるいは別 tape
+            // 上）に発行した別の `Op::ResidentLeaf`（同じ store・slot を指す
+            // が `NodeId` は異なる）の寄与を、weight tying による正当な
             // 再利用と区別できず誤って加算してしまう（モジュール冒頭・
             // [`ResidentFill`] doc 参照。同一 tape 上で
-            // `snapshot_resident_params` の葉と `register_resident_
-            // params` の葉の両方で forward→backward し loss を合算する
-            // と、逆順走査で登録葉の書き込みの後に snapshot 葉の寄与が
-            // 混入し、`step()` の `pending` 同一性検査をすり抜けて別の
-            // 葉の勾配でパラメータを誤更新しうる）。
+            // `snapshot_resident_params` の葉と `register_resident_params`
+            // の葉の両方で forward→backward し loss を合算すると、逆順走査で
+            // 登録葉の書き込みの後に snapshot 葉の寄与が混入し、`step()` の
+            // `pending` 同一性検査をすり抜けて別の葉の勾配でパラメータを
+            // 誤更新しうる）。
             //
             // 「同一 backward 内で同じ slot への 2 回目以降の寄与」を
             // 正当な weight tying 由来（accumulate してよい）と認める
@@ -1085,8 +1038,7 @@ impl ResidentResolver for DeviceParamStore {
                 )));
             }
             // 同一 backward 走査内で同じ slot（同一 `ResidentLeaf` weight）
-            // へ 2 回目以降の寄与が来たケース（codex-review 指摘 P1・
-            // #1212）: 同一 weight を複数の `linear_forward` で共有する
+            // へ 2 回目以降の寄与が来たケース: 同一 weight を複数の `linear_forward` で共有する
             // モデル（weight tying 等）では、各 `Op::LinearResident` の
             // VJP がこの関数を同じ slot に対して複数回呼ぶ。
             // `gemm_fp32_strict_into` 自体は「上書き契約」（`backend-cpu::
@@ -1137,7 +1089,7 @@ impl ResidentResolver for DeviceParamStore {
                 bias_filled: false,
             };
             if let (Some(b), Some(b_offset)) = (&bias, bias_offset) {
-                // codex-review・Cursor Bugbot 指摘是正（PR #1566）: bias
+                // bias
                 // 縮約が resident 経由で書けるか（backend が
                 // `gemm_fp32_strict_into_with_bias_reduce_tracked` の
                 // 融合ディスパッチで実際に bias を書いたか）は weight の
@@ -1172,7 +1124,6 @@ impl ResidentResolver for DeviceParamStore {
                         g,
                     )?;
                 } else {
-                    // codex-review 指摘 P1 是正（イシュー #1566）:
                     // ここで bias 寄与はホスト `Gradients` 経由へ回る
                     // （`outcome.bias_filled` は初期値 `false` のまま）。
                     // 同じ backward 走査中に別の（fresh 経路の）呼び出しが
@@ -1190,26 +1141,21 @@ impl ResidentResolver for DeviceParamStore {
         // 参照）。ここは永続 `grad_staging`（学習全体で使い回すバッファ）
         // への書き込みのため、トークン未登録による見落としの影響が
         // probe よりも大きい（`step()` の poison 検査まで気付けない）。
-        // イシュー #1566: `bias`／`bias_offset` が揃っている場合のみ
-        // bias 縮約も同一ディスパッチで試みる（`out` は同じ
-        // `staging.buf`。weight・bias 独立の非破壊拡張契約——
-        // `BackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked`
-        // doc 参照）。
+        // `bias`／`bias_offset` が揃っている場合のみ bias 縮約も同一
+        // ディスパッチで試みる（`out` は同じ `staging.buf`。weight・bias
+        // 独立の非破壊拡張契約——`BackendOps::gemm_fp32_strict_into_with_
+        // bias_reduce_tracked` doc 参照）。
         //
-        // codex-review 是正（PR #1566 レビュー指摘・weight フレッシュ／
-        // bias 既充填の非対称ケース）: 融合ディスパッチ（GPU カーネル
-        // `gemm_bias_grad_reduce_f32` の `out[gid] = acc;`・ホスト
-        // フォールバックの `upload_into` いずれも「上書き契約」）へ
-        // bias を渡すと、bias slot が既に**今回の backward 走査内**で
-        // 別の寄与（同一 bias を共有する別の weight からの `fresh` 経路
-        // 呼び出し等）で埋まっていた場合、その寄与を検査なしに上書き
-        // してしまう（weight 自身の tie 判定・`fill_bias_slot_via_
-        // host_reduce` のいずれもこの「weight は fresh だが bias slot
-        // は既に別由来で埋まっている」非対称ケースを検査していなかった
-        // ため見落とされていた）。bias slot がこの backward 走査内で
-        // 未充填の場合に限り融合ディスパッチへ bias を含め、既に
-        // 充填済みの場合は融合ディスパッチから bias を除外したうえで
-        // weight 書き込み成功後に [`fill_bias_slot_via_host_reduce`]
+        // 融合ディスパッチ（GPU カーネル `gemm_bias_grad_reduce_f32` の
+        // `out[gid] = acc;`・ホストフォールバックの `upload_into` いずれも
+        // 「上書き契約」）へ bias を渡すと、bias slot が既に**今回の
+        // backward 走査内**で別の寄与（同一 bias を共有する別の weight
+        // からの `fresh` 経路呼び出し等）で埋まっていた場合、その寄与を
+        // 検査なしに上書きしてしまう（weight は fresh だが bias slot は
+        // 既に別由来で埋まっている非対称ケース）。そこで bias slot が
+        // この backward 走査内で未充填の場合に限り融合ディスパッチへ bias
+        // を含め、既に充填済みの場合は融合ディスパッチから bias を除外した
+        // うえで weight 書き込み成功後に [`fill_bias_slot_via_host_reduce`]
         // （tie 判定・累積・由来不一致時の fail-closed 拒否を一本化した
         // 共有ロジック）へ委譲する。
         let bias_slot_prefilled = bias.as_ref().is_some_and(|b| {
@@ -1217,7 +1163,7 @@ impl ResidentResolver for DeviceParamStore {
                 .filter(|r| r.backward_serial == current_serial)
                 .is_some()
         });
-        // codex-review 指摘 P1 是正（イシュー #1566）: bias slot が
+        // bias slot が
         // この backward 走査中に既に host route（`Gradients` 経由）へ
         // 回ったことがあるなら（`GradStaging::bias_host_routed` doc
         // 参照）、`filled` 側がまだ空でも「初回」と誤認して resident
@@ -1350,8 +1296,8 @@ fn is_split_activation(act: Activation) -> bool {
     )
 }
 
-/// `predict_device_chain_core` の末尾処理（イシュー #4376 の PR #4470 レビュー指摘）。
-/// `Logits` は従来どおり最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
+/// `predict_device_chain_core` の末尾処理。
+/// `Logits` は最終出力を D2H する（`predict_device_chain*`）。`Loss` は最終出力（logits）から
 /// デバイス上で損失スカラーを求め、loss（と `want_classes` のときだけ**デバイス上で求めた予測クラス
 /// `[m]`**）を 1 回の `download_many`（待ち 1）で取り出す。logits `[m, C]` 全体はホストへ転送しない
 /// （転送量は C に比例しない）。fit の検証（`fit_on` の val_loss・metrics）が使う読み取り専用の経路で、
@@ -1506,8 +1452,8 @@ impl DeviceParamStore {
         self.device
     }
 
-    /// 新しい `PendingForward` へ払い出す世代番号を採番する（codex-review
-    /// 追加是正・イシュー #1212）。`register_resident_params`／
+    /// 新しい `PendingForward` へ払い出す世代番号を採番する。
+    /// `register_resident_params`／
     /// `register_resident_leaves`（非推奨版）が呼ばれるたびに 1 回だけ
     /// 呼ぶ（`next_pending_generation` doc 参照）。`wrapping_add` を使う
     /// 理由は `backward_serial`（同モジュール）と同じ: 現実的な呼び出し
@@ -1559,14 +1505,10 @@ impl DeviceParamStore {
 
     /// 連結バッファを **1 回だけ** ダウンロードし、`layout` に従って
     /// 元の shape ごとの `Tensor<f32>` 列（登録順）へ分割する
-    /// （`sync_to_host` が使う。#1023 で連結バッファ化した際に、
-    /// パラメータごとに download を繰り返していた旧実装から切り出した。
-    /// 「R3」設計〈モジュール冒頭「パラメータ横断の単一連結バッファ化」
-    /// 参照〉により `register_resident_params`／
+    /// （`sync_to_host` が使う。`register_resident_params`／
     /// `snapshot_resident_params` は forward 用の葉登録に本メソッドを
-    /// 使わなくなった——それらは download を伴わない
-    /// `Self::checked_resident_buffer` 経由の [`DeviceBufferView`] を
-    /// 使う）。`mem` は呼び出し元が `check_device` 済みの
+    /// 使わず、download を伴わない `Self::checked_resident_buffer` 経由の
+    /// [`DeviceBufferView`] を使う）。`mem` は呼び出し元が `check_device` 済みの
     /// `tape.ops().memory_ops()` を渡す契約。
     fn download_split(&self, mem: &dyn MemoryOps) -> Result<Vec<Tensor<f32>>, BackendError> {
         let flat = mem.download(&self.params)?;
@@ -1586,15 +1528,14 @@ impl DeviceParamStore {
     /// 今回の backward で `ResidentResolver::fill_resident_weight_grad`
     /// がデバイス常駐のまま新鮮に直接書き込んだかどうかを判定する
     /// （鮮度検査＋同一性検査）。`step()`（更新フェーズの分岐）と
-    /// `resident_grads_to_host`／`param_grads_to_host`（イシュー
-    /// #1479・ホスト読み出し公開 API）が同一の判定ロジックを共有する
-    /// ための抽出（`.claude/rules/security.md` A08「判定ロジックの
-    /// 二重管理・ドリフト防止」）。
+    /// `resident_grads_to_host`／`param_grads_to_host`（ホスト読み出し
+    /// 公開 API）が同一の判定ロジックを共有するための抽出
+    /// （`.claude/rules/security.md` A08「判定ロジックの二重管理・
+    /// ドリフト防止」）。
     ///
-    /// 判定の根拠（codex-review 指摘 P0・イシュー #1212）:
-    /// `staging.filled[i] == Some(current_serial)` だけでは「このストア
-    /// 自身の状態」しか見ておらず、呼び出し元が渡した `grads` 引数が
-    /// その状態を生んだ backward 呼び出しの戻り値であることを検証
+    /// 判定の根拠: `staging.filled[i] == Some(current_serial)` だけでは
+    /// 「このストア自身の状態」しか見ておらず、呼び出し元が渡した `grads`
+    /// 引数がその状態を生んだ backward 呼び出しの戻り値であることを検証
     /// できない（全パラメータが resident 化されたモデルでは以降
     /// `grads.get()` が一度も呼ばれないため、別 `Tape`／別
     /// `DeviceParamStore`／古い backward 呼び出しに由来する `grads` を
@@ -1611,8 +1552,7 @@ impl DeviceParamStore {
     /// doc 参照）。
     ///
     /// さらに slot ごとに記録済みの由来（`tape_id`／`epoch`／
-    /// `node_id`）を現在の `pending` の対応する葉と突き合わせる
-    /// （codex-review 指摘 P0 追加是正・イシュー #1212）:
+    /// `node_id`）を現在の `pending` の対応する葉と突き合わせる:
     /// `DeviceParamStore::snapshot_resident_params` は `pending` を
     /// 変更せずに新しい `Op::ResidentLeaf` を発行できるため、別
     /// テープ・別 snapshot 呼び出しの葉で backward しても
@@ -1713,36 +1653,27 @@ impl DeviceParamStore {
 
     /// forward 用: 現在デバイス上にある各パラメータを `tape` の
     /// `Op::ResidentLeaf` ノードとして**毎回新規登録**し（`tape.
-    /// push_resident_leaf(...)`。ホストへの download を伴わない。本
-    /// イシュー #1022 の中核）、`step()` が消費するまで
-    /// [`BackendError::PendingForwardUnconsumed`] で以後の再登録を拒否する
-    /// （モジュール冒頭「状態機械」参照）。
+    /// push_resident_leaf(...)`。ホストへの download を伴わない）、
+    /// `step()` が消費するまで [`BackendError::PendingForwardUnconsumed`]
+    /// で以後の再登録を拒否する（モジュール冒頭「状態機械」参照）。
     ///
-    /// **#1022 による変更**: 旧実装（`register_resident_params`。現在は
-    /// `#[deprecated]`）は `mem.download(buf)` でホストへ落としてから
-    /// `tape.var(&tensor)`（`Op::Leaf`）に登録していた（設計文書 §3.3b が
-    /// 「本段階で残る転送」と明記していたもの）。本メソッドはこの
-    /// download を排除し、代わりに `Op::ResidentLeaf`（ホスト値を持たない
-    /// テープノード）を登録して不透明型 [`ResidentLeaf`] を返す（`Var` を
-    /// 返さない理由は同型の doc 参照）。呼び出し元は返った `ResidentLeaf`
-    /// を [`Self::linear_forward`] へ渡して forward する。
+    /// ホスト値を持たないテープノード `Op::ResidentLeaf` を登録して不透明型
+    /// [`ResidentLeaf`] を返す（`Var` を返さない理由は同型の doc 参照）。
+    /// 呼び出し元は返った `ResidentLeaf` を [`Self::linear_forward`] へ
+    /// 渡して forward する。
     ///
-    /// **#1023「R3」による変更**: `DeviceParamStore` はパラメータを
-    /// 個別の `DeviceBuffer` としてではなく単一の連結バッファ
-    /// （`self.params`）として保持するため、各パラメータは `self.layout`
-    /// の添字（`slot`）で識別する。`shape` は `layout[slot].shape` から
-    /// 取得し、実際のバッファ範囲（オフセット）へのアクセスは
-    /// forward 時（[`Self::linear_forward`]）に
-    /// `Self::checked_resident_buffer` が解決する。
+    /// `DeviceParamStore` はパラメータを単一の連結バッファ（`self.params`）
+    /// として保持するため、各パラメータは `self.layout` の添字（`slot`）で
+    /// 識別する。`shape` は `layout[slot].shape` から取得し、実際のバッファ
+    /// 範囲（オフセット）へのアクセスは forward 時（[`Self::linear_forward`]）
+    /// に `Self::checked_resident_buffer` が解決する。
     ///
-    /// **命名（codex-review PR #1059 P1 是正）**: `DeviceParamStore` は
-    /// `facade` の公開 API（crates.io `fandhe-ai` 0.4.0 で公開済み。
-    /// `crates/facade/src/lib.rs` の再エクスポート）であり、旧
-    /// `register_resident_params`（`Result<Vec<Var<'t>>, _>` を返す）の
-    /// 戻り型を本メソッドへ直接差し替えると SemVer 破壊的変更になる。
-    /// そのため常駐 forward（D2H を伴わない）経路は新規メソッド名
-    /// `register_resident_params` として追加し、旧名はホスト
-    /// download を伴う旧挙動のまま `#[deprecated]` として維持する
+    /// **命名**: `DeviceParamStore` は `facade` の公開 API（crates.io
+    /// `fandhe-ai` 0.4.0 で公開済み。`crates/facade/src/lib.rs` の
+    /// 再エクスポート）で、旧 `register_resident_params`（`Result<Vec<Var<'t>>,
+    /// _>` を返す）の戻り型を差し替えると SemVer 破壊的変更になる。そのため
+    /// 常駐 forward（D2H を伴わない）経路は新規メソッドとして追加し、旧名は
+    /// ホスト download を伴う旧挙動のまま `#[deprecated]` として維持する
     /// （下記 [`Self::register_resident_params`] 参照）。
     ///
     /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade にストア単独の入口はない。`fandhe_ai::compat::Sequential::forward_resident` が内部で消費する。対応表は [`DeviceParamStore`] の型 doc を参照。
@@ -1815,19 +1746,15 @@ impl DeviceParamStore {
     /// パラメータをホストへ **`download` してから**（D2H を伴う）
     /// `tape.var(&tensor)`（`Op::Leaf`）へ登録し、`step()` が消費するまで
     /// [`BackendError::PendingForwardUnconsumed`] で以後の再登録を拒否する
-    /// （モジュール冒頭「状態機械」参照。イシュー #1022 以前の挙動を
-    /// そのまま維持する）。
+    /// （モジュール冒頭「状態機械」参照）。
     ///
-    /// **非推奨の理由（codex-review PR #1059 P1 是正）**: `DeviceParamStore`
-    /// は `facade` の公開 API（crates.io `fandhe-ai` 0.4.0 で公開済み）
-    /// であり、本メソッドの戻り型 `Result<Vec<Var<'t>>, BackendError>` は
-    /// SemVer 契約の一部である。イシュー #1022 の D2H 排除（forward の
-    /// たびに weight/bias をホストへ download しない）を導入する際、
-    /// 戻り型を非破壊に変更できなかったため（`Var<'t>` と
-    /// `ResidentLeaf<'t>` は異なる型）、D2H を伴わない新経路は
-    /// [`Self::register_resident_params`] という別名で追加し、本メソッド
-    /// は旧シグネチャ・旧挙動（download を伴う）のまま維持して既存
-    /// 呼び出し元の互換性を壊さない。新規コードは
+    /// **非推奨の理由**: `DeviceParamStore` は `facade` の公開 API
+    /// （crates.io `fandhe-ai` 0.4.0 で公開済み）であり、本メソッドの
+    /// 戻り型 `Result<Vec<Var<'t>>, BackendError>` は SemVer 契約の一部。
+    /// D2H を伴わない新経路は戻り型を非破壊に変更できなかった
+    /// （`Var<'t>` と `ResidentLeaf<'t>` は異なる型）ため
+    /// [`Self::register_resident_params`] という別名で追加し、本メソッドは
+    /// 旧シグネチャ・旧挙動（download を伴う）のまま維持する。新規コードは
     /// [`Self::register_resident_params`]（`ResidentLeaf` を
     /// [`Self::linear_forward`] へ渡す設計）を使うこと。
     ///
@@ -1854,7 +1781,7 @@ impl DeviceParamStore {
             )
         })?;
         let tensors = self.download_split(mem)?;
-        // Cursor Bugbot 指摘（PR #1057）対応: `download` 呼び出し中に
+        // `download` 呼び出し中に
         // 別スレッドが先に `synchronize` して GPU fault を検出し
         // `failure_token` をセットした場合、この関数冒頭の
         // `check_not_poisoned` はその発生前に通過済みのため見逃す
@@ -1906,8 +1833,7 @@ impl DeviceParamStore {
             )
         })?;
         let tensors = self.download_split(mem)?;
-        // `register_resident_leaves`（非推奨版）と同じレース（Cursor
-        // Bugbot 指摘・PR #1057）への対処: `download` の間に別スレッドが
+        // `register_resident_leaves`（非推奨版）と同じレースへの対処: `download` の間に別スレッドが
         // GPU fault を検出し `failure_token` を設定した可能性があるため、
         // 返却直前に再検査する。
         self.check_not_poisoned()?;
@@ -1949,23 +1875,22 @@ impl DeviceParamStore {
     /// forward 用: `weight`（・`bias`）をデバイス常駐のまま
     /// `BackendOps::gemm_resident_rhs`（`tensor-core`）へ渡し、
     /// `y = input.matmul(weight) (+ bias)` を計算してテープへ
-    /// `Op::LinearResident` として記録する（イシュー #1022 の中核・
-    /// #1023「R3」で連結バッファ内のオフセットビュー経由に変更）。
+    /// `Op::LinearResident` として記録する（連結バッファ内のオフセット
+    /// ビュー経由）。
     ///
-    /// `input`（活性化値）はホスト常駐のまま渡してよい（本イシューが
-    /// 排除する D2H は weight／bias のものに限る。§1.2 の解釈）。
+    /// `input`（活性化値）はホスト常駐のまま渡してよい（排除する D2H は
+    /// weight／bias のものに限る）。
     /// `weight`／`bias` はいずれも `self`（同一 `DeviceParamStore`）が
     /// **同じ `tape` に対して** [`Self::register_resident_params`]／
     /// [`Self::snapshot_resident_params`] で返した [`ResidentLeaf`] で
     /// なければならない（`Self::checked_resident_buffer` が
     /// `store_id`／`slot` を検証し、本メソッドが `tape_id` を検証する。
-    /// イシュー #1022 P1 是正: ライフタイム `'t` のみでは `Tape` の
-    /// 同一性を保証しないため、`store_id`／`slot` の検証だけでは
-    /// 「別の `Tape` 上で発行された同じストアの葉」を通してしまう
-    /// 抜け穴があった。`grad::vjp` の `Op::LinearResident` 分岐が
-    /// `nodes[weight.0]` を当該 `tape` の `nodes` に対して引くため、
+    /// ライフタイム `'t` のみでは `Tape` の同一性を保証しないため、
+    /// `store_id`／`slot` の検証だけでは「別の `Tape` 上で発行された同じ
+    /// ストアの葉」を通してしまう。`grad::vjp` の `Op::LinearResident` 分岐
+    /// が `nodes[weight.0]` を当該 `tape` の `nodes` に対して引くため、
     /// 別テープのノード ID が混入すると範囲外添字・無関係ノード誤読の
-    /// 余地がある。ここで fail-closed に拒否することで、`grad.rs` 側の
+    /// 余地がある。ここで fail-closed に拒否し、`grad.rs` 側の
     /// `nodes.get(...)` 検査と合わせた縦深防御とする）。
     ///
     /// `bias` は `Some` の場合 `[n]`（`weight` の列数）への厳密一致のみ
@@ -2067,13 +1992,11 @@ impl DeviceParamStore {
 
     /// 推論 forward チェーン（`Linear`〈＋`ReLU` 融合〉の連なり）を、
     /// 入力側 `upload` 1 回・出力側 `download` 1 回のみに同期点を集約して
-    /// 計算する（`docs/inference-chain-single-sync-design.md`。イシュー
-    /// #1688・親 #1581／#1580）。層ごとに `BackendOps::
-    /// linear_forward_device_tracked`（`a`／`w`／`bias`／戻り値すべて
-    /// [`DeviceBuffer`] 常駐）を呼び、層境界ごとの D2H／H2D を発生させ
-    /// ない（`linear_forward_with_activation` はホスト `Tensor` を
-    /// 返すため層ごとに同期点が生じる。本メソッドはその固定費を
-    /// 除去する経路）。
+    /// 計算する（`docs/inference-chain-single-sync-design.md`）。層ごとに
+    /// `BackendOps::linear_forward_device_tracked`（`a`／`w`／`bias`／戻り値
+    /// すべて [`DeviceBuffer`] 常駐）を呼び、層境界ごとの D2H／H2D を発生
+    /// させない（`linear_forward_with_activation` はホスト `Tensor` を返す
+    /// ため層ごとに同期点が生じる）。
     ///
     /// `steps` の各要素は `(weight, bias, act)` で、`weight`／`bias` は
     /// `self` が同じ `tape` に対して発行した [`ResidentLeaf`] でなければ
@@ -2437,7 +2360,7 @@ impl DeviceParamStore {
                     &self.failure_token,
                 )?,
             };
-            // 再利用能力の事前判定（Codex 指摘）: 初回は再利用バッファが無く `_into` を呼ばないため、
+            // 再利用能力の事前判定: 初回は再利用バッファが無く `_into` を呼ばないため、
             // 非対応バックエンド（CPU・Metal）を検出できず全層の出力を蓄積してしまう。
             // 未確認の間だけ、確保済みの出力へ `_into` を 1 回試して能力を確定する
             // （同じ結果の上書き。以後は `chain_scratch_probed` で省略）。
@@ -2595,9 +2518,9 @@ impl DeviceParamStore {
     }
 
     /// `loss` から逆伝播し、常駐 weight／bias（`Op::ResidentLeaf`・
-    /// `Op::LinearResident`）を含むグラフの勾配を計算する（イシュー
-    /// #1022）。`self` を `ResidentResolver` として `tape.
-    /// backward_with_resident` へ渡す薄いラッパー。
+    /// `Op::LinearResident`）を含むグラフの勾配を計算する。`self` を
+    /// `ResidentResolver` として `tape.backward_with_resident` へ渡す
+    /// 薄いラッパー。
     ///
     /// **素の `tape.backward(loss)` との違い**: `Op::LinearResident` の
     /// VJP は weight のデバイスバッファ範囲を解決する手段
@@ -2606,15 +2529,14 @@ impl DeviceParamStore {
     /// LinearResident` doc 参照）。`Sequential::forward_resident` で
     /// forward したグラフは必ず本メソッドで backward すること。
     ///
-    /// イシュー #3246: 入力が `requires_grad=false`（`Tape::var_no_grad`・
-    /// `Var::detach` と、それらだけを祖先に持つ view・elementwise）の
-    /// `Op::LinearResident` は d_input の GEMM を実行しない。その入力に対する
-    /// `Gradients::get` は従来どおり `Err(GradientTrackingDisabled)`。
-    /// `Tape::var` で登録した入力は従来どおり d_input を計算する
-    /// （`docs/autodiff-nograd-leaf-dinput-skip-decision.md`）。
+    /// 入力が `requires_grad=false`（`Tape::var_no_grad`・`Var::detach` と、
+    /// それらだけを祖先に持つ view・elementwise）の `Op::LinearResident` は
+    /// d_input の GEMM を実行しない。その入力に対する `Gradients::get` は
+    /// `Err(GradientTrackingDisabled)`。`Tape::var` で登録した入力は d_input
+    /// を計算する（`docs/autodiff-nograd-leaf-dinput-skip-decision.md`）。
     ///
-    /// イシュー #1212: 走査開始前に `backward_serial` をインクリメント
-    /// する（`GradStaging::filled` の鮮度検査の基準値。`fill_resident_
+    /// 走査開始前に `backward_serial` をインクリメントする
+    /// （`GradStaging::filled` の鮮度検査の基準値。`fill_resident_
     /// weight_grad` が今回の走査中に書き込む値と、後続 `step()` が
     /// 期待する値を一致させるため、逆伝播の副作用より前に確定させる）。
     ///
@@ -2712,13 +2634,12 @@ impl DeviceParamStore {
             return Err(BackendError::TapeMismatch);
         }
 
-        // 状態種別ガード（イシュー #2175 codex-review 指摘対応）:
-        // `step_rmsprop`／`step_adagrad`／`step_lamb` は成功時にそれぞれ
-        // `rmsprop_state`／`adagrad_state`／`lamb_state` を確定するが、
-        // 本 `step()`（SGD）はそれらの状態を検査せず、同じストアで次に
-        // SGD を実行できてしまっていた（`docs/device-resident-update-
+        // 状態種別ガード: `step_rmsprop`／`step_adagrad`／`step_lamb` は
+        // 成功時にそれぞれ `rmsprop_state`／`adagrad_state`／`lamb_state` を
+        // 確定する。本 `step()`（SGD）がそれらの状態を検査せず同じストアで
+        // SGD を実行すると、`docs/device-resident-update-
         // design.md` §「状態種別ガード」が定める「SGD・Adam 系・
-        // RmsProp・Adagrad・LAMB は互いに排他的」契約に違反）。Adam 系の
+        // RmsProp・Adagrad・LAMB は互いに排他的」契約に違反する。Adam 系の
         // みは既存契約（`sgd_used` doc コメント「Adam 使用後に `step()`
         // を呼ぶこと自体は独立の SGD として動作する」）により意図的に
         // 例外のため、ここでは含めない。RmsProp／Adagrad／LAMB の 3
@@ -2819,16 +2740,12 @@ impl DeviceParamStore {
         // `Sgd::step` にはこの経路自体が存在しない）。途中で無効化する
         // 場合も既存 velocity を握ったまま無視することになり、後で
         // 再度有効化した際の意味が不定になるため同様に拒否する。
-        // Cursor Bugbot 指摘対応（PR #2002 レビュー是正）: この一貫性
-        // 検査は「SGD（`step()`）が過去に実際に使われたか」
-        // （`self.sgd_used`）を条件とし、`self.step_count` を条件に
-        // しない。`step_count` は `step_adam_impl` とも共有
-        // インクリメントされるため、Adam のみを使ってきたストアへの
-        // 最初の `step()` 呼び出しでは `step_count > 0` でも
-        // `velocity` が未確保（`momentum_state_exists == false`）なのが
-        // 正常であり、これは「mid-training でのモメンタム構成変更」
-        // ではなく「SGD としての正真正銘の初回呼び出し」である
-        // （`step_adam_impl` doc コメント「状態種別ガード」節参照）。
+        // 条件は `self.sgd_used`（SGD〈`step()`〉が過去に実際に使われたか）
+        // で、`self.step_count` ではない。`step_count` は `step_adam_impl`
+        // とも共有でインクリメントされ、Adam のみを使ってきたストアへの
+        // 最初の `step()` では `step_count > 0` でも `velocity` 未確保
+        // （`momentum_state_exists == false`）が正常（SGD としての初回
+        // 呼び出し。`step_adam_impl` doc コメント「状態種別ガード」節参照）。
         let momentum_state_exists = self.velocity.is_some();
         if self.sgd_used && momentum_state_exists != use_momentum {
             return Err(BackendError::InvalidArgument(format!(
@@ -2868,21 +2785,16 @@ impl DeviceParamStore {
         // `pending` を消費する（以降のエラーは `poisoned` 遷移で `pending`
         // の意味自体が失われるため、これより手前で `take()` しない）。
         //
-        // **一過性の capture 競合からの回復（codex-review P2 指摘対応・
-        // PR #1390 是正）**: `take()` の戻り値を `pending_backup` として
-        // 保持しておく。以降 `BackendError::DeviceContextCaptureInProgress`
-        // （一過性の別スレッド capture 競合。`poisoned` へ遷移させない
-        // 各分岐。下記コメント参照）を検出した早期 return では、
-        // `self.pending = pending_backup` で登録を復元してから返す。
-        // 復元しないと、まだどのデバイスバッファも変更していない段階の
-        // 一過性エラーであっても `pending`（forward で登録済みの葉ノード
-        // 集合）が失われ、呼び出し元が次回 `step()` を再試行しても
-        // `PendingForwardUnconsumed` とは異なる形で登録情報が消えたまま
-        // 拒否される（本来「再試行すれば通常は解消する」契約〈上記
-        // `graph_capture_available` 分岐コメント参照〉が守られない）。
-        // `poisoned` へ遷移する分岐（＝恒久的失敗）では `pending_backup`
-        // を復元せず破棄する（`poisoned` 後は `pending` の意味自体が
-        // 失われる契約は不変）。
+        // 一過性の capture 競合（`BackendError::DeviceContextCaptureInProgress`。
+        // `poisoned` へ遷移させない各分岐。下記コメント参照）を検出した早期
+        // return では、`take()` の戻り値 `pending_backup` を `self.pending`
+        // へ復元してから返す。復元しないと、まだどのデバイスバッファも変更
+        // していない段階の一過性エラーでも forward で登録済みの葉ノード集合が
+        // 失われ、再試行しても登録情報が消えたまま拒否される（「再試行すれば
+        // 通常は解消する」契約〈上記 `graph_capture_available` 分岐コメント
+        // 参照〉が守られない）。`poisoned` へ遷移する分岐（恒久的失敗）では
+        // 復元せず破棄する（`poisoned` 後は `pending` の意味自体が失われる
+        // 契約は不変）。
         let pending_backup = self.pending.take();
 
         // ② 更新フェーズ（#1023・イシュー #1212 で分岐追加）:
@@ -2941,7 +2853,7 @@ impl DeviceParamStore {
                 && self.total_numel > 0
                 && match ops.captured_segment_key(&[], config_key) {
                     Ok(maybe_key) => maybe_key.is_some(),
-                    // Cursor Bugbot 指摘対応（PR #1390 是正）: `DeviceContextCaptureInProgress`
+                    // `DeviceContextCaptureInProgress`
                     // は同一 ordinal を別スレッドが CUDA Graph capture 中
                     // であることを示す**一過性の競合**（`tensor-core::
                     // device::BackendError::DeviceContextCaptureInProgress`
@@ -2984,7 +2896,6 @@ impl DeviceParamStore {
                                 bias_host_routed: vec![None; vars.len()],
                             });
                         }
-                        // codex-review P1 指摘対応（PR #1390 是正）:
                         // `DeviceContextCaptureInProgress`（一過性の別
                         // スレッド capture 競合）は恒久的失敗ではない
                         // ため `poisoned` へ遷移させない（`captured_
@@ -3027,7 +2938,7 @@ impl DeviceParamStore {
                     }
                 };
                 if let Err(e) = mem.upload_into(&grad_tensor, &mut staging.buf, 0) {
-                    // codex-review P1 指摘対応（PR #1390 是正）: 直前の
+                    // 直前の
                     // `mem.alloc_zeroed` 分岐と同じ理由（`staging.buf`
                     // への upload はまだ `self.params`／`self.velocity` を
                     // 変更しないため、一過性の capture 競合は恒久的失敗
@@ -3071,8 +2982,7 @@ impl DeviceParamStore {
                             // enabled` を呼ぶ運用は通常想定しないが、
                             // fail-closed に拒否する）。
                             //
-                            // codex-review P2 指摘対応（PR #1390 再々
-                            // 修正）: このガード自身の直前のコメント
+                            // このガード自身の直前のコメント
                             // 「この区間はまだどのデバイスバッファも
                             // 変更していない」は本分岐にも同様に成立する
                             // （`key` 導出前の早期 return）。すぐ下の
@@ -3090,7 +3000,7 @@ impl DeviceParamStore {
                                     .to_string(),
                             ));
                         }
-                        // Cursor Bugbot 指摘対応（PR #1390 是正）: 直前の
+                        // 直前の
                         // 安価な問い合わせ（上記）と同じ理由で、
                         // `DeviceContextCaptureInProgress`（一過性の別
                         // スレッド capture 競合）は恒久的失敗ではないため
@@ -3101,7 +3011,6 @@ impl DeviceParamStore {
                         // 失敗させても、ストア自体は次回 `step()` で
                         // 引き続き使用できる。
                         Err(e @ BackendError::DeviceContextCaptureInProgress { .. }) => {
-                            // codex-review P2 指摘対応（PR #1390 是正）:
                             // `pending`（forward で登録済みの葉ノード
                             // 集合）も復元し、呼び出し元が次回 `step()`
                             // を再試行できるようにする（`pending_backup`
@@ -3121,15 +3030,11 @@ impl DeviceParamStore {
                 // `&staging.buf`／（`use_momentum` 時のみ）
                 // `self.velocity.as_ref()`）と**同一の対象・同一の
                 // velocity 有無判定**で渡す（`BackendOps::
-                // run_captured_sgd_step_segment` トレイト doc コメント・
-                // codex-review P0 指摘対応）。旧稿はここで `resources` +
-                // 任意クロージャ `body` を組み立てていたが、`body` が
-                // `resources` に含まれない外部バッファへ触れる抜け道
-                // （トレイト doc コメント参照）と、`split_first_mut` の
-                // `.expect()` 2 箇所（本番経路 panic。codex-review P1
-                // 指摘）を持っていた。本トレイトメソッドは `param`／
-                // `grad`／`velocity` を直接引数として受け取り、クロージャ
-                // を要求しないため、いずれの問題も型ごと解消される。
+                // run_captured_sgd_step_segment` トレイト doc コメント参照）。
+                // 本トレイトメソッドは `param`／`grad`／`velocity` を直接
+                // 引数として受け取りクロージャを要求しないため、`resources`
+                // に含まれない外部バッファへ触れる抜け道や本番経路 panic
+                // （`split_first_mut` の `.expect()`）が型ごと存在しない。
                 let velocity_ref = if use_momentum {
                     self.velocity.as_mut()
                 } else {
@@ -3143,7 +3048,6 @@ impl DeviceParamStore {
                     &step_config,
                     &self.failure_token,
                 ) {
-                    // codex-review P1 指摘対応（PR #1390 是正）:
                     // `ops.rs::CudaBackendOps::run_captured_sgd_step_segment`
                     // は世代収集（host-only）→ `begin_driver_call`（poison／
                     // 世代検査）→ アドレス再検証、の順に固定されており
@@ -3174,7 +3078,7 @@ impl DeviceParamStore {
                 };
                 let grad_buf = match mem.upload(&grad_tensor) {
                     Ok(buf) => buf,
-                    // codex-review P1 指摘対応（PR #1390 是正）: `mem.upload`
+                    // `mem.upload`
                     // はまだ `self.params`／`self.velocity` を変更しない
                     // 新規バッファ確保・転送のため、graph capture 経路の
                     // 同型分岐と同じ理由で一過性の capture 競合を
@@ -3211,7 +3115,7 @@ impl DeviceParamStore {
                     ),
                 };
                 if let Err(e) = step_result {
-                    // codex-review P1 指摘対応（PR #1390 是正）: デフォルト
+                    // デフォルト
                     // 実装（CPU／CUDA）は `sgd_step_device` へそのまま
                     // 委譲する（本関数コメント「デフォルト実装」参照）が、
                     // CUDA 実装は `run_captured_sgd_step_segment` と同じ
@@ -3235,7 +3139,7 @@ impl DeviceParamStore {
             let mut staging_ref = self.grad_staging.borrow_mut();
             // `.expect()`（本番経路 panic）は `.claude/rules/coding-rust.md`
             // 「本番経路で `unwrap()`/`expect()` を使わない」に反するため、
-            // 型付きエラーへ変換する（codex-review 指摘 P1・#1212）。
+            // 型付きエラーへ変換する。
             // `any_resident == true` は `fill_resident_weight_grad` が
             // 少なくとも 1 回 `staging_ref` を `Some` へ初期化したことを
             // 含意する理論上の不変条件だが、`RefCell` の外側から見て
@@ -3458,8 +3362,7 @@ impl DeviceParamStore {
     /// [`Self::step_adam`]／[`Self::step_adamw`] の共有実装。構造は
     /// `step()`（SGD）の「①事前検証フェーズ→②更新フェーズ」を踏襲する
     /// が、CUDA Graph capture（`captured_segment_key`／
-    /// `run_captured_sgd_step_segment` 相当）は持たない（本イシューの
-    /// スコープ外。実装計画 §8）。
+    /// `run_captured_sgd_step_segment` 相当）は持たない。
     ///
     /// # 状態種別ガード
     /// 初回呼び出しで `kind`／`beta1`／`beta2`／`eps`／`weight_decay`・
@@ -3467,13 +3370,12 @@ impl DeviceParamStore {
     /// （`lr` のみ可変。`AdamW::set_lr` と同じ意味論）。また、このストア
     /// が一度でも `step()`（SGD。`self.sgd_used == true`）で使われた
     /// ことがある場合は、以後の Adam 系呼び出しを `self.adam_state` の
-    /// 有無・内容に関わらず常に拒否する（codex-review・Cursor Bugbot
-    /// 指摘対応〈PR #2002 レビュー是正〉。Adam→SGD→Adam の順で呼び出す
+    /// 有無・内容に関わらず常に拒否する（Adam→SGD→Adam の順で呼び出す
     /// と `adam_state` が既に確定済みのため素通りし、`step()` による
     /// 更新後のパラメータへ SGD 実行前の古い `m`／`v`／`beta_pow_t` を
     /// 再適用してしまう不整合を防ぐ）。逆方向——Adam 使用後に `step()`
-    /// を呼ぶこと自体は `step()` 側を変更しない方針〈実装計画 §2.3〉の
-    /// ため、本メソッド側では検査しない。`step()` は
+    /// を呼ぶこと自体は `step()` 側を変更しない方針のため、本メソッド側
+    /// では検査しない。`step()` は
     /// `self.velocity`／`self.sgd_used` のみを見て動作し、`adam_m`／
     /// `adam_v`／`adam_state` の存在を検査しないため、呼び出し自体は
     /// 成功するが `m`／`v` は更新されない（SGD として独立に動作する）。
@@ -3664,7 +3566,6 @@ impl DeviceParamStore {
                 ),
             };
             if let Err(e) = step_result {
-                // Cursor Bugbot 指摘対応（PR #2002 レビュー是正）:
                 // `DeviceContextCaptureInProgress`（一過性の別スレッド
                 // capture 競合）に加え、`BackendError::Unsupported` も
                 // 恒久的失敗として扱わない。`BackendOps::adam_step_
@@ -3731,8 +3632,7 @@ impl DeviceParamStore {
                 ),
             };
             if let Err(e) = step_result {
-                // 直前の `!any_resident` 分岐と同じ理由（Cursor Bugbot
-                // 指摘対応・PR #2002 レビュー是正）: `DeviceContext
+                // 直前の `!any_resident` 分岐と同じ理由: `DeviceContext
                 // CaptureInProgress`・`Unsupported` はいずれも
                 // `self.params`／`m`／`v` を変更しない恒久的失敗では
                 // ない no-op 失敗のため `poisoned` へ遷移させない。
@@ -4340,10 +4240,9 @@ impl DeviceParamStore {
         Ok(())
     }
 
-    /// デバイス常駐パラメータへ LAMB の 1 step を適用する（イシュー
-    /// #2175）。`step_adam_impl` と同じ構造を踏襲するが、layer-wise
-    /// trust ratio のため `segment_numels`（`self.layout` から導出）を
-    /// カーネルへ渡す点が異なる。
+    /// デバイス常駐パラメータへ LAMB の 1 step を適用する。`step_adam_impl`
+    /// と同じ構造だが、layer-wise trust ratio のため `segment_numels`
+    /// （`self.layout` から導出）をカーネルへ渡す点が異なる。
     ///
     /// # 非有限検出時の扱い
     /// `ops.lamb_step_device_tracked` が返す [`BackendError::
@@ -4651,7 +4550,7 @@ impl DeviceParamStore {
         })?;
         let tensors = self.download_split(mem)?;
         // `register_resident_params`／`snapshot_resident_params` と同じ
-        // レース（Cursor Bugbot 指摘・PR #1057）への対処。
+        // レースへの対処。
         self.check_not_poisoned()?;
         Ok(tensors)
     }
@@ -4683,21 +4582,16 @@ impl DeviceParamStore {
     /// resident 経路（`ResidentResolver::fill_resident_weight_grad`）で
     /// `GradStaging`（内部の grad 永続 staging バッファ）へ新鮮に充填
     /// 済みの重み勾配を、`step()` を呼ばずにホストへ読み出す公開 API
-    /// （イシュー #1479・`docs/device-resident-
-    /// update-design.md` 追補）。
+    /// （`docs/device-resident-update-design.md` 追補）。
     ///
-    /// **由来**: `Op::LinearResident` の weight 勾配は CPU（#1212）・
-    /// Metal（#1555）・CUDA（#1559。NT/TN 形状限定）の resident 経路
-    /// では `Gradients` へ寄与を残さず、`GradStaging` へ直接書き込まれる
-    /// （`docs/perf/train-resident-grad-device-update.md` §4）。した
-    /// がって resident 経由の重み勾配は、#1479 以前はホストから一切
-    /// 観測できなかった（PR #1390 codex-review P2「対象外」・
-    /// `crates/facade/tests/cuda_graph_step_common/mod.rs` doc 参照）。
-    /// **bias 勾配は Metal（#1566 以降）・CUDA（#3204 以降）が同様に
-    /// resident 経由で `GradStaging` へ直接書き込む**（CPU は bias 縮約が
-    /// `gemm_fp32_strict_into_with_bias_reduce_tracked` の trait 既定
-    /// 実装〈bias を無視〉のまま残るため引き続き `Gradients` 経由。
-    /// イシュー #1898 参照）。
+    /// **背景**: `Op::LinearResident` の weight 勾配は CPU・Metal・CUDA
+    /// （NT/TN 形状限定）の resident 経路では `Gradients` へ寄与を残さず、
+    /// `GradStaging` へ直接書き込まれる
+    /// （`docs/perf/train-resident-grad-device-update.md` §4）。bias 勾配は
+    /// Metal・CUDA が同様に resident 経由で `GradStaging` へ直接書き込む
+    /// （CPU は bias 縮約が `gemm_fp32_strict_into_with_bias_reduce_tracked`
+    /// の trait 既定実装〈bias を無視〉のまま残るため引き続き `Gradients`
+    /// 経由。イシュー #1898 参照）。
     ///
     /// **呼び出し窓**: `tape.backward_device_param_store(...)`（backward
     /// 実行）の後、`step()`（`pending` を消費）の前に限る。`step()` 消費
@@ -4713,24 +4607,22 @@ impl DeviceParamStore {
     /// **戻り値**: `pending` の登録順（`sync_to_host` と同じ並び）で
     /// slot ごとに `Some(Tensor<f32>)`（今回の backward で resident 経由
     /// により新鮮に充填された slot）または `None`（resident 未充填の
-    /// slot。CPU の bias slot は常にこちら。Metal〈#1566 以降〉・CUDA
-    /// 〈#3204 以降〉の bias slot は resident 経由のため `Some`。呼び出し元は
-    /// `grads.get(...)` へフォールバックする。[`Self::
-    /// param_grads_to_host`] がその統合版）。
+    /// slot。CPU の bias slot は常にこちら。Metal・CUDA の bias slot は
+    /// resident 経由のため `Some`。呼び出し元は `grads.get(...)` へ
+    /// フォールバックする。[`Self::param_grads_to_host`] がその統合版）。
     ///
     /// **バックエンド差異（AC-R2）**: `resident_grad_capability` が
     /// `Some(false)`（`gemm_fp32_strict_into` が `Unsupported` と確定
-    /// 済み。CPU・CUDA〈#1559〉・Metal〈#1555〉いずれも通常は到達せず、
+    /// 済み。CPU・CUDA・Metal いずれも通常は到達せず、
     /// `gemm_fp32_strict_into` 未実装のモック等が対象）の場合は panic
     /// せず [`BackendError::Unsupported`] を返す。この capability 判定
     /// は weight 側のみを見ており、bias 縮約が resident 経由か
     /// （Metal〈#1566 以降〉のみ）ホスト経由か（CPU・CUDA）は独立の
     /// 契約である（戻り値の bias slot は前者のみ `Some`）。
-    /// `grad_staging.is_some()` を
-    /// 判定に使わない理由: CUDA Graph capture 経路は `step()` 内で
-    /// `any_resident == false` のまま `grad_staging` を確保することが
-    /// ある（`step()` の graph capture 分岐参照）ため、staging の有無
-    /// だけでは capability を誤判定しうる。
+    /// `grad_staging.is_some()` を判定に使わない理由:
+    /// CUDA Graph capture 経路は `step()` 内で `any_resident == false` の
+    /// まま `grad_staging` を確保することがある（`step()` の graph capture
+    /// 分岐参照）ため、staging の有無だけでは capability を誤判定しうる。
     ///
     /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::resident_grads_to_host` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn resident_grads_to_host(
@@ -4757,37 +4649,35 @@ impl DeviceParamStore {
         })?;
         let filled = self.resident_filled_slots(pending, grads);
         let result = self.download_staging_slots(mem, &filled)?;
-        // `sync_to_host` と同じレース対策（Cursor Bugbot 指摘・PR #1057）。
+        // `sync_to_host` と同じレース対策。
         self.check_not_poisoned()?;
         Ok(result)
     }
 
-    /// [`Self::resident_grads_to_host`] の統合版（イシュー #1479・
-    /// #1480 が利用する）。resident 経由で充填済みの slot は staging
-    /// から、それ以外（bias 等のホスト計算勾配）は `grads.get(...)`
-    /// （`step()` の非 resident フォールバックと同一経路）から取得し、
-    /// `pending` の登録順（`sync_to_host` と同じ並び）で全パラメータ
-    /// 勾配を返す。
+    /// [`Self::resident_grads_to_host`] の統合版。resident 経由で充填済みの
+    /// slot は staging から、それ以外（bias 等のホスト計算勾配）は
+    /// `grads.get(...)`（`step()` の非 resident フォールバックと同一経路）
+    /// から取得し、`pending` の登録順（`sync_to_host` と同じ並び）で全
+    /// パラメータ勾配を返す。
     ///
-    /// **strict 版と分ける理由**: bias 縮約は CPU では常に
-    /// `Gradients` 側（通常の `ResidentLeaf` ではなく、backward が
-    /// `Op::LinearResident` の VJP から生成した寄与）に載り、strict 版
-    /// （`GradStaging` 限定）は bias slot を `None` のまま返す
-    /// （Metal〈#1566 以降〉・CUDA〈#3204 以降〉は bias も resident 経由で `Some`）。
-    /// また resident 対応可否がバックエンド構成によって非対応
-    /// （`gemm_fp32_strict_into` 未実装）でありうるため、strict 版
-    /// 単独では「各 step の全パラメータ勾配を読む」ことがバックエンド
-    /// 横断で保証できない。本メソッドは内部経路（`resident_filled_
-    /// slots`／`download_staging_slots`）を strict 版と共有しつつ、
-    /// 未充填 slot を `grads` からのフォールバックで埋めることで
-    /// 3 バックエンド共通の読み出し窓を提供する。
+    /// **strict 版と分ける理由**: bias 縮約は CPU では常に `Gradients` 側
+    /// （通常の `ResidentLeaf` ではなく、backward が `Op::LinearResident` の
+    /// VJP から生成した寄与）に載り、strict 版（`GradStaging` 限定）は bias
+    /// slot を `None` のまま返す（Metal・CUDA は bias も resident 経由で
+    /// `Some`）。また resident 対応可否がバックエンド構成によって非対応
+    /// （`gemm_fp32_strict_into` 未実装）でありうるため、strict 版単独では
+    /// 「各 step の全パラメータ勾配を読む」ことがバックエンド横断で保証
+    /// できない。本メソッドは内部経路（`resident_filled_slots`／
+    /// `download_staging_slots`）を strict 版と共有しつつ、未充填 slot を
+    /// `grads` からのフォールバックで埋めることで 3 バックエンド共通の
+    /// 読み出し窓を提供する。
     ///
-    /// **契約**: 呼び出し窓・非破壊性は strict 版と同じ。`grads.get`
-    /// が `Err`（クロステープ）を返した slot は [`BackendError::
-    /// TapeMismatch`]、`Ok(None)`（loss 未到達）は [`BackendError::
-    /// MissingGradient`] で fail-closed に拒否する（`SequentialVars::
-    /// trainable_grads` と同じ方針。一部 slot だけの部分成功を返さない）。
-    /// shape 不一致は [`BackendError::InvalidArgument`]。
+    /// **契約**: 呼び出し窓・非破壊性は strict 版と同じ。`grads.get` が
+    /// `Err`（クロステープ）を返した slot は [`BackendError::TapeMismatch`]、
+    /// `Ok(None)`（loss 未到達）は [`BackendError::MissingGradient`] で
+    /// fail-closed に拒否する（`SequentialVars::trainable_grads` と同じ方針。
+    /// 一部 slot だけの部分成功を返さない）。shape 不一致は
+    /// [`BackendError::InvalidArgument`]。
     ///
     /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::param_grads_to_host` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn param_grads_to_host(
@@ -4836,7 +4726,7 @@ impl DeviceParamStore {
             };
             result.push(tensor);
         }
-        // `sync_to_host` と同じレース対策（Cursor Bugbot 指摘・PR #1057）。
+        // `sync_to_host` と同じレース対策。
         self.check_not_poisoned()?;
         Ok(result)
     }
@@ -4868,21 +4758,20 @@ mod tests {
     ///
     /// `fail_after`（`Some(n)`）が設定されている場合、`sgd_step_device`
     /// の呼び出し累計が `n` 回目で `Err(BackendError::KernelLaunchFailed)`
-    /// を返す（poisoned 遷移の検証用）。#1023 でパラメータ横断の単一
-    /// 起動へバッチ化されたため、`step()` 1 回につき `sgd_step_device`
-    /// 呼び出しはちょうど 1 回になる（`fail_after` はもはや「何個目の
-    /// パラメータで失敗させるか」ではなく「何回目の `step()` 呼び出しで
-    /// 失敗させるか」を意味する）。
+    /// を返す（poisoned 遷移の検証用）。パラメータ横断の単一起動へ
+    /// バッチ化されているため、`step()` 1 回につき `sgd_step_device`
+    /// 呼び出しはちょうど 1 回で、`fail_after` は「何回目の `step()`
+    /// 呼び出しで失敗させるか」を意味する。
     ///
-    /// `call_count`／`upload_count`（#1023 追加）は `Arc<AtomicUsize>` と
-    /// する: `MockDeviceOps` は `Box<dyn BackendOps + Send>` として
-    /// `Tape` の内部（`tape.ops()` は `pub(crate)` かつ `&dyn BackendOps`
-    /// を返すのみで `Any` へのダウンキャスト手段を持たない）へ move
-    /// されるため、呼び出し回数をテスト側から観測するには構築前に
-    /// `Arc` を clone して手元に残す必要がある
+    /// `call_count`／`upload_count` は `Arc<AtomicUsize>` とする:
+    /// `MockDeviceOps` は `Box<dyn BackendOps + Send>` として `Tape` の内部
+    /// （`tape.ops()` は `pub(crate)` かつ `&dyn BackendOps` を返すのみで
+    /// `Any` へのダウンキャスト手段を持たない）へ move されるため、
+    /// 呼び出し回数をテスト側から観測するには構築前に `Arc` を clone して
+    /// 手元に残す必要がある
     /// （`step_launches_sgd_kernel_exactly_once_regardless_of_param_count`
-    /// が「起動・grad upload ともパラメータ数に依らず 1 回／step」で
-    /// あることを検査するために使う）。
+    /// が「起動・grad upload ともパラメータ数に依らず 1 回／step」を検査する
+    /// ために使う）。
     struct MockDeviceOps {
         fail_after: Option<usize>,
         call_count: Arc<AtomicUsize>,
@@ -4916,8 +4805,7 @@ mod tests {
         /// 既存 `resident_capable()` の挙動）。`false` の場合は
         /// `BackendOps` の既定実装と同じく bias を無視して常に
         /// `bias_filled: false` を返す（weight のみ resident 対応・bias
-        /// は非対応のバックエンド〈CPU 等〉を模す。イシュー #1566
-        /// codex-review・Cursor Bugbot 指摘の再現テスト
+        /// は非対応のバックエンド〈CPU 等〉を模す。再現テスト
         /// `fill_resident_weight_grad_tie_does_not_drop_first_bias_
         /// contribution_when_bias_fusion_unsupported` 用）。
         bias_fusion_capable: bool,
@@ -5103,8 +4991,7 @@ mod tests {
 
         /// weight のみ resident 対応・bias 縮約の融合ディスパッチには
         /// 非対応（`BackendOps` 既定実装と同じ `bias_filled: false` を
-        /// 常に返す）バックエンドを模す（イシュー #1566 codex-review・
-        /// Cursor Bugbot 指摘の再現テスト用。CPU 等「weight は
+        /// 常に返す）バックエンドを模す（再現テスト用。CPU 等「weight は
         /// `gemm_fp32_strict_into` に対応するが bias 縮約カーネルは
         /// 持たない」構成に相当する）。
         fn resident_capable_bias_fusion_unsupported() -> Self {
@@ -5415,7 +5302,7 @@ mod tests {
         /// `DeviceParamStore::step` が期待どおりのタイミングで新規
         /// capture・再利用を要求していることを検証できる。
         ///
-        /// **replay 直前の再検証**（codex-review P0 指摘対応。
+        /// **replay 直前の再検証**（
         /// `crate-cuda::ops::CudaBackendOps::run_captured_sgd_step_segment`
         /// と同じ契約をホストモックでも再現する。`param`／`grad`／
         /// `velocity` から現在のアドレス集合を再計算し `key.resources`
@@ -5840,8 +5727,7 @@ mod tests {
         assert_eq!(synced[1].get(&[1]).unwrap(), -0.5);
     }
 
-    /// 互換維持版（`#[deprecated]`。イシュー #1022 P1 是正・codex-review
-    /// PR #1059 指摘）: `register_resident_leaves`／`snapshot_resident_leaves`
+    /// 互換維持版（`#[deprecated]`）: `register_resident_leaves`／`snapshot_resident_leaves`
     /// が旧シグネチャ（`Result<Vec<Var<'t>>, _>`）・旧挙動（D2H を伴う）の
     /// まま維持されており、返った `Var` へ既存の演算（`mse_loss` 等）を
     /// 直接呼べることを検証する（`ResidentLeaf` を返す新経路
@@ -6002,7 +5888,7 @@ mod tests {
         );
     }
 
-    /// codex-review P1 指摘（イシュー #1349）の回帰テスト:
+    /// 回帰テスト:
     /// `fold_sgd_step_config_key` は `lr`／`momentum`／`dampening` の
     /// いずれか 1 フィールドだけが異なる設定を区別できなければならない
     /// （区別できないと、古い設定で capture 済みの graph を新しい設定の
@@ -6050,29 +5936,21 @@ mod tests {
         );
     }
 
-    /// イシュー #1212 review 指摘対応: 既存の `mod tests` は
-    /// `MockDeviceOps` が `gemm_fp32_strict_into` をオーバーライドせず
-    /// 既定 `Unsupported` に落ちるため `resident_grad_capability` が
-    /// 常に `Some(false)` に固定され、`DeviceParamStore::step` の
-    /// `any_resident == true` 分岐（resident 経由 weight grad の直接
-    /// 書き込み＋host 経由 bias grad の `upload_into` 個別充填という
-    /// 混在マージロジック）を一度も通っていなかった（レビュー指摘の
-    /// 事実確認）。
-    ///
-    /// 本テストは `MockDeviceOps::resident_capable()` でこの分岐を
-    /// 到達させ（1 weight + 1 bias の 2 パラメータ・2 step）、
+    /// 本テストは `MockDeviceOps::resident_capable()` で `DeviceParamStore::step`
+    /// の `any_resident == true` 分岐（resident 経由 weight grad の直接書き込み
+    /// ＋host 経由 bias grad の `upload_into` 個別充填という混在マージ
+    /// ロジック）へ到達させ（1 weight + 1 bias の 2 パラメータ・2 step）、
     /// `resident_grad_capability` が実際に `Some(true)` へ倒れたこと
-    /// （`any_resident == true` を経由したこと自体の証拠）を
-    /// `fill_resident_weight_grad` 呼び出し経由の副作用として
-    /// 間接検証したうえで、全く同一の入力・学習率・step 回数で
-    /// `any_resident == false`（既定 `MockDeviceOps::new()`。#1023 以来
-    /// 無変更の「毎回新規 grad バッファへ 1 回 upload」経路）を通した
-    /// 場合の最終パラメータ値と **bit 単位で一致**することを検証する。
-    /// 一致すれば、resident 経由 weight grad と host 経由 bias grad を
-    /// 同一 `GradStaging` バッファへマージしてから SGD カーネルへ渡す
-    /// という新規ロジック（`RefCell` 越しの状態共有・`backward_serial`
-    /// 鮮度判定・slot インデックス整合性を含む）が、経路を分けない
-    /// 素朴な実装と数値的に同じ結果を生むことの直接証拠になる。
+    /// （`any_resident == true` を経由した証拠）を `fill_resident_weight_grad`
+    /// 呼び出し経由の副作用として間接検証する。そのうえで、全く同一の入力・
+    /// 学習率・step 回数で `any_resident == false`（既定
+    /// `MockDeviceOps::new()`。毎回新規 grad バッファへ 1 回 upload する経路）
+    /// を通した場合の最終パラメータ値と **bit 単位で一致**することを検証する。
+    /// 一致すれば、resident 経由 weight grad と host 経由 bias grad を同一
+    /// `GradStaging` バッファへマージしてから SGD カーネルへ渡すロジック
+    /// （`RefCell` 越しの状態共有・`backward_serial` 鮮度判定・slot
+    /// インデックス整合性を含む）が、経路を分けない素朴な実装と数値的に同じ
+    /// 結果を生むことの直接証拠になる。
     #[test]
     fn resident_weight_grad_merge_matches_host_only_grad_path() {
         fn two_steps(tape: &Tape) -> (Tensor<f32>, Tensor<f32>) {
@@ -6318,8 +6196,8 @@ mod tests {
             // `x` は単一行（`[1, 2]`）のため `reduce_bias_grad_rows` は
             // 加算を経由せず直接コピーする特殊扱い（`m == 1`）が働き、
             // `reduce_to_shape`（こちらも `m == 1` は縮約をスキップし
-            // コピーのみ）と値が一致する。2026-09-12 ユーザー承認 A
-            // （PR #1659）により `reduce_bias_grad_rows` は `m >= 2` で
+            // コピーのみ）と値が一致する。
+            // `reduce_bias_grad_rows` は `m >= 2` で
             // `f64` アキュムレータへ切り替わっており、一般には
             // `reduce_to_shape`（`f32` 逐次和）と bit 完全一致しない
             // （`crates/autodiff/src/grad.rs::reduce_bias_grad` doc・
@@ -6545,7 +6423,7 @@ mod tests {
         assert!(matches!(err2, BackendError::TapeMismatch));
     }
 
-    /// codex-review 指摘 P1（#1212）是正の検証: 同一 `ResidentLeaf`
+    /// 検証: 同一 `ResidentLeaf`
     /// weight を 2 つの `linear_forward` 呼び出しで共有し、両方の出力を
     /// 1 つの loss へ合成した場合（weight tying に相当する最小
     /// 再現）、`fill_resident_weight_grad` が 2 回呼ばれても
@@ -6709,8 +6587,7 @@ mod tests {
         );
     }
 
-    /// codex-review・Cursor Bugbot 指摘の直接再現・是正確認（PR #1659）:
-    /// weight は resident 対応だが bias 縮約の融合ディスパッチには
+    /// 直接再現: weight は resident 対応だが bias 縮約の融合ディスパッチには
     /// 非対応（`resident_capable_bias_fusion_unsupported`。CPU 等
     /// 「weight のみ resident 対応」バックエンドを模す）場合、同一
     /// weight／bias を 2 つの `linear_forward` 呼び出しで共有する
@@ -6805,7 +6682,7 @@ mod tests {
         );
     }
 
-    /// PR #1566 レビュー指摘（High）の直接再現・是正確認: **異なる 2 つの
+    /// 直接再現: **異なる 2 つの
     /// weight**（別々の slot）が**同一の bias `ResidentLeaf`**（同一
     /// `NodeId`）を共有する場合、両方の weight がいずれも自身の slot
     /// では初回（fresh）呼び出しとなり、`fill_resident_weight_grad` の
@@ -6912,7 +6789,7 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘 P1（PR #1659）の直接再現: `(w1,b1)→(w1,b2)→
+    /// 直接再現: `(w1,b1)→(w1,b2)→
     /// (w2,b2)` の順で `Op::LinearResident` を backward 処理すると
     /// （weight は非 tie・bias のみ tie というケース）、2 番目の呼び出し
     /// （weight1 の tie 分岐・bias2 未充填）は bias2 の寄与をホスト
@@ -7040,15 +6917,15 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘 P0（#1212）是正の検証: 全パラメータが resident
+    /// 検証: 全パラメータが resident
     /// 化されたストア（bias なし）に対し、**古い backward 呼び出し**
     /// （`backward_serial` が現在の staging より 1 つ前）で得た
     /// `Gradients` を `step()` に渡すと、resident 経由の鮮度検査
     /// （フィンガープリント不一致）により resident 経由の slot を
     /// 信頼せず通常の `grads.get(var)` 経路へ倒れ、`MissingGradient` で
     /// fail-closed に拒否されることを検証する（全 slot が resident の
-    /// ため `grads.get()` が一度も呼ばれず検査が完全にスキップされて
-    /// いた旧実装の抜け穴の直接再現）。
+    /// ため `grads.get()` が一度も呼ばれず検査が完全にスキップされる
+    /// 抜け穴の直接再現）。
     #[test]
     fn step_rejects_stale_gradients_from_an_earlier_backward_call_when_all_params_are_resident() {
         let resident_ops = MockDeviceOps::resident_capable();
@@ -7080,8 +6957,7 @@ mod tests {
         );
     }
 
-    /// codex-review 追加指摘（PR #1224・イシュー #1212）是正の検証:
-    /// `(store_id, backward_serial)` のみのフィンガープリントでは
+    /// 検証: `(store_id, backward_serial)` のみのフィンガープリントでは
     /// 検出できなかった手順を再現する——全パラメータが resident 化
     /// されたストア（bias なし）で「① backward → step を完了する →
     /// ② `register_resident_params` で新しい葉を再登録する（**backward
@@ -7132,18 +7008,17 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘 P0（PR #1224・イシュー #1212 追加是正）の検証:
-    /// レビューが指摘した具体的な迂回手順を直接再現する——「① `Tape A`
+    /// 検証: 迂回手順を直接再現する——「① `Tape A`
     /// に `register_resident_params` する（`pending` は `Tape A` を
     /// 指す） → ② 別の `Tape B` に `snapshot_resident_params` する
     /// （`pending` は変化しない） → ③ `Tape B` の葉で forward→backward
     /// する（resident staging を書き込む。`(store_id, backward_serial,
     /// pending.generation)` は `pending`〈①のまま〉から導出されるため
     /// `Tape B` 由来であることを検出しない） → ④ `step(Tape A, Tape B
-    /// 由来の grads)` を呼ぶ」。旧実装ではストア単位のフィンガープリント
-    /// のみを検査しており、実際に微分した葉（`Tape B` のノード）が
-    /// `pending.node_ids`（`Tape A` のノード）と異なることを検証して
-    /// いなかったため、この手順で `step` が誤って成功していた
+    /// 由来の grads)` を呼ぶ」。ストア単位のフィンガープリントのみの
+    /// 検査では、実際に微分した葉（`Tape B` のノード）が
+    /// `pending.node_ids`（`Tape A` のノード）と異なることを検出できず
+    /// `step` が誤って成功してしまう
     /// （`GradStaging::filled`／[`ResidentFill`] doc・`ResidentResolver::
     /// fill_resident_weight_grad` doc 参照）。
     #[test]
@@ -7186,8 +7061,7 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘 P0（PR #1224・イシュー #1212 追加是正）の検証:
-    /// 上記と同じテープ内でも、`pending` の登録（`register_resident_
+    /// 検証: 上記と同じテープ内でも、`pending` の登録（`register_resident_
     /// params`）とは別の `snapshot_resident_params` 呼び出しの葉を使うと
     /// `NodeId` が異なる（`tape_id`／`epoch`／`(store_id, backward_serial,
     /// generation)` はすべて一致してしまう）ことを検証する。
@@ -7223,9 +7097,7 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘 P0（PR #1224・イシュー #1212 追加是正・
-    /// `fill_resident_weight_grad` の累積判定）の直接再現: レビューが
-    /// 指摘した具体的な迂回手順——「同一 tape 上で
+    /// `fill_resident_weight_grad` の累積判定の直接再現: 迂回手順——「同一 tape 上で
     /// `snapshot_resident_params` の葉による forward を先に、
     /// `register_resident_params` の葉による forward を後に記録し、
     /// 両方の loss を合算して 1 回 backward する」。
@@ -7236,10 +7108,10 @@ mod tests {
     /// 同じ slot へ到達する。両者は `store_id`／slot が同じでも
     /// `NodeId` が異なる別々の `Op::ResidentLeaf` 由来であり、
     /// 「同一 backward 走査内で同じ slot への 2 回目の寄与」を
-    /// 無条件に加算する旧実装では、由来の異なる寄与が誤って合算され
+    /// 無条件に加算すると、由来の異なる寄与が誤って合算され
     /// （かつ `filled[slot]` は最初の書き込み時点の `ResidentFill` の
-    /// ままのため）、`step()` の同一性検査もすり抜けてしまっていた。
-    /// 修正後は `fill_resident_weight_grad` が由来（`tape_id`／
+    /// ままのため）、`step()` の同一性検査もすり抜けてしまう。
+    /// そこで `fill_resident_weight_grad` が由来（`tape_id`／
     /// `epoch`／`node_id`）の不一致を検出し、`backward` 自体が
     /// `Err` で fail-closed に拒否することを検証する。
     #[test]
@@ -7280,7 +7152,7 @@ mod tests {
         );
     }
 
-    /// Bugbot 指摘（#1212）是正の検証: `gemm_fp32_strict_into` が
+    /// 検証: `gemm_fp32_strict_into` が
     /// `Unsupported` なバックエンド（既定 `MockDeviceOps::new()`。CUDA／
     /// Metal と同じ状況）では、`fill_resident_weight_grad` が
     /// total_numel サイズの永続 `grad_staging` バッファを一切確保しない
@@ -7310,7 +7182,7 @@ mod tests {
     }
 
     /// momentum を途中で有効化すると `InvalidArgument` で拒否される
-    /// （`step()` の momentum 構成検査。レビュー指摘対応）。
+    /// （`step()` の momentum 構成検査）。
     #[test]
     fn enabling_momentum_mid_training_is_rejected() {
         let tape = simple_tape(None);
@@ -7339,7 +7211,7 @@ mod tests {
 
         // momentum 構成拒否は `poisoned` へは遷移せず（実行前に判明した
         // 失敗であり、デバイス側パラメータは未変更のまま安全なため）、
-        // `pending` も失われない（codex-review PR #954 P2 是正: `step()` は
+        // `pending` も失われない（`step()` は
         // 事前検証フェーズ全体を `pending.take()` せず参照だけで通し、
         // ②更新フェーズへ入る直前にのみ消費する）。そのため
         // `register_resident_params` を呼び直さず、同じ `grads` で正しい
@@ -7347,7 +7219,6 @@ mod tests {
         store.step(&tape, &grads, &SgdConfig::new(0.1)).unwrap();
     }
 
-    /// Cursor Bugbot 指摘対応（PR #2002 レビュー是正・イシュー #1959）:
     /// `step_adam` が `step_count` を進めた後でも、`velocity`
     /// （SGD momentum の状態）が未確保のままであるため、後続の
     /// `step()`（SGD。momentum 付き）は「mid-training でのモメンタム
@@ -7405,8 +7276,7 @@ mod tests {
         );
     }
 
-    /// codex-review（P2）・Cursor Bugbot 指摘対応（PR #2002 レビュー
-    /// 是正・イシュー #1959）: Adam→SGD→Adam の順で呼び出した場合、
+    /// Adam→SGD→Adam の順で呼び出した場合、
     /// 最後の Adam 呼び出しは `self.adam_state` が既に `Some` であって
     /// も `self.sgd_used == true` を理由に一律で拒否されなければ
     /// ならない（SGD 実行前の古い `m`／`v`／`beta1_pow_t`／
@@ -7473,7 +7343,7 @@ mod tests {
         );
     }
 
-    /// イシュー #2175 PR #2303 codex-review 指摘（P1）対応: `step_rmsprop`
+    /// `step_rmsprop`
     /// ／`step_adagrad`／`step_lamb` はそれぞれ成功時に `rmsprop_state`／
     /// `adagrad_state`／`lamb_state` を確定するが、`step()`（SGD）側に
     /// それらを検査する対称ガードがないと同じストアで次に SGD を実行
@@ -7563,7 +7433,6 @@ mod tests {
         }
     }
 
-    /// Cursor Bugbot 指摘対応（PR #2002 レビュー是正・イシュー #1959）:
     /// `adam_step_device_tracked` が `BackendError::Unsupported`
     /// （`BackendOps::adam_step_device` の既定 fail-safe。`param`／
     /// `m`／`v` を一切変更しない no-op 失敗であることが doc コメントで
@@ -8182,7 +8051,7 @@ mod tests {
         ];
         let input = tensor(vec![2.0, 3.0], &[1, 2]);
         let a = store.predict_device_chain(&tape, &input, &steps).unwrap();
-        // 初回の能力プローブで非対応を確定し、初回から中間出力を保持しない（Codex 指摘）。
+        // 初回の能力プローブで非対応を確定し、初回から中間出力を保持しない。
         assert!(store.chain_scratch_unsupported.load(Ordering::Relaxed));
         assert!(store.chain_scratch.lock().unwrap().is_none());
         let b = store.predict_device_chain(&tape, &input, &steps).unwrap();
@@ -8195,7 +8064,7 @@ mod tests {
         assert!(store.chain_scratch.lock().unwrap().is_none());
     }
 
-    /// イシュー #3205（Bugbot 指摘）: 空バッチ（出力が空）の呼び出しで `Unsupported` ラッチが
+    /// 空バッチ（出力が空）の呼び出しで `Unsupported` ラッチが
     /// 立たず、後続の非空呼び出しで再利用が維持される。
     #[test]
     fn predict_device_chain_empty_batch_does_not_latch_unsupported() {
@@ -8222,7 +8091,7 @@ mod tests {
         );
     }
 
-    /// イシュー #3205（Codex 指摘）: 再利用しない経路では中間出力を保持し続けない。
+    /// 再利用しない経路では中間出力を保持し続けない。
     #[test]
     fn predict_device_chain_does_not_retain_intermediates_when_not_reusing() {
         reset_into_mocks(0);
@@ -8587,7 +8456,7 @@ mod tests {
 
     /// 別 `Tape` で発行された `ResidentLeaf`（同じ `DeviceParamStore`）を
     /// `linear_forward` に渡すと `tape_id` 不一致で fail-closed に拒否
-    /// される（イシュー #1022 P1 是正・codex-review 指摘）。`store_id`／
+    /// される。`store_id`／
     /// `slot` の一致検査（`linear_forward_rejects_leaf_from_a_different_
     /// store`）だけでは `Tape` の同一性まで保証しないため、
     /// `linear_forward` 自身が `ResidentLeaf::tape_id` を検証する必要が
