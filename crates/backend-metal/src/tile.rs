@@ -1398,7 +1398,7 @@ pub(crate) const FINE_BARRIER_ENABLED: bool = false;
 /// 性能実測・本番既定の `true` への切替判断は未実施（追跡: #1284。
 /// `docs/perf/metal-gemm-n4096-kernel-gap.md` §7.9）。
 ///
-/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を
+/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を参照。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const UNROLL_ACC_ENABLED: bool = false;
 
@@ -2308,7 +2308,7 @@ pub(crate) fn swizzled_grid(tiles_n: usize, tiles_m: usize) -> (usize, usize) {
 /// `swizzle_enabled` を渡す責務を負う（シェーダ側 tgid 変換と grid 形状の同期契約が
 /// 崩れるため）。
 ///
-/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を
+/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を参照。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn tiled_dispatch_grid_with(
     tiles_n: usize,
@@ -2628,17 +2628,23 @@ pub fn should_split_k(m: usize, n: usize, k: usize) -> Option<SplitKPlan> {
 /// 1. MLX Case 1: `ceil(m/16)*ceil(n/16) <= tmn16_max && k/16 >= min_k_tiles16 &&
 ///    k >= max(m,n)`（K 支配的・タイル数上限内）。
 /// 2. 並列度条件: [`split_k_tile`] での [`actual_groups`] が `max_groups` 未満
-///    （classic 経路で既に十分な並列度がある形状を除外する）。
+///    （classic 経路で既に十分な並列度がある形状を除外する。これにより MLX Case 1
+///    単体では true になる `(256,256,*)`・正方 512 以上を排除する）。
 /// 3. `partitions = clamp(next_pow2(max(1, tk16 / (ceil(m/32)*ceil(n/32)))),
 ///    min_partitions, max_partitions)`（`tk16 = k/16`）。
 /// 4. `k_tiles = ceil(k / tile.bk)`（`tile = split_k_tile(m,n)`）。
-///    `partitions = min(partitions, prev_pow2(k_tiles))` で丸め、`partitions < 2`
-///    なら `None`。
-/// 5. `k_per_partition = (k_tiles / partitions) * tile.bk`。末尾パーティションが
-///    割り切れない端数を引き受ける（`crate::gemm` の 2 パス実装が
-///    `k_end = min(k_begin + k_per_partition, dims.k)`／最終区間は `dims.k` まで）。
-/// 6. `tile.validate(1024, u32::MAX)`（スレッド数上限のみ。共有メモリ上限は
-///    呼び出し側 `crate::gemm` がデバイス実測値で別途検証する）に失敗すれば `None`。
+///    `next_pow2` が K タイル数を超える分割を作らないよう
+///    `partitions = min(partitions, prev_pow2(k_tiles))` で丸める。
+///    丸め後 `partitions < 2` なら `None`。
+/// 5. `k_per_partition = (k_tiles / partitions) * tile.bk`（`tile.bk` の倍数・
+///    `k_per_partition >= tile.bk`）。末尾パーティションは `k_per_partition` を超える
+///    端数（K が `partitions * k_per_partition` で割り切れない場合の残り。K の非 16
+///    整除分を含む）を引き受ける（`crate::gemm` 側の 2 パス実装が
+///    `k_end = min(k_begin + k_per_partition, dims.k)`／最終区間は `dims.k` まで、
+///    として処理）。
+/// 6. `tile.validate(1024, u32::MAX)`（threadgroup スレッド数上限のみ検査。共有メモリ
+///    上限は呼び出し側 `crate::gemm` のデバイス実測値で別途検証するため、ここでは
+///    緩い上限で機構的な妥当性のみを確認する）に失敗すれば `None`。
 pub fn should_split_k_with(
     m: usize,
     n: usize,
@@ -4000,7 +4006,6 @@ mod tests {
         // 順位が入れ替わった（プロセス間変動。`docs/perf/metal-gemm-tile-table.md`
         // §3・§5「順位不安定のため反映しない」節）ため、厳密一致テーブルへ含めない
         // （本ファイル冒頭コメントの「2 回一致した点のみ反映する」方針）。
-        // よって `m,n >= LARGE(512)` なら CANDIDATES[0] のままであることを固定する回帰ガード。
         // よって #744 是正前の挙動（`m,n >= LARGE(512)` なら
         // CANDIDATES[0]）のまま変わらないことを固定する回帰ガード。
         assert_eq!(
@@ -4032,7 +4037,6 @@ mod tests {
         // 上書きする。下の `select_picks_measured_best_config_for_near_square_large_rectangle`
         // 参照）。本例は `(1536, 1024, 512)` で `k` を実測点（1024）と変えて
         // 厳密一致から外している。
-        // で `k` を実測点（1024）と変えて厳密一致から外している。
         let cfg = select_for_device(1536, 1024, 512, verified_m4_max_for_test());
         assert_eq!(cfg, CANDIDATES[0]);
         assert_eq!((cfg.bm, cfg.bn), (64, 64));
@@ -4047,7 +4051,6 @@ mod tests {
         // CANDIDATES[1] 6.29〜6.35 TFLOPS）。`(1024,1536,1536)` は 2 回計測で順位が
         // 入れ替わったため厳密一致テーブルへ含めない
         // （`select_keeps_pre_744_behavior_for_rank_unstable_measured_points` 参照）。
-        // 参照）。
         assert_eq!(
             select_for_device(1536, 1024, 1024, verified_m4_max_for_test()),
             CANDIDATES[1]
@@ -4228,10 +4231,12 @@ mod tests {
     #[test]
     fn select_with_occupancy_747_confirms_absorption_by_744_correction() {
         // 実測帯域（512/1024/2048/4096）で、occupancy 縮退込み（`Some(params)`）と
-        // 形状のみ（`select`）が常に同一構成を返すことを固定する。段 1 が実測帯域の
-        // 正方立方形状に対し縮退を経ず直接 CANDIDATES[3] を返すため、「小サイズ帯のみ
-        // occupancy 有効化」は不要で、`dispatch_auto` へ `select_with_occupancy` を
-        // 組み込まない判断の根拠になる（docs/perf/metal-gemm-occupancy-select.md「#747 判断」節）。
+        // 形状のみ（`select`）が常に同一構成を返すことを固定する。2026-08-19 M4 Max
+        // 実機比較（512 で +45.6%・2048 で −5.6%・1024/4096 で ±1% 未満）が求めていた
+        // 「小サイズ帯のみ occupancy 有効化」は、段 1 が実測帯域の正方立方形状に対し
+        // 縮退を経ず直接 CANDIDATES[3] を返す是正（#744）により吸収されたため不要で、
+        // `dispatch_auto` へ `select_with_occupancy` を組み込まない判断の根拠になる
+        // （docs/perf/metal-gemm-occupancy-select.md「#747 判断」節）。
         for &size in &[512usize, 1024, 2048, 4096] {
             assert_eq!(
                 select_with_occupancy_for_device(
@@ -6367,10 +6372,10 @@ mod tests {
     /// 返す（`shaders/gemm.metal` の `staging_active = (TILE_CLASS == 0) ?
     /// USE_TGP_STAGING : (TILE_CLASS == 2)` と同じ実効 staged 判定）。
     /// `TileConfig { bm:16, bn:16, bk:16, wm:1, wn:1, staged:false }` で検証する。
-    /// `shared_mem_bytes_for_pad`（`self.staged` のみを見る）は `0` を返し、
+    /// 修正前は `shared_mem_bytes_for_pad`（`self.staged` のみを見る）が `0` を返し、
     /// `encode_dispatch_tiled` の `.max(16)` 下限で 16 バイトしか確保されないまま
     /// Edge シェーダー分岐が staged タイル領域（2,048 バイト）へ書き込む
-    /// threadgroup メモリ範囲外書き込みになるため。
+    /// threadgroup メモリ範囲外書き込みに直結していた。
     #[test]
     fn shared_mem_bytes_for_class_edge_forces_staged_even_when_cfg_not_staged() {
         use crate::layout::TransposePattern;
