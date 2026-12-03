@@ -9,8 +9,8 @@
 //!   `b[(kc_start+p)*n_total + col_start+j]` に対応し、`j >= nr_eff` はゼロ padding。
 //! - 直接書き込み: 呼び出し元（[`super::gemm_blis_region`]）が確保した `a_panel`／`b_panel` のサブスライスを `dst` として
 //!   渡し、中間 `Vec` と二段コピーを避ける。引数は
-//! `clippy::too_many_arguments`（7 引数上限）を安易な `#[allow]` で
-//! 黙らせず、タイル形状を [`APackTile`]／[`BPackTile`] に束ねて回避する（`.claude/rules/coding-rust.md`）。
+//!   `clippy::too_many_arguments`（7 引数上限）を安易な `#[allow]` で
+//!   黙らせず、タイル形状を [`APackTile`]／[`BPackTile`] に束ねて回避する（`.claude/rules/coding-rust.md`）。
 //! - 転置格納: 片側転置オペランドが dense な転置格納（`strides == [1, shape[0]]`。判定は [`super::ops`]）なら
 //!   `Tensor::contiguous()` を経由せず [`pack_a_from_transposed`]（TN）・[`pack_b_from_transposed`]（NT）が
 //!   直接 packing する。両方転置（TT）・一般 stride は `contiguous()` へフォールバックする
