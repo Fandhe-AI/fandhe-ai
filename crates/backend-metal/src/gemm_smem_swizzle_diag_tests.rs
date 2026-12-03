@@ -1,48 +1,27 @@
-//! 協調ロードの threadgroup メモリ格納位置 XOR swizzle 軸（`tile::
-//! SmemSwizzle`。イシュー #1970 で実装・Linux 実行可能な範囲で bit 一致を
-//! 自己検証済み。実機 bit 一致は `gemm::tests::smem_swizzle_bit_match_*`）
-//! の N=512/1024/2048/4096 純カーネル時間（GPU タイムスタンプ。イシュー
-//! #1276 の `kernel_gpu` 変種）を M4 Max で 5 回計測し、有効性（`tile::
-//! select` への組み込み可否・採用候補）を判定する診断テスト。
+//! 協調ロードの threadgroup メモリ格納位置 XOR swizzle 軸（`tile::SmemSwizzle`）の N=512/1024/2048/4096
+//! 純カーネル時間（GPU タイムスタンプの `kernel_gpu` 変種）を M4 Max で 5 回計測し、有効性
+//! （`tile::select` への組み込み可否・採用候補）を判定する診断テスト。実機 bit 一致は
+//! `gemm::tests::smem_swizzle_bit_match_*`。雛形は `gemm_coop_load_diag_tests.rs`。
 //!
-//! `crates/backend-metal/src/gemm_coop_load_diag_tests.rs`
-//! （E4 協調ロードレイアウト候補・イシュー #1300）を雛形とする。
-//!
-//! # 対象 arm（7 arm。事前登録・issue コメント固定）
-//!
-//! - `L0-P4-S0`（本番既定。base）
-//! - `L0-P0-S0`（対照: パディングなし単独）
-//! - `L0-P4-S1`／`L0-P0-S1`（「パディングの代わりに XOR」仮説の主 head）
-//! - `L0-P8-S1`
+//! # 対象 arm（7 arm。事前登録）
+//! - `L0-P4-S0`（本番既定。base）・`L0-P0-S0`（対照: パディングなし単独）
+//! - `L0-P4-S1`／`L0-P0-S1`（「パディングの代わりに XOR」仮説の主 head）・`L0-P8-S1`
 //! - `L0-P4-S2`／`L0-P0-S2`
 //!
-//! `L1-*`（`CoopLoadLayout::RowStrided`）は #1300 で N=4096 符号一貫後退の
-//! REJECT 済みのため本診断の性能 A/B arm からは除外する（bit 一致は
-//! `gemm::tests::smem_swizzle_*` 側が全 6 候補を被覆する）。
+//! `L1-*`（`CoopLoadLayout::RowStrided`）は N=4096 で符号一貫に後退して REJECT 済みのため性能 A/B arm から外す
+//! （bit 一致は `gemm::tests::smem_swizzle_*` が全 6 候補を被覆する）。
 //!
 //! # bit 一致・checksum（trial 0 のみ）
+//! `kernel_gpu` 計測ループとは別に、各 N の trial 0 で全 arm の `dispatch_tiled_prepared` 出力を base と
+//! `to_bits()` 比較し、`bit_identical=<bool>` と checksum（f64 逐次和）を出力する。abort はせず
+//! 集計側（`aggregate.py`）で判定する。
 //!
-//! `kernel_gpu` 計測ループとは別に、各 N の trial 0 で全 arm の
-//! `dispatch_tiled_prepared` 出力を base と `to_bits()` 比較し、
-//! `bit_identical=<bool>` と checksum（f64 逐次和。`gemm_te_diag_tests.rs`
-//! の `checksum_f64`／`bit_identical` と同型）を出力する。abort はせず
-//! 集計側（オーケストレーション `aggregate.py`）で判定する。
-//!
-//! # 配置理由・実行時の注意・gating しない方針
-//!
-//! `gemm_coop_load_diag_tests.rs` と同じ（`MetalGemm::new_with_smem_
-//! swizzle`・`gemm_reuse_phase_diag_tests` の `pub(crate)` 面へ到達する
-//! ため `lib.rs` の兄弟モジュールとして配置・`--test-threads=1` 前提・
-//! `kernel_gpu` の大小関係への `assert!` は行わない）。
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `gemm.rs`／`tile.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（イシュー #1970 が既に追加済みの `#[cfg(test)] pub`／
-//! `pub(crate)` 面のみを利用する）。`tile::select` の候補表・本番既定
-//! （`MetalGemm::new` の `tile::SMEM_SWIZZLE`）への組み込みは本イシュー・
-//! 本ファイルのスコープ外（実機〈Apple Silicon〉未実測のまま出荷。
-//! `docs/perf/metal-gemm-n4096-kernel-gap.md` §該当節）。
+//! # 配置・実行時の注意
+//! `gemm_coop_load_diag_tests.rs` と同じ（`MetalGemm::new_with_smem_swizzle`・`gemm_reuse_phase_diag_tests` の
+//! `pub(crate)` 面へ到達するため `lib.rs` の兄弟モジュールとして配置・`--test-threads=1` 前提・`kernel_gpu` の
+//! 大小関係へ `assert!` しない）。本ファイルは `gemm.rs`／`tile.rs`／`shaders/gemm.metal` を変更しない。
+//! `tile::select` の候補表・本番既定（`tile::SMEM_SWIZZLE`）への組み込みはスコープ外
+//! （実機〈Apple Silicon〉未実測のまま出荷。`docs/perf/metal-gemm-n4096-kernel-gap.md` 参照）。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

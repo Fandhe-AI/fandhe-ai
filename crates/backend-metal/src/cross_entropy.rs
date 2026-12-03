@@ -1,30 +1,20 @@
-//! CrossEntropy（mean）部品の起動 API（イシュー #4365。常駐学習チェーンの CE を Metal で動かす）。
+//! CrossEntropy（mean）部品の起動 API（常駐学習チェーンの CE を Metal で動かす）。
 //!
-//! `ops.rs::MetalBackendOps::cross_entropy_loss_device_tracked`／
-//! `cross_entropy_loss_backward_device_tracked` が呼ぶ。`mse.rs::MetalMse` の encode-only 部品
-//! （`encode_mse_*_tracked`）と同型で、`MetalBuffer` を受けて **encode のみ（wait 0）** を行い、
-//! 読み戻さない。CPU 部品（`backend-cpu::ops_train_chain_parts`）へ演算順を逐語で揃えた MSL
-//! （`shaders/cross_entropy.metal`）を使う。
+//! `ops.rs::MetalBackendOps::cross_entropy_loss_device_tracked`／`cross_entropy_loss_backward_device_tracked` が呼ぶ。
+//! `mse.rs::MetalMse` の encode-only 部品と同型で、`MetalBuffer` を受けて **encode のみ（wait 0）** を行い、読み戻さない。
+//! CPU 部品（`backend-cpu::ops_train_chain_parts`）へ演算順を逐語で揃えた MSL（`shaders/cross_entropy.metal`）を使う。
 //!
-//! # 同期（wait）の契約
-//! 通常時の待機は 0 回（encode のみ）。ただし行損失用プールの確保と forward／backward の出力確保は、
-//! 初回確保に失敗（OOM 等）すると `MetalAllocator::release_cached()` から `synchronize()` を呼んで
-//! 再試行するため、**確保失敗時に限り**先行バッチの完了待ちが発生する（例外）。この例外は
-//! `mse.rs` の部品と同じ設計であり、正常系の wait 0 を損なわない。
-//!
-//! # 不正 target の失敗通知
-//! カーネルは不正 target の行で `status` へ 1 を書き NaN を出力する。本モジュールは `status`
-//! （`MetalIndexBuffer` 1 要素・0 初期化）を [`MetalContext::encode_with_status`] へ渡し、同期完了時に
-//! 非 0 なら `token` へ `InvalidArgument` が登録される（`context.rs`・`batch_state.rs`）。
-//!
-//! # 入力の前提
-//! 形状・要素数の検査（rank・targets shape・空形状・`m*C <= i32::MAX`）は呼び出し側が
-//! [`crate::cross_entropy_model::plan_cross_entropy`] で済ませ、本モジュールは検査済みプランの
-//! 不変条件の再検証とバッファ実長の検査（fail-closed）を encode 前に行う。カーネル側の手動境界
-//! チェックも維持する（REQ-8）。backward の `scale` は有限であることが前提で、非有限は
-//! `ops.rs` が [`crate::cross_entropy_model::require_finite_scale`] で encode の前に拒否する。
-//!
-//! 引数の結線は既存の安全ヘルパ（`encoder_args`）だけを使い、新規 `unsafe` を持たない。
+//! - 同期: 通常時の待機は 0 回。ただし行損失用プールの確保と出力確保は、初回確保に失敗（OOM 等）すると
+//!   `MetalAllocator::release_cached()` から `synchronize()` を呼んで再試行するため、**確保失敗時に限り**
+//!   先行バッチの完了待ちが発生する（`mse.rs` の部品と同じ設計）。
+//! - 不正 target: カーネルは不正 target の行で `status` へ 1 を書き NaN を出力する。`status`（`MetalIndexBuffer`
+//!   1 要素・0 初期化）を [`MetalContext::encode_with_status`] へ渡し、同期完了時に非 0 なら `token` へ
+//!   `InvalidArgument` が登録される（`context.rs`・`batch_state.rs`）。
+//! - 入力の前提: 形状・要素数の検査（rank・targets shape・空形状・`m*C <= i32::MAX`）は呼び出し側が
+//!   [`crate::cross_entropy_model::plan_cross_entropy`] で済ませる。本モジュールは検査済みプランの不変条件の再検証と
+//!   バッファ実長の検査（fail-closed）を encode 前に行い、カーネル側の手動境界チェックも維持する（REQ-8）。
+//!   backward の `scale` は有限が前提で、非有限は `ops.rs` が [`crate::cross_entropy_model::require_finite_scale`] で
+//!   encode の前に拒否する。引数の結線は安全ヘルパ（`encoder_args`）だけを使い、`unsafe` を持たない。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2::runtime::ProtocolObject;
@@ -201,7 +191,7 @@ impl MetalCrossEntropy {
     /// `scale` は `scale.to_bits()` を `u32` 引数で渡し MSL 側で `as_type<float>` する（新規 `unsafe`
     /// を作らない）。**`scale` は有限であること**: 非有限は呼び出し側（`ops.rs`）が
     /// [`crate::cross_entropy_model::require_finite_scale`] で encode の前に拒否済みで、カーネルは
-    /// 非有限 `scale` の CPU 丸めを再現しない（所有者承認 2026-11-24・#4365）。不正 target の行は NaN を書き、
+    /// 非有限 `scale` の CPU 丸めを再現しない。不正 target の行は NaN を書き、
     /// 同期完了時に `token` へ失敗が登録される。`bufs.out` は `dLogits`（`m*C` 要素以上）。
     pub(crate) fn encode_backward_tracked(
         &self,

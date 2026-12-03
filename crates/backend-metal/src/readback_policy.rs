@@ -1,25 +1,21 @@
-//! readback 宛先ポリシー（イシュー #2112）。`MetalBuffer::read_to_vec` が返す
-//! ホスト `Vec<f32>` を「単一スレッドの `to_vec()`」で作るか「分割並列コピー」で作るかを
-//! 選ぶ純ロジックと、その env 切替をまとめる。
+//! readback 宛先ポリシー。`MetalBuffer::read_to_vec` が返すホスト `Vec<f32>` を「単一スレッドの `to_vec()`」で作るか
+//! 「分割並列コピー」で作るかを選ぶ純ロジックと、その env 切替をまとめる。
 //!
 //! # 位置づけ
-//! - 呼び出し元: `buffer.rs::MetalBuffer::read_to_vec`（macOS 限定）。gemm.rs・memory.rs
-//!   （`download_inner`）・各 op が共通に通る readback の 1 箇所に集約する。
-//! - 本モジュールは `objc2` 系 FFI に触れず `unsafe` も持たないため、`pad`／`batch_state`
-//!   と同じ判断で cfg 非依存とし、Linux（CI）でも単体テストが回る。
+//! - 呼び出し元: `buffer.rs::MetalBuffer::read_to_vec`（macOS 限定）。gemm.rs・memory.rs（`download_inner`）・
+//!   各 op が共通に通る readback の 1 箇所に集約する。
+//! - `objc2` 系 FFI に触れず `unsafe` も持たないため、`pad`／`batch_state` と同じく cfg 非依存で、
+//!   Linux（CI）でも単体テストが回る。
 //!
 //! # 根拠と期待値
-//! `docs/perf/metal-readout-legacy-regression-four-arm-diag.md`（#1696）は、keep-alive の
-//! 宛先 `Vec` が first-touch ページのとき readback が伸びることを観測した（M1。機構の
-//! 帰属は仮説段階）。本ポリシーの `ParallelChunked` は「first-touch fault 処理と memcpy を
-//! 複数コアへ分散する」派生仮説 H-par に基づく opt-in であり、#1696 が検証済みの結論では
-//! ない。legacy 既定の判定セルで見込める改善は小さい
-//! （`docs/perf/metal-reuse-readback-2112.md`）。
+//! `docs/perf/metal-readout-legacy-regression-four-arm-diag.md` は、keep-alive の宛先 `Vec` が first-touch ページの
+//! とき readback が伸びることを観測した（機構の帰属は仮説段階）。`ParallelChunked` は「first-touch fault 処理と
+//! memcpy を複数コアへ分散する」仮説に基づく opt-in で、検証済みの結論ではない。legacy 既定の判定セルで見込める
+//! 改善は小さい（`docs/perf/metal-reuse-readback-2112.md`）。
 //!
 //! # 既定 OFF・数値契約
-//! 既定は `Fresh`（`src.to_vec()` と完全に同一）。`ParallelChunked` も全要素を上書きする
-//! ため出力は bit 同一で、tolerance・REQ-2 判定には影響しない。宛先の再利用はしない
-//! （古い内容が露出する経路を作らない）。
+//! 既定は `Fresh`（`src.to_vec()` と完全に同一）。`ParallelChunked` も全要素を上書きするため出力は bit 同一で、
+//! tolerance・REQ-2 判定には影響しない。宛先の再利用はしない（古い内容が露出する経路を作らない）。
 
 // macOS 以外ではテスト以外から呼ばれない（`buffer.rs` が macOS 限定のため）。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]

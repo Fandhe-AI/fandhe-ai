@@ -1,4 +1,4 @@
-//! CrossEntropy（mean）部品の cfg 非依存の純関数層（イシュー #4365）。
+//! CrossEntropy（mean）部品の cfg 非依存の純関数層。
 //!
 //! `cross_entropy.rs`（macOS 限定のカーネル起動）と `ops.rs` の 2 フック
 //! （`cross_entropy_loss_device_tracked`／`cross_entropy_loss_backward_device_tracked`）が呼ぶ。
@@ -8,13 +8,12 @@
 //! 担う責務は 3 つ。
 //! 1. [`plan_cross_entropy`]: CPU 部品 `ce_inputs`（`backend-cpu::ops_train_chain_parts`）と同じ順の
 //!    shape 検査と、カーネル引数が `u32`／`i32` に収まる上限の検査（REQ-8・OWASP A03）。
-//! 2. [`decode_target_model`]: `shaders/cross_entropy.metal::ce_decode_target` の Rust 写し。
-//!    Apple GPU は浮動小数比較で非正規化数を 0 へ潰す（#3218 の前例）ため、MSL 側は `as_type<uint>` した
-//!    bit 列だけで復号する。本関数は同じ規則を CPU 契約（有限・整数・`0 <= t < C`）と突き合わせる
-//!    ための単体テスト用モデルで、本番経路では呼ばれない。
+//! 2. [`decode_target_model`]: `shaders/cross_entropy.metal::ce_decode_target` の Rust 写し。Apple GPU は浮動小数比較で
+//!    非正規化数を 0 へ潰すため、MSL 側は `as_type<uint>` した bit 列だけで復号する。本関数は同じ規則を CPU 契約
+//!    （有限・整数・`0 <= t < C`）と突き合わせる単体テスト用モデルで、本番経路では呼ばれない。
 //! 3. [`require_finite_scale`]: backward の非有限 `scale`（NaN・±inf）を encode の前に拒否する
-//!    （契約: `tensor-core::backend_ops` の `cross_entropy_loss_device_tracked` 節・所有者承認 2026-11-24。
-//!    #4365 コメント 7125569393）。カーネルは非有限 `scale` の CPU 丸めを再現しない。
+//!    （契約: `tensor-core::backend_ops` の `cross_entropy_loss_device_tracked` 節）。カーネルは非有限 `scale` の
+//!    CPU 丸めを再現しない。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use fandhe_ai_tensor_core::ShapeError;
@@ -421,8 +420,7 @@ mod tests {
         }
     }
 
-    /// 過去のレビュー指摘の反例（67BW4I・67BmUi・67B1a7。`[0,-90]`・2048 個の 0 と -80 など）を
-    /// 明示的に固定する。
+    /// 過去に脱落した反例（`[0,-90]`・2048 個の 0 と -80 など）を明示的に固定する。
     #[test]
     fn escape_regression_cases_from_review() {
         use fandhe_ai_tensor_core::tolerance::composite_close_f32;

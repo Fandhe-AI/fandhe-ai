@@ -1,30 +1,28 @@
-//! 常駐チェーンの LayerNorm（`BackendOps::layer_norm_{forward,backward}_device_tracked` の Metal 実装。
-//! イシュー #4516・親 #4488）の検査・dispatch 計画の純関数モデル。
+//! 常駐チェーンの LayerNorm（`BackendOps::layer_norm_{forward,backward}_device_tracked` の Metal 実装）の
+//! 検査・dispatch 計画の純関数モデル。
 //!
 //! # 役割と呼び出し文脈
 //! `ops.rs::MetalBackendOps::layer_norm_{forward,backward}_device_impl`（macOS 限定）が、**最初の確保・
-//! encode より前**に [`plan_layer_norm_forward_device`]・[`plan_layer_norm_backward_device`] を呼んで
-//! 全検査（A03・A04）を済ませる。`conv_forward_model`・`max_pool_device_model` と同じ設計判断で `objc2`
-//! 系 FFI に触れないため `cfg(target_os)` を付けず、検査と写像を Linux（CI）で単体テストできる。
-//! 検査の順序とエラー型は CPU 部品（`backend-cpu::ops_train_chain_parts::layer_norm_{forward,backward}
-//! _device_core`）に揃える（rank → eps → 重みの shape → 要素数 overflow → layout → view の範囲）。device・
-//! ハンドル型の検査は buffer 長を得るために呼び出し側（`ops.rs`）が先に行う。
+//! encode より前**に [`plan_layer_norm_forward_device`]・[`plan_layer_norm_backward_device`] を呼んで全検査
+//! （A03・A04）を済ませる。`objc2` 系 FFI に触れないため `cfg(target_os)` を付けず、検査と写像を Linux（CI）で
+//! 単体テストできる。検査の順序とエラー型は CPU 部品
+//! （`backend-cpu::ops_train_chain_parts::layer_norm_{forward,backward}_device_core`）に揃える
+//! （rank → eps → 重みの shape → 要素数 overflow → layout → view の範囲）。device・ハンドル型の検査は
+//! buffer 長を得るために呼び出し側（`ops.rs`）が先に行う。
 //!
 //! # Metal 固有の上限
-//! 常駐経路にホストフォールバックはない（Tape の `MetalBackendOps::layer_norm` は上限超過をホストへ
-//! 落とす）。`rows`・`hidden`・`numel > i32::MAX`（`row_kernel::validate_row_kernel_launch`）と
-//! `hidden > 2^24`（`(float)hidden` が丸め無しで表せる上限。`layer_norm.rs`・`norm_backward_model.rs`）は
+//! 常駐経路にホストフォールバックはない。`rows`・`hidden`・`numel > i32::MAX`
+//! （`row_kernel::validate_row_kernel_launch`）と `hidden > 2^24`（`(float)hidden` が丸め無しで表せる上限。
+//! `layer_norm.rs`・`norm_backward_model.rs`）は
 //! 書き込み前に `Unsupported` で拒否する。
 //!
 //! # Transposed の g（im2col を転置器として流用する）
-//! 上流 Linear の d_input は転置格納 `[hidden, rows]` で渡る。Metal に汎用の device 転置カーネルは無いので、
-//! 既存の `im2col_f32`（純コピーで演算を含まない）を転置器として使う（監査記録 §4.2 の MT-4 の流用先の
-//! 追加。新しい `unsafe`・新しいシェーダーなし）。格納 `[hidden, rows]` を image `[1, 1, H = hidden,
-//! W = rows]`、kernel `(1, rows)`・stride 1・padding 0・dilation 1・groups 1 とみなすと col は
-//! `[1, 1, K = rows, P = hidden]` で、`col[k][p] = image[p][k] = stored[p * rows + k]`。これは論理形
-//! `[rows, hidden]` の行優先 `dy[r * hidden + h] = stored[h * rows + r]` と同じ配置になる。
-//! [`transpose_via_im2col_model`] がこの写像のホスト参照で、CPU 部品の転置ループと一致することを
-//! 単体テストで固定する。
+//! 上流 Linear の d_input は転置格納 `[hidden, rows]` で渡り、汎用の device 転置カーネルは無いので、既存の
+//! `im2col_f32`（純コピー）を転置器として使う（監査記録 §4.2 の MT-4 の流用先。新しい `unsafe`・シェーダーなし）。
+//! 格納 `[hidden, rows]` を image `[1, 1, H = hidden, W = rows]`、kernel `(1, rows)`・stride 1・padding 0・
+//! dilation 1・groups 1 とみなすと col は `[1, 1, K = rows, P = hidden]` で、`col[k][p] = image[p][k] = stored[p * rows + k]`。
+//! これは論理形 `[rows, hidden]` の行優先 `dy[r * hidden + h] = stored[h * rows + r]` と同じ配置になる。
+//! [`transpose_via_im2col_model`] がこの写像のホスト参照で、CPU 部品の転置ループとの一致を単体テストで固定する。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{Conv2dParams, DeviceMatrixLayout, ShapeError};

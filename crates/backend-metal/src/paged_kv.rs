@@ -1,32 +1,24 @@
-//! デバイス常駐 KV（K-3）の Metal 起動 API（実行時 MSL コンパイル・パイプライン保持・
-//! encode。イシュー #3111・親 #3108。設計 `docs/device-resident-kv-paged-attention-
-//! design.md` §3〜§5。CUDA 側 `backend-cuda::paged_kv` の Metal 対応版）。
+//! デバイス常駐 KV（K-3）の Metal 起動 API（実行時 MSL コンパイル・パイプライン保持・encode。
+//! 設計 `docs/device-resident-kv-paged-attention-design.md` §3〜§5。CUDA 側 `backend-cuda::paged_kv` の Metal 対応版）。
 //!
 //! # 役割と責務境界
-//!
-//! [`MetalPagedKv::new`] が `shaders/paged_kv.metal` を実行時コンパイルして 2 パイプライン
-//! （append・attention）を保持し、[`MetalPagedKv::run_append`]・
-//! [`MetalPagedKv::run_attention`] がデバイス常駐の `MetalBuffer` へ encode する
-//! （`sgd.rs::MetalSgd::run` と同型）。`ops.rs::MetalBackendOps` の `paged_kv_append*`／
-//! `paged_attention_forward*` が唯一の呼び出し元で、引数検証
-//! （`tensor-core::validate_paged_*`）は呼び出し元が済ませる。dispatch サイズと
+//! [`MetalPagedKv::new`] が `shaders/paged_kv.metal` を実行時コンパイルして 2 パイプライン（append・attention）を保持し、
+//! [`MetalPagedKv::run_append`]・[`MetalPagedKv::run_attention`] がデバイス常駐の `MetalBuffer` へ encode する
+//! （`sgd.rs::MetalSgd::run` と同型）。`ops.rs::MetalBackendOps` の `paged_kv_append*`／`paged_attention_forward*` が
+//! 唯一の呼び出し元で、引数検証（`tensor-core::validate_paged_*`）は呼び出し元が済ませる。dispatch サイズと
 //! `u32` 収容検査は cfg なしの `crate::paged_kv_model`（Linux CI でもテストされる）。
 //!
 //! # 同期契約（`token` の有無）
-//!
-//! - `token == None`（非 tracked 版）: encode 直後に `ctx.synchronize()` まで行い、復帰時点で
-//!   GPU 実行の完了・成否を返す（「1 呼び出し = 完了保証」）
-//! - `token == Some`（tracked 版）: 待たずに返す。実行時エラーは `ctx.encode` と同一ロック区間で
-//!   バッチへ登録した `token` に、後続の `synchronize`（ホスト実体化 = `download`）が検出した
-//!   とき書き込まれる。呼び出し元（`PagedKvCache`）は `download` 後に token を再検査して
-//!   poison する
+//! - `token == None`（非 tracked 版）: encode 直後に `ctx.synchronize()` まで行い、復帰時点で GPU 実行の完了・成否を
+//!   返す（「1 呼び出し = 完了保証」）
+//! - `token == Some`（tracked 版）: 待たずに返す。実行時エラーは `ctx.encode` と同一ロック区間でバッチへ登録した
+//!   `token` に、後続の `synchronize`（ホスト実体化 = `download`）が検出したとき書き込まれる。呼び出し元
+//!   （`PagedKvCache`）は `download` 後に token を再検査して poison する
 //!
 //! # unsafe
-//!
-//! encode 関数内の `setBuffer_offset_atIndex`／`setBytes_length_atIndex` に限る（FFI 境界。
-//! 既存 encode パターンと同じ範囲）。各ブロックに `// SAFETY:` を付ける。監査記録は
-//! `docs/device-resident-kv-unsafe-audit.md`。MSL の実コンパイルと実機一致は Mac 実機
-//! （#3172）で確認する（Linux では未検証）。
+//! encode 関数内の `setBuffer_offset_atIndex`／`setBytes_length_atIndex` に限る（FFI 境界）。各ブロックに
+//! `// SAFETY:` を付ける。監査記録は `docs/device-resident-kv-unsafe-audit.md`。MSL の実コンパイルと実機一致は
+//! Mac 実機（#3172）で確認する（Linux では未検証）。
 
 use fandhe_ai_tensor_core::{
     DispatchFailureCell, PagedAttentionArgs, PagedAttentionPlan, PagedKvLayout,

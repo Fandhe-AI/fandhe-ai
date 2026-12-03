@@ -1,29 +1,23 @@
-//! イシュー #3612: Mac mini の Metal で常駐チェーン（train・infer）の 1 step の時間を区間別に測る
-//! record-only 診断（`docs/compat-resident-train-step-decision.md` §17.6・事前登録手順
+//! Mac mini の Metal で常駐チェーン（train・infer）の 1 step の時間を区間別に測る record-only 診断
+//! （`docs/compat-resident-train-step-decision.md` §17.6・事前登録手順
 //! `docs/perf/logs/resident-chain-metal-breakdown-3612/RULE.txt`）。
 //!
 //! # 配置理由
-//!
 //! `MetalContext::synchronize_with_gpu_timestamps` は既定ビルドで `pub(crate)`、同期カウンタは
-//! `__diagnostic_batch_counters_snapshot` 経由のため、`infer_fixed_cost_diag_tests` と同じく crate 内部の
-//! 兄弟モジュールに置く（`Cargo.toml`・feature は変更しない。`#[cfg(test)]`・`#[ignore]` なので lib
-//! には入らず、本番経路は変わらない）。facade は dev-dependency にしない（別コピーができて
-//! singleton の `cached_context` が分かれ、カウンタとタイムスタンプが読めなくなるため）。facade の
-//! `train_step_resident`／`ResidentLoss::read`／`predict_resident_input` と同じ呼び出し列
-//! （`train_step_chain_diag_tests_3252` と同じ再現方式）を 1 スレッドで再現する。
+//! `__diagnostic_batch_counters_snapshot` 経由のため、`infer_fixed_cost_diag_tests` と同じく crate 内部の兄弟
+//! モジュールに置く（`Cargo.toml`・feature は変更しない。`#[cfg(test)]`・`#[ignore]` なので lib には入らず本番経路は変わらない）。facade は
+//! dev-dependency にしない（別コピーができて singleton の `cached_context` が分かれ、カウンタとタイムスタンプが
+//! 読めなくなるため）。facade の `train_step_resident`／`ResidentLoss::read`／`predict_resident_input` と同じ呼び出し列を
+//! 1 スレッドで再現する（`train_step_chain_diag_tests_3252` と同じ方式）。
 //!
 //! # 腕（RULE.txt）
-//!
-//! - **B0**（本番の同期位置）: train は prep（tape 作成・`snapshot_resident_params`・
-//!   `validate_train_step_device_chain`）／encode（`train_step_device_chain`）／read（新しい tape で
-//!   `read_train_step_loss`）の wall。infer は `predict_device_chain_resident` の wall。
-//!   定常 step で `wait_until_completed` の差分が 1 であることを assert する（Tape 経路への
-//!   フォールバックなら約 7）。
-//! - **B1**（GPU 時間の分離）: train の encode 直後・read の前に `synchronize_with_gpu_timestamps`
-//!   を明示的に呼び、`commit_wait`・`gpu_busy`（バッチの End−Start の和）・`host_fixed`
-//!   （`commit_wait − gpu_busy`）・`readout` を分ける。infer は `predict_device_chain_once` と同じ部品列
-//!   （`linear_forward_device` を層ごとに積む。Metal は `_into` 非対応で確保経路）を再現し、
-//!   出力が B0 の出力と bit 一致することを assert する。
+//! - **B0**（本番の同期位置）: train は prep（tape 作成・`snapshot_resident_params`・`validate_train_step_device_chain`）／encode（`train_step_device_chain`）／read（新しい tape で
+//!   `read_train_step_loss`）の wall。infer は `predict_device_chain_resident` の wall。定常 step で
+//!   `wait_until_completed` の差分が 1 であることを assert する（Tape 経路へのフォールバックなら約 7）。
+//! - **B1**（GPU 時間の分離）: train の encode 直後・read の前に `synchronize_with_gpu_timestamps` を呼び、
+//!   `commit_wait`・`gpu_busy`（バッチの End−Start の和）・`host_fixed`（`commit_wait − gpu_busy`）・`readout` を分ける。
+//!   infer は `predict_device_chain_once` と同じ部品列
+//!   （`linear_forward_device` を層ごとに積む。Metal は `_into` 非対応で確保経路）を再現し、出力が B0 と bit 一致することを assert する。
 //!
 //! 値の大小は assert しない（record-only）。hard 条件（wait の数・bit 一致・有限）だけ assert する。
 //! 1 run 分の JSONL を環境変数 `BREAKDOWN_3612_OUT` のパスへ追記する（未設定なら stdout のみ）。

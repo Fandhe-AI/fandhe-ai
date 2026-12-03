@@ -1,31 +1,24 @@
-//! 線形代数 4 カーネル（`shaders/linalg.metal`）の MSL ソース保持・パイプライン構築・
-//! 起動（イシュー #2676 Stage A、#3137 Stage B・設計記録
-//! `docs/backend-gpu-linalg-decision.md`）。
+//! 線形代数 4 カーネル（`shaders/linalg.metal`）の MSL ソース保持・パイプライン構築・起動
+//! （設計記録 `docs/backend-gpu-linalg-decision.md`）。
 //!
-//! # 役割と起動方式（Stage B。イシュー #3137）
+//! # 役割と起動方式
+//! [`MetalLinalg::new`] は `shaders/linalg.metal` を実行時コンパイルし、`linalg_lu_f32`／`linalg_lu_solve_f32`／
+//! `linalg_cholesky_f32`／`linalg_qr_f32` のパイプラインを保持する。`run_*_f32` はバッファ確保・
+//! `ctx.dispatch_sync` による起動・readback を完結させ、`ops.rs` の内部 opt-in ゲート
+//! （`crate::linalg::gpu_linalg_enabled`）の背後から呼ばれる。`setBuffer`／`setBytes` の `unsafe` は
+//! `crate::encoder_args`（監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md` §3 案 A）に集約し、
+//! 本モジュールは `unsafe` を含まない。
 //!
-//! [`MetalLinalg::new`] は `shaders/linalg.metal` を実行時コンパイルし、
-//! `linalg_lu_f32`／`linalg_lu_solve_f32`／`linalg_cholesky_f32`／`linalg_qr_f32`
-//! のパイプラインを保持する。`run_*_f32` はバッファ確保・`ctx.dispatch_sync` による
-//! 起動・readback を完結させ、`ops.rs` の内部 opt-in ゲート（`crate::linalg::
-//! gpu_linalg_enabled`）の背後から呼ばれる。`setBuffer`／`setBytes` の `unsafe` は
-//! `crate::encoder_args`（監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md`
-//! §3 案 A）に集約済みで、本モジュールは `unsafe` を含まない。
-//!
-//! # 不変条件（監査 §6 の申し送り）
-//!
-//! - `dispatch_sync` に固定する。バッファは関数スコープで生存し、`synchronize` 完了後に
-//!   読み戻すため MT-1 の生存契約を満たす。
-//! - `status`／`applied` は 0 初期化バッファ（`new_zeroed_i32`）で起動する（カーネルは
-//!   0 初期化を前提に 1 を立てるのみ）。
-//! - 因数分解 3 カーネルは単一 threadgroup（`(1,1,1)`）で起動する。幅は
-//!   `maxTotalThreadsPerThreadgroup` で clamp する（`crate::linalg::clamp_tg_width`）。
+//! # 不変条件（監査 §6）
+//! - `dispatch_sync` に固定する。バッファは関数スコープで生存し、`synchronize` 完了後に読み戻すため
+//!   MT-1 の生存契約を満たす。
+//! - `status`／`applied` は 0 初期化バッファ（`new_zeroed_i32`）で起動する（カーネルは 0 初期化を前提に 1 を立てるのみ）。
+//! - 因数分解 3 カーネルは単一 threadgroup（`(1,1,1)`）で起動し、幅は `maxTotalThreadsPerThreadgroup` で
+//!   clamp する（`crate::linalg::clamp_tg_width`）。
 //! - solve は `k == 0` では encode しない（grid 0 起動・0 長確保の回避。監査 §6-2）。
-//! - uint ストライドのラップは `crate::linalg::validate_launch_stride_headroom` で
-//!   拒否する（監査 §6-3）。
+//! - uint ストライドのラップは `crate::linalg::validate_launch_stride_headroom` で拒否する（監査 §6-3）。
 //!
-//! `[[buffer(i)]]` 番号は MSL 側宣言と一致させる（`tests/linalg_source_evidence.rs`
-//! が文字列で固定）。
+//! `[[buffer(i)]]` 番号は MSL 側宣言と一致させる（`tests/linalg_source_evidence.rs` が文字列で固定）。
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

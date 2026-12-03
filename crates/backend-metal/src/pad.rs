@@ -1,24 +1,14 @@
-//! `simdgroup_matrix`（8×8 ハードウェア行列演算命令）向け 8 の倍数パディング（TASK-1.8c・#40）。
+//! `simdgroup_matrix`（8×8 ハードウェア行列演算命令）向け 8 の倍数パディング。
 //!
-//! `crate::gemm::MetalGemm::dispatch_variant` が `GemmVariant::Simdgroup`
-//! を選択した際、入力 A・B を 8 の倍数の実効次元へ 0 パディングしてから
-//! Metal バッファへアップロードし、readback 後は [`unpad_matrix`] で元の
-//! m×n 形状へ切り出す（呼び出し元にパディングの有無を隠蔽する。
-//! `docs/spec/03-poc/poc-v2-4-metal-gemm/code/rust/src/metal_gemm.rs`
-//! の `pad8`/`pad_matrix`/`GemmCase::read_result` の移植）。
+//! `crate::gemm::MetalGemm::dispatch_variant` が `GemmVariant::Simdgroup` を選んだとき、入力 A・B を 8 の倍数の
+//! 実効次元へ 0 パディングしてからアップロードし、readback 後は [`unpad_matrix`] で元の m×n へ切り出す
+//! （呼び出し元にパディングの有無を隠蔽する）。
 //!
-//! 本モジュールは `objc2` 系 FFI に一切触れない純粋関数のみで構成する
-//! ため `cfg(target_os = "macos")` を付けず、Linux（CI・本実装環境）の
-//! `cargo test -p fandhe-ai-backend-metal` でも単体テストが回るようにしてある
-//! （`crate::gemm`・`crate::pipeline` 等の FFI 境界モジュールとは異なり
-//! macOS 実機なしで検証できる部分を切り出した設計判断）。
+//! `objc2` 系 FFI に触れない純粋関数のみなので `cfg(target_os = "macos")` を付けず、Linux（CI）でも単体テストが回る。
 //!
-//! **0 パディングが数値に影響しない理由**（[`pad_matrix`] のコメント参照）:
-//! `gemm_simdgroup` カーネルは内積を `simdgroup_multiply_accumulate` の
-//! 逐次累積で計算する。パディングした行・列は値 0 で埋めており、
-//! `0 * x = 0` の寄与は加算しても和を変えないため、k 方向のパディング
-//! （実効 k のうち元の k を超える範囲）を含めて計算しても元の GEMM 結果と
-//! bit 完全に一致する（REQ-2 の FMA 契約・複合判定に影響しない）。
+//! **0 パディングが数値に影響しない理由**（[`pad_matrix`] のコメント参照）: `gemm_simdgroup` カーネルは内積を
+//! `simdgroup_multiply_accumulate` の逐次累積で計算し、パディングした行・列は 0 で `0 * x = 0` の寄与は和を
+//! 変えない。k 方向のパディングを含めても元の GEMM 結果と bit 完全に一致する（REQ-2 の FMA 契約・複合判定に影響しない）。
 
 /// `x` を 8 の倍数へ切り上げる（`simdgroup_float8x8` の 8×8 タイル制約）。
 pub fn pad8(x: usize) -> usize {
@@ -57,7 +47,7 @@ pub fn pad_matrix<'a>(
 /// 経路（`Naive`/`Tiled`、および既にアラインメント済みの `Simdgroup`）では
 /// `src` をそのまま返す（複製しない）。呼び出し元は readback で得た
 /// 所有 `Vec` をそのまま渡すことで、ホスト側の結果メモリを一時的に倍化
-/// させる不要な全体コピーを避ける（レビュー指摘 #246 対応）。
+/// させる不要な全体コピーを避ける。
 pub fn unpad_matrix(
     src: Vec<f32>,
     rows_eff: usize,
@@ -161,7 +151,7 @@ mod tests {
         let ptr = src.as_ptr();
         let out = unpad_matrix(src, 2, 2, 2, 2);
         assert_eq!(out, vec![1.0f32, 2.0, 3.0, 4.0]);
-        // 形状一致時は複製せず所有権が移動することを確認（レビュー指摘 #246 対応）。
+        // 形状一致時は複製せず所有権が移動することを確認。
         assert_eq!(out.as_ptr(), ptr);
     }
 

@@ -1,19 +1,14 @@
-//! `shaders/linalg.metal` 4 カーネルの f32 ホスト逐語モデル（イシュー #2676・
-//! 設計記録 `docs/backend-gpu-linalg-decision.md` §3・§5）。
+//! `shaders/linalg.metal` 4 カーネルの f32 ホスト逐語モデル（設計記録 `docs/backend-gpu-linalg-decision.md` §3・§5）。
 //!
 //! # 目的
+//! カーネル起動の有無に依らず、「カーネルに写像した演算列が CPU 参照実装（f64）と統一複合判定で一致する」ことを
+//! 実機なし（Linux CI）で検証できるようにする。MSL は `#pragma clang fp contract(off)`・`precise::sqrt`・
+//! `precise::divide` で FMA 縮約なしの IEEE f32 を使うため、Rust の `*`／`-`／`/`／`f32::sqrt`（いずれも縮約せず
+//! 正しく丸められる）と同じ結果になる。各出力要素の算術順序（k 昇順の逐次ループ）はカーネルと同一で、
+//! 並列化は要素間のみ（decision §3）。
 //!
-//! カーネル起動（Stage B。#3137）の有無に依らず、
-//! 「カーネルに写像した演算列が CPU 参照実装（f64）と統一複合判定で一致する」
-//! ことを実機なし（Linux CI）で検証できるようにする。MSL は
-//! `#pragma clang fp contract(off)`・`precise::sqrt`・`precise::divide` で FMA
-//! 縮約なしの IEEE f32 を使うため、Rust の `*`／`-`／`/`／`f32::sqrt`（いずれも
-//! 縮約せず正しく丸められる）と同じ結果になる。各出力要素の算術順序（k 昇順の
-//! 逐次ループ）はカーネルと同一で、並列化は要素間のみ（decision §3）。
-//!
-//! 呼び出し元は `tests/linalg_model_parity.rs`（`CpuBackendOps` との突合）で、
-//! Stage B では実機出力との bit 比較（診断）にも使う。`objc2` 系 FFI に触れない
-//! ため `cfg(target_os = "macos")` を付けない（`adam_model.rs` と同じ判断）。
+//! 呼び出し元は `tests/linalg_model_parity.rs`（`CpuBackendOps` との突合）と、実機出力との bit 比較（診断）。
+//! `objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けない（`adam_model.rs` と同じ判断）。
 
 use crate::linalg::{LinalgDimError, invalid};
 
@@ -194,7 +189,7 @@ pub fn qr_f32(a: &[f32], m: usize, n: usize) -> Result<(Vec<f32>, Vec<f32>), Lin
         // `vv[0] = x0 - alpha` は |x0| が最大近傍（例 2e38）だと alpha との加算で
         // overflow するため、列を最大絶対値 `amax` で正規化してから反射ベクトルを
         // 形成する（v は後段で正規化されるためスケール不変。非有限は素通し）。
-        // MSL `linalg_qr_f32` も同一演算列（イシュー #2676 codex 指摘）。
+        // MSL `linalg_qr_f32` も同一演算列。
         let amax = x.iter().fold(0.0f32, |acc, e| acc.max(e.abs()));
         let inv_scale = if amax.is_finite() && amax > 0.0 {
             amax
