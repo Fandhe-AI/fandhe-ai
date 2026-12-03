@@ -1,107 +1,34 @@
-//! イシュー #782 codex-review P1 是正: 「レジスタスピル確認を完了して
-//! から本番結線せよ」を解消するため、`mma_f16` カーネルのレジスタスピル
-//! を実機で観測可能にする診断バイナリ。
+//! `mma_f16` カーネルのレジスタスピルを実機で観測するための PTX ダンプ診断バイナリ。
 //!
-//! ## 背景（前回の実機セッションで確認済みの制約）
+//! NVRTC は `-Xptxas -v` 相当のログを出さず、JIT キャッシュも成果物を残さないため、
+//! NVRTC で PTX を生成してダンプし、オフラインで `ptxas -arch=sm_121 -v` に掛ける
+//! （手順は `docs/perf/cuda-gemm-swizzle-ab.md` §3。ptxas の実行はオペレーターが手動で行う）。
+//! 本番カーネル定数（`MMA_WARP_TILES_M`/`_N`・`MMA_BM`/`MMA_BN`/`MMA_STAGES`）は変更しない。
 //!
-//! 1. `nvrtc::compile_ptx`（`src/nvrtc.rs`）は NVRTC の `-Xptxas -v` 相当
-//!    （レジスタ使用量ログ）のオプションを渡さない。cudarc 0.19.8 の
-//!    `CompileOptions` にも NVRTC 側にもそのようなログ出力の直接経路は
-//!    ない
-//! 2. `kernels_mma.rs` のカーネルソース取得関数（[`mma_f16_source`]／
-//!    [`mma_f16_source_with_swizzle`]）は非公開 `mod kernels_mma` の中に
-//!    あり、crate 外（本 example を含む）から到達不能だった
-//! 3. JIT キャッシュ（`module_cache.rs`）はコンパイル成果物をプロセス内
-//!    LRU に保持するのみで、ディスクへ成果物（PTX・cubin）を残さない
+//! ダンプ対象: base・swizzle 版、warp タイル候補、ブロックタイル・段数候補（いずれも
+//! `__launch_bounds__` なし/あり。候補表は `docs/perf/cuda-gemm-mma-warp-tile-register-budget.md`
+//! と `docs/perf/cuda-gemm-mma-block-tile-stages.md` の §3.1）。共有メモリ要求量が実デバイスの
+//! opt-in 上限（`optin_budget_bytes`）を超える候補は、除外根拠を標準出力へ記録してダンプしない。
 //!
-//! DGX Spark GB10 実機には CUDA 13.0 toolkit（`/usr/local/cuda-13.0/bin/
-//! ptxas`）が入っているため、**NVRTC で PTX を生成してファイルへダンプし、
-//! オフラインで `ptxas -arch=sm_121 -v` に掛ける**のが、上記制約下での
-//! 最小の観測経路である（NVRTC 自体の呼び出しオプション拡張・JIT
-//! キャッシュへの成果物永続化は本 example のスコープ外）。
+//! 動的 SMEM 変種は実機の構文検証が未了で、本番起動側の opt-in 結線
+//! （`CudaFunction::set_attribute`・`shared_mem_bytes`）も未実装（追跡: #804）。
 //!
-//! `mma_f16_source()`（base）と `mma_f16_source_with_swizzle(group_width)`
-//! （L2 再利用スウィズル適用版。イシュー #499・#782。動的選択幅は
-//! `diagnostics::mma_swizzle_group_width` が実デバイスの SM 数から導出
-//! する）の 2 ソースを NVRTC でコンパイルし、`.ptx` としてディスクへ書き
-//! 出す。ptxas 自体の実行・ログ読み取りは本 example のスコープ外とし
-//! （NVRTC → PTX ダンプまでが本 example の責務。ptxas 呼び出しは
-//! オペレーターが手動で行う）、具体的な手順は `docs/perf/
-//! cuda-gemm-swizzle-ab.md` §3「レジスタスピル確認」に記載する。
-//!
-//! ## warp タイル拡大候補（イシュー #803 追加）
-//!
-//! 上記 base／swizzle に加え、warp タイル拡大候補（`docs/perf/
-//! cuda-gemm-mma-warp-tile-register-budget.md` §3.1 候補表: 2x2 現行・
-//! 2x4 案 A・4x2 案 B・4x4 案 C）× `__launch_bounds__`（なし／導出スレッド
-//! 数で明示付与）の組み合わせを `diagnostics::mma_f16_source_with_warp_tiles`
-//! （`kernels_mma.rs` 側ドキュメンテーションコメント参照）でダンプする。
-//! **本番カーネル定数（`MMA_WARP_TILES_M`/`_N`）は変更しない**（本番結線は
-//! 後続 #804 のスコープ）。
-//!
-//! ## ブロックタイル拡大・ステージ数増候補（イシュー #804 追加）
-//!
-//! 上記 warp タイル候補に加え、ブロックタイル（`BM`/`BN`/`BK`）・段数
-//! （`STAGES`）を組み合わせた候補（`docs/perf/
-//! cuda-gemm-mma-block-tile-stages.md` §3.1 候補表: ステージ増のみ
-//! `bt64x128_s4`・タイル拡大 `bt128x128_s3_wt2x4`・タイル拡大+
-//! `bt128x256_s3_wt4x4`・タイル拡大+ステージ増 `bt128x256_s4`）×
-//! `__launch_bounds__`（なし／導出スレッド数）を
-//! `diagnostics::mma_f16_source_with_block_tile` でダンプする。全候補が
-//! 静的 48KiB を超え opt-in 動的共有メモリを要求するため、生成ソースは
-//! `extern __shared__` 変種になる。各候補の共有メモリ要求量は接続中の
-//! 実デバイスの opt-in 上限（`optin_budget_bytes`。下記）と比較し、
-//! 超過する候補のみ机上除外して除外根拠（実測要求量・実測上限）を
-//! 標準出力へ記録しダンプしない（codex-review P1 是正・PR #831:
-//! `bt128x256_s4`〈机上見積もり 108,544B〉を GB10 実測値〈101,376B〉との
-//! 比較で固定的に除外していたのを、実測上限との動的比較へ是正した。
-//! GB10 以外の opt-in 上限がより大きいデバイスでは本候補も他候補と
-//! 同様にダンプされる）。**本番カーネル定数
-//! （`MMA_BM`/`MMA_BN`/`MMA_STAGES`）は変更しない**（実機到達不能のため
-//! #804 実装セッション時点では本番結線を行わず、診断機構整備のみに留めた。
-//! `docs/cuda-tensor-core-design.md` §16 参照）。動的 SMEM 化を伴う生成
-//! ソースは NVRTC/ptxas での実機構文検証を経ておらず、本番起動側の
-//! opt-in 結線（`CudaFunction::set_attribute`・`shared_mem_bytes`）も
-//! 未実装のままである。
-//!
-//! `internal-diagnostics` feature（既定 off）を要求する。本 example が使う
-//! `fandhe_ai_backend_cuda::diagnostics::{mma_f16_source, mma_f16_source_with_swizzle,
-//! mma_f16_source_with_warp_tiles, mma_f16_source_with_block_tile,
-//! mma_swizzle_group_width}` は非公開 `mod kernels_mma`／`mod swizzle` への
-//! 薄い診断用ラッパーであり、既定ビルドの
-//! 公開 API 面（`facade`）には出さない契約（`lib.rs::diagnostics` モジュール
-//! 冒頭コメント・`examples/gemm_mma_swizzle_bench.rs` と同じ feature ゲート
-//! 方針を踏襲）。
-//! `gemm_mma_swizzle_bench.rs` は `Cargo.toml` の `[[example]]
-//! required-features` で本 feature を要求し、feature 未指定時は
-//! `cargo build --workspace --all-targets`（自動ターゲット走査）から
-//! 静かに除外される方式だが、本 example は「feature なしでもビルドは
-//! 成立する no-op main を明示的に持つ」ことを要件としているため
-//! `required-features` は使わず、ファイル内を丸ごと `#[cfg(feature =
-//! "internal-diagnostics")]`／`#[cfg(not(...))]` で分岐する。これにより
-//! `cargo build -p fandhe-ai-backend-cuda --example mma_ptx_dump`（feature 未指定を
-//! 明示指定）でもビルドが成立する。
-//!
-//! ## 実行手順
+//! `internal-diagnostics` feature（既定 off）を要求する。使う `fandhe_ai_backend_cuda::diagnostics::*`
+//! は非公開 `mod kernels_mma`／`mod swizzle` への薄い診断用ラッパーで、既定ビルドの公開 API 面
+//! （`facade`）には出さない契約（`lib.rs::diagnostics` モジュール冒頭コメント参照）。feature なしでも
+//! ビルドが成立する no-op main を持つため `required-features` は使わず、ファイル内を
+//! `#[cfg(feature = "internal-diagnostics")]`／`#[cfg(not(...))]` で分岐する。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example mma_ptx_dump --release \
 //!     --features internal-diagnostics -- --out-dir /tmp/mma-ptx-dump
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載環境では、初期化・コンパイル失敗を検出した
-//! 時点で理由を表示し非 0 終了する（本バイナリは CI では実行されず
-//! （`cargo build --workspace --all-targets` によるビルド検証のみ）、
-//! 実機セッションでの手動実行が前提のため、`gemm_profile_target.rs` の
-//! ような `--allow-missing-driver` opt-in は設けない。実行するからには
-//! 実機到達を前提とする）。
-//!
-//! `mma.sync` 経路は cc<8.0 環境では利用できない（`kernels_mma.rs`
-//! 冒頭コメント参照）。NVRTC コンパイル自体はターゲット `arch` 文字列を
-//! 渡すだけで実行元デバイスの compute capability に依存しないが、
-//! 生成される PTX の意味（実機で使われる命令セット）は `arch` に従う
-//! ため、本 example は接続中のデバイス（`CudaDevice::new(0)`）の
-//! `arch()` をそのまま使う。
+//! CUDA・NVRTC 非搭載環境では、初期化・コンパイル失敗の時点で理由を表示し非 0 終了する
+//! （実機での手動実行が前提のため `--allow-missing-driver` は設けない）。`mma.sync` 経路は
+//! cc<8.0 では利用できず（`kernels_mma.rs` 冒頭コメント参照）、NVRTC コンパイル自体は実行元の
+//! compute capability に依存しないが、生成 PTX の命令セットは `arch` に従うため、`arch` は
+//! 接続中のデバイスの `arch()` をそのまま使う。
 
 #[cfg(feature = "internal-diagnostics")]
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, compile_ptx, diagnostics};
@@ -154,15 +81,10 @@ fn sm_arch_string(device: &CudaDevice) -> String {
 /// 同一の引数形式で NVRTC を呼ぶ必要がある。`sm_arch_string` の `sm_XY`
 /// 形式を誤って渡すと、レジスタ確認の対象が本番と異なるコンパイル結果に
 /// なってしまう）。
-/// `out_path` に PTX テキストを書き出す。codex-review P0 是正
-/// （PR #784 イシュー #782）: `std::fs::write` は対象が symlink でも無条件
-/// truncate するため、`--out-dir` 配下に攻撃者が仕込んだ symlink（例:
-/// `mma_f16_base.ptx -> /etc/passwd`）経由でリンク先の任意ファイルを
-/// 破壊できてしまう。`OpenOptions::create_new(true)` は対象パスが
-/// 既存（symlink を含む）の場合に `AlreadyExists` で失敗し新規作成しか
-/// 許さないため、既存ファイル・symlink への書き込み（上書き）を構造的に
-/// 防げる。ファイル名は呼び出し元で固定名（`mma_f16_base.ptx` 等）のみを
-/// 渡す契約を維持し、外部入力から合成しない。
+/// `out_path` に PTX テキストを書き出す。`std::fs::write` は symlink でも無条件 truncate
+/// し、`--out-dir` 配下の symlink 経由で任意ファイルを破壊できるため、
+/// `OpenOptions::create_new(true)` で既存パス（symlink 含む）を `AlreadyExists` で失敗させ、上書きを構造的に防ぐ。
+/// ファイル名は呼び出し元が固定名（`mma_f16_base.ptx` 等）のみを渡し、外部入力から合成しない。
 #[cfg(feature = "internal-diagnostics")]
 fn dump_ptx(
     src: &str,
@@ -206,21 +128,12 @@ fn dump_ptx(
     Ok(())
 }
 
-/// シェルの単一引用符でパスをクォートする（貼り付け実行時の任意コマンド
-/// 実行対策。codex-review P0 是正・PR #784 イシュー #782）。`--out-dir`
-/// はオペレーター入力であり空白・`;`・`$()` 等を含みうるため、手順出力
-/// （operator がそのまま端末に貼り付ける想定の `ptxas` コマンド例）へ
-/// 未クォートで埋め込むとコマンドインジェクションが成立する。POSIX
-/// シェルの単一引用符内では `'` 自身のみがエスケープを要し、
-/// `'\''`（引用符を閉じる→エスケープした `'` を挟む→再度開く）で
-/// 表現するのが標準的な手法。手動でのシェル往復確認済み（`/tmp/a b`・
-/// `/tmp/x;id`・`/tmp/$(id)`・`/tmp/it's` の 4 ケースで `sh -c "printf %s
-/// <quoted>"` が原文をバイト単位で再現することを確認。パスの実体は
-/// `PathBuf::display()`（呼び出し元）由来のため、非 UTF-8 パスでは
-/// `display()` 自体が置換文字 `U+FFFD` を挿入しうる点に注意（不正な
-/// バイト列を安全に丸めるだけで、`'` を合成することはないためクォート
-/// 安全性には影響しないが、生成されるコマンドが本来のファイルを指さなく
-/// なりうる）。
+/// シェルの単一引用符でパスをクォートする。`--out-dir` はオペレーター入力で空白・`;`・`$()`
+/// 等を含みうるため、貼り付け実行する `ptxas` コマンド例へ未クォートで埋め込むとコマンド
+/// インジェクションが成立する。単一引用符内では `'` だけがエスケープを要し、`'\''`
+/// （閉じる→エスケープした `'`→再度開く）で表現する。非 UTF-8 パスでは `display()` が
+/// `U+FFFD` を挿入しうる（`'` は合成されずクォート安全性は保たれるが、コマンドが本来の
+/// ファイルを指さなくなりうる）。
 #[cfg(feature = "internal-diagnostics")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -260,12 +173,9 @@ fn main() {
         std::process::exit(1);
     }
 
-    // codex-review P0 是正（PR #784 イシュー #782）: `--out-dir` が
-    // symlink（またはその途中要素が symlink）の場合でも `create_dir_all`
-    // はリンク先を辿って成功しうる。`canonicalize` でシンボリックリンクを
-    // 解決した実パスへ確定させ、かつ解決先が実在するディレクトリで
-    // あることを検査してから、以降のファイル書き出しに使う（この
-    // 実パスに対して `dump_ptx` の `create_new` が効くようにする）。
+    // `--out-dir` が symlink（途中要素を含む）でも `create_dir_all` はリンク先を辿って成功
+    // しうるため、`canonicalize` で実パスへ確定し、実在ディレクトリであることを検査してから
+    // 書き出しに使う（この実パスに対して `dump_ptx` の `create_new` が効く）。
     let out_dir = match std::fs::canonicalize(&out_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -359,11 +269,9 @@ fn main() {
     // cubin を出力させる（advisor 指摘の是正。cubin 自体は破棄してよく
     // `-v` の stderr ログのみが目的）。
     //
-    // codex-review P0 是正（PR #784 イシュー #782）: `base`/`swizzle` は
-    // `--out-dir`（オペレーター入力）由来のパスを含むため、貼り付け実行を
-    // 想定した手順文字列へ未クォートで埋め込むとシェルインジェクションが
-    // 成立しうる（空白・`;`・`$()` を含むパス等）。`shell_quote` で各パスを
-    // 単一引用符クォートしたうえで埋め込む。
+    // `base`/`swizzle` は `--out-dir`（オペレーター入力）由来で、貼り付け実行する手順文字列へ
+    // 未クォートで埋め込むとシェルインジェクションが成立しうるため、`shell_quote` で
+    // 単一引用符クォートしてから埋め込む。
     let base_q = shell_quote(&base_path.display().to_string());
     let base_cubin_q = shell_quote(&format!("{}.cubin", base_path.display()));
     let swizzle_q = shell_quote(&swizzle_path.display().to_string());
@@ -422,20 +330,12 @@ fn main() {
         }
     }
 
-    // イシュー #804: ブロックタイル拡大・ステージ数増候補（実装計画
-    // Step 1 の候補表。`docs/perf/cuda-gemm-mma-block-tile-stages.md` §3.1）を
-    // launch_bounds なし/あり（値=導出スレッド数）の 2 通りずつダンプする。
-    // `optin_budget_bytes` は codex-review P1 是正（PR #831）: GB10 実測値
-    // （101,376B。`docs/perf/sm121-device-attributes.md` 出典）を直書きせず、
-    // 接続中の実デバイスから `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`
-    // （`device.rs::shared_memory_per_block_optin`）を都度取得して渡す
-    // （`num_sms` と同じ fail-closed 方針: 取得失敗時は既知の固定値へ
-    // フォールバックせずエラー終了する。`docs/perf/sm121-device-attributes.md`
-    // の教訓——他デバイスの実測値を GB10 の値と誤扱いした過去の不備
-    // 〈#758〉の再発防止）。これにより GB10 以外のデバイスで実行した場合も
-    // その実機の opt-in 上限で候補の受理・除外を判定できる。#803 の warp
-    // タイル拡大ループ（上記）と同じ「不一致は生成関数自体が fail-closed で
-    // 拒否する」契約に依拠する。
+    // ブロックタイル拡大・ステージ数増候補（`docs/perf/cuda-gemm-mma-block-tile-stages.md`
+    // §3.1）を launch_bounds なし/あり（値=導出スレッド数）の 2 通りずつダンプする。
+    // `optin_budget_bytes` は GB10 実測値を直書きせず、接続中の実デバイスから
+    // `device.rs::shared_memory_per_block_optin` で都度取得する（`num_sms` と同じ fail-closed:
+    // 取得失敗時は固定値へフォールバックせずエラー終了。他デバイスの実測値の誤用を防ぐ。#758）。
+    // 不一致は生成関数自体が fail-closed で拒否する契約に依拠する。
     let optin_budget_bytes = match device.shared_memory_per_block_optin() {
         Some(v) => v,
         None => {
@@ -464,15 +364,9 @@ fn main() {
         ("bt128x128_s3_wt2x4", 128, 128, 32, 3, 2, 4, 512),
         // ブロックタイル拡大+（128x256・warp4x4。81,408B）。
         ("bt128x256_s3_wt4x4", 128, 256, 32, 3, 4, 4, 512),
-        // ブロックタイル拡大+ステージ増（128x256・S4・warp4x4。机上見積もり
-        // 108,544B。codex-review P1 是正（PR #831）: GB10 実測値
-        // 101,376B ではハードコードで固定除外していたが、実測上限
-        // （`optin_budget_bytes`。上記）以下のデバイスでは有効な候補
-        // のため固定除外せず、他候補と同じ経路（下記ループ）へ通す。
-        // 収まらない場合の判定は `mma_f16_source_with_block_tile` 側の
-        // 実測比較（`smem_bytes > optin_budget_bytes`）に委譲し、下記
-        // ループが opt-in 予算超過エラーのみ非致命的に扱ってログへ
-        // 実測値を出力する（#804 実装計画 Step 1 候補表参照）。
+        // ブロックタイル拡大+ステージ増（128x256・S4・warp4x4。机上見積もり 108,544B）。
+        // 固定除外せず他候補と同じ経路（下記ループ）へ通し、opt-in 上限超過の判定は
+        // `mma_f16_source_with_block_tile` 側（`smem_bytes > optin_budget_bytes`）に委譲する。
         ("bt128x256_s4", 128, 256, 32, 4, 4, 4, 512),
     ] {
         for launch_bounds in [None, Some(threads)] {

@@ -1,45 +1,20 @@
-//! JIT キャッシュ（`nvrtc.rs`）のヒット/ミス・並行コンパイル競合・
-//! 破損検出の網羅的回帰テスト（イシュー #529・Phase C-10）。
+//! JIT キャッシュ（`nvrtc.rs`）のヒット/ミス・並行コンパイル競合・破損検出の網羅的回帰テスト
+//! （イシュー #529）。
 //!
-//! # なぜ `crates/backend-cuda/tests/`（integration test）ではなく本ファイル
-//! （`nvrtc` モジュールの子モジュール）に置くか
-//!
-//! JIT キャッシュ API（[`super::store_cache_entry_in`]・
-//! [`super::load_cache_entry_in`]・[`super::cache_entry_path_in`]・
-//! [`super::validate_cache_entry`] 等）はいずれも `pub(crate)` にすら
-//! 満たない module-private `fn` である（`nvrtc.rs` 各関数のドキュメン
-//! テーションコメント参照: 「crate 外から呼び出す手段はない」設計が
-//! 意図的に維持されている）。Rust の可視性規則上、非 `pub` アイテムは
-//! 定義モジュール（`nvrtc`）とその子孫モジュールからしかアクセスできず、
-//! `crates/backend-cuda/tests/` 配下の integration test はクレート外部と
-//! 同じ扱い（`nvrtc` の子孫ではない）のため到達できない。可視性を
-//! `pub(crate)` へ広げる変更は記録済みの設計判断（`docs/
-//! cuda-jit-cache-design.md`）を変える承認事項になるため、本イシューの
-//! スコープ（テスト追加のみ）では行わない。
-//!
-//! 代わりに本ファイルは `nvrtc.rs` の `mod tests`（C-3・#509）とは別の、
-//! `nvrtc` 直下の兄弟モジュールとして `#[path]` 属性で配置する（宣言は
-//! `nvrtc.rs` 末尾を参照）。`use super::*;` により `nvrtc` 本体の
-//! 非 `pub` アイテム（`store_cache_entry_in`・`cache_entry_path_in`・
-//! `validate_cache_entry`・`fs`・`Path`／`PathBuf` 等）へ直接到達できる。
-//! `mod tests` の private ヘルパー（`sample_key` 等）は兄弟モジュールから
-//! 見えないため、下記 `sample_descriptor`／`sample_source`／`sample_key`／
-//! `fresh_temp_dir` は本ファイル内に独立して定義する（`mod tests` 側の
-//! 同名ヘルパーと実装は意図的に同型だが、モジュール境界をまたいだ結合を
-//! 避けるため複製する）。既存テスト（roundtrip・不在ミス・ptx 欠落ミス・
-//! 空 source ミス・不正 UTF-8 ミス・store 二重書き吸収・破損置換・
-//! 0 バイト残骸置換・非ディレクトリ占有置換・スレッド並行 store・
-//! symlink／FIFO／サイズ超過拒否・`ensure_cache_root_in` 系）とは重複
-//! しない観点のみを追加する（実装計画 §2「既存カバレッジ」節）。
+//! JIT キャッシュ API（[`super::store_cache_entry_in`]・[`super::load_cache_entry_in`]・
+//! [`super::cache_entry_path_in`]・[`super::validate_cache_entry`] 等）は module-private（意図的に
+//! crate 外から呼べない設計。可視性を広げるのは `docs/cuda-jit-cache-design.md` の設計判断を変える
+//! 承認事項）のため、integration test ではなく `nvrtc` 直下の兄弟モジュールとして `#[path]`
+//! 属性で配置する（宣言は `nvrtc.rs` 末尾）。`use super::*;` で `nvrtc` の非 `pub` アイテムへ到達する。
+//! `nvrtc.rs` の `mod tests` の private ヘルパーは見えないため、`sample_descriptor`／`sample_source`／
+//! `sample_key`／`fresh_temp_dir` は境界をまたいだ結合を避けて本ファイル内に独立して定義する。
+//! `mod tests` の既存テストとは重複しない観点のみを扱う。
 //!
 //! # `get_or_compile`: C-4（#511）想定導線のテストローカル・シミュレーション
 //!
-//! C-4（プロセス内 LRU・NVRTC 実結線）はイシュー #529 時点で未実装
-//! （実機待ち）。[`get_or_compile`] は C-4 が結線する想定の
-//! 「ミス→コンパイル→store→hit」プロトコルを、実際の NVRTC 呼び出し
-//! （高コスト処理）の代わりに呼び出し元が渡すクロージャで代替して
-//! 検証するためだけのテストヘルパーであり、本番コード（`nvrtc.rs` 本体）
-//! には一切手を加えない。
+//! C-4（プロセス内 LRU・NVRTC 実結線。追跡: #511）は未実装。[`get_or_compile`] は想定する
+//! 「ミス→コンパイル→store→hit」プロトコルを、NVRTC 呼び出しの代わりに呼び出し元のクロージャで
+//! 代替して検証するためだけのテストヘルパーで、本番コード（`nvrtc.rs` 本体）には手を加えない。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -576,11 +551,9 @@ const MP_CHILD_INDEX_ENV: &str = "RAI_C10_MP_CHILD_INDEX";
 /// - `mp_sync/go`: 親が全 ready を確認した後に作成する空ファイル。
 ///   子プロセスはこれの出現をポーリングしてから store を呼ぶ。
 ///
-/// この 2 段階同期がないと、先行して spawn されたプロセスが後続プロセス
-/// の起動前に書き込みを完了し得るため、受け入れ基準が要求する rename
-/// 競合（複数プロセスが cold cache を確認した状態から同時に store へ
-/// 進む状況）を通らずにテストが成功してしまう（イシュー #529 コメント
-/// `PRRT_kwDOTuUCJc6ZnY5S`・codex-review 指摘）。
+/// この 2 段階同期がないと、先行して spawn されたプロセスが後続プロセスの起動前に書き込みを完了し得る
+/// ため、rename 競合（複数プロセスが cold cache を確認した状態から同時に store へ進む状況）を通らずに
+/// テストが成功してしまう。
 mod mp_sync {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -657,14 +630,9 @@ fn mp_store_child() {
     let key = sample_key();
     let src = sample_source();
 
-    // 受け入れ基準 1 が要求する「rename 競合の経路を実際に通ること」を
-    // 保証するため、ready マーカーを立てる前に cache が cold（未ヒット）
-    // であることを確認する。barrier（`go` は全 N ready 揃うまで書かれ
-    // ない）によりこの時点で cache が warm になっていることはないはず
-    // だが、barrier が破綻した場合はここで検知して fail-closed に落ちる
-    // （黙って「全プロセスが起動済み」を仮定した緩いテストへ後退しない
-    // ため。イシュー #529 コメント `PRRT_kwDOTuUCJc6ZnY5S`・codex-review
-    // 指摘対応）。
+    // 「rename 競合の経路を実際に通ること」を保証するため、ready マーカーを立てる前に cache が cold
+    // であることを確認する。barrier が破綻して warm になっていれば、ここで検知して fail-closed に
+    // 落ちる（黙って「全プロセスが起動済み」を仮定した緩いテストへ後退しない）。
     let cold = load_cache_entry_in(&root, &key, &src).expect("child cold-cache load must succeed");
     assert!(
         cold.is_none(),
@@ -687,17 +655,13 @@ fn mp_store_child() {
 ///
 /// `std::env::current_exe()`（本テストバイナリ自身のパス）を
 /// `--exact mp_store_child` で N 回再帰起動する。シェルは経由せず
-/// `std::process::Command` に固定引数のみを渡す（A03 インジェクション
-/// 対策。`.claude/rules/security.md`）。
+/// `std::process::Command` に固定引数のみを渡す（A03 インジェクション対策。
+/// `.claude/rules/security.md`）。
 ///
-/// spawn する順序だけでは「全 N プロセスが cold cache を確認してから
-/// 同時に store へ進む」状況を保証できない（先に起動した子が後続の
-/// 起動前に書き込みを完了してしまうと、後続は既存の有効エントリを
-/// 見るだけになり rename 競合の経路を一度も通らずテストが偽陽性で
-/// 成功しうる。イシュー #529 コメント `PRRT_kwDOTuUCJc6ZnY5S`・
-/// codex-review 指摘）。そのため `mp_sync` の barrier（子は ready
-/// マーカーを立てて `go` を待ち、親は全 ready を確認してから `go` を
-/// 書く）で全子プロセスの store 開始を同時刻へ揃える。
+/// spawn 順だけでは「全 N プロセスが cold cache を確認してから同時に store へ進む」状況を保証できず、
+/// 先行した子が書き込みを完了すると後続は rename 競合の経路を通らず偽陽性になる。そのため `mp_sync`
+/// の barrier（子は ready マーカーを立てて `go` を待ち、親は全 ready を確認してから `go` を書く）で
+/// 全子プロセスの store 開始を同時刻へ揃える。
 #[test]
 fn multiprocess_concurrent_store_absorbs_rename_race() {
     const N: usize = 5;
@@ -939,14 +903,12 @@ fn stale_tmp_dirs_do_not_break_store_or_load() {
 }
 
 // ============================================================================
-// PR #703 codex-review P0 回帰テスト（イシュー #511）
+// ワークスペース境界・キャッシュエントリ権限の回帰テスト（イシュー #511）
 //
-// 1. `runtime_workspace_root` の境界解決を cwd 直接採用からマーカー探索
-//    （`.git`／`[workspace]` Cargo.toml）へ変更した契約の回帰確認
-//    （`find_workspace_root_from`）。
-// 2. `load_cache_entry_at` のキャッシュエントリ権限検査（group／other
-//    書き込み可能なエントリはミス扱いにする）の回帰確認
-//    （`is_cache_entry_permission_untrusted`・`load_cache_entry_in` 経由）。
+// 1. `runtime_workspace_root` の境界解決（cwd 直接採用ではなくマーカー探索〈`.git`／
+//    `[workspace]` Cargo.toml〉。`find_workspace_root_from`）
+// 2. `load_cache_entry_at` のキャッシュエントリ権限検査（group／other 書き込み可能な
+//    エントリはミス扱い。`is_cache_entry_permission_untrusted`・`load_cache_entry_in` 経由）
 // ============================================================================
 
 /// `.git` ディレクトリを持つ祖先が境界として検出されること。
@@ -955,11 +917,9 @@ fn find_workspace_root_from_detects_git_ancestor() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = fresh_temp_dir("workspace-root-git");
-    // 環境の umask（例 `002`）に依存せず group 書き込みビットを持たない
-    // ことを保証する（イシュー #511 PR #703 codex-review P0 再指摘対応で
-    // `has_workspace_root_marker` が group 書き込みビットも拒否条件に
-    // 含めるようになったため、`fs::create_dir_all` の既定モードが umask
-    // `002` 環境で `0o775` になり誤ってミス扱いされるのを防ぐ）。
+    // 環境の umask（例 `002`）に依存せず group 書き込みビットを持たないことを保証する
+    // （`has_workspace_root_marker` は group 書き込みビットも拒否するため、umask `002` 環境の
+    // `0o775` が誤ってミス扱いされるのを防ぐ）。
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
         .expect("must pin workspace root dir permissions to non-group-writable");
     fs::create_dir_all(root.join(".git")).expect("must create .git marker dir");
@@ -982,9 +942,8 @@ fn find_workspace_root_from_detects_workspace_cargo_toml_ancestor() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = fresh_temp_dir("workspace-root-cargo-toml");
-    // 環境の umask（例 `002`）に依存せず group 書き込みビットを持たない
-    // ことを保証する（上記 `find_workspace_root_from_detects_git_ancestor`
-    // と同じ理由。イシュー #511 PR #703 codex-review P0 再指摘対応）。
+    // 環境の umask（例 `002`）に依存せず group 書き込みビットを持たないことを保証する
+    // （上記 `find_workspace_root_from_detects_git_ancestor` と同じ理由）。
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
         .expect("must pin workspace root dir permissions to non-group-writable");
     fs::write(
@@ -1022,15 +981,11 @@ fn find_workspace_root_from_ignores_non_workspace_cargo_toml() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// group／other 書き込み可能なディレクトリに置かれた `.git` は境界
-/// マーカーとして信頼されないこと（Cursor Bugbot 指摘〈Forgeable
-/// workspace root markers〉対応の回帰確認: `/tmp` 等の共有祖先ディレクトリ
-/// 配下に攻撃者が `.git` を仕込むだけで `workspace_root` を偽造できない
-/// ことを検証する。所有 uid が異なるケースはテスト環境で別 uid の
-/// プロセスを起動できないため権限ビットのみで検証するが、
-/// `has_workspace_root_marker` は mode・uid いずれか一方でも信頼できない
-/// 場合に拒否する実装のため、mode 側の検証だけでも「両方満たす場合のみ
-/// 信頼する」契約の主要部分をカバーする）。
+/// group／other 書き込み可能なディレクトリに置かれた `.git` は境界マーカーとして信頼されないこと
+/// （`/tmp` 等の共有祖先ディレクトリ配下に攻撃者が `.git` を仕込むだけで `workspace_root` を偽造
+/// できないことの回帰確認）。所有 uid が異なるケースは別 uid のプロセスを起動できないため権限
+/// ビットのみで検証するが、`has_workspace_root_marker` は mode・uid いずれか一方でも信頼できない
+/// 場合に拒否するため、mode 側の検証だけでも「両方満たす場合のみ信頼する」契約の主要部分をカバーする。
 #[test]
 fn has_workspace_root_marker_rejects_world_writable_git_ancestor() {
     use std::os::unix::fs::PermissionsExt;
@@ -1056,16 +1011,11 @@ fn has_workspace_root_marker_rejects_world_writable_git_ancestor() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// group 書き込み可能なディレクトリに置かれた `.git` は境界マーカーと
-/// して信頼されないこと（イシュー #511 PR #703 codex-review P0 再指摘
-/// 〈group-writable ancestor を workspace root として信頼している〉への
-/// 回帰確認）。旧実装は other 書き込みビット〈`0o002`〉のみを拒否条件と
-/// し、group 書き込みビット〈`0o020`〉を意図的に許容していたため、
-/// 同一グループの別 uid のユーザーが `.git`／`[workspace]` Cargo.toml を
-/// 仕込んで `workspace_root` を偽装できた。所有 uid が異なるケースは
-/// テスト環境で別 uid のプロセスを起動できないため権限ビットのみで
-/// 検証する（上記 `has_workspace_root_marker_rejects_world_writable_git_ancestor`
-/// と同じ理由）。
+/// group 書き込み可能なディレクトリに置かれた `.git` は境界マーカーとして信頼されないこと。
+/// other 書き込みビット〈`0o002`〉だけでなく group 書き込みビット〈`0o020`〉も拒否しないと、同一
+/// グループの別 uid のユーザーが `.git`／`[workspace]` Cargo.toml を仕込んで `workspace_root` を
+/// 偽装できる。所有 uid が異なるケースは別 uid のプロセスを起動できないため権限ビットのみで検証する
+/// （上記 `has_workspace_root_marker_rejects_world_writable_git_ancestor` と同じ理由）。
 #[test]
 fn has_workspace_root_marker_rejects_group_writable_git_ancestor() {
     use std::os::unix::fs::PermissionsExt;
@@ -1091,11 +1041,8 @@ fn has_workspace_root_marker_rejects_group_writable_git_ancestor() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// マーカーがどの祖先にも存在しない場合は `None`（呼び出し元
-/// `runtime_workspace_root` は `Err` へ変換し、ディスクキャッシュなし
-/// 運転へ縮退する。境界不明を許容側で埋めない契約の回帰確認。イシュー
-/// #511 PR #703 codex-review P0 指摘: 旧実装は cwd をそのまま境界として
-/// 受理しており、この「不明なら拒否」という契約自体を持たなかった）。
+/// マーカーがどの祖先にも存在しない場合は `None`（呼び出し元 `runtime_workspace_root` は `Err` へ
+/// 変換し、ディスクキャッシュなし運転へ縮退する。境界不明を許容側で埋めない契約の回帰確認）。
 #[test]
 fn find_workspace_root_from_returns_none_without_any_marker() {
     // マーカーを一切置かない孤立した一時ディレクトリ木。祖先を root まで
@@ -1116,11 +1063,9 @@ fn find_workspace_root_from_returns_none_without_any_marker() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// group 書き込み可能な `kernel.ptx` を持つ既存エントリは、`kernel.cu`
-/// が要求元ソースと一致していてもミス扱い（`Ok(None)`）になり、NVRTC
-/// 再コンパイルへフォールバックすること（PR #703 codex-review P0 指摘の
-/// 再現条件: `kernel.cu` を維持したまま `kernel.ptx` だけを書き換える
-/// 攻撃シナリオに対する権限ベースの防御を検証する）。
+/// group 書き込み可能な `kernel.ptx` を持つ既存エントリは、`kernel.cu` が要求元ソースと一致していても
+/// ミス扱い（`Ok(None)`）になり、NVRTC 再コンパイルへフォールバックすること（`kernel.cu` を維持
+/// したまま `kernel.ptx` だけを書き換える攻撃シナリオに対する権限ベースの防御）。
 #[test]
 fn load_cache_entry_rejects_group_writable_ptx_file() {
     use std::os::unix::fs::PermissionsExt;

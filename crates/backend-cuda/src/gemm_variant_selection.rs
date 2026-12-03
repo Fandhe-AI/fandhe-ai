@@ -1,55 +1,21 @@
-//! `gemm_variant::select_f32_gemm_variant`（イシュー #1035）の opt-in
-//! 実行経路。simple（現行 `TILED_F32`）／double-buffer の 2 カーネルを
-//! 実際に NVRTC コンパイル・起動するハンドル
-//! [`CudaGemmF32VariantSelection`] を提供する。SplitK の 2 カーネルも
-//! 引き続きコンパイルするが、通常の [`CudaGemmF32VariantSelection::
-//! run_f32`] 経由では選択されない（イシュー #1100。下記「SplitK の位置
-//! づけ」参照）。
+//! `gemm_variant::select_f32_gemm_variant` の opt-in 実行経路。simple（現行 `TILED_F32`）／double-buffer の
+//! 2 カーネルを NVRTC コンパイル・起動するハンドル [`CudaGemmF32VariantSelection`] を提供する。SplitK の
+//! 2 カーネルもコンパイルするが、`run_f32` では選択されない（診断専用）。
 //!
-//! # `internal-diagnostics` feature 限定である理由
-//!
-//! 本ランは NVRTC 実行不能環境（実機 CUDA toolkit 非搭載）のため、
-//! double-buffer カーネルの数値検証・性能 A/B は実機待ちで `#[ignore]`
-//! テストへ切り出すほかない（#1034・PR #740→#758 差し戻しの教訓: 未検証
-//! カーネルを本番既定経路へ結線しない）。本モジュール全体を
-//! `internal-diagnostics` feature（既定 off）でのみコンパイルすることで、
-//! **本番既定コンストラクタ（`gemm.rs::CudaGemm::new`）・`run_tiled_f32`・
-//! `kernels::TILED_F32` を一切変更せず**、既存の `CudaGemm` に一切のフィー
-//! ルド追加も行わない（実装計画 §3・§9: `gemm.rs`・`kernels.rs` への編集を
-//! 最小差分に抑え、並列実装中の #1032/#1033 とのコンフリクトを避ける）。
-//!
-//! # SplitK の位置づけ（イシュー #1100 で診断専用へ変更）
-//!
-//! GB10 実機実測（#1031）が SplitK 経路の REQ-2 複合判定 FAIL を検出し、
-//! イシュー #1100 の計画セッションでその原因が split-K の演算順序
-//! （K 方向分割 → 縮約）そのものと CPU 参照実装の丸め方式の非両立と判明
-//! した（`gemm_variant.rs` 冒頭「SplitK 撤退の判断」参照。tolerance・
-//! 参照実装の変更はユーザー承認必須のため是正不能）。[`gemm_variant::
-//! select_f32_gemm_variant`] は SplitK を返さなくなったため
-//! [`CudaGemmF32VariantSelection::run_f32`] からも自然に到達しなくなった
-//! が、カーネル自体（インデックス計算・決定性）は誤りではないため、
-//! spec 側での parity 契約再検討（`out-of-scope-tracking.md` 準拠）に
-//! 備え [`CudaGemmF32VariantSelection::run_split_k_forced`]（診断専用・
-//! ヒューリスティックを経由せず明示的に起動する）として引き続き到達可能に
-//! する。
-//!
-//! # このモジュールの役割・呼び出し関係
-//!
-//! - [`CudaGemmF32VariantSelection::new`] は内部で `CudaGemm::new`
-//!   （本番既定コンストラクタ）を 1 つ保持しつつ、`kernels_gemm_variants`
-//!   の 2 種類のカーネル（DoubleBuffer 用 1 個・SplitK 用 2 個。診断専用）
-//!   を fail-soft（コンパイル失敗はその変種のみ `None` 化し `new` 全体を
-//!   失敗させない。`gemm.rs::CudaGemm::new` の `wmma_tf32` 系スロットと
-//!   同じ設計）でコンパイルする。
-//! - [`CudaGemmF32VariantSelection::run_f32`] が
-//!   `gemm_variant::select_f32_gemm_variant` の判定結果に従い、
-//!   Simple なら内部 `CudaGemm::run_tiled_f32` へ委譲し、DoubleBuffer
-//!   なら本モジュールが保持するカーネルを起動する（SplitK は上記のとおり
-//!   `run_split_k_forced` 経由でのみ到達する）。
-//! - 呼び出し元: `examples/gemm_f32_variant_bench.rs`（5 回計測中央値
-//!   A/B ベンチ）・`tests/gemm_f32_variants.rs`（`#[ignore]` 実機テスト）
-//!   のみ。本番経路（`gemm_auto.rs::CudaGemmAuto::run_f32`）からは
-//!   呼ばれない（スコープ外・実装計画 §8）。
+//! - `internal-diagnostics` feature 限定である理由: double-buffer カーネルの数値検証・性能 A/B は実機待ちで
+//!   `#[ignore]` テストへ切り出すため、未検証カーネルを本番既定経路へ結線しない。本モジュールを feature
+//!   （既定 off）でのみコンパイルし、`gemm.rs::CudaGemm::new`・`run_tiled_f32`・`kernels::TILED_F32` は変更せず
+//!   `CudaGemm` にフィールドも追加しない。
+//! - SplitK は診断専用: GB10 実機で REQ-2 複合判定 FAIL。原因は split-K の演算順序と CPU 参照実装の丸め方式の
+//!   非両立で、tolerance・参照実装の変更は承認必須のため是正不能（`gemm_variant.rs` 冒頭「SplitK 撤退の判断」
+//!   参照）。`gemm_variant::select_f32_gemm_variant` は SplitK を返さない。カーネル自体は誤りではないため、
+//!   spec 側の parity 契約再検討（`out-of-scope-tracking.md`・#1100）に備え
+//!   [`CudaGemmF32VariantSelection::run_split_k_forced`]（ヒューリスティックを経由せず明示起動）で到達可能にする。
+//! - `new`: `CudaGemm::new`（本番既定）を 1 つ保持し、DoubleBuffer 用 1 個・SplitK 用 2 個のカーネル
+//!   （`kernels_gemm_variants`）を fail-soft（コンパイル失敗はその変種のみ `None` 化）でコンパイルする。
+//! - `run_f32`: 判定結果に従い、Simple は `CudaGemm::run_tiled_f32` へ委譲し、DoubleBuffer は本モジュールの
+//!   カーネルを起動する。呼び出し元は `examples/gemm_f32_variant_bench.rs`・`tests/gemm_f32_variants.rs`
+//!   （`#[ignore]` 実機テスト）のみで、本番経路（`gemm_auto.rs::CudaGemmAuto::run_f32`）からは呼ばれない。
 
 use std::sync::Arc;
 
@@ -60,15 +26,11 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::gemm::{CudaGemm, validate_gemm_dims, validate_tiled_k_bound};
 use crate::gemm_variant;
-// `GemmVariantKind` を本モジュール経由で外部（`internal-diagnostics`
-// feature 限定の `tests/gemm_f32_variants.rs`・`examples/gemm_f32_variant_
-// bench.rs`）へ再公開する。`gemm_variant` モジュール自体は非公開
-// （`lib.rs` の `mod gemm_variant;`）のため、これが無いと呼び出し側は
-// `selected_variant` の戻り値を変数へ束縛して `Debug` 出力する以外の方法
-// （`match`／`assert_eq!` で具体的な variant を検証する等）で扱えない
-// （イシュー #1035 PR #1073 レビュー指摘: テストが実際に選ばれた variant
-// を検証できず、fail-soft フォールバックが Simple へ静かに落ちても
-// 気づけない問題への対処）。
+// `GemmVariantKind` を本モジュール経由で外部（`internal-diagnostics` feature 限定の
+// `tests/gemm_f32_variants.rs`・`examples/gemm_f32_variant_bench.rs`）へ再公開する。
+// `gemm_variant` モジュール自体は非公開（`lib.rs` の `mod gemm_variant;`）のため、これが無いと
+// 呼び出し側は `selected_variant` の戻り値を `match`／`assert_eq!` で検証できず、fail-soft
+// フォールバックが Simple へ静かに落ちても気づけない。
 pub use crate::gemm_variant::GemmVariantKind;
 use crate::kernels_gemm_variants::{
     SPLITK_PARTIAL_F32, SPLITK_REDUCE_BLOCK_DIM, SPLITK_REDUCE_F32, TILED_DB_F32, TILED_DB_TILE,
@@ -269,13 +231,7 @@ impl CudaGemmF32VariantSelection {
     /// バッファサイズが `SPLITK_PARTIAL_MAX_BYTES` cap 内（オーバー
     /// フローなし）であることを `gemm_variant::recommend_split_count`
     /// 内部で `validate_split_k_launch` により検証済みのため、そのまま
-    /// [`Self::run_split_k_forced`] へ渡せば必ず検証を通る（契約参照。
-    /// P2 codex-review 指摘: 旧実装は分割不能時に `1` を返しており、
-    /// `run_split_k_forced` にそのまま渡すと `validate_split_k_launch`
-    /// が必ず `InvalidShape` を返す契約不整合があった。さらに PR #1111
-    /// codex-review／Cursor Bugbot 指摘: `[2, SPLITK_MAX_SPLITS]` 範囲内
-    /// でも大きな `m`/`n` では cap 検査未適用のため `Some` を返しても
-    /// `InvalidShape` になりうる契約不整合が残っていた点も解消した）。
+    /// [`Self::run_split_k_forced`] へ渡せば必ず検証を通る（分割不能時は `None` を返す）。
     pub fn recommend_split_count(&self, m: u32, n: u32, k: u32) -> Option<u32> {
         match self.num_sms {
             Some(num_sms) if num_sms > 0 => gemm_variant::recommend_split_count(m, n, k, num_sms),
@@ -285,7 +241,7 @@ impl CudaGemmF32VariantSelection {
 
     /// [`GemmVariantKind::SplitK`] 経路を、選択ヒューリスティックを経由
     /// せず明示的な `num_splits` で起動する診断専用エントリ（イシュー
-    /// #1100。本ファイル冒頭「SplitK の位置づけ」参照）。`run_f32` からは
+    /// #1100。本ファイル冒頭「SplitK は診断専用」参照）。`run_f32` からは
     /// 到達しない SplitK カーネル自体の数値・決定性検証（`tests/
     /// gemm_f32_variants.rs`）・spec 側の parity 契約再検討に備えた足場
     /// として公開する。`num_splits` の cap 検査（`gemm_variant::

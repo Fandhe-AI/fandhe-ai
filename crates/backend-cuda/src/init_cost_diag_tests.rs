@@ -1,109 +1,23 @@
-//! CUDA GEMM の固定初期化コスト（イシュー #926。フレームワーク横並びベンチ
-//! `scripts/bench/framework-compare/`・PR #915 実測で fandhe-ai の CUDA GEMM
-//! 中央値が行列サイズにほぼ非依存の約 440〜460 ms 帯へ張り付いた事象）の
-//! フェーズ分解診断テスト。
+//! CUDA GEMM の固定初期化コスト（イシュー #926。フレームワーク横並びベンチで CUDA GEMM 中央値が行列サイズに
+//! ほぼ非依存の約 440〜460 ms 帯に張り付いた事象）のフェーズ分解診断テスト。非公開 `mod kernels`／
+//! `kernels_wmma_opt` へ到達するため、`lib.rs` 直下の兄弟モジュールに置く（`jit_cache_bench_tests.rs` と同じ判断）。
 //!
-//! # なぜ `crates/backend-cuda/tests/`（integration test）ではなく本ファイル
-//! （`lib.rs` 直下の兄弟モジュール）に置くか
-//!
-//! `kernels`／`kernels_wmma_opt`（非公開 `mod`。カーネルソース定数・関数は
-//! `pub` だがモジュール自体は非公開）へアクセスするため、integration test
-//! （crate 外部と同じ扱い）では到達できない。`lib.rs` の兄弟モジュールとして
-//! 宣言すれば、Rust の可視性規則（非公開アイテムは定義モジュールおよびその
-//! 子孫から可視）によりクレートルートの子孫は互いに `crate::kernels::…` の
-//! ような完全パスで到達できる（`gemm.rs` 自身の `use crate::kernels;` と
-//! 同じ扱い）。`jit_cache_bench_tests.rs`（イシュー #534）が `nvrtc.rs` の
-//! 子モジュールとして同じ理由で配置されているのと同型の判断。
-//!
-//! # 計測対象と帰属の明確化（イシュー #926 本文の解釈）
-//!
-//! `scripts/bench/framework-compare/bench-fandhe/src/main.rs::run_gemm` は
-//! 計測イテレーションごとに `facade::tape_for` → `tape.var` を行うが、
-//! `Instant::now()` は **`matmul` 呼び出し直前**に取る。`tape_for`
-//! （`resolve_ops` → デバイス存在プローブ + `CudaBackendOps::new`。
-//! `ordinal` 保持のみで driver 非接触）自体は計測区間の**外**であり、
-//! 計測区間に入るのは `matmul` 呼び出し時に発生する **遅延初期化**
-//! （`ops::CudaBackendOps::device_handle` → `CudaDevice::new` と
-//! `gemm::CudaGemm::new` を毎呼び出しごとに都度構築する設計。`ops.rs`
-//! `CudaBackendOps` 構造体ドキュメンテーションコメント「TASK-1.9b の
-//! ハンドル常駐が未着地」参照）である。イシュータイトルの
-//! 「`tape_for` 初期化コスト」はこの遅延初期化を指すと解釈し、本ファイルは
-//! その内訳（(p1) デバイス・コンテキスト生成／(p2) NVRTC source→PTX
-//! コンパイル ×8／(p3) driver `load_module`/`load_function`（PTX→SASS
-//! JIT）×8／(p4) 実 GEMM 実行）を個別計測する。
-//!
-//! # 8 カーネルの内訳
-//!
-//! `gemm::CudaGemm::new` が 1 回の構築で NVRTC コンパイル＋ロードする
-//! 8 カーネル（naive f32/f16・tiled f32/f16・tiled_bias_act_f32 の 5 本は
-//! `?` 早期 return に合流・WMMA TF32 基本/opt/staged の 3 本は失敗を
-//! `Option` へ退避するフォールバック方式。`gemm.rs::CudaGemm::new`
-//! ドキュメンテーションコメント参照）と全く同じソース・関数名の組を
-//! ここでも使う（[`crate::gemm::kernel_specs`]。本番側と本ファイルが
-//! 手作業複製で乖離しないよう、`gemm.rs` 側の単一の真実源をそのまま
-//! 呼び出す。Review #945 P2 指摘）。DGX Spark GB10（sm_121・Blackwell
-//! 系。compute capability 8.0 以上）を計測対象実機として想定し、WMMA TF32
-//! 3 本もコンパイル成功を前提とする（本番同様の非致命扱いはしない。実機
-//! 到達不能なローカル環境では `#[ignore]` によりこの前提の是非自体が
-//! 検証されない）。
-//!
-//! # なぜドライバ側 JIT キャッシュ（`CUDA_CACHE_PATH`）の cold/warm を
-//! 子プロセス分離せず単一条件で計測するか（実装計画からのスコープ縮小）
-//!
-//! `bench-harness::startup`（TASK-13.1a・#170）はプロセスレベルの
-//! cold/warm 比較を子プロセスの環境変数（`Command::env("CUDA_CACHE_PATH",
-//! …)`）で実現する（自プロセスの環境変数を書き換えない設計。
-//! `crates/bench-harness/src/startup.rs` モジュール冒頭コメント参照）。
-//! `nvrtc.rs::resolve_cache_root_impl` のドキュメンテーションコメントも
-//! 同じ理由（edition 2024 で `std::env::set_var` が `unsafe` になり、
-//! テストバイナリ全体で共有されるグローバル状態を書き換えると決定的な
-//! 再現ができない）で「注入で決定化」パターンへの統一を明記している。
-//! 本ファイルは軽量な in-process フェーズ計測に徹する方針のため、子
-//! プロセス分離までは行わず、**プロセスのアンビエント `CUDA_CACHE_PATH`
-//! （通常は実機ランナーの `~/.nv/ComputeCache`。実質的に「ウォーム」
-//! 相当）1 条件のみ**を計測する。ドライバ側 JIT キャッシュの cold 条件
-//! （新規空ディレクトリでの初回 JIT）を厳密に分離した計測は本イシューの
-//! スコープ外とし、実装完了報告の `outOfScope` に記録する。
-//!
-//! この「子プロセス分離をしない」スコープ縮小は、**同一プロセス内での
-//! `CudaDevice::new(0)` の反復呼び出しが本番のフレッシュプロセス相当には
-//! ならない**という副作用も伴う（Review #945 指摘）。`cudarc` の
-//! `CudaDevice::new` は device ordinal に対する CUDA の *primary context*
-//! を取得する構成であり、同一プロセス・同一 ordinal では新規に構築した
-//! ハンドルであっても同じ primary context に接続し、driver 側の
-//! PTX→SASS JIT 結果（インメモリ／`CUDA_CACHE_PATH` ディスクキャッシュ
-//! いずれも）を共有する。したがって [`measure_one_trial`] 内で
-//! `device_for_gemm_new`（後述）を独立したハンドルとして構築しても、
-//! 直前の診断ループ・過去の試行が同じ 8 カーネルを既に driver ロード
-//! 済みであれば `gemm_new_secs`（(p3) 相当分）はウォーム JIT を計測する。
-//! 同様に `MEASURED_TRIALS` の 2 回目以降は `load_secs`（(p3)）も同じ
-//! 理由でウォーム計測になる。§6 の実測値を解釈する際は、(p3)・
-//! `gemm_new_secs` を「本番のコールドプロセス初回呼び出しの上界」では
-//! なく**下界（ウォーム条件下の値）**として扱う。
-//!
-//! # 実行時は必ず `--test-threads=1`（Review #945 指摘: GPU 上での競合）
-//!
-//! 本ファイルの 3 テスト（[`init_cost_diag_phase_breakdown`]・
-//! [`init_cost_diag_e2e_matches_framework_compare_shape`]・
-//! [`init_cost_diag_reused_handle_steady_state_reference`]）はいずれも
-//! `CudaDevice::new(0)`（device 0）を使う。`cargo test` の既定テストハーネスは
-//! 複数スレッドで `#[test]` 関数を並行実行するため、既定のまま `--ignored` で
-//! まとめて起動すると 3 テストの `Instant` 計測区間が同一 GPU 上で競合し、
-//! 本ファイルが記録するフェーズ計測（(p1)〜(p4)・e2e gemm・再利用ハンドル）に
-//! カーネル起動待ち・SM 占有の競合が混入して値が歪みうる。§5.3
-//! （`docs/perf/cuda-tape-init-cost-diagnosis.md`）の実行コマンドは
-//! `--test-threads=1` を明示し、この 3 テストを直列実行する。
-//!
-//! # gating しない方針（Review #534 と同じ理由）
-//!
-//! 本ファイルの `#[test]` はすべて **実行が成功すること**（NVRTC
-//! コンパイル・driver ロード・カーネル起動が例外なく完了すること）のみを
-//! 検証条件とし、フェーズ間の大小関係・絶対値への `assert!` は行わない。
-//! GPU クロック挙動・他プロセス競合等の環境揺らぎをタイミング値の hard
-//! assert に持ち込むと実機ランナー上で flaky 化するため
-//! （`jit_cache_bench_tests.rs` 冒頭コメント「hard assert を撤去した理由」
-//! と同じ判断）。数値は `println!` に残し、`docs/perf/
-//! cuda-tape-init-cost-diagnosis.md` へ転記する一次情報とする。
+//! - 計測対象: 区間は `matmul` 直前から始まり、`tape_for`（driver 非接触）は区間外。区間に入るのは `matmul` 時の
+//!   遅延初期化（`CudaBackendOps::device_handle` → `CudaDevice::new` と `CudaGemm::new` を呼び出しごとに都度構築
+//!   する設計）で、(p1) デバイス・コンテキスト生成／(p2) NVRTC source→PTX ×8／(p3) driver
+//!   `load_module`/`load_function`（PTX→SASS JIT）×8／(p4) 実 GEMM 実行を個別計測する。8 カーネルは
+//!   [`crate::gemm::kernel_specs`] から取る（naive f32/f16・tiled f32/f16・tiled_bias_act_f32 の 5 本は
+//!   `?` 早期 return、WMMA TF32 基本/opt/staged の 3 本は本番では失敗を `Option` へ退避するが、ここでは
+//!   GB10〈sm_121〉を想定して本番同様の非致命扱いはせずコンパイル成功を前提とする。`#[ignore]` のため
+//!   実機到達不能な環境ではこの前提自体が検証されない）。
+//! - JIT キャッシュは単一条件: 子プロセス分離はせず、アンビエントな `CUDA_CACHE_PATH`（実質ウォーム）1 条件のみを
+//!   計測する（ドライバ側 JIT キャッシュの cold 条件の厳密分離はスコープ外）。同一プロセスの `CudaDevice::new(0)` 反復は primary
+//!   context と driver JIT 結果を共有するため、`gemm_new_secs` と 2 回目以降の `load_secs`（(p3)）は
+//!   ウォーム計測になり、§6 の実測値は「コールドプロセス初回」の上界ではなく下界として扱う。
+//! - `--test-threads=1` 必須: 3 テスト（`init_cost_diag_phase_breakdown`・
+//!   `init_cost_diag_e2e_matches_framework_compare_shape`・`init_cost_diag_reused_handle_steady_state_reference`）は同じ `CudaDevice::new(0)` を使い、並行実行すると計測区間が競合して値が歪む
+//!   （実行コマンドは `docs/perf/cuda-tape-init-cost-diagnosis.md` §5.3）。`#[test]` は実行成功のみを検証し、
+//!   タイミング値への `assert!` はしない（flaky 化の回避）。
 
 use std::time::Instant;
 
@@ -426,28 +340,19 @@ fn init_cost_diag_reused_handle_steady_state_reference() {
     );
 }
 
-/// イシュー #1024: `module_cache`／NVRTC ディスクキャッシュへの結線後、
-/// **同一 `context_cache::cached_device`** 上で `CudaGemm::new` を LRU
-/// cold（1 回目。全カーネル未コンパイル）→ LRU warm（2 回目。全カーネル
-/// module_cache ヒット）の順に計測し、結線の効果（`cuModuleGetFunction`
-/// のみで済む 2 回目の短縮）を実測する。
+/// イシュー #1024: `module_cache`／NVRTC ディスクキャッシュへの結線の効果を測る。同一
+/// `context_cache::cached_device` 上で `CudaGemm::new` を LRU cold（1 回目。全カーネル未コンパイル）
+/// → LRU warm（2 回目。全カーネル module_cache ヒットで `cuModuleGetFunction` のみ）の順に計測する。
 ///
-/// 受け入れ条件 2（初回 tape 構築時間 `init_s` の短縮値の記録）のうち、
-/// 「同一プロセス・同一 context 上での 2 個目以降の `CudaGemm` 構築」
-/// （本ファイル冒頭「効果の見積り」節参照。`CudaGemmAuto::new` の二重
-/// コンパイル・fresh モード計測・テスト群が該当）を直接計測する。
+/// 同一プロセス・同一 context 上での 2 個目以降の `CudaGemm` 構築（`CudaGemmAuto::new` の二重
+/// コンパイル・fresh モード計測・テスト群が該当）を直接計測する。コールドプロセス初回の
+/// `CudaGemm::new` はディスク PTX を実行入力にしない設計判断（`docs/cuda-jit-cache-design.md`
+/// 「ディスク PTX を実行入力にしない判断」）により本結線単独では短縮されないため、cold の絶対値
+/// ではなく cold→warm の差分を主眼とする。
 ///
-/// コールドプロセス初回 `CudaGemm::new`（`init_s` の主成分）自体は、
-/// ディスク PTX を実行入力にしない設計判断（`docs/cuda-jit-cache-design.md`
-/// 「ディスク PTX を実行入力にしない判断」）のもとでは本結線単独では
-/// 短縮されない（NVRTC 9 回のコンパイルは必ず走る）ため、本テストは
-/// 「cold（1 回目）」自体の絶対値ではなく cold→warm の差分を主眼とする。
-///
-/// `context_cache::cached_device(0)` を使う理由は
-/// `module_cache_wiring_tests.rs::cuda_gemm_new_second_construction_
-/// reuses_module_cache` と同じ（`Arc<CudaContext>` のポインタ同一性を
-/// 2 回の `CudaGemm::new` 呼び出し間で一致させ、`KernelModuleCache` の
-/// `ctx_id` キーを揃えるため）。
+/// `cached_device(0)` を使うのは `module_cache_wiring_tests.rs::cuda_gemm_new_second_construction_
+/// reuses_module_cache` と同じ理由（`Arc<CudaContext>` のポインタ同一性を揃え、`KernelModuleCache`
+/// の `ctx_id` キーを一致させるため）。
 #[test]
 #[ignore = "CUDA 実機（NVRTC 搭載・compute capability 8.0 以上。DGX Spark GB10 想定）必須。#1024"]
 fn init_cost_diag_gemm_new_lru_cold_vs_warm() {

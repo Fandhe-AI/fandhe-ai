@@ -1,29 +1,19 @@
-//! 3×TF32（split-single 法）`mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM
-//! の起動 API（イシュー #1355。親ツリー #1354・承認元 #1338）。
+//! 3×TF32（split-single 法）`mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM の起動 API。
 //!
-//! `CudaMmaTf32x3Gemm` は `kernels_mma_tf32x3::mma_tf32x3_source()` を
-//! NVRTC コンパイル・保持し、以降はホスト側スライスを渡すだけで GPU
-//! 実行できる境界を担う（`gemm_mma_tf32.rs::CudaMmaTf32Gemm` と同じ
-//! 責務分割・同じ API 形状）。
+//! `CudaMmaTf32x3Gemm` は `kernels_mma_tf32x3::mma_tf32x3_source()` を NVRTC コンパイル・保持し、
+//! ホスト側スライスを渡すだけで GPU 実行できる境界を担う（`gemm_mma_tf32.rs::CudaMmaTf32Gemm`
+//! と同じ責務分割・API 形状）。
 //!
-//! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を
-//! そのまま再利用し判定ロジックを複製しない。`gemm_mma_tf32.rs` が
-//! 定義する本経路固有の `cp.async` 16 バイト（f32 4 要素）整列制約・
-//! グリッド上限・K タイル添字オーバーフロー上限検証（`validate_mma_
-//! tf32_alignment`／`validate_mma_tf32_grid_bounds`／`validate_mma_
-//! tf32_k_bound`）・グリッド計算（`mma_tf32_launch_config`）・カーネル
-//! 起動本体（`launch_mma_tf32_family`）を、タイル構成の完全エイリアス
-//! （`kernels_mma_tf32x3.rs` 冒頭コメント「タイル構成のエイリアス」）を
-//! 根拠にそのまま再利用する（複製しない）。
+//! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を再利用し判定ロジックを複製
+//! しない。`gemm_mma_tf32.rs` の本経路固有の整列・グリッド上限・K タイル添字上限検証
+//! （`validate_mma_tf32_alignment`／`validate_mma_tf32_grid_bounds`／`validate_mma_tf32_k_bound`）・グリッド計算
+//! （`mma_tf32_launch_config`）・起動本体（`launch_mma_tf32_family`）も、タイル構成の完全
+//! エイリアス（`kernels_mma_tf32x3.rs` 冒頭コメント「タイル構成のエイリアス」）を根拠に再利用する。
+//! compute capability ゲートは `gemm_mma.rs::check_min_compute_capability` を再利用する。
 //!
-//! compute capability ゲートは `gemm_mma.rs::check_min_compute_capability`
-//! （`pub(crate)`）を再利用する（単発 TF32 経路と同じ `cp.async`/
-//! `ldmatrix` 命令セットが要求する下限のため）。
-//!
-//! **本番結線**: `ops.rs::CudaBackendOps::gemm` が
-//! `crate::precision::CudaGemmPrecision::Tf32x3` opt-in 時にのみ本型を
-//! 経由する（`context_cache::cached_mma_tf32x3` 経由でキャッシュされる。
-//! 既定 `Fp32Strict`・単発 `Tf32` の経路には一切影響しない）。
+//! **本番結線**: `ops.rs::CudaBackendOps::gemm` が `crate::precision::CudaGemmPrecision::Tf32x3`
+//! opt-in 時にのみ本型を経由する（`context_cache::cached_mma_tf32x3` 経由でキャッシュされる。
+//! 既定 `Fp32Strict`・単発 `Tf32` の経路には影響しない）。
 
 use std::sync::Arc;
 
@@ -48,11 +38,9 @@ use crate::kernels_mma_tf32x3;
 use crate::memory::GuardedSlice;
 use crate::nvrtc::compile_ptx;
 
-/// `v`（有限値のみを対象とする呼び出し前提。非有限値は
-/// `validate_tf32x3_finite_input` の別チェックが先に拒否する）を TF32
-/// 精度（8 bit 指数・10 bit 仮数）へ丸めた際、仮数の丸め上げが指数へ
-/// 繰り上がって `±inf` へオーバーフローするかどうかを判定する
-/// （codex-review 指摘・PR #1400 スレッド PRRT_kwDOTuUCJc6f01d6）。
+/// `v`（有限値のみが対象。非有限値は `validate_tf32x3_finite_input` の別チェックが先に拒否する）
+/// を TF32 精度（8 bit 指数・10 bit 仮数）へ丸めた際、仮数の丸め上げが指数へ繰り上がって
+/// `±inf` へオーバーフローするかどうかを判定する。
 ///
 /// TF32 は f32 と指数フィールド（8 bit・バイアス 127）を共有し仮数のみ
 /// 23 bit → 10 bit（round-nearest, ties away from zero。PTX ISA
@@ -88,12 +76,9 @@ fn tf32_round_overflows(v: f32) -> bool {
     dropped >= 0x1000
 }
 
-/// A・B に (1) 非有限値（`NaN`／`±inf`）が含まれていないか、
-/// (2) 有限値だが TF32 丸め（[`tf32_round_overflows`]）で `±inf` へ
-/// オーバーフローする値が含まれていないかを起動前にホスト側で検査する
-/// （`CudaError::NonFiniteInput` ドキュメンテーションコメント参照。
-/// (1) は codex-review 指摘・PR #1400 スレッド PRRT_kwDOTuUCJc6f0YV_、
-/// (2) は同 PR スレッド PRRT_kwDOTuUCJc6f01d6）。
+/// A・B に (1) 非有限値（`NaN`／`±inf`）が含まれていないか、(2) 有限値だが TF32 丸め
+/// （[`tf32_round_overflows`]）で `±inf` へオーバーフローする値が含まれていないかを
+/// 起動前にホスト側で検査する（`CudaError::NonFiniteInput` ドキュメンテーションコメント参照）。
 ///
 /// `kernels_mma_tf32x3.rs::MMA_TF32X3_SPLIT` の hi/lo 分割
 /// （`lo = round_tf32(v - hi)`）は `v` が非有限、または丸め後の `hi` が
@@ -156,23 +141,16 @@ fn validate_tf32x3_finite_input(a: &[f32], b: &[f32]) -> Result<(), CudaError> {
     Ok(())
 }
 
-/// `CudaMmaTf32x3Gemm::upload_f32` でのみ構築できる、非有限入力の
-/// 拒否（`validate_tf32x3_finite_input`）を通過済みの A/B デバイス
-/// バッファのペア。フィールドは非公開（`super`〈本モジュール〉限定）
-/// のため、外部クレートはもちろん本クレート内でも本モジュール外から
-/// 未検証の `CudaSlice<f32>` を差し込んで構築することはできない。
-/// `CudaMmaTf32x3Gemm::launch_tf32x3` はこの型のみを受け取り、生の
-/// `CudaSlice<f32>` を受け付けないことで、公開されている
-/// `device.stream().clone_htod()` 等で作った未検証バッファが起動境界
-/// まで到達する経路自体を型で排除する（codex-review 指摘・PR #1400
-/// スレッド PRRT_kwDOTuUCJc6f0YV_。`upload_f32` ドキュメンテーション
-/// コメント参照）。
+/// `CudaMmaTf32x3Gemm::upload_f32` でのみ構築できる、非有限入力の拒否
+/// （`validate_tf32x3_finite_input`）を通過済みの A/B デバイスバッファのペア。
+/// フィールドは非公開（`super`〈本モジュール〉限定）のため、本モジュール外から未検証の
+/// `CudaSlice<f32>` を差し込んで構築できない。`CudaMmaTf32x3Gemm::launch_tf32x3` は本型のみを
+/// 受け取り、公開されている `device.stream().clone_htod()` 等で作った未検証バッファが起動境界まで
+/// 到達する経路を型で排除する（`upload_f32` ドキュメンテーションコメント参照）。
 ///
-/// フィールドは [`GuardedSlice`]（codex-review P0 指摘対応・PR #1390
-/// 再々修正。理由は `gemm.rs::CudaGemm::upload_f32` ドキュメンテーション
-/// コメント参照。生の `CudaSlice` のままだと、本型を保持したまま
-/// 複数呼び出しをまたぐベンチ・診断コードが最終的に drop する際、その
-/// 解放が capture 排他機構を経由しない）。
+/// フィールドは [`GuardedSlice`]（理由は `gemm.rs::CudaGemm::upload_f32` ドキュメンテーション
+/// コメント参照。生の `CudaSlice` のままだと、本型を保持したまま複数呼び出しをまたぐ
+/// ベンチ・診断コードが drop する際、解放が capture 排他機構を経由しない）。
 #[derive(Debug)]
 pub struct ValidatedTf32x3Inputs {
     a: GuardedSlice<f32>,
@@ -185,8 +163,7 @@ pub struct ValidatedTf32x3Inputs {
 pub struct CudaMmaTf32x3Gemm {
     stream: Arc<CudaStream>,
     /// capture 排他（`with_driver_call`）に使うデバイス ordinal
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。`gemm.rs::
-    /// CudaGemm::ordinal` と同じ役割）。
+    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     mma_tf32x3: CudaFunction,
 }
@@ -219,15 +196,11 @@ impl CudaMmaTf32x3Gemm {
         })
     }
 
-    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・
-    /// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加
-    /// させる（codex-review P0 指摘対応・PR #1390 再々修正。実体は
-    /// `context_cache::with_driver_call` へ委譲。`gemm.rs::CudaGemm::
-    /// with_driver_call` doc コメント参照）。`ops.rs::CudaBackendOps::gemm`
-    /// の `Tf32x3` 分岐は既に自身の `with_driver_call` 区間の内側から
-    /// `run_tf32x3` を呼ぶため、本関数によるネストは `context_cache::
-    /// begin_driver_call` の `DRIVER_CALL_DEPTH` 機構（Cursor Bugbot
-    /// 指摘対応）により正しく処理される。
+    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる（実体は `context_cache::with_driver_call` へ委譲。
+    /// `gemm.rs::CudaGemm::with_driver_call` doc コメント参照）。`ops.rs::CudaBackendOps::gemm`
+    /// の `Tf32x3` 分岐は既に自身の `with_driver_call` 区間の内側から `run_tf32x3` を呼ぶため、
+    /// 本関数によるネストは `context_cache::begin_driver_call` の `DRIVER_CALL_DEPTH` 機構が処理する。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -283,14 +256,10 @@ impl CudaMmaTf32x3Gemm {
     /// → `launch_tf32x3` → `download_f32` を含む全公開起動経路が唯一の
     /// ホスト→デバイス取り込み点である本関数を必ず通るため）。
     ///
-    /// `launch_tf32x3` は生の `CudaSlice<f32>` ではなく本関数が返す
-    /// `ValidatedTf32x3Inputs` のみを受け取る。同型はフィールド非公開で
-    /// 本関数以外に構築手段がないため、呼び出し元が公開されている
-    /// `device.stream().clone_htod()` 等で未検証バッファを作って
-    /// `launch_tf32x3` へ直接差し込む経路が存在しない（codex-review
-    /// 指摘・PR #1400 スレッド PRRT_kwDOTuUCJc6f0YV_。以前の実装は
-    /// `launch_tf32x3` が生スライスを受け取っており、この経路で
-    /// `upload_f32` の検証を迂回できた）。
+    /// `launch_tf32x3` は生の `CudaSlice<f32>` ではなく本関数が返す `ValidatedTf32x3Inputs` のみ
+    /// を受け取る。同型はフィールド非公開で本関数以外に構築手段がないため、公開されている
+    /// `device.stream().clone_htod()` 等で作った未検証バッファを `launch_tf32x3` へ直接
+    /// 差し込む経路が存在しない。
     pub fn upload_f32(&self, a: &[f32], b: &[f32]) -> Result<ValidatedTf32x3Inputs, CudaError> {
         validate_tf32x3_finite_input(a, b)?;
         self.with_driver_call(|| {
@@ -303,10 +272,8 @@ impl CudaMmaTf32x3Gemm {
         })
     }
 
-    /// C 用のゼロ初期化デバイスバッファを確保する（`run_tf32x3` のバッファ
-    /// 確保部分の切り出し）。戻り値の型については [`Self::upload_f32`]
-    /// ドキュメンテーションコメント参照（codex-review P0 指摘対応・
-    /// PR #1390 再々修正で [`GuardedSlice`] へ変更）。
+    /// C 用のゼロ初期化デバイスバッファを確保する（`run_tf32x3` のバッファ確保部分の切り出し）。
+    /// 戻り値の型については [`Self::upload_f32`] ドキュメンテーションコメント参照。
     pub fn alloc_output_f32(&self, m: u32, n: u32) -> Result<GuardedSlice<f32>, CudaError> {
         self.with_driver_call(|| {
             let c_dev = self
@@ -325,10 +292,8 @@ impl CudaMmaTf32x3Gemm {
     /// ことが根拠。`launch_mma_tf32_family` ドキュメンテーションコメント
     /// 参照）。
     ///
-    /// 引数を生の `&CudaSlice<f32>` ではなく `&ValidatedTf32x3Inputs` に
-    /// することで、`upload_f32` の非有限値検査を経ていないバッファが
-    /// 本関数へ到達しえない（`upload_f32` ドキュメンテーションコメント
-    /// 参照。codex-review 指摘・PR #1400）。
+    /// 引数を生の `&CudaSlice<f32>` ではなく `&ValidatedTf32x3Inputs` にすることで、
+    /// `upload_f32` の非有限値検査を経ていないバッファが本関数へ到達しえない。
     ///
     /// 非同期投入契約（イシュー #1013 と同型）: 本関数は完了を待たない。
     /// 完了保証は呼び出し元の次の同期点（`download_f32` 等）に委ねる。
@@ -340,14 +305,10 @@ impl CudaMmaTf32x3Gemm {
         n: u32,
         k: u32,
     ) -> Result<(), CudaError> {
-        // codex-review P0 指摘対応（PR #1390 再々修正）: `Self::
-        // with_driver_call` で `launch_mma_tf32_family` 呼び出しを
-        // capture 排他へ参加させる。`inputs.a`／`inputs.b`・`c_dev`
-        // （いずれも `GuardedSlice<f32>`）は `GuardedSlice::as_raw`／
-        // `as_raw_mut`（crate 内部限定）で内部の `CudaSlice` へアクセス
-        // する（`memory.rs::GuardedSlice` ドキュメンテーションコメント
-        // 「公開アクセス面」参照。codex-review P0 再指摘対応・PR #1390
-        // 再々々修正で `Deref`／`DerefMut` を撤去したため）。
+        // `Self::with_driver_call` で `launch_mma_tf32_family` 呼び出しを capture 排他へ参加させる。
+        // `inputs.a`／`inputs.b`・`c_dev`（いずれも `GuardedSlice<f32>`）は `GuardedSlice::as_raw`／
+        // `as_raw_mut`（crate 内部限定）で内部の `CudaSlice` へアクセスする
+        // （`memory.rs::GuardedSlice` ドキュメンテーションコメント「公開アクセス面」参照）。
         self.with_driver_call(|| {
             launch_mma_tf32_family(
                 &self.stream,
@@ -369,12 +330,10 @@ impl CudaMmaTf32x3Gemm {
     /// clone_htod()` 直呼びを使う。`gemm_mma.rs::CudaMmaGemm::
     /// launch_f16_c_raw` と同じ理由で新設した）専用。
     ///
-    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**
-    /// 診断専用入口（codex-review 指摘・PR #1390。`GuardedSlice` 境界の
-    /// 外から生 `CudaSlice` を渡せる経路を通常ビルドから排除する。
-    /// `gemm_mma.rs::CudaMmaGemm::launch_f16_c_raw` と同じ理由。呼び出し元
-    /// テスト（`tests/gemm_mma_tf32x3.rs`）は本 feature を要求する
-    /// `required-features` を `Cargo.toml` に追加済み）。
+    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**診断専用入口。
+    /// `GuardedSlice` 境界の外から生 `CudaSlice` を渡せる経路を通常ビルドから排除する
+    /// （`gemm_mma.rs::CudaMmaGemm::launch_f16_c_raw` と同じ理由）。呼び出し元テスト
+    /// （`tests/gemm_mma_tf32x3.rs`）は本 feature を要求する `required-features` を持つ。
     #[cfg(feature = "internal-diagnostics")]
     pub fn launch_tf32x3_c_raw(
         &self,
@@ -398,9 +357,8 @@ impl CudaMmaTf32x3Gemm {
         })
     }
 
-    /// C をデバイス→ホストへ転送する（`run_tf32x3` の D2H 部分の切り出
-    /// し）。codex-review P0 指摘対応（PR #1390 再々修正）: `Self::
-    /// with_driver_call` で capture 排他へ参加させる。
+    /// C をデバイス→ホストへ転送する（`run_tf32x3` の D2H 部分の切り出し）。
+    /// `Self::with_driver_call` で capture 排他へ参加させる。
     pub fn download_f32(&self, c_dev: &GuardedSlice<f32>) -> Result<Vec<f32>, CudaError> {
         self.with_driver_call(|| crate::memory::readback(&self.stream, c_dev.as_raw()))
     }
@@ -416,10 +374,8 @@ impl CudaMmaTf32x3Gemm {
         self.with_driver_call(|| crate::memory::readback(&self.stream, c_dev))
     }
 
-    /// ストリームの完了を明示的に待つ（`gemm_mma_tf32.rs::CudaMmaTf32Gemm
-    /// ::synchronize` と同じ理由の公開 API）。codex-review P0 指摘対応
-    /// （PR #1390 再々修正）: `Self::with_driver_call` で capture 排他へ
-    /// 参加させる。
+    /// ストリームの完了を明示的に待つ（`gemm_mma_tf32.rs::CudaMmaTf32Gemm::synchronize` と
+    /// 同じ理由の公開 API）。`Self::with_driver_call` で capture 排他へ参加させる。
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.with_driver_call(|| Ok(self.stream.synchronize()?))
     }
@@ -456,11 +412,9 @@ mod tests {
     }
 
     /// 全要素が有限かつ TF32 丸めでオーバーフローしない A・B を受理する
-    /// （`validate_tf32x3_finite_input` の非破壊契約。codex-review 指摘・
-    /// PR #1400）。`f32::MAX`／`f32::MIN` は仮数が全 1 のため TF32 丸めで
-    /// 必ずオーバーフローするので、ここでは含めない
-    /// （`validate_tf32x3_finite_input_rejects_tf32_rounding_overflow_positive`
-    /// 参照）。
+    /// （`validate_tf32x3_finite_input` の非破壊契約）。`f32::MAX`／`f32::MIN` は仮数が全 1 の
+    /// ため必ずオーバーフローするので含めない
+    /// （`validate_tf32x3_finite_input_rejects_tf32_rounding_overflow_positive` 参照）。
     #[test]
     fn validate_tf32x3_finite_input_accepts_all_finite() {
         let a = vec![1.0f32, -2.0, 0.0, 1e30, -1e30, 1e-30];
@@ -468,11 +422,9 @@ mod tests {
         assert!(validate_tf32x3_finite_input(&a, &b).is_ok());
     }
 
-    /// [`tf32_round_overflows`] の境界値判定を単体で確認する
-    /// （codex-review 指摘・PR #1400 スレッド PRRT_kwDOTuUCJc6f01d6）。
-    /// `f32::MAX` は仮数が全 1 のため必ず丸め上げが発生しオーバーフロー
-    /// する。通常の有限値（`0.0`・`1.0`・`f32::MIN_POSITIVE` 等）や
-    /// 非有限値（本関数の呼び出し前提の対象外だが false を返す）は
+    /// [`tf32_round_overflows`] の境界値判定を単体で確認する。
+    /// `f32::MAX` は仮数が全 1 のため必ず丸め上げが発生しオーバーフローする。通常の有限値
+    /// （`0.0`・`1.0`・`f32::MIN_POSITIVE` 等）や非有限値（呼び出し前提の対象外だが false を返す）は
     /// 該当しない。
     #[test]
     fn tf32_round_overflows_detects_boundary_values() {
@@ -486,11 +438,9 @@ mod tests {
         assert!(!tf32_round_overflows(f32::MIN_POSITIVE));
     }
 
-    /// codex-review 指摘の再現ケース: A に `f32::MAX` が含まれる場合、
-    /// TF32 丸めオーバーフローとして拒否される（`hi = round_tf32(v)` が
-    /// `+inf` になり `v - hi` が `-inf` へ汚染されるのを未然に防ぐ。
-    /// PR #1400 スレッド PRRT_kwDOTuUCJc6f01d6・
-    /// `CudaError::NonFiniteInput` ドキュメンテーションコメント）。
+    /// 再現ケース: A に `f32::MAX` が含まれる場合、TF32 丸めオーバーフローとして拒否される
+    /// （`hi = round_tf32(v)` が `+inf` になり `v - hi` が `-inf` へ汚染されるのを防ぐ。
+    /// `CudaError::NonFiniteInput` ドキュメンテーションコメント参照）。
     #[test]
     fn validate_tf32x3_finite_input_rejects_tf32_rounding_overflow_positive() {
         let a = vec![1.0f32, 0.0, 0.0, f32::MAX];
@@ -527,10 +477,8 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘の再現ケース: A が全要素 `+inf`・B が全要素
-    /// `1.0` の場合、`+inf` が拒否される（hi/lo 分割の `v - hi =
-    /// inf - inf = NaN` 汚染を未然に防ぐ。詳細は
-    /// `CudaError::NonFiniteInput` ドキュメンテーションコメント）。
+    /// 再現ケース: A が全要素 `+inf`・B が全要素 `1.0` の場合、`+inf` が拒否される
+    /// （hi/lo 分割の `v - hi = inf - inf = NaN` 汚染を防ぐ。`CudaError::NonFiniteInput` 参照）。
     #[test]
     fn validate_tf32x3_finite_input_rejects_positive_infinity_in_lhs() {
         let a = vec![f32::INFINITY; 16];

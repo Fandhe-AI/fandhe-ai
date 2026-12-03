@@ -1,84 +1,23 @@
-//! CUDA JIT キャッシュ（`nvrtc.rs`）の実機ベンチ: 初回コンパイル時間・
-//! 2 回目ロード時間・スループットを計測する（イシュー #534・Phase C-12。
-//! 親 #503「NVRTC カーネルの shape 特化・コンパイルキャッシュ・静的タイル
-//! 選定」の効果実測）。
+//! CUDA JIT キャッシュ（`nvrtc.rs`）の実機ベンチ: 初回コンパイル時間（キャッシュミス）・2 回目ロード時間
+//! （キャッシュヒット）・スループット（キャッシュ経由 PTX とフレッシュ PTX の GEMM が bit 一致・同等性能であること）
+//! を計測する（イシュー #534。親 #503 の効果実測）。キャッシュ I/O API（[`super::store_cache_entry_in`]・
+//! [`super::load_cache_entry_in`]・[`super::compile_ptx`] 等）は module-private で integration test から到達できない
+//! ため、[`jit_cache_regression_tests`]（兄弟モジュール。`nvrtc.rs` 末尾の `#[path]` 登録参照）と同じく `nvrtc` の
+//! 子モジュールに置く。
 //!
-//! # なぜ `crates/backend-cuda/tests/`（integration test）ではなく本ファイル
-//! （`nvrtc` モジュールの子モジュール）に置くか
+//! # 「コンパイル+store 対 warm load」の hard assert を撤去した理由
 //!
-//! [`jit_cache_regression_tests`]（イシュー #529・兄弟モジュール。
-//! `nvrtc.rs` 末尾の `#[path]` 登録参照）と同じ理由: キャッシュ I/O API
-//! （[`super::store_cache_entry_in`]・[`super::load_cache_entry_in`]・
-//! [`super::compile_ptx`] 等）はいずれも module-private（`pub(crate)` にすら
-//! 満たない）ため、crate 外部と同じ扱いの integration test からは到達
-//! できない。`use super::*;` で `nvrtc` 本体の非 `pub` アイテムへ直接
-//! 到達する。
+//! [`jit_cache_bench_cold_compile_vs_warm_load_latency`] のタイミング比較は、TFLOPS と同様に環境揺らぎ（GPU クロック・
+//! 他プロセス競合・ディスク I/O 遅延）で逆転しうるため記録のみ（`speedup_x` を `println!` し
+//! `docs/perf/cuda-jit-cache-benchmark.md` へ転記）で gating しない。一方 [`measure_cold_warm_trial`] の
+//! `assert_eq!(loaded.kernel_ptx, ptx_src, ...)` は決定的なキャッシュ正当性の検証であり維持する。
 //!
-//! # 計測対象と「JIT キャッシュ導入前後」の対応付け
-//!
-//! - **初回コンパイル時間**（キャッシュミス: `compile_ptx` → `store_cache_entry_in`）
-//!   ＝「導入前」相当（毎プロセスでコンパイルする従来コスト）
-//! - **2 回目ロード時間**（キャッシュヒット: `load_cache_entry_in`）
-//!   ＝「導入後」の再起動時コスト
-//! - **スループット**: キャッシュ経由でロードした PTX とフレッシュ
-//!   コンパイルした PTX から起動した GEMM が同一出力（bit 一致)・
-//!   同等性能であることを記録し、キャッシュ導入による性能非後退を示す
-//!
-//! # 「コンパイル+store 対 warm load」の hard assert を撤去した理由（Review #534）
-//!
-//! [`jit_cache_bench_cold_compile_vs_warm_load_latency`] はかつて
-//! `warm_q.median < cold_total_median` を `assert!` していたが、これは
-//! §2.1（[`jit_cache_bench_module_load_and_throughput_parity`] 冒頭）の
-//! TFLOPS 非 gating 判断と同じ「GPU クロック挙動・他プロセス競合等の
-//! 環境揺らぎをタイミング値の hard assert に持ち込むと flaky 化する」
-//! リスクに、TFLOPS と同様にさらされている。NVRTC の `source→PTX`
-//! コンパイルはプロセス内キャッシュを持たない設計
-//! （`docs/perf/startup-cost-measurement.md`）であり通常はコンパイル
-//! 時間がディスク読み込みより桁違いに大きいため実運用上は成立しやすい
-//! が、実機ランナー上でのディスク I/O 遅延・NVRTC 初期化揺らぎ等で
-//! 逆転しうる余地は理論上残る。よってこの比較も TFLOPS と対称に
-//! **記録のみに留め、gating の対象にしない**
-//! （`speedup_x` として `println!` に残し `docs/perf/
-//! cuda-jit-cache-benchmark.md` へ転記する一次情報とする）。
-//!
-//! 一方 [`measure_cold_warm_trial`] 内の
-//! `assert_eq!(loaded.kernel_ptx, ptx_src, ...)`（ストアしたエントリを
-//! 直後にロードした結果がコンパイル直後の PTX と byte 一致すること）は
-//! **決定的で環境揺らぎの影響を受けないキャッシュ正当性の検証**であり
-//! 撤去しない。この gating は維持されるため、キャッシュ I/O 自体の
-//! 破損・不整合は引き続き本テストの失敗として検出される。
-//!
-//! # C-4（#511）未結線であることの位置づけ（重要）
-//!
-//! 本番 GEMM ディスパッチ経路（`gemm_auto.rs::CudaGemmAuto::run_f16`）への
-//! 「ミス→コンパイル→store→hit」結線（プロセス内 LRU・C-4・#511）は本
-//! イシュー時点で未実装（open）。よって本ベンチは実装計画が想定する
-//! 「本番経路の前後比較」ではなく、キャッシュ I/O プリミティブを
-//! [`jit_cache_regression_tests::get_or_compile`] と同型の直叩きで計測する
-//! （実装計画 §2 の設計判断）。本番経路での実効果は C-4 結線後の再計測
-//! 事項として PR 本文・引き継ぎに記録する。
-//!
-//! # なぜ全ケースで実プロダクションカーネルソース 1 種類（[`crate::kernels_mma::mma_f16_source`]）
-//! を使い回すか
-//!
-//! `kernels_mma::RenderedMmaKernel` は生ソース文字列を外部（`kernels_mma`
-//! モジュール外）へ返す公開メソッドを一切持たない設計（PR #643
-//! codex-review 再々指摘〈P0〉: コンパイル対象ソースと `CudaFunction` を
-//! 不可分に束ね、検証を経ないソース差し替え経路を型で塞ぐため）。
-//! `jit_cache_bench_tests` は `nvrtc` の子孫であって `kernels_mma` の子孫
-//! ではないため、shape 特化構成（`gemm_auto::specialized_mma_config`）が
-//! 生成する形状ごとに異なるソース文字列をこの API から取得することは
-//! できない（意図された不変条件であり、本イシューのスコープでこの
-//! カプセル化を弱めない）。そのため本ベンチは
-//! [`jit_cache_regression_tests::sample_source`] と同じ選択で、既定構成
-//! （全次元 `Dynamic`）の実プロダクションカーネルソースを全ケース共通で
-//! 使う。`descriptor`（[`super::CudaKernelDescriptor`]）の `shape`／
-//! `CompiledDims` のみを変えてキャッシュキーの一意性を作り、複数の
-//! 「キャッシュエントリ」を区別する目的に限定する。したがって
-//! 「初回コンパイル vs 2 回目ロード」の時間差は NVRTC コンパイル対象
-//! ソースの複雑度（shape 特化の有無）には依存せず、単一の実カーネル
-//! ソースに対する測定であることをここに明記する
-//! （`docs/perf/cuda-jit-cache-benchmark.md` にも同じ限定を記載する）。
+//! - 未結線（スコープ外。追跡: C-4 #511）: 本番 GEMM 経路（`gemm_auto.rs::CudaGemmAuto::run_f16`）へのキャッシュ結線は
+//!   未実装のため、キャッシュ I/O プリミティブを [`jit_cache_regression_tests::get_or_compile`] と同型の直叩きで計測する（本番経路での実効果は結線後の再計測事項）。
+//! - 実プロダクションカーネルソース 1 種類: `kernels_mma::RenderedMmaKernel` は生ソース文字列を `kernels_mma` 外へ
+//!   返さず shape 特化ソースを取得できないため、[`jit_cache_regression_tests::sample_source`] と同じ既定構成の
+//!   [`crate::kernels_mma::mma_f16_source`] を共通に使い、`descriptor`（[`super::CudaKernelDescriptor`]）の
+//!   `shape`／`CompiledDims` だけを変えてキャッシュキーを区別する（時間差は shape 特化の有無に依存しない）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -105,13 +44,9 @@ use crate::kernels_mma::{MmaKernelConfig, mma_f16_source};
 /// [`median_q1_q3`] を直接使う独自ループとする）。
 const TRIALS: usize = 5;
 
-/// [`fresh_temp_dir`] が払い出した一時ディレクトリを `Drop` で確実に
-/// 片付ける RAII ガード（Review #534 指摘: 各関数末尾でのみ
-/// `fs::remove_dir_all` していたため、その間の `expect()`（十数箇所）で
-/// panic すると `/tmp` 配下にディレクトリが残り、実機ランナーで繰り返し
-/// 実行される性質上リークが蓄積しうる問題への対処）。`path()` で内側の
-/// `PathBuf` を借用し、既存の `fresh_temp_dir` 呼び出し箇所を最小差分で
-/// 置き換えられるようにする。
+/// [`fresh_temp_dir`] が払い出した一時ディレクトリを `Drop` で確実に片付ける RAII ガード
+/// （関数末尾でのみ `fs::remove_dir_all` すると、途中の `expect()` で panic した際に `/tmp` 配下へ
+/// リークが蓄積するため）。`path()` で内側の `PathBuf` を借用する。
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -130,27 +65,18 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// `jit_cache_regression_tests::fresh_temp_dir`・`nvrtc::tests::fresh_temp_dir`
-/// と作成方式（PID＋seq＋ナノ秒・`create_dir` の排他作成・最大 8 回再試行）は
-/// 同じ（#2384 で両者を本関数へ揃えた）。違いは名前の接頭辞と戻り値のみ。
-/// モジュール境界をまたいだ結合を避けるため独立して定義する
-/// （`jit_cache_regression_tests.rs` 冒頭コメント参照）。戻り値は [`TempDirGuard`] であり、呼び出し元
-/// スコープを抜けるときに panic 経路も含めて自動的に片付けられる。
+/// `jit_cache_regression_tests::fresh_temp_dir`・`nvrtc::tests::fresh_temp_dir` と作成方式
+/// （PID＋seq＋ナノ秒・`create_dir` の排他作成・最大 8 回再試行）は同じ。違いは名前の接頭辞と戻り値のみ。
+/// モジュール境界をまたいだ結合を避けるため独立して定義する（`jit_cache_regression_tests.rs` 冒頭
+/// コメント参照）。戻り値は [`TempDirGuard`] で、スコープを抜けるとき panic 経路も含めて自動的に片付く。
 ///
-/// # PID 再利用時の衝突対策（Review #698 指摘）
+/// # PID 再利用時の衝突対策
 ///
-/// PID とプロセス内カウンタだけでは、実機ベンチが SIGKILL・ホスト停止等で
-/// [`TempDirGuard::drop`] を実行できずに一時ディレクトリが残存した場合、
-/// 後続プロセスで OS が同じ PID を再利用すると `seq` の再現（プロセス起動
-/// 直後は `SEQ == 0` から再開する）によって同名ディレクトリへ書き込む
-/// 可能性が理論上残る（実機ランナー上で繰り返し実行される用途のため無視
-/// できない）。そこで `tempfile` 相当の「実際に新規であること」を
-/// 以下の 2 点で保証する:
-/// - 名前に `SystemTime::now()` のナノ秒成分を追加し、PID 再利用が起きても
-///   同名になる確率を実用上無視できる水準まで下げる
-/// - `create_dir_all`（既存ディレクトリを黙って受け入れる）ではなく
-///   `create_dir`（既存なら `AlreadyExists` で失敗する排他的な作成）を使い、
-///   衝突を検出したら新しい名前で再試行する（最大 [`CREATE_DIR_RETRIES`] 回）
+/// SIGKILL・ホスト停止等で [`TempDirGuard::drop`] が走らず一時ディレクトリが残ると、PID 再利用後の
+/// プロセス（`seq` は 0 から再開）が同名ディレクトリへ書き込みうる。そこで新規であることを 2 点で保証する:
+/// - 名前に `SystemTime::now()` のナノ秒成分を加え、PID 再利用でも同名になる確率を実用上無視できる水準へ下げる
+/// - `create_dir_all`（既存を黙って受け入れる）ではなく `create_dir`（既存なら `AlreadyExists`）を使い、
+///   衝突したら新しい名前で再試行する（最大 [`CREATE_DIR_RETRIES`] 回）
 fn fresh_temp_dir(label: &str) -> TempDirGuard {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     const CREATE_DIR_RETRIES: u32 = 8;
@@ -245,8 +171,7 @@ fn measure_cold_warm_trial(
     source: &str,
 ) -> ColdWarmSample {
     // `_root_guard` は関数を抜ける際（panic 経路含む）に一時ディレクトリを
-    // 自動で片付ける（`TempDirGuard` の `Drop` 実装参照。Review #534
-    // 指摘対応）。以降の `root` 参照はすべて `.path()` 経由。
+    // 自動で片付ける（`TempDirGuard` の `Drop` 実装参照）。以降の `root` 参照はすべて `.path()` 経由。
     let _root_guard = fresh_temp_dir("cold-warm");
     let root = _root_guard.path();
 
@@ -328,13 +253,8 @@ fn jit_cache_bench_cold_compile_vs_warm_load_latency() {
         let mut compile_samples = Vec::with_capacity(TRIALS);
         let mut store_samples = Vec::with_capacity(TRIALS);
         let mut warm_samples = Vec::with_capacity(TRIALS);
-        // trial ごとの「compile + store」合計（cold 合計）を独立にサンプル
-        // 化する（Review #534〈codex-review〉指摘: `compile_q.median +
-        // store_q.median`〔区間別中央値の和〕は、compile と store が同一
-        // trial で対になっているにもかかわらず「各 trial の cold 合計の
-        // 中央値」と一般には一致しない。中央値は線形演算ではないため、
-        // trial 単位で対になった値の和をまず作り、その配列へ
-        // `median_q1_q3` を適用する必要がある）。
+        // trial ごとの「compile + store」合計（cold 合計）を独立にサンプル化する（中央値は線形でない
+        // ため、区間別中央値の和ではなく、trial 単位で対にした和の配列へ `median_q1_q3` を適用する）。
         let mut cold_total_samples = Vec::with_capacity(TRIALS);
 
         for _ in 0..TRIALS {
@@ -388,20 +308,15 @@ fn jit_cache_bench_cold_compile_vs_warm_load_latency() {
     }
 }
 
-/// 受け入れ基準 1 の「スループット」節（実装計画 §4.2）: (a) フレッシュ
-/// コンパイル PTX と (b) キャッシュ経由でロードした PTX それぞれの
-/// モジュールロード時間（5 回計測中央値）を記録し、両者から起動した
-/// GEMM（f16・4096³）が bit 一致することを検証する。TFLOPS は記録の
-/// みに留め hard assert にしない（実装計画 §8「スループット差の flaky
-/// 化」への安全側判断: 環境揺らぎを含む数値をゲート条件にしない）。
+/// 受け入れ基準 1 の「スループット」節（実装計画 §4.2）: (a) フレッシュコンパイル PTX と
+/// (b) キャッシュ経由でロードした PTX それぞれのモジュールロード時間（5 回計測中央値）を記録し、
+/// 両者から起動した GEMM（f16・4096³）が bit 一致することを検証する。TFLOPS は記録のみで
+/// hard assert にしない（環境揺らぎを含む数値をゲート条件にしない。実装計画 §8）。
 ///
-/// TFLOPS の計測区間は kernel launch + sync のみ（出力バッファ確保・
-/// H2D/D2H を含まない）。正当性確認用の D2H は計測区間の外で 1 回だけ
-/// 別途実行する（Review #534〈cursor[bot] Medium／codex-review〉指摘:
-/// 転送・確保込みの end-to-end 値では兄弟ベンチ
-/// `examples/gemm_mma_bench.rs::measure_mma_f16`（`launch_f16` のみを
-/// 計測）や `gemm_mma.rs::CudaMmaGemm::launch_f16` と絶対値を比較できない
-/// ため、計測境界を揃える）。
+/// TFLOPS の計測区間は kernel launch + sync のみ（出力バッファ確保・H2D/D2H を含まない）。正当性
+/// 確認用の D2H は計測区間の外で 1 回だけ別途実行する（兄弟ベンチ
+/// `examples/gemm_mma_bench.rs::measure_mma_f16`・`gemm_mma.rs::CudaMmaGemm::launch_f16` と
+/// 計測境界を揃える）。
 #[test]
 #[ignore = "CUDA 実機（NVRTC 搭載・compute capability 8.0 以上）必須。#534"]
 fn jit_cache_bench_module_load_and_throughput_parity() {
@@ -422,8 +337,7 @@ fn jit_cache_bench_module_load_and_throughput_parity() {
     );
 
     // `_root_guard` は関数を抜ける際（panic 経路含む）に一時ディレクトリを
-    // 自動で片付ける（`TempDirGuard` の `Drop` 実装参照。Review #534
-    // 指摘対応）。以降の `root` 参照はすべて `.path()` 経由。
+    // 自動で片付ける（`TempDirGuard` の `Drop` 実装参照）。以降の `root` 参照はすべて `.path()` 経由。
     let _root_guard = fresh_temp_dir("throughput");
     let root = _root_guard.path();
     store_cache_entry_in(root, &key, source, &ptx_fresh.to_src())
@@ -463,18 +377,11 @@ fn jit_cache_bench_module_load_and_throughput_parity() {
 
     let mut fresh_load_samples = Vec::with_capacity(TRIALS);
     let mut cached_load_samples = Vec::with_capacity(TRIALS);
-    // trial 内 ABBA カウンターバランスでロード順バイアスを相殺する
-    // （PR #698 codex-review 指摘 PRRT_kwDOTuUCJc6Zqwpy 対応: 単純な
-    // trial 偶奇交互化は `TRIALS=5`〈奇数〉だと fresh 先行 3 回・cached
-    // 先行 2 回の非対称が残り、各経路を独立に中央値化する方式では先行/
-    // 後行ペナルティが系列ごとに偏って乗りうるため順序バイアスを完全には
-    // 相殺できない）。各 trial 内で fresh→cached→cached→fresh の 4 回を
-    // 測り、各経路の trial 代表値を「同一 trial 内 2 計測の平均」とする。
-    // これにより経路ごとに先行 1 回・後行 1 回が trial 内で厳密に対になり、
-    // ドライバの PTX→SASS キャッシュ・初回初期化コスト等の順序依存コストは
-    // trial 単位で相殺される。外側は `TRIALS`（5）回のまま
-    // （`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」規約に
-    // 準拠。乱数は使わない決定的手順）。
+    // trial 内 ABBA カウンターバランスでロード順バイアスを相殺する: 各 trial 内で
+    // fresh→cached→cached→fresh の 4 回を測り、各経路の代表値を「同一 trial 内 2 計測の平均」とする
+    // （経路ごとに先行 1 回・後行 1 回が対になり、ドライバの PTX→SASS キャッシュ・初回初期化コスト等の
+    // 順序依存コストが相殺される）。外側は `TRIALS`（5）回のまま
+    // （`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」規約。乱数は使わない決定的手順）。
     for _ in 0..TRIALS {
         let a = module_load_and_resolve_secs(&ptx_fresh);
         let b = module_load_and_resolve_secs(&ptx_cached);
@@ -543,19 +450,12 @@ fn jit_cache_bench_module_load_and_throughput_parity() {
     let launch_config = cfg.launch_config(m, n);
     let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-    // `func`（cache-loaded／fresh いずれの経路からロードしたかを問わず、
-    // 起動引数の並び・個数は `kernels_mma.rs::CompiledMmaKernel::launch_f16`
-    // と同一契約）を起動し完了を待つ（H2D/D2H・出力バッファ確保を含まない
-    // 「GPU 実行のみ」の区間。`gemm_mma.rs::CudaMmaGemm::launch_f16` と
-    // 同型の SAFETY 根拠・同じ計測境界とする — 兄弟ベンチ
-    // `examples/gemm_mma_bench.rs::measure_mma_f16` が `upload_f16`／
-    // `alloc_output_f16` を計測区間外で 1 回だけ呼び、`launch_f16` のみを
-    // `bench_run` の反復対象にしているのと同じ設計）。D2H は本関数の外で
-    // 一度だけ行い、TFLOPS の計測区間には含めない
-    // （Review #534〈cursor[bot] Medium／codex-review〉指摘: `alloc_zeros`
-    // と 4096² f16 出力の `clone_dtoh` を計測反復ごとにフルに行うと
-    // end-to-end 値になり、`launch_f16`／`gemm_mma_bench` の kernel
-    // launch + sync のみの絶対値と比較不能になる）。
+    // `func`（cache-loaded／fresh いずれの経路でも、起動引数の並び・個数は
+    // `kernels_mma.rs::CompiledMmaKernel::launch_f16` と同一契約）を起動し完了を待つ（H2D/D2H・
+    // 出力バッファ確保を含まない「GPU 実行のみ」の区間。`gemm_mma.rs::CudaMmaGemm::launch_f16` と
+    // 同型の SAFETY 根拠・同じ計測境界で、兄弟ベンチ `examples/gemm_mma_bench.rs::measure_mma_f16`
+    // も `launch_f16` のみを反復対象にする）。D2H は本関数の外で一度だけ行い TFLOPS の計測区間に
+    // 含めない（反復ごとの `alloc_zeros`・出力 `clone_dtoh` は end-to-end 値になり比較できない）。
     let launch_gemm = |func: &cudarc::driver::CudaFunction,
                        c_dev: &mut cudarc::driver::CudaSlice<f16>| {
         // SAFETY: 引数は a_dev/b_dev/c_dev（上で m*k/k*n/m*n 要素として
@@ -620,8 +520,7 @@ fn jit_cache_bench_module_load_and_throughput_parity() {
     // （20 回以上。TASK-8.1）をそのまま満たす既定 `MeasurementConfig` を使う。
     // 計測区間は `launch_gemm`（kernel launch + sync のみ）に限定し、
     // 出力バッファは `bench_run` の外で 1 回だけ確保して反復間で使い回す
-    // （`examples/gemm_mma_bench.rs::measure_mma_f16` と同じ設計。上記
-    // Review #534 指摘対応）。
+    // （`examples/gemm_mma_bench.rs::measure_mma_f16` と同じ設計。上記参照）。
     let measurement_cfg = MeasurementConfig::default();
     let flops = 2.0_f64 * f64::from(m) * f64::from(n) * f64::from(k);
 
@@ -632,25 +531,12 @@ fn jit_cache_bench_module_load_and_throughput_parity() {
         .alloc_zeros::<f16>((m as usize) * (n as usize))
         .expect("device output buffer allocation must succeed on the bench runner");
 
-    // TFLOPS 計測を round 内 ABBA カウンターバランスで行う（PR #698
-    // codex-review 指摘 PRRT_kwDOTuUCJc6ZqyCo〈P1〉対応）。先行版は
-    // ラウンド単位で fresh→cached／cached→fresh を交互反転させる方式
-    // だったが、規約準拠のため ROUNDS を奇数の 5 に維持すると fresh 先行
-    // ラウンド 3 回・cached 先行ラウンド 2 回の非対称が残り、ラウンド間で
-    // 相殺しきれない（ROUNDS を偶数化する案は「ベンチは 5 回計測の中央値」
-    // 規約〈`.claude/rules/coding-rust.md`〉から逸脱するため不採用）。
-    // 5 回規約を維持したまま順序バイアスを相殺するため、上のモジュール
-    // ロード計測と同じ trial 内 ABBA 方式へ揃える: 各 round 内で
-    // fresh→cached→cached→fresh の 4 回 `bench_harness::run` を実行し、
-    // 各経路の round 代表値を「同一 round 内 2 run の `median_secs` の
-    // 平均」とする。これにより経路ごとに先行 1 回・後行 1 回が round 内で
-    // 厳密に対になり、GPU クロック・温度・電力制限の時間変動（DVFS
-    // スロットリング等）による順序バイアスは round 単位で相殺される。
-    // TFLOPS はこの平均後の secs から算出する（round 内の 4 run 個々の
-    // TFLOPS を平均するのではない）。外側は `ROUNDS`（5）回のまま
-    // （coding-rust.md の 5 回規約に準拠）。tolerance・受け入れ基準・
-    // gating 方針（TFLOPS は non-gating。本関数冒頭コメント参照）は
-    // 変更しない。
+    // TFLOPS 計測を round 内 ABBA カウンターバランスで行う: 各 round 内で fresh→cached→cached→fresh
+    // の 4 回 `bench_harness::run` を実行し、各経路の round 代表値を「同一 round 内 2 run の
+    // `median_secs` の平均」とする（経路ごとに先行 1 回・後行 1 回が対になり、GPU クロック・温度・
+    // 電力制限の時間変動〈DVFS 等〉による順序バイアスが相殺される）。TFLOPS は平均後の secs から
+    // 算出する。外側は `ROUNDS`（5）回のまま（coding-rust.md の 5 回規約。偶数化は規約逸脱のため
+    // 採らない）。gating 方針（TFLOPS は non-gating）は本関数冒頭コメント参照。
     const ROUNDS: usize = 5;
     let mut fresh_tflops_samples = Vec::with_capacity(ROUNDS);
     let mut cached_tflops_samples = Vec::with_capacity(ROUNDS);
