@@ -19,7 +19,8 @@
 //!   `docs/perf/metal-gemm-n4096-kernel-gap.md` §9 で人間が行う。flaky 防止）。
 //!   `resolved_cfg == requested_cfg` と `source_specialized_cache_len`／`function_constant_cache_len`
 //!   による経路切り替えの証跡のみ assert する（値が実際にどちらの経路かを出力一致と独立に保証するため）。
-//! - `tile::SOURCE_SPECIALIZATION_ENABLED` は `false` のまま。head 経路へは明示引数つきの
+//! - `gemm.rs` への変更は新規 `#[cfg(test)] pub(crate)` アクセサ `diag_tile_pipeline_reflection` の追加のみ（既存の
+//!   `pipeline_for_tile`／`dispatch_auto`／`dispatch_variant` は無変更）。`tile::SOURCE_SPECIALIZATION_ENABLED` は `false` のまま。head 経路へは明示引数つきの
 //!   `new_with_source_specialization` 経由でのみ到達する。
 
 use crate::context::MetalContext;

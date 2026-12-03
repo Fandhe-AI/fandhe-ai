@@ -11,14 +11,14 @@
 //!
 //! `dx = g − exp(y)·Σ_dim(g)`。ホスト参照実装（`crates/autodiff/src/grad.rs`）の演算列:
 //! 1. `Σ_dim(g)`: `dim` 軸を `0.0f64` から index 昇順に `f32→f64` ウィデン → `f64` 加算で逐次和する。
-//! 2. 各要素で `e = y[idx].exp()`（`f32` 精度で計算後に `f64` へウィデン）・`term = e_f64 * sum_f64`・
-//!    `d = g[idx]_f64 - term` を計算し、最後に 1 回だけ `d as f32` へ downcast する。
+//! 2. 各要素で `e = y[idx].exp()`（`f32` 精度で計算後に `f64` へウィデン）・`term = e_f64 * sum_f64`（1 回の丸め）・
+//!    `d = g[idx]_f64 - term`（1 回の丸め）を計算し、最後に 1 回だけ `d as f32` へ downcast する。
 //!
 //! bit 一致を主張する範囲は (1) の縮約と (2) の `f64` 連鎖（ウィデン → 乗算 → 減算 → narrow）のみ。
 //! `exp(y)` 自体の丸めは Metal `precise::exp` とホスト `f32::exp` で一致が保証されないため主張せず、
 //! 実機の最終出力は REQ-2 統一複合判定で検証する。bit 完全一致は [`lane_sum_bits`]（縮約のみ）と
 //! [`apply_bits`]（`exp` の bit 表現を入力にした `f64` 連鎖のみ）の単位でのみ主張する
-//! （`docs/backend-metal-reduce-sum-design.md` 追補節）。Rust は `a - b*c` を FMA へ縮約しないため、
+//! （`docs/backend-metal-reduce-sum-design.md` 追補節）。Rust は `a - b*c` を FMA へ縮約しない（`f64::mul_add` を明示的に呼ばない限り別命令）ため、
 //! [`apply_bits`] の乗算 → 減算 2 段はホスト参照実装と同一の丸め契約になる。
 //!
 //! 結線: [`crate::log_softmax_backward::MetalLogSoftmaxBackward`] の正しさを裏付けるホスト側参照実装と、

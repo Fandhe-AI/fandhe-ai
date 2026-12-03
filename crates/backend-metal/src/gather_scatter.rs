@@ -1,13 +1,15 @@
 //! gather／scatter／scatter_add／one_hot カーネルの起動 API
 //! （gather／scatter／scatter_add はイシュー #1778、one_hot（非微分演算）はイシュー #1755）。
 //!
-//! [`MetalGatherScatter::new`] が `shaders/gather_scatter.metal`（4 カーネル）を実行時
+//! [`MetalGatherScatter::new`] が `shaders/gather_scatter.metal`（4 カーネル:
+//! `gather_f32`／`scatter_overwrite_f32`／`scatter_add_f32`／`one_hot_f32`）を実行時
 //! コンパイルしてパイプラインを保持し、[`MetalGatherScatter::run_gather_f32`]／
 //! [`MetalGatherScatter::run_scatter_f32`]／[`MetalGatherScatter::run_one_hot_f32`] が
 //! バッファ確保・ディスパッチ・readback を内部で完結する（`crate::elementwise::MetalElementwise`
 //! と同じ構成）。`run_one_hot_f32` は座標展開・ストライド（`shapes` バッファ）を使わない。
 //!
-//! `ops.rs::MetalBackendOps` から呼ばれ、呼び出し元が shape 検査・
+//! `ops.rs::MetalBackendOps` から呼ばれ、呼び出し元が shape 検査
+//! （[`fandhe_ai_tensor_core::gather_out_shape`]／[`fandhe_ai_tensor_core::scatter_out_shape`]）・
 //! [`crate::gather_scatter_model::validate_shapes_fit_u32`]・
 //! [`crate::gather_scatter_model::validate_index_range`] を済ませる。ただし
 //! `run_gather_f32`／`run_scatter_f32` は `pub` で `ops.rs` を経由せず呼べるため、本モジュール
@@ -15,7 +17,7 @@
 //! [`crate::gather_scatter_model::validate_scatter_launch`]）を行う
 //! （多層防御。`.claude/rules/security.md` A08。`backend-cpu` と同じ二重検査方針）。
 //! - 検査対象: rank 一致・`dim` の範囲・非 `dim` 軸の `in_shape`／`out_shape` と
-//!   `index_shape` の整合・shape 各次元と `numel` の `u32` 収容・`index` の値域・
+//!   `index_shape` の整合（gather は完全一致・scatter は `index_shape[axis] <= out_shape[axis]`）・shape 各次元と `numel` の `u32` 収容・`index` の値域・
 //!   各スライスの実長と shape の要素数積の一致。
 //! - 怠ると: 実バッファ長を超える座標を計算し、GPU 側で範囲外読み出しになりうる。
 //!
@@ -148,7 +150,9 @@ impl MetalGatherScatter {
     /// 独立検査の方針は [`Self::run_gather_f32`] と同じ（実体は
     /// [`crate::gather_scatter_model::validate_scatter_launch`]）。`out_shape`
     /// （＝`input.shape()`）の要素数積が 0 の場合は空配列を返す。`index_shape`
-    /// （＝`src.shape()`）の要素数積が 0（`out_shape` は非空）の場合は、どの出力位置も
+    /// （＝`src.shape()`）の要素数積が 0（`out_shape` は非空）の場合は、`scatter_out_shape` が
+    /// 非 `dim` 軸で `index_shape[axis] <= out_shape[axis]` のみを課す契約上
+    /// （`shaders/gather_scatter.metal` 冒頭コメント「scatter」節）どの出力位置も
     /// `index` から触れられず、ホストモデル（[`crate::gather_scatter_model::scatter_model`]）
     /// と同じく `input` のパススルーになるため、0 バイト確保を拒否される前にその結果を返す。
     #[allow(clippy::too_many_arguments)]

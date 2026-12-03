@@ -6,7 +6,8 @@
 //! readback を内部で完結する。`ops.rs::MetalBackendOps::im2col`／`col2im` から呼ばれる。
 //!
 //! shape 検証（`.claude/rules/security.md` A08 と同じ二重検査）: 呼び出し元 `ops.rs` が
-//! [`fandhe_ai_tensor_core::im2col_out_shape`] で再検査してから委譲するが、`pub` な起動 API を直接
+//! [`fandhe_ai_tensor_core::im2col_out_shape`] で `input.shape()`／`params`（`im2col`）または
+//! `d_col.shape()`／`input_shape`／`params`（`col2im`）を再検査してから委譲するが、`pub` な起動 API を直接
 //! 呼ぶ経路でも安全なよう、本モジュール自身も [`crate::im2col_model::derive_im2col_dims`] で形状を
 //! 再検証し、ホストスライスの実長も検査する（短いスライスは GPU 側の範囲外読み出しになるため）。
 //!
@@ -152,14 +153,16 @@ impl MetalIm2col {
     ///
     /// - 生存前提（L1）: `input`・`out` を `ctx.encode` の `resources` へ渡し、GPU 完了
     ///   （`synchronize`）まで `Batch::in_flight` が retain する。`out` を呼び出し元が先に drop
-    ///   しても（プール返却は `ctx.defer_pool_return` で繰り延べる）GPU 完了前に再利用されない
+    ///   しても（プール返却は `PooledMetalHandle::drop` が `ctx.defer_pool_return` で繰り延べる）GPU 完了前に再利用されない
     /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`dims` の導出元
     ///   （`conv_forward_model::plan_conv2d_forward_device`）に加え、ここでも `input`／`out` の長さを
     ///   独立に検査する（多層防御。カーネル側の `gid >= numel` ガードは維持）
     /// - 連結バッファの view は受けない（#4564）: `input` は offset 0・論理長 == 入力要素数を厳密に
-    ///   要求し、view やより長いバッファは常に `Err`。計画側が最初の encode より前に同じ条件で
-    ///   拒否するため、ここでの `Err` は多層防御であり、検査を `>=` へ緩めても防御が弱まるだけ
+    ///   要求し、view やより長いバッファは常に `Err`。結線は offset 0 固定（MT-4。区分 (ii) では変えない）。
+    ///   呼び出し元の計画（`conv_forward_model::plan_conv2d_forward_device`・`conv_backward_model`・
+    ///   `layer_norm_device_model`）が最初の encode より前に同じ条件で拒否するため、ここでの `Err` は
+    ///   多層防御であり、検査を `>=` へ緩めても view は通らず防御が弱まるだけなので緩めない
     pub(crate) fn encode_im2col_resident_tracked(
         &self,
         ctx: &MetalContext,

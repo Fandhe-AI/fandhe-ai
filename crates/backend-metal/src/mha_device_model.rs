@@ -20,9 +20,11 @@
 //!
 //! # bit 一致の静的な根拠（実機は未検証）
 //! `gemm_tiled_bias_act` は転置フラグと `lda`／`ldb` で添字を変えるだけで、k の累積は TILE 順の
-//! `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランド 0 で結果に効かないため、
+//! `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランド 0 で、`acc` は +0 から始まるので結果に効かないため、
 //! strided view の読みは Tape の contiguous 化後の NN と各出力要素で同じ積和列になる
 //! （ホスト模型 `tiled_gemm_model`（テスト専用）が突き合わせる）。写像の検証であり GPU の挙動の検証ではない。
+//!
+//! # 範囲
 //! 新規 `unsafe` は持たない。
 
 use fandhe_ai_tensor_core::ShapeError;

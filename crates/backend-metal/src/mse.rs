@@ -8,12 +8,12 @@
 //!
 //! dispatch はすべて `ctx.encode` + [`fandhe_ai_tensor_core::DispatchFailureCell`] 登録
 //! （`sgd.rs::MetalSgd::run` と同型。`docs/backend-metal-command-batching-design.md` §3.7。イシュー #1690）。
-//! - forward: 2 段（`mse_partial_f32`／`mse_finalize_f32`）の間の確保が `zero_on_reuse=false`
-//!   （同期を強制しない。`buffer.rs`）ため、2 encode を同一バッチへ積んで最後に 1 回だけ
-//!   `ctx.synchronize()` する。
+//! - forward: 2 段（`mse_partial_f32`／`mse_finalize_f32`）の間の `partial_buf`／`out_buf` の
+//!   `alloc_uninit_pooled` 確保が `zero_on_reuse=false`（同期を強制しない。`buffer.rs`）ため、
+//!   2 encode を同一バッチへ積んで最後に 1 回だけ `ctx.synchronize()` する（2 wait → 1 wait）。
 //! - backward: 呼び出し元 `crates/autodiff/src/grad.rs`（`Op::MseLoss` の VJP）が戻り値 `dpred` を
 //!   直後にホストで即時参照する契約のため、関数を出る前に必ず自ら `ctx.synchronize()` する
-//!   （`run_mse_backward_f32_tracked` の doc 参照）。
+//!   ため wait 回数は 1→1 のまま（`run_mse_backward_f32_tracked` の doc 参照）。
 //!
 //! デバイス入出力版（`ops.rs::MetalBackendOps::mse_loss_device*`／`mse_loss_backward_device*`。
 //! イシュー #3219）は `MetalBuffer` を受けて encode のみ（wait 0）を行う `encode_mse_*_tracked` を

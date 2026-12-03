@@ -8,7 +8,7 @@
 //!   1024→`[6]`・2048→`[1]`・4096→`[2]`）
 //!
 //! A 系列単独では組み込み可否を判断できない（本番は N=2048/4096 で `[0]` を選ばず、N=4096 で
-//! `[0]` は本番構成 `[2]` より約 7.7 倍遅い）。A はバリア半減仮説への直接回答に限り、B を
+//! `[0]` は本番構成 `[2]` より約 7.7 倍遅い。`docs/perf/metal-gemm-n4096-kernel-gap.md` §12）。A はバリア半減仮説への直接回答に限り、B を
 //! 唯一の根拠とする（`docs/perf/metal-gemm-n4096-kernel-gap.md` §14）。
 //!
 //! - 両 arm は同一の `MetalGemm::new` インスタンスを共有する（`diag_encode_tiled_nn` が `cfg` を引数に取る）。
@@ -16,10 +16,10 @@
 //! - 実行は必ず `--test-threads=1`（`synchronize_with_gpu_timestamps()` がプロセスワイドの完了バッチ数を検証するため）。
 //! - メモリ: A 系列 N=4096・2 arm 同時保持で約 5.4 GiB。N ごとのスコープで `keep_alive` を drop してピークを抑える。
 //! - gating しない: 完了のみを検証し `kernel_gpu` の大小への `assert!` は行わない（flaky 防止）。ただし
-//!   `resolved_cfg == cfg`（フォールバック混入の排除）と、trial 0 の出力が
+//!   `resolved_cfg == cfg`（フォールバック混入の排除。`[9]` が `pipeline_for_tile` でフォールバックすればここで panic し、その事実自体が REJECT の根拠になる）と、trial 0 の出力が
 //!   [`fandhe_ai_backend_cpu::parity::compare`] の複合判定に pass することは fail-closed に検証する
 //!   （bit 一致は要求しない: K 分割粒度の違いで加算順序が変わるため）。
-//! - プロダクションコード（`tile.rs`／`gemm.rs`／`shaders/gemm.metal`）は変更しない。
+//! - プロダクションコード（`tile.rs`／`gemm.rs`／`shaders/gemm.metal`）は変更しない（診断テスト追加のみ）。`tile::select`／`select_with_occupancy_for_device` の候補表への `CANDIDATES[9]` 組み込みは、実測結果を受けて §14 側で判断する。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

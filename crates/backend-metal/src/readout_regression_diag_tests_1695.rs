@@ -10,10 +10,11 @@
 //!
 //! # 読み出しの実体
 //!
-//! - 本番 reuse: `MetalBackendOps::gemm` → `dispatch_auto` → encode → `synchronize` → `read_to_vec()`
+//! - 本番 reuse: `Var::matmul` → `MetalBackendOps::gemm` → `dispatch_auto` → `alloc_uninit_pooled(C)` → encode → `synchronize` → `read_to_vec()` → `Tensor::new`
 //! - legacy: `to_tensor()`（`Arc` 複製）→ `.to_vec()` で 2 本目確保 → 反復末尾で free
-//! - borrowed: `host_view()`（`Arc` 複製のみ。追加確保・free なし）
-//! - `readback` 区間は UMA のため `read_to_vec`（`contents()` からの memcpy）。`host_read` は腕別の読み出し・確保・copy-out
+//! - borrowed（`bench-fandhe` on 腕。#1438 で既定経路）: `host_view()`（`Arc` 複製のみ。追加確保・free なし）。
+//!   legacy との唯一の実質差は、`read_to_vec` が返す 1 本目を 2 本目へ複製して free するか、そのまま keep-alive するか
+//! - `readback` 区間は `read_to_vec`（`PretouchedReusedDest` 腕では `read_into_slice`）。UMA のため明示転送ではなく `contents()` からの memcpy。`host_read` は腕別の読み出し・確保・copy-out
 //!
 //! # 方針
 //!
@@ -22,7 +23,7 @@
 //!   （flaky 防止）。腕間 checksum 一致（sanity）のみ `assert!` する。機構仮説は中立表現に留める
 //!   （CUDA 側の glibc 固有説明を macOS・libmalloc へ当てはめない）。
 //! - 実行は必ず `--test-threads=1`。`*_all_arms` 等は 4 腕を同一プロセスで順に実行しアロケータの状態が引き継がれうるため、
-//!   独立性が必要なら末尾の単一腕専用テストを個別に呼ぶ（N=4096・1 腕で約 2.7 GiB。腕ごとに `keep_alive` を drop）。
+//!   独立性が必要なら末尾の単一腕専用テスト（`readout_regression_diag_n{1024,2048,4096}_{legacy_to_vec,borrowed_keep_alive,borrowed_with_dummy_alloc_free,pretouched_reused_dest}`）を個別に呼ぶ（単一テスト名で filter すると新規プロセスで起動する。N=4096・1 腕で約 2.7 GiB。腕ごとに `keep_alive` を drop）。
 
 use std::time::Instant;
 

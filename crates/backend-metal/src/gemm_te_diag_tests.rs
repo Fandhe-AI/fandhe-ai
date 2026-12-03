@@ -3,7 +3,7 @@
 //! 本番選択構成（`tile::select_for_verified_device`）と M4 Max 実機で A/B 比較する診断テスト（イシュー #1694）。
 //!
 //! 前提ゲート: `docs/perf/metal-gemm-thread-elements-candidate.md` §4 の R0（probe）→ R1（parity）→
-//! R2（非 staged 拒否）→ R3（本番との bit 一致）を先に通す。R0/R1 が FAIL なら性能 A/B は実施しない。
+//! R2（非 staged 拒否）→ R3（本番との bit 一致）を先に通す。R0/R1 が FAIL なら性能 A/B は実施しない（緩和・再試行での救済なし）。
 //!
 //! 両 arm は独立インスタンス（E2 spec_source と同型）: カーネル関数名は `MetalGemm` が保持する
 //! `mma_frag_load`（`new_with_mma_frag_load` でのみ指定可）で切り替わり、単一インスタンスで
@@ -15,8 +15,9 @@
 //! - `cfg.staged`（非 staged は `pipeline_for_tile` が拒否するため前提を事前検証する）
 //! - 毎 trial `base_sample.resolved_cfg == cfg` かつ `head_sample.resolved_cfg == cfg`
 //!
-//! 正しさ: trial 0 の head 出力を `matmul_reference_fma` と `assert_parity`（REQ-2 統一複合判定）で検証する。
-//! base／head の checksum と `bit_identical` は `println!` し、完全一致の判定は集計側
+//! 正しさ: trial 0 の head 出力を `matmul_reference_fma` と `assert_parity`（REQ-2 統一複合判定。相対誤差 1e-3 未満または絶対誤差 1e-5 未満）で検証する
+//! （`tests/gemm_te_parity.rs` は N=2048 までのため N=4096 は新規カバレッジ。CPU 参照実装〈逐次 3 重ループ〉は 4096³ で数十秒〜分単位かかりうる）。
+//! base／head の checksum（f64 逐次和）と `bit_identical`（要素ごとの `to_bits()` 比較）は `println!` し、完全一致の判定は集計側
 //! （`docs/perf/logs/metal-gemm-thread-elements-ab-1694/aggregate.py`）に委ねる（性能データを残すため abort しない）。
 //!
 //! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)` 項目へ到達するため。実行は必ず `--test-threads=1`。

@@ -336,7 +336,8 @@ mod macos_impl {
         // `select_with_occupancy` 組み込みは不採用（`docs/perf/metal-gemm-occupancy-select.md`）。
         // 本セクションは回帰確認用に維持する。
         //
-        // 旧: `tile::select`（形状のみの判定）が選ぶ構成を `SimdgroupTiled` へ明示指定して計測する。
+        // 旧: `tile::select`（形状のみの判定）が選ぶ構成を `SimdgroupTiled` へ明示指定して計測する
+        //     （`dispatch_auto` の現行本番挙動と同一）。
         // 新: `tile::select_with_occupancy`（occupancy 縮退込み）が選ぶ構成を同様に計測する
         //     （GPU コア数取得不能時は `tile::select` と同一構成へフォールバックする）。
         // 実測帯域では旧・新が同一構成（32x32 staged）を選ぶため、計測ノイズの確認と

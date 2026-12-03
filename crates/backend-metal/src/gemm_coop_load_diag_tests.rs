@@ -3,7 +3,7 @@
 //! （`tile::select` への組み込み可否）を判定する診断テスト（イシュー #1300）。
 //!
 //! - [`coop_load_kernel_gpu_ab_production_sizes`][]: 6 候補（`L0-P4`〈= 本番既定
-//!   `tile::COOP_LOAD_CONFIG`〉・`L0-P0`・`L0-P8`・`L1-P0`・`L1-P4`・`L1-P8`）の `MetalGemm` へ
+//!   `tile::COOP_LOAD_CONFIG`〉・`L0-P0`・`L0-P8`・`L1-P0`・`L1-P4`・`L1-P8`。`gemm::tests::coop_load_required_heads` と同一の 5 head + base）の `MetalGemm` へ
 //!   `gemm_reuse_phase_diag_tests::measure_one_phase_trial` を trial ごとに開始オフセットを
 //!   回転して呼び、`kernel_gpu_secs` の中央値と base（`L0-P4`）比を出力する。
 //!   詳細は `docs/perf/metal-gemm-coop-load-candidates.md` §5。
@@ -22,7 +22,7 @@
 //! - メモリ: N=4096・6 候補同時保持で約 16.1 GiB。N ごとのスコープで `keep_alive` を drop してピークを抑える。
 //! - gating しない: `kernel_gpu` の大小への `assert!` は行わない（有効性判断は
 //!   `docs/perf/metal-gemm-n4096-kernel-gap.md` §11 で人間が行う。flaky 防止）。
-//! - プロダクションコード（`gemm.rs`／`tile.rs`／`shaders/gemm.metal`）は変更しない。本番既定への組み込みは対象外（同 §18）。
+//! - プロダクションコード（`gemm.rs`／`tile.rs`／`shaders/gemm.metal`）は変更しない。本番既定への組み込みは対象外（#1300 で REJECT・#1304 で組み込み対象なしと確定済み。同 §18）。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;

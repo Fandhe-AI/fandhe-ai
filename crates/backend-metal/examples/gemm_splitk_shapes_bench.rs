@@ -16,7 +16,7 @@
 //! 実測（`tflops`）は macOS 実機限定。計測境界は `dispatch_tiled_prepared`（A・B の確保・
 //! アップロードは計測外）。対象と対照で転送量が 2.0〜6.5536 倍違い、`dispatch_auto` の
 //! end-to-end 計測では転送量差だけで判定基準（`docs/perf/metal-gemm-splitk-shapes.md` §5）を
-//! 跨ぎうるため。順序バイアスは `bench_harness::ab::run_ab` の順序反転（interleaved）で相殺する。
+//! 跨ぎうるため。順序バイアスは `bench_harness::ab::run_ab` の順序反転（偶数ラウンドは対象先頭、奇数ラウンドは対照先頭の interleaved）で相殺する。
 //!
 //! ## 対象形状・対照形状
 //!
