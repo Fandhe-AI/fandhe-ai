@@ -16,6 +16,11 @@
 //! H2D/D2H・出力確保を計測外にした `*_gpu_only` 列）を分けて比べる。区間の違う TFLOPS を 1 つの比率へ
 //! 混ぜると転送有無の差が改善として誤計上される。TMA 腕はテンソルマップ生成を計測ループ外で 1 回だけ行い、
 //! ロード命令の実行時間のみを測る。主判定は同一タイル・同一 stage 数の cp.async 版との比。
+//! 比率列は転送込みの `pipeline3_over_tiled`、GPU-only の `pipeline4_over_pipeline3_gpu_only`
+//! （stage 数増の効果）・`pipeline128x64_over_pipeline3_gpu_only`（128×64×16 の演算密度 2 倍化の効果）、
+//! 主判定 `tma_none_over_pipeline3_gpu_only`（64×64 の TMA 対 cp.async）と、同一 128×64 タイル・3 stage 同士の
+//! `tma128_*_over_pipeline128x64_gpu_only`（`tma128_none`・`tma128_strided`）。
+//! `tma_none_over_pipeline128x64_gpu_only` はタイル構成が異なるため参考値。
 //! `B64` swizzle 腕は仮説段階で本番結線しない（`docs/backend-cuda-tma-gemm-load-design.md` §6）。
 //! 列は起動＋同期の wall 時計で純カーネル時間ではない（`docs/perf/opp-kernel-gb10.md`）。ADOPT／REJECT の判定は #3215。
 

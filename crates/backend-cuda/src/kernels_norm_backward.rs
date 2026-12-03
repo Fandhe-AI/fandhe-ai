@@ -12,12 +12,16 @@
 //!   行内統計を `double` アキュムレータ・`__shfl_xor_sync` butterfly（offset 16→1）で計算して `dx` を書き、
 //!   行ごとの統計（`rstd`／`mean`）を `double` スクラッチ（`rows` 要素）へ lane 0 が書く（dw／db が再利用する）。
 //!   ホスト参照実装も `eval::warp_reduce_f64`（同じ butterfly）で縮約順序を揃える（相殺を含む符号付き入力で
-//!   縮約順序の違いだけで `dx` が乖離するため）。`dx` の bit 一致は主張せず REQ-2 統一複合判定で突合する。
+//!   縮約順序の違いだけで `dx` が乖離するため）。二乗和（RMSNorm の `acc`）は符号なし項のみで相殺が生じないため
+//!   対象外（`eval::row_rms_stats` は単純逐次和）。`dx` の bit 一致は主張せず REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で突合する。
 //! - `rmsnorm_bwd_dw_new_f32`・`layer_norm_bwd_dwdb_f32`: 列方向 grid-stride（1 スレッド = 1 列）で `rows` を
 //!   `r = 0..rows` の順に走査し `acc = (double)term + acc`（`term` は `f32` 確定済みの積）で蓄積する。
+//!   host の `for r in 0..rows { dw_acc[i] += term as f64; }` と同じ走査順序・精度契約だが、`term` 自体は
+//!   dx カーネルの butterfly 経由の統計を使うため host と厳密には一致しない。
 //!
 //! REQ-8: dx は `if (row >= rows) return;` と `i < hidden` のガード、dw／db は `if (col >= hidden) return;`。
-//! ループ添字は `long long` で `rows * hidden` のオーバーフローを避ける。`rsqrtf`／`INFINITY`／`#include` は使わない。
+//! ループ添字は `long long` で `rows * hidden` のオーバーフローを避ける。`rsqrtf`／`INFINITY`／`#include` は使わない
+//! （`sqrt`〈`double` 版〉と `fma` は CUDA 組み込みの暗黙宣言のため `#include` 不要）。
 
 /// RMSNorm backward の dx カーネル（冒頭コメント参照）。
 ///

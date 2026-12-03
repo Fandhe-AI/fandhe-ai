@@ -15,7 +15,8 @@
 //! - E: floor（`sync_idle`／`tiny_roundtrip`／`event_create_drop`／`h2d_prealloc`／`h2d_clone`）
 //!
 //! 件数は決定的なので厳密に断言し、時間は断言しない（flaky 防止）。比較する全腕の出力は計測窓の外で参照出力と
-//! bit 一致を確認し、不一致は panic（[`verify_bit_identical`]・[`OutputVerifier`]）。readback の宛先確保方式の
+//! bit 一致を確認し、不一致は panic（[`verify_bit_identical`]・[`OutputVerifier`]。
+//! 結果は `DIAG2109 n=.. verify arm=.. checks=.. mode=bit_exact` 行）。readback の宛先確保方式の
 //! A/B は #2107 の担当。実行は `cargo test --release -p fandhe-ai-backend-cuda --lib gemm_small_launch_cost_diag
 //! -- --ignored --exact --test-threads=1 --nocapture`（GPU 競合回避のため `--test-threads=1` 必須）。実機依存は `#[ignore]`。
 

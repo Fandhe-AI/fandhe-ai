@@ -1,7 +1,7 @@
 //! GPU `run_fused` の elementwise allowlist 融合（区分 B-1・#2085・
 //! `docs/autodiff-graph-optimization-scope-decision.md` §5）。
 //!
-//! `ops.rs::CudaBackendOps::run_fused` は RMSNorm・softmax 以外の elementwise 連鎖を `Unsupported` として
+//! `ops.rs::CudaBackendOps::run_fused` は canonical RMSNorm・softmax プラン以外の elementwise 連鎖を `Unsupported` として
 //! per-op フォールバックへ倒すが、per-op は連鎖長 N に対し H2D→起動→D2H を N 回発生させる。
 //! 本モジュールは `backend-cpu::fused_elementwise` と同一の allowlist を対象に、実行時 NVRTC 生成
 //! （`crate::kernels_fused_elementwise`）の単一パスカーネルへ融合して往復を 1 回へ削減する。
@@ -9,7 +9,7 @@
 //! # opt-in ゲート（既定 OFF）
 //!
 //! [`gpu_elementwise_fusion_enabled`]／[`set_gpu_elementwise_fusion_enabled`] はプロセスワイドな
-//! `AtomicBool`。**ゲート OFF 時は `run_fused` の融合分岐がデバイスアクセスより前に `Unsupported`
+//! `AtomicBool`（opt-in スイッチ）。**ゲート OFF 時は `run_fused` の融合分岐がデバイスアクセスより前に `Unsupported`
 //! を返す**（`ops.rs::run_fused` の呼び出し順序契約。CUDA 非搭載環境でも `CudaUnavailable` にならない）。
 //! `facade` へのセッター公開は行わない（`backend-cuda` クレート内部限定）。
 //!
@@ -18,6 +18,7 @@
 //! `#[non_exhaustive]` のため、denylist ではなく allowlist にして将来の variant を拒否側へ倒す。
 //! 融合カーネルは per-op 経路・CPU 版と bit 完全一致を目標とし、FMA 縮約遮断のため `Add`／`Mul` は
 //! 非縮約 intrinsic を使う（`kernels_fused_elementwise.rs` 冒頭「数値契約」）。
+//! CPU 対 GPU の突合は REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）に依る。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,7 +71,7 @@ pub fn gpu_elementwise_fusion_enabled() -> bool {
 ///    （有効なプランを誤って拒否し per-op フォールバックへ落ちる）。
 /// 4. `plan.leaf_count() <= MAX_FUSED_SEGMENT_NODES + 1`。`FusionPlan::from_ops` は未使用の `Input` を
 ///    拒否しないため、3. だけでは葉数が際限なく増えうる。`N` 個の演算ノードが到達しうる最大葉数は
-///    `N + 1`（完全 2 分木）なので、通常のプランを拒否せず、レジスタ配列サイズ・カーネル引数個数の
+///    `N + 1`（Add／Mul は 2 入力・Relu／Exp／Tanh は 1 入力のため全ノード 2 入力の完全 2 分木）なので、通常のプランを拒否せず、レジスタ配列サイズ・カーネル引数個数の
 ///    増大を防ぐ多層防御になる（`.claude/rules/coding-rust.md`「カーネル実装の境界検査」と同じ考え方）。
 pub(crate) fn match_elementwise_plan(plan: &FusionPlan) -> Option<ElementwiseProgram> {
     if plan.row_fusion().is_some() {

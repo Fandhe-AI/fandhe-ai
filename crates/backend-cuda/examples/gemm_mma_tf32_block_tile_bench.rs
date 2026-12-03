@@ -2,7 +2,7 @@
 //!
 //! [`diagnostics::render_mma_tf32_block_tile`] で候補を NVRTC 起動し、本番定数の [`CudaMmaTf32Gemm`] を比較基準行に TFLOPS を計測する。
 //! 本番経路（`gemm_mma_tf32.rs`・`MMA_TF32_*` 定数）は変更しない。採否判断・本番結線は #842。
-//! 候補表は `docs/perf/cuda-gemm-mma-tf32-block-tile.md` §4、実測値は §7。全候補 `launch_bounds` なし。除外は実機の opt-in 予算と動的に比較。
+//! 候補表は `docs/perf/cuda-gemm-mma-tf32-block-tile.md` §4、実測値は §7。全候補 `launch_bounds` なし。除外は固定値ではなく実機取得した opt-in 予算（GB10 上限 101,376B）との動的比較で行う。
 //!
 //! # `CudaMmaTf32Gemm` の既知 correctness bug
 //!

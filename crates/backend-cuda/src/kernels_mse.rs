@@ -12,12 +12,15 @@
 //! 2. `mse_finalize_f32`: 1 ブロックで `partial`（高々 `MSE_MAX_BLOCKS` 要素）を同じ butterfly で総和し、
 //!    `factor`（`Mean` は `1/n`、`Sum` は `1.0`。ホスト側で決定）を乗じて `out[0]` へ書く。
 //!
-//! - 決定性: `atomicAdd` は使わない（実行順依存）。ブロック間は `blockIdx.x` 昇順、ブロック内は `__shfl_xor_sync` の固定 offset 列（16→1）で結合する。
+//! - 決定性: `atomicAdd` は使わない（実行順依存）。同一入力・同一 grid 構成なら bit 決定的で、ブロック間は `blockIdx.x` 昇順、ブロック内は `__shfl_xor_sync` の固定 offset 列（16→1）で結合する。
 //! - warp 内 butterfly: 各 warp の代表値を `__shared__ float warp_sums[8]` へ置き、warp 0 の 32 lane が
 //!   `lane < 8 ? warp_sums[lane] : 0.0f` からフルマスク（`0xffffffff`）の 5 段 butterfly を行う。
 //! - REQ-8: `mse_partial_f32`・`mse_backward_f32` は `idx < numel`、`mse_finalize_f32` は
 //!   `idx < num_partials` の手動境界チェックを維持する（`.claude/rules/coding-rust.md`）。
-//! - 意味論の正は `backend-cpu::mse`。数値突合は統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）。
+//! - 意味論の正は `backend-cpu::mse`。`diff*diff` の累積に `fmaf` を用いる点は CPU の `f32::mul_add` と同じ
+//!   FMA 契約統一方針だが、累積順序（CPU: 固定チャンク逐次 → チャンク間逐次結合／CUDA: grid-stride →
+//!   warp butterfly → ブロック間逐次結合）は異なるため、数値突合は統一複合判定（相対誤差 1e-3 未満 または
+//!   絶対誤差 1e-5 未満）で検証する（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（1 次元、8 warp 分）。
 /// `kernels_sgd::SGD_BLOCK_DIM`・`kernels_elementwise::EW_BLOCK_DIM` と

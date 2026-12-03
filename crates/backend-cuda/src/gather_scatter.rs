@@ -14,7 +14,7 @@
 //! なりうる。この長さ検証は shape 検証の代替ではなく、GPU 転送前に必須の安全策である。
 //!
 //! `index` の値が `[0, dim_size)` 範囲内であることは呼び出し元（`ops.rs`。ホスト側で全走査して検証）が
-//! 保証する契約で、`kernels_gather_scatter.rs` のカーネル側にも縦深防御として範囲外添字のフォールバックがある。
+//! 保証する契約（`fandhe_ai_autodiff` の `Var::gather`／`scatter`／`scatter_add` の forward 時点検証との二重検査）で、`kernels_gather_scatter.rs` のカーネル側にも縦深防御として範囲外添字のフォールバックがある。
 //! **決定的集約順序・精度契約**は [`fandhe_ai_tensor_core::ScatterReduce`] doc と
 //! `kernels_gather_scatter.rs` モジュール doc を正とする（CPU 参照実装との bit 同一性の根拠も同所）。
 

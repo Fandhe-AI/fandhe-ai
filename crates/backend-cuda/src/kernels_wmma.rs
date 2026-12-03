@@ -10,7 +10,7 @@
 //! - タイル構成: ブロックタイル = warp タイル = fragment タイル = `m16n16k16`（1 ブロック = 1 warp = 32 スレッド、
 //!   fragment 1 個）に縮小して索引演算を最小化している。レジスタブロッキング・ダブルバッファ・ベクトル化ロード・
 //!   2×2 warp 化は #63 の課題。
-//! - 境界検査（REQ-8。省略禁止）: A／B の guarded load は範囲外要素をゼロ充填し、エピローグの guarded store は
+//! - 境界検査（REQ-8。省略禁止）: A／B の guarded load は `(gr < m && gc < k)`／`(gr < k && gc < n)` を満たさない要素をゼロ充填し、エピローグの guarded store は
 //!   `(gr < m && gc < n)` のみ `c` へ書く。ホスト側 `CudaWmmaGemm::run_f16` は起動前に `gemm::validate_gemm_dims`
 //!   （i32 インデックス積ガード含む）を必ず先行させる。
 //! - `ldm`: `load_matrix_sync`（half）は 8 の倍数、`store_matrix_sync`（f32）は 4 の倍数が必要。共有メモリタイル行幅を

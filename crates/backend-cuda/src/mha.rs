@@ -3,15 +3,21 @@
 //!
 //! `ops.rs::CudaBackendOps::multihead_attention_forward_device_tracked`（常駐チェーン用フック）が、検査と buffer の
 //! 取り出しを済ませて [`CudaMha::launch_forward`] へ委譲する。起動列は同じバックエンドの Tape 経路
-//! （`autodiff::nn::attention::MultiheadAttentionVars::forward`）が CUDA で呼ぶ演算に 1 対 1 で合わせる:
-//! 射影は `launch_tiled_bias_act_f32_resident`（bias は epilogue）、スケールは `launch_binary_resident(Mul)`、
-//! head 分割・結合は `launch_transpose_f32_into` の合成、scores／attn は `launch_tiled_f32_batched_into`、
-//! softmax は `launch_row_kernel_f32_into`。同じカーネル・引数・累積順なので Tape と bit 一致することを構造で保つ。
+//! （`autodiff::nn::attention::MultiheadAttentionVars::forward`）が CUDA（Fp32Strict）で呼ぶ演算に 1 対 1 で合わせる:
+//! - q・k・v・out 射影: Tape は `matmul`（`run_tiled_f32`）→ bias の `add`。本モジュールは `launch_tiled_bias_act_f32_resident`（bias は epilogue）。
+//! - スケール `q * (1/sqrt(Dh))`: Tape は `Var::mul`（スカラー Leaf）。本モジュールは `launch_binary_resident(Mul)` と定数バッファ。
+//! - head 分割・`k^T`・head 結合: Tape は `reshape`／`permute`／`contiguous`（コピー）。本モジュールは `launch_transpose_f32_into` の合成（丸めのないコピー）。
+//! - scores・attn: Tape は `gemm_batched`（`run_tiled_f32_batched`）。本モジュールは `launch_tiled_f32_batched_into`（同じ関数のループ本体）。
+//! - softmax: Tape は `run_softmax_f32`（`scale = log2(e)`）。本モジュールは `launch_row_kernel_f32_into`（同じカーネル）。
+//!
+//! 同じカーネル・引数・累積順なので、同一デバイスの Tape と bit 一致することを構造で保つ（FMA 契約・tolerance は不変）。
 //! Classic と Pipeline の選択が bit 同一であることの実機確認は #4509。
 //!
 //! # backward（[`CudaMha::launch_backward`]）
 //! forward の中間値を [`encode_forward_stages`] で再計算し、Tape の逆伝播（`matmul_vjp`・`softmax_vjp_rows`・
-//! `project_backward`）へ 1 対 1 で合わせて積む。8 本の勾配は全部計算してから `grads` の区間へ D2D コピーする
+//! `project_backward`）へ 1 対 1 で合わせて積む。dW・bias 勾配は `CudaGemm::launch_gemm_dw_device`（ホスト版 TN／NT と同じ手順）、
+//! rank 4 の GEMM は末尾 2 軸の転置を実体化したバッチ GEMM、softmax の VJP は `CudaSoftmaxVjp`、`dx = ((dv + dk) + dq)`。
+//! 8 本の勾配は全部計算してから `grads` の区間へ D2D コピーする
 //! （all-or-nothing）。対応表・ロック順は監査記録 §21.10。
 //!
 //! 中間値はワークスペース（grow-only。`FencedRetire`）に置き、拡張で外した旧領域は fence の完了を確認できたときだけ
