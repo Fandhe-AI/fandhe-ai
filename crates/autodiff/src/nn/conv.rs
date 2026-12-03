@@ -1,29 +1,21 @@
-//! 畳み込み層（Conv1d／Conv2d／ConvTranspose2d／Conv3d／ConvTranspose3d〈#3031〉。イシュー #1770・
-//! #2067・#2158・親 #1645）。
+//! 畳み込み層（Conv1d／Conv2d／ConvTranspose2d／Conv3d／ConvTranspose3d）。
 //!
 //! **Conv3d の forward は `conv3d_ops::conv3d`（自由関数）へ委譲する**
-//! （`Var::conv2d`／`Var::conv1d` のような `Var` inherent メソッドでは
-//! ない）——facade 公開が未承認のため（`crates/autodiff/src/
-//! conv3d_ops.rs` モジュール doc・`docs/conv-ops-design.md` §16
-//! 「承認事項」参照）。
+//! （`Var::conv2d`／`Var::conv1d` のような `Var` inherent メソッドではない）。
+//! facade 公開が未承認のため（`crates/autodiff/src/conv3d_ops.rs` モジュール doc・
+//! `docs/conv-ops-design.md` §16「承認事項」参照）。
 //!
-//! `Var::conv2d`／`Var::conv1d`（#1764・#1765）・`Var::
-//! conv_transpose2d`（#2067。いずれも `var.rs`）・`BackendOps::
-//! im2col`／`col2im`／`conv2d`（既定 `Unsupported`。CPU 実装 #1642・
-//! CUDA #1643・Metal #1644）を薄くラップし、PyTorch `nn.Conv2d`／
-//! `nn.Conv1d`／`nn.ConvTranspose2d` 相当の層として `nn::Linear`
-//! （`linear.rs`）と同じ「本体（`Conv2d`）／テープ登録済みハンドル
-//! （`Conv2dVars`）」分離設計に従う（`Tape` はステップごとに生成・
-//! 破棄される前提。`linear.rs` モジュール doc「`Tape` ライフサイクル
-//! との関係」節を参照）。
+//! `Var::conv2d`／`Var::conv1d`／`Var::conv_transpose2d`（いずれも `var.rs`）・
+//! `BackendOps::im2col`／`col2im`／`conv2d`（既定 `Unsupported`）を薄くラップし、
+//! PyTorch `nn.Conv2d`／`nn.Conv1d`／`nn.ConvTranspose2d` 相当の層として `nn::Linear`
+//! （`linear.rs`）と同じ「本体（`Conv2d`）／テープ登録済みハンドル（`Conv2dVars`）」
+//! 分離設計に従う（`Tape` はステップごとに生成・破棄される前提。`linear.rs` モジュール doc
+//! 「`Tape` ライフサイクルとの関係」節を参照）。
 //!
-//! `docs/conv-ops-design.md` §8「`nn` 配線案」（Conv1d／Conv2d）・§15
-//! （ConvTranspose2d）の実装であり、`ConvTranspose2d` は新規 `Op`
-//! （`Op::ConvTranspose2d`）・VJP を追加した（#2067。既存 `Op::
-//! Conv2d` は変更しない）が新規 `BackendOps` メソッドは追加しない
-//! （既存 `im2col`／`col2im`／`gemm_batched` の合成。設計 doc §15
-//! 「承認事項」節。`BackendOps::conv_transpose2d` override フックは
-//! 追加しない）。
+//! `docs/conv-ops-design.md` §8（Conv1d／Conv2d）・§15（ConvTranspose2d）の実装。
+//! `ConvTranspose2d` は新規 `Op::ConvTranspose2d`・VJP を追加した（既存 `Op::Conv2d` は
+//! 変更しない）が、新規 `BackendOps` メソッドは追加しない（既存 `im2col`／`col2im`／`gemm_batched` の合成。設計 doc §15
+//! 「承認事項」節。`BackendOps::conv_transpose2d` override フックは設けない）。
 
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Conv3dParams, ScalarDType, ShapeError, Tensor,
@@ -562,7 +554,7 @@ impl ConvTranspose2d {
     ///
     /// **初期化 bound は PyTorch `nn.init._calculate_fan_in_and_fan_out`
     /// に従い `fan_in = weight.size(1)·kH·kW`（`Cout_g·kH·kW`）を使う**
-    /// （`torch/nn/init.py` 確認日: 2026-09-19。`ConvTranspose2d.weight`
+    /// （`torch/nn/init.py`。`ConvTranspose2d.weight`
     /// は `[Cin, Cout_g, kH, kW]` のため `size(1) = Cout_g` が
     /// `_calculate_fan_in_and_fan_out` の「transposed 判定」分岐が返す
     /// `fan_in` に対応する。[`Conv2d::new`] の `fan_in = Cin_g·kH·kW`

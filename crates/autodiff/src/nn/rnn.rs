@@ -1,31 +1,25 @@
-//! RNN／LSTM／GRU セル・Sequence レベル API（イシュー #1647・設計
+//! RNN／LSTM／GRU セル・Sequence レベル API（設計
 //! `docs/autodiff-rnn-cell-tape-design.md` 決定 3・4・4a・6・9）。
 //!
-//! `nn::Linear`（`nn/linear.rs`）と同じ「パラメータ本体（`RnnCell`／
-//! `LstmCell`／`GruCell`）とテープ上の `Var` を保持する `*CellVars`」の
-//! 分離方針を踏襲する。Sequence レベル（`Rnn`／`Lstm`／`Gru`）は 1 個の
-//! セルを T step 分共有して適用する薄いラッパーで、`bind` を 1 回だけ
-//! 呼び重みを T step 間で共有することで BPTT を成立させる（決定 2・
-//! `backward.rs::accumulate` の fan-in 蓄積に委ねる）。
+//! `nn::Linear`（`nn/linear.rs`）と同じ「パラメータ本体（`RnnCell`／`LstmCell`／`GruCell`）と
+//! テープ上の `Var` を保持する `*CellVars`」の分離方針を踏襲する。Sequence レベル
+//! （`Rnn`／`Lstm`／`Gru`）は 1 個のセルを T step 分共有して適用する薄いラッパーで、
+//! `bind` を 1 回だけ呼び重みを T step 間で共有することで BPTT を成立させる
+//! （決定 2・`backward.rs::accumulate` の fan-in 蓄積に委ねる）。
 //!
-//! **`Module` trait との関係（決定 4a・9）**: `Rnn`／`Lstm`／`Gru` は
-//! `Module` trait を実装するが、`forward(tape, input: &Var)` は常に
-//! [`AutodiffError::InvalidArgument`] を返す。理由: `Module::forward`
-//! は `input` を `Var` で受け取るため、時系列方向のスライス（決定 4
-//! 候補 A: `Tensor` レベルで `Tensor::narrow` する）を行うには `input`
-//! を `.value()`／`to_tensor()` で `Tensor` へ detach する経路しかなく、
-//! それは前段層への逆伝播をサイレントに断ち切ってしまう（決定 4a (ii)
-//! の問題）。学習経路は `x: &Tensor<f32>` を直接受け取る専用メソッド
-//! [`Rnn::forward_seq`] 等を使う。`Module::forward_host`（tape 不要・
-//! `predict` 経路）は本来の意味で実装する。
+//! **`Module` trait との関係（決定 4a・9）**: `Rnn`／`Lstm`／`Gru` は `Module` を実装するが、
+//! `forward(tape, input: &Var)` は常に [`AutodiffError::InvalidArgument`] を返す。
+//! `Module::forward` は `input` を `Var` で受けるため、時系列方向のスライス（決定 4 候補 A:
+//! `Tensor` レベルの `Tensor::narrow`）には `input` を `Tensor` へ detach するしかなく、
+//! 前段層への逆伝播をサイレントに断ち切ってしまう（決定 4a (ii)）。学習経路は
+//! `x: &Tensor<f32>` を直接受け取る [`Rnn::forward_seq`] 等を使う。
+//! `Module::forward_host`（tape 不要・`predict` 経路）は本来の意味で実装する。
 //!
-//! **`[T,B,H]` 出力の非対称性（決定 4）**: `Var::stack`（#1598）は
-//! 実装済みだが、`forward_seq`（tape 経路）は本イシュー時点でまだ
-//! `[T,B,H]` への集約結線を行わず、引き続き出力を `Vec<Var<'t>>`
-//! （per-step。各 `[B,H]`）で返す（`forward_seq` の返却型変更自体は
-//! 別途の変更単位として out-of-scope のまま残す）。`forward_host`
-//! （tape 不要）はテープを介さないため、本モジュール内で `Tensor` を
-//! 直接連結し `[T,B,H]` を返せる（`stack_host_tensors`）。
+//! **`[T,B,H]` 出力の非対称性（決定 4）**: `Var::stack` は実装済みだが、`forward_seq`（tape 経路）は
+//! `[T,B,H]` への集約結線を行わず
+//! 出力を `Vec<Var<'t>>`（per-step。各 `[B,H]`）で返す（返却型変更は別の変更単位として
+//! out-of-scope）。`forward_host`（tape 不要）は `Tensor` を直接連結し `[T,B,H]` を返す
+//! （`stack_host_tensors`）。
 
 use fandhe_ai_tensor_core::{BackendOps, ShapeError, Tensor, gemm_out_shape, require_same_shape};
 
@@ -75,9 +69,8 @@ fn build_gate_params(
     // 本番経路 panic 禁止（AGENTS.md）: `gates * hidden_size`・
     // `input_size * gh`・`hidden_size * gh` は公開コンストラクタから
     // ユーザー入力（`hidden_size`／`input_size`）をそのまま乗じるため、
-    // 未検査のまま乗算すると大きな入力で overflow しうる（イシュー
-    // #1647 codex-review P1 指摘）。`checked_mul` で検証し失敗を
-    // 型付きエラーへ変換する。
+    // 未検査のまま乗算すると大きな入力で overflow しうる。`checked_mul` で検証し
+    // 失敗を型付きエラーへ変換する。
     let gh = gates.checked_mul(hidden_size).ok_or_else(|| {
         AutodiffError::InvalidArgument(format!(
             "gates (={gates}) * hidden_size (={hidden_size}) overflowed usize"
@@ -135,7 +128,7 @@ fn build_gate_params(
 /// 使って `gates * hidden` を計算する。未検証のまま乗算すると
 /// overflow して期待幅が小さい値へ周回し、本来 shape mismatch で
 /// 拒否すべき不正な `LstmCell`／`GruCell` パラメータを誤って受理して
-/// しまう（イシュー #1647 codex-review P1 指摘）。
+/// しまう。
 fn checked_gate_width(gates: usize, hidden: usize) -> Result<usize, AutodiffError> {
     gates.checked_mul(hidden).ok_or_else(|| {
         AutodiffError::InvalidArgument(format!(
@@ -221,9 +214,8 @@ pub(super) fn stack_host_tensors(
     // 演算結果）ため通常は要素数が一致するが、本番経路 panic 禁止
     // 方針（`.claude/rules/coding-rust.md`）に従い `.expect()`／
     // `debug_assert!(false)` の全ゼロフォールバックは使わず
-    // `Tensor::new` の失敗をそのまま呼び出し元へ伝播する（イシュー
-    // #1647 codex-review P1 指摘: 失敗を隠す全ゼロ出力は契約不整合を
-    // 検出不能にする）。
+    // `Tensor::new` の失敗をそのまま呼び出し元へ伝播する（失敗を隠す全ゼロ出力は
+    // 契約不整合を検出不能にする）。
     Ok(Tensor::new(data, &[steps.len(), b_dim, hidden])?)
 }
 
@@ -254,9 +246,8 @@ pub(super) fn slice_timestep(
 /// `x`（`Tensor::new` は shape 積とデータ長の一致のみ検査するため通る）
 /// を渡された場合、`D` 不一致自体は後段の matmul で検出されるはずが、
 /// それより前に `B*H` 要素分の `vec![0.0; B*H]` を確保しようとして
-/// capacity overflow で panic する（イシュー #1647 codex-review P1
-/// 指摘）。`D` を確保前に検証することで、この経路を型付きエラーへ
-/// 変換する。
+/// capacity overflow で panic する。`D` を確保前に検証することで、この経路を
+/// 型付きエラーへ変換する。
 pub(super) fn validate_seq_input(
     x: &Tensor<f32>,
     expected_input_size: usize,
@@ -289,14 +280,10 @@ pub(super) fn validate_seq_input(
 /// `t_len` が `usize::MAX` 近辺でも通す（他の次元が 0 なら要素数 0 の
 /// 有効なテンソルが構築できるため）。`Vec::with_capacity(t_len)` を
 /// そのまま呼ぶと確保不能な `t_len` で本番経路が capacity overflow
-/// panic する（`.claude/rules/coding-rust.md` 本番経路 panic 禁止。
-/// イシュー #1647 codex-review P1 指摘）。`try_reserve_exact` で
-/// 確保可否を先に確認し、失敗時は panic させず非アロケーションな
-/// [`alloc_failed`] へ変換して呼び出し元へ返す（以前は `op_name` 付き
-/// `format!` で `AutodiffError::InvalidArgument` を構築していたが、
-/// 確保失敗の*報告*経路自体が新たな `String` 確保を伴う構造だった
-/// ため `nn::init::alloc_failed` と同じ理由で非アロケーション化した。
-/// イシュー #2248）。
+/// panic する（`.claude/rules/coding-rust.md` 本番経路 panic 禁止）。
+/// `try_reserve_exact` で確保可否を先に確認し、失敗時は panic させず非アロケーションな
+/// [`alloc_failed`] へ変換して返す（確保失敗の*報告*経路自体が `String` 確保を伴うと
+/// 本末転倒のため、`nn::init::alloc_failed` と同じ理由）。
 pub(super) fn reserve_outputs<T>(t_len: usize) -> Result<Vec<T>, AutodiffError> {
     let mut outputs = Vec::new();
     outputs
@@ -311,9 +298,8 @@ pub(super) fn reserve_outputs<T>(t_len: usize) -> Result<Vec<T>, AutodiffError> 
 /// （tape 不要・`Module::forward_host`／`predict` 経路。決定 9）は
 /// `Var` を経由せず `crate::var::{rnn_cell_forward_value,
 /// lstm_cell_forward_values, gru_cell_forward_values}` を直接呼ぶ
-/// ため、Var 経路が入口で行う検証を通らない（イシュー #1647
-/// codex-review P1 指摘: 不正形状〈例 LSTM で `c_prev` のバッチ数が
-/// `x`／`h_prev` と食い違う〉を素通しすると `eval::lstm_pointwise`
+/// ため、Var 経路が入口で行う検証を通らない（不正形状〈例 LSTM で `c_prev` の
+/// バッチ数が `x`／`h_prev` と食い違う〉を素通しすると `eval::lstm_pointwise`
 /// 等が範囲外参照して panic しうる。本番経路 panic 禁止。
 /// `.claude/rules/coding-rust.md`）。`gates` はゲート数
 /// （RNN=1・GRU=3・LSTM=4）。戻り値は `hidden`（`h_shape[1]`）。
@@ -667,8 +653,7 @@ impl<'t> RnnCellVars<'t> {
 /// 呼び出しの前後に別途 `cell.bind(tape)` しても、それは別ノードとして
 /// 登録される新しい葉であり `forward_seq` 内部の計算とは無関係な
 /// ため `Gradients::get` は必ず `None` を返す）。これでは系列 API が
-/// 学習経路として使い物にならない（イシュー #1647 codex-review P1
-/// 指摘）。呼び出し元は `out.params.weight_ih` 等を
+/// 学習経路として使い物にならない。呼び出し元は `out.params.weight_ih` 等を
 /// `grads.get(&out.params.weight_ih)` へ渡してパラメータ更新に使う。
 #[derive(Debug)]
 pub struct RnnSeqOutput<'t, P> {
@@ -1051,8 +1036,7 @@ impl LstmCell {
         )?;
         // LSTM は `c_prev` を pointwise 段で `h_prev` と同じ `[B,H]`
         // 前提で要素ごとに読む（`eval::lstm_pointwise`）ため、matmul
-        // 自体には現れない `c_prev` の shape 一致も明示的に検査する
-        // （イシュー #1647 codex-review P1 指摘）。
+        // 自体には現れない `c_prev` の shape 一致も明示的に検査する。
         require_same_shape(h_prev.shape(), c_prev.shape())?;
         let out = crate::var::lstm_cell_forward_values(
             ops,
@@ -1103,8 +1087,7 @@ impl<'t> LstmCellVars<'t> {
 /// [`Lstm::forward_seq`] の戻り値（決定 1b: LSTM は再帰出力 `h_t`／
 /// `c_t` の 2 系統を持つため `RnnSeqOutput` とは別型）。`params` は
 /// この呼び出しが内部で `cell.bind(tape)` した、実際に使われた
-/// テープ登録済みパラメータ（[`RnnSeqOutput`] の doc comment 参照。
-/// イシュー #1647 codex-review P1 指摘）。
+/// テープ登録済みパラメータ（[`RnnSeqOutput`] の doc comment 参照）。
 #[derive(Debug)]
 pub struct LstmSeqOutput<'t> {
     pub outputs: Vec<Var<'t>>,

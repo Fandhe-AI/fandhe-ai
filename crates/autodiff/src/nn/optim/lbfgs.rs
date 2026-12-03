@@ -1,115 +1,61 @@
-//! L-BFGS（closure・strong Wolfe line search。イシュー #2197・親 #2172）。
+//! L-BFGS（closure・strong Wolfe line search）。
 //!
-//! `torch.optim.LBFGS.step(closure)` 相当を値型で提供する。既存
-//! optimizer（[`super::AdamW`] 等）は「`(param, grad)` の参照列 → 更新後
-//! `Tensor<f32>` 列」の値型・純関数で 1 step あたり勾配評価 1 回を前提
-//! とするが、L-BFGS は line search 中に目的関数・勾配を複数回評価する
-//! 必要があり、その形では表現できない。本モジュールは呼び出し元が
-//! 用意する **closure**（パラメータ列 → `(損失, 勾配列)`）を内部で複数回
-//! 評価する `step` メソッドを提供する（`nn/optim/mod.rs` の「呼び出し元
-//! が層を再構築する」不変更新パターンとは異なり、closure 自体が
-//! 呼び出し元側で `Tape::backward` 等を駆動して勾配を作る責務を持つ）。
+//! `torch.optim.LBFGS.step(closure)` 相当を値型で提供する。line search 中に目的関数・勾配を
+//! 複数回評価するため、呼び出し元が用意する **closure**（パラメータ列 → `(損失, 勾配列)`）を
+//! 内部で複数回評価する `step` を持つ（closure 自体が `Tape::backward` 等で勾配を作る責務を持つ。
+//! 「呼び出し元が層を再構築する」`nn/optim/mod.rs` の不変更新パターンとは異なる）。
 //!
-//! # PyTorch との対応・意図的な逸脱（実装計画イシュー #2197 §2 参照）
+//! # PyTorch との対応・意図的な逸脱（設計 `docs/autodiff-lbfgs-decision.md`）
 //!
-//! - **戻り値**: 受け入れ条件の字面は `Vec<Tensor<f32>>` 直接返却だが、
-//!   本クレートの全 optimizer は `Result<_, AutodiffError>` を返す
-//!   契約（`.claude/rules/coding-rust.md` の `unwrap`/`expect` 禁止）の
-//!   ため、本 optimizer も `Result` を返す。closure の可失敗性に合わせ、
-//!   可失敗 closure を受ける中核メソッド [`Lbfgs::try_step_closure`] と、
-//!   不失敗 closure 向けの薄いラッパー [`Lbfgs::step_closure`] の両方を
-//!   提供する。
-//! - **line search**: `line_search_fn` に相当する [`LbfgsLineSearch`] は
-//!   `None`（固定ステップ）・`StrongWolfe`（`torch/optim/lbfgs.py`
-//!   `_strong_wolfe`/`_cubic_interpolate` の逐語移植）の 2 択。
-//! - **空パラメータ列**: PyTorch は closure を評価して `orig_loss` を
-//!   返すが、本実装は LBFGS 状態がフラット化ベクトル全体に対して
-//!   定義されるため closure を呼ばずに `InvalidArgument` を返す。
-//! - **closure 戻り値の検証**: 勾配数・shape の不一致、非有限の損失・
-//!   勾配は毎評価で `InvalidArgument`/`Shape`（fail-closed。
-//!   `.claude/rules/security.md` A03）。PyTorch は無検査。
-//! - **エラー時の状態不変**: `try_step_closure` 1 回の呼び出し内の
-//!   全状態更新はローカル作業コピー上で行い、正常終了時にのみ `self`
-//!   へコミットする。closure が途中で `Err` を返しても
-//!   `n_iter`/`func_evals`/履歴/`d`/`t`/`prev_flat_grad` は呼び出し前
-//!   のまま残る。
-//! - **`max_eval` の解決**: `max_eval: None` の場合 `max_iter * 5 / 4`
-//!   （PyTorch と同じ整数除算）へ解決するが、`max_iter` に極端に大きい
-//!   値（例 `usize::MAX`）が渡されると乗算が overflow しうるため
-//!   `checked_mul` で検出し、overflow する場合は `Lbfgs::new` が
-//!   `InvalidArgument` を返す（本番経路 panic 禁止・
-//!   `.claude/rules/coding-rust.md`。イシュー #2197 レビュー是正・
-//!   discussion_r4110471294）。
-//! - **line search 予算・parity の finite 性検証**: [`LbfgsConfig::line_search_steps`]
-//!   の doc に記載のとおり、strong Wolfe の 1 回あたり closure 呼び出し
-//!   総数は初回評価を含めて `min(line_search_steps, max_eval -
-//!   current_evals)` を超えない。また、`LbfgsLineSearch::None`
-//!   （固定ステップ）・`StrongWolfe` いずれの経路でも、`x += t·d` で
-//!   更新した直後のパラメータに非有限値（overflow 由来の `inf`/`NaN`
-//!   等）が含まれる場合は closure を呼ぶ・呼ばないに関わらず
-//!   `InvalidArgument` を返し、`self` の状態は変更しない（イシュー
-//!   #2197 レビュー是正・discussion_r4110451838/r4110471293）。
-//! - **入力・内部縮約の finite 性検証の拡張**（PR #2295 レビュー是正・
-//!   discussion_r4110471294/r4110528423 系）: 上記の「更新後の `x`」
-//!   検査に加え、次の各点も同じ `ensure_finite_slice`／`dot_f64` の
-//!   fail-closed 契約で検査する: (1) 呼び出し元が渡す入力 `params`
-//!   自体（closure 呼び出し前・shape 検証の直後）、(2) `f64`
-//!   アキュムレータを `f32` へ丸める全縮約 `dot_f64`（`ys`/`yy`/
-//!   two-loop の `al_i`/`be_i`/`gtd`/`gtd_new` の全呼び出し箇所。丸め
-//!   自体が `f32::MAX` を超えて `inf`/`-inf` になりうるため）、
-//!   (3) `h_diag = ys / yy` の除算結果、(4) 二段ループ recursion 後の
-//!   探索方向 `d`、(5) 初回ステップ幅の分母 `sum_abs =
-//!   Σ|flat_grad|` を `f32` へキャストした結果（overflow して `inf`
-//!   になると `1.0/inf == 0.0` で `t = 0` の no-op ステップとして
-//!   異常が握り潰され、そのまま成功終了してしまうマスキングを防ぐ）。
-//!   いずれも検出時は `self` の状態を変更せず `InvalidArgument` を
-//!   返す。**この拡張が変えるのは「異常系（従来は非有限値を検出
-//!   できず握り潰していた入力）の扱いのみ」であり、有限な入力に
-//!   対する `dot_f64` の `f32` 丸め自体・正常系の出力は変えない**
-//!   （既存の PyTorch 参照テストの期待値・許容誤差は不変）。
-//! - **固定ステップの `max_eval` 厳守**（PR #2295 codex-review 是正）:
-//!   `LbfgsLineSearch::None`（固定ステップ）は、`x += t·d` 更新直後の
-//!   反復末尾で closure を再評価し次反復の `loss`/`flat_grad` を得る。
-//!   PyTorch はこの再評価を無条件に行い、その**後**で
-//!   `current_evals >= max_eval` を検査して break する（`torch/optim/
-//!   lbfgs.py::step` 参照）ため、予算をちょうど使い切った直後の反復でも
-//!   もう 1 回 closure を評価しうる。本実装はこの再評価を `self` の
-//!   状態にコミットしない範囲でのみ使う（`opt_cond`/`loss_diff` 等の
-//!   break 判定にしか影響しない。`last_loss`/`prev_loss`/
-//!   `prev_flat_grad` はいずれも再評価前に確定済み）ため、
-//!   `current_evals >= max_eval`（または `t == 0.0`。下記）の時点で
-//!   再評価を省いても、パラメータ更新結果・次回 `step` 呼び出し時の
-//!   内部状態は変わらない。**`LbfgsConfig::max_eval` の doc が「1 回の
-//!   step あたりの closure 評価回数の上限」を厳密な契約として謳って
-//!   いる**ため、本実装は固定ステップでも予算をハード上限として扱い、
-//!   予算切れ後の 1 回追加評価を行わない（PyTorch との意図的な逸脱）。
-//! - **`t == 0.0` では line search を行わない**（PR #2295 codex-review
-//!   是正）: `t`（ステップ幅）は `lr == 0.0`（`Lbfgs::new`/`set_lr` は
-//!   許可する）、または初回反復の `min(1, 1/‖g‖₁) · lr` が underflow
-//!   した場合に `0.0` になりうる。`t == 0.0` の試行パラメータは現在値と
-//!   完全に一致するため、strong Wolfe の初回評価・固定ステップの
-//!   再評価はいずれも同一入力に対する無駄な closure 呼び出しになる。
-//!   本実装は `t == 0.0` を検出した時点で line search／再評価を行わず
-//!   反復を終える（closure を追加で呼ばない）。PyTorch の逐語移植は
-//!   この判定を持たず、`t == 0` でも closure を評価しうる。
-//! - 対象外: `maximize`・複素数パラメータ・parameter group・sparse
-//!   勾配。facade（`fandhe_ai::optim`）への `LbfgsConfig` 再エクスポート・
-//!   `compile()`/`fit()` 統合は別イシュー #2198 で 2026-09-27 ユーザー
-//!   承認（#2172 コメント）を得て実装済み（`crates/facade/src/optim.rs`・
-//!   `crates/facade/src/compat/training.rs::OptimizerState::Lbfgs`）。
-//!   `Lbfgs`（本体）・`LbfgsLineSearch`（line search 方式選択）自体の
-//!   facade 再エクスポートは承認範囲外のまま非公開を維持する
-//!   （`docs/autodiff-lbfgs-decision.md` §9）。
+//! - **戻り値**: 全 optimizer と同じく `Result<_, AutodiffError>`（`.claude/rules/coding-rust.md` の
+//!   `unwrap`/`expect` 禁止）。可失敗 closure を受ける [`Lbfgs::try_step_closure`] と、
+//!   不失敗 closure 向けの薄いラッパー [`Lbfgs::step_closure`] の両方を提供する。
+//! - **line search**: [`LbfgsLineSearch`] は `None`（固定ステップ）・`StrongWolfe`
+//!   （`torch/optim/lbfgs.py` `_strong_wolfe`/`_cubic_interpolate` の逐語移植）の 2 択。
+//! - **空パラメータ列**: PyTorch は closure を評価して `orig_loss` を返すが、本実装は
+//!   closure を呼ばずに `InvalidArgument` を返す（状態がフラット化ベクトル全体に対して定義されるため）。
+//! - **closure 戻り値の検証**: 勾配数・shape の不一致、非有限の損失・勾配は毎評価で
+//!   `InvalidArgument`/`Shape`（fail-closed。`.claude/rules/security.md` A03）。PyTorch は無検査。
+//! - **エラー時の状態不変**: `try_step_closure` 1 回の全状態更新はローカル作業コピー上で行い、
+//!   正常終了時にのみ `self` へコミットする。closure が途中で `Err` を返しても
+//!   `n_iter`/`func_evals`/履歴/`d`/`t`/`prev_flat_grad` は呼び出し前のまま。
+//! - **`max_eval` の解決**: `None` の場合 `max_iter * 5 / 4`（PyTorch と同じ整数除算）。
+//!   乗算が overflow する場合は `checked_mul` で検出し `Lbfgs::new` が `InvalidArgument` を返す。
+//! - **line search 予算**: [`LbfgsConfig::line_search_steps`] の doc のとおり、strong Wolfe の
+//!   1 回あたり closure 呼び出し総数は初回評価を含めて `min(line_search_steps, max_eval -
+//!   current_evals)` を超えない。
+//! - **finite 性検証**: `x += t·d` 更新直後のパラメータに非有限値（overflow 由来の `inf`/`NaN` 等）が
+//!   含まれる場合は（`None`・`StrongWolfe` とも・closure を呼ぶ・呼ばないに関わらず）
+//!   `InvalidArgument` を返し `self` を変更しない。同じ
+//!   `ensure_finite_slice`／`dot_f64` の fail-closed 契約を次の各点にも課す:
+//!   (1) 入力 `params` 自体（closure 呼び出し前・shape 検証の直後）、
+//!   (2) `f64` アキュムレータを `f32` へ丸める全縮約 `dot_f64`（`ys`/`yy`/two-loop の `al_i`/`be_i`/`gtd`/`gtd_new` の全呼び出し箇所。丸めが `f32::MAX` を超えて
+//!   `inf` になりうるため）、(3) `h_diag = ys / yy`、(4) 二段ループ後の探索方向 `d`、
+//!   (5) 初回ステップ幅の分母 `sum_abs = Σ|flat_grad|` の `f32` キャスト結果
+//!   （overflow すると `t = 0` の no-op として異常が握り潰されるのを防ぐ）。
+//!   変わるのは異常系の扱いだけで、有限な入力に対する丸め・正常系の出力は変えない。
+//! - **固定ステップの `max_eval` 厳守**: PyTorch は固定ステップでも反復末尾の closure 再評価を
+//!   無条件に行い、その後で `current_evals >= max_eval` を検査する。本実装は
+//!   `LbfgsConfig::max_eval`（1 回の step あたりの closure 評価回数の上限）を厳密な契約として、
+//!   予算切れ（`current_evals >= max_eval`、または `t == 0.0`。下記）後の追加評価を行わない
+//!   （再評価結果は `opt_cond`/`loss_diff` 等の break 判定にしか影響せず、`last_loss`/`prev_loss`/
+//!   `prev_flat_grad` は再評価前に確定済みのため、更新結果・次回 `step` の内部状態は変わらない）。
+//! - **`t == 0.0` では line search を行わない**: `lr == 0.0`、または初回の
+//!   `min(1, 1/‖g‖₁) · lr` の underflow で `t == 0.0` になりうる。試行パラメータが現在値と
+//!   一致するため、その時点で line search／再評価を行わず反復を終える（closure を追加で
+//!   呼ばない。PyTorch は評価しうる）。
+//! - 対象外: `maximize`・複素数パラメータ・parameter group・sparse 勾配。`LbfgsConfig` の
+//!   facade（`fandhe_ai::optim`）再エクスポートと `compile()`/`fit()` 統合は実装済み
+//!   （`crates/facade/src/optim.rs`・`crates/facade/src/compat/training.rs::OptimizerState::Lbfgs`）。
+//!   `Lbfgs`・`LbfgsLineSearch` 自体は facade 非公開を維持する（`docs/autodiff-lbfgs-decision.md` §9）。
 //!
-//! # 状態の保存・復元（イシュー #2366）
+//! # 状態の保存・復元
 //!
-//! 大域状態（フラット化した全パラメータ 1 本に対する `n_iter`・`d`・
-//! 曲率ペア履歴等）は per-param スロット前提の `OptimizerStateDict` に
-//! 載らないため、同型の専用 inherent API [`Lbfgs::state_dict`]／
-//! [`Lbfgs::load_state_dict`]／[`Lbfgs::history_len`] を持つ（`Lbfgs`
-//! は facade 非公開のため公開面は広がらない。`docs/autodiff-lbfgs-
-//! decision.md` §10）。キーは **接頭辞なし**（`optimizer.` は facade 側
-//! safetensors の名前空間でイシュー #2373 が付与する）:
+//! 大域状態（フラット化した全パラメータ 1 本に対する `n_iter`・`d`・曲率ペア履歴等）は
+//! per-param スロット前提の `OptimizerStateDict` に載らないため、専用 inherent API
+//! [`Lbfgs::state_dict`]／[`Lbfgs::load_state_dict`]／[`Lbfgs::history_len`] を持つ
+//! （`docs/autodiff-lbfgs-decision.md` §10）。キーは **接頭辞なし**（`optimizer.` は facade 側
+//! safetensors の名前空間で付与される）:
 //!
 //! | キー | 形 | 出現条件 |
 //! |---|---|---|
@@ -120,25 +66,22 @@
 //! | `history.{i}.s`・`history.{i}.y` | `[N]` | `i in 0..n` |
 //! | `history.rho` | `[n]` | `n >= 1`（index 0 が最古） |
 //!
-//! `N` は `slot_shapes` の総要素数、`n` は履歴件数。空ベクトルは
-//! キーごと省く。`load_state_dict` は fail-closed で、検証順は
+//! `N` は `slot_shapes` の総要素数、`n` は履歴件数。空ベクトルはキーごと省く。
+//! `load_state_dict` は fail-closed で、検証順は
 //! (1) `N` の checked 計算 → (2) `n_iter`／`func_evals` 復号（`n_iter <= func_evals`）→
-//! (3) 実在キーから履歴件数を導出（正規表記の添字のみ）し
-//! `expected_history_len` と照合 → (4) `n <= history_size`・
-//! `n <= n_iter - 1` 等の到達可能状態の不変条件 → (5) 期待キー集合との
-//! 完全一致 → (6) shape 厳密一致・全値の有限性 → (7) 一括代入。
-//! `n` が `history_size` を超えると追い出し判定（`==`）が効かず履歴が
-//! 無限に増えるため拒否する。件数の固定上限・manifest 結線は #2373 で facade（`model_io`）に実装済み（`MAX_LBFGS_HISTORY = 65536`）。
+//! (3) 実在キーから履歴件数を導出（正規表記の添字のみ）し `expected_history_len` と照合 →
+//! (4) `n <= history_size`・`n <= n_iter - 1` 等の到達可能状態の不変条件 →
+//! (5) 期待キー集合との完全一致 → (6) shape 厳密一致・全値の有限性 → (7) 一括代入。
+//! `n` が `history_size` を超えると追い出し判定（`==`）が効かず履歴が無限に増えるため拒否する。
+//! 件数の固定上限・manifest 結線は facade（`model_io`）に実装済み（`MAX_LBFGS_HISTORY = 65536`）。
 //!
 //! # 数値型の方針
 //!
-//! フラットベクトル上の縮約（`g·d`/`y·s`/`y·y`/`s·q`/`y·r`/`‖g‖₁`）は
-//! `f64` アキュムレータで index 順に蓄積し最後に 1 回 `f32` へ丸める
-//! （`.claude/rules/coding-rust.md` の縮約方針。他の縮約と混在させ
-//! ない）。スカラー演算（`ro`/`H_diag`/`al`/`t`/`gtd`/cubic 補間/Wolfe
-//! 条件比較）は PyTorch の f32 テンソル演算に合わせ `f32`。
-//! `|loss - prev_loss| < tolerance_change` のみ PyTorch が Python
-//! float（f64）で計算するため `loss`/`prev_loss` を `f64` で保持する。
+//! フラットベクトル上の縮約（`g·d`/`y·s`/`y·y`/`s·q`/`y·r`/`‖g‖₁`）は `f64` アキュムレータで
+//! index 順に蓄積し最後に 1 回 `f32` へ丸める（`.claude/rules/coding-rust.md` の縮約方針。
+//! 他の縮約と混在させない）。スカラー演算（`ro`/`H_diag`/`al`/`t`/`gtd`/cubic 補間/Wolfe 条件比較）は
+//! PyTorch の f32 テンソル演算に合わせ `f32`。`|loss - prev_loss| < tolerance_change` のみ PyTorch が
+//! Python float（f64）で計算するため `loss`/`prev_loss` を `f64` で保持する。
 //! ベクトル更新（`q -= al·y` 等）は `f32::mul_add`（FMA 契約）を使う。
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -545,9 +488,7 @@ impl Lbfgs {
         }
 
         // 入力 `params` 自体の非有限値を closure 呼び出し前に検査する
-        // （codex-review 指摘・PR #2295 discussion_r4110451838 系の
-        // 横展開: 呼び出し元が既に非有限な値〈NaN/inf〉を渡した場合、
-        // これまでは無検査で closure に渡っていた）。ここで得た
+        // （呼び出し元が既に非有限な値〈NaN/inf〉を渡した場合に備える）。ここで得た
         // フラット化済み `x` はそのまま後続の作業コピー初期値として
         // 再利用し、`flatten_tensors(params)` の再計算を避ける。
         let mut x = flatten_tensors(params);
@@ -642,8 +583,7 @@ impl Lbfgs {
                     h_diag = ys / yy;
                     // `ys`/`yy` は dot_f64 の f32 overflow 検査を通過済みだが
                     // 除算 `ys/yy` 自体が非有限になりうる（`yy` が極小の
-                    // 場合等）ため個別に検査する（P2 是正の横展開。codex-review
-                    // 指摘・PR #2295 discussion_r4110471294 系）。
+                    // 場合等）ため個別に検査する。
                     ensure_finite_slice(
                         "Lbfgs::try_step_closure: h_diag (ys/yy)",
                         std::slice::from_ref(&h_diag),
@@ -685,8 +625,7 @@ impl Lbfgs {
                 // `Σ|flat_grad|` が f32 overflow して `inf` になる場合、
                 // 検査せずに進むと `1.0/inf == 0.0` により `t = 0` の
                 // no-op ステップとして異常を隠蔽したまま成功終了して
-                // しまう（マスキング防止。P2 是正の横展開・codex-review
-                // 指摘・PR #2295 discussion_r4110471294 系）。
+                // しまう（マスキング防止）。
                 ensure_finite_slice(
                     "Lbfgs::try_step_closure: sum_abs(flat_grad) for initial step size",
                     std::slice::from_ref(&sum_abs),
@@ -710,7 +649,7 @@ impl Lbfgs {
                     // 一致するため、strong Wolfe の初回評価（`torch/
                     // optim/lbfgs.py::_strong_wolfe` の逐語移植は無条件に
                     // 1 回評価する）が同一入力への無駄な closure 呼び出し
-                    // になる（P2 是正・codex-review 指摘・PR #2295）。
+                    // になる。
                     // `t == 0.0` のまま line search を呼ばず no-op として
                     // 反復を終える（`x`/`loss`/`flat_grad` は不変・
                     // `ls_func_evals` は 0 のまま）。
@@ -763,15 +702,14 @@ impl Lbfgs {
                     // は既に確定済み」という前提が成り立つ場合のみ）:
                     // (1) PyTorch 同様、最終反復では再評価しない
                     //     （`if n_iter != max_iter` 相当）。
-                    // (2) `max_eval` を厳密な上限として扱う（P1 是正・
-                    //     codex-review 指摘・PR #2295）: 予算を既に
+                    // (2) `max_eval` を厳密な上限として扱う: 予算を既に
                     //     使い切っている場合、再評価しても
                     //     `current_evals >= max_eval` により直後の
                     //     break 判定へ渡るだけなので省いても結果は
                     //     変わらない。PyTorch は再評価を先に行ってから
                     //     この判定をするため、ここが唯一の意図的な
                     //     逸脱点（doc 冒頭「意図的な逸脱」参照）。
-                    // (3) `t == 0.0`（P2 是正の横展開）: 更新後の `x` が
+                    // (3) `t == 0.0`: 更新後の `x` が
                     //     更新前と一致するため再評価しても `loss`/
                     //     `flat_grad` は変化せず無駄な closure 呼び出し
                     //     になる。
@@ -897,8 +835,7 @@ fn unflatten_tensors(
 /// なる）。呼び出し元はいずれも縮約結果をスカラーとして以後の
 /// 判定・演算に使うため、ここで検査せずに非有限値を通すと
 /// `NaN > 閾値` は常に `false` になる、あるいは `inf` が後続の
-/// 演算へ伝播するといった形で異常が握り潰される（P2 是正・
-/// codex-review 指摘・PR #2295 discussion_r4110471294 系）。
+/// 演算へ伝播するといった形で異常が握り潰される。
 fn dot_f64(label: &str, a: &[f32], b: &[f32]) -> Result<f32, AutodiffError> {
     let mut acc = 0f64;
     for i in 0..a.len() {
@@ -1003,9 +940,7 @@ where
         trial[k] = f32::mul_add(t, d[k], trial[k]);
     }
     // `x + t·d` の overflow により生じうる非有限値を closure へ渡す前に検査する
-    // （codex-review 指摘・PR #2295 discussion_r4110528423。有限な初期パラメータ・
-    // 勾配・学習率でも t が大きい場合は overflow しうるため、closure 呼び出し前に
-    // 検証する必要がある）。
+    // （有限な初期パラメータ・勾配・学習率でも t が大きい場合は overflow しうる）。
     ensure_finite_slice("Lbfgs::directional_evaluate: trial = x + t*d", &trial)?;
     let trial_params = unflatten_tensors(&trial, slot_shapes)?;
     let (loss, grads) = closure(&trial_params)?;
@@ -1943,8 +1878,7 @@ mod tests {
     fn directional_evaluate_rejects_non_finite_trial_without_calling_closure() {
         // `trial = x + t·d` の overflow で非有限値が生じる場合、
         // `unflatten_tensors`／`closure` 呼び出し前に `ensure_finite_slice`
-        // で弾くことを直接検証する（codex-review 指摘・PR #2295
-        // discussion_r4110528423）。`directional_evaluate` は同一モジュール
+        // で弾くことを直接検証する。`directional_evaluate` は同一モジュール
         // 内 private のためテストから直接呼び出せる。
         let mut called = false;
         let x = [f32::MAX];
@@ -1964,9 +1898,8 @@ mod tests {
         assert!(!called, "非有限な trial は closure 呼び出し前に弾かれる");
     }
 
-    /// P1 是正: 呼び出し元が渡す入力 `params` 自体に非有限値（NaN）が
-    /// 含まれる場合、closure を 1 度も呼ばず `InvalidArgument` を返す
-    /// こと（codex-review 指摘・PR #2295 discussion。lbfgs.rs:345 付近）。
+    /// 呼び出し元が渡す入力 `params` 自体に非有限値（NaN）が含まれる場合、
+    /// closure を 1 度も呼ばず `InvalidArgument` を返すこと。
     #[test]
     fn rejects_non_finite_params_without_calling_closure() {
         let mut opt = Lbfgs::new(LbfgsConfig::default()).unwrap();
@@ -2047,12 +1980,11 @@ mod tests {
         assert_eq!(opt.func_evals(), 0);
     }
 
-    /// P1 是正: 固定ステップ・`max_eval: Some(1)`・`max_iter > 1`・
+    /// 固定ステップ・`max_eval: Some(1)`・`max_iter > 1`・
     /// 初回勾配が未収束の設定で、初回評価が予算を使い切った直後の
     /// 反復では再評価せず終了すること（`func_evals() == 1`）。
     /// パラメータは 1 ステップ分（`t = min(1, 1/‖g‖₁) · lr`）更新
-    /// されていることも確認する（PR #2295 codex-review 指摘・
-    /// lbfgs.rs:593 付近）。
+    /// されていることも確認する。
     #[test]
     fn fixed_step_respects_max_eval_one_without_reevaluating() {
         let cfg = LbfgsConfig {
@@ -2086,7 +2018,7 @@ mod tests {
         );
     }
 
-    /// P1 是正: 固定ステップで `max_eval: Some(k)` の評価回数上限が
+    /// 固定ステップで `max_eval: Some(k)` の評価回数上限が
     /// 反復を重ねても超過しないこと（未収束な定勾配の目的関数で
     /// `max_iter` を大きく取り、予算切れが `max_iter` 到達より先に
     /// 起きる設定にする）。
@@ -2117,11 +2049,10 @@ mod tests {
         assert!(opt.func_evals() <= 3);
     }
 
-    /// P2 是正: `lr = 0.0`（`Lbfgs::new` は許可する）の場合、strong
+    /// `lr = 0.0`（`Lbfgs::new` は許可する）の場合、strong
     /// Wolfe の初回評価自体が `t == 0.0` の同一パラメータへの無駄な
     /// 呼び出しになるため line search を行わず、closure 呼び出し回数が
-    /// 1（初回評価のみ）・パラメータ不変であること（PR #2295
-    /// codex-review 指摘・lbfgs.rs:878 付近）。
+    /// 1（初回評価のみ）・パラメータ不変であること。
     #[test]
     fn strong_wolfe_skips_search_when_lr_is_zero() {
         let cfg = LbfgsConfig {
