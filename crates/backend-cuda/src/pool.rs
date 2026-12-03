@@ -1,100 +1,22 @@
-//! CUDA 出力バッファのサイズクラス別プール（イシュー #1020・REQ-14）。
+//! CUDA 出力バッファのサイズクラス別プール（REQ-14）。
 //!
-//! `fandhe_ai_tensor_core::pool_core::SizeClassPool<H>`（ハンドル非依存の
-//! プール本体。`crates/tensor-core/src/pool_core.rs`）を `H =
-//! `[`CudaSliceHandle`]（`CudaSlice<f32>`／`CudaSlice<f16>` のいずれかを
-//! 包む dtype 付き enum。下記「dtype 一般化」節）として具体化し、
-//! `gemm.rs`／`elementwise.rs`／`softmax.rs` の出力バッファ確保
-//! （`stream.alloc_zeros::<f32>(numel)` の直接呼び出し）を置き換える。
-//! f16 対応（`alloc_uninit_f16`／`upload_f16`。イシュー #1153）も
-//! 提供するが、`gemm_mma.rs::CudaMmaGemm::run_f16` の本番経路への結線は
-//! GB10 実機の before/after 計測で dim4096 が明確に後退したため見送った
-//! （`internal-diagnostics` feature 限定の診断入口としてのみ提供。
-//! `docs/perf/cuda-gemm-mma-f16-pool-wiring.md` §7 参照）。
+//! `fandhe_ai_tensor_core::pool_core::SizeClassPool<H>`（`crates/tensor-core/src/pool_core.rs`）を
+//! `H` = [`CudaSliceHandle`]（`CudaSlice<f32>`／`CudaSlice<f16>` を包む dtype 付き enum）で具体化し、
+//! `gemm.rs`／`elementwise.rs`／`softmax.rs` の出力バッファ確保を置き換える。
 //!
-//! # 採用方式（`docs/backend-cuda-pool-allocator-decision.md` の要約）
-//!
-//! cudarc の stream-ordered 確保（driver プール。`cuMemAllocAsync`/
-//! `cuMemFreeAsync`）は本モジュールでは**能動的に使わない**（cudarc
-//! 0.19.8 の実挙動は `ctx.has_async_alloc` が真の環境では
-//! `stream.alloc`/`stream.alloc_zeros`/`clone_htod` 等も内部的に
-//! `cuMemAllocAsync` を使う〈`driver/safe/core.rs`。旧コメントは
-//! 「同期 `cuMemAlloc` 系のまま」と誤記していたが #1149
-//! 〈`docs/perf/cuda-percall-alloc-pool-threshold-ab.md` §8〉の指摘を
-//! 受けイシュー #1153 で是正〉。「能動的に使わない」の意味は、本モジュール
-//! が `cuMemAllocAsync` を明示選択する API を自ら呼ばない、という意味で
-//! あり、cudarc 内部の既定確保経路がどちらを使うかとは独立）。
-//! 代わりに自作の [`SizeClassPool`](fandhe_ai_tensor_core::pool_core::SizeClassPool)
-//! （案 B）をアプリケーション層のキャッシュとして使い、[`CudaAllocator::
-//! release_cached`] のフェーズ (iv) でのみ driver プール（存在する環境
-//! では cudarc が内部的に `cuMemAllocAsync` を使いうる）を
-//! `cuMemPoolTrimTo` でトリムする（driver 側が保持している分の解放を
-//! 「面倒を見る」位置づけ。`has_async_alloc` が偽の環境ではこのフェーズを
-//! スキップする）。
-//!
-//! # 単一ストリームモデル
-//!
-//! [`CudaAllocator`] は `(ordinal, 既定 stream)` 単位のプロセスワイド
-//! singleton（`crate::context_cache::cached_allocator` 経由）。複数
-//! CUDA ストリームをまたぐ貸し出しは対象外（イシュー #1012/#1013 の
-//! 確定後にスコープ外事項として引き継ぐ）。
-//!
-//! # 対象 dtype（イシュー #1153 で f16 へ拡張）
-//!
-//! 元は f32 出力バッファのみ（v1 スコープ）だったが、イシュー #1153 で
-//! `gemm_mma.rs::CudaMmaGemm::run_f16` の per-call 確保（`clone_htod`／
-//! `alloc_zeros::<f16>` 直呼び）をプール経由化する試みのため f16 へ
-//! 拡張した（[`PoolDtype`] トレイトで dtype ごとの `CudaSliceHandle`
-//! 変換を切り出す設計。下記「dtype 一般化」節）。**`run_f16` への本番
-//! 結線は GB10 実機計測で見送ったため（`docs/perf/
-//! cuda-gemm-mma-f16-pool-wiring.md` §7）、f16 API は
-//! `internal-diagnostics` feature 限定の診断入口としてのみ提供する**。
-//! `MemoryOps`
-//! （`memory.rs::CudaMemory`）経由の `DeviceBuffer` は引き続きスコープ外
-//! （`CudaBufferHandle.slice.len()==numel` 前提の既存検証への影響範囲が
-//! 広いため。out-of-scope-tracking.md 対象）。
-//!
-//! # dtype 一般化（イシュー #1153・`docs/backend-cuda-pool-allocator-decision.md` §3）
-//!
-//! プールは `class_bytes`（サイズクラスの丸め後バイト数）のみをキーに
-//! 保持するため、f32／f16 のバッファは同一クラスを相互再利用しうる。
-//! **第 2 のプールは作らない**（別プールにすると `max_pool_bytes` 128 MiB
-//! の上限が実質 2 倍になり、REQ-14 の係数上限〈2 倍以内〉の安全側設定を
-//! 崩す。`release_cached`／`stats` も 1 面のまま維持する）。
-//!
-//! [`CudaSliceHandle`] を dtype 付き `enum`（`F32`／`F16`）にし、
-//! [`PooledCudaHandle<T>`] を `T: PoolDtype` で generic 化した。
-//! [`PoolDtype::into_slice`] は `take(class_bytes)` が**要求 dtype と同じ
-//! variant を返した場合はそのまま取り出す**（再型付けゼロ）。異なる
-//! variant を返した場合（他 dtype のバッファが同クラスへ返却済みだった
-//! 場合）のみ `CudaSlice::leak()` → `CudaStream::upgrade_device_ptr::<T>`
-//! で型を付け替える。**f32 のみのワークロード（既存の公開経路。
-//! `gemm.rs`／`elementwise.rs`／`softmax.rs`／`gemm_variant_selection.rs`
-//! の 6 呼び出し箇所）は、プールに f16 バッファが一度も入らない限り常に
-//! 前者（再型付けゼロ）の経路を通るため、機構としては本イシュー以前と
-//! 構造的に同一である**（イシュー #1153 の before/after 計測は f16 のみを
-//! 対象とし、f32 側の挙動は変更しない設計要件）。
-//!
-//! cudarc 0.19.8 の実挙動（`driver/safe/core.rs`）: `CudaSlice<T>::drop`
-//! は `ctx.has_async_alloc` の真偽で `free_async`／`free_sync` のどちらを
-//! 呼ぶか自身で判定する（確保 API に依存しない）。よって `leak()` +
-//! `upgrade_device_ptr::<T>` で型を付け替えても、新しい `CudaSlice<T>` の
-//! `Drop` は同じ判定式で正しい解放 API を選ぶため、案 B（`cuMemAlloc`
-//! 同期割当）で懸念された「確保・解放 API 不一致」は本経路には生じない
-//! （下記モジュール冒頭「既存の `stream.alloc`／`alloc_zeros`」節の記述も
-//! 参照）。
-//!
-//! # `pool_core` API 統合（PR #1063 マージコンフリクト解消）
-//!
-//! 本モジュールは元々（#1020・PR #1061）独自の `pool_core` 実装
-//! （`PoolConfig`／`Vec<H>` を返す `put`／引数無し `record_loan_end` 等）
-//! と組んでいたが、#1021（Metal）が独立に実装した `pool_core.rs` との
-//! main 統合時に、巨大帯クラス別上限・オクターブ境界切り上げ・再利用
-//! 貸出時の waste 計上という 3 件の是正が反映済みの Metal 側 API
-//! （[`SizeClassPoolConfig`]・`record_reuse`・`(logical_bytes,
-//! class_bytes)` の引数順・`Vec<(u64, H)>` を返す `put`）へ合わせて
-//! 書き換えた（詳細は `crates/tensor-core/src/pool_core.rs` モジュール
-//! doc「#1020／#1021 統合時の経緯」参照）。
+//! - 確保方式: `cuMemAllocAsync` を明示選択する API は呼ばない（cudarc 内部の既定経路は
+//!   `ctx.has_async_alloc` で決まり、本モジュールとは独立）。自作プールをキャッシュとし、
+//!   [`CudaAllocator::release_cached`] のフェーズ (iv) でだけ driver プールを `cuMemPoolTrimTo` で
+//!   トリムする（`has_async_alloc` が偽ならスキップ。`docs/backend-cuda-pool-allocator-decision.md`）。
+//! - 単一ストリーム: [`CudaAllocator`] は `(ordinal, 既定 stream)` 単位のプロセスワイド singleton。
+//!   複数ストリームをまたぐ貸し出しは対象外（#1012/#1013 の確定後に引き継ぐ）。
+//! - dtype: f32／f16 は同一クラスを相互再利用しうる。第 2 のプールは作らない（`max_pool_bytes`
+//!   128 MiB の上限が実質 2 倍になり、REQ-14 の係数上限を崩すため）。[`PoolDtype::into_slice`] は
+//!   異なる variant を取り出した場合のみ `leak()` → `upgrade_device_ptr::<T>` で型を付け替える
+//!   （`CudaSlice<T>::drop` が解放 API を自身で選ぶため、確保・解放 API は食い違わない）。
+//! - f16 API（`alloc_uninit_f16`／`upload_f16`）は `internal-diagnostics` feature 限定の診断入口。
+//!   dim4096 が後退したため `run_f16` へは結線しない（`docs/perf/cuda-gemm-mma-f16-pool-wiring.md` §7）。
+//! - `MemoryOps` 経由の `DeviceBuffer` は対象外（既存検証への影響が広いため。out-of-scope-tracking.md 対象）。
 
 use std::sync::Arc;
 
@@ -122,36 +44,19 @@ pub(crate) enum CudaSliceHandle {
     F16(CudaSlice<f16>),
 }
 
-// `SizeClassPool<CudaSliceHandle>::put`／`release_cached` フェーズ (ii)
-// が返す破棄対象は本ハンドルの `Drop`（cudarc 側の `cuMemFree` 相当）で
-// 実解放される。CUDA は「即時返却」（`fandhe_ai_tensor_core::pool_core`
-// モジュール冒頭「統計契約」の `pending_return_bytes` は常に 0）のため、
-// `record_pending_return`／`put_merged`（旧 `record_pending_merge`。
-// codex P2 最終指摘対応で本番呼び出し元ゼロとなり削除済み）のいずれも
-// 呼ばない。
+// `put`／`release_cached` フェーズ (ii) の破棄対象は、本ハンドルの `Drop`
+// （cudarc 側の `cuMemFree` 相当）で実解放される。CUDA は「即時返却」
+// （`pool_core` の `pending_return_bytes` は常に 0）のため、
+// `record_pending_return`／`put_merged` は呼ばない。
 
-/// [`SizeClassPool<CudaSliceHandle>`] 自体を drop する際、キャッシュ済み
-/// フリーリストに残ったハンドルの実解放を capture 排他へ参加させる薄い
-/// ラッパー（codex-review P0 指摘対応・PR #1390 再修正。イシュー #1349）。
+/// [`SizeClassPool<CudaSliceHandle>`] 自体の drop 時に、キャッシュ済みフリーリストの
+/// ハンドルの実解放を capture 排他へ参加させる薄いラッパー。`Deref` で内部のプールへ透過的に委譲する。
 ///
-/// **背景**: [`PooledCudaHandle::drop`] は `pool.put` でプールへ返却
-/// するだけで実解放しない（`CudaSliceHandle` は貸出中でなくキャッシュへ
-/// 留まる）。実際の `cuMemFree` 相当は、キャッシュされたハンドルが
-/// フリーリストから最終的に取り除かれる瞬間（`SizeClassPool` 自身が
-/// drop される瞬間・[`CudaAllocator::release_cached`] のフェーズ (ii)）
-/// にのみ発生する。`SizeClassPool<CudaSliceHandle>` は
-/// `CudaAllocator`（`pool` フィールド）と各 `PooledCudaHandle`（貸出中の
-/// 個体が返却時に `Arc::clone` で参照を保持する `pool` フィールド）の
-/// 双方から `Arc` 共有されるため、「最後に drop されるのがどちらか」は
-/// 呼び出しパターンに依存する。**いずれの経路でも** `Arc` の strong
-/// count がゼロになる瞬間に本ラッパーの `Drop` が走るようにすることで、
-/// フリーリストに残ったハンドルの実解放を単一箇所（本 `Drop` 実装）に
-/// 集約する。
-///
-/// `Deref` で内部の `SizeClassPool<CudaSliceHandle>` へ透過的にアクセス
-/// させる（`CudaAllocator`／`PooledCudaHandle` の既存メソッド呼び出し
-/// （`take`／`put`／`record_allocation`／`stats` 等）を変更せずに済ませる
-/// ための薄いラッパーであり、`SizeClassPool` 自体の公開面は変更しない）。
+/// - 背景: [`PooledCudaHandle::drop`] は `pool.put` で返却するだけで実解放しない。実解放は
+///   `SizeClassPool` の drop か [`CudaAllocator::release_cached`] のフェーズ (ii) でだけ起きる。
+/// - 設計: プールは `CudaAllocator` と貸出中の各ハンドルから `Arc` 共有され、最後に落ちる側が
+///   呼び出しパターンで変わる。strong count がゼロになる瞬間に本 `Drop` が走るようにして、
+///   実解放を単一箇所へ集約する。
 struct GuardedPool {
     pool: SizeClassPool<CudaSliceHandle>,
     /// 実解放（`begin_buffer_release` 呼び出し）に必要な確保元デバイスの
@@ -308,14 +213,9 @@ impl<T: PoolDtype> PooledCudaHandle<T> {
         self.handle.slice_mut(0..self.logical_numel)
     }
 
-    /// 確保元の `CudaContext` を返す（イシュー #1153 codex-review P0
-    /// 是正・PR #1200 レビュー）。`gemm_mma.rs::CudaMmaGemm::
-    /// launch_f16_pooled`／`download_f16_pooled` が、呼び出し先
-    /// `CudaMmaGemm` インスタンスの `stream` 生成元 context との一致を
-    /// fail-closed に検証するために使う（`gemm.rs::
-    /// TiledPipelineFunction` 検証・`CudaError::
-    /// TiledPipelineContextMismatch` と同型の対処。`CudaError::
-    /// PooledBufferContextMismatch` ドキュメンテーションコメント参照）。
+    /// 確保元の `CudaContext` を返す。`gemm_mma.rs::CudaMmaGemm::launch_f16_pooled`／
+    /// `download_f16_pooled` が、`CudaMmaGemm` の `stream` 生成元 context との一致を
+    /// fail-closed に検証するために使う（`CudaError::PooledBufferContextMismatch` 参照）。
     ///
     /// イシュー #2299: 唯一の利用箇所（`gemm_mma.rs::launch_f16_pooled`／
     /// `download_f16_pooled`）はいずれも `internal-diagnostics` feature
@@ -433,17 +333,9 @@ impl ReleasePhase {
 
 /// [`CudaAllocator::release_cached`] の失敗（フェーズ識別子付き）。
 ///
-/// `detail` は `String` ではなく [`CudaError`] を保持する（codex-review
-/// P0 指摘・PR #1064 追補）。旧実装は `sync_pre`／`sync_post`／`trim`
-/// クロージャの戻り値を `Result<(), String>`（`format!("{e:?}")` で
-/// 即座に文字列化）としていたため、`stream.synchronize()`／driver
-/// トリムが返す実際の `DriverError` が呼び出し元（`ops.rs::
-/// CudaBackendOps::release_cached_device_memory`）まで到達せず、sticky
-/// エラー（先行する非同期カーネルの実行時 fault を最初に観測しうる
-/// 同期点）が発生しても `context_cache` の poison 状態機械へ渡せない
-/// fail-open な経路になっていた。`detail` を `CudaError` のまま保持する
-/// ことで、呼び出し元が `context_cache::observe_cuda_error_ref` へ
-/// そのまま渡して分類・poison 化できる。
+/// `detail` は `String` ではなく [`CudaError`] のまま保持する。呼び出し元
+/// （`ops.rs::CudaBackendOps::release_cached_device_memory`）が
+/// `context_cache::observe_cuda_error_ref` へ渡し、sticky エラーを分類・poison 化するため。
 #[derive(Debug)]
 pub(crate) struct ReleaseCacheError {
     pub(crate) phase: ReleasePhase,
@@ -511,8 +403,7 @@ fn release_cached_with<H: Send>(
 /// （正準経路。`ops.rs` 経由の呼び出しでは事実上常にこれに該当する）
 /// という条件付きである。全ハンドルが drop されればキャッシュからも
 /// 消え、次回構築時は新しいインスタンスになる（`context_cache.rs`
-/// モジュール冒頭「`cached_allocator` のみ Weak 参照＋刈り取り」参照。
-/// codex-review 指摘。イシュー #1020 PR #1061）。
+/// モジュール冒頭「`cached_allocator` のみ Weak 参照＋刈り取り」参照）。
 pub(crate) struct CudaAllocator {
     pool: Arc<GuardedPool>,
     stream: Arc<CudaStream>,
@@ -608,12 +499,9 @@ impl CudaAllocator {
         if let Some(handle) = self.pool.take(class_bytes) {
             self.pool.record_reuse(requested_bytes, class_bytes);
             let mut slice = T::into_slice(handle, &self.stream, class_bytes);
-            // `record_reuse` 済みの貸出は、この `memset_zeros` が失敗すると
-            // `PooledCudaHandle` が構築されず `Drop` 経由の `record_loan_end`
-            // も走らないため、統計を明示的に巻き戻してからエラーを返す
-            // （Cursor Bugbot Low 指摘。Metal 再利用経路の synchronize 失敗
-            // 時の巻き戻し〈`backend-metal::pool`〉と同一契約。ハンドルは
-            // drop してデバイスメモリを解放する）。
+            // `record_reuse` 済みの貸出は、`memset_zeros` が失敗すると `PooledCudaHandle` が
+            // 作られず `record_loan_end` も走らない。統計を明示的に巻き戻してから返す
+            // （Metal 再利用経路〈`backend-metal::pool`〉と同一契約。ハンドルは drop で解放）。
             if let Err(e) = self.stream.memset_zeros(&mut slice.slice_mut(0..numel)) {
                 self.pool.record_loan_end(requested_bytes, class_bytes);
                 return Err(e.into());
@@ -914,17 +802,10 @@ mod tests {
         assert_eq!(pool.stats().released_bytes, 256 + 512);
     }
 
-    /// codex-review P0 指摘（`ops.rs:1117` 相当・PR #1064 追補）の回帰
-    /// テスト: `trim` クロージャが（先行する非同期カーネルの実行時 fault
-    /// を最初に観測した同期点を模した）sticky `CudaError::Driver` を
-    /// 返した場合、`ReleaseCacheError::detail` にその `CudaError` が
-    /// そのまま（文字列化されずに）伝播することを確認する。これにより
-    /// 呼び出し元（`ops.rs::CudaBackendOps::release_cached_device_memory`）
-    /// が `context_cache::observe_cuda_error_ref` へ渡して分類・poison
-    /// 化できる（`.to_string()`／`{:?}` で整形すると、CUDA toolkit 非
-    /// 搭載環境でのテストでは `cuGetErrorString` 経由の `culib()` 遅延
-    /// ロードが panic するため、本テストは整形せず `matches!` で型のみ
-    /// 検証する）。
+    /// 回帰テスト: `trim` クロージャが sticky `CudaError::Driver` を返したとき、
+    /// `ReleaseCacheError::detail` にその `CudaError` が文字列化されずに伝播する
+    /// （呼び出し元が `context_cache::observe_cuda_error_ref` で分類・poison 化するため）。
+    /// toolkit 非搭載環境では整形が panic するので、`matches!` で型だけ検証する。
     #[test]
     fn release_cached_with_driver_trim_failure_preserves_raw_cuda_error_for_classification() {
         let pool: SizeClassPool<u32> = SizeClassPool::new(cfg());

@@ -1,62 +1,33 @@
-//! cuMemPool release threshold の変更・`cuMemAlloc` 同期割当への切替に
-//! よる per-call アロケーション＋転送病態への効果を GB10 実機で A/B 計測
-//! する（イシュー #1149）。
+//! cuMemPool release threshold の変更・`cuMemAlloc` 同期割当への切替による per-call アロケーション＋転送病態への
+//! 効果を GB10 実機で A/B 計測する（#1149）。
 //!
-//! ## 位置づけ・引き継ぎ元
+//! `large_buffer_percall_alloc_transfer_triage.rs`（#1146）で 32→33 MiB 帯にデバイス確保・`alloc_zeros`・H2D の
+//! 約 2.2 倍の段差が観測され、driver プール（`cuMemAllocAsync` 内部のサイズクラス・トリム挙動）が原因かは
+//! 未特定（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §4.3・§7）。
+//! `docs/backend-cuda-pool-allocator-decision.md` §8 の保留事項（`CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` の調整可否）と合わせ、
+//! 対策候補 2 つを検証する:
 //!
-//! `large_buffer_percall_alloc_transfer_triage.rs`（イシュー #1146）で
-//! 32→33 MiB 帯にデバイス確保・`alloc_zeros`・H2D の約 2.2 倍の段差が
-//! 新規観測され（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`
-//! §4.3・§7）、原因が driver プール（`cuMemAllocAsync` 内部のサイズ
-//! クラス・トリム挙動）にあるかは未特定のまま引き継がれた。本ファイルは
-//! `docs/backend-cuda-pool-allocator-decision.md` §8 の保留事項
-//! （`CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` の調整可否）と合わせて、以下 2
-//! つの対策候補を実機データで検証する:
+//! - 案 A（[`ReleaseThresholdGuard`]）: driver プールの release threshold を既定（実測して記録。0 と仮定しない）から
+//!   `u64::MAX` へ引き上げ、synchronize 毎の OS 返却（トリム）を抑制する。
+//! - 案 B（[`SyncDeviceBuffer`]）: `ctx.has_async_alloc()` が真なら `stream.alloc`／`alloc_zeros` が常に通る非同期プール経由の
+//!   確保（`cuMemAllocAsync`。cudarc 0.19.8 `CudaStream::alloc`）を迂回し、`result::malloc_sync`（`cuMemAlloc`）＋`result::free_sync`（`cuMemFree`）の同期割当にする。
 //!
-//! - **案 A**（[`ReleaseThresholdGuard`]）: driver プールの release
-//!   threshold を既定（実測して記録。0 と仮定しない）から `u64::MAX` へ
-//!   引き上げ、synchronize 毎の OS 返却（トリム）を抑制する
-//! - **案 B**（[`SyncDeviceBuffer`]）: `stream.alloc`／`alloc_zeros` が
-//!   内部で使う非同期プール経由の確保（`cuMemAllocAsync`。cudarc 0.19.8
-//!   `CudaStream::alloc`〈`core.rs:1530`〉は `ctx.has_async_alloc()` が
-//!   真なら常にこの経路を通る）を迂回し、`result::malloc_sync`
-//!   （`cuMemAlloc`）＋ `result::free_sync`（`cuMemFree`）による同期割当
-//!   に切り替える
+//! 条件は「なし（baseline）」「A」「B」「A+B」の 4 通り。各条件で triage の P0〜P4 相当フェーズを再実行し、段差・二峰性の
+//! 変化を `docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前登録判定基準（解消／緩和／効果なし）で判定する。
+//! P7 では `CudaMmaGemm` の本番経路（`upload_f16`→`alloc_output_f16`→`launch_f16`→`download_f16`）を dim4096 相当で
+//! レプリカ計測し、#1123 の「転送のみ」約 261〜263 ms を条件別に比較する。
 //!
-//! 条件は「なし（baseline）」「A」「B」「A+B」の 4 通り。各条件で
-//! `large_buffer_percall_alloc_transfer_triage.rs` の P0〜P4 相当
-//! フェーズを再実行し、32→33 MiB 段差・二峰性が条件間でどう変化するかを
-//! `docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前登録判定
-//! 基準（解消／緩和／効果なし）に照らして判定する。さらに P7 として
-//! `CudaMmaGemm`（`gemm_mma.rs`）の本番経路（`upload_f16`→
-//! `alloc_output_f16`→`launch_f16`→`download_f16`）を dim4096 相当で
-//! 直接レプリカ計測し、#1123 で観測された「転送のみ」約 261〜263 ms を
-//! 条件別に比較する。
+//! 計測・記録専用: `crates/backend-cuda/src/**` は変更しない。案 A の変更は [`ReleaseThresholdGuard`] のスコープに閉じ、
+//! Drop で必ず復元する。本番結線判断は #1153 のスコープ。
 //!
-//! ## 対策コードを含まない・本番非変更
-//!
-//! 本ファイルは**計測・記録専用**（#1146 と同じ位置づけ）。
-//! `crates/backend-cuda/src/**` のプロダクションコードは一切変更しない。
-//! 案 A の release threshold 変更はプロセス内の [`ReleaseThresholdGuard`]
-//! のスコープに閉じ、Drop で必ず復元する。案 A／B いずれかが有効だった
-//! 場合の本番結線判断は #1153 のスコープ（本ファイルでは行わない）。
-//!
-//! ## 実機前提
-//!
-//! `large_buffer_percall_alloc_transfer_triage.rs` と同様、通常 CI
-//! （GitHub ホステッド・CUDA 実機なし）では実行されない `#[ignore]`
-//! 分離テスト。
+//! 実機前提: 通常 CI（CUDA 実機なし）では実行しない `#[ignore]` 分離テスト。`--release` 必須（#1146 の記録値と
+//! 比較可能な条件を揃えるため）、`--test-threads=1` 必須（release threshold はプロセス全体の driver プール状態を変更するため）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release \
 //!     --test large_buffer_percall_alloc_ab_1149 \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
-//!
-//! `--release` 必須（#1146 の記録値と比較可能な条件を揃えるため）。
-//! `--test-threads=1` 必須（release threshold はプロセス全体の driver
-//! プール状態を変更するため、他テストとの並行実行はプール状態の競合を
-//! 招く）。
 
 use std::mem::size_of;
 use std::time::Instant;
@@ -85,11 +56,9 @@ const KEY_RUNS: usize = 5;
 /// 抑えつつラン間の乖離は引き続き記録する）。
 const OTHER_RUNS: usize = 3;
 
-/// P7（本番経路レプリカ）で採用する外側ラン数（各ランは
-/// `MeasurementConfig::new(20, 20)` の TASK-8.1 プロトコル最小値を満たす
-/// warmup/iters で計測する。key サイズと同じ「5 outer runs of 20/20」の
-/// 扱い。Bugbot 指摘〈`MeasurementConfig::new` は warmup/iters が 20 未満
-/// だと reject する〉対応で、`P7_RUNS` 自体を warmup/iters へ渡さない）。
+/// P7（本番経路レプリカ）で採用する外側ラン数（各ランは `MeasurementConfig::new(20, 20)` の TASK-8.1
+/// プロトコル最小値を満たす warmup/iters で計測する。key サイズと同じ「5 outer runs of 20/20」の扱い。
+/// `MeasurementConfig::new` は warmup/iters が 20 未満だと reject するため、`P7_RUNS` 自体は渡さない）。
 const P7_RUNS: usize = 5;
 
 /// [`count_slow_samples`] が「遅い」と判定する倍率（#1146 と同一値・同一
@@ -203,11 +172,9 @@ fn summarize(measurement: &bench_harness::Measurement) -> Summary {
 /// 出力 1 行の書式:
 /// `condition,bracket_pos,phase,size_mib,order,run_idx,cold_ms,min_ms,q1_ms,median_ms,q3_ms,max_ms,slow_count`
 ///
-/// `bracket_pos` は [`bracket_conditions`] が返す `[Baseline, A, B, Both,
-/// Baseline]` 内での 0 始まり位置（0〜4）。先頭（0）と末尾（4）はいずれも
-/// `Condition::Baseline` で `condition` 列だけでは区別できないため
-/// （codex-review 指摘・#1149 PR #1199。前後 baseline をドリフト幅として
-/// 突き合わせるには一意な列が必要）、この列で baseline_before（0）と
+/// `bracket_pos` は [`bracket_conditions`] が返す `[Baseline, A, B, Both, Baseline]` 内での 0 始まり位置（0〜4）。
+/// 先頭（0）と末尾（4）はどちらも `Condition::Baseline` で `condition` 列だけでは区別できないため、
+/// 前後 baseline をドリフト幅として突き合わせるための一意な列として、baseline_before（0）と
 /// baseline_after（4）を機械的に判別できるようにする。
 #[allow(clippy::too_many_arguments)]
 fn print_summary_row(
@@ -364,11 +331,9 @@ impl<'a> ReleaseThresholdGuard<'a> {
             .expect("set_attribute(RELEASE_THRESHOLD, u64::MAX) must succeed（案 A の適用）");
             (mem_pool, original)
         };
-        // 案 A の適用（`set_attribute` 成功）直後にガードを構築する
-        // （codex-review 指摘対応）。これにより、この後の読み戻し
-        // `assert_eq!` が失敗して panic しても `ReleaseThresholdGuard`
-        // は既に構築済みのため `Drop` が実行され、release threshold が
-        // `u64::MAX` のまま残留する計測隔離契約違反を防ぐ。
+        // 案 A の適用（`set_attribute` 成功）直後にガードを構築する。この後の読み戻し `assert_eq!` が失敗して
+        // panic しても `Drop` が実行され、release threshold が `u64::MAX` のまま残留する
+        // 計測隔離契約違反を防ぐ。
         let guard = ReleaseThresholdGuard {
             ctx,
             mem_pool,
@@ -411,12 +376,9 @@ impl Drop for ReleaseThresholdGuard<'_> {
                 (&mut restore as *mut u64).cast(),
             )
         };
-        // 復元失敗（`u64::MAX` 残留）は計測隔離契約違反であり、それを
-        // 検出できないまま次の条件ブロックへ進むと後続の全条件データが
-        // 汚染されうる（codex-review 指摘・#1149 PR #1199）。
-        // `SyncDeviceBuffer::drop`（本ファイル上）と同じ方針で、巻き戻し
-        // 中（二重パニックで abort する）でなければ復元失敗を panic で
-        // 顕在化させる。
+        // 復元失敗（`u64::MAX` 残留）は計測隔離契約違反で、検出できないまま次の条件へ進むと後続の全条件データが
+        // 汚染されうる。`SyncDeviceBuffer::drop` と同じ方針で、巻き戻し中（二重パニックで abort する）でなければ
+        // panic で顕在化させる。
         if let Err(e) = result {
             eprintln!(
                 "release_threshold_guard,restore_failed,original={},error={e:?}（driver プール状態が u64::MAX のまま残留している可能性）",
@@ -432,18 +394,11 @@ impl Drop for ReleaseThresholdGuard<'_> {
             }
             return;
         }
-        // 復元成功後、プールが案 A 有効中に保持し続けた予約メモリ
-        // （release threshold=u64::MAX の間は synchronize でも OS へ
-        // 返却されない）を明示的にトリムする（codex-review 指摘・
-        // #1149 PR #1199）。トリムしないと、次の条件（baseline／B 等）
-        // の計測が案 A 実行時に肥大化したまま残ったプール状態の上で
-        // 走ることになり、baseline→A→B→A+B→baseline の連続実行間で
-        // プール状態が持ち越されて条件間比較が汚染される
-        // （`docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前
-        // 登録判定基準が前提とする「条件間の独立性」を壊す）。
-        // `min_bytes_to_keep=0` は driver プールを可能な限り OS へ返却
-        // させ、次条件を「案 A 未実行だった場合と同等のプール状態」から
-        // 開始させるため。失敗時は復元と同様 panic で顕在化させる。
+        // 復元成功後、プールが案 A 有効中に保持し続けた予約メモリ（release threshold=u64::MAX の間は
+        // synchronize でも OS へ返却されない）を明示的にトリムする。トリムしないと、次の条件（baseline／B 等）が
+        // 肥大化したプール状態の上で走り、条件間の独立性（`docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の
+        // 事前登録判定基準の前提）が壊れる。`min_bytes_to_keep=0` で次条件を「案 A 未実行と同等のプール状態」から
+        // 開始させる。失敗時は復元と同様 panic で顕在化させる。
         //
         // SAFETY: `self.mem_pool` は上記と同じ有効な pool ハンドル。
         let trim_result = unsafe { result::mem_pool::trim_to(self.mem_pool, 0) };
@@ -466,21 +421,15 @@ impl Drop for ReleaseThresholdGuard<'_> {
     }
 }
 
-/// `condition` に応じて [`ReleaseThresholdGuard`] を用意する（ブラケット
-/// 内の各条件ブロックで共通の呼び出し口。P0〜P4 スイープ・降順パス・P7
-/// の 3 箇所から呼ばれる）。
+/// `condition` に応じて [`ReleaseThresholdGuard`] を用意する（ブラケット内の各条件ブロックで共通の呼び出し口。
+/// P0〜P4 スイープ・降順パス・P7 の 3 箇所から呼ばれる）。
 ///
-/// `condition.raises_threshold()`（案 A を要求する `ReleaseThreshold`／
-/// `Both`）が真なのに `ReleaseThresholdGuard::new` が `None`（環境が
-/// `has_async_alloc=false` で driver プール非対応）を返した場合、以前は
-/// そのまま計測を続行し、案 A 未適用の実測値を `release_threshold`／
-/// `both` ラベルで記録していた。これは受け入れ判定
-/// （`docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前登録
-/// 判定基準）が「案 A の効果」として誤読しうる汚染データを生む
-/// （codex-review 指摘・#1149 PR #1199）。本テストは GB10 実機
-/// （`has_async_alloc=true` 前提。テスト冒頭の `environment:` ログで
-/// 確認可能）での実行を想定しているため、その前提が崩れている場合は
-/// fail-closed にテストを失敗させ、条件データの誤読を未然に防ぐ。
+/// `condition.raises_threshold()`（案 A を要求する `ReleaseThreshold`／`Both`）が真なのに
+/// `ReleaseThresholdGuard::new` が `None`（`has_async_alloc=false` で driver プール非対応）を返した場合、
+/// 計測を続行すると案 A 未適用の実測値が `release_threshold`／`both` ラベルで記録され、受け入れ判定
+/// （`docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前登録判定基準）が「案 A の効果」と誤読しうる。
+/// 本テストは GB10 実機（`has_async_alloc=true` 前提。冒頭の `environment:` ログで確認可能）を想定するため、
+/// 前提が崩れていれば fail-closed にテストを失敗させる。
 fn require_release_threshold_guard(
     condition: Condition,
     ctx: &CudaContext,
@@ -500,22 +449,14 @@ fn require_release_threshold_guard(
     guard
 }
 
-/// 各条件ブロック（baseline／A／B／Both のいずれも）の開始直前で driver
-/// プールを `min_bytes_to_keep=0` へトリムし、既知の空状態から計測を
-/// 開始させる（codex-review 指摘・#1149 PR #1199 P2）。
+/// 各条件ブロック（baseline／A／B／Both のいずれも）の開始直前で driver プールを `min_bytes_to_keep=0` へ
+/// トリムし、既知の空状態から計測を開始させる。
 ///
-/// 是正前は [`ReleaseThresholdGuard::drop`] のみが案 A／Both 終了時に
-/// トリムしており、baseline・案 B（`raises_threshold()=false` で
-/// ガード非生成）の開始時にはトリムが走らなかった。release threshold が
-/// メモリ保持側の設定（既定値が 0 でない環境）だと、baseline は直前
-/// フェーズが残したプール状態のまま「温まった」プールで開始する一方、
-/// 案 A・Both 実行後に続く条件は強制的に空プールから開始することになり、
-/// 条件間の開始状態が非対称になる。本関数を [`bracket_conditions`] の
-/// 全 4 条件（baseline 含む）の直前で共通に呼ぶことで、対策の有無に
-/// 関わらず同一の既知状態（トリム済み・空プール）から計測を開始させ、
-/// 条件間比較・ドリフト判定（baseline_before／baseline_after の差分）を
-/// 解釈可能にする。`has_async_alloc=false` の環境では driver プール自体が
-/// 存在しないため no-op。
+/// [`ReleaseThresholdGuard::drop`] のトリムは案 A／Both の終了時だけなので、baseline・案 B（ガード非生成）の
+/// 開始時にはトリムが走らない。release threshold がメモリ保持側の環境だと条件間の開始状態が非対称になる
+/// ため、[`bracket_conditions`] の全 4 条件（baseline 含む）の直前で共通に呼び、同一の既知状態（トリム済み・
+/// 空プール）から開始させて条件間比較・ドリフト判定（baseline_before／baseline_after の差分）を解釈可能にする。
+/// `has_async_alloc=false` の環境では driver プール自体が存在しないため no-op。
 fn reset_pool_state(ctx: &CudaContext) {
     if !ctx.has_async_alloc() {
         return;
@@ -603,13 +544,10 @@ impl Drop for SyncDeviceBuffer {
         // read/write イベントとは独立に「全ストリーム操作完了後に解放
         // する」という baseline との対称性を明示するため呼ぶ。
         //
-        // `synchronize` が失敗した場合、保留中の CUDA 操作がこの領域を
-        // まだ参照している可能性があり「全アクセスが完了している」という
-        // 下記 `free_sync` 呼び出しの SAFETY 前提が成立しない
-        // （codex-review P0 指摘・#1149 PR #1199）。この場合は
-        // `free_sync` を呼ばずポインタを意図的にリークし（安全側）、
-        // パニックでテスト失敗として顕在化させる（二重パニック中の
-        // abort を避けるため巻き戻し中は eprintln のみに留める）。
+        // `synchronize` が失敗すると、保留中の CUDA 操作がこの領域をまだ参照している可能性があり、
+        // 下記 `free_sync` 呼び出しの SAFETY 前提（全アクセス完了）が成立しない。この場合は `free_sync` を
+        // 呼ばずポインタを意図的にリークし（安全側）、panic でテスト失敗として顕在化させる
+        // （巻き戻し中は二重パニックによる abort を避けて eprintln のみ）。
         let sync_result = self.stream.synchronize();
         if let Err(e) = &sync_result {
             eprintln!("sync_device_buffer,drop,synchronize_failed,error={e:?}");
@@ -632,12 +570,10 @@ impl Drop for SyncDeviceBuffer {
             // による一度きりの消費で二重 `free_sync` を防止）。直前の
             // `synchronize` が成功したため全アクセスが完了している。
             //
-            // `free_sync` 自体の失敗をログのみで継続すると、各反復で
-            // デバイスメモリのリークが蓄積し、VRAM 枯渇や後続サンプルの
-            // 変動を招いて不正な A/B データを正常な結果として記録して
-            // しまう（codex-review 指摘・#1149 PR #1199）。`synchronize`
-            // 失敗時と同じ方針で、巻き戻し中（二重パニックで abort する
-            // ため）でなければ panic して fail-closed にする。
+            // `free_sync` 自体の失敗をログのみで継続すると、各反復でデバイスメモリのリークが蓄積し、
+            // VRAM 枯渇や後続サンプルの変動で不正な A/B データを正常な結果として記録してしまう。
+            // `synchronize` 失敗時と同じ方針で、巻き戻し中（二重パニックで abort するため）でなければ
+            // panic して fail-closed にする。
             if let Err(e) = unsafe { result::free_sync(ptr) } {
                 eprintln!("sync_device_buffer,drop,free_sync_failed,error={e:?}");
                 if !std::thread::panicking() {
@@ -887,29 +823,18 @@ fn phase_p0_transfer_only(
     })
 }
 
-/// P7: 本番経路レプリカ（`CudaMmaGemm`）。`upload_f16`→
-/// `alloc_output_f16`→`launch_f16`→`download_f16` を条件別に実行する。
-/// baseline は本番と同一の呼び出し列、案 B は `alloc_output_f16` の
-/// 代わりに [`SyncDeviceBuffer`] を使い `launch_f16` へその `slice_mut`
-/// を渡す（A/B 入力は両条件とも `upload_f16`〈`cuMemAllocAsync` 経由の
-/// H2D〉のまま。C 出力側の確保・解放 API のみを差し替え、
-/// dim4096 相当での効果を見る）。checksum（f64 総和）を返し、経路差し
-/// 替えが数値結果を変えていないことを条件間で検証する材料とする。
+/// P7: 本番経路レプリカ（`CudaMmaGemm`）。`upload_f16`→`alloc_output_f16`→`launch_f16`→`download_f16` を
+/// 条件別に実行する。baseline は本番と同一の呼び出し列、案 B は `alloc_output_f16` の代わりに
+/// [`SyncDeviceBuffer`] を使い `launch_f16` へその `slice_mut` を渡す（A/B 入力は両条件とも `upload_f16`
+/// 〈`cuMemAllocAsync` 経由の H2D〉のまま。C 出力側の確保・解放 API のみを差し替え、dim4096 相当での効果を見る）。
+/// checksum（f64 総和）を返し、経路差し替えが数値結果を変えていないことを条件間で検証する材料とする。
 ///
-/// `config` は呼び出し元が `MeasurementConfig::new(20, 20)`（TASK-8.1
-/// プロトコル最小値）を渡す（Bugbot 指摘対応。以前は `P7_RUNS`〈外側
-/// ラン数＝5〉をそのまま warmup/iters に渡していたため
-/// `MeasurementConfig::new` の 20 回未満 reject で `expect` が panic し
-/// dim4096 の A/B が記録されない不具合があった）。
-///
-/// checksum 用の host バッファは `last_host` へ**参照を差し替えるのみ**
-/// （`RefCell` への move）で保持し、`f64` への縮約（16M 要素の host 側
-/// reduction）は計測クロージャの外・全イテレーション終了後に 1 回だけ
-/// 行う（Bugbot 指摘対応。以前は縮約をクロージャ内で毎イテレーション
-/// 実行しており、cold／warmup／measured の全サンプルに縮約コストが
-/// 乗って P7 が単離しようとしているアロケーション効果を覆い隠しうる
-/// 状態だった。`download_f16` 自体は本番経路にも存在するためクロージャ
-/// 内に残す）。
+/// - `config`: 呼び出し元が `MeasurementConfig::new(20, 20)`（TASK-8.1 のプロトコル最小値）を渡す
+///   （外側ラン数 `P7_RUNS`＝5 を渡すと 20 回未満 reject で `expect` が panic する）。
+/// - checksum 用の host バッファは `last_host` へ参照を差し替えるのみ（`RefCell` への move）で保持し、`f64` への縮約
+///   （16M 要素の host 側 reduction）は計測クロージャの外・全イテレーション終了後に 1 回だけ行う
+///   （クロージャ内だと全サンプルに縮約コストが乗り、単離したいアロケーション効果を覆い隠す。
+///   `download_f16` 自体は本番経路にも存在するためクロージャ内に残す）。
 #[allow(clippy::too_many_arguments)]
 fn phase_p7_gemm_replica(
     device: &CudaDevice,
@@ -1015,9 +940,8 @@ fn large_buffer_percall_alloc_ab_record() {
         let config = MeasurementConfig::new(20, 20).expect("20/20 must satisfy TASK-8.1 minimums");
 
         for (bracket_pos, condition) in bracket_conditions().into_iter().enumerate() {
-            // 全条件（baseline 含む）の開始直前でプール状態を既知の空
-            // 状態へ揃える（codex-review 指摘・#1149 PR #1199 P2。
-            // `reset_pool_state` ドキュメント参照）。
+            // 全条件（baseline 含む）の開始直前でプール状態を既知の空状態へ揃える
+            // （`reset_pool_state` ドキュメント参照）。
             reset_pool_state(device.context());
             // 案 A（release threshold 引き上げ）はガードのスコープ内で
             // のみ有効。ブロック終端で自動的に元へ復元される
@@ -1125,8 +1049,7 @@ fn large_buffer_percall_alloc_ab_record() {
         let config = MeasurementConfig::new(20, 20).expect("20/20 must satisfy TASK-8.1 minimums");
 
         for (bracket_pos, condition) in bracket_conditions().into_iter().enumerate() {
-            // 昇順パスと同じ理由で全条件開始前にプール状態を揃える
-            // （codex-review 指摘・#1149 PR #1199 P2）。
+            // 昇順パスと同じ理由で全条件開始前にプール状態を揃える。
             reset_pool_state(device.context());
             let _guard = require_release_threshold_guard(condition, device.context());
 
@@ -1180,26 +1103,20 @@ fn large_buffer_percall_alloc_ab_record() {
     let gemm = CudaMmaGemm::new(&device)
         .expect("CudaMmaGemm::new must succeed on CUDA-equipped test runner");
     let numel = (P7_DIM as usize) * (P7_DIM as usize);
-    // `size_mib` 列は P0〜P4 と同じく実バッファサイズ（MiB）を記録する。
-    // 以前は次元値 `P7_DIM`（4096）をそのまま出力しており、P7 の各バッファ
-    // は 32 MiB（f16 dim4096×dim4096）のため集計時に「4096 MiB」と誤読
-    // されていた（codex-review 指摘・#1149 PR #1199）。
+    // `size_mib` 列は P0〜P4 と同じく実バッファサイズ（MiB）を記録する。P7 の各バッファは 32 MiB
+    // （f16 dim4096×dim4096）で、次元値 `P7_DIM` をそのまま出すと「4096 MiB」と誤読される。
     let p7_size_mib = (numel * size_of::<f16>()) as u64 / (1024 * 1024);
     let mut rng = Xorshift64Star::new(0xEF00);
     let a: Vec<f16> = rng.fill_vec_f16(numel);
     let b: Vec<f16> = rng.fill_vec_f16(numel);
 
-    // 案 A のガードは既存フェーズと同様ブラケット単位でスコープを持たせ
-    // る。各条件で `P7_RUNS`（5）回の外側ランを回し、各ランは
-    // `MeasurementConfig::new(20, 20)` の TASK-8.1 プロトコル最小値
-    // （warmup/iters 各 20）で計測する（Bugbot 指摘対応。以前は
-    // `P7_RUNS` 自体を warmup/iters に渡していたため 20 回未満 reject
-    // で `expect` が panic していた）。
+    // 案 A のガードは既存フェーズと同様ブラケット単位でスコープを持たせる。各条件で `P7_RUNS`（5）回の
+    // 外側ランを回し、各ランは `MeasurementConfig::new(20, 20)`（TASK-8.1 のプロトコル最小値。
+    // warmup/iters 各 20）で計測する。
     let p7_config = MeasurementConfig::new(20, 20).expect("20/20 must satisfy TASK-8.1 minimums");
     let mut checksums: Vec<(Condition, usize, f64)> = Vec::new();
     for (bracket_pos, condition) in bracket_conditions().into_iter().enumerate() {
-        // P0〜P4 と同じ理由で全条件開始前にプール状態を揃える
-        // （codex-review 指摘・#1149 PR #1199 P2）。
+        // P0〜P4 と同じ理由で全条件開始前にプール状態を揃える。
         reset_pool_state(device.context());
         let _guard = require_release_threshold_guard(condition, device.context());
         for run_idx in 0..P7_RUNS {

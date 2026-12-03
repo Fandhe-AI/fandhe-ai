@@ -1,32 +1,21 @@
-//! online softmax 順伝播カーネルの起動 API（NVRTC コンパイル・保持・実行。
-//! イシュー #594）。
+//! online softmax 順伝播カーネルの起動 API（NVRTC コンパイル・保持・実行）。
 //!
-//! `rmsnorm.rs::CudaRmsNorm`（#592）と同じ構成方針を踏襲する:
-//! [`CudaSoftmax::new`] が `CudaDevice` から 2 カーネル（1 パス／2 パス。
-//! `kernels_softmax.rs`）を一括 NVRTC コンパイルして保持し、同時にデバイス
-//! 属性（SMEM 予算・SM 数）を 1 回だけ取得してキャッシュする。以降は
-//! [`CudaSoftmax::run_softmax_f32`] へホスト側スライスを渡すだけで
-//! 経路選択・persistent grid 導出・H2D → 起動 → 同期 → D2H を内部で完結
-//! できる。経路選択（[`crate::rmsnorm::rmsnorm_route`]）・persistent grid
-//! 導出（[`crate::rmsnorm::derive_persistent_grid_one_pass`]／
-//! [`crate::rmsnorm::derive_persistent_grid_two_pass`]）は RMSNorm と
-//! 同一の判定式（f32 1 行 = `cols * 4` バイト）のため RMSNorm 側の
-//! `pub(crate)` ヘルパをそのまま再利用する（重複実装しない）。
-//!
-//! `ops.rs::CudaBackendOps::run_fused` から canonical softmax プラン
-//! （`exp(x - max(x)) / sum(exp(x - max(x)))`。最終軸 softmax または
-//! 全軸縮約）検出時に呼ばれる（[`match_softmax_plan`] 参照）。
+//! `rmsnorm.rs::CudaRmsNorm` と同じ構成: [`CudaSoftmax::new`] が 2 カーネル（1 パス／2 パス。
+//! `kernels_softmax.rs`）を一括 NVRTC コンパイルして保持し、デバイス属性（SMEM 予算・SM 数）を 1 回だけ取得して
+//! キャッシュする。[`CudaSoftmax::run_softmax_f32`] へホスト側スライスを渡すだけで、経路選択・persistent grid 導出・
+//! H2D → 起動 → 同期 → D2H を内部で完結できる。経路選択（[`crate::rmsnorm::rmsnorm_route`]）と grid 導出
+//! （[`crate::rmsnorm::derive_persistent_grid_one_pass`]／[`crate::rmsnorm::derive_persistent_grid_two_pass`]）は
+//! RMSNorm と同一の判定式（f32 1 行 = `cols * 4` バイト）のため、その `pub(crate)` ヘルパを再利用する。
+//! `ops.rs::CudaBackendOps::run_fused` が canonical softmax プラン（最終軸 softmax または全軸縮約）を
+//! 検出したときに呼ぶ（[`match_softmax_plan`] 参照）。
 //!
 //! # 意味論注記（プランの `Exp`／`Div` とカーネルの `exp2`／online 更新）
 //!
-//! canonical プランは自然指数 `Exp`（`FusedOpKind::Exp`）で表現されるが、
-//! 本カーネルは `exp2(x * log2(e))` を計算する（`kernels_softmax.rs`
-//! 冒頭コメント「log2(e) 事前スケール + exp2f のみ使用」）。数学的には
-//! 恒等（`e^x = 2^(x*log2(e))`）だが丸めは per-op 経路（`onnx-interop`
-//! 素朴実装・CPU 参照実装の `expf`／`f32::exp`）とは異なるため、一致
-//! 判定は常に REQ-2 複合判定（`fandhe_ai_backend_cpu::parity::assert_parity`。
-//! 相対誤差 1e-3 未満または絶対誤差 1e-5 未満）に依る。tolerance は変更
-//! しない（`.claude/rules/coding-rust.md`）。
+//! プランは自然指数 `Exp` で表現されるが、本カーネルは `exp2(x * log2(e))` を計算する
+//! （`kernels_softmax.rs` 冒頭「log2(e) 事前スケール + exp2f のみ使用」）。数学的には恒等だが丸めは per-op 経路
+//! （`onnx-interop` 素朴実装・CPU 参照の `expf`／`f32::exp`）と異なるため、一致判定は常に REQ-2 複合判定
+//! （`fandhe_ai_backend_cpu::parity::assert_parity`。相対 1e-3 未満または絶対 1e-5 未満）に依る。
+//! tolerance は変更しない（`.claude/rules/coding-rust.md`）。
 
 use std::sync::Arc;
 
@@ -48,11 +37,9 @@ use crate::rmsnorm::{
 };
 use crate::warp_geometry::WarpGeometry;
 
-// `log_softmax` forward（イシュー #2155）の追加により、本モジュールは
-// softmax／log_softmax 双方の起動 API を保持する。共通の起動本体
+// 本モジュールは softmax／log_softmax 双方の起動 API を保持する。共通の起動本体
 // （経路選択・persistent grid 導出・H2D → 起動 → 同期 → D2H）は
-// [`CudaSoftmax::run_row_kernel_f32_raw`] へ抽出し、両者が同一 helper を
-// 呼ぶ（下記 struct doc・`run_row_kernel_f32_raw` doc 参照）。
+// [`CudaSoftmax::run_row_kernel_f32_raw`] にまとめ、両者が同一 helper を呼ぶ。
 
 /// exp2 ドメインの境界マスク値（有限。`f32` 版）。
 ///
@@ -61,17 +48,12 @@ use crate::warp_geometry::WarpGeometry;
 /// compute_121 で未定義になり得るため不使用。イシュー #1101）と
 /// 同一の値であり、ホスト・デバイス間でビット同一の値になる
 /// （`kernels_softmax.rs` 冒頭コメント「境界マスク定数」参照）。
-/// `f32` が表現できる最小の有限値（`f32::MIN == -f32::MAX`）を使う理由・
-/// 数値的な妥当性は本モジュール末尾の `mask_value_e2_f32` 系テストで検証
-/// する（実装計画 §3.3。参照実装〈metal-flash-attention〉の値を無検証で
-/// 採用しない）。旧実装（`-0.875 * f32::MAX` のマージン値）は「行の全要素
-/// がこのマスク値未満の正規の有限入力」（例: 全要素 `-f32::MAX`）で `m`
-/// が一度も更新されず最終出力が NaN になる欠陥があった（イシュー #594
-/// PR #712 codex-review 指摘・Cursor Bugbot 指摘の P1 修正。
-/// `kernels_softmax.rs` 冒頭コメント「境界マスク定数」参照）。カーネル
-/// 起動経路（`run_softmax_f32_raw` 等）はマスク値を一切参照しない（マスク
-/// はカーネルソース文字列内に完結する定数であり、ホスト側はその妥当性を
-/// 検証するためだけにこの値を保持する）ため `#[cfg(test)]` に限定する。
+/// `f32` が表現できる最小の有限値（`f32::MIN == -f32::MAX`）を使う理由・数値的な妥当性は、本モジュール末尾の
+/// `mask_value_e2_f32` 系テストで検証する（実装計画 §3.3。参照実装〈metal-flash-attention〉の値は無検証で採用しない）。
+/// `-0.875 * f32::MAX` のようなマージン値だと、行の全要素がマスク値未満の正規の有限入力（例: 全要素 `-f32::MAX`）で
+/// `m` が一度も更新されず最終出力が NaN になる（`kernels_softmax.rs` 冒頭「境界マスク定数」参照）。
+/// カーネル起動経路（`run_softmax_f32_raw` 等）はマスク値を参照しない（マスクはカーネルソース文字列内で
+/// 完結し、ホスト側は妥当性の検証だけにこの値を保持する）ため `#[cfg(test)]` に限定する。
 #[cfg(test)]
 const SOFTMAX_MASK_E2_F32: f32 = -f32::MAX;
 
@@ -134,28 +116,18 @@ pub(crate) fn validate_softmax_launch(
     Ok(())
 }
 
-/// canonical softmax 融合プラン（`exp(x - max(x)) / sum(exp(x - max(x)))`）
-/// に厳密一致する `plan` から、起動に必要な `(rows, cols)` を取り出す。
+/// canonical softmax 融合プラン（`exp(x - max(x)) / sum(exp(x - max(x)))`）に厳密一致する `plan` から、
+/// 起動に必要な `(rows, cols)` を取り出す。
 ///
-/// プラン形状は `fandhe_ai_tensor_core::fusion::plan` の softmax パターン（`leaf` 1
-/// 個・8 op 列: `Input → Max{axis} → Broadcast{axis} → Sub{lhs:0,rhs:2} →
-/// Exp{input:3} → Sum{axis} → Broadcast{axis} → Div{lhs:4,rhs:6}`。
-/// `plan.rs::from_ops_builds_softmax_plan_with_row_fusion_metadata`
-/// 参照）に厳密一致する場合のみ `Some` を返す。一致しない場合（RMSNorm
-/// 型・elementwise-only・中間軸 softmax 等）は `None` を返し、呼び出し元
-/// （`ops.rs::CudaBackendOps::run_fused`）はデフォルトの `Unsupported` へ
-/// フォールバックする（`rmsnorm.rs::match_rmsnorm_plan` と同じ fail-closed
-/// allowlist 方針。`.claude/rules/security.md` A08「判定の迂回経路を
-/// 作らない」）。
-///
-/// 受理する `axis`:
-/// - `axis: None`（rank-1・全軸縮約）→ `rows = 1`・`cols = row_len`
-/// - `axis: Some(a)` かつ `a == rank - 1`（**最終軸**）→
-///   `rows = output_shape[..a] の積`・`cols = output_shape[a]`
-///   （`row_fusion().row_len()` と一致検証）
-///
-/// それ以外（中間軸 softmax 等）は `None`（per-op フォールバックへ
-/// fail-closed 委譲。実装計画 §3.2）。
+/// - 一致形: `fandhe_ai_tensor_core::fusion::plan` の softmax パターン（`leaf` 1 個・8 op 列:
+///   `Input → Max{axis} → Broadcast{axis} → Sub{lhs:0,rhs:2} → Exp{input:3} → Sum{axis} →
+///   Broadcast{axis} → Div{lhs:4,rhs:6}`。`plan.rs::from_ops_builds_softmax_plan_with_row_fusion_metadata` 参照）。
+/// - 受理する `axis`: `None`（rank-1・全軸縮約）は `rows = 1`・`cols = row_len`。`Some(a)` かつ
+///   `a == rank - 1`（最終軸）は `rows = output_shape[..a] の積`・`cols = output_shape[a]`
+///   （`row_fusion().row_len()` と一致検証）。
+/// - 不一致（RMSNorm 型・elementwise-only・中間軸 softmax 等）は `None`。呼び出し元
+///   （`ops.rs::CudaBackendOps::run_fused`）は既定の `Unsupported` へフォールバックする
+///   （`rmsnorm.rs::match_rmsnorm_plan` と同じ fail-closed allowlist 方針。`.claude/rules/security.md` A08。実装計画 §3.2）。
 pub(crate) fn match_softmax_plan(plan: &FusionPlan) -> Option<(usize, usize)> {
     if plan.leaf_count() != 1 {
         return None;
@@ -218,10 +190,8 @@ pub(crate) fn match_softmax_plan(plan: &FusionPlan) -> Option<(usize, usize)> {
 /// （SMEM 予算・SM 数）を保持する。
 pub struct CudaSoftmax {
     stream: Arc<CudaStream>,
-    /// 構築元 `CudaDevice` の ordinal（イシュー #1349・codex-review P0
-    /// 指摘・PR #1390 是正）。`Self::with_driver_call` が
-    /// `context_cache::with_driver_call` を呼ぶ際のキーとして使う
-    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
+    /// 構築元 `CudaDevice` の ordinal。`Self::with_driver_call` が `context_cache::with_driver_call` を
+    /// 呼ぶ際のキーとして使う（`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     /// 出力バッファのサイズクラス別プール（イシュー #1020・REQ-14）。
     /// `gemm.rs::CudaGemm::allocator` と同一設計。persistent grid 方式
@@ -336,10 +306,8 @@ impl CudaSoftmax {
         })
     }
 
-    /// `CudaSoftmax` の driver 呼び出し（H2D 転送・カーネル起動・D2H
-    /// readback）を CUDA Graph capture 排他へ参加させる共通ヘルパー
-    /// （`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計。
-    /// codex-review P0 指摘対応・PR #1390 是正）。
+    /// `CudaSoftmax` の driver 呼び出し（H2D 転送・カーネル起動・D2H readback）を CUDA Graph capture 排他へ
+    /// 参加させる共通ヘルパー（`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -429,8 +397,8 @@ impl CudaSoftmax {
             return Ok(Vec::new());
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call` で本体（H2D・確保・起動・
-        // readback）全体を capture 排他へ参加させる。早期 return は driver に触れないため外側で処理済み。
+        // `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を capture 排他へ参加させる。
+        // 早期 return は driver に触れないため外側で処理済み。
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
             let mut out_dev = self.allocator.alloc_zeroed_f32(x.len())?;
@@ -786,18 +754,11 @@ mod tests {
         );
     }
 
-    /// イシュー #594 PR #712 codex-review 指摘・Cursor Bugbot 指摘
-    /// （P1）の直接的な回帰テスト: 行の全要素がマスク値そのもの
-    /// （`-f32::MAX`）である場合でも、online スキャン（本テストは
-    /// `kernels_softmax.rs` の 1 パス経路スカラーループと同じ更新式を
-    /// ホスト側でシミュレートする）が `l` を正しく要素数まで積算し、
-    /// `l == 0`（→ `inv_l == Inf` → 出力が `0 * Inf == NaN`）にならない
-    /// ことを検証する。旧実装（`-0.875 * f32::MAX` のマージン値）では
-    /// `raw < mask` となり `m` が一度も更新されず `l` が 0 のまま
-    /// アンダーフローしていた（`kernels_softmax.rs` 冒頭コメント
-    /// 「境界マスク定数」参照）。`-f32::MAX` は `f32` の値域下限その
-    /// ものであるため、この入力でも `raw == m`（等値）となり `l` が
-    /// 正しく積算される。
+    /// 回帰テスト: 行の全要素がマスク値そのもの（`-f32::MAX`）でも、online スキャン（`kernels_softmax.rs` の
+    /// 1 パス経路スカラーループと同じ更新式をホスト側でシミュレートする）が `l` を要素数まで積算し、
+    /// `l == 0`（→ `inv_l == Inf` → 出力 NaN）にならないことを検証する。`-f32::MAX` は値域下限そのもので、
+    /// この入力でも `raw == m`（等値）となり `l` が正しく積算される（`kernels_softmax.rs` 冒頭
+    /// 「境界マスク定数」参照）。
     #[test]
     fn mask_value_e2_f32_all_elements_at_mask_value_scan_is_correct() {
         let row = [SOFTMAX_MASK_E2_F32; 4];
@@ -883,16 +844,12 @@ mod tests {
         assert_eq!(combined_l, l_data, "空 lane との結合は l を変えないはず");
     }
 
-    /// `mask_value_e2_f32_empty_lane_combine_is_identity` の対比ケース:
-    /// 「担当要素ゼロの空 lane」ではなく「実データを持つが、行の最大値が
-    /// たまたまマスク値そのもの（`m == SOFTMAX_MASK_E2_F32`。例えば行の
-    /// 最大値が `-f32::MAX`）である lane」を、別の空 lane（`m = MASK,
-    /// l = 0`）と結合するシミュレーション。`kernels_softmax.rs` の
-    /// butterfly 結合ロジック（PR #712 Cursor Bugbot 指摘の L190-194
-    /// 相当箇所）が、この「マスク値との衝突」ケースでも NaN を生まず
-    /// `l` を正しく保つことを検証する（本ファイル冒頭コメント
-    /// 「境界マスク定数」参照。等値の場合は分岐で減算をスキップする
-    /// 構造が「空 lane との結合」に限らず適用されることの直接的な根拠）。
+    /// `mask_value_e2_f32_empty_lane_combine_is_identity` の対比ケース: 担当要素ゼロの空 lane ではなく、
+    /// 実データを持つが行の最大値がマスク値そのもの（`m == SOFTMAX_MASK_E2_F32`。例えば最大値が `-f32::MAX`）の
+    /// lane を、別の空 lane（`m = MASK, l = 0`）と結合するシミュレーション。`kernels_softmax.rs` の
+    /// butterfly 結合が、この「マスク値との衝突」でも NaN を生まず `l` を正しく保つことを検証する
+    /// （本ファイル冒頭「境界マスク定数」参照。等値の場合に減算をスキップする構造が、空 lane との結合に
+    /// 限らず適用される根拠）。
     #[test]
     fn mask_value_e2_f32_data_lane_at_mask_value_combine_with_empty_lane_is_identity() {
         // 実データを持つが m がマスク値と一致する lane（行の最大値自体が

@@ -241,46 +241,21 @@ fn module_cache_capacity() -> Result<NonZeroUsize, CudaError> {
     resolve_module_cache_capacity(std::env::var_os(CAPACITY_ENV_VAR).as_deref())
 }
 
-/// ロード済み CUDA モジュールのプロセス内 LRU 再利用キャッシュ（CUDA
-/// 特化ラッパー。イシュー #511・Phase C-4）。
+/// ロード済み CUDA モジュールのプロセス内 LRU 再利用キャッシュ（CUDA 特化ラッパー）。
 ///
-/// キーは `(ctx_id, CudaKernelCacheKey)`。`ctx_id` は要求元
-/// `Arc<CudaContext>` のポインタ識別（`Arc::as_ptr`）であり、別
-/// `CudaContext` にロードしたモジュールを誤って共有しないための境界
-/// （`CudaFunction`／`CudaModule` はロード元 context に紐付く。cudarc の
-/// 型では context 同一性が保証されないため、本キャッシュのキーレベルで
-/// 遮断する。`gemm_auto.rs::SpecializedMmaKernelHandle` が `stream`
-/// 〈延いては context〉をハンドル内に固定して起動時の外部入力から外す
-/// のと同型の判断）。
-///
-/// **ABA 耐性**: `ctx_id` はポインタアドレスのため、`CudaContext` が
-/// 解放され同一アドレスへ別 context が再割当されると理論上 ABA が起こり
-/// うる。しかし本キャッシュが保持する `Arc<CudaModule>` は内部に
-/// `Arc<CudaContext>`（cudarc `CudaModule::ctx` フィールド）を強参照して
-/// 保持するため、「当該 ctx のエントリが本キャッシュに 1 つでも残る限り
-/// 元の `CudaContext` は解放されない」。したがって同一アドレスへの
-/// 再割当は当該 ctx の全エントリが本キャッシュから evict された後にしか
-/// 起こり得ず、構造的に ABA は発生しない。
-///
-/// hit/miss カウンタ（[`Self::hit_count`]／[`Self::miss_count`]）を持ち、
-/// 実機テストでの再利用検証・将来の C-12（#534）性能計測の観測点とする。
-/// さらに evict カウンタ（[`Self::evict_count`]）を持つ（イシュー #1107。
-/// プロセスワイド `static`（[`Self::global`]）の共有 LRU（既定容量 32）は
-/// 同一プロセス内で並列実行される他の実機テスト（`kernels_mma.rs`・
-/// `kernels_wmma_opt.rs` 等の shape 特化カーネル群）とも共有されるため、
-/// それらが同時に insert すると容量超過で evict が起こりうる。
-/// `module_cache_wiring_tests.rs` のように「直前の構築で insert した
-/// エントリが次の構築で確実にヒットする」ことを厳密検査するテストは、
-/// この evict カウンタで「他テストによる共有 LRU の汚染」を hit/miss
-/// アサーション失敗時の診断情報として区別できる（GB10 実測 2026-09-03。
-/// `module_cache_wiring_tests.rs` 冒頭ドキュメンテーションコメント参照）。
-///
-/// 呼び出し元は [`load_function_cached`] 経由の
-/// `kernels_mma.rs::RenderedMmaKernel::compile`（`internal-diagnostics`
-/// feature 限定）と `gemm.rs::CudaGemm::new`（f32 本番経路。イシュー
-/// #1024 で結線）の 2 経路。後者は既定ビルドでも到達するため、
-/// `#[allow(dead_code)]` は不要（結線前は前者のみだったため付与して
-/// いた）。
+/// - キー: `(ctx_id, CudaKernelCacheKey)`。`ctx_id` は `Arc<CudaContext>` のポインタ識別
+///   （`Arc::as_ptr`）で、別 `CudaContext` にロードしたモジュールを誤って共有しない境界になる
+///   （`CudaFunction`／`CudaModule` はロード元 context に紐付き、cudarc の型では同一性が保証されないため）。
+/// - ABA 耐性: 保持する `Arc<CudaModule>` が内部で `Arc<CudaContext>` を強参照するため、当該 ctx の
+///   エントリが 1 つでも残る限り元の `CudaContext` は解放されない。同一アドレスへの再割当は全エントリが
+///   evict された後にしか起こらず、構造的に ABA は発生しない。
+/// - カウンタ: hit/miss（[`Self::hit_count`]／[`Self::miss_count`]。実機テストの再利用検証と将来の
+///   C-12〈#534〉性能計測の観測点）と evict（[`Self::evict_count`]）を持つ。プロセスワイド `static`
+///   （[`Self::global`]。既定容量 32）は並列実行される他の実機テストと共有され、容量超過で evict が
+///   起こりうる。`module_cache_wiring_tests.rs` はこのカウンタで「共有 LRU の汚染」を hit/miss
+///   アサーション失敗時の診断情報として区別する。
+/// - 呼び出し元: [`load_function_cached`] 経由の `kernels_mma.rs::RenderedMmaKernel::compile`
+///   （`internal-diagnostics` feature 限定）と `gemm.rs::CudaGemm::new`（既定ビルドでも到達する）。
 pub(crate) struct KernelModuleCache {
     inner: Mutex<LruCache<(usize, CudaKernelCacheKey), Arc<CudaModule>>>,
     hits: AtomicU64,
@@ -365,33 +340,15 @@ impl KernelModuleCache {
         module: Arc<CudaModule>,
     ) -> Result<(), CudaError> {
         let ctx_id = Arc::as_ptr(ctx) as usize;
-        // `Mutex` guard をブロックへ閉じ込め、evict／置換で外れた旧
-        // `Arc<CudaModule>`（`evicted`）をブロック外へ持ち出してから
-        // drop する（Bugbot 指摘〈Evict drops under cache lock〉対応）。
-        // ローカル変数は宣言の逆順で drop されるため、旧実装のように
-        // `guard` を先に・`_evicted` を後に宣言すると `_evicted` が
-        // `guard` より先に drop され、evict された `Arc<CudaModule>` の
-        // `cuModuleUnload`（本モジュール冒頭ドキュメンテーションコメント
-        // 「所有モデル」参照）がこのプロセス全体の `Mutex` を保持した
-        // ままドライバへ発行されてしまう。並行する他 `get`／`insert`
-        // 呼び出し元がその unload の完了を待つ間ロックが占有され続け、
-        // モジュールキャッシュ全体が不必要に足止めされる。`guard` を
-        // ブロックの終端で drop してからロック外で `evicted` を drop
-        // することで、unload はロック解放後に実行される。
+        // `Mutex` guard をブロックへ閉じ込め、evict／置換で外れた旧 `Arc<CudaModule>`（`evicted`）は
+        // ブロック外へ持ち出してから drop する。`evicted` を `guard` より先に drop すると
+        // `cuModuleUnload`（冒頭「所有モデル」参照）をロック保持のまま発行し、並行する
+        // `get`／`insert` を足止めするため。
         //
-        // `is_evicted()` 判定と `evicts.fetch_add` は `guard.insert(...)`
-        // と同じ `Mutex` 保持区間内（このブロック内）で完了させる
-        // （イシュー #1107・codex-review P2 指摘）。ロック解放後に判定・
-        // 加算すると、その間隙で別スレッドが 2 回目の `CudaGemm::new`
-        // 構築と `evict_count()` の読み取りまで進みうる。実際には
-        // eviction が起きているのに `module_cache_wiring_tests.rs` の
-        // `evicted_during_window`／`evicted_since_start`（診断用の観測
-        // ウィンドウ差分）がその読み取り時点でまだ 0 のまま観測され、
-        // 「共有 LRU が汚染された」という診断ヒントを見逃す（カウンタ
-        // 自体の最終値は `Relaxed` でも到達するが、診断に使う瞬間値の
-        // 観測順序がロックと無関係にずれるのを防ぐ必要がある）。
-        // 外れた値の drop（`cuModuleUnload` に波及しうる重い処理）だけは
-        // 引き続きロック外で行う。
+        // `is_evicted()` 判定と `evicts.fetch_add` は `guard.insert(...)` と同じロック保持区間内で
+        // 完了させる。ロック外だと、eviction が起きているのに診断用の観測ウィンドウ差分
+        // （`module_cache_wiring_tests.rs` の `evicted_during_window` 等）が 0 のまま読まれ、
+        // 「共有 LRU が汚染された」という診断ヒントを見逃す。
         let outcome = {
             let mut guard = self
                 .inner
@@ -441,44 +398,24 @@ impl KernelModuleCache {
     }
 }
 
-/// `descriptor`／`source`（最終レンダー済みカーネルソース全体）を鍵に、
-/// 3 段フォールバック（プロセス内 LRU → ディスクキャッシュ照合 → NVRTC
-/// 直コンパイル）で `func_name` の [`CudaFunction`] を取得する共通ヘルパー
-/// （イシュー #1024）。
+/// `descriptor`／`source`（最終レンダー済みカーネルソース全体）を鍵に、3 段フォールバック
+/// （プロセス内 LRU → ディスクキャッシュ照合 → NVRTC 直コンパイル）で `func_name` の
+/// [`CudaFunction`] を取得する共通ヘルパー。`kernels_mma.rs::RenderedMmaKernel::compile` と
+/// `gemm.rs::CudaGemm::new`（f32 GEMM の 9 カーネル）が本関数を呼び、段数・縮退方針を一元化する。
 ///
-/// 元々は `kernels_mma.rs::RenderedMmaKernel::compile` に個別実装されて
-/// いた 3 段ロジック（イシュー #511・C-4）をそのまま抽出したもの。
-/// `gemm.rs::CudaGemm::new`（f32 GEMM 本番経路の 9 カーネル）も本関数を
-/// 呼ぶことで、2 箇所が独立にフォールバック段数・縮退方針を実装して
-/// 乖離するのを防ぐ（単一の真実源化）。
+/// 1. プロセス内 LRU（[`KernelModuleCache`]）: 同一 `CudaContext`・同一キーでロード済みの
+///    `Arc<CudaModule>` があれば `cuModuleGetFunction` のみで済ませる。
+/// 2. ディスクキャッシュ（[`crate::nvrtc::load_cache_entry`]）: ソース全文のバイト単位照合でヒット判定のみ
+///    行う。ヒットしてもディスク上の `kernel.ptx` は実行入力に使わない（理由は
+///    `kernels_mma.rs::RenderedMmaKernel::compile` の「2 段目」節を正とする）。ヒット／ミスどちらでも 3 段目へ進む。
+/// 3. NVRTC 直コンパイル（必ず実行）: `compile_ptx` 後、ディスクに当該キーのエントリが無ければ
+///    [`crate::nvrtc::store_cache_entry`] で保存する。
 ///
-/// # 3 段フォールバック
+/// いずれの段でロードした `Arc<CudaModule>` も [`KernelModuleCache::insert`] へ登録する。
 ///
-/// 1. **プロセス内 LRU**（[`KernelModuleCache`]）: 同一 `CudaContext`・
-///    同一キャッシュキーでロード済みの `Arc<CudaModule>` があれば
-///    `cuModuleGetFunction`（軽量）のみで済ませる。
-/// 2. **ディスクキャッシュ**（[`crate::nvrtc::load_cache_entry`]。
-///    C-3・#509）: ソース全文のバイト単位照合込みでヒット判定のみ
-///    行う。**ヒットしてもディスク上の `kernel.ptx` は実行入力として
-///    使わない**（イシュー #511 PR #703 codex-review P0 対応の踏襲。
-///    理由は `kernels_mma.rs::RenderedMmaKernel::compile` のドキュメン
-///    テーションコメント「2 段目」節を正とし、ここでは重複記載しない）。
-///    ヒット／ミスいずれの場合も 3 段目へ進む。
-/// 3. **NVRTC 直コンパイル**（2 段目のヒット／ミスを問わず必ず実行）:
-///    `compile_ptx` 実行後、ディスクに当該キーのエントリがまだ
-///    なければ [`crate::nvrtc::store_cache_entry`] でディスクへ保存する。
-///
-/// いずれの段でロードした `Arc<CudaModule>` も、最終的に
-/// [`KernelModuleCache::insert`] へ登録し、次回以降のプロセス内再利用に
-/// 備える。
-///
-/// # 縮退方針（fail-safe）
-///
-/// プロセス内 LRU（容量設定不正・`Mutex` poison 等）・ディスクキャッシュ
-/// （`workspace_root` 解決不能・fs I/O 失敗）いずれの失敗もコンパイル
-/// 失敗にせず、直後の段（最終的には NVRTC 直コンパイル）へ静かにフォール
-/// バックする（`module_cache.rs` 冒頭ドキュメンテーションコメント
-/// 「縮退方針」節と同じ判断）。
+/// 縮退方針（fail-safe）: プロセス内 LRU（容量設定不正・`Mutex` poison 等）・ディスクキャッシュ
+/// （`workspace_root` 解決不能・fs I/O 失敗）のどの失敗もコンパイル失敗にせず、次の段へ静かに
+/// フォールバックする（`module_cache.rs` 冒頭「縮退方針」節と同じ判断）。
 pub(crate) fn load_function_cached(
     device: &CudaDevice,
     descriptor: CudaKernelDescriptor,
