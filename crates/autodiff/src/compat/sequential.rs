@@ -1,38 +1,26 @@
-//! Keras `Sequential` 慣習のレイヤー積み上げビルダー（TASK-9.2a・
-//! #95）の**非推奨シム**（TASK-9.4・#411）。
+//! Keras `Sequential` 慣習のレイヤー積み上げビルダーの**非推奨シム**。
 //!
 //! 唯一のサポート対象実装は `fandhe_ai::compat::sequential::Sequential`
-//! （`crates/facade/src/compat/sequential.rs`）。本ファイルは移設前の
-//! ソース互換のためだけに実装を複製して残す（`compat/mod.rs` モジュール
-//! doc 参照。`autodiff` は `facade` に依存できないため委譲不可）。
+//! （`crates/facade/src/compat/sequential.rs`）。本ファイルは移設前のソース互換の
+//! ためだけに実装を複製して残す（`compat/mod.rs` モジュール doc 参照。`autodiff` は
+//! `facade` に依存できないため委譲不可）。
 //!
-//! 数値ロジックは一切持たず、`nn::Module` 実装（`Linear`・`Relu`・
-//! `Sigmoid`・`Tanh`）をメソッドチェーンで積み上げ、`forward`/`predict` で
-//! `nn::Module::forward` へ委譲するだけの薄いビルダー（REQ-9）。対象
-//! レイヤーは `docs/compat-api-scope.md` §1 の 3 種限定（Linear・
-//! ReLU/Sigmoid/Tanh。Softmax・GELU・Conv 等は範囲拡張の手続き〈同 §5〉を
-//! 経ずに追加しない）。
+//! 数値ロジックは持たず、`nn::Module` 実装（`Linear`・`Relu`・`Sigmoid`・`Tanh`）を
+//! メソッドチェーンで積み上げ `nn::Module::forward` へ委譲するだけの薄いビルダー（REQ-9）。
+//! 対象レイヤーは `docs/compat-api-scope.md` §1 の 3 種限定（Linear・ReLU/Sigmoid/Tanh。
+//! Softmax・GELU・Conv 等は範囲拡張の手続き〈同 §5〉を経ずに追加しない）。
 //!
-//! **`predict`／`predict_with_ops` の結線**: REQ-12「任意 `BackendOps`
-//! 実装を注入できる公開 API を設けない」は**唯一のサポート対象公開 API 面**
-//! である `facade`（`CLAUDE.md` 「`facade` が唯一のサポートされる公開 API
-//! 面であり `tensor-core`・`autodiff`・`backend-*` は内部クレート」）を
-//! 対象とする制約であり、`fandhe_ai::compat::Sequential` 側では
-//! `predict_with_ops` 相当の注入経路を設けない（`docs/compat-api-scope.md`
-//! §2）。一方で本シムは内部クレート `autodiff` 上の**移行期間中のソース
-//! 互換シム**（サポート対象公開 API 面ではない）であるため、移設前に存在
-//! した `predict_with_ops`（任意 `BackendOps` 注入経路）を `#[deprecated]`
-//! 付きで復元し既存呼び出し元のコンパイルを壊さない。`predict`（無引数版）
-//! は `default_ops::naive_ops()`（naive CPU 参照実装。具体バックエンド
-//! クレートに依存しない）を `ops` に使い `predict_with_ops` へ委譲する
-//! （移設前と同じ挙動）。
+//! **`predict`／`predict_with_ops`**: REQ-12「任意 `BackendOps` 実装を注入できる公開 API を
+//! 設けない」はサポート対象公開 API 面である `facade` への制約で、
+//! `fandhe_ai::compat::Sequential` は注入経路を設けない（`docs/compat-api-scope.md` §2）。
+//! 本シムは内部クレート上の移行期間中のソース互換シムのため、`predict_with_ops` を
+//! `#[deprecated]` 付きで復元している。`predict`（無引数版）は `default_ops::naive_ops()`
+//! （naive CPU 参照実装）で `predict_with_ops` へ委譲する。
 //!
-//! **学習（勾配取得・パラメータ更新。#294 で対応済み）**: [`Sequential::bind`]
-//! が返す [`SequentialVars`] を経由して `LinearVars`（勾配取得の入口。
-//! `Tape::backward` 後に `Gradients::get(&vars.weight)` する経路）へ
-//! アクセスできる。[`Sequential::trainable_parameters`]/
-//! [`Sequential::apply_parameters`] と組み合わせ、`crate::optim::Sgd`・
-//! `crate::nn::optim::AdamW` の位置対応契約（`optim/sgd.rs`・
+//! **学習**: [`Sequential::bind`] が返す [`SequentialVars`] 経由で `LinearVars`（勾配取得の入口。
+//! `Tape::backward` 後に `Gradients::get(&vars.weight)`）へアクセスでき、
+//! [`Sequential::trainable_parameters`]／[`Sequential::apply_parameters`] と組み合わせて
+//! `crate::optim::Sgd`・`crate::nn::optim::AdamW` の位置対応契約（`optim/sgd.rs`・
 //! `nn/optim/adamw.rs`）にそのまま渡せる。
 
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
@@ -157,7 +145,7 @@ impl Sequential {
         self.predict_with_ops(input, crate::default_ops::naive_ops())
     }
 
-    /// 学習ステップの入口（#294）。このステップの `tape` へ全 `Linear`
+    /// 学習ステップの入口。このステップの `tape` へ全 `Linear`
     /// 層の `weight`/`bias` を葉ノードとして登録し（`Linear::bind` を
     /// 層順に呼ぶ）、学習用 forward・勾配取得の入口となる
     /// [`SequentialVars`] を返す。
@@ -185,7 +173,7 @@ impl Sequential {
     /// の位置対応契約にそのまま渡せる（`optim/sgd.rs`・
     /// `nn/optim/adamw.rs`）。この順序契約は
     /// [`SequentialVars::trainable_vars`]/[`SequentialVars::trainable_grads`]/
-    /// [`Sequential::apply_parameters`] と共通（#294 の設計不変条件）。
+    /// [`Sequential::apply_parameters`] と共通。
     pub fn trainable_parameters(&self) -> Vec<&Tensor<f32>> {
         let mut out = Vec::new();
         for layer in &self.layers {
@@ -204,44 +192,32 @@ impl Sequential {
     /// 層へ書き戻す。内部で `Linear::from_parameters`（`nn/linear.rs`）
     /// により層を再構築するため、compat 層自身は新パラメータ単体の内部
     /// 整合性検証ロジックを重複実装しない（REQ-9「薄いラッパーに徹する」）。
-    /// ただし**置換前の層 shape との一致検証**（次段落）は
-    /// `Linear::from_parameters` の責務範囲外（層の存在を知らない）なので、
-    /// `apply_parameters` 自身の契約として本メソッドが担う（#426。
-    /// `fandhe_ai::compat::sequential::Sequential::apply_parameters` と同一
-    /// 検証をシムとして複製。本ファイル冒頭 doc「非推奨シム」参照）。
     ///
-    /// **置換前 shape との完全一致検証（#426。codex-review PR #420 P2 是正）**:
-    /// 1 パス目で `Linear::from_parameters` を呼ぶ前に、各層の新
-    /// `weight.shape()` が置換前の `weight.shape()` と完全一致することを
-    /// 検査する（不一致なら層序数・expected/actual を含む
-    /// `AutodiffError::InvalidArgument`）。bias 側の置換前一致は独立検査
-    /// せず、`Linear::from_parameters` の bias 検証（`bias.shape() ==
-    /// [weight.shape()[1]]`）に委譲する: weight が置換前と完全一致した
-    /// 状態でこの bias 検証が通れば、bias の out_features 側も自動的に
-    /// 置換前と一致するため（REQ-9「薄いラッパーに徹する」。独立実装は
-    /// しない）。
-    ///
-    /// **層間整合は本検証に内包される**: 層 i の out_features と層 i+1 の
-    /// in_features の整合は「置換前モデルが満たしていた水準」を shape 非
-    /// 変更の更新が破り得ないことにより、置換前 shape との一致検証へ
-    /// 帰着する。したがって隣接層比較を独立実装しない。**この検証により
-    /// `apply_parameters` は shape を変えない optimizer 更新専用の契約と
-    /// なる**: 層幅を変える意図的な「リサイズ」用途は本メソッドのサポート
-    /// 対象外。
+    /// **置換前 shape との完全一致検証**（`Linear::from_parameters` は層の存在を
+    /// 知らないため本メソッドが担う。`fandhe_ai::compat::sequential::Sequential::
+    /// apply_parameters` と同一検証のシム複製）: 1 パス目で `Linear::from_parameters`
+    /// を呼ぶ前に、各層の新 `weight.shape()` が置換前と完全一致することを検査する
+    /// （不一致なら層序数・expected/actual を含む `AutodiffError::InvalidArgument`）。
+    /// bias は独立検査せず `Linear::from_parameters` の bias 検証
+    /// （`bias.shape() == [weight.shape()[1]]`）に委譲する: weight が置換前と一致した
+    /// 状態でこの検証が通れば bias の out_features 側も置換前と一致するため。
+    /// 層間整合（層 i の out_features == 層 i+1 の in_features）も、shape を変えない
+    /// 更新が置換前の整合を破り得ないため、この検証に内包される。したがって
+    /// `apply_parameters` は shape を変えない optimizer 更新専用で、層幅を変える
+    /// 「リサイズ」用途はサポート対象外。
     ///
     /// # エラー
     /// - `updated` の要素数が `trainable_parameters()` の件数と不一致
     ///   → `AutodiffError::InvalidArgument`（fail-closed）
     /// - 新しい `weight` の shape が置換前の同一層の `weight` の shape と
-    ///   不一致 → `AutodiffError::InvalidArgument`（#426。上記参照）
+    ///   不一致 → `AutodiffError::InvalidArgument`（上記参照）
     /// - 個々のテンソルが `Linear::from_parameters` の内部整合性検証に
     ///   反する → `AutodiffError::Shape`
     ///
     /// **アトミック性（two-pass）**: `updated` は 1 パス目で全層分を検証込みで
     /// `Linear::from_parameters` に通し、実際の代入は全件の検証が成功した
-    /// 後の 2 パス目でまとめて行う（`.claude/rules/security.md` A03。
-    /// review 指摘 #294）。#426 の shape 検証も同じ 1 パス目（代入前）に
-    /// 置くため、この不変条件は変わらない。
+    /// 後の 2 パス目でまとめて行う（`.claude/rules/security.md` A03）。
+    /// shape 検証も同じ 1 パス目（代入前）に置く。
     pub fn apply_parameters(&mut self, updated: Vec<Tensor<f32>>) -> Result<(), AutodiffError> {
         // trainable_parameters() と同じ順序（層の追加順）で学習可能層への
         // 可変参照を先に集める。まだ何も書き換えない。
@@ -263,7 +239,7 @@ impl Sequential {
                         .to_string(),
                 )
             })?;
-            // #426: 置換前 shape との完全一致検証（層間整合を内包する設計。
+            // 置換前 shape との完全一致検証（層間整合を内包する設計。
             // メソッド doc 参照）。`Linear::from_parameters` 呼び出し前に
             // 行い、shape が変わる更新を fail-closed で拒否する。
             let expected_shape = linear.weight().shape();
@@ -429,8 +405,7 @@ mod tests {
     #[test]
     #[allow(deprecated)] // predict_with_ops 自体が非推奨シム（本ファイル冒頭 doc 参照）。
     fn predict_delegates_to_predict_with_ops_naive_ops_bit_exact() {
-        // 復元した `predict_with_ops`（codex-review PR #424 P1 是正・2 巡目。
-        // `docs/compat-api-scope.md` §4.4）の回帰テスト: `predict`（無引数版）
+        // `predict_with_ops`（`docs/compat-api-scope.md` §4.4）の回帰テスト: `predict`（無引数版）
         // が `default_ops::naive_ops()` を渡した `predict_with_ops` へ委譲する
         // という契約（本ファイル `predict` の doc コメント）をビット一致で
         // 固定する。同一演算列のため tolerance は新設しない
@@ -526,7 +501,7 @@ mod tests {
     }
 
     // =================================================================
-    // #294: 学習 API（optimizer 接続）
+    // 学習 API（optimizer 接続）
     // =================================================================
 
     #[test]
@@ -629,7 +604,7 @@ mod tests {
 
     #[test]
     fn apply_parameters_leaves_model_unchanged_on_excess_element_count() {
-        // two-pass 化の回帰テスト（review 指摘 #294 の Medium 項目、後半）。
+        // two-pass 化の回帰テスト（要素数超過）。
         let mut model = Sequential::new().add_linear(2, 1, SEED1).unwrap();
         let original_params: Vec<Tensor<f32>> =
             model.trainable_parameters().into_iter().cloned().collect();
@@ -695,7 +670,7 @@ mod tests {
 
     #[test]
     fn apply_parameters_leaves_model_unchanged_on_mid_sequence_shape_error() {
-        // two-pass 化（review 指摘 #294 の Medium 項目）の回帰テスト。
+        // two-pass 化の回帰テスト（途中層の shape 不一致）。
         let mut model = Sequential::new()
             .add_linear(2, 3, SEED1)
             .unwrap()
@@ -727,14 +702,14 @@ mod tests {
     }
 
     // =================================================================
-    // #426: apply_parameters の置換前 shape 一致検証
+    // apply_parameters の置換前 shape 一致検証
     // =================================================================
 
     #[test]
     fn apply_parameters_rejects_weight_shape_change() {
         // 新 weight（[3, 3]）は `Linear::from_parameters` の単体検証
         // （rank 2・in_features > 0・bias 整合）は通過するが、置換前の
-        // weight shape（[4, 3]）とは一致しない。#426 の検証がこれを
+        // weight shape（[4, 3]）とは一致しない。置換前 shape 検証がこれを
         // 拒否し、モデルは不変のまま残ることを確認する。
         let mut model = Sequential::new().add_linear(4, 3, SEED1).unwrap();
         let original_params: Vec<Tensor<f32>> =
@@ -758,7 +733,7 @@ mod tests {
     fn apply_parameters_rejects_interlayer_consistent_resize() {
         // 層間整合（層 1 の out_features == 層 2 の in_features）は
         // 保たれているが、置換前の層幅（2→3→1）自体を変える更新
-        // （2→4→1）を渡すケース。#426 の設計判断
+        // （2→4→1）を渡すケース。設計判断
         // （「層間整合は置換前 shape 一致に内包される。リサイズは非
         // サポート」）どおり拒否されることを固定する。
         let mut model = Sequential::new()
@@ -781,11 +756,10 @@ mod tests {
 
     #[test]
     fn apply_parameters_leaves_model_unchanged_on_mid_sequence_weight_shape_error() {
-        // #426 の two-pass 非退行確認: 2 層目の weight shape のみ不一致に
+        // two-pass の非退行確認: 2 層目の weight shape のみ不一致に
         // した場合でも、1 層目（先に走査される層）を含む全パラメータが
         // エラー前の値のまま保持されることを確認する
-        // （既存 `..._on_mid_sequence_shape_error` と同型。#294 の
-        // 設計不変条件が #426 の検証にも及ぶことの回帰テスト）。
+        // （既存 `..._on_mid_sequence_shape_error` と同型）。
         let mut model = Sequential::new()
             .add_linear(2, 3, SEED1)
             .unwrap()

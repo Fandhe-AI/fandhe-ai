@@ -1,40 +1,22 @@
-//! 基本活性化関数群（TASK-9.1b・#92）。
+//! 基本活性化関数群。
 //!
-//! `docs/spec/05-tasks.md` TASK-9.1（基本 NN モジュール〈Linear・活性化〉
-//! の自作コア上再実装）のうち活性化部分を担当する。各構造体はフィール
-//! ドを持たないユニット構造体で、`forward` は対応する `Var`
-//! （`crate::var`）の演算メソッドを呼ぶだけの薄いラッパーに徹する
-//! （REQ-9「互換 API 層は自作コアの上の薄いラッパーに徹する」）。
+//! 各構造体はフィールドを持たないユニット構造体で、`forward` は対応する `Var`
+//! （`crate::var`）の演算メソッドを呼ぶだけの薄いラッパーに徹する（REQ-9「互換 API 層は
+//! 自作コアの上の薄いラッパーに徹する」）。本イシュー時点では共通 `Module` trait は未定義のため、各構造体は
+//! 個別に `forward(&self, input: &Var<'t>) -> Var<'t>` を公開し、`compat::Sequential` が
+//! レイヤーの並びの一要素として呼ぶ想定。
 //!
-//! **想定呼び出し元**: `compat::Sequential`（TASK-9.2・#94/#95）が
-//! レイヤーの並びの一要素としてこれらを `forward` 経由で呼ぶ想定。
-//! 本イシュー時点では共通 `Module` trait は未定義のため、各構造体は
-//! 個別に `forward(&self, input: &Var<'t>) -> Var<'t>` を公開する
-//! （trait 統一は Linear・#91 と合わせて #94/#95 側で設計する）。
-//!
-//! 当初のスコープは ReLU・Sigmoid・Tanh の 3 種に限定していた
-//! （CrossEntropy 損失〈#191〉は log-softmax → NLL を個別オペ合成せず
-//! 1 個の融合オペ〈`tape::Op::CrossEntropyLoss`〉として実装したため、
-//! 独立した Softmax プリミティブは当時追加していなかった。`nn/loss.rs`
-//! 冒頭 doc 参照）。イシュー #1594 で既存の行カーネル（`BackendOps::
-//! softmax`／`log_softmax`）へ接続する独立した [`Softmax`]／
-//! [`LogSoftmax`] を追加した（`CrossEntropyLoss` の内部 log-softmax
-//! 〈`eval::softmax_along`〉はこれとは別実装のまま不変）。イシュー
-//! #1713 で [`Gelu`]／[`GeluTanh`]／[`Softplus`] を追加した（`Var::gelu`／
-//! `gelu_tanh`／`softplus` の薄いラッパー）。イシュー #1714 で
-//! [`Silu`]／[`Hardswish`]／[`LeakyRelu`]／[`Elu`]（いずれも
-//! `crate::var::Var` の `ScalarUnaryOp` 汎用 dispatch。#1592／#1634 が
-//! 敷いた基盤への薄いラッパー）を追加した。イシュー #2146 で
-//! [`Mish`]／[`Hardtanh`]／[`Relu6`]／[`PRelu`]／[`Glu`] を追加した
-//! （`crate::activation_ops` の自由関数への薄いラッパー。`activation_ops`
-//! は facade 非公開の内部専用モジュールのため、本 5 層自体も
-//! `nn::activation` 経由でのみ到達可能——`Var` 委譲メソッドは #2516 で公開済みだが、
-//! 本 5 層は #2529 で `compat::Sequential::add_*` として facade 公開済み（層型自体は非再エクスポート）。
-//! `crate::activation_ops` モジュール doc 参照）。イシュー #2649 で
-//! [`Selu`]／[`Celu`]／[`Softsign`]／[`Hardsigmoid`]／[`LogSigmoid`] を追加した
-//! （`crate::activation_scalar_ops` の自由関数への薄いラッパー。層型は facade
-//! 非公開で、公開は承認依頼 #2677 の承認後に #2679 が担当する）。さらなる追加活性化は
-//! 必要になった時点の後続イシューに委ねる。
+//! - [`Softmax`]／[`LogSoftmax`]: 既存の行カーネル（`BackendOps::softmax`／`log_softmax`）へ接続する。
+//!   `CrossEntropyLoss` は log-softmax → NLL を 1 個の融合オペ（`tape::Op::CrossEntropyLoss`）で実装し、
+//!   その内部 log-softmax（`eval::softmax_along`）はこれとは別実装のまま不変（`nn/loss.rs` 冒頭 doc 参照）。
+//! - [`Gelu`]／[`GeluTanh`]／[`Softplus`]: `Var::gelu`／`gelu_tanh`／`softplus` の薄いラッパー。
+//! - [`Silu`]／[`Hardswish`]／[`LeakyRelu`]／[`Elu`]: `crate::var::Var` の `ScalarUnaryOp` 汎用 dispatch への薄いラッパー。
+//! - [`Mish`]／[`Hardtanh`]／[`Relu6`]／[`PRelu`]／[`Glu`]: `crate::activation_ops` の自由関数への薄い
+//!   ラッパー。`activation_ops` は facade 非公開の内部専用モジュールで、5 層は `nn::activation` 経由でのみ
+//!   到達できる（`Var` 委譲メソッドは facade 公開済み。5 層は `compat::Sequential::add_*` として公開済み・
+//!   層型自体は非再エクスポート。`crate::activation_ops` モジュール doc 参照）。
+//! - [`Selu`]／[`Celu`]／[`Softsign`]／[`Hardsigmoid`]／[`LogSigmoid`]: `crate::activation_scalar_ops` の
+//!   自由関数への薄いラッパー。層型は facade 非公開で、公開は承認依頼 #2677 の承認後に #2679 が担当する。
 
 use crate::error::AutodiffError;
 use crate::tape::Tape;

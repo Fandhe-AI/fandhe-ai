@@ -1,15 +1,12 @@
-//! `eigh`・`slogdet`・`pinv`・`matrix_rank`・`lstsq` の 5 線形代数演算
-//! （イシュー #2150・親 #2131「Tier 2 追加分」）。
+//! `eigh`・`slogdet`・`pinv`・`matrix_rank`・`lstsq` の 5 線形代数演算。
 //!
-//! **公開形（#2515 で承認済み・公開済み。ルート #2499 一括承認・
-//! `docs/autodiff-linalg-ops-decision.md` §0）**: facade 公開面は
-//! `Var::eigh`・`Var::slogdet`・`Var::pinv`・`Var::matrix_rank`・
-//! `Var::lstsq` の 5 件の 1 行委譲メソッド（`crate::var`）のみ。本モジュール
-//! と [`EighVars`]／[`SlogdetVars`] は facade から再エクスポートしない
-//! （型の再エクスポートは決定記録 §6 の残る承認事項）。承認形以外の経路は
+//! **公開形**（`docs/autodiff-linalg-ops-decision.md` §0）: facade 公開面は `Var::eigh`・
+//! `Var::slogdet`・`Var::pinv`・`Var::matrix_rank`・`Var::lstsq` の 5 件の 1 行委譲メソッド
+//! （`crate::var`）のみ。本モジュールと [`EighVars`]／[`SlogdetVars`] は facade から
+//! 再エクスポートしない（型の再エクスポートは決定記録 §6 の残る承認事項）。承認形以外の経路は
 //! `crates/facade/tests/api_surface.rs` の正ガードが拒否する。
 //!
-//! **PyTorch 相当**（詳細は `docs/autodiff-linalg-ops-decision.md` §1）:
+//! **PyTorch 相当**（詳細は同 §1）:
 //!
 //! | 演算 | PyTorch 相当 | 出力 |
 //! |---|---|---|
@@ -19,31 +16,23 @@
 //! | [`matrix_rank`] | `torch.linalg.matrix_rank` | `Var`（`[]`。非負整数を表す f32・**勾配ゼロ**） |
 //! | [`lstsq`] | `torch.linalg.lstsq` | `Var`（`[n,k]`。最小ノルム解のみ。residuals／rank／singular_values は返さない） |
 //!
-//! **新規 `Op` の有無**: 5 演算とも専用 `Op`（`crate::tape::Op::
-//! EighValues`／`EighVectors`／`SlogdetSign`／`SlogdetLogAbsDet`／
-//! `Pinv`／`Lstsq`／`MatrixRank`）を持つ。合成（`svd → gt/where →
-//! ...`）は使わない——既存の `eval::linalg::svd_vjp` はどのコタンジェ
-//! ントが `Some` でも上流がゼロでも `|σ_j²-σ_i²| < 1e-9` を無条件に
-//! `InvalidArgument` として拒否するため、rank 落ちの入力（`pinv`／
-//! `matrix_rank` の主要な用途）で backward が失敗してしまう
-//! （`docs/autodiff-linalg-ops-decision.md` §2「判断 2」）。
+//! **専用 `Op`**: 5 演算とも専用 `Op`（`crate::tape::Op::EighValues`／`EighVectors`／`SlogdetSign`／
+//! `SlogdetLogAbsDet`／`Pinv`／`Lstsq`／`MatrixRank`）を持ち、合成（`svd → gt/where → ...`）は使わない。
+//! `eval::linalg::svd_vjp` はどのコタンジェントが `Some` でも上流がゼロでも `|σ_j²-σ_i²| < 1e-9` を無条件に `InvalidArgument` として
+//! 拒否するため、rank 落ちの入力（`pinv`／`matrix_rank` の主要な用途）で backward が失敗する
+//! （同 §2「判断 2」）。
 //!
-//! **数値契約**（詳細は `docs/autodiff-linalg-ops-decision.md` §3）:
+//! **数値契約**（同 §3）:
 //! - 内部精度は `eval::linalg`（`f64` アキュムレータ）と同じ。
-//! - `rcond`（`pinv`／`matrix_rank`／`lstsq` の引数）は**アルゴリズムの
-//!   引数であり REQ-2 の tolerance ではない**（`eval::linalg::
-//!   resolve_rcond` doc）。`eigh` の固有値縮退判定閾値
-//!   （`eval::linalg::EIGH_DEGENERATE_RTOL`）も同じ扱い。
-//! - `eigh`・`slogdet`・`pinv`・`lstsq` の各入口は非有限入力
-//!   （`NaN`／`Inf`）を検査し `AutodiffError::InvalidArgument` とする
-//!   （PyTorch は非有限を伝播またはエラーにする。差分として
-//!   `docs/autodiff-linalg-ops-decision.md` §1 に記録）。
+//! - `rcond`（`pinv`／`matrix_rank`／`lstsq` の引数）はアルゴリズムの引数であり REQ-2 の tolerance ではない
+//!   （`eval::linalg::resolve_rcond` doc）。`eigh` の固有値縮退判定閾値（`eval::linalg::EIGH_DEGENERATE_RTOL`）も同じ。
+//! - `eigh`・`slogdet`・`pinv`・`lstsq` の各入口は非有限入力（`NaN`／`Inf`）を検査し
+//!   `AutodiffError::InvalidArgument` とする（PyTorch は伝播またはエラー。差分は同 §1 に記録）。
 //!
-//! **確保前のバイト数上限検査**: 5 入口すべてが冒頭で `checked_bytes_
-//! for::<f32>`（入力 shape。`f64` 換算は `Mat` 内部の実装詳細だが、
-//! 同じ要素数を確保する以上入力 shape の検査で足りる——`reduce_ops::
-//! ensure_alloc_fits_f32` と同じ考え方）を呼び、あらゆる分岐・実体化
-//! よりも前に確保不能な巨大 shape を拒否する。
+//! **確保前のバイト数上限検査**: 5 入口すべてが冒頭で `checked_bytes_for::<f32>`（入力 shape。
+//! `f64` 換算は `Mat` 内部の実装詳細だが、同じ要素数を確保する以上入力 shape の検査で足りる——
+//! `reduce_ops::ensure_alloc_fits_f32` と同じ考え方）を呼び、あらゆる分岐・実体化よりも前に
+//! 確保不能な巨大 shape を拒否する。
 
 use fandhe_ai_tensor_core::{BackendError, EighFactors, ShapeError, SlogdetFactors, Tensor};
 
@@ -148,7 +137,7 @@ fn require_finite(t: &Tensor<f32>, op_name: &str) -> Result<(), AutodiffError> {
 }
 
 /// 対称固有値分解（`A: [n,n]`〈対称。下三角のみ読む〉→
-/// [`EighVars`]）。イシュー #2150。
+/// [`EighVars`]）。
 ///
 /// **確保前のバイト数上限検査**: 関数冒頭・非有限検査より前。
 ///
@@ -191,8 +180,8 @@ pub fn eigh<'t>(x: &Var<'t>) -> Result<EighVars<'t>, AutodiffError> {
     })
 }
 
-/// 符号付き log 行列式（`A: [n,n]` → [`SlogdetVars`]）。イシュー
-/// #2150。特異行列は forward で `(0, -inf)`（エラーにしない。
+/// 符号付き log 行列式（`A: [n,n]` → [`SlogdetVars`]）。
+/// 特異行列は forward で `(0, -inf)`（エラーにしない。
 /// `eval::linalg::slogdet` doc 参照）。`SlogdetSign` の勾配は常にゼロ。
 ///
 /// **確保前のバイト数上限検査**: 関数冒頭・非有限検査より前。
@@ -240,8 +229,8 @@ fn check_rcond(rcond: Option<f32>, op_name: &str) -> Result<(), AutodiffError> {
     Ok(())
 }
 
-/// Moore–Penrose 擬似逆行列（`A: [m,n]` → `Var`（`[n,m]`)）。イシュー
-/// #2150。`rcond`（`None` は `max(m,n)・f32::EPSILON`）を下回る特異値は
+/// Moore–Penrose 擬似逆行列（`A: [m,n]` → `Var`（`[n,m]`)）。
+/// `rcond`（`None` は `max(m,n)・f32::EPSILON`）を下回る特異値は
 /// 0 として扱う。
 ///
 /// **確保前のバイト数上限検査**: 関数冒頭・非有限検査より前。
@@ -275,7 +264,7 @@ pub fn pinv<'t>(x: &Var<'t>, rcond: Option<f32>) -> Result<Var<'t>, AutodiffErro
 }
 
 /// 行列のランク（`A: [m,n]` → `Var`（`[]`。非負整数を表す f32。
-/// **勾配ゼロ**。イシュー #2150）。`rcond` を上回る特異値の個数。
+/// **勾配ゼロ**）。`rcond` を上回る特異値の個数。
 ///
 /// **確保前のバイト数上限検査**: 関数冒頭。
 pub fn matrix_rank<'t>(x: &Var<'t>, rcond: Option<f32>) -> Result<Var<'t>, AutodiffError> {
@@ -304,8 +293,8 @@ pub fn matrix_rank<'t>(x: &Var<'t>, rcond: Option<f32>) -> Result<Var<'t>, Autod
     Ok(Var::from_raw(x.tape(), id))
 }
 
-/// 最小二乗解（`A: [m,n]`・`B: [m,k]` → `Var`（`[n,k]`)）。イシュー
-/// #2150。rank 落ち・非正方でも `A⁺ B`（最小ノルム解）を返す
+/// 最小二乗解（`A: [m,n]`・`B: [m,k]` → `Var`（`[n,k]`)）。
+/// rank 落ち・非正方でも `A⁺ B`（最小ノルム解）を返す
 /// （PyTorch 既定 driver の residuals／rank／singular_values は返さない。
 /// `docs/autodiff-linalg-ops-decision.md` §8「対象外」）。
 ///
@@ -461,9 +450,9 @@ mod tests {
     /// の VJP が呼ばれ `g_vectors` が `Some` になる）が、その値が
     /// （ゼロ重みとの `mul` 等により）全要素厳密ゼロの場合、固有値が
     /// 縮退（本テストは単位行列で `λ0 = λ1 = 1`）していても
-    /// `gA = V diag(gL) Vᵀ` は well-defined なため成功すべき（PR #2268
-    /// codex-review〈P2〉指摘: `g_vectors` が `Some` というだけで縮退
-    /// 判定してしまうと誤って `InvalidArgument` になっていた）。
+    /// `gA = V diag(gL) Vᵀ` は well-defined なため成功すべき
+    /// （`g_vectors` が `Some` というだけで縮退判定すると誤って
+    /// `InvalidArgument` になる）。
     #[test]
     fn eigh_backward_with_zero_vector_grad_and_degenerate_eigenvalues_does_not_error() {
         let tape = Tape::new();
@@ -491,9 +480,9 @@ mod tests {
     /// VJP が実際に返す勾配テンソル（下三角のみ非ゼロという forward の
     /// 契約に対応するはず）は検証していない。本テストは
     /// `Tape::backward` が返す `[n,n]` 勾配テンソルそのものを、下三角
-    /// 単一要素だけを直接摂動する有限差分と突合する（PR #2268
-    /// codex-review〈P1〉指摘: 対称構成のまま返すと上三角へ誤った
-    /// 非ゼロ勾配が漏れ下三角非対角勾配が半分になっていた）。
+    /// 単一要素だけを直接摂動する有限差分と突合する
+    /// （対称構成のまま返すと上三角へ誤った非ゼロ勾配が漏れ、
+    /// 下三角非対角勾配が半分になる）。
     #[test]
     fn eigh_gradient_is_zero_on_upper_triangle_and_matches_lower_triangle_finite_difference() {
         let eps = 1e-3f32;
@@ -680,14 +669,12 @@ mod tests {
         }
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰: `rcond` 打ち切りで**非零**
-    /// の特異値を捨てるケース（`A=diag(2,1)`・`rcond=0.75` は `tol=1.5`
-    /// のため `σ=1` を切り捨て有効ランク 1 になる）。以前の実装は
-    /// Golub–Pereyra の `pinv_backward` 式を打ち切り後の `P` へそのまま
-    /// 適用しており、`A` が正方かつ全特異値が残るケース（本ファイルの
-    /// `pinv_gradient_matches_finite_difference_full_rank`）では偶然
-    /// 一致するが、実際に非零特異値を切り捨てるこのケースでは有限差分
-    /// と乖離していた（`docs/autodiff-linalg-ops-decision.md` §2.5）。
+    /// `rcond` 打ち切りで**非零**の特異値を捨てるケース（`A=diag(2,1)`・
+    /// `rcond=0.75` は `tol=1.5` のため `σ=1` を切り捨て有効ランク 1 になる）。
+    /// Golub–Pereyra の `pinv_backward` 式を打ち切り後の `P` へそのまま適用すると、
+    /// 全特異値が残るケース（`pinv_gradient_matches_finite_difference_full_rank`）
+    /// では偶然一致するが、非零特異値を切り捨てるこのケースでは有限差分と
+    /// 乖離する（`docs/autodiff-linalg-ops-decision.md` §2.5）。
     #[test]
     fn pinv_gradient_matches_finite_difference_rank_deficient_truncation() {
         let eps = 1e-3f32;
@@ -724,7 +711,7 @@ mod tests {
         }
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰（複数のゼロ特異値。打ち切り
+    /// 複数のゼロ特異値（打ち切り
     /// で捨てた特異値どうしが縮退するのはランク落ち行列でありふれた
     /// ケースであり、これを理由に `InvalidArgument` になってはならない
     /// （`eval::linalg::svd_vjp_rank_limited_f64` の doc 参照）。
@@ -748,8 +735,8 @@ mod tests {
         );
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰（スケールの小さいフルランク
-    /// 行列）: `eval::linalg::svd_vjp_rank_limited_f64` の分母縮退判定を
+    /// スケールの小さいフルランク
+    /// 行列: `eval::linalg::svd_vjp_rank_limited_f64` の分母縮退判定を
     /// 絶対閾値 `1e-9` のまま使うと、`σ_j²−σ_i²` 自体がスケールの二乗で
     /// 小さくなる（例 `σ=[2e-6, 1e-6]`）フルランク行列で、実際には
     /// 縮退していない特異値ペアまで `InvalidArgument` として誤って
@@ -808,9 +795,8 @@ mod tests {
         }
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰: `A=I₂`（重複する**非零**
-    /// 特異値 `σ=[1,1]`。打ち切りなし・`rank==k==2`）で `pinv`／`lstsq`
-    /// の逆伝播が無条件に失敗していた。`pinv(I)=I` の勾配は
+    /// `A=I₂`（重複する**非零**特異値 `σ=[1,1]`。打ち切りなし・`rank==k==2`）で
+    /// `pinv`／`lstsq` の逆伝播が無条件に失敗してはならない。`pinv(I)=I` の勾配は
     /// `dP=-dA`（`eval::linalg::pinv_vjp_direct_f64` の doc 参照）で
     /// 常に well-defined なため、grad-check が有限差分と一致すること
     /// を確認する。
@@ -853,9 +839,8 @@ mod tests {
         }
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰（`lstsq` 側）: `A=I₂` で
-    /// `X=A⁺B` の逆伝播（内部で `pinv_vjp` を再利用）も同様に無条件
-    /// 失敗していた。
+    /// `lstsq` 側: `A=I₂` で `X=A⁺B` の逆伝播（内部で `pinv_vjp` を再利用）も
+    /// 無条件に失敗してはならない。
     #[test]
     fn lstsq_gradient_matches_finite_difference_duplicate_nonzero_singular_values() {
         let eps = 1e-3f32;
@@ -917,9 +902,8 @@ mod tests {
     /// `eval::linalg::lstsq` の `m==0` 早期リターンは `n * k_cols` の
     /// 乗算を経て出力バッファを確保するが、`m` が非ゼロを要求しない
     /// ため `n`・`k_cols` を巨大にすると `checked_mul` なしでは
-    /// `usize` overflow（debug panic／release wrap）しうる（PR #2268
-    /// codex-review〈Bugbot〉指摘。`crates/backend-cpu/src/linalg.rs`
-    /// の `BackendOps` 経路にも同型の検査を追加済み）。
+    /// `usize` overflow（debug panic／release wrap）しうる
+    /// （`crates/backend-cpu/src/linalg.rs` の `BackendOps` 経路にも同型の検査がある）。
     #[test]
     fn lstsq_eval_rejects_overflowing_output_shape_instead_of_panicking() {
         let a = t(vec![], &[0, usize::MAX]);
@@ -939,12 +923,10 @@ mod tests {
         assert_eq!(p.to_tensor().shape(), &[3, 0]);
     }
 
-    /// PR #2268 codex-review〈P2〉指摘の回帰: `pinv`／`matrix_rank`／
-    /// `lstsq` は空行列（`m==0` または `n==0`）の早期 return を `rcond`
-    /// 検証より前に置いていたため、`Some(NaN)` や負値等の不正な
-    /// `rcond` が空行列入力では素通りしていた。`rcond_rejects_negative_
-    /// and_non_finite`（非空行列）と対称に、空行列でも同じ検証が働く
-    /// ことを確認する。
+    /// `pinv`／`matrix_rank`／`lstsq` は空行列（`m==0` または `n==0`）の早期 return より
+    /// 前に `rcond` を検証し、`Some(NaN)` や負値等の不正な `rcond` を素通りさせない。
+    /// `rcond_rejects_negative_and_non_finite`（非空行列）と対称に、空行列でも
+    /// 同じ検証が働くことを確認する。
     #[test]
     fn rcond_rejects_negative_and_non_finite_on_empty_matrix() {
         let tape = Tape::new();

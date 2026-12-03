@@ -1,5 +1,4 @@
-//! EmbeddingBag 層（イシュー #2161・親 #2131。`docs/compat-api-scope.md`
-//! §1.2 Tier 1「Embedding」の深掘り）。
+//! EmbeddingBag 層（`docs/compat-api-scope.md` §1.2 Tier 1「Embedding」）。
 //!
 //! `nn::Embedding`（`embedding.rs`）が行う gather（`Var::embedding`）に
 //! 続けて、bag（行の集合）単位で `sum`／`mean`／`max` へ縮約する
@@ -8,18 +7,15 @@
 //!
 //! # id 範囲検査を `Var::embedding` へ一本化する設計（orphan node 回避）
 //!
-//! [`EmbeddingBagVars::forward_with_offsets`] は bag ごとに個別へ
-//! `Var::embedding` を呼ばない。全 bag の（`padding_idx` を除外した）
-//! id を host 側で 1 本の配列へ連結し、**単一の** [`crate::var::Var::
-//! embedding`] 呼び出しでまとめて gather する。`Var::embedding` は
-//! バックエンド呼び出し（≒ tape へのノード追加）より前に id 範囲を
-//! 検査してから `push_eager` する契約（`var.rs::embedding` doc
-//! 「検査順序」節）を持つため、この 1 回の呼び出しは「全 bag ぶんの
-//! id が妥当なら成功しノードを 1 つ積む／範囲外 id が 1 件でもあれば
-//! 何もノードを積まず即座に `Err`」という**原子的**な単位になる。
-//! bag ごとに `embedding` を呼ぶ設計だと、後方の bag で範囲外 id が
-//! 見つかった時点で前方の bag が既にノードを積んでいる（失敗時に
-//! tape へ孤児ノードが残る）ため、この設計で回避する。
+//! [`EmbeddingBagVars::forward_with_offsets`] は bag ごとに `Var::embedding` を
+//! 呼ばず、全 bag の（`padding_idx` を除外した）id を host 側で 1 本の配列へ
+//! 連結し、**単一の** [`crate::var::Var::embedding`] 呼び出しで gather する。
+//! `Var::embedding` はノード追加より前に id 範囲を検査する契約
+//! （`var.rs::embedding` doc「検査順序」節）なので、この 1 回の呼び出しは
+//! 「全 bag の id が妥当ならノードを 1 つ積む／範囲外 id が 1 件でもあれば
+//! ノードを積まず即座に `Err`」という原子的な単位になる。bag ごとに呼ぶと、
+//! 後方の bag の範囲外 id を見つけた時点で前方の bag が積んだ孤児ノードが
+//! tape に残る。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 
@@ -63,8 +59,7 @@ pub struct EmbeddingBag {
     weight: Tensor<f32>,
     mode: EmbeddingBagMode,
     padding_idx: Option<usize>,
-    /// 層別 `requires_grad` 凍結フラグ（`Embedding` と同型。イシュー
-    /// #2137）。既定 `true`。
+    /// 層別 `requires_grad` 凍結フラグ（`Embedding` と同型）。既定 `true`。
     requires_grad: bool,
 }
 
@@ -73,8 +68,7 @@ impl EmbeddingBag {
     /// シードで `N(0, 1)` 初期化・`padding_idx` 行はゼロ初期化・要素数
     /// 乗算 overflow は `checked_mul` で意味論エラー〈`InvalidArgument`〉
     /// 化・確保失敗〈`try_normal_init`〉は非アロケーションな
-    /// `AutodiffError::Shape(ShapeError::ElementCountOverflow)` 化。
-    /// イシュー #2248）に `mode` を加えたもの。
+    /// `AutodiffError::Shape(ShapeError::ElementCountOverflow)` 化）に `mode` を加えたもの。
     pub fn new(
         num_embeddings: usize,
         embedding_dim: usize,
@@ -238,7 +232,7 @@ pub struct EmbeddingBagVars<'t> {
     padding_idx: Option<usize>,
 }
 
-/// `Var::embedding_bag`（facade 公開の委譲メソッド。イシュー #2528）の
+/// `Var::embedding_bag`（facade 公開の委譲メソッド）の
 /// 本体。`pub(crate)`。`weight`（`[num_embeddings, D]`）を直接受け取り、
 /// `EmbeddingBagVars` の `forward`（長さの揃った bag `ids: [B, L]`）へ
 /// 委譲する。`EmbeddingBagVars` の `mode`／`padding_idx` は非公開
@@ -337,8 +331,8 @@ impl<'t> EmbeddingBagVars<'t> {
     /// ⑥`include_last_offset` のとき末尾が `== N` → ⑦bag 数が `> 0`
     /// （`0` は [`crate::var::Var::cat`] が空リストを拒否するため後段の
     /// bag 構築経路を経由せず shape `[0, embedding_dim]` を早期に返す。
-    /// `weight` への微分可能な経路は維持したまま返す——codex P1 是正・
-    /// PR #2281。下段「空バッチ」分岐のコメント参照）。
+    /// `weight` への微分可能な経路は維持したまま返す。下段「空バッチ」分岐の
+    /// コメント参照）。
     pub fn forward_with_offsets(
         &self,
         ids: &Tensor<i32>,
@@ -402,31 +396,17 @@ impl<'t> EmbeddingBagVars<'t> {
         };
         let embedding_dim = self.weight.shape()[1];
         if bag_count == 0 {
-            // 空バッチ（`B == 0`。呼び出し元の bag 数がそもそも 0 件）:
-            // `Var::cat` は空リストを拒否するため、通常の bag 構築経路
-            // （後段の `Var::cat(&bags, 0)`）を経由せず shape
-            // `[0, embedding_dim]` の Var を直接返す（cursor[bot] Low
-            // 指摘「Empty batch rejected with padding」。PR #2281 是正）。
+            // 空バッチ（`B == 0`。bag 数がそもそも 0 件）: `Var::cat` は空リストを
+            // 拒否するため、通常の bag 構築経路（後段の `Var::cat(&bags, 0)`）を経由せず
+            // shape `[0, embedding_dim]` の Var を直接返す。
             //
-            // **`var_no_grad`（旧実装）が `weight` への勾配経路を切る
-            // 問題（codex P1 指摘・PR #2281 再是正）**: 要素数が 0 でも
-            // 出力の `requires_grad` は入力（`weight`）の状態を継承する
-            // という本層の学習時契約（下段の「空 bag（`bag_len == 0`）」
-            // 分岐が個々の空 bag に対して満たしているのと同じ契約）は
-            // 「全 bag が空」の場合にも成り立つ必要がある。`var_no_grad`
-            // は定数ノードを積むため `requires_grad` が常に `false` に
-            // 固定され、`sum(None) → Tape::backward` が「勾配追跡なし」
-            // で失敗する（`weight` へのゼロ勾配が得られるべきところで
-            // エラーになる）。
-            //
-            // 修正: 下段と同じ `weight_row0.masked_fill(&all_masked,
-            // 0.0)`（`weight` の値に一切依存しない定数 0.0 を forward
-            // 値としつつ `weight` への微分可能な経路を保つ。近傍の
-            // コメント「`masked_fill` による修正」参照）で shape
-            // `[1, embedding_dim]` の行を作り、`narrow(0, 0, 0)` で
-            // 0 行へ切り詰める（`num_embeddings > 0` により
-            // `weight_row0` は常に有効・`narrow` の `len == 0` は
-            // `start + len <= dim_size` を満たすため常に成功する）。
+            // `var_no_grad` は使わない: 要素数が 0 でも出力の `requires_grad` は
+            // `weight` の状態を継承する契約（下段の空 bag 分岐と同じ）で、定数ノードでは
+            // `requires_grad` が `false` に固定され `sum(None) → Tape::backward` が
+            // 失敗する。下段と同じ `weight_row0.masked_fill(&all_masked, 0.0)` で
+            // shape `[1, embedding_dim]` の行を作り、`narrow(0, 0, 0)` で 0 行へ切り詰める
+            // （`num_embeddings > 0` により `weight_row0` は常に有効・`narrow` の
+            // `len == 0` は `start + len <= dim_size` を満たすため常に成功する）。
             let weight_row0 = self.weight.narrow(0, 0, 1)?;
             let all_masked = Tensor::<bool>::new(vec![true; embedding_dim], &[1, embedding_dim])
                 .map_err(AutodiffError::Shape)?;
@@ -474,45 +454,25 @@ impl<'t> EmbeddingBagVars<'t> {
         // 設計」節）。
         let embedded_all = self.weight.embedding(&filtered_tensor, None)?;
 
-        // 空 bag（`bag_len == 0` になる可能性のある bag が 1 件でも
-        // あれば構築する。バッチ内の全 bag が空になるケース（codex
-        // P1／cursor[bot] Medium 指摘「Empty bags detach bag output」・
-        // PR #2281 是正）に備え、`weight` の行 0 への微分可能な経路を
-        // 保ったままゼロ値を出力する必要がある（`weight.narrow(0, 0,
-        // 1)` は `num_embeddings > 0` により常に有効）。単純に
-        // `tape.var_no_grad` のゼロ定数を使うと、その bag が
-        // `requires_grad == false` のまま `Var::cat` へ渡り、バッチ内
-        // 全 bag が空の場合は `cat` 出力全体が `requires_grad == false`
-        // に落ちて `Tape::backward` が失敗する（`weight` への期待される
-        // ゼロ勾配が得られない）。
+        // 空 bag（`bag_len == 0`）が 1 件でもあれば、`weight` の行 0 への微分可能な
+        // 経路を保ったままゼロ値を出力する（`weight.narrow(0, 0, 1)` は
+        // `num_embeddings > 0` により常に有効）。`tape.var_no_grad` の定数では
+        // 全 bag が空のバッチで `cat` 出力が `requires_grad == false` に落ち、
+        // `Tape::backward` が失敗する（`weight` への期待されるゼロ勾配が得られない）。
         //
-        // **`weight_row0.mul(&zero_scale)`（旧実装）の NaN／inf 汚染
-        // （codex P1 指摘・PR #2281 是正）**: `mul` の forward 値は
-        // 両オペランドの実際の積（IEEE 754）であるため、`weight` の
-        // 行 0 に `NaN`／`±inf` が含まれていると `NaN * 0.0 == NaN`・
-        // `inf * 0.0 == NaN` となり、空 bag の出力が「常にゼロを返す」
-        // という公開契約（PyTorch `nn.EmbeddingBag` の空 bag 契約）を
-        // 破る。`from_parameters`／`set_parameter` は重みの有限性を
-        // 検証しないため、この経路は重みの値次第で壊れていた。
+        // `weight_row0.mul(&zero_scale)` は使わない: forward 値が実際の積（IEEE 754）
+        // なので、行 0 に `NaN`／`±inf` があると `NaN * 0.0 == NaN`・`inf * 0.0 == NaN`
+        // となり、空 bag は常にゼロを返すという契約（PyTorch `nn.EmbeddingBag`）を破る
+        // （`from_parameters`／`set_parameter` は重みの有限性を検証しない）。
         //
-        // **`masked_fill` による修正**: `Var::masked_fill` は
-        // 選択操作（`out[i] = if mask[i] { value } else { input[i] }`。
-        // `eval::masked_fill`／各バックエンド `masked_fill` 実装。
-        // `crates/backend-cpu/src/elementwise.rs::masked_fill_slice`
-        // 参照）であり、`mul` と異なり value と input を算術的に
-        // 組み合わせない。全要素を mask する
-        // （`weight_row0.masked_fill(&all_true, 0.0)`）ことで:
-        // - forward 値は `input`（`weight_row0`）の実際の値に一切
-        //   依存せず常に定数 `0.0`（有限）になる（`weight_row0` が
-        //   `NaN`／`inf` を含んでいても出力へ伝播しない）。
-        // - backward（`masked_fill_vjp`）は mask された位置の勾配を
-        //   常に `0.0` にする（`upstream` と `mask` のみから計算し
-        //   `input` の値を読まないため、こちらも `weight` の実際の
-        //   値に依存せず安全）。
-        // - `self`（`weight_row0`）がグラフ中に存在するため出力の
-        //   `requires_grad` は `weight` へ正しくリンクされたまま
-        //   （旧実装と同じく全 bag 空バッチでも `Tape::backward` が
-        //   成立する）。
+        // `Var::masked_fill` は選択操作（`out[i] = if mask[i] { value } else { input[i] }`。
+        // `crates/backend-cpu/src/elementwise.rs::masked_fill_slice` 参照）で、全要素を
+        // mask すると:
+        // - forward 値は `weight_row0` の値に依存せず常に定数 `0.0`（有限）になる。
+        // - backward（`masked_fill_vjp`）は mask 位置の勾配を常に `0.0` にする
+        //   （`upstream` と `mask` のみから計算し `input` の値を読まない）。
+        // - `weight_row0` がグラフ中に残るため出力の `requires_grad` は `weight` に
+        //   リンクされたまま、全 bag 空のバッチでも `Tape::backward` が成立する。
         let weight_row0 = self.weight.narrow(0, 0, 1)?;
         let all_masked = Tensor::<bool>::new(vec![true; embedding_dim], &[1, embedding_dim])
             .map_err(AutodiffError::Shape)?;
@@ -583,7 +543,7 @@ mod tests {
 
     /// [`crate::nn::embedding::tests::
     /// new_rejects_allocation_too_large_without_panicking`] の
-    /// `EmbeddingBag` 版（イシュー #2248）。`weight_len = num_embeddings *
+    /// `EmbeddingBag` 版。`weight_len = num_embeddings *
     /// embedding_dim = 1 * isize::MAX` は `checked_mul` を素通りするが
     /// f32 4 バイト換算で `isize::MAX` を超え `try_normal_init` が
     /// panic せず `Err` を返す。返り値が非アロケーションな
@@ -740,8 +700,7 @@ mod tests {
         assert_eq!(dense_vec(&out), vec![0.0, 0.0]);
     }
 
-    /// PR #2281 是正（codex P1／cursor[bot] Medium「Empty bags detach bag
-    /// output」）: バッチ内の全 bag が空（全 id が `padding_idx`）でも
+    /// バッチ内の全 bag が空（全 id が `padding_idx`）でも
     /// `weight` への微分可能な経路を維持し、`Tape::backward` が
     /// 「勾配追跡なし」で失敗しないこと。値は空 bag 契約どおり
     /// `0.0` のまま。
@@ -766,14 +725,10 @@ mod tests {
         assert_eq!(dense_vec(weight_grad), vec![0.0, 0.0, 0.0, 0.0]);
     }
 
-    /// codex P1 指摘（PR #2281。`all_bags_empty_still_backward_reaches_
-    /// weight` 是正後の再指摘）: `weight` の行 0 に `NaN`／`±inf` が
-    /// 含まれていても、空 bag の出力は PyTorch `nn.EmbeddingBag` の
-    /// 空 bag 契約どおり常に `0.0` であること（`weight_row0.mul(&zero)`
-    /// による旧実装は `NaN * 0.0 == NaN`／`inf * 0.0 == NaN` で汚染
-    /// されていた。`masked_fill` ベースの現行実装は `weight` の値を
-    /// 出力へ一切伝播しない）。あわせて `weight` への勾配経路（値は
-    /// `0.0`）も維持されること。
+    /// `weight` の行 0 に `NaN`／`±inf` が含まれていても、空 bag の出力は
+    /// PyTorch `nn.EmbeddingBag` の空 bag 契約どおり常に `0.0` であること
+    /// （`masked_fill` ベースの実装は `weight` の値を出力へ伝播しない）。あわせて
+    /// `weight` への勾配経路（値は `0.0`）も維持されること。
     #[test]
     fn empty_bag_output_is_zero_even_when_weight_row0_is_non_finite() {
         let w = Tensor::<f32>::new(vec![f32::NAN, f32::INFINITY, 3.0, 4.0], &[2, 2]).unwrap();
@@ -801,8 +756,7 @@ mod tests {
         assert_eq!(dw, vec![0.0, 0.0, 2.0, 2.0]);
     }
 
-    /// PR #2281 是正（cursor[bot] Low「Empty batch rejected with
-    /// padding」）: `padding_idx` 設定時または `L == 0` 時、`B == 0` の
+    /// `padding_idx` 設定時または `L == 0` 時、`B == 0` の
     /// ランク 2 バッチ（bag 0 個）が拒否されず shape `[0, D]` を返す
     /// こと（no-padding fast path 以外でも成功する）。
     #[test]
@@ -827,7 +781,7 @@ mod tests {
         assert_eq!(out.shape(), &[0, 2]);
     }
 
-    /// codex P1 指摘（PR #2281）是正の回帰テスト: `bag_count == 0`
+    /// `bag_count == 0`
     /// （空バッチ。呼び出し元の bag 数がそもそも 0 件）でも出力の
     /// `requires_grad` が `weight` を継承し、`sum(None) → Tape::backward`
     /// が「勾配追跡なし」で失敗せず `weight` へゼロ勾配が得られること
@@ -996,7 +950,7 @@ mod tests {
         assert!(matches!(err, AutodiffError::Shape(_)));
     }
 
-    /// `Var::embedding_bag`（イシュー #2528）は weight の rank・`padding_idx`・ids の rank・
+    /// `Var::embedding_bag` は weight の rank・`padding_idx`・ids の rank・
     /// 範囲外 id の検査を tape 操作より前に終えるため、`Err` では孤児ノードを残さない。
     #[test]
     fn var_embedding_bag_rejects_invalid_arguments_without_orphan_nodes() {
