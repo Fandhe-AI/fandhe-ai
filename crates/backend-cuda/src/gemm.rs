@@ -5625,8 +5625,10 @@ impl CudaGemm {
     /// 形状条件付き自動選択（pipeline／classic）、`Classic` は [`Self::launch_tiled_f32_classic`]
     /// （`internal-diagnostics` feature 限定）と同じく常に classic（`tiled_f32`）へ固定する。
     /// `Classic` が要る理由: `bench-fandhe`（`fandhe-ai =0.6.0` 固定）の `gemm --mode reuse --phases` の
-    /// `matmul` 区間と突合する際、0.6.0 に無い pipeline 分岐が有効な形状（`docs/perf/cuda-gemm-tiled-pipeline.md`）では
-    /// `Select` が実測と乖離しうるため、近似比較用に固定できるようにする
+    /// `matmul` 区間と突合する際、0.6.0 の `kernels.rs`（TILED_F32 ソース）は本 HEAD と差分があり
+    /// `select_tiled_f32_kernel` の pipeline 分岐自体が無い。pipeline 分岐が有効な形状
+    /// （N=1024/2048/4096 は整列のため pipeline 経由。`docs/perf/cuda-gemm-tiled-pipeline.md`）では
+    /// `Select` が 0.6.0 の実測と乖離しうるため、近似比較用に固定できるようにする
     /// （`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §5 参照）。
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -6237,7 +6239,7 @@ mod tma_tiled_pipeline {
     ///      `a_len == m*k`・`b_len == k*n` を保証済み。
     ///   2. 行ストライド整列（16 バイト）: 呼び出し元の `tiled_pipeline_alignment_ok(n, k)`
     ///      （`n % 4 == 0 && k % 4 == 0`）により `global_cols * 4` バイトが 16 の倍数になる。
-    ///   3. 先頭ポインタ整列: `GuardedSlice::as_raw()` が割当全体の `CudaSlice`（256 バイト以上整列）を
+    ///   3. 先頭ポインタ整列: `GuardedSlice::as_raw()` が割当全体の `CudaSlice`（`cuMemAlloc` 由来・256 バイト以上整列）を
     ///      返し、本関数はオフセット付きビューを受け取らない。
     /// - `global_dev: &CudaSlice<f32>` の共有借用が、FFI 呼び出しの間デバイスメモリの生存を保証する。
     /// - `_sync_guard`（`SyncOnDrop`）はストリーム順序の保証のみを担い、encode 完了まで同じスコープに保持する
@@ -7898,7 +7900,7 @@ mod tests {
              wmma_tf32_opt_error)",
         );
 
-        // seed は 3006（元の 7 ケース配列での 1x1x1 の位置 3000+6）を固定で指定する。実測したのは
+        // seed は 3006（0xbbe。元の 7 ケース配列での 1x1x1 の位置 3000+6）を固定で指定する。実測したのは
         // seed=3006 のみで、`3000 + idx` の自動算出では未実測の seed が (1,1,1) に適用される。
         // GB10 実機で fail_count=0/1 を確認済み（`docs/perf/cuda-parity-baseline.md` §10.5）。
         assert_wmma_tf32_opt_kernel_parity(
@@ -8523,8 +8525,15 @@ mod tests {
     /// そのため tolerance を使わない bit 等値で主張できる（同一バックエンド内の比較のため
     /// `.claude/rules/coding-rust.md` の許容誤差緩和禁止契約の対象外）。
     ///
-    /// `group_width` は動的選択結果と固定候補 `8`/`16` を検査する。形状は全て staged 整列条件
-    /// （`n % 4 == 0 && k % 4 == 0`）を満たし、full_groups・remainder の両分岐とタイル端を踏む。
+    /// `group_width` は動的選択結果（`device.multiprocessor_count()` 実測値ベース）に加え固定候補 `8`/`16` も検査する。
+    /// 形状は全て staged 整列条件（`n % 4 == 0 && k % 4 == 0`）を満たす:
+    /// - `(512, 512, 512)`: ブロックタイル（`WMMA_TF32_STAGED_BLOCK_M/N` = 64）の整数倍（`num_m_blocks=8`）。
+    ///   group_width=8 では `full_groups=1・remainder=0`（remainder 分岐は経由しない）、
+    ///   group_width=16 では `full_groups=0・remainder=8`（remainder 分岐のみ経由）となり、両分岐を候補幅間でカバーする。
+    /// - `(80, 136, 160)`: タイル端形状（`m` がブロックタイル非整数倍）。
+    /// - `(1088, 256, 2048)`: `gemm_mma.rs` の f16 側 bit 一致テストと同じ形状（`num_m_blocks=17`）。
+    ///   group_width∈{8,16} 双方で full_groups・remainder の両分岐を経由する。
+    ///
     /// staged カーネルがロードに失敗する環境では `wmma_tf32_staged_available()` の assert が先に落ち、
     /// basic 経路同士の空比較へ退化しない（fail-closed）。
     ///
@@ -8769,7 +8778,8 @@ mod tests {
     /// `.claude/rules/coding-rust.md` の許容誤差緩和禁止契約の対象外）。
     ///
     /// `(a_pad, b_pad)` 候補: 本番既定の `(WMMA_TF32_STAGED_A_PAD, WMMA_TF32_STAGED_B_PAD)`
-    /// （恒等変換の回帰を兼ねる）と、バンクコンフリクト解消候補の `(.., WMMA_TF32_STAGED_B_PAD + 4)`。
+    /// （恒等変換として byte 完全一致の回帰を兼ねる）と、
+    /// `(WMMA_TF32_STAGED_A_PAD, WMMA_TF32_STAGED_B_PAD + 4)`（72。バンクコンフリクト解消候補）。
     ///
     /// `#[ignore]`: NVRTC 非搭載環境では実行できない。実機で
     /// `cargo test -p fandhe-ai-backend-cuda --lib --release --features internal-diagnostics

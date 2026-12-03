@@ -16,13 +16,22 @@
 //!   `gemm_mma.rs::check_min_compute_capability`）。
 //! - A フラグメント: 16 行 x 8 列の TF32 タイルを同一バイト配置の 16 行 x 16 列 b16 として `ldmatrix.x4` で読む。
 //!   象限順序は **TL, BL, TR, BR**（PTX ISA の A オペランド表で a1 は row+8・a2 は col+4。f16 版 `LDSM_A_FRAG` と同一）。
+//!   `ldmatrix.x4` はアドレスを供給したレーングループ `g = lane/8`（0..3）の象限データを出力レジスタ `r_g` へ配るため、
+//!   `LDSM_A_FRAG` は `a_quad_row = g%2`・`a_quad_col = g/2`（f16 版と同一の式）として a_frag[0..3] = {TL,BL,TR,BR} を得る。
 //! - B フラグメント: `.trans` ldmatrix は 32bit 要素を b16 に分断するため使えず、`__float_as_uint` で直接ロードする。
 //! - TF32 丸め: cp.async は転送中に丸めを挟めないため、`wait_group` 直後・`__syncthreads()` 前に
-//!   `CONVERT_{A,B}_STAGE_GROUP` が stage の smem を 1 回だけ丸める（論証は定義直上コメント）。数値契約は f32 入出力・
+//!   `CONVERT_{A,B}_STAGE_GROUP`（走査添字が `LOAD_{A,B}_STAGE_GROUP` と完全一致することに依存。論証は定義直上コメント）が
+//!   stage の smem を 1 回だけ丸める。変換関数は `wmma::__float_to_tf32`（`#include <mma.h>` 経由。インライン PTX
+//!   `cvt.rna.tf32.f32` と同一命令でビット一致。NVRTC 構文検証不能環境での asm 構文リスクを避け、既存カーネルで実証済みのこちらを採用）。数値契約は f32 入出力・
 //!   f32 アキュムレートで、複合判定は相対 1e-3 未満または絶対 1e-5 未満（`.claude/rules/coding-rust.md` FMA 契約統一節）。
+//! - パイプライン骨格は `kernels_mma.rs::MMA_F16_BODY` を踏襲し、正しさ論証は同ファイルの該当コメントを参照する:
+//!   プロローグ無条件 commit（1 イテレーション = 1 commit 不変条件）、ループ内 `cp.async.wait_group (STAGES-2)` 固定即値、
+//!   cp.async issue interleaving（`K_GROUPS = BK / MMA_K` を kstep ループへ分散）、ldmatrix/lds 先読み 2 面レジスタ
+//!   ダブルバッファ（タイル内限定・クロスタイル先読み不採用）、ループ外 `wait_group 0` drain。
 //! - 整列制約・境界検査（REQ-8。省略禁止）: cp.async の粒度は 16 バイト（f32 4 要素）で、`gemm_mma_tf32.rs::
 //!   CudaMmaTf32Gemm::run_tf32` が `n % 4 == 0 && k % 4 == 0`・形状・グリッド上限・K タイル添字を起動前に検証する。
-//!   範囲外チャンクは `src_size = 0` でゼロ充填し、エピローグは `(r < m && c < n)` のみ書く。
+//!   範囲外チャンクは `src_size = 0` でゼロ充填し
+//!   （アドレスクランプは f32 4 要素〈16B〉境界へ切り下げる。`kernels_wmma_opt.rs` の staged tf32 版と同一式で、f16 版の 8 要素境界とは異なる）、エピローグは `(r < m && c < n)` のみ書く。
 
 use std::sync::LazyLock;
 
