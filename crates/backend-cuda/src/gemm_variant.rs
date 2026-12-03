@@ -16,8 +16,9 @@
 //! （split 順序を反映した parity 契約の是非は spec 側の議論候補。`out-of-scope-tracking.md` 準拠）。
 //!
 //! - GPU 資源を使わない純関数のみ。起動・NVRTC コンパイルは呼び出し側（`gemm_variant_selection.rs`）が担い、入力は形状の数値のみ。
-//! - 本番既定経路（`CudaGemm::new`・`run_tiled_f32`）へは結線しない（実装計画 §3・§8。実機実測とユーザー承認を経て後続 Issue で判断）。
-//!   [`SPLITK_MIN_K`] 等の閾値は実測前の暫定値で、補正は 1 回限り。
+//! - 本番既定経路（`CudaGemm::new`・`run_tiled_f32`・`CudaGemmAuto::run_f32`）へは結線しない（実装計画 §3・§8。実機実測とユーザー承認を経て後続 Issue で判断）。
+//!   [`SPLITK_MIN_K`] 等の閾値は実測前の暫定値で、補正は 1 回限りで、実測を追わない補正ループは行わない
+//!   （`docs/perf/cuda-gemm-f32-variant-selection.md`）。
 
 use crate::error::CudaError;
 
@@ -134,8 +135,9 @@ fn derive_split_count(num_blocks: u64, num_sms: u32, k: u32) -> u32 {
 ///
 /// - 戻り値: 分割不能なら `None`。`Some` の値は必ず `[2, SPLITK_MAX_SPLITS]` で、
 ///   [`validate_split_k_launch`] を通る。
-/// - 理由: `derive_split_count` は `1`（分割なし）を返しうるが [`validate_split_k_launch`] は
-///   `num_splits == 1` を拒否する。また範囲だけを決め、`m`／`n` に応じた部分和バッファサイズ
+/// - 理由: `derive_split_count` は分割の意義が薄い場合（`k < SPLITK_MIN_K`・`num_blocks(m, n) == 0`・
+///   `num_sms == 0`・`SPLITK_MIN_K_PER_SPLIT` 制約で 1 分割にクランプされる場合）に `1`（分割なし）を返しうるが、
+///   [`validate_split_k_launch`] は `num_splits == 1` を常に拒否する（`[2, SPLITK_MAX_SPLITS]` のみ許容）。また範囲だけを決め、`m`／`n` に応じた部分和バッファサイズ
 ///   （[`SPLITK_PARTIAL_MAX_BYTES`] cap・オーバーフロー）は見ないため、`Some` を返す前に
 ///   [`validate_split_k_launch`] を適用し、失敗なら `None` にする。
 pub(crate) fn recommend_split_count(m: u32, n: u32, k: u32, num_sms: u32) -> Option<u32> {

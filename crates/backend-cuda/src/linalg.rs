@@ -16,7 +16,9 @@
 //! （`docs/gpu-linalg-kernel-launch-unsafe-audit.md` の CU-1・CU-2。共通不変条件 (a)〜(h) は同記録 §3。監査結果は §8）。
 //! 分解系は [`CudaLinalgFactor::run_cholesky_f32`]・[`CudaLinalgFactor::run_qr_f32`]・[`CudaLinalgFactor::run_eigh_f32`]
 //! が `unsafe`（`launch`）を持つ（CU-3・CU-4・CU-5）。承認は親 #3133 本文に記載があるが承認コメントの URL は未確認。
-//! LU 系の実行 API は H2D の前にホストで `f32`→`f64` へ変換し、D2H の後に 1 回だけ `as f32` する（設計記録 §4）。
+//! LU 系の実行 API（`CudaLinalg::run_lu_solve_f32`・`run_lu_inv_f32`・`run_lu_det_f32`。`ops.rs` が
+//! `context_cache::cached_linalg` 経由で呼ぶ）は H2D の前にホストで `f32`→`f64` へ変換し、D2H の後に 1 回だけ
+//! `as f32` する（設計記録 §4）。`status` は必ず読み戻し、特異は `LuSolveOutcome`（solve／inv）・`0.0`（det）へ写す。
 //! 実機（GB10）での NVRTC コンパイル・parity・特異写像の実測は #3138（`docs/perf/logs/cuda-linalg-lu-2674/README.md`）。
 
 use std::sync::Arc;

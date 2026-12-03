@@ -303,7 +303,7 @@ extern "C" __global__ void gemm_tiled_f16(
 ///   同じレジスタブロッキング・同じ
 ///   `#pragma unroll` ループ）のため、`gemm`→`add`→`relu` の非融合合成
 ///   と bit 完全一致になる（epilogue は要素独立。`.claude/rules/coding-rust.md` の FMA 契約）。
-///   [`TILED_F32`] と本カーネルは片側だけ変更しない（実装計画 §3.3）。
+///   [`TILED_F32`] と本カーネルは片側だけ変更しない（bit 完全一致契約を崩すため。実装計画 §3.3）。
 /// - `bias` が `None`（`has_bias == 0`）: ホスト側（`gemm.rs::CudaGemm::run_tiled_bias_act_f32`）は
 ///   null ではなくダミーの 1 要素デバイスバッファを渡す（`has_bias` ガードで参照されないが、
 ///   カーネル引数に null を渡す経路を作らないため）。

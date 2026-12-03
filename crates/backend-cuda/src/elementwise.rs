@@ -873,9 +873,9 @@ fn launch_three_buffer_resident(
     // SAFETY: 不変条件は寸法引数・バッファ長・起動構成の対応で、次のとおり満たされる。
     // - 実長: `a`／`b`／`out` の実長が `lens`（非 0・`i32::MAX` 以下）と一致することを上で本関数自身が
     //   検査している。呼び出し元は `lens` を検査済みの値から作る。elementwise 二項は 3 本とも `numel`。
-    //   ただし `ints` の値と `lens` の整合は本関数では検査しない。各 plan（非公開フィールド・`revalidate`
-    //   済み）が同じ値から作ることで担保する責務は呼び出し元にあり、カーネル側の手動境界チェックは
-    //   `ints` を信頼するため食い違いを検出できない。
+    //   ただし `ints` の値と `lens` の整合（`ints = [m, c]` と `lens = [m*c, m, ..]` の対応など）は本関数では
+    //   検査しない。整合は呼び出し元（各 plan。非公開フィールド・`revalidate` 済み）の責務で、カーネル側の
+    //   手動境界チェックは `ints` を信頼するため `lens` との食い違いを検出できない。
     // - CrossEntropy: `CrossEntropyPlan`（`m*c == numel`）から `logits = [m*c]`・`targets = [m]`・
     //   `ints = [m, c]`（`i32` へ checked 変換）を作る。カーネルが読む `targets[s]`（`s < m`）・
     //   `logits[s*c + j]`（`j < c`、行起点は `long long`）はこの 2 本の長さに収まる。forward の共有配列
@@ -885,13 +885,15 @@ fn launch_three_buffer_resident(
     // - softmax VJP: `SoftmaxVjpPlan`（`rows*cols == numel`）から `lens = [numel; 3]`・`ints = [rows, cols]`。
     //   カーネルの `off + j`（`off = r*cols`、`r < rows`、`j < cols`、`long long`）は `numel` 未満。
     //   1 スレッド 1 行・`grid = ceil(rows/256)`・共有メモリなしで、余剰は `r >= rows` で戻る。
-    //   到達カーネルは `softmax_vjp_f32`（監査記録 §13・§21.3 (A)）。
+    //   到達カーネルは `softmax_vjp_f32`（監査記録 §13・§21.3 (A)）。`unsafe` ブロック自体は増えない。
     // - Embedding: forward は `EmbeddingFwdPlan`（`out_numel == m*D`・`weight_numel == V*D`・全寸法
     //   `i32::MAX` 以下）から `lens = [m, V*D, m*D]`・`ints = [m, V, D]`。読む `ids[i]`（`i < m`）・
     //   `weight[t*D + d]`（`0 <= t < V` を復号で確認後。`d < D`）と書く `out[idx]`（`idx < m*D`）は 3 本の
     //   長さに収まる。backward は `EmbeddingBwdPlan` から `lens = [m, m*D, V*D]`・
-    //   `ints = [m, V, D, transposed, padding_idx]`。`out[idx]`（`idx < V*D`、grad 範囲の部分ビュー）も同様。
-    //   余剰は `idx >= 要素数` で戻る。到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32`（承認記録 §19）。
+    //   `ints = [m, V, D, transposed, padding_idx]`。読む `ids[i]`・`g[i*D + d]` または `g[d*m + i]`
+    //   （`i < m`・`d < D`）と書く `out[idx]`（`idx < V*D`、grad 範囲の部分ビュー）も同様に収まる。
+    //   起動は 1 スレッド 1 出力要素・`grid = ceil(要素数/256)`・共有メモリなしで、余剰は `idx >= 要素数` で戻る。
+    //   到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32`（承認記録 §19）。`unsafe` ブロック自体は増えない。
     // - カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
     //   `kernels_cross_entropy.rs`）で OOB を防ぐ。前提（本関数では検査できない）: `func` のシグネチャは
     //   `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` はスカラー値渡しで

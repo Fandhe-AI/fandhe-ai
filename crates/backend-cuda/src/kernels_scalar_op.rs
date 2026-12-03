@@ -13,12 +13,12 @@
 //!   使わない）・`Neg`・`Abs` はホスト `f32` と bit 同一の想定（`NaN` の payload は処理系依存のためクラス一致）。
 //!   `Pow`・`Log` 系・三角関数・`Gelu`／`GeluTanh` は CUDA libm とホスト glibc の ulp 一致が保証されず、REQ-2 複合判定のみで
 //!   検証する。近似 intrinsic（`__logf` 等）と `double` 版への暗黙昇格は使わない。
-//! - 対象 kind: 算術・比較・`Sqrt`・`Neg`・`Abs`・`Log` 系・三角関数・`Clamp`・`Silu`・`Hardswish`・`LeakyRelu`・`Elu`・
+//! - 対象 kind: binary は `Sub`・`Div`・`Pow`・比較（`Gt`／`Ge`／`Lt`／`Le`／`Eq`／`Ne`）、unary は `Sqrt`・`Neg`・`Abs`・`Log` 系・三角関数・`Clamp`・`Silu`・`Hardswish`・`LeakyRelu`・`Elu`・
 //!   `Gelu`・`GeluTanh`・`Softplus`。ペイロードは `LeakyRelu`／`Elu` が [`UnaryPayload::One`]、`Clamp`／`Softplus`
 //!   （ホスト `apply` の `ln_1p` 形を `log1pf`／`expf` へ逐語で写す）が [`UnaryPayload::Two`]。
 //! - 対象外: 上記以外は `None` を返し、`ops::CudaBackendOps::scalar_unary`／`scalar_binary` が `BackendError::Unsupported` で
-//!   ホスト参照実装へフォールバックする。`PowScalar`・`Relu`／`Exp`／`Tanh`／`Sigmoid`・`Floor`〜`Erf` の 7 kind・逆三角／双曲線関数
-//!   9 kind（#2634）は GPU 専用カーネルが別イシューのスコープ外（`.claude/rules/out-of-scope-tracking.md`）で、
+//!   ホスト参照実装へフォールバックする。`PowScalar`・`Relu`／`Exp`／`Tanh`／`Sigmoid`・`Add`／`Mul`／`Maximum`／`Minimum`・
+//!   `Floor`〜`Erf` の 7 kind（#2145）・逆三角／双曲線関数 9 kind（`Atan`〜`Atanh`・`Atan2`。#2634）は GPU 専用カーネルが別イシューのスコープ外（`.claude/rules/out-of-scope-tracking.md`）で、
 //!   `unary_expr` に明示 `None` arm を持つ。
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarOpKind, ScalarUnaryOp};

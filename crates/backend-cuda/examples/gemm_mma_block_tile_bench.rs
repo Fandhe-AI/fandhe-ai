@@ -18,7 +18,12 @@
 //! - `bt128x128_s3_wt2x4` 128/128/32・3・2x4・56,832B／`bt128x256_s3_wt4x4` 128/256/32・3・4x4・81,408B
 //! - `bt128x256_s4` 128/256/32・4・4x4・108,544B（GB10 の opt-in 上限超のため、固定除外でなく実測上限との動的比較で除外）
 //! - `bt128x256_s3_wt4x4_lb512`: 同形状に `__launch_bounds__(512)` のみ付与。付与なしは 130 registers/thread ×
-//!   512 threads が per-SM 上限 65,536 を超え起動できない（実測）。128 registers/thread の境界値で、起動可否が測定目的（#854）。
+//!   512 threads が per-SM 上限 65,536 を超え起動できない（実測）。`ptxas -v` では 128 registers/thread
+//!   （128×512=65,536 の境界値ちょうど）で、机上では 1 block/SM で起動可能と見積もられる。#840 の A/B は
+//!   `launch_bounds` なしの構成のみで未計測のまま #842 へ引き継がれたため、実起動可否の実測が目的（#854。
+//!   起動不能なら #847 の不採用判断を確定、起動できれば性能比較へ進む）。
+//! - 最初の 4 候補は threads/block=512 で `launch_bounds` を付与しない（占有率ヒント無しのレジスタ割り当てを
+//!   比較基準行と揃えるため）。`MMA_BK=32` は全候補で不変。
 //!
 //! ## 実行手順
 //!
@@ -27,9 +32,9 @@
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA／NVRTC 非搭載・cc<8.0・opt-in 予算未取得の環境では理由を表示して正常終了する。候補ごとの失敗は
+//! CUDA／NVRTC 非搭載・cc<8.0（`mma.sync` の下限）・opt-in 予算未取得の環境では理由を表示して正常終了する。候補ごとの失敗は
 //! SKIP／FAIL／desk-excluded として表示し、残りの計測は継続する。「5 回計測の中央値」
-//! （`.claude/rules/coding-rust.md`）は本バイナリを 5 回起動し（1 起動 = 候補×形状ごとに 1 行 CSV）、呼び出し側が
+//! （`.claude/rules/coding-rust.md`）は本バイナリを 5 回起動し（1 起動 = 候補×形状ごとに 1 行 CSV。1 run は `bench_harness::protocol::run` の warmup 20/計測 20 の中央値）、呼び出し側が
 //! 中央値を取る契約。記録先は同 doc §4。
 
 use bench_harness::rng::Xorshift64Star;

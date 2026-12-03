@@ -6,7 +6,8 @@
 //! `ops.rs::CudaBackendOps::im2col`／`col2im` から `BackendOps` の実装として呼ばれる。
 //!
 //! shape 検証の責務分担（`gather_scatter.rs`／`constant_pad.rs`・`.claude/rules/security.md` A08 と同じ二重検査）:
-//! - 呼び出し元 `ops.rs` が [`fandhe_ai_tensor_core::im2col_out_shape`] で rank・整合を再検査してから委譲するため、
+//! - 呼び出し元 `ops.rs` が [`fandhe_ai_tensor_core::im2col_out_shape`] で `input.shape()`／`params`（`im2col`）
+//!   または `d_col.shape()`／`input_shape`／`params`（`col2im`）の rank・整合を再検査してから委譲するため、
 //!   本モジュールは `in_shape`／`out_shape` の rank を `debug_assert!` でのみ確認する。
 //! - ホストスライスの要素数（`in_shape`／`out_shape` から導出した期待長との一致）とカーネル引数 `int` 上限
 //!   （`i32::MAX`）は release ビルドでも独立に検証する（短いスライスは GPU 側で未定義動作になりうるため。
@@ -698,11 +699,12 @@ impl CudaIm2col {
     ///   （`tiled_f32_kernel_kind` は A の offset と `n`・`k` の 4 の倍数性だけを見る）。Relu は Tape と同じ `ew_relu_f32`。
     /// - bias あり: bias はチャネル（GEMM の行）方向で常駐 GEMM の epilogue は列方向のため、
     ///   `Cᵀ [P, Cout_g] = colᵀ · W_gᵀ + bias` を epilogue 融合の GEMM で求めて転置して戻す（監査記録 §6 N-3）。
-    ///   積和は同じ k 順・同じ乗数の fma、`+ bias` は Tape の `ew_add_f32` と同じ IEEE 加算、転置は丸めのない
-    ///   コピー。未確認点は、ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で Classic 構造の
-    ///   epilogue 版と bit 一致するか。
-    /// - 精度は常に FP32 strict の tiled 経路。`gemm_precision()` が TF32 系の opt-in のときの Tape 側とは対象外。
-    /// - 検査: rank・groups・`k_g`・`P`・長さ・`i32` 上限・転置の grid.y 上限は最初の起動より前に済ませる
+    ///   積和は同じ k 順・同じ乗数の fma、`+ bias` は Tape の `ew_add_f32` と同じ IEEE 加算、Relu の式も同一、
+    ///   転置は丸めのないコピー。未確認点は、ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で
+    ///   Classic 構造の epilogue 版と bit 一致するか（`Linear` の常駐 forward と同じ前提）で、実機での確認は #4509。
+    /// - 精度は常に FP32 strict の tiled 経路（`linear_forward_device` と同じ）。`gemm_precision()` が TF32 系の
+    ///   opt-in のときの Tape 側（per-batch TF32）とは bit 一致の対象外。
+    /// - 検査: rank・groups・`k_g`・`P`・長さ（等値）・`i32` 上限・転置の grid.y 上限は最初の起動より前に済ませる
     ///   （途中失敗で一部だけ書かない）。CUDA Graph capture 中は拒否する
     ///   （ワークスペースのアドレスを Graph へ焼き込む設計は未対応。#4503 の backward も同じ理由で拒否する）。
     pub(crate) fn launch_conv2d_forward(

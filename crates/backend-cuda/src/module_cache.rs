@@ -14,7 +14,7 @@
 //!
 //! # 縮退方針
 //!
-//! 本キャッシュは純粋な最適化。ロック取得失敗（[`CudaError::ModuleCacheUnavailable`]。`Mutex` poison）でも
+//! 本キャッシュは純粋な最適化。ロック取得失敗（[`CudaError::ModuleCacheUnavailable`]。`Mutex` poison。臨界区間自体は `unwrap`/`expect` を持たず通常到達しない）でも
 //! 呼び出し元はキャッシュなしの直接コンパイルへフォールバックすればよい。数値正しさはディスクキャッシュの
 //! ソース全文照合（`nvrtc.rs::load_cache_entry`）と NVRTC 直コンパイルで独立に保たれ、誤った PTX は実行されない。
 
