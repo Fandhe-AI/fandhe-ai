@@ -6,12 +6,16 @@
 //!   遅延初期化（`CudaBackendOps::device_handle` → `CudaDevice::new` と `CudaGemm::new` を呼び出しごとに都度構築
 //!   する設計）で、(p1) デバイス・コンテキスト生成／(p2) NVRTC source→PTX ×8／(p3) driver
 //!   `load_module`/`load_function`（PTX→SASS JIT）×8／(p4) 実 GEMM 実行を個別計測する。8 カーネルは
-//!   [`crate::gemm::kernel_specs`] から取り、GB10（sm_121）を想定して WMMA TF32 3 本もコンパイル成功を前提とする。
+//!   [`crate::gemm::kernel_specs`] から取る（naive f32/f16・tiled f32/f16・tiled_bias_act_f32 の 5 本は
+//!   `?` 早期 return、WMMA TF32 基本/opt/staged の 3 本は本番では失敗を `Option` へ退避するが、ここでは
+//!   GB10〈sm_121〉を想定して本番同様の非致命扱いはせずコンパイル成功を前提とする。`#[ignore]` のため
+//!   実機到達不能な環境ではこの前提自体が検証されない）。
 //! - JIT キャッシュは単一条件: 子プロセス分離はせず、アンビエントな `CUDA_CACHE_PATH`（実質ウォーム）1 条件のみを
-//!   計測する（cold 条件の厳密分離はスコープ外。追跡: #926）。同一プロセスの `CudaDevice::new(0)` 反復は primary
+//!   計測する（ドライバ側 JIT キャッシュの cold 条件の厳密分離はスコープ外）。同一プロセスの `CudaDevice::new(0)` 反復は primary
 //!   context と driver JIT 結果を共有するため、`gemm_new_secs` と 2 回目以降の `load_secs`（(p3)）は
 //!   ウォーム計測になり、§6 の実測値は「コールドプロセス初回」の上界ではなく下界として扱う。
-//! - `--test-threads=1` 必須: 3 テストは同じ `CudaDevice::new(0)` を使い、並行実行すると計測区間が競合して値が歪む
+//! - `--test-threads=1` 必須: 3 テスト（`init_cost_diag_phase_breakdown`・
+//!   `init_cost_diag_e2e_matches_framework_compare_shape`・`init_cost_diag_reused_handle_steady_state_reference`）は同じ `CudaDevice::new(0)` を使い、並行実行すると計測区間が競合して値が歪む
 //!   （実行コマンドは `docs/perf/cuda-tape-init-cost-diagnosis.md` §5.3）。`#[test]` は実行成功のみを検証し、
 //!   タイミング値への `assert!` はしない（flaky 化の回避）。
 

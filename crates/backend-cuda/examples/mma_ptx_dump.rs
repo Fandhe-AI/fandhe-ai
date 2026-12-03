@@ -13,8 +13,10 @@
 //! 動的 SMEM 変種は実機の構文検証が未了で、本番起動側の opt-in 結線
 //! （`CudaFunction::set_attribute`・`shared_mem_bytes`）も未実装（追跡: #804）。
 //!
-//! `internal-diagnostics` feature（既定 off）を要求する。feature なしでもビルドが成立する
-//! no-op main を持つため `required-features` は使わず、ファイル内を
+//! `internal-diagnostics` feature（既定 off）を要求する。使う `fandhe_ai_backend_cuda::diagnostics::*`
+//! は非公開 `mod kernels_mma`／`mod swizzle` への薄い診断用ラッパーで、既定ビルドの公開 API 面
+//! （`facade`）には出さない契約（`lib.rs::diagnostics` モジュール冒頭コメント参照）。feature なしでも
+//! ビルドが成立する no-op main を持つため `required-features` は使わず、ファイル内を
 //! `#[cfg(feature = "internal-diagnostics")]`／`#[cfg(not(...))]` で分岐する。
 //!
 //! ```sh
@@ -23,8 +25,10 @@
 //! ```
 //!
 //! CUDA・NVRTC 非搭載環境では、初期化・コンパイル失敗の時点で理由を表示し非 0 終了する
-//! （実機での手動実行が前提のため `--allow-missing-driver` は設けない）。`arch` は接続中の
-//! デバイスの `arch()` をそのまま使う。
+//! （実機での手動実行が前提のため `--allow-missing-driver` は設けない）。`mma.sync` 経路は
+//! cc<8.0 では利用できず（`kernels_mma.rs` 冒頭コメント参照）、NVRTC コンパイル自体は実行元の
+//! compute capability に依存しないが、生成 PTX の命令セットは `arch` に従うため、`arch` は
+//! 接続中のデバイスの `arch()` をそのまま使う。
 
 #[cfg(feature = "internal-diagnostics")]
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, compile_ptx, diagnostics};
@@ -79,7 +83,7 @@ fn sm_arch_string(device: &CudaDevice) -> String {
 /// なってしまう）。
 /// `out_path` に PTX テキストを書き出す。`std::fs::write` は symlink でも無条件 truncate
 /// し、`--out-dir` 配下の symlink 経由で任意ファイルを破壊できるため、
-/// `OpenOptions::create_new(true)` で既存パス（symlink 含む）への書き込みを構造的に防ぐ。
+/// `OpenOptions::create_new(true)` で既存パス（symlink 含む）を `AlreadyExists` で失敗させ、上書きを構造的に防ぐ。
 /// ファイル名は呼び出し元が固定名（`mma_f16_base.ptx` 等）のみを渡し、外部入力から合成しない。
 #[cfg(feature = "internal-diagnostics")]
 fn dump_ptx(

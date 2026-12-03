@@ -6,7 +6,7 @@
 //!
 //! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を再利用し判定ロジックを複製
 //! しない。`gemm_mma_tf32.rs` の本経路固有の整列・グリッド上限・K タイル添字上限検証
-//! （`validate_mma_tf32_alignment`／`_grid_bounds`／`_k_bound`）・グリッド計算
+//! （`validate_mma_tf32_alignment`／`validate_mma_tf32_grid_bounds`／`validate_mma_tf32_k_bound`）・グリッド計算
 //! （`mma_tf32_launch_config`）・起動本体（`launch_mma_tf32_family`）も、タイル構成の完全
 //! エイリアス（`kernels_mma_tf32x3.rs` 冒頭コメント「タイル構成のエイリアス」）を根拠に再利用する。
 //! compute capability ゲートは `gemm_mma.rs::check_min_compute_capability` を再利用する。

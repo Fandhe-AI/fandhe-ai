@@ -13,7 +13,7 @@
 //! `assert_eq!(loaded.kernel_ptx, ptx_src, ...)` は決定的なキャッシュ正当性の検証であり維持する。
 //!
 //! - 未結線（スコープ外。追跡: C-4 #511）: 本番 GEMM 経路（`gemm_auto.rs::CudaGemmAuto::run_f16`）へのキャッシュ結線は
-//!   未実装のため、キャッシュ I/O プリミティブを [`jit_cache_regression_tests::get_or_compile`] と同型の直叩きで計測する。
+//!   未実装のため、キャッシュ I/O プリミティブを [`jit_cache_regression_tests::get_or_compile`] と同型の直叩きで計測する（本番経路での実効果は結線後の再計測事項）。
 //! - 実プロダクションカーネルソース 1 種類: `kernels_mma::RenderedMmaKernel` は生ソース文字列を `kernels_mma` 外へ
 //!   返さず shape 特化ソースを取得できないため、[`jit_cache_regression_tests::sample_source`] と同じ既定構成の
 //!   [`crate::kernels_mma::mma_f16_source`] を共通に使い、`descriptor`（[`super::CudaKernelDescriptor`]）の

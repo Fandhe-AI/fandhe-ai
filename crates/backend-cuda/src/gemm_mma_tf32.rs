@@ -95,7 +95,7 @@ impl CudaMmaTf32Gemm {
     ///
     /// 検証順序（`gemm_mma.rs::CudaMmaGemm::run_f16` と同一設計）: `validate_gemm_dims`
     /// （i32 積ガード含む）を常に先行 → no-op 形状（`m==0 || n==0 || k==0`）の早期 return →
-    /// 本経路固有の `validate_mma_tf32_alignment`／`_grid_bounds`／`_k_bound`。整列・上限検証を
+    /// 本経路固有の `validate_mma_tf32_alignment`／`validate_mma_tf32_grid_bounds`／`validate_mma_tf32_k_bound`。整列・上限検証を
     /// no-op 判定より後に置くのは、起動しない形状まで誤って拒否しないため。
     ///
     /// ゼロ次元形状の契約: `m==0 || n==0` は起動なしで `Ok(空 Vec)`、`k==0` は起動なしで

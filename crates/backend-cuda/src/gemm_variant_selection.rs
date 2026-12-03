@@ -8,7 +8,7 @@
 //!   `CudaGemm` にフィールドも追加しない。
 //! - SplitK は診断専用: GB10 実機で REQ-2 複合判定 FAIL。原因は split-K の演算順序と CPU 参照実装の丸め方式の
 //!   非両立で、tolerance・参照実装の変更は承認必須のため是正不能（`gemm_variant.rs` 冒頭「SplitK 撤退の判断」
-//!   参照）。[`gemm_variant::select_f32_gemm_variant`] は SplitK を返さない。カーネル自体は誤りではないため、
+//!   参照）。`gemm_variant::select_f32_gemm_variant` は SplitK を返さない。カーネル自体は誤りではないため、
 //!   spec 側の parity 契約再検討（`out-of-scope-tracking.md`・#1100）に備え
 //!   [`CudaGemmF32VariantSelection::run_split_k_forced`]（ヒューリスティックを経由せず明示起動）で到達可能にする。
 //! - `new`: `CudaGemm::new`（本番既定）を 1 つ保持し、DoubleBuffer 用 1 個・SplitK 用 2 個のカーネル
@@ -241,7 +241,7 @@ impl CudaGemmF32VariantSelection {
 
     /// [`GemmVariantKind::SplitK`] 経路を、選択ヒューリスティックを経由
     /// せず明示的な `num_splits` で起動する診断専用エントリ（イシュー
-    /// #1100。本ファイル冒頭「SplitK の位置づけ」参照）。`run_f32` からは
+    /// #1100。本ファイル冒頭「SplitK は診断専用」参照）。`run_f32` からは
     /// 到達しない SplitK カーネル自体の数値・決定性検証（`tests/
     /// gemm_f32_variants.rs`）・spec 側の parity 契約再検討に備えた足場
     /// として公開する。`num_splits` の cap 検査（`gemm_variant::

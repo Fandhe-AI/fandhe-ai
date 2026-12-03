@@ -16,7 +16,7 @@
 //! `out_shape` で末尾軸から剥がして各軸座標 `c` を得て、空間軸（`a >= rank - spatial_rank`）なら
 //! `src_c = (c * in_shape[a]) / out_shape[a]`（整数除算。ゼロ除算はホスト側 `interpolate_out_shape` が
 //! 事前拒否済み）・そうでなければ `src_c = c` として `in_strides` へ畳み込み読み出し位置を得る。
-//! `src_c` は数学的に範囲内だが、縦深防御として `min(src_c, in_shape[a]-1)` を取る。
+//! `src_c` は数学的に `[0, in_shape[a])` の範囲内だが、REQ-8 の縦深防御として `min(src_c, in_shape[a]-1)` を取る。
 //!
 //! # REQ-8（カーネル境界検査規約）
 //!
