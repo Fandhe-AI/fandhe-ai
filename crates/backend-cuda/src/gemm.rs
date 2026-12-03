@@ -2760,38 +2760,24 @@ impl CudaGemm {
         Ok(gemm)
     }
 
-    /// `device` 上で、`run_wmma_tf32` の 3 段選択（staged→opt→basic）を
-    /// **opt 版に強制**したハンドルを構築する（イシュー #994）。
-    ///
-    /// 呼び出し元は `examples/wmma_tolerance_probe.rs` の
-    /// `--tf32-kernel opt`（`internal-diagnostics` feature 限定）のみ。
-    /// `docs/perf/cuda-tensor-core-tolerance-evaluation.md` §2.1 の TF32
-    /// 実測は TASK-11.1c 時点の基本版カーネルを対象としており、
-    /// TASK-11.1d（#63）で追加された opt 版（`Self::wmma_tf32_opt`）は
-    /// 未計測だった。本コンストラクタは `run_wmma_tf32` の 3 段選択から
-    /// staged 経路を除外することで、公開 API を経由しつつ常に opt 版が
-    /// 選ばれる状態を作る（`new_without_tf32_staged_swizzle`・
-    /// `new_with_tf32_staged_swizzle` と同じ「`new` で通常構築した後に
+    /// `device` 上で、`run_wmma_tf32` の 3 段選択（staged→opt→basic）を**opt 版に強制**したハンドルを構築する。
+    /// 呼び出し元は `examples/wmma_tolerance_probe.rs` の `--tf32-kernel opt`（`internal-diagnostics` feature 限定）のみ。
+    /// staged 経路を除外することで、公開 API を経由しつつ常に opt 版（`Self::wmma_tf32_opt`）が選ばれる状態を作る
+    /// （`new_without_tf32_staged_swizzle`・`new_with_tf32_staged_swizzle` と同じ「`new` で通常構築した後に
     /// スロットを差し替える」設計）。
     ///
-    /// 手順: [`new`](Self::new) で通常構築した後、`wmma_tf32_staged`／
-    /// `wmma_tf32_staged_swizzle`／`wmma_tf32_staged_swizzle_group_width`
-    /// を `None` に、`wmma_tf32_staged_error`／
+    /// 手順: [`new`](Self::new) で通常構築した後、`wmma_tf32_staged`／`wmma_tf32_staged_swizzle`／
+    /// `wmma_tf32_staged_swizzle_group_width` を `None` に、`wmma_tf32_staged_error`／
     /// `wmma_tf32_staged_swizzle_error` を診断専用の理由文字列に差し替える
-    /// （`tf32_kernel_availability_header` が理由付きで `staged=no (…)` を
-    /// 表示できるようにする）。`run_wmma_tf32` は staged が `None` のため
-    /// 常に opt 分岐（`self.wmma_tf32_opt.as_ref()`）へ進む。
+    /// （`tf32_kernel_availability_header` が理由付きで `staged=no (…)` を表示できる）。
+    /// `run_wmma_tf32` は staged が `None` のため常に opt 分岐（`self.wmma_tf32_opt.as_ref()`）へ進む。
     ///
-    /// **fail-closed（A/A 誤認防止）**: `wmma_tf32_opt.is_none()`
-    /// （opt 版がこの device でコンパイル・ロードに失敗している）場合は
-    /// `basic` へ黙ってフォールバックせず `CudaError::WmmaUnavailable` を
-    /// 返す。黙って `Ok` を返すと「opt 版を計測したつもりが実際は basic を
-    /// 計測していた」誤認を招く（`new_with_tf32_staged_swizzle`
-    /// ドキュメンテーションコメント「A/A 誤認」節と同じ判断）。
+    /// **fail-closed（A/A 誤認防止）**: `wmma_tf32_opt.is_none()`（opt 版のコンパイル・ロード失敗）の場合は
+    /// `basic` へ黙ってフォールバックせず `CudaError::WmmaUnavailable` を返す
+    /// （opt を計測したつもりで basic を計測する誤認を防ぐ。`new_with_tf32_staged_swizzle` の「A/A 誤認」節と同じ判断）。
     ///
     /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**
-    /// （REQ-11「明示切替 API を公開面に置かない」を維持するため。既定
-    /// ビルドの公開 API 面は変更しない）。
+    /// （REQ-11「明示切替 API を公開面に置かない」を維持し、既定ビルドの公開 API 面は変更しない）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn new_tf32_opt_only(device: &CudaDevice) -> Result<Self, CudaError> {
         let mut gemm = Self::new(device)?;
@@ -2818,28 +2804,19 @@ impl CudaGemm {
         Ok(gemm)
     }
 
-    /// `device` 上で、`run_wmma_tf32` の 3 段選択を**基本版（`wmma_tf32`）に
-    /// 強制**したハンドルを構築する（イシュー #994。
-    /// [`new_tf32_opt_only`](Self::new_tf32_opt_only) の basic 版）。
+    /// `device` 上で、`run_wmma_tf32` の 3 段選択を**基本版（`wmma_tf32`）に強制**したハンドルを構築する
+    /// （[`new_tf32_opt_only`](Self::new_tf32_opt_only) の basic 版）。呼び出し元は
+    /// `examples/wmma_tolerance_probe.rs` の `--tf32-kernel basic`（`internal-diagnostics` feature 限定）のみ。
     ///
-    /// 呼び出し元は `examples/wmma_tolerance_probe.rs` の
-    /// `--tf32-kernel basic`（`internal-diagnostics` feature 限定）のみ。
+    /// 手順: staged 系スロット（`wmma_tf32_staged`／`wmma_tf32_staged_swizzle`／
+    /// `wmma_tf32_staged_swizzle_group_width`）を無効化し、さらに `wmma_tf32_opt` を `None`・
+    /// `wmma_tf32_opt_error` を診断専用の理由文字列に差し替える。`run_wmma_tf32` は staged・opt がいずれも
+    /// `None` のため常に basic 分岐（`self.wmma_tf32.as_ref()`）へ進む。
     ///
-    /// 手順: staged 系スロット（`wmma_tf32_staged`／
-    /// `wmma_tf32_staged_swizzle`／`wmma_tf32_staged_swizzle_group_width`）
-    /// を無効化したうえで、さらに `wmma_tf32_opt` を `None`・
-    /// `wmma_tf32_opt_error` を診断専用の理由文字列に差し替える。
-    /// `run_wmma_tf32` は staged・opt がいずれも `None` のため常に basic
-    /// 分岐（`self.wmma_tf32.as_ref()`）へ進む。
+    /// **fail-closed（A/A 誤認防止）**: `wmma_tf32.is_none()`（基本版カーネル自体が使用不能）の場合は
+    /// `CudaError::WmmaUnavailable` を返す（basic を計測するつもりで何も実行できない状態を静かに通さない）。
     ///
-    /// **fail-closed（A/A 誤認防止）**: `wmma_tf32.is_none()`（基本版
-    /// カーネル自体がこの device で使用不能）の場合は `CudaError::
-    /// WmmaUnavailable` を返す（[`new_tf32_opt_only`](Self::new_tf32_opt_only)
-    /// と同じ判断。basic を計測するつもりで実は何も実行できない状態を
-    /// 静かに通さない）。
-    ///
-    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**
-    /// （[`new_tf32_opt_only`](Self::new_tf32_opt_only) と同じ理由）。
+    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**。
     #[cfg(feature = "internal-diagnostics")]
     pub fn new_tf32_basic_only(device: &CudaDevice) -> Result<Self, CudaError> {
         let mut gemm = Self::new(device)?;
@@ -2873,7 +2850,7 @@ impl CudaGemm {
     /// ホスト側形状検証（`validate_gemm_dims`）を先行させた後、
     /// 16x16 ブロック・`div_ceil` グリッドで `Self::run_f32_kernel` を呼ぶ
     /// （PoC-v2-3 `run_f32` を踏襲。計測用 `Duration` は返さない。
-    /// モジュールコメント「PoC からの変更点」参照）。
+    /// モジュールコメント「PoC との違い」参照）。
     pub fn run_naive_f32(
         &self,
         a: &[f32],
@@ -2909,31 +2886,18 @@ impl CudaGemm {
     }
 
     /// tiled f32 経路 3 入口（[`Self::run_tiled_f32`]／[`Self::launch_tiled_f32`]／
-    /// [`Self::launch_tiled_f32_resident`]）が共通で使うカーネル選択
-    /// （イシュー #1137）。[`tiled_f32_kernel_kind`]（純粋関数）の判定を
-    /// `self.tiled_pipeline` の実体（`Option<TiledPipelineFunction>`）と
-    /// 突き合わせ、`&CudaFunction` と対応する `LaunchConfig` の組を返す。
+    /// [`Self::launch_tiled_f32_resident`]）が共通で使うカーネル選択。[`tiled_f32_kernel_kind`]（純粋関数）の
+    /// 判定を `self.tiled_pipeline` の実体と突き合わせ、`&CudaFunction` と対応する `LaunchConfig` の組を返す。
     ///
-    /// `self.tiled_pipeline` は `Self::new` で `self.stream` と同じ
-    /// `CudaDevice` に対してコンパイルされる（[`compile_tiled_pipeline`]
-    /// 参照）ため、[`Self::launch_tiled_pipeline_f32`]（外部から任意の
-    /// `TiledPipelineFunction` を受け取る公開 API）と異なり、本メソッドは
-    /// context 一致検証を行わない（常に self 由来で自己無矛盾）。
+    /// `self.tiled_pipeline` は `Self::new` で `self.stream` と同じ `CudaDevice` に対してコンパイルされる
+    /// （[`compile_tiled_pipeline`] 参照）ため、外部から任意のハンドルを受け取る
+    /// [`Self::launch_tiled_pipeline_f32`] と異なり context 一致検証を行わない（常に self 由来）。
     ///
-    /// `tiled_f32_kernel_kind` が `Pipeline` を返す場合は
-    /// `pipeline_available` 引数（`self.tiled_pipeline.is_some()`）が
-    /// 真であることが判定条件に含まれるため、通常経路では
-    /// `self.tiled_pipeline` は必ず `Some` になる。ただし本番経路で
-    /// `unwrap`/`expect` によるパニックを避ける規約
-    /// （`.claude/rules/coding-rust.md`「エラーは型付きエラーとし、
-    /// 本番経路で `unwrap()` / `expect()` を使わない」）に従い、
-    /// `None` の場合も `if let` で fail-closed に classic 版へ
-    /// フォールバックする（codex-review P1 指摘・PR #1164。理論上
-    /// 到達しない防御的分岐であり、`tiled_f32_kernel_kind` 自体の契約は
-    /// 変えない）。
+    /// `Pipeline` 判定には `self.tiled_pipeline.is_some()` が含まれるため通常は必ず `Some` だが、本番経路で
+    /// `unwrap`/`expect` を避ける規約（`.claude/rules/coding-rust.md`）に従い、`None` でも `if let` で
+    /// fail-closed に classic 版へフォールバックする（理論上到達しない防御的分岐）。
     ///
-    /// `a_offset`（要素単位。[`tiled_f32_kernel_kind`] 参照）は
-    /// [`Self::launch_tiled_f32_resident`] のみ非 0 を渡しうる。
+    /// `a_offset`（要素単位。[`tiled_f32_kernel_kind`] 参照）は [`Self::launch_tiled_f32_resident`] のみ非 0 を渡しうる。
     fn select_tiled_f32_kernel(
         &self,
         a_offset: usize,
@@ -2954,37 +2918,23 @@ impl CudaGemm {
         }
     }
 
-    /// [`Self::select_tiled_f32_kernel`] が `Pipeline` と判定した形状
-    /// （＝`self.tiled_pipeline` が `Some`）に対して、第 1 スロット
-    /// （既定では常に 64×64。`new_with_tiled_pipeline_128x64` 診断経由
-    /// では 128×64 に差し替わっている——`tiled_pipeline_128x64` フィールド
-    /// のドキュメンテーションコメント「診断専用の
-    /// `new_with_tiled_pipeline_128x64`」参照）と第 2 スロット（128×64。
-    /// [`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`] が `true` の場合のみ
-    /// 追加コンパイル）のどちらを実際に起動するかを 1 箇所で決める
-    /// （イシュー #1344・codex-review P2 指摘・PR #1385）。
+    /// [`Self::select_tiled_f32_kernel`] が `Pipeline` と判定した形状（＝`self.tiled_pipeline` が `Some`）に対して、
+    /// 第 1 スロット（既定では常に 64×64。`new_with_tiled_pipeline_128x64` 診断経由では 128×64 に差し替わる。
+    /// `tiled_pipeline_128x64` フィールドのドキュメンテーションコメント参照）と第 2 スロット（128×64。
+    /// [`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`] が `true` の場合のみ追加コンパイル）のどちらを起動するかを
+    /// 1 箇所で決める。
     ///
-    /// **`tiled_pipeline_tile_for`（照会 API）との整合**: 従来
-    /// `select_tiled_f32_kernel` と `tiled_pipeline_tile_for` はそれぞれ
-    /// 独立に `tiled_pipeline_tile_kind(self.tiled_pipeline_128x64.is_some(),
-    /// n, k)` を呼んでいたため、`new_with_tiled_pipeline_128x64` 経由
-    /// （第 1 スロット自体が 128×64 へ差し替わっている）で N/K が
-    /// `TILED_PIPELINE_128X64_MIN_N`/`_MIN_K` 未満の形状（例:
-    /// N=K=512）を照会すると、`tiled_pipeline_tile_kind` は閾値未達
-    /// として `Bm64Bn64` を返す一方、`select_tiled_f32_kernel` は
-    /// `func64`（＝差し替え後の実体は 128×64 ハンドル）をそのまま使う
-    /// ため実際には 128×64 が起動される、という不一致があった。本
-    /// メソッドへ選択ロジックを一本化し、`tiled_pipeline_tile_for` は
-    /// 本メソッドが返したハンドル自身の `tile()` タグ（＝実際に起動
-    /// されるハンドルの真の構成）を返すことで、照会結果と実起動が
-    /// 常に一致することを保証する。
+    /// **`tiled_pipeline_tile_for`（照会 API）との整合**: 選択ロジックを本メソッドへ一本化し、
+    /// `tiled_pipeline_tile_for` は本メソッドが返したハンドル自身の `tile()` タグ（実際に起動されるハンドルの
+    /// 真の構成）を返す。閾値判定を別々に持つと、第 1 スロットが 128×64 へ差し替わった診断インスタンスで
+    /// 閾値未満の形状を照会したとき、照会結果（`Bm64Bn64`）と実起動（128×64）が食い違うため。
     fn select_tiled_pipeline_handle<'a>(
         &'a self,
         func64: &'a TiledPipelineFunction,
         n: u32,
         k: u32,
     ) -> &'a TiledPipelineFunction {
-        // イシュー #1344: `tiled_pipeline` が既に Pipeline 側と判定
+        // `tiled_pipeline` が既に Pipeline 側と判定
         // された形状に対して、第 2 スロット（128×64）が利用可能かつ
         // 閾値条件を満たす場合のみそちらへ分岐する。第 2 スロットが
         // `None` になるのは `TILED_PIPELINE_128X64_PRODUCTION_ENABLED`
@@ -3011,39 +2961,26 @@ impl CudaGemm {
         }
     }
 
-    /// `select_tiled_f32_kernel` の判定結果のみを、実際の起動を
-    /// 伴わずに照会する（テスト・ベンチ・診断が事前に分岐先を確認できる
-    /// ようにするための公開 API。`wmma_tf32_opt_available` と同じ理由）。
-    /// `run_tiled_f32`／`launch_tiled_f32`（常にオフセット 0 の全体
-    /// バッファ）の分岐先照会用のため `a_offset` 引数は取らない
-    /// （`internal-diagnostics` feature 限定。`TiledF32Kernel` 冒頭
-    /// ドキュメンテーションコメント「公開範囲」参照。codex-review P1
-    /// 指摘・PR #1164）。
+    /// `select_tiled_f32_kernel` の判定結果のみを、実際の起動を伴わずに照会する（テスト・ベンチ・診断が
+    /// 事前に分岐先を確認できるようにする公開 API。`wmma_tf32_opt_available` と同じ理由）。
+    /// `run_tiled_f32`／`launch_tiled_f32`（常にオフセット 0 の全体バッファ）の分岐先照会用のため
+    /// `a_offset` 引数は取らない（`internal-diagnostics` feature 限定。`TiledF32Kernel` 冒頭
+    /// ドキュメンテーションコメント「公開範囲」参照）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn tiled_f32_kernel_for(&self, n: u32, k: u32) -> TiledF32Kernel {
         tiled_f32_kernel_kind(self.tiled_pipeline.is_some(), 0, n, k)
     }
 
-    /// `Self::select_tiled_f32_kernel` が実際に選ぶタイル構成
-    /// （[`TiledPipelineTile`]）を、起動を伴わずに照会する（イシュー
-    /// #1344。`tiled_f32_kernel_for` の一段詳細版——`Pipeline` と判定
-    /// された場合に 64×64／128×64 のどちらへ分岐するかまで返す）。
-    /// `TiledF32Kernel::Classic` と判定される形状では `None` を返す
-    /// （`a_offset` は常に 0 の入口〈`run_tiled_f32`／`launch_tiled_f32`〉
-    /// 向けの照会のため引数に取らない。`tiled_f32_kernel_for` と同じ
-    /// 理由。`tiled_pipeline_tile_kind` が M 軸の閾値を持たないため本
-    /// メソッドも `m` を取らない）。
+    /// `Self::select_tiled_f32_kernel` が実際に選ぶタイル構成（[`TiledPipelineTile`]）を、起動を伴わずに照会する
+    /// （`tiled_f32_kernel_for` の一段詳細版。`Pipeline` と判定された場合に 64×64／128×64 のどちらへ
+    /// 分岐するかまで返す）。`TiledF32Kernel::Classic` と判定される形状では `None`。
+    /// `a_offset` は常に 0 の入口向けの照会のため取らず、`tiled_pipeline_tile_kind` が M 軸の閾値を持たないため `m` も取らない。
     ///
-    /// **実起動との整合（codex-review P2 指摘・PR #1385）**: `Pipeline`
-    /// と判定された場合の分岐先は、`select_tiled_f32_kernel` と同じ
-    /// `Self::select_tiled_pipeline_handle` を呼んで得たハンドル自身の
-    /// `tile()` タグを返す（閾値を独立に再計算しない）。これにより、
-    /// `new_with_tiled_pipeline_128x64`（第 1 スロット自体が 128×64 へ
-    /// 差し替わっている診断インスタンス）に対して閾値未満の形状
-    /// （例: N=K=512）を照会しても、実際に起動されるハンドル（この
-    /// 場合は差し替え後の 128×64）と一致した結果を返す
-    /// （`select_tiled_pipeline_handle` のドキュメンテーションコメント
-    /// 「`tiled_pipeline_tile_for`（照会 API）との整合」参照）。
+    /// **実起動との整合**: `Pipeline` 判定時は、`select_tiled_f32_kernel` と同じ
+    /// `Self::select_tiled_pipeline_handle` が返すハンドル自身の `tile()` タグを返す（閾値を独立に再計算しない）。
+    /// `new_with_tiled_pipeline_128x64`（第 1 スロット自体が 128×64 へ差し替わった診断インスタンス）に
+    /// 閾値未満の形状を照会しても、実際に起動されるハンドルと一致する
+    /// （`select_tiled_pipeline_handle` のドキュメンテーションコメント「`tiled_pipeline_tile_for`（照会 API）との整合」参照）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn tiled_pipeline_tile_for(&self, n: u32, k: u32) -> Option<TiledPipelineTile> {
         match self.tiled_f32_kernel_for(n, k) {
@@ -3063,14 +3000,11 @@ impl CudaGemm {
         }
     }
 
-    /// `Self::tiled_pipeline_128x64` スロット（第 2 スロット。
-    /// `TILED_PIPELINE_128X64_PRODUCTION_ENABLED` が `true` の場合の
-    /// み `Self::new` が追加コンパイルする）が実際にコンパイル済みかを
-    /// 返す（`tiled_pipeline_available` の 128×64 版。イシュー #1344・
-    /// codex-review P2 指摘・PR #1385。テストが「本番結線が有効か」
-    /// （＝閾値以上の形状で 128×64 を選びうる環境か）と「選択ロジック
-    /// 自体が壊れているか」を区別できるようにするための可観測点。
-    /// `internal-diagnostics` feature 限定）。
+    /// `Self::tiled_pipeline_128x64` スロット（第 2 スロット。`TILED_PIPELINE_128X64_PRODUCTION_ENABLED` が
+    /// `true` の場合のみ `Self::new` が追加コンパイルする）が実際にコンパイル済みかを返す
+    /// （`tiled_pipeline_available` の 128×64 版）。テストが「本番結線が有効か」（閾値以上の形状で 128×64 を
+    /// 選びうる環境か）と「選択ロジック自体が壊れているか」を区別するための可観測点
+    /// （`internal-diagnostics` feature 限定）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn tiled_pipeline_128x64_available(&self) -> bool {
         self.tiled_pipeline_128x64.is_some()
@@ -3081,7 +3015,7 @@ impl CudaGemm {
     /// ホスト側形状検証は naive 版と同じ `validate_gemm_dims` に加え、
     /// tiled カーネル固有のタイルインデックス算術を保護する
     /// `validate_tiled_k_bound` を経由する（モジュールコメント
-    /// 「PoC からの変更点」3 参照）。イシュー #1032 のレジスタブロッキング
+    /// 「PoC との違い」2 参照）。レジスタブロッキング
     /// 刷新版カーネル（`kernels::TILED_F32`）を既定とし、cp.async 16
     /// バイト整列形状（`n % 4 == 0 && k % 4 == 0`）かつ `new` 時のコン
     /// パイルに成功している場合は cp.async 3 stage パイプライン版
@@ -3105,50 +3039,26 @@ impl CudaGemm {
         self.run_f32_kernel(func, a, b, m, n, k, cfg)
     }
 
-    /// バッチ GEMM（`ops.rs::CudaBackendOps::gemm_batched_fp32_strict_impl`
-    /// が呼ぶ本体。イシュー #1716）: `a`（`batch * m * k` 要素・行優先の
-    /// `[batch, m, k]` 連結バッファ）・`b`（`batch * k * n` 要素・
-    /// `[batch, k, n]`）から、各バッチ `i` について `C_i = A_i @ B_i` を
-    /// 計算し `[batch, m, n]` の連結出力を返す「バッチループ方式」
-    /// （`gridDim.z` によるバッチ化カーネルではない。#1716 実装計画 §8
-    /// スコープ外）。
+    /// バッチ GEMM（`ops.rs::CudaBackendOps::gemm_batched_fp32_strict_impl` が呼ぶ本体）: `a`（`[batch, m, k]`）・
+    /// `b`（`[batch, k, n]`）の連結バッファから各バッチ `i` の `C_i = A_i @ B_i` を計算し、`[batch, m, n]` の
+    /// 連結出力を返す「バッチループ方式」（`gridDim.z` によるバッチ化カーネルではない）。
     ///
     /// # 数値契約（bit 同一）
     ///
-    /// A・B を [`Self::upload_h2d_new`] で 1 回ずつ H2D し、出力を
-    /// [`crate::pool::CudaAllocator::alloc_uninit_f32`] で 1 本だけ確保
-    /// したうえで、各バッチを [`Self::launch_tiled_f32_resident`]
-    /// （既存の検証済み起動・カーネル選択をそのまま再利用。新規
-    /// `unsafe` は追加しない）で起動する。[`select_tiled_f32_kernel`]
-    /// の cp.async パイプライン版選択は `a_offset % 4 == 0`（本メソッドの
-    /// 呼び出しパターンでは `a_offset = i * m * k`）と
-    /// `n % 4 == 0 && k % 4 == 0`（`tiled_pipeline_alignment_ok`）の両方
-    /// を要求する。後者が成立する形状では `k % 4 == 0` から
-    /// `i * m * k` も `i * k * n` も 4 の倍数になる（`n` 側の条件には
-    /// 依存しない）ため、整列形状では全バッチが per-batch（offset 0）と
-    /// 同じパイプライン版、非整列形状では全バッチが classic 版を選び、
-    /// per-batch 呼び出し（[`Self::run_tiled_f32`] をバッチ回数分呼ぶ
-    /// 既定合成実装。`fandhe_ai_tensor_core::gemm_batched_via_per_batch_gemm_fp32_strict`
-    /// が経由する経路）と**同一カーネル・同一累積順序**になる。これは
-    /// `gemm.rs` 内 `#[cfg(test)]`
-    /// （`tiled_f32_kernel_kind_is_uniform_across_batch_offsets_when_aligned`
-    /// 等）が固定する。
+    /// A・B を [`Self::upload_h2d_new`] で 1 回ずつ H2D し、出力を [`crate::pool::CudaAllocator::alloc_uninit_f32`] で
+    /// 1 本だけ確保して、各バッチを [`Self::launch_tiled_f32_resident`]（検証済み起動・カーネル選択を再利用。
+    /// 新規 `unsafe` なし）で起動する。[`select_tiled_f32_kernel`] の cp.async パイプライン版は `a_offset % 4 == 0`
+    /// （本メソッドでは `a_offset = i * m * k`）と `tiled_pipeline_alignment_ok`（`n % 4 == 0 && k % 4 == 0`）を要求し、
+    /// 後者が成立すれば `i * m * k` も `i * k * n` も 4 の倍数になる。よって整列形状では全バッチがパイプライン版、
+    /// 非整列形状では全バッチが classic 版を選び、per-batch 呼び出し（[`Self::run_tiled_f32`] の既定合成実装）と
+    /// **同一カーネル・同一累積順序**になる（`gemm.rs` 内 `#[cfg(test)]` が固定する）。
     ///
     /// # `alloc_uninit_f32` の適用根拠
     ///
-    /// 各バッチの起動は出力ビュー `[i*mn, (i+1)*mn)` の全 `m*n` 要素を
-    /// カーネル内の書き込みガード（`kernels.rs`／`kernels_tiled_pipeline*.rs`
-    /// の `if (row < m && col < n)` 相当。REQ-8）内で必ず書き切り、
-    /// バッチ間でビューが重複・欠落なくバッファを分割するため、確保直後
-    /// の未初期化領域は起動完了までに全て上書きされ露出しない
-    /// （`docs/backend-cuda-pool-allocator-decision.md` §「`alloc_uninit`
-    /// の適用」の確認済みケースに準じる。`run_f32_kernel` の同種コメント
-    /// 参照）。
+    /// 各バッチは出力ビュー `[i*mn, (i+1)*mn)` の全要素を書き込みガード（REQ-8）内で書き切り、ビューはバッファを
+    /// 重複・欠落なく分割するため、未初期化領域は露出しない（`docs/backend-cuda-pool-allocator-decision.md` 参照）。
     ///
-    /// 早期 return（driver 非接触。[`Self::run_f32_kernel`] の `m==0 ||
-    /// n==0`／`k==0` 契約とバッチ版として揃える）: `batch == 0 || m == 0
-    /// || n == 0` は空ベクタ、`k == 0` は `batch*m*n` 要素の全 0 ベクタを
-    /// 返す。
+    /// 早期 return（driver 非接触）: `batch == 0 || m == 0 || n == 0` は空ベクタ、`k == 0` は全 0 ベクタを返す。
     pub(crate) fn run_tiled_f32_batched(
         &self,
         a: &[f32],
@@ -3177,9 +3087,9 @@ impl CudaGemm {
             let b_dev = self.upload_h2d_new(b)?;
             let mut c_dev = self.allocator.alloc_uninit_f32(batch * mn)?;
 
-            // 途中の起動失敗でも先行バッチの完了を必ず待ってから drop するため、`?` でその場から
-            // 抜けず `Result` を保持する（PR #1841 Cursor Bugbot 指摘対応）。ループ本体は
-            // 常駐チェーンの MultiheadAttention（#4507）と共有する `launch_tiled_f32_batched_into`。
+            // 途中の起動失敗でも先行バッチの完了を必ず待ってから drop するため、`?` でその場から抜けず
+            // `Result` を保持する。ループ本体は常駐チェーンの MultiheadAttention と共有する
+            // `launch_tiled_f32_batched_into`。
             let a_arg = BasedArg::whole(&a_dev);
             let b_arg = BasedArg::whole(&b_dev);
             let launch_result = {
@@ -3210,27 +3120,23 @@ impl CudaGemm {
 
     /// 連結バッファ上のバッチ GEMM `c[i] = a[i] @ b[i]`（`i in 0..batch`）を、バッチごとの
     /// [`Self::launch_tiled_f32_resident`] 起動として積むだけで行う（H2D・D2H・同期なし）。ホスト版
-    /// [`Self::run_tiled_f32_batched`] と常駐チェーンの MultiheadAttention（#4507）が共有する。
-    /// 本関数に `unsafe` はない（起動は `launch_tiled_f32_resident` が担う）。
+    /// [`Self::run_tiled_f32_batched`] と常駐チェーンの MultiheadAttention が共有する。
     ///
-    /// `a`・`b` は [`BasedArg`]（確保先頭からの offset をビューと一体で保持する型。#4563。自己申告の offset を
-    /// 受けない）で、`a`・`b`・`c` は各ビューの先頭から `batch*m*k`・`batch*k*n`・`batch*m*n` 要素を
-    /// 等値で持たなければならない。Pipeline 対象形状（`tiled_pipeline_alignment_ok(n, k)`）で `a`・`b` の
-    /// base offset が 4 の倍数でないときは、起動前に [`CudaError::UnsupportedLaunchLayout`] で拒否する
-    /// （[`check_batched_base_alignment`]）。`c` は要素ごとのスカラー store のため整列を要しない。
-    /// `a`・`b` と `c` は別バッファでなければならない（カーネルの `__restrict__`）。実行時のポインタ比較は
-    /// 入れず（`device_ptr` は multi-stream mode でストリーム待ちを伴う）、借用規則と呼び出し元の確保方式
-    /// （ホスト版は新規確保、MHA はワークスペースの別スロット）で静的に保証する（監査記録 §23）。
-    /// 現在の呼び出し元はすべて base 0 を渡す。
+    /// `a`・`b` は [`BasedArg`]（確保先頭からの offset をビューと一体で保持する型）で、`a`・`b`・`c` は各ビューの
+    /// 先頭から `batch*m*k`・`batch*k*n`・`batch*m*n` 要素を等値で持たなければならない。Pipeline 対象形状
+    /// （`tiled_pipeline_alignment_ok(n, k)`）で `a`・`b` の base offset が 4 の倍数でないときは、起動前に
+    /// [`CudaError::UnsupportedLaunchLayout`] で拒否する（[`check_batched_base_alignment`]。`c` は
+    /// スカラー store のため整列不要）。`a`・`b` と `c` は別バッファでなければならない（カーネルの `__restrict__`）。
+    /// 実行時のポインタ比較は入れず（`device_ptr` は multi-stream mode でストリーム待ちを伴う）、借用規則と
+    /// 呼び出し元の確保方式で静的に保証する（監査記録 §23）。現在の呼び出し元はすべて base 0 を渡す。
     ///
-    /// 以下は従来どおり。[`validate_batched_gemm_dims`]・出力長の検査を再実行し、呼び出し元の事前検査に
-    /// 頼らない。`a_offset = i * m * k` を `select_tiled_f32_kernel` の cp.async
-    /// 整列判定へそのまま渡すため、ホスト版（同じ連結バッファ先頭からの起動）と同一カーネル・同一
-    /// 累積順序になる。`batch == 0 || m == 0 || n == 0` は何も起動せず `Ok`。`k == 0` は出力を全 0 に
-    /// する処理を呼び出し元が持つため、本関数は [`CudaError::InvalidShape`] で拒否する。
+    /// [`validate_batched_gemm_dims`]・出力長を再検査し、呼び出し元の事前検査に頼らない。`a_offset = i * m * k` を
+    /// `select_tiled_f32_kernel` の cp.async 整列判定へそのまま渡すため、ホスト版と同一カーネル・同一累積順序になる。
+    /// `batch == 0 || m == 0 || n == 0` は何も起動せず `Ok`。`k == 0` の全 0 化は呼び出し元が持つため
+    /// [`CudaError::InvalidShape`] で拒否する。本関数に `unsafe` はない。
     ///
-    /// 途中のバッチで起動が失敗すると、先行バッチは既にストリームに積まれている。呼び出し元は失敗時にも
-    /// 同期してからバッファを drop すること（use-after-free の防止。ホスト版はその規律を持つ）。
+    /// 途中のバッチで起動が失敗すると先行バッチは既にストリームに積まれているため、呼び出し元は失敗時にも
+    /// 同期してからバッファを drop すること（use-after-free の防止）。
     pub(crate) fn launch_tiled_f32_batched_into(
         &self,
         a: &BasedArg<'_>,
@@ -3286,7 +3192,7 @@ impl CudaGemm {
     /// （`kernels::TILED_F32`）へ強制した版。診断・A/B ベンチ
     /// （`examples/gemm_tiled_pipeline_bench.rs`）・bit 一致テスト
     /// （`tests/cpu_cuda_tiled_pipeline_parity.rs`）の base 側入口として使う
-    /// （イシュー #1137）。
+    /// 。
     #[cfg(feature = "internal-diagnostics")]
     pub fn run_tiled_f32_classic(
         &self,
@@ -3323,7 +3229,7 @@ impl CudaGemm {
         self.run_f16_kernel(&self.tiled_f16, a, b, m, n, k, TILED_BLOCK_DIM)
     }
 
-    /// イシュー #1033: `kernels_tiled_pipeline::tiled_pipeline_f32_source()`
+    /// `kernels_tiled_pipeline::tiled_pipeline_f32_source()`
     /// を実行する。[`Self::run_tiled_f32`] の**選択可能な変種**（本番既定
     /// 経路は置き換えない。`kernels_tiled_pipeline.rs` 冒頭コメント
     /// 「位置づけ・非結線」参照）。
@@ -3354,14 +3260,10 @@ impl CudaGemm {
                 ),
             });
         }
-        // codex-review P2 指摘（PR #1071）: 形状検証（`validate_gemm_dims`・
-        // `validate_tiled_pipeline_k_bound`・整列検証）を先に完了させ、
-        // `m == 0 || n == 0`（他の `run_*_f32` 系と同じ正当な no-op 形状。
-        // 本関数コメント「ホスト側形状検証」参照）を `self.tiled_pipeline`
-        // ハンドル参照より前に判定する。従来は逆順だったため、cp.async
-        // 非対応環境（sm_80 未満・NVRTC コンパイル失敗等で `tiled_pipeline`
-        // が `None`）では正当なゼロ次元入力まで
-        // `CudaError::TiledPipelineUnavailable` として拒否されていた。
+        // 形状検証（`validate_gemm_dims`・`validate_tiled_pipeline_k_bound`・整列検証）を先に完了させ、
+        // `m == 0 || n == 0`（他の `run_*_f32` 系と同じ正当な no-op 形状）を `self.tiled_pipeline`
+        // ハンドル参照より前に判定する。逆順だと cp.async 非対応環境（sm_80 未満・NVRTC 失敗等で
+        // `tiled_pipeline` が `None`）で正当なゼロ次元入力まで `TiledPipelineUnavailable` になる。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
@@ -3398,23 +3300,16 @@ impl CudaGemm {
         self.tiled_pipeline_error.as_deref()
     }
 
-    /// `device` 上で任意のステージ数（2〜4）の tiled pipeline カーネルを
-    /// オンデマンドでコンパイルする（イシュー #1033・
-    /// `examples/gemm_tiled_pipeline_bench.rs` の 3 vs 4 stage 比較専用。
-    /// `kernels_tiled_pipeline.rs` 冒頭コメント「stages=4 版はベンチ用途に
-    /// 限りオンデマンドでコンパイルする」参照）。本番オブジェクト
-    /// （[`new`](Self::new) が保持する既定ステージ数固定の
-    /// `Self::tiled_pipeline`）の初期化コストには影響しない独立した
-    /// コンパイル経路であり、`&self` を取らない（`CudaGemm` の状態に
-    /// 触れず `device` のみから完結するため）。
+    /// `device` 上で任意のステージ数（2〜4）の tiled pipeline カーネルをオンデマンドでコンパイルする
+    /// （`examples/gemm_tiled_pipeline_bench.rs` の 3 vs 4 stage 比較専用。`kernels_tiled_pipeline.rs`
+    /// 冒頭コメント参照）。本番オブジェクト（[`new`](Self::new) が保持する既定ステージ数固定の
+    /// `Self::tiled_pipeline`）の初期化コストには影響しない独立経路で、`&self` を取らない
+    /// （`CudaGemm` の状態に触れず `device` のみで完結する）。
     ///
-    /// **公開面ゲート（codex-review P1 指摘・PR #1071）**: 本関数はベンチ
-    /// 専用（`examples/gemm_tiled_pipeline_bench.rs`）であり本番ディスパッチ
-    /// 経路（`run_tiled_pipeline_f32`・既定 `run_tiled_f32`）からは呼ばれ
-    /// ない。`SpecializedMmaKernelHandle::compile`（`gemm_auto.rs`）と同じ
-    /// `internal-diagnostics` feature（既定 off）でゲートし、通常ビルドの
-    /// 安定した公開 API 面から除外する（`lib.rs` の `TiledPipelineFunction`
-    /// re-export コメント参照）。
+    /// **公開面ゲート**: ベンチ専用で本番ディスパッチ（`run_tiled_pipeline_f32`・既定 `run_tiled_f32`）からは
+    /// 呼ばれない。`SpecializedMmaKernelHandle::compile`（`gemm_auto.rs`）と同じ `internal-diagnostics`
+    /// feature（既定 off）でゲートし、通常ビルドの安定した公開 API 面から除外する
+    /// （`lib.rs` の `TiledPipelineFunction` re-export コメント参照）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn compile_tiled_pipeline_variant(
         device: &CudaDevice,
@@ -3440,7 +3335,7 @@ impl CudaGemm {
         })
     }
 
-    /// 128×64×16 pipeline カーネル（イシュー #1343）の任意ステージ数
+    /// 128×64×16 pipeline カーネルの任意ステージ数
     /// （`kernels_tiled_pipeline_128x64::TP128_MIN_STAGES`..=
     /// `kernels_tiled_pipeline_128x64::TP128_MAX_STAGES`）変種を
     /// オンデマンドでコンパイルする（[`Self::compile_tiled_pipeline_variant`]
@@ -3478,37 +3373,25 @@ impl CudaGemm {
         })
     }
 
-    /// persistent タイルキュー版 pipeline カーネル（イシュー #1346）の
-    /// 任意ステージ数変種を `device` 上でオンデマンドでコンパイルする
-    /// （64×64 版。[`Self::compile_tiled_pipeline_variant`] と同じく
-    /// `&self` を取らず `device` のみから完結し、本番オブジェクト
-    /// （[`new`](Self::new)）の初期化コストには一切影響しない）。
+    /// persistent タイルキュー版 pipeline カーネルの任意ステージ数変種を `device` 上でオンデマンドに
+    /// コンパイルする（64×64 版。[`Self::compile_tiled_pipeline_variant`] と同じく `&self` を取らず
+    /// `device` のみで完結し、本番オブジェクト（[`new`](Self::new)）の初期化コストに影響しない）。
     ///
-    /// `blocks_per_sm`: grid サイズ（`persistent_grid_blocks`）の SM
-    /// あたり block 数。`Some(v)`（`v >= 1`）は明示指定（`Some(1)` は
-    /// 「grid = SM 数」を意味する。イシュー #1346 の受け入れ条件が挙げる
-    /// 構成）。`Some(0)` は `CudaError::InvalidKernelConfig` を返す
-    /// （grid=0 の driver launch エラーを未然に防ぐ）。`None` は
-    /// `cudarc` の `occupancy_max_active_blocks_per_multiprocessor`
-    /// （`CU_OCCUPANCY_DEFAULT` フラグ・動的共有メモリ 0 バイト。本カーネル
-    /// は動的共有メモリを使わない）で占有可能 block 数を実測する。
-    /// SM 数（[`crate::device::CudaDevice::multiprocessor_count`]）の取得
-    /// に失敗する環境、または占有率実測が `0` を返す環境では
-    /// `CudaError::TiledPipelineUnavailable` を返す（fail-closed。grid=0
-    /// の起動へ進めないための拒否）。
+    /// `blocks_per_sm`: grid サイズ（`persistent_grid_blocks`）の SM あたり block 数。
+    /// `Some(v)`（`v >= 1`）は明示指定（`Some(1)` は「grid = SM 数」）、`Some(0)` は
+    /// `CudaError::InvalidKernelConfig`（grid=0 の driver launch エラーを防ぐ）。`None` は
+    /// `cudarc` の `occupancy_max_active_blocks_per_multiprocessor`（`CU_OCCUPANCY_DEFAULT`・動的共有メモリ 0
+    /// バイト）で占有可能 block 数を実測する。SM 数（[`crate::device::CudaDevice::multiprocessor_count`]）の
+    /// 取得に失敗する環境、または占有率実測が `0` を返す環境では `CudaError::TiledPipelineUnavailable` を
+    /// 返す（fail-closed。grid=0 の起動へ進めない）。
     ///
-    /// タイルキューカウンタ（`tile_counter`）は本関数の中で `device` から
-    /// 長さ 1 の `CudaSlice<u32>` として確保し、返すハンドルへ封じ込める
-    /// （[`PersistentTiledPipelineFunction`] ドキュメンテーションコメント
-    /// 参照）。
+    /// タイルキューカウンタ（`tile_counter`）は本関数内で `device` から長さ 1 の `CudaSlice<u32>` として確保し、
+    /// 返すハンドルへ封じ込める（[`PersistentTiledPipelineFunction`] 参照）。
+    /// 実装本体は private ヘルパー `compile_tiled_pipeline_persistent_generic`（128×64 版
+    /// [`Self::compile_tiled_pipeline_persistent_128x64_variant`] と共通）へ委譲する薄いラッパー。
     ///
-    /// 実装本体は `compile_tiled_pipeline_persistent_generic`（イシュー
-    /// #1347 で 128×64 版〈[`Self::compile_tiled_pipeline_persistent_128x64_variant`]〉
-    /// と共通化した private ヘルパー）へ委譲する薄いラッパー。
-    ///
-    /// **公開面ゲート**: [`Self::compile_tiled_pipeline_variant`] と同じ
-    /// `internal-diagnostics` feature（既定 off）でゲートし、通常ビルドの
-    /// 安定した公開 API 面から除外する。
+    /// **公開面ゲート**: [`Self::compile_tiled_pipeline_variant`] と同じ `internal-diagnostics` feature
+    /// （既定 off）でゲートし、通常ビルドの安定した公開 API 面から除外する。
     #[cfg(feature = "internal-diagnostics")]
     pub fn compile_tiled_pipeline_persistent_variant(
         device: &CudaDevice,
@@ -3589,67 +3472,26 @@ impl CudaGemm {
         Ok(gemm)
     }
 
-    /// デバイス常駐済みの A/B/C バッファに対して、任意のコンパイル済み
-    /// tiled pipeline カーネル（既定 3 stage の `Self::tiled_pipeline`、
-    /// または [`Self::compile_tiled_pipeline_variant`] が返す任意段数の
-    /// 変種）を起動し、完了を待たずに投入する（`#1013` の非同期投入契約。
-    /// [`Self::launch_tiled_f32`] と同じ「GPU 実行のみ」区間をベンチ計測
-    /// できるよう公開する）。
+    /// デバイス常駐済みの A/B/C バッファに対して、任意のコンパイル済み tiled pipeline カーネル
+    /// （既定 3 stage の `Self::tiled_pipeline`、または [`Self::compile_tiled_pipeline_variant`] の変種）を
+    /// 起動し、完了を待たずに投入する（非同期投入契約。[`Self::launch_tiled_f32`] と同じ
+    /// 「GPU 実行のみ」区間をベンチ計測できるよう公開する）。
     ///
-    /// ホスト側形状検証は [`Self::run_tiled_pipeline_f32`] と同一
-    /// （`validate_gemm_dims`・`validate_tiled_pipeline_k_bound`・
-    /// cp.async 16 バイト整列検証）に加え、デバイスバッファ長
-    /// （`a_dev`/`b_dev`/`c_dev`）が `m/n/k` と 1:1 対応することを起動前に
-    /// 検証する（`launch_tiled_f32` と同じ「safe な公開 API である以上、
-    /// 呼び出し元の契約違反から独立して GPU 側 OOB を防ぐ」判断）。
+    /// ホスト側形状検証は [`Self::run_tiled_pipeline_f32`] と同一（`validate_gemm_dims`・
+    /// `validate_tiled_pipeline_k_bound`・cp.async 16 バイト整列検証）に加え、デバイスバッファ長が `m/n/k` と
+    /// 1:1 対応することを起動前に検証する（safe な公開 API のため、呼び出し元の契約違反から独立して OOB を防ぐ）。
     ///
-    /// **context 一致検証（codex-review P1 指摘・PR #1071）**: `func` が
-    /// `self.stream`（＝この `CudaGemm` を構築した `CudaDevice`）と同じ
-    /// `CudaContext` から生成されたことを [`TiledPipelineFunction`] の
-    /// `context_ptr`（型ドキュメントコメント参照）で fail-closed に検証
-    /// する。複数 GPU・複数 `CudaContext` 利用時に、別 context で
-    /// `compile_tiled_pipeline_variant` して得たハンドルをこのインスタンス
-    /// へ渡すと、context 固有の `CUfunction` と本インスタンスの
-    /// `stream`／デバイスバッファを混在させた `unsafe` launch に到達し
-    /// うる（invalid device context・実質的な UB／OOB リスク）ため、
-    /// 起動前に一致しなければ `CudaError::TiledPipelineContextMismatch`
-    /// を返し `unsafe` launch へ到達させない。
+    /// **context 一致検証**: `func` と `a_dev`/`b_dev`/`c_dev`（safe な [`CudaSlice`]）が `self.stream` と同じ
+    /// `CudaContext` 由来であることを、`Arc<CudaContext>` のポインタ同一性（`func` は [`TiledPipelineFunction`] の
+    /// `context_ptr`）で fail-closed に検証する。別 context のハンドル・バッファは `CUfunction`／デバイスポインタと
+    /// `stream` を混在させた `unsafe` launch（UB／OOB）に到達しうるため、不一致は
+    /// `CudaError::TiledPipelineContextMismatch` を返す。
     ///
-    /// **バッファ生成元 context の検証（codex-review P0 指摘・PR #1071）**:
-    /// 上記の `func` 検証だけでは、公開引数 `a_dev`/`b_dev`/`c_dev`
-    /// （いずれも safe な [`CudaSlice`]）が同じ context 由来かどうかを
-    /// 保証できない。`CudaSlice` はどの `CudaDevice`／`CudaContext` で
-    /// 確保したものでも safe Rust から本関数へ渡せてしまうため、
-    /// 呼び出し元が別の `CudaDevice`（＝別 `CudaGemm`）で確保した
-    /// `CudaSlice` を（長さだけ `m/n/k` と一致させて）この
-    /// `CudaGemm`（別 context の `stream`）へ渡すと、context 固有の
-    /// デバイスポインタと本インスタンスの `stream` を混在させた
-    /// `unsafe` launch に到達し、invalid device context・実質的な
-    /// UB／OOB リスクを招く。`CudaSlice::context()`
-    /// （cudarc 0.19.8 `driver::safe::core::CudaSlice::context`）が
-    /// 返す `Arc<CudaContext>` のポインタ同一性を `self.stream.context()`
-    /// と `func` 側と同じ fail-closed 方式で検証し、3 バッファのいずれか
-    /// が不一致なら `CudaError::TiledPipelineContextMismatch` を返して
-    /// `unsafe` launch へ到達させない。
+    /// **`m == 0 || n == 0`**: `validate_gemm_dims` は正当な no-op として受理するが、そのまま
+    /// `tiled_pipeline_launch_config` を呼ぶと grid_dim が 0 になる。`validate_output_len` の直後で
+    /// `Ok(())` を返し、`c_dev` に触れず起動もしない（`run_tiled_pipeline_f32` と同じ契約）。
     ///
-    /// **`m == 0 || n == 0`（codex-review P1 指摘・PR #1071）**:
-    /// `validate_gemm_dims` は naive/tiled 系（`run_f32_kernel` 冒頭コメント
-    /// 参照）と同じくこの形状を正当な no-op として受理するが、そのまま
-    /// `tiled_pipeline_launch_config` を呼ぶと grid_dim の x（n 由来）また
-    /// は y（m 由来）が 0 になり driver launch へ進んでしまう。
-    /// `run_tiled_pipeline_f32` は早期 return で空の結果を返す一方、本関数
-    /// （常駐 API）はこれまで検証後に無条件で launch config を構築して
-    /// いたため、ゼロ次元形状で `CUDA_ERROR_INVALID_VALUE` 等になり得た。
-    /// `validate_output_len` の直後（launch config 構築前）で no-op を
-    /// `Ok(())` として返し、`c_dev`（論理長 0）に触れず・カーネルを起動
-    /// せずに `run_tiled_pipeline_f32` と同じ契約へ揃える。
-    ///
-    /// **公開面ゲート（codex-review P1 指摘・PR #1071）**: 本関数は
-    /// `compile_tiled_pipeline_variant` と同じくベンチ専用の常駐 API
-    /// （`examples/gemm_tiled_pipeline_bench.rs`）であり本番ディスパッチ
-    /// 経路からは呼ばれない。同じ `internal-diagnostics` feature（既定
-    /// off）でゲートする（`lib.rs` の `TiledPipelineFunction` re-export
-    /// コメント参照）。
+    /// **公開面ゲート**: ベンチ専用の常駐 API で、`internal-diagnostics` feature（既定 off）でゲートする。
     #[cfg(feature = "internal-diagnostics")]
     #[allow(clippy::too_many_arguments)]
     pub fn launch_tiled_pipeline_f32(
@@ -3671,16 +3513,12 @@ impl CudaGemm {
                     .to_string(),
             });
         }
-        // codex-review P0 指摘（PR #1071）: `func` の context 一致検証だけ
-        // では、safe な `CudaSlice` 引数が別 `CudaDevice`／`CudaContext`
-        // 由来である可能性を排除できない（長さの一致のみでは検出不能）。
-        // `CudaSlice::context()` のポインタ同一性を `self_context_ptr` と
-        // 個別に fail-closed 検証し、混在した `unsafe` launch を防ぐ
+        // `func` の context 一致検証だけでは、safe な `CudaSlice` 引数が別 `CudaDevice`／`CudaContext`
+        // 由来である可能性を排除できない（長さの一致のみでは検出不能）。`CudaSlice::context()` の
+        // ポインタ同一性を `self_context_ptr` と個別に fail-closed 検証し、混在した `unsafe` launch を防ぐ
         // （関数ドキュメントコメント「バッファ生成元 context の検証」参照）。
-        // `GuardedSlice::as_raw`（crate 内部限定）で内部の `CudaSlice` へ
-        // アクセスする（`memory.rs::GuardedSlice` ドキュメンテーション
-        // コメント「公開アクセス面」参照。codex-review P0 再指摘対応・
-        // PR #1390 再々々修正）。
+        // `GuardedSlice::as_raw`（crate 内部限定）で内部の `CudaSlice` へアクセスする
+        // （`memory.rs::GuardedSlice` ドキュメンテーションコメント「公開アクセス面」参照）。
         for (name, buf_context_ptr) in [
             ("a_dev", Arc::as_ptr(a_dev.as_raw().context()) as usize),
             ("b_dev", Arc::as_ptr(b_dev.as_raw().context()) as usize),
@@ -3714,7 +3552,7 @@ impl CudaGemm {
         let cfg = func.launch_config(m, n);
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         //
         // SAFETY: `run_f32_kernel`／`launch_tiled_f32` と同一の根拠。
@@ -3741,37 +3579,23 @@ impl CudaGemm {
         })
     }
 
-    /// デバイス常駐済みの A/B/C バッファに対して persistent タイルキュー版
-    /// pipeline カーネル（イシュー #1346・
-    /// [`Self::compile_tiled_pipeline_persistent_variant`] が返す
-    /// ハンドル）を起動し、完了を待たずに投入する（[`Self::
-    /// launch_tiled_pipeline_f32`] と同じ「GPU 実行のみ」区間をベンチ
-    /// 計測できるよう公開する非同期投入契約〈#1013〉）。
+    /// デバイス常駐済みの A/B/C バッファに対して persistent タイルキュー版 pipeline カーネル
+    /// （[`Self::compile_tiled_pipeline_persistent_variant`] が返すハンドル）を起動し、完了を待たずに投入する
+    /// （[`Self::launch_tiled_pipeline_f32`] と同じ「GPU 実行のみ」区間をベンチ計測できるよう公開する。非同期投入契約）。
     ///
-    /// ホスト側形状検証・context 一致検証（`func`・`a_dev`/`b_dev`/`c_dev`
-    /// の 4 者いずれも `self.stream` と同じ `CudaContext` 由来であること）
-    /// は [`Self::launch_tiled_pipeline_f32`] と同一の理由・同一の手順
-    /// （codex-review P0/P1 指摘・PR #1071 の対応をそのまま踏襲）。
-    /// `func.tile_counter` は `compile_tiled_pipeline_persistent_variant`
-    /// が `func` と同じ `device` から確保しているため、`func` の
-    /// context 一致検証がこのバッファの context も暗黙に保証する
-    /// （[`PersistentTiledPipelineFunction`] ドキュメンテーションコメント
-    /// 参照。個別の context 検証は不要）。
+    /// ホスト側形状検証・context 一致検証（`func`・`a_dev`/`b_dev`/`c_dev` の 4 者がいずれも `self.stream` と
+    /// 同じ `CudaContext` 由来であること）は [`Self::launch_tiled_pipeline_f32`] と同一の手順。
+    /// `func.tile_counter` は `func` と同じ `device` から確保されるため、`func` の context 一致検証が
+    /// このバッファの context も暗黙に保証する（[`PersistentTiledPipelineFunction`] 参照）。
     ///
-    /// 起動前に `self.stream.memset_zeros(&mut func.tile_counter)` で
-    /// カウンタをストリーム順序でゼロ化してから起動する（CUDA のストリー
-    /// ム内順序実行契約により、この memset はカーネル起動より必ず先に
-    /// GPU 上で完了する。明示的な同期は不要。#1013 と同じ前提）。
+    /// 起動前に `self.stream.memset_zeros(&mut func.tile_counter)` でカウンタをストリーム順序でゼロ化する
+    /// （ストリーム内順序実行によりカーネル起動より必ず先に完了する。明示的な同期は不要）。
     ///
-    /// grid サイズは `persistent_grid_blocks`（`func.num_sms` ×
-    /// `func.blocks_per_sm`、出力タイル総数
-    /// `persistent_tile_count` に頭打ち）で決まり、ブロック次元は
-    /// `kernels_tiled_pipeline::TP_BLOCK_THREADS` 固定 1 次元（非
-    /// persistent 版と同じスレッド分解契約。`kernels_tiled_pipeline.rs`
-    /// 参照）。
+    /// grid サイズは `persistent_grid_blocks`（`func.num_sms` × `func.blocks_per_sm`、出力タイル総数
+    /// `persistent_tile_count` に頭打ち）で決まり、ブロック次元は `kernels_tiled_pipeline::TP_BLOCK_THREADS`
+    /// 固定 1 次元（非 persistent 版と同じスレッド分解契約）。
     ///
-    /// **公開面ゲート**: [`Self::launch_tiled_pipeline_f32`] と同じ
-    /// `internal-diagnostics` feature（既定 off）でゲートする。
+    /// **公開面ゲート**: [`Self::launch_tiled_pipeline_f32`] と同じ `internal-diagnostics` feature（既定 off）でゲートする。
     #[cfg(feature = "internal-diagnostics")]
     #[allow(clippy::too_many_arguments)]
     pub fn launch_tiled_pipeline_persistent_f32(
@@ -3829,18 +3653,14 @@ impl CudaGemm {
         let grid_blocks = persistent_grid_blocks(num_tiles, func.num_sms, func.blocks_per_sm);
         let cfg = LaunchConfig {
             grid_dim: (grid_blocks, 1, 1),
-            // イシュー #1347: ブロックスレッド数を `func.tile`
-            // （[`TiledPipelineTile`]）から導出する（従来は 64×64 固定
-            // `TP_BLOCK_THREADS` だったが、128×64 persistent 版
-            // 〈`TP128_BLOCK_THREADS`〉の追加に伴い一般化。真実源は
-            // コンパイル時にカーネルソースへ埋め込んだ `TP*_BLOCK_THREADS`
-            // と同一の [`persistent_block_threads`]）。
+            // ブロックスレッド数は `func.tile`（[`TiledPipelineTile`]）から導出する。
+            // 真実源はカーネルソースへ埋め込んだ `TP*_BLOCK_THREADS` と同一の [`persistent_block_threads`]。
             block_dim: (persistent_block_threads(func.tile), 1, 1),
             shared_mem_bytes: 0,
         };
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。ストリーム順序でのゼロ化（メソッドコメント「起動前に」
         // 参照）もカーネル起動と同じ排他区間に含める。
         //
@@ -3920,7 +3740,7 @@ impl CudaGemm {
         let (a_dev, b_dev) = self.upload_f32(a, b)?;
         let mut c_dev = self.alloc_output_f32(m, n)?;
         self.launch_tiled_pipeline_persistent_f32(func, &a_dev, &b_dev, &mut c_dev, m, n, k)?;
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照（`upload_f32`／`launch_tiled_pipeline_persistent_f32` は
         // それぞれ内部で既に排他区間へ参加済み。本行の readback も同様に
         // 参加させる）。
@@ -3928,32 +3748,23 @@ impl CudaGemm {
     }
 
     /// デバイス常駐済みの A/B/C バッファに対して Stream-K 版 pipeline カーネル
-    /// （イシュー #1358・[`CudaGemm::compile_tiled_pipeline_streamk_variant`] が返す
-    /// ハンドル）を起動し、完了を待たずに投入する（[`CudaGemm::
-    /// launch_tiled_pipeline_persistent_f32`] と同じ「GPU 実行のみ」区間を
-    /// ベンチ計測できるよう公開する非同期投入契約〈#1013〉）。
+    /// （[`CudaGemm::compile_tiled_pipeline_streamk_variant`] が返すハンドル）を起動し、完了を待たずに投入する
+    /// （[`CudaGemm::launch_tiled_pipeline_persistent_f32`] と同じ「GPU 実行のみ」区間をベンチ計測できるよう公開する。
+    /// 非同期投入契約）。
     ///
-    /// ホスト側形状検証・context 一致検証は
-    /// [`CudaGemm::launch_tiled_pipeline_persistent_f32`] と同一の理由・
-    /// 同一の手順（`func`・`a_dev`/`b_dev`/`c_dev` の 4 者いずれも
-    /// `self.stream` と同じ `CudaContext` 由来であること）。`func.unit_counter`／
-    /// `func.partials` は `compile_tiled_pipeline_streamk_variant` が `func`
-    /// と同じ `device` から確保しているため、`func` の context 一致検証が
-    /// これらのバッファの context も暗黙に保証する。
+    /// ホスト側形状検証・context 一致検証は [`CudaGemm::launch_tiled_pipeline_persistent_f32`] と同一
+    /// （`func`・`a_dev`/`b_dev`/`c_dev` の 4 者がいずれも `self.stream` と同じ `CudaContext` 由来であること）。
+    /// `func.unit_counter`／`func.partials` は `func` と同じ `device` から確保されるため、`func` の
+    /// context 一致検証がこれらの context も暗黙に保証する。
     ///
-    /// 起動前に `self.stream.memset_zeros(&mut func.unit_counter)` でカウンタ
-    /// をゼロ化してから Stream-K 本体カーネルを起動する（`partials` は
-    /// memset しない。[`StreamKTiledPipelineFunction`] ドキュメンテーション
-    /// コメント参照）。[`StreamKPlan::is_active`] が `true`
-    /// （`remainder_tiles > 0`）の場合のみ、同一ストリームへ続けて fixup
-    /// カーネルを投入する（`remainder_tiles == 0` の形状では部分和が一切
-    /// 書かれないため fixup は不要かつ `blockIdx.x` 0 の grid 起動を避ける）。
+    /// 起動前に `self.stream.memset_zeros(&mut func.unit_counter)` でカウンタをゼロ化してから Stream-K 本体
+    /// カーネルを起動する（`partials` は memset しない。[`StreamKTiledPipelineFunction`] 参照）。
+    /// [`StreamKPlan::is_active`] が `true`（`remainder_tiles > 0`）の場合のみ、同一ストリームへ続けて
+    /// fixup カーネルを投入する（`remainder_tiles == 0` では部分和が書かれず、grid 0 の起動も避けられる）。
     ///
-    /// 返り値は実際に使った [`StreamKPlan`]（呼び出し元が分割の有無・単位数
-    /// 等を検査できるようにする。`internal-diagnostics` 診断用途）。
+    /// 返り値は実際に使った [`StreamKPlan`]（呼び出し元が分割の有無・単位数等を検査できる。診断用途）。
     ///
-    /// **公開面ゲート**: `internal-diagnostics` feature（既定 off）でゲート
-    /// する。
+    /// **公開面ゲート**: `internal-diagnostics` feature（既定 off）でゲートする。
     #[cfg(feature = "internal-diagnostics")]
     #[allow(clippy::too_many_arguments)]
     pub fn launch_tiled_pipeline_streamk_f32(
@@ -3977,9 +3788,8 @@ impl CudaGemm {
             });
         }
         // `GuardedSlice::as_raw`（crate 内部限定）参照:
-        // `launch_tiled_pipeline_persistent_f32` ドキュメンテーション
-        // コメントと同一の理由（codex-review P0 指摘対応・PR #1390
-        // 再修正でこの Stream-K 版も揃えた）。
+        // `GuardedSlice::as_raw`（crate 内部限定）参照: `launch_tiled_pipeline_persistent_f32` の
+        // ドキュメンテーションコメントと同一の理由（この Stream-K 版も揃える）。
         for (name, buf_context_ptr) in [
             ("a_dev", Arc::as_ptr(a_dev.as_raw().context()) as usize),
             ("b_dev", Arc::as_ptr(b_dev.as_raw().context()) as usize),
@@ -4065,7 +3875,7 @@ impl CudaGemm {
             "launch_tiled_pipeline_streamk_f32 partials_capacity",
         )? as i32;
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。ストリーム順序でのゼロ化（メソッドコメント「起動前に」
         // 参照）・SK 本体カーネル起動・fixup カーネル起動を単一の排他
         // 区間へまとめる（`launch_tiled_pipeline_persistent_f32` と同じ
@@ -4201,7 +4011,7 @@ impl CudaGemm {
         let mut c_dev = self.alloc_output_f32(m, n)?;
         let plan =
             self.launch_tiled_pipeline_streamk_f32(func, &a_dev, &b_dev, &mut c_dev, m, n, k)?;
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照（`upload_f32`／`launch_tiled_pipeline_streamk_f32` は
         // それぞれ内部で既に排他区間へ参加済み。本行の readback も同様に
         // 参加させる）。
@@ -4209,36 +4019,23 @@ impl CudaGemm {
         Ok((c, plan))
     }
 
-    /// GEMM epilogue（bias 加算・activation）を融合した tiled GEMM を実行
-    /// する。`act(A @ B + bias)`（イシュー #599・TASK-12.1f）。
+    /// GEMM epilogue（bias 加算・activation）を融合した tiled GEMM を実行する。`act(A @ B + bias)`。
     ///
-    /// `bias` は `Some` の場合 `n` 要素の 1 次元スライス（`B` の列数への
-    /// 行方向複製）でなければならない（それ以外の shape・ブロードキャスト
-    /// はサポートしない。`ops.rs::CudaBackendOps::gemm_bias_act` が
-    /// `bias.shape() == [n]` の場合にのみ本関数へ委譲する契約。呼び出し元
-    /// ドキュメント参照）。`act_relu` が `true` なら epilogue で
+    /// `bias` は `Some` の場合 `n` 要素の 1 次元スライス（`B` の列数への行方向複製）でなければならない
+    /// （それ以外の shape・ブロードキャストは非対応。`ops.rs::CudaBackendOps::gemm_bias_act` が
+    /// `bias.shape() == [n]` の場合にのみ本関数へ委譲する契約）。`act_relu` が `true` なら epilogue で
     /// `max(v, 0)` を追加適用する。
     ///
-    /// ホスト側形状検証は [`Self::run_tiled_f32`] と同一
-    /// （`validate_gemm_dims`・`validate_tiled_k_bound`）に加え、
-    /// カーネル本体へ触れる前に `bias` の長さが `n` と一致することを検証
-    /// する（CPU 参照実装 `gemm_blis_bias_act_parallel` の
-    /// `GemmError::BiasLenMismatch` と同じ「カーネル本体アクセス前に検証」
-    /// の順序契約。REQ-8・OWASP A03）。
+    /// ホスト側形状検証は [`Self::run_tiled_f32`] と同一（`validate_gemm_dims`・`validate_tiled_k_bound`）に加え、
+    /// カーネル本体へ触れる前に `bias` の長さが `n` と一致することを検証する（CPU 参照実装
+    /// `gemm_blis_bias_act_parallel` の `GemmError::BiasLenMismatch` と同じ順序契約。REQ-8・OWASP A03）。
     ///
-    /// **`m == 0 || n == 0`**: `Self::run_f32_kernel` と同じ理由（no-op
-    /// 形状）で空の結果を返す。**`k == 0`**: `run_f32_kernel`／
-    /// `run_tiled_f32` は「K 方向の累積対象が存在しない = C は全 0」という
-    /// GEMM の数学的定義どおり無条件で全 0 を返すが、CPU 参照実装
-    /// （`gemm_blis_bias_act_parallel`）は `k == 0` でも epilogue（bias 加算・
-    /// activation）を適用する契約であるため、本関数はその契約に合わせ
-    /// `acc == 0` に対する epilogue をホスト側で直接計算する（GPU 起動を
-    /// 回避しつつ CPU と同一の意味論を保つ。0 バイトデバイス確保を一部
-    /// CUDA driver が拒否しうる問題〈`run_f32_kernel` の該当コメント参照〉
-    /// も同時に回避する）。
+    /// **`m == 0 || n == 0`**: `Self::run_f32_kernel` と同じ理由（no-op 形状）で空の結果を返す。
+    /// **`k == 0`**: `run_f32_kernel`／`run_tiled_f32` は C を全 0 で返すが、CPU 参照実装は `k == 0` でも
+    /// epilogue（bias 加算・activation）を適用する契約のため、本関数は `acc == 0` に対する epilogue を
+    /// ホスト側で直接計算する（GPU 起動と 0 バイトデバイス確保を避けつつ CPU と同一の意味論を保つ）。
     ///
-    /// `gemm::BIAS_ACT_FUSED_LAUNCH_COUNT`
-    /// は実際に GPU カーネルが起動した場合（`m/n > 0` かつ `k > 0`）にのみ
+    /// `gemm::BIAS_ACT_FUSED_LAUNCH_COUNT` は実際に GPU カーネルが起動した場合（`m/n > 0` かつ `k > 0`）にのみ
     /// 増加する（上記フィールドのドキュメンテーションコメント参照）。
     #[allow(clippy::too_many_arguments)]
     pub fn run_tiled_bias_act_f32(
@@ -4290,7 +4087,7 @@ impl CudaGemm {
 
         BIAS_ACT_FUSED_LAUNCH_COUNT.with(|c| c.set(c.get() + 1));
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照（`run_f32_kernel` と同じくデバイスバッファの確保・起動・
         // 解放を丸ごと排他区間に収める）。
         self.with_driver_call(|| {
@@ -4304,7 +4101,7 @@ impl CudaGemm {
                 Some(bias) => (self.upload_h2d_new(bias)?, 1),
                 None => (self.stream.alloc_zeros::<f32>(1)?, 0),
             };
-            // イシュー #1020: `run_f32_kernel` と同じ理由（epilogue も
+            // `run_f32_kernel` と同じ理由（epilogue も
             // `row < m && col < n` ガード内で全 `m*n` 要素を必ず埋める。
             // `kernels::TILED_BIAS_ACT_F32` 参照）でプール経由 `alloc_uninit_f32`
             // を使う。
@@ -4343,66 +4140,17 @@ impl CudaGemm {
         })
     }
 
-    /// WMMA（Tensor Core）を用いた TF32 GEMM を実行する。C = A @ B（`m x k` @
-    /// `k x n`）、入出力は f32（内部で TF32 に丸めて Tensor Core へ投入する。
-    /// `kernels::WMMA_TF32_F32` 参照）。
+    /// 基本版 WMMA(TF32) カーネル（`wmma_tf32` フィールド。非公開）が `new` 時点でコンパイル・ロードに
+    /// 成功しているかを返す。[`Self::wmma_tf32_opt_available`]・[`Self::wmma_tf32_staged_available`] と
+    /// 同型の読み取り専用 getter で、フォールバック先を強制実行する API ではないため
+    /// REQ-11「明示切替 API を提供しない」方針に抵触しない。
+    /// module_cache／NVRTC ディスクキャッシュ結線の診断テスト（`module_cache_wiring_tests.rs`）が、
+    /// 基本版が NVRTC に拒否される環境で `kernel_specs` の必須件数を過大に見積もらないよう、
+    /// コンパイルに成功した件数を算出するために使う。
     ///
-    /// ホスト側形状検証は naive/tiled 版と同じ `validate_gemm_dims` に加え、
-    /// WMMA カーネル固有のタイルインデックス算術を保護する
-    /// `validate_wmma_tf32_k_bound` を経由する（`validate_tiled_k_bound`
-    /// と同じ考え方だが `kernels::WMMA_TF32_K_TILE`（8）基準で独立して検証する）。
-    /// TASK-11.1c（#62）・REQ-11。
-    ///
-    /// `CudaGemm::new` 時点で WMMA(TF32) カーネルのコンパイル・ロードが
-    /// 失敗していた場合（`Self::wmma_tf32` フィールド参照）は
-    /// `CudaError::WmmaUnavailable` を返す。この場合でも naive/tiled 版の
-    /// `run_naive_*`／`run_tiled_*` は道連れにならず引き続き使用できる
-    /// （レビュー指摘 #62）。
-    ///
-    /// **TASK-11.1d（#63）フォールバック方針**: 共有メモリ・タイル最適化版
-    /// （`Self::wmma_tf32_opt`）が `new` 時点でコンパイル・ロードに成功
-    /// していれば、そちらを優先的に使用する（#63 の受け入れ条件「tiled
-    /// 実装を上回る実測」を満たす経路）。opt 版が `None`（コンパイル失敗
-    /// または未対応環境）の場合は基本版（`Self::wmma_tf32`）へ自動
-    /// フォールバックし、公開シグネチャ・呼び出し側の挙動は変えない
-    /// （REQ-11 は明示切替 API を提供しない方針。`kernels_wmma_opt.rs`
-    /// 冒頭ドキュメントコメント「公開 API への影響」参照）。
-    /// 共有メモリ・タイル最適化版 WMMA(TF32) カーネル（`Self::wmma_tf32_opt`）
-    /// が `new` 時点でコンパイル・ロードに成功しているかを返す（TASK-11.1d・
-    /// #63。PR #256 レビュー指摘: chatgpt-codex-connector「Require the
-    /// optimized kernel in the optimized benchmark」対応）。
-    ///
-    /// `run_wmma_tf32` は opt カーネルが `None` の場合に基本版
-    /// （`Self::wmma_tf32`）へ自動フォールバックする（公開 API の挙動は
-    /// 変えない設計判断。上記ドキュメンテーションコメント参照）ため、
-    /// `run_wmma_tf32` の戻り値の成否だけでは opt カーネルが実際に実行
-    /// されたかを判定できない。opt カーネル固有の性能・タイル境界を検証
-    /// する受け入れテスト（`tests/gemm_wmma_tf32_opt.rs`）はこの関数で
-    /// 事前に可用性を確認し、フォールバックが起きていないことを保証した
-    /// うえで計測・検証する。
-    /// 基本版 WMMA(TF32) カーネル（`wmma_tf32` フィールド。非公開）が
-    /// `new` 時点でコンパイル・ロードに成功しているかを返す（イシュー #1024）。
-    /// [`Self::wmma_tf32_opt_available`]・[`Self::wmma_tf32_staged_available`]
-    /// と同型の可用性 getter（`run_wmma_tf32` の内部フォールバック先を
-    /// 強制実行する API ではなく、単に `new` 時点の成否を読み取るだけの
-    /// もので REQ-11「明示切替 API を提供しない」方針に抵触しない）。
-    /// module_cache／NVRTC ディスクキャッシュ結線の診断テスト
-    /// （`module_cache_wiring_tests.rs`）が、基本版が NVRTC に拒否される
-    /// 環境（naive/tiled はビルドできるが TF32 WMMA は未対応の CUDA
-    /// デバイス）で `kernel_specs` の必須件数を過大に見積もらないよう
-    /// 実際にコンパイルへ成功した件数を算出するために使う。
-    ///
-    /// `module_cache_wiring_tests.rs` は同一クレート内の `#[cfg(test)]`
-    /// モジュール（`crate::CudaGemm` へ直接アクセス。統合テスト
-    /// クレートではない）からのみ呼ばれる内部診断用アクセサのため
-    /// `pub(crate)` に限定する（PR #1060 codex-review P1 指摘対応:
-    /// 安定した公開 API 面〈`wmma_tf32_opt_available`・
-    /// `wmma_tf32_staged_available` 等〉と異なり `tests/`・`examples/`
-    /// から参照されない内部表現であり、`pub fn` として公開 API へ
-    /// 露出させない）。
-    ///
-    /// 非 test ビルドでは呼び出し元が存在しないため `#[cfg(test)]` を
-    /// 付与し `dead_code` lint（`-D warnings`）を回避する。
+    /// 同一クレート内の `#[cfg(test)]` モジュールからのみ呼ばれる内部診断用アクセサのため `pub(crate)` に限定し、
+    /// `pub fn` として公開 API へ露出させない。非 test ビルドでは呼び出し元が無いため `#[cfg(test)]` を付けて
+    /// `dead_code` lint（`-D warnings`）を回避する。
     #[cfg(test)]
     pub(crate) fn wmma_tf32_available(&self) -> bool {
         self.wmma_tf32.is_some()
@@ -4410,13 +4158,18 @@ impl CudaGemm {
 
     /// [`Self::wmma_tf32_available`] が `false` の場合の失敗理由
     /// （[`Self::wmma_tf32_opt_unavailable_reason`] と同じ理由）。
-    /// [`Self::wmma_tf32_available`] と同じ理由で `pub(crate)` かつ
-    /// `#[cfg(test)]` に限定する（PR #1060 codex-review P1 指摘対応）。
+    /// [`Self::wmma_tf32_available`] と同じ理由で `pub(crate)` かつ `#[cfg(test)]` に限定する。
     #[cfg(test)]
     pub(crate) fn wmma_tf32_unavailable_reason(&self) -> Option<&str> {
         self.wmma_tf32_error.as_deref()
     }
 
+    /// 共有メモリ・タイル最適化版 WMMA(TF32) カーネル（`Self::wmma_tf32_opt`）が `new` 時点で
+    /// コンパイル・ロードに成功しているかを返す。
+    ///
+    /// `run_wmma_tf32` は opt が `None` の場合に基本版（`Self::wmma_tf32`）へ自動フォールバックするため、
+    /// 戻り値の成否だけでは opt が実際に実行されたかを判定できない。opt 固有の性能・タイル境界を検証する
+    /// 受け入れテスト（`tests/gemm_wmma_tf32_opt.rs`）は、本関数で事前に可用性を確認してから計測・検証する。
     pub fn wmma_tf32_opt_available(&self) -> bool {
         self.wmma_tf32_opt.is_some()
     }
@@ -4429,13 +4182,10 @@ impl CudaGemm {
         self.wmma_tf32_opt_error.as_deref()
     }
 
-    /// TF32 opt-staged カーネル（イシュー #500）が `CudaGemm::new` 時点で
-    /// コンパイル・ロードに成功しているかを返す（[`Self::wmma_tf32_opt_available`]
-    /// と同じ理由。`run_wmma_tf32` は staged カーネルが利用可能かつ
-    /// cp.async 16 バイト整列条件を満たす形状でのみ staged 経路を選ぶため、
-    /// 戻り値の成否だけでは staged 経路が実際に実行されたかを判定
-    /// できない。`tests/gemm_wmma_tf32_staged.rs` はこの関数で可用性を
-    /// 確認したうえで計測・検証する）。
+    /// TF32 opt-staged カーネルが `CudaGemm::new` 時点でコンパイル・ロードに成功しているかを返す
+    /// （[`Self::wmma_tf32_opt_available`] と同じ理由。`run_wmma_tf32` は staged が可用かつ cp.async
+    /// 16 バイト整列条件を満たす形状でのみ staged 経路を選ぶため、戻り値の成否だけでは staged が実行されたか
+    /// 判定できない。`tests/gemm_wmma_tf32_staged.rs` は本関数で可用性を確認してから計測・検証する）。
     pub fn wmma_tf32_staged_available(&self) -> bool {
         self.wmma_tf32_staged.is_some()
     }
@@ -4446,42 +4196,33 @@ impl CudaGemm {
         self.wmma_tf32_staged_error.as_deref()
     }
 
-    /// 指定した `(n, k)` の形状で `run_wmma_tf32` が実際に WMMA 経路
-    /// （staged または opt のいずれか）を選び、basic へフォールバック
-    /// しないことを判定する（PR #678 codex-review Medium 指摘対応
-    /// 「Weak routed-path availability gate」）。
+    /// 指定した `(n, k)` の形状で `run_wmma_tf32` が実際に WMMA 経路（staged または opt のいずれか）を選び、
+    /// basic へフォールバックしないことを判定する。
     ///
-    /// [`Self::wmma_tf32_staged_available`] と [`Self::wmma_tf32_opt_available`]
-    /// を `||` で束ねただけのゲートは形状非依存であり、staged が利用可能
-    /// でも整列非対応形状（`wmma_tf32_staged_alignment_ok` が `false` を
-    /// 返す形状。例: 63×65×33・1×1×1）では staged 経路を選ばない。opt が
-    /// 未対応な環境ではその形状だけ静かに basic へフォールバックし、
-    /// 「WMMA 経路の parity を検証している」というテストの意図を裏切って
-    /// も検査は素通りしてしまう。本関数は `run_wmma_tf32` の 3 段選択
-    /// ロジック（`wmma_tf32_staged_alignment_ok` を含む）を形状ごとに
-    /// 再現し、その形状で実際に WMMA 経路が選ばれるかを判定する。
+    /// [`Self::wmma_tf32_staged_available`] と [`Self::wmma_tf32_opt_available`] を `||` で束ねただけの
+    /// ゲートは形状非依存で、staged が可用でも整列非対応形状（`wmma_tf32_staged_alignment_ok` が `false`。
+    /// 例: 63×65×33・1×1×1）では staged を選ばない。opt が未対応な環境ではその形状だけ静かに basic へ
+    /// フォールバックし、「WMMA 経路の parity を検証している」というテストの意図を裏切る。
+    /// 本関数は `run_wmma_tf32` の 3 段選択ロジック（`wmma_tf32_staged_alignment_ok` を含む）を形状ごとに
+    /// 再現して判定する。
     pub fn wmma_tf32_routed_path_available(&self, n: u32, k: u32) -> bool {
         (self.wmma_tf32_staged_available() && wmma_tf32_staged_alignment_ok(n, k))
             || self.wmma_tf32_opt_available()
     }
 
-    /// 指定した `(n, k)` の形状で `run_wmma_tf32` が実際に **staged 経路**
-    /// を選ぶかを判定する（[`Self::wmma_tf32_routed_path_available`] は
-    /// staged／opt いずれかへのルーティングを束ねて判定するのに対し、本
-    /// 関数は staged 経路そのものが選ばれたかに限定する）。
+    /// 指定した `(n, k)` の形状で `run_wmma_tf32` が実際に **staged 経路** を選ぶかを判定する
+    /// （[`Self::wmma_tf32_routed_path_available`] は staged／opt いずれかのルーティングを束ねて判定するのに対し、
+    /// 本関数は staged そのものに限定する）。
     ///
-    /// `mma_tf32` vs `wmma_tf32` の A/B 比較（`cuda_floor_bench.rs`
-    /// `measure_wmma_tf32` 呼び出し元。イシュー #802・
-    /// `docs/perf/cuda-gemm-mma-tf32-ab.md` §5 採否条件）は比較対象を
-    /// 明示的に `wmma_tf32`（staged）としているため、staged 以外
-    /// （opt／basic）へフォールバックした実測値を staged との A/B 結果と
-    /// して扱うと採否判断を誤らせる（codex-review 指摘。PR #826）。呼び
-    /// 出し側はこの関数で staged 選択を確認したうえで比率を出力する。
+    /// `mma_tf32` vs `wmma_tf32` の A/B 比較（`cuda_floor_bench.rs` `measure_wmma_tf32` 呼び出し元。
+    /// `docs/perf/cuda-gemm-mma-tf32-ab.md` §5 採否条件）は比較対象を `wmma_tf32`（staged）としているため、
+    /// opt／basic へフォールバックした実測値を A/B 結果として扱うと採否判断を誤らせる。
+    /// 呼び出し側は本関数で staged 選択を確認したうえで比率を出力する。
     pub fn wmma_tf32_routed_path_is_staged(&self, n: u32, k: u32) -> bool {
         self.wmma_tf32_staged_available() && wmma_tf32_staged_alignment_ok(n, k)
     }
 
-    /// イシュー #856。`Self::wmma_tf32_staged_swizzle` に適用された
+    /// `Self::wmma_tf32_staged_swizzle` に適用された
     /// グルーピング幅（`gemm_mma.rs::CudaMmaGemm::swizzle_group_width` と
     /// 同型のアクセサ）。`examples/cuda_floor_bench.rs` の起動時診断が
     /// 現在選択されている値を可観測にするために呼ぶ。
@@ -4545,6 +4286,19 @@ impl CudaGemm {
         }
     }
 
+    /// WMMA（Tensor Core）を用いた TF32 GEMM を実行する。C = A @ B（`m x k` @ `k x n`）、入出力は f32
+    /// （内部で TF32 に丸めて Tensor Core へ投入する。`kernels::WMMA_TF32_F32` 参照）。
+    ///
+    /// ホスト側形状検証は naive/tiled 版と同じ `validate_gemm_dims` に加え、WMMA 固有のタイルインデックス算術を
+    /// 保護する `validate_wmma_tf32_k_bound`（`kernels::WMMA_TF32_K_TILE`（8）基準）を経由する。
+    ///
+    /// `CudaGemm::new` 時点で WMMA(TF32) カーネルのコンパイル・ロードが失敗していた場合
+    /// （`Self::wmma_tf32` フィールド参照）は `CudaError::WmmaUnavailable` を返す。
+    /// この場合でも naive/tiled 版の `run_naive_*`／`run_tiled_*` は引き続き使用できる。
+    ///
+    /// **フォールバック方針**: 共有メモリ・タイル最適化版（`Self::wmma_tf32_opt`）が `new` 時点で成功していれば
+    /// そちらを優先し、`None` なら基本版（`Self::wmma_tf32`）へ自動フォールバックする
+    /// （REQ-11 は明示切替 API を提供しない方針。`kernels_wmma_opt.rs` 冒頭「公開 API への影響」参照）。
     pub fn run_wmma_tf32(
         &self,
         a: &[f32],
@@ -4553,7 +4307,7 @@ impl CudaGemm {
         n: u32,
         k: u32,
     ) -> Result<Vec<f32>, CudaError> {
-        // イシュー #500: 3 段選択。staged（cp.async 多段パイプライン・
+        // 3 段選択。staged（cp.async 多段パイプライン・
         // fragment 先読み。cp.async 16 バイト整列条件 `n%4==0 && k%4==0`
         // を満たす形状限定）→ opt（既存 `__syncthreads()` ベース。整列
         // 非対応形状のフォールバック先）→ basic の順。整列非対応形状
@@ -4566,7 +4320,7 @@ impl CudaGemm {
         {
             validate_gemm_dims(a.len(), b.len(), m, n, k)?;
             validate_wmma_tf32_staged_k_bound(k)?;
-            // イシュー #856: staged 経路が選ばれた形状について、さらに
+            // staged 経路が選ばれた形状について、さらに
             // サイズ条件付き swizzle 変種（`wmma_tf32_staged_swizzle`）を
             // 起動すべきかを判定する（`gemm_mma.rs::CudaMmaGemm::launch_f16`
             // の `should_launch_swizzle_kernel` 分岐と同型）。判定 false
@@ -4622,8 +4376,7 @@ impl CudaGemm {
         n: u32,
         k: u32,
     ) -> Result<Vec<f32>, CudaError> {
-        // run_f32_kernel と同一の根拠（下記コメント参照。Cursor Bugbot 指摘
-        // PR #240／#244）。
+        // run_f32_kernel と同一の根拠（m==0／n==0 は no-op、k==0 は全 0。下記コメント参照）。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
@@ -4631,7 +4384,7 @@ impl CudaGemm {
             return Ok(vec![0.0f32; (m as usize) * (n as usize)]);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
@@ -4679,7 +4432,7 @@ impl CudaGemm {
         n: u32,
         k: u32,
     ) -> Result<Vec<f32>, CudaError> {
-        // run_wmma_f32_kernel と同一の根拠（Cursor Bugbot 指摘 PR #240／#244）。
+        // run_wmma_f32_kernel と同一の根拠（m==0／n==0 は no-op、k==0 は全 0。`run_f32_kernel` 参照）。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
@@ -4687,7 +4440,7 @@ impl CudaGemm {
             return Ok(vec![0.0f32; (m as usize) * (n as usize)]);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
@@ -4722,7 +4475,7 @@ impl CudaGemm {
         })
     }
 
-    /// WMMA TF32 opt-staged カーネル専用の起動手続き（イシュー #500）。
+    /// WMMA TF32 opt-staged カーネル専用の起動手続き。
     /// [`Self::run_wmma_tf32_opt_kernel`] と転送・同期・回収の構造は
     /// 同一だが、グリッド計算に [`wmma_tf32_staged_launch_config`]
     /// （ブロックタイルは既存 opt 版と同じ 64×64）を使う点が異なる。
@@ -4735,7 +4488,7 @@ impl CudaGemm {
         n: u32,
         k: u32,
     ) -> Result<Vec<f32>, CudaError> {
-        // run_wmma_tf32_opt_kernel と同一の根拠（Cursor Bugbot 指摘 PR #240／#244）。
+        // run_wmma_tf32_opt_kernel と同一の根拠（m==0／n==0 は no-op、k==0 は全 0。`run_f32_kernel` 参照）。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
@@ -4743,7 +4496,7 @@ impl CudaGemm {
             return Ok(vec![0.0f32; (m as usize) * (n as usize)]);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
@@ -4778,61 +4531,22 @@ impl CudaGemm {
         })
     }
 
-    /// f32 カーネル共通の起動手続き（naive/tiled/tiled pipeline 共通から
-    /// 呼ばれる）。
+    /// `CudaGemm` の driver 呼び出し（H2D 転送・カーネル起動・D2H readback・確保・解放）を CUDA Graph
+    /// capture 排他へ参加させる共通ヘルパー（`ops.rs::CudaBackendOps::with_driver_call`／
+    /// `memory.rs::CudaMemory::with_driver_call` と同じ設計）。
     ///
-    /// 呼び出し元がホスト側形状検証（`validate_gemm_dims`／
-    /// `validate_tiled_k_bound`）を終えている前提で、`clone_htod` で A・B
-    /// を転送し、呼び出し元が構築済みの `cfg`（`LaunchConfig`）でカーネルを
-    /// 起動、`synchronize` の後 `clone_dtoh` で C を回収する（PoC-v2-3 の
-    /// `run_f32` と同じ構造）。
+    /// `run_naive_f32`／`run_tiled_f32` 等の公開低レベル API は `CudaBackendOps` を経由せず crate 外から
+    /// 直接呼べるため、各公開エントリの本体先頭で本ヘルパーを呼び、どの経路でも `context_cache::begin_driver_call`
+    /// の capture 排他検査を通す（別スレッドの SGD capture 中に無関係な操作が graph へ混入するのを防ぐ）。
     ///
-    /// **イシュー #1033 Review 指摘対応**: 以前は `block_dim` を受け取り
-    /// 内部で `launch_config(m, n, block_dim)`（`block_dim` = 出力タイル
-    /// サイズという 1 スレッド = 1 出力要素モデルの契約）を呼んでいたが、
-    /// tiled pipeline カーネル（256 スレッド 1 次元ブロックで `TP_BM x
-    /// TP_BN`＝64×64 タイルをレジスタブロッキング担当）はこの契約を満た
-    /// さず、`run_tiled_pipeline_f32` が `block_dim = (TP_BLOCK_THREADS,
-    /// 1, 1) = (256, 1, 1)` を渡すと `grid.x = n.div_ceil(256)` となって
-    /// 正しい `n.div_ceil(TP_BN=64)` より過小になり、`n > 256` の形状で C
-    /// の広範囲が未計算（未初期化メモリ）のまま返っていた。呼び出し元が
-    /// 自身のカーネルの実際のタイル形状に応じた `LaunchConfig` を構築して
-    /// 渡す方式へ変更し、`run_tiled_pipeline_f32` は
-    /// `launch_tiled_pipeline_f32` と同じ `tiled_pipeline_launch_config`
-    /// を使うようにした。naive/tiled は従来どおり `launch_config(m, n,
-    /// NAIVE_BLOCK_DIM/TILED_BLOCK_DIM)` を呼び出し元で構築する。
-    /// `CudaGemm` の driver 呼び出し（H2D 転送・カーネル起動・D2H
-    /// readback・確保・解放）を CUDA Graph capture 排他へ参加させる共通
-    /// ヘルパー（`ops.rs::CudaBackendOps::with_driver_call`／
-    /// `memory.rs::CudaMemory::with_driver_call` と同じ設計。codex-review
-    /// P0 指摘対応・PR #1390 是正）。
+    /// `resource_generations` は空スライス: `self` の `stream`／`allocator` はホスト `Tensor`／`&[f32]` 引数のみを
+    /// 読み書きし、呼び出しを跨いで生存する既存 `DeviceBuffer` を検査対象に持たない
+    /// （`memory.rs`／`ops.rs` の host-only 演算と同じ扱い）。
     ///
-    /// `run_naive_f32`／`run_tiled_f32` 等の公開低レベル API は
-    /// `CudaBackendOps` を経由せず crate 外から直接呼び出せるため、
-    /// 従来はこれらの呼び出しが `context_cache::begin_driver_call` の
-    /// capture 排他検査を一切通らず、共有ストリームへ直接転送・確保・
-    /// カーネル起動を発行していた（別スレッドが SGD capture 中でも
-    /// 拒否されず、drain・拒否を迂回して一時バッファ等の無関係な操作が
-    /// graph に混入しうる欠陥。codex-review 指摘）。本ヘルパーを各公開
-    /// エントリの本体先頭で呼ぶことで、直接構築・`ops.rs` 経由いずれの
-    /// 呼び出し経路でも同じ排他区間を通るようにする。
-    ///
-    /// `resource_generations` は空スライス（`self` が保持する `stream`／
-    /// `allocator` はホスト `Tensor`／`&[f32]` 引数のみを読み書きし、
-    /// 呼び出しを跨いで生存する既存 `DeviceBuffer` を検査対象に持たない
-    /// ため。`memory.rs`／`ops.rs` の host-only 演算と同じ扱い）。
-    ///
-    /// `f` の呼び出しより先に `CallToken` を束縛することで、Rust の drop
-    /// 順序（宣言の逆順）により `f` 内部で確保するデバイスバッファ
-    /// （`a_dev`／`b_dev`／`c_dev` 等。`run_f32_kernel` 参照）の解放が
-    /// 必ずこのトークンの生存区間の内側で起こる（`ops.rs::with_driver_call`
-    /// のコメント「解放」節と同じ設計判断）。
-    ///
-    /// 実体は [`context_cache::with_driver_call`] へ委譲する（codex-review
-    /// P0 指摘対応・PR #1390 再々修正で `gemm_wmma.rs`・`gemm_mma.rs`・
-    /// `gemm_mma_tf32.rs`・`gemm_mma_tf32x3.rs`・`transpose.rs` の同型
-    /// sub-struct とヘルパー実装を共有するために汎化した。挙動は従来の
-    /// 直接実装と完全に同一）。
+    /// `f` の呼び出しより先に `CallToken` を束縛するため、drop 順序（宣言の逆順）により `f` 内で確保する
+    /// デバイスバッファ（`a_dev`／`b_dev`／`c_dev` 等）の解放も必ずトークンの生存区間の内側で起こる
+    /// （`ops.rs::with_driver_call` のコメント「解放」節と同じ設計判断）。
+    /// 実体は [`context_cache::with_driver_call`] へ委譲する（`gemm_wmma.rs` 等の同型 sub-struct と共有）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -4842,7 +4556,7 @@ impl CudaGemm {
         context_cache::with_driver_call(self.ordinal, f)
     }
 
-    /// **H2D pinned staging（イシュー #1585）への薄い委譲**。各
+    /// **H2D pinned stagingへの薄い委譲**。各
     /// `run_*`／`launch_*` 系が `self.stream.clone_htod(data)` を直接
     /// 呼ぶ代わりに使う（`crate::host_staging` モジュール「H2D 用
     /// ステージング」節）。`self.ordinal` の現在世代（`context_cache::
@@ -4862,6 +4576,17 @@ impl CudaGemm {
         )
     }
 
+    /// f32 カーネル共通の起動手続き（naive/tiled/tiled pipeline 共通から呼ばれる）。
+    ///
+    /// 呼び出し元がホスト側形状検証（`validate_gemm_dims`／`validate_tiled_k_bound`）を終えている前提で、
+    /// `clone_htod` で A・B を転送し、呼び出し元が構築済みの `cfg`（`LaunchConfig`）でカーネルを起動、
+    /// `synchronize` の後 `clone_dtoh` で C を回収する（PoC-v2-3 の `run_f32` と同じ構造）。
+    ///
+    /// `LaunchConfig` は呼び出し元が自身のカーネルの実際のタイル形状に応じて構築して渡す。
+    /// tiled pipeline カーネル（256 スレッド 1 次元ブロックで 64×64 タイルを担当）は
+    /// `launch_config(m, n, block_dim)` の「1 スレッド = 1 出力要素」契約を満たさないため、
+    /// `run_tiled_pipeline_f32` は `launch_tiled_pipeline_f32` と同じ `tiled_pipeline_launch_config` を使う。
+    /// naive/tiled は `launch_config(m, n, NAIVE_BLOCK_DIM/TILED_BLOCK_DIM)` を呼び出し元で構築する。
     #[allow(clippy::too_many_arguments)]
     fn run_f32_kernel(
         &self,
@@ -4873,46 +4598,33 @@ impl CudaGemm {
         k: u32,
         cfg: LaunchConfig,
     ) -> Result<Vec<f32>, CudaError> {
-        // Cursor Bugbot 指摘（PR #240）: `validate_gemm_dims` は
-        // `backend-cpu::gemm_naive` と同様 m==0／n==0（a/c が空）を no-op
-        // として許容するが、その形状のまま `launch_config` を呼ぶと
-        // grid_dim の x（n 由来）または y（m 由来）が 0 になり、CUDA
-        // ドライバは 0 次元の起動を拒否する。CPU 側の no-op 契約
-        // （`backend-cpu/src/gemm.rs` の `n == 0` 早期 return コメント参照）
+        // `validate_gemm_dims` は `backend-cpu::gemm_naive` と同様 m==0／n==0 を no-op として許容するが、
+        // その形状で `launch_config` を呼ぶと grid_dim が 0 次元になり CUDA ドライバが起動を拒否する。
+        // CPU 側の no-op 契約（`backend-cpu/src/gemm.rs` の `n == 0` 早期 return）に揃え、
+        // 起動せず空の結果を返す（naive/tiled 共通）。
         // に揃え、カーネル起動自体を行わず空の結果を返す（naive/tiled 共通）。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
 
-        // Cursor Bugbot 指摘（PR #244）: `k == 0` の場合 `a`（m*k 要素）・
-        // `b`（k*n 要素）は共に空スライスになり、そのまま `clone_htod` を
-        // 呼ぶと 0 バイトのデバイスバッファ確保を driver に要求する。一部
-        // 環境の CUDA driver は 0 バイト確保を拒否するため（`cudarc` 経由の
-        // `cuMemAlloc` は 0 バイトで `CUDA_ERROR_INVALID_VALUE` を返しうる）、
-        // カーネル起動自体を回避し `m*n` 要素の全 0 ベクタを返す（K 方向の
-        // 累積対象が存在しない = C は全 0 という GEMM の数学的定義どおりの
-        // 契約。`tests/gemm_tiled.rs` の `tiled_f32_zero_k_returns_all_zero`
-        // 参照）。
+        // `k == 0` では `a`・`b` が共に空になり、そのまま `clone_htod` すると 0 バイト確保を driver に要求する。
+        // 一部環境の `cuMemAlloc` は 0 バイトで `CUDA_ERROR_INVALID_VALUE` を返しうるため、起動を回避して
+        // `m*n` 要素の全 0 ベクタを返す（K 方向の累積対象が無い C は全 0 という GEMM の定義。
+        // `tests/gemm_tiled.rs` の `tiled_f32_zero_k_returns_all_zero` 参照）。
         if k == 0 {
             return Ok(vec![0.0f32; (m as usize) * (n as usize)]);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: 以降が実際に driver へ
-        // 触れる区間（H2D 転送・確保・カーネル起動・readback）のため
-        // `Self::with_driver_call` で capture 排他へ参加させる（本関数
-        // doc コメント「共通の起動手続き」参照。`with_driver_call` doc
-        // コメント「解放」節のとおり、`_token`〈クロージャの捕獲経由で
-        // `f` 実行中ずっと生存〉により a_dev/b_dev/c_dev の解放もこの
-        // 排他区間の内側に収まる）。
+        // 以降が実際に driver へ触れる区間（H2D 転送・確保・カーネル起動・readback）のため、
+        // `Self::with_driver_call` で capture 排他へ参加させる（本関数 doc コメント「共通の起動手続き」参照）。
+        // `_token` がクロージャ経由で `f` 実行中ずっと生存するため、a_dev/b_dev/c_dev の解放もこの区間の内側に収まる。
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
             diag_count_h2d(std::mem::size_of_val(a));
             let b_dev = self.upload_h2d_new(b)?;
             diag_count_h2d(std::mem::size_of_val(b));
-            // イシュー #1020: 出力バッファはサイズクラス別プール
-            // （`crate::pool::CudaAllocator`）経由で確保する（都度
-            // `alloc_zeros`／解放していた固定費の削減。#1008 実測が主因の
-            // 1 つとして指摘）。naive/tiled いずれのカーネルも `if (row < m
+            // 出力バッファはサイズクラス別プール（`crate::pool::CudaAllocator`）経由で確保する
+            // （都度 `alloc_zeros`／解放する固定費の削減）。naive/tiled いずれのカーネルも `if (row < m
             // && col < n)` の書き込みガード内で全 `m*n` 要素を必ず埋める
             // （`kernels.rs` 参照）ため `alloc_uninit_f32` を使う（前利用
             // データの残留は起動直後に全要素上書きされ露出しない。OWASP A02
@@ -4956,32 +4668,21 @@ impl CudaGemm {
         })
     }
 
-    /// VJP 専用 NT/TN 転置入口（イシュー #1214）の内部ヘルパー: `src`
-    /// （論理形状 `rows`×`cols` 行優先のデバイス常駐バッファ。転置格納
-    /// オペランドの元 storage をそのまま H2D 転送したもの。呼び出し元は
-    /// `run_tiled_f32_nt`／`run_tiled_f32_tn`）を GPU 側 smem 転置カーネル
-    /// （`transpose_smem_f32`）で転置し、結果（論理形状 `cols`×`rows`
-    /// 行優先＝標準 storage）をプール確保した中間バッファへ書き込む。
-    ///
-    /// 転置先へは既存 NN GEMM カーネル（`select_tiled_f32_kernel` が選ぶ
-    /// classic／cp.async パイプライン）をそのまま渡せるため、GEMM カーネル
-    /// 側の変更は一切不要（`docs/matmul-vjp-zero-copy-decision.md` §4.3
-    /// 「採用: GPU 側 smem 転置 → 既存 NN GEMM カーネル」）。
+    /// VJP 専用 NT/TN 転置入口の内部ヘルパー: `src`（論理形状 `rows`×`cols` 行優先のデバイス常駐バッファ。
+    /// 転置格納オペランドの元 storage を H2D 転送したもの。呼び出し元は `run_tiled_f32_nt`／`run_tiled_f32_tn`）を
+    /// GPU 側 smem 転置カーネル（`transpose_smem_f32`）で転置し、結果（論理形状 `cols`×`rows` 行優先＝標準 storage）を
+    /// プール確保した中間バッファへ書き込む。転置先へは既存 NN GEMM カーネルをそのまま渡せるため
+    /// GEMM カーネル側の変更は不要（`docs/matmul-vjp-zero-copy-decision.md` §4.3）。
     ///
     /// # alloc_uninit の適用根拠
     ///
-    /// 転置カーネル（`kernels_transpose::transpose_smem_source_f32`）の
-    /// epilogue ストアガード `if (out_row < n && out_col < m)`（`n`/`m`
-    /// はカーネル引数。呼び出し規約は本関数の `cols`/`rows` に対応）は、
-    /// 出力グリッド全体（`rows*cols` 要素）を標準の行列転置としてちょうど
-    /// 1 回ずつ書き切る（重複書き込み・欠落のいずれも生じない）。その
-    /// ため確保直後の未初期化領域は起動完了までに全要素が上書きされ
-    /// 呼び出し元へ露出しない（`docs/backend-cuda-pool-allocator-
-    /// decision.md` §「`alloc_uninit` の適用」の確認済みケースに準じる）。
+    /// 転置カーネル（`kernels_transpose::transpose_smem_source_f32`）の epilogue ストアガード
+    /// `if (out_row < n && out_col < m)` は、出力グリッド全体（`rows*cols` 要素）を標準の行列転置として
+    /// ちょうど 1 回ずつ書き切る。確保直後の未初期化領域は起動完了までに全要素が上書きされ、
+    /// 呼び出し元へ露出しない（`docs/backend-cuda-pool-allocator-decision.md` §「`alloc_uninit` の適用」に準じる）。
     ///
-    /// 呼び出し元は `rows > 0 && cols > 0` を保証する契約（`run_tiled_f32_nt`／
-    /// `run_tiled_f32_tn` は `m == 0 || n == 0`／`k == 0` を本関数呼び出し
-    /// より前に早期 return する。`run_f32_kernel` と同型の契約）。
+    /// 呼び出し元は `rows > 0 && cols > 0` を保証する契約（`run_tiled_f32_nt`／`run_tiled_f32_tn` は
+    /// `m == 0 || n == 0`／`k == 0` を本関数より前に早期 return する。`run_f32_kernel` と同型）。
     fn transpose_to_pooled(
         &self,
         src: &CudaSlice<f32>,
@@ -5097,7 +4798,7 @@ impl CudaGemm {
         Ok(())
     }
 
-    /// VJP 専用 NT 転置入口（イシュー #1214）: `matmul_vjp` の d_weight
+    /// VJP 専用 NT 転置入口: `matmul_vjp` の d_weight
     /// （`Aᵀ @ g`。CUDA では `b`＝`g` が転置格納ではなく `a`＝`Aᵀ` を渡す
     /// 側が該当）や、より一般に「B が転置格納」なパターンを、`b`（正確
     /// には転置元 storage を表す `bt`。論理形状 `[n,k]` 行優先）を
@@ -5161,7 +4862,7 @@ impl CudaGemm {
         Ok(c_host)
     }
 
-    /// VJP 専用 TN 転置入口（イシュー #1214）: [`Self::run_tiled_f32_nt`]
+    /// VJP 専用 TN 転置入口: [`Self::run_tiled_f32_nt`]
     /// と対称の「A が転置格納」パターン。`at`（転置元 storage。論理形状
     /// `[k,m]` 行優先）を GPU 側 smem 転置カーネルで標準 `[m,k]` へ変換
     /// してから既存 NN GEMM カーネルへ渡す。呼び出し元は `ops.rs::
@@ -5225,53 +4926,26 @@ impl CudaGemm {
         self.transpose_smem_f32.is_some()
     }
 
-    /// [`Self::run_tiled_f32_nt`] の device-resident 直書き込み版
-    /// （イシュー #1559）: 結果をホストへ戻さず、呼び出し元が渡す
-    /// `c_dev`（`fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>` の
-    /// 指定オフセット部分ビュー。`ops.rs::CudaBackendOps::
-    /// gemm_fp32_strict_into_impl` が `CudaStorage::view_mut` 経由で
-    /// 構築する）へ直接書き込む。`ops.rs::CudaBackendOps::
-    /// gemm_fp32_strict_impl`（ホスト戻り値経路）とは異なり、`a`／`bt`
-    /// は常に「呼び出しごとに新規 `clone_htod` した全体バッファ」で
-    /// あるため（`DeviceParamStore` 常駐の a 側連結バッファを直接渡す
-    /// 呼び出し元は本イシュー時点で存在しない）、`select_tiled_f32_kernel`
-    /// の `a_offset` 引数には常に `0` を渡す
-    /// （`launch_tiled_f32_resident_nt`〈非 0 `a_offset` をとりうる〉との
-    /// 違い）。
+    /// [`Self::run_tiled_f32_nt`] の device-resident 直書き込み版: 結果をホストへ戻さず、呼び出し元が渡す
+    /// `c_dev`（`DeviceBuffer<f32>` の指定オフセット部分ビュー。`ops.rs::CudaBackendOps::
+    /// gemm_fp32_strict_into_impl` が `CudaStorage::view_mut` 経由で構築）へ直接書き込む。
+    /// `a`／`bt` は常に呼び出しごとに新規 `clone_htod` した全体バッファのため、`select_tiled_f32_kernel` の
+    /// `a_offset` には常に `0` を渡す（非 0 をとりうる `launch_tiled_f32_resident_nt` との違い）。
     ///
     /// # 設計判断 A（`transpose_to_pooled` 中間バッファの寿命・同期方針）
     ///
-    /// `transpose_to_pooled` が返す `PooledCudaHandle<f32>`（`b_std`）は
-    /// `Drop` 時に**即座に**プールへ返却される（`pool.rs::
-    /// PooledCudaHandle::Drop` はストリーム順序保証を持たない、純粋な
-    /// Rust 側の可変長プール操作）。`launch_tiled_f32_resident_nt` は
-    /// 戻り値として `b_std` を呼び出し元へ返し「次の同期点まで保持する」
-    /// 契約でこの問題を回避しているが、本メソッドの戻り値は
-    /// `Result<(), CudaError>` のみで自然な「次の同期点」を持たない。
-    /// そのため本メソッド内で GEMM 起動直後に `self.stream.synchronize()`
-    /// を呼んでから `b_std` を drop させる（関数末尾のスコープ終了で
-    /// 自然に drop）。呼び出しごとに 1 回の同期を追加するコストは、
-    /// 旧経路（`readback`〈D2H・sync〉+ ホスト `Vec`/`Tensor` 構築 +
-    /// `upload_into`〈H2D・sync〉＝ m*n 要素データ転送 2 回 + sync 2 回）
-    /// と比較し、データ転送ゼロで sync 1 回のみになるため net win が
-    /// 高いと判断する（実測は #1560 が引き継ぎ、GB10 実機での bit 同一
-    /// 検証・A/B のスキャフォールドを整備済み。
-    /// `docs/perf/train-resident-grad-device-update.md` §7・
-    /// `docs/perf/logs/train-resident-grad-cuda-1560/`。実機実測自体は
-    /// 本 PR 時点では未実施）。ストリーム順序保証
-    /// （`cuMemFreeAsync` 相当）に依存して本 `synchronize()` を省略する
-    /// 最適化は要レビュー承認の将来課題としてスコープ外のままとする。
+    /// `b_std`（`transpose_to_pooled` が返す `PooledCudaHandle<f32>`）は `Drop` 時に**即座に**プールへ返却され、
+    /// ストリーム順序保証を持たない。`launch_tiled_f32_resident_nt` は `b_std` を返して「次の同期点まで保持する」
+    /// 契約で回避するが、本メソッドは `Result<(), CudaError>` のみで同期点を持たない。
+    /// そのため GEMM 起動直後に `self.stream.synchronize()` を呼んでから `b_std` を drop させる
+    /// （GB10 実機実測は未実施。追跡は #1560。`docs/perf/train-resident-grad-device-update.md` §7）。
+    /// `synchronize()` を省く最適化はレビュー承認が要る将来課題でスコープ外。
     ///
     /// # 設計判断 B（出力オフセットのアラインメント）
     ///
-    /// `kernels_tiled_pipeline.rs`（64×64／128×64／Stream-K 全バリアント）・
-    /// `kernels.rs`（classic tiled_f32）いずれも C のエピローグストアは
-    /// `c[(size_t)r * n + cc] = acc[i][j]` 形式のスカラー書き込みであり
-    /// `float4` 等のベクトル化ストアではない（grep で確認済み）。
-    /// したがって `c_dev`（`out_offset` 分ずらした部分ビュー）に対する
-    /// 16 バイト整列制約は存在せず、`a_offset` 用の cp.async 整列ゲート
-    /// （`select_tiled_f32_kernel` の第 1 引数）とは無関係。追加の
-    /// フェイルクローズゲートは不要。
+    /// 全 tiled カーネル（`kernels_tiled_pipeline.rs` の全バリアントと `kernels.rs` の classic）の C エピローグは
+    /// `c[(size_t)r * n + cc] = acc[i][j]` のスカラー書き込みで、ベクトル化ストアではない。よって `c_dev`
+    /// （`out_offset` 分ずらした部分ビュー）に 16 バイト整列制約は無く、追加のフェイルクローズゲートは不要。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_tiled_f32_nt_into(
         &self,
@@ -5348,10 +5022,8 @@ impl CudaGemm {
             }
             None => Ok(()),
         };
-        // 設計判断 A: `b_std` がまだ GPU 上で読まれている間にプールへ
-        // 返却・別処理に再利用される race を防ぐため、drop（関数末尾の
-        // スコープ終了）より前に完了を待つ。縮約の起動失敗でも `?` で
-        // 抜けず必ず同期してから結果を返す（PR #3464 レビュー指摘）。
+        // 設計判断 A: `b_std` が GPU 上でまだ読まれている間にプールへ返却・再利用される race を防ぐため、
+        // drop（関数末尾）より前に完了を待つ。縮約の起動失敗でも `?` で抜けず必ず同期してから結果を返す。
         let sync_result = self.stream.synchronize();
         if sync_result.is_ok() {
             diag_count_stream_sync();
@@ -5361,7 +5033,7 @@ impl CudaGemm {
         Ok(())
     }
 
-    /// [`Self::launch_tiled_f32_nt_into`] の TN 版（イシュー #1559）:
+    /// [`Self::launch_tiled_f32_nt_into`] の TN 版:
     /// [`Self::run_tiled_f32_tn`] と対称の「A が転置格納」パターンを
     /// device-resident 直書き込みにする。設計判断 A・B は
     /// [`Self::launch_tiled_f32_nt_into`] のドキュメンテーションコメント
@@ -5463,7 +5135,7 @@ impl CudaGemm {
                 });
             }
             *slot = Some(self.stream.alloc_zeros::<f32>(len)?);
-            // 旧領域を焼き込んだ Graph を無効化するため世代を進める（#3260）。
+            // 旧領域を焼き込んだ Graph を無効化するため世代を進める。
             // 呼び出し元はワークスペース mutex を保持しており、`with_workspace_epoch` と排他。
             self.workspace_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5547,28 +5219,23 @@ impl CudaGemm {
             })
     }
 
-    /// dW のデバイス入力 GEMM（イシュー #3223。`ops.rs::CudaBackendOps::
-    /// gemm_fp32_strict_into_device_impl` から呼ばれる）。ホスト版
-    /// [`Self::launch_tiled_f32_tn_into`]／[`Self::launch_tiled_f32_nt_into`] と同じ
-    /// 手順（転置で実体化 → `select_tiled_f32_kernel(0, ..)` → bias 縮約）を、
-    /// H2D・`synchronize`・プール由来の転置バッファなしで積む。
+    /// dW のデバイス入力 GEMM（`ops.rs::CudaBackendOps::gemm_fp32_strict_into_device_impl` から呼ばれる）。
+    /// ホスト版 [`Self::launch_tiled_f32_tn_into`]／[`Self::launch_tiled_f32_nt_into`] と同じ手順
+    /// （転置で実体化 → `select_tiled_f32_kernel(0, ..)` → bias 縮約）を、H2D・`synchronize`・
+    /// プール由来の転置バッファなしで積む。
     ///
-    /// - `Tn`: `a` は格納 `[k, m]`（論理 `[m, k]` の転置）、`b` は `[k, n]`。`a` を
-    ///   ワークスペースへ転置して GEMM。bias は `b` を `outer=1, axis=k, inner=n`。
-    /// - `Nt`: `a` は `[m, k]`、`b` は格納 `[n, k]`。`b` を転置して GEMM。bias は
-    ///   `b` の格納を `outer=n, axis=k, inner=1`。
-    /// - `a`・`b` は [`BasedArg`]（ビューと確保先頭からの要素 offset を一体で保持。#4573 で
-    ///   従来の `direct_offset` 自己申告引数を廃止）。転置せず直接 GEMM へ渡す側（Tn は `b`、Nt は `a`）の
-    ///   `base_offset()` を使う。`tiled_f32_kernel_kind` の整列ゲートは A の
-    ///   offset しか見ないため、直接渡す側が 4 要素（16 バイト）境界でなければ
-    ///   staging スロットへコピーしてから渡す（cp.async の非整列ロードを構造的に
-    ///   避ける。カーネル選択はホスト版の offset 0 と同一になり bit 一致の根拠が
-    ///   保たれる）。基底確保は 256 バイト整列の前提。
+    /// - `Tn`: `a` は格納 `[k, m]`（論理 `[m, k]` の転置）、`b` は `[k, n]`。`a` をワークスペースへ転置して
+    ///   GEMM。bias は `b` を `outer=1, axis=k, inner=n`。
+    /// - `Nt`: `a` は `[m, k]`、`b` は格納 `[n, k]`。`b` を転置して GEMM。bias は `b` の格納を
+    ///   `outer=n, axis=k, inner=1`。
+    /// - `a`・`b` は [`BasedArg`]（ビューと確保先頭からの要素 offset を一体で保持）。転置せず直接 GEMM へ渡す側
+    ///   （Tn は `b`、Nt は `a`）の `base_offset()` を使う。`tiled_f32_kernel_kind` の整列ゲートは A の offset
+    ///   しか見ないため、直接渡す側が 4 要素（16 バイト）境界でなければ staging スロットへコピーしてから渡す
+    ///   （cp.async の非整列ロードを避け、カーネル選択をホスト版の offset 0 と同一に保つ）。基底確保は 256 バイト整列の前提。
     ///
-    /// 同期しない（起動のみ）。完了保証は呼び出し元の次の同期点。ホスト版の
-    /// 明示 `synchronize()` はプール由来バッファの drop 前同期のためで、本入口は
-    /// プールを使わないため不要。`m`・`n`・`k` が 0 の形状は呼び出し元が
-    /// `Unsupported` で拒否する契約（ここへ来たら `InvalidShape`）。
+    /// 同期しない（起動のみ）。完了保証は呼び出し元の次の同期点。ホスト版の明示 `synchronize()` は
+    /// プール由来バッファの drop 前同期のためで、本入口はプールを使わないため不要。`m`・`n`・`k` が 0 の形状は
+    /// 呼び出し元が `Unsupported` で拒否する契約（ここへ来たら `InvalidShape`）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_gemm_dw_device(
         &self,
@@ -5673,7 +5340,7 @@ impl CudaGemm {
     ///   ワークスペースへ転置して GEMM。
     /// - `b_transposed = false`: `b` は `[q, r]`。`b_offset` が 4 要素境界でなければ
     ///   staging へコピーしてから渡す（[`Self::launch_gemm_dw_device`] と同じ理由）。
-    /// - `w`・`b` は [`BasedArg`]（#4573 で従来の `w_offset`・`b_offset` 自己申告引数を廃止）。
+    /// - `w`・`b` は [`BasedArg`]（offset の自己申告引数は持たない）。
     ///   `w.base_offset()` はホスト版と同じく実 offset を `select_tiled_f32_kernel` へ渡す
     ///   （A の整列ゲートが選択入力としてホスト版と同一になる）。
     ///
@@ -5762,7 +5429,7 @@ impl CudaGemm {
     }
 
     /// GEMM 起動直後（同期前）に、GEMM が読んだ device バッファ `src` から
-    /// bias 勾配を縮約して `t.out` へ書く（イシュー #3204）。同一ストリーム
+    /// bias 勾配を縮約して `t.out` へ書く。同一ストリーム
     /// 上の起動なので GEMM との順序は保証される。縮約軸長 1 は和を取らず
     /// 直接コピーする（ホスト参照が `-0.0` を保つため。カーネルでは
     /// `0.0 + (-0.0) = +0.0` になる）。
@@ -5808,11 +5475,11 @@ impl CudaGemm {
             return Ok(vec![f16::ZERO; (m as usize) * (n as usize)]);
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `run_f32_kernel` と
+        // `run_f32_kernel` と
         // 同一の根拠で `Self::with_driver_call` を経由する（上記コメント
         // 参照）。
         self.with_driver_call(|| {
-            // イシュー #1585: `upload_h2d_new` は f32 専用（H2D pinned
+            // `upload_h2d_new` は f32 専用（H2D pinned
             // staging は本イシューのスコープでは f32 経路限定。非 f32
             // （f16）H2D の staging はスコープ外）のため、f16 カーネル
             // は従来どおり `clone_htod` を直接呼ぶ。
@@ -5847,37 +5514,25 @@ impl CudaGemm {
         })
     }
 
-    /// A・B（f32）をホスト→デバイスへ転送する（tiled f32／WMMA(TF32) の
-    /// H2D 部分の切り出し。`gemm_mma.rs::CudaMmaGemm::upload_f16` と同じ
-    /// 理由でベンチマークが転送とカーネル実行を分離できるよう公開する。
-    /// PR #349 codex-review 指摘 P1「PyTorch 参照計測（`torch.matmul`+
-    /// `torch.cuda.synchronize()` のみ。入力テンソルは計測ループ開始前に
-    /// 生成済みで反復ごとの H2D 転送・出力バッファ確保を含まない。
-    /// `docs/spec/03-poc/poc-v2-3-cuda-gemm/code/pytorch/gemm_bench_torch_cuda.py`
-    /// 実測確認済み）と計測境界を揃える」対応。tiled f32・WMMA(TF32) は
-    /// いずれも入力が f32 のため 1 メソッドで共有する）。
+    /// A・B（f32）をホスト→デバイスへ転送する（tiled f32／WMMA(TF32) の H2D 部分の切り出し）。
+    /// `gemm_mma.rs::CudaMmaGemm::upload_f16` と同じ理由で、ベンチマークが転送とカーネル実行を分離できる
+    /// よう公開する（PyTorch 参照計測は入力を計測ループ前に生成済みで、H2D 転送・出力確保を含まない。
+    /// 計測境界を揃えるため。`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/pytorch/gemm_bench_torch_cuda.py`）。
+    /// tiled f32・WMMA(TF32) は入力が同じ f32 のため 1 メソッドで共有する。
     ///
-    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]
-    /// （codex-review P0 指摘対応・PR #1390 再々修正）。呼び出し元が本関数
-    /// の戻り値をまたいだ複数呼び出しの間保持し最終的に drop する際、その
-    /// drop も capture 排他へ参加させる（`GuardedSlice` ドキュメンテーション
-    /// コメント「背景」節参照。生の `CudaSlice::drop` は排他機構を経由
-    /// しないため、`with_driver_call` によるここでの確保保護だけでは
-    /// 不十分だった）。**`GuardedSlice<T>` は `Deref`／`DerefMut` を実装
-    /// しない**（`&CudaSlice<T>` への変換は提供しない。理由は
-    /// `GuardedSlice` ドキュメンテーションコメント「公開アクセス面」節
-    /// 参照。codex-review P2 指摘対応・PR #1390 再修正）。呼び出し元は
-    /// `&GuardedSlice<f32>`／`&mut GuardedSlice<f32>` をそのまま受け取る
-    /// 本クレートの公開 `launch_*`／`download_*` 系 API（例:
-    /// [`Self::download_f32`]）へ渡す。内部の `CudaSlice<T>` への到達は
-    /// 本クレート内限定の `GuardedSlice::as_raw`／`as_raw_mut`
-    /// （`pub(crate)`）のみが行う。
+    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]。呼び出し元が複数呼び出しの間保持して
+    /// 最終的に drop する際、その drop も capture 排他へ参加させるため（`GuardedSlice` ドキュメンテーション
+    /// コメント「背景」節参照。生の `CudaSlice::drop` は排他機構を経由しない）。
+    /// **`GuardedSlice<T>` は `Deref`／`DerefMut` を実装しない**（`&CudaSlice<T>` への変換を提供しない。
+    /// 理由は同コメント「公開アクセス面」節）。呼び出し元は `&GuardedSlice<f32>`／`&mut GuardedSlice<f32>` を
+    /// 公開 `launch_*`／`download_*` 系 API（例: [`Self::download_f32`]）へ渡す。内部の `CudaSlice<T>` への
+    /// 到達は本クレート内限定の `GuardedSlice::as_raw`／`as_raw_mut`（`pub(crate)`）のみが行う。
     pub fn upload_f32(
         &self,
         a: &[f32],
         b: &[f32],
     ) -> Result<(GuardedSlice<f32>, GuardedSlice<f32>), CudaError> {
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         self.with_driver_call(|| {
             let a_dev = self.upload_h2d_new(a)?;
@@ -5893,7 +5548,7 @@ impl CudaGemm {
     /// 同じ理由で公開する。tiled f32・WMMA(TF32) で共有）。戻り値の型に
     /// ついては [`Self::upload_f32`] ドキュメンテーションコメント参照。
     pub fn alloc_output_f32(&self, m: u32, n: u32) -> Result<GuardedSlice<f32>, CudaError> {
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
+        // `Self::with_driver_call`
         // 参照。
         self.with_driver_call(|| {
             let c_dev = self
