@@ -17,7 +17,7 @@
 //!
 //! `require_keys` を `pub mod` にすると同名のモジュールと関数が並存し `use` が両方を取り込むため、
 //! 非公開にして型・関数だけ再エクスポートする。`require_keys::LoadError` と
-//! [`st_load::LoadError`] は独立実装として並存する。
+//! [`st_load::LoadError`] は独立実装として並存する（統合整理の要否は #74 で追跡）。
 
 pub mod onnx;
 pub mod ops;

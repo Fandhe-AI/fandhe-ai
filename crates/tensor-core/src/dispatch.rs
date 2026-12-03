@@ -20,7 +20,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     /// 32bit 浮動小数点。CUDA では既定で Tiled 経路（TF32 既定採用は
-    /// 実測・承認まで保留。§4 参照）。Metal では形状閾値付きで
+    /// 実測・承認まで保留〈#186〉。§4 参照）。Metal では形状閾値付きで
     /// `simdgroup_matrix` 経路の対象になる。
     F32,
     /// 16bit 浮動小数点（`half::f16`）。CUDA WMMA 経路の対象
@@ -86,7 +86,7 @@ pub const CUDA_WMMA_MIN_CC: (i32, i32) = (7, 0);
 /// CUDA TF32 経路が要求する compute capability 下限（major, minor）。
 ///
 /// Ampere（cc 8.0）以降という世代対応による**暫定値**（`docs/dispatch-rules-design.md` §2 表）。
-/// TF32 経路の採用は実測と承認まで保留のため、現状の [`select_gemm_kernel`] では未使用
+/// TF32 経路の採用は実測と承認まで保留（#186）のため、現状の [`select_gemm_kernel`] では未使用
 /// （f32 は常に [`KernelKind::Tiled`]。§4）。将来の分岐点として定義だけ置く。
 pub const CUDA_TF32_MIN_CC: (i32, i32) = (8, 0);
 

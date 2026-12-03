@@ -5,7 +5,7 @@
 //! （`.claude/rules/security.md` A08「判定の迂回経路を作らない」）。
 //!
 //! # スコープ境界
-//! - bench: CLI から起動できるワークロードが未定義なため、measured 経路は常に
+//! - bench: CLI から起動できるワークロードが未定義なため（CLI 結線は #111 系）、measured 経路は常に
 //!   [`BenchSignal::NotRun`] を構築する。`decide()` は `NotRun` を「逸脱なし」と扱う。
 //! - 公開 API 破壊検出: `crate::checks::api_stability` は行シグネチャ比較に留める。
 //!

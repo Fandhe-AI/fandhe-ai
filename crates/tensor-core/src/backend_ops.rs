@@ -3581,7 +3581,7 @@ pub trait BackendOps {
     ///
     /// # デフォルト実装
     /// 既定は [`BackendError::Unsupported`]（黙ってホストへ落とさない。A08。CPU・CUDA・Metal がオーバーライドする。
-    /// CUDA・Metal の実機 bit 比較は未検証。ROCm は未実装）。
+    /// CUDA・Metal の実機 bit 比較は未検証〈CUDA は #4509〉。ROCm は未実装）。
     fn conv2d_backward_weight_device_tracked(
         &self,
         _input: DeviceBufferView<'_>,
