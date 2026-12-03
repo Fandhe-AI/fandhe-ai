@@ -1323,12 +1323,11 @@ compile_error!(
 const O_NOFOLLOW: i32 = 0x0100;
 
 /// Linux の `ENOTDIR`（`<asm-generic/errno-base.h>` では `20`）。
-/// [`is_confirmed_non_directory_open_error`] 用（イシュー #509 PR #677
-/// Cursor Bugbot 再指摘対応: `open_dir_nofollow`／`opendirat_nofollow`
-/// の失敗原因を「確実に非ディレクトリ」と「それ以外（fd 枯渇・権限
-/// 不足等）」に区別するため、errno の生値を見る必要がある。
-/// `std::io::ErrorKind::NotADirectory`（`io_error_more`）は本ワーク
-/// スペースの stable toolchain では未安定化のため使えない）。
+/// [`is_confirmed_non_directory_open_error`] 用。`open_dir_nofollow`／
+/// `opendirat_nofollow` の失敗原因を「確実に非ディレクトリ」と「それ以外
+/// （fd 枯渇・権限不足等）」に区別するため、errno の生値を見る必要がある。
+/// `std::io::ErrorKind::NotADirectory`（`io_error_more`）は本ワークスペースの
+/// stable toolchain では未安定化のため使えない。
 #[cfg(target_os = "linux")]
 const ENOTDIR: i32 = 20;
 
@@ -1351,11 +1350,10 @@ const ENOTDIR: i32 = 20;
 const ELOOP: i32 = 62;
 
 /// Linux の `O_NONBLOCK`（`<fcntl.h>`。8 進数 `04000`）。[`open_nofollow`]
-/// ／[`openat_nofollow`] 用（イシュー #509 codex-review P0 指摘対応:
-/// キャッシュエントリの `kernel.cu`／`kernel.ptx` として FIFO 等の特殊
-/// ファイルを配置されると、`O_NONBLOCK` なしの `open` は writer 待ちで
-/// ハングしうる〈外部由来キャッシュエントリの種類検証欠落による DoS〉）。
-/// 正規ファイルに対しては `O_NONBLOCK` は open／read の挙動を変えない
+/// ／[`openat_nofollow`] 用。キャッシュエントリの `kernel.cu`／`kernel.ptx`
+/// として FIFO 等の特殊ファイルを配置されると、`O_NONBLOCK` なしの `open` は
+/// writer 待ちでハングしうる（外部由来キャッシュエントリの種類検証欠落による
+/// DoS）。正規ファイルに対しては `O_NONBLOCK` は open／read の挙動を変えない
 /// （POSIX `open(2)`）ため、通常のキャッシュ読み出しには影響しない。
 #[cfg(target_os = "linux")]
 const O_NONBLOCK: i32 = 0o4000;
@@ -1366,26 +1364,24 @@ const O_NONBLOCK: i32 = 0o4000;
 const O_NONBLOCK: i32 = 0x0004;
 
 /// macOS（Darwin）の `O_CLOEXEC`（`<fcntl.h>` では `0x01000000`）。
-/// [`openat_nofollow`] 専用（イシュー #509 PR #677 codex-review P2
-/// 指摘対応）。
+/// [`openat_nofollow`] 専用。
 ///
 /// [`open_nofollow`]／[`open_dir_nofollow`] は `std::fs::OpenOptions`
 /// 経由で開くため、std が全 Unix open 系呼び出しへ既定で付与する
-/// close-on-exec（`sys::pal::unix::fs` 実装。fork/exec 先へ fd を漏らさない
-/// ための std 既定動作）を自動的に受け取る。一方 `openat_nofollow` は
-/// std を経由しない `extern "C"` の `openat(2)` 直接呼び出しのため
-/// std の既定付与が及ばず、明示的に `O_CLOEXEC` を渡さない限り生成
-/// fd に close-on-exec が設定されない（`self-repair` 等がサブ
-/// プロセスを fork/exec する経路と将来結合した場合、この fd がキャッシュ
-/// エントリの中身を子プロセスへ意図せず漏出させうる）。
+/// close-on-exec（fork/exec 先へ fd を漏らさないための std 既定動作）を
+/// 自動的に受け取る。一方 `openat_nofollow` は std を経由しない
+/// `extern "C"` の `openat(2)` 直接呼び出しのため std の既定付与が及ばず、
+/// 明示的に `O_CLOEXEC` を渡さない限り生成 fd に close-on-exec が設定
+/// されない（`self-repair` 等がサブプロセスを fork/exec する経路と結合
+/// した場合、この fd がキャッシュエントリの中身を子プロセスへ意図せず
+/// 漏出させうる）。
 #[cfg(target_os = "macos")]
 const O_CLOEXEC: i32 = 0x0100_0000;
 
 /// macOS（Darwin）の `O_CREAT`（`<fcntl.h>` では `0x0200`）。
-/// [`create_file_pinned`]・[`create_dir_all_verified`] macOS 版用（イシュー
-/// #509 PR #677 codex-review P0 再指摘対応: 旧パスベース実装が呼んでいた
-/// [`fs::write`]（既存ファイルを暗黙に truncate する）相当の書き込みを、
-/// fd 起点かつ排他生成に置き換えるためのフラグ）。
+/// [`create_file_pinned`]・[`create_dir_all_verified`] macOS 版用。
+/// [`fs::write`]（既存ファイルを暗黙に truncate する）ではなく、fd 起点かつ
+/// 排他生成で書き込むためのフラグ。
 #[cfg(target_os = "macos")]
 const O_CREAT: i32 = 0x0200;
 
@@ -1402,22 +1398,20 @@ const O_EXCL: i32 = 0x0800;
 const O_WRONLY: i32 = 0x0001;
 
 /// macOS（Darwin）の `unlinkat(2)` `AT_REMOVEDIR`（`<fcntl.h>` では
-/// `0x0080`）。[`unlinkat_raw`] 用（イシュー #509 PR #677 codex-review P0
-/// 指摘対応）。指定時は対象を空ディレクトリとして `rmdir(2)` 相当で削除
-/// し、非指定時は通常ファイル・symlink 自体を `unlink(2)` 相当で削除する。
+/// `0x0080`）。[`unlinkat_raw`] 用。指定時は対象を空ディレクトリとして
+/// `rmdir(2)` 相当で削除し、非指定時は通常ファイル・symlink 自体を
+/// `unlink(2)` 相当で削除する。
 #[cfg(target_os = "macos")]
 const AT_REMOVEDIR: i32 = 0x0080;
 
 /// macOS（Darwin）の `fcntl(2)` `F_GETPATH`（`<fcntl.h>` では `50`）。
-/// [`real_path_of_fd`] 用（イシュー #509 PR #677 codex-review P0 再指摘
-/// 対応: [`create_dir_all_verified`] macOS 版のコンテインメント再検証で、
-/// Linux 版の `/proc/self/fd/<fd>`（[`proc_fd_path`]）に相当する
-/// 「fd が指す実体の現在の絶対パス」を取得する唯一の標準手段として使う）。
+/// [`real_path_of_fd`] 用。[`create_dir_all_verified`] macOS 版のコンテイン
+/// メント再検証で、Linux 版の `/proc/self/fd/<fd>`（[`proc_fd_path`]）に相当する
+/// 「fd が指す実体の現在の絶対パス」を取得する唯一の標準手段として使う。
 #[cfg(target_os = "macos")]
 const F_GETPATH: std::os::raw::c_int = 50;
 
-/// `path` を `O_NOFOLLOW | O_NONBLOCK` 付きで開く（[`load_cache_entry_in`]
-/// 用。イシュー #509 codex-review P0 指摘対応）。
+/// `path` を `O_NOFOLLOW | O_NONBLOCK` 付きで開く（[`load_cache_entry_in`] 用）。
 ///
 /// 最終コンポーネントが symlink であれば `open(2)` 自体をカーネルが
 /// 拒否するため、「symlink でないことを確認してから読む」という 2 手順
@@ -1458,17 +1452,16 @@ fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
 
 /// Linux の `O_DIRECTORY`（`<fcntl.h>`。x86_64 等の asm-generic 系
 /// アーキテクチャでは 8 進数 `0200000`）。
-/// [`open_dir_nofollow`] 用（イシュー #509 codex-review P0 再指摘対応:
-/// [`create_dir_all_verified`]／[`load_cache_entry_in`] の fd 起点実装が
-/// 対象を確実にディレクトリへ限定するために使う）。[`O_NOFOLLOW`] 定数と
-/// 同じ理由で `libc`／`rustix` を使わず自前定義する。
+/// [`open_dir_nofollow`] 用（[`create_dir_all_verified`]／
+/// [`load_cache_entry_in`] の fd 起点実装が対象を確実にディレクトリへ
+/// 限定するために使う）。[`O_NOFOLLOW`] 定数と同じ理由で `libc`／`rustix`
+/// を使わず自前定義する。
 ///
-/// **aarch64 Linux では値が異なる**（[`O_NOFOLLOW`] のコメント・
-/// イシュー #1107 参照）。asm-generic 値（`0200000`）を aarch64 の
-/// UAPI 上で解釈すると `O_DIRECT` を意味し、ディレクトリ（tmpfs 含む）
-/// への open をカーネルが `EINVAL`（os error 22）で拒否する。GB10
-/// 実機の JIT キャッシュルート pin 失敗（`open_dir_nofollow` 経由）は
-/// この誤値が原因だった。
+/// **aarch64 Linux では値が異なる**（[`O_NOFOLLOW`] のコメント参照）。
+/// asm-generic 値（`0200000`）を aarch64 の UAPI 上で解釈すると `O_DIRECT`
+/// を意味し、ディレクトリ（tmpfs 含む）への open をカーネルが `EINVAL`
+/// （os error 22）で拒否する（GB10 実機で JIT キャッシュルート pin が
+/// 失敗した原因）。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_DIRECTORY: i32 = 0o200000;
 
@@ -1484,8 +1477,7 @@ const O_DIRECTORY: i32 = 0o40000;
 const O_DIRECTORY: i32 = 0x100000;
 
 /// `path` を `O_NOFOLLOW | O_DIRECTORY` 付きで開く（[`create_dir_all_verified`]
-/// ／[`load_cache_entry_in`] の Linux 版 fd pin 用。イシュー #509
-/// codex-review P0 再指摘対応）。
+/// ／[`load_cache_entry_in`] の Linux 版 fd pin 用）。
 ///
 /// 最終コンポーネントが symlink または非ディレクトリであれば `open(2)`
 /// 自体が `ELOOP`／`ENOTDIR` で拒否する。返した [`fs::File`] は
@@ -1502,8 +1494,7 @@ fn open_dir_nofollow(path: &Path) -> std::io::Result<fs::File> {
 }
 
 /// pin 済みディレクトリ fd を指す `/proc/self/fd/<fd>` magic path
-/// （`proc(5)`）を返す（Linux 限定。イシュー #509 codex-review P0
-/// 再指摘対応）。
+/// （`proc(5)`）を返す（Linux 限定）。
 ///
 /// `libc`／`rustix` の `openat`／`mkdirat`（fd 起点でパス再解決を避ける
 /// システムコール）は許容依存 8 区分（`.claude/rules/deps-policy.md`）
@@ -1511,11 +1502,10 @@ fn open_dir_nofollow(path: &Path) -> std::io::Result<fs::File> {
 /// は fd が指す実体（inode）への magic symlink で、その配下
 /// （`/proc/self/fd/<fd>/name`）へのパス解決は「fd が指すディレクトリを
 /// 起点に `name` の 1 コンポーネントだけを解決する」ため、`openat` と
-/// 等価な効果を std のみ（`fs::File`／`PathBuf` の文字列組み立てのみ）
-/// で得られる（`man 5 proc` の `/proc/[pid]/fd/` 節）。macOS の
-/// `/dev/fd/<fd>`（`fdesc` ファイルシステム）は `<fd>` 自体をノードとして
-/// 提供するのみで配下へのパス継続解決をサポートしないため、本手法は
-/// `target_os = "linux"` に閉じる（[`create_dir_all_verified`]／
+/// 等価な効果を std のみで得られる（`man 5 proc` の `/proc/[pid]/fd/` 節）。
+/// macOS の `/dev/fd/<fd>`（`fdesc` ファイルシステム）は `<fd>` 自体を
+/// ノードとして提供するのみで配下へのパス継続解決をサポートしないため、
+/// 本手法は `target_os = "linux"` に閉じる（[`create_dir_all_verified`]／
 /// [`load_cache_entry_in`] の macOS 版は本手法を使わない別実装を持つ）。
 #[cfg(target_os = "linux")]
 fn proc_fd_path(dir: &fs::File) -> PathBuf {
@@ -1523,41 +1513,24 @@ fn proc_fd_path(dir: &fs::File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
-// POSIX `openat(2)` の FFI 宣言（macOS 版 `load_cache_entry_in` 用。
-// イシュー #509 codex-review P0 再指摘〈TOCTOU〉対応）。
+// POSIX `openat(2)` の FFI 宣言（macOS 版 `load_cache_entry_in` 用）。
 //
-// `libc`／`rustix` クレートは許容依存 8 区分（`.claude/rules/
-// deps-policy.md`）外のためユーザー承認なしに追加できない（`O_NOFOLLOW`
-// 定数のコメントと同じ制約）。一方 macOS の `/dev/fd/<fd>` は配下への
-// パス継続解決をサポートしないため（`proc_fd_path` のドキュメン
-// テーションコメント参照）、Linux 版と同じ「fd 経由でパス再解決を
-// 避ける」手法を適用できない。そこで std のみでは到達できない `openat`
-// システムコールを、新規クレートを追加せず `extern "C"` 宣言（libSystem
-// が提供する libc シンボルへリンクする FFI 境界）で直接呼ぶ。`unsafe`
-// は FFI 境界の必要最小限に留める方針（`.claude/rules/security.md`）に
-// 沿い、本関数は `openat_nofollow` の内部でのみ使う（rustdoc は extern
-// ブロックへの `///` ドキュメンテーションコメントを認識しないため
-// `//` の通常コメントとする。`aarch64-apple-darwin` クロスチェックで
-// unused-doc-comments として検出）。
+// `libc`／`rustix` は許容依存 8 区分（`.claude/rules/deps-policy.md`）外で追加
+// できず、macOS の `/dev/fd/<fd>` は配下へのパス継続解決をサポートしない
+// （`proc_fd_path` 参照）ため Linux 版の手法も使えない。そこで `openat` を
+// 新規クレートなしで `extern "C"` 宣言で直接呼ぶ。`unsafe` は FFI 境界の必要
+// 最小限に留める（`.claude/rules/security.md`）。rustdoc は extern ブロックへの
+// `///` を認識せず unused-doc-comments になるため `//` の通常コメントとする。
 //
-// POSIX の実 C シグネチャは `int openat(int, const char *, int, ...)`
-// という variadic 関数（`mode_t mode` は `O_CREAT`／`O_TMPFILE` 指定時
-// のみ渡される可変引数）である。`...` を落とし固定 3 引数として宣言
-// すると、可変引数を 1 つも渡さない呼び出しであっても Rust コンパイラ
-// が非 variadic 呼び出し規約でコード生成しうる（イシュー #509 PR #677
-// codex-review P0 再指摘: `aarch64-apple-darwin` の Apple 独自 ABI は
-// variadic 呼び出しに対し固定引数と異なるスタック渡し規約を要求する
-// ため、宣言と実体の不一致は未定義動作になりうる）。以下は `...` を
-// 明示し、呼び出し側（[`openat_nofollow`]）も可変引数を 1 つも渡さず
-// `mode` 相当の引数を渡さない（`O_CREAT` を指定しないため mode は
-// 意味を持たない）ことで、実体の variadic 関数へ ABI 上安全に対応
-// させる。
-// 同ブロックへ `mkdirat`／`renameat`（イシュー #509 PR #677 codex-review
-// P0 再指摘対応: [`create_subdir_pinned`]・[`rename_pinned`] macOS 版・
-// [`create_dir_all_verified`] macOS 版が使う）を追加する。両者とも POSIX
-// では固定引数の非 variadic 関数（`mkdirat` の `mode_t mode` は常に
-// 必須引数、`renameat` に可変引数はない）であり、`openat` のような ABI
-// 上の注意点は生じない。
+// 実 C シグネチャは variadic の `int openat(int, const char *, int, ...)`
+// （`mode_t mode` は `O_CREAT`／`O_TMPFILE` 指定時のみ）。`...` を落とすと
+// `aarch64-apple-darwin` の Apple 独自 ABI（variadic は固定引数と異なる
+// スタック渡し）で未定義動作になりうるため `...` を明示し、呼び出し側
+// （[`openat_nofollow`]）は `O_CREAT` を指定せず可変引数を渡さない。同ブロックの
+// `mkdirat`／`renameat` は POSIX で固定引数の非 variadic 関数のため、ABI 上の
+// 注意点は無い。
+// [`create_dir_all_verified`] の macOS 版が使う）は POSIX で固定引数の
+// 非 variadic 関数のため、ABI 上の注意点は無い。
 //
 // SAFETY: 3 関数とも libSystem（macOS の libc 実体）が提供する POSIX
 // 標準シンボルであり、リンク時に解決される（`unsafe extern` の安全性は
@@ -1593,10 +1566,9 @@ unsafe extern "C" {
         newpath: *const std::os::raw::c_char,
     ) -> std::os::raw::c_int;
 
-    // `unlinkat`（イシュー #509 PR #677 codex-review P0 指摘対応:
-    // [`remove_child_pinned`] macOS 版が使う。`AT_REMOVEDIR` フラグ指定時は
+    // `unlinkat`（[`remove_child_pinned`] macOS 版が使う。`AT_REMOVEDIR` 指定時は
     // 空ディレクトリの削除〈`rmdir(2)` 相当〉、非指定時は通常ファイル・
-    // symlink 自体の削除〈`unlink(2)` 相当〉になる。POSIX で固定 3 引数の
+    // symlink 自体の削除〈`unlink(2)` 相当〉。POSIX で固定 3 引数の
     // 非 variadic 関数）。
     fn unlinkat(
         dirfd: std::os::raw::c_int,
@@ -1607,14 +1579,14 @@ unsafe extern "C" {
 
 /// macOS（Darwin）の `mode_t`（`<sys/_types/_mode_t.h>` では
 /// `__uint16_t`）。[`mkdirat`]／[`openat`]（`O_CREAT` 使用時）の第 3 引数
-/// 型として使う（イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// 型として使う。
 #[cfg(all(unix, not(target_os = "linux")))]
 type ModeT = u16;
 
-/// pin 済みディレクトリ fd を起点に `openat(2)` を呼ぶ共通実装（イシュー
-/// #509 PR #677 codex-review P0 再指摘対応。[`openat_nofollow`]（ファイル
-/// 読み取り用）・[`opendirat_nofollow`]（ディレクトリ descent 用）・
-/// [`create_file_pinned`] macOS 版（新規作成用）が共用する）。
+/// pin 済みディレクトリ fd を起点に `openat(2)` を呼ぶ共通実装
+/// （[`openat_nofollow`]（ファイル読み取り用）・[`opendirat_nofollow`]
+/// （ディレクトリ descent 用）・[`create_file_pinned`] macOS 版（新規作成用）が
+/// 共用する）。
 ///
 /// `mode` は `flags` に `O_CREAT` を含む場合のみ `Some` を渡す（`openat`
 /// は宣言上 variadic〈[`openat`] 宣言のコメント参照〉であり、実際に
@@ -1678,19 +1650,17 @@ fn openat_raw(
 /// O_DIRECTORY` 付きで開いたもの）を起点に、`name`（1 コンポーネントの
 /// ファイル名。エントリ内は [`CACHE_ENTRY_SOURCE_FILE`]／
 /// [`CACHE_ENTRY_PTX_FILE`] の固定文字列のみを渡す）を読み取り用に開く
-/// （macOS 版 [`load_cache_entry_in`] 用。イシュー #509 codex-review P0
-/// 再指摘対応）。
+/// （macOS 版 [`load_cache_entry_in`] 用）。
 ///
 /// 呼び出し元は `dir` を一度だけ pin し、以降は本関数を介して `dir` を
 /// dirfd（起点）とした 1 コンポーネントの解決のみを行う。`entry_dir` を
 /// 表すパス文字列をルートから再度辿り直す経路が存在しないため、事前
 /// 検証（`open_dir_nofollow` 成功）後に `entry_dir` 自体を別 symlink へ
-/// 差し替える TOCTOU（旧実装は open 前後の `dev`/`ino` 比較という事後
-/// 検出に留まっていた）が構造的に発生しない。`O_NOFOLLOW`（最終
-/// コンポーネントの symlink を拒否）・`O_NONBLOCK`（FIFO 等特殊ファイルの
-/// open ハング防止。[`O_NONBLOCK`] 定数参照）・`O_CLOEXEC`（std 経由の
-/// open が既定で得る close-on-exec と同じ保証を揃える。[`O_CLOEXEC`]
-/// 定数のコメント参照）を付与する。
+/// 差し替える TOCTOU が構造的に発生しない（open 前後の `dev`/`ino` 比較は
+/// 事後検出に留まる）。`O_NOFOLLOW`（最終コンポーネントの symlink を拒否）・
+/// `O_NONBLOCK`（FIFO 等特殊ファイルの open ハング防止。[`O_NONBLOCK`] 定数
+/// 参照）・`O_CLOEXEC`（std 経由の open が既定で得る close-on-exec と同じ
+/// 保証を揃える。[`O_CLOEXEC`] 定数参照）を付与する。
 #[cfg(all(unix, not(target_os = "linux")))]
 fn openat_nofollow(dir: &fs::File, name: &str) -> std::io::Result<fs::File> {
     openat_raw(dir, name, O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, None)
@@ -1698,9 +1668,8 @@ fn openat_nofollow(dir: &fs::File, name: &str) -> std::io::Result<fs::File> {
 
 /// pin 済みディレクトリ fd を起点に、`name` の 1 コンポーネントを
 /// `O_NOFOLLOW | O_DIRECTORY` で開く（[`open_dir_nofollow`] の macOS
-/// dirfd 起点版。イシュー #509 PR #677 codex-review P0 再指摘対応:
-/// [`create_subdir_pinned`]・[`create_dir_all_verified`] macOS 版が、
-/// ディレクトリ descent の各階層で「元のパス文字列をルートから再度
+/// dirfd 起点版。[`create_subdir_pinned`]・[`create_dir_all_verified`] macOS
+/// 版が、ディレクトリ descent の各階層で「元のパス文字列をルートから再度
 /// 辿り直さない」ために使う）。最終コンポーネントが symlink または
 /// 非ディレクトリであれば `openat(2)` 自体が `ELOOP`／`ENOTDIR` で拒否
 /// する。
@@ -1711,8 +1680,7 @@ fn opendirat_nofollow(dir: &fs::File, name: &str) -> std::io::Result<fs::File> {
 
 /// pin 済みディレクトリ fd を起点に、`name` を新規ファイルとして排他
 /// 生成する（`O_CREAT | O_EXCL`。[`create_subdir_pinned`]・
-/// [`write_child_file_pinned`] 用。イシュー #509 PR #677 codex-review P0
-/// 再指摘対応）。
+/// [`write_child_file_pinned`] 用）。
 ///
 /// `O_EXCL` により、対象が symlink を含め既に存在すれば `open` 自体が
 /// `EEXIST` で失敗する（symlink 先への意図しない書き込みを構造的に防ぐ。
@@ -1730,9 +1698,8 @@ fn create_file_pinned_at(dir: &fs::File, name: &str) -> std::io::Result<fs::File
 }
 
 /// pin 済みディレクトリ fd を起点に `name` のサブディレクトリを作成する
-/// （`mkdirat(2)` の FFI 直接呼び出し。イシュー #509 PR #677 codex-review
-/// P0 再指摘対応。[`create_subdir_pinned`] macOS 版・[`create_dir_all_verified`]
-/// macOS 版が使う）。
+/// （`mkdirat(2)` の FFI 直接呼び出し。[`create_subdir_pinned`] macOS 版・
+/// [`create_dir_all_verified`] macOS 版が使う）。
 ///
 /// `mkdirat` は POSIX の固定引数関数（可変引数なし）であり [`openat`]
 /// と異なり ABI 上の variadic 注意点はない。モードは `0o700`（所有者の
@@ -1763,8 +1730,8 @@ fn mkdirat_raw(dir: &fs::File, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// pin 済みディレクトリ fd を起点に `renameat(2)` を呼ぶ（イシュー #509
-/// PR #677 codex-review P0 再指摘対応。[`rename_pinned`] macOS 版が使う）。
+/// pin 済みディレクトリ fd を起点に `renameat(2)` を呼ぶ
+/// （[`rename_pinned`] macOS 版が使う）。
 ///
 /// `from_dir`／`to_dir` はいずれも呼び出し元が pin 済みの dirfd
 /// （本モジュールでは常にキャッシュルート fd）。`renameat` は POSIX
@@ -1814,9 +1781,8 @@ fn renameat_raw(
     Ok(())
 }
 
-/// pin 済みディレクトリ fd を起点に `unlinkat(2)` を呼ぶ（イシュー #509
-/// PR #677 codex-review P0 指摘対応。[`remove_child_pinned`] macOS 版が
-/// 使う）。
+/// pin 済みディレクトリ fd を起点に `unlinkat(2)` を呼ぶ
+/// （[`remove_child_pinned`] macOS 版が使う）。
 ///
 /// `dir` は呼び出し元が pin 済みの dirfd（本モジュールでは常にキャッシュ
 /// ルート fd、またはそこから 1 階層だけ辿ったエントリディレクトリ fd）。
@@ -1851,9 +1817,8 @@ fn unlinkat_raw(dir: &fs::File, name: &str, remove_dir: bool) -> std::io::Result
     Ok(())
 }
 
-// macOS `fcntl(2)` `F_GETPATH` の FFI 宣言（[`real_path_of_fd`] 用。
-// イシュー #509 PR #677 codex-review P0 再指摘対応）。`fcntl` は POSIX
-// では variadic（`int fcntl(int, int, ...)`）だが、`F_GETPATH` の第 3
+// macOS `fcntl(2)` `F_GETPATH` の FFI 宣言（[`real_path_of_fd`] 用）。`fcntl` は
+// POSIX では variadic（`int fcntl(int, int, ...)`）だが、`F_GETPATH` の第 3
 // 引数はポインタ型でありデフォルト引数昇格の対象外（整数・浮動小数点の
 // 昇格ルールはポインタには適用されない）のため、`openat` の `mode`
 // 引数のような ABI 上の追加注意点は生じない。
@@ -1869,12 +1834,10 @@ unsafe extern "C" {
     fn fcntl(fd: std::os::raw::c_int, cmd: std::os::raw::c_int, ...) -> std::os::raw::c_int;
 }
 
-/// `dir` fd が指す実体の現在の絶対パスを `F_GETPATH` で取得する（macOS
-/// 限定。イシュー #509 PR #677 codex-review P0 再指摘対応:
-/// [`create_dir_all_verified`] macOS 版のコンテインメント再検証用。
-/// Linux 版が使う `/proc/self/fd/<fd>`〈[`proc_fd_path`]〉の symlink
-/// 解決込み絶対パス取得に相当する、macOS で fd から実パスを得る唯一の
-/// 標準的手段）。
+/// `dir` fd が指す実体の現在の絶対パスを `F_GETPATH` で取得する（macOS 限定。
+/// [`create_dir_all_verified`] macOS 版のコンテインメント再検証用。Linux 版が
+/// 使う `/proc/self/fd/<fd>`〈[`proc_fd_path`]〉の symlink 解決込み絶対パス
+/// 取得に相当する、macOS で fd から実パスを得る唯一の標準的手段）。
 ///
 /// バッファは `PATH_MAX`（macOS では `1024`。`<sys/syslimits.h>`）を
 /// 確保する。`F_GETPATH` は成功時に NUL 終端済みの絶対パスをバッファへ
@@ -1904,12 +1867,11 @@ fn real_path_of_fd(dir: &fs::File) -> std::io::Result<PathBuf> {
 
 /// pin 済みディレクトリ fd が指す実体の現在の絶対パスを、OS ごとの唯一の
 /// 標準的手段（Linux: [`proc_fd_path`] の symlink 解決、macOS:
-/// [`real_path_of_fd`] の `F_GETPATH`）で取得する共通口（イシュー #509
-/// PR #677 codex-review P0 再指摘対応: [`ensure_cache_root_in`] が最終
-/// containment 再検証を「pin 済み fd から得た実パス」で行うために使う。
-/// `candidate_root.canonicalize()` のようなパスベースの再解決は、pin 後に
-/// 祖先が差し替えられても検知できない〈差し替え後の偽の実体を検証して
-/// しまう〉ため使わない）。
+/// [`real_path_of_fd`] の `F_GETPATH`）で取得する共通口。
+/// [`ensure_cache_root_in`] が最終 containment 再検証を「pin 済み fd から得た
+/// 実パス」で行うために使う。`candidate_root.canonicalize()` のようなパス
+/// ベースの再解決は、pin 後に祖先が差し替えられても検知できない（差し替え後の
+/// 偽の実体を検証してしまう）ため使わない。
 #[cfg(target_os = "linux")]
 fn real_path_of_dir_fd(dir: &fs::File) -> std::io::Result<PathBuf> {
     fs::read_link(proc_fd_path(dir))
@@ -1922,8 +1884,7 @@ fn real_path_of_dir_fd(dir: &fs::File) -> std::io::Result<PathBuf> {
     real_path_of_fd(dir)
 }
 
-/// キャッシュエントリ 1 ファイルあたりの読み込み上限（バイト数。イシュー
-/// #509 codex-review P0 指摘対応）。
+/// キャッシュエントリ 1 ファイルあたりの読み込み上限（バイト数）。
 ///
 /// 書き込み可能なキャッシュディレクトリへ巨大ファイルを配置されるだけで
 /// `read_to_string`／`read_to_end` が EOF まで無制限に読み込み OOM に
@@ -1933,35 +1894,25 @@ fn real_path_of_dir_fd(dir: &fs::File) -> std::io::Result<PathBuf> {
 #[cfg(unix)]
 const MAX_CACHE_ENTRY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// [`open_nofollow`]／[`openat_nofollow`] で開いた fd から、通常ファイル
-/// であることと読み込みサイズ上限（[`MAX_CACHE_ENTRY_FILE_BYTES`]）を
-/// 検証したうえでバイト列を読み込む（[`load_cache_entry_in`]（Linux／
-/// macOS 版）共用。イシュー #509 codex-review P0 指摘 2 件対応）。
+/// [`open_nofollow`]／[`openat_nofollow`] で開いた fd から、通常ファイルである
+/// ことと読み込みサイズ上限（[`MAX_CACHE_ENTRY_FILE_BYTES`]）を検証したうえで
+/// バイト列を読み込む（[`load_cache_entry_in`] 共用）。
 ///
-/// 1. **特殊ファイル拒否**: `file.metadata()`（fd 経由の `fstat`。パスを
-///    再解決しないため symlink 差し替え TOCTOU の対象にならない）で
-///    `file_type().is_file()` を検証する。`O_NOFOLLOW` は symlink のみを
-///    拒否し FIFO・ソケット・デバイス等の他の特殊ファイル種別は拒否
-///    しないため、`kernel.cu`／`kernel.ptx` として FIFO を配置され
-///    `open` 自体は `O_NONBLOCK` により即座に成功してしまうケースを
-///    ここで検出し拒否する。
-/// 2. **サイズ上限**: 読み込み前に `metadata().len()` で事前検査した
-///    うえで、実際の読み込みも `Read::take` で上限 + 1 バイトに制限する
-///    （事前検査後にファイルが伸長される競合〈他プロセスが追記する等〉
-///    への縦深防御）。
-/// 3. **非空検査**: 読み込んだバイト列が空なら `Ok(None)`（ミス）とする
-///    （実装計画 §3.1 の不変条件「両ファイルが存在し、いずれも空でない」。
-///    クラッシュ直後の 0 バイト残骸〈`create` 直後・書き込み前に
-///    プロセスが落ちた場合等〉を有効なエントリとして誤読しないための
-///    fail-closed 判定。fd 経由で読み込み済みのバイト列そのものを検査
-///    する〈別途 `metadata()` を取り直さない〉ため、この検査自体が新規の
-///    TOCTOU 窓を開かない）。
+/// 1. 特殊ファイル拒否: `file.metadata()`（fd 経由の `fstat`。パスを再解決
+///    しないため symlink 差し替え TOCTOU の対象にならない）で
+///    `file_type().is_file()` を検証する。`O_NOFOLLOW` は symlink しか拒否せず、
+///    FIFO・ソケット・デバイス等は `O_NONBLOCK` により `open` が成功して
+///    しまうため、ここで拒否する。
+/// 2. サイズ上限: 読み込み前に `metadata().len()` で事前検査し、実際の読み込みも
+///    `Read::take` で上限 + 1 バイトに制限する（事前検査後の伸長競合への縦深
+///    防御）。
+/// 3. 非空検査: 読み込んだバイト列が空なら `Ok(None)`（ミス）とする（クラッシュ
+///    直後の 0 バイト残骸を有効なエントリとして誤読しない fail-closed 判定。
+///    読み込み済みのバイト列そのものを検査するため新たな TOCTOU 窓を開かない）。
 ///
-/// いずれの拒否条件も「壊れたエントリはキャッシュミス扱いにする」という
-/// 本モジュールの既存方針（[`load_cache_entry_in`] のドキュメンテーション
-/// コメント参照）に合わせて `Ok(None)` を返す（エラーにはしない）。
-/// 一方 I/O 自体の失敗（読み込み中のエラー等）は `Err` として呼び出し元
-/// へ伝える（既存の `read_to_string` 呼び出しと同じ扱い）。
+/// 拒否条件はいずれも壊れたエントリをキャッシュミス扱いにする方針
+/// （[`load_cache_entry_in`] 参照）に合わせて `Ok(None)` を返す。I/O 自体の失敗は
+/// `Err` として呼び出し元へ伝える。
 #[cfg(unix)]
 fn read_verified_cache_entry_file(mut file: fs::File) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
@@ -2010,36 +1961,31 @@ fn temp_entry_dir_name(final_entry_name: &str) -> String {
     format!(".tmp.{final_entry_name}.{}.{seq}", std::process::id())
 }
 
-/// キャッシュルート fd（[`open_dir_nofollow`] で pin 済み）を起点に
-/// `name` の 1 コンポーネントのサブディレクトリを作成し、そのディレクトリ
-/// fd を返す（[`write_entry_files_pinned`]・[`create_dir_all_verified`]
-/// macOS 版が共用。イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// キャッシュルート fd（[`open_dir_nofollow`] で pin 済み）を起点に `name` の
+/// 1 コンポーネントのサブディレクトリを作成し、そのディレクトリ fd を返す
+/// （[`write_entry_files_pinned`]・[`create_dir_all_verified`] macOS 版が共用）。
 ///
 /// Linux 版は [`proc_fd_path`]（`/proc/self/fd/<fd>/<name>`）経由で
-/// [`fs::create_dir`] → [`open_dir_nofollow`] する（`load_cache_entry_in`
-/// Linux 版・[`create_dir_all_verified`] Linux 版と同じ手法）。macOS 版は
+/// [`fs::create_dir`] → [`open_dir_nofollow`] する（`load_cache_entry_in` Linux
+/// 版・[`create_dir_all_verified`] Linux 版と同じ手法）。macOS 版は
 /// [`mkdirat_raw`] → [`opendirat_nofollow`]（`openat(2)` FFI 直接呼び出し）
-/// する。いずれも `parent` を起点とした fd 相対操作のみで完結し、`parent`
-/// が指す実体を表すパス文字列をルートから再度辿り直すことがないため、
-/// `parent` の pin 後にその祖先が symlink へ差し替えられても書き込み先が
-/// 追従しない（`mkdirat`／`openat` と同等の効果。[`proc_fd_path`]・
-/// [`openat_raw`] のドキュメンテーションコメント参照）。
+/// する。いずれも `parent` を起点とした fd 相対操作のみで完結し、パス文字列を
+/// ルートから再度辿り直さないため、`parent` の pin 後にその祖先が symlink へ
+/// 差し替えられても書き込み先が追従しない（[`proc_fd_path`]・[`openat_raw`]
+/// 参照）。
 #[cfg(unix)]
 fn create_subdir_pinned(parent: &fs::File, name: &str) -> std::io::Result<fs::File> {
     #[cfg(target_os = "linux")]
     {
-        // `DirBuilder::mode(0o700)` を明示する（イシュー #511 PR #703
-        // codex-review P0 指摘対応。[`is_cache_entry_permission_untrusted`]
-        // ドキュメンテーションコメント参照）: `fs::create_dir` の既定
-        // モード（`0o777` をプロセス umask でマスクした結果）は umask
-        // 002（グループ共有ワークツリーで一般的）では `0o775`（group
-        // 書き込み可能）になり、キャッシュエントリを「同一 uid のみ
-        // 書き込み可能」に保つという新設の権限検査の前提が umask 設定
-        // 次第で崩れていた。`mode(0o700)` は umask による減算（`AND`）
-        // のみを受けるため、どの umask でも結果は `0o700` の部分集合に
-        // 収まる（umask は許可ビットを追加できない）。macOS 版
-        // （下記 `mkdirat_raw(parent, name)`）は元から固定 `0o700` を
-        // 明示済みのため対称になる。
+        // `DirBuilder::mode(0o700)` を明示する（
+        // [`is_cache_entry_permission_untrusted`] 参照）: `fs::create_dir` の
+        // 既定モード（`0o777` をプロセス umask でマスクした結果）は umask 002
+        // （グループ共有ワークツリーで一般的）では `0o775`（group 書き込み可能）
+        // になり、キャッシュエントリを「同一 uid のみ書き込み可能」に保つ権限
+        // 検査の前提が umask 次第で崩れる。`mode(0o700)` は umask による減算
+        // （`AND`）のみを受けるため、どの umask でも結果は `0o700` の部分集合に
+        // 収まる。macOS 版（下記 `mkdirat_raw(parent, name)`）は元から固定
+        // `0o700` を明示済みのため対称になる。
         use std::os::unix::fs::DirBuilderExt;
         let child_path = proc_fd_path(parent).join(name);
         fs::DirBuilder::new().mode(0o700).create(&child_path)?;
@@ -2052,29 +1998,26 @@ fn create_subdir_pinned(parent: &fs::File, name: &str) -> std::io::Result<fs::Fi
     }
 }
 
-/// 親ディレクトリ fd（[`create_subdir_pinned`] が返した一時ディレクトリ
-/// fd）を起点に `name` を新規ファイルとして排他生成する（[`create_subdir_pinned`]
-/// と対になる書き込み用プリミティブ。イシュー #509 PR #677 codex-review
-/// P0 再指摘対応）。
+/// 親ディレクトリ fd（[`create_subdir_pinned`] が返した一時ディレクトリ fd）を
+/// 起点に `name` を新規ファイルとして排他生成する（[`create_subdir_pinned`]
+/// と対になる書き込み用プリミティブ）。
 ///
 /// Linux 版は [`proc_fd_path`] 経由で `OpenOptions::create_new`
-/// （`O_CREAT | O_EXCL` 相当。既存の symlink・ファイルがあれば `EEXIST`
-/// で拒否）＋ `O_NOFOLLOW`（最終コンポーネント自体が symlink の場合の
-/// 追加拒否。`create_new` と合わせた縦深防御）で開く。macOS 版は
-/// [`create_file_pinned_at`]（`openat(2)` FFI 直接呼び出し。同じ
-/// `O_CREAT | O_EXCL | O_NOFOLLOW`）を使う。いずれも `parent.write(true)`
-/// 相当の書き込み専用ハンドルを返す。
+/// （`O_CREAT | O_EXCL` 相当。既存の symlink・ファイルがあれば `EEXIST` で
+/// 拒否）＋ `O_NOFOLLOW`（最終コンポーネント自体が symlink の場合の追加拒否。
+/// `create_new` と合わせた縦深防御）で開く。macOS 版は [`create_file_pinned_at`]
+/// （`openat(2)` FFI 直接呼び出し。同じ `O_CREAT | O_EXCL | O_NOFOLLOW`）を
+/// 使う。いずれも `parent.write(true)` 相当の書き込み専用ハンドルを返す。
 #[cfg(unix)]
 fn create_file_pinned(parent: &fs::File, name: &str) -> std::io::Result<fs::File> {
     #[cfg(target_os = "linux")]
     {
-        // `.mode(0o600)` を明示する（イシュー #511 PR #703 codex-review
-        // P0 指摘対応。[`create_subdir_pinned`] Linux 版と同じ理由:
-        // `OpenOptions::create_new` の既定モード `0o666` はプロセス
-        // umask 次第で group／other 書き込みビットが残り得るため、umask
-        // に依存せず常に `0o600` の部分集合になる明示指定へ変更する。
-        // macOS 版 [`create_file_pinned_at`] は元から固定 `0o600` を
-        // 明示済みのため対称になる）。
+        // `.mode(0o600)` を明示する（[`create_subdir_pinned`] Linux 版と同じ
+        // 理由: `OpenOptions::create_new` の既定モード `0o666` はプロセス umask
+        // 次第で group／other 書き込みビットが残り得るため、umask に依存せず
+        // 常に `0o600` の部分集合になる明示指定とする。macOS 版
+        // [`create_file_pinned_at`] は元から固定 `0o600` を明示済みのため対称
+        // になる）。
         use std::os::unix::fs::OpenOptionsExt;
         let path = proc_fd_path(parent).join(name);
         fs::OpenOptions::new()
@@ -2091,12 +2034,11 @@ fn create_file_pinned(parent: &fs::File, name: &str) -> std::io::Result<fs::File
 }
 
 /// `dir_fd` を起点に `name` の 1 コンポーネントを読み取り専用で開く
-/// （[`validate_cache_entry_at`]・[`entry_exists_at`] 用。イシュー #509
-/// PR #677 codex-review P0 再指摘対応）。
+/// （[`validate_cache_entry_at`]・[`entry_exists_at`] 用）。
 ///
-/// Linux 版は [`open_nofollow`]（[`proc_fd_path`] 経由）、macOS 版は
-/// 既存の [`openat_nofollow`]（`load_cache_entry_in` macOS 版と同一実装）
-/// をそのまま再利用する。
+/// Linux 版は [`open_nofollow`]（[`proc_fd_path`] 経由）、macOS 版は既存の
+/// [`openat_nofollow`]（`load_cache_entry_in` macOS 版と同一実装）をそのまま
+/// 再利用する。
 #[cfg(unix)]
 fn open_file_child_nofollow(dir_fd: &fs::File, name: &str) -> std::io::Result<fs::File> {
     #[cfg(target_os = "linux")]
@@ -2111,8 +2053,7 @@ fn open_file_child_nofollow(dir_fd: &fs::File, name: &str) -> std::io::Result<fs
 
 /// `dir_fd` を起点に `name` の 1 コンポーネントのサブディレクトリを
 /// `O_NOFOLLOW | O_DIRECTORY` で開く（[`validate_cache_entry_at`]・
-/// [`entry_exists_at`]・[`store_cache_entry_at`] 用。イシュー #509 PR
-/// #677 codex-review P0 再指摘対応）。
+/// [`entry_exists_at`]・[`store_cache_entry_at`] 用）。
 #[cfg(unix)]
 fn open_dir_child_nofollow(dir_fd: &fs::File, name: &str) -> std::io::Result<fs::File> {
     #[cfg(target_os = "linux")]
@@ -2125,31 +2066,27 @@ fn open_dir_child_nofollow(dir_fd: &fs::File, name: &str) -> std::io::Result<fs:
     }
 }
 
-/// `root_fd` 起点で `entry_name` に何らかの実体（ディレクトリ・通常
-/// ファイル・symlink 等、種別を問わず）が存在するかを、パスを再解決せず
-/// fd 相対の open のみで判定する（[`store_cache_entry_at`] 用。パス
-/// ベース版 [`validate_cache_entry`] の存在確認に相当するが、`root_fd`
-/// を pin した後にキャッシュルート自体が symlink へ差し替えられても、
-/// `root_fd` が指す元の実体だけを見るため誤判定しない）。
+/// `root_fd` 起点で `entry_name` に何らかの実体（ディレクトリ・通常ファイル・
+/// symlink 等、種別を問わず）が存在するかを、パスを再解決せず fd 相対の open
+/// のみで判定する（[`store_cache_entry_at`] 用。パスベース版
+/// [`validate_cache_entry`] の存在確認に相当するが、`root_fd` を pin した後に
+/// キャッシュルート自体が symlink へ差し替えられても、`root_fd` が指す元の
+/// 実体だけを見るため誤判定しない）。
 ///
-/// [`open_file_child_nofollow`]（`O_DIRECTORY` を要求しない）で判定する
-/// ため、ディレクトリ・通常ファイルいずれも `Ok` になる。symlink は
-/// 最終コンポーネントの `O_NOFOLLOW` 拒否で `Err`（`ELOOP` 相当）になる
-/// が「symlink が存在する」こと自体は事実のため、`NotFound` 以外の
-/// エラーはすべて「占有中」とみなす（イシュー #509 PR #677 Bugbot 指摘
-/// 〈Non-dir blocks cache replacement〉対応: 旧実装は [`open_dir_child_nofollow`]
-/// 〈`O_DIRECTORY` 必須〉のみで判定していたため、最終エントリ名が
-/// プレーンファイルや symlink で占有されている場合に「存在しない」と
-/// 誤判定し、`store_cache_entry_at` の破損エントリ置換分岐〈受け入れ
-/// 基準 2〉を素通りして常に `CudaError::CacheIo`〈恒久失敗〉に陥って
-/// いた。fail-safe のため、判定不能なケースを「空いている」と誤認しない
-/// 方向〈占有中扱い〉に倒す）。
+/// [`open_file_child_nofollow`]（`O_DIRECTORY` を要求しない）で判定するため、
+/// ディレクトリ・通常ファイルいずれも `Ok` になる。symlink は最終コンポーネントの
+/// `O_NOFOLLOW` 拒否で `Err`（`ELOOP` 相当）になるが「symlink が存在する」こと
+/// 自体は事実のため、`NotFound` 以外のエラーはすべて「占有中」とみなす。
+/// ディレクトリ必須の判定だと、最終エントリ名がプレーンファイルや symlink で
+/// 占有されている場合に「存在しない」と誤判定し、`store_cache_entry_at` の
+/// 破損エントリ置換分岐を素通りして常に `CudaError::CacheIo`（恒久失敗）に
+/// 陥る。判定不能なケースを「空いている」と誤認しない方向（占有中扱い）に倒す
+/// fail-safe。
 #[cfg(unix)]
 fn entry_exists_at(root_fd: &fs::File, entry_name: &str) -> bool {
-    // まずディレクトリとして判定する（`O_DIRECTORY` 指定。旧実装から
-    // そのまま踏襲する経路で、両プラットフォームで実測済みの安定した
-    // 判定）。これにより「正規のキャッシュエントリ（常にディレクトリ）」
-    // の既存の呼び出し元（[`validate_cache_entry_at`] 等）への挙動を
+    // まずディレクトリとして判定する（`O_DIRECTORY` 指定。両プラットフォームで
+    // 実測済みの安定した判定）。これにより「正規のキャッシュエントリ（常に
+    // ディレクトリ）」の呼び出し元（[`validate_cache_entry_at`] 等）の挙動を
     // 変えない。
     if open_dir_child_nofollow(root_fd, entry_name).is_ok() {
         return true;
@@ -2165,26 +2102,20 @@ fn entry_exists_at(root_fd: &fs::File, entry_name: &str) -> bool {
 }
 
 /// `root_fd` 起点で `entry_name` のキャッシュエントリが不変条件
-/// （[`CACHE_ENTRY_SOURCE_FILE`]／[`CACHE_ENTRY_PTX_FILE`] の両方が
-/// 存在し、いずれも symlink でない非空の通常ファイルであること）を
-/// 満たすかを、パスを再解決せず fd 相対の open のみで判定する
-/// （[`store_cache_entry_at`] 用。イシュー #509 PR #677 codex-review P0
-/// 再指摘対応。パスベース版 [`validate_cache_entry`] の fd 版）。
+/// （[`CACHE_ENTRY_SOURCE_FILE`]／[`CACHE_ENTRY_PTX_FILE`] の両方が存在し、
+/// いずれも symlink でない非空の通常ファイル）を満たすかを、パスを再解決せず
+/// fd 相対の open のみで判定する（[`store_cache_entry_at`] 用。パスベース版
+/// [`validate_cache_entry`] の fd 版）。
 ///
 /// エントリディレクトリ・2 ファイルいずれかが
-/// [`is_cache_entry_permission_untrusted`] の意味で信頼できない
-/// （group／other 書き込み可能、または所有 uid がこのプロセスの実効
-/// uid と異なる）場合も不変条件を満たさない（`false`）として扱う
-/// （イシュー #511 PR #703 Bugbot 指摘〈Untrusted entries block cache
-/// store〉対応）。[`load_cache_entry_at`] はこの信頼境界を満たさない
-/// エントリを常にミス扱い（`Ok(None)`）にして再コンパイルへ
-/// フォールバックするが、本関数がそれを「有効なエントリ」と判定して
-/// しまうと、[`store_cache_entry_at`] の rename 失敗時分岐（他プロセス
-/// 先着・破損エントリ判別）が信頼できないスロットを「先勝ち」として
-/// 受理し置き換えない。結果、同一キーへのコンパイルのたびに rename が
-/// 失敗し続け、読み出し側は常にミスして再コンパイル・保存側は常に
-/// 失敗を繰り返す永続的なキー汚染に陥る。両関数の判定基準を揃えることで
-/// 信頼できないスロットを破損エントリと同じ経路で置換対象にする。
+/// [`is_cache_entry_permission_untrusted`] の意味で信頼できない（group／other
+/// 書き込み可能、または所有 uid が実効 uid と異なる）場合も `false` とする。
+/// [`load_cache_entry_at`] は信頼境界を満たさないエントリを常にミス扱い
+/// （`Ok(None)`）にして再コンパイルへフォールバックするため、本関数が「有効」と
+/// 判定すると、[`store_cache_entry_at`] の rename 失敗時分岐が信頼できない
+/// スロットを「先勝ち」として受理し置き換えず、同一キーで読み出しは常にミス・
+/// 保存は常に失敗する永続的なキー汚染に陥る。両関数の判定基準を揃え、信頼
+/// できないスロットを破損エントリと同じ経路で置換対象にする。
 #[cfg(unix)]
 fn validate_cache_entry_at(root_fd: &fs::File, entry_name: &str) -> bool {
     let dir_fd = match open_dir_child_nofollow(root_fd, entry_name) {
@@ -2198,16 +2129,14 @@ fn validate_cache_entry_at(root_fd: &fs::File, entry_name: &str) -> bool {
         && is_plain_trusted_file_at(&dir_fd, CACHE_ENTRY_PTX_FILE)
 }
 
-/// `dir_fd` 起点で `name` が symlink ではない非空の通常ファイルであり、
-/// かつ [`is_cache_entry_permission_untrusted`] の意味で信頼できる
-/// （同一 uid のみが書き込める）ことを、fd 経由の `fstat`
-/// （`open_file_child_nofollow` が成功した時点で symlink・特殊ファイルは
-/// 既に拒否済み。[`open_nofollow`]・[`openat_nofollow`] のドキュメン
-/// テーションコメント参照）で判定する（[`validate_cache_entry_at`] 用。
-/// 信頼境界の追加はイシュー #511 PR #703 Bugbot 指摘〈Untrusted entries
-/// block cache store〉対応: [`load_cache_entry_at`] が使う信頼判定と
-/// 揃え、信頼できないエントリを本関数が「有効」と誤判定して
-/// `store_cache_entry_at` の置換対象から漏らさないようにする）。
+/// `dir_fd` 起点で `name` が symlink ではない非空の通常ファイルであり、かつ
+/// [`is_cache_entry_permission_untrusted`] の意味で信頼できる（同一 uid のみが
+/// 書き込める）ことを、fd 経由の `fstat`（`open_file_child_nofollow` が成功した
+/// 時点で symlink・特殊ファイルは拒否済み。[`open_nofollow`]・
+/// [`openat_nofollow`] 参照）で判定する（[`validate_cache_entry_at`] 用）。
+/// [`load_cache_entry_at`] が使う信頼判定と揃え、信頼できないエントリを本関数が
+/// 「有効」と誤判定して `store_cache_entry_at` の置換対象から漏らさないように
+/// する。
 #[cfg(unix)]
 fn is_plain_trusted_file_at(dir_fd: &fs::File, name: &str) -> bool {
     match open_file_child_nofollow(dir_fd, name) {
@@ -2221,17 +2150,16 @@ fn is_plain_trusted_file_at(dir_fd: &fs::File, name: &str) -> bool {
     }
 }
 
-/// `from_dir_fd`／`to_dir_fd` を起点に `from_name` から `to_name` へ
-/// アトミックに rename する（[`store_cache_entry_at`] 用。イシュー #509
-/// PR #677 codex-review P0 再指摘対応。両 fd が同一キャッシュルートを
-/// 指す場合、Linux/macOS いずれも通常の同一ファイルシステム内 rename と
-/// 同じくアトミック）。
+/// `from_dir_fd`／`to_dir_fd` を起点に `from_name` から `to_name` へアトミックに
+/// rename する（[`store_cache_entry_at`] 用）。両 fd が同一キャッシュルートを
+/// 指す場合、Linux/macOS いずれも通常の同一ファイルシステム内 rename と同じく
+/// アトミック。
 ///
-/// Linux 版は [`proc_fd_path`] 経由で両端を magic path 化した
-/// [`fs::rename`]（`rename(2)` はどちらの引数もパス解決するが、
-/// `/proc/self/fd/<fd>/<name>` は fd が指す実体を直接指すため、キャッシュ
-/// ルートのパス文字列を再度ルートから辿り直すことがない）。macOS 版は
-/// [`renameat_raw`]（`renameat(2)` FFI 直接呼び出し）を使う。
+/// Linux 版は [`proc_fd_path`] 経由で両端を magic path 化した [`fs::rename`]
+/// （`rename(2)` はどちらの引数もパス解決するが、`/proc/self/fd/<fd>/<name>` は
+/// fd が指す実体を直接指すため、キャッシュルートのパス文字列を再度ルートから
+/// 辿り直すことがない）。macOS 版は [`renameat_raw`]（`renameat(2)` FFI 直接
+/// 呼び出し）を使う。
 #[cfg(unix)]
 fn rename_pinned(
     from_dir_fd: &fs::File,
@@ -2252,19 +2180,17 @@ fn rename_pinned(
     }
 }
 
-/// `dir_fd` を起点に `name` の 1 コンポーネントを削除する（[`remove_cache_entry_pinned`]
-/// が使う削除プリミティブ。イシュー #509 PR #677 codex-review P0 指摘
-/// 対応: 後始末〈一時ディレクトリ・退避ディレクトリの削除〉を `root_fd`
+/// `dir_fd` を起点に `name` の 1 コンポーネントを削除する
+/// （[`remove_cache_entry_pinned`] が使う削除プリミティブ。後始末を `root_fd`
 /// 起点の fd 相対操作へ統一するための最小単位）。
 ///
 /// Linux 版は [`proc_fd_path`] 経由の [`fs::remove_file`]／[`fs::remove_dir`]
 /// （`/proc/self/fd/<fd>/<name>` は fd が指す実体を起点に `name` の 1
 /// コンポーネントだけを解決するため、[`rename_pinned`]・
-/// [`create_subdir_pinned`] 等の既存 fd 相対プリミティブと同じ手法。
-/// [`proc_fd_path`] のドキュメンテーションコメント参照）。macOS 版は
-/// [`unlinkat_raw`]（`unlinkat(2)` FFI 直接呼び出し）を使う。`is_dir` が
-/// 真の場合は空ディレクトリの削除（`rmdir(2)` 相当）、偽の場合は通常
-/// ファイル・symlink 自体の削除（`unlink(2)` 相当）として扱う。
+/// [`create_subdir_pinned`] 等と同じ手法。[`proc_fd_path`] 参照）。macOS 版は
+/// [`unlinkat_raw`]（`unlinkat(2)` FFI 直接呼び出し）を使う。`is_dir` が真の
+/// 場合は空ディレクトリの削除（`rmdir(2)` 相当）、偽の場合は通常ファイル・
+/// symlink 自体の削除（`unlink(2)` 相当）として扱う。
 #[cfg(unix)]
 fn remove_child_pinned(dir_fd: &fs::File, name: &str, is_dir: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
@@ -2283,25 +2209,21 @@ fn remove_child_pinned(dir_fd: &fs::File, name: &str, is_dir: bool) -> std::io::
 }
 
 /// `root_fd` 起点で `name`（[`store_cache_entry_at`] の `tmp_name`／
-/// `stale_name`）が指す実体を best-effort に削除する（イシュー #509 PR
-/// #677 codex-review P0 指摘対応:
-/// [`fs::remove_dir_all`]（`root.join(name)` によるパス再解決）・
-/// 旧 `remove_cache_entry_best_effort` の置き換え。`root_fd` を pin した
-/// 後に `root` 自体が別ディレクトリへの symlink に差し替えられても、
-/// `root_fd` から辿った実体だけを削除対象にするため、攻撃者が用意した
-/// symlink 先のディレクトリ・ファイルを誤って削除しない）。
+/// `stale_name`）が指す実体を best-effort に削除する。`root_fd` を pin した後に
+/// `root` 自体が別ディレクトリへの symlink に差し替えられても、`root_fd` から
+/// 辿った実体だけを削除対象にするため（`root.join(name)` によるパス再解決の
+/// [`fs::remove_dir_all`] は使わない）、攻撃者が用意した symlink 先の
+/// ディレクトリ・ファイルを誤って削除しない。
 ///
 /// [`store_cache_entry_at`] が扱う削除対象は常にディレクトリ（中身は高々
 /// [`CACHE_ENTRY_SOURCE_FILE`]／[`CACHE_ENTRY_PTX_FILE`] の 2 ファイルのみ。
 /// [`write_entry_files_pinned`] の書き込み契約、または元は正常なキャッシュ
-/// エントリだった退避コピー）か、非ディレクトリ（イシュー #509 PR #677
-/// Bugbot 指摘〈Non-dir blocks cache replacement〉対応で置換対象になった
-/// 通常ファイル・symlink）のいずれかである。ディレクトリの場合は既知の 2
-/// ファイル名のみを対象に子を削除してから親ディレクトリ自体を削除する
-/// （未知のファイルが残っていれば `remove_dir` が `ENOTEMPTY` 相当で失敗
-/// し当該ディレクトリは残置されるが、削除失敗はいずれも呼び出し元が
-/// best-effort として無視する契約であり、無条件の再帰削除〈子孫を limit
-/// なく辿る〉より安全側に倒す）。
+/// エントリだった退避コピー）か、非ディレクトリ（置換対象になった通常ファイル・
+/// symlink）のいずれかである。ディレクトリの場合は既知の 2 ファイル名のみを
+/// 対象に子を削除してから親ディレクトリ自体を削除する（未知のファイルが残って
+/// いれば `remove_dir` が `ENOTEMPTY` 相当で失敗し当該ディレクトリは残置される
+/// が、削除失敗はいずれも呼び出し元が best-effort として無視する契約であり、
+/// 無条件の再帰削除より安全側に倒す）。
 #[cfg(unix)]
 fn remove_cache_entry_pinned(root_fd: &fs::File, name: &str) {
     match open_dir_child_nofollow(root_fd, name) {
@@ -2322,22 +2244,18 @@ fn remove_cache_entry_pinned(root_fd: &fs::File, name: &str) {
 }
 
 /// [`store_cache_entry_at`] の手順 1〜3（一時ディレクトリ作成・
-/// `kernel.cu`／`kernel.ptx` 書き込み・各ファイルの fsync・一時
-/// ディレクトリ自体の fsync）を、キャッシュルート fd（`root_fd`）起点の
-/// fd 相対操作のみで担う（旧パスベース実装からの fd 相対化。イシュー
-/// #509 PR #677 codex-review P0 指摘対応: パスベース版は `root_fd` を
-/// pin した後でも `tmp_dir`（`root.join(..)`）という文字列パスを経由
-/// して `fs::create_dir`／`fs::write` するため、pin 後にキャッシュ
-/// ルート自体が symlink へ差し替えられると containment 検証済みの
-/// 実体の外へ書き込みうる TOCTOU が残っていた。
-/// 本関数は一時ディレクトリの作成〈[`create_subdir_pinned`]〉・
-/// 2 ファイルの生成〈[`create_file_pinned`]〉・fsync（書き込みに使った
-/// fd から直接 `sync_all`。パス経由の再オープンをしない）まで、すべて
-/// `root_fd` から辿った fd のみで行う）。
+/// `kernel.cu`／`kernel.ptx` 書き込み・各ファイルの fsync・一時ディレクトリ
+/// 自体の fsync）を、キャッシュルート fd（`root_fd`）起点の fd 相対操作のみで
+/// 担う。パスベース（`root.join(..)` の `tmp_dir` を `fs::create_dir`／
+/// `fs::write`）だと、`root_fd` を pin した後でもキャッシュルート自体が symlink
+/// へ差し替えられたとき containment 検証済みの実体の外へ書き込みうる TOCTOU が
+/// 残る。一時ディレクトリの作成（[`create_subdir_pinned`]）・2 ファイルの生成
+/// （[`create_file_pinned`]）・fsync（書き込みに使った fd から直接 `sync_all`。
+/// パス経由の再オープンをしない）まで、すべて `root_fd` から辿った fd のみで行う。
 ///
 /// `tmp_name` は [`temp_entry_dir_name`] が返す一意な名前
-/// （[`create_subdir_pinned`] は排他的作成のため、一意性が壊れていれば
-/// 本関数が `Err` を返す。サイレントな上書きを避ける）。
+/// （[`create_subdir_pinned`] は排他的作成のため、一意性が壊れていれば本関数が
+/// `Err` を返す。サイレントな上書きを避ける）。
 #[cfg(unix)]
 fn write_entry_files_pinned(
     root_fd: &fs::File,
@@ -2357,9 +2275,8 @@ fn write_entry_files_pinned(
     })
 }
 
-/// [`write_entry_files_pinned`] の内側で `name` の 1 ファイルを作成・
-/// 書き込み・fsync する（イシュー #509 PR #677 codex-review P0 再指摘
-/// 対応）。書き込みに使った [`fs::File`] ハンドルから直接 `sync_all` する
+/// [`write_entry_files_pinned`] の内側で `name` の 1 ファイルを作成・書き込み・
+/// fsync する。書き込みに使った [`fs::File`] ハンドルから直接 `sync_all` する
 /// ため、パス経由の再オープン（symlink 差し替え TOCTOU の窓）が生じない。
 #[cfg(unix)]
 fn write_child_file_pinned(dir_fd: &fs::File, name: &str, content: &str) -> Result<(), CudaError> {
@@ -2377,49 +2294,31 @@ fn write_child_file_pinned(dir_fd: &fs::File, name: &str, content: &str) -> Resu
     })
 }
 
-/// [`cache_root`] が解決した候補パスを実際に fs 上へ実体化し、symlink
-/// 解決込みの containment 再検証を行う（イシュー #509・Phase C-3。
-/// C-2 が `docs/cuda-jit-cache-design.md` 「残課題」節で明示的に委譲した
-/// 「symlink 解決込みの再検証」を実装する）。
+/// [`cache_root`] が解決した候補パスを実際に fs 上へ実体化し、symlink 解決込みの
+/// containment 再検証を行う。
 ///
-/// `candidate_root` は [`cache_root`]（環境変数解決＋字句正規化のみの
-/// containment 検証）の戻り値を渡す想定。C-2 時点の字句正規化のみの
-/// 検証は、`candidate_root` の祖先ディレクトリが symlink 経由で
-/// `workspace_root` 配下を指すケース（例: `~/.cache` が
-/// `<workspace_root>/evil` への symlink）を見逃す（字句上は
-/// `workspace_root` 配下に見えないため）。本関数はまず fs 上に実在する
-/// 最長祖先（[`longest_existing_ancestor`]）を [`Path::canonicalize`]
-/// （symlink 解決込み）して containment を検証してから、未作成の
-/// 残りコンポーネントを [`create_dir_all_verified`]（fd pin 起点で
-/// 1 コンポーネントずつ作成・検証を結合する。イシュー #509 codex-review
-/// P0 再指摘対応: 「作成してから検証」の順序では拒否確定前に workspace
-/// 内へ書き込みが発生しうるため、検証と作成を同じディレクトリハンドル
-/// へ結び付ける）で実体化する。ディレクトリを実際に作成した後でなければ
-/// 最終的な symlink 解決ができない（存在しないパスは `canonicalize` が
-/// `Err` を返す）ため、この再検証は fs I/O を行わない C-2 の純関数群では
-/// 実行できず C-3（本関数）のスコープとされていた。
+/// `candidate_root` は [`cache_root`]（環境変数解決＋字句正規化のみの検証）の
+/// 戻り値を渡す想定。字句正規化のみだと、祖先が symlink 経由で `workspace_root`
+/// 配下を指すケース（例: `~/.cache` が `<workspace_root>/evil` への symlink）を
+/// 見逃す。そこでまず fs 上に実在する最長祖先（[`longest_existing_ancestor`]）を
+/// [`Path::canonicalize`] して containment を検証し、未作成の残りコンポーネントを
+/// [`create_dir_all_verified`]（fd pin 起点で 1 コンポーネントずつ作成と検証を
+/// 結合する。「作成してから検証」だと拒否確定前に workspace 内へ書き込みが
+/// 発生しうるため）で実体化する。
 ///
-/// テスト容易性のため `candidate_root`（実体化対象）と `workspace_root`
-/// （containment 検証の基準）を分離した「注入で決定化」パターン
-/// （[`cache_entry_path_in`] と同型）を採る。公開ラッパー
-/// [`ensure_cache_root`] は `candidate_root` を [`cache_root`]（実環境変数
-/// 依存）から求めるため、実 `HOME`／`XDG_CACHE_HOME` に依存させず・
-/// 実プロセス環境変数を書き換えず（並行テスト実行時の競合を避ける）に
-/// containment 再検証（特に symlink 経由の拒否）をテストするには本関数を
-/// 直接呼ぶ。
+/// `candidate_root`（実体化対象）と `workspace_root`（containment 検証の基準）を
+/// 分離した「注入で決定化」パターン（[`cache_entry_path_in`] と同型）。実 `HOME`
+/// ／`XDG_CACHE_HOME` に依存せず symlink 経由の拒否をテストするには本関数を
+/// 直接呼ぶ（公開ラッパー [`ensure_cache_root`] は実環境変数依存の
+/// [`cache_root`] から求める）。
 ///
-/// 戻り値は canonical パスに加え、検証直後に [`open_dir_nofollow`] で
-/// pin したディレクトリ fd を含む（イシュー #509 PR #677 codex-review P0
-/// 再指摘対応）。呼び出し元（[`store_cache_entry`]／[`load_cache_entry`]）
-/// はこの fd をそのまま完了まで引き回し、`root` をパスとして再オープン
-/// しない。旧実装は `PathBuf` のみを返しており、[`store_cache_entry_in`]
-/// ／[`load_cache_entry_in`] が改めて `root`（パス文字列）を
-/// `open_dir_nofollow` で再オープンしていたため、本関数の検証と再オープン
-/// の間（呼び出し元の NVRTC コンパイル等を挟みうる、任意に長い窓）に
-/// 祖先ディレクトリを rename／symlink で差し替えられると、検証していない
-/// 別ルートへ書き込む、または細工された PTX を読み込みうる TOCTOU が
-/// あった（`O_NOFOLLOW` は最終コンポーネントの symlink のみを防ぎ、
-/// 祖先の差し替えは防がない）。
+/// 戻り値は canonical パスに加え、検証直後に [`open_dir_nofollow`] で pin した
+/// ディレクトリ fd を含む。呼び出し元（[`store_cache_entry`]／
+/// [`load_cache_entry`]）はこの fd を完了まで引き回し、`root` をパスとして
+/// 再オープンしない。再オープンすると、検証との間（NVRTC コンパイル等を挟みうる
+/// 任意に長い窓）に祖先を rename／symlink で差し替えられ、検証していない別
+/// ルートへの書き込みや細工された PTX の読み込みが起きうる（`O_NOFOLLOW` は
+/// 最終コンポーネントの symlink のみを防ぎ、祖先の差し替えは防がない）。
 #[cfg(unix)]
 fn ensure_cache_root_in(
     candidate_root: &Path,
@@ -2434,16 +2333,15 @@ fn ensure_cache_root_in(
         .canonicalize()
         .unwrap_or_else(|_| lexically_normalize(workspace_root));
 
-    // 実体化（`fs::create_dir_all`）より前の containment 事前検証
-    // （イシュー #509 codex-review P0 指摘対応）: `candidate_root` 自身は
-    // まだ存在しない場合が多く canonicalize できないため、fs 上に実在
-    // する最長の祖先（[`longest_existing_ancestor`]）を symlink 解決込み
-    // で先に検証する。ここで拒否すれば `fs::create_dir_all` は一切呼ばれ
-    // ない。旧実装は「作成してから canonicalize して検証」という順序
-    // だったため、workspace 外の祖先 symlink が workspace 内を指す
-    // ケース（例: `~/.cache` が `<workspace_root>/evil` への symlink）で
-    // 「実際に workspace 内へディレクトリを作成した後」に初めて拒否して
-    // おり、containment 契約を副作用の時点で破っていた。
+    // 実体化（`fs::create_dir_all`）より前の containment 事前検証:
+    // `candidate_root` 自身はまだ存在しない場合が多く canonicalize できない
+    // ため、fs 上に実在する最長の祖先（[`longest_existing_ancestor`]）を
+    // symlink 解決込みで先に検証する。ここで拒否すれば `fs::create_dir_all` は
+    // 一切呼ばれない。「作成してから canonicalize して検証」だと、workspace 外の
+    // 祖先 symlink が workspace 内を指すケース（例: `~/.cache` が
+    // `<workspace_root>/evil` への symlink）で、実際に workspace 内へディレクトリ
+    // を作成した後に初めて拒否することになり、containment 契約を副作用の時点で
+    // 破る。
     let existing_ancestor =
         longest_existing_ancestor(candidate_root).ok_or_else(|| CudaError::CacheIo {
             detail: format!(
@@ -2530,13 +2428,12 @@ fn ensure_cache_root_in(
     Ok((canonical_root, root_fd))
 }
 
-/// `path` 自身または祖先のうち、fs 上に実在する最も長い（`path` に最も
-/// 近い）パスを返す（[`ensure_cache_root_in`] の実体化前 containment
-/// 事前検証用。イシュー #509 codex-review P0 指摘対応）。`path` が絶対
-/// パスであれば必ずルート（`/`）は実在するため、絶対パスに対しては
-/// `None` を返さない。相対パスかつどの祖先も存在しない極端なケースの
-/// みフォールバックとして `None` を返す（呼び出し元は `CacheIo` で
-/// fail-closed に扱う）。
+/// `path` 自身または祖先のうち、fs 上に実在する最も長い（`path` に最も近い）
+/// パスを返す（[`ensure_cache_root_in`] の実体化前 containment 事前検証用）。
+/// `path` が絶対パスであれば必ずルート（`/`）は実在するため、絶対パスに対して
+/// は `None` を返さない。相対パスかつどの祖先も存在しない極端なケースのみ
+/// フォールバックとして `None` を返す（呼び出し元は `CacheIo` で fail-closed に
+/// 扱う）。
 #[cfg(unix)]
 fn longest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut current = path;
@@ -2549,71 +2446,50 @@ fn longest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 /// [`open_dir_nofollow`]／[`opendirat_nofollow`] の失敗が「対象が確実に
-/// plain directory ではない」（symlink または非ディレクトリ）ことに
-/// 起因するかを判定する（イシュー #509 PR #677 Cursor Bugbot 再指摘
-/// 対応: `create_dir_all_verified` の Linux 版・macOS 版いずれも、旧実装
-/// は open 失敗の原因種別を区別せず一律に「非ディレクトリ」とみなして
-/// `remove_dir` していた。しかし `EMFILE`〈fd 枯渇〉・`EACCES`〈権限
-/// 不足〉のような一時的・権限系エラーでも `open`／`openat` は失敗し
-/// うる一方、`rmdir` は新規 fd を必要としないため成功してしまい、
-/// 正当な peer プロセスが作成した空ディレクトリを誤って削除しうる）。
+/// plain directory ではない」（symlink または非ディレクトリ）ことに起因するかを
+/// 判定する。open 失敗の原因種別を区別せず一律に `remove_dir` すると、`EMFILE`
+/// 〈fd 枯渇〉・`EACCES`〈権限不足〉のような一時的・権限系エラーでも `open`／
+/// `openat` は失敗しうる一方 `rmdir` は新規 fd を必要とせず成功してしまい、
+/// 正当な peer プロセスが作成した空ディレクトリを誤って削除しうる。
 ///
-/// `O_NOFOLLOW` は symlink を `ELOOP` で、`O_DIRECTORY` は非ディレクトリ
-/// を `ENOTDIR` で拒否する（`open(2)`）。この 2 種類の errno のみを
-/// 「確実に非ディレクトリ」と判断し、それ以外（fd 枯渇・権限不足・
-/// シグナル割り込み等）は削除せず [`CudaError::CacheIo`] として呼び
-/// 出し元へそのまま伝播する（削除は「確実に非ディレクトリと判明した
-/// 場合」のみに限定する fail-safe 方針）。`std::io::ErrorKind::
-/// FilesystemLoop`／`NotADirectory`（`io_error_more`）は本ワークスペース
-/// の stable toolchain では未安定化のため使えず、[`ELOOP`]／[`ENOTDIR`]
-/// （`target_os` ごとの errno 生値）と `raw_os_error()` を直接比較する。
+/// `O_NOFOLLOW` は symlink を `ELOOP` で、`O_DIRECTORY` は非ディレクトリを
+/// `ENOTDIR` で拒否する（`open(2)`）。この 2 種類の errno のみを「確実に非
+/// ディレクトリ」と判断し、それ以外（fd 枯渇・権限不足・シグナル割り込み等）は
+/// 削除せず [`CudaError::CacheIo`] として呼び出し元へそのまま伝播する（削除は
+/// 「確実に非ディレクトリと判明した場合」のみに限定する fail-safe 方針）。
+/// `std::io::ErrorKind::FilesystemLoop`／`NotADirectory`（`io_error_more`）は
+/// 本ワークスペースの stable toolchain では未安定化のため使えず、[`ELOOP`]／
+/// [`ENOTDIR`]（`target_os` ごとの errno 生値）と `raw_os_error()` を直接
+/// 比較する。
 #[cfg(unix)]
 fn is_confirmed_non_directory_open_error(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(ENOTDIR) | Some(ELOOP))
 }
 
-/// `existing_ancestor`（[`longest_existing_ancestor`] で求めた、事前検証
-/// 済みの実在祖先）から `candidate_root` まで、パスコンポーネントを
-/// 1 階層ずつ fd 起点（`/proc/self/fd/<fd>`）で作成し、作成直後の fd
-/// そのものから containment を再検証する（[`ensure_cache_root_in`] 用。
-/// イシュー #509 codex-review P0 再指摘対応。Linux 版）。
+/// `existing_ancestor`（[`longest_existing_ancestor`] で求めた事前検証済みの
+/// 実在祖先）から `candidate_root` まで、パスコンポーネントを 1 階層ずつ fd 起点
+/// （`/proc/self/fd/<fd>`）で作成し、作成直後の fd そのものから containment を
+/// 再検証する（[`ensure_cache_root_in`] 用。Linux 版）。
 ///
-/// 旧実装（[`fs::create_dir_all`] で一括作成 → 事後検証、および本ファイル
-/// `cfg(not(target_os = "linux"))` 分岐に残る「1 コンポーネントずつ
-/// [`fs::create_dir`] → `fs::symlink_metadata` → `canonicalize` で検証」
-/// 版）は、いずれもパス文字列を毎回ルートから再解決するため、直前の
-/// コンポーネント検証と次のコンポーネント作成の間に祖先が symlink へ
-/// 差し替えられる TOCTOU が残っていた（検出は事後にしかできず「拒否対象
-/// への書き込み自体が起きない構造」にはなっていなかった。イシュー #509
-/// codex-review 再指摘）。
+/// パス文字列を毎回ルートから再解決する方式（[`fs::create_dir_all`] での一括
+/// 作成 → 事後検証、または 1 コンポーネントずつ `create_dir` →
+/// `symlink_metadata` → `canonicalize` の検出型）は、検証と次の作成の間に祖先が
+/// symlink へ差し替えられる TOCTOU が残り、拒否対象への書き込み自体を防げない。
 ///
-/// 本関数は `open_dir_nofollow`（`O_NOFOLLOW | O_DIRECTORY`）で開いた
-/// 直前のコンポーネントの fd を「現在位置」として保持し、次のコンポー
-/// ネントは常に [`proc_fd_path`]（`/proc/self/fd/<fd>/<name>`）経由で
-/// のみ [`fs::create_dir`]・オープンする。`/proc/self/fd/<fd>` は fd が
-/// 指す実体を直接指すため、元のパス文字列を再度ルートから辿り直すこと
-/// がなく、途中のコンポーネントが symlink へ差し替えられても「1 つ前に
-/// 自分が pin した fd」の配下という参照だけが使われる。`mkdir` は対象が
-/// 既に symlink であれば `EEXIST` で失敗し symlink を辿って中身を作る
-/// ことはなく、続く `open_dir_nofollow` も symlink／非ディレクトリを
-/// `ELOOP`／`ENOTDIR` で拒否するため、**拒否時点で次の階層への書き込み
-/// は一切発生していない**（`openat`／`mkdirat` と同等の効果を std のみ
-/// で得る。[`proc_fd_path`] のドキュメンテーションコメント参照）。
+/// 本関数は `open_dir_nofollow`（`O_NOFOLLOW | O_DIRECTORY`）で開いた直前の
+/// コンポーネントの fd を「現在位置」として保持し、次のコンポーネントは常に
+/// [`proc_fd_path`]（`/proc/self/fd/<fd>/<name>`）経由でのみ [`fs::create_dir`]・
+/// オープンする。途中のコンポーネントが差し替えられても pin した fd の配下だけが
+/// 使われ、`mkdir` は対象が既に symlink なら `EEXIST`、続く `open_dir_nofollow`
+/// も symlink／非ディレクトリを `ELOOP`／`ENOTDIR` で拒否するため、拒否時点で
+/// 次の階層への書き込みは発生しない。
 ///
-/// `libc`／`rustix` の `openat`／`mkdirat` は許容依存 8 区分
-/// （`.claude/rules/deps-policy.md`）外のためユーザー承認なしに追加
-/// できない。
-///
-/// `existing_ancestor`（fd pin の起点として使う `canonical_existing_ancestor`
-/// とは別に、`candidate_root` からの相対コンポーネントを求める字句上の
-/// 基準として渡す）自身が正当な symlink（例: `~/.cache` や
-/// `XDG_CACHE_HOME` 自体が workspace 外の実ディレクトリを指す一般的な
-/// 構成）である場合、fd pin を `existing_ancestor` に対して直接
-/// `open_dir_nofollow`（`O_NOFOLLOW`）で行うと、最終コンポーネントが
-/// symlink であること自体を理由に `ELOOP` で拒否してしまい、正当な
-/// 構成を利用不能にする（イシュー #509 codex-review P1 再指摘対応。
-/// Linux のみ・macOS 版は元々 `existing_ancestor` を文字列連結の起点
-/// として使うだけで `O_NOFOLLOW` open を行わないため影響しない）。
+/// `existing_ancestor` は `candidate_root` からの相対コンポーネントを求める
+/// 字句上の基準で、fd pin の起点は別の `canonical_existing_ancestor`。
+/// `existing_ancestor` 自体が正当な symlink（例: `~/.cache` や
+/// `XDG_CACHE_HOME` が workspace 外の実ディレクトリを指す構成）の場合、それに
+/// 直接 `open_dir_nofollow` すると最終コンポーネントが symlink であること自体で
+/// `ELOOP` 拒否し、正当な構成を利用不能にするため。
 #[cfg(target_os = "linux")]
 fn create_dir_all_verified(
     existing_ancestor: &Path,
@@ -2690,7 +2566,7 @@ fn create_dir_all_verified(
                 // 起点の magic path）を使う。`display_path`（人間可読の字句上の
                 // パス）はルートから再解決するため、祖先が検証後に差し替え
                 // られていると実際に作成・検証した inode と無関係な実体を指し
-                // うる（イシュー #509 PR #677 codex-review P0 再指摘対応）。
+                // うる。
                 let _ = fs::remove_dir(&child_magic_path);
                 return Err(CudaError::CacheDirUnavailable {
                     detail: format!(
@@ -2727,7 +2603,7 @@ fn create_dir_all_verified(
             })?;
         if path_lexically_within(&canonical_current, canonical_workspace_root) {
             // 上記と同じ理由で `child_magic_path`（pin 済み `current_dir`
-            // 起点）を使う（イシュー #509 PR #677 codex-review P0 再指摘対応）。
+            // 起点）を使う。
             let _ = fs::remove_dir(&child_magic_path);
             return Err(CudaError::CacheDirUnavailable {
                 detail: format!(
@@ -2745,77 +2621,33 @@ fn create_dir_all_verified(
     Ok(())
 }
 
-/// [`create_dir_all_verified`]（Linux 版）の macOS 向け fd 起点実装
-/// （イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// [`create_dir_all_verified`]（Linux 版）の macOS 向け fd 起点実装。
 ///
-/// macOS の `/dev/fd/<fd>`（`fdesc` ファイルシステム）は `<fd>` 自体を
-/// ノードとして提供するのみで配下（`/dev/fd/<fd>/name`）へのパス継続
-/// 解決をサポートしないため、Linux 版が使う `/proc/self/fd/<fd>` 相当の
-/// magic path 手法は適用できない（[`proc_fd_path`] のドキュメンテーション
-/// コメント参照）。旧実装（1 コンポーネントずつ [`fs::create_dir`]／
-/// [`fs::symlink_metadata`]／[`Path::canonicalize`] で扱う検出型の縦深
-/// 防御）は、直前のコンポーネント検証と次のコンポーネント作成の間に
-/// 祖先が symlink へ差し替えられる TOCTOU が残っていた（Linux 版の旧
-/// 実装が抱えていたのと同じ問題。イシュー #509 PR #677 codex-review P0
-/// 再指摘）。
+/// macOS の `/dev/fd/<fd>` は配下へのパス継続解決をサポートせず、Linux 版の
+/// `/proc/self/fd/<fd>` 手法は使えない（[`proc_fd_path`] 参照）。パス文字列を
+/// 1 コンポーネントずつ再解決する検出型だと、検証と次の作成の間に祖先が
+/// symlink へ差し替えられる TOCTOU が残る。
 ///
-/// 本実装は [`mkdirat_raw`]／[`opendirat_nofollow`]（`mkdirat(2)`／
-/// `openat(2)` FFI 直接呼び出し）で「現在位置」のディレクトリ fd
-/// （`current_dir`）を起点とした dirfd 相対操作のみを行い、次の
-/// コンポーネントへは常に直前に pin した fd 経由でのみ進む。`mkdirat`
-/// は対象が既に symlink であれば `EEXIST` で失敗し symlink を辿って
-/// 中身を作ることはなく、続く `opendirat_nofollow` も symlink／非
-/// ディレクトリを `ELOOP`／`ENOTDIR` で拒否するため、Linux 版
-/// （[`proc_fd_path`] 経由）と同様に**拒否時点で次の階層への書き込みは
-/// 一切発生していない**。
+/// 本実装は [`mkdirat_raw`]／[`opendirat_nofollow`]（FFI 直接呼び出し）で、
+/// 直前に pin した「現在位置」の fd（`current_dir`）起点の dirfd 相対操作のみで
+/// 次のコンポーネントへ進む。対象が symlink なら `mkdirat` は `EEXIST`、
+/// `opendirat_nofollow` は `ELOOP`／`ENOTDIR` で拒否し、拒否時点で次の階層への
+/// 書き込みは発生しない。containment 再検証は各階層で [`real_path_of_fd`]
+/// （`F_GETPATH`）を使う（パスベースの `canonicalize` だと pin 後の差し替えで
+/// 別の偽の実体を検証してしまうが、`F_GETPATH` は fd が指す実体の現在のパスを
+/// 返す）。
 ///
-/// containment 再検証は各階層で [`real_path_of_fd`]（`fcntl(2)`
-/// `F_GETPATH`）を使う。Linux 版が使う [`proc_fd_path`] の
-/// `fs::read_link`（symlink 解決込みの絶対パス取得）に相当する、fd から
-/// 実パスを得る唯一の標準的手段である（[`real_path_of_fd`] の
-/// ドキュメンテーションコメント参照）。パスベースの `canonicalize` を
-/// 使わない理由: `current_dir` を pin した後に別プロセスが途中の祖先を
-/// symlink へ差し替えても、`display_path`（表示専用の文字列パス）を
-/// `canonicalize` すると差し替え後の偽の実体を検証してしまい、実際に
-/// 書き込んだ fd 起点の実体（`workspace_root` 外に留まっている）とは
-/// 別のものを見てしまう。`F_GETPATH` は fd が指す実体そのものの現在の
-/// 絶対パスを返すため、この乖離が生じない。
+/// fd pin の起点は `canonical_existing_ancestor`（[`ensure_cache_root_in`] が
+/// symlink 解決・containment 検証済み）を [`open_dir_nofollow`] で直接開く。
+/// 未検証の `existing_ancestor`（字句上の基準・表示用）を `O_NOFOLLOW` なしで
+/// 開くと、検証との間に workspace 内への symlink へ差し替えられた場合、拒否が
+/// 確定する前に workspace 内へ書き込みが発生しうる（`.claude/rules/security.md`
+/// のパストラバーサル防止契約に反する）。`canonical_existing_ancestor` は
+/// symlink を含まないため、`~/.cache` 等の正当な symlink 祖先を誤拒否しない。
 ///
-/// `existing_ancestor` は字句上の基準（`candidate_root` からの相対
-/// コンポーネントを求める・表示用パスの起点）としてのみ使う。fd pin の
-/// 起点には Linux 版と同じく `canonical_existing_ancestor`（呼び出し元
-/// [`ensure_cache_root_in`] が `Path::canonicalize` で symlink 解決済み・
-/// containment 検証済みの実在ディレクトリ）を [`open_dir_nofollow`]
-/// （`O_NOFOLLOW | O_DIRECTORY`）で直接開く（イシュー #509 PR #677
-/// codex-review P0 再指摘対応）。
-///
-/// 旧実装は未検証の `existing_ancestor`（字句上のパス。symlink であり
-/// うる）を `O_NOFOLLOW` なしの通常 `fs::File::open` で開いていたため、
-/// containment 検証（[`ensure_cache_root_in`] の事前検証）と本関数の
-/// この最初のオープンとの間に `existing_ancestor` が workspace 内への
-/// symlink へ差し替えられると、以降の全操作（次の `mkdirat_raw` を含む）
-/// が未検証の実体を起点にしてしまい、`F_GETPATH` による containment
-/// 再検証（下記ループ内）で拒否が確定する前に workspace 内へ書き込みが
-/// 発生しうる（「拒否対象への書き込み自体を起こさない」という
-/// `.claude/rules/security.md` のパストラバーサル防止契約に反する）。
-/// `canonical_existing_ancestor` は symlink 解決済みで構成コンポーネント
-/// に symlink を含まないため、`open_dir_nofollow` の `O_NOFOLLOW` が
-/// 正当な symlink 祖先（`~/.cache` 等）を誤って `ELOOP` 拒否することは
-/// ない（Linux 版 [`create_dir_all_verified`] のドキュメンテーション
-/// コメントと同じ理由）。
-///
-/// 拒否時の削除は [`unlinkat_raw`]（`current_dir` 起点の fd 相対
-/// `unlinkat(2)`。作成に使った `mkdirat_raw(&current_dir, name_str)` と
-/// 同じ起点）で行うベストエフォートに留める（削除失敗はそれ自体を
-/// エラーにせず元エラーを優先する）。[`fs::remove_dir`] へ字句上の
-/// `display_path`（ルートから再解決するパス）を渡す旧実装は、作成・
-/// 検証は pin 済み fd 起点なのに削除だけパスベースで再解決するため、
-/// 祖先が検証後に差し替えられると実際に作成・検証した inode と無関係な
-/// 攻撃者指定先を削除しうる TOCTOU があった（イシュー #509 PR #677
-/// codex-review P0 再指摘対応。「失敗しても空ディレクトリが残るだけ」
-/// という判断は削除対象の同一性が保証されて初めて成立するため、削除
-/// 自体は containment 突破の経路ではなくとも対象の同一性は fd 相対で
-/// 保証する）。
+/// 拒否時の削除は [`unlinkat_raw`]（`current_dir` 起点の fd 相対）による
+/// ベストエフォートで、失敗は元エラーを優先する（パス再解決だと、差し替え後に
+/// 無関係な攻撃者指定先を削除しうる）。
 #[cfg(all(unix, not(target_os = "linux")))]
 fn create_dir_all_verified(
     existing_ancestor: &Path,
@@ -2886,12 +2718,11 @@ fn create_dir_all_verified(
             Ok(f) => f,
             Err(e) if is_confirmed_non_directory_open_error(&e) => {
                 // fd 相対の [`unlinkat_raw`]（`current_dir` 起点。上の作成
-                // 呼び出し〈`mkdirat_raw(&current_dir, name_str)`〉と同じ
-                // 起点）で削除する。`display_path`（人間可読の字句上の
-                // パス）を `fs::remove_dir` へ渡すルートからの再解決は、
-                // 祖先が検証後に差し替えられていると実際に作成・検証した
-                // inode と無関係な実体を指しうる（イシュー #509 PR #677
-                // codex-review P0 再指摘対応）。
+                // 呼び出し〈`mkdirat_raw(&current_dir, name_str)`〉と同じ起点）
+                // で削除する。`display_path`（人間可読の字句上のパス）を
+                // `fs::remove_dir` へ渡すルートからの再解決は、祖先が検証後に
+                // 差し替えられていると実際に作成・検証した inode と無関係な
+                // 実体を指しうる。
                 let _ = unlinkat_raw(&current_dir, name_str, true);
                 return Err(CudaError::CacheDirUnavailable {
                     detail: format!(
@@ -2923,8 +2754,7 @@ fn create_dir_all_verified(
         })?;
         if path_lexically_within(&canonical_current, canonical_workspace_root) {
             // 上記と同じ理由で `unlinkat_raw(&current_dir, name_str, true)`
-            // （`current_dir` 起点）を使う（イシュー #509 PR #677
-            // codex-review P0 再指摘対応）。
+            // （`current_dir` 起点）を使う。
             let _ = unlinkat_raw(&current_dir, name_str, true);
             return Err(CudaError::CacheDirUnavailable {
                 detail: format!(
@@ -2943,70 +2773,45 @@ fn create_dir_all_verified(
 }
 
 /// [`cache_root`] の解決結果を実際に fs 上へ実体化する公開ラッパー
-/// （イシュー #509・Phase C-3。[`store_cache_entry`]／[`load_cache_entry`]
-/// から呼ばれる）。実処理は [`ensure_cache_root_in`] に委譲する（同関数
-/// ドキュメンテーションコメント参照）。戻り値の fd は呼び出し元が
-/// store／load 完了まで引き回す想定であり、`root` パスとして再オープン
-/// してはならない（イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// （[`store_cache_entry`]／[`load_cache_entry`] から呼ばれる）。実処理は
+/// [`ensure_cache_root_in`] に委譲する。戻り値の fd は呼び出し元が store／load
+/// 完了まで引き回す想定であり、`root` パスとして再オープンしてはならない。
 #[cfg(unix)]
 pub(crate) fn ensure_cache_root(workspace_root: &Path) -> Result<(PathBuf, fs::File), CudaError> {
     ensure_cache_root_in(&cache_root(workspace_root)?, workspace_root)
 }
 
 /// 一時ディレクトリコンパイル → アトミック rename でキャッシュエントリを
-/// 書き込む（イシュー #509・Phase C-3。実装計画 §3.2）。
+/// 書き込む。
 ///
-/// `root` は既に [`ensure_cache_root_in`]／[`ensure_cache_root`] で実体化・
-/// containment 検証済みのキャッシュルートを渡す想定（本関数自体は
-/// containment 再検証を行わない。責務分離は [`cache_entry_path_in`] と
-/// 同じ設計判断）。
+/// `root` は [`ensure_cache_root_in`]／[`ensure_cache_root`] で実体化・
+/// containment 検証済みのキャッシュルートを渡す想定（本関数は containment を
+/// 再検証しない。責務分離は [`cache_entry_path_in`] と同じ）。
 ///
-/// # 並行競合の吸収（受け入れ基準 1）
+/// - 並行競合: [`fs::rename`] が失敗しても、最終パスに [`validate_cache_entry`]
+///   を満たす既存エントリがあれば、他プロセス（他スレッド）が同一キーへ先着した
+///   正常系とみなし、自分の一時ディレクトリを削除して最終パスを返す（`Ok`）。
+///   rename のアトミック性により途中状態の破損エントリは観測されない（A08）。
+/// - 破損エントリの置換: 既存エントリが検証を満たさない場合、削除対象を
+///   「検証したその実体」に固定するため、まず一意な退避名へ [`fs::rename`]
+///   してから退避コピー側を再検証する（パス文字列への `fs::remove_dir_all`
+///   だと、判定と削除の間に別 writer が置いた正常なエントリを誤って消しうる）。
+///   破損なら削除して rename を一度だけ再試行し、正常だったら元の位置へ戻す
+///   （戻せなければ破棄）。再試行後も失敗なら再度有効性を確認し、無効なら
+///   無限リトライせず [`CudaError::CacheIo`] で fail-closed に失敗させる
+///   （DoS 耐性。`.claude/rules/security.md` A08）。
+/// - いずれのエラー経路でも一時ディレクトリの削除を試みる（best-effort。
+///   削除失敗は元エラーを優先する）。
 ///
-/// [`fs::rename`] が失敗した場合、最終パスに [`validate_cache_entry`] を
-/// 満たす既存エントリがあれば「他プロセス（他スレッド）が同一キーへ
-/// 先着した」**正常系**とみなし、自分の一時ディレクトリを削除して最終
-/// パスを返す（`Ok`）。rename のアトミック性により、途中状態の破損
-/// エントリが他プロセスから観測されることはない（A08 整合性）。
+/// Unix 版は `root` を一度だけ [`open_dir_nofollow`] で fd pin し、以降の全操作を
+/// [`store_cache_entry_at`] へ委譲する（pin 後にキャッシュルートが symlink へ
+/// 差し替えられても追従しない）。非 unix ではディスクキャッシュを設計上無効に
+/// するため本関数はコンパイルされない（`docs/facade-windows-build-decision.md`）。
 ///
-/// # 破損エントリの置換（受け入れ基準 2）
-///
-/// 最終パスに既存エントリがあるが [`validate_cache_entry`] を満たさない
-/// （破損。クラッシュ残骸・外部破壊）場合、削除対象を「検証したその
-/// 実体」に固定するため、まず一意な退避名へ [`fs::rename`]（atomic）
-/// してから退避コピー側を再検証する（イシュー #509 codex-review P2
-/// 再指摘対応。直前の判定と削除の間に別 writer が正常なエントリへ
-/// 置き換えていた場合、パス文字列への `fs::remove_dir_all` だけでは
-/// その正常なエントリを誤って消しうるため、rename で捕まえた実体を
-/// 単位に判定・処理する）。退避コピーが破損なら削除し、rename を
-/// **一度だけ**再試行する。退避コピーが実は正常だった場合は元の位置へ
-/// 戻す（戻せなければ既に別 writer が先着したとみなし退避コピーを
-/// 破棄する）。再試行後も失敗する場合（別プロセスが同時に置き直した
-/// 等）は再度有効性を確認し、有効なら正常系として吸収する。それでも
-/// 無効なら無限リトライせず [`CudaError::CacheIo`] で fail-closed に
-/// 失敗させる（DoS 耐性。`.claude/rules/security.md` A08）。
-///
-/// いずれのエラー経路でも一時ディレクトリの削除を試みる（best-effort。
-/// 削除失敗はそれ自体をエラーにせず元エラーを優先する）。
-///
-/// Unix 版は `root` を一度だけ [`open_dir_nofollow`] で fd pin し、以降の
-/// 全操作（一時ディレクトリ作成・書き込み・rename・破損判定・退避）を
-/// [`store_cache_entry_at`] へ委譲して fd 相対操作のみで行う（イシュー
-/// #509 PR #677 codex-review P0 指摘対応: `root` を pin した後で
-/// キャッシュルート自体が symlink へ差し替えられても、以降の全操作が
-/// pin 済みの元の実体だけを見るため追従しない）。本クレートのビルド
-/// 対象は unix のみであり、非 unix ではディスクキャッシュを設計上無効に
-/// するため本関数はコンパイルされない（検出型フォールバックは維持しない。
-/// `docs/facade-windows-build-decision.md`）。
-///
-/// 本番経路の公開ラッパー [`store_cache_entry`] は本関数へ委譲しない
-/// （[`ensure_cache_root`] が検証直後に pin した fd をそのまま
-/// [`store_cache_entry_at`] へ渡すため。同関数のドキュメンテーション
-/// コメント参照）。本関数は `root: &Path` を受け取る「注入で決定化」
-/// パターンのテスト専用到達経路として維持する（実 `HOME`／
-/// `XDG_CACHE_HOME` に依存させず・並行テスト実行時に競合する実環境変数を
-/// 書き換えずに `root_fd` pin を含む一連の I/O を直接検証するため。
-/// `open_nofollow` の cfg 分岐と同種の判断）。
+/// 本番経路の公開ラッパー [`store_cache_entry`] は本関数へ委譲せず、
+/// [`ensure_cache_root`] が検証直後に pin した fd を [`store_cache_entry_at`] へ
+/// 渡す。本関数は `root: &Path` を受け取り、実 `HOME`／`XDG_CACHE_HOME` に
+/// 依存せず `root_fd` pin を含む一連の I/O を直接検証するテスト用の経路。
 #[cfg(unix)]
 #[cfg_attr(
     not(test),
@@ -3033,53 +2838,37 @@ fn store_cache_entry_in(
     store_cache_entry_at(&root_fd, &final_dir, &entry_name, kernel_cu, kernel_ptx)
 }
 
-/// [`store_cache_entry_in`]（Unix 版）が pin 済みの `root_fd` を渡して
-/// 呼ぶ、fd 相対操作のみで完結する実処理本体（イシュー #509 PR #677
-/// codex-review P0 指摘対応）。
+/// [`store_cache_entry_in`]（Unix 版）が pin 済みの `root_fd` を渡して呼ぶ、
+/// fd 相対操作のみで完結する実処理本体。
 ///
-/// `final_dir` は成功時の戻り値組み立て専用（表示・呼び出し元への通知用）
-/// のパスとしてのみ使う。作成・書き込み・rename・検証・**後始末（一時
-/// ディレクトリ・退避ディレクトリの削除）を含む全操作**は `root_fd`／
-/// `entry_name`／`tmp_name`／`stale_name` の fd 相対操作（[`create_subdir_pinned`]・
-/// [`rename_pinned`]・[`validate_cache_entry_at`]・[`entry_exists_at`]・
-/// [`remove_cache_entry_pinned`]）のみで行う（イシュー #509 PR #677
-/// codex-review P0 再指摘対応: 旧実装は後始末のみ `root.join(..)` という
-/// 文字列パスを経由して [`fs::remove_dir_all`] するため、`root_fd` を pin
-/// した後で `root` 自体が別ディレクトリへの symlink に差し替えられると
-/// pin 済みの実体ではなく symlink 先を再解決してしまい、攻撃者が用意した
-/// 同名ディレクトリ・ファイルを削除しうる TOCTOU が残っていた。作成・
-/// rename・検証系は既に `root_fd` 起点だったため、削除系のみを同じ手法へ
-/// 揃える）。テスト容易性のため `root_fd` を注入で決定化する構造は
+/// `final_dir` は成功時の戻り値組み立て専用（表示・通知用）。作成・書き込み・
+/// rename・検証・後始末は `root_fd`／`entry_name`／`tmp_name`／`stale_name` の
+/// fd 相対操作（[`create_subdir_pinned`]・[`rename_pinned`]・
+/// [`validate_cache_entry_at`]・[`entry_exists_at`]・
+/// [`remove_cache_entry_pinned`]）のみで行う。後始末を `root.join(..)` の
+/// 文字列パスで行うと、pin 後に `root` が symlink に差し替えられた場合に
+/// symlink 先を再解決し、攻撃者が用意した同名ディレクトリ・ファイルを削除しうる
+/// （TOCTOU）ため。`root_fd` の注入でテストを決定化する構造は
 /// [`ensure_cache_root_in`] と同型。
 ///
-/// # 並行競合の吸収（受け入れ基準 1）
+/// # 並行競合の吸収
 ///
-/// [`rename_pinned`] が失敗した場合、最終エントリに
-/// [`validate_cache_entry_at`] を満たす既存エントリがあれば「他プロセス
-/// （他スレッド）が同一キーへ先着した」**正常系**とみなし、自分の一時
-/// ディレクトリを削除して最終パスを返す（`Ok`）。rename のアトミック性
-/// により、途中状態の破損エントリが他プロセスから観測されることはない
-/// （A08 整合性）。
+/// [`rename_pinned`] が失敗しても、最終エントリに [`validate_cache_entry_at`]
+/// を満たす既存エントリがあれば「他プロセス（他スレッド）が同一キーへ先着した」
+/// 正常系とみなし、自分の一時ディレクトリを削除して最終パスを返す（`Ok`）。
+/// rename のアトミック性により、途中状態の破損エントリは観測されない（A08）。
 ///
-/// # 破損エントリの置換（受け入れ基準 2）
+/// # 破損エントリの置換
 ///
-/// 最終エントリが存在するが [`validate_cache_entry_at`] を満たさない
-/// （破損。クラッシュ残骸・外部破壊）場合、削除対象を「検証したその
-/// 実体」に固定するため、まず一意な退避名へ [`rename_pinned`]（atomic）
-/// してから退避コピー側を再検証する（パスベース版と同じ判断。イシュー
-/// #509 codex-review P2 再指摘対応の踏襲）。退避コピーが破損なら削除し、
-/// rename を**一度だけ**再試行する。退避コピーが実は正常だった場合は
-/// 元の位置へ戻す（戻せなければ既に別 writer が先着したとみなし退避
-/// コピーを破棄する）。再試行後も失敗する場合（別プロセスが同時に置き
-/// 直した等）は再度有効性を確認し、有効なら正常系として吸収する。
-/// それでも無効なら無限リトライせず [`CudaError::CacheIo`] で
-/// fail-closed に失敗させる（DoS 耐性。`.claude/rules/security.md` A08）。
-/// 「最終エントリが存在するか」の判定（[`entry_exists_at`]）はディレクト
-/// リ・通常ファイル・symlink のいずれで占有されていても検出する（イシュー
-/// #509 PR #677 Bugbot 指摘〈Non-dir blocks cache replacement〉対応。
-/// [`entry_exists_at`] のドキュメンテーションコメント参照）。旧実装は
-/// ディレクトリのみを検出したため、非ディレクトリ占有時は本節の置換
-/// 分岐が素通りされ常に `CudaError::CacheIo` の恒久失敗に陥っていた。
+/// 最終エントリが存在するが検証を満たさない場合、削除対象を「検証したその実体」
+/// に固定するため、まず一意な退避名へ [`rename_pinned`] してから退避コピー側を
+/// 再検証する。破損なら削除して rename を一度だけ再試行し、実は正常だった場合は
+/// 元の位置へ戻す（戻せなければ別 writer が先着したとみなし破棄）。再試行後も
+/// 失敗なら再度有効性を確認し、有効なら正常系、無効なら無限リトライせず
+/// [`CudaError::CacheIo`] で fail-closed に失敗させる（DoS 耐性。
+/// `.claude/rules/security.md` A08）。「最終エントリが存在するか」の判定
+/// （[`entry_exists_at`]）はディレクトリ・通常ファイル・symlink のいずれの占有も
+/// 検出する。
 #[cfg(unix)]
 fn store_cache_entry_at(
     root_fd: &fs::File,
@@ -3112,13 +2901,11 @@ fn store_cache_entry_at(
 
     if entry_exists_at(root_fd, entry_name) {
         // 破損エントリの可能性がある経路。ただし直前の
-        // `validate_cache_entry_at` 判定から本チェックまでの間に、別
-        // writer（他プロセス・他スレッド）が正常なエントリを先着配置
-        // した可能性がある（パスベース版と同じ判断。イシュー #509
-        // codex-review P2 指摘 `PRRT_kwDOTuUCJc6ZkpxM` 対応の踏襲）。
-        // 削除直前に再検証し、既に有効なら削除せず正常系として吸収
-        // する: 再検証なしに削除すると、その別 writer の先着エントリを
-        // 「破損」扱いで消してしまい first-writer-wins 契約を破りうる。
+        // `validate_cache_entry_at` 判定から本チェックまでの間に、別 writer
+        // （他プロセス・他スレッド）が正常なエントリを先着配置した可能性がある
+        // （パスベース版と同じ判断）。削除直前に再検証し、既に有効なら削除せず
+        // 正常系として吸収する: 再検証なしに削除すると、その別 writer の先着
+        // エントリを「破損」扱いで消してしまい first-writer-wins 契約を破りうる。
         if validate_cache_entry_at(root_fd, entry_name) {
             remove_cache_entry_pinned(root_fd, &tmp_name);
             return Ok(final_dir.to_path_buf());
@@ -3194,24 +2981,19 @@ fn store_cache_entry_at(
     }
 }
 
-/// [`store_cache_entry_in`] の公開ラッパー（イシュー #509・Phase C-3）。
-/// `workspace_root` から [`ensure_cache_root`] でルートを実体化した上で
-/// 委譲する。NVRTC コンパイル（`compile_ptx`）との結線（コンパイル成功後
-/// に本関数を呼ぶ導線）は C-4（#511）で実装済み
-/// （[`crate::kernels_mma::RenderedMmaKernel::compile`] 参照。実装計画
-/// §3.5: 本関数はバイト列を受け渡す純 I/O プリミティブに留め、ディスク
-/// キャッシュ関連の失敗はコンパイル失敗にせず縮退運転へ落とす判断は
-/// 呼び出し元が担う）。
+/// [`store_cache_entry_in`] の公開ラッパー。`workspace_root` から
+/// [`ensure_cache_root`] でルートを実体化した上で委譲する。NVRTC コンパイルとの
+/// 結線（コンパイル成功後に本関数を呼ぶ導線）は
+/// [`crate::kernels_mma::RenderedMmaKernel::compile`] を参照。本関数はバイト列を
+/// 受け渡す純 I/O プリミティブに留め、ディスクキャッシュ関連の失敗を
+/// コンパイル失敗にせず縮退運転へ落とす判断は呼び出し元が担う。
 ///
-/// [`store_cache_entry_in`]（`root: &Path` を受け取りテスト用に自前で
-/// fd pin する版）へは委譲しない。[`ensure_cache_root`] が検証直後に
-/// pin 済みの fd をそのまま [`store_cache_entry_at`] へ渡すことで、
-/// 「検証」と「（本関数完了までの任意に長くなりうる窓を挟んでの）
-/// パスとしての再オープン」を分離しない（イシュー #509 PR #677
-/// codex-review P0 再指摘対応: 旧実装は `ensure_cache_root` の戻り値
-/// `PathBuf` を [`store_cache_entry_in`] が改めて `open_dir_nofollow` で
-/// 開き直しており、その間に祖先を差し替えられると検証していない別
-/// ルートへ書き込みうる TOCTOU があった）。
+/// [`store_cache_entry_in`]（`root: &Path` を受け取りテスト用に自前で fd pin
+/// する版）へは委譲しない。[`ensure_cache_root`] が検証直後に pin 済みの fd を
+/// そのまま [`store_cache_entry_at`] へ渡すことで、「検証」と「（任意に長く
+/// なりうる窓を挟んでの）パスとしての再オープン」を分離しない。再オープンすると
+/// その間に祖先を差し替えられ、検証していない別ルートへ書き込みうる TOCTOU に
+/// なる。
 #[cfg(unix)]
 pub(crate) fn store_cache_entry(
     workspace_root: &Path,
@@ -3239,9 +3021,8 @@ pub(crate) fn store_cache_entry(
     Err(disk_cache_disabled_on_non_unix())
 }
 
-/// キャッシュエントリを読み出す（イシュー #509・Phase C-3。実装計画
-/// §3.3）。`root` は [`store_cache_entry_in`] と同じく呼び出し元で
-/// 実体化・containment 検証済みのキャッシュルートを渡す想定。
+/// キャッシュエントリを読み出す。`root` は [`store_cache_entry_in`] と同じく
+/// 呼び出し元で実体化・containment 検証済みのキャッシュルートを渡す想定。
 ///
 /// - エントリディレクトリ不在 → `Ok(None)`（ミス）
 /// - 両ファイル存在・読み取り成功 → `Ok(Some(..))`
@@ -3249,46 +3030,24 @@ pub(crate) fn store_cache_entry(
 ///
 /// 破損エントリを検出しても**削除は行わない**: 読み手が消すと並行する
 /// 書き手・他の読み手との競合面が増えるため、置き換えは
-/// [`store_cache_entry_in`] 側（rename 失敗判定）に一元化する（実装計画
-/// §3.3 の設計判断）。
-// `root` 自体を fd pin してから、以降は `root_fd` を起点とした fd 相対
-// 操作（[`open_dir_child_nofollow`]・[`open_file_child_nofollow`]）のみで
-// エントリディレクトリ・2 ファイルを解決する（イシュー #509 PR #677
-// Bugbot 指摘〈Load skips cache root pin〉対応）。旧実装は `root`
-// （呼び出し元検証済みのキャッシュルート）と `key` から組み立てた
-// パス文字列（[`cache_entry_path_in`]）をそのまま `open_dir_nofollow` に
-// 渡していたため、[`ensure_cache_root`] での containment 検証後に
-// `root` 自体が symlink へ差し替えられると、検証済みルート外の細工
-// された `kernel.cu`／`kernel.ptx` がキャッシュヒットとして読み込まれ
-// 得た（現状はデコード先が `CachedKernel`〈構造体フィールドへコピー
-// されるだけ〉のため実害は限定的だが、NVRTC 結線後は当該フィールドが
-// PTX として GPU 上で実行されうる導線になるため、検証と読み取りを
-// 原子的に結合しておく）。[`store_cache_entry_in`]（[`store_cache_entry_at`]
-// のドキュメンテーションコメント参照）は既に `root_fd` を pin してから
-// fd 相対操作のみで完結しており、本関数もそれと対称な構造へ揃える。
-// `root_fd` pin 後は `entry_name`（1 コンポーネント）・
-// [`CACHE_ENTRY_SOURCE_FILE`]／[`CACHE_ENTRY_PTX_FILE`]（各 1 コンポー
-// ネント）のみを fd 相対で解決するため、パス文字列を再度ルートから
-// 辿り直す経路が存在しない。[`open_dir_child_nofollow`]・
-// [`open_file_child_nofollow`] は Linux では [`proc_fd_path`]
-// （`/proc/self/fd/<fd>`）経由、macOS では [`opendirat_nofollow`]・
-// [`openat_nofollow`]（`openat(2)` の FFI 直接呼び出し）経由でそれぞれ
-// fd 起点解決を実現する（[`store_cache_entry_at`] が使う fd 相対
-// プリミティブと共用。新規クレート追加なし。`libc`／`rustix` は許容
-// 依存 8 区分〈`.claude/rules/deps-policy.md`〉外のためユーザー承認
-// なしに追加できない）。
+/// [`store_cache_entry_in`] 側（rename 失敗判定）に一元化する。
+// `root` 自体を fd pin してから、以降は `root_fd` を起点とした fd 相対操作
+// （[`open_dir_child_nofollow`]・[`open_file_child_nofollow`]）のみで
+// エントリディレクトリ・2 ファイルを解決する。パス文字列
+// （[`cache_entry_path_in`]）を `open_dir_nofollow` に渡す方式だと、
+// [`ensure_cache_root`] での containment 検証後に `root` が symlink へ
+// 差し替えられた場合、検証済みルート外の細工された `kernel.cu`／`kernel.ptx`
+// がキャッシュヒットとして読み込まれ得る（`kernel.ptx` は GPU 上で実行され
+// うるため、検証と読み取りを原子的に結合する）。構造は
+// [`store_cache_entry_at`] と対称で、fd 起点解決も同じ手段を共用する
+// （Linux: [`proc_fd_path`]、macOS: [`opendirat_nofollow`]・
+// [`openat_nofollow`]。`libc`／`rustix` は許容依存 8 区分外のため追加しない）。
 //
-// [`read_verified_cache_entry_file`] で fd 経由の `fstat` による通常
-// ファイル種別検証（FIFO 等の特殊ファイル拒否。イシュー #509 codex-review
-// P0 指摘対応）と読み込みサイズ上限（[`MAX_CACHE_ENTRY_FILE_BYTES`]。同
-// P0 指摘対応）を適用する。非 UTF-8 デコード失敗は他の破損種別（欠落・
-// 空・過大・特殊ファイル・ソース不一致）と同じくミス扱い（`Ok(None)`）
-// とする（イシュー #509 PR #677 Bugbot 指摘〈Invalid UTF-8 treated as
-// hard error〉対応）。旧実装は非 UTF-8 のみ `CudaError::CacheIo` の
-// ハードエラーとして扱っており、本関数冒頭のドキュメンテーション
-// コメントが定める「破損エントリはミス扱いにする」契約と矛盾していた。
-// 他の破損検出と同様、呼び出し元は再コンパイルへフォールバックすれば
-// よい。
+// [`read_verified_cache_entry_file`] で fd 経由の `fstat` による通常ファイル
+// 種別検証（FIFO 等の特殊ファイル拒否）と読み込みサイズ上限
+// （[`MAX_CACHE_ENTRY_FILE_BYTES`]）を適用する。非 UTF-8 デコード失敗は他の
+// 破損種別と同じくミス扱い（`Ok(None)`）とし、呼び出し元は再コンパイルへ
+// フォールバックする。
 #[cfg(unix)]
 #[cfg_attr(
     not(test),
@@ -3304,15 +3063,14 @@ fn load_cache_entry_in(
     key: &CudaKernelCacheKey,
     expected_src: &str,
 ) -> Result<Option<CachedKernel>, CudaError> {
-    // キャッシュルート自体を `O_NOFOLLOW | O_DIRECTORY` で一度だけ開き
-    // fd を pin する（[`store_cache_entry_in`] Unix 版と同じ手順）。
-    // テスト容易性のため `root: &Path` を受け取り自前で pin する薄い
-    // ラッパーに留め、fd 相対操作の本体は [`load_cache_entry_at`] へ
-    // 委譲する（[`store_cache_entry_in`]／[`store_cache_entry_at`] と
-    // 同型の分離。イシュー #509 PR #677 codex-review P0 再指摘対応:
-    // 公開ラッパー [`load_cache_entry`] は本関数を経由せず
-    // [`ensure_cache_root`] が pin した fd をそのまま [`load_cache_entry_at`]
-    // へ渡すことで、検証とパスとしての再オープンを分離しない）。
+    // キャッシュルート自体を `O_NOFOLLOW | O_DIRECTORY` で一度だけ開き fd を
+    // pin する（[`store_cache_entry_in`] Unix 版と同じ手順）。テスト容易性の
+    // ため `root: &Path` を受け取り自前で pin する薄いラッパーに留め、fd 相対
+    // 操作の本体は [`load_cache_entry_at`] へ委譲する（[`store_cache_entry_in`]
+    // ／[`store_cache_entry_at`] と同型の分離）。公開ラッパー
+    // [`load_cache_entry`] は本関数を経由せず [`ensure_cache_root`] が pin した
+    // fd をそのまま [`load_cache_entry_at`] へ渡し、検証とパスとしての再オープン
+    // を分離しない。
     let root_fd = match open_dir_nofollow(root) {
         Ok(f) => f,
         Err(_) => return Ok(None),
@@ -3321,21 +3079,17 @@ fn load_cache_entry_in(
     load_cache_entry_at(&root_fd, key, expected_src)
 }
 
-// POSIX `geteuid(2)` の FFI 宣言（イシュー #511 PR #703 codex-review
-// Bugbot 指摘〈Trust check skips owner uid〉対応:
-// [`is_cache_entry_permission_untrusted`] がエントリの所有 uid をこの
-// プロセスの実効 uid と比較するために使う）。
+// POSIX `geteuid(2)` の FFI 宣言（[`is_cache_entry_permission_untrusted`] が
+// エントリの所有 uid をこのプロセスの実効 uid と比較するために使う）。
 //
-// std には現在のプロセスの実効 uid を取得する API がない。`libc`／
-// `rustix` クレートは許容依存 8 区分（`.claude/rules/deps-policy.md`）
-// 外のためユーザー承認なしに追加できない（本ファイル冒頭の `openat`／
-// `mkdirat`／`renameat`／`unlinkat` の FFI 宣言と同じ制約・同じ対応
-// 方針）。`geteuid` は Linux・macOS いずれでも `uid_t geteuid(void)`
-// （引数なし・エラーを返さない非 variadic 関数）という同一シグネチャの
-// ため、`openat` 宣言のような可変引数 ABI 上の注意点は生じない
-// （`uid_t` は両 OS とも 32bit 幅で `u32` と一致する。`std::os::unix::
-// fs::MetadataExt::uid()` の戻り値型も `u32` であり、下記の比較で型が
-// 揃う）。
+// std には現在のプロセスの実効 uid を取得する API がない。`libc`／`rustix` は
+// 許容依存 8 区分（`.claude/rules/deps-policy.md`）外で追加できないため、本
+// ファイル冒頭の `openat`／`mkdirat`／`renameat`／`unlinkat` の FFI 宣言と同じ
+// 方針で自前宣言する。`geteuid` は Linux・macOS いずれでも
+// `uid_t geteuid(void)`（引数なし・エラーを返さない非 variadic 関数）という
+// 同一シグネチャのため、`openat` のような可変引数 ABI 上の注意点は生じない
+// （`uid_t` は両 OS とも 32bit 幅で `u32` と一致し、
+// `std::os::unix::fs::MetadataExt::uid()` の戻り値型も `u32` で比較の型が揃う）。
 #[cfg(unix)]
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -3357,25 +3111,20 @@ fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// `handle`（ディレクトリ・通常ファイルいずれの fd でもよい）が (1)
-/// group／other 書き込み可能（`mode & 0o022 != 0`）、または (2) 所有 uid が
-/// このプロセスの実効 uid と一致しない、のいずれかを満たすかを判定する
-/// （イシュー #511 PR #703 codex-review P0 指摘・Bugbot 指摘〈Trust check
-/// skips owner uid〉対応。[`load_cache_entry_at`] のトラスト境界ドキュメン
-/// テーションコメント参照）。
+/// `handle`（ディレクトリ・通常ファイルいずれの fd でもよい）が (1) group／other
+/// 書き込み可能（`mode & 0o022 != 0`）、または (2) 所有 uid がこのプロセスの
+/// 実効 uid と一致しない、のいずれかを満たすかを判定する
+/// （[`load_cache_entry_at`] のトラスト境界コメント参照）。
 ///
-/// (2) を欠いたままだと「同一 uid のみを信頼する」というトラストモデルが
-/// 実際には検査されない: group／other 書き込みビットが立っていない
-/// （`mode & 0o022 == 0`）エントリであっても、別 uid が所有していれば
-/// （例えば group 書き込み可能な共有ディレクトリの配下で別ユーザーが
-/// 作成したエントリ）そのユーザーの意図どおりに改竄されたファイルを
-/// 「信頼できる」と誤判定してしまう。(1)・(2) いずれか一方でも満たせば
-/// 「信頼しない」（`true`）側に倒す（縦深防御。両方を満たす場合のみが
-/// 本キャッシュのトラストモデルが実際に想定する状態）。
+/// (2) を欠くと「同一 uid のみを信頼する」というトラストモデルが検査されない:
+/// `mode & 0o022 == 0` のエントリでも、別 uid が所有していれば（例: group
+/// 書き込み可能な共有ディレクトリの配下で別ユーザーが作成したエントリ）、その
+/// 意図どおりに改竄されたファイルを「信頼できる」と誤判定する。(1)・(2)
+/// いずれか一方でも満たせば「信頼しない」（`true`）側に倒す（縦深防御）。
 ///
-/// `fstat`（`File::metadata` が fd 経由で呼ぶ。パス再解決を伴わないため
-/// 本関数呼び出し元が pin 済みの fd で防いでいる TOCTOU を再導入しない）
-/// が失敗した場合も安全側（`true`＝信頼しない）に倒す。
+/// `fstat`（`File::metadata` が fd 経由で呼ぶ。パス再解決を伴わないため、
+/// 呼び出し元が pin 済みの fd で防いでいる TOCTOU を再導入しない）が失敗した
+/// 場合も安全側（`true`＝信頼しない）に倒す。
 #[cfg(unix)]
 fn is_cache_entry_permission_untrusted(handle: &fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -3386,8 +3135,7 @@ fn is_cache_entry_permission_untrusted(handle: &fs::File) -> bool {
 }
 
 /// [`load_cache_entry_in`]（Unix 版）が pin 済みの `root_fd` を渡して呼ぶ、
-/// fd 相対操作のみで完結する実処理本体（[`store_cache_entry_at`] と対称。
-/// イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// fd 相対操作のみで完結する実処理本体（[`store_cache_entry_at`] と対称）。
 #[cfg(unix)]
 fn load_cache_entry_at(
     root_fd: &fs::File,
@@ -3403,22 +3151,18 @@ fn load_cache_entry_at(
         Ok(f) => f,
         Err(_) => return Ok(None),
     };
-    // トラスト境界の宣言（イシュー #511 PR #703 codex-review P0 指摘
-    // 対応）: `kernel_cu` はこの下でソース全文をバイト照合するが、
-    // `kernel_ptx` はそれと不可分に認証する手段を持たない（`half`／
-    // `serde` 等の許容依存 8 区分〈deps-policy.md〉に暗号ハッシュ用
-    // クレートは含まれず、新規追加はユーザー承認が要るため本 PR の
-    // スコープでは導入しない）。同一ディレクトリに置いた非暗号
-    // ダイジェストは「ファイルを書き換えられる主体はダイジェストも
-    // 書き換えられる」ため認証にならない。よって本関数が実際に採用する
-    // 防御は「**このプロセスと同一 uid のみが書き込めるエントリだけを
-    // 信頼する**」という OS のファイル権限に基づく境界とする:
-    // エントリディレクトリ・`kernel.cu`・`kernel.ptx` のいずれかが
-    // group／other 書き込み可能（`mode & 0o022 != 0`）であれば、異なる
-    // uid のプロセスが書き換え得るためミス扱い（`Ok(None)`）で
-    // NVRTC 再コンパイルへフォールバックする。同一 uid の別プロセスに
-    // よる改竄はこの境界の外（`~/.cargo`・`target/` 等と同じ既存の信頼
-    // 前提であり、本キャッシュ固有の新規脅威ではない）。
+    // トラスト境界の宣言: `kernel_cu` はこの下でソース全文をバイト照合するが、
+    // `kernel_ptx` はそれと不可分に認証する手段を持たない（許容依存 8 区分
+    // 〈deps-policy.md〉に暗号ハッシュ用クレートは含まれず、追加にはユーザー
+    // 承認が要る。同一ディレクトリに置いた非暗号ダイジェストは「ファイルを
+    // 書き換えられる主体はダイジェストも書き換えられる」ため認証にならない）。
+    // よって採用する防御は「**このプロセスと同一 uid のみが書き込める
+    // エントリだけを信頼する**」という OS のファイル権限に基づく境界とする:
+    // エントリディレクトリ・`kernel.cu`・`kernel.ptx` のいずれかが group／other
+    // 書き込み可能（`mode & 0o022 != 0`）であれば、異なる uid のプロセスが
+    // 書き換え得るためミス扱い（`Ok(None)`）で NVRTC 再コンパイルへ
+    // フォールバックする。同一 uid の別プロセスによる改竄はこの境界の外
+    // （`~/.cargo`・`target/` 等と同じ既存の信頼前提）。
     if is_cache_entry_permission_untrusted(&dir) {
         return Ok(None);
     }
@@ -3473,24 +3217,21 @@ fn load_cache_entry_at(
     }))
 }
 
-/// [`load_cache_entry_at`] の公開ラッパー（イシュー #509・Phase C-3）。
-/// `workspace_root` から [`ensure_cache_root`] でルートを実体化した上で
-/// 委譲する（store 側と対称。ルート実体化は冪等なため読み出し専用の
-/// 呼び出しでも安全）。
+/// [`load_cache_entry_at`] の公開ラッパー。`workspace_root` から
+/// [`ensure_cache_root`] でルートを実体化した上で委譲する（store 側と対称。
+/// ルート実体化は冪等なため読み出し専用の呼び出しでも安全）。
 ///
-/// [`load_cache_entry_in`]（`root: &Path` を受け取りテスト用に自前で
-/// fd pin する版）へは委譲しない。[`ensure_cache_root`] が検証直後に
-/// pin 済みの fd をそのまま [`load_cache_entry_at`] へ渡すことで、検証と
-/// パスとしての再オープンを分離しない（[`store_cache_entry`] と同じ
-/// 判断。イシュー #509 PR #677 codex-review P0 再指摘対応）。
+/// [`load_cache_entry_in`]（`root: &Path` を受け取りテスト用に自前で fd pin する
+/// 版）へは委譲しない。[`ensure_cache_root`] が検証直後に pin 済みの fd を
+/// そのまま [`load_cache_entry_at`] へ渡すことで、検証とパスとしての再オープンを
+/// 分離しない（[`store_cache_entry`] と同じ判断）。
 ///
-/// `expected_src` は呼び出し元がこれからコンパイルしようとしている
-/// カーネルソース全文。`key` の 64bit ハッシュ（非暗号・FNV-1a）が
-/// 衝突した場合に誤った PTX を返さないための安全弁として、保存済み
-/// `kernel.cu` とバイト単位で照合する（実装計画 §3.1・§7）。この検査を
-/// `load_cache_entry_at` 側に閉じ込めるのは、呼び出し元が省略できる
-/// `Option` 引数にしないという C-2 以来の「注入で決定化・迂回不能」
-/// 方針を fs I/O 層まで一貫させるため。
+/// `expected_src` は呼び出し元がこれからコンパイルしようとしているカーネル
+/// ソース全文。`key` の 64bit ハッシュ（非暗号・FNV-1a）が衝突した場合に誤った
+/// PTX を返さないための安全弁として、保存済み `kernel.cu` とバイト単位で照合
+/// する。この検査を `load_cache_entry_at` 側に閉じ込めるのは、呼び出し元が
+/// 省略できる `Option` 引数にしないという「注入で決定化・迂回不能」方針を
+/// fs I/O 層まで一貫させるため。
 #[cfg(unix)]
 pub(crate) fn load_cache_entry(
     workspace_root: &Path,
@@ -3570,17 +3311,14 @@ pub fn nvrtc_version() -> Result<(i32, i32), CudaError> {
 pub const MAX_PIPELINE_STAGES: u32 = 16;
 
 // カーネル契約上の絶対下限は `STAGES >= 2`（`kernels_mma.rs` の
-// `cp.async.wait_group "n"(STAGES - 2)` が前提とする。同ファイル 194 行目
-// 付近のコメント参照）。`derive_pipeline_stages` の `min_required`
-// （DeepGEMM 由来の 3／4 段要求）はこの絶対下限より常に大きい値を返すため
-// 通常この下限が直接効くことはないが、タイル構成が変わった場合の安全側の
-// 前提として本コメントに明示する（値そのものを保持するだけの未使用定数は
-// 置かない）。
+// `cp.async.wait_group "n"(STAGES - 2)` が前提）。`min_required`（3／4 段要求）は
+// 常にこれより大きいため通常この下限は直接効かないが、タイル構成が変わった
+// 場合の安全側の前提として明示する（未使用定数は置かない）。
 
-/// SMEM 予算から `cp.async` パイプライン段数を逆算する（C-8・#521）。
+/// SMEM 予算から `cp.async` パイプライン段数を逆算する。
 ///
-/// # 導出式（DeepGEMM `sm90.hpp` の `get_smem_config` 系ヒューリスティクス
-/// を踏襲）
+/// 導出式は DeepGEMM `sm90.hpp` の `get_smem_config` 系ヒューリスティクスを
+/// 踏襲する。
 ///
 /// ```text
 /// smem_per_stage = (block_m * block_k + block_k * block_n) * bytes_per_element
@@ -3588,32 +3326,19 @@ pub const MAX_PIPELINE_STAGES: u32 = 16;
 /// min_required   = if block_m * block_n < 128 * 192 { 4 } else { 3 }
 /// ```
 ///
-/// `derived < min_required` の場合は候補不成立として `Err` を返す
-/// （DeepGEMM が対応する構成を棄却するのと同義。カーネル契約自体の絶対
-/// 下限は `STAGES >= 2` だが、DeepGEMM 由来の `min_required` は常にそれ
-/// 以上のため、本関数が返す `Err` はより保守的な「性能上望ましくない
-/// 段数」を弾く判定になる）。
+/// `derived < min_required` は候補不成立として `Err` を返す（カーネル契約の
+/// 絶対下限 `STAGES >= 2` より保守的な、性能上望ましくない段数を弾く判定）。
 ///
-/// # 呼び出し文脈
-///
-/// SMEM 予算（`smem_budget_bytes`）は呼び出し元（`gemm_auto.rs` の
-/// 結線ヘルパー想定。C-8 実装計画 §4）がデバイスの
-/// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK` を実行時に取得し、
-/// 本カーネル群が動的 SMEM opt-in（`cudaFuncSetAttribute`）を行わない
-/// 静的 `__shared__` 構成であることを踏まえ 49,152 バイト（48KiB）で
-/// クランプしたうえで渡す想定である（ハードコード定数を持たない設計。
-/// `docs/perf/sm121-device-attributes.md` の SMEM 容量行が「未実測」の
-/// ままであるため、実測値を推定で定数化しない安全側判断）。本関数自体は
-/// 予算値の出所を問わない純関数として、その判断とは独立にテスト可能に
-/// する。
-///
-/// # オーバーフロー安全性
-///
-/// `block_m`／`block_n`／`block_k` は `u32`（`CudaKernelDescriptor` の
-/// フィールド型と同じ）で受け取り、乗算は `u64` へ拡張した
-/// `checked_mul`／`checked_add` で行う。巨大な block 値を渡されても
-/// panic せず `Err` を返す（本番経路で `unwrap`/`expect` を使わない
-/// 契約。`.claude/rules/coding-rust.md`）。
+/// - 予算: `smem_budget_bytes` は呼び出し元（`gemm_auto.rs` の結線ヘルパー
+///   想定）がデバイスの `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK` から
+///   取得し、静的 `__shared__` 構成のため 49,152 バイト（48KiB）でクランプして
+///   渡す。ハードコード定数は持たない（`docs/perf/sm121-device-attributes.md`
+///   の SMEM 容量行が未実測のため推定で定数化しない）。本関数は出所を問わない
+///   純関数。
+/// - オーバーフロー: `block_m`／`block_n`／`block_k` は `u32` で受け取り、乗算は
+///   `u64` へ拡張した `checked_mul`／`checked_add` で行う。巨大な値でも panic
+///   せず `Err` を返す（本番経路で `unwrap`/`expect` を使わない契約。
+///   `.claude/rules/coding-rust.md`）。
 pub fn derive_pipeline_stages(
     block_m: NonZeroU32,
     block_n: NonZeroU32,
@@ -4018,10 +3743,9 @@ mod tests {
         ));
     }
 
-    // codex-review 指摘（PR #641・P2）: `new_rejects_zero_block_m` /
-    // `new_rejects_zero_stages` のみでは `block_n`・`block_k` の
-    // ゼロ値拒否が未検証だった。`non_zero` ヘルパはフィールドごとに
-    // 独立して呼ばれるため、各フィールドを個別に検証する。
+    // `new_rejects_zero_block_m` / `new_rejects_zero_stages` のみでは
+    // `block_n`・`block_k` のゼロ値拒否が検証されない。`non_zero` ヘルパは
+    // フィールドごとに独立して呼ばれるため、各フィールドを個別に検証する。
     #[test]
     fn new_rejects_zero_block_n() {
         let result = CudaKernelDescriptor::new_with_compiled_dims(
@@ -4058,21 +3782,18 @@ mod tests {
         ));
     }
 
-    // codex-review 指摘（PR #641・P2）: `kernel_name: &'static str` は
-    // 型だけでは `"../escape"` 等のパス走査文字列を排除できない。C-2
-    // （#506）のディレクトリ命名（`kernel.<name>.<hash>`）で使われる前に
-    // ここで拒否し、後続タスクが「検証済み文字列」を前提にできるように
-    // する。
+    // `kernel_name: &'static str` は型だけでは `"../escape"` 等のパス走査
+    // 文字列を排除できない。キャッシュのディレクトリ命名
+    // （`kernel.<name>.<hash>`）で使われる前にここで拒否し、後続処理が
+    // 「検証済み文字列」を前提にできるようにする。
     #[test]
     fn new_rejects_path_traversal_kernel_name() {
-        // イシュー #506（Phase C-2）レビュー指摘: 先頭・末尾ドット
-        // （`.foo`・`foo.`）は素朴なチェックでは通過してしまうが、
-        // `cache_entry_dir_name()` が生成する `"kernel..foo.<hash>"` 等に
-        // `".."` を出現させるため、構築時点で前倒しして拒否する
+        // 先頭・末尾ドット（`.foo`・`foo.`）は素朴なチェックでは通過して
+        // しまうが、`cache_entry_dir_name()` が生成する `"kernel..foo.<hash>"`
+        // 等に `".."` を出現させるため、構築時点で前倒しして拒否する
         // （`CudaKernelDescriptor::new` 内コメント参照）。検証本体は
-        // `new`／`new_with_compiled_dims` 共通の `build()` にあるため
-        // （イシュー #519・C-7）、ここでは `new_with_compiled_dims` 経由で
-        // 検査する。
+        // `new`／`new_with_compiled_dims` 共通の `build()` にあるため、ここでは
+        // `new_with_compiled_dims` 経由で検査する。
         for bad_name in ["../escape", "a/b", "a\\b", "..", "", ".foo", "foo.", "."] {
             let result = CudaKernelDescriptor::new_with_compiled_dims(
                 bad_name,
@@ -4147,10 +3868,9 @@ mod tests {
         );
         assert_ne!(base, different_block_m);
 
-        // codex-review 指摘（PR #641・P2）: `block_n`・`block_k`・
-        // `stages`・`kernel_name` は `different_block_m` までのケースでは
-        // 未検証だった。各フィールドを単独で変更し、`Hash`/`Eq` の
-        // derive がフィールド漏れなく全メンバを含んでいることを検証する。
+        // `block_n`・`block_k`・`stages`・`kernel_name` も各フィールドを
+        // 単独で変更し、`Hash`/`Eq` の derive がフィールド漏れなく全メンバを
+        // 含んでいることを検証する。
         let different_block_n = CudaKernelCacheKey::new(
             CudaKernelDescriptor::new_with_compiled_dims(
                 "wmma_tf32_f32",
@@ -4227,11 +3947,9 @@ mod tests {
         );
         assert_ne!(base, different_kernel_name);
 
-        // `kernel_name` は固定したまま `dtype` のみ変更する。
-        // `kernel_name` を同時に変えると、万一 `dtype` が `Hash`/`Eq`
-        // から欠落しても `kernel_name` 側の差分だけで
-        // `assert_ne!` が通ってしまい検出できない
-        // （codex-review 指摘・PR #641・P2）。
+        // `kernel_name` は固定したまま `dtype` のみ変更する。`kernel_name` を
+        // 同時に変えると、万一 `dtype` が `Hash`/`Eq` から欠落しても
+        // `kernel_name` 側の差分だけで `assert_ne!` が通ってしまい検出できない。
         let different_dtype = CudaKernelCacheKey::new(
             CudaKernelDescriptor::new_with_compiled_dims(
                 "wmma_tf32_f32",
@@ -4302,12 +4020,11 @@ mod tests {
         );
         assert_ne!(base, different_compiled_dims);
 
-        // 受け入れ基準の中核（C-5・#514）: テンプレート展開元の descriptor・
-        // 環境パラメータが全て同一でも、ソース文字列自体（例: 1 文字の
-        // コメント追記に相当する変更）が異なれば別キーになること。
-        // カーネルテンプレート（`kernels_mma.rs` の `MMA_F16_BODY` 等）を
-        // 編集してもタイル定数・カーネル名が不変なら以前は同一キーに
-        // 縮退していた欠陥（本タスクの動機）をここで直接検証する。
+        // 受け入れ基準の中核: テンプレート展開元の descriptor・環境パラメータが
+        // 全て同一でも、ソース文字列自体（例: 1 文字のコメント追記に相当する
+        // 変更）が異なれば別キーになること。カーネルテンプレート
+        // （`kernels_mma.rs` の `MMA_F16_BODY` 等）を編集してもタイル定数・
+        // カーネル名が不変でも同一キーに縮退しないことを直接検証する。
         let different_source = CudaKernelCacheKey::new(
             sample_descriptor(),
             (8, 0),
@@ -4376,12 +4093,10 @@ mod tests {
         assert_eq!(CompiledDims::STATIC_MNK.cache_shape(shape), shape);
     }
 
-    // イシュー #519 受け入れ基準 3（エントリ数抑制）の基礎:
-    // `new_with_compiled_dims` が `compiled_dims` に従って
-    // `cache_key_shape()` を正規化して保持するため、動的次元の実値違いは
-    // `descriptor.cache_key_shape()` に現れないこと。一方 `shape()` は
-    // codex-review 指摘（PR #674・P1）対応により、渡した実値をそのまま
-    // 返す契約を維持する（正規化しない）。
+    // 受け入れ基準 3（エントリ数抑制）の基礎: `new_with_compiled_dims` が
+    // `compiled_dims` に従って `cache_key_shape()` を正規化して保持するため、
+    // 動的次元の実値違いは `descriptor.cache_key_shape()` に現れないこと。
+    // 一方 `shape()` は渡した実値をそのまま返す契約を維持する（正規化しない）。
     #[test]
     fn new_with_compiled_dims_normalizes_cache_key_shape_only() {
         let descriptor = CudaKernelDescriptor::new_with_compiled_dims(
@@ -4400,10 +4115,9 @@ mod tests {
         assert_eq!(descriptor.compiled_dims(), Some(CompiledDims::STATIC_NK));
     }
 
-    // codex-review 指摘（PR #674・P1）対応の回帰テスト: `new`（従来
-    // コンストラクタ）は次元特化なしで、`shape()`／`cache_key_shape()`
-    // が同一値を返し、`compiled_dims()` は `None` を返すこと（イシュー
-    // #519 導入前の契約と同じ）。
+    // 回帰テスト: `new`（従来コンストラクタ）は次元特化なしで、`shape()`／
+    // `cache_key_shape()` が同一値を返し、`compiled_dims()` は `None` を返す
+    // こと。
     #[test]
     fn new_preserves_legacy_contract_without_compiled_dims() {
         let descriptor = CudaKernelDescriptor::new(
@@ -4487,23 +4201,20 @@ mod tests {
         assert_eq!(cache.get(&miss_key), None);
     }
 
-    // codex-review P1 是正（C-5・#514）: `Debug` 出力にカーネルソース内容
-    // （先頭 40 文字の平文要約を含む旧実装）が漏出しないことを保証する
-    // 回帰テスト。`sample_source()` は `mma_f16_source()`（数十行の実
-    // カーネルソース）を返すため、その内容の一部（先頭のプリプロセッサ
-    // 指令等の識別可能な断片）が `{:?}` 出力に一切含まれないことを検査
-    // する。長さ・非可逆フィンガープリントのみが出力される契約
-    // （`impl Debug for CudaKernelCacheKey` ドキュメンテーションコメント
-    // 参照）。
+    // 回帰テスト: `Debug` 出力にカーネルソース内容（先頭 40 文字の平文要約等）
+    // が漏出しないことを保証する。`sample_source()` は `mma_f16_source()`
+    // （数十行の実カーネルソース）を返すため、その内容の一部（先頭の
+    // プリプロセッサ指令等の識別可能な断片）が `{:?}` 出力に一切含まれない
+    // ことを検査する。長さ・非可逆フィンガープリントのみが出力される契約
+    // （`impl Debug for CudaKernelCacheKey` ドキュメンテーションコメント参照）。
     #[test]
     fn debug_output_does_not_leak_source_content() {
         let key = sample_key();
         let debug_output = format!("{key:?}");
         let source = sample_source();
 
-        // ソース全文はもちろん、旧実装が漏出させていた先頭 40 文字断片も
-        // 含め、ソースからの任意の非自明な部分文字列が出力に現れない
-        // ことを確認する。
+        // ソース全文はもちろん、先頭 40 文字断片も含め、ソースからの任意の
+        // 非自明な部分文字列が出力に現れないことを確認する。
         let leading_fragment: String = source.chars().take(40).collect();
         assert!(
             !debug_output.contains(&leading_fragment),
@@ -4600,15 +4311,11 @@ mod tests {
                 vec!["--gpu-architecture=compute_90".to_string()],
                 sample_source(),
             ),
-            // Cursor Bugbot 指摘（PR #659）: 本テストは
-            // `changing_any_field_produces_distinct_key`
-            // と同等の全フィールド網羅を謳っていたが、実際には
-            // `block_n`/`block_k`/`stages`/`dtype` を変えるケースが
-            // 欠けていた。とくに `dtype` は `canonical_bytes` 内の
-            // 手書きタグであり、このケースがないと将来タグを誤って
-            // 省略しても F32/F16 がディスクキャッシュエントリを
-            // 共有する不具合を検出できない。ここで全フィールドを
-            // 単独変更するケースを追加する。
+            // `changing_any_field_produces_distinct_key` と同等の全フィールド
+            // 網羅のため、`block_n`/`block_k`/`stages`/`dtype` を変えるケースを
+            // 含める。とくに `dtype` は `canonical_bytes` 内の手書きタグであり、
+            // このケースがないと将来タグを誤って省略しても F32/F16 が
+            // ディスクキャッシュエントリを共有する不具合を検出できない。
             CudaKernelCacheKey::new(
                 CudaKernelDescriptor::new(
                     "wmma_tf32_f32",
@@ -4872,15 +4579,14 @@ mod tests {
         assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."));
     }
 
-    // `resolve_cache_root` テスト共通の `workspace_root`（イシュー #506・
-    // PR #659 codex-review P0 再指摘対応）: 既存の全テストケース
-    // （`/opt/rust-ai-cache`・`/home/user/...`）とは無関係なパスにして
-    // おき、containment 検証が既存のフォールバック挙動を壊さないことを
-    // 既存テスト自体で回帰確認する（下記の専用テストは逆に workspace_root
-    // 配下を指すケースを検証する）。
+    // `resolve_cache_root` テスト共通の `workspace_root`: 既存の全テストケース
+    // （`/opt/rust-ai-cache`・`/home/user/...`）とは無関係なパスにしておき、
+    // containment 検証が既存のフォールバック挙動を壊さないことを既存テスト自体で
+    // 回帰確認する（下記の専用テストは逆に workspace_root 配下を指すケースを
+    // 検証する）。
     //
-    // 以降の `resolve_cache_root` テストは `/...` 形式を絶対パスとして渡す
-    // ため `cfg(unix)` 限定とする（Windows では `/...` が相対パス扱いとなり
+    // 以降の `resolve_cache_root` テストは `/...` 形式を絶対パスとして渡すため
+    // `cfg(unix)` 限定とする（Windows では `/...` が相対パス扱いとなり
     // `is_relative()` の fail-closed で成功ケースが panic／拒否ケースが別理由で
     // 偽陽性通過するため。Windows の絶対パス経路は別途の専用テストで担保する）。
     #[cfg(unix)]
@@ -4991,9 +4697,9 @@ mod tests {
         assert!(matches!(result, Err(CudaError::CacheDirUnavailable { .. })));
     }
 
-    // 安全側の検証: 相対パスの HOME は拒否する（PR #659 レビュー指摘。
-    // `HOME=.` 等の相対パスフォールバックを未検証で許すと override・
-    // XDG_CACHE_HOME と同じくリポジトリツリー内へキャッシュが落ちうる）。
+    // 安全側の検証: 相対パスの HOME は拒否する（`HOME=.` 等の相対パス
+    // フォールバックを未検証で許すと override・XDG_CACHE_HOME と同じく
+    // リポジトリツリー内へキャッシュが落ちうる）。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_relative_home() {
@@ -5007,13 +4713,11 @@ mod tests {
     }
 
     // 安全側の検証（回帰テスト）: 空文字列の XDG_CACHE_HOME は「未設定」
-    // 扱いで HOME へフォールバックせず拒否する（PR #659 codex-review P0
-    // 指摘。旧実装は `if let Some(xdg) = xdg_cache_home && !xdg.is_empty()`
-    // というガード構造のため、`Some("")`（環境変数は設定済みだが値が空）が
-    // 分岐を素通りして有効な HOME があれば HOME 側の解決結果を返してしまう
-    // fail-closed 契約違反があった。`docs/cuda-jit-cache-design.md:19-22`
+    // 扱いで HOME へフォールバックせず拒否する。`Some("")`（環境変数は設定済み
+    // だが値が空）が分岐を素通りして有効な HOME があれば HOME 側の解決結果を
+    // 返すと fail-closed 契約違反になる。`docs/cuda-jit-cache-design.md:19-22`
     // の「三者とも空文字列を CacheDirUnavailable として拒否する」方針との
-    // 整合を検証する）。
+    // 整合を検証する。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_empty_xdg_cache_home_even_with_valid_home() {
@@ -5029,7 +4733,7 @@ mod tests {
     // 安全側の検証（回帰テスト）: 空文字列の HOME も同様に拒否する
     // （override・XDG_CACHE_HOME 双方が未設定かつ HOME のみ空文字列で
     // 設定されているケース。上記 XDG のケースと対称に fail-closed である
-    // ことを確認する。PR #659 codex-review P0 指摘）。
+    // ことを確認する）。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_empty_home() {
@@ -5042,10 +4746,8 @@ mod tests {
         assert!(matches!(result, Err(CudaError::CacheDirUnavailable { .. })));
     }
 
-    // 安全側の検証（PR #659 codex-review P0 再指摘そのものの再現テスト）:
-    // `RUST_AI_CUDA_CACHE_DIR` が `workspace_root` 配下を指す絶対パスの
-    // 場合は拒否する。codex-review が指摘した具体例
-    // `/workspace/repository/cache` をそのまま使う。
+    // 安全側の検証: `RUST_AI_CUDA_CACHE_DIR` が `workspace_root` 配下を指す
+    // 絶対パス（例 `/workspace/repository/cache`）の場合は拒否する。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_override_within_workspace_root() {
@@ -5058,13 +4760,12 @@ mod tests {
         assert!(matches!(result, Err(CudaError::CacheDirUnavailable { .. })));
     }
 
-    // 安全側の検証（PR #659 codex-review P0 再指摘。`..` を含む絶対パスに
-    // よる字句上の回避を防ぐ）: `/tmp/../workspace/repository/cache` は
-    // `Path::starts_with` の素朴なコンポーネント比較なら
-    // `workspace_root`（`/workspace/repository`）と先頭コンポーネントが
-    // 一致せず素通りしてしまうが、`..` 折り畳み後は `workspace_root` 配下
-    // になるため [`path_lexically_within`] の正規化込み比較で拒否される
-    // ことを確認する（codex-review 指摘の具体例そのもの）。
+    // 安全側の検証（`..` を含む絶対パスによる字句上の回避を防ぐ）:
+    // `/tmp/../workspace/repository/cache` は `Path::starts_with` の素朴な
+    // コンポーネント比較なら `workspace_root`（`/workspace/repository`）と
+    // 先頭コンポーネントが一致せず素通りしてしまうが、`..` 折り畳み後は
+    // `workspace_root` 配下になるため [`path_lexically_within`] の正規化込み
+    // 比較で拒否されることを確認する。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_override_within_workspace_root_via_parent_dir_traversal() {
@@ -5079,7 +4780,7 @@ mod tests {
 
     // 安全側の検証: `XDG_CACHE_HOME` から導出したキャッシュルートが
     // `workspace_root` 配下になる場合も override と同様に拒否する
-    // （PR #659 codex-review P0 再指摘: 3 分岐すべてを検証対象にする）。
+    // （3 分岐すべてを検証対象にする）。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_xdg_cache_home_within_workspace_root() {
@@ -5129,12 +4830,12 @@ mod tests {
         );
     }
 
-    // PR #659 codex-review Bugbot 指摘の再現テスト: `workspace_root` が
-    // 相対パスだと `path_lexically_within` の `starts_with` 比較が絶対
-    // パスの候補と食い違い containment 判定が fail-open になる（本来
-    // ブロックすべきリポジトリ内キャッシュルートを受理してしまう）。
-    // `resolve_cache_root` は 3 分岐へ入る前に `workspace_root` の絶対
-    // パス性を検証して fail-closed で拒否しなければならない。
+    // 再現テスト: `workspace_root` が相対パスだと `path_lexically_within` の
+    // `starts_with` 比較が絶対パスの候補と食い違い containment 判定が
+    // fail-open になる（本来ブロックすべきリポジトリ内キャッシュルートを
+    // 受理してしまう）。`resolve_cache_root` は 3 分岐へ入る前に
+    // `workspace_root` の絶対パス性を検証して fail-closed で拒否しなければ
+    // ならない。
     #[cfg(unix)]
     #[test]
     fn resolve_cache_root_rejects_relative_workspace_root_even_when_override_is_within_it() {
@@ -5177,8 +4878,7 @@ mod tests {
     }
 
     // `path_lexically_within` の単体テスト（[`resolve_cache_root`] の
-    // `workspace_root` containment 検証で使う。PR #659 codex-review P0
-    // 再指摘対応で呼び出しを復元した）。
+    // `workspace_root` containment 検証で使う）。
     #[test]
     fn path_lexically_within_detects_containment_after_normalizing_parent_dir() {
         // `..` 折り畳み後は `/path/to/repository/cache` となり
@@ -5343,13 +5043,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // symlink 脱出防御（イシュー #509 codex-review P0 指摘対応。
-    // `cfg(unix)`）: エントリディレクトリ自体は正規に store されたものだが、
-    // その中の `kernel.ptx` をルート外の任意ファイルへの symlink に
-    // 差し替えた場合、`validate_cache_entry`（ひいては `load_cache_entry_in`）
-    // が symlink を追跡せず「無効なエントリ」として拒否すること
-    // （symlink 先の任意ファイル内容がキャッシュヒットとして読み出されない
-    // ことの回帰確認）。
+    // symlink 脱出防御（`cfg(unix)`）: エントリディレクトリ自体は正規に
+    // store されたものだが、その中の `kernel.ptx` をルート外の任意ファイルへの
+    // symlink に差し替えた場合、`validate_cache_entry`（ひいては
+    // `load_cache_entry_in`）が symlink を追跡せず「無効なエントリ」として
+    // 拒否すること（symlink 先の任意ファイル内容がキャッシュヒットとして
+    // 読み出されないことの回帰確認）。
     #[cfg(unix)]
     #[test]
     fn load_rejects_entry_whose_ptx_file_is_replaced_with_a_symlink() {
@@ -5416,14 +5115,12 @@ mod tests {
         let _ = fs::remove_dir_all(&outside_dir);
     }
 
-    // 特殊ファイル拒否（イシュー #509 codex-review P0 指摘対応。
-    // `cfg(unix)`）: `kernel.ptx` を FIFO（named pipe）に差し替えると、
-    // `O_NONBLOCK` なしの旧実装では writer 不在のまま `open` がハングし
-    // うる（DoS）。本テストは `load_cache_entry_in` の呼び出しを別
-    // スレッドで実行し、有界時間内に `Ok(None)`（ミス扱い。ハングせず
-    // 拒否）で返ることを検証する。ハングした場合はスレッド join が
-    // タイムアウトしテストを fail させる（無限ハングでテストプロセス
-    // 自体が停止するのを防ぐ）。
+    // 特殊ファイル拒否（`cfg(unix)`）: `kernel.ptx` を FIFO（named pipe）に
+    // 差し替えると、`O_NONBLOCK` なしでは writer 不在のまま `open` がハングし
+    // うる（DoS）。本テストは `load_cache_entry_in` の呼び出しを別スレッドで
+    // 実行し、有界時間内に `Ok(None)`（ミス扱い。ハングせず拒否）で返ることを
+    // 検証する。ハングした場合はスレッド join がタイムアウトしテストを fail
+    // させる（無限ハングでテストプロセス自体が停止するのを防ぐ）。
     #[cfg(unix)]
     #[test]
     fn load_rejects_fifo_cache_entry_file_without_hanging() {
@@ -5464,10 +5161,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // 読み込みサイズ上限（イシュー #509 codex-review P0 指摘対応。
-    // `cfg(unix)`）: `kernel.ptx` を [`MAX_CACHE_ENTRY_FILE_BYTES`] 超の
-    // 巨大ファイルへ差し替えても、`load_cache_entry_in` が無制限に読み
-    // 込まず `Ok(None)`（ミス扱い）で拒否すること。
+    // 読み込みサイズ上限（`cfg(unix)`）: `kernel.ptx` を
+    // [`MAX_CACHE_ENTRY_FILE_BYTES`] 超の巨大ファイルへ差し替えても、
+    // `load_cache_entry_in` が無制限に読み込まず `Ok(None)`（ミス扱い）で
+    // 拒否すること。
     #[cfg(unix)]
     #[test]
     fn load_rejects_oversized_cache_entry_file() {
@@ -5492,13 +5189,11 @@ mod tests {
     }
 
     // [`open_nofollow`]（[`O_NOFOLLOW`]）が実行プラットフォーム上で実際に
-    // symlink を拒否することの直接回帰確認（イシュー #509 codex-review
-    // P0 指摘対応）。`O_NOFOLLOW` の数値定数は `target_os` ごとに手書き
-    // 定義しているため（`libc`／`rustix` は許容依存 8 区分外。
-    // [`O_NOFOLLOW`] のコメント参照）、値の取り違えを本テストで検知する。
-    // errno の具体値までは断定せず `is_err()` のみを検査する（Linux は
-    // `ELOOP`、実装によっては別の errno になりうるため。プラットフォーム
-    // 間の errno 差異に依存しない検証にする）。
+    // symlink を拒否することの直接回帰確認。`O_NOFOLLOW` の数値定数は
+    // `target_os` ごとに手書き定義しているため（`libc`／`rustix` は許容依存
+    // 8 区分外。[`O_NOFOLLOW`] のコメント参照）、値の取り違えを本テストで
+    // 検知する。errno の具体値までは断定せず `is_err()` のみを検査する（Linux は
+    // `ELOOP`、実装によっては別の errno になりうるため）。
     #[cfg(unix)]
     #[test]
     fn open_nofollow_rejects_a_symlinked_path() {
@@ -5525,10 +5220,9 @@ mod tests {
 
     // [`open_dir_nofollow`]（`O_NOFOLLOW | O_DIRECTORY`）が symlink・
     // 非ディレクトリのいずれも拒否し、通常ディレクトリは開けることの
-    // 直接回帰確認（イシュー #509 codex-review P0 再指摘対応）。
-    // [`O_DIRECTORY`] の数値定数は `target_os` ごとに手書き定義している
-    // ため（[`O_NOFOLLOW`] と同じ理由）、値の取り違えを本テストで検知
-    // する。errno の具体値までは断定せず `is_err()` のみを検査する
+    // 直接回帰確認。[`O_DIRECTORY`] の数値定数は `target_os` ごとに手書き
+    // 定義しているため（[`O_NOFOLLOW`] と同じ理由）、値の取り違えを本テストで
+    // 検知する。errno の具体値までは断定せず `is_err()` のみを検査する
     // （`open_nofollow_rejects_a_symlinked_path` と同じ方針）。
     #[cfg(unix)]
     #[test]
@@ -5564,10 +5258,9 @@ mod tests {
 
     // [`is_confirmed_non_directory_open_error`] が「確実に非ディレクトリ」
     // （`ELOOP`／`ENOTDIR`）と「一時的・権限系エラー」（`EACCES`／`EMFILE`
-    // 等）を区別することの回帰確認（イシュー #509 PR #677 Cursor Bugbot
-    // 再指摘対応: 旧実装は open 失敗の原因種別を区別せず一律に
-    // `remove_dir` していたため、fd 枯渇・権限不足時に peer プロセスが
-    // 作成した正当な空ディレクトリを誤って削除しうる問題があった）。
+    // 等）を区別することの回帰確認（open 失敗の原因種別を区別せず一律に
+    // `remove_dir` すると、fd 枯渇・権限不足時に peer プロセスが作成した正当な
+    // 空ディレクトリを誤って削除しうる）。
     #[cfg(unix)]
     #[test]
     fn is_confirmed_non_directory_open_error_distinguishes_eloop_enotdir_from_transient_errors() {
@@ -5669,30 +5362,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // イシュー #509 PR #677 codex-review P0 再指摘の直接回帰テスト:
-    // 「`ensure_cache_root` が返した canonical path が fd として固定
-    // されず、後続の書き込みがパスを再解決している。検証後にキャッシュ
-    // ルートを rename して同名の symlink に差し替えられると、一時
-    // ディレクトリと `kernel.cu`／`kernel.ptx` が containment 検証外へ
-    // 作成される」を、`store_cache_entry_in` が内部で行う手順
-    // （`open_dir_nofollow(root)` による pin → `store_cache_entry_at` へ
-    // 委譲）を直接呼ぶことでタイミング競合なしに決定的に再現する。
+    // `ensure_cache_root` が返した canonical path が fd として固定されず、
+    // 検証後にキャッシュルートを rename して symlink に差し替えられると、
+    // 一時ディレクトリと `kernel.cu`／`kernel.ptx` が containment 検証外へ
+    // 作成される。この攻撃を、`store_cache_entry_in` の手順
+    // （`open_dir_nofollow(root)` による pin → `store_cache_entry_at`）を
+    // 直接呼んで決定的に再現する。
     //
-    // `root_fd` を pin した**後**に元のパス（`real_root`）にあった実体を
-    // 別名（`moved_aside`）へ rename でどかし、元のパスへは無関係な
-    // `attacker_target` を指す symlink を差し替えで置く（攻撃者が root
-    // pin と書き込みの間で祖先を入れ替えるシナリオを模す。`rmdir` では
-    // なく `rename` でどかすのは、ディレクトリを完全にリンクされた状態
-    // のまま維持するため。`rmdir` 後の unlink 済みディレクトリへの子
-    // 作成可否はファイルシステム依存の未規定動作であり、本テストの
-    // 意図する検証〈pin 済み fd が指す実体が正しい場所であること〉とは
-    // 無関係な不確実性を持ち込むため避ける）。pin 済み fd はこの
-    // 差し替えの影響を受けない（POSIX の `openat`／`mkdirat`／`rename` は
-    // dirfd が指す実体を直接操作し、パス文字列を再解決しない）ため、
-    // `store_cache_entry_at` が fd 相対操作のみで書き込みを行っていれば、
-    // エントリは常に元の実体（`moved_aside`。pin 時点で `real_root` に
-    // あったディレクトリそのもの）側に作られ、`attacker_target` 側には
-    // 一切作られないはずである。
+    // `root_fd` を pin した後に元のパス（`real_root`）の実体を別名
+    // （`moved_aside`）へ rename でどかし、元のパスへ `attacker_target` を
+    // 指す symlink を置く（`rmdir` でなく `rename` なのは、unlink 済み
+    // ディレクトリへの子作成可否がファイルシステム依存で、本テストと無関係な
+    // 不確実性を持ち込むため）。pin 済み fd は差し替えの影響を受けない
+    // （`openat`／`mkdirat`／`rename` は dirfd の実体を直接操作する）ため、
+    // fd 相対操作のみなら、エントリは `moved_aside` 側に作られ
+    // `attacker_target` 側には作られない。
     #[cfg(unix)]
     #[test]
     fn store_at_writes_through_pinned_root_fd_even_after_root_path_is_swapped_to_symlink() {
@@ -5752,19 +5436,17 @@ mod tests {
         let _ = fs::remove_dir_all(&attacker_target);
     }
 
-    // 回帰テスト（イシュー #509 PR #677 codex-review P0 指摘対応）:
-    // `store_cache_entry_at` の後始末（一時ディレクトリ・退避ディレクトリ
-    // の削除）が `root_fd` 起点の fd 相対操作であり、`root_fd` を pin した
-    // 後に `root` 自体が symlink へ差し替えられても、削除対象を pin 済み
-    // の実体（`moved_aside`）だけに限定し symlink 先（`attacker_target`）
-    // には一切触れないことを検証する。
+    // 回帰テスト: `store_cache_entry_at` の後始末（一時ディレクトリ・退避
+    // ディレクトリの削除）が `root_fd` 起点の fd 相対操作であり、`root_fd` を
+    // pin した後に `root` 自体が symlink へ差し替えられても、削除対象を pin 済み
+    // の実体（`moved_aside`）だけに限定し symlink 先（`attacker_target`）には
+    // 一切触れないことを検証する。
     //
     // 上のテスト（`store_at_writes_through_pinned_root_fd_even_after_root_path_is_swapped_to_symlink`）
-    // は成功系（rename が一発で成功する経路）のみを通るため、後始末の
-    // 削除コード（[`remove_cache_entry_pinned`]）を一切経由しない。本
-    // テストは事前に破損エントリを置いて「破損エントリ置換」分岐（受け
-    // 入れ基準 2）を強制的に踏ませ、削除コードそのものを symlink 差し
-    // 替え下で実行させる。
+    // は成功系（rename が一発で成功する経路）のみを通り、後始末の削除コード
+    // （[`remove_cache_entry_pinned`]）を経由しない。本テストは事前に破損
+    // エントリを置いて「破損エントリ置換」分岐（受け入れ基準 2）を強制的に踏ませ、
+    // 削除コードそのものを symlink 差し替え下で実行させる。
     #[cfg(unix)]
     #[test]
     fn store_at_cleanup_stays_within_pinned_root_fd_even_after_root_path_is_swapped_to_symlink() {
@@ -5824,10 +5506,9 @@ mod tests {
         );
 
         // symlink 先（攻撃者が用意した無関係なディレクトリ）は後始末に
-        // よって一切変更されていないこと（削除の containment 突破が
-        // ないことの直接検証。旧実装は `root.join(name)` を再解決した
-        // ため、削除処理が symlink 先を辿り攻撃者のディレクトリ・
-        // ファイルを消しうる P0 指摘があった）。
+        // よって一切変更されていないこと（`root.join(name)` を再解決すると
+        // 削除処理が symlink 先を辿り、攻撃者のディレクトリ・ファイルを消しうる
+        // ため、containment 突破がないことの直接検証）。
         assert!(
             attacker_target.join("sentinel").is_file(),
             "cleanup must never delete anything inside the symlink target planted after pinning"
@@ -5969,14 +5650,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // 受け入れ基準（実装計画 §3.1・§8）: PR #677 Bugbot 指摘〈Empty
-    // entries block replacement〉の回帰テスト。`validate_cache_entry`
-    // （`is_plain_file` 経由）が 0 バイト残骸を「有効」と誤判定すると、
-    // `store_cache_entry_in` の rename 衝突時の破損判定
-    // （`!validate_cache_entry(&final_dir)`）を通過してしまい、新規
-    // 書き込みが破棄されて空回りキャッシュミスが恒久化する（`is_plain_file`
-    // の非空検査追加前は本テストが失敗していたはず）。0 バイト残骸を
-    // `store_cache_entry_in` が「破損」として検出・置換することを検証する。
+    // 受け入れ基準: `validate_cache_entry`（`is_plain_file` 経由）が 0 バイト
+    // 残骸を「有効」と誤判定すると、`store_cache_entry_in` の rename 衝突時の
+    // 破損判定（`!validate_cache_entry(&final_dir)`）を通過してしまい、新規
+    // 書き込みが破棄されて空回りキャッシュミスが恒久化する（`is_plain_file` の
+    // 非空検査が必要）。0 バイト残骸を `store_cache_entry_in` が「破損」として
+    // 検出・置換することを検証する。
     #[cfg(unix)]
     #[test]
     fn store_replaces_zero_byte_remnant_entry() {
@@ -6009,11 +5688,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // 受け入れ基準 2（イシュー #509 PR #677 Bugbot 指摘〈Non-dir blocks
-    // cache replacement〉の回帰テスト）: 最終エントリ名がディレクトリで
-    // はなくプレーンファイルで占有されている場合でも、`entry_exists_at`
-    // の型非依存化により破損エントリ置換分岐に到達し、store が
-    // `CudaError::CacheIo`（恒久失敗）に陥らず正常に置換できること。
+    // 受け入れ基準 2: 最終エントリ名がディレクトリではなくプレーンファイルで
+    // 占有されている場合でも、`entry_exists_at` の型非依存化により破損エントリ
+    // 置換分岐に到達し、store が `CudaError::CacheIo`（恒久失敗）に陥らず
+    // 正常に置換できること。
     #[cfg(unix)]
     #[test]
     fn store_replaces_non_directory_occupant_at_final_entry_path() {
@@ -6039,16 +5717,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // イシュー #511 PR #703 Bugbot 指摘〈Untrusted entries block cache
-    // store〉の回帰テスト: 最終エントリが group 書き込み可能（信頼でき
-    // ない。`load_cache_entry_in` はミス扱いにする）状態のまま
-    // `store_cache_entry_in` の rename 衝突時判定に到達した場合、旧実装の
-    // `validate_cache_entry_at`（存在確認のみ）はこれを「先勝ち」として
-    // 受理し置換しなかった。これは `load_cache_entry_in` の判定基準
-    // （`is_cache_entry_permission_untrusted`）と食い違い、同一キーへの
-    // 保存が rename 失敗→受理を繰り返す恒久的なキー汚染を招く
-    // （`load_cache_entry_in` は常にミス・`store_cache_entry_in` は
-    // 常に「既に有効」と誤判定して置換しない）。修正後は信頼できない
+    // 回帰テスト: 最終エントリが group 書き込み可能（信頼できない。
+    // `load_cache_entry_in` はミス扱いにする）状態のまま `store_cache_entry_in`
+    // の rename 衝突時判定に到達した場合、`validate_cache_entry_at` が存在確認
+    // のみだと「先勝ち」として受理し置換しない。これは `load_cache_entry_in` の
+    // 判定基準（`is_cache_entry_permission_untrusted`）と食い違い、同一キーへの
+    // 保存が rename 失敗→受理を繰り返す恒久的なキー汚染を招く。信頼できない
     // エントリを破損エントリと同じ経路で置換できることを検証する。
     #[cfg(unix)]
     #[test]
@@ -6088,11 +5762,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // イシュー #509 PR #677 Bugbot 指摘〈Invalid UTF-8 treated as hard
-    // error〉の回帰テスト: 他の破損種別（欠落・空・過大・特殊ファイル・
-    // ソース不一致）と同じく、非 UTF-8 の `kernel.cu` はハードエラー
-    // （`CudaError::CacheIo`）ではなくミス（`Ok(None)`）として扱われる
-    // こと。
+    // 回帰テスト: 他の破損種別（欠落・空・過大・特殊ファイル・ソース不一致）と
+    // 同じく、非 UTF-8 の `kernel.cu` はハードエラー（`CudaError::CacheIo`）
+    // ではなくミス（`Ok(None)`）として扱われること。
     #[cfg(unix)]
     #[test]
     fn load_treats_invalid_utf8_source_as_miss() {
@@ -6118,15 +5790,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // イシュー #509 PR #677 Bugbot 指摘〈Load skips cache root pin〉の
-    // 回帰テスト: `ensure_cache_root` 相当の検証後にキャッシュルート
-    // 自体が symlink へ差し替えられても（旧実装は `root.join(entry_name)`
-    // というパス文字列を組み立てて開いていたため、`root` は非最終
-    // コンポーネントとして symlink を追跡されてしまっていた）、`load`
-    // が攻撃者制御ディレクトリ配下のエントリをヒット扱いしないこと。
-    // `root_fd` を pin してから fd 相対操作のみで解決する現行実装では、
-    // `root` 自体が symlink であれば `open_dir_nofollow` 自体が
-    // `O_NOFOLLOW` で拒否するためミス（`Ok(None)`）になる。
+    // 回帰テスト: `ensure_cache_root` 相当の検証後にキャッシュルート自体が
+    // symlink へ差し替えられても、`load` が攻撃者制御ディレクトリ配下の
+    // エントリをヒット扱いしないこと（`root.join(entry_name)` のパス文字列で
+    // 開くと `root` が非最終コンポーネントとして symlink を追跡されてしまう）。
+    // `root_fd` を pin してから fd 相対操作のみで解決する現行実装では、`root`
+    // 自体が symlink であれば `open_dir_nofollow` 自体が `O_NOFOLLOW` で
+    // 拒否するためミス（`Ok(None)`）になる。
     #[cfg(unix)]
     #[test]
     fn load_rejects_cache_root_replaced_with_symlink() {
@@ -6263,8 +5933,7 @@ mod tests {
 
     // symlink 再検証（cfg(unix)）・実体化前チェック: `candidate_root`
     // 自身ではなく**祖先**が symlink 経由で `workspace_root` 配下を指し、
-    // かつ `candidate_root` の末端（`nested/cache`）がまだ存在しない場合
-    // （イシュー #509 codex-review P0 指摘の具体的な再現ケース）でも、
+    // かつ `candidate_root` の末端（`nested/cache`）がまだ存在しない場合でも、
     // `fs::create_dir_all` を一切呼ばずに拒否すること（symlink 先＝
     // workspace 内へ実際にディレクトリが作成されてしまう副作用がないこと
     // を確認する）。
@@ -6310,10 +5979,9 @@ mod tests {
     // symlink 再検証（cfg(unix)）・正当な外部 symlink 祖先の許容: 祖先
     // （`~/.cache`／`XDG_CACHE_HOME` 相当）自体が symlink であっても、
     // その解決先が `workspace_root` 外の正当なディレクトリであれば
-    // 拒否せずディレクトリを実体化できること（イシュー #509 codex-review
-    // P1 再指摘対応の回帰テスト。修正前は Linux 版が
-    // `open_dir_nofollow`（`O_NOFOLLOW`）を symlink である祖先そのものへ
-    // 適用していたため `CacheIo` で失敗していた）。
+    // 拒否せずディレクトリを実体化できること（symlink である祖先そのものへ
+    // `open_dir_nofollow`（`O_NOFOLLOW`）を適用すると `CacheIo` で失敗する
+    // ため、その回帰を防ぐ）。
     #[cfg(unix)]
     #[test]
     fn ensure_cache_root_in_accepts_legitimate_ancestor_symlink_outside_workspace() {
