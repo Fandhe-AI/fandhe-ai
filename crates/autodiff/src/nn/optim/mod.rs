@@ -1,71 +1,31 @@
-//! optimizer 周辺の最小構成部品（親イシュー #192「optimizer（SGD・AdamW）・
-//! gradient clipping の実装」・REQ-9・M3）。
+//! optimizer 周辺の最小構成部品（親イシュー #192・REQ-9・M3）。
 //!
-//! `nn`（`Linear`・活性化・損失。`nn/mod.rs` 参照）で組んだ計算グラフの
-//! 逆伝播結果（`Tape::backward` が返す `Gradients`）を消費し、
-//! パラメータの `Tensor<f32>` を更新後の値へ差し替える入口を置く。
-//! 既存の学習ループ（`tests/nn_train_convergence.rs::sgd_step`・
-//! `tests/poc_v2_2_parity.rs::sgd_step`）が採る不変更新パターン
-//! （`Linear` はパラメータを不変に保持し、`Linear::from_parameters` で
-//! 更新後の値を持つ新しい `Linear` に差し替える）にそのまま接続できる
-//! よう、optimizer の `step()` は `(param, grad)` の参照列を受け取り
-//! 更新後 `Tensor<f32>` の列を返す形にする（呼び出し元が層を再構築
-//! する。`adamw.rs` の doc 参照）。
+//! `Tape::backward` が返す `Gradients` を消費し、パラメータの `Tensor<f32>` を更新後の値へ
+//! 差し替える。`step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を
+//! 返す（`Linear::from_parameters` で層を再構築する不変更新パターン。`adamw.rs` の doc 参照）。
+//! SGD は `crate::optim` にあり AdamW（本モジュール）と置き場所が異なる。共通 `Optimizer`
+//! trait は定義せず、親 #192 の統合時に判断する。[`clip::clip_grad_norm`]／
+//! [`lr_scheduler::LrScheduler`] は `Gradients`／`Var` に依存しない純関数・純データ構造で、
+//! `crate::optim::Sgd`・[`AdamW`] 等の optimizer からそのまま呼べる。
 //!
-//! 本イシュー（#194）で AdamW（[`AdamW`]・[`AdamWConfig`]）を実装した。
-//! SGD（momentum・dampening・weight decay・nesterov 対応。PyTorch
-//! `torch.optim.SGD` 準拠）は `crate::optim`（`Tape`/`Var` から独立した
-//! 純粋な optimizer 群を置く別モジュール。#193）に実装済みで、AdamW
-//! （本モジュール）とはモジュールの置き場所が異なる。統合は親 #192
-//! 完了時に判断する。
+//! **適用順序契約**: 1 学習ステップは必ず
+//! `scale_loss（AMP 使用時）→ backward → unscale＋非有限検出（AMP 使用時）
+//! → 非有限なら clip・optimizer step の両方をスキップ
+//! → 非有限でなければ clip → optimizer step → GradScaler::update（AMP 使用時）` の順。
+//! 非有限検出（[`amp::UnscaleResult::should_skip_step`]）が clip より先である理由:
+//! [`clip::clip_grad_norm`]／[`clip::global_grad_norm`]／[`clip::clip_grad_value`] は
+//! 非有限勾配に `Err` を返す（fail-closed）ため、先に clip を呼ぶと AMP の通常運用である
+//! overflow だけで学習ループが失敗する（その step をスキップし `GradScaler` を backoff
+//! させるのが正しい）。clip は unscale 後の生勾配にだけ適用する（scale が残ると
+//! `max_norm` の意味が変わる）。正順・逆順の不一致は [`clip`] のテスト
+//! （`nn_optim_clip.rs`）が回帰化する。AMP を使わないループは `scale_loss`／`unscale`／
+//! `GradScaler` を呼ばず `backward → clip → optimizer step` のまま動く。
 //!
-//! **適用順序契約**（#1721 で AMP 損失スケーリングのコア関数
-//! （[`amp`]）を追加したため更新）: 1 学習ステップは必ず
-//! `scale_loss（AMP 使用時）→ backward → unscale＋非有限検出
-//! （AMP 使用時）→ 非有限なら clip・optimizer step の両方をスキップ
-//! → 非有限でなければ clip → optimizer step → GradScaler::update
-//! （AMP 使用時）` の順で実行する。
-//!
-//! 非有限検出（[`amp::UnscaleResult::should_skip_step`]）が **clip より
-//! 先** に判定される理由: [`clip::clip_grad_norm`]／
-//! [`clip::global_grad_norm`]／[`clip::clip_grad_value`]（#1753・親 #1631。
-//! value 方式も同じ fail-closed 契約）は非有限勾配に対し `Err` を返す契約
-//! （fail-closed）であり、非有限検出前に clip を呼ぶと overflow が
-//! 起きただけで学習ループ全体が失敗してしまう（AMP では overflow に
-//! よる非有限勾配の出現自体は正常な運用パスであり、その step を
-//! スキップして `GradScaler` 側のスケールを backoff させるのが正しい
-//! 扱い）。また「clip は unscale 後の生勾配に対してのみ適用する」
-//! 契約も崩さない（clip 前に scale が残っていると `max_norm` の意味が
-//! 変わり、意図しない過剰クリップ・過小クリップを招くため。仕様突合
-//! 2026-08-06・#192 本文）。本モジュールはこの契約を doc として固定し、
-//! [`clip`] にテスト（`nn_optim_clip.rs`）で正順・逆順の不一致を回帰化する。
-//!
-//! AMP（損失スケーリング・unscale・inf/nan 検出）を使わない既存の
-//! 学習ループは、`scale_loss`／`unscale`／`GradScaler` を一切呼ばずに
-//! `backward → clip → optimizer step` のまま変更なしで動作する
-//! （[`amp`] は既存経路に割り込まない独立モジュール）。
-//!
-//! gradient clipping・LR スケジューラ（本イシュー・#195）を追加した。
-//! [`clip::clip_grad_norm`]／[`lr_scheduler::LrScheduler`] は
-//! `Gradients`/`Var` に依存しない純関数・純データ構造として実装し、
-//! `crate::optim::Sgd`（#193）・[`AdamW`]（#194）等の optimizer 実装
-//! からそのまま呼び出せる形にする（疎結合設計）。
-//! `nn/mod.rs` の `Module` trait 未定義方針と同様、共通 `Optimizer`
-//! trait の定義は本イシューでは行わない（並行実装される #193/#194 と
-//! 一方的に API を固定しないため。親 #192 の統合時に判断する）。
-//!
-//! **学習率更新 API（イシュー #1763・親 #1618）**: [`AdamW::set_lr`]／
-//! [`adam::Adam::set_lr`]（`crate::optim::Sgd::set_lr` も同型）を追加し、
-//! `LrScheduler::lr_at`（本モジュール）が返す学習率を optimizer へ
-//! 書き戻せるようにした。従来は `lr_scheduler` モジュール冒頭 doc が
-//! 「SGD/AdamW との結線は本モジュールのスコープ外」と明記していた
-//! 欠落を埋める。`set_lr` は `step_count`／moment 推定値／momentum
-//! バッファ等の内部状態を一切リセットしない（PyTorch の
-//! `param_group["lr"] = new_lr` と同じ意味論）。結線自体（epoch ごとに
-//! `lr_at` の返り値で `set_lr` を呼ぶループ）は `facade::compat`
-//! （`Sequential::fit_with_callbacks`／`LrSchedule`）側の責務であり、
-//! 本モジュールはあくまで「optimizer 側に学習率を可変化する入口を
-//! 用意する」ところまでを担う。
+//! **学習率更新 API**: [`AdamW::set_lr`]／[`adam::Adam::set_lr`]（`crate::optim::Sgd::set_lr`
+//! も同型）が `LrScheduler::lr_at` の学習率を optimizer へ書き戻す。`set_lr` は
+//! `step_count`／moment 推定値／momentum バッファ等の内部状態をリセットしない
+//! （PyTorch の `param_group["lr"] = new_lr` と同じ）。epoch ごとの結線は
+//! `facade::compat`（`Sequential::fit_with_callbacks`／`LrSchedule`）の責務。
 
 mod adadelta;
 mod adafactor;
@@ -141,36 +101,25 @@ pub use state_dict::OptimizerStateDict;
 // 真の混合精度（f16 forward／f32 master weight）は対象外
 // （`docs/backend-dtype-dispatch-design.md` §8）。
 
-// イシュー #1743（親 #1610「optimizer（Adam／RMSprop／Adagrad／
-// LAMB）」）: RMSprop（[`RmsProp`]）・Adagrad（[`Adagrad`]）を追加した。
-// `AdamW`（#194）・`crate::optim::Sgd`（#193）と同じく `Tape`／`Var`／
-// `BackendOps` に一切依存しない値型・純関数の optimizer であり、新規
-// `Op`／`BackendOps` メソッド／`Var` メソッド／VJP は追加していない
-// （カーネルなし。詳細は `rmsprop.rs`／`adagrad.rs` の冒頭 doc）。
-// facade（`fandhe_ai::optim`）への公開は `crates/facade/src/optim.rs`
-// の素の再エクスポート（純再エクスポート契約は
-// `docs/facade-optimizer-promotion-decision.md` §4 案 A）。
-// `crate::optim::device_store::DeviceParamStore::step_rmsprop`／
-// `step_adagrad` がそれぞれ `BackendOps::rmsprop_step_device`／
-// `adagrad_step_device` へ結線済み（イシュー #2175。CPU 実装のみ・
-// CUDA／Metal は `Unsupported` のまま）。
+// RMSprop（[`RmsProp`]）・Adagrad（[`Adagrad`]）: `AdamW`・`crate::optim::Sgd` と同じく
+// `Tape`／`Var`／`BackendOps` に依存しない値型・純関数の optimizer（カーネルなし。
+// 詳細は `rmsprop.rs`／`adagrad.rs` の冒頭 doc）。facade（`fandhe_ai::optim`）へは
+// `crates/facade/src/optim.rs` の素の再エクスポートで公開
+// （純再エクスポート契約は `docs/facade-optimizer-promotion-decision.md` §4 案 A）。
+// `crate::optim::device_store::DeviceParamStore::step_rmsprop`／`step_adagrad` は
+// `BackendOps::rmsprop_step_device`／`adagrad_step_device` へ結線済み
+// （CPU 実装のみ・CUDA／Metal は `Unsupported` のまま）。
 //
-// イシュー #1742（親 #1610）: Adam（coupled L2 weight decay。PyTorch
-// `torch.optim.Adam(weight_decay>0)` 相当）を追加した（`adam` モジュール
-// doc 参照）。`AdamW`（decoupled）とはハイパーパラメータの構造・
-// `step()` シグネチャは同一だが、decay を勾配へ加算するか（coupled・
-// `Adam`）パラメータへ直接乗算するか（decoupled・`AdamW`）が異なる。
-// `weight_decay == 0` では両者は bit 完全一致する
-// （`crates/autodiff/tests/nn_optim_adam.rs::
-// adam_wd_zero_bit_matches_adamw_wd_zero`）。新規 `Op`／`BackendOps`
-// メソッド／VJP は追加していない。facade（`fandhe_ai::optim`）への
-// 公開・`crates/facade/tests/api_surface.rs` の期待集合更新・
-// `docs/compat-api-scope.md` §1.3 optimizer 行の更新も本イシューで完了
-// 済み（`Adam`／`AdamConfig` の純再エクスポート。`crates/facade/src/
-// optim.rs` 参照）。`DeviceParamStore` への結線はイシュー #1959 で
-// 完了済み（`crate::optim::device_store::DeviceParamStore::step_adam`／
-// `step_adamw`。`adam` モジュール doc「`DeviceParamStore` 結線済み」
-// 節・`facade::Tape::step_device_param_store_adam`／`_adamw`）。
+// Adam（coupled L2 weight decay。PyTorch `torch.optim.Adam(weight_decay>0)` 相当。
+// `adam` モジュール doc 参照）: `AdamW`（decoupled）とハイパーパラメータの構造・
+// `step()` シグネチャは同一で、decay を勾配へ加算するか（coupled・`Adam`）
+// パラメータへ直接乗算するか（decoupled・`AdamW`）が異なる。`weight_decay == 0` では
+// 両者は bit 完全一致する（`crates/autodiff/tests/nn_optim_adam.rs::
+// adam_wd_zero_bit_matches_adamw_wd_zero`）。facade へは `Adam`／`AdamConfig` を
+// 純再エクスポートで公開（`crates/facade/src/optim.rs`）。`DeviceParamStore` へは
+// `crate::optim::device_store::DeviceParamStore::step_adam`／`step_adamw` で結線済み
+// （`adam` モジュール doc「`DeviceParamStore` 結線済み」節・
+// `facade::Tape::step_device_param_store_adam`／`_adamw`）。
 
 // イシュー #1744（親 #1610）: LAMB（layer-wise adaptive trust ratio。
 // You et al., 2019）を追加した（`lamb` モジュール doc 参照）。`AdamW`・
@@ -234,8 +183,7 @@ pub use state_dict::OptimizerStateDict;
 // した（`torch.optim.LBFGS.step(closure)` 相当）。新規 `Op`／
 // `BackendOps` メソッド／`Var`／VJP は追加していない（ホスト側の値型・
 // 純関数。カーネルなし）。facade（`fandhe_ai::optim`）への `LbfgsConfig`
-// 再エクスポート・`compile()`/`fit()` 統合は別イシュー #2198 で
-// 2026-09-27 ユーザー承認（#2172 コメント）を得て実装済み
+// 再エクスポート・`compile()`/`fit()` 統合は実装済み
 // （`crates/facade/src/optim.rs`・`crates/facade/src/compat/
 // training.rs::OptimizerState::Lbfgs`）。`Lbfgs`（本体）・
 // `LbfgsLineSearch`（line search 方式選択）の facade 再エクスポートも
@@ -255,48 +203,25 @@ pub use state_dict::OptimizerStateDict;
 // モジュールは `crate::optim::sgd` から共通ヘルパーへ到達するため
 // `pub(crate)` にした（trait の facade 再エクスポートは #2556 で実施）。
 
-// イシュー #2173（親 #2131）: param groups（層別学習率・weight decay）
-// を追加した（`param_group` モジュール冒頭 doc 参照）。`ParamGroup`／
-// `ParamGroupStep` を `AdamW`／`Adam`／`RmsProp`／`Adagrad`／`Lamb`
-// （本モジュール）・`crate::optim::Sgd`（別モジュール）へ実装した。
-// 各 optimizer の既存 `step()` は `step_with_slot_hparams`（新設。
-// `pub(crate)`）への薄い委譲へ変更したが、演算式の形は不変であり
-// `groups = &[]` は既存 `step()` と bit 完全一致する（`crates/autodiff/
-// tests/nn_optim_param_groups.rs` が固定する）。親 #2131 が定める
-// 「facade 公開面の拡張は設計判断記録 → 承認 → 実装の 2 段」規則に
-// より、本イシュー時点では facade へ公開しなかったが、ルート #2499 の
-// 承認コメントを受けて #2553 で `fandhe_ai::optim` へ公開した
-// （`docs/autodiff-param-groups-decision.md` §9・§12 参照）。新規 `Op`／
-// `BackendOps` メソッド／VJP／カーネル／`unsafe`／依存は追加していない
-// （ホストの `Tensor<f32>` 経路のみ）。`crate::optim::device_store::
-// DeviceParamStore` の group 対応は対象外のまま。本イシュー時点では
-// 並行して追加された `Adadelta`／`Adamax`／`NAdam`／`RAdam`（#2171。
-// 下記）へは `ParamGroupStep` を実装していなかったが、イシュー #2298
-// （親 #2131）でこの 4 種へも横展開し、対象は計 10 optimizer になった
-// （`param_group` モジュール冒頭 doc・`docs/autodiff-param-groups-
-// decision.md` §0・§6 参照）。
+// param groups（層別学習率・weight decay。`param_group` モジュール冒頭 doc 参照）:
+// `ParamGroup`／`ParamGroupStep` を `AdamW`／`Adam`／`RmsProp`／`Adagrad`／`Lamb`／
+// `Adadelta`／`Adamax`／`NAdam`／`RAdam`（本モジュール）と `crate::optim::Sgd` の
+// 計 10 optimizer が実装する。各 `step()` は `step_with_slot_hparams`（`pub(crate)`）
+// への薄い委譲で、`groups = &[]` は既存 `step()` と bit 完全一致する
+// （`crates/autodiff/tests/nn_optim_param_groups.rs` が固定）。
+// `crate::optim::device_store::DeviceParamStore` の group 対応は対象外。
+// facade（`fandhe_ai::optim`）へ公開済み（`docs/autodiff-param-groups-decision.md` §9・§12）。
 //
-// イシュー #2171（親 #2131「PyTorch／TF 置き換えの API 網羅（対応表の
-// 行内深掘り）」）: Adadelta（[`Adadelta`]・[`AdadeltaConfig`]。Zeiler,
-// 2012）・Adamax（[`Adamax`]・[`AdamaxConfig`]。Kingma & Ba, 2015
-// §7.1）・NAdam（[`NAdam`]・[`NAdamConfig`]。Dozat, 2016）・RAdam
-// （[`RAdam`]・[`RAdamConfig`]。Liu et al., 2019）を追加した。`AdamW`
-// （#194）・`RmsProp`／`Adagrad`（#1743）と同じく `Tape`／`Var`／
-// `BackendOps` に一切依存しない値型・純関数の optimizer であり、新規
-// `Op`／`BackendOps` メソッド／`Var` メソッド／VJP は追加していない
-// （カーネルなし。詳細は各モジュール冒頭 doc）。演算順は実 PyTorch
-// 2.14.0+cpu の `torch/optim/{adadelta,adamax,nadam,radam}.py::
-// _single_tensor_*` を実装前に読んで確認済み（各 fixture README
-// 参照）。`crate::optim::device_store::DeviceParamStore::step` は
-// `BackendOps::sgd_step_device` 専用のデバイス常駐更新経路であり、
-// 本イシューでは対応する `BackendOps` メソッドを追加していないため
-// 4 種とも **`DeviceParamStore` 非対応**（ホスト `Tensor<f32>` を
-// 介した `step()` のみ）。param groups（層別学習率・weight decay）は
-// イシュー #2298（親 #2131）で対応済み（上記 #2173 ブロック参照）。
-//
-// **facade（`fandhe_ai::optim`）へはイシュー #2501（親 #2499）で素の
-// 再エクスポートとして公開済み**（`crates/facade/src/optim.rs`。承認形は
-// `docs/autodiff-optimizer-adadelta-adamax-nadam-radam-decision.md` §8）。
+// Adadelta（[`Adadelta`]・[`AdadeltaConfig`]。Zeiler, 2012）・Adamax（[`Adamax`]・
+// [`AdamaxConfig`]。Kingma & Ba, 2015 §7.1）・NAdam（[`NAdam`]・[`NAdamConfig`]。
+// Dozat, 2016）・RAdam（[`RAdam`]・[`RAdamConfig`]。Liu et al., 2019）:
+// `Tape`／`Var`／`BackendOps` に依存しない値型・純関数の optimizer（カーネルなし。
+// 詳細は各モジュール冒頭 doc）。演算順は PyTorch 2.14.0+cpu の
+// `torch/optim/{adadelta,adamax,nadam,radam}.py::_single_tensor_*` に合わせる
+// （各 fixture README 参照）。対応する `BackendOps` メソッドが無く
+// **`DeviceParamStore` 非対応**（ホスト `Tensor<f32>` 経由の `step()` のみ）。
+// facade（`fandhe_ai::optim`）へは素の再エクスポートで公開済み（`crates/facade/src/optim.rs`。
+// 承認形は `docs/autodiff-optimizer-adadelta-adamax-nadam-radam-decision.md` §8）。
 
 // イシュー #2174（親 #2131）: optimizer state_dict（[`state_dict::
 // OptimizerStateDict`]。save/load・safetensors 経由）を追加した
@@ -322,10 +247,8 @@ pub use state_dict::OptimizerStateDict;
 // （意図的な逸脱。`CosineAnnealingWarmRestarts` doc「PyTorch との
 // 意図的な相違」節参照）。
 //
-// **facade（`fandhe_ai::optim`）へは #2503（親 #2499）で公開済み**
-// （`crates/facade/src/optim.rs` の純再エクスポート。2026-10-04 ルート
-// #2499 の一括承認。経緯・実装記録は `docs/autodiff-lr-scheduler-ext-
-// decision.md` §8）。
+// **facade（`fandhe_ai::optim`）へ公開済み**（`crates/facade/src/optim.rs` の
+// 純再エクスポート。実装記録は `docs/autodiff-lr-scheduler-ext-decision.md` §8）。
 
 // イシュー #2655（親 #2654・ルート #2499 Phase 4）: Rprop（[`Rprop`]・
 // [`RpropConfig`]。Riedmiller & Braun, 1993）と ASGD（[`Asgd`]・

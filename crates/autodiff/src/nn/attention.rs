@@ -1,117 +1,53 @@
-//! `MultiheadAttention` Module（イシュー #1640。親 #1605「MultiheadAttention」
-//! の sub-issue (b)。`docs/spec/04-requirements.md` REQ-9 2026-09-12 追記
-//! Tier 1・`docs/compat-api-scope.md` §1.2）。
+//! `MultiheadAttention` Module（親 #1605・`docs/spec/04-requirements.md` REQ-9・
+//! `docs/compat-api-scope.md` §1.2）。
 //!
-//! **設計方針（新規 `Op`／`BackendOps` メソッド／カーネルを追加しない。
-//! `crate::einsum`・sub-issue (a)（イシュー #1639）と同型）**: in/out
-//! projection・head 分割・attention 本体・head 結合のすべてを既存の
-//! `Var` 演算（[`Var::matmul`]・[`Var::reshape`]・[`Var::permute`]・
-//! [`Var::masked_fill`]・[`Var::softmax`]）と `nn::Linear`（4 層。q/k/v/out
-//! projection）の合成として組み立てる。VJP は各構成演算の VJP 合成として
-//! 自動的に成立し（`grad.rs` へ専用 VJP を追加しない）、バックエンド間
-//! 数値一致もこれら既存演算の parity 契約にそのまま帰着する。「対応する
-//! Op／`BackendOps` メソッドを追加する」という受入要件は、分解先の演算が
-//! すでに CPU／CUDA／Metal 全てに実装済みであるため合成によって自動的に
-//! 充足される。
+//! **設計**: 新規 `Op`／`BackendOps` メソッド／カーネルを追加せず、projection・head 分割・
+//! attention 本体・head 結合を既存 `Var` 演算と `nn::Linear`（q/k/v/out の 4 層）の合成で組む。
+//! VJP とバックエンド間の数値一致は既存演算の契約に帰着する。[`sdpa_compose`] は
+//! `crate::attention::scaled_dot_product_attention` の **private** な複製で、数式・mask 極性・
+//! causal 規約（top-left aligned `j <= i`）を一致させる。`Var::scaled_dot_product_attention`
+//! への置き換えは未対応（追跡先 #1639）。
 //!
-//! **sub-issue (a)（#1639・PR #1845）との関係（重要）**: 本イシュー着手
-//! 時点で #1639 は未マージのため、`Var::scaled_dot_product_attention`
-//! （`crate::attention::scaled_dot_product_attention`）を呼べない。
-//! 本ファイル内に **private** な複製 [`sdpa_compose`] を置き、PR #1845 の
-//! `crate::attention::scaled_dot_product_attention` と数式・mask 極性
-//! （`true` = attend。PyTorch bool mask 規約）・causal 規約（top-left
-//! aligned `j <= i`。非正方形状も対応）を完全に一致させる（`var.rs`／
-//! `lib.rs` には一切触れないため #1639 との併行実装が衝突しない）。
-//! **#1639 マージ後、[`sdpa_compose`] は `Var::scaled_dot_product_attention`
-//! 呼び出しへ置き換える対象**（別 PR。追跡先は本イシューの PR 本文）。
+//! **mask 極性**: `attn_mask`／`key_padding_mask` は `true` = attend で、PyTorch
+//! `nn.MultiheadAttention`（`True` = blocked／無視）とは**逆**。
 //!
-//! **mask 極性の注意**: 本モジュールが受理する `attn_mask` は PyTorch
-//! `F.scaled_dot_product_attention` と同じ `true` = attend 規約であり、
-//! PyTorch `nn.MultiheadAttention` の bool mask（`True` = blocked）とは
-//! **極性が逆**である。
+//! **入出力契約（rank-3）**: `query: [B, L, E]`・`key`/`value: [B, S, kdim]`/`[B, S, vdim]`
+//! （`batch_first=true`。既定）または `[L, B, E]`／`[S, B, kdim]`／`[S, B, vdim]`
+//! （`batch_first=false`）→ 出力は入力と同じ軸順。unbatched `[L, E]`・MHA への `dropout_p`・
+//! `need_weights`・`add_bias_kv`／`add_zero_attn`・packed `in_proj_weight`／PyTorch
+//! `state_dict` 対応付け（#1616）は対象外（`out-of-scope-tracking.md`）。
 //!
-//! **入出力契約（rank-3）**: `query: [B, L, E]`・`key`/`value: [B, S,
-//! kdim]`/`[B, S, vdim]`（`batch_first=true`。既定）または `[L, B, E]`／
-//! `[S, B, kdim]`／`[S, B, vdim]`（`batch_first=false`） → 出力は入力と
-//! 同じ軸順（`[B, L, E]` または `[L, B, E]`）。イシュー #2163（親
-//! #2131）で [`MultiheadAttentionConfig`]（`batch_first`・`kdim`・
-//! `vdim`）・[`MultiheadAttentionVars::forward_with_key_padding_mask`]
-//! （`key_padding_mask`）を追加し対象外を縮小した（「構築時オプション
-//! （#2163）」「呼び出し時オプション（#2163）」節参照）。unbatched
-//! `[L, E]`・`dropout_p`（MHA への結線は対象外。`Var::dropout` 自体は
-//! #1603 で実装済み）・`need_weights`／attention weights の
-//! 返却・`add_bias_kv`／`add_zero_attn`・packed `in_proj_weight`／
-//! PyTorch `state_dict` 対応付け（#1616）は対象外のまま
-//! （`out-of-scope-tracking.md`）。
+//! **構築時オプション**: [`MultiheadAttentionConfig`] で `batch_first`（既定 `true` = 現行挙動。
+//! PyTorch 既定 `False` とは異なる）・`kdim`／`vdim`（既定 `None` = `embed_dim`。`k_proj`／`v_proj` の
+//! in_features を `embed_dim` から独立させる）を指定できる。`MultiheadAttention::new`
+//! （シグネチャ不変）は内部で `from_config`（kdim = vdim = embed_dim・batch_first = true 固定の
+//! config）へ委譲するため、既存呼び出し元の初期値は bit 同一のまま変わらない。
+//! `fandhe_ai::compat::MultiheadAttentionConfig` として facade へ再エクスポート済みで、
+//! `compat::Sequential::add_multihead_attention_with_config` から使える（Sequential は
+//! self-attention 固定のため `kdim`／`vdim` は `embed_dim` 固定。
+//! `docs/autodiff-mha-options-decision.md` §承認事項）。
 //!
-//! **構築時オプション（イシュー #2163・親 #2131）**: [`MultiheadAttentionConfig`]
-//! で `batch_first`（既定 `true` = 現行挙動。PyTorch 既定 `False` とは
-//! 異なる）・`kdim`／`vdim`（既定 `None` = `embed_dim`。`k_proj`／
-//! `v_proj` の in_features を `embed_dim` から独立させる）を指定できる。
-//! `MultiheadAttention::new`（シグネチャ不変）は内部で `from_config`
-//! （kdim = vdim = embed_dim・batch_first = true 固定の config）へ委譲
-//! するため、既存呼び出し元の初期値は bit 同一のまま変わらない。
+//! **呼び出し時オプション**: [`MultiheadAttentionVars::forward_with_key_padding_mask`] で
+//! `key_padding_mask: Tensor<bool>` `[B, S]`（`true` = attend。`attn_mask` と同じ極性）を指定できる。
+//! [`MultiheadAttentionVars::forward`] は `key_padding_mask = None`・`batch_first = true` の
+//! 既定経路としてこれへ委譲するのみで、テープに積むノード列は変更前と同一（bit 同一）。
 //!
-//! **呼び出し時オプション（イシュー #2163）**: [`MultiheadAttentionVars::
-//! forward_with_key_padding_mask`] で `key_padding_mask: Tensor<bool>
-//! [B, S]`（`true` = attend。本モジュールの `attn_mask` と同じ極性——
-//! PyTorch `nn.MultiheadAttention` の `key_padding_mask`〈`True` = 無視〉
-//! とは**逆**）を指定できる。既存 [`MultiheadAttentionVars::forward`]
-//! は `key_padding_mask = None`・`batch_first = true` の既定経路として
-//! 本メソッドへ委譲するのみで、テープに積むノード列は変更前と完全に
-//! 同一（bit 同一保証。`forward` doc 参照）。
-//!
-//! **facade 公開（イシュー #2530・ルート #2499 の一括承認で公開済み）**:
-//! `MultiheadAttentionConfig` は `fandhe_ai::compat::MultiheadAttentionConfig`
-//! として再エクスポートされ、`compat::Sequential::add_multihead_attention_with_config`
-//! から使える（Sequential は self-attention 固定のため `kdim`/`vdim` は
-//! `embed_dim` 固定。`docs/autodiff-mha-options-decision.md` §承認事項）。
-//!
-//! **`Module` trait との関係**: `impl Module for MultiheadAttention` の
-//! `forward` は self-attention（`q=k=v=input`・mask なし・非 causal）を
-//! 表す。`forward_host`（tape 不要推論経路）は trait 既定のまま
-//! （`Unsupported` fail-safe）で本イシューでは実装しない（対象外）。
-//! `compat::Sequential` 用の `as_linear`／`as_relu` フックはいずれも
-//! trait 既定（オーバーライドしない）のままとする——`MultiheadAttention`
-//! は `Linear` の直接な代替ではなく `ReLU` 融合対象でもないため、
-//! それらのフックに誤って拾われることはない。学習可能パラメータの
-//! 認識には専用の [`Module::as_multihead_attention`] フックを使う
-//! （イシュー #1760・親 #1618 で `compat::Sequential::add_multihead_attention`
+//! **`Module` trait との関係**: `impl Module for MultiheadAttention` の `forward` は
+//! self-attention（`q=k=v=input`・mask なし・非 causal）を表す。`forward_host`（tape 不要推論経路）は
+//! trait 既定のまま（`Unsupported` fail-safe）で実装しない。`compat::Sequential` 用の
+//! `as_linear`／`as_relu` フックは trait 既定のまま（`MultiheadAttention` は `Linear` の直接な
+//! 代替でも `ReLU` 融合対象でもないため）。学習可能パラメータの認識には専用の
+//! [`Module::as_multihead_attention`] フックを使う（`compat::Sequential::add_multihead_attention`
 //! として結線済み）。
 //!
-//! **KV キャッシュ（イシュー #2084・親 #2059。設計正本
-//! `docs/kv-cache-design.md`）**: [`KvCache`]・
-//! [`MultiheadAttentionVars::forward_with_cache`]・[`StatefulAttention`]
-//! を追加した（K-1 最小版）。新規 `Op`／`BackendOps`／カーネル／依存は
-//! 追加せず、既存 `Var` 演算（[`Var::cat`]・[`Tape::var_no_grad`]・
-//! [`project`]／[`split_heads`]／[`sdpa_compose`]）の合成のみで実装する
-//! （`docs/kv-cache-design.md` §3.1 contract 確認表）。
-//!
-//! - **ホスト保持**: `KvCache` は `Tensor<f32>` としてホスト側に置き、
-//!   `Tape` の外にある（`TapeNode::value` がホスト `OnceCell<Tensor<f32>>`
-//!   である現行構造の制約。`docs/kv-cache-design.md` §0）。decode
-//!   ループでの `Tape` 再作成／`Tape::reset` の影響を受けない。
-//! - **mask 規則**（`is_causal` を引数に持たず内部で決定。decode で
-//!   `is_causal=true` を渡すと top-left aligned `causal_blocked_mask`
-//!   が先頭 key にしか attend しない誤答を返す落とし穴を構造的に塞ぐ）:
-//!   `cache` が空（prefill）→ causal、`cache` 非空・`L_new == 1`
-//!   （通常の decode）→ mask なし、`cache` 非空・`L_new > 1`（複数
-//!   トークン追記）→ [`offset_allowed_mask`] を明示指定。
-//! - **勾配の truncated 意味論**: `cache` は `Tape::var_no_grad` の葉
-//!   として登録するため、過去ステップへは勾配が流れない。現ステップの
-//!   射影パラメータへの勾配は通常どおり流れる。
-//! - **原子的な更新**: 全段が成功した後にのみ `cache` へ書き戻す。
-//!   途中でエラーになった場合、`cache` は変化しない。
-//! - **K-3（デバイス常駐・リングバッファ）／`sdpa_compose` の
-//!   `crate::attention::scaled_dot_product_attention` への置換・
-//!   `TransformerEncoderLayer` の decode 版**はいずれも対象外
-//!   （`docs/kv-cache-design.md` §7 スコープ外・§6 承認事項）。
-//! - **facade 公開（K-2）は #2579 で公開済み**: `fandhe_ai::nn::kv_cache`
-//!   （`KvCache`・`StatefulAttention`・`MultiheadAttentionConfig` の
-//!   再エクスポート）と `Tape::stateful_attention_forward`（外部キャッシュ版は
-//!   `Tape::stateful_attention_forward_with_cache`）で到達する
-//!   （`docs/kv-cache-design.md` §11.4）。構築入口は
-//!   [`StatefulAttention::from_config`]。
+//! **KV キャッシュ**（`docs/kv-cache-design.md`）: [`KvCache`]・
+//! [`MultiheadAttentionVars::forward_with_cache`]・[`StatefulAttention`] は既存 `Var` 演算の
+//! 合成のみ（self-attention の追記のみ対象。cross-attention は対象外）。`KvCache` はホスト
+//! `Tensor<f32>` で `Tape` の外にある（§0）。mask 規則・勾配の truncated 意味論・原子的な更新は
+//! [`MultiheadAttentionVars::forward_with_cache`] の doc に従う。K-3（デバイス常駐・
+//! リングバッファ）・`TransformerEncoderLayer` の decode 版は対象外（§7・§6）。facade へは
+//! `fandhe_ai::nn::kv_cache`・`Tape::stateful_attention_forward`（外部キャッシュ版は
+//! `_with_cache`）で公開済み（§11.4）。構築入口は [`StatefulAttention::from_config`]。
 
 use fandhe_ai_tensor_core::{Activation, ScalarDType, ShapeError, Tensor};
 
@@ -242,7 +178,7 @@ fn validate_linear_projections(
 /// （`LinearVars` は `weight`/`bias` が `pub` のため `Linear::
 /// from_parameters` の zero-K 検証を経由せずに構築できてしまい、
 /// `MultiheadAttention::from_config` 側の同検証（本ファイル
-/// `from_config`）と非対称だった。PR #2279 レビュー指摘）。
+/// `from_config`）と対称にする）。
 fn validate_projection_vars<'t>(
     q: &LinearVars<'t>,
     k: &LinearVars<'t>,
@@ -316,9 +252,9 @@ fn validate_projection_vars<'t>(
     for b in [&q.bias, &k.bias, &v.bias, &out.bias].into_iter().flatten() {
         // weight 側（q/k/v/out）は既に `check_same_tape` で相互検査済みのため、
         // bias は代表として q.weight とのみ検査すれば同一 Tape であることが
-        // 推移的に保証される（codex-review 指摘: weight のみの検査では
-        // 同形状の bias が別 Tape でも構築が成功し、後続の forward 内の
-        // `add` まで TapeMismatch が遅延してしまう）。すべての projection
+        // 推移的に保証される（weight のみの検査では同形状の bias が別 Tape
+        // でも構築が成功し、後続の forward 内の `add` まで TapeMismatch が
+        // 遅延するため bias も検査する）。すべての projection
         // の bias は `[E]`（q/k/v/out 4 層とも out_features は常に E。
         // `kdim`/`vdim` は in_features 側のみ）。
         q.weight.check_same_tape(b)?;
@@ -782,7 +718,7 @@ impl<'t> MultiheadAttentionVars<'t> {
         // （全 `Some`／全 `None`）ことのみ検証し、`config.bias()` との
         // 整合は見ない。`MultiheadAttention::from_parameters_with_config`
         // と契約を揃えるため、代表として `q` の bias 有無を
-        // `config.bias()` と照合する（イシュー #2163 レビュー指摘）。
+        // `config.bias()` と照合する。
         if q.bias.is_some() != config.bias() {
             return Err(AutodiffError::InvalidArgument(format!(
                 "MultiheadAttentionVars::new_with_config: q の bias 有無 ({}) が config.bias() \
@@ -865,38 +801,28 @@ impl<'t> MultiheadAttentionVars<'t> {
         self.forward_with_key_padding_mask(query, key, value, attn_mask, None, is_causal)
     }
 
-    /// [`Self::forward`] の拡張版（イシュー #2163）。`key_padding_mask:
-    /// Option<&Tensor<bool>>`（`[B, S]`。`true` = attend。本モジュールの
-    /// `attn_mask` と同じ極性——PyTorch `nn.MultiheadAttention` の
-    /// `key_padding_mask`〈`True` = 無視〉とは**逆**）を追加で受け取る。
+    /// [`Self::forward`] の拡張版。`key_padding_mask: Option<&Tensor<bool>>`（`[B, S]`。
+    /// `true` = attend。本モジュールの `attn_mask` と同じ極性で、PyTorch
+    /// `nn.MultiheadAttention` の `key_padding_mask`〈`True` = 無視〉とは**逆**）を追加で受け取る。
     ///
-    /// 処理順序（`project`／`split_heads`／`sdpa_compose`／
-    /// `combine_masks_with_key_padding` はいずれも非公開のためコード
-    /// スパン表記で参照しリンク化しない）: ①テープ一致検査 → ②
-    /// `batch_first == false` なら q/k/v を `transpose(0, 1)` で
-    /// `[B, Len, *]` 化（`self.batch_first() == true` かつ
-    /// `key_padding_mask.is_none()` なら本分岐に入らない——bit 同一
-    /// 保証。[`Self::forward`] doc 参照）→ ③shape 検査（rank・`B`／
-    /// `E`・`key` の最終軸が `kdim`・`value` の最終軸が `vdim`）→
-    /// ④q/k/v projection（`project`） → ⑤head 分割（`split_heads`） →
-    /// ⑥`attn_mask`／`key_padding_mask`／`is_causal` の合成
-    /// （`key_padding_mask.is_some()` のときのみ
-    /// `combine_masks_with_key_padding` を呼ぶ） → ⑦attention 本体
-    /// （`sdpa_compose`） → ⑧head 結合 → ⑨out projection → ⑩
-    /// `batch_first == false` なら出力を `transpose(0, 1)` で `[Len,
-    /// B, E]` へ戻す。
+    /// 処理順序（`project`／`split_heads`／`sdpa_compose`／`combine_masks_with_key_padding` は
+    /// 非公開のためコードスパン表記）: ①テープ一致検査 → ②`batch_first == false` なら q/k/v を
+    /// `transpose(0, 1)` で `[B, Len, *]` 化（`self.batch_first() == true` かつ
+    /// `key_padding_mask.is_none()` ならこの分岐に入らず bit 同一。[`Self::forward`] doc 参照）
+    /// → ③shape 検査（rank・`B`／`E`・`key` の最終軸が `kdim`・`value` の最終軸が `vdim`）
+    /// → ④q/k/v projection → ⑤head 分割 → ⑥`attn_mask`／`key_padding_mask`／`is_causal` の合成
+    /// （`key_padding_mask.is_some()` のときのみ `combine_masks_with_key_padding`）
+    /// → ⑦`sdpa_compose` → ⑧head 結合 → ⑨out projection
+    /// → ⑩`batch_first == false` なら出力を `transpose(0, 1)` で `[Len, B, E]` へ戻す。
     ///
     /// # Errors
     ///
-    /// `query`／`key`／`value` の rank が 3 でない、バッチ次元 `B` が
-    /// 不一致、`query` の最終軸が `embed_dim` と不一致、`key`／`value`
-    /// の最終軸が `kdim`／`vdim` と不一致、`key`／`value` の `[B, S]`
-    /// が食い違う、のいずれかで `AutodiffError::Shape` を返す。
-    /// `key_padding_mask` の shape が `[B, S]` でない場合も
-    /// `AutodiffError::Shape` を返す。`attn_mask` と `is_causal` の
-    /// 同時指定・`attn_mask`／`key_padding_mask` の broadcast 不能・
-    /// 全 masked 行は [`AutodiffError::InvalidArgument`]（`sdpa_compose`
-    /// へ委譲、または本メソッドが `attn_mask + is_causal` を事前拒否）。
+    /// `query`／`key`／`value` の rank が 3 でない、バッチ次元 `B` が不一致、`query` の最終軸が
+    /// `embed_dim` と不一致、`key`／`value` の最終軸が `kdim`／`vdim` と不一致、`key`／`value` の
+    /// `[B, S]` が食い違う、`key_padding_mask` の shape が `[B, S]` でない、のいずれかで
+    /// `AutodiffError::Shape` を返す。`attn_mask` と `is_causal` の同時指定・`attn_mask`／
+    /// `key_padding_mask` の broadcast 不能・全 masked 行は [`AutodiffError::InvalidArgument`]
+    /// （`sdpa_compose` へ委譲、または本メソッドが `attn_mask + is_causal` を事前拒否）。
     /// テープ不一致は `check_same_tape`（`AutodiffError::TapeMismatch`）。
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_key_padding_mask(
@@ -1162,39 +1088,26 @@ pub fn multihead_attention_forward_low_precision<'t>(
 }
 
 /// q/k/v/out projection の共通実装:
-/// `y = x.reshape([B*Len, E]).matmul(weight) (+ bias)`（`LinearVars::
-/// forward` へ委譲）を経て `[B, Len, E]` へ戻す。
+/// `y = x.reshape([B*Len, E]).matmul(weight) (+ bias)`（`LinearVars::forward` へ委譲）を経て
+/// `[B, Len, E]` へ戻す。
 ///
-/// `x` は `reshape([B*Len, E])` を直接試み、`ShapeError::
-/// NonContiguousReshape`（`x` が非 contiguous な view——例えば
-/// `MultiheadAttentionVars::forward` が `transpose` 済みの `query` を
-/// そのまま渡した場合）のときのみ `contiguous()` を挟んで再試行する
-/// （実装計画 D5。`Var::value()`／`is_contiguous()` を直接見て分岐する
-/// より、reshape 自体の結果で判定する方が `RefCell` 借用の取り回しが
-/// 単純かつ確実に安全）。
+/// `x` は `reshape([B*Len, E])` を直接試み、`ShapeError::NonContiguousReshape`（非 contiguous
+/// な view。例: `MultiheadAttentionVars::forward` が `transpose` 済みの `query` を渡した場合）
+/// のときのみ `contiguous()` を挟んで再試行する（reshape 自体の結果で判定する方が `RefCell`
+/// 借用の取り回しが単純かつ確実に安全）。
 ///
-/// `pub(crate)` である理由（イシュー #2068）: `LinearVars::forward` は
-/// rank 2 入力を要求する（`gemm_out_shape` の厳密検査）ため、
-/// rank 3（`[B, Len, E]`）を扱う `nn` 層は同じ「flatten → forward →
-/// unflatten」パターンを必要とする。`nn::transformer_encoder_layer`
-/// の FFN 部分（`linear1`／`linear2`）が本関数を再利用する
-/// （重複実装しない。`code-comment-style.md`「何を書かないか」）。
+/// `pub(crate)` である理由: `LinearVars::forward` は rank 2 入力を要求する（`gemm_out_shape`
+/// の厳密検査）ため、rank 3 を扱う `nn` 層は同じ「flatten → forward → unflatten」を必要とし、
+/// `nn::transformer_encoder_layer` の FFN（`linear1`／`linear2`）が本関数を再利用する。
 ///
-/// `in_features`／`out_features` を分離した理由（イシュー #2068）:
-/// 本モジュール（`MultiheadAttention`）の呼び出し元は q/k/v/out の
-/// 4 層すべてが正方 `[E, E]`（`validate_embed_heads` が構築時に検証
-/// 済み）のため `in_features == out_features == e` で不変だが、
-/// `nn::transformer_encoder_layer` の FFN 第 1 層（`d_model ->
-/// dim_feedforward`）／第 2 層（`dim_feedforward -> d_model`）は非正方
-/// のため、入力側の reshape（`in_features`）と出力側の reshape
-/// （`out_features`）を独立に指定できる必要がある（単一の `e` を両方に
-/// 使うと非正方 `proj` で `y.reshape(&[b, len, e])` が要素数不一致に
-/// なる）。
-/// `low_precision`（イシュー #2071）: `Some(dtype)` のとき `proj.forward`
-/// （f32）の代わりに `nn::linear::linear_forward_low_precision`
-/// （`TypedOps<f16/bf16>` 経由）へ委譲する。`None`（既定の呼び出し元は
-/// すべて `None`）のときは従来どおり `proj.forward` を呼ぶため、
-/// 既存呼び出し元は bit 同一のまま不変。
+/// `in_features`／`out_features` を分離した理由: 本モジュールの q/k/v/out は正方 `[E, E]`
+/// （`validate_embed_heads` が構築時に検証）だが、`nn::transformer_encoder_layer` の FFN
+/// （`d_model -> dim_feedforward`／`dim_feedforward -> d_model`）は非正方のため、入力側と出力側の
+/// reshape を独立に指定する（単一の `e` だと `y.reshape(&[b, len, e])` が要素数不一致になる）。
+///
+/// `low_precision`: `Some(dtype)` のとき `proj.forward`（f32）の代わりに
+/// `nn::linear::linear_forward_low_precision`（`TypedOps<f16/bf16>` 経由）へ委譲する。
+/// `None` のときは `proj.forward` を呼ぶため、`None` の呼び出し元は bit 同一のまま。
 pub(crate) fn project<'t>(
     x: &Var<'t>,
     proj: &LinearVars<'t>,
@@ -1259,7 +1172,7 @@ fn checked_ls(l: usize, s: usize) -> Result<usize, AutodiffError> {
 /// 参照実装の `torch.ones(L, S, dtype=bool).tril(diagonal=0)` の否定と
 /// 同一規約。#1639（PR #1845）の同名関数〈`crate::attention::
 /// causal_blocked_mask`〉と数式・規約が完全に一致する——モジュール doc
-/// 「sub-issue (a) との関係」参照）。`blocked[i][j] = j > i` であり、
+/// 「設計」参照）。`blocked[i][j] = j > i` であり、
 /// 任意の `i >= 0` に対し `j = 0` は常に許可される（`0 > i` は `i >= 0`
 /// では常に偽）ため、`l > 0 && s > 0` の下では全 masked 行は構造的に
 /// 生じない（[`reject_fully_masked_rows`] は防御的に維持する）。
@@ -1325,35 +1238,25 @@ fn negate_broadcast_mask(
     Tensor::new(blocked_data, scores_shape).map_err(AutodiffError::Shape)
 }
 
-/// `attn_mask`／`key_padding_mask`／`is_causal` を 1 本の「attend」極性
-/// （`true` = attend。[`sdpa_compose`] の `attn_mask` 引数と同じ規約——
-/// 呼び出し元がこの戻り値をそのまま `sdpa_compose(.., Some(&combined),
-/// is_causal=false, ..)` へ渡す）テンソル `[B, H, L, S]` へ合成する
-/// （イシュー #2163。[`MultiheadAttentionVars::
-/// forward_with_key_padding_mask`] からのみ呼ばれる）。`key_padding_mask:
-/// [B, S]` は行方向に broadcast（`kpm[b, j]` が全 `h`／`i` で共有）
-/// するが、`Tensor::broadcast_to` は右詰め（末尾軸から）整列するため
-/// `[B, S]` を直接 `[B, H, L, S]` へ broadcast すると `B` が `L` に
-/// 整列してしまう（`kpm` は本来 `B`／`S` 軸に対応するため誤整列——
-/// advisor 指摘）。このため `attn_mask` のみ `broadcast_to`
-/// （`sdpa_compose` と同じ形状検証契約）で読み出し、`key_padding_mask`・
-/// `is_causal` は明示的な添字ループで合成する（`B`／`S` 軸を取り違え
-/// ない）。
+/// `attn_mask`／`key_padding_mask`／`is_causal` を 1 本の「attend」極性（`true` = attend。
+/// [`sdpa_compose`] の `attn_mask` 引数と同じ規約）のテンソル `[B, H, L, S]` へ合成する
+/// （[`MultiheadAttentionVars::forward_with_key_padding_mask`] からのみ呼ばれ、戻り値は
+/// `sdpa_compose(.., Some(&combined), is_causal=false, ..)` へそのまま渡す）。
 ///
-/// 返す `allowed[b, h, i, j] = kpm[b, j] AND (attn_mask 指定時: attn_mask
-/// を `[B, H, L, S]` へ broadcast した値) AND (is_causal 時: `j <= i`)`
-/// を `[B, H, L, S]`（attend 極性）でそのまま返す。全体を `[B, H, L, S]`
-/// で構築することで、`key_padding_mask` のみを指定したケースが
-/// 「`[B, 1, 1, S]` の `attn_mask` を渡した場合」と同じ `[B, H, L, S]`
-/// 形状へ帰着し、`sdpa_compose` 内で [`negate_broadcast_mask`] が生成
-/// する block テンソルと bit 一致する（単体テスト
-/// `key_padding_mask_matches_equivalent_attn_mask` で固定）。
+/// `key_padding_mask: [B, S]` を `Tensor::broadcast_to`（右詰め整列）で直接 `[B, H, L, S]`
+/// へ broadcast すると `B` が `L` に整列してしまうため、`attn_mask` のみ `broadcast_to`
+/// （`sdpa_compose` と同じ形状検証契約）で読み出し、`key_padding_mask`・`is_causal` は
+/// 明示的な添字ループで合成する。
 ///
-/// `attn_mask` の broadcast 検証は `l`／`s` が 0 でも常に行う
-/// （`sdpa_compose` の既存契約——モジュール doc「L == 0 または S == 0」
-/// 節参照——と同じ理由）。`key_padding_mask` の `[B, S]` 厳密形状検証は
-/// 常に行うが、`b`／`h`／`l`／`s` の要素数計算は `checked_mul` で
-/// オーバーフローを検査する。
+/// 返す `allowed[b, h, i, j] = kpm[b, j] AND (attn_mask 指定時: attn_mask を `[B, H, L, S]` へ
+/// broadcast した値) AND (is_causal 時: `j <= i`)`。全体を `[B, H, L, S]` で構築するため、
+/// `key_padding_mask` のみの指定は「`[B, 1, 1, S]` の `attn_mask` を渡した場合」と同形状へ帰着し、
+/// `sdpa_compose` 内で [`negate_broadcast_mask`] が生成する block テンソルと bit 一致する
+/// （単体テスト `key_padding_mask_matches_equivalent_attn_mask` で固定）。
+///
+/// `attn_mask` の broadcast 検証は `l`／`s` が 0 でも常に行う（`sdpa_compose` の既存契約・
+/// モジュール doc「L == 0 または S == 0」節と同じ理由）。`key_padding_mask` の `[B, S]` 厳密
+/// 形状検証も常に行い、`b`／`h`／`l`／`s` の要素数計算は `checked_mul` でオーバーフローを検査する。
 #[allow(clippy::too_many_arguments)]
 fn combine_masks_with_key_padding(
     attn_mask: Option<&Tensor<bool>>,
@@ -1484,14 +1387,12 @@ fn sdpa_compose<'t>(
     // L == 0 または S == 0 は空テンソル契約。「全 masked 行」の値検査
     // （`reject_fully_masked_rows`）は行自体が存在しないため意味を
     // なさず省略するが、`attn_mask` の broadcast 形状検証（不能形状の
-    // `ShapeError` 化）は 0 サイズでも常に実施する（codex-review・
-    // Cursor Bugbot 指摘の是正: L==0/S==0 で検証を丸ごとスキップすると
-    // broadcast 不能な `attn_mask`（例: query=[2,0,4]・key/value=
-    // [2,4,4] に mask=[3,5]）を渡しても受理されてしまい、`forward` が
+    // `ShapeError` 化）は 0 サイズでも常に実施する（L==0/S==0 で検証を
+    // 丸ごとスキップすると broadcast 不能な `attn_mask`（例: query=[2,0,4]・
+    // key/value=[2,4,4] に mask=[3,5]）を渡しても受理されてしまい、`forward` が
     // 文書化する broadcast 不能時のエラー契約・`Var::
     // scaled_dot_product_attention`〈`crate::attention::
-    // scaled_dot_product_attention`。同一指摘を PR #1845 codex-review
-    // で是正済み〉との挙動整合が崩れる）。
+    // scaled_dot_product_attention`〉との挙動整合が崩れる）。
     let scores = if is_causal {
         if l > 0 && s > 0 {
             let blocked = causal_blocked_mask(l, s)?;
@@ -1535,38 +1436,29 @@ fn sdpa_compose<'t>(
     }
 }
 
-/// KV キャッシュ（イシュー #2084・親 #2059。設計正本
-/// `docs/kv-cache-design.md` §2 案 B）: 射影済みの K/V（`[B, S_cached,
-/// E]`・contiguous）をホスト `Tensor<f32>` として保持する値型。
-/// [`MultiheadAttentionVars::forward_with_cache`] が唯一の書き手であり、
-/// `Tape` の外に置くため（`TapeNode::value` はホスト `OnceCell<Tensor<f32>>`。
-/// `docs/kv-cache-design.md` §0）decode ループごとの `Tape` 再作成／
-/// `Tape::reset` の影響を受けない。
+/// KV キャッシュ（設計正本 `docs/kv-cache-design.md` §2 案 B）: 射影済みの K/V
+/// （`[B, S_cached, E]`・contiguous）をホスト `Tensor<f32>` として保持する値型。
+/// [`MultiheadAttentionVars::forward_with_cache`] が唯一の書き手で、`Tape` の外に置くため
+/// （`TapeNode::value` はホスト `OnceCell<Tensor<f32>>`。§0）decode ループごとの `Tape`
+/// 再作成／`Tape::reset` の影響を受けない。
 ///
-/// **不変条件**: `k`／`v` は常に両方 `Some` か両方 `None`
-/// （[`KvCache::new`]・[`KvCache::clear`] のみが状態を変える公開経路で
-/// あり、外部から任意の `Tensor` を注入するセッターは設けない設計
-/// ——`docs/kv-cache-design.md` §2「値型 `KvCache`」参照）。
+/// **不変条件**: `k`／`v` は常に両方 `Some` か両方 `None`（状態を変える公開経路は
+/// [`KvCache::new`]・[`KvCache::clear`] のみで、任意の `Tensor` を注入するセッターは設けない。§2）。
 ///
-/// **`clone()` は実データをコピーしない**: `Tensor<f32>` は内部
-/// `storage: Arc<Storage<T>>` を `Arc` 共有する値型
-/// （[`Var::to_tensor`] doc 参照）のため、`clone()` は `Arc` の
-/// ポインタ複製のみで済む。
+/// **`clone()` は実データをコピーしない**: `Tensor<f32>` は内部 `storage: Arc<Storage<T>>` を
+/// 共有する値型（[`Var::to_tensor`] doc 参照）のため、`Arc` のポインタ複製のみで済む。
 ///
-/// **可変長（左詰め padding。イシュー #3105・親 #3103・
-/// `docs/facade-speculative-decoding-batching-design.md` §21.4）**:
-/// 非公開フィールド `lens` が `Some` のとき、行 `r` の有効区間は
-/// `[S - lens[r], S)`（左側が padding）。`lens` の不変条件は次のとおり。
-/// - `k` が `Some`・`lens.len() == B`・全行で `1 <= lens[r] <= S`・
-///   `max(lens) == S`・**少なくとも 1 行が `lens[r] < S`**
-///   （全行が `S` なら必ず `None` に正規化する。これにより「全行同長なら
-///   従来経路と bit 一致」を構造的に保つ）
+/// **可変長（左詰め padding。`docs/facade-speculative-decoding-batching-design.md` §21.4）**:
+/// 非公開フィールド `lens` が `Some` のとき、行 `r` の有効区間は `[S - lens[r], S)`
+/// （左側が padding）。`lens` の不変条件は次のとおり。
+/// - `k` が `Some`・`lens.len() == B`・全行で `1 <= lens[r] <= S`・`max(lens) == S`・
+///   **少なくとも 1 行が `lens[r] < S`**（全行が `S` なら必ず `None` に正規化し、
+///   「全行同長なら従来経路と bit 一致」を構造的に保つ）
 /// - padding 位置の K／V は `0.0`
 /// - 空キャッシュと [`KvCache::clear`] 後は `None`
 ///
-/// padding 付きキャッシュは crate 内部（#3106 の束ねる経路）だけが作り、
-/// 公開面は [`KvCache::valid_len`] の参照のみ（任意の mask・`Tensor` を
-/// 入れる経路はない）。
+/// padding 付きキャッシュは crate 内部だけが作り、公開面は [`KvCache::valid_len`] の参照のみ
+/// （任意の mask・`Tensor` を入れる経路はない）。
 #[derive(Debug, Clone, Default)]
 pub struct KvCache {
     k: Option<Tensor<f32>>,
@@ -1696,59 +1588,38 @@ fn padded_offset_allowed_mask(
 }
 
 impl<'t> MultiheadAttentionVars<'t> {
-    /// KV キャッシュ付き forward（K-1 最小版。イシュー #2084・
-    /// `docs/kv-cache-design.md` §2）。新規トークン分の q/k/v のみを
-    /// 受け取り、射影 → `cache` との連結 → attention → `cache`
-    /// 更新の順で処理する。`is_causal`／`attn_mask` 引数は持たない
-    /// （decode で `is_causal=true` を誤って渡す落とし穴——top-left
-    /// aligned `causal_blocked_mask` は `L=1` で先頭 key にしか
-    /// attend しない——を構造的に塞ぐ fail-closed 設計。モジュール doc
-    /// 「KV キャッシュ（#2084）」参照）。
+    /// KV キャッシュ付き forward（`docs/kv-cache-design.md` §2）。新規トークン分の q/k/v
+    /// だけを受け取り、射影 → `cache` との連結 → attention → `cache` 更新の順で処理する。
+    /// `is_causal`／`attn_mask` 引数は持たない（decode で `is_causal=true` を誤って渡すと
+    /// top-left aligned `causal_blocked_mask` は `L=1` で先頭 key にしか attend しないため、
+    /// 構造的に塞ぐ fail-closed 設計。モジュール doc「KV キャッシュ」参照）。
     ///
-    /// 入力: `query_new: [B, L_new, E]`・`key_new`/`value_new:
-    /// [B, L_new_kv, E]`（self-attention の decode では 3 つとも同じ
-    /// `Var` を渡す）。cross-attention 用途は対象外のため
-    /// `L_new != L_new_kv` は `InvalidArgument` で拒否する（`cache` の
-    /// offset 規則が `query_new` と `key_new` の系列長一致を前提と
-    /// するため。`docs/kv-cache-design.md` §2 の (a)/(c) 規則参照）。
+    /// 入力: `query_new: [B, L_new, E]`・`key_new`/`value_new: [B, L_new_kv, E]`
+    /// （self-attention の decode では 3 つとも同じ `Var`）。cross-attention は対象外で
+    /// `L_new != L_new_kv` は `InvalidArgument` で拒否する（`cache` の offset 規則が
+    /// 系列長一致を前提とする。§2 の (a)/(c) 規則参照）。
     ///
-    /// mask 規則（`cache` の状態から内部で決定。`docs/kv-cache-design.md`
-    /// §2）:
+    /// mask 規則（`cache` の状態から内部で決定。§2）:
     /// - (a) `cache` が空（prefill）→ `is_causal=true` 相当
     /// - (b) `cache` が非空・`L_new == 1`（通常の decode）→ mask なし
-    /// - (c) `cache` が非空・`L_new > 1`（複数トークン追記）→
-    ///   `offset_allowed_mask`（本モジュール内 private 関数）を
-    ///   `attn_mask` として渡す
+    /// - (c) `cache` が非空・`L_new > 1`（複数トークン追記）→ `offset_allowed_mask`
+    ///   （本モジュール内 private 関数）を `attn_mask` として渡す
     ///
-    /// **勾配の扱い**: `cache` は [`Tape::var_no_grad`] で葉として
-    /// 登録するため、過去ステップへは勾配が流れない（推論用の
-    /// truncated 意味論。`docs/kv-cache-design.md` §2）。現ステップの
-    /// 射影パラメータへの勾配は通常の `forward` と同様に流れる。
-    ///
-    /// **原子的な更新**: `cache` への書き戻しは全段が成功した後にのみ
-    /// 行う。途中のいずれかの段でエラーになった場合、`cache` は
-    /// 呼び出し前の状態のまま変化しない（エラー経路の単体テスト
-    /// 群で確認）。
-    ///
-    /// **`Tape` の運用（呼び出し側の責務）**: `Var::cat`
-    /// （`docs/kv-cache-design.md` §3.2）はステップごとに `Op::Concat`
-    /// ノードを積むため、decode ループでは新しい `Tape` を作るか
-    /// `Tape::reset` を使う運用を推奨する。`cache` 自体はホスト
-    /// `Tensor<f32>` として `Tape` の外にあるため、この運用の影響を
-    /// 受けない。
+    /// **勾配**: `cache` は [`Tape::var_no_grad`] の葉なので過去ステップへは流れない
+    /// （推論用 truncated 意味論）。現ステップの射影パラメータへは通常の `forward` と同様に流れる。
+    /// **原子的な更新**: `cache` への書き戻しは全段成功後のみ（エラー時は呼び出し前の状態のまま）。
+    /// **`Tape` の運用（呼び出し側の責務）**: `Var::cat`（§3.2）はステップごとに `Op::Concat` を
+    /// 積むため、decode ループでは新しい `Tape` を作るか `Tape::reset` を使う。
     ///
     /// # Errors
     ///
-    /// `query_new`／`key_new`／`value_new` の rank が 3 でない、
-    /// バッチ次元 `B` が不一致、最終軸が `embed_dim` と不一致、
-    /// `key_new`/`value_new` の shape が食い違う、`cache` が非空で
-    /// `batch`／`embed_dim` が不一致、`L_new != L_new_kv`、`S_prev +
-    /// L_new_kv` が `usize` をオーバーフローする、のいずれかで
-    /// `AutodiffError::Shape`／`InvalidArgument` を返す。`cache` が padding
-    /// 付き（[`KvCache::valid_len`]・§21.4）のときは (b)／(c) とも
-    /// `padded_offset_allowed_mask` で padding 位置を mask し、有効長の
-    /// 更新も成功後にのみ書き戻す。テープ不一致は
-    /// `check_same_tape`（`AutodiffError::TapeMismatch`）。
+    /// `query_new`／`key_new`／`value_new` の rank が 3 でない、バッチ次元 `B` が不一致、
+    /// 最終軸が `embed_dim` と不一致、`key_new`/`value_new` の shape が食い違う、`cache` が
+    /// 非空で `batch`／`embed_dim` が不一致、`L_new != L_new_kv`、`S_prev + L_new_kv` が
+    /// `usize` をオーバーフローする、のいずれかで `AutodiffError::Shape`／`InvalidArgument`
+    /// を返す。`cache` が padding 付き（[`KvCache::valid_len`]・§21.4）のときは (b)／(c) とも
+    /// `padded_offset_allowed_mask` で padding 位置を mask し、有効長の更新も成功後にのみ
+    /// 書き戻す。テープ不一致は `check_same_tape`（`AutodiffError::TapeMismatch`）。
     pub fn forward_with_cache(
         &self,
         query_new: &Var<'t>,
@@ -1759,7 +1630,7 @@ impl<'t> MultiheadAttentionVars<'t> {
         // イシュー #2163 の fail-closed 化: 非既定 config（self-attention
         // 限定の K-1 設計が前提とする `kdim = vdim = embed_dim`・
         // `batch_first = true` から外れる）は `cache` を一切変更せず
-        // 拒否する（先頭で検査するため原子性契約——モジュール doc
+        // 拒否する（先頭で検査するため原子性契約——`forward_with_cache` doc
         // 「原子的な更新」——を破らない）。
         if !self.batch_first || self.kdim != self.embed_dim || self.vdim != self.embed_dim {
             return Err(AutodiffError::InvalidArgument(
@@ -2115,7 +1986,7 @@ impl Module for MultiheadAttention {
     /// [`Module::supports_forward_host`] を `false` へオーバーライド
     /// し、`compat::Sequential::predict` の tape 不要経路が本層で
     /// `Unsupported` に当たる前に全層を事前判定できるようにする
-    /// （イシュー #1760・Cursor Bugbot 指摘是正: `Embedding` と同型）。
+    /// （`Embedding` と同型）。
     fn supports_forward_host(&self) -> bool {
         false
     }
@@ -2361,8 +2232,7 @@ mod tests {
         assert_eq!(blocked.as_slice().unwrap(), &[false, true, false, true]);
     }
 
-    /// codex-review（P2）・Cursor Bugbot 指摘の回帰テスト（PR #1846）:
-    /// `sdpa_compose` は `l == 0`（空系列）でも `attn_mask` の
+    /// 回帰テスト: `sdpa_compose` は `l == 0`（空系列）でも `attn_mask` の
     /// broadcast 形状検証を省略してはならない。query=[2,0,4]・
     /// key/value=[2,4,4]（scores shape は [2,0,4]）に対し、
     /// broadcast 不能な mask=[3,5] を渡すと `AutodiffError::Shape` を
@@ -2421,13 +2291,11 @@ mod tests {
         assert!(MultiheadAttention::new(5, 2, true, 1).is_err());
     }
 
-    /// codex-review 指摘（PR #1846）の回帰テスト: `MultiheadAttentionVars::
-    /// new` は weight 側（q/k/v/out）の `check_same_tape` は行っていたが
-    /// bias 側は形状のみ検査していたため、weight を tape A・同形状の bias
-    /// を tape B に登録した `LinearVars` でも構築が成功してしまい、後続の
-    /// `forward` 内の `add` まで `TapeMismatch` の検出が遅延していた。
-    /// bias にも `q.weight.check_same_tape` を適用したことで、構築時点
-    /// （`new` 自身）で `TapeMismatch` を返すことを確認する。
+    /// 回帰テスト: weight を tape A・同形状の bias を tape B に登録した
+    /// `LinearVars` を `MultiheadAttentionVars::new` へ渡すと、bias にも
+    /// `q.weight.check_same_tape` を適用するため、構築時点（`new` 自身）で
+    /// `TapeMismatch` を返すことを確認する（`forward` 内の `add` まで
+    /// 検出が遅延しない）。
     #[test]
     fn new_rejects_bias_on_different_tape_than_weight() {
         let e = 4;
@@ -2462,7 +2330,7 @@ mod tests {
         }
     }
 
-    /// Cursor Bugbot 指摘（PR #2279）の回帰テスト: `LinearVars` は
+    /// 回帰テスト: `LinearVars` は
     /// `weight`/`bias` が `pub` のため `Linear::from_parameters` の
     /// zero-K 検証（`crates/autodiff/src/nn/linear.rs`）を経由せずに
     /// `[0, E]` 形状の weight を持つ `LinearVars` を構築できてしまう。
@@ -2763,8 +2631,7 @@ mod tests {
         }
     }
 
-    /// レビュー指摘（イシュー #2163・PR #2279）: `new_with_config` は
-    /// 次元一致のみでなく `config.bias()` と実パラメータの bias 有無も
+    /// `new_with_config` は次元一致のみでなく `config.bias()` と実パラメータの bias 有無も
     /// 検証する（`from_parameters_with_config` と同型の契約）。
     /// `with_bias(false)` の config に bias 付き 4 層を渡すと拒否される
     /// ことを固定する。
