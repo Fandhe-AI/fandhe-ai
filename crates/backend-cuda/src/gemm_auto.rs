@@ -163,6 +163,7 @@ fn bytes_per_element_for(dtype: DType) -> NonZeroU32 {
 ///
 /// ## 候補空間
 /// - block_m: `{64, 128}`（`BLOCK_M_BASE_CANDIDATES`）。`shape.m <= SMALL_M_THRESHOLD`（64）のときだけ `MMA_WARP_M`（32）を追加する。
+///   16 は本カーネル族の warp タイル（`MMA_WARP_M` = 32）が構造的に分解不能なため候補にしない。
 /// - block_n: `MMA_WARP_N`（16）の倍数刻みで `16..=BLOCK_N_MAX_CANDIDATE`（256）。
 /// - block_k: `MMA_K`（16）の倍数 `{16, 32, 64}`。cluster は列挙しない（本カーネル族は使わない）。
 ///
@@ -704,9 +705,12 @@ impl TileCandidate {
 /// - L1（SMEM→レジスタ）: A は `warps_n = block_n / MMA_WARP_N` 個、B は `warps_m = block_m / MMA_WARP_M` 個の warp グループに再読み込みされる:
 ///   `l1_traffic = num_blocks * (block_m * warps_n + block_n * warps_m) * K_padded * bytes_per_element`
 ///
+/// `l1_traffic >= l2_traffic`（`warps_m, warps_n >= 1`）が構造的に成立し、SMEM 再読込トラフィックがグローバルメモリトラフィックを常に上回る
+/// （タイリングによる演算強度向上の物理的根拠と整合する）。
+///
 /// **L1 トラフィックはタイル構成にほぼ不変である（意図された挙動）**: タイル面積 `block_m*block_n` に比例し、
 /// `block_m`・`block_n` が `shape.m`・`shape.n` を割り切るなら構成に依らずほぼ一定になる（warp タイルがブロックタイルと独立に固定されるため）。
-/// 実機補正でモデルと実測が食い違う場合、L1 側の帯域定数では整列形状のランキングをほぼ動かせないため、L2 側の係数・wave 効率項を優先して見直すこと。
+/// 実機補正（`docs/perf/cuda-gemm-cost-model-selection.md` §1 ステップ 4）でモデルと実測が食い違う場合、L1 側の帯域定数では整列形状のランキングをほぼ動かせないため、L2 側の係数・wave 効率項を優先して見直すこと。
 ///
 /// 浮動小数は使わず、中間値はすべて [`CycleFraction`]（`u128` の `checked_*` 演算）で扱い、比較は交差乗算で行う
 /// （決定性・オーバーフロー安全性。`.claude/rules/coding-rust.md`）。オーバーフロー・ゼロ除算は `CudaError::InvalidKernelDescriptor` で返す。
@@ -1299,8 +1303,8 @@ pub struct CudaGemmAuto {
 }
 
 impl CudaGemmAuto {
-    /// `device` 上で naive／tiled GEMM（[`CudaGemm`]）を構築し、cc ゲートを満たす場合のみ WMMA f16（[`CudaWmmaGemm`]）と
-    /// mma f16（[`CudaMmaGemm`]）の構築を試みる。
+    /// `device` 上で naive／tiled GEMM（[`CudaGemm`]）を構築し、cc ゲートを満たす場合のみ WMMA f16 GEMM（[`CudaWmmaGemm`]）の
+    /// 構築を試みる（mma f16 の [`CudaMmaGemm`] も同じ区別で構築する。`cc < 8.0` は `TensorCoreUnsupported`）。
     ///
     /// - naive／tiled の構築失敗（NVRTC 不在等）は最終フォールバックなので、そのまま `Err` として伝播する。
     /// - WMMA／mma の構築失敗のうち、対応外 capability（`TensorCoreUnsupported`）・NVRTC コンパイル失敗
