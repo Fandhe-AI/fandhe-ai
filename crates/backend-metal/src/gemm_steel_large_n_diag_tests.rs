@@ -1,48 +1,25 @@
 //! N≥1024 限定の steel 候補 T0U-LU-FB（`tile::STEEL_LARGE_N_ENABLED`・
-//! `MetalGemm::new_with_steel_large_n`。イシュー #4160。#4166 で本番既定 ON へ結線）の
-//! Mac mini 純カーネル A/B 計測
-//! （診断専用・本番コード不変）。すべて Metal 実機（Apple Silicon）依存の `#[ignore]`
-//! テストで CI では実行しない。型検査だけは `make check-cross-metal-tests` が担う。
+//! `MetalGemm::new_with_steel_large_n`。本番既定 ON）の Mac mini 純カーネル A/B 計測。
+//! 診断専用で本番コードは変えない。Metal 実機依存の `#[ignore]` テストで CI では実行しない
+//! （型検査は `make check-cross-metal-tests`）。
 //!
-//! # 位置づけ
-//!
-//! - 規則の正（計測前に固定）: `docs/perf/logs/metal-steel-large-n-ab-macmini-4160/RULE.txt`
-//!   （雛形は同ディレクトリの `RULE.template.txt`）
-//! - 結論の記入先: `docs/perf/metal-gemm-steel-candidates.md` §11
-//! - 雛形: `gemm_frag_interleave_ab_diag_tests.rs`（#3212）。`gemm_reuse_phase_diag_tests` の
-//!   `pub(crate)` 面（`median_of`・`WARMUP_TRIALS`・`MEASURED_TRIALS`）へ届くため
-//!   `lib.rs` のクレートルート兄弟として置く。
-//! - 呼び出し元: 同ディレクトリの `orchestrate_macmini.sh`。出力行は `aggregate.py` の
+//! - 規則の正（計測前に固定）: `docs/perf/logs/metal-steel-large-n-ab-macmini-4160/RULE.txt`。
+//!   結論の記入先は `docs/perf/metal-gemm-steel-candidates.md` §11。
+//! - 雛形: `gemm_frag_interleave_ab_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の `pub(crate)` 面へ
+//!   届くため `lib.rs` のクレートルート兄弟として置く。出力行は同ディレクトリの `aggregate.py` の
 //!   正規表現と 1 対 1 で対応する（変更時は両方を更新する）。
-//!
-//! # 腕
-//!
-//! - `cur`: `MetalGemm::new_with_steel_large_n(ctx, false)`（結線前の表経路 = 現行 M4Base 表。
-//!   判定の基準。結線後は `MetalGemm::new` が `sl` と同じになるため明示的に OFF で作る）
-//! - `sl`: `MetalGemm::new_with_steel_large_n(ctx, true)`（判定の対象。結線後の本番既定と同じ）
-//! - `ref`: `new_with_steel_candidate(ctx, true, true, true)` で `CANDIDATES[0]` を強制
-//!   （bit 一致の照合専用。時間は記録のみ）
-//! - `cur_aa`: `cur` と同構成（OFF）の 2 本目（A/A 対照。記録のみ。判定に使わない）
-//!
-//! `cur`／`sl`／`cur_aa` は本番 reuse 経路（`dispatch_auto_resident`）と同じ classic 計画を
-//! `diag_encode_classic_auto_nn` で encode する。
-//!
-//! # 出力行（`aggregate.py` と 1 対 1）
-//!
-//! - `DEVICE gpu_cores=<u32|none> soc="<s|none>" verified_tile_table=<s> split_k_enabled=<bool>`
-//! - `TRACE n=<N> arm=<cur|sl> cfg=<l> profile=<table|steel_large_n> route=<Classic|SplitK> fallback=<bool>`
-//!   （`profile` は実際に使われたゲート組。`fallback=true` は steel の primary がそのまま使えず
-//!   表経路へ組み直した〈`profile=table fallback=true`〉ことを示す。イシュー #4265。通常
-//!   〈注入なし〉の本番既定では `sl` も `fallback=false`）
-//! - `PARITY n=<N> arm=<cur|sl> ok=<true|false>`
-//! - `BITIDENT n=<N> pair=<sl_vs_ref|sl_vs_cur> ok=<true|false>`
-//! - `MEAS n=<N> arm=<a> role=<judge|record_only> kernel_gpu_ms=<v> encode_ms=<v> commit_wait_ms=<v> alloc_c_ms=<v> wall_sum_ms=<v> hash=<16hex>`
-//!
-//! # 前提
-//!
-//! `--test-threads=1` で実行する（1 バッチ 1 ラベルを assert するため）。入力は決定的
-//! シードの有限値のみ。N=4096 の出力は試行ごとに解放する（16 GB 機向け）。
-//! `expect` は診断テストだけで使う。
+//! - 腕: `cur`（`new_with_steel_large_n(ctx, false)`。判定の基準）・`sl`（`(ctx, true)`。判定の対象）・
+//!   `ref`（`CANDIDATES[0]` を強制。bit 一致の照合専用）・`cur_aa`（`cur` と同構成の A/A 対照。記録のみ）。
+//!   `cur`／`sl`／`cur_aa` は `diag_encode_classic_auto_nn` で本番 reuse 経路と同じ classic 計画を encode する。
+//! - 出力行:
+//!   - `DEVICE gpu_cores=<u32|none> soc="<s|none>" verified_tile_table=<s> split_k_enabled=<bool>`
+//!   - `TRACE n=<N> arm=<cur|sl> cfg=<l> profile=<table|steel_large_n> route=<Classic|SplitK> fallback=<bool>`
+//!     （`fallback=true` は steel の primary が使えず表経路へ組み直した `profile=table` を示す）
+//!   - `PARITY n=<N> arm=<cur|sl> ok=<true|false>`
+//!   - `BITIDENT n=<N> pair=<sl_vs_ref|sl_vs_cur> ok=<true|false>`
+//!   - `MEAS n=<N> arm=<a> role=<judge|record_only> kernel_gpu_ms=<v> encode_ms=<v> commit_wait_ms=<v> alloc_c_ms=<v> wall_sum_ms=<v> hash=<16hex>`
+//! - 前提: `--test-threads=1`（1 バッチ 1 ラベルを assert）。入力は決定的シードの有限値のみ。
+//!   N=4096 の出力は試行ごとに解放する（16 GB 機向け）。`expect` は診断テストだけで使う。
 
 use std::time::Instant;
 

@@ -1,44 +1,26 @@
-//! Metal f32 `SimdgroupTiled` GEMM の §4 準拠計測境界バイナリ（イシュー
-//! #572・Phase F-2）。
+//! Metal f32 `SimdgroupTiled` GEMM の §4 準拠計測境界バイナリ。
 //!
-//! `docs/perf/gemm-optimization-baseline.md` §2 が「f32 側には
-//! `dispatch_f16_prepared_unverified` と同型の §4 準拠 prepared 入口が
-//! 存在しない」問題を指摘し、その解消（`MetalGemm::dispatch_tiled_prepared`
-//! の追加）を #572 のスコープとした対応。本バイナリは同入口を使い、
-//! `docs/performance-targets.md` §4 の計測プロトコル（warmup 20 回以上・
-//! 計測 20 回以上の中央値、ホスト転送を伴わない完了待ちのみを計測）で
-//! f32 TFLOPS を出力する。
+//! `docs/perf/gemm-optimization-baseline.md` §2 が指摘した「f32 側に `dispatch_f16_prepared_unverified` と
+//! 同型の §4 準拠 prepared 入口が無い」問題に対し、`MetalGemm::dispatch_tiled_prepared` を使う。
+//! `docs/performance-targets.md` §4 の計測プロトコル（warmup 20 回以上・計測 20 回以上の中央値、
+//! ホスト転送を伴わない完了待ちのみを計測）で f32 TFLOPS を出力する。
 //!
-//! 相対値の分母は `scripts/bench/gemm_bench_torch_mps_f32.py`（同一実機上で
-//! 別プロセスとして計測する PyTorch MPS f32 ベースライン。`torch.mm` +
-//! `torch.mps.synchronize()` のみ計測）とし、本バイナリ自体は Rust 側の
-//! TFLOPS のみを出力する（REQ-8 v2「同一ハードウェア上の PyTorch とのみ
-//! 比較」方針。実測記録は `docs/perf/metal-floor-remeasurement.md` へ転記
-//! する）。
+//! - 相対値の分母は `scripts/bench/gemm_bench_torch_mps_f32.py`（同一実機上で別プロセス計測する
+//!   PyTorch MPS f32 ベースライン。`torch.mm` + `torch.mps.synchronize()` のみ計測）。本バイナリは
+//!   Rust 側の TFLOPS だけを出力する（REQ-8 v2。実測記録は `docs/perf/metal-floor-remeasurement.md` へ転記）。
+//! - 既存 `gemm_bench.rs`（`dispatch_auto` 経由・転送込み境界）は改変しない。計測境界を PyTorch 側と
+//!   揃える別系列として独立に維持する。
+//! - `tile::select(m, n, k)` の構成を [`MetalGemm::dispatch_tiled_prepared`] へ渡し、フォールバック解決後に
+//!   実際に採用された構成（`pipeline_for_tile` の doc 参照）をログへ含める。`dispatch_auto` を直接計測すると
+//!   内部でフォールバックしても外側から判別できないため。
+//! - `examples/` に置く理由・非 macOS stub の位置づけは `gemm_f16_bench.rs`・`gemm_bench.rs` と同一。
 //!
-//! 既存 `gemm_bench.rs`（`dispatch_auto` 経由・転送込み境界。#381 比較系列）
-//! は改変しない。本バイナリは計測境界を PyTorch 側スクリプトと揃えるための
-//! 別系列であり、両者は独立に維持する。
-//!
-//! `tile::select(m, n, k)` で選んだ構成を [`MetalGemm::dispatch_tiled_prepared`]
-//! へ渡し、実際に採用された構成（フォールバック解決後。`pipeline_for_tile`
-//! ドキュメントコメント参照）をログへ含めることでフォールバック透明性を
-//! 保つ（`dispatch_auto` を直接計測すると内部でフォールバックしても外側
-//! からは判別できない問題を避ける）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_f16_bench.rs`・
-//! `gemm_bench.rs` と同一（self-hosted runner をベンチ実行で占有しない・
-//! Linux CI でもビルド検証のみ通す）。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! 実行（macOS・Apple Silicon）。実行前に数値一致（`gemm_dynamic_tile_parity.rs` の
+//! `dispatch_tiled_prepared_matches_cpu_reference` 系）を確認することを推奨する。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_f32_prepared_bench --release
 //! ```
-//!
-//! 実行前に数値一致（`gemm_dynamic_tile_parity.rs` の
-//! `dispatch_tiled_prepared_matches_cpu_reference` 系）を確認することを
-//! 推奨する:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture dispatch_tiled_prepared
@@ -61,34 +43,20 @@ mod macos_impl {
         flops / median_secs / 1e12
     }
 
-    /// `m×n×k` の f32 `SimdgroupTiled` GEMM（`MetalGemm::dispatch_tiled_prepared`）
-    /// を計測し、中央値 TFLOPS と実際に採用された [`tile::TileConfig`] の
-    /// ラベルを返す。`gemm_f16_bench.rs::measure` の f32 版（ディスパッチ
-    /// 入口・構成選択が異なるため独立実装）。
-    ///
-    /// パディング・バッファ確保／アップロードは計測ループの外で 1 回だけ
-    /// 行い、計測対象はディスパッチ（エンコード＋コマンドバッファ完了待ち）
-    /// のみとする。PyTorch 側（`gemm_bench_torch_mps_f32.py::measure`）が
-    /// 入力をループ外でデバイス転送し、ループ内は `torch.mm` +
-    /// `torch.mps.synchronize()` のみを計測するのと同一の同期境界に揃える
-    /// ため。readback は本ベンチの出力には不要なため計測対象に含めない。
-    /// 中央値・Q1・Q3（秒）を TFLOPS へ変換した 3 つ組。`docs/performance-targets.md`
-    /// §4 が中央値に加え Q1/Q3 の記録を必須とする（REQ-8）ため、`measure` は
-    /// `Measurement` の 3 フィールドすべてを保持したまま呼び出し元へ返す
-    /// （codex-review #700 P1 指摘: 従来は `median_secs` のみを変換し
-    /// `q1_secs`/`q3_secs` を破棄していた）。時間が短いほど TFLOPS が高いため、
-    /// 秒の昇順（`q1_secs` <= `median_secs` <= `q3_secs`）をそのまま TFLOPS へ
-    /// 変換すると大小関係が反転する。本構造体の `q1`/`q3` は変換元の秒を
-    /// 入れ替えて算出することでこの反転を打ち消し（`q1` は `q3_secs` から、
-    /// `q3` は `q1_secs` から）、TFLOPS 側でも昇順（q1_tflops <= median_tflops
-    /// <= q3_tflops）を保つ（codex-review #700 P1 指摘の分位点入れ替え・
-    /// コメント誤記修正の双方に対応）。
+    /// 中央値・Q1・Q3（秒）を TFLOPS へ変換した 3 つ組。`docs/performance-targets.md` §4 が Q1/Q3 の
+    /// 記録を必須とする（REQ-8）ため `Measurement` の 3 フィールドすべてを保持する。時間が短いほど
+    /// TFLOPS が高く大小関係が反転するため、`q1` は `q3_secs` から、`q3` は `q1_secs` から算出して
+    /// TFLOPS 側も昇順（q1 <= median <= q3）を保つ。
     struct TflopsQuartiles {
         median: f64,
         q1: f64,
         q3: f64,
     }
 
+    /// `m×n×k` の f32 `SimdgroupTiled` GEMM（`MetalGemm::dispatch_tiled_prepared`）を計測し、中央値・Q1・Q3 の
+    /// TFLOPS と実際に採用された [`tile::TileConfig`] のラベルを返す。計測対象はディスパッチ（エンコード＋
+    /// 完了待ち）だけで、パディング・バッファ確保／アップロード・readback は計測ループの外に置く
+    /// （PyTorch 側 `gemm_bench_torch_mps_f32.py::measure` と同じ同期境界）。
     fn measure(
         gemm: &MetalGemm,
         ctx: &MetalContext,
@@ -114,11 +82,8 @@ mod macos_impl {
         let c_buf = MetalBuffer::new_zeroed(ctx, m_eff * n_eff)
             .expect("C バッファ確保（計測外の事前準備）に失敗した（実機でのみ実行する前提）");
 
-        // 採用構成（フォールバック解決後）は計測ループの外で 1 回だけ確定
-        // させる（`pipeline_for_tile` はキャッシュ済み構成に対しては軽量な
-        // 参照返しのため、計測ループ内で毎回呼んでも計測対象の重い処理
-        // ―エンコード＋コマンドバッファ完了待ち―には影響しないが、
-        // ラベル取得はループ外で十分）。
+        // 採用構成（フォールバック解決後）は計測ループの外で 1 回だけ確定させる
+        // （`pipeline_for_tile` はキャッシュ済み構成に対して軽量なため、ラベル取得はループ外で十分）。
         let resolved_cfg = gemm
             .dispatch_tiled_prepared(ctx, &a_buf, &b_buf, &c_buf, m_eff, n_eff, k_eff, cfg)
             .expect("Metal f32 SimdgroupTiled GEMM ウォームアップディスパッチに失敗した（実機でのみ実行する前提）");
@@ -129,11 +94,8 @@ mod macos_impl {
         })
         .expect("MeasurementConfig::default は下限（20/20）を満たすため失敗しない");
 
-        // TFLOPS は実行時間の逆数のため、秒の昇順（q1_secs <= median_secs <=
-        // q3_secs）は TFLOPS の降順に反転する。TFLOPS の Q1（下位＝低速側）は
-        // 時間の Q3（q3_secs）から、TFLOPS の Q3（上位＝高速側）は時間の Q1
-        // （q1_secs）から算出し、ラベルを TFLOPS 側で昇順に保つ（Bugbot #231
-        // の gemm_bench.rs / gemm_blis_perf.rs と同一対応）。
+        // TFLOPS は時間の逆数のため秒の昇順は TFLOPS の降順に反転する。TFLOPS の Q1（低速側）は時間の Q3、
+        // Q3（高速側）は時間の Q1 から算出し、ラベルを TFLOPS 側で昇順に保つ。
         let quartiles = TflopsQuartiles {
             median: tflops(m, n, k, measurement.median_secs),
             q1: tflops(m, n, k, measurement.q3_secs),

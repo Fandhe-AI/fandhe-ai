@@ -1,25 +1,15 @@
-//! cast カーネル専用の要素型 generic な Metal バッファ（イシュー
-//! #1751・親 #1613）。
+//! cast カーネル専用の要素型 generic な Metal バッファ。
 //!
-//! [`crate::buffer::MetalBuffer`]（f32 専用）・[`crate::half_buffer::
-//! MetalHalfBuffer`]（f16 専用）・[`crate::index_buffer::
-//! MetalIndexBuffer`]（i32／u32 専用の 4 バイト固定）と同じ設計判断
-//! （既存 f32 専用型のシグネチャに一切触れない独立した型として新設
-//! する）を踏襲しつつ、cast が必要とする要素サイズの種類が多い
-//! （i32・i64・u8）ため、要素型ごとに構造体を複製せず [`MetalCastBuffer<T>`]
-//! を要素型 `T: CastBufferElement`（`i32`／`i64`／`u8` に限定する
-//! sealed trait。下記参照）で generic 化する（`T` が f32・f16・i32／u32
-//! のいずれとも異なる新しい dtype の組を要求するのは cast モジュール
-//! だけであり、この汎化を他モジュールへ波及させる理由がないため
-//! 独立モジュールに閉じる）。単なる `T: Copy` では任意のビット列が
-//! 有効値であることを保証できず `new_zeroed`／`read_to_vec` が安全
-//! API 経由で UB に到達しうるため、実際に使う 3 型のみへ封じている
-//! （codex-review P0 指摘・イシュー #1751）。
+//! [`crate::buffer::MetalBuffer`]（f32 専用）・[`crate::half_buffer::MetalHalfBuffer`]（f16 専用）・
+//! [`crate::index_buffer::MetalIndexBuffer`]（i32／u32 専用）の既存型には触れない独立した型で、
+//! cast が必要とする要素型（i32・i64・u8）ごとに構造体を複製せず [`MetalCastBuffer<T>`] を
+//! `T: CastBufferElement` で generic 化する。
 //!
-//! `crate::cast::MetalCast` から `i32`／`long`（`i64`）／`uchar`（`u8`。
-//! `bool` の 0／1 実体化前の生表現）バッファの確保・アップロード・
-//! readback に使う（f32 側は既存 [`crate::buffer::MetalBuffer`] を
-//! そのまま再利用し、本モジュールでは扱わない）。
+//! - `CastBufferElement` は `i32`／`i64`／`u8` に限定する sealed trait。単なる `T: Copy` では任意の
+//!   ビット列が有効値である保証がなく、`new_zeroed`／`read_to_vec` が安全 API 経由で UB に到達しうる。
+//! - 用途: `crate::cast::MetalCast` が `i32`／`long`（`i64`）／`uchar`（`u8`。`bool` の 0／1 実体化前の
+//!   生表現）バッファの確保・アップロード・readback に使う。f32 側は既存の
+//!   [`crate::buffer::MetalBuffer`] を再利用する。
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -37,17 +27,12 @@ pub(crate) type MtlBuffer = ProtocolObject<dyn MTLBuffer>;
 /// 側は既存 [`crate::buffer::MetalBuffer`] を使うため本モジュールの
 /// 対象外）だけに封じる sealed trait。
 ///
-/// 当初 `T: Copy` のみを境界としていたが、`Copy` は「任意のビット列が
-/// 有効値である」ことを保証しない（例: `MetalCastBuffer::
-/// <std::num::NonZeroU32>::new_zeroed` の後に `read_to_vec` を呼ぶと、
-/// `newBufferWithLength_options`〈ゼロ初期化〉のゼロを無効な
-/// `NonZeroU32` として `slice::from_raw_parts` 越しに実体化し、安全
-/// API のみの呼び出し列で未定義動作に到達する）。`crate::cast` が
-/// 実際に道具立てとして使う型は `i32`／`i64`／`u8` の 3 つのみであり
-/// （`crate::cast::MetalCast::run_*` 参照）、いずれもニッチを持たない
-/// POD〈plain old data〉として全ビットパターンが有効値であることが
-/// 確定しているため、この 3 型へ sealed trait で限定する（codex-review
-/// P0 指摘・イシュー #1751）。
+/// `T: Copy` だけでは「任意のビット列が有効値である」ことを保証できない（例:
+/// `MetalCastBuffer::<std::num::NonZeroU32>::new_zeroed` の後に `read_to_vec` を呼ぶと、
+/// ゼロ初期化のゼロを無効な `NonZeroU32` として `slice::from_raw_parts` 越しに実体化し、安全 API だけの
+/// 呼び出し列で未定義動作に到達する）。`crate::cast` が使う型は `i32`／`i64`／`u8` の 3 つだけで
+/// （`crate::cast::MetalCast::run_*` 参照）、いずれもニッチを持たない POD として全ビットパターンが有効値なので、
+/// この 3 型へ sealed trait で限定する。
 mod sealed {
     /// 外部クレートからの実装を禁じる（sealed trait パターン）。
     pub trait Sealed {}

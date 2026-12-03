@@ -1,36 +1,22 @@
-//! `tile::select` の形状帯域・転置パターン（NN/NT/TN/TT）別スイープ
-//! example（イシュー #1039。親 #1037・兄弟 #1036/#1038/#1040 の後続）。
+//! `tile::select` の形状帯域・転置パターン（NN/NT/TN/TT）別スイープ example。
 //!
-//! - NN: `MetalGemm::dispatch_tiled_prepared`（転送非計測）で
-//!   `crate::tile::CANDIDATES` 全 11 候補を明示指定して比較する
-//!   （`gemm_tile_sweep.rs` と同じ計測境界・`resolved_matches_requested`
-//!   検証を踏襲）。
-//! - NT/TN/TT: シェーダ側にタイル variant を持たない strided classic
-//!   tiled 経路（`MetalGemm::dispatch_strided_bias_act_prepared`。イシュー
-//!   #1040）のみを計測する（bias なし・act なし）。NN 最良候補との差分を
-//!   `docs/perf/metal-gemm-tile-table.md` へ記録し、`gemm_simdgroup_tiled`
-//!   への転置ロード拡張（#1037 系へ引き継ぎ済み・本イシューはスコープ外）
-//!   の要否判断材料にする。
+//! - NN: `MetalGemm::dispatch_tiled_prepared`（転送非計測）で `crate::tile::CANDIDATES` 全 11 候補を
+//!   明示指定して比較する（`gemm_tile_sweep.rs` と同じ計測境界・`resolved_matches_requested` 検証）。
+//! - NT/TN/TT: シェーダ側にタイル variant を持たない strided classic tiled 経路
+//!   （`MetalGemm::dispatch_strided_bias_act_prepared`）だけを計測する（bias なし・act なし）。
+//!   NN 最良候補との差分を `docs/perf/metal-gemm-tile-table.md` へ記録し、`gemm_simdgroup_tiled` への
+//!   転置ロード拡張の要否判断材料にする（拡張自体は #1037 系の課題でスコープ外）。
+//! - 形状セット（`tile::select_with_occupancy` の分岐クラスの代表点）: 正方立方 512/1024/2048/4096、
+//!   K 未実測の正方出力 (2048,2048,64)・(2048,2048,512)、準正方長方形 (1536,1024,1024)・(1024,1536,1536)、
+//!   縦長・横長 (4096,1024,1024)・(1024,4096,1024)。
+//! - 計測プロトコルは `gemm_tile_sweep.rs` と同一（`bench_harness::protocol::run`・
+//!   `MeasurementConfig::default()`〈warmup 20・計測 20・中央値〉・シード `0xC0FFEE`。
+//!   `docs/perf/metal-bench-noise-protocol.md` 準拠）。
+//! - 出力: `shape=(m,n,k) pattern=<NN|NT|TN|TT> candidate=<label> tflops=<中央値> resolved_matches_requested=<bool>`
+//!   （NT/TN/TT は `candidate=strided_classic_tiled`・`resolved_matches_requested=true` 固定）。
+//! - `examples/` に置く理由・非 macOS stub の位置づけは `gemm_tile_sweep.rs` と同一。
 //!
-//! 形状セット（`tile::select_with_occupancy` の分岐クラスを代表する点）:
-//! - 正方立方（`m==n==k`）: 512/1024/2048/4096（#744 実測点の再現確認）
-//! - K 未実測の正方出力（`m==n`・`k!=m`）: (2048,2048,64)・(2048,2048,512)
-//! - 準正方長方形（縦横比 < 2・`m!=n`）: (1536,1024,1024)・(1024,1536,1536)
-//! - 縦長・横長（縦横比 >= 2）: (4096,1024,1024)・(1024,4096,1024)
-//!
-//! 計測プロトコルは `gemm_tile_sweep.rs` と同一（`bench_harness::protocol::run`
-//! と `MeasurementConfig::default()`〈warmup 20・計測 20・中央値〉・決定的
-//! シード `0xC0FFEE`。`docs/perf/metal-bench-noise-protocol.md` 準拠）。
-//!
-//! 出力形式:
-//! `shape=(m,n,k) pattern=<NN|NT|TN|TT> candidate=<label> tflops=<中央値> resolved_matches_requested=<bool>`
-//! （NT/TN/TT は `candidate=strided_classic_tiled`・
-//! `resolved_matches_requested=true` 固定でカーネル構成の有無を揃える）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_tile_sweep.rs`
-//! と同一（Linux CI はビルド検証のみ・self-hosted runner を占有しない）。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! 実行（macOS・Apple Silicon）:
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_transpose_tile_sweep --release
@@ -165,9 +151,7 @@ mod macos_impl {
                     staged: true,
                 },
             ),
-            // E7（イシュー #1324/#1329）: `cand0_64x64_wm2wn2` の bk=32 版。
-            // `tile.rs::CANDIDATES` の index 9（末尾追加。既存 index 0〜8
-            // は不変）に対応する。
+            // E7: `cand0_64x64_wm2wn2` の bk=32 版。`tile.rs::CANDIDATES` の index 9（末尾追加）に対応する。
             (
                 "cand9_64x64x32_wm2wn2",
                 TileConfig {
@@ -179,10 +163,8 @@ mod macos_impl {
                     staged: true,
                 },
             ),
-            // E8（イシュー #1325/#1331）: `cand0_64x64_wm2wn2` の bm=128
-            // 版（threadgroup タイルの M 方向拡張。acc 積は 32 で維持）。
-            // `tile.rs::CANDIDATES` の index 10（末尾追加。既存 index
-            // 0〜9 は不変）に対応する。
+            // E8: `cand0_64x64_wm2wn2` の bm=128 版（threadgroup タイルの M 方向拡張。acc 積は 32 で維持）。
+            // `tile.rs::CANDIDATES` の index 10（末尾追加）に対応する。
             (
                 "cand10_128x64x16_wm2wn2",
                 TileConfig {
