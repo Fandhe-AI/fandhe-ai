@@ -90,36 +90,19 @@ use fandhe_ai_backend_cuda::{
 };
 use half::f16;
 
-/// 形状セット（`tests/gemm_wmma_tf32.rs`・`tests/cpu_cuda_wmma_parity.rs` の
-/// `#[ignore]` 形状網羅テストと同じ形状に、K スイープ（M=N=256 固定で
-/// K=256/512/1024/4096）を追加し、桁落ち蓄積と K の関係を見る）。
+/// 形状セット（`tests/gemm_wmma_tf32.rs`・`tests/cpu_cuda_wmma_parity.rs` の `#[ignore]` 形状網羅
+/// テストと同じ形状に、K スイープ（M=N=256 固定で K=256/512/1024/4096）を足し、桁落ち蓄積と K の
+/// 関係を見る）。
 ///
-/// **両 ignored parity suite の全形状を含む**（#186・PR #257 Codex Review
-/// 指摘「probe の shape リストが TF32 の (1,1,1) と f16 の (17,19,23) を
-/// 欠いており、両 ignored parity suite を網羅していると主張しているが実際は
-/// 網羅していない」対応）:
-/// - `tests/gemm_wmma_tf32.rs::wmma_tf32_matches_reference_across_shapes` の
-///   `(1, 1, 1)`（K タイル未満の極小形状）を追加した。
-/// - `tests/cpu_cuda_wmma_parity.rs::wmma_f16_matches_reference_across_shapes`
-///   の `(17, 19, 23)`（m=17, n=19, k=23）を追加した。TF32 側の
-///   `(17, 23, 19)`（m=17, n=23, k=19）とは n・k が入れ替わっており別形状
-///   のため、いずれも残している。
-///
-/// **意図的な重複**: 「256x256x256 (block tile x8)」と「256x256x256
-/// (K sweep base)」は m=n=k=256 で完全に同一の形状であり、シード導出式
-/// （形状インデックスに依存しない `m` 由来のシード）により同一入力・同一
-/// 結果になる。前者は既存 `#[ignore]` テストの形状網羅網（block tile 系列
-/// の完成）としての意味、後者は K スイープ（256/512/1024/4096）の起点として
-/// の意味を持たせるため、重複を承知のうえで両方残している
-/// （`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §2 の実測表では
-/// 重複分をマージして 1 行に記録する）。
-///
-/// **K=512 スイープ点**（#186・PR #257 Codex Review 指摘「K 依存の単調傾向の
-/// 主張が 256/1024/4096 の sweep と 512x512x512（M/N・シードも変わる）の
-/// 結果を混在させている」対応）: 「256x256x512 (K sweep)」を追加し、
-/// M=N=256 固定のまま K のみを 256→512→1024→4096 と揃えて比較できるように
-/// した。既存の「512x512x512」行は M/N も変わる別条件（シード導出も異なる）
-/// のため、K 単調性の主張には流用しない。
+/// - 両 ignored parity suite の全形状を含む。TF32 側の `(1, 1, 1)`（K タイル未満の極小形状）と、
+///   f16 側の `(17, 19, 23)`（TF32 側の `(17, 23, 19)` とは n・k が入れ替わった別形状）を共に残す。
+/// - 意図的な重複: 「256x256x256 (block tile x8)」と「256x256x256 (K sweep base)」は同一の形状・
+///   シード（`m` 由来）で同一結果になる。前者は block tile 系列の完成、後者は K スイープの起点という
+///   別の意味を持たせるため両方残す（`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §2 の
+///   実測表では 1 行にマージする）。
+/// - K=512 スイープ点: 「256x256x512 (K sweep)」で M=N=256 固定のまま K だけを
+///   256→512→1024→4096 と揃えて比較できる。「512x512x512」は M/N・シード導出も異なる別条件のため、
+///   K 単調性の主張には流用しない。
 const SHAPES: &[(&str, u32, u32, u32)] = &[
     ("32x32x32 (block tile)", 32, 32, 32),
     ("64x64x64 (block tile x2)", 64, 64, 64),
@@ -199,14 +182,11 @@ fn parse_scales(raw: &str) -> Result<Vec<f64>, String> {
                 "invalid --scales value: '{trimmed}' must be a positive finite number"
             ));
         }
-        // `scaled_f32_inputs`/`scaled_f16_inputs` は本値を `scale as f32` で
-        // 使う（f64 → f32 の narrowing cast）。境界値（例: `1e-50` は
-        // f32 では表現不能で `0.0f32` へ、`1e39` は `f32::INFINITY` へ）は
-        // f64 としては有限・正でも f32 変換後に崩れ、全ゼロ入力による
-        // 見かけ上の完全一致や非有限入力のカーネル投入を招く。ここで
-        // narrowing 後の値も有限・正であることを検証し fail-closed で
-        // 拒否する（security.md A03: 外部入力の事前検証。#997 Codex
-        // Review 指摘）。
+        // `scaled_f32_inputs`/`scaled_f16_inputs` は本値を `scale as f32` で使う（f64 → f32 の narrowing
+        // cast）。境界値（例: `1e-50` は f32 では表現不能で `0.0f32` へ、`1e39` は `f32::INFINITY` へ）は
+        // f64 としては有限・正でも f32 変換後に崩れ、全ゼロ入力による見かけ上の完全一致や非有限入力の
+        // カーネル投入を招く。ここで narrowing 後の値も有限・正であることを検証し fail-closed で
+        // 拒否する（security.md A03: 外部入力の事前検証）。
         let narrowed = value as f32;
         if !narrowed.is_finite() || narrowed <= 0.0 {
             return Err(format!(
@@ -444,12 +424,8 @@ fn margin(threshold: f64, observed: f64) -> String {
 
 /// `report` の全項目を Markdown 表 1 行として出力する。
 ///
-/// `CompareReport` の全フィールド（`p50`/`p99`/`p999_abs_diff`・
-/// `max_fail_abs_diff` を含む）を出力に含める（#186・PR #257 Codex Review
-/// 指摘「出力が p50_abs_diff / p99_abs_diff / p999_abs_diff を破棄しており、
-/// 再実行で CompareReport 全フィールドが再現できるという説明と矛盾する」
-/// 対応。ファイル冒頭の doc コメントが謳う「`CompareReport`（誤差分布統計）を
-/// 収集」という説明を出力自体で満たす）。
+/// `CompareReport` の全フィールド（`p50`/`p99`/`p999_abs_diff`・`max_fail_abs_diff` を含む）を出力に
+/// 含め、ファイル冒頭が謳う「誤差分布統計の収集」を出力自体で満たす。
 fn report_row(context: &str, seed: u64, report: &CompareReport) {
     println!(
         "| {context} | {seed} | {}/{} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {} | {} |",
@@ -596,29 +572,23 @@ fn exact_reference_f64(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Ve
     c
 }
 
-/// `v`（[`exact_reference_f64`] の出力）の非有限（NaN・Inf）要素数を数える
-/// （[`count_nonfinite`] の `&[f64]` 版。「対 f64」診断行の
-/// `ref_nonfinite` 列は [`exact_reference_f64`] の生出力に対して数える
-/// 必要があり、`f32` へ丸めた値には数え直さない。#1356 codex-review
-/// 指摘「f64 参照を比較前に f32 へ丸めない」対応）。
+/// `v`（[`exact_reference_f64`] の出力）の非有限（NaN・Inf）要素数を数える（[`count_nonfinite`] の
+/// `&[f64]` 版）。「対 f64」診断行の `ref_nonfinite` 列は [`exact_reference_f64`] の生出力に対して
+/// 数える必要があり、`f32` へ丸めた値には数え直さない。
 fn count_nonfinite_f64(v: &[f64]) -> usize {
     v.iter().filter(|x| !x.is_finite()).count()
 }
 
 /// 「対 f64」診断行（`ref_label = "f64"`）専用の複合判定。
 ///
-/// `fandhe_ai_backend_cpu::compare` は `&[f32]` 同士のみを受け付けるため、
-/// 従来実装は [`exact_reference_f64`] の結果を比較前に一度 `f32` へ
-/// downcast していた（丸め誤差が二重に混入し、`matmul_reference_fma`
-/// 自身の最終丸め誤差を「対 f64」診断行が観測できなくなる問題。#1356
-/// codex-review 指摘）。本関数は GPU 結果（`f32`。`f32` → `f64` は無損失
-/// 昇格）と `exact_reference_f64` の生出力（`f64`。丸めない）を直接
-/// `f64` 精度で差分集計する。判定式・統計項目は `compare`（`parity.rs`）
-/// と同一（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` を用いる
-/// 同じ複合判定・`p50`/`p99`/`p999`／`max_fail_abs_diff` 集計）。REQ-2
-/// 判定行（`ref_label = "f32fma"`）は本関数を使わず、既存の
-/// `compare(&c_gpu, &c_ref_fma)` をそのまま維持する（判定基準は変更
-/// しない。本関数は診断行専用）。
+/// `fandhe_ai_backend_cpu::compare` は `&[f32]` 同士のみを受け付けるが、`exact_reference_f64` の
+/// 結果を比較前に `f32` へ downcast すると丸め誤差が二重に混入し、`matmul_reference_fma` 自身の
+/// 最終丸め誤差を「対 f64」診断行が観測できなくなる。本関数は GPU 結果（`f32`。`f32` → `f64` は
+/// 無損失昇格）と `exact_reference_f64` の生出力（`f64`。丸めない）を直接 `f64` 精度で差分集計する。
+/// 判定式・統計項目は `compare`（`parity.rs`）と同一（`RELATIVE_TOLERANCE`／
+/// `ABSOLUTE_RESCUE_THRESHOLD` の複合判定・`p50`/`p99`/`p999`／`max_fail_abs_diff` 集計）。
+/// REQ-2 判定行（`ref_label = "f32fma"`）は本関数を使わず `compare(&c_gpu, &c_ref_fma)` を使う
+/// （判定基準は変更しない。本関数は診断行専用）。
 ///
 /// `percentile`／`max_nonfinite_aware`（NaN・Inf を無視しない最大値集計）
 /// は `backend_cpu::parity` が非公開のためここで同じロジックを再実装
@@ -826,32 +796,22 @@ fn f16_kernel_note() {
     );
 }
 
-/// TF32 経路（[`CudaGemm::run_wmma_tf32`]）の誤差分布を形状×シード×
-/// スケールごとに計測する。CPU 参照は `matmul_reference_fma`（FMA 契約の
-/// 唯一の参照点。`tests/gemm_wmma_tf32.rs::assert_wmma_tf32_parity` と
-/// 同じ比較方法）。
+/// TF32 経路（[`CudaGemm::run_wmma_tf32`]）の誤差分布を形状×シード×スケールごとに計測する。
+/// CPU 参照は `matmul_reference_fma`（FMA 契約の唯一の参照点。
+/// `tests/gemm_wmma_tf32.rs::assert_wmma_tf32_parity` と同じ比較方法）。
 ///
-/// 戻り値 `true` は「意図しない計測エラー（shape 検証失敗・`compare` の
-/// 長さ不一致・WMMA 起動時エラー）が 1 件以上発生した」ことを示す。
-///
-/// `CudaError::WmmaUnavailable` の扱いは `device` の compute capability で
-/// 分岐する（PR #257 Codex Review 再指摘対応。`gemm.rs::CudaGemm::new` の
-/// ドキュメンテーションコメントが明記するとおり、TF32 WMMA 経路は
-/// `TensorCoreUnsupported` のような事前ゲートを持たず、NVRTC コンパイル結果
-/// のみで可否を判定する事後判定方式である。そのため `WmmaUnavailable` は
-/// 「cc<8.0 でカーネルが拒否された（意図的スキップ）」と「cc≥8.0 なのに
-/// `<mma.h>` 解決失敗等でコンパイル・ロードが実際に失敗した（意図しない
-/// 計測エラー）」の両方を表しうる。`compute_capability() < (8, 0)` の場合
-/// のみ意図的スキップとして `false` のまま `return` し、それ以外
-/// （cc≥8.0 での失敗）は想定外エラーとして扱い `had_unexpected_error` を
-/// 立てたうえで計測を打ち切る）。
-///
-/// `scales` が [`ScaleConfig::Default`]（s=1 単一）のときは既存の
-/// `table_header`／`report_row`／`error_row`（現行 13 列）を無変更で使い、
-/// [`ScaleConfig::Sweep`] のときはカーネル可用性ヘッダ
-/// （[`tf32_kernel_availability_header`]）を出力したうえで
-/// `table_header_sweep`／`report_row_sweep`／`error_row_sweep`（16 列）を
-/// 使う（#993）。
+/// - 戻り値: `true` は「意図しない計測エラー（shape 検証失敗・`compare` の長さ不一致・WMMA
+///   起動時エラー）が 1 件以上発生した」ことを示す。
+/// - `CudaError::WmmaUnavailable`: TF32 WMMA 経路は事前ゲートを持たず NVRTC コンパイル結果だけで
+///   可否を判定する事後判定方式（`gemm.rs::CudaGemm::new` 参照）のため、「cc<8.0 でカーネルが拒否
+///   された（意図的スキップ）」と「cc≥8.0 なのに `<mma.h>` 解決失敗等で実際に失敗した（意図しない
+///   計測エラー）」の両方を表しうる。`compute_capability() < (8, 0)` のときだけ意図的スキップとして
+///   `false` のまま `return` し、cc≥8.0 の失敗は想定外エラーとして `had_unexpected_error` を立てて
+///   計測を打ち切る。
+/// - 出力形式: `scales` が [`ScaleConfig::Default`]（s=1 単一）なら既存の
+///   `table_header`／`report_row`／`error_row`（13 列）を使い、[`ScaleConfig::Sweep`] なら
+///   カーネル可用性ヘッダ（[`tf32_kernel_availability_header`]）の後に
+///   `table_header_sweep`／`report_row_sweep`／`error_row_sweep`（16 列）を使う。
 fn probe_tf32(device: &CudaDevice, gemm: &CudaGemm, scales: &ScaleConfig) -> bool {
     println!("\n## TF32 (`CudaGemm::run_wmma_tf32`)\n");
     if scales.is_sweep() {
@@ -920,11 +880,9 @@ fn probe_tf32(device: &CudaDevice, gemm: &CudaGemm, scales: &ScaleConfig) -> boo
                             );
                             return had_unexpected_error;
                         }
-                        // cc≥8.0 なのにコンパイル・ロードが失敗している。
-                        // Tensor Core 非対応環境ではなく実際のコンパイル・ロード
-                        // 失敗（`<mma.h>` 解決失敗等）であり、部分計測を完了と
-                        // 誤認させないため想定外エラーとして扱う（Codex Review
-                        // 再指摘対応）。
+                        // cc≥8.0 なのにコンパイル・ロードが失敗している。Tensor Core 非対応環境ではなく
+                        // 実際のコンパイル・ロード失敗（`<mma.h>` 解決失敗等）であり、部分計測を完了と
+                        // 誤認させないため想定外エラーとして扱う。
                         println!(
                             "\n(TF32 WMMA unavailable despite compute capability {major}.{minor} \
                              >= 8.0 — unexpected compile/load failure: {detail})\n"
@@ -1441,16 +1399,12 @@ fn build_cuda_gemm(
     }
 }
 
-/// `main` の終了コード。CUDA driver／NVRTC 非搭載・Tensor Core 非対応
-/// 環境での意図的スキップは exit 0 のまま維持し、それ以外の想定外エラー
-/// （`CudaDevice::new`／`CudaGemm::new`／`CudaWmmaGemm::new` の想定外エラー、
-/// または [`probe_tf32`]・[`probe_f16`] 内の想定外エラー）は exit 1 を返す
-/// （#186・PR #257 Codex Review 指摘「stress shape で
-/// allocation/launch/execution エラーが起きても行を出力するだけでプログラム
-/// は exit 0 のままになり、部分計測を完了と誤認しうる」対応）。`--scales`／
-/// `--tf32-kernel` の解決（[`resolve_probe_config`]）に失敗した場合も
-/// 使い方を表示して exit 1 を返す（#993・#994。CUDA 初期化より前に判定
-/// するため driver 非搭載環境でも入力検証エラーを検出できる）。
+/// `main` の終了コード。CUDA driver／NVRTC 非搭載・Tensor Core 非対応環境での意図的スキップは
+/// exit 0 のまま維持し、それ以外の想定外エラー（`CudaDevice::new`／`CudaGemm::new`／
+/// `CudaWmmaGemm::new` の想定外エラー、または [`probe_tf32`]・[`probe_f16`] 内の想定外エラー）は
+/// exit 1 を返す（部分計測を完了と誤認させない）。`--scales`／`--tf32-kernel` の解決
+/// （[`resolve_probe_config`]）に失敗した場合も使い方を表示して exit 1 を返す（CUDA 初期化より前に
+/// 判定するため driver 非搭載環境でも入力検証エラーを検出できる）。
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
@@ -1506,13 +1460,10 @@ fn main() -> std::process::ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(other) => {
-            // `CudaError::Driver`（`libcuda` は存在するが `cuInit`／
-            // コンテキスト生成／デバイスメタデータ取得等の driver API
-            // 呼び出し自体が失敗したケース。`error.rs` のドキュメンテーション
-            // コメント参照）は「環境非対応」ではなく実際の driver API 失敗
-            // であり、`DriverUnavailable` と同列にスキップ扱いすると計測ゼロ
-            // のまま exit 0 を返し完了と区別できなくなる（Codex Review
-            // 再指摘対応）。`DriverUnavailable` 以外は全て想定外エラーとして
+            // `CudaError::Driver`（`libcuda` はあるが `cuInit`／コンテキスト生成／デバイスメタデータ
+            // 取得等の driver API 呼び出し自体が失敗したケース。`error.rs` 参照）は環境非対応ではなく
+            // 実際の driver API 失敗で、`DriverUnavailable` と同列にスキップ扱いすると計測ゼロのまま
+            // exit 0 を返し完了と区別できなくなる。`DriverUnavailable` 以外は全て想定外エラーとして
             // exit 1 を返す。
             println!("CudaDevice::new が想定外のエラーを返しました: {other}");
             return ExitCode::FAILURE;
@@ -1681,21 +1632,17 @@ mod tests {
 
     #[test]
     fn parse_scales_rejects_f32_underflow_to_zero() {
-        // #997 codex-review P0 指摘の回帰: `1e-50` は f64 としては有限・正
-        // だが `scale as f32` の narrowing cast で `0.0f32` になる
-        // （f32 の最小 subnormal 約 1.4e-45 を下回る）。`scaled_f32_inputs`/
-        // `scaled_f16_inputs` は本値を `scale as f32` で使うため、
-        // narrowing 後のゼロ化を検出せず通すと全ゼロ入力による見かけ上の
-        // 完全一致を招く。
+        // `1e-50` は f64 としては有限・正だが `scale as f32` の narrowing cast で `0.0f32` になる
+        // （f32 の最小 subnormal 約 1.4e-45 を下回る）。narrowing 後のゼロ化を検出せず通すと、
+        // 全ゼロ入力による見かけ上の完全一致を招く。
         assert!(parse_scales("1e-50").is_err());
     }
 
     #[test]
     fn parse_scales_rejects_f32_overflow_to_infinity() {
-        // #997 codex-review P0 指摘の回帰: `1e39` は f64 としては有限・正
-        // だが f32 の表現上限（約 3.4e38）を超えるため `scale as f32` は
-        // `f32::INFINITY` になる。narrowing 後に非有限化するスケールを
-        // 拒否せず通すと非有限入力（Inf）のままカーネルへ投入される。
+        // `1e39` は f64 としては有限・正だが f32 の表現上限（約 3.4e38）を超えるため `scale as f32` は
+        // `f32::INFINITY` になる。narrowing 後に非有限化するスケールを拒否せず通すと、非有限入力（Inf）の
+        // ままカーネルへ投入される。
         assert!(parse_scales("1e39").is_err());
     }
 
@@ -2040,27 +1987,21 @@ mod tests {
 
     #[test]
     fn compare_f64_promoted_observes_final_rounding_error_that_downcast_first_would_hide() {
-        // #1356 codex-review 指摘の核心: ref を先に f32 へ丸めてから
-        // 比較すると、gpu の値がその丸め後の f32 とちょうど一致する場合に
-        // 誤差が 0 に見えてしまう。`compare_f64_promoted` は ref を f64 の
-        // まま比較するため、gpu と真の f64 値との差（丸め誤差そのもの）を
-        // 観測できる。
-        // f32 near 1.0 の ULP は 2^-23（半 ULP は約 5.96e-8）。
-        // 差 2^-30（約 9.31e-10）は半 ULP よりずっと小さいため、
-        // `ref_f64` は最近傍丸めで厳密に `1.0f32` に丸まる
-        // （= GPU が実際に返しうる典型的な f32 出力値と一致する）。
+        // 先に f32 へ丸めてから比較すると、gpu の値がその丸め後の f32 と一致する場合に誤差が 0 に
+        // 見えてしまう。`compare_f64_promoted` は ref を f64 のまま比較するため、gpu と真の f64 値との
+        // 差（丸め誤差そのもの）を観測できる。f32 near 1.0 の ULP は 2^-23（半 ULP は約 5.96e-8）。
+        // 差 2^-30（約 9.31e-10）は半 ULP よりずっと小さいため、`ref_f64` は最近傍丸めで厳密に
+        // `1.0f32` に丸まる（= GPU が返しうる典型的な f32 出力値と一致する）。
         let ref_f64 = [1.0f64 + 2f64.powi(-30)];
         let gpu = [1.0f32]; // ref_f64 を最近傍丸めした f32 値と bit 一致
 
-        // 旧実装が行っていた「先に f32 へ丸めてから compare」は誤差ゼロ
-        // （downcast 後に GPU 値と一致するため）。
+        // 先に f32 へ丸めてから compare すると、downcast 後に GPU 値と一致するため誤差はゼロになる。
         let ref_rounded_to_f32 = ref_f64[0] as f32;
         assert_eq!(ref_rounded_to_f32, gpu[0]);
         let report_downcast_first = compare(&gpu, &[ref_rounded_to_f32]).unwrap();
         assert_eq!(report_downcast_first.max_abs_diff, 0.0);
 
-        // 新実装は ref を f64 のまま比較するため、GPU の f32 表現限界に
-        // よる丸め誤差（非ゼロ）を観測する。
+        // ref を f64 のまま比較すると、GPU の f32 表現限界による丸め誤差（非ゼロ）を観測する。
         let report_promoted = compare_f64_promoted(&gpu, &ref_f64).unwrap();
         assert!(
             report_promoted.max_abs_diff > 0.0,

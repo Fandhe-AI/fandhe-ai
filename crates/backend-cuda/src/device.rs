@@ -1,37 +1,24 @@
-//! CUDA デバイス初期化・メタデータ取得、および
-//! `fandhe_ai_tensor_core::device::DeviceProvider` の CUDA 実装（TASK-1.7a・#32 と
-//! TASK-1.9a・#44 を統合）。
+//! CUDA デバイス初期化・メタデータ取得、および `fandhe_ai_tensor_core::device::DeviceProvider` の
+//! CUDA 実装（TASK-1.7a・#32 と TASK-1.9a・#44 を統合）。
 //!
-//! PoC-v2-3 の `CudaGemm::new`（`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/mod.rs:119-162`）
-//! からデバイス初期化・メタデータ部分のみを productize した [`CudaDevice`]
-//! を土台とし、その上に薄いラッパーとして [`CudaDeviceProvider`]（3
-//! バックエンド共通 trait 実装）を構築する構成とする。カーネル保持・
-//! `run_*`（GEMM 実行）は #33（naive GEMM）・#34（tiled GEMM）が
-//! `CudaDevice` の上に載せる。
+//! PoC-v2-3 の `CudaGemm::new`（`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/mod.rs`）から
+//! デバイス初期化・メタデータ部分だけを productize した [`CudaDevice`] を土台に、薄いラッパー
+//! [`CudaDeviceProvider`]（3 バックエンド共通 trait 実装）を載せる。カーネル保持・`run_*` は
+//! #33（naive GEMM）・#34（tiled GEMM）が `CudaDevice` の上に載せる。
 //!
-//! # 動的ロード panic 回避ゲート（受け入れ条件の核心）
+//! # 動的ロード panic 回避ゲート
 //!
-//! `cudarc` 0.19.8 の `dynamic-loading` feature は、`libcuda` が
-//! `dlopen` できない環境で driver API（`CudaContext::new` 等）を直接
-//! 呼ぶと `Err` ではなく **panic** する（`culib()` が
-//! `panic_no_lib_found` を呼ぶ。cudarc-0.19.8/src/driver/sys/mod.rs:16119-16129）。
-//! PoC-v2-3 のコメント「`CudaContext::new` の時点で `Err` を返す」は
-//! `libcuda` が存在し `cuInit` 等が失敗するケースのみ正しく、
-//! `libcuda` 不在（CUDA 非搭載環境）では不正確である。
+//! `cudarc` 0.19.8 の `dynamic-loading` feature は、`libcuda` が `dlopen` できない環境で driver API
+//! （`CudaContext::new` 等）を直接呼ぶと `Err` ではなく **panic** する（`culib()` が
+//! `panic_no_lib_found` を呼ぶ）。`libcuda` が存在し `cuInit` 等が失敗する場合は `Err` になるが、
+//! 不在（CUDA 非搭載環境）では panic になる。そのため `CudaDevice::new`／`device_count` は driver API を
+//! 呼ぶ前に必ず `cudarc::driver::sys::is_culib_present()`（non-panicking な存在プローブ）でゲートし、
+//! 不在なら `CudaError::DriverUnavailable` を返す（#32 の受け入れ条件）。
 //!
-//! そのため `CudaDevice::new`／`device_count` は driver API を呼ぶ前に
-//! 必ず `cudarc::driver::sys::is_culib_present()`（non-panicking な
-//! 存在プローブ）でゲートし、不在なら `CudaError::DriverUnavailable`
-//! を返してから抜ける。これにより「CUDA 非搭載環境で実行時に型付き
-//! エラーが返る（panic しない）」という #32 の受け入れ条件を満たす。
-//!
-//! [`CudaDeviceProvider`]（`fandhe_ai_tensor_core::device::DeviceProvider` 実装）は
-//! `enumerate`／`select` の内部で必ずこの `CudaDevice` 経由の初期化
-//! パスを通す。`CudaContext::new`／`CudaContext::device_count` を
-//! `CudaDevice` を経由せず直接呼ぶと上記の panic 回避ゲートを迂回して
-//! しまうため、`BackendError::CudaUnavailable`／`DeviceUnavailable` へ
-//! 変換する前に必ず `CudaDevice::is_available()`／`device_count()`／
-//! `new()` を経由する。
+//! [`CudaDeviceProvider`] は `enumerate`／`select` の内部で必ずこの `CudaDevice` 経由の初期化パスを通す。
+//! `CudaContext::new`／`CudaContext::device_count` を直接呼ぶと上記ゲートを迂回するため、
+//! `BackendError::CudaUnavailable`／`DeviceUnavailable` へ変換する前に必ず
+//! `CudaDevice::is_available()`／`device_count()`／`new()` を経由する。
 
 use std::sync::Arc;
 
@@ -49,57 +36,36 @@ use cudarc::driver::{CudaContext, CudaStream};
 use crate::error::CudaError;
 use fandhe_ai_tensor_core::device::{BackendError, Device, DeviceInfo, DeviceProvider};
 
-/// `ordinal` ごとに、その ordinal で最初に確定した [`StreamKind`] の
-/// 決定を、以後の `requires_created_stream()` の値に関わらず**恒久的に
-/// 固定**（sticky）するためのキャッシュ（codex-review P0 再指摘対応・
-/// PR #1390 再々修正）。
+/// `ordinal` ごとに、その ordinal で最初に確定した [`StreamKind`] の決定を、以後の
+/// `requires_created_stream()` の値に関わらず**恒久的に固定**（sticky）するためのキャッシュ。
 ///
 /// # 背景（なぜ「capture 可能ストリームだけの共有」では閉じないか）
 ///
-/// [`CudaDevice::new`] は `crate::context_cache::cached_device`（内部限定
-/// キャッシュ）の構築経路からも、`pub fn new` として crate 外から**直接**
-/// 呼ばれる経路（`CudaMemory::new(&CudaDevice::new(ordinal)?)` 等。crate の
-/// 公開 API）からも到達する。同一 ordinal に対する複数回の `new` 呼び出し
-/// の**間**で opt-in フラグ（`crate::graph::step_graph_mode()`）が切り替わる
-/// と（例: ON で 1 回目を構築した後、OFF に切り替えて同じ ordinal を再構築）、
-/// 1 回目は `capturable_stream_for` 経由の capture 可能ストリーム
-/// （`StreamKind::Created`。イベント追跡無効化済み）、2 回目は
-/// `ctx.default_stream()`（`StreamKind::Legacy`。新規 `CudaContext` の
-/// イベント追跡は既定で有効）となり、**同一 ordinal 上で Created と
-/// Legacy のストリーム種別が共存**しうる。この状態で片方の `CudaDevice`
-/// で確保したバッファをもう片方が駆動する演算へ渡すと、確保元ストリーム
-/// でのイベント追跡状態が異なるため cross-stream の自動同期
-/// （`cuStreamWaitEvent`）が一貫せず、進行中カーネル・転送との読み書き
-/// 競合・解放後アクセスが起こりうる（`ordinal`・`generation` の一致検査は
-/// いずれも通過するため、これらの検査だけでは検出できない。codex-review
-/// 指摘・PR #1390）。
+/// [`CudaDevice::new`] は `crate::context_cache::cached_device` の構築経路からも、`pub fn new`
+/// として crate 外から直接呼ばれる経路からも到達する。同一 ordinal の複数回の `new` の間で opt-in
+/// フラグ（`crate::graph::step_graph_mode()`）が切り替わると、1 回目は capture 可能ストリーム
+/// （`StreamKind::Created`。イベント追跡無効化済み）、2 回目は `ctx.default_stream()`
+/// （`StreamKind::Legacy`。イベント追跡は既定で有効）となり、同一 ordinal 上で両者が共存しうる。
+/// この状態で片方で確保したバッファをもう片方が駆動する演算へ渡すと、確保元ストリームのイベント
+/// 追跡状態が異なるため cross-stream の自動同期（`cuStreamWaitEvent`）が一貫せず、読み書き競合・
+/// 解放後アクセスが起こりうる（`ordinal`・`generation` の一致検査は通過するため検出できない）。
 ///
 /// # 対策
 ///
-/// **ordinal ごとの `StreamKind` の決定を、その ordinal で最初に
-/// `CudaDevice::new` が呼ばれた時点の `requires_created_stream()` の値で
-/// 固定し、以後は現在のフラグ値を無視してキャッシュ済みの決定を使う**
-/// （`ResolvedStreamKind`。Created の場合はその 1 本の `Arc<CudaStream>`
-/// をキャッシュに保持し以後の呼び出しへそのまま共有、Legacy の場合は
-/// 決定のみを記録し呼び出し元は毎回 `ctx.default_stream()` を呼ぶ——
-/// legacy ストリームはプロセス内で単一の NULL stream `cu_stream: null`
-/// を指す〈cudarc-0.19.8 `default_stream` 実装参照〉ため Arc 共有は
-/// 不要）。これにより「この ordinal では `StreamKind` は全プロセスで
-/// 常に 1 種類だけ」という不変条件を、直接構築・キャッシュ経由いずれの
-/// 呼び出し経路でも、かつ構築順序やフラグの後からの切り替えとも独立に
-/// 機械的に保証する（`docs/backend-cuda-graph-step-capture-design.md`
-/// §4.1 の「単一ストリーム」契約をインスタンス単位ではなく ordinal 単位の
-/// 恒久的な不変条件へ強化）。opt-in を Legacy 固定後に ON へ切り替えても
-/// この ordinal は Legacy のまま——`is_capturable_stream() == false` と
-/// なり、`ops.rs::CudaBackendOps::captured_segment_key` の既存の
-/// `!is_capturable_stream()` fail-closed 経路（design doc §4.7「opt-in が
-/// 最初のデバイス初期化に間に合わなかった」契約）がそのまま機能する。
+/// ordinal ごとの `StreamKind` を、その ordinal で最初に `CudaDevice::new` が呼ばれた時点の
+/// `requires_created_stream()` の値で固定し、以後は現在のフラグ値を無視してキャッシュ済みの決定を使う
+/// （`ResolvedStreamKind`。`Created` は 1 本の `Arc<CudaStream>` を保持して共有し、`Legacy` は決定のみを
+/// 記録して毎回 `ctx.default_stream()` を呼ぶ）。これで「この ordinal の `StreamKind` は全プロセスで常に
+/// 1 種類」という不変条件を、直接構築・キャッシュ経由いずれの経路でも、構築順序やフラグの後からの
+/// 切り替えとも独立に保証する（`docs/backend-cuda-graph-step-capture-design.md` §4.1 の「単一ストリーム」
+/// 契約の ordinal 単位への強化）。Legacy 固定後に opt-in を ON にしても `is_capturable_stream() == false`
+/// のままで、`ops.rs::CudaBackendOps::captured_segment_key` の `!is_capturable_stream()` fail-closed 経路
+/// （design doc §4.7）が機能する。
 ///
-/// `internal-diagnostics` feature が有効な間は `StreamKind::Created` 分岐
-/// 自体が到達不能（`new` 冒頭の cfg 分岐コメント参照）のため、本 static・
-/// 直後の [`resolve_stream_kind_for`] も同じ `#[cfg(not(feature =
-/// "internal-diagnostics"))]` で揃える（`--all-features` ビルドで未使用
-/// 扱いになり `-D warnings` を壊すのを避けるため）。
+/// `internal-diagnostics` feature が有効な間は `StreamKind::Created` 分岐自体が到達不能（`new` 冒頭の
+/// cfg 分岐コメント参照）のため、本 static・直後の [`resolve_stream_kind_for`] も同じ
+/// `#[cfg(not(feature = "internal-diagnostics"))]` で揃える（`--all-features` で未使用扱いになり
+/// `-D warnings` を壊すのを避けるため）。
 #[cfg(not(feature = "internal-diagnostics"))]
 static STREAM_KIND_CACHE: OnceLock<Mutex<HashMap<usize, ResolvedStreamKind>>> = OnceLock::new();
 
@@ -110,28 +76,20 @@ static STREAM_KIND_CACHE: OnceLock<Mutex<HashMap<usize, ResolvedStreamKind>>> = 
 #[derive(Clone)]
 enum ResolvedStreamKind {
     Legacy,
-    // Bugbot 指摘対応（PR #1390 再修正・「Cached stream paired with a new
-    // context」）: ストリームだけでなく、それを生成した `CudaContext`
-    // 自身も一緒に保持・共有する。`resolve_stream_kind_for` doc コメント
-    // 「# 対策」節参照。
+    // ストリームだけでなく、それを生成した `CudaContext` 自身も一緒に保持・共有する
+    // （`resolve_stream_kind_for` doc の「# 対策」節参照）。
     Created(Arc<CudaContext>, Arc<CudaStream>),
 }
 
-/// [`STREAM_KIND_CACHE`] 経由で `ordinal` の `(ctx, stream, StreamKind)` を
-/// 解決する。`ctx`（`CudaContext`）自体の生成もこの関数が引き受ける
-/// （Bugbot 指摘対応。PR #1390 再修正。旧稿は呼び出し元が先に
-/// `CudaContext::new(ordinal)` して `&ctx` を渡していたため、`Created`
-/// 決定が既にキャッシュ済みの ordinal に対する 2 回目以降の呼び出しで
-/// 返る `stream`〈1 回目に作った `CudaContext` 由来〉と、呼び出し元が
-/// 新規に作った `ctx`〈今回限りの別 `CudaContext`〉が食い違っていた）。
-/// ordinal が未キャッシュの場合のみ `requires_created` の現在値で決定し
-/// （`Created` なら新規 `CudaContext::new(ordinal)` の上で `new_stream()`
-/// と `disable_event_tracking()` を実行）、以後はキャッシュ済みの決定を
-/// `requires_created` の値に関わらずそのまま返す（sticky。doc コメント
-/// 「# 対策」節参照）。`Created` の場合は `ctx`／`stream` 双方を 1 回目の
-/// `Arc` のまま共有して返す（`Legacy` は `ctx.default_stream()` がどの
-/// `CudaContext` から呼んでも安全な単一 NULL stream のため、`ctx` は
-/// 呼び出しのたびに独立した新規 `CudaContext::new(ordinal)` でよい）。
+/// [`STREAM_KIND_CACHE`] 経由で `ordinal` の `(ctx, stream, StreamKind)` を解決する。
+/// `ctx`（`CudaContext`）自体の生成もこの関数が引き受ける（呼び出し元が先に作った `ctx` では、
+/// `Created` 決定済みの ordinal で返る `stream`〈1 回目の `CudaContext` 由来〉と食い違うため）。
+/// ordinal が未キャッシュの場合のみ `requires_created` の現在値で決定し（`Created` なら新規
+/// `CudaContext::new(ordinal)` の上で `new_stream()` と `disable_event_tracking()` を実行）、以後は
+/// キャッシュ済みの決定を `requires_created` に関わらずそのまま返す（sticky）。`Created` は `ctx`／
+/// `stream` 双方を 1 回目の `Arc` のまま共有し、`Legacy` は `ctx.default_stream()` がどの
+/// `CudaContext` から呼んでも安全な単一 NULL stream のため、呼び出しごとに独立した
+/// `CudaContext::new(ordinal)` でよい。
 ///
 /// # Safety
 ///
@@ -162,12 +120,9 @@ fn resolve_stream_kind_for(
                 let stream = ctx.default_stream();
                 (ctx, stream, StreamKind::Legacy)
             }
-            // Created は 1 回目の呼び出しで作った `CudaContext`／
-            // `CudaStream` をそのまま共有する（Bugbot 指摘対応。
-            // `CudaDevice::new` 呼び出し元コメント参照）: `ctx` を新規に
-            // 作り直すと `device.context()` と `device.stream()` が別々の
-            // `CudaContext` を指してしまい、カーネルロード先（`ctx`）と
-            // 起動先ストリーム（`stream`）の context が食い違う。
+            // Created は 1 回目の呼び出しで作った `CudaContext`／`CudaStream` をそのまま共有する。
+            // `ctx` を新規に作り直すと `device.context()` と `device.stream()` が別々の `CudaContext` を
+            // 指し、カーネルロード先（`ctx`）と起動先ストリーム（`stream`）の context が食い違う。
             ResolvedStreamKind::Created(ctx, stream) => {
                 (Arc::clone(ctx), Arc::clone(stream), StreamKind::Created)
             }
@@ -330,40 +285,23 @@ impl CudaDevice {
             });
         }
 
-        // イシュー #1349: CUDA Graph capture opt-in が最初のデバイス
-        // 初期化より前に設定されている場合のみ、capture 可能な
-        // `new_stream()` を保持する（`StreamKind` doc コメント参照）。
-        // opt-in OFF（既定）では現行どおり `default_stream()`
-        // （legacy NULL stream）のまま、本イシュー導入前と挙動不変。
+        // CUDA Graph capture の opt-in（#1349）が最初のデバイス初期化より前に設定されている場合のみ、
+        // capture 可能な `new_stream()` を保持する（`StreamKind` doc 参照）。opt-in OFF（既定）では
+        // `default_stream()`（legacy NULL stream）のまま。
         //
-        // **`internal-diagnostics` feature が有効な間は常に
-        // `StreamKind::Legacy` に固定する（codex-review P0 再々指摘
-        // 対応。PR #1390）**: 下記 `unsafe { ctx.disable_event_tracking()
-        // }` の安全性根拠は「この `ctx` 上で `CudaDevice` が唯一の
-        // ストリームしか作らない」という本クレート内部の運用契約であり、
-        // `context()`/`stream()` の可視性ゲート（`internal-diagnostics`
-        // feature 有効時のみ `pub`。本ファイル下部 doc コメント参照）
-        // だけでは閉じ切れない。`internal-diagnostics` と graph capture
-        // opt-in は同一プロセス内で同時に有効化できる（CI の `cargo test
-        // --workspace --all-features` が両方を有効化する）ため、その
-        // 組合せ下では利用者が `context().clone().new_stream()` で第 2
-        // の非追跡ストリームを作れてしまい、`ctx` 上でイベント追跡が
-        // 無効化された状態と矛盾する（`AGENTS.md` の unsafe 不変条件
-        // 保証の要件違反）。そこで「イベント追跡を無効化する分岐」と
-        // 「raw context／stream を安全な公開 API として返す分岐」を
-        // **同一ビルドで両立させない**よう、`internal-diagnostics`
-        // feature が有効な間はこの分岐自体を到達不能にする（機構としては
-        // `unsafe { ctx.disable_event_tracking() }` を呼ぶコード自体が
-        // コンパイルされないため、実行時チェックに頼らず型システムの
-        // 外側〈cfg〉で不変条件を保証する）。この場合、graph capture
-        // opt-in が有効でも `stream_kind` は `Legacy` のままとなり、
-        // `ops.rs::CudaBackendOps::captured_segment_key` の
-        // `!is_capturable_stream()` 検査が `BackendError::Unsupported`
-        // を返して fail-closed にフォールバックする（design doc §4.7 の
-        // 既存の「opt-in が最初のデバイス初期化に間に合わなかった」経路
-        // と同じ扱い。`internal-diagnostics` feature は crates.io の
-        // 通常利用者が有効化しない開発者・CI 専用 feature のため、この
-        // フォールバックが本番経路の性能・挙動へ影響することはない）。
+        // **`internal-diagnostics` feature が有効な間は常に `StreamKind::Legacy` に固定する**: 下記
+        // `unsafe { ctx.disable_event_tracking() }` の安全性根拠は「この `ctx` 上で `CudaDevice` が唯一の
+        // ストリームしか作らない」という本クレート内部の運用契約で、`context()`/`stream()` の可視性
+        // ゲートだけでは閉じ切れない。同 feature と graph capture opt-in は同一プロセスで同時に有効化
+        // できる（CI の `--all-features`）ため、その組合せで利用者が `context().clone().new_stream()` で
+        // 第 2 の非追跡ストリームを作れてしまい、イベント追跡無効化の前提と矛盾する（`AGENTS.md` の
+        // unsafe 不変条件の要件違反）。そこで「イベント追跡を無効化する分岐」と「raw context／stream を
+        // 公開 API として返す分岐」を同一ビルドで両立させないよう、同 feature 有効時はこの分岐自体を
+        // cfg で到達不能にする（`unsafe { ctx.disable_event_tracking() }` がコンパイルされない）。
+        // この場合 `stream_kind` は `Legacy` のままで、`ops.rs::CudaBackendOps::captured_segment_key` の
+        // `!is_capturable_stream()` 検査が `BackendError::Unsupported` で fail-closed にフォールバックする
+        // （design doc §4.7）。同 feature は通常利用者が有効化しない開発者・CI 専用のため、本番経路へ
+        // 影響しない。
         #[cfg(feature = "internal-diagnostics")]
         let (ctx, stream, stream_kind) = {
             let ctx = CudaContext::new(ordinal)?;
@@ -371,43 +309,19 @@ impl CudaDevice {
             (ctx, stream, StreamKind::Legacy)
         };
         //
-        // **codex-review P0 再指摘対応（PR #1390 再々修正）・Bugbot 指摘
-        // 対応（PR #1390 再修正。「Cached stream paired with a new
-        // context」）**: `StreamKind` の決定を ordinal ごとに恒久固定
-        // （sticky）する `resolve_stream_kind_for`（本ファイル冒頭の
-        // `STREAM_KIND_CACHE`）を経由する。理由は同関数の doc コメント
-        // 「# 背景」「# 対策」節を参照——公開 `CudaDevice::new` は
-        // `context_cache::cached_device` の構築経路とは独立に何度でも
-        // 呼び出せるため、同一 ordinal に対する複数回の呼び出しの間で
-        // opt-in フラグ（`crate::graph::step_graph_mode()`）が切り替わると、
-        // `Created` ストリームと `Legacy` ストリームが同一 ordinal 上で
-        // 共存しうる。`resolve_stream_kind_for` は ordinal ごとに最初の
-        // 呼び出し時点のフラグ値で `StreamKind` を確定し、以後は現在の
-        // フラグ値を無視してその決定を返すことで、この共存を構造的に防ぐ。
+        // `StreamKind` の決定は ordinal ごとに恒久固定（sticky）する `resolve_stream_kind_for`
+        // （本ファイル冒頭の `STREAM_KIND_CACHE`）を経由する。公開 `CudaDevice::new` は
+        // `context_cache::cached_device` とは独立に何度でも呼べ、同一 ordinal で opt-in フラグ
+        // （`crate::graph::step_graph_mode()`）が切り替わると `Created` と `Legacy` が共存しうるため、
+        // 最初の呼び出し時点のフラグ値で確定し以後は現在値を無視する（同関数 doc の「# 背景」「# 対策」）。
         //
-        // **`ctx` 自体も `resolve_stream_kind_for` から受け取る（Bugbot
-        // 指摘の是正）**: 旧稿は `CudaDevice::new` が呼び出しのたびに
-        // 無条件で新規 `CudaContext::new(ordinal)` を作り、その `ctx` を
-        // 使って `resolve_stream_kind_for` へ渡していた。`StreamKind::
-        // Created` が既にキャッシュ済みの ordinal に対して 2 回目以降の
-        // `CudaDevice::new` を呼ぶと、返る `stream`（1 回目の呼び出しで
-        // 作られた `Arc<CudaStream>`。内部に自身の生成元 `CudaContext` を
-        // 保持する）は 1 回目の `CudaContext` に紐づいたままなのに対し、
-        // `self.ctx` は今回新規に作った別の `CudaContext` になり、
-        // `device.context()` と `device.stream()` が異なる CUDA context を
-        // 指す不整合が生じていた（`gemm_mma_tf32x3.rs::CudaMmaTf32x3Gemm
-        // ::new` 等が `device.context().load_module(ptx)` でカーネルを
-        // 今回の新規 `ctx` へロードしつつ `device.stream().clone()` で
-        // 1 回目の `ctx` に紐づくストリームへ起動する形になり、モジュール
-        // 読み込み先と起動先ストリームの context が食い違ってカーネル
-        // 起動が失敗しうる）。`resolve_stream_kind_for` が `ctx` の生成
-        // 自体も引き受け、`Created` 決定済みの ordinal では 1 回目に
-        // 作った `Arc<CudaContext>` をそのまま共有して返すことで、
-        // `device.context()`／`device.stream()` は常に同一 `CudaContext`
-        // を指す（`Legacy` 決定の ordinal では従来どおり呼び出しのたびに
-        // 独立した `CudaContext::new(ordinal)` を作る。単一の NULL
-        // stream を返す `ctx.default_stream()` は元々どの `ctx` から
-        // 呼んでも安全なため挙動不変）。
+        // `ctx` 自体も `resolve_stream_kind_for` から受け取る。`Created` 決定済みの ordinal で `ctx` を
+        // 新規に作り直すと、`stream`（1 回目の `CudaContext` に紐づく）と `device.context()` が別々の
+        // CUDA context を指し、`gemm_mma_tf32x3.rs::CudaMmaTf32x3Gemm::new` 等がモジュールをロードした先と
+        // 起動先ストリームの context が食い違ってカーネル起動が失敗しうる。`Created` 決定済みでは
+        // 1 回目の `Arc<CudaContext>` を共有して返し、`Legacy` では毎回独立した
+        // `CudaContext::new(ordinal)` を作る（単一の NULL stream を返す `ctx.default_stream()` は
+        // どの `ctx` から呼んでも安全）。
         #[cfg(not(feature = "internal-diagnostics"))]
         let (ctx, stream, stream_kind) = resolve_stream_kind_for(
             ordinal,
@@ -508,59 +422,27 @@ impl CudaDevice {
 
     /// #33/#34 のカーネルロード・起動が使う `CudaContext` 共有ハンドル。
     ///
-    /// **可視性を `internal-diagnostics` feature でゲートし、かつ
-    /// `unsafe { ctx.disable_event_tracking() }` 分岐自体を同 feature
-    /// 下では到達不能にする（codex-review P0 再々指摘対応・PR #1390。
-    /// 旧稿は feature ゲートのみで `internal-diagnostics` と graph
-    /// capture opt-in の同時有効化を防げていなかった）**:
-    /// `crate::graph`（イシュー #1349）が opt-in ON 時この `ctx` 上に
-    /// `disable_event_tracking()` を適用する根拠は「この `CudaDevice`
-    /// はこの `ctx` 上で唯一のストリーム（`self.stream`）しか作らない」
-    /// という**本クレート内部の**運用契約であり、`cudarc` 自身が強制
-    /// する不変条件ではない。`CudaDevice` 自体は本クレート（crates.io
-    /// 公開クレート `fandhe-ai-backend-cuda`）から `pub use` で再公開
-    /// されているため、本メソッドが無条件 `pub` のままだと、クレート外
-    /// の利用者が安全な公開 API の組み合わせだけで `context().clone()`
-    /// → `.new_stream()` と呼んで**この `ctx` 上に第 2 のストリーム**を
-    /// 作れてしまう（`AGENTS.md` の unsafe 不変条件保証の要件に違反）。
-    /// 第 2 ストリームが作られると、イベント追跡を無効化済みの `ctx` の
-    /// 下で 2 本のストリーム間の読み書き順序を保証する手段がなくなり、
-    /// バッファをまたいだ競合が起こりうる。
-    ///
-    /// 単なる可視性ゲートだけでは不十分だった理由: `internal-diagnostics`
-    /// と graph capture opt-in は同一プロセス内で**同時に有効化できる**
-    /// （CI の `cargo test --workspace --all-features` が両方を有効化
-    /// する）。そのため `new`（本ファイル上部）は `internal-diagnostics`
-    /// feature が有効な間は `stream_kind` を常に [`StreamKind::Legacy`]
-    /// に固定し、`disable_event_tracking()` を呼ぶコード自体をコンパイル
-    /// 対象から外す（`new` 内の cfg 分岐コメント参照）。これにより
-    /// 「イベント追跡が無効化された `ctx`」と「raw context／stream を
-    /// 安全な公開 API として返す」の 2 条件が**同一ビルドで両立しない**
-    /// ことが型システムの外側（cfg。コンパイル時）で保証される
-    /// （実行時チェックには依存しない）。この場合 graph capture opt-in
-    /// は事実上無効化され、`ops.rs::CudaBackendOps::captured_segment_key`
-    /// の `!is_capturable_stream()` 検査により `BackendError::
-    /// Unsupported` を返す fail-closed 経路へフォールバックする
-    /// （design doc §4.7）。`internal-diagnostics` は crates.io の通常
-    /// 利用者が有効化しない開発者・CI 専用 feature のため、本番経路
-    /// （同 feature 無効）の性能・挙動には影響しない。
-    ///
-    /// 本クレート自身の実機診断テスト・ベンチ（`tests/`・`examples/`
-    /// 配下。`large_buffer_percall_alloc_ab_1149.rs`・
-    /// `tma_probe_real_device.rs`・`device_attributes_dump.rs` 等）は、
-    /// 上記のとおり opt-in が無効化された状態（`ctx` のイベント追跡は
-    /// 無効化されていない）でのみ `context()`/`stream()` へ直接
-    /// アクセスして driver 属性・pool 状態を読む正当な既存用途を持つ
-    /// （`Cargo.toml` の `internal-diagnostics` feature コメント「内部
-    /// 診断専用ツールの可視性制御」参照）。そのため既定ビルド
-    /// （`internal-diagnostics` feature 無効。crates.io の通常利用者は
-    /// この feature を有効化しない）では `pub(crate)` に絞る一方、同
-    /// feature 有効時（本クレート自身の `tests/`／`examples/` が
-    /// `required-features` 経由でのみ要求する。CI の `cargo test
-    /// --workspace --all-features` は常にこの feature を含む）だけ
-    /// `pub` へ戻す。既定ビルドの公開 API 面からは変わらず除外される
-    /// ため、`AGENTS.md` が要求する不変条件保証は成立する
-    /// （`docs/backend-cuda-graph-step-capture-design.md` §4.1）。
+    /// 可視性を `internal-diagnostics` feature でゲートし、同 feature 下では
+    /// `unsafe { ctx.disable_event_tracking() }` 分岐自体を到達不能にする。
+    /// - 前提: `crate::graph`（#1349）が opt-in ON 時に `disable_event_tracking()` を適用する根拠は
+    ///   「この `CudaDevice` はこの `ctx` 上で唯一のストリーム（`self.stream`）しか作らない」という
+    ///   本クレート内部の運用契約で、`cudarc` が強制する不変条件ではない。`CudaDevice` は公開
+    ///   再エクスポートされるため、本メソッドが無条件 `pub` だと、クレート外の利用者が
+    ///   `context().clone().new_stream()` で第 2 のストリームを作れてしまい（`AGENTS.md` の unsafe
+    ///   不変条件の要件違反）、イベント追跡を無効化済みの `ctx` で 2 本のストリーム間の順序を保証できず、
+    ///   バッファをまたいだ競合が起こりうる。
+    /// - 可視性ゲートだけでは不十分な理由: `internal-diagnostics` と graph capture opt-in は同一プロセス
+    ///   内で同時に有効化できる（CI の `--all-features`）。そのため `new` は同 feature が有効な間は
+    ///   `stream_kind` を常に [`StreamKind::Legacy`] に固定し、`disable_event_tracking()` を呼ぶコード自体を
+    ///   コンパイル対象から外す。「イベント追跡が無効化された `ctx`」と「raw context／stream を安全な
+    ///   公開 API として返す」が同一ビルドで両立しないことを cfg（コンパイル時）で保証する。この場合
+    ///   graph capture opt-in は事実上無効化され、`ops.rs::CudaBackendOps::captured_segment_key` の
+    ///   `!is_capturable_stream()` 検査で `BackendError::Unsupported` を返す fail-closed 経路へ
+    ///   フォールバックする（design doc §4.7）。
+    /// - 利用側: 本クレートの `tests/`・`examples/` の実機診断は、opt-in が無効化された状態でのみ
+    ///   `context()`/`stream()` から driver 属性・pool 状態を読む。そのため既定ビルドでは `pub(crate)` に
+    ///   絞り、同 feature 有効時（`required-features` 経由）だけ `pub` に戻す
+    ///   （`docs/backend-cuda-graph-step-capture-design.md` §4.1）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.ctx
@@ -575,12 +457,9 @@ impl CudaDevice {
 
     /// #33/#34 のカーネル起動・メモリ転送が使う既定ストリーム。
     ///
-    /// `internal-diagnostics` feature によるゲート（codex-review P0
-    /// 再々指摘対応・PR #1390）: [`Self::context`] と同じ理由。本
-    /// feature 有効時は `new` が `stream_kind` を常に
-    /// [`StreamKind::Legacy`] に固定するため、本メソッドが返す
-    /// `&Arc<CudaStream>` は capture 可能な非 legacy ストリームには
-    /// なり得ない。
+    /// `internal-diagnostics` feature によるゲートは [`Self::context`] と同じ理由。本 feature 有効時は
+    /// `new` が `stream_kind` を常に [`StreamKind::Legacy`] に固定するため、本メソッドが返す
+    /// `&Arc<CudaStream>` は capture 可能な非 legacy ストリームにはなり得ない。
     #[cfg(feature = "internal-diagnostics")]
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
@@ -783,11 +662,9 @@ impl DeviceProvider for CudaDeviceProvider {
     }
 
     fn is_available(&self) -> bool {
-        // `device_count() > 0` だけでは「デバイス数は正だが `enumerate` は
-        // コンテキスト初期化失敗等で全滅させ 0 件を返す」という矛盾が
-        // 生じうる（Bugbot #237 指摘 2）。`enumerate` と同じ探索・除外
-        // ロジック（`probe` 成功のみ数える）を通し、実際に選択可能な
-        // デバイスが 1 件以上あることを条件にする。
+        // `device_count() > 0` だけでは「デバイス数は正だが `enumerate` はコンテキスト初期化失敗等で
+        // 全滅させ 0 件を返す」という矛盾が生じうる。`enumerate` と同じ探索・除外ロジック
+        // （`probe` 成功のみ数える）を通し、実際に選択可能なデバイスが 1 件以上あることを条件にする。
         matches!(self.enumerate(), Ok(devices) if !devices.is_empty())
     }
 
@@ -815,11 +692,9 @@ impl DeviceProvider for CudaDeviceProvider {
                 )));
             }
         };
-        // 範囲外 ordinal（不正なリクエスト）と CUDA バックエンド自体が
-        // 利用不可（ドライバ不在等）を呼び出し側が区別できるよう、
-        // `probe` 前に `device_count()` で ordinal を検証する
-        // （Bugbot #237 指摘 1）。`device_count()` 自体の失敗は
-        // ドライバ不在を意味するため `CudaUnavailable` のまま維持する。
+        // 範囲外 ordinal（不正なリクエスト）と CUDA バックエンド自体が利用不可（ドライバ不在等）を
+        // 呼び出し側が区別できるよう、`probe` 前に `device_count()` で ordinal を検証する。
+        // `device_count()` 自体の失敗はドライバ不在を意味するため `CudaUnavailable` のまま維持する。
         let count = match CudaDevice::device_count() {
             Ok(count) => count,
             Err(err) => return Err(BackendError::CudaUnavailable(format!("{err}"))),

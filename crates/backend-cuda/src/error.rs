@@ -65,8 +65,7 @@ pub enum CudaError {
     /// `InvalidShape` の `Display` 実装は "invalid GEMM shape" 接頭辞を
     /// 固定で付けるため、elementwise（`add`／`mul`／`relu`／`exp`／`tanh`）や
     /// bias 長不一致の失敗を `InvalidShape` で表すと `to_string()` 経由の
-    /// エラーマッピングが GEMM 形状エラーと誤表示してしまう
-    /// （codex-review 指摘・イシュー #599 PR #688 レビュー）。GEMM 本体の
+    /// エラーマッピングが GEMM 形状エラーと誤表示してしまう。GEMM 本体の
     /// 形状検証（`m*k`／`k*n` 一致・オーバーフロー等）とは別 variant に
     /// 分離し、`Display` メッセージも専用文言にする。
     InvalidElementwiseShape { detail: String },
@@ -89,8 +88,7 @@ pub enum CudaError {
     /// `validate_tiled_transposed_gemm_dims`（GEMM epilogue 融合転置の
     /// `a.len()==m*k`／`b.len()==k*n` 検証）が対象。転置は GEMM 本体
     /// （`InvalidShape`）でも elementwise／bias（`InvalidElementwiseShape`）
-    /// でもないため、`Display` メッセージの誤表示（Cursor Bugbot 指摘・
-    /// PR #690）を避けて独立 variant に分離する。GEMM epilogue 融合転置
+    /// でもないため、`Display` メッセージの誤表示を避けて独立 variant に分離する。GEMM epilogue 融合転置
     /// （`m`/`n`/`k` を持つ）が `InvalidShape` と紛らわしい構造を持つ点は
     /// 承知のうえで、あくまで転置 API（`transpose.rs`）の検証であることを
     /// 優先し本 variant に統一する。
@@ -119,7 +117,7 @@ pub enum CudaError {
     /// バックエンド固有の上限（カーネル引数型 `int` の範囲〈`i32::MAX`〉
     /// を全軸縮約の `numel`／`chunk_len`／`num_chunks`、単一軸縮約の
     /// `outer`／`axis_len`／`inner` のいずれかが超過）を超過した
-    /// （イシュー #1948。Cursor Bugbot 指摘・PR #2005 の是正）。
+    /// （#1948）。
     /// `InvalidReduceShape`（`reduce.rs::CudaReduce` と共用する形状検証・
     /// `checked_mul` オーバーフロー等の内部契約違反）とは異なり、これは
     /// 有効な形状の巨大テンソルがこのカーネル実装の容量を超えるだけの
@@ -191,17 +189,15 @@ pub enum CudaError {
     /// ElementCountOverflow)` へ写像する——ホスト側検証の失敗であり
     /// `SortSizeLimitExceeded` とは異なりバックエンド固有上限の超過では
     /// ないため）。**`dim_size` が `i32::MAX` を超える場合**は本 variant
-    /// ではなく [`CudaError::SortDimSizeTooLarge`] を使う（PR #1844
-    /// codex-review 指摘の是正: 両者を `InvalidSortShape` へ一括で畳み
-    /// 込むと `ops.rs` 側で `ShapeError::ElementCountOverflow` へ一律
-    /// 写像され、CPU 参照実装（`backend-cpu::sort_topk`）が同じ状況
-    /// （`i32::try_from` 失敗）で返す `ShapeError::IndexRangeOverflow`
-    /// とバックエンド間でエラー variant が食い違う）。
+    /// ではなく [`CudaError::SortDimSizeTooLarge`] を使う（両者を `InvalidSortShape` へ畳み込むと
+    /// `ops.rs` 側で一律 `ShapeError::ElementCountOverflow` に写像され、CPU 参照実装
+    /// （`backend-cpu::sort_topk`）が同じ状況（`i32::try_from` 失敗）で返す
+    /// `ShapeError::IndexRangeOverflow` とバックエンド間でエラー variant が食い違う）。
     InvalidSortShape { detail: String },
 
     /// `sort`／`topk`（`sort.rs::CudaSort`）の起動前検証で `dim_size`
     /// （ソート対象軸の長さ）がカーネル引数型の範囲（`i32::MAX`）を
-    /// 超えた（イシュー #1741・PR #1844 codex-review 指摘の是正）。
+    /// 超えた（#1741）。
     /// `crate::sort_model::SortPrepareError::DimSizeTooLarge` と同一の
     /// 意味論を独立 variant として保持する（`InvalidSortShape` へ畳み
     /// 込まない）。CPU 参照実装（`backend-cpu::sort_topk`）が同じ状況
@@ -242,8 +238,8 @@ pub enum CudaError {
     /// `WMMA_TF32_F32` は `#include <mma.h>`（NVRTC の include パス解決が
     /// 必要）と compute capability 8.0 以降を要求するため、naive/tiled の
     /// 4 カーネル（`#include` を使わず全 compute capability で成立）より
-    /// 失敗しうる環境が広い（レビュー指摘 #62。実機での `<mma.h>` 解決は
-    /// 未検証）。`CudaGemm::new` はこの失敗を `Err` として早期 return せず
+    /// 失敗しうる環境が広い（実機での `<mma.h>` 解決は未検証。#62）。`CudaGemm::new` は
+    /// この失敗を `Err` として早期 return せず
     /// 本 variant の detail として保持し、naive/tiled 4 カーネルの可用性を
     /// 道連れにしない（`gemm.rs::CudaGemm::new` ドキュメンテーションコメント
     /// 参照）。
@@ -267,7 +263,7 @@ pub enum CudaError {
     /// `TiledPipelineFunction`、または `a_dev`/`b_dev`/`c_dev`
     /// （`CudaSlice`）のいずれかが、この `CudaGemm` インスタンスの
     /// `stream`（＝生成元 `CudaDevice`）とは異なる `CudaContext` から
-    /// 生成されたことを表す（codex-review P1・P0 指摘・PR #1071）。
+    /// 生成されたことを表す。
     ///
     /// `compile_tiled_pipeline_variant` は任意の `CudaDevice` からハンドル
     /// を生成でき、`CudaSlice` も任意の `CudaDevice` で確保したものを
@@ -331,8 +327,7 @@ pub enum CudaError {
     /// / `HOME` のいずれからもキャッシュルートを導けない場合（全環境変数
     /// 欠落）、`RUST_AI_CUDA_CACHE_DIR` に空文字列・相対パスが指定された
     /// 場合、または解決結果（3 分岐いずれも）がコンパイル時ワークスペース
-    /// ルート配下に字句上収まる場合（PR #659 codex-review P0 指摘。
-    /// `resolve_cache_root`／`path_lexically_within` 参照）に返る。相対
+    /// ルート配下に字句上収まる場合（`resolve_cache_root`／`path_lexically_within` 参照）に返る。相対
     /// パスを許すとカレントディレクトリ（リポジトリツリー内でありうる）
     /// 配下にキャッシュが作られ、「キャッシュルートはリポジトリツリー外」
     /// 要件（security.md・runner workspace に成果物を残さない方針）に
@@ -439,35 +434,23 @@ pub enum CudaError {
     /// `KernelLaunchFailed` へ落とす。
     LinalgKernelStatusInvalid { detail: String },
 
-    /// `crate::gemm_mma::CudaMmaGemm::launch_f16_pooled`／
-    /// `crate::gemm_mma::CudaMmaGemm::download_f16_pooled`（イシュー
-    /// #1153。`internal-diagnostics` feature 限定の診断専用入口。
-    /// feature 既定 off のため intra-doc link にはしない —
-    /// `cargo doc --workspace --no-deps`〈feature 既定 off〉では
-    /// これらのアイテムが存在せず `rustdoc::broken-intra-doc-links`
-    /// で fail するため。PR #1200 CI 実測・codex-review 指摘対応）に
-    /// 渡された `crate::pool::PooledF16Buffer` が、呼び出し先
-    /// `CudaMmaGemm` インスタンスの `stream`（＝生成元 `CudaDevice`）とは
-    /// 異なる `CudaContext` から確保されたことを表す（codex-review P0
-    /// 指摘。PR #1200 レビュー）。
+    /// `crate::gemm_mma::CudaMmaGemm::launch_f16_pooled`／`download_f16_pooled`（#1153。
+    /// `internal-diagnostics` feature 限定の診断専用入口。既定 feature では存在せず
+    /// `rustdoc::broken-intra-doc-links` で fail するため intra-doc link にしない）に渡された
+    /// `crate::pool::PooledF16Buffer` が、呼び出し先 `CudaMmaGemm` の `stream`（＝生成元
+    /// `CudaDevice`）とは異なる `CudaContext` から確保されたことを表す。
     ///
-    /// `PooledF16Buffer` は不透明な公開ラッパーだが、内部の
-    /// `pool.rs::CudaAllocator`（`context_cache::cached_allocator`
-    /// 経由でプロセスワイドに複数 `CudaContext` 分キャッシュされうる）が
-    /// 確保した任意の `CudaContext` 由来のバッファを safe Rust から
-    /// どの `CudaMmaGemm` インスタンスへも渡せてしまう。複数 GPU・複数
-    /// `CudaContext` 利用時に別 context 由来のバッファを混在させると、
-    /// context 固有のデバイスポインタと本インスタンスの `stream` を
-    /// 混在させた `unsafe` kernel launch／readback に到達し、invalid
-    /// device context・実質的な UB／OOB リスクを招く（`gemm.rs::
-    /// TiledPipelineFunction` 検証・`CudaError::
-    /// TiledPipelineContextMismatch` と同型の脅威モデル・同型の対処。
-    /// `gemm.rs::CudaGemm::launch_tiled_pipeline_f32` ドキュメンテーション
-    /// コメント「バッファ生成元 context の検証」参照）。
+    /// `PooledF16Buffer` は不透明な公開ラッパーだが、内部の `pool.rs::CudaAllocator`
+    /// （`context_cache::cached_allocator` 経由でプロセスワイドに複数 `CudaContext` 分キャッシュされうる）
+    /// が確保した任意の `CudaContext` 由来のバッファを safe Rust からどの `CudaMmaGemm` へも渡せる。
+    /// 別 context のバッファを混在させると、context 固有のデバイスポインタと本インスタンスの `stream` を
+    /// 混在させた `unsafe` kernel launch／readback に到達し、invalid device context・実質的な UB／OOB
+    /// リスクを招く（`gemm.rs::TiledPipelineFunction` 検証・`CudaError::TiledPipelineContextMismatch` と
+    /// 同型の脅威モデル・対処。`gemm.rs::CudaGemm::launch_tiled_pipeline_f32` doc「バッファ生成元 context
+    /// の検証」参照）。
     ///
-    /// `launch_f16_pooled`・`download_f16_pooled` は起動・readback 前に
-    /// `PooledCudaHandle::context()`（`pool.rs`）のポインタ同一性を
-    /// `self.stream.context()` と fail-closed に検証し、不一致ならこの
+    /// `launch_f16_pooled`・`download_f16_pooled` は起動・readback 前に `PooledCudaHandle::context()`
+    /// （`pool.rs`）のポインタ同一性を `self.stream.context()` と fail-closed に検証し、不一致ならこの
     /// variant を返して `unsafe` 呼び出しへ到達させない。
     PooledBufferContextMismatch { detail: String },
 
@@ -489,40 +472,25 @@ pub enum CudaError {
     /// `BackendError::Unsupported` へマップする（`memory.rs` 参照）。
     ManagedMemoryUnsupported { detail: String },
 
-    /// 3×TF32 split-single 経路（`gemm_mma_tf32x3.rs::CudaMmaTf32x3Gemm::
-    /// run_tf32x3`。イシュー #1355）へ渡された A・B のいずれかに
-    /// (1) 非有限値（`NaN`／`±inf`）が含まれていた、または
-    /// (2) 有限値だが TF32（10 bit 仮数）丸めで `±inf` へオーバーフロー
-    /// する値が含まれていたことを表す（codex-review 指摘。PR #1400。
-    /// (2) は PR #1400 スレッド PRRT_kwDOTuUCJc6f01d6 で追加）。
+    /// 3×TF32 split-single 経路（`gemm_mma_tf32x3.rs::CudaMmaTf32x3Gemm::run_tf32x3`。#1355）へ
+    /// 渡された A・B のいずれかに (1) 非有限値（`NaN`／`±inf`）、または (2) 有限値だが TF32（10 bit
+    /// 仮数）丸めで `±inf` へオーバーフローする値が含まれていたことを表す。
     ///
-    /// 本経路は `MMA_TF32X3_SPLIT`（`kernels_mma_tf32x3.rs`）でオペランド
-    /// を `hi = round_tf32(v)`／`lo = round_tf32(v - hi)` の hi/lo 2 語へ
-    /// レジスタ段で分割する。(1) `v` が非有限（`±inf`／`NaN`）の場合、
-    /// または (2) `v` は有限でも仮数の丸め上げが指数へ繰り上がり
-    /// `hi = round_tf32(v)` 自体が `±inf` になる場合（`f32::MAX` 等。
-    /// `gemm_mma_tf32x3.rs::tf32_round_overflows` 参照）、いずれも
-    /// `v - hi` は `inf - inf = NaN` 等の不定形になり `lo` が汚染される
-    /// うえ、その `lo` が有限な相手オペランドと `mma.sync` で乗算される
-    /// 際に `inf * 0 = NaN` のような偽の `NaN` を生みうる（IEEE 754 の
-    /// 仕様上、单一 TF32／FP32 厳密経路が返す `±inf`／有限値と異なり
-    /// 本来非有限であるべきでない要素まで `NaN` に汚染しうるため、
-    /// 単純な `lo=0` 代入では契約を回復できない）。この不整合は
-    /// split-single 近似固有の限界であり GPU 上で安価に補正できないため、
-    /// `run_tf32x3` はカーネル起動前にホスト側で A・B の全要素を
-    /// `f32::is_finite()` 検査に加え `tf32_round_overflows` 検査し、
-    /// いずれかに該当する値が 1 つでもあればこの variant で fail-closed
-    /// に拒否する（CPU・単発 TF32 経路は `±inf` をそのまま返す契約の
-    /// ため、3×TF32 経路のみ明示的に未対応入力として扱う。
-    /// `docs/cuda-tf32x3-split-single-decision.md` 追補）。
+    /// 本経路は `MMA_TF32X3_SPLIT`（`kernels_mma_tf32x3.rs`）でオペランドを `hi = round_tf32(v)`／
+    /// `lo = round_tf32(v - hi)` の 2 語へレジスタ段で分割する。(1)、または (2) の `hi` 自体が `±inf`
+    /// になる場合（`f32::MAX` 等。`gemm_mma_tf32x3.rs::tf32_round_overflows` 参照）、`v - hi` は
+    /// `inf - inf = NaN` 等の不定形になり `lo` が汚染され、有限な相手オペランドとの `mma.sync` で
+    /// `inf * 0 = NaN` のような偽の `NaN` を生みうる（単一 TF32／FP32 厳密経路が返す `±inf`／有限値と
+    /// 異なり、本来非有限でない要素まで汚染しうるため `lo=0` 代入では契約を回復できない）。これは
+    /// split-single 近似固有の限界で GPU 上で安価に補正できないため、`run_tf32x3` はカーネル起動前に
+    /// ホスト側で A・B の全要素を `f32::is_finite()` と `tf32_round_overflows` で検査し、該当が 1 つでも
+    /// あればこの variant で fail-closed に拒否する（CPU・単発 TF32 経路は `±inf` をそのまま返す契約の
+    /// ため、3×TF32 経路のみ未対応入力として扱う。`docs/cuda-tf32x3-split-single-decision.md` 追補）。
     NonFiniteInput { detail: String },
 
     /// 公開低レベル GEMM API（`gemm.rs::CudaGemm::with_driver_call`）が
-    /// `context_cache::begin_driver_call`（CUDA Graph capture 排他制御。
-    /// イシュー #1349）に入場を拒否されたことを表す（codex-review P0
-    /// 指摘対応・PR #1390 是正: `run_naive_f32`／`run_tiled_f32` 等の
-    /// 公開低レベル演算が capture 排他へ一切参加していなかった欠陥への
-    /// 対策）。
+    /// `context_cache::begin_driver_call`（CUDA Graph capture 排他制御。#1349）に入場を拒否された
+    /// ことを表す（`run_naive_f32`／`run_tiled_f32` 等の公開低レベル演算も capture 排他へ参加させるため）。
     ///
     /// `context_cache::begin_driver_call` が返す [`fandhe_ai_tensor_core::
     /// device::BackendError`] の中で本 variant に対応するのは主に
@@ -587,8 +555,7 @@ pub enum CudaError {
     /// `mean`／`var` の長さが `c` と一致（指定時）・`c *
     /// size_of::<f32>() <= isize::MAX`（`n=0, c=usize::MAX` のような
     /// 退化入力での `vec![0.0f32; c]` capacity overflow panic を防ぐ。
-    /// CPU 側 `batch_norm::validate_batch_norm_launch`〈PR #1874
-    /// codex-review P1〉と同じ対策）を起動前に検証する。
+    /// CPU 側 `batch_norm::validate_batch_norm_launch` と同じ対策）を起動前に検証する。
     InvalidBatchNormShape { detail: String },
 
     /// BatchNorm1d／2d の対象サイズがバックエンド固有の上限（`n`・
