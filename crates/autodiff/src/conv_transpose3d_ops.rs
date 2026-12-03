@@ -1,12 +1,11 @@
-//! `conv_transpose3d` の自由関数（`F.conv_transpose3d`／`nn.ConvTranspose3d` 相当。NCDHW 固定。
-//! イシュー #2644・親 #2625「Phase 4」・ルート #2499）。`Var::conv_transpose2d`（#2067）の空間
-//! 3 軸一般化で、新規 `BackendOps` メソッド・新規カーネルは追加しない（既存の `gemm_batched`＋
-//! `col2im3d` フックの合成。設計 `docs/conv-ops-design.md` §15・§16）。
+//! `conv_transpose3d` の自由関数（`F.conv_transpose3d`／`nn.ConvTranspose3d` 相当。NCDHW 固定）。
+//! `Var::conv_transpose2d` の空間 3 軸一般化で、新規 `BackendOps` メソッド・新規カーネルは追加しない
+//! （既存の `gemm_batched`＋`col2im3d` フックの合成。設計 `docs/conv-ops-design.md` §15・§16）。
 //!
-//! **facade 公開状況**: `Var::conv_transpose3d`（本モジュールの自由関数への 1 行委譲）は #2850 で
-//! 公開済み（公開形は `docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1）。モジュール自体は
-//! 再エクスポートしない。autodiff 側の層 struct `nn::ConvTranspose3d` は #3031 で追加済み。facade 側の `Sequential::add_conv_transpose3d` は #3032 で公開済み（`add_max_unpool*` の層化は保留継続）で、
-//! `crates/facade/src/lib.rs` の `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と
+//! **facade 公開状況**: `Var::conv_transpose3d` は本モジュールの自由関数への 1 行委譲（公開形は
+//! `docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1）。モジュール自体は再エクスポートしない。
+//! `nn::ConvTranspose3d` と facade の `Sequential::add_conv_transpose3d` は公開済みで、`add_max_unpool*` の
+//! 層化は保留。`crates/facade/src/lib.rs` の `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と
 //! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定する。
 //!
 //! **経路**: ① 同一 tape・`Conv3dParams`・`output_padding < stride`・出力 shape・bias shape の検査
@@ -19,7 +18,7 @@
 //! **数値契約**: GEMM は forward が `gemm_batched`・VJP が `gemm_batched_fp32_strict`（FMA 契約）、
 //! `col2im3d` は `f64` アキュムレータ契約、bias 勾配は `f64` 逐次和・1 回 downcast
 //! （`.claude/rules/coding-rust.md`）。PyTorch とは総和順が異なるため bit 一致ではなく統一複合判定で
-//! 検証する。activation checkpoint・低精度経路は対象外。高階微分（`create_graph`）はイシュー #3797（決定記録 §38・§59）で対応済み（`create_graph/conv3d.rs`）。
+//! 検証する。activation checkpoint・低精度経路は対象外。高階微分（`create_graph`）は `create_graph/conv3d.rs` が対応する。
 //!
 //! **PyTorch との意図的な差分**: `output_padding >= stride`（各軸）は拒否する（`col2im3d` の P 軸契約。
 //! PyTorch は `max(stride, dilation)` 未満まで許容）。`N = 0` は受理して空出力を返す。

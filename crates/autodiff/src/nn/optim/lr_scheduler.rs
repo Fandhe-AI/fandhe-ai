@@ -1,69 +1,43 @@
 //! 学習率スケジューラの最小セット（constant / step / cosine annealing /
-//! exponential / linear warmup。親イシュー #192・#195・#1745〈親
-//! #1611〉）。
+//! exponential / linear warmup）。
 //!
-//! [`LrScheduler::lr_at`] は `step`（epoch またはイテレーション番号）を
-//! 受け取り学習率を返す **stateless な純関数**として設計する
-//! （呼び出し側で内部状態を持たず毎回同じ step を渡せば同じ値を返す。
+//! [`LrScheduler::lr_at`] は `step`（epoch またはイテレーション番号）を受け取り学習率を返す
+//! **stateless な純関数**として設計する（呼び出し側で内部状態を持たず毎回同じ step を渡せば同じ値を返す。
 //! 決定性・テスト容易性を優先し、optimizer 側の可変状態とは分離する）。
 //!
-//! **唯一の例外**: [`super::reduce_lr_on_plateau::ReduceLrOnPlateau`]
-//! （イシュー #1746）は検証指標の停滞検知のため `patience`／`best`／
-//! `cooldown` の内部可変状態を持つ状態保持型スケジューラであり、この
-//! stateless 契約には当てはまらない。同型は `lr_at(_step)` を「引数を
-//! 無視して現在の学習率を返すだけ」の形で [`LrScheduler`] を実装し、
-//! 状態を進める入口は専用の `step(metric)` に分離する（詳細は同モジュール
-//! 冒頭 doc を参照）。
+//! **唯一の例外**: [`super::reduce_lr_on_plateau::ReduceLrOnPlateau`] は検証指標の停滞検知のため
+//! `patience`／`best`／`cooldown` の内部可変状態を持つ状態保持型スケジューラであり、この stateless 契約には
+//! 当てはまらない。同型は `lr_at(_step)` を「引数を無視して現在の学習率を返すだけ」の形で [`LrScheduler`] を
+//! 実装し、状態を進める入口は専用の `step(metric)` に分離する（詳細は同モジュール冒頭 doc を参照）。
 //!
-//! SGD/AdamW（#193/#194）との結線（`lr_at(step)` の返り値を optimizer
-//! の更新式へ渡す配線）は本モジュールのスコープ外（PR 本文の
-//! 「対象外（out-of-scope）」参照）。呼び出し側が
-//! `let lr = scheduler.lr_at(step);` のように取り出して使う想定。
+//! SGD/AdamW との結線（`lr_at(step)` の返り値を optimizer の更新式へ渡す配線）は本モジュールのスコープ外。
+//! 呼び出し側が `let lr = scheduler.lr_at(step);` のように取り出して使う想定。
 //!
-//! **#1745 で追加した 3 種**（[`CosineAnnealingLr`]・
-//! [`ExponentialLr`]・[`LinearWarmupLr`]）は式ベース（stateless 純
-//! 関数）で表現できる PyTorch 準拠のスケジューラである。状態保持型の
-//! `ReduceLROnPlateau`（loss 履歴に依存）は対象外のまま（親 #1611 の
-//! 兄弟イシュー #1746 が担当）。
+//! [`CosineAnnealingLr`]・[`ExponentialLr`]・[`LinearWarmupLr`] は式ベース（stateless 純関数）で表現できる
+//! PyTorch 準拠のスケジューラである。状態保持型の `ReduceLROnPlateau`（loss 履歴に依存）はこの枠の対象外。
 //!
-//! **#1747 で追加した [`OneCycleLr`]**（PyTorch
-//! `torch.optim.lr_scheduler.OneCycleLR` 相当）は「フェーズ管理を要する」
-//! ため当初は状態保持型として見送っていたが、`new` 構築時にフェーズ
-//! 境界（`end_step`・`start_lr`・`end_lr` の表）を事前計算して保持する
-//! ことで `lr_at` 自体は参照のみの **stateless 純関数**として表現できる
-//! （内部可変状態を持たない。`OneCycleLr` インスタンス自体は不変な
-//! フェーズ表を保持するのみで、他のスケジューラと同じ `LrScheduler`
-//! trait を実装できる）。momentum cycling（`cycle_momentum` 等）は
-//! 対象外（`OneCycleLr` モジュール doc 参照）。`cycle_momentum` 抜きの
-//! lr 系列のみを提供する。
+//! [`OneCycleLr`]（PyTorch `OneCycleLR` 相当）は、`new` 構築時にフェーズ境界（`end_step`・`start_lr`・`end_lr` の表）を
+//! 事前計算して保持することで `lr_at` 自体は参照のみの **stateless 純関数**になる（インスタンスは不変な
+//! フェーズ表を保持するのみ）。momentum cycling（`cycle_momentum` 等）は対象外で、lr 系列のみを提供する
+//! （`OneCycleLr` モジュール doc 参照）。
 //!
-//! **#2176 で追加した 5 種**（[`MultiStepLr`]・
-//! [`CosineAnnealingWarmRestarts`]・[`CyclicLr`]・[`LambdaLr`]・
-//! [`SequentialLr`]）も式ベース（stateless 純関数）で表現できる
-//! PyTorch 準拠のスケジューラである。周期・段階の位置決定はいずれも
-//! 整数演算（`usize`／`u128`）で行い、浮動小数の `floor`／`log` は
-//! 使わない（`CosineAnnealingWarmRestarts` の doc「PyTorch との意図的な
-//! 相違」節参照）。facade（`fandhe_ai::optim`）へはイシュー #2503
-//! （ルート #2499 の一括承認）で純再エクスポート済み
-//! （`docs/autodiff-lr-scheduler-ext-decision.md` §8 参照）。
+//! [`MultiStepLr`]・[`CosineAnnealingWarmRestarts`]・[`CyclicLr`]・[`LambdaLr`]・[`SequentialLr`] も式ベース
+//! （stateless 純関数）の PyTorch 準拠スケジューラである。周期・段階の位置決定はいずれも整数演算
+//! （`usize`／`u128`）で行い、浮動小数の `floor`／`log` は使わない（`CosineAnnealingWarmRestarts` の doc
+//! 「PyTorch との意図的な相違」節参照）。facade（`fandhe_ai::optim`）へは純再エクスポート済み
+//! （`docs/autodiff-lr-scheduler-ext-decision.md` §8）。
 //!
-//! **#2658 で追加した [`SwaLr`]／[`SwaAnneal`]**（PyTorch
-//! `torch.optim.swa_utils.SWALR` 相当）も式ベース（stateless 閉形式）の
-//! スケジューラである。facade 公開は未承認のため保留する
-//! （`docs/autodiff-swa-decision.md` §7）。
+//! [`SwaLr`]／[`SwaAnneal`]（PyTorch `torch.optim.swa_utils.SWALR` 相当）も式ベース（stateless 閉形式）。
+//! facade 公開は未承認のため保留する（`docs/autodiff-swa-decision.md` §7）。
 //!
-//! **#2659 で追加した [`PolynomialLr`]・[`ChainedScheduler`]**
-//! （PyTorch `PolynomialLR`・`ChainedScheduler` 相当）も式ベース
-//! （stateless 閉形式）である。facade 公開は未承認のため保留する
+//! [`PolynomialLr`]・[`ChainedScheduler`]（PyTorch `PolynomialLR`・`ChainedScheduler` 相当）も式ベース
+//! （stateless 閉形式）。facade 公開は未承認のため保留する
 //! （`docs/autodiff-lr-scheduler-poly-chained-decision.md`）。
 //!
-//! いずれも `f64` で中間計算し最後に 1 回だけ `f32` へ downcast する
-//! （`cos`／`powf` の libm 差による ULP 揺れを `f32` 直計算より抑える
-//! 精度方針。bit 同一契約は主張しない。`.claude/rules/coding-rust.md`
-//! の matmul 系 FMA 契約とは独立の軸）。`Op`／`BackendOps`／`Var`
-//! への拡張は行わない（テンソル演算ではなくホスト側の `f32` 純関数の
-//! ため。REQ-9 Tier 1 の「scheduler」行・`docs/compat-api-scope.md`
-//! §1.2 参照）。
+//! いずれも `f64` で中間計算し最後に 1 回だけ `f32` へ downcast する（`cos`／`powf` の libm 差による ULP 揺れを
+//! `f32` 直計算より抑える精度方針。bit 同一契約は主張しない。`.claude/rules/coding-rust.md` の matmul 系 FMA
+//! 契約とは独立の軸）。`Op`／`BackendOps`／`Var` への拡張は行わない（テンソル演算ではなくホスト側の `f32`
+//! 純関数のため。REQ-9 Tier 1 の「scheduler」行・`docs/compat-api-scope.md` §1.2 参照）。
 
 use crate::error::AutodiffError;
 
@@ -401,31 +375,23 @@ struct OneCyclePhase {
 /// PyTorch `torch.optim.lr_scheduler.OneCycleLR` 相当の 1 サイクル
 /// 学習率スケジューラ（Smith, 2018 "Super-Convergence"）。
 ///
-/// `new` 構築時にフェーズ境界（`OneCyclePhase` の列）を事前計算して
-/// 保持するため、[`LrScheduler::lr_at`] 自体は参照のみで完結する
-/// stateless 純関数として実装できる（モジュール冒頭 doc 参照）。
+/// `new` 構築時にフェーズ境界（`OneCyclePhase` の列）を事前計算して保持するため、[`LrScheduler::lr_at`] 自体は
+/// 参照のみで完結する stateless 純関数として実装できる（モジュール冒頭 doc 参照）。
 ///
 /// # 数値仕様（PyTorch `OneCycleLR.__init__`／`get_lr` の再現）
 ///
-/// `initial_lr = max_lr / div_factor`・`min_lr = initial_lr /
-/// final_div_factor` から、2 フェーズ形式（`three_phase=false`）では
-/// `[0, pct_start*total_steps-1]`（`initial_lr → max_lr`）・
-/// `[pct_start*total_steps-1, total_steps-1]`（`max_lr → min_lr`）の
-/// 2 区間、3 フェーズ形式では `max_lr → initial_lr → min_lr` の
-/// 3 区間を作る。各区間内は `anneal_strategy` に従い
-/// コサイン（`start*cos²(πp/2) + end*sin²(πp/2)`。`start`／`end` の
-/// 大きさが極端に異なる設定でも符号付き差分を経由しない桁落ち耐性の
-/// ある重み付き和で補間する。`lr_at` 実装コメント参照）または線形
-/// （`(end-start)*p+start`）で補間する（`p` は区間内の進捗 `[0,1]`）。
+/// `initial_lr = max_lr / div_factor`・`min_lr = initial_lr / final_div_factor` から、2 フェーズ形式
+/// （`three_phase=false`）では `[0, pct_start*total_steps-1]`（`initial_lr → max_lr`）・
+/// `[pct_start*total_steps-1, total_steps-1]`（`max_lr → min_lr`）の 2 区間、3 フェーズ形式では
+/// `max_lr → initial_lr → min_lr` の 3 区間を作る。各区間内は `anneal_strategy` に従いコサイン
+/// （`start*cos²(πp/2) + end*sin²(πp/2)`。`start`／`end` の大きさが極端に異なる設定でも符号付き差分を経由しない
+/// 桁落ち耐性のある重み付き和で補間する）または線形（`(end-start)*p+start`）で補間する（`p` は区間内の進捗 `[0,1]`）。
 ///
 /// # `step >= total_steps` の扱い（PyTorch との意図的な相違）
 ///
-/// PyTorch は `step > total_steps` で `ValueError` を送出する
-/// （`get_lr` が呼ばれるたびに例外を投げうる設計）。[`LrScheduler::
-/// lr_at`] は `Result` を返せない契約（trait 定義）のため、代わりに
-/// `step` を `total_steps - 1` へ clamp し最終フェーズの `end_lr`
-/// （`min_lr`）を返し続ける（panic しない。呼び出し側が学習ループを
-/// 継続しても発散しない安全側の挙動）。
+/// PyTorch は `step > total_steps` で `ValueError` を送出する。[`LrScheduler::lr_at`] は `Result` を返せない契約
+/// （trait 定義）のため、代わりに `step` を `total_steps - 1` へ clamp し最終フェーズの `end_lr`（`min_lr`）を
+/// 返し続ける（panic しない。呼び出し側が学習ループを継続しても発散しない安全側の挙動）。
 pub struct OneCycleLr {
     phases: Vec<OneCyclePhase>,
     anneal_strategy: OneCycleAnneal,
@@ -1094,8 +1060,7 @@ pub enum SwaAnneal {
     Linear,
 }
 
-/// PyTorch `torch.optim.swa_utils.SWALR` 相当（イシュー #2658・親
-/// #2657）: 学習率を `base_lr` から `anneal_epochs` step かけて固定値
+/// PyTorch `torch.optim.swa_utils.SWALR` 相当: 学習率を `base_lr` から `anneal_epochs` step かけて固定値
 /// `swa_lr` へアニーリングし、以降は `swa_lr` に固定する。
 ///
 /// `alpha` を Linear では `t`、Cos では `sin²(π·t/2)`（`t = step /
@@ -1170,8 +1135,7 @@ impl LrScheduler for SwaLr {
     }
 }
 
-/// PyTorch `torch.optim.lr_scheduler.PolynomialLR` 相当（イシュー #2659・
-/// 親 #2657）: `lr(step) = base_lr · (1 − min(step, total_iters) /
+/// PyTorch `torch.optim.lr_scheduler.PolynomialLR` 相当: `lr(step) = base_lr · (1 − min(step, total_iters) /
 /// total_iters)^power`。`total_iters` step かけて多項式で 0 へ減衰し、以降は
 /// 0 を保持する（`power == 0` のみ全 step で `base_lr`）。
 ///
@@ -1245,8 +1209,7 @@ impl LrScheduler for PolynomialLr {
     }
 }
 
-/// PyTorch `torch.optim.lr_scheduler.ChainedScheduler` 相当（イシュー #2659・
-/// 親 #2657）: 複数スケジューラの係数を掛け合わせる。
+/// PyTorch `torch.optim.lr_scheduler.ChainedScheduler` 相当: 複数スケジューラの係数を掛け合わせる。
 ///
 /// `lr(step) = base_lr · Π_i (s_i.lr_at(step) / base_lr)` を `f64` で累積し、
 /// 最後に 1 回だけ `f32` へ落とす（stateless 閉形式）。`LrScheduler` trait は

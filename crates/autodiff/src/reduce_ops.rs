@@ -1,16 +1,11 @@
-//! `prod`・`logsumexp`・`any`・`all`・`norm_p`（p-ノルム）の 5 縮約
-//! （イシュー #2147・親 #2131「5-B 演算」）。
+//! `prod`・`logsumexp`・`any`・`all`・`norm_p`（p-ノルム）の 5 縮約。
 //!
-//! **公開形（イシュー #2514 で承認済み・公開済み）**: `Var` は facade
-//! （`fandhe_ai` クレート）から直接再エクスポートされるため、承認形は
-//! `Var::prod`／`logsumexp`／`any`／`all`／`norm_p` の 1 行委譲メソッド
-//! （`var.rs`）のみで、本モジュール自体は facade から再エクスポートしない
-//! （ルート #2499 の一括承認。`docs/autodiff-reduce-ops-decision.md` §0・§8・§9）。
-//! すり替えは facade の正ガード（`api_surface.rs::
-//! var_reduce_ops_methods_are_thin_delegations` 等）が拒否する。
+//! **公開形**: `Var` は facade（`fandhe_ai` クレート）から直接再エクスポートされるため、承認形は
+//! `Var::prod`／`logsumexp`／`any`／`all`／`norm_p` の 1 行委譲メソッド（`var.rs`）のみで、本モジュール自体は
+//! facade から再エクスポートしない（`docs/autodiff-reduce-ops-decision.md` §0・§8・§9）。すり替えは facade の
+//! 正ガード（`api_surface.rs::var_reduce_ops_methods_are_thin_delegations` 等）が拒否する。
 //!
-//! **PyTorch 相当・出力型**（詳細は `docs/autodiff-reduce-ops-
-//! decision.md` §1 の表を参照）:
+//! **PyTorch 相当・出力型**（詳細は `docs/autodiff-reduce-ops-decision.md` §1 の表を参照）:
 //!
 //! | 演算 | PyTorch 相当 | 出力 | 微分 |
 //! |---|---|---|---|
@@ -20,96 +15,50 @@
 //! | [`all`] | `torch.all` | **f32 の 0.0／1.0 マスク** | 勾配ゼロ |
 //! | [`norm_p`] | `torch.linalg.vector_norm(ord=p)` | f32 | 可 |
 //!
-//! `any`／`all` の **bool 出力版**は `crate::bool_ops`（イシュー #2141）
-//! の対象であり本モジュールの対象外——本モジュールが返すのは既存の
-//! `Var::gt` 等と同じ f32 の 0.0／1.0 マスク（勾配ゼロの tape ノード）。
+//! `any`／`all` の **bool 出力版**は `crate::bool_ops` の対象であり本モジュールの対象外——本モジュールが返すのは
+//! 既存の `Var::gt` 等と同じ f32 の 0.0／1.0 マスク（勾配ゼロの tape ノード）。
 //!
 //! **新規 `Op` の有無**:
-//! - [`prod`]・[`any`]・[`all`] は既存 `Op` の合成のみ（新規 `Op`
-//!   なし）: `prod` は `cumprod（Op::Cumprod）→ narrow（Op::Narrow）→
-//!   squeeze（reshape へ委譲）`、`any`／`all` は `ne（Op::ScalarBinary）
-//!   → max／min（Op::Max／Op::Min）`。
-//! - [`logsumexp`]・[`norm_p`] は専用 `Op`（`crate::tape::Op::
-//!   LogSumExp`／`Op::PNorm`）を追加する。`sum`／`exp`／`log` や
-//!   `max`／`pow`／`sum` の素朴な合成では、全要素が `-inf`（または
-//!   `+inf`）の lane・overflow を起こす `p` で `NaN` が出るため
-//!   （`docs/autodiff-reduce-ops-decision.md` §2.4・§2.5）。
+//! - [`prod`]・[`any`]・[`all`] は既存 `Op` の合成のみ（新規 `Op` なし）: `prod` は
+//!   `cumprod（Op::Cumprod）→ narrow（Op::Narrow）→ squeeze（reshape へ委譲）`、`any`／`all` は
+//!   `ne（Op::ScalarBinary）→ max／min（Op::Max／Op::Min）`。
+//! - [`logsumexp`]・[`norm_p`] は専用 `Op`（`crate::tape::Op::LogSumExp`／`Op::PNorm`）を持つ。`sum`／`exp`／`log` や
+//!   `max`／`pow`／`sum` の素朴な合成では、全要素が `-inf`（または `+inf`）の lane・overflow を起こす `p` で `NaN` が
+//!   出るため（`docs/autodiff-reduce-ops-decision.md` §2.4・§2.5）。
 //!
 //! **数値契約**（詳細は `docs/autodiff-reduce-ops-decision.md` §3）:
-//! - `prod`: `Op::Cumprod`（イシュー #1731）の forward は `f64`
-//!   アキュムレータで計算し 1 回だけ `f32` へ落とすため、零要素を含む
-//!   場合でも正確。VJP は除算を使わない厳密形（排他 prefix 積）。
-//! - `logsumexp`：`m = max(x)`（`f64`。非有限なら安定化シフトを `0` に
-//!   切り替える）→ `Σ exp(x_i − m)` を `f64` で蓄積 → `ln(acc) + m`。
-//! - `norm_p`：`mx = max|x_i|` を括り出す overflow-safe なスケール形
-//!   （`mx · (Σ (|x_i|/mx)^p)^(1/p)`）。
-//! - `any`／`all`：出力値は厳密に `0.0` か `1.0` のみで縮約順序に依存
-//!   しないため 3 バックエンドで **bit 完全一致**する。
+//! - `prod`: `Op::Cumprod` の forward は `f64` アキュムレータで計算し 1 回だけ `f32` へ落とすため、零要素を含む場合でも
+//!   正確。VJP は除算を使わない厳密形（排他 prefix 積）。
+//! - `logsumexp`：`m = max(x)`（`f64`。非有限なら安定化シフトを `0` に切り替える）→ `Σ exp(x_i − m)` を `f64` で
+//!   蓄積 → `ln(acc) + m`。
+//! - `norm_p`：`mx = max|x_i|` を括り出す overflow-safe なスケール形（`mx · (Σ (|x_i|/mx)^p)^(1/p)`）。
+//! - `any`／`all`：出力値は厳密に `0.0` か `1.0` のみで縮約順序に依存しないため 3 バックエンドで **bit 完全一致**する。
 //!
 //! **PyTorch との差分**（`docs/autodiff-reduce-ops-decision.md` §4）:
-//! - `logsumexp` の `y == -inf`（縮約対象が全て `-inf`）lane の勾配は
-//!   `0`（PyTorch は `NaN`）。`NaN` 勾配で学習を汚染しない安全側の判断。
-//! - `norm_p` の `p` は有限かつ正のみ許容（`0`／負／`±inf`／`NaN` は
-//!   `AutodiffError::InvalidArgument`）。PyTorch は `inf`／`0`／負の
-//!   `p` も受け付けるが、inf ノルムの勾配分配方式が本リポでは未定
-//!   （`Var::max` の先勝ち VJP のみ・均等分配は別イシュー）のため見送る。
+//! - `logsumexp` の `y == -inf`（縮約対象が全て `-inf`）lane の勾配は `0`（PyTorch は `NaN`）。`NaN` 勾配で学習を
+//!   汚染しない安全側の判断。
+//! - `norm_p` の `p` は有限かつ正のみ許容（`0`／負／`±inf`／`NaN` は `AutodiffError::InvalidArgument`）。PyTorch は
+//!   `inf`／`0`／負の `p` も受け付けるが、inf ノルムの勾配分配方式が本リポでは未定（`Var::max` の先勝ち VJP のみ・
+//!   均等分配は別イシュー）のため見送る。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: `prod` の
-//! 空縮約（`n == 0`）は単位元 `1.0` を `narrow` 呼び出し前に返す
-//! （`narrow(n-1)` の underflow 回避）。`any`／`all` の空縮約は
-//! `max`／`min` が単位元を持たずエラーになるため、`any(∅) = 0.0`・
-//! `all(∅) = 1.0` を明示的に返す（PyTorch と同じ規約）。いずれも
-//! `x`（`any`／`all` は `x.ne(&zero)`）への計算グラフ依存を保った
-//! `empty_reduce_identity`（`x.sum(dim)` の単位元 `0.0` 契約 +
-//! 定数バイアス加算）で構築し、`x` から独立した定数葉としては返さない
-//! （codex-review P2 是正・PR #2263。対応前は `push_leaf` による独立葉
-//! 登録で `x` への逆伝播経路が失われていた）。`norm_p` の `p` は
-//! 有限性・正値を dispatch 前に検査する（`nn/norm.rs::validate_eps`
-//! と同じ fail-closed 規律）。本番経路で `unwrap()`／`expect()` は
-//! 使わない。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: `prod` の空縮約（`n == 0`）は単位元 `1.0` を `narrow` 呼び出し前に
+//! 返す（`narrow(n-1)` の underflow 回避）。`any`／`all` の空縮約は `max`／`min` が単位元を持たずエラーになるため、
+//! `any(∅) = 0.0`・`all(∅) = 1.0` を明示的に返す（PyTorch と同じ規約）。いずれも `x`（`any`／`all` は `x.ne(&zero)`）への
+//! 計算グラフ依存を保った `empty_reduce_identity`（`x.sum(dim)` の単位元 `0.0` 契約 + 定数バイアス加算）で構築し、
+//! `x` から独立した定数葉としては返さない（`x` への逆伝播経路を保つため）。`norm_p` の `p` は有限性・正値を dispatch 前に
+//! 検査する（`nn/norm.rs::validate_eps` と同じ fail-closed 規律）。本番経路で `unwrap()`／`expect()` は使わない。
 //!
-//! **確保前のバイト数上限検査は全公開入口の冒頭で一律に行う契約
-//! （codex-review P1 是正・累計 3 段階・イシュー #2147・PR #2263）**:
-//! 唯一の共有ヘルパ `ensure_alloc_fits_f32`（本ファイル内 `fn`）が
-//! `checked_bytes_for::<f32>`（`crate::bool_ops`）で入力 shape・
-//! `out_shape`（既に求まっている場合）の要素数積の `usize`
-//! オーバーフロー・`Vec` allocation 上限（`isize::MAX` バイト）超過を
-//! 検査する。[`prod`]・[`logsumexp`]・[`any`]・[`all`]・[`norm_p`] の
-//! 全 5 入口は、**あらゆる分岐（空縮約・`p` の特殊化・`dim` の有無・
-//! `Unsupported` フォールバック）や合成演算・実体化（`contiguous`／
-//! `cumprod`／`ne`／`materialize_one`／既存 API への委譲）よりも前**に
-//! 本ヘルパを呼ぶ（各関数 doc「確保前のバイト数上限検査」参照）。
-//!
-//! 是正の経緯（3 段階。各段の詳細は各関数 doc・
-//! `docs/autodiff-reduce-ops-decision.md` §2.2〜§2.5）:
-//! 1. 初版は `out_shape.iter().product()` と `vec![...; numel]` を
-//!    無検査で実行しており、例えば shape `[0, usize::MAX]` を
-//!    `dim=Some(0)` で縮約すると capacity overflow で panic しえた
-//!    （是正: 空縮約分岐に `checked_bytes_for` を追加）。
-//! 2. `logsumexp`／`norm_p` は非空縮約（`n != 0`）でも `x` が小さな
-//!    ストレージを巨大な shape へ broadcast した view であれば
-//!    `outer`／`inner`（broadcast 側の次元）が巨大になりうるため、
-//!    `materialize_one` の入力実体化（`gather_elements`／
-//!    `dense_vec`）・`BackendOps::logsumexp`／`vector_norm_p`
-//!    （`backend-cpu::reduction::axis_reduce_logsumexp`／
-//!    `axis_reduce_vector_norm_p` の `.collect()`）・そのフォールバック
-//!    （`eval::logsumexp_along`／`vector_norm_p_along` の
-//!    `vec![0f32; outer * inner]`）のいずれも未検査だった（是正:
-//!    dispatch 前に入力 shape・`out_shape` の両方を検査）。
-//! 3. 棚卸しの結果、`prod`／`any`／`all` は空縮約分岐でしか検査して
-//!    おらず非空縮約（`contiguous`／`cumprod`／`ne` の実体化）が未検査
-//!    のまま残っていた。加えて `norm_p` は `p ∈ {1.0, 2.0}` の委譲判定
-//!    （`Var::norm_l1`／`norm_l2` への委譲）が検査より前にあり、委譲先
-//!    が独自に確保前検査を持たない場合は本関数の検査を迂回していた
-//!    （是正: 共有ヘルパ `ensure_alloc_fits_f32` を導入し、全 5 入口
-//!    の冒頭・全分岐より前に呼ぶ形へ統一。codex-review 新規指摘 2 件・
-//!    PR #2263）。**2026-09-27 追記（イシュー #2287）**: 上記「委譲先が
-//!    独自に確保前検査を持たない場合」の委譲先自体（`Var::norm`。
-//!    `norm_l1`／`norm_l2` の共通実装）も、入口で `checked_bytes_for`
-//!    による確保前検査を持つよう是正済み。これにより `norm_p` の
-//!    `ensure_alloc_fits_f32`（多層防御として維持）を経由しない
-//!    直接呼び出し（`x.norm_l1(dim)`／`x.norm_l2(dim)`）も、単独で
-//!    巨大 broadcast view を fail-closed に拒否する。
+//! **確保前のバイト数上限検査は全公開入口の冒頭で一律に行う契約**: 唯一の共有ヘルパ `ensure_alloc_fits_f32`
+//! （本ファイル内 `fn`）が `checked_bytes_for::<f32>`（`crate::bool_ops`）で入力 shape・`out_shape`（既に求まっている
+//! 場合）の要素数積の `usize` オーバーフロー・`Vec` allocation 上限（`isize::MAX` バイト）超過を検査する。
+//! [`prod`]・[`logsumexp`]・[`any`]・[`all`]・[`norm_p`] の全 5 入口は、**あらゆる分岐（空縮約・`p` の特殊化・`dim` の
+//! 有無・`Unsupported` フォールバック）や合成演算・実体化（`contiguous`／`cumprod`／`ne`／`materialize_one`／既存 API への
+//! 委譲）よりも前**に本ヘルパを呼ぶ（各関数 doc「確保前のバイト数上限検査」参照。詳細は
+//! `docs/autodiff-reduce-ops-decision.md` §2.2〜§2.5）。理由: `x` が小さなストレージを巨大な shape へ broadcast した
+//! view の場合、空縮約分岐だけの検査や `norm_p` の `p ∈ {1.0, 2.0}` 委譲後の検査では、実体化（`gather_elements`／
+//! `dense_vec`／`contiguous`／`cumprod`／`ne`）・`BackendOps::logsumexp`／`vector_norm_p` とそのフォールバック
+//! （`eval::logsumexp_along`／`vector_norm_p_along`）の確保を守れない。委譲先 `Var::norm`（`norm_l1`／`norm_l2` の共通実装）も
+//! 入口で `checked_bytes_for` による確保前検査を持ち、`norm_p` の検査と 2 重防御になっている。
 
 use fandhe_ai_tensor_core::{BackendError, Tensor, reduce_out_shape};
 
@@ -128,35 +77,21 @@ fn reduce_axis_len(shape: &[usize], dim: Option<usize>) -> usize {
     }
 }
 
-/// 本モジュールの全公開入口（[`prod`]・[`logsumexp`]・[`any`]・
-/// [`all`]・[`norm_p`]）が冒頭で呼ぶ、唯一の確保前バイト数上限検査
-/// ヘルパ（codex-review P1 是正 3・イシュー #2147・PR #2263）。
+/// 本モジュールの全公開入口（[`prod`]・[`logsumexp`]・[`any`]・[`all`]・[`norm_p`]）が冒頭で呼ぶ、唯一の確保前
+/// バイト数上限検査ヘルパ。
 ///
-/// `input_shape`（`x` の shape。`materialize_one`／`contiguous`／`ne`
-/// など、入力を実体化するあらゆる経路が確保しうる最大サイズ）を
-/// `checked_bytes_for::<f32>` で検査し、`out_shape` が既に求まって
-/// いる場合（`reduce_out_shape` は shape 演算のみで確保を行わないため
-/// 常に先に呼べる）は出力側も併せて検査する。
+/// `input_shape`（`x` の shape。`materialize_one`／`contiguous`／`ne` など、入力を実体化するあらゆる経路が確保しうる
+/// 最大サイズ）を `checked_bytes_for::<f32>` で検査し、`out_shape` が既に求まっている場合（`reduce_out_shape` は
+/// shape 演算のみで確保を行わないため常に先に呼べる）は出力側も併せて検査する。
 ///
-/// **呼び出し規律**: 各 `pub fn` は、空縮約分岐・`p` の特殊化
-/// （`norm_p` の `p ∈ {1.0, 2.0}` 委譲）・`dim` の有無・
-/// `Unsupported` フォールバックのいずれの分岐にも入る前、かつ
-/// `contiguous`／`cumprod`／`ne`／`materialize_one`／既存 API への
-/// 委譲（`norm_l1`／`norm_l2`）のいずれの実体化よりも前に本関数を
-/// 呼ぶ（モジュール doc「確保前のバイト数上限検査」参照。対応前は
-/// `prod`／`any`／`all` が空縮約分岐でしか検査しておらず、非空縮約で
-/// `contiguous`／`cumprod`／`ne` が無検査に確保していた。`norm_p` は
-/// `p ∈ {1.0, 2.0}` の委譲が検査より前にあり、委譲先
-/// `Var::norm_l1`／`norm_l2`〈本 PR の差分外の既存経路〉が
-/// 確保前検査を欠いていた場合に迂回されていた。codex-review 新規
-/// 指摘 2 件・PR #2263。**委譲先自体は #2287 で入口検査を持つよう
-/// 是正済み**）。
+/// **呼び出し規律**: 各 `pub fn` は、空縮約分岐・`p` の特殊化（`norm_p` の `p ∈ {1.0, 2.0}` 委譲）・`dim` の有無・
+/// `Unsupported` フォールバックのいずれの分岐にも入る前、かつ `contiguous`／`cumprod`／`ne`／`materialize_one`／
+/// 既存 API への委譲（`norm_l1`／`norm_l2`）のいずれの実体化よりも前に本関数を呼ぶ（モジュール doc「確保前の
+/// バイト数上限検査」参照）。
 ///
-/// `prod` の `dim=None` 経路（`reshape([n])` → `cumprod(0)`）・
-/// `Some(axis)` 経路（`cumprod(axis)`）はいずれも入力と同じ要素数の
-/// 中間 shape しか作らないため、`input_shape` の検査のみで
-/// `contiguous`／`cumprod` の確保も守られる（中間 shape が入力より
-/// 大きくなる経路は本モジュールに存在しない）。
+/// `prod` の `dim=None` 経路（`reshape([n])` → `cumprod(0)`）・`Some(axis)` 経路（`cumprod(axis)`）はいずれも入力と
+/// 同じ要素数の中間 shape しか作らないため、`input_shape` の検査のみで `contiguous`／`cumprod` の確保も守られる
+/// （中間 shape が入力より大きくなる経路は本モジュールに存在しない）。
 fn ensure_alloc_fits_f32(
     input_shape: &[usize],
     out_shape: Option<&[usize]>,
@@ -203,32 +138,24 @@ fn materialize_one<'t>(x: &Var<'t>) -> Result<Tensor<f32>, AutodiffError> {
     Ok(materialize_fallible(&nodes, ops, x.node_id())?.clone())
 }
 
-/// [`prod`]／[`any`]／[`all`] の空縮約（`n == 0`）分岐が共通で使う、
-/// `x`（または `x` から合成した中間 `Var`。`any`／`all` は `x.ne(&zero)`
-/// を渡す）への計算グラフ依存を保ったまま単位元を返すヘルパー
-/// （codex-review P2 是正・イシュー #2147・PR #2263）。
+/// [`prod`]／[`any`]／[`all`] の空縮約（`n == 0`）分岐が共通で使う、`x`（または `x` から合成した中間 `Var`。
+/// `any`／`all` は `x.ne(&zero)` を渡す）への計算グラフ依存を保ったまま単位元を返すヘルパー。
 ///
-/// `Var::sum`（`Op::Sum`）は縮約対象要素数 0 のとき単位元 `0.0` を
-/// 返す既存契約を持つ（`backend-cpu::reduction::sum` モジュール doc
-/// 「空縮約の意味論」。NumPy 互換）ため、`base.sum(dim)` がそのまま
-/// `0.0` の定数を `out_shape` で返す。`bias`（`prod`／`all` は
-/// `1.0`・`any` は `0.0`）を加算して求める単位元へ揃える。
+/// `Var::sum`（`Op::Sum`）は縮約対象要素数 0 のとき単位元 `0.0` を返す既存契約を持つ
+/// （`backend-cpu::reduction::sum` モジュール doc「空縮約の意味論」。NumPy 互換）ため、`base.sum(dim)` がそのまま
+/// `0.0` の定数を `out_shape` で返す。`bias`（`prod`／`all` は `1.0`・`any` は `0.0`）を加算して求める単位元へ
+/// 揃える。
 ///
-/// `Op::Sum` の VJP（`grad.rs::unreduce_broadcast`）が `input` へ
-/// shape 相応（縮約対象軸が 0 長のため要素数 0）の勾配を記録するため、
-/// 対応前の `push_leaf` による独立葉登録と異なり `base`（ひいては
-/// `x`）への逆伝播経路が保たれる。`any`／`all` は `base` が
-/// `x.ne(&zero)` であるため、`ne` の VJP（常にゼロを返す。
-/// `ScalarBinaryOp::Ne` の契約）を経由して非空の `any`／`all` と同じ
-/// 「勾配ゼロだが経路は保持」の形になる。
+/// `Op::Sum` の VJP（`grad.rs::unreduce_broadcast`）が `input` へ shape 相応（縮約対象軸が 0 長のため要素数 0）の
+/// 勾配を記録するため、独立葉（`push_leaf`）と異なり `base`（ひいては `x`）への逆伝播経路が保たれる。
+/// `any`／`all` は `base` が `x.ne(&zero)` であるため、`ne` の VJP（常にゼロを返す。`ScalarBinaryOp::Ne` の契約）を
+/// 経由して非空の `any`／`all` と同じ「勾配ゼロだが経路は保持」の形になる。
 ///
-/// **事前条件（呼び出し元が満たす）**: `ensure_alloc_fits_f32`
-/// （`out_shape` を含む）で確保前検証済みであること。`base.sum(dim)`
-/// 内部の `Vec` 確保（`backend-cpu::reduction::axis_reduce_sum` の
-/// `(0..total_out).into_par_iter().collect()`）はそれ自体は無検査の
-/// ため、呼び出し元が事前に境界検査を通す規律に依存する。呼び出し元
-/// （[`prod`]・[`any`]・[`all`]）は各関数冒頭で `ensure_alloc_fits_f32`
-/// を呼ぶため、この事前条件は分岐に依らず常に満たされる。
+/// **事前条件（呼び出し元が満たす）**: `ensure_alloc_fits_f32`（`out_shape` を含む）で確保前検証済みであること。
+/// `base.sum(dim)` 内部の `Vec` 確保（`backend-cpu::reduction::axis_reduce_sum` の
+/// `(0..total_out).into_par_iter().collect()`）はそれ自体は無検査のため、呼び出し元が事前に境界検査を通す規律に
+/// 依存する。呼び出し元（[`prod`]・[`any`]・[`all`]）は各関数冒頭で `ensure_alloc_fits_f32` を呼ぶため、この
+/// 事前条件は分岐に依らず常に満たされる。
 fn empty_reduce_identity<'t>(
     base: &Var<'t>,
     dim: Option<usize>,
@@ -243,30 +170,21 @@ fn empty_reduce_identity<'t>(
     summed.add(&Var::from_raw(base.tape(), bias_id))
 }
 
-/// 縮約対象の要素数 `n` に沿った累積積（`torch.prod` 相当。イシュー
-/// #2147）。`dim: None` は全軸縮約（先に `reshape([numel])` してから
-/// `cumprod(0)` を取る）。
+/// 縮約対象の要素数 `n` に沿った累積積（`torch.prod` 相当）。`dim: None` は全軸縮約（先に `reshape([numel])` して
+/// から `cumprod(0)` を取る）。
 ///
-/// `Var::cumprod`（`Op::Cumprod`。イシュー #1731）の forward は `f64`
-/// アキュムレータで計算し 1 回だけ `f32` へ落とすため、零要素を含む
-/// 入力でも正確。VJP は除算を使わない厳密形（排他 prefix 積 ×
-/// 後ろ向き Horner 型再帰）のため、零要素が 0 個・1 個・2 個以上の
-/// いずれでも正しい。
+/// `Var::cumprod`（`Op::Cumprod`）の forward は `f64` アキュムレータで計算し 1 回だけ `f32` へ落とすため、零要素を
+/// 含む入力でも正確。VJP は除算を使わない厳密形（排他 prefix 積 × 後ろ向き Horner 型再帰）のため、零要素が
+/// 0 個・1 個・2 個以上のいずれでも正しい。
 ///
-/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`。codex-review
-/// P1 是正・イシュー #2147・PR #2263）**: 空縮約（`n == 0`）に限らず
-/// 非空縮約でも `x` が小さなストレージを巨大な shape へ broadcast した
-/// view であれば `contiguous()`／`cumprod` が入力 shape 相応の巨大な
-/// `Vec` を無検査に確保しうる（対応前は空縮約分岐でしか検査しておらず
-/// 非空縮約が未検査のまま残っていた。codex-review 新規指摘・PR
-/// #2263）。関数冒頭で入力 shape・`out_shape` の双方を検査し、要素数積
-/// の `usize` オーバーフロー・`Vec` allocation 上限〈`isize::MAX`
-/// バイト〉超過のいずれも型付きエラーで拒否する（本番経路 panic 禁止
-/// 規約 `.claude/rules/coding-rust.md`）。
+/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`）**: 空縮約（`n == 0`）に限らず非空縮約でも `x` が小さな
+/// ストレージを巨大な shape へ broadcast した view であれば `contiguous()`／`cumprod` が入力 shape 相応の巨大な
+/// `Vec` を無検査に確保しうる。関数冒頭で入力 shape・`out_shape` の双方を検査し、要素数積の `usize`
+/// オーバーフロー・`Vec` allocation 上限〈`isize::MAX` バイト〉超過のいずれも型付きエラーで拒否する
+/// （本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`）。
 ///
-/// **空縮約（`n == 0`）は単位元 `1.0`**（PyTorch と同じ）を、`x` への
-/// 計算グラフ依存を保ったまま返す（`empty_reduce_identity`。
-/// `narrow(n-1)` の underflow を避けるため合成より前に分岐する）。
+/// **空縮約（`n == 0`）は単位元 `1.0`**（PyTorch と同じ）を、`x` への計算グラフ依存を保ったまま返す
+/// （`empty_reduce_identity`。`narrow(n-1)` の underflow を避けるため合成より前に分岐する）。
 pub fn prod<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let out_shape = reduce_out_shape(&shape, dim)?;
@@ -304,31 +222,22 @@ pub fn prod<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffErro
     }
 }
 
-/// log-sum-exp（`torch.logsumexp(dim)` 相当。イシュー #2147）。
-/// `dim: None` は全軸縮約（スカラー）。専用 `Op::LogSumExp`
-/// （`crate::tape::Op`）を直接構築する（`Var::norm`〈`var.rs`〉と同じ
-/// フォールバック契約: `BackendOps::logsumexp` → `Unsupported` の
-/// ときのみ `eval::logsumexp_along` へ切り替える）。
+/// log-sum-exp（`torch.logsumexp(dim)` 相当）。`dim: None` は全軸縮約（スカラー）。専用 `Op::LogSumExp`
+/// （`crate::tape::Op`）を直接構築する（`Var::norm`〈`var.rs`〉と同じフォールバック契約:
+/// `BackendOps::logsumexp` → `Unsupported` のときのみ `eval::logsumexp_along` へ切り替える）。
 ///
 /// **空縮約（`n == 0`）は [`AutodiffError::InvalidArgument`]**
 /// （`-inf` を黙って返さない安全側の判断。`Var::norm` と同じ方針）。
 ///
-/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`。codex-review
-/// P1 是正・イシュー #2147・PR #2263）**: `x` が小さなストレージを
-/// 巨大な shape へ broadcast した view の場合、`materialize_one`
-/// （`BackendOps::logsumexp` → `Unsupported` 時の
-/// `eval::logsumexp_along` フォールバックを含む）や
-/// `backend-cpu::reduction::logsumexp`（`axis_reduce_logsumexp`・
-/// `gather_elements`）が要素数積・出力 shape から確保する `Vec` の
-/// バイト数は、`n == 0` チェックだけでは検出できない（`n != 0` でも
-/// `outer`／`inner` の broadcast 次元が巨大なら overflow しうる）。
-/// `ensure_alloc_fits_f32` を関数冒頭（`n == 0` 判定より前）で呼び、
-/// 入力 shape（`gather_elements`／`dense_vec` が実体化する側）・
-/// `out_shape`（`axis_reduce_logsumexp`／`eval::logsumexp_along` の
-/// `vec![0f32; outer * inner]` が確保する側）の両方を確保前に検査し、
-/// `eval.rs` モジュール契約（「shape が既に整合していることを前提とし
-/// `ShapeError` を返さない」）を保ったまま、本関数（呼び出し元）側で
-/// `Result` として拒否する。
+/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`）**: `x` が小さなストレージを巨大な shape へ broadcast した
+/// view の場合、`materialize_one`（`BackendOps::logsumexp` → `Unsupported` 時の `eval::logsumexp_along`
+/// フォールバックを含む）や `backend-cpu::reduction::logsumexp`（`axis_reduce_logsumexp`・`gather_elements`）が
+/// 要素数積・出力 shape から確保する `Vec` のバイト数は、`n == 0` チェックだけでは検出できない（`n != 0` でも
+/// `outer`／`inner` の broadcast 次元が巨大なら overflow しうる）。`ensure_alloc_fits_f32` を関数冒頭
+/// （`n == 0` 判定より前）で呼び、入力 shape（`gather_elements`／`dense_vec` が実体化する側）・`out_shape`
+/// （`axis_reduce_logsumexp`／`eval::logsumexp_along` の `vec![0f32; outer * inner]` が確保する側）の両方を
+/// 確保前に検査し、`eval.rs` モジュール契約（「shape が既に整合していることを前提とし `ShapeError` を返さない」）を
+/// 保ったまま、本関数（呼び出し元）側で `Result` として拒否する。
 pub fn logsumexp<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let out_shape = reduce_out_shape(&shape, dim)?;
@@ -358,30 +267,21 @@ pub fn logsumexp<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, Autodif
     Ok(Var::from_raw(x.tape(), id))
 }
 
-/// `dim` 軸のいずれかが非ゼロなら `1.0`、それ以外は `0.0`（`torch.any`
-/// 相当。イシュー #2147）。**出力は f32 の 0.0／1.0 マスク**（bool 版は
-/// `crate::bool_ops` の対象。モジュール doc 参照）。`NaN != 0` は真の
-/// ため `NaN` は真として扱う（PyTorch と一致）。`-0.0` は偽。
+/// `dim` 軸のいずれかが非ゼロなら `1.0`、それ以外は `0.0`（`torch.any` 相当）。**出力は f32 の 0.0／1.0
+/// マスク**（bool 版は `crate::bool_ops` の対象。モジュール doc 参照）。`NaN != 0` は真のため `NaN` は真として
+/// 扱う（PyTorch と一致）。`-0.0` は偽。
 ///
-/// `x.ne(&zero) → max(dim)` の合成（新規 `Op` なし）。出力値は厳密に
-/// `0.0`／`1.0` のみのため 3 バックエンドで bit 完全一致する。勾配は
-/// `ne`（`ScalarBinaryOp::Ne`）の VJP がゼロを返すため、合成しただけで
-/// 自動的に勾配ゼロの tape ノードになる。
+/// `x.ne(&zero) → max(dim)` の合成（新規 `Op` なし）。出力値は厳密に `0.0`／`1.0` のみのため 3 バックエンドで
+/// bit 完全一致する。勾配は `ne`（`ScalarBinaryOp::Ne`）の VJP がゼロを返すため、合成しただけで自動的に勾配ゼロの
+/// tape ノードになる。
 ///
-/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`。`prod` と同じ
-/// codex-review P1 是正・イシュー #2147・PR #2263）**: 空縮約
-/// （`n == 0`）に限らず非空縮約でも、`x` が小さなストレージを巨大な
-/// shape へ broadcast した view であれば `x.ne(&zero)` が入力 shape
-/// 相応の `Vec` を無検査に確保しうる（対応前は空縮約分岐でしか検査
-/// しておらず非空縮約が未検査のまま残っていた。codex-review 新規
-/// 指摘・PR #2263）。関数冒頭で入力 shape・`out_shape` の双方を検査
-/// する。
+/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`。`prod` と同じ）**: 空縮約（`n == 0`）に限らず非空縮約でも、
+/// `x` が小さなストレージを巨大な shape へ broadcast した view であれば `x.ne(&zero)` が入力 shape 相応の `Vec` を
+/// 無検査に確保しうる。関数冒頭で入力 shape・`out_shape` の双方を検査する。
 ///
-/// **空縮約（`n == 0`）は `0.0`**（PyTorch と同じ。`max` は単位元を
-/// 持たずエラーになるため合成できず、`x.ne(&zero)` を `sum(dim)` へ
-/// 通した単位元（`empty_reduce_identity`）で代替する。空縮約軸の
-/// `sum` は `0.0` を返す契約〈モジュール doc「空縮約の意味論」〉の
-/// ため、`max`/`min` の代わりに使っても値は変わらない）。
+/// **空縮約（`n == 0`）は `0.0`**（PyTorch と同じ。`max` は単位元を持たずエラーになるため合成できず、
+/// `x.ne(&zero)` を `sum(dim)` へ通した単位元（`empty_reduce_identity`）で代替する。空縮約軸の `sum` は `0.0` を
+/// 返す契約〈モジュール doc「空縮約の意味論」〉のため、`max`/`min` の代わりに使っても値は変わらない）。
 pub fn any<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let out_shape = reduce_out_shape(&shape, dim)?;
@@ -419,38 +319,21 @@ pub fn all<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffError
     x.ne(&zero)?.min(dim)
 }
 
-/// p-ノルム（`torch.linalg.vector_norm(ord=p)` 相当。イシュー #2147）。
-/// `dim: None` は全軸縮約（スカラー）。
+/// p-ノルム（`torch.linalg.vector_norm(ord=p)` 相当）。`dim: None` は全軸縮約（スカラー）。
 ///
-/// `p` は有限かつ正のみ許容する（`NaN`・`±inf`・`0`・負の値は
-/// [`AutodiffError::InvalidArgument`]。モジュール doc「PyTorch との
-/// 差分」参照）。`p == 1.0`／`p == 2.0` は既存の
-/// `Var::norm_l1`／`norm_l2`（`pub(crate)` の `Var::norm` 経由）へ
-/// 委譲し、`norm_p(x, 2.0, d)` と `norm_l2(d)` が **bit 同一**になる。
+/// `p` は有限かつ正のみ許容する（`NaN`・`±inf`・`0`・負の値は [`AutodiffError::InvalidArgument`]。
+/// モジュール doc「PyTorch との差分」参照）。`p == 1.0`／`p == 2.0` は既存の `Var::norm_l1`／`norm_l2`
+/// （`pub(crate)` の `Var::norm` 経由）へ委譲し、`norm_p(x, 2.0, d)` と `norm_l2(d)` が **bit 同一**になる。
 ///
-/// それ以外の `p` は専用 `Op::PNorm` を直接構築する（`Var::norm` と
-/// 同じフォールバック契約: `BackendOps::vector_norm_p` →
-/// `Unsupported` のときのみ `eval::vector_norm_p_along` へ切り替え）。
+/// それ以外の `p` は専用 `Op::PNorm` を直接構築する（`Var::norm` と同じフォールバック契約:
+/// `BackendOps::vector_norm_p` → `Unsupported` のときのみ `eval::vector_norm_p_along` へ切り替え）。
 ///
-/// **空縮約（`n == 0`）は [`AutodiffError::InvalidArgument`]**
-/// （`Var::norm` と同じ方針）。
+/// **空縮約（`n == 0`）は [`AutodiffError::InvalidArgument`]**（`Var::norm` と同じ方針）。
 ///
-/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`。codex-review
-/// P1 是正・イシュー #2147・PR #2263）**: [`logsumexp`] doc「確保前の
-/// バイト数上限検査」と同じ理由で、関数冒頭・`p` の有限性／正値検査
-/// よりも前に検査する（あらゆる分岐に先んじる、という本モジュールの
-/// 統一契約〈モジュール doc「確保前のバイト数上限検査は全公開入口の
-/// 冒頭で一律に行う契約」〉に従う）。とくに `p ∈ {1.0, 2.0}` の委譲
-/// 判定より前に検査することが要点（対応前は委譲判定が検査より前に
-/// あり、委譲先 `Var::norm_l1`／`norm_l2`〈`Var::norm` `pub(crate)`
-/// 経由。本 PR の差分外・イシュー #1723 の既存経路〉が独自に確保前
-/// 検査を持たない場合、本関数の検査を迂回してしまっていた。
-/// codex-review 新規指摘・PR #2263。委譲そのもの〈`Var::norm_l1`／
-/// `norm_l2`／`Var::norm` 本体〉の改修は既存 API のためスコープ外だが、
-/// 委譲前に本関数が検査することで巨大 broadcast shape は委譲前に
-/// 拒否される。**2026-09-27 追記（イシュー #2287）**: `Var::norm` 本体
-/// も入口検査を持つよう是正済みのため、現在は本関数の検査と委譲先の
-/// 検査の 2 重防御になっている）。
+/// **確保前のバイト数上限検査（`ensure_alloc_fits_f32`）**: [`logsumexp`] doc「確保前のバイト数上限検査」と
+/// 同じ理由で、関数冒頭・`p` の有限性／正値検査よりも前に検査する（モジュール doc「確保前のバイト数上限検査は
+/// 全公開入口の冒頭で一律に行う契約」）。とくに `p ∈ {1.0, 2.0}` の委譲判定より前に検査することが要点で、
+/// 委譲先 `Var::norm_l1`／`norm_l2`（`Var::norm`）も入口検査を持つため、巨大 broadcast shape は 2 重に拒否される。
 pub fn norm_p<'t>(x: &Var<'t>, p: f32, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let out_shape = reduce_out_shape(&shape, dim)?;

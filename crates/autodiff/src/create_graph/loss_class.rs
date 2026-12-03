@@ -1,7 +1,6 @@
 //! 損失のクラス軸系 6 variant（`CrossEntropyLossWithOptions`・`MultiMarginLoss`・
 //! `MultiLabelMarginLoss`・`MultiLabelSoftMarginLoss`・`CosineEmbeddingLoss`・`TripletMarginLoss`）の
-//! `create_graph` 対応（イシュー #3800・親 #3719 系・追跡表 #3717 項目 4。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §40、実装記録は §55）。
+//! `create_graph` 対応（設計 `docs/autodiff-higher-order-grad-decision.md` §40、実装記録は §55）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
 //! 呼ばれる。forward の再生（`replay_op`）は公開 `Var` メソッド
@@ -15,7 +14,7 @@
 //!   `A`・`B`・`valid` は class_weight・label_smoothing・ignore_index からホストが f64 で作る定数。
 //!   Mean の分母は非 ignore サンプルの重み和 `W`（`g / const(W)`）。
 //!   CE・CEWO の相殺判定の forward は総称関数 `cewo_fwd` で組み、従来の見積りが拒否した要素だけ `Lin` の
-//!   上界で救う（#4093 で並行計算、#4094 で切り替え。設計 §82.10・§82.11）。
+//!   上界で救う（設計 §82.10・§82.11）。
 //! - `MultiMarginLoss`: p=1 は区分定数（`K` をホスト定数化）、p=2 は `H = where(M, 2Z, 0)` を構造に積む。
 //! - `MultiLabelMarginLoss`: x について区分定数（`K` をホスト定数化）。
 //! - `MultiLabelSoftMarginLoss`: `dx = s_b⊙(const(w_c/C)⊙(σ(x) − t))`（σ は符号別の安定形）。
@@ -31,7 +30,7 @@
 //! `Softmax`・`Gather`・`Where`・`BroadcastTo`・`Contiguous`・`Reshape`・定数 `Leaf` で、すべて
 //! `supports_create_graph() == true`（閉包性。§40.11）。
 //!
-//! **総括判定（§40.12 の具体化）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」を
+//! **総括判定（§40.12）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」を
 //! `f64` で上から押さえ、非有限または `STAGE_BOUND_GUARD`（2^125）以上の段があれば子テープへ最初に書く前に
 //! 型付きエラーで拒否する（親の rollback で `child` は空に戻る）。入力の `±inf`・非有限の `g` も拒否する。
 //! NaN のレーンは段検査から外して伝播させる。Triplet の `1<p<2` で差分が 0 のレーンは二階が発散する
@@ -42,18 +41,16 @@
 //! `m'` から消える）を別に検査する。seed が 1 要素のときの二階の各要素を構造の演算順どおりに f64 で
 //! 展開し、参照値と各項の絶対値の和から丸め誤差を見積もって REQ-2 の判定を外れうる入力を拒否する
 //! （[`struct_check`]）。構造が f32 で計算する中間値（スケーリング・正規化・累乗・softmax・σ・定数・
-//! `s_b`）は f32 で再現し、そこから組んだ二階と参照の差も見積りに入れる。このため、f64 では非ゼロの
-//! 値が f32 で 0 や非正規数へ underflow して曲率が消える入力も同じ判定で拒否される（例: Triplet の
-//! 微小成分が `v·(1/mx)` で 0 になる）。対象は Cosine・Triplet の x／g 経路、CEWO の Softmax と
-//! g 経路、MultiMargin・MultiLabelMargin・MultiLabelSoft の定数と g 経路、MultiLabelSoft の σ の
-//! 曲率である。保証はこの判定を通った入力に限る。
+//! `s_b`）は f32 で再現し、そこから組んだ二階と参照の差も見積りに入れる。このため f32 で 0 や非正規数へ
+//! underflow して曲率が消える入力も同じ判定で拒否される。対象は Cosine・Triplet の x／g 経路、CEWO の
+//! Softmax と g 経路、MultiMargin・MultiLabelMargin・MultiLabelSoft の定数と g 経路、MultiLabelSoft の
+//! σ の曲率である。保証はこの判定を通った入力に限る。
 //!
 //! Cosine・CE・CEWO・Triplet は、この見積りが拒否した要素に限り `Lin`（丸めの一次伝播）の上界で再評価して救う
-//! （Cosine は #4091・設計 §82.8、CE・CEWO は #4094・設計 §82.11、Triplet は #4096・設計 §82.13）。
-//! 救済は片方の見積りが通れば受理する形なので拒否範囲は従来以下で、走査量が大きいテンソルは従来のまま。
+//! （設計 §82.8・§82.11・§82.13）。救済は片方の見積りが通れば受理する形で、走査量が大きいテンソルは救わない。
 //!
 //! 既定オプションの `CrossEntropyLoss` も同じ CEWO の相殺判定を `A = 1`・`B = onehot`・`W = n` で通す
-//! （[`ce_cancel_check`]。#3954・設計 §77）。
+//! （[`ce_cancel_check`]。設計 §77）。
 //!
 //! GPU: 6 つとも 1 階はホスト関数（経路区分 H）。実機 parity は未実測（Phase 10 の #3857・#3859）。
 
@@ -2086,21 +2083,18 @@ impl Drop for CosLinState {
 /// - other への二階 `δ_ij/den + own_i·cot_D + 2 other_i·cot_m_other`
 /// - g への二階は `inner_j` そのもの（`other_j/den − cos·own_j/m_own`）
 ///
-/// `M` では `cos` を `Σ|a'b'|/den`（内積の相殺も含める）に置き換える。平行に近い行（例 x1=[1]、x2=[1]）
-/// では各項が O(1) で打ち消し合い、真の曲率は `ε'` の大きさ（`3ε/(1+ε)^3`）しか残らない。f32 では
-/// `m' = Σa'² + ε'` の `ε'` が丸めで消えるため構造は 0 を返し、上流係数が大きいと REQ-2 を外れる
-/// （`coeff·M` の項で検出。構造で ε を保つ方法は無い: `ε'/m' < 2^-24` の行では f32 の `m'` に ε の
-/// 情報が残らない）。行スケール `a·(1/s)` で微小成分が 0 や非正規数になる行は `V_str` との差で検出する。
-/// 係数は行の幅 `d` から [`rounding_coeff`]。f32 の再現値がどれも `coeff` 以内で一致し、かつ上界
-/// `coeff·M·scale` が O(d) の速い経路で絶対判定を満たす行は、要素ごとの O(d²) の走査を省く。
+/// `M` では `cos` を `Σ|a'b'|/den`（内積の相殺も含める）に置き換える。平行に近い行では各項が O(1) で
+/// 打ち消し合い、真の曲率は `ε'` の大きさ（`3ε/(1+ε)^3`）しか残らない。f32 では `m' = Σa'² + ε'` の `ε'` が
+/// 丸めで消えるため構造は 0 を返し、上流係数が大きいと REQ-2 を外れる（`coeff·M` の項で検出。`ε'/m' < 2^-24`
+/// の行では f32 の `m'` に ε の情報が残らず、構造で ε を保つ方法は無い）。行スケール `a·(1/s)` で微小成分が
+/// 0 や非正規数になる行は `V_str` との差で検出する。係数は行の幅 `d` から [`rounding_coeff`]。f32 の再現値が
+/// どれも `coeff` 以内で一致し、かつ上界 `coeff·M·scale` が O(d) の速い経路で絶対判定を満たす行は、要素ごとの
+/// O(d²) の走査を省く。forward の f64 参照と f32 再現は総称関数 [`cos_fwd`] で組む。
 ///
-/// forward の f64 参照と f32 再現は総称関数 [`cos_fwd`] で組む（#4090）。
-///
-/// **`Lin` の上界による救済（#4091・設計 §82.8）**: 上の見積り（`coeff·M`）が拒否した要素だけ、丸めの一次伝播
-/// [`Lin`] の上界（[`CosLinState`]）で評価し直し、閾値内なら受理する（[`lin_elem`]）。どちらの見積りも独立に健全
-/// なので片方が通れば REQ-2 の判定は成り立ち、従来の受理を拒否へ変えることは構造的に起きない（判定は緩めず、
-/// 過剰な拒否を減らす向きだけ）。`lin = Some` はテンソル単位の条件 [`cos_use_lin`]（走査量と事象数の上限）を
-/// 満たすときだけで、満たさないテンソルは従来の見積りのまま。`fast_ok` の速い経路・`flag` の行は変えていない。
+/// **`Lin` の上界による救済**（設計 §82.8）: 上の見積り（`coeff·M`）が拒否した要素だけ、丸めの一次伝播
+/// [`Lin`] の上界（[`CosLinState`]）で評価し直し、閾値内なら受理する（[`lin_elem`]）。どちらの見積りも独立に
+/// 健全なので片方が通れば REQ-2 の判定は成り立ち、判定は緩めず過剰な拒否を減らす向きだけに働く。`lin = Some` は
+/// テンソル単位の条件 [`cos_use_lin`]（走査量と事象数の上限）を満たすときだけで、満たさないテンソルは上の見積りのまま。
 fn cosine_cancel_check(
     rows: (&[f32], &[f32]),
     inv: (f64, f64),

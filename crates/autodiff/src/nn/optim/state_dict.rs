@@ -1,139 +1,89 @@
 //! optimizer 内部状態（moment／velocity 系バッファ・`step_count`・bias
-//! correction 用の `beta^t` 逐次積・NAdam の `mu_product`）の
-//! 取り出し／書き戻し機構（イシュー #2174・親 #2131）。
+//! correction 用の `beta^t` 逐次積・NAdam の `mu_product`）の取り出し／書き戻し機構。
 //!
-//! PyTorch `torch.optim.Optimizer.state_dict()`／`load_state_dict()` に
-//! 相当する契約を、既存の safetensors 入出力（`facade::interop::
-//! safetensors`。f32 の LE バイトをそのまま読み書きする。`onnx-interop`
-//! クレートの `st_load`／`st_save`）でロスレスに往復できる形で提供する。
-//! `AdamW`・`Adam`・`RmsProp`・`Adagrad`・`Lamb`・`Adadelta`・`Adamax`・
-//! `NAdam`・`RAdam`（9 optimizer）に加え、`crate::optim::Sgd`（イシュー
-//! #2367。momentum の velocity のみを保存・復元する）が
-//! [`OptimizerStateDict`] を実装する（各ファイル末尾の
-//! `impl OptimizerStateDict for X` 参照）。
+//! PyTorch `torch.optim.Optimizer.state_dict()`／`load_state_dict()` に相当する契約を、既存の safetensors
+//! 入出力（`facade::interop::safetensors`。f32 の LE バイトをそのまま読み書きする。`onnx-interop` クレートの
+//! `st_load`／`st_save`）でロスレスに往復できる形で提供する。`AdamW`・`Adam`・`RmsProp`・`Adagrad`・`Lamb`・
+//! `Adadelta`・`Adamax`・`NAdam`・`RAdam`（9 optimizer）に加え、`crate::optim::Sgd`（momentum の velocity のみを
+//! 保存・復元する）が [`OptimizerStateDict`] を実装する（各ファイル末尾の `impl OptimizerStateDict for X` 参照）。
 //!
-//! `Lbfgs` はフラット化した大域状態のため本 trait ではなく同型の専用
-//! inherent API を持つ（`lbfgs.rs` 参照。イシュー #2366）。
+//! `Lbfgs` はフラット化した大域状態のため本 trait ではなく同型の専用 inherent API を持つ（`lbfgs.rs` 参照）。
 //!
-//! # facade 公開（イシュー #2556 で公開済み）
+//! # facade 公開
 //!
-//! 当初（#2174）は facade の公開面を広げる承認がなく、[`OptimizerStateDict`]
-//! を内部クレート限定に留めていた。その後、ルート #2499 の承認コメント
-//! （issuecomment-6033824965）を根拠に #2556 で
-//! `crates/facade/src/optim.rs` から `fandhe_ai::optim::OptimizerStateDict`
-//! として素の再エクスポートで公開した（形は `docs/autodiff-optimizer-state-
-//! dict-decision.md` §9・§11。`crates/facade/tests/api_surface.rs` の
-//! `facade_reexports_optimizer_state_dict_only_in_approved_form` が承認形だけを
-//! 許す）。
+//! [`OptimizerStateDict`] は `crates/facade/src/optim.rs` から `fandhe_ai::optim::OptimizerStateDict` として
+//! 素の再エクスポートで公開済み（形は `docs/autodiff-optimizer-state-dict-decision.md` §9・§11。
+//! `crates/facade/tests/api_surface.rs` の `facade_reexports_optimizer_state_dict_only_in_approved_form` が
+//! 承認形だけを許す）。
 //!
 //! # キー配置（形式バージョン 1）
 //!
-//! - **種別マーカー** `__optimizer__.<kind>`（shape `[1]`・値 `1.0`）。
-//!   `<kind>` は `adamw`／`adam`／`rmsprop`／`adagrad`／`lamb`／
-//!   `adadelta`／`adamax`／`nadam`／`radam`／`sgd`。キー集合の完全一致検査
-//!   （下記「検証」節）と組み合わせて、別種 optimizer の state（例:
-//!   `Adam` の state を `AdamW` に読み込む）を fail-closed で拒否する
-//!   （`Adam`／`AdamW` はバッファ名が同じ `m`／`v` のため、マーカーが
-//!   ないと黙って受理されてしまう。PyTorch は種別の異なる state の
-//!   読み込みを許すが、本実装は安全側に逸脱する）。
+//! - **種別マーカー** `__optimizer__.<kind>`（shape `[1]`・値 `1.0`）。`<kind>` は `adamw`／`adam`／`rmsprop`／
+//!   `adagrad`／`lamb`／`adadelta`／`adamax`／`nadam`／`radam`／`sgd`。キー集合の完全一致検査（下記「検証」節）と
+//!   組み合わせて、別種 optimizer の state（例: `Adam` の state を `AdamW` に読み込む）を fail-closed で拒否する
+//!   （`Adam`／`AdamW` はバッファ名が同じ `m`／`v` のため、マーカーがないと黙って受理されてしまう。PyTorch は
+//!   種別の異なる state の読み込みを許すが、本実装は安全側に逸脱する）。
 //! - **スカラー状態**（ロスレス符号化。下記「符号化」節）:
-//!   - `step_count.u64_u16x4`（`Sgd` を除く 9 種。`Sgd` は持たず、
-//!     混入は余剰キーとして拒否する）
-//!   - `beta1_pow_t.f64_u16x4`（`AdamW`・`Adam`・`Lamb`・`RAdam`・
-//!     `Adamax`）
-//!   - `beta2_pow_t.f64_u16x4`（`AdamW`・`Adam`・`Lamb`・`RAdam`・
-//!     `NAdam`）
+//!   - `step_count.u64_u16x4`（`Sgd` を除く 9 種。`Sgd` は持たず、混入は余剰キーとして拒否する）
+//!   - `beta1_pow_t.f64_u16x4`（`AdamW`・`Adam`・`Lamb`・`RAdam`・`Adamax`）
+//!   - `beta2_pow_t.f64_u16x4`（`AdamW`・`Adam`・`Lamb`・`RAdam`・`NAdam`）
 //!   - `mu_product`（shape `[1]` の生 f32。`NAdam` のみ）
-//!   - `num_slots.u64_u16x4`（`Sgd` を含む全 10 種・必須）: スロット数を実在する
-//!     バッファキーの最大添字から推測するのではなく、独立したメタ
-//!     データとして保存・照合する（P0 レビュー指摘・イシュー #2174
-//!     PR #2304: 単一バッファ optimizer で末尾スロットの全バッファが
-//!     欠落しても `step_count` だけ進んだ状態で load が成功して
-//!     しまう問題への対応。下記「`load_state_dict` の検証順」節）
-//! - **スロットバッファ** `state.<i>.<buffer>`（`i` は 0 始まりの
-//!   呼び出し順スロット添字。バッファ名は各 optimizer の `SlotState`
-//!   フィールド名をそのまま使う: `AdamW`／`Adam`／`Lamb` は `m`・`v`、
-//!   `RmsProp` は `square_avg`・`grad_avg`・`momentum_buffer`、
-//!   `Adagrad` は `state_sum`、`Adadelta` は `square_avg`・
-//!   `acc_delta`、`Adamax` は `exp_avg`・`exp_inf`、`NAdam`・`RAdam`
-//!   は `exp_avg`・`exp_avg_sq`、`Sgd` は `momentum_buffer`）。`states`
-//!   が空（初回 `step()` 前）のときはスロットキーを一切出さない。
-//!   `Sgd` は `velocity == None`（momentum 無効・未 step）⇔
-//!   `num_slots = 0` とする。momentum 有効で params 0 件の step が生む
-//!   `Some(vec![])` も `num_slots = 0` に潰れ、load で `None` に戻る
-//!   （次の step が初回扱いになる点だけが差。受容する正規化）。
+//!   - `num_slots.u64_u16x4`（`Sgd` を含む全 10 種・必須）: スロット数を実在するバッファキーの最大添字から
+//!     推測せず、独立したメタデータとして保存・照合する（単一バッファ optimizer で末尾スロットの全バッファが
+//!     欠落しても `step_count` だけ進んだ状態で load が成功してしまうのを防ぐ。下記「`load_state_dict` の検証順」節）
+//! - **スロットバッファ** `state.<i>.<buffer>`（`i` は 0 始まりの呼び出し順スロット添字。バッファ名は各 optimizer の
+//!   `SlotState` フィールド名をそのまま使う: `AdamW`／`Adam`／`Lamb` は `m`・`v`、`RmsProp` は `square_avg`・
+//!   `grad_avg`・`momentum_buffer`、`Adagrad` は `state_sum`、`Adadelta` は `square_avg`・`acc_delta`、`Adamax` は
+//!   `exp_avg`・`exp_inf`、`NAdam`・`RAdam` は `exp_avg`・`exp_avg_sq`、`Sgd` は `momentum_buffer`）。`states` が
+//!   空（初回 `step()` 前）のときはスロットキーを一切出さない。`Sgd` は `velocity == None`（momentum 無効・未
+//!   step）⇔ `num_slots = 0` とする。momentum 有効で params 0 件の step が生む `Some(vec![])` も `num_slots = 0` に
+//!   潰れ、load で `None` に戻る（次の step が初回扱いになる点だけが差。受容する正規化）。
 //!
-//! ハイパーパラメータ（config）は保存しない。呼び出し側が同じ config
-//! で `new` してから load する契約とする（PyTorch の `param_groups` の
-//! 一部を保存する挙動との差）。
+//! ハイパーパラメータ（config）は保存しない。呼び出し側が同じ config で `new` してから load する契約とする
+//! （PyTorch の `param_groups` の一部を保存する挙動との差）。
 //!
 //! # 符号化（ロスレス・NaN パターンを出さない）
 //!
-//! `u64`（`step_count`）・`f64`（`beta*_pow_t`。`to_bits()` 経由）は
-//! 下位から 16bit ずつ 4 語に切り出し、各語を整数値の `f32`
-//! （`0.0..=65535.0`。`f32` で厳密に表現できる）として shape `[4]` に
-//! 格納する。`f32::from_bits` によるビットキャストと異なり NaN の bit
-//! パターンを一切生まないため、NaN を正規化しうる外部ツールを経由
-//! しても壊れない。復号時は各要素が有限・整数・`0.0..=65535.0` である
-//! こと、shape が厳密に `[4]` であることを検証し、違反はすべて
+//! `u64`（`step_count`）・`f64`（`beta*_pow_t`。`to_bits()` 経由）は下位から 16bit ずつ 4 語に切り出し、各語を
+//! 整数値の `f32`（`0.0..=65535.0`。`f32` で厳密に表現できる）として shape `[4]` に格納する。`f32::from_bits` による
+//! ビットキャストと異なり NaN の bit パターンを一切生まないため、NaN を正規化しうる外部ツールを経由しても壊れない。
+//! 復号時は各要素が有限・整数・`0.0..=65535.0` であること、shape が厳密に `[4]` であることを検証し、違反はすべて
 //! `AutodiffError::InvalidArgument` とする。
 //!
-//! `beta*_pow_t` は復号後にさらに「有限かつ `[0.0, 1.0]`」であることを
-//! 検証する（`beta ∈ [0,1)` なので正常な状態は必ずこの範囲に入る。
-//! 範囲外は bias correction のゼロ除算・負値を招くため）。`mu_product`
-//! （`NAdam` 限定）も同様に「有限かつ `[0.0, 1.0]`」であることを検証
-//! する（初期値 `1.0` から `mu ∈ [0, beta1)` を逐次乗じる積のため。
-//! 有限性のみの検証では正常な逐次積では生じない負値・`f32::MAX` 等を
-//! 受理してしまう。P0 レビュー指摘・イシュー #2174 PR #2304）。
-//! `step_count` は **値域を検査しない**（P1 レビュー指摘・イシュー
-//! #2174 PR #2304: 各 optimizer の `step()` は `step_count ==
-//! u64::MAX - 1` からの呼び出しに成功し、その結果生じた
-//! `step_count == u64::MAX` の状態を `state_dict()` で保存できる。
-//! load 側が `u64::MAX` を拒否すると、optimizer 自身が生成した
-//! state_dict を復元できず save/load の往復契約が破れる）。`step()`
-//! の到達可能な `step_count` の値域は `0..=u64::MAX`（`checked_add`
-//! で確定される）であり、`load_state_dict` の受理集合をこれと一致
-//! させる。overflow 判定は各 optimizer の `step()` 側の
-//! `self.step_count.checked_add(1)` に一元化されており（`step_count
-//! == u64::MAX` の状態を load した直後の `step()` は
-//! `AutodiffError::InvalidArgument` を返し、状態を一切変更しない。
-//! `NAdam` の `mu_next` 導出も `u64` 加算を経由しない `f64` 式のため
-//! 同様に安全）、`load_state_dict` 側で重複した早期検査を行わない。
-//! バッファ値（`m`・`v` 等）自体も値域を検証しない（学習が生んだ値を
-//! そのまま bit 単位で復元することを優先する）。
+//! `beta*_pow_t` は復号後にさらに「有限かつ `[0.0, 1.0]`」であることを検証する（`beta ∈ [0,1)` なので正常な状態は
+//! 必ずこの範囲に入る。範囲外は bias correction のゼロ除算・負値を招くため）。`mu_product`（`NAdam` 限定）も同様に
+//! 「有限かつ `[0.0, 1.0]`」であることを検証する（初期値 `1.0` から `mu ∈ [0, beta1)` を逐次乗じる積のため。
+//! 有限性のみの検証では正常な逐次積では生じない負値・`f32::MAX` 等を受理してしまう）。
+//! `step_count` は **値域を検査しない**: 各 optimizer の `step()` は `step_count == u64::MAX - 1` からの呼び出しに
+//! 成功し、その結果生じた `step_count == u64::MAX` の状態を `state_dict()` で保存できる。load 側が `u64::MAX` を
+//! 拒否すると、optimizer 自身が生成した state_dict を復元できず save/load の往復契約が破れる。`step()` の到達可能な
+//! `step_count` の値域は `0..=u64::MAX`（`checked_add` で確定される）であり、`load_state_dict` の受理集合をこれと
+//! 一致させる。overflow 判定は各 optimizer の `step()` 側の `self.step_count.checked_add(1)` に一元化されており
+//! （`step_count == u64::MAX` の状態を load した直後の `step()` は `AutodiffError::InvalidArgument` を返し、状態を
+//! 一切変更しない。`NAdam` の `mu_next` 導出も `u64` 加算を経由しない `f64` 式のため同様に安全）、
+//! `load_state_dict` 側で重複した早期検査を行わない。バッファ値（`m`・`v` 等）自体も値域を検証しない
+//! （学習が生んだ値をそのまま bit 単位で復元することを優先する）。
 //!
 //! # `load_state_dict` の検証順（fail-closed・状態変更前に全件検証）
 //!
-//! 1. `num_slots.u64_u16x4` を復号する（欠落は即 `Err`）。ここで得た
-//!    スロット数は、実在するバッファキーの最大添字から推測した値では
-//!    なく、[`state_dict`](OptimizerStateDict::state_dict) が独立に
-//!    書き出したメタデータそのものである（単一バッファ optimizer で
-//!    末尾スロットの全バッファが欠落しても検出できてしまう問題への
-//!    対応。P0 レビュー指摘・イシュー #2174 PR #2304）。続けて
-//!    `num_slots * バッファ本数` を checked 乗算し、オーバーフロー
-//!    または実際のキー総数（`state.len()`）を上回る場合は即 `Err` と
-//!    する（1 スロットにつき最低 1 本のバッファキーが実在しなければ
-//!    ならないため、正当な `state_dict` ではこの不等式は成立しない。
-//!    巨大な `num_slots` 1 件で `0..num_slots` の全走査・大量の文字列
-//!    生成を誘発する DoS を、`expected` 集合を構築する前に遮断する）。
-//! 2. キー集合を照合する（期待キー = マーカー + スカラー +
-//!    `num_slots` から復元した `0..num_slots` の `state.<i>.<buf>` と、
-//!    実際のキー集合の完全一致。欠落キー・余剰キーをそれぞれ昇順で
-//!    全件列挙する。`nn::module::Module::load_state_dict` と同じ
-//!    書式）。非正規表記（`01`・`+1` 等）のスロット添字キーは
-//!    `expected` 側に現れないため、結果として余剰キーとして検出
-//!    される。
+//! 1. `num_slots.u64_u16x4` を復号する（欠落は即 `Err`）。ここで得たスロット数は、実在するバッファキーの最大添字から
+//!    推測した値ではなく、[`state_dict`](OptimizerStateDict::state_dict) が独立に書き出したメタデータそのものである。
+//!    続けて `num_slots * バッファ本数` を checked 乗算し、オーバーフローまたは実際のキー総数（`state.len()`）を
+//!    上回る場合は即 `Err` とする（1 スロットにつき最低 1 本のバッファキーが実在しなければならないため、正当な
+//!    `state_dict` ではこの不等式は成立しない。巨大な `num_slots` 1 件で `0..num_slots` の全走査・大量の文字列生成を
+//!    誘発する DoS を、`expected` 集合を構築する前に遮断する）。
+//! 2. キー集合を照合する（期待キー = マーカー + スカラー + `num_slots` から復元した `0..num_slots` の
+//!    `state.<i>.<buf>` と、実際のキー集合の完全一致。欠落キー・余剰キーをそれぞれ昇順で全件列挙する。
+//!    `nn::module::Module::load_state_dict` と同じ書式）。非正規表記（`01`・`+1` 等）のスロット添字キーは
+//!    `expected` 側に現れないため、結果として余剰キーとして検出される。
 //! 3. マーカーの shape・値を検証する。
-//! 4. スカラー（`step_count`／`beta*_pow_t`／`mu_product`）を復号・
-//!    検証する。
-//! 5. スロットバッファの shape 一致（同一スロット内の全バッファ）を
-//!    検証し、[`crate::eval::dense_vec`] で論理 row-major 順の値を
-//!    読み出す（非 contiguous な view 入力にも対応するため）。
+//! 4. スカラー（`step_count`／`beta*_pow_t`／`mu_product`）を復号・検証する。
+//! 5. スロットバッファの shape 一致（同一スロット内の全バッファ）を検証し、[`crate::eval::dense_vec`] で論理
+//!    row-major 順の値を読み出す（非 contiguous な view 入力にも対応するため）。
 //!
-//! ここまでをすべてローカル変数（[`DecodedState`]）に閉じ込めてから、
-//! 呼び出し元（各 optimizer の `load_state_dict`）が最後に自身の
-//! フィールドを一括で置き換える。途中でエラーが出た場合、呼び出し元の
-//! 状態は一切変わらない。
+//! ここまでをすべてローカル変数（[`DecodedState`]）に閉じ込めてから、呼び出し元（各 optimizer の
+//! `load_state_dict`）が最後に自身のフィールドを一括で置き換える。途中でエラーが出た場合、呼び出し元の状態は
+//! 一切変わらない。
 
 use std::collections::{BTreeSet, HashMap};
 

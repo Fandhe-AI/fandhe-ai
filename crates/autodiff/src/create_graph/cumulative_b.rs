@@ -1,5 +1,4 @@
-//! 累積 2 Op（`Cumprod`・`Logcumsumexp`）の `create_graph` 対応
-//! （イシュー #3803・親 #3732・追跡表 #3717 項目 4。設計
+//! 累積 2 Op（`Cumprod`・`Logcumsumexp`）の `create_graph` 対応（設計
 //! `docs/autodiff-higher-order-grad-decision.md` §41、実装記録は §64）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
@@ -7,7 +6,7 @@
 //! 1 行委譲で足りるため親側に置く。線形再帰の展開は兄弟モジュール [`super::scan`] を使う。
 //!
 //! **方式**（値は 1 階 `grad.rs`／`tensor_core::cumulative` の VJP と同じホスト関数の結果を
-//! `push_v3` で載せる。契約は REQ-2 のまま。構造は二階微分を流すための replayable な `Var` 列）:
+//! `push_v3` で載せる。構造は二階微分を流すための replayable な `Var` 列）:
 //! - `Cumprod`（V3 + 除算を使わない scan）: 1 階は `d_x = L ⊙ S`。`S[a] = g[a] + x[a+1]·S[a+1]`
 //!   は係数 `A[a] = x[a+1]` の線形再帰（scan 補助で `⌈log2 n⌉` 段）、`L` は排他的 prefix 積で
 //!   `Concat([1], Narrow(y, 0, n-1))`（`y` は forward の出力の写し。追加の scan を要さない）。
@@ -20,9 +19,9 @@
 //! 子テープへ積む Op は `Narrow`・`Concat`・`Mul`・`Add`・`Sub`・`Exp`・`Cumprod`／`Logcumsumexp`
 //! （写し）・定数葉で、すべて `supports_create_graph() == true`（閉包性。§41.10）。
 //!
-//! **総括判定（§41.12 の具体化。§64.2）**: 子テープへ構造を積む**前**に cgrad 関数の中で行う
-//! （upstream `g` は `build_cgrads` でしか得られないため）。拒否は型付き `Err(Backward)` で、
-//! 親の rollback により `child` は空に戻る。
+//! **総括判定**（§41.12・§64.2）: 子テープへ構造を積む**前**に cgrad 関数の中で行う（upstream `g` は
+//! `build_cgrads` でしか得られないため）。拒否は型付き `Err(Backward)` で、親の rollback により
+//! `child` は空に戻る。
 //! - 入口規則（§33.14 論点 3）: `g` の非有限と `x` の `±inf` は拒否、`x` の NaN は伝播。
 //!   `max|g|·axis_len` が `STAGE_BOUND_GUARD`（`2^125`）以上も拒否。計算量の上限（[`judge_cost`]
 //!   が [`JUDGE_BUDGET`](super::judge::JUDGE_BUDGET) を超える入力）も、lane の走査より前に拒否する。
@@ -32,8 +31,7 @@
 //!   （入力の NaN が届かない有限の中間値は置き換え後の値と同じなので、その上界になる）。
 //! - ホストの 1 階（V3 で `cg.grad` に載る値）: 非有限の要素は、NaN で、かつ入力の NaN が届く
 //!   位置にあるものだけを伝播として通す（[`host_nonfinite_check`]）。さらに値そのものを、下の
-//!   独立な f64 の参照の 1 階と比べる（[`host_ref_check`]。`Logcumsumexp` のホストの 1 階は #3965 で
-//!   入力どうしの差から係数を作る形に直り共通オフセットで誤らない。照合はホストと参照の独立な突き合わせとして残す）。
+//!   独立な f64 の参照の 1 階と比べる（[`host_ref_check`]）。
 //! - **参照の独立性**（§64.2）: f64 の参照は入力 `x`・`g`（f32 の値そのもの）だけから作り、構造の
 //!   丸めた中間値（記録値 `y`・`out`、f32 の係数、scan の段）を一切使わない（[`RefLane`]）。
 //!   `Cumprod` の `L` は f64 の prefix 積、`Logcumsumexp` の係数 `c`・`w` は prefix の最大値と
@@ -51,8 +49,8 @@
 //!   名指しする判定）は設計どおり残す。
 //!
 //! GPU: `cumprod` は CUDA／Metal にカーネルがあり（経路区分 `K`）、`logcumsumexp` はホストへ
-//! フォールバックする（経路区分 `H`）。実機 parity は未実測（Phase 10 の #3857・#3859）。
-//! 第 2 軸の再現は CPU の演算順で、GPU の演算順は保証の対象外。
+//! フォールバックする（経路区分 `H`）。実機 parity は未実測（Phase 10 の #3857・#3859）。第 2 軸の再現は CPU の演算順で、
+//! GPU の演算順は保証の対象外。
 
 use fandhe_ai_tensor_core::Tensor;
 use fandhe_ai_tensor_core::cumulative::{
