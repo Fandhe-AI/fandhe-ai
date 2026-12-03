@@ -1,28 +1,17 @@
 //! Metal バックエンドのデバイス列挙・選択（TASK-1.9a・#44）。
 //!
-//! `tensor-core::device::DeviceProvider` の Metal 実装。`objc2`／
-//! `objc2-foundation`／`objc2-metal` は `cfg(target_os = "macos")` 限定の
-//! 許容依存であり（`.claude/rules/deps-policy.md`）、本モジュールも同じ
-//! cfg でクレート全体（`lib.rs`）から分離する。非 macOS 環境ではこの
-//! ファイル自体がコンパイル対象に入らない（`Device::Metal` variant の
-//! cfg 境界と整合。TASK-1.9a 実装計画 §3.3）。
+//! `tensor-core::device::DeviceProvider` の Metal 実装。`objc2` 系は `cfg(target_os = "macos")` 限定の
+//! 許容依存（`.claude/rules/deps-policy.md`）のため、本モジュールも同じ cfg でクレート全体
+//! （`lib.rs`）から分離し、非 macOS ではコンパイル対象に入らない。
+//! `MTLCopyAllDevices()`・`MTLDevice::name`／`recommendedMaxWorkingSetSize`／
+//! `maxThreadgroupMemoryLength` は objc2-metal が safe 関数として提供する。
 //!
-//! `MTLCopyAllDevices()`（システム内の全 Metal デバイス列挙）・
-//! `MTLDevice::name`／`recommendedMaxWorkingSetSize`／
-//! `maxThreadgroupMemoryLength` はいずれも objc2-metal が safe 関数として
-//! 提供する。
-//!
-//! **IOKit FFI に限り最小限の `unsafe` を持つ（イシュー #541）**:
-//! `MTLDevice` に GPU コア数を取得する公開 API は存在しないため
-//! （#487 codex-review P1 で「機種識別子からの対応表推定」は却下済み。
-//! `crate::tile` モジュールドキュメント「occupancy 目標算出」節参照）、
-//! [`probe_gpu_core_count`] は IOKit IORegistry の `AGXAccelerator`
-//! サービスが公開する `gpu-core-count` プロパティを読む（MFA
-//! 〈metal-flash-attention〉／`applegpuinfo` と同方式。機種識別子からの
-//! 推定ではなく実機からの実測読み取りのため #487 の却下理由には該当
-//! しない）。依存クレートを追加せず（`deps-policy.md` の許容 8 区分を
-//! 変更しない）、`extern "C"` の手書き宣言＋`#[link(kind = "framework")]`
-//! で `IOKit`／`CoreFoundation` framework を直接リンクする。
+//! **IOKit FFI に限り最小限の `unsafe` を持つ**: `MTLDevice` に GPU コア数の公開 API は無く、
+//! 機種識別子からの対応表推定は不可（`crate::tile`「occupancy 目標算出」節）。
+//! [`probe_gpu_core_count`] は IOKit IORegistry の `AGXAccelerator` が公開する `gpu-core-count` を
+//! 実機から読む（MFA／`applegpuinfo` と同方式）。依存クレートを追加せず（`deps-policy.md` の
+//! 許容 8 区分を変更しない）、`extern "C"` の手書き宣言＋`#[link(kind = "framework")]` で
+//! `IOKit`／`CoreFoundation` を直接リンクする。
 
 use fandhe_ai_tensor_core::device::{BackendError, Device, DeviceInfo, DeviceProvider};
 use objc2_metal::{MTLCopyAllDevices, MTLDevice, MTLGPUFamily};
@@ -83,28 +72,17 @@ mod iokit_ffi {
     pub(super) const K_IO_MAIN_PORT_DEFAULT: MachPortT = 0;
 
     // SAFETY: 各宣言のシグネチャは Apple の `IOKitLib.h`／`IOKitKeys.h`
-    // ヘッダの ABI と一致させてある（C の関数ポインタ ABI は Rust の
-    // `extern "C"` と同一表現のためリンク時に齟齬なく解決される前提）。
-    // 引数・戻り値の所有権契約:
-    // - `IOServiceMatching(name)`: `name` は呼び出し中のみ生存すればよい
-    //   NUL 終端 C 文字列（借用）。戻り値の `CFDictionaryRef` は呼び出し側
-    //   が所有権を得る（CF Create ルール。ヘッダ注釈 `CF_RETURNS_RETAINED`
-    //   相当）が、本モジュールでは次段の `IOServiceGetMatchingService` へ
-    //   譲渡するため個別に解放しない。
-    // - `IOServiceGetMatchingService(main_port, matching)`: `matching` の
-    //   所有権を引き取り内部で解放する（Apple ヘッダの明示契約。呼び出し後
-    //   に呼び出し側が再度使用・解放してはならない）。戻り値
-    //   `io_service_t` はハンドル値（`mach_port_t` の別名）であり借用の
-    //   ようなポインタ安全性の懸念はないが、不在時は `0`（`IO_OBJECT_NULL`）
-    //   を返しうる。
-    // - `IORegistryEntryCreateCFProperty(entry, key, allocator, options)`:
-    //   `entry` は有効なハンドル、`key` は非 NULL の `CFStringRef`
-    //   （借用）、`allocator` は `NULL` 許容（既定アロケータを意味する）。
-    //   戻り値は呼び出し側が所有権を得る（Create ルール。プロパティ不在時
-    //   は `NULL`）。
-    // - `IOObjectRelease(object)`: `object` は有効なハンドルであることが
-    //   前提（無効ハンドルへの呼び出しは未定義動作になりうるため、呼び出し
-    //   側が「取得済みかつ未解放」の不変条件を管理する）。
+    // ヘッダの ABI と一致し、`extern "C"` と同一表現のためリンク時に解決される。引数・戻り値の所有権契約:
+    // - `IOServiceMatching(name)`: `name` は呼び出し中のみ生存する NUL 終端 C 文字列（借用）。
+    //   戻り値は CF Create ルールで呼び出し側が所有するが、次段へ譲渡するため個別に解放しない。
+    // - `IOServiceGetMatchingService(main_port, matching)`: `matching` の所有権を引き取って
+    //   内部で解放する（再使用・解放不可）。戻り値 `io_service_t` はハンドル値で、不在時は
+    //   `0`（`IO_OBJECT_NULL`）を返しうる。
+    // - `IORegistryEntryCreateCFProperty(entry, key, allocator, options)`: `entry` は有効なハンドル、
+    //   `key` は非 NULL の `CFStringRef`（借用）、`allocator` は `NULL` 可（既定）。戻り値は
+    //   Create ルールで呼び出し側が所有する（不在時は `NULL`）。
+    // - `IOObjectRelease(object)`: `object` は有効なハンドルが前提。無効ハンドルは未定義動作に
+    //   なりうるため、呼び出し側が「取得済みかつ未解放」の不変条件を管理する。
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         pub(super) fn IOServiceMatching(name: *const c_char) -> CfDictionaryRef;
@@ -353,28 +331,15 @@ pub fn probe_gpu_core_count() -> Option<u32> {
     Some(value as u32)
 }
 
-/// `sysctl machdep.cpu.brand_string`（Apple Silicon で SoC 名を返す。例:
-/// `"Apple M4 Max"`）を読み取る（P1・codex-review 指摘・PR #1108
-/// レビュー対応）。
+/// `sysctl machdep.cpu.brand_string`（Apple Silicon の SoC 名。例: `"Apple M4 Max"`）を読み取る。
 ///
-/// **`crate::tile` の M4 Max 実測厳密一致テーブル適用可否判定への用途**:
-/// GPU コア数（[`probe_gpu_core_count`]）だけでは機種を一意に識別できない
-/// （M3 Max にも 40 コア構成が存在し、同じ `gpu_core_count == 40` が
-/// 成立してしまう）。本関数は macOS が実機から直接返す SoC ブランド名
-/// （機種番号〈`hw.model`〉から対応表で推定するのではなく、カーネルが
-/// 実測して返す値。上記「機種識別子からの対応表推定」の却下理由〈`hw.model`
-/// だけでは binned 構成差異まで保証できない〉とは異なり、対応表を介さない
-/// 直接読み取りのため同却下理由には該当しない）を `gpu_core_count` と
-/// 組み合わせることで、世代の異なる同コア数 SoC を判別する追加シグナルと
-/// して使う（`crate::tile::verify_m4_max` 参照）。
+/// `crate::tile` の M4 Max 実測厳密一致テーブルの適用可否判定に使う。GPU コア数
+/// （[`probe_gpu_core_count`]）だけでは機種を識別できない（M3 Max にも 40 コア構成がある）ため、
+/// 対応表を介さずカーネルが返す SoC ブランド名を追加シグナルにする（`crate::tile::verify_m4_max` 参照）。
 ///
-/// **fail-safe 契約**: `sysctlbyname` 呼び出し失敗・長さ 0・異常に長い
-/// 応答（4096 バイト超。実在しうる brand string 長を大きく超える値は
-/// 取得異常とみなす）・非 UTF-8 はいずれも `None` を返す。本番経路で
-/// `panic!`／`unwrap()`／`expect()` を使わない（`.claude/rules/
-/// coding-rust.md`）。`sysctlbyname` は libSystem（macOS 標準 C
-/// ライブラリ）が提供する関数であり、追加の `#[link]` framework 指定・
-/// 依存クレート追加は不要（`deps-policy.md` の許容 8 区分を変更しない）。
+/// fail-safe: `sysctlbyname` の失敗・長さ 0・4096 バイト超・非 UTF-8 はいずれも `None`。
+/// 本番経路で `panic!`／`unwrap()`／`expect()` を使わない（`.claude/rules/coding-rust.md`）。
+/// `sysctlbyname` は libSystem 提供のため追加の `#[link]`・依存クレートは不要（`deps-policy.md`）。
 pub fn probe_soc_brand_string() -> Option<String> {
     use std::ffi::{CString, c_char, c_void};
 
@@ -526,8 +491,7 @@ mod tests {
     #[test]
     #[ignore = "Apple Silicon 実機（sysctl machdep.cpu.brand_string）依存。CI では実行しない"]
     fn probe_soc_brand_string_returns_apple_prefixed_value_on_apple_silicon() {
-        // P1・codex-review 指摘・PR #1108 レビュー対応: `crate::tile::
-        // verify_m4_max` が GPU コア数と組み合わせる SoC ブランド文字列の
+        // `crate::tile::verify_m4_max` が GPU コア数と組み合わせる SoC ブランド文字列の
         // 実測が、Apple Silicon 実機で妥当な形（`"Apple "` プレフィックス）
         // を返すことを固定する。
         let brand = probe_soc_brand_string();

@@ -75,13 +75,13 @@ pub enum MetalError {
     BLenMismatch { expected: usize, actual: usize },
     /// `c`（長さ `m*n` 期待）の要素数が一致しない。`crate::gemm::
     /// MetalGemm::dispatch_f16_prepared_unverified` が呼び出し元から渡された
-    /// `c_buf`（`MetalHalfBuffer`）の実長を検証する際に使う（PR #346
-    /// codex-review P1-1 指摘。公開コンストラクタで任意長のバッファを
-    /// 渡せるため、エンコード前に厳密な長さ検証を行う必要がある）。
+    /// `c_buf`（`MetalHalfBuffer`）の実長を検証する際に使う。
+    /// 公開コンストラクタで任意長のバッファを
+    /// 渡せるため、エンコード前に厳密な長さ検証を行う必要がある。
     CLenMismatch { expected: usize, actual: usize },
     /// `crate::gemm::MetalGemm::dispatch_f16_prepared_unverified` の実効
     /// 次元（`m_eff`/`n_eff`/`k_eff`）のいずれかが 8 の倍数でない
-    /// （PR #346 codex-review P1-1 指摘。`shaders/gemm.metal` の
+    /// （`shaders/gemm.metal` の
     /// `gemm_simdgroup_f16` は 1 threadgroup = C の 8×8 タイル 1 つを
     /// 前提とし、grid 計算（`crate::gemm::encode_dispatch_f16` の
     /// `dims.n / 8`・`dims.m / 8`）が非 8 倍数では末尾タイルを黙って
@@ -104,7 +104,7 @@ pub enum MetalError {
     /// 到達しない防御的経路。`backend-cuda::CudaError::InvalidShape` と
     /// 同種）。`detail` は元の `ShapeError` の `Display` 文字列表現を
     /// 保持し、`MetalError::BufferAllocation { bytes: 0 }` に化けて
-    /// 実態と異なるエラー種別を報告しないようにする（レビュー指摘対応。
+    /// 実態と異なるエラー種別を報告しないようにする。
     /// upload_inner 側の同種到達不能パスは `BufferAllocation` を流用
     /// しているが、こちらは shape 不整合の詳細を保持する必要があるため
     /// 専用 variant とする）。
@@ -174,8 +174,7 @@ pub enum MetalError {
     /// gather_scatter.metal`）が `shapes` 定数バッファを
     /// `rank`／`in_shape`／`index_shape` 前提で読む都合上の GPU 側
     /// バッファ範囲外アクセスや、`usize` 積のオーバーフローを防ぐための
-    /// 型付きエラー（`.claude/rules/security.md` A08。codex-review
-    /// 指摘）。`detail` は元の
+    /// 型付きエラー（`.claude/rules/security.md` A08）。`detail` は元の
     /// [`fandhe_ai_tensor_core::ShapeError`] の `Display` 文字列表現。
     InvalidGatherScatterShape { detail: String },
     /// `crate::interpolate::MetalInterpolate::run_nearest_f32`（イシュー

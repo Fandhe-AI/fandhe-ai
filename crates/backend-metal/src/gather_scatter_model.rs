@@ -1,6 +1,5 @@
 //! `shaders/gather_scatter.metal` の 3 カーネル（`gather_f32`／
-//! `scatter_overwrite_f32`／`scatter_add_f32`）の**ホスト側逐語モデル**
-//! （イシュー #1778）。
+//! `scatter_overwrite_f32`／`scatter_add_f32`）の**ホスト側逐語モデル**。
 //!
 //! `crate::soft_f64`（`layout.rs`・`pad.rs` と同じく `cfg(target_os =
 //! "macos")` を付けない設計判断）と同様に、本モジュールは `objc2` 系
@@ -108,8 +107,7 @@ fn ravel(coords: &[usize], strides: &[usize]) -> usize {
 /// `pub(crate)`: `crate::gather_scatter`（実カーネル起動 API）の
 /// `MetalGatherScatter::run_gather_f32`／`run_scatter_f32` も、無検査の
 /// `.iter().product()`（大きな shape でオーバーフローし本番経路で panic
-/// しうる。`.claude/rules/coding-rust.md`）の代わりに本関数を再利用する
-/// （codex-review 指摘。イシュー #1778）。
+/// しうる。`.claude/rules/coding-rust.md`）の代わりに本関数を再利用する。
 pub(crate) fn checked_numel(shape: &[usize]) -> Result<usize, ShapeError> {
     shape
         .iter()
@@ -135,10 +133,8 @@ pub(crate) fn validate_launch_len(numel: usize) -> Result<(), ShapeError> {
 
 /// `MetalGatherScatter::run_gather_f32`（`crate::gather_scatter`）の
 /// 起動前検査をカーネル本体から切り離した純関数版（`objc2` FFI に
-/// 触れないため Linux 実行可能。イシュー #1799 レビュー指摘: P0 の
-/// スライス長検証・非 dim 軸 shape 整合検査は macOS 実機限定
-/// （`#[ignore]`）の `tests/gather_scatter_parity.rs` でしか回帰確認
-/// できておらず、Linux で走る CI では実質未検証だった）。
+/// 触れないため Linux 実行可能。スライス長検証・非 dim 軸 shape 整合検査を
+/// macOS 実機限定の `tests/gather_scatter_parity.rs` に頼らず Linux CI で回帰確認できる）。
 ///
 /// 検査順序・内容は `run_gather_f32` 本体と同一（`validate_shapes_fit_u32`
 /// → [`fandhe_ai_tensor_core::gather_out_shape`]〈rank・非 `dim` 軸整合・
@@ -196,29 +192,16 @@ pub struct ScatterLaunch {
     pub idx_numel: usize,
 }
 
-/// `MetalGatherScatter::run_scatter_f32`（`crate::gather_scatter`）の
-/// 起動前検査をカーネル本体から切り離した純関数版（[`validate_gather_launch`]
-/// と同じ理由で Linux 実行可能。イシュー #1799 レビュー指摘）。
+/// `MetalGatherScatter::run_scatter_f32`（`crate::gather_scatter`）の起動前検査をカーネル本体から
+/// 切り離した純関数版（[`validate_gather_launch`] と同じ理由で Linux 実行可能）。
 ///
-/// 検査順序・内容は `run_scatter_f32` 本体と同一。`index` の値域検査
-/// （[`validate_index_range`]）は `numel_out == 0` の早期 return
-/// **より前**に行う（`out_shape[dim]` の取得自体は `scatter_out_shape`
-/// が既に `dim < rank` を検査済みのため `numel_out` の値に関わらず
-/// 安全。`validate_index_range` 自体は `index` の実要素を単純走査する
-/// だけで `row_major_strides` 等のストライド計算を伴わないため、
-/// P1〈`numel_out == 0` での `usize` オーバーフロー回避〉の対象外——
-/// P1 が守っている「大きな `index_shape` に対する無検査ストライド積」
-/// は本関数内で一切計算しない。この順序変更前は
-/// `scatter_model(&[], &[0], &[0], &[1], &[1.0], 0, Add)` のように
-/// `numel_out == 0`（空出力）だが `index` に範囲外添字が混じる入力を
-/// 「成功」として受理していた——CPU 参照実装・`BackendOps` 契約
-/// （範囲外添字は常に `IndexOutOfRange`）と不整合だった。Cursor
-/// Bugbot・codex-review P2 指摘。イシュー #1799）。`numel_out == 0`
-/// の場合は早期 `Ok(ScatterLaunch { numel_out: 0, idx_numel: 0 })`
-/// （呼び出し元は空配列を返す）。`idx_numel == 0`（`numel_out` は非 0）
-/// の場合は `index`／`src` の長さ検証を行わずに返す（呼び出し元は
-/// `input` の完全なパススルーを返す。Cursor Bugbot・codex-review P2
-/// 指摘〈別件・イシュー #1799 初回レビュー〉）。
+/// 検査順序・内容は `run_scatter_f32` 本体と同一。`index` の値域検査（[`validate_index_range`]）は
+/// `numel_out == 0` の早期 return **より前**に行う。`index` の実要素を走査するだけでストライド計算を
+/// 伴わないため、`numel_out == 0` での `usize` オーバーフロー回避の対象外であり、空出力でも
+/// 範囲外添字は常に `IndexOutOfRange`（CPU 参照実装・`BackendOps` 契約）となる。
+/// - `numel_out == 0`: 値域検査後に `Ok(ScatterLaunch { numel_out: 0, idx_numel: 0 })`（呼び出し元は空配列を返す）。
+/// - `idx_numel == 0`（`numel_out` は非 0）: `index`／`src` の長さ検証を行わずに返す
+///   （呼び出し元は `input` の完全なパススルーを返す）。
 pub fn validate_scatter_launch(
     input: &[f32],
     out_shape: &[usize],
@@ -276,29 +259,20 @@ pub fn validate_scatter_launch(
     })
 }
 
-/// `MetalGatherScatter::run_one_hot_f32`（`crate::gather_scatter`）の
-/// 起動前検査をカーネル本体から切り離した純関数版（**非微分演算**。
-/// [`validate_gather_launch`]・[`validate_scatter_launch`] と同じ
-/// 理由で Linux 実行可能。イシュー #1755）。`gather`／`scatter` と
-/// 異なり `one_hot_f32` カーネルは座標展開・ストライド配列（`shapes`
-/// バッファ）を一切使わないため、[`validate_shapes_fit_u32`] は呼ばず
-/// `checked_numel`／`validate_launch_len`〈`pub(crate)` のためコードスパン表記とする〉（出力要素数の `u32`
-/// 収容）・[`validate_index_range`]（`index` 値域）のみで検証する。
+/// `MetalGatherScatter::run_one_hot_f32`（`crate::gather_scatter`）の起動前検査をカーネル本体から
+/// 切り離した純関数版（**非微分演算**）。[`validate_gather_launch`]・[`validate_scatter_launch`] と
+/// 同じ理由で Linux 実行可能。`one_hot_f32` はストライド配列（`shapes` バッファ）を使わないため
+/// [`validate_shapes_fit_u32`] は呼ばない。
 ///
-/// 検査順序: [`fandhe_ai_tensor_core::one_hot_out_shape`]（`num_classes
-/// == 0` を含む shape 検査。`Err(ShapeError::IndexOutOfRange { dim:
-/// index_shape.len(), index: 0, dim_size: 0 })` を返しうる）→
-/// `checked_numel`（出力要素数。0 なら早期 `Ok(0)`）→
-/// `validate_launch_len`（`u32` 収容。`num_classes` 自体は `row_numel`
-/// が 1 以上の下で `numel`（`row_numel` と `num_classes` の積）が
-/// `num_classes` 以上になるため、この検査が `num_classes` の `u32`
-/// 収容も暗に保証する——`row_numel == 0` の場合は直前の早期 `Ok(0)`
-/// で既に return 済み）
-/// → [`validate_index_range`]（`dim` ラベルは `gather`／`scatter` と
-/// 同じ「範囲外添字が属する軸の位置」の意味で `index_shape.len()` を
-/// 渡す。`Var::one_hot`・CPU／CUDA 実装と同じ規約）→ `index` の実
-/// スライス長検証。戻り値は出力要素数（`numel`。0 の場合はカーネル
-/// 起動不要を呼び出し元へ伝える）。
+/// 検査順序:
+/// 1. [`fandhe_ai_tensor_core::one_hot_out_shape`]（`num_classes == 0` を含む shape 検査）
+/// 2. `checked_numel`（出力要素数。0 なら早期 `Ok(0)`）
+/// 3. `validate_launch_len`（`u32` 収容。`row_numel >= 1` の下で `numel >= num_classes` なので
+///    `num_classes` の `u32` 収容も保証する）
+/// 4. [`validate_index_range`]（`dim` ラベルは `index_shape.len()`。`Var::one_hot`・CPU／CUDA と同じ規約）
+/// 5. `index` の実スライス長検証
+///
+/// 戻り値は出力要素数（0 はカーネル起動不要を呼び出し元へ伝える）。
 pub fn validate_one_hot_launch(
     index: &[i32],
     index_shape: &[usize],
@@ -324,7 +298,7 @@ pub fn validate_one_hot_launch(
     Ok(numel)
 }
 
-/// `gather_f32` カーネルのホスト側逐語モデル（イシュー #1778）。
+/// `gather_f32` カーネルのホスト側逐語モデル。
 ///
 /// 本関数は `pub`（`crate::gather_scatter_model` はクレート公開
 /// モジュール）かつ `#[cfg(test)]` の外にあるため、テスト以外からの
@@ -332,10 +306,7 @@ pub fn validate_one_hot_launch(
 /// （[`fandhe_ai_tensor_core::gather_out_shape`] による shape・rank・
 /// `dim` 検査・`u32` 収容・`index` 値域・スライス長一致まで一括で行う。
 /// `crate::gather_scatter::MetalGatherScatter::run_gather_f32` と同じ
-/// 検査を共有する）を入口で呼ぶ（codex-review 指摘。イシュー #1799。
-/// 以前は「呼び出し元が検査済みで渡す契約」としていたが、契約を
-/// コメントで示すだけでは `.claude/rules/coding-rust.md`「本番経路で
-/// panic 禁止」を満たさないと判断し、実際に検証する形へ変更した）。
+/// 検査を共有する）を入口で呼ぶ（`.claude/rules/coding-rust.md`「本番経路で panic 禁止」）。
 pub fn gather_model(
     input: &[f32],
     in_shape: &[usize],
@@ -360,14 +331,14 @@ pub fn gather_model(
 }
 
 /// `scatter_overwrite_f32`／`scatter_add_f32` カーネルのホスト側逐語
-/// モデル（イシュー #1778）。出力定常方式（`shaders/gather_scatter.metal`
+/// モデル。出力定常方式（`shaders/gather_scatter.metal`
 /// 冒頭コメント「CPU 参照実装との順序等価性」）を Rust で再現する。
 ///
 /// 本関数は `pub` かつ `#[cfg(test)]` の外にあるため、[`gather_model`]
 /// と同じ理由で入口に [`validate_scatter_launch`]（`crate::
 /// gather_scatter::MetalGatherScatter::run_scatter_f32` と同じ検査を
 /// 共有する）を呼び、配列アクセスで panic しないようにする
-/// （codex-review 指摘。イシュー #1799）。`numel_out == 0` は空配列を
+/// （`.claude/rules/coding-rust.md`）。`numel_out == 0` は空配列を
 /// 返す。`idx_numel == 0`（`index`／`src` が空）の場合は
 /// `validate_scatter_launch` が `index`／`src` の値・長さを検証しない
 /// ため以降の計算ループへそのまま入るが、下の集約ループ自体が
@@ -447,8 +418,8 @@ pub fn scatter_model(
     Ok(out)
 }
 
-/// `one_hot_f32` カーネルのホスト側逐語モデル（**非微分演算**。イシュー
-/// #1755）。`shaders/gather_scatter.metal::one_hot_f32` と同じ
+/// `one_hot_f32` カーネルのホスト側逐語モデル（**非微分演算**）。
+/// `shaders/gather_scatter.metal::one_hot_f32` と同じ
 /// `row = gid / num_classes`・`c = gid % num_classes` の単純な整数
 /// 除算・剰余のみ（座標展開・ストライドは使わない）。
 ///
@@ -765,11 +736,9 @@ mod tests {
         assert!(validate_shapes_fit_u32(&[&[2, 3], &[4]]).is_ok());
     }
 
-    // 以下、イシュー #1799 レビュー指摘（P0／P1／P2）の Linux 実行可能な
-    // 回帰テスト。`validate_gather_launch`／`validate_scatter_launch`・
-    // `validate_launch_len` は `objc2` FFI に触れない純関数のため、
-    // 従来 macOS 実機限定（`#[ignore]`）の `tests/gather_scatter_parity.rs`
-    // でしか検証できていなかった検査ロジックをここで直接検証する。
+    // Linux 実行可能な回帰テスト。`validate_gather_launch`／`validate_scatter_launch`・
+    // `validate_launch_len` は `objc2` FFI に触れない純関数のため、macOS 実機限定の
+    // `tests/gather_scatter_parity.rs` に頼らず検査ロジックを直接検証する。
 
     #[test]
     fn validate_launch_len_accepts_len_at_u32_max() {
@@ -783,11 +752,11 @@ mod tests {
         assert_eq!(err, ShapeError::ElementCountOverflow);
     }
 
-    /// codex-review P0 指摘の再現ケース: `input=[1.0]`・`in_shape=[1]`・
+    /// 再現ケース: `input=[1.0]`・`in_shape=[1]`・
     /// `index=[-1]`・`index_shape=[1]`・`dim=0`。範囲外（負）の `index`
     /// が `validate_index_range` で拒否されることを確認する
     /// （`MetalGatherScatter::run_gather_f32` を `ops.rs` 経由せず直接
-    /// 呼んだ場合の防御。PR #1799 レビュースレッド）。
+    /// 呼んだ場合の防御）。
     #[test]
     fn validate_gather_launch_rejects_negative_index() {
         let err = validate_gather_launch(&[1.0], &[1], &[-1], &[1], 0).unwrap_err();
@@ -801,7 +770,7 @@ mod tests {
         );
     }
 
-    /// codex-review P0 指摘: `shape` 引数とスライスの実長が食い違う
+    /// `shape` 引数とスライスの実長が食い違う
     /// 直接呼び出し（`input` が `in_shape` の要素数積より短い）を拒否する。
     #[test]
     fn validate_gather_launch_rejects_input_len_mismatch() {
@@ -815,11 +784,9 @@ mod tests {
         );
     }
 
-    /// codex-review P0 指摘（advisor 追補分。#4e982e74 相当）:
     /// rank・`dim` 自体は正しいが非 `dim` 軸の次元が食い違う入力
     /// （`in_shape=[2,3]`・`index_shape=[5,3]`・`dim=1`）を
-    /// `gather_out_shape` 経由で拒否する（手書きの rank／dim 検査のみ
-    /// では見逃していたケース）。
+    /// `gather_out_shape` 経由で拒否する（rank／dim 検査だけでは通ってしまう）。
     #[test]
     fn validate_gather_launch_rejects_non_dim_axis_mismatch() {
         let input = vec![0.0f32; 6];
@@ -834,7 +801,7 @@ mod tests {
         );
     }
 
-    /// codex-review P1 指摘の再現ケース: `shape=[0, u32::MAX, u32::MAX, 2]`・
+    /// 再現ケース: `shape=[0, u32::MAX, u32::MAX, 2]`・
     /// `dim=1`。空出力（`numel == 0`）の早期 return が `row_major_strides`
     /// 呼び出しより前に効き、`2 * u32::MAX * u32::MAX` の `usize`
     /// オーバーフロー panic（debug ビルドの overflow-checks 有効時）を
@@ -847,7 +814,7 @@ mod tests {
         assert_eq!(numel, 0);
     }
 
-    /// codex-review P2 指摘の再現ケース: `input` の shape=[3]・
+    /// 再現ケース: `input` の shape=[3]・
     /// `index`／`src` の shape=[0]・`dim=0`。`index_shape` の要素数積が
     /// 0（`out_shape` は非空）の scatter は `input` の完全な
     /// パススルーとして扱われるべきで、`idx_numel == 0` を呼び出し元へ
@@ -866,7 +833,7 @@ mod tests {
         );
     }
 
-    /// codex-review P1 指摘の scatter 版: `out_shape=[0, u32::MAX,
+    /// scatter 版: `out_shape=[0, u32::MAX,
     /// u32::MAX, 2]`・`dim=1`。空出力の早期 return が
     /// `row_major_strides(index_shape)` より前に効き overflow panic
     /// しないことを確認する。
@@ -903,18 +870,12 @@ mod tests {
         );
     }
 
-    // 以下、イシュー #1799 の追加 codex-review 指摘（新規 P1: 公開ホスト
-    // モデル gather_model／scatter_model 自体が入力検証をせず配列へ
-    // アクセスして panic しうる）の再現ケースをそのまま単体テスト化する。
-    // 検証ロジック自体は validate_gather_launch／validate_scatter_launch
-    // へ既に切り出し済みだが、`gather_model`／`scatter_model` が実際に
-    // それらを入口で呼び Err を返すことをここで直接確認する（呼び出し元
-    // 〈本モジュールの他テスト〉は正しい入力のみを渡すため、この経路は
-    // 従来のテストでは通らない）。
+    // 公開ホストモデル gather_model／scatter_model が入力検証をせず配列へアクセスして
+    // panic しないことの回帰テスト。`validate_gather_launch`／`validate_scatter_launch` を
+    // 入口で呼び Err を返すことを直接確認する（他テストは正しい入力のみを渡すためこの経路を通らない）。
 
-    /// codex-review 指摘の再現ケースそのもの: `gather_model(&[1.0],
-    /// &[1], &[-1], &[1], 0)` は、検証前は `input[src_off]` で範囲外
-    /// 添字アクセスにより panic していた。
+    /// 再現ケース: `gather_model(&[1.0], &[1], &[-1], &[1], 0)` は、
+    /// 検証なしだと `input[src_off]` の範囲外添字アクセスで panic する。
     #[test]
     fn gather_model_rejects_negative_index_instead_of_panicking() {
         let err = gather_model(&[1.0], &[1], &[-1], &[1], 0).unwrap_err();
@@ -928,9 +889,9 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の再現ケースそのもの: `scatter_model(&[], &[1],
-    /// &[0], &[1], &[1.0], 0, ScatterReduce::Add)` は、検証前は
-    /// `input[gid]`（空スライスへの添字アクセス）で panic していた。
+    /// 再現ケース: `scatter_model(&[], &[1],
+    /// &[0], &[1], &[1.0], 0, ScatterReduce::Add)` は、検証なしだと
+    /// `input[gid]`（空スライスへの添字アクセス）で panic する。
     #[test]
     fn scatter_model_rejects_input_len_mismatch_instead_of_panicking() {
         let err = scatter_model(&[], &[1], &[0], &[1], &[1.0], 0, ScatterReduce::Add).unwrap_err();
@@ -943,15 +904,11 @@ mod tests {
         );
     }
 
-    /// codex-review 新規指摘（P2・イシュー #1799 2 回目レビュー）の
-    /// 再現ケースそのもの: `scatter_model(&[], &[0], &[0], &[1], &[1.0],
+    /// 再現ケース: `scatter_model(&[], &[0], &[0], &[1], &[1.0],
     /// 0, ScatterReduce::Add)` は `out_shape=[0]`（空出力）だが
     /// `index=[0]` が `dim_size=out_shape[0]=0` に対し範囲外
-    /// （`[0, 0)` は空区間なので `0` すら不正）という入力。是正前は
-    /// `numel_out == 0` の早期 return が `validate_index_range` より前に
-    /// あったため、この範囲外添字を検証せず空配列成功として受理して
-    /// いた。是正後は `IndexOutOfRange` を返す（CPU 参照実装・
-    /// `BackendOps` 契約と一致）。
+    /// （`[0, 0)` は空区間なので `0` すら不正）という入力。空出力でも範囲外添字は
+    /// `IndexOutOfRange` を返す（CPU 参照実装・`BackendOps` 契約と一致）。
     #[test]
     fn scatter_model_validates_index_range_even_for_empty_output() {
         let err = scatter_model(&[], &[0], &[0], &[1], &[1.0], 0, ScatterReduce::Add).unwrap_err();
@@ -980,7 +937,7 @@ mod tests {
         );
     }
 
-    // --- one_hot（非微分演算。イシュー #1755） ---
+    // --- one_hot（非微分演算） ---
 
     fn assert_one_hot_matches_cpu(index_shape: &[usize], num_classes: usize, seed: u64) {
         let cpu = CpuBackendOps::new();

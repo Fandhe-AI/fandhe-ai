@@ -1,78 +1,40 @@
-//! Metal ベンチ計測プロトコルのノイズ対策セルフチェック + tgid swizzle
-//! （イシュー #540）A/B 再計測バイナリ（イシュー #746）。
+//! Metal ベンチ計測プロトコルのノイズ対策セルフチェック + tgid swizzle の A/B 再計測バイナリ。
 //!
-//! 親イシュー #737 配下: 2026-08-19 の M4 Max 実機計測で、tgid swizzle の
-//! A/B と無関係な対照カーネル（naive/tiled/simdgroup）が計測実行間で
-//! 最大 70% 超変動し（256/512 で顕著）、「劣化中央値 5% 以内」の
-//! （#540 が定める）判定が成立しなかった。本バイナリはサーマル・GPU クロック
-//! （DVFS）挙動の系統誤差を抑える計測プロトコル
-//! （`bench_harness::ab`・`docs/perf/metal-bench-noise-protocol.md`）で
-//! フェーズ 0（bit 一致の自己検証。イシュー #1279）・フェーズ 1（安定性
-//! セルフチェック）・フェーズ 2（prepared 境界 swizzle A/B）・フェーズ 3
-//! （転送込み境界 swizzle A/B。イシュー #795）を行う。
+//! swizzle の A/B と無関係な対照カーネルが計測実行間で最大 70% 超変動し、「劣化中央値 5% 以内」の
+//! 判定が成立しなかった。サーマル・GPU クロック（DVFS）の系統誤差を抑える計測プロトコル
+//! （`bench_harness::ab`・`docs/perf/metal-bench-noise-protocol.md`）で次を行う。
+//! - フェーズ 0: bit 一致の自己検証
+//! - フェーズ 1: 安定性セルフチェック
+//! - フェーズ 2: prepared 境界 swizzle A/B（`dispatch_tiled_prepared`）
+//! - フェーズ 3: 転送込み境界 swizzle A/B（`dispatch_auto`。アップロード + GEMM + 読み戻しを含む本番相当。
+//!   境界の定義は `docs/perf/oss-gemm-comparison-baseline.md` §計測境界）
 //!
-//! フェーズ 0 を追加している理由: threadgroup ID スウィズルは各 C タイルを
-//! 担当する threadgroup の tgid→タイル座標写像のみを変え、その threadgroup
-//! が実行する演算（K ループ順・FMA 契約・simdgroup 分担）自体は変わらない。
-//! また各出力要素は正確に 1 threadgroup が 1 回書くため、base（swizzle
-//! off）/head（on）の出力は理論上ビット単位で一致するはずである
-//! （`gemm_fine_barrier_ab_bench.rs` と同じ論法。#809・#1278 の先例に倣い、
-//! この数値契約を計測前に自己検証する。崩れている場合は A/B 計測（性能
-//! 比較）へ進まない安全側判断）。
+//! swizzle は tgid→タイル座標の写像だけを変え、各出力要素は正確に 1 threadgroup が 1 回書く。
+//! base（off）/head（on）の出力は bit 一致するはずなので計測前に自己検証し、崩れていれば
+//! A/B 計測へ進まない（`gemm_fine_barrier_ab_bench.rs` と同じ論法）。
 //!
-//! フェーズ 3 はフェーズ 2 の `dispatch_tiled_prepared`（アップロード済み
-//! バッファ・確定 `TileConfig` を直接渡す prepared 境界）と異なり、
-//! `dispatch_auto`（ホストスライス入力・アップロード + GEMM + 読み戻しを
-//! 1 計測区間に含む本番相当の呼び出し経路）を使う。計測境界の定義は
-//! `docs/perf/oss-gemm-comparison-baseline.md` §計測境界と同じ「転送込み」
-//! 区分に合わせている（本番 `MetalGemm::dispatch_auto` 呼び出しがまさに
-//! この境界で計測されるため、prepared 境界だけでは見えない転送コストの
-//! 影響を含めた採否判断材料として使う。イシュー #795 計画 Step 1）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs`
-//! ドキュメンテーションコメント（同ディレクトリ）と同一。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と同じ。
 //!
 //! ```sh
 //! cargo build --release -p fandhe-ai-backend-metal --example gemm_swizzle_ab_bench
 //! ./target/release/examples/gemm_swizzle_ab_bench
 //! ```
 //!
-//! 実行前後に `pmset -g therm` でサーマル状態を記録すること
-//! （`docs/perf/metal-gemm-tgid-swizzle-ab.md` 実行手順参照。`sudo` 不要の
-//! 非特権コマンドのみを使う設計。`powermetrics` は `sudo` 必須のため不採用）。
-//! フェーズ 1 でいずれかのサイズが安定性ゲート（spread ≤5% 程度）を超過した
-//! 場合、フェーズ 2 の A/B 判定には進まない（「判定不可」を出力して終了する。
-//! 安全側判断: 判定を無効化して中断する方向のみ許す）。
+//! 実行前後に `pmset -g therm` でサーマル状態を記録する（`docs/perf/metal-gemm-tgid-swizzle-ab.md`。
+//! `sudo` 不要の非特権コマンドのみ。`powermetrics` は `sudo` 必須のため使わない）。
+//! フェーズ 1 でいずれかのサイズが安定性ゲート（spread ≤5% 程度）を超えたら、
+//! フェーズ 2 に進まず「判定不可」を出力して終了する。
 
-/// フェーズ 2（prepared 境界）・フェーズ 3（転送込み境界）双方の 1 run 分
-/// 集計から単一 run の参考 verdict を計算する純関数（`docs/perf/
-/// metal-gemm-tgid-swizzle-ab.md` §判断基準〈#795 改定版〉をそのまま
-/// 定数化したもので、新規閾値の導入ではない）。`gemm_fine_barrier_ab_bench.
-/// rs::single_run_verdict`（フェーズ 2 単独入力）と異なり、本関数は
-/// フェーズ 2・フェーズ 3 **双方**の比列を受け取る（#795 判断基準が
-/// 「prepared 境界・転送込み境界の両方で size 2048/4096 の改善」を採用の
-/// 必要条件とするため）。macOS 依存部分（Metal コンテキスト・計測）を
-/// 一切持たないため `#[cfg(target_os = "macos")]` の外に置き、Linux CI
-/// （`cargo test --workspace`）でもユニットテストとして検査対象にする。
+/// フェーズ 2（prepared 境界）・フェーズ 3（転送込み境界）双方の 1 run 分の集計から
+/// 単一 run の参考 verdict を計算する純関数。
 ///
-/// 最終的な採否判断は本関数の 1 run 出力ではなく、5 run 中央値に基づき
-/// `docs/perf/metal-gemm-tgid-swizzle-ab.md` で人間が確定する
-/// （`gemm_fine_barrier_ab_bench.rs` と同じ位置づけ）。本関数の `verdict=`
-/// ログ出力はその中間証跡（機械的 `grep verdict=` で単一 run の判定を
-/// 追える参考表示）にとどまる。
-// Linux CI（`cargo clippy --workspace --all-targets --all-features -- -D
-// warnings`）は本 example の `example` ターゲット（`cfg(test)` 無効・
-// `target_os = "macos"` 無効）を単独でも lint するため、macOS 実機専用の
-// `main`（`macos_impl::main`）からしか呼ばれない本型は非 macOS かつ非
-// テストの経路では文字通り到達不能になり dead_code 検知の対象になる。
-// 本体は macOS 実機（`macos_impl::main`）と `single_run_verdict_tests`
-// （Linux CI でも走る `#[cfg(test)]` ユニットテスト）の双方から使われて
-// おり未使用ではなく cfg 分岐の組み合わせが原因の誤検知にあたるため、
-// その 2 経路以外（非 macOS・非テストの `example` ターゲット単体）でのみ
-// `dead_code` を抑止する（`gemm_fine_barrier_ab_bench.rs` と同型。
-// codex-review 指摘 PR #1372）。
+/// 閾値は `docs/perf/metal-gemm-tgid-swizzle-ab.md` §判断基準の定数化。採用の必要条件が
+/// 両境界での size 2048/4096 の改善なので、フェーズ 2・3 **双方**の比列を受け取る。
+/// macOS 依存部分を持たず `#[cfg(target_os = "macos")]` の外に置き、Linux CI でも検査する。
+/// 最終的な採否は 5 run 中央値に基づき人間が確定し、`verdict=` ログは中間証跡にとどまる。
+// 本体は macOS の `macos_impl::main` と `single_run_verdict_tests` からだけ使われる。
+// 非 macOS・非テストの `example` ターゲット単体では到達不能になり dead_code 誤検知に
+// なるため、その経路だけで抑止する。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleRunVerdict {
@@ -87,8 +49,7 @@ enum SingleRunVerdict {
 // `SingleRunVerdict` の等値比較のみを検証し、`as_str` の文字列表現までは
 // 検証しない）。したがって非 macOS では test cfg の有無に関わらず常に
 // 未使用となるため、`test` を除外条件に含めない
-// （`gemm_fine_barrier_ab_bench.rs` と同型。codex-review 指摘 PR #1372
-// のフォローアップ）。
+// （`gemm_fine_barrier_ab_bench.rs` と同型）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl SingleRunVerdict {
     fn as_str(self) -> &'static str {
@@ -300,8 +261,7 @@ mod macos_impl {
     /// （`result.b_over_a_ratio` は実行時間の比〈レイテンシ比〉であり
     /// TFLOPS 比はその逆数になる。取り違えると採否判定基準
     /// 〈`head_over_base` > 1.0 で改善〉が逆転するため、フェーズ間で
-    /// 重複実装せず 1 箇所に集約する。イシュー #746 PR #763 の
-    /// codex-review・Cursor Bugbot 指摘の再発防止。イシュー #795 計画 Step 1）。
+    /// 重複実装せず 1 箇所に集約する）。
     fn head_over_base_tflops_ratio(size: usize, median_a_secs: f64, median_b_secs: f64) -> f64 {
         tflops(size, median_b_secs) / tflops(size, median_a_secs)
     }
@@ -333,9 +293,7 @@ mod macos_impl {
             // `assert_eq!` の `f32` 数値比較は IEEE 754 の `+0.0 == -0.0` を
             // 区別できず符号ビットの差異を見逃しうるため、`to_bits()` 経由の
             // ビットパターン比較で厳密に検証する
-            // （`tests/gemm_swizzle_bit_match.rs::assert_bit_exact` と同じ理由。
-            // `gemm_fine_barrier_bit_match.rs` codex-review P2 指摘
-            // discussion r3943195893 の教訓を踏襲）。
+            // （`tests/gemm_swizzle_bit_match.rs::assert_bit_exact` と同じ理由）。
             let base_bits: Vec<u32> = base_out.iter().map(|v| v.to_bits()).collect();
             let head_bits: Vec<u32> = head_out.iter().map(|v| v.to_bits()).collect();
             assert_eq!(
@@ -360,7 +318,7 @@ mod macos_impl {
         // 安定性ゲートの値自体は `bench_harness::ab::STABILITY_SPREAD_GATE` を
         // 単一真実源とする（`docs/perf/metal-bench-noise-protocol.md` と同じ値を
         // example 内に直接複製すると、閾値変更時にコードと文書が独立に乖離しうる
-        // ため。codex-review 指摘対応。イシュー #746 PR #763）。
+        // ため）。
         const SPREAD_GATE: f64 = bench_harness::ab::STABILITY_SPREAD_GATE;
         println!(
             "--- フェーズ 1: 安定性セルフチェック（対照カーネル: SimdgroupTiled auto 選択）---"
