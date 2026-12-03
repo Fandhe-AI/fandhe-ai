@@ -1,72 +1,22 @@
-//! イシュー #1326 調査: Metal 4 `tensor<>`＋Metal Performance Primitives
-//! （MPP。`MetalPerformancePrimitives.framework` の `matmul2d`）の
-//! 可用性・`objc2-metal =0.3.2` バインディングからの到達性・純カーネル
-//! 時間（GPU タイムスタンプ）を実測し、「完全自作コア」（REQ-1）との
-//! 整合をユーザーが判断するための材料を整備する診断テスト群。
+//! イシュー #1326 調査: Metal 4 `tensor<>` + Metal Performance Primitives（MPP。`matmul2d`）の可用性・
+//! `objc2-metal =0.3.2` からの到達性・純カーネル時間（GPU タイムスタンプ）を実測する診断テスト群。
+//! 「完全自作コア」（REQ-1）との整合はユーザー判断事項で、結論・採否は出さない
+//! （`docs/backend-metal-mpp-tensor-decision.md` §6）。
 //!
-//! # 位置づけ（調査限定。本番結線なし）
-//!
-//! 本ファイルは `tile.rs`／`gemm.rs`／`shaders/gemm.metal`／
-//! `Cargo.toml`／`Cargo.lock` への変更を一切含まない（新規診断テスト
-//! ファイルの追加のみ）。MPP はシェーダ側 vendor primitive（Cargo 依存
-//! ではなく Metal SDK フレームワークヘッダの `#include`）であり、これを
-//! 自作コアの範囲内と見なすかは `docs/backend-metal-mpp-tensor-decision.md`
-//! §6 でユーザー判断事項として整理する。結論・採否は本ファイルでは
-//! 出さない。
-//!
-//! # 起動経路（計画の Route C。`docs/backend-metal-mpp-tensor-decision.md`
-//! §2 参照）
-//!
-//! `MTLComputeCommandEncoder`（classic encoder。既存 `MetalContext::
-//! encode` 経路）には tensor を直接バインドする API が存在しない
-//! （SDK 26 系 `MTLComputeCommandEncoder.h` 実測）。そのためカーネルは
-//! `device const float*`／`device float*`（通常のバッファ引数）を受け取り、
-//! カーネル本体内で `tensor<device float, dextents<int32_t,2>,
-//! tensor_inline>(ptr, extents)` を構築してから `mpp::tensor_ops::
-//! matmul2d<Descriptor, execution_simdgroups<4>>::run` を呼ぶ。ホスト側は
-//! 既存の `setBuffer_offset_atIndex`／`setBytes_length_atIndex`／
-//! `dispatchThreadgroups_threadsPerThreadgroup` のみで完結し、
-//! `MTLTensor`／`MTL4*`（Route A'／B。到達性のみ doc に記録し本ファイルは
-//! 実装しない）は不要。
-//!
-//! # 正方行列限定（N=M=K）
-//!
-//! 本調査は純カーネル時間比較が目的のため、`gen_square_ab` が生成する
-//! N×N 正方行列のみを対象とする。extents 順序（`extent(0)` が連続
-//! 次元。ヘッダ注記「NN では K = A.extents().extent(0) = B.extents().
-//! extent(1)」）は非正方形状で取り違えやすいが、正方形状では
-//! `dextents<int32_t,2>(n, n)` のみで済み、この論点を回避できる
-//! （非正方・転置パターンは本イシューのスコープ外。§8 参照）。
-//!
-//! # MSL ソースの配置（`src/shaders/` に置かない理由）
-//!
-//! `src/shaders/*.metal` は本番 `include_str!` 対象・`shader_source_
-//! evidence` テストの走査対象のため、本調査専用のソースをそこへ
-//! 置くと本番シェーダ集合に誤って混入したように見える。本モジュール
-//! 内の `const &str` として保持し、Apple ヘッダ本文はリポジトリへ
-//! 複製しない（システムパスの `#include` のみで参照する）。
-//!
-//! # 配置理由（既存診断テスト群と同じ判断）
-//!
-//! `crate::context::MetalContext`・`crate::buffer::MetalBuffer`・
-//! `crate::pipeline::{compile_options, make_pipeline}`（いずれも
-//! `pub(crate)`）・`crate::gemm_reuse_phase_diag_tests::{gen_square_ab,
-//! median_of}`（`pub(crate)`）へ到達するため、integration test では
-//! なく `lib.rs` の兄弟モジュールとして配置する。`objc2` 系 FFI 型に
-//! 触れるため `cfg(all(test, target_os = "macos"))` を付ける。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! `MetalContext::synchronize_with_gpu_timestamps` はプロセスワイドの
-//! 完了バッチ数を検証するため、GPU 上での複数テストスレッド競合を
-//! 避ける必要がある（既存診断テストと同じ理由）。
-//!
-//! # unsafe の範囲
-//!
-//! 新規 `unsafe` は本ファイル内（`#[cfg(test)]` 限定）に閉じ、
-//! `encode_dispatch_tiled`（`gemm.rs`）と同一形の FFI 呼び出し
-//! （`setBuffer_offset_atIndex`／`setBytes_length_atIndex`）のみを
-//! 追加する。本番コードへの unsafe 追加はない。
+//! - 調査限定・本番結線なし: `tile.rs`／`gemm.rs`／`shaders/gemm.metal`／`Cargo.toml` は不変。
+//! - 起動経路（Route C。同 §2）: classic encoder（`MetalContext::encode`）には tensor を直接バインドする
+//!   API がないため、カーネルは通常のバッファ引数を受け取り、本体内で `tensor<device float, dextents<int32_t,2>,
+//!   tensor_inline>(ptr, extents)` を構築して `mpp::tensor_ops::matmul2d<Descriptor, execution_simdgroups<4>>::run`
+//!   を呼ぶ。ホスト側は既存の `setBuffer_offset_atIndex`／`setBytes_length_atIndex`／
+//!   `dispatchThreadgroups_threadsPerThreadgroup` のみで足りる（`MTLTensor`／`MTL4*` は未実装）。
+//! - 正方行列限定（N=M=K）: 純カーネル時間比較が目的で `gen_square_ab` の N×N のみを対象とする
+//!   （extents 順序〈`extent(0)` が連続次元〉の取り違えを避ける。非正方・転置はスコープ外。同 §8）。
+//! - MSL ソースは `src/shaders/` に置かない（本番 `include_str!` 対象・`shader_source_evidence` の走査対象で、
+//!   本番シェーダ集合に混入して見えるため）。`const &str` で保持し、Apple ヘッダ本文は複製しない。
+//! - 配置: `pub(crate)` の `MetalContext`・`MetalBuffer`・`crate::pipeline::*`・`crate::gemm_reuse_phase_diag_tests::*`
+//!   へ届くよう `lib.rs` の兄弟モジュールとし、`cfg(all(test, target_os = "macos"))`。実行は `--test-threads=1` 必須
+//!   （`MetalContext::synchronize_with_gpu_timestamps` がプロセスワイドの完了バッチ数を検証するため）。
+//! - unsafe は `#[cfg(test)]` 内の、`encode_dispatch_tiled`（`gemm.rs`）と同一形の FFI 呼び出しのみ。
 
 use objc2::rc::Retained;
 use objc2_metal::{
@@ -81,34 +31,18 @@ use crate::gemm_reuse_phase_diag_tests::{gen_square_ab, median_of};
 use crate::pipeline::{MtlLibrary, MtlPipeline};
 
 /// MPP `matmul2d`（NN・f32・`relaxed_precision=false`）の Route C 実装。
-/// `M`/`N`/`K` は正方形状前提のため単一の `constant uint&`（buffer(3)）
-/// で渡す。`matmul2d_descriptor` のタイル（64×32）・`execution_
-/// simdgroups<4>` は `MetalPerformancePrimitives.framework/Headers/
-/// MPPTensorOpsMatMul2d.h` 冒頭の基本例をベースに、`coding-rust.md`
-/// 「境界検査を省略しない」（性能下限・最適化の達成を理由にカーネル側の
-/// 手動境界チェックを省略しない。CPU/CUDA/Metal 全カーネルに適用）を
-/// 満たすため、`tgid` から算出したタイルオフセットをカーネル本体側で
-/// 明示的に検査する早期 return ガードを追加した（`slice()`／
-/// `matmulOp.run` へ未検査のまま渡さない）。端タイル（n が 64/32 で
-/// 割り切れない場合の残余サイズ）の実際の縮約処理自体は
-/// `matmul2d_descriptor` の `dynamic_extent` 契約に基づき
-/// `matmul2d::run` 側で行われる（ヘッダ冒頭コメント。MPP 自身が公開
-/// する dynamic extent API を使う設計であり、本カーネル側の明示的な
-/// 早期 return ガードと役割分担する）。
+/// `M`/`N`/`K` は正方形状前提のため単一の `constant uint&`（buffer(3)）で渡す。
+/// `matmul2d_descriptor` のタイル（64×32）・`execution_simdgroups<4>` は
+/// `MetalPerformancePrimitives.framework/Headers/MPPTensorOpsMatMul2d.h` 冒頭の基本例に基づく。
 ///
-/// **`tgid.x`/`tgid.y` の割当はヘッダ冒頭のコメント例（`A.slice(0,
-/// tgid.y*64)`／`B.slice(tgid.x*32, 0)`）をそのまま採用すると M4 Max
-/// 実機で出力の約半数が不一致になることを実測で確認した（イシュー
-/// #1326 実装時。`docs/backend-metal-mpp-tensor-decision.md` §2.3）。
-/// 同ヘッダの `if (tgid.x*64 + 63 < M && tgid.y*32 + 31 < N)` 境界検査
-/// コメント（`tgid.x` が M タイル・`tgid.y` が N タイルを指す）と
-/// dispatch grid（`MTLSizeMake((M+63)/64, (N+31)/32, 1)`。width=M
-/// タイル数）は整合するため、**冒頭のコメント例の `tgid.x`/`tgid.y` は
-/// 誤記（非コンパイル対象のコメントであるため実測で検出されなかった
-/// 可能性が高い）と判断し、境界検査コメント・dispatch grid と整合する
-/// 向き（`tgid.x`→M タイル・`tgid.y`→N タイル）へ入れ替えて実装した**。
-/// 本ファイルの `mpp_matches_cpu_reference`（正確性スモーク）で入れ替え
-/// 後の実装が REQ-2 複合判定に pass することを確認済み。
+/// - 境界検査: `coding-rust.md`「境界検査を省略しない」のため、`tgid` から算出したタイルオフセットを
+///   カーネル側で明示検査する早期 return ガードを置く（`slice()`／`matmulOp.run` へ未検査のまま渡さない）。
+///   端タイルの残余サイズの縮約自体は `matmul2d_descriptor` の `dynamic_extent` 契約により `matmul2d::run` が行う。
+/// - `tgid` の向き: `tgid.x`→M タイル・`tgid.y`→N タイル。ヘッダ冒頭のコメント例（`A.slice(0, tgid.y*64)`／
+///   `B.slice(tgid.x*32, 0)`）のままだと M4 Max 実機で出力の約半数が不一致になる（実測。
+///   `docs/backend-metal-mpp-tensor-decision.md` §2.3）ため、同ヘッダの境界検査コメント
+///   （`tgid.x*64 + 63 < M && tgid.y*32 + 31 < N`）・dispatch grid（`MTLSizeMake((M+63)/64, (N+31)/32, 1)`）と
+///   整合する向きに入れ替えている。`mpp_matches_cpu_reference` が REQ-2 複合判定の pass を確認する。
 const MPP_GEMM_NN_F32_SRC: &str = r#"
 #include <metal_stdlib>
 #include <metal_tensor>

@@ -1,26 +1,18 @@
-//! Metal バックエンドのメモリ操作（TASK-1.9b・#45）。
+//! Metal バックエンドのメモリ操作。
 //!
-//! `fandhe_ai_tensor_core::buffer::MemoryOps` の Metal 実装。既存の
-//! [`crate::buffer::MetalBuffer`]（TASK-1.8a・#38。`new_with_data`／
-//! `new_zeroed`／`read_to_vec`）をそのまま再利用する。本モジュール
-//! 自体は新規 `unsafe` を追加しない（`.claude/rules/security.md` の
-//! 「unsafe は必要最小限」方針。FFI 境界の safety 根拠は `buffer.rs`
-//! 側に集約済み）。TASK-#201（REQ-14 14-3）で追加した
-//! `MetalBuffer::zero_fill` のみ、`read_to_vec` と対になる書き込み版
-//! FFI アクセスとして `buffer.rs` 側に 1 箇所追加している
-//! （`buffer.rs` モジュールコメント「Safety 境界」参照）。
+//! `fandhe_ai_tensor_core::buffer::MemoryOps` の Metal 実装。既存の [`crate::buffer::MetalBuffer`]
+//! （`new_with_data`／`new_zeroed`／`read_to_vec`）を再利用し、本モジュール自体は新規 `unsafe` を
+//! 追加しない（`.claude/rules/security.md`。FFI 境界の safety 根拠は `buffer.rs` に集約）。
+//! `MetalBuffer::zero_fill` だけが `read_to_vec` と対になる書き込み版 FFI アクセスで、
+//! `buffer.rs` 側に 1 箇所ある（`buffer.rs` モジュールコメント「Safety 境界」参照）。
 //!
-//! `StorageModeShared`（Apple Silicon の UMA。`buffer.rs` モジュール
-//! コメント参照）のため CUDA のような明示的な非同期**転送**は不要だが、
-//! イシュー #1017（コマンドバッファ共有バッチ）導入後は
-//! **`context.rs::MetalContext::synchronize` を経由する**（`download_inner`／
-//! `PoolZeroFill::zero_fill` 双方）。`sgd.rs::MetalSgd::run` 等が
-//! `ctx.encode`（バッファ結線のみ・待たない）でバッチへ積んだ dispatch
-//! は GPU 完了前に `contents()` のバイト列を確定させない: `synchronize`
-//! を挟まないまま `read_to_vec`／`zero_fill` を呼ぶと、GPU がまだ書き
-//! 込み中のバッファを読む・GPU 実行中のバッファへ上書きする未定義動作の
-//! 危険がある（UMA は物理メモリ共有を保証するのみで、CPU/GPU 間の
-//! **実行順序**の保証はコマンドバッファの完了同期に依存する）。
+//! `StorageModeShared`（Apple Silicon の UMA）のため CUDA のような明示的な非同期転送は不要だが、
+//! `download_inner`／`PoolZeroFill::zero_fill` は **`context.rs::MetalContext::synchronize` を
+//! 経由する**。`sgd.rs::MetalSgd::run` 等が `ctx.encode`（結線のみ・待たない）でバッチへ積んだ
+//! dispatch は GPU 完了前に `contents()` のバイト列を確定させないため、`synchronize` を挟まずに
+//! `read_to_vec`／`zero_fill` を呼ぶと、GPU が書き込み中のバッファを読む・実行中のバッファへ上書きする
+//! 未定義動作になる（UMA が保証するのは物理メモリ共有のみで、CPU/GPU 間の実行順序は
+//! コマンドバッファの完了同期に依存する）。
 
 use std::any::Any;
 use std::mem::size_of;
@@ -37,25 +29,18 @@ use fandhe_ai_tensor_core::pool::PoolZeroFill;
 
 /// Metal バッファの具体ハンドル。
 ///
-/// `numel == 0`（空テンソルの契約。`fandhe_ai_tensor_core::buffer` モジュール
-/// コメント参照）では `buffer` を `None` とする。`MetalBuffer::new_with_data`／
-/// `new_zeroed` はいずれも長さ 0 を `MetalError::ZeroLengthAllocation`
-/// として FFI 呼び出し前に拒否するため（`buffer.rs::checked_byte_len`）、
-/// 空テンソルはこのハンドル自体を経由して Metal 側の拒否を回避する。
+/// `numel == 0`（空テンソルの契約。`fandhe_ai_tensor_core::buffer` モジュールコメント参照）では
+/// `buffer` を `None` とする。`MetalBuffer::new_with_data`／`new_zeroed` は長さ 0 を FFI 呼び出し前に
+/// `MetalError::ZeroLengthAllocation` で拒否する（`buffer.rs::checked_byte_len`）ため、
+/// 空テンソルはこのハンドルで Metal 側の拒否を回避する。
 ///
-/// `_alloc`（[`TrackedAllocation`]。TASK-14.1b・#175）は `buffer` より後に
-/// 宣言しており、フィールドは宣言順に drop される Rust の規則により
-/// `buffer`（`MetalBuffer` 内部の `Retained<MtlBuffer>` の解放）の後に
-/// drop される。`TrackedAllocation::drop` は `buffer` の中身を参照せず
-/// 確保時に記録したバイト数を `AllocationTracker` へ返すだけ
-/// （`backend-cpu::CpuBufferHandle`／`backend-cuda::CudaBufferHandle` の
-/// `_alloc` と同型の契約）であるため、drop 順は計測上問題にならない。
-/// `pub(crate)`（イシュー #935・`docs/device-resident-update-design.md`
-/// §3.2 で `ops.rs::MetalBackendOps::sgd_step_device`／`sgd.rs::MetalSgd::run`
-/// が `DeviceBuffer::downcast_handle_mut` 経由で in-place 書き換えを行う
-/// ために `crate::memory::MetalBufferHandle` として参照する必要があり、
-/// 可視性を crate 内に広げた。`backend-cpu::CpuBufferHandle`／
-/// `backend-cuda::CudaBufferHandle` と同じ判断）。
+/// `_alloc`（[`TrackedAllocation`]）は `buffer` より後に宣言し、宣言順 drop により `buffer` の
+/// 解放後に drop される。`TrackedAllocation::drop` は `buffer` を参照せず確保時のバイト数を
+/// `AllocationTracker` へ返すだけなので drop 順は計測に影響しない
+/// （`backend-cpu::CpuBufferHandle`／`backend-cuda::CudaBufferHandle` の `_alloc` と同型）。
+/// `pub(crate)` なのは、`ops.rs::MetalBackendOps::sgd_step_device`／`sgd.rs::MetalSgd::run` が
+/// `DeviceBuffer::downcast_handle_mut` 経由で in-place 書き換えを行うため
+/// （`docs/device-resident-update-design.md` §3.2）。
 #[derive(Debug)]
 pub(crate) struct MetalBufferHandle {
     pub(crate) buffer: Option<MetalBuffer>,
@@ -89,26 +74,16 @@ pub struct MetalMemory {
 
 impl MetalMemory {
     /// 初期化済みの [`MetalContext`] から `MetalMemory` を構築する。
-    /// 新規の計測系列を持つトラッカーを生成する
-    /// （`backend-cpu::CpuMemory::new` と同型）。
+    /// 新規の計測系列を持つトラッカーを生成する（`backend-cpu::CpuMemory::new` と同型）。
     ///
-    /// 内部で [`Self::from_shared`] へ委譲する（`Arc::new` で包むだけの
-    /// 薄いラッパー）。呼び出し元が単発で所有権を持つ `MetalContext` を
-    /// そのまま渡せるよう、シグネチャは変更しない（非破壊）。
+    /// [`Self::from_shared`] へ委譲する薄いラッパー。
     ///
-    /// **注意（イシュー #1017）**: `context` は呼び出し元が新規構築した
-    /// 専用インスタンスであり、`ops::MetalBackendOps`（`sgd_step_device`
-    /// 等）が内部で使う `context_cache::cached_context()`（プロセス全体
-    /// シングルトン）とは**別のバッチ状態**を持つ。本コンストラクタ経由の
-    /// `MetalMemory`（例: `bench-harness::peak_memory`・
-    /// `tests/memory_roundtrip.rs`）で `download`／`zero_fill` を呼んでも、
-    /// `MetalBackendOps` 経由でディスパッチされた別コンテキストのバッチ
-    /// （SGD 等）は同期しない。この経路を SGD デバイス常駐更新
-    /// （`fandhe_ai_autodiff::optim::device_store::DeviceParamStore`）と
-    /// 混在させない（同ストアは `tape.ops().memory_ops()` →
-    /// `MetalBackendOps::memory_ops()` → [`Self::from_shared`]
-    /// （プロセス共有コンテキスト）経由に固定されており、この懸念は
-    /// 生じない）。
+    /// **注意**: `context` は呼び出し元が新規構築した専用インスタンスで、`ops::MetalBackendOps`
+    /// が使う `context_cache::cached_context()`（プロセス全体シングルトン）とは別のバッチ状態を持つ。
+    /// この `MetalMemory` で `download`／`zero_fill` を呼んでも、`MetalBackendOps` 経由で
+    /// 別コンテキストへ積まれたバッチ（SGD 等）は同期しない。SGD デバイス常駐更新
+    /// （`fandhe_ai_autodiff::optim::device_store::DeviceParamStore`）とは混在させないこと
+    /// （同ストアは [`Self::from_shared`]〈プロセス共有コンテキスト〉経由に固定されている）。
     pub fn new(context: MetalContext) -> Self {
         Self::from_shared(Arc::new(context))
     }
@@ -166,8 +141,7 @@ impl MemoryStats for MetalMemory {
 /// `crate::ops`（GEMM ディスパッチ）からも `MetalContext::new` の
 /// エラー変換に再利用される（`pub(crate)`）。`DeviceUnavailable` を
 /// `MetalDeviceProvider::select`（`device.rs`）と同一の
-/// `BackendError::DeviceUnavailable` に統一するため（Bugbot 指摘対応。
-/// PR #262 レビュースレッド）。
+/// `BackendError::DeviceUnavailable` に統一するため。
 pub(crate) fn map_metal_error(err: MetalError) -> BackendError {
     match err {
         MetalError::ZeroLengthAllocation => {
@@ -185,7 +159,7 @@ pub(crate) fn map_metal_error(err: MetalError) -> BackendError {
         // CUDA 実装（`backend-cuda/src/memory.rs::map_cuda_error`）の
         // `CudaError::InvalidShape { detail } => BackendError::
         // DeviceAllocationFailed(detail)` と同じ変換先に揃える
-        // （レビュー指摘対応。detail を保持したまま伝播する）。
+        // （detail を保持したまま伝播する）。
         MetalError::ShapeMismatch { detail } => BackendError::DeviceAllocationFailed(detail),
         other => BackendError::KernelLaunchFailed(other.to_string()),
     }
@@ -250,50 +224,18 @@ impl MetalMemory {
             })
         } else {
             let buf = MetalBuffer::alloc_zeroed_pooled(&self.context, numel)?;
-            // `alloc_zeroed_pooled` は `self.context` がプロセスワイド
-            // singleton と一致する場合のみプール経由（`Backing::Pooled`）
-            // になり、一致しない場合（`MetalMemory::new` 経由の専有
-            // コンテキスト。`tests/memory_roundtrip.rs`・`bench-harness::
-            // peak_memory` が使う経路）は `new_zeroed` と同一の専有確保
-            // （`Backing::Owned`）へフォールバックする
+            // `alloc_zeroed_pooled` は `self.context` がプロセスワイド singleton と一致する場合のみ
+            // プール経由（`Backing::Pooled`）になり、一致しない場合（`MetalMemory::new` 経由の
+            // 専有コンテキスト）は `new_zeroed` と同じ専有確保（`Backing::Owned`）へフォールバックする
             // （`buffer.rs::MetalBuffer::singleton_context_matching`）。
             //
-            // **常に論理バイト数（`checked_byte_len(numel)`）を
-            // `self.tracker` へ計上する（codex-review P1 是正。PR #1063）**:
-            // 旧稿はプール経由（`MetalBuffer::is_pooled() == true`。
-            // 二重計上防止のためだけの用途を失ったため本 PR で
-            // 削除済み）の場合に `0` バイトを積んでいた。理由付けは
-            // 「`crate::pool::
-            // MetalAllocator::tracker`（`RawMetalBuffer::_alloc`）に
-            // 既に計上されているため二重計上を避ける」だったが、
-            // `MetalAllocator::tracker` と `self.tracker`（`MetalMemory`
-            // 自身のフィールド）は**別々の `Arc<AllocationTracker>`
-            // インスタンス**であり、両者を合算する経路はどこにも
-            // 存在しない（`MetalAllocator` 自体は `MemoryStats` を
-            // 実装しておらず、REQ-14 の公開契約〈`allocated_bytes`／
-            // `peak_allocated_bytes`〉から到達可能なのは `self.tracker`
-            // のみ）。つまり「二重計上」は実際には発生しておらず、
-            // `0` を積む分岐は本節冒頭（上記コメント §139-142 相当。
-            // `impl MemoryStats for MetalMemory`）が明記する「CPU/CUDA/
-            // Metal で同一契約」を破る過小計上バグだった
-            // （`static_metal_memory()`〈`ops.rs`〉経由の cached
-            // singleton context は常にプール経由になるため、通常の
-            // `MemoryOps::alloc_zeroed` 呼び出し経路で実害が生じていた。
-            // codex-review 指摘）。CUDA 側（`backend-cuda::memory::
-            // CudaMemory::alloc_zeroed_inner`）は `self.stream.
-            // alloc_zeros` を直接呼び `backend-cuda::pool::
-            // CudaAllocator`（GEMM 等ホットパス専用。REQ-14 の
-            // `MemoryOps` 経路とは別系統）を一切経由しないため同種の
-            // 問題を構造的に持たない。CUDA 側の契約（`MemoryStats` は
-            // 常に論理確保量を反映する）に Metal 側を揃えるため、
-            // 上記の判定分岐は廃し常に `checked_byte_len` を計上する
-            // （プール経由の物理容量〈サイズクラス丸め後の
-            // capacity〉ではなく、他バックエンドと同じ論理要求量を
-            // 計上する契約は維持する）。プール実装自体が持つ物理確保量
-            // の計測（`crate::pool::MetalAllocator::stats()`〈`PoolStats::
-            // cached_bytes`〉との統合）は `docs/device-memory-pool-
-            // design.md` §8 スコープ外〈bench-harness の独自計測経路
-            // との統合〉として申し送り済みのまま変更しない。
+            // 常に論理バイト数（`checked_byte_len(numel)`）を `self.tracker` へ計上する。
+            // `crate::pool::MetalAllocator::tracker` と `self.tracker` は別々の
+            // `Arc<AllocationTracker>` で合算経路が無く、REQ-14 の公開契約
+            // （`allocated_bytes`／`peak_allocated_bytes`）から到達できるのは `self.tracker` だけのため、
+            // プール経由で 0 を積むと過小計上になる（CUDA/CPU と同じ「論理確保量を反映」契約を保つ）。
+            // サイズクラス丸め後の物理容量は計上しない。プール側の物理確保量の計測統合は
+            // `docs/device-memory-pool-design.md` §8 でスコープ外としている。
             let tracked_bytes = checked_byte_len(numel)?;
             let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), tracked_bytes);
             Box::new(MetalBufferHandle {
@@ -401,7 +343,7 @@ impl MetalMemory {
         // { bytes: 0 }` のような実態と異なる variant に化けさせず、
         // 元の `ShapeError` の詳細を `MetalError::ShapeMismatch` として
         // 保持する（CUDA 実装の `CudaError::InvalidShape { detail:
-        // format!(...) }` と同型の防御的経路。レビュー指摘対応）。
+        // format!(...) }` と同型の防御的経路）。
         Tensor::new(data, buffer.shape()).map_err(|err| MetalError::ShapeMismatch {
             detail: format!("download produced a shape-inconsistent tensor: {err}"),
         })
@@ -424,7 +366,7 @@ impl MemoryOps for MetalMemory {
         // には「デバイス確保失敗」「デバイス利用不可」等の既存 variant
         // しかなく、`map_metal_error` を経由すると実態と異なるエラー種別
         // （`DeviceUnavailable`）に化けてしまうため、ここで直接判定する
-        // （3 バックエンド共通のハンドル型不一致検出。レビュー指摘対応）。
+        // （3 バックエンド共通のハンドル型不一致検出）。
         if buffer.downcast_handle::<MetalBufferHandle>().is_none() {
             return Err(BackendError::DeviceMismatch);
         }
@@ -459,36 +401,21 @@ impl MemoryOps for MetalMemory {
             .collect()
     }
 
-    /// [`MemoryOps::upload_into`] の Metal 実装（イシュー #1555）。
+    /// [`MemoryOps::upload_into`] の Metal 実装。
     ///
-    /// `ops::MetalBackendOps::gemm_fp32_strict_into` を成立させるには
-    /// `DeviceParamStore::step`（`crates/autodiff/src/optim/
-    /// device_store.rs` の `any_resident == true` 分岐）が bias 等
-    /// resident 経由でない勾配を grad staging バッファへ直接書き込む
-    /// 経路（本メソッド）も必要（既定 `Unsupported` のままだと resident
-    /// weight grad が 1 個でも成功した時点で `step()` がこの分岐へ入り
-    /// `Unsupported` で fail-closed に失敗する）。
+    /// `DeviceParamStore::step`（`crates/autodiff/src/optim/device_store.rs` の `any_resident == true`
+    /// 分岐）が resident 経由でない勾配（NN/TT・分類不能形状の bias 等）を grad staging バッファへ
+    /// 直接書き込むために必要。既定 `Unsupported` のままだと `step()` が fail-closed で失敗する
+    /// （`gemm_fp32_strict_into` を成立させる前提）。NT/TN の bias は
+    /// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked` が d_weight と同一の
+    /// `ctx.encode` 内で書くため、この経路を通らない。
     ///
-    /// `zero_fill`（`buffer.rs`）と同じ理由で、書き込み前に
-    /// `self.context.synchronize()` を挟む: `StorageModeShared` は
-    /// 物理メモリ共有のみを保証し、GPU 側の未完了書き込み（本メソッドの
-    /// 典型的な呼び出し元では、直前に `gemm_fp32_strict_into` が同じ
-    /// `dst` バッファの別オフセットへ encode-only で積んだ d_weight
-    /// dispatch）と host 側の書き込みの**実行順序**は保証しないため
-    /// （モジュール冒頭コメント）。この同期は `gemm_fp32_strict_into`
-    /// が回避した「GEMM 個別 download」より早い段階（bias 分の
-    /// `upload_into` 呼び出し時点）に 1 回だけ発生し、それ以降の
-    /// `SgdStepDeviceTracked` 等は改めて同期しない（`ops.rs::
-    /// MetalBackendOps::gemm_fp32_strict_into` doc「同期の回収」参照）。
-    ///
-    /// **イシュー #1566 追記**: NT/TN 判定される bias（weight と同じ
-    /// `layout::classify_2d` 条件を満たす層）は `ops::MetalBackendOps::
-    /// gemm_fp32_strict_into_with_bias_reduce_tracked` が d_weight と
-    /// 同一 `ctx.encode` 呼び出し内で encode-only に書き込むため、
-    /// この `upload_into` 経由の bias 書き込み自体を経由しなくなった。
-    /// 本メソッドは NN/TT・分類不能形状の bias（引き続きホスト経由）・
-    /// CUDA（既定 `Unsupported` のまま）・その他 resident 非対応の
-    /// 勾配に対して呼ばれ続ける。
+    /// 書き込み前に `self.context.synchronize()` を挟む（`zero_fill`〈`buffer.rs`〉と同じ理由）。
+    /// `StorageModeShared` は物理メモリ共有のみを保証し、GPU の未完了書き込み
+    /// （直前に同じ `dst` の別オフセットへ積まれた d_weight dispatch 等）と host 書き込みの
+    /// 実行順序は保証しない。この同期は bias の `upload_into` 時点で 1 回だけ発生し、以降の
+    /// `SgdStepDeviceTracked` 等は再同期しない（`ops.rs::MetalBackendOps::gemm_fp32_strict_into`
+    /// の「同期の回収」参照）。
     fn upload_into(
         &self,
         tensor: &Tensor<f32>,
@@ -535,28 +462,17 @@ impl MemoryOps for MetalMemory {
         Ok(())
     }
 
-    /// [`MemoryOps::with_host_view`] の Metal 実装（イシュー #1335）。
+    /// [`MemoryOps::with_host_view`] の Metal 実装。
     ///
-    /// `download_inner` と同じ同期契約（`self.context.synchronize()` を
-    /// `contents()` 借用の前に必ず挟む。イシュー #1017・モジュール冒頭
-    /// コメント参照）を保ったまま、`MetalBuffer::as_host_slice` で
-    /// `StorageModeShared` バッファの CPU 可視アドレスを**直接借用**し
-    /// `read_to_vec`（`Vec` 確保 + memcpy）を経由しない（`docs/perf/
-    /// metal-gemm-reuse-phase-breakdown.md` §4 が指摘する `host_copy`
-    /// コストの削減経路そのもの）。`numel == 0`（`handle.buffer ==
-    /// None`）は空スライスをそのまま渡す（モジュール冒頭「空テンソルの
-    /// 契約」）。
+    /// `download_inner` と同じ同期契約（`self.context.synchronize()` を `contents()` 借用の前に
+    /// 必ず挟む。モジュール冒頭コメント参照）のまま、`MetalBuffer::as_host_slice` で
+    /// `StorageModeShared` バッファの CPU 可視アドレスを直接借用し、`read_to_vec`
+    /// （`Vec` 確保 + memcpy）を経由しない。`numel == 0`（`handle.buffer == None`）は空スライスを渡す。
     ///
-    /// **P0 是正（codex-review 指摘・イシュー #1335）**: `MemoryOps::
-    /// with_host_view` は借用の寿命をクロージャ `f` の実行区間に閉じる
-    /// ことで、`MetalBuffer::as_host_slice`（`pub(crate) unsafe fn` へ
-    /// 格下げ済み。`buffer.rs` ドキュメンテーションコメント参照）が
-    /// クレート外へ漏れることを防ぐ安全な公開面である。呼び出し元は
-    /// `f` の内部で同じ `buffer` への GPU dispatch を発行しないこと
-    /// （`MemoryOps::with_host_view` トレイト側のドキュメンテーション
-    /// コメント「復帰時点でデバイス側の書き込みが完了していること」の
-    /// 契約と対応。`f` 内で新たな書き込みを発行しない限り、借用が
-    /// `deref` 経由で外部へ escape することはない）。
+    /// 借用の寿命をクロージャ `f` の実行区間に閉じることで、`pub(crate) unsafe fn` の
+    /// `MetalBuffer::as_host_slice` がクレート外へ漏れない安全な公開面にしている。
+    /// 呼び出し元は `f` の内部で同じ `buffer` への GPU dispatch を発行しないこと
+    /// （`MemoryOps::with_host_view` の「復帰時点でデバイス側の書き込みが完了していること」と対応）。
     fn with_host_view(
         &self,
         buffer: &DeviceBuffer<f32>,
@@ -672,8 +588,7 @@ mod tests {
 
     /// pooled 経路（`static_metal_memory()` が使う singleton
     /// `MetalContext`）でも `MemoryStats::allocated_bytes`／
-    /// `peak_allocated_bytes` が論理要求バイト数を反映することを確認
-    /// する（codex-review P1 是正の回帰テスト。PR #1063）。
+    /// `peak_allocated_bytes` が論理要求バイト数を反映することを確認する。
     ///
     /// `context_cache::cached_context()` は `pub(crate)` のため、この
     /// 検証は外部統合テスト（`tests/memory_roundtrip.rs`）ではなく
