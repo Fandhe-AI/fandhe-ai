@@ -12,7 +12,7 @@
 //!   常駐バッファ計測（`upload_f16`／`alloc_output_f16`／`launch_f16`／`synchronize`）を使い転送差し引きは行わない。
 //!   大容量バッファの per-call 確保＋転送が二峰性を示すため（`docs/perf/cuda-wmma-f16-perf-triage.md`）。
 //!
-//! 前提: 実機（compute capability 8.0 以降・NVRTC 搭載）必須の `#[ignore]` テストで、通常 CI では走らない。
+//! 前提: 実機（compute capability 8.0 以降〈より厳しい `CudaMmaGemm` の下限に両テストを揃える〉・NVRTC 搭載）必須の `#[ignore]` テストで、通常 CI では走らない。
 //! opt カーネルは `wmma_f16_opt_available`／`wmma_tf32_opt_available` で可用性を断定してから計測する（黙った基本版フォールバックを防ぐ）。
 //!
 //! ```sh

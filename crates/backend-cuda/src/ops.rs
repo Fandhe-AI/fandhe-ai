@@ -11384,7 +11384,7 @@ mod tests {
 
     /// `[1]` を `broadcast_to([1usize << 63])` した巨大な非 contiguous view を小さい `size=[3]` へ縮小する
     /// `interpolate` の回帰テスト。出力側のバイトサイズは小さく `interpolate_out_shape` の検査を通るが、
-    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)`）は入力側の巨大な要素数で capacity overflow panic しうる。
+    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)`）は入力側の巨大な要素数（`f32` 換算で `isize::MAX` バイト超）で capacity overflow panic しうる。
     /// `.contiguous()` 前の `checked_bytes_for::<f32>` による確保前検査が `with_driver_call` 前に完了するため、
     /// GPU 非依存の通常テストとして Linux CI でも実行できる。
     #[test]
