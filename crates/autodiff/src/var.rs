@@ -3663,7 +3663,8 @@ impl<'t> Var<'t> {
     /// `conv2d` 内部の再検査は fail-closed の二重検査として許容する。`conv2d` のバックエンド失敗
     /// （`Unsupported` 以外）で view ノードが残る点は他の eager 演算と同じ。CUDA／Metal の
     /// im2col／col2im カーネルは `conv2d` 側の override へそのまま委譲される。
-    /// CUDA／Metal 実機実測は #1771。`nn::Conv1d` 層・`compat::Sequential::add_conv1d` は対象外（#1770）。
+    /// CUDA／Metal 実機実測は #1771、
+    /// `nn::Conv1d` 層・`compat::Sequential::add_conv1d` は対象外（#1770）。
     #[allow(clippy::too_many_arguments)]
     pub fn conv1d(
         &self,

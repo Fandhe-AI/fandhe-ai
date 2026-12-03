@@ -888,7 +888,7 @@ impl TriCase {
             .collect();
         // swap なしは `a − n ≈ [−2, …]`（`d_an > d_ap` 側で `p − n` の距離が大きい）。swap ありは `p − n` を
         // `a − n` より近くする配置（`p − n = [0.5, …]`、`a − n = (a − p) + (p − n) = [1.5, …]`）にして
-        // `d_pn < d_an` とし、`an_coeff = 0`・`c_pn = 1` の `g_pn`／`epn` 経路（Bugbot 指摘）を実際に通す。
+        // `d_pn < d_an` とし、`an_coeff = 0`・`c_pn = 1` の `g_pn`／`epn` 経路を実際に通す。
         let van: Vec<f32> = (0..self.d)
             .map(|k| {
                 if self.swap {
@@ -1529,8 +1529,8 @@ fn triplet_closed_form_matches_f64_central_difference() {
 // 後続（#4090〜#4096）が受理に変える入力（設計 §82.4）
 // =====================================================================================
 
-/// 後続の既定 CE・CEWO の切り替え（#4093・#4094）で受理に変える入力（#4094 で C=100 の 2 件が受理に変わった。
-/// C=1000・2100 は拒否のまま）。旧判定では「相殺判定の `coeff·m` の項だけ」で拒否されるが、実際の f32 の二階は f64 の閉じた式と REQ-2 の閾値の 1/4 以内で一致する。
+/// 既定 CE・CEWO で受理に変える入力（C=100 の 2 件が受理。C=1000・2100 は拒否のまま）。
+/// 相殺判定の `coeff·m` の項だけでは拒否されるが、実際の f32 の二階は f64 の閉じた式と REQ-2 の閾値の 1/4 以内で一致する。
 fn ce_followup_candidates() -> Vec<CeCase> {
     let mk = |kind, c, margin, exp| CeCase {
         kind,
@@ -1628,7 +1628,7 @@ fn loss_class_followup_candidates_are_req2_within_f64() {
     }
 }
 
-/// 既存の拒否プローブの入力（Codex・Bugbot 指摘）に近い入力は拒否のままで、実際の f32 の二階が REQ-2 を
+/// 既存の拒否プローブの入力に近い入力は拒否のままで、実際の f32 の二階が REQ-2 を
 /// 外すこと（判定を緩めていないことの確認）。
 #[test]
 fn existing_rejection_probes_stay_rejected_and_truly_fail_req2() {
