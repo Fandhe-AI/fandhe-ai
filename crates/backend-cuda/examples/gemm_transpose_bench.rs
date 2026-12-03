@@ -1,35 +1,20 @@
-//! smem パディング + スウィズルによる転置カーネル（イシュー #601）の A/B
-//! 計測バイナリ。
+//! smem パディング + スウィズルによる転置カーネル（イシュー #601）の A/B 計測バイナリ。
 //!
-//! **advisor 指摘の是正**: 当初 `run_*`（H2D/D2H 転送込み）で 3 経路を
-//! 直接比較していたが、size=4096 f32 では 1 回あたり 64MB 分の PCIe
-//! 転送（数 ms オーダー）がカーネル本体の実行時間（数百 us オーダー）を
-//! 支配し、naive/smem パディング/スウィズルの差がすべて転送時間へ埋もれて
-//! 比が常に約 1.00 に近い値しか観測できない欠陥があった（受け入れ基準
-//! 「改善が実測で確認できなければ不採用と記録して完了」に対し、この計測
-//! は偽の「不採用」判定を導きうる）。`gemm_mma_swizzle_bench.rs` と同じ
-//! 「H2D/D2H を計測区間の外へ出す」方針に揃え、以下 2 系統で比較する:
+//! `run_*`（H2D/D2H 転送込み）で比べると、size=4096 f32 では転送時間（数 ms）がカーネル時間
+//! （数百 us）を支配し、3 経路の差が埋もれて比が約 1.00 になる。そのため
+//! `gemm_mma_swizzle_bench.rs` と同じく H2D/D2H を計測区間の外へ出し、2 系統で比較する。
 //!
-//! - **A（transpose 単体）**: 同一デバイス常駐バッファ `c_dev` に対する
-//!   `launch_naive_f32`／`launch_smem_f32`（pad／pad+swizzle）を比較する
-//!   （[`CudaTranspose::upload_f32`]／[`CudaTranspose::alloc_output_f32`]／
-//!   [`CudaTranspose::launch_naive_f32`]／[`CudaTranspose::launch_smem_f32`]）。
-//!   GEMM 分を含まないため、パディング・スウィズルそのものの効果を分離
-//!   して観測できる。
-//! - **B（tiled+transpose 分離 vs 融合）**: `launch_tiled_f32` →
-//!   `launch_naive_f32`（分離。両方デバイス常駐入出力）と
-//!   `launch_tiled_transposed_f32`（融合）を比較する。両者とも入力は
-//!   デバイス常駐済みの同一 `a_dev`/`b_dev` を使うため、差分は「中間
-//!   バッファ C の HBM 書き込み・再読み出しの有無」のみに絞られる。
+//! - **A（transpose 単体）**: 同一デバイス常駐バッファ `c_dev` に対する `launch_naive_f32`／
+//!   `launch_smem_f32`（pad／pad+swizzle）を比較する（[`CudaTranspose::upload_f32`]／
+//!   [`CudaTranspose::alloc_output_f32`]／[`CudaTranspose::launch_naive_f32`]／
+//!   [`CudaTranspose::launch_smem_f32`]）。パディング・スウィズルそのものの効果を分離できる。
+//! - **B（tiled+transpose 分離 vs 融合）**: `launch_tiled_f32` → `launch_naive_f32`（分離）と
+//!   `launch_tiled_transposed_f32`（融合）を、デバイス常駐済みの同一 `a_dev`/`b_dev` で比較する。
+//!   差分は中間バッファ C の HBM 書き込み・再読み出しの有無のみになる。
 //!
-//! CUDA 非搭載・NVRTC 非搭載環境では、初期化失敗を検出した時点でスキップし
-//! 理由を表示する（`gemm_mma_swizzle_bench.rs` と同じ環境適応分岐）。
-//! nsight-compute によるバンクコンフリクト実測・採否判断は
-//! `docs/perf/cuda-gemm-transpose-ab.md` を参照（同ファイルに「GB/s は
-//! transpose 単体（系統 A）／tiled+transpose 合成（系統 B）」である旨を
-//! 明記する）。
-//!
-//! ## 実行手順
+//! CUDA・NVRTC 非搭載環境では、初期化失敗時にスキップし理由を表示する。バンクコンフリクト実測・
+//! 採否判断は `docs/perf/cuda-gemm-transpose-ab.md`（GB/s は系統 A が transpose 単体・系統 B が
+//! tiled+transpose 合成）。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_transpose_bench --release

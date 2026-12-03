@@ -1,39 +1,24 @@
-//! tiled f32／WMMA f16／`mma.sync` f16 の 3 経路比較ベンチ実測バイナリ
-//! （TASK-11.1h・#187）。
+//! tiled f32／WMMA f16／`mma.sync` f16 の 3 経路比較ベンチ実測バイナリ（TASK-11.1h・#187）。
 //!
-//! 受け入れ条件「tiled 実装比の性能向上と対 PyTorch 比の実測記録
-//! （5 回中央値）」の実測手段。計測コアは `bench-harness::protocol::run`
-//! （warmup 20 回以上・計測 20 回以上・中央値/Q1/Q3。TASK-8.1）を使い、
-//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値を採用」を
-//! 満たす（`crates/backend-metal/examples/gemm_bench.rs` と同じ計測コアを
-//! 再利用する判断。`MeasurementConfig::default` の warmup/計測 20 回下限は
-//! REQ-8 確定実測用の下限プロトコルであり、そのまま「5 回計測中央値」の
-//! 上位互換として使う。両者の使い分けは同ファイルの先例どおり）。
+//! 受け入れ条件「tiled 実装比の性能向上と対 PyTorch 比の実測記録（5 回中央値）」の実測手段。
+//! 計測コアは `bench-harness::protocol::run`（warmup/計測 20 回以上・中央値/Q1/Q3）で、
+//! `crates/backend-metal/examples/gemm_bench.rs` と同じ計測コアを再利用する。
+//! `MeasurementConfig::default` の warmup/計測 20 回下限は REQ-8 確定実測用の下限プロトコルで、
+//! 「5 回計測中央値」（`.claude/rules/coding-rust.md`）の上位互換としてそのまま使う。
 //!
-//! `examples/` に置くのは、通常の `cargo test`／CI では実行されず、
-//! ビルド検証（`cargo build --workspace --all-targets`）のみが CI で走る
-//! ようにするため（self-hosted runner をベンチ実行で占有しない。`ci.md`）。
-//! `backend-cpu`／`bench-harness` は既に `backend-cuda` の
-//! `dev-dependencies`（`tests/cpu_cuda_wmma_parity.rs` が使用）であり、
-//! 本ファイルの追加に伴う `Cargo.toml` の変更は不要（`deps-policy.md`
-//! ユーザー承認事項に該当しない）。
-//!
-//! ## 実行手順
+//! `examples/` に置くのは、通常の `cargo test`／CI ではビルド検証だけが走り、self-hosted runner を
+//! ベンチ実行で占有しないため（`ci.md`）。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_mma_bench --release
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（mma 経路の下限）環境では、各経路の
-//! 初期化失敗を検出した時点でその経路をスキップし理由を表示する
-//! （`tests/gemm_mma.rs` の環境適応分岐と同じ判断。本実装セッションの
-//! 実行環境が実際にこの経路——CUDA driver はあるが NVRTC はない——を
-//! 通る。`kernels_mma.rs` 冒頭「検証状態」参照）。実測値は
-//! `docs/perf/cuda-gemm-mma-pipeline.md` の記録テンプレへ転記する。
+//! CUDA・NVRTC 非搭載・cc<8.0（mma 経路の下限）環境では、各経路の初期化失敗時にその経路を
+//! スキップし理由を表示する（`tests/gemm_mma.rs` と同じ環境適応分岐。`kernels_mma.rs` 冒頭
+//! 「検証状態」参照）。実測値は `docs/perf/cuda-gemm-mma-pipeline.md` の記録テンプレへ転記する。
 //!
-//! `mma.sync` 経路は `n`/`k` が 8 の倍数の形状のみ対応する
-//! （`kernels_mma.rs` 冒頭コメント「整列制約」）。本ベンチの形状は
-//! すべてこの制約を満たす正方形状のみを使う。
+//! `mma.sync` 経路は `n`/`k` が 8 の倍数の形状のみ対応する（`kernels_mma.rs` 冒頭「整列制約」）。
+//! 本ベンチの形状はこの制約を満たす正方形状のみ。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -161,13 +146,10 @@ fn main() {
         return;
     }
 
-    // PR #255 レビュー指摘への対処（`measure_mma_f16` 冒頭コメント参照）:
-    // mma_f16_tflops のみ H2D/D2H・出力バッファ確保を計測区間から除外した
-    // 「GPU 実行のみ」の値であり、tiled_f32_tflops／wmma_f16_tflops は
-    // 引き続き転送込みで計測する（tiled/WMMA 経路は本 PR のスコープ外）。
-    // よって mma_over_tiled／mma_over_wmma の比は厳密な apples-to-apples
-    // 比較ではなく mma 側に有利な方向へ偏る。docs/perf/cuda-gemm-mma-pipeline.md
-    // へ転記する際はこの注記も一緒に残すこと。
+    // mma_f16_tflops のみ H2D/D2H・出力バッファ確保を計測区間から除外した「GPU 実行のみ」の値で
+    // （`measure_mma_f16` 冒頭コメント参照）、tiled_f32_tflops／wmma_f16_tflops は転送込みで計測する。
+    // よって mma_over_tiled／mma_over_wmma の比は apples-to-apples ではなく mma 側に有利な方向へ偏る。
+    // docs/perf/cuda-gemm-mma-pipeline.md へ転記する際はこの注記も一緒に残すこと。
     println!(
         "NOTE: mma_f16_tflops excludes H2D/D2H transfer and output buffer \
          allocation from the timed region (GPU execution only); \

@@ -1,35 +1,23 @@
-//! 線形代数（部分ピボット LU 分解・前進／後退代入）の CUDA C カーネル
-//! ソース（NVRTC 実行時コンパイル用の静的文字列。イシュー #2674・親
-//! イシュー #2672・設計判断記録 `docs/backend-gpu-linalg-decision.md`
-//! §3〜§6）。
-//!
-//! `linalg.rs::CudaLinalg::new`（呼び出し元）が本モジュールの 2 定数を
-//! `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。他の `kernels_*.rs`
-//! と同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
+//! 線形代数（部分ピボット LU 分解・前進／後退代入）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の
+//! 静的文字列。イシュー #2674・親 #2672・設計判断記録 `docs/backend-gpu-linalg-decision.md` §3〜§6）。
+//! 呼び出し元の `linalg.rs::CudaLinalg::new` が本モジュールの 2 定数を `nvrtc::compile_ptx` に渡す。
+//! 他の `kernels_*.rs` と同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
 //! （ビルド時に CUDA ヘッダを要求しない。`.claude/rules/deps-policy.md`）。
 //!
 //! # 意味論の正
-//!
-//! `crates/backend-cpu/src/linalg.rs::{lu_decompose, forward_substitute_unit,
-//! backward_substitute}`（`f64` 逐次実装）。ピボット選択は「列 k の行 k..n
-//! で `|a|` 厳密最大・同値は最小添字・NaN は選ばれない」、ピボットが厳密
-//! `0.0` なら特異、`factor == 0.0` の行は更新を飛ばす（`x - 0*inf` が NaN
-//! になるのを避けて CPU と一致させるため。性能目的ではない）。
+//! `crates/backend-cpu/src/linalg.rs::{lu_decompose, forward_substitute_unit, backward_substitute}`
+//! （`f64` 逐次実装）。ピボット選択は「列 k の行 k..n で `|a|` 厳密最大・同値は最小添字・NaN は選ばれない」、
+//! ピボットが厳密 `0.0` なら特異、`factor == 0.0` の行は更新を飛ばす（`x - 0*inf` が NaN になるのを避けて
+//! CPU と一致させるため。性能目的ではない）。
 //!
 //! # FMA 契約（設計記録 §4）
-//!
-//! CPU の線形代数参照実装は `mul_add` を使わず乗算と減算を分ける。NVRTC は
-//! `--fmad` 既定 ON のため、全ての `double` 四則演算を非縮約 intrinsic
-//! （`__dmul_rn`／`__dsub_rn`／`__ddiv_rn`）で書き暗黙の FMA 縮約を避ける
-//! （先例 `kernels_adam.rs`）。目標は CPU との bit 一致、受け入れ判定は
-//! REQ-2 統一複合判定。
+//! CPU の線形代数参照実装は `mul_add` を使わず乗算と減算を分ける。NVRTC は `--fmad` 既定 ON のため、全ての
+//! `double` 四則演算を非縮約 intrinsic（`__dmul_rn`／`__dsub_rn`／`__ddiv_rn`）で書き暗黙の FMA 縮約を避ける
+//! （先例 `kernels_adam.rs`）。目標は CPU との bit 一致、受け入れ判定は REQ-2 統一複合判定。
 //!
 //! # 構成と REQ-8
-//!
-//! LU は 1 行列 = 1 thread block（`__syncthreads` 以外の block 間同期を
-//! 要しない）。代入は 1 スレッド = 右辺 1 列。全ループ・スレッド添字に手動
-//! 境界チェックを維持する（`.claude/rules/coding-rust.md` カーネル実装の
-//! 境界検査）。
+//! LU は 1 行列 = 1 thread block（`__syncthreads` 以外の block 間同期を要しない）。代入は 1 スレッド =
+//! 右辺 1 列。全ループ・スレッド添字に手動境界チェックを維持する（`.claude/rules/coding-rust.md`）。
 
 /// LU カーネルの block 次元（2 のべき乗であること。shared memory の
 /// 木構造縮約が前提とする）。ソース内の `LU_BLOCK` と一致させる。

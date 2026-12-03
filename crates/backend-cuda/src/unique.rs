@@ -1,34 +1,24 @@
-//! `unique`（`torch.unique(input, sorted=True)` の values のみ。
-//! イシュー #1734）の起動 API（NVRTC コンパイル・保持・実行）。
+//! `unique`（`torch.unique(input, sorted=True)` の values のみ。イシュー #1734）の起動 API
+//! （NVRTC コンパイル・保持・実行）。
 //!
-//! `gather_scatter.rs::CudaGatherScatter` と同じ構成方針を踏襲する:
-//! [`CudaUnique::new`] が `CudaDevice` から `bitonic_step_u32`
-//! （`kernels_unique.rs`）を NVRTC コンパイルして保持し、以降は
-//! [`CudaUnique::run_unique_f32`] へホスト側スライスを渡すだけで
-//! GPU 実行できる。`ops.rs::CudaBackendOps::unique` から `BackendOps`
-//! の実装として呼ばれる。
+//! `gather_scatter.rs::CudaGatherScatter` と同じ構成方針: [`CudaUnique::new`] が `CudaDevice` から
+//! `bitonic_step_u32`（`kernels_unique.rs`）を NVRTC コンパイルして保持し、[`CudaUnique::run_unique_f32`] へ
+//! ホスト側スライスを渡すだけで GPU 実行できる。`ops.rs::CudaBackendOps::unique` から `BackendOps` の実装として
+//! 呼ばれる。
 //!
 //! # アルゴリズム
-//!
-//! 1. `n = x.len()`。`n == 0`／`n == 1` は GPU 起動なしで自明に処理
-//!    する（バッファ確保・カーネル起動のオーバーヘッドを避ける）。
-//! 2. `f32` 値を [`crate::unique_model::total_order_key`] で `u32`
-//!    キーへ変換し、`padded`（次の 2 のべき乗）長になるよう
-//!    `u32::MAX`（totalOrder 最大キー）でパディングする。
-//! 3. `padded` が `i32::MAX`（カーネル引数 `int` の範囲）を超える場合は
-//!    [`CudaError::UniqueSizeLimitExceeded`] を返す（`ops.rs` はこの
-//!    variant のみを `Unsupported` へ写像し `Var::unique` のホスト
-//!    フォールバックへ委ねる）。
-//! 4. `keys` を H2D 転送し、標準的なビットニックソート（`k`／`j` の
-//!    入れ子ループ）で `bitonic_step_u32` を同一ストリーム上へ繰り返し
-//!    投入する（同一ストリームの FIFO 順序保証によりステップ間の
-//!    依存が正しく直列化される。`docs/backend-cuda-async-execution-
-//!    design.md` §3 と同じ前提）。
-//! 5. `readback` で 1 回だけ D2H（`memory.rs::readback` の唯一の同期点
-//!    契約に従う）し、先頭 `n` 要素を `key_to_f32` で復元してから
-//!    ホスト側で `dedup_by(==)`（GPU 側 prefix-sum 圧縮は行わない——
-//!    正直な設計判断。`docs/unique-facade-exposure-decision.md` §3.1
-//!    「GPU 側 prefix-sum 圧縮は対象外」参照）する。
+//! 1. `n = x.len()`。`n == 0`／`n == 1` は GPU 起動なしで自明に処理する
+//!    （バッファ確保・カーネル起動のオーバーヘッドを避ける）。
+//! 2. `f32` 値を [`crate::unique_model::total_order_key`] で `u32` キーへ変換し、`padded`（次の 2 のべき乗）
+//!    長になるよう `u32::MAX`（totalOrder 最大キー）でパディングする。
+//! 3. `padded` が `i32::MAX`（カーネル引数 `int` の範囲）を超える場合は [`CudaError::UniqueSizeLimitExceeded`]
+//!    を返す（`ops.rs` はこの variant のみを `Unsupported` へ写像し `Var::unique` のホストフォールバックへ委ねる）。
+//! 4. `keys` を H2D 転送し、標準的なビットニックソート（`k`／`j` の入れ子ループ）で `bitonic_step_u32` を
+//!    同一ストリーム上へ繰り返し投入する（同一ストリームの FIFO 順序保証でステップ間の依存が直列化される。
+//!    `docs/backend-cuda-async-execution-design.md` §3 と同じ前提）。
+//! 5. `readback` で 1 回だけ D2H（`memory.rs::readback` の唯一の同期点契約）し、先頭 `n` 要素を `key_to_f32` で
+//!    復元してからホスト側で `dedup_by(==)` する（GPU 側 prefix-sum 圧縮は行わない。
+//!    `docs/unique-facade-exposure-decision.md` §3.1）。
 
 use std::sync::Arc;
 

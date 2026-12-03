@@ -2,16 +2,12 @@
 //! イシュー #1585・`crate::host_staging` モジュール「H2D 用ステージング」
 //! 節）の実機必須テスト。
 //!
-//! codex-review P2 指摘（PR #1678）: 既存のクレート内テスト
-//! （`host_staging.rs::h2d_staging_tests`）は `HostStagingKind::Pageable`
-//! を使ったキャッシュ操作・フラグの on/off 切り替えのみを検証しており、
-//! `PinnedHostSlice`（実 CUDA driver 確保・`unsafe` 経路）を実際に経由
-//! する `upload_new`／`upload_into` の転送結果自体（連続 upload・部分
-//! 更新・解放後の再確保・読み戻し）を bit 単位で検証するテストが存在
-//! しなかった。本ファイルはその欠落を埋める（`.claude/rules/
-//! coding-rust.md` の実機依存分離方針、`crates/backend-cuda/tests/
-//! host_view_real_device.rs` と同じ構成）。実行するには CUDA 実機で
-//! 以下を叩く:
+//! クレート内テスト（`host_staging.rs::h2d_staging_tests`）は `HostStagingKind::Pageable` を使った
+//! キャッシュ操作・フラグの on/off 切り替えしか検証しないため、本ファイルが `PinnedHostSlice`
+//! （実 CUDA driver 確保・`unsafe` 経路）を経由する `upload_new`／`upload_into` の転送結果自体
+//! （連続 upload・部分更新・解放後の再確保・読み戻し）を bit 単位で検証する
+//! （`.claude/rules/coding-rust.md` の実機依存分離方針、`crates/backend-cuda/tests/
+//! host_view_real_device.rs` と同じ構成）。実行するには CUDA 実機で以下を叩く:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --all-features \

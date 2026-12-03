@@ -1,41 +1,22 @@
-//! f32 GEMM の形状別カーネル選択（イシュー #1035。simple / double-buffer /
-//! split-K）の A/B 計測バイナリ。
+//! f32 GEMM の形状別カーネル選択（イシュー #1035。simple / double-buffer / split-K）の A/B 計測。
 //!
-//! `CudaGemm::new`（本番既定コンストラクタ。Simple 経路の base）と
-//! `gemm_variant_selection::CudaGemmF32VariantSelection`
-//! （`gemm_variant::select_f32_gemm_variant` の判定に従って実際に変種を
-//! 起動するハンドル）を、`gemm_tiled_f32_swizzle_bench.rs` と同じ計測コア
-//! （`bench-harness::protocol::run`。warmup/計測込みで 20 回以上・
-//! 中央値/Q1/Q3）で比較する。
+//! `CudaGemm::new`（本番既定。Simple 経路の base）と
+//! `gemm_variant_selection::CudaGemmF32VariantSelection`（`select_f32_gemm_variant` の判定に従って
+//! 変種を起動するハンドル）を、`gemm_tiled_f32_swizzle_bench.rs` と同じ計測コア
+//! （`bench-harness::protocol::run`。warmup/計測込みで 20 回以上・中央値/Q1/Q3）で比較する。
+//! `internal-diagnostics` feature を要求する（`gemm_variant_selection` が同 feature 限定のため）。
 //!
-//! `internal-diagnostics` feature を要求する（`Cargo.toml`
-//! `required-features`。`gemm_variant_selection` モジュール自体が同 feature
-//! 限定のため）。
-//!
-//! ## 計測境界（`gemm_tiled_f32_swizzle_bench.rs` との差分）
-//!
-//! `gemm_tiled_f32_swizzle_bench.rs` は `upload_f32`/`alloc_output_f32`/
-//! `launch_tiled_f32` の低水準 API で H2D/D2H を計測区間外へ出すが、
-//! `CudaGemmF32VariantSelection::run_f32`（本 example が使う唯一の公開
-//! API）は H2D→カーネル起動→D2H を一括で行う高水準 API のみを提供する
-//! （実装計画のスコープを「選択ロジック＋起動」に絞り、低水準分割 API の
-//! 追加はスコープ外とした判断。実測値は H2D/D2H 込みのエンドツーエンド
-//! 時間である点に注意——本ランは CUDA 非搭載環境のため実測値そのものを
-//! ここに書かない）。
-//!
-//! ## 実行手順
+//! 計測境界: `run_f32`（本 example が使う唯一の公開 API）は H2D→起動→D2H を一括で行う高水準 API
+//! のみのため、実測値は H2D/D2H 込みのエンドツーエンド時間になる（低水準分割 API の追加はスコープ外）。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_f32_variant_bench --release \
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載環境では `CudaDevice::new` 失敗時に理由を
-//! 表示してスキップする（既存ベンチと同じ環境適応分岐）。
-//!
-//! 実測値の記録・採否判断は `docs/perf/`（実機セッションで追記予定）を
-//! 参照。本番既定経路への結線判断は実測後にユーザー承認を得て行う
-//! （実装計画 §8「スコープ外・追跡事項」）。
+//! CUDA・NVRTC 非搭載環境では `CudaDevice::new` 失敗時に理由を表示してスキップする。
+//! 実測値の記録・採否判断は `docs/perf/` を参照。本番既定経路への結線判断は実測後に
+//! ユーザー承認を得て行う（実装計画 §8「スコープ外・追跡事項」）。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

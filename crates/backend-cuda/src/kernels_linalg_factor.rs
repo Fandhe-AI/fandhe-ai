@@ -1,38 +1,25 @@
-//! 線形代数の分解系 3 演算（Cholesky・reduced Householder QR・対称固有値分解
-//! の巡回 Jacobi 法）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の
-//! 静的文字列。イシュー #2675・親イシュー #2672・設計判断記録
-//! `docs/backend-gpu-linalg-decision.md` §3〜§6）。
-//!
-//! `linalg.rs::CudaLinalgFactor::new`（呼び出し元）が本モジュールの 3 定数を
-//! `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。他の `kernels_*.rs` と
-//! 同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
-//! （ビルド時に CUDA ヘッダを要求しない。`.claude/rules/deps-policy.md`）。
+//! 線形代数の分解系 3 演算（Cholesky・reduced Householder QR・対称固有値分解の巡回 Jacobi 法）の
+//! CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。イシュー #2675・親 #2672・設計判断記録
+//! `docs/backend-gpu-linalg-decision.md` §3〜§6）。呼び出し元の `linalg.rs::CudaLinalgFactor::new` が本モジュールの
+//! 3 定数を `nvrtc::compile_ptx` に渡す。他の `kernels_*.rs` と同じ理由でソースを `nvcc` 事前コンパイルせず
+//! 文字列のまま埋め込む（ビルド時に CUDA ヘッダを要求しない。`.claude/rules/deps-policy.md`）。
 //!
 //! # 意味論の正
-//!
-//! `crates/backend-cpu/src/linalg.rs::{cholesky, qr, eigh_jacobi, eigh}`
-//! （`f64` 逐次実装）。**各出力要素の算術順序を CPU の逐次ループと同一に
-//! 保つ**（設計記録 §5 が「baseline 方式不要・統一複合判定を厳密適用」と
-//! する前提）。縮約（二乗和・内積・収束判定の `off_sq`）は並列リダクション
-//! にせず thread 0 または要素担当スレッドが添字昇順で逐次加算する。
+//! `crates/backend-cpu/src/linalg.rs::{cholesky, qr, eigh_jacobi, eigh}`（`f64` 逐次実装）。**各出力要素の
+//! 算術順序を CPU の逐次ループと同一に保つ**（設計記録 §5 が「baseline 方式不要・統一複合判定を厳密適用」
+//! とする前提）。縮約（二乗和・内積・収束判定の `off_sq`）は並列リダクションにせず、thread 0 または要素
+//! 担当スレッドが添字昇順で逐次加算する。
 //!
 //! # FMA 契約（設計記録 §4）
-//!
-//! CPU の線形代数参照実装は `mul_add` を使わない。NVRTC は `--fmad` 既定 ON
-//! のため、全ての `double` 四則・平方根を非縮約 intrinsic（`__dmul_rn`／
-//! `__dadd_rn`／`__dsub_rn`／`__ddiv_rn`／`__dsqrt_rn`）で書き暗黙の FMA
-//! 縮約を避ける（先例 `kernels_linalg.rs`・`kernels_adam.rs`）。
+//! CPU の線形代数参照実装は `mul_add` を使わない。NVRTC は `--fmad` 既定 ON のため、全ての `double` 四則・
+//! 平方根を非縮約 intrinsic（`__dmul_rn`／`__dadd_rn`／`__dsub_rn`／`__ddiv_rn`／`__dsqrt_rn`）で書き、
+//! 暗黙の FMA 縮約を避ける（先例 `kernels_linalg.rs`・`kernels_adam.rs`）。
 //!
 //! # 構成と REQ-8
-//!
-//! 1 行列 = 1 thread block（grid `(1,1,1)`）で block 間同期を要しない。
-//! 分岐の判定値（失敗・収束・スキップ・反射の有無）は shared memory で
-//! ブロードキャストし、`__syncthreads` の後に全スレッドが同じ値を読んで
-//! 一様に `return`／分岐する（発散した同期を作らない）。全ループ・スレッド
-//! 添字に手動境界チェックを維持する（`.claude/rules/coding-rust.md`
-//! カーネル実装の境界検査）。
-//!
-//! 出力の符号正規化・昇順ソート・`f32` 化はホスト側（`linalg.rs`）で行う。
+//! 1 行列 = 1 thread block（grid `(1,1,1)`）で block 間同期を要しない。分岐の判定値（失敗・収束・スキップ・
+//! 反射の有無）は shared memory でブロードキャストし、`__syncthreads` の後に全スレッドが同じ値を読んで一様に
+//! `return`／分岐する（発散した同期を作らない）。全ループ・スレッド添字に手動境界チェックを維持する
+//! （`.claude/rules/coding-rust.md`）。出力の符号正規化・昇順ソート・`f32` 化はホスト側（`linalg.rs`）で行う。
 
 /// 3 カーネル共通の block 次元（2 のべき乗）。ソース内の `*_BLOCK` と一致させる。
 pub(crate) const LINALG_FACTOR_BLOCK_DIM: u32 = 256;

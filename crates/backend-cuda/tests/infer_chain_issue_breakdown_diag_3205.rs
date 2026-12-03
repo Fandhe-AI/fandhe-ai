@@ -1,25 +1,22 @@
 //! イシュー #3205（`docs/perf/infer-chain-fixed-cost-reduction-3205.md` §2・§7）: 推論チェーンの
 //! 「層の発行の超過分」（約 10.5 µs）を、確保・解放・残り（driver 呼び出し境界＋lookup＋起動発行）へ
-//! 分ける record-only 診断。`#3189` の `infer_chain_phase_diag_3189.rs` と同じ公開 trait
-//! （`BackendOps`／`MemoryOps`）だけを使い、`src/` は変更せず `unsafe` も書かない。
+//! 分ける record-only 診断。`infer_chain_phase_diag_3189.rs` と同じ公開 trait（`BackendOps`／`MemoryOps`）
+//! だけを使い、`src/` は変更せず `unsafe` も書かない。
 //!
 //! # 区間
+//! - `alloc_{in,h,out}`: `MemoryOps::alloc_zeroed`（cuMemAllocAsync＋memset の発行）を GPU idle で単独計時
+//!   （形状 `[64,784]`／`[64,256]`／`[64,10]`）。
+//! - `drop_{in,h,out}`: 上記バッファの drop（cuMemFreeAsync＋event 記録の発行）の単独計時。
+//! - `l1_issue`／`l2_issue`: 本番チェーンと同じ列での `linear_forward_device` の戻りまで＋直前層バッファの drop（3189 と同定義）。
+//! - `l1_other`／`l2_other`: **導出値**。`issue − alloc − drop` の中央値差で、driver 呼び出し境界・`cached_gemm`
+//!   lookup・起動発行・世代 `Vec` の合算（公開 API から個別には切れない）。
 //!
-//! | 区間 | 中身 |
-//! |---|---|
-//! | `alloc_{in,h,out}` | `MemoryOps::alloc_zeroed`（cuMemAllocAsync＋memset の発行）を GPU idle で単独計時（形状 `[64,784]`／`[64,256]`／`[64,10]`） |
-//! | `drop_{in,h,out}` | 上記バッファの drop（cuMemFreeAsync＋event 記録の発行）の単独計時 |
-//! | `l1_issue`／`l2_issue` | 本番チェーンと同じ列での `linear_forward_device` の戻りまで＋直前層バッファの drop（3189 と同定義） |
-//! | `l1_other`／`l2_other` | **導出値**: `issue − alloc − drop` の中央値差。driver 呼び出し境界・`cached_gemm` lookup・起動発行・世代 `Vec` の合算（公開 API から個別には切れない） |
-//!
-//! 単独計時は GPU idle（各反復の末尾で小バッファを download して同期）で行うため、チェーン内
-//! （カーネル実行と重なる）の確保・解放費用とは一致しない。fidelity（`alloc＋drop` の単独値が `issue` に
-//! 占める割合）は集計側で併記し、単独値を削減見込みの上限の目安としてのみ使う。
-//!
-//! 実機計測は `docs/perf/logs/infer-chain-fixed-cost-3205/README.md` の手順で
-//! `--ignored --exact --nocapture --test-threads=1` を 5 run 実行する。`BACKEND_JSON` を 1 行 1 区間で出す
-//! （時間の大小は assert しない）。環境変数 `INFER_CHAIN_DIAG_KIND` は未設定または `cuda` のみ受け付ける
-//! （CPU 混入の拒否。A03）。
+//! 単独計時は GPU idle（各反復の末尾で小バッファを download して同期）で行うため、チェーン内（カーネル実行と
+//! 重なる）の確保・解放費用とは一致しない。fidelity（`alloc＋drop` の単独値が `issue` に占める割合）は集計側で
+//! 併記し、単独値は削減見込みの上限の目安としてのみ使う。実機計測は
+//! `docs/perf/logs/infer-chain-fixed-cost-3205/README.md` の手順で `--ignored --exact --nocapture --test-threads=1`
+//! を 5 run 実行する。`BACKEND_JSON` を 1 行 1 区間で出す（時間の大小は assert しない）。環境変数
+//! `INFER_CHAIN_DIAG_KIND` は未設定または `cuda` のみ受け付ける（CPU 混入の拒否。A03）。
 
 use std::time::Instant;
 

@@ -47,7 +47,7 @@ fn setmaxnreg_dec_accel_probe() {
     // 既に付与されているため、`label` に `_arch_accelerated` を別途付与
     // すると `SETMAXNREG_PROBE_RESULT` の compile 段階と load/execute 段階
     // とで `kernel=` の値が食い違い、同一実行の結果を grep で突合する
-    // 運用が壊れる（PR #636 レビュー指摘対応）。
+    // 運用が壊れる。
     if let Some(ptx) = try_compile(
         "probe_setmaxnreg_dec",
         PROBE_SETMAXNREG_DEC,

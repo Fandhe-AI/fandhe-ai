@@ -76,8 +76,7 @@ fn sum_max_reject_out_of_range_dim_before_touching_driver() {
 /// `CudaUnavailable`（`Unsupported`／`KernelLaunchFailed` にはならない）
 /// を、driver 搭載環境（実機）では `Ok` を返す（`typed_ops_f64()`
 /// accessor 経由）。CUDA driver の有無を前提にしない env-adaptive
-/// 分岐（Cursor Bugbot・codex-review 指摘: CUDA 実在環境で本テストが
-/// 誤って fail していた点の是正）。
+/// 分岐。
 #[test]
 fn all_eight_ops_succeed_or_return_cuda_unavailable_env_adaptive() {
     let ops = CudaBackendOps::new(0);
@@ -119,8 +118,7 @@ fn all_eight_ops_succeed_or_return_cuda_unavailable_env_adaptive() {
 /// `gemm` の起動グリッド（`grid_dim.y = m.div_ceil(16)`）が CUDA の
 /// grid y/z 上限（65,535）を超える形状（`m=1,048,576, n=k=1`）は、
 /// H2D 転送・デバイスメモリ確保（driver 呼び出し）に一切触れる前に
-/// 明示的な形状エラーで拒否される（codex-review 指摘・PR #2204。
-/// `crate::typed_f64::validate_gemm_grid_bounds`）。CUDA driver の有無に
+/// 明示的な形状エラーで拒否される（`crate::typed_f64::validate_gemm_grid_bounds`）。CUDA driver の有無に
 /// 依らず常時 CI 実行可能（`ShapeMismatch`／`ShapeMismatch` 以外の
 /// shape 系検証と同じく driver 不在環境でも成立する）。
 #[test]

@@ -82,7 +82,7 @@ unsafe fn encode_tensor_map(
 }
 
 /// `CUmodule` の RAII ガード。`Drop` で `cuModuleUnload` を呼ぶため、S3 以降のどの早期 return でも
-/// モジュールが漏れない（以前は末尾の 1 か所でのみ unload していた）。
+/// モジュールが漏れない。
 struct ModuleGuard(sys::CUmodule);
 
 impl Drop for ModuleGuard {

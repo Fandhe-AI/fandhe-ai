@@ -161,8 +161,7 @@ fn gemm_bias_act_matches_cpu_across_shapes() {
 
     // m=0・n=0 縮退（`gemm.rs::run_tiled_bias_act_f32` の
     // `m == 0 || n == 0` 分岐。GPU 起動を行わず空の結果を直接返す
-    // no-op 形状。codex-review 指摘・PR #688: k=0 のみでは
-    // `m == 0 || n == 0` 分岐が未検証だったため追加）。
+    // no-op 形状。k=0 だけでは `m == 0 || n == 0` 分岐を通らないため別途確かめる）。
     let a_m0 = Tensor::<f32>::zeros(&[0, 3]).expect("valid tensor");
     let b_m0 =
         Tensor::new(Xorshift64Star::new(616).fill_vec(3 * 4), &[3, 4]).expect("valid tensor");
