@@ -1,33 +1,19 @@
-//! イシュー #1700/#1701/#1702/#1713: `BackendOps::scalar_unary`／
-//! `scalar_binary`（`Sqrt`／`Sub`／`Div`／`Pow`・`Neg`／`Abs`／`Log`／
-//! `Log2`／`Log10`／`Sin`／`Cos`／`Tan`・比較演算 6 種（`Gt`／`Ge`／
-//! `Lt`／`Le`／`Eq`／`Ne`）・`Clamp`・`Gelu`／`GeluTanh`／`Softplus`）の
+//! #1700/#1701/#1702/#1713: `BackendOps::scalar_unary`／`scalar_binary`（`Sqrt`／`Sub`／`Div`／`Pow`・
+//! `Neg`／`Abs`／`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`・比較演算 6 種・`Clamp`・`Gelu`／`GeluTanh`／`Softplus`）の
 //! CPU-CUDA 数値一致検証。
 //!
-//! `where_masked_fill_parity.rs`（#1637）・`gemm_bias_act_parity.rs`
-//! （#599）と同じ構成方針を踏襲する: 環境適応スモーク（属性なし。通常
-//! CI で実行し、CUDA 非搭載環境では `BackendError::CudaUnavailable` を
-//! 確認して panic しないことのみ検証）と、実機必須の形状網羅
-//! （`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は
-//! 再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
-//! （`.claude/rules/coding-rust.md`）。
+//! `where_masked_fill_parity.rs`・`gemm_bias_act_parity.rs` と同じ構成: 環境適応スモーク（属性なし。通常 CI で実行し、
+//! CUDA 非搭載環境で `BackendError::CudaUnavailable` を確認して panic しないことのみ検証）と、実機必須の形状網羅
+//! （`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を
+//! 唯一の参照とする（`.claude/rules/coding-rust.md`）。
 //!
-//! `Sqrt`／`Sub`／`Div`・`Neg`／`Abs` は NVRTC 既定オプション
-//! （`prec-div`／`prec-sqrt` が true）により IEEE 754 丸めとなりホスト
-//! `f32` 演算と bit 同一になる想定（`kernels_scalar_op.rs` モジュール
-//! doc「NVRTC 既定オプションと数値契約」参照）のため、`assert_parity`
-//! （REQ-2 複合判定）に加え bit 同一（より強い検証）も併記する。
-//! `Pow`・`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`（超越関数。CUDA
-//! libm の ulp 誤差がホスト側 glibc libm と一致する保証がない）は
-//! `assert_parity` のみで検証する（既存 `exp`／`tanh` と同じ扱い）。
-//! 比較演算 6 種・`Clamp` は算術を含まない純粋な選択・比較演算のため
-//! bit 同一（`assert_eq!`）で検証する（`kernels_scalar_op.rs::unary_expr`
-//! の `Clamp` 分岐コメント・`binary_expr` の比較演算コメント参照）。
-//! `Gelu`／`GeluTanh`（`erff`／`tanhf`）・`Softplus`（`log1pf`／`expf`）
-//! は超越関数のため `assert_parity` のみで検証する（イシュー #1713）。
+//! - `Sqrt`／`Sub`／`Div`・`Neg`／`Abs` は NVRTC 既定オプション（`prec-div`／`prec-sqrt` が true）で IEEE 754 丸めとなり
+//!   ホスト `f32` と bit 同一になる想定（`kernels_scalar_op.rs` モジュール doc）のため、`assert_parity` に加え bit 同一も併記する。
+//! - `Pow`・`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`・`Gelu`／`GeluTanh`／`Softplus` は超越関数で CUDA libm の ulp 誤差が
+//!   ホスト側 glibc と一致する保証がないため、`assert_parity` のみで検証する（`exp`／`tanh` と同じ扱い）。
+//! - 比較演算 6 種・`Clamp` は算術を含まない純粋な選択・比較のため bit 同一（`assert_eq!`）で検証する。
 //!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
-//!
+//! 実行コマンド（CUDA 実機。`#[ignore]` テストのみ）:
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test scalar_op_parity -- --ignored --nocapture
 //! ```
@@ -373,8 +359,7 @@ fn scalar_op_parity_smoke_env_adaptive() {
             // （`elementwise_binary` の既存契約と同様の再検査）。`a` は
             // `[2, 2]` のため、末尾次元が `1`／`2` 以外でブロードキャスト
             // 不能な `[3]` を使う（`[2]` は `Tensor::broadcast_with` の
-            // 契約上ブロードキャスト可能で shape mismatch にならない。
-            // codex-review 指摘・PR #1781）。
+            // 契約上ブロードキャスト可能で shape mismatch にならない）。
             let bad = Tensor::new(vec![1.0, 2.0, 3.0], &[3]).expect("valid tensor");
             let err = cuda
                 .scalar_binary(ScalarBinaryOp::Sub, &a, &bad)
@@ -555,7 +540,7 @@ fn scalar_op_matches_cpu_across_shapes() {
     // NaN 要素はクラス一致（両方 NaN）で個別確認し、`assert_parity` には
     // 有限値の要素のみを渡す（NaN 同士は数値比較上不合格になり、後続の
     // 空テンソル検証等へ到達できなくなるため。Sqrt／Div の既存 NaN 個別
-    // 確認と同じ扱い。codex-review 指摘・PR #1781）。
+    // 確認と同じ扱い）。
     let finite_cpu: Vec<f32> = cpu_slice
         .iter()
         .zip(cuda_slice.iter())

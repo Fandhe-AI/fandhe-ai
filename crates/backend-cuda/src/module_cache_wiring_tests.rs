@@ -85,7 +85,7 @@ fn compiled_kernel_count(gemm: &CudaGemm) -> u64 {
 /// コンパイルに失敗し fail-soft した（`compile_wmma_tf32` 等が `Err` を
 /// 返し `*_available()` が `false` になった）カーネル数を返す。
 ///
-/// レビュー指摘対応（イシュー #1024・codex-review。PRRT_kwDOTuUCJc6da6Ul）:
+/// 注意:
 /// `load_function_cached`（`module_cache.rs`）は `KernelModuleCache` への
 /// insert（cache 登録）をコンパイル成功時にしか行わないため、fail-soft
 /// する optional カーネルは呼び出すたびに 3 段フォールバックの 2 段目
@@ -109,8 +109,7 @@ fn unavailable_optional_kernel_count(gemm: &CudaGemm) -> u64 {
     .into_iter()
     .filter(|available| *available)
     .count() as u64;
-    // staged swizzle 変種の fail-soft miss も加算する（レビュー指摘対応。
-    // イシュー #1024・Cursor Bugbot Low Severity。PRRT_kwDOTuUCJc6da-Ta）:
+    // staged swizzle 変種の fail-soft miss も加算する:
     // `wmma_tf32_staged_swizzle_unavailable_reason()` が `Some` を返すのは
     // `CudaGemm::new` が実際に swizzle 変種の `load_function_cached` 呼び出し
     // を試みた（`wmma_tf32_staged` 本体のコンパイルに成功し `device.
@@ -131,7 +130,7 @@ fn unavailable_optional_kernel_count(gemm: &CudaGemm) -> u64 {
 /// 構築すると、2 回目は `KernelModuleCache` の `hit_count` が
 /// [`compiled_kernel_count`]（実際にコンパイル・ロードへ成功したカーネル
 /// 数。TF32 WMMA 系が fail-soft する環境では [`kernel_specs`] の要素数
-/// （8）を下回りうる。イシュー #1024 レビュー指摘対応）以上増加し、
+/// （8）を下回りうる）以上増加し、
 /// `miss_count` は増加しない（1 回目のコンパイル・insert で埋まった LRU
 /// を 2 回目が再利用する）。
 ///
@@ -235,8 +234,7 @@ fn cuda_gemm_new_second_construction_reuses_module_cache() {
     // されないため（`unavailable_optional_kernel_count` ドキュメンテー
     // ションコメント参照）、2 回目の構築でも同じ数だけ miss が再度
     // 発生しうる。したがって「増分ゼロ」ではなく「増分は fail-soft
-    // したカーネル数と一致する」を期待値とする（イシュー #1024
-    // レビュー指摘対応。PRRT_kwDOTuUCJc6da6Ul）。
+    // したカーネル数と一致する」を期待値とする。
     let expected_repeated_miss_count = unavailable_optional_kernel_count(&gemm2);
     assert_eq!(
         misses_after_second,
@@ -282,7 +280,7 @@ fn cuda_gemm_new_second_construction_reuses_module_cache() {
 /// （WMMA(TF32) 系フォールバック）は対応する可用性 getter の戻り値を
 /// 返し、呼び出し元がコンパイル失敗（fail-soft）分をスキップできるように
 /// する（`gemm.rs::kernel_specs` ドキュメンテーションコメント「順序は」
-/// 節の固定順序に依存する。イシュー #1024 レビュー指摘対応）。
+/// 節の固定順序に依存する）。
 fn optional_kernel_availability(gemm: &CudaGemm, index: usize) -> Option<bool> {
     match index {
         0..=4 => None,
@@ -308,7 +306,7 @@ fn optional_kernel_availability(gemm: &CudaGemm, index: usize) -> Option<bool> {
 /// `optional_kernel_availability` ドキュメンテーションコメント参照）。
 /// このため naive/tiled はビルドできるが TF32 WMMA は未対応の CUDA
 /// デバイスでは、無条件に 8 エントリ全件の存在を期待すると誤って fail
-/// する（イシュー #1024 レビュー指摘。Cursor Bugbot Low Severity）。
+/// する。
 /// 本テストは `CudaGemm::new` が返したインスタンスの可用性 getter で
 /// 実際にコンパイルへ成功したカーネルだけを検査対象にする。
 #[test]

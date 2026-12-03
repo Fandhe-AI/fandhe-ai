@@ -101,11 +101,8 @@ fn run_f32_matches_cpu_reference() {
 /// 実機依存: f16 自動経路（16x16x16・整列形状）が参照実装と複合判定で
 /// 一致することを検証する。判定方法は `cpu_cuda_wmma_parity.rs`
 /// （f16→f32→参照matmul→f16丸め→f32）と同一。本番既定
-/// （`gemm_auto::MMA_PRIORITY_PRODUCTION_ENABLED = true`。#1191 で
-/// 有効化・GB10 green 確認済み。イシュー #1160 の性能 A/B は GB10 実機
-/// 実測で非後退を確認済みで、K=4096 非後退ゲートの `MmaF16` baseline
-/// ceiling も #1190〈PR #1207〉でユーザー承認・反映済み〈PR #1179
-/// codex-review 指摘の解消〉）は `mma → wmma → tiled` の優先順位
+/// （`gemm_auto::MMA_PRIORITY_PRODUCTION_ENABLED = true`。GB10 で
+/// green 確認済み）は `mma → wmma → tiled` の優先順位
 /// （#1156 設計、`docs/dispatch-rules-design.md` §5.6）を有効化して
 /// いるため、整列形状（16,16,16）は cc >= 8.0 では mma、cc 7.x では
 /// WMMA、cc < 7.0 では tiled を通る。本テストはパスの選択そのもので
@@ -234,7 +231,7 @@ fn select_tile_config_for_device_succeeds_on_real_hardware() {
 ///
 /// `F16MatrixUnitImpl`／`CudaGemmAuto::f16_matrix_unit_impl`（診断アクセサ）
 /// を直接使うため、`internal-diagnostics` feature（既定 off）限定
-/// （codex-review PR #1177 指摘の是正。`src/lib.rs`・`src/gemm_auto.rs` の
+/// （`src/lib.rs`・`src/gemm_auto.rs` の
 /// 同 feature ゲート済み re-export／可視性を参照。`cargo test --all-
 /// features` でのみビルド・実行される。他のテスト関数はこの feature に
 /// 依存しないため無指定でも引き続き実行される）。
@@ -289,10 +286,7 @@ fn run_f16_misaligned_shape_falls_back_to_wmma_or_tiled() {
 }
 
 /// 実機依存: `f16_matrix_unit_impl`（診断アクセサ）が本番既定
-/// （`gemm_auto::MMA_PRIORITY_PRODUCTION_ENABLED = true`。#1191 で
-/// ceiling 反映後に有効化済み。イシュー #1160 の本番有効化を保留して
-/// いた K=4096 非後退ゲートの `MmaF16` baseline ceiling は #1190 で
-/// ユーザー承認・反映済み〈PR #1179 codex-review 指摘の解消〉）どおり、
+/// （`gemm_auto::MMA_PRIORITY_PRODUCTION_ENABLED = true`）どおり、
 /// `auto.mma_available()`（`mma` が cc ゲートを満たし構築済みか）に
 /// 応じて整列形状の選択結果が変わることを検証する（純関数
 /// `select_f16_matrix_unit_impl` 自体の `prefer_mma` 網羅テストは
@@ -301,7 +295,7 @@ fn run_f16_misaligned_shape_falls_back_to_wmma_or_tiled() {
 ///
 /// `F16MatrixUnitImpl`／`CudaGemmAuto::f16_matrix_unit_impl`（診断アクセサ）
 /// を直接使うため、`internal-diagnostics` feature（既定 off）限定
-/// （codex-review PR #1177 指摘の是正。上記テストと同じ理由）。
+/// （上記テストと同じ理由）。
 #[cfg(feature = "internal-diagnostics")]
 #[test]
 #[ignore = "実機（CUDA ドライバ搭載環境）依存。README/Makefile の \
@@ -350,17 +344,15 @@ fn f16_matrix_unit_impl_reports_selected_implementation() {
 /// イシュー #1158: `CudaGemmAuto::run_f16` 経由（auto 経路）で
 /// `cpu_cuda_mma_parity.rs::mma_f16_matches_reference_across_shapes` と
 /// **同一の形状・シード・入力生成手順**を使い、CPU 参照実装との
-/// 厳密ゼロ fail（`assert_parity`。spec REQ-2「2026-09-02 追記」項目 1）
+/// 厳密ゼロ fail（`assert_parity`。spec REQ-2 追記項目 1）
 /// が auto 経路でも成立することを確認する。
 ///
 /// mma 優先が有効な本番既定（`MMA_PRIORITY_PRODUCTION_ENABLED = true`。
-/// #1191 で有効化・GB10 green 確認済み。PR #1179 codex-review 指摘は
-/// #1190 の ceiling 反映で解消済み）では `run_f16` はこれらの整列形状
+/// GB10 で green 確認済み）では `run_f16` はこれらの整列形状
 /// で `CudaMmaGemm::run_f16` を呼ぶ。直接経路（`cpu_cuda_mma_parity.rs`）・
 /// WMMA 直接経路（`cpu_cuda_wmma_parity.rs`）双方がこの 12 形状で GB10
-/// 実機ゼロ fail 済みのため、本テストはフリップ前後どちらの経路でも
-/// green のまま維持される設計だった（`docs/perf/cuda-parity-baseline.md`
-/// §12 実測記録）。
+/// 実機ゼロ fail 済みのため、本テストはどちらの経路でも green のまま
+/// 維持される（`docs/perf/cuda-parity-baseline.md` §12 実測記録）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn run_f16_matches_cpu_reference_across_aligned_shapes() {
@@ -420,31 +412,23 @@ fn run_f16_matches_cpu_reference_across_aligned_shapes() {
     }
 }
 
-/// イシュー #1158: `CudaGemmAuto::run_f16` の K=4096 ストレス形状
-/// （256×256×4096）が、**その時点で実際に選ばれている実装
-/// （[`fandhe_ai_backend_cuda::F16MatrixUnitImpl`]）に対応する既存
-/// ベースライン行**（`common::parity_baseline::ParityPath::MmaF16`／
-/// `WmmaF16`）から後退していないことを検査する「経路自覚型」の非後退
-/// テスト。
+/// `CudaGemmAuto::run_f16` の K=4096 ストレス形状（256×256×4096）が、**その時点で実際に選ばれている実装
+/// （[`fandhe_ai_backend_cuda::F16MatrixUnitImpl`]）に対応する既存ベースライン行**
+/// （`common::parity_baseline::ParityPath::MmaF16`／`WmmaF16`）から後退していないことを検査する
+/// 「経路自覚型」の非後退テスト（#1158）。
 ///
-/// f16 K=4096 ストレスは K 支配的な積和で REQ-2 統一複合判定をわずかに
-/// 外れる既知の tail 超過を持つ（`docs/backend-cuda-real-device-testing.md`
-/// §5.3）ため、`assert_parity`（厳密ゼロ fail）ではなく非後退方式
-/// （spec REQ-2「2026-09-02 追記」項目 2）で判定する。
+/// f16 K=4096 ストレスは K 支配的な積和で REQ-2 統一複合判定をわずかに外れる既知の tail 超過を持つ
+/// （`docs/backend-cuda-real-device-testing.md` §5.3）ため、`assert_parity`（厳密ゼロ fail）ではなく
+/// 非後退方式（spec REQ-2 追記項目 2）で判定する。
 ///
-/// **選ばれた経路によって参照する baseline 行・入力生成シードを切り替える**
-/// （`Mma` → `ParityPath::MmaF16` 行・seed=9999〈`cpu_cuda_mma_parity.rs::
-/// mma_f16_k4096_stress_non_regression` と同一入力〉、`Wmma` →
-/// `ParityPath::WmmaF16` 行・seed=8888〈`cpu_cuda_wmma_parity.rs::
-/// wmma_f16_k4096_stress_non_regression` と同一入力〉）ことで、#1160 が
-/// `MMA_PRIORITY_PRODUCTION_ENABLED` を `true` へ切り替えても本テストの
-/// 期待値変更は不要になる設計とする。`Tiled` が選ばれるケースは GB10
-/// 実機では到達しない契約（対応する baseline 行を持たないため
-/// fail-closed に panic する）。
+/// 選ばれた経路で参照する baseline 行・入力生成シードを切り替える（`Mma` → `ParityPath::MmaF16` 行・seed=9999
+/// 〈`cpu_cuda_mma_parity.rs::mma_f16_k4096_stress_non_regression` と同一入力〉、`Wmma` → `ParityPath::WmmaF16` 行・
+/// seed=8888〈`cpu_cuda_wmma_parity.rs::wmma_f16_k4096_stress_non_regression` と同一入力〉）ため、
+/// `MMA_PRIORITY_PRODUCTION_ENABLED` の切り替えでも期待値変更は不要。`Tiled` が選ばれるケースは GB10 実機では
+/// 到達しない契約（対応する baseline 行を持たないため fail-closed に panic する）。
 ///
-/// `F16MatrixUnitImpl`／`CudaGemmAuto::f16_matrix_unit_impl` を直接使う
-/// ため、`internal-diagnostics` feature（既定 off）限定
-/// （`f16_matrix_unit_impl_reports_selected_implementation` と同じ理由）。
+/// `F16MatrixUnitImpl`／`CudaGemmAuto::f16_matrix_unit_impl` を直接使うため、`internal-diagnostics` feature
+/// （既定 off）限定（`f16_matrix_unit_impl_reports_selected_implementation` と同じ理由）。
 #[cfg(feature = "internal-diagnostics")]
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
@@ -459,7 +443,6 @@ fn run_f16_k4096_stress_non_regression_route_aware() {
     let (path, seed) = match selected {
         F16MatrixUnitImpl::Mma => (common::parity_baseline::ParityPath::MmaF16, 9999u64),
         F16MatrixUnitImpl::Wmma => {
-            // codex-review P1 / Cursor Bugbot 指摘対応（PR #1178 review）:
             // `F16MatrixUnitImpl::Wmma` は WMMA 実装が選ばれたことのみを
             // 表し、`CudaWmmaGemm::run_f16` が opt カーネルを実際にロード
             // できたことは保証しない（opt 利用不能時は basic へ黙って
@@ -528,21 +511,17 @@ fn run_f16_k4096_stress_non_regression_route_aware() {
         });
     let report = fandhe_ai_backend_cpu::compare(&c_gpu_f32, &c_ref_rounded)
         .expect("shape must match baseline fixture");
-    // codex-review 指摘への対応（PR #1178 review）: `assert_no_parity_regression`
-    // は `baseline_max_abs_diff_ceiling`/`baseline_max_rel_err_ceiling` が
+    // `assert_no_parity_regression` は `baseline_max_abs_diff_ceiling`/`baseline_max_rel_err_ceiling` が
     // `None` の行を「未実測」として黙ってスキップする設計
     // （`assert_no_parity_regression` 本体のコメント参照）。この
     // route-aware ゲートは fail_count・mean_abs_diff だけでなく外れ値
     // （1 要素だけ誤差が急増する回帰）も見逃さないことを本番経路の受け入れ
     // 判定として要求するため、選ばれた baseline 行の両 ceiling が `Some`
     // であることを事前に fail-closed 検査する（`None` を黙って通さない）。
-    // `MmaF16` 行の両 ceiling はイシュー #1190 でユーザー承認値
-    // （#1131 コメント 2026-09-04・実測は
+    // `MmaF16` 行の両 ceiling はユーザー承認値（実測は
     // `docs/perf/cuda-parity-baseline.md` §12.3〜§12.4）を
-    // `common::parity_baseline::BASELINES` へ反映済み。mma 優先時に
-    // 本ゲートが GB10 実機で green になることは、
-    // `MMA_PRIORITY_PRODUCTION_ENABLED` を `true` へ復帰させたイシュー
-    // #1191（本番有効化）で実機実測・確認済み。
+    // `common::parity_baseline::BASELINES` へ反映済みで、mma 優先時に
+    // 本ゲートが GB10 実機で green になることは確認済み。
     assert!(
         baseline.baseline_max_abs_diff_ceiling.is_some()
             && baseline.baseline_max_rel_err_ceiling.is_some(),

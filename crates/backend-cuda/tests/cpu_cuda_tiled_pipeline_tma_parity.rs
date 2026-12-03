@@ -1,36 +1,20 @@
-//! TMA（cp.async.bulk.tensor）ロード経路 Stage 1（64×64 pipeline・
-//! shared::cta。イシュー #1975）の CPU-CUDA 数値一致・既存 cp.async
-//! pipeline 版との出力 bit 同一回帰テスト。
+//! TMA（cp.async.bulk.tensor）ロード経路 Stage 1（64×64 pipeline・shared::cta。#1975）の CPU-CUDA 数値一致・
+//! 既存 cp.async pipeline 版との出力 bit 同一回帰テスト。
 //!
-//! `tests/cpu_cuda_tiled_pipeline_persistent_parity.rs` と同じ方針で、
-//! 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`（統一複合判定
-//! 「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の唯一の実体）に一本化
-//! し、ここでローカル複製しない（`.claude/rules/coding-rust.md`）。
+//! 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`（統一複合判定の唯一の実体）に一本化し、ローカル複製しない
+//! （`.claude/rules/coding-rust.md`。`cpu_cuda_tiled_pipeline_persistent_parity.rs` と同じ方針）。
 //!
-//! **本番経路との関係**: `CudaGemm::run_tiled_pipeline_tma_f32` は本番
-//! 既定経路（`run_tiled_f32`）を置き換えない選択可能な opt-in 変種で
-//! あり、本ファイルの全テストは明示的にこの API を呼ぶ
-//! （`kernels_tiled_pipeline.rs`「TMA」節冒頭コメント参照）。
-//!
-//! **AC（受け入れ基準本体）**: [`tiled_pipeline_tma_none_matches_pipeline_
-//! bit_exact`] が、既存 cp.async pipeline 版（`CudaGemm::
-//! run_tiled_pipeline_f32`）と TMA 版（`None` swizzle 腕。`CudaGemm::
-//! run_tiled_pipeline_tma_f32`）の出力が**全形状で bit 同一**であること
-//! を `assert_eq!` で検証する。`B64` swizzle 腕は仮説段階
-//! （`kernels_tiled_pipeline.rs`「swizzle」節）のため、同一検証を行うが
-//! 不一致を CI 失敗として扱わない別テスト
-//! （[`tiled_pipeline_tma_b64_matches_pipeline_or_records_hypothesis_gap`]）
-//! に分離する（実機での正式判定は #1976）。
-//!
-//! **実機依存の分離**: 環境適応スモークのみ通常 CI で実行、
-//! CUDA/NVRTC 非搭載環境・compute capability 9.0 未満（TMA 前提）の
-//! 環境では早期 return で green（`tests/cpu_cuda_tiled_pipeline_persistent_
-//! parity.rs` と同じ分岐パターン）。
+//! - 本番経路との関係: `CudaGemm::run_tiled_pipeline_tma_f32` は本番既定経路（`run_tiled_f32`）を置き換えない opt-in 変種で、
+//!   全テストが明示的に呼ぶ（`kernels_tiled_pipeline.rs`「TMA」節冒頭）。
+//! - AC: [`tiled_pipeline_tma_none_matches_pipeline_bit_exact`] が、cp.async pipeline 版（`run_tiled_pipeline_f32`）と
+//!   TMA 版（`None` swizzle 腕）の出力が**全形状で bit 同一**であることを `assert_eq!` で検証する。`B64` swizzle 腕は
+//!   仮説段階（同「swizzle」節）のため、不一致を CI 失敗にしない別テスト
+//!   [`tiled_pipeline_tma_b64_matches_pipeline_or_records_hypothesis_gap`] に分離する（実機での正式判定は #1976）。
+//! - 実機依存の分離: 環境適応スモークのみ通常 CI で実行し、CUDA/NVRTC 非搭載・compute capability 9.0 未満（TMA 前提）では早期 return で green。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm, TmaSwizzleA};
 
-/// `Vec<f32>` の bit 完全一致を `to_bits()` 比較で判定する（codex-review
-/// P2 是正・PR #2027）。`f32` の `PartialEq`（`assert_eq!`／`!=` が使う
+/// `Vec<f32>` の bit 完全一致を `to_bits()` 比較で判定する。`f32` の `PartialEq`（`assert_eq!`／`!=` が使う
 /// 比較演算子）は `+0.0 == -0.0` を真とし、bit パターンの差を見逃す
 /// ため、本ファイルが主張する「出力 bit 同一」契約の検証には
 /// `to_bits()`（符号ビット込みの厳密な bit パターン比較。NaN の bit

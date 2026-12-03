@@ -1,58 +1,23 @@
-//! `sort`／`topk`（イシュー #1741）の GPU 非依存な純関数群（キー設計・
-//! ライン分解・起動前検証・ホストモデル）。
+//! `sort`／`topk`（#1741）の GPU 非依存な純関数群（キー設計・ライン分解・起動前検証・ホストモデル）。
 //!
-//! [`crate::kernels_sort`]（NVRTC カーネルソース）は本モジュールの
-//! [`value_key`]／[`composite_key`]／[`line_layout`] と同一のアルゴリズム
-//! を GPU 側で逐語的に再実装したものであり、本モジュールの
-//! `#[cfg(test)]` ホストモデル（[`build_keys_host`]／
-//! [`bitonic_step_u64_host`]／[`finalize_host`]／
-//! [`sort_lines_host_model`]）が両者の一致を検証する足場になる
-//! （`unique_model.rs` と同じ「意図的複製・ホストモデルによる検証」
-//! 方針）。
+//! [`crate::kernels_sort`]（NVRTC カーネルソース）は [`value_key`]／[`composite_key`]／[`line_layout`] と同一の
+//! アルゴリズムを GPU 側で逐語的に再実装したもので、`#[cfg(test)]` のホストモデル（[`build_keys_host`]／
+//! [`bitonic_step_u64_host`]／[`finalize_host`]／[`sort_lines_host_model`]）が両者の一致を検証する
+//! （`unique_model.rs` と同じ「意図的複製・ホストモデルによる検証」方針）。
 //!
-//! # 鍵設計（`fandhe_ai_tensor_core::BackendOps::sort` doc の順序契約
-//! 1〜4 を GPU 非安定ソート〈ビットニックソート〉でも機械的に満たす
-//! ための構成）
+//! # 鍵設計（`BackendOps::sort` doc の順序契約 1〜4 を非安定なビットニックソートでも満たす）
 //!
 //! 各要素へ 64bit 合成キー `key = (hi << 32) | lo` を与える:
-//! - `lo`: ライン内の元添字（`u32`）。ライン内で一意なので、非安定
-//!   ソートでも `key` 自体がライン内で一意になり、同値（ties）が
-//!   あっても最終順序が構造的に一意に定まる（非決定性の余地がない）。
-//! - `hi`: [`value_key`] で得た「NaN を最大・±0 を同値化」した
-//!   totalOrder 風キー（[`crate::unique_model::total_order_key`] を
-//!   出発点に契約用へ正規化したもの。本モジュール独自実装——クレート
-//!   境界を跨いで `pub(crate)` 関数を共有できないため意図的に複製
-//!   する必要はないが、正規化の要件〈NaN 最大化・±0 同値化〉が
-//!   `unique` 側の totalOrder とは異なるため別関数として定義する）。
-//!   `descending` のときは `hi` のみを反転する（`lo` は反転しない）。
-//!   これにより「値降順・同値内は添字昇順」が成立する——単純な
-//!   昇順ソート結果の `reverse()` は同値の添字順を反転させてしまう
-//!   （CPU 参照実装 `backend-cpu::sort_topk` モジュール doc と同じ罠の
-//!   回避）。
+//! - `lo`: ライン内の元添字（`u32`）。ライン内で一意なので、非安定ソートでも ties の最終順序が構造的に一意に定まる。
+//! - `hi`: [`value_key`] による「NaN を最大・±0 を同値化」した totalOrder 風キー（`unique_model::total_order_key`
+//!   とは正規化要件が異なるため別関数）。`descending` では `hi` のみ反転するので「値降順・同値内は添字昇順」が
+//!   成立する（昇順結果の `reverse()` は同値の添字順を反転させてしまう。`backend-cpu::sort_topk` と同じ）。
 //!
-//! 昇順ビットニックソート後の `key & 0xFFFF_FFFF`（＝`lo`）がそのまま
-//! `index` になる。`values` は鍵から復元せず、`index` で元入力を
-//! gather する（NaN の payload・±0 の符号は正規化で失われるため。
-//! `fandhe_ai_tensor_core::BackendOps::sort` doc の
-//! `values == gather(input, dim, index)` 恒等式と同一）。
-//!
-//! # ライン分解（rank 上限なし）
-//!
-//! `input`（行優先・contiguous 済み）を `dim` 軸で `outer * dim_size *
-//! inner` へ分解する（[`line_layout`]）。ライン `l`（`l < outer*inner`）
-//! の先頭 flat 位置は `(l / inner) * dim_size * inner + (l % inner)`、
-//! ライン内ストライドは `inner`。出力（`dim` 軸のみ `out_len` に置換
-//! した shape）も同じ式の `dim_size` を `out_len` へ置換した形で位置が
-//! 決まる。rank ごとの固定長配列・座標展開を使わないため rank に
-//! 上限を設けない設計（`gather_scatter` 系のような `GS_MAX_RANK` は
-//! 不要）。
-//!
-//! # ビットニックソートのパディング
-//!
-//! `padded = dim_size.next_power_of_two()`。パディング要素には
-//! `u64::MAX` を書く（実キーは `hi <= 0xFFFF_FFFF`・`lo < dim_size <=
-//! i32::MAX` のため、`u64::MAX` は厳密に全実キーより大きい——各ラインの
-//! 末尾へ自然に集まる）。
+//! 昇順ソート後の `key & 0xFFFF_FFFF`（`lo`）がそのまま `index` になる。`values` は鍵から復元せず `index` で元入力を
+//! gather する（NaN の payload・±0 の符号は正規化で失われるため）。
+//! ライン分解（[`line_layout`]）: `dim` 軸で `outer * dim_size * inner` へ分解し、ライン `l` の先頭 flat 位置は
+//! `(l / inner) * dim_size * inner + (l % inner)`、ストライドは `inner`（rank 上限なし）。パディングは
+//! `padded = dim_size.next_power_of_two()` に `u64::MAX` を書く（実キーは `lo < dim_size <= i32::MAX` なので全実キーより大きい）。
 
 /// `f32` を「NaN は最大・NaN 同士は同値・±0 は同値」に正規化した
 /// `u32` の totalOrder 風キーへ変換する（モジュール doc「鍵設計」
@@ -84,17 +49,15 @@ pub fn composite_key(v: f32, idx: u32, descending: bool) -> u64 {
     ((hi as u64) << 32) | (idx as u64)
 }
 
-/// パディング要素に書く値（モジュール doc「ビットニックソートの
-/// パディング」参照）。
+/// パディング要素に書く値（モジュール doc 参照）。
 #[cfg(test)]
 pub const PADDING_KEY: u64 = u64::MAX;
 
-/// `dim` 軸に沿ったライン分解（モジュール doc「ライン分解」参照）。
+/// `dim` 軸に沿ったライン分解（モジュール doc 参照）。
 /// `shape` は空要素を含まないこと（呼び出し元が事前に検査する契約。
 /// `sort.rs::CudaSort::run_sort_f32` は空 shape を GPU 起動なしで
 /// 早期処理する）。`dim >= shape.len()`（軸範囲外）は panic せず
-/// `None` を返す（PR #1844 codex-review P1 是正〈Metal 側指摘の
-/// 同型・意図的複製〉: 本関数は `pub` で crate 内から直接到達しうる
+/// `None` を返す（本関数は `pub` で crate 内から直接到達しうる
 /// ため、`ops.rs::sort`／`topk` が事前に行う `sort_out_shape`／
 /// `topk_out_shape` の軸検査に頼らず自前でも防御する。呼び出し元
 /// [`plan_sort`] は既存の `SizeLimitExceeded` へ写像し型付きエラー
@@ -206,8 +169,8 @@ pub fn plan_sort(shape: &[usize], dim: usize) -> Result<SortPlan, SortPrepareErr
 }
 
 /// ライン `line`（`< outer*inner`）・ライン内添字 `i`（`axis_size`
-/// 未満のときのみ有効）から flat 位置を求める（モジュール doc「ライン
-/// 分解」参照）。`axis_size` に `dim_size` を渡せば入力位置、`out_len`
+/// 未満のときのみ有効）から flat 位置を求める（モジュール doc 参照）。
+/// `axis_size` に `dim_size` を渡せば入力位置、`out_len`
 /// を渡せば出力位置になる（[`finalize_host`] が両方に本関数を使う）。
 #[cfg(test)]
 fn line_pos(line: usize, i: usize, axis_size: usize, inner: usize) -> usize {
@@ -395,7 +358,7 @@ mod tests {
         assert!(matches!(err, SortPrepareError::DimSizeTooLarge { .. }));
     }
 
-    /// PR #1844 codex-review P1 是正の回帰: `dim >= shape.len()`
+    /// 回帰: `dim >= shape.len()`
     /// （軸範囲外）で `line_layout` が panic せず `None` を返すこと・
     /// `plan_sort` がそれを型付きエラーへ写像し panic しないことを
     /// 固定する（`ops.rs::sort`／`topk` の事前検査を経由しない直接

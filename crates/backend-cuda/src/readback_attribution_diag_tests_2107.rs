@@ -1,71 +1,24 @@
-//! CUDA GEMM reuse の readback（D2H）区間を「宛先確保・事前タッチ・D2H 発行・
-//! 同期・ホスト読み出し」へ分解し、`docs/perf/cuda-gemm-reuse-phase-breakdown.md`
-//! §12.5 の未説明分（Layer A `matmul` − Σ Layer B）のうち宛先確保・事前タッチが
-//! 占める割合を定量化するための診断テスト（イシュー #2107・Layer B 計装）。
+//! CUDA GEMM reuse の readback（D2H）区間を「宛先確保・事前タッチ・D2H 発行・同期・ホスト読み出し」へ分解し、
+//! `docs/perf/cuda-gemm-reuse-phase-breakdown.md` §12.5 の未説明分（Layer A `matmul` − Σ Layer B）のうち
+//! 宛先確保・事前タッチが占める割合を定量化する診断テスト（#2107・Layer B 計装）。
 //!
-//! # 位置づけ
-//!
-//! - §12.5 は未説明分を本番 `memory::readback`（既定 `ReadbackDest::
-//!   PretouchedFresh`。#1437）の「D2H 宛先 `Vec` の新規確保と非ゼロ sentinel に
-//!   よる事前タッチ」へ帰属する候補としたが、既存 Layer B
-//!   （`gemm_reuse_phase_diag_tests.rs`）の `d2h` は `clone_dtoh` を使い本番と
-//!   宛先確保方式が異なるため**未検証**だった。本ファイルはこの帰属を検証する。
-//! - 4 腕は `readout_regression_diag_tests_1436.rs` の `ReadoutArm` と意味を
-//!   1:1 で揃える（`LegacyToVec`／`BorrowedKeepAlive`／`BorrowedWithDummyAllocFree`
-//!   ／`PretouchedFreshDest`。腕の再定義はしない。`PretouchedReusedDest` は対象外）。
-//!   1436 が `d2h`／`host_read` の 2 区間・各腕 1 run・ms 単位だったのに対し、
-//!   本ファイルは (a) readback 内部のサブフェーズ分解、(b) 各試行に H2D・確保・
-//!   投入・カーネル待ちを含めた Σ(matmul 相当) の算出（Layer A `matmul` との
-//!   直接突合用）、(c) 腕単位のプロセス分離・μs・JSONL 出力を加える。
-//! - **順序契約（PR #2452 Codex P1）**: 直列腕（`kernel_wait` で事前同期してから
-//!   readback を計る 5 腕）は区間の内訳を見るための補助診断であり、本番
-//!   `memory::readback` の順序（カーネル起動後に同期せず、宛先確保・事前タッチ・
-//!   D2H 発行・同期の順）とは異なる。本番では CPU 側の宛先準備と GPU 側の
-//!   カーネル実行が重なり得るため、直列区間の和は Layer A `matmul` と帰属を
-//!   比べる基準にならない。帰属・share の判定には本番順序の 2 腕
-//!   （`prod_order_fresh`／`prod_order_reused`。事前同期なし）の壁時計差
-//!   （exposed cost）のみを使う。`prod_order_reused` は exposed cost を出す
-//!   計測対照であり、宛先再利用（`PretouchedReusedDest`）の修正施策の再評価では
-//!   ない（施策判断は #2107 のスコープ外）。重なりに隠れた費用は判定では検出
-//!   できず、直列腕との差として記録するに留まる。
-//! - 判定規則は `docs/perf/logs/cuda-gemm-readback-attribution-2107/RULE.txt`
-//!   （実測前に固定）が正。集計は同ディレクトリの `aggregate.py`、起動は
-//!   `orchestrate.sh` が担う。本ファイルは計測値の出力のみを担い、腕間の大小
-//!   関係・絶対値へは `assert!` しない（gating しない方針。`gemm_reuse_phase_
-//!   diag_tests.rs` と同じ理由で flaky 化を避ける）。
-//!
-//! # 配置理由
-//!
-//! `context_cache::{cached_device, cached_gemm, cached_allocator}`・
-//! `CudaGemm::launch_tiled_f32_pooled`・`crate::memory::{readback,
-//! ReadbackSentinel}` はいずれも `pub(crate)` のため、1436／1182 と同様に
-//! クレートルートの兄弟モジュールとして配置する。本番経路（`memory.rs` 等）は
-//! 変更せず、本モジュールは `#[cfg(test)]` に閉じる。
-//!
-//! # 分解方式と `unsafe` を使わない理由
-//!
-//! 宛先確保と事前タッチは `Vec::with_capacity(n)`（確保のみ。大サイズでは
-//! mmap の遅延確保）と `resize(n, SENTINEL)`（全要素への明示書き込み＝ページ
-//! フォールトを含む事前タッチ）で分離する。本番の `pretouched_host_vec` は
-//! `vec![SENTINEL; n]` で、非ゼロ要素のため `alloc_zeroed` を経由せず全要素を
-//! 書き込むので、両者は費用として等価である。この等価性は補助腕
-//! `pretouched_fresh_production`（本番 `readback` を分解せず 1 区間で計測）の
-//! 中央値と分解腕のサブフェーズ和の一致で実測でも裏付ける（RULE.txt の
-//! 計装健全性）。`clone_dtoh` 系は内部確保と D2H 発行を分離できない（未初期化
-//! `Vec` を得るには `unsafe` の `set_len` が必要になるため）ので、両者を合わせた
-//! 1 区間 `clone_dtoh` として記録する。本ファイルは新規 `unsafe` を持たない。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! 同一 GPU 上での複数テストスレッド競合を避けるため（1436／1182 と同じ）。
-//! 腕ごとに新規プロセスで起動できるよう、(N, 腕) 単位の `#[ignore]` テストを
-//! `single_arm_test!` で生成する（allocator の状態を腕間で持ち越さない）。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブは N=4096 で 1 腕あたり約 (20 warmup + 20 測定) ×
-//! 4096² × 4 bytes ≈ 2.7 GiB（`run_gemm_reuse` の reuse tape 蓄積と同型）。
-//! 腕ごとにプロセスが終了して解放される。
+//! - 本番 `memory::readback`（既定 `ReadbackDest::PretouchedFresh`）の宛先確保・事前タッチへの帰属を検証する
+//!   （既存 Layer B の `clone_dtoh` は宛先確保方式が本番と異なる）。4 腕（`LegacyToVec`／`BorrowedKeepAlive`／`BorrowedWithDummyAllocFree`／
+//!   `PretouchedFreshDest`）は `readout_regression_diag_tests_1436.rs` の `ReadoutArm` と 1:1 に揃え（`PretouchedReusedDest` は対象外）、サブフェーズ分解・Σ(matmul 相当)・腕単位のプロセス分離を加える。
+//! - **順序契約**: 直列腕（`kernel_wait` で事前同期する 5 腕）は内訳を見る補助診断で、本番の順序（起動後に同期せず、
+//!   宛先確保・事前タッチ・D2H 発行・同期）と異なり CPU 準備と GPU 実行の重なりを含まないため、帰属の基準にならない。
+//!   帰属・share の判定には本番順序の 2 腕（`prod_order_fresh`／`prod_order_reused`）の壁時計差（exposed cost）だけを使う。
+//!   `prod_order_reused` は計測対照で、宛先再利用の施策の再評価ではない（施策判断は #2107 のスコープ外）。
+//!   重なりに隠れた費用は判定では検出できず、直列腕との差として記録するに留まる。
+//! - 判定規則は `docs/perf/logs/cuda-gemm-readback-attribution-2107/RULE.txt`（実測前に固定）が正。集計は同ディレクトリの
+//!   `aggregate.py`、起動は `orchestrate.sh` が担い、本ファイルは計測値の出力のみを担う。腕間の大小・絶対値へは
+//!   `assert!` しない（gating しない方針。flaky 回避）。`pub(crate)` の `context_cache`・`memory::{readback, ReadbackSentinel}` へ到達するため
+//!   クレートルートの兄弟モジュール（`#[cfg(test)]`）に置き、本番経路は変更しない。
+//! - 確保は `Vec::with_capacity(n)`、事前タッチは `resize(n, SENTINEL)` で分離する（本番の `vec![SENTINEL; n]` と費用は等価。
+//!   補助腕 `pretouched_fresh_production` の中央値と分解腕のサブフェーズ和の一致で裏付ける）。`clone_dtoh` 系は確保と
+//!   D2H 発行を分離できない（未初期化 `Vec` に `unsafe` の `set_len` が要る）ため 1 区間で記録し、新規 `unsafe` は持たない。
+//! - `--test-threads=1` 必須（GPU 競合回避）。腕ごとに新規プロセスで起動できるよう (N, 腕) 単位の `#[ignore]` テストを
+//!   `single_arm_test!` で生成する。ホスト側キープアライブは N=4096 で 1 腕あたり約 2.7 GiB。
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -164,7 +117,7 @@ pub(crate) const SEED_B: u64 = 0xB0B;
 /// `bench_harness::rng::Xorshift64Star` は移動量（13/7/17）・値域（`[-1, 1)`）とも
 /// bench-common（移動量 12/25/27・`fill_vec` は `next_f32() - 0.5` の `[-0.5, 0.5)`）
 /// と異なるため流用できない（流用すると checksum が Layer A 既知値と一致せず
-/// `aggregate.py` が系列全体を無効にする。PR #2452 Bugbot 指摘）。bench-common は
+/// `aggregate.py` が系列全体を無効にする）。bench-common は
 /// 本体 workspace 外（framework-compare）で依存化できないため式を逐語で複製する。
 struct LayerAXorshift64Star {
     state: u64,

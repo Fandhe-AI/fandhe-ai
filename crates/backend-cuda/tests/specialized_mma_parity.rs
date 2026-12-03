@@ -1,66 +1,23 @@
-//! shape 特化カーネル（C-6・#516・PR #643／C-7・#519・PR #674）の数値一致
-//! 回帰テスト（イシュー #531）。
+//! shape 特化カーネル（C-6・#516／C-7・#519）の数値一致回帰テスト（#531）。
 //!
-//! `gemm_auto::run_specialized_mma_f16`／`SpecializedMmaKernelHandle`
-//! （crate root 再エクスポート。テスト・ベンチ専用のため `internal-diagnostics`
-//! feature〈既定 off〉でゲートされている。本テストは `Cargo.toml` の
-//! `[[test]]` セクションで `required-features = ["internal-diagnostics"]`
-//! を指定し、`cargo test --all-features`〈CI の test ジョブ・`make test`
-//! が使うコマンド〉でのみビルド・実行される。PR #685 codex-review P1
-//! 指摘の是正）を通じて `CompiledDims::{DYNAMIC_ALL,
-//! STATIC_NK, STATIC_MNK}` の 3 プリセットを実際に NVRTC コンパイル・
-//! 起動し、以下を検証する:
+//! `run_specialized_mma_f16`／`SpecializedMmaKernelHandle`（`internal-diagnostics` feature〈既定 off〉。`[[test]]` の
+//! `required-features` により `cargo test --all-features` でのみ実行される）で `CompiledDims::{DYNAMIC_ALL, STATIC_NK,
+//! STATIC_MNK}` の 3 プリセットを NVRTC コンパイル・起動して次を検証する:
 //!
-//! 1. **既定カーネルとの bit 一致**（全形状 × 全プリセット）: 特化は
-//!    `#define` によるコンパイル時定数の焼き込みのみで演算命令列・
-//!    アキュムレート順序を変えない（`kernels_mma.rs` 冒頭コメント・
-//!    PR #643 の契約）ため、`CudaMmaGemm::run_f16`（既定・全 Dynamic）
-//!    の出力と bit 一致する。`gemm_mma.rs::tests::
-//!    mma_f16_stage_count_does_not_change_bit_exact_output` と同じ論法
-//!    （同一バックエンド内の実装詳細比較のため tolerance の対象外。
-//!    `.claude/rules/coding-rust.md` の「バックエンド間数値一致テストの
-//!    許容誤差を単独で緩和しない」契約に抵触しない）。
-//! 2. **CPU 参照との判定**（4096³・(512,64,4096) を除く形状。spec REQ-2
-//!    「2026-09-02 追記」の形状別判定方式・イシュー #1161）:
-//!    `cpu_cuda_mma_parity.rs::assert_mma_f16_parity` と同一手順
-//!    （f16→f32→`fandhe_ai_backend_cpu::matmul_reference_fma`→f16 丸め→f32）で
-//!    値を算出したうえで、判定方式を形状ごとに分岐する。GB10 実機 sweep
-//!    （イシュー #1159・PR #1181・`docs/perf/logs/
-//!    specialized-mma-f16-sweep-1159/`・2 回実行で全値完全一致）の結果、
-//!    CPU 参照検査対象 8 形状 × 3 プリセットのうち `(256, 512, 1024)` の
-//!    3 プリセットのみ恒常非ゼロ fail（`fail_count=30/131072`）を示した。
-//!    厳密ゼロ fail 判定が成立する 7 形状（`(64,128,32)`・`(128,256,128)`・
-//!    `(40,24,72)`・`(65,136,40)`・`(63,120,24)`・`(200,264,104)`・
-//!    `(1,136,40)`）は引き続き `fandhe_ai_backend_cpu::assert_parity`（厳密
-//!    ゼロ fail 判定）を維持し、`(256,512,1024)` のみ
-//!    `common::parity_baseline::assert_no_parity_regression`（実測 baseline
-//!    非後退方式・`ParityPath::SpecializedMmaF16`）へ切り替える
-//!    （`WmmaTf32Opt`〈#1106・PR #1124〉・`MmaTf32VsWmmaStaged`〈#1122・
-//!    PR #1133〉と同型の形状別分岐パターン）。tolerance 定数
-//!    （`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`）・カーネル実装は
-//!    一切変更しない。baseline 行の承認記録: **ユーザー承認 2026-09-04**。
-//!    PR #1194 の issue コメントおよびイシュー #1161 のコメントに、承認値
-//!    （`fail_count` 30/131072 等 4 項目）と判定方式切替の承認を記録済み。
-//! 3. **fail-closed 検査**（負系）: `STATIC_MNK` でコンパイルしたカーネル
-//!    を不一致形状で起動すると `CudaError::InvalidKernelConfig` になる
-//!    こと（`validate_launch_shape` の実効性）。
-//! 4. **`STATIC_NK` 動的次元再利用**: 同一コンパイル済みカーネル
-//!    （`SpecializedMmaKernelHandle`）を N/K 固定・M 可変で複数回起動し、
-//!    いずれも parity を満たすこと。
-//! 5. **プロセス内 LRU カーネルモジュールキャッシュ**（イシュー #511・
-//!    C-4）: `SpecializedMmaKernelHandle::compile`（内部で
-//!    `RenderedMmaKernel::compile` を呼ぶ）を同一形状・同一 `CompiledDims`
-//!    で 2 回実行すると、2 回目はプロセス内 LRU をヒットし
-//!    （`fandhe_ai_backend_cuda::diagnostics::module_cache_hit_count` の増加で観測）、
-//!    かつキャッシュ経由でロードしたカーネルの実行結果が非キャッシュ時
-//!    （既定カーネル）と bit 一致すること（キャッシュがソース・数値経路
-//!    に影響しないことの回帰）。
-//!
-//! 環境適応スモークのみ通常 CI で実行し（CUDA/NVRTC 非搭載・cc<8.0 の
-//! いずれの環境でも早期 return で green。`cpu_cuda_mma_parity.rs` と
-//! 同じ分岐パターン）、形状網羅・負系・再利用検証は `#[ignore]` で分離
-//! する（`.claude/rules/coding-rust.md`「実機依存テストは `#[ignore]`
-//! で分離」）。
+//! 1. **既定カーネルとの bit 一致**（全形状×全プリセット）: 特化は `#define` の焼き込みのみで演算命令列・
+//!    アキュムレート順序を変えない（`kernels_mma.rs` 冒頭）ため、`CudaMmaGemm::run_f16`（既定）と bit 一致する
+//!    （同一バックエンド内の実装詳細比較で tolerance の対象外）。
+//! 2. **CPU 参照との判定**（4096³・(512,64,4096) を除く形状。spec REQ-2 追記の形状別判定方式・#1161）:
+//!    `cpu_cuda_mma_parity.rs::assert_mma_f16_parity` と同一手順で算出する。GB10 sweep（#1159・
+//!    `docs/perf/logs/specialized-mma-f16-sweep-1159/`）で `(256, 512, 1024)` のみ恒常非ゼロ fail（30/131072）のため、
+//!    他 7 形状は `assert_parity`（厳密ゼロ fail）、`(256,512,1024)` のみ `common::parity_baseline::assert_no_parity_regression`
+//!    （`ParityPath::SpecializedMmaF16`。baseline 行はユーザー承認済みで承認値は #1161 のコメントに記録）で判定する。
+//! 3. **fail-closed**（負系）: `STATIC_MNK` カーネルを不一致形状で起動すると `CudaError::InvalidKernelConfig` になる。
+//! 4. **`STATIC_NK` 動的次元再利用**: 同一カーネルを N/K 固定・M 可変で複数回起動し parity を満たす。
+//! 5. **プロセス内 LRU モジュールキャッシュ**（#511）: 同一形状・`CompiledDims` の 2 回目の `compile` がヒットし
+//!    （`diagnostics::module_cache_hit_count` の増加）、結果が既定カーネルと bit 一致する。
+//! 6. **実行区分**: 環境適応スモークのみ通常 CI で実行し（CUDA/NVRTC 非搭載・cc<8.0 は早期 return で green）、
+//!    形状網羅・負系・再利用検証は `#[ignore]` で分離する（`.claude/rules/coding-rust.md`）。
 
 mod common;
 
@@ -154,26 +111,16 @@ fn specialized_mma_f16_matches_default_smoke_env_adaptive() {
 }
 
 /// 環境適応型のスモークテスト（`#[ignore]` なし。通常 CI で実行）:
-/// `SpecializedMmaKernelHandle::compile` を `CudaMmaGemm::new` を経由せず
-/// **直接**呼び出す負系回帰（PR #685 codex-review P2 指摘への対応）。
+/// `SpecializedMmaKernelHandle::compile` を `CudaMmaGemm::new` を経由せず**直接**呼び出す負系回帰。
 ///
-/// 上の `specialized_mma_f16_matches_default_smoke_env_adaptive` は
-/// `CudaMmaGemm::new`（`gemm_mma.rs`）を先に経由するため、
-/// `SpecializedMmaKernelHandle::compile` 自身が cc ゲート
-/// （`check_min_compute_capability`）を NVRTC コンパイルより前に呼ぶ
-/// ことを検出できない（`CudaMmaGemm::new` 側のゲートが先に働き
-/// `TensorCoreUnsupported` を返すため、`compile` 側のゲートが仮に
-/// 欠落・後退しても本テストの `CudaMmaGemm::new` 呼び出し部分では
-/// 気付けない）。本テストは `compile` を直接呼ぶことでこの検出不能性
-/// を解消する。
+/// `specialized_mma_f16_matches_default_smoke_env_adaptive` は `CudaMmaGemm::new` を先に経由するため、
+/// `compile` 自身が cc ゲート（`check_min_compute_capability`）を NVRTC コンパイルより前に呼ぶことを
+/// 検出できない（`CudaMmaGemm::new` 側のゲートが先に `TensorCoreUnsupported` を返す）。本テストは `compile` を
+/// 直接呼ぶことでこの検出不能性を解消する。
 ///
-/// CUDA 非搭載・NVRTC 非搭載・cc<8.0 のいずれの環境でも早期 return し
-/// green とする（本ファイル冒頭の環境適応スモークと同じ分岐パターン）。
-/// cc<8.0 環境（`CudaMmaGemm::new` と同じ `MIN_COMPUTE_CAPABILITY_MAJOR`
-/// ゲートを共有する `gemm_mma.rs::check_min_compute_capability`）では
-/// `CudaError::TensorCoreUnsupported` が返ることを検証し（本テストの
-/// 主目的）、CUDA+NVRTC+cc>=8.0 環境では `compile` 自体が成功すること
-/// （過剰拒否していないことの健全性確認）を確認する。
+/// CUDA 非搭載・NVRTC 非搭載・cc<8.0 のいずれの環境でも早期 return し green とする。cc<8.0 環境
+/// （`CudaMmaGemm::new` と同じ `MIN_COMPUTE_CAPABILITY_MAJOR` ゲートを共有）では `CudaError::TensorCoreUnsupported`
+/// が返ることを検証し（主目的）、CUDA+NVRTC+cc>=8.0 環境では `compile` 自体が成功すること（過剰拒否していないこと）を確認する。
 #[test]
 fn specialized_mma_kernel_handle_compile_direct_smoke_env_adaptive() {
     let device = match CudaDevice::new(0) {
@@ -293,7 +240,7 @@ fn specialized_mma_f16_matches_default_and_reference_across_shapes() {
                 // 形状はゼロ fail 成立を実機確認済みだが、本形状のみ
                 // 恒常非ゼロ fail（TF32/f16 丸め由来の推定。ファイル冒頭
                 // コメント「2」参照）のため非後退方式（spec REQ-2
-                // 「2026-09-02 追記」項目 1・2）で検査する。
+                // 追記項目 1・2）で検査する。
                 if (m, n, k) == (256, 512, 1024) {
                     let baseline = BASELINES
                         .iter()
@@ -418,7 +365,7 @@ fn specialized_mma_f16_static_nk_reuses_across_dynamic_m() {
 /// `k==0` no-op 形状（実機必須）: `SpecializedMmaKernelHandle::launch_f16`
 /// が `gemm_mma.rs::CudaMmaGemm::run_f16`・`run_specialized_mma_f16` と
 /// 同一契約で `k==0` を早期 return し、C を全 0 として返すことを確認する
-/// （PR #685 Bugbot 再指摘〈Medium〉への回帰テスト）。
+/// （回帰テスト）。
 ///
 /// `n=7`（8 の倍数ではない）を選び、修正前は no-op 判定を欠いたまま
 /// `validate_mma_alignment(n=7, k=0)` に到達して誤って `InvalidShape` を

@@ -344,7 +344,7 @@ fn declared_out_words_match_the_words_each_kernel_stores() {
 
 #[test]
 fn store_layout_analysis_detects_the_f64_half_word_bug() {
-    // Bugbot 指摘の型: stride 8 なのに d0/d2 の下位と d1/d3 の上位だけを書く（4 語）。
+    // 型: stride 8 なのに d0/d2 の下位と d1/d3 の上位だけを書く（4 語）。
     let buggy = "ST(l * 8u, a); ST(l * 8u + 1u, b);\nST(l * 8u + 2u, c); ST(l * 8u + 3u, d);";
     let (stride, words) = lane_strided_stores(buggy).expect("解析できる");
     assert_eq!(stride, 8);
@@ -1211,7 +1211,7 @@ fn tma_match_details_are_all_key_value_tokens() {
 
 #[test]
 fn bulk_output_is_not_interpreted_as_a_four_word_load_header() {
-    // データ語がヘッダ語として表示されない（Codex P2/Bugbot の指摘の再発防止）。
+    // データ語がヘッダ語として表示されない（再発防止）。
     let input: Vec<u32> = (0..64).map(|i| 0xB000_0000 | (i * 7 + 1)).collect();
     let mut out = vec![5u32];
     out.extend(&input);

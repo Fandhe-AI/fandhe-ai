@@ -1,29 +1,14 @@
-//! persistent タイルキュー版 pipeline カーネル（grid=SM 数・atomic タイル
-//! 取得。イシュー #1346）の CPU-CUDA 数値一致・非 persistent 版との出力
-//! bit 同一回帰テスト。
+//! persistent タイルキュー版 pipeline カーネル（grid=SM 数・atomic タイル取得。#1346）の CPU-CUDA 数値一致・
+//! 非 persistent 版との出力 bit 同一回帰テスト。
 //!
-//! `tests/cpu_cuda_tiled_pipeline_parity.rs` と同じ方針で、判定式・閾値は
-//! `fandhe_ai_backend_cpu::assert_parity`（統一複合判定「相対誤差 1e-3
-//! 未満または絶対誤差 1e-5 未満」の唯一の実体）に一本化し、ここでローカル
-//! 複製しない（`.claude/rules/coding-rust.md`）。
+//! 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`（統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」
+//! の唯一の実体）に一本化し、ローカル複製しない（`.claude/rules/coding-rust.md`。`cpu_cuda_tiled_pipeline_parity.rs` と同じ方針）。
 //!
-//! **本番経路との関係**: `CudaGemm::run_tiled_pipeline_persistent_f32` は
-//! 本番既定経路（`run_tiled_f32`）を置き換えない選択可能な opt-in 変種
-//! であり、本ファイルの全テストは明示的にこの API を呼ぶ
-//! （`kernels_tiled_pipeline.rs::TP_KERNEL_PERSISTENT_PREFIX` 冒頭
-//! コメント「位置づけ・非結線」参照）。
-//!
-//! **AC-2（受け入れ基準本体）**: `tiled_pipeline_persistent_matches_non_
-//! persistent_bit_exact` が、非 persistent 版
-//! （`CudaGemm::run_tiled_pipeline_f32`）と persistent 版
-//! （`CudaGemm::run_tiled_pipeline_persistent_f32`）の出力が**全形状で
-//! bit 同一**であることを `assert_eq!` で検証する（`kernels_tiled_
-//! pipeline.rs::TP_KERNEL_PERSISTENT_PREFIX` ドキュメンテーションコメント
-//! 「bit 同一の根拠」参照）。
-//!
-//! **実機依存の分離**: 環境適応スモークのみ通常 CI で実行、CUDA/NVRTC
-//! 非搭載環境・cp.async 非対応（sm_80 未満）環境では早期 return で green
-//! （`tests/cpu_cuda_tiled_pipeline_parity.rs` と同じ分岐パターン）。
+//! - 本番経路との関係: `CudaGemm::run_tiled_pipeline_persistent_f32` は本番既定経路（`run_tiled_f32`）を置き換えない
+//!   opt-in 変種で、全テストが明示的に呼ぶ（`kernels_tiled_pipeline.rs::TP_KERNEL_PERSISTENT_PREFIX` 冒頭「位置づけ・非結線」）。
+//! - AC-2: `tiled_pipeline_persistent_matches_non_persistent_bit_exact` が、非 persistent 版（`run_tiled_pipeline_f32`）と
+//!   persistent 版の出力が**全形状で bit 同一**であることを `assert_eq!` で検証する（同「bit 同一の根拠」）。
+//! - 実機依存の分離: 環境適応スモークのみ通常 CI で実行し、CUDA/NVRTC 非搭載・cp.async 非対応（sm_80 未満）では早期 return で green。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 
@@ -288,7 +273,7 @@ fn launch_tiled_pipeline_persistent_zero_dim_shape_is_noop_without_launch() {
 
     // `validate_gemm_dims`（`gemm.rs`）は no-op（m==0 || n==0）の早期
     // return より前に `a_len == m*k`／`b_len == k*n` の形状要件を課す
-    // （PR #1383 Bugbot 指摘。非 persistent 版
+    // （非 persistent 版
     // `launch_tiled_pipeline_zero_dim_shape_is_noop_without_launch`
     // 〈`cpu_cuda_tiled_pipeline_parity.rs`〉と同じ理由で、両呼び出しを
     // 空バッファ共用にすると必ず `InvalidShape` で失敗し no-op 経路を

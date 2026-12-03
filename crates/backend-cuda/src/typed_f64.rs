@@ -1,39 +1,22 @@
-//! `TypedOps<f64>` の CUDA 実装（イシュー #2060・親 #1650・
-//! `docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
+//! `TypedOps<f64>` の CUDA 実装（#2060・`docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
 //!
 //! # 方針: ネイティブ CUDA カーネル実装（性能目的なし・数値契約優先）
 //!
-//! 従来（イシュー #1703）は 8 演算すべてを driver 非接触の
-//! `BackendError::Unsupported` で即座に拒否していた（設計 §8「f64 GPU
-//! カーネル（CUDA SIMT）: 性能目的がないため優先度は低いが、
-//! `Unsupported` から始める既定実装は含めてよい」という引き継ぎ事項）。
-//! 本イシューはその引き継ぎを実施し、性能最適化（BLIS packing・split-K
-//! 等）を伴わない素朴な CUDA C カーネル（`kernels_typed_f64.rs`）へ
-//! 差し替える。数値契約（bit 完全一致／REQ-2 統一複合判定の使い分け）は
-//! `kernels_typed_f64.rs` モジュール doc を正とする。
+//! 8 演算を、性能最適化（BLIS packing・split-K 等）を伴わない素朴な CUDA C カーネル（`kernels_typed_f64.rs`）で実装する。
+//! 数値契約（bit 完全一致／REQ-2 統一複合判定の使い分け）は `kernels_typed_f64.rs` モジュール doc を正とする。
 //!
-//! # メモリ確保: プール非経由
+//! # メモリ確保・構成
 //!
-//! `crate::pool::PoolDtype`（`crate::pool::CudaAllocator`）は現状
-//! f32／f16 のみ対応しており f64 への拡張は行わない（f64 に性能目標が
-//! ないため）。出力バッファは `self.stream.alloc_zeros::<f64>(numel)`
-//! （安全な zero 初期化。`reduce.rs::run_sum_all_f32` の `partial`
-//! バッファ確保と同じ判断）で直接確保する。
-//!
-//! # 構成方針（`elementwise.rs`／`reduce.rs`／`cast.rs` と同型）
-//!
-//! [`CudaTypedF64::new`] が `CudaDevice` から 12 カーネルを一括 NVRTC
-//! コンパイルして保持し、以降は `run_*` へホスト側スライスを渡すだけで
-//! GPU 実行できる（H2D 転送 → 起動 → 同期 → D2H 転送を内部で完結させる）。
-//! `context_cache::cached_typed_f64` を経由してプロセス内キャッシュから
-//! 取得する（`cached_elementwise`／`cached_reduce` と同型）。
+//! `crate::pool::PoolDtype`（`CudaAllocator`）は f32／f16 のみ対応で f64 へは拡張しない（性能目標がないため）。
+//! 出力バッファは `self.stream.alloc_zeros::<f64>(numel)`（安全な zero 初期化）で直接確保する。
+//! [`CudaTypedF64::new`] が `CudaDevice` から 12 カーネルを一括 NVRTC コンパイルして保持し、`run_*` がホスト側
+//! スライスで H2D → 起動 → 同期 → D2H を完結させる（`elementwise.rs`／`reduce.rs`／`cast.rs` と同型）。
+//! `context_cache::cached_typed_f64` 経由でプロセス内キャッシュから取得する。
 //!
 //! # スコープ外
 //!
-//! CUDA `double` 専用の性能最適化（BLIS packing・warp 最適化・split-K
-//! 等）・bf16（#1704）・Metal（#1705）・`Var`／`Tape`／VJP・facade 公開面
-//! への昇格は対象外（`docs/backend-dtype-dispatch-design.md` §8・親
-//! #1650 の後続イシュー分担）。
+//! CUDA `double` 専用の性能最適化・bf16（#1704）・Metal（#1705）・`Var`／`Tape`／VJP・facade 公開面への昇格
+//! （`docs/backend-dtype-dispatch-design.md` §8・親 #1650 の後続イシュー分担）。
 
 use std::sync::Arc;
 
@@ -86,11 +69,11 @@ const TYPED_F64_GEMM_MAX_GRID_DIM_Y: u32 = 65_535;
 
 /// [`gemm_launch_config`] の `grid_dim.y`（`m.div_ceil(TYPED_F64_GEMM_BLOCK_DIM.1)`）
 /// が CUDA の grid y/z 上限（65,535）を超えないことを、H2D 転送・デバイス
-/// メモリ確保より前に検証する（codex-review 指摘・PR #2204。`kernels_mma.rs::
+/// メモリ確保より前に検証する（`kernels_mma.rs::
 /// CompiledMmaKernel::validate_grid_bounds` 等の既存 GEMM 経路と同型の
 /// fail-closed 契約）。`TYPED_F64_GEMM_BLOCK_DIM.1`（#2060 時点で 16）単位で
 /// `m` は `65_535 * 16 = 1_048_560` まで対応する。この上限は性能最適化
-/// 対象外の素朴カーネル（本モジュール冒頭の「方針」節参照）に対する
+/// 対象外の素朴カーネル（本モジュール冒頭の方針参照）に対する
 /// スコープ制限であり、超過形状はグリッド一次元化・行分割ではなく
 /// 明示的な形状エラーとして拒否する（`m=1,048,576, n=k=1` 等）。
 fn validate_gemm_grid_bounds(m: u32) -> Result<(), BackendError> {
@@ -575,7 +558,7 @@ impl TypedOps<f64> for CudaBackendOps {
     /// `validate_gemm_grid_bounds`（本モジュール内 private 関数）で起動
     /// グリッドの CUDA 上限超過も転送・確保前に明示拒否する
     /// （`typed_f16.rs::TypedOps::<f16>::gemm` と同型の「driver 呼び出し
-    /// 前に事前検証」契約。codex-review 指摘・PR #2204）。
+    /// 前に事前検証」契約）。
     fn gemm(&self, a: &Tensor<f64>, b: &Tensor<f64>) -> Result<Tensor<f64>, BackendError> {
         let out_shape =
             gemm_out_shape(a.shape(), b.shape()).map_err(BackendError::ShapeMismatch)?;

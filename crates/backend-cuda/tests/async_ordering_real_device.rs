@@ -33,38 +33,22 @@ fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
     Tensor::new(data, shape).unwrap()
 }
 
-/// T1（順序依存）: `docs/backend-cuda-async-execution-design.md` I1/I2 の
-/// 実機検証。
+/// T1（順序依存）: `docs/backend-cuda-async-execution-design.md` I1/I2 の実機検証（#1014）。
 ///
-/// **設計上の注記（advisor レビューを経た方針決定・#1014）**: 当初計画
-/// （イシュー #1014 の実装計画 §5 手順 2）は「async 系」「各段の後に
-/// `download` を挟む staged-sync 系」「CPU 参照系」の 3 系統比較を想定
-/// していたが、`gemm_resident_rhs` は戻り値がホスト `Tensor` である以上
-/// `with_driver_call` の観測点（D2H）を経由し、`docs/
-/// backend-cuda-async-execution-design.md` §4 の同期点契約どおり毎回
-/// ストリームを排出する（single-stream 構成。§2.1）。そのため
-/// 「staged-sync 系」を追加しても「async 系」と全く同一のスケジュールに
-/// なり、両者は判別力を持たない（advisor 指摘）。よって本テストは
-/// 「async 系 vs CPU 参照系」の 1 対比較へ簡略化する。
+/// 「async 系」と「CPU 参照系」の 1 対比較にする。`gemm_resident_rhs` は戻り値がホスト `Tensor` で
+/// `with_driver_call` の観測点（D2H）を経由し、設計 §4 の同期点契約どおり毎回ストリームを排出する
+/// （single-stream 構成。§2.1）ため、各段の後に `download` を挟む staged-sync 系を足しても async 系と
+/// 同一スケジュールになり判別力がない。
 ///
-/// I1 の本質的な検証点は **`sgd_step_device`（W の in-place 更新。D2H を
-/// 伴わない唯一の常駐経路）と直後の `gemm_resident_rhs`（W を読む forward）
-/// との間に明示同期を挟まない**ことであり、この間で `download`／
-/// `sync_to_host`／`snapshot_resident_leaves` 等を一切呼ばないことが
-/// 不変条件（I1 の再現に必須）。もしこの間に `download` を挿入すると
-/// ストリームが強制的に排出され、非同期実行下の順序保証（同一ストリーム
-/// 上の投入順序のみに依拠する契約）を検証しないテストに縮退してしまう。
-/// **将来の変更でこの箇所に同期呼び出しを追加しないこと**（テストの意図が
-/// 無効化される）。
+/// I1 の検証点は **`sgd_step_device`（W の in-place 更新。D2H を伴わない唯一の常駐経路）と直後の
+/// `gemm_resident_rhs`（W を読む forward）の間に明示同期を挟まない**こと。この間で `download`／
+/// `sync_to_host`／`snapshot_resident_leaves` 等を呼ぶとストリームが排出され、同一ストリーム上の
+/// 投入順序のみに依拠する契約を検証しないテストに縮退する。**この箇所に同期呼び出しを追加しないこと**。
 ///
-/// 損失を `L = 0.5 * sum(y^2)`（`y = X @ W`）と定義し
-/// `dL/dW = X^T @ y` とすることで、各ステップの forward 出力 `y` が
-/// 直後の backward（勾配計算）・update（`sgd_step_device`）に伝播し、
-/// さらに次ステップの forward が「直近の update 後の W」を読む、という
-/// 依存の連鎖（forward → backward → update → forward → ...）を作る。
-/// もし non-同期化のどこかで投入順序が崩れる（例: sgd_step_device の
-/// カーネルが次の forward より後に実行される）と、CPU 参照実装との
-/// 数値が発散し検出できる。
+/// 損失を `L = 0.5 * sum(y^2)`（`y = X @ W`）、`dL/dW = X^T @ y` とすることで、forward 出力 `y` が
+/// backward・update（`sgd_step_device`）に伝播し、次ステップの forward が直近の update 後の W を読む
+/// 依存の連鎖（forward → backward → update → forward → ...）を作る。投入順序が崩れると
+/// （例: `sgd_step_device` が次の forward より後に実行される）CPU 参照実装との数値が発散して検出できる。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn forward_backward_update_chain_matches_cpu_reference_without_explicit_sync() {
@@ -99,7 +83,7 @@ fn forward_backward_update_chain_matches_cpu_reference_without_explicit_sync() {
     let mut w_cpu_dev = cpu_mem.upload(&tensor(w_init.clone(), &[k, n])).unwrap();
     let mut velocity_cpu_dev = cpu_mem.alloc_zeroed(&[k, n]).unwrap();
 
-    // codex-review 指摘（PR #1067）: 同期 fallback 環境
+    // 同期 fallback 環境
     // （`has_async_alloc()` が偽）では `DeviceBuffer` の `Drop` が
     // 明示同期を伴いうる（`pool.rs` 参照）。ループの都度
     // `grad_w_cuda_dev` を drop すると、その暗黙同期が
@@ -153,8 +137,8 @@ fn forward_backward_update_chain_matches_cpu_reference_without_explicit_sync() {
                 &config,
             )
             .expect("cuda sgd_step_device must succeed on real hardware");
-        // ここで drop せず関数末尾までまとめて保持する（上記
-        // codex-review 指摘対応のコメント参照）。
+        // ここで drop せず関数末尾までまとめて保持する（上記の
+        // 同期 fallback 環境の説明参照）。
         grad_w_cuda_devs.push(grad_w_cuda_dev);
         let grad_w_cpu_dev = cpu_mem.upload(&grad_w_cpu).unwrap();
         cpu_ops
@@ -180,8 +164,8 @@ fn forward_backward_update_chain_matches_cpu_reference_without_explicit_sync() {
         );
     }
 
-    // 最終 download の完了後にまとめて drop する（上記
-    // codex-review 指摘対応のコメント参照）。
+    // 最終 download の完了後にまとめて drop する（上記の
+    // 同期 fallback 環境の説明参照）。
     drop(grad_w_cuda_devs);
 }
 
@@ -221,7 +205,7 @@ fn many_chained_sgd_steps_then_immediate_download_matches_cpu_reference() {
     let mut cpu_param = cpu_mem.upload(&tensor(init, &[NUMEL])).unwrap();
     let mut cpu_velocity = cpu_mem.alloc_zeroed(&[NUMEL]).unwrap();
 
-    // codex-review 指摘（PR #1067）: 同期 fallback 環境
+    // 同期 fallback 環境
     // （`has_async_alloc()` が偽）では `DeviceBuffer` の `Drop` が
     // 明示同期を伴いうる（`pool.rs` 参照）。ループの都度 `cuda_grad` を
     // drop すると、その暗黙同期が連鎖投入の途中に挟まり、本テストが
@@ -263,8 +247,8 @@ fn many_chained_sgd_steps_then_immediate_download_matches_cpu_reference() {
         cpu_ops
             .sgd_step_device(&mut cpu_param, &cpu_grad, Some(&mut cpu_velocity), &config)
             .unwrap();
-        // ここで drop せず関数末尾までまとめて保持する（上記
-        // codex-review 指摘対応のコメント参照）。
+        // ここで drop せず関数末尾までまとめて保持する（上記の
+        // 同期 fallback 環境の説明参照）。
         cuda_grads.push(cuda_grad);
     }
 
@@ -290,8 +274,8 @@ fn many_chained_sgd_steps_then_immediate_download_matches_cpu_reference() {
         );
     }
 
-    // 最終 download の完了後にまとめて drop する（上記
-    // codex-review 指摘対応のコメント参照）。
+    // 最終 download の完了後にまとめて drop する（上記の
+    // 同期 fallback 環境の説明参照）。
     drop(cuda_grads);
 }
 
