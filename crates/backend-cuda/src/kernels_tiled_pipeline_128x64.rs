@@ -1110,17 +1110,15 @@ mod tests {
     }
 
     /// [`TP128_CP_ASYNC_HELPER`]・[`TP128_NON_PERSISTENT_PREFIX`]・
-    /// [`TP128_TILE_CORE`]・[`TP128_KERNEL_SUFFIX`] の連結内容が、断片
-    /// 分割時点（イシュー #1347）に分割前の単一定数
-    /// `TILED_PIPELINE_128X64_F32_BODY` から算出した固定ハッシュ
-    /// （[`EXPECTED_128X64_NON_PERSISTENT_FRAGMENTS_FNV1A64`]）と一致
-    /// することを検査する（`kernels_tiled_pipeline.rs::tests::
-    /// tiled_pipeline_fragments_reconstruct_non_persistent_source` と
-    /// 同型。PR #1383 codex-review 指摘〈自己参照の回避〉と同じ設計:
+    /// [`TP128_TILE_CORE`]・[`TP128_KERNEL_SUFFIX`] の連結内容が、分割前の
+    /// 単一定数 `TILED_PIPELINE_128X64_F32_BODY` から算出した固定ハッシュ
+    /// （[`EXPECTED_128X64_NON_PERSISTENT_FRAGMENTS_FNV1A64`]）と一致することを
+    /// 検査する（`kernels_tiled_pipeline.rs::tests::
+    /// tiled_pipeline_fragments_reconstruct_non_persistent_source` と同型。
     /// 期待値は断片の実体に依存しない独立した固定リテラルとして埋め込む）。
     #[test]
     fn tiled_pipeline_128x64_fragments_reconstruct_non_persistent_source() {
-        /// 分割時点（イシュー #1347 実装時）の
+        /// 分割前の単一定数に対応する
         /// `TP128_CP_ASYNC_HELPER`＋`TP128_NON_PERSISTENT_PREFIX`＋
         /// `TP128_TILE_CORE`＋`TP128_KERNEL_SUFFIX` 連結内容から算出した
         /// FNV-1a 64bit ハッシュ（[`fnv1a64`]）。断片群のいずれかが

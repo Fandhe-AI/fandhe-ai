@@ -1,43 +1,21 @@
-//! イシュー #1042: `crate::precision::set_tf32_gemm_enabled` の opt-in で
-//! 切り替わる `CudaBackendOps::gemm`（f32 の素の GEMM）の複合判定検証。
+//! イシュー #1042: `crate::precision::set_tf32_gemm_enabled` の opt-in で切り替わる `CudaBackendOps::gemm`
+//! （f32 の素の GEMM）の複合判定検証。カーネル本体（`CudaGemm::run_wmma_tf32`）の誤差分布は
+//! `gemm_wmma_tf32.rs` 等が検証済みのため重複させず、「`ops.rs::CudaBackendOps::gemm` の opt-in フラグ配線」
+//! という到達経路のみを検証する（`gemm_bias_act_parity.rs` と同じ構成方針）。
 //!
-//! カーネル本体（`CudaGemm::run_wmma_tf32`）自体の誤差分布は
-//! `gemm_wmma_tf32.rs`・`gemm_wmma_tf32_opt.rs`・`mma_tf32_vs_wmma_tf32_
-//! staged.rs`（既存）が既に検証済みであり、本ファイルはそれらを重複させ
-//! ない。本ファイルが検証するのは「`ops.rs::CudaBackendOps::gemm` の
-//! opt-in フラグ配線」という新規の到達経路のみ（`gemm_bias_act_parity.rs`
-//! と同じ構成方針）:
+//! 1. opt-in OFF（既定）時の `gemm` 出力が opt-in 導入前と bit-exact に一致すること（既定 OFF の非後退契約）。
+//!    tolerance 許容比較では固定できないため CUDA 内で完結する `==` で検証する
+//!    （`gemm_tf32_optin_off_matches_default_fp32_path_env_adaptive` のドキュメンテーションコメント参照）。
+//! 2. opt-in OFF 時の `gemm` 出力が CPU 参照実装と REQ-2 統一複合判定で一致すること（通常の parity 契約）。
+//! 3. opt-in ON 時の `gemm` 出力が CPU 参照実装（FP32 厳密）と REQ-2 統一複合判定（相対誤差 1e-3 未満 または
+//!    絶対誤差 1e-5 未満）で一致すること（受け入れ条件 2「opt-in 時の複合判定結果」の本体）。
+//! 4. opt-in ON 時の `gemm` 出力が `CudaGemm::run_wmma_tf32`（配線先と同一カーネル）の直接呼び出しと
+//!    **bit-exact** に一致すること。配線だけを tolerance・ベースラインに依存せず判定する補助テストで、
+//!    3 の受け入れ条件を代替しない。
 //!
-//! 1. opt-in OFF（既定）時、`gemm` 出力が本イシュー導入前と bit-exact に
-//!    一致すること（既定 OFF の非後退契約）。CUDA 内で完結する `==` の
-//!    完全一致で検証する（codex-review P2 指摘・PR #1091: tolerance
-//!    許容比較では非後退契約を固定できないため。詳細は
-//!    `gemm_tf32_optin_off_matches_default_fp32_path_env_adaptive` の
-//!    ドキュメンテーションコメント）。
-//! 2. 上記とは別に、opt-in OFF 時の `gemm` 出力が CPU 参照実装と REQ-2
-//!    統一複合判定で一致すること（通常のバックエンド間 parity 契約）。
-//! 3. opt-in ON 時、`gemm` 出力が CPU 参照実装（FP32 厳密）と REQ-2 統一
-//!    複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で一致する
-//!    こと（受け入れ条件 2「opt-in 時の複合判定結果」の本体）。
-//! 4. 上記 3 とは別に、opt-in ON 時の `gemm` 出力が
-//!    `CudaGemm::run_wmma_tf32`（配線先と同一カーネル）の直接呼び出しと
-//!    **bit-exact** に一致すること（イシュー #1106・PR #1115 で追加。
-//!    codex-review P1 指摘対応により 3 節の CPU 参照実装比較を置き換える
-//!    のではなく併設する形へ整理した）。「opt-in フラグが
-//!    `run_wmma_tf32` へ正しく配線されていること」のみを、tolerance・
-//!    ベースライン機構のいずれにも依存しない `==` の完全一致で判定する
-//!    補助テストであり、3 節の受け入れ条件を代替しない。
-//!
-//! **イシュー #1355 追記**: `crate::precision::CudaGemmPrecision` の第 3
-//! モード `Tf32x3`（3×TF32 split-single 法）についても、上記 1・3・4 と
-//! 同型のテスト（`gemm_tf32x3_optin_off_matches_default_fp32_path_env_
-//! adaptive`・`gemm_tf32x3_optin_on_matches_cpu_across_shapes`・
-//! `gemm_tf32x3_optin_on_wiring_matches_run_tf32x3`）を本ファイル末尾に
-//! 追加した（上記 2 相当の CPU 参照実装との複合判定 smoke は Tf32x3 では
-//! 追加しない。1・3・4 の Tf32x3 版で必要な検証は尽くされる）。
-//!
-//! `common::parity_baseline` から tolerance 定数 pin を借用し、判定式・
-//! 許容誤差は再定義しない（`.claude/rules/coding-rust.md`）。
+//! `Tf32x3` モード（3×TF32 split-single 法）にも 1・3・4 と同型のテストを本ファイル末尾に置く（2 相当は不要）。
+//! `common::parity_baseline` の tolerance 定数 pin を借用し、判定式・許容誤差は再定義しない
+//! （`.claude/rules/coding-rust.md`）。
 //!
 //! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
 //!
@@ -55,20 +33,14 @@ use fandhe_ai_tensor_core::{Activation, BackendOps, Tensor};
 
 mod common;
 
-/// フラグはプロセスグローバル（`crate::precision`）のため、`cargo test`
-/// の既定並列実行下では本ファイル内の複数テストが同時に `acquire` し
-/// うる（Cursor Bugbot 指摘・PR #1115: `--ignored` 実行時に
-/// `gemm_tf32_optin_on_matches_cpu_across_shapes` と
-/// `gemm_tf32_optin_on_wiring_matches_run_wmma_tf32` が並行実行される
-/// と、一方の `Drop` によるフラグ復元がもう一方の GPU 呼び出し中に
-/// フラグを書き換え、意図しない精度経路〈wiring 検証が FP32 対 TF32 を
-/// 比較してしまう、または CPU-parity 経路が Tensor Core ルートから
-/// 外れる〉を引き起こしうる）。`TF32_TEST_LOCK`（本ファイル内限定の
-/// プロセス内 `Mutex`）を `acquire` 時に取得し `Self` に保持することで、
-/// フラグの読み取り→書き込み→（呼び出し元スコープでの使用）→
-/// `Drop` での復元までを単一クリティカルセクションとして直列化する
-/// （`ops.rs::tests::Tf32FlagGuard` と同型の RAII ガードにロックを
-/// 追加した形）。
+/// フラグはプロセスグローバル（`crate::precision`）のため、`cargo test` の既定並列実行下では本ファイル内の
+/// 複数テストが同時に `acquire` しうる。`--ignored` 実行時に `gemm_tf32_optin_on_matches_cpu_across_shapes` と
+/// `gemm_tf32_optin_on_wiring_matches_run_wmma_tf32` が並行すると、一方の `Drop` によるフラグ復元がもう一方の
+/// GPU 呼び出し中にフラグを書き換え、意図しない精度経路〈wiring 検証が FP32 対 TF32 を比較してしまう、または
+/// CPU-parity 経路が Tensor Core ルートから外れる〉を引き起こす。`TF32_TEST_LOCK`（本ファイル内限定の
+/// プロセス内 `Mutex`）を `acquire` 時に取得し `Self` に保持して、フラグの読み取り→書き込み→使用→`Drop` での
+/// 復元までを単一クリティカルセクションとして直列化する（`ops.rs::tests::Tf32FlagGuard` と同型の RAII ガードに
+/// ロックを追加した形）。
 static TF32_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// **enum 保存/復元（イシュー #1355）**: `original` を `bool` ではなく
@@ -131,17 +103,10 @@ impl Drop for Tf32FlagGuard {
 /// と REQ-2 統一複合判定で一致することを確認する（受け入れ条件 2「opt-in
 /// 時の複合判定結果」の本体。ファイル冒頭コメント「3.」参照）。
 ///
-/// **PR #1115（イシュー #1106）codex-review P1 指摘対応**: 本関数を
-/// `CudaGemm::run_wmma_tf32`（配線先と同じカーネル）との bit-exact
-/// 自己比較へ置換し CPU 参照実装比較を削除していた変更を revert した
-/// （AGENTS.md「数値契約の片側変更」・`.claude/rules/coding-rust.md`
-/// 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」に
-/// 抵触し、TF32 数値誤差悪化の回帰を検出できなくなるとの指摘）。
-/// 「opt-in フラグが `run_wmma_tf32` へ正しく配線されていること」を
-/// bit-exact に確認したい場合は
-/// `assert_tf32_optin_wiring_bit_exact`（本ファイル下部）を**別関数・
-/// 別テストとして併設**する（codex-review の提案どおり、元の CPU
-/// 参照実装比較はここで維持したまま置き換えない）。
+/// 注意: 本関数は CPU 参照実装との比較を維持し、`CudaGemm::run_wmma_tf32` との bit-exact 自己比較へ置換しない
+/// （AGENTS.md「数値契約の片側変更」・`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を
+/// 単独で緩和しない」。置換すると TF32 数値誤差悪化の回帰を検出できなくなる）。配線の bit-exact 確認は
+/// `assert_tf32_optin_wiring_bit_exact`（本ファイル下部）を別テストとして併設している。
 fn assert_tf32_optin_gemm_parity(seed_a: u64, seed_b: u64, m: usize, n: usize, k: usize) {
     let cpu = CpuBackendOps::new();
     let cuda = CudaBackendOps::new(0);
@@ -208,43 +173,29 @@ fn assert_tf32_optin_wiring_bit_exact(seed_a: u64, seed_b: u64, m: usize, n: usi
     );
 }
 
-/// 環境適応スモーク（属性なし。通常 CI で実行）。opt-in OFF（既定）時の
-/// `gemm` 出力が opt-in を一切知らないかのように動作する（本イシュー
-/// 導入前の `run_tiled_f32` 単独経路と bit-exact に一致する）ことを、
-/// **CUDA 内で完結する bit-exact 比較**で確認する（codex-review P2
-/// 指摘・PR #1091: `assert_parity`〈相対誤差 1e-3／絶対誤差 1e-5 許容〉
-/// は CPU-GPU 異丸め方式間の複合判定としては正しいが、OFF 時の非後退
-/// 契約〈同一 GPU カーネル `run_tiled_f32` を挟んで出力が一切変化しない
-/// こと〉を固定するには誤差許容比較では不十分で、許容範囲内の出力劣化を
-/// 検出できない）。
+/// 環境適応スモーク（属性なし。通常 CI で実行）。opt-in OFF（既定）時の `gemm` 出力が opt-in を一切知らない
+/// かのように動作する（`run_tiled_f32` 単独経路と bit-exact に一致する）ことを、**CUDA 内で完結する
+/// bit-exact 比較**で確認する。`assert_parity`〈相対誤差 1e-3／絶対誤差 1e-5 許容〉は CPU-GPU 異丸め方式間の
+/// 複合判定としては正しいが、OFF 時の非後退契約〈同一 GPU カーネル `run_tiled_f32` を挟んで出力が一切
+/// 変化しないこと〉を固定するには許容比較では不十分で、許容範囲内の出力劣化を検出できない。
 ///
-/// 比較対象は `self.gemm(a, b)`（OFF 時は `gemm_fp32_strict` へ委譲。
-/// `ops.rs::CudaBackendOps::gemm` 冒頭コメント参照）と、
-/// `gemm_bias_act(a, b, Some(&zero_bias), Activation::None)` を
-/// ブロードキャスト可能だが `[n]` 完全一致ではない bias 形状（`[1]`。
-/// `n != 1` の形状を使うことで `ops.rs::gemm_bias_act_route` が
-/// `ComposedFallback`〈`gemm_fp32_strict` → `add` → 恒等〉を選ぶことを
-/// 保証する）で迂回的に呼んだ経路の 2 通り。両者は TF32 opt-in フラグの
-/// 影響を受けない同一の `gemm_fp32_strict` 呼び出しに帰着するため、
-/// ゼロ加算（`+0.0` は丸め誤差を生まない）・恒等 activation を介しても
-/// bit-exact に一致するはずであり、`==` の完全一致で比較する（tolerance
-/// 判定を混入させない）。CUDA 不在なら双方が同型の
-/// `BackendError::CudaUnavailable` を返すことを確認して早期 return する
-/// （`gemm_bias_act_parity.rs` と同じ分岐パターン）。
+/// 比較対象は次の 2 通り。
+/// - `self.gemm(a, b)`（OFF 時は `gemm_fp32_strict` へ委譲。`ops.rs::CudaBackendOps::gemm` 冒頭コメント参照）
+/// - `gemm_bias_act(a, b, Some(&zero_bias), Activation::None)` をブロードキャスト可能だが `[n]` 完全一致では
+///   ない bias 形状（`[1]`）で迂回的に呼んだ経路。`n != 1` の形状を使うことで
+///   `ops.rs::gemm_bias_act_route` が `ComposedFallback`〈`gemm_fp32_strict` → `add` → 恒等〉を選ぶ。
+///
+/// 両者は TF32 opt-in フラグの影響を受けない同一の `gemm_fp32_strict` 呼び出しに帰着し、ゼロ加算
+/// （`+0.0` は丸め誤差を生まない）・恒等 activation を介しても bit-exact に一致するはずなので `==` の完全一致で
+/// 比較する（tolerance 判定を混入させない）。CUDA 不在なら双方が同型の `BackendError::CudaUnavailable` を
+/// 返すことを確認して早期 return する（`gemm_bias_act_parity.rs` と同じ分岐パターン）。
 #[test]
 fn gemm_tf32_optin_off_matches_default_fp32_path_env_adaptive() {
     let _guard = Tf32FlagGuard::acquire(false);
     let cuda = CudaBackendOps::new(0);
-    // Cursor Bugbot 指摘（PR #1091・Medium）: 小さい整数オペランド
-    // （旧: 1.0..8.0）は TF32（仮数部 10bit への丸め）でも FP32（23bit）
-    // でも厳密に表現できてしまうため、`gemm` が OFF 時に誤って TF32
-    // 経路へルーティングされても本テストの bit-exact 比較が silent
-    // degradation を検出できない（`via_fallback` 側は常に
-    // `gemm_fp32_strict` を使う一方、`direct` 側だけ誤って TF32 精度に
-    // 丸まっても、整数入力は丸めで値が変化しないため一致してしまう）。
-    // `Xorshift64Star::fill_vec` は `[-1, 1)` の 24bit 仮数精度乱数を
-    // 生成し、TF32 の 10bit への丸めで実際に値が変化する（＝バグがあれば
-    // 検出できる）入力にする。
+    // 小さい整数オペランドは TF32（仮数部 10bit）でも FP32（23bit）でも厳密に表現できるため、`gemm` が OFF 時に
+    // 誤って TF32 経路へルーティングされても bit-exact 比較では検出できない。`Xorshift64Star::fill_vec` の
+    // `[-1, 1)`・24bit 仮数精度乱数は TF32 の丸めで値が変化するため、ルーティング誤りを検出できる。
     let mut rng = Xorshift64Star::new(0x1042_C0FF_EE00);
     let a_data = rng.fill_vec(4);
     let b_data = rng.fill_vec(4);
