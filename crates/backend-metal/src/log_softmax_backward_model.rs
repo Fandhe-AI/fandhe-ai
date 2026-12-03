@@ -21,7 +21,7 @@
 //! （`docs/backend-metal-reduce-sum-design.md` 追補節）。Rust は `a - b*c` を FMA へ縮約しない（`f64::mul_add` を明示的に呼ばない限り別命令）ため、
 //! [`apply_bits`] の乗算 → 減算 2 段はホスト参照実装と同一の丸め契約になる。
 //!
-//! 結線: [`crate::log_softmax_backward::MetalLogSoftmaxBackward`] の正しさを裏付けるホスト側参照実装と、
+//! 結線: `crate::log_softmax_backward::MetalLogSoftmaxBackward` の正しさを裏付けるホスト側参照実装と、
 //! `ops.rs::MetalBackendOps::log_softmax_backward` が起動前に呼ぶ事前検証 [`plan_log_softmax_backward`] を提供する。
 
 use crate::reduce_model::{self, ReduceAxisPlan, ReducePrepareError};
