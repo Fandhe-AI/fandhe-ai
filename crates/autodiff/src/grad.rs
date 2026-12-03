@@ -1,33 +1,24 @@
 //! 演算ごとの勾配関数（VJP: vector-Jacobian product）と `Op` 単位の
 //! ディスパッチ入口 `vjp()`。
 //!
-//! TASK-1.5a（#16）が記録したテープ構造（`tape::Op`/`TapeNode`）に対し、
-//! 「出力側勾配（upstream）→ 各入力 `NodeId` への勾配」の変換層を提供
-//! する（spec 根拠: `docs/spec/05-tasks.md` TASK-1.5、
-//! `docs/spec/03-poc/poc-v2-2-autodiff/code/rust/src/tape.rs` の
-//! backward 実装）。`Tape::backward`（`backward.rs`・TASK-1.5c・#18）は
-//! ノード列を発生順とは逆順に走査しながら本モジュールの `vjp()` を
-//! 呼び、返り値（入力 `NodeId` ごとの勾配寄与）を蓄積する。**勾配の
-//! 蓄積そのものは本モジュールの責務ではない**（`backward.rs` 側で
-//! 複数の出力先から同一入力ノードへ流入する勾配を合算する）。
+//! テープ構造（`tape::Op`/`TapeNode`）に対し、「出力側勾配（upstream）→ 各入力
+//! `NodeId` への勾配」の変換層を提供する（spec 根拠: `docs/spec/05-tasks.md`
+//! TASK-1.5、`docs/spec/03-poc/poc-v2-2-autodiff/code/rust/src/tape.rs` の backward
+//! 実装）。`Tape::backward`（`backward.rs`）はノード列を発生順とは逆順に走査しながら
+//! 本モジュールの `vjp()` を呼び、返り値（入力 `NodeId` ごとの勾配寄与）を蓄積する。
+//! **勾配の蓄積そのものは本モジュールの責務ではない**（`backward.rs` 側で複数の出力先
+//! から同一入力ノードへ流入する勾配を合算する）。
 //!
-//! 値計算は `eval.rs`（クレート非公開の暫定 CPU 参照実装）のヘルパー
-//! を再利用し、forward と勾配計算で数式の実体を 2 か所に別実装しない
-//! （PoC-v2-2 の方針を踏襲）。ただし `MatMul`／`LinearAct`／
-//! `LinearResident` の GEMM 系 VJP（`matmul_vjp`・`Op::LinearResident`
-//! の `d_weight`）はイシュー #1211 で `eval::matmul`（scalar 参照実装）
-//! から `BackendOps::gemm_fp32_strict`（forward と同じ CPU BLIS／CUDA／
-//! Metal カーネルを使うが、CUDA の TF32 opt-in フラグ
-//! （`set_cuda_tf32_gemm_enabled`）の状態に関わらず常に FP32 厳密で
-//! 計算する入口。`ops.gemm` をそのまま使うと backward が opt-in フラグ
-//! に暗黙追従してしまい、`docs/cuda-tf32-optin-api-decision.md`・
-//! `backend-cuda::precision` モジュール冒頭コメントの「学習経路は
-//! スコープ外のまま FP32」契約に反するため区別する。codex-review
-//! 指摘・PR #1223）へ切り替え済み。backward の支配的コスト（`docs/perf/
-//! train-step-phase-breakdown.md` §11・§15）を forward と同じ既定 FMA
-//! 契約・並列実装で計算するための変更で、`eval::matmul` は
-//! `NaiveOps`／`TestOps`（compat・テスト経路）に限り引き続き使われる
-//! （`docs/perf/train-backward-gemm-wiring.md`）。
+//! 値計算は `eval.rs`（クレート非公開の暫定 CPU 参照実装）のヘルパーを再利用し、
+//! forward と勾配計算で数式の実体を 2 か所に別実装しない。ただし `MatMul`／
+//! `LinearAct`／`LinearResident` の GEMM 系 VJP（`matmul_vjp`・`Op::LinearResident` の
+//! `d_weight`）は `BackendOps::gemm_fp32_strict`（forward と同じ CPU BLIS／CUDA／Metal
+//! カーネルを使うが、CUDA の TF32 opt-in フラグ〈`set_cuda_tf32_gemm_enabled`〉の状態に
+//! 関わらず常に FP32 厳密で計算する入口）を使う。`ops.gemm` をそのまま使うと backward が
+//! opt-in フラグに暗黙追従し、`docs/cuda-tf32-optin-api-decision.md`・
+//! `backend-cuda::precision` モジュール冒頭コメントの「学習経路はスコープ外のまま FP32」
+//! 契約に反するため区別する。`eval::matmul` は `NaiveOps`／`TestOps`（compat・テスト
+//! 経路）に限り使われる（`docs/perf/train-backward-gemm-wiring.md`）。
 
 use fandhe_ai_tensor_core::fft;
 use fandhe_ai_tensor_core::{
@@ -43,28 +34,23 @@ use crate::tape::{
 };
 use crate::var::Reduction;
 
-/// elementwise VJP（`Op::Mul`／`Op::Exp`／`Op::Tanh`／`Op::Sigmoid` の
-/// 乗算、`backward.rs::accumulate` の fan-out 勾配合算）を
-/// `BackendOps`（forward と同じ CPU 並列／CUDA／Metal カーネル）経由で
-/// 計算するか、ホスト逐次参照実装（`eval::mul`／`eval::add`）のまま
-/// にするかを切り替えるゲート（イシュー #1583）。#1211 が GEMM 系 VJP
-/// （`matmul_vjp`）へ適用した「backward を forward と同じ実装で計算
-/// する」方針の elementwise 版。
+/// elementwise VJP（`Op::Mul`／`Op::Exp`／`Op::Tanh`／`Op::Sigmoid` の乗算、
+/// `backward.rs::accumulate` の fan-out 勾配合算）を `BackendOps`（forward と同じ
+/// CPU 並列／CUDA／Metal カーネル）経由で計算するか、ホスト逐次参照実装
+/// （`eval::mul`／`eval::add`）のままにするかを切り替えるゲート（`matmul_vjp` の
+/// 「backward を forward と同じ実装で計算する」方針の elementwise 版）。
 ///
 /// いずれも単一 IEEE 演算（乗算／加算 1 回）のみで縮約を含まないため、
-/// `ops.mul`／`ops.add` と `eval::mul`／`eval::add` は run-to-run・
-/// バックエンド間を問わず bit 同一（`.claude/rules/coding-rust.md`
-/// 「バックエンド間数値一致は複合判定」が対象とする縮約系演算には
-/// 該当しない）。**対象外**（本ゲートの影響を受けない・ホスト経路の
-/// まま不変）: `Op::Relu`／`LinearAct`／`LinearResident` のマスク演算
-/// （[`elementwise_mul_mask`]。#1577 の stride 対応 host 経路。
-/// `BackendOps` にマスク演算面がなく追加は公開 trait 拡張のため別途
-/// ユーザー承認事項）、`Op::Add` の broadcast 縮約（[`reduce_bias_grad`]
-/// ／[`reduce_to_shape`]。f64 アキュムレータ統一・Metal 側
-/// `BackendOps::sum` 未実装のため対象外）。
+/// `ops.mul`／`ops.add` と `eval::mul`／`eval::add` は run-to-run・バックエンド間を
+/// 問わず bit 同一（`.claude/rules/coding-rust.md`「バックエンド間数値一致は複合判定」
+/// が対象とする縮約系演算には該当しない）。**対象外**（本ゲートの影響を受けない・
+/// ホスト経路のまま不変）: `Op::Relu`／`LinearAct`／`LinearResident` のマスク演算
+/// （[`elementwise_mul_mask`]。stride 対応 host 経路。`BackendOps` にマスク演算面が
+/// なく追加は公開 trait 拡張のため別途ユーザー承認事項。追跡は #1583）、`Op::Add` の
+/// broadcast 縮約（[`reduce_bias_grad`]／[`reduce_to_shape`]。f64 アキュムレータ統一・
+/// Metal 側 `BackendOps::sum` 未実装のため対象外）。
 ///
-/// 実測・出荷判断の経緯は `docs/perf/elementwise-vjp-backend-ops.md`
-/// を参照（事前登録規則はイシュー #1583 のコメントに固定済み）。
+/// 実測・出荷判断の経緯は `docs/perf/elementwise-vjp-backend-ops.md` を参照。
 pub(crate) const ELEMENTWISE_VJP_VIA_BACKEND_OPS: bool = false;
 
 /// [`ELEMENTWISE_VJP_VIA_BACKEND_OPS`] に従い `g ⊙ rhs`（elementwise
@@ -183,18 +169,16 @@ fn vjp_elementwise_add_via(
 /// ノード 1 個分の VJP。`upstream`（出力側勾配）と記録済みノード列
 /// `nodes` から、各入力 `NodeId` への勾配寄与を返す。`out_value` は
 /// 当該ノードの forward 記録値で、`Exp`/`Tanh`/`Sigmoid`/`Max` が
-/// 再計算を避けて再利用する（`Sigmoid` は TASK-9.1b・#92 で追加）。
-/// `Op::Leaf` は入力を持たないため空 `Vec` を返す。
+/// 再計算を避けて再利用する。`Op::Leaf` は入力を持たないため空 `Vec` を返す。
 ///
-/// **TASK-12.1d（#164）**: `Add`／`Sum` の入力 shape は `TapeNode.shape`
-/// （実体化なしに算出済み。`tape.rs`）から直接読み、実体化を要求しない
-/// （`docs/fusion-graph-design.md` §3.5.1）。`MatMul`／`Mul`／`Relu`／
-/// `Max`／`MseLoss`／`CrossEntropyLoss` は入力の実際の値を要するため、
-/// forward 記録済みの未実体化ノードを [`materialize_fallible`]（層 1。
-/// `run_fused` の失敗のうち `Unsupported` 以外は `?` で伝播する）経由で
-/// 読む（`Var::value`〈層 2〉は呼ばない。§3.5.2）。
+/// `Add`／`Sum` の入力 shape は `TapeNode.shape`（実体化なしに算出済み。`tape.rs`）から
+/// 直接読み、実体化を要求しない（`docs/fusion-graph-design.md` §3.5.1）。`MatMul`／
+/// `Mul`／`Relu`／`Max`／`MseLoss`／`CrossEntropyLoss` は入力の実際の値を要するため、
+/// forward 記録済みの未実体化ノードを [`materialize_fallible`]（層 1。`run_fused` の
+/// 失敗のうち `Unsupported` 以外は `?` で伝播する）経由で読む（`Var::value`〈層 2〉は
+/// 呼ばない。§3.5.2）。
 ///
-/// `resident`（イシュー #1022）: `Op::LinearResident` の VJP が
+/// `resident`: `Op::LinearResident` の VJP が
 /// `weight`／`bias` のデバイス常駐バッファを取得するための
 /// [`ResidentResolver`]。素の [`crate::tape::Tape::backward`] からは
 /// `None` が渡り、`DeviceParamStore::backward`（`optim::device_store`）
@@ -210,8 +194,8 @@ pub(crate) fn vjp(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
     resident: Option<&dyn ResidentResolver>,
-    // イシュー #1212 codex-review P0 追加是正: `Op::LinearResident` の
-    // VJP が `ResidentResolver::fill_resident_weight_grad` へ「どの
+    // `Op::LinearResident` の VJP が
+    // `ResidentResolver::fill_resident_weight_grad` へ「どの
     // テープ・どの世代を今まさに微分しているか」を伝えるため
     // （`tape::ResidentResolver::fill_resident_weight_grad` doc 参照）。
     // `backward_impl`（`backward.rs`）から差分対象 `Tape` 自身の
@@ -219,10 +203,8 @@ pub(crate) fn vjp(
     tape_id: TapeId,
     tape_epoch: u64,
 ) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
-    // `Op` は `CrossEntropyLoss` の `targets: Tensor<i32>` payload
-    // ゆえに `Copy` を持たない（`tape.rs::Op` doc 参照）。旧
-    // `match *op`（`Copy` 前提の値コピー）を `op.clone()` に置き換え、
-    // それ以外の分岐は変更しない。
+    // `Op` は `CrossEntropyLoss` の `targets: Tensor<i32>` payload ゆえに `Copy` を
+    // 持たない（`tape.rs::Op` doc 参照）ため `op.clone()` で値を取り出す。
     let contributions = match op.clone() {
         Op::Leaf => Vec::new(),
         Op::MatMul(a, b) => {
@@ -234,23 +216,16 @@ pub(crate) fn vjp(
         Op::Add(a, b) => {
             let a_shape = &nodes[a.0].shape;
             let b_shape = &nodes[b.0].shape;
-            // イシュー #1566・PR #1659→#1665→#1666 取り込み後の追加
-            // ユーザー承認（2026-09-12）: `Op::Add` の broadcast 縮約
-            // のうち bias パターン（`upstream: [m, n]` → `[n]`／
-            // `[1, n]` の行方向縮約。`reduce_bias_grad` の shape 構造
-            // 判定と同一条件）に限り `reduce_bias_grad`（f64 相当の
-            // アキュムレータ。`Op::LinearAct`／`Op::LinearResident` の
-            // bias フォールバックと共通）へ委譲する。`LinearVars::
-            // forward`（`nn/linear.rs`。`matmul → add` の非融合合成。
-            // `nn::Linear` の既定 forward 経路）の bias 勾配はこの
-            // `Op::Add` の VJP を経由するため、これまで `LinearAct`／
-            // `LinearResident`（同一の bias 縮約が f64 相当）と
-            // 数値方式が食い違っていた（`[1e8, 1.0, -1e8]` で結果が
-            // 変わる）。条件を満たさない broadcast 形状（bias パターン
-            // 以外の一般的な `Op::Add` 縮約）は `reduce_bias_grad` が
-            // 内部で `reduce_to_shape`（`f32` 逐次和・任意 rank・任意軸
-            // 対応）へそのまま委譲するため挙動を変えない（`reduce_bias_
-            // grad` doc 参照）。
+            // `Op::Add` の broadcast 縮約のうち bias パターン（`upstream: [m, n]` →
+            // `[n]`／`[1, n]` の行方向縮約。`reduce_bias_grad` の shape 構造判定と同一
+            // 条件）に限り `reduce_bias_grad`（f64 相当のアキュムレータ。
+            // `Op::LinearAct`／`Op::LinearResident` の bias フォールバックと共通）へ
+            // 委譲する。`LinearVars::forward`（`nn/linear.rs`。`matmul → add` の非融合
+            // 合成。`nn::Linear` の既定 forward 経路）の bias 勾配はこの `Op::Add` の
+            // VJP を経由するため、`LinearAct`／`LinearResident` と数値方式を揃える
+            // （`[1e8, 1.0, -1e8]` で結果が変わる）。条件を満たさない broadcast 形状は
+            // `reduce_bias_grad` が内部で `reduce_to_shape`（`f32` 逐次和・任意 rank・
+            // 任意軸対応）へそのまま委譲するため挙動を変えない（`reduce_bias_grad` doc 参照）。
             let da = reduce_bias_grad(upstream, a_shape);
             let db = reduce_bias_grad(upstream, b_shape);
             vec![(a, da), (b, db)]
@@ -267,7 +242,7 @@ pub(crate) fn vjp(
             // マスク不成立（`v > 0.0` が false）となり勾配 0 を返す。
             // `upstream`（reuse backward の下流層からは非連続転置 view
             // でありうる）・`a_val` とも `elementwise_mul_mask` が
-            // stride 対応で読む（イシュー #1577）。
+            // stride 対応で読む。
             let a_val = materialize_fallible(nodes, ops, a)?;
             let da = elementwise_mul_mask(upstream, a_val, |v| v > 0.0);
             vec![(a, da)]
@@ -293,38 +268,34 @@ pub(crate) fn vjp(
             vec![(a, da)]
         }
         Op::ScalarUnary { op: sop, input } => {
-            // イシュー #1634: `ScalarUnaryOp` の汎用 VJP。`eval::scalar::
-            // unary_grad_factors` が forward 記録値 `out_value` を
-            // 再利用しつつ入力値 `x_val` から係数テンソルを組み立て、
-            // 既存の `vjp_elementwise_mul`（イシュー #1583 のゲート
-            // 付き乗算。`Exp`/`Tanh`/`Sigmoid` と同じ経路）へ渡す。
+            // `ScalarUnaryOp` の汎用 VJP。`eval::scalar::unary_grad_factors` が forward
+            // 記録値 `out_value` を再利用しつつ入力値 `x_val` から係数テンソルを組み立て、
+            // 既存の `vjp_elementwise_mul`（ゲート付き乗算。`Exp`/`Tanh`/`Sigmoid` と
+            // 同じ経路）へ渡す。
             let x_val = materialize_fallible(nodes, ops, input)?;
             if sop.is_piecewise_constant() {
-                // イシュー #2145: `Floor`／`Ceil`／`Round`／`Sign` は
-                // 区分定数で勾配が恒等的にゼロ。`Op::ScalarBinary` の
-                // 比較演算分岐（上記コメント参照・PR #1823）と同じ理由
-                // で、`vjp_elementwise_mul(upstream, 0 係数)` を経由
-                // せず入力 shape のゼロテンソルを直接返す（upstream が
-                // `inf`／`NaN` を含む場合の `0.0 * inf = NaN` 汚染を
-                // 避ける）。
+                // `Floor`／`Ceil`／`Round`／`Sign` は区分定数で勾配が恒等的にゼロ。
+                // `Op::ScalarBinary` の比較演算分岐（下記）と同じ理由で、
+                // `vjp_elementwise_mul(upstream, 0 係数)` を経由せず入力 shape のゼロ
+                // テンソルを直接返す（upstream が `inf`／`NaN` を含む場合の
+                // `0.0 * inf = NaN` 汚染を避ける）。
                 let da = build_tensor(vec![0.0f32; x_val.numel()], x_val.shape());
                 vec![(input, da)]
             } else if matches!(sop, ScalarUnaryOp::NanToNum { .. }) {
-                // イシュー #2635: `nan_to_num` の勾配は有限入力位置のみ
-                // `upstream`、非有限入力位置（置換値が出力された位置）は 0。
-                // 係数 0 を `vjp_elementwise_mul` へ渡すと upstream が
-                // `inf`／`NaN` のとき `0 * inf = NaN` に汚染される（PR #1823・
-                // #2145 と同類型）ため、`Op::Relu` と同じ要素選択ヘルパで
+                // `nan_to_num` の勾配は有限入力位置のみ `upstream`、非有限入力位置
+                // （置換値が出力された位置）は 0。係数 0 を `vjp_elementwise_mul` へ
+                // 渡すと upstream が `inf`／`NaN` のとき `0 * inf = NaN` に汚染される
+                // （区分定数演算と同類型）ため、`Op::Relu` と同じ要素選択ヘルパで
                 // 乗算を経由せず選ぶ。PyTorch は `grad * isfinite(x)` のため
                 // 入力が非有限かつ上流も非有限の位置だけ結果が異なる
                 // （`docs/autodiff-nonfinite-ops-decision.md` §5）。
                 let da = elementwise_mul_mask(upstream, x_val, |v| v.is_finite());
                 vec![(input, da)]
             } else if matches!(sop, ScalarUnaryOp::Hardsigmoid) {
-                // イシュー #2649: Hardsigmoid は領域外（`x <= -3`・`x >= 3`・
-                // `NaN`）で恒等的にゼロ勾配。係数 `0` を乗算へ通すと
-                // upstream が `inf`／`NaN` のとき `0 * inf = NaN` に汚染される
-                // （PR #1823・#2145 と同類型。PyTorch は領域外で literal `0`）
+                // Hardsigmoid は領域外（`x <= -3`・`x >= 3`・`NaN`）で恒等的にゼロ勾配。
+                // 係数 `0` を乗算へ通すと upstream が `inf`／`NaN` のとき
+                // `0 * inf = NaN` に汚染される（区分定数演算と同類型。PyTorch は領域外で
+                // literal `0`）
                 // ため、`NanToNum` と同じ要素選択ヘルパで領域内だけ upstream
                 // を通し、その後に傾き `1/6` を掛ける（`0 * (1/6) = 0` で汚染なし）。
                 let kept = elementwise_mul_mask(upstream, x_val, |v| {
@@ -341,11 +312,10 @@ pub(crate) fn vjp(
             }
         }
         Op::ScalarBinary { op: sop, a, b } => {
-            // イシュー #1634: `ScalarBinaryOp` の汎用 VJP。`eval::scalar::
-            // binary_grad_factors` が broadcast 後 shape（= `out_value`
-            // の shape）で `(da 係数, db 係数)` を返し、`Op::Add` と
-            // 同じ `reduce_bias_grad`（f64 相当のアキュムレータ）で
-            // 元の `a`/`b` shape へ縮約する（§3.5 設計方針）。
+            // `ScalarBinaryOp` の汎用 VJP。`eval::scalar::binary_grad_factors` が
+            // broadcast 後 shape（= `out_value` の shape）で `(da 係数, db 係数)` を返し、
+            // `Op::Add` と同じ `reduce_bias_grad`（f64 相当のアキュムレータ）で元の
+            // `a`/`b` shape へ縮約する（§3.5 設計方針）。
             let a_val = materialize_fallible(nodes, ops, a)?;
             let b_val = materialize_fallible(nodes, ops, b)?;
             if sop.is_comparison() {
@@ -355,8 +325,7 @@ pub(crate) fn vjp(
                 // `vjp_elementwise_mul(upstream, 0 係数)` を経由すると
                 // `upstream` が `inf`／`NaN` を含む場合（例:
                 // `sum(x * x.gt(c))` の直通経路が生む `inf`）に
-                // `0.0 * inf = NaN` へ汚染されてしまう（codex-review
-                // 指摘・PR #1823）。乗算を経由せず各入力 shape の
+                // `0.0 * inf = NaN` へ汚染されてしまう。乗算を経由せず各入力 shape の
                 // ゼロテンソルを直接返し、upstream の値に関わらず
                 // 常に有限のゼロ勾配を保証する。
                 let da = build_tensor(vec![0.0f32; a_val.numel()], a_val.shape());
@@ -1108,17 +1077,15 @@ pub(crate) fn vjp(
                         .to_string(),
                 ));
             };
-            // イシュー #1022 P1 是正（codex-review 指摘）: `weight`／
-            // `bias` の `NodeId` は `DeviceParamStore::
+            // `weight`／`bias` の `NodeId` は `DeviceParamStore::
             // register_resident_params`／`snapshot_resident_params` が発行した
-            // `ResidentLeaf` から来るが、`ResidentLeaf` 自体はライフタイム
-            // 引数のみで `Tape` の同一性を保証しない（`optim::device_store::
-            // ResidentLeaf::tape_id` 検証は `linear_forward` 側の別途対応。
-            // `optim/device_store.rs` モジュール冒頭参照）。ここでは
-            // 縦深防御として `nodes[weight.0]` の直接添字アクセス（別
-            // テープの葉が混入した場合に範囲外添字 panic・無関係ノード
-            // 誤読の余地があった）を `nodes.get(...)` へ置き換え、
-            // fail-closed に拒否する（`.claude/rules/security.md` A08）。
+            // `ResidentLeaf` から来るが、`ResidentLeaf` 自体はライフタイム引数のみで
+            // `Tape` の同一性を保証しない（`optim::device_store::ResidentLeaf::tape_id`
+            // 検証は `linear_forward` 側。`optim/device_store.rs` モジュール冒頭参照）。
+            // 縦深防御として `nodes[weight.0]` の直接添字アクセス（別テープの葉が混入
+            // した場合に範囲外添字 panic・無関係ノード誤読の余地がある）ではなく
+            // `nodes.get(...)` を使い、fail-closed に拒否する
+            // （`.claude/rules/security.md` A08）。
             let weight_node = nodes.get(weight.0).ok_or_else(|| {
                 AutodiffError::InvalidArgument(
                     "grad::vjp: Op::LinearResident.weight node_id is out of range for this tape \
@@ -1170,81 +1137,59 @@ pub(crate) fn vjp(
                 }
             };
 
-            // d_weight = x^T @ g（既存 `matmul_vjp` の `dB` と同一式。
-            // `x`・`g` はいずれもホスト常駐）。イシュー #1211:
-            // `ops.gemm_fp32_strict`（forward と同じ CPU BLIS／CUDA／
-            // Metal カーネルを経由するが CUDA の TF32 opt-in フラグには
-            // 追従しない入口。冒頭コメント参照）を経由するため、
-            // `x_t`（`transpose2d` の zero-copy view）はバックエンド側の
-            // `gemm`（`CpuBackendOps::gemm` は `gemm_fp32_strict` の既定
-            // 実装がそのまま委譲する）実装依存で扱いが変わる。CPU は
-            // イシュー #1213 で dense な転置 view（`strides() == [1,
-            // shape()[0]]`）を判定できる限り `contiguous()` の再パック
-            // コピーを経由せず BLIS packing 側で直接吸収する専用入口
-            // （TN パターン。CPU 実装クレートの `gemm_blis_parallel_tn`）
-            // へ渡す（`narrow` 後の転置・TT は一般 stride 非対応のため
-            // 従来どおり `contiguous()` フォールバック）。CUDA（イシュー
-            // #1214）も同型の判定で GPU 側 smem 転置カーネル → 既存 NN
-            // GEMM カーネルへ渡す専用入口（`CudaGemm::run_tiled_f32_tn`）
-            // を持つ。Metal（イシュー #1215）は片側転置（NT/TN）を
-            // `layout::classify_2d` で分類できる場合に限り、`contiguous()`
-            // を経由せず classic strided カーネル入口
-            // （`gemm::MetalGemm::dispatch_strided_bias_act_prepared`）へ
-            // 分岐する（既存 NN 経路 `dispatch_auto` とは別カーネルの
-            // ため、数値契約は bit 一致ではなく REQ-2 統一複合判定。
-            // `docs/matmul-vjp-zero-copy-decision.md` §4.4）。TT・分類
-            // 不能形状は Metal でも従来どおり `contiguous()` を経由する。
+            // d_weight = x^T @ g（既存 `matmul_vjp` の `dB` と同一式。`x`・`g` は
+            // いずれもホスト常駐）。`ops.gemm_fp32_strict`（forward と同じ CPU BLIS／
+            // CUDA／Metal カーネルを経由するが CUDA の TF32 opt-in フラグには追従しない
+            // 入口。冒頭コメント参照）を経由するため、`x_t`（`transpose2d` の zero-copy
+            // view）の扱いはバックエンド実装依存になる。
+            // - CPU: dense な転置 view（`strides() == [1, shape()[0]]`）を判定できる限り
+            //   `contiguous()` の再パックコピーを経由せず BLIS packing 側で直接吸収する
+            //   専用入口（TN パターン。`gemm_blis_parallel_tn`）へ渡す（`narrow` 後の転置・
+            //   TT は一般 stride 非対応のため `contiguous()` フォールバック）。
+            // - CUDA: 同型の判定で GPU 側 smem 転置カーネル → 既存 NN GEMM カーネルへ渡す
+            //   専用入口（`CudaGemm::run_tiled_f32_tn`）を持つ。
+            // - Metal: 片側転置（NT/TN）を `layout::classify_2d` で分類できる場合に限り、
+            //   `contiguous()` を経由せず classic strided カーネル入口
+            //   （`gemm::MetalGemm::dispatch_strided_bias_act_prepared`）へ分岐する
+            //   （既存 NN 経路 `dispatch_auto` とは別カーネルのため、数値契約は bit 一致
+            //   ではなく REQ-2 統一複合判定。`docs/matmul-vjp-zero-copy-decision.md` §4.4）。
+            //   TT・分類不能形状は `contiguous()` を経由する。
             let x_t = transpose2d(x_val);
 
-            // イシュー #1212: d_weight をホストへ戻さずデバイス常駐の
-            // まま `resolver`（`DeviceParamStore`）の grad staging へ
-            // 直接書き込めるか試みる（`ResidentResolver::
-            // fill_resident_weight_grad`。既定 `Ok(false)`）。成功した
-            // 場合、`weight` の勾配は `contributions` に含めない
-            // （`Gradients::get()` からは「未到達」と区別できなくなる
-            // が、公開 API から `Op::ResidentLeaf` の `Var` を得る経路は
-            // 元々存在しないため実害はない。`tape::Op::ResidentLeaf`
-            // doc・`optim::device_store::ResidentLeaf` doc 参照。
-            // `DeviceParamStore::step` は自身の grad staging を直接
-            // 参照するため `Gradients` 経由の読み出しを必要としない）。
-            // `Unsupported`（バックエンドが `gemm_fp32_strict_into`／
-            // `MemoryOps` を実装しない。CPU・CUDA〈#1559〉・Metal は実装済みで
-            // 通常ここには到達しない）の場合のみ、従来どおりホスト経路
-            // （`ops.gemm_fp32_strict`）へフォールバックする（判定迂回
-            // を作らない。`.claude/rules/security.md` A08）。
-            // イシュー #1212 codex-review P0 追加是正: `weight`
-            // （`Op::LinearResident.weight`）は今まさに差分している
-            // `weight_node` の `NodeId` そのもの。`tape_id`／
-            // `tape_epoch` と併せて resident 書き込みの由来として
-            // 実装側（`DeviceParamStore`）へ渡す（`ResidentResolver::
-            // fill_resident_weight_grad` doc 参照）。
+            // d_weight をホストへ戻さずデバイス常駐のまま `resolver`
+            // （`DeviceParamStore`）の grad staging へ直接書き込めるか試みる
+            // （`ResidentResolver::fill_resident_weight_grad`。既定 `Ok(false)`）。
+            // 成功した場合、`weight` の勾配は `contributions` に含めない
+            // （`Gradients::get()` からは「未到達」と区別できなくなるが、公開 API から
+            // `Op::ResidentLeaf` の `Var` を得る経路は無いため実害はない。
+            // `tape::Op::ResidentLeaf` doc・`optim::device_store::ResidentLeaf` doc 参照。
+            // `DeviceParamStore::step` は自身の grad staging を直接参照する）。
+            // `Unsupported`（バックエンドが `gemm_fp32_strict_into`／`MemoryOps` を実装
+            // しない。CPU・CUDA・Metal は実装済みで通常到達しない）の場合のみ、ホスト経路
+            // （`ops.gemm_fp32_strict`）へフォールバックする（判定迂回を作らない。
+            // `.claude/rules/security.md` A08）。
+            // `weight`（`Op::LinearResident.weight`）は今まさに差分している `weight_node`
+            // の `NodeId` そのもの。`tape_id`／`tape_epoch` と併せて resident 書き込みの
+            // 由来として実装側（`DeviceParamStore`）へ渡す
+            // （`ResidentResolver::fill_resident_weight_grad` doc 参照）。
             //
-            // イシュー #1563: この `fill_resident_weight_grad`
-            // （encode-only。Metal では GPU コマンドバッファへ積むだけ
-            // で同期しない）を、下の `gemm_resident_lhs`（d_input。
-            // Metal では同期点を持つ）より **前** に呼ぶ。d_weight と
-            // d_input は独立な計算（`x^T @ g` と `W @ g^T`）であり
-            // どちらを先に encode しても出力は bit 同一（構造的に
-            // 保証される順序無依存性）。この順序により、同じ層の
-            // d_weight の GPU コマンドが d_input の同期点へ「合流」し、
-            // 層ごとに開きっぱなしだったコマンドバッファが d_input の
-            // 同期 1 回で一緒に flush・wait される（Metal の同期境界
-            // 回収。`docs/backend-metal-command-batching-design.md`
-            // §7.4）。CPU／CUDA は本経路に同期境界を持たないため本質
-            // 的な影響はない（CUDA の `gemm_fp32_strict_into` NT/TN は
-            // 内部 `stream.synchronize()` を持つが性能中立）。
+            // この `fill_resident_weight_grad`（encode-only。Metal では GPU コマンド
+            // バッファへ積むだけで同期しない）を、下の `gemm_resident_lhs`（d_input。
+            // Metal では同期点を持つ）より **前** に呼ぶ。d_weight（`x^T @ g`）と d_input
+            // （`W @ g^T`）は独立な計算でどちらを先に encode しても出力は bit 同一。
+            // この順序により、同じ層の d_weight の GPU コマンドが d_input の同期点へ
+            // 合流し、コマンドバッファが d_input の同期 1 回で一緒に flush・wait される
+            // （Metal の同期境界回収。`docs/backend-metal-command-batching-design.md`
+            // §7.4）。CPU／CUDA は本経路に同期境界を持たないため本質的な影響はない。
             //
-            // イシュー #1566: bias の `Op::ResidentLeaf` 解決を
-            // `fill_resident_weight_grad` 呼び出しより前に行う（bias も
-            // 同時に resident staging へ書き込めるか試みるため。
-            // `docs/backend-metal-command-batching-design.md` §10
-            // 「案 A′」）。bias が `Some` でも `Op::ResidentLeaf` でない
-            // ／`store_id` が weight と異なる場合は `bias_target` を
-            // `None` のままにし、bias は常にホスト `reduce_bias_grad`
-            // フォールバックへ回す（`fill_resident_weight_grad` は
-            // weight のみを試み `bias_filled: false` を返す）。
-            // `nodes.get(...)` は `weight` と同じ理由（範囲外添字 panic
-            // 防止・fail-closed）で経由する。
+            // bias の `Op::ResidentLeaf` 解決は `fill_resident_weight_grad` 呼び出しより
+            // 前に行う（bias も同時に resident staging へ書き込めるか試みるため。
+            // `docs/backend-metal-command-batching-design.md` §10「案 A′」）。bias が
+            // `Some` でも `Op::ResidentLeaf` でない／`store_id` が weight と異なる場合は
+            // `bias_target` を `None` のままにし、bias は常にホスト `reduce_bias_grad`
+            // フォールバックへ回す（`fill_resident_weight_grad` は weight のみを試み
+            // `bias_filled: false` を返す）。`nodes.get(...)` は `weight` と同じ理由
+            // （範囲外添字 panic 防止・fail-closed）で経由する。
             let bias_node = match bias {
                 Some(bias_id) => Some(nodes.get(bias_id.0).ok_or_else(|| {
                     AutodiffError::InvalidArgument(
@@ -1342,7 +1287,7 @@ pub(crate) fn vjp(
                 // `fill_resident_weight_grad` doc 参照）が、resident
                 // 非対応バックエンドのフォールバックがここに来るため、
                 // resident 経路（f64 逐次和）と数値方式を揃える
-                // 必要がある（イシュー #1566・PR #1659 codex-review P1）。
+                // 必要がある。
                 let d_bias = reduce_bias_grad(g, &bias_node.shape);
                 contributions.push((bias_id, d_bias));
             }
@@ -1395,8 +1340,7 @@ pub(crate) fn vjp(
                 let bias_shape = &nodes[bias_id.0].shape;
                 // `Op::LinearResident` の resident フォールバック（上記
                 // `reduce_bias_grad` doc 参照）と数値方式を揃える
-                // （fresh〈本 Op〉/reuse 間の一致。イシュー #1566・PR
-                // #1659 codex-review P1）。
+                // （fresh〈本 Op〉/reuse 間の一致）。
                 let d_bias = reduce_bias_grad(g, bias_shape);
                 contributions.push((bias_id, d_bias));
             }
@@ -2221,7 +2165,7 @@ pub(crate) fn vjp(
         Op::Inv { input } => {
             // `out_value`（forward が返す `f32` 記録値の `A^{-1}`）は
             // 再利用せず、`input` から改めて `f64` で計算する
-            // （`eval::linalg::inv_vjp` doc 参照。codex-review 指摘）。
+            // （`eval::linalg::inv_vjp` doc 参照）。
             let a_val = materialize_fallible(nodes, ops, input)?;
             let da = eval::linalg::inv_vjp(a_val, upstream)?;
             vec![(input, da)]
@@ -2229,7 +2173,7 @@ pub(crate) fn vjp(
         Op::Solve { a, b } => {
             // `out_value`（forward の解 `X` の `f32` 記録値）は再利用
             // せず、`a`／`b` から改めて `f64` で計算する
-            // （`eval::linalg::solve_vjp` doc 参照。codex-review 指摘）。
+            // （`eval::linalg::solve_vjp` doc 参照）。
             let a_val = materialize_fallible(nodes, ops, a)?;
             let b_val = materialize_fallible(nodes, ops, b)?;
             let (da, db) = eval::linalg::solve_vjp(a_val, b_val, upstream)?;
@@ -2499,9 +2443,8 @@ pub(crate) fn vjp(
         // は `[1, n]` 行方向縮約等の特定パターンに限り f64 アキュムレ
         // ータ経路（`eval::reduce_bias_grad_rows`）へ委譲し、それ以外
         // は `reduce_to_shape`（f32 逐次和）へフォールバックする関数
-        // であり、`Op::Add` の暗黙 broadcast 縮約（232〜233 行目）と
-        // 同一の関数を呼ぶことで明示 broadcast・暗黙 broadcast 間の
-        // 数値方式の食い違い（codex-review P1 是正）を防ぐ。
+        // であり、`Op::Add` の暗黙 broadcast 縮約と同一の関数を呼ぶことで
+        // 明示 broadcast・暗黙 broadcast 間の数値方式の食い違いを防ぐ。
         Op::BroadcastTo { input } => {
             let input_shape = &nodes[input.0].shape;
             let da = reduce_bias_grad(upstream, input_shape);
@@ -2655,33 +2598,27 @@ pub(crate) fn vjp(
             };
             vec![(weight, d_weight)]
         }
-        // `Var::scatter`／`Var::scatter_add`（イシュー #1776）。
-        // `d_src` は `upstream`（shape=`input_shape`）を `index`
-        // （shape=`src_shape`）で gather して求める。`scatter_out_shape`
-        // は `dim` 以外の軸で `index_shape[axis] <= input_shape[axis]`
-        // （縮小）を許容するが、`gather_out_shape` は `dim` 以外の軸の
-        // 完全一致を要求するため、縮小されている軸がある場合は
-        // `upstream` を該当軸の先頭 `src_shape[axis]` 要素へ narrow
-        // してから gather する（scatter の非 `dim` 軸は index の座標系
-        // がそのまま input の座標系となる〈オフセットなし〉ため、
-        // 先頭からの narrow で forward の書き込み対象範囲と一致する。
-        // codex-review 指摘）。
+        // `Var::scatter`／`Var::scatter_add`。
+        // `d_src` は `upstream`（shape=`input_shape`）を `index`（shape=`src_shape`）で
+        // gather して求める。`scatter_out_shape` は `dim` 以外の軸で
+        // `index_shape[axis] <= input_shape[axis]`（縮小）を許容するが、
+        // `gather_out_shape` は `dim` 以外の軸の完全一致を要求するため、縮小されている
+        // 軸がある場合は `upstream` を該当軸の先頭 `src_shape[axis]` 要素へ narrow して
+        // から gather する（scatter の非 `dim` 軸は index の座標系がそのまま input の
+        // 座標系となる〈オフセットなし〉ため、先頭からの narrow で forward の書き込み
+        // 対象範囲と一致する）。
         //
-        // `d_input` は `reduce` で分岐: `Add` は恒等（線形性）、
-        // `Overwrite` は書き込まれた位置のみ upstream を 0 で上書きする
-        // （`grad_self.scatter_(dim, index, 0)` と同じ式）。
+        // `d_input` は `reduce` で分岐: `Add` は恒等（線形性）、`Overwrite` は書き込まれた
+        // 位置のみ upstream を 0 で上書きする（`grad_self.scatter_(dim, index, 0)` と同じ式）。
         //
         // `Overwrite` の `d_src` はさらに、forward の決定的集約契約
-        // （`ScatterReduce::Overwrite` doc: 同一出力位置への複数回
-        // 書き込みは行優先走査順で「最後に処理された値」だけが出力に
-        // 残る）に従い、上書きされて消えた重複書き込みへは 0 を返す
-        // 必要がある（`scatter_overwrite_last_writer_mask`）。さもないと
-        // 例えば `input=[0]／index=[0,0]／src=[2,3]` のように出力が
-        // 実際には最後の書き手（`src[1]=3`）のみを反映するにも
-        // 関わらず両方の `src` 要素へ勾配が流れ、数値微分と不整合に
-        // なる（codex-review 指摘）。`Add` は線形なので重複書き込みが
-        // あっても各 `src` 要素はそのまま upstream を受け取る
-        // （マスク不要）。
+        // （`ScatterReduce::Overwrite` doc: 同一出力位置への複数回書き込みは行優先走査順
+        // で「最後に処理された値」だけが出力に残る）に従い、上書きされて消えた重複
+        // 書き込みへは 0 を返す必要がある（`scatter_overwrite_last_writer_mask`）。
+        // さもないと例えば `input=[0]／index=[0,0]／src=[2,3]` で出力が最後の書き手
+        // （`src[1]=3`）のみを反映するのに両方の `src` 要素へ勾配が流れ、数値微分と
+        // 不整合になる。`Add` は線形なので重複書き込みがあっても各 `src` 要素は
+        // そのまま upstream を受け取る（マスク不要）。
         Op::Scatter {
             input,
             dim,
@@ -2956,69 +2893,40 @@ pub(crate) fn vjp(
             let rank = input_shape.len();
             let spatial_start = rank - size.len();
             let out_shape = upstream.shape().to_vec();
-            // `outer`（先頭の残り軸——batch 等——の積）も `sp_in_numel`／
-            // `sp_out_numel`（下記）と同じ理由で無検査 `.iter().product()`
-            // のままにしない（呼び出し元が構築時点で検査済みという
-            // 不変条件に暗黙に依存しない・Cursor Bugbot 指摘と同型の
-            // 懸念への一貫した対処。PR #1834 レビュー）。
+            // `outer`（先頭の残り軸の積）も `sp_in_numel`／`sp_out_numel`（下記）と
+            // 同じ理由で無検査 `.iter().product()` のままにしない（呼び出し元が
+            // 構築時点で検査済みという不変条件に暗黙に依存しない）。
             let outer: usize = input_shape[..spatial_start]
                 .iter()
                 .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                 .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
 
-            // `outer == 0`（先頭の残り軸——batch 等——が空）の場合、
-            // `d_input` の全要素数は `outer * sp_in_numel == 0` で
-            // 自明にゼロ勾配となる。`interpolate_out_shape` の契約
-            // （forward はこの場合も出力の先頭軸が 0 になる空 shape
-            // で成功する。`ops_shape.rs::interpolate_out_shape` doc
-            // 参照）により、`outer==0` のときは forward が `size` に
-            // **単一の**巨大な値を指定しても success する（出力全体の
-            // 要素数積が先頭の `0` に短絡し `checked_numel_for::<f32>`
-            // のバイトサイズ検査が実際のバッファ非確保ゆえ問題にならない
-            // ため。`outer != 0` の場合はこの短絡が起きず、単一軸でも
-            // `checked_numel_for::<f32>` のバイトサイズ上限で拒否され
-            // うる——`ops_shape.rs::
-            // interpolate_out_shape_rejects_byte_size_overflow_without_
-            // numel_overflow` 参照）。ただし `size` が**複数軸**かつ
-            // 非ゼロ次元同士の部分積が `usize` を overflow する組合せ
-            // （例: `size=[usize::MAX, 2]`）は、`outer==0` でも
-            // `interpolate_out_shape` 自身が単一情報源として事前拒否
-            // する（`ops_shape.rs::interpolate_out_shape` の `nonzero_
-            // dims` 検査。イシュー #1834 Cursor Bugbot 指摘・是正）ため
-            // 本関数へは到達しない。空間軸の積（`sp_in_numel`／
-            // `sp_out_numel`）自体の計算を `outer == 0` 判定より前に
-            // 行うと、`out_shape` の空間軸に `usize::MAX` 級の値が
-            // 単一軸で入りうる（`outer==0` のときは forward が単一軸の
-            // 巨大 `size` を受理するため）ケースで積計算自体が
-            // overflow する（debug は panic・release は wrap。本番経路
-            // panic 禁止規約 `.claude/rules/coding-rust.md`。Cursor
-            // Bugbot 指摘）。
-            // `nearest_src_index_map` も `outer` に依存せず空間軸の
-            // 全出力位置（`sp_out_numel` 個）分の index 行を無条件に
-            // 確保するため、`outer==0` のまま呼ぶと `size=[usize::MAX]`
-            // 等で capacity overflow で panic しうる（イシュー #1834
-            // codex-review P1 是正）。よって `sp_in_numel`／
-            // `sp_out_numel` の計算・index 構築より前に `outer` のみで
-            // early return し、この不要な大量確保・走査・積 overflow
-            // を通常の大きな size で同時に避ける（多層防御。`interpolate_
-            // out_shape` 側の拒否をすり抜ける経路が万一あっても本関数
-            // 自身が独立に安全側へ倒れる）。
+            // `outer == 0`（先頭の残り軸が空）の場合、`d_input` の全要素数は
+            // `outer * sp_in_numel == 0` で自明にゼロ勾配となる。`outer == 0` のとき forward
+            // は `size` に**単一の**巨大な値を指定しても成功する（出力全体の要素数積が
+            // 先頭の `0` に短絡する。`ops_shape.rs::interpolate_out_shape` doc 参照。
+            // `outer != 0` では単一軸でも `checked_numel_for::<f32>` のバイトサイズ上限で
+            // 拒否されうる）。一方、`size` が**複数軸**で非ゼロ次元同士の部分積が `usize` を
+            // overflow する組合せ（例: `size=[usize::MAX, 2]`）は、`outer == 0` でも
+            // `interpolate_out_shape`（`nonzero_dims` 検査）が事前拒否するため本関数へは
+            // 到達しない。空間軸の積（`sp_in_numel`／`sp_out_numel`）を `outer == 0` 判定
+            // より前に計算すると、単一軸の `usize::MAX` 級の値で積計算自体が overflow する
+            // （debug は panic・release は wrap。`.claude/rules/coding-rust.md` の本番経路
+            // panic 禁止）。`nearest_src_index_map` も `outer` に依存せず `sp_out_numel`
+            // 個分の index 行を無条件に確保するため、`outer == 0` のまま呼ぶと
+            // `size=[usize::MAX]` 等で capacity overflow panic しうる。よって積の計算・
+            // index 構築より前に `outer` のみで early return する（多層防御。
+            // `interpolate_out_shape` の拒否をすり抜ける経路が万一あっても本関数自身が
+            // 独立に安全側へ倒れる）。
             if outer == 0 {
                 let d_input = Tensor::zeros(&input_shape).map_err(AutodiffError::Shape)?;
                 return Ok(vec![(input, d_input)]);
             }
 
-            // `outer != 0` に絞ったこの時点でも、`input_shape`／
-            // `out_shape` の空間軸だけを取り出した部分積は無検査
-            // `.iter().product()` のままでは overflow しうる
-            // （Cursor Bugbot 指摘・PR #1834 レビュー）。`outer` を
-            // 含む全軸の積（テンソル全体の要素数）は生成時点
-            // （`Tensor::broadcast_to`／`Var::broadcast_to` 等）で
-            // `checked_numel` 相当により overflow しないことを検査
-            // 済みという不変条件に暗黙に依存せず、ここでも自前で
-            // `checked_mul` を用い明示的に検査する（`.claude/rules/
-            // security.md` A03 の fail-closed 方針・本ファイル既存の
-            // `checked_numel_for` 系ヘルパーと同型）。
+            // `outer != 0` でも、空間軸だけの部分積は無検査 `.iter().product()` では
+            // overflow しうる。全軸の積が生成時点で検査済みという不変条件に暗黙に依存せず、
+            // ここでも自前で `checked_mul` により検査する（`.claude/rules/security.md` A03
+            // の fail-closed 方針・本ファイル既存の `checked_numel_for` 系ヘルパーと同型）。
             let sp_in_numel: usize = input_shape[spatial_start..]
                 .iter()
                 .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -3984,9 +3892,9 @@ pub(crate) fn masked_fill_with_fallback(
 }
 
 /// [`Op::Dropout`] の forward（`Var::dropout`）が使うマスク生成
-/// （イシュー #1603・`docs/rng-global-contract-design.md` §3.2）。
+/// （`docs/rng-global-contract-design.md` §3.2）。
 ///
-/// [`fandhe_ai_tensor_core::rng::rand`]（#1602 契約どおりホスト側の
+/// [`fandhe_ai_tensor_core::rng::rand`]（契約どおりホスト側の
 /// グローバル RNG。`with_global_rng` 経由で `numel` 回 `[0, 1)` の
 /// 一様乱数を引く）をそのまま呼び、要素ごとに `keep ⇔ u >= p`
 /// （keep 確率 `1 - p`）で `scale = 1.0 / (1.0 - p)` または `0.0` へ
@@ -4022,7 +3930,7 @@ pub(crate) fn dropout_mask(shape: &[usize], p: f32) -> Result<Tensor<f32>, Autod
 }
 
 /// [`Op::Dropout`] の forward（`Var::dropout`）が使う「バックエンド
-/// 実装 → フォールバック」ヘルパー（イシュー #1603）。
+/// 実装 → フォールバック」ヘルパー。
 /// [`masked_fill_with_fallback`] と同型: `ops.mul` → `Unsupported` の
 /// ときのみ `eval::mul` へフォールバックし、それ以外のエラーは伝播
 /// する（判定迂回経路を作らない。`.claude/rules/security.md` A08）。
@@ -4035,25 +3943,22 @@ pub(crate) fn dropout_mask(shape: &[usize], p: f32) -> Result<Tensor<f32>, Autod
 /// 成立する（`docs/compat-api-scope.md` の Embedding／SDPA／einsum と
 /// 同じ「既存演算への合成のみで `BackendOps` 非拡張」方針）。
 ///
-/// # ドロップ位置のゼロ出力契約（PR #2281 codex-review 是正。イシュー
-/// #2161）
+/// # ドロップ位置のゼロ出力契約
 ///
-/// `mask` が `0.0` の位置は「ドロップされ、入力値に依存せず出力が
-/// `0.0` になる」という dropout の意味論上の契約を持つ。しかし単純な
-/// IEEE 乗算 `x * 0.0` は `x` が `NaN`／`±inf` のとき結果も `NaN` に
-/// なり契約を破る（[`crate::nn::dropout::AlphaDropout`] の `p == 1.0`
-/// 全ドロップ特例・[`crate::nn::dropout::Dropout2d`] の通常経路の
-/// いずれも、抽選結果としてチャネル全体が `mask == 0.0` になりうる。
-/// codex-review 指摘・PR #2281）。このため `ops.mul`／`eval::mul` の
-/// 乗算結果に対し [`zero_out_where_mask_is_zero`] を適用し、`mask ==
-/// 0.0` の位置を無条件で `0.0` へ上書きしてから返す。`mask != 0.0`
-/// の位置（keep 位置。`crate::grad::dropout_mask` 系が生成する
-/// スケール値は常に非ゼロの有限値）は乗算結果をそのまま使うため、
-/// 通常の dropout（部分的に keep する位置）の数値は変化しない。
-/// backward（`vjp()` 内 `Op::Dropout` 分岐 → [`vjp_elementwise_mul`]）
-/// は本関数を経由せず `upstream * mask` のまま変更しない——ドロップ
-/// 位置の勾配は `mask == 0.0` により構造的に `0.0` となるため
-/// （`upstream` が非有限の場合の扱いは本イシューのスコープ外）。
+/// `mask` が `0.0` の位置は「ドロップされ、入力値に依存せず出力が `0.0` になる」
+/// という dropout の意味論上の契約を持つ。しかし単純な IEEE 乗算 `x * 0.0` は `x` が
+/// `NaN`／`±inf` のとき結果も `NaN` になり契約を破る
+/// （[`crate::nn::dropout::AlphaDropout`] の `p == 1.0` 全ドロップ特例・
+/// [`crate::nn::dropout::Dropout2d`] の通常経路のいずれも、抽選結果としてチャネル
+/// 全体が `mask == 0.0` になりうる）。このため `ops.mul`／`eval::mul` の乗算結果に
+/// 対し [`zero_out_where_mask_is_zero`] を適用し、`mask == 0.0` の位置を無条件で
+/// `0.0` へ上書きしてから返す。`mask != 0.0` の位置（keep 位置。
+/// `crate::grad::dropout_mask` 系が生成するスケール値は常に非ゼロの有限値）は乗算
+/// 結果をそのまま使うため、通常の dropout の数値は変化しない。
+/// backward（`vjp()` 内 `Op::Dropout` 分岐 → [`vjp_elementwise_mul`]）は本関数を
+/// 経由せず `upstream * mask` のまま変更しない。ドロップ位置の勾配は `mask == 0.0`
+/// により構造的に `0.0` となる（`upstream` が非有限の場合の扱いはスコープ外。
+/// 追跡は #2161）。
 pub(crate) fn dropout_with_fallback(
     ops: &dyn BackendOps,
     x: &Tensor<f32>,
@@ -4160,7 +4065,7 @@ pub(crate) fn feature_dropout_mask(shape: &[usize], p: f32) -> Result<Tensor<f32
 }
 
 /// [`crate::nn::dropout::AlphaDropout`] の forward が使う、ノイズ
-/// （マスク）と加算バイアスの同時生成（イシュー #2161）。ATen
+/// （マスク）と加算バイアスの同時生成。ATen
 /// `aten/src/ATen/native/Dropout.cpp::_dropout_impl` の alpha 分岐と
 /// 同じ丸め順序（`a`／`alpha * a`／`alpha * a * p` を `f64` で計算して
 /// から**それぞれ 1 回だけ** `f32` へ narrow し、要素ごとの `noise`／
@@ -4223,7 +4128,7 @@ pub(crate) fn alpha_dropout_mask_and_bias(
 
 /// [`crate::nn::dropout::AlphaDropout::forward_host`]（tape 不要経路）
 /// が bias 加算に使う「バックエンド実装 → フォールバック」ヘルパー
-/// （イシュー #2161）。tape 経路（`Var::add`）が呼ぶ `Op::Add` の VJP・
+/// tape 経路（`Var::add`）が呼ぶ `Op::Add` の VJP・
 /// forward と同じ単一 IEEE 加算を `ops.add` → `Unsupported` のときのみ
 /// `eval::add` で行う（[`dropout_with_fallback`] と同型。`b` は `y` と
 /// 同 shape のため broadcast は不要）。
@@ -4251,23 +4156,19 @@ pub(crate) fn alpha_dropout_bias_add_with_fallback(
 
 /// [`Op::Pad`] の forward（`Var::pad`）・`ZeroPad2d::forward_host`
 /// （tape 不要の推論経路）双方が使う「バックエンド実装 →
-/// フォールバック」ヘルパー（イシュー #1756）。[`masked_fill_with_fallback`]
+/// フォールバック」ヘルパー。[`masked_fill_with_fallback`]
 /// と同型: `ops.pad` → `Unsupported` のときのみ `eval::pad` へ
 /// フォールバックし、それ以外のエラーは伝播する（判定迂回経路を
 /// 作らない）。バックエンド実装が返した出力 shape を `out_shape` と
 /// 照合し、不一致は `AutodiffError::Backend(BackendError::
 /// ShapeMismatch(..))` を返す。
 ///
-/// **確保前上限検査はここで行う（イシュー #2264 レビュー是正）**:
-/// `out_shape` の総要素数を `rearrange_ops::checked_index_alloc_len`
-/// （1 GiB 上限）へ渡し、超過時は実体化・`eval::pad` の失敗しない
-/// 確保（`vec![value; out_numel]`）に到達する前に `Err` で拒否する。
-/// 以前は `Var::pad` 呼び出し元側でのみ検査しており、`eval::pad` 側は
-/// 「唯一の呼び出し元が検査済み」という契約に依存していたが、
-/// `ZeroPad2d::forward_host` が本関数を直接呼ぶ第 2 の呼び出し元と
-/// なったため契約が破られていた（codex／cursor bugbot 指摘）。
-/// 呼び出し元を問わず本関数を唯一の確保前チェックポイントとする
-/// ことで、新しい呼び出し元が増えても迂回できない構造にする。
+/// **確保前上限検査はここで行う**: `out_shape` の総要素数を
+/// `rearrange_ops::checked_index_alloc_len`（1 GiB 上限）へ渡し、超過時は実体化・
+/// `eval::pad` の失敗しない確保（`vec![value; out_numel]`）に到達する前に `Err` で
+/// 拒否する。`eval::pad` 自身は検査せず本関数の検査済みを事前条件とするため、
+/// `Var::pad` と `ZeroPad2d::forward_host` のどちらから呼ばれても本関数を唯一の
+/// 確保前チェックポイントとすることで、新しい呼び出し元が増えても迂回できない構造にする。
 pub(crate) fn pad_with_fallback(
     ops: &dyn BackendOps,
     input: &Tensor<f32>,
@@ -5121,8 +5022,7 @@ pub(crate) fn adaptive_avg_pool2d_with_fallback(
 /// の唯一の合流点であるため、ここでも同じ `H·W <= i32::MAX` 検査を
 /// 独立に行う（`AutodiffError::Shape` へ正規化し、CPU バックエンド
 /// dispatch が返す `AutodiffError::Backend(ShapeMismatch(
-/// IndexRangeOverflow))` とエラー variant を揃える。codex-review 指摘・
-/// イシュー #2160）。
+/// IndexRangeOverflow))` とエラー variant を揃える）。
 pub(crate) fn adaptive_max_pool2d_with_fallback(
     ops: &dyn BackendOps,
     input: &Tensor<f32>,
@@ -5326,8 +5226,8 @@ pub(crate) fn unique_with_fallback(
     // `x.numel()`（内部で無検査の `.iter().product()` を使い
     // `overflow-checks` 有効ビルドで panic しうる）・`ops.unique`
     // （バックエンド実装が内部で `numel()`/`contiguous()` を呼ぶ）を
-    // 呼ぶ前に要素数積のオーバーフローを検査する（PR #1828
-    // codex-review P1 是正: `transpose` 済みの非 contiguous view
+    // 呼ぶ前に要素数積のオーバーフローを検査する（`transpose` 済みの
+    // 非 contiguous view
     // （例: `[0, 2, usize::MAX]` → `transpose(0, 2)` → `[usize::MAX,
     // 2, 0]`）は `Tensor::new`/`transpose` 単体では要素数積を
     // 再検査しないため到達しうる。`Var::broadcast_to` と同じ自前
@@ -5391,7 +5291,7 @@ fn validate_unique_output(v: &Tensor<f32>, numel: usize) -> Result<(), AutodiffE
 
 /// [`crate::topk_unique_ops::unique_with_options`]・[`crate::
 /// topk_unique_ops::unique_consecutive`] が使う「バックエンド実装 →
-/// フォールバック」ヘルパー（イシュー #2153・親 #2131）。
+/// フォールバック」ヘルパー。
 /// [`unique_with_fallback`] と同型の 2 段構成: `ops.unique_ext` →
 /// `Unsupported` のときのみ `eval::unique_ext` へフォールバックし、
 /// それ以外のエラーは伝播する（判定迂回経路を作らない）。
@@ -5519,8 +5419,8 @@ fn validate_unique_ext_output(
     // counts 総和と inverse 値域の検査だけでは「各群の出現回数」という
     // BackendOps::unique_ext の契約（doc 不変条件 (3)(4)）を捉えきれない
     // （例: m=2・inverse=[0,0]・counts=[1,1] は総和・値域チェックのみでは
-    // 通過してしまうが、群 0 の実際の出現回数は 2 で counts[0]=1 と矛盾する。
-    // PR #2270 codex-review 指摘）。inverse から群ごとの出現回数を実測集計し
+    // 通過してしまうが、群 0 の実際の出現回数は 2 で counts[0]=1 と矛盾する）。
+    // inverse から群ごとの出現回数を実測集計し
     // counts と要素ごとに突合する
     let mut observed_counts = vec![0i64; m];
     for &v in &inverse_data {
@@ -6133,8 +6033,7 @@ pub(crate) fn interpolate_area_vjp(
     Tensor::new(out, input_shape).map_err(AutodiffError::Shape)
 }
 
-/// [`Op::Scatter`]（`reduce = Overwrite`）の VJP 補助（イシュー
-/// #1776・codex-review 指摘）。forward の決定的集約契約
+/// [`Op::Scatter`]（`reduce = Overwrite`）の VJP 補助。forward の決定的集約契約
 /// （`ScatterReduce::Overwrite` doc: `index`／`src` を行優先で走査し、
 /// 同一出力位置への複数回書き込みは「最後に処理された値」だけが
 /// 残る）に従い、`d_src` は各出力位置の最後の書き手にのみ流し、
@@ -6219,8 +6118,7 @@ pub(crate) fn rmsnorm_vjp_rows(
                 None => dy_row[i],
             }
         };
-        // イシュー #1950・PR #1995 codex-review P1 是正: `dot`（符号付き
-        // 項 `dxhat・xhat` の行内総和）は CUDA
+        // `dot`（符号付き項 `dxhat・xhat` の行内総和）は CUDA
         // `kernels_norm_backward.rs::rmsnorm_bwd_dx_new_f32` の
         // レーンストライド＋butterfly 縮約と同一順序（`eval::
         // warp_reduce_f64`）で計算する（単純な先頭からの逐次和では
@@ -6298,7 +6196,7 @@ pub(crate) fn batch_norm_vjp_channels(
     // のような要素数 0 の有効テンソル（`c == 0`）では `n` が実データ
     // サイズと無関係に大きくなりうるため、乗算を先に行うと overflow
     // checks 有効時に本番経路で panic しうる（AGENTS.md「本番経路の
-    // panic 禁止」。codex-review P1 指摘・イシュー #1732 fix ループ）。
+    // panic 禁止」）。
     // ここで早期 return したあとは `n`／`c`／`spatial` がすべて非 0
     // であることが保証され、実データ `x.len() == n*c*spatial` が
     // 既に `usize` に収まっている（`x` は実在する slice）ため
@@ -6481,9 +6379,8 @@ fn affine_vjp(
     // `d_pre_blk: [rows, block_width]` → `[block_width]` は行方向
     // （軸 0）縮約であり `reduce_bias_grad` の row-axis 判定を満たす
     // ため f64 アキュムレータ経路（`eval::reduce_bias_grad_rows`）へ
-    // 委譲する（RNN／LSTM／GRU 共通 bias 勾配。イシュー #1647
-    // codex-review P1 是正: 旧 `reduce_to_shape` は f32 逐次和のため
-    // 大きく相殺する上流勾配で桁落ちする）。
+    // 委譲する（RNN／LSTM／GRU 共通 bias 勾配。`reduce_to_shape` は f32 逐次和の
+    // ため大きく相殺する上流勾配で桁落ちする）。
     let d_bias_blk = reduce_bias_grad(d_pre_blk, &[block_width]);
     let d_bias_full = if full_width {
         d_bias_blk
@@ -6545,36 +6442,31 @@ fn transpose2d(tensor: &Tensor<f32>) -> Tensor<f32> {
 }
 
 /// `MatMul(A, B)` の VJP: `dA = g @ Bᵀ`、`dB = Aᵀ @ g`
-/// （`A: [m,k]`・`B: [k,n]`・`g: [m,n]`）。イシュー #1211: forward と
-/// 同じ `BackendOps::gemm_fp32_strict`（CPU は BLIS 並列 GEMM・CUDA/Metal
-/// はデバイス GEMM。`gemm` と同じカーネルを使うが、CUDA の TF32 opt-in
-/// フラグ〈`set_cuda_tf32_gemm_enabled`〉には追従せず常に FP32 厳密で
-/// 計算する。backward は `docs/cuda-tf32-optin-api-decision.md`・
-/// `backend-cuda::precision` モジュール冒頭コメントの契約でスコープ外の
-/// まま FP32 のため区別する。codex-review 指摘・PR #1223）を経由する
-/// ため、backward の支配的コスト（`docs/perf/
-/// train-step-phase-breakdown.md` §11・§15）がバックエンド既定の並列・
-/// デバイス実装の恩恵を受ける。FMA 契約は各バックエンドの `gemm` 既定
-/// 契約に従う（`coding-rust.md` の FMA 契約統一方針。forward の
+/// （`A: [m,k]`・`B: [k,n]`・`g: [m,n]`）。forward と同じ
+/// `BackendOps::gemm_fp32_strict`（CPU は BLIS 並列 GEMM・CUDA/Metal はデバイス
+/// GEMM。`gemm` と同じカーネルを使うが、CUDA の TF32 opt-in フラグ
+/// 〈`set_cuda_tf32_gemm_enabled`〉には追従せず常に FP32 厳密で計算する。backward は
+/// `docs/cuda-tf32-optin-api-decision.md`・`backend-cuda::precision` モジュール
+/// 冒頭コメントの契約でスコープ外のまま FP32 のため区別する）を経由するため、
+/// backward の支配的コスト（`docs/perf/train-step-phase-breakdown.md` §11・§15）が
+/// バックエンド既定の並列・デバイス実装の恩恵を受ける。FMA 契約は各バックエンドの
+/// `gemm` 既定契約に従う（`coding-rust.md` の FMA 契約統一方針。forward の
 /// `Var::matmul` と同一カーネルを通るため経路間で分岐しない）。
 ///
-/// `transpose2d`（下記。`Tensor::transpose` の zero-copy stride view）
-/// で作った転置オペランドはそのまま `ops.gemm_fp32_strict` へ渡す。
-/// CPU（イシュー #1213）は片側転置（NT/TN）かつ dense な転置格納
-/// （`strides() == [1, shape()[0]]`）と判定できる場合に限り
-/// `contiguous()` の再パックコピーを経由せず BLIS packing 側で直接
-/// 吸収する専用入口（CPU 実装クレートの `gemm_blis_parallel_nt`／
-/// `gemm_blis_parallel_tn`）へ分岐する。両方転置（TT）・一般 stride
-/// （`narrow` 後の転置等）は CPU でも従来どおり `contiguous()` を経由
-/// する（一般 stride 化はスコープ外。`docs/matmul-vjp-zero-copy-
-/// decision.md` §3.2・§4.2・§4.3 追補）。CUDA（イシュー #1214）も同型の
-/// NT/TN 専用入口（GPU 側 smem 転置カーネル → 既存 NN GEMM カーネル。
-/// `CudaGemm::run_tiled_f32_nt`／`run_tiled_f32_tn`）を持つ。Metal
-/// （イシュー #1215）も同型の NT/TN 判定で classic strided カーネル
-/// 入口（`gemm::MetalGemm::dispatch_strided_bias_act_prepared`）へ分岐
-/// する専用経路を持つが、既存 NN 経路（`dispatch_auto`）とは別カーネル
-/// のため数値契約は bit 一致ではなく REQ-2 統一複合判定
-/// （`docs/matmul-vjp-zero-copy-decision.md` §4.4）。
+/// `transpose2d`（下記。`Tensor::transpose` の zero-copy stride view）で作った
+/// 転置オペランドはそのまま `ops.gemm_fp32_strict` へ渡す。
+/// - CPU: 片側転置（NT/TN）かつ dense な転置格納（`strides() == [1, shape()[0]]`）と
+///   判定できる場合に限り、`contiguous()` の再パックコピーを経由せず BLIS packing 側で
+///   直接吸収する専用入口（`gemm_blis_parallel_nt`／`gemm_blis_parallel_tn`）へ分岐する。
+///   両方転置（TT）・一般 stride（`narrow` 後の転置等）は `contiguous()` を経由する
+///   （一般 stride 化はスコープ外。`docs/matmul-vjp-zero-copy-decision.md` §3.2・§4.2・
+///   §4.3）。
+/// - CUDA: 同型の NT/TN 専用入口（GPU 側 smem 転置カーネル → 既存 NN GEMM カーネル。
+///   `CudaGemm::run_tiled_f32_nt`／`run_tiled_f32_tn`）を持つ。
+/// - Metal: 同型の NT/TN 判定で classic strided カーネル入口
+///   （`gemm::MetalGemm::dispatch_strided_bias_act_prepared`）へ分岐する。既存 NN 経路
+///   （`dispatch_auto`）とは別カーネルのため数値契約は bit 一致ではなく REQ-2 統一
+///   複合判定（`docs/matmul-vjp-zero-copy-decision.md` §4.4）。
 ///
 /// エラーは fail-closed で `AutodiffError::Backend` として伝播し、
 /// `eval::matmul` への暗黙フォールバックは設けない（forward と backward
@@ -6650,7 +6542,7 @@ fn transpose_last2(tensor: &Tensor<f32>) -> Tensor<f32> {
     }
 }
 
-/// [`matmul_vjp`] のバッチ軸縮約専用ヘルパー（イシュー #1715）。
+/// [`matmul_vjp`] のバッチ軸縮約専用ヘルパー。
 ///
 /// `g`（`ops.gemm_batched_fp32_strict` が返す broadcast 後フル
 /// バッチ形状の勾配）を、`target_shape`（`a`／`b` 自身の broadcast 前
@@ -6668,7 +6560,7 @@ fn transpose_last2(tensor: &Tensor<f32>) -> Tensor<f32> {
 /// `[1, H, 1]`〈H = isize::MAX / 4 + 1〉へ broadcast した `a` と空の
 /// `b = [0, 1, 1]` では `da_full = [0, H, 1]` は空だが縮約先は H 個の
 /// f32）ため、`Tensor::zeros` の確保前検証（バイトサイズ ≤ isize::MAX）
-/// を型付きエラーとして伝播する（PR #1810 codex-review P1 是正）。
+/// を型付きエラーとして伝播する。
 fn reduce_batch_axes_f64(
     g: &Tensor<f32>,
     target_shape: &[usize],
@@ -6681,12 +6573,11 @@ fn reduce_batch_axes_f64(
         g_shape.len() >= target_shape.len(),
         "reduce_batch_axes_f64: broadcast 後 shape の rank は入力 rank 以上のはず（契約違反）"
     );
-    // 勾配が空（いずれかの軸が 0 サイズ）なら縮約結果は `target_shape`
-    // のゼロテンソルで確定するため、軸ごとの縮約ループへ入らずに返す
-    // （PR #1810 codex-review P2 是正）。空の `k`／`m` 軸を持つ入力は
-    // 実データなしで巨大なバッチ軸（例: `a = [1, 0, 1]`・
-    // `b = [2^40, 1, 0]`）を構成でき、`inner == 0` でも `axis_len`
-    // 回の空ループを回すと最適化なしビルドで実質停止する。
+    // 勾配が空（いずれかの軸が 0 サイズ）なら縮約結果は `target_shape` のゼロ
+    // テンソルで確定するため、軸ごとの縮約ループへ入らずに返す。空の `k`／`m` 軸を
+    // 持つ入力は実データなしで巨大なバッチ軸（例: `a = [1, 0, 1]`・
+    // `b = [2^40, 1, 0]`）を構成でき、`inner == 0` でも `axis_len` 回の空ループを
+    // 回すと最適化なしビルドで実質停止する。
     if g.numel() == 0 {
         return Tensor::zeros(target_shape)
             .map_err(|err| AutodiffError::Backend(BackendError::ShapeMismatch(err)));
@@ -6745,69 +6636,48 @@ fn reduce_to_shape(g: &Tensor<f32>, target_shape: &[usize]) -> Tensor<f32> {
     build_tensor(data, target_shape)
 }
 
-/// bias 勾配専用の縮約ディスパッチ（イシュー #1566・PR #1659 codex-review
-/// P1 是正・2026-09-12 ユーザー承認 A の横展開）。
+/// bias 勾配専用の縮約ディスパッチ。
 ///
 /// `Op::LinearResident` は resident 経由の成功時（`outcome.bias_filled`）
-/// `eval::reduce_bias_grad_rows`（`f64` アキュムレータ。ホスト経路）・
-/// GPU カーネル `gemm_bias_grad_reduce_f32`（binary64 加算の 64bit 整数
-/// エミュレーション。ホストと bit 一致）のいずれか
-/// で bias を計算する（`docs/backend-metal-command-batching-design.md`
-/// §10.8）。`outcome.bias_filled == false`（CPU／CUDA 等 resident 非対応
-/// バックエンド、または weight tying で bias 自身が非 resident 扱いに
-/// なった場合のフォールバック）だけが `g` を単純な `f32` 逐次和
-/// （`reduce_to_shape`）で縮約していたため、**同一の `Op::LinearResident`
-/// が実行環境（バックエンド／resident 対応可否）によって異なる縮約方式
-/// を使う**という不整合があった（`[1e8, 1.0, -1e8]` のような相殺入力で
-/// Metal resident 経路と CPU／CUDA フォールバックが食い違う。codex-review
-/// 指摘）。
+/// `eval::reduce_bias_grad_rows`（`f64` アキュムレータ。ホスト経路）・GPU カーネル
+/// `gemm_bias_grad_reduce_f32`（binary64 加算の 64bit 整数エミュレーション。ホストと
+/// bit 一致）のいずれかで bias を計算する（`docs/backend-metal-command-batching-
+/// design.md` §10.8）。`outcome.bias_filled == false`（CPU／CUDA 等 resident 非対応
+/// バックエンド、または weight tying で bias 自身が非 resident 扱いになった場合の
+/// フォールバック）でも同じ縮約方式を使い、`[1e8, 1.0, -1e8]` のような相殺入力で
+/// 実行環境により結果が食い違わないようにする（`g` の単純な `f32` 逐次和
+/// `reduce_to_shape` は使わない）。
 ///
-/// `Op::LinearAct`（`Op::LinearResident` の resident 化を伴わない同型の
-/// bias 縮約）にも同じ理由で適用し、両 Op 間の縮約方式を揃える
-/// （fresh〈`LinearAct`〉と reuse〈`LinearResident` フォールバック〉が
-/// 同じ形状パターンで異なる数値を返さないようにする）。
+/// `Op::LinearAct`（`Op::LinearResident` の resident 化を伴わない同型の bias 縮約）
+/// にも同じ理由で適用し、両 Op 間の縮約方式を揃える。
 ///
-/// **`Op::Add` への横展開（2026-09-12 ユーザー承認・PR #1659→#1665→
-/// #1666 取り込み後の追加是正）**: `nn::Linear` の既定 forward 経路
-/// （`LinearVars::forward`。`matmul → add` の非融合合成。`nn/linear.rs`
-/// doc「bias 加算は `Var::add` の broadcast に委ねる」参照）は `Op::Add`
-/// の VJP を経由するため、`Op::Add(a, b)` 側でも本関数へ委譲する
-/// （`da`／`db` 双方。`Op::Add` は可換なので bias がどちらの引数に来ても
-/// 対称に扱える）。これにより、同じ `Linear` 層が `LinearVars::forward`
-/// （fresh・非融合）と `forward_with_activation`（`Op::LinearAct`。
-/// epilogue 融合）・`DeviceParamStore::linear_forward_with_activation`
-/// （`Op::LinearResident`。reuse）のいずれで forward されても bias
-/// 勾配の数値方式が揃う。`Op::Add` は bias 以外の一般的な broadcast
-/// （bias パターンに一致しない任意 shape の加算）にも使われる汎用 Op
-/// のため、下記の shape 構造判定を満たさない呼び出しは本関数の内部で
-/// 既存の `reduce_to_shape` へそのまま委譲され挙動を変えない（bias
-/// パターンに限定した横展開であり、汎用 `Op::Add`・`reduce_to_shape`
-/// 本体自体は不変）。
+/// `Op::Add` にも横展開する: `nn::Linear` の既定 forward 経路（`LinearVars::forward`。
+/// `matmul → add` の非融合合成。`nn/linear.rs` doc「bias 加算は `Var::add` の
+/// broadcast に委ねる」参照）は `Op::Add` の VJP を経由するため、`Op::Add(a, b)` 側
+/// でも `da`／`db` 双方を本関数へ委譲する（`Op::Add` は可換なので bias がどちらの
+/// 引数に来ても対称に扱える）。これにより同じ `Linear` 層が `LinearVars::forward`・
+/// `forward_with_activation`（`Op::LinearAct`）・
+/// `DeviceParamStore::linear_forward_with_activation`（`Op::LinearResident`）の
+/// いずれで forward されても bias 勾配の数値方式が揃う。`Op::Add` は bias 以外の
+/// 一般的な broadcast にも使われるため、下記の shape 構造判定を満たさない呼び出しは
+/// 内部で既存の `reduce_to_shape` へそのまま委譲され挙動を変えない。
 ///
-/// 適用条件は `g` が rank-2 `[m, n]` かつ `target_shape` が「軸 0
-/// （行／batch 軸）方向の縮約」を表す形状（末尾次元が `n` と一致し、
-/// それより前の全次元が `1`。典型例: `[n]`・`[1, n]`。`nn::Linear` の
-/// bias `[out_features]` を含む）の場合に限る。`eval::reduce_bias_grad_
-/// rows` は「rank-2 入力を行 `0..m` で縮約し列ごとの和を返す」という
-/// 固定の契約（`gemm_bias_grad_reduce_f32` の `MatrixLayout` と同型）
-/// のため、**軸 1（列）方向を縮約する broadcast 形状（例: `g: [2, 2]`
-/// に対する `target_shape: [2, 1]`。各行の bias が列方向へ複製される
-/// パターン）には適用できない**——列ごとの和という異なる縮約軸の結果を
-/// 返してしまい、値そのものが誤りになる（PR #1659 codex-review P2
-/// 是正。回帰テスト `reduce_bias_grad_does_not_misapply_row_reduction_
-/// to_column_broadcast_bias` 参照）。この判定は総要素数の一致だけでは
-/// 検出できない（`[2, 1]` も総要素数 `2` で `g` の列数 `2` と一致して
-/// しまうため、旧実装は shape 構造を見ずに誤って f64 経路へ分岐して
-/// いた）。`nn::Linear`〈`from_parameters` が bias を `[out_features]`
-/// 厳密一致にしか構築しない〉経由では軸 1 縮約の broadcast bias は
-/// 到達しない（`pub(crate) fn linear_act` を直接呼ぶ経路・`Op::Add`
-/// 経由で `Var::add` に非 bias 形状の broadcast を直接渡す経路限定。
-/// `var.rs` doc「`linear_act` は `[n]` と厳密一致しない broadcast
-/// 可能な bias も受理する」参照）。`Op::Add` への横展開後もこの shape
-/// 構造判定自体は不変であり、`[2, 1]` のような軸 1 縮約は `Op::Add`
-/// 経由でも同様に誤適用を回避する。適用条件を満たさない場合は既存の
-/// `reduce_to_shape`（`f32` 逐次和・任意 rank・任意軸対応）のまま
-/// 維持し挙動を変えない（安全側）。
+/// 適用条件は `g` が rank-2 `[m, n]` かつ `target_shape` が「軸 0（行／batch 軸）
+/// 方向の縮約」を表す形状（末尾次元が `n` と一致し、それより前の全次元が `1`。
+/// 典型例: `[n]`・`[1, n]`。`nn::Linear` の bias `[out_features]` を含む）の場合に
+/// 限る。`eval::reduce_bias_grad_rows` は「rank-2 入力を行 `0..m` で縮約し列ごとの
+/// 和を返す」固定の契約（`gemm_bias_grad_reduce_f32` の `MatrixLayout` と同型）の
+/// ため、**軸 1（列）方向を縮約する broadcast 形状（例: `g: [2, 2]` に対する
+/// `target_shape: [2, 1]`）には適用できない**（異なる縮約軸の結果を返し値そのものが
+/// 誤りになる。回帰テスト `reduce_bias_grad_does_not_misapply_row_reduction_to_
+/// column_broadcast_bias` 参照）。この判定は総要素数の一致だけでは検出できない
+/// （`[2, 1]` も総要素数 `2` で `g` の列数 `2` と一致するため、shape 構造を見る）。
+/// `nn::Linear`〈`from_parameters` が bias を `[out_features]` 厳密一致にしか構築
+/// しない〉経由では軸 1 縮約の broadcast bias は到達せず、`pub(crate) fn linear_act`
+/// を直接呼ぶ経路・`Var::add` に非 bias 形状の broadcast を直接渡す経路に限られる
+/// （`var.rs` doc「`linear_act` は `[n]` と厳密一致しない broadcast 可能な bias も
+/// 受理する」参照）。適用条件を満たさない場合は既存の `reduce_to_shape`（`f32`
+/// 逐次和・任意 rank・任意軸対応）のまま維持し挙動を変えない（安全側）。
 fn reduce_bias_grad(g: &Tensor<f32>, target_shape: &[usize]) -> Tensor<f32> {
     let g_shape = g.shape();
     let is_row_axis_reduction = g_shape.len() == 2
@@ -6826,34 +6696,25 @@ fn reduce_bias_grad(g: &Tensor<f32>, target_shape: &[usize]) -> Tensor<f32> {
 /// （`g` をそのまま通すか 0 にするかを `mask_src` の値で決める）。
 /// `Relu` の VJP（`g ⊙ 1[x > 0]`）専用の最小実装。
 ///
-/// **イシュー #1577**: reuse 学習（`DeviceParamStore` 経由・
-/// `Op::LinearResident`）の backward では、下流層の VJP が返す
-/// `d_input = transpose2d(&tmp)`（本ファイル内 `Op::LinearResident`
-/// 分岐）が stride `[1, m]` のゼロコピー転置 view であり、単一寄与
-/// なら `backward.rs::accumulate` がコピーせずそのまま上流層の
-/// `upstream` になる。旧実装は `dense_vec`（`eval::dense_vec` →
-/// `Tensor::contiguous()`）が非連続入力を要素ごと `get(&index)`
-/// （rank 検査・軸ごとの範囲検査を伴う）で走査するため、連続入力比で
-/// 大幅に劣化していた（実測は `docs/perf/
-/// lowlayer-diagnosis-2026-09-12.md` §4・`docs/perf/
-/// train-reuse-relu-mask-stride.md`）。
+/// reuse 学習（`DeviceParamStore` 経由・`Op::LinearResident`）の backward では、
+/// 下流層の VJP が返す `d_input = transpose2d(&tmp)`（本ファイル内
+/// `Op::LinearResident` 分岐）が stride `[1, m]` のゼロコピー転置 view であり、
+/// 単一寄与なら `backward.rs::accumulate` がコピーせずそのまま上流層の `upstream`
+/// になる。`dense_vec`（`eval::dense_vec` → `Tensor::contiguous()`）は非連続入力を
+/// 要素ごと `get(&index)`（rank・軸ごとの範囲検査を伴う）で走査するため連続入力比で
+/// 大幅に劣化する（実測は `docs/perf/train-reuse-relu-mask-stride.md`）。
 ///
-/// 本実装は `g`・`mask_src`（`Op::LinearAct`／`Op::LinearResident` では
-/// `out_value` が `materialize_fallible` 経由で view になりうる）の
-/// 双方を独立に [`Tensor::as_view_slice`]（全 strides が非負な限り
-/// `contiguous()` を経由せず storage を借用で読む。`as_slice` が成功
-/// するケース〈真に contiguous〉も同じ formula で正しく読める＝分岐を
-/// 増やさず包含する）で読み、`get()` の rank・範囲検査コストを避けて
-/// 出力を 1 パスで構築する。`as_view_slice` が `None`（負 stride 等。
-/// 現行公開 API の `transpose`/`narrow`/`broadcast_to` はいずれも負
-/// stride を生成しないため到達しないが将来拡張への fail-safe）の
-/// 場合や shape 不一致・オフセット計算のオーバーフロー等、想定外の
-/// 状態を検知した場合は、静かに 0 で埋めたり判定を迂回したりせず、
-/// `dense_vec` を使う既存の走査へ**経路全体を丸ごと**フォールバック
-/// する（数値的に同一のコピー経路であり、`.claude/rules/security.md`
-/// A08 が禁じる判定迂回ではない）。出力は要素ごとの選択（算術なし）
-/// のため走査順に依存せず bit 同一（run-to-run・変更前後とも）を
-/// 維持する。
+/// `g`・`mask_src`（`Op::LinearAct`／`Op::LinearResident` では `out_value` が
+/// `materialize_fallible` 経由で view になりうる）の双方を独立に
+/// [`Tensor::as_view_slice`]（全 strides が非負な限り `contiguous()` を経由せず
+/// storage を借用で読む。真に contiguous なケースも同じ formula で読める）で読み、
+/// 出力を 1 パスで構築する。`as_view_slice` が `None`（負 stride 等。現行公開 API の
+/// `transpose`/`narrow`/`broadcast_to` は負 stride を生成しないため到達しないが
+/// 将来拡張への fail-safe）の場合や shape 不一致・オフセット計算のオーバーフロー等、
+/// 想定外の状態を検知した場合は、静かに 0 で埋めたり判定を迂回したりせず、
+/// `dense_vec` を使う走査へ**経路全体を丸ごと**フォールバックする（数値的に同一の
+/// コピー経路であり、`.claude/rules/security.md` A08 が禁じる判定迂回ではない）。
+/// 出力は要素ごとの選択（算術なし）のため走査順に依存せず bit 同一を維持する。
 fn elementwise_mul_mask(
     g: &Tensor<f32>,
     mask_src: &Tensor<f32>,
@@ -7004,31 +6865,25 @@ fn try_elementwise_mul_mask_strided(
 
 /// [`elementwise_mul_mask`] が読む 1 オペランド分の抽象。
 ///
-/// `as_slice()`（真に contiguous）が成功すれば `Contig` として最優先で
-/// 扱う（`try_elementwise_mul_mask_strided` の全 contig 高速経路・
-/// rank-2／一般 N-d 経路いずれからも `flat` 添字で直接読める）。次に
-/// `as_view_slice()`（`transpose`/`narrow`/`broadcast_to` の非負
-/// stride view を含む）が成功すれば `View` として **`usize` へ変換
-/// 済みの** strides 付きで借用を保持する。いずれも失敗した場合のみ
-/// `dense_vec`（コピー）を保持する `Owned` へフォールバックする。
+/// `as_slice()`（真に contiguous）が成功すれば `Contig` として最優先で扱う
+/// （全 contig 高速経路・rank-2／一般 N-d 経路いずれからも `flat` 添字で直接読める）。
+/// 次に `as_view_slice()`（`transpose`/`narrow`/`broadcast_to` の非負 stride view を
+/// 含む）が成功すれば `View` として **`usize` へ変換済みの** strides 付きで借用を
+/// 保持する。いずれも失敗した場合のみ `dense_vec`（コピー）を保持する `Owned` へ
+/// フォールバックする。
 ///
-/// `View` のオフセット計算（[`Self::read`]）は要素ごとに `checked_mul`/
-/// `checked_add`/`isize`↔`usize` 変換を経由せず、プレーンな `usize`
-/// 乗算・加算のみを行う。安全性の根拠: `as_view_slice()` が `Some` を
-/// 返した時点で全 strides が非負であることが確定しており（`classify`
-/// で 1 回だけ `usize` へ変換）、かつ同メソッドは
-/// `span = 1 + Σ (shape_i − 1)·stride_i` を `checked_add`/`checked_mul`
-/// で検証済みである。したがって shape 範囲内の任意の `idx` に対し
-/// `Σ idx_i·stride_i < span == span.len()` が保証され、本メソッド内で
-/// 改めて overflow を心配する必要はない（対象テンソルの要素数は
-/// 学習用途の実用範囲で `usize::MAX` に遠く及ばない）。境界外
-/// アクセスの検出自体は最終的な `span.get(off)` の 1 回の `Option`
-/// 判定に集約し、そこで `None` になった場合のみ
-/// `try_elementwise_mul_mask_strided` 全体が `dense_vec` 経路へ
-/// フォールバックする（`.claude/rules/coding-rust.md` の `unwrap`／
-/// `expect` 非使用方針を保ちつつ、要素ごとの checked 演算チェーンに
-/// よる速度低下〈初版実装で実測。`docs/perf/
-/// train-reuse-relu-mask-stride.md` §5 参照〉を避ける）。
+/// `View` のオフセット計算（[`Self::read`]）は要素ごとに `checked_mul`/`checked_add`/
+/// `isize`↔`usize` 変換を経由せず、プレーンな `usize` 乗算・加算のみを行う。
+/// 安全性の根拠: `as_view_slice()` が `Some` を返した時点で全 strides が非負である
+/// ことが確定しており（`classify` で 1 回だけ `usize` へ変換）、同メソッドは
+/// `span = 1 + Σ (shape_i − 1)·stride_i` を `checked_add`/`checked_mul` で検証済みで
+/// ある。したがって shape 範囲内の任意の `idx` に対し `Σ idx_i·stride_i < span ==
+/// span.len()` が保証され、本メソッド内で改めて overflow を心配する必要はない。
+/// 境界外アクセスの検出は最終的な `span.get(off)` の 1 回の `Option` 判定に集約し、
+/// `None` になった場合のみ `try_elementwise_mul_mask_strided` 全体が `dense_vec`
+/// 経路へフォールバックする（`.claude/rules/coding-rust.md` の `unwrap`／`expect`
+/// 非使用方針を保ちつつ、要素ごとの checked 演算チェーンによる速度低下を避ける。
+/// `docs/perf/train-reuse-relu-mask-stride.md` §5 参照）。
 enum MaskReadOperand<'a> {
     Contig(&'a [f32]),
     View {
@@ -7509,7 +7364,7 @@ pub(crate) fn cumsum_vjp_along(upstream: &Tensor<f32>, axis: usize) -> Tensor<f3
     build_tensor(out, &shape)
 }
 
-/// `Op::Cumprod` の VJP 本体（イシュー #1731）。除算を用いない
+/// `Op::Cumprod` の VJP 本体。除算を用いない
 /// 厳密形 `d_x[a] = L[a] · S[a]` を計算する:
 /// - `L[a] = Π_{k<a} x[k]`（排他的 prefix 積。`L[0] = 1`）。先頭から
 ///   末尾へ順に累積する。
@@ -7517,40 +7372,28 @@ pub(crate) fn cumsum_vjp_along(upstream: &Tensor<f32>, axis: usize) -> Tensor<f3
 ///   `S[a] = g[a] + x[a+1]·S[a+1]`（後ろ向き Horner 型再帰）。末尾から
 ///   先頭へ逆順に累積する。
 ///
-/// `S` は `dim` の降順、`L`（および最終的な `out = L · S`）は昇順で
-/// 走査する必要があるため、まず `S` を全 `a` について 1 パスで
-/// 計算してから（lane あたり `axis_len` 個のアキュムレータを一時保持）、
-/// 2 パス目で `L` を累積しながら `out[a] = L[a] · S[a]` を書き出す
-/// （`axis_len` は参照実装が想定する規模〈小〜中程度の軸長〉では
-/// 許容できる追加メモリ）。零要素が 0 個・1 個・2 個以上のいずれの
-/// 場合でも同一式で厳密に成り立つ（PyTorch の「零なしなら除算形」
-/// 高速経路は意図的に不採用。計画立案時に中央差分との数値突合で
-/// 0/1/2 零ケースを確認済み）。O(axis_len) per lane。
+/// `S` は `dim` の降順、`L`（および最終的な `out = L · S`）は昇順で走査する必要が
+/// あるため、まず `S` を全 `a` について 1 パスで計算してから（lane あたり
+/// `axis_len` 個のアキュムレータを一時保持）、2 パス目で `L` を累積しながら
+/// `out[a] = L[a] · S[a]` を書き出す。零要素が 0 個・1 個・2 個以上のいずれの場合も
+/// 同一式で厳密に成り立つ（PyTorch の「零なしなら除算形」高速経路は不採用）。
+/// O(axis_len) per lane。
 ///
-/// **中間積のオーバーフロー対策（codex-review 指摘・PR #1819。
-/// [`WideFloat`] 導入）**: `L`／`S` の各アキュムレータは素朴な `f64`
-/// ではなく [`WideFloat`]（仮数・指数分離の拡張レンジ浮動小数点数）
-/// で保持する。当初 `f64` アキュムレータで実装していたところ、軸上に
-/// 極端に大きい要素（例: `2^100`）が連続する区間で `S`（Horner 型
-/// 再帰）の中間値が `f64` 表現域（約 `1.8e308`）を超えて `inf` に
-/// 発散し、その後段で小さい要素（例: `2^-100`）を掛けても `inf *
-/// 有限非零 = inf` のため復元できず、真に有限であるはずの勾配
-/// （`入力 = [0] + [2^-100]×11 + [2^100]×11` の `dx[0]` 等）が誤って
-/// `inf`／`NaN` になる反例が見つかった（当初の「乗算の一方が厳密に
-/// `0.0` の場合のみ明示的に `0.0` を返す」零遮断ガードは、この
-/// 「suffix 積自体が発散する」ケースを救えなかった）。[`WideFloat`]
-/// は仮数を常に `[0.5, 1.0)` へ正規化し指数を `i64`（`checked_add`／
-/// `checked_sub` による加算・減算・比較）のみで扱うため、真の数学的
-/// な値が有限である限り乗算・加算いずれの
-/// 中間結果も表現域を超えない。最終的に [`WideFloat::to_f64`] で
-/// 1 回だけ実数値へ変換し `f32` へ downcast する段階でのみ、真に
-/// 表現域外（`f32` にも `f64` にも収まらない）の場合に限り `inf` を
-/// 返す——これは正しい IEEE 754 の意味論であり、本関数が解消する
-/// 「中間発散による誤 `inf`／`NaN`」とは区別される。零要素の遮断
-/// （`L[a] = 0` 以降の勾配が厳密に `0.0`）も、[`WideFloat::mul`] が
-/// 零オペランドを明示的に検査して常に厳密な `WideFloat::ZERO` を
-/// 返す設計により、特別扱いのガード無しで自動的に成り立つ
-/// （零 × 有限は `f64` 表現域内かどうかによらず厳密に零）。
+/// **中間積のオーバーフロー対策**: `L`／`S` の各アキュムレータは素朴な `f64` では
+/// なく [`WideFloat`]（仮数・指数分離の拡張レンジ浮動小数点数）で保持する。`f64`
+/// では、軸上に極端に大きい要素（例: `2^100`）が連続する区間で `S`（Horner 型再帰）
+/// の中間値が `f64` 表現域（約 `1.8e308`）を超えて `inf` に発散し、後段で小さい要素
+/// （例: `2^-100`）を掛けても `inf * 有限非零 = inf` で復元できず、真に有限の勾配
+/// （`入力 = [0] + [2^-100]×11 + [2^100]×11` の `dx[0]` 等）が誤って `inf`／`NaN` に
+/// なる。零オペランドだけを `0.0` にする零遮断ガードは、この「suffix 積自体が発散
+/// する」ケースを救えない。[`WideFloat`] は仮数を常に `[0.5, 1.0)` へ正規化し指数を
+/// `i64`（`checked_add`／`checked_sub`）のみで扱うため、真の値が有限である限り
+/// どの中間結果も表現域を超えない。最終的に [`WideFloat::to_f64`] で 1 回だけ実数値へ
+/// 変換して `f32` へ downcast する段階でのみ、真に表現域外の場合に限り `inf` を返す
+/// （正しい IEEE 754 の意味論であり、中間発散による誤 `inf`／`NaN` とは区別する）。
+/// 零要素の遮断（`L[a] = 0` 以降の勾配が厳密に `0.0`）も、[`WideFloat::mul`] が
+/// 零オペランドを検査して常に厳密な `WideFloat::ZERO` を返すため、特別なガード無しで
+/// 成り立つ。
 pub(crate) fn cumprod_vjp_along(
     input: &Tensor<f32>,
     upstream: &Tensor<f32>,
@@ -7603,31 +7446,23 @@ pub(crate) fn cumprod_vjp_along(
 /// 拡張レンジ浮動小数点数（仮数 `mantissa: f64`〈絶対値 `[0.5, 1.0)`
 /// または厳密ゼロ〉・指数 `exponent: i64` の組で `value = mantissa ·
 /// 2^exponent` を表す）。[`cumprod_vjp_along`] の `S`（Horner 型後方
-/// 再帰）・`L`（排他的 prefix 積）専用のオーバーフロー安全アキュムレ
-/// ータ（codex-review 指摘・PR #1819）。詳細な動機は
-/// [`cumprod_vjp_along`] doc の「中間積のオーバーフロー対策」節を
-/// 参照。`Copy` な軽量値型（`f64` 1 個 + `i64` 1 個）で、`cumprod_vjp_
-/// along` の 2 パス走査（`O(axis_len)` per lane）へそのまま組み込める。
+/// 再帰）・`L`（排他的 prefix 積）専用のオーバーフロー安全アキュムレータ。
+/// 詳細な動機は [`cumprod_vjp_along`] doc の「中間積のオーバーフロー対策」節を
+/// 参照。`Copy` な軽量値型（`f64` 1 個 + `i64` 1 個）で、`cumprod_vjp_along` の
+/// 2 パス走査（`O(axis_len)` per lane）へそのまま組み込める。
 ///
-/// **指数型を `i32` ではなく `i64` にする理由（codex-review 追加指摘・
-/// PR #1819）**: `i32` は最大 `2^31 - 1 ≈ 2.15e9` までしか表現できず、
-/// 軸長 `axis_len` に上限検査がない状態で `x = [0] + [2^127] × N`
+/// **指数型を `i32` ではなく `i64` にする理由**: `i32` は最大 `2^31 - 1 ≈ 2.15e9`
+/// までしか表現できず、軸長に上限検査がない状態で `x = [0] + [2^127] × N`
 /// （`N ≈ 17,000,000`）のような入力を与えると、suffix 積の指数が
-/// `127 * N ≈ 2.16e9` に達し `i32` の表現域を超える（overflow checks
-/// 有効時は `checked_add` なしの素朴な `+` が `debug` ビルドで
-/// panic、無効時は指数が折り返して誤った勾配を返す）。`i64` の表現域
-/// は `±9.22e18` あり、1 要素あたりの指数変化量の理論上限（`f64` の
-/// 正規化数・非正規化数を合わせた全表現域は `[-1074, 1023]`。実際に
-/// `WideFloat` の `mantissa` は正規化済みで概ね指数 1 個あたり
-/// `|Δexponent| <= 1074` に収まる）を `axis_len` 倍しても
-/// `axis_len * 1074 < 2^63`（すなわち `axis_len < 8.58e15`）が成り立つ
-/// 限り `checked_add`／`checked_sub` がオーバーフローしない。
-/// `axis_len` が `f32` テンソル 1 本として物理的に確保可能な要素数
-/// （メモリ上限で自然に抑えられる）を大きく超えない限りこの条件は
-/// 常に成立する。万一 `checked_add`／`checked_sub` がオーバーフロー
-/// した場合も、以下の実装は panic せず `i64::MAX`／`i64::MIN` へ
-/// 飽和させ、[`WideFloat::to_f64`] がそれを `±inf`／`0.0` へ正しく
-/// 変換する（本番経路で決して panic しない）。
+/// `127 * N ≈ 2.16e9` に達して `i32` を超える（overflow checks 有効時は素朴な `+` が
+/// `debug` ビルドで panic、無効時は指数が折り返して誤った勾配を返す）。`i64` は
+/// `±9.22e18` あり、1 要素あたりの指数変化量は概ね `|Δexponent| <= 1074`
+/// （`f64` の正規化数・非正規化数を合わせた全表現域は `[-1074, 1023]`）に収まるため、
+/// `axis_len * 1074 < 2^63`（すなわち `axis_len < 8.58e15`）が成り立つ限り
+/// `checked_add`／`checked_sub` がオーバーフローしない。`axis_len` が `f32` テンソル
+/// 1 本として物理的に確保可能な要素数を大きく超えない限りこの条件は常に成立する。
+/// 万一オーバーフローした場合も panic せず `i64::MAX`／`i64::MIN` へ飽和させ、
+/// [`WideFloat::to_f64`] がそれを `±inf`／`0.0` へ正しく変換する。
 ///
 /// `cumprod_vjp_along` 以外から使われる想定はない（`pub` にしない。
 /// `compat-api-scope.md` §5 の公開面拡張手続きの対象外に保つ）。
@@ -7716,10 +7551,8 @@ impl WideFloat {
         if self.is_non_finite() || other.is_non_finite() {
             return WideFloat::from_f64(self.to_f64() * other.to_f64());
         }
-        // 零オペランドは厳密に `WideFloat::ZERO` を返す（相手がどれほど
-        // 大きな指数を保持していても、`0 * 有限 = 0` を表現域と無関係に
-        // 厳密に成り立たせる。旧実装の零遮断ガードが担っていた役割を
-        // ここで代替する）。
+        // 零オペランドは厳密に `WideFloat::ZERO` を返す（相手がどれほど大きな
+        // 指数を保持していても、`0 * 有限 = 0` を表現域と無関係に厳密に成り立たせる）。
         if self.is_zero() || other.is_zero() {
             return WideFloat::ZERO;
         }
@@ -7966,37 +7799,25 @@ fn mean_vjp(g: &Tensor<f32>, input_shape: &[usize], dim: Option<usize>) -> Tenso
 
 /// `Max` の VJP: 出力側勾配 `g` を、縮約軸に沿った最大値の位置のみへ
 /// 伝播する。**同値タイは「最初に現れる最大要素 1 箇所のみ」へ伝播
-/// する**（PyTorch `amax` の均等分配とは異なる、決定的な選択。
-/// PoC-v2-2 のビット一致決定性方針・`train_repro` と整合させるための
-/// 設計判断）。`out_value` は forward 記録済みの縮約後最大値で、走査中
-/// に現れる要素と exact 一致するかで argmax 位置を判定する（同一デー
-/// タ・同一 reduction 経路のため bit 一致する）。
+/// する**（PyTorch `amax` の均等分配とは異なる決定的な選択。ビット一致
+/// 決定性方針・`train_repro` と整合させる）。`out_value` は forward 記録済みの
+/// 縮約後最大値で、走査中に現れる要素と exact 一致するかで argmax 位置を判定する
+/// （同一データ・同一 reduction 経路のため bit 一致する）。
 ///
-/// Issue #224（先勝ち挙動の再確認。compat 層〈REQ-9〉実装時に要再確認
-/// としていた事項）の結論: **本挙動を維持する（変更なし）**。
+/// `Var::max`／`min`／`max_dims`（`max(dim)`／`min(dim)` 族）はこの先勝ち決定的
+/// 方式を維持する。根拠は 2 点: (a) crates.io 公開全版（v0.3.0〜）で出荷済みの
+/// 勾配値であり、均等分配へ変更すると破壊的変更になる、(b) PyTorch 自身も
+/// `torch.max(input, dim)`／`min(dim)`（添字を返す族）は返した添字 1 箇所のみへ
+/// 勾配を伝播する仕様で、本リポの `argmax`／`argmin`「タイは最初の添字」契約
+/// （`eval::arg_extremum`）と内部整合する。均等分配（`torch.amax`／`amin` 相当）は
+/// 本ヘルパーを差し替えず独立の `Op::Amax`／`Op::Amin`・
+/// [`extremum_even_split_vjp`]（`crate::extremum_ops::amax`／`amin`）が担う
+/// （`docs/autodiff-amax-grad-distribution-decision.md` 参照）。
 ///
-/// **イシュー #1718（amax／amin 勾配分配方式の確定）で最終確定**:
-/// `Var::max`／`min`／`max_dims`（`max(dim)`／`min(dim)` 族の意味論）は
-/// 本先勝ち決定的方式を**維持**する。根拠は 2 点——(a) 本方式は
-/// crates.io 公開全版（v0.3.0〜）で出荷済みの勾配値であり、均等分配へ
-/// 変更すると勾配値そのものが変わる破壊的変更になる、(b) PyTorch
-/// 自身も `torch.max(input, dim)`／`min(dim)`（添字を返す族）は均等
-/// 分配ではなく返した添字 1 箇所のみへ勾配を伝播する仕様であり、本
-/// リポの `argmax`／`argmin`「タイは最初の添字」契約（`eval::
-/// arg_extremum`）と内部整合する。PyTorch `torch.amax`／`amin`
-/// （添字を返さない縮約）相当の均等分配 API を追加する場合は、本
-/// ヘルパーを差し替えず独立の `Op`／VJP として実装する方針とした
-/// （`docs/autodiff-amax-grad-distribution-decision.md` 参照。イシュー
-/// #2154 で `Op::Amax`／`Op::Amin`・[`extremum_even_split_vjp`]
-/// （`crate::extremum_ops::amax`／`amin`）として実装済み）。
-///
-/// **`Op::Min` との共有（イシュー #1720）**: 本関数の実体は
-/// 「`out_value` と `==` 一致する最初の位置へ `g` を置く」だけで
-/// 最大／最小どちらの縮約かに依存しない。そのため実体を
-/// [`extremum_first_match_vjp`] へ改称し、本関数は既存呼び出し元
-/// （テスト・`Op::Max` アーム）の名前を変えないための薄いラッパーと
-/// して残す（#1718 の確定により、このヘルパーは今後も `Max`／`Min`
-/// 共有のまま先勝ち決定的方式に固定される）。
+/// **`Op::Min` との共有**: 実体は「`out_value` と `==` 一致する最初の位置へ `g` を
+/// 置く」だけで最大／最小に依存しないため [`extremum_first_match_vjp`] とし、
+/// 本関数は既存呼び出し元（テスト・`Op::Max` アーム）の名前を変えないための
+/// 薄いラッパーとして残す。
 fn max_vjp(
     input: &Tensor<f32>,
     dim: Option<usize>,
@@ -8081,11 +7902,9 @@ pub(crate) fn extremum_first_match_vjp(
 /// `Var::max`／`min` と bit 同一）と IEEE 754 の `==` で一致する
 /// `dim` 軸上の全位置へ、上流勾配を均等分配 `g / k`（`k` は一致した
 /// 要素数の整数カウント）で伝播する（決定 doc `docs/autodiff-amax-
-/// grad-distribution-decision.md` §5「確定方針」・イシュー #2154）。
-/// [`extremum_first_match_vjp`]（先勝ち・最初の 1 箇所のみ）とは
-/// 独立の実体であり、`Var::max`／`min`／`max_dims` の勾配値は変えない
-/// （#1718 で維持を確定済み。モジュール doc・`Op::Max`／`Op::Min` doc
-/// 参照）。
+/// grad-distribution-decision.md` §5「確定方針」）。
+/// [`extremum_first_match_vjp`]（先勝ち・最初の 1 箇所のみ）とは独立の実体で、
+/// `Var::max`／`min`／`max_dims` の勾配値は変えない。
 ///
 /// **走査**: `extremum_first_match_vjp` と同じ「外側（outer）×走査軸
 /// （axis_len）×内側（inner）」の 3 段走査（`dim=None` は
@@ -8302,27 +8121,24 @@ pub(crate) fn extremum_all_match_mask(
     (mask, k_safe)
 }
 
-/// `Op::Var`（`Var::var`）の VJP: `da_i = g · 2(x_i − mean) / (n −
-/// correction)`（イシュー #1723）。`mean` は `out_value`（forward の
-/// `f32` downcast 済み記録値）を再利用せず `input` から改めて `f64` で
-/// 計算する——`matrix_norm_vjp`（`eval/linalg.rs`）と同じ理由（forward
-/// の丸め誤差を backward へ持ち込まない。`.claude/rules/coding-rust.md`
-/// の内部精度契約）。`softmax_vjp_along` と同じ「外側（outer）×走査軸
-/// （axis_len）×内側（inner）」の 3 段走査（`dim=None` は
-/// `outer=inner=1`）。`2(x_i − mean)` の計算・`g` との乗算・
-/// `(n − correction)` による除算はすべて `f64` のまま保持し、最後に
-/// 1 回だけ `f32` へ downcast する（縮約値を先に `f32` へ戻すと、
-/// 有限の `f32` 入力でも乗算結果が overflow しうるため）。
+/// `Op::Var`（`Var::var`）の VJP: `da_i = g · 2(x_i − mean) / (n − correction)`。
+/// `mean` は `out_value`（forward の `f32` downcast 済み記録値）を再利用せず
+/// `input` から改めて `f64` で計算する（`matrix_norm_vjp`〈`eval/linalg.rs`〉と
+/// 同じ理由。forward の丸め誤差を backward へ持ち込まない。
+/// `.claude/rules/coding-rust.md` の内部精度契約）。`softmax_vjp_along` と同じ
+/// 「外側（outer）×走査軸（axis_len）×内側（inner）」の 3 段走査（`dim=None` は
+/// `outer=inner=1`）。`2(x_i − mean)` の計算・`g` との乗算・`(n − correction)` による
+/// 除算はすべて `f64` のまま保持し、最後に 1 回だけ `f32` へ downcast する
+/// （縮約値を先に `f32` へ戻すと、有限の `f32` 入力でも乗算結果が overflow しうる
+/// ため）。
 ///
-/// **事前条件（呼び出し元が満たす。イシュー #2288）**: 本関数は
-/// backward パスでのみ呼ばれ、`input`（forward の `x`）・`g`
-/// （forward の出力 `out_shape` と同じ shape を持つ上流勾配）は
-/// いずれも forward 側（`Var::var`）の `var_std_out_shape_checked`
-/// による確保前検証（`checked_bytes_for::<f32>`／`checked_bytes_for::
-/// <f64>`）を経て構築済みのテンソルであるため、本関数を新たに検査
-/// する必要はない（forward が拒否する shape は tape に push されない
-/// ため backward にも到達しない。`vector_norm_vjp` と同型の契約）。
-/// 確保するのは入力サイズ・出力サイズの `f32` バッファのみで、
+/// **事前条件（呼び出し元が満たす）**: 本関数は backward パスでのみ呼ばれ、
+/// `input`（forward の `x`）・`g`（forward の出力 `out_shape` と同じ shape を持つ
+/// 上流勾配）は forward 側（`Var::var`）の `var_std_out_shape_checked` による確保前
+/// 検証（`checked_bytes_for::<f32>`／`checked_bytes_for::<f64>`）を経て構築済みの
+/// テンソルであるため、本関数を新たに検査する必要はない（forward が拒否する
+/// shape は tape に push されないため backward にも到達しない。`vector_norm_vjp`
+/// と同型の契約）。確保するのは入力サイズ・出力サイズの `f32` バッファのみで、
 /// どちらも forward の検査に包含される。
 pub(crate) fn var_vjp(
     input: &Tensor<f32>,
@@ -8370,31 +8186,25 @@ pub(crate) fn var_vjp(
     build_tensor(out, &shape)
 }
 
-/// `Op::Std`（`Var::std`）の VJP: `da_i = g · (x_i − mean) / ((n −
-/// correction) · std)`（イシュー #1723 レビュー是正）。[`var_vjp`] と
-/// 同じ「`input` から改めて `f64` で計算する」方針だが、`std`
+/// `Op::Std`（`Var::std`）の VJP: `da_i = g · (x_i − mean) / ((n − correction) · std)`。
+/// [`var_vjp`] と同じ「`input` から改めて `f64` で計算する」方針だが、`std`
 /// （forward の `f32` downcast 済み記録値 `out_value`）も再利用せず
-/// `mean`／`sq_acc` から `f64` で改めて `sqrt` する——`var_vjp` の
+/// `mean`／`sq_acc` から `f64` で改めて `sqrt` する。`var_vjp` の
 /// `2(x_i − mean) / denom` を `f32` へ downcast してから `0.5 / std`
-/// （`Var::sqrt` の VJP）を掛ける合成では、`2(x_i − mean) / denom`
-/// 自体が `f32` の範囲を超えて overflow しうる（`std` は最終的に
-/// 有限でも、途中の `var` の勾配項は無限大になりうるため。
-/// codex-review P2 指摘）。本関数は `(x_i − mean)` と `denom · std` の
-/// 除算を最後まで `f64` に保つことでこれを回避する。`std == 0`
-/// （縮約対象が全て同値の定数列）の要素は PyTorch `std_backward`
-/// （`FunctionsManual.cpp`）の
-/// `masked_fill_(result == 0, 0)` と同じ規約でゼロ勾配へ明示的に
-/// マスクする（`0.0 / 0.0` の `NaN` を伝播させない。判定は forward
-/// が実際に返す `f32` 丸め後の値と同じ丸めで行う）。これは
-/// `Var::var(..).sqrt()`（新規 `Op` を追加しない合成）を使った場合の
-/// 挙動——`Var::sqrt` の `y == 0` 規約により `0.0 / 0.0 = NaN` を
-/// 返す——とは意図的に異なる（`Var::std` の doc「数値規約」参照。
-/// codex-review 指摘。PR #1826 レビュー是正）。
+/// （`Var::sqrt` の VJP）を掛ける合成では、`2(x_i − mean) / denom` 自体が `f32` の
+/// 範囲を超えて overflow しうる（`std` は最終的に有限でも、途中の `var` の勾配項は
+/// 無限大になりうるため）。本関数は `(x_i − mean)` と `denom · std` の除算を最後まで
+/// `f64` に保つことでこれを回避する。`std == 0`（縮約対象が全て同値の定数列）の
+/// 要素は PyTorch `std_backward`（`FunctionsManual.cpp`）の
+/// `masked_fill_(result == 0, 0)` と同じ規約でゼロ勾配へ明示的にマスクする
+/// （`0.0 / 0.0` の `NaN` を伝播させない。判定は forward が実際に返す `f32` 丸め後の
+/// 値と同じ丸めで行う）。これは `Var::var(..).sqrt()`（新規 `Op` を追加しない合成）を
+/// 使った場合の挙動（`Var::sqrt` の `y == 0` 規約により `0.0 / 0.0 = NaN` を返す）とは
+/// 意図的に異なる（`Var::std` の doc「数値規約」参照）。
 ///
-/// **事前条件（呼び出し元が満たす。イシュー #2288）**: [`var_vjp`]
-/// と同じ（forward 側 `Var::std` の `var_std_out_shape_checked` で
-/// 確保前検証済み。forward が拒否する shape は backward にも到達
-/// しない）。
+/// **事前条件（呼び出し元が満たす）**: [`var_vjp`] と同じ（forward 側 `Var::std` の
+/// `var_std_out_shape_checked` で確保前検証済み。forward が拒否する shape は
+/// backward にも到達しない）。
 pub(crate) fn std_vjp(
     input: &Tensor<f32>,
     dim: Option<usize>,
@@ -8431,12 +8241,10 @@ pub(crate) fn std_vjp(
             }
             let std = (sq_acc / denom).sqrt();
             // PyTorch `std_backward`（FunctionsManual.cpp）は forward の
-            // `f32` 出力 `result` が 0 の要素を `masked_fill_(result == 0,
-            // 0)` で明示的にゼロ勾配へ落としてから `var_backward` へ渡す
-            // （`0 / 0` の NaN 伝播を避ける）。ここでは `std` を 1 回
-            // `f32` へ downcast した値（forward が実際に返す `result` と
-            // 同じ丸め）で判定し、同じ規約に揃える（codex-review 指摘。
-            // PR #1826 レビュー是正）。
+            // `f32` 出力 `result` が 0 の要素を `masked_fill_(result == 0, 0)` で
+            // 明示的にゼロ勾配へ落としてから `var_backward` へ渡す（`0 / 0` の NaN
+            // 伝播を避ける）。ここでは `std` を 1 回 `f32` へ downcast した値
+            // （forward が実際に返す `result` と同じ丸め）で判定し、同じ規約に揃える。
             let std_is_zero = (std as f32) == 0.0;
             let out_idx = o * inner + i;
             let g_val = g_data.get(out_idx).copied().unwrap_or_else(|| {
@@ -8461,27 +8269,23 @@ pub(crate) fn std_vjp(
     build_tensor(out, &shape)
 }
 
-/// `Op::VectorNorm`（`Var::norm_l1`／`norm_l2`）の VJP（イシュー
-/// #1723）。[`var_vjp`] と同じ 3 段走査。
+/// `Op::VectorNorm`（`Var::norm_l1`／`norm_l2`）の VJP。
+/// [`var_vjp`] と同じ 3 段走査。
 ///
-/// - `L1`: `da_i = g · sign(x_i)`（`sign(0) = 0`。`ScalarUnaryOp::Abs`
-///   の劣勾配規約〈`eval::scalar`〉と同じ）。総和のみのため `f64`
-///   縮約は不要。
-/// - `L2`: `‖x‖` を `input` から改めて `f64` で再計算し
-///   （`matrix_norm_vjp` の Fro ノルムと同じ理由）、`da_i = g · x_i /
-///   ‖x‖`。`‖x‖ == 0` の出力要素は勾配 0、`‖x‖` が `NaN`（入力に `NaN`
-///   を含む）の場合は明示的に `NaN` を伝播する（`matrix_norm_vjp` の
-///   NaN／ゼロ分岐構造を踏襲。`norm > 0.0` は NaN に対して常に偽になる
-///   ため、この分岐がないと NaN が黙って 0 として扱われ数値異常が
-///   隠れる）。
+/// - `L1`: `da_i = g · sign(x_i)`（`sign(0) = 0`。`ScalarUnaryOp::Abs` の劣勾配規約
+///   〈`eval::scalar`〉と同じ）。総和のみのため `f64` 縮約は不要。
+/// - `L2`: `‖x‖` を `input` から改めて `f64` で再計算し（`matrix_norm_vjp` の Fro
+///   ノルムと同じ理由）、`da_i = g · x_i / ‖x‖`。`‖x‖ == 0` の出力要素は勾配 0、
+///   `‖x‖` が `NaN`（入力に `NaN` を含む）の場合は明示的に `NaN` を伝播する
+///   （`norm > 0.0` は NaN に対して常に偽になるため、この分岐がないと NaN が黙って
+///   0 として扱われ数値異常が隠れる）。
 ///
-/// **事前条件（呼び出し元が満たす）**: 本関数は backward パスでのみ
-/// 呼ばれ、`input`（forward の `x`）・`g`（forward の出力 `out_shape`
-/// と同じ shape を持つ上流勾配）はいずれも forward 側（`Var::norm`）の
-/// `checked_bytes_for::<f32>` による確保前検証を経て構築済みの
-/// テンソルであるため、本関数を新たに検査する必要はない（forward が
-/// 拒否する shape は tape に push されないため backward にも到達しない。
-/// `logsumexp_vjp` と同型の契約。イシュー #2287）。
+/// **事前条件（呼び出し元が満たす）**: 本関数は backward パスでのみ呼ばれ、
+/// `input`（forward の `x`）・`g`（forward の出力 `out_shape` と同じ shape を持つ
+/// 上流勾配）は forward 側（`Var::norm`）の `checked_bytes_for::<f32>` による
+/// 確保前検証を経て構築済みのテンソルであるため、本関数を新たに検査する必要は
+/// ない（forward が拒否する shape は tape に push されないため backward にも
+/// 到達しない。`logsumexp_vjp` と同型の契約）。
 pub(crate) fn vector_norm_vjp(
     input: &Tensor<f32>,
     ord: VectorNormOrd,
@@ -8627,8 +8431,8 @@ pub(crate) fn logsumexp_lane_masks(input: &Tensor<f32>, dim: Option<usize>) -> L
 #[path = "grad_lane_masks_tests.rs"]
 mod lane_masks_tests;
 
-/// `Op::LogSumExp`（`crate::reduce_ops::logsumexp`）の VJP（イシュー
-/// #2147）。[`var_vjp`] と同じ 3 段走査で `input` から `y`（forward の
+/// `Op::LogSumExp`（`crate::reduce_ops::logsumexp`）の VJP。
+/// [`var_vjp`] と同じ 3 段走査で `input` から `y`（forward の
 /// `eval::logsumexp_along` と同じ `f64` アルゴリズム）を改めて計算し、
 /// `dx_i = g · exp(x_i − y)` を `f64` で計算してから 1 回だけ `f32` へ
 /// downcast する。`y == -inf`（縮約対象が全て `-inf`）の lane は勾配を
@@ -8638,16 +8442,14 @@ mod lane_masks_tests;
 /// 場合は `x_i − y` が全要素で `NaN` になるため `exp` 経由でそのまま
 /// 伝播する。
 ///
-/// **事前条件（呼び出し元が満たす）**: `dense_vec(input)`・
-/// `dense_vec(g)`・`vec![0f32; data.len()]` はいずれも無検査で
-/// `input`／`g` の shape 相応のサイズを確保する。本関数は backward
-/// パスでのみ呼ばれ、`input`（forward の `x`）・`g`（forward の出力
-/// `out_shape` と同じ shape を持つ上流勾配）はいずれも forward 側
-/// （`crate::reduce_ops::logsumexp`）の `checked_bytes_for::<f32>` に
-/// よる確保前検証を経て構築済みのテンソルであるため、本関数を新たに
-/// 検査する必要はない（forward が拒否する shape は tape に push
-/// されないため backward にも到達しない。codex-review 指摘の確認・
-/// イシュー #2147・PR #2263）。
+/// **事前条件（呼び出し元が満たす）**: `dense_vec(input)`・`dense_vec(g)`・
+/// `vec![0f32; data.len()]` はいずれも無検査で `input`／`g` の shape 相応の
+/// サイズを確保する。本関数は backward パスでのみ呼ばれ、`input`（forward の
+/// `x`）・`g`（forward の出力 `out_shape` と同じ shape を持つ上流勾配）は
+/// forward 側（`crate::reduce_ops::logsumexp`）の `checked_bytes_for::<f32>` による
+/// 確保前検証を経て構築済みのテンソルであるため、本関数を新たに検査する必要は
+/// ない（forward が拒否する shape は tape に push されないため backward にも
+/// 到達しない）。
 pub(crate) fn logsumexp_vjp(
     input: &Tensor<f32>,
     dim: Option<usize>,
@@ -8673,13 +8475,11 @@ pub(crate) fn logsumexp_vjp(
                 m = eval::nan_propagating_max_f64(m, data[src] as f64);
             }
             // `m` が `+inf`（縮約対象に `+inf` を含む）の場合、通常の
-            // `shift → exp → sum → ln` 経路は `exp(x_i − y) =
-            // exp(inf − inf) = exp(NaN) = NaN` を +inf 要素の勾配に
-            // 生む（forward の `y` 自体は `+inf` で正しいが VJP が
-            // 壊れる）。この lane は softmax の極限（最大要素へ勾配が
-            // 集中し、同点の +inf 要素間では均等分配）として扱い、
-            // +inf 要素へ上流勾配を均等分配・有限要素は 0 とする分岐
-            // で特別扱いする（codex-review 指摘・イシュー #2147）。
+            // `shift → exp → sum → ln` 経路は `exp(x_i − y) = exp(inf − inf) = NaN` を
+            // +inf 要素の勾配に生む（forward の `y` 自体は `+inf` で正しいが VJP が
+            // 壊れる）。この lane は softmax の極限（最大要素へ勾配が集中し、同点の
+            // +inf 要素間では均等分配）として扱い、+inf 要素へ上流勾配を均等分配・
+            // 有限要素は 0 とする分岐で特別扱いする。
             let y_is_pos_inf = m == f64::INFINITY;
             let shift = if m.is_finite() { m } else { 0.0 };
             let y = if y_is_pos_inf {
@@ -8734,34 +8534,29 @@ pub(crate) fn logsumexp_vjp(
     build_tensor(out, &shape)
 }
 
-/// `Op::PNorm`（`crate::reduce_ops::norm_p`）の VJP（イシュー #2147）。
+/// `Op::PNorm`（`crate::reduce_ops::norm_p`）の VJP。
 /// [`var_vjp`] と同じ 3 段走査で `input` から `norm`（forward の
-/// `eval::vector_norm_p_along` と同じ `f64` のスケール形アルゴリズム）
-/// を改めて計算し、`dx_i = g · sign(x_i) · (|x_i| / norm)^(p−1)` を
-/// 比の形（`norm^(p−1)` を直接求めず overflow を避ける）で `f64`
-/// 計算してから 1 回だけ `f32` へ downcast する。`norm == 0` の lane・
-/// `x_i == 0` の要素（`p < 1` で `0^(負)` が `inf` になるのを防ぐ劣勾配
-/// の選択）は勾配 0、`norm` が `NaN`（入力に `NaN` を含む）の場合は
-/// `NaN` を伝播する（`vector_norm_vjp` の L2 分岐と同じマスク構造。
+/// `eval::vector_norm_p_along` と同じ `f64` のスケール形アルゴリズム）を改めて
+/// 計算し、`dx_i = g · sign(x_i) · (|x_i| / norm)^(p−1)` を比の形（`norm^(p−1)` を
+/// 直接求めず overflow を避ける）で `f64` 計算してから 1 回だけ `f32` へ
+/// downcast する。`norm == 0` の lane・`x_i == 0` の要素（`p < 1` で `0^(負)` が
+/// `inf` になるのを防ぐ劣勾配の選択）は勾配 0、`norm` が `NaN`（入力に `NaN` を
+/// 含む）の場合は `NaN` を伝播する（`vector_norm_vjp` の L2 分岐と同じマスク構造。
 /// `docs/autodiff-reduce-ops-decision.md` §2.5 参照）。
 ///
-/// **`norm` が `+inf` になる 2 経路の区別（Cursor Bugbot・Codex 指摘。
-/// イシュー #2147）**: (1) 入力に実際の `±inf` 要素を含む場合
-/// （`mx.is_infinite()`）は `±inf` 要素へ符号付きで上流勾配を均等分配
-/// し有限要素を `0` とする。(2) `p` が極小・有効要素数が多い等で
-/// 有限入力でも `mx · acc.powf(1/p)` が `f64` の範囲を超えて
-/// オーバーフローする場合（`acc` 自体は `[0, axis_len]` に収まり常に
-/// 有限）は、`norm` を経由せず `acc` の対数域で
+/// **`norm` が `+inf` になる 2 経路の区別**: (1) 入力に実際の `±inf` 要素を含む場合
+/// （`mx.is_infinite()`）は `±inf` 要素へ符号付きで上流勾配を均等分配し、有限要素を
+/// `0` とする。(2) `p` が極小・有効要素数が多い等で有限入力でも
+/// `mx · acc.powf(1/p)` が `f64` の範囲を超えてオーバーフローする場合（`acc` 自体は
+/// `[0, axis_len]` に収まり常に有限）は、`norm` を経由せず `acc` の対数域で
 /// `dx_i = g · sign(x_i) · ratio_i^(p-1) · acc^((1-p)/p)` を計算する。
-/// 2 経路を混同すると、(2) を (1) の分岐で扱ってしまい `±inf` 要素が
-/// 実際には存在しないまま `inf_count == 0` の 0 除算相当となって
-/// 有限入力の勾配を黙って全要素 `0` にしてしまう欠陥があった。
+/// 2 経路を混同すると (2) が (1) の分岐に入り、`±inf` 要素が無いまま
+/// `inf_count == 0` の 0 除算相当となって有限入力の勾配が全要素 `0` になる。
 ///
-/// **事前条件（呼び出し元が満たす）**: [`logsumexp_vjp`] と同じ理由
-/// （同関数 doc「事前条件」参照）で、`input`／`g` は forward
-/// （`crate::reduce_ops::norm_p`）の `checked_bytes_for::<f32>` による
-/// 確保前検証を経て構築済みであるため、本関数を新たに検査する必要は
-/// ない（codex-review 指摘の確認・イシュー #2147・PR #2263）。
+/// **事前条件（呼び出し元が満たす）**: [`logsumexp_vjp`] と同じ理由（同関数 doc
+/// 「事前条件」参照）で、`input`／`g` は forward（`crate::reduce_ops::norm_p`）の
+/// `checked_bytes_for::<f32>` による確保前検証を経て構築済みであるため、本関数を
+/// 新たに検査する必要はない。
 pub(crate) fn pnorm_vjp(
     input: &Tensor<f32>,
     p: f32,
@@ -8788,21 +8583,15 @@ pub(crate) fn pnorm_vjp(
                 let src = (o * axis_len + a) * inner + i;
                 mx = eval::nan_propagating_max_f64(mx, (data[src] as f64).abs());
             }
-            // `mx`（縮約対象の絶対値の max）が `+inf` になるのは、実際に
-            // `±inf` 要素が含まれる場合のみ（有限要素の絶対値の max は
-            // 必ず有限）。一方 `norm = mx · acc.powf(1/p)` は `acc`
-            // （`Σ (|x_i|/mx)^p`。各項は `[0, 1]` のため `acc` 自体は常に
-            // 有限で `axis_len` 以下）を `1/p` 乗する過程で、`p` が極小
-            // （例 `p≈0.01`）かつ有効要素数が多いと有限入力でも `f64` の
-            // 範囲を超えてオーバーフローしうる。「入力に `±inf` を含む」
-            // 判定を `norm.is_infinite()` で行うと、この有限入力の
-            // オーバーフロー lane も同じ分岐に混入し、`±inf` 要素が
-            // 実際には存在しないため `inf_count == 0` の 0 除算相当と
-            // なって勾配を黙って全要素 0 にしてしまう（debug build では
-            // `debug_assert!` で panic）。判定は `mx.is_infinite()` に
-            // 分離し、有限入力のオーバーフローは `acc` を経由した
-            // log-domain 計算で扱う（Cursor Bugbot・Codex 指摘。
-            // イシュー #2147）。
+            // `mx`（縮約対象の絶対値の max）が `+inf` になるのは実際に `±inf` 要素が
+            // 含まれる場合のみ。一方 `norm = mx · acc.powf(1/p)` は、`p` が極小
+            // （例 `p≈0.01`）かつ有効要素数が多いと有限入力でも `f64` の範囲を超えて
+            // オーバーフローしうる（`acc = Σ (|x_i|/mx)^p` は常に有限で `axis_len` 以下）。
+            // 「入力に `±inf` を含む」判定を `norm.is_infinite()` で行うと、この有限入力の
+            // オーバーフロー lane も同じ分岐に混入し、`inf_count == 0` の 0 除算相当で
+            // 勾配が全要素 0 になる（debug build では `debug_assert!` で panic）。
+            // 判定は `mx.is_infinite()` に分離し、有限入力のオーバーフローは `acc` を
+            // 経由した log-domain 計算で扱う。
             let input_has_inf = mx.is_infinite();
             let (norm, acc) = if mx.is_nan() {
                 (f64::NAN, 0.0)
@@ -8827,12 +8616,10 @@ pub(crate) fn pnorm_vjp(
                 );
                 0.0
             }) as f64;
-            // 入力に実際に `±inf` 要素を含む場合、通常の
-            // `ratio = |x_i| / norm` は `±inf の要素` で `inf/inf = NaN`
-            // を生む（`logsumexp_vjp` の `+inf` 分岐と同じ構造の欠陥。
-            // codex-review 指摘・イシュー #2147）。この lane は
-            // `logsumexp_vjp` と同じ極限的な扱いとし、`±inf` 要素へ
-            // 符号付きで上流勾配を均等分配し、有限要素は 0 とする。
+            // 入力に実際に `±inf` 要素を含む場合、通常の `ratio = |x_i| / norm` は
+            // `±inf` の要素で `inf/inf = NaN` を生む（`logsumexp_vjp` の `+inf` 分岐と
+            // 同じ構造）。この lane は `logsumexp_vjp` と同じ極限的な扱いとし、
+            // `±inf` 要素へ符号付きで上流勾配を均等分配し、有限要素は 0 とする。
             if input_has_inf {
                 let inf_count = (0..axis_len)
                     .filter(|&a| (data[(o * axis_len + a) * inner + i] as f64).is_infinite())
@@ -9177,9 +8964,8 @@ pub(crate) fn cosine_embedding_loss_vjp(
             m2 += b * b;
             dot += a * b;
         }
-        // forward（`eval::cosine_embedding_loss_forward`）と同じ理由で
-        // 各ノルムを先に `sqrt` してから乗じる（`(m1 * m2).sqrt()` の
-        // 中間積 overflow を避ける。codex-review 指摘・PR #2286）。
+        // forward（`eval::cosine_embedding_loss_forward`）と同じ理由で各ノルムを先に
+        // `sqrt` してから乗じる（`(m1 * m2).sqrt()` の中間積 overflow を避ける）。
         let denom = m1.sqrt() * m2.sqrt();
         let cos = dot / denom;
         let y_i = y_v as f64;
@@ -9291,10 +9077,9 @@ pub(crate) fn triplet_margin_loss_vjp(
             &params,
         );
         // `neg_distance()` は分岐で `d_an`／`d_pn` を選ぶ（係数付き和
-        // `an_coeff·d_an + (1−an_coeff)·d_pn` だと `swap` 有効時に
-        // 一方が `inf`・係数が丁度 `0.0` でも `0.0 * inf = NaN` になる
-        // ため。forward〈`eval::triplet_margin_loss_forward`〉と同じ
-        // 判定にする。codex-review 指摘・PR #2286）。
+        // `an_coeff·d_an + (1−an_coeff)·d_pn` だと `swap` 有効時に一方が `inf`・係数が
+        // 丁度 `0.0` でも `0.0 * inf = NaN` になるため。forward
+        // 〈`eval::triplet_margin_loss_forward`〉と同じ判定にする）。
         let d_neg = stats.neg_distance();
         let hinge_active = stats.d_ap - d_neg + margin >= 0.0;
         if !hinge_active {
@@ -9603,13 +9388,10 @@ fn ctc_loss_vjp(
             let mut lcab = vec![f64::NEG_INFINITY; c];
             for s in 0..l_prime {
                 let k = ext[s] as usize;
-                // `alpha[t][s]` が到達不能（`-inf`）なら、`beta[t][s]`
-                // が `+inf` の emission に汚染されて `+inf` になって
-                // いても `lcab` への寄与は `-inf`（このクラスへの寄与
-                // なし）のまま維持する必要がある（`eval::
-                // ctc_add_emission` と同じ「`-inf` は加算相手を問わず
-                // 支配する」規約。素朴な `+` だと `-inf + inf = NaN`
-                // になる。イシュー #2168 codex-review 指摘の類型）。
+                // `alpha[t][s]` が到達不能（`-inf`）なら、`beta[t][s]` が `+inf` の
+                // emission に汚染されていても `lcab` への寄与は `-inf` のまま維持する
+                // （`eval::ctc_add_emission` と同じ「`-inf` は加算相手を問わず支配する」
+                // 規約。素朴な `+` だと `-inf + inf = NaN`）。
                 let v = eval::ctc_add_emission(alpha[t][s], beta[t][s]);
                 lcab[k] = eval::log_add_exp_f64(lcab[k], v);
             }
@@ -9656,12 +9438,10 @@ pub(crate) fn cross_entropy_loss_with_options_vjp(
 ) -> Tensor<f32> {
     let shape = logits.shape().to_vec();
     // 要素数ゼロ（shape のいずれかの次元が 0）のとき、`shape[..class_dim]`／
-    // `shape[class_dim+1..]` の部分積は数学的には無関係な次元（例:
-    // `usize::MAX`）を含みうり部分積単体で usize オーバーフローしうる
-    // （`eval::cross_entropy_loss_with_options_forward`・`softmax_along`
-    // と同型のガード。codex-review 指摘・PR #2283）。要素数 0 なら
-    // 勾配も要素なしの同 shape テンソルとして返す（forward が損失
-    // 0.0 を返すため勾配も寄与しない）。
+    // `shape[class_dim+1..]` の部分積は無関係な次元（例: `usize::MAX`）を含みうり、
+    // 部分積単体で usize オーバーフローしうる（`eval::cross_entropy_loss_with_options_
+    // forward`・`softmax_along` と同型のガード）。要素数 0 なら勾配も要素なしの
+    // 同 shape テンソルとして返す（forward が損失 0.0 を返すため勾配も寄与しない）。
     if shape.contains(&0) {
         return build_tensor(Vec::new(), &shape);
     }
@@ -9706,25 +9486,21 @@ pub(crate) fn cross_entropy_loss_with_options_vjp(
     // すべて 0 の勾配テンソルを返す（`eval::cross_entropy_loss_with_
     // options_forward` の「全クラス 0」契約と対）。
     //
-    // これは `denom_w == 0`（target クラスの重み和 `W` のみが 0）とは
-    // 区別する。後者は他クラスの重みが非ゼロであれば `term2`
-    // （smoothing 項）が正当に非ゼロ寄与を持つため、`Sum` はそれを
-    // そのまま反映する必要がある（`denom_w == 0` 一律で勾配 0 に
-    // 潰すと smoothing 項由来の勾配を誤って消してしまう。
-    // codex-review 指摘・PR #2283）。
+    // これは `denom_w == 0`（target クラスの重み和 `W` のみが 0）とは区別する。
+    // 後者は他クラスの重みが非ゼロであれば `term2`（smoothing 項）が正当に非ゼロ
+    // 寄与を持つため、`Sum` はそれをそのまま反映する必要がある（`denom_w == 0` 一律で
+    // 勾配 0 に潰すと smoothing 項由来の勾配を誤って消してしまう）。
     if total_weight_all_classes == 0.0 {
         return build_tensor(vec![0f32; logits.numel()], &shape);
     }
 
     // `Mean` は `W`（`denom_w`）による正規化が本質的なため、`W == 0`
     // は forward が損失 0.0（doc §2.2「Mean 専用の W == 0 契約」）を
-    // 返すのと対で勾配も 0 にする。ここも `s = 0.0` を経由して後続
-    // ループへ進めると、`p_c`（`logits` 由来）に `NaN`／`inf` が
-    // 含まれる場合 `0.0 * NaN = NaN` へ汚染されうるため（`total_
-    // weight_all_classes == 0` の早期 return と同型の問題）、`s` を
-    // 経由せず即座に要素すべて 0 の勾配テンソルを返す（advisor
-    // レビュー指摘・PR #2283）。`Sum` は `denom_w` に正規化を依存
-    // しないため下の通常経路で `term2`（smoothing 項）の非ゼロ寄与を
+    // 返すのと対で勾配も 0 にする。ここも `s = 0.0` を経由して後続ループへ進めると、
+    // `p_c`（`logits` 由来）に `NaN`／`inf` が含まれる場合 `0.0 * NaN = NaN` へ
+    // 汚染されうるため（`total_weight_all_classes == 0` の早期 return と同型の問題）、
+    // `s` を経由せず即座に要素すべて 0 の勾配テンソルを返す。`Sum` は `denom_w` に
+    // 正規化を依存しないため下の通常経路で `term2`（smoothing 項）の非ゼロ寄与を
     // 正しく反映する。
     if reduction == Reduction::Mean && denom_w == 0.0 {
         return build_tensor(vec![0f32; logits.numel()], &shape);
@@ -9772,12 +9548,11 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
     use super::*;
     use fandhe_ai_tensor_core::Tensor;
 
-    // codex-review 指摘（PR #2283）の回帰検証: forward 側
-    // （`eval::cross_entropy_loss_with_options_forward`）と同型の
-    // 部分積オーバーフローが vjp 側にも存在した（`shape[..class_dim]`／
-    // `shape[class_dim+1..]` の部分積が `checked_numel` の吸収を経由
-    // しないため）。冒頭の空 shape 早期 return で panic せず、要素数
-    // 0 の勾配テンソルを返すことを確認する。
+    // 回帰検証: forward 側（`eval::cross_entropy_loss_with_options_forward`）と
+    // 同型の部分積オーバーフローが vjp 側にもある（`shape[..class_dim]`／
+    // `shape[class_dim+1..]` の部分積が `checked_numel` の吸収を経由しないため）。
+    // 冒頭の空 shape 早期 return で panic せず、要素数 0 の勾配テンソルを返すことを
+    // 確認する。
     #[test]
     fn cross_entropy_loss_with_options_vjp_empty_tensor_with_overflow_prone_shape_does_not_panic() {
         let shape = [0usize, 1, usize::MAX, usize::MAX];
@@ -9800,12 +9575,11 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
         assert_eq!(out.numel(), 0);
     }
 
-    // codex-review 指摘（PR #2283）の回帰検証: `Mean` で非 ignore
-    // サンプルの重み和 `denom_w` が 0（全クラスの `class_weight` が 0）
-    // の場合、`s = g/denom_w` を経由すると `s = 0` になるものの、
-    // 後続ループで `logits` の `NaN` と乗算されると `0 * NaN = NaN`
-    // となり勾配が NaN 化しうる。`denom_w == 0` を検知した時点で
-    // 同 shape のゼロ勾配を早期 return することを確認する。
+    // 回帰検証: `Mean` で非 ignore サンプルの重み和 `denom_w` が 0（全クラスの
+    // `class_weight` が 0）の場合、`s = g/denom_w` を経由すると `s = 0` になるものの、
+    // 後続ループで `logits` の `NaN` と乗算されると `0 * NaN = NaN` となり勾配が
+    // NaN 化しうる。`denom_w == 0` を検知した時点で同 shape のゼロ勾配を早期
+    // return することを確認する。
     #[test]
     fn cross_entropy_loss_with_options_vjp_zero_denom_w_with_nan_logits_returns_zero_grad() {
         // shape [1, 2]（1 サンプル・2 クラス）。全クラスの重みを 0 に
@@ -9837,14 +9611,12 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
         );
     }
 
-    // codex-review 指摘（PR #2283）の回帰検証: 上記テストと同条件
-    // （全クラス `class_weight` 0・`logits` に `NaN` 混入）を `Sum`
-    // reduction で確認する。修正前は `denom_w == 0` の早期 return が
-    // `Mean` にしか適用されておらず、`Sum` は `s = g` を経由して
-    // `term1 = (1-eps)*w_t*(p_c-delta)` の `w_t == 0` と `p_c`（`NaN`
-    // 混入の softmax 由来）の乗算で `0 * NaN = NaN` となり勾配が NaN
-    // 化していた（`docs/autodiff-loss-ops-decision.md` §2.2 の
-    // 「W == 0 は損失 0.0・勾配 0」契約に違反）。
+    // 回帰検証: 上記テストと同条件（全クラス `class_weight` 0・`logits` に `NaN` 混入）
+    // を `Sum` reduction で確認する。`Sum` が `s = g` を経由すると `term1 =
+    // (1-eps)*w_t*(p_c-delta)` の `w_t == 0` と `p_c`（`NaN` 混入の softmax 由来）の
+    // 乗算で `0 * NaN = NaN` となり、`docs/autodiff-loss-ops-decision.md` §2.2 の
+    // 「W == 0 は損失 0.0・勾配 0」契約に違反する。全クラス 0 は
+    // `total_weight_all_classes == 0` の早期 return で `Sum` でもゼロ勾配になる。
     #[test]
     fn cross_entropy_loss_with_options_vjp_sum_reduction_zero_denom_w_with_nan_logits_returns_zero_grad()
      {
@@ -9875,15 +9647,12 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
         );
     }
 
-    // codex-review 指摘（PR #2283）の回帰検証:
-    // `eval::cross_entropy_loss_with_options_forward` 側の同名テスト
-    // （`..._sum_reduction_zero_target_weight_nonzero_other_class_
-    // weight_keeps_smoothing_term`）と対になる勾配側の検証。
-    // `class_weight = [0, 1]`・正解クラス 0（`w_t == 0`）・他クラス
-    // （クラス 1）は重み非ゼロのため `Σ_c w_c == 1 != 0`（全クラス 0
-    // の度外れケースには該当しない）。`Sum` は `denom_w == 0` でも
-    // `s = g` を経由し、`term2`（smoothing 項）の非ゼロ寄与を
-    // 正しく残すことを確認する。
+    // 回帰検証: `eval::cross_entropy_loss_with_options_forward` 側の同名テスト
+    // （`..._sum_reduction_zero_target_weight_nonzero_other_class_weight_keeps_
+    // smoothing_term`）と対になる勾配側の検証。
+    // `class_weight = [0, 1]`・正解クラス 0（`w_t == 0`）・他クラス（クラス 1）は
+    // 重み非ゼロのため `Σ_c w_c == 1 != 0`。`Sum` は `denom_w == 0` でも `s = g` を
+    // 経由し、`term2`（smoothing 項）の非ゼロ寄与を正しく残すことを確認する。
     //
     // 手計算（`logits = [0, 0]` → `p = [0.5, 0.5]`・
     // `total_weight_all_classes = 1`・`eps = 0.2`・`g = 1.0`）:
@@ -9926,13 +9695,10 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
         );
     }
 
-    // advisor レビュー指摘（PR #2283）の回帰検証: `class_weight =
-    // [0, 1]`・target 0（`W == 0`）・`Σ_c w_c == 1 != 0`（全クラス 0
-    // には該当しない）のケースで `logits` に `NaN` が混入する場合。
-    // `Mean` は `denom_w == 0` を検知した時点で `s` を経由せず即座に
-    // ゼロ勾配を返す実装（`s = 0.0` を経由すると `p_c` の `NaN` との
-    // 乗算で `0.0 * NaN = NaN` へ汚染されるため）であることを確認
-    // する。
+    // 回帰検証: `class_weight = [0, 1]`・target 0（`W == 0`）・`Σ_c w_c == 1 != 0`
+    // のケースで `logits` に `NaN` が混入する場合。`Mean` は `denom_w == 0` を検知
+    // した時点で `s` を経由せず即座にゼロ勾配を返す（`s = 0.0` を経由すると `p_c` の
+    // `NaN` との乗算で `0.0 * NaN = NaN` へ汚染されるため）ことを確認する。
     #[test]
     fn cross_entropy_loss_with_options_vjp_mean_reduction_zero_target_weight_nonzero_other_class_weight_with_nan_logits_returns_zero_grad_not_nan()
      {
@@ -10061,9 +9827,9 @@ fn nll_loss_vjp(
 }
 
 /// `kl_div_loss_vjp`（ホスト参照実装）と融合カーネル経路（`vjp()` の
-/// `Op::KlDivLoss` 分岐。イシュー #1738）の双方が使う `scale` 算出の
+/// `Op::KlDivLoss` 分岐）の双方が使う `scale` 算出の
 /// 共有ロジック: `dInput = scale·kl_div_elem_grad_input(..)`（`Mean` は
-/// `g/n`、`Sum` は `g`。`bce_loss_scale`〈PR #1848・イシュー #1737〉と
+/// `g/n`、`Sum` は `g`。`bce_loss_scale` と
 /// 同型・同式）。`BackendOps::kl_div_loss_backward` の呼び出し元が
 /// このスケールを事前計算して渡す契約（`backend_ops.rs` doc 参照）。
 fn kl_div_loss_scale(g_value: f32, n: usize, reduction: Reduction) -> f32 {
@@ -10114,39 +9880,26 @@ fn kl_div_loss_vjp(
 
 #[cfg(test)]
 mod tests {
-    //! 受け入れ条件「各演算の解析勾配が数値微分と一致する」の直接検証。
+    //! 各演算の解析勾配が数値微分と一致することの直接検証。
     //!
-    //! 各演算について、固定の重みテンソル `s`（forward 出力と同じ
-    //! shape）によるスカラー射影 `L(x) = Σ (op(x) ⊙ s)` を定義し、
-    //! 解析側（`vjp` 経由）と数値側（中央差分。f64 で集計）を突合する。
-    //! `Tape`/`Var` を経由せず `eval.rs` の値計算を直接叩くため、
-    //! `Tape::backward`（#18）が未実装でも検証できる。
+    //! 固定の重みテンソル `s`（forward 出力と同じ shape）によるスカラー射影
+    //! `L(x) = Σ (op(x) ⊙ s)` を定義し、解析側（`vjp` 経由）と数値側（中央差分。
+    //! f64 で集計）を突合する。`Tape`/`Var` を経由せず `eval.rs` の値計算を直接叩く。
     //!
-    //! **判定基準**: 要素ごとに「相対誤差
-    //! `|ad − num| / max(|ad|, |num|, τ)` が 1e-2 以下」または
-    //! 「絶対誤差が 1e-3 以下」（`h = 1e-3`・`τ = 1e-4`）。PoC-v2-2 の
-    //! 1e-4 は f64 前提（`torch.autograd.gradcheck` と同じ理由で f64
-    //! 必須と PoC 自身が明記）だが、本実装は f32 のため中央差分の
-    //! 丸め誤差床 `≈ ε_f32 · |L| / h ≈ 1e-4` を踏まえた本イシュー
-    //! 新規の grad-check 専用閾値とする（バックエンド間数値一致判定
-    //! 〈相対 1e-3 / 絶対 1e-5〉とは別系統）。
+    //! **判定基準**: 要素ごとに「相対誤差 `|ad − num| / max(|ad|, |num|, τ)` が 1e-2
+    //! 以下」または「絶対誤差が 1e-3 以下」（`h = 1e-3`・`τ = 1e-4`）。f32 の中央差分の
+    //! 丸め誤差床 `≈ ε_f32 · |L| / h ≈ 1e-4` を踏まえた grad-check 専用閾値で、
+    //! バックエンド間数値一致判定（相対 1e-3 / 絶対 1e-5）とは別系統。
     //!
-    //! **承認記録（#223・承認済み）**: `CLAUDE.md` Conventions・
-    //! `.claude/rules/delegation-impl.md` の「テスト許容誤差の変更は
-    //! ユーザー承認必須」規定に基づく本閾値（新規 grad-check 専用
-    //! `REL_TOL`/`ABS_TOL`）の承認は完了している。
-    //! - 承認者: ユーザー／承認日: 2026-08-09
-    //! - 承認記録: <https://github.com/Fandhe-AI/fandhe-ai/issues/223#issuecomment-5230026874>
-    //! - 判断材料: 全 grad-check テストの実測誤差マージン採取で、
-    //!   最も僅差のケースでも絶対誤差側に約 3.4 倍の余裕
-    //!   （実測 `diff ≈ 2.9e-4` に対し `ABS_TOL = 1e-3`）を確認
+    //! **承認記録**: テスト許容誤差の変更はユーザー承認必須
+    //! （`.claude/rules/delegation-impl.md`）。本閾値（`REL_TOL`/`ABS_TOL`）は承認済み
+    //! <https://github.com/Fandhe-AI/fandhe-ai/issues/223#issuecomment-5230026874>。
+    //! 実測で最も僅差のケースでも絶対誤差側に約 3.4 倍の余裕（`diff ≈ 2.9e-4` に対し
+    //! `ABS_TOL = 1e-3`）がある。値（`REL_TOL`/`ABS_TOL`/`TAU`/`H`）を変更する場合は
+    //! 改めてユーザー承認が必須。
     //!
-    //! 値（`REL_TOL`/`ABS_TOL`/`TAU`/`H`）の変更が必要になった場合は
-    //! 改めてユーザー承認が必須であり、#223 系譜の新規 Issue で追跡する。
-    //!
-    //! **キンク・タイ回避**: ReLU は `|x| >= 10h` の固定入力のみ、
-    //! Max は同値タイのない固定入力のみを使う（固定値のため再生成
-    //! ガードは不要。PoC-v2-2 `grad_check.rs` と同方針）。
+    //! **キンク・タイ回避**: ReLU は `|x| >= 10h` の固定入力のみ、Max は同値タイのない
+    //! 固定入力のみを使う（固定値のため再生成ガードは不要）。
 
     use super::*;
 
@@ -10377,10 +10130,10 @@ mod tests {
         }
     }
 
-    /// イシュー #2145（§4）: `Op::ScalarUnary` の区分定数分岐は
+    /// `Op::ScalarUnary` の区分定数分岐は
     /// `vjp_elementwise_mul` を経由せずゼロテンソルを直接返すため、
     /// upstream が `inf` を含んでいても `NaN` に汚染されず有限の `0`
-    /// になることを確認する（PR #1823 の比較演算と同じ類型の回帰
+    /// になることを確認する（比較演算と同じ類型の回帰
     /// テスト）。`y * inf` を経由して `Op::Mul` の VJP が `inf` を
     /// `Op::ScalarUnary` の upstream として渡す形を作る。
     #[test]
@@ -10542,11 +10295,10 @@ mod tests {
         );
     }
 
-    // --- PR #1686 codex-review／Bugbot 指摘の回帰テスト ---
-    // （`docs/scalar-op-dispatch-design.md`「PR #1686 codex-review／Bugbot
-    // 指摘の是正」参照。以下は既存 db マスク〈a==0〉と対になる da
-    // マスク〈b==0〉・unary PowScalar の exponent==0 マスク・Div の
-    // overflow/underflow 耐性・Maximum/Minimum の NaN 規約）。
+    // --- scalar op の da/db マスク・NaN 規約の回帰テスト ---
+    // （`docs/scalar-op-dispatch-design.md` 参照。既存 db マスク〈a==0〉と対になる da
+    // マスク〈b==0〉・unary PowScalar の exponent==0 マスク・Div の overflow/underflow
+    // 耐性・Maximum/Minimum の NaN 規約）。
 
     #[test]
     fn scalar_binary_pow_da_masked_at_zero_exponent_even_when_base_is_also_zero() {
@@ -10608,10 +10360,10 @@ mod tests {
 
     #[test]
     fn scalar_binary_maximum_minimum_nan_input_yields_zero_grad_for_both_sides() {
-        // NaN 入力では IEEE 754 比較（`>`／`<`）がすべて false になり
-        // タイ分割（0.5/0.5）へ落ちていた（Bugbot 指摘）。forward が
-        // NaN を明示伝播する契約（`nan_propagating_max`/`_min`）と
-        // `Clamp` の NaN 規約に揃え、両入力の勾配をゼロにする。
+        // NaN 入力では IEEE 754 比較（`>`／`<`）がすべて false になりタイ分割
+        // （0.5/0.5）へ落ちる。forward が NaN を明示伝播する契約
+        // （`nan_propagating_max`/`_min`）と `Clamp` の NaN 規約に揃え、両入力の
+        // 勾配をゼロにする。
         let (da, db) = eval::scalar::binary_partials(ScalarBinaryOp::Maximum, f32::NAN, 1.0, 0.0);
         assert_eq!((da, db), (0.0, 0.0), "Maximum(NaN, 1.0) は勾配ゼロ");
         let (da, db) = eval::scalar::binary_partials(ScalarBinaryOp::Maximum, 1.0, f32::NAN, 0.0);
@@ -10628,10 +10380,9 @@ mod tests {
 
     #[test]
     fn scalar_unary_elu_grad_is_computed_from_input_not_rounded_forward_output() {
-        // 旧実装は forward 出力 `y = alpha * expm1(x)` から `y + alpha` で
-        // 復元していたため、`alpha` が大きく `x` が負のとき `y` が
-        // `-alpha` へ丸まり係数が `0.0` になって勾配が消失していた
-        // （PR #1686 codex-review 2 回目の指摘 P2）。
+        // forward 出力 `y = alpha * expm1(x)` から `y + alpha` で復元すると、`alpha` が
+        // 大きく `x` が負のとき `y` が `-alpha` へ丸まり係数が `0.0` になって勾配が
+        // 消失する。入力 `x` から計算した係数を使うことを確認する。
         let alpha = 1e8_f32;
         let x = -20.0_f32;
         let y = ScalarUnaryOp::Elu { alpha }.apply(x);
@@ -11150,20 +10901,15 @@ mod tests {
 
     #[test]
     fn var_comparison_backward_does_not_propagate_upstream_inf_nan() {
-        // codex-review 指摘（PR #1823）: 比較演算の VJP が upstream への
-        // 乗算（`0.0 * 係数`）経由でゼロ勾配化していると、その比較演算
-        // ノード自体への upstream（＝下流から流入する勾配）が `inf`／
-        // `NaN` を含む場合に `0.0 * inf = NaN` へ汚染される。
+        // 比較演算の VJP が upstream への乗算（`0.0 * 係数`）経由でゼロ勾配化して
+        // いると、比較演算ノードへの upstream が `inf`／`NaN` を含む場合に
+        // `0.0 * inf = NaN` へ汚染される。
         //
-        // `y = x * x.gt(c)`（`x = inf, c = 0`）で loss = sum(y) を取ると、
-        // `Op::Mul` の VJP により mask（`x.gt(c)`）自身への upstream は
-        // `x = inf` になる（`db = upstream(=1) * x_val(=inf)`）。この
-        // `inf` が `mask` ノードの `Op::ScalarBinary(Gt)` 分岐へ upstream
-        // として渡されたとき、修正前は `0.0 係数 * inf = NaN` が
-        // `x`／`c` の最終勾配へ混入していた。修正後は乗算を経由せず
-        // 直接ゼロテンソルを返すため、`x` の最終勾配は `mul` 側の寄与
-        // （`mask_val = 1.0`）のみが残り有限値のまま、`c` の最終勾配は
-        // 有限のゼロのままになる。
+        // `y = x * x.gt(c)`（`x = inf, c = 0`）で loss = sum(y) を取ると、`Op::Mul`
+        // の VJP により mask（`x.gt(c)`）自身への upstream は `x = inf` になり、
+        // `Op::ScalarBinary(Gt)` 分岐へ渡される。乗算を経由せず直接ゼロテンソルを
+        // 返すため、`x` の最終勾配は `mul` 側の寄与（`mask_val = 1.0`）のみで有限、
+        // `c` の最終勾配は有限のゼロのままになる。
         let tape = crate::tape::Tape::new_with_ops(crate::test_support::test_ops());
         let x = tape.var(&t(&[f32::INFINITY], &[1]));
         let c = tape.var(&t(&[0.0], &[1]));
@@ -11402,16 +11148,12 @@ mod tests {
         assert_eq!(dense_vec(&da), vec![0.0]);
     }
 
-    // --- イシュー #1577: elementwise_mul_mask の stride 対応 ---
-    //
-    // 新実装（`try_elementwise_mul_mask_strided` を経由する
-    // `elementwise_mul_mask`）と、旧実装をそのまま残した参照実装
-    // （`dense_vec` を zip するだけの経路）の出力を `to_bits()` で
-    // 完全一致比較する。数値的に同一の値を出す契約（bit 同一）を
-    // 直接検証する。
+    // `elementwise_mul_mask`（`try_elementwise_mul_mask_strided` 経由）と、
+    // `dense_vec` を zip するだけの参照実装の出力を `to_bits()` で完全一致比較し、
+    // 数値的に同一の値を出す契約（bit 同一）を直接検証する。
 
-    /// `dense_vec` 経由の参照実装（旧 `elementwise_mul_mask` そのもの）。
-    /// 新実装との bit 同一性を突き合わせる基準として使う。
+    /// `dense_vec` 経由の参照実装。`elementwise_mul_mask` との bit 同一性を
+    /// 突き合わせる基準。
     fn elementwise_mul_mask_reference(
         g: &Tensor<f32>,
         mask_src: &Tensor<f32>,
@@ -11599,15 +11341,13 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_bits_eq("NaN / -0.0 / subnormal", &actual, &expected);
     }
 
-    /// マイクロベンチ（`#[ignore]`。手動実行専用。
-    /// `docs/perf/lowlayer-diagnosis-2026-09-12.md` §4 の
-    /// `diag_elementwise_mask_bench` と同構成。64×256 の連続入力 と
-    /// `[256,64]→transpose2d` の非連続転置 view を 1000 回反復した
-    /// 中央値を、新実装（`elementwise_mul_mask`）・旧参照実装
-    /// （`elementwise_mul_mask_reference`。`dense_vec` zip 経路）の
-    /// 双方・連続／非連続の計 4 系列で比較する。stderr 出力のみで
-    /// assert は行わない（実測記録は `docs/perf/
-    /// train-reuse-relu-mask-stride.md`）。
+    /// マイクロベンチ（`#[ignore]`。手動実行専用。`docs/perf/
+    /// lowlayer-diagnosis-2026-09-12.md` §4 の `diag_elementwise_mask_bench` と
+    /// 同構成）。64×256 の連続入力と `[256,64]→transpose2d` の非連続転置 view を
+    /// 1000 回反復した中央値を、`elementwise_mul_mask` と参照実装
+    /// （`elementwise_mul_mask_reference`。`dense_vec` zip 経路）の双方・連続／
+    /// 非連続の計 4 系列で比較する。stderr 出力のみで assert は行わない
+    /// （実測記録は `docs/perf/train-reuse-relu-mask-stride.md`）。
     /// 実行例:
     /// `cargo test -p fandhe-ai-autodiff --release -- --ignored
     /// --nocapture mask_stride_microbench`
@@ -11644,9 +11384,8 @@ release ビルドでも検知できるよう `assert!` を使う）"
             std::hint::black_box(&out);
             non_contig_times.push(start.elapsed());
         }
-        // 旧実装（`dense_vec` zip 経路）との対照。新実装の連続経路が
-        // 旧実装の連続経路を大きく下回っていないか（退行していないか）
-        // を直接確認するための参考値。
+        // 旧参照実装（`dense_vec` zip 経路）との対照。新実装の連続経路が参照実装の
+        // 連続経路を大きく下回っていないか（退行していないか）を確認する参考値。
         let mut reference_contig_times = Vec::with_capacity(ITERS);
         for _ in 0..ITERS {
             let start = Instant::now();
@@ -12320,16 +12059,14 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_grad_close("reduce_to_shape(middle axis) dB", &db, &num_db);
     }
 
-    // --- reduce_bias_grad（イシュー #1566・PR #1659 codex-review P2 是正） ---
+    // --- reduce_bias_grad ---
 
     /// `reduce_bias_grad` が「軸 0（行）方向の bias 縮約」用の f64 経路
-    /// （`eval::reduce_bias_grad_rows`）を、**軸 1（列）方向の
-    /// broadcast bias**（`target_shape` の末尾次元が `g` の列数と
-    /// 一致しない形状。例: `g: [2, 2]` に対する `target_shape: [2, 1]`）
-    /// へ誤って適用しないことを確認する回帰テスト（codex-review 指摘。
-    /// `[2, 1]` は総要素数が `2` で `g` の列数 `2` と偶然一致するため、
-    /// 総要素数のみで判定する実装だと誤って行縮約の f64 経路へ分岐し
-    /// てしまっていた）。
+    /// （`eval::reduce_bias_grad_rows`）を、**軸 1（列）方向の broadcast bias**
+    /// （`target_shape` の末尾次元が `g` の列数と一致しない形状。例: `g: [2, 2]` に
+    /// 対する `target_shape: [2, 1]`）へ誤って適用しないことを確認する回帰テスト。
+    /// `[2, 1]` は総要素数が `2` で `g` の列数と偶然一致するため、総要素数のみで
+    /// 判定すると誤って行縮約の f64 経路へ分岐する。
     #[test]
     fn reduce_bias_grad_does_not_misapply_row_reduction_to_column_broadcast_bias() {
         // g = [[1, 2], [3, 4]]（行優先）。target_shape = [2, 1] は
@@ -12831,12 +12568,11 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(dense_vec(&dtarget), Vec::<f32>::new());
     }
 
-    /// `pred`／`target` の一方が NaN のとき、forward（`eval::huber_loss`
-    /// の `else` 分岐は `NaN − 0.5·delta = NaN`）と backward
-    /// （`eval::huber_elem_grad`）で NaN 伝播の有無が食い違わないことを
-    /// 確認する（イシュー #1739 レビュー指摘。`abs_d < delta` は NaN
-    /// 比較で常に false のため、明示チェックなしでは backward が
-    /// `copysign` 系の有限値〈±1／±delta〉を返してしまう）。
+    /// `pred`／`target` の一方が NaN のとき、forward（`eval::huber_loss` の `else`
+    /// 分岐は `NaN − 0.5·delta = NaN`）と backward（`eval::huber_elem_grad`）で
+    /// NaN 伝播の有無が食い違わないことを確認する（`abs_d < delta` は NaN 比較で
+    /// 常に false のため、明示チェックなしでは backward が `copysign` 系の有限値
+    /// 〈±1／±delta〉を返してしまう）。
     #[test]
     fn huber_loss_grad_propagates_nan() {
         let pred = t(&[f32::NAN], &[1]);
@@ -12978,12 +12714,10 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_grad_close("rmsnorm dw", &dw, &num_dw);
     }
 
-    /// イシュー #1950・PR #1995 codex-review P1 是正の回帰テスト（Linux
-    /// 実行可能。CUDA 実機不要）。`kernels_norm_backward.rs`
-    /// （レーンストライド＋butterfly 縮約）と、この
-    /// `rmsnorm_vjp_rows`（`eval::warp_reduce_f64` 経由に是正済み）が
-    /// 同一の `dot`（相殺入力での符号付き項の行内総和）を計算すること
-    /// を、codex レビュー指摘の具体的な相殺入力で直接検証する。
+    /// 回帰テスト（Linux 実行可能。CUDA 実機不要）。`kernels_norm_backward.rs`
+    /// （レーンストライド＋butterfly 縮約）と、この `rmsnorm_vjp_rows`
+    /// （`eval::warp_reduce_f64` 経由）が同一の `dot`（相殺入力での符号付き項の
+    /// 行内総和）を計算することを、具体的な相殺入力で直接検証する。
     ///
     /// `x = [1.0; 32]`・`eps = 0.0`（`rstd = 1.0`）・`w = None`・
     /// `dy = [1e20, 1.0, -1e20, 0.0, ...]`。単純な先頭からの逐次和では
@@ -12992,11 +12726,10 @@ release ビルドでも検知できるよう `assert!` を使う）"
     /// butterfly 縮約（offset 16→1）ではペアリング順序が異なるため
     /// `dot = 1.0` になる（`dy[0]=1e20` と `dy[2]=-1e20` が
     /// offset=2 の段で先に相殺し、`dy[1]=1.0` だけが生き残る）。
-    /// 是正前は `dx[1] == 1.0`（`dxhat` そのまま）・`dx[3] == 0.0`
-    /// だったが、是正後は `mean_dot = 1.0/32 = 0.03125` が伝播し
-    /// `dx[1] == 0.96875`・`dx[3] == -0.03125` になる——これは
-    /// `f32` で厳密に表現可能な値であり `assert_eq!` で bit 一致を
-    /// 検証できる。
+    /// 逐次和なら `dx[1] == 1.0`（`dxhat` そのまま）・`dx[3] == 0.0` になるところ、
+    /// butterfly 縮約では `mean_dot = 1.0/32 = 0.03125` が伝播し
+    /// `dx[1] == 0.96875`・`dx[3] == -0.03125` になる。これは `f32` で厳密に表現可能な
+    /// 値であり `assert_eq!` で bit 一致を検証できる。
     #[test]
     fn rmsnorm_grad_dot_reduction_matches_gpu_butterfly_order_on_cancelling_input() {
         let hidden = 32usize;
@@ -13085,12 +12818,10 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_grad_close("layer_norm db", &db, &num_db);
     }
 
-    /// イシュー #1950・PR #1995 codex-review P1 是正の回帰テスト（Linux
-    /// 実行可能。CUDA 実機不要）。`kernels_norm_backward.rs::
-    /// layer_norm_bwd_dx_f32` の `sum_dxhat`（相殺入力での符号付き項の
-    /// 行内総和）と、この `layer_norm_vjp_rows`（`eval::warp_reduce_f64`
-    /// 経由に是正済み）が同一の値を計算することを、codex レビュー指摘
-    /// の具体的な相殺入力で直接検証する。
+    /// 回帰テスト（Linux 実行可能。CUDA 実機不要）。`kernels_norm_backward.rs::
+    /// layer_norm_bwd_dx_f32` の `sum_dxhat`（相殺入力での符号付き項の行内総和）と、
+    /// この `layer_norm_vjp_rows`（`eval::warp_reduce_f64` 経由）が同一の値を
+    /// 計算することを、具体的な相殺入力で直接検証する。
     ///
     /// `x = [0.0; 32]`・`eps = 1.0`（`mean = 0`・`var = 0`・`rstd = 1`
     /// より `xhat = 0` を全要素で恒等に満たす）・`w = None`・
@@ -13101,10 +12832,9 @@ release ビルドでも検知できるよう `assert!` を使う）"
     /// 同じペアリング順序）。`xhat = 0` のため `dot_acc` は経路に依らず
     /// `0.0`（`mean_dot = 0`）だが、`mean_dxhat` の違いがそのまま
     /// `dx[i] = rstd * (dxhat_i - mean_dxhat - 0) = dy[i] - mean_dxhat`
-    /// へ伝播する。是正前は `dx[1] == 1.0`・`dx[3] == 0.0` だったが、
-    /// 是正後は `mean_dxhat = 1.0/32 = 0.03125` により
-    /// `dx[1] == 0.96875`・`dx[3] == -0.03125` になる（`f32` で厳密に
-    /// 表現可能）。
+    /// へ伝播する。逐次和なら `dx[1] == 1.0`・`dx[3] == 0.0` になるところ、butterfly
+    /// 縮約では `mean_dxhat = 1.0/32 = 0.03125` により `dx[1] == 0.96875`・
+    /// `dx[3] == -0.03125` になる（`f32` で厳密に表現可能）。
     #[test]
     fn layer_norm_grad_sum_dxhat_reduction_matches_gpu_butterfly_order_on_cancelling_input() {
         let hidden = 32usize;
@@ -13608,14 +13338,11 @@ release ビルドでも検知できるよう `assert!` を使う）"
 
     #[test]
     fn batch_norm_vjp_channels_zero_channel_huge_n_does_not_overflow() {
-        // `Tensor::new(vec![], &[usize::MAX, 0, 2])` のような要素数 0
-        // の有効テンソル（`c == 0`）は `n` が実データサイズと無関係に
-        // 大きくなりうる。空次元判定（`n==0||c==0||spatial==0`）より
-        // 先に `n * spatial` を計算すると、overflow checks 有効時に
-        // 本番経路で panic しうる（codex-review P1 指摘・イシュー
-        // #1732 fix ループ）。ここでは実際に overflow する
-        // `n=usize::MAX, c=0, spatial=2` を渡し、panic せず空の
-        // 勾配（`x.len()==0` に対応する `dx` は空 vec）を返すことを
+        // `Tensor::new(vec![], &[usize::MAX, 0, 2])` のような要素数 0 の有効
+        // テンソル（`c == 0`）は `n` が実データサイズと無関係に大きくなりうる。
+        // 空次元判定（`n==0||c==0||spatial==0`）より先に `n * spatial` を計算
+        // すると overflow checks 有効時に panic する。`n=usize::MAX, c=0,
+        // spatial=2` を渡し、panic せず空の勾配（`dx` は空 vec）を返すことを
         // 確認する。
         let (dx, dw, db) =
             batch_norm_vjp_channels(&[], None, false, 1e-5, usize::MAX, 0, 2, &[], None);
@@ -14022,16 +13749,11 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(dense_vec(&grads[0].1), dense_vec(&expected));
     }
 
-    // codex-review 指摘（PR #1664）の回帰検証: `sum_acc`（f64）を
-    // `exp(y)` との乗算前に `f32` へ downcast する実装では、有限の
-    // `f32` 上流勾配でも overflow しうる（`logits=[0,0]` すなわち
-    // `y=log_softmax([0,0])=[-ln(2),-ln(2)]`・上流勾配 `g=[2e38,2e38]`
-    // で、正しい入力勾配 `[0,0]`〈`Σ_dim(g)=4e38` に対し `exp(y)=0.5`
-    // なので `g - exp(y)*Σg = 2e38 - 0.5*4e38 = 0` のはずが、`sum_g`
-    // を `f32` へ戻してから `exp(y) as f32 * sum_g` を計算すると
-    // `0.5 * 4e38 = 2e38` は有限だが、`f32::MAX ≈ 3.4e38` に近い値の
-    // 掛け算・加減算が丸め誤差で `-inf` を生む経路がある）。
-    // `exp(y)` との乗算・`g` からの減算まで f64 で保持することで
+    // 回帰検証: `sum_acc`（f64）を `exp(y)` との乗算前に `f32` へ downcast すると、
+    // 有限の `f32` 上流勾配でも overflow しうる（`logits=[0,0]`・`g=[2e38,2e38]`
+    // では正しい入力勾配は `g - exp(y)*Σg = 2e38 - 0.5*4e38 = 0` だが、`sum_g` を
+    // `f32` へ戻すと `f32::MAX ≈ 3.4e38` 近傍の乗算・減算の丸めで `-inf` を生む
+    // 経路がある）。`exp(y)` との乗算・`g` からの減算まで f64 で保持して
     // overflow を避ける。
     #[test]
     fn log_softmax_vjp_along_large_upstream_grad_does_not_overflow() {
@@ -14048,15 +13770,12 @@ release ビルドでも検知できるよう `assert!` を使う）"
         }
     }
 
-    // codex-review 指摘（PR #1664）の回帰検証: 縮約後の `dot`（`Σ_dim
-    // (g ⊙ y)`）を `y[idx] * (g[idx] - dot)` の減算まで `f32` で行う
-    // 実装では、有限で表現可能な入力勾配が overflow して `inf`/`-inf`
-    // になる。`y=[0.25,0.75]`・上流勾配 `g=[3e38,-3e38]` では
-    // `dot=-1.5e38` に対し `g[0]-dot=4.5e38` が `f32::MAX`（約 3.4e38）
-    // を超えて `f32` では overflow するが、正しい入力勾配
-    // `y[0]*(g[0]-dot)=0.25*4.5e38=1.125e38` は有限。`log_softmax_vjp_
-    // along` と同じく `g` からの減算・`y` との最終乗算まで `f64` で
-    // 保持することで overflow を避ける。
+    // 回帰検証: 縮約後の `dot`（`Σ_dim (g ⊙ y)`）を `y[idx] * (g[idx] - dot)` の
+    // 減算まで `f32` で行うと、表現可能な入力勾配が overflow して `inf`/`-inf` に
+    // なる。`y=[0.25,0.75]`・`g=[3e38,-3e38]` では `dot=-1.5e38` に対し
+    // `g[0]-dot=4.5e38` が `f32::MAX`（約 3.4e38）を超えるが、正しい入力勾配
+    // `y[0]*(g[0]-dot)=1.125e38` は有限。`log_softmax_vjp_along` と同じく
+    // `g` からの減算・`y` との最終乗算まで `f64` で保持して overflow を避ける。
     #[test]
     fn softmax_vjp_along_large_upstream_grad_does_not_overflow() {
         let y = t(&[0.25, 0.75], &[1, 2]);
@@ -14081,11 +13800,10 @@ release ビルドでも検知できるよう `assert!` を使う）"
         );
     }
 
-    // codex-review 指摘（PR #1664）の回帰検証: `eval::softmax_along`
-    // 冒頭コメント参照。`shape[axis+1..]` 等の部分積は `checked_numel`
-    // が通した shape（要素数積は `0`）でも overflow しうるため、
-    // `softmax_vjp_along`／`log_softmax_vjp_along` も同じ早期 return
-    // で部分積計算前に安全側へ倒れることを確認する。
+    // 回帰検証: `eval::softmax_along` 冒頭コメント参照。`shape[axis+1..]` 等の
+    // 部分積は `checked_numel` が通した shape（要素数積は `0`）でも overflow しうる
+    // ため、`softmax_vjp_along`／`log_softmax_vjp_along` も同じ早期 return で
+    // 部分積計算前に安全側へ倒れることを確認する。
     #[test]
     fn softmax_vjp_along_empty_tensor_with_overflow_prone_inner_does_not_panic() {
         let shape = [0usize, 0, usize::MAX, 2];
@@ -14175,20 +13893,15 @@ release ビルドでも検知できるよう `assert!` を使う）"
         }
     }
 
-    /// [`unique_with_fallback`] の回帰テスト（PR #1828 codex-review
-    /// P1 是正確認・イシュー #1734）。`backend-cpu::unique`／
-    /// `backend-cuda::ops::unique`／`backend-metal::ops::unique` の
-    /// 同型回帰テストと同じ手法: `[0, 2, usize::MAX]` を
-    /// `transpose(0, 2)` すると `[usize::MAX, 2, 0]` になり、最終的な
-    /// 要素数は 0 だが中間積 `usize::MAX * 2` が `usize` の範囲を
-    /// 超える。`unique_with_fallback` が `x.numel()`（内部で無検査の
-    /// `.iter().product()` を使う）／`ops.unique(x)`（バックエンド
-    /// 実装が内部で `numel()`/`contiguous()` を呼ぶ）を呼ぶ前に
-    /// 要素数積のオーバーフローを検査し、`overflow-checks` 有効
-    /// ビルドでも panic せず `AutodiffError::Shape(ShapeError::
-    /// ElementCountOverflow)` を返すことを確認する。チェックは
-    /// `ops.unique` 呼び出し前に完了するため `MockOps` の `unique`
-    /// （既定実装。到達しない）には依存しない。
+    /// [`unique_with_fallback`] の回帰テスト。`backend-cpu::unique`／
+    /// `backend-cuda::ops::unique`／`backend-metal::ops::unique` の同型回帰テストと
+    /// 同じ手法: `[0, 2, usize::MAX]` を `transpose(0, 2)` すると
+    /// `[usize::MAX, 2, 0]` になり、要素数は 0 だが中間積 `usize::MAX * 2` が
+    /// `usize` を超える。`unique_with_fallback` が `x.numel()`／`ops.unique(x)` を
+    /// 呼ぶ前に要素数積のオーバーフローを検査し、`overflow-checks` 有効ビルドでも
+    /// panic せず `AutodiffError::Shape(ShapeError::ElementCountOverflow)` を返す
+    /// ことを確認する。チェックは `ops.unique` 呼び出し前に完了するため `MockOps` の
+    /// `unique`（既定実装。到達しない）には依存しない。
     #[test]
     fn unique_with_fallback_rejects_transposed_shape_with_overflowing_intermediate_product() {
         let input_base = Tensor::<f32>::new(Vec::new(), &[0usize, 2usize, usize::MAX]).unwrap();
@@ -14546,18 +14259,15 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(dense_vec(&grads[0].1), dense_vec(&g));
     }
 
-    /// codex-review P2 指摘の是正（PRRT_kwDOTuUCJc6hxBOl。設計 `docs/
-    /// autodiff-rnn-cell-tape-design.md` 決定 11(h)）: `Op::GruCell` の
-    /// `q`（決定 1c: `pre_h` の n 列ブロック。GEMM 再計算を避けるため
-    /// backward で `∂n/∂r` の復元に直接使う payload）を意図的に
-    /// 破損させると、backward の結果が変化することを確認する構造
-    /// テスト。`eval::gru_backward` の式（`dr = d_pre_n * q_val` →
-    /// `d_pre_r`。本ファイル冒頭の doc 参照）により、`q` は r ゲート
-    /// 列ブロックの勾配にのみ影響するため、`col_start=0` の全幅 embed
-    /// を経由する `w_ih`（`affine_vjp` の `d_weight` 戻り値。r 列
-    /// ブロックを含む全幅）が `q` の値に応じて変化するはずである。
-    /// 変化しなければ `q` が実際には使われていない（GEMM 再計算に
-    /// フォールバックしている、または死んでいる）ことを意味する。
+    /// 設計 `docs/autodiff-rnn-cell-tape-design.md` 決定 11(h): `Op::GruCell` の `q`
+    /// （決定 1c: `pre_h` の n 列ブロック。GEMM 再計算を避けるため backward で
+    /// `∂n/∂r` の復元に直接使う payload）を意図的に破損させると backward の結果が
+    /// 変化することを確認する構造テスト。`eval::gru_backward` の式（`dr = d_pre_n *
+    /// q_val` → `d_pre_r`。本ファイル冒頭の doc 参照）により `q` は r ゲート列
+    /// ブロックの勾配にのみ影響するため、`col_start=0` の全幅 embed を経由する
+    /// `w_ih`（`affine_vjp` の `d_weight` 戻り値。r 列ブロックを含む全幅）が `q` の
+    /// 値に応じて変化するはずである。変化しなければ `q` が実際には使われていない
+    /// （GEMM 再計算にフォールバックしている、または死んでいる）ことを意味する。
     #[test]
     fn vjp_gru_cell_backward_is_sensitive_to_stored_q_payload() {
         // D=2, hidden=1, B=1（`total_cols = gates(=3) * hidden = 3`）。
@@ -14644,17 +14354,14 @@ release ビルドでも検知できるよう `assert!` を使う）"
         );
     }
 
-    /// codex-review P2 指摘の是正（PRRT_kwDOTuUCJc6hxBOl。設計 `docs/
-    /// autodiff-rnn-cell-tape-design.md` 決定 11(j)）: `Op::LstmHidden`
-    /// の VJP が `cell`（`NodeId`）経由で `nodes[cell.0].op` を参照し、
-    /// そこに保持された `Op::LstmCell.w_ih`／`w_hh` の**実データ**を
-    /// 読んでいることを確認する構造テスト。`cell` が指す先の
-    /// `Op::LstmCell` ノードの `w_ih`／`w_hh` leaf データだけを差し替え
-    /// (`x`／`h_prev`／`gates_ifg`／`gate_o` 等は完全に同一のまま)、
-    /// `affine_vjp` が返す `dx`（`w_ih_val` に依存）・`dh_prev`
-    /// （`w_hh_val` に依存）が変化することを確認する。変化しなければ
-    /// `cell` 参照が実際には読まれていない（固定値・別経路へのフォール
-    /// バック等）ことを意味する。
+    /// 設計 `docs/autodiff-rnn-cell-tape-design.md` 決定 11(j): `Op::LstmHidden` の
+    /// VJP が `cell`（`NodeId`）経由で `nodes[cell.0].op` を参照し、そこに保持された
+    /// `Op::LstmCell.w_ih`／`w_hh` の**実データ**を読んでいることを確認する構造
+    /// テスト。`cell` が指す `Op::LstmCell` ノードの `w_ih`／`w_hh` leaf データだけを
+    /// 差し替え（`x`／`h_prev`／`gates_ifg`／`gate_o` 等は同一のまま）、`affine_vjp`
+    /// が返す `dx`（`w_ih_val` に依存）・`dh_prev`（`w_hh_val` に依存）が変化する
+    /// ことを確認する。変化しなければ `cell` 参照が実際には読まれていない
+    /// （固定値・別経路へのフォールバック等）ことを意味する。
     #[test]
     fn vjp_lstm_hidden_reads_referenced_cell_node_weight_data() {
         let x = t(&[1.0, -0.5], &[1, 2]);
@@ -14962,8 +14669,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert!(validate_unique_output(&v, 5).is_ok());
     }
 
-    // --- WideFloat（cumprod VJP のオーバーフロー安全アキュムレータ。
-    //     codex-review 指摘・PR #1819） ---
+    // --- WideFloat（cumprod VJP のオーバーフロー安全アキュムレータ） ---
 
     /// `frexp` のラウンドトリップ性質（`mantissa * 2^exponent == v`・
     /// `mantissa` の絶対値が `[0.5, 1.0)`）を、正規化数・非正規化数
@@ -15084,19 +14790,12 @@ release ビルドでも検知できるよう `assert!` を使う）"
         );
     }
 
-    /// [`WideFloat`] の指数（`i64`）が旧実装（`i32`）の表現域
-    /// （`±2.147e9`）を大きく超えても panic せず正しく飽和することを
-    /// 確認する回帰テスト（codex-review 追加指摘・PR #1819）。指摘は
-    /// `x = [0] + [2^127] × 17,000,000` のような入力（約 68 MB）で
-    /// suffix 積の指数が `127 * 17e6 ≈ 2.16e9` に達し `i32` を超える
-    /// というものだったが、ここでは大量の要素を確保せずに同じ現象
-    /// （指数が `i32::MAX` を大きく超える）を「2 分累乗」で軽量に
-    /// 再現する: `2^70` を 25 回自乗すると、指数は `70 * 2^25 ≈
-    /// 2.35e9` となり `i32::MAX`（`≈ 2.147e9`）を超えるが、`i64::MAX`
-    /// （`≈ 9.22e18`）には遠く及ばない。旧 `i32` 実装なら
-    /// `overflow-checks` 有効時に `+` が panic し、無効時は指数が
-    /// 折り返して誤った（符号や桁が滅茶苦茶な）有限値を返していた
-    /// はずの状況である。
+    /// [`WideFloat`] の指数（`i64`）が `i32` の表現域（`±2.147e9`）を大きく超えても
+    /// panic せず正しく飽和することを確認する回帰テスト。
+    /// 大量の要素を確保せずに「2 分累乗」で軽量に再現する: `2^70` を 25 回自乗
+    /// すると指数は `70 * 2^25 ≈ 2.35e9` となり `i32::MAX` を超えるが、`i64::MAX`
+    /// （`≈ 9.22e18`）には遠く及ばない。`i32` 指数なら `overflow-checks` 有効時に
+    /// `+` が panic し、無効時は指数が折り返して誤った有限値を返す状況である。
     #[test]
     fn wide_float_exponent_survives_i32_overflow_without_panicking() {
         let mut acc = WideFloat::from_f64(2f64.powi(70));
@@ -15129,21 +14828,15 @@ release ビルドでも検知できるよう `assert!` を使う）"
         );
     }
 
-    /// `cumprod_vjp_along` の統合テスト: 軸上に極端に大きい要素
-    /// （`2^127`）が数千個連続し、先頭が `0` である入力に対して、
-    /// suffix 積の指数が `i32` の表現域（`±2.147e9`）を超えて真に
-    /// `f64` 表現域外まで発散しうる状況でも backward が panic せず、
-    /// `NaN` を生まないことを確認する（codex-review 追加指摘・PR
-    /// #1819 の再現条件を、実メモリを大量消費しない小規模な軸長で
-    /// 近似したもの）。`x[0] = 0` より後段（`a >= 1`）は排他的
-    /// prefix 積 `L[a]` が厳密に `0` を含むため、`WideFloat::mul` の
-    /// 零遮断規約により勾配は厳密に `0.0` になる（真の値がどれほど
-    /// 発散していても `0 * 有限 = 0` が表現域と無関係に成り立つ）。
-    /// `dx[0]` は `S[0]`（`x[1..]` が全て `2^127` の Horner 型後方
-    /// 再帰の和）そのものであり、`2^127` の連続乗算は数要素で真に
-    /// `f64` 表現域（`最大 ≈ 2^1024`）を超えるため、符号付き `inf`
-    /// へ正しく飽和するのが数学的に正しい（`0.0` や有限値へ誤って
-    /// wrap しないことが本テストの主眼であり、「有限または 0」を
+    /// `cumprod_vjp_along` の統合テスト: 軸上に極端に大きい要素（`2^127`）が数千個
+    /// 連続し、先頭が `0` である入力で、suffix 積の指数が `f64` 表現域外まで発散
+    /// しうる状況でも backward が panic せず `NaN` を生まないことを確認する
+    /// （実メモリを大量消費しない小規模な軸長で近似する）。
+    /// `x[0] = 0` より後段（`a >= 1`）は排他的 prefix 積 `L[a]` が厳密に `0` を
+    /// 含むため、`WideFloat::mul` の零遮断規約により勾配は厳密に `0.0` になる。
+    /// `dx[0]` は `S[0]`（`x[1..]` が全て `2^127` の Horner 型後方再帰の和）そのもの
+    /// で、数要素で `f64` 表現域を超えるため符号付き `inf` へ飽和するのが正しい
+    /// （`0.0` や有限値へ誤って wrap しないことが主眼で、「有限または 0」を
     /// 要求するものではない）。
     #[test]
     fn cumprod_vjp_along_handles_large_magnitude_run_without_panicking() {
@@ -15522,25 +15215,17 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(dense_vec(&d_input), dense_vec(&conv2d_fwd));
     }
 
-    // イシュー #1834 codex-review P1 是正の回帰テスト（2 件）。
+    // `Op::Interpolate` VJP の overflow 回避の回帰テスト（2 件）。
 
     #[test]
     fn nearest_src_index_map_does_not_overflow_with_huge_in_shape_and_small_out() {
-        // `outer=1`（空でない先頭軸）・空間軸の入力サイズが巨大
-        // （`2^63`）・出力サイズは小さい（`3`）組み合わせ。`row` の
-        // 確保自体は `sp_out_numel=3` で軽量だが、内部で呼ぶ
-        // `eval::nearest_src_coord` の中間積 `dst * in_size` が
-        // `usize` を overflow しうる（backend-cpu クレートの `interpolate::nearest_src_coord` と同型の bug。是正後は
-        // `u128` 昇格により正しい添字を返す）。
-        // `in_size` 自体は `i32::MAX` を超えるため、本関数が返す `i32`
-        // 添字（`pos as i32`）は `usize` の `pos` を正しく計算した上での
-        // 意図的な切り詰めであり、値そのものが `i32` の範囲へ収まる
-        // ことは呼び出し元〈VJP `Op::Interpolate` 分岐〉が事前に
-        // `sp_in_numel <= i32::MAX` を検査する契約の範囲外（本テストは
-        // その契約を満たさない `in_size` を意図的に渡す）。ここで
-        // 検証したいのは `usize` の中間積 `dst * in_size` 自体が
-        // overflow せず（是正前は debug ビルドで overflow panic して
-        // いた）、`pos as i32` へ到達する前に panic しないことのみ。
+        // `outer=1`・空間軸の入力サイズが巨大（`2^63`）・出力サイズが小さい（`3`）
+        // 組み合わせ。`eval::nearest_src_coord` の中間積 `dst * in_size` が `usize`
+        // を overflow しうるため、`u128` 昇格で正しい添字を返すことを確認する。
+        // `in_size` は `i32::MAX` を超え `pos as i32` は意図的な切り詰めになる
+        // （VJP 分岐が事前に `sp_in_numel <= i32::MAX` を検査する契約の範囲外）。
+        // ここで検証するのは中間積が overflow せず `pos as i32` 到達前に panic
+        // しないことのみ。
         let in_size = 1usize << 63;
         let index = nearest_src_index_map(&[1, in_size], &[1, 3], 1, 1);
         assert_eq!(index.shape(), &[1, 3]);
@@ -15550,12 +15235,10 @@ release ビルドでも検知できるよう `assert!` を使う）"
 
     #[test]
     fn interpolate_vjp_empty_leading_axis_with_huge_size_does_not_panic() {
-        // `Op::Interpolate` VJP の `outer == 0` 早期 return 経路
-        // （`grad.rs` 本体の `Op::Interpolate` 分岐）を `vjp` 経由で
-        // 直接検証する。`outer == 0` のまま `nearest_src_index_map` を
-        // 呼ぶと `size=[usize::MAX]` 等で `sp_out_numel` が巨大になり
-        // capacity overflow panic しうる（本テストが是正前に再現した
-        // 不具合の直接検証）。
+        // `Op::Interpolate` VJP の `outer == 0` 早期 return 経路を `vjp` 経由で
+        // 直接検証する。`outer == 0` のまま `nearest_src_index_map` を呼ぶと
+        // `size=[usize::MAX]` 等で `sp_out_numel` が巨大になり capacity overflow
+        // panic しうる。
         let input_shape = vec![0usize, 1];
         let input = build_tensor(Vec::new(), &input_shape);
         let nodes = vec![leaf_node(input)];
@@ -15585,31 +15268,19 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(d_input.numel(), 0);
     }
 
-    /// Cursor Bugbot 指摘（イシュー #1834・PR レビュー）の回帰テスト。
-    /// `interpolate_vjp_empty_leading_axis_with_huge_size_does_not_panic`
-    /// （上記）は空間軸が 1 軸のみのため `sp_out_numel` の計算が単一
-    /// 値の読み取りに留まり overflow を経由しない。本テストは空間軸
-    /// **2 軸**（`usize::MAX` と `2`）を持つ入力 `[0, usize::MAX, 2]`
-    /// を使い、是正前のコード（`outer == 0` の早期 return より前に
-    /// `out_shape[spatial_start..].iter().product()` を計算していた）
-    /// では `usize::MAX * 2` が `usize` の範囲を超え overflow panic
-    /// （debug ビルド）していたことを再現する。**本テストは `vjp()`
-    /// を `Var::interpolate`（`interpolate_out_shape` による事前検査を
-    /// 経由する通常経路）ではなく直接呼び出す**ため、`interpolate_
-    /// out_shape` 側の検査を経由しない。この入力・`size` の組合せ
-    /// （`shape=[0, usize::MAX, 2]`・`size=[usize::MAX, 2]`）は
-    /// `ops_shape.rs::interpolate_out_shape` 自身が現在は事前拒否する
-    /// （`nonzero_dims` 検査。イシュー #1834 Cursor Bugbot 指摘・是正）
-    /// ため、`Var::interpolate` 経由では forward の時点で
-    /// `ElementCountOverflow` となり本テストが再現する `vjp()` 単体
-    /// 呼び出しの状況（forward 成功後に VJP だけが呼ばれる状況）には
-    /// 到達しない。それでも本テストを維持するのは、`vjp()` 自身が
-    /// 「呼び出し元が検査済み」という不変条件に暗黙に依存せず独立に
-    /// 安全側へ倒れることを担保するため（多層防御。上記
-    /// `interpolate_vjp_nonempty_leading_axis_with_overflowing_spatial_
-    /// product_returns_error` と同じ設計判断）。是正後は `outer == 0`
-    /// の早期 return が積計算そのものより前に位置するため、この
-    /// 組み合わせでも panic せずゼロ勾配を返す。
+    /// 空間軸が **2 軸**（`usize::MAX` と `2`）の入力 `[0, usize::MAX, 2]` でも、
+    /// `outer == 0` の早期 return が積計算より前にあるため panic せずゼロ勾配を
+    /// 返すことの回帰テスト。上の
+    /// `interpolate_vjp_empty_leading_axis_with_huge_size_does_not_panic` は空間軸が
+    /// 1 軸のみで積計算を経由しない。
+    ///
+    /// 本テストは `vjp()` を `Var::interpolate`（`interpolate_out_shape` による
+    /// 事前検査を経由する通常経路）ではなく直接呼ぶ。この入力・`size` の組合せは
+    /// `ops_shape.rs::interpolate_out_shape`（`nonzero_dims` 検査）が事前拒否するため
+    /// 通常経路では到達しないが、`vjp()` が「呼び出し元が検査済み」という不変条件に
+    /// 暗黙に依存せず独立に安全側へ倒れることを担保する（多層防御。
+    /// `interpolate_vjp_nonempty_leading_axis_with_overflowing_spatial_product_returns_error`
+    /// と同じ設計判断）。
     #[test]
     fn interpolate_vjp_empty_leading_axis_with_overflowing_spatial_product_does_not_panic() {
         let input_shape = vec![0usize, usize::MAX, 2];
@@ -15641,26 +15312,17 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(d_input.numel(), 0);
     }
 
-    /// Cursor Bugbot 指摘（PR #1834 レビュー）の回帰テスト。上記 2 件は
-    /// いずれも `outer == 0`（先頭軸が空）の経路のみを検証しており、
-    /// `outer == 0` ガードを通過した**後**の `sp_in_numel`／
-    /// `sp_out_numel` 計算自体が無検査 `.iter().product()` のままでは
-    /// overflow しうる、という指摘の経路（`outer != 0`）は未検証
-    /// だった。
+    /// `outer != 0`（`outer == 0` ガード通過後）の経路で、`sp_in_numel`／
+    /// `sp_out_numel` の計算が無検査 `.iter().product()` のままだと overflow しうる
+    /// ことの回帰テスト。
     ///
-    /// `Var::interpolate`／`Tensor::broadcast_to` を経由する通常の
-    /// 構築経路では、テンソル全軸の積オーバーフロー検査
-    /// （`checked_numel` 相当）が `outer` を含む shape 全体に対して
-    /// 事前に行われるため、`outer != 0` のとき空間軸だけの部分積が
-    /// 単独で overflow する状態は実際には構築不能（本ファイル冒頭の
-    /// 是正コメント参照）。本テストはその不変条件を迂回し、`vjp()`
-    /// 自身が「呼び出し元が正しく検査済みである」という前提に暗黙に
-    /// 依存せず自前でも overflow を検査することを直接確認する
-    /// （`TapeNode` を `leaf_node`／`build_tensor` を介さず直接構築し、
-    /// `shape` フィールドにのみ検査を経ていない巨大値を注入する。
-    /// `Op::Interpolate` の VJP 分岐は `nodes[input.0].value` を参照
-    /// せず `.shape` のみを読むため、`value` 自体は shape と無関係な
-    /// 軽量なダミーで構わない）。
+    /// `Var::interpolate`／`Tensor::broadcast_to` を経由する通常の構築経路では
+    /// shape 全体の積オーバーフロー検査が事前に行われ、`outer != 0` のとき空間軸
+    /// だけの部分積が単独で overflow する状態は構築不能。本テストはその不変条件を
+    /// 迂回し、`vjp()` 自身が呼び出し元の検査を前提とせず自前でも overflow を検査する
+    /// ことを直接確認する（`TapeNode` を直接構築し、`shape` にだけ検査を経ていない
+    /// 巨大値を注入する。`Op::Interpolate` の VJP 分岐は `nodes[input.0].value` を
+    /// 参照せず `.shape` のみを読むため、`value` は軽量なダミーで構わない）。
     #[test]
     fn interpolate_vjp_nonempty_leading_axis_with_overflowing_spatial_product_returns_error() {
         // 空間軸 2 本の積 `(1<<32) * (1<<32) == 1<<64` は 64bit `usize`
