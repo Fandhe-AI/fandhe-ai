@@ -1,39 +1,24 @@
-//! イシュー #596: RMSNorm 逆伝播（recompute-in-backward）の CPU-CUDA 数値
-//! 一致検証。
+//! イシュー #596: RMSNorm 逆伝播（recompute-in-backward）の CPU-CUDA 数値一致検証。
 //!
-//! `rmsnorm_parity.rs`（順伝播）と同じ構成方針を踏襲する: 環境適応スモーク
-//! （通常 CI）と実機必須の形状網羅（`#[ignore]`）を分離し、判定式・許容
-//! 誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
-//! （`.claude/rules/coding-rust.md`）。
+//! `rmsnorm_parity.rs`（順伝播）と同じ構成方針: 環境適応スモーク（通常 CI）と実機必須の形状網羅
+//! （`#[ignore]`）を分離し、判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
+//! （`.claude/rules/coding-rust.md`）。tolerance（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）は
+//! 緩めない。
 //!
-//! CPU 参照実装は本ファイル内のテスト専用関数（`f32::mul_add` 使用）で、
-//! **素朴な保存方式**（正規化済みテンソルを保存して backward する通常の
-//! autodiff 実装）を意味論の正とする。GPU 側は recompute-in-backward
-//! （保存は行あたり `rstd` 1 本のみ）で同じ結果に到達することを検証する
-//! （実装計画 §6「受け入れ判定」）。
+//! CPU 参照実装は本ファイル内のテスト専用関数（`f32::mul_add` 使用）で、**素朴な保存方式**（正規化済み
+//! テンソルを保存して backward する通常の autodiff 実装）を意味論の正とする。GPU 側は recompute-in-backward
+//! （保存は行あたり `rstd` 1 本のみ）で同じ結果に到達することを検証する（実装計画 §6「受け入れ判定」）。
 //!
-//! **主検査は独立 CPU 参照実装による end-to-end parity（イシュー
-//! #1102・`docs/perf/cuda-parity-baseline.md` §9）**: `rstd`・dw・dx の
-//! いずれも GPU の内部実装詳細（split-K の有無・ブロック分割・warp
-//! butterfly reduction 等）を一切参照しない独立実装（本ファイル内の
-//! テスト専用関数）で計算し、forward→backward の一連の計算結果を GPU
-//! 出力と比較する。これが本ファイルの唯一の主張（受け入れ判定）であり、
-//! カーネル実装の内部詳細を検証側が知っている前提の検査（後述の追加
-//! 検査）でこれを置き換えない（codex-review 指摘・PR #1120）。
+//! **主検査は独立 CPU 参照実装による end-to-end parity**（イシュー #1102・`docs/perf/cuda-parity-baseline.md`
+//! §9）: `rstd`・dw・dx のいずれも GPU の内部実装詳細（split-K の有無・ブロック分割・warp butterfly
+//! reduction 等）を参照しない独立実装で forward→backward を計算して GPU 出力と比較する。これが唯一の
+//! 受け入れ判定で、内部詳細を前提とする追加検査で置き換えない。GB10 実機の FAIL（#1102・#1105）は
+//! カーネル側の精度改善（forward の二乗和 `acc` の `double` 化。`crates/backend-cuda/src/kernels_rmsnorm.rs`
+//! §9.7）で解消を図った。
 //!
-//! GB10 実機で観測された FAIL（イシュー #1102・#1105）はこの主検査に
-//! 対して**カーネル側の精度改善**（forward の二乗和 `acc` を `double`
-//! アキュムレータ化。`crates/backend-cuda/src/kernels_rmsnorm.rs` §9.7
-//! 追補）で解消を図った。tolerance（`RELATIVE_TOLERANCE`／
-//! `ABSOLUTE_RESCUE_THRESHOLD`）は一切変更していない
-//! （`.claude/rules/coding-rust.md` の tolerance 非緩和方針）。
-//!
-//! **追加検査（主検査を置き換えない）**: `assert_rmsnorm_backward_
-//! dw_split_parity` は上記の独立 end-to-end 検査に加え、GPU forward が
-//! 生成した `rstd` バッファ自体の parity（取り違え・破損の検出）、および
-//! 同一 `rstd` を供給した状態での dw／dx カーネル単体の縮約式・境界処理
-//! 検査を追加で行う。これらはイシュー #1102／#1105 の切り分けで有用性が
-//! 実証された補助検査であり、独立 end-to-end 検査の代替ではない。
+//! **追加検査（主検査を置き換えない）**: `assert_rmsnorm_backward_dw_split_parity` は、GPU forward が生成した
+//! `rstd` バッファ自体の parity（取り違え・破損の検出）と、同一 `rstd` 供給下での dw／dx カーネル単体の
+//! 縮約式・境界処理を検査する補助検査。
 //!
 //! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
 //!
@@ -85,16 +70,11 @@ fn cpu_rmsnorm_backward_reference(
         );
     }
 
-    // dw の行方向蓄積は `f64` アキュムレータで行い、`dw`（`f32` の戻り値）
-    // へは全行処理後に 1 回だけ downcast する（イシュー #1102 §9.8 追補。
-    // GB10 実機実測で `rows=8192` に渡る dw の `f32` 逐次和〈GPU: `fmaf`
-    // 蓄積／CPU 参照: `mul_add` 蓄積〉の縮約順序差が支配的な誤差になる
-    // ことが判明したための対応。GPU 側もブロック内・ブロック間の縮約を
-    // `double` 化したため〈`kernels_rmsnorm.rs` の `RMSNORM_BWD_DW_
-    // PARTIAL_F32`／`RMSNORM_BWD_DW_REDUCE_F32`〉、独立 CPU 参照実装側も
-    // 精度を揃える。これは「独立参照の弱体化」ではなく「より正確な独立
-    // 参照への強化」であり、GPU 実装をコピーするものではない
-    // （codex-review 指摘・PR #1120 の趣旨: 独立参照 + 実装側修正）。
+    // dw の行方向蓄積は `f64` アキュムレータで行い、`dw`（`f32` の戻り値）へは全行処理後に 1 回だけ
+    // downcast する（イシュー #1102 §9.8。GB10 実機実測で `rows=8192` の dw の `f32` 逐次和では縮約順序差が
+    // 支配的な誤差になった。GPU 側もブロック内・ブロック間の縮約を `double` 化した〈`kernels_rmsnorm.rs` の
+    // `RMSNORM_BWD_DW_PARTIAL_F32`／`RMSNORM_BWD_DW_REDUCE_F32`〉ため、独立 CPU 参照側も精度を揃える。
+    // GPU 実装のコピーではなく、より正確な独立参照への強化）。
     let mut dw_acc: Option<Vec<f64>> = dw.as_ref().map(|dw_vec| vec![0.0f64; dw_vec.len()]);
 
     for r in 0..rows {
@@ -131,11 +111,9 @@ fn cpu_rmsnorm_backward_reference(
             let wv = w.map_or(1.0f32, |w_slice| w_slice[i]);
             dx_row[i] = coef.mul_add(x_row[i], rstd * dy_row[i] * wv);
             if let Some(dw_acc) = dw_acc.as_mut() {
-                // 契約精密化（§9.10 追補・イシュー #1102。codex-review 指摘・
-                // PR #1120）: 要素積（dy・rstd・x の 3 項）は f32 で確定して
-                // から f64 へ昇格する（GPU 側 kernels_rmsnorm.rs の同契約と
-                // 一致させる。forward の二乗和〈f64 昇格後に二乗〉とは異なる
-                // 扱い）。
+                // 契約精密化（§9.10 追補・イシュー #1102）: 要素積（dy・rstd・x の 3 項）は f32 で確定して
+                // から f64 へ昇格する（GPU 側 kernels_rmsnorm.rs の同契約と一致させる。forward の
+                // 二乗和〈f64 昇格後に二乗〉とは異なる扱い）。
                 let term = dy_row[i] * rstd * x_row[i];
                 dw_acc[i] += term as f64;
             }
@@ -150,33 +128,22 @@ fn cpu_rmsnorm_backward_reference(
     (dx, dw)
 }
 
-/// forward の `rstd` を CPU 側で独立に逐次和から再計算する。`f64`
-/// アキュムレータ（GPU forward の `double` 化。`kernels_rmsnorm.rs`
-/// §9.7 追補と精度を揃える独立参照の強化。イシュー #1102 §9.8）で
-/// 二乗和を蓄積し、`rstd` へ代入する 1 回だけ `f32` へ downcast する。
-/// 縮約順序自体は GPU forward の warp butterfly reduction とは異なる
-/// 素朴な `0..hidden` 逐次和のままであり、GPU の内部実装詳細を模倣する
-/// ものではない（`f64` 化は精度の強化であり、GPU 縮約順序のコピーでは
-/// ない）。
+/// forward の `rstd` を CPU 側で独立に逐次和から再計算する。`f64` アキュムレータ（GPU forward の `double` 化
+/// と精度を揃える。`kernels_rmsnorm.rs` §9.7・イシュー #1102 §9.8）で二乗和を蓄積し、`rstd` へ代入する
+/// 1 回だけ `f32` へ downcast する。縮約順序は GPU forward の warp butterfly reduction とは異なる素朴な
+/// `0..hidden` 逐次和のままで、GPU の内部実装詳細を模倣しない。
 ///
-/// `assert_rmsnorm_backward_dw_split_parity` が dw／dx カーネル検証で
-/// GPU forward の `rstd` をそのまま CPU 参照側へ供給する方式（追加検査。
-/// 本ファイル冒頭のモジュールコメント参照）に切り替えたことで失われる
-/// 検証——GPU forward が保存した `rstd` バッファ自体の取り違え・破損
-/// （行の取り違え・stale バッファ等、dw／dx の縮約式とは無関係な経路の
-/// バグ）を検出する経路——をこの関数で補う。GPU `rstd` との比較は
-/// `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定）で
-/// 行う（`docs/perf/cuda-parity-baseline.md` §9.5・§9.8）。
+/// `assert_rmsnorm_backward_dw_split_parity` は dw／dx カーネル検証で GPU forward の `rstd` を CPU 参照側へ
+/// 供給する（追加検査。本ファイル冒頭参照）ため、GPU forward が保存した `rstd` バッファ自体の取り違え・
+/// 破損（行の取り違え・stale バッファ等、dw／dx の縮約式と無関係な経路のバグ）の検出を本関数で補う。
+/// GPU `rstd` との比較は `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定。
+/// `docs/perf/cuda-parity-baseline.md` §9.5・§9.8）で行う。
 fn cpu_rmsnorm_rstd_reference(x: &[f32], eps: f32, rows: usize, hidden: usize) -> Vec<f32> {
     if hidden == 0 {
-        // Bugbot 指摘（PR #1120）: `hidden == 0` は GPU 側
-        // （`rmsnorm.rs::run_rmsnorm_f32_inner` の早期 return。`kernels_
-        // rmsnorm.rs` のカーネル自体はこの縮退ケースでは起動されない）が
-        // `sum(x^2) == 0` を根拠に `rstd = 1.0 / eps.sqrt()`（`eps` の
-        // 有限性・非負性は `validate_rmsnorm_launch` が検証済み）を全行
-        // 同一値で返す契約になっている。以前の実装は `0.0f32` で埋めて
-        // おり、この契約と不一致だった（GPU/CPU で異なる `rstd` 定義に
-        // なっていた）ため修正した。
+        // `hidden == 0` は GPU 側（`rmsnorm.rs::run_rmsnorm_f32_inner` の早期 return。カーネル自体は
+        // この縮退ケースでは起動されない）が `sum(x^2) == 0` を根拠に `rstd = 1.0 / eps.sqrt()`
+        // （`eps` の有限性・非負性は `validate_rmsnorm_launch` が検証済み）を全行同一値で返す契約のため、
+        // CPU 参照も同じ値で埋める。
         return vec![1.0f32 / eps.sqrt(); rows];
     }
     let inv_n = 1.0f64 / hidden as f64;
@@ -194,38 +161,25 @@ fn cpu_rmsnorm_rstd_reference(x: &[f32], eps: f32, rows: usize, hidden: usize) -
         .collect()
 }
 
-/// weight gradient の split-K 経路（`num_blocks >= 2`）専用の CPU 参照
-/// 実装。GPU 側 `RMSNORM_BWD_DW_PARTIAL_F32`／`RMSNORM_BWD_DW_REDUCE_F32`
-/// （`kernels_rmsnorm.rs`）の二段縮約と**同一の加算順序**で `dw` を計算
-/// する（イシュー #1102 GB10 実機再検証で判明した第 2 の非結合性。
-/// `docs/perf/cuda-parity-baseline.md` §9.5・§9.8 追補）:
+/// weight gradient の split-K 経路（`num_blocks >= 2`）専用の CPU 参照実装。GPU 側
+/// `RMSNORM_BWD_DW_PARTIAL_F32`／`RMSNORM_BWD_DW_REDUCE_F32`（`kernels_rmsnorm.rs`）の二段縮約と**同一の
+/// 加算順序**で `dw` を計算する（`docs/perf/cuda-parity-baseline.md` §9.5・§9.8）:
 ///
-/// 1. 行を `num_blocks` 個のブロック（`rows_per_block =
-///    ceil(rows / num_blocks)`。末尾ブロックは `rows` で切り詰め。GPU の
-///    `RMSNORM_BWD_DW_PARTIAL_F32` と同じ切り方）へ分割し、各ブロック内は
-///    行順の `mul_add`（`fma`）逐次蓄積で部分和を求める
-/// 2. ブロック間はブロック番号 `0..num_blocks` の順に単純な加算
-///    （`+=`。GPU の `RMSNORM_BWD_DW_REDUCE_F32` が
-///    `acc += smem[buf][j][tid]` で行うのと同じ結合順序）で縮約する
+/// 1. 行を `num_blocks` 個のブロック（`rows_per_block = ceil(rows / num_blocks)`。末尾ブロックは `rows` で
+///    切り詰め。GPU の `RMSNORM_BWD_DW_PARTIAL_F32` と同じ切り方）へ分割し、各ブロック内は行順の
+///    `mul_add`（`fma`）逐次蓄積で部分和を求める
+/// 2. ブロック間はブロック番号 `0..num_blocks` の順に単純な加算（`+=`。GPU の
+///    `RMSNORM_BWD_DW_REDUCE_F32` が `acc += smem[buf][j][tid]` で行うのと同じ結合順序）で縮約する
 ///
-/// **§9.8 追補（イシュー #1102）**: ブロック内・ブロック間のいずれも
-/// `f64` アキュムレータで行い、`dw`（`f32` の戻り値）へは最終書き出し時
-/// 1 回だけ downcast する。GB10 実機実測で `f32` 蓄積のままでは
-/// （`(rows=4096, hidden=4097, num_blocks=8)` で `fail_count=1/4097,
-/// max_abs_diff=3.052e-4`。9.5 追補）縮約順序差が支配的な誤差になったため、
-/// GPU 側の対応する両カーネル（`RMSNORM_BWD_DW_PARTIAL_F32`／
-/// `RMSNORM_BWD_DW_REDUCE_F32`）を `double` アキュムレータ化したのに
-/// 合わせ、この「追加検査」用の CPU 参照実装側も精度を強化した
-/// （GPU 縮約順序の模倣という設計は変えていない。精度のみ引き上げる）。
+/// ブロック内・ブロック間のいずれも `f64` アキュムレータで行い、`dw`（`f32` の戻り値）へは最終書き出し時に
+/// 1 回だけ downcast する（GB10 実機実測で `f32` 蓄積では〈`(rows=4096, hidden=4097, num_blocks=8)` で `fail_count=1/4097`・
+/// `max_abs_diff=3.052e-4`〉縮約順序差が支配的な誤差になったため、GPU 側の
+/// 両カーネルを `double` 化したのに合わせて精度を揃える。GPU 縮約順序の模倣という設計は変えない）。
 ///
-/// 浮動小数点加算は結合則を満たさないため、単段（`num_blocks == 1`。
-/// `RMSNORM_BWD_DW_F32` 相当）の逐次和とはこの二段縮約が一般に一致しない。
-/// dw split 経路の parity 検証はこの関数を使うことで、GPU の実際の縮約
-/// 順序と揃えた上で dw カーネル自体の正しさ（縮約式・境界処理）を検証する
-/// （`num_blocks == 1` でも本関数は単一ブロックの逐次蓄積に退化するため、
-/// 単段・split-K 両方の呼び出し元で共通に使える。ただし単段側の実際の
-/// GPU カーネル `RMSNORM_BWD_DW_F32` は §9.8 で同じく `double` 化した
-/// ため、`num_blocks == 1` でもこの関数との精度前提は揃っている）。
+/// 浮動小数点加算は結合則を満たさないため、単段（`num_blocks == 1`。`RMSNORM_BWD_DW_F32` 相当）の
+/// 逐次和とはこの二段縮約が一般に一致しない。dw split 経路の parity 検証は本関数で GPU の実際の縮約順序と
+/// 揃えた上で dw カーネル自体（縮約式・境界処理）を検証する。`num_blocks == 1` でも単一ブロックの逐次
+/// 蓄積に退化し、単段側の GPU カーネル `RMSNORM_BWD_DW_F32` も `double` 化済みで精度前提は揃っている。
 fn cpu_rmsnorm_dw_split_reference(
     x: &[f32],
     dy: &[f32],
@@ -249,8 +203,7 @@ fn cpu_rmsnorm_dw_split_reference(
             for (offset, &r) in rstd[row_start..row_end].iter().enumerate() {
                 let row = row_start + offset;
                 let idx = row * hidden + i;
-                // 契約精密化（§9.10 追補・イシュー #1102。codex-review 指摘・
-                // PR #1120）: 要素積は f32 で確定してから f64 へ昇格する
+                // 契約精密化（§9.10 追補・イシュー #1102）: 要素積は f32 で確定してから f64 へ昇格する
                 // （GPU 側 RMSNORM_BWD_DW_PARTIAL_F32 の同契約と一致させる）。
                 let term = dy[idx] * r * x[idx];
                 partial += term as f64;
@@ -279,10 +232,8 @@ fn assert_rmsnorm_backward_parity(
         None
     };
 
-    // 順伝播（学習経路）で rstd を得る。`inv_n` は `run_rmsnorm_bwd_f32`
-    // 内部で `shape.hidden` から `run_rmsnorm_f32_train` と同じ式
-    // （`1/hidden`）で導出される（公開引数からは除去済み。codex-review P1
-    // 是正・PR #711 レビュー r3794149870）。
+    // 順伝播（学習経路）で rstd を得る。`inv_n` は `run_rmsnorm_bwd_f32` 内部で `shape.hidden` から
+    // `run_rmsnorm_f32_train` と同じ式（`1/hidden`）で導出される（公開引数からは除去済み）。
     let (_out, rstd) = rmsnorm
         .run_rmsnorm_f32_train(&x_data, w_data.as_deref(), eps, rows, hidden)
         .expect("CudaRmsNorm::run_rmsnorm_f32_train must succeed on CUDA-equipped test runner");
@@ -332,9 +283,8 @@ fn assert_rmsnorm_backward_parity(
     }
 }
 
-/// 環境適応スモーク（属性なし。通常 CI で実行）。`rmsnorm_parity.rs::
-/// rmsnorm_parity_smoke_env_adaptive` と同じ厳密な variant match パターン
-/// を踏襲する（codex-review 指摘・PR #706 レビュー r3793473253 相当）。
+/// 環境適応スモーク（属性なし。通常 CI で実行）。`rmsnorm_parity.rs::rmsnorm_parity_smoke_env_adaptive` と
+/// 同じ厳密な variant match パターンを踏襲する。
 #[test]
 fn rmsnorm_backward_parity_smoke_env_adaptive() {
     let device = match CudaDevice::new(0) {
@@ -366,10 +316,8 @@ fn rmsnorm_backward_parity_smoke_env_adaptive() {
                 true,
                 1e-5,
             );
-            // 退化ケース（PR #711 レビュー r3794159146・r3794149870
-            // 是正の回帰確認）: `rows == 0`（`w` あり。`dw` が `hidden`
-            // 長のゼロベクトルになる契約）と `hidden == 0`（`rstd` が
-            // `rows` 長を維持する契約）。
+            // 退化ケースの回帰確認: `rows == 0`（`w` あり。`dw` が `hidden` 長のゼロベクトルになる契約）と
+            // `hidden == 0`（`rstd` が `rows` 長を維持する契約）。
             assert_rmsnorm_backward_parity(
                 &rmsnorm,
                 817,
@@ -470,19 +418,11 @@ fn assert_rmsnorm_backward_dw_split_parity(
     // ============================================================
     // 【主検査】独立 CPU 参照実装による forward→backward end-to-end parity
     // ============================================================
-    // codex-review 指摘（PR #1120）: GPU forward の `rstd` を CPU 参照へ
-    // 流用する方式を主検査にすると、「独立 CPU 参照実装による
-    // forward→backward の end-to-end 一致」という検証そのものが失われる
-    // （rstd 単体 + 同一 rstd 供給下の dw/dx を別々に通しても、rstd の
-    // 許容内差が `rows` 方向に蓄積する dw 誤差を拘束できない）。この
-    // 指摘は妥当であり、主検査は必ず独立 CPU 参照実装（`rstd` も dw も
-    // GPU の内部実装詳細〈split-K の有無・ブロック分割〉を一切参照せず
-    // 独自に計算する）で行う。GB10 実機で観測された FAIL（イシュー
-    // #1102・`docs/perf/cuda-parity-baseline.md` §9）はこの主検査に対して
-    // **カーネル側**（forward の二乗和 `acc` を `double` アキュムレータ化。
-    // `kernels_rmsnorm.rs` §9.7 追補）で解消を図った。tolerance
-    // （`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）・本関数の
-    // 判定対象・ケース表は一切変更していない。
+    // GPU forward の `rstd` を CPU 参照へ流用する方式を主検査にすると、独立 CPU 参照実装による
+    // forward→backward の end-to-end 一致という検証そのものが失われる（rstd の許容内差が `rows` 方向に
+    // 蓄積する dw 誤差を拘束できない）。そのため主検査は `rstd` も dw も GPU の内部実装詳細
+    // 〈split-K の有無・ブロック分割〉を参照せず独自に計算する独立 CPU 参照実装で行う。tolerance
+    // （`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）・判定対象・ケース表は緩めない。
     let (cpu_dx, cpu_dw) =
         cpu_rmsnorm_backward_reference(&x_data, Some(&w_data), &dy_data, eps, rows, hidden, None);
 
@@ -506,17 +446,13 @@ fn assert_rmsnorm_backward_dw_split_parity(
     );
 
     // ============================================================
-    // 【追加検査】カーネル単体の縮約式・境界処理の検証（主検査を置き換え
-    // ない。イシュー #1102・#1105 の切り分けで有用性が実証された補助
-    // 検査として維持する）
+    // 【追加検査】カーネル単体の縮約式・境界処理の検証（主検査を置き換えない補助検査）
     // ============================================================
 
-    // rstd バッファ自体の parity: GPU forward が保存した `rstd` バッファ
-    // 自体の取り違え・破損（縮約式や境界処理と無関係な経路のバグ）を
-    // 検出する（Bugbot 指摘対応: `hidden == 0` では GPU 側
-    // `1.0f / sqrtf(fma(0, inv_n, eps))` が有限値 `1/sqrt(eps)` を書く
-    // ため、`cpu_rmsnorm_rstd_reference` も同じ値を返すよう統一済み。
-    // 同関数のドキュメンテーションコメント参照）。
+    // rstd バッファ自体の parity: GPU forward が保存した `rstd` バッファ自体の取り違え・破損
+    // （縮約式や境界処理と無関係な経路のバグ）を検出する（`hidden == 0` では GPU 側
+    // `1.0f / sqrtf(fma(0, inv_n, eps))` が有限値 `1/sqrt(eps)` を書くため、`cpu_rmsnorm_rstd_reference`
+    // も同じ値を返す。同関数のドキュメンテーションコメント参照）。
     let cpu_rstd = cpu_rmsnorm_rstd_reference(&x_data, eps, rows, hidden);
     fandhe_ai_backend_cpu::parity::assert_parity(
         &format!(

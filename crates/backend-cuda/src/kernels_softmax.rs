@@ -1,118 +1,31 @@
-//! online softmax（FlashAttention-2 型）順伝播カーネル（NVRTC 実行時
-//! コンパイル用の静的文字列。イシュー #594）。
+//! online softmax（FlashAttention-2 型）順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列。イシュー #594）。
 //!
-//! `softmax.rs`（呼び出し元）は本モジュールの 2 定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。構造イディオム（1 CTA = 1 warp・
-//! persistent block・1 パス／2 パスの 2 経路・`long long` ループ添字・
-//! `float4` ベクトル化条件）は `kernels_rmsnorm.rs`（#592）をそのまま踏襲
-//! する（`rmsnorm.rs`／`kernels_rmsnorm.rs` 冒頭コメント参照）。本コメントは
-//! RMSNorm と共通の設計判断は繰り返さず、softmax 固有の判断のみを記す。
+//! `softmax.rs`（呼び出し元）は本モジュールの 2 定数を `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。
+//! 構造イディオム（1 CTA = 1 warp・persistent block・1 パス／2 パス・`long long` ループ添字・`float4`
+//! ベクトル化条件・REQ-8 境界検査）は `kernels_rmsnorm.rs` 冒頭コメントを踏襲し（`hidden` を `cols` に読み替え）、
+//! ここでは softmax 固有の数値契約のみを記す。意味論の正は `tests/softmax_parity.rs` のテスト専用 CPU 参照実装
+//! （`f32::mul_add` 使用）で、判定は `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 複合判定）で行う。
 //!
-//! # 数値契約（online softmax 固有）
-//!
-//! - **`log2(e)` 事前スケールは「最大値との差分を取った後」に適用し
-//!   `exp2f` のみを使用**: `scale` 引数（ホスト側
-//!   `softmax.rs::CudaSoftmax::run_softmax_f32` が `std::f32::consts::LOG2_E`
-//!   を渡す。将来 attention 融合時の `log2(e)/sqrt(d)` 合成を見込んだ引数化）
-//!   は、オンライン最大値 `m`（**入力と同じ生ドメイン。スケール未適用**）
-//!   との差分 `(raw - m) * scale` を計算する `exp2f` 呼び出し直前でのみ
-//!   乗算する。`e^x = 2^(x*log2(e))` の恒等式によりカーネル内は
-//!   **`expf` を一切使わず `exp2f` のみ**で完結する（GPU のハードウェア
-//!   `exp2` 命令に直結させる定石）という性質は保ったまま、`raw * scale`
-//!   を先に計算しない（イシュー #594 PR #712 codex-review 指摘・P1 修正:
-//!   旧実装は `v = raw * scale` を最大値減算より先に行っていたため、
-//!   `raw = f32::MAX` のような有限な極値でも `v = +Inf` へオーバーフロー
-//!   し、続く `m_new = max(m, v) = +Inf` と合わせて `exp2f(v - m_new) =
-//!   exp2f(Inf - Inf) = NaN` が発生していた。CPU 参照実装
-//!   〈`tests/softmax_parity.rs`〉は max-sub 後に指数を取るため同じ
-//!   `±f32::MAX` 付近の入力でも有限な結果になり、バックエンド間の数値
-//!   契約〈`.claude/rules/coding-rust.md` の FMA 契約統一・複合誤差判定と
-//!   同種の一致要件〉が破られていた。差分 `raw - m` は `m` が走査済み
-//!   最大値であるため常に `<= 0` であり、スケール未適用の生ドメインで
-//!   引き算することで同種のオーバーフローを避ける）。
-//! - **オンライン最大値更新・補正係数スキップ**: 各 lane は担当要素を
-//!   走査しながら `m`（走査済み最大値。**生ドメイン**。上記参照）・`l`
-//!   （走査済み分母）を同時更新する。`m_new = max(m, raw)` が **更新
-//!   されたときのみ** `l *= exp2f((m - m_new) * scale)` を実行し
-//!   （更新されない場合は `correction = 1` の乗算を省く）、続けて
-//!   `l += exp2f((raw - m_new) * scale)` する。warp 内の 32 lane 間の
-//!   結合（5 段 `__shfl_xor_sync` butterfly。offset 16→8→4→2→1）でも
-//!   同じ補正係数スキップを適用する。
-//! - **2 段シャッフルではなく 5 段 butterfly を採る理由**: 参照実装
-//!   （metal-flash-attention）は幅 1・8 の 2 段シャッフルで済ませるが、
-//!   これは Metal simdgroup の Morton 順（zigzag）レーンレイアウト
-//!   固有の最適化であり（`docs/backend-metal-morton-mapping-decision.md`
-//!   の「標準 API 下では Morton 順マッピングが適用できない」という判断と
-//!   根が同じ）、CUDA の warp は線形（lane 0..31 が連番）レーンレイアウト
-//!   のため 2 段では全 32 lane を結合しきれない。よって
-//!   `kernels_rmsnorm.rs` の Σx² butterfly reduction と同じ 5 段
-//!   （offset 16→1）を採用し、CUDA の線形レーンレイアウトで全 lane の
-//!   `(m, l)` ペアを正しく結合する。
-//! - **境界マスク定数（有限値。`-INFINITY` 不使用。イシュー #594 PR #712
-//!   codex-review 指摘・Cursor Bugbot 指摘の P1 修正で `-0.875f *
-//!   __FLT_MAX__` マージン方式から本方式へ変更）**: lane の初期値は
-//!   `m = SOFTMAX_MASK_E2`（自前リテラル `-3.402823466e+38f`。`f32` が
-//!   表現できる**最小の有限値**であり `f32::MAX` へビット正確に丸まる。
-//!   **生ドメイン**〈上記「`log2(e)` 事前スケール」参照。`m` は
-//!   スケール未適用のため、このマスク値も生ドメインの値として機能する〉・
-//!   `l = 0`。当初は Clang/NVRTC のプリプロセッサ組み込みマクロ
-//!   `__FLT_MAX__`（`<cfloat>`/`<float.h>` の include を要求しない）を
-//!   使っていたが、compute_121（DGX Spark GB10）向け NVRTC コンパイルで
-//!   `__FLT_MAX__` が未定義になり softmax parity テストが失敗する実測が
-//!   あったため（イシュー #1101）、ターゲット・NVRTC バージョンに依存
-//!   しない自前の定数リテラルへ置換した（`kernels_rmsnorm.rs` 同様
-//!   「ビルド時に nvrtc/CUDA ヘッダを一切要求しない」契約は維持）。
-//!   旧実装（`-0.875f * __FLT_MAX__` のマージン値）は「行の全要素がこの
-//!   マスク値未満の正規の有限入力」（例: 全要素 `-f32::MAX`）で `m` が
-//!   一度も更新されず、`exp2f((raw - m) * scale)` が 0 へアンダーフロー
-//!   して `l == 0` のまま `inv_l == Inf`・最終出力 `0 * Inf == NaN` に
-//!   なる欠陥があった。**マスク値は `f32` の有効な値域の下限その
-//!   ものであるため、いかなる正規の有限入力 `raw` についても常に
-//!   `raw >= m_init` が成立する**。よって `fmaxf` によるオンライン最大値
-//!   `m` は非空の行では必ずその行の真の最大値へ収束する（`raw` が
-//!   マスク値そのもの、すなわち `raw == m` の場合は `m_new == m` となり
-//!   `m` は「更新されない」が、これは既に真の値と一致しているため無害
-//!   であり、旧実装の「マスク値未満の入力に対して `m` が真の値へ到達
-//!   できない」欠陥とは異なる）。最大値を保持する要素は常に
-//!   `exp2f((raw - m) * scale) == exp2f(0) == 1` を `l` へ加算するため、
-//!   非空の行では常に `l >= 1` となり `inv_l = 1.0f / l` が有限になる
-//!   （旧実装の `l == 0 → inv_l == Inf → 0 * Inf == NaN` という失敗
-//!   経路がそもそも成立しなくなる）。加えて「担当要素ゼロの lane 同士」
-//!   が結合する場合も `m_t == m == m_o`（マスク値どうしで等しい）となり、
-//!   本ファイルの補正係数スキップ条件（`m_new > m` のときのみ `exp2f`
-//!   の差分計算を行う。この条件は **狭義**の `>` であり `m_new == m` の
-//!   等値ケースは分岐に入らない）により減算自体が発生しないため NaN を
-//!   生まない（`-INFINITY` を直接使わない理由と同じ設計。
-//!   `(-INF) - (-INF) = NaN` を避けるのと同様、等値の場合は分岐で減算を
-//!   スキップする構造そのものが NaN を防ぐ。この性質は「実データを持つ
-//!   lane の `m` がたまたまマスク値と一致する」ケース——例えば行の最大値
-//!   自体が `-f32::MAX` であるケース——にも同様に適用され、空 lane との
-//!   結合に限らない）。値の妥当性は `softmax.rs` の数値検証テスト
-//!   （`mask_value_e2_f32` 系）で個別に確認する（参照実装の値を無検証で
-//!   採用しない。実装計画 §3.3）。ホスト側の
-//!   `softmax.rs::SOFTMAX_MASK_E2_F32` 定数（`-f32::MAX`）と同一の値で
-//!   あるため、ホスト・デバイス間でビット同一の値になる。
-//!   **なお全要素が `-INFINITY` である行は本方式でも `l == 0` のまま
-//!   （`exp2f(-inf) == 0` が全要素で加算されるため）であり出力は NaN に
-//!   なるが、これは数学的に softmax(全要素 `-inf`) が `0/0` で未定義な
-//!   ケースであり、CPU 参照実装（`tests/softmax_parity.rs`）も
-//!   `(-inf) - (-inf) = NaN` で同じく NaN を返すため、バックエンド間の
-//!   数値契約は破られない（本欠陥修正の対象は有限入力のみ）。
-//! - **意味論の正**: `tests/softmax_parity.rs` 内のテスト専用 CPU 参照
-//!   実装（`f32::mul_add` 使用）が意味論の正である。`onnx-interop` 側の
-//!   素朴実装（3 パス）とも parity を取るが、本カーネルの数値的な正は
-//!   `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 複合判定）で判定する。
-//!
-//! # ベクトル化・ループ添字・REQ-8 境界検査
-//!
-//! `kernels_rmsnorm.rs` 冒頭コメント「ベクトル化と REQ-8」「ループ添字の
-//! オーバーフロー安全性」と同一方針（`hidden` を `cols` に読み替える）。
-//! `float4` ロードは `cols % 4 == 0` の場合のみ適用し、手動境界チェック
-//! `if (base + 3 < cols)` はベクトル化適用時も維持する。grid-stride
-//! ループの添字（`row`／`base`／`i`）は `long long` で宣言し、`cols`／
-//! `rows` が `i32::MAX` 近傍でも `int` 添字の signed overflow による境界
-//! チェック迂回を防ぐ（同ファイルの `#[cfg(test)]` ソース文字列回帰
-//! テストで検査する）。
+//! - **`log2(e)` 事前スケールは差分の後に適用し `exp2f` のみを使う**: `scale`（ホスト側 `LOG2_E`）は、オンライン
+//!   最大値 `m`（入力と同じ**生ドメイン**）との差分 `(raw - m) * scale` を計算する `exp2f` 直前でのみ乗算する。
+//!   `raw * scale` を先に計算すると `raw = f32::MAX` 等の有限な極値で `+Inf` へオーバーフローし
+//!   `exp2f(Inf - Inf) = NaN` になり、CPU 参照実装と数値契約が食い違う。`raw - m` は常に `<= 0` で安全。
+//! - **オンライン最大値更新・補正係数スキップ**: 各 lane は走査しながら `m`（走査済み最大値）・`l`（走査済み
+//!   分母）を更新し、`m_new = max(m, raw)` が更新されたときのみ `l *= exp2f((m - m_new) * scale)` を実行し（更新されない場合は `correction = 1` の乗算を省く）、続けて
+//!   `l += exp2f((raw - m_new) * scale)` する。
+//!   warp 内 32 lane の結合（5 段 `__shfl_xor_sync` butterfly。offset 16→1）にも同じスキップを適用する。
+//! - **5 段 butterfly を採る理由**: 参照実装（metal-flash-attention）の 2 段シャッフルは Metal simdgroup の
+//!   Morton 順レーンレイアウト固有で、線形レーンの CUDA warp では全 32 lane を結合しきれない
+//!   （`docs/backend-metal-morton-mapping-decision.md`）。
+//! - **境界マスク定数は有限値（`-INFINITY` 不使用）**: lane の初期値は `m = SOFTMAX_MASK_E2`
+//!   （`-3.402823466e+38f`）・`l = 0`。`__FLT_MAX__` は compute_121 向け NVRTC で未定義になる実測があるため
+//!   使わない（イシュー #1101）。マスクは値域の下限なので有限入力は常に `raw >= m_init` で、非空の行では `l >= 1`・`inv_l` は
+//!   有限になり、担当要素ゼロの lane 同士の結合もスキップ条件が狭義の `m_new > m` のため NaN を生まない。
+//!   ホスト側 `softmax.rs::SOFTMAX_MASK_E2_F32`（`-f32::MAX`）とビット同一。全要素 `-INFINITY` の行は NaN
+//!   だが数学的に未定義で、CPU 参照実装も NaN を返す。
+//! - ベクトル化・ループ添字: `float4` ロードは `cols % 4 == 0` の場合のみ適用し、手動境界チェック `if (base + 3 < cols)` は
+//!   ベクトル化時も維持する。grid-stride ループの添字（`row`／`base`／`i`）は `long long` で宣言し、`cols`／`rows` が
+//!   `i32::MAX` 近傍でも `int` 添字の signed overflow による境界チェック迂回を防ぐ（`#[cfg(test)]` のソース文字列回帰テストで検査）。
 
 /// 1 スレッドブロックあたりのスレッド数（1 warp = 32 固定）。
 /// `kernels_rmsnorm.rs::RMSNORM_BLOCK_DIM` と同じ理由（`__shfl_xor_sync`／
@@ -663,17 +576,12 @@ mod tests {
         }
     }
 
-    /// `log2(e)` 事前スケール順序（本ファイル冒頭コメント「`log2(e)`
-    /// 事前スケール」参照。イシュー #594 PR #712 codex-review 指摘・P1・
-    /// threadId PRRT_kwDOTuUCJc6ZtHwL の直接的な回帰テスト）: ソース文字列
-    /// に対し「最大値との差分を取った後に `scale` を乗算する」形
-    /// （`(raw - m_new) * scale` 等）が存在し、「差分より先に `scale` を
-    /// 乗算する」形（`raw * scale` 等。旧実装は `float v = raw * scale;`
-    /// のように最大値減算より先にスケールしていた）が存在しないことを
-    /// 検査する。実機必須の数値回帰（`f32::MAX` 入力）は
-    /// `softmax_parity.rs::softmax_numerically_stable_for_extreme_inputs`
-    /// （`#[ignore]`）で別途検証するため、本テストは実機非依存で
-    /// ソースコード構造そのものの後退を防ぐ役割を持つ。
+    /// `log2(e)` 事前スケール順序の回帰テスト（本ファイル冒頭「`log2(e)` 事前スケール」参照）:
+    /// ソース文字列に「最大値との差分を取った後に `scale` を乗算する」形（`(raw - m_new) * scale` 等）が
+    /// 存在し、「差分より先に `scale` を乗算する」形（`raw * scale` 等）が存在しないことを検査する。
+    /// 実機必須の数値回帰（`f32::MAX` 入力）は
+    /// `softmax_parity.rs::softmax_numerically_stable_for_extreme_inputs`（`#[ignore]`）で別途検証し、
+    /// 本テストは実機非依存でソース構造の後退を防ぐ。
     #[test]
     fn onepass_and_twopass_scale_multiply_happens_after_max_subtraction() {
         for src in [

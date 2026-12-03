@@ -1,91 +1,25 @@
-//! Tensor Core（WMMA TF32／WMMA f16）経路の実機実測・数値一致検証
-//! （TASK-11.1e・#64）。
+//! Tensor Core（WMMA TF32／WMMA f16）経路の実機実測・数値一致検証（TASK-11.1e・#64）。
 //!
-//! ## 位置づけ
+//! 経路別 parity テストは経路単体の検証に閉じているため、本ファイルは「Tensor Core 経路が tiled f32 に対して
+//! TFLOPS で優位」と「複合判定通過」を 1 回の実機実行で横断的に記録する（#64 受け入れ条件）。
 //!
-//! TASK-11.1a〜d（#60〜#63）で WMMA(TF32)／WMMA(f16) の基本・opt カーネルと
-//! 経路別 parity テスト（`tests/gemm_wmma_tf32.rs`・`tests/gemm_wmma_tf32_opt.rs`・
-//! `tests/gemm_wmma.rs`・`tests/cpu_cuda_wmma_parity.rs`・`tests/gemm_wmma_f16_opt.rs`）
-//! は整備済みだが、それらは経路単体の検証に閉じており「Tensor Core 経路が
-//! tiled f32 基準に対して TFLOPS で優位である」ことと「複合判定通過」を
-//! 1 回の実機実行で横断的に記録する導線が存在しなかった（#64 受け入れ条件
-//! 「実機実測記録（TFLOPS・複合判定通過）が残されている」）。
+//! 1. [`tensor_core_tflops_record`]: tiled f32／WMMA TF32（opt）／WMMA f16（opt）を
+//!    `bench_harness::protocol::run`（warmup 20・計測 20、正本 TASK-8.1 準拠）で計測し、
+//!    `BenchReport::to_json` で構造化出力する（`docs/perf/cuda-tensor-core-measurement.md` へ転記できる形式）。
+//! 2. [`tensor_core_parity_record`]: TF32・f16 経路の複合判定（`fandhe_ai_backend_cpu::assert_parity`。
+//!    REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体）通過を記録用に出力する。判定式・閾値はローカル複製しない。
 //!
-//! 本ファイルは以下 2 点を提供する:
-//!
-//! 1. [`tensor_core_tflops_record`]: tiled f32／WMMA TF32（opt）／WMMA f16
-//!    （opt）3 経路の `bench_harness::protocol::run`（warmup 20・計測 20、
-//!    正本 TASK-8.1 準拠）による計測を 1 テスト内で行い、
-//!    `bench_harness::report::BenchReport::to_json` で構造化出力する
-//!    （`--nocapture` 実行で `docs/perf/cuda-tensor-core-measurement.md` の
-//!    記録テンプレートへ転記できる形式）。
-//! 2. [`tensor_core_parity_record`]: TF32・f16 経路の複合判定
-//!    （`fandhe_ai_backend_cpu::assert_parity`。REQ-2 統一複合判定「相対誤差 1e-3
-//!    未満 または 絶対誤差 1e-5 未満」の唯一の実体）通過を記録用に明示
-//!    出力する。判定式・閾値はここでローカル複製しない
-//!    （`.claude/rules/coding-rust.md`）。
-//!
-//! ## 実機前提
-//!
-//! 両テストとも実機（DGX Spark GB10 等、compute capability 7.0 以降）必須の
-//! `#[ignore]` 分離テストであり、通常 CI（GitHub ホステッド・CUDA 実機なし）
-//! では実行されない（`.claude/rules/ci.md`「実機依存」）。CUDA デバイス・
-//! opt カーネルが利用できない環境では `.expect` により失敗が顕在化する
-//! 設計とし、実機以外での silent green を許さない（既存 `tests/
-//! gemm_wmma_tf32_opt.rs` の `#[ignore]` テスト群と同じ規約）。
-//!
-//! opt カーネルの可用性は `wmma_tf32_opt_available`／`wmma_f16_opt_available`
-//! で事前に断定してから計測する（PR #256 レビュー指摘「opt 経路の可用性を
-//! 断定せず計測すると基本版へのサイレントフォールバックで green になり
-//! うる」への対処。`gemm.rs::CudaGemm::wmma_tf32_opt_available`・
-//! `gemm_wmma.rs::CudaWmmaGemm::wmma_f16_opt_available` ドキュメンテーション
-//! コメント参照）。
-//!
-//! ## カーネル単体計測への切り替え（イシュー #1123 是正）
-//!
-//! 旧プロトコルは `run_tiled_f32`／`run_wmma_tf32`／`run_f16`（転送＋
-//! カーネル実行の合算計測）から dtype 別の転送のみ計測を差し引いた
-//! 「計算のみ」の時間で TFLOPS を比較していた（PR #258 レビュー指摘
-//! 「f16 benchmark rewards smaller transfers」対応。f32 系は 4 byte/要素・
-//! f16 系は 2 byte/要素で転送バイト数が異なるための補正）。GB10 実機実測
-//! （2026-09-03）で、この減算プロトコルは大容量バッファ（4096 で 1 個
-//! あたり 32 MB 超）の per-call アロケーション＋転送が二峰性（0.263 s／
-//! 0.275 s と大きく乖離）を示す既知病態
-//! （`docs/perf/cuda-wmma-f16-perf-triage.md`）により破綻することが
-//! 判明した。
-//!
-//! 本ファイルは各経路の常駐バッファ API（`CudaGemm::upload_f32`／
-//! `alloc_output_f32`／`launch_tiled_f32`／`launch_wmma_tf32`、
-//! `CudaWmmaGemm::upload_f16`／`alloc_output_f16`／`launch_f16`、いずれも
-//! `synchronize`）で H2D/D2H・バッファ確保を計測区間の外へ完全に排除した
-//! 「カーネル単体」（`launch → synchronize` のみ）計測へ切り替える。
-//! 転送バイト数差の補正（差し引き）は、転送そのものを計測区間に含めない
-//! ことでより根本的に解消されるため、dtype 別の転送のみ計測・減算・
-//! 「転送のみ ≥ 合算」プロトコル整合性検査は行わない。
-//!
-//! ## f16 経路の本番 auto 経路追従（イシュー #1160）
-//!
-//! #1160 で `CudaGemmAuto::run_f16` の `MatrixUnit` 分岐 mma 優先化
-//! （`gemm_auto::select_f16_matrix_unit_impl`）自体は §5.6 設計どおり
-//! 実装済みで、mma 優先を有効化する `gemm_auto::
-//! MMA_PRIORITY_PRODUCTION_ENABLED` は K=4096 非後退ゲートの `MmaF16`
-//! baseline ceiling が #1190（PR #1207）でユーザー承認・反映された
-//! ことを受けて **#1191 で `true`（mma 優先）へ復帰済み**（`gemm_auto.rs`
-//! 該当 docblock 参照）。本ファイルの f16 assert（Tensor Core 経路が
-//! tiled f32 を上回ること）が比較する対象カーネルは、本番が実際に
-//! 選ぶ実装へ追従させる。選択器（`auto.mma_available()`。
-//! `internal-diagnostics` feature 無効時も使える公開 API）が示す
-//! 実装（cc>=8.0・整列形状・mma 構築済みなら `CudaMmaGemm`、それ以外
-//! は `CudaWmmaGemm`（opt））のカーネル単体計測を「本番 f16 経路」の
-//! 代表値として assert に使う（`gemm_auto::select_f16_matrix_unit_impl`
-//! の判定順序と同じ fail-safe 優先順位）。`internal-diagnostics`
-//! feature 有効時はさらに、診断アクセサ（`f16_matrix_unit_impl`）が
-//! 実際に選ぶ実装と本テストが計測する実装が食い違わないことを
-//! fail-closed に検査する（選択器が選ばない経路を黙って計測し続けて
-//! 本番経路との乖離を見逃す false-green を防ぐ）。`wmma_f16_opt` は
-//! mma 未構築（cc<8.0・NVRTC 失敗）等のフォールバック環境限定で使わ
-//! れる経路として assert 対象のまま扱う（`docs/perf/
-//! cuda-wmma-f16-perf-triage.md` §8「`wmma_f16_opt` の扱い」参照）。
+//! - 実機前提: 両テストとも実機（DGX Spark GB10 等、cc 7.0 以降）必須の `#[ignore]` 分離テストで、通常 CI では
+//!   実行されない（`.claude/rules/ci.md`「実機依存」）。実機以外での silent green を許さないよう `.expect` で
+//!   失敗を顕在化し、opt カーネルの可用性は `wmma_tf32_opt_available`／`wmma_f16_opt_available` で計測前に
+//!   断定する（基本版へのサイレントフォールバックで green になるのを防ぐ）。
+//! - 計測対象: 常駐バッファ API（`upload_*`／`alloc_output_*`／`launch_*`）で H2D/D2H・確保を計測区間の外へ
+//!   排除し、`launch → synchronize` のカーネル単体を計測する（大容量バッファの per-call 転送が二峰性を示す
+//!   既知病態〈`docs/perf/cuda-wmma-f16-perf-triage.md`〉のため、転送のみ計測の差し引きは行わない）。
+//! - f16 経路: 比較対象は本番 auto 経路が実際に選ぶ実装（cc>=8.0・整列形状・mma 構築済みなら `CudaMmaGemm`、
+//!   それ以外は `CudaWmmaGemm`（opt））に追従する（`gemm_auto::select_f16_matrix_unit_impl`・
+//!   `MMA_PRIORITY_PRODUCTION_ENABLED = true`）。`internal-diagnostics` 有効時は診断アクセサ
+//!   （`f16_matrix_unit_impl`）の選択と計測対象の食い違いを fail-closed に検査する（§8 参照）。
 
 use bench_harness::{BenchReport, MeasurementConfig};
 use fandhe_ai_backend_cuda::{CudaDevice, CudaGemm, CudaGemmAuto, CudaMmaGemm, CudaWmmaGemm};
@@ -179,18 +113,11 @@ fn tensor_core_tflops_record() {
             .expect("BenchReport::to_json must succeed for a validated report")
     );
 
-    // WMMA TF32（opt もしくは opt-staged。上記 assert は opt 版の可用性の
-    // みを保証しており、`launch_wmma_tf32` の 3 段選択（staged→opt→basic。
-    // `gemm.rs::launch_wmma_tf32`／`run_wmma_tf32` ドキュメンテーション
-    // コメント参照）は整列形状（`n%4==0 && k%4==0`）かつ staged 版が
-    // 利用可能ならそちらを最優先で選ぶ。M=N=K=4096 は整列形状であるため
-    // 実機では staged 経路が選ばれる可能性が高い。記録ラベルを固定文字列
-    // にすると実際に計測したカーネルと食い違う（イシュー #1106・
-    // PR #1115 codex-review P1 指摘対応）ため、`CudaGemm::
-    // wmma_tf32_routed_path_is_staged` で実際に選択された経路を判定して
-    // ラベルへ反映する（`launch_wmma_tf32` も `run_wmma_tf32` と同一の
-    // 3 段選択ロジックを使うため、この判定は常駐 API 経由でも引き続き
-    // 正確）。
+    // WMMA TF32（opt もしくは opt-staged）。上記 assert は opt 版の可用性のみを保証し、`launch_wmma_tf32` の
+    // 3 段選択（staged→opt→basic。`gemm.rs::launch_wmma_tf32`／`run_wmma_tf32` 参照）は整列形状
+    // （`n%4==0 && k%4==0`）かつ staged 版が利用可能なら staged を最優先で選ぶ（M=N=K=4096 は整列形状）。
+    // 記録ラベルを固定文字列にすると実際に計測したカーネルと食い違うため、
+    // `CudaGemm::wmma_tf32_routed_path_is_staged` で実際に選択された経路をラベルへ反映する。
     let tf32_path_label = if gemm.wmma_tf32_routed_path_is_staged(n, k) {
         "wmma_tf32_staged"
     } else {
@@ -344,34 +271,17 @@ fn tensor_core_tflops_record() {
         );
     }
 
-    // #64 受け入れ条件・既存 `wmma_tf32_opt_exceeds_tiled_f32_tflops_at_4096`
-    // と同じ判断根拠: Tensor Core 経路は tiled f32 を上回ることを実機で
-    // 確認する（相対比較。転送区間を除いたカーネル単体 TFLOPS での比較へ
-    // 切り替えた〈イシュー #1123 是正〉ため、判定式自体は変更しない
-    // 〈緩和なし〉まま比較対象の量だけをカーネル単体 TFLOPS へ差し替える。
-    // 本ファイル冒頭コメント参照）。
+    // Tensor Core 経路は tiled f32 を上回ることを実機で確認する（#64 受け入れ条件・既存
+    // `wmma_tf32_opt_exceeds_tiled_f32_tflops_at_4096` と同じ判断根拠）。転送区間を除いたカーネル単体
+    // TFLOPS で比較し、判定式自体は緩和しない（本ファイル冒頭参照）。
     //
     // TF32 経路: 実機で外れた場合は緩和せず #186 へ引き渡す。
     //
-    // f16 経路: イシュー #1123 是正版（旧比較対象 `wmma_f16_opt`）では
-    // GB10 実機実測（2026-09-03）で本 assert が red だった（wmma_f16_opt
-    // カーネル単体 4.391〜4.496 TFLOPS が tiled f32 カーネル単体
-    // 6.776〜6.790 TFLOPS を下回る）。イシュー #1160 で比較対象を
-    // 「本番 f16 経路が実際に選ぶ実装」へ動的に追従させる方式へ
-    // 差し替えたことで、`MMA_PRIORITY_PRODUCTION_ENABLED = true`
-    // （mma 優先。#1123 で確認済みの mma.sync パイプラインの優位性
-    // ・tiled f32 比約 7〜11 倍）を一時的に有効化した状態での GB10
-    // 実機実測では本 assert は pass した（`docs/perf/
-    // cuda-wmma-f16-perf-triage.md` §8.3 実測記録）。本番既定は当時
-    // K=4096 非後退ゲートの `MmaF16` baseline ceiling 未承認（PR #1179
-    // codex-review 指摘）により `MMA_PRIORITY_PRODUCTION_ENABLED = false`
-    // （wmma 優先）へ一時的に差し戻していたが、#1190（PR #1207）で
-    // ceiling がユーザー承認値で反映されたことを受け、#1191 で
-    // `true` へ復帰した。この本番既定（`true`）のまま本テストを GB10
-    // 実機実行すると `production_f16_uses_mma = true` となり比較対象は
-    // `mma_sync_f16` となって本 assert は pass する（実測値は
-    // `docs/perf/cuda-wmma-f16-perf-triage.md` §8.6 に記録）。本テストは
-    // 実機 `#[ignore]` 分離のため通常 CI では実行されない。
+    // f16 経路: 比較対象は「本番 f16 経路が実際に選ぶ実装」へ動的に追従する。mma 優先
+    // （`MMA_PRIORITY_PRODUCTION_ENABLED = true`）では `production_f16_uses_mma = true` となり比較対象は
+    // `mma_sync_f16`（tiled f32 比約 7〜11 倍）で本 assert は pass する（実測値は
+    // `docs/perf/cuda-wmma-f16-perf-triage.md` §8.3・§8.6）。比較対象が `wmma_f16_opt` の場合は tiled f32 を
+    // 下回りうる（GB10 実測: 4.4 vs 6.8 TFLOPS）。本テストは実機 `#[ignore]` 分離のため通常 CI では実行されない。
     assert!(
         tf32_kernel_tflops > tiled_kernel_tflops,
         "WMMA TF32 opt（カーネル単体 {tf32_kernel_tflops:.3} TFLOPS）が tiled f32（カーネル単体 \
@@ -427,46 +337,25 @@ fn tensor_core_parity_record() {
     let c_gpu_tf32 = gemm
         .run_wmma_tf32(&a_tf32, &b_tf32, m, n, k)
         .expect("run_wmma_tf32 must succeed on CUDA-equipped test runner");
-    // 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity` に一本化する（ローカル
-    // 複製しない。`.claude/rules/coding-rust.md`）。実機で外れた場合は
-    // 緩和せず #186 へ引き渡す。
+    // 判定式・閾値は `fandhe_ai_backend_cpu::assert_parity` に一本化する（ローカル複製しない。
+    // `.claude/rules/coding-rust.md`）。実機で外れた場合は緩和せず #186 へ引き渡す。
     //
-    // **PR #1115（イシュー #1106）codex-review P1 指摘対応**: 本テストを
-    // `common::parity_baseline::assert_no_parity_regression`（既知不合格
-    // ベースライン許容の非後退判定）へ置換していた変更を revert した
-    // （AGENTS.md「数値契約の片側変更」・`.claude/rules/coding-rust.md`
-    // 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」に
-    // 抵触するとの指摘）。TF32 経路が REQ-2 統一複合判定を最小形状から
-    // 恒常的に満たさない既知状態（`docs/spec/04-requirements.md` REQ-2
-    // の 2026-08-29 追記）にあること自体は事実だが、その非後退監視は
-    // 本ファイルには併設しない（**PR #1115 codex-review 再指摘対応**:
-    // 併設していた `tensor_core_parity_record_tf32_non_regression` は
-    // `wmma_tf32_opt_available()` の確認後に公開 API `run_wmma_tf32` を
-    // 呼んでいたが、整列形状（512×512×512。`n%4==0 && k%4==0`）では
-    // `run_wmma_tf32` の 3 段選択が staged 経路を最優先で選ぶため
-    // （`gemm.rs::run_wmma_tf32` ドキュメンテーションコメント参照）、
-    // 実際には staged 経路の結果を `ParityPath::WmmaTf32Opt` の記録値に
-    // 対して判定してしまっていた。`common/parity_baseline.rs` の
-    // `ParityPath::WmmaTf32Opt` ドキュメンテーションコメントが明記する
-    // とおり、opt カーネル単独の非後退監視は公開 API 経由では行わず
-    // `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_parity_does_not_regress`
-    // （`src/gemm.rs`。private field 経由で 3 段選択を経由せず opt
-    // カーネルを直接強制実行し、512×512×512 seed=0x7A0 行を含む全
-    // `WmmaTf32Opt` 行を検査する）が既に正しく行っている。実際に選ばれた
-    // staged 経路専用の非後退監視を追加するには 512×512×512 形状の
-    // `ParityPath::WmmaTf32Staged` ベースライン行の新規実機実測が必要
-    // だが未実施のため、推定値を書かず（`docs/perf/cuda-parity-baseline.md`
-    // 「ベースライン更新規約」）このファイルでは追加しない。よって本ファイル
-    // からは重複かつ誤判定だった非後退テストを削除し、`src/gemm.rs` 側の
-    // 既存の正しい検査に一本化する）。
+    // 既知不合格ベースライン許容の非後退判定（`common::parity_baseline::assert_no_parity_regression`）への
+    // 置換は行わない（`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」
+    // に抵触するため）。TF32 経路が REQ-2 統一複合判定を最小形状から恒常的に満たさない既知状態
+    // （`docs/spec/04-requirements.md` REQ-2）の非後退監視は本ファイルに併設しない: 整列形状（512×512×512）では
+    // `run_wmma_tf32` の 3 段選択が staged 経路を最優先で選ぶため、公開 API 経由では opt 記録値
+    // （`ParityPath::WmmaTf32Opt`）に対して staged の結果を判定してしまう。opt カーネル単独の監視は
+    // `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_parity_does_not_regress`（`src/gemm.rs`。
+    // private field 経由で opt を直接強制実行）が行っている。staged 専用の監視には 512×512×512 の
+    // `ParityPath::WmmaTf32Staged` ベースライン行の新規実機実測が必要で未実施のため、推定値を書かず
+    // 追加しない（`docs/perf/cuda-parity-baseline.md`「ベースライン更新規約」）。
     fandhe_ai_backend_cpu::assert_parity(
         "tensor_core_parity_record tf32 512x512x512",
         &c_gpu_tf32,
         &c_ref_tf32,
     );
-    // 実際に選択された経路（staged／opt）をラベルへ反映する（上記
-    // `tf32_path_label` と同じ理由。イシュー #1106・PR #1115 codex-review
-    // P1 指摘対応）。
+    // 実際に選択された経路（staged／opt）をラベルへ反映する（上記 `tf32_path_label` と同じ理由）。
     let tf32_record_path_label = if gemm.wmma_tf32_routed_path_is_staged(n, k) {
         "wmma_tf32_staged"
     } else {
