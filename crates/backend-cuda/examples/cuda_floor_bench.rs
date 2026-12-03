@@ -1,38 +1,14 @@
-//! TASK-8.3c（#157）: CUDA 最適化後下限（暫定 40%）の再実測バイナリ。
+//! CUDA 最適化後下限（暫定 40%）の再実測バイナリ（TASK-8.3c）。
 //!
-//! REQ-8 の CUDA f32/f16 最適化後下限 40% は「tensor core 実装完了後の
-//! 実測で再確定する」という条件付きの**暫定値**である
-//! （`docs/spec/04-requirements.md`「CUDA f32 対 PyTorch CUDA」行・
-//! `docs/spec/05-tasks.md` TASK-8.3「CUDA f32/f16 の最適化後下限（暫定値
-//! 40%）は Tensor Core 実装完了後の実測で再確定する」）。TASK-11.1 系
-//! （#59〜#65・#186・#187）で tiled f32／WMMA(TF32) opt／WMMA f16 opt／
-//! `mma.sync` f16 パイプラインが `backend-cuda` に揃ったため、本バイナリは
-//! それらを PoC-v2-3 と同一形状（M=N=K=512/2048/4096）で再計測し、
-//! `docs/spec/04-requirements.md` の丸め規則（実測比率 10% 以上は 5% 刻み
-//! 切り下げ・10% 未満は 1% 刻み切り下げ・条件付き追加ステップなし）を
-//! 適用した**候補下限値**を出力する。
-//!
-//! 下限の最終確定は人間の判断事項であり（TASK-8.3「担当: 共同（計測実行は
-//! Claude Code、下限値の最終確定は人間）」）、本バイナリの出力は
-//! `docs/perf/cuda-floor-remeasurement.md` の実測記録テンプレへ転記した
-//! うえで #158（TASK-8.3d）に引き継ぐ。REQ-8 は「判定対象形状は演算律速域
-//! （M=N=K=2048・4096）の実測比率の最小値」と定めているため、512 は
-//! 参考値として出力するのみで候補下限値の算出には使わない。
-//!
-//! `crates/bench-harness` の TASK-8.2（下限判定モジュール。#151〜#153）は
-//! 本バイナリ実装時点（#157）では未マージだったため、丸め規則を本ファイル内に
-//! `floor_round` として一時的にインライン実装していた。TASK-8.2 モジュールの
-//! マージ後、本イシュー（#158・TASK-8.3d）で
-//! [`bench_harness::rounding::floor_lower_bound`] への一本化を実施済み
-//! （#157 の out-of-scope 申し送り「マージ後は #158/#159 で一本化する」対応。
-//! `docs/perf/performance-floor-decision.md` §6 参照）。
-//!
-//! `examples/` に置くのは、通常の `cargo test`／CI では実行されず
-//! ビルド検証（`cargo build --workspace --all-targets`）のみが CI で走る
-//! ようにするため（self-hosted runner をベンチ実行で占有しない。`ci.md`）。
-//! `bench-harness` は既に `backend-cuda` の `dev-dependencies`
-//! （`examples/gemm_mma_bench.rs` が使用）であり、本ファイルの追加に伴う
-//! `Cargo.toml` の変更は不要（`deps-policy.md` ユーザー承認事項に該当しない）。
+//! REQ-8 の CUDA f32/f16 最適化後下限 40% は、tensor core 実装完了後の実測で再確定する
+//! 暫定値である（`docs/spec/04-requirements.md`・`docs/spec/05-tasks.md` TASK-8.3）。
+//! 本バイナリは tiled f32・WMMA(TF32) opt・WMMA f16 opt・`mma.sync` f16 を PoC-v2-3 と同一形状
+//! （M=N=K=512/2048/4096）で再計測し、丸め規則（10% 以上は 5% 刻み・10% 未満は 1% 刻みの切り下げ。
+//! [`bench_harness::rounding::floor_lower_bound`]）を適用した候補下限値を出力する。
+//! 下限の最終確定は人間の判断で、出力は `docs/perf/cuda-floor-remeasurement.md` のテンプレへ
+//! 転記して #158（TASK-8.3d）に引き継ぐ。判定対象は演算律速域の 2048・4096 で、512 と 1024 は
+//! 参考値（候補下限の算出に使わない）。`examples/` に置くのは、CI でベンチを実行せずビルド検証
+//! だけを走らせ、self-hosted runner を占有しないため（`ci.md`）。
 //!
 //! ## 実行手順
 //!
@@ -40,92 +16,44 @@
 //! cargo run -p fandhe-ai-backend-cuda --example cuda_floor_bench --release
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc 非対応環境では、各経路の初期化失敗を
-//! 検出した時点でその経路をスキップし理由を表示する（`gemm_mma_bench.rs`
-//! と同じ環境適応分岐）。実測値は
-//! `docs/perf/cuda-floor-remeasurement.md` の記録テンプレへ転記する。
+//! CUDA・NVRTC 非搭載や cc 非対応の環境では、初期化に失敗した経路をスキップして理由を表示する。
 //!
-//! ## PyTorch 参照値の再計測（PR #349 codex-review 指摘 P1 対応）
+//! ## PyTorch 参照値の再計測
 //!
-//! REQ-8「いずれも同一ハードウェア上の同一バックエンド比較」を満たすため、
-//! `docs/spec/03-poc/poc-v2-3-cuda-gemm/code/pytorch/gemm_bench_torch_cuda.py`
-//! （または同一形状・同一プロトコルの再計測手段）を**本バイナリと同一
-//! 実機で**実行し、得られた値を以下の環境変数で注入できる:
+//! REQ-8 の同一ハードウェア比較のため、`gemm_bench_torch_cuda.py`
+//! （`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/pytorch/`）を本バイナリと同一実機で実行し、
+//! 環境変数で注入できる。
 //!
-//! - `CUDA_FLOOR_BENCH_PYTORCH_F32_{512,1024,2048,4096}` /
-//!   `_F16_{512,1024,2048,4096}`: 再計測した TFLOPS 値（正の有限浮動小数点数）。
-//!   再計測は `gemm_bench_torch_cuda.py` と同一の計測境界（下記「計測境界の
-//!   統一」節）で行うこと。1024 は #502（Phase B 完了時点の再計測）で
-//!   追加した参考形状で、PoC-v2-3 固定値が存在しないため env 注入が無い
-//!   限り対 PyTorch 比は `n/a` になる（`pytorch_f32_fixed`/
-//!   `pytorch_f16_fixed` ドキュメンテーションコメント参照）
-//! - `CUDA_FLOOR_BENCH_PYTORCH_SOURCE`: 再計測値の出所を明示する文字列
-//!   （例: `"poc-v2-3-cuda-gemm/code/pytorch/gemm_bench_torch_cuda.py 実行,
-//!   2026-08-08, 同一 GB10 個体"`）。値の注入だけでは根拠不足のため、出所
-//!   文字列が非空でない限り注入値は無視し組み込み固定値へフォールバックする
+//! - `CUDA_FLOOR_BENCH_PYTORCH_F32_{512,1024,2048,4096}` / `_F16_{...}`: 再計測した TFLOPS 値
+//!   （正の有限値。下記「計測境界の統一」と同じ境界で測る）。1024 は固定値が無く、注入が無い限り
+//!   対 PyTorch 比は `n/a`（`pytorch_f32_fixed` 参照）。
+//! - `CUDA_FLOOR_BENCH_PYTORCH_SOURCE`: 再計測値の出所を表す文字列。非空でない限り注入値は無視し、
+//!   組み込み固定値へフォールバックする。
 //!
-//! 判定対象形状（2048/4096）の f32・f16 それぞれについて、上記env変数が
-//! 両サイズとも有効な値を持つ場合のみ「同一実機再計測」を根拠とした
-//! 正式な `candidate optimized floor` を出力する。未注入または一部のみ
-//! 注入の場合、GPU 名が GB10 系であっても固定値（PoC-v2-3）は同一実機
-//! 再計測の代替にならないため `candidate optimized floor: n/a` とし、
-//! 参考比率のみを表示する（codex-review 指摘「GPU 名の部分一致では
-//! 同一ハードウェア比較を保証できない」対応。GB10 名一致は WARNING 抑制
-//! のみに用い、候補下限の許可条件には使わない）。
+//! 2048/4096 の f32・f16 それぞれで env が両サイズとも有効なときだけ、同一実機再計測を根拠とする
+//! 正式な `candidate optimized floor` を出す。それ以外は GPU 名が GB10 系でも `n/a` にして参考比率
+//! のみ表示する（GB10 名一致は WARNING 抑制だけに使う）。
 //!
-//! ## 計測境界の統一（PR #349 codex-review 再指摘 P1 対応）
+//! ## 計測境界の統一
 //!
-//! `gemm_bench_torch_cuda.py`（実測確認済み。同スクリプト L36-51）は
-//! 計測ループの**外側**で入力テンソルを GPU 上に生成し、ループ内では
-//! `torch.cuda.synchronize()` → `torch.matmul(a, b)` →
-//! `torch.cuda.synchronize()` のみを計測する。ホスト→デバイス転送・
-//! 反復ごとの入力確保は計測区間に含まれない。
+//! PyTorch 参照計測は入力を GPU 上に事前配置し、同期付きの `matmul` だけを測る。本バイナリも
+//! 4 経路すべてを、H2D/D2H・バッファ確保をループ外に出した「入力事前配置＋カーネル起動＋同期のみ」
+//! に揃える（`measure_*` が `upload_*`／`alloc_output_*`／`launch_*` の分割 API を使う）。
+//! 境界が揃うため f16 candidate floor は `wmma_f16` と `mma_f16` の実測比較（[`best_of`]）で選ぶ。
 //!
-//! 旧実装（本コメント追加前の版）は tiled f32・WMMA(TF32)・WMMA f16 の
-//! 3 経路を H2D 転送＋出力バッファ確保＋カーネル実行＋D2H 回収込みで計測
-//! しており、PyTorch 参照計測より広い区間を計測していた（codex-review
-//! 再指摘 P1「計測範囲の不一致」）。本バイナリは 4 経路すべて（tiled f32・
-//! WMMA(TF32)・WMMA f16・`mma.sync` f16）で PyTorch 参照計測と同じ「入力
-//! 事前配置＋カーネル起動＋同期のみ」の境界に統一する（`measure_*` 各
-//! 関数が `upload_*`／`alloc_output_*`／`launch_*` の分割 API
-//! （`gemm.rs::CudaGemm::upload_f32`／`launch_tiled_f32`／
-//! `launch_wmma_tf32`、`gemm_wmma.rs::CudaWmmaGemm::upload_f16`／
-//! `launch_f16`、`gemm_mma.rs::CudaMmaGemm::upload_f16`／`launch_f16`）を
-//! 使い、H2D/D2H・バッファ確保をループ外に出す）。4 経路の計測境界が
-//! 揃ったことで、f16 candidate floor の算出根拠を `wmma_f16` と
-//! `mma_f16` の実測比較（[`best_of`]）へ戻す（旧実装が計測範囲の不一致を
-//! 理由に `mma_f16` を除外していた判断はこの統一により前提が失われた
-//! ため撤回する。[`f16_candidate_floor_value`] ドキュメンテーション
-//! コメント参照）。
+//! ## 中央値・Q1・Q3 の出力
 //!
-//! ## 中央値・Q1・Q3 の出力（PR #349 codex-review 指摘 P1 対応）
-//!
-//! `bench_harness::run` の計測プロトコル（TASK-8.1。warmup 20 回・計測
-//! 20 回・中央値/Q1/Q3）が返す四分位値を破棄すると、実測のばらつき・
-//! 再現性を記録・検証できなくなる。本バイナリの各経路別 TFLOPS 出力は
-//! `<中央値>(q1=<Q1由来値>,q3=<Q3由来値>)` の形式で 3 値を並記する
-//! （[`TflopsSample`] 参照。経路選択・候補下限の算出ロジック自体は
-//! 引き続き中央値のみを根拠とする。変更は出力・記録範囲の拡張のみ）。
-//! `docs/perf/cuda-floor-remeasurement.md`「経路×形状 TFLOPS 実測」表にも
-//! 中央値・Q1・Q3 の記入欄がある。
+//! `bench_harness::run` の四分位値を捨てず、各経路の TFLOPS を
+//! `<中央値>(q1=<Q1由来値>,q3=<Q3由来値>)` で並記する（[`TflopsSample`]）。経路選択と候補下限の
+//! 算出は中央値だけを根拠とする。
 
-//! ## `mma_tf32`（TF32 生 `mma.sync` 経路）の追加計測（イシュー #802）
+//! ## `mma_tf32`（TF32 生 `mma.sync` 経路）の参考計測（#802）
 //!
-//! `gemm_mma_tf32.rs::CudaMmaTf32Gemm`（イシュー #801。`ops.rs`／
-//! `gemm.rs`／`gemm_auto.rs` のディスパッチからは呼ばれない直接指定
-//! API。同ファイル冒頭「本番結線なし」参照）を [`measure_mma_tf32`] で
-//! 上記 4 経路と同じ launch-only 境界で計測し、`wmma_tf32`（既存
-//! f32 最良経路。staged/opt）との A/B 比較用の**参考列**として出力する。
-//! **`best_f32`（f32 候補下限の算出ロジック）には一切組み込まない**
-//! （実装計画 Step A-3「f32 candidate floor の算出ロジックは変更しない」。
-//! 下限値算出への組み込みは本経路の採否判断
-//! （`docs/perf/cuda-gemm-mma-tf32-ab.md`）が出た後の別スコープ）。
-//! 本イシュー（#802）の実装セッションは DGX Spark GB10 実機に到達できず
-//! （本セッションの実行環境には別 GPU〈sm_121 ではない〉のみ存在し、
-//! `docs/real-hardware-verification-env.local.md` も不在。前例 #792/#821
-//! と同型のブロック状態）、`mma_tf32` 列の実測値・A/B 判定・本番結線は
-//! 未実施のまま計測経路の追加（実機到達時に即実行できる状態）のみを
-//! 本 PR に含める（`docs/perf/cuda-gemm-mma-tf32-ab.md` 参照）。
+//! `gemm_mma_tf32.rs::CudaMmaTf32Gemm`（ディスパッチからは呼ばれない直接指定 API）を
+//! [`measure_mma_tf32`] で他 4 経路と同じ launch-only 境界で計測し、`wmma_tf32` との A/B 比較用の
+//! 参考列として出力する。`best_f32`（f32 候補下限）には組み込まない。組み込みは採否判断
+//! （`docs/perf/cuda-gemm-mma-tf32-ab.md`）が出た後の別スコープで、実測値・A/B 判定・本番結線は
+//! GB10 実機で未実施（#802）。
 
 use bench_harness::floor_lower_bound;
 use bench_harness::rng::Xorshift64Star;
@@ -142,28 +70,19 @@ const SEED: u64 = 0xC0FFEE;
 /// 判定対象形状（REQ-8「判定対象形状は演算律速域〈M=N=K=2048・4096〉」）。
 /// 512・1024 は参考値としてのみ計測し、候補下限値の算出には使わない。
 const JUDGED_SIZES: [usize; 2] = [2048, 4096];
-/// 参考値のみを計測する形状。1024 は #502（Phase B 完了時点の再計測）で
-/// 追加した中間形状で、`pytorch_f32_fixed`/`pytorch_f16_fixed` の PoC-v2-3
-/// 固定値には対応する実測が無い（PoC-v2-3 は 512/2048/4096 のみ計測）ため、
-/// `CUDA_FLOOR_BENCH_PYTORCH_{F32,F16}_1024` の同一実機再計測注入がある
-/// 場合のみ対 PyTorch 比を表示し、無ければ `pytorch_f32_fixed`/
-/// `pytorch_f16_fixed` が返す NaN が `f32_ratio_percent`/`f16_ratio_percent`
-/// の `is_finite()` フィルタで自然に `None`（表示は `n/a`）へ落ちる
-/// （`fmt_ratio` 呼び出し箇所参照。新たな分岐は不要）。
+/// 参考値のみを計測する形状。1024 は PoC-v2-3 の固定値が無い中間形状（PoC-v2-3 は
+/// 512/2048/4096 のみ）で、`CUDA_FLOOR_BENCH_PYTORCH_{F32,F16}_1024` の同一実機再計測を注入した
+/// ときだけ対 PyTorch 比を表示する。無ければ固定値関数が返す NaN が `is_finite()` フィルタで
+/// `n/a` になる。
 const REFERENCE_ONLY_SIZES: [usize; 2] = [512, 1024];
 
-/// PoC-v2-3 実測の PyTorch CUDA 実効値（TFLOPS、5〜20 回中央値。
-/// DGX Spark GB10・PyTorch 2.13.0+cu130）。
-/// `docs/spec/03-poc/poc-v2-3-cuda-gemm/README.md`「計測結果」節の
-/// 2 表から転記した過去実測固定値。GPU 名一致だけでは同一実機比較を
-/// 保証できないため（PR #349 codex-review 指摘 P1）、この固定値を根拠に
-/// 正式な candidate floor は出さない。あくまで参考比率の分母として使う。
-/// 1024（#502 で `REFERENCE_ONLY_SIZES` に追加した参考形状）は PoC-v2-3
-/// で計測されておらず固定値が存在しないため NaN を返す。呼び出し側の
-/// `pytorch_f32_ref`/`pytorch_f16_ref` は env override（`source` 非空時）
-/// があればそれを優先するため、1024 の対 PyTorch 比は env 注入時のみ表示
-/// され、未注入時は `f32_ratio_percent`/`f16_ratio_percent` の
-/// `is_finite()` フィルタで自然に `n/a` になる（新たな分岐は不要）。
+/// PoC-v2-3 実測の PyTorch CUDA 実効値（TFLOPS、5〜20 回中央値。DGX Spark GB10・
+/// PyTorch 2.13.0+cu130）。`docs/spec/03-poc/poc-v2-3-cuda-gemm/README.md`「計測結果」節の
+/// 2 表から転記した過去実測固定値。GPU 名一致だけでは同一実機比較を保証できないため、この
+/// 固定値を根拠に正式な candidate floor は出さず、参考比率の分母としてだけ使う。
+/// 1024 は PoC-v2-3 で未計測のため NaN を返し、env override（`source` 非空時）があれば
+/// `pytorch_f32_ref`/`pytorch_f16_ref` がそれを優先する。無ければ `is_finite()` フィルタで
+/// `n/a` になる。
 fn pytorch_f32_fixed(size: usize) -> f64 {
     match size {
         512 => 7.8803,
@@ -242,22 +161,14 @@ fn tflops(size: usize, secs: f64) -> f64 {
 
 /// 単一形状・単一経路の計測結果を TFLOPS 換算した中央値・Q1・Q3。
 ///
-/// `bench_harness::run`（TASK-8.1 計測プロトコル。warmup 20 回・計測 20 回・
-/// 中央値/Q1/Q3）が返す `Measurement` の時間ドメイン値を `tflops` で
-/// TFLOPS ドメインへ変換して保持する。中央値だけを抜き出して Q1/Q3 を
-/// 捨てると実測のばらつき・再現性を記録・検証できなくなるため
-/// （PR #349 codex-review 指摘 P1「Q1/Q3 を破棄しており実測記録の契約を
-/// 満たせない」対応）、`main` の出力行・
-/// `docs/perf/cuda-floor-remeasurement.md` への転記の両方でこの 3 値を
-/// 保持したまま伝播させる。
+/// `bench_harness::run`（warmup 20 回・計測 20 回・中央値/Q1/Q3）が返す `Measurement` の
+/// 時間ドメイン値を `tflops` で TFLOPS ドメインへ変換して保持する。Q1/Q3 を捨てると実測の
+/// ばらつき・再現性を記録できないため、`main` の出力行と
+/// `docs/perf/cuda-floor-remeasurement.md` への転記の両方で 3 値を保持する。
 ///
-/// `tflops` は時間について単調減少（時間が短いほど TFLOPS は大きい）ため、
-/// 時間ドメインの Q1（下位 25%＝速い方のサンプル）を変換した値は
-/// TFLOPS ドメインでは中央値より大きい側、Q3（上位 25%＝遅い方）を
-/// 変換した値は小さい側になりうる。フィールド名は変換元
-/// （`q1_secs`/`q3_secs`）に揃え、時間ドメインの由来を追いやすくする
-/// （TFLOPS ドメインでの大小関係をフィールド名に含めて誤解を招かない
-/// ため）。
+/// `tflops` は時間について単調減少のため、時間ドメインの Q1（速い方）は TFLOPS では中央値より
+/// 大きく、Q3（遅い方）は小さくなりうる。フィールド名は変換元（`q1_secs`/`q3_secs`）に揃え、
+/// 時間ドメインの由来を追えるようにする。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TflopsSample {
     median: f64,
@@ -311,31 +222,18 @@ fn measure_tiled_f32(gemm: &CudaGemm, size: usize, config: &MeasurementConfig) -
     tflops_sample(size, &measurement)
 }
 
-/// f32 最良経路（WMMA(TF32) opt。共有メモリ・タイル最適化版が利用不能
-/// な場合は `CudaGemm::run_wmma_tf32` 内部で基本版 WMMA(TF32) へ自動
-/// フォールバックする。`gemm.rs::run_wmma_tf32` 冒頭ドキュメンテーション
-/// コメント「TASK-11.1d（#63）フォールバック方針」参照）。
+/// f32 最良経路（WMMA(TF32) opt。opt が使えないときは `CudaGemm::run_wmma_tf32` 内部で基本版
+/// WMMA(TF32) へ自動フォールバックする。`gemm.rs::run_wmma_tf32` のフォールバック方針参照）。
 ///
-/// `CudaGemm::new` の成功は tiled/naive カーネルの準備のみを保証し、
-/// WMMA(TF32)（opt・基本版とも）はオプションである。`run_wmma_tf32` 呼び出し
-/// 時に `CudaError::WmmaUnavailable`（cc<8.0 や `mma.h` 非搭載環境で両方
-/// 使用不能）として表面化しうるほか、opt 版使用時は形状検証・カーネル
-/// 起動由来の他エラーも起こりうる（`gemm.rs::run_wmma_tf32` L594-598・
-/// L641-645 参照）。エラー種別を区別せず panic させると動作している tiled
-/// 計測結果まで失われるため、まず 1 回 `run_wmma_tf32`（転送込みの通常
-/// 経路）で probe 実行しエラー時は本計測を行わず `None` を返してこの経路
-/// のみ skip する（PR #349 Bugbot 指摘 High「WMMA path panics on skip」
-/// 対応。呼び出し側 `main` は `Option::and_then` で受け、tiled 側の出力は
-/// 継続する）。probe が選ぶ経路（opt／基本版）は
-/// `gemm.rs::CudaGemm::launch_wmma_tf32` が同一の判定式
-/// （`wmma_tf32_opt.is_some()`）で選ぶ経路と一致するため、probe 通過後の
-/// launch-only 計測が異なるカーネルを起動することはない
-/// （`launch_wmma_tf32` ドキュメンテーションコメント参照）。
+/// `CudaGemm::new` の成功は tiled/naive カーネルの準備だけを保証し、WMMA(TF32) はオプション
+/// （cc<8.0 や `mma.h` 非搭載では `CudaError::WmmaUnavailable`、opt 版では形状検証・起動由来の
+/// 他エラーもありうる）。エラーで panic すると動作中の tiled 計測結果まで失われるため、まず
+/// 1 回 `run_wmma_tf32`（転送込みの通常経路）で probe し、エラー時は本計測せず `None` を返して
+/// この経路だけ skip する（呼び出し側 `main` は `Option::and_then` で受ける）。probe の経路は
+/// `launch_wmma_tf32` が同じ判定式（`wmma_tf32_opt.is_some()`）で選ぶ経路と一致する。
 ///
-/// H2D 転送・出力バッファ確保はループ外で済ませ、`launch_wmma_tf32`
-/// （GPU 実行 + 同期のみ）を計測対象とする（PyTorch 参照計測と同一の
-/// 境界に揃える。モジュール冒頭ドキュメンテーションコメント「計測境界の
-/// 統一」参照）。
+/// H2D 転送・出力バッファ確保はループ外に出し、`launch_wmma_tf32`（GPU 実行 + 同期のみ）を
+/// 計測する（PyTorch 参照計測と同じ境界。モジュール冒頭「計測境界の統一」参照）。
 fn measure_wmma_tf32(
     gemm: &CudaGemm,
     size: usize,
@@ -399,13 +297,10 @@ fn measure_wmma_f16(gemm: &CudaWmmaGemm, size: usize, config: &MeasurementConfig
     tflops_sample(size, &measurement)
 }
 
-/// H2D/D2H 転送・出力バッファ確保を計測区間の外へ出し、GPU 実行
-/// （カーネル起動 + 同期）のみを計測する（PR #255 レビュー指摘への対処。
-/// `gemm_mma_bench.rs::measure_mma_f16` と同じ判断を踏襲）。4 経路すべて
-/// （tiled f32・WMMA(TF32)・WMMA f16・`mma.sync` f16）が同じ launch-only
-/// 境界で計測されるため（モジュール冒頭ドキュメンテーションコメント
-/// 「計測境界の統一」参照）、`mma_over_wmma_f16` 比は apples-to-apples の
-/// 比較になる。
+/// H2D/D2H 転送・出力バッファ確保を計測区間の外に出し、GPU 実行（カーネル起動 + 同期）だけを
+/// 計測する（`gemm_mma_bench.rs::measure_mma_f16` と同じ判断）。4 経路が同じ launch-only
+/// 境界で揃うため、`mma_over_wmma_f16` 比は apples-to-apples になる
+/// （モジュール冒頭「計測境界の統一」参照）。
 fn measure_mma_f16(gemm: &CudaMmaGemm, size: usize, config: &MeasurementConfig) -> TflopsSample {
     let mut rng = Xorshift64Star::new(SEED);
     let a: Vec<f16> = rng.fill_vec_f16(size * size);
@@ -436,38 +331,21 @@ fn measure_mma_f16(gemm: &CudaMmaGemm, size: usize, config: &MeasurementConfig) 
     tflops_sample(size, &measurement)
 }
 
-/// H2D/D2H 転送・出力バッファ確保を計測区間の外へ出し、GPU 実行
-/// （カーネル起動 + 同期）のみを計測する（`measure_mma_f16` と同じ
-/// launch-only 境界。モジュール冒頭ドキュメンテーションコメント
-/// 「`mma_tf32`（TF32 生 `mma.sync` 経路）の追加計測（イシュー #802）」
-/// 参照）。
+/// H2D/D2H 転送・出力バッファ確保を計測区間の外に出し、GPU 実行（カーネル起動 + 同期）だけを
+/// 計測する（`measure_mma_f16` と同じ launch-only 境界。モジュール冒頭「`mma_tf32`（TF32 生
+/// `mma.sync` 経路）の参考計測」参照）。
 ///
-/// `CudaMmaTf32Gemm`（`gemm_mma_tf32.rs`。イシュー #801）は `wmma_tf32`
-/// のような opt/staged/basic の 3 段フォールバックを持たないが、`new` の
-/// 成功は形状非依存のカーネルコンパイルのみを保証し、`launch_tf32` は
-/// 形状ごとに `validate_mma_tf32_alignment`（`n%4==0 && k%4==0`）／
-/// `validate_mma_tf32_grid_bounds`（grid_dim.y 上限）／
-/// `validate_mma_tf32_k_bound`（K タイル添字の i32 オーバーフロー）を
-/// 追加検証する（`gemm_mma_tf32.rs` 参照）。判定対象形状
-/// （512〜4096・4 の倍数）はいずれも通過する計算だが、この参考列は
-/// `best_f32`（f32 候補下限の算出）に組み込まれない付随情報のため、
-/// 万一 `launch_tf32` はもちろん `upload_f32`／`alloc_output_f32`
-/// （VRAM 不足等で失敗しうる）が失敗しても既存 4 経路（候補下限の算出
-/// 根拠）の計測を失わせてはならない。`measure_wmma_tf32` と同じ理由
-/// （PR #349 Bugbot 指摘 High「WMMA path panics on skip」）でバッファ
-/// 準備・probe いずれも `.expect()` で panic 化せず `match` で `Option`
-/// へ縮退させ、呼び出し側 `main` は `and_then` で平坦化する
-/// （codex-review 指摘 P2「バッファ準備失敗がベンチ全体を停止させる」
-/// 対応。`measure_wmma_tf32` ドキュメンテーションコメント参照）。
-/// さらに probe（1 回起動）の成功は形状検証を通過したことのみを保証し、
-/// 以降の `bench_run` 反復中（ウォームアップ／計測双方）に一時的な CUDA
-/// エラー・デバイス障害が起きないことまでは保証しない。`bench_run` の
-/// クロージャは `FnMut()`（非 fallible）契約のため、反復中の
-/// `launch_tf32` 呼び出しも `.expect()` で panic 化せず、最初のエラーを
-/// 捕捉して計測後に `None` へ縮退させる（`measure_dyn_staged`／
-/// `measure_production_wmma_tf32`〈`gemm_wmma_tf32_staged_stages_bench.rs`〉
-/// と同じ契約。codex-review 指摘 P2「probe 後の起動失敗でベンチ全体が
-/// 停止する」対応。イシュー #802 PR #826）。
+/// `CudaMmaTf32Gemm`（`gemm_mma_tf32.rs`）は opt/staged/basic の 3 段フォールバックを持たず、
+/// `new` の成功はカーネルコンパイルだけを保証する。`launch_tf32` は形状ごとに
+/// `validate_mma_tf32_alignment`（`n%4==0 && k%4==0`）・`validate_mma_tf32_grid_bounds`・
+/// `validate_mma_tf32_k_bound` を追加検証する。この参考列は `best_f32` に組み込まれない付随情報で、
+/// 失敗しても既存 4 経路（候補下限の根拠）の計測を失わせてはならない。そのため `measure_wmma_tf32`
+/// と同じく、バッファ準備・probe の失敗は `.expect()` せず `match` で `Option` に縮退させ、
+/// 呼び出し側 `main` は `and_then` で平坦化する。probe の成功は形状検証の通過だけを保証し、
+/// 反復中の一時的な CUDA エラー・デバイス障害は防げない。`bench_run` のクロージャは `FnMut()`
+/// （非 fallible）のため、反復中の `launch_tf32` も最初のエラーを捕捉して計測後に `None` へ縮退させる
+/// （`measure_dyn_staged`／`measure_production_wmma_tf32`〈`gemm_wmma_tf32_staged_stages_bench.rs`〉
+/// と同じ契約）。
 fn measure_mma_tf32(
     gemm: &CudaMmaTf32Gemm,
     size: usize,
@@ -507,15 +385,11 @@ fn measure_mma_tf32(
         return None;
     }
 
-    // probe 成功は「形状検証を 1 回通過した」ことのみを保証し、以降の
-    // ウォームアップ／反復中に一時的な CUDA エラー・デバイス障害が
-    // 起きないことまでは保証しない。`bench_run` のクロージャは
-    // `FnMut()`（非 fallible）契約のため、ここで `.expect()` すると
-    // その一時的失敗がそのままベンチ全体（後続サイズ含む）を落として
-    // しまう（codex-review 指摘 P2、イシュー #802 PR #826）。
-    // `measure_dyn_staged`／`measure_production_wmma_tf32`
-    // （`gemm_wmma_tf32_staged_stages_bench.rs`）と同じ理由・同じ契約で、
-    // 最初のエラーを捕捉し、計測後にこの参考経路のみ `None` へ縮退させる
+    // probe の成功は形状検証を 1 回通過したことだけを保証し、ウォームアップ／反復中の一時的な
+    // CUDA エラー・デバイス障害は防げない。`bench_run` のクロージャは `FnMut()`（非 fallible）で、
+    // ここで `.expect()` すると後続サイズを含むベンチ全体が落ちる。`measure_dyn_staged`／
+    // `measure_production_wmma_tf32`（`gemm_wmma_tf32_staged_stages_bench.rs`）と同じ契約で、
+    // 最初のエラーを捕捉して計測後にこの参考経路だけ `None` へ縮退させる
     // （2 回目以降の呼び出しは無駄な起動を避けて no-op にする）。
     let mut first_err = None;
     let measurement = bench_run(config, || {
@@ -542,13 +416,10 @@ fn measure_mma_tf32(
     Some(tflops_sample(size, &measurement))
 }
 
-/// 2 経路の実測値のうち大きい方（＝実際に速い方）を選ぶ。両方存在する
-/// 場合は非有限値（NaN・Inf。`gemm.rs` 側の理論上ありえない返り値に対する
-/// 防御）を除外したうえで最大値を採り、片方のみ存在する場合はそちらへ
-/// フォールバックする。固定優先順位（旧実装）は計測環境によっては遅い
-/// 経路を「最良」として候補下限へ反映するロジックバグだったため廃止
-/// （PR #349 codex-review 指摘 P1「実測性能を比較せず固定優先順位で
-/// 『最良値』を選んでいる」対応）。
+/// 2 経路の実測値のうち大きい方（実際に速い方）を選ぶ。両方存在する場合は非有限値
+/// （NaN・Inf。`gemm.rs` 側の理論上ありえない返り値に対する防御）を除外して最大値を採り、
+/// 片方だけ存在する場合はそちらへフォールバックする。固定優先順位は計測環境によっては遅い経路を
+/// 「最良」として候補下限へ反映してしまうため使わない。
 ///
 /// 返り値の第 2 要素はどちらが選ばれたかのラベル（ログ・
 /// `docs/perf/cuda-floor-remeasurement.md` への転記時の由来表示用）。
@@ -584,18 +455,11 @@ fn best_f32(tiled: Option<f64>, wmma_tf32: Option<f64>) -> Option<(f64, &'static
     best_of("tiled", tiled, "wmma_tf32", wmma_tf32)
 }
 
-/// f16 最良値（`wmma_f16` と `mma_f16` のうち実測 TFLOPS が大きい方）を
-/// 選ぶ。`best_f32` の f16 側鏡写し。
+/// f16 最良値（`wmma_f16` と `mma_f16` のうち実測 TFLOPS が大きい方）を選ぶ。`best_f32` の
+/// f16 側鏡写し。
 ///
-/// 旧実装（本コメント追加前の版）は `measure_wmma_f16` が転送込み・
-/// `measure_mma_f16` が launch-only という異なる計測範囲を理由に
-/// `mma_f16` を candidate floor から除外していたが、`measure_wmma_f16`
-/// を launch-only 化したことで両経路の計測境界が一致した（モジュール
-/// 冒頭ドキュメンテーションコメント「計測境界の統一」参照。PR #349
-/// codex-review 再指摘 P1 対応）。境界が揃った以上、`best_f32` と対称に
-/// 実測比較で最良経路を選ぶ方が「実測性能を比較せず固定で片方を選ぶ」
-/// ロジックバグ（`best_of` ドキュメンテーションコメント参照）を再導入
-/// しない。
+/// 両経路とも launch-only 計測で境界が揃っているため（モジュール冒頭「計測境界の統一」参照）、
+/// `best_f32` と対称に実測比較で選ぶ（固定で片方を選ぶ誤りは `best_of` 参照）。
 fn f16_candidate_floor_value(wmma: Option<f64>, mma: Option<f64>) -> Option<(f64, &'static str)> {
     best_of("wmma_f16", wmma, "mma_f16", mma)
 }
@@ -615,14 +479,10 @@ fn main() {
         }
     };
 
-    // REQ-8「いずれも同一ハードウェア上の同一バックエンド比較」。
-    // PoC-v2-3 の PyTorch 参照値は DGX Spark GB10 実測のため、実行機が
-    // GB10 系でない場合は比率が参考値に留まる旨を明示する
-    // （実装計画 3.1「GPU 名が GB10 系でない場合は警告行を出力」）。
-    // 注意: この GPU 名一致判定は WARNING 表示の要否のみに使い、
-    // 正式な candidate optimized floor の許可条件にはしない（GPU 名の
-    // 部分一致では同一実機比較を保証できないため。PR #349 codex-review
-    // 指摘 P1「PyTorch 参照値の扱い」対応。許可条件は
+    // REQ-8 は同一ハードウェア上の同一バックエンド比較を要求する。PoC-v2-3 の PyTorch 参照値は
+    // DGX Spark GB10 実測のため、実行機が GB10 系でなければ比率は参考値に留まると明示する。
+    // この GPU 名一致判定は WARNING 表示の要否だけに使い、正式な candidate optimized floor の
+    // 許可条件にはしない（部分一致では同一実機比較を保証できない。許可条件は
     // `measured_source` / `pytorch_f32_ref` / `pytorch_f16_ref` 参照）。
     let gpu_name = device.name().to_string();
     if !gpu_name.to_ascii_uppercase().contains("GB10") {
@@ -687,24 +547,13 @@ fn main() {
             None
         }
     };
-    // イシュー #782 で L2 再利用のためのタイル→SM 割り当てスウィズル
-    // （イシュー #499・#775 のサイズ条件付き適用ロジック）を
-    // `CudaMmaGemm::new`（本番既定コンストラクタ。本バイナリが使う経路）
-    // へ本番結線した（2026-08-21 GB10 実機受け入れゲート通過を根拠。
-    // `docs/perf/cuda-gemm-swizzle-ab.md` §6.2 参照）。したがって `new` が
-    // 返すハンドルの `swizzle_group_width()` は `device.
-    // multiprocessor_count()` の実測に成功すれば動的選択幅で `Some(_)` を
-    // 返し（fail-soft: SM 数取得失敗・変種コンパイル失敗時は安全側で
-    // `None` に縮退する。`gemm_mma.rs::CudaMmaGemm::new` doc comment
-    // 参照）、各呼び出し形状での実際の適用有無は `swizzle_applies(m, n, k)`
-    // で確認できる（総ブロックタイル数 `>= 2048` かつ M/N 各軸のブロック数
-    // が実測点 M=N=K=4096 相当以上 かつ K も実測点 M=N=K=4096 相当以上の
-    // 形状のみ適用。PR #784 codex-review P1 是正で軸別ガードを、追加指摘の
-    // 是正で K ガード（`swizzle::SWIZZLE_APPLY_MIN_K`）を追加し、未検証の
-    // 非正方形形状・未検証の極端な K 形状への外挿を base 経路へ
-    // フォールバックさせる。`swizzle::should_apply_swizzle` 参照）。
-    // 本バイナリは M=N=K の正方形のみを計測するため、以下 `swizzle_applies`
-    // 呼び出しは `k` にも `size_u32` を渡す。
+    // `CudaMmaGemm::new`（本バイナリが使う本番既定コンストラクタ）は L2 再利用のための
+    // タイル→SM 割り当てスウィズルを結線済み（`docs/perf/cuda-gemm-swizzle-ab.md` §6.2）。
+    // `swizzle_group_width()` は SM 数取得に成功すれば動的選択幅の `Some(_)` を返し、失敗・
+    // 変種コンパイル失敗時は `None` に縮退する（fail-soft）。形状ごとの適用有無は
+    // `swizzle_applies(m, n, k)` で確認でき、総ブロックタイル数 `>= 2048` かつ M/N の各軸と K が
+    // 実測点 M=N=K=4096 相当以上のときだけ適用される（`swizzle::should_apply_swizzle` 参照）。
+    // 本バイナリは M=N=K の正方形だけを計測するため、`swizzle_applies` の `k` にも `size_u32` を渡す。
     if let Some(g) = &mma_gemm {
         // 実測値をそのまま出力する（固定文字列だと `new` の内部実装が
         // 変わった場合に出力だけは追従せず実態と乖離するおそれがあるため、
@@ -729,14 +578,10 @@ fn main() {
         }
     }
 
-    // イシュー #856: `mma_f16` の上記ブロックと同型の起動時診断を
-    // `wmma_tf32_staged`（TF32 opt-staged 経路）へも追加する。`CudaGemm::new`
-    // （本番既定コンストラクタ。`tiled_gemm` がこの経路）が
-    // `wmma_tf32_staged_swizzle_group_width()`/`wmma_tf32_staged_swizzle_
-    // applies(m, n, k)` の唯一の呼び出し元となる（両アクセサとも本バイナリ
-    // 以外に呼び出し元を持たないままだとドキュメンテーションコメントの
-    // 「起動時診断が可観測にするために使う」記述と乖離するため、その記述を
-    // 実際に成立させる）。
+    // `mma_f16` の上記ブロックと同型の起動時診断を `wmma_tf32_staged`（TF32 opt-staged 経路）にも
+    // 出す。`CudaGemm::new`（`tiled_gemm` がこの経路）が
+    // `wmma_tf32_staged_swizzle_group_width()`／`wmma_tf32_staged_swizzle_applies(m, n, k)` の
+    // 唯一の呼び出し元になる。
     if let Some(g) = &tiled_gemm {
         println!(
             "wmma_tf32_staged kernel: threadblock swizzle variant wired into the production \
@@ -755,36 +600,19 @@ fn main() {
         }
     }
 
-    // `run_wmma_tf32`/`run_f16` は opt カーネル（共有メモリ・タイル最適化版）
-    // が `new` 時点で利用不能な場合、基本版へ「公開シグネチャ・呼び出し側の
-    // 挙動を変えずに」自動フォールバックする（`gemm.rs::CudaGemm::
-    // run_wmma_tf32`／`gemm_wmma.rs::CudaWmmaGemm::run_f16` ドキュメンテー
-    // ションコメント「フォールバック方針」参照）。呼び出し側からは戻り値の
-    // 成否だけでは opt カーネルが実際に実行されたか判別できないため、本
-    // バイナリは `wmma_tf32_opt_available`／`wmma_f16_opt_available` を
-    // 明示的に確認し、opt カーネルが使用不能な場合は候補下限が REQ-8 の
-    // 「最適化後下限」を代表しない（基本版カーネルの実測に過ぎない）旨を
-    // 警告として出力する。以降 `main` はこの真偽値を `*_opt_confirmed` と
-    // して追跡し、`print_candidate_floor` の確定判定（`confirmed_candidate_
-    // floor`）に `same_hardware` と同様の gate として合成する
-    // （PR #349 未解決スレッド「Opt kernel use not verified」対応。
-    // `docs/perf/cuda-floor-remeasurement.md`「実測バイナリ」節参照）。
-    // f32 経路 provenance 診断（イシュー #732。PR #725 codex P1 で判明した
-    // 「実行ログ単体から staged 選択の有無を再構成できない」問題への対応）:
-    // `launch_wmma_tf32` の 3 段選択（staged → opt → basic）に沿って、
-    // 判定対象形状（512〜4096。すべて cp.async 16 バイト整列条件
-    // n%4==0 && k%4==0 を満たす）で wmma_tf32 計測が実際に通る経路を
-    // 1 本のメッセージへ統合して出力する（staged/opt を別行で個別報告する
-    // と「opt を使用」「staged を使用」が併記され矛盾する — PR #733
-    // codex P2 第 3 指摘対応）。REQ-8 CudaF32 最適化後下限 50% の根拠実測・
-    // parity ベースライン（#726）は staged 経路のものであり、staged 不能時
-    // の実測は経路 provenance がそれらと異なることを明示する。確定判定
-    // `f32_opt_confirmed` は、判定対象形状ごとに 3 段選択を再現する
-    // `wmma_tf32_routed_path_available`（staged×整列 or opt）で「最適化
-    // 経路が実際に選ばれる」ことを確認する（PR #349 対応時は opt 可用性
-    // のみを見ていたが、staged が REQ-8 根拠経路そのものであるため
-    // staged-only 環境で正当な実測を n/a に落とすのは誤り — PR #733
-    // codex P1 指摘対応）。
+    // `run_wmma_tf32`/`run_f16` は opt カーネルが `new` 時点で使えないと基本版へ自動フォールバック
+    // し、戻り値の成否だけでは opt の実行有無が分からない（`gemm.rs::CudaGemm::run_wmma_tf32`
+    // のフォールバック方針参照）。そこで `wmma_tf32_opt_available`／`wmma_f16_opt_available` を
+    // 明示的に確認し、使えない場合は候補下限が REQ-8 の最適化後下限を代表しない旨を警告する。
+    // この真偽値は `*_opt_confirmed` として追跡し、`confirmed_candidate_floor` の gate に
+    // `same_hardware` と同様に合成する（`docs/perf/cuda-floor-remeasurement.md`「実測バイナリ」節）。
+    // f32 経路 provenance 診断: `launch_wmma_tf32` の 3 段選択（staged → opt → basic）に沿い、
+    // 判定対象形状（512〜4096。すべて cp.async 整列条件 n%4==0 && k%4==0 を満たす）で wmma_tf32
+    // 計測が通る経路を 1 本のメッセージに統合して出力する（staged と opt の個別報告は併記で
+    // 矛盾するため）。REQ-8 CudaF32 最適化後下限 50% の根拠実測と parity ベースライン（#726）は
+    // staged 経路のもので、staged 不能時の実測は経路が異なる。`f32_opt_confirmed` は 3 段選択を
+    // 再現する `wmma_tf32_routed_path_available`（staged×整列 or opt）で最適化経路が選ばれる
+    // ことを確認する（staged は REQ-8 の根拠経路そのもので、staged-only 環境の実測を n/a にしない）。
     let f32_opt_confirmed = match &tiled_gemm {
         Some(g) => {
             let opt_av = g.wmma_tf32_opt_available();
@@ -816,11 +644,9 @@ fn main() {
                     g.wmma_tf32_staged_unavailable_reason()
                         .unwrap_or("unknown reason")
                 ),
-                // 全段不能側: basic の可用性は `CudaGemm::new` の成功だけでは
-                // 保証されない（全 WMMA カーネル不能なら計測は
-                // `WmmaUnavailable` で skip される）ため、basic と断定せず
-                // 「basic を試行し、不能なら skip」と表現する（PR #733
-                // codex P2 第 2 指摘対応）。
+                // 全段不能側: basic の可用性は `CudaGemm::new` の成功だけでは保証されない
+                // （全 WMMA カーネル不能なら計測は `WmmaUnavailable` で skip される）ため、
+                // basic と断定せず「basic を試行し、不能なら skip」と表現する。
                 (false, false) => println!(
                     "WARNING: f32 WMMA(TF32) staged kernel UNAVAILABLE ({}), opt kernel \
                      UNAVAILABLE ({}); wmma_tf32 measurements in this run fall back to the \
@@ -885,31 +711,23 @@ fn main() {
         return;
     }
 
-    // 判定対象形状（2048/4096）の f32/f16 最良経路比率の最小値を追跡する
-    // （REQ-8「演算律速域〈M=N=K=2048・4096〉の実測比率の最小値を採る」）。
-    // `*_same_hardware` は判定対象サイズすべてが同一実機再計測値を根拠と
-    // している場合のみ `true` を維持する（1 サイズでも固定値フォール
-    // バックが混じれば正式な candidate floor を出さない。PR #349
-    // codex-review 指摘 P1 対応）。
-    // `*_judged_count` は比率が `Some`（非有限値等での欠測でない）だった
-    // 判定対象サイズの個数を数える。`JUDGED_SIZES.len()` に満たない場合は
-    // 一部形状が欠測したまま残りの形状だけで正式な candidate floor が
-    // 確定してしまうため（PR #349 codex-review 指摘 P1 再指摘対応）、
-    // `print_candidate_floor` には全形状が揃った場合のみ「確定可能」として
-    // 渡す（`min_ratio_percent` はそのまま、`same_hardware` は
-    // `judged_count == JUDGED_SIZES.len()` 条件を合成した値を渡す）。
+    // 判定対象形状（2048/4096）の f32/f16 最良経路比率の最小値を追跡する（REQ-8「演算律速域の
+    // 実測比率の最小値を採る」）。`*_same_hardware` は判定対象サイズすべてが同一実機再計測値を
+    // 根拠とする場合だけ `true` を保つ（固定値が 1 つでも混じれば正式な candidate floor を出さない）。
+    // `*_judged_count` は比率が `Some` だった判定対象サイズの個数で、`JUDGED_SIZES.len()` に
+    // 満たない（一部欠測）場合に残りの形状だけで確定させないため、`print_candidate_floor` には
+    // 全形状が揃ったときだけ「確定可能」として渡す（`same_hardware` に
+    // `judged_count == JUDGED_SIZES.len()` を合成した値）。
     let mut min_f32_ratio_percent: Option<f64> = None;
     let mut min_f16_ratio_percent: Option<f64> = None;
     let mut f32_same_hardware = true;
     let mut f16_same_hardware = true;
     let mut f32_judged_count: usize = 0;
     let mut f16_judged_count: usize = 0;
-    // opt カーネルが実際に使用された経路のみを候補下限の根拠として認める
-    // （`f32_opt_confirmed`／`f16_opt_confirmed` は起動時に一度確認した
-    // opt カーネル可用性。`tiled`／`mma_f16` は opt-vs-basic フォール
-    // バックの対象外〈それぞれ独立した常時最適化済み実装〉のため、選出
-    // ラベルが `wmma_tf32`／`wmma_f16` の場合のみゲートする。未解決スレッド
-    // 「Opt kernel use not verified」対応）。
+    // opt カーネルが実際に使われた経路だけを候補下限の根拠として認める（`f32_opt_confirmed`／
+    // `f16_opt_confirmed` は起動時に一度確認した opt カーネル可用性。`tiled`／`mma_f16` は
+    // opt-vs-basic フォールバックの対象外〈常時最適化済み〉のため、選出ラベルが
+    // `wmma_tf32`／`wmma_f16` のときだけゲートする）。
     let mut f32_opt_ok = true;
     let mut f16_opt_ok = true;
 
@@ -919,11 +737,9 @@ fn main() {
         let tiled = tiled_gemm
             .as_ref()
             .map(|g| measure_tiled_f32(g, size, &config));
-        // `measure_wmma_tf32` は `CudaError::WmmaUnavailable`（cc<8.0 や
-        // `mma.h` 非搭載環境）を probe した場合 `None` を返す（`and_then`
-        // でネストした `Option<Option<f64>>` を平坦化する。上記
-        // `measure_wmma_tf32` ドキュメンテーションコメント参照。PR #349
-        // Bugbot 指摘 High 対応）。
+        // `measure_wmma_tf32` は `CudaError::WmmaUnavailable`（cc<8.0 や `mma.h` 非搭載環境）を
+        // probe した場合 `None` を返す（`and_then` でネストした `Option<Option<f64>>` を平坦化する。
+        // `measure_wmma_tf32` の doc 参照）。
         let wmma_tf32 = tiled_gemm
             .as_ref()
             .and_then(|g| measure_wmma_tf32(g, size, &config));
@@ -931,24 +747,17 @@ fn main() {
             .as_ref()
             .map(|g| measure_wmma_f16(g, size, &config));
         let mma_f16 = mma_gemm.as_ref().map(|g| measure_mma_f16(g, size, &config));
-        // 参考列のみ（`best_f32`／候補下限には組み込まない。モジュール
-        // 冒頭ドキュメンテーションコメント「`mma_tf32`（TF32 生
-        // `mma.sync` 経路）の追加計測（イシュー #802）」参照）。
+        // 参考列のみ（`best_f32`／候補下限には組み込まない。モジュール冒頭「`mma_tf32`（TF32 生
+        // `mma.sync` 経路）の参考計測」参照）。
         let mma_tf32 = mma_tf32_gemm
             .as_ref()
             .and_then(|g| measure_mma_tf32(g, size, &config));
 
-        // 経路選択・候補下限の算出は中央値（`TflopsSample::median`）のみを
-        // 根拠とする（従来どおり）。Q1/Q3 は選択には使わず、出力行・
-        // ドキュメント転記用の付随情報として別途 `fmt_sample` で出す
-        // （PR #349 codex-review 指摘 P1「Q1/Q3 を破棄しており実測記録の
-        // 契約を満たせない」対応。選択ロジック自体は変更しない）。
+        // 経路選択・候補下限の算出は中央値（`TflopsSample::median`）だけを根拠とする。Q1/Q3 は
+        // 選択に使わず、出力行・ドキュメント転記用の付随情報として `fmt_sample` で別途出す。
         let f32_best = best_f32(tiled.map(|s| s.median), wmma_tf32.map(|s| s.median));
-        // f16 candidate floor は `wmma_f16`・`mma_f16` の実測比較（両者とも
-        // launch-only 計測。モジュール冒頭ドキュメンテーションコメント
-        // 「計測境界の統一」参照）で最良経路を選ぶ（`f16_candidate_floor_value`
-        // ドキュメンテーションコメント参照。PR #349 codex-review 再指摘 P1
-        // 対応）。
+        // f16 candidate floor は `wmma_f16`・`mma_f16` の実測比較（両者とも launch-only 計測。
+        // モジュール冒頭「計測境界の統一」参照）で最良経路を選ぶ（`f16_candidate_floor_value` 参照）。
         let f16_candidate =
             f16_candidate_floor_value(wmma_f16.map(|s| s.median), mma_f16.map(|s| s.median));
 
@@ -989,20 +798,14 @@ fn main() {
             }
             _ => None,
         };
-        // `mma_tf32` vs `wmma_tf32`（f32 最良経路の候補。staged/opt）の
-        // A/B 比。両方とも launch-only 計測のため apples-to-apples
-        // （モジュール冒頭ドキュメンテーションコメント参照）。イシュー
-        // #802 の採否判断（`docs/perf/cuda-gemm-mma-tf32-ab.md` §5）は
-        // 比較対象を明示的に `wmma_tf32`（staged）としているため、この比は
-        // staged 経路が実際に選ばれた形状でのみ算出する。`wmma_tf32` 内部
-        // が staged → opt → basic の 3 段フォールバックを持つため
-        // （`gemm.rs::run_wmma_tf32` 参照）、staged が利用不能／未整列な
-        // 実機・形状では `wmma_tf32` の実測値が opt（または basic）の
-        // ものになり、それを `wmma_tf32`（staged）扱いで比率化すると
-        // staged との A/B 結果と誤認され本番結線の採否判断を誤らせる
-        // （codex-review 指摘。PR #826）。`wmma_tf32_routed_path_is_staged`
-        // で staged 選択を確認できない場合は `n/a` に落とし、採否判断が
-        // staged 実測に限定されることを出力からも担保する。
+        // `mma_tf32` vs `wmma_tf32`（f32 最良経路の候補。staged/opt）の A/B 比。両方とも
+        // launch-only 計測のため apples-to-apples（モジュール冒頭参照）。採否判断
+        // （`docs/perf/cuda-gemm-mma-tf32-ab.md` §5）は比較対象を明示的に `wmma_tf32`（staged）
+        // とするため、この比は staged 経路が実際に選ばれた形状でだけ算出する。`wmma_tf32` は内部で
+        // staged → opt → basic の 3 段フォールバックを持つ（`gemm.rs::run_wmma_tf32` 参照）ため、
+        // staged が使えない形状の実測値を staged 扱いで比率化すると A/B 結果と誤認して本番結線の
+        // 採否判断を誤らせる。`wmma_tf32_routed_path_is_staged` で staged 選択を確認できない場合は
+        // `n/a` に落とし、採否判断が staged 実測に限定されることを出力からも担保する。
         let wmma_tf32_staged_routed = tiled_gemm
             .as_ref()
             .is_some_and(|g| g.wmma_tf32_routed_path_is_staged(size as u32, size as u32));
@@ -1099,15 +902,12 @@ fn main() {
     );
 }
 
-/// 判定対象形状（`JUDGED_SIZES`）すべての比率が揃い（`judged_count ==
-/// JUDGED_SIZES.len()`）、同一実機再計測値のみを根拠とし（`same_hardware
-/// == true`）、かつ判定対象形状で最適化経路（f32 は staged〈整列条件込み〉
-/// または opt、f16 は opt）の選択が確認済みでありフォールバックに
-/// 依っていない（`opt_ok == true`）場合にのみ、正式な candidate floor を
-/// 確定値として返す。いずれか 1 つでも欠ける場合は `None`（`n/a` 扱い）と
-/// する（REQ-8「2048・4096 の実測比率の最小値」契約。PR #349 codex-review
-/// 指摘 P1・未解決スレッド「Opt kernel use not verified」対応。
-/// `print_candidate_floor` から呼ばれ、単体でも回帰テストする）。
+/// 判定対象形状（`JUDGED_SIZES`）すべての比率が揃い（`judged_count == JUDGED_SIZES.len()`）、
+/// 同一実機再計測値のみを根拠とし（`same_hardware == true`）、かつ最適化経路の選択が確認済みで
+/// フォールバックに依っていない（`opt_ok == true`。f32 は staged〈整列条件込み〉または opt、
+/// f16 は opt）ときだけ、正式な candidate floor を確定値として返す。1 つでも欠ければ `None`
+/// （`n/a` 扱い。REQ-8「2048・4096 の実測比率の最小値」契約）。`print_candidate_floor` から
+/// 呼ばれ、単体でも回帰テストする。
 fn confirmed_candidate_floor(
     min_ratio_percent: Option<f64>,
     same_hardware: bool,
@@ -1121,18 +921,14 @@ fn confirmed_candidate_floor(
     }
 }
 
-/// 判定対象形状の最小比率から候補下限値を出力する。`confirmed_candidate_floor`
-/// が `None` を返す場合（`same_hardware == false`、`opt_ok == false`、または
-/// `judged_count` が `JUDGED_SIZES.len()` 未満）は、GPU 名が GB10 系で
-/// あっても正式な candidate floor を出さず `n/a` とし、参考比率のみ表示
-/// する（PR #349 codex-review 指摘 P1・未解決スレッド「Opt kernel use not
-/// verified」対応。詳細はモジュール冒頭ドキュメンテーションコメント
-/// 「PyTorch 参照値の再計測」参照）。
+/// 判定対象形状の最小比率から候補下限値を出力する。`confirmed_candidate_floor` が `None` を返す
+/// 場合（`same_hardware == false`・`opt_ok == false`・`judged_count` が `JUDGED_SIZES.len()`
+/// 未満）は、GPU 名が GB10 系でも正式な candidate floor を出さず `n/a` とし、参考比率のみ表示する
+/// （詳細はモジュール冒頭「PyTorch 参照値の再計測」参照）。
 fn print_candidate_floor(
     label: &str,
-    // ラベルの精度で利用しうる最適化 WMMA 経路の説明（f32 は staged/opt、
-    // f16 は opt のみ。f16 に存在しない staged を共用文へ出さないための
-    // 呼び出し側指定 — PR #733 codex P2 指摘対応）。
+    // ラベルの精度で利用しうる最適化 WMMA 経路の説明（f32 は staged/opt、f16 は opt のみ。
+    // f16 に存在しない staged を共用文へ出さないための呼び出し側指定）。
     optimized_paths_desc: &str,
     min_ratio_percent: Option<f64>,
     same_hardware: bool,
@@ -1198,16 +994,11 @@ mod tests {
     use bench_harness::Measurement;
     use bench_harness::floor_lower_bound;
 
-    // #502 codex-review 指摘（Low, test-coverage）対応: `REFERENCE_ONLY_SIZES`
-    // （参考計測のみで候補下限に寄与しない形状。1024 を追加した本 issue の
-    // 変更点）が `JUDGED_SIZES`（候補下限算出ループの `if
-    // JUDGED_SIZES.contains(&size)` ゲート対象。2048/4096）と重複しないこと
-    // を回帰検査する。両定数は main() 内のハードコード配列走査（`for size
-    // in REFERENCE_ONLY_SIZES.into_iter().chain(JUDGED_SIZES)` からの
-    // ゲート分岐）でのみ参照され、この走査ロジック自体を直接駆動する単体
-    // テストは実行環境に GPU を要するため用意できない。将来誰かが 1024 を
-    // 誤って `JUDGED_SIZES` 側にも追加した場合、この定数レベルの不変条件
-    // 検査が最初に検知する。
+    // `REFERENCE_ONLY_SIZES`（参考計測のみで候補下限に寄与しない形状）が `JUDGED_SIZES`
+    // （候補下限算出ループの `if JUDGED_SIZES.contains(&size)` ゲート対象。2048/4096）と重複
+    // しないことを検査する。両定数は main() のハードコード配列走査でのみ参照され、その走査自体は
+    // GPU を要して単体テストで駆動できないため、誤って 1024 を `JUDGED_SIZES` にも追加した場合は
+    // この定数レベルの不変条件検査が最初に検知する。
     #[test]
     fn reference_only_sizes_are_disjoint_from_judged_sizes() {
         for size in REFERENCE_ONLY_SIZES {
@@ -1220,14 +1011,10 @@ mod tests {
         }
     }
 
-    // PR #349 codex-review 指摘 P1「Q1/Q3 を破棄しており実測記録の契約を
-    // 満たせない」の回帰確認: `tflops_sample`（4 経路すべての `measure_*` が
-    // 経由する唯一の変換経路。重複実装を防ぐための共通化）が
-    // `Measurement` の時間ドメイン 3 値を漏れなく TFLOPS ドメインへ変換する
-    // こと、かつ `tflops` が時間について単調減少写像であるため
-    // `q1_secs < median_secs < q3_secs`（速い方が下位 25%）のとき
-    // TFLOPS ドメインでは大小関係が反転すること（`TflopsSample`
-    // ドキュメンテーションコメント参照）を確認する。
+    // `tflops_sample`（4 経路すべての `measure_*` が経由する唯一の変換経路）が `Measurement` の
+    // 時間ドメイン 3 値を漏れなく TFLOPS ドメインへ変換し、`tflops` が時間について単調減少のため
+    // `q1_secs < median_secs < q3_secs` のとき TFLOPS ドメインでは大小関係が反転することを確認する
+    // （`TflopsSample` の doc 参照）。
     #[test]
     fn tflops_sample_converts_all_three_quartiles_and_inverts_time_domain_ordering() {
         let measurement = Measurement {
@@ -1257,14 +1044,9 @@ mod tests {
         );
     }
 
-    // PR #349 codex-review 再指摘 P1「PyTorch 参照計測は転送・反復ごとの
-    // 確保を含まないのに tiled f32・WMMA(TF32)・WMMA f16 の 3 経路は含めて
-    // 計測している」の回帰確認: `measure_wmma_f16`・`measure_mma_f16` が
-    // どちらも launch-only 計測に統一された結果（モジュール冒頭
-    // ドキュメンテーションコメント「計測境界の統一」参照）、
-    // `f16_candidate_floor_value` は `best_f32` と対称に実測比較で最良
-    // 経路を選ぶことを確認する（固定で `wmma_f16` のみを使っていた旧実装
-    // からの回帰防止）。
+    // `measure_wmma_f16`・`measure_mma_f16` がともに launch-only 計測のため、
+    // `f16_candidate_floor_value` が `best_f32` と対称に実測比較で最良経路を選ぶことを確認する
+    // （モジュール冒頭「計測境界の統一」参照）。
     #[test]
     fn f16_candidate_floor_value_picks_larger_of_wmma_and_mma() {
         assert_eq!(
@@ -1306,11 +1088,8 @@ mod tests {
         );
     }
 
-    // PR #349 codex-review 再指摘 P1 の回帰確認: 判定対象形状（2048・4096）
-    // の一部が欠測（比率が非有限値等で `None`）しても、残りの形状だけから
-    // 正式な candidate floor が確定してしまわないこと。`JUDGED_SIZES.len()`
-    // は 2 のため、`judged_count == 1`（片方欠測）は `None` を返す必要が
-    // ある。
+    // 判定対象形状（2048・4096）の一部が欠測（比率が非有限値等で `None`）しても、残りの形状だけで
+    // 正式な candidate floor が確定しないこと（`judged_count == 1` は `None`）。
     #[test]
     fn confirmed_candidate_floor_requires_all_judged_sizes_present() {
         // 両サイズとも計測済み・同一実機根拠・opt カーネル確認済み → 確定できる。
@@ -1340,10 +1119,7 @@ mod tests {
         );
     }
 
-    // PR #349 codex-review 指摘 P1「実測性能を比較せず固定優先順位で
-    // 『最良値』を選んでいる」の回帰確認。固定優先（旧実装は常に
-    // label_b＝wmma_tf32/mma を優先）ではなく、実測 TFLOPS が大きい方を
-    // 選ぶことを両方向で確認する。
+    // 固定優先順位ではなく実測 TFLOPS が大きい方を、両方向で選ぶことを確認する。
     #[test]
     fn best_of_picks_larger_value_either_direction() {
         assert_eq!(best_of("a", Some(20.0), "b", Some(10.0)), Some((20.0, "a")));

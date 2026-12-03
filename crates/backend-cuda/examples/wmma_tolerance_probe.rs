@@ -1,28 +1,18 @@
 //! Tensor Core（WMMA）経路の誤差分布実測ハーネス（TASK-11.1g・#186）。
 //!
-//! REQ-2 受け入れ基準「tensor core（WMMA/mma）化で TF32／f16 累算経路を
-//! 導入する際は当該経路の数値一致閾値を実測に基づき再評価する」の実測
-//! ステップを担う。TF32 経路（[`fandhe_ai_backend_cuda::CudaGemm::run_wmma_tf32`]。
-//! `tests/gemm_wmma_tf32.rs`）・f16 WMMA 経路
-//! （[`fandhe_ai_backend_cuda::CudaWmmaGemm::run_f16`]。`tests/cpu_cuda_wmma_parity.rs`）
-//! それぞれについて、形状×シードごとに `fandhe_ai_backend_cpu::compare` の
-//! `CompareReport`（誤差分布統計）を収集し、REQ-2 統一複合判定の閾値
-//! （`fandhe_ai_backend_cpu::RELATIVE_TOLERANCE`・`ABSOLUTE_RESCUE_THRESHOLD`）に
-//! 対する閾値マージンを算出して Markdown 表形式で stdout へ出力する
-//! （`docs/perf/cuda-tensor-core-tolerance-evaluation.md` へ転記する
-//! 想定）。
+//! REQ-2 受け入れ基準「tensor core（WMMA/mma）化で TF32／f16 累算経路を導入する際は当該経路の
+//! 数値一致閾値を実測に基づき再評価する」の実測ステップを担う。TF32 経路
+//! （[`fandhe_ai_backend_cuda::CudaGemm::run_wmma_tf32`]。`tests/gemm_wmma_tf32.rs`）・f16 WMMA 経路
+//! （[`fandhe_ai_backend_cuda::CudaWmmaGemm::run_f16`]。`tests/cpu_cuda_wmma_parity.rs`）それぞれで、
+//! 形状×シードごとに `fandhe_ai_backend_cpu::compare` の `CompareReport`（誤差分布統計）を収集し、
+//! REQ-2 統一複合判定の閾値（`RELATIVE_TOLERANCE`・`ABSOLUTE_RESCUE_THRESHOLD`）に対する
+//! 閾値マージンを算出して Markdown 表形式で stdout へ出力する
+//! （`docs/perf/cuda-tensor-core-tolerance-evaluation.md` へ転記する想定）。
 //!
-//! **本ハーネスは閾値・判定式を一切変更しない**。`fandhe_ai_backend_cpu::parity`
-//! の定数・`compare` 関数をそのまま import して使い、ローカル複製・
-//! 緩和は行わない（`.claude/rules/coding-rust.md`「バックエンド間数値
-//! 一致テストの許容誤差を単独で緩和しない」・`delegation-impl.md`
-//! 「実装 Agent にガードレール閾値・テスト許容誤差を緩和させない」）。
-//!
-//! `examples/` に置くのは `gemm_bench.rs`（`crates/backend-cpu/examples/`）
-//! と同じ理由: `dev-dependencies`（`bench-harness`・`backend-cpu`）を
-//! 利用しつつ通常の `cargo test`／CI では実行されず、ビルド検証のみが
-//! CI を通過させるためである（self-hosted runner をベンチ実行で占有
-//! しない。`ci.md`）。
+//! **本ハーネスは閾値・判定式を一切変更しない**。`fandhe_ai_backend_cpu::parity` の定数・`compare`
+//! をそのまま import し、ローカル複製・緩和は行わない（`.claude/rules/coding-rust.md`・
+//! `delegation-impl.md` のガードレール）。`examples/` に置くのは `gemm_bench.rs` と同じ理由で、
+//! 通常の `cargo test`／CI ではビルド検証のみを走らせるため（`ci.md`）。
 //!
 //! # 使い方
 //!
@@ -46,68 +36,44 @@
 //! ./target/release/examples/wmma_tolerance_probe --help
 //! ```
 //!
-//! CUDA driver／NVRTC 非搭載環境、または Tensor Core 非対応（compute
-//! capability 7.0/8.0 未満）環境では、経路ごとに理由を表示して正常終了
-//! する（`tests/gemm_wmma_tf32.rs`・`tests/cpu_cuda_wmma_parity.rs` と
-//! 同じ環境適応の分岐パターン）。一方、shape 検証失敗・`compare` の長さ
-//! 不一致・WMMA 起動時エラー等の**意図しない**計測エラーは行を出力した
-//! うえで exit code 1 を返す（環境非対応の意図的スキップと区別する。
-//! #186・PR #257 Codex Review 指摘対応）。`--scales` の不正値（数値以外・
-//! 0 以下・非有限・重複・要素数上限超過・未知の引数）も使い方を表示した
-//! うえで exit code 1 を返す（fail-closed。#993・`security.md` A03）。
+//! CUDA driver／NVRTC 非搭載や Tensor Core 非対応（compute capability 7.0/8.0 未満）環境では、
+//! 経路ごとに理由を表示して正常終了する。shape 検証失敗・`compare` の長さ不一致・WMMA 起動時エラー
+//! 等の**意図しない**計測エラーは行を出力した上で exit code 1 を返す（意図的スキップと区別する）。
+//! `--scales` の不正値（数値以外・0 以下・非有限・重複・要素数上限超過・未知の引数）も使い方を表示して
+//! exit code 1 を返す（fail-closed。`security.md` A03）。
 //!
-//! CUDA toolkit 非搭載環境で NVRTC をプロセス限定プロビジョニングした
-//! 場合、`LD_LIBRARY_PATH`・`CUDA_INCLUDE_PATH` は **`cargo build` 時だけ
-//! でなく実行時（本バイナリの起動時）にも必要**である。NVRTC は
-//! `CudaGemm::new`／`CudaWmmaGemm::new` 呼び出し時に実行時コンパイルを
-//! 行う（動的ロードした `libnvrtc` を使う）ため、ビルド後に環境変数が
-//! 失われた状態で実行すると NVRTC 利用不可と誤報告される
-//! （`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §1 の手順参照。
-//! #186・PR #257 Codex Review 指摘対応）。
+//! CUDA toolkit 非搭載環境で NVRTC をプロセス限定プロビジョニングした場合、`LD_LIBRARY_PATH`・
+//! `CUDA_INCLUDE_PATH` は `cargo build` 時だけでなく**実行時にも必要**である（NVRTC は `CudaGemm::new`／
+//! `CudaWmmaGemm::new` で実行時コンパイルし、動的ロードした `libnvrtc` を使うため、失われると NVRTC
+//! 利用不可と誤報告される。`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §1 参照）。
 //!
 //! ## スケールスイープ（#993）
 //!
-//! `docs/perf/cuda-tensor-core-tolerance-evaluation.md` §3.3 は、絶対誤差
-//! 救済閾値候補（TF32 2.535e-2・f16 4.883e-4）が `Xorshift64Star` の
-//! `[-1, 1)` 入力限定の暫定値であり、GEMM 絶対誤差が入力スケール `s` に
-//! 対し概ね `s²` で変化するため代表スケールでの実測スイープが必要と
-//! 記録している。`--scales`／`WMMA_TOLERANCE_PROBE_SCALES` で指定した
-//! 各スケール `s` について、`SHAPES`・`SEEDS` は変えずに入力（`[-1,1)`
-//! の一様分布）を `s` 倍して計測する。スイープモードの出力表には
-//! `scale`・`kernel`（実際に実行されたカーネル種別。TF32 は 3 段選択
-//! `staged`／`staged-swizzle`／`opt`／`basic`、f16 は `wmma_f16` 固定）・
-//! `ref_nonfinite`（CPU 参照出力の非有限要素数。f16 は `s` が大きいと
-//! 出力が f16 表現範囲〈最大 65504〉を超えて ±Inf になりうるため、該当
-//! 行は `s²` 比例性の分析から除外する目安として付す）の列を追加する。
-//! スケール未指定（CLI・env とも未指定）の既定モードは現行どおり
-//! `s = 1` 単一・現行 13 列のままで、`x * 1.0` は IEEE 754 上 bit 単位で
-//! 恒等（f16 側は「乱数取得後にスケールを乗じてから丸める」順序を
-//! 取り、`s = 1.0` は `next_f32() * 1.0` の丸めと同一）のため出力は
-//! #993 以前と完全に一致する（A2）。
+//! 同 doc §3.3 は、絶対誤差救済閾値候補（TF32 2.535e-2・f16 4.883e-4）が `[-1, 1)` 入力限定の暫定値で、
+//! GEMM 絶対誤差が入力スケール `s` に対し概ね `s²` で変化するため、代表スケールでの実測スイープが
+//! 必要としている。`--scales`／`WMMA_TOLERANCE_PROBE_SCALES` で指定した各 `s` について、`SHAPES`・
+//! `SEEDS` は変えずに入力（`[-1,1)` の一様分布）を `s` 倍して計測する。スイープモードの出力表には
+//! `scale`・`kernel`（実行されたカーネル種別。TF32 は `staged`／`staged-swizzle`／`opt`／`basic`、
+//! f16 は `wmma_f16` 固定）・`ref_nonfinite`（CPU 参照出力の非有限要素数。f16 は `s` が大きいと f16
+//! 範囲〈最大 65504〉を超えて ±Inf になりうるため、`s²` 比例性の分析から除外する目安）の列を足す。
+//! 既定モードは `s = 1` 単一・13 列で、`x * 1.0` は bit 単位で恒等のため出力は不変。
 //!
-//! ## `--routes mma`（3×TF32 の誤差分布実測。イシュー #1356）
+//! ## `--routes mma`（3×TF32 の誤差分布実測。#1356）
 //!
-//! `--routes <wmma|mma>`／環境変数 `WMMA_TOLERANCE_PROBE_ROUTES`（CLI
-//! 優先。未指定は `wmma`）で計測経路を切り替える。**既定 `wmma` の出力は
-//! 本拡張の前後で byte 単位で同一**（A2 と同じ互換方針。#1356 実装計画
-//! AC-2）。`--routes mma` を指定した場合のみ、既存 TF32／f16 節の後に
-//! 3 節を追加出力する:
+//! `--routes <wmma|mma>`／環境変数 `WMMA_TOLERANCE_PROBE_ROUTES`（CLI 優先。未指定は `wmma`）で計測経路を
+//! 切り替える。既定 `wmma` の出力は byte 単位で変わらない。`--routes mma` のときだけ、既存 TF32／f16 節の
+//! 後に次の 3 節を追加出力する:
 //!
 //! - `## f32 SIMT (CudaGemm::run_tiled_f32)`
 //! - `## TF32 mma.sync (CudaMmaTf32Gemm::run_tf32)`
 //! - `## 3xTF32 (CudaMmaTf32x3Gemm::run_tf32x3)`
 //!
-//! 各セル（scale, shape, seed）につき、CPU 参照 2 種（`ref` 列）を
-//! 併記する: `f32fma`（[`matmul_reference_fma`]。**REQ-2 判定行**。
-//! `compare`・閾値定数は他節と同じくそのまま import して使い、
-//! ローカル複製・緩和はしない）と `f64`（[`exact_reference_f64`]。
-//! **診断行**であり REQ-2 判定には使わない）。TF32 mma.sync／3×TF32 の
-//! 2 節は `n % 4 == 0 && k % 4 == 0`（[`is_mma_aligned`]）を満たさない
-//! 形状を GEMM 呼び出し前にスキップする（`validate_mma_tf32_alignment`
-//! が `pub(crate)` のため本ハーネスから直接は呼べず、独立した純粋関数
-//! として同じ整列条件を再実装している。呼び出し前スキップのため
-//! `CudaError::InvalidShape` 自体は発生せず、整列形状で発生したエラーは
-//! 全て想定外エラー〈exit 1〉として扱う）。
+//! 各セル（scale, shape, seed）で CPU 参照 2 種（`ref` 列）を併記する: `f32fma`（[`matmul_reference_fma`]。
+//! **REQ-2 判定行**。`compare`・閾値定数は他節と同じくそのまま使う）と `f64`（[`exact_reference_f64`]。
+//! **診断行**で REQ-2 判定には使わない）。TF32 mma.sync／3×TF32 の 2 節は `n % 4 == 0 && k % 4 == 0`
+//! （[`is_mma_aligned`]）を満たさない形状を GEMM 呼び出し前にスキップする（`validate_mma_tf32_alignment`
+//! が `pub(crate)` のため同じ整列条件を純粋関数で再実装している。整列形状で起きたエラーは全て
+//! 想定外エラー〈exit 1〉）。
 //!
 //! ```text
 //! cargo run --release -p fandhe-ai-backend-cuda --example wmma_tolerance_probe -- \
