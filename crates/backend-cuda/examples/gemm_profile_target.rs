@@ -1,37 +1,17 @@
-//! イシュー #486（Phase A・A-6。親 #480・ルート #479）: M=N=K=4096 での
-//! CUDA GEMM データ再利用崩壊を `nsight-compute`（ncu）で定量診断する
-//! ためのプロファイル対象バイナリ。
+//! M=N=K=4096 での CUDA GEMM データ再利用崩壊を `nsight-compute`（ncu）で定量診断する
+//! プロファイル対象バイナリ（#486）。
 //!
-//! `docs/perf/cuda-floor-remeasurement.md` の実測記録により、CUDA GEMM の
-//! f32 最良経路（WMMA(TF32) opt）は 2048→4096 で 6.2995→4.4824 TFLOPS
-//! （約 29% 低下）、f16 の `mma.sync` 経路も 12.0214→11.4462 TFLOPS
-//! （約 4.8% 低下）と、サイズ増加に伴う明確な性能低下が実測されている。
-//! 本バイナリは、この低下の主因（L2 ミス／SMEM バンクコンフリクト／
-//! occupancy／命令発行のいずれか）を ncu 実測で特定するための「単一経路・
-//! 単一形状をカーネル起動のみ計測する」最小構成の実行対象であり、
-//! カーネル本体（`kernels_wmma_opt.rs`／`kernels_mma.rs`）は一切変更しない
-//! （実装計画 §6「スコープ外」）。
+//! `docs/perf/cuda-floor-remeasurement.md` では、f32 最良経路（WMMA(TF32) opt）は 2048→4096 で
+//! 約 29%、f16 の `mma.sync` 経路も約 4.8% 低下する。この主因（L2 ミス／SMEM バンクコンフリクト／
+//! occupancy／命令発行）を ncu で特定するため、単一経路・単一形状をカーネル起動のみ計測する
+//! 最小構成とし、カーネル本体（`kernels_wmma_opt.rs`／`kernels_mma.rs`）は変更しない。
 //!
-//! `examples/` に置く理由は既存 `cuda_floor_bench.rs`／`gemm_mma_bench.rs`
-//! と同じ: 通常の `cargo test`／CI では実行されず、
-//! `cargo build --workspace --all-targets` によるビルド検証のみが CI で
-//! 走るようにするため（self-hosted・ホステッド runner をベンチ実行で
-//! 占有しない。`ci.md`）。加えて ncu はプロセス単位でカーネル起動を
-//! プロファイルするため、`bench_harness::run`（warmup 20 回以上・計測 20
-//! 回以上を強制する TASK-8.1 プロトコル）ではなく、起動回数を
-//! `--warmup`／`--iters` で自分で制御できる素朴な手動ループを使う
-//! （計測プロトコルとしての中央値／Q1/Q3 算出は本バイナリの目的では
-//! ない。TFLOPS 出力はあくまで ncu 実測値との突合用の参考値）。
-//! `backend-cpu`／`bench-harness` は既に `backend-cuda` の
-//! `dev-dependencies`（`examples/cuda_floor_bench.rs` 等が使用）であり、
-//! 本ファイルの追加に伴う外部依存の追加は不要（`deps-policy.md` ユーザー
-//! 承認事項に該当しない）。ただし本ファイルが使う
-//! `fandhe_ai_backend_cuda::diagnostics`（内部カーネルのタイル定数を返す診断専用
-//! 関数群）は `internal-diagnostics` feature（既定 off）でのみコンパイル
-//! されるため、`Cargo.toml` の `[[example]] required-features` で本
-//! feature を要求する構成にしてある（PR #637 codex-review 指摘の是正:
-//! 診断専用の内部値を既定ビルドの通常の公開 API 面から除外するため。
-//! `lib.rs` の `diagnostics` モジュール冒頭コメント参照）。
+//! `examples/` に置く理由は `cuda_floor_bench.rs` と同じ（CI ではビルド検証だけ。`ci.md`）。ncu は
+//! プロセス単位でカーネル起動をプロファイルするため、`bench_harness::run`（20 回以上を強制する
+//! TASK-8.1 プロトコル）ではなく、`--warmup`／`--iters` で起動回数を制御できる素朴な手動ループを
+//! 使う。TFLOPS 出力は ncu 実測値との突合用の参考値。`diagnostics`（内部カーネルのタイル定数を
+//! 返す診断専用関数群）は `internal-diagnostics` feature（既定 off）でのみコンパイルされるため、
+//! `Cargo.toml` の `[[example]] required-features` で要求する。
 //!
 //! ## 実行手順
 //!
@@ -44,85 +24,32 @@
 //!     --path wmma_tf32 --size 4096
 //! ```
 //!
-//! `--launch-skip` は `<warmup 起動数>` をそのまま指定する（`+ 1` の調整は
-//! **不要**。旧版は `gemm.alloc_output_f32`／`alloc_output_f16`
-//! （`gemm.rs`／`gemm_wmma.rs`／`gemm_mma.rs` 各 `alloc_output_*`）が呼ぶ
-//! cudarc の `alloc_zeros`（デバイス側ゼロクリア）を ncu の
-//! `--launch-skip` が数える「プロファイル対象カーネル起動」に含まれる
-//! ものと誤って前提していたが、`alloc_zeros` は内部で `cuMemsetD*Async`
-//! 系のドライバ API（`cudarc::driver::safe::core::memset_zeros`。
-//! `cuLaunchKernel` を経由しない別経路）を呼ぶ memset 操作であり、
-//! ncu がプロファイルする「カーネル起動」の通し番号には含まれない
-//! （PR #637 codex-review 指摘。誤った `+ 1` のまま `--launch-skip` を
-//! 大きくすると、warmup 回数分だけ計測対象カーネル起動を余分にスキップ
-//! してしまい、`--launch-count 5` に対し実際に計測されるのは 4 回になる
-//! ため 6 条件すべての診断結果が不完全・誤りになる）。ただし ncu の
-//! カーネル起動カウント仕様は cudarc バージョン・実機の compute
-//! capability に依存しうるため、この前提を鵜呑みにせず実機の ncu 出力で
-//! 対象カーネル名と採取回数が一致することを事前確認する
-//! （`docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3.1）。この起動
-//! 回数はこのバイナリの実行時に `path=... size=... warmup=... iters=...`
-//! の直後に `ncu --launch-skip <値>` として明示出力するので、手計算せず
-//! その値を使う。
+//! `--launch-skip` には `<warmup 起動数>` をそのまま指定する（`+ 1` の調整は不要）。
+//! `alloc_output_*` が呼ぶ cudarc の `alloc_zeros` は `cuMemsetD*Async` 系で `cuLaunchKernel` を
+//! 経由せず、ncu の「カーネル起動」の通し番号に含まれない。ただしカウント仕様は cudarc バージョン・
+//! compute capability に依存しうるため、実機の ncu 出力で対象カーネル名と採取回数の一致を事前確認する
+//! （`docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3.1）。実行時に出力される
+//! `ncu --launch-skip <値>` をそのまま使う。
 //!
-//! `--path`（`wmma_tf32`｜`mma_f16`｜`tiled_f32`｜`tiled_f32_swizzle`。
-//! 必須）・`--size`（`1024`｜`2048`｜
-//! `4096`。必須）は固定 allowlist との完全一致のみ受理する（`.claude/rules/
-//! security.md` A03「外部入力の検証」。シェル呼び出し・文字列展開は行わ
-//! ない）。`--iters`（既定 5）・`--warmup`（既定 2）は正の整数のみ受理する。
-//! 採取手順・実測記録・主因分析は `docs/perf/cuda-gemm-bottleneck-diagnosis.md`
-//! を参照。
+//! - `--path`（`wmma_tf32`｜`mma_f16`｜`tiled_f32`｜`tiled_f32_swizzle`。必須）・
+//!   `--size`（`1024`｜`2048`｜`4096`。必須）は固定 allowlist との完全一致のみ受理する
+//!   （`.claude/rules/security.md` A03）。`--iters`（既定 5）・`--warmup`（既定 2）は正の整数のみ。
+//! - `--b-pad <N>`（`--path wmma_tf32` 限定・任意）は、本番経路の代わりに static 共有メモリ変種
+//!   `diagnostics::render_wmma_tf32_staged`（`b_pad: N`）でコンパイル・起動する。本番カーネルと
+//!   同一の occupancy のため、`b_pad` の差分だけを ncu で切り分けられる（動的共有メモリ変種は
+//!   occupancy が交絡する）。SMEM バンクコンフリクト対策候補
+//!   （`docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md` §3）の実測用。
+//! - 静的共有メモリ予算（48KiB）超過、`validate_wmma_tf32_staged_padding` の制約
+//!   （4 要素倍数・タイル幅以上・余剰 32 要素以下）違反、`--path mma_f16` との併用は、いずれも
+//!   fail-closed で非 0 終了する。予算を超える `b_pad` は
+//!   `gemm_wmma_tf32_staged_stages_bench.rs` 側で測る（dyn 変種へ静かにフォールバックしない）。
 //!
-//! `--b-pad <N>`（イシュー #743。`--path wmma_tf32` 限定・任意）を指定
-//! すると、`gemm.launch_wmma_tf32`（本番経路。固定 `WMMA_TF32_STAGED_B_PAD`
-//! 既定値）の代わりに `fandhe_ai_backend_cuda::diagnostics::render_wmma_tf32_staged`
-//! （**static** 共有メモリ変種。`WmmaTf32StagedKernelConfig { b_pad: N,
-//! ..default_tf32_staged() }`）でコンパイル・起動する。static 変種は本番
-//! カーネルと同一の `__shared__` 宣言・同一 occupancy を持つため、
-//! `b_pad` の差分だけを ncu で切り分けられる（PR #769 Bugbot 指摘 review
-//! id 4978031442 の是正: 旧実装は動的共有メモリ変種
-//! `render_wmma_tf32_staged_dyn`〈`c_tile` を `as_tile`/`bs_tile` へ
-//! エイリアスし約 29KiB・3 blocks/SM〉を使っており、本番の静的変種
-//! 〈44.8〜45.6KiB・2 blocks/SM〉との比較に dyn/static の occupancy 差が
-//! 交絡していた）。SMEM バンクコンフリクト対策候補（`docs/perf/
-//! cuda-gemm-wmma-tf32-staged-bank-conflict.md` §3「採否基準」1「ncu で
-//! 4096 の ld バンクコンフリクトが有意に減少していること」）を ncu で
-//! 実測するための経路であり、本番カーネルソース（`kernels_wmma_opt.rs`）
-//! 自体は変更しない（モジュール冒頭の「カーネル本体は一切変更しない」
-//! 契約に対し、config 経由で既存の static レンダリング関数を選べるように
-//! する点のみが差分）。未指定時（既定）は従来どおり本番経路のみを計測し、
-//! 本フィールド追加による挙動変化はない。
-//!
-//! `render_wmma_tf32_staged`（static）は展開前に `validate_wmma_tf32_
-//! staged_config` で静的共有メモリ予算（48KiB。`MMA_STATIC_SMEM_LIMIT_
-//! BYTES`）を fail-closed 検査するため、`b_pad` が予算を超える場合は
-//! `--b-pad` 自体を非 0 終了で拒否する。この場合、動的共有メモリ変種
-//! （opt-in budget を要する `render_wmma_tf32_staged_dyn`）でしか計測
-//! できない `b_pad` は本バイナリではなく `gemm_wmma_tf32_staged_stages_
-//! bench.rs`〈#742〉側の専用計測コードを使う（本バイナリで dyn 変種へ
-//! 静かにフォールバックすると、上記の occupancy 交絡が再発するため
-//! 意図的にフォールバックしない）。
-//!
-//! `--b-pad` を `--path mma_f16` と併用した場合・値が
-//! `validate_wmma_tf32_staged_padding` の制約（4 要素倍数・タイル幅以上・
-//! 余剰 32 要素以下）を満たさない場合・静的 SMEM 予算を超える場合は、
-//! いずれも fail-closed で非 0 終了する（1 番目は CLI 引数検証・
-//! 2〜3 番目は `render_wmma_tf32_staged` の `Result::Err`）。
-//!
-//! `CudaDevice::new`／`CudaGemm::new`／`CudaMmaGemm::new`／
-//! `--path wmma_tf32` 選択カーネル不在（`--b-pad` 未指定時は
-//! `wmma_tf32_staged_available() == false`〈PR #769 codex-review P1
-//! 指摘対応。「実行手順」節参照〉、`--path mma_f16` は mma.sync f16
-//! カーネル不在）のいずれの失敗も、既定では
-//! 理由を表示したうえで `panic!` を使わず `std::process::exit(1)`（非 0
-//! 終了）する。`docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の採取
-//! ループが `set -o pipefail` で非 0 終了を検知する fail-closed 契約のため
-//! （PR #637 codex-review 指摘）。CUDA 非搭載環境として意図的にスキップ
-//! したい場合（手元検証時等）のみ `--allow-missing-driver` を明示指定する
-//! と `CudaDevice::new` の `CudaError::DriverUnavailable` に限り終了コード
-//! 0 でスキップする（`Args::allow_missing_driver` 参照。既定は `false`）。
-//! CI の `cargo build --workspace --all-targets` はビルドのみなので
-//! この実行時分岐は CI に影響しない。
+//! `CudaDevice::new`／`CudaGemm::new`／`CudaMmaGemm::new` の失敗と選択カーネル不在
+//! （`wmma_tf32` は `--b-pad` 未指定時の `wmma_tf32_staged_available() == false`、`mma_f16` は
+//! mma.sync f16 カーネル不在）は、理由を表示して `std::process::exit(1)` する（`panic!` は使わない。
+//! §3.3 の採取ループが `set -o pipefail` で非 0 終了を検知する fail-closed 契約）。CUDA 非搭載環境
+//! として意図的にスキップしたいときだけ `--allow-missing-driver` で、`CudaError::DriverUnavailable`
+//! に限り終了コード 0 でスキップする（`Args::allow_missing_driver` 参照）。
 
 use std::time::Instant;
 
@@ -200,10 +127,8 @@ struct Args {
     size: u32,
     iters: usize,
     warmup: usize,
-    /// `warmup + iters`（`checked_add` 済み）。`main` 側で未検査の再加算を
-    /// せず、この検証済み値をそのまま消費させるためのフィールド
-    /// （PR #637 codex-review 指摘: `parse_args` が唯一の `Args` 構築点
-    /// であることに未来の変更が依存しないようにする）。
+    /// `warmup + iters`（`checked_add` 済み）。`main` が未検査の再加算をせず、検証済みの値を
+    /// そのまま消費するためのフィールド（`parse_args` を唯一の `Args` 構築点にする）。
     total_launches: usize,
     /// `warmup + ALLOC_ZEROS_LAUNCHES`（`checked_add` 済み。
     /// `ALLOC_ZEROS_LAUNCHES` は常に 0 のため実質 `warmup` と同値だが、
@@ -222,28 +147,19 @@ struct Args {
     /// `Some(v)` は明示指定の幅を `CudaGemm::new_with_tiled_f32_swizzle`
     /// へ渡す。
     group_width: Option<u32>,
-    /// `CudaDevice::new` が `CudaError::DriverUnavailable`（CUDA 非搭載
-    /// 環境）を返した場合に終了コード 0 でスキップすることを明示的に
-    /// 許可するフラグ。既定は `false`（非 0 終了）。`docs/perf/`
-    /// `cuda-gemm-bottleneck-diagnosis.md` §3.3 の `set -o pipefail`
-    /// 採取ループは非 0 終了で失敗検知する fail-closed 契約のため、
-    /// 既定でドライバ不在を成功終了扱いにすると 6 条件すべてが
-    /// カーネル未起動・空ログのまま正常終了として見逃されうる
-    /// （PR #637 codex-review 指摘）。CI はこの example をビルドするのみ
-    /// で実行しないため、CUDA 非搭載環境で意図的にスキップしたい場合
-    /// （手元検証時等）だけこのフラグを明示指定させる。
+    /// `CudaDevice::new` が `CudaError::DriverUnavailable`（CUDA 非搭載環境）を返した場合に
+    /// 終了コード 0 でスキップすることを明示的に許可するフラグ。既定は `false`（非 0 終了）。
+    /// `docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の採取ループは非 0 終了で失敗を検知する
+    /// fail-closed 契約のため、既定でドライバ不在を成功扱いにすると 6 条件すべてが空ログのまま
+    /// 見逃される。CI はこの example をビルドするのみで実行しないため、手元検証等で意図的に
+    /// スキップしたい場合だけ明示指定する。
     allow_missing_driver: bool,
 }
 
-/// `Path::parse` が受理する値の表示用一覧（`|` 区切り）。USAGE 文言と
-/// 不正 `--path` 時のエラーメッセージの双方がこの単一の文字列リテラルを
-/// 参照して生成され、`Path::parse` の受理値との乖離（codex-review
-/// 指摘: エラーメッセージが allowlist の一部 `tiled_f32` を列挙していな
-/// かった）を構造的に防ぐ。`USAGE` 側は `concat!` が const 識別子を展開
-/// できないため `usage()` 関数で `format!` して埋め込む（codex-review
-/// 指摘 #1090: 以前は USAGE 側に同じリテラルを別途直書きしており、
-/// 将来 `Path` へバリアントを追加した際に片方だけ更新される恐れが
-/// あった）。`path_allowlist_display_matches_usage_and_parse` が両表示と
+/// `Path::parse` が受理する値の表示用一覧（`|` 区切り）。USAGE 文言と不正 `--path` 時の
+/// エラーメッセージの双方がこの単一の文字列リテラルから生成され、`Path::parse` の受理値との
+/// 乖離を構造的に防ぐ。`USAGE` 側は `concat!` が const 識別子を展開できないため `usage()` で
+/// `format!` して埋め込む。`path_allowlist_display_matches_usage_and_parse` が両表示と
 /// `Path::parse` の整合を検証する。
 const PATH_ALLOWLIST_DISPLAY: &str = "wmma_tf32|mma_f16|tiled_f32|tiled_f32_swizzle";
 
@@ -363,12 +279,9 @@ fn parse_args() -> Result<Args, String> {
     validate_b_pad_requires_wmma_tf32(b_pad, path)?;
     validate_group_width_requires_tiled_f32_swizzle(group_width, path)?;
 
-    // `--warmup`／`--iters` は usize へ変換できれば無制限に受理していたため、
-    // `args.warmup + args.iters`（total_launches 算出）や
-    // `args.warmup + ALLOC_ZEROS_LAUNCHES`（`--launch-skip` 値の算出）の
-    // 未検査加算が極端な入力で debug build では panic、release build では
-    // wrap して `--launch-skip` 等の表示・起動有無判定を不正にしうる
-    // （PR #637 codex-review 指摘）。CLI 境界で `checked_add` により
+    // `--warmup`／`--iters` の極端な入力で `args.warmup + args.iters`（total_launches）や
+    // `args.warmup + ALLOC_ZEROS_LAUNCHES`（`--launch-skip` 値）の未検査加算が debug では panic、
+    // release では wrap して表示・起動有無判定を不正にしうる。CLI 境界で `checked_add` により
     // オーバーフローを入力エラーとして拒否し、fail-closed に非 0 終了させる
     // （`.claude/rules/security.md` A03: 外部入力の検証）。
     let total_launches = warmup
@@ -404,17 +317,11 @@ fn tflops(size: u32, secs: f64) -> f64 {
 /// 実測値との突合用に、ブロック単位のタイル分割数と SM 数から求まる
 /// blocks/SM 比を起動時に print する（実装計画 §3 Step 3）。
 fn print_occupancy_estimate(path: Path, size: u32, sm_count: Option<u32>) {
-    // タイル定数はハードコード転記ではなく `fandhe_ai_backend_cuda::diagnostics` の
-    // 診断専用安定関数（`wmma_tf32_opt_block_tile`／`mma_f16_block_tile`。
-    // `lib.rs` 参照）経由で取得する。カーネル側モジュール自体
-    // （`mod kernels_wmma_opt`／`mod kernels_mma`）・生の内部定数は非公開の
-    // ままとし（PR #637 codex-review 指摘: 生の定数を crate root へ直接
-    // `pub use` すると内部実装詳細がそのまま公開 API 互換性の対象に
-    // なってしまう）、`diagnostics` モジュールが唯一の公開境界となる。
-    // カーネル側の値を変更しないという本イシューのスコープ
-    // （実装計画 §6）を保ちつつ、出典側の値変更がコンパイル時に機械的に
-    // ここへ反映される（手元転記だと出典との乖離を検知できず、occupancy
-    // estimate が静かに誤った参考値を出し続けるおそれがあった）。
+    // タイル定数はハードコード転記ではなく `fandhe_ai_backend_cuda::diagnostics` の診断専用の
+    // 安定関数（`wmma_tf32_opt_block_tile`／`mma_f16_block_tile`。`lib.rs` 参照）経由で取得する。
+    // カーネル側モジュール・生の内部定数は非公開のままにし（公開すると内部実装詳細が公開 API
+    // 互換性の対象になる）、`diagnostics` が唯一の公開境界となる。出典側の値変更がコンパイル時に
+    // ここへ反映され、occupancy estimate が静かに誤った参考値を出し続けない。
     let (block_m, block_n): (u32, u32) = match path {
         Path::WmmaTf32 => diagnostics::wmma_tf32_opt_block_tile(),
         Path::MmaF16 => diagnostics::mma_f16_block_tile(),
@@ -462,16 +369,11 @@ fn main() {
             return;
         }
         Err(CudaError::DriverUnavailable { detail }) => {
-            // 既定では非 0 終了させる（fail-closed）。ここで終了コード 0 に
-            // すると `docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の
-            // 採取ループ（`set -o pipefail` で非 0 終了を検知する契約）が
-            // ドライバ不在による未起動を見逃し、6 条件すべてがカーネル
-            // 未起動・空ログのまま正常終了扱いで通過してしまう
-            // （PR #637 codex-review 指摘）。CI はこの example をビルド
-            // するだけで実行しないため、実行時に成功終了させる必要はない。
-            // CUDA 非搭載環境で意図的にスキップしたい場合は `--allow-
-            // missing-driver` を明示指定させる（採取用の既定動作とは
-            // 分離した opt-in）。
+            // 既定では非 0 終了させる（fail-closed）。終了コード 0 にすると
+            // `docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の採取ループ（`set -o pipefail` で
+            // 非 0 終了を検知する契約）がドライバ不在による未起動を見逃し、6 条件すべてがカーネル未起動・
+            // 空ログのまま正常終了扱いになる。CUDA 非搭載環境で意図的にスキップしたい場合だけ
+            // `--allow-missing-driver` を明示指定させる。
             eprintln!(
                 "backend-cuda gemm_profile_target: CUDA driver unavailable ({detail}); \
                  aborting because the target kernel never launched. Pass \
@@ -480,17 +382,10 @@ fn main() {
             std::process::exit(1);
         }
         Err(other) => {
-            // `DriverUnavailable`（CUDA 非搭載環境。上の 2 分岐参照。既定
-            // では非 0 終了、`--allow-missing-driver` 指定時のみ skip）
-            // 以外の `CudaDevice::new` 失敗（ドライバ不整合・コンテキスト
-            // 生成失敗等）は「CUDA 実行環境自体が無い」わけではない
-            // 異常系であり、`--allow-missing-driver` の対象外。対象
-            // カーネルは一度も起動していない。ここで終了コード 0 にすると
-            // `docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の採取
-            // ループ（`set -o pipefail` で非 0 終了を検知する fail-closed
-            // 契約）がこの未起動を見逃し、6 条件すべてを空のまま成功扱いで
-            // 通過してしまう（PR #637 codex-review 指摘）。`CudaGemm::new`
-            // 失敗時と同じ理由で非 0 終了させる。
+            // `DriverUnavailable`（上の分岐参照）以外の `CudaDevice::new` 失敗（ドライバ不整合・
+            // コンテキスト生成失敗等）は「CUDA 実行環境自体が無い」わけではない異常系で、
+            // `--allow-missing-driver` の対象外。対象カーネルは未起動のため、`CudaGemm::new` 失敗時と
+            // 同じ理由（採取ループが未起動を見逃さない）で非 0 終了させる。
             eprintln!(
                 "backend-cuda gemm_profile_target: CudaDevice::new failed ({other}); \
                  aborting because the target kernel never launched (this is not an \
@@ -537,14 +432,9 @@ fn main() {
 
     let mut rng = Xorshift64Star::new(SEED);
     let (m, n, k) = (args.size, args.size, args.size);
-    // `args.total_launches`（`warmup + iters`）が 0 になる分岐は存在しない
-    // （レビュー指摘: 以前あった `if total_launches == 0 { ... return; }` は
-    // 到達不能なデッドコードだった）。`parse_args` が `--iters == 0` を
-    // 明示的に `Err` で拒否するため（本ファイル `parse_args` 参照）、
-    // `total_launches = warmup + iters` は `warmup` の値に関わらず常に 1
-    // 以上になる。この不変条件が将来の `parse_args` 変更で崩れないことを
-    // ここで検査だけしておく（本番経路の値を分岐させない `debug_assert!`。
-    // release ビルドでは最適化除去される）。
+    // `args.total_launches`（`warmup + iters`）が 0 になる分岐は存在しない。`parse_args` が
+    // `--iters == 0` を `Err` で拒否するため、`warmup` の値に関わらず常に 1 以上になる。この不変条件が
+    // 将来の `parse_args` 変更で崩れないことを `debug_assert!` で検査する（release では除去される）。
     debug_assert!(
         args.total_launches >= 1,
         "parse_args が --iters==0 を拒否する契約が崩れている"
@@ -555,15 +445,11 @@ fn main() {
             let gemm = match CudaGemm::new(&device) {
                 Ok(g) => g,
                 Err(e) => {
-                    // `CudaDevice::new` 成功後（＝実機で CUDA デバイスは確立
-                    // 済み）に `CudaGemm::new` が失敗するのは NVRTC コンパイル
-                    // 失敗・対象 compute capability 非対応等の異常系であり、
-                    // 「CUDA 実行環境自体が無い」ケース（上の `CudaDevice::new`
-                    // 失敗 skip）とは区別する。ここで exit 0 にすると
-                    // `docs/perf/cuda-gemm-bottleneck-diagnosis.md` §3.3 の
-                    // 採取ループ（`set -o pipefail` で非 0 終了を検知する契約）
-                    // が対象カーネル未起動を見逃し、次の条件へ進んでしまう
-                    // （PR #637 codex-review 指摘）。よって非 0 終了させる。
+                    // `CudaDevice::new` 成功後に `CudaGemm::new` が失敗するのは NVRTC コンパイル失敗・
+                    // 対象 compute capability 非対応等の異常系で、「CUDA 実行環境自体が無い」ケース
+                    // （上の `CudaDevice::new` 失敗 skip）とは区別する。exit 0 にすると §3.3 の採取ループ
+                    // （`docs/perf/cuda-gemm-bottleneck-diagnosis.md`。`set -o pipefail` で非 0 終了を検知する
+                    // 契約）が対象カーネル未起動を見逃すため、非 0 終了させる。
                     eprintln!(
                         "backend-cuda gemm_profile_target: tiled/WMMA(TF32) kernel unavailable ({e}); \
                          aborting because the target kernel never launched (this is not an \
@@ -572,41 +458,20 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            // 実測時に誤ってフォールバック版（基本 WMMA(TF32)）を
-            // プロファイルする事故を防ぐため、opt カーネルの可用性を
-            // 明示する（`cuda_floor_bench.rs` の先例と同じ判断）。
+            // 実測時に誤ってフォールバック版（基本 WMMA(TF32)）をプロファイルしないよう、opt カーネルの
+            // 可用性を明示する（`cuda_floor_bench.rs` と同じ判断）。
             //
-            // `CudaGemm::launch_wmma_tf32` は opt カーネル未ロード時に基本
-            // カーネルへ自動フォールバックし（両方未ロードの場合のみ
-            // `CudaError::WmmaUnavailable` を返す。`gemm.rs::launch_wmma_tf32`
-            // 参照）、本バイナリはこの経路には依存しない。「単一経路・単一
-            // 形状のみを計測する」契約（モジュール冒頭ドキュメンテーション
-            // コメント参照）上、opt カーネル不在時に基本カーネルへ黙って
-            // フォールバックして計測を続けると、診断対象と異なるカーネルの
-            // ncu 結果を正常計測として生成してしまう（PR #637 codex-review
-            // 指摘）。
+            // `CudaGemm::launch_wmma_tf32` は opt カーネル未ロード時に基本カーネルへ自動フォールバックする
+            // （`gemm.rs::launch_wmma_tf32` 参照）が、本バイナリはこの経路に依存しない。「単一経路・単一
+            // 形状のみを計測する」契約上、黙ってフォールバックすると診断対象と異なるカーネルの ncu 結果を
+            // 正常計測として生成してしまう。
             //
-            // ここでの終了コードは上の `CudaDevice::new`／`CudaGemm::new`
-            // 失敗時の扱いと揃える: `CudaDevice::new` の
-            // `CudaError::DriverUnavailable` は既定でも非 0 終了とし
-            // （`--allow-missing-driver` を明示指定した場合のみ opt-in で
-            // exit 0 スキップ）、それ以外（`DriverUnavailable` 以外の
-            // `CudaDevice::new` エラー・`CudaGemm::new`／`CudaMmaGemm::new`
-            // 失敗）は常に非 0 終了する。ここに到達するのは CUDA デバイス・
-            // `CudaGemm::new` 自体は成立した上で opt カーネルの NVRTC
-            // ロードのみが失敗した場合
-            // （`wmma_tf32_opt_unavailable_reason()` が理由を保持している
-            // ことからも NVRTC コンパイル失敗等の異常系であることが分かる）
-            // であり、オペレーターは opt カーネルをプロファイルする意図で
-            // このバイナリを実機（GPU が動く環境）で起動している。この場合
-            // に exit 0 で「正常終了」に見せると、ncu 実行スクリプト側が
-            // 失敗を検知できず基本カーネルの結果を opt カーネルの正常計測
-            // として記録表へ転記してしまう（PR #637 codex-review 指摘の
-            // 「実行手順もこの終了状態を検査しないため誤ったボトルネック分析
-            // に進みうる」の直接原因）。よって非 0 終了させ、§3.3 の採取
-            // ループ（`docs/perf/cuda-gemm-bottleneck-diagnosis.md`）側の
-            // `set -o pipefail` と組み合わせて誤計測をループ内で検知
-            // させる。
+            // ここへ到達するのは、デバイスと `CudaGemm::new` が成立した上で opt カーネルの NVRTC ロード
+            // だけが失敗した異常系（理由は `wmma_tf32_opt_unavailable_reason()`）で、終了コードは上の
+            // `CudaDevice::new`／`CudaGemm::new` 失敗時と揃えて非 0 にする。exit 0 にすると ncu 実行
+            // スクリプトが失敗を検知できず、基本カーネルの結果を opt の正常計測として記録表へ転記して
+            // しまう。§3.3 の採取ループ（`docs/perf/cuda-gemm-bottleneck-diagnosis.md`）の
+            // `set -o pipefail` と組み合わせて誤計測を検知させる。
             let a = rng.fill_vec((m as usize) * (k as usize));
             let b = rng.fill_vec((k as usize) * (n as usize));
             let (a_dev, b_dev) = gemm
@@ -622,28 +487,15 @@ fn main() {
                 .alloc_output_f32(m, n)
                 .expect("wmma_tf32 output allocation must succeed on CUDA-equipped runner");
 
-            // `--b-pad` 未指定（既定）は従来どおり本番経路
-            // （`gemm.launch_wmma_tf32`。固定 `WMMA_TF32_STAGED_B_PAD`）を
-            // 計測する。指定時（イシュー #743）は `render_wmma_tf32_staged`
-            // 経由の **static** 共有メモリ変種をコンパイル・起動し、SMEM
-            // バンクコンフリクト対策候補を ncu で実測できるようにする
-            // （モジュール冒頭ドキュメンテーションコメント参照）。
+            // `--b-pad` 未指定（既定）は本番経路（`gemm.launch_wmma_tf32`。固定 `WMMA_TF32_STAGED_B_PAD`）を
+            // 計測する。指定時は `render_wmma_tf32_staged` 経由の **static** 共有メモリ変種をコンパイル・
+            // 起動し、SMEM バンクコンフリクト対策候補を ncu で実測できるようにする（モジュール冒頭参照）。
             //
-            // PR #769 Bugbot 指摘（Medium・review id 4978031442）の是正:
-            // 旧実装は動的共有メモリ変種（`render_wmma_tf32_staged_dyn`。
-            // `c_tile` を `as_tile`/`bs_tile` へエイリアスし約 29KiB・
-            // 3 blocks/SM）を使っていたため、既定（本番・static・
-            // 44.8〜45.6KiB・2 blocks/SM）との ncu 比較が `b_pad` の差と
-            // dyn/static の occupancy 差を交絡していた。static 変種は
-            // 本番と同一の `__shared__` 宣言・同一 occupancy のため、
-            // `b_pad` のみを変数化して切り分けられる。`render_wmma_tf32_
-            // staged` は `validate_wmma_tf32_staged_config` で 48KiB の
-            // 静的 SMEM 予算を fail-closed 検査するため、予算を超える
-            // `b_pad`（static では計測不能な候補）は dyn 変種へ静かに
-            // フォールバックせずここで非 0 終了させる（フォールバックする
-            // と上記の occupancy 交絡が再発するため、意図的にしない。
-            // 予算超過の候補は `gemm_wmma_tf32_staged_stages_bench.rs`
-            // 〈#742〉側の専用計測コードを使う）。
+            // static 変種は本番と同一の `__shared__` 宣言・occupancy を持つため、`b_pad` だけを変数化して
+            // 切り分けられる（動的共有メモリ変種は occupancy が交絡する）。`render_wmma_tf32_staged` は
+            // `validate_wmma_tf32_staged_config` で 48KiB の静的 SMEM 予算を fail-closed 検査するため、
+            // 予算を超える `b_pad` は dyn 変種へ静かにフォールバックせず、ここで非 0 終了させる
+            // （予算超過の候補は `gemm_wmma_tf32_staged_stages_bench.rs`〈#742〉側の専用計測コードを使う）。
             if let Some(b_pad) = args.b_pad {
                 let cfg = diagnostics::WmmaTf32StagedKernelConfig {
                     b_pad,
@@ -696,16 +548,9 @@ fn main() {
                              CUDA-equipped runner",
                         );
                 }
-                // イシュー #1013 で `launch_tf32_staged` は非同期投入のみに
-                // 契約変更された。旧実装はループ内の各起動が
-                // `synchronize()` を内包していたため `start.elapsed()` が
-                // GPU 完了時刻を自動的に捉えていたが、契約変更後はループ
-                // 全体が投入のみで完了せず、明示同期なしでは `elapsed()`
-                // が enqueue コストしか計測しない見かけ上の高速化に化ける
-                // （ncu 実測値との突合という本バイナリの目的そのものが
-                // 崩れる）。ループ末尾で 1 回だけ同期することで、個々の
-                // 起動間の同期オーバーヘッドを排した「N 回連続投入 + 1 回
-                // 完了待ち」の総時間を計測する。
+                // `launch_tf32_staged` は非同期投入のみで同期を内包しない（#1013）。明示同期なしでは
+                // `start.elapsed()` が enqueue コストしか測らず、ncu 実測値との突合という目的が崩れる。
+                // ループ末尾で 1 回だけ同期し、「N 回連続投入 + 1 回完了待ち」の総時間を計測する。
                 stream
                     .synchronize()
                     .expect("stream synchronize must succeed on CUDA-equipped runner");
@@ -720,58 +565,25 @@ fn main() {
                     tflops(args.size, per_iter_secs)
                 );
             } else {
-                // 実測時に誤ってフォールバック版（opt／基本 WMMA(TF32)）を
-                // プロファイルする事故を防ぐため、staged カーネルの可用性を
-                // 明示する（`cuda_floor_bench.rs` の先例と同じ判断）。
+                // 実測時に誤ってフォールバック版（opt／基本 WMMA(TF32)）をプロファイルしないよう、
+                // staged カーネルの可用性を明示する（`cuda_floor_bench.rs` と同じ判断）。
                 //
-                // `CudaGemm::launch_wmma_tf32` は staged → opt → basic の
-                // 3 段選択（`gemm.rs::launch_wmma_tf32` 参照。staged は
-                // `wmma_tf32_staged_available() && wmma_tf32_staged_
-                // alignment_ok(n, k)` の場合のみ選ばれる）。本バイナリの
-                // `--size` は `{1024, 2048, 4096}` の allowlist に限定され
-                // `m == n == k == size` かつ全て 4 の倍数のため
-                // （`wmma_tf32_staged_alignment_ok` は `n%4==0 && k%4==0`
-                // のみを見る。上の `(m, n, k)` 束縛参照）、alignment 条件は
-                // 本バイナリでは常に成立する。よって `wmma_tf32_staged_
-                // available()` のみを fail-closed 条件とすれば staged 選択
-                // を保証できる。
+                // `CudaGemm::launch_wmma_tf32` は staged → opt → basic の 3 段選択（`gemm.rs::launch_wmma_tf32`
+                // 参照）で、staged は `wmma_tf32_staged_available() && wmma_tf32_staged_alignment_ok(n, k)`
+                // のときだけ選ばれる。本バイナリの `--size` は `m == n == k` かつ 4 の倍数の allowlist なので
+                // alignment 条件は常に成立し、`wmma_tf32_staged_available()` だけを fail-closed 条件にすれば
+                // staged 選択を保証できる。opt だけ使える環境で `--b-pad` 未指定側が opt へ静かにフォール
+                // バックすると、常に static staged 変種を使う `--b-pad` 指定側との差分を `b_pad` の効果と
+                // 誤認しうる（`docs/perf/cuda-gemm-wmma-tf32-staged-bank-conflict.md` の採否基準が誤る）。
+                // そのため staged 不在時は opt へフォールバックせず非 0 終了し、両側を同一の static staged
+                // 実装で比較する。
                 //
-                // PR #769 codex-review P1 指摘（discussion_r3817849763）の
-                // 是正: 旧実装は `wmma_tf32_opt_available()` のみを確認して
-                // いたため、staged のコンパイルだけが失敗し opt が利用可能
-                // な環境では、`--b-pad` 未指定側が opt カーネル（3a）へ
-                // 静かにフォールバックする一方 `--b-pad` 指定側は常に
-                // static staged 変種（3b）を使う非対称が生じ、両者の差分を
-                // `b_pad` の効果と誤認しうる（`docs/perf/
-                // cuda-gemm-wmma-tf32-staged-bank-conflict.md` の採否基準
-                // へ誤った値が使われる恐れ）。staged 不在時は opt へ
-                // フォールバックせず非 0 終了し、両側が同一の static
-                // staged 実装で比較されることを保証する。
-                //
-                // ここでの終了コードは上の `CudaDevice::new`／
-                // `CudaGemm::new` 失敗時の扱いと揃える: `CudaDevice::new`
-                // の `CudaError::DriverUnavailable` は既定でも非 0 終了と
-                // し（`--allow-missing-driver` を明示指定した場合のみ
-                // opt-in で exit 0 スキップ）、それ以外
-                // （`DriverUnavailable` 以外の `CudaDevice::new` エラー・
-                // `CudaGemm::new`／`CudaMmaGemm::new` 失敗）は常に非 0
-                // 終了する。ここに到達するのは CUDA デバイス・
-                // `CudaGemm::new` 自体は成立した上で staged カーネルの
-                // NVRTC ロードのみが失敗した場合
-                // （`wmma_tf32_staged_unavailable_reason()` が理由を保持
-                // していることからも NVRTC コンパイル失敗等の異常系で
-                // あることが分かる）であり、オペレーターは staged カーネル
-                // をプロファイルする意図でこのバイナリを実機（GPU が
-                // 動く環境）で起動している。この場合に exit 0 で「正常
-                // 終了」に見せると、ncu 実行スクリプト側が失敗を検知
-                // できずフォールバックカーネルの結果を staged カーネルの
-                // 正常計測として記録表へ転記してしまう（PR #637
-                // codex-review 指摘の「実行手順もこの終了状態を検査しない
-                // ため誤ったボトルネック分析に進みうる」と同型のリスク）。
-                // よって非 0 終了させ、§3.3 の採取ループ
-                // （`docs/perf/cuda-gemm-bottleneck-diagnosis.md`）側の
-                // `set -o pipefail` と組み合わせて誤計測をループ内で
-                // 検知させる。
+                // 終了コードは上の `CudaDevice::new`／`CudaGemm::new` 失敗時と揃える。ここへ到達するのは
+                // デバイスと `CudaGemm::new` が成立した上で staged カーネルの NVRTC ロードだけが失敗した
+                // 異常系（理由は `wmma_tf32_staged_unavailable_reason()`）で、exit 0 にすると採取スクリプトが
+                // 失敗を検知できず、フォールバックカーネルの結果を staged の正常計測として記録表へ転記して
+                // しまう。非 0 終了させ、§3.3 の採取ループ（`docs/perf/cuda-gemm-bottleneck-diagnosis.md`）の
+                // `set -o pipefail` で検知させる。
                 if gemm.wmma_tf32_staged_available() {
                     println!(
                         "wmma_tf32 staged kernel: AVAILABLE (used for this run's launches; \
@@ -830,10 +642,9 @@ fn main() {
             let gemm = match CudaMmaGemm::new(&device) {
                 Ok(g) => g,
                 Err(e) => {
-                    // 上の `Path::WmmaTf32` 分岐と同じ理由（`CudaDevice::new`
-                    // 成立後の `CudaMmaGemm::new` 失敗は NVRTC コンパイル失敗等
-                    // の異常系。fail-closed 採取ループが検知できるよう非 0
-                    // 終了させる。PR #637 codex-review 指摘）。
+                    // 上の `Path::WmmaTf32` 分岐と同じ理由（`CudaDevice::new` 成立後の
+                    // `CudaMmaGemm::new` 失敗は NVRTC コンパイル失敗等の異常系。fail-closed 採取ループが
+                    // 検知できるよう非 0 終了させる）。
                     eprintln!(
                         "backend-cuda gemm_profile_target: mma.sync f16 kernel unavailable ({e}); \
                          aborting because the target kernel never launched (this is not an \
@@ -1061,12 +872,10 @@ mod tests {
         }
     }
 
-    // codex-review 指摘（PR #1090）: `PATH_ALLOWLIST_DISPLAY` は
-    // `usage()`（`format!` 経由）とエラーメッセージ双方の唯一の入力源だが、
-    // `Path::parse` の受理値集合とは別の場所で手書きされている。`Path`
-    // へバリアントを追加した際に片方だけ更新される回帰を検知するため、
-    // `PATH_ALLOWLIST_DISPLAY` の `|` 区切り各要素が `Path::parse` で
-    // 受理され、かつ `usage()` の表示文言にそのまま現れることを検証する。
+    // `PATH_ALLOWLIST_DISPLAY` は `usage()`（`format!` 経由）とエラーメッセージ双方の唯一の入力源だが、
+    // `Path::parse` の受理値集合とは別に手書きされている。`Path` へバリアントを追加したとき片方だけ
+    // 更新される回帰を検知するため、`|` 区切り各要素が `Path::parse` で受理され、`usage()` の
+    // 表示文言にそのまま現れることを検証する。
     #[test]
     fn path_allowlist_display_matches_usage_and_parse() {
         let entries: Vec<&str> = PATH_ALLOWLIST_DISPLAY.split('|').collect();
