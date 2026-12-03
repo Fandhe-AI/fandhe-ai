@@ -1,220 +1,45 @@
 //! f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM の CUDA カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。TASK-11.1h・#187）。
+//! （NVRTC 実行時コンパイル用の静的文字列）。経路選択は TASK-11.2（#66）の
+//! スコープ。設計は `docs/cuda-tensor-core-design.md` 3.2 節（方式 B）と
+//! `docs/perf/cuda-gemm-mma-pipeline.md`。
 //!
-//! `kernels_wmma.rs`（#61）が WMMA C++ API（`<mma.h>`）の 1 ブロック =
-//! 1 warp = fragment 1 個という最小構成だったのに対し、本モジュールは
-//! `docs/cuda-tensor-core-design.md` 3.2 節が「方式 B（PTX）への段階移行」
-//! と位置づける低レベル経路（`mma.sync` PTX 直叩き・`ldmatrix` によるレジスタ
-//! ロード・`cp.async` によるグローバル→共有メモリの非同期多段パイプライン）
-//! を実装する。`kernels.rs`（naive／tiled）・`kernels_wmma.rs`・`gemm.rs`・
-//! `gemm_wmma.rs` とは意図的に別ファイルへ分離しており（並行 issue #62/#63
-//! が上記ファイルを編集中のため。実装計画 4 節）、本クレートのディスパッチ
-//! （どの経路をいつ選ぶか）は TASK-11.2（#66）のスコープで未実装のまま残す。
+//! # 検証状態
 //!
-//! # 検証状態（重要）
+//! `libnvrtc` が無い環境では `nvrtc::compile_ptx` が `CudaError::NvrtcUnavailable`
+//! を返し、`tests/gemm_mma.rs` の環境適応テストがこの分岐を green として扱う。
 //!
-//! 実装セッションの環境には CUDA **driver**（`libcuda`。compute capability
-//! 8.6・RTX 3060 実機）は存在するが、NVRTC（`libnvrtc`）は存在せず
-//! `nvrtc::compile_ptx` は `CudaError::NvrtcUnavailable` を返す
-//! （`crates/backend-cuda/tests/gemm_mma.rs` の環境適応テストがこの分岐を
-//! green として扱う）。したがって本ファイルの CUDA C++ ／インライン PTX
-//! ソースは **NVRTC による構文検証を一度も通過していない**。sm_121（DGX
-//! Spark GB10）はおろか、この実機（sm_86）上でも未検証である。実機での
-//! 最初の実行が構文検証を兼ねる（`docs/perf/metal-gemm-dynamic-tile.md`
-//! の先例と同じ位置づけ）。詳細は `docs/perf/cuda-gemm-mma-pipeline.md`。
+//! # タイル構成
 //!
-//! # タイル構成（実装計画 3.2 節からの意図的な縮小）
-//!
-//! 実装計画の候補値（ブロックタイル 128x128・BK=32・3 ステージ）は
-//! 静的共有メモリの上限（全 compute capability 共通の per-block 48KiB。
-//! 動的共有メモリ opt-in `cudaFuncSetAttribute` を追加で呼ばない限り
-//! 超過するとコンパイル・起動が失敗する）に対して余裕がなく
-//! （128x32+32x128）x2Bx3 ≈ 49152B = ちょうど 48KiB）、コンパイル検証が
-//! できない本セッションでは危険側に倒れる。よって本実装は
-//! `BM=32`・`BN=64`・`BK=32`・3 ステージ（共有メモリ 18432B ≈ 18KiB）に
-//! 縮小した（`kernels_wmma.rs` 冒頭コメントの「実機未接続・コンパイル
-//! 未検証によるリスク最小化」判断をそのまま踏襲。実装計画 8 節「リスク」・
-//! アドバイザレビューで確認済みの判断）。**この `BM=32`・`BN=64` は当初
-//! 判断の記録であり、現行値は下記 B-3（#494）節が示す `BM=64`・`BN=128`
-//! である**（`MMA_BM`/`MMA_BN` 定数が単一の真実源）。
-//!
-//! 当初は 1 warp = C の `MMA_M x MMA_N`（`16x8`）タイル 1 個のみを担当する
-//! 構成だったが、warp あたりの算術強度（FLOPs / SMEM ロードバイト）が低く
-//! `kernels_wmma_opt.rs`（TF32/f16 opt 経路。冒頭コメント「タイル構成」節）
-//! と技法が非対称だったため、イシュー #493（GEMM 性能改善ツリー #479 →
-//! Phase 2 親 #490 の B-2）で warp あたり `2x2` の mma タイル（出力
-//! `MMA_WARP_M x MMA_WARP_N` = `32x16`）を担当するレジスタブロッキングへ
-//! 拡張した。CUTLASS の `MmaIterations` 2 重ループ・metal-flash-attention の
-//! レジスタタイル配列・MLX の `MMATile` と同型の標準技法であり、ロード済み
-//! A フラグメント 2 個・B フラグメント 2 個を 4 通りの `mma.sync` で総当たり
-//! 再利用することで、同一出力あたりの `ldmatrix` 発行回数を半減させる
-//! （1 K タイル・16x8 出力あたり: 旧 4 発行〈A x4 + B x2 を warp ごとに
-//! 個別発行〉→ 新 2 発行〈A x4 + B x2 を 4 タイル分で共有〉。本ファイル
-//! `MMA_WARP_TILES_M`/`MMA_WARP_TILES_N` 定数直下のドキュメンテーション
-//! コメント参照）。
-//!
-//! **B-2 単体でのスループット改善は受け入れ条件ではない**（#493 本文が
-//! 明示）。warp 数が 16→4 へ減る（スレッド数 512→128）ことで cp.async
-//! 協調ロードの反復回数が増え、B-2 単体では悪化しうる。改善判定はブロック
-//! タイル拡大（B-3・#494）完了時点でペアに対して行う（本ファイル
-//! `docs/perf/cuda-gemm-mma-pipeline.md` 参照）。数値順序への影響はない:
-//! 各出力要素のアキュムレートは同一 warp 内の同一 `mma.sync` 系列
-//! （kstep 順）のままであり、B-1（#492）時点と bit 一致の出力になる
-//! （parity 非後退契約は `tests/parity_nonregression.rs` が機械検査）。
-//!
-//! B-3（#494・GEMM 性能改善ツリー #479 → Phase 2 親 #490）は上記の
-//! スレッド数減少を回復させるため、warp あたりのレジスタブロッキング
-//! （`MMA_WARP_TILES_M`/`MMA_WARP_TILES_N`）自体は変えず、ブロックタイル
-//! （`MMA_BM`/`MMA_BN`）を `32x64` から `64x128` へ拡大した（warp 構成
-//! `MMA_WARPS_M x MMA_WARPS_N` = `2x8` = 16 warp = 512 スレッド。B-1 時点
-//! の 512 スレッドへ回復）。共有メモリ使用量は 18432B（18KiB）から
-//! 36864B（36KiB）へ増えるが per-block 48KiB 上限に対し余裕を残す。
-//! `MMA_BK=32` は不変のため、K タイル・kstep 単位のアキュムレート順序は
-//! BM/BN の値に依存せず B-1/B-2 時点と bit 一致の出力を維持する（parity
-//! 非後退契約は変更不要。候補算出の詳細・SMEM/レジスタ予算・段階的計測
-//! 手順は `docs/perf/cuda-gemm-mma-block-tile.md` を参照。sm_121（DGX
-//! Spark GB10）実機属性は未実測のため候補判断は全 compute capability
-//! 共通の保証値ベースであり、実機での再確認は #502 へ引き継ぐ）。
-//!
-//! cp.async issue interleaving は #496（GEMM 性能改善ツリー #479 →
-//! Phase 2 親 #490 の B-5）で実装済み。CUTLASS `mma_multistage.h` の
-//! `kAccessesPerGroupA/B`（`AsyncCopyIterationsPerStage` を
-//! `kWarpGemmIterations` 個へ分割発行する方式）と同型の技法を、本
-//! カーネルのチャンク添字空間分割として翻案する: 1 K タイル分の
-//! `cp.async` 発行を `K_GROUPS`（= `BK / MMA_K`。kstep ループの反復回数と
-//! 一致）個の連続チャンクレンジへ分割し、各 kstep の ldmatrix 先読み後・
-//! mma.sync 発行前にレンジ 1 個分を発行する（`LOAD_A_STAGE_GROUP`/
-//! `LOAD_B_STAGE_GROUP` マクロ直前のコメント参照）。従来はループ末尾で
-//! 次段タイルの `cp.async` を一括発行していたため発行コストが K タイル
-//! 境界の 1 点に集中していたが、本変更により warp 内 mma ループへ発行が
-//! 分散され Tensor Core 演算とオーバーラップする。`cp.async.commit_group`
-//! の位置（ループ末尾・無条件）・「1 イテレーション = 必ず 1 commit」
-//! 不変条件（#492）は変更しない（分割後も `wait_group (STAGES-2)` の
-//! 正しさ論証がそのまま成立する。本ファイル `MMA_STAGES` 定数直下の
-//! ドキュメンテーションコメント参照）。発行タイミングの変更はコピー
-//! されるデータ・`mma.sync` の発行順序・オペランド値を変えないため、
-//! 出力は #495 時点と bit 一致（parity 非後退契約は
-//! `tests/parity_nonregression.rs` が機械検査。tolerance・fixture は
-//! 変更なし）。未実測（実機 NVRTC 非搭載環境のため。本ファイル冒頭
-//! コメント「検証状態」参照）: 実測記録は
-//! `docs/perf/cuda-gemm-mma-cp-async-interleaving.md` を参照。
-//!
-//! 共有メモリのバンクコンフリクト対策（下記「XOR swizzle」節参照）は
-//! #498 で非 2 冪パディングを適用済み。
-//!
-//! ldmatrix 先読みダブルバッファは #495（GEMM 性能改善ツリー #479 →
-//! Phase 2 親 #490 の B-4）で実装済み。warp レベルの kstep ループ内で
-//! A/B フラグメントを 2 面バッファ化し（`a_frag[2][...]`/`b_frag[2][...]`）、
-//! kstep+1 段のフラグメントを kstep 段の `mma.sync` 発行前に先読みする
-//! ことで、SMEM→レジスタのロードレイテンシと Tensor Core 演算をオーバー
-//! ラップさせる（CUTLASS `mma_multistage.h` の `PipeState`/`mac_loop_iter`
-//! と同型。カーネルソース `LDSM_A_FRAG`/`LDSM_B_FRAG` マクロ直前の
-//! コメント参照）。CUTLASS の `mac_loop_iter` はタイル境界を跨いで次
-//! タイルの kstep=0 まで先読みするが、本実装は**タイル内先読みに限定**
-//! する（クロスタイル先読みは不採用。理由は下記マクロ直前のコメント）。
-//! 数値順序（アキュムレート順序）は ldmatrix 発行タイミングの変更では
-//! 変わらないため、B-3（#494）時点と bit 一致の出力を維持する（parity
-//! 非後退契約は `tests/parity_nonregression.rs` が機械検査。tolerance・
-//! fixture は変更なし）。未実測（実機 NVRTC 非搭載環境のため。本ファイル
-//! 冒頭コメント「検証状態」参照）: 実測記録・レジスタ予算リスクは
-//! `docs/perf/cuda-gemm-mma-ldmatrix-double-buffer.md` を参照。イシュー
-//! #812 は実機到達不能のまま机上定量化で再評価し、**保留**（`K_STEPS=2`
-//! で非先読み kstep が全体の 50% を占めるが、wait/sync 再構成の同期バグ
-//! リスクが依然許容できないためのリスク起点判断。より安価な代替案
-//! `MMA_BK` 拡大による `K_STEPS` 増を提示）と結論した。詳細・再評価条件は
-//! `docs/perf/cuda-gemm-mma-ldmatrix-double-buffer.md`「#812 追加判断」節・
-//! `docs/cuda-tensor-core-design.md` §17 を参照。
-//!
-//! 共有メモリのバンクコンフリクト対策（#498。`docs/perf/cuda-gemm-mma-bank-conflict.md`）:
-//! 非 2 冪パディング（`MMA_A_PAD`/`MMA_B_PAD` 定数参照）を適用済み。
-//! `kernels_wmma_opt.rs`（`WMMA_TF32_OPT_A_PAD`/`WMMA_TF32_OPT_B_PAD`）と
-//! 同型の技法だが、f16（2B/要素）＋ `cp.async` 16B 転送粒度のため
-//! パディング幅は 8 要素（16B）単位（f32 opt 経路の +4 要素とは粒度が
-//! 異なる）。XOR swizzle（実装計画「段階 3」）は本 PR ではコードとして
-//! 実装せず、実機 nsight-compute でバンクコンフリクトの残存が実測された
-//! 場合のみ検討する（採否判断基準は上記 docs/perf ファイル参照。
-//! 先送り理由だった「コンパイル未検証環境では誤り検出不能」は #486 の
-//! プロファイル手段整備で解消済みという位置づけ。
-//! out-of-scope-tracking.md に従い記録）。イシュー #812 は実機到達不能の
-//! まま**不採用（保留）**を維持しつつ、SMEM フットプリント差分（パディング
-//! で `STAGES=4` が静的上限ぴったり適合から動的 SMEM opt-in 必須へ後退）を
-//! 第 2 の再評価トリガーとして追加した。詳細は
-//! `docs/perf/cuda-gemm-mma-bank-conflict.md`「#812 追加判断」節・
-//! `docs/cuda-tensor-core-design.md` §17 を参照。
-//!
-//! エピローグの `__half2` ベクトル store 化は #805 で実装済み（CUTLASS
-//! `predicated_tile_iterator.h` の AlignedArray 方式を簡易化した形）。
-//! 隣接列ペア（c0/c1 = c0+1）の C 書き戻しを `__float2half` スカラー
-//! store 4 回から `__floats2half2_rn` の `__half2` ベクトル store 2 回へ
-//! まとめ、エピローグの store 命令数を半減させる。整列（要素添字が常に
-//! 偶数）・ペアの全有効/全無効・丸めの同一性（RN → bit 一致）の根拠は
-//! 本ファイル「境界検査」節・エピローグ実装直前のコメントを参照。丸めが
-//! 変わらないため出力は #782 時点と bit 一致（parity 非後退契約は
-//! `tests/parity_nonregression.rs` が機械検査。tolerance・fixture は
-//! 変更なし）。
+//! ブロックタイル・段数は `MMA_BM`/`MMA_BN`/`MMA_BK`/`MMA_STAGES` 等の定数が
+//! 単一の真実源。個々の最適化（warp レジスタブロッキング・cp.async 発行分割・
+//! ldmatrix 先読み・パディング・`__half2` store）の根拠は各定数・マクロ直前の
+//! コメントと `docs/perf/cuda-gemm-mma-*.md` を参照。いずれもアキュムレート順序を
+//! 変えず出力は bit 一致（`tests/parity_nonregression.rs` が機械検査）。
+//! 保留: ldmatrix のクロスタイル先読み・XOR swizzle（#812。
+//! `docs/cuda-tensor-core-design.md` §17）。
 //!
 //! # 命令選定・sm_80+ ゲート
 //!
-//! `cp.async`・`ldmatrix` は compute capability 8.0 以降を要求する
-//! （`nvidia-cuda` スキル `references/advanced/features/async-copies.md`
-//! 「LDGSTS (CC 8.0+)」）。`gemm_mma.rs::CudaMmaGemm::new` は
-//! `MIN_COMPUTE_CAPABILITY_MAJOR = 8` で NVRTC コンパイル前にこれを検査する
-//! （`kernels_wmma.rs` の cc>=7.0 ゲートと同じ設計。WMMA 経路（cc>=7.0）とは
-//! 独立した下限）。sm_121 は Ampere 系譜の `mma.sync`/`cp.async` プログラミング
-//! モデルを維持する（設計メモ 2 節・3.3 節）。
+//! `cp.async`・`ldmatrix` は compute capability 8.0 以降を要求し、
+//! `gemm_mma.rs::CudaMmaGemm::new` が `MIN_COMPUTE_CAPABILITY_MAJOR = 8` で
+//! NVRTC コンパイル前に検査する。mma は `m16n8k16.row.col.f32.f16.f16.f32`。
+//! f16 入出力・f32 内部アキュムレートは `kernels_wmma.rs::WMMA_F16` と同一方針
+//! （`.claude/rules/coding-rust.md` FMA 契約統一節）。
 //!
-//! `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` は f16 tensor core
-//! 経路の標準 mma shape（sm_80+）である。A フラグメントは
-//! `ldmatrix.sync.aligned.m8n8.x4.shared.b16`、B フラグメントは
-//! `.trans` 修飾子付きの `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`
-//! で共有メモリからレジスタへロードする（B は mma 側で `.col` 配置を
-//! 要求するため、共有メモリ上は自然な row-major（k x n）のまま `.trans`
-//! ロードで整合させる。CUTLASS・公開の mma.sync チュートリアル群で
-//! 標準的に使われる組み合わせ）。
+//! # 整列制約・境界検査（REQ-8。省略禁止）
 //!
-//! # 整列制約（cp.async 16 バイト境界。ホスト側 `gemm_mma.rs` が検証）
-//!
-//! `cp.async.cg.shared.global` は 1 回のコピー粒度を 16 バイト（f16 8 要素）
-//! に固定し、転送元・転送先双方が 16 バイト境界に整列している必要がある。
-//! 本カーネルの共有メモリ側は `BK`/`BN` が共に 8 の倍数であるため常に整列
-//! するが、グローバル側は行ストライド（A は `k`、B は `n`）が 8 の倍数で
-//! ない場合、行境界をまたいだ列オフセットが 16 バイト整列しない可能性が
-//! ある。よって `gemm_mma.rs::CudaMmaGemm::run_f16` はホスト側で
-//! `k % 8 == 0 && n % 8 == 0` を追加検証し（`gemm.rs::validate_tiled_k_bound`
-//! と同種の経路固有追加検証パターン）、満たさない形状は
-//! `CudaError::InvalidShape` で拒否する。この制約下では K/N 方向のタイル
-//! 境界チェックが「8 要素チャンク全体が有効か無効か」の二値になり
-//! （`k`/`n` 自体が 8 の倍数のため、チャンク途中で境界を跨がない）、
-//! 境界検査の実装を単純化できる（本ファイル冒頭コメント「境界検査」参照）。
-//! `m` 方向には整列制約を課さない（行方向の可変長はゼロ充填のみで済む）。
-//!
-//! # 境界検査（REQ-8。省略禁止）
-//!
-//! 1. **A/B タイルの `cp.async` ロード**: グローバル→共有メモリのコピーは
-//!    `cp.async.cg.shared.global [dst], [src], 16, src_size;` の
-//!    src-size オペランドを使う。範囲外チャンクは `src_size = 0` を渡し
-//!    （実際のグローバル読み出しを発生させず）、共有メモリ側を丸ごと
-//!    ゼロ充填する。アドレス計算自体は `m-1`/`k-1` にクランプした添字を
-//!    使い、ポインタが確保済み範囲外を指さないようにする（範囲外
-//!    メモリへの実読み出し・境界外ポインタ生成のいずれも避ける）。
-//! 2. **エピローグの guarded store**: mma アキュムレータ（`d0..d3`）を
-//!    グローバル C へ書き戻す際、`(gr < m && gc < n)` を満たす要素のみ
-//!    書き込む（範囲外書き込みを発生させない）。#805 でペア単位の
-//!    `__half2` ベクトル store 化を行った後も、隣接列ペア（c0/c1）が
-//!    「両方有効か両方無効」の二値になる不変条件（`n % 8 == 0` かつ
-//!    `c0` 偶数。本ファイル「整列制約」節）を根拠にペア判定
-//!    （`c1 < DIM_N`）へ切り替えており、範囲外書き込みを許容していない。
-//!    不変条件が到達不能な defensive fallback（`c0 < DIM_N` 単独判定の
-//!    スカラー store）も残し、境界検査を弱めない（下記エピローグ実装
-//!    直前のコメント参照）。
-//! 3. ホスト側 `gemm_mma.rs::CudaMmaGemm::run_f16` は起動前に
-//!    `gemm::validate_gemm_dims`（i32 積ガード含む）と上記整列検証の
-//!    両方を必ず先行させる。
-//!
-//! # 数値契約
-//!
-//! f16 入出力・f32 内部アキュムレートは `kernels_wmma.rs::WMMA_F16` と
-//! 同一方針（`.claude/rules/coding-rust.md` FMA 契約統一節）。
+//! - 整列: `cp.async` は転送元・転送先とも 16 バイト（f16 8 要素）整列が必要。
+//!   `CudaMmaGemm::run_f16` が `k % 8 == 0 && n % 8 == 0` を検証し、満たさない
+//!   形状を `CudaError::InvalidShape` で拒否する。K/N 方向の境界チェックは
+//!   「8 要素チャンクが全体有効か全体無効か」の二値になる。`m` 方向には整列制約を
+//!   課さない（行方向の可変長はゼロ充填のみで済む）。
+//! - `cp.async` ロード: 範囲外チャンクは `src_size = 0`（実読み出しなし・共有
+//!   メモリ側をゼロ充填）。アドレスは `m-1`/`k-1` にクランプする。
+//! - エピローグの guarded store: 有効要素のみ書く。`__half2` ペア store は
+//!   `c0` 偶数かつ `n % 8 == 0` の不変条件でペア判定（`c1 < DIM_N`）とし、
+//!   到達不能な defensive fallback（スカラー store）も残す。
+//! - ホスト側は起動前に `gemm::validate_gemm_dims`（i32 積ガード含む）と上記の
+//!   整列検証を必ず先行させる。
 
 use std::sync::LazyLock;
 
@@ -281,31 +106,20 @@ pub const MMA_WARPS_N: u32 = MMA_BN / MMA_WARP_N; // 8
 /// ブロック内スレッド総数（32 スレッド/warp x warp 数）。
 pub const MMA_BLOCK_THREADS: u32 = MMA_WARPS_M * MMA_WARPS_N * 32;
 
-// `cp.async.wait_group` のループ内固定即値は `MMA_STAGES - 2` に一致する
-// 必要がある（プロローグで `MMA_STAGES - 1` グループを commit した後、
-// 最古のグループの完了を待つには「直近 `MMA_STAGES - 2` グループの
-// 未完了を許容する」`wait_group` 即値が必要。標準的なソフトウェア
-// パイプラインの式。CUTLASS `mma_multistage.h` と同型）。
+// `cp.async.wait_group` のループ内固定即値は `MMA_STAGES - 2` に一致する必要が
+// ある（プロローグで `MMA_STAGES - 1` グループを commit した後、最古グループの
+// 完了を待つには直近 `MMA_STAGES - 2` グループの未完了を許容する即値が要る。
+// CUTLASS `mma_multistage.h` と同型）。
 //
-// #492 で「ループ内固定即値＋ループ外 drain」構造へ整理し、旧来の
-// 「最終タイルのみ `wait_group 0`・それ以外は `wait_group 1`」という
-// `MMA_STAGES == 3` 専用の 2 値分岐（PR #255 由来）を撤去した。カーネル
-// ソース側は毎イテレーション必ず 1 commit を発行する不変条件（範囲外
-// タイルでは空グループを commit する）により、ループ内の wait は
-// `"n"(STAGES - 2)` という段数非依存の単一即値で常に正しくなる
-// （イテレーション t の時点の commit 総数は `(STAGES-1) + t` であり、
-// `wait_group (STAGES-2)` は完了数 `>= t+1` を保証するため、タイル t
-// 自身のグループの完了が全 t で保証される）。最終タイルの空グループは
-// 即完了するため、ループ外の `wait_group 0;`（drain）は残存グループの
-// 掃き出しのみを担う。
+// カーネルは毎イテレーション必ず 1 commit を発行する（範囲外タイルでは空
+// グループ）ため、イテレーション t の commit 総数は `(STAGES-1) + t` で、
+// `wait_group (STAGES-2)` はタイル t 自身のグループの完了を全 t で保証する。
+// ループ外の `wait_group 0;` は残存グループの掃き出し（drain）のみを担う。
 //
-// `STAGES - 2` はカーネルソース側のコンパイル時 `"n"` 制約
-// （`asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2))`）で
-// 直接計算されるため、Rust 側で対応する定数を別途持つ必要はない
-// （非負性は下記 `MMA_STAGES >= 2` のコンパイル時 assert が担保する）。
-// かつて `MMA_WAIT_GROUP_IMMEDIATE` という Rust 側定数を持っていたが、
-// その定義式自身と比較するだけの debug_assert しか利用箇所がなく実質的な
-// 検査価値がなかったため撤去した（#492 レビュー指摘）。
+// `STAGES - 2` はカーネル側の `"n"` 制約
+// （`asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2))`）で計算される
+// ため Rust 側に対応定数は持たない（非負性は下記 `MMA_STAGES >= 2` の
+// コンパイル時 assert が担保する）。
 
 /// 1 ステージあたりの `mma.sync` 呼び出し回数（`BK / MMA_K`。カーネル内
 /// `for (int kstep = 0; kstep < BK / MMA_K; ++kstep)` に対応する Rust 側の
@@ -313,15 +127,12 @@ pub const MMA_BLOCK_THREADS: u32 = MMA_WARPS_M * MMA_WARPS_N * 32;
 pub const MMA_K_STEPS_PER_STAGE: u32 = MMA_BK / MMA_K;
 
 /// 全 compute capability 共通の per-block 静的共有メモリ上限（49,152 バイト
-/// = 48KiB。動的共有メモリ opt-in `cudaFuncSetAttribute` を追加で呼ばない
-/// 限りの静的 `__shared__` 上限）。[`MMA_SHARED_MEM_BYTES`] の下記
-/// `const _: () = assert!(...)` と `gemm_auto.rs::STATIC_SMEM_BUDGET_CAP_BYTES`
-/// が同じ 49,152 の値を独立にハードコードして重複管理していた（#521
-/// レビュー指摘）ため、本定数を唯一の真実源として両所から参照する。
-/// `kernels_wmma_opt.rs` の config 検証器（MMA/WMMA opt 双方の静的
-/// 共有メモリ上限検査）も本定数を参照する（イシュー #516 レビュー
-/// 指摘対応。48KiB はハードウェア側の固定上限であり MMA 固有の値
-/// ではないため、モジュールをまたいだ共有が妥当）。
+/// = 48KiB。動的共有メモリ opt-in `cudaFuncSetAttribute` を呼ばない限りの
+/// 静的 `__shared__` 上限）。[`MMA_SHARED_MEM_BYTES`] の
+/// `const _: () = assert!(...)`・`gemm_auto.rs::STATIC_SMEM_BUDGET_CAP_BYTES`・
+/// `kernels_wmma_opt.rs` の config 検証器が同じ値を独立にハードコードしない
+/// よう、本定数を唯一の真実源として参照する（48KiB はハードウェア固定の
+/// 上限で MMA 固有の値ではない）。
 pub const MMA_STATIC_SMEM_LIMIT_BYTES: u32 = 49_152;
 
 /// A タイル（`as_tile[STAGES][BM][MMA_A_PAD]`）の行幅（パディング後。
@@ -479,28 +290,23 @@ pub enum DimSpec {
 }
 
 impl DimSpec {
-    /// この次元が実際の起動時形状 `actual`（カーネル引数として渡す
-    /// `m`/`n`/`k`）と整合するかを fail-closed で検査する（PR #643
-    /// codex-review P1 指摘への対応）。
+    /// この次元が実際の起動時形状 `actual`（カーネル引数の `m`/`n`/`k`）と
+    /// 整合するかを fail-closed で検査する。
     ///
-    /// `validate_mma_kernel_config`／`validate_wmma_tf32_opt_config`／
-    /// `validate_wmma_f16_opt_config` 等は `DimSpec::Static` が非ゼロで
-    /// あることしか検査しない。生成ソースは `Static(value)` を境界比較・
-    /// A/B/C ストライドへ直接コンパイル時定数として焼き込むため、コンパイル
-    /// 済み関数を実際に起動する `m`/`n`/`k` が `value` と食い違うと、REQ-8
-    /// （`.claude/rules/coding-rust.md`「カーネル実装の境界検査」）のガード
-    /// が実バッファ境界ではなく静的値を基準に通過し、境界外アクセスに
+    /// `validate_mma_kernel_config` 等は `DimSpec::Static` が非ゼロであることしか
+    /// 検査しない。生成ソースは `Static(value)` を境界比較・ストライドへ
+    /// コンパイル時定数として焼き込むため、起動時の `m`/`n`/`k` が `value` と
+    /// 食い違うと REQ-8（`.claude/rules/coding-rust.md`「カーネル実装の境界検査」）
+    /// のガードが実バッファ境界でなく静的値を基準に通過し、境界外アクセスに
     /// なりうる。[`MmaKernelConfig::validate_launch_shape`]／
-    /// `WmmaOptKernelConfig::validate_launch_shape`（`kernels_wmma_opt.rs`）
-    /// はこのメソッドへ委譲し、[`RenderedMmaKernel::validate_launch_shape`]
-    /// が config を保持したまま起動前検査を強制する構造的な契約になって
-    /// いる（doc comment のみに依存する「must call」注意書きでは呼び忘れを
-    /// 防げないため）。`Dynamic` はカーネル引数をそのまま使うため常に整合する。
+    /// `WmmaOptKernelConfig::validate_launch_shape`（`kernels_wmma_opt.rs`）は
+    /// ここへ委譲し、[`RenderedMmaKernel::validate_launch_shape`] が config を
+    /// 保持したまま起動前検査を強制する。`Dynamic` はカーネル引数をそのまま使う
+    /// ため常に整合する。
     ///
-    /// `mod kernels_mma` が非公開モジュールのため、`render_mma_f16` 同様
-    /// 現状の `gemm_mma.rs`（既定＝全 `Dynamic` config のみ消費）からは
-    /// 呼ばれず dead-code 解析が誤検知する。`#[allow(dead_code)]` の理由は
-    /// [`render_mma_f16`] と同じ。
+    /// `mod kernels_mma` が非公開で、現状の `gemm_mma.rs`（全 `Dynamic` config
+    /// のみ消費）からは呼ばれず dead-code 解析が誤検知する。`#[allow(dead_code)]`
+    /// の理由は [`render_mma_f16`] と同じ。
     #[allow(dead_code)]
     pub fn matches_launch_dim(self, actual: u32) -> Result<(), CudaError> {
         match self {
@@ -560,7 +366,7 @@ impl MmaKernelConfig {
     /// [`RenderedMmaKernel::validate_launch_shape`] の実体（起動前検査）。
     /// `dim_m`/`dim_n`/`dim_k` それぞれについて [`DimSpec::matches_launch_dim`]
     /// を実引数 `m`/`n`/`k` に対して検査し、`Static` 次元の食い違いを
-    /// fail-closed で拒否する（PR #643 codex-review P1 指摘への対応）。
+    /// fail-closed で拒否する。
     /// `Dynamic` のみの既定 config では常に `Ok`。
     #[allow(dead_code)] // 理由は matches_launch_dim と同じ（非公開モジュール）
     pub fn validate_launch_shape(&self, m: u32, n: u32, k: u32) -> Result<(), CudaError> {
@@ -628,19 +434,15 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
     if cfg.bm == 0 || cfg.bn == 0 || cfg.bk == 0 || cfg.stages == 0 {
         return Err(invalid("bm/bn/bk/stages must all be non-zero".to_string()));
     }
-    // #493 の warp あたり 2x2 レジスタブロッキング後、1 warp が担当する C
-    // タイル実寸は `MMA_WARP_M x MMA_WARP_N`（`MMA_M`/`MMA_N` ではない）。
-    // `launch_config`／`render_mma_f16_unchecked` の `WARPS_N` マクロは
-    // いずれも `bm`/`bn` を `MMA_WARP_M`/`MMA_WARP_N` で除算するため、
-    // ここでの倍数検査も同じ除数で行わなければ `bm`/`bn` が `MMA_M`/
-    // `MMA_N` の倍数だが `MMA_WARP_M`/`MMA_WARP_N` の倍数ではない構成
-    // （例: bm=16・bn=8）が render/compile まで通過し、`warps_m`/
-    // `warps_n` が 0 になって `block_dim.x=0` の無効な起動設定・生成
-    // ソース内 `WARPS_N=0` を生じる（PR #643 codex-review P1 指摘への
-    // 対応。REQ-8 の非既定構成 fail-closed 検査契約）。`MMA_WARP_M`/
-    // `MMA_WARP_N` は `MMA_M`/`MMA_N` の倍数（本ファイル `MMA_WARP_M`/
-    // `MMA_WARP_N` 定数直下参照）のため、この検査は旧 `MMA_M`/`MMA_N`
-    // 基準の検査を包含する。
+    // 1 warp が担当する C タイル実寸は `MMA_WARP_M x MMA_WARP_N`（`MMA_M`/
+    // `MMA_N` ではない）。`launch_config`／`render_mma_f16_unchecked` の
+    // `WARPS_N` マクロはいずれも `bm`/`bn` をこの値で除算するため、倍数検査も
+    // 同じ除数で行わないと、`MMA_M`/`MMA_N` の倍数だが `MMA_WARP_M`/
+    // `MMA_WARP_N` の倍数ではない構成（例: bm=16・bn=8）が render/compile
+    // まで通過し、`warps_m`/`warps_n` が 0 になって `block_dim.x=0` の無効な
+    // 起動設定・ソース内 `WARPS_N=0` を生じる（REQ-8 の fail-closed 検査）。
+    // `MMA_WARP_M`/`MMA_WARP_N` は `MMA_M`/`MMA_N` の倍数のため、`MMA_M`/
+    // `MMA_N` 基準の検査を包含する。
     if !cfg.bm.is_multiple_of(MMA_WARP_M) {
         return Err(invalid(format!(
             "bm ({}) must be a multiple of MMA_WARP_M ({MMA_WARP_M})",
@@ -659,14 +461,12 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
             cfg.bk
         )));
     }
-    // 冒頭 const アサーション `MMA_K_STEPS_PER_STAGE >= 2`（本ファイル
-    // §297-303）の非既定構成向け一般化。1 ステージあたりの `mma.sync`
-    // 呼び出し回数（`bk / MMA_K`）が 1 だと cp.async ソフトウェア
-    // パイプライン（現ステージのロード完了を待つ間に次ステージを issue
-    // する設計）が成立せず、`bk=16`（`MMA_K` の倍数ではあるが 1 ステップ
-    // 分しかない）のような構成が render/compile を素通りしてしまう
-    // （PR #643 codex-review Medium 指摘への対応。`bk % MMA_K == 0` だけ
-    // では不変条件を再現できていなかった）。
+    // 冒頭 const アサーション `MMA_K_STEPS_PER_STAGE >= 2` の非既定構成向け
+    // 一般化。1 ステージあたりの `mma.sync` 呼び出し回数（`bk / MMA_K`）が 1
+    // だと cp.async ソフトウェアパイプライン（現ステージのロード完了を待つ間に
+    // 次ステージを issue する設計）が成立せず、`bk=16`（`MMA_K` の倍数では
+    // あるが 1 ステップ分しかない）のような構成が render/compile を素通り
+    // してしまう（`bk % MMA_K == 0` だけでは不変条件を再現できない）。
     let k_steps_per_stage = cfg.bk / MMA_K;
     if k_steps_per_stage < 2 {
         return Err(invalid(format!(
@@ -752,9 +552,8 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
         }
     }
 
-    // PR #643 codex-review P0 指摘への対応: `DIM_K`/`DIM_N` は
-    // `LOAD_A_STAGE`/`LOAD_B_STAGE`（本ファイル `MMA_F16_BODY`）で A/B の
-    // 行ストライドとして直接使われ、`mma_cp_async16` の 16 バイト転送先
+    // `DIM_K`/`DIM_N` は `LOAD_A_STAGE`/`LOAD_B_STAGE`（本ファイル
+    // `MMA_F16_BODY`）で A/B の行ストライドとして直接使われ、`mma_cp_async16` の 16 バイト転送先
     // アドレス計算（`&a[gr_c * DIM_K + gc_c]`／`&b[gr_c * DIM_N + gc_c]`）に
     // 畳み込まれる。`Static` で焼き込む場合、値が 8 要素（f16 で 16 バイト）
     // の倍数でないと非既定行の開始アドレスが 16 バイト境界からずれ、
@@ -781,14 +580,12 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
 /// `LOAD_B_STAGE` マクロが計算する `s * bk + col0`。`s` はステージ番号
 /// 〈最大 `num_k_tiles - 1`〉、`col0` はタイル内オフセット〈最大
 /// `bk - 1`〉）が `int`（i32）算術でオーバーフローしないことを検証する
-/// 純粋関数（`self` を要求しないため device 実機なしで単体テスト可能。
-/// codex-review 指摘・PR #643 再レビュー）。
+/// 純粋関数（`self` を要求しないため device 実機なしで単体テスト可能）。
 ///
 /// `gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、こちらは
 /// `kernels_mma::MMA_BK` 固定ではなく引数 `bk`〈テンプレート展開元の
-/// タイル値。イシュー #516 で `bk` が可変になったため一般化が必須〉で
-/// 計算する。実際にカーネルが計算しうる最大インデックスは `ceil(k / bk) *
-/// bk - 1`（`k == 0` のときは計算自体が発生しないため 0）であり、これが
+/// タイル値〉で計算する。実際にカーネルが計算しうる最大インデックスは
+/// `ceil(k / bk) * bk - 1`（`k == 0` のときは計算自体が発生しないため 0）であり、これが
 /// `i32::MAX` を超えると当該算術が i32 の範囲でオーバーフローしうる
 /// （符号付きオーバーフロー後に境界ガード式 `gk < DIM_K` が誤って成立し
 /// REQ-8 の境界チェックを迂回しうるため P0）。`validate_mma_kernel_config`
@@ -816,8 +613,7 @@ fn validate_mma_k_tile_bound(k: u32, bk: u32) -> Result<(), CudaError> {
 ///
 /// `kernels_wmma_opt.rs` からも呼ばれる（同モジュールは既に本ファイルの
 /// [`DimSpec`] を import 済みのため `pub(crate)` として re-export し、
-/// 重複定義を避ける。レビュー指摘: 「用途がモジュールをまたぐためここでも
-/// 定義する」という理由は import 経路が既に存在するため根拠として弱い）。
+/// 重複定義を避ける）。
 pub(crate) fn render_dim_define(macro_name: &str, param_name: &str, spec: DimSpec) -> String {
     match spec {
         DimSpec::Dynamic => format!("#define {macro_name} {param_name}"),
@@ -873,32 +669,21 @@ fn render_mma_f16_unchecked(cfg: &MmaKernelConfig) -> String {
 }
 
 /// [`render_mma_f16`] が返す、展開済みカーネルソースと展開元
-/// [`MmaKernelConfig`] を 1 個にまとめた descriptor（PR #643 codex-review
-/// P1 指摘への対応）。
+/// [`MmaKernelConfig`] をまとめた descriptor。
 ///
-/// フィールドは非公開。生ソースを `&str`/`String` として外へ返す公開
-/// メソッドは一切持たない（PR #643 codex-review 再々指摘への対応:
-/// 従来の `source_for_launch(m, n, k) -> Result<&str, _>` は「検査を通ら
-/// ないとソースを取得できない」構造だったが、取得した `&str` を NVRTC へ
-/// 渡して得た `CudaFunction` は呼び出し元がその後どこにでも保持でき、
-/// 2 回目以降の起動が `validate_launch_shape` を経由するかは呼び出し元の
-/// 実装規律に委ねられてしまっていた（「独立した public メソッドを都度
-/// 呼ぶ契約」は型レベルで強制されていなかった）。本構造体はこの穴を
-/// ふさぐため、ソースの受け渡し先を [`Self::compile`] 内部（NVRTC
-/// コンパイル・固定エントリポイントのロード）に限定する。ソース文字列が
-/// 外部（呼び出し元）へ渡らないため、コンパイル自体が本 descriptor の
-/// 管理下でのみ、かつ必ず `self.source` に対して起こる（PR #643
-/// codex-review 再々々々々指摘〈P0〉への対応。`Self::compile`
-/// ドキュメンテーションコメント参照。旧来クロージャ方式では呼び出し元が
-/// `self.source` を無視した `CudaFunction` を返せてしまっていた）。
+/// フィールドは非公開で、生ソースを `&str`/`String` として外へ返す公開メソッドを
+/// 持たない。取得したソースから得た `CudaFunction` は呼び出し元が自由に保持でき、
+/// 起動ごとの `validate_launch_shape` 経由が規律任せになるため、ソースの
+/// 受け渡し先を [`Self::compile`] 内部（NVRTC コンパイル・固定エントリポイントの
+/// ロード）に限定する。コンパイルは必ず `self.source` に対して行われる
+/// （`Self::compile` のドキュメンテーションコメント参照）。
 ///
-/// 後続 #504（コンパイルキャッシュキー）もこの descriptor をそのまま
-/// 鍵の構成要素として使える。
+/// 後続 #504（コンパイルキャッシュキー）もこの descriptor を鍵の構成要素に
+/// 使える。
 ///
-/// `mod kernels_mma` が非公開モジュールのため、既定構成のみを使う現状の
-/// `gemm_mma.rs` からは本構造体・以下の全メソッドが呼ばれず dead-code
-/// 解析が誤検知する。`#[allow(dead_code)]` の理由は [`render_mma_f16`]
-/// と同じ。
+/// `mod kernels_mma` が非公開で、既定構成のみ使う現状の `gemm_mma.rs` からは
+/// 本構造体・全メソッドが呼ばれず dead-code 解析が誤検知する。
+/// `#[allow(dead_code)]` の理由は [`render_mma_f16`] と同じ。
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct RenderedMmaKernel {
@@ -907,33 +692,19 @@ pub struct RenderedMmaKernel {
 }
 
 impl RenderedMmaKernel {
-    /// `self.cfg`（`MmaKernelConfig` の `dim_m`/`dim_n`/`dim_k`）から
-    /// コンパイルキャッシュキーの構成要素 [`crate::nvrtc::CudaKernelDescriptor`]
-    /// を内部導出する（イシュー #511・C-4。実装計画 §3.4 点 1）。
+    /// `self.cfg` の `dim_m`/`dim_n`/`dim_k` からコンパイルキャッシュキーの
+    /// 構成要素 [`crate::nvrtc::CudaKernelDescriptor`] を内部導出する。
     ///
-    /// `gemm_auto.rs::specialized_mma_descriptor` と同じ「config とキーの
-    /// 構造的一致」原則を、`RenderedMmaKernel` が保持する `cfg` のみから
-    /// 満たす: `DimSpec::Static(v)` な次元はコンパイル時定数化された次元
-    /// （`compiled_dims` の当該フラグを立て、shape 実値は `v`）、
-    /// `DimSpec::Dynamic` な次元は非定数化（フラグを立てず、shape 実値は
-    /// `0`）として扱う。`CudaKernelDescriptor::cache_key_shape` が非
-    /// 定数化次元を sentinel `0` へ正規化する契約（同型ドキュメンテー
-    /// ションコメント参照）のため、`Dynamic` 次元へ渡す実値は結果に影響
-    /// しない。これにより、`specialized_mma_config(shape, compiled)` →
-    /// `render_mma_f16` を経て得た `RenderedMmaKernel` に対して本メソッドを
-    /// 呼んだ場合、`gemm_auto.rs::specialized_mma_descriptor(shape,
-    /// compiled)` が直接返す descriptor と（`cache_key_shape` を介して）
-    /// 同一のキャッシュキーになる。外部から任意の descriptor を注入させず
-    /// `cfg` から構造的に導出することで、key と source（`self.source`）の
-    /// 乖離が生じない（`CudaKernelCacheKey` ドキュメンテーションコメント
-    /// 「C-5」節と同じ意図）。
+    /// `gemm_auto.rs::specialized_mma_descriptor` と同じ「config とキーの構造的
+    /// 一致」原則: `DimSpec::Static(v)` はコンパイル時定数化（`compiled_dims` の
+    /// 当該フラグを立て、shape 実値は `v`）、`DimSpec::Dynamic` は非定数化
+    /// （フラグなし・実値 `0`。`cache_key_shape` が非定数化次元を sentinel `0` へ
+    /// 正規化するため実値は結果に影響しない）。外部から任意の descriptor を
+    /// 注入させず `cfg` から導出するので、key と `self.source` は乖離しない。
     ///
-    /// 唯一の呼び出し元 [`Self::compile`]（`crate::module_cache::
-    /// load_function_cached` へ本メソッドの戻り値を渡す。イシュー #1024）
-    /// が `internal-diagnostics` feature（既定 off）ゲート経由の
-    /// `gemm_auto.rs::SpecializedMmaKernelHandle::compile` からのみ呼ばれる
-    /// ため、既定ビルドでは crate 内呼び出し元が存在せず dead-code 解析が
-    /// 誤検知する。`#[allow(dead_code)]` の理由は [`Self::compile`] と同じ。
+    /// 唯一の呼び出し元 [`Self::compile`] が `internal-diagnostics` feature
+    /// （既定 off）ゲート経由でしか呼ばれないため、既定ビルドでは dead-code
+    /// 解析が誤検知する。`#[allow(dead_code)]` の理由は [`Self::compile`] と同じ。
     #[allow(dead_code)]
     fn cache_descriptor(&self) -> Result<crate::nvrtc::CudaKernelDescriptor, CudaError> {
         let split = |dim: DimSpec| -> (u32, bool) {
@@ -962,23 +733,18 @@ impl RenderedMmaKernel {
     /// カーネルソースを NVRTC コンパイル → 固定エントリポイント
     /// `"gemm_mma_f16"` のロードまで descriptor 内部で完結させ、結果
     /// （`CudaFunction`）と展開元 `cfg` を不可分に束ねた
-    /// [`CompiledMmaKernel`] を返す唯一の公開経路（PR #643 codex-review
-    /// 再々々々々指摘〈P0〉への対応: 従来はコンパイルをクロージャ
-    /// `impl FnOnce(&str) -> Result<CudaFunction, CudaError>` へ委ねて
-    /// いたが、クロージャは受け取ったソース文字列を無視して無関係な
-    /// `CudaFunction`（別カーネル・別モジュールの関数）を返しても型上
-    /// 検出できず、以降 `launch_f16` が前提とする「検証済み `cfg` と
-    /// `self.func` が対応している」契約がホスト側からは検証不能なまま
-    /// 崩れうる欠陥があった。ソース（`&self.source`）を本メソッド内部から
-    /// のみ [`crate::module_cache::load_function_cached`] へ渡すことで、
+    /// [`CompiledMmaKernel`] を返す唯一の公開経路。
+    /// ソース（`&self.source`）を本メソッド内部からのみ
+    /// [`crate::module_cache::load_function_cached`] へ渡すため、
     /// `self.source` 以外のソースから得た `CudaFunction` を
-    /// `CompiledMmaKernel` へ格納する経路自体を型・構造の両面で消す。
+    /// `CompiledMmaKernel` へ格納する経路が無く、`launch_f16` が前提とする
+    /// 「検証済み `cfg` と `self.func` の対応」が崩れない。
     ///
     /// 3 段フォールバック（プロセス内 LRU → ディスクキャッシュ照合 →
     /// NVRTC 直コンパイル）・縮退方針の詳細は
     /// [`crate::module_cache::load_function_cached`] のドキュメンテーション
-    /// コメントを正とする（イシュー #1024 で `gemm.rs::CudaGemm::new` と
-    /// 共有する実装へ抽出したため、本メソッド側では二重記載しない）。
+    /// コメントを正とする（`gemm.rs::CudaGemm::new` と共有する実装のため、
+    /// 本メソッド側では二重記載しない）。
     #[allow(dead_code)]
     pub fn compile(
         &self,
@@ -1009,20 +775,13 @@ impl RenderedMmaKernel {
 }
 
 /// [`RenderedMmaKernel::compile`] が返す、コンパイル済み `CudaFunction`
-/// と展開元 [`MmaKernelConfig`] を不可分に束ねた descriptor（PR #643
-/// codex-review 再々指摘への対応）。
+/// と展開元 [`MmaKernelConfig`] を不可分に束ねた descriptor。
 ///
-/// フィールドは非公開。`func` を取り出す・あるいは検証を経ずに起動できる
-/// 公開経路は一切存在しない。唯一の起動経路 [`Self::launch_f16`] は、
-/// PR #643 codex-review 再々々指摘（P0。`with_validated_function` が
-/// `&CudaFunction` と `LaunchConfig` をクロージャへ渡していたため、
-/// クロージャが渡された `LaunchConfig` を無視して独自の grid/block を
-/// 構築し、検証済み `m`/`n`/`k` と無関係なバッファ・引数で起動できて
-/// しまう欠陥があった）への対応として、クロージャ経由の起動 API を廃し、
-/// 起動そのものをこのメソッド内で完結させる設計に変更した
-/// （`gemm_mma.rs::CudaMmaGemm::launch_f16` と同型。呼び出し元は
-/// `CudaFunction`／`LaunchConfig` のいずれにも触れられないため、検証済み
-/// shape 由来の grid/block・引数以外での起動が構造的に不可能になる）。
+/// フィールドは非公開で、`func` を取り出す・検証を経ずに起動できる公開経路は
+/// 無い。唯一の起動経路 [`Self::launch_f16`] は起動そのものをメソッド内で完結
+/// させる（クロージャ経由だと渡された `LaunchConfig` を無視し、検証済み
+/// `m`/`n`/`k` と無関係な grid/block・引数で起動できてしまうため）。
+/// `gemm_mma.rs::CudaMmaGemm::launch_f16` と同型。
 #[allow(dead_code)]
 pub struct CompiledMmaKernel {
     func: cudarc::driver::CudaFunction,
@@ -1030,51 +789,26 @@ pub struct CompiledMmaKernel {
 }
 
 impl CompiledMmaKernel {
-    /// 検証済み shape でのみ起動できる、`CudaFunction` へアクセスする
-    /// 唯一の公開経路（PR #643 codex-review 再々指摘・再々々指摘・
-    /// 再々々々指摘〈いずれも P0〉への対応。`CompiledMmaKernel`
-    /// ドキュメンテーションコメント参照）。
+    /// 検証済み shape でのみ起動できる、`CudaFunction` へアクセスする唯一の
+    /// 公開経路（[`CompiledMmaKernel`] 参照）。起動直前に毎回これを経由する。
     ///
-    /// `Dynamic` 次元は起動ごとに異なる `m`/`n`/`k` を許容しうるため、
-    /// 実際の起動直前に毎回このメソッドを経由する想定。手順は
-    /// (1) [`MmaKernelConfig::validate_launch_shape`] で `Static` 次元と
-    /// 実引数の不一致を fail-closed で拒否、(2)
-    /// `gemm.rs::validate_gemm_dims`／`validate_output_len` で `a_dev`/
-    /// `b_dev`/`c_dev` の長さが `m`/`n`/`k` と一致することを検証、(3)
-    /// `m==0 || n==0` の no-op 形状（`gemm_mma.rs::CudaMmaGemm::run_f16` と
-    /// 同じ根拠。0 次元 grid はドライバが拒否するためカーネル起動自体を
-    /// 回避する。PR #643 codex-review P2 指摘への対応: 本メソッドは
-    /// `CudaMmaGemm::run_f16` の no-op ガードを経由せず直接呼ばれうる
-    /// テンプレート展開 API の唯一の起動経路であるため、このメソッド自身が
-    /// no-op を吸収する必要がある）の早期 return、(4)
-    /// `gemm_mma.rs::validate_mma_alignment` で `cp.async` の 16 バイト転送
-    /// 粒度制約（`n`/`k` が 8 の倍数）を検証、(5) `self.cfg.bm` を単位に
-    /// した grid_dim.y（`m.div_ceil(self.cfg.bm)`）が CUDA の grid y/z 上限
-    /// （65,535）を超えないことを検証、してから初めて
-    /// [`MmaKernelConfig::launch_config`] が導出した `LaunchConfig` で
-    /// `self.func` を起動する。呼び出し元は `CudaFunction`／`LaunchConfig`
-    /// のいずれも受け取らないため、検証済み shape・検証済みバッファ長と
-    /// 無関係な grid/block・引数で起動する経路が型で塞がれる。
+    /// 手順: (1) [`MmaKernelConfig::validate_launch_shape`] で `Static` 次元と
+    /// 実引数の不一致を拒否、(2) `gemm.rs::validate_gemm_dims`／`validate_output_len`
+    /// で `a_dev`/`b_dev`/`c_dev` の長さが `m`/`n`/`k` と一致することを検証、
+    /// (3) `m==0 || n==0` の no-op 形状は早期 return（0 次元 grid はドライバが
+    /// 拒否するため）、(4) `gemm_mma.rs::
+    /// validate_mma_alignment` で `n`/`k` が 8 の倍数であることを検証、
+    /// (5) `grid_dim.y` が CUDA の上限 65,535 を超えないことを検証。その後
+    /// [`MmaKernelConfig::launch_config`] が導出した `LaunchConfig` で起動する。
+    /// 呼び出し元は `CudaFunction`／`LaunchConfig` を受け取らないため、検証と
+    /// 無関係な grid/block・引数での起動は型で塞がれる。
     ///
-    /// no-op 判定をアライメント・grid 上限検証より前に置く（`gemm_mma.rs::
-    /// CudaMmaGemm::run_f16` ドキュメンテーションコメントと同じ理由）:
-    /// 例えば `(m,n,k)=(0,7,0)` のような有効な no-op 形状は `n=7` が
-    /// 8 の倍数でないため、アライメント検証を先に行うと実際にはカーネルを
-    /// 起動しない形状まで誤って `CudaError::InvalidShape` で拒否して
-    /// しまう。
-    ///
-    /// `m==0 || n==0` の no-op 経路では `c_dev` を一切書き換えない
-    /// （`validate_output_len` により `c_dev.len() == m*n == 0` が既に
-    /// 保証されているため要素自体が存在せず、書き込み対象がない。
-    /// `gemm_mma.rs::CudaMmaGemm::run_f16` の `m==0 || n==0` 早期 return が
-    /// 新規 `Vec::new()` を返すのと異なり、本メソッドは呼び出し元所有の
-    /// 既存バッファに対する操作のため「ゼロ初期化して返す」責務を持たない
-    /// 契約である）。`k==0`（`m`/`n` は非ゼロ）は本 no-op 判定の対象外
-    /// （thread fVS7 は `m`/`n` の no-op のみを指摘しており、`k==0` は
-    /// `num_k_tiles=0` としてカーネル自体は起動するが計算を行わない別経路。
-    /// 呼び出し元がこのケースで `c_dev` の初期値をどう扱うかは
-    /// `CudaMmaGemm::run_f16` 側の `k==0` 早期 return が担う責務であり、
-    /// 本メソッド単体の契約には含めない）。
+    /// no-op 判定をアライメント・grid 上限検証より前に置くのは、`(m,n,k)=
+    /// (0,7,0)` のような有効な no-op 形状を `InvalidShape` で誤って拒否しない
+    /// ため（`CudaMmaGemm::run_f16` と同じ理由）。no-op 経路では `c_dev` を
+    /// 書き換えない（`c_dev.len() == 0` が保証済みで、ゼロ初期化して返す責務は
+    /// 無い）。`k==0`（`m`/`n` 非ゼロ）は対象外で、`c_dev` 初期値の扱いは
+    /// `CudaMmaGemm::run_f16` 側の責務。
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn launch_f16(
         &self,
@@ -1152,11 +886,8 @@ impl CompiledMmaKernel {
     /// `LOAD_B_STAGE` マクロが計算する `s * BK + col0`。`s` はステージ番号
     /// 〈最大 `num_k_tiles - 1`〉、`col0` はタイル内オフセット〈最大
     /// `BK - 1`〉）が `int`（i32）算術でオーバーフローしないことを検証する
-    /// （codex-review 指摘・PR #643 再レビュー。`gemm.rs::
-    /// validate_wmma_tf32_opt_k_bound` と同型だが、こちらは
-    /// `kernels_mma::MMA_BK` 固定ではなく本 `cfg.bk`〈テンプレート展開元の
-    /// タイル値。イシュー #516 で `bk` が可変になったため一般化が必須〉で
-    /// 計算する）。実際にカーネルが計算しうる最大インデックスは
+    /// （`gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、`bk` が可変の
+    /// ため本 `cfg.bk` で計算する）。カーネルが計算しうる最大インデックスは
     /// `ceil(k / bk) * bk - 1`（`k == 0` のときは計算自体が発生しないため
     /// 0）であり、これが `i32::MAX` を超えると当該算術が i32 の範囲で
     /// オーバーフローしうる（符号付きオーバーフロー後に境界ガード式
@@ -1170,28 +901,19 @@ impl CompiledMmaKernel {
 }
 
 /// f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM のテンプレート化されたカーネル
-/// ソースを、`cfg` の shape／タイル／段数で展開する（イシュー #516）。
+/// ソースを、`cfg` の shape／タイル／段数で展開する。
 ///
-/// 展開前に [`validate_mma_kernel_config`] で不変条件を fail-closed 検査
-/// する（SMEM 予算・倍数関係・スレッド数上限・`stages == 3` 等）。返す
-/// [`RenderedMmaKernel`] はソースと展開元 `cfg` を保持し、ホスト側
-/// （`gemm_mma.rs::CudaMmaGemm` 相当の将来の非既定構成起動 API）は
-/// `.compile(|src| ...)` で `nvrtc::compile_ptx` 等を実行して
-/// [`CompiledMmaKernel`] を得て、以降の起動は
-/// `CompiledMmaKernel::launch_f16(stream, a_dev, b_dev, c_dev, m, n, k)`
-/// 経由でのみ行うこと（`RenderedMmaKernel`／`CompiledMmaKernel`
-/// ドキュメンテーションコメント参照。生ソース・コンパイル済み
-/// `CudaFunction` のいずれも検査を経ない形で外部へ返す公開メソッドは
-/// 存在しない）。カーネルソースは型付き数値・enum のみから組み立てられ、
-/// 外部入力文字列をソースへ連結しない契約を維持する（`nvrtc.rs` A03
-/// 節参照）。
+/// 展開前に [`validate_mma_kernel_config`] で不変条件（SMEM 予算・倍数関係・
+/// スレッド数上限・`stages == 3` 等）を fail-closed 検査する。返す
+/// [`RenderedMmaKernel`] はソースと `cfg` を保持し、ホスト側は
+/// `.compile(device)` で [`CompiledMmaKernel`] を得て
+/// `CompiledMmaKernel::launch_f16(...)` 経由でのみ起動する（検査を経ない形で
+/// 生ソース・`CudaFunction` を返す公開メソッドは無い）。ソースは型付き数値・
+/// enum のみから組み立て、外部入力文字列を連結しない（`nvrtc.rs` A03 節）。
 ///
-/// `mod kernels_mma` が非公開モジュールのため、既定構成のみを使う現状の
-/// `gemm_mma.rs`（[`mma_f16_source`] 経由）からは呼ばれず、rustc の
-/// dead-code 解析が誤検知する。非既定 config を渡す呼び出し元は後続
-/// #504（descriptor・コンパイルキャッシュキー）・#519（次元別静的化
-/// 選択ポリシー）・#521（段数逆算）で追加される想定のため
-/// `#[allow(dead_code)]` を付す。
+/// `mod kernels_mma` が非公開で、既定構成のみ使う現状の `gemm_mma.rs`
+/// （[`mma_f16_source`] 経由）からは呼ばれず dead-code 解析が誤検知するため
+/// `#[allow(dead_code)]` を付す。非既定 config の呼び出し元は #504 で追加する想定。
 #[allow(dead_code)]
 pub fn render_mma_f16(cfg: &MmaKernelConfig) -> Result<RenderedMmaKernel, CudaError> {
     validate_mma_kernel_config(cfg)?;
@@ -1709,51 +1431,27 @@ extern "C" __global__ void gemm_mma_f16(
 
 /// [`mma_f16_source`] のアンカー 2 行（`block_row0`/`block_col0` のブロック
 /// 原点計算）を、`swizzle.rs::swizzled_block_idx` と同一の整数式（グループ幅
-/// `group_width` の M 方向グルーピング remap）へ差し替えた変種ソースを
-/// 生成する（イシュー #499 受け入れ基準 1〜2 項。イシュー #775 で
-/// サイズ条件付き適用ロジックとして実装し、イシュー #782 で GB10 実機
-/// ゲート通過（2026-08-21）を根拠に本番既定コンストラクタへ結線した。
-/// 下記「呼び出し元」節参照）。
+/// `group_width` の M 方向グルーピング remap）へ差し替えた変種ソースを生成する。
+/// `mma_f16_source()` 自体は変更しない。
 ///
-/// **`mma_f16_source()`（既定 config の render 結果。イシュー #516 で
-/// `MMA_F16` 定数からテンプレート展開へ移行済み）自体は変更しない**
-/// （`replacen` で新規 `String` を都度構築するのみ）。
+/// 呼び出し元は `gemm_mma.rs::CudaMmaGemm::new`（本番既定・feature 非依存。
+/// `multiprocessor_count()` の実測に成功した場合のみ変種を追加コンパイルし、
+/// `launch_f16` が `swizzle::should_apply_swizzle` で選ぶ）と `new_with_swizzle`
+/// （`internal-diagnostics` 限定・強制適用）。
 ///
-/// # 呼び出し元
-///
-/// `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・feature 非
-/// 依存。`device.multiprocessor_count()` の実測に成功した場合のみ
-/// swizzle 変種を追加コンパイルする。`launch_f16` が呼び出し形状ごとに
-/// `swizzle::should_apply_swizzle` で base／swizzle 変種いずれを起動する
-/// か判定する）と `new_with_swizzle`（`internal-diagnostics` feature
-/// 限定・診断用・明示幅指定・強制適用）の両方から呼ばれる。`ops.rs`／
-/// `gemm_auto.rs` は mma_f16 経路自体を参照しないため無変更のまま
-/// （`lib.rs` 冒頭コメント「#775」「#782」節参照）。
-///
-/// # remap の整数式（`swizzle.rs::swizzled_block_idx` と単一の設計を共有）
-///
-/// `linear_idx = blockIdx.y * gridDim.x + blockIdx.x`（CUDA が
-/// `blockIdx.x` を先に増分する既定の 2 次元グリッド線形化。`gridDim.x` =
-/// `num_n_blocks`・`gridDim.y` = `num_m_blocks`）を、`group_width` 個の M
-/// ブロックごとにグルーピングした順序へ remap する。式自体は
-/// `swizzle.rs::swizzled_block_idx` のホスト側参照実装と同一だが、両者は
-/// 独立した文字列（Rust 式 vs CUDA C++ 文字列）であり単一の共有ソースを
-/// 持たないため、不一致は `mma_f16_source_with_swizzle_matches_group_width_define`
-/// （本ファイル）と `gemm_mma.rs` の実機 bit 一致テストの二段で検出する
-/// （`swizzle.rs` 冒頭コメント参照）。
+/// remap は `linear_idx = blockIdx.y * gridDim.x + blockIdx.x`（CUDA が
+/// `blockIdx.x` を先に増分する既定の線形化。`gridDim.x` = `num_n_blocks`・
+/// `gridDim.y` = `num_m_blocks`）を `group_width` 個の M ブロックごとに
+/// グルーピングした順序へ並べ替える。ホスト側
+/// `swizzle.rs::swizzled_block_idx` とは独立した文字列（共有ソースなし）の
+/// ため、不一致は `mma_f16_source_with_swizzle_matches_group_width_define` と
+/// `gemm_mma.rs` の実機 bit 一致テストの二段で検出する。
 ///
 /// # エラー契約
 ///
-/// `group_width < 2` は `CudaError::InvalidShape` で拒否する
-/// （`group_width == 1` は各グループが M ブロック 1 個のみを持つ退化
-/// ケースで、恒等写像に等しく L2 再利用効果を持たないため。実装計画
-/// 3 節「(c)」。安全側の実装単純化として `swizzle.rs::
-/// select_swizzle_group_width` の候補 `{8, 16}` 以外の値も受理するが
-/// `1` 未満・`1` そのものは拒否する）。
-///
-/// イシュー #782: `gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ・
-/// feature 非依存）が上記「呼び出し元」節のとおりこの関数を呼ぶため、通常
-/// ビルド（feature 指定なし）でも到達する。
+/// `group_width < 2` は `CudaError::InvalidShape` で拒否する（`group_width == 1`
+/// は恒等写像で L2 再利用効果を持たない。`swizzle.rs::select_swizzle_group_width`
+/// の候補 `{8, 16}` 以外の値は受理する）。
 pub fn mma_f16_source_with_swizzle(group_width: u32) -> Result<String, crate::error::CudaError> {
     if group_width < 2 {
         return Err(crate::error::CudaError::InvalidShape {
@@ -1842,52 +1540,28 @@ pub fn mma_f16_source_with_swizzle(group_width: u32) -> Result<String, crate::er
     Ok(source.replacen(ANCHOR, &remap, 1))
 }
 
-/// warp タイル拡大候補（イシュー #803）のレジスタ収支を実機 `ptxas -v` で
-/// 比較するための診断用ソース生成器。`mma_f16_source_with_swizzle` と同型の
-/// 方式（`mma_f16_source()`〈既定 config の render 結果〉に対するアンカー
-/// 完全一致置換・アンカー不在／複数出現は fail-closed エラー）で、本番
-/// カーネル定数（`MMA_WARP_TILES_M`/`_N`・`MMA_WARPS_N` 等）は一切変更せず
-/// カーネルソース文字列だけを差し替える。**本番結線（`MMA_WARP_TILES_M`/
-/// `_N` 定数の変更・`gemm_mma.rs` からの呼び出し）は本イシューのスコープ外
-/// であり後続 #804 が担う**（本ファイル `MMA_WARP_TILES_M`/`_N` 定数直下の
-/// ドキュメンテーションコメント参照）。
+/// warp タイル拡大候補のレジスタ収支を実機 `ptxas -v` で比較する診断用
+/// ソース生成器。`mma_f16_source_with_swizzle` と同型（`mma_f16_source()` に
+/// 対するアンカー完全一致置換・アンカー不在／複数出現は fail-closed エラー）で、
+/// 本番定数は変えずソース文字列だけを差し替える。本番結線は #804 が担う。
 ///
-/// # 引数
+/// - `warp_tiles_m`/`warp_tiles_n`: 候補の warp あたりレジスタブロッキング係数。
+/// - `launch_bounds`: `Some(v)` で `__launch_bounds__(v)` を付与する、`None` は付与しない
+///   （`docs/cuda-tensor-core-design.md` §14）。`v` が導出ブロックスレッド数と
+///   不一致だと誤った `.maxntid` での計測を招くため拒否する。
 ///
-/// - `warp_tiles_m`/`warp_tiles_n`: 候補の warp あたりレジスタブロッキング
-///   係数（`MMA_WARP_TILES_M`/`_N` 相当）。
-/// - `launch_bounds`: `Some(v)` の場合、カーネルシグネチャへ
-///   `__launch_bounds__(v)` を付与する（CUTLASS `device_kernel.h` 方式。
-///   `docs/cuda-tensor-core-design.md` §14 参照）。`v` は本関数が導出する
-///   ブロックスレッド数と完全一致する必要がある（不一致は誤った
-///   `.maxntid` での計測を招くため拒否する）。`None` は付与しない。
-///
-/// # エラー契約（fail-closed。REQ-8 の境界検査省略禁止と同方針）
+/// # エラー契約（fail-closed）
 ///
 /// - `warp_tiles_m == 0 || warp_tiles_n == 0`
 /// - `MMA_BM`/`MMA_BN` が `MMA_M * warp_tiles_m`/`MMA_N * warp_tiles_n` の
-///   倍数でない（warp グリッドを割り切らない構成は `MMA_WARPS_M`/`_N` の
-///   整数除算が余りを切り捨て、誤ったブロックタイル被覆を静かに生成する。
-///   `MMA_WARPS_M`/`_N` 定数直下のコンパイル時契約検査と同じ理由）
+///   倍数でない（整数除算が余りを切り捨て、誤ったタイル被覆を生成する）
 /// - 導出ブロックスレッド数が `1024`（CUDA の per-block 上限）を超える
 /// - `launch_bounds == Some(v)` かつ `v` が導出ブロックスレッド数と不一致
 ///
-/// 既定値 `(MMA_WARP_TILES_M, MMA_WARP_TILES_N, None)` を渡すと
-/// `mma_f16_source()` と完全に同一のバイト列を返す（本ファイル `tests`
-/// モジュールの `mma_f16_source_with_warp_tiles_default_matches_mma_f16_source`
-/// が回帰検査する）。
-///
-/// # 呼び出し元
-///
-/// `examples/mma_ptx_dump.rs`（`internal-diagnostics` feature 限定・
-/// `lib.rs::diagnostics` 経由）専用。本番経路（`gemm_mma.rs`）はこの関数を
-/// 呼ばない。
-///
-/// `mma_f16_source_with_swizzle` と異なり本番経路から無条件に呼ばれる
-/// 消費者を持たない（本番結線は #804 のスコープ）ため、`internal-
-/// diagnostics` feature 未指定の既定ビルドでは `lib.rs::diagnostics` の
-/// 再公開のみが唯一の参照元になり、rustc の dead-code 解析が未使用と
-/// 誤検知する（`kernels_wmma_opt.rs` の同種定数群と同じ理由）。
+/// 既定値 `(MMA_WARP_TILES_M, MMA_WARP_TILES_N, None)` は `mma_f16_source()` と
+/// 同一のバイト列を返す。`examples/mma_ptx_dump.rs`（`internal-diagnostics`
+/// feature 限定）専用で本番経路は呼ばない（既定ビルドでは dead-code 解析が
+/// 誤検知するため `#[allow(dead_code)]`）。
 #[allow(dead_code)]
 pub fn mma_f16_source_with_warp_tiles(
     warp_tiles_m: u32,
@@ -1906,7 +1580,7 @@ pub fn mma_f16_source_with_warp_tiles(
     // `u32`（呼び出し元検証なしの公開 API）のため、乗算は `checked_mul`
     // で行い、オーバーフローする入力は境界検査（0 除算・wrap 混入）より
     // 前に fail-closed で `CudaError::InvalidKernelConfig` として拒否する
-    // （本番経路 panic 禁止規約・関数自身の fail-closed 契約。#822 codex-review 指摘）。
+    // （本番経路 panic 禁止規約・関数自身の fail-closed 契約）。
     let warp_m = warp_tiles_m
         .checked_mul(MMA_M)
         .ok_or_else(|| CudaError::InvalidKernelConfig {
@@ -1962,10 +1636,7 @@ pub fn mma_f16_source_with_warp_tiles(
     // 実際に現れる値（`MMA_WARPS_N`/`MMA_WARP_TILES_M`/`_N` 定数）から
     // 組み立てる（`mma_f16_source_with_swizzle` と同じ、定数変更に追従する
     // 方式）。出現回数 1 を検査してから置換する（fail-closed）。
-    // Bugbot 指摘是正（PR #831）: 以前は本関数内にローカルクロージャとして
-    // 同じ置換ロジックを重複定義していた。`mma_f16_source_with_block_tile`
-    // 向けに切り出した [`replace_source_anchor`] へ一本化する（同一契約が
-    // 2 箇所に存在する状態を解消）。
+    // 置換は両関数共通の [`replace_source_anchor`] を使う。
     let source = replace_source_anchor(
         mma_f16_source().to_owned(),
         &format!("#define WARPS_N {MMA_WARPS_N}\n"),
@@ -2003,11 +1674,8 @@ pub fn mma_f16_source_with_warp_tiles(
 }
 
 /// [`mma_f16_source_with_warp_tiles`]／[`mma_f16_source_with_block_tile`]
-/// 共通のアンカー完全一致置換ヘルパー（イシュー #804 でモジュール関数へ
-/// 括り出した。以前は `mma_f16_source_with_warp_tiles` 内のローカル
-/// クロージャとして重複定義されていた）。`anchor` の出現回数が 1 でない
-/// 場合は定数変更等で置換前提が崩れたとみなし fail-closed で拒否する
-/// （PR #822・#804 と同じ契約）。
+/// 共通のアンカー完全一致置換ヘルパー。`anchor` の出現回数が 1 でない場合は
+/// 定数変更等で置換前提が崩れたとみなし fail-closed で拒否する。
 fn replace_source_anchor(
     src: String,
     anchor: &str,
@@ -2113,13 +1781,9 @@ pub(crate) fn derive_mma_block_tile_layout(
              software pipeline invariant; see mma_f16_source_uses_fixed_immediate_wait_with_loop_exit_drain)"
         )));
     }
-    // codex-review P2 是正（PR #831）: ループ内固定即値
-    // `cp.async.wait_group "n"(STAGES - 2)` の `"n"` オペランドは
-    // `cp.async.wait_group` の即値オペランド（0〜7 の範囲。PTX ISA
-    // `cp.async.wait_group` 命令仕様）を要求する。`STAGES - 2` がこの範囲を
-    // 超える（`stages >= 10`）候補を受理すると、NVRTC/ptxas 側で不正な
-    // 即値としてコンパイル失敗する（後段での失敗であり fail-closed
-    // 契約違反）。ここで `stages <= 9`（`STAGES - 2 <= 7`）を検査し、
+    // `cp.async.wait_group "n"(STAGES - 2)` の即値は 0〜7 の範囲でなければ
+    // ならない（PTX ISA）。超過（`stages >= 10`）を受理すると NVRTC/ptxas 側の
+    // 後段で失敗し fail-closed に反するため、`stages <= 9`（`STAGES - 2 <= 7`）を
     // 実機・NVRTC 到達前に机上で拒否する。
     const MAX_WAIT_GROUP_IMMEDIATE: u32 = 7;
     const MAX_STAGES: u32 = MAX_WAIT_GROUP_IMMEDIATE + 2;
@@ -2218,64 +1882,31 @@ pub(crate) fn derive_mma_block_tile_layout(
     })
 }
 
-/// 診断専用（`internal-diagnostics` feature 限定。イシュー #804）:
-/// ブロックタイル（`bm`/`bn`/`bk`）・`cp.async` パイプライン段数
-/// （`stages`）・warp タイル形状（`warp_tiles_m`/`_n`）・
-/// `__launch_bounds__` を任意に組み合わせた候補カーネルソースを生成する。
+/// 診断専用（`internal-diagnostics` feature 限定。`examples/mma_ptx_dump.rs`・
+/// `examples/gemm_mma_block_tile_bench.rs` 専用で、本番経路は呼ばない）:
+/// ブロックタイル（`bm`/`bn`/`bk`）・`cp.async` 段数（`stages`）・warp タイル
+/// 形状（`warp_tiles_m`/`_n`）・`__launch_bounds__` を任意に組み合わせた
+/// 候補カーネルソースを、`mma_f16_source()` の `#define` のアンカー置換で生成する。
 ///
-/// `mma_f16_source_with_warp_tiles`（#803・#822）が warp タイル形状のみを
-/// `mma_f16_source()` の `#define` へアンカー置換していたのに対し、本関数は
-/// ブロックタイル・段数の `#define`（`BM`/`BN`/`BK`/`STAGES`/`A_PAD`/
-/// `B_PAD`）も同じ方式で置換し、warp タイル置換と合成する。
+/// 本番検査 `validate_mma_kernel_config` は `cfg.stages != 3` を拒否する
+/// （ステージ可変化の本番結線〈#492 Phase B〉が未完のための暫定制約）。本関数は
+/// 段数一般形（ループ内 `wait_group %0;` の即値が `STAGES - 2`）を前提に
+/// `stages >= 2` のみを要求する。
 ///
-/// # 本番結線の `validate_mma_kernel_config`（`render_mma_f16` 用）との違い
-///
-/// 本番検査は `cfg.stages != 3` を拒否する（cp.async 二値分岐撤去〈#492〉
-/// 後もステージ可変化の本番結線〈#492 Phase B〉が未完のための暫定制約。
-/// 本ファイル `validate_mma_kernel_config` 該当コメント参照）。本関数は
-/// `mma_f16_source_uses_fixed_immediate_wait_with_loop_exit_drain`
-/// テストが担保する段数一般形（ループ内 `wait_group %0;` の即値制約が
-/// `STAGES - 2`）が既に成立していることを前提に `stages >= 2` のみを
-/// 要求し、3 以外の段数も候補として生成できるようにする（#804 の
-/// ステージ数増候補向け）。
-///
-/// # 共有メモリ予算（2 段階判定。#804 実装計画 Step 1）
+/// # 共有メモリ予算（2 段階判定）
 ///
 /// `optin_budget_bytes` は呼び出し元がデバイス実測値
-/// （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`。GB10 実測
-/// 101,376B。出典 `docs/perf/sm121-device-attributes.md`）から渡す
-/// （`kernels_wmma_opt.rs::validate_wmma_tf32_staged_dyn_config` と同じ
-/// 「ハードコード定数ではなく呼び出し元供給」の方針）。
+/// （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`。GB10 で
+/// 101,376B。`docs/perf/sm121-device-attributes.md`）から渡す。
 ///
-/// - 静的共有メモリ予算（`MMA_STATIC_SMEM_LIMIT_BYTES`・48KiB）以下:
-///   本番と同じ静的 `__shared__` 配列宣言のまま候補ソースを返す
-///   （`needs_dynamic_smem=false`。呼び出し元は `mma_ptx_dump` の
-///   `dump_ptx` に渡すだけで `ptxas -v` 計測できる）。
-/// - 静的予算超・`optin_budget_bytes` 以下: 静的 `__shared__` 配列宣言
-///   （`as_tile`/`bs_tile`）を `extern __shared__` バッファ上の
-///   ポインタへ変換した候補ソースを返す（`needs_dynamic_smem=true`）。
-///   多次元添字構文（`as_tile[stage][row][col]`）は配列本体
-///   （`AsTileT`/`BsTileT` の `typedef`）をそのまま流用し、宣言 2 行の
-///   置換のみでインデックス計算・バンク位相設計（`docs/perf/
-///   cuda-gemm-mma-bank-conflict.md` §2）を不変に保つ。**この経路は
-///   #804 実装セッション時点では `nvrtc`/`ptxas` 実機での構文検証を
-///   経ていなかった**（当時は本 worktree・DGX Spark GB10 実機のいずれにも
-///   CUDA toolkit へ到達できなかったため。計画 Step F 参照）が、
-///   **イシュー #840 で GB10 実機の NVRTC/ptxas 構文検証・起動検証を
-///   通過済み**（`examples/gemm_mma_block_tile_bench.rs` 経由の A/B 計測。
-///   詳細は `docs/perf/cuda-gemm-mma-block-tile-stages.md` §2・§4）。本番
-///   起動側の動的 SMEM opt-in 結線（`CudaFunction::set_attribute`・
-///   `shared_mem_bytes`）は本関数のスコープ外のままであり、採否判断は
-///   #842 へ委譲されている。
-/// - `optin_budget_bytes` 超: 机上除外として `CudaError::InvalidKernelConfig`
-///   を返す（実機到達を待たず判定できる）。
-///
-/// # 呼び出し元
-///
-/// `examples/mma_ptx_dump.rs`・`examples/gemm_mma_block_tile_bench.rs`
-/// （いずれも `internal-diagnostics` feature 限定・`lib.rs::diagnostics`
-/// 経由）専用。本番経路（`gemm_mma.rs::CudaMmaGemm`）はこの関数を呼ばない
-/// （`mma_f16_source_with_warp_tiles` と同じ非消費契約）。
+/// - 静的予算（`MMA_STATIC_SMEM_LIMIT_BYTES`・48KiB）以下: 本番と同じ静的
+///   `__shared__` 宣言のまま返す（`needs_dynamic_smem=false`）。
+/// - 静的予算超・`optin_budget_bytes` 以下: `as_tile`/`bs_tile` の宣言 2 行を
+///   `extern __shared__` バッファ上のポインタへ変換して返す
+///   （`needs_dynamic_smem=true`。添字計算・バンク位相設計は不変。
+///   `docs/perf/cuda-gemm-mma-bank-conflict.md` §2）。本番起動側の動的 SMEM
+///   opt-in 結線は本関数のスコープ外（#842）。
+/// - `optin_budget_bytes` 超: 机上除外として `CudaError::InvalidKernelConfig`。
 #[allow(dead_code)] // 理由は mma_f16_source_with_warp_tiles と同じ（非公開モジュール）
 #[allow(clippy::too_many_arguments)] // 診断専用の候補パラメータを 1 関数に集約する設計上の要求
 pub fn mma_f16_source_with_block_tile(
@@ -2301,31 +1932,21 @@ pub fn mma_f16_source_with_block_tile(
     )
 }
 
-/// 診断専用（`internal-diagnostics` feature 限定。イシュー #855）:
-/// [`mma_f16_source_with_block_tile`] と同じ候補パラメータで、静的
-/// 48KiB 予算以下でも常に `extern __shared__` 動的 SMEM 変換
+/// 診断専用（`internal-diagnostics` feature 限定）:
+/// [`mma_f16_source_with_block_tile`] と同じ候補パラメータで、静的 48KiB
+/// 予算以下でも常に `extern __shared__` 動的 SMEM 変換
 /// （[`mma_f16_source_with_block_tile_impl`] の `force_dynamic_smem`）を
 /// 強制適用したソースを返す。
 ///
-/// # 目的（イシュー #842 からの引き継ぎ・実行時観測の第一段）
-///
-/// #840 の GB10 実機 A/B で、動的 SMEM 変換を通る候補（`bt64x128_s4`・
-/// `bt128x128_s3_wt2x4`）のみが CPU `f32::mul_add` 参照との数値一致に
-/// fail した。#842 の机上調査では変換のアドレス計算・アライメントに
-/// 欠陥を特定できず、「動的変換そのものが原因か・48KiB 超で初めて
-/// 顕在化する候補定数側の潜在バグか」を実機の対照実験で切り分ける
-/// 必要があるとして本イシューへ引き継がれた
-/// （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §7.1）。
-///
-/// 基準構成（BM=64/BN=128/BK=32/STAGES=3。静的 41,472B）を本関数で
-/// 強制動的化して起動し、parity が pass すれば「変換は無罪、候補定数
-/// 側の潜在バグ」、fail すれば「変換そのものに欠陥」と判定できる
-/// （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3 参照）。
+/// 目的: 動的変換そのものの欠陥か、48KiB 超で顕在化する候補定数側の
+/// 潜在バグかを実機で切り分ける。基準構成（BM=64/BN=128/BK=32/STAGES=3。
+/// 静的 41,472B）を強制動的化して起動し、parity が pass すれば変換は無罪、
+/// fail すれば変換に欠陥がある
+/// （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3）。
 ///
 /// 呼び出し元は [`render_mma_f16_block_tile_forced_dynamic_smem`]
-/// （起動まで完結させる A/B ランナー側のラッパー）のみを想定する
-/// （`examples/gemm_mma_block_tile_bench.rs` 経由）。本番経路
-/// （`gemm_mma.rs::CudaMmaGemm`）はこの関数に一切依存しない。
+/// （A/B ランナー側のラッパー。`examples/gemm_mma_block_tile_bench.rs`
+/// 経由）のみ。本番経路（`gemm_mma.rs::CudaMmaGemm`）は依存しない。
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn mma_f16_source_with_block_tile_forced_dynamic_smem(
@@ -3083,27 +2704,15 @@ mod tests {
         );
     }
 
-    /// #492 受け入れ基準（段数可変化）の CI 側担保: `#define STAGES 3` を
-    /// `stages` へ書き換えたソースについて、段数依存の即値リテラル・分岐
-    /// が残らないこと、および Rust 側で導出される整合条件（共有メモリ
-    /// 48KiB 上限）が成立することを `stages ∈ {2, 4}` について検査する。
-    /// `stages >= 2`（`STAGES - 2` の非負性）は下記ループの値が固定
-    /// リテラル配列由来のため実行時検査の対象にならず、本ファイル冒頭の
-    /// `const _: () = assert!(MMA_STAGES >= 2, ...)` が担う。実機 NVRTC
-    /// コンパイル自体は `#[ignore]` 分離（`gemm_mma.rs` 側。本ファイル
-    /// 冒頭コメント「検証状態」）だが、ソース文字列レベルの整合は
-    /// ここで通常 CI 下でも検査できる。
-    ///
-    /// #498 追補: パディング（[`MMA_A_PAD`]/[`MMA_B_PAD`]）適用後は共有
-    /// メモリ使用量が増える（36,864B→41,472B。本ファイル
-    /// [`MMA_SHARED_MEM_BYTES`] 定数直下参照）ため、`stages=4` はもはや
-    /// 48KiB 上限に収まらない（`(64*40+32*136)*2*4` = 55,296B）。
-    /// `docs/perf/cuda-gemm-mma-block-tile.md` §3 の「STAGES=4 は
-    /// パディング前で余裕ゼロ」という記述はパディング後は「不成立」へ
-    /// 更新済み（同ファイル参照）。本テストは段数依存リテラルが残らない
-    /// ことは両段数について維持しつつ、SMEM 検査は「stages=2 は上限内・
-    /// stages=4 はパディング後は上限超過（BM/BN 縮小なしでは不成立）」を
-    /// 明示的に assert する形へ改訂した。
+    /// 段数可変化の CI 側担保: `#define STAGES 3` を `stages` へ書き換えた
+    /// ソースに、段数依存の即値リテラル・分岐が残らないことを `stages ∈ {2, 4}`
+    /// について検査する。
+    /// - 共有メモリ 48KiB 上限: stages=2 は上限内、stages=4 はパディング
+    ///   （[`MMA_A_PAD`]/[`MMA_B_PAD`]）後 `(64*40+32*136)*2*4` = 55,296B で
+    ///   超過することを明示的に assert する。
+    /// - `stages >= 2` は固定リテラル配列由来で実行時検査にならず、ファイル冒頭の
+    ///   `const _: () = assert!(MMA_STAGES >= 2, ...)` が担う。
+    /// - 実機 NVRTC コンパイルは `#[ignore]` 分離（`gemm_mma.rs` 側）。
     #[test]
     fn mma_f16_source_stages_are_swappable_without_kernel_source_edits() {
         for stages in [2u32, 4u32] {
@@ -3161,7 +2770,7 @@ mod tests {
         src.replacen(&from, &to, 1)
     }
 
-    /// PR #255 レビュー指摘の回帰防止: A/B タイルロードの範囲外チャンク
+    /// 回帰防止: A/B タイルロードの範囲外チャンク
     /// （`valid=0` のゼロ充填）でも `cp.async` ソースアドレスの列オフセット
     /// クランプが 16 バイト（8 要素）境界に切り下げられていることを
     /// ロックする（`k-1`/`n-1` への素朴なクランプはアラインを崩し
@@ -3179,7 +2788,7 @@ mod tests {
         }
     }
 
-    /// PR #255 レビュー指摘の回帰防止: A フラグメントの ldmatrix.x4
+    /// 回帰防止: A フラグメントの ldmatrix.x4
     /// 4 象限が mma.m16n8k16 要求順序（TL/BL/TR/BR）どおりに割り当て
     /// られていることをロックする（レーン群の下位ビットを行、上位ビット
     /// を列に対応させる式。誤って `(lane/8)/2` を行、`(lane/8)%2` を列に
@@ -3266,9 +2875,7 @@ mod tests {
         // `CudaFunction`／`CudaStream` なしに単体テストできないため
         // （cudarc はテスト用コンストラクタを持たない）、同じ検査を内部で
         // 実行する `MmaKernelConfig::validate_launch_shape` を直接検査する
-        // （PR #643 codex-review 再々指摘への対応。ロジックの単一の真実源は
-        // `cfg.validate_launch_shape` であり、`CompiledMmaKernel::launch_f16`
-        // はこれへ委譲するだけのため、ここでの検査で契約全体をカバーする）。
+        // （`launch_f16` はこれへ委譲するだけで、契約全体をカバーする）。
         assert!(cfg.validate_launch_shape(4096, 64, 32).is_ok());
         assert!(matches!(
             cfg.validate_launch_shape(16, 64, 32),
@@ -3432,25 +3039,17 @@ mod tests {
                 MmaKernelConfig { bm: 17, ..base },
             ),
             (
-                // PR #643 codex-review P1 再指摘への対応: bm/bn は
-                // `MMA_WARP_M`/`MMA_WARP_N`（`MMA_M`/`MMA_N` ではない）の
-                // 倍数を要求するようになったため、`MMA_M`/`MMA_N` の倍数
-                // だが `MMA_WARP_M`/`MMA_WARP_N` の倍数ではない構成
-                // （旧: bm=16 は MMA_M(16) の倍数だが MMA_WARP_M(32) の
-                // 倍数ではない）を独立ケースとして検査する。
-                // `warps_m`/`warps_n` が 0 になる境界値（bm=16 は
-                // MMA_WARP_M(32) 未満のため warps_m=0）で block_dim.x=0
-                // の無効な起動設定を防ぐ検査が効くことを確認する。
+                // bm/bn は `MMA_WARP_M`/`MMA_WARP_N`（`MMA_M`/`MMA_N` ではない）
+                // の倍数を要求するため、`MMA_M`/`MMA_N` の倍数だが
+                // `MMA_WARP_M`/`MMA_WARP_N` の倍数ではない構成を独立ケースと
+                // して検査する。`warps_m`/`warps_n` が 0 になる境界値（bm=16 は
+                // MMA_WARP_M(32) 未満のため warps_m=0）で block_dim.x=0 の
+                // 無効な起動設定を防ぐ検査が効くことを確認する。
                 "bn not multiple of MMA_WARP_N",
                 MmaKernelConfig { bn: 8, ..base },
             ),
             (
-                // PR #643 codex-review P2 指摘への対応: 旧ケース
-                // （bm=128・bn=128・bk=32）は warps_m(8)*warps_n(16)*32=4096
-                // threads となり、smem 予算検査より前のスレッド数上限
-                // （1024）で拒否されてしまい SMEM の fail-closed 分岐を
-                // 検査できていなかった。bm/bn は `MMA_WARP_M`/`MMA_WARP_N`
-                // の倍数（PR #643 P1 再指摘）が前提のため
+                // bm/bn は `MMA_WARP_M`/`MMA_WARP_N` の倍数が前提。
                 // bm=32（warps_m=1）・bn=496（bn/MMA_WARP_N(16)=31。
                 // threads=1*31*32=992。上限 1024 内で拒否されない）×
                 // bk=32 なら smem_bytes=(32*32+32*496)*2*3=101376 > 49152
@@ -3464,16 +3063,10 @@ mod tests {
                 },
             ),
             (
-                // PR #643 Bugbot 指摘への対応: bk=16 だと bk/MMA_K=1 で
-                // 上位の `MMA_K_STEPS_PER_STAGE >= 2` 検査（本ファイル
-                // §511-527）に先に拒否されてしまい、このケースが検証
-                // したいスレッド数上限（1024）の fail-closed 分岐を
-                // 実際には通過できていなかった（「bk / MMA_K below
-                // MMA_K_STEPS_PER_STAGE」ケースと拒否理由が重複していた）。
-                // bk=32（MMA_BK・bk/MMA_K=2 で同検査を通過）に変更し、
-                // bm=512・bn=512 由来の threads=16*32*32=16384 が
-                // k_steps 検査より後段のスレッド数上限検査（本ファイル
-                // §544）で拒否されることを専用に検査する。
+                // bk=32（MMA_BK・bk/MMA_K=2 で `MMA_K_STEPS_PER_STAGE >= 2`
+                // 検査を通過）で、bm=512・bn=512 由来の threads=16*32*32=16384
+                // が k_steps 検査より後段のスレッド数上限検査で拒否される
+                // ことを専用に検査する。
                 "thread count exceeds 1024",
                 MmaKernelConfig {
                     bm: 512,
@@ -3484,13 +3077,11 @@ mod tests {
                 },
             ),
             ("stages != 3", MmaKernelConfig { stages: 2, ..base }),
-            // PR #643 codex-review Medium 指摘への対応: bk=16 は
-            // MMA_K(16) の倍数だが bk/MMA_K=1 で
+            // bk=16 は MMA_K(16) の倍数だが bk/MMA_K=1 で
             // MMA_K_STEPS_PER_STAGE(>=2) 不変条件（本ファイル冒頭 const
-            // アサーション §297-303）を満たさない。cp.async ソフトウェア
+            // アサーション）を満たさない。cp.async ソフトウェア
             // パイプラインが 1 ステップでは成立しないため fail-closed で
-            // 拒否されなければならない（`bk % MMA_K == 0` 検査だけでは
-            // 見逃されていた構成）。
+            // 拒否されなければならない。
             (
                 "bk / MMA_K below MMA_K_STEPS_PER_STAGE (bk=MMA_K)",
                 MmaKernelConfig { bk: MMA_K, ..base },
@@ -3502,9 +3093,8 @@ mod tests {
                     ..base
                 },
             ),
-            // PR #643 codex-review P0 指摘への対応（再指摘）: dim_k=Static(7)
-            // は 8 の倍数でないため cp.async 16 バイト転送のアドレス整列
-            // 契約を破る。fail-closed に拒否されなければならない。
+            // dim_k=Static(7) は 8 の倍数でないため cp.async 16 バイト転送の
+            // アドレス整列契約を破る。fail-closed に拒否されなければならない。
             (
                 "static dim_k not a multiple of 8",
                 MmaKernelConfig {
@@ -3512,8 +3102,7 @@ mod tests {
                     ..base
                 },
             ),
-            // 同上・dim_n=Static(9) のケース（B の行ストライドへ直接畳み
-            // 込まれる）。
+            // dim_n=Static(9) のケース（B の行ストライドへ直接畳み込まれる）。
             (
                 "static dim_n not a multiple of 8",
                 MmaKernelConfig {
@@ -3527,9 +3116,8 @@ mod tests {
             let result = render_mma_f16(&cfg);
             match &result {
                 Err(CudaError::InvalidKernelConfig { detail }) => {
-                    // PR #643 codex-review P2 指摘への対応: 拒否されたこと
-                    // だけでなく、"smem budget exceeded" ケースが実際に
-                    // SMEM 予算超過分岐（スレッド数上限分岐ではなく）で
+                    // 拒否されたことだけでなく、"smem budget exceeded" ケースが
+                    // 実際に SMEM 予算超過分岐（スレッド数上限分岐ではなく）で
                     // 拒否されたことを detail 文字列で確認する。
                     if label == "smem budget exceeded" {
                         assert!(
@@ -3537,7 +3125,6 @@ mod tests {
                             "{label} は SMEM 予算超過として拒否されるべきです（実際の detail: {detail}）"
                         );
                     }
-                    // PR #643 Bugbot 指摘への対応: "smem budget exceeded"
                     // 同様に、このケースが実際にスレッド数上限分岐
                     // （k_steps_per_stage 分岐ではなく）で拒否されたことを
                     // detail 文字列で確認する。
@@ -3555,12 +3142,10 @@ mod tests {
         }
     }
 
-    /// PR #643 codex-review P0 指摘への対応（再指摘）の受理側検査:
-    /// `dim_k`/`dim_n` が 8 の倍数の `Static` 値であれば許容され、`dim_m`
-    /// は 8 の倍数制約の対象外（cp.async のアドレス計算に使われるのは
+    /// 受理側検査: `dim_k`/`dim_n` が 8 の倍数の `Static` 値であれば許容され、
+    /// `dim_m` は 8 の倍数制約の対象外（cp.async のアドレス計算に使われるのは
     /// `DIM_K`/`DIM_N` のみで `DIM_M` は境界クランプにのみ使われるため）
-    /// であることを検査する（`validate_mma_kernel_config` ドキュメンテー
-    /// ションコメント参照）。
+    /// であることを検査する（`validate_mma_kernel_config` 参照）。
     #[test]
     fn render_mma_f16_accepts_static_dims_aligned_to_eight_and_exempts_dim_m() {
         let base = MmaKernelConfig::default();
@@ -3585,8 +3170,7 @@ mod tests {
     }
 
     /// [`DimSpec::matches_launch_dim`] が `Dynamic` を常に許容し、`Static`
-    /// は実引数と完全一致する場合のみ許容することを検査する（PR #643
-    /// codex-review P1 指摘への対応）。
+    /// は実引数と完全一致する場合のみ許容することを検査する。
     #[test]
     fn dim_spec_matches_launch_dim_accepts_dynamic_and_exact_static_match() {
         assert!(DimSpec::Dynamic.matches_launch_dim(0).is_ok());
@@ -3609,8 +3193,7 @@ mod tests {
 
     /// [`MmaKernelConfig::validate_launch_shape`] が dim_m/dim_n/dim_k の
     /// いずれか 1 つでも実 shape と食い違えば拒否することを検査する
-    /// （codex-review 指摘の具体例: `dim_k=Static(4096)` の関数を
-    /// 実際は K=16 の入力で起動しようとするケース）。
+    /// （例: `dim_k=Static(4096)` の関数を実際は K=16 の入力で起動する）。
     #[test]
     fn mma_kernel_config_validate_launch_shape_rejects_k_mismatch() {
         let cfg = MmaKernelConfig {
@@ -3629,11 +3212,10 @@ mod tests {
         );
     }
 
-    /// [`MmaKernelConfig::launch_config`] が `bm`/`bn` を単位に
-    /// `div_ceil` でグリッドを構築し、`shared_mem_bytes` が常に 0
-    /// （静的共有メモリのみの契約）であることを検査する（PR #643
-    /// codex-review P0 再指摘への対応: `CompiledMmaKernel::launch_f16` が
-    /// 本メソッドの戻り値を内部起動にのみ使う設計の土台）。
+    /// [`MmaKernelConfig::launch_config`] が `bm`/`bn` を単位に `div_ceil` で
+    /// グリッドを構築し、`shared_mem_bytes` が常に 0（静的共有メモリのみの契約）
+    /// であることを検査する（`CompiledMmaKernel::launch_f16` が本メソッドの
+    /// 戻り値を内部起動にのみ使う設計の土台）。
     #[test]
     fn mma_kernel_config_launch_config_grid_dim_covers_m_and_n_via_div_ceil() {
         let cfg = MmaKernelConfig {
@@ -3726,10 +3308,9 @@ mod tests {
         assert!(validate_mma_k_tile_bound(0, MMA_BK).is_ok());
     }
 
-    /// codex-review 指摘（PR #643 再レビュー）の再現ケース: 既定より大きい
-    /// `bk`（16 の倍数だが `MMA_BK` とは異なる非既定値）と、最終タイルの
-    /// `s * bk + col0` が `i32::MAX` を超える `k` の組合せを `InvalidShape`
-    /// として fail-closed に拒否することを検証する。
+    /// 既定より大きい `bk`（16 の倍数だが `MMA_BK` とは異なる非既定値）と、
+    /// 最終タイルの `s * bk + col0` が `i32::MAX` を超える `k` の組合せを
+    /// `InvalidShape` として fail-closed に拒否することを検証する。
     #[test]
     fn validate_mma_k_tile_bound_rejects_i32_overflow_for_non_default_bk() {
         let bk: u32 = 48; // MMA_K(16) の倍数・8 の倍数だが既定 MMA_BK(32) とは異なる
@@ -3864,15 +3445,11 @@ mod tests {
     /// 発行が kstep ループの内側（ldmatrix 先読みガードより後ろ・mma.sync
     /// 発行より前）にあること、`cp.async.commit_group` がループ末尾・
     /// 無条件のまま動いていないこと（#492 不変条件の維持）をロックする
-    /// （本ファイル冒頭コメント「cp.async issue interleaving」参照）。
+    /// （カーネルソース `LOAD_A_STAGE_GROUP` 直前のコメント参照）。
     ///
-    /// イシュー #516 でテンプレート展開へ移行したため、`MMA_F16` 定数では
-    /// なく `mma_f16_source()`（既定 config の render 結果）を対象にする
-    /// （`mma_f16_source_uses_2x2_register_blocking_structure` と同じ方針）。
-    /// `contains` ではなく `matches().count() == 1` で検査するのは、main
-    /// 追従マージが `#define` を二重に持ち込んでいないか（テンプレート側の
-    /// パラメータ化定義と main 側の旧リテラル定義が両方残る等）を機械検出
-    /// するため（PR #643 マージ・イシュー #516 のレビュー指摘対応）。
+    /// 対象は `mma_f16_source()`（既定 config の render 結果）。`contains` では
+    /// なく `matches().count() == 1` で検査するのは、`#define` の二重持ち込み
+    /// （パラメータ化定義と旧リテラル定義が両方残る等）を機械検出するため。
     #[test]
     fn mma_f16_source_interleaves_cp_async_issue_into_kstep_loop() {
         let src = mma_f16_source();
@@ -4214,9 +3791,8 @@ mod tests {
     fn mma_f16_source_with_warp_tiles_rejects_multiplication_overflow() {
         // `warp_tiles_m * MMA_M` / `warp_tiles_n * MMA_N` が `u32` を
         // オーバーフローする境界値。境界検査（0 除算・wrap 混入）より前に
-        // `checked_mul` で fail-closed に拒否されることを確認する回帰
-        // テスト（#822 codex-review 指摘）。デバッグビルドの panic・
-        // リリースビルドの wrap 混入いずれも防ぐ。
+        // `checked_mul` で fail-closed に拒否されることを確認する回帰テスト。
+        // デバッグビルドの panic・リリースビルドの wrap 混入いずれも防ぐ。
         let err = mma_f16_source_with_warp_tiles(u32::MAX, 2, None)
             .expect_err("warp_tiles_m * MMA_M must not overflow silently");
         assert!(matches!(
@@ -4391,13 +3967,11 @@ mod tests {
         ));
     }
 
-    /// codex-review P2 是正（PR #831）: `cp.async.wait_group "n"(STAGES - 2)`
-    /// の即値オペランドは 0〜7 の範囲でなければならない（PTX ISA
-    /// `cp.async.wait_group` 命令仕様）ため、`stages` は 9 以下でなければ
-    /// ならない。`stages=10`（`STAGES - 2 = 8`）は即値範囲超過として
-    /// 拒否される必要がある。`optin_budget_bytes` は
-    /// `u32::MAX` を渡し、拒否理由が共有メモリ予算超過ではなく段数上限
-    /// であることを切り分ける。
+    /// `cp.async.wait_group "n"(STAGES - 2)` の即値オペランドは 0〜7 の範囲で
+    /// なければならない（PTX ISA `cp.async.wait_group` 命令仕様）ため、`stages`
+    /// は 9 以下でなければならない。`stages=10`（`STAGES - 2 = 8`）は即値範囲
+    /// 超過として拒否される必要がある。`optin_budget_bytes` は `u32::MAX` を渡し、
+    /// 拒否理由が共有メモリ予算超過ではなく段数上限であることを切り分ける。
     #[test]
     fn mma_f16_source_with_block_tile_rejects_stages_above_nine() {
         let err = mma_f16_source_with_block_tile(64, 128, 32, 10, 2, 2, None, u32::MAX)

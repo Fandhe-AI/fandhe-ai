@@ -1,42 +1,32 @@
 //! NVRTC コンパイルヘルパ（カーネルソース非依存の基盤部分）。
 //!
-//! PoC-v2-3 の `compile`（`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/mod.rs:84-117`）
-//! を productize したもの。カーネルソース文字列・起動 API は #33/#34 の
-//! スコープであり、本モジュールは「ソース文字列と arch を渡すと `Ptx` を
-//! 返す」境界のみを担う。
+//! 「ソース文字列と arch を渡すと `Ptx` を返す」境界のみを担う（PoC-v2-3 の
+//! `compile`〈`docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/mod.rs:84-117`〉
+//! の productize）。カーネルソース文字列・起動 API は本モジュールの範囲外。
 //!
 //! # A03（インジェクション）対応
 //!
-//! `CUDA_INCLUDE_PATH`・`CUDA_PATH`（Windows のみ。#2487）環境変数は
-//! コンパイルオプションの include パス文字列としてのみ
-//! `CompileOptions::include_paths` へ渡し、シェル展開・
-//! コマンド実行には一切使わない（`.claude/rules/security.md`）。
+//! `CUDA_INCLUDE_PATH`・`CUDA_PATH`（Windows のみ）環境変数はコンパイル
+//! オプションの include パス文字列としてのみ `CompileOptions::include_paths` へ
+//! 渡し、シェル展開・コマンド実行には一切使わない（`.claude/rules/security.md`）。
 //!
-//! `src` 引数の契約（イシュー #516 で更新）: 従来は「コンパイル時定数
-//! （`&'static str`）であること」を呼び出し元に要求していたが、
-//! `kernels_mma::render_mma_f16`／`kernels_wmma_opt::render_wmma_tf32_opt`・
-//! `render_wmma_f16_opt`（shape／タイル／段数のテンプレート文字列展開）
-//! 導入に伴い、実行時に組み立てた `String`（`&str` として渡す）も許容
-//! する。許容の条件は「静的テンプレート（本クレート内の `const *_BODY`
-//! リテラル）＋ fail-closed 検証済みの型付き数値・enum パラメータのみ
-//! から組み立てられていること」であり、外部入力文字列（ユーザー・
-//! ファイル・環境変数由来の文字列）をソースへ連結する経路は引き続き
-//! 禁止する（A03 対策の実体は不変。`kernels_mma.rs`・
-//! `kernels_wmma_opt.rs` の `render_*` 関数のドキュメンテーションコメント
-//! 参照）。
+//! `src` 引数は、静的テンプレート（本クレート内の `const *_BODY` リテラル）と
+//! fail-closed 検証済みの型付き数値・enum パラメータのみから組み立てた実行時
+//! `String`（`&str` として渡す）も許容する（`kernels_mma::render_mma_f16`／
+//! `kernels_wmma_opt::render_wmma_tf32_opt`・`render_wmma_f16_opt`）。外部入力
+//! 文字列（ユーザー・ファイル・環境変数由来）をソースへ連結する経路は禁止する
+//! （各 `render_*` 参照）。
 //!
-//! # サポート対象 OS（unix はディスクキャッシュあり・非 unix は無効化。
-//! イシュー #2390・決定記録 `docs/facade-windows-build-decision.md`〈#2389〉）
+//! # サポート対象 OS（決定記録 `docs/facade-windows-build-decision.md`）
 //!
-//! 本モジュールの NVRTC ディスクキャッシュ I/O（`ensure_cache_root`・
-//! `store_cache_entry`・`load_cache_entry` とその内部実装）は symlink 脱出・
-//! TOCTOU 対策として `O_NOFOLLOW`・fd 相対解決（`openat`/`mkdirat`/`renameat`/
-//! `unlinkat` 相当の自前 FFI）を用いるため `cfg(unix)` に閉じる。非 unix
-//! （Windows を含む）ではディスクキャッシュを設計上無効にし、プロセス内 LRU と
-//! NVRTC 直コンパイルのみで動く（`runtime_workspace_root` が `Err` を返し、
-//! 呼び出し元の縮退経路へ入る）。ヒット時も PTX は実行入力に使わず常に
-//! コンパイルするため性能上の損失はない。イシュー #509（PR #677）で削除した
-//! 非 unix 向けパスベースのフォールバックは復活させない。
+//! NVRTC ディスクキャッシュ I/O（`ensure_cache_root`・`store_cache_entry`・
+//! `load_cache_entry` とその内部実装）は symlink 脱出・TOCTOU 対策として
+//! `O_NOFOLLOW`・fd 相対解決（`openat`/`mkdirat`/`renameat`/`unlinkat` 相当の
+//! 自前 FFI）を用いるため `cfg(unix)` に閉じる。非 unix（Windows を含む）では
+//! ディスクキャッシュを設計上無効にし、プロセス内 LRU と NVRTC 直コンパイルのみ
+//! で動く（`runtime_workspace_root` が `Err` を返し、呼び出し元の縮退経路へ
+//! 入る）。ヒット時も PTX は実行入力に使わず常にコンパイルするため性能上の損失は
+//! ない。非 unix 向けのパスベースのフォールバックは復活させない。
 
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -154,41 +144,29 @@ impl Default for CompiledDims {
     }
 }
 
-/// カーネル特化パラメータ記述子（Phase C-1・イシュー #504）。
-///
-/// 親イシュー #503（Phase C: CUDA JIT shape 特化・コンパイルキャッシュ・
-/// 静的タイル選定）の先頭タスクであり、後続タスクが共通に使う
-/// 「キャッシュキーの単位」を定義する。C-2（自作ハッシュ・ディレクトリ
-/// 命名・#506）・C-4（プロセス内 LRU・#511）・C-6（テンプレート展開・
-/// #516）から利用される想定であり、本モジュールではキー型の定義のみを
-/// 担う（コンパイル・キャッシュ本体は持たない）。
+/// カーネル特化パラメータ記述子。キャッシュキーの単位を定義する（コンパイル・
+/// キャッシュ本体は持たない）。
 ///
 /// 設計は 2 つの参照実装を踏まえる:
 /// - DeepGEMM: キャッシュキーに「カーネル名・コンパイラ種別＋バージョン
 ///   （例 NVRTC12.9）・コンパイルフラグ・ソース」を含め、GPU アーキ違い
-///   （`--gpu-architecture=sm_XX`）が自動的に別エントリになる設計。
-/// - metal-flash-attention: descriptor 全パラメータを `Optional` で持ち
-///   未確定時は `fatalError` する設計 + `Equatable + Hashable` なキー型。
+///   （`--gpu-architecture=sm_XX`）が自動的に別エントリになる。
+/// - metal-flash-attention: descriptor 全パラメータを `Optional` で持ち未確定時は
+///   `fatalError` する設計 + `Equatable + Hashable` なキー型。
 ///
-/// 本型は後者の「Optional + 実行時 panic」を Rust の型システムで排除する
-/// （受け入れ基準）。全フィールドを [`CudaKernelDescriptor::new`] の必須
-/// 引数として要求し、ブロックタイル寸法・パイプライン段数は
-/// [`NonZeroU32`] でゼロ値を型レベルで排除するため、「未確定パラメータの
-/// まま生成できる」状態が構築できない。
-///
-/// フィールドは private + getter とし、構築後にゼロ値へ書き換えられない
-/// （不変条件を型で維持する）。
+/// 本型は後者の「Optional + 実行時 panic」を型システムで排除する。全フィールドを
+/// [`CudaKernelDescriptor::new`] の必須引数とし、ブロックタイル寸法・パイプライン
+/// 段数は [`NonZeroU32`] でゼロ値を型レベルで排除するため、「未確定パラメータの
+/// まま生成できる」状態が構築できない。フィールドは private + getter で、構築後に
+/// ゼロ値へ書き換えられない。
 ///
 /// `PartialEq`／`Eq`／`Hash` は `#[derive]` ではなく手動実装する
-/// （[`Self::shape`]・[`Self::cache_key_shape`] 参照）。`shape`
-/// フィールドは呼び出し元が渡した実値をそのまま保持し正規化しないため
-/// （`shape()` の契約維持。codex-review 指摘・PR #674・P1）、これを
-/// キャッシュキー相当の判定へ含めると `cache_key_shape` による動的次元の
-/// 正規化（同一カーネルへの再利用）が `shape` フィールドの実値差分で
-/// 無効化されてしまう（例: `STATIC_NK` で M のみ異なる 2 shape は
-/// `cache_key_shape` は同一だが `shape` は異なるため、`shape` を含めると
-/// 誤って別キャッシュエントリになる）。キャッシュキーとしての同一性判定
-/// は `cache_key_shape` のみで行い、`shape` は除外する。
+/// （[`Self::shape`]・[`Self::cache_key_shape`] 参照）。`shape` は呼び出し元が
+/// 渡した実値をそのまま保持し正規化しないため、これをキー判定に含めると
+/// `cache_key_shape` による動的次元の正規化（同一カーネルの再利用）が実値差分で
+/// 無効化される（例: `STATIC_NK` で M のみ異なる 2 shape は `cache_key_shape` が
+/// 同一なのに別エントリになる）。同一性判定は `cache_key_shape` のみで行い、
+/// `shape` は除外する。
 #[derive(Debug, Clone)]
 pub struct CudaKernelDescriptor {
     /// カーネル名。C-2（#506）のキャッシュディレクトリ命名
@@ -202,9 +180,8 @@ pub struct CudaKernelDescriptor {
     ///
     /// 呼び出し元が渡した実値をそのまま保持する（正規化しない）。
     /// キャッシュキーとして使う正規化済み shape は [`Self::cache_key_shape`]
-    /// を参照（codex-review 指摘・PR #674・P1: `shape()` の既存契約
-    /// 〈実 shape をそのまま返す〉を壊さないため、正規化後の値は別
-    /// フィールド・別 getter に分離する）。
+    /// を参照（`shape()` の契約〈実 shape をそのまま返す〉を壊さないため、
+    /// 正規化後の値は別フィールド・別 getter に分離する）。
     shape: fandhe_ai_tensor_core::dispatch::GemmShape,
     /// ブロックタイル M 次元。
     block_m: NonZeroU32,
@@ -236,20 +213,18 @@ pub struct CudaKernelDescriptor {
 
 impl CudaKernelDescriptor {
     /// `CudaKernelDescriptor` を構築する（次元特化〈`compiled_dims`〉
-    /// なしの従来コンストラクタ）。
+    /// なしのコンストラクタ）。
     ///
-    /// イシュー #519（C-7）導入前の契約をそのまま維持する: `shape` は
-    /// 正規化されず渡した実値のまま保持され、`shape()`／`cache_key_shape()`
-    /// はいずれも同一値を返す。次元ごとの compile-time 定数化選択が
-    /// 必要な呼び出し元は [`Self::new_with_compiled_dims`] を使う
-    /// （codex-review 指摘・PR #674・P1: `new` への必須引数追加・`shape()`
-    /// のセマンティクス変更は既存利用者を壊す破壊的変更のため、別
-    /// コンストラクタへ分離した）。
+    /// `shape` は正規化されず渡した実値のまま保持され、`shape()`／
+    /// `cache_key_shape()` はいずれも同一値を返す。次元ごとの compile-time
+    /// 定数化選択が必要な呼び出し元は [`Self::new_with_compiled_dims`] を使う
+    /// （`shape()` のセマンティクスを変えないため別コンストラクタに分離して
+    /// いる）。
     ///
     /// `block_m`／`block_n`／`block_k`／`stages` がゼロの場合、および
     /// `kernel_name` がパス走査文字（`/`・`\`・`..`）・空文字列の場合の
-    /// 検証は [`Self::new_with_compiled_dims`] のドキュメンテーション
-    /// コメント参照（検証本体は共通の内部ヘルパへ集約している）。
+    /// 検証は [`Self::new_with_compiled_dims`] のドキュメンテーションコメント
+    /// 参照（検証本体は共通の内部ヘルパへ集約している）。
     pub fn new(
         kernel_name: &'static str,
         shape: fandhe_ai_tensor_core::dispatch::GemmShape,
@@ -271,39 +246,29 @@ impl CudaKernelDescriptor {
         )
     }
 
-    /// `CudaKernelDescriptor` を、次元（M／N／K）ごとの compile-time
-    /// 定数化選択（[`CompiledDims`]）付きで構築する（イシュー #519・
-    /// C-7）。
+    /// `CudaKernelDescriptor` を、次元（M／N／K）ごとの compile-time 定数化選択
+    /// （[`CompiledDims`]）付きで構築する。
     ///
-    /// `block_m`／`block_n`／`block_k`／`stages` がゼロの場合は
-    /// `CudaError::InvalidKernelDescriptor` を返す（panic 経路なし。
-    /// `unwrap`/`expect` は使わない。`.claude/rules/coding-rust.md`）。
+    /// - `block_m`／`block_n`／`block_k`／`stages` がゼロなら
+    ///   `CudaError::InvalidKernelDescriptor`（panic 経路なし。`unwrap`/`expect`
+    ///   は使わない。`.claude/rules/coding-rust.md`）。
+    /// - `kernel_name` はパス走査文字（`/`・`\`・`..`）と空文字列を拒否する。
+    ///   キャッシュディレクトリ命名（`kernel.<name>.<hash>`）でそのままパス
+    ///   セグメントに使われるため、`&'static str` でも `"../escape"` 等の
+    ///   リテラルによるパス脱出を構築時に防ぎ、キャッシュ側は検証済み文字列を
+    ///   前提にできる。
+    /// - `compiled_dims` で定数化対象とした次元の `shape` 実値が `0` なら
+    ///   `CudaError::InvalidKernelDescriptor`。[`CompiledDims::cache_shape`] は
+    ///   動的次元の sentinel に `0` を使うため、実値 `0` だと「値 0 で定数化」か
+    ///   「sentinel」かが曖昧になる。
     ///
-    /// `kernel_name` はパス走査文字（`/`・`\`・`..`）と空文字列を拒否する
-    /// （codex-review 指摘・PR #641・P2）。`kernel_name` は `&'static str`
-    /// でも `"../escape"` 等のリテラルは書けてしまい、C-2（#506）の
-    /// キャッシュディレクトリ命名（`kernel.<name>.<hash>`）で
-    /// そのままパスセグメントへ使われる想定のため、型（`&'static str`）
-    /// だけでは意図しないパス脱出を防げない。値の妥当性は構築時に
-    /// ここで検証し、C-2 側は「検証済み文字列である」ことを前提にできる。
+    /// `shape()` は渡した実値をそのまま返す（正規化しない）。正規化済みの
+    /// キャッシュキー用 shape は [`Self::cache_key_shape`] を使う。
     ///
-    /// `compiled_dims` で定数化対象とした次元の `shape` 実値が `0` の
-    /// 場合は `CudaError::InvalidKernelDescriptor` を返す（イシュー #519。
-    /// [`CompiledDims::cache_shape`] が動的次元の sentinel として `0` を
-    /// 使うため、定数化対象の実値が `0` だと「値 0 で定数化」なのか
-    /// 「動的次元の sentinel」なのかが構築時点で曖昧になる。この検査は
-    /// 曖昧性を型・構造の両面で排除する）。
-    ///
-    /// `shape()` は渡した実値をそのまま返す（正規化しない）。正規化済み
-    /// のキャッシュキー用 shape は [`Self::cache_key_shape`] を使う
-    /// （codex-review 指摘・PR #674・P1）。
-    ///
-    /// 引数 8 個は `clippy::too_many_arguments`（既定閾値 7）に抵触するが、
-    /// 全フィールドを構築時必須引数として要求し「未確定パラメータのまま
-    /// 構築できない」不変条件を保つ設計（本型ドキュメンテーションコメント
-    /// 参照）自体が目的のため、ビルダーパターン等への分割は行わず
-    /// `#[allow]` する（`gemm.rs`／`gemm_wmma.rs`／`kernels_mma.rs` の
-    /// 同種カーネル起動関数と同じ判断）。
+    /// 引数 8 個は `clippy::too_many_arguments` に抵触するが、全フィールドを
+    /// 構築時必須引数として「未確定パラメータのまま構築できない」不変条件を保つ
+    /// 設計のため、ビルダーへの分割はせず `#[allow]` する（`gemm.rs`／
+    /// `gemm_wmma.rs`／`kernels_mma.rs` の同種カーネル起動関数と同じ判断）。
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_compiled_dims(
         kernel_name: &'static str,
@@ -341,15 +306,11 @@ impl CudaKernelDescriptor {
         dtype: fandhe_ai_tensor_core::dispatch::DType,
         compiled_dims: Option<CompiledDims>,
     ) -> Result<Self, CudaError> {
-        // イシュー #506（Phase C-2）レビュー指摘: 先頭・末尾がドット
-        // （例 `".foo"`・`"foo."`）の `kernel_name` は、当初この検証を
-        // 通過したうえで `cache_entry_dir_name()`（イシュー #506）が
-        // 生成する `"kernel..foo.<hash>"`/`"kernel.foo..<hash>"` に
-        // `".."` を出現させ、同関数の縦深防御検査で構築後になって初めて
-        // 拒否される（fail-closed だが、構築時点では有効に見える
-        // descriptor が消費時点まで使えないことが分かる、という早期検知の
-        // 弱さがあった）。ここで前倒しして拒否し、「構築に成功した
-        // `kernel_name` は消費側で必ず使える」という契約を保つ。
+        // 先頭・末尾がドット（例 `".foo"`・`"foo."`）の `kernel_name` は、
+        // `cache_entry_dir_name()` が生成する `"kernel..foo.<hash>"`／
+        // `"kernel.foo..<hash>"` に `".."` を出現させ、同関数の縦深防御検査で
+        // 構築後になって初めて拒否される。ここで前倒しして拒否し、「構築に
+        // 成功した `kernel_name` は消費側で必ず使える」という契約を保つ。
         if kernel_name.is_empty()
             || kernel_name.contains('/')
             || kernel_name.contains('\\')
@@ -457,7 +418,7 @@ impl CudaKernelDescriptor {
 
 /// キャッシュキーとしての同一性は `cache_key_shape`（正規化済み）のみで
 /// 判定し、呼び出し元が渡した実値そのままの `shape` は含めない（本型
-/// ドキュメンテーションコメント参照。codex-review 指摘・PR #674・P1）。
+/// ドキュメンテーションコメント参照）。
 impl PartialEq for CudaKernelDescriptor {
     fn eq(&self, other: &Self) -> bool {
         self.kernel_name == other.kernel_name
@@ -486,70 +447,38 @@ impl Hash for CudaKernelDescriptor {
     }
 }
 
-/// コンパイルキャッシュのキー（Phase C-1・イシュー #504）。
+/// コンパイルキャッシュのキー。
 ///
-/// [`CudaKernelDescriptor`] に加え、環境依存パラメータ（compute
-/// capability・NVRTC バージョン・コンパイルフラグ）を含める。DeepGEMM の
-/// 設計（キャッシュキーに compiler signature を含め GPU アーキ違いが
-/// 自動的に別エントリになる）を踏襲し、環境が変わった際に古いキャッシュ
-/// エントリが誤って再利用されない性質を担保する（OWASP A08 整合性。
-/// `.claude/rules/security.md`）。
+/// [`CudaKernelDescriptor`] に加え、環境依存パラメータ（compute capability・
+/// NVRTC バージョン・コンパイルフラグ）を含める。DeepGEMM の設計（キャッシュ
+/// キーに compiler signature を含め GPU アーキ違いが別エントリになる）を踏襲し、
+/// 環境が変わった際に古いエントリが誤って再利用されない性質を担保する
+/// （OWASP A08 整合性。`.claude/rules/security.md`）。
 ///
-/// ソースコード断片は `source` フィールドとして本キーに含める
-/// （C-5・#514）。
+/// # ソースをキーに含める理由
 ///
-/// # C-5（#514）の必要性判断: 「再帰ハッシュ」ではなく最終ソース全体を
-/// 取り込む方式を採る理由
+/// 最終レンダー済みソース文字列（`source` フィールド）をキーへ含める。
+/// DeepGEMM の再帰ハッシュ（`#include` 先ヘッダの抽出）は本クレートには不要:
+/// カーネルソースは `kernels_mma::render_mma_f16` 等の `render_*` 関数が Rust の
+/// `const` 文字列断片（`MMA_F16_BODY` 等）と型付きパラメータのみからプロセス内で
+/// 組み立てる契約（本ファイル冒頭 A03 節・`kernels_mma.rs` 参照）で、リポジトリ
+/// 内ヘッダへの `#include` が無い（toolkit 標準ヘッダの ABI 変更は
+/// `nvrtc_version` が追従する）。ソース全体をキーに含めれば、断片をどう編集しても
+/// 確実にキャッシュミスし、DeepGEMM がキーに `code` を含める設計
+/// （`compiler.hpp`）とも対応する。ディレクトリ命名とハッシュ関数自体は本型の
+/// 範囲外で、本型は「ハッシュ化される前のキーの単位」を定義するのみ。
 ///
-/// イシュー #514 が要求する DeepGEMM 型の対応物（生成コードが `#include`
-/// する外部ヘッダファイルを正規表現抽出して再帰的にハッシュへ取り込み、
-/// フルプリプロセスなしにヘッダ変更を検知する機構）は、本リポジトリの
-/// カーネルソースには構造的に不要である。DeepGEMM がヘッダの再帰 include
-/// パースを必要とするのは、生成コードがリポジトリ内ヘッダファイルを
-/// `#include` で参照するため。一方、本クレートのカーネルソースは
-/// `kernels_mma::render_mma_f16`／`render_mma_f16_unchecked` のような
-/// `render_*` 関数が Rust の `const` 文字列断片（`MMA_F16_BODY` 等）と
-/// 型付きパラメータ（shape・タイル寸法・段数）のみからプロセス内で
-/// 最終 `String` を組み立てて確定させる契約（本ファイル冒頭 A03 節・
-/// `kernels_mma.rs` ドキュメンテーションコメント参照）であり、リポジトリ
-/// 内ヘッダファイルへの `#include` 参照が存在しない（NVRTC へ渡す
-/// `#include <cuda_fp16.h>` 等は toolkit 標準ヘッダのみで、その ABI 変更は
-/// 本フィールドではなく `nvrtc_version` フィールドが追従する）。
+/// # `source` なしのコンストラクタを置かない理由
 ///
-/// したがって、最終レンダー済みソース文字列そのものをキーへ含めれば、
-/// 断片（`*_BODY` 定数・展開ヘッダ・将来の断片合成のいずれ）を編集しても
-/// 推移的に本フィールドの値が変わり、DeepGEMM の再帰ハッシュと同じ
-/// 「ソースの何がどう変わっても確実にキャッシュミスする」性質を、
-/// ファイルパース・fs I/O を一切伴わない単純な方式で得られる。これは
-/// DeepGEMM 自身がキーに `code`（最終展開済みソース全体）を含める設計
-/// （`compiler.hpp` の `{name}$${signature}$${flags}$${code}`）とも
-/// 対応関係にある。
+/// [`Self::new`]／[`Self::from_device`] は必須引数に `source` を取る。`source` を
+/// 含まないキーはソース変更を検知できず、「ソースを編集してもキャッシュが
+/// ヒットし続ける」問題（stale cache reuse。OWASP A08）を再導入するため、
+/// 互換コンストラクタは併存させない。
 ///
-/// ディレクトリ命名（`kernel.<name>.<hash>`）とハッシュ関数自体は C-2
-/// （#506）のスコープであり、本型は「ハッシュ化される前のキーの単位」を
-/// 定義するのみ。
-///
-/// # 破壊的変更の意図的な受容（C-5・#514・codex-review P1 是正）
-///
-/// [`Self::new`]／[`Self::from_device`] は本フィールド（`source`）追加に
-/// 伴い必須引数が増える破壊的シグネチャ変更を受けている。旧シグネチャを
-/// 互換維持したまま `source` なしのコンストラクタを併存させる代替案は
-/// 採らない: `source` を含まないキーは `canonical_bytes()`／派生
-/// `Hash`/`Eq` がソース変更を検知できず、C-5 が解消対象とする「ソースを
-/// 編集してもキャッシュがヒットし続ける」問題（stale cache reuse。OWASP
-/// A08 整合性）をまさに再導入してしまうため、互換コンストラクタの追加は
-/// 安全側ではなく危険側の選択となる。
-///
-/// 移行契約: 本型は crate root（`lib.rs`）から `pub use` で再公開されて
-/// おり形式上は公開 API だが、`backend-cuda` はこのリポジトリの「唯一の
-/// サポートされる公開 API 面」ではない内部クレートであり（`facade` が
-/// 公開面。CLAUDE.md「想定クレート 10 個」節）、かつ workspace は
-/// `publish = false`（crates.io 非公開）のため crate 外・リポジトリ外の
-/// SemVer 契約下の利用者は存在しない（`grep -rn CudaKernelCacheKey .` で
-/// 呼び出し元は本ファイル自身のみと確認済み）。既存呼び出し元
-/// （本ファイル内の実装・テスト）は本 PR で全て新シグネチャへ移行済み。
-/// 将来 crate 外から利用する場合は最終レンダー済みソース文字列
-/// （`kernels_mma::render_mma_f16` 等の戻り値）を渡すこと。
+/// 本型は crate root から再公開されているが、`backend-cuda` は公開面が `facade`
+/// の内部クレートで workspace は `publish = false` のため、crate 外に SemVer
+/// 契約下の利用者はいない。crate 外から利用する場合は最終レンダー済みソース
+/// 文字列（`kernels_mma::render_mma_f16` 等の戻り値）を渡すこと。
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CudaKernelCacheKey {
     descriptor: CudaKernelDescriptor,
@@ -640,45 +569,27 @@ impl CudaKernelCacheKey {
         &self.compile_flags
     }
 
-    /// 処理系非依存の正準バイト列表現（イシュー #506・Phase C-2）。
+    /// 処理系非依存の正準バイト列表現。
     ///
-    /// `derive(Hash)` の `Hash` 実装は Rust 処理系バージョン間で安定性が
-    /// 保証されない（`std::hash::Hash` のドキュメント契約）ため、ディスク
-    /// 永続キー（[`Self::cache_entry_dir_name`]）には使えない。本メソッドは
-    /// DeepGEMM が `{name}$${signature}$${flags}$${code}` の明示的な文字列
-    /// 連結をハッシュする方式（`compiler.hpp`）に倣い、全フィールドを
-    /// 曖昧さのない形式（可変長フィールドは長さプレフィクス付き、数値は
-    /// フィールド順固定の固定長 LE バイト列）で連結する。区切り文字方式
-    /// ではなく長さプレフィクス方式を採るのは、コンパイルフラグ文字列
-    /// 自体に区切り文字が混入すると異なる論理キーが同一バイト列に
-    /// 縮退しうるため。
+    /// `derive(Hash)` の `Hash` は Rust 処理系バージョン間で安定性が保証されない
+    /// ため、ディスク永続キー（[`Self::cache_entry_dir_name`]）には使えない。
+    /// DeepGEMM が `{name}$${signature}$${flags}$${code}` の文字列連結を
+    /// ハッシュする方式（`compiler.hpp`）に倣い、全フィールドを曖昧さのない形式
+    /// （可変長フィールドは長さプレフィクス付き、数値はフィールド順固定の固定長
+    /// LE バイト列）で連結する。区切り文字方式にしないのは、コンパイルフラグ
+    /// 文字列に区切り文字が混入すると異なる論理キーが同一バイト列に縮退しうる
+    /// ため。
     ///
-    /// 先頭 1 バイトはエンコーディングバージョン。将来このバイト列表現を
-    /// 変更する際はこのバージョン番号を上げ、互換性の切り替え点として使う。
-    /// **このバイト列表現の変更は既存キャッシュエントリを全て無効化する**
-    /// （ハッシュ値が変わるため）契約であることに注意。
-    ///
-    /// v2（C-5・#514）: 末尾に [`Self::source`] を長さプレフィクス付きで
-    /// 追記した。v1 → v2 の切り替えにより、v1 時点で存在しうるディスク
-    /// キャッシュエントリ（C-3・#509 実装後に実体化）は本フィールド追加
-    /// と無関係に全て無効化される（意図どおり。C-2 実装時点のコメントで
-    /// 「C-5 でソース取り込み時に ENCODING_VERSION を上げる」ことが
-    /// 予告済み）。
-    ///
-    /// v3（イシュー #519・cursor[bot] 指摘・PR #674）: shape 部分を
-    /// 生の [`CudaKernelDescriptor::shape`] から
-    /// [`CudaKernelDescriptor::cache_key_shape`]（動的次元を sentinel
-    /// `0` に正規化済み）へ差し替え、[`CudaKernelDescriptor::compiled_dims`]
-    /// を末尾（`source` の直後）に追記した。`PartialEq`／`Hash`
-    /// （本ファイル `impl PartialEq for CudaKernelDescriptor` 参照）は
-    /// 既に `cache_key_shape`／`compiled_dims` をキーにするよう手動実装
-    /// 済みだったが、本メソッド（ディスク永続キー用の正準バイト列）は
-    /// 追従しておらず、プロセス内キー（メモリ上の `HashMap` 等）とディスク
-    /// キーが乖離していた: 動的次元がディスク側では正規化されず、`source`
-    /// が一致するだけで異なる specialization policy（例: `STATIC_NK` と
-    /// `STATIC_MNK`）が同一の `stable_hash` を共有しうる（キャッシュ汚染・
-    /// 誤ヒットのリスク。OWASP A08 整合性）。v2 → v3 の切り替えにより
-    /// v2 時点のディスクキャッシュエントリは全て無効化される（意図どおり）。
+    /// 先頭 1 バイトはエンコーディングバージョンで、表現を変更する際は上げる
+    /// （**変更は既存キャッシュエントリを全て無効化する**）。現行は v3: 末尾に
+    /// [`Self::source`]（長さプレフィクス付き）と
+    /// [`CudaKernelDescriptor::compiled_dims`] を持ち、shape 部分は動的次元を
+    /// sentinel `0` に正規化した [`CudaKernelDescriptor::cache_key_shape`] を
+    /// 使う。`PartialEq`／`Hash`（`impl PartialEq for CudaKernelDescriptor`）と
+    /// 同じキー構成に揃えることで、プロセス内キーとディスクキーが乖離せず、
+    /// `source` が一致するだけで異なる specialization policy（例: `STATIC_NK` と
+    /// `STATIC_MNK`）が同一の `stable_hash` を共有する誤ヒット（キャッシュ汚染。
+    /// OWASP A08 整合性）を防ぐ。
     fn canonical_bytes(&self) -> Vec<u8> {
         const ENCODING_VERSION: u8 = 3;
 
@@ -746,35 +657,32 @@ impl CudaKernelCacheKey {
 
     /// [`Self::canonical_bytes`] を FNV-1a 64bit（[`fnv1a_64`]）でハッシュ
     /// した値。[`Self::cache_entry_dir_name`] のハッシュ部として使う
-    /// ディスク永続キー本体（イシュー #506）。
+    /// ディスク永続キー本体。
     ///
     /// `pub(crate)` に留める（crate ルートからは再公開しない）: FNV-1a・
     /// `canonical_bytes` のフィールド順序といった内部ハッシュ表現の選択を
     /// 外部利用者との SemVer 契約にしない。[`cache_root`]／
-    /// [`cache_entry_path`] と同じ理由（PR #659 レビュー指摘）。
+    /// [`cache_entry_path`] と同じ理由。
     pub(crate) fn stable_hash(&self) -> u64 {
         fnv1a_64(&self.canonical_bytes())
     }
 
     /// キャッシュエントリのディレクトリ名を返す（`kernel.<name>.<hash>`。
-    /// DeepGEMM の `~/.deep_gemm/cache/kernel.<name>.<hex16>` 命名に倣う。
-    /// イシュー #506・Phase C-2）。
+    /// DeepGEMM の `~/.deep_gemm/cache/kernel.<name>.<hex16>` 命名に倣う）。
     ///
-    /// ディスクへの書き込み・アトミック rename は C-3（#509）のスコープで
-    /// あり、本メソッドは純粋なパス計算（fs I/O なし）に留める。
+    /// 本メソッドは純粋なパス計算（fs I/O なし）に留める。ディスクへの書き込み・
+    /// アトミック rename は `store_cache_entry_in` 側の責務。
     ///
     /// `kernel_name` は [`CudaKernelDescriptor::new`] が構築時に検証済み
-    /// （パス走査文字・空文字列を拒否）だが、構築後の不変条件破壊
-    /// （型不変条件はあくまで実行時検査であり、将来のリファクタでこの
-    /// 保証が崩れる可能性はゼロではない）への縦深防御として、生成した
-    /// ディレクトリ名自体にもパスセパレータ・`..` が含まれないことを
-    /// ここで再検査する（fail-closed。A03 対策）。
+    /// （パス走査文字・空文字列を拒否）だが、構築後の不変条件破壊（型不変条件は
+    /// あくまで実行時検査であり、将来のリファクタでこの保証が崩れる可能性は
+    /// ゼロではない）への縦深防御として、生成したディレクトリ名自体にも
+    /// パスセパレータ・`..` が含まれないことをここで再検査する（fail-closed。
+    /// A03 対策）。
     ///
     /// `pub(crate)` に留める（crate ルートからは再公開しない）:
-    /// `kernel.<name>.<hash>` というディレクトリ命名規則自体が内部
-    /// キャッシュ形式であり、外部利用者との SemVer 契約にしない。
-    /// [`stable_hash`](Self::stable_hash)・[`cache_root`]・
-    /// [`cache_entry_path`] と同じ理由（PR #659 レビュー指摘）。
+    /// `kernel.<name>.<hash>` というディレクトリ命名規則自体が内部キャッシュ形式
+    /// であり、外部利用者との SemVer 契約にしない。
     pub(crate) fn cache_entry_dir_name(&self) -> Result<String, CudaError> {
         let name = format!(
             "kernel.{}.{:016x}",
@@ -793,22 +701,19 @@ impl CudaKernelCacheKey {
     }
 }
 
-/// 手動 `Debug` 実装（C-5・#514・codex-review P1 是正）。`derive(Debug)`
-/// のままだと `CudaKernelCacheKey::source`（数十 KB になりうる展開済み
-/// カーネルソース全文）がそのままログ・パニックメッセージへ出力されて
-/// しまう（情報露出。`.claude/rules/security.md` セキュリティ考慮）。
+/// 手動 `Debug` 実装。`derive(Debug)` のままだと `CudaKernelCacheKey::source`
+/// （数十 KB になりうる展開済みカーネルソース全文）がそのままログ・パニック
+/// メッセージへ出力されてしまう（情報露出。`.claude/rules/security.md`
+/// セキュリティ考慮）。
 ///
-/// 当初案（先頭 40 文字の平文要約 `source_summary`）は codex-review で
-/// P1 指摘を受けた: ソース先頭 40 文字はカーネル名・シグネチャ等の識別
-/// 情報を含みうる平文断片であり、「公開 getter を設けずソース全文漏出を
-/// 防止する」（`source` フィールドのドキュメンテーションコメント参照）
-/// という設計方針に反する部分的漏出だった。本実装は `source` の内容を
-/// 一切表示せず、長さと非可逆な変更検知用フィンガープリント
-/// （`fnv1a_64`。`Self::stable_hash` と同一アルゴリズム）のみを出力
-/// する。`fnv1a_64` は非暗号ハッシュのため、このフィンガープリントは
+/// ソース先頭の一部（平文要約）もカーネル名・シグネチャ等の識別情報を含みうる
+/// ため、「公開 getter を設けずソース全文漏出を防止する」（`source` フィールドの
+/// ドキュメンテーションコメント参照）という方針に反する部分的漏出になる。
+/// よって `source` の内容は一切表示せず、長さと非可逆な変更検知用
+/// フィンガープリント（`fnv1a_64`。`Self::stable_hash` と同一アルゴリズム）のみ
+/// を出力する。`fnv1a_64` は非暗号ハッシュのため、このフィンガープリントは
 /// 「同一ソースかどうかの変更検知」用途に限られ、改竄検知・完全性保証
-/// （OWASP A08）の根拠にはしない（`fnv1a_64` のドキュメンテーション
-/// コメント参照）。他フィールドは derive 相当の表示を保つ。
+/// （OWASP A08）の根拠にはしない。他フィールドは derive 相当の表示を保つ。
 impl std::fmt::Debug for CudaKernelCacheKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CudaKernelCacheKey")
@@ -837,24 +742,20 @@ fn push_len_prefixed_str(buf: &mut Vec<u8>, s: &str) {
 
 /// FNV-1a 64bit ハッシュ（自作・非暗号）。
 ///
-/// イシュー #506（Phase C-2）: ディスク上のコンパイルキャッシュ
-/// エントリ名（[`CudaKernelCacheKey::cache_entry_dir_name`]）を短く
-/// 決定的に導出する目的専用であり、改竄検知・完全性保証（OWASP A08）
-/// には使わない（非暗号ハッシュのため衝突耐性の暗号学的保証はない。
-/// 破損検出・整合性検証は C-3/C-10（#509・#529）のスコープで別途扱う）。
-/// 依存クレート追加なしで実装する（deps-policy.md の許容 8 区分に
-/// ハッシュ関数区分はなく、std のみで完結させる判断）。
+/// ディスク上のコンパイルキャッシュエントリ名
+/// （[`CudaKernelCacheKey::cache_entry_dir_name`]）を短く決定的に導出する目的
+/// 専用であり、改竄検知・完全性保証（OWASP A08）には使わない（非暗号ハッシュの
+/// ため衝突耐性の暗号学的保証はない。破損検出・整合性検証は別途扱う〈#529〉）。
+/// 依存クレート追加なしで実装する（deps-policy.md の許容 8 区分にハッシュ関数
+/// 区分はなく、std のみで完結させる判断）。
 ///
-/// アルゴリズムは標準の FNV-1a（32bit ではなく 64bit 版）。オフセット
-/// ベーシスと素数は FNV の公開仕様値。
-///
-/// 既知テストベクタ（`""` → `0xcbf29ce484222325`・`"a"` →
-/// `0xaf63dc4c8601ec8c`・`"foobar"` → `0x85944171f73967e8`）でユニット
-/// テスト済み（下記 `tests` モジュール）。
+/// アルゴリズムは標準の FNV-1a（64bit 版）。オフセットベーシスと素数は FNV の
+/// 公開仕様値。既知テストベクタ（`""` → `0xcbf29ce484222325`・`"a"` →
+/// `0xaf63dc4c8601ec8c`・`"foobar"` → `0x85944171f73967e8`）でユニットテスト済み
+/// （下記 `tests` モジュール）。
 ///
 /// `pub(crate)` に留める（crate ルートからは再公開しない）: FNV-1a という
-/// 内部ハッシュ表現の選択を外部利用者との SemVer 契約にしない
-/// （PR #659 レビュー指摘）。
+/// 内部ハッシュ表現の選択を外部利用者との SemVer 契約にしない。
 pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -869,71 +770,36 @@ pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// コンパイルキャッシュのルートディレクトリを解決する内部純関数
-/// （イシュー #506・Phase C-2）。
+/// コンパイルキャッシュのルートディレクトリを解決する内部純関数。
 ///
-/// 優先順位: (1) `override_dir`（`RUST_AI_CUDA_CACHE_DIR` 相当。
-/// DeepGEMM の `DG_JIT_CACHE_DIR` に相当する本リポ命名として新規決定）
-/// → (2) `xdg_cache_home`（`XDG_CACHE_HOME`）→ (3) `home`（`$HOME`）。
-/// (2)(3) には `rust-ai-library/cuda` を付加する。全て `None`（環境変数
-/// 全欠落）なら [`CudaError::CacheDirUnavailable`] を返す（panic 経路
-/// なし）。
+/// 優先順位: (1) `override_dir`（`RUST_AI_CUDA_CACHE_DIR` 相当。DeepGEMM の
+/// `DG_JIT_CACHE_DIR` に相当）→ (2) `xdg_cache_home`（`XDG_CACHE_HOME`）→
+/// (3) `home`（`$HOME`）。(2)(3) には `rust-ai-library/cuda` を付加する。全て
+/// `None` なら [`CudaError::CacheDirUnavailable`] を返す（panic 経路なし）。
 ///
-/// 実環境変数を直接 `std::env::var_os` するのではなく引数として受け取る
-/// のは `self-repair::isolation::resolve_toolchain_home_reinjections`
-/// （`crates/self-repair/src/isolation.rs:242`）と同じ「注入で決定化」
-/// パターン。edition 2024 では `std::env::set_var` が `unsafe` になり
-/// （プロセス環境変数はテストバイナリ全体で共有されるグローバル状態）、
-/// フォールバック分岐を書き換えなしで決定的に再現するテストが書けない
-/// ため、本関数を純関数として切り出し公開ラッパー（[`resolve_cache_root`]）
-/// が実環境変数を読んで委譲する形にする。
+/// 環境変数を直接読まず引数で受け取る「注入で決定化」パターン
+/// （`self-repair::isolation::resolve_toolchain_home_reinjections` と同じ）。
+/// edition 2024 では `std::env::set_var` が `unsafe` でプロセス環境変数が
+/// テストバイナリ全体で共有されるため、フォールバック分岐を決定的に再現できる
+/// よう純関数として切り出し、公開ラッパー [`cache_root`] が実環境変数を読んで
+/// 委譲する。
 ///
-/// **安全側の検証**: `override_dir`・`xdg_cache_home`・`home` はいずれも
-/// 外部環境変数由来の信頼できない入力であり、空文字列・相対パスの場合は
-/// 三者とも同様に `CudaError::CacheDirUnavailable` で拒否する（PR #659
-/// レビュー指摘。`override_dir` のみを検証し `xdg_cache_home`／`home` を
-/// 未検証のまま `Path::join` すると `XDG_CACHE_HOME=.` 等でフォールバック
-/// を迂回できたため三者を揃えた。空文字列は `Some("")` として渡ってきても
-/// 「未設定扱い」でフォールバックせず明示的に拒否する。PR #659 codex-review
-/// P0 指摘: 以前の実装は `!xdg.is_empty()` 相当のガードが `if let` の外に
-/// なく、空文字列の `XDG_CACHE_HOME` が `HOME` へ素通りしていた）。
-///
-/// **`workspace_root` containment 検証（PR #659 codex-review P0 再指摘への
-/// 対応。2 回目の設計変更）**: 1 回目の修正（P1 指摘対応）ではコンパイル時
-/// `CARGO_MANIFEST_DIR` から導出した「ビルド時ワークスペースルート」との
-/// 比較を削除し、containment 検証自体を持たない許可リスト方式に置き換えた。
-/// しかしこれは `override_dir`（`RUST_AI_CUDA_CACHE_DIR`）がリポジトリ
-/// ツリー内を指す絶対パス（例 `/workspace/repository/cache`）をそのまま
-/// 受理してしまう回帰であり、codex-review に P0 として再指摘された。
-/// 「ビルド時定数のハードコードは実行環境が変わると素通りする」という
-/// 1 回目の指摘の要点は正しいが、対策は「containment 検証を削除する」
-/// ことではなく「**信頼できる境界を呼び出し元から注入で受け取る**」こと
-/// だった。本関数はこの反省を踏まえ `workspace_root: &Path`（`Option` では
-/// なく必須引数）を受け取り、`override_dir`・`xdg_cache_home`・`home` の
-/// 3 分岐すべてで解決結果を [`path_lexically_within`] により
-/// `workspace_root` 配下でないことを検証する（3 分岐のうち `override_dir`
-/// だけを検証対象外にする例外は設けない。それが今回の P0 指摘の核心の
-/// ため）。`workspace_root` を `Option` にして呼び出し元が `None` を渡せる
-/// 余地を残すと「検証を迂回できる」構造が復活するため、必須引数として
-/// 契約に組み込む（呼び出し元は [`cache_root`] も参照）。
-///
-/// **C-3（#509）への委譲は残る範囲のみ**: 実際にディレクトリを作成・
-/// オープンする時点での `canonicalize` 済みパスによる symlink 解決込みの
-/// 再検証（本関数は fs I/O なしの字句正規化のみで、パスの実在を要求する
-/// symlink 解決は原理的に実行できない）は引き続き C-3 のスコープとする
-/// （`docs/cuda-jit-cache-design.md` 検証条件節も参照）。`workspace_root`
-/// 自体をどう決定するか（呼び出し元がどの値を渡すか）は [`cache_root`] の
-/// doc を参照。
-///
-/// **`workspace_root` は絶対パス必須（PR #659 codex-review Bugbot 指摘
-/// 対応）**: [`path_lexically_within`] はコンポーネント単位の
-/// `starts_with` 比較のため、`workspace_root` が相対パスだと絶対パスの
-/// 候補（`override_dir`・`XDG_CACHE_HOME`／`HOME` 由来の候補はいずれも
-/// 絶対パス必須で既に検証済み）との比較が常に不一致になり、containment
-/// 判定が fail-open 側へ倒れる（本来ブロックすべきリポジトリ内キャッシュ
-/// ルートを再び受理してしまう）。3 分岐へ分岐する前に本関数の入口で
-/// `workspace_root` の絶対パス性を検証し、相対パスなら 3 分岐いずれも
-/// 実行せず fail-closed で拒否する（迂回できる分岐を残さない）。
+/// - 入力検証: `override_dir`・`xdg_cache_home`・`home` は外部環境変数由来の
+///   信頼できない入力で、空文字列・相対パスは三者とも
+///   `CudaError::CacheDirUnavailable` で拒否する（`Some("")` も「未設定扱い」で
+///   フォールバックせず明示的に拒否する。未検証だと `XDG_CACHE_HOME=.` 等で
+///   フォールバックを迂回できる）。
+/// - `workspace_root` containment: `workspace_root: &Path`（必須引数）を受け取り、
+///   3 分岐すべての解決結果が [`path_lexically_within`] で `workspace_root` 配下
+///   でないことを検証する（`override_dir` だけを除外する例外は設けない）。
+///   ビルド時定数（`CARGO_MANIFEST_DIR`）由来の境界は実行環境が変わると素通り
+///   するため、信頼できる境界は呼び出し元から注入で受け取る。`None` を許すと
+///   検証を迂回できるため必須とする（[`cache_root`] も参照）。
+/// - 絶対パス必須: `workspace_root` が相対パスだと絶対パスの候補との
+///   `starts_with` 比較が常に不一致になり containment が fail-open へ倒れる。
+///   3 分岐の前に入口で絶対パス性を検証し、相対パスなら fail-closed で拒否する。
+/// - 委譲範囲: 本関数は fs I/O なしの字句正規化のみで、symlink 解決込みの再検証は
+///   [`ensure_cache_root_in`] が担う（`docs/cuda-jit-cache-design.md` 検証条件節）。
 fn resolve_cache_root(
     workspace_root: &Path,
     override_dir: Option<&OsStr>,
@@ -1027,33 +893,22 @@ fn resolve_cache_root(
     })
 }
 
-/// `candidate` が `root` 配下（`root` 自身を含む）に字句上収まるかを
-/// 判定する（[`resolve_cache_root`] 用。fs I/O なしの純比較。
-/// [`Path::starts_with`] はコンポーネント単位の比較のため、
-/// `/repo-extra` を `/repo` の配下と誤判定しない）。
+/// `candidate` が `root` 配下（`root` 自身を含む）に字句上収まるかを判定する
+/// （[`resolve_cache_root`] 用。fs I/O なしの純比較。[`Path::starts_with`] は
+/// コンポーネント単位の比較のため、`/repo-extra` を `/repo` の配下と誤判定
+/// しない）。
 ///
-/// 比較前に両パスを [`lexically_normalize`] で正規化する: 正規化なしでは
-/// `..` コンポーネントを含む絶対パス（例 `/outside/../repo/cache`）が
-/// `Path::starts_with` のコンポーネント単位比較を素通りしてしまう
-/// （先頭コンポーネントが `root` と一致しないため）が、実際のファイル
-/// 操作は `..` 解決後のパス（`root` 配下）を指してしまう。symlink 解決
-/// までは行わない（fs I/O なしの字句正規化のみ）。
+/// 比較前に両パスを [`lexically_normalize`] で正規化する。正規化なしでは `..` を
+/// 含む絶対パス（例 `/outside/../repo/cache`）が先頭コンポーネントの不一致で
+/// 素通りするが、実際のファイル操作は `..` 解決後の `root` 配下を指してしまう。
+/// symlink 解決までは行わない（字句正規化のみ。symlink 解決込みの再検証は
+/// [`ensure_cache_root_in`] が canonicalize 済みパスで行う）。
 ///
-/// [`resolve_cache_root`] が `workspace_root` containment 検証（3 分岐
-/// 共通）に使う（PR #659 codex-review P0 再指摘への対応で、1 回目の修正
-/// 時に外していた呼び出しを復元した。詳細は [`resolve_cache_root`] doc
-/// 参照）。`..` 折り畳み込みの字句正規化プリミティブは、C-3（#509）が実際に
-/// ディレクトリを作成・オープンする時点で行う `canonicalize` 済みパスでの
-/// symlink 解決込み再検証にも転用できる。
-///
-/// **前提: `root` は絶対パスであること（PR #659 codex-review Bugbot
-/// 指摘対応）**: `starts_with` はコンポーネント単位の比較のため、
-/// `root` が相対パスだと絶対パスの `candidate` とは先頭コンポーネント
-/// （`RootDir`／`Prefix` の有無）が食い違い、実際には包含関係にあって
-/// も必ず `false`（fail-open）を返す。本関数自身は `root` の絶対パス
-/// 性を検証しない（呼び出し元の責務）。[`resolve_cache_root`] は入口で
-/// `workspace_root.is_relative()` を検査してから本関数へ委譲すること
-/// でこの前提を満たす。
+/// 前提: `root` は絶対パスであること。相対パスだと絶対パスの `candidate` とは
+/// 先頭コンポーネント（`RootDir`／`Prefix` の有無）が食い違い、実際には包含
+/// 関係にあっても必ず `false`（fail-open）を返す。本関数は `root` の絶対パス性を
+/// 検証しない（呼び出し元の責務）。[`resolve_cache_root`] は入口で
+/// `workspace_root.is_relative()` を検査してから本関数へ委譲する。
 fn path_lexically_within(candidate: &Path, root: &Path) -> bool {
     lexically_normalize(candidate).starts_with(lexically_normalize(root))
 }
@@ -1095,43 +950,28 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 }
 
 /// [`resolve_cache_root`] の crate 内ラッパー。実プロセス環境変数
-/// （`RUST_AI_CUDA_CACHE_DIR`・`XDG_CACHE_HOME`・`HOME`）を読んで委譲する
-/// （イシュー #506・Phase C-2。C-3（#509）・C-4（#511）から呼ばれる想定）。
+/// （`RUST_AI_CUDA_CACHE_DIR`・`XDG_CACHE_HOME`・`HOME`）を読んで委譲する。
 ///
 /// `pub(crate)` に留める（crate ルートからは再公開しない）: 環境変数名・
-/// キャッシュ配置規則は C-3/C-4/C-6（同一 crate 内の後続実装）が使う内部
-/// 実装詳細であり、外部公開すると SemVer 契約になってしまう
-/// （PR #659 レビュー指摘）。外部向けキャッシュ設定 API が要件になった
-/// 場合は `docs/public-api-design.md` に契約・安定性を明記した専用 API
-/// として別途設計する。
+/// キャッシュ配置規則は crate 内の実装詳細で、外部公開すると SemVer 契約に
+/// なる。外部向けキャッシュ設定 API が要件になった場合は
+/// `docs/public-api-design.md` に契約・安定性を明記した専用 API として別途設計
+/// する。非テストコードからは [`runtime_workspace_root`] 経由でのみ参照され、
+/// テスト側は実環境変数への依存を避けるため注入可能な [`resolve_cache_root`] を
+/// 直接呼ぶ。
 ///
-/// 呼び出し元は C-4（#511・[`runtime_workspace_root`] 経由）。テスト側は
-/// 実環境変数への依存を避けるため注入可能な [`resolve_cache_root`] を
-/// 直接呼ぶ（本関数の doc 参照）ので、本関数自体は非テストコードからは
-/// [`runtime_workspace_root`] 経由でのみ参照される。
+/// `workspace_root: &Path` を必須引数として受け取り [`resolve_cache_root`] へ
+/// そのまま渡す。containment 検証を省くと、ビルド時定数（`CARGO_MANIFEST_DIR`）
+/// 由来のルートでは配布先の実行環境と一致せず検証が無条件で素通りするため、
+/// 呼び出し元は実行時に確定する信頼できる境界を渡す。プロセスの
+/// `std::env::current_dir()` は「リポジトリツリーの境界」ではなく、
+/// `XDG_CACHE_HOME`／`HOME` 未設定で cwd がたまたまホーム配下だと正当な
+/// `~/.cache/...` フォールバックが誤って拒否されるため、そのままは使わない。
 ///
-/// **`workspace_root` を必須引数として受け取る（PR #659 codex-review P0
-/// 再指摘への対応）**: 1 回目の修正（P1 指摘対応）ではコンパイル時
-/// `CARGO_MANIFEST_DIR` から導出する「ビルド時ワークスペースルート」を
-/// 引数に渡す処理を削除し、containment 検証自体をなくしてしまっていた
-/// （ビルド環境と実行環境が異なる配布シナリオでは当該ワークスペースルート
-/// が実行時のリポジトリ配置と一致せず検証が無条件で素通りするという
-/// 1 回目の指摘自体は正しかったが、対策として検証を丸ごと削除したのが
-/// 誤りだった）。本関数は `workspace_root: &Path` を必須引数として受け取り
-/// [`resolve_cache_root`] へそのまま渡す。呼び出し元（C-3・C-4）は、
-/// ビルド時定数のハードコードではなく実行時に確定する信頼できる境界
-/// （例: 実行時に明示設定される runtime workspace 設定値。プロセスの
-/// カレントディレクトリ `std::env::current_dir()` は「プロセス起動時の
-/// 作業ディレクトリ」であり「リポジトリツリーの境界」ではないため
-/// **使わない**: `XDG_CACHE_HOME`／`HOME` 未設定でカレントディレクトリが
-/// たまたまホームディレクトリ配下だった場合、`~/.cache/...` という正当な
-/// フォールバック結果が誤って拒否される）を C-3 設計時に決定して渡す。
-///
-/// **`workspace_root` は絶対パスであること（PR #659 codex-review Bugbot
-/// 指摘対応）**: [`resolve_cache_root`] は相対パスを fail-closed で拒否
-/// する（[`path_lexically_within`] の `starts_with` 比較は相対パスの
-/// `root` に対して常に `false` を返し containment 判定が意味を失うため）。
-/// C-3・C-4 が渡す境界値は必ず絶対パスへ解決してから渡すこと。
+/// `workspace_root` は絶対パスであること: [`resolve_cache_root`] は相対パスを
+/// fail-closed で拒否する（[`path_lexically_within`] の `starts_with` 比較は
+/// 相対パスの `root` に対して常に `false` を返し、containment 判定が意味を
+/// 失うため）。
 pub(crate) fn cache_root(workspace_root: &Path) -> Result<PathBuf, CudaError> {
     resolve_cache_root(
         workspace_root,
@@ -1155,49 +995,35 @@ pub(crate) fn cache_root(workspace_root: &Path) -> Result<PathBuf, CudaError> {
 /// パースは過剰）。
 #[cfg(unix)]
 fn has_workspace_root_marker(dir: &Path) -> bool {
-    // `dir` 自体の所有者・書き込み権限を先に検査する（イシュー #511
-    // PR #703 codex-review Bugbot 指摘〈Forgeable workspace root
-    // markers〉対応）: この検査を欠いたままだと、`/tmp` のような共有
-    // 祖先ディレクトリ配下（他ユーザーも書き込み可能、またはこのプロセス
-    // とは異なる uid が所有）に攻撃者が `.git`／`[workspace]` 付き
+    // `dir` 自体の所有者・書き込み権限を先に検査する: この検査を欠くと、
+    // `/tmp` のような共有祖先ディレクトリ配下（他ユーザーも書き込み可能、または
+    // このプロセスとは異なる uid が所有）に攻撃者が `.git`／`[workspace]` 付き
     // `Cargo.toml` を仕込むだけで `workspace_root` を偽造でき、
-    // `resolve_cache_root` の containment 検証がその偽の境界を「安全な
-    // 境界」として受理してしまう（本来はキャッシュ書き込みを拒否すべき
-    // 領域を通過させる）。[`is_cache_entry_permission_untrusted`] と同じ
+    // `resolve_cache_root` の containment 検証がその偽の境界を「安全な境界」と
+    // して受理してしまう。[`is_cache_entry_permission_untrusted`] と同じ
     // トラストモデル（同一 uid が所有し、かつ group／other 書き込み不可の
-    // ディレクトリのみを信頼する）をここでも適用し、`.git`／`Cargo.toml`
-    // の中身を読む前に fail-closed で拒否する。
+    // ディレクトリのみを信頼する）をここでも適用し、`.git`／`Cargo.toml` の
+    // 中身を読む前に fail-closed で拒否する。
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
     {
         use std::os::unix::fs::MetadataExt;
-        // **group 書き込みビット（`0o020`）も検査する（イシュー #511
-        // PR #703 codex-review P0 再指摘対応。旧実装は other 書き込み
-        // ビット〈`0o002`〉のみを検査し group 書き込みビットを意図的に
-        // 除外していたが、これは不健全だった）: `dir` の所有 uid が
-        // このプロセスと一致していても、`dir` が group 書き込み可能
-        // （`mode & 0o020 != 0`）であれば、同一グループに属する別 uid の
-        // ユーザーがそのディレクトリへ書き込める。つまり「同一 uid が
-        // 所有」という条件だけでは group 経由の第三者書き込みを排除
-        // できず、攻撃者が `.git`／`[workspace]` 付き `Cargo.toml` を
-        // 仕込んで `workspace_root` を偽造し、`resolve_cache_root` の
-        // containment 検証が想定する境界を回避しうる（旧コメントは
-        // 「エントリ自体は `create_subdir_pinned`／`create_file_pinned`
-        // が `mode(0o700)`／`mode(0o600)` を明示するため group 書き込みを
-        // 排除できる」という [`is_cache_entry_permission_untrusted`] 側の
-        // 理由を誤って `.git`／`Cargo.toml`〈本クレートが作成・権限制御
-        // しないユーザーの既存ファイル〉にも適用してしまっていた）。
-        // よって [`is_cache_entry_permission_untrusted`] と同じ
-        // `mode & 0o022 != 0`（group／other いずれかの書き込み）で統一
-        // する。**既知の許容トレードオフ**: umask `002` の group 共有
-        // ワークツリーでは `.git`／`Cargo.toml` が group 書き込み可能に
-        // なりがちなため、その環境では `workspace_root` 解決が失敗し
-        // ディスクキャッシュが常に効かない縮退運転になる（`compile` の
-        // 「縮退方針」どおり NVRTC 直コンパイルへフォールバックするのみで
-        // 誤動作ではない）。この縮退は「他グループメンバーによる
-        // workspace boundary 偽装を許す」という P0 より安全側であるため
-        // 受け入れる。
+        // group 書き込みビット（`0o020`）も検査する: `dir` の所有 uid が
+        // このプロセスと一致していても group 書き込み可能だと同一グループの
+        // 別 uid が書き込めるため、攻撃者が `.git`／`[workspace]` 付き
+        // `Cargo.toml` を仕込んで `workspace_root` を偽造し、
+        // `resolve_cache_root` の containment 検証が想定する境界を回避しうる。
+        // [`is_cache_entry_permission_untrusted`] の「エントリは `mode(0o700)`／
+        // `mode(0o600)` を明示して作るため group 書き込みを排除できる」という
+        // 理由は、本クレートが権限制御しないユーザーの既存ファイル（`.git`／
+        // `Cargo.toml`）には当てはまらない。よって同じ `mode & 0o022 != 0`
+        // （group／other いずれかの書き込み）で統一する。
+        // 既知の許容トレードオフ: umask `002` の group 共有ワークツリーでは
+        // `.git`／`Cargo.toml` が group 書き込み可能になりがちで、その環境では
+        // `workspace_root` 解決が失敗しディスクキャッシュが効かない縮退運転
+        // （NVRTC 直コンパイル）になる。他グループメンバーによる workspace
+        // boundary 偽装を許すより安全側であるため受け入れる。
         if meta.mode() & 0o022 != 0 || meta.uid() != current_euid() {
             return false;
         }
@@ -1213,11 +1039,11 @@ fn has_workspace_root_marker(dir: &Path) -> bool {
 }
 
 /// `start` から祖先方向へ [`has_workspace_root_marker`] を満たす最初の
-/// ディレクトリを探す（[`runtime_workspace_root`] の中核。イシュー #511
-/// PR #703 codex-review P0 指摘への対応。テスト容易性のため純関数として
-/// 分離: `start` を注入することでプロセス実 cwd に依存せず一時ディレクトリ
-/// ツリーで決定的にテストできる。`resolve_cache_root` が実環境変数読み取り
-/// を薄いラッパーへ追い出す設計〈本ファイル冒頭 doc〉と同じパターン）。
+/// ディレクトリを探す（[`runtime_workspace_root`] の中核）。テスト容易性の
+/// ため純関数として分離している: `start` を注入することでプロセス実 cwd に
+/// 依存せず一時ディレクトリツリーで決定的にテストできる（`resolve_cache_root`
+/// が実環境変数読み取りを薄いラッパーへ追い出す設計〈本ファイル冒頭 doc〉と
+/// 同じパターン）。
 ///
 /// マーカーが 1 つも見つからないまま `Path::parent()` が `None` になる
 /// （ファイルシステムルートに到達）まで祖先を辿った場合は `None` を返す。
@@ -1234,42 +1060,28 @@ fn find_workspace_root_from(start: &Path) -> Option<PathBuf> {
 }
 
 /// [`cache_root`]／[`cache_entry_path`] へ渡す `workspace_root` を実行時に
-/// 確定する C-4（#511）の結線用ヘルパー。
+/// 確定する結線用ヘルパー。
 ///
-/// **プロセスのカレントディレクトリをそのまま境界として使わない
-/// （イシュー #511 PR #703 codex-review P0 指摘への対応。設計変更）**:
-/// 旧実装は「`current_dir()` は『リポジトリツリーの境界』ではない」という
-/// 懸念を doc に明記したうえで、それでも `current_dir()` をそのまま
-/// `workspace_root` として採用していた。この doc の fail-safe 論拠
-/// （「本関数の失敗は縮退運転へ落ちるだけで安全」）は**誤って境界解決に
-/// 失敗する方向**（false reject）のみを正当化しており、**誤って広すぎる
-/// 境界を受理する方向**（false accept）を検証していなかった。実際、
-/// プロセスの cwd をリポジトリツリー外に設定したまま
-/// `RUST_AI_CUDA_CACHE_DIR` にリポジトリツリー内の絶対パスを指定すると、
-/// `resolve_cache_root` の containment 検証は「cwd（=誤った境界）の配下
-/// でないこと」しか確認できず、本来拒否すべき「リポジトリツリー内への
-/// キャッシュ書き込み」を通過させてしまっていた（PR #703 codex-review
-/// 指摘の再現条件そのもの）。
+/// プロセスの cwd をそのまま境界として使わない。cwd をリポジトリツリー外に
+/// 設定したまま `RUST_AI_CUDA_CACHE_DIR` にリポジトリツリー内の絶対パスを指定
+/// された場合、cwd を境界にすると `resolve_cache_root` の containment 検証は
+/// 「cwd（=誤った境界）の配下でないこと」しか確認できず、拒否すべき
+/// リポジトリツリー内へのキャッシュ書き込みを通してしまう（誤って広すぎる
+/// 境界を受理する false accept）。
 ///
-/// 本関数はこの反省を踏まえ、cwd を境界そのものとして使うのではなく
-/// **cwd から祖先方向へ実際の境界マーカー（`.git` または `[workspace]`
-/// を持つ `Cargo.toml`）を探索**する（[`find_workspace_root_from`]）。
-/// cwd がリポジトリツリー外にある限り、探索はマーカーに到達できず
-/// `None` になり、本関数は `Err` を返す（許容側へフォールバックしない）。
-/// これにより「境界を解決できないなら縮退運転（ディスクキャッシュなし）
-/// へ倒す。誤った境界を許容側で埋めない」という契約を境界解決自体にも
-/// 一貫させる（呼び出し元 [`crate::kernels_mma::RenderedMmaKernel::compile`]
-/// は本関数の `Err` を受けて `.ok()` でディスクキャッシュなし運転へ縮退
-/// する。プロセス内 LRU・NVRTC 直コンパイル経路は影響を受けない）。
+/// そこで cwd から祖先方向へ実際の境界マーカー（`.git` または `[workspace]` を
+/// 持つ `Cargo.toml`）を探索する（[`find_workspace_root_from`]）。cwd が
+/// リポジトリツリー外ならマーカーに到達できず `None` となり、`Err` を返す
+/// （許容側へフォールバックしない）。境界を解決できないなら縮退運転
+/// （ディスクキャッシュなし）へ倒し、誤った境界を許容側で埋めない。呼び出し元
+/// [`crate::kernels_mma::RenderedMmaKernel::compile`] は `Err` を `.ok()` で
+/// 受けてディスクキャッシュなし運転へ縮退する（プロセス内 LRU・NVRTC 直
+/// コンパイル経路は影響を受けない）。cwd が深いサブディレクトリでも実際の
+/// リポジトリルートを返す。
 ///
-/// マーカー探索が成功した場合、cwd がリポジトリの深いサブディレクトリ
-/// であっても実際のリポジトリルートを返す点で、旧実装（cwd をそのまま
-/// 返す）より正確でもある。
-///
-/// `current_dir()` 自体が失敗した場合（プロセスの作業ディレクトリが削除
-/// された等）・マーカーが見つからなかった場合のいずれも
-/// `CudaError::CacheDirUnavailable` を返し、呼び出し元は同じ fail-safe
-/// 方針でディスクキャッシュなし運転へ縮退する。
+/// `current_dir()` 自体が失敗した場合（作業ディレクトリが削除された等）・
+/// マーカーが見つからなかった場合のいずれも `CudaError::CacheDirUnavailable` を
+/// 返す。
 #[cfg(unix)]
 pub(crate) fn runtime_workspace_root() -> Result<PathBuf, CudaError> {
     let cwd = std::env::current_dir().map_err(|e| CudaError::CacheDirUnavailable {
@@ -1335,30 +1147,23 @@ fn cache_entry_path_in(root: &Path, key: &CudaKernelCacheKey) -> Result<PathBuf,
     Ok(root.join(entry_name))
 }
 
-/// [`cache_root`] と [`CudaKernelCacheKey::cache_entry_dir_name`] を
-/// 合成し、キャッシュエントリの完全パスを返す（イシュー #506・
-/// Phase C-2。C-3（#509）・C-4（#511）から呼ばれる想定）。
+/// [`cache_root`] と [`CudaKernelCacheKey::cache_entry_dir_name`] を合成し、
+/// キャッシュエントリの完全パスを返す。
 ///
 /// 結果が必ず `root` 配下（`starts_with(root)`）に収まることを
-/// [`cache_entry_path_in`] のユニットテストで検証し、トラバーサル防御
-/// （A03）の第 3 層とする（第 1 層: `CudaKernelDescriptor::new` の構築時
-/// 検証、第 2 層: `cache_entry_dir_name` 内の縦深防御検査）。`root` 自体が
-/// リポジトリツリー外であることの検証（第 0 層）は [`cache_root`] 経由の
-/// [`resolve_cache_root`] が `workspace_root` containment 検証で担う
-/// （PR #659 codex-review P0 再指摘: `cache_entry_path_in` 自体にも
-/// containment がないと指摘されたが、それは `cache_root` が渡す `root` に
-/// 対して検証すべき事項であり、本関数の責務は `root` 配下への結合のみに
-/// 留める設計とした）。
+/// [`cache_entry_path_in`] のユニットテストで検証し、トラバーサル防御（A03）の
+/// 第 3 層とする（第 1 層: `CudaKernelDescriptor::new` の構築時検証、第 2 層:
+/// `cache_entry_dir_name` 内の縦深防御検査）。`root` 自体がリポジトリツリー外で
+/// あることの検証（第 0 層）は [`cache_root`] 経由の [`resolve_cache_root`] が
+/// `workspace_root` containment 検証で担い、本関数の責務は `root` 配下への
+/// 結合のみ。
 ///
-/// [`cache_root`] と同じ理由で `pub(crate)` に留める（crate ルートからは
-/// 再公開しない。PR #659 レビュー指摘）。C-3（#509）・C-4（#511）の実処理
-/// （[`ensure_cache_root`] 経由の [`store_cache_entry`]／[`load_cache_entry`]）
-/// は `root` の実体化・containment 検証を fd pin と原子的に行う必要から
-/// 本関数を経由せず [`cache_entry_path_in`] を直接呼ぶため（両関数の
-/// ドキュメンテーションコメント「TOCTOU 対策」参照）、本関数自体は
-/// crate 内呼び出し元を持たないまま残る。将来 fd pin を経由しない読み
-/// 取り専用の便宜 API（例: 実体化なしでのパス確認）が必要になった場合の
-/// ための意図的な保持であり、`dead_code` を許容する。
+/// [`cache_root`] と同じ理由で `pub(crate)` に留める（crate ルートからは再公開
+/// しない）。実処理（[`ensure_cache_root`] 経由の [`store_cache_entry`]／
+/// [`load_cache_entry`]）は `root` の実体化・containment 検証を fd pin と
+/// 原子的に行う必要から本関数を経由せず [`cache_entry_path_in`] を直接呼ぶため、
+/// 本関数に crate 内呼び出し元は無い。fd pin を経由しない読み取り専用の便宜 API
+/// （例: 実体化なしでのパス確認）用の意図的な保持であり、`dead_code` を許容する。
 #[allow(
     dead_code,
     reason = "fd pin 経由の store/load 経路（TOCTOU 対策）を経由しない \
@@ -1417,37 +1222,22 @@ pub(crate) struct CachedKernel {
 }
 
 /// キャッシュエントリディレクトリが不変条件（[`CACHE_ENTRY_SOURCE_FILE`]・
-/// [`CACHE_ENTRY_PTX_FILE`] の両方が存在する）を満たすかを判定する
-/// （イシュー #509・Phase C-3。実装計画 §3.1・§3.3）。
+/// [`CACHE_ENTRY_PTX_FILE`] の両方が存在する）を満たすかを判定する。
 ///
-/// [`store_cache_entry_in`]（rename 失敗時の「他プロセス先着」判定・
-/// 破損置換判定）と [`load_cache_entry_in`]（読み出し前のミス判定）で
-/// 共用する。存在確認のみを行う軽量チェックであり、内容の妥当性（PTX と
-/// して有効か等）までは検証しない（DeepGEMM の kernel_runtime 検証と
-/// 同水準）。ディレクトリ rename はアトミックなため通常運用で破損
-/// エントリは生まれず、これはクラッシュ残骸・外部破壊への縦深防御
-/// （A08 整合性）である。
+/// 存在確認のみの軽量チェックで、内容の妥当性（PTX として有効か等）までは
+/// 検証しない。ディレクトリ rename はアトミックなため通常運用で破損エントリは
+/// 生まれず、クラッシュ残骸・外部破壊への縦深防御（A08 整合性）である。
+/// [`Path::is_file`] ではなく symlink を追跡しない [`is_plain_dir`]／
+/// [`is_plain_file`]（[`fs::symlink_metadata`] ベース）を使うのは、symlink に
+/// 置換されたエントリを `is_file()` が「有効」と誤判定しうるため。
 ///
-/// [`Path::is_file`] ではなく [`is_plain_dir`]／[`is_plain_file`]（symlink
-/// を追跡しない [`fs::symlink_metadata`] ベース）を使う（イシュー #509
-/// codex-review P0 指摘対応の名残。`entry_dir` 自体または
-/// [`CACHE_ENTRY_SOURCE_FILE`]／[`CACHE_ENTRY_PTX_FILE`] が symlink に
-/// 置換されている場合、`is_file()`（symlink を追跡する）だと「有効な
-/// キャッシュエントリ」と誤判定しうるため、その種のテストアサーション
-/// でも symlink を追跡しない判定にしておく）。
-///
-/// 本関数自体は fs I/O の本番経路（[`load_cache_entry_in`]・
-/// [`store_cache_entry_in`]）からは呼ばれない: それらの Unix 版は
-/// パスの再解決を避けるため fd 相対版 [`validate_cache_entry_at`] を
-/// 使い、検証と読み書きを同一 fd に結合することで TOCTOU を構造的に
-/// 閉じている（本関数のようなパス経由の再検証は、検証と読み取りの間に
-/// 別の TOCTOU 窓を開くため本番経路では使わない）。本関数はテスト
-/// （symlink 差し替え等の外部観測用アサーション）専用として
-/// `#[cfg(test)]` で残す（イシュー #509 PR #677 codex-review P0 再指摘
-/// 対応。旧非 Unix フォールバックは検証と読み取りが別ステップで
-/// TOCTOU を構造的に閉じられなかったため削除済み。非 unix ではディスク
-/// キャッシュ自体を無効化しており本 I/O 経路はコンパイルされない。
-/// `docs/facade-windows-build-decision.md`）。
+/// 本番経路（[`load_cache_entry_in`]・[`store_cache_entry_in`] の Unix 版）は
+/// 呼ばず、検証と読み書きを同一 fd に結合する fd 相対版
+/// [`validate_cache_entry_at`] を使う（パス経由の再検証は検証と読み取りの間に
+/// 別の TOCTOU 窓を開くため）。本関数はテスト（symlink 差し替え等の外部観測用
+/// アサーション）専用として `#[cfg(test)]` で残す。非 unix ではディスク
+/// キャッシュ自体を無効化しており本 I/O 経路はコンパイルされない
+/// （`docs/facade-windows-build-decision.md`）。
 #[cfg(all(test, unix))]
 fn validate_cache_entry(entry_dir: &Path) -> bool {
     is_plain_dir(entry_dir)
@@ -1457,21 +1247,17 @@ fn validate_cache_entry(entry_dir: &Path) -> bool {
 
 /// `path` が symlink ではない・空でない通常ファイルであるかを、symlink
 /// を追跡しない [`fs::symlink_metadata`] で判定する（[`validate_cache_entry`]
-/// 用。イシュー #509 codex-review P0 指摘対応・PR #677 Bugbot 指摘
-/// 〈Empty entries block replacement〉対応）。
+/// 用）。
 ///
 /// 非空検査（`meta.len() > 0`）を含めるのは、[`read_verified_cache_entry_file`]
-/// の非空検査（実装計画 §3.1 の不変条件「両ファイルが存在し、いずれも
-/// 空でない」）と判定基準を一致させるため。この検査を省くと、クラッシュ
-/// 直後の 0 バイト残骸（`create` 直後・書き込み前にプロセスが落ちた場合
-/// 等）を本関数（`validate_cache_entry` 経由で [`store_cache_entry_in`]
-/// の破損判定に使われる）は「有効」と誤判定する一方、読み込み側
-/// （[`read_verified_cache_entry_file`]）は同じ残骸を「ミス」として
-/// `Ok(None)` にする。この不一致があると、rename 衝突時に
-/// `store_cache_entry_in` が 0 バイト残骸を正常な先着エントリとみなして
-/// 自分の新規書き込みを破棄してしまい、そのキーは以降ずっと「ミスと
-/// 判定されて再コンパイルされる」空回りに陥る（正常書き込みが永久に
-/// キャッシュへ反映されない）。
+/// の非空検査（不変条件「両ファイルが存在し、いずれも空でない」）と判定基準を
+/// 一致させるため。省くと、クラッシュ直後の 0 バイト残骸（`create` 直後・
+/// 書き込み前にプロセスが落ちた場合等）を本関数（`validate_cache_entry` 経由で
+/// [`store_cache_entry_in`] の破損判定に使われる）は「有効」と誤判定する一方、
+/// 読み込み側は同じ残骸を「ミス」として `Ok(None)` にする。この不一致があると、
+/// rename 衝突時に `store_cache_entry_in` が 0 バイト残骸を正常な先着エントリと
+/// みなして自分の新規書き込みを破棄し、そのキーは以降ずっと「ミスと判定されて
+/// 再コンパイルされる」空回りに陥る。
 #[cfg(all(test, unix))]
 fn is_plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
@@ -1491,29 +1277,21 @@ fn is_plain_dir(path: &Path) -> bool {
 }
 
 /// Linux の `O_NOFOLLOW`（`<fcntl.h>`。x86_64 等の asm-generic 系
-/// アーキテクチャでは `asm-generic/bits/fcntl-linux.h` の定義どおり
-/// 8 進数 `0400000`）。[`open_nofollow`] 用（イシュー #509
-/// codex-review P0 指摘対応）。
+/// アーキテクチャでは 8 進数 `0400000`）。[`open_nofollow`] 用。
 ///
-/// `libc`／`rustix` クレートは許容依存 8 区分（`.claude/rules/
-/// deps-policy.md`）外でユーザー承認なしに追加できないため、
-/// `std::os::unix::fs::OpenOptionsExt::custom_flags`（std 標準機能）へ
-/// 渡すフラグ値を自前で定義する。値はターゲット OS ごとに異なるため
-/// `target_os` で分岐する（ディスクキャッシュを使う unix は Linux/macOS。
-/// 非 unix ではキャッシュ I/O 自体がコンパイルされない。
+/// `libc`／`rustix` は許容依存 8 区分（`.claude/rules/deps-policy.md`）外の
+/// ため追加できず、`std::os::unix::fs::OpenOptionsExt::custom_flags` へ渡す
+/// フラグ値を自前で定義する。値はターゲット OS ごとに異なるため `target_os`
+/// で分岐する（ディスクキャッシュを使う unix は Linux/macOS。非 unix では
+/// キャッシュ I/O 自体がコンパイルされない。
 /// `docs/facade-windows-build-decision.md`）。
 ///
-/// **Linux はさらに CPU アーキテクチャで値が異なる**（イシュー #1107）。
-/// `O_NOFOLLOW`／`O_DIRECTORY` は POSIX 標準に値の規定がなく、Linux
-/// カーネルの UAPI ヘッダはアーキテクチャごとに個別定義している。
-/// x86_64 は asm-generic 値（`0400000`）を継承するが、aarch64
-/// （`arch/arm64/include/uapi/asm/fcntl.h`）は独自に
-/// `O_NOFOLLOW = 0100000` を定義する。誤って asm-generic 値
-/// （`0400000`）を aarch64 で使うと、aarch64 の UAPI 上では
-/// `0400000` は `O_LARGEFILE`（実質 no-op）を意味するため
-/// symlink 追従拒否が静かに無効化される（TOCTOU 対策の欠落。
-/// セキュリティ上のリグレッション）。GB10（DGX Spark・aarch64
-/// Linux）実機で本欠陥を確認し、`target_arch` 分岐で修正した。
+/// Linux は CPU アーキテクチャでも値が異なる。`O_NOFOLLOW`／`O_DIRECTORY` は
+/// POSIX に値の規定がなく、UAPI ヘッダがアーキテクチャごとに定義する。x86_64 は
+/// asm-generic 値（`0400000`）、aarch64（`arch/arm64/include/uapi/asm/fcntl.h`）
+/// は独自に `O_NOFOLLOW = 0100000`。asm-generic 値を aarch64 で使うと
+/// `0400000` は `O_LARGEFILE`（実質 no-op）となり、symlink 追従拒否が静かに
+/// 無効化される（TOCTOU 対策の欠落）ため、`target_arch` で分岐する。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400000;
 
