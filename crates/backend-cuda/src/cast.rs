@@ -1,29 +1,18 @@
-//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`。イシュー #1751・
-//! 親 #1613・依存 #1750）の起動 API（NVRTC コンパイル・保持・実行）と
+//! dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`）の起動 API（NVRTC コンパイル・保持・実行）と
 //! `CastOps for CudaBackendOps` 実装。
 //!
-//! `unique.rs::CudaUnique` と同じ構成方針を踏襲する: [`CudaCast::new`]
-//! が `CudaDevice` から 8 カーネル（`kernels_cast.rs`）を NVRTC
-//! コンパイルして保持し、以降は `run_*` へホスト側スライスを渡すだけで
-//! GPU 実行できる。`impl CastOps for CudaBackendOps` は CPU 実装
-//! （`backend-cpu::cast`）と同じ配置規約（「impl は dtype ファイル・
-//! accessor は `ops.rs`」）で本ファイルへ置く。
+//! `unique.rs::CudaUnique` と同じ構成: [`CudaCast::new`] が 8 カーネル（`kernels_cast.rs`）を
+//! NVRTC コンパイルして保持し、`run_*` へホスト側スライスを渡すだけで GPU 実行できる。
+//! `impl CastOps` は CPU 実装（`backend-cpu::cast`）と同じ配置規約（impl は dtype ファイル・
+//! accessor は `ops.rs`）で本ファイルに置く。
 //!
-//! # 数値契約
-//!
-//! 算術を含まない変換のため **bit 完全一致**（NaN のみクラス一致）。
-//! カーネル記述規則の詳細は `kernels_cast.rs` モジュール doc を正とする。
-//!
-//! # shape 検証・上限検査（呼び出し元 `impl CastOps` の共通前処理）
-//!
-//! `ops::checked_shape_numel`（PR #1795 系の `[usize::MAX, 2, 0]` 型
-//! 中間積オーバーフロー対策。`unique`／`gather` と同じ適用方針）を
-//! `.contiguous()`／`host_slice()` より前に適用し、`numel == 0` は
-//! GPU 起動なしで空テンソルを返す。カーネル引数 `int numel` に収まらない
-//! 要素数（`> i32::MAX`）は [`BackendError::Unsupported`] を返しホスト
-//! フォールバックへ委ねる（shape 自体は妥当なので `ShapeMismatch` に
-//! しない。`unique` の `UniqueSizeLimitExceeded` → `Unsupported` 写像と
-//! 同じ判断）。
+//! - 数値契約: 算術を含まない変換なので **bit 完全一致**（NaN のみクラス一致）。
+//!   カーネル記述規則は `kernels_cast.rs` のモジュール doc が正。
+//! - 前処理（`impl CastOps` 共通）: `ops::checked_shape_numel`（`[usize::MAX, 2, 0]` 型の中間積
+//!   オーバーフロー対策）を `.contiguous()`／`host_slice()` より前に適用し、`numel == 0` は
+//!   GPU 起動なしで空テンソルを返す。
+//! - 上限: カーネル引数 `int numel` に収まらない要素数（`> i32::MAX`）は shape 自体は妥当なので
+//!   `ShapeMismatch` ではなく [`BackendError::Unsupported`] を返しホストフォールバックへ委ねる。
 
 use std::sync::Arc;
 
@@ -205,25 +194,14 @@ impl CudaCast {
     }
 }
 
-/// `x` を稠密化し `f32` スライスとして取り出す（8 方向 cast 共通の
-/// 前処理。`unique`／`gather` と同じ `checked_shape_numel` 適用方針。
-/// `checked_shape_numel` 自体は要素数積のオーバーフローのみ検査する
-/// ため、`Tensor::contiguous()`（内部で無検査の `numel()` 乗算を呼ぶ）
-/// より前に必ず呼ぶ）。空テンソル（`numel == 0`）の場合は `Ok(None)`
-/// を返し、呼び出し元が GPU 起動なしで空 `Tensor` を構築する。
+/// `x` を稠密化して取り出す（8 方向 cast 共通の前処理。`unique`／`gather` と同じ適用方針）。
 ///
-/// 加えて `ops::checked_bytes_for::<T>` で要素型 `T` 換算のバイト
-/// サイズが `Vec` の allocation 上限（`isize::MAX` バイト）に収まるか
-/// も `.contiguous()` 呼び出し直前に検査する（codex-review P1 指摘・
-/// イシュー #1751。`[1]` を `broadcast_to([(isize::MAX as usize) /
-/// size_of::<T>() + 10])` した非 contiguous な巨大 view を渡すと、
-/// `checked_shape_numel` 単体〈要素数積の usize オーバーフローのみ
-/// 検査〉は通過してしまい、後段の `checked_i32_numel`〈カーネル引数
-/// `int` 境界検査〉より前に `.contiguous()` 内部の無検査
-/// `Vec::with_capacity(numel)` が capacity overflow panic する。
-/// `interpolate`〈`ops.rs::checked_bytes_for`。旧 `checked_f32_bytes`〉
-/// と同じ判断で、本番経路 panic 禁止規約
-/// `.claude/rules/coding-rust.md` に反するため確保前検査を先に置く）。
+/// `checked_shape_numel` は要素数積のオーバーフローしか検査しないため、無検査の `numel()` 乗算を
+/// 呼ぶ `Tensor::contiguous()` より前に必ず呼ぶ。`numel == 0` は `Ok(None)` を返し、呼び出し元が
+/// GPU 起動なしで空 `Tensor` を作る。加えて `ops::checked_bytes_for::<T>` で `T` 換算のバイト数が
+/// `Vec` の確保上限（`isize::MAX`）に収まるかも `.contiguous()` 直前に検査する（巨大な
+/// `broadcast_to` view は `checked_shape_numel` を通過し、`contiguous()` 内の `Vec::with_capacity` が
+/// capacity overflow panic するため。本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`）。
 fn checked_contiguous<T: fandhe_ai_tensor_core::Element>(
     x: &Tensor<T>,
 ) -> Result<Option<Tensor<T>>, BackendError> {
@@ -323,17 +301,10 @@ impl CastOps for CudaBackendOps {
 mod tests {
     use super::*;
 
-    /// codex-review P1 指摘の回帰テスト（イシュー #1751）。`[1]` を
-    /// `broadcast_to([(isize::MAX as usize) / size_of::<f32>() + 10])`
-    /// した非 contiguous な巨大 view は `checked_shape_numel`〈要素数積
-    /// の usize オーバーフローのみ検査〉を通過してしまうが、
-    /// `checked_contiguous` 内の `.contiguous()`（内部で無検査の
-    /// `Vec::with_capacity(numel)` を呼ぶ）が `f32` 換算で
-    /// `isize::MAX` バイトを超えるため、是正前は capacity overflow
-    /// panic しうる。`checked_contiguous` は GPU driver 呼び出しより
-    /// 前に完結するため GPU 非依存の通常テストとして実行できる
-    /// （`ops.rs::interpolate_rejects_huge_broadcast_view_input_without_panicking`
-    /// と同型）。
+    /// 非 contiguous な巨大 view（`[1]` を `isize::MAX / size_of::<f32>() + 10` へ `broadcast_to`）が
+    /// `checked_shape_numel` を通過しても、`checked_contiguous` は capacity overflow panic せずエラーを返す。
+    /// GPU driver 呼び出しより前に完結するため GPU 非依存の通常テストで実行できる
+    /// （`ops.rs::interpolate_rejects_huge_broadcast_view_input_without_panicking` と同型）。
     #[test]
     fn checked_contiguous_rejects_huge_broadcast_view_input_without_panicking() {
         let base = Tensor::<f32>::new(vec![0.0f32], &[1usize]).unwrap();

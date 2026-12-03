@@ -1,29 +1,23 @@
-//! イシュー #3260: 学習 step 全体の Graph capture（`BackendOps::train_chain_captured` の CUDA 実装。
-//! opt-in・既定 OFF）の GB10 実機テスト。capture あり／なしの bit 一致・fail-safe・再 capture・
-//! 別スレッドとの衝突・replay 中の窓のカウンタを検証する
-//! （決定記録 `docs/backend-cuda-graph-step-capture-design.md` §8）。
+//! 学習 step 全体の Graph capture（`BackendOps::train_chain_captured` の CUDA 実装。opt-in・既定 OFF）の
+//! GB10 実機テスト（#3260）。capture あり／なしの bit 一致・fail-safe・再 capture・別スレッドとの衝突・
+//! replay 中の窓のカウンタを検証する（決定記録 `docs/backend-cuda-graph-step-capture-design.md` §8）。
 //!
-//! # 配置理由
-//! 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` で有効。`pub(crate)`）へ
-//! 到達する必要があるため、`train_step_chain_diag_tests_3252` と同じく `lib.rs` の兄弟モジュールに
-//! 置く。カウンタはスレッドローカルなので、計測区間の呼び出しは同じスレッドで行う。
-//!
-//! # 実行方法（既定 feature・`--release`・単独・単スレッド）
-//! stream 種別は ordinal ごとに sticky で、capture には created stream が要る。プロセス起動時に
-//! 環境変数で opt-in し、最初の CUDA 初期化より前に決める。`internal-diagnostics` feature を付けると
-//! stream が Legacy に固定され capture に届かないので、付けない（CI の `--all-features` では
-//! `#[ignore]` のためそもそも走らない）。
+//! - 配置: 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)`・`pub(crate)`）へ届くよう
+//!   `lib.rs` の兄弟モジュールに置く（`train_step_chain_diag_tests_3252` と同じ）。カウンタはスレッドローカルなので計測区間は同一スレッドで呼ぶ。
+//! - 実行（既定 feature・`--release`・単独・単スレッド）: capture には created stream が要り、stream 種別は
+//!   ordinal ごとに sticky なので、環境変数で opt-in して最初の CUDA 初期化より前に決める。
+//!   `internal-diagnostics` は stream を Legacy に固定し capture に届かないので付けない
+//!   （CI の `--all-features` では `#[ignore]` のため走らない）。
 //!
 //! ```sh
 //! FANDHE_AI_CUDA_GRAPH_TRAIN=1 cargo test -p fandhe-ai-backend-cuda --release --lib \
 //!   train_step_graph_diag_tests_3260 -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
-//! # 判定
-//! - 比較は常に bit 完全一致（loss・全パラメータ。tolerance は使わない）。基準は同一プロセス内で
-//!   `override_train_graph_for_scope(false)` にして走らせた別 store（同じ初期値・同じ入力）
-//! - 結線の確認（黙って非 capture に落ちても bit 一致は合格してしまうため必須）として、
-//!   `train_graph_stats` の差分（captured／replayed／fallbacks）も固定する
+//! - 判定: 比較は常に bit 完全一致（loss・全パラメータ。tolerance なし）。基準は同一プロセス内で
+//!   `override_train_graph_for_scope(false)` にして走らせた別 store（同じ初期値・同じ入力）。
+//!   黙って非 capture に落ちても bit 一致は合格するため、結線の確認として `train_graph_stats` の差分
+//!   （captured／replayed／fallbacks）も固定する。
 
 use std::sync::{Arc, Barrier};
 
@@ -496,8 +490,8 @@ fn unfenced_chain_and_capture_threads_do_not_poison_and_stay_bit_exact() {
 }
 
 /// store A を capture → 同デバイスの大きい store B を実行してワークスペースを拡張 → A を再生、
-/// の順で回しても A の loss・全パラメータが非 capture と bit 一致する（codex P0 の回帰。
-/// 世代が進んだ旧 Graph は再生されず、既存チェーンで実行されたのち再 capture される）。
+/// の順で回しても A の loss・全パラメータが非 capture と bit 一致する。
+/// 世代が進んだ旧 Graph は再生されず、既存チェーンで実行されたのち再 capture される。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須。FANDHE_AI_CUDA_GRAPH_TRAIN=1 で単独実行"]
 fn workspace_growth_by_other_store_invalidates_captured_graph() {
@@ -540,7 +534,7 @@ fn workspace_growth_by_other_store_invalidates_captured_graph() {
         }
     };
     // capture 側を先に実行する。非 capture 側を先に回すと共有 grow-only ワークスペースが BIG まで
-    // 拡張済みになり、capture 側で世代が進まず無効化を検証できない（#3260 codex P2）。
+    // 拡張済みになり、capture 側で世代が進まず無効化を検証できない。
     let before = train_graph_stats();
     let graph = drive(true);
     let d = train_graph_stats();

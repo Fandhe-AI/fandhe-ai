@@ -1,35 +1,19 @@
-//! `sort`／`topk`（`torch.sort`／`torch.topk` 相当。イシュー #1741）の
-//! 起動 API（NVRTC コンパイル・保持・実行）。
+//! `sort`／`topk`（`torch.sort`／`torch.topk` 相当）の起動 API（NVRTC コンパイル・保持・実行）。
 //!
-//! `unique.rs::CudaUnique` と同じ構成方針を踏襲する: [`CudaSort::new`]
-//! が `CudaDevice` から 3 カーネル（`kernels_sort.rs`）を NVRTC
-//! コンパイルして保持し、以降は [`CudaSort::run_sort_f32`] へホスト側
-//! スライスを渡すだけで GPU 実行できる。`ops.rs::CudaBackendOps::
-//! sort`／`topk` から `BackendOps` の実装として呼ばれる。
+//! `unique.rs::CudaUnique` と同じ構成: [`CudaSort::new`] が 3 カーネル（`kernels_sort.rs`）を NVRTC
+//! コンパイルして保持し、[`CudaSort::run_sort_f32`] へホスト側スライスを渡すだけで GPU 実行できる。
+//! `ops.rs::CudaBackendOps::sort`／`topk` から `BackendOps` 実装として呼ばれる。
 //!
-//! # アルゴリズム
+//! アルゴリズム（鍵設計・ライン分解・ビットニックソートのパディング）は [`crate::sort_model`] のモジュール doc が正。
+//! 本ファイルはその GPU 側の実行手順を実装する:
 //!
-//! [`crate::sort_model`] モジュール doc（鍵設計・ライン分解・
-//! ビットニックソートのパディング）が正。本ファイルはその GPU 側実行
-//! 手順（build → sort（`k`/`j` の入れ子ループ）→ finalize）を
-//! 実装する:
-//!
-//! 1. `crate::sort_model::plan_sort` で `shape`／`dim` から起動計画
-//!    （`outer`／`dim_size`／`inner`／`lines`／`padded`）を導出する
-//!    （バックエンド固有上限超過は [`CudaError::SortSizeLimitExceeded`]
-//!    として GPU 起動前に返す）。
-//! 2. `keys`（`lines * padded` 長。`u64`）・`values`（`lines * out_len`
-//!    長。`f32`）・`index`（`lines * out_len` 長。`i32`）を
-//!    `alloc_zeros` で確保する（3 バッファともカーネルが全要素を
-//!    書き切るためゼロ初期化は無害。プール結線は本イシューのスコープ
-//!    外）。
-//! 3. `sort_build_keys_u64` → `bitonic_step_u64`（`k`/`j` ループ）→
-//!    `sort_finalize_f32` を同一ストリームへ順次投入する（同一
-//!    ストリームの FIFO 順序保証によりステップ間の依存が正しく直列化
-//!    される。`docs/backend-cuda-async-execution-design.md` §3 と同じ
-//!    前提）。
-//! 4. `readback` で `values`／`index` を 1 回ずつ D2H する
-//!    （`memory.rs::readback` の唯一の同期点契約に従う）。
+//! 1. `crate::sort_model::plan_sort` で `shape`／`dim` から起動計画（`outer`／`dim_size`／`inner`／`lines`／
+//!    `padded`）を導出する（バックエンド固有上限超過は [`CudaError::SortSizeLimitExceeded`] として GPU 起動前に返す）。
+//! 2. `keys`（`lines * padded` 長・`u64`）・`values`（`lines * out_len` 長・`f32`）・`index`（同長・`i32`）を
+//!    `alloc_zeros` で確保する（カーネルが全要素を書くためゼロ初期化は無害。プール結線は未対応で #1741 の範囲外）。
+//! 3. `sort_build_keys_u64` → `bitonic_step_u64`（`k`/`j` ループ）→ `sort_finalize_f32` を同一ストリームへ順次投入する
+//!    （ストリームの FIFO 順序でステップ間の依存が直列化される。`docs/backend-cuda-async-execution-design.md` §3）。
+//! 4. `readback` で `values`／`index` を 1 回ずつ D2H する（`memory.rs::readback` の唯一の同期点契約に従う）。
 
 use std::sync::Arc;
 
@@ -125,10 +109,8 @@ impl CudaSort {
     ) -> Result<(Vec<f32>, Vec<i32>), CudaError> {
         let plan = plan_sort(shape, dim).map_err(|e| match e {
             crate::sort_model::SortPrepareError::DimSizeTooLarge { dim_size } => {
-                // PR #1844 codex-review 指摘の是正: `InvalidSortShape`
-                // （`ops.rs::map_sort_error` が `ElementCountOverflow`
-                // へ一律写像する）へ畳み込まず、CPU 参照実装と同じ
-                // `IndexRangeOverflow` へ写像される専用 variant を使う
+                // `InvalidSortShape`（`ops.rs::map_sort_error` が `ElementCountOverflow` へ一律写像する）へ
+                // 畳み込まず、CPU 参照実装と同じ `IndexRangeOverflow` へ写像される専用 variant を使う
                 // （`error.rs::CudaError::SortDimSizeTooLarge` doc 参照）。
                 CudaError::SortDimSizeTooLarge { dim_size }
             }
@@ -144,17 +126,11 @@ impl CudaSort {
             ..
         } = plan;
 
-        // `out_len` はキー配列（`lines * padded` 長）から `values`／
-        // `index` を復元するための読み出し本数を決める。本メソッドの
-        // doc は「呼び出し元 `ops.rs` が事前検査済みの契約」と記すが、
-        // 本メソッド自体は `pub` で crate 内から直接到達しうるため
-        // ここでも独立に検証する（Metal 側 `sort.rs::MetalSort::
-        // run_sort_f32` に対する PR #1844 codex-review P0 是正の同型
-        // 適用）。`out_len > dim_size` を確保・乗算前に拒否しないと、
-        // `kernels_sort.rs::SORT_FINALIZE_F32` が `keys[line * padded +
-        // o]`（`o < out_len`）で `padded` 境界を超えて読み出しうる
-        // （`dim_size <= padded` は常に成り立つため `out_len <=
-        // dim_size` の検証で `o < padded` も保証される）。
+        // `out_len` はキー配列（`lines * padded` 長）から `values`／`index` を復元する読み出し本数を決める。
+        // 呼び出し元 `ops.rs` が事前検査する契約だが、本メソッドは `pub` で crate 内から直接到達しうるため
+        // ここでも独立に検証する。`out_len > dim_size` を確保・乗算前に拒否しないと
+        // `kernels_sort.rs::SORT_FINALIZE_F32` が `keys[line * padded + o]`（`o < out_len`）で `padded` 境界を
+        // 超えて読みうる（`dim_size <= padded` は常に成り立つので `out_len <= dim_size` で `o < padded` も保証される）。
         if out_len > dim_size {
             return Err(CudaError::InvalidSortShape {
                 detail: format!("out_len {out_len} exceeds dim_size {dim_size}"),

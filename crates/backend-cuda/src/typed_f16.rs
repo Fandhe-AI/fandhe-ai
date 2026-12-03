@@ -1,50 +1,22 @@
-//! `TypedOps<half::f16>` の CUDA 実装（イシュー #1703・親 #1650・
-//! `docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
+//! `TypedOps<half::f16>` の CUDA 実装（`docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
 //!
-//! # `gemm`: 既存 Tensor Core 自動選択経路（`CudaGemmAuto::run_f16`）への結線
+//! - `gemm`: 既存の Tensor Core 自動選択経路 `crate::gemm_auto::CudaGemmAuto::run_f16`（`mma.sync` 優先 → WMMA →
+//!   tiled → naive のフォールバック連鎖。`docs/dispatch-rules-design.md` §5.6）へ、`context_cache::cached_gemm_auto`
+//!   （プロセス内キャッシュ。初回だけ NVRTC コンパイルを支払う遅延構築）経由で委譲する薄いパススルー。
+//!   カーネル選択ロジックは複製せず、`f32` 側 `BackendOps::gemm`（tiled 固定経路）には影響しない（別スイート・別キャッシュキー）。
+//!   `f32` への暗黙フォールバックはしない（fail-closed。他の演算と同じ契約。`.claude/rules/security.md` A08）。
+//! - 残り 7 演算（`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`）: `crates/backend-cpu/src/typed_f16.rs` と同じ
+//!   合成方式で、f32 昇格 → 既存 CUDA `BackendOps` カーネル → 1 回丸め。
+//!   1. 昇格: 入力 `Tensor<f16>` を [`Tensor::host_slice`]（contiguous なら借用・非 contiguous な view はここで
+//!      1 回だけ実体化）で読み、`f16::to_f32` で `Tensor<f32>` を構築する。
+//!   2. 演算: `<CudaBackendOps as BackendOps>::{add, mul, relu, exp, tanh, sum, max}` へ委譲する
+//!      （`elementwise::CudaElementwise`／`reduce::CudaReduce` の f32 カーネル・ブロードキャスト規則・エラー変換を継承）。
+//!   3. 丸め: 出力 `Tensor<f32>` を `f16::from_f32`（IEEE 754 最近接偶数丸め）で 1 回だけ丸める。
 //!
-//! `crate::gemm_auto::CudaGemmAuto::run_f16`（`mma.sync` 優先 →
-//! WMMA → tiled → naive のフォールバック連鎖。`docs/dispatch-rules-
-//! design.md` §5.6）は本イシュー以前、`facade`／`backend-cuda::ops`／
-//! `bench-harness` のいずれからも到達不能だった（`gemm_auto.rs`
-//! モジュール doc「`CudaGemmAuto` を構築する本番経路は現状存在せず」
-//! 参照）。本ファイルの `gemm` は、`context_cache::cached_gemm_auto`
-//! （プロセス内キャッシュ。初回呼び出し時にのみ NVRTC コンパイルを
-//! 支払う遅延構築）経由でこのスイートを取得し `run_f16` へそのまま
-//! 委譲する薄いパススルーであり、カーネル選択ロジック自体（形状ゲート・
-//! mma/wmma/tiled/naive の優先順位）は一切複製しない。`f32` 側
-//! `BackendOps::gemm`（`context_cache::cached_gemm` 経由の tiled 固定
-//! 経路）には一切影響しない（別スイート・別キャッシュキー）。
-//!
-//! `f32` への暗黙フォールバックはしない（fail-closed。他の演算と同じ
-//! 契約。`.claude/rules/security.md` A08）。
-//!
-//! # 残り 7 演算: f32 昇格 → 既存 CUDA `BackendOps` カーネル → 1 回丸め
-//!
-//! `add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` は
-//! `crates/backend-cpu/src/typed_f16.rs`（#1698）と同じ合成方式を採る:
-//!
-//! 1. **昇格**: 入力 `Tensor<f16>` を [`Tensor::host_slice`]（contiguous
-//!    なら借用・非 contiguous な view はここで 1 回だけ実体化）で読み出し
-//!    `f16::to_f32` で `Tensor<f32>` を構築する
-//! 2. **演算**: 既存 `<CudaBackendOps as BackendOps>::{add, mul, relu, exp,
-//!    tanh, sum, max}` へそのまま委譲する（`elementwise::CudaElementwise`／
-//!    `reduce::CudaReduce` の f32 カーネル本体・ブロードキャスト規則・
-//!    エラー変換をすべて継承する）
-//! 3. **丸め**: 出力 `Tensor<f32>` を `f16::from_f32`（IEEE 754 最近接
-//!    偶数丸め）で `Tensor<f16>` へ 1 回だけ丸める
-//!
-//! この構成により、各メソッドは構造的に
-//! `f16::from_f32(BackendOps::op(upcast(x)))`（要素ごと bit 一致）という
-//! 不変条件を満たす。`elementwise.rs`／`reduce.rs`／`gemm.rs`／
-//! `gemm_auto.rs` の f32 実装本体は本ファイル追加によって一切変更されない。
-//!
-//! # スコープ外
-//!
-//! CUDA `__half` 専用 elementwise／reduction カーネル（H2D 転送量削減の
-//! 性能最適化）・bf16（#1704）・Metal（#1705）・`Var`／`Tape`／VJP・
-//! facade 公開面への昇格は対象外（`docs/backend-dtype-dispatch-
-//! design.md` §7〜§8・親 #1650 の後続イシュー分担）。
+//!   不変条件: 各メソッドは `f16::from_f32(BackendOps::op(upcast(x)))`（要素ごと bit 一致）を満たし、
+//!   `elementwise.rs`／`reduce.rs`／`gemm.rs`／`gemm_auto.rs` の f32 実装本体は変更しない。
+//! - スコープ外: CUDA `__half` 専用 elementwise／reduction カーネル（H2D 転送量削減の性能最適化）・bf16（#1704）・
+//!   Metal（#1705）・`Var`／`Tape`／VJP・facade 公開面への昇格（`docs/backend-dtype-dispatch-design.md` §7〜§8）。
 
 use half::f16;
 

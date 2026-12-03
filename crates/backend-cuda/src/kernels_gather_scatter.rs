@@ -1,66 +1,21 @@
-//! gather／scatter（`torch.gather`／`torch.scatter`／`torch.scatter_add`
-//! 相当）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。
-//! イシュー #1777・親イシュー #1638）。
+//! gather／scatter（`torch.gather`／`torch.scatter`／`torch.scatter_add` 相当）と one-hot の
+//! CUDA C カーネルソース（NVRTC 用の静的文字列）。
 //!
-//! `gather_scatter.rs`（呼び出し元）は本モジュールの 4 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels_reduce.rs`・
-//! `kernels_scalar_op.rs` と同じ理由でソースを `nvcc` 事前コンパイルせず
-//! 文字列のまま埋め込む（ビルド時に nvcc/CUDA ヘッダを一切要求しない。
-//! 「CUDA toolkit 非搭載環境でも `cargo build --workspace` が成立する」
-//! 契約を維持する。`.claude/rules/deps-policy.md`）。
+//! `gather_scatter.rs` が 4 定数を `nvrtc::compile_ptx` へ渡す。`kernels_reduce.rs` と同じく nvcc/CUDA ヘッダを
+//! ビルド時に要求しないよう文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。意味論・決定的集約契約は
+//! CPU 参照実装（`backend-cpu::gather_scatter`。`fandhe_ai_tensor_core::ScatterReduce` doc が正）に従う。
 //!
-//! CPU 参照実装（`backend-cpu::gather_scatter`）と同じ意味論・決定的
-//! 集約契約に従う（`fandhe_ai_tensor_core::ScatterReduce` doc が正）。
-//! rank 可変の shape を固定長ローカル配列に頼らず扱うため、各カーネルは
-//! 出力位置ごとの座標を「末尾軸から `%`／`/=` で剥がして即座に使う」
-//! 一過性のスカラー変数（`rem`／`index_base`／`dim_coord`）だけで処理し、
-//! 座標配列を一切保持しない（rank に上限を設けない設計）。
-//!
-//! # 3 カーネルの共通構造（座標展開が必要な gather／scatter 系）
-//!
-//! いずれも「出力位置 1 個 = 1 スレッド」で、`idx`（出力 flat 添字）を
-//! `out_shape`（行優先の各軸サイズ配列。`rank` 要素）で末尾軸から
-//! 剥がしながら必要な値を組み立てる。座標展開の添字演算はすべて
-//! `long long`（`kernels_reduce.rs::REDUCE_SUM_LASTAXIS_F32` の
-//! イシュー #1675 教訓と同じ理由。`i32::MAX` 近傍でのオーバーフロー
-//! 回避）。
-//!
-//! - [`GATHER_F32`]（`gather_f32`）: `index[idx]`（`out_shape` ==
-//!   `index.shape()` かつ両者とも contiguous なので直接読める。追加の
-//!   index 用ストライド配列は不要）を読み、`out_shape` を末尾軸から
-//!   剥がして得た各軸座標（`dim` 軸のみ `index[idx]` の値へ差し替え）を
-//!   `in_strides`（`input.shape()` の行優先ストライド）へ畳み込んで
-//!   `input` 側の読み出し位置を得る。範囲外添字（`ops.rs` が起動前に
-//!   ホスト側で検査済みのため通常到達しないが、REQ-8 の縦深防御として
-//!   カーネル内でも検査する）は `0.0f` を書く。
-//! - [`SCATTER_OVERWRITE_F32`]／[`SCATTER_ADD_F32`]（`scatter_overwrite_f32`／
-//!   `scatter_add_f32`）: 出力 shape は `input.shape()` と恒等のため、
-//!   `out[idx]`／`input[idx]` は同一 flat 位置（ravel／unravel 不要。
-//!   `out_shape` は座標展開の「各軸サイズ」としてのみ使い、ストライド
-//!   計算は行わない）。`out_shape` を末尾軸から剥がしながら、`dim` 軸
-//!   以外の各軸座標 `c` が `index_shape[a]` 未満かを検査し（超過なら
-//!   その出力位置には scatter の寄与がなく `input[idx]` がそのまま残る
-//!   —— `scatter_out_shape` が非 `dim` 軸に `idx_s <= in_s` のみを課す
-//!   ことに対応）、範囲内の軸については `index_strides`（`index.shape()`
-//!   の行優先ストライド）へ畳み込んだ `index_base` を蓄積する。`dim` 軸
-//!   の座標は `dim_coord` として保持し、`j ∈ [0, index_shape[dim])` を
-//!   昇順に走査して `index[index_base + j*index_strides[dim]] ==
-//!   dim_coord` が真の要素を「上書き（最後に一致した値が残る）」または
-//!   「`double` アキュムレータへ逐次加算」する（`ScatterReduce` doc の
-//!   決定的集約契約。CPU 側の row-major 走査順と一致する根拠は
-//!   `gather_scatter.rs` モジュール doc を参照）。
-//!
-//! [`ONE_HOT_F32`]（`one_hot_f32`。**非微分演算**。イシュー #1755）は
-//! 上記 3 カーネルと異なり座標展開・ストライドを一切使わない: 出力の
-//! 末尾軸が常に連続 `num_classes` 個の one-hot 行であるため、`row =
-//! idx / num_classes`・`c = idx % num_classes` の整数除算・剰余だけで
-//! 読み書き位置が決まる。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! 全カーネルで `idx < numel` を維持する（グリッドがちょうど割り切れない
-//! 場合の末尾ブロック対策）。ベクトル化ロード等の最適化は本イシューでは
-//! 適用しない（`.claude/rules/coding-rust.md`）。
+//! - 共通（gather／scatter 系）: 出力位置 1 個 = 1 スレッドで、`idx`（出力 flat 添字）を `out_shape` の末尾軸から
+//!   `%`／`/=` で剥がして即使う。座標配列を持たない（rank 上限なし）。添字演算は `long long`（`i32::MAX` 近傍対策）。
+//! - [`GATHER_F32`]: `index[idx]` を読み、`dim` 軸の座標だけをそれに差し替えて `in_strides` へ畳み込み `input` を読む。
+//!   範囲外添字は `ops.rs` が起動前に検査済みだが、REQ-8 の縦深防御としてカーネル内でも検査し `0.0f` を書く。
+//! - [`SCATTER_OVERWRITE_F32`]／[`SCATTER_ADD_F32`]: 出力 shape は `input.shape()` と恒等で `out[idx]`／`input[idx]` は
+//!   同一位置。`dim` 以外の座標が `index_shape[a]` 以上なら寄与なしで `input[idx]` が残る（`scatter_out_shape` の
+//!   `idx_s <= in_s` に対応）。`j ∈ [0, index_shape[dim])` を昇順に走査して `dim_coord` に一致する要素を上書き
+//!   （最後の一致が残る）または `double` アキュムレータへ逐次加算する（CPU の走査順と一致する根拠は
+//!   `gather_scatter.rs` のモジュール doc）。
+//! - [`ONE_HOT_F32`]（**非微分演算**）: 座標展開なしで `row = idx / num_classes`・`c = idx % num_classes` だけで決まる。
+//! - REQ-8: 全カーネルで `idx < numel` を維持する（末尾ブロック対策。`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（4 カーネル共通。
 /// `kernels_reduce::REDUCE_BLOCK_DIM`・`kernels_elementwise::EW_BLOCK_DIM`

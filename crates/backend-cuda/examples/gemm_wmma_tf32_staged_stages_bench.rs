@@ -1,43 +1,29 @@
-//! TF32 opt-staged（cp.async 多段パイプライン）カーネルの段数
-//! （`stages`）スイープ計測バイナリ（イシュー #742）。
+//! TF32 opt-staged（cp.async 多段パイプライン）カーネルの段数（`stages`）スイープ計測バイナリ（#742）。
 //!
-//! `kernels_wmma_opt.rs::WMMA_TF32_STAGED_STAGES`（既定 3）は GB10 実機の
-//! occupancy 実測（ncu 16.6%）を踏まえて採否が未確定のまま固定されている。
-//! 既定ブロックタイル（block_m=block_n=64・k_tile=16）の static
-//! `__shared__` 宣言では 48KiB 上限（
-//! [`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）により stages<=3
-//! しか焼き込めないため、本 example は**計測専用の動的共有メモリ変種**
+//! `kernels_wmma_opt.rs::WMMA_TF32_STAGED_STAGES`（既定 3）は GB10 実機の occupancy 実測
+//! （ncu 16.6%）を踏まえても採否が未確定のまま固定されている（追跡は #742）。既定ブロックタイル
+//! （block_m=block_n=64・k_tile=16）の static `__shared__` は 48KiB 上限
+//! （[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]）により stages<=3 しか焼き込めないため、
+//! 本 example は**計測専用の動的共有メモリ変種**
 //! （`fandhe_ai_backend_cuda::diagnostics::render_wmma_tf32_staged_dyn`。
-//! `WMMA_TF32_STAGED_DYNAMIC_SMEM=1` の `#if` 分岐。opt-in 属性
-//! `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` で 48KiB を超える
-//! 割り当てを行う）を使い、stages 2..=10 を GB10 実測 optin 予算
-//! （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`。
-//! `device.rs::shared_memory_per_block_optin`）の範囲で計測する。
+//! `WMMA_TF32_STAGED_DYNAMIC_SMEM=1` の `#if` 分岐。opt-in 属性 `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` で
+//! 48KiB を超える割り当てを行う）で stages 2..=10 を GB10 実測 optin 予算
+//! （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`。`device.rs::shared_memory_per_block_optin`）の範囲で計測する。
 //!
-//! **本番経路（static・stages=3・`gemm.rs` の 3 段フォールバック選択）は
-//! 一切変更しない**。動的 SMEM 変種は `internal-diagnostics` feature
-//! （既定 off）配下でのみコンパイルされ、比較基準行として本番経路
-//! （[`CudaGemm::launch_wmma_tf32`]。staged 優先選択）も同条件で計測する。
+//! 本番経路（static・stages=3・`gemm.rs` の 3 段フォールバック選択）は変更しない。動的 SMEM 変種は
+//! `internal-diagnostics`（既定 off）配下でのみコンパイルされ、比較基準行として本番経路
+//! （[`CudaGemm::launch_wmma_tf32`]）も同条件で計測する。
 //!
-//! ## 実行手順
+//! CUDA／NVRTC 非搭載・cc<8.0・opt-in 予算未取得では理由を表示して正常終了する。段数ごとの
+//! コンパイル失敗・optin 超過・parity 不一致・計測中の起動失敗は SKIP／FAIL 表示して残りの段数を
+//! 継続する（動的 SMEM 変種側・static 比較基準側の双方。fail-closed だがスイープ全体は止めない設計で、
+//! `measure_dyn_staged`／`measure_production_wmma_tf32` が計測クロージャ内で最初の `CudaError` を捕捉して `Result` で返す）。
+//! 実測値・採否判断は `docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md`。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example gemm_wmma_tf32_staged_stages_bench \
 //!     --release --features internal-diagnostics
 //! ```
-//!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（cp.async 前提）・opt-in 予算
-//! 未取得環境では、理由を表示して正常終了する
-//! （`gemm_mma_swizzle_bench.rs` と同じ環境適応分岐）。段数ごとの
-//! コンパイル失敗・optin 予算超過・parity 不一致・計測中（ウォームアップ／
-//! 反復）の CUDA 起動失敗（動的 SMEM 変種側・static 比較基準側の双方）は
-//! 理由付きで SKIP／FAIL 表示し、残りの段数の計測は継続する（fail-closed
-//! だがスイープ全体は止めない設計。実装計画 §6「リスクと安全側の倒し方」。
-//! `measure_dyn_staged`／`measure_production_wmma_tf32` は計測クロージャ内で
-//! 最初の `CudaError` を捕捉し `Result` として返すことでこの契約を守る）。
-//!
-//! 実測値・SMEM/occupancy 試算・採否判断は
-//! `docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md` へ記録する。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -92,10 +78,9 @@ fn tflops(size: usize, secs: f64) -> f64 {
     flops / secs / 1e12
 }
 
-/// `bench_harness::Measurement`（所要時間の中央値/Q1/Q3）を TFLOPS へ
-/// 変換した計測結果（codex-review 指摘 #742 PR #759。CSV 出力から Q1/Q3 が
-/// 失われ `docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md:84`・`:138`
-/// の「中央値/Q1/Q3 を CSV 出力」契約を満たさない問題への対応）。
+/// `bench_harness::Measurement`（所要時間の中央値/Q1/Q3）を TFLOPS へ変換した計測結果
+/// （CSV 出力が `docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md:84`・`:138` の
+/// 「中央値/Q1/Q3 を CSV 出力」契約を満たすための型）。
 ///
 /// 所要時間は小さいほど高速（TFLOPS が高い）ため、時間の Q1（速い側）が
 /// TFLOPS の上限、Q3（遅い側）が TFLOPS の下限になる点に注意。
@@ -131,13 +116,11 @@ fn measure_dyn_staged(
     let (a_dev, b_dev) = gemm.upload_f32(&a, &b)?;
     let mut c_dev = gemm.alloc_output_f32(size as u32, size as u32)?;
 
-    // `bench_run` のクロージャは `FnMut()` （非 fallible）契約のため、ここで
-    // `.expect()` すると計測中（ウォームアップ／反復）の CUDA 起動失敗が
-    // そのまま panic してスイープ全体を落としてしまう（codex-review 指摘
-    // #742 PR #759）。呼び出し側は「起動失敗はこの段数・サイズの SKIP」
-    // という契約（本関数の戻り値 `Result<TflopsMeasurement, CudaError>`）を
-    // 持つため、最初の `CudaError` をここで捕捉し、計測終了後に `Err` として
-    // 返す（2 回目以降の呼び出しは無駄な起動を避けて no-op にする）。
+    // `bench_run` のクロージャは `FnMut()`（非 fallible）契約のため、ここで `.expect()` すると計測中
+    // （ウォームアップ／反復）の CUDA 起動失敗がそのまま panic してスイープ全体を落とす。呼び出し側は
+    // 「起動失敗はこの段数・サイズの SKIP」という契約（本関数の戻り値 `Result<TflopsMeasurement, CudaError>`）を
+    // 持つので、最初の `CudaError` をここで捕捉して計測終了後に `Err` として返す
+    // （2 回目以降の呼び出しは無駄な起動を避けて no-op にする）。
     let stream = device.stream();
     let mut first_err: Option<CudaError> = None;
     let measurement = bench_run(config, || {
@@ -173,8 +156,7 @@ fn measure_dyn_staged(
 /// 本番経路（static・3 段フォールバック選択。多くの場合 staged
 /// stages=3）の GPU 実行のみを計測する（比較基準行）。
 ///
-/// `measure_dyn_staged` と同じ契約（起動失敗は `Err` として呼び出し側の
-/// SKIP 処理へ委ねる。codex-review 指摘 #742 PR #759）に揃える。
+/// `measure_dyn_staged` と同じ契約（起動失敗は `Err` として呼び出し側の SKIP 処理へ委ねる）に揃える。
 fn measure_production_wmma_tf32(
     gemm: &CudaGemm,
     size: usize,
@@ -273,8 +255,7 @@ fn main() {
     let expected = cpu_reference_f32(&a_ref, &b_ref, CORRECTNESS_M, CORRECTNESS_N, CORRECTNESS_K);
 
     // 各サイズにつき dyn/static の中央値・Q1/Q3 TFLOPS を全て CSV へ出力する
-    // （codex-review 指摘 #742 PR #759。docs/perf/cuda-gemm-wmma-tf32-staged-
-    // stages-sweep.md:84・:138 の「中央値/Q1/Q3 を CSV 出力」契約）。
+    // （`docs/perf/cuda-gemm-wmma-tf32-staged-stages-sweep.md:84`・`:138` の「中央値/Q1/Q3 を CSV 出力」契約）。
     println!(
         "stages,smem_bytes,blocks_per_sm_limit,warps_per_sm_limit,{}",
         BENCH_SIZES
@@ -387,14 +368,11 @@ fn main() {
             let config = MeasurementConfig::default();
             let dyn_result = measure_dyn_staged(&compiled, &device, &gemm, size, &config);
             let static_result = measure_production_wmma_tf32(&gemm, size, &config);
-            // 起動失敗はいずれの側も「この段数・サイズの SKIP」として扱い
-            // 残りの段数の計測を継続する（実装計画 §6。codex-review 指摘
-            // #742 PR #759 で比較基準側も dyn 側と同じ Err 契約へ揃えた）。
+            // 起動失敗はいずれの側も「この段数・サイズの SKIP」として扱い、残りの段数の計測を継続する
+            // （比較基準側も dyn 側と同じ `Err` 契約）。
             match (dyn_result, static_result) {
                 (Ok(dyn_m), Ok(static_m)) => {
-                    // ratio は従来どおり中央値ベース（他段数・他サイズとの
-                    // 比較用の代表値。Q1/Q3 はレンジの参考情報として別列に
-                    // 出力する）。
+                    // ratio は中央値ベース（他段数・他サイズとの比較用の代表値。Q1/Q3 はレンジの参考として別列）。
                     let ratio = if static_m.median != 0.0 {
                         dyn_m.median / static_m.median
                     } else {

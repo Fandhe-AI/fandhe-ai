@@ -1,43 +1,23 @@
-//! f32 SIMT／TF32 mma.sync／3×TF32／（参考）WMMA TF32 の純カーネル時間
-//! 比較ハーネス（イシュー #1356）。
+//! f32 SIMT／TF32 mma.sync／3×TF32／（参考）WMMA TF32 の純カーネル時間比較ハーネス。
+//! `docs/perf/cuda-tensor-core-tolerance-tf32x3-gb10.md` §9 が要求する単発 TF32・FP32 厳密
+//! （`run_tiled_f32`）との比較を行う。計測境界は `gemm_mma_tf32_block_tile_bench.rs::
+//! measure_production` と同一（H2D／D2H は区間外、`launch_* + synchronize()` のみを計測）。
+//! 計測対象: `f32_simt`（[`CudaGemm::launch_tiled_f32`]。`select_tiled_f32_kernel` の形状条件付き classic／pipeline 選択を本番と同じロジックで通す）・
+//! `mma_tf32`（[`CudaMmaTf32Gemm::launch_tf32`]。単発 TF32 mma.sync）・`mma_tf32x3`（[`CudaMmaTf32x3Gemm::launch_tf32x3`]。
+//! 3×TF32 split-single 法）・`wmma_tf32`（参考。[`CudaGemm::launch_wmma_tf32`]）。
+//! TF32 mma.sync／3×TF32 は cp.async 16 バイト整列制約（`n % 4 == 0 && k % 4 == 0`）を持つため、
+//! 対象形状は整列形状のみ（`SHAPES` 参照。`wmma_tolerance_probe.rs::is_mma_aligned` と同じ判定基準）。cc 8.0 未満・driver／NVRTC 非搭載では経路ごとに
+//! 理由を表示して当該経路だけスキップする（`f32_simt` は cc 制約が無く必ず計測する）。
 //!
-//! `docs/perf/cuda-tensor-core-tolerance-tf32x3-gb10.md` §9「純カーネル
-//! 時間」が要求する「単発 TF32・FP32 厳密（`run_tiled_f32`）との比較」を
-//! 実施する。計測境界は `gemm_mma_tf32_block_tile_bench.rs::
-//! measure_production`（H2D／D2H を計測区間外に置き、`launch_* +
-//! synchronize()` のみを計測する契約）と同一にする。
-//!
-//! # 計測対象
-//!
-//! - `f32_simt`（[`CudaGemm::launch_tiled_f32`]。`select_tiled_f32_kernel`
-//!   の形状条件付き選択〈classic／pipeline〉を本番と同じロジックで通す）
-//! - `mma_tf32`（[`CudaMmaTf32Gemm::launch_tf32`]。単発 TF32 mma.sync）
-//! - `mma_tf32x3`（[`CudaMmaTf32x3Gemm::launch_tf32x3`]。3×TF32
-//!   split-single 法。#1355・#1356 本題）
-//! - `wmma_tf32`（参考。[`CudaGemm::launch_wmma_tf32`]。WMMA(TF32) 経路）
-//!
-//! TF32 mma.sync／3×TF32 の 2 経路は cp.async 16 バイト整列制約
-//! （`n % 4 == 0 && k % 4 == 0`）を持つため、対象形状は全て整列形状のみ
-//! とする（`SHAPES` 参照。`wmma_tolerance_probe.rs::is_mma_aligned` と
-//! 同じ判定基準）。
-//!
-//! # 実行手順
+//! 実行:
 //!
 //! ```sh
 //! cargo build -p fandhe-ai-backend-cuda --example gemm_tf32x3_kernel_time_bench --release
 //! ./target/release/examples/gemm_tf32x3_kernel_time_bench
 //! ```
 //!
-//! 「5 回計測の中央値」（`.claude/rules/coding-rust.md`）は本バイナリを
-//! 5 回プロセス起動することで満たす契約とする（`gemm_mma_tf32_block_tile_bench.rs`
-//! と同じ「1 プロセス起動 = 1 run」設計）。出力は `route,m,n,k,kernel,
-//! median_ms,q1_ms,q3_ms,tflops` の CSV 風テキスト行（1 行 1
-//! (route, shape)）で、集計スクリプトは
-//! `docs/perf/cuda-tensor-core-tolerance-tf32x3-gb10.md` に記載する。
-//!
-//! CUDA driver／NVRTC 非搭載・compute capability 8.0 未満の環境では、
-//! 経路ごとに理由を表示して当該経路のみスキップし、残りの経路の計測は
-//! 継続する（`f32_simt` は cc 制約がないため必ず計測する）。
+//! 「5 回計測の中央値」（`.claude/rules/coding-rust.md`）は 5 回プロセス起動で満たす。出力は
+//! `route,m,n,k,kernel,median_ms,q1_ms,q3_ms,tflops` の CSV 風行で、集計方法は上記 docs に記載する。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

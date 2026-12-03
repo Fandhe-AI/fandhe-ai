@@ -1,73 +1,23 @@
-//! CUDA GEMM reuse 計測境界（`scripts/bench/framework-compare` の
-//! `bench-fandhe --task gemm --mode reuse --phases`。イシュー #1182）の
-//! `matmul` 区間内訳を実測分解する診断テスト。
+//! CUDA GEMM reuse 計測境界（`scripts/bench/framework-compare` の `bench-fandhe --task gemm --mode reuse
+//! --phases`）の `matmul` 区間内訳を実測分解する診断テスト（#1182）。
 //!
-//! # 背景
-//!
-//! `#1142`（`docs/perf/cuda-gemm-candle-gate-remeasurement.md` §4.3・§8）
-//! は「reuse の計測境界に残る H2D／D2H／同期の固定費が candle 比を押し
-//! 下げている」と**推定**したまま確定していなかった。`bench-fandhe` の
-//! `gemm --mode reuse --phases`（イシュー #1182）は公開 API 呼び出し
-//! 境界（`matmul`／`to_tensor`／`host_copy`／`checksum`／`iter_total`）
-//! までしか分解できず、`matmul` 区間の内側（H2D→カーネル→D2H→同期）は
-//! fandhe-ai の公開 API では観測不能である（`run_f32_kernel`。
-//! `crates/backend-cuda/src/gemm.rs` 参照）。本ファイルはその内側を
-//! `crates/backend-cuda` の非公開 API へ直接アクセスして分解する。
-//!
-//! # 配置理由（`fresh_overhead_diag_tests.rs` と同型の判断）
-//!
-//! `context_cache::{cached_device, cached_gemm, cached_allocator}`
-//! （いずれも `pub(crate)`）・`CudaGemm::launch_tiled_f32_pooled`
-//! （`pub(crate)`。本イシューで新設）へ到達するため、integration test
-//! ではなく `lib.rs` の兄弟モジュールとして配置する。
-//!
-//! # `run_gemm_reuse` 1 反復との対応
-//!
-//! `crates/facade` の `Var::matmul` → `CudaBackendOps::gemm_fp32_strict`
-//! → `run_f32_kernel`（`gemm.rs`）の実体は毎反復
-//! `clone_htod(A)`・`clone_htod(B)`・プール `alloc_uninit_f32(C)`・
-//! `launch`・`readback`（`clone_dtoh` + `synchronize`）。本ファイルは
-//! この 1 反復を (a) H2D A・(b) H2D B・(c) C 確保（プール経由）・
-//! (d) カーネル投入・(e) カーネル専有時間（明示 `synchronize`）・
-//! (f) D2H（`clone_dtoh` + `synchronize`）・(g) ホストコピー（`to_vec`
-//! + f64 和）へ分解計測する。
-//!
-//! HEAD の `launch_tiled_f32`／`launch_tiled_f32_pooled` は #1013 以降
-//! **非同期投入**（完了待ちなし）契約であり、`fresh_overhead_diag_tests.rs`
-//! の「(d) launch+synchronize」ラベルはこの契約変更後 stale になっている
-//! （投入直後の `elapsed()` はカーネル完了を待たない）。本ファイルは
-//! カーネル投入（`launch_issue`）とカーネル専有時間（`kernel_wait`。
-//! 明示 `stream.synchronize()`）を別区間として分離し、この誤りを踏襲
-//! しない。
-//!
-//! # kernel 変種（select / classic）
-//!
-//! `CudaGemm::DiagTiledF32Kernel::{Select, Classic}` の 2 変種で計測する。
-//! `Select` は本番同一（`select_tiled_f32_kernel`。形状条件付き
-//! pipeline／classic 自動選択）、`Classic` は常に classic 固定
-//! （crates.io 公開版 `fandhe-ai =0.6.0` の `kernels.rs` に pipeline
-//! 分岐が無いための近似対応。`launch_tiled_f32_pooled` doc コメント
-//! 参照）。突合方針は `docs/perf/cuda-gemm-reuse-phase-breakdown.md` §5。
-//!
-//! # 実行時は必ず `--test-threads=1`（`fresh_overhead_diag_tests.rs` と
-//! 同じ理由: 同一 GPU 上での複数テストスレッド競合を避ける）
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096 で 1 変種あたり
-//! 約 (20 warmup + 20 測定) × 4096² × 4 bytes ≈ 2.7 GiB
-//! （`run_gemm_reuse` の reuse tape 蓄積と同型。README「`--mode
-//! fresh|reuse`」節の既存注記と同じオーダー）。デバイス側 `c_dev` は
-//! 反復末尾で drop しプールへ返却する（ホストのみキープアライブする）。
-//!
-//! # gating しない方針（`fresh_overhead_diag_tests.rs` と同じ理由）
-//!
-//! 本ファイルの `#[test]` は実行が成功すること（各フェーズが例外なく
-//! 完了すること）のみを検証条件とし、フェーズ間の大小関係・絶対値への
-//! `assert!` は行わない（環境揺らぎによる flaky 化防止。`out.len()`・
-//! 有限性・非ゼロ checksum の sanity assert のみ行う）。数値は
-//! `println!` に残し、`docs/perf/cuda-gemm-reuse-phase-breakdown.md`
-//! へ転記する一次情報とする。
+//! - 目的: `bench-fandhe` は公開 API 境界（`matmul`／`to_tensor`／`host_copy`／`checksum`／`iter_total`）
+//!   までしか分解できない。`matmul` の内側（H2D→カーネル→D2H→同期。`gemm.rs::run_f32_kernel`）を
+//!   非公開 API へ直接アクセスして分解し、reuse の固定費が candle 比を押し下げているという推定
+//!   （`docs/perf/cuda-gemm-candle-gate-remeasurement.md` §4.3・§8）を検証する。
+//! - 配置: `context_cache::{cached_device, cached_gemm, cached_allocator}` と
+//!   `CudaGemm::launch_tiled_f32_pooled`（いずれも `pub(crate)`）へ届くよう `lib.rs` の兄弟モジュールに置く
+//!   （`fresh_overhead_diag_tests.rs` と同型）。
+//! - 1 反復: clone_htod(A)・clone_htod(B)・プール alloc C・launch・readback を (a) H2D A・(b) H2D B・
+//!   (c) C 確保・(d) カーネル投入（`launch_issue`）・(e) カーネル専有時間（`kernel_wait`。明示 `synchronize`）・
+//!   (f) D2H・(g) ホストコピーに分解する。`launch_tiled_f32` 系は非同期投入なので、投入直後の
+//!   `elapsed()` はカーネル完了を待たない。
+//! - kernel 変種: `Select`（本番同一の `select_tiled_f32_kernel`）と `Classic`（常に classic。公開版
+//!   `fandhe-ai =0.6.0` に pipeline 分岐が無いための近似。突合は `docs/perf/cuda-gemm-reuse-phase-breakdown.md` §5）。
+//! - 実行は必ず `--test-threads=1`（同一 GPU 上のテストスレッド競合を避ける）。ホスト側キープアライブは
+//!   N=4096 で 1 変種あたり約 2.7 GiB。`c_dev` は反復末尾で drop しプールへ返す。
+//! - gating しない: `#[test]` は実行成功と sanity assert（`out.len()`・有限性・非ゼロ checksum）のみを
+//!   検証し、フェーズ間の大小・絶対値は assert しない（環境揺らぎによる flaky 防止）。
 
 use std::time::Instant;
 

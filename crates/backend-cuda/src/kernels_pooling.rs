@@ -1,62 +1,23 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool（2d。イシュー #1729・親 #1607・
-//! 設計 `docs/pooling-ops-design.md`）の CUDA C カーネルソース（NVRTC
-//! 実行時コンパイル用の静的文字列）。
+//! MaxPool／AvgPool／AdaptiveAvgPool（2d。設計 `docs/pooling-ops-design.md`）の CUDA C カーネルソース
+//! （NVRTC 用の静的文字列）。
 //!
-//! `pooling.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。`kernels_im2col.rs`／
-//! `kernels_constant_pad.rs` と同じ理由でソースを `nvcc` 事前
-//! コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA ヘッダを
-//! 一切要求しない。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! `pooling.rs` が定数を `nvrtc::compile_ptx` へ渡す。`kernels_im2col.rs` と同じく nvcc/CUDA ヘッダを
+//! ビルド時に要求しないよう文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。1d は `[N, C, 1, L]` へ
+//! reshape して 2d カーネルへ併合する（設計 doc §2）ため 1d 専用カーネルは無い。
 //!
-//! **本モジュールの位置づけ**: イシュー #1729 実装時点（2026-09-15）
-//! では兄弟イシュー #1728（CPU 実装。設計 doc §9 が指す共有基盤
-//! `fandhe_ai_tensor_core::backend_ops::BackendOps::max_pool2d`／
-//! `avg_pool2d`／`adaptive_avg_pool2d`・`Pool2dParams`・出力 shape
-//! 関数）が `main` に未マージだったため、本モジュール・`pooling.rs`
-//! はクレート内に閉じた forward カーネル実装のみを提供していた
-//! （`docs/pooling-ops-design.md` §15「実装記録（#1729）」に経緯を
-//! 記録）。`ops.rs::CudaBackendOps` への override 配線は #1728
-//! マージ後の追従イシューで完了済み（`pooling.rs` モジュール doc
-//! 参照）。
-//!
-//! 1d は `[N, C, 1, L]` へ reshape して 2d カーネルへ併合する
-//! （設計 doc §2）ため本モジュールに 1d 専用カーネルは無い。
-//!
-//! # 数値契約（`docs/pooling-ops-design.md` §5／§7・
-//! `.claude/rules/coding-rust.md`「正規化統計・勾配の長軸縮約」節）
-//!
-//! - [`MAX_POOL2D_F32`]: 窓内を row-major（`kh` 外側・`kw` 内側）で
-//!   走査し `v > best || (isnan(v) && !isnan(best))` の条件でのみ更新
-//!   する先勝ち決定的タイ規則・NaN 伝播（走査順で最初に現れた NaN の
-//!   索引を保持）。`best`／`best_idx` は `-INFINITY` 番兵ではなく最初の
-//!   有効タップで初期化する（`found` フラグ。設計 doc §3 の空窓拒否
-//!   検査が「すべての窓が少なくとも 1 つの有効タップを含む」ことを
-//!   前提として成立させる）。算術を一切含まない純粋な選択演算のため
-//!   `double` を使わず、ホスト参照実装（`pooling_model.rs`）と値・
-//!   索引とも **bit 完全一致**する。索引は (n, c) 平面内の flat 添字
-//!   `h * w_in + w`（padding 位置は勝者になり得ないため常に
-//!   `[0, h_in*w_in)` の範囲に収まる）。
-//! - [`AVG_POOL2D_F32`]／[`ADAPTIVE_AVG_POOL2D_F32`]: 窓内を row-major
-//!   固定順で `double` へ逐次加算し、`double` で除算してから最後に
-//!   1 回だけ `float` へ downcast する。ホスト参照実装の `f64` 逐次和・
-//!   1 回 downcast と **bit 完全一致**する。`AvgPool` の `dilation` は
-//!   設計 doc §3 のとおり常に `1` 固定のためカーネル引数に持たない。
-//!
-//! padding 位置（範囲外座標）は 3 カーネルともタップを完全に無視する
-//! （`MaxPool` の勝者になり得ない・`Avg` 系の合計へ加算しない。設計 doc
-//! §5／§7）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `if (idx < numel)` を維持する。添字演算はすべて `long long`
-//! （`kernels_im2col.rs` と同じ理由。`i32::MAX` 近傍でのオーバー
-//! フロー回避）。`in` への読み出しは常に `0 <= h < h_in && 0 <= w <
-//! w_in` を手動検査してから行う（padding 領域を範囲外読み出しせず
-//! スキップする）。境界チェックを維持したまま性能最適化を適用する
-//! 規約（`.claude/rules/coding-rust.md`）どおり、本カーネルは境界
-//! チェック省略による高速化を一切行わない。
+//! 数値契約（設計 doc §5／§7・`.claude/rules/coding-rust.md`「正規化統計・勾配の長軸縮約」節）:
+//! - [`MAX_POOL2D_F32`]: 窓内を row-major（`kh` 外側・`kw` 内側）で走査し、`v > best || (isnan(v) && !isnan(best))`
+//!   のときだけ更新する先勝ち決定的タイ規則・NaN 伝播（走査順で最初の NaN の索引を保持）。`best`／`best_idx` は
+//!   `-INFINITY` 番兵ではなく最初の有効タップで初期化する（`found` フラグ。設計 doc §3 の空窓拒否検査が
+//!   「全窓が有効タップを 1 つ以上含む」ことを保証する）。算術を含まない選択演算なので `double` を使わず、
+//!   ホスト参照実装（`pooling_model.rs`）と値・索引とも **bit 完全一致**。索引は (n, c) 平面内の flat 添字
+//!   `h * w_in + w`（padding 位置は勝者になり得ず常に `[0, h_in*w_in)`）。
+//! - [`AVG_POOL2D_F32`]／[`ADAPTIVE_AVG_POOL2D_F32`]: 窓内を row-major 固定順で `double` へ逐次加算し、`double` で
+//!   除算して最後に 1 回だけ `float` へ downcast する（ホスト参照実装の `f64` 逐次和と **bit 完全一致**）。
+//!   `AvgPool` の `dilation` は常に `1` 固定（設計 doc §3）なのでカーネル引数に持たない。
+//! - padding 位置（範囲外座標）は 3 カーネルともタップを無視する（`MaxPool` の勝者にならず `Avg` 系の合計へ加算しない）。
+//! - REQ-8: `if (idx < numel)` を維持し、添字演算はすべて `long long`（`i32::MAX` 近傍対策）。`in` の読み出しは
+//!   `0 <= h < h_in && 0 <= w < w_in` を手動検査してから行い、境界チェック省略による高速化はしない。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_im2col::
 /// IM2COL_BLOCK_DIM` と同じ値・同じ理由）。

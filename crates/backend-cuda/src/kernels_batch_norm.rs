@@ -1,65 +1,23 @@
-//! BatchNorm1d／2d 順伝播カーネル（NVRTC 実行時コンパイル用の静的
-//! 文字列。イシュー #1735・親 #1608）。
+//! BatchNorm1d／2d 順伝播カーネル（NVRTC 用の静的文字列）。設計は `docs/batch-norm-ops-design.md` §3.1
+//! 「CUDA（1 warp = 1 channel）が再現すべき契約」の逐語実装。
 //!
-//! `kernels_layer_norm.rs`（#1596）と同じ理由でソースを `nvcc`
-//! 事前コンパイルせず文字列のまま埋め込む（CUDA toolkit 非搭載環境
-//! でも `cargo build --workspace` が成立する契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! `kernels_layer_norm.rs` と同じく nvcc 事前コンパイルせず文字列のまま埋め込む
+//! （`.claude/rules/deps-policy.md`）。LayerNorm と同じ単純方針（SMEM 常駐・`float4` ベクトル化なし）だが、
+//! 縮約軸が `M = n*spatial`（チャネル方向・ストライドアクセス）である点が異なる。
 //!
-//! # 設計（`docs/batch-norm-ops-design.md` §3.1「CUDA（1 warp = 1
-//! channel）が再現すべき契約」の逐語実装）
-//!
-//! LayerNorm（`kernels_layer_norm.rs`）と同じ「persistent block・SMEM
-//! 常駐・`float4` ベクトル化は採用しない」単純方針だが、縮約軸が
-//! `hidden`（行方向）ではなく `M = n*spatial`（チャネル方向・ストライド
-//! アクセス）である点が異なる。
-//!
-//! - **`batch_norm_train_f32`**: **1 CTA = 1 warp（32 レーン）= 1
-//!   チャネル**、`grid_dim = c`（1 対 1 マッピング。persistent block
-//!   ではない）。パス 1（平均）→ パス 2（二パス分散）→ パス 3（書き
-//!   出し）の 3 段走査で `__shared__` メモリを一切使わない
-//!   （`kernels_layer_norm.rs` と同型）。チャネル `ch` の局所添字
-//!   `i in 0..M` は `batch = i/spatial`・`sp = i%spatial` へ分解し
-//!   実データ添字 `batch*(c*spatial) + ch*spatial + sp` へ写像する
-//!   （`backend-cpu::batch_norm::channel_index` の GPU 側複製）。
-//!   `mean`／`var`（biased ÷M）は lane 0 のみが書き出す
-//!   （`BatchNormTrainOutput::batch_mean`／`batch_var` 用）。
-//! - **`batch_norm_infer_f32`**: 統計を再計算しないため縮約が不要
-//!   （`grid-stride` の単純 elementwise。`block_dim = 256`）。要素
-//!   添字 `idx` からチャネル `ch = (idx/spatial) % c` を求め、`mean`／
-//!   `var`（呼び出し元が保持する running stats）をそのまま使う。
-//!
-//! `n`／`c`／`spatial`／`m`／`numel` はいずれも `i32::MAX` 以下
-//! （`batch_norm.rs::validate_batch_norm_launch` がホスト側で検証する。
-//! `kernels_layer_norm.rs` と同じ CUDA grid.x 上限の理由）。
-//!
-//! # 縮約精度契約（`.claude/rules/coding-rust.md`）
-//!
-//! 平均・分散とも `double` アキュムレータで蓄積する（`kernels_layer_
-//! norm.rs` と同じ `__shfl_xor_sync` の `double` 直接対応を利用した
-//! warp butterfly reduction。offset 16→8→4→2→1。CPU 側
-//! `backend-cpu::batch_norm::warp_reduce_f64` と同一の加算順序）。
-//! 二パス分散（`Σ(x−μ)²/M`。`E[x²]−μ²` は使わない）を採用する。
-//! `mean`／`rstd` を `double` のまま保持し、`x̂` を確定する直前の
-//! 1 回だけ `float` へ丸める（`kernels_layer_norm.rs` と同じ理由。
-//! `mean` の早期丸めが `x̂` を歪める問題の再発防止）。affine は `fmaf`
-//! で明示的に融合する（FMA 契約統一）。
-//!
-//! # REQ-8 境界検査
-//!
-//! `batch_norm_train_f32` は `if (ch >= c) return;`（grid 次元が `c`
-//! と厳密一致するため通常到達しないが `kernels_layer_norm.rs` と同じ
-//! fail-closed 方針で維持する）・ループ添字 `i < m` を手動ガードする。
-//! `batch_norm_infer_f32` は grid-stride ループの `idx < numel` を
-//! 手動ガードする。添字演算は `long long`（`n*c*spatial` の乗算
-//! オーバーフロー回避。`kernels_layer_norm.rs::row_base` と同じ対策）。
-//! `batch_norm_train_f32` の 3 本の縮約ループ自体のカウンタ `i` も
-//! `long long` とする（`m` は `i32::MAX` まで許容されるホスト側検証の
-//! ため、`int` のまま `i += 32` を続けると終端付近で符号付き
-//! オーバーフローし負の添字による範囲外アクセスへつながる。ループ
-//! 内部の添字計算〈`BN_IDX` マクロ〉はもともと `long long` キャスト
-//! 済みだったが、カウンタ自身の更新はそれとは独立の別脆弱性だった
-//! ため、カウンタの型ごと修正する）。
+//! - `batch_norm_train_f32`: 1 CTA = 1 warp（32 レーン）= 1 チャネル（`grid_dim = c` の 1 対 1 マッピング。persistent block ではない）。平均 → 二パス分散 →
+//!   書き出しの 3 段走査で `__shared__` を使わない。局所添字 `i in 0..M` は `batch = i/spatial`・
+//!   `sp = i%spatial` に分解し `batch*(c*spatial) + ch*spatial + sp` へ写像する。`mean`／`var`（biased ÷M）は lane 0 のみが書く。
+//! - `batch_norm_infer_f32`: 縮約不要（grid-stride の elementwise・`block_dim = 256`）。`ch = (idx/spatial) % c`
+//!   を求め、呼び出し元保持の running stats の `mean`／`var` をそのまま使う。
+//! - 上限: `n`／`c`／`spatial`／`m`／`numel` は `i32::MAX` 以下（`batch_norm.rs::validate_batch_norm_launch` が検証）。
+//! - 縮約精度（`.claude/rules/coding-rust.md`）: 平均・分散とも `double` アキュムレータで `__shfl_xor_sync` の
+//!   warp butterfly（offset 16→8→4→2→1。`backend-cpu::batch_norm::warp_reduce_f64` と同じ加算順序）。分散は
+//!   二パス（`E[x²]−μ²` は使わない）。`mean`／`rstd` は `double` のまま保持し `x̂` 確定直前の 1 回だけ `float` へ丸める。
+//!   affine は `fmaf` で明示的に融合する。
+//! - REQ-8: train は `if (ch >= c) return;`（通常到達しないが fail-closed で維持）とループ添字 `i < m`、infer は
+//!   `idx < numel` を手動ガードする。添字演算と train の縮約ループのカウンタ `i` は `long long`
+//!   （`m` が `i32::MAX` まで許されるため `int` の `i += 32` は終端付近で符号付きオーバーフローし負の添字になる）。
 
 /// BatchNorm1d／2d train モードカーネル（冒頭コメント参照）。
 ///

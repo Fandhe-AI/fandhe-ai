@@ -30,13 +30,9 @@ pub struct NllLayout {
     pub inner: usize,
 }
 
-/// オーバーフローに対する安全な `outer*num_classes*inner` 系の積を
-/// 求めるヘルパー（コーディング規約「本番経路 panic 禁止」に従い
-/// `checked_mul` で積算する。呼び出し元 `outer`/`num_classes`/`inner`
-/// は `ops.rs` が `input_shape`〈利用者から渡される任意の shape〉から
-/// 直接 `.iter().product()` するのではなく本関数系へ委譲することで、
-/// `usize` オーバーフロー時に（debug ビルドの乗算 panic ではなく）
-/// 型付きエラーを返す。PR #1850 codex-review P1 是正）。
+/// `outer*num_classes*inner` 系の積を `checked_mul` で求めるヘルパー（本番経路 panic 禁止規約）。
+/// 呼び出し元は利用者由来の `input_shape` を直接 `.iter().product()` せず本関数系へ委譲し、
+/// `usize` オーバーフロー時に（debug の乗算 panic ではなく）型付きエラーを返す。
 fn checked_product(factors: &[usize]) -> Option<usize> {
     factors
         .iter()
@@ -53,14 +49,10 @@ impl NllLayout {
     }
 }
 
-/// `n_samples`／`numel` を `outer`/`num_classes`/`inner` の `checked_mul`
-/// 積として求め、`usize` オーバーフローと `i32::MAX`（カーネル引数型）
-/// 超過の双方を型付きエラーへ変換する（`mse.rs::validate_mse_len` と
-/// 同じ理由。PR #1850 codex-review P1 是正: 従来の無検査乗算は
-/// `outer=usize::MAX` 等で debug ビルドの乗算 panic・release ビルドの
-/// 折り返し積を招いていた）。呼び出し元へ検証済みの
-/// `(n_samples, numel)` を返し、以降の再計算（無検査乗算の重複）を
-/// 避ける。
+/// `n_samples`／`numel` を `outer`/`num_classes`/`inner` の `checked_mul` 積として求め、`usize` オーバーフローと
+/// `i32::MAX`（カーネル引数型）超過の双方を型付きエラーへ変換する（`mse.rs::validate_mse_len` と同じ理由。
+/// 無検査乗算は `outer=usize::MAX` 等で debug の乗算 panic・release の折り返し積を招く）。
+/// 検証済みの `(n_samples, numel)` を返し、以降の再計算を避ける。
 pub(crate) fn validate_nll_layout(layout: NllLayout) -> Result<(usize, usize), CudaError> {
     let n_samples =
         layout
@@ -89,14 +81,10 @@ pub(crate) fn validate_nll_layout(layout: NllLayout) -> Result<(usize, usize), C
     Ok((n_samples, numel))
 }
 
-/// 起動直前に `input`／`targets` の実長を `layout` 由来の期待値と
-/// 突き合わせ、かつ `targets` の各値が `0 <= t < num_classes` を
-/// 満たすことを検証する（PR #1850 codex-review P0 是正 1・2:
-/// `Var::nll_loss` の検証は `CudaNll` を直接呼ぶ経路〈公開
-/// `BackendOps` 実装〉には及ばないため、この「公開起動 API」
-/// 自身がバッファ長・添字範囲を検証しない限り `targets[idx]` 経由の
-/// 範囲外読み書きを防げない。`input` が forward 専用のため `None` の
-/// ときは backward 呼び出しとして `input` 長検査を省略する）。
+/// 起動直前に `input`／`targets` の実長を `layout` 由来の期待値と突き合わせ、`targets` の各値が
+/// `0 <= t < num_classes` を満たすことを検証する。`Var::nll_loss` の検証は `CudaNll` を直接呼ぶ経路
+/// （公開 `BackendOps` 実装）には及ばず、この公開起動 API 自身が検証しないと `targets[idx]` 経由の
+/// 範囲外読み書きを防げない。`input` が forward 専用のため `None` のときは `input` 長検査を省略する。
 fn validate_nll_buffers(
     input: Option<&[f32]>,
     targets: &[i32],
@@ -197,17 +185,12 @@ impl CudaNll {
         context_cache::with_driver_call(self.ordinal, f)
     }
 
-    /// forward: `reduction(Σ_s −input[(o·C+t_s)·inner+i])`（サンプル
-    /// `s = o·inner+i`）。`input.len() == layout.numel()`／
-    /// `targets.len() == layout.n_samples()`／`targets` の各値が
-    /// `0 <= t < num_classes` であることは本関数自身が起動前に検証する
-    /// （`validate_nll_buffers`。PR #1850 codex-review P0 是正 1・2:
-    /// 本関数は公開 `BackendOps` 実装〈`ops.rs`〉から呼ばれるほか、
-    /// `CudaNll` を直接保持する呼び出し元からも到達しうる「公開起動
-    /// API」であり、`Var::nll_loss` 側の事前検証だけでは不変条件を
-    /// 保証できない）。`n_samples == 0` はカーネル起動を回避し `0.0`
-    /// を返す（`Mean`／`Sum` いずれも空和の契約。`backend-cpu::nll` と
-    /// 同じ）。
+    /// forward: `reduction(Σ_s −input[(o·C+t_s)·inner+i])`（サンプル `s = o·inner+i`）。
+    /// `input.len() == layout.numel()`／`targets.len() == layout.n_samples()`／`targets` の各値が
+    /// `0 <= t < num_classes` であることは本関数自身が起動前に検証する（`validate_nll_buffers`。
+    /// `CudaNll` を直接保持する呼び出し元からも到達しうる公開起動 API のため、`Var::nll_loss` 側の
+    /// 事前検証だけでは不変条件を保証できない）。`n_samples == 0` はカーネル起動を回避し `0.0` を返す
+    /// （`Mean`／`Sum` いずれも空和の契約。`backend-cpu::nll` と同じ）。
     pub fn run_nll_loss_f32(
         &self,
         input: &[f32],
@@ -353,10 +336,8 @@ impl CudaNll {
 mod tests {
     use super::*;
 
-    /// PR #1850 codex-review P0 是正 1 の回帰: `input`／`targets` の
-    /// 実長が `layout` 由来の期待値と一致しない場合、`CudaNll` を
-    /// 直接呼ぶ公開起動 API 自身が範囲外アクセス前に型付きエラーで
-    /// 拒否することを確認する（GPU 非依存。ホスト側検証のみ）。
+    /// `input`／`targets` の実長が `layout` 由来の期待値と一致しない場合、`CudaNll` を直接呼ぶ公開起動 API
+    /// 自身が範囲外アクセス前に型付きエラーで拒否することを確認する（GPU 非依存。ホスト側検証のみ）。
     #[test]
     fn validate_nll_buffers_rejects_input_length_mismatch() {
         let layout = NllLayout {
@@ -393,8 +374,7 @@ mod tests {
         );
     }
 
-    /// PR #1850 codex-review P0 是正 2 の回帰: `targets` の値が
-    /// `[0, num_classes)` の範囲外の場合、カーネル起動前に拒否する。
+    /// `targets` の値が `[0, num_classes)` の範囲外の場合、カーネル起動前に拒否する。
     #[test]
     fn validate_nll_buffers_rejects_out_of_range_target() {
         let layout = NllLayout {
@@ -431,8 +411,7 @@ mod tests {
         );
     }
 
-    /// PR #1850 codex-review P1 是正の回帰: `outer`/`num_classes`/
-    /// `inner` の `checked_mul` 積が `usize` をオーバーフローする場合、
+    /// `outer`/`num_classes`/`inner` の `checked_mul` 積が `usize` をオーバーフローする場合、
     /// debug ビルドの乗算 panic ではなく型付きエラーを返す。
     #[test]
     fn validate_nll_layout_rejects_n_samples_overflow() {

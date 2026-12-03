@@ -298,18 +298,13 @@ impl CudaLayerNorm {
 
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
-            // `w`／`b` が `None` の場合もカーネル引数としてポインタは
-            // 必要だが `has_weight`／`has_bias == 0` により論理的には
-            // デリファレンスされない。ただし `hidden` 要素すべてに対する
-            // `(has_weight != 0) ? w[i] : 1.0f` という warp 一様の三項式は
-            // nvcc が predicated load（`i` の全域で `w[i]` の読み出し自体は
-            // 無条件発行し、書き込みのみ述語化する）へコンパイルしうる
-            // ため、1 要素のダミーでは `hidden > 1` のとき境界外読み出しに
-            // なりうる（Cursor Bugbot 指摘）。Metal 側 `layer_norm.rs`
-            // （`MetalBuffer::alloc_zeroed_pooled(ctx, hidden)`）と同じ
-            // `hidden` 要素ゼロ初期化バッファへ揃える（`rmsnorm.rs::
-            // run_rmsnorm_f32_inner` の 1 要素ダミーは本 PR のスコープ外
-            // として別途記録する）。
+            // `w`／`b` が `None` でもカーネル引数としてポインタは要るが、`has_weight`／`has_bias == 0` により
+            // 論理的にはデリファレンスされない。ただし `(has_weight != 0) ? w[i] : 1.0f` という warp 一様の三項式は
+            // nvcc が predicated load（`w[i]` の読み出し自体は無条件発行し書き込みのみ述語化）へ
+            // コンパイルしうるため、1 要素のダミーでは `hidden > 1` のとき境界外読み出しになりうる。
+            // Metal 側 `layer_norm.rs`（`MetalBuffer::alloc_zeroed_pooled(ctx, hidden)`）と同じ
+            // `hidden` 要素ゼロ初期化バッファへ揃える（`rmsnorm.rs::run_rmsnorm_f32_inner` の 1 要素ダミーは
+            // 同じ問題を持つが未対応）。
             let (w_dev, has_weight) = match w {
                 Some(w_slice) => (self.stream.clone_htod(w_slice)?, 1i32),
                 None => (self.stream.alloc_zeros::<f32>(hidden)?, 0i32),
