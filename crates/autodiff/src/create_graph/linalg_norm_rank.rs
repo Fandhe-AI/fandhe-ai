@@ -1,39 +1,30 @@
 //! `MatrixNorm`（`Fro`・`One`・`Inf`・`Nuc`・`Spectral`）・`SlogdetSign`・`MatrixRank` の `create_graph` 対応
-//! （イシュー #3806・#3991・親 #3734・決定記録 `docs/autodiff-higher-order-grad-decision.md` §43・§66・§76）。
+//! （決定記録 `docs/autodiff-higher-order-grad-decision.md` §43・§66・§76）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査）・`replay_op`
-//! （公開メソッドへの自己再生）・`build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。
-//! 構造に積む Op は `supports_create_graph() == true` な Op（`Reshape`・`Contiguous`・`Div`・`Mul`・
-//! `Sum`・`Unsqueeze`・`BroadcastTo`・`Where`・`Sqrt`・定数葉）に限り、閉包性（§21.1(4)）を保つ。
+//! 親 [`super`] の `validate_ancestors`（入口検査）・`replay_op`（公開メソッドへの自己再生）・
+//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。構造に積む Op は `supports_create_graph() == true`
+//! （`Reshape`・`Contiguous`・`Div`・`Mul`・`Sum`・`Unsqueeze`・`BroadcastTo`・`Where`・`Sqrt`・定数葉）に限る（§21.1(4)）。
 //!
-//! **方式**
-//! - `SlogdetSign`・`MatrixRank`: 1 階 VJP が恒等ゼロ（`grad.rs`）なので、cgrad は入力 shape の
-//!   ゼロ定数（[`zero_cgrad`]）。`accumulate` を省かない（省くと `cg.grad` が `None` になり 1 階の
-//!   `Some(zeros)` と食い違う）。上流 `g` は非有限でも受理する（1 階が `g` によらずゼロなので bit 一致。
-//!   他族が非有限 `g` を拒否するのと逆の扱い）。`g.mul(0)` は `inf·0 = NaN` になるため使わない。
-//! - `MatrixNorm`（`Fro`）: 全要素を 1 レーンとする L2 と同型。`stat_varnorm` の L2 構造
-//!   （2 のべき乗スケール + `Sqrt` の入力側保護。`StatKind::MatrixFro`）を再利用し、値だけ 1 階と同じ
-//!   `eval::linalg::matrix_norm_vjp(Fro)` にする（V3 + S1）。
-//! - `MatrixNorm`（`One`・`Inf`）: 値は `matrix_norm_vjp` の結果（先勝ちのタイ・`sign(0) = 0`・
-//!   `g < 0` での `-0` まで 1 階と bit 一致）。構造は `g_b ⊙ S`（`S = matrix_norm_vjp(a, ord, 1)` の
-//!   符号定数。選択位置では ±1／0、他は 0）で、`A` に関する二階は 0、`g` を経由する分だけが残る
+//! - `SlogdetSign`・`MatrixRank`: 1 階 VJP が恒等ゼロ（`grad.rs`）なので、cgrad は入力 shape のゼロ定数
+//!   （[`zero_cgrad`]）。`accumulate` を省かない（省くと `cg.grad` が `None` になり 1 階の `Some(zeros)` と食い違う）。
+//!   上流 `g` は非有限でも受理する（1 階が `g` によらずゼロなので bit 一致。他族が非有限 `g` を拒否するのと逆）。`g.mul(0)` は `inf·0 = NaN` なので使わない。
+//! - `Fro`: 全要素を 1 レーンとする L2 と同型。`stat_varnorm` の L2 構造（2 のべき乗スケール + `Sqrt` の入力側保護。
+//!   `StatKind::MatrixFro`）を再利用し、値は 1 階と同じ `eval::linalg::matrix_norm_vjp(Fro)`（V3 + S1）。
+//! - `One`・`Inf`: 値は `matrix_norm_vjp` の結果（先勝ちのタイ・`sign(0) = 0`・`g < 0` での `-0` まで 1 階と bit 一致）。
+//!   構造は `g_b ⊙ S`（`S = matrix_norm_vjp(a, ord, 1)` の符号定数。選択位置では ±1／0、他は 0）で、`A` に関する二階は 0、`g` 経由の分だけが残る
 //!   （[`one_inf_cgrad`]）。上流 `g` に非有限要素があれば拒否する（`g·0` を NaN にしないため）。
-//! - `MatrixNorm`（`Nuc`・`Spectral`。#3991・§75 A1・§76）: 子テープ上の入力の写しに `Var::svd` を積み
-//!   （`SvdU`→`SvdS`→`SvdVh` の連続 push で push 順序契約を満たす）、構造は `g·(U Vh)`（`Nuc`）／
-//!   `g·(u₀ v₀ᵀ)`（`Spectral`）。`k` を経由する結合順で `m×m`・`n×n` を作らない。値は 1 階と同じ
-//!   `matrix_norm_vjp`（V3）。二階以降は §68 の SVD 基盤（`svd_vjp`）を通る。入口検査
-//!   （[`check_matrix_norm_svd`]）は §68 の `check_svd_triple` と同じ述語（空・σ == 0・縮退）を、
-//!   `Spectral` でも全ペアに当てる（二階の `svd_vjp` が全ペアで失敗するため。下位 σ のみの縮退も
-//!   保守的に拒否する）。
+//! - `Nuc`・`Spectral`（§75 A1・§76）: 子テープ上の入力の写しに `Var::svd` を積み（`SvdU`→`SvdS`→`SvdVh` の連続 push で push 順序契約を
+//!   満たす）、構造は `g·(U Vh)`（`Nuc`）／`g·(u₀ v₀ᵀ)`（`Spectral`）。`k` を経由する結合順で `m×m`・`n×n` を作らない。
+//!   値は 1 階と同じ `matrix_norm_vjp`（V3）。二階以降は §68 の SVD 基盤（`svd_vjp`）を通る。入口検査
+//!   （[`check_matrix_norm_svd`]）は §68 の `check_svd_triple` と同じ述語（空・σ == 0・縮退）を `Spectral` でも全ペアに当てる
+//!   （二階の `svd_vjp` が全ペアで失敗するため。下位 σ のみの縮退も保守的に拒否する）。
 //!
-//! **拒否条件**: `MatrixNorm` の入力に ±inf がある（NaN は伝播する。`stat_varnorm` の入口検査と共有）、
-//! `MatrixRank` で特異値が `rcond` の閾値付近にあり rank が f32 隣接値の範囲で一定でない
-//! （[`validate_matrix_rank`]。再生で rank が反転すると子テープの値が親と食い違うため）。
-//! 拒否は呼び出し側のロールバックで `child` を空へ戻す。
+//! **拒否条件**: `MatrixNorm` の入力に ±inf がある（NaN は伝播する。`stat_varnorm` の入口検査と共有）、`MatrixRank` で特異値が
+//! `rcond` の閾値付近にあり rank が f32 隣接値の範囲で一定でない（[`validate_matrix_rank`]。再生で rank が反転すると子テープの
+//! 値が親と食い違うため）。拒否は呼び出し側のロールバックで `child` を空へ戻す。
 //!
-//! 保証範囲: 受理した入力で `cg.grad` は 1 階と bit 一致（V3／ゼロ定数）し、二階と孫テープは有限差分と
-//! REQ-2 判定で一致する。GPU 実機（CUDA・Metal）はホストの `eval::linalg` へフォールバックするため
-//! CPU と同じ値になる想定だが、実機の値は未実測（Phase 10。#3857・#3859）。
+//! 保証範囲: 受理した入力で `cg.grad` は 1 階と bit 一致（V3／ゼロ定数）し、二階と孫テープは有限差分と REQ-2 判定で一致する。
+//! GPU 実機（CUDA・Metal）はホストの `eval::linalg` へフォールバックするため CPU と同じ値になる想定だが、実機の値は未実測（Phase 10。#3857・#3859）。
 
 use fandhe_ai_tensor_core::{MatrixNormOrd, Tensor};
 
