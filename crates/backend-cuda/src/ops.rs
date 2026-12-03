@@ -1663,20 +1663,13 @@ impl CudaBackendOps {
             }
         }
 
-        // フォールバック（NN・TT・分類不能形状・退化形状・転置カーネル
-        // 使用不能環境）: `Unsupported` を返さず常に正しい結果を書き込む
-        // （`gemm_fp32_strict`〈内部で自身の poison/世代検査・NT/TN 判定・
-        // repack 計上を完結する〉→ `CudaMemory::upload_into`〈H2D。
-        // `gemm_resident_lhs` のフォールバックと同型で新規 `DeviceBuffer`
-        // を escape させない〉）。
-        // all-or-nothing（トレイト契約: エラー時は weight・bias 両レンジとも
-        // 未変更）: 失敗しうる計算・検査（GEMM、bias のホスト縮約、書き込み
-        // レンジ検査）を **いずれの書き込みよりも前に** すべて済ませ、書き込み
-        // 段階には H2D のデバイス障害以外の失敗要因を残さない（PR #3464
-        // レビュー指摘）。bias（イシュー #3204）は非 NT/TN 経路でも
-        // `Ok(true)` を保つためホスト `f64` 逐次和
-        // （`autodiff::eval::reduce_bias_grad_rows` と同一契約。`k == 1` は
-        // 直接コピーで `-0.0` を保つ）で縮約する。
+        // フォールバック（NN・TT・分類不能形状・退化形状・転置カーネル使用不能環境）: `Unsupported` を返さず常に正しい結果を書き込む
+        // （`gemm_fp32_strict`〈内部で自身の poison/世代検査・NT/TN 判定・repack 計上を完結する〉
+        // → `CudaMemory::upload_into`〈H2D。`gemm_resident_lhs` のフォールバックと同型で新規 `DeviceBuffer` を escape させない〉）。
+        // all-or-nothing（トレイト契約: エラー時は weight・bias 両レンジとも未変更）: 失敗しうる計算・検査
+        // （GEMM、bias のホスト縮約、書き込みレンジ検査）を **いずれの書き込みよりも前に** すべて済ませ、
+        // 書き込み段階には H2D のデバイス障害以外の失敗要因を残さない。bias は非 NT/TN 経路でも `Ok(true)` を保つため
+        // ホスト `f64` 逐次和（`autodiff::eval::reduce_bias_grad_rows` と同一契約。`k == 1` は直接コピーで `-0.0` を保つ）で縮約する。
         let bias_contribution = match bias {
             Some((bias_offset, _)) => {
                 let b_owned = b.contiguous();
@@ -1727,36 +1720,25 @@ impl CudaBackendOps {
         Self { ordinal }
     }
 
-    /// `context_cache::cached_device` を経由してデバイスハンドルを取得
-    /// する（イシュー #929。プロセス内キャッシュのヒット時は
-    /// `CudaContext::new` を再実行しない）。driver 不在・初期化失敗は
-    /// `BackendError::CudaUnavailable` へ変換する（panic 回避ゲートは
-    /// `CudaDevice::new` 内部で完結する。`device.rs` 参照）。
+    /// `context_cache::cached_device` を経由してデバイスハンドルを取得する（プロセス内キャッシュのヒット時は
+    /// `CudaContext::new` を再実行しない）。driver 不在・初期化失敗は `BackendError::CudaUnavailable` へ変換する
+    /// （panic 回避ゲートは `CudaDevice::new` 内部で完結する。`device.rs` 参照）。
     ///
-    /// **poison 検査を経由しない**（codex-review P0 指摘・PR #1064 追補・
-    /// `ops.rs:147` 相当: `device_handle()` はキャッシュミス時に
-    /// `CudaDevice::new` を呼び実際に driver を操作するが、これを
-    /// `with_driver_call`（`begin_driver_call` によるポイズン検査を含む）
-    /// より前に呼ぶと、poison 済み ordinal でも拒否前に driver 操作が
-    /// 走ってしまい、その失敗も観測されない）。そのため本メソッドは
-    /// [`Self::memory_ops`]／[`Self::device_memory_pool_stats`] という
-    /// 「driver へは触れず `Option` で fail-safe に縮退する」経路専用に
-    /// 限定して使い、driver を実際に操作する演算（`gemm`／`elementwise`
-    /// 等）は [`Self::device_handle_raw`] を `with_driver_call` の
-    /// クロージャ内部から呼ぶ（poison 検査の後）。
+    /// **poison 検査を経由しない**: キャッシュミス時は `CudaDevice::new` で実際に driver を操作するため、
+    /// `with_driver_call`（`begin_driver_call` による poison 検査を含む）より前に呼ぶと、poison 済み ordinal でも
+    /// 拒否前に driver 操作が走り、その失敗も観測されない。そのため本メソッドは
+    /// [`Self::memory_ops`]／[`Self::device_memory_pool_stats`]（driver へ触れず `Option` で fail-safe に縮退する経路）
+    /// 専用とし、driver を操作する演算（`gemm`／`elementwise` 等）は [`Self::device_handle_raw`] を
+    /// `with_driver_call` のクロージャ内部（poison 検査の後）から呼ぶ。
     fn device_handle(&self) -> Result<Arc<CudaDevice>, BackendError> {
         self.device_handle_raw()
             .map_err(|e: CudaError| BackendError::CudaUnavailable(e.to_string()))
     }
 
-    /// `resources` から [`SegmentResource`] 列を導出する（イシュー
-    /// #1349）。`captured_segment_key`（capture 対象キーの新規発行）・
-    /// `run_captured_sgd_step_segment`（replay 直前の再検証。codex-review P0
-    /// 指摘対応）の双方が同じロジックを使う必要がある——**2 箇所で
-    /// アドレス導出ロジックが乖離すると、片方だけを見て再検証が
-    /// 「常に一致する」だけの無意味な処理へ形骸化しうる**ため、本関数へ
-    /// 一本化する。`numel == 0`（空バッファ）は `addr == 0` とする契約
-    /// （`SegmentResource` doc コメント参照）。
+    /// `resources` から [`SegmentResource`] 列を導出する。`captured_segment_key`（capture 対象キーの新規発行）と
+    /// `run_captured_sgd_step_segment`（replay 直前の再検証）が同じロジックを使う必要がある——
+    /// **2 箇所でアドレス導出が乖離すると、再検証が「常に一致する」だけの無意味な処理に形骸化しうる**ため本関数へ一本化する。
+    /// `numel == 0`（空バッファ）は `addr == 0` とする契約（`SegmentResource` doc 参照）。
     fn segment_resources_for(
         resources: &[&fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>],
         stream: &Arc<cudarc::driver::CudaStream>,
@@ -1797,16 +1779,12 @@ impl CudaBackendOps {
         Ok(segment_resources)
     }
 
-    /// [`Self::device_handle`] の `CudaError` 版。`with_driver_call` の
-    /// クロージャ内部（＝ `begin_driver_call` によるポイズン検査の後）から
-    /// 呼ぶことで、`CudaDevice::new`（キャッシュミス時の driver 初期化）
-    /// 自体も poison 検査・sticky エラー観測の対象に含める
-    /// （codex-review P0 指摘・PR #1064 追補）。
+    /// [`Self::device_handle`] の `CudaError` 版。`with_driver_call` のクロージャ内部（＝ `begin_driver_call` による
+    /// poison 検査の後）から呼ぶことで、`CudaDevice::new`（キャッシュミス時の driver 初期化）自体も
+    /// poison 検査・sticky エラー観測の対象に含める。
     ///
-    /// イシュー #1703 で `pub(crate)` へ緩和した（`crate::typed_f16`
-    /// の `TypedOps<f16>::gemm` が `Self::with_driver_call` の外側で
-    /// `context_cache::cached_gemm_auto` を構築するために呼ぶ。本ファイル
-    /// 内の他の呼び出し元・可視性の意味論は変更しない）。
+    /// `pub(crate)` なのは、`crate::typed_f16` の `TypedOps<f16>::gemm` が `Self::with_driver_call` の外側で
+    /// `context_cache::cached_gemm_auto` を構築するために呼ぶため。
     pub(crate) fn device_handle_raw(&self) -> Result<Arc<CudaDevice>, CudaError> {
         context_cache::cached_device(self.ordinal)
     }
@@ -1879,44 +1857,25 @@ impl CudaBackendOps {
         Tensor::new(out, &shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `BackendOps` の各公開メソッドが唯一の driver 呼び出し境界として
-    /// 使う共通ヘルパー（イシュー #1013 設計文書 §9 item 7・9。PR #1064
-    /// の Phase C 結線。`memory.rs::CudaMemory::with_driver_call` と同じ
-    /// 設計）。
+    /// `BackendOps` の各公開メソッドが唯一の driver 呼び出し境界として使う共通ヘルパー
+    /// （`memory.rs::CudaMemory::with_driver_call` と同じ設計。設計文書 §9 item 7・9）。
     ///
-    /// `context_cache::begin_driver_call` を演算入口で 1 回だけ呼び
-    /// （`resource_generations` には当該演算が読み書きするデバイス常駐
-    /// バッファ〈`DeviceBuffer`／`DeviceBufferView`〉の
-    /// [`fandhe_ai_tensor_core::buffer::DeviceBuffer::generation`] を渡す。
-    /// ホスト `Tensor` のみを読み書きする演算〈`gemm`／`add`／`relu` 等〉
-    /// には検査対象の既存デバイス常駐バッファがないため空スライスでよく、
-    /// これは検査を省略する fail-open ではなく「1 回の呼び出し内で
-    /// 完結し、跨ぐ世代が存在しない」ことに対応する）、`f` の内部で
-    /// `gemm.rs`／`elementwise.rs`／`softmax.rs`／`rmsnorm.rs`／`sgd.rs`
-    /// が行う 1 回以上の driver 呼び出しの結果（`?` で直結しているため
-    /// 呼び出し元まで伝播する `CudaError` は常に最初に失敗した 1 回を
-    /// 表す）を `observe_cuda_result` で観測し、sticky エラーなら
-    /// ordinal を poison する。
+    /// - 入口: `context_cache::begin_driver_call` を演算入口で 1 回だけ呼ぶ。`resource_generations` には当該演算が
+    ///   読み書きするデバイス常駐バッファ（`DeviceBuffer`／`DeviceBufferView`）の
+    ///   [`fandhe_ai_tensor_core::buffer::DeviceBuffer::generation`] を渡す。ホスト `Tensor` のみを扱う演算
+    ///   （`gemm`／`add`／`relu` 等）は検査対象がないため空スライスでよい（跨ぐ世代が存在しないだけで検査の省略ではない）。
+    /// - 観測: `f` 内部で `gemm.rs`／`elementwise.rs`／`softmax.rs`／`rmsnorm.rs`／`sgd.rs` が行う 1 回以上の
+    ///   driver 呼び出しの結果（`?` で直結するため、伝播する `CudaError` は最初に失敗した 1 回）を
+    ///   `observe_cuda_result` で観測し、sticky エラーなら ordinal を poison する。
+    /// - cold-cache 構築も同じ境界に含める: `context_cache::cached_gemm`／`cached_elementwise`／`cached_rmsnorm`／
+    ///   `cached_softmax`／`cached_sgd` はキャッシュミス時に NVRTC コンパイル・モジュールロードという実際の driver 呼び出しを行う。
+    ///   構築を境界の外で素通しに実行すると、構築中の sticky エラーが観測されず ordinal が poison されない fail-open になる
+    ///   （構築失敗はキャッシュされず毎回再試行されるため、観測なしで消費される窓が永久に残る）。
+    ///   各呼び出し元は `cached_*` 取得自体も本ヘルパーで包み（`f` に `context_cache::cached_gemm(&device)` 等を渡す）、
+    ///   `resource_generations` は続く実行部と同じ値を渡す（`begin_driver_call` は世代不一致以外に副作用を持たない）。
+    ///   構築用と実行用のトークンは別個に取得・解放する。
     ///
-    /// **cold-cache 構築も同じ境界に含める**（Cursor Bugbot 指摘・
-    /// PR #1064 追補）: `context_cache::cached_gemm`／`cached_elementwise`／
-    /// `cached_rmsnorm`／`cached_softmax`／`cached_sgd` はキャッシュミス時
-    /// （初回呼び出し、または将来 `invalidate` が新世代のコンテキストを
-    /// 再構築した直後）に NVRTC コンパイル・モジュールロードという実際の
-    /// driver 呼び出しを行う。この構築呼び出しを `with_driver_call` の
-    /// 外側（`device_handle()` 直後）で素通しに実行すると、構築中に
-    /// sticky エラーが発生しても観測されず ordinal が poison されない
-    /// まま fail-open になる（構築失敗自体はキャッシュされず毎回
-    /// 再試行されるため、poison されない限りこの経路は永久に「観測なしで
-    /// 消費される」窓になる）。各呼び出し元は `cached_*` 取得自体も
-    /// 本ヘルパーで包む（`f` に `context_cache::cached_gemm(&device)` 等を
-    /// 渡す）ことでこの窓を閉じる。`resource_generations` は続く実行部と
-    /// 同じ値を渡し（`begin_driver_call` は世代不一致以外の目的では
-    /// 副作用を持たないため二重に渡しても安全）、構築用のトークンと
-    /// 実行用のトークンは別個に取得・解放する。
-    ///
-    /// イシュー #1703 で `pub(crate)` へ緩和した（`crate::typed_f64`／
-    /// `crate::typed_f16` が同じ driver 呼び出し境界を再利用するため）。
+    /// `pub(crate)` なのは `crate::typed_f64`／`crate::typed_f16` が同じ driver 呼び出し境界を再利用するため。
     pub(crate) fn with_driver_call<T>(
         &self,
         resource_generations: &[u64],
@@ -2143,14 +2102,11 @@ impl CudaBackendOps {
         op: ScalarUnaryOp,
         a: &Tensor<f32>,
     ) -> Result<Tensor<f32>, BackendError> {
-        // 対応 kind 判定（CUDA デバイス取得・カーネルコンパイルより前に行う）。
-        // `kernels_scalar_op::unary_kernel_source` はソース文字列生成のみの
-        // 純関数（デバイス・NVRTC 非依存）で、未対応 kind では `None` を返す。
-        // ここで先に判定しないと、CUDA/NVRTC 利用不可環境で未対応 kind に対し
-        // 本来返すべき `Unsupported`（ホスト参照実装へフォールバックする契約。
-        // `fandhe_ai_autodiff::grad::scalar_unary_with_fallback` 参照）ではなく
-        // `CudaUnavailable` を返してしまい、フォールバック契約が後退する
-        // （codex-review 指摘・PR #1781）。
+        // 対応 kind 判定（CUDA デバイス取得・カーネルコンパイルより前に行う）。`kernels_scalar_op::unary_kernel_source` は
+        // ソース文字列生成のみの純関数（デバイス・NVRTC 非依存）で、未対応 kind では `None` を返す。
+        // 先に判定しないと、CUDA/NVRTC 利用不可環境で未対応 kind に対し返すべき `Unsupported`
+        // （ホスト参照実装へフォールバックする契約。`fandhe_ai_autodiff::grad::scalar_unary_with_fallback` 参照）ではなく
+        // `CudaUnavailable` を返し、フォールバック契約が崩れる。
         if crate::kernels_scalar_op::unary_kernel_source(op).is_none() {
             return Err(BackendError::Unsupported(format!(
                 "scalar_unary: CUDA template kernel not implemented for {op:?} \
@@ -2201,9 +2157,7 @@ impl CudaBackendOps {
         a: &Tensor<f32>,
         b: &Tensor<f32>,
     ) -> Result<Tensor<f32>, BackendError> {
-        // 対応 kind 判定を CUDA デバイス取得・カーネルコンパイルより前に行う
-        // 理由は `scalar_unary_dispatch` 冒頭コメントと同じ（codex-review
-        // 指摘・PR #1781）。
+        // 対応 kind 判定を CUDA デバイス取得・カーネルコンパイルより前に行う理由は `scalar_unary_dispatch` 冒頭コメントと同じ。
         if crate::kernels_scalar_op::binary_kernel_source(op).is_none() {
             return Err(BackendError::Unsupported(format!(
                 "scalar_binary: CUDA template kernel not implemented for {op:?} \
@@ -2355,15 +2309,10 @@ impl CudaBackendOps {
         leaves: &[&Tensor<f32>],
         hidden: usize,
     ) -> Result<Tensor<f32>, BackendError> {
-        // `match_rmsnorm_plan` は op 列・leaf 数・`row_fusion()` の形状
-        // のみを照合し、`FusionPlan::from_ops` が受理しうる任意の
-        // `dtype`（`FusionPlan` の DTO は現状 `DType` を素通しする。
-        // `plan.rs` §2.1 参照）を検査しない。カーネル起動前に
-        // `plan.dtype() == DType::F32` を明示検証しないと、例えば
-        // `DType::F64` のプランでも f32 CUDA カーネルとして実行されて
-        // しまう（`backend-cpu::fused_elementwise::run_fused_elementwise`
-        // が実施する同種の fail-closed 検証との不整合。codex-review
-        // 指摘・PR #706 レビュー）。
+        // `match_rmsnorm_plan` は op 列・leaf 数・`row_fusion()` の形状のみを照合し、`FusionPlan::from_ops` が受理しうる
+        // 任意の `dtype`（`FusionPlan` の DTO は `DType` を素通しする。`plan.rs` §2.1 参照）を検査しない。
+        // カーネル起動前に `plan.dtype() == DType::F32` を明示検証しないと `DType::F64` のプランでも f32 CUDA カーネルとして
+        // 実行されてしまう（`backend-cpu::fused_elementwise::run_fused_elementwise` の同種の fail-closed 検証と揃える）。
         if plan.dtype() != DType::F32 {
             return Err(BackendError::Unsupported(format!(
                 "CudaBackendOps::run_fused: unsupported dtype {:?} (canonical RMSNorm fusion \
@@ -2481,29 +2430,16 @@ pub(crate) enum GemmBiasActRoute {
     ComposedFallback,
 }
 
-/// [`crate::rmsnorm::CudaRmsNorm::new`]／[`crate::softmax::CudaSoftmax::new`] の初期化失敗を
-/// `BackendError` へ変換する（純関数。実機なしで単体テスト可能）。
+/// [`crate::rmsnorm::CudaRmsNorm::new`]／[`crate::softmax::CudaSoftmax::new`] の初期化失敗を `BackendError` へ変換する
+/// （純関数。実機なしで単体テスト可能）。`run_fused` の RMSNorm／softmax ルーティングで共用する。
 ///
-/// `CudaError::DriverUnavailable`／`NvrtcUnavailable` のみを環境不在
-/// （`BackendError::CudaUnavailable`。CUDA/NVRTC 非搭載環境での早期
-/// フォールバックを想定した variant）として扱う。それ以外
-/// （NVRTC コンパイルエラー・関数ロード失敗・デバイス属性負値検出の
-/// `InvalidKernelDescriptor` 等）を一律 `CudaUnavailable` に丸めると、
-/// CUDA/NVRTC が利用可能な環境でもカーネル実装側の回帰が「環境不在」に
-/// 化けて握りつぶされる（`tests/rmsnorm_parity.rs` の env-adaptive
-/// スモークテストは `CudaUnavailable` を無条件に成功扱いするため。
-/// codex-review 指摘・PR #706 レビュー）。よって環境不在の既知 variant
-/// 以外は `BackendError::KernelLaunchFailed` として実装回帰を検出できる
-/// ようにする（`memory.rs::map_cuda_error` と同じ variant 分岐方針。
-/// `#[non_exhaustive]` の `CudaError` に対する将来 variant 追加への
-/// フォールバックとして `KernelLaunchFailed` を wildcard の受け皿とする
-/// 点も揃える）。
-///
-/// イシュー #594: 判定ロジックは RMSNorm 固有ではなく `CudaError` の
-/// variant 分岐のみに依るため、`run_fused` の softmax ルーティング
-/// （[`crate::softmax::CudaSoftmax::new`] の初期化失敗変換）でもそのまま共用する（実装
-/// 計画 §3.4「初期化エラー変換は共通化」。旧名 `map_rmsnorm_init_error`
-/// から RMSNorm 専用でない名前へ改名した）。
+/// `CudaError::DriverUnavailable`／`NvrtcUnavailable` のみを環境不在（`BackendError::CudaUnavailable`。
+/// CUDA/NVRTC 非搭載環境での早期フォールバックを想定した variant）として扱う。それ以外（NVRTC コンパイルエラー・
+/// 関数ロード失敗・デバイス属性負値検出の `InvalidKernelDescriptor` 等）を一律 `CudaUnavailable` に丸めると、
+/// カーネル実装側の回帰が「環境不在」に化けて握りつぶされる（`tests/rmsnorm_parity.rs` の env-adaptive
+/// スモークテストは `CudaUnavailable` を無条件に成功扱いするため）。よって既知の環境不在 variant 以外は
+/// `BackendError::KernelLaunchFailed` として実装回帰を検出できるようにする（`memory.rs::map_cuda_error` と同じ方針。
+/// `#[non_exhaustive]` の `CudaError` に将来 variant が増えたときも `KernelLaunchFailed` を wildcard の受け皿とする）。
 fn map_fused_kernel_init_error(err: CudaError) -> BackendError {
     match err {
         CudaError::DriverUnavailable { detail } => BackendError::CudaUnavailable(detail),
@@ -2642,7 +2578,7 @@ fn train_chain_plan_fits_capture(ordinal: usize, plan: &TrainChainCapturePlan<'_
 fn train_chain_config_key(plan: &TrainChainCapturePlan<'_>, workspace_epoch: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    // GEMM 内部ワークスペースの grow 世代（焼き込まれたアドレスの寿命。#3260 codex P0）。
+    // GEMM 内部ワークスペースの grow 世代（焼き込まれたアドレスの寿命）。
     workspace_epoch.hash(&mut h);
     plan.x.shape().hash(&mut h);
     plan.y.shape().hash(&mut h);
@@ -2804,36 +2740,22 @@ enum ArgKind {
     Min,
 }
 
-/// `reduce::CudaReduce`／`reduce::reduce_axis_layout` が返す `CudaError`
-/// を `BackendError` へ写像する（イシュー #1584）。`CudaError::
-/// EmptyReduction` は `backend-cpu::reduction::ReduceError::
-/// EmptyReduction` と同一の `BackendError::KernelLaunchFailed` 文言
-/// （`"empty reduction for op \"{op}\""`）へ、`InvalidReduceShape`
-/// （起動前 `i32::MAX` 上限・`checked_mul` オーバーフロー検査の失敗。
-/// `ops.rs` 側の shape 検証〈`reduce_out_shape`〉を通過した入力からは
-/// 実質到達しない防御的経路）は `ShapeError::ElementCountOverflow` へ、
-/// それ以外は既存 [`map_cuda_error`] へ委譲する。`arg_reduce::
-/// CudaArgReduce`（イシュー #1948。`op: "argmax"`／`"argmin"`）もこの
-/// エラー写像をそのまま共用する（`CudaError::EmptyReduction` の `op`
-/// フィールドは呼び出し元が任意の文字列を渡せる汎用設計のため）。
+/// `reduce::CudaReduce`／`reduce::reduce_axis_layout` が返す `CudaError` を `BackendError` へ写像する。
+/// `CudaError::EmptyReduction` は `backend-cpu::reduction::ReduceError::EmptyReduction` と同一の
+/// `BackendError::KernelLaunchFailed` 文言（`"empty reduction for op \"{op}\""`）へ、`InvalidReduceShape`
+/// （起動前 `i32::MAX` 上限・`checked_mul` オーバーフロー検査の失敗。`reduce_out_shape` を通過した入力からは
+/// 実質到達しない防御的経路）は `ShapeError::ElementCountOverflow` へ、それ以外は既存 [`map_cuda_error`] へ委譲する。
+/// `arg_reduce::CudaArgReduce`（`op: "argmax"`／`"argmin"`）もこの写像を共用する
+/// （`CudaError::EmptyReduction` の `op` は呼び出し元が任意の文字列を渡せる汎用設計のため）。
 ///
-/// [`CudaError::ArgReduceSizeLimitExceeded`]（`arg_reduce.rs` 専用。
-/// 全要素／単一軸いずれの縮約でもカーネル引数 `int` 上限〈`i32::MAX`〉
-/// を超過した実在しうる巨大テンソルの入力。PR #2005 の Cursor Bugbot
-/// 指摘の是正）**のみ** [`BackendError::Unsupported`] へ写像し、
-/// `fandhe_ai_autodiff::grad::argext_with_fallback` のホスト
-/// フォールバック（`eval::argmax`／`argmin`）へ委ねる
-/// （`map_scan_error`／`map_batch_norm_error` と同じ設計判断:
-/// 「形状不正」〈`InvalidReduceShape`〉と「このカーネルでは非対応」
-/// 〈サイズ上限超過〉を別 variant で区別し、後者のみホスト
-/// フォールバックへ流す）。`reduce::CudaReduce`（`sum`／`max`／`min`）
-/// 側はこの variant を生成しないため、本関数で扱っても安全。
+/// [`CudaError::ArgReduceSizeLimitExceeded`]（`arg_reduce.rs` 専用。カーネル引数 `int` 上限〈`i32::MAX`〉を超える巨大テンソル）
+/// **のみ** [`BackendError::Unsupported`] へ写像し、`fandhe_ai_autodiff::grad::argext_with_fallback` の
+/// ホストフォールバック（`eval::argmax`／`argmin`）へ委ねる（`map_scan_error`／`map_batch_norm_error` と同じ設計判断:
+/// 「形状不正」〈`InvalidReduceShape`〉と「このカーネルでは非対応」〈サイズ上限超過〉を別 variant で区別し、
+/// 後者のみホストフォールバックへ流す）。`reduce::CudaReduce`（`sum`／`max`／`min`）はこの variant を生成しない。
 ///
-/// イシュー #2060 で `pub(crate)` へ緩和した（`crate::typed_f64` の
-/// `TypedOps<f64>::sum`／`max` 実装が `reduce::reduce_axis_layout`
-/// （dtype 非依存）と組み合わせて同じエラー写像を再利用するため。
-/// `device_handle_raw`／`with_driver_call`〈イシュー #1703〉と同型の
-/// 可視性緩和）。
+/// `pub(crate)` なのは、`crate::typed_f64` の `TypedOps<f64>::sum`／`max` が `reduce::reduce_axis_layout`
+/// （dtype 非依存）と組み合わせて同じ写像を再利用するため。
 pub(crate) fn map_reduce_error(err: CudaError) -> BackendError {
     match err {
         CudaError::EmptyReduction { op } => {
@@ -2864,20 +2786,14 @@ fn map_gather_scatter_error(err: CudaError) -> BackendError {
     }
 }
 
-/// `interpolate.rs::CudaInterpolate::run_nearest_f32` のエラーを
-/// `BackendOps::interpolate` の戻り値へ変換する（イシュー #1757）。
+/// `interpolate.rs::CudaInterpolate::run_nearest_f32` のエラーを `BackendOps::interpolate` の戻り値へ変換する。
 /// `map_gather_scatter_error` と同型の変換方針。
 ///
-/// `run_nearest_f32` は shape・ストライドの `i32` 収容検査を
-/// `gather_scatter.rs::{shape_to_i32, row_major_strides_i32}`
-/// （`CudaError::InvalidGatherScatterShape` を返す）へ委譲しているため
-/// （`interpolate.rs` モジュール doc 参照）、`InvalidInterpolateShape`
-/// だけでなく `InvalidGatherScatterShape` も同じ `ShapeMismatch` へ
-/// 変換する。この分岐が無いと dim／stride が `i32::MAX` を超える
-/// 入力が汎用 `map_cuda_error` 経由で `KernelLaunchFailed`（gather／
-/// scatter 由来の内部メッセージ付き）になり、呼び出し元の shape
-/// overflow ハンドリング（`ShapeMismatch` 判定）から漏れる
-/// （イシュー #1834 Cursor Bugbot 指摘の是正）。
+/// `run_nearest_f32` は shape・ストライドの `i32` 収容検査を `gather_scatter.rs::{shape_to_i32, row_major_strides_i32}`
+/// （`CudaError::InvalidGatherScatterShape` を返す）へ委譲するため（`interpolate.rs` モジュール doc 参照）、
+/// `InvalidInterpolateShape` だけでなく `InvalidGatherScatterShape` も同じ `ShapeMismatch` へ変換する。
+/// 無いと dim／stride が `i32::MAX` を超える入力が汎用 `map_cuda_error` 経由で `KernelLaunchFailed` になり、
+/// 呼び出し元の shape overflow ハンドリング（`ShapeMismatch` 判定）から漏れる。
 fn map_interpolate_error(err: CudaError) -> BackendError {
     match err {
         CudaError::InvalidInterpolateShape { .. } | CudaError::InvalidGatherScatterShape { .. } => {
@@ -3234,20 +3150,13 @@ fn map_scan_error(err: CudaError) -> BackendError {
     }
 }
 
-/// `sort.rs::CudaSort::run_sort_f32` のエラーを `BackendOps::sort`／
-/// `topk` の戻り値へ変換する（イシュー #1741）。`map_unique_error` と
-/// 同じ方針: [`CudaError::SortSizeLimitExceeded`]（バックエンド固有
-/// 上限超過）**のみ** `BackendError::Unsupported` へ写像し
-/// `Var::sort`／`Var::topk` のホストフォールバックへ委ねる。
-/// [`CudaError::InvalidSortShape`]（内部契約違反。呼び出し元の事前
-/// 検証を通過した入力からは実質到達しない防御的経路）は
-/// `ShapeError::ElementCountOverflow` へ、それ以外（driver 不在等）は
-/// 既存 [`map_cuda_error`] へ委譲する。[`CudaError::SortDimSizeTooLarge`]
-/// （`dim_size` が `i32::MAX` を超える）は `InvalidSortShape` とは別に
-/// `ShapeError::IndexRangeOverflow` へ写像する（PR #1844 codex-review
-/// 指摘の是正: CPU 参照実装 `backend-cpu::sort_topk` が同じ状況
-/// （軸内添字の `i32::try_from` 失敗）で返す variant とバックエンド間で
-/// 揃える。Metal 側 `ops.rs::map_sort_prepare_error` も同型に是正済み）。
+/// `sort.rs::CudaSort::run_sort_f32` のエラーを `BackendOps::sort`／`topk` の戻り値へ変換する。
+/// `map_unique_error` と同じ方針: [`CudaError::SortSizeLimitExceeded`]（バックエンド固有上限超過）**のみ**
+/// `BackendError::Unsupported` へ写像し `Var::sort`／`Var::topk` のホストフォールバックへ委ねる。
+/// [`CudaError::InvalidSortShape`]（内部契約違反。事前検証を通過した入力からは実質到達しない防御的経路）は
+/// `ShapeError::ElementCountOverflow` へ、それ以外（driver 不在等）は既存 [`map_cuda_error`] へ委譲する。
+/// [`CudaError::SortDimSizeTooLarge`]（`dim_size` が `i32::MAX` 超）は `InvalidSortShape` とは別に
+/// `ShapeError::IndexRangeOverflow` へ写像する（CPU 参照実装 `backend-cpu::sort_topk` が同じ状況で返す variant と揃える）。
 fn map_sort_error(err: CudaError) -> BackendError {
     match err {
         CudaError::SortSizeLimitExceeded { .. } => BackendError::Unsupported(err.to_string()),
@@ -3261,25 +3170,14 @@ fn map_sort_error(err: CudaError) -> BackendError {
     }
 }
 
-/// shape の要素数積を `checked_mul` の畳み込みで検査する（PR #1795
-/// codex-review 指摘の是正・イシュー #1777）。`Tensor::contiguous()`
-/// は内部で `is_contiguous()` → `numel()`（`shape.iter().product()`。
-/// 無検査の乗算）を呼ぶため、たとえば `shape=[0, 2, usize::MAX]` を
-/// `transpose(0, 2)` して得られる `[usize::MAX, 2, 0]`（最終的な要素数
-/// は 0 だが `usize::MAX * 2` の中間積で `usize` の範囲を超える）を
-/// `CudaBackendOps::gather`／`scatter` に渡すと、`overflow-checks` 有効
-/// ビルドで `numel()` 内の乗算が panic しうる（`gather_out_shape`／
-/// `scatter_out_shape` は出力 shape の要素数をチェックするだけで、
-/// `input`／`index`／`src` それぞれの実体化前 shape 自体はここまで
-/// 検査していない）。本関数を各 `.contiguous()` 呼び出しの直前で
-/// 呼び、オーバーフロー時は型付きエラー
-/// `ShapeError::ElementCountOverflow` を返す（本番経路で panic
-/// させない方針。`.claude/rules/coding-rust.md`）。
-/// `gather_scatter::checked_numel`（`pub(crate)` ではなく private の
-/// ため crate を跨いで共有できない）と同型の検査を複製する。
-/// イシュー #1751 で `pub(crate)` へ緩和した（`crate::cast` が同じ
-/// 要素数積オーバーフロー検査を再利用するため。可視性の意味論・
-/// 検査内容自体は変更しない）。
+/// shape の要素数積を `checked_mul` の畳み込みで検査する。`Tensor::contiguous()` は内部で `is_contiguous()` →
+/// `numel()`（`shape.iter().product()`。無検査の乗算）を呼ぶため、たとえば `shape=[0, 2, usize::MAX]` を
+/// `transpose(0, 2)` した `[usize::MAX, 2, 0]`（最終的な要素数は 0 だが中間積 `usize::MAX * 2` が `usize` を超える）を
+/// `CudaBackendOps::gather`／`scatter` に渡すと、`overflow-checks` 有効ビルドで `numel()` 内の乗算が panic しうる
+/// （`gather_out_shape`／`scatter_out_shape` は出力 shape の要素数しか検査しない）。
+/// 各 `.contiguous()` 呼び出しの直前で呼び、オーバーフロー時は `ShapeError::ElementCountOverflow` を返す
+/// （本番経路で panic させない方針。`.claude/rules/coding-rust.md`）。`gather_scatter::checked_numel`（private のため
+/// crate を跨いで共有できない）と同型の検査の複製で、`pub(crate)` なのは `crate::cast` が再利用するため。
 pub(crate) fn checked_shape_numel(shape: &[usize]) -> Result<usize, ShapeError> {
     shape
         .iter()
@@ -3287,24 +3185,14 @@ pub(crate) fn checked_shape_numel(shape: &[usize]) -> Result<usize, ShapeError> 
         .ok_or(ShapeError::ElementCountOverflow)
 }
 
-/// `checked_shape_numel` の要素数積検査に加え、要素型 `T` 換算の
-/// バイトサイズが `Vec` の allocation 上限（`isize::MAX` バイト）に
-/// 収まるかも検査する（`fandhe_ai_tensor_core::tensor::
-/// checked_numel_for::<T>` と同型の独立複製。同関数は `pub(crate)` で
-/// クレートを跨いで共有できないため。`checked_shape_numel` 単体は
-/// 要素数積が `usize` の範囲に収まるかしか見ないため、例えば `[1] を
-/// broadcast_to([1usize << 63])` した非 contiguous な巨大 view を
-/// `interpolate` で小さい `size` へ縮小したり `cast` へそのまま渡すと、
-/// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を呼ぶ）
-/// が `numel * size_of::<T>() > isize::MAX` で capacity overflow panic
-/// する（`checked_shape_numel` 自体は `1usize << 63` を usize
-/// オーバーフローと判定しないため通過してしまう）。本番経路 panic
-/// 禁止規約 `.claude/rules/coding-rust.md` に反するため、
-/// `.contiguous()` 呼び出し直前に本関数で確保前検査する（当初
-/// `interpolate` 限定〈イシュー #1834 Cursor Bugbot 指摘〉の
-/// `checked_f32_bytes` を、`cast`〈イシュー #1751〉の複数要素型
-/// 〈`f32`／`f64`／`i32`／`i64`／`bool`〉に対応するため型パラメータ
-/// `T` へ一般化した）。
+/// `checked_shape_numel` の要素数積検査に加え、要素型 `T` 換算のバイトサイズが `Vec` の allocation 上限
+/// （`isize::MAX` バイト）に収まるかも検査する（`fandhe_ai_tensor_core::tensor::checked_numel_for::<T>` と同型の
+/// 独立複製。同関数は `pub(crate)` でクレートを跨いで共有できないため）。
+/// `checked_shape_numel` は要素数積が `usize` に収まるかしか見ないため、例えば `[1]` を `broadcast_to([1usize << 63])`
+/// した非 contiguous な巨大 view を `interpolate` で小さい `size` へ縮小したり `cast` へ渡すと、`.contiguous()`
+/// （内部で無検査の `Vec::with_capacity(numel)`）が `numel * size_of::<T>() > isize::MAX` で capacity overflow panic する。
+/// 本番経路 panic 禁止規約（`.claude/rules/coding-rust.md`）のため、`.contiguous()` 直前に本関数で確保前検査する。
+/// `cast` の複数要素型（`f32`／`f64`／`i32`／`i64`／`bool`）に対応するため型パラメータ `T` を取る。
 pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<usize, ShapeError> {
     let numel = checked_shape_numel(shape)?;
     let elem_size = std::mem::size_of::<T>();
@@ -3322,7 +3210,7 @@ pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<usize, ShapeError>
 /// CrossEntropy backward の `scale` 検査（driver 非依存の純粋関数）。非有限（NaN・±inf）は
 /// `InvalidArgument`、有限値（負値・±0・非正規化数・`f32::MAX` を含む）は受理する。
 /// `cross_entropy_loss_backward_device_core` が既存の検査の後・driver 接触の前に呼ぶ
-/// （契約: `tensor-core::backend_ops`・所有者承認 2026-11-24・#4365）。
+/// （契約: `tensor-core::backend_ops`）。
 fn validate_cross_entropy_scale(scale: f32, what: &str) -> Result<(), BackendError> {
     if scale.is_finite() {
         Ok(())
@@ -5517,7 +5405,7 @@ impl CudaBackendOps {
             check_into_out(o, self.ordinal, logits.shape())?;
             generations.push(o.generation());
         }
-        // 契約（`tensor-core::backend_ops`。所有者承認 2026-11-24・#4365）: backward の `scale` は有限。
+        // 契約（`tensor-core::backend_ops`）: backward の `scale` は有限。
         // 既存の検査（device・形状・空形状・out 形状）のあと、driver 接触・encode の前に拒否する。
         validate_cross_entropy_scale(scale, what)?;
 
@@ -5797,13 +5685,10 @@ impl CudaBackendOps {
                     rhs: leaf.shape().to_vec(),
                 }));
             }
-            // `leaf.contiguous()` は非連続 Tensor（broadcast 由来等）に対し
-            // 内部で `Vec::with_capacity(numel)` を確保する。numel が usize に
-            // 収まっても必要バイト数が isize::MAX を超えると capacity overflow
-            // で panic しうるため（本番経路 panic 禁止規約違反）、`contiguous()`
-            // 呼び出し前に `checked_bytes_for::<f32>` で確保可能性を検証する
-            // （3673 行目付近の im2col 経路と同じパターン。codex-review 指摘
-            // PRRT_kwDOTuUCJc6lE7o4／PRRT_kwDOTuUCJc6lEzQv。イシュー #2085）。
+            // `leaf.contiguous()` は非連続 Tensor（broadcast 由来等）に対し内部で `Vec::with_capacity(numel)` を確保する。
+            // numel が usize に収まっても必要バイト数が isize::MAX を超えると capacity overflow で panic しうる
+            // （本番経路 panic 禁止規約違反）ため、`contiguous()` 呼び出し前に `checked_bytes_for::<f32>` で
+            // 確保可能性を検証する（im2col 経路と同じパターン）。
             checked_bytes_for::<f32>(leaf.shape()).map_err(BackendError::ShapeMismatch)?;
             leaf_slices.push(leaf.contiguous());
         }
@@ -5994,30 +5879,19 @@ impl BackendOps for CudaBackendOps {
         )
     }
 
-    /// 学習 step の update 区間（[`Self::sgd_step_device_tracked`]）を
-    /// CUDA Graph で capture・再利用できるかを判定する（イシュー #1349・
-    /// `docs/backend-cuda-graph-step-capture-design.md` §4.4）。
+    /// 学習 step の update 区間（[`Self::sgd_step_device_tracked`]）を CUDA Graph で capture・再利用できるかを判定する
+    /// （`docs/backend-cuda-graph-step-capture-design.md` §4.4）。
     ///
-    /// opt-in（`crate::graph::step_graph_enabled()`）OFF・現在のデバイスが
-    /// capture 可能なストリーム（`CudaDevice::is_capturable_stream`）で
-    /// 初期化されていない場合は `Ok(None)` を返し、呼び出し元は現行の
-    /// 直接実行経路へフォールバックする——ただし後者（opt-in ON だが
-    /// 対象デバイスが legacy stream のまま）は「opt-in を最初のデバイス
-    /// 初期化より後に有効化した」設定順序の誤りを示すため、
-    /// [`BackendError::Unsupported`] を返し fail-closed に顕在化させる
+    /// opt-in（`crate::graph::step_graph_enabled()`）OFF・現在のデバイスが capture 可能なストリーム
+    /// （`CudaDevice::is_capturable_stream`）で初期化されていない場合は `Ok(None)` を返し、呼び出し元は現行の直接実行経路へ
+    /// フォールバックする。ただし後者（opt-in ON だが対象が legacy stream のまま）は opt-in を最初のデバイス初期化より後に
+    /// 有効化した設定順序の誤りを示すため、[`BackendError::Unsupported`] を返し fail-closed に顕在化させる
     /// （design doc §4.7。opt-in OFF 時の `Ok(None)` と区別する）。
     ///
-    /// **driver 呼び出し境界（codex-review P0 指摘対応）**: 旧稿は
-    /// `Self::device_handle`（poison 検査を経由しない。`device_handle`
-    /// doc コメント参照）を driver 呼び出し境界より前に呼んでいたため、
-    /// poison・Retiring・別スレッド capture 中のいずれでも拒否される前に
-    /// `CudaDevice::new`（キャッシュミス時）や `segment_resources_for`
-    /// （`DevicePtr::device_ptr` によるイベント同期を伴いうる）が driver
-    /// を操作しうる fail-closed 契約違反があった。本実装は `resources`
-    /// の世代収集（host-only・driver 非接触）→
-    /// `context_cache::begin_driver_call`（poison／世代検査）→
-    /// `observe_cuda_result` で包んだ `Self::device_handle_raw` →
-    /// `segment_resources_for` の順に固定する。
+    /// **driver 呼び出し境界**: `resources` の世代収集（host-only・driver 非接触）→ `context_cache::begin_driver_call`
+    /// （poison／世代検査）→ `observe_cuda_result` で包んだ `Self::device_handle_raw` → `segment_resources_for` の順に固定する。
+    /// `Self::device_handle`（poison 検査を経由しない）を先に呼ぶと、poison・Retiring・別スレッド capture 中でも拒否される前に
+    /// `CudaDevice::new`（キャッシュミス時）や `segment_resources_for`（イベント同期を伴いうる）が driver を操作しうる。
     fn captured_segment_key(
         &self,
         resources: &[&fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>],
@@ -6026,14 +5900,10 @@ impl BackendOps for CudaBackendOps {
         if !crate::graph::step_graph_enabled() {
             return Ok(None);
         }
-        // codex-review P0 指摘対応（PR #1390 再修正）: `sgd_step_device`
-        // （通常経路）と同じ `Device::Cuda(self.ordinal)` 一致検査を
-        // driver に触れる前（host-only）に行う。この検査を欠くと、GPU 0
-        // の `CudaBackendOps` へ GPU 1 のバッファを渡して `SegmentKey` を
-        // 導出できてしまい、`run_captured_sgd_step_segment` 側の一致
-        // 検査（`key.resources` との比較）は「同じ誤った組」を渡せば
-        // 通過してしまうため防御にならない（`run_captured_sgd_step_segment`
-        // doc コメント「replay 直前の再検証」参照）。
+        // `sgd_step_device`（通常経路）と同じ `Device::Cuda(self.ordinal)` 一致検査を driver に触れる前（host-only）に行う。
+        // 欠くと、GPU 0 の `CudaBackendOps` へ GPU 1 のバッファを渡して `SegmentKey` を導出できてしまい、
+        // `run_captured_sgd_step_segment` 側の一致検査（`key.resources` との比較）は「同じ誤った組」を渡せば
+        // 通過するため防御にならない（同関数 doc「replay 直前の再検証」参照）。
         if resources
             .iter()
             .any(|b| b.device() != Device::Cuda(self.ordinal))
@@ -6070,38 +5940,18 @@ impl BackendOps for CudaBackendOps {
         }))
     }
 
-    /// [`Self::captured_segment_key`] が返した `key` に対応する SGD 更新
-    /// 区間を capture・再生する（イシュー #1349）。実体は
-    /// `crate::graph::run_captured_sgd_step_segment`（thread-local
-    /// graph キャッシュ・stream capture の手順は同モジュールのドキュ
-    /// メント参照）。
+    /// [`Self::captured_segment_key`] が返した `key` に対応する SGD 更新区間を capture・再生する。
+    /// 実体は `crate::graph::run_captured_sgd_step_segment`（thread-local graph キャッシュ・stream capture の手順は同モジュールの doc 参照）。
     ///
-    /// **任意クロージャの撤廃（codex-review P0 指摘対応）**: 旧稿の
-    /// `resources: &mut [&mut DeviceBuffer<f32>]` + 任意クロージャ
-    /// `body` という public 安全 API は、`body` が `resources` に
-    /// 含まれない外部バッファをクロージャキャプチャ経由で触れる抜け道を
-    /// 持っていた（トレイト doc コメント参照）。本メソッドは区間が
-    /// 触れる全リソース（`param`／`grad`／`velocity`）を直接引数として
-    /// 受け取り、クロージャは受け取らない。
-    ///
-    /// **driver 呼び出し境界（codex-review P0 指摘対応）**: `captured_
-    /// segment_key` と同じ理由で、`param`／`grad`／`velocity` の世代
-    /// 収集（host-only）→ `begin_driver_call` → `observe_cuda_result` で
-    /// 包んだ `device_handle_raw` → アドレス再検証、の順に固定する。
-    ///
-    /// **replay 直前の再検証（codex-review P0 指摘対応。`docs/backend-
-    /// cuda-graph-step-capture-design.md` §4.4 追記）**: `SegmentKey`
-    /// 自身はバッファの所有権・借用を保持しない値型のため、`param`／
-    /// `grad`／`velocity`（この呼び出しの間ライフタイムが保証される
-    /// 借用）から現在のアドレス集合を再計算し、`key.resources` と完全
-    /// 一致することを確認してから初めて `crate::graph::
-    /// run_captured_sgd_step_segment` へ委譲する。不一致（呼び出し元が
-    /// `key` を取得した [`Self::captured_segment_key`] 呼び出しと異なる
-    /// バッファを渡した契約違反、または `key` 自体が別ドメインの値）
-    /// なら、graph 機構の driver 呼び出し（capture・replay）に進まず
-    /// [`BackendError::InvalidArgument`] で拒否する（fail-closed。
-    /// 解放済み・別バッファへ再利用済みのアドレスを参照する古い graph を
-    /// 安全確認なしに再生する事態を防ぐ）。
+    /// - 引数: 区間が触れる全リソース（`param`／`grad`／`velocity`）を直接受け取り、任意クロージャは受け取らない
+    ///   （クロージャ経由で `resources` に含まれない外部バッファを触れる抜け道を作らないため。トレイト doc 参照）。
+    /// - driver 呼び出し境界: `captured_segment_key` と同じ理由で、`param`／`grad`／`velocity` の世代収集（host-only）
+    ///   → `begin_driver_call` → `observe_cuda_result` で包んだ `device_handle_raw` → アドレス再検証、の順に固定する。
+    /// - replay 直前の再検証（`docs/backend-cuda-graph-step-capture-design.md` §4.4）: `SegmentKey` は借用を保持しない値型のため、
+    ///   `param`／`grad`／`velocity` から現在のアドレス集合を再計算し、`key.resources` と完全一致してから
+    ///   `crate::graph::run_captured_sgd_step_segment` へ委譲する。不一致（[`Self::captured_segment_key`] 呼び出しと
+    ///   異なるバッファを渡した契約違反、または別ドメインの `key`）なら capture・replay に進まず
+    ///   [`BackendError::InvalidArgument`] で拒否する（fail-closed。解放済み・再利用済みアドレスを参照する古い graph を再生しない）。
     fn run_captured_sgd_step_segment(
         &self,
         key: SegmentKey,
@@ -6111,17 +5961,11 @@ impl BackendOps for CudaBackendOps {
         config: &fandhe_ai_tensor_core::SgdStepConfig,
         token: &fandhe_ai_tensor_core::DispatchFailureCell,
     ) -> Result<SegmentRun, BackendError> {
-        // codex-review P0 指摘対応（PR #1390 再修正）: `sgd_step_device`
-        // （通常経路）にある `Device::Cuda(self.ordinal)` 一致検査を
-        // driver に触れる前（host-only）に行う。この検査を欠くと、同一
-        // スレッドで GPU 0 の graph をキャッシュした `key` と、GPU 1 の
-        // `param`／`grad`／`velocity`（`Device::Cuda(1)`）を GPU 1 の
-        // `CudaBackendOps`（`self.ordinal == 1`）へ渡した際、世代番号が
-        // たまたま一致すれば下記の「replay 直前の再検証」（アドレス
-        // 一致検査）も通過してしまい、検査・エラー観測が GPU 1 に対して
-        // 行われる一方でキャッシュ済み graph は GPU 0 上で再生される
-        // ——GPU 0 の capture 排他・poison 機構を迂回する（design doc
-        // §4.4）。
+        // `sgd_step_device`（通常経路）にある `Device::Cuda(self.ordinal)` 一致検査を driver に触れる前（host-only）に行う。
+        // 欠くと、GPU 0 の graph をキャッシュした `key` と GPU 1 の `param`／`grad`／`velocity` を GPU 1 の
+        // `CudaBackendOps` へ渡したとき、世代番号が一致すれば下記の「replay 直前の再検証」（アドレス一致検査）も通過し、
+        // 検査・エラー観測は GPU 1 に対して行われる一方でキャッシュ済み graph は GPU 0 上で再生される
+        // ——GPU 0 の capture 排他・poison 機構を迂回する（design doc §4.4）。
         if param.device() != Device::Cuda(self.ordinal)
             || grad.device() != Device::Cuda(self.ordinal)
         {
@@ -6183,30 +6027,18 @@ impl BackendOps for CudaBackendOps {
         )
     }
 
-    /// 推論 forward チェーンを CUDA Graph へ capture し、2 回目以降は
-    /// graph launch 1 回で再生する opt-in 経路（イシュー #2115。学習 step
-    /// の update 区間 capture〈#1349〉とは別機構。実体は
-    /// `crate::graph::run_captured_linear_chain`）。
+    /// 推論 forward チェーンを CUDA Graph へ capture し、2 回目以降は graph launch 1 回で再生する opt-in 経路
+    /// （学習 step の update 区間 capture とは別機構。実体は `crate::graph::run_captured_linear_chain`）。
     ///
-    /// **`Ok(None)`（不適用）にする条件**: opt-in OFF（既定・
-    /// `crate::graph::infer_graph_enabled`）、`layers` 空、`input` が
-    /// rank≠2／`m == 0`、層の shape 連鎖・device・bias shape・活性化
-    /// （`None`／`Relu` 以外）・`k` 上限（`validate_tiled_k_bound`）の
-    /// いずれかが既存経路の受理条件を満たさない場合、対象デバイスが
-    /// capture 不能な legacy stream（opt-in の設定順序誤り・
-    /// `internal-diagnostics` ビルド）の場合。不適用の判定は既存の
-    /// 非 capture チェーンへ委ね、そちらが同じ入力に型付きエラーを返す。
-    /// `captured_segment_key` と違い不適用を `Err(Unsupported)` にしない
-    /// のは、チェーン側の `Unsupported` が tape 経路への全体
-    /// フォールバックを意味するため（設計文書決定 7）。
+    /// **`Ok(None)`（不適用）にする条件**: opt-in OFF（既定・`crate::graph::infer_graph_enabled`）、`layers` 空、`input` が rank≠2／`m == 0`、
+    /// 層の shape 連鎖・device・bias shape・活性化（`None`／`Relu` 以外）・`k` 上限（`validate_tiled_k_bound`）のいずれかが
+    /// 既存経路の受理条件を満たさない場合、対象デバイスが capture 不能な legacy stream（opt-in の設定順序誤り・`internal-diagnostics` ビルド）の場合。
+    /// 不適用の判定は既存の非 capture チェーンへ委ね、そちらが同じ入力に型付きエラーを返す。
+    /// `captured_segment_key` と違い不適用を `Err(Unsupported)` にしないのは、チェーン側の `Unsupported` が tape 経路への全体フォールバックを意味するため（設計文書決定 7）。
     ///
-    /// **driver 呼び出し境界**: `captured_segment_key` と同じ順序
-    /// （世代収集〈host-only〉→ `begin_driver_call` → 観測付き
-    /// `device_handle_raw` → アドレス導出）で `SegmentKey` を作り、その
-    /// トークンを drop してから graph 機構へ委譲する
-    /// （`begin_capture_session` の in_flight ドレイン契約）。key は毎回
-    /// この呼び出しの live 借用から計算するため、ヒットした graph が焼き
-    /// 込んだ weight/bias アドレスは現在生存しているバッファと一致する。
+    /// **driver 呼び出し境界**: `captured_segment_key` と同じ順序（世代収集〈host-only〉→ `begin_driver_call` → 観測付き `device_handle_raw` →
+    /// アドレス導出）で `SegmentKey` を作り、そのトークンを drop してから graph 機構へ委譲する（`begin_capture_session` の in_flight ドレイン契約）。
+    /// key は毎回この呼び出しの live 借用から計算するため、ヒットした graph が焼き込んだ weight/bias アドレスは現在生存しているバッファと一致する。
     fn linear_chain_forward_captured(
         &self,
         input: &Tensor<f32>,
@@ -6522,16 +6354,11 @@ impl BackendOps for CudaBackendOps {
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// [`fandhe_ai_tensor_core::BackendOps::gemm_fp32_strict`] のオーバー
-    /// ライド。`gemm`（精度モード分岐を持つ公開経路）を経由せず、
-    /// `gemm_fp32_strict_impl`（`crate::precision::gemm_precision()` を
-    /// 一切見ない FP32 厳密経路）へ直結する。`autodiff::grad` の VJP
-    /// （`matmul_vjp`・`Op::LinearResident` の `d_weight`）が `dyn
-    /// BackendOps` 経由で呼ぶ入口で、`Tf32`／`Tf32x3` いずれの opt-in
-    /// モードが有効な間も backward を暗黙に精度変更しない契約を保証する
-    /// （`crate::precision` モジュール冒頭コメントの「学習経路は本
-    /// モジュールのスコープ外」契約。codex-review 指摘・イシュー #1211・
-    /// PR #1223。3 モード化はイシュー #1355）。
+    /// [`fandhe_ai_tensor_core::BackendOps::gemm_fp32_strict`] のオーバーライド。`gemm`（精度モード分岐を持つ公開経路）を
+    /// 経由せず、`gemm_fp32_strict_impl`（`crate::precision::gemm_precision()` を見ない FP32 厳密経路）へ直結する。
+    /// `autodiff::grad` の VJP（`matmul_vjp`・`Op::LinearResident` の `d_weight`）が `dyn BackendOps` 経由で呼ぶ入口で、
+    /// `Tf32`／`Tf32x3` の opt-in モードが有効な間も backward を暗黙に精度変更しない契約を保証する
+    /// （`crate::precision` 冒頭の「学習経路は FP32」契約）。
     fn gemm_fp32_strict(
         &self,
         a: &Tensor<f32>,
@@ -6583,32 +6410,18 @@ impl BackendOps for CudaBackendOps {
         self.gemm_batched_fp32_strict_impl(a, b)
     }
 
-    /// [`fandhe_ai_tensor_core::BackendOps::gemm_fp32_strict_into`] の
-    /// CUDA オーバーライド（イシュー #1559・親 #1557〜#1558）。
-    /// `DeviceParamStore::fill_resident_weight_grad`（`Op::LinearResident`
-    /// の d_weight）が、結果をホストへ戻さず（D2H）呼び出し元の
-    /// `DeviceBuffer<f32>` へ直接書き込む（`gemm_fp32_strict_into_impl`
-    /// の doc コメント参照。NT/TN 経路は #1214 で追加済みの GPU 側 smem
-    /// 転置カーネルを再利用し、旧経路〈`gemm_fp32_strict` の D2H →
-    /// `DeviceParamStore::step` 内 `upload_into` の H2D〉の往復を解消
-    /// する）。実体は `gemm_fp32_strict_into_impl`。
+    /// [`fandhe_ai_tensor_core::BackendOps::gemm_fp32_strict_into`] の CUDA オーバーライド。
+    /// `DeviceParamStore::fill_resident_weight_grad`（`Op::LinearResident` の d_weight）が、結果をホストへ戻さず（D2H なし）
+    /// 呼び出し元の `DeviceBuffer<f32>` へ直接書き込む（`gemm_fp32_strict_into_impl` の doc 参照。NT/TN 経路は GPU 側 smem 転置カーネルを
+    /// 再利用し、`gemm_fp32_strict` の D2H → `DeviceParamStore::step` 内 `upload_into` の H2D の往復を解消する）。実体は `gemm_fp32_strict_into_impl`。
     ///
-    /// **`resident_grad_capability` との関係**: `backend-metal::ops::
-    /// MetalBackendOps::gemm_fp32_strict_into` の doc と同じ理由により、
-    /// 本メソッドは NN・TT・分類不能形状・退化形状を含め
-    /// `DeviceMismatch`／`InvalidArgument` 以外では失敗しないため、
-    /// `resident_grad_capability` は CUDA でも常に `Some(true)`
-    /// （または致命的なデバイスエラー）へ確定する（**例外**:
-    /// CUDA Graph capture 中〈本メソッドが `#[cfg(test)]` 外の呼び出しで
-    /// 現状到達しない区間。イシュー #1349 のスコープは update 区間限定
-    /// で backward〈本メソッドの呼び出し元〉は capture 対象外）は
-    /// `context_cache::is_capturing_on_current_thread` により
-    /// `BackendError::Unsupported` を返す——本メソッドは NT/TN 経路の
-    /// ホスト同期〈`stream.synchronize()`〉に加え、NN・TT・分類不能・
-    /// 退化形状のフォールバック〈`gemm_fp32_strict` → `run_tiled_f32`
-    /// 系〉も内部で D2H readback（ホスト同期）を伴うため、いずれの
-    /// 分岐も capture 不能。`gemm_fp32_strict_into_impl` doc コメント
-    /// 参照）。
+    /// **`resident_grad_capability` との関係**: `backend-metal::ops::MetalBackendOps::gemm_fp32_strict_into` の doc と同じ理由により、
+    /// 本メソッドは NN・TT・分類不能形状・退化形状を含め `DeviceMismatch`／`InvalidArgument` 以外では失敗しないため、
+    /// `resident_grad_capability` は CUDA でも常に `Some(true)`（または致命的なデバイスエラー）へ確定する。
+    /// **例外**: CUDA Graph capture 中は `context_cache::is_capturing_on_current_thread` により `BackendError::Unsupported` を返す
+    /// （NT/TN 経路のホスト同期〈`stream.synchronize()`〉に加え、NN・TT・分類不能・退化形状のフォールバック〈`gemm_fp32_strict` → `run_tiled_f32` 系〉も
+    /// 内部で D2H readback を伴うため、いずれの分岐も capture 不能。`gemm_fp32_strict_into_impl` の doc 参照）。
+    /// 現状、本メソッドの呼び出し元（backward）は capture 対象外（capture は update 区間限定）で、この区間には到達しない。
     fn gemm_fp32_strict_into(
         &self,
         a: &Tensor<f32>,
@@ -6757,28 +6570,17 @@ impl BackendOps for CudaBackendOps {
         self.gemm_resident_lhs_device_impl(w, b, b_layout)
     }
 
-    /// [`fandhe_ai_tensor_core::BackendOps::gemm_bias_act`] のデフォルト実装（非融合
-    /// `gemm` → `add` → `relu` 合成）を、GEMM epilogue に bias 加算・
-    /// activation を融合したカーネル
-    /// （[`crate::gemm::CudaGemm::run_tiled_bias_act_f32`]）へ差し替える
-    /// （イシュー #599・TASK-12.1f）。`backend-cpu::ops::CpuBackendOps` の
-    /// オーバーライドと同型の分岐（`gemm_bias_act_route` 参照）を採り、
-    /// `bias` が `None` またはブロードキャストの厳密一致形状 `[n]`
-    /// の場合にのみ融合カーネルを使う。それ以外（`[1]`・`[1, n]` 等の
-    /// ブロードキャスト可能だが `[n]` ちょうどでない shape）はデフォルト
-    /// 実装と同じ 3 段合成（`self.gemm_fp32_strict_impl` → `self.add` →
-    /// `self.relu`）へフォールバックする。`self.gemm`（TF32 opt-in 分岐
-    /// を持つ公開経路）ではなく `gemm_fp32_strict_impl` を使うのは、
-    /// `gemm_bias_act` が `crate::precision` モジュール冒頭コメントの
-    /// 契約どおり本イシュー（#1042）のスコープ外のまま常に FP32 で
-    /// 動作することを保証するため（codex-review 指摘。PR #1091）。
-    /// 両バックエンドは本イシュー時点で `add`／`relu`
-    /// が実装済みのため CPU と異なり `Unsupported` を透過しない
-    /// （モジュール冒頭コメント参照）。
+    /// [`fandhe_ai_tensor_core::BackendOps::gemm_bias_act`] のデフォルト実装（非融合 `gemm` → `add` → `relu` 合成）を、
+    /// GEMM epilogue に bias 加算・activation を融合したカーネル（[`crate::gemm::CudaGemm::run_tiled_bias_act_f32`]）へ差し替える。
+    /// `backend-cpu::ops::CpuBackendOps` と同型の分岐（`gemm_bias_act_route` 参照）で、`bias` が `None` か
+    /// ブロードキャストの厳密一致形状 `[n]` のときだけ融合カーネルを使う。それ以外（`[1]`・`[1, n]` 等）は
+    /// デフォルト実装と同じ 3 段合成（`self.gemm_fp32_strict_impl` → `self.add` → `self.relu`）へフォールバックする。
+    /// `self.gemm`（TF32 opt-in 分岐を持つ公開経路）ではなく `gemm_fp32_strict_impl` を使うのは、
+    /// `crate::precision` 冒頭の契約どおり `gemm_bias_act` を常に FP32 で動作させるため。
+    /// 両バックエンドは `add`／`relu` を実装済みのため、CPU と異なり `Unsupported` を透過しない（モジュール冒頭参照）。
     ///
-    /// フォールバック時も CPU 実装と同じ順序契約（GEMM 本体を実行する前に
-    /// `fandhe_ai_tensor_core::broadcast_shape` でブロードキャスト可否のみ先に検証。
-    /// REQ-8・OWASP A03）を保つ。
+    /// フォールバック時も CPU 実装と同じ順序契約（GEMM 本体の前に `fandhe_ai_tensor_core::broadcast_shape` で
+    /// ブロードキャスト可否のみ先に検証。REQ-8・OWASP A03）を保つ。
     fn gemm_bias_act(
         &self,
         a: &Tensor<f32>,
@@ -6933,35 +6735,21 @@ impl BackendOps for CudaBackendOps {
         self.gemm_resident_rhs_impl(a, w, bias, act_relu)
     }
 
-    /// `a`（デバイス常駐）・`w`（デバイス常駐）・`bias`（デバイス常駐・
-    /// 任意）から `y = act(a @ w + bias)` を、入力・出力いずれも
-    /// ホストへ実体化せずに計算する（イシュー #1216・`docs/inference-
-    /// forward-fixed-cost-design.md` §3.2「段階 B」）。[`Self::
-    /// gemm_resident_rhs_act`]（`a` を毎回 upload・結果を毎回 download）
-    /// と同じ融合カーネル（[`crate::gemm::CudaGemm::
-    /// launch_tiled_bias_act_f32_resident`]）を使うが、`a` も呼び出し元が
-    /// 既にデバイスへ置いた [`fandhe_ai_tensor_core::buffer::DeviceBuffer`] として受け取り、結果も
-    /// `DeviceBuffer` のまま返す点が異なる（`gemm_resident_rhs*` 系は
-    /// 「`w`／`bias` のみ常駐」・本メソッドは「`a`／`w`／`bias`／戻り値の
-    /// 全てが常駐」）。多層 MLP 推論チェーン
-    /// （`fandhe_ai_autodiff::optim::device_store` の呼び出し元）が本
-    /// メソッドを連鎖させることで、層間の D2H→H2D を発生させず最終
-    /// 出力の 1 回の `download` へ同期点を集約できる（trait 定義側の
-    /// doc comment・`tensor-core::backend_ops::BackendOps::
-    /// linear_forward_device` 参照）。
+    /// `a`（デバイス常駐）・`w`（デバイス常駐）・`bias`（デバイス常駐・任意）から `y = act(a @ w + bias)` を、入力・出力いずれも
+    /// ホストへ実体化せずに計算する（`docs/inference-forward-fixed-cost-design.md` §3.2「段階 B」）。
+    /// `Self::gemm_resident_rhs_act`（`a` を毎回 upload・結果を毎回 download）と同じ融合カーネル
+    /// （`crate::gemm::CudaGemm::launch_tiled_bias_act_f32_resident`）を使うが、`a` も既にデバイスにある
+    /// [`fandhe_ai_tensor_core::buffer::DeviceBuffer`] として受け取り、結果も `DeviceBuffer` のまま返す
+    /// （`gemm_resident_rhs*` 系は「`w`／`bias` のみ常駐」・本メソッドは「`a`／`w`／`bias`／戻り値の全てが常駐」）。
+    /// 多層 MLP 推論チェーン（`fandhe_ai_autodiff::optim::device_store`）が連鎖させることで、層間の D2H→H2D を発生させず
+    /// 最終出力の 1 回の `download` へ同期点を集約できる（trait 側の doc `tensor-core::backend_ops::BackendOps::linear_forward_device` 参照）。
     ///
-    /// **世代検査の対象に `a` を含む**: `gemm_resident_rhs*` は `a` を
-    /// 呼び出し内で毎回 upload するため世代検査の対象外だったが（同
-    /// ファイル `gemm_resident_rhs` doc 参照）、本メソッドの `a` は
-    /// 呼び出しを跨いで生存するデバイス常駐バッファであるため、`w`・
-    /// `bias` と同じく `resident_generations` へ含める。
+    /// **世代検査の対象に `a` を含む**: `gemm_resident_rhs*` は `a` を呼び出し内で毎回 upload するため世代検査の対象外だが、
+    /// 本メソッドの `a` は呼び出しを跨いで生存するデバイス常駐バッファなので、`w`・`bias` と同じく `resident_generations` へ含める。
     ///
-    /// **出力バッファの確保元**: 呼び出し元へ escape する戻り値のため
-    /// `CudaMemory::new(&device)`（呼び出し内で死ぬ一時 tracker）ではなく
-    /// `static_cuda_memory`（`memory_ops()` と同一インスタンス）の
-    /// `alloc_zeroed` を使う（REQ-14 の単一計測系列。`docs/device-
-    /// resident-update-design.md` §3.3d）。CPU 実装が `shared_cpu_memory()`
-    /// を使うのと同じ判断。
+    /// **出力バッファの確保元**: 呼び出し元へ escape する戻り値のため、呼び出し内で死ぬ一時 tracker の `CudaMemory::new(&device)` ではなく
+    /// `static_cuda_memory`（`memory_ops()` と同一インスタンス）の `alloc_zeroed` を使う
+    /// （REQ-14 の単一計測系列。`docs/device-resident-update-design.md` §3.3d。CPU 実装が `shared_cpu_memory()` を使うのと同じ判断）。
     fn linear_forward_device(
         &self,
         a: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -7958,13 +7746,9 @@ impl BackendOps for CudaBackendOps {
         }
         let r = b_shape[1];
         if p == 0 || r == 0 {
-            // 早期 return でも poison 状態は fail-closed に検査する
-            // （Cursor Bugbot 指摘・PR #1064 追補: 空入力の早期 return は
-            // driver へ触れないため、begin_driver_call の poison 検査を明示的に
-            // 経由しないと poison 済み ordinal でも「空 step」相当が黙って
-            // 成功してしまう）。世代も通常経路と同じ `w` の generation を
-            // 渡す（codex-review P1 指摘・PR #1064 追補: 空スライスの
-            // ままだと `invalidate` 後の旧世代 `w` ビューがこの分岐だけ
+            // 早期 return でも poison 状態は fail-closed に検査する（driver へ触れない早期 return で poison 検査を
+            // 経由しないと、poison 済み ordinal でも「空 step」相当が黙って成功する）。世代も通常経路と同じ `w` の
+            // generation を渡す（空スライスのままだと `invalidate` 後の旧世代 `w` ビューがこの分岐だけ
             // `StaleDeviceGeneration` を経由せず成功してしまう）。
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
@@ -7974,16 +7758,11 @@ impl BackendOps for CudaBackendOps {
             return Tensor::new(Vec::new(), &[p, r]).map_err(BackendError::ShapeMismatch);
         }
         if q == 0 {
-            // `w` の縮約次元（`out_features`。`Linear::new` は
-            // `out_features == 0` を許容する）が 0 の場合、GEMM の数学的
-            // 定義どおり結果は全 0（`gemm`／`run_tiled_f32` の `k == 0`
-            // 契約と同じ）。GPU 起動を回避してホスト側で直接構築する。
-            // 早期 return でも poison 状態は fail-closed に検査する
-            // （Cursor Bugbot 指摘・PR #1064 追補: 空入力の早期 return は
-            // driver へ触れないため、begin_driver_call の poison 検査を
-            // 明示的に経由しないと poison 済み ordinal でも「空 step」
-            // 相当が黙って成功してしまう）。世代も通常経路と同じ `w` の
-            // generation を渡す（codex-review P1 指摘・PR #1064 追補）。
+            // `w` の縮約次元（`out_features`。`Linear::new` は `out_features == 0` を許容する）が 0 の場合、
+            // GEMM の定義どおり結果は全 0（`gemm`／`run_tiled_f32` の `k == 0` 契約と同じ）。
+            // GPU 起動を回避してホスト側で直接構築する。早期 return でも poison 状態は fail-closed に検査する
+            // （driver へ触れない早期 return で poison 検査を経由しないと、poison 済み ordinal でも「空 step」が
+            // 黙って成功する）。世代も通常経路と同じ `w` の generation を渡す。
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
                 &[w.buffer().generation()],
@@ -8008,11 +7787,8 @@ impl BackendOps for CudaBackendOps {
             .sub(w.offset(), w.numel())
             .map_err(|e| BackendError::InvalidArgument(format!("gemm_resident_lhs: {e}")))?;
 
-        // `w` のみがデバイス常駐入力（`b` はこの呼び出し内で毎回
-        // アップロードし直すため世代を跨がない。イシュー #1013 設計文書
-        // §9 item 7）。`device_handle_raw`（キャッシュミス時の
-        // `CudaDevice::new`）自体も poison 検査・観測の対象に含める
-        // （codex-review P0 指摘・PR #1064 追補・`ops.rs:147` 相当）。
+        // `w` のみがデバイス常駐入力（`b` はこの呼び出し内で毎回アップロードし直すため世代を跨がない）。
+        // `device_handle_raw`（キャッシュミス時の `CudaDevice::new`）自体も poison 検査・観測の対象に含める。
         let device = self.with_driver_call(
             &[w.buffer().generation()],
             |e| BackendError::CudaUnavailable(e.to_string()),
@@ -8020,28 +7796,20 @@ impl BackendOps for CudaBackendOps {
         )?;
         let mem = CudaMemory::new(&device);
 
-        // キャッシュ構築（`cached_gemm`）自体の driver 呼び出し（NVRTC
-        // コンパイル・モジュールロード）も同じ観測対象とする（Cursor
-        // Bugbot 指摘・PR #1064 追補: cold-cache 構築中の sticky エラーが
-        // 観測なしで消費され fail-open になっていた）。NT 判定
-        // （イシュー #1214）に `transpose_smem_f32_available` が要るため
-        // `b` のアップロードより前に取得する。
+        // キャッシュ構築（`cached_gemm`）自体の driver 呼び出し（NVRTC コンパイル・モジュールロード）も
+        // 同じ観測対象とする（cold-cache 構築中の sticky エラーを観測なしで消費すると fail-open になる）。
+        // NT 判定に `transpose_smem_f32_available` が要るため `b` のアップロードより前に取得する。
         let gemm = self.with_driver_call(
             &[w.buffer().generation()],
             |e| BackendError::CudaUnavailable(e.to_string()),
             || context_cache::cached_gemm(&device),
         )?;
 
-        // イシュー #1214: `b`（`gᵀ` に相当）が dense な転置 view と判定
-        // できる場合、`MemoryOps::upload`（内部で `contiguous()` 実体化
-        // する）を経由せず転置元 storage を直接 H2D 転送し
-        // `launch_tiled_f32_resident_nt` へ渡す（`gemm_fp32_strict_impl`
-        // と同型の判定・fail-soft 方針。転置カーネル使用不能環境は
-        // 従来経路へフォールバックする）。`transpose_rows_fit_grid_y_limit(r)`
-        // は `launch_tiled_f32_resident_nt` 内の `transpose_to_pooled(
-        // bt_dev, r, q)` が構築する grid.y（`r.div_ceil(TRANSPOSE_TILE)`）
-        // の事前検査（イシュー #1214 codex-review 指摘。`gemm_fp32_strict_impl`
-        // の NT 分岐と同型）。超過する場合は従来経路へフォールバックする。
+        // `b`（`gᵀ` に相当）が dense な転置 view と判定できる場合、`MemoryOps::upload`（内部で `contiguous()` 実体化）
+        // を経由せず転置元 storage を直接 H2D 転送して `launch_tiled_f32_resident_nt` へ渡す
+        // （`gemm_fp32_strict_impl` と同型の判定・fail-soft 方針。転置カーネル使用不能環境は通常経路へフォールバック）。
+        // `transpose_rows_fit_grid_y_limit(r)` は `launch_tiled_f32_resident_nt` 内の `transpose_to_pooled(bt_dev, r, q)` が
+        // 構築する grid.y（`r.div_ceil(TRANSPOSE_TILE)`）の事前検査で、超過する場合も通常経路へフォールバックする。
         if gemm.transpose_smem_f32_available()
             && crate::transpose::transpose_rows_fit_grid_y_limit(r as u32)
             && let Some(bt) = dense_transposed_view(b)
@@ -8166,33 +7934,20 @@ impl BackendOps for CudaBackendOps {
         let out_shape = gather_out_shape(input.shape(), index.shape(), dim)
             .map_err(BackendError::ShapeMismatch)?;
 
-        // 出力が空（`out_shape` がいずれかの軸で 0）なら、`input`／
-        // `index` の shape に依らず結果は必ず空である。`dim` 軸は
-        // `gather_out_shape` の等値検査から除外されるため（呼び出し元が
-        // 繰り返し gather 用に index 側で自由に軸長を選べる契約）、
-        // `input.shape()` だけが `dim` 軸に巨大な値を持ち、かつ非 `dim`
-        // 軸のどこかが 0 という組合せ（例: transpose 由来の
-        // `[usize::MAX, 2, 0]`）が有効な入力として構築されうる——この
-        // とき `out_shape` 自身（`index.shape()` と同一）は `dim` 軸に
-        // 小さい値を選べるため素朴な積でもオーバーフローしない一方、
-        // 巨大な `input.shape()` へ後段の `checked_shape_numel`／
-        // `.contiguous()` を無条件適用すると誤って拒否・panic しうる
-        // （PR #1795 Cursor Bugbot 指摘）。空出力を先に確定させ、
-        // `input`／`index` の実体化（`.contiguous()`）自体を回避する
-        // ことでこの非対称を解消する（`out_shape` 自体が病的な場合は
-        // 実際に要素数積オーバーフローの恐れがあるため `Tensor::new` の
-        // 検査へ委ね、`ElementCountOverflow` を返す——CPU 側
-        // `backend-cpu::gather_scatter` の既存契約〈out_shape 由来の
-        // オーバーフローは拒否する〉と同じ扱い）。
+        // 出力が空（`out_shape` がいずれかの軸で 0）なら、`input`／`index` の shape に依らず結果は必ず空。
+        // `dim` 軸は `gather_out_shape` の等値検査から除外されるため、`input.shape()` だけが `dim` 軸に巨大な値を持ち
+        // 非 `dim` 軸のどこかが 0 という組合せ（例: transpose 由来の `[usize::MAX, 2, 0]`）が有効な入力になりうる。
+        // このとき `out_shape` 自身は `dim` 軸に小さい値を選べるのでオーバーフローしない一方、巨大な `input.shape()` へ
+        // 後段の `checked_shape_numel`／`.contiguous()` を無条件適用すると誤って拒否・panic しうる。
+        // 空出力を先に確定して実体化（`.contiguous()`）自体を回避する。`out_shape` 自体が病的な場合は
+        // `Tensor::new` の検査へ委ねて `ElementCountOverflow` を返す（`backend-cpu::gather_scatter` の既存契約と同じ）。
         if out_shape.contains(&0) {
             return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
         }
 
-        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に
-        // 各 shape の要素数積をオーバーフロー検査する（PR #1795
-        // codex-review 指摘の是正。上記 `checked_shape_numel` doc 参照）。
-        // 直上の早期リターンにより、ここへ到達する `input.shape()`／
-        // `index.shape()` はいずれも非 `dim` 軸に 0 を含まない
+        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に各 shape の要素数積を
+        // オーバーフロー検査する（上記 `checked_shape_numel` doc 参照）。直上の早期リターンにより、
+        // ここへ到達する `input.shape()`／`index.shape()` は非 `dim` 軸に 0 を含まない
         // （含めば `out_shape` にも同じ 0 が現れ早期リターン済みのため）。
         checked_shape_numel(input.shape()).map_err(BackendError::ShapeMismatch)?;
         checked_shape_numel(index.shape()).map_err(BackendError::ShapeMismatch)?;
@@ -8323,17 +8078,11 @@ impl BackendOps for CudaBackendOps {
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `BackendOps::col2im` の CUDA 実装（イシュー #1766）。
-    /// [`im2col_out_shape`] で `input_shape`／`params` から期待する
-    /// `d_col` 形状（`[N, G, Cin_g·kH·kW, Hout·Wout]`）を導出し、
-    /// `d_col.shape()` との完全一致を検査したうえで `input_shape`
-    /// （＝戻り値として確保する出力 shape）自体のバイトサイズも
-    /// `checked_bytes_for::<f32>` で検査してから `im2col::CudaIm2col::
-    /// run_col2im_f32` へ委譲する（`im2col` と同じ二重検査方針。
-    /// `backend-cpu::ops::CpuBackendOps::col2im` の PR #1862
-    /// codex-review 是正〈`input_shape` が `d_col` とは独立に任意の
-    /// 巨大値を指定できる攻撃面〉と同じ理由で、本メソッドも `d_col`
-    /// のサイズに依らず `input_shape` 自体を確保前検査する）。
+    /// `BackendOps::col2im` の CUDA 実装。[`im2col_out_shape`] で `input_shape`／`params` から期待する
+    /// `d_col` 形状（`[N, G, Cin_g·kH·kW, Hout·Wout]`）を導出して `d_col.shape()` との完全一致を検査し、
+    /// `input_shape`（戻り値として確保する出力 shape）自体のバイトサイズも `checked_bytes_for::<f32>` で検査してから
+    /// `im2col::CudaIm2col::run_col2im_f32` へ委譲する（`im2col` と同じ二重検査方針）。
+    /// `input_shape` は `d_col` とは独立に任意の巨大値を指定できる攻撃面のため、`d_col` のサイズに依らず確保前検査する。
     fn col2im(
         &self,
         d_col: &Tensor<f32>,
@@ -8394,9 +8143,8 @@ impl BackendOps for CudaBackendOps {
         let out_shape = scatter_out_shape(input.shape(), index.shape(), src.shape(), dim)
             .map_err(BackendError::ShapeMismatch)?;
 
-        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に
-        // 各 shape の要素数積をオーバーフロー検査する（PR #1795
-        // codex-review 指摘の是正。`checked_shape_numel` doc 参照）。
+        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に各 shape の要素数積を
+        // オーバーフロー検査する（`checked_shape_numel` doc 参照）。
         checked_shape_numel(input.shape()).map_err(BackendError::ShapeMismatch)?;
         checked_shape_numel(index.shape()).map_err(BackendError::ShapeMismatch)?;
         checked_shape_numel(src.shape()).map_err(BackendError::ShapeMismatch)?;
@@ -8478,14 +8226,10 @@ impl BackendOps for CudaBackendOps {
             return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
         }
 
-        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に
-        // 要素数積をオーバーフロー検査する（`gather`／`scatter` と
-        // 同じ理由）。加えて `interpolate` は巨大な `broadcast_to`
-        // view を小さい `size` へ縮小できてしまう（forward 契約は
-        // 出力 shape のみを検査する）ため、要素数積が `usize` に
-        // 収まっても `f32` 換算バイト数が `Vec` の確保上限を超える
-        // ケースを `checked_bytes_for::<f32>` で追加検査する（イシュー
-        // #1834 Cursor Bugbot 指摘）。
+        // `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に要素数積をオーバーフロー検査する
+        // （`gather`／`scatter` と同じ理由）。加えて `interpolate` は巨大な `broadcast_to` view を小さい `size` へ
+        // 縮小できる（forward 契約は出力 shape のみ検査）ため、要素数積が `usize` に収まっても
+        // `f32` 換算バイト数が `Vec` の確保上限を超えるケースを `checked_bytes_for::<f32>` で追加検査する。
         checked_bytes_for::<f32>(input.shape()).map_err(BackendError::ShapeMismatch)?;
 
         let input_owned = input.contiguous();
@@ -8576,12 +8320,9 @@ impl BackendOps for CudaBackendOps {
     /// （totalOrder ソート・`==` による重複判定）は
     /// `fandhe_ai_tensor_core::BackendOps::unique` doc を正とする。
     fn unique(&self, x: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
-        // `x.contiguous()`（非 contiguous 時は内部で `numel()` を使い
-        // `Vec::with_capacity` を確保する）を呼ぶ前に要素数積の
-        // オーバーフローを検査する（`gather`／`scatter` と同じ
-        // `checked_shape_numel` 適用方針。PR #1828 codex-review P1
-        // 是正: `checked_shape_numel` doc の `[usize::MAX, 2, 0]` 例と
-        // 同型の transpose 済み view が `unique` 経由でも到達しうる）。
+        // `x.contiguous()`（非 contiguous 時は内部で `numel()` を使い `Vec::with_capacity` を確保する）の前に
+        // 要素数積のオーバーフローを検査する（`gather`／`scatter` と同じ `checked_shape_numel` 適用方針。
+        // `checked_shape_numel` doc の `[usize::MAX, 2, 0]` 例と同型の transpose 済み view が `unique` にも到達しうる）。
         checked_shape_numel(x.shape()).map_err(BackendError::ShapeMismatch)?;
         let x_owned = x.contiguous();
         let x_slice = x_owned.as_slice().ok_or_else(|| {
@@ -8744,45 +8485,26 @@ impl BackendOps for CudaBackendOps {
         self.elementwise_unary(a, |ew, a_s| ew.run_tanh_f32(a_s))
     }
 
-    /// [`fandhe_ai_tensor_core::BackendOps::run_fused`] のデフォルト実装
-    /// （`Unsupported` fail-safe）を、canonical RMSNorm 融合プラン
-    /// （`x * rsqrt(sum(x^2))`。mean 化・eps・weight を含まない厳密形状）
-    /// 検出時に [`crate::rmsnorm::CudaRmsNorm`]（イシュー #592）へ、
-    /// canonical softmax 融合プラン（`exp(x - max(x)) / sum(exp(x -
-    /// max(x)))`。最終軸または全軸縮約の厳密形状）検出時に
-    /// [`crate::softmax::CudaSoftmax`]（イシュー #594）へルーティング
-    /// する。
+    /// [`fandhe_ai_tensor_core::BackendOps::run_fused`] のデフォルト実装（`Unsupported` fail-safe）を、
+    /// canonical RMSNorm 融合プラン（`x * rsqrt(sum(x^2))`。mean 化・eps・weight を含まない厳密形状）検出時に
+    /// [`crate::rmsnorm::CudaRmsNorm`] へ、canonical softmax 融合プラン（`exp(x - max(x)) / sum(exp(x - max(x)))`。
+    /// 最終軸または全軸縮約の厳密形状）検出時に [`crate::softmax::CudaSoftmax`] へルーティングする。
     ///
-    /// プラン一致判定は `match_rmsnorm_plan`／`match_softmax_plan`
-    /// （いずれも純関数。プランの op 列・leaf 数・`row_fusion()` の形状を
-    /// 厳密照合する）に委ねる。RMSNorm 判定を先に試し、一致しなければ
-    /// softmax 判定を試す（op 列長〈6 vs 8〉が異なるため両方に一致する
-    /// プランは存在しない）。どちらにも一致しないプラン
-    /// （elementwise-only・中間軸 softmax 等）は本オーバーライドの対象外
-    /// としてデフォルト実装（`Unsupported`）へ委ね、呼び出し元
-    /// （`fandhe_ai_autodiff::Tape` の実体化経路）の per-op フォールバックへ倒す
-    /// （`backend-cpu::fused_elementwise::run_fused_elementwise` の
-    /// allowlist 拒否方針と同じ fail-closed。`.claude/rules/security.md`
-    /// A08「判定の迂回経路を作らない」）。
+    /// プラン一致判定は `match_rmsnorm_plan`／`match_softmax_plan`（純関数。op 列・leaf 数・`row_fusion()` の形状を厳密照合）に委ねる。
+    /// RMSNorm 判定を先に試し、一致しなければ softmax 判定を試す（op 列長〈6 vs 8〉が異なるため両方に一致するプランは存在しない）。
+    /// どちらにも一致しないプラン（elementwise-only・中間軸 softmax 等）はデフォルト実装（`Unsupported`）へ委ね、
+    /// 呼び出し元（`fandhe_ai_autodiff::Tape` の実体化経路）の per-op フォールバックへ倒す
+    /// （`backend-cpu::fused_elementwise::run_fused_elementwise` の allowlist 拒否方針と同じ fail-closed。
+    /// `.claude/rules/security.md` A08「判定の迂回経路を作らない」）。
     ///
-    /// RMSNorm 一致時: プランの意味論 `x * rsqrt(sum(x^2))` に厳密一致
-    /// させるため `crate::rmsnorm::CudaRmsNorm::run_rmsnorm_f32_raw`
-    /// （`inv_n` を明示できる内部エントリ）を `inv_n = 1.0`・`eps = 0.0`・
-    /// `w = None`（`has_weight = 0`）で直接呼ぶ（`mean` 化・`eps` 加算・
-    /// `weight` 乗算を勝手に補わない。標準 RMSNorm 用の公開 API
-    /// [`crate::rmsnorm::CudaRmsNorm::run_rmsnorm_f32`] は `inv_n =
-    /// 1/hidden` を内部導出してしまうため canonical プランには使えない。
-    /// `rmsnorm.rs` ドキュメンテーションコメント参照）。`rows = 1` は
-    /// canonical プランが `axis: None`（全軸縮約）のみを受理する
-    /// （`match_rmsnorm_plan` 参照）ため、行方向融合ではなく単一行として
-    /// 扱う。
-    ///
-    /// softmax 一致時: プランの意味論 `exp(x - max(x)) / sum(...)` に
-    /// 厳密一致させるため `crate::softmax::CudaSoftmax::run_softmax_f32_raw`
-    /// を `scale = log2(e)` で直接呼ぶ（プランの `Exp` は自然指数だが
-    /// カーネルは `exp2(x*log2(e))` を計算する恒等式を用いる。数値的な
-    /// 一致判定は per-op 経路と丸めが異なるため REQ-2 複合判定に依る。
-    /// `softmax.rs` モジュール冒頭コメント「意味論注記」参照）。
+    /// - RMSNorm 一致時: プランの意味論 `x * rsqrt(sum(x^2))` に厳密一致させるため、`crate::rmsnorm::CudaRmsNorm::run_rmsnorm_f32_raw` を
+    ///   `inv_n = 1.0`・`eps = 0.0`・`w = None`（`has_weight = 0`）で直接呼ぶ（`mean` 化・`eps` 加算・`weight` 乗算を補わない。
+    ///   公開 API [`crate::rmsnorm::CudaRmsNorm::run_rmsnorm_f32`] は `inv_n = 1/hidden` を内部導出するため canonical プランには使えない。
+    ///   `rmsnorm.rs` の doc 参照）。canonical プランは `axis: None`（全軸縮約）のみなので、`rows = 1`（単一行）として扱う。
+    /// - softmax 一致時: プランの意味論 `exp(x - max(x)) / sum(...)` に厳密一致させるため、
+    ///   `crate::softmax::CudaSoftmax::run_softmax_f32_raw` を `scale = log2(e)` で直接呼ぶ（プランの `Exp` は自然指数だが、
+    ///   カーネルは `exp2(x*log2(e))` の恒等式を用いる。per-op 経路と丸めが異なるため数値一致判定は REQ-2 複合判定に依る。
+    ///   `softmax.rs` モジュール冒頭「意味論注記」参照）。
     fn run_fused(
         &self,
         plan: &FusionPlan,
@@ -9962,32 +9684,19 @@ impl BackendOps for CudaBackendOps {
         Tensor::new(out, x.shape()).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `BackendOps::max_pool2d` の CUDA 実装（イシュー #1729・
-    /// 追従イシュー。#1607 ツリー）。[`pool2d_out_shape`] で
-    /// `input.shape()`／`params` を再検査し、さらに `pooling::
-    /// check_max_index_range`（非公開）で `H·W <= i32::MAX`（索引は
-    /// `i32` のため）を検査してから `pooling::CudaPooling::
-    /// run_max_pool2d_f32` へ委譲する（`im2col` と同じ二重検査方針）。
-    /// `索引` テンソルの dtype は `i32` 固定
-    /// （`crate::pooling::CudaPooling::run_max_pool2d_f32` doc 参照）。
+    /// `BackendOps::max_pool2d` の CUDA 実装。[`pool2d_out_shape`] で `input.shape()`／`params` を再検査し、
+    /// `pooling::check_max_index_range`（非公開）で `H·W <= i32::MAX`（索引が `i32` のため）を検査してから
+    /// `pooling::CudaPooling::run_max_pool2d_f32` へ委譲する（`im2col` と同じ二重検査方針）。
+    /// 索引テンソルの dtype は `i32` 固定（`crate::pooling::CudaPooling::run_max_pool2d_f32` doc 参照）。
     ///
-    /// 索引範囲検査は出力が空（`out_shape.contains(&0)`）かどうかの
-    /// 早期 return より前に `input` の `H`／`W` を直接見て行う（`N=0`
-    /// でも `H·W` が `i32::MAX` 超なら拒否する契約を CPU・tape 経路と
-    /// 揃える。イシュー #2297）。`pooling::CudaPooling::
-    /// run_max_pool2d_f32` が内部で呼ぶカーネル API 層の
-    /// `validate_index_domain` はそのまま残り多層防御となる
-    /// （`pooling::check_max_index_range` doc 参照）。
+    /// 索引範囲検査は出力が空（`out_shape.contains(&0)`）の早期 return より前に `input` の `H`／`W` を直接見る
+    /// （`N=0` でも `H·W` が `i32::MAX` 超なら拒否する契約を CPU・tape 経路と揃える）。カーネル API 層の
+    /// `validate_index_domain` は多層防御として残る（`pooling::check_max_index_range` doc 参照）。
     ///
-    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を
-    /// 呼ぶ）呼び出し前に `checked_bytes_for::<f32>` で確保前検査する
-    /// （`checked_shape_numel` 単体は要素数積が `usize` の範囲に収まる
-    /// かしか見ず `Vec` の `isize::MAX` バイト上限を検査しないため、
-    /// 単一要素を `[1,1,1usize<<61,1]` へ `broadcast_to` した入力へ
-    /// `kernel=stride=[1usize<<61,1]` を渡すと出力形状・要素数検証を
-    /// 通過し `.contiguous()` が capacity overflow panic しうる。
-    /// codex-review 指摘の是正・PR #1888。`checked_bytes_for` doc
-    /// 参照）。
+    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)`）の前に `checked_bytes_for::<f32>` で確保前検査する。
+    /// `checked_shape_numel` は要素数積しか見ず `Vec` の `isize::MAX` バイト上限を検査しないため、
+    /// `[1,1,1usize<<61,1]` へ `broadcast_to` した入力に `kernel=stride=[1usize<<61,1]` を渡すと
+    /// `.contiguous()` が capacity overflow panic しうる（`checked_bytes_for` doc 参照）。
     fn max_pool2d(
         &self,
         input: &Tensor<f32>,
@@ -10166,33 +9875,16 @@ impl BackendOps for CudaBackendOps {
     ) -> Result<DeviceBuffer<f32>, BackendError> {
         self.max_pool2d_device_core(input, Some(g), params)
     }
-    /// `BackendOps::avg_pool2d` の CUDA 実装（イシュー #1729・
-    /// 追従イシュー）。[`pool2d_out_shape`] で `input.shape()`／
-    /// `params` を再検査してから `pooling::CudaPooling::
-    /// run_avg_pool2d_f32` へ委譲する。
+    /// `BackendOps::avg_pool2d` の CUDA 実装。[`pool2d_out_shape`] で `input.shape()`／`params` を再検査してから
+    /// `pooling::CudaPooling::run_avg_pool2d_f32` へ委譲する。
     ///
-    /// **`dilation != [1, 1]` は起動前に `Unsupported` を返す**
-    /// （codex-review 指摘・PR #1888）: `pooling::CudaPooling::
-    /// run_avg_pool2d_f32`（延いては `kernels_pooling::
-    /// AVG_POOL2D_F32`）は `dilation` を引数に持たない構造で常に
-    /// `dilation=[1, 1]` として計算する（`kernels_pooling.rs` モジュール
-    /// doc「`AvgPool` の `dilation` は設計 doc §3 のとおり常に `1`
-    /// 固定のためカーネル引数に持たない」）。一方 `BackendOps::
-    /// avg_pool2d` は `Pool2dParams` を通じ任意の `dilation` を受理
-    /// できる一般 API であり、`out_shape` 自体は
-    /// [`pool2d_out_shape`] が `dilation` を正しく織り込んで計算する
-    /// （CPU 参照実装 `backend-cpu::pooling::avg_pool2d` は任意の
-    /// `dilation` で正しく動作する一般実装）。両者の乖離を放置すると
-    /// `dilation != [1, 1]` の呼び出しに対し CUDA が誤った数値
-    /// （またはたまたま一致する `out_shape` の下で誤った値）を返しうる
-    /// ため、カーネル側を拡張する代わりに fail-closed に
-    /// `Unsupported` へ落としホスト参照実装（`eval::avg_pool2d`）へ
-    /// フォールバックさせる（`MaxPool` は `kh_ * dh` を持つ構造で
-    /// 既に `dilation` に対応済みのため対象外）。
+    /// **`dilation != [1, 1]` は起動前に `Unsupported` を返す**: カーネル（`kernels_pooling::AVG_POOL2D_F32`）は
+    /// `dilation` を引数に持たず常に `[1, 1]` として計算する（`kernels_pooling.rs` モジュール doc 参照）。
+    /// 一方 `out_shape` は [`pool2d_out_shape`] が `dilation` を織り込んで計算するため、放置すると誤った値を返しうる。
+    /// fail-closed に `Unsupported` へ落としてホスト参照実装（`eval::avg_pool2d`）へフォールバックさせる
+    /// （`MaxPool` は `kh_ * dh` を持ち `dilation` 対応済みのため対象外）。
     ///
-    /// `.contiguous()` 呼び出し前の `checked_bytes_for::<f32>` は
-    /// [`Self::max_pool2d`] と同じ理由（codex-review 指摘の是正・
-    /// PR #1888）。
+    /// `.contiguous()` 呼び出し前の `checked_bytes_for::<f32>` は [`Self::max_pool2d`] と同じ理由。
     fn avg_pool2d(
         &self,
         input: &Tensor<f32>,
@@ -10244,14 +9936,10 @@ impl BackendOps for CudaBackendOps {
         Tensor::new(values, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `BackendOps::adaptive_avg_pool2d` の CUDA 実装（イシュー
-    /// #1729・追従イシュー）。[`adaptive_pool2d_out_shape`] で
-    /// `input.shape()`／`output_size` を再検査してから
-    /// `pooling::CudaPooling::run_adaptive_avg_pool2d_f32` へ委譲する。
+    /// `BackendOps::adaptive_avg_pool2d` の CUDA 実装。[`adaptive_pool2d_out_shape`] で
+    /// `input.shape()`／`output_size` を再検査してから `pooling::CudaPooling::run_adaptive_avg_pool2d_f32` へ委譲する。
     ///
-    /// `.contiguous()` 呼び出し前の `checked_bytes_for::<f32>` は
-    /// [`Self::max_pool2d`] と同じ理由（codex-review 指摘の是正・
-    /// PR #1888）。
+    /// `.contiguous()` 呼び出し前の `checked_bytes_for::<f32>` は [`Self::max_pool2d`] と同じ理由。
     fn adaptive_avg_pool2d(
         &self,
         input: &Tensor<f32>,
@@ -10299,9 +9987,7 @@ impl BackendOps for CudaBackendOps {
         require_rank2_cell(c_prev.shape())?;
         let hidden = c_prev.shape()[1];
         let b_dim = c_prev.shape()[0];
-        // `pre` の rank・shape も検証する（平坦化後の要素数一致だけ
-        // では異形状を誤って受理しうる。イシュー #1647 codex-review
-        // P2 指摘）。
+        // `pre` の rank・shape も検証する（平坦化後の要素数一致だけでは異形状を誤って受理しうる）。
         let gate_width = checked_gate_width(4, hidden)?;
         require_same_shape(pre.shape(), &[b_dim, gate_width])
             .map_err(BackendError::ShapeMismatch)?;
@@ -10692,28 +10378,19 @@ impl BackendOps for CudaBackendOps {
         // `release_cached`）の成否に関わらず先に解放する（失敗・poison 経路でも保持を残さない）。
         // capture 中の拒否だけは「何も実行しない」契約を保つため上で先に返す。
         let _ = crate::memory::release_readback_prefetch();
-        // `device_handle_raw`（キャッシュミス時の `CudaDevice::new`）自体も
-        // poison 検査・観測の対象に含める（codex-review P0 指摘・PR #1064
-        // 追補・`ops.rs:147` 相当）。
+        // `device_handle_raw`（キャッシュミス時の `CudaDevice::new`）自体も poison 検査・観測の対象に含める。
         let device = self.with_driver_call(
             &[],
             |e| BackendError::CudaUnavailable(e.to_string()),
             || self.device_handle_raw(),
         )?;
 
-        // `cached_allocator`／`release_cached`（pre/post-free の
-        // `stream.synchronize()`・driver トリム）自体も poison 検査・観測
-        // の対象に含める（codex-review P0 指摘・PR #1064 追補: これらは
-        // 先行する非同期カーネルの sticky エラーを最初に観測しうる同期点
-        // であり、`ReleaseCacheError` へ変換されるだけで poison 化されない
-        // と、次の演算が Active のまま通ってしまう fail-open 経路になる）。
-        // `release_cached` の戻り値型 `ReleaseCacheError` は `CudaError`
-        // そのものではないため `with_driver_call` の一律インターフェース
-        // には載せず、`begin_driver_call`／`observe_cuda_error_ref` を
-        // 直接呼んで分類・poison 化のみを行い、`ReleaseCacheError` が
-        // 運ぶフェーズ識別子はそのまま `BackendError` のメッセージへ残す
-        // （`pool.rs::ReleaseCacheError` ドキュメンテーションコメント
-        // 参照）。
+        // `cached_allocator`／`release_cached`（pre/post-free の `stream.synchronize()`・driver トリム）も
+        // poison 検査・観測の対象に含める。先行する非同期カーネルの sticky エラーを最初に観測しうる同期点で、
+        // `ReleaseCacheError` へ変換されるだけで poison 化されないと次の演算が Active のまま通る（fail-open）。
+        // `ReleaseCacheError` は `CudaError` そのものではなく `with_driver_call` に載せられないため、
+        // `begin_driver_call`／`observe_cuda_error_ref` を直接呼んで分類・poison 化のみを行い、
+        // フェーズ識別子は `BackendError` のメッセージへ残す（`pool.rs::ReleaseCacheError` の doc 参照）。
         let token = context_cache::begin_driver_call(self.ordinal, &[])?;
         let allocator = match context_cache::observe_cuda_result(
             self.ordinal,
@@ -11163,11 +10840,9 @@ mod tests {
         ));
     }
 
-    /// [`map_fused_kernel_init_error`]: 環境不在以外の失敗（NVRTC
-    /// コンパイルエラー・デバイス属性負値検出等）は
-    /// `BackendError::KernelLaunchFailed` として実装回帰を検出できる状態を
-    /// 保つ（`CudaUnavailable` に丸めて env-adaptive テストの早期 return
-    /// に握りつぶされるのを防ぐ。codex-review 指摘・PR #706 レビュー）。
+    /// [`map_fused_kernel_init_error`]: 環境不在以外の失敗（NVRTC コンパイルエラー・デバイス属性負値検出等）は
+    /// `BackendError::KernelLaunchFailed` として実装回帰を検出できる状態を保つ
+    /// （`CudaUnavailable` に丸めると env-adaptive テストの早期 return に握りつぶされる）。
     #[test]
     fn map_fused_kernel_init_error_treats_other_variants_as_kernel_launch_failed() {
         let err = map_fused_kernel_init_error(CudaError::InvalidKernelDescriptor {
@@ -11179,14 +10854,10 @@ mod tests {
         ));
     }
 
-    /// [`map_reduce_error`]: `arg_reduce.rs` 専用の
-    /// `CudaError::ArgReduceSizeLimitExceeded`（カーネル引数 `int` 上限
-    /// 超過。`arg_reduce.rs::validate_i32_bound` が返す）は
-    /// `BackendError::Unsupported` へ写像され、`argext_with_fallback`
-    /// のホストフォールバックへ委ねられることを固定する（PR #2005
-    /// Cursor Bugbot 指摘の回帰テスト。巨大バッファは確保せず形状
-    /// メタデータのみで検証する）。共用する `InvalidReduceShape`
-    /// （真の形状不正）は従来どおり `ShapeMismatch` へ写像される。
+    /// [`map_reduce_error`]: `arg_reduce.rs` 専用の `CudaError::ArgReduceSizeLimitExceeded`（カーネル引数 `int`
+    /// 上限超過。`arg_reduce.rs::validate_i32_bound` が返す）は `BackendError::Unsupported` へ写像され、
+    /// `argext_with_fallback` のホストフォールバックへ委ねられることを固定する（巨大バッファは確保せず
+    /// 形状メタデータのみで検証）。共用する `InvalidReduceShape`（真の形状不正）は `ShapeMismatch` へ写像される。
     #[test]
     fn map_reduce_error_treats_arg_reduce_size_limit_as_unsupported() {
         assert!(matches!(
@@ -11203,15 +10874,10 @@ mod tests {
         ));
     }
 
-    /// [`map_interpolate_error`]: `run_nearest_f32` が
-    /// `gather_scatter.rs::{shape_to_i32, row_major_strides_i32}` から
-    /// 受け取る `CudaError::InvalidGatherScatterShape`（dim／stride が
-    /// `i32::MAX` を超える場合）も `InvalidInterpolateShape` と同じ
-    /// `BackendError::ShapeMismatch(ElementCountOverflow)` へ変換される
-    /// ことを固定する（イシュー #1834 Cursor Bugbot 指摘の回帰テスト。
-    /// 是正前はこの分岐が無く汎用 `map_cuda_error` 経由で
-    /// `KernelLaunchFailed` になり、呼び出し元の shape overflow
-    /// ハンドリングから漏れていた）。
+    /// [`map_interpolate_error`]: `run_nearest_f32` が `gather_scatter.rs::{shape_to_i32, row_major_strides_i32}` から
+    /// 受け取る `CudaError::InvalidGatherScatterShape`（dim／stride が `i32::MAX` 超）も、`InvalidInterpolateShape` と
+    /// 同じ `BackendError::ShapeMismatch(ElementCountOverflow)` へ変換されることを固定する
+    /// （汎用 `map_cuda_error` 経由の `KernelLaunchFailed` では shape overflow ハンドリングから漏れる）。
     #[test]
     fn map_interpolate_error_treats_gather_scatter_shape_overflow_as_shape_mismatch() {
         let err = map_interpolate_error(CudaError::InvalidGatherScatterShape {
@@ -11223,13 +10889,10 @@ mod tests {
         ));
     }
 
-    /// [`checked_shape_numel`]: PR #1795 codex-review 指摘の再現・是正
-    /// 確認（イシュー #1777）。`shape=[0, 2, usize::MAX]` を
-    /// `transpose(0, 2)` すると `[usize::MAX, 2, 0]` になり、最終的な
-    /// 要素数は 0 だが中間積 `usize::MAX * 2` が `usize` の範囲を超える。
-    /// `.iter().product()`（`Tensor::numel()` の実装）は無検査のため
-    /// `overflow-checks` 有効ビルドで panic しうるが、`checked_mul` の
-    /// 畳み込みである本関数は panic せず型付きエラーを返す。
+    /// [`checked_shape_numel`]: `shape=[0, 2, usize::MAX]` を `transpose(0, 2)` した `[usize::MAX, 2, 0]` は
+    /// 最終的な要素数は 0 だが中間積 `usize::MAX * 2` が `usize` を超える。`.iter().product()`
+    /// （`Tensor::numel()` の実装）は無検査で `overflow-checks` 有効ビルドで panic しうるが、
+    /// `checked_mul` の畳み込みである本関数は panic せず型付きエラーを返す。
     #[test]
     fn checked_shape_numel_rejects_intermediate_overflow_even_when_final_product_is_zero() {
         let shape = [usize::MAX, 2, 0];
@@ -11246,22 +10909,13 @@ mod tests {
         assert_eq!(checked_shape_numel(&[2, 3, 4]).expect("no overflow"), 24);
     }
 
-    /// [`CudaBackendOps::gather`] の回帰テスト（PR #1795 Cursor Bugbot
-    /// 指摘の是正確認・イシュー #1777）。`gather_out_shape` は `dim` 軸を
-    /// 等値検査から除外するため、`input.shape()` が `dim` 軸に巨大な値
-    /// （`usize::MAX`）を持ちつつ非 `dim` 軸のどこかが `0` という有効な
-    /// 形状（`transpose` で構築。`Tensor::new` へ直接 `[usize::MAX, 2,
-    /// 0]` を渡すと構築自体がオーバーフロー検査で拒否されるため、
-    /// `[0, 2, usize::MAX]` として構築してから軸を入れ替えて再現する
-    /// ——`backend-cpu::gather_scatter` の同型回帰テストと同じ手法）を、
-    /// `index`（＝`out_shape`）側は `dim` 軸を小さい値に選んで構築できる
-    /// （`out_shape` 自体は病的でない）。この入力に対し `CudaBackendOps
-    /// ::gather` は空出力を早期リターンし、`input.shape()` へ
-    /// `checked_shape_numel`／`.contiguous()` を適用しない（適用すると
-    /// 中間積オーバーフローで誤って `Err` を返すか、`overflow-checks`
-    /// 有効ビルドで `Tensor::numel()` が panic しうる）。早期リターンは
-    /// 実デバイスへ触れる前（`with_driver_call` 呼び出し前）に完了する
-    /// ため、GPU 非依存の通常テストとして Linux CI でも実行できる。
+    /// [`CudaBackendOps::gather`] の回帰テスト。`gather_out_shape` は `dim` 軸を等値検査から除外するため、
+    /// `input.shape()` の `dim` 軸が巨大（`usize::MAX`）で非 `dim` 軸のどこかが `0` の有効な形状を、
+    /// `[0, 2, usize::MAX]` を構築して軸を入れ替えて再現する（`[usize::MAX, 2, 0]` の直接構築は
+    /// `Tensor::new` のオーバーフロー検査で拒否される）。`index`（＝`out_shape`）側は `dim` 軸を小さく選ぶ。
+    /// この入力で `gather` は空出力を早期リターンし、`input.shape()` へ `checked_shape_numel`／`.contiguous()`
+    /// を適用しない（適用すると中間積オーバーフローで誤って `Err` になるか、`Tensor::numel()` が panic しうる）。
+    /// 早期リターンは `with_driver_call` 前に完了するため GPU 非依存の通常テストとして Linux CI でも実行できる。
     #[test]
     fn gather_returns_empty_for_dim_axis_large_input_with_zero_sized_other_axis() {
         let input_base = Tensor::<f32>::new(Vec::new(), &[0usize, 2usize, usize::MAX]).unwrap();
@@ -11534,15 +11188,10 @@ mod tests {
         ));
     }
 
-    /// codex-review 指摘（PR #1888・スレッド `crates/backend-cuda/src/
-    /// ops.rs:4758`）の再現固定: `input=[1,1,4,4]`（値 0〜15）・
-    /// `kernel=[2,2]`・`stride=[3,3]`・`padding=[0,0]`・
-    /// `dilation=[2,2]` は `pool2d_out_shape` 上は `[1,1,1,1]` を返す
-    /// ため（CPU 参照実装は該当ウィンドウ `{0,2}×{0,2}` の平均
-    /// `(0+2+8+10)/4=5.0` を返す）、CUDA カーネルが `dilation` を
-    /// 無視して誤った値（`stride` 前提の `{0,3}×{0,3}` 相当の
-    /// `(0+3+12+15)/4=7.5` 等）を返すのではなく `Unsupported` を
-    /// device 非接触のまま返すことを固定する。
+    /// 再現固定: `input=[1,1,4,4]`（値 0〜15）・`kernel=[2,2]`・`stride=[3,3]`・`padding=[0,0]`・
+    /// `dilation=[2,2]` は `pool2d_out_shape` 上 `[1,1,1,1]` を返す（CPU 参照実装は窓 `{0,2}×{0,2}` の平均
+    /// `(0+2+8+10)/4=5.0`）。CUDA カーネルが `dilation` を無視した誤った値（`{0,3}×{0,3}` 相当の
+    /// `(0+3+12+15)/4=7.5` 等）を返すのではなく、`Unsupported` を device 非接触のまま返すことを固定する。
     #[test]
     fn avg_pool2d_rejects_non_unit_dilation_without_touching_device() {
         let x = Tensor::<f32>::new((0..16).map(|v| v as f32).collect(), &[1, 1, 4, 4]).unwrap();
@@ -11601,33 +11250,16 @@ mod tests {
         assert_eq!(out.numel(), 0);
     }
 
-    // --- pooling（max_pool2d／avg_pool2d／adaptive_avg_pool2d）の
-    // `.contiguous()` 呼び出し前の確保前検査（codex-review 指摘・
-    // PR #1888。`backend-metal::ops::tests` の同型テストと対称）。
-    // `checked_shape_numel` 単体は要素数積が `usize` の範囲に収まる
-    // かしか見ず `Vec` の `isize::MAX` バイト上限を検査しないため、
-    // 出力 shape を小さく保ったまま入力側だけを巨大にする必要が
-    // ある。pooling は出力 N／C が入力 N／C の素通しのため、N 軸を
-    // 巨大化すると出力側の `checked_numel_for`（`pool2d_out_shape`／
-    // `adaptive_pool2d_out_shape` 内）が先に overflow を検出して
-    // しまい `checked_bytes_for` 自体が不到達になる。そこで **H 軸**
-    // （N／C=1 のまま）を `broadcast_to` で巨大化し、max／avg は
-    // `kernel=stride=H_in` で `hout=1` へ縮約する（adaptive は
-    // `output_size` が入力 H に依存しないためそのまま `[2, 2]` で
-    // 足りる）ことで出力 shape を小さく保つ。`with_driver_call`
-    // 呼び出し前に完了するため GPU 非依存の通常テストとして Linux
-    // CI でも実行できる。**`max_pool2d` のみ他 2 関数と異なる fixture**
-    // を使う（イシュー #2297。`pooling::check_max_index_range` が
-    // `pool2d_out_shape` の直後・確保前検査より前に効くようになった
-    // ため、`H_in=2^61` のままだと `H*W=2^61*4=2^63 <= usize::MAX` で
-    // `checked_mul` 自体は overflow せず `IndexRangeOverflow` に
-    // なってしまい、本来検出したい `checked_bytes_for` の確保前検査
-    // （`ElementCountOverflow`）へ到達しない。そこで N・C 軸を
-    // `1<<16` ずつに広げつつ H 軸は `1<<30`（`H*W=2^30 <= i32::MAX`
-    // で索引域検査は通過）に抑え、入力側の総バイト数
-    // （`numel=2^62`・`bytes=2^64` で `usize` overflow）だけを
-    // 溢れさせる。出力 shape は `[2^16, 2^16, 1, 1]`（`numel=2^32`）
-    // で `pool2d_out_shape` 自体は overflow しない。 ---
+    // --- pooling（max_pool2d／avg_pool2d／adaptive_avg_pool2d）の `.contiguous()` 前の確保前検査 ---
+    // `checked_shape_numel` は要素数積が `usize` に収まるかしか見ず `Vec` の `isize::MAX` バイト上限を検査しないため、
+    // 出力 shape を小さく保ったまま入力側だけを巨大にする。pooling は出力 N／C が入力の素通しなので、
+    // N 軸を巨大化すると出力側の `checked_numel_for` が先に overflow して `checked_bytes_for` に届かない。
+    // そこで **H 軸**を `broadcast_to` で巨大化し、max／avg は `kernel=stride=H_in` で `hout=1` に縮約する
+    // （adaptive は `output_size` が入力 H に依存しないので `[2, 2]` のまま）。
+    // **`max_pool2d` のみ別 fixture**: `pooling::check_max_index_range` が確保前検査より前に効くため `H_in=2^61` だと
+    // `IndexRangeOverflow` になる。N・C を `1<<16` ずつ・H を `1<<30`（索引域検査は通る）にして、
+    // 入力の総バイト数（`numel=2^62`・`bytes=2^64`）だけを `usize` overflow させる（出力 shape は `[2^16, 2^16, 1, 1]`）。
+    // いずれも `with_driver_call` 前に完了するため GPU 非依存の通常テストとして Linux CI でも実行できる。 ---
 
     #[test]
     fn max_pool2d_rejects_huge_broadcast_view_input_without_panicking() {
@@ -11675,15 +11307,11 @@ mod tests {
         ));
     }
 
-    /// [`CudaBackendOps::unique`] の回帰テスト（PR #1828 codex-review
-    /// P1 是正確認・イシュー #1734）。`gather_returns_empty_for_dim_
-    /// axis_large_input_with_zero_sized_other_axis` と同じ `[0, 2,
-    /// usize::MAX]` → `transpose(0, 2)` → `[usize::MAX, 2, 0]` の再現
-    /// 手法で、`unique` が `x.contiguous()`（内部で `numel()` を使う）
-    /// を呼ぶ前に `checked_shape_numel` で拒否し、`overflow-checks`
-    /// 有効ビルドでも panic せず型付きエラーを返すことを確認する。
-    /// チェックは `with_driver_call` 呼び出し前に完了するため、GPU
-    /// 非依存の通常テストとして Linux CI でも実行できる。
+    /// [`CudaBackendOps::unique`] の回帰テスト。`gather_returns_empty_for_dim_axis_large_input_with_zero_sized_other_axis`
+    /// と同じ `[0, 2, usize::MAX]` → `transpose(0, 2)` → `[usize::MAX, 2, 0]` の再現手法で、`unique` が
+    /// `x.contiguous()`（内部で `numel()` を使う）の前に `checked_shape_numel` で拒否し、`overflow-checks`
+    /// 有効ビルドでも panic せず型付きエラーを返すことを確認する。チェックは `with_driver_call` 前に完了するため、
+    /// GPU 非依存の通常テストとして Linux CI でも実行できる。
     #[test]
     fn unique_rejects_transposed_shape_with_overflowing_intermediate_product() {
         let input_base = Tensor::<f32>::new(Vec::new(), &[0usize, 2usize, usize::MAX]).unwrap();
@@ -11754,18 +11382,11 @@ mod tests {
         assert_eq!(index.shape(), &[1, 0]);
     }
 
-    /// Cursor Bugbot 指摘（イシュー #1834・PR レビュー）の回帰テスト。
-    /// `[1]` を `broadcast_to([1usize << 63])` した巨大な非 contiguous
-    /// view を小さい `size=[3]` へ縮小する `interpolate` は、
-    /// `interpolate_out_shape` が検査する**出力**側のバイトサイズは
-    /// 小さいため通過するが、`.contiguous()`（内部で無検査の
-    /// `Vec::with_capacity(numel)` を呼ぶ）が**入力**側の巨大な要素数
-    /// （`f32` 換算で `isize::MAX` バイトを超える）で capacity
-    /// overflow panic しうる（是正前）。`checked_bytes_for::<f32>` による
-    /// `.contiguous()` 呼び出し前の確保前検査（本テストの直前に定義
-    /// した `interpolate` 実装参照）は `with_driver_call` 呼び出し前に
-    /// 完了するため、GPU 非依存の通常テストとして Linux CI でも
-    /// 実行できる。
+    /// `[1]` を `broadcast_to([1usize << 63])` した巨大な非 contiguous view を小さい `size=[3]` へ縮小する
+    /// `interpolate` の回帰テスト。出力側のバイトサイズは小さく `interpolate_out_shape` の検査を通るが、
+    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)`）は入力側の巨大な要素数（`f32` 換算で `isize::MAX` バイト超）で capacity overflow panic しうる。
+    /// `.contiguous()` 前の `checked_bytes_for::<f32>` による確保前検査が `with_driver_call` 前に完了するため、
+    /// GPU 非依存の通常テストとして Linux CI でも実行できる。
     #[test]
     fn interpolate_rejects_huge_broadcast_view_input_without_panicking() {
         let base = Tensor::<f32>::new(vec![0.0f32], &[1usize]).unwrap();
@@ -11815,22 +11436,14 @@ mod tests {
         );
     }
 
-    /// 環境適応（CUDA 非搭載環境でも実行可能。実機なら本体まで検証）:
-    /// `gemm_bias_act`（`bias.shape() == [n]`）が実際に融合カーネル
-    /// （`gemm::CudaGemm::run_tiled_bias_act_f32`）へ到達し、
-    /// `fandhe_ai_tensor_core::backend_ops::BackendOps::gemm_bias_act` のデフォルト
-    /// 実装（非融合 3 段合成）を経由していないことを、
-    /// [`crate::gemm::BIAS_ACT_FUSED_LAUNCH_COUNT`] の増加で検証する
-    /// （実装計画 3.3 節「フォールバックを経由しないことのテスト機構」）。
-    /// CUDA 非搭載環境では `BackendError::CudaUnavailable` を確認して
-    /// 早期 return する（`tests/backend_ops_real_device.rs` と同じ
-    /// 分岐パターン）。
+    /// 環境適応（CUDA 非搭載環境でも実行可能。実機なら本体まで検証）: `gemm_bias_act`（`bias.shape() == [n]`）が
+    /// 融合カーネル（`gemm::CudaGemm::run_tiled_bias_act_f32`）へ到達し、`BackendOps::gemm_bias_act` の
+    /// デフォルト実装（非融合 3 段合成）を経由していないことを、[`crate::gemm::BIAS_ACT_FUSED_LAUNCH_COUNT`] の増加で検証する。
+    /// CUDA 非搭載環境では `BackendError::CudaUnavailable` を確認して早期 return する
+    /// （`tests/backend_ops_real_device.rs` と同じ分岐パターン）。
     ///
-    /// カウンタはスレッドローカル（`gemm.rs::BIAS_ACT_FUSED_LAUNCH_COUNT`
-    /// のドキュメンテーションコメント参照。codex-review 指摘・PR #688）
-    /// のため、`cargo test` の既定並列実行下で他スレッドの別テストが
-    /// 同じ融合カーネルを起動しても `before`/`after` の差分には混入しない
-    /// （直列化・プロセス全体 Mutex は不要）。
+    /// カウンタはスレッドローカル（`gemm.rs::BIAS_ACT_FUSED_LAUNCH_COUNT` の doc 参照）のため、
+    /// 並列実行下で他スレッドの別テストが同じカーネルを起動しても `before`/`after` の差分に混入しない。
     #[test]
     fn gemm_bias_act_fused_path_increments_launch_counter_env_adaptive() {
         use fandhe_ai_tensor_core::Tensor;
@@ -11875,9 +11488,7 @@ mod tests {
     impl Tf32FlagGuard {
         fn acquire() -> Self {
             // `precision.rs::tests::FlagGuard` と単一ロックを共有する
-            // （codex-review P2・Cursor Bugbot Medium 指摘。別々の
-            // `static LOCK` を持つと直列化が効かず `GEMM_PRECISION`
-            // を巡るレースが起こりうる。PR #1091）。
+            // （別々の `static LOCK` では直列化が効かず `GEMM_PRECISION` を巡るレースが起こりうる）。
             let lock = crate::precision::test_support::tf32_flag_test_lock()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -11922,12 +11533,9 @@ mod tests {
         );
     }
 
-    /// `gemm_fp32_strict`（`BackendOps` トレイト経由。`autodiff::grad` の
-    /// VJP が使う入口。イシュー #1211 codex-review 指摘・PR #1223）は、
-    /// TF32 opt-in フラグを **有効化した状態でも** TF32 経路
-    /// （[`crate::gemm::TF32_OPTIN_GEMM_LAUNCH_COUNT`]）へ一切到達しない
-    /// ことを検証する。`crate::precision` モジュール冒頭コメントの
-    /// 「学習経路は本イシューのスコープ外のまま FP32」契約の直接検証で、
+    /// `gemm_fp32_strict`（`BackendOps` 経由。`autodiff::grad` の VJP が使う入口）は、TF32 opt-in フラグを
+    /// **有効化した状態でも** TF32 経路（[`crate::gemm::TF32_OPTIN_GEMM_LAUNCH_COUNT`]）へ一切到達しない
+    /// ことを検証する。`crate::precision` 冒頭の「学習経路は FP32」契約の直接検証で、
     /// backward が opt-in フラグへ暗黙追従しないことを担保する。
     #[test]
     fn gemm_fp32_strict_ignores_tf32_optin_flag_even_when_enabled_env_adaptive() {
@@ -12132,24 +11740,16 @@ mod tests {
         }
     }
 
-    /// 環境適応: `crate::precision::gemm_precision()` が
-    /// [`crate::precision::CudaGemmPrecision::Tf32x3`] のとき、`gemm` は
-    /// 単発 TF32 経路（[`crate::gemm::TF32_OPTIN_GEMM_LAUNCH_COUNT`]）
-    /// ではなく 3×TF32 経路
-    /// （[`crate::gemm::TF32X3_OPTIN_GEMM_LAUNCH_COUNT`]）へのみ到達する
-    /// ことを検証する（イシュー #1355）。CUDA 非搭載環境・カーネル使用
-    /// 不能環境では `BackendError::CudaUnavailable`／
+    /// 環境適応: `crate::precision::gemm_precision()` が [`crate::precision::CudaGemmPrecision::Tf32x3`]
+    /// のとき、`gemm` は単発 TF32 経路（[`crate::gemm::TF32_OPTIN_GEMM_LAUNCH_COUNT`]）ではなく
+    /// 3×TF32 経路（[`crate::gemm::TF32X3_OPTIN_GEMM_LAUNCH_COUNT`]）へのみ到達することを検証する。
+    /// CUDA 非搭載環境・カーネル使用不能環境では `BackendError::CudaUnavailable`／
     /// `KernelLaunchFailed`（fail-closed 伝播）の型のみ確認する。
     ///
-    /// 入力形状は 4×4（`n`・`k` とも 4 の倍数）を使う。3×TF32 経路は
-    /// `gemm_mma_tf32.rs::validate_mma_tf32_alignment` により `n % 4 == 0
-    /// && k % 4 == 0`（`cp.async` 16 バイト整列制約）を要求するため、
-    /// 2×2 のような非対応形状では対応 GPU 上でも必ず
-    /// `BackendError::KernelLaunchFailed`（形状拒否）で早期リターンし、
-    /// 起動カウンタ増加を伴う本来の経路検証（成功時分岐）に到達しない
-    /// （codex-review 指摘・PR #1400）。非対応形状の拒否自体は別途
-    /// `gemm_mma_tf32.rs::tests::validate_mma_tf32_alignment_rejects_*`
-    /// が検証する。
+    /// 入力は 4×4（`n`・`k` とも 4 の倍数）。3×TF32 経路は `gemm_mma_tf32.rs::validate_mma_tf32_alignment`
+    /// で `n % 4 == 0 && k % 4 == 0`（`cp.async` 16 バイト整列制約）を要求し、2×2 のような非対応形状は
+    /// 対応 GPU 上でも `KernelLaunchFailed` で早期リターンして本来の経路検証に到達しないため。
+    /// 非対応形状の拒否自体は `gemm_mma_tf32.rs::tests::validate_mma_tf32_alignment_rejects_*` が検証する。
     #[test]
     fn gemm_routes_to_tf32x3_path_when_precision_is_tf32x3_env_adaptive() {
         use fandhe_ai_tensor_core::Tensor;
@@ -12280,13 +11880,9 @@ mod tests {
         assert!(matches!(err, BackendError::CudaUnavailable(m) if m == "no libcuda"));
     }
 
-    /// `run_fused` はカーネル起動（デバイスアクセス）前に `plan.dtype()
-    /// == DType::F32` を検証するため、非 F32 プランは
-    /// `BackendError::Unsupported` を返す（CUDA 非搭載環境でも決定的に
-    /// 実行可能。`match_rmsnorm_plan` が一致した後の検証であることを
-    /// 確認するため canonical op 列をそのまま使う。codex-review 指摘・
-    /// PR #706 レビュー「融合プランの dtype と leaf shape を起動前に
-    /// 検証する」）。
+    /// `run_fused` はカーネル起動（デバイスアクセス）前に `plan.dtype() == DType::F32` を検証するため、
+    /// 非 F32 プランは `BackendError::Unsupported` を返す（CUDA 非搭載環境でも決定的に実行可能。
+    /// `match_rmsnorm_plan` 一致後の検証であることを確認するため canonical op 列をそのまま使う）。
     #[test]
     fn run_fused_rejects_non_f32_dtype_before_device_access() {
         let plan = build_canonical_rmsnorm_plan(8, fandhe_ai_tensor_core::DType::F16);
@@ -12300,11 +11896,9 @@ mod tests {
         );
     }
 
-    /// `run_fused` は leaf の shape が `plan.output_shape()` と厳密一致
-    /// することも起動前に検証する。要素数が `row_len` と一致するだけの
-    /// 異なる shape（`[8]` に対する `[2, 4]`）は
-    /// `BackendError::ShapeMismatch` で拒否する（codex-review 指摘・
-    /// PR #706 レビュー同上）。
+    /// `run_fused` は leaf の shape が `plan.output_shape()` と厳密一致することも起動前に検証する。
+    /// 要素数が `row_len` と一致するだけの異なる shape（`[8]` に対する `[2, 4]`）は
+    /// `BackendError::ShapeMismatch` で拒否する。
     #[test]
     fn run_fused_rejects_leaf_shape_mismatch_before_device_access() {
         let plan = build_canonical_rmsnorm_plan(8, fandhe_ai_tensor_core::DType::F32);
@@ -12320,13 +11914,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Cursor Bugbot 指摘（PR #1064 追補）の回帰テスト。
-    //
-    // `context_cache` のプロセスワイド static レジストリはテスト間で
-    // 共有されるため、他所（`context_cache.rs::poison_state_tests` は
-    // 10000 番台、実機依存テストは ordinal 0/1）と衝突しない専用 ordinal
-    // を払い出す（`context_cache.rs::poison_state_tests::unique_ordinal`
-    // と同方針）。
+    // `context_cache` の static レジストリはテスト間で共有されるため、専用 ordinal を払い出して
+    // 他テスト（`poison_state_tests` は 10000 番台、実機依存テストは 0/1）と衝突しないようにする。
     // ---------------------------------------------------------------
 
     fn unique_test_ordinal() -> usize {
@@ -12341,14 +11930,10 @@ mod tests {
         )
     }
 
-    /// [`CudaBackendOps::with_driver_call`] の回帰テスト（Cursor Bugbot
-    /// Medium 指摘・`ops.rs:100` 相当）: cold-cache 構築（`cached_gemm`
-    /// 等）を表す最初のクロージャが sticky な driver エラーを返した場合、
-    /// 修正前は構築呼び出しが `with_driver_call` の外側で素通しに実行され
-    /// 観測されないため ordinal が poison されず、以降の呼び出しも
-    /// fail-open のまま成功し続けた。修正後は構築呼び出し自体も
-    /// `with_driver_call` で包むため、直後の（実行フェーズ相当の）
-    /// 呼び出しが `DeviceContextPoisoned` で拒否されることを確認する。
+    /// [`CudaBackendOps::with_driver_call`] の回帰テスト。cold-cache 構築（`cached_gemm` 等）を表す
+    /// 最初のクロージャが sticky な driver エラーを返したとき、構築呼び出しも `with_driver_call` で
+    /// 包まれて観測されるため ordinal が poison され、直後の（実行フェーズ相当の）呼び出しは
+    /// `DeviceContextPoisoned` で拒否されることを確認する。
     #[test]
     fn with_driver_call_poisons_ordinal_when_construction_closure_returns_sticky_error() {
         let ordinal = unique_test_ordinal();
@@ -12417,9 +12002,9 @@ mod tests {
         )
     }
 
-    /// 活性化 forward／backward（#4371）は、空形状でも別型ハンドルの `out` を `DeviceMismatch` で
-    /// 拒否する（`Unsupported` で隠さない）。入力側は正規の空ハンドルで、driver に触れる前に
-    /// 確定するため CUDA 非搭載 CI でも実行できる（PR #4454 Codex P1・設計 §3）。
+    /// 活性化 forward／backward は、空形状でも別型ハンドルの `out` を `DeviceMismatch` で拒否する
+    /// （`Unsupported` で隠さない）。入力側は正規の空ハンドルで、driver に触れる前に確定するため
+    /// CUDA 非搭載 CI でも実行できる（設計 §3）。
     #[test]
     fn activation_into_rejects_foreign_handle_out_even_for_empty_shape() {
         let ordinal = unique_test_ordinal();
@@ -12613,15 +12198,9 @@ mod tests {
         assert!(!token.is_set());
     }
 
-    /// [`CudaBackendOps::gemm_resident_rhs`] の回帰テスト（Cursor Bugbot
-    /// Low 指摘・`ops.rs:468` 相当の一般化）: `n == 0`（空入力）の早期
-    /// return 分岐は、修正前は `device_handle()`／driver 呼び出しの手前で
-    /// 無条件に `Ok` を返していたため、poison 済み ordinal でも「空
-    /// 出力」が黙って成功していた。修正後は早期 return の直前で
-    /// `begin_driver_call` の poison 検査を通すため、この分岐は driver
-    /// 呼び出し（＝実機）を要求せずに poison 状態のみで再現・検証できる
-    /// （`device_handle()` より手前で拒否されるため CUDA 非搭載環境でも
-    /// 実行可能）。
+    /// [`CudaBackendOps::gemm_resident_rhs`] の回帰テスト。`n == 0`（空入力）の早期 return 分岐も
+    /// 直前で `begin_driver_call` の poison 検査を通すため、poison 済み ordinal では「空出力」が
+    /// 黙って成功せず拒否される。driver 呼び出しの手前で決まるので CUDA 非搭載環境でも実行できる。
     #[test]
     fn gemm_resident_rhs_rejects_on_poisoned_ordinal_even_via_trivial_empty_shape_early_return() {
         use fandhe_ai_tensor_core::buffer::DeviceBuffer;
@@ -12655,17 +12234,10 @@ mod tests {
         );
     }
 
-    /// [`CudaBackendOps::gemm_resident_rhs`] の回帰テスト（codex-review
-    /// P1 指摘・`ops.rs:785` 相当・PR #1064 追補）: `m == 0 || n == 0`
-    /// の早期 return 分岐は、修正前は `begin_driver_call` を空スライス
-    /// （generation 検査なし）で呼んでいたため、`invalidate` 後の旧世代
-    /// `w` ビューでもこの分岐だけ `StaleDeviceGeneration` を経由せず
-    /// 成功してしまい、「旧世代のバッファは全て拒否する」という公開
-    /// エラー契約を経路依存に破っていた。修正後は通常経路と同じ
-    /// `w.buffer().generation()` を渡すため、旧世代スタンプ済みの `w`
-    /// では空 shape でも `StaleDeviceGeneration` を返す（実機不要。
-    /// `current_generation` は新規 ordinal で既定 `0` のため、`w` を
-    /// 意図的にそれと異なる世代でスタンプするだけで再現できる）。
+    /// [`CudaBackendOps::gemm_resident_rhs`] の回帰テスト。`m == 0 || n == 0` の早期 return 分岐も
+    /// 通常経路と同じ `w.buffer().generation()` で `begin_driver_call` を通すため、旧世代スタンプ済みの
+    /// `w` では空 shape でも `StaleDeviceGeneration` を返す（旧世代バッファの拒否が経路依存にならない）。
+    /// 実機不要。`current_generation` は新規 ordinal で `0` なので、`w` を異なる世代でスタンプするだけで再現できる。
     #[test]
     fn gemm_resident_rhs_rejects_stale_generation_even_via_trivial_empty_shape_early_return() {
         use fandhe_ai_tensor_core::buffer::DeviceBuffer;
@@ -12831,20 +12403,10 @@ mod tests {
         );
     }
 
-    /// [`CudaBackendOps::gemm`] の回帰テスト（codex-review P0 指摘・
-    /// `ops.rs:147` 相当。PR #1064 追補）: 修正前は `device_handle()`
-    /// （キャッシュミス時に `CudaDevice::new` を呼び実際に driver を
-    /// 操作する）が `with_driver_call`（`begin_driver_call` による poison
-    /// 検査を含む）より前に呼ばれており、poison 済み ordinal でも拒否
-    /// される前に driver 初期化が試みられ、その失敗も観測されなかった。
-    /// 修正後は `device_handle_raw()` を `with_driver_call` のクロージャ
-    /// 内部（poison 検査の後）へ移したため、poison 済み ordinal では
-    /// `device_handle_raw()` 自体が一切呼ばれず、`begin_driver_call` の
-    /// 拒否がそのまま返る。これは CUDA 非搭載環境でも検証できる: もし
-    /// 修正が入っていなければ、この環境では `device_handle_raw()` が
-    /// `BackendError::CudaUnavailable` 相当（`CudaError::DriverUnavailable`
-    /// 等）を先に返してしまい、`DeviceContextPoisoned` へは到達しない
-    /// （＝ poison 状態が観測できないまま別のエラーにすり替わる）。
+    /// [`CudaBackendOps::gemm`] の回帰テスト。`device_handle_raw()` は `with_driver_call` の
+    /// クロージャ内部（poison 検査の後）で呼ぶため、poison 済み ordinal では `begin_driver_call` の
+    /// 拒否がそのまま返る。CUDA 非搭載環境でも検証できる（`device_handle_raw()` が先に走れば
+    /// `CudaUnavailable` にすり替わり、`DeviceContextPoisoned` へ到達しない）。
     #[test]
     fn gemm_rejects_on_poisoned_ordinal_before_device_handle_is_attempted() {
         let ordinal = unique_test_ordinal();
@@ -12868,31 +12430,15 @@ mod tests {
         );
     }
 
-    /// イシュー #1014（設計文書 §8 T3b: 呼び出し側の拒否経路）: 上記
-    /// `gemm_rejects_on_poisoned_ordinal_before_device_handle_is_attempted`・
-    /// `gemm_resident_rhs_rejects_on_poisoned_ordinal_even_via_trivial_empty_shape_early_return`
-    /// が既にカバーする `gemm`／`gemm_resident_rhs` を除く、残る公開演算
-    /// エントリ（`add`〈`mul` は同じ `elementwise_binary` 経路を通るため
-    /// 併せて代表する。`relu`〈`exp`／`tanh` は同じ `elementwise_unary`
-    /// 経路を通るため併せて代表する〉は下記
-    /// `relu_rejects_on_poisoned_ordinal_before_device_handle_is_attempted`
-    /// で個別に検証する（codex-review 指摘・PR #1067。`elementwise_binary`
-    /// と `elementwise_unary` はディスパッチ関数自体が分かれているため
-    /// `add` 側の検証だけでは `elementwise_unary` 経路を通らない）〉・
-    /// `sgd_step_device`・`gemm_resident_lhs`・
-    /// `release_cached_device_memory`）が、poison 済み ordinal では実処理
-    /// （driver 呼び出し）へ一切入らず `BackendError::DeviceContextPoisoned`
-    /// を即座に返すことを確認する（GPU 不要・CI 常時実行）。
+    /// 公開演算エントリ（`add`〈`mul` を代表〉・`relu`〈`exp`／`tanh` を代表〉・`sgd_step_device`・
+    /// `gemm_resident_lhs`・`release_cached_device_memory`）が、poison 済み ordinal では実処理へ入らず
+    /// `BackendError::DeviceContextPoisoned` を即座に返すことを確認する（GPU 不要・CI 常時実行）。
+    /// `gemm`／`gemm_resident_rhs` は上記のテストが担当し、`relu` は `elementwise_unary` が
+    /// 別ディスパッチのため個別のテスト（`relu_rejects_on_poisoned_ordinal_before_device_handle_is_attempted`）で検証する。
     ///
-    /// 実 CUDA fault 注入は行わず（`.claude/rules/coding-rust.md`
-    /// カーネル境界検査の規約に反するため）、`context_cache` の poison
-    /// 状態機械を直接セットする方式を採る（設計文書 §8 T3b が明示的に
-    /// 許容する代替経路）。`MemoryOps::upload`／`download` は同一の
-    /// `with_driver_call` ゲート（`memory.rs` の `CudaMemory::
-    /// with_driver_call`）を通るが、そちらは `context_cache::
-    /// poison_state_tests`（GPU 非依存モック）で既に等価な検証がある
-    /// ため、ordinal 0/1（実機テストが使う共有 ordinal）を汚染してまで
-    /// ここで重複検証しない（イシュー #1014 実装計画 §3 方針 2 の判断）。
+    /// 実 CUDA fault は注入せず（`.claude/rules/coding-rust.md`）、`context_cache` の poison 状態機械を直接セットする。
+    /// `MemoryOps::upload`／`download` は `context_cache::poison_state_tests`（GPU 非依存モック）で
+    /// 等価な検証済みのため、共有 ordinal を汚染してまで重複検証しない。
     fn poison_ordinal(ordinal: usize) {
         let token = context_cache::begin_driver_call(ordinal, &[]).expect("begin succeeds");
         let _ = context_cache::observe_cuda_result::<()>(
@@ -12955,12 +12501,8 @@ mod tests {
 
     #[test]
     fn relu_rejects_on_poisoned_ordinal_before_device_handle_is_attempted() {
-        // codex-review 指摘（PR #1067）: 上記 `add_rejects_on_poisoned_
-        // ordinal_before_device_handle_is_attempted` は `elementwise_binary`
-        // 経路のみを通り、`relu`／`exp`／`tanh` が使う `elementwise_unary`
-        // 経路は未検証だった。`elementwise_binary`／`elementwise_unary` は
-        // ともに `with_driver_call` を経由する同一のゲート構造だが、
-        // ディスパッチ関数自体が分かれているため実際に両方を通しておく。
+        // `relu` が通る `elementwise_unary` は、`add` の `elementwise_binary` とディスパッチ関数が
+        // 別なので両方を検証する。
         let ordinal = unique_test_ordinal();
         poison_ordinal(ordinal);
 
@@ -15457,20 +14999,11 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘（PR #1569）の再発防止テスト: `gemm_fp32_strict_
-    /// into` の NN 分岐（`dense_transposed_view` がどちらも `None` を
-    /// 返す通常 shape）は `with_sync_point_call`（NT/TN 経路限定）を
-    /// 経由せずフォールバック（`gemm_fp32_strict` → `run_tiled_f32` 系。
-    /// 内部でホスト同期の D2H readback を伴う）へ進むため、修正前は
-    /// capture 中でも `cached_gemm` 取得（`with_driver_call`。同一
-    /// スレッド capture 中は通過する設計）を経て実際に driver へ触れ
-    /// うる欠陥があった。`gemm_fp32_strict_into_impl` 冒頭の共通入口
-    /// 検査（`context_cache::is_capturing_on_current_thread`）が
-    /// **どの driver 呼び出しよりも前**に `Unsupported` で拒否する
-    /// ことを、GPU 不要（`begin_capture_session` は純粋な状態機械
-    /// 操作。driver ハンドルを一切取得しない未初期化 ordinal で検証する
-    /// ことで「driver に到達する前に拒否された」ことを間接的に確認する）
-    /// で検証する。
+    /// `gemm_fp32_strict_into` の NN 分岐（`dense_transposed_view` がどちらも `None` の通常 shape）は
+    /// `with_sync_point_call` を経ずフォールバック（`gemm_fp32_strict` → `run_tiled_f32` 系。D2H readback を伴う）へ進む。
+    /// capture 中でも `gemm_fp32_strict_into_impl` 冒頭の共通入口検査
+    /// （`context_cache::is_capturing_on_current_thread`）が **どの driver 呼び出しよりも前**に
+    /// `Unsupported` で拒否することを、GPU 不要（未初期化 ordinal で driver ハンドルを取得しない）で検証する。
     #[test]
     fn gemm_fp32_strict_into_rejects_nn_fallback_branch_before_touching_driver_while_capturing() {
         use fandhe_ai_tensor_core::buffer::DeviceBuffer;
@@ -15676,7 +15209,7 @@ mod tests {
         });
         assert_ne!(base, nesterov_changed);
 
-        // GEMM ワークスペースの grow 世代が進むと旧 Graph は別キーになる（#3260 codex P0）。
+        // GEMM ワークスペースの grow 世代が進むと旧 Graph は別キーになる。
         assert_ne!(
             base,
             with_plan(&mut parts, |p| train_chain_config_key(&p, 1))
