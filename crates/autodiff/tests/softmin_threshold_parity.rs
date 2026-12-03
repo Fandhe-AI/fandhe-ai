@@ -1,6 +1,6 @@
-//! `softmin_threshold_ops`・`nn::softmin_threshold`（イシュー #2650・
-//! `softmin`／`tanhshrink`／`threshold`／`rrelu`／`rrelu_with_noise`）の
-//! `Tape`／`Var` を経由する end-to-end 統合テスト。
+//! `softmin_threshold_ops`・`nn::softmin_threshold`（`softmin`／`tanhshrink`／
+//! `threshold`／`rrelu`／`rrelu_with_noise`）の `Tape`／`Var` を経由する
+//! end-to-end 統合テスト。
 //!
 //! - 実 PyTorch 2.14.0 の実行値 fixture
 //!   （`tests/fixtures/softmin-threshold-pytorch-reference/

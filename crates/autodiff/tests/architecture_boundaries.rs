@@ -67,26 +67,21 @@ fn autodiff_src_does_not_reference_concrete_backend_crates() {
 }
 
 /// `crates/autodiff/src/eval.rs` に `panic!`／`unwrap()`／`expect()`／
-/// `unreachable!()` が存在しないことを固定する（TASK-12.1d・#164。
-/// `docs/fusion-graph-design.md` §2.5「eval.rs 非 panic 化の設計方針」・
+/// `unreachable!()` が存在しないことを固定する
+/// （`docs/fusion-graph-design.md` §2.5「eval.rs 非 panic 化の設計方針」・
 /// §3.5.3 (iii)「`materialize_non_fallible` が `eval.rs` を最終手段として
 /// 使う経路が構造的に失敗しないための前提」）。
 ///
-/// `#[cfg(test)]` が付与された項目（関数単位の `#[cfg(test)] fn ...`・
-/// 末尾 `mod tests { ... }` のいずれも）はテストコード自身（`.unwrap()`
-/// を使うテストアサーション）とみなし対象外とする——本テストの対象は
-/// 「本番経路（`#[cfg(test)]` が付与されていない項目）」のみである。
+/// `#[cfg(test)]` が付与された項目（関数単位の `#[cfg(test)] fn ...`・末尾
+/// `mod tests { ... }` のいずれも）はテストコード自身とみなし対象外とする。
+/// 対象は「本番経路（`#[cfg(test)]` が付与されていない項目）」のみ。
 ///
-/// ファイル冒頭からの単純な prefix 切り出し（最初の `#[cfg(test)]` より
-/// 前のみを走査）は、`reduce_axis`／`sum`／`max`（TASK-12.1d・#164）の
-/// ように個別関数へ `#[cfg(test)]` を付与しつつその後ろに本番コード
-/// （`mse_loss`／`softmax_along`／`cross_entropy_loss` 等）が続く構成では
-/// 後続の本番コードを丸ごとガード対象から取りこぼす（実装計画時の
-/// 見落とし）。本実装は `#[cfg(test)]` 属性行を検出するたびに、その
-/// 直後に続く項目（次に現れる `{` から対応する `}` までの波括弧ブロック）
-/// だけを中括弧の深さで追跡してスキャン対象から除外し、それ以外の行は
-/// すべて「本番経路」として扱う（`mod tests { ... }` の網羅除外・個別
-/// `#[cfg(test)] fn` の網羅除外の両方をこの単一ロジックで扱える）。
+/// 最初の `#[cfg(test)]` より前だけを走査する単純な prefix 切り出しでは、個別
+/// 関数へ `#[cfg(test)]` を付与しつつその後ろに本番コードが続く構成で、後続の
+/// 本番コードを丸ごと取りこぼす。そのため `#[cfg(test)]` 属性行を検出するたびに、
+/// 直後の項目（次に現れる `{` から対応する `}` までの波括弧ブロック）だけを
+/// 中括弧の深さで追跡して除外し、それ以外の行はすべて本番経路として扱う
+/// （`mod tests { ... }` と個別 `#[cfg(test)] fn` の両方をこの単一ロジックで扱える）。
 #[test]
 fn eval_rs_has_no_panic_macros_outside_test_module() {
     let eval_rs = autodiff_crate_root().join("src/eval.rs");
@@ -148,44 +143,30 @@ fn strip_cfg_test_items(content: &str) -> String {
     out
 }
 
-/// `content` から行コメント（`//`）とブロックコメント（`/* ... */`。
-/// ネスト対応）を空白へ置換して取り除いた文字列を返す（codex-review
-/// 指摘・PR #2212 その 6）: `extract_trait_body`／
-/// `extract_supertrait_bound_tokens` が `content.find("pub trait
-/// CustomFunction")` で最初の一致を採用するため、実定義より前にブロック
-/// コメントで偽の `pub trait CustomFunction { ... }` を置かれると、
-/// コメント除去前の走査ではその偽定義を境界検査の対象として抜き出して
-/// しまう（実定義の検査を素通りできる）。行コメント（`//` 始まりの行）
-/// のみを除去する旧来の `no_comments` 相当の処理ではブロックコメントに
-/// 対応できないため、本関数は両方を対象にする。文字列リテラル中の
-/// `//`／`/*` は非対応（`strip_top_level_statements` と同じ簡易実装
-/// 方針。`custom.rs` に該当パターンが無いことを前提とする）。
+/// `content` から行コメント（`//`）とブロックコメント（`/* ... */`。ネスト対応）を
+/// 空白へ置換して取り除いた文字列を返す。コメント除去前に `extract_trait_body`／
+/// `extract_supertrait_bound_tokens` が `content.find("pub trait CustomFunction")` で
+/// 最初の一致を採用すると、実定義より前にブロックコメントで置かれた偽の
+/// `pub trait CustomFunction { ... }` を境界検査の対象として抜き出してしまう。
+/// 文字列リテラル中の `//`／`/*` は非対応（`custom.rs` に該当パターンが無い
+/// ことを前提とする簡易実装方針）。
 ///
-/// **ブロックコメントは前後に半角スペース 1 個を挿入してから除去する**
-/// （codex-review 指摘・PR #2212 その 10）: 旧実装はコメント本体を単に
-/// 読み飛ばすだけだったため `use crate::BackendOps/**/as Send;` のような
-/// 隣接トークンが `BackendOpsas` へ連結し、後段のトークナイザ
-/// （`tokenize_including_punctuation`／`extract_identifier_tokens`）が
-/// 1 個の識別子として誤認識して `as` エイリアス検出・`use`／`type`
-/// キーワード判定（`strip_keyword_prefix`）をすり抜けさせてしまう。
-/// スペース挿入によりコメント除去後もトークン境界を保つ。行コメントは
-/// 常に行末（`\n` の直前）で終わるため、既存の「`\n` を保持したまま
-/// スキップする」実装のままでもトークン連結は起きない。
-/// **本関数を単独で境界検査の前処理として使わない**（codex-review 追加
-/// P1 指摘・PR #2212 是正の続き）: 文字列リテラルの中身を関知しない
-/// 単純な文字走査のため、`impl Var { fn s() -> &'static str { "//" } pub
-/// fn custom(&self) {} }` のように文字列リテラルの中身に `//` が含まれ
-/// ると、本関数はそれを実コメントの開始と誤認して**行末までを丸ごと**
-/// 読み飛ばしてしまう（本関数の時点で該当行の残り——`} pub fn
-/// custom(&self) {}` を含む——が既に失われるため、文字列内容を別途
-/// 空白化する後処理を挟んでも手遅れである）。この構造的欠陥（コメント
-/// 検出とリテラル境界検出を別パスに分ける設計そのものの限界）を塞いだ
-/// 単一パスの [`normalize_source`] が現行の唯一の本番経路であり、本関数
-/// （`strip_comments`）はこのバイパスを実演する回帰テスト
-/// （`var_impl_block_bodies_detects_declaration_in_other_module_file` の
-/// 「対照実験」・`architecture_boundary_bypass_scenarios_are_detected` の
-/// 文字列内 `//`／文字列内偽トレイト定義シナリオ）専用の歴史的
-/// ユーティリティとして残す。
+/// **ブロックコメントは前後に半角スペース 1 個を挿入してから除去する**:
+/// 単に読み飛ばすと `use crate::BackendOps/**/as Send;` のような隣接トークンが
+/// `BackendOpsas` へ連結し、後段のトークナイザが 1 個の識別子と誤認して `as`
+/// エイリアス検出・`use`／`type` キーワード判定（`strip_keyword_prefix`）を
+/// すり抜ける。行コメントは常に行末（`\n` の直前）で終わるため、`\n` を保持した
+/// まま読み飛ばせばトークン連結は起きない。
+///
+/// **本関数を単独で境界検査の前処理として使わない**: 文字列リテラルの中身を
+/// 関知しない単純な文字走査のため、`impl Var { fn s() -> &'static str { "//" } pub
+/// fn custom(&self) {} }` の `"//"` を実コメントの開始と誤認して**行末までを丸ごと**
+/// 読み飛ばし、`} pub fn custom(&self) {}` を失う。文字列内容を別途空白化する
+/// 後処理を挟んでも手遅れである。コメント検出とリテラル境界検出を単一パスで行う
+/// [`normalize_source`] が現行の唯一の本番経路であり、本関数はこのバイパスを
+/// 実演する回帰テスト（`var_impl_block_bodies_detects_declaration_in_other_module_file`
+/// の対照実験・`architecture_boundary_bypass_scenarios_are_detected` の文字列内
+/// `//`／文字列内偽トレイト定義シナリオ）専用のユーティリティとして残す。
 fn strip_comments(content: &str) -> String {
     let chars: Vec<char> = content.chars().collect();
     let len = chars.len();
@@ -226,57 +207,42 @@ fn strip_comments(content: &str) -> String {
     out
 }
 
-/// 単一パスの字句正規化: コメント（行・ブロック。ネスト対応）と、
-/// 文字列・raw 文字列・バイト文字列・char・ライフタイムを判別した
-/// うえでリテラルの中身のみを空白（改行は `\n` のまま保持）へ置換した
-/// 文字列を返す（codex-review 指摘・PR #2212 是正の続き。第 2 ラウンド
-/// レビュー指摘 1・2）。
+/// 単一パスの字句正規化: コメント（行・ブロック。ネスト対応）と、文字列・raw
+/// 文字列・バイト文字列・char・ライフタイムを判別したうえでリテラルの中身のみを
+/// 空白（改行は `\n` のまま保持）へ置換した文字列を返す。
 ///
 /// **本ファイルの全ての境界検査（否定ガード・`extract_trait_body`／
-/// `extract_supertrait_bound_tokens`・canonical import 検査・alias
-/// 検査等）は本関数の出力のみを走査対象とする**——`strip_comments` →
-/// `strip_string_literal_contents` の 2 パス方式は、1 パス目
-/// （`strip_comments`）の時点で文字列リテラル中の `//` を実コメントの
-/// 開始と誤認して行末までを削ってしまうため、2 パス目を後段に挟んでも
-/// 手遅れという構造的欠陥を持つ（`strip_comments` のドキュメンテーション
-/// コメント参照）。さらに、コメント除去より前に `content.find("pub
-/// trait CustomFunction")` 等の部分文字列一致を行う設計では、文字列
-/// リテラルの中身に偽の定義テキストを埋め込んだ場合にそれを実定義より
-/// 先に抜き出してしまう（本関数は文字列内容を空白化するため、この
-/// 偽装テキスト自体が走査対象から消える）。本関数はコメント検出と
-/// リテラル境界検出を単一の走査で行うことで、リテラルの中身が
-/// コメント検出ロジックへ一切渡らないようにし、両方のバイパスを構造的に
-/// 塞ぐ。
+/// `extract_supertrait_bound_tokens`・canonical import 検査・alias 検査等）は
+/// 本関数の出力のみを走査対象とする。** `strip_comments` → `strip_string_literal_
+/// contents` の 2 パス方式は、1 パス目で文字列リテラル中の `//` を実コメントの
+/// 開始と誤認して行末までを削るため、2 パス目を挟んでも手遅れになる
+/// （`strip_comments` の doc 参照）。また、コメント除去より前に
+/// `content.find("pub trait CustomFunction")` 等の部分文字列一致を行うと、文字列
+/// リテラルに埋め込まれた偽の定義テキストを実定義より先に抜き出す。本関数は
+/// 文字列内容を空白化し、コメント検出とリテラル境界検出を単一の走査で行うことで
+/// 両方のバイパスを構造的に塞ぐ。
 ///
 /// 対応するリテラル形式:
-/// - 行コメント（`//` から行末まで）・ブロックコメント（`/* ... */`。
-///   ネスト対応）
-/// - 通常文字列（`"..."`。エスケープシーケンス対応。開始・終了の
-///   クォート文字自体は保持する——`skip_fn_declaration_qualifiers` の
-///   ABI 文字列リテラル判定〈`extern "C"` のクォートをトークンとして
-///   検出する処理〉と整合させるため）
-/// - raw 文字列（`r"..."`／`r#"..."#`／`r##"..."##` 等。`#` の個数に
-///   応じて開始・終了区切りをバランスさせる。raw 文字列は仕様上
-///   エスケープ処理を行わないため、中身は単純に空白化する）
-/// - バイト文字列（`b"..."`）・raw バイト文字列（`br"..."`／
-///   `br#"..."#` 等）——`b`／`r` が識別子の途中（例: `for` の `r`）で
-///   はなく独立したリテラル接頭辞として現れる場合のみ対象とする
-///   （直前の文字が識別子構成文字でないことを条件にする）
-/// - C 文字列（`c"..."`）・raw C 文字列（`cr"..."`／`cr#"..."#` 等。
-///   Bugbot 指摘・PR #2212: 旧実装は `c`／`cr` 接頭辞を認識せず、
-///   `c` を素通しした直後の `r` が識別子継続文字に見えるため
-///   `cr#"..."#` が単一の raw リテラルとして扱われず、内部の `"` が
-///   偽の通常文字列を開いて後続ソースを丸ごと飲み込んでいた。`b`／
-///   `br` と同じ「直前が識別子構成文字でない」境界条件のもとで判定する
-///   （`abc"..."` の `c` のように識別子途中の `c` は対象外）
-/// - char（`'a'`／`'\n'`／`'\''`／`'\u{7b}'` 等）・バイト char（`b'a'`
-///   等）
-/// - ライフタイム（`'a`・`'static` 等。閉じクォートを伴わないため char
-///   と区別してそのまま素通しする）
+/// - 行コメント（`//` から行末まで）・ブロックコメント（`/* ... */`。ネスト対応）
+/// - 通常文字列（`"..."`。エスケープシーケンス対応）。開始・終了のクォート
+///   自体は保持する（`skip_fn_declaration_qualifiers` が `extern "C"` の
+///   クォートをトークンとして検出するのと整合させるため）
+/// - raw 文字列（`r"..."`／`r#"..."#`／`r##"..."##` 等）: `#` の個数に応じて開始・
+///   終了区切りをバランスさせる。エスケープ処理は行わず、中身は単純に空白化する
+/// - バイト文字列（`b"..."`）・raw バイト文字列（`br"..."`／`br#"..."#` 等）
+/// - C 文字列（`c"..."`）・raw C 文字列（`cr"..."`／`cr#"..."#` 等）
+///   （`b`／`r`／`c`／`br`／`cr` は、直前の文字が識別子構成文字でない独立した
+///   リテラル接頭辞として現れる場合のみ対象。`for` の `r`・`abc"..."` の `c` の
+///   ように識別子途中の文字は対象外。接頭辞を認識しないと、`cr#"..."#` が単一の
+///   raw リテラルとして扱われず内部の `"` が偽の通常文字列を開いて後続ソースを
+///   飲み込む）
+/// - char（`'a'`／`'\n'`／`'\''`／`'\u{7b}'` 等）・バイト char（`b'a'` 等）
+/// - ライフタイム（`'a`・`'static` 等。閉じクォートを伴わないため char と区別して
+///   そのまま素通しする）
 ///
-/// トークン境界と行構造（改行位置）を保つため、コメント除去は前後に
-/// 半角スペース 1 個を挿入する（`strip_comments` の既存方針を踏襲。
-/// 隣接トークンの意図しない連結を防ぐ）。
+/// トークン境界と行構造（改行位置）を保つため、コメント除去は前後に半角スペース
+/// 1 個を挿入する（`strip_comments` の方針を踏襲。隣接トークンの意図しない連結を
+/// 防ぐ）。
 fn normalize_source(content: &str) -> String {
     fn is_ident_continue(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_'
@@ -349,12 +315,11 @@ fn normalize_source(content: &str) -> String {
                 i = emit_raw_literal(&chars, &mut out, i, 2 + hashes, hashes);
                 continue;
             }
-            // raw C 文字列（`cr"..."`／`cr#"..."#` 等。Bugbot 指摘・PR
-            // #2212: `br` と同様の 2 文字接頭辞として、単純な `r` 判定
-            // より先に判定する必要がある——先に `r` 単独判定を行うと
-            // `c` の直後にある `r` を見落として通常の `c"..."` 判定へ
-            // フォールスルーしてしまい、`cr#"..."#` の `#` 以降が
-            // ソースへそのまま漏れる）。
+            // raw C 文字列（`cr"..."`／`cr#"..."#` 等）。`br` と同様の 2 文字
+            // 接頭辞として、単純な `r` 判定より先に判定する必要がある。
+            // 先に `r` 単独判定を行うと `c` の直後の `r` を見落として通常の
+            // `c"..."` 判定へフォールスルーし、`cr#"..."#` の `#` 以降が
+            // ソースへそのまま漏れる。
             if c == 'c'
                 && chars.get(i + 1) == Some(&'r')
                 && let Some(hashes) = raw_hash_run(&chars, i + 2)
@@ -508,32 +473,24 @@ fn emit_raw_literal(
     i
 }
 
-/// `statement` 先頭の属性列（`strip_leading_attributes` と同じ `[`／`]`
-/// の深さ追跡）を走査し、いずれかの属性の**先頭識別子（属性パス名）**が
-/// `cfg`／`cfg_attr` と一致するかを判定する（codex-review 指摘・
-/// PR #2212 その 15）。
+/// `statement` 先頭の属性列（`strip_leading_attributes` と同じ `[`／`]` の深さ
+/// 追跡）を走査し、いずれかの属性の**先頭識別子（属性パス名）**が `cfg`／
+/// `cfg_attr` と一致するかを判定する。
 ///
-/// 旧実装 `statement_has_cfg_test_attribute` はステートメント全体を
-/// トークン化し `cfg`・`(`・`test`・`)` という並びが**任意の位置**に
-/// 現れるかで判定していたため、次の 2 通りの迂回を許していた:
+/// ステートメント全体をトークン化して `cfg`・`(`・`test`・`)` の並びが**任意の
+/// 位置**に現れるかで判定すると、次の 2 通りの迂回を許す:
 ///
-/// 1. `#[cfg(any())]`（常に無効・実質デッドコードの条件）が付いた
-///    canonical import は `cfg(test)` という並びを含まないため
-///    「条件付き属性なし」と判定され、canonical import として素通り
-///    してしまう。
-/// 2. `#[cfg_attr(any(), cfg(test))]` のように、属性の**引数内**に
-///    `cfg(test)` というトークン列が現れるだけの `cfg_attr` 属性まで
-///    「`#[cfg(test)]` 属性が付いている」と誤判定し、当該 import 文を
-///    まるごと検証対象から外してしまう（本来の目的は「テスト専用
-///    import を canonical 判定から除外する」ことだが、これにより
-///    パス不一致の検証自体を迂回できていた）。
+/// 1. `#[cfg(any())]`（常に無効な条件）が付いた canonical import は `cfg(test)` の
+///    並びを含まないため「条件付き属性なし」と判定され、素通りする。
+/// 2. `#[cfg_attr(any(), cfg(test))]` のように属性の**引数内**に `cfg(test)` が
+///    現れるだけの `cfg_attr` 属性まで「`#[cfg(test)]` 付き」と誤判定し、当該
+///    import 文を検証対象から外してパス不一致の検証を迂回できる。
 ///
-/// 本関数は属性ごとに `[` 直後の**先頭識別子のみ**（`cfg(...)` の
-/// `cfg`、`cfg_attr(...)` の `cfg_attr`）を見るため、上記いずれの
-/// 迂回も塞ぐ。判定は「`cfg`／`cfg_attr` が付いているか否か」のみで
-/// あり、`cfg(test)` のような特定条件への一致は問わない（条件付き
-/// Tensor import はテスト専用スコープに限らずすべて拒否する設計。
-/// `find_canonical_tensor_import` のドキュメントコメント参照）。
+/// 本関数は属性ごとに `[` 直後の先頭識別子のみ（`cfg(...)` の `cfg`、
+/// `cfg_attr(...)` の `cfg_attr`）を見るため、どちらの迂回も塞ぐ。判定は
+/// 「`cfg`／`cfg_attr` が付いているか否か」のみで、`cfg(test)` のような特定条件
+/// への一致は問わない（条件付き Tensor import はテスト専用スコープに限らずすべて
+/// 拒否する設計。`find_canonical_tensor_import` の doc 参照）。
 fn statement_has_conditional_attribute(statement: &str) -> bool {
     let mut rest = statement.trim_start();
     while let Some(after_hash) = rest.strip_prefix('#') {
@@ -572,15 +529,13 @@ fn statement_has_conditional_attribute(statement: &str) -> bool {
 }
 
 /// ステートメント（またはその可視性修飾除去後の残り）の先頭が識別子
-/// トークンとして `keyword`（`"use"`／`"type"`）と一致するかを判定し、
-/// 一致すればキーワード以降の残り文字列（前後の空白は trim 済み）を
-/// 返す（codex-review 指摘・PR #2212 その 7）: `starts_with("use ")`／
-/// `starts_with("type ")` は半角スペース 1 個固定の文字列一致のため、
-/// `use\ncrate::...`／`type\nTensor = ...` のように改行を挟んだ有効な
-/// Rust 記法を見逃す。本関数は `trim_start()` で任意の空白（改行・タブ
-/// 含む）を読み飛ばしたうえで `keyword` の文字列一致を取り、直後が
-/// 識別子構成文字（英数字／`_`）でないこと（`used`／`typeof` 等の無関係
-/// な識別子ではないこと）を確認してから残りを返す。
+/// トークンとして `keyword`（`"use"`／`"type"`）と一致するかを判定し、一致すれば
+/// キーワード以降の残り文字列（前後の空白は trim 済み）を返す。
+/// `starts_with("use ")`／`starts_with("type ")` は半角スペース 1 個固定のため、
+/// `use\ncrate::...`／`type\nTensor = ...` のように改行を挟んだ有効な Rust 記法を
+/// 見逃す。本関数は `trim_start()` で任意の空白（改行・タブ含む）を読み飛ばして
+/// から `keyword` の文字列一致を取り、直後が識別子構成文字（英数字／`_`）でない
+/// こと（`used`／`typeof` 等の無関係な識別子ではないこと）を確認して残りを返す。
 fn strip_keyword_prefix<'a>(statement: &'a str, keyword: &str) -> Option<&'a str> {
     let trimmed = statement.trim_start();
     let rest = trimmed.strip_prefix(keyword)?;
@@ -609,27 +564,22 @@ fn visit_rs_files(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
     }
 }
 
-/// `crates/autodiff/src/custom.rs` の
-/// `pub trait CustomFunction: <supertrait 境界> { ... }` を、トレイト
-/// 宣言（`pub trait` から続く supertrait 境界のヘッダー部分を含む）から
-/// 閉じ括弧までまるごと部分文字列として抜き出す（イシュー #2064 §12.5
-/// (b) 第 3 項「新規 trait が `BackendOps` 等を引数に取らないことの機械
-/// 検査」の前段）。**ヘッダー（`pub trait Name: Send + Sync + 'static`
-/// の supertrait 境界部分）を検査対象から取りこぼさない**（codex-review
-/// 指摘・PR #2212: 開始 `{` 以降のみを返す旧実装では `Send + Sync +
-/// 'static` 境界の削除も `BackendOps` 等の混入もこのテストで検出できな
-/// かった）。トレイト本体の開始 `{` から対応する `}` までは中括弧の深さ
-/// で追跡する（`strip_cfg_test_items` と同じ単純な深さ追跡方式。トレイ
-/// ト本体は文字列リテラル中に `{`/`}` を含まないため対応不要）。トレイ
-/// ト定義が見つからない場合は空文字列を返す（呼び出し側のアサーションで
-/// 検出不能を明示的に fail させるため、黙って全文を返さない）。
+/// `crates/autodiff/src/custom.rs` の `pub trait CustomFunction: <supertrait 境界>
+/// { ... }` を、トレイト宣言（`pub trait` から続く supertrait 境界のヘッダー部分を
+/// 含む）から閉じ括弧までまるごと部分文字列として抜き出す。
+/// **ヘッダー（`pub trait Name: Send + Sync + 'static` の supertrait 境界部分）を
+/// 検査対象から取りこぼさない**: 開始 `{` 以降のみを返すと、`Send + Sync +
+/// 'static` 境界の削除も `BackendOps` 等の混入も検出できない。トレイト本体の開始
+/// `{` から対応する `}` までは中括弧の深さで追跡する（`strip_cfg_test_items` と
+/// 同じ単純な深さ追跡方式。トレイト本体は文字列リテラル中に `{`/`}` を含まない
+/// ため対応不要）。トレイト定義が見つからない場合は空文字列を返す（呼び出し側の
+/// アサーションで検出不能を明示的に fail させるため、黙って全文を返さない）。
 ///
-/// **`content` は呼び出し側で `strip_comments` 済みであることを前提と
-/// する**（codex-review 指摘・PR #2212 その 6）: コメント除去前の生
-/// テキストに対して `content.find(&needle)` で最初の一致を採用すると、
-/// 実定義より前にブロックコメントで偽の `pub trait CustomFunction { ...
-/// }` を置かれた場合にその偽定義を抜き出してしまい、境界検査（denylist・
-/// allowlist・supertrait 境界）を素通りできてしまう。
+/// **`content` は呼び出し側で `strip_comments` 済みであることを前提とする**:
+/// コメント除去前の生テキストに対して `content.find(&needle)` で最初の一致を採用
+/// すると、実定義より前にブロックコメントで置かれた偽の `pub trait CustomFunction
+/// { ... }` を抜き出し、境界検査（denylist・allowlist・supertrait 境界）を
+/// 素通りできてしまう。
 fn extract_trait_body(content: &str, trait_name: &str) -> String {
     let needle = format!("pub trait {trait_name}");
     let Some(start) = content.find(&needle) else {
@@ -665,17 +615,14 @@ fn extract_trait_body(content: &str, trait_name: &str) -> String {
 }
 
 /// `crates/autodiff/src/custom.rs` の `pub trait CustomFunction: <supertrait
-/// 境界> { ... }` の **supertrait 境界リストのみ**（トレイト名〈および
-/// ジェネリクス `<...>` があればそれも読み飛ばした後〉直後の `:` から、
-/// `where` 節／本体開始 `{` の手前までの区間を `+` 区切りで分割したトー
-/// クン列）を抜き出す（イシュー #2064 §12.5 (b)。codex-review 指摘・
-/// PR #2212 その 3: ヘッダー全体〈`pub trait Name` から開始 `{` 手前まで〉
-/// に対する単純なトークン存在判定では、`pub trait CustomFunction<Send,
-/// Sync, T> where T: 'static` のように `Send`／`Sync` がジェネリクス
-/// 仮引数名・`'static` が where 節側の境界として現れる「偽装」ケースで
-/// も supertrait 自体を削除した検査を素通りできてしまう。本実装は
-/// ジェネリクス区間・where 節を構造的に除外し、実際の supertrait 境界
-/// リストの区間だけを供出源とすることで、この偽装を防ぐ）。
+/// 境界> { ... }` の **supertrait 境界リストのみ**（トレイト名〈ジェネリクス
+/// `<...>` があればそれも読み飛ばした後〉直後の `:` から、`where` 節／本体開始 `{`
+/// の手前までの区間を `+` 区切りで分割したトークン列）を抜き出す。ヘッダー全体
+/// に対する単純なトークン存在判定では、`pub trait CustomFunction<Send, Sync, T>
+/// where T: 'static` のように `Send`／`Sync` がジェネリクス仮引数名・`'static` が
+/// where 節側の境界として現れる「偽装」ケースで、supertrait 自体を削除した検査を
+/// 素通りできてしまう。ジェネリクス区間・where 節を構造的に除外し、実際の
+/// supertrait 境界リストの区間だけを供出源とする。
 ///
 /// - トレイト名の直後に `<...>`（ジェネリクス仮引数リスト）が続く場合は
 ///   `<`/`>` の深さ追跡でバランスよく読み飛ばす
@@ -686,10 +633,9 @@ fn extract_trait_body(content: &str, trait_name: &str) -> String {
 ///   手前までを境界リスト区間とし、`+` で分割してトリムしたトークン列
 ///   を返す
 ///
-/// **`content` は呼び出し側で `strip_comments` 済みであることを前提と
-/// する**（`extract_trait_body` と同じ理由。codex-review 指摘・PR #2212
-/// その 6: コメント除去前の生テキストではブロックコメント中の偽ヘッダー
-/// を最初の一致として抜き出してしまう）。
+/// **`content` は呼び出し側で `strip_comments` 済みであることを前提とする**
+/// （`extract_trait_body` と同じ理由。コメント除去前の生テキストではブロック
+/// コメント中の偽ヘッダーを最初の一致として抜き出してしまう）。
 fn extract_supertrait_bound_tokens(content: &str, trait_name: &str) -> Vec<String> {
     let needle = format!("pub trait {trait_name}");
     let Some(start) = content.find(&needle) else {
@@ -734,14 +680,12 @@ fn extract_supertrait_bound_tokens(content: &str, trait_name: &str) -> Vec<Strin
         .collect()
 }
 
-/// `text` 中の識別子トークン（`[A-Za-z_][A-Za-z0-9_]*`。ライフタイムは
-/// 先頭の `'` を含めて 1 トークンとして扱う。例: `'static`）を出現順に
-/// 列挙する（`custom_function_trait_signatures_are_host_tensor_only`
-/// 専用の allowlist 判定ユーティリティ。codex-review 指摘・PR #2212
-/// その 2「型エイリアス経由の禁止型混入」対策。denylist〈固定識別子の
-/// 文字列検索〉だけでは `use ... as Ops` のような別名を素通りするため、
-/// シグネチャに現れる識別子を allowlist と突き合わせる fail-closed 方式
-/// を追加する）。
+/// `text` 中の識別子トークン（`[A-Za-z_][A-Za-z0-9_]*`。ライフタイムは先頭の `'` を
+/// 含めて 1 トークンとして扱う。例: `'static`）を出現順に列挙する
+/// （`custom_function_trait_signatures_are_host_tensor_only` 専用の allowlist
+/// 判定ユーティリティ）。denylist（固定識別子の文字列検索）だけでは `use ... as
+/// Ops` のような別名を素通りするため、シグネチャに現れる識別子を allowlist と
+/// 突き合わせる fail-closed 方式を追加する。
 fn extract_identifier_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = text.chars().collect();
@@ -790,21 +734,19 @@ fn contains_identifier(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// `content` を波括弧の深さ 0 の `;` 区切りでステートメント単位に分割し、
-/// 各断片（前後の空白を除去）を返す（`custom_function_trait_signatures_
-/// are_host_tensor_only` 専用。codex-review 指摘・PR #2212 その 3「複数行
-/// または可視性付き alias で禁止型検査を迂回できる」対策）。
+/// `content` を波括弧の深さ 0 の `;` 区切りでステートメント単位に分割し、各断片
+/// （前後の空白を除去）を返す（`custom_function_trait_signatures_are_host_tensor_only`
+/// 専用）。
 ///
-/// `use crate::{A, B as C};` のように波括弧を含む文は、内側の `{`/`}`
-/// で深さが上下する間は `;` があっても分割せず、深さが 0 に戻った後の
-/// `;`（または波括弧そのものの閉じ）で初めて 1 断片として確定する。
-/// これにより複数行にまたがる `use` 文もひと続きの文字列として保持され、
-/// 行単位の `starts_with` 判定では検出できなかった複数行エイリアス
-/// import を後続の `.contains(" as ")` 判定で捕捉できる。
+/// `use crate::{A, B as C};` のように波括弧を含む文は、内側の `{`/`}` で深さが
+/// 上下する間は `;` があっても分割せず、深さが 0 に戻った後の `;`（または
+/// 波括弧そのものの閉じ）で初めて 1 断片として確定する。複数行にまたがる `use`
+/// 文もひと続きの文字列として保持され、行単位の `starts_with` では検出できない
+/// 複数行エイリアス import を後続の判定で捕捉できる。
 ///
 /// 単純な深さ追跡のみのため文字列リテラル中の `{`/`}`/`;` には非対応
-/// （`custom.rs` に該当パターンが無いことを前提とする。`strip_cfg_test_
-/// items` と同じ簡易実装方針）。
+/// （`custom.rs` に該当パターンが無いことを前提とする。`strip_cfg_test_items` と
+/// 同じ簡易実装方針）。
 fn split_top_level_statements(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -844,15 +786,12 @@ fn split_top_level_statements(content: &str) -> Vec<String> {
     out
 }
 
-/// `text` を「識別子トークン」と「区切り文字（1 文字）」に分解した
-/// トークン列へ変換する（空白は読み飛ばす）。`declares_pub_fn` 専用の
-/// ユーティリティ。`extract_identifier_tokens`（識別子のみを抽出する
-/// 既存関数）と異なり `(`／`<` などの区切り文字もトークンとして残す
-/// ことで、`pub`・`fn`・関数名の間に改行やコメント除去後の空白を挟んだ
-/// 有効な Rust 記法を、固定文字列一致ではなくトークン列の連続一致で
-/// 検出できるようにする（codex-review 指摘・PR #2212 その 5:
-/// `contains("pub fn custom(")`／`contains("pub fn custom<")` の固定
-/// 文字列一致は `pub\nfn custom(` のような改行を挟んだ宣言を見逃す）。
+/// `text` を「識別子トークン」と「区切り文字（1 文字）」に分解したトークン列へ
+/// 変換する（空白は読み飛ばす）。`declares_pub_fn` 専用。識別子のみを抽出する
+/// `extract_identifier_tokens` と異なり `(`／`<` などの区切り文字もトークンとして
+/// 残すことで、`pub`・`fn`・関数名の間に改行やコメント除去後の空白を挟んだ
+/// 宣言を、固定文字列一致（`pub\nfn custom(` を見逃す）ではなくトークン列の
+/// 連続一致で検出できるようにする。
 fn tokenize_including_punctuation(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = text.chars().collect();
@@ -880,18 +819,14 @@ fn tokenize_including_punctuation(text: &str) -> Vec<String> {
     tokens
 }
 
-/// `tokens[j..]` の先頭から連続する `fn` 宣言の修飾子トークン
-/// （`unsafe`／`const`／`async`／`extern` およびその ABI 文字列リテラル。
-/// 任意順・0 個以上の繰り返し）を読み飛ばし、修飾子列の直後の index を
-/// 返す（codex-review 指摘・PR #2212 その 11）: 旧実装は `unsafe`／
-/// `const`／`async` の 3 種のみを読み飛ばしており `pub extern "C" fn
-/// custom` のような ABI 指定付き宣言を見逃していた（`extern` トークンが
-/// `fn` 直前の位置に来るため `tokens.get(j) == Some("fn")` の一致に
-/// 失敗し `declares_pub_fn` が false を返す）。`extern` は ABI 文字列
-/// リテラル（`"C"` 等）を伴う場合と伴わない場合の両方が有効な Rust
-/// 記法であるため、`extern` の直後にトークン化された文字列リテラル
-/// （`"` 開始トークンから対応する `"` 終了トークンまで）が続けばそれも
-/// まとめて読み飛ばす。
+/// `tokens[j..]` の先頭から連続する `fn` 宣言の修飾子トークン（`unsafe`／
+/// `const`／`async`／`extern` およびその ABI 文字列リテラル。任意順・0 個以上の
+/// 繰り返し）を読み飛ばし、修飾子列の直後の index を返す。`extern` が `fn` の
+/// 直前に残ると `tokens.get(j) == Some("fn")` の一致に失敗し `declares_pub_fn` が
+/// false を返す（`pub extern "C" fn custom` 等）。`extern` は ABI 文字列リテラル
+/// （`"C"` 等）を伴う場合と伴わない場合の両方が有効なため、`extern` の直後に
+/// トークン化された文字列リテラル（`"` 開始トークンから対応する `"` 終了トークン
+/// まで）が続けばそれもまとめて読み飛ばす。
 fn skip_fn_declaration_qualifiers(tokens: &[String], mut j: usize) -> usize {
     loop {
         match tokens.get(j).map(String::as_str) {
@@ -917,30 +852,23 @@ fn skip_fn_declaration_qualifiers(tokens: &[String], mut j: usize) -> usize {
 }
 
 /// `content`（コメント除去済み想定）に `pub fn <fn_name>(` または
-/// `pub fn <fn_name><`（ジェネリクス付き）宣言が存在するかをトークン列
-/// の連続一致で判定する。`pub`・`fn`・`fn_name` の間の空白量（改行を
-/// 含む）に影響されない。`pub`・`fn` の間に `unsafe`／`const`／`async`／
-/// `extern`（ABI 文字列リテラル付き含む）修飾子（0 個以上・任意順の
-/// 繰り返し）が挟まる宣言も検出する（`skip_fn_declaration_qualifiers`。
-/// `crates/facade/tests/api_surface.rs::
-/// unapproved_onnx_pub_fn_with_qualifiers_is_flagged` が既に固定して
-/// いる `pub async fn`／`pub unsafe fn` の扱いに合わせる）。
-/// `pub(crate) fn ...` のようなスコープ付き可視性は「独立した `pub`
-/// トークンの直後に修飾子または `fn` トークンが続かない」ため一致しない
-/// （`pub` の直後に `(` が来る）——本関数の検査対象はあくまで無条件
-/// `pub fn` 宣言のみで、旧実装（固定文字列一致）と同じ可視性スコープの
-/// 扱いを保つ。
+/// `pub fn <fn_name><`（ジェネリクス付き）宣言が存在するかをトークン列の連続一致で
+/// 判定する。`pub`・`fn`・`fn_name` の間の空白量（改行を含む）に影響されない。
+/// `pub`・`fn` の間に `unsafe`／`const`／`async`／`extern`（ABI 文字列リテラル付き
+/// 含む）修飾子（0 個以上・任意順の繰り返し）が挟まる宣言も検出する
+/// （`skip_fn_declaration_qualifiers`。`crates/facade/tests/api_surface.rs::
+/// unapproved_onnx_pub_fn_with_qualifiers_is_flagged` が固定している
+/// `pub async fn`／`pub unsafe fn` の扱いに合わせる）。
+/// `pub(crate) fn ...` のようなスコープ付き可視性は、`pub` の直後に `(` が来て
+/// 修飾子または `fn` トークンが続かないため一致しない。検査対象は無条件
+/// `pub fn` 宣言のみ。
 fn declares_pub_fn(content: &str, fn_name: &str) -> bool {
     tokens_declare_pub_fn(&tokenize_including_punctuation(content), fn_name)
 }
 
 /// [`declares_pub_fn`] の本体（トークン列を直接受け取る版）。
-/// `content` 全体を対象にする [`declares_pub_fn`] とは別に、
 /// [`var_impl_block_bodies`] が抜き出した impl ブロック本体トークン列
-/// （部分スライス）に対しても同じ判定ロジックを適用できるようにする
-/// ため分離した（codex-review 追加 P1 指摘・PR #2212: `Var` への
-/// inherent／trait impl はクレート内の任意ファイルに書けるため、単一
-/// ファイル全体ではなく impl ブロック単位で走査する必要がある）。
+/// （部分スライス）にも同じ判定ロジックを適用できるように分離した。
 fn tokens_declare_pub_fn(tokens: &[String], fn_name: &str) -> bool {
     for (i, token) in tokens.iter().enumerate() {
         if token != "pub" {
@@ -957,89 +885,54 @@ fn tokens_declare_pub_fn(tokens: &[String], fn_name: &str) -> bool {
     false
 }
 
-/// `tokens`（コメント除去済み想定のファイル全体トークン列）から、
-/// `Var` 型に対する impl ブロック（`impl<...> Var { ... }` の inherent
-/// impl・`impl<...> Trait for Var { ... }` の trait impl の両方を含む）
-/// の本体トークン列をすべて抜き出す（codex-review 追加 P1 指摘・PR
-/// #2212: `var_rs_does_not_declare_pub_fn_custom` は `src/var.rs` のみを
-/// 走査していたため、`Var` への inherent impl を同クレート内の別ファイル
-/// （新規 module 等）に追加すると facade が再エクスポートする `Var` から
-/// 未承認の `Var::custom`／`Var::add_custom` へ到達できる一方、この否定
-/// ガードは通過してしまっていた）。
+/// `tokens`（コメント除去済み想定のファイル全体トークン列）から、`Var` 型に対する
+/// impl ブロック（`impl<...> Var { ... }` の inherent impl・`impl<...> Trait for
+/// Var { ... }` の trait impl の両方）の本体トークン列をすべて抜き出す。
+/// `Var` への impl はクレート内の任意ファイルに書けるため、単一ファイル全体では
+/// なく impl ブロック単位で走査する。
 ///
 /// 判定手順:
 /// 1. `impl` トークンを見つけたら、直後の generic parameter リスト
 ///    （`impl<T: Trait<U>> ...` 等）を山括弧の深さ追跡で読み飛ばす。
-///    これにより `impl<T: Trait<Var>> Foo` のような無関係な型パラメータ
-///    境界に現れる `Var` を、impl 対象そのものと誤認しない。
+///    `impl<T: Trait<Var>> Foo` のような無関係な型パラメータ境界に現れる `Var` を、
+///    impl 対象そのものと誤認しないため。
 /// 2. 続くヘッダー（型パス・`for`・`where` 節等）を開始 `{` まで走査し、
-///    独立したトークンとして `Var` が現れるかを記録する（`where` 節中の
-///    `Var` 出現は許容——過剰検出側に倒す fail-closed 方針。本関数は
-///    「否定ガードの検出漏れを防ぐ」ことが目的であり、対象を広げすぎて
-///    body が空振りするだけなら実害はない）。
-/// 3. 開始 `{` から対応する `}` までを中括弧の深さ追跡で本体として
-///    抜き出す（`extract_trait_body` と同じ方式）。**`tokens` は呼び
-///    出し側で [`normalize_source`] 済みの content をトークン化した
-///    ものであることを前提とする**——文字列・char リテラル中の
-///    `{`/`}` を素通しした生トークン列を渡すと、リテラル内の中括弧を
-///    実際の中括弧として誤カウントしてしまう（理由は
-///    [`normalize_source`] のドキュメンテーションコメント参照）。
+///    独立したトークンとして `Var` が現れるかを記録する（`where` 節中の `Var`
+///    出現は許容する。対象を広げすぎて body が空振りするだけなら実害はなく、
+///    否定ガードの検出漏れを防ぐ fail-closed 方針に沿う）。
+/// 3. 開始 `{` から対応する `}` までを中括弧の深さ追跡で本体として抜き出す
+///    （`extract_trait_body` と同じ方式）。**`tokens` は呼び出し側で
+///    [`normalize_source`] 済みの content をトークン化したものであることを
+///    前提とする**。文字列・char リテラル中の `{`/`}` を素通しした生トークン列
+///    では、リテラル内の中括弧を誤カウントする（理由は [`normalize_source`] の
+///    doc 参照）。
 /// 4. ヘッダーに `Var` が含まれていた場合のみ本体トークン列を返す。
 ///
-/// **ヘッダー走査中の `<...>`／`[...]`／`(...)` の深さ追跡**（Bugbot
-/// 指摘・PR #2212 第 2 ラウンド）: 手順 2 のヘッダー走査は「最初に現れ
-/// た `{` を本体開始」とみなす単純な実装だったため、`impl<const N:
-/// usize> Var where [(); { N }]: Sized { pub fn custom() {} }` のように
-/// where 節内の const ジェネリクス式（`[(); { N }]`）が `{`／`}` を
-/// 含むと、その `{` を本体開始と誤認してヘッダー走査を早期終了して
-/// しまい、実際の本体（`pub fn custom` を含む）を取りこぼす。本実装は
-/// ヘッダー走査中も `<`／`[`／`(` の深さを個別に追跡し、いずれも深さ 0
-/// の位置で現れた最初の `{` のみを本体開始として扱う。深さが 0 でない
-/// 間に現れる `{`／`}`（`[(); { N }]` 内の const ブロック等）は単に
-/// 読み飛ばす（対応する `[`／`]` の深さで囲まれている限り、内部の
-/// `{`／`}` 自体を追跡する必要はない）。
+/// **ヘッダー走査中の深さ追跡**: `<`／`[`／`(` の深さを個別に追跡し、いずれも
+/// 深さ 0 の位置で現れた最初の `{` だけを本体開始とする。`impl<const N: usize> Var
+/// where [(); { N }]: Sized { pub fn custom() {} }` の `[(); { N }]` 内の `{`／`}` は
+/// 深さが 0 でない間なので読み飛ばす。さらに `{`／`}` の深さ（`brace_depth`）も追跡し、
+/// `brace_depth > 0` の間は `<`／`>`／`[`／`]`／`(`／`)` を深さ追跡の対象外とする
+/// （const ジェネリクス既定値式 `{ 3 > 2 }` の比較演算子由来の `>` を山括弧の閉じと
+/// 誤認しないため）。`{` は他のすべての深さが 0 の場合のみ本体開始とみなし、
+/// それ以外は `brace_depth` を 1 増やして読み飛ばす（対応する `}` で減らす）。
+/// ジェネリクスの有無に依らず単一のループがヘッダー全体を走査する。
 ///
-/// **ヘッダー走査中の `{...}`（const ジェネリクス既定値式）の深さ追跡**
-/// （Bugbot 指摘・PR #2212 第 3 ラウンド）: 上記修正後も、ジェネリクス
-/// リストを事前に読み飛ばす別ループ（旧実装）が `<`／`>` トークンのみで
-/// 深さを数えていたため、`impl<const B: bool = { 3 > 2 }, const N:
-/// usize = { 1 }> Var { pub fn custom() {} }` のように const ジェネリ
-/// クス既定値式の中に比較演算子由来の `>`（`3 > 2`）が現れると、その
-/// `>` を誤って山括弧の閉じと数えてジェネリクスリストの途中で走査を
-/// 打ち切ってしまい、残りの `, const N: usize = { 1 }` 部分に含まれる
-/// `{`（第 2 引数の既定値式の開始）を本体開始と誤認してしまう
-/// （実際の本体である `pub fn custom` を取りこぼす）。本実装は事前
-/// スキップ用の別ループを廃止し、単一のヘッダー走査ループへ統合した
-/// うえで `{`／`}` の深さ（`brace_depth`）も追跡する: `brace_depth > 0`
-/// の間は `<`／`>`／`[`／`]`／`(`／`)` を深さ追跡の対象外とし
-/// （ネストした const 式の内部にある構文要素として無視する）、`{` は
-/// 「他のすべての深さが 0」の場合のみ本体開始とみなし、それ以外の
-/// `{` は単に `brace_depth` を 1 増やして読み飛ばす（対応する `}` で
-/// 減らす）。ジェネリクスの有無に依らずこの単一ループがヘッダー全体
-/// （`<...>`・型パス・`for`・`where` 節）を走査するため、事前スキップ
-/// ループは不要になった。
-///
-/// [`var_impl_block_bodies_with_aliases`] の `extra_var_aliases` を空
-/// スライスで呼ぶ薄いラッパー（既存の呼び出し元・回帰テストの互換性を
-/// 保つため。alias 判定が不要な合成入力のテストはこちらを使い続ける）。
+/// [`var_impl_block_bodies_with_aliases`] の `extra_var_aliases` を空スライスで
+/// 呼ぶ薄いラッパー（alias 判定が不要な合成入力のテストはこちらを使う）。
 fn var_impl_block_bodies(tokens: &[String]) -> Vec<Vec<String>> {
     var_impl_block_bodies_with_aliases(tokens, &[])
 }
 
-/// `tokens`（`fn` 宣言を含む任意の本体トークン列）に `fn <fn_name>(`
-/// または `fn <fn_name><`（ジェネリクス付き）宣言が存在するかを、
-/// 可視性修飾（`pub` の有無）を一切問わずトークン列の連続一致で判定
-/// する（codex-review P1 指摘・PR #2212: trait impl のメソッドは
-/// `impl Trait for Var { fn custom(&self) {} }` のように可視性修飾子を
-/// 一切書かずに宣言でき、それでもトレイトの可視性がそのまま公開 API と
-/// して機能する——`Var: Trait` かつ `Trait` が到達可能なら `Var::
-/// custom` は外部から呼べる。[`tokens_declare_pub_fn`] は `pub` 必須で
-/// 判定するため trait impl のメソッドを検出できず、[`var_impl_block_
-/// bodies_with_aliases_and_kind`] が trait impl と判定した本体にはこちら
-/// を使う）。`unsafe`／`const`／`async`／`extern` 等の修飾子は `fn`
-/// トークンの直前に来るため、修飾子の有無に関わらず `fn` トークン自体を
-/// 起点に走査すれば足りる（[`skip_fn_declaration_qualifiers`] を経由
-/// する必要がない）。
+/// `tokens`（`fn` 宣言を含む任意の本体トークン列）に `fn <fn_name>(` または
+/// `fn <fn_name><`（ジェネリクス付き）宣言が存在するかを、可視性修飾（`pub` の有無）を
+/// 問わずトークン列の連続一致で判定する。trait impl のメソッドは可視性修飾子を
+/// 書かずに宣言でき、`Var: Trait` かつ `Trait` が到達可能なら `Var::custom` は
+/// 外部から呼べる。[`tokens_declare_pub_fn`] は `pub` 必須で検出できないため、
+/// [`var_impl_block_bodies_with_aliases_and_kind`] が trait impl と判定した本体には
+/// こちらを使う。`unsafe`／`const`／`async`／`extern` 等の修飾子は `fn` の直前に
+/// 来るため、`fn` トークン自体を起点に走査すれば足りる
+/// （[`skip_fn_declaration_qualifiers`] は不要）。
 fn tokens_declare_fn(tokens: &[String], fn_name: &str) -> bool {
     for (i, token) in tokens.iter().enumerate() {
         if token == "fn"
@@ -1052,21 +945,17 @@ fn tokens_declare_fn(tokens: &[String], fn_name: &str) -> bool {
     false
 }
 
-/// [`var_impl_block_bodies`] の本体（codex-review P1 指摘・PR #2212 その
-/// 続き。イシュー #2064）: ヘッダー判定は文字どおりの `Var` トークンの
-/// 有無のみを見ていたため、同一クレート内の別ファイルで `use crate::Var
-/// as V; impl V<'_> { pub fn custom(...) {} }` のように import alias を
-/// 経由すると、`header_has_var` が false のまま否定ガード
-/// （`autodiff_src_does_not_declare_pub_fn_custom_on_var`）を素通りできて
-/// しまっていた。本関数は呼び出し元が同一ファイルから事前に収集した
-/// `Var` の alias 名集合（[`find_var_alias_declarations`]。`use ... Var as
-/// X`／`type X = Var...;` を検出する）を `extra_var_aliases` として受け取り、
-/// ヘッダー走査中に `Var` そのものだけでなくこれらの alias 名のいずれかが
-/// 独立したトークンとして現れた場合も impl 対象を `Var` とみなす。
-/// alias 解決自体は行わず、同一ファイル内で検出済みの alias 名との文字列
-/// 一致のみで判定する（`autodiff_src_does_not_alias_var` が alias 宣言
-/// 自体を fail-closed に拒否するため、alias 経由の impl も両テストの
-/// 組み合わせで検出できる）。
+/// [`var_impl_block_bodies`] の本体。ヘッダー判定が文字どおりの `Var` トークンの
+/// 有無のみだと、同一クレート内の別ファイルで `use crate::Var as V; impl V<'_> {
+/// pub fn custom(...) {} }` のように import alias を経由した場合に `header_has_var`
+/// が false のまま否定ガード（`autodiff_src_does_not_declare_pub_fn_custom_on_var`）を
+/// 素通りする。本関数は呼び出し元が同一ファイルから事前に収集した `Var` の alias
+/// 名集合（[`find_var_alias_declarations`]。`use ... Var as X`／`type X = Var...;`
+/// を検出する）を `extra_var_aliases` として受け取り、ヘッダー走査中に `Var` または
+/// これらの alias 名のいずれかが独立したトークンとして現れた場合も impl 対象を
+/// `Var` とみなす。alias 解決自体は行わず、検出済みの alias 名との文字列一致のみで
+/// 判定する（`autodiff_src_does_not_alias_var` が alias 宣言自体を fail-closed に
+/// 拒否するため、alias 経由の impl も両テストの組み合わせで検出できる）。
 fn var_impl_block_bodies_with_aliases(
     tokens: &[String],
     extra_var_aliases: &[String],
@@ -1077,30 +966,22 @@ fn var_impl_block_bodies_with_aliases(
         .collect()
 }
 
-/// [`var_impl_block_bodies_with_aliases`] の本体（codex-review P1
-/// 指摘・PR #2212 第 4 ラウンド）。trait impl（`impl<...> Trait for Var
-/// { ... }`）と inherent impl（`impl<...> Var { ... }`）を区別せず本体
-/// トークン列のみを返す旧実装では、`autodiff_src_does_not_declare_pub_
-/// fn_custom_on_var` が [`tokens_declare_pub_fn`]（`pub` 必須）のみを
-/// 適用していたため、trait impl 経由で `pub` を書かずに宣言された
-/// `fn custom`（`impl SomeTrait for Var { fn custom(&self) {} }`。
-/// トレイト実装のメソッドは可視性修飾子を持たず、トレイト自体の可視性が
-/// そのまま公開 API として機能する）を見逃していた。本関数はヘッダー
-/// 走査中に独立した `for` トークン（深さ 0。`impl<...> Trait for Var`
-/// の区切り）の出現を記録し、本体トークン列と合わせて `is_trait_impl`
-/// フラグをタプルで返す。呼び出し側（否定ガード本体）はこのフラグに
-/// 応じて trait impl には [`tokens_declare_fn`]（可視性不問）、
-/// inherent impl には従来どおり [`tokens_declare_pub_fn`]（`pub` 必須）
-/// を使い分ける。
+/// [`var_impl_block_bodies_with_aliases`] の本体。trait impl
+/// （`impl<...> Trait for Var { ... }`）と inherent impl（`impl<...> Var { ... }`）を
+/// 区別し、本体トークン列と `is_trait_impl` フラグのタプルで返す。
+/// trait impl のメソッドは可視性修飾子を持たず（`impl SomeTrait for Var { fn
+/// custom(&self) {} }`）、トレイト自体の可視性がそのまま公開 API になるため、
+/// `pub` 必須の [`tokens_declare_pub_fn`] だけでは見逃す。ヘッダー走査中に深さ 0 の
+/// 独立した `for` トークン（`impl<...> Trait for Var` の区切り）の出現を記録し、
+/// 呼び出し側はこのフラグに応じて trait impl には [`tokens_declare_fn`]（可視性
+/// 不問）、inherent impl には [`tokens_declare_pub_fn`]（`pub` 必須）を使い分ける。
 ///
-/// **過剰検出側に倒す既知の限界**: where 節中の高階トレイト境界
-/// （HRTB。例: `impl<F> Var where F: for<'a> Fn(&'a i32) { fn custom(&self)
-/// {} }`）に現れる `for` も深さ 0 として拾ってしまい、実際には inherent
-/// impl であっても trait impl と誤分類しうる。この場合 `pub` の有無を
-/// 問わず `fn custom` を検出するため、本来は非公開で無害な同名メソッド
-/// を誤って違反と報告する可能性があるが、逆方向（trait impl 経由の
-/// 本物の公開漏れを見逃す）よりは安全側であり、本ファイル全体が採用する
-/// fail-closed 方針（過剰検出を許容し検出漏れを避ける）と整合する。
+/// **過剰検出側に倒す既知の限界**: where 節中の高階トレイト境界（HRTB。例:
+/// `impl<F> Var where F: for<'a> Fn(&'a i32) { fn custom(&self) {} }`）に現れる
+/// `for` も深さ 0 として拾い、inherent impl を trait impl と誤分類しうる。この場合
+/// `pub` の有無を問わず `fn custom` を検出するため、非公開で無害な同名メソッドを
+/// 違反と報告しうるが、trait impl 経由の本物の公開漏れを見逃すよりは安全側で、
+/// 本ファイル全体の fail-closed 方針（過剰検出を許容し検出漏れを避ける）と整合する。
 fn var_impl_block_bodies_with_aliases_and_kind(
     tokens: &[String],
     extra_var_aliases: &[String],
@@ -1198,13 +1079,11 @@ fn var_impl_block_bodies_with_aliases_and_kind(
         if header_has_var {
             bodies.push((tokens[body_start..body_end].to_vec(), is_trait_impl));
         }
-        // `body_end + 1`（本体を丸ごと読み飛ばす）にはしない: Rust では
-        // 関数本体の中に別の impl ブロックをネストできる（`impl Other {
-        // fn g() { impl Var { pub fn custom(&self) {} } } }`）ため、
-        // 本体を丸ごとスキップすると内側の `impl Var` を見逃してしまう
-        // （codex-review 追加 P1 指摘・PR #2212）。`body_start` から
-        // 再走査することで、この外側ループ自身がネストした `impl` トー
-        // クンを別途検出する。
+        // `body_end + 1`（本体を丸ごと読み飛ばす）にはしない: 関数本体の中に
+        // 別の impl ブロックをネストできる（`impl Other { fn g() { impl Var {
+        // pub fn custom(&self) {} } } }`）ため、本体を丸ごとスキップすると内側の
+        // `impl Var` を見逃す。`body_start` から再走査し、外側ループ自身が
+        // ネストした `impl` トークンを検出する。
         i = body_start;
     }
     bodies
@@ -1213,9 +1092,7 @@ fn var_impl_block_bodies_with_aliases_and_kind(
 /// `line` 先頭の可視性修飾（`pub`／`pub(crate)`／`pub(super)`／
 /// `pub(in ...)` 等）を読み飛ばした残りを返す（可視性修飾が無ければ
 /// そのまま `trim_start()` した文字列を返す）。`pub type Tensor = ...;`
-/// のような可視性付き宣言を `type ` 始まりの行と同一視して判定するために
-/// 使う（codex-review 指摘・PR #2212 その 3。旧実装は `type ` 始まりの
-/// 行のみを対象としており `pub type` を取りこぼしていた）。
+/// のような可視性付き宣言を `type ` 始まりの行と同一視して判定するために使う。
 fn strip_visibility_prefix(line: &str) -> &str {
     let trimmed = line.trim_start();
     let Some(after_pub) = trimmed.strip_prefix("pub") else {
@@ -1232,17 +1109,14 @@ fn strip_visibility_prefix(line: &str) -> &str {
 
 /// `statement` 先頭に連続する外部属性（`#[...]`。`#[derive(Debug)]`・
 /// `#[allow(unused_imports)]` 等）を、`[`／`]` の深さ追跡（ネスト対応。
-/// `#[cfg(feature = "x")]` のような属性内の文字列リテラル中の `[`／`]`
-/// は非対応——`custom.rs` に該当パターンが無いことを前提とする単純な
-/// 実装方針は `split_top_level_statements` と同じ）で読み飛ばし、
-/// 属性の後に残る item 本体（可視性修飾・`use`／`type` キーワード等）
-/// の先頭を返す（codex-review 指摘・PR #2212 その 13）:
-/// `split_top_level_statements` は属性とその直後の item を 1 ステート
-/// メントとして結合するため、`#[allow(unused_imports)] use crate::
-/// BackendOps as Ops;` のように外部属性が先頭に付くと、後続の
-/// `strip_visibility_prefix`／`strip_keyword_prefix` が期待する
-/// 「可視性修飾または `use`／`type` キーワードで始まる」という前提が
-/// 崩れ、alias 検出・type エイリアス検査の両ループを素通りしてしまう。
+/// `#[cfg(feature = "x")]` のような属性内の文字列リテラル中の `[`／`]` は非対応。
+/// `custom.rs` に該当パターンが無いことを前提とする単純な実装方針は
+/// `split_top_level_statements` と同じ）で読み飛ばし、属性の後に残る item 本体
+/// （可視性修飾・`use`／`type` キーワード等）の先頭を返す。
+/// `split_top_level_statements` は属性とその直後の item を 1 ステートメントに
+/// 結合するため、属性を読み飛ばさないと後続の `strip_visibility_prefix`／
+/// `strip_keyword_prefix` の前提が崩れ、alias 検出・type エイリアス検査の両ループを
+/// 素通りする。
 fn strip_leading_attributes(statement: &str) -> &str {
     let mut rest = statement.trim_start();
     while let Some(after_hash) = rest.strip_prefix('#') {
@@ -1278,49 +1152,37 @@ fn strip_leading_attributes(statement: &str) -> &str {
 
 /// `crates/autodiff/src/custom.rs` の `CustomFunction` trait が
 /// `BackendOps`／`Tape`／`Var`／`Device`／`NodeId`（グラフ構築・デバイス
-/// 結線に関わる型）を一切シグネチャへ含まないことを固定する（イシュー
-/// #2064 §12.5 (b) 第 3 項）。`docs/autodiff-custom-function-decision.md`
-/// §12.4「契約」が定める「`forward`／`backward` は host `Tensor<f32>`
-/// のみを受け渡す（`BackendOps` 非露出）」「`'static` 境界により `&Tape`・
-/// `Var<'t>` を捕捉できない」という設計の構造的裏付けを、trait 定義
-/// そのものの grep で確認する（実装 `CustomFn`〈`pub(crate)` newtype。
-/// `Arc<dyn CustomFunction>` を保持〉やモジュール doc コメントは走査
-/// 対象に含めない——trait 定義の外側に `Tape` 等の語が現れても本テスト
-/// の関心事ではないため、`extract_trait_body` で trait 本体のみへ絞る）。
-/// trait 本体自身のドキュメンテーションコメント（`///`。§12.4「契約」の
-/// 説明文が `Tape`・`Var` 等の語を含む）はシグネチャではないため、
-/// `//` 行を除去してからシグネチャのみを検査する。
+/// 結線に関わる型）を一切シグネチャへ含まないことを固定する。
+/// `docs/autodiff-custom-function-decision.md` §12.4「契約」が定める
+/// 「`forward`／`backward` は host `Tensor<f32>` のみを受け渡す（`BackendOps`
+/// 非露出）」「`'static` 境界により `&Tape`・`Var<'t>` を捕捉できない」の構造的
+/// 裏付けを、trait 定義そのものの grep で確認する。実装 `CustomFn` や
+/// モジュール doc コメントは対象外で、`extract_trait_body` で trait 本体のみへ
+/// 絞る。trait 本体自身の `///`（§12.4「契約」の説明文が `Tape`・`Var` 等の語を
+/// 含む）はシグネチャではないため、`//` 行を除去してからシグネチャのみを検査する。
 ///
-/// **ヘッダー（supertrait 境界）は専用の `extract_trait_header` で
-/// 独立判定する**（codex-review 指摘・PR #2212 その 1）: ヘッダー＋
-/// メソッド本体全体（`extract_trait_body`）に対する `contains` 判定では、
-/// supertrait から `Send`／`Sync`／`'static` を落としても同じ文字列が
-/// メソッドシグネチャ側に残っていれば検査を素通りしてしまうため、
-/// 必須境界の有無判定はヘッダー行のみに限定する。
+/// **ヘッダー（supertrait 境界）は専用の `extract_trait_header` で独立判定する**:
+/// ヘッダー＋メソッド本体全体（`extract_trait_body`）に対する `contains` 判定では、
+/// supertrait から `Send`／`Sync`／`'static` を落としても同じ文字列がメソッド
+/// シグネチャ側に残っていれば素通りするため、必須境界の有無判定はヘッダー行のみに
+/// 限定する。
 ///
-/// **禁止識別子の denylist に加えて allowlist 判定も行う**（codex-review
-/// 指摘・PR #2212 その 2）: 固定識別子の文字列検索（denylist）のみでは
-/// `use ... as Ops` のような型エイリアス経由で禁止型を別名で混入させて
-/// もこのテストで検出できない。import／alias 解決は行わず、シグネチャに
-/// 現れる識別子トークンを現行シグネチャの実際のトークン集合そのもの
-/// （`ALLOWED_SIGNATURE_TOKENS`）と突き合わせる fail-closed 方式で
-/// 補完し、未知の識別子（エイリアス経由の混入を含む）を検出する。
-/// さらに、`use ... as ...`（エイリアス import）・`type ... = <禁止型>;`
-/// （型エイリアスによる禁止型の再エクスポート）が `custom.rs` に
-/// 存在しないことも構造的に固定し、別名混入の経路自体を塞ぐ。
+/// **禁止識別子の denylist に加えて allowlist 判定も行う**: denylist のみでは
+/// `use ... as Ops` のような型エイリアス経由の混入を検出できない。import／alias
+/// 解決は行わず、シグネチャに現れる識別子トークンを現行シグネチャの実際の
+/// トークン集合（`ALLOWED_SIGNATURE_TOKENS`）と突き合わせる fail-closed 方式で
+/// 補完し、未知の識別子を検出する。さらに `use ... as ...` と
+/// `type ... = <禁止型>;` が `custom.rs` に存在しないことも構造的に固定し、
+/// 別名混入の経路自体を塞ぐ。
 #[test]
 fn custom_function_trait_signatures_are_host_tensor_only() {
     let custom_rs = autodiff_crate_root().join("src/custom.rs");
     let content = read_to_string_or_panic(&custom_rs);
-    // コメント（行・ブロック。ネスト対応）と文字列・char リテラルの
-    // 中身を単一パスで正規化した全文（`content` 中の位置に依存する
-    // 走査は以降すべてこの `normalized` を対象にする。codex-review
-    // 指摘・PR #2212 その 6・第 2 ラウンド指摘 1・2: ブロックコメント
-    // 中や文字列リテラル中の偽トレイト定義を `extract_trait_body`／
-    // `extract_supertrait_bound_tokens` が誤って最初の一致として抜き
-    // 出す迂回、および文字列リテラル中の `//` が実コメントの開始と
-    // 誤認され後続コードが失われる迂回を、単一パスの [`normalize_
-    // source`] で構造的に塞ぐ）。
+    // コメント（行・ブロック。ネスト対応）と文字列・char リテラルの中身を
+    // 単一パスで正規化した全文。`content` 中の位置に依存する走査は以降すべて
+    // この `normalized` を対象にする（ブロックコメント・文字列リテラル中の偽
+    // トレイト定義を最初の一致として抜き出す迂回と、文字列中の `//` を実コメントと
+    // 誤認して後続コードが失われる迂回を、単一パスの [`normalize_source`] で塞ぐ）。
     let normalized = normalize_source(&content);
 
     let supertrait_bounds = extract_supertrait_bound_tokens(&normalized, "CustomFunction");
@@ -1400,44 +1262,24 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
         );
     }
 
-    // 別名混入の経路自体を構造的に塞ぐ（allowlist 判定は現行シグネチャに
-    // 対する静的な検査であり、将来 `use ... as` で禁止型を別名 import
-    // されると allowlist 側の更新と一緒に通ってしまう。よってファイル
-    // 全体を対象に、エイリアス import 自体を禁止する）。
+    // 別名混入の経路自体を構造的に塞ぐ: allowlist 判定は現行シグネチャへの
+    // 静的な検査で、将来 `use ... as` で禁止型を別名 import されると allowlist
+    // 側の更新と一緒に通ってしまう。よってファイル全体でエイリアス import 自体を
+    // 禁止する。
     //
-    // 文単位（波括弧の深さ 0 の `;` まで）でステートメントを再構成して
-    // から判定する（codex-review 指摘・PR #2212 その 3: 行単位
-    // `trimmed.starts_with("use ")`／`starts_with("type ")` は
-    // `use crate::{\n    BackendOps as Tensor,\n};` のような複数行
-    // 波括弧 import や `pub type Tensor = BackendOps;` のような可視性
-    // 修飾付き宣言を検出できなかった。`split_top_level_statements` は
-    // 波括弧のペアをまたいで `;` まで 1 文として保持するため、複数行
-    // `use` もひと続きの文字列として判定できる）。
+    // 判定は文単位（波括弧の深さ 0 の `;` まで）で再構成してから行う。
+    // 行単位の `starts_with` では複数行の波括弧 import や可視性修飾付き宣言を
+    // 検出できない。
     //
-    // `use` 文自体の判定は `strip_visibility_prefix` を先に適用する
-    // （codex-review 指摘・PR #2212 その 4／Bugbot 指摘: 旧実装は
-    // `statement.starts_with("use ")` のみを見ており、`pub use`・
-    // `pub(crate) use` のような可視性修飾付き use 文を素通りしていた。
-    // `type ` 判定と同じ「可視性修飾を読み飛ばしてから判定する」方針に
-    // 揃える）。
-    //
-    // alias 検出は `.contains(" as ")` の固定文字列一致ではなく、
-    // `extract_identifier_tokens` によるトークン化を用いる
-    // （codex-review 指摘・PR #2212 その 4: タブ区切り
-    // `BackendOps\tas\tTensor` や `BackendOps as/* alias */Tensor`
-    // のようにコメントが `as` 直後へ隙間なく挟まるケースは、前後に
-    // 半角スペースを要求する `" as "` 一致では見逃す。`as` は Rust の
-    // 予約語で識別子として現れないため、トークン列に独立した `as`
-    // トークンが 1 つでも含まれていれば alias import とみなせる。
-    // トークナイザは英数字／`_`／先頭の `'` のみを識別子境界とするため、
-    // 空白種別（スペース・タブ・改行）やコメント区切り文字（`/*`・`*/`）
-    // の違いに影響されない）。
-    //
-    // `use ` 判定は固定スペース 1 個の `starts_with` ではなく
-    // `strip_keyword_prefix`（トークン境界での識別子一致）を使う
-    // （codex-review 指摘・PR #2212 その 7: `use\ncrate::{...}` のように
-    // `use` の直後に改行が来る有効な Rust 記法を `starts_with("use ")`
-    // は見逃す）。
+    // - `use` 文は `strip_visibility_prefix` を先に適用し、`pub use`・
+    //   `pub(crate) use` も対象にする。判定は固定スペース 1 個の `starts_with`
+    //   ではなく `strip_keyword_prefix`（トークン境界での識別子一致）で行い、
+    //   `use\ncrate::{...}` のように `use` の直後に改行が来る記法も見逃さない。
+    // - alias 検出は `.contains(" as ")` ではなく `extract_identifier_tokens` の
+    //   トークン列で行う。タブ区切りや `as/* alias */Tensor` のように前後の
+    //   半角スペースが無い形は `" as "` 一致では見逃す。`as` は予約語で識別子と
+    //   して現れず、トークナイザは英数字／`_`／先頭の `'` のみを識別子境界とする
+    //   ため、独立した `as` トークンがあれば alias import とみなせる。
     for statement in split_top_level_statements(&normalized) {
         let after_attributes = strip_leading_attributes(&statement);
         let after_visibility = strip_visibility_prefix(after_attributes);
@@ -1453,10 +1295,9 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
                  import を使わない設計とする）"
             );
         }
-        // `pub`／`pub(crate)` 等の可視性修飾を読み飛ばしてから `type` を
-        // 判定する（旧実装は `type ` 始まりの行しか見ておらず `pub type`
-        // を取りこぼしていた。さらに `strip_keyword_prefix` により
-        // `type\nTensor = ...` のような改行を挟んだ宣言も見逃さない）。
+        // 可視性修飾（`pub`／`pub(crate)` 等）を読み飛ばしてから `type` を判定する。
+        // `strip_keyword_prefix` により `type\nTensor = ...` のように改行を挟んだ
+        // 宣言も見逃さない。
         if strip_keyword_prefix(after_visibility, "type").is_some() {
             for forbidden in FORBIDDEN_IDENTIFIERS {
                 assert!(
@@ -1468,26 +1309,19 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
         }
     }
 
-    // ローカル型定義による同名別型の混入を遮断する（codex-review 指摘・
-    // PR #2212 その 5）: `ALLOWED_SIGNATURE_TOKENS` は名前ベースの許可
-    // のため、`use ... as ...` によるエイリアスを禁止しても
-    // `pub struct Tensor(BackendOps);` のように custom.rs 内で `Tensor`
-    // という名前の別型を直接定義されると、シグネチャ上は allowlist を
-    // 素通りしたまま実質的に禁止型（`BackendOps`）を混入できてしまう。
-    // `strip_prefix` によるステートメント先頭一致（旧実装）は
-    // `#[derive(Debug)]` 等の属性行や `struct`／`Tensor` 間の改行がある
-    // と検出漏れになるため、コメント除去済みの全文をトークン化し
-    // `struct`／`enum`／`type` トークンの直後に `Tensor` トークンが続く
-    // 箇所を走査する（空白・改行・属性行の位置に依存しない）。
+    // ローカル型定義による同名別型の混入を遮断する: `ALLOWED_SIGNATURE_TOKENS` は
+    // 名前ベースの許可のため、`pub struct Tensor(BackendOps);` のように custom.rs
+    // 内で `Tensor` という別型を直接定義されると、allowlist を素通りしたまま
+    // 禁止型（`BackendOps`）を混入できる。ステートメント先頭一致では属性行
+    // （`#[derive(Debug)]` 等）や `struct`／`Tensor` 間の改行で検出漏れになるため、
+    // コメント除去済みの全文をトークン化し、`struct`／`enum`／`type` の直後に
+    // `Tensor` が続く箇所を走査する。
     //
-    // `type` も対象に含める（codex-review 指摘・PR #2212 その 8）:
-    // 直前の type エイリアス検査（上記ループ内）は右辺が
-    // `FORBIDDEN_IDENTIFIERS` の固定 denylist に一致する場合のみ拒否
-    // するため、`type Tensor = SomeOtherType;` のように denylist に
-    // 載っていない任意の型へすり替える宣言を見逃す。`Tensor` という
-    // 名前のローカル型エイリアス自体を構造的に禁止すれば、右辺の型が
-    // 何であっても（denylist の有無に関係なく）「シグネチャの `Tensor`
-    // は必ず canonical import 由来」という不変条件を保てる。
+    // `type` も対象に含める: 直前の type エイリアス検査は右辺が
+    // `FORBIDDEN_IDENTIFIERS` の denylist に一致する場合のみ拒否するため、
+    // `type Tensor = SomeOtherType;` を見逃す。`Tensor` という名前の
+    // ローカル型エイリアス自体を禁止すれば、右辺が何であっても「シグネチャの
+    // `Tensor` は必ず canonical import 由来」という不変条件を保てる。
     let all_tokens = tokenize_including_punctuation(&normalized);
     let local_tensor_type_declared = all_tokens
         .windows(2)
@@ -1499,15 +1333,13 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
          なりうるため、本ファイルでは定義しない設計とする）"
     );
 
-    // シグネチャの `Tensor` トークンが指す型を一意に固定する（import 元
-    // の完全パス検査。codex-review 指摘・PR #2212 その 5）: `Tensor` を
-    // import する `use` 文が 1 つ以上あり、そのすべてが
-    // `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを
-    // 検査する（`crate::Tensor` や別クレートの同名型を経由した再
-    // エクスポートでは一致しない）。判定ロジックは
-    // `find_canonical_tensor_import` に切り出し、回帰テスト
-    // （`architecture_boundary_bypass_scenarios_are_detected`）から
-    // 任意の合成入力に対しても同じ経路で検証できるようにする。
+    // シグネチャの `Tensor` トークンが指す型を一意に固定する（import 元の完全
+    // パス検査）: `Tensor` を import する `use` 文が 1 つ以上あり、そのすべてが
+    // `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを検査する
+    // （`crate::Tensor` や別クレートの同名型を経由した再エクスポートでは一致
+    // しない）。判定は `find_canonical_tensor_import` に切り出し、回帰テスト
+    // （`architecture_boundary_bypass_scenarios_are_detected`）から合成入力でも
+    // 同じ経路で検証する。
     match find_canonical_tensor_import(&normalized) {
         Ok(true) => {}
         Ok(false) => panic!(
@@ -1518,31 +1350,24 @@ fn custom_function_trait_signatures_are_host_tensor_only() {
     }
 }
 
-/// `content` のトップレベル `use` 文を走査し、`Tensor` を import する
-/// 文がすべて無条件（`cfg`／`cfg_attr` 属性が付いていない）かつ
-/// `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを検査
-/// する（`custom_function_trait_signatures_are_host_tensor_only` と、
-/// その迂回シナリオ回帰テスト `architecture_boundary_bypass_scenarios_
-/// are_detected` の双方から呼ぶ共通ロジック）。
+/// `content` のトップレベル `use` 文を走査し、`Tensor` を import する文が
+/// すべて無条件（`cfg`／`cfg_attr` 属性が付いていない）かつ
+/// `fandhe_ai_tensor_core::Tensor` という完全パスと一致することを検査する
+/// （`custom_function_trait_signatures_are_host_tensor_only` と、迂回シナリオ
+/// 回帰テスト `architecture_boundary_bypass_scenarios_are_detected` の
+/// 双方から呼ぶ共通ロジック）。
 ///
 /// - 条件付き Tensor import（`cfg`／`cfg_attr` のいずれかが付いた
-///   `use ... Tensor;`）が 1 つでも見つかった場合は `Err` を返す
-///   （codex-review 指摘・PR #2212 その 15）: パスが
-///   `fandhe_ai_tensor_core::Tensor` と一致していても拒否する。旧実装は
-///   「`#[cfg(test)]` 配下の import だけを canonical 判定から除外する」
-///   という設計だったが、`statement_has_cfg_test_attribute` の判定単位
-///   （ステートメント全体のトークン列に `cfg(test)` という並びが**任意の
-///   位置**に現れるか）では (1) 常に無効な `#[cfg(any())]` が付いた
-///   canonical import を素通しし、(2) `#[cfg_attr(any(), cfg(test))]`
-///   のように属性の**引数内**に `cfg(test)` を含むだけの別属性まで
-///   「cfg(test) 属性付き」と誤判定してパス不一致の検証ごと迂回できて
-///   いた。本関数は「トップレベルの Tensor import には `cfg`／
-///   `cfg_attr` のいずれの属性も一切許さない」という、より単純で
-///   構文的に検証可能な不変条件へ置き換える（テスト専用 import が
-///   必要な場合は `#[cfg(test)] mod` 内に置く前提。`mod` ブロックは
-///   `split_top_level_statements` が 1 ステートメントとして丸ごと
-///   グループ化し、`strip_keyword_prefix(_, "use")` が `mod` 始まりの
-///   文には一致しないため、この検査の走査対象に元から入らない）。
+///   `use ... Tensor;`）が 1 つでも見つかった場合は `Err` を返す。パスが
+///   `fandhe_ai_tensor_core::Tensor` と一致していても拒否する。
+///   `#[cfg(test)]` だけを除外する判定では、常に無効な `#[cfg(any())]` 付きの
+///   canonical import を素通しし、`#[cfg_attr(any(), cfg(test))]` のように
+///   引数内にだけ `cfg(test)` を含む別属性でパス検証ごと迂回できるため、
+///   `cfg`／`cfg_attr` のいずれの属性も一切許さない。テスト専用 import が
+///   必要な場合は `#[cfg(test)] mod` 内に置く（`mod` ブロックは
+///   `split_top_level_statements` が 1 ステートメントにまとめ、
+///   `strip_keyword_prefix(_, "use")` が `mod` 始まりの文に一致しないため、
+///   この検査の走査対象に元から入らない）。
 /// - 無条件かつ完全パス不一致の import が見つかった場合も `Err` を返す。
 /// - 無条件かつ完全パス一致の import が 1 つ以上見つかれば `Ok(true)`、
 ///   1 つも見つからなければ `Ok(false)` を返す。
@@ -1576,65 +1401,39 @@ fn find_canonical_tensor_import(content: &str) -> Result<bool, String> {
     Ok(canonical_found)
 }
 
-/// `crates/autodiff/src` 配下のいずれのファイルにも、`Var` への impl
-/// ブロック（inherent／trait 双方）が `pub fn custom(`／`pub fn custom<`・
-/// `pub fn add_custom(`／`pub fn add_custom<` 宣言を持たないことを固定
-/// する（イシュー #2064 §12.5 (b) 第 3 項）。facade は `Var` を型ごと
-/// 再エクスポートしているため、`Var::custom`（または `add_custom`）が
-/// 生えると `Tape::custom` の facade 転送メソッド不在ガード
+/// `crates/autodiff/src` 配下のいずれのファイルにも、`Var` への impl ブロック
+/// （inherent／trait 双方）が `pub fn custom(`／`pub fn custom<`・
+/// `pub fn add_custom(`／`pub fn add_custom<` 宣言を持たないことを固定する。
+/// facade は `Var` を型ごと再エクスポートしているため、`Var::custom` が生えると
+/// `Tape::custom` の facade 転送メソッド不在ガード
 /// （`crates/facade/tests/api_surface.rs::
-/// facade_tape_does_not_expose_custom_forwarding_method`）を経由せずに
-/// 承認 (b) 前の到達経路が生まれてしまう（`docs/autodiff-custom-
-/// function-decision.md` §12.4「入口」の設計根拠）。
+/// facade_tape_does_not_expose_custom_forwarding_method`）を経由せずに未承認の
+/// 到達経路が生まれる（`docs/autodiff-custom-function-decision.md` §12.4）。
 ///
-/// **`src/var.rs` のみを走査する旧実装の死角**（codex-review 追加 P1
-/// 指摘・PR #2212）: inherent `impl Var { ... }` は Rust の言語仕様上
-/// 同一クレート内のどのファイルにも書ける（`var.rs` に定義する必要が
-/// ない）。旧実装は `src/var.rs` の内容にしか `declares_pub_fn` を
-/// 適用していなかったため、たとえば新規モジュール（`src/foo.rs`）に
-/// `impl Var { pub fn custom(...) { ... } }` を追加しても本ガードは
-/// 素通りしてしまい、facade 再エクスポート経由で未承認の入口へ到達
-/// 可能になっていた。本実装は `visit_rs_files` で `src/` 全体を再帰
-/// 走査し、各ファイルを [`normalize_source`]（コメント除去・文字列／
-/// char リテラル内容の空白化を単一パスで行う。旧 `strip_comments` →
-/// `strip_string_literal_contents` の 2 パス方式は、1 パス目の時点で
-/// 文字列リテラル中の `//` を実コメントと誤認して後続コードごと削って
-/// しまう構造的欠陥を持つため使わない）した上で [`var_impl_block_
-/// bodies`] により「ヘッダーに `Var` を含む impl ブロック」の本体のみを
-/// 抜き出し、その本体トークン列に対して [`tokens_declare_pub_fn`] を
-/// 適用する（`impl Other { pub fn custom() {} }` のような無関係な型への
-/// 同名メソッドは検出対象外のまま。ネストした impl ブロック——関数本体
-/// の中に書かれた `impl Var` 等——も [`var_impl_block_bodies`] が
-/// 取りこぼさない）。
+/// inherent `impl Var { ... }` は同一クレート内のどのファイルにも書けるため、
+/// `visit_rs_files` で `src/` 全体を再帰走査する。各ファイルを
+/// [`normalize_source`]（コメント除去・文字列／char リテラル内容の空白化を
+/// 単一パスで行う）し、[`var_impl_block_bodies`] で「ヘッダーに `Var` を含む
+/// impl ブロック」の本体だけを抜き出して [`tokens_declare_pub_fn`] を適用する。
+/// 無関係な型への同名メソッドは対象外で、関数本体内の `impl Var` も取りこぼさない。
 #[test]
 fn autodiff_src_does_not_declare_pub_fn_custom_on_var() {
     let src_dir = autodiff_crate_root().join("src");
     let mut violations: Vec<String> = Vec::new();
     visit_rs_files(&src_dir, &mut |path, content| {
-        // 単一パスの正規化（コメント除去・文字列／char リテラル中身の
-        // 空白化。`pub/* separator */ fn custom` のようなブロックコメント
-        // を挟んだ宣言、`"//"` を含む文字列リテラル、文字列・char リテ
-        // ラル内の `{`／`}` のいずれも構造的に扱える。codex-review 指摘・
-        // PR #2212 その 12・第 2 ラウンド指摘 1）。
+        // 単一パスの正規化（コメント除去・文字列／char リテラル中身の空白化）。
+        // ブロックコメントを挟んだ宣言、`"//"` を含む文字列、リテラル内の
+        // `{`／`}` を構造的に扱える。
         let normalized = normalize_source(content);
         let tokens = tokenize_including_punctuation(&normalized);
-        // 同一ファイル内で `use ... Var as X;`／`type X = Var...;` により
-        // 宣言された alias 名を先に収集し、ヘッダー判定（`header_has_var`）
-        // に加える（codex-review P1 指摘・PR #2212 その続き。イシュー
-        // #2064: 文字どおりの `Var` トークンのみを見るヘッダー判定では
-        // `use crate::Var as V; impl V { pub fn custom() {} }` のような
-        // alias 経由の宣言を見逃す。`autodiff_src_does_not_alias_var` が
-        // alias 宣言自体を fail-closed に拒否するのと合わせた二重の対策）。
+        // 同一ファイル内の `use ... Var as X;`／`type X = Var...;` の alias 名を
+        // 先に収集し、ヘッダー判定（`header_has_var`）に加える。`Var` トークンだけ
+        // では alias 経由の宣言を見逃すため（`autodiff_src_does_not_alias_var` との
+        // 二重の対策）。
         let var_aliases = find_var_alias_declarations(&normalized);
-        // `is_trait_impl` により判定関数を使い分ける（codex-review P1
-        // 指摘・PR #2212 第 4 ラウンド）: inherent impl（`impl Var { ... }`）
-        // は従来どおり [`tokens_declare_pub_fn`]（`pub` 必須）で判定する
-        // 一方、trait impl（`impl Trait for Var { ... }`）はメソッドに
-        // 可視性修飾子を書かないのが通常の Rust 記法であり、トレイト自体
-        // の可視性がそのまま公開 API として機能するため、`pub` の有無を
-        // 問わない [`tokens_declare_fn`] で判定する
-        // （[`var_impl_block_bodies_with_aliases_and_kind`] のドキュメン
-        // テーションコメント参照）。
+        // inherent impl は `pub` 必須の [`tokens_declare_pub_fn`]、trait impl は
+        // メソッドに可視性修飾子を書かないのが通常のため `pub` 不問の
+        // [`tokens_declare_fn`] で判定する（トレイト自体の可視性が公開 API になる）。
         for (body, is_trait_impl) in
             var_impl_block_bodies_with_aliases_and_kind(&tokens, &var_aliases)
         {
@@ -1666,11 +1465,9 @@ fn autodiff_src_does_not_declare_pub_fn_custom_on_var() {
 }
 
 /// [`autodiff_src_does_not_declare_pub_fn_custom_on_var`] のブロックコメント経由の
-/// バイパス（codex-review 指摘・PR #2212 その 12）を、実際に
-/// [`normalize_source`] + `declares_pub_fn` の組み合わせ（本番経路と
-/// 同一のパイプライン）で検出できることを固定する回帰テスト。
-/// `src/var.rs` 本体を変更せずに検証するため、同じパターンの合成入力に
-/// 対して直接アサートする。
+/// バイパスを、[`normalize_source`] + `declares_pub_fn`（本番経路と同一の
+/// パイプライン）で検出できることを固定する回帰テスト。`src/var.rs` 本体を
+/// 変更せずに検証するため、同じパターンの合成入力に対して直接アサートする。
 #[test]
 fn declares_pub_fn_detects_declaration_split_by_block_comment() {
     let forged = "pub/* separator */fn custom(&self) {}";
@@ -1682,16 +1479,14 @@ fn declares_pub_fn_detects_declaration_split_by_block_comment() {
 }
 
 /// [`autodiff_src_does_not_declare_pub_fn_custom_on_var`] が使う
-/// [`var_impl_block_bodies`] が、`src/var.rs` 以外のファイル相当の合成
-/// 入力（同一クレート内の別モジュール・別 impl ブロック）に対しても
-/// 正しく検出・除外できることを固定する回帰テスト（codex-review 追加
-/// P1 指摘・PR #2212: 単一ファイル走査の死角を塞いだことの検証）。
+/// [`var_impl_block_bodies`] が、`src/var.rs` 以外のファイル相当の合成入力
+/// （同一クレート内の別モジュール・別 impl ブロック）に対しても正しく検出・
+/// 除外できることを固定する回帰テスト。
 #[test]
 fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
-    // 1) `src/var.rs` とは別ファイル相当の `mod extra { impl Var { ... } }`
-    //    に書かれた `pub fn custom` を検出できる（ファイル単位ではなく
-    //    impl ブロック単位で走査しているため、module 宣言の有無に依らず
-    //    トークン列上は同じ検出結果になる）。
+    // 1) `src/var.rs` とは別ファイル相当の `mod extra { impl Var { ... } }` に
+    //    書かれた `pub fn custom` を検出できる（impl ブロック単位で走査するため、
+    //    module 宣言の有無に依らずトークン列上は同じ検出結果になる）。
     let forged_in_extra_module = "mod extra { impl Var { pub fn custom() {} } }";
     let tokens = tokenize_including_punctuation(&normalize_source(forged_in_extra_module));
     let bodies = var_impl_block_bodies(&tokens);
@@ -1825,16 +1620,11 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
          pub fn custom の検出を見逃した: {bodies:?}"
     );
 
-    // 8) 文字列リテラルの中身に `//` を含む場合（第 2 ラウンド codex-review
-    //    指摘 1）: `strip_comments` 単独では `"//"` を実コメントの開始と
-    //    誤認し、行末（`} }`。この合成入力は 1 行）までを丸ごと削って
-    //    しまうため、`pub fn custom` の宣言自体が消えて検出漏れになる。
-    //    `strip_string_literal_contents` を後段に挟んでも、`strip_comments`
-    //    の時点で既に失われた `pub fn custom(&self) {} }` は復元できない
-    //    （2 パス方式の構造的欠陥）。[`normalize_source`] は文字列リテラル
-    //    に入った時点で閉じクォートまで一気に消費するため、内部の `//`
-    //    が行コメント判定へ渡ることがなく、後続の `pub fn custom` を
-    //    正しく検出できる。
+    // 8) 文字列リテラルの中身に `//` を含む場合: `strip_comments` 単独では
+    //    `"//"` を実コメントの開始と誤認し、行末までを削って `pub fn custom` の
+    //    宣言ごと消えて検出漏れになる。[`normalize_source`] は文字列リテラルを
+    //    閉じクォートまで一気に消費するため、内部の `//` が行コメント判定へ
+    //    渡らず、後続の `pub fn custom` を検出できる。
     let forged_with_line_comment_marker_in_string =
         "impl Var { fn s() -> &'static str { \"//\" } pub fn custom(&self) {} }";
     let normalized = normalize_source(forged_with_line_comment_marker_in_string);
@@ -1867,14 +1657,11 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
          {bodies_without_fix:?}"
     );
 
-    // 9) raw 文字列（`"`／`//` を含む）・char `'"'`・ライフタイム
-    //    `'static` が混在するケース（第 2 ラウンド codex-review 指摘 1
-    //    が要求する追加ケース）。外側の raw 文字列は `#` 2 個
-    //    （`r##"..."##`）でこのテストソース自身を記述し、内側（解析対象
-    //    の合成入力）に `#` 1 個の raw 文字列（`r#"has "quotes" and //
-    //    not a comment"#`）・char リテラル `'"'`・ライフタイム `'static`
-    //    を埋め込む。いずれも `pub fn custom` の検出を妨げないことを
-    //    固定する。
+    // 9) raw 文字列（`"`／`//` を含む）・char `'"'`・ライフタイム `'static` が
+    //    混在するケース。外側の raw 文字列は `#` 2 個（`r##"..."##`）で
+    //    このテストソース自身を記述し、内側の合成入力に `#` 1 個の raw 文字列・
+    //    char リテラル `'"'`・ライフタイム `'static` を埋め込む。
+    //    いずれも `pub fn custom` の検出を妨げないことを固定する。
     let forged_raw_string_mix = r##"impl Var { fn s() -> &'static str { r#"has "quotes" and // not a comment"# } fn q() -> char { '"' } pub fn custom(&self) {} }"##;
     let normalized = normalize_source(forged_raw_string_mix);
     let tokens = tokenize_including_punctuation(&normalized);
@@ -1889,10 +1676,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
 }
 
 /// [`var_impl_block_bodies_with_aliases_and_kind`] が trait impl
-/// （`impl Trait for Var { ... }`）と inherent impl（`impl Var { ... }`）
-/// を区別し、trait impl のメソッドは可視性修飾子（`pub`）を伴わなくても
-/// 検出することを固定する回帰テスト（codex-review P1 指摘・PR #2212
-/// 第 4 ラウンド）。
+/// （`impl Trait for Var { ... }`）と inherent impl（`impl Var { ... }`）を区別し、
+/// trait impl のメソッドは `pub` を伴わなくても検出することを固定する回帰テスト。
 #[test]
 fn var_impl_block_bodies_with_aliases_and_kind_detects_trait_impl_without_pub() {
     // 1) trait impl 経由で `pub` を書かずに宣言された `fn custom` は
@@ -1947,33 +1732,22 @@ fn var_impl_block_bodies_with_aliases_and_kind_detects_trait_impl_without_pub() 
     );
 }
 
-/// `use_body`（`use` キーワード除去後・`;` 除去済みの残り。例:
-/// `crate::Var as V`・`crate::{Tape, Var as V}`・`path::Var::{self as V}`）
-/// を走査し、`Var` に対する alias をすべて収集して返す（[`find_var_
-/// alias_declarations`] 専用。codex-review P1 指摘・PR #2212 その続き・
-/// Bugbot 指摘 PR #2212 第 4 ラウンド。イシュー #2064）。
+/// `use_body`（`use` キーワード除去後・`;` 除去済みの残り。例: `crate::Var as V`・
+/// `crate::{Tape, Var as V}`・`path::Var::{self as V}`）を走査し、`Var` に
+/// 対する alias をすべて収集して返す（[`find_var_alias_declarations`] 専用）。
 ///
-/// 構造保持トークン列（[`tokenize_including_punctuation`]。`{`／`}`／
-/// `:` を個別トークンとして残す）を使う（後述の `Var::{self as V}` 判定
-/// に構造情報が必要なため、識別子のみを残す [`extract_identifier_
-/// tokens`] からは切り替えた）。検出パターンは 2 通り:
+/// 構造保持トークン列（[`tokenize_including_punctuation`]。`{`／`}`／`:` を
+/// 個別トークンとして残す）を使う（`Var::{self as V}` 判定に構造情報が必要）。
+/// 検出パターンは 2 通り:
 ///
-/// 1. **単純形**（`Var as V`）: `Var` の直後（トークン列上で隣接）が
-///    `as` であれば、その次の識別子を alias とする。`crate::{Var as V,
-///    Tape}` のような波括弧グループ内の `Var as V` も、`{`／`,` が
-///    `Var` と `as` の間に挟まらない限り同じ隣接パターンで一致する。
-/// 2. **`self` 再エクスポート形**（`Var::{self as V}`。Bugbot 指摘）:
-///    `Var` の直後に `:`／`:`（`::`）・`{` のみが連続して現れ、その後に
-///    `self` が続き、さらにその直後が `as` であれば、`self` は `Var`
-///    自身を指すため `as` の次の識別子を `Var` の alias とする。`Var`
-///    の直後に上記以外のトークン（`,` 等）が挟まる場合——例えば
-///    `use crate::{Var, self as X}` の `self as X` は `crate` モジュール
-///    自身の再エクスポートであり `Var` の alias ではない——は対象外の
-///    ままとする（`Var` からの隣接判定が `,` で途切れるため）。
+/// 1. 単純形（`Var as V`）: `Var` の直後が `as` なら、その次の識別子を alias
+///    とする。波括弧グループ内の `Var as V` も同じ隣接パターンで一致する。
+/// 2. `self` 再エクスポート形（`Var::{self as V}`）: `Var` の直後に `::`・`{` のみ
+///    が続いて `self`、さらに `as` が続くなら、`self` は `Var` 自身を指す。
+///    `use crate::{Var, self as X}` の `self as X` は `crate` 自身の
+///    再エクスポートなので対象外（`Var` からの隣接判定が `,` で途切れる）。
 ///
-/// `use crate::Var;`（alias なし）・`use crate::Variance as V;`（`Var` とは
-/// 異なる識別子）はいずれも "Var" の直後に上記いずれのパターンも続かない
-/// ため誤検出しない。
+/// `use crate::Var;`（alias なし）・`use crate::Variance as V;` は誤検出しない。
 fn find_var_aliases_in_use_body(use_body: &str) -> Vec<String> {
     let tokens = tokenize_including_punctuation(use_body);
     let mut aliases = Vec::new();
@@ -2013,30 +1787,18 @@ fn find_var_aliases_in_use_body(use_body: &str) -> Vec<String> {
     aliases
 }
 
-/// `rest`（`type` キーワード除去後の残り。例: `V = Var;`・
-/// `V<'a> = Var<'a>;`・`V = crate::Var;`・`V = crate::var::Var<'a>;`・
-/// `V = self::Var;`）が `Var`（パス修飾・ジェネリクス適用形を含む）を
-/// 指す type alias 宣言であれば、alias 名（`type` の直後の識別子）を
-/// 返す（[`find_var_alias_declarations`] 専用）。
+/// `rest`（`type` キーワード除去後の残り。例: `V = Var;`・`V<'a> = Var<'a>;`・
+/// `V = crate::Var;`・`V = crate::var::Var<'a>;`）が `Var`（パス修飾・
+/// ジェネリクス適用形を含む）を指す type alias 宣言であれば、alias 名を返す
+/// （[`find_var_alias_declarations`] 専用）。
 ///
-/// alias 名の直後に続きうる generic parameter リスト（`<...>`）は
-/// [`var_impl_block_bodies_with_aliases`] と同じ山括弧の深さ追跡で読み
-/// 飛ばす——`type V<T = Foo> = Var<T>;` のようにデフォルト型引数の中に
-/// `=` が現れても、山括弧の深さが 0 に戻るまではその `=` を type alias
-/// 本体の代入演算子とみなさない。
-///
-/// **`=` 直後がパス修飾された `Var`（Bugbot 指摘・PR #2212）**: 旧実装は
-/// `=` の直後のトークンが文字どおり `"Var"` かどうかしか見ておらず、
-/// `type V = crate::Var;`・`type V = crate::var::Var<'a>;`・
-/// `type V = self::Var;` のようにパスを経由すると `=` 直後が `crate`
-/// 等になり検出漏れになっていた。本実装は `=` の後ろを `::` 区切りの
-/// パスセグメント列として読み進め（`ident` の次が `::` ならさらに
-/// セグメントを読み、`::` 以外〈`<` によるジェネリクス開始・`;`・入力
-/// 終端等〉に達したら打ち切る）、最終セグメントが `Var` であれば alias
-/// とみなす。パスの先頭が `crate`／`self`／`super` のいずれであっても
-/// 先頭 `::` の絶対パス（`::fandhe_ai_autodiff::Var`）も同様に扱う。
-/// パス自体の妥当性検証は行わず、最終セグメント名のみで判定する
-/// （import alias 解決を行わない他関数群と同じ「名前一致のみ」の方針）。
+/// - alias 名直後の generic parameter リスト（`<...>`）は山括弧の深さ追跡で
+///   読み飛ばす。`type V<T = Foo> = Var<T>;` のデフォルト型引数中の `=` を
+///   type alias 本体の代入演算子とみなさないため。
+/// - `=` の後ろは `::` 区切りのパスセグメント列として読み、`::` 以外（`<` による
+///   ジェネリクス開始・`;`・入力終端）に達したら打ち切る。最終セグメントが
+///   `Var` なら alias とみなす（`crate::Var`・`self::Var`・先頭 `::` の絶対パス
+///   を含む）。パス自体の妥当性は検証せず、名前一致のみで判定する。
 fn type_alias_target_is_var(rest: &str) -> Option<String> {
     let tokens = tokenize_including_punctuation(rest);
     let alias_name = tokens.first()?.clone();
@@ -2057,10 +1819,9 @@ fn type_alias_target_is_var(rest: &str) -> Option<String> {
     // `=` の直後から `::` 区切りのパスセグメント列を読み進め、最終
     // セグメント（`::` の後続が続かない直前のセグメント）を得る。
     let mut j = i + 1;
-    // 絶対パス（`type V = ::fandhe_ai_autodiff::Var;`）の先頭 `::`
-    // （`:` `:` の 2 トークン）を読み飛ばす。読み飛ばさないと先頭の `:` を
-    // セグメントとみなして直後に打ち切り、alias を見逃す（Bugbot 指摘・
-    // PR #2212）。
+    // 絶対パス（`type V = ::fandhe_ai_autodiff::Var;`）の先頭 `::`（`:` `:` の
+    // 2 トークン）を読み飛ばす。読み飛ばさないと先頭の `:` をセグメントとみなして
+    // 直後に打ち切り、alias を見逃す。
     if tokens.get(j).map(String::as_str) == Some(":")
         && tokens.get(j + 1).map(String::as_str) == Some(":")
     {
@@ -2094,13 +1855,11 @@ fn type_alias_target_is_var(rest: &str) -> Option<String> {
     }
 }
 
-/// `content`（[`normalize_source`] 済みの入力を想定）中に宣言された
-/// `Var` 型への alias 名をすべて収集して返す（`autodiff_src_does_not_
-/// alias_var`・[`var_impl_block_bodies_with_aliases`] の呼び出し元専用。
-/// codex-review P1 指摘・PR #2212 その続き。イシュー #2064 §「`var_impl_
-/// block_bodies` は impl ヘッダに文字どおり `Var` トークンがある場合だけ
-/// 本体を検査する。同一クレート内の別ファイルで `use crate::Var as V;`
-/// のように import alias を使うと否定ガードをすり抜ける」）。
+/// `content`（[`normalize_source`] 済みの入力を想定）中に宣言された `Var` 型への
+/// alias 名をすべて収集して返す（`autodiff_src_does_not_alias_var`・
+/// [`var_impl_block_bodies_with_aliases`] の呼び出し元専用）。
+/// impl ヘッダに文字どおり `Var` トークンがある場合だけ本体を検査する
+/// 否定ガードは、`use crate::Var as V;` のような alias をすり抜けるため。
 ///
 /// 検出対象:
 /// - `use ... Var as X;`（`crate::`／`super::`／`self::`／`crate::var::Var`
@@ -2126,19 +1885,11 @@ fn find_var_alias_declarations(content: &str) -> Vec<String> {
         {
             aliases.push(alias);
         }
-        // ブロックスコープ（`fn`／`const`／`static`／`impl`／`trait`／
-        // `mod` 等、本体に `{...}` を持つ任意のステートメント）は種類を
-        // 限定せず再帰走査する（Bugbot 指摘・PR #2212 第 4 ラウンド:
-        // 旧実装は `mod { ... }` のみを再帰対象としており、`fn f() {
-        // use crate::Var as V; impl V { pub fn custom() {} } }` のように
-        // 関数本体・impl／trait 本体の中に隠された alias 宣言を見逃して
-        // いた）。ステートメント中で最初に現れる top-level `{` から最後
-        // の `}` までを本体として切り出し、無条件に再帰する。`use`／
-        // `type` 分岐と独立した処理であるため、`use crate::{...}` の
-        // ような use 文自体が波括弧グループを持つ場合は二重に走査され
-        // うるが、alias 収集は同じ alias 名を複数回 push するだけで
-        // 冪等であり実害はない（本ファイル全体が採用する fail-closed
-        // 方針を優先し、ステートメント種別ごとの個別実装を増やさない）。
+        // ブロックスコープ（`fn`／`const`／`static`／`impl`／`trait`／`mod` 等、
+        // 本体に `{...}` を持つ任意のステートメント）は種類を限定せず再帰走査する
+        // （`fn` 本体・`impl` 本体に隠された alias 宣言を見逃さないため）。
+        // 最初の top-level `{` から最後の `}` までを本体として切り出す。
+        // `use crate::{...}` は二重に走査されうるが、alias 収集は冪等で実害はない。
         if let (Some(brace_start), Some(brace_end)) =
             (after_visibility.find('{'), after_visibility.rfind('}'))
             && brace_end > brace_start
@@ -2151,17 +1902,15 @@ fn find_var_alias_declarations(content: &str) -> Vec<String> {
     aliases
 }
 
-/// `crates/autodiff/src/` 配下のいずれの `.rs` ファイルにも `Var` 型への
-/// alias（`use ... Var as X`／`type X = Var...;`。可視性修飾・`mod` 内
-/// ネスト・波括弧グループ import を含む）が存在しないことを固定する
-/// （codex-review P1 指摘・PR #2212 その続き。イシュー #2064）。
+/// `crates/autodiff/src/` 配下のいずれの `.rs` ファイルにも `Var` 型への alias
+/// （`use ... Var as X`／`type X = Var...;`。可視性修飾・`mod` 内ネスト・
+/// 波括弧グループ import を含む）が存在しないことを固定する。
 ///
-/// [`autodiff_src_does_not_declare_pub_fn_custom_on_var`] の否定ガード
-/// （文字どおりの `Var` トークンのみを見る）は、alias 経由で `impl V { pub
-/// fn custom() {} }` のように書かれた宣言を取りこぼす死角を持つ。alias
-/// import 自体を src 全体で fail-closed に禁止することで、この死角を
-/// 構造的に塞ぐ（[`var_impl_block_bodies_with_aliases`] による同一
-/// ファイル内 alias 名の考慮と合わせた二重の対策）。
+/// [`autodiff_src_does_not_declare_pub_fn_custom_on_var`] の否定ガードは
+/// 文字どおりの `Var` トークンのみを見るため、alias 経由の `impl V { pub fn
+/// custom() {} }` を取りこぼす。alias import 自体を src 全体で fail-closed に
+/// 禁止して塞ぐ（[`var_impl_block_bodies_with_aliases`] の同一ファイル内
+/// alias 名の考慮と合わせた二重の対策）。
 #[test]
 fn autodiff_src_does_not_alias_var() {
     let src_dir = autodiff_crate_root().join("src");
@@ -2229,10 +1978,9 @@ fn find_var_alias_declarations_detects_use_and_type_aliases() {
 }
 
 /// [`type_alias_target_is_var`] がパス修飾された `Var`（`crate::Var`・
-/// `crate::var::Var<'a>`・`self::Var`）を検出することを固定する回帰
-/// テスト（Bugbot 指摘・PR #2212）。パス修飾なしの `type X = Var;` は
-/// 既存の [`find_var_alias_declarations_detects_use_and_type_aliases`]
-/// が固定済みのため、ここではパス修飾形のみを扱う。
+/// `crate::var::Var<'a>`・`self::Var`）を検出することを固定する回帰テスト。
+/// パス修飾なしの `type X = Var;` は
+/// [`find_var_alias_declarations_detects_use_and_type_aliases`] が固定済み。
 #[test]
 fn find_var_alias_declarations_detects_path_qualified_type_aliases() {
     let crate_qualified = normalize_source("type X = crate::Var;");
@@ -2292,9 +2040,8 @@ fn find_var_alias_declarations_detects_path_qualified_type_aliases() {
     );
 }
 
-/// [`find_var_alias_declarations`] が `mod` 以外のブロックスコープ
-/// （`fn` 本体・`impl` 本体等）の中に隠された alias 宣言も検出することを
-/// 固定する回帰テスト（Bugbot 指摘・PR #2212 第 4 ラウンド）。
+/// [`find_var_alias_declarations`] が `mod` 以外のブロックスコープ（`fn` 本体・
+/// `impl` 本体等）の中に隠された alias 宣言も検出することを固定する回帰テスト。
 #[test]
 fn find_var_alias_declarations_detects_alias_inside_fn_body() {
     let alias_inside_fn =
@@ -2322,11 +2069,10 @@ fn find_var_alias_declarations_detects_alias_inside_fn_body() {
     );
 }
 
-/// [`find_var_aliases_in_use_body`] が `Var::{self as V}`（Bugbot 指摘・
-/// PR #2212 第 4 ラウンド）を alias として検出し、`Var` と無関係な兄弟
-/// 項目の `self as X`（`use crate::{Var, self as X}` の `self` は `crate`
-/// モジュール自身を指し `Var` の alias ではない）を誤検出しないことを
-/// 固定する回帰テスト。
+/// [`find_var_aliases_in_use_body`] が `Var::{self as V}` を alias として検出し、
+/// `Var` と無関係な兄弟項目の `self as X`（`use crate::{Var, self as X}` の
+/// `self` は `crate` モジュール自身を指し `Var` の alias ではない）を
+/// 誤検出しないことを固定する回帰テスト。
 #[test]
 fn find_var_aliases_in_use_body_detects_self_as_form() {
     let self_as_form = "path::Var::{self as V}";
@@ -2357,10 +2103,9 @@ fn find_var_aliases_in_use_body_detects_self_as_form() {
 }
 
 /// [`var_impl_block_bodies_with_aliases`] が、同一ファイル内で検出済みの
-/// `Var` alias 名（[`find_var_alias_declarations`] の出力）をヘッダー
-/// 判定に使うことで、`use crate::Var as V; impl V<'_> { pub fn custom()
-/// {} }` のように alias 経由で書かれた impl ブロックも検出できることを
-/// 固定する（codex-review P1 指摘・PR #2212 その続き。イシュー #2064）。
+/// `Var` alias 名（[`find_var_alias_declarations`] の出力）をヘッダー判定に使い、
+/// `use crate::Var as V; impl V<'_> { pub fn custom() {} }` のように alias 経由で
+/// 書かれた impl ブロックも検出できることを固定する。
 #[test]
 fn var_impl_block_bodies_with_aliases_detects_impl_via_use_alias() {
     let forged_alias_impl = "use crate::Var as V; impl V<'_> { pub fn custom() {} }";
@@ -2394,14 +2139,11 @@ fn var_impl_block_bodies_with_aliases_detects_impl_via_use_alias() {
     );
 }
 
-/// [`var_impl_block_bodies`] のヘッダー走査が、where 節内の const
-/// ジェネリクス式（`[(); { N }]` のような、`[`／`]` の中に `{`／`}` を
-/// 含む構造）を正しく読み飛ばし、実際の impl 本体を取りこぼさないことを
-/// 固定する回帰テスト（Bugbot 指摘・PR #2212 第 2 ラウンド指摘 3）:
-/// 旧実装は「最初に現れた `{` を本体開始」とみなす単純な走査だったため、
-/// where 節内の const ブロックが持つ `{` を本体開始と誤認してヘッダー
-/// 走査を早期終了し、本来の本体末尾にある `pub fn custom` を見逃して
-/// いた。
+/// [`var_impl_block_bodies`] のヘッダー走査が、where 節内の const ジェネリクス式
+/// （`[(); { N }]` のような `[`／`]` の中に `{`／`}` を含む構造）を読み飛ばし、
+/// 実際の impl 本体を取りこぼさないことを固定する回帰テスト。最初の `{` を
+/// 本体開始とみなすと、where 節内の `{` で走査を早期終了して本体末尾の
+/// `pub fn custom` を見逃す。
 #[test]
 fn var_impl_block_bodies_handles_where_clause_const_generic_block() {
     let forged_where_const_block =
@@ -2442,16 +2184,11 @@ fn var_impl_block_bodies_handles_where_clause_const_generic_block() {
     );
 }
 
-/// [`var_impl_block_bodies`] のヘッダー走査が、const ジェネリクス
-/// パラメータの既定値式に含まれる比較演算子由来の `>`（`{ 3 > 2 }`
-/// 等）を山括弧の閉じと誤認しないことを固定する回帰テスト（Bugbot
-/// 指摘・PR #2212 第 4 ラウンド）: 旧実装はジェネリクスリストを事前に
-/// 読み飛ばす別ループが `<`／`>` トークンのみで深さを数えていたため、
-/// 1 個目の const パラメータの既定値式内の `>` で早期に山括弧の閉じと
-/// 誤認し、走査位置が本来のジェネリクスリスト終端より手前に残ってしまう。
-/// その結果、2 個目の const パラメータの既定値式が持つ `{` を本体開始
-/// と誤認してヘッダー走査を打ち切り、実際の本体（`pub fn custom` を
-/// 含む）を取りこぼす。
+/// [`var_impl_block_bodies`] のヘッダー走査が、const ジェネリクスパラメータの
+/// 既定値式に含まれる比較演算子由来の `>`（`{ 3 > 2 }` 等）を山括弧の閉じと
+/// 誤認しないことを固定する回帰テスト。誤認すると走査位置がジェネリクス
+/// リスト終端より手前に残り、2 個目の既定値式の `{` を本体開始と取り違えて
+/// ヘッダー走査を打ち切り、実際の本体（`pub fn custom` を含む）を取りこぼす。
 #[test]
 fn var_impl_block_bodies_handles_const_generic_default_value_comparison() {
     let forged_const_generic_comparison =
@@ -2473,9 +2210,8 @@ fn var_impl_block_bodies_handles_const_generic_default_value_comparison() {
     );
 }
 
-/// [`normalize_source`] 自体の単体テスト（`var_impl_block_bodies` 等の
-/// 本番パイプライン経由の固定に加え、正規化そのものの性質を直接固定
-/// する。第 2 ラウンド codex-review 指摘 1）。
+/// [`normalize_source`] 自体の単体テスト（本番パイプライン経由の固定に加え、
+/// 正規化そのものの性質を直接固定する）。
 #[test]
 fn normalize_source_handles_all_literal_forms() {
     // 行コメント・ブロックコメント（ネスト対応）は空白へ置換される。
@@ -2550,9 +2286,8 @@ fn normalize_source_handles_all_literal_forms() {
          pub fn custom の検出を見逃した: {bodies:?}"
     );
 
-    // C 文字列（`c"..."`）: 中身は通常文字列と同様に空白化されるが
-    // 開始・終了のクォートと `c` 接頭辞は保持される（Bugbot 指摘・
-    // PR #2212 第 4 ラウンド）。
+    // C 文字列（`c"..."`）: 中身は通常文字列と同様に空白化されるが、
+    // 開始・終了のクォートと `c` 接頭辞は保持される。
     let with_c_string = r#"let s = c"raw // not a comment"; let t = 3;"#;
     let normalized = normalize_source(with_c_string);
     assert!(normalized.contains("let t = 3;"));
@@ -2562,12 +2297,9 @@ fn normalize_source_handles_all_literal_forms() {
         "C 文字列の `c` 接頭辞が保持されていない: {normalized:?}"
     );
 
-    // raw C 文字列（`cr#"..."#`）: 内部に `"`／`//` を含んでいても、
-    // 単一の raw リテラルとして消費され後続のソースを飲み込まない
-    // ことを固定する。旧実装は `c` の直後の `r` を識別子継続とみなし
-    // `cr#"..."#` を認識できず、内部の `"` が偽の通常文字列を開いて
-    // `pub fn custom` を隠していた（Bugbot 指摘・PR #2212 第 4
-    // ラウンド）。
+    // raw C 文字列（`cr#"..."#`）: 内部に `"`／`//` を含んでいても、単一の
+    // raw リテラルとして消費され後続のソースを飲み込まない。`c` の直後の `r` を
+    // 識別子継続とみなすと内部の `"` が偽の通常文字列を開き、`pub fn custom` を隠す。
     let forged_raw_c_string = r####"impl Var { fn s() -> &'static [u8] { cr#"has "quotes" and // not a comment"# } pub fn custom(&self) {} }"####;
     let normalized = normalize_source(forged_raw_c_string);
     let tokens = tokenize_including_punctuation(&normalized);
@@ -2587,17 +2319,13 @@ fn normalize_source_handles_all_literal_forms() {
     assert_eq!(normalized, with_ident_c);
 }
 
-/// [`normalize_source`] のエスケープされた閉じクォート
-/// （`'\''`。バックスラッシュ＋シングルクォートで単一引用符を表す char
-/// リテラル）の後続トークン復元を、本番経路（`normalize_source` →
-/// `tokenize_including_punctuation` → `var_impl_block_bodies_with_aliases_
-/// and_kind`）で固定する回帰テスト。旧実装はエスケープ本体の先頭 1 文字
-/// （`\'` の `'`）を閉じクォートと誤認識し、後続の実際の閉じクォートから
-/// 再同期していたため、`('\'','"')` のようなタプルリテラル直後の `"` を
-/// 文字列リテラルの開始と誤認識して後続コード（`impl CustomExt for Var
-/// { fn custom(&self) {} }` 等）を丸ごと呑み込み、否定ガードの検出漏れを
-/// 招いていた。`b'\''`（バイト char 版）も同型の迂回経路として併せて
-/// 固定する。
+/// [`normalize_source`] のエスケープされた閉じクォート（`'\''`）の後続トークン
+/// 復元を、本番経路（`normalize_source` → `tokenize_including_punctuation` →
+/// `var_impl_block_bodies_with_aliases_and_kind`）で固定する回帰テスト。
+/// エスケープ本体の先頭 1 文字を閉じクォートと誤認すると、`('\'','"')` の直後の
+/// `"` を文字列の開始と取り違えて後続コード（`impl CustomExt for Var { fn
+/// custom(&self) {} }` 等）を呑み込み、否定ガードの検出漏れを招く。
+/// `b'\''`（バイト char 版）も同型の迂回経路として併せて固定する。
 #[test]
 fn normalize_source_recovers_tokens_after_escaped_quote_char_literal() {
     let forged_via_char_literal = "const Q: (char, char) = ('\\'','\"'); \
@@ -2630,11 +2358,10 @@ fn normalize_source_recovers_tokens_after_escaped_quote_char_literal() {
     );
 }
 
-/// codex-review 指摘（PR #2212 その 3・その 4）・Bugbot 指摘（PR #2212）
-/// が挙げたバイパスシナリオ（ジェネリクス／where 節側の偽装トークン・
+/// 過去に指摘されたバイパスシナリオ（ジェネリクス／where 節側の偽装トークン・
 /// 複数行または可視性付き alias・タブ区切りやコメント挟み込みの alias・
-/// `pub use`／`pub(crate) use` 等の可視性修飾付き alias import）を、
-/// 実際に新実装が検出できることを固定する回帰テスト。
+/// `pub use`／`pub(crate) use` 等の可視性修飾付き alias import）を検出できる
+/// ことを固定する回帰テスト。
 #[test]
 fn architecture_boundary_bypass_scenarios_are_detected() {
     // 1) supertrait 自体を削除し、ジェネリクス仮引数名・where 節側に
@@ -2676,9 +2403,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         assert!(contains_identifier(after_vis, "BackendOps"));
     }
 
-    // 4) タブ区切り alias（codex-review 指摘・PR #2212 その 4）:
-    //    `" as "`（前後半角スペース固定）の文字列一致では見逃すが、
-    //    トークン化すれば `as` が独立した識別子として抽出される。
+    // 4) タブ区切り alias: `" as "`（前後半角スペース固定）の文字列一致では
+    //    見逃すが、トークン化すれば `as` が独立した識別子として抽出される。
     let forged_use_tab = "use crate::BackendOps\tas\tTensor;\n";
     for statement in split_top_level_statements(forged_use_tab) {
         let after_vis = strip_visibility_prefix(&statement);
@@ -2695,9 +2421,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         );
     }
 
-    // 5) コメント挟み込み alias（codex-review 指摘・PR #2212 その 4）:
-    //    `as` の直後に空白なしでブロックコメントが続くと `" as "` 一致
-    //    では見逃すが、トークン化すれば影響されない。
+    // 5) コメント挟み込み alias: `as` の直後に空白なしでブロックコメントが
+    //    続いても、トークン化すれば `" as "` 一致の見逃しに影響されない。
     let forged_use_comment = "use crate::BackendOps as/* alias */Tensor;\n";
     for statement in split_top_level_statements(forged_use_comment) {
         let after_vis = strip_visibility_prefix(&statement);
@@ -2714,10 +2439,9 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         );
     }
 
-    // 6) 可視性修飾付き alias import（Bugbot 指摘。`pub use`・
-    //    `pub(crate) use` は旧実装の `statement.starts_with("use ")`
-    //    判定を素通りしていた）。`strip_visibility_prefix` を先に適用
-    //    すればどちらも `use ` 始まりとして検出対象になる。
+    // 6) 可視性修飾付き alias import（`pub use`・`pub(crate) use`）:
+    //    `strip_visibility_prefix` を先に適用すればどちらも `use ` 始まりとして
+    //    検出対象になる。
     for forged_pub_use in [
         "pub use crate::BackendOps as Tensor;\n",
         "pub(crate) use crate::BackendOps as Tensor;\n",
@@ -2737,9 +2461,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         }
     }
 
-    // 7) 改行を挟んだ `pub fn custom(` 宣言（codex-review 指摘・
-    //    PR #2212 その 5）: 固定文字列一致 `contains("pub fn custom(")`
-    //    は見逃すが、`declares_pub_fn` はトークン列の連続一致で検出する。
+    // 7) 改行を挟んだ `pub fn custom(` 宣言: 固定文字列一致では見逃すが、
+    //    `declares_pub_fn` はトークン列の連続一致で検出する。
     assert!(
         declares_pub_fn("pub\nfn custom(&self) {}", "custom"),
         "改行を挟んだ pub fn custom( 宣言を検出できていない"
@@ -2764,10 +2487,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         declares_pub_fn("pub const fn custom() {}", "custom"),
         "pub const fn custom 宣言を検出できていない"
     );
-    // 7b) `extern`（ABI 文字列リテラル付き・なし双方）を挟んだ宣言
-    //     （codex-review 指摘・PR #2212 その 11）: 旧実装は `unsafe`／
-    //     `const`／`async` の 3 種のみ読み飛ばすため、`extern` トークン
-    //     が `fn` 直前に残り一致に失敗していた。
+    // 7b) `extern`（ABI 文字列リテラル付き・なし双方）を挟んだ宣言も検出する。
+    //     `fn` 直前に `extern` が残ると一致に失敗するため、修飾子として読み飛ばす。
     assert!(
         declares_pub_fn("pub extern \"C\" fn custom() {}", "custom"),
         "ABI 文字列リテラル付き pub extern \"C\" fn custom 宣言を検出できていない"
@@ -2781,11 +2502,9 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "ABI 文字列リテラルなし pub extern fn custom 宣言を検出できていない"
     );
 
-    // 8) 同名別型によるシグネチャ混入（codex-review 指摘・PR #2212
-    //    その 5）: `struct Tensor(BackendOps);` のようなローカル定義を
-    //    トークン列の連続一致で検出できることの確認。ステートメント
-    //    先頭一致（`strip_prefix`）では見逃す属性行（`#[derive(...)]`）
-    //    付き・`struct`/`Tensor` 間に改行を挟んだケースも対象にする。
+    // 8) 同名別型によるシグネチャ混入: `struct Tensor(BackendOps);` のような
+    //    ローカル定義をトークン列の連続一致で検出する。ステートメント先頭一致
+    //    では見逃す属性行付き・`struct`/`Tensor` 間に改行を挟むケースも対象にする。
     for forged_wrapper in [
         "pub struct Tensor(BackendOps);\n",
         "#[derive(Debug)]\npub struct Tensor(BackendOps);\n",
@@ -2801,10 +2520,9 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         );
     }
 
-    // 9) import 元の完全パス検査（codex-review 指摘・PR #2212 その 5）:
-    //    `Tensor` を import する use 文の完全パスが
+    // 9) import 元の完全パス検査: `Tensor` を import する use 文の完全パスが
     //    `fandhe_ai_tensor_core::Tensor` と異なる場合（別クレート・
-    //    再エクスポート経由）はトークン列が一致しないことの確認。
+    //    再エクスポート経由）はトークン列が一致しない。
     let forged_other_crate_import = "use some_other_crate::Tensor;\n";
     for statement in split_top_level_statements(forged_other_crate_import) {
         let after_vis = strip_visibility_prefix(&statement);
@@ -2820,11 +2538,9 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         );
     }
 
-    // 10) `strip_keyword_prefix` は `use`／`type` の直後に改行が来る
-    //     有効な Rust 記法も検出する（codex-review 指摘・PR #2212
-    //     その 7: `starts_with("use ")`／`starts_with("type ")` は
-    //     半角スペース 1 個固定のため `use\ncrate::...`・
-    //     `type\nTensor = ...` を見逃していた）。
+    // 10) `strip_keyword_prefix` は `use`／`type` の直後に改行が来る有効な
+    //     Rust 記法も検出する（半角スペース 1 個固定の `starts_with` では
+    //     `use\ncrate::...`・`type\nTensor = ...` を見逃す）。
     assert_eq!(
         strip_keyword_prefix("use\ncrate::BackendOps as Tensor;", "use"),
         Some("crate::BackendOps as Tensor;")
@@ -2837,10 +2553,9 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
     assert_eq!(strip_keyword_prefix("used_value = 1;", "use"), None);
     assert_eq!(strip_keyword_prefix("typeof_value = 1;", "type"), None);
 
-    // 11) [`normalize_source`] はブロックコメント（ネスト対応）を除去する
-    //     ため、実定義より前に置かれた偽トレイト定義（ブロックコメント
-    //     内）は `extract_trait_body`／`extract_supertrait_bound_tokens`
-    //     の走査対象から外れる（codex-review 指摘・PR #2212 その 6）。
+    // 11) [`normalize_source`] はブロックコメント（ネスト対応）を除去するため、
+    //     実定義より前に置かれた偽トレイト定義（ブロックコメント内）は
+    //     `extract_trait_body`／`extract_supertrait_bound_tokens` の走査対象から外れる。
     let forged_comment_then_real = "/* pub trait CustomFunction { fn evil(&self); } */\n\
          pub trait CustomFunction: Send + Sync + 'static {\n    fn forward(&self);\n}\n";
     let normalized = normalize_source(forged_comment_then_real);
@@ -2861,17 +2576,11 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "抽出したトレイト本体が実定義（forward のみ）ではなく偽定義（evil）を含んでいる: {body}"
     );
 
-    // 11b) 第 2 ラウンド codex-review 指摘 2: 文字列リテラルの中身に
-    //      偽トレイト定義（`pub trait CustomFunction { ... }` というテキ
-    //      スト）を埋め込み、実定義より前に置いた場合。`strip_comments`
-    //      はコメントしか除去しないため文字列の中身はそのまま残り、
-    //      `extract_trait_body`／`extract_supertrait_bound_tokens` の
-    //      `content.find("pub trait CustomFunction")` が文字列内の偽定義
-    //      を最初の一致として抜き出してしまう（denylist・allowlist・
-    //      supertrait 境界の検査を偽定義に対して行い、実定義の検査を
-    //      素通りできてしまう）。[`normalize_source`] は文字列リテラル
-    //      の中身を空白化するため、この偽装テキスト自体が走査対象から
-    //      消え、実定義のみが抽出される。
+    // 11b) 文字列リテラルの中身に偽トレイト定義を埋め込み、実定義より前に置く
+    //      場合。`strip_comments` はコメントしか除去しないため、
+    //      `content.find("pub trait CustomFunction")` が偽定義を最初の一致として
+    //      拾い、実定義の検査を素通りできてしまう。[`normalize_source`] は
+    //      文字列リテラルの中身を空白化するため、偽装テキストが走査対象から消える。
     let forged_fake_trait_in_string = "const S: &str = \"pub trait CustomFunction { fn evil(&self); }\";\n\
          pub trait CustomFunction: Send + Sync + 'static {\n    fn forward(&self);\n}\n";
     let normalized = normalize_source(forged_fake_trait_in_string);
@@ -2889,9 +2598,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "抽出したトレイト本体が実定義（forward のみ）ではなく文字列内の偽定義（evil）を\
          含んでいる: {body}"
     );
-    // 対照実験（歴史的バイパスの実演）: コメント除去のみでは文字列の
-    // 中身が保持されたままのため、`content.find` は文字列内の偽定義を
-    // 最初の一致として拾ってしまう。
+    // 対照: コメント除去のみでは文字列の中身が残るため、`content.find` は
+    // 文字列内の偽定義を最初の一致として拾う。
     let comments_only = strip_comments(forged_fake_trait_in_string);
     let bounds_without_fix = extract_supertrait_bound_tokens(&comments_only, "CustomFunction");
     assert!(
@@ -2901,11 +2609,8 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
          {bounds_without_fix:?}"
     );
 
-    // 12) `type Tensor = <denylist 外の型>;` のようなローカル型エイリアス
-    //     も、右辺が denylist に一致しなくても構造的に検出される
-    //     （codex-review 指摘・PR #2212 その 8: 旧実装は右辺の
-    //     `FORBIDDEN_IDENTIFIERS` 一致のみを拒否しており、denylist に
-    //     載っていない任意の型へのすり替えを見逃していた）。
+    // 12) `type Tensor = <denylist 外の型>;` のようなローカル型エイリアスも、
+    //     右辺が denylist に一致しなくても構造的に検出される。
     for forged_type_alias in [
         "type Tensor = SomeUnlistedType;\n",
         "pub type Tensor = SomeUnlistedType;\n",
@@ -2922,16 +2627,10 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
     }
 
     // 13) `#[cfg(test)]` 配下の `use fandhe_ai_tensor_core::Tensor;` は
-    //     canonical import 判定から除外される（codex-review 指摘・
-    //     PR #2212 その 8: トップレベル import を非 canonical な別名へ
-    //     差し替えつつ、テスト専用スコープの正規 import だけで判定を
-    //     通過させる迂回を塞ぐ）。パスは canonical だが `#[cfg(test)]`
-    //     という条件付き属性が付いているため `find_canonical_tensor_
-    //     import` は `Err` を返す（新設計: 条件付き Tensor import は
-    //     パスの正誤に関わらずすべて拒否する。旧実装は「無条件の別名
-    //     import が無ければ canonical 扱いしない」という消極的な保護
-    //     だったが、新設計では条件付き import の存在自体を積極的に
-    //     エラーとして報告する）。
+    //     canonical import 判定から除外される。トップレベル import を
+    //     非 canonical な別名へ差し替えつつ、テスト専用スコープの正規 import
+    //     だけで判定を通す迂回を塞ぐため、パスの正誤に関わらず条件付き
+    //     Tensor import は `find_canonical_tensor_import` が `Err` で拒否する。
     let cfg_test_only_import =
         "#[cfg(test)]\nuse fandhe_ai_tensor_core::Tensor;\n\npub type Tensor = BackendOps;\n";
     assert!(
@@ -2939,18 +2638,11 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "#[cfg(test)] 配下の canonical import が誤って許容されている"
     );
 
-    // 14) codex-review 追加指摘（PR #2212 その 15）が挙げたバイパス
-    //     シナリオを検出できることを固定する: 旧実装
-    //     `statement_has_cfg_test_attribute` はステートメント全体の
-    //     トークン列に `cfg`・`(`・`test`・`)` の並びが**任意の位置**に
-    //     現れるかで判定していたため、(a) 常に無効な `#[cfg(any())]`
-    //     が付いた canonical import を誤って通過させ、(b)
-    //     `#[cfg_attr(any(), cfg(test))]` のように属性の**引数内**に
-    //     `cfg(test)` を含むだけの別属性まで「cfg(test) 属性付き」と
-    //     誤判定してパス不一致の検証ごと迂回できていた。
-    //     `statement_has_conditional_attribute` は属性の先頭識別子
-    //     （属性パス名）のみで `cfg`／`cfg_attr` 判定するため、
-    //     いずれも検出できる。
+    // 14) 条件付き属性の判定は、ステートメント全体ではなく属性の先頭識別子
+    //     （属性パス名）だけで `cfg`／`cfg_attr` を見る。これにより (a) 常に
+    //     無効な `#[cfg(any())]` 付きの canonical import と、(b)
+    //     `#[cfg_attr(any(), cfg(test))]` のように引数内にだけ `cfg(test)` を
+    //     含む別属性の、どちらも検出できる。
     assert!(
         statement_has_conditional_attribute("#[cfg(any())]\nuse fandhe_ai_tensor_core::Tensor;"),
         "常に無効な #[cfg(any())] 属性を検出できていない（(a) の迂回シナリオ）"
@@ -2977,12 +2669,10 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "cfg／cfg_attr 以外の属性（allow）を誤って条件付きと判定している"
     );
 
-    // 上記 (a)・(b) を実際に `find_canonical_tensor_import` へ通した
-    // 統合シナリオ: 常に無効な `#[cfg(any())]` が付いた「パスは正しい」
-    // canonical import と、`#[cfg_attr(any(), cfg(test))]` が付いた
-    // 「パスが異なる」import を両方トップレベルに置いても、どちらも
-    // 条件付き属性の時点で拒否され、非正規型がシグネチャへ入るのを
-    // 検出できずに素通りすることはない。
+    // `find_canonical_tensor_import` への統合シナリオ: 常に無効な
+    // `#[cfg(any())]` 付き（パスは正しい）import と `#[cfg_attr(any(),
+    // cfg(test))]` 付き（パスが異なる）import は、どちらも条件付き属性の
+    // 時点で拒否される。
     let forged_conditional_scenario = "#[cfg(any())]\n\
          use fandhe_ai_tensor_core::Tensor;\n\n\
          #[cfg_attr(any(), cfg(test))]\n\
@@ -3007,14 +2697,11 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
         "Tensor を import しない場合は canonical import 不在（Ok(false)）を返すはず"
     );
 
-    // 15) 外部属性（`#[allow(unused_imports)]` 等）が先頭に付いた
-    //     `use`／`type` 宣言も alias 検出・type エイリアス検査の対象に
-    //     なる（codex-review 指摘・PR #2212 その 13）: `split_top_level_
-    //     statements` は属性と後続 item を 1 ステートメントに結合する
-    //     ため、`strip_leading_attributes` で属性を読み飛ばしてから
-    //     `strip_visibility_prefix`／`strip_keyword_prefix` を適用しない
-    //     と、属性文字列が先頭に残ったままキーワード一致に失敗し検査を
-    //     素通りしてしまう。
+    // 15) 外部属性（`#[allow(unused_imports)]` 等）付きの `use`／`type` 宣言も
+    //     alias 検出・type エイリアス検査の対象になる。
+    //     `split_top_level_statements` は属性と後続 item を 1 ステートメントに
+    //     結合するため、`strip_leading_attributes` で属性を読み飛ばしてから
+    //     キーワード判定へ進まないと検査を素通りする。
     let forged_attr_use = "#[allow(unused_imports)]\nuse crate::BackendOps as Ops;\n";
     let mut alias_detected_via_attr = false;
     for statement in split_top_level_statements(forged_attr_use) {
