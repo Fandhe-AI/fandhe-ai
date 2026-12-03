@@ -3,7 +3,7 @@
 //! REQ-8 の CUDA f32/f16 最適化後下限 40% は、tensor core 実装完了後の実測で再確定する
 //! 暫定値である（`docs/spec/04-requirements.md`・`docs/spec/05-tasks.md` TASK-8.3）。
 //! 本バイナリは tiled f32・WMMA(TF32) opt・WMMA f16 opt・`mma.sync` f16 を PoC-v2-3 と同一形状
-//! （M=N=K=512/2048/4096）で再計測し、丸め規則（10% 以上は 5% 刻み・10% 未満は 1% 刻みの切り下げ。
+//! （M=N=K=512/2048/4096）で再計測し、丸め規則（10% 以上は 5% 刻み・10% 未満は 1% 刻みの切り下げ・条件付き追加ステップなし。
 //! [`bench_harness::rounding::floor_lower_bound`]）を適用した候補下限値を出力する。
 //! 下限の最終確定は人間の判断で、出力は `docs/perf/cuda-floor-remeasurement.md` のテンプレへ
 //! 転記して #158（TASK-8.3d）に引き継ぐ。判定対象は演算律速域の 2048・4096 で、512 と 1024 は
@@ -551,7 +551,7 @@ fn main() {
     // タイル→SM 割り当てスウィズルを結線済み（`docs/perf/cuda-gemm-swizzle-ab.md` §6.2）。
     // `swizzle_group_width()` は SM 数取得に成功すれば動的選択幅の `Some(_)` を返し、失敗・
     // 変種コンパイル失敗時は `None` に縮退する（fail-soft）。形状ごとの適用有無は
-    // `swizzle_applies(m, n, k)` で確認でき、総ブロックタイル数 `>= 2048` かつ M/N の各軸と K が
+    // `swizzle_applies(m, n, k)` で確認でき、総ブロックタイル数 `>= 2048` かつ M/N の各軸のブロック数と K が
     // 実測点 M=N=K=4096 相当以上のときだけ適用される（`swizzle::should_apply_swizzle` 参照）。
     // 本バイナリは M=N=K の正方形だけを計測するため、`swizzle_applies` の `k` にも `size_u32` を渡す。
     if let Some(g) = &mma_gemm {

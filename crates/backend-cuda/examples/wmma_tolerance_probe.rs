@@ -72,8 +72,8 @@
 //! **REQ-2 判定行**。`compare`・閾値定数は他節と同じくそのまま使う）と `f64`（[`exact_reference_f64`]。
 //! **診断行**で REQ-2 判定には使わない）。TF32 mma.sync／3×TF32 の 2 節は `n % 4 == 0 && k % 4 == 0`
 //! （[`is_mma_aligned`]）を満たさない形状を GEMM 呼び出し前にスキップする（`validate_mma_tf32_alignment`
-//! が `pub(crate)` のため同じ整列条件を純粋関数で再実装している。整列形状で起きたエラーは全て
-//! 想定外エラー〈exit 1〉）。
+//! が `pub(crate)` のため同じ整列条件を純粋関数で再実装している。呼び出し前スキップのため
+//! `CudaError::InvalidShape` 自体は発生せず、整列形状で起きたエラーは全て想定外エラー〈exit 1〉）。
 //!
 //! ```text
 //! cargo run --release -p fandhe-ai-backend-cuda --example wmma_tolerance_probe -- \
